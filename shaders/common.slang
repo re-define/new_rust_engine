@@ -88,8 +88,8 @@ static const uint VSM_LEVELS = 5u;
 static const uint VSM_GRID_SIDE = 8u;
 static const uint VSM_PAGE_TEXELS = 128u;
 static const uint VSM_TOTAL_PAGES = 320u; // 5 * 8 * 8
-static const uint VSM_POOL_CAPACITY = 128u;
-static const uint VSM_POOL_TILES_X = 16u; // 16 * 128 = 2048 wide, 8 * 128 = 1024 tall
+static const uint VSM_POOL_CAPACITY = 256u;
+static const uint VSM_POOL_TILES_X = 16u; // 16 * 128 = 2048 wide, 16 * 128 = 2048 tall
 
 struct GpuVsmFrame {
     float4x4 world_to_sun;     // rows: light_right, light_up, light_toward_sky (world meters!)

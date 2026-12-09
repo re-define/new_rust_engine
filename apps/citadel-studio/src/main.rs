@@ -103,6 +103,7 @@ fn main() -> Result<()> {
     let mut scene = SceneKind::Kovir;
     let mut record_path: Option<PathBuf> = None;
     let mut keyframes_dir: Option<PathBuf> = None;
+    let mut flicker_audit_dir: Option<PathBuf> = None;
     let mut benchmark_frames: Option<u32> = None;
     let mut assets_root = resolve_default_assets_root();
     let mut width = 1280u32;
@@ -129,6 +130,10 @@ fn main() -> Result<()> {
             "--keyframes-dir" => {
                 i += 1;
                 keyframes_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--flicker-audit" => {
+                i += 1;
+                flicker_audit_dir = Some(PathBuf::from(&args[i]));
             }
             "--benchmark" => {
                 i += 1;
@@ -171,6 +176,8 @@ fn main() -> Result<()> {
 
     if let Some(frames) = benchmark_frames {
         run_benchmark(scene, &assets_root, width, height, frames, npc_count)?;
+    } else if let Some(audit_dir) = flicker_audit_dir {
+        run_flicker_audit(scene, &assets_root, &audit_dir, width, height, npc_count)?;
     } else if let Some(out_mp4) = record_path {
         run_video_capture(
             scene,
@@ -261,6 +268,8 @@ fn run_benchmark(
     let mut sum_vsm_hits = 0u64;
     let mut sum_vsm_dirty = 0u64;
     let mut last_stream = engine_render_core::GpuStreamStats::default();
+    let mut last_skel_foliage = 0u32;
+    let mut last_voxel_foliage = 0u32;
 
     for f in 0..frames {
         let progress = f as f32 / frames.max(1) as f32;
@@ -288,6 +297,8 @@ fn run_benchmark(
         sum_vsm_hits += gs.vsm_cache_hits as u64;
         sum_vsm_dirty += gs.vsm_dirty_updates as u64;
         last_stream = gs;
+        last_skel_foliage = out.metrics.skeletal_foliage_entities;
+        last_voxel_foliage = out.metrics.voxel_foliage_entities;
     }
     // Wait for all in-flight pipelined frames to complete on GPU before stopping the benchmark clock!
     engine.flush_gpu()?;
@@ -326,11 +337,16 @@ fn run_benchmark(
         hiz_cull_pct
     );
     println!(
-        "VSM Clipmaps    : Req {:.1}/f | Cache Hit {:.1}% | Dirty Updates {:.1}/f | Physical Pool {}/128",
+        "VSM Clipmaps    : Req {:.1}/f | Cache Hit {:.1}% | Dirty Updates {:.1}/f | Physical Pool {}/256",
         sum_vsm_req as f64 / n,
         vsm_hit_pct,
         sum_vsm_dirty as f64 / n,
         last_stream.vsm_pool_used
+    );
+    println!(
+        "Foliage Split   : Skeletal 4-Bone {} entities | Distant 3D Micro-Voxel {} entities (zero WPO)",
+        last_skel_foliage,
+        last_voxel_foliage
     );
     println!(
         "GPU Streaming   : Geom Pages {}/{} (uploaded {}) | SVT Tiles {}/256 (hits {}, reqs {}/f)",
@@ -345,6 +361,134 @@ fn run_benchmark(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
         sum_migrations, sum_chunks_loaded, sum_chunks_unloaded, sum_contacts
     );
+    Ok(())
+}
+
+/// Scientific per-pixel temporal flicker auditor:
+/// Holds the camera strictly stationary (plus a slow moving-camera segment) and measures exact
+/// frame-to-frame luminance oscillation `|f[t+1]-f[t]|` + `sign(f[t+1]-f[t]) != sign(f[t]-f[t-1])`,
+/// saving an amplified `flicker_heatmap_*.png` highlighting every flickering pixel!
+fn run_flicker_audit(
+    scene: SceneKind,
+    assets_root: &Path,
+    out_dir: &Path,
+    width: u32,
+    height: u32,
+    npcs: usize,
+) -> Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let mut engine = EngineRuntime::new(
+        EngineConfig {
+            width,
+            height,
+            ..Default::default()
+        },
+        None,
+    )?;
+    let mut light_rig = scene.build(&mut engine, assets_root, npcs)?;
+    light_rig.cycle_seconds = 323.0;
+    let dt = 1.0 / 30.0;
+
+    for &(label, progress, moving_sun) in &[
+        ("valdrest_moving_sun", 0.32f32, true),
+        ("valdrest_steady_sun", 0.32f32, false),
+        ("citadel_moving_sun", 0.82f32, true),
+    ] {
+        engine.day_cycle_enabled = moving_sun;
+        let (eye, target) = scene.sample_camera(progress);
+        let _ = engine.world.update_streaming(eye)?;
+        for w in 0..8 {
+            let cel = light_rig.update_day_night(&mut engine, if moving_sun { dt } else { 0.0 });
+            let cam = make_camera(eye, target, width, height, w as f32 * dt, &cel, [0.0, 0.0]);
+            let _ = engine.step_frame(cam, dt, false, None, cel.phase)?;
+            sync_npc_scene_graph_children(&mut engine);
+        }
+
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        for f in 0..16u32 {
+            let cel = light_rig.update_day_night(&mut engine, if moving_sun { dt } else { 0.0 });
+            let jx = (halton((f % 8) + 1, 2) - 0.5) / (width as f32) * 2.0;
+            let jy = (halton((f % 8) + 1, 3) - 0.5) / (height as f32) * 2.0;
+            let cam = make_camera(eye, target, width, height, engine.elapsed_s, &cel, [jx, jy]);
+            let out = engine.step_frame(cam, dt, true, None, cel.phase)?;
+            sync_npc_scene_graph_children(&mut engine);
+            let gs = out.metrics.gpu_stream;
+            if f == 5 || f == 10 || f == 15 {
+                println!(
+                    "[{label}] f={f:2} | hour={:.4} | VSM req={} hit={} dirty={} pool={} | HiZ vis={} cull={} rec={}",
+                    cel.hour,
+                    gs.vsm_pages_requested,
+                    gs.vsm_cache_hits,
+                    gs.vsm_dirty_updates,
+                    gs.vsm_pool_used,
+                    gs.frustum_visible,
+                    gs.hiz_culled_pass1,
+                    gs.hiz_recovered_pass2,
+                );
+            }
+            frames.push(out.rgba8.unwrap());
+        }
+
+        let npix = (width * height) as usize;
+        let mut heat = vec![0u8; npix * 4];
+        let mut max_osc_pix = 0usize;
+        let mut severe_osc_pix = 0usize;
+        let mut max_jump = 0.0f32;
+        for p in 0..npix {
+            let mut osc_peak = 0.0f32;
+            let mut prev_l = 0.0f32;
+            let mut prev_dl = 0.0f32;
+            for (fi, fr) in frames.iter().enumerate() {
+                let i4 = p * 4;
+                let l = 0.2126 * fr[i4] as f32 + 0.7152 * fr[i4 + 1] as f32 + 0.0722 * fr[i4 + 2] as f32;
+                if fi >= 1 {
+                    let dl = l - prev_l;
+                    if fi >= 2 && dl * prev_dl < 0.0 {
+                        let amp = dl.abs().min(prev_dl.abs());
+                        osc_peak = osc_peak.max(amp);
+                    }
+                    prev_dl = dl;
+                }
+                prev_l = l;
+            }
+            if osc_peak > 8.0 {
+                max_osc_pix += 1;
+            }
+            if osc_peak > 22.0 {
+                severe_osc_pix += 1;
+            }
+            max_jump = max_jump.max(osc_peak);
+            let i4 = p * 4;
+            // Background dim grayscale of reference frame + bright RED/YELLOW overlay for oscillating pixels!
+            let base = (prev_l * 0.25) as u8;
+            if osc_peak > 6.0 {
+                let amp = (osc_peak * 6.0).min(255.0) as u8;
+                heat[i4] = 255;
+                heat[i4 + 1] = amp.saturating_sub(80);
+                heat[i4 + 2] = 0;
+                heat[i4 + 3] = 255;
+            } else {
+                heat[i4] = base;
+                heat[i4 + 1] = base;
+                heat[i4 + 2] = base;
+                heat[i4 + 3] = 255;
+            }
+        }
+        println!(
+            "==> [{label}] Oscillating >8/255: {:.2}% ({max_osc_pix} px) | Severe >22/255: {:.2}% ({severe_osc_pix} px) | Peak osc: {max_jump:.1}/255",
+            max_osc_pix as f64 * 100.0 / npix as f64,
+            severe_osc_pix as f64 * 100.0 / npix as f64,
+        );
+        image::RgbaImage::from_raw(width, height, heat)
+            .unwrap()
+            .save(out_dir.join(format!("heatmap_{label}.png")))?;
+        image::RgbaImage::from_raw(width, height, frames[8].clone())
+            .unwrap()
+            .save(out_dir.join(format!("frame8_{label}.png")))?;
+        image::RgbaImage::from_raw(width, height, frames[9].clone())
+            .unwrap()
+            .save(out_dir.join(format!("frame9_{label}.png")))?;
+    }
     Ok(())
 }
 
@@ -420,6 +564,14 @@ fn run_video_capture(
     let mut total_chunks_loaded = 0u64;
     let mut total_chunks_unloaded = 0u64;
     let mut total_contacts = 0u64;
+    let mut prev_luma: Option<f64> = None;
+    let mut prev_shadow_band: Option<f64> = None;
+    let mut max_luma_jump = 0.0f64;
+    let mut max_luma_jump_frame = 0u32;
+    let mut max_dark_jump = 0.0f64;
+    let mut max_dark_jump_frame = 0u32;
+    let mut luma_spikes = 0u32;
+    let mut sum_luma_delta = 0.0f64;
     let t_rec = Instant::now();
 
     for f in 0..total_frames {
@@ -443,6 +595,44 @@ fn run_video_capture(
         total_chunks_unloaded += engine.world.last_streaming_stats.chunks_unloaded_this_frame as u64;
 
         let rgba = outcome.rgba8.expect("readback RGBA8 frame");
+
+        // Measure frame-to-frame temporal lighting & shadow stability directly on rendered RGBA8 pixels!
+        let mut luma_sum = 0.0f64;
+        let mut dark_count = 0u64;
+        let mut samples = 0u64;
+        for px in rgba.chunks_exact(4).step_by(17) {
+            let y = 0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64;
+            luma_sum += y;
+            if y < 64.0 {
+                dark_count += 1;
+            }
+            samples += 1;
+        }
+        let mean_luma = luma_sum / samples.max(1) as f64;
+        let dark_frac = (dark_count as f64 * 100.0) / samples.max(1) as f64;
+        if let (Some(pl), Some(pd)) = (prev_luma, prev_shadow_band) {
+            let dl = (mean_luma - pl).abs();
+            let dd = (dark_frac - pd).abs();
+            sum_luma_delta += dl;
+            if dl > max_luma_jump {
+                max_luma_jump = dl;
+                max_luma_jump_frame = f;
+            }
+            if dd > max_dark_jump {
+                max_dark_jump = dd;
+                max_dark_jump_frame = f;
+            }
+            if dl > 2.5 || dd > 1.8 {
+                luma_spikes += 1;
+                println!(
+                    "  [TEMPORAL WARN] Frame {:4}: dLuma={:.2} ({:.1}->{:.1}), dShadowFrac={:.2}% ({:.1}%->{:.1}%)",
+                    f, dl, pl, mean_luma, dd, pd, dark_frac
+                );
+            }
+        }
+        prev_luma = Some(mean_luma);
+        prev_shadow_band = Some(dark_frac);
+
         recorder.push_rgba8_frame(&rgba)?;
 
         // Save 7 representative keyframe PNGs across the tour for visual QA
@@ -458,7 +648,7 @@ fn run_video_capture(
         if f % 45 == 0 || f + 1 == total_frames {
             let st = engine.world.last_streaming_stats;
             println!(
-                "Frame {:4}/{:4} ({:5.1}%) | {:05.2}h ({:<12}) | GT {:4.1} RT {:4.1} RHI {:4.1}ms | {:.2}M tris | Chunks A:{} D:{} P:{} U:{} | Ent {}",
+                "Frame {:4}/{:4} ({:5.1}%) | {:05.2}h ({:<12}) | GT {:4.1} RT {:4.1} RHI {:4.1}ms | {:.2}M tris | Chunks A:{} D:{} P:{} U:{} | Ent {} (Skel:{} Vox:{})",
                 f + 1,
                 total_frames,
                 progress * 100.0,
@@ -473,6 +663,8 @@ fn run_video_capture(
                 st.proxy_chunks,
                 st.unloaded_blueprints,
                 st.total_entities,
+                outcome.metrics.skeletal_foliage_entities,
+                outcome.metrics.voxel_foliage_entities,
             );
         }
     }
@@ -499,6 +691,15 @@ fn run_video_capture(
     println!(
         "Live World Activity: {} Cross-Chunk Migrations | {} Chunk Upgrades / {} Downgrades | {} Physics Contacts",
         total_migrations, total_chunks_loaded, total_chunks_unloaded, total_contacts
+    );
+    println!(
+        "Temporal Stability : Avg dLuma {:.3}/255 | Max dLuma {:.2}/255 (f={}) | Max dShadowFrac {:.2}% (f={}) | Spikes: {}",
+        sum_luma_delta / (total_frames.saturating_sub(1).max(1) as f64),
+        max_luma_jump,
+        max_luma_jump_frame,
+        max_dark_jump,
+        max_dark_jump_frame,
+        luma_spikes
     );
     Ok(())
 }

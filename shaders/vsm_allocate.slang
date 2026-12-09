@@ -76,7 +76,17 @@ void cs_main(uint lane : SV_GroupIndex) {
 
         uint old = sOldSlot[id];
         bool cache_valid = (old != 0u) && (tags[old - 1u].w == f.levels[level].w);
-        if (admitted >= cap || (!cache_valid && updates >= f.limits.w)) {
+        if (admitted >= cap) {
+            continue;
+        }
+        if (!cache_valid && updates >= f.limits.w) {
+            // Never unmap an already-resident page when update budget is saturated (eliminates flashing holes!)
+            if (old != 0u) {
+                admitted++;
+                sUsed[old - 1u] = 1u;
+                mapping[id] = old;
+                hits++;
+            }
             continue;
         }
         admitted++;

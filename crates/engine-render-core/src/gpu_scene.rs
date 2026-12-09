@@ -337,9 +337,9 @@ impl FrameRenderTargets {
         )?;
         let vsm_pool = GpuImage::new_2d(
             Arc::clone(&device),
-            "VsmPhysicalPool_2048x1024",
+            "VsmPhysicalPool_2048x2048",
             2048,
-            1024,
+            2048,
             vk::Format::R32_SFLOAT,
             compute_s_u,
             vk::ImageAspectFlags::COLOR,
@@ -616,6 +616,8 @@ pub struct GpuSceneCache {
     pub last_gpu_feedback: GpuFeedbackPacket,
     pub draw_batches: Vec<DrawBatch>,
     pub active_instance_count: u32,
+    pub active_skeletal_foliage_count: u32,
+    pub active_voxel_foliage_count: u32,
     pub active_light_count: u32,
     pub total_triangles_drawn: u64,
 }
@@ -778,8 +780,8 @@ impl GpuSceneCache {
 
         let vsm_tags_buf = GpuBuffer::new(
             Arc::clone(&device),
-            "VsmPersistentTags",
-            128 * 16,
+            "VsmPersistentTags256",
+            256 * 16,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
@@ -792,8 +794,8 @@ impl GpuSceneCache {
         )?;
         let vsm_dirty_buf = GpuBuffer::new(
             Arc::clone(&device),
-            "VsmDirtyList128",
-            128 * 8,
+            "VsmDirtyList256",
+            256 * 8,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
@@ -828,6 +830,8 @@ impl GpuSceneCache {
             last_gpu_feedback: GpuFeedbackPacket::default(),
             draw_batches: Vec::new(),
             active_instance_count: 0,
+            active_skeletal_foliage_count: 0,
+            active_voxel_foliage_count: 0,
             active_light_count: 0,
             total_triangles_drawn: 0,
         })
@@ -1219,6 +1223,8 @@ impl GpuSceneCache {
         // 2. Ensure all referenced meshes are uploaded & coalesce instances into GPU indirect batches
         let mut gpu_instances = Vec::with_capacity(snapshot.items.len());
         self.draw_batches.clear();
+        let mut skeletal_foliage_cnt = 0u32;
+        let mut voxel_foliage_cnt = 0u32;
         let mut cur_mesh: Option<(AssetId, vk::Buffer, u32, bool, bool, bool)> = None;
         let mut batch_start = 0u32;
 
@@ -1233,10 +1239,12 @@ impl GpuSceneCache {
             };
             let mat_idx = mat_map.get(&item.material.id).copied().unwrap_or(0);
             let mut flags = 0u32;
-            if item.tags.contains(EntityTags::WIND_ANIMATED)
-                || item.tags.contains(EntityTags::VOXEL_FOLIAGE)
-            {
+            if item.tags.contains(EntityTags::VOXEL_FOLIAGE) {
                 flags |= 1;
+                voxel_foliage_cnt += 1;
+            } else if item.tags.contains(EntityTags::WIND_ANIMATED) {
+                flags |= 1;
+                skeletal_foliage_cnt += 1;
             }
             if item.tags.contains(EntityTags::WATER_EFFECT) {
                 flags |= 2;
@@ -1354,6 +1362,8 @@ impl GpuSceneCache {
             }
         }
         self.active_instance_count = gpu_instances.len() as u32;
+        self.active_skeletal_foliage_count = skeletal_foliage_cnt;
+        self.active_voxel_foliage_count = voxel_foliage_cnt;
 
         // Pre-seed indirect draw buffers (`instance_count = 0`; GPU compute culling atomically increments!)
         let init_indirect: Vec<DrawIndexedIndirectCmd> = self

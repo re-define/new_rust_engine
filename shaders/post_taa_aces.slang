@@ -103,22 +103,22 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    if (pc.enable_taa != 0u && cam.screen_and_counts.w > 1u && !isSky) {
+    if (pc.enable_taa != 0u && cam.screen_and_counts.w > 1u) {
         float3 mean = m1 / 9.0;
         float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
-        float3 cmin = mean - sigma * 1.15;
-        float3 cmax = mean + sigma * 1.15;
+        float3 cmin = mean - sigma * 1.45;
+        float3 cmax = mean + sigma * 1.45;
 
-        float2 vel = gTextures[pc.motion_slot].Load(int3(tid.xy, 0)).rg;
+        float2 vel = isSky ? float2(0.0, 0.0) : gTextures[pc.motion_slot].Load(int3(tid.xy, 0)).rg;
         float2 prevUv = uv - vel;
         if (all(prevUv >= 0.001) && all(prevUv <= 0.999)) {
             float3 hist = sampleHistoryCatmullRom(pc.history_slot, prevUv, texSize);
             float3 clampedHist = clamp(reinhard(hist), cmin, cmax);
             float3 curTone = reinhard(curHdr);
-            // Velocity-adaptive blend: crisp during fast camera/NPC motion, smooth when still
+            // Velocity-adaptive blend: rock-steady subpixel AA when still, crisp during motion
             float speed = length(vel * texSize);
-            float baseAlpha = clamp(cam.jitter_and_flags.z, 0.14, 0.50);
-            float alpha = lerp(baseAlpha, 0.48, saturate(speed * 0.18));
+            float baseAlpha = clamp(cam.jitter_and_flags.z * 0.65, 0.10, 0.24);
+            float alpha = lerp(baseAlpha, 0.38, saturate(speed * 0.14));
             resolvedHdr = invReinhard(lerp(clampedHist, curTone, alpha));
         }
     }

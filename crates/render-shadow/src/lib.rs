@@ -375,7 +375,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.vsm_populate,
                 push_constants: bytemuck::bytes_of(&pop_pc).to_vec(),
-                groups: [16, 16, 48],
+                groups: [16, 16, 160],
             },
             false,
         );

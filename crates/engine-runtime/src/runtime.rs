@@ -104,6 +104,7 @@ pub struct EngineRuntime {
     last_physics_output: PhysicsOutputBuffer,
     prev_world_models: HashMap<EntityId, (DVec3, Mat4)>,
     prev_view_proj: Mat4,
+    prev_camera_world_pos: DVec3,
     npc_sim_active: HashMap<EntityId, bool>,
     npc_cached_skins: HashMap<EntityId, Vec<Mat4>>,
     pub registered_virtual_units: Vec<u32>,
@@ -195,6 +196,7 @@ impl EngineRuntime {
             last_physics_output: PhysicsOutputBuffer::default(),
             prev_world_models: HashMap::new(),
             prev_view_proj: Mat4::IDENTITY,
+            prev_camera_world_pos: DVec3::ZERO,
             npc_sim_active: HashMap::new(),
             npc_cached_skins: HashMap::new(),
             registered_virtual_units: Vec::new(),
@@ -739,12 +741,14 @@ impl EngineRuntime {
         self.physics_thread.submit_step(phys_in, dt)?;
 
         // 7. Extract completely immutable RenderSnapshot (Camera-Relative + 64B GpuLight + Skin palettes)
-        // Store UNJITTERED view_proj so TAA motion vectors are completely free of jitter contamination!
+        // Store UNJITTERED view_proj AND rebase previous frame's view_proj into CURRENT camera-relative
+        // coordinates so TAA motion vectors are 100% exact during camera translation!
         let cur_vp_unjittered = camera.proj_matrix_unjittered() * camera.view_matrix();
         let prev_vp = if self.frame_index == 1 {
             cur_vp_unjittered
         } else {
-            self.prev_view_proj
+            let cam_delta = (camera.world_pos - self.prev_camera_world_pos).as_vec3();
+            self.prev_view_proj * Mat4::from_translation(cam_delta)
         };
         // Append 32 hierarchical 4-bone Skeletal Foliage wind palettes (128 Mat4s = 8 KiB)
         // so all wind-animated trees & voxel canopies deform via GPU bones instead of vertex WPO!
@@ -765,6 +769,7 @@ impl EngineRuntime {
             self.selected_entity,
         );
         self.prev_view_proj = cur_vp_unjittered;
+        self.prev_camera_world_pos = camera.world_pos;
         let active_lights = snapshot.lights.len() as u32;
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;
 

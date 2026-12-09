@@ -75,7 +75,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 float far_p = f.cascade_params.w;
                 float eye_d = f.cascade_params.z;
                 float dist_from_eye = far_p - z_ndc * (far_p - near_p);
-                occluder_sun_z = f.view_center.w + eye_d - dist_from_eye;
+                // Far cascade texels are ~0.70m wide; apply a conservative slope-safe offset so
+                // hillside & roof texels backed by Far Cascade never show shadow acne shimmer!
+                occluder_sun_z = f.view_center.w + eye_d - dist_from_eye - 0.42;
             }
         }
     }

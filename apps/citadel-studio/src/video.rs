@@ -36,7 +36,7 @@ impl Mp4VideoRecorder {
             .bitrate(BitRate::from_bps(bitrate_bps.max(16_000_000)))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .rate_control_mode(RateControlMode::Quality)
-            .skip_frames(true);
+            .skip_frames(false);
         let encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg)
             .map_err(|e| anyhow::anyhow!("OpenH264 encoder init failed: {e:?}"))?;
 

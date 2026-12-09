@@ -106,9 +106,15 @@ const KOVIR_KEYS: &[TourKey] = &[
     },
     // Shot 4: Sweeping across the sparkling glacial Fjord Bay as Peninsula Citadel streams Proxy -> FullDetail!
     TourKey {
-        t: 0.82,
+        t: 0.80,
         eye: Vec3::new(-285.0, 48.0, -335.0),
         target: Vec3::new(-455.0, 32.0, -490.0),
+    },
+    // Clean high outer-orbit arc skirting outside the Peninsula Citadel towers (never clipping masonry!)
+    TourKey {
+        t: 0.90,
+        eye: Vec3::new(-385.0, 74.0, -605.0),
+        target: Vec3::new(-455.0, 28.0, -490.0),
     },
     // Shot 5: Grand Golden-Hour Panorama orbiting the Peninsula Citadel looking back across the 3.2km valley
     TourKey {

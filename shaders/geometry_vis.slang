@@ -260,14 +260,14 @@ FsOut fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
         float vox_cls = saturate(inp.uv.y);
         float3 bark_c = float3(0.16, 0.11, 0.07);
         float3 pine_c = mat.base_color.rgb * inp.tint.rgb;
-        float3 snow_c = float3(0.84, 0.89, 0.96);
+        float3 frost_c = lerp(pine_c * 1.25, float3(0.56, 0.64, 0.72), 0.52);
         float3 col = (vox_cls < 0.25)
             ? bark_c
-            : lerp(pine_c, snow_c, smoothstep(0.62, 0.96, vox_cls));
+            : lerp(pine_c, frost_c, smoothstep(0.72, 0.98, vox_cls));
         // Subtle world-space canopy variation so vast voxel forests never look repetitive
-        float var_n = 0.84 + 0.32 * vnoise2(abs_wp.xz * 0.045);
+        float var_n = 0.86 + 0.28 * vnoise2(abs_wp.xz * 0.045);
         albedo = col * vox_ao * var_n;
-        roughness = lerp(0.76, 0.34, smoothstep(0.62, 0.96, vox_cls));
+        roughness = lerp(0.78, 0.48, smoothstep(0.72, 0.98, vox_cls));
         metallic = 0.0;
     } else if (mat.tex_slots.y != 0xFFFFFFFFu) {
         albedo *= inp.pal_albedo;
