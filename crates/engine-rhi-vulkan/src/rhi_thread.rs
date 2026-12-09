@@ -23,7 +23,11 @@ pub struct RhiStats {
 enum RhiMsg {
     SubmitFrame {
         packet: RhiFramePacket,
+        target_tl: u64,
         completion: Option<Sender<Result<RhiStats>>>,
+    },
+    Flush {
+        done: Sender<Result<()>>,
     },
     Shutdown,
 }
@@ -41,8 +45,10 @@ fn unpack_extent(packed: u64) -> [u32; 2] {
 /// Dedicated RHI Thread owning Vulkan Primary Command Buffers, Queue Submission (`vkQueueSubmit2`),
 /// Dedicated Transfer DMA submission, Swapchain Present, and Timeline-gated Deferred Deletion.
 pub struct RhiThread {
+    device: Arc<VulkanDevice>,
     tx: Sender<RhiMsg>,
     completed_frame: Arc<AtomicU64>,
+    last_stats: Arc<std::sync::Mutex<RhiStats>>,
     /// Wait-free coalesced desired viewport extent `(width << 32) | height` (eliminates resize deadlock!).
     desired_extent: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
@@ -57,26 +63,30 @@ impl RhiThread {
         deletion_queue: Arc<DeferredDeletionQueue>,
         swapchain: Option<VulkanSwapchain>,
     ) -> Result<Self> {
-        let (tx, rx) = bounded::<RhiMsg>(MAX_FRAMES_IN_FLIGHT + 2);
+        let (tx, rx) = bounded::<RhiMsg>(MAX_FRAMES_IN_FLIGHT + 4);
         let completed_frame = Arc::new(AtomicU64::new(0));
         let completed_clone = Arc::clone(&completed_frame);
+        let last_stats = Arc::new(std::sync::Mutex::new(RhiStats::default()));
+        let stats_clone = Arc::clone(&last_stats);
         let init_ext = swapchain
             .as_ref()
             .map(|sc| pack_extent([sc.extent.width, sc.extent.height]))
             .unwrap_or(0);
         let desired_extent = Arc::new(AtomicU64::new(init_ext));
         let extent_clone = Arc::clone(&desired_extent);
+        let dev_clone = Arc::clone(&device);
 
         let join = thread::Builder::new()
             .name("engine-rhi-thread".into())
             .spawn(move || {
                 if let Err(e) = rhi_thread_loop(
-                    device,
+                    dev_clone,
                     bindless,
                     deletion_queue,
                     swapchain,
                     rx,
                     completed_clone,
+                    stats_clone,
                     extent_clone,
                 ) {
                     eprintln!("[RHI Thread] fatal error: {e:#}");
@@ -84,30 +94,59 @@ impl RhiThread {
             })?;
 
         Ok(Self {
+            device,
             tx,
             completed_frame,
+            last_stats,
             desired_extent,
             join: Some(join),
         })
     }
 
-    /// Submit a compiled `RhiFramePacket` asynchronously (3-frame pipelined mode).
-    pub fn submit_async(&self, packet: RhiFramePacket) -> Result<()> {
+    /// Submit a compiled `RhiFramePacket` asynchronously (true CPU/GPU pipelined mode).
+    /// Atomically allocates and returns the graphics timeline value that the GPU will signal
+    /// upon completing this frame, allowing RenderThread to track exact per-slot reuse safety
+    /// without stalling on the frame currently executing on the GPU!
+    pub fn submit_async(&self, packet: RhiFramePacket) -> Result<u64> {
+        let target_tl = self
+            .device
+            .graphics_timeline_value
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
         self.tx.send(RhiMsg::SubmitFrame {
             packet,
+            target_tl,
             completion: None,
         })?;
-        Ok(())
+        Ok(target_tl)
     }
 
-    /// Submit a compiled `RhiFramePacket` and wait for GPU completion (deterministic video capture / tests).
+    /// Submit a compiled `RhiFramePacket` and wait for GPU completion (deterministic readback / tests).
     pub fn submit_and_wait(&self, packet: RhiFramePacket) -> Result<RhiStats> {
+        let target_tl = self
+            .device
+            .graphics_timeline_value
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
         let (done_tx, done_rx) = bounded(1);
         self.tx.send(RhiMsg::SubmitFrame {
             packet,
+            target_tl,
             completion: Some(done_tx),
         })?;
         done_rx.recv()?
+    }
+
+    /// Drain all queued async packets and wait until the GPU completes the latest submitted frame.
+    pub fn flush(&self) -> Result<()> {
+        let (done_tx, done_rx) = bounded(1);
+        self.tx.send(RhiMsg::Flush { done: done_tx })?;
+        done_rx.recv()?
+    }
+
+    /// Latest RHI submission stats (non-blocking snapshot for pipelined telemetry).
+    pub fn latest_stats(&self) -> RhiStats {
+        *self.last_stats.lock().unwrap()
     }
 
     /// Lock-free, coalesced swapchain resize hint (never blocks UI or Game Thread during drag-resize).
@@ -130,6 +169,7 @@ impl Drop for RhiThread {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rhi_thread_loop(
     device: Arc<VulkanDevice>,
     bindless: Arc<BindlessHeap>,
@@ -137,6 +177,7 @@ fn rhi_thread_loop(
     mut swapchain: Option<VulkanSwapchain>,
     rx: Receiver<RhiMsg>,
     completed_frame: Arc<AtomicU64>,
+    last_stats: Arc<std::sync::Mutex<RhiStats>>,
     desired_extent: Arc<AtomicU64>,
 ) -> Result<()> {
     // Primary Command Pools per frame-in-flight for Graphics & Dedicated Transfer queues
@@ -145,16 +186,12 @@ fn rhi_thread_loop(
     let mut xfer_pools = [vk::CommandPool::null(); MAX_FRAMES_IN_FLIGHT];
     let mut xfer_cmds = [vk::CommandBuffer::null(); MAX_FRAMES_IN_FLIGHT];
     let mut img_avail_sems = [vk::Semaphore::null(); MAX_FRAMES_IN_FLIGHT];
-    let mut render_done_sems = [vk::Semaphore::null(); MAX_FRAMES_IN_FLIGHT];
+    // Per-swapchain-image render-finished semaphores (avoids reuse hazards under MAILBOX pipelining)
+    let mut render_done_sems: Vec<vk::Semaphore> = Vec::new();
     let mut slot_timelines = [0u64; MAX_FRAMES_IN_FLIGHT];
 
     for i in 0..MAX_FRAMES_IN_FLIGHT {
         img_avail_sems[i] = unsafe {
-            device
-                .device
-                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-        }?;
-        render_done_sems[i] = unsafe {
             device
                 .device
                 .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
@@ -195,16 +232,35 @@ fn rhi_thread_loop(
     }
 
     let mut total_submitted = 0u64;
+    let mut last_submitted_tl = 0u64;
     let mut need_recreate = false;
 
     while let Ok(msg) = rx.recv() {
         match msg {
             RhiMsg::Shutdown => break,
-            RhiMsg::SubmitFrame { packet, completion } => {
+            RhiMsg::Flush { done } => {
+                let res = if last_submitted_tl > 0 {
+                    device.wait_timeline(device.graphics_timeline, last_submitted_tl)
+                } else {
+                    Ok(())
+                };
+                if res.is_ok()
+                    && let Ok(done_tl) = device.completed_graphics_timeline()
+                {
+                    deletion_queue.collect(done_tl);
+                }
+                let _ = done.send(res);
+            }
+            RhiMsg::SubmitFrame {
+                packet,
+                target_tl,
+                completion,
+            } => {
                 let t0 = Instant::now();
                 let slot = (packet.frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
                 let res = (|| -> Result<RhiStats> {
-                    // Wait for this frame slot's previous GPU execution before reusing its primary pool
+                    // Wait ONLY for this frame slot's previous execution (Frame N - MAX_FRAMES_IN_FLIGHT),
+                    // NEVER blocking on Frame N - 1 which is currently executing on the GPU!
                     if slot_timelines[slot] > 0 {
                         device.wait_timeline(device.graphics_timeline, slot_timelines[slot])?;
                     }
@@ -531,10 +587,19 @@ fn rhi_thread_loop(
                         device.device.end_command_buffer(cmd)?;
                     }
 
-                    // 3. Submit via Vulkan 1.3 vkQueueSubmit2
-                    let next_tl =
-                        device.graphics_timeline_value.fetch_add(1, Ordering::AcqRel) + 1;
+                    // 3. Submit via Vulkan 1.3 vkQueueSubmit2 with GPU-side inter-frame timeline ordering!
+                    // Waiting on `last_submitted_tl` on the GPU queue guarantees zero race on shared
+                    // GBuffer/Shadow/TAA render targets while keeping CPU 100% non-blocking!
+                    let next_tl = target_tl;
                     let mut wait_infos = Vec::new();
+                    if last_submitted_tl > 0 {
+                        wait_infos.push(
+                            vk::SemaphoreSubmitInfo::default()
+                                .semaphore(device.graphics_timeline)
+                                .value(last_submitted_tl)
+                                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                        );
+                    }
                     if wait_transfer_val > 0 {
                         wait_infos.push(
                             vk::SemaphoreSubmitInfo::default()
@@ -550,6 +615,19 @@ fn rhi_thread_loop(
                                 .stage_mask(vk::PipelineStageFlags2::BLIT | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT),
                         );
                     }
+                    let present_sem = if let Some((img_idx, _, _)) = acquired_present {
+                        let need = (img_idx as usize) + 1;
+                        while render_done_sems.len() < need {
+                            render_done_sems.push(unsafe {
+                                device
+                                    .device
+                                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                            }?);
+                        }
+                        Some(render_done_sems[img_idx as usize])
+                    } else {
+                        None
+                    };
                     let cb_info = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
                     let mut sig_infos = vec![
                         vk::SemaphoreSubmitInfo::default()
@@ -557,10 +635,10 @@ fn rhi_thread_loop(
                             .value(next_tl)
                             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
                     ];
-                    if acquired_present.is_some() {
+                    if let Some(psem) = present_sem {
                         sig_infos.push(
                             vk::SemaphoreSubmitInfo::default()
-                                .semaphore(render_done_sems[slot])
+                                .semaphore(psem)
                                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
                         );
                     }
@@ -578,11 +656,10 @@ fn rhi_thread_loop(
                                 vk::Fence::null(),
                             )?;
                         }
-                        if let (Some((img_idx, _, _)), Some(sc)) =
-                            (acquired_present, swapchain.as_mut())
+                        if let (Some((img_idx, _, _)), Some(psem), Some(sc)) =
+                            (acquired_present, present_sem, swapchain.as_mut())
                         {
-                            match sc.present(device.graphics_queue, render_done_sems[slot], img_idx)
-                            {
+                            match sc.present(device.graphics_queue, psem, img_idx) {
                                 Ok(false) => {}
                                 Ok(true) | Err(_) => {
                                     // Defer recreate to next frame start outside queue_lock!
@@ -592,26 +669,26 @@ fn rhi_thread_loop(
                         }
                     }
                     slot_timelines[slot] = next_tl;
+                    last_submitted_tl = next_tl;
                     total_submitted += 1;
 
                     if completion.is_some() {
                         device.wait_timeline(device.graphics_timeline, next_tl)?;
                         completed_frame.store(packet.frame_index, Ordering::Release);
                     } else if let Ok(done_tl) = device.completed_graphics_timeline()
-                        && done_tl >= next_tl.saturating_sub(MAX_FRAMES_IN_FLIGHT as u64)
+                        && done_tl > 0
                     {
-                        completed_frame.store(
-                            packet.frame_index.saturating_sub(1),
-                            Ordering::Release,
-                        );
+                        completed_frame.store(done_tl, Ordering::Release);
                     }
 
-                    Ok(RhiStats {
+                    let stats = RhiStats {
                         last_submit_ms: t0.elapsed().as_secs_f32() * 1000.0,
                         total_frames_submitted: total_submitted,
                         secondary_cmdbufs_executed: secondary_executed,
                         transfer_copies_executed: transfer_copies,
-                    })
+                    };
+                    *last_stats.lock().unwrap() = stats;
+                    Ok(stats)
                 })();
 
                 if let Some(reply) = completion {
@@ -625,10 +702,12 @@ fn rhi_thread_loop(
     for i in 0..MAX_FRAMES_IN_FLIGHT {
         unsafe {
             device.device.destroy_semaphore(img_avail_sems[i], None);
-            device.device.destroy_semaphore(render_done_sems[i], None);
             device.device.destroy_command_pool(gfx_pools[i], None);
             device.device.destroy_command_pool(xfer_pools[i], None);
         }
+    }
+    for sem in render_done_sems {
+        unsafe { device.device.destroy_semaphore(sem, None) };
     }
     Ok(())
 }
@@ -830,5 +909,31 @@ mod tests {
         assert!((px[1] as i32 - 128).abs() <= 2);
         assert!((px[2] as i32 - 191).abs() <= 2);
         assert_eq!(px[3], 255);
+    }
+
+    #[test]
+    fn vulkan_pipelined_async_frames_in_flight() {
+        let device = VulkanDevice::new(false).expect("create Vulkan 1.3 device");
+        let bindless = BindlessHeap::new(Arc::clone(&device)).expect("create bindless heap");
+        let deletions = Arc::new(DeferredDeletionQueue::default());
+        let rhi = RhiThread::spawn(Arc::clone(&device), Arc::clone(&bindless), deletions, None)
+            .expect("spawn RHI thread");
+
+        let mut last_tl = 0u64;
+        for f in 1..=10u64 {
+            let pkt = RhiFramePacket {
+                frame_index: f,
+                transfer_copies: vec![],
+                passes: vec![],
+                present_swapchain_image: None,
+                present_blit_src: None,
+            };
+            let tl = rhi.submit_async(pkt).expect("async submit pipelined frame");
+            assert!(tl > last_tl);
+            last_tl = tl;
+        }
+        rhi.flush().expect("flush all pipelined frames");
+        assert!(device.completed_graphics_timeline().unwrap() >= last_tl);
+        assert_eq!(rhi.latest_stats().total_frames_submitted, 10);
     }
 }

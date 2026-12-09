@@ -88,6 +88,7 @@ pub struct EngineRuntime {
     pub world: World,
     pub assets: Arc<AssetRegistry>,
     pub workers: Arc<WorkerPool>,
+    pub render_workers: Arc<WorkerPool>,
     pub physics_thread: PhysicsThread,
     pub render_thread: RenderThread,
     pub render_config: RenderConfig,
@@ -113,6 +114,8 @@ pub struct EngineRuntime {
     pub viewport_extent: [u32; 2],
     pub camera_fly_speed: f32,
     pub console_log: Vec<String>,
+    last_frame_instant: Option<Instant>,
+    smoothed_wall_ms: f32,
 }
 
 impl EngineRuntime {
@@ -144,13 +147,19 @@ impl EngineRuntime {
         swapchain: Option<VulkanSwapchain>,
     ) -> Result<Self> {
         let assets = AssetRegistry::new();
-        let workers = Arc::new(WorkerPool::new("engine-worker", cfg.worker_threads));
+        // Dedicated Game WorkerPool & Render WorkerPool eliminate cross-stealing onto Vulkan CommandPools
+        // when GT(N+1) UAF evaluation overlaps concurrently with RT(N) Secondary Command Buffer recording!
+        let workers = Arc::new(WorkerPool::new("engine-game-worker", cfg.worker_threads));
+        let render_workers = Arc::new(WorkerPool::new(
+            "engine-render-worker",
+            cfg.worker_threads.clamp(2, 6),
+        ));
         let world = World::new(cfg.streaming, cfg.world_arena_mib)?;
         let physics_thread = PhysicsThread::spawn(RapierBackend::new())?;
         let render_thread = RenderThread::spawn(
             Arc::clone(&device),
             Arc::clone(&assets),
-            Arc::clone(&workers),
+            Arc::clone(&render_workers),
             cfg.width,
             cfg.height,
             swapchain,
@@ -170,6 +179,7 @@ impl EngineRuntime {
             world,
             assets,
             workers,
+            render_workers,
             physics_thread,
             render_thread,
             render_config: RenderConfig::default(),
@@ -195,7 +205,14 @@ impl EngineRuntime {
             viewport_extent: [cfg.width, cfg.height],
             camera_fly_speed: 24.0,
             console_log: vec![format!("Engine initialized on {gpu_name}")],
+            last_frame_instant: None,
+            smoothed_wall_ms: 16.6,
         })
+    }
+
+    /// Wait until all pipelined RenderThread + RhiThread + GPU frames have completed.
+    pub fn flush_gpu(&mut self) -> Result<()> {
+        self.render_thread.flush()
     }
 
     pub fn register_physics_body(&mut self, spawn: PhysicsBodySpawn) {
@@ -744,7 +761,9 @@ impl EngineRuntime {
         let active_lights = snapshot.lights.len() as u32;
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;
 
-        // 8. Dispatch immutable RenderSnapshot to dedicated Render Thread -> RHI Thread -> RTX 5070
+        // 8. Dispatch immutable RenderSnapshot to dedicated Render Thread -> RHI Thread -> GPU
+        //    In interactive / benchmark mode (`!readback_rgba`), this returns immediately after
+        //    harvesting Frame N-1's RT reply, so GT(N+1) runs in parallel with RT(N) & GPU(N-1)!
         let (metrics, rgba8) = self.render_thread.render_frame(
             snapshot,
             self.render_config,
@@ -752,10 +771,16 @@ impl EngineRuntime {
             readback_rgba,
         )?;
 
+        let now = Instant::now();
+        if let Some(prev) = self.last_frame_instant.replace(now) {
+            let wall_ms = (prev.elapsed().as_secs_f32() * 1000.0).clamp(0.5, 250.0);
+            self.smoothed_wall_ms = self.smoothed_wall_ms * 0.85 + wall_ms * 0.15;
+        }
+
         // 9. Publish wait-free TripleBuffer TelemetrySnapshot to gpui UI if attached
         if let Some(ref mut br) = bridge {
             let slot = br.telemetry_tx.write_slot_mut();
-            let frame_ms = (gt_ms + metrics.rt_ms + metrics.rhi.last_submit_ms).max(0.01);
+            let frame_ms = self.smoothed_wall_ms.max(0.1);
             *slot = TelemetrySnapshot {
                 frame_index: self.frame_index,
                 fps: 1000.0 / frame_ms,

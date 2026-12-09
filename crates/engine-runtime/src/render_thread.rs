@@ -1,6 +1,6 @@
 use anyhow::Result;
 use ash::vk;
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use engine_assets::AssetRegistry;
 use engine_jobs::WorkerPool;
 use engine_render_core::{
@@ -27,6 +27,7 @@ use std::time::Instant;
 #[derive(Clone, Debug, Default)]
 pub struct RenderThreadMetrics {
     pub rt_ms: f32,
+    pub gpu_wait_ms: f32,
     pub rhi: RhiStats,
     pub rdg: RdgCompileReport,
     pub gpu_stream: GpuStreamStats,
@@ -47,13 +48,20 @@ enum RtMsg {
         readback_rgba: bool,
         reply: Sender<Result<(RenderThreadMetrics, Option<Vec<u8>>)>>,
     },
+    Flush {
+        done: Sender<Result<()>>,
+    },
     Shutdown,
 }
 
 /// Dedicated Render Thread owning `GpuSceneCache`, `ModularRenderPipeline`, `GpuVirtualPageStreamer`,
-/// `WorkerCommandPools`, and dispatching compiled `RhiFramePacket`s to the dedicated `RhiThread`.
+/// `WorkerCommandPools`, and dispatching compiled `RhiFramePacket`s asynchronously to `RhiThread`
+/// so CPU (Game Thread + Render Thread) prepares Frame N+1 / N while the GPU executes Frame N-1!
 pub struct RenderThread {
     tx: Sender<RtMsg>,
+    /// 1-frame overlapped GT -> RT pipeline reply channel (bounded backpressure without GPU stall).
+    in_flight_reply: Option<Receiver<Result<(RenderThreadMetrics, Option<Vec<u8>>)>>>,
+    last_metrics: RenderThreadMetrics,
     /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
     desired_extent: Arc<std::sync::atomic::AtomicU64>,
     pub device_name: String,
@@ -116,9 +124,16 @@ impl RenderThread {
                     }
                 };
 
+                let mut slot_in_flight_tl = [0u64; MAX_FRAMES_IN_FLIGHT];
+
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         RtMsg::Shutdown => break,
+                        RtMsg::Flush { done } => {
+                            let res = rhi.flush();
+                            slot_in_flight_tl = [0; MAX_FRAMES_IN_FLIGHT];
+                            let _ = done.send(res);
+                        }
                         RtMsg::RegisterVirtualPackage {
                             unit_id,
                             pages_path,
@@ -149,6 +164,7 @@ impl RenderThread {
                                 &mut vstreamer,
                                 &rhi,
                                 &pipeline,
+                                &mut slot_in_flight_tl,
                                 &snapshot,
                                 &config,
                                 &requested_virtual_units,
@@ -159,12 +175,15 @@ impl RenderThread {
                         }
                     }
                 }
+                let _ = rhi.flush();
                 let _ = device.wait_idle();
             })?;
 
         init_rx.recv()??;
         Ok(Self {
             tx,
+            in_flight_reply: None,
+            last_metrics: RenderThreadMetrics::default(),
             desired_extent,
             device_name,
             join: Some(join),
@@ -184,27 +203,72 @@ impl RenderThread {
             .store(packed, std::sync::atomic::Ordering::Release);
     }
 
+    /// True 3-stage pipelined dispatch (`GT(N+1) || RT(N) || RHI(N) || GPU(N-1)`):
+    /// - When `readback_rgba == false`: collects Frame N-1's RT metrics and queues Frame N
+    ///   asynchronously, returning immediately so Game Thread prepares Frame N+1 while the GPU
+    ///   executes Frame N-1 / N!
+    /// - When `readback_rgba == true`: drains any prior in-flight frame, executes deterministically,
+    ///   and returns exact RGBA8 pixels.
     pub fn render_frame(
-        &self,
+        &mut self,
         snapshot: RenderSnapshot,
         config: RenderConfig,
         requested_virtual_units: Vec<u32>,
         readback_rgba: bool,
     ) -> Result<(RenderThreadMetrics, Option<Vec<u8>>)> {
+        if !readback_rgba {
+            let prev_metrics = if let Some(rx) = self.in_flight_reply.take() {
+                let (m, _) = rx.recv()??;
+                self.last_metrics = m.clone();
+                m
+            } else {
+                self.last_metrics.clone()
+            };
+            let (reply_tx, reply_rx) = bounded(1);
+            self.tx.send(RtMsg::RenderFrame {
+                snapshot,
+                config,
+                requested_virtual_units,
+                readback_rgba: false,
+                reply: reply_tx,
+            })?;
+            self.in_flight_reply = Some(reply_rx);
+            return Ok((prev_metrics, None));
+        }
+
+        // Synchronous readback path (video capture): drain previous pipelined frame first
+        if let Some(rx) = self.in_flight_reply.take() {
+            let (m, _) = rx.recv()??;
+            self.last_metrics = m;
+        }
         let (reply_tx, reply_rx) = bounded(1);
         self.tx.send(RtMsg::RenderFrame {
             snapshot,
             config,
             requested_virtual_units,
-            readback_rgba,
+            readback_rgba: true,
             reply: reply_tx,
         })?;
-        reply_rx.recv()?
+        let (m, rgba) = reply_rx.recv()??;
+        self.last_metrics = m.clone();
+        Ok((m, rgba))
+    }
+
+    /// Drain all in-flight RenderThread + RhiThread + GPU pipelined frames cleanly.
+    pub fn flush(&mut self) -> Result<()> {
+        if let Some(rx) = self.in_flight_reply.take() {
+            let (m, _) = rx.recv()??;
+            self.last_metrics = m;
+        }
+        let (done_tx, done_rx) = bounded(1);
+        self.tx.send(RtMsg::Flush { done: done_tx })?;
+        done_rx.recv()?
     }
 }
 
 impl Drop for RenderThread {
     fn drop(&mut self) {
+        let _ = self.flush();
         let _ = self.tx.send(RtMsg::Shutdown);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -234,15 +298,27 @@ fn execute_render_frame(
     vstreamer: &mut GpuVirtualPageStreamer,
     rhi: &RhiThread,
     pipeline: &ModularRenderPipeline,
+    slot_in_flight_tl: &mut [u64; MAX_FRAMES_IN_FLIGHT],
     snapshot: &RenderSnapshot,
     config: &RenderConfig,
     requested_virtual_units: &[u32],
     readback_rgba: bool,
     has_swapchain: bool,
 ) -> Result<(RenderThreadMetrics, Option<Vec<u8>>)> {
-    let t0 = Instant::now();
     let frame_slot = (snapshot.frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
     workers.set_frame_index(snapshot.frame_index);
+
+    // 0. Wait ONLY for THIS frame slot's previous GPU execution (Frame N - MAX_FRAMES_IN_FLIGHT),
+    //    NEVER waiting for Frame N - 1 currently executing on the GPU!
+    //    This guarantees `frame_bufs[frame_slot]` and `cmd_pools[frame_slot]` are free to overwrite
+    //    while the GPU is busy rendering Frame N - 1 in parallel.
+    let t_wait = Instant::now();
+    if slot_in_flight_tl[frame_slot] > 0 {
+        device.wait_timeline(device.graphics_timeline, slot_in_flight_tl[frame_slot])?;
+    }
+    let gpu_wait_ms = t_wait.elapsed().as_secs_f32() * 1000.0;
+
+    let t0 = Instant::now();
 
     // 1. Tick 64 KiB GPU Virtual Page Streamer -> produces Dedicated Transfer Queue DMA copies
     let completed_tl = device.completed_graphics_timeline()?;
@@ -417,18 +493,24 @@ fn execute_render_frame(
 
     let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
-    // 7. Submit RhiFramePacket to dedicated RHI Thread
-    let rhi_stats = rhi.submit_and_wait(packet)?;
-
-    let rgba = if readback_rgba {
-        Some(gpu_scene.targets.readback_rgba8.read_mapped()?.to_vec())
+    // 7. Dispatch compiled RhiFramePacket to dedicated RHI Thread:
+    //    - Pipelined interactive/benchmark mode (`!readback_rgba`): async submit (zero GPU stall!)
+    //    - Deterministic readback mode (`readback_rgba`): synchronous GPU completion for exact RGBA8
+    let (rhi_stats, rgba) = if readback_rgba {
+        let stats = rhi.submit_and_wait(packet)?;
+        slot_in_flight_tl[frame_slot] = 0;
+        let bytes = gpu_scene.targets.readback_rgba8.read_mapped()?.to_vec();
+        (stats, Some(bytes))
     } else {
-        None
+        let target_tl = rhi.submit_async(packet)?;
+        slot_in_flight_tl[frame_slot] = target_tl;
+        (rhi.latest_stats(), None)
     };
 
     Ok((
         RenderThreadMetrics {
             rt_ms,
+            gpu_wait_ms,
             rhi: rhi_stats,
             rdg: rdg_report,
             gpu_stream: vstreamer.stats,

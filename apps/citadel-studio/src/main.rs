@@ -225,18 +225,20 @@ fn run_benchmark(
     );
 
     let dt = 1.0 / 60.0;
-    // Warmup 10 frames so pipelines, meshes, mipmaps & streaming settle
+    // Warmup 10 frames so pipelines, meshes, mipmaps & streaming settle, then flush cleanly before timing
     for w in 0..10 {
         let cel = light_rig.update_day_night(&mut engine, dt);
         let (eye, target) = scene.sample_camera(0.0);
         let cam = make_camera(eye, target, width, height, w as f32 * dt, &cel, [0.0, 0.0]);
         let _ = engine.step_frame(cam, dt, false, None, cel.phase)?;
     }
+    engine.flush_gpu()?;
 
     let t0 = Instant::now();
     let mut sum_gt = 0.0f64;
     let mut sum_rt = 0.0f64;
     let mut sum_rhi = 0.0f64;
+    let mut sum_gpu_wait = 0.0f64;
     let mut sum_tris = 0u64;
     let mut sum_contacts = 0u64;
     let mut sum_migrations = 0u64;
@@ -255,12 +257,15 @@ fn run_benchmark(
         sum_gt += out.gt_ms as f64;
         sum_rt += out.metrics.rt_ms as f64;
         sum_rhi += out.metrics.rhi.last_submit_ms as f64;
+        sum_gpu_wait += out.metrics.gpu_wait_ms as f64;
         sum_tris += out.metrics.triangles_drawn;
         sum_contacts += out.contacts_this_frame as u64;
         sum_migrations += engine.world.last_streaming_stats.migrations_this_frame as u64;
         sum_chunks_loaded += engine.world.last_streaming_stats.chunks_loaded_this_frame as u64;
         sum_chunks_unloaded += engine.world.last_streaming_stats.chunks_unloaded_this_frame as u64;
     }
+    // Wait for all in-flight pipelined frames to complete on GPU before stopping the benchmark clock!
+    engine.flush_gpu()?;
 
     let wall_s = t0.elapsed().as_secs_f64();
     let n = frames.max(1) as f64;
@@ -268,10 +273,14 @@ fn run_benchmark(
     let avg_gt = sum_gt / n;
     let avg_rt = sum_rt / n;
     let avg_rhi = sum_rhi / n;
+    let avg_gpu_wait = sum_gpu_wait / n;
     let avg_tris = sum_tris as f64 / n;
-    println!("=== Benchmark Results ({frames} frames, zero readback) ===");
+    println!("=== Benchmark Results ({frames} frames, pipelined GT||RT||RHI||GPU, zero readback) ===");
     println!("Wall Throughput : {:.1} FPS ({:.2} ms/frame over {:.2}s)", wall_fps, wall_s * 1000.0 / n, wall_s);
-    println!("Stage Timings   : GT {:.2} ms | RT {:.2} ms | RHI+GPU {:.2} ms", avg_gt, avg_rt, avg_rhi);
+    println!(
+        "Stage Timings   : GT {:.2} ms | RT {:.2} ms | RHI submit {:.2} ms | GPU slot-wait {:.2} ms",
+        avg_gt, avg_rt, avg_rhi, avg_gpu_wait
+    );
     println!("Geometry Load   : {:.2}M tris/frame (main pass) | {:.2}M tris/frame (main + shadow)", avg_tris / 1e6, avg_tris * 2.0 / 1e6);
     println!(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
@@ -695,6 +704,7 @@ fn run_interactive_studio(
                 }
                 sync_npc_scene_graph_children(&mut engine);
             }
+            let _ = engine.flush_gpu();
         })?;
 
     engine_ui::launch_gpui_studio(ui_bridge, move |vp| {

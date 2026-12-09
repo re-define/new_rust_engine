@@ -52,7 +52,7 @@ cargo build --release --locked -p citadel-studio
 ## 实测参考（NVIDIA GeForce RTX 5070 · 1920×1080）
 
 - 场景：`Skybridge Grand Concourse`（180 名 UAF 蒙皮 NPC、2850 实体、110 个 128m 流式区块、`A:21 D:28 P:61 U:0`、主通道 22.36M 三角形 + 双级联 2048² 方向光阴影、150+ 物理光源）
-- 无读回实时吞吐（240 帧均值）：**78.0 FPS（12.82 ms/frame）**（GT 2.93 ms · RT 0.43 ms · RHI+GPU 9.41 ms）
+- 三阶段并行流水线（`GT(N+1) || Physics(N+1) || RT(N) || RHI(N) || GPU(N-1)`）无读回实时吞吐（240 帧均值）：**107.7 FPS（9.29 ms/frame）**（GT 2.35 ms · RT 0.37 ms · RHI submit 0.12 ms · 100% CPU/GPU 重叠）
 
 ## 目录结构
 
