@@ -430,6 +430,43 @@ fn rhi_thread_loop(
                                         .device
                                         .cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
                                 }
+                                CompiledPassSubmit::ComputeDispatchIndirect {
+                                    barriers,
+                                    pipeline,
+                                    push_constants,
+                                    args_buffer,
+                                    args_offset,
+                                    ..
+                                } => {
+                                    record_barriers(&device.device, cmd, barriers);
+                                    device.device.cmd_bind_pipeline(
+                                        cmd,
+                                        vk::PipelineBindPoint::COMPUTE,
+                                        *pipeline,
+                                    );
+                                    device.device.cmd_bind_descriptor_sets(
+                                        cmd,
+                                        vk::PipelineBindPoint::COMPUTE,
+                                        bindless.pipeline_layout,
+                                        0,
+                                        &[bindless.set],
+                                        &[],
+                                    );
+                                    if !push_constants.is_empty() {
+                                        device.device.cmd_push_constants(
+                                            cmd,
+                                            bindless.pipeline_layout,
+                                            vk::ShaderStageFlags::ALL,
+                                            0,
+                                            push_constants,
+                                        );
+                                    }
+                                    device.device.cmd_dispatch_indirect(
+                                        cmd,
+                                        *args_buffer,
+                                        *args_offset,
+                                    );
+                                }
                                 CompiledPassSubmit::GraphicsSecondary {
                                     barriers,
                                     rendering,
@@ -500,6 +537,36 @@ fn rhi_thread_loop(
                                         *dst_buffer,
                                         &region,
                                     );
+                                }
+                                CompiledPassSubmit::FillBuffer {
+                                    barriers,
+                                    buffer,
+                                    value,
+                                    ..
+                                } => {
+                                    record_barriers(&device.device, cmd, barriers);
+                                    device.device.cmd_fill_buffer(
+                                        cmd,
+                                        *buffer,
+                                        0,
+                                        vk::WHOLE_SIZE,
+                                        *value,
+                                    );
+                                }
+                                CompiledPassSubmit::CopyBuffer {
+                                    barriers,
+                                    src,
+                                    dst,
+                                    size,
+                                    ..
+                                } => {
+                                    record_barriers(&device.device, cmd, barriers);
+                                    let reg = [vk::BufferCopy {
+                                        src_offset: 0,
+                                        dst_offset: 0,
+                                        size: *size,
+                                    }];
+                                    device.device.cmd_copy_buffer(cmd, *src, *dst, &reg);
                                 }
                             }
                         }

@@ -225,6 +225,21 @@ impl<'a> SecondaryRecorder<'a> {
         }
     }
 
+    /// GPU-driven `VK_EXT_mesh_shader` indirect mesh-task dispatch consuming `VkDrawMeshTasksIndirectCommandEXT`
+    /// populated by BVH + Cluster DAG + Two-Pass Hi-Z occlusion culling!
+    pub fn draw_mesh_tasks_indirect_ext(
+        &self,
+        mesh_fn: &ash::ext::mesh_shader::Device,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        unsafe {
+            mesh_fn.cmd_draw_mesh_tasks_indirect(self.cmd, buffer, offset, draw_count, stride);
+        }
+    }
+
     pub fn finish(self) -> Result<vk::CommandBuffer> {
         unsafe { self.device.end_command_buffer(self.cmd)? };
         Ok(self.cmd)
@@ -303,6 +318,15 @@ pub enum CompiledPassSubmit {
         push_constants: Vec<u8>,
         groups: [u32; 3],
     },
+    /// GPU-driven indirect compute pass (`vkCmdDispatchIndirect`) for level-by-level BVH & Cluster DAG culling!
+    ComputeDispatchIndirect {
+        name: &'static str,
+        barriers: BarrierPlan,
+        pipeline: vk::Pipeline,
+        push_constants: Vec<u8>,
+        args_buffer: vk::Buffer,
+        args_offset: vk::DeviceSize,
+    },
     /// Image-to-buffer copy (used for offscreen video capture / GPU feedback readback).
     CopyImageToBuffer {
         name: &'static str,
@@ -316,6 +340,21 @@ pub enum CompiledPassSubmit {
     BarrierOnly {
         name: &'static str,
         barriers: BarrierPlan,
+    },
+    /// GPU-side fast buffer fill (`vkCmdFillBuffer`) for zeroing `GpuOnly` atomic counters/args.
+    FillBuffer {
+        name: &'static str,
+        barriers: BarrierPlan,
+        buffer: vk::Buffer,
+        value: u32,
+    },
+    /// GPU-side buffer-to-buffer DMA copy (`vkCmdCopyBuffer`) for zero-stall `GpuOnly -> GpuToCpu` readback.
+    CopyBuffer {
+        name: &'static str,
+        barriers: BarrierPlan,
+        src: vk::Buffer,
+        dst: vk::Buffer,
+        size: vk::DeviceSize,
     },
 }
 

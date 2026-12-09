@@ -103,12 +103,27 @@ pub enum RdgPassKind {
         push_constants: Vec<u8>,
         groups: [u32; 3],
     },
+    ComputeIndirect {
+        pipeline: vk::Pipeline,
+        push_constants: Vec<u8>,
+        args_buffer: vk::Buffer,
+        args_offset: vk::DeviceSize,
+    },
     CopyImageToBuffer {
         src_image: RdgImageId,
         dst_buffer: vk::Buffer,
     },
     BufferBarrier {
         barriers: Vec<BufferBarrierDesc>,
+    },
+    FillBuffer {
+        buffer: vk::Buffer,
+        value: u32,
+    },
+    CopyBuffer {
+        src: vk::Buffer,
+        dst: vk::Buffer,
+        size: vk::DeviceSize,
     },
 }
 
@@ -282,6 +297,19 @@ impl RdgBuilder {
                     push_constants,
                     groups,
                 }),
+                RdgPassKind::ComputeIndirect {
+                    pipeline,
+                    push_constants,
+                    args_buffer,
+                    args_offset,
+                } => compiled.push(CompiledPassSubmit::ComputeDispatchIndirect {
+                    name: pass.name,
+                    barriers,
+                    pipeline,
+                    push_constants,
+                    args_buffer,
+                    args_offset,
+                }),
                 RdgPassKind::CopyImageToBuffer {
                     src_image,
                     dst_buffer,
@@ -303,6 +331,23 @@ impl RdgBuilder {
                     compiled.push(CompiledPassSubmit::BarrierOnly {
                         name: pass.name,
                         barriers,
+                    });
+                }
+                RdgPassKind::FillBuffer { buffer, value } => {
+                    compiled.push(CompiledPassSubmit::FillBuffer {
+                        name: pass.name,
+                        barriers,
+                        buffer,
+                        value,
+                    });
+                }
+                RdgPassKind::CopyBuffer { src, dst, size } => {
+                    compiled.push(CompiledPassSubmit::CopyBuffer {
+                        name: pass.name,
+                        barriers,
+                        src,
+                        dst,
+                        size,
                     });
                 }
             }

@@ -3,6 +3,7 @@
 //! glTF 2.0 rigged characters/scenes, HDR/LDR textures, and procedural primitives.
 
 pub mod clod;
+pub mod dag_bvh;
 pub mod foliage;
 pub mod gltf_loader;
 pub mod io_service;
@@ -11,6 +12,12 @@ pub mod registry;
 pub mod types;
 
 pub use clod::{ClodArchive, ClodPagingMeta, ClodPlantBone, ClodPlantData, ClodStreams, load_clod_v2};
+pub use dag_bvh::{
+    BakedClusterDag, GROUP_FLAG_RESIDENT, GROUP_FLAG_VOXEL_REPLACEMENT, GpuBvhNode,
+    GpuClusterAsset, GpuClusterGroup, GpuMeshlet, GpuVoxelBrick, GpuVoxelCell, MAX_BVH_FANOUT,
+    MAX_MESHLET_TRIS, MAX_MESHLET_VERTS, MESHLET_FLAG_ROOT_FALLBACK, MESHLET_FLAG_SKINNED,
+    MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh,
+};
 pub use foliage::{
     FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, build_voxel_foliage_from_meshes,
     create_foliage_skeleton, evaluate_foliage_wind_palettes, skin_foliage_mesh,

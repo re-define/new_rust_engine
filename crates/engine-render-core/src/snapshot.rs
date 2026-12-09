@@ -73,7 +73,7 @@ pub struct GpuDrawInstance {
     pub tint: [f32; 4],
     pub bounds_sphere: [f32; 4],
     pub vertex_bda: u64,
-    pub index_bda: u64,
+    pub cluster_asset_bda: u64,
     pub material_idx: u32,
     pub entity_id_lo: u32,
     pub tags_lo: u32,

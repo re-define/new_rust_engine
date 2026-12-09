@@ -48,6 +48,20 @@ pub struct GpuStreamStats {
     pub vsm_cache_hits: u32,
     pub vsm_dirty_updates: u32,
     pub vsm_pool_used: u32,
+    /// Nanite-Grade Cluster DAG + 8-Way BVH + `VK_EXT_mesh_shader` + Sparse `4×4×4` Voxel Brick telemetry
+    pub mesh_shader_active: bool,
+    pub dag_assets_baked: u32,
+    pub dag_instances_active: u32,
+    pub bvh_nodes_visited: u32,
+    pub dag_groups_selected: u32,
+    pub tri_clusters_pass1: u32,
+    pub tri_clusters_hiz_culled: u32,
+    pub tri_clusters_recovered: u32,
+    pub voxel_bricks_rendered: u32,
+    pub effective_cluster_tris_main: u32,
+    pub effective_cluster_tris_shadow: u32,
+    pub shadow_near_clusters: u32,
+    pub shadow_far_clusters: u32,
 }
 
 #[derive(Clone, Debug)]

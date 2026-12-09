@@ -8,7 +8,9 @@ use crate::snapshot::{
 };
 use anyhow::Result;
 use ash::vk;
-use engine_assets::{AssetRegistry, MaterialAsset, MeshAsset, TextureAsset};
+use engine_assets::{
+    AssetRegistry, GpuClusterAsset, MaterialAsset, MeshAsset, TextureAsset, bake_mesh_dag_bvh,
+};
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_rhi_vulkan::{
     BindlessHeap, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, VulkanDevice,
@@ -18,10 +20,25 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Arc;
 
+/// GPU-resident Multi-Level QEM Cluster DAG + 8-Way Spatial BVH + Optional UE 5.7 `4×4×4` Voxel Bricks!
+pub struct GpuClusterMeshBuffers {
+    pub bvh_buf: GpuBuffer,
+    pub groups_buf: GpuBuffer,
+    pub meshlets_buf: GpuBuffer,
+    pub m_verts_buf: GpuBuffer,
+    pub m_tris_buf: GpuBuffer,
+    pub bricks_buf: Option<GpuBuffer>,
+    pub cells_buf: Option<GpuBuffer>,
+    /// 80-byte GPU POD `GpuClusterAsset` header addressed via `GpuDrawInstance.cluster_asset_bda`!
+    pub asset_desc_buf: GpuBuffer,
+    pub has_voxel_bricks: bool,
+}
+
 pub struct GpuMeshBuffers {
     pub vertex_buf: GpuBuffer,
     pub index_buf: GpuBuffer,
     pub index_count: u32,
+    pub cluster: Option<GpuClusterMeshBuffers>,
 }
 
 pub struct GpuTextureEntry {
@@ -36,6 +53,13 @@ pub struct RenderPipelines {
     pub geometry_vis: vk::Pipeline,
     pub geometry_outline_hull: vk::Pipeline,
     pub shadow_depth: vk::Pipeline,
+    /// Nanite-Grade Cluster DAG + 8-Way Spatial BVH + `VK_EXT_mesh_shader` + `4×4×4` Sparse Voxel Bricks!
+    pub cluster_instances: vk::Pipeline,
+    pub cluster_bvh: vk::Pipeline,
+    pub cluster_occlusion: vk::Pipeline,
+    pub cluster_mesh: vk::Pipeline,
+    pub brick_mesh: vk::Pipeline,
+    pub cluster_shadow_mesh: vk::Pipeline,
     pub vsm_mark: vk::Pipeline,
     pub vsm_allocate: vk::Pipeline,
     pub vsm_populate: vk::Pipeline,
@@ -89,6 +113,54 @@ impl RenderPipelines {
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::CULL_FRUSTUM_COMP)?;
         let hiz_build =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::HIZ_BUILD_COMP)?;
+        let cluster_instances = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::CLUSTER_INSTANCES_COMP,
+        )?;
+        let cluster_bvh =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::CLUSTER_BVH_COMP)?;
+        let cluster_occlusion = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::CLUSTER_OCCLUSION_COMP,
+        )?;
+        let (cluster_mesh, brick_mesh, cluster_shadow_mesh) = if device.supports_mesh_shader {
+            (
+                create_mesh_graphics_pipeline(
+                    &device,
+                    bindless.pipeline_layout,
+                    shaders::CLUSTER_MESH_MESH,
+                    Some(shaders::GEOMETRY_VIS_FRAG),
+                    &geom_formats,
+                    vk::Format::D32_SFLOAT,
+                    vk::CullModeFlags::NONE,
+                    true,
+                )?,
+                create_mesh_graphics_pipeline(
+                    &device,
+                    bindless.pipeline_layout,
+                    shaders::BRICK_MESH_MESH,
+                    Some(shaders::BRICK_FRAG_FRAG),
+                    &geom_formats,
+                    vk::Format::D32_SFLOAT,
+                    vk::CullModeFlags::NONE,
+                    true,
+                )?,
+                create_mesh_graphics_pipeline(
+                    &device,
+                    bindless.pipeline_layout,
+                    shaders::CLUSTER_SHADOW_MESH,
+                    None,
+                    &[],
+                    vk::Format::D32_SFLOAT,
+                    vk::CullModeFlags::NONE,
+                    true,
+                )?,
+            )
+        } else {
+            (vk::Pipeline::null(), vk::Pipeline::null(), vk::Pipeline::null())
+        };
         let vsm_mark =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_MARK_COMP)?;
         let vsm_allocate =
@@ -108,6 +180,12 @@ impl RenderPipelines {
             geometry_vis,
             geometry_outline_hull,
             shadow_depth,
+            cluster_instances,
+            cluster_bvh,
+            cluster_occlusion,
+            cluster_mesh,
+            brick_mesh,
+            cluster_shadow_mesh,
             vsm_mark,
             vsm_allocate,
             vsm_populate,
@@ -128,6 +206,12 @@ impl Drop for RenderPipelines {
             self.geometry_vis,
             self.geometry_outline_hull,
             self.shadow_depth,
+            self.cluster_instances,
+            self.cluster_bvh,
+            self.cluster_occlusion,
+            self.cluster_mesh,
+            self.brick_mesh,
+            self.cluster_shadow_mesh,
             self.vsm_mark,
             self.vsm_allocate,
             self.vsm_populate,
@@ -578,10 +662,27 @@ pub struct DynamicFrameBuffers {
     pub deferred_occ_buf: GpuBuffer,
     /// 5-Level Virtual Shadow Map clipmap descriptor for this frame.
     pub vsm_frame_buf: GpuBuffer,
-    /// 320-bit (`uint[10]`) screen-space VSM page request bitmask zeroed every frame.
+    /// 320-bit (`uint[10]`) screen-space VSM page request bitmask (GpuOnly VRAM, cleared via FillBuffer).
     pub vsm_wanted_buf: GpuBuffer,
-    /// 128-byte (`uint[32]`) GPU->CPU feedback & telemetry buffer read back on retired frame `N - 2`!
+    /// 128-byte (`uint[32]`) GPU->CPU feedback & telemetry buffer (GpuOnly VRAM for full-speed L2 atomics!)
     pub feedback_buf: GpuBuffer,
+    /// Host-visible 128-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
+    pub feedback_readback_buf: GpuBuffer,
+    /// GPU Cluster DAG + 8-Way Indirect BVH Traversal & `VK_EXT_mesh_shader` work queues
+    pub bvh_nodes_a_buf: GpuBuffer,
+    pub bvh_nodes_b_buf: GpuBuffer,
+    pub cluster_candidates_buf: GpuBuffer,
+    pub cluster_deferred_buf: GpuBuffer,
+    pub cluster_vis_pass1_buf: GpuBuffer,
+    pub cluster_vis_pass2_buf: GpuBuffer,
+    pub brick_vis_pass1_buf: GpuBuffer,
+    pub brick_vis_pass2_buf: GpuBuffer,
+    pub shadow_near_clusters_buf: GpuBuffer,
+    pub shadow_far_clusters_buf: GpuBuffer,
+    /// 256-byte (`uint[64]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
+    pub cluster_args_buf: GpuBuffer,
+    /// Host-visible 256-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
+    pub cluster_args_readback_buf: GpuBuffer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -614,6 +715,10 @@ pub struct GpuSceneCache {
     pub vsm_args_buf: GpuBuffer,
     /// Latest zero-stall GPU->CPU feedback packet retired from frame `N - 2`.
     pub last_gpu_feedback: GpuFeedbackPacket,
+    /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + Mesh Shader counters retired from frame `N - 2`.
+    pub last_cluster_args: [u32; 64],
+    pub dag_assets_baked: u32,
+    pub active_dag_instance_count: u32,
     pub draw_batches: Vec<DrawBatch>,
     pub active_instance_count: u32,
     pub active_skeletal_foliage_count: u32,
@@ -628,6 +733,10 @@ impl GpuSceneCache {
     pub const MAX_LIGHTS: usize = 512;
     pub const MAX_MATERIALS: usize = 1_024;
     pub const MAX_SKIN_MATRICES: usize = 262_144;
+    pub const MAX_BVH_QUEUE: usize = 262_144;
+    pub const MAX_CLUSTERS: usize = 262_144;
+    pub const MAX_BRICK_JOBS: usize = 131_072;
+    pub const MAX_SHADOW_CLUSTERS: usize = 262_144;
 
     pub fn new(
         device: Arc<VulkanDevice>,
@@ -751,26 +860,122 @@ impl GpuSceneCache {
                     usage,
                     MemoryLocation::CpuToGpu,
                 )?,
-                vsm_wanted_buf: {
+                vsm_wanted_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("VsmWanted_{slot}"),
+                    40,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuOnly,
+                )?,
+                feedback_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("GpuFeedback_{slot}"),
+                    std::mem::size_of::<GpuFeedbackPacket>() as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::TRANSFER_SRC,
+                    MemoryLocation::GpuOnly,
+                )?,
+                feedback_readback_buf: {
                     let mut b = GpuBuffer::new(
                         Arc::clone(&device),
-                        &format!("VsmWanted_{slot}"),
-                        40,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
-                        MemoryLocation::CpuToGpu,
-                    )?;
-                    b.write_mapped(0, &[0u8; 40])?;
-                    b
-                },
-                feedback_buf: {
-                    let mut b = GpuBuffer::new(
-                        Arc::clone(&device),
-                        &format!("GpuFeedback_{slot}"),
+                        &format!("GpuFeedbackReadback_{slot}"),
                         std::mem::size_of::<GpuFeedbackPacket>() as u64,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        vk::BufferUsageFlags::TRANSFER_DST,
                         MemoryLocation::GpuToCpu,
                     )?;
                     b.write_mapped(0, &[0u8; 128])?;
+                    b
+                },
+                bvh_nodes_a_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("BvhNodesA_{slot}"),
+                    (Self::MAX_BVH_QUEUE * 8) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                bvh_nodes_b_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("BvhNodesB_{slot}"),
+                    (Self::MAX_BVH_QUEUE * 8) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                cluster_candidates_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("ClusterCandidates_{slot}"),
+                    (Self::MAX_CLUSTERS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                cluster_deferred_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("ClusterDeferred_{slot}"),
+                    (Self::MAX_CLUSTERS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                cluster_vis_pass1_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("ClusterVisP1_{slot}"),
+                    (Self::MAX_CLUSTERS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                cluster_vis_pass2_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("ClusterVisP2_{slot}"),
+                    (Self::MAX_CLUSTERS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                brick_vis_pass1_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("BrickVisP1_{slot}"),
+                    (Self::MAX_BRICK_JOBS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                brick_vis_pass2_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("BrickVisP2_{slot}"),
+                    (Self::MAX_BRICK_JOBS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                shadow_near_clusters_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("ShadowNearClusters_{slot}"),
+                    (Self::MAX_SHADOW_CLUSTERS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                shadow_far_clusters_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("ShadowFarClusters_{slot}"),
+                    (Self::MAX_SHADOW_CLUSTERS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                cluster_args_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("ClusterArgs_{slot}"),
+                    256,
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::INDIRECT_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::TRANSFER_SRC,
+                    MemoryLocation::GpuOnly,
+                )?,
+                cluster_args_readback_buf: {
+                    let mut b = GpuBuffer::new(
+                        Arc::clone(&device),
+                        &format!("ClusterArgsReadback_{slot}"),
+                        256,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                        MemoryLocation::GpuToCpu,
+                    )?;
+                    b.write_mapped(0, &[0u8; 256])?;
                     b
                 },
             })
@@ -828,6 +1033,9 @@ impl GpuSceneCache {
             vsm_dirty_buf,
             vsm_args_buf,
             last_gpu_feedback: GpuFeedbackPacket::default(),
+            last_cluster_args: [0u32; 64],
+            dag_assets_baked: 0,
+            active_dag_instance_count: 0,
             draw_batches: Vec::new(),
             active_instance_count: 0,
             active_skeletal_foliage_count: 0,
@@ -841,9 +1049,19 @@ impl GpuSceneCache {
         &mut self,
         id: AssetId,
         assets: &AssetRegistry,
-    ) -> Result<Option<(u64, vk::Buffer, u32)>> {
+    ) -> Result<Option<(u64, vk::Buffer, u32, u64)>> {
         if let Some(m) = self.meshes.get(&id) {
-            return Ok(Some((m.vertex_buf.device_address, m.index_buf.handle, m.index_count)));
+            let ca_bda = m
+                .cluster
+                .as_ref()
+                .map(|c| c.asset_desc_buf.device_address)
+                .unwrap_or(0);
+            return Ok(Some((
+                m.vertex_buf.device_address,
+                m.index_buf.handle,
+                m.index_count,
+                ca_bda,
+            )));
         }
         let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
             return Ok(None);
@@ -912,7 +1130,8 @@ impl GpuSceneCache {
             MemoryLocation::GpuOnly,
         )?;
 
-        self.device.immediate_submit(|cmd| {
+        // Upload vertex + index buffers on the Dedicated Async Transfer Queue (zero graphics-queue stall!)
+        self.device.immediate_transfer_submit(|cmd| {
             let rv = [vk::BufferCopy {
                 src_offset: 0,
                 dst_offset: 0,
@@ -936,15 +1155,163 @@ impl GpuSceneCache {
         let v_bda = vertex_buf.device_address;
         let i_handle = index_buf.handle;
         let count = mesh.indices.len() as u32;
+
+        // Automatically bake Multi-Level Boundary-Locked QEM Cluster DAG + 8-Way Spatial BVH
+        // (+ UE 5.7 Sparse `4×4×4` Voxel Bricks for skeletal foliage!) whenever `VK_EXT_mesh_shader` is active!
+        let ln = mesh.name.to_ascii_lowercase();
+        let dag_eligible = self.device.supports_mesh_shader
+            && mesh.indices.len() >= 144
+            && !ln.starts_with("terr_")
+            && !ln.contains("terrain")
+            && !ln.contains("water")
+            && !ln.contains("voxel_")
+            && !ln.contains("proxy_")
+            && !ln.contains("river")
+            && !ln.contains("fjord")
+            && !ln.contains("lake");
+        let is_foliage = !ln.contains("stump")
+            && (ln.contains("spruce")
+                || ln.contains("pine")
+                || ln.contains("fir")
+                || ln.contains("conifer")
+                || ln.contains("canopy")
+                || ln.contains("fern")
+                || ln.contains("banyan")
+                || ln.contains("foliage")
+                || ln.contains("bush")
+                || ln.contains("leaf"));
+
+        let cluster = if dag_eligible {
+            if let Some(baked) = bake_mesh_dag_bvh(&mesh, is_foliage, Some((id.0 as u32) & 127)) {
+                let mut stages: Vec<GpuBuffer> = Vec::with_capacity(8);
+                let mut pending_copies: Vec<(vk::Buffer, vk::Buffer, u64)> = Vec::with_capacity(8);
+                let mut prep_gpu_buf = |label: &str, bytes: &[u8]| -> Result<GpuBuffer> {
+                    let sz = bytes.len().max(16) as u64;
+                    let mut stg = GpuBuffer::new(
+                        Arc::clone(&self.device),
+                        "StageDag",
+                        sz,
+                        vk::BufferUsageFlags::TRANSFER_SRC,
+                        MemoryLocation::CpuToGpu,
+                    )?;
+                    if !bytes.is_empty() {
+                        stg.write_mapped(0, bytes)?;
+                    }
+                    let dst = GpuBuffer::new(
+                        Arc::clone(&self.device),
+                        label,
+                        sz,
+                        vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+                        MemoryLocation::GpuOnly,
+                    )?;
+                    pending_copies.push((stg.handle, dst.handle, sz));
+                    stages.push(stg);
+                    Ok(dst)
+                };
+
+                let bvh_buf = prep_gpu_buf(
+                    &format!("DagBvh_{}", mesh.name),
+                    bytemuck::cast_slice(&baked.bvh_nodes),
+                )?;
+                let groups_buf = prep_gpu_buf(
+                    &format!("DagGrp_{}", mesh.name),
+                    bytemuck::cast_slice(&baked.groups),
+                )?;
+                let meshlets_buf = prep_gpu_buf(
+                    &format!("DagMsh_{}", mesh.name),
+                    bytemuck::cast_slice(&baked.meshlets),
+                )?;
+                let m_verts_buf = prep_gpu_buf(
+                    &format!("DagMV_{}", mesh.name),
+                    bytemuck::cast_slice(&baked.meshlet_vertices),
+                )?;
+                let m_tris_buf = prep_gpu_buf(
+                    &format!("DagMT_{}", mesh.name),
+                    bytemuck::cast_slice(&baked.meshlet_triangles),
+                )?;
+                let (bricks_buf, cells_buf) =
+                    if !baked.voxel_bricks.is_empty() && !baked.voxel_cells.is_empty() {
+                        (
+                            Some(prep_gpu_buf(
+                                &format!("DagBrk_{}", mesh.name),
+                                bytemuck::cast_slice(&baked.voxel_bricks),
+                            )?),
+                            Some(prep_gpu_buf(
+                                &format!("DagCel_{}", mesh.name),
+                                bytemuck::cast_slice(&baked.voxel_cells),
+                            )?),
+                        )
+                    } else {
+                        (None, None)
+                    };
+
+                let desc = GpuClusterAsset {
+                    vertices_bda: v_bda,
+                    bvh_bda: bvh_buf.device_address,
+                    groups_bda: groups_buf.device_address,
+                    meshlets_bda: meshlets_buf.device_address,
+                    meshlet_verts_bda: m_verts_buf.device_address,
+                    meshlet_tris_bda: m_tris_buf.device_address,
+                    bricks_bda: bricks_buf.as_ref().map(|b| b.device_address).unwrap_or(0),
+                    cells_bda: cells_buf.as_ref().map(|b| b.device_address).unwrap_or(0),
+                    bvh_node_count: baked.bvh_nodes.len() as u32,
+                    group_count: baked.groups.len() as u32,
+                    meshlet_count: baked.meshlets.len() as u32,
+                    bvh_depth: baked.bvh_depth,
+                };
+                let asset_desc_buf = prep_gpu_buf(
+                    &format!("DagDesc_{}", mesh.name),
+                    bytemuck::bytes_of(&desc),
+                )?;
+                // Submit ALL 8 DAG buffer copies in ONE Dedicated Async Transfer Queue DMA batch (zero graphics stall!)
+                self.device.immediate_transfer_submit(|cmd| unsafe {
+                    for &(src, dst, sz) in &pending_copies {
+                        self.device.device.cmd_copy_buffer(
+                            cmd,
+                            src,
+                            dst,
+                            &[vk::BufferCopy {
+                                src_offset: 0,
+                                dst_offset: 0,
+                                size: sz,
+                            }],
+                        );
+                    }
+                })?;
+                drop(stages);
+                self.dag_assets_baked += 1;
+                Some(GpuClusterMeshBuffers {
+                    bvh_buf,
+                    groups_buf,
+                    meshlets_buf,
+                    m_verts_buf,
+                    m_tris_buf,
+                    bricks_buf,
+                    cells_buf,
+                    asset_desc_buf,
+                    has_voxel_bricks: baked.has_voxel_bricks,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let ca_bda = cluster
+            .as_ref()
+            .map(|c| c.asset_desc_buf.device_address)
+            .unwrap_or(0);
         self.meshes.insert(
             id,
             GpuMeshBuffers {
                 vertex_buf,
                 index_buf,
                 index_count: count,
+                cluster,
             },
         );
-        Ok(Some((v_bda, i_handle, count)))
+        Ok(Some((v_bda, i_handle, count, ca_bda)))
     }
 
     pub fn ensure_texture_uploaded(&mut self, id: AssetId, assets: &AssetRegistry) -> Result<u32> {
@@ -1140,21 +1507,22 @@ impl GpuSceneCache {
     ) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
 
-        // 0. Zero-stall readback of GPU->CPU feedback packet from retired frame `N - 2`!
-        if snapshot.frame_index >= MAX_FRAMES_IN_FLIGHT as u64
-            && let Ok(bytes) = self.frame_bufs[slot].feedback_buf.read_mapped()
-            && bytes.len() >= std::mem::size_of::<GpuFeedbackPacket>()
-        {
-            self.last_gpu_feedback = *bytemuck::from_bytes::<GpuFeedbackPacket>(
-                &bytes[..std::mem::size_of::<GpuFeedbackPacket>()],
-            );
+        // 0. Zero-stall readback of GPU->CPU feedback & Cluster DAG counters from retired frame `N - 2`!
+        //    (Active atomic buffers live in pure `GpuOnly` GDDR7 VRAM and are cleared via `vkCmdFillBuffer`!)
+        if snapshot.frame_index >= MAX_FRAMES_IN_FLIGHT as u64 {
+            if let Ok(bytes) = self.frame_bufs[slot].feedback_readback_buf.read_mapped()
+                && bytes.len() >= std::mem::size_of::<GpuFeedbackPacket>()
+            {
+                self.last_gpu_feedback = *bytemuck::from_bytes::<GpuFeedbackPacket>(
+                    &bytes[..std::mem::size_of::<GpuFeedbackPacket>()],
+                );
+            }
+            if let Ok(cbytes) = self.frame_bufs[slot].cluster_args_readback_buf.read_mapped()
+                && cbytes.len() >= 256
+            {
+                self.last_cluster_args = *bytemuck::from_bytes::<[u32; 64]>(&cbytes[..256]);
+            }
         }
-        self.frame_bufs[slot]
-            .feedback_buf
-            .write_mapped(0, &[0u8; 128])?;
-        self.frame_bufs[slot]
-            .vsm_wanted_buf
-            .write_mapped(0, &[0u8; 40])?;
 
         // 1. Collect & upload materials (Albedo, Palette, NormalGL, ORM, Alpine Biome Details)
         let mut mat_map: HashMap<AssetId, u32> = HashMap::new();
@@ -1220,19 +1588,23 @@ impl GpuSceneCache {
             }
         }
 
-        // 2. Ensure all referenced meshes are uploaded & coalesce instances into GPU indirect batches
+        // 2. Ensure all referenced meshes are uploaded & route DAG meshes to `VK_EXT_mesh_shader`,
+        //    coalescing remaining traditional/terrain/outline meshes into GPU indirect batches!
         let mut gpu_instances = Vec::with_capacity(snapshot.items.len());
         self.draw_batches.clear();
         let mut skeletal_foliage_cnt = 0u32;
         let mut voxel_foliage_cnt = 0u32;
+        let mut dag_inst_cnt = 0u32;
+        let mut tri_sum = 0u64;
         let mut cur_mesh: Option<(AssetId, vk::Buffer, u32, bool, bool, bool)> = None;
+        let mut trad_slot_cursor = 0u32;
         let mut batch_start = 0u32;
 
         for item in &snapshot.items {
             if gpu_instances.len() >= Self::MAX_INSTANCES {
                 break;
             }
-            let Some((v_bda, i_buf, i_count)) =
+            let Some((v_bda, i_buf, i_count, mesh_cluster_bda)) =
                 self.ensure_mesh_uploaded(item.mesh.id, assets)?
             else {
                 continue;
@@ -1266,55 +1638,64 @@ impl GpuSceneCache {
                 flags |= 32;
             }
 
-            let inst_idx = gpu_instances.len() as u32;
-            match cur_mesh {
-                Some((prev_id, prev_ib, prev_ic, prev_out, prev_sh, prev_far))
-                    if prev_id == item.mesh.id
-                        && prev_out == wants_outline
-                        && prev_sh == cast_shadow
-                        && prev_far == far_shadow_caster =>
-                {
-                    let _ = (prev_ib, prev_ic);
-                }
-                Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) => {
-                    if self.draw_batches.len() + 1 >= Self::MAX_BATCHES {
-                        break;
+            let use_dag = !wants_outline && mesh_cluster_bda != 0;
+            let (cur_batch_idx, cur_batch_base, inst_cluster_bda) = if use_dag {
+                dag_inst_cnt += 1;
+                (0u32, 0u32, mesh_cluster_bda)
+            } else {
+                let t_slot = trad_slot_cursor;
+                match cur_mesh {
+                    Some((prev_id, prev_ib, prev_ic, prev_out, prev_sh, prev_far))
+                        if prev_id == item.mesh.id
+                            && prev_out == wants_outline
+                            && prev_sh == cast_shadow
+                            && prev_far == far_shadow_caster =>
+                    {
+                        let _ = (prev_ib, prev_ic);
                     }
-                    let b_idx = self.draw_batches.len() as u32;
-                    self.draw_batches.push(DrawBatch {
-                        batch_idx: b_idx,
-                        index_buffer: prev_ib,
-                        index_count: prev_ic,
-                        base_instance: batch_start,
-                        instance_count: inst_idx - batch_start,
-                        outline_hull: prev_out,
-                        cast_shadow: prev_sh,
-                        far_shadow_caster: prev_far,
-                    });
-                    batch_start = inst_idx;
-                    cur_mesh = Some((
-                        item.mesh.id,
-                        i_buf,
-                        i_count,
-                        wants_outline,
-                        cast_shadow,
-                        far_shadow_caster,
-                    ));
+                    Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) => {
+                        if self.draw_batches.len() + 1 >= Self::MAX_BATCHES {
+                            break;
+                        }
+                        let b_idx = self.draw_batches.len() as u32;
+                        self.draw_batches.push(DrawBatch {
+                            batch_idx: b_idx,
+                            index_buffer: prev_ib,
+                            index_count: prev_ic,
+                            base_instance: batch_start,
+                            instance_count: t_slot - batch_start,
+                            outline_hull: prev_out,
+                            cast_shadow: prev_sh,
+                            far_shadow_caster: prev_far,
+                        });
+                        batch_start = t_slot;
+                        cur_mesh = Some((
+                            item.mesh.id,
+                            i_buf,
+                            i_count,
+                            wants_outline,
+                            cast_shadow,
+                            far_shadow_caster,
+                        ));
+                    }
+                    None => {
+                        batch_start = t_slot;
+                        cur_mesh = Some((
+                            item.mesh.id,
+                            i_buf,
+                            i_count,
+                            wants_outline,
+                            cast_shadow,
+                            far_shadow_caster,
+                        ));
+                    }
                 }
-                None => {
-                    batch_start = inst_idx;
-                    cur_mesh = Some((
-                        item.mesh.id,
-                        i_buf,
-                        i_count,
-                        wants_outline,
-                        cast_shadow,
-                        far_shadow_caster,
-                    ));
-                }
-            }
+                trad_slot_cursor += 1;
+                (self.draw_batches.len() as u32, batch_start, 0u64)
+            };
 
-            let cur_batch_idx = self.draw_batches.len() as u32;
+            tri_sum += (i_count as u64) / 3;
+
             let (safe_skin_off, safe_skin_cnt) = if item.skin_offset != u32::MAX
                 && (item.skin_offset as usize).saturating_add(item.skin_count as usize)
                     <= Self::MAX_SKIN_MATRICES
@@ -1334,7 +1715,7 @@ impl GpuSceneCache {
                     item.bounds_radius,
                 ],
                 vertex_bda: v_bda,
-                index_bda: 0,
+                cluster_asset_bda: inst_cluster_bda,
                 material_idx: mat_idx,
                 entity_id_lo: item.entity.index,
                 tags_lo: item.tags.0 as u32,
@@ -1342,26 +1723,27 @@ impl GpuSceneCache {
                 skin_count: safe_skin_cnt,
                 flags,
                 batch_idx: cur_batch_idx,
-                batch_base_instance: batch_start,
+                batch_base_instance: cur_batch_base,
             });
         }
-        if let Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) = cur_mesh {
-            let total = gpu_instances.len() as u32;
-            if total > batch_start && self.draw_batches.len() < Self::MAX_BATCHES {
-                let b_idx = self.draw_batches.len() as u32;
-                self.draw_batches.push(DrawBatch {
-                    batch_idx: b_idx,
-                    index_buffer: prev_ib,
-                    index_count: prev_ic,
-                    base_instance: batch_start,
-                    instance_count: total - batch_start,
-                    outline_hull: prev_out,
-                    cast_shadow: prev_sh,
-                    far_shadow_caster: prev_far,
-                });
-            }
+        if let Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) = cur_mesh
+            && trad_slot_cursor > batch_start
+            && self.draw_batches.len() < Self::MAX_BATCHES
+        {
+            let b_idx = self.draw_batches.len() as u32;
+            self.draw_batches.push(DrawBatch {
+                batch_idx: b_idx,
+                index_buffer: prev_ib,
+                index_count: prev_ic,
+                base_instance: batch_start,
+                instance_count: trad_slot_cursor - batch_start,
+                outline_hull: prev_out,
+                cast_shadow: prev_sh,
+                far_shadow_caster: prev_far,
+            });
         }
         self.active_instance_count = gpu_instances.len() as u32;
+        self.active_dag_instance_count = dag_inst_cnt;
         self.active_skeletal_foliage_count = skeletal_foliage_cnt;
         self.active_voxel_foliage_count = voxel_foliage_cnt;
 
@@ -1378,10 +1760,6 @@ impl GpuSceneCache {
             })
             .collect();
 
-        let mut tri_sum = 0u64;
-        for b in &self.draw_batches {
-            tri_sum += (b.index_count as u64 / 3) * (b.instance_count as u64);
-        }
         self.total_triangles_drawn = tri_sum;
 
         // 3. Upload Camera (with GPU frustum planes), Lights, Materials, Instances, Indirect Cmds & Skins
@@ -1565,6 +1943,102 @@ fn create_graphics_pipeline(
 
     unsafe {
         device.device.destroy_shader_module(vs_mod, None);
+        if let Some(fm) = fs_mod {
+            device.device.destroy_shader_module(fm, None);
+        }
+    }
+    Ok(pipe)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_mesh_graphics_pipeline(
+    device: &VulkanDevice,
+    layout: vk::PipelineLayout,
+    ms_spv: &[u8],
+    fs_spv: Option<&[u8]>,
+    color_formats: &[vk::Format],
+    depth_format: vk::Format,
+    cull: vk::CullModeFlags,
+    reverse_z: bool,
+) -> Result<vk::Pipeline> {
+    let entry = CString::new("main")?;
+    let ms_mod = device.create_shader_module(ms_spv)?;
+    let fs_mod = fs_spv.map(|b| device.create_shader_module(b)).transpose()?;
+
+    let mut stages = vec![
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::MESH_EXT)
+            .module(ms_mod)
+            .name(&entry),
+    ];
+    if let Some(fm) = fs_mod {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fm)
+                .name(&entry),
+        );
+    }
+
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(cull)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let msaa = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(if reverse_z {
+            vk::CompareOp::GREATER_OR_EQUAL
+        } else {
+            vk::CompareOp::LESS_OR_EQUAL
+        });
+
+    let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = color_formats
+        .iter()
+        .map(|_| {
+            vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(false)
+        })
+        .collect();
+    let color_blend =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(color_formats)
+        .depth_attachment_format(depth_format);
+
+    // Per Vulkan spec VUID-VkGraphicsPipelineCreateInfo-pStages-02095:
+    // Mesh shader pipelines omit vertex_input_state and input_assembly_state!
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&msaa)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blend)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .push_next(&mut rendering_info);
+
+    let pipe = unsafe {
+        device
+            .device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+    }
+    .map_err(|(_, e)| anyhow::anyhow!("create_mesh_graphics_pipeline failed: {e}"))?[0];
+
+    unsafe {
+        device.device.destroy_shader_module(ms_mod, None);
         if let Some(fm) = fs_mod {
             device.device.destroy_shader_module(fm, None);
         }

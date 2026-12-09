@@ -374,6 +374,20 @@ fn execute_render_frame(
     vstreamer.stats.vsm_cache_hits = gpu_fb.vsm_cache_hits();
     vstreamer.stats.vsm_dirty_updates = gpu_fb.vsm_dirty_updates();
     vstreamer.stats.vsm_pool_used = gpu_fb.vsm_pool_used();
+    let ca = gpu_scene.last_cluster_args;
+    vstreamer.stats.mesh_shader_active = device.supports_mesh_shader;
+    vstreamer.stats.dag_assets_baked = gpu_scene.dag_assets_baked;
+    vstreamer.stats.dag_instances_active = gpu_scene.active_dag_instance_count;
+    vstreamer.stats.bvh_nodes_visited = ca[48];
+    vstreamer.stats.dag_groups_selected = ca[49];
+    vstreamer.stats.tri_clusters_pass1 = ca[50];
+    vstreamer.stats.tri_clusters_hiz_culled = ca[51];
+    vstreamer.stats.tri_clusters_recovered = ca[52];
+    vstreamer.stats.voxel_bricks_rendered = ca[53];
+    vstreamer.stats.effective_cluster_tris_main = ca[54];
+    vstreamer.stats.effective_cluster_tris_shadow = ca[55];
+    vstreamer.stats.shadow_near_clusters = ca[56];
+    vstreamer.stats.shadow_far_clusters = ca[57];
 
     // 3. Reset per-worker Vulkan CommandPools for this frame slot (lock-free)
     cmd_pools.reset_frame_slot(frame_slot)?;
@@ -478,6 +492,60 @@ fn execute_render_frame(
                 groups: [0, 0, 0],
             },
             false,
+        );
+    }
+
+    // Copy `GpuOnly` VRAM feedback + Cluster DAG counters (128B + 256B) to host-visible readback
+    // mirrors ONCE per frame (zero PCIe atomic stalls during rendering, zero-stall `N - 2` readback!)
+    {
+        let fb = &gpu_scene.frame_bufs[frame_slot];
+        rdg.add_pass(
+            "TelemetryCopyBarrier",
+            vec![],
+            RdgPassKind::BufferBarrier {
+                barriers: vec![
+                    engine_rhi_vulkan::BufferBarrierDesc {
+                        buffer: fb.feedback_buf.handle,
+                        offset: 0,
+                        size: vk::WHOLE_SIZE,
+                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER
+                            | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::COPY,
+                        dst_access: vk::AccessFlags2::TRANSFER_READ,
+                    },
+                    engine_rhi_vulkan::BufferBarrierDesc {
+                        buffer: fb.cluster_args_buf.handle,
+                        offset: 0,
+                        size: vk::WHOLE_SIZE,
+                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::COPY,
+                        dst_access: vk::AccessFlags2::TRANSFER_READ,
+                    },
+                ],
+            },
+            true,
+        );
+        rdg.add_pass(
+            "CopyGpuFeedbackToHost",
+            vec![],
+            RdgPassKind::CopyBuffer {
+                src: fb.feedback_buf.handle,
+                dst: fb.feedback_readback_buf.handle,
+                size: 128,
+            },
+            true,
+        );
+        rdg.add_pass(
+            "CopyClusterArgsToHost",
+            vec![],
+            RdgPassKind::CopyBuffer {
+                src: fb.cluster_args_buf.handle,
+                dst: fb.cluster_args_readback_buf.handle,
+                size: 256,
+            },
+            true,
         );
     }
 

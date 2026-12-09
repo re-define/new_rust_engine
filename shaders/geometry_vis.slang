@@ -18,17 +18,18 @@ struct GeometryPush {
 
 struct VsOut {
     float4 clip_pos : SV_Position;
-    float3 world_pos : TEXCOORD0;
-    float3 world_normal : TEXCOORD1;
-    float2 uv : TEXCOORD2;
-    float4 cur_clip : TEXCOORD3;
-    float4 prev_clip : TEXCOORD4;
-    nointerpolation uint instance_idx : TEXCOORD5;
-    nointerpolation uint mat_idx : TEXCOORD6;
-    nointerpolation float4 tint : TEXCOORD7;
-    nointerpolation uint flags : TEXCOORD8;
-    float3 pal_albedo : TEXCOORD9;
-    float2 pal_rm : TEXCOORD10;
+    [[vk::location(0)]] float3 world_pos : TEXCOORD0;
+    [[vk::location(1)]] float3 world_normal : TEXCOORD1;
+    [[vk::location(2)]] float2 uv : TEXCOORD2;
+    [[vk::location(3)]] float4 cur_clip : TEXCOORD3;
+    [[vk::location(4)]] float4 prev_clip : TEXCOORD4;
+    [[vk::location(5)]] nointerpolation uint instance_idx : TEXCOORD5;
+    [[vk::location(6)]] nointerpolation uint mat_idx : TEXCOORD6;
+    [[vk::location(7)]] nointerpolation float4 tint : TEXCOORD7;
+    [[vk::location(8)]] nointerpolation uint flags : TEXCOORD8;
+    [[vk::location(9)]] float3 pal_albedo : TEXCOORD9;
+    [[vk::location(10)]] float2 pal_rm : TEXCOORD10;
+    [[vk::location(11)]] nointerpolation uint lod_fade : TEXCOORD11;
 };
 
 // Fast procedural 2D hash / value noise for alpine snow drift & ironstone geological strata
@@ -168,6 +169,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
     o.flags = inst.flags;
     o.pal_albedo = pal_albedo;
     o.pal_rm = pal_rm;
+    o.lod_fade = 0xFFFF0000u;
     return o;
 }
 
@@ -181,6 +183,9 @@ struct FsOut {
 
 [shader("fragment")]
 FsOut fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
+    if (inp.lod_fade != 0xFFFF0000u && !coversLodDither(uint2(inp.clip_pos.xy), inp.lod_fade, inp.instance_idx)) {
+        discard;
+    }
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.mat_idx];
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
 

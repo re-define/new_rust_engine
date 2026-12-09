@@ -57,7 +57,7 @@ struct GpuDrawInstance {
     float4 tint;               // linear RGBA multiplier
     float4 bounds_sphere;      // xyz: camera-relative world center, w: world bounding radius
     uint64_t vertex_bda;
-    uint64_t index_bda;
+    uint64_t cluster_asset_bda; // 0 = traditional draw, non-zero = BDA of GpuClusterAsset (BVH+DAG+MeshShader!)
     uint material_idx;
     uint entity_id_lo;
     uint tags_lo;
@@ -78,6 +78,154 @@ static const uint SHADING_FOLIAGE = 2u;
 static const uint SHADING_WATER   = 3u;
 static const uint SHADING_EMITTER = 4u;
 static const uint SHADING_TERRAIN = 5u;
+
+// =============================================================================
+// Nanite / UE 5.7 Cluster DAG + 8-Way Spatial BVH + 4×4×4 Sparse Voxel Brick ABI
+// =============================================================================
+static const uint GROUP_FLAG_RESIDENT          = 1u << 0;
+static const uint GROUP_FLAG_VOXEL_REPLACEMENT = 1u << 1;
+
+static const uint MESHLET_FLAG_SKINNED       = 1u << 0;
+static const uint MESHLET_FLAG_ROOT_FALLBACK = 1u << 1;
+static const uint MESHLET_FLAG_VOXEL_BRICKS  = 1u << 2;
+
+static const uint MESH_ROW_GROUPS = 32768u;
+static const uint BVH_FANOUT      = 8u;
+static const uint BVH_NODES_PER_WG = 8u; // 64 threads / 8 lanes per node
+
+struct GpuBvhNode {
+    float4 bounds_sphere;      // local-space tight enclosing sphere
+    float4 lod_sphere;         // monotonic LOD error domain sphere
+    float max_error;           // max descendant parent_error
+    uint first_child_or_group; // child node base (child_count > 0) or GpuClusterGroup idx (child_count == 0)
+    uint child_count;          // 1..8 internal, 0 leaf
+    uint level;
+};
+
+struct GpuClusterGroup {
+    float4 bounds_sphere;
+    float geometric_error;
+    float parent_error;
+    uint first_cluster;
+    uint cluster_count;
+    uint lod_level;
+    uint page_unit_id;
+    uint flags;
+    uint finer_group_hint;
+};
+
+struct GpuMeshlet {
+    float4 bounds_sphere;
+    float4 lod_sphere;
+    uint vertex_offset;        // tri: meshlet_vertices offset | voxel: voxel_bricks offset
+    uint vertex_count;         // tri: 1..64 unique verts      | voxel: brick count
+    uint triangle_offset;      // tri: meshlet_triangles off   | voxel: base cell offset
+    uint triangle_count;       // tri: 1..64 triangles         | voxel: occupied cell count
+    float cluster_error;
+    float parent_error;
+    uint group_idx;
+    uint flags;
+};
+
+struct GpuVoxelBrick {
+    float4 origin_size;        // xyz: local min corner, w: cell size (m)
+    uint occ_lo;               // bits 0..31 of 4x4x4 occupancy (x + 4*y + 16*z)
+    uint occ_hi;               // bits 32..63
+    uint bounds_packed;        // lo_xyz (bits 0..5) | hi_xyz (bits 6..11)
+    uint joint_idx;            // foliage skeletal bone index (0..3) — zero WPO!
+    uint cell_offset;          // index into GpuVoxelCell[]
+    uint cell_count;           // popcount(occ)
+    uint _pad0;
+    uint _pad1;
+};
+
+struct GpuVoxelCell {
+    float2 uv_ao_cls;          // x: 26-neighbor volumetric AO, y: class (0=bark, 0.5=needle, 1.0=frost)
+    uint packed_normal;        // snorm8x4 area-weighted smooth foliage normal
+    uint exposed_mask;         // 6-bit exposed face mask (-X,+X,-Y,+Y,-Z,+Z)
+};
+
+struct GpuClusterAsset {
+    uint64_t bvh_bda;
+    uint64_t groups_bda;
+    uint64_t meshlets_bda;
+    uint64_t vertices_bda;
+    uint64_t meshlet_verts_bda;
+    uint64_t meshlet_tris_bda;
+    uint64_t bricks_bda;
+    uint64_t cells_bda;
+    uint bvh_node_count;
+    uint group_count;
+    uint meshlet_count;
+    uint bvh_depth;
+};
+
+// Maximum uniform scale factor of a camera-relative model matrix
+float modelMaxScale(float4x4 m) {
+    float sx = length(float3(m[0][0], m[1][0], m[2][0]));
+    float sy = length(float3(m[0][1], m[1][1], m[2][1]));
+    float sz = length(float3(m[0][2], m[1][2], m[2][2]));
+    return max(max(sx, sy), max(sz, 0.001));
+}
+
+// Project local-space geometric error (meters) onto screen pixels for Nanite DAG LOD Cut!
+float projectErrorPixels(GpuCamera cam, float4x4 model, float4 lod_sphere, float error_m) {
+    if (error_m >= 1e30) return 1e30;
+    if (error_m <= 0.0) return 0.0;
+    float sc = modelMaxScale(model);
+    float3 center = mul(model, float4(lod_sphere.xyz, 1.0)).xyz;
+    float dist = max(length(center) - lod_sphere.w * sc, 0.25);
+    float focal_px = 0.5 * float(cam.screen_and_counts.y) * abs(cam.proj[1][1]);
+    return (error_m * sc * focal_px) / dist;
+}
+
+// 5-plane Reverse-Z camera frustum sphere test
+bool sphereVisibleFrustum(GpuCamera cam, float3 center_rel, float radius) {
+    [unroll]
+    for (int i = 0; i < 5; ++i) {
+        float4 p = cam.frustum_planes[i];
+        if (dot(p.xyz, center_rel) + p.w < -radius) return false;
+    }
+    return true;
+}
+
+// Stochastic per-pixel hash dither for pop-free Triangle Meshlet <-> 4×4×4 Sparse Voxel Brick LOD fade!
+uint hashPixelLod(uint2 pixel, uint inst) {
+    uint v = pixel.x * 0x1f123bb5u ^ pixel.y * 0x05491333u ^ (inst * 0x9e3779b9u);
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    return v ^ (v >> 16u);
+}
+
+bool coversLodDither(uint2 pixel, uint packed_fade, uint inst) {
+    if (packed_fade == 0xFFFF0000u) return true;
+    float lo = float(packed_fade & 0xFFFFu) / 65535.0;
+    float hi = float(packed_fade >> 16u) / 65535.0;
+    float s = (float(hashPixelLod(pixel, inst) & 0xFFFFu) + 0.5) / 65536.0;
+    return s >= lo && s < hi;
+}
+
+// Publish indirect mesh-task dispatch dimensions with 2D row wrapping (`ROW_GROUPS = 32768`)!
+void publishMeshIndirect(uint* args, uint slot) {
+    uint total = slot + 1u;
+    uint gx = min(total, MESH_ROW_GROUPS);
+    uint gy = (total + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
+    uint dummy;
+    InterlockedMax(args[0], gx, dummy);
+    InterlockedMax(args[1], gy, dummy);
+    args[2] = 1u;
+}
+
+// Publish indirect compute dispatch X dimension (`ceil((slot + 1) / group_size)`)
+void publishComputeIndirect(uint* args, uint slot, uint group_size) {
+    uint groups = (slot + 1u + group_size - 1u) / group_size;
+    uint dummy;
+    InterlockedMax(args[0], groups, dummy);
+    args[1] = 1u;
+    args[2] = 1u;
+}
 
 // =============================================================================
 // Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap ABI (UE5 / render_lab)

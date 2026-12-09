@@ -166,6 +166,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (idx >= pc.instance_count) return;
 
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
+    // Cluster DAG + BVH assets are culled at cluster granularity by `cluster_instances` -> `cluster_bvh` -> `cluster_occlusion`!
+    if (inst.cluster_asset_bda != 0) return;
+
     float3 center = inst.bounds_sphere.xyz;
     float radius = max(inst.bounds_sphere.w, 1.5) + 1.25;
     uint b = inst.batch_idx;

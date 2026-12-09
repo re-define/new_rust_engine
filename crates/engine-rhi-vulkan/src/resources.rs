@@ -29,10 +29,23 @@ impl GpuBuffer {
     ) -> Result<Self> {
         let size = size.max(16);
         let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-        let info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let qfams = [device.queues.graphics, device.queues.transfer];
+        let use_concurrent = device.queues.transfer != device.queues.graphics
+            && usage.intersects(
+                vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+            );
+        let info = if use_concurrent {
+            vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&qfams)
+        } else {
+            vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        };
         let handle = unsafe { device.device.create_buffer(&info, None) }
             .with_context(|| format!("create VkBuffer '{name}' ({size} B)"))?;
         let reqs = unsafe { device.device.get_buffer_memory_requirements(handle) };

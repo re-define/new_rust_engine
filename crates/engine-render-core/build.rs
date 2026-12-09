@@ -13,6 +13,13 @@ fn main() {
     let targets = [
         ("GEOMETRY_VIS_VERT", "geometry_vis.slang", "vs_main", "vertex", "geometry_vis.vert.spv"),
         ("GEOMETRY_VIS_FRAG", "geometry_vis.slang", "fs_main", "fragment", "geometry_vis.frag.spv"),
+        ("CLUSTER_INSTANCES_COMP", "cluster_instances.slang", "cs_main", "compute", "cluster_instances.comp.spv"),
+        ("CLUSTER_BVH_COMP", "cluster_bvh.slang", "cs_main", "compute", "cluster_bvh.comp.spv"),
+        ("CLUSTER_OCCLUSION_COMP", "cluster_occlusion.slang", "cs_main", "compute", "cluster_occlusion.comp.spv"),
+        ("CLUSTER_MESH_MESH", "cluster_mesh.slang", "ms_main", "mesh", "cluster_mesh.mesh.spv"),
+        ("BRICK_MESH_MESH", "brick_mesh.slang", "ms_main", "mesh", "brick_mesh.mesh.spv"),
+        ("BRICK_FRAG_FRAG", "brick_frag.slang", "fs_main", "fragment", "brick_frag.frag.spv"),
+        ("CLUSTER_SHADOW_MESH", "cluster_shadow_mesh.slang", "ms_main", "mesh", "cluster_shadow.mesh.spv"),
         ("CULL_FRUSTUM_COMP", "cull_frustum.slang", "cs_main", "compute", "cull_frustum.comp.spv"),
         ("HIZ_BUILD_COMP", "hiz_build.slang", "cs_main", "compute", "hiz_build.comp.spv"),
         ("VSM_MARK_COMP", "vsm_mark.slang", "cs_main", "compute", "vsm_mark.comp.spv"),

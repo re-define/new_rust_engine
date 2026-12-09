@@ -39,6 +39,19 @@ struct ShadowDepthPush {
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
+struct ClusterShadowPush {
+    camera_bda: u64,
+    instances_bda: u64,
+    skin_mats_bda: u64,
+    shadow_clusters_bda: u64,
+    cluster_args_bda: u64,
+    count_word_idx: u32,
+    cascade_idx: u32,
+}
+const _: () = assert!(std::mem::size_of::<ClusterShadowPush>() == 48);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
 struct VsmMarkPush {
     camera_bda: u64,
     vsm_frame_bda: u64,
@@ -113,6 +126,12 @@ impl DirectionalShadowAlgorithm {
         cam_bda: u64,
         inst_bda: u64,
         skin_bda: u64,
+        dag_active: bool,
+        shadow_clusters_bda: u64,
+        cluster_args_buf: vk::Buffer,
+        cluster_args_bda: u64,
+        shadow_count_word: u32,
+        shadow_indirect_offset: u64,
     ) {
         let sm_ext = vk::Extent2D {
             width: rdg.image_info(smap_id).extent.width,
@@ -170,8 +189,38 @@ impl DirectionalShadowAlgorithm {
 
         let mut sec_list = recorded.into_inner().unwrap();
         sec_list.sort_by_key(|(idx, _)| *idx);
-        let secondary_cmds: Vec<vk::CommandBuffer> =
+        let mut secondary_cmds: Vec<vk::CommandBuffer> =
             sec_list.into_iter().map(|(_, c)| c).collect();
+
+        // Append Coarse-LOD `VK_EXT_mesh_shader` Cluster DAG Shadow Casters!
+        if dag_active
+            && let Some(mesh_fn) = env.gpu_scene.device.mesh_shader_fn.as_ref()
+            && let Ok(cmd) = env.cmd_pools.acquire_secondary(0, slot)
+            && let Ok(rec) = SecondaryRecorder::begin_dynamic_rendering(
+                &env.gpu_scene.device.device,
+                &env.gpu_scene.bindless,
+                cmd,
+                &[],
+                vk::Format::D32_SFLOAT,
+                sm_ext,
+            )
+        {
+            let pc = ClusterShadowPush {
+                camera_bda: cam_bda,
+                instances_bda: inst_bda,
+                skin_mats_bda: skin_bda,
+                shadow_clusters_bda,
+                cluster_args_bda,
+                count_word_idx: shadow_count_word,
+                cascade_idx,
+            };
+            rec.bind_graphics_pipeline(env.gpu_scene.pipelines.cluster_shadow_mesh);
+            rec.push_constants(&pc);
+            rec.draw_mesh_tasks_indirect_ext(mesh_fn, cluster_args_buf, shadow_indirect_offset, 1, 16);
+            if let Ok(finished) = rec.finish() {
+                secondary_cmds.push(finished);
+            }
+        }
 
         rdg.add_pass(
             pass_name,
@@ -226,6 +275,10 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         let cam_bda = fb.camera_buf.device_address;
         let inst_bda = fb.instances_buf.device_address;
         let skin_bda = fb.skins_buf.device_address;
+        let dag_active = env.gpu_scene.device.supports_mesh_shader
+            && env.gpu_scene.active_dag_instance_count > 0;
+        let c_args_handle = fb.cluster_args_buf.handle;
+        let c_args_bda = fb.cluster_args_buf.device_address;
 
         // 1. Cascade 0 (Near ±100m) + Cascade 1 (Far ±720m) backing directional depth maps
         let near_casters: Vec<_> = env
@@ -248,6 +301,12 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             cam_bda,
             inst_bda,
             skin_bda,
+            dag_active,
+            fb.shadow_near_clusters_buf.device_address,
+            c_args_handle,
+            c_args_bda,
+            43,
+            160,
         );
 
         let far_casters: Vec<_> = env
@@ -270,6 +329,12 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             cam_bda,
             inst_bda,
             skin_bda,
+            dag_active,
+            fb.shadow_far_clusters_buf.device_address,
+            c_args_handle,
+            c_args_bda,
+            47,
+            176,
         );
 
         let w = env.gpu_scene.targets.width;
