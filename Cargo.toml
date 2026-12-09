@@ -1,0 +1,91 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/engine-core",
+    "crates/engine-jobs",
+    "crates/engine-assets",
+    "crates/engine-world",
+    "crates/engine-physics",
+    "crates/engine-mover",
+    "crates/engine-uaf",
+    "crates/engine-motion-gen",
+    "crates/engine-rhi-vulkan",
+    "crates/engine-render-core",
+    "crates/render-geometry",
+    "crates/render-material",
+    "crates/render-shadow",
+    "crates/render-lighting",
+    "crates/render-denoise",
+    "crates/render-effects",
+    "crates/render-post",
+    "crates/engine-runtime",
+    "crates/engine-ui",
+    "apps/citadel-studio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+ash = "0.38"
+bytemuck = { version = "1", features = ["derive"] }
+crossbeam-channel = "0.5"
+crossbeam-deque = "0.8"
+crossbeam-queue = "0.3"
+glam = { version = "0.29", features = ["serde", "bytemuck"] }
+gltf = "1.4"
+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
+gpui = { version = "=0.2.2", default-features = false }
+half = "2.7"
+hound = "3.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
+lz4_flex = "0.14"
+mp4 = "0.14"
+openh264 = "0.9"
+rapier3d = { version = "0.22", features = ["simd-stable"] }
+raw-window-handle = "0.6"
+rodio = { version = "0.21", default-features = false, features = ["playback"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+sha2 = "0.10"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+] }
+
+engine-core = { path = "crates/engine-core" }
+engine-jobs = { path = "crates/engine-jobs" }
+engine-assets = { path = "crates/engine-assets" }
+engine-world = { path = "crates/engine-world" }
+engine-physics = { path = "crates/engine-physics" }
+engine-mover = { path = "crates/engine-mover" }
+engine-uaf = { path = "crates/engine-uaf" }
+engine-motion-gen = { path = "crates/engine-motion-gen" }
+engine-rhi-vulkan = { path = "crates/engine-rhi-vulkan" }
+engine-render-core = { path = "crates/engine-render-core" }
+render-geometry = { path = "crates/render-geometry" }
+render-material = { path = "crates/render-material" }
+render-shadow = { path = "crates/render-shadow" }
+render-lighting = { path = "crates/render-lighting" }
+render-denoise = { path = "crates/render-denoise" }
+render-effects = { path = "crates/render-effects" }
+render-post = { path = "crates/render-post" }
+engine-ui = { path = "crates/engine-ui" }
+engine-runtime = { path = "crates/engine-runtime" }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.rapier3d]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"

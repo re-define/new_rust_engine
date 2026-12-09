@@ -1,0 +1,107 @@
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use engine_core::{EntityId, EntityTags};
+use engine_jobs::{TripleBuffer, TripleReader, TripleWriter};
+use engine_render_core::DenoiseMode;
+
+/// Virtual key codes for `InputEvent::KeyState` shared between `gpui` UI and Game Thread.
+pub mod input_keys {
+    pub const KEY_W: u32 = 1;
+    pub const KEY_S: u32 = 2;
+    pub const KEY_A: u32 = 3;
+    pub const KEY_D: u32 = 4;
+    pub const KEY_E: u32 = 5;
+    pub const KEY_Q: u32 = 6;
+    pub const KEY_SPACE: u32 = 7;
+    pub const KEY_SHIFT: u32 = 8;
+    pub const KEY_CTRL: u32 = 9;
+    pub const KEY_TOGGLE_TOUR: u32 = 10;
+}
+
+/// Lock-free input sample captured by `gpui` UI / OS thread and consumed by Game Thread.
+#[derive(Clone, Copy, Debug)]
+pub enum InputEvent {
+    KeyState { code: u32, pressed: bool },
+    MouseDelta { dx: f32, dy: f32 },
+    Scroll { delta: f32 },
+}
+
+/// Async commands sent from `gpui` Inspector / Console -> Game Thread (zero World lock!).
+#[derive(Clone, Debug)]
+pub enum UiCommand {
+    ExecuteConsole(String),
+    SelectEntity(Option<EntityId>),
+    SetViewportExtent([u32; 2]),
+    SetShadowsEnabled(bool),
+    SetDenoiseMode(DenoiseMode),
+    SetTaaEnabled(bool),
+    SetOutlinesEnabled(bool),
+    SetDayCycleEnabled(bool),
+    SetHourOfDay(f32),
+    ToggleTour(bool),
+    ToggleRenderTag { tag: EntityTags, enabled: bool },
+    Shutdown,
+}
+
+/// Wait-free Triple-Buffered read-only telemetry snapshot consumed by `gpui` HUD & Inspector.
+#[derive(Clone, Debug, Default)]
+pub struct TelemetrySnapshot {
+    pub frame_index: u64,
+    pub fps: f32,
+    pub gt_ms: f32,
+    pub rt_ms: f32,
+    pub rhi_ms: f32,
+    pub phys_ms: f32,
+    pub cpu_blocks_used: u32,
+    pub cpu_blocks_total: u32,
+    pub active_chunks: u32,
+    pub dormant_chunks: u32,
+    pub proxy_chunks: u32,
+    pub total_entities: u32,
+    pub migrations_this_frame: u32,
+    pub gpu_pages_resident: u32,
+    pub gpu_pages_uploaded: u32,
+    pub active_lights: u32,
+    pub active_npcs: u32,
+    pub active_physics_bodies: u32,
+    pub rdg_executed_passes: u32,
+    pub rdg_culled_passes: u32,
+    pub secondary_cmdbufs: u32,
+    pub hour_of_day: f32,
+    pub celestial_phase: String,
+    pub gpu_name: String,
+    pub tour_enabled: bool,
+    pub camera_fly_speed: f32,
+    pub selected_details: Vec<String>,
+    pub console_log: Vec<String>,
+}
+
+/// Split endpoints connecting the `gpui` Main/UI Thread and the Engine Game Thread with zero locks.
+pub struct UiBridge {
+    pub input_tx: Sender<InputEvent>,
+    pub cmd_tx: Sender<UiCommand>,
+    pub telemetry_rx: TripleReader<TelemetrySnapshot>,
+}
+
+pub struct EngineBridgeEnd {
+    pub input_rx: Receiver<InputEvent>,
+    pub cmd_rx: Receiver<UiCommand>,
+    pub telemetry_tx: TripleWriter<TelemetrySnapshot>,
+}
+
+pub fn create_ui_bridge() -> (UiBridge, EngineBridgeEnd) {
+    let (input_tx, input_rx) = bounded(512);
+    let (cmd_tx, cmd_rx) = unbounded();
+    let (telemetry_tx, telemetry_rx) = TripleBuffer::new(TelemetrySnapshot::default());
+    (
+        UiBridge {
+            input_tx,
+            cmd_tx,
+            telemetry_rx,
+        },
+        EngineBridgeEnd {
+            input_rx,
+            cmd_rx,
+            telemetry_tx,
+        },
+    )
+}

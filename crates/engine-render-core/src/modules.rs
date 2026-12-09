@@ -1,0 +1,172 @@
+//! Pluggable Modular Rendering Framework traits.
+//! Geometry, Materials, Shadows, Lighting, Denoising, Effects, and Post-Processing
+//! live in completely separate crates and collaborate ONLY through `RenderBlackboard` + `RdgBuilder`.
+
+use crate::blackboard::RenderBlackboard;
+use crate::gpu_scene::GpuSceneCache;
+use crate::rdg::RdgBuilder;
+use crate::snapshot::RenderSnapshot;
+use anyhow::Result;
+use engine_jobs::WorkerPool;
+use engine_rhi_vulkan::WorkerCommandPools;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RenderStage {
+    TransferAndSkinning,
+    VisibilityGeometry,
+    Shadow,
+    MaterialShading,
+    Lighting,
+    Denoise,
+    EffectsAndSky,
+    PostProcess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenoiseMode {
+    Off = 0,
+    RelaxAtrous = 1,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RenderConfig {
+    pub enable_shadows: bool,
+    pub enable_outlines: bool,
+    pub denoise_mode: DenoiseMode,
+    pub enable_aerial_fog: bool,
+    pub enable_taa: bool,
+    pub taa_blend: f32,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            enable_shadows: true,
+            enable_outlines: true,
+            denoise_mode: DenoiseMode::RelaxAtrous,
+            enable_aerial_fog: true,
+            enable_taa: true,
+            taa_blend: 0.16,
+        }
+    }
+}
+
+/// Shared execution environment passed into every modular render plugin during Render Thread build.
+pub struct ModuleBuildEnv<'a> {
+    pub snapshot: &'a RenderSnapshot,
+    pub config: &'a RenderConfig,
+    pub gpu_scene: &'a GpuSceneCache,
+    pub workers: &'a WorkerPool,
+    pub cmd_pools: &'a WorkerCommandPools,
+    pub frame_slot: usize,
+}
+
+/// Generic pluggable render module (Geometry / Material / Effects).
+pub trait RenderModule: Send + Sync + 'static {
+    fn name(&self) -> &'static str;
+    fn stage(&self) -> RenderStage;
+    fn is_enabled(&self, env: &ModuleBuildEnv) -> bool {
+        let _ = env;
+        true
+    }
+    fn build_passes(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut RdgBuilder,
+        blackboard: &mut RenderBlackboard,
+    ) -> Result<()>;
+}
+
+/// Dedicated pluggable Shadow Algorithm (Directional VSM / Skinned VSM / CSM).
+pub trait ShadowAlgorithm: Send + Sync + 'static {
+    fn name(&self) -> &'static str;
+    fn build_shadow_passes(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut RdgBuilder,
+        blackboard: &mut RenderBlackboard,
+    ) -> Result<()>;
+}
+
+/// Dedicated pluggable Lighting Algorithm (Direct Physical Lights / ReSTIR / GI / IBL).
+pub trait LightingAlgorithm: Send + Sync + 'static {
+    fn name(&self) -> &'static str;
+    fn build_lighting_passes(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut RdgBuilder,
+        blackboard: &mut RenderBlackboard,
+    ) -> Result<()>;
+}
+
+/// Dedicated pluggable Denoiser Backend (NRD ReLAX / À-trous / PassThrough hot-switchable).
+pub trait DenoiserBackend: Send + Sync + 'static {
+    fn name(&self) -> &'static str;
+    fn build_denoise_passes(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut RdgBuilder,
+        blackboard: &mut RenderBlackboard,
+    ) -> Result<()>;
+}
+
+/// Dedicated pluggable Post-Processing Stage (TAA / Bloom / ACES ToneMapping).
+pub trait PostProcessStage: Send + Sync + 'static {
+    fn name(&self) -> &'static str;
+    fn order(&self) -> u32;
+    fn build_post_passes(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut RdgBuilder,
+        blackboard: &mut RenderBlackboard,
+    ) -> Result<()>;
+}
+
+/// Composable top-level modular pipeline assembling independent feature crates with zero hardwiring.
+pub struct ModularRenderPipeline {
+    pub geometry_modules: Vec<Box<dyn RenderModule>>,
+    pub shadow_algorithms: Vec<Box<dyn ShadowAlgorithm>>,
+    pub material_modules: Vec<Box<dyn RenderModule>>,
+    pub lighting_algorithms: Vec<Box<dyn LightingAlgorithm>>,
+    pub denoiser: Box<dyn DenoiserBackend>,
+    pub effect_modules: Vec<Box<dyn RenderModule>>,
+    pub post_stages: Vec<Box<dyn PostProcessStage>>,
+}
+
+impl ModularRenderPipeline {
+    pub fn build_frame_graph(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut RdgBuilder,
+        blackboard: &mut RenderBlackboard,
+    ) -> Result<()> {
+        for m in &self.geometry_modules {
+            if m.is_enabled(env) {
+                m.build_passes(env, rdg, blackboard)?;
+            }
+        }
+        if env.config.enable_shadows {
+            for s in &self.shadow_algorithms {
+                s.build_shadow_passes(env, rdg, blackboard)?;
+            }
+        }
+        for m in &self.material_modules {
+            if m.is_enabled(env) {
+                m.build_passes(env, rdg, blackboard)?;
+            }
+        }
+        for l in &self.lighting_algorithms {
+            l.build_lighting_passes(env, rdg, blackboard)?;
+        }
+        self.denoiser.build_denoise_passes(env, rdg, blackboard)?;
+        for e in &self.effect_modules {
+            if e.is_enabled(env) {
+                e.build_passes(env, rdg, blackboard)?;
+            }
+        }
+        for p in &self.post_stages {
+            p.build_post_passes(env, rdg, blackboard)?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "engine-motion-gen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+engine-uaf.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true

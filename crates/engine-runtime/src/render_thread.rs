@@ -1,0 +1,441 @@
+use anyhow::Result;
+use ash::vk;
+use crossbeam_channel::{Sender, bounded};
+use engine_assets::AssetRegistry;
+use engine_jobs::WorkerPool;
+use engine_render_core::{
+    FrameRenderTargets, GpuSceneCache, GpuStreamStats, GpuVirtualPageStreamer,
+    ModularRenderPipeline, RdgBuilder, RdgCompileReport, RdgPassKind, RdgUsage, RenderBlackboard,
+    RenderConfig, RenderSnapshot, VirtualStreamBudget, modules::ModuleBuildEnv,
+};
+use engine_rhi_vulkan::{
+    BindlessHeap, DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, RhiStats, RhiThread, VulkanDevice,
+    VulkanSwapchain, WorkerCommandPools,
+};
+use render_denoise::RelaxAtrousDenoiser;
+use render_effects::AerialSkyEffectsModule;
+use render_geometry::VisibilityGeometryModule;
+use render_lighting::PhysicalLightingAlgorithm;
+use render_material::SurfaceMaterialModule;
+use render_post::TaaAndAcesPostStage;
+use render_shadow::DirectionalShadowAlgorithm;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+#[derive(Clone, Debug, Default)]
+pub struct RenderThreadMetrics {
+    pub rt_ms: f32,
+    pub rhi: RhiStats,
+    pub rdg: RdgCompileReport,
+    pub gpu_stream: GpuStreamStats,
+    pub width: u32,
+    pub height: u32,
+    pub triangles_drawn: u64,
+}
+
+enum RtMsg {
+    RegisterVirtualPackage {
+        unit_id: u32,
+        pages_path: PathBuf,
+    },
+    RenderFrame {
+        snapshot: RenderSnapshot,
+        config: RenderConfig,
+        requested_virtual_units: Vec<u32>,
+        readback_rgba: bool,
+        reply: Sender<Result<(RenderThreadMetrics, Option<Vec<u8>>)>>,
+    },
+    Shutdown,
+}
+
+/// Dedicated Render Thread owning `GpuSceneCache`, `ModularRenderPipeline`, `GpuVirtualPageStreamer`,
+/// `WorkerCommandPools`, and dispatching compiled `RhiFramePacket`s to the dedicated `RhiThread`.
+pub struct RenderThread {
+    tx: Sender<RtMsg>,
+    /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
+    desired_extent: Arc<std::sync::atomic::AtomicU64>,
+    pub device_name: String,
+    join: Option<JoinHandle<()>>,
+}
+
+impl RenderThread {
+    pub fn spawn(
+        device: Arc<VulkanDevice>,
+        assets: Arc<AssetRegistry>,
+        workers: Arc<WorkerPool>,
+        width: u32,
+        height: u32,
+        swapchain: Option<VulkanSwapchain>,
+    ) -> Result<Self> {
+        let device_name = device.device_name.clone();
+        let has_swapchain = swapchain.is_some();
+        let desired_extent = Arc::new(std::sync::atomic::AtomicU64::new(
+            ((width as u64) << 32) | (height as u64),
+        ));
+        let ext_clone = Arc::clone(&desired_extent);
+        let (tx, rx) = bounded::<RtMsg>(MAX_FRAMES_IN_FLIGHT + 2);
+        let (init_tx, init_rx) = bounded::<Result<()>>(1);
+
+        let join = thread::Builder::new()
+            .name("engine-render-thread".into())
+            .spawn(move || {
+                let init = (|| -> Result<_> {
+                    let bindless = BindlessHeap::new(Arc::clone(&device))?;
+                    let deletions = Arc::new(DeferredDeletionQueue::default());
+                    let cmd_pools = WorkerCommandPools::new(
+                        Arc::clone(&device),
+                        workers.total_slots(),
+                        device.queues.graphics,
+                    )?;
+                    let gpu_scene =
+                        GpuSceneCache::new(Arc::clone(&device), Arc::clone(&bindless), width, height)?;
+                    let vstreamer = GpuVirtualPageStreamer::new(
+                        Arc::clone(&device),
+                        VirtualStreamBudget::default(),
+                    )?;
+                    let rhi = RhiThread::spawn(
+                        Arc::clone(&device),
+                        Arc::clone(&bindless),
+                        Arc::clone(&deletions),
+                        swapchain,
+                    )?;
+                    let pipeline = build_default_modular_pipeline();
+                    Ok((cmd_pools, gpu_scene, vstreamer, rhi, pipeline))
+                })();
+
+                let (cmd_pools, mut gpu_scene, mut vstreamer, rhi, pipeline) = match init {
+                    Ok(v) => {
+                        let _ = init_tx.send(Ok(()));
+                        v
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        RtMsg::Shutdown => break,
+                        RtMsg::RegisterVirtualPackage {
+                            unit_id,
+                            pages_path,
+                        } => {
+                            vstreamer.register_package(unit_id, pages_path);
+                        }
+                        RtMsg::RenderFrame {
+                            snapshot,
+                            config,
+                            requested_virtual_units,
+                            readback_rgba,
+                            reply,
+                        } => {
+                            if has_swapchain {
+                                let packed = ext_clone.load(std::sync::atomic::Ordering::Acquire);
+                                let w = (packed >> 32) as u32;
+                                let h = (packed & 0xFFFF_FFFF) as u32;
+                                if w > 0 && h > 0 {
+                                    let _ = rhi.resize_swapchain([w, h]);
+                                }
+                            }
+                            let res = execute_render_frame(
+                                &device,
+                                &assets,
+                                &workers,
+                                &cmd_pools,
+                                &mut gpu_scene,
+                                &mut vstreamer,
+                                &rhi,
+                                &pipeline,
+                                &snapshot,
+                                &config,
+                                &requested_virtual_units,
+                                readback_rgba,
+                                has_swapchain,
+                            );
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+                let _ = device.wait_idle();
+            })?;
+
+        init_rx.recv()??;
+        Ok(Self {
+            tx,
+            desired_extent,
+            device_name,
+            join: Some(join),
+        })
+    }
+
+    pub fn register_virtual_package(&self, unit_id: u32, pages_path: PathBuf) {
+        let _ = self.tx.send(RtMsg::RegisterVirtualPackage {
+            unit_id,
+            pages_path,
+        });
+    }
+
+    pub fn resize_swapchain(&self, extent: [u32; 2]) {
+        let packed = ((extent[0] as u64) << 32) | (extent[1] as u64);
+        self.desired_extent
+            .store(packed, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn render_frame(
+        &self,
+        snapshot: RenderSnapshot,
+        config: RenderConfig,
+        requested_virtual_units: Vec<u32>,
+        readback_rgba: bool,
+    ) -> Result<(RenderThreadMetrics, Option<Vec<u8>>)> {
+        let (reply_tx, reply_rx) = bounded(1);
+        self.tx.send(RtMsg::RenderFrame {
+            snapshot,
+            config,
+            requested_virtual_units,
+            readback_rgba,
+            reply: reply_tx,
+        })?;
+        reply_rx.recv()?
+    }
+}
+
+impl Drop for RenderThread {
+    fn drop(&mut self) {
+        let _ = self.tx.send(RtMsg::Shutdown);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+pub fn build_default_modular_pipeline() -> ModularRenderPipeline {
+    ModularRenderPipeline {
+        geometry_modules: vec![Box::new(VisibilityGeometryModule)],
+        shadow_algorithms: vec![Box::new(DirectionalShadowAlgorithm)],
+        material_modules: vec![Box::new(SurfaceMaterialModule)],
+        lighting_algorithms: vec![Box::new(PhysicalLightingAlgorithm)],
+        denoiser: Box::new(RelaxAtrousDenoiser),
+        effect_modules: vec![Box::new(AerialSkyEffectsModule)],
+        post_stages: vec![Box::new(TaaAndAcesPostStage)],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_render_frame(
+    device: &VulkanDevice,
+    assets: &AssetRegistry,
+    workers: &WorkerPool,
+    cmd_pools: &WorkerCommandPools,
+    gpu_scene: &mut GpuSceneCache,
+    vstreamer: &mut GpuVirtualPageStreamer,
+    rhi: &RhiThread,
+    pipeline: &ModularRenderPipeline,
+    snapshot: &RenderSnapshot,
+    config: &RenderConfig,
+    requested_virtual_units: &[u32],
+    readback_rgba: bool,
+    has_swapchain: bool,
+) -> Result<(RenderThreadMetrics, Option<Vec<u8>>)> {
+    let t0 = Instant::now();
+    let frame_slot = (snapshot.frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
+    workers.set_frame_index(snapshot.frame_index);
+
+    // 1. Tick 64 KiB GPU Virtual Page Streamer -> produces Dedicated Transfer Queue DMA copies
+    let completed_tl = device.completed_graphics_timeline()?;
+    let cur_tl = device
+        .graphics_timeline_value
+        .load(std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    let transfer_copies = vstreamer.tick(requested_virtual_units, cur_tl, completed_tl)?;
+
+    // 2. Upload frame Camera / Instances / 64B Lights / Materials / Skin Matrices into BDA buffers
+    gpu_scene.prepare_frame(
+        frame_slot,
+        snapshot,
+        assets,
+        config.taa_blend,
+        config.denoise_mode as u32,
+    )?;
+
+    // 3. Reset per-worker Vulkan CommandPools for this frame slot (lock-free)
+    cmd_pools.reset_frame_slot(frame_slot)?;
+
+    // 4. Register all RenderTargets onto RDG & RenderBlackboard
+    let mut rdg = RdgBuilder::new();
+    let mut bb = RenderBlackboard::default();
+    let t = &gpu_scene.targets;
+    let s = &t.slots;
+    let ping = (snapshot.frame_index as usize) % 2;
+    let pong = 1 - ping;
+
+    bb.visibility_buffer = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.visibility, 0, 0),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.gbuf_albedo = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.gbuf_albedo, s.gbuf_albedo_s, 0),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.gbuf_normal = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.gbuf_normal, s.gbuf_normal_s, 0),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.gbuf_pos = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.gbuf_pos, s.gbuf_pos_s, 0),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.depth_reverse_z = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.depth, 0, 0),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.motion_vectors = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.motion, s.motion_s, 0),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.shadow_map = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.shadow_map, s.shadow_map_s, 0),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.shadow_map_far = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.shadow_map_far, s.shadow_map_far_s, 0),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.shadow_mask = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.shadow_mask, s.shadow_mask_s, s.shadow_mask_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.raw_direct = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.raw_direct, s.raw_direct_s, s.raw_direct_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.raw_indirect = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.raw_indirect, s.raw_indirect_s, s.raw_indirect_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.resolved_lighting = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.resolved_lighting, s.resolved_s, s.resolved_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.hdr_color = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.hdr_color, s.hdr_s, s.hdr_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.taa_history_prev = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.taa_history[ping], s.taa_s[ping], s.taa_u[ping]),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    ));
+    bb.taa_history_next = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.taa_history[pong], s.taa_s[pong], s.taa_u[pong]),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    let ldr_id = rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.ldr_output, s.ldr_s, s.ldr_u),
+        vk::ImageLayout::UNDEFINED,
+    );
+    bb.ldr_output = Some(ldr_id);
+
+    // 5. Build passes across all independent modular crates (parallel Secondary CmdBuf recording!)
+    let env = ModuleBuildEnv {
+        snapshot,
+        config,
+        gpu_scene,
+        workers,
+        cmd_pools,
+        frame_slot,
+    };
+    pipeline.build_frame_graph(&env, &mut rdg, &mut bb)?;
+
+    // Ensure TAA next history transitions cleanly to SHADER_READ_ONLY_OPTIMAL for next frame
+    if let Some(hist_next) = bb.taa_history_next {
+        rdg.add_pass(
+            "TransitionTaaHistoryForNextFrame",
+            vec![(hist_next, RdgUsage::ShaderSampledRead)],
+            RdgPassKind::Compute {
+                pipeline: vk::Pipeline::null(),
+                push_constants: vec![],
+                groups: [0, 0, 0],
+            },
+            false,
+        );
+    }
+
+    rdg.mark_external_output(ldr_id);
+    if readback_rgba {
+        rdg.add_pass(
+            "ReadbackLdrToHost",
+            vec![(ldr_id, RdgUsage::TransferSrc)],
+            RdgPassKind::CopyImageToBuffer {
+                src_image: ldr_id,
+                dst_buffer: t.readback_rgba8.handle,
+            },
+            true,
+        );
+    } else if has_swapchain {
+        rdg.add_pass(
+            "PreparePresentBlit",
+            vec![(ldr_id, RdgUsage::TransferSrc)],
+            RdgPassKind::Compute {
+                pipeline: vk::Pipeline::null(),
+                push_constants: vec![],
+                groups: [0, 0, 0],
+            },
+            true,
+        );
+    }
+
+    // 6. Compile RDG (Dead-Pass Culling + Synchronization2 Barrier synthesis)
+    let (mut packet, rdg_report) = rdg.compile(snapshot.frame_index, transfer_copies, None);
+    if has_swapchain {
+        packet.present_blit_src = Some((
+            t.ldr_output.handle,
+            vk::Extent2D {
+                width: t.width,
+                height: t.height,
+            },
+        ));
+    }
+    // Replace the dummy 0-group transition compute pass with BarrierOnly
+    for p in &mut packet.passes {
+        if let engine_rhi_vulkan::CompiledPassSubmit::ComputeDispatch {
+            name,
+            barriers,
+            groups,
+            ..
+        } = p
+            && *groups == [0, 0, 0]
+        {
+            *p = engine_rhi_vulkan::CompiledPassSubmit::BarrierOnly {
+                name,
+                barriers: std::mem::take(barriers),
+            };
+        }
+    }
+
+    let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+    // 7. Submit RhiFramePacket to dedicated RHI Thread
+    let rhi_stats = rhi.submit_and_wait(packet)?;
+
+    let rgba = if readback_rgba {
+        Some(gpu_scene.targets.readback_rgba8.read_mapped()?.to_vec())
+    } else {
+        None
+    };
+
+    Ok((
+        RenderThreadMetrics {
+            rt_ms,
+            rhi: rhi_stats,
+            rdg: rdg_report,
+            gpu_stream: vstreamer.stats,
+            width: gpu_scene.targets.width,
+            height: gpu_scene.targets.height,
+            triangles_drawn: gpu_scene.total_triangles_drawn,
+        },
+        rgba,
+    ))
+}

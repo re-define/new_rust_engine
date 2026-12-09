@@ -1,0 +1,33 @@
+//! Modular rendering kernel:
+//! - Immutable `RenderSnapshot` extracted from chunked `World` (Camera-Relative + 64B `GpuLight`)
+//! - Declarative `RdgBuilder` & compiler (topological sort, dead-pass culling, automatic
+//!   `vkCmdPipelineBarrier2` & `vk::ImageLayout` state tracking)
+//! - Strongly-typed `RenderBlackboard` for zero-coupling inter-module communication
+//! - Pluggable domain traits (`RenderModule`, `ShadowAlgorithm`, `LightingAlgorithm`,
+//!   `DenoiserBackend`, `PostProcessStage`)
+//! - GPU 64 KiB `GpuVirtualPageStreamer` (Feedback + Fair Quota + `PageLease` + `StagingRingBuffer`)
+//! - `GpuSceneCache` & `FrameRenderTargets` backed by `ash` + `gpu-allocator` + `BindlessHeap`.
+
+pub mod blackboard;
+pub mod gpu_scene;
+pub mod modules;
+pub mod rdg;
+pub mod snapshot;
+pub mod streaming;
+
+pub mod shaders {
+    include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
+}
+
+pub use blackboard::{RenderBlackboard, RenderImageResource};
+pub use gpu_scene::{FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, RenderPipelines};
+pub use modules::{
+    DenoiseMode, DenoiserBackend, LightingAlgorithm, ModularRenderPipeline, PostProcessStage,
+    RenderConfig, RenderModule, RenderStage, ShadowAlgorithm,
+};
+pub use rdg::{RdgBuildContext, RdgBuilder, RdgCompileReport, RdgImageId, RdgPassKind, RdgUsage};
+pub use snapshot::{
+    CameraSnapshot, ExtractedRenderItem, GpuCamera, GpuDrawInstance, GpuLight, GpuMaterial,
+    GpuVertex, RenderSnapshot, extract_snapshot,
+};
+pub use streaming::{GpuStreamStats, GpuVirtualPageStreamer, VirtualStreamBudget};

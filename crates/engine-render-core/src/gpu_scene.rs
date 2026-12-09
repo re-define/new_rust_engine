@@ -1,0 +1,1199 @@
+//! GPU Scene Cache, Vulkan 1.3 Dynamic Rendering Pipeline Cache, and Frame Render Targets.
+
+use crate::blackboard::RenderImageResource;
+use crate::shaders;
+use crate::snapshot::{
+    GpuCamera, GpuDrawInstance, GpuLight, GpuMaterial, GpuVertex, RenderSnapshot,
+    encode_material_gpu,
+};
+use anyhow::Result;
+use ash::vk;
+use engine_assets::{AssetRegistry, MaterialAsset, MeshAsset, TextureAsset};
+use engine_core::{AssetHandle, AssetId, EntityTags};
+use engine_rhi_vulkan::{
+    BindlessHeap, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, VulkanDevice,
+};
+use gpu_allocator::MemoryLocation;
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::sync::Arc;
+
+pub struct GpuMeshBuffers {
+    pub vertex_buf: GpuBuffer,
+    pub index_buf: GpuBuffer,
+    pub index_count: u32,
+}
+
+pub struct GpuTextureEntry {
+    pub image: GpuImage,
+    pub bindless_slot: u32,
+}
+
+pub struct RenderPipelines {
+    device: Arc<VulkanDevice>,
+    pub geometry_vis: vk::Pipeline,
+    pub geometry_outline_hull: vk::Pipeline,
+    pub shadow_depth: vk::Pipeline,
+    pub shadow_mask: vk::Pipeline,
+    pub lighting_direct: vk::Pipeline,
+    pub denoise_atrous: vk::Pipeline,
+    pub sky_effects: vk::Pipeline,
+    pub post_taa_aces: vk::Pipeline,
+}
+
+impl RenderPipelines {
+    pub fn new(device: Arc<VulkanDevice>, bindless: &BindlessHeap) -> Result<Self> {
+        let geom_formats = [
+            vk::Format::R32G32_UINT,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::R32G32B32A32_SFLOAT,
+            vk::Format::R16G16_SFLOAT,
+        ];
+        let geometry_vis = create_graphics_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::GEOMETRY_VIS_VERT,
+            Some(shaders::GEOMETRY_VIS_FRAG),
+            &geom_formats,
+            vk::Format::D32_SFLOAT,
+            vk::CullModeFlags::NONE, // Safe for double-sided foliage & mixed glTF windings
+            true,
+        )?;
+        let geometry_outline_hull = create_graphics_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::GEOMETRY_VIS_VERT,
+            Some(shaders::GEOMETRY_VIS_FRAG),
+            &geom_formats,
+            vk::Format::D32_SFLOAT,
+            vk::CullModeFlags::FRONT,
+            true,
+        )?;
+        let shadow_depth = create_graphics_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::SHADOW_DEPTH_VERT,
+            None,
+            &[],
+            vk::Format::D32_SFLOAT,
+            vk::CullModeFlags::NONE,
+            true,
+        )?;
+        let shadow_mask = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::SHADOW_MASK_COMP)?;
+        let lighting_direct = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::LIGHTING_DIRECT_COMP)?;
+        let denoise_atrous = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::DENOISE_ATROUS_COMP)?;
+        let sky_effects = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::SKY_EFFECTS_COMP)?;
+        let post_taa_aces = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::POST_TAA_ACES_COMP)?;
+
+        Ok(Self {
+            device,
+            geometry_vis,
+            geometry_outline_hull,
+            shadow_depth,
+            shadow_mask,
+            lighting_direct,
+            denoise_atrous,
+            sky_effects,
+            post_taa_aces,
+        })
+    }
+}
+
+impl Drop for RenderPipelines {
+    fn drop(&mut self) {
+        let pipes = [
+            self.geometry_vis,
+            self.geometry_outline_hull,
+            self.shadow_depth,
+            self.shadow_mask,
+            self.lighting_direct,
+            self.denoise_atrous,
+            self.sky_effects,
+            self.post_taa_aces,
+        ];
+        for p in pipes {
+            if p != vk::Pipeline::null() {
+                unsafe { self.device.device.destroy_pipeline(p, None) };
+            }
+        }
+    }
+}
+
+/// Resolution-dependent render targets registered into `BindlessHeap` once upon resize.
+pub struct FrameRenderTargets {
+    pub width: u32,
+    pub height: u32,
+    pub visibility: GpuImage,
+    pub gbuf_albedo: GpuImage,
+    pub gbuf_normal: GpuImage,
+    pub gbuf_pos: GpuImage,
+    pub depth: GpuImage,
+    pub motion: GpuImage,
+    pub shadow_map: GpuImage,
+    pub shadow_map_far: GpuImage,
+    pub shadow_mask: GpuImage,
+    pub raw_direct: GpuImage,
+    pub raw_indirect: GpuImage,
+    pub resolved_lighting: GpuImage,
+    pub hdr_color: GpuImage,
+    pub taa_history: [GpuImage; 2],
+    pub ldr_output: GpuImage,
+    pub readback_rgba8: GpuBuffer,
+    // Fixed bindless descriptor slots for every target
+    pub slots: TargetBindlessSlots,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TargetBindlessSlots {
+    pub gbuf_albedo_s: u32,
+    pub gbuf_normal_s: u32,
+    pub gbuf_pos_s: u32,
+    pub motion_s: u32,
+    pub shadow_map_s: u32,
+    pub shadow_map_far_s: u32,
+    pub shadow_mask_s: u32,
+    pub shadow_mask_u: u32,
+    pub raw_direct_s: u32,
+    pub raw_direct_u: u32,
+    pub raw_indirect_s: u32,
+    pub raw_indirect_u: u32,
+    pub resolved_s: u32,
+    pub resolved_u: u32,
+    pub hdr_s: u32,
+    pub hdr_u: u32,
+    pub taa_s: [u32; 2],
+    pub taa_u: [u32; 2],
+    pub ldr_s: u32,
+    pub ldr_u: u32,
+}
+
+impl FrameRenderTargets {
+    pub fn new(
+        device: Arc<VulkanDevice>,
+        bindless: &BindlessHeap,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let w = width.max(16);
+        let h = height.max(16);
+        let color_s_u = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::STORAGE;
+        let compute_s_u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
+
+        let visibility = GpuImage::new_2d(
+            Arc::clone(&device),
+            "Visibility_RG32UI",
+            w,
+            h,
+            vk::Format::R32G32_UINT,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let gbuf_albedo = GpuImage::new_2d(
+            Arc::clone(&device),
+            "GBuf_Albedo",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            color_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let gbuf_normal = GpuImage::new_2d(
+            Arc::clone(&device),
+            "GBuf_Normal",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            color_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let gbuf_pos = GpuImage::new_2d(
+            Arc::clone(&device),
+            "GBuf_WorldPos",
+            w,
+            h,
+            vk::Format::R32G32B32A32_SFLOAT,
+            color_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let depth = GpuImage::new_2d(
+            Arc::clone(&device),
+            "Depth_ReverseZ",
+            w,
+            h,
+            vk::Format::D32_SFLOAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::DEPTH,
+            1,
+        )?;
+        let motion = GpuImage::new_2d(
+            Arc::clone(&device),
+            "MotionVectors",
+            w,
+            h,
+            vk::Format::R16G16_SFLOAT,
+            color_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let shadow_map = GpuImage::new_2d(
+            Arc::clone(&device),
+            "ShadowMap_Near_2048",
+            2048,
+            2048,
+            vk::Format::D32_SFLOAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::DEPTH,
+            1,
+        )?;
+        let shadow_map_far = GpuImage::new_2d(
+            Arc::clone(&device),
+            "ShadowMap_Far_2048",
+            2048,
+            2048,
+            vk::Format::D32_SFLOAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::DEPTH,
+            1,
+        )?;
+        let shadow_mask = GpuImage::new_2d(
+            Arc::clone(&device),
+            "ShadowMaskSlot",
+            w,
+            h,
+            vk::Format::R16_SFLOAT,
+            compute_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let raw_direct = GpuImage::new_2d(
+            Arc::clone(&device),
+            "RawDirect",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let raw_indirect = GpuImage::new_2d(
+            Arc::clone(&device),
+            "RawIndirect",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let resolved_lighting = GpuImage::new_2d(
+            Arc::clone(&device),
+            "ResolvedLighting",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let hdr_color = GpuImage::new_2d(
+            Arc::clone(&device),
+            "HdrColor",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let taa0 = GpuImage::new_2d(
+            Arc::clone(&device),
+            "TaaHistory_0",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let taa1 = GpuImage::new_2d(
+            Arc::clone(&device),
+            "TaaHistory_1",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let ldr_output = GpuImage::new_2d(
+            Arc::clone(&device),
+            "LdrOutput_RGBA8",
+            w,
+            h,
+            vk::Format::R8G8B8A8_UNORM,
+            compute_s_u | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let readback_rgba8 = GpuBuffer::new(
+            Arc::clone(&device),
+            "LdrReadback",
+            (w as u64) * (h as u64) * 4,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuToCpu,
+        )?;
+
+        let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let slots = TargetBindlessSlots {
+            gbuf_albedo_s: bindless.register_sampled_image(gbuf_albedo.view, ro),
+            gbuf_normal_s: bindless.register_sampled_image(gbuf_normal.view, ro),
+            gbuf_pos_s: bindless.register_sampled_image(gbuf_pos.view, ro),
+            motion_s: bindless.register_sampled_image(motion.view, ro),
+            shadow_map_s: bindless.register_sampled_image(shadow_map.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
+            shadow_map_far_s: bindless.register_sampled_image(shadow_map_far.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
+            shadow_mask_s: bindless.register_sampled_image(shadow_mask.view, ro),
+            shadow_mask_u: bindless.register_storage_image(shadow_mask.view),
+            raw_direct_s: bindless.register_sampled_image(raw_direct.view, ro),
+            raw_direct_u: bindless.register_storage_image(raw_direct.view),
+            raw_indirect_s: bindless.register_sampled_image(raw_indirect.view, ro),
+            raw_indirect_u: bindless.register_storage_image(raw_indirect.view),
+            resolved_s: bindless.register_sampled_image(resolved_lighting.view, ro),
+            resolved_u: bindless.register_storage_image(resolved_lighting.view),
+            hdr_s: bindless.register_sampled_image(hdr_color.view, ro),
+            hdr_u: bindless.register_storage_image(hdr_color.view),
+            taa_s: [
+                bindless.register_sampled_image(taa0.view, ro),
+                bindless.register_sampled_image(taa1.view, ro),
+            ],
+            taa_u: [
+                bindless.register_storage_image(taa0.view),
+                bindless.register_storage_image(taa1.view),
+            ],
+            ldr_s: bindless.register_sampled_image(ldr_output.view, ro),
+            ldr_u: bindless.register_storage_image(ldr_output.view),
+        };
+
+        // Transition initial TAA histories to SHADER_READ_ONLY_OPTIMAL cleanly
+        device.immediate_submit(|cmd| {
+            let barriers = [taa0.handle, taa1.handle].map(|img| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(img)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+            });
+            let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+            unsafe { device.device.cmd_pipeline_barrier2(cmd, &dep) };
+        })?;
+
+        Ok(Self {
+            width: w,
+            height: h,
+            visibility,
+            gbuf_albedo,
+            gbuf_normal,
+            gbuf_pos,
+            depth,
+            motion,
+            shadow_map,
+            shadow_map_far,
+            shadow_mask,
+            raw_direct,
+            raw_indirect,
+            resolved_lighting,
+            hdr_color,
+            taa_history: [taa0, taa1],
+            ldr_output,
+            readback_rgba8,
+            slots,
+        })
+    }
+
+    pub fn as_rdg_resource(img: &GpuImage, sampled_slot: u32, storage_slot: u32) -> RenderImageResource {
+        RenderImageResource {
+            image: img.handle,
+            view: img.view,
+            format: img.format,
+            aspect: img.aspect,
+            extent: img.extent,
+            sampled_slot,
+            storage_slot,
+        }
+    }
+}
+
+/// Per-frame dynamic GPU buffers (double-buffered by `frame_slot`).
+pub struct DynamicFrameBuffers {
+    pub camera_buf: GpuBuffer,
+    pub instances_buf: GpuBuffer,
+    pub lights_buf: GpuBuffer,
+    pub materials_buf: GpuBuffer,
+    pub skins_buf: GpuBuffer,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DrawBatch {
+    pub index_buffer: vk::Buffer,
+    pub index_count: u32,
+    pub base_instance: u32,
+    pub instance_count: u32,
+    pub outline_hull: bool,
+    pub cast_shadow: bool,
+    pub far_shadow_caster: bool,
+}
+
+/// Central Render Thread GPU Cache holding uploaded meshes, bindless textures, pipelines,
+/// render targets, and per-frame prepared `DrawBatch`es.
+pub struct GpuSceneCache {
+    pub device: Arc<VulkanDevice>,
+    pub bindless: Arc<BindlessHeap>,
+    pub pipelines: RenderPipelines,
+    pub targets: FrameRenderTargets,
+    pub meshes: HashMap<AssetId, GpuMeshBuffers>,
+    pub textures: HashMap<AssetId, GpuTextureEntry>,
+    pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
+    pub draw_batches: Vec<DrawBatch>,
+    pub active_light_count: u32,
+    pub total_triangles_drawn: u64,
+}
+
+impl GpuSceneCache {
+    pub const MAX_INSTANCES: usize = 65_536;
+    pub const MAX_LIGHTS: usize = 512;
+    pub const MAX_MATERIALS: usize = 512;
+    pub const MAX_SKIN_MATRICES: usize = 262_144;
+
+    pub fn new(
+        device: Arc<VulkanDevice>,
+        bindless: Arc<BindlessHeap>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let pipelines = RenderPipelines::new(Arc::clone(&device), &bindless)?;
+        let targets = FrameRenderTargets::new(Arc::clone(&device), &bindless, width, height)?;
+
+        let make_frame_bufs = |slot: usize| -> Result<DynamicFrameBuffers> {
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER;
+            Ok(DynamicFrameBuffers {
+                camera_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("CamBuf_{slot}"),
+                    std::mem::size_of::<GpuCamera>() as u64,
+                    usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
+                instances_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("InstBuf_{slot}"),
+                    (Self::MAX_INSTANCES * std::mem::size_of::<GpuDrawInstance>()) as u64,
+                    usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
+                lights_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("LightBuf_{slot}"),
+                    (Self::MAX_LIGHTS * std::mem::size_of::<GpuLight>()) as u64,
+                    usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
+                materials_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("MatBuf_{slot}"),
+                    (Self::MAX_MATERIALS * std::mem::size_of::<GpuMaterial>()) as u64,
+                    usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
+                skins_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("SkinBuf_{slot}"),
+                    (Self::MAX_SKIN_MATRICES * std::mem::size_of::<[[f32; 4]; 4]>()) as u64,
+                    usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
+            })
+        };
+
+        let frame_bufs = [make_frame_bufs(0)?, make_frame_bufs(1)?];
+
+        Ok(Self {
+            device,
+            bindless,
+            pipelines,
+            targets,
+            meshes: HashMap::new(),
+            textures: HashMap::new(),
+            frame_bufs,
+            draw_batches: Vec::new(),
+            active_light_count: 0,
+            total_triangles_drawn: 0,
+        })
+    }
+
+    pub fn ensure_mesh_uploaded(
+        &mut self,
+        id: AssetId,
+        assets: &AssetRegistry,
+    ) -> Result<Option<(u64, vk::Buffer, u32)>> {
+        if let Some(m) = self.meshes.get(&id) {
+            return Ok(Some((m.vertex_buf.device_address, m.index_buf.handle, m.index_count)));
+        }
+        let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
+            return Ok(None);
+        };
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            return Ok(None);
+        }
+
+        let mut verts = Vec::with_capacity(mesh.positions.len());
+        let has_skin = mesh.joints.len() == mesh.positions.len()
+            && mesh.weights.len() == mesh.positions.len();
+        for i in 0..mesh.positions.len() {
+            let n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+            let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            let (j, w) = if has_skin {
+                let jj = mesh.joints[i];
+                ([jj[0] as u32, jj[1] as u32, jj[2] as u32, jj[3] as u32], mesh.weights[i])
+            } else {
+                ([0; 4], [0.0; 4])
+            };
+            verts.push(GpuVertex {
+                pos: mesh.positions[i],
+                _p0: 0.0,
+                normal: n,
+                _p1: 0.0,
+                uv,
+                _p2: [0.0; 2],
+                joints: j,
+                weights: w,
+            });
+        }
+
+        let v_bytes = bytemuck::cast_slice(&verts);
+        let i_bytes = bytemuck::cast_slice(&mesh.indices);
+        let mut stage_v = GpuBuffer::new(
+            Arc::clone(&self.device),
+            "StageV",
+            v_bytes.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+        stage_v.write_mapped(0, v_bytes)?;
+        let mut stage_i = GpuBuffer::new(
+            Arc::clone(&self.device),
+            "StageI",
+            i_bytes.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+        stage_i.write_mapped(0, i_bytes)?;
+
+        let vertex_buf = GpuBuffer::new(
+            Arc::clone(&self.device),
+            &format!("MeshV_{}", mesh.name),
+            v_bytes.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
+        let index_buf = GpuBuffer::new(
+            Arc::clone(&self.device),
+            &format!("MeshI_{}", mesh.name),
+            i_bytes.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
+
+        self.device.immediate_submit(|cmd| {
+            let rv = [vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: v_bytes.len() as u64,
+            }];
+            let ri = [vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: i_bytes.len() as u64,
+            }];
+            unsafe {
+                self.device
+                    .device
+                    .cmd_copy_buffer(cmd, stage_v.handle, vertex_buf.handle, &rv);
+                self.device
+                    .device
+                    .cmd_copy_buffer(cmd, stage_i.handle, index_buf.handle, &ri);
+            }
+        })?;
+
+        let v_bda = vertex_buf.device_address;
+        let i_handle = index_buf.handle;
+        let count = mesh.indices.len() as u32;
+        self.meshes.insert(
+            id,
+            GpuMeshBuffers {
+                vertex_buf,
+                index_buf,
+                index_count: count,
+            },
+        );
+        Ok(Some((v_bda, i_handle, count)))
+    }
+
+    pub fn ensure_texture_uploaded(&mut self, id: AssetId, assets: &AssetRegistry) -> Result<u32> {
+        if let Some(t) = self.textures.get(&id) {
+            return Ok(t.bindless_slot);
+        }
+        let Some(tex) = assets.get(AssetHandle::<TextureAsset>::new(id)) else {
+            return Ok(u32::MAX);
+        };
+        let mut stage = GpuBuffer::new(
+            Arc::clone(&self.device),
+            "StageTex",
+            tex.rgba8.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+        stage.write_mapped(0, &tex.rgba8)?;
+
+        let gen_mips = tex.width > 8 && tex.height > 8;
+        let mip_levels = if gen_mips {
+            (tex.width.max(tex.height) as f32).log2().floor() as u32 + 1
+        } else {
+            1
+        };
+
+        let img = GpuImage::new_2d(
+            Arc::clone(&self.device),
+            &tex.name,
+            tex.width,
+            tex.height,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR,
+            mip_levels,
+        )?;
+
+        self.device.immediate_submit(|cmd| {
+            let b1 = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(img.handle)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: mip_levels,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })];
+            let dep1 = vk::DependencyInfo::default().image_memory_barriers(&b1);
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(img.extent)];
+            unsafe {
+                self.device.device.cmd_pipeline_barrier2(cmd, &dep1);
+                self.device.device.cmd_copy_buffer_to_image(
+                    cmd,
+                    stage.handle,
+                    img.handle,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &region,
+                );
+            }
+
+            // Generate full mipmap chain via hardware LINEAR blit for shimmer-free anisotropic sampling
+            let mut mip_w = tex.width as i32;
+            let mut mip_h = tex.height as i32;
+            for mip in 1..mip_levels {
+                let b_src = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .image(img.handle)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: mip - 1,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })];
+                let dep_src = vk::DependencyInfo::default().image_memory_barriers(&b_src);
+                let next_w = (mip_w / 2).max(1);
+                let next_h = (mip_h / 2).max(1);
+                let blit = [vk::ImageBlit::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: mip - 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .src_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D { x: mip_w, y: mip_h, z: 1 },
+                    ])
+                    .dst_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: mip,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D { x: next_w, y: next_h, z: 1 },
+                    ])];
+                let b_done = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::BLIT)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(img.handle)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: mip - 1,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })];
+                let dep_done = vk::DependencyInfo::default().image_memory_barriers(&b_done);
+                unsafe {
+                    self.device.device.cmd_pipeline_barrier2(cmd, &dep_src);
+                    self.device.device.cmd_blit_image(
+                        cmd,
+                        img.handle,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        img.handle,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &blit,
+                        vk::Filter::LINEAR,
+                    );
+                    self.device.device.cmd_pipeline_barrier2(cmd, &dep_done);
+                }
+                mip_w = next_w;
+                mip_h = next_h;
+            }
+
+            let b_last = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image(img.handle)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: mip_levels - 1,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })];
+            let dep_last = vk::DependencyInfo::default().image_memory_barriers(&b_last);
+            unsafe {
+                self.device.device.cmd_pipeline_barrier2(cmd, &dep_last);
+            }
+        })?;
+
+        let slot = self
+            .bindless
+            .register_sampled_image(img.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        self.textures.insert(
+            id,
+            GpuTextureEntry {
+                image: img,
+                bindless_slot: slot,
+            },
+        );
+        Ok(slot)
+    }
+
+    /// Upload current frame's `RenderSnapshot` (camera, materials, lights, instances, skin matrices)
+    /// into the double-buffered BDA tables and build coalesced instanced `DrawBatch`es.
+    pub fn prepare_frame(
+        &mut self,
+        frame_slot: usize,
+        snapshot: &RenderSnapshot,
+        assets: &AssetRegistry,
+        taa_blend: f32,
+        denoise_mode: u32,
+    ) -> Result<()> {
+        let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
+
+        // 1. Collect & upload materials
+        let mut mat_map: HashMap<AssetId, u32> = HashMap::new();
+        let mut gpu_mats = Vec::new();
+        // Default fallback material at index 0
+        gpu_mats.push(encode_material_gpu(&MaterialAsset::default(), u32::MAX, u32::MAX));
+
+        for item in &snapshot.items {
+            if item.material.is_valid() && !mat_map.contains_key(&item.material.id) {
+                if let Some(m) = assets.get(item.material) {
+                    let albedo_slot = match m.albedo_tex {
+                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                        None => u32::MAX,
+                    };
+                    let palette_slot = match m.surface_palette_tex {
+                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                        None => u32::MAX,
+                    };
+                    let idx = gpu_mats.len() as u32;
+                    if (idx as usize) < Self::MAX_MATERIALS {
+                        gpu_mats.push(encode_material_gpu(&m, albedo_slot, palette_slot));
+                        mat_map.insert(item.material.id, idx);
+                    }
+                }
+            }
+        }
+
+        // 2. Ensure all referenced meshes are uploaded & coalesce instances by MeshAsset
+        let mut gpu_instances = Vec::with_capacity(snapshot.items.len());
+        self.draw_batches.clear();
+        let mut cur_mesh: Option<(AssetId, vk::Buffer, u32, bool, bool, bool)> = None;
+        let mut batch_start = 0u32;
+
+        for item in &snapshot.items {
+            if gpu_instances.len() >= Self::MAX_INSTANCES {
+                break;
+            }
+            let Some((v_bda, i_buf, i_count)) =
+                self.ensure_mesh_uploaded(item.mesh.id, assets)?
+            else {
+                continue;
+            };
+            let mat_idx = mat_map.get(&item.material.id).copied().unwrap_or(0);
+            let mut flags = 0u32;
+            if item.tags.contains(EntityTags::WIND_ANIMATED)
+                || item.tags.contains(EntityTags::VOXEL_FOLIAGE)
+            {
+                flags |= 1;
+            }
+            if item.tags.contains(EntityTags::WATER_EFFECT) {
+                flags |= 2;
+            }
+            let wants_outline = item.tags.contains(EntityTags::OUTLINE);
+            if wants_outline {
+                flags |= 4;
+            }
+            let is_proxy = item.tags.contains(EntityTags::HLOD_PROXY);
+            if is_proxy {
+                flags |= 8;
+            }
+            let cast_shadow = item.tags.contains(EntityTags::CAST_SHADOW);
+            let far_shadow_caster = cast_shadow && (is_proxy || item.bounds_radius >= 3.0);
+
+            let (safe_skin_off, safe_skin_cnt) = if item.skin_offset != u32::MAX
+                && (item.skin_offset as usize).saturating_add(item.skin_count as usize)
+                    <= Self::MAX_SKIN_MATRICES
+            {
+                (item.skin_offset, item.skin_count)
+            } else {
+                (u32::MAX, 0)
+            };
+            let inst_idx = gpu_instances.len() as u32;
+            gpu_instances.push(GpuDrawInstance {
+                model: item.model.to_cols_array_2d(),
+                prev_model: item.prev_model.to_cols_array_2d(),
+                tint: item.tint,
+                vertex_bda: v_bda,
+                index_bda: 0,
+                material_idx: mat_idx,
+                entity_id_lo: item.entity.index,
+                tags_lo: item.tags.0 as u32,
+                skin_offset: safe_skin_off,
+                skin_count: safe_skin_cnt,
+                flags,
+                _pad0: 0,
+                _pad1: 0,
+            });
+
+            match cur_mesh {
+                Some((prev_id, prev_ib, prev_ic, prev_out, prev_sh, prev_far))
+                    if prev_id == item.mesh.id
+                        && prev_out == wants_outline
+                        && prev_sh == cast_shadow
+                        && prev_far == far_shadow_caster =>
+                {
+                    let _ = (prev_ib, prev_ic);
+                }
+                Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) => {
+                    self.draw_batches.push(DrawBatch {
+                        index_buffer: prev_ib,
+                        index_count: prev_ic,
+                        base_instance: batch_start,
+                        instance_count: inst_idx - batch_start,
+                        outline_hull: prev_out,
+                        cast_shadow: prev_sh,
+                        far_shadow_caster: prev_far,
+                    });
+                    batch_start = inst_idx;
+                    cur_mesh = Some((
+                        item.mesh.id,
+                        i_buf,
+                        i_count,
+                        wants_outline,
+                        cast_shadow,
+                        far_shadow_caster,
+                    ));
+                }
+                None => {
+                    batch_start = inst_idx;
+                    cur_mesh = Some((
+                        item.mesh.id,
+                        i_buf,
+                        i_count,
+                        wants_outline,
+                        cast_shadow,
+                        far_shadow_caster,
+                    ));
+                }
+            }
+        }
+        if let Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) = cur_mesh {
+            let total = gpu_instances.len() as u32;
+            if total > batch_start {
+                self.draw_batches.push(DrawBatch {
+                    index_buffer: prev_ib,
+                    index_count: prev_ic,
+                    base_instance: batch_start,
+                    instance_count: total - batch_start,
+                    outline_hull: prev_out,
+                    cast_shadow: prev_sh,
+                    far_shadow_caster: prev_far,
+                });
+            }
+        }
+
+        let mut tri_sum = 0u64;
+        for b in &self.draw_batches {
+            tri_sum += (b.index_count as u64 / 3) * (b.instance_count as u64);
+        }
+        self.total_triangles_drawn = tri_sum;
+
+        // 3. Upload Camera, Lights, Materials, Instances, Skin Matrices
+        let cam = &snapshot.camera;
+        let view = cam.view_matrix();
+        let proj = cam.proj_matrix_reverse_z();
+        let vp = proj * view;
+        let inv_vp = vp.inverse();
+        let shadow_vp = cam.shadow_view_proj();
+        let shadow_vp_far = cam.shadow_view_proj_far();
+        let light_count = snapshot.lights.len().min(Self::MAX_LIGHTS) as u32;
+        self.active_light_count = light_count;
+
+        let gpu_cam = GpuCamera {
+            view: view.to_cols_array_2d(),
+            proj: proj.to_cols_array_2d(),
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: inv_vp.to_cols_array_2d(),
+            prev_view_proj: snapshot.prev_view_proj.to_cols_array_2d(),
+            shadow_view_proj: shadow_vp.to_cols_array_2d(),
+            shadow_view_proj_far: shadow_vp_far.to_cols_array_2d(),
+            camera_world_pos: [
+                cam.world_pos.x as f32,
+                cam.world_pos.y as f32,
+                cam.world_pos.z as f32,
+                cam.time_s,
+            ],
+            sun_dir_and_hour: [
+                cam.sun_toward_sky.x,
+                cam.sun_toward_sky.y,
+                cam.sun_toward_sky.z,
+                cam.hour_of_day,
+            ],
+            moon_dir_and_wind: [
+                cam.moon_toward_sky.x,
+                cam.moon_toward_sky.y,
+                cam.moon_toward_sky.z,
+                cam.wind_strength,
+            ],
+            sky_and_exposure: [0.5, 0.72, 1.0, cam.exposure_ev],
+            screen_and_counts: [
+                self.targets.width,
+                self.targets.height,
+                light_count,
+                snapshot.frame_index as u32,
+            ],
+            jitter_and_flags: [
+                cam.jitter_ndc[0],
+                cam.jitter_ndc[1],
+                taa_blend,
+                denoise_mode as f32,
+            ],
+        };
+
+        let fb = &mut self.frame_bufs[slot];
+        fb.camera_buf.write_mapped(0, bytemuck::bytes_of(&gpu_cam))?;
+        if !gpu_instances.is_empty() {
+            fb.instances_buf
+                .write_mapped(0, bytemuck::cast_slice(&gpu_instances))?;
+        }
+        if light_count > 0 {
+            fb.lights_buf.write_mapped(
+                0,
+                bytemuck::cast_slice(&snapshot.lights[..light_count as usize]),
+            )?;
+        }
+        fb.materials_buf
+            .write_mapped(0, bytemuck::cast_slice(&gpu_mats))?;
+        if !snapshot.skin_matrices.is_empty() {
+            let n = snapshot.skin_matrices.len().min(Self::MAX_SKIN_MATRICES);
+            // Zero-copy upload: glam::Mat4 is #[repr(C)] 16x f32 column-major Pod
+            fb.skins_buf
+                .write_mapped(0, bytemuck::cast_slice(&snapshot.skin_matrices[..n]))?;
+        }
+
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_graphics_pipeline(
+    device: &VulkanDevice,
+    layout: vk::PipelineLayout,
+    vs_spv: &[u8],
+    fs_spv: Option<&[u8]>,
+    color_formats: &[vk::Format],
+    depth_format: vk::Format,
+    cull: vk::CullModeFlags,
+    reverse_z: bool,
+) -> Result<vk::Pipeline> {
+    let entry = CString::new("main")?;
+    let vs_mod = device.create_shader_module(vs_spv)?;
+    let fs_mod = fs_spv.map(|b| device.create_shader_module(b)).transpose()?;
+
+    let mut stages = vec![
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs_mod)
+            .name(&entry),
+    ];
+    if let Some(fm) = fs_mod {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fm)
+                .name(&entry),
+        );
+    }
+
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(cull)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let msaa = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(if reverse_z {
+            vk::CompareOp::GREATER_OR_EQUAL
+        } else {
+            vk::CompareOp::LESS_OR_EQUAL
+        });
+
+    let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = color_formats
+        .iter()
+        .map(|_| {
+            vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(false)
+        })
+        .collect();
+    let color_blend =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+    let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(color_formats)
+        .depth_attachment_format(depth_format);
+
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&msaa)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&color_blend)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .push_next(&mut rendering_info);
+
+    let pipe = unsafe {
+        device
+            .device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+    }
+    .map_err(|(_, e)| anyhow::anyhow!("create_graphics_pipelines failed: {e}"))?[0];
+
+    unsafe {
+        device.device.destroy_shader_module(vs_mod, None);
+        if let Some(fm) = fs_mod {
+            device.device.destroy_shader_module(fm, None);
+        }
+    }
+    Ok(pipe)
+}
+
+fn create_compute_pipeline(
+    device: &VulkanDevice,
+    layout: vk::PipelineLayout,
+    cs_spv: &[u8],
+) -> Result<vk::Pipeline> {
+    let entry = CString::new("main")?;
+    let cs_mod = device.create_shader_module(cs_spv)?;
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(cs_mod)
+        .name(&entry);
+    let info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    let pipe = unsafe {
+        device
+            .device
+            .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+    }
+    .map_err(|(_, e)| anyhow::anyhow!("create_compute_pipelines failed: {e}"))?[0];
+    unsafe { device.device.destroy_shader_module(cs_mod, None) };
+    Ok(pipe)
+}

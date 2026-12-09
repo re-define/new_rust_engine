@@ -1,0 +1,28 @@
+//! Modern Vulkan 1.3 Render Hardware Interface built on `ash` + `gpu-allocator`.
+//!
+//! Core architectural pillars:
+//! - Vulkan 1.3 Dynamic Rendering (`VK_KHR_dynamic_rendering`), Synchronization2,
+//!   Timeline Semaphores, Buffer Device Address (BDA), and Bindless Descriptor Indexing.
+//! - Lock-free `WorkerCommandPools` (`worker_slots × MAX_FRAMES_IN_FLIGHT`) enabling
+//!   Task Workers to record Vulkan Secondary Command Buffers directly in parallel.
+//! - Dedicated Transfer Queue + persistent-mapped `StagingRingBuffer` + `PageLease`.
+//! - Dedicated `RhiThread` owning `vkQueueSubmit2`, `vkQueuePresentKHR`, and deferred deletion.
+
+pub mod commands;
+pub mod device;
+pub mod resources;
+pub mod rhi_thread;
+pub mod swapchain;
+
+pub use commands::{
+    BarrierPlan, BufferBarrierDesc, CompiledPassSubmit, DynamicAttachmentDesc,
+    DynamicRenderingPassDesc, ImageBarrierDesc, RhiFramePacket, SecondaryRecorder,
+    StagingCopyCmd, WorkerCommandPools,
+};
+pub use device::{MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice};
+pub use resources::{
+    BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, PageLease, StagingAllocation,
+    StagingRingBuffer,
+};
+pub use rhi_thread::{RhiStats, RhiThread, RhiThreadHandle};
+pub use swapchain::VulkanSwapchain;

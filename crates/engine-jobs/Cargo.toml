@@ -1,0 +1,10 @@
+[package]
+name = "engine-jobs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+crossbeam-deque.workspace = true
+crossbeam-queue.workspace = true

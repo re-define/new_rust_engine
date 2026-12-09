@@ -1,0 +1,33 @@
+{
+  "base": {
+    "trait": "input_pose"
+  },
+  "traits": [
+    {
+      "trait": "masked_overlay",
+      "clip": "run_41",
+      "speed": 1.0,
+      "weight": 0.85,
+      "mask": {
+        "Chest_06": 0.22,
+        "Right shoulder_058": 0.65,
+        "Right arm_059": 1.0,
+        "Right elbow_061": 1.0,
+        "Right wrist_063": 0.65,
+        "Left shoulder_083": 0.65,
+        "Left arm_084": 1.0,
+        "Left elbow_086": 1.0,
+        "Left wrist_088": 0.65
+      }
+    },
+    {
+      "trait": "physical_limbs"
+    },
+    {
+      "trait": "foot_placement"
+    },
+    {
+      "trait": "hand_ik"
+    }
+  ]
+}

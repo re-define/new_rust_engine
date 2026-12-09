@@ -1,0 +1,12 @@
+[package]
+name = "engine-physics"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+engine-assets.workspace = true
+engine-core.workspace = true
+glam.workspace = true
+rapier3d.workspace = true

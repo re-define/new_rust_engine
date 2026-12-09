@@ -1,0 +1,317 @@
+use crate::device::{MAX_FRAMES_IN_FLIGHT, VulkanDevice};
+use crate::resources::BindlessHeap;
+use anyhow::Result;
+use ash::vk;
+use std::sync::Arc;
+
+/// Per-Worker × Per-Frame-in-Flight lock-free Vulkan CommandPool matrix.
+/// Worker `w` exclusively owns `pools[w][frame_slot]` during frame recording,
+/// allowing parallel Vulkan Secondary Command Buffer recording with zero mutexes.
+pub struct WorkerCommandPools {
+    device: Arc<VulkanDevice>,
+    pools: Vec<[vk::CommandPool; MAX_FRAMES_IN_FLIGHT]>,
+    secondary_buffers: Vec<[Vec<vk::CommandBuffer>; MAX_FRAMES_IN_FLIGHT]>,
+    cursors: Vec<[std::sync::atomic::AtomicUsize; MAX_FRAMES_IN_FLIGHT]>,
+}
+
+impl WorkerCommandPools {
+    pub fn new(device: Arc<VulkanDevice>, worker_slots: usize, queue_family: u32) -> Result<Self> {
+        let mut pools = Vec::with_capacity(worker_slots);
+        let mut secondary_buffers = Vec::with_capacity(worker_slots);
+        let mut cursors = Vec::with_capacity(worker_slots);
+
+        for _ in 0..worker_slots {
+            let mut per_frame_pools = [vk::CommandPool::null(); MAX_FRAMES_IN_FLIGHT];
+            let mut per_frame_bufs: [Vec<vk::CommandBuffer>; MAX_FRAMES_IN_FLIGHT] =
+                std::array::from_fn(|_| Vec::new());
+            for slot in 0..MAX_FRAMES_IN_FLIGHT {
+                let info = vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(queue_family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+                let pool = unsafe { device.device.create_command_pool(&info, None) }?;
+                per_frame_pools[slot] = pool;
+                // Pre-allocate 8 secondary command buffers per worker per frame slot
+                let alloc_info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::SECONDARY)
+                    .command_buffer_count(8);
+                per_frame_bufs[slot] = unsafe { device.device.allocate_command_buffers(&alloc_info) }?;
+            }
+            pools.push(per_frame_pools);
+            secondary_buffers.push(per_frame_bufs);
+            cursors.push(std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)));
+        }
+
+        Ok(Self {
+            device,
+            pools,
+            secondary_buffers,
+            cursors,
+        })
+    }
+
+    /// Reset all worker pools for `frame_slot` after its GPU timeline has completed.
+    pub fn reset_frame_slot(&self, frame_slot: usize) -> Result<()> {
+        let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
+        for w in 0..self.pools.len() {
+            unsafe {
+                self.device
+                    .device
+                    .reset_command_pool(self.pools[w][slot], vk::CommandPoolResetFlags::empty())?;
+            }
+            self.cursors[w][slot].store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Lock-free checkout of a Secondary Command Buffer belonging exclusively to `worker_index`.
+    pub fn acquire_secondary(&self, worker_index: usize, frame_slot: usize) -> Result<vk::CommandBuffer> {
+        let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
+        let w = worker_index % self.pools.len();
+        let idx = self.cursors[w][slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if idx < self.secondary_buffers[w][slot].len() {
+            Ok(self.secondary_buffers[w][slot][idx])
+        } else {
+            let alloc_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pools[w][slot])
+                .level(vk::CommandBufferLevel::SECONDARY)
+                .command_buffer_count(1);
+            let cmd = unsafe { self.device.device.allocate_command_buffers(&alloc_info) }?[0];
+            Ok(cmd)
+        }
+    }
+}
+
+impl Drop for WorkerCommandPools {
+    fn drop(&mut self) {
+        for per_frame in &self.pools {
+            for &pool in per_frame {
+                if pool != vk::CommandPool::null() {
+                    unsafe { self.device.device.destroy_command_pool(pool, None) };
+                }
+            }
+        }
+    }
+}
+
+/// Safe ergonomic wrapper given to Task Workers for direct Vulkan 1.3 Secondary Command Buffer
+/// recording using `VK_KHR_dynamic_rendering` inheritance (zero `VkRenderPass` objects!).
+pub struct SecondaryRecorder<'a> {
+    pub device: &'a ash::Device,
+    pub cmd: vk::CommandBuffer,
+    pub bindless: &'a BindlessHeap,
+}
+
+impl<'a> SecondaryRecorder<'a> {
+    pub fn begin_dynamic_rendering(
+        device: &'a ash::Device,
+        bindless: &'a BindlessHeap,
+        cmd: vk::CommandBuffer,
+        color_formats: &[vk::Format],
+        depth_format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Result<Self> {
+        let mut rendering_inherit = vk::CommandBufferInheritanceRenderingInfo::default()
+            .color_attachment_formats(color_formats)
+            .depth_attachment_format(depth_format)
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+
+        let inherit = vk::CommandBufferInheritanceInfo::default().push_next(&mut rendering_inherit);
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(
+                vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+                    | vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE,
+            )
+            .inheritance_info(&inherit);
+
+        unsafe {
+            device.begin_command_buffer(cmd, &begin)?;
+            let viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: extent.width as f32,
+                height: extent.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent,
+            };
+            device.cmd_set_viewport(cmd, 0, &[viewport]);
+            device.cmd_set_scissor(cmd, 0, &[scissor]);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                bindless.pipeline_layout,
+                0,
+                &[bindless.set],
+                &[],
+            );
+        }
+
+        Ok(Self {
+            device,
+            cmd,
+            bindless,
+        })
+    }
+
+    pub fn bind_graphics_pipeline(&self, pipeline: vk::Pipeline) {
+        unsafe {
+            self.device
+                .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        }
+    }
+
+    pub fn push_constants<T: bytemuck::Pod>(&self, data: &T) {
+        let bytes = bytemuck::bytes_of(data);
+        unsafe {
+            self.device.cmd_push_constants(
+                self.cmd,
+                self.bindless.pipeline_layout,
+                vk::ShaderStageFlags::ALL,
+                0,
+                bytes,
+            );
+        }
+    }
+
+    pub fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+        unsafe {
+            self.device
+                .cmd_draw(self.cmd, vertex_count, instance_count, first_vertex, first_instance);
+        }
+    }
+
+    pub fn bind_index_buffer(&self, buffer: vk::Buffer, offset: u64, index_type: vk::IndexType) {
+        unsafe {
+            self.device
+                .cmd_bind_index_buffer(self.cmd, buffer, offset, index_type);
+        }
+    }
+
+    pub fn draw_indexed(
+        &self,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        unsafe {
+            self.device.cmd_draw_indexed(
+                self.cmd,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            );
+        }
+    }
+
+    pub fn finish(self) -> Result<vk::CommandBuffer> {
+        unsafe { self.device.end_command_buffer(self.cmd)? };
+        Ok(self.cmd)
+    }
+}
+
+/// RDG-computed image barrier translated by RHI Thread into `vkCmdPipelineBarrier2`.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageBarrierDesc {
+    pub image: vk::Image,
+    pub aspect: vk::ImageAspectFlags,
+    pub src_stage: vk::PipelineStageFlags2,
+    pub src_access: vk::AccessFlags2,
+    pub dst_stage: vk::PipelineStageFlags2,
+    pub dst_access: vk::AccessFlags2,
+    pub old_layout: vk::ImageLayout,
+    pub new_layout: vk::ImageLayout,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BufferBarrierDesc {
+    pub buffer: vk::Buffer,
+    pub offset: u64,
+    pub size: u64,
+    pub src_stage: vk::PipelineStageFlags2,
+    pub src_access: vk::AccessFlags2,
+    pub dst_stage: vk::PipelineStageFlags2,
+    pub dst_access: vk::AccessFlags2,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BarrierPlan {
+    pub image_barriers: Vec<ImageBarrierDesc>,
+    pub buffer_barriers: Vec<BufferBarrierDesc>,
+}
+
+#[derive(Clone, Copy)]
+pub struct DynamicAttachmentDesc {
+    pub view: vk::ImageView,
+    pub layout: vk::ImageLayout,
+    pub load_op: vk::AttachmentLoadOp,
+    pub store_op: vk::AttachmentStoreOp,
+    pub clear_value: vk::ClearValue,
+}
+
+#[derive(Clone)]
+pub struct DynamicRenderingPassDesc {
+    pub render_area: vk::Rect2D,
+    pub color_attachments: Vec<DynamicAttachmentDesc>,
+    pub depth_attachment: Option<DynamicAttachmentDesc>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StagingCopyCmd {
+    pub src_buffer: vk::Buffer,
+    pub src_offset: u64,
+    pub dst_buffer: vk::Buffer,
+    pub dst_offset: u64,
+    pub size: u64,
+}
+
+pub enum CompiledPassSubmit {
+    /// Dynamic Rendering pass whose draws were recorded in parallel by Task Workers
+    /// into Vulkan Secondary Command Buffers and stitched via `vkCmdExecuteCommands`.
+    GraphicsSecondary {
+        name: &'static str,
+        barriers: BarrierPlan,
+        rendering: DynamicRenderingPassDesc,
+        secondary_cmds: Vec<vk::CommandBuffer>,
+    },
+    /// Compute pass executed directly on Primary Command Buffer (Bindless + Push Constants).
+    ComputeDispatch {
+        name: &'static str,
+        barriers: BarrierPlan,
+        pipeline: vk::Pipeline,
+        push_constants: Vec<u8>,
+        groups: [u32; 3],
+    },
+    /// Image-to-buffer copy (used for offscreen video capture / GPU feedback readback).
+    CopyImageToBuffer {
+        name: &'static str,
+        barriers: BarrierPlan,
+        src_image: vk::Image,
+        src_layout: vk::ImageLayout,
+        dst_buffer: vk::Buffer,
+        extent: vk::Extent3D,
+    },
+    /// Standalone transition / synchronization barrier (e.g. before swapchain present).
+    BarrierOnly {
+        name: &'static str,
+        barriers: BarrierPlan,
+    },
+}
+
+/// Complete frame execution packet sent from Render Thread to RHI Thread.
+pub struct RhiFramePacket {
+    pub frame_index: u64,
+    pub transfer_copies: Vec<StagingCopyCmd>,
+    pub passes: Vec<CompiledPassSubmit>,
+    /// Optional swapchain image index to present after executing `passes`.
+    pub present_swapchain_image: Option<u32>,
+    /// Optional LDR image (`TRANSFER_SRC_OPTIMAL`) to blit into the active `VulkanSwapchain` and present.
+    pub present_blit_src: Option<(vk::Image, vk::Extent2D)>,
+}

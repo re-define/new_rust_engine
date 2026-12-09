@@ -1,0 +1,16 @@
+[package]
+name = "engine-render-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+bytemuck.workspace = true
+engine-assets.workspace = true
+engine-core.workspace = true
+engine-jobs.workspace = true
+engine-rhi-vulkan.workspace = true
+engine-world.workspace = true
+glam.workspace = true
+gpu-allocator.workspace = true

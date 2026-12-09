@@ -1,0 +1,14 @@
+[package]
+name = "engine-uaf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+engine-assets.workspace = true
+engine-core.workspace = true
+engine-jobs.workspace = true
+engine-mover.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true

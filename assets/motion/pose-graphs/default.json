@@ -1,0 +1,16 @@
+{
+  "base": {
+    "trait": "input_pose"
+  },
+  "traits": [
+    {
+      "trait": "physical_limbs"
+    },
+    {
+      "trait": "foot_placement"
+    },
+    {
+      "trait": "hand_ik"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+//! Complete Three-Thread Engine Runtime Orchestrator:
+//! - **Game Thread**: World (64 KiB pre-allocated chunks), Streaming, Cross-Chunk Migration,
+//!   Mover 2.0 (parallel), UAF Animation (parallel), Physics double-buffer handoff, Snapshot Extraction.
+//! - **Render Thread** (dedicated OS thread): Consumes immutable `RenderSnapshot`, drives
+//!   64 KiB `GpuVirtualPageStreamer`, builds modular RDG (`render-geometry`, `render-material`,
+//!   `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`) with
+//!   parallel Worker Secondary Command Buffer recording, compiles Barriers, submits `RhiFramePacket`.
+//! - **RHI Thread** (dedicated OS thread): Dedicated Transfer Queue DMA + Primary CmdBuf assembly
+//!   (`vkCmdExecuteCommands`) + `vkQueueSubmit2` + Swapchain Present / Offscreen RGBA8 readback.
+
+pub mod render_thread;
+pub mod runtime;
+pub mod telemetry;
+
+pub use render_thread::{RenderThread, RenderThreadMetrics};
+pub use runtime::{EngineConfig, EngineRuntime, FrameOutcome, NpcAgent};
+pub use telemetry::{InputEvent, TelemetrySnapshot, UiBridge, UiCommand};

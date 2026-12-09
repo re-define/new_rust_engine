@@ -1,0 +1,27 @@
+[package]
+name = "engine-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+crossbeam-channel.workspace = true
+engine-assets.workspace = true
+engine-core.workspace = true
+engine-jobs.workspace = true
+engine-mover.workspace = true
+engine-physics.workspace = true
+engine-render-core.workspace = true
+engine-rhi-vulkan.workspace = true
+engine-uaf.workspace = true
+engine-world.workspace = true
+glam.workspace = true
+raw-window-handle.workspace = true
+render-denoise.workspace = true
+render-effects.workspace = true
+render-geometry.workspace = true
+render-lighting.workspace = true
+render-material.workspace = true
+render-post.workspace = true
+render-shadow.workspace = true

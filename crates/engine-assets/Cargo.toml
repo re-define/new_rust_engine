@@ -1,0 +1,17 @@
+[package]
+name = "engine-assets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+engine-core.workspace = true
+glam.workspace = true
+gltf.workspace = true
+image.workspace = true
+lz4_flex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

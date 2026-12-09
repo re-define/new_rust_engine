@@ -1,0 +1,401 @@
+use bytemuck::{Pod, Zeroable};
+use engine_assets::{AssetRegistry, MaterialAsset, MeshAsset, ShadingModel};
+use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
+use engine_world::{ChunkResidency, LightKind, World};
+use glam::{DVec3, Mat4, Vec3};
+use std::collections::HashMap;
+
+/// 80-byte GPU vertex matching `VertexData` in `shaders/common.slang` (scalar layout).
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuVertex {
+    pub pos: [f32; 3],
+    pub _p0: f32,
+    pub normal: [f32; 3],
+    pub _p1: f32,
+    pub uv: [f32; 2],
+    pub _p2: [f32; 2],
+    pub joints: [u32; 4],
+    pub weights: [f32; 4],
+}
+
+/// Camera & celestial frame uniform buffer (BDA-addressed).
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuCamera {
+    pub view: [[f32; 4]; 4],
+    pub proj: [[f32; 4]; 4],
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub prev_view_proj: [[f32; 4]; 4],
+    pub shadow_view_proj: [[f32; 4]; 4],
+    pub shadow_view_proj_far: [[f32; 4]; 4],
+    pub camera_world_pos: [f32; 4],
+    pub sun_dir_and_hour: [f32; 4],
+    pub moon_dir_and_wind: [f32; 4],
+    pub sky_and_exposure: [f32; 4],
+    pub screen_and_counts: [u32; 4],
+    pub jitter_and_flags: [f32; 4],
+}
+
+/// Cache-line aligned 64-byte physical light matching Citadel's 7 light kinds.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C, align(64))]
+pub struct GpuLight {
+    pub pos_and_range: [f32; 4],
+    pub dir_and_type: [f32; 4],
+    pub color_and_power: [f32; 4],
+    pub shape_params: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<GpuLight>() == 64);
+
+/// 64-byte GPU material record pointing to Bindless texture slots.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuMaterial {
+    pub base_color: [f32; 4],
+    pub pbr_params: [f32; 4],
+    pub emissive_and_flags: [f32; 4],
+    pub tex_slots: [u32; 4],
+}
+
+/// Per-instance GPU record addressed via BDA in `geometry_vis.slang` and `shadow_depth.slang`.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuDrawInstance {
+    pub model: [[f32; 4]; 4],
+    pub prev_model: [[f32; 4]; 4],
+    pub tint: [f32; 4],
+    pub vertex_bda: u64,
+    pub index_bda: u64,
+    pub material_idx: u32,
+    pub entity_id_lo: u32,
+    pub tags_lo: u32,
+    pub skin_offset: u32,
+    pub skin_count: u32,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CameraSnapshot {
+    pub world_pos: DVec3,
+    pub target: DVec3,
+    pub fov_y_rad: f32,
+    pub near: f32,
+    pub aspect: f32,
+    pub width: u32,
+    pub height: u32,
+    pub time_s: f32,
+    pub hour_of_day: f32,
+    pub sun_toward_sky: Vec3,
+    pub moon_toward_sky: Vec3,
+    pub wind_strength: f32,
+    pub exposure_ev: f32,
+    pub jitter_ndc: [f32; 2],
+}
+
+impl CameraSnapshot {
+    /// Camera-relative view matrix (camera sits at origin `(0,0,0)` for zero float jitter).
+    pub fn view_matrix(&self) -> Mat4 {
+        let forward = (self.target - self.world_pos).as_vec3().normalize_or_zero();
+        let f = if forward.length_squared() < 1e-6 {
+            Vec3::NEG_Z
+        } else {
+            forward
+        };
+        Mat4::look_to_rh(Vec3::ZERO, f, Vec3::Y)
+    }
+
+    /// Unjittered Reverse-Z infinite-far Vulkan projection matrix (used for crisp TAA motion vectors).
+    pub fn proj_matrix_unjittered(&self) -> Mat4 {
+        let f = 1.0 / (self.fov_y_rad * 0.5).tan();
+        let near = self.near.max(0.05);
+        Mat4::from_cols_array_2d(&[
+            [f / self.aspect.max(0.1), 0.0, 0.0, 0.0],
+            [0.0, -f, 0.0, 0.0],
+            [0.0, 0.0, 0.0, -1.0],
+            [0.0, 0.0, near, 0.0],
+        ])
+    }
+
+    /// Reverse-Z infinite-far Vulkan projection matrix (`Y` flipped for Vulkan clip space).
+    pub fn proj_matrix_reverse_z(&self) -> Mat4 {
+        let mut m = self.proj_matrix_unjittered();
+        m.z_axis.x += self.jitter_ndc[0];
+        m.z_axis.y += self.jitter_ndc[1];
+        m
+    }
+
+    /// Camera-relative orthographic Reverse-Z shadow cascade matrix with light-space texel snapping
+    /// to eliminate shadow-edge crawling/swimming across large streamed worlds.
+    pub fn shadow_view_proj_cascade(&self, half: f32, eye_dist: f32, far: f32) -> Mat4 {
+        let key_dir = if self.sun_toward_sky.y >= 0.08 {
+            self.sun_toward_sky
+        } else {
+            self.moon_toward_sky
+        };
+        let light_dir = key_dir.normalize_or_zero();
+        let l = if light_dir.length_squared() < 1e-4 {
+            Vec3::new(-0.5, 0.8, 0.3).normalize()
+        } else {
+            light_dir
+        };
+        let near = 1.0f32;
+        let up = if l.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+        let light_right = up.cross(l).normalize();
+        let light_up = l.cross(light_right).normalize();
+
+        // Snap shadow focus in light-space texel grid increments (2*half / 2048) to stop edge crawl
+        let texel_world = (2.0 * half) / 2048.0;
+        let raw_focus = self.target.as_vec3();
+        let rx = (raw_focus.dot(light_right) / texel_world).round() * texel_world;
+        let ry = (raw_focus.dot(light_up) / texel_world).round() * texel_world;
+        let rz = raw_focus.dot(l);
+        let snapped_world = light_right * rx + light_up * ry + l * rz;
+
+        let focus = (snapped_world.as_dvec3() - self.world_pos).as_vec3();
+        let eye = focus + l * eye_dist;
+        let view = Mat4::look_at_rh(eye, focus, up);
+
+        let proj = Mat4::from_cols_array_2d(&[
+            [1.0 / half, 0.0, 0.0, 0.0],
+            [0.0, -1.0 / half, 0.0, 0.0],
+            [0.0, 0.0, 1.0 / (far - near), 0.0],
+            [0.0, 0.0, far / (far - near), 1.0],
+        ]);
+        proj * view
+    }
+
+    /// Cascade 0 (Near ±100m @ 2048²): crisp shadows for NPCs, arches, bridge deck & physics props.
+    pub fn shadow_view_proj(&self) -> Mat4 {
+        self.shadow_view_proj_cascade(100.0, 180.0, 380.0)
+    }
+
+    /// Cascade 1 (Far ±720m @ 2048²): 1.44 km directional shadow coverage including distant
+    /// full-detail islands AND low-poly HLOD proxy chunks!
+    pub fn shadow_view_proj_far(&self) -> Mat4 {
+        self.shadow_view_proj_cascade(720.0, 420.0, 1150.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtractedRenderItem {
+    pub entity: EntityId,
+    pub mesh: AssetHandle<MeshAsset>,
+    pub material: AssetHandle<MaterialAsset>,
+    pub tags: EntityTags,
+    pub model: Mat4,
+    pub prev_model: Mat4,
+    pub tint: [f32; 4],
+    pub skin_offset: u32,
+    pub skin_count: u32,
+    pub residency: ChunkResidency,
+    pub bounds_radius: f32,
+}
+
+/// Completely immutable, zero-entity-pointer RenderSnapshot handed from Game Thread -> Render Thread.
+#[derive(Clone)]
+pub struct RenderSnapshot {
+    pub frame_index: u64,
+    pub camera: CameraSnapshot,
+    pub prev_view_proj: Mat4,
+    pub items: Vec<ExtractedRenderItem>,
+    pub lights: Vec<GpuLight>,
+    pub skin_matrices: Vec<Mat4>,
+    pub selected_entity: Option<EntityId>,
+}
+
+/// Extract an immutable `RenderSnapshot` from the chunked `World` at the end of a Game Thread tick.
+/// Converts all double-precision chunk positions to Camera-Relative float32 and packs Light Entities
+/// into 64B `GpuLight`s.
+pub fn extract_snapshot(
+    frame_index: u64,
+    world: &World,
+    assets: &AssetRegistry,
+    camera: CameraSnapshot,
+    prev_view_proj: Mat4,
+    prev_world_models: &mut HashMap<EntityId, (DVec3, Mat4)>,
+    entity_skin_slices: &HashMap<EntityId, (u32, u32)>,
+    skin_matrices: Vec<Mat4>,
+    selected_entity: Option<EntityId>,
+) -> RenderSnapshot {
+    let mut items = Vec::with_capacity(2048);
+    let mut dir_lights = Vec::new();
+    let mut local_lights = Vec::new();
+
+    world.for_each_entity(|_coord, chunk_origin, residency, row| {
+        // 1. Light Entities -> 64B GpuLight
+        if row.tags.contains(EntityTags::LIGHT)
+            && let Some(light) = world.lights.get(&row.id)
+        {
+            let world_pos = chunk_origin + row.transform.pos().as_dvec3();
+            let rel_pos = (world_pos - camera.world_pos).as_vec3();
+            let aim_dir = (row.transform.rot() * Vec3::NEG_Z).normalize_or_zero();
+            let (shape_params, range) = match light.kind {
+                LightKind::Directional {
+                    angular_radius_deg,
+                    sky_fraction,
+                } => ([angular_radius_deg, 0.0, sky_fraction, 0.0], 0.0),
+                LightKind::Point { range, radius } => ([radius, 0.0, 0.0, 0.0], range),
+                LightKind::Spot {
+                    range,
+                    inner_cone_deg,
+                    outer_cone_deg,
+                    radius,
+                } => (
+                    [
+                        radius,
+                        inner_cone_deg.to_radians().cos(),
+                        outer_cone_deg.to_radians().cos(),
+                        0.0,
+                    ],
+                    range,
+                ),
+                LightKind::RectArea {
+                    width,
+                    height,
+                    range,
+                    two_sided,
+                } => ([width, height, 0.0, if two_sided { 1.0 } else { 0.0 }], range),
+                LightKind::DiskArea {
+                    radius,
+                    range,
+                    two_sided,
+                } => ([radius, 0.0, 0.0, if two_sided { 1.0 } else { 0.0 }], range),
+                LightKind::TubeArea {
+                    length,
+                    radius,
+                    range,
+                } => ([radius, length, 0.0, 0.0], range),
+                LightKind::Hemisphere { ground_color } => {
+                    ([ground_color[0], ground_color[1], ground_color[2], 0.0], 0.0)
+                }
+            };
+            let gpu_l = GpuLight {
+                pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
+                dir_and_type: [aim_dir.x, aim_dir.y, aim_dir.z, light.kind.type_code() as f32],
+                color_and_power: [
+                    light.color[0],
+                    light.color[1],
+                    light.color[2],
+                    light.intensity,
+                ],
+                shape_params,
+            };
+            if matches!(light.kind, LightKind::Directional { .. }) {
+                // Keep primary sun/moon directional key at slot 0 for ShadowMaskSlot alignment
+                if world
+                    .names
+                    .get(&row.id)
+                    .is_some_and(|n| n.contains("sun") || n.contains("Sun"))
+                {
+                    dir_lights.insert(0, gpu_l);
+                } else {
+                    dir_lights.push(gpu_l);
+                }
+            } else {
+                local_lights.push(gpu_l);
+            }
+        }
+
+        // 2. Visible Renderable Entities -> ExtractedRenderItem
+        if !row.tags.contains(EntityTags::VISIBLE) || !row.mesh.is_valid() {
+            return;
+        }
+        let mesh_h = AssetHandle::<MeshAsset>::new(row.mesh);
+        let mat_h = AssetHandle::<MaterialAsset>::new(if row.material.is_valid() {
+            row.material
+        } else {
+            AssetId::INVALID
+        });
+        if assets.get(mesh_h).is_none() {
+            return;
+        }
+
+        let world_pos = chunk_origin + row.transform.pos().as_dvec3();
+        let model = row
+            .transform
+            .to_camera_relative_mat4(chunk_origin, camera.world_pos);
+        let prev_model = prev_world_models
+            .get(&row.id)
+            .map(|(prev_wp, prev_rot_scl)| {
+                let rel = (*prev_wp - camera.world_pos).as_vec3();
+                Mat4::from_translation(rel) * *prev_rot_scl
+            })
+            .unwrap_or(model);
+        let rot_scl = Mat4::from_scale_rotation_translation(
+            row.transform.scl(),
+            row.transform.rot(),
+            Vec3::ZERO,
+        );
+        prev_world_models.insert(row.id, (world_pos, rot_scl));
+
+        let (skin_offset, skin_count) = entity_skin_slices
+            .get(&row.id)
+            .copied()
+            .unwrap_or((u32::MAX, 0));
+
+        items.push(ExtractedRenderItem {
+            entity: row.id,
+            mesh: mesh_h,
+            material: mat_h,
+            tags: row.tags,
+            model,
+            prev_model,
+            tint: row.tint,
+            skin_offset,
+            skin_count,
+            residency,
+            bounds_radius: row.bounds[3],
+        });
+    });
+
+    // Sort draw items by mesh & material to maximize instancing/cache locality
+    items.sort_unstable_by_key(|it| (it.mesh.id.0, it.material.id.0, it.entity.index));
+
+    let mut lights = dir_lights;
+    lights.extend(local_lights);
+
+    RenderSnapshot {
+        frame_index,
+        camera,
+        prev_view_proj,
+        items,
+        lights,
+        skin_matrices,
+        selected_entity,
+    }
+}
+
+pub fn encode_material_gpu(
+    mat: &MaterialAsset,
+    albedo_slot: u32,
+    palette_slot: u32,
+) -> GpuMaterial {
+    let shading_code = match mat.shading {
+        ShadingModel::Pbr => 0.0,
+        ShadingModel::Toon => 1.0,
+        ShadingModel::Foliage => 2.0,
+        ShadingModel::Water => 3.0,
+        ShadingModel::Emitter => 4.0,
+        ShadingModel::Terrain => 5.0,
+    };
+    GpuMaterial {
+        base_color: mat.base_color,
+        pbr_params: [mat.metallic, mat.roughness, mat.alpha_cutoff, shading_code],
+        emissive_and_flags: [
+            mat.emissive[0],
+            mat.emissive[1],
+            mat.emissive[2],
+            mat.outline as u32 as f32,
+        ],
+        tex_slots: [
+            albedo_slot,
+            palette_slot,
+            if mat.double_sided { 1 } else { 0 },
+            0,
+        ],
+    }
+}
