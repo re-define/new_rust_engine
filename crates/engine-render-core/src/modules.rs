@@ -148,14 +148,15 @@ impl ModularRenderPipeline {
                 m.build_passes(env, rdg, blackboard)?;
             }
         }
-        if env.config.enable_shadows {
-            for s in &self.shadow_algorithms {
-                s.build_shadow_passes(env, rdg, blackboard)?;
-            }
-        }
+        // UE 5.7 Visibility Buffer order: Geometry -> Tile-Classified Deferred Material Resolve -> Shadows -> Lighting!
         for m in &self.material_modules {
             if m.is_enabled(env) {
                 m.build_passes(env, rdg, blackboard)?;
+            }
+        }
+        if env.config.enable_shadows {
+            for s in &self.shadow_algorithms {
+                s.build_shadow_passes(env, rdg, blackboard)?;
             }
         }
         for l in &self.lighting_algorithms {

@@ -1,22 +1,25 @@
-// Stage 0: Cluster DAG + 8-Way BVH Root Seeder & Coarse-LOD Shadow Cluster Emitter (`cluster_instances.slang`).
-// - For each `GpuDrawInstance` backed by a baked `GpuClusterAsset` (`cluster_asset_bda != 0`):
-//   1. Tests root BVH sphere against main 5-plane Reverse-Z frustum -> seeds `bvh_nodes_0[]` + `bvh_args_0`!
-//   2. Tests root sphere against Near (±100m) & Far (±720m) shadow cascades -> emits LOD-appropriate
-//      coarse triangle clusters directly into `shadow_near_clusters[]` / `shadow_far_clusters[]` for
-//      `cluster_shadow_mesh.slang` (`VK_EXT_mesh_shader`)!
+// Stage 0: Cluster DAG + 8-Way BVH Root Seeder & Coarse-LOD Triangle + Voxel-Brick Shadow Emitter!
+// (`cluster_instances.slang`)
+// - Seeds main camera BVH8 Level-0 traversal queue with subgroup coalescing.
+// - Near Shadow (±100m): emits crisp coarse triangle meshlets (`shadow_near_buf`).
+// - Far Shadow (±720m):
+//     * Foliage assets with Multi-Level Voxel DAGs emit their coarsest `4×4×4` Voxel Brick root
+//       directly into `shadow_far_bricks_buf` -> rasterized by `brick_shadow_mesh.slang` (UE 5.7 VSM Voxels!)
+//     * Non-foliage structures/cliffs emit coarse triangle meshlets (`shadow_far_buf`).
 import common;
 
 struct ClusterInstPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
-    uint64_t bvh_nodes_0_bda;      // uint2[MAX_BVH_QUEUE] = (inst_idx, node_idx)
-    uint64_t shadow_near_buf_bda;  // uint4[MAX_SHADOW_CLUSTERS] = (inst_idx, meshlet_idx, 0, 0)
-    uint64_t shadow_far_buf_bda;   // uint4[MAX_SHADOW_CLUSTERS]
-    uint64_t cluster_args_bda;     // uint[64] unified indirect dispatch/draw args + telemetry!
+    uint64_t bvh_nodes_0_bda;        // uint2[MAX_BVH_QUEUE] = (inst_idx, node_idx)
+    uint64_t shadow_near_buf_bda;    // uint4[MAX_SHADOW_CLUSTERS] = (inst_idx, meshlet_idx, 0, 0)
+    uint64_t shadow_far_buf_bda;     // uint4[MAX_SHADOW_CLUSTERS]
+    uint64_t shadow_far_bricks_bda;  // uint4[MAX_BRICK_JOBS] = (inst_idx, meshlet_idx, brick_base, 0)
+    uint64_t cluster_args_bda;       // uint[96]
     uint instance_count;
     uint max_bvh_nodes;
     uint max_shadow_clusters;
-    uint _pad0;
+    uint max_shadow_bricks;
 };
 
 [[vk::push_constant]] ConstantBuffer<ClusterInstPush> pc;
@@ -67,7 +70,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // 2. Shadow Cascades: pick coarse triangle DAG LOD (vastly fewer shadow triangles than LOD 0!)
+    // 2. Shadow Cascades
     bool want_near = (inst.flags & 16u) != 0u && sphereInOrtho(cam.shadow_view_proj, center, radius, 100.0);
     bool want_far  = (inst.flags & 32u) != 0u && radius >= 5.0 && sphereInOrtho(cam.shadow_view_proj_far, center, radius, 720.0);
     if (!want_near && !want_far) return;
@@ -75,19 +78,58 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuClusterGroup* groups = (GpuClusterGroup*)asset.groups_bda;
     GpuMeshlet* meshlets = (GpuMeshlet*)asset.meshlets_bda;
 
-    // O(1) check: if this asset has a foliage voxel-brick root, it is ALWAYS stored at `groups[group_count - 1]`!
+    // Detect Multi-Level Voxel DAG root (always stored at tail of `groups[]`)!
+    bool has_voxel_root = false;
+    uint coarsest_voxel_g = 0u;
     float voxel_cut_err = 1e30;
     if (asset.group_count > 0u) {
-        GpuClusterGroup last_g = groups[asset.group_count - 1u];
-        if ((last_g.flags & GROUP_FLAG_VOXEL_REPLACEMENT) != 0u) {
-            voxel_cut_err = last_g.geometric_error;
+        GpuClusterGroup tail = groups[asset.group_count - 1u];
+        if ((tail.flags & GROUP_FLAG_VOXEL_REPLACEMENT) != 0u) {
+            has_voxel_root = true;
+            coarsest_voxel_g = asset.group_count - 1u;
+            // Walk back across up to 3 voxel hierarchy levels to find fine-voxel handoff error!
+            for (int k = int(asset.group_count) - 1; k >= max(0, int(asset.group_count) - 4); --k) {
+                GpuClusterGroup vg = groups[uint(k)];
+                if ((vg.flags & GROUP_FLAG_VOXEL_REPLACEMENT) != 0u) {
+                    voxel_cut_err = min(voxel_cut_err, vg.geometric_error);
+                } else {
+                    break;
+                }
+            }
         }
     }
 
-    // Exact world-space error cut matching Near (±100m @ 2048²) and Far (±720m @ 2048²)
+    // UE 5.7 VSM Voxels: For Far Shadow Cascade (±720m), foliage with a Multi-Level Voxel DAG emits
+    // its ultra-compact coarsest `4×4×4` Voxel Brick root directly into `brick_shadow_mesh.slang`!
+    bool far_via_voxels = want_far && has_voxel_root && pc.shadow_far_bricks_bda != 0;
+    if (far_via_voxels) {
+        GpuClusterGroup vg = groups[coarsest_voxel_g];
+        uint mid = vg.first_cluster;
+        GpuMeshlet vm = meshlets[mid];
+        uint brick_count = vm.vertex_count;
+        uint wg_count = (brick_count + 7u) / 8u;
+        uint bslot = 0u;
+        InterlockedAdd(args[75], wg_count, bslot);
+        uint4* sb = (uint4*)pc.shadow_far_bricks_bda;
+        for (uint g = 0u; g < wg_count; ++g) {
+            uint s = bslot + g;
+            if (s < pc.max_shadow_bricks) {
+                sb[s] = uint4(idx, mid, g * 8u, 0u);
+            }
+        }
+        if (bslot < pc.max_shadow_bricks && wg_count > 0u) {
+            uint last_b = min(bslot + wg_count - 1u, pc.max_shadow_bricks - 1u);
+            publishMeshIndirect(args + 72u, last_b);
+        }
+        uint dummy;
+        InterlockedAdd(args[59], brick_count, dummy); // shadow_far_bricks
+    }
+
+    bool need_tri_far = want_far && !far_via_voxels;
+    if (!want_near && !need_tri_far) return;
+
     const float NEAR_SHADOW_ERR_M = 0.20;
     const float FAR_SHADOW_ERR_M  = 2.00;
-
     uint local_shadow_tris = 0u;
     uint local_near_cnt = 0u;
     uint local_far_cnt = 0u;
@@ -97,7 +139,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         if ((grp.flags & GROUP_FLAG_VOXEL_REPLACEMENT) != 0u) continue;
         float eff_parent_err = (grp.parent_error >= voxel_cut_err * 0.999) ? 1e30 : (grp.parent_error * sc);
         bool grp_near_ok = want_near && (eff_parent_err > NEAR_SHADOW_ERR_M);
-        bool grp_far_ok  = want_far  && (eff_parent_err > FAR_SHADOW_ERR_M);
+        bool grp_far_ok  = need_tri_far && (eff_parent_err > FAR_SHADOW_ERR_M);
         if (!grp_near_ok && !grp_far_ok) continue;
 
         for (uint c = 0u; c < grp.cluster_count; ++c) {

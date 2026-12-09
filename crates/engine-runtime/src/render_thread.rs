@@ -384,10 +384,15 @@ fn execute_render_frame(
     vstreamer.stats.tri_clusters_hiz_culled = ca[51];
     vstreamer.stats.tri_clusters_recovered = ca[52];
     vstreamer.stats.voxel_bricks_rendered = ca[53];
+    vstreamer.stats.soft_bricks_rendered = ca[58];
     vstreamer.stats.effective_cluster_tris_main = ca[54];
     vstreamer.stats.effective_cluster_tris_shadow = ca[55];
     vstreamer.stats.shadow_near_clusters = ca[56];
     vstreamer.stats.shadow_far_clusters = ca[57];
+    vstreamer.stats.shadow_far_bricks = ca[59];
+    vstreamer.stats.vis64_deferred_material_active = true;
+    vstreamer.stats.material_tiles_classified = ca[60];
+    vstreamer.stats.virtual_textures_registered = gpu_scene.vt.len() as u32;
 
     // 3. Reset per-worker Vulkan CommandPools for this frame slot (lock-free)
     cmd_pools.reset_frame_slot(frame_slot)?;
@@ -405,15 +410,15 @@ fn execute_render_frame(
         vk::ImageLayout::UNDEFINED,
     ));
     bb.gbuf_albedo = Some(rdg.register_image(
-        FrameRenderTargets::as_rdg_resource(&t.gbuf_albedo, s.gbuf_albedo_s, 0),
+        FrameRenderTargets::as_rdg_resource(&t.gbuf_albedo, s.gbuf_albedo_s, s.gbuf_albedo_u),
         vk::ImageLayout::UNDEFINED,
     ));
     bb.gbuf_normal = Some(rdg.register_image(
-        FrameRenderTargets::as_rdg_resource(&t.gbuf_normal, s.gbuf_normal_s, 0),
+        FrameRenderTargets::as_rdg_resource(&t.gbuf_normal, s.gbuf_normal_s, s.gbuf_normal_u),
         vk::ImageLayout::UNDEFINED,
     ));
     bb.gbuf_pos = Some(rdg.register_image(
-        FrameRenderTargets::as_rdg_resource(&t.gbuf_pos, s.gbuf_pos_s, 0),
+        FrameRenderTargets::as_rdg_resource(&t.gbuf_pos, s.gbuf_pos_s, s.gbuf_pos_u),
         vk::ImageLayout::UNDEFINED,
     ));
     bb.depth_reverse_z = Some(rdg.register_image(
@@ -421,7 +426,7 @@ fn execute_render_frame(
         vk::ImageLayout::UNDEFINED,
     ));
     bb.motion_vectors = Some(rdg.register_image(
-        FrameRenderTargets::as_rdg_resource(&t.motion, s.motion_s, 0),
+        FrameRenderTargets::as_rdg_resource(&t.motion, s.motion_s, s.motion_u),
         vk::ImageLayout::UNDEFINED,
     ));
     bb.shadow_map = Some(rdg.register_image(
@@ -543,7 +548,7 @@ fn execute_render_frame(
             RdgPassKind::CopyBuffer {
                 src: fb.cluster_args_buf.handle,
                 dst: fb.cluster_args_readback_buf.handle,
-                size: 256,
+                size: 384,
             },
             true,
         );

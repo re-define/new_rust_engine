@@ -684,15 +684,20 @@ fn partition_clusters_into_groups(
 /// Voxelize a foliage mesh's triangles into UE 5.7 / `render_lab`-style bone-grouped `4×4×4` Sparse
 /// Voxel Bricks (`GpuVoxelBrick` + `GpuVoxelCell`) with exact 64-bit occupancy, 6-face exposure,
 /// 26-neighbor volumetric AO, and area-weighted smooth normals!
-fn build_foliage_voxel_bricks(
+/// Build a UE 5.7-style **Multi-Level Hierarchical `4×4×4` Sparse Voxel Brick DAG**
+/// (Fine `16³` -> 2×2×2 density/opacity-preserving `8³` -> 2×2×2 coarse `4³` root bricks!).
+/// Each occupied `GpuVoxelCell` packs 6-face exposure, 8-bit volumetric opacity (`opacity_u8`),
+/// and 9+9-bit quantized original texture UV (`uv_u_q9`, `uv_v_q9`) for fully decoupled
+/// Visibility Buffer deferred material evaluation!
+fn build_foliage_voxel_hierarchy(
     mesh: &MeshAsset,
     tris: &[[u32; 3]],
     voxel_res_xy: i32,
     out_bricks: &mut Vec<GpuVoxelBrick>,
     out_cells: &mut Vec<GpuVoxelCell>,
-) -> Option<(u32, u32, u32, u32, [f32; 4])> {
+) -> Vec<(u32, u32, u32, u32, [f32; 4], f32)> {
     if tris.is_empty() || mesh.positions.is_empty() {
-        return None;
+        return Vec::new();
     }
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
@@ -704,18 +709,21 @@ fn build_foliage_voxel_bricks(
         }
     }
     let ext = (bmax - bmin).max(Vec3::splat(0.1));
-    let cell_size = (ext.x.max(ext.z).max(ext.y * 0.65) / (voxel_res_xy.max(4) as f32)).max(0.08);
+    let base_cell_size = (ext.x.max(ext.z).max(ext.y * 0.65) / (voxel_res_xy.max(4) as f32)).max(0.08);
 
+    #[derive(Clone)]
     struct CellAccum {
         nrm_sum: Vec3,
+        uv_sum: Vec2,
         ao_sum: f32,
         cls_sum: f32,
+        opacity: f32,
         weight_sum: f32,
         joint_votes: [f32; 4],
     }
 
     let has_skin = mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
-    let mut grid: HashMap<[i32; 3], CellAccum> = HashMap::new();
+    let mut fine_grid: HashMap<[i32; 3], CellAccum> = HashMap::new();
 
     for &t in tris {
         let p = [
@@ -759,20 +767,22 @@ fn build_foliage_voxel_bricks(
         ];
         for sp in samples {
             let g = [
-                ((sp.x - bmin.x) / cell_size).floor() as i32,
-                ((sp.y - bmin.y) / cell_size).floor() as i32,
-                ((sp.z - bmin.z) / cell_size).floor() as i32,
+                ((sp.x - bmin.x) / base_cell_size).floor() as i32,
+                ((sp.y - bmin.y) / base_cell_size).floor() as i32,
+                ((sp.z - bmin.z) / base_cell_size).floor() as i32,
             ];
-            let acc = grid.entry(g).or_insert_with(|| CellAccum {
+            let acc = fine_grid.entry(g).or_insert_with(|| CellAccum {
                 nrm_sum: Vec3::ZERO,
+                uv_sum: Vec2::ZERO,
                 ao_sum: 0.0,
                 cls_sum: 0.0,
+                opacity: 1.0,
                 weight_sum: 0.0,
                 joint_votes: [0.0; 4],
             });
             let v_nrm = if nrm.y < -0.2 { -nrm } else { nrm };
             acc.nrm_sum += v_nrm * area;
-            // Preserve encoded AO/class when UV looks like botanical AO/class, else infer from height
+            acc.uv_sum += uv_avg * area;
             let h_frac = ((sp.y - bmin.y) / ext.y).clamp(0.0, 1.0);
             let cls = if uv_avg.y > 0.01 && uv_avg.y <= 1.05 {
                 uv_avg.y.clamp(0.0, 1.0)
@@ -794,142 +804,220 @@ fn build_foliage_voxel_bricks(
             }
         }
     }
-    if grid.is_empty() {
-        return None;
+    if fine_grid.is_empty() {
+        return Vec::new();
     }
 
-    // Group occupied cells by `(dominant_joint, brick_x, brick_y, brick_z)` matching `render_lab/bricks.rs`!
-    let mut brick_buckets: BTreeMap<(u32, i32, i32, i32), Vec<([i32; 3], u32)>> = BTreeMap::new();
-    for (&g, acc) in &grid {
-        let dom_joint = acc
-            .joint_votes
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(j, _)| j as u32)
-            .unwrap_or(0);
-        let key = (dom_joint, g[0].div_euclid(4), g[1].div_euclid(4), g[2].div_euclid(4));
-        brick_buckets.entry(key).or_default().push((g, dom_joint));
-    }
-
-    let first_brick = out_bricks.len() as u32;
-    let first_cell = out_cells.len() as u32;
-    let mut brick_pts = Vec::new();
-
-    for ((joint_idx, bx, by, bz), cells_in_brick) in brick_buckets {
-        let base_g = [bx * 4, by * 4, bz * 4];
-        let mut bit_to_grid: [Option<[i32; 3]>; 64] = [None; 64];
-        let mut occ: u64 = 0;
-        let mut lo = [3u32; 3];
-        let mut hi = [0u32; 3];
-
-        for (g, _) in cells_in_brick {
-            let lx = (g[0] - base_g[0]) as u32;
-            let ly = (g[1] - base_g[1]) as u32;
-            let lz = (g[2] - base_g[2]) as u32;
-            if lx < 4 && ly < 4 && lz < 4 {
-                let bit = (lx + ly * 4 + lz * 16) as usize;
-                occ |= 1u64 << bit;
-                bit_to_grid[bit] = Some(g);
-                lo[0] = lo[0].min(lx);
-                lo[1] = lo[1].min(ly);
-                lo[2] = lo[2].min(lz);
-                hi[0] = hi[0].max(lx);
-                hi[1] = hi[1].max(ly);
-                hi[2] = hi[2].max(lz);
-            }
+    // Helper: pack a voxel grid level into bone-grouped `4×4×4` sparse `GpuVoxelBrick`s + `GpuVoxelCell`s!
+    let pack_level = |grid: &HashMap<[i32; 3], CellAccum>,
+                      cell_size: f32,
+                      out_bricks: &mut Vec<GpuVoxelBrick>,
+                      out_cells: &mut Vec<GpuVoxelCell>|
+     -> Option<(u32, u32, u32, u32, [f32; 4], f32)> {
+        let mut brick_buckets: BTreeMap<(u32, i32, i32, i32), Vec<([i32; 3], u32)>> = BTreeMap::new();
+        for (&g, acc) in grid {
+            let dom_joint = acc
+                .joint_votes
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(j, _)| j as u32)
+                .unwrap_or(0);
+            let key = (dom_joint, g[0].div_euclid(4), g[1].div_euclid(4), g[2].div_euclid(4));
+            brick_buckets.entry(key).or_default().push((g, dom_joint));
         }
-        if occ == 0 {
-            continue;
-        }
-        let cell_offset = out_cells.len() as u32;
-        let mut cell_count = 0u32;
 
-        // Emit cells strictly in ascending bit order `0..63` so GPU `countbits(word & (flag - 1))` indexes O(1)!
-        for bit in 0..64usize {
-            let Some(g) = bit_to_grid[bit] else {
-                continue;
-            };
-            let acc = &grid[&g];
-            // 6-face exposure mask + 26-neighbor volumetric AO
-            let mut exposed = 0u32;
-            const DIRS6: [[i32; 3]; 6] = [
-                [-1, 0, 0],
-                [1, 0, 0],
-                [0, -1, 0],
-                [0, 1, 0],
-                [0, 0, -1],
-                [0, 0, 1],
-            ];
-            for (f, d) in DIRS6.iter().enumerate() {
-                let nb = [g[0] + d[0], g[1] + d[1], g[2] + d[2]];
-                if !grid.contains_key(&nb) {
-                    exposed |= 1u32 << f;
+        let first_brick = out_bricks.len() as u32;
+        let first_cell = out_cells.len() as u32;
+        let mut brick_pts = Vec::new();
+
+        for ((joint_idx, bx, by, bz), cells_in_brick) in brick_buckets {
+            let base_g = [bx * 4, by * 4, bz * 4];
+            let mut bit_to_grid: [Option<[i32; 3]>; 64] = [None; 64];
+            let mut occ: u64 = 0;
+            let mut lo = [3u32; 3];
+            let mut hi = [0u32; 3];
+
+            for (g, _) in cells_in_brick {
+                let lx = (g[0] - base_g[0]) as u32;
+                let ly = (g[1] - base_g[1]) as u32;
+                let lz = (g[2] - base_g[2]) as u32;
+                if lx < 4 && ly < 4 && lz < 4 {
+                    let bit = (lx + ly * 4 + lz * 16) as usize;
+                    occ |= 1u64 << bit;
+                    bit_to_grid[bit] = Some(g);
+                    lo[0] = lo[0].min(lx);
+                    lo[1] = lo[1].min(ly);
+                    lo[2] = lo[2].min(lz);
+                    hi[0] = hi[0].max(lx);
+                    hi[1] = hi[1].max(ly);
+                    hi[2] = hi[2].max(lz);
                 }
             }
-            let mut occ26 = 0u32;
-            for dz in -1..=1 {
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if dx == 0 && dy == 0 && dz == 0 {
-                            continue;
-                        }
-                        if grid.contains_key(&[g[0] + dx, g[1] + dy, g[2] + dz]) {
-                            occ26 += 1;
+            if occ == 0 {
+                continue;
+            }
+            let cell_offset = out_cells.len() as u32;
+            let mut cell_count = 0u32;
+
+            for bit in 0..64usize {
+                let Some(g) = bit_to_grid[bit] else {
+                    continue;
+                };
+                let acc = &grid[&g];
+                let mut exposed = 0u32;
+                const DIRS6: [[i32; 3]; 6] = [
+                    [-1, 0, 0],
+                    [1, 0, 0],
+                    [0, -1, 0],
+                    [0, 1, 0],
+                    [0, 0, -1],
+                    [0, 0, 1],
+                ];
+                for (f, d) in DIRS6.iter().enumerate() {
+                    let nb = [g[0] + d[0], g[1] + d[1], g[2] + d[2]];
+                    if !grid.contains_key(&nb) {
+                        exposed |= 1u32 << f;
+                    }
+                }
+                let mut occ26 = 0u32;
+                for dz in -1..=1 {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 && dz == 0 {
+                                continue;
+                            }
+                            if grid.contains_key(&[g[0] + dx, g[1] + dy, g[2] + dz]) {
+                                occ26 += 1;
+                            }
                         }
                     }
                 }
+                let vol_ao = (1.0 - (occ26 as f32 / 26.0) * 0.62).clamp(0.26, 1.0);
+                let w_inv = 1.0 / acc.weight_sum.max(1e-5);
+                let final_ao = (vol_ao * 0.6 + (acc.ao_sum * w_inv) * 0.4).clamp(0.24, 1.0);
+                let cls = (acc.cls_sum * w_inv).clamp(0.0, 1.0);
+                let uv = acc.uv_sum * w_inv;
+                let avg_n = if acc.nrm_sum.length_squared() > 1e-6 {
+                    acc.nrm_sum.normalize()
+                } else {
+                    Vec3::Y
+                };
+                let exp6 = (if exposed == 0 { 63 } else { exposed }) & 63;
+                let op_u8 = (acc.opacity.clamp(0.18, 1.0) * 255.0).round() as u32 & 0xFF;
+                let uv_u9 = (uv.x.rem_euclid(1.0) * 511.0).round() as u32 & 0x1FF;
+                let uv_v9 = (uv.y.rem_euclid(1.0) * 511.0).round() as u32 & 0x1FF;
+                let packed_meta = exp6 | (op_u8 << 6) | (uv_u9 << 14) | (uv_v9 << 23);
+
+                out_cells.push(GpuVoxelCell {
+                    uv_ao_cls: [final_ao, cls],
+                    packed_normal: pack_snorm8x4(avg_n),
+                    exposed_mask: packed_meta,
+                });
+                cell_count += 1;
             }
-            let vol_ao = (1.0 - (occ26 as f32 / 26.0) * 0.62).clamp(0.26, 1.0);
-            let w_inv = 1.0 / acc.weight_sum.max(1e-5);
-            let final_ao = (vol_ao * 0.6 + (acc.ao_sum * w_inv) * 0.4).clamp(0.24, 1.0);
-            let cls = (acc.cls_sum * w_inv).clamp(0.0, 1.0);
-            let avg_n = if acc.nrm_sum.length_squared() > 1e-6 {
-                acc.nrm_sum.normalize()
-            } else {
-                Vec3::Y
-            };
-            out_cells.push(GpuVoxelCell {
-                uv_ao_cls: [final_ao, cls],
-                packed_normal: pack_snorm8x4(avg_n),
-                exposed_mask: if exposed == 0 { 63 } else { exposed },
+
+            let origin = Vec3::new(
+                bmin.x + base_g[0] as f32 * cell_size,
+                bmin.y + base_g[1] as f32 * cell_size,
+                bmin.z + base_g[2] as f32 * cell_size,
+            );
+            brick_pts.push(origin + Vec3::new(lo[0] as f32, lo[1] as f32, lo[2] as f32) * cell_size);
+            brick_pts.push(
+                origin
+                    + Vec3::new((hi[0] + 1) as f32, (hi[1] + 1) as f32, (hi[2] + 1) as f32)
+                        * cell_size,
+            );
+
+            let bounds_packed =
+                lo[0] | (lo[1] << 2) | (lo[2] << 4) | (hi[0] << 6) | (hi[1] << 8) | (hi[2] << 10);
+            out_bricks.push(GpuVoxelBrick {
+                origin_size: [origin.x, origin.y, origin.z, cell_size],
+                occ_lo: occ as u32,
+                occ_hi: (occ >> 32) as u32,
+                bounds_packed,
+                joint_idx,
+                cell_offset,
+                cell_count,
+                _pad0: 0,
+                _pad1: 0,
             });
-            cell_count += 1;
         }
 
-        let origin = Vec3::new(
-            bmin.x + base_g[0] as f32 * cell_size,
-            bmin.y + base_g[1] as f32 * cell_size,
-            bmin.z + base_g[2] as f32 * cell_size,
-        );
-        brick_pts.push(origin + Vec3::new(lo[0] as f32, lo[1] as f32, lo[2] as f32) * cell_size);
-        brick_pts.push(
-            origin
-                + Vec3::new((hi[0] + 1) as f32, (hi[1] + 1) as f32, (hi[2] + 1) as f32) * cell_size,
-        );
+        let brick_count = (out_bricks.len() as u32).saturating_sub(first_brick);
+        let total_cells = (out_cells.len() as u32).saturating_sub(first_cell);
+        if brick_count == 0 {
+            return None;
+        }
+        let sphere = sphere_of_points(brick_pts.into_iter());
+        Some((first_brick, brick_count, first_cell, total_cells, sphere, cell_size))
+    };
 
-        let bounds_packed =
-            lo[0] | (lo[1] << 2) | (lo[2] << 4) | (hi[0] << 6) | (hi[1] << 8) | (hi[2] << 10);
-        out_bricks.push(GpuVoxelBrick {
-            origin_size: [origin.x, origin.y, origin.z, cell_size],
-            occ_lo: occ as u32,
-            occ_hi: (occ >> 32) as u32,
-            bounds_packed,
-            joint_idx,
-            cell_offset,
-            cell_count,
-            _pad0: 0,
-            _pad1: 0,
-        });
+    // Build up to 3 hierarchical Voxel Brick DAG levels via UE 5.7 2×2×2 Volume/Density-Preserving Downsampling!
+    let mut levels = Vec::with_capacity(3);
+    let mut cur_grid = fine_grid;
+    let mut cur_cell_size = base_cell_size;
+
+    for v_lvl in 0..3 {
+        let Some(packed) = pack_level(&cur_grid, cur_cell_size, out_bricks, out_cells) else {
+            break;
+        };
+        let brick_count = packed.1;
+        levels.push(packed);
+        if brick_count <= 2 || v_lvl == 2 {
+            break;
+        }
+        // 2×2×2 Volumetric Density-Preserving Downsample: preserve area-weighted normal, UV, skeletal bone,
+        // and volumetric opacity (`cov = child_opacity_sum / 8.0`) so distant crowns neither bloat nor vanish!
+        let mut next_grid: HashMap<[i32; 3], (CellAccum, f32)> = HashMap::new();
+        for (&g, acc) in &cur_grid {
+            let pg = [g[0].div_euclid(2), g[1].div_euclid(2), g[2].div_euclid(2)];
+            let entry = next_grid.entry(pg).or_insert_with(|| {
+                (
+                    CellAccum {
+                        nrm_sum: Vec3::ZERO,
+                        uv_sum: Vec2::ZERO,
+                        ao_sum: 0.0,
+                        cls_sum: 0.0,
+                        opacity: 0.0,
+                        weight_sum: 0.0,
+                        joint_votes: [0.0; 4],
+                    },
+                    0.0,
+                )
+            });
+            entry.0.nrm_sum += acc.nrm_sum;
+            entry.0.uv_sum += acc.uv_sum;
+            entry.0.ao_sum += acc.ao_sum;
+            entry.0.cls_sum += acc.cls_sum;
+            entry.0.weight_sum += acc.weight_sum;
+            for j in 0..4 {
+                entry.0.joint_votes[j] += acc.joint_votes[j];
+            }
+            entry.1 += acc.opacity;
+        }
+        let mut filtered: HashMap<[i32; 3], CellAccum> = HashMap::with_capacity(next_grid.len());
+        for (pg, (mut acc, op_sum)) in next_grid {
+            let cov = (op_sum / 8.0).clamp(0.0, 1.0);
+            // Deterministic spatial hash preserves sparse crown tips without inflating silhouette volume!
+            let h = ((pg[0].wrapping_mul(73_856_093)
+                ^ pg[1].wrapping_mul(19_349_663)
+                ^ pg[2].wrapping_mul(83_492_791)) as u32
+                & 0xFF) as f32
+                / 255.0;
+            if cov >= 0.14 || (cov >= 0.08 && h < cov * 5.0) {
+                acc.opacity = (cov * 1.55).clamp(0.32, 1.0);
+                filtered.insert(pg, acc);
+            }
+        }
+        if filtered.is_empty() || filtered.len() * 5 >= cur_grid.len() * 4 {
+            break;
+        }
+        cur_grid = filtered;
+        cur_cell_size *= 2.0;
     }
 
-    let brick_count = (out_bricks.len() as u32).saturating_sub(first_brick);
-    let total_cells = (out_cells.len() as u32).saturating_sub(first_cell);
-    if brick_count == 0 {
-        return None;
-    }
-    let sphere = sphere_of_points(brick_pts.into_iter());
-    Some((first_brick, brick_count, first_cell, total_cells, sphere))
+    levels
 }
 
 /// Build a balanced 8-way Spatial BVH (`GpuBvhNode[]`, fanout <= 8) over all DAG `GpuClusterGroup`s.
@@ -1246,24 +1334,22 @@ pub fn bake_mesh_dag_bvh(
         lod_level += 1;
     }
 
-    // UE 5.7 / `render_lab` Sparse `4×4×4` Voxel Brick Replacement on Foliage Roots!
-    // Attach a coarsest voxel-brick DAG cut above the coarsest foliage triangle groups so distant
-    // foliage transitions seamlessly (via `coversLod` pixel dithering!) into GPU DDA `4×4×4` bricks!
+    // UE 5.7 Multi-Level Sparse `4×4×4` Voxel Brick DAG Hierarchy on Foliage Roots!
+    // Chains up to 3 monotonic Voxel Brick LOD levels (Fine `16³` -> Mid `8³` -> Coarse `4³` Root)
+    // directly above the triangle DAG so distant & ultra-distant foliage scales continuously from ~220m to 2.5km!
     let mut has_voxel_bricks = false;
     if is_foliage && tri_total >= 48 {
-        if let Some((b_off, b_cnt, c_off, c_cnt, v_sph)) =
-            build_foliage_voxel_bricks(mesh, &lod0_tris, 14, &mut voxel_bricks, &mut voxel_cells)
-        {
+        let v_levels =
+            build_foliage_voxel_hierarchy(mesh, &lod0_tris, 16, &mut voxel_bricks, &mut voxel_cells);
+        if !v_levels.is_empty() {
             has_voxel_bricks = true;
-            // Compute ONE shared handoff `(union_sph, voxel_cut_err)` strictly enclosing every former
-            // triangle root group so triangle-root <-> voxel-brick cross-fade kicks in smoothly at ~220-280m
-            // (when each 0.8m voxel cell projects to ~2.2 pixels on 1080p — zero blocky near-field cubes!)
-            let mut union_sph = v_sph;
-            let mut voxel_cut_err = (v_sph[3] * 0.062).max(0.38);
+            // Compute monotonic enclosing spheres and strictly increasing cut errors across all voxel levels!
+            let mut union_sph = v_levels[0].4;
+            let mut base_voxel_err = (union_sph[3] * 0.062).max(0.38);
             for cl in &all_clusters {
                 if cl.parent_error.is_infinite() {
                     union_sph = merge_spheres(union_sph, cl.lod_sphere);
-                    voxel_cut_err = voxel_cut_err.max(cl.cluster_error * 1.35 + 0.02);
+                    base_voxel_err = base_voxel_err.max(cl.cluster_error * 1.35 + 0.02);
                 }
             }
             for g in &all_groups {
@@ -1272,45 +1358,65 @@ pub fn bake_mesh_dag_bvh(
                 }
             }
 
-            let voxel_group_idx = all_groups.len() as u32;
-            let voxel_lod_level = lod_level + 1;
-
+            // Handoff former triangle root groups -> Voxel Level 0 (`base_voxel_err`, `union_sph`)!
             for g in &mut all_groups {
                 if g.parent_error.is_infinite() {
-                    g.parent_error = voxel_cut_err;
+                    g.parent_error = base_voxel_err;
                     g.bounds_sphere = union_sph;
                 }
             }
             for cl in &mut all_clusters {
                 if cl.parent_error.is_infinite() {
-                    cl.parent_error = voxel_cut_err;
+                    cl.parent_error = base_voxel_err;
                     cl.flags &= !MESHLET_FLAG_ROOT_FALLBACK;
                 }
             }
 
-            let vcid = all_clusters.len();
-            all_clusters.push(TempCluster {
-                tris: Vec::new(),
-                bounds_sphere: v_sph,
-                lod_sphere: union_sph,
-                cluster_error: voxel_cut_err,
-                parent_error: f32::INFINITY,
-                group_idx: voxel_group_idx,
-                flags: skin_flag | MESHLET_FLAG_ROOT_FALLBACK | MESHLET_FLAG_VOXEL_BRICKS,
-                voxel_bricks_range: Some((b_off, b_cnt, c_off, c_cnt)),
-            });
-            all_groups.push(GpuClusterGroup {
-                bounds_sphere: union_sph,
-                geometric_error: voxel_cut_err,
-                parent_error: f32::INFINITY,
-                first_cluster: vcid as u32,
-                cluster_count: 1,
-                lod_level: voxel_lod_level,
-                page_unit_id: u32::MAX,
-                flags: GROUP_FLAG_RESIDENT | GROUP_FLAG_VOXEL_REPLACEMENT,
-                finer_group_hint: 0,
-            });
-            lod_level = voxel_lod_level;
+            let mut cur_self_err = base_voxel_err;
+            let mut cur_self_sph = union_sph;
+            for (vi, &(b_off, b_cnt, c_off, c_cnt, v_sph, cell_sz)) in v_levels.iter().enumerate() {
+                let is_last = vi + 1 == v_levels.len();
+                let next_parent_sph = if is_last {
+                    merge_spheres(cur_self_sph, v_sph)
+                } else {
+                    merge_spheres(merge_spheres(cur_self_sph, v_sph), v_levels[vi + 1].4)
+                };
+                let next_parent_err = if is_last {
+                    f32::INFINITY
+                } else {
+                    (cur_self_err * 2.05).max(cell_sz * 1.15)
+                };
+
+                let voxel_group_idx = all_groups.len() as u32;
+                let voxel_lod_level = lod_level + 1;
+                let vcid = all_clusters.len();
+                all_clusters.push(TempCluster {
+                    tris: Vec::new(),
+                    bounds_sphere: v_sph,
+                    lod_sphere: cur_self_sph,
+                    cluster_error: cur_self_err,
+                    parent_error: next_parent_err,
+                    group_idx: voxel_group_idx,
+                    flags: skin_flag
+                        | MESHLET_FLAG_VOXEL_BRICKS
+                        | if is_last { MESHLET_FLAG_ROOT_FALLBACK } else { 0 },
+                    voxel_bricks_range: Some((b_off, b_cnt, c_off, c_cnt)),
+                });
+                all_groups.push(GpuClusterGroup {
+                    bounds_sphere: next_parent_sph,
+                    geometric_error: cur_self_err,
+                    parent_error: next_parent_err,
+                    first_cluster: vcid as u32,
+                    cluster_count: 1,
+                    lod_level: voxel_lod_level,
+                    page_unit_id: u32::MAX,
+                    flags: GROUP_FLAG_RESIDENT | GROUP_FLAG_VOXEL_REPLACEMENT,
+                    finer_group_hint: if vi == 0 { 0 } else { voxel_group_idx - 1 },
+                });
+                lod_level = voxel_lod_level;
+                cur_self_err = next_parent_err;
+                cur_self_sph = next_parent_sph;
+            }
             root_group_count = 1;
         }
     }
@@ -1426,6 +1532,19 @@ mod tests {
                 assert!(m.vertex_count <= MAX_MESHLET_VERTS as u32);
                 assert!(m.triangle_count <= MAX_MESHLET_TRIS as u32);
             }
+        }
+        let voxel_groups = dag
+            .groups
+            .iter()
+            .filter(|g| (g.flags & GROUP_FLAG_VOXEL_REPLACEMENT) != 0)
+            .count();
+        assert!(
+            voxel_groups >= 2,
+            "expected multi-level Voxel Brick DAG (>=2 levels), got {voxel_groups}"
+        );
+        for c in &dag.voxel_cells {
+            let opacity_u8 = (c.exposed_mask >> 6) & 0xFF;
+            assert!(opacity_u8 >= 40, "expected packed volumetric opacity in GpuVoxelCell");
         }
         for b in &dag.voxel_bricks {
             let pop = b.occ_lo.count_ones() + b.occ_hi.count_ones();

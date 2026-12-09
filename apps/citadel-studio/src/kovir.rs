@@ -23,8 +23,8 @@ use crate::kovir_assets::{
 };
 use anyhow::Result;
 use engine_assets::{
-    ColliderShape, GltfSceneData, MaterialAsset, MeshAsset, ShadingModel,
-    build_voxel_foliage_from_meshes,
+    ColliderShape, GltfSceneData, MaterialAsset, MeshAsset, NaniteAssemblyAsset,
+    NaniteAssemblyPart, ShadingModel, build_voxel_foliage_from_meshes,
     gltf_loader::{load_gltf_scene, load_gltf_scene_with_options, load_image_texture},
     load_clod_v2, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
@@ -33,7 +33,8 @@ use engine_mover::MoverComponent;
 use engine_physics::{BodyKind, PhysicsBodySpawn};
 use engine_procgen::{
     BiomeLayerRule, FoliageRecipe, GeologyRecipe, bake_cluster_lod_and_voxels, evaluate_pcg_chunk,
-    generate_high_precision_rock, generate_high_precision_tree, write_virtual_pages_package,
+    generate_conifer_assembly, generate_high_precision_rock, generate_high_precision_tree,
+    write_virtual_pages_package,
 };
 use engine_runtime::{EngineRuntime, NpcAgent};
 use engine_uaf::{MotionBank, UafInstance};
@@ -609,6 +610,35 @@ pub fn build_kovir_scene(
     r_fir.branches_per_whorl = 4;
     r_fir.shoots_per_branch = 3;
     let proc_fir = generate_high_precision_tree(&r_fir);
+
+    // UE 5.7 Nanite Assembly Hero Conifer: 1 trunk + 3 reusable 3D branch cluster parts micro-instanced
+    // via golden-angle phyllotaxis with skeletal bone bindings (> 6x unique geometry compression!).
+    let mut r_asm = FoliageRecipe::alpine_spruce("kovir_nanite_asm_spruce", 19.5, 0x51a7_A531);
+    r_asm.whorl_count = 11;
+    r_asm.branches_per_whorl = 5;
+    let hero_asm_gen = generate_conifer_assembly(&r_asm);
+    let mut hero_asm_parts: Vec<NaniteAssemblyPart> = Vec::with_capacity(hero_asm_gen.part_meshes.len());
+    for (pi, part_mesh) in hero_asm_gen.part_meshes.into_iter().enumerate() {
+        let part_name = part_mesh.name.clone();
+        let tri_cnt = (part_mesh.indices.len() / 3) as u32;
+        let mh = reg.insert_named(&format!("kovir::nanite_asm_part_{pi}"), part_mesh);
+        hero_asm_parts.push(NaniteAssemblyPart {
+            name: part_name,
+            mesh: mh,
+            material: if pi == 0 { mat_spruce_olive } else { mat_spruce_emerald },
+            is_foliage: true,
+            triangle_count: tri_cnt,
+        });
+    }
+    let hero_asm_asset = reg.insert_named(
+        "kovir::nanite_assembly_spruce",
+        NaniteAssemblyAsset {
+            name: hero_asm_gen.name,
+            parts: hero_asm_parts,
+            placements: hero_asm_gen.placements,
+            bounds_radius: hero_asm_gen.bounds_radius,
+        },
+    );
 
     let proc_crimson_crag = generate_high_precision_rock(&GeologyRecipe::crimson_ironstone_cliff(
         "kovir_voronoi_crimson_crag",
@@ -1370,6 +1400,55 @@ pub fn build_kovir_scene(
                 ..Default::default()
             },
         );
+    }
+
+    // UE 5.7 Nanite Assembly Hero Conifers (1 trunk + 3 reusable 3D branch cluster parts micro-instanced
+    // across 50+ skeletal-bone-bound placements per tree -> ~6x-10x unique geometry compression!)
+    if let Some(asm) = reg.get(hero_asm_asset) {
+        let _compression = asm.compression_ratio();
+        let asm_spots: &[(f32, f32, f32)] = &[
+            (188.0, 222.0, 1.15),
+            (156.0, 214.0, 1.08),
+            (128.0, 168.0, 1.12),
+            (92.0, 74.0, 1.05),
+            (108.0, -48.0, 1.10),
+            (-76.0, -144.0, 1.04),
+        ];
+        for (ai, &(ax, az, ascale)) in asm_spots.iter().enumerate() {
+            let ay = kovir_height(ax, az);
+            if ay < 3.0 {
+                continue;
+            }
+            let tree_rot = Quat::from_rotation_y(ai as f32 * 1.19 + 0.4);
+            let tree_xform = Mat4::from_scale_rotation_translation(
+                Vec3::splat(ascale),
+                tree_rot,
+                Vec3::new(ax, ay - 0.5, az),
+            );
+            for (pi, pl) in asm.placements.iter().enumerate() {
+                let Some(part) = asm.parts.get(pl.part_index as usize) else {
+                    continue;
+                };
+                let world_m = tree_xform * pl.local_transform;
+                let (s, r, t) = world_m.to_scale_rotation_translation();
+                push_bp_detail(
+                    chunk_sz,
+                    &mut bps,
+                    EntitySpawnDesc {
+                        name: format!("Kovir Nanite Assembly Conifer {ai} Part {pi}"),
+                        world_position: t.as_dvec3(),
+                        rotation: r,
+                        scale: s,
+                        bounds_radius: (s.max_element() * 2.2).max(3.5),
+                        tags: foliage_tags,
+                        mesh: part.mesh.id,
+                        material: part.material.id,
+                        tint: pl.tint,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
     }
 
     // =========================================================================

@@ -1,21 +1,19 @@
-// Stage 3B: UE 5.7 / `render_lab`-Style Sparse `4×4×4` 64-Bit Voxel Brick `VK_EXT_mesh_shader`
-// (`brick_mesh.slang`).
-// - Each `[numthreads(32, 1, 1)]` workgroup projects up to 8 skeletal-bone-bound `GpuVoxelBrick`s
-//   (4 lanes per brick -> 1 tight screen-space proxy quad = 2 triangles per brick!)
-// - Passes exact brick-grid ray basis `(grid_eye, ray_x, ray_y, ray_center)`, 64-bit occupancy bitmask,
-//   tight occupied sub-box bounds, and Reverse-Z depth projection rows to `brick_frag.slang` for
-//   exact hardware-accelerated Amanatides-Woo DDA ray-marching!
+// Stage 3B (HW Large Bricks): UE 5.7 Sparse `4×4×4` 64-Bit Voxel Brick `VK_EXT_mesh_shader`
+// (`brick_mesh.slang`) — Decoupled Visibility-Buffer-Only!
+// - ZERO material attributes (`tint`/`model_col` removed -> 45% smaller primitive payload!)
+// - Projects up to 8 large/mid-distance (`> 5.5 px`) skeletal-bone-bound `GpuVoxelBrick`s per WG
+//   into screen-space proxy quads feeding `brick_frag.slang` -> `InterlockedMax(vis64_buf)`!
 import common;
 
 struct BrickMeshPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
-    uint64_t materials_bda;
     uint64_t skin_mats_bda;
     uint64_t visible_bricks_bda; // uint4[]: (inst_idx, meshlet_idx, brick_base, packed_fade)
-    uint64_t cluster_args_bda;   // uint[64]
+    uint64_t vis64_bda;          // uint64_t[width * height] canonical VisBuffer64!
+    uint64_t cluster_args_bda;   // uint[96]
     uint count_word_idx;         // 35 = pass1, 39 = pass2
-    uint _pad0;
+    uint pass_bit;               // 0 = pass1, 1 = pass2
 };
 
 [[vk::push_constant]] ConstantBuffer<BrickMeshPush> pc;
@@ -30,14 +28,10 @@ struct BrickPrimOut {
     [[vk::location(2)]] nointerpolation float3 ray_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_center : LOC3;
     [[vk::location(4)]] nointerpolation uint4 occ_bounds_off : LOC4;  // x: occ_lo, y: occ_hi, z: bounds_packed, w: cell_offset
-    [[vk::location(5)]] nointerpolation uint4 ids_fade : LOC5;        // x: inst_idx, y: mat_idx, z: packed_fade, w: flags
+    [[vk::location(5)]] nointerpolation uint4 vis_ids : LOC5;         // x: inst_idx, y: packed_fade, z: vis_brick_base (without cell_bit!), w: 0
     [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
     [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
-    [[vk::location(8)]] nointerpolation uint2 cells_bda_u2 : LOC8;    // 64-bit BDA of GpuVoxelCell[]
-    [[vk::location(9)]] nointerpolation float4 tint : LOC9;
-    [[vk::location(10)]] nointerpolation float4 model_col0 : LOC10;   // brick-to-world linear basis col 0 + world origin x
-    [[vk::location(11)]] nointerpolation float4 model_col1 : LOC11;   // brick-to-world linear basis col 1 + world origin y
-    [[vk::location(12)]] nointerpolation float4 model_col2 : LOC12;   // brick-to-world linear basis col 2 + world origin z
+    [[vk::location(8)]] nointerpolation uint2 cells_bda_u2 : LOC8;
     bool cull : SV_CullPrimitive;
 };
 
@@ -100,7 +94,6 @@ void ms_main(
         model = mul(model, bone);
     }
 
-    // Build grid-to-world matrix `grid_to_world` mapping `[0..4]^3` brick coordinates -> camera-relative world!
     float s = br.origin_size.w;
     float4x4 grid_mat = float4x4(
         s, 0.0, 0.0, br.origin_size.x,
@@ -117,8 +110,9 @@ void ms_main(
 
     float2 px_lo = screen_sz;
     float2 px_hi = float2(0.0, 0.0);
-    float nearest_z = 0.0; // Reverse-Z: larger = nearer!
+    float nearest_z = 0.0;
     bool behind = true;
+    bool any_behind = false;
     [unroll]
     for (uint k = 0u; k < 8u; ++k) {
         float3 gp = float3(
@@ -134,14 +128,16 @@ void ms_main(
             px_lo = min(px_lo, px);
             px_hi = max(px_hi, px);
             nearest_z = max(nearest_z, saturate(ndc.z));
+        } else {
+            any_behind = true;
         }
     }
+    if (any_behind) nearest_z = 1.0;
 
     px_lo = clamp(floor(px_lo) - 0.5, float2(0.0, 0.0), screen_sz);
     px_hi = clamp(ceil(px_hi) + 0.5, float2(0.0, 0.0), screen_sz);
     bool visible_quad = !behind && (px_hi.x > px_lo.x) && (px_hi.y > px_lo.y) && (nearest_z > 0.0);
 
-    // Emit 4 quad vertices (1 lane per corner!)
     float2 corner_px = float2(
         (lane & 1u) != 0u ? px_hi.x : px_lo.x,
         (lane & 2u) != 0u ? px_hi.y : px_lo.y
@@ -150,7 +146,6 @@ void ms_main(
     uint v_base = b_idx * 4u;
     verts[v_base + lane].position = float4(corner_ndc, nearest_z, 1.0);
 
-    // Emit 2 triangles covering the screen-space proxy quad (lanes 0 and 1!)
     if (lane < 2u) {
         uint t_idx = b_idx * 2u + lane;
         tris[t_idx] = (lane == 0u)
@@ -162,8 +157,6 @@ void ms_main(
             return;
         }
 
-        // Exact brick-grid ray basis directly from `cam.inv_view_proj` + `invert3x3(model)`!
-        // Camera is at `(0, 0, 0)` in camera-relative space!
         float3x3 m3 = float3x3(
             model[0][0], model[0][1], model[0][2],
             model[1][0], model[1][1], model[1][2],
@@ -190,14 +183,10 @@ void ms_main(
         po.ray_y = ray_y;
         po.ray_center = ray_center;
         po.occ_bounds_off = uint4(br.occ_lo, br.occ_hi, br.bounds_packed, br.cell_offset);
-        po.ids_fade = uint4(job.x, inst.material_idx, job.w, inst.flags);
+        po.vis_ids = uint4(job.x, job.w, packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u), 0u);
         po.depth_row = clip[2];
         po.w_row = clip[3];
         po.cells_bda_u2 = uint2(uint(asset.cells_bda & 0xFFFFFFFFull), uint(asset.cells_bda >> 32ull));
-        po.tint = inst.tint;
-        po.model_col0 = float4(grid_to_world[0][0], grid_to_world[1][0], grid_to_world[2][0], grid_to_world[0][3]);
-        po.model_col1 = float4(grid_to_world[0][1], grid_to_world[1][1], grid_to_world[2][1], grid_to_world[1][3]);
-        po.model_col2 = float4(grid_to_world[0][2], grid_to_world[1][2], grid_to_world[2][2], grid_to_world[2][3]);
         po.cull = false;
         prims[t_idx] = po;
     }

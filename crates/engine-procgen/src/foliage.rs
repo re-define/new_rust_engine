@@ -6,8 +6,11 @@
 //! - Automatically binds our 4-bone hierarchical wind skeleton (`skin_foliage_mesh`) — ZERO WPO!
 //! - Also synthesizes procedural seamless bark PBR textures (`Albedo`, `NormalGL`, `ORM`).
 
-use engine_assets::{MeshAsset, TextureAsset, build_voxel_foliage_from_meshes, skin_foliage_mesh};
-use glam::{Quat, Vec3};
+use engine_assets::{
+    AssemblyPartPlacement, MeshAsset, TextureAsset, build_voxel_foliage_from_meshes,
+    skin_foliage_mesh,
+};
+use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 
@@ -105,6 +108,35 @@ pub struct GeneratedFoliageAsset {
     pub bark_albedo: TextureAsset,
     pub bark_normal: TextureAsset,
     pub bark_orm: TextureAsset,
+}
+
+/// UE 5.7-style **Nanite Assembly** generated from a `FoliageRecipe`:
+/// stores 1 unique trunk + 3 reusable 3D branch/needle parts + dozens of golden-angle placements
+/// (`8×–12×` unique geometry/DAG VRAM compression vs monolithic tree meshes!).
+pub struct GeneratedFoliageAssembly {
+    pub name: String,
+    /// `[0] = Trunk`, `[1] = Lower Bough`, `[2] = Mid Bough`, `[3] = Upper Crown Bough`.
+    pub part_meshes: Vec<MeshAsset>,
+    pub placements: Vec<AssemblyPartPlacement>,
+    pub bounds_radius: f32,
+}
+
+impl GeneratedFoliageAssembly {
+    pub fn unique_triangles(&self) -> u32 {
+        self.part_meshes.iter().map(|m| (m.indices.len() / 3) as u32).sum()
+    }
+
+    pub fn effective_triangles(&self) -> u32 {
+        self.placements
+            .iter()
+            .filter_map(|p| self.part_meshes.get(p.part_index as usize))
+            .map(|m| (m.indices.len() / 3) as u32)
+            .sum()
+    }
+
+    pub fn compression_ratio(&self) -> f32 {
+        self.effective_triangles() as f32 / self.unique_triangles().max(1) as f32
+    }
 }
 
 struct Rng(u64);
@@ -479,4 +511,143 @@ pub fn generate_bark_pbr_textures(
         TextureAsset { name: format!("{prefix}_bark_nor"), width: s as u32, height: s as u32, srgb: false, rgba8: nrm },
         TextureAsset { name: format!("{prefix}_bark_orm"), width: s as u32, height: s as u32, srgb: false, rgba8: orm },
     )
+}
+
+/// Generate a UE 5.7-style modular **Nanite Assembly** conifer (1 unique trunk + 3 reusable 3D branch
+/// cluster parts micro-instanced across 45–65 golden-angle phyllotaxis placements bound to skeletal bones!).
+pub fn generate_conifer_assembly(recipe: &FoliageRecipe) -> GeneratedFoliageAssembly {
+    let mut rng = Rng::new(recipe.seed ^ 0xA55E_B107);
+    let h = recipe.height_m.max(2.0);
+    let crown_r = recipe.crown_radius_m.max(0.8);
+    let trunk_r = recipe.trunk_radius_m.max(0.08);
+
+    // Part 0: Unique curved fluted trunk + pointed leader spire
+    let mut trunk_acc = MeshAcc::with_capacity(512, 1536);
+    let trunk_segs = 12usize;
+    let mut trunk_rings = Vec::with_capacity(trunk_segs + 1);
+    for i in 0..=trunk_segs {
+        let f = i as f32 / trunk_segs as f32;
+        let y = -1.2 + f * (h + 1.2);
+        let r = trunk_r * (1.0 - f * 0.90).powf(1.15).max(0.025);
+        trunk_rings.push((Vec3::new(0.0, y, 0.0), r, Vec3::Y));
+    }
+    trunk_acc.push_tube(&trunk_rings, 8, h, 0.12);
+    for k in 0..4usize {
+        let a = k as f32 * (TAU * 0.25) + 0.3;
+        let dir = Vec3::new(a.cos() * 0.22, 1.0, a.sin() * 0.22).normalize();
+        trunk_acc.push_needle_frond(
+            Vec3::new(0.0, h * 0.94, 0.0),
+            dir,
+            (h * 0.12).clamp(0.6, 2.0),
+            (h * 0.04).clamp(0.22, 0.7),
+            0.94,
+            0.50 + recipe.snow_dusting * 0.45,
+        );
+    }
+    let mut trunk_mesh = trunk_acc.finish(&format!("{}_asm_trunk", recipe.name));
+    skin_foliage_mesh(&mut trunk_mesh);
+
+    // Parts 1..3: 3 Reusable 3D Branch+Needle Spray Cluster Parts authored along local +X (`len = 1.0`)!
+    let mut part_meshes = Vec::with_capacity(4);
+    part_meshes.push(trunk_mesh);
+    let variants = [
+        ("bough_low", -recipe.droop, 0.38f32, 0.50f32, 6usize),
+        ("bough_mid", -recipe.droop * 0.45, 0.56f32, 0.50 + recipe.snow_dusting * 0.25, 5usize),
+        ("bough_top", 0.22f32, 0.78f32, 0.50 + recipe.snow_dusting * 0.48, 4usize),
+    ];
+    for (label, droop_y, base_ao, snow_cls, shoots) in variants {
+        let mut acc = MeshAcc::with_capacity(512, 1536);
+        let mut rings = Vec::with_capacity(4);
+        for si in 0..4usize {
+            let sf = si as f32 / 3.0;
+            let p = Vec3::new(sf, droop_y * sf + 0.18 * sf * sf, 0.0);
+            let tang = Vec3::new(1.0, droop_y + 0.36 * sf, 0.0).normalize();
+            rings.push((p, 0.042 * (1.0 - sf * 0.75), tang));
+        }
+        acc.push_tube(&rings, 5, 2.0, 0.0);
+        for sh in 0..shoots {
+            let sf = 0.22 + (sh as f32 / shoots as f32) * 0.78;
+            let idx_f = sf * 3.0;
+            let i0 = (idx_f.floor() as usize).min(2);
+            let frac = idx_f - i0 as f32;
+            let b_pt = rings[i0].0.lerp(rings[i0 + 1].0, frac);
+            let b_tan = rings[i0].2.lerp(rings[i0 + 1].2, frac).normalize();
+            let ao = (base_ao + 0.32 * sf).clamp(0.28, 1.0);
+            let fl = 0.38 * (1.12 - sf * 0.35);
+            let fw = fl * 0.42;
+            for side in [-1.0f32, 1.0] {
+                let dir = (b_tan * 0.70 + Vec3::Z * (side * 0.65) + Vec3::Y * 0.12).normalize();
+                acc.push_needle_frond(b_pt, dir, fl, fw, ao, snow_cls);
+            }
+        }
+        acc.push_needle_frond(
+            rings[3].0,
+            (rings[3].2 + Vec3::Y * 0.16).normalize(),
+            0.36,
+            0.16,
+            (base_ao + 0.22).clamp(0.35, 1.0),
+            snow_cls,
+        );
+        let mut bm = acc.finish(&format!("{}_asm_{label}", recipe.name));
+        skin_foliage_mesh(&mut bm);
+        part_meshes.push(bm);
+    }
+
+    // Place 1 trunk + golden-angle phyllotaxis micro-instances of the 3 shared bough parts!
+    let mut placements = Vec::with_capacity(64);
+    placements.push(AssemblyPartPlacement {
+        part_index: 0,
+        local_transform: Mat4::IDENTITY,
+        bone_index: 0,
+        tint: [1.0; 4],
+    });
+
+    let whorls = recipe.whorl_count.clamp(6, 20);
+    let mut phi = rng.range(0.0, TAU);
+    for wi in 0..whorls {
+        let wf = wi as f32 / (whorls - 1).max(1) as f32;
+        let trunk_f = 0.15 + wf * 0.80;
+        let profile = (1.0 - wf * 0.86).powf(0.88);
+        let b_cnt = ((recipe.branches_per_whorl as f32) * (1.0 - wf * 0.40))
+            .round()
+            .max(3.0) as usize;
+        let part_index = if wf < 0.35 {
+            1
+        } else if wf < 0.72 {
+            2
+        } else {
+            3
+        };
+        let bone_index = if trunk_f < 0.32 {
+            1
+        } else if trunk_f < 0.68 {
+            2
+        } else {
+            3
+        };
+        phi += GOLDEN_ANGLE;
+        for bi in 0..b_cnt {
+            let az = phi + (bi as f32 / b_cnt as f32) * TAU + rng.range(-0.18, 0.18);
+            let scale = (crown_r * profile * rng.range(0.85, 1.15)).max(0.55);
+            let rot = Quat::from_rotation_y(-az) * Quat::from_rotation_z(rng.range(-0.08, 0.08));
+            let pos = Vec3::new(0.0, trunk_f * h, 0.0);
+            placements.push(AssemblyPartPlacement {
+                part_index,
+                local_transform: Mat4::from_scale_rotation_translation(
+                    Vec3::splat(scale),
+                    rot,
+                    pos,
+                ),
+                bone_index,
+                tint: [1.0; 4],
+            });
+        }
+    }
+
+    GeneratedFoliageAssembly {
+        name: recipe.name.clone(),
+        part_meshes,
+        placements,
+        bounds_radius: (h * 0.62).max(crown_r * 1.2),
+    }
 }

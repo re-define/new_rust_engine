@@ -167,7 +167,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
     // Cluster DAG + BVH assets are culled at cluster granularity by `cluster_instances` -> `cluster_bvh` -> `cluster_occlusion`!
-    if (inst.cluster_asset_bda != 0) return;
+    // Only DAG instances carrying a backface cartoon OUTLINE hull (`flags & 4`) still need a traditional indirect slot for the hull pass!
+    bool is_dag_outline_only = (inst.cluster_asset_bda != 0) && ((inst.flags & 4u) != 0u);
+    if (inst.cluster_asset_bda != 0 && !is_dag_outline_only) return;
 
     float3 center = inst.bounds_sphere.xyz;
     float radius = max(inst.bounds_sphere.w, 1.5) + 1.25;
@@ -208,7 +210,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     // 2. Shadow Cascade 0 (±100m) GPU Orthographic Frustum Culling
-    if ((inst.flags & 16u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj, center, radius, 100.0)) {
+    if (!is_dag_outline_only && (inst.flags & 16u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj, center, radius, 100.0)) {
         IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_near_bda;
         uint* vis = (uint*)pc.visible_near_bda;
         uint slot = 0;
@@ -219,7 +221,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     // 3. Shadow Cascade 1 (±720m) GPU Orthographic Frustum Culling
-    if ((inst.flags & 32u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius, 720.0)) {
+    if (!is_dag_outline_only && (inst.flags & 32u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius, 720.0)) {
         IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_far_bda;
         uint* vis = (uint*)pc.visible_far_bda;
         uint slot = 0;

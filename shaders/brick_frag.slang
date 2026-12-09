@@ -1,20 +1,20 @@
-// Stage 3B Fragment: Exact 3D Amanatides-Woo DDA Ray-Marcher inside `4×4×4` 64-Bit Sparse Voxel Bricks!
-// (`brick_frag.slang`, inspired by UE 5.7 Nanite Foliage Voxels + `render_lab/shaders/geometry/brick_trace.slang`).
-// - Runs stochastic `coversLodDither` for zero-pop triangle<->voxel cross-fade
-// - Traces exact pixel ray in brick `[0..4]^3` space (max 12 steps), indexes `GpuVoxelCell` in O(1) via
-//   hardware `countbits(word & (flag - 1u))`, shades with smooth baked foliage normals & 26-neighbor AO,
-//   and writes exact Reverse-Z `SV_DepthLessEqual` + all 5 GBuffer targets!
+// Stage 3B Fragment (HW Large Bricks): Decoupled UE 5.7 Visibility-Buffer-Only 3D DDA Tracer!
+// (`brick_frag.slang`)
+// - ZERO material evaluation! ZERO GBuffer writes! ZERO texture reads!
+// - Traces exact pixel ray through 64-bit occupancy bitmask (Amanatides-Woo DDA, <=12 steps),
+//   evaluates UE 5.7 stochastic volumetric `opacity_u8` density preservation on multi-level voxels,
+//   writes conservative `SV_DepthLessEqual`, and atomically writes `vis64_buf[px]`!
 import common;
 
 struct BrickMeshPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
-    uint64_t materials_bda;
     uint64_t skin_mats_bda;
     uint64_t visible_bricks_bda;
+    uint64_t vis64_bda;
     uint64_t cluster_args_bda;
     uint count_word_idx;
-    uint _pad0;
+    uint pass_bit;
 };
 
 [[vk::push_constant]] ConstantBuffer<BrickMeshPush> pc;
@@ -26,22 +26,13 @@ struct BrickFragIn {
     [[vk::location(2)]] nointerpolation float3 ray_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_center : LOC3;
     [[vk::location(4)]] nointerpolation uint4 occ_bounds_off : LOC4;
-    [[vk::location(5)]] nointerpolation uint4 ids_fade : LOC5;
+    [[vk::location(5)]] nointerpolation uint4 vis_ids : LOC5;
     [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
     [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
     [[vk::location(8)]] nointerpolation uint2 cells_bda_u2 : LOC8;
-    [[vk::location(9)]] nointerpolation float4 tint : LOC9;
-    [[vk::location(10)]] nointerpolation float4 model_col0 : LOC10;
-    [[vk::location(11)]] nointerpolation float4 model_col1 : LOC11;
-    [[vk::location(12)]] nointerpolation float4 model_col2 : LOC12;
 };
 
-struct BrickFragOut {
-    uint2 visibility : SV_Target0;
-    float4 gbuf_albedo : SV_Target1;
-    float4 gbuf_normal : SV_Target2;
-    float4 gbuf_pos_met : SV_Target3;
-    float2 motion : SV_Target4;
+struct BrickDepthOut {
     float depth : SV_DepthLessEqual;
 };
 
@@ -49,23 +40,15 @@ int minAxis3(float3 v) {
     return (v.x <= v.y && v.x <= v.z) ? 0 : ((v.y <= v.z) ? 1 : 2);
 }
 
-float3 unpackSnorm8x4Normal(uint p) {
-    int ix = (int(p << 24u)) >> 24;
-    int iy = (int(p << 16u)) >> 24;
-    int iz = (int(p << 8u))  >> 24;
-    return normalize(float3(float(ix), float(iy), float(iz)) / 127.0 + float3(0.0, 1e-4, 0.0));
-}
-
 [shader("fragment")]
-BrickFragOut fs_main(BrickFragIn inp) {
+BrickDepthOut fs_main(BrickFragIn inp) {
     uint2 pixel = uint2(inp.fragCoord.xy);
-    uint inst_idx = inp.ids_fade.x;
-    uint packed_fade = inp.ids_fade.z;
+    uint inst_idx = inp.vis_ids.x;
+    uint packed_fade = inp.vis_ids.y;
     if (packed_fade != 0xFFFF0000u && !coversLodDither(pixel, packed_fade, inst_idx)) {
         discard;
     }
 
-    // Reconstruct pixel ray in `[0..4]^3` brick local grid space
     float3 origin = inp.grid_eye_size.xyz;
     float3 dir = normalize(inp.ray_center + float(pixel.x) * inp.ray_x + float(pixel.y) * inp.ray_y);
 
@@ -108,10 +91,13 @@ BrickFragOut fs_main(BrickFragIn inp) {
 
     uint occ_lo = inp.occ_bounds_off.x;
     uint occ_hi = inp.occ_bounds_off.y;
-    bool hit = false;
-    uint hit_rank = 0u;
+    uint64_t cells_bda = uint64_t(inp.cells_bda_u2.x) | (uint64_t(inp.cells_bda_u2.y) << 32ull);
+    GpuVoxelCell* cells = (GpuVoxelCell*)cells_bda;
 
-    // 3D Amanatides-Woo DDA across at most 12 planes inside a 4×4×4 brick!
+    bool hit = false;
+    uint hit_bit = 0u;
+    uint px_hash = hashPixelLod(pixel, inst_idx ^ 0x4B1Du);
+
     for (int step_i = 0; step_i < 12; ++step_i) {
         uint bit = uint(cell.x + 4 * cell.y + 16 * cell.z);
         uint word = (bit < 32u) ? occ_lo : occ_hi;
@@ -119,9 +105,14 @@ BrickFragOut fs_main(BrickFragIn inp) {
         int exit_axis = minAxis3(next_t);
         float exit_t = next_t[exit_axis];
         if ((word & flag) != 0u && exit_t >= t) {
-            hit_rank = countbits(word & (flag - 1u)) + ((bit >= 32u) ? countbits(occ_lo) : 0u);
-            hit = true;
-            break;
+            uint rank = countbits(word & (flag - 1u)) + ((bit >= 32u) ? countbits(occ_lo) : 0u);
+            float op = unpackVoxelOpacity(cells[inp.occ_bounds_off.w + rank].exposed_mask);
+            float rnd = float(((px_hash ^ (bit * 2654435761u)) >> 16u) & 0xFFFFu) / 65535.0;
+            if (op >= 0.96 || rnd <= op) {
+                hit_bit = bit;
+                hit = true;
+                break;
+            }
         }
         if (exit_t >= t_end) break;
         cell[exit_axis] += step_dir[exit_axis];
@@ -138,51 +129,14 @@ BrickFragOut fs_main(BrickFragIn inp) {
     float hit_depth = dot(inp.depth_row, hit_grid) / hit_w;
     if (!(hit_depth > 0.0 && hit_depth <= 1.0)) discard;
 
-    // Fetch exact `GpuVoxelCell` via O(1) hardware `countbits` rank!
-    uint64_t cells_bda = uint64_t(inp.cells_bda_u2.x) | (uint64_t(inp.cells_bda_u2.y) << 32ull);
-    GpuVoxelCell vc = ((GpuVoxelCell*)cells_bda)[inp.occ_bounds_off.w + hit_rank];
-
-    // Reconstruct camera-relative world position & smooth baked foliage world normal
-    float3 world_pos = inp.model_col0.xyz * hit_grid.x
-                     + inp.model_col1.xyz * hit_grid.y
-                     + inp.model_col2.xyz * hit_grid.z
-                     + float3(inp.model_col0.w, inp.model_col1.w, inp.model_col2.w);
-    float3 local_n = unpackSnorm8x4Normal(vc.packed_normal);
-    float3 world_n = normalize(
-        inp.model_col0.xyz * local_n.x
-        + inp.model_col1.xyz * local_n.y
-        + inp.model_col2.xyz * local_n.z
-    );
-
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.ids_fade.y];
+    if (pixel.x < cam.screen_and_counts.x && pixel.y < cam.screen_and_counts.y) {
+        uint vis_id = inp.vis_ids.z | (hit_bit & 63u);
+        uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
+        InterlockedMax(vis64[pixel.y * cam.screen_and_counts.x + pixel.x], packVis64(hit_depth, vis_id));
+    }
 
-    float ao = clamp(vc.uv_ao_cls.x, 0.24, 1.0);
-    float cls = saturate(vc.uv_ao_cls.y);
-    float3 abs_wp = world_pos + cam.camera_world_pos.xyz;
-    float2 cell_xz = floor(abs_wp.xz * 0.045);
-    float var_h = frac(sin(dot(cell_xz, float2(127.1, 311.7))) * 43758.5453);
-    float var_n = 0.82 + 0.26 * var_h;
-    float3 bark_c = float3(0.14, 0.095, 0.06);
-    float3 pine_c = mat.base_color.rgb * inp.tint.rgb * 0.86;
-    float3 frost_c = lerp(pine_c * 1.18, float3(0.54, 0.62, 0.70), 0.44);
-    float3 col = (cls < 0.25) ? bark_c : lerp(pine_c, frost_c, smoothstep(0.76, 0.99, cls));
-    float3 albedo = col * ao * var_n;
-    float roughness = lerp(0.82, 0.52, smoothstep(0.76, 0.99, cls));
-
-    // Exact unjittered NDC motion vector for rock-steady TAA!
-    float4 cur_c = mul(cam.view_proj, float4(world_pos, 1.0));
-    float4 prev_c = mul(cam.prev_view_proj, float4(world_pos, 1.0));
-    float2 cur_ndc = cur_c.xy / max(abs(cur_c.w), 1e-5) + cam.jitter_and_flags.xy;
-    float2 prev_ndc = prev_c.xy / max(abs(prev_c.w), 1e-5);
-    float2 vel = (cur_ndc - prev_ndc) * 0.5;
-
-    BrickFragOut o;
-    o.visibility = uint2(inst_idx + 1u, 0x80000000u | (inp.occ_bounds_off.w + hit_rank));
-    o.gbuf_albedo = float4(albedo, (float(SHADING_FOLIAGE) + 0.1) / 8.0);
-    o.gbuf_normal = float4(world_n, roughness);
-    o.gbuf_pos_met = float4(world_pos, 0.0);
-    o.motion = vel;
+    BrickDepthOut o;
     o.depth = min(inp.fragCoord.z, hit_depth);
     return o;
 }

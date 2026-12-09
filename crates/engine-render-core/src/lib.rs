@@ -14,6 +14,7 @@ pub mod modules;
 pub mod rdg;
 pub mod snapshot;
 pub mod streaming;
+pub mod virtual_texture;
 
 pub mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
@@ -30,6 +31,10 @@ pub use modules::{
 pub use rdg::{RdgBuildContext, RdgBuilder, RdgCompileReport, RdgImageId, RdgPassKind, RdgUsage};
 pub use snapshot::{
     CameraSnapshot, ExtractedRenderItem, GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuLight,
-    GpuMaterial, GpuVertex, GpuVsmFrame, RenderSnapshot, extract_snapshot,
+    GpuMaterial, GpuVertex, GpuVisFrameDesc, GpuVsmFrame, RenderSnapshot, extract_snapshot,
 };
 pub use streaming::{GpuStreamStats, GpuVirtualPageStreamer, VirtualStreamBudget};
+pub use virtual_texture::{
+    GpuVtDescriptor, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_SURFACE_PALETTE,
+    VirtualTextureSystem,
+};

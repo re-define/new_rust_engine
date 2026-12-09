@@ -58,10 +58,16 @@ pub struct GpuStreamStats {
     pub tri_clusters_hiz_culled: u32,
     pub tri_clusters_recovered: u32,
     pub voxel_bricks_rendered: u32,
+    pub soft_bricks_rendered: u32,
+    pub shadow_far_bricks: u32,
     pub effective_cluster_tris_main: u32,
     pub effective_cluster_tris_shadow: u32,
     pub shadow_near_clusters: u32,
     pub shadow_far_clusters: u32,
+    /// Decoupled Visibility Buffer + Tile-Classified Deferred Material Evaluation telemetry
+    pub vis64_deferred_material_active: bool,
+    pub material_tiles_classified: u32,
+    pub virtual_textures_registered: u32,
 }
 
 #[derive(Clone, Debug)]

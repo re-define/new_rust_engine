@@ -156,5 +156,19 @@ mod tests {
         }];
         let placements = evaluate_pcg_chunk(0.0, 0.0, 128.0, &rules, 99, |_, _| 24.0, |_, _| Vec3::Y, |_, _| 50.0, |_, _| false);
         assert!(placements.len() >= 40);
+
+        // 5. UE 5.7 Nanite Assembly modular conifer compression verification
+        let asm = crate::foliage::generate_conifer_assembly(&FoliageRecipe::alpine_spruce(
+            "test_asm_spruce",
+            16.0,
+            77,
+        ));
+        assert_eq!(asm.part_meshes.len(), 4);
+        assert!(asm.placements.len() >= 30);
+        assert!(
+            asm.compression_ratio() >= 5.0,
+            "expected >= 5x Nanite Assembly geometry compression, got {:.2}x",
+            asm.compression_ratio()
+        );
     }
 }

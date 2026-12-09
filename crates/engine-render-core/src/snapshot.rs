@@ -73,6 +73,7 @@ pub struct GpuDrawInstance {
     pub tint: [f32; 4],
     pub bounds_sphere: [f32; 4],
     pub vertex_bda: u64,
+    pub index_bda: u64,
     pub cluster_asset_bda: u64,
     pub material_idx: u32,
     pub entity_id_lo: u32,
@@ -82,6 +83,8 @@ pub struct GpuDrawInstance {
     pub flags: u32,
     pub batch_idx: u32,
     pub batch_base_instance: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
 
 /// 192-byte GPU Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap Frame Descriptor
@@ -96,6 +99,31 @@ pub struct GpuVsmFrame {
     pub cascade_params: [f32; 4],
 }
 const _: () = assert!(std::mem::size_of::<GpuVsmFrame>() == 192);
+
+/// 144-byte per-frame Visibility + Material + VirtualTexture BDA table matching `GpuVisFrameDesc` in `shaders/common.slang`.
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuVisFrameDesc {
+    pub camera_bda: u64,
+    pub vis64_bda: u64,
+    pub instances_bda: u64,
+    pub materials_bda: u64,
+    pub skin_mats_bda: u64,
+    pub vt_table_bda: u64,
+    pub feedback_bda: u64,
+    pub vis_tri_p1_bda: u64,
+    pub vis_tri_p2_bda: u64,
+    pub vis_brick_p1_bda: u64,
+    pub vis_brick_p2_bda: u64,
+    pub soft_brick_p1_bda: u64,
+    pub soft_brick_p2_bda: u64,
+    pub trad_vis_p1_bda: u64,
+    pub trad_vis_p2_bda: u64,
+    pub mat_tile_lists_bda: u64,
+    pub mat_args_bda: u64,
+    pub cluster_args_bda: u64,
+}
+const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 144);
 
 /// 128-byte GPU->CPU asynchronous telemetry & streaming demand feedback packet (`uint[32]`),
 /// read back on retired frame slot `N - 2` with zero pipeline stalls!

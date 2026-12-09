@@ -20,7 +20,8 @@ pub use baker::{
 };
 pub use biome::{BiomeLayerRule, PcgPlacement, evaluate_pcg_chunk};
 pub use foliage::{
-    FoliageRecipe, GeneratedFoliageAsset, TreeSpecies, generate_high_precision_tree,
+    FoliageRecipe, GeneratedFoliageAssembly, GeneratedFoliageAsset, TreeSpecies,
+    generate_conifer_assembly, generate_high_precision_tree,
 };
 pub use geology::{
     GeneratedRockAsset, GeologyRecipe, RockKind, generate_high_precision_rock,

@@ -3,14 +3,15 @@
 use crate::blackboard::RenderImageResource;
 use crate::shaders;
 use crate::snapshot::{
-    GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuLight, GpuMaterial, GpuVertex, GpuVsmFrame,
-    RenderSnapshot, encode_material_gpu,
+    GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuLight, GpuMaterial, GpuVertex,
+    GpuVisFrameDesc, GpuVsmFrame, RenderSnapshot, encode_material_gpu,
+};
+use crate::virtual_texture::{
+    VT_FLAG_NORMAL_MAP, VT_FLAG_SRGB, VT_FLAG_SURFACE_PALETTE, VirtualTextureSystem,
 };
 use anyhow::Result;
 use ash::vk;
-use engine_assets::{
-    AssetRegistry, GpuClusterAsset, MaterialAsset, MeshAsset, TextureAsset, bake_mesh_dag_bvh,
-};
+use engine_assets::{AssetRegistry, GpuClusterAsset, MaterialAsset, MeshAsset, bake_mesh_dag_bvh};
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_rhi_vulkan::{
     BindlessHeap, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, VulkanDevice,
@@ -41,25 +42,26 @@ pub struct GpuMeshBuffers {
     pub cluster: Option<GpuClusterMeshBuffers>,
 }
 
-pub struct GpuTextureEntry {
-    pub image: GpuImage,
-    pub bindless_slot: u32,
-}
-
 pub struct RenderPipelines {
     device: Arc<VulkanDevice>,
     pub cull_frustum: vk::Pipeline,
     pub hiz_build: vk::Pipeline,
+    /// Decoupled UE 5.7 Geometry-Only VisBuffer64 + Depth Pipelines (ZERO GBuffer attachments!)
     pub geometry_vis: vk::Pipeline,
     pub geometry_outline_hull: vk::Pipeline,
     pub shadow_depth: vk::Pipeline,
-    /// Nanite-Grade Cluster DAG + 8-Way Spatial BVH + `VK_EXT_mesh_shader` + `4×4×4` Sparse Voxel Bricks!
+    /// Nanite-Grade Cluster DAG + 8-Way Spatial BVH + `VK_EXT_mesh_shader` + Hybrid HW/SW `4×4×4` Voxel Bricks!
     pub cluster_instances: vk::Pipeline,
     pub cluster_bvh: vk::Pipeline,
     pub cluster_occlusion: vk::Pipeline,
     pub cluster_mesh: vk::Pipeline,
     pub brick_mesh: vk::Pipeline,
+    pub brick_soft_rast: vk::Pipeline,
     pub cluster_shadow_mesh: vk::Pipeline,
+    pub brick_shadow_mesh: vk::Pipeline,
+    /// Decoupled UE 5.7 Tile-Classified Deferred Material Shading Bins (`render-material`)
+    pub material_classify: vk::Pipeline,
+    pub material_resolve: vk::Pipeline,
     pub vsm_mark: vk::Pipeline,
     pub vsm_allocate: vk::Pipeline,
     pub vsm_populate: vk::Pipeline,
@@ -72,19 +74,13 @@ pub struct RenderPipelines {
 
 impl RenderPipelines {
     pub fn new(device: Arc<VulkanDevice>, bindless: &BindlessHeap) -> Result<Self> {
-        let geom_formats = [
-            vk::Format::R32G32_UINT,
-            vk::Format::R16G16B16A16_SFLOAT,
-            vk::Format::R16G16B16A16_SFLOAT,
-            vk::Format::R32G32B32A32_SFLOAT,
-            vk::Format::R16G16_SFLOAT,
-        ];
+        // Decoupled UE 5.7 Geometry-Only pipelines write ONLY 64-bit `vis64_buf` + Reverse-Z `D32_SFLOAT`!
         let geometry_vis = create_graphics_pipeline(
             &device,
             bindless.pipeline_layout,
             shaders::GEOMETRY_VIS_VERT,
             Some(shaders::GEOMETRY_VIS_FRAG),
-            &geom_formats,
+            &[],
             vk::Format::D32_SFLOAT,
             vk::CullModeFlags::NONE, // Safe for double-sided foliage & mixed glTF windings
             true,
@@ -94,7 +90,7 @@ impl RenderPipelines {
             bindless.pipeline_layout,
             shaders::GEOMETRY_VIS_VERT,
             Some(shaders::GEOMETRY_VIS_FRAG),
-            &geom_formats,
+            &[],
             vk::Format::D32_SFLOAT,
             vk::CullModeFlags::FRONT,
             true,
@@ -125,42 +121,73 @@ impl RenderPipelines {
             bindless.pipeline_layout,
             shaders::CLUSTER_OCCLUSION_COMP,
         )?;
-        let (cluster_mesh, brick_mesh, cluster_shadow_mesh) = if device.supports_mesh_shader {
-            (
-                create_mesh_graphics_pipeline(
-                    &device,
-                    bindless.pipeline_layout,
-                    shaders::CLUSTER_MESH_MESH,
-                    Some(shaders::GEOMETRY_VIS_FRAG),
-                    &geom_formats,
-                    vk::Format::D32_SFLOAT,
-                    vk::CullModeFlags::NONE,
-                    true,
-                )?,
-                create_mesh_graphics_pipeline(
-                    &device,
-                    bindless.pipeline_layout,
-                    shaders::BRICK_MESH_MESH,
-                    Some(shaders::BRICK_FRAG_FRAG),
-                    &geom_formats,
-                    vk::Format::D32_SFLOAT,
-                    vk::CullModeFlags::NONE,
-                    true,
-                )?,
-                create_mesh_graphics_pipeline(
-                    &device,
-                    bindless.pipeline_layout,
-                    shaders::CLUSTER_SHADOW_MESH,
-                    None,
-                    &[],
-                    vk::Format::D32_SFLOAT,
-                    vk::CullModeFlags::NONE,
-                    true,
-                )?,
-            )
-        } else {
-            (vk::Pipeline::null(), vk::Pipeline::null(), vk::Pipeline::null())
-        };
+        let brick_soft_rast = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::BRICK_SOFT_RAST_COMP,
+        )?;
+        let (cluster_mesh, brick_mesh, cluster_shadow_mesh, brick_shadow_mesh) =
+            if device.supports_mesh_shader {
+                (
+                    create_mesh_graphics_pipeline(
+                        &device,
+                        bindless.pipeline_layout,
+                        shaders::CLUSTER_MESH_MESH,
+                        Some(shaders::VIS_TRI_FRAG),
+                        &[],
+                        vk::Format::D32_SFLOAT,
+                        vk::CullModeFlags::NONE,
+                        true,
+                    )?,
+                    create_mesh_graphics_pipeline(
+                        &device,
+                        bindless.pipeline_layout,
+                        shaders::BRICK_MESH_MESH,
+                        Some(shaders::BRICK_FRAG_FRAG),
+                        &[],
+                        vk::Format::D32_SFLOAT,
+                        vk::CullModeFlags::NONE,
+                        true,
+                    )?,
+                    create_mesh_graphics_pipeline(
+                        &device,
+                        bindless.pipeline_layout,
+                        shaders::CLUSTER_SHADOW_MESH,
+                        None,
+                        &[],
+                        vk::Format::D32_SFLOAT,
+                        vk::CullModeFlags::NONE,
+                        true,
+                    )?,
+                    create_mesh_graphics_pipeline(
+                        &device,
+                        bindless.pipeline_layout,
+                        shaders::BRICK_SHADOW_MESH,
+                        Some(shaders::BRICK_SHADOW_FRAG),
+                        &[],
+                        vk::Format::D32_SFLOAT,
+                        vk::CullModeFlags::NONE,
+                        true,
+                    )?,
+                )
+            } else {
+                (
+                    vk::Pipeline::null(),
+                    vk::Pipeline::null(),
+                    vk::Pipeline::null(),
+                    vk::Pipeline::null(),
+                )
+            };
+        let material_classify = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::MATERIAL_CLASSIFY_COMP,
+        )?;
+        let material_resolve = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::MATERIAL_RESOLVE_COMP,
+        )?;
         let vsm_mark =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_MARK_COMP)?;
         let vsm_allocate =
@@ -185,7 +212,11 @@ impl RenderPipelines {
             cluster_occlusion,
             cluster_mesh,
             brick_mesh,
+            brick_soft_rast,
             cluster_shadow_mesh,
+            brick_shadow_mesh,
+            material_classify,
+            material_resolve,
             vsm_mark,
             vsm_allocate,
             vsm_populate,
@@ -211,7 +242,11 @@ impl Drop for RenderPipelines {
             self.cluster_occlusion,
             self.cluster_mesh,
             self.brick_mesh,
+            self.brick_soft_rast,
             self.cluster_shadow_mesh,
+            self.brick_shadow_mesh,
+            self.material_classify,
+            self.material_resolve,
             self.vsm_mark,
             self.vsm_allocate,
             self.vsm_populate,
@@ -291,6 +326,9 @@ pub struct FrameRenderTargets {
     pub taa_history: [GpuImage; 2],
     pub ldr_output: GpuImage,
     pub readback_rgba8: GpuBuffer,
+    /// Canonical UE 5.7 64-bit Visibility Buffer (`uint64_t[W*H]`: high 32b = Reverse-Z depth, low 32b = vis_id).
+    /// Written atomically via `InterlockedMax` by BOTH Hardware Mesh/Vertex AND Compute Software Rasterizers!
+    pub vis64_buf: GpuBuffer,
     /// Flat BDA Hi-Z pyramid buffer (`mips[0..N]` + camera footer) for Two-Pass Hi-Z Occlusion Culling.
     pub hiz_pyramid_buf: GpuBuffer,
     pub hiz_layout: HiZLayout,
@@ -301,10 +339,14 @@ pub struct FrameRenderTargets {
 #[derive(Clone, Copy, Debug)]
 pub struct TargetBindlessSlots {
     pub gbuf_albedo_s: u32,
+    pub gbuf_albedo_u: u32,
     pub gbuf_normal_s: u32,
+    pub gbuf_normal_u: u32,
     pub gbuf_pos_s: u32,
+    pub gbuf_pos_u: u32,
     pub depth_s: u32,
     pub motion_s: u32,
+    pub motion_u: u32,
     pub shadow_map_s: u32,
     pub shadow_map_far_s: u32,
     pub vsm_pool_s: u32,
@@ -430,6 +472,13 @@ impl FrameRenderTargets {
             1,
         )?;
         let hiz_layout = HiZLayout::for_extent(w, h);
+        let vis64_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "VisBuffer64",
+            (w as u64) * (h as u64) * 8,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
         let hiz_pyramid_buf = GpuBuffer::new(
             Arc::clone(&device),
             "HiZPyramidBuf",
@@ -528,11 +577,15 @@ impl FrameRenderTargets {
         let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         let slots = TargetBindlessSlots {
             gbuf_albedo_s: bindless.register_sampled_image(gbuf_albedo.view, ro),
+            gbuf_albedo_u: bindless.register_storage_image(gbuf_albedo.view),
             gbuf_normal_s: bindless.register_sampled_image(gbuf_normal.view, ro),
+            gbuf_normal_u: bindless.register_storage_image(gbuf_normal.view),
             gbuf_pos_s: bindless.register_sampled_image(gbuf_pos.view, ro),
+            gbuf_pos_u: bindless.register_storage_image(gbuf_pos.view),
             depth_s: bindless
                 .register_sampled_image(depth.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
             motion_s: bindless.register_sampled_image(motion.view, ro),
+            motion_u: bindless.register_storage_image(motion.view),
             shadow_map_s: bindless
                 .register_sampled_image(shadow_map.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
             shadow_map_far_s: bindless.register_sampled_image(
@@ -587,6 +640,9 @@ impl FrameRenderTargets {
                 device
                     .device
                     .cmd_fill_buffer(cmd, hiz_pyramid_buf.handle, 0, vk::WHOLE_SIZE, 0);
+                device
+                    .device
+                    .cmd_fill_buffer(cmd, vis64_buf.handle, 0, vk::WHOLE_SIZE, 0);
             }
         })?;
 
@@ -610,6 +666,7 @@ impl FrameRenderTargets {
             taa_history: [taa0, taa1],
             ldr_output,
             readback_rgba8,
+            vis64_buf,
             hiz_pyramid_buf,
             hiz_layout,
             slots,
@@ -677,11 +734,21 @@ pub struct DynamicFrameBuffers {
     pub cluster_vis_pass2_buf: GpuBuffer,
     pub brick_vis_pass1_buf: GpuBuffer,
     pub brick_vis_pass2_buf: GpuBuffer,
+    /// Compute Software Brick Rasterizer work queues (`brick_soft_rast.slang` for `<= 5.5 px` bricks)
+    pub brick_soft_pass1_buf: GpuBuffer,
+    pub brick_soft_pass2_buf: GpuBuffer,
     pub shadow_near_clusters_buf: GpuBuffer,
     pub shadow_far_clusters_buf: GpuBuffer,
-    /// 256-byte (`uint[64]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
+    /// Far Shadow Cascade `4×4×4` Voxel Brick work queue (`brick_shadow_mesh.slang`)
+    pub shadow_far_bricks_buf: GpuBuffer,
+    /// Decoupled UE 5.7 Material Shading Bin tile lists (`6 × MAX_MAT_TILES × uint`) + indirect dispatch args (`6 × 16B`)
+    pub mat_tile_lists_buf: GpuBuffer,
+    pub mat_args_buf: GpuBuffer,
+    /// 144-byte per-frame Visibility + Material + VirtualTexture BDA descriptor table (`GpuVisFrameDesc`)
+    pub vis_frame_buf: GpuBuffer,
+    /// 384-byte (`uint[96]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
     pub cluster_args_buf: GpuBuffer,
-    /// Host-visible 256-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
+    /// Host-visible 384-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
     pub cluster_args_readback_buf: GpuBuffer,
 }
 
@@ -693,19 +760,22 @@ pub struct DrawBatch {
     pub base_instance: u32,
     pub instance_count: u32,
     pub outline_hull: bool,
+    /// True when the instance's main body already rendered via Nanite `cluster_mesh` and ONLY the outline hull needs drawing!
+    pub outline_only: bool,
     pub cast_shadow: bool,
     pub far_shadow_caster: bool,
 }
 
-/// Central Render Thread GPU Cache holding uploaded meshes, bindless textures, pipelines,
-/// render targets, and per-frame prepared `DrawBatch`es.
+/// Central Render Thread GPU Cache holding uploaded meshes, decoupled `VirtualTextureSystem`,
+/// pipelines, render targets, and per-frame prepared `DrawBatch`es.
 pub struct GpuSceneCache {
     pub device: Arc<VulkanDevice>,
     pub bindless: Arc<BindlessHeap>,
     pub pipelines: RenderPipelines,
     pub targets: FrameRenderTargets,
     pub meshes: HashMap<AssetId, GpuMeshBuffers>,
-    pub textures: HashMap<AssetId, GpuTextureEntry>,
+    /// Decoupled Virtual Texture & Physical Cache Subsystem (opaque `VirtualTextureId` -> `GpuVtDescriptor[]`)!
+    pub vt: VirtualTextureSystem,
     pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
     /// Persistent cross-frame VSM physical page cache tags (`int4[128]`), virtual->physical mapping (`uint[320]`),
     /// dirty page worklist (`uint2[128]`), and dispatch indirect args (`uint[4]`).
@@ -715,8 +785,8 @@ pub struct GpuSceneCache {
     pub vsm_args_buf: GpuBuffer,
     /// Latest zero-stall GPU->CPU feedback packet retired from frame `N - 2`.
     pub last_gpu_feedback: GpuFeedbackPacket,
-    /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + Mesh Shader counters retired from frame `N - 2`.
-    pub last_cluster_args: [u32; 64],
+    /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + HW/SW Brick + Material Bin counters retired from frame `N - 2`.
+    pub last_cluster_args: [u32; 96],
     pub dag_assets_baked: u32,
     pub active_dag_instance_count: u32,
     pub draw_batches: Vec<DrawBatch>,
@@ -736,7 +806,9 @@ impl GpuSceneCache {
     pub const MAX_BVH_QUEUE: usize = 262_144;
     pub const MAX_CLUSTERS: usize = 262_144;
     pub const MAX_BRICK_JOBS: usize = 131_072;
+    pub const MAX_SOFT_BRICKS: usize = 524_288;
     pub const MAX_SHADOW_CLUSTERS: usize = 262_144;
+    pub const MAX_MAT_TILES: usize = 131_072;
 
     pub fn new(
         device: Arc<VulkanDevice>,
@@ -746,6 +818,7 @@ impl GpuSceneCache {
     ) -> Result<Self> {
         let pipelines = RenderPipelines::new(Arc::clone(&device), &bindless)?;
         let targets = FrameRenderTargets::new(Arc::clone(&device), &bindless, width, height)?;
+        let vt = VirtualTextureSystem::new(Arc::clone(&device), Arc::clone(&bindless))?;
 
         let make_frame_bufs = |slot: usize| -> Result<DynamicFrameBuffers> {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER;
@@ -943,6 +1016,20 @@ impl GpuSceneCache {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
+                brick_soft_pass1_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("BrickSoftP1_{slot}"),
+                    (Self::MAX_SOFT_BRICKS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                brick_soft_pass2_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("BrickSoftP2_{slot}"),
+                    (Self::MAX_SOFT_BRICKS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
                 shadow_near_clusters_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ShadowNearClusters_{slot}"),
@@ -957,10 +1044,40 @@ impl GpuSceneCache {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
+                shadow_far_bricks_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("ShadowFarBricks_{slot}"),
+                    (Self::MAX_BRICK_JOBS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                mat_tile_lists_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("MatTileLists_{slot}"),
+                    (6 * Self::MAX_MAT_TILES * 4) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                mat_args_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("MatArgs_{slot}"),
+                    96, // 6 Material Shading Bins × 16-byte VkDispatchIndirectCommand
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::INDIRECT_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuOnly,
+                )?,
+                vis_frame_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("VisFrameDesc_{slot}"),
+                    std::mem::size_of::<GpuVisFrameDesc>() as u64,
+                    usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
                 cluster_args_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ClusterArgs_{slot}"),
-                    256,
+                    384,
                     vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::INDIRECT_BUFFER
                         | vk::BufferUsageFlags::TRANSFER_DST
@@ -971,11 +1088,11 @@ impl GpuSceneCache {
                     let mut b = GpuBuffer::new(
                         Arc::clone(&device),
                         &format!("ClusterArgsReadback_{slot}"),
-                        256,
+                        384,
                         vk::BufferUsageFlags::TRANSFER_DST,
                         MemoryLocation::GpuToCpu,
                     )?;
-                    b.write_mapped(0, &[0u8; 256])?;
+                    b.write_mapped(0, &[0u8; 384])?;
                     b
                 },
             })
@@ -1026,14 +1143,14 @@ impl GpuSceneCache {
             pipelines,
             targets,
             meshes: HashMap::new(),
-            textures: HashMap::new(),
+            vt,
             frame_bufs,
             vsm_tags_buf,
             vsm_mapping_buf,
             vsm_dirty_buf,
             vsm_args_buf,
             last_gpu_feedback: GpuFeedbackPacket::default(),
-            last_cluster_args: [0u32; 64],
+            last_cluster_args: [0u32; 96],
             dag_assets_baked: 0,
             active_dag_instance_count: 0,
             draw_batches: Vec::new(),
@@ -1049,7 +1166,7 @@ impl GpuSceneCache {
         &mut self,
         id: AssetId,
         assets: &AssetRegistry,
-    ) -> Result<Option<(u64, vk::Buffer, u32, u64)>> {
+    ) -> Result<Option<(u64, u64, vk::Buffer, u32, u64)>> {
         if let Some(m) = self.meshes.get(&id) {
             let ca_bda = m
                 .cluster
@@ -1058,6 +1175,7 @@ impl GpuSceneCache {
                 .unwrap_or(0);
             return Ok(Some((
                 m.vertex_buf.device_address,
+                m.index_buf.device_address,
                 m.index_buf.handle,
                 m.index_count,
                 ca_bda,
@@ -1153,6 +1271,7 @@ impl GpuSceneCache {
         })?;
 
         let v_bda = vertex_buf.device_address;
+        let i_bda = index_buf.device_address;
         let i_handle = index_buf.handle;
         let count = mesh.indices.len() as u32;
 
@@ -1311,192 +1430,12 @@ impl GpuSceneCache {
                 cluster,
             },
         );
-        Ok(Some((v_bda, i_handle, count, ca_bda)))
+        Ok(Some((v_bda, i_bda, i_handle, count, ca_bda)))
     }
 
-    pub fn ensure_texture_uploaded(&mut self, id: AssetId, assets: &AssetRegistry) -> Result<u32> {
-        if let Some(t) = self.textures.get(&id) {
-            return Ok(t.bindless_slot);
-        }
-        let Some(tex) = assets.get(AssetHandle::<TextureAsset>::new(id)) else {
-            return Ok(u32::MAX);
-        };
-        let mut stage = GpuBuffer::new(
-            Arc::clone(&self.device),
-            "StageTex",
-            tex.rgba8.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            MemoryLocation::CpuToGpu,
-        )?;
-        stage.write_mapped(0, &tex.rgba8)?;
-
-        let gen_mips = tex.width > 8 && tex.height > 8;
-        let mip_levels = if gen_mips {
-            (tex.width.max(tex.height) as f32).log2().floor() as u32 + 1
-        } else {
-            1
-        };
-
-        let img = GpuImage::new_2d(
-            Arc::clone(&self.device),
-            &tex.name,
-            tex.width,
-            tex.height,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::COLOR,
-            mip_levels,
-        )?;
-
-        self.device.immediate_submit(|cmd| {
-            let b1 = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(img.handle)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: mip_levels,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })];
-            let dep1 = vk::DependencyInfo::default().image_memory_barriers(&b1);
-            let region = [vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(img.extent)];
-            unsafe {
-                self.device.device.cmd_pipeline_barrier2(cmd, &dep1);
-                self.device.device.cmd_copy_buffer_to_image(
-                    cmd,
-                    stage.handle,
-                    img.handle,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &region,
-                );
-            }
-
-            // Generate full mipmap chain via hardware LINEAR blit for shimmer-free anisotropic sampling
-            let mut mip_w = tex.width as i32;
-            let mut mip_h = tex.height as i32;
-            for mip in 1..mip_levels {
-                let b_src = [vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .image(img.handle)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: mip - 1,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })];
-                let dep_src = vk::DependencyInfo::default().image_memory_barriers(&b_src);
-                let next_w = (mip_w / 2).max(1);
-                let next_h = (mip_h / 2).max(1);
-                let blit = [vk::ImageBlit::default()
-                    .src_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: mip - 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .src_offsets([
-                        vk::Offset3D { x: 0, y: 0, z: 0 },
-                        vk::Offset3D { x: mip_w, y: mip_h, z: 1 },
-                    ])
-                    .dst_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: mip,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .dst_offsets([
-                        vk::Offset3D { x: 0, y: 0, z: 0 },
-                        vk::Offset3D { x: next_w, y: next_h, z: 1 },
-                    ])];
-                let b_done = [vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .image(img.handle)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: mip - 1,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })];
-                let dep_done = vk::DependencyInfo::default().image_memory_barriers(&b_done);
-                unsafe {
-                    self.device.device.cmd_pipeline_barrier2(cmd, &dep_src);
-                    self.device.device.cmd_blit_image(
-                        cmd,
-                        img.handle,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        img.handle,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &blit,
-                        vk::Filter::LINEAR,
-                    );
-                    self.device.device.cmd_pipeline_barrier2(cmd, &dep_done);
-                }
-                mip_w = next_w;
-                mip_h = next_h;
-            }
-
-            let b_last = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .image(img.handle)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: mip_levels - 1,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })];
-            let dep_last = vk::DependencyInfo::default().image_memory_barriers(&b_last);
-            unsafe {
-                self.device.device.cmd_pipeline_barrier2(cmd, &dep_last);
-            }
-        })?;
-
-        let slot = self
-            .bindless
-            .register_sampled_image(img.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        self.textures.insert(
-            id,
-            GpuTextureEntry {
-                image: img,
-                bindless_slot: slot,
-            },
-        );
-        Ok(slot)
-    }
-
-    /// Upload current frame's `RenderSnapshot` (camera, materials, lights, instances, skin matrices)
-    /// into the double-buffered BDA tables and build coalesced instanced `DrawBatch`es.
+    /// Upload current frame's `RenderSnapshot` (camera, materials, lights, instances, skin matrices,
+    /// and the 144-byte `GpuVisFrameDesc` BDA table) into the double-buffered BDA tables,
+    /// resolving textures exclusively through the decoupled `VirtualTextureSystem`.
     pub fn prepare_frame(
         &mut self,
         frame_slot: usize,
@@ -1507,7 +1446,7 @@ impl GpuSceneCache {
     ) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
 
-        // 0. Zero-stall readback of GPU->CPU feedback & Cluster DAG counters from retired frame `N - 2`!
+        // 0. Zero-stall readback of GPU->CPU feedback & Cluster DAG / Material Bin counters from retired frame `N - 2`!
         //    (Active atomic buffers live in pure `GpuOnly` GDDR7 VRAM and are cleared via `vkCmdFillBuffer`!)
         if snapshot.frame_index >= MAX_FRAMES_IN_FLIGHT as u64 {
             if let Ok(bytes) = self.frame_bufs[slot].feedback_readback_buf.read_mapped()
@@ -1518,13 +1457,13 @@ impl GpuSceneCache {
                 );
             }
             if let Ok(cbytes) = self.frame_bufs[slot].cluster_args_readback_buf.read_mapped()
-                && cbytes.len() >= 256
+                && cbytes.len() >= 384
             {
-                self.last_cluster_args = *bytemuck::from_bytes::<[u32; 64]>(&cbytes[..256]);
+                self.last_cluster_args = *bytemuck::from_bytes::<[u32; 96]>(&cbytes[..384]);
             }
         }
 
-        // 1. Collect & upload materials (Albedo, Palette, NormalGL, ORM, Alpine Biome Details)
+        // 1. Collect & upload materials — storing ONLY opaque `VirtualTextureId` handles resolved via `self.vt`!
         let mut mat_map: HashMap<AssetId, u32> = HashMap::new();
         let mut gpu_mats = Vec::new();
         // Default fallback material at index 0
@@ -1542,45 +1481,45 @@ impl GpuSceneCache {
         for item in &snapshot.items {
             if item.material.is_valid() && !mat_map.contains_key(&item.material.id) {
                 if let Some(m) = assets.get(item.material) {
-                    let albedo_slot = match m.albedo_tex {
-                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                    let albedo_vt = match m.albedo_tex {
+                        Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SRGB)?,
                         None => u32::MAX,
                     };
-                    let palette_slot = match m.surface_palette_tex {
-                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                    let palette_vt = match m.surface_palette_tex {
+                        Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SURFACE_PALETTE)?,
                         None => u32::MAX,
                     };
-                    let normal_slot = match m.normal_tex {
-                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                    let normal_vt = match m.normal_tex {
+                        Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_NORMAL_MAP)?,
                         None => u32::MAX,
                     };
-                    let orm_slot = match m.orm_tex {
-                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                    let orm_vt = match m.orm_tex {
+                        Some(th) => self.vt.resolve_or_upload(th.id, assets, 0)?,
                         None => u32::MAX,
                     };
-                    let detail_a_slot = match m.detail_tex_a {
-                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                    let detail_a_vt = match m.detail_tex_a {
+                        Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SRGB)?,
                         None => u32::MAX,
                     };
-                    let detail_b_slot = match m.detail_tex_b {
-                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                    let detail_b_vt = match m.detail_tex_b {
+                        Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SRGB)?,
                         None => u32::MAX,
                     };
-                    let detail_c_slot = match m.detail_tex_c {
-                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                    let detail_c_vt = match m.detail_tex_c {
+                        Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SRGB)?,
                         None => u32::MAX,
                     };
                     let idx = gpu_mats.len() as u32;
                     if (idx as usize) < Self::MAX_MATERIALS {
                         gpu_mats.push(encode_material_gpu(
                             &m,
-                            albedo_slot,
-                            palette_slot,
-                            normal_slot,
-                            orm_slot,
-                            detail_a_slot,
-                            detail_b_slot,
-                            detail_c_slot,
+                            albedo_vt,
+                            palette_vt,
+                            normal_vt,
+                            orm_vt,
+                            detail_a_vt,
+                            detail_b_vt,
+                            detail_c_vt,
                         ));
                         mat_map.insert(item.material.id, idx);
                     }
@@ -1589,14 +1528,15 @@ impl GpuSceneCache {
         }
 
         // 2. Ensure all referenced meshes are uploaded & route DAG meshes to `VK_EXT_mesh_shader`,
-        //    coalescing remaining traditional/terrain/outline meshes into GPU indirect batches!
+        //    coalescing remaining traditional/terrain/outline-hull meshes into GPU indirect batches!
         let mut gpu_instances = Vec::with_capacity(snapshot.items.len());
         self.draw_batches.clear();
         let mut skeletal_foliage_cnt = 0u32;
         let mut voxel_foliage_cnt = 0u32;
         let mut dag_inst_cnt = 0u32;
         let mut tri_sum = 0u64;
-        let mut cur_mesh: Option<(AssetId, vk::Buffer, u32, bool, bool, bool)> = None;
+        // (mesh_id, index_buf, index_count, outline_hull, outline_only, cast_shadow, far_shadow_caster)
+        let mut cur_mesh: Option<(AssetId, vk::Buffer, u32, bool, bool, bool, bool)> = None;
         let mut trad_slot_cursor = 0u32;
         let mut batch_start = 0u32;
 
@@ -1604,7 +1544,7 @@ impl GpuSceneCache {
             if gpu_instances.len() >= Self::MAX_INSTANCES {
                 break;
             }
-            let Some((v_bda, i_buf, i_count, mesh_cluster_bda)) =
+            let Some((v_bda, i_bda, i_buf, i_count, mesh_cluster_bda)) =
                 self.ensure_mesh_uploaded(item.mesh.id, assets)?
             else {
                 continue;
@@ -1638,22 +1578,30 @@ impl GpuSceneCache {
                 flags |= 32;
             }
 
-            let use_dag = !wants_outline && mesh_cluster_bda != 0;
-            let (cur_batch_idx, cur_batch_base, inst_cluster_bda) = if use_dag {
+            let use_dag = mesh_cluster_bda != 0;
+            let needs_trad_batch = !use_dag || wants_outline;
+            let outline_only = use_dag && wants_outline;
+            let batch_cast_shadow = if outline_only { false } else { cast_shadow };
+            let batch_far_shadow = if outline_only { false } else { far_shadow_caster };
+            if use_dag {
                 dag_inst_cnt += 1;
-                (0u32, 0u32, mesh_cluster_bda)
+            }
+
+            let (cur_batch_idx, cur_batch_base) = if !needs_trad_batch {
+                (0u32, 0u32)
             } else {
                 let t_slot = trad_slot_cursor;
                 match cur_mesh {
-                    Some((prev_id, prev_ib, prev_ic, prev_out, prev_sh, prev_far))
+                    Some((prev_id, prev_ib, prev_ic, prev_out, prev_oo, prev_sh, prev_far))
                         if prev_id == item.mesh.id
                             && prev_out == wants_outline
-                            && prev_sh == cast_shadow
-                            && prev_far == far_shadow_caster =>
+                            && prev_oo == outline_only
+                            && prev_sh == batch_cast_shadow
+                            && prev_far == batch_far_shadow =>
                     {
                         let _ = (prev_ib, prev_ic);
                     }
-                    Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) => {
+                    Some((_, prev_ib, prev_ic, prev_out, prev_oo, prev_sh, prev_far)) => {
                         if self.draw_batches.len() + 1 >= Self::MAX_BATCHES {
                             break;
                         }
@@ -1665,6 +1613,7 @@ impl GpuSceneCache {
                             base_instance: batch_start,
                             instance_count: t_slot - batch_start,
                             outline_hull: prev_out,
+                            outline_only: prev_oo,
                             cast_shadow: prev_sh,
                             far_shadow_caster: prev_far,
                         });
@@ -1674,8 +1623,9 @@ impl GpuSceneCache {
                             i_buf,
                             i_count,
                             wants_outline,
-                            cast_shadow,
-                            far_shadow_caster,
+                            outline_only,
+                            batch_cast_shadow,
+                            batch_far_shadow,
                         ));
                     }
                     None => {
@@ -1685,14 +1635,16 @@ impl GpuSceneCache {
                             i_buf,
                             i_count,
                             wants_outline,
-                            cast_shadow,
-                            far_shadow_caster,
+                            outline_only,
+                            batch_cast_shadow,
+                            batch_far_shadow,
                         ));
                     }
                 }
                 trad_slot_cursor += 1;
-                (self.draw_batches.len() as u32, batch_start, 0u64)
+                (self.draw_batches.len() as u32, batch_start)
             };
+            let inst_cluster_bda = if use_dag { mesh_cluster_bda } else { 0u64 };
 
             tri_sum += (i_count as u64) / 3;
 
@@ -1716,6 +1668,7 @@ impl GpuSceneCache {
                 ],
                 vertex_bda: v_bda,
                 cluster_asset_bda: inst_cluster_bda,
+                index_bda: i_bda,
                 material_idx: mat_idx,
                 entity_id_lo: item.entity.index,
                 tags_lo: item.tags.0 as u32,
@@ -1724,9 +1677,11 @@ impl GpuSceneCache {
                 flags,
                 batch_idx: cur_batch_idx,
                 batch_base_instance: cur_batch_base,
+                _pad0: 0,
+                _pad1: 0,
             });
         }
-        if let Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) = cur_mesh
+        if let Some((_, prev_ib, prev_ic, prev_out, prev_oo, prev_sh, prev_far)) = cur_mesh
             && trad_slot_cursor > batch_start
             && self.draw_batches.len() < Self::MAX_BATCHES
         {
@@ -1738,6 +1693,7 @@ impl GpuSceneCache {
                 base_instance: batch_start,
                 instance_count: trad_slot_cursor - batch_start,
                 outline_hull: prev_out,
+                outline_only: prev_oo,
                 cast_shadow: prev_sh,
                 far_shadow_caster: prev_far,
             });
@@ -1762,7 +1718,7 @@ impl GpuSceneCache {
 
         self.total_triangles_drawn = tri_sum;
 
-        // 3. Upload Camera (with GPU frustum planes), Lights, Materials, Instances, Indirect Cmds & Skins
+        // 3. Upload Camera (with GPU frustum planes), Lights, Materials, Instances, Indirect Cmds, Skins & GpuVisFrameDesc
         let cam = &snapshot.camera;
         let view = cam.view_matrix();
         let proj = cam.proj_matrix_reverse_z();
@@ -1817,7 +1773,31 @@ impl GpuSceneCache {
         };
 
         let gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);
+        let vis64_bda = self.targets.vis64_buf.device_address;
+        let vt_table_bda = self.vt.table_bda();
         let fb = &mut self.frame_bufs[slot];
+        let gpu_vis_frame = GpuVisFrameDesc {
+            camera_bda: fb.camera_buf.device_address,
+            vis64_bda,
+            instances_bda: fb.instances_buf.device_address,
+            materials_bda: fb.materials_buf.device_address,
+            skin_mats_bda: fb.skins_buf.device_address,
+            vt_table_bda,
+            feedback_bda: fb.feedback_buf.device_address,
+            vis_tri_p1_bda: fb.cluster_vis_pass1_buf.device_address,
+            vis_tri_p2_bda: fb.cluster_vis_pass2_buf.device_address,
+            vis_brick_p1_bda: fb.brick_vis_pass1_buf.device_address,
+            vis_brick_p2_bda: fb.brick_vis_pass2_buf.device_address,
+            soft_brick_p1_bda: fb.brick_soft_pass1_buf.device_address,
+            soft_brick_p2_bda: fb.brick_soft_pass2_buf.device_address,
+            trad_vis_p1_bda: fb.visible_main_buf.device_address,
+            trad_vis_p2_bda: fb.visible_pass2_buf.device_address,
+            mat_tile_lists_bda: fb.mat_tile_lists_buf.device_address,
+            mat_args_bda: fb.mat_args_buf.device_address,
+            cluster_args_bda: fb.cluster_args_buf.device_address,
+        };
+        fb.vis_frame_buf
+            .write_mapped(0, bytemuck::bytes_of(&gpu_vis_frame))?;
         fb.camera_buf.write_mapped(0, bytemuck::bytes_of(&gpu_cam))?;
         fb.vsm_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vsm))?;

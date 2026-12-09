@@ -57,7 +57,8 @@ struct GpuDrawInstance {
     float4 tint;               // linear RGBA multiplier
     float4 bounds_sphere;      // xyz: camera-relative world center, w: world bounding radius
     uint64_t vertex_bda;
-    uint64_t cluster_asset_bda; // 0 = traditional draw, non-zero = BDA of GpuClusterAsset (BVH+DAG+MeshShader!)
+    uint64_t index_bda;        // BDA of uint32[] (for Visibility Buffer triangle vertex fetch!)
+    uint64_t cluster_asset_bda;// 0 = traditional draw, non-zero = BDA of GpuClusterAsset (BVH+DAG+MeshShader!)
     uint material_idx;
     uint entity_id_lo;
     uint tags_lo;
@@ -66,6 +67,8 @@ struct GpuDrawInstance {
     uint flags;                // bit0: foliage, bit1: water, bit2: outline, bit3: proxy, bit4: cast_shadow, bit5: far_shadow
     uint batch_idx;            // GPU indirect draw batch index
     uint batch_base_instance;  // base slice into visible_indices[]
+    uint _pad0;
+    uint _pad1;
 };
 
 static const uint TAG_OUTLINE       = 1u << 26;
@@ -78,6 +81,83 @@ static const uint SHADING_FOLIAGE = 2u;
 static const uint SHADING_WATER   = 3u;
 static const uint SHADING_EMITTER = 4u;
 static const uint SHADING_TERRAIN = 5u;
+static const uint MATERIAL_BIN_COUNT = 6u;
+
+// =============================================================================
+// UE 5.7 Canonical 64-Bit Visibility Buffer (`UVisBuffer64`) ABI
+// High 32 bits: asuint(reverse_z_depth) -> single InterlockedMax = Depth + Vis!
+// Low  32 bits: vis_id:
+//   kind 0b00: DAG Cluster Meshlet Triangle (pass:1, slot:22, tri:7)
+//   kind 0b01: 4×4×4 Voxel Brick Cell HW/SW (pass:1, soft:1, job:19, b:3, bit:6)
+//   kind 0b10: Traditional Mesh Triangle    (pass:1, trad_slot:16, prim:13)
+//   kind 0b11: Cartoon Outline Hull         (inst_idx:30)
+// =============================================================================
+static const uint VIS_KIND_DAG_TRI  = 0u;
+static const uint VIS_KIND_BRICK    = 1u;
+static const uint VIS_KIND_TRAD_TRI = 2u;
+static const uint VIS_KIND_OUTLINE  = 3u;
+
+uint64_t packVis64(float reverse_z_depth, uint vis_id) {
+    return (uint64_t(asuint(reverse_z_depth)) << 32ull) | uint64_t(vis_id);
+}
+
+uint packVisDagTri(uint pass_bit, uint cluster_slot, uint tri_idx) {
+    return (VIS_KIND_DAG_TRI << 30u)
+         | ((pass_bit & 1u) << 29u)
+         | ((cluster_slot & 0x3FFFFFu) << 7u)
+         | (tri_idx & 0x7Fu);
+}
+
+uint packVisBrick(uint pass_bit, uint is_soft, uint job_slot, uint b_idx, uint cell_bit) {
+    return (VIS_KIND_BRICK << 30u)
+         | ((pass_bit & 1u) << 29u)
+         | ((is_soft & 1u) << 28u)
+         | ((job_slot & 0x7FFFFu) << 9u)
+         | ((b_idx & 7u) << 6u)
+         | (cell_bit & 63u);
+}
+
+uint packVisTradTri(uint pass_bit, uint trad_vis_slot, uint prim_id) {
+    return (VIS_KIND_TRAD_TRI << 30u)
+         | ((pass_bit & 1u) << 29u)
+         | ((trad_vis_slot & 0xFFFFu) << 13u)
+         | (prim_id & 0x1FFFu);
+}
+
+uint packVisOutline(uint inst_idx) {
+    return (VIS_KIND_OUTLINE << 30u) | (inst_idx & 0x3FFFFFFFu);
+}
+
+float unpackVoxelOpacity(uint meta) {
+    return float((meta >> 6u) & 0xFFu) / 255.0;
+}
+
+float2 unpackVoxelUv(uint meta) {
+    return float2(float((meta >> 14u) & 0x1FFu), float((meta >> 23u) & 0x1FFu)) / 511.0;
+}
+
+/// 144-byte per-frame Visibility + Material + VirtualTexture BDA descriptor table
+/// shared by `material_classify.slang` and `material_resolve.slang` (keeps push constants <= 48B!).
+struct GpuVisFrameDesc {
+    uint64_t camera_bda;
+    uint64_t vis64_bda;
+    uint64_t instances_bda;
+    uint64_t materials_bda;
+    uint64_t skin_mats_bda;
+    uint64_t vt_table_bda;
+    uint64_t feedback_bda;
+    uint64_t vis_tri_p1_bda;
+    uint64_t vis_tri_p2_bda;
+    uint64_t vis_brick_p1_bda;
+    uint64_t vis_brick_p2_bda;
+    uint64_t soft_brick_p1_bda;
+    uint64_t soft_brick_p2_bda;
+    uint64_t trad_vis_p1_bda;
+    uint64_t trad_vis_p2_bda;
+    uint64_t mat_tile_lists_bda;
+    uint64_t mat_args_bda;
+    uint64_t cluster_args_bda;
+};
 
 // =============================================================================
 // Nanite / UE 5.7 Cluster DAG + 8-Way Spatial BVH + 4×4×4 Sparse Voxel Brick ABI

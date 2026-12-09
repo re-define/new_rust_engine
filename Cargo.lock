@@ -4226,7 +4226,10 @@ name = "render-material"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
+ "bytemuck",
  "engine-render-core",
+ "engine-rhi-vulkan",
 ]
 
 [[package]]

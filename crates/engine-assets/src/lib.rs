@@ -2,6 +2,7 @@
 //! and native loaders for `.clod` v2 virtual geometry archives, `.pages`/`.index` packages,
 //! glTF 2.0 rigged characters/scenes, HDR/LDR textures, and procedural primitives.
 
+pub mod assembly;
 pub mod clod;
 pub mod dag_bvh;
 pub mod foliage;
@@ -11,6 +12,7 @@ pub mod primitives;
 pub mod registry;
 pub mod types;
 
+pub use assembly::{AssemblyPartPlacement, NaniteAssemblyAsset, NaniteAssemblyPart};
 pub use clod::{ClodArchive, ClodPagingMeta, ClodPlantBone, ClodPlantData, ClodStreams, load_clod_v2};
 pub use dag_bvh::{
     BakedClusterDag, GROUP_FLAG_RESIDENT, GROUP_FLAG_VOXEL_REPLACEMENT, GpuBvhNode,

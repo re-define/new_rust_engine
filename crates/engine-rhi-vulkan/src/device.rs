@@ -43,6 +43,7 @@ pub struct VulkanDevice {
     /// `VK_EXT_mesh_shader` extension loader (`vkCmdDrawMeshTasksIndirectEXT`), enabled natively on RTX/RDNA2+.
     pub mesh_shader_fn: Option<ash::ext::mesh_shader::Device>,
     pub supports_mesh_shader: bool,
+    pub supports_int64_atomics: bool,
 }
 
 impl VulkanDevice {
@@ -166,6 +167,10 @@ impl VulkanDevice {
             unsafe { instance.get_physical_device_features2(physical_device, &mut feat_query) };
             mesh_shader_supported = ms_query.mesh_shader == vk::TRUE;
         }
+        let mut v12_query = vk::PhysicalDeviceVulkan12Features::default();
+        let mut feat12_query = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12_query);
+        unsafe { instance.get_physical_device_features2(physical_device, &mut feat12_query) };
+        let supports_int64_atomics = v12_query.shader_buffer_int64_atomics == vk::TRUE;
 
         let mut device_exts: Vec<*const i8> = Vec::new();
         if enable_surface {
@@ -180,6 +185,7 @@ impl VulkanDevice {
             .fill_mode_non_solid(true)
             .geometry_shader(true)
             .shader_int64(true)
+            .fragment_stores_and_atomics(true)
             .shader_storage_image_read_without_format(true)
             .shader_storage_image_write_without_format(true)
             .multi_draw_indirect(true)
@@ -196,6 +202,7 @@ impl VulkanDevice {
             .descriptor_binding_update_unused_while_pending(true)
             .shader_sampled_image_array_non_uniform_indexing(true)
             .shader_storage_image_array_non_uniform_indexing(true)
+            .shader_buffer_int64_atomics(supports_int64_atomics)
             .scalar_block_layout(true);
 
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -277,6 +284,7 @@ impl VulkanDevice {
             surface_enabled: enable_surface,
             mesh_shader_fn,
             supports_mesh_shader: mesh_shader_supported,
+            supports_int64_atomics,
         }))
     }
 

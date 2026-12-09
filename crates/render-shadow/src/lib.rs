@@ -52,6 +52,19 @@ const _: () = assert!(std::mem::size_of::<ClusterShadowPush>() == 48);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
+struct BrickShadowPush {
+    camera_bda: u64,
+    instances_bda: u64,
+    skin_mats_bda: u64,
+    shadow_bricks_bda: u64,
+    cluster_args_bda: u64,
+    count_word_idx: u32,
+    shadow_res: u32,
+}
+const _: () = assert!(std::mem::size_of::<BrickShadowPush>() == 48);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
 struct VsmMarkPush {
     camera_bda: u64,
     vsm_frame_bda: u64,
@@ -132,6 +145,7 @@ impl DirectionalShadowAlgorithm {
         cluster_args_bda: u64,
         shadow_count_word: u32,
         shadow_indirect_offset: u64,
+        far_shadow_bricks: Option<(u64, u32, u64)>,
     ) {
         let sm_ext = vk::Extent2D {
             width: rdg.image_info(smap_id).extent.width,
@@ -217,6 +231,28 @@ impl DirectionalShadowAlgorithm {
             rec.bind_graphics_pipeline(env.gpu_scene.pipelines.cluster_shadow_mesh);
             rec.push_constants(&pc);
             rec.draw_mesh_tasks_indirect_ext(mesh_fn, cluster_args_buf, shadow_indirect_offset, 1, 16);
+
+            // UE 5.7 VSM Nanite Voxels: Far-Cascade `4×4×4` Sparse Voxel Brick Shadow DDA!
+            if let Some((bricks_bda, brick_count_word, brick_indirect_off)) = far_shadow_bricks {
+                let bpc = BrickShadowPush {
+                    camera_bda: cam_bda,
+                    instances_bda: inst_bda,
+                    skin_mats_bda: skin_bda,
+                    shadow_bricks_bda: bricks_bda,
+                    cluster_args_bda,
+                    count_word_idx: brick_count_word,
+                    shadow_res: sm_ext.width,
+                };
+                rec.bind_graphics_pipeline(env.gpu_scene.pipelines.brick_shadow_mesh);
+                rec.push_constants(&bpc);
+                rec.draw_mesh_tasks_indirect_ext(
+                    mesh_fn,
+                    cluster_args_buf,
+                    brick_indirect_off,
+                    1,
+                    16,
+                );
+            }
             if let Ok(finished) = rec.finish() {
                 secondary_cmds.push(finished);
             }
@@ -307,6 +343,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             c_args_bda,
             43,
             160,
+            None,
         );
 
         let far_casters: Vec<_> = env
@@ -335,6 +372,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             c_args_bda,
             47,
             176,
+            Some((fb.shadow_far_bricks_buf.device_address, 75, 288)),
         );
 
         let w = env.gpu_scene.targets.width;

@@ -1,0 +1,95 @@
+// Stage 4B Fragment: Orthographic 3D DDA Shadow Ray-Marcher for `4×4×4` Sparse Voxel Bricks!
+// (`brick_shadow_frag.slang`)
+import common;
+
+struct BrickShadowIn {
+    float4 fragCoord : SV_Position;
+    [[vk::location(0)]] nointerpolation float3 orig_00 : LOC0;
+    [[vk::location(1)]] nointerpolation float3 orig_x : LOC1;
+    [[vk::location(2)]] nointerpolation float3 orig_y : LOC2;
+    [[vk::location(3)]] nointerpolation float3 ray_dir : LOC3;
+    [[vk::location(4)]] nointerpolation uint4 occ_bounds : LOC4;
+    [[vk::location(5)]] nointerpolation float4 depth_row : LOC5;
+};
+
+struct ShadowDepthOut {
+    float depth : SV_DepthLessEqual;
+};
+
+int minAxis3(float3 v) {
+    return (v.x <= v.y && v.x <= v.z) ? 0 : ((v.y <= v.z) ? 1 : 2);
+}
+
+[shader("fragment")]
+ShadowDepthOut fs_main(BrickShadowIn inp) {
+    uint2 texel = uint2(inp.fragCoord.xy);
+    float3 origin = inp.orig_00 + float(texel.x) * inp.orig_x + float(texel.y) * inp.orig_y;
+    float3 dir = inp.ray_dir;
+
+    uint bounds = inp.occ_bounds.z;
+    int3 lo = int3((uint3(bounds) >> uint3(0u, 2u, 4u)) & 3u);
+    int3 hi = int3((uint3(bounds) >> uint3(6u, 8u, 10u)) & 3u) + 1;
+
+    float3 inv = float3(0.0);
+    [unroll]
+    for (int a = 0; a < 3; ++a) {
+        if (abs(dir[a]) < 1e-8 && (origin[a] < float(lo[a]) || origin[a] >= float(hi[a]))) discard;
+        inv[a] = (dir[a] < 0.0 ? -1.0 : 1.0) / max(abs(dir[a]), 1e-8);
+    }
+
+    float3 t0 = (float3(lo) - origin) * inv;
+    float3 t1 = (float3(hi) - origin) * inv;
+    float3 enter = min(t0, t1);
+    float3 leave = max(t0, t1);
+    [unroll]
+    for (int a = 0; a < 3; ++a) {
+        if (abs(dir[a]) < 1e-8) {
+            enter[a] = -1e30;
+            leave[a] = 1e30;
+        }
+    }
+
+    int axis = minAxis3(-enter);
+    float t = enter[axis];
+    float t_end = min(leave.x, min(leave.y, leave.z));
+    if (t_end <= t) discard;
+
+    int3 step_dir = int3(sign(dir));
+    int3 cell = clamp(int3(floor(origin + dir * t + float3(step_dir) * 0.0001)), lo, hi - 1);
+    float3 next_t = (float3(cell) + select(step_dir > int3(0, 0, 0), float3(1.0), float3(0.0)) - origin) * inv;
+    [unroll]
+    for (int a = 0; a < 3; ++a) {
+        if (abs(dir[a]) < 1e-8) next_t[a] = 1e30;
+    }
+
+    uint occ_lo = inp.occ_bounds.x;
+    uint occ_hi = inp.occ_bounds.y;
+    bool hit = false;
+
+    for (int step_i = 0; step_i < 12; ++step_i) {
+        uint bit = uint(cell.x + 4 * cell.y + 16 * cell.z);
+        uint word = (bit < 32u) ? occ_lo : occ_hi;
+        uint flag = 1u << (bit & 31u);
+        int exit_axis = minAxis3(next_t);
+        float exit_t = next_t[exit_axis];
+        if ((word & flag) != 0u && exit_t >= t) {
+            hit = true;
+            break;
+        }
+        if (exit_t >= t_end) break;
+        cell[exit_axis] += step_dir[exit_axis];
+        if (cell[exit_axis] < lo[exit_axis] || cell[exit_axis] >= hi[exit_axis]) break;
+        next_t[exit_axis] += abs(inv[exit_axis]);
+        t = exit_t;
+    }
+
+    if (!hit) discard;
+
+    float4 hit_grid = float4(origin + dir * t, 1.0);
+    float hit_depth = dot(inp.depth_row, hit_grid);
+    if (!(hit_depth > 0.0 && hit_depth <= 1.0)) discard;
+
+    ShadowDepthOut o;
+    o.depth = min(inp.fragCoord.z, hit_depth);
+    return o;
+}

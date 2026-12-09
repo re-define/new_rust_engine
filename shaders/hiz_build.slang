@@ -1,20 +1,20 @@
 // Reverse-Z Furthest-Depth Hi-Z Pyramid Builder (`hiz_build.slang`).
-// Builds a flat BDA mip pyramid (`mip 0` = half-res conservative min-depth, down to `1×1`)
-// and writes the exact 4×4 `view_proj` matrix + `valid = 1.0` flag into the pyramid footer
-// so Two-Pass Hi-Z Occlusion Culling (`cull_frustum.slang`) can test projected bounding spheres!
+// Reads Reverse-Z depth DIRECTLY from the unified 64-bit Visibility Buffer (`vis64_buf` high 32 bits)
+// so Two-Pass Hi-Z Occlusion automatically captures BOTH Hardware AND Compute Software Rasterizers!
 import common;
 
 struct HiZPush {
     uint64_t hiz_bda;
     uint64_t camera_bda;
-    uint depth_slot;
+    uint64_t vis64_bda;
     uint src_width;
     uint src_height;
     uint src_offset;
     uint dst_offset;
     uint footer_offset;
-    uint mode; // 0 = copy+downsample from Depth_ReverseZ, 1 = downsample from previous Hi-Z mip
+    uint mode; // 0 = copy+downsample from VisBuffer64 high 32-bit depth, 1 = downsample from previous Hi-Z mip
     uint _pad0;
+    uint _pad1;
 };
 
 [[vk::push_constant]] ConstantBuffer<HiZPush> pc;
@@ -28,6 +28,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (xy.x >= dst_sz.x || xy.y >= dst_sz.y) return;
 
     float* hiz = (float*)pc.hiz_bda;
+    uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
     // In Reverse-Z (1.0 = near, 0.0 = infinity), the FURTHEST (most conservative occluder) depth is the MINIMUM!
     float farthest = 1.0;
 
@@ -37,7 +38,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         for (uint dx = 0u; dx < 2u; ++dx) {
             uint2 s = min(xy * 2u + uint2(dx, dy), src_sz - 1u);
             float d = (pc.mode == 0u)
-                ? gTextures[pc.depth_slot].Load(int3(int2(s), 0)).r
+                ? asfloat(uint(vis64[s.y * pc.src_width + s.x] >> 32ull))
                 : hiz[pc.src_offset + s.y * pc.src_width + s.x];
             farthest = min(farthest, d);
         }

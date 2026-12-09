@@ -273,10 +273,13 @@ fn run_benchmark(
     let mut sum_tri_cl_hiz = 0u64;
     let mut sum_tri_cl_rec = 0u64;
     let mut sum_voxel_bricks = 0u64;
+    let mut sum_soft_bricks = 0u64;
     let mut sum_eff_tris_main = 0u64;
     let mut sum_eff_tris_shadow = 0u64;
     let mut sum_sh_near_cl = 0u64;
     let mut sum_sh_far_cl = 0u64;
+    let mut sum_sh_far_bricks = 0u64;
+    let mut sum_mat_tiles = 0u64;
     let mut last_stream = engine_render_core::GpuStreamStats::default();
     let mut last_skel_foliage = 0u32;
     let mut last_voxel_foliage = 0u32;
@@ -312,10 +315,13 @@ fn run_benchmark(
         sum_tri_cl_hiz += gs.tri_clusters_hiz_culled as u64;
         sum_tri_cl_rec += gs.tri_clusters_recovered as u64;
         sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
+        sum_soft_bricks += gs.soft_bricks_rendered as u64;
         sum_eff_tris_main += gs.effective_cluster_tris_main as u64;
         sum_eff_tris_shadow += gs.effective_cluster_tris_shadow as u64;
         sum_sh_near_cl += gs.shadow_near_clusters as u64;
         sum_sh_far_cl += gs.shadow_far_clusters as u64;
+        sum_sh_far_bricks += gs.shadow_far_bricks as u64;
+        sum_mat_tiles += gs.material_tiles_classified as u64;
         last_stream = gs;
         last_skel_foliage = out.metrics.skeletal_foliage_entities;
         last_voxel_foliage = out.metrics.voxel_foliage_entities;
@@ -372,19 +378,27 @@ fn run_benchmark(
         sum_dag_groups as f64 / n,
     );
     println!(
-        "Meshlet+Bricks  : TriMeshlets {:.0}/f (Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | 4x4x4 Voxel Bricks {:.0}/f",
+        "Meshlet+Bricks  : TriMeshlets {:.0}/f (Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | 4x4x4 Bricks HW {:.0} + SW {:.0}/f",
         (sum_tri_cl_p1 + sum_tri_cl_rec) as f64 / n,
         sum_tri_cl_hiz as f64 / n,
         sum_tri_cl_rec as f64 / n,
         cl_hiz_pct,
         sum_voxel_bricks as f64 / n,
+        sum_soft_bricks as f64 / n,
     );
     println!(
-        "DAG Tris Drawn  : Main {:.2}M tris/f | Shadow {:.2}M tris/f (Near {:.0} + Far {:.0} coarse meshlets/f)",
+        "DAG Tris Drawn  : Main {:.2}M tris/f | Shadow {:.2}M tris/f (Near {:.0} + Far {:.0} meshlets + {:.0} Far Voxel Bricks/f)",
         (sum_eff_tris_main as f64 / n) / 1e6,
         (sum_eff_tris_shadow as f64 / n) / 1e6,
         sum_sh_near_cl as f64 / n,
         sum_sh_far_cl as f64 / n,
+        sum_sh_far_bricks as f64 / n,
+    );
+    println!(
+        "Vis64+Mat+VT    : VisBuffer64 Deferred Material={} | Classified 8x8 Bin Tiles {:.0}/f | Virtual Textures {}",
+        if last_stream.vis64_deferred_material_active { "ACTIVE" } else { "OFF" },
+        sum_mat_tiles as f64 / n,
+        last_stream.virtual_textures_registered,
     );
     println!(
         "VSM Clipmaps    : Req {:.1}/f | Cache Hit {:.1}% | Dirty Updates {:.1}/f | Physical Pool {}/256",

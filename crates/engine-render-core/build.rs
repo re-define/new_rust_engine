@@ -1,40 +1,184 @@
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+
+/// Inject `OpCapability MeshShadingEXT`, `OpExtension "SPV_EXT_mesh_shader"`, and
+/// `OpDecorate %inVar PerPrimitiveEXT` on fragment shader input variables whose `Location`
+/// matches `locations` (required when pairing Slang fragment shaders with `out primitives` mesh shaders).
+fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Result<Vec<u8>, String> {
+    if locations.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+        return Err("invalid SPIR-V byte length".into());
+    }
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return Err("invalid SPIR-V magic".into());
+    }
+    const OP_CAPABILITY: u16 = 17;
+    const OP_EXTENSION: u16 = 10;
+    const OP_EXT_INST_IMPORT: u16 = 11;
+    const OP_MEMORY_MODEL: u16 = 14;
+    const OP_DECORATE: u16 = 71;
+    const OP_VARIABLE: u16 = 59;
+    const CAP_MESH_SHADING_EXT: u32 = 5283;
+    const DEC_LOCATION: u32 = 30;
+    const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
+    const STORAGE_INPUT: u32 = 1;
+
+    let mut has_cap = false;
+    let mut has_ext = false;
+    let mut input_vars = HashSet::new();
+    let mut var_location = HashMap::<u32, u32>::new();
+    let mut already_per_prim = HashSet::new();
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            return Err("corrupt SPIR-V stream".into());
+        }
+        let args = &words[i + 1..i + wc];
+        match op {
+            OP_CAPABILITY if args.first() == Some(&CAP_MESH_SHADING_EXT) => has_cap = true,
+            OP_EXTENSION => {
+                let mut raw = Vec::new();
+                'ext: for &w in args {
+                    for b in w.to_le_bytes() {
+                        if b == 0 {
+                            break 'ext;
+                        }
+                        raw.push(b);
+                    }
+                }
+                if raw == b"SPV_EXT_mesh_shader" {
+                    has_ext = true;
+                }
+            }
+            OP_VARIABLE if args.len() >= 3 && args[2] == STORAGE_INPUT => {
+                input_vars.insert(args[1]);
+            }
+            OP_DECORATE if args.len() >= 3 && args[1] == DEC_LOCATION => {
+                var_location.insert(args[0], args[2]);
+            }
+            OP_DECORATE if args.len() >= 2 && args[1] == DEC_PER_PRIMITIVE_EXT => {
+                already_per_prim.insert(args[0]);
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    let mut targets: Vec<u32> = input_vars
+        .into_iter()
+        .filter(|id| {
+            var_location
+                .get(id)
+                .is_some_and(|loc| locations.contains(loc))
+                && !already_per_prim.contains(id)
+        })
+        .collect();
+    targets.sort_unstable();
+    if targets.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(words.len() + 16 + targets.len() * 3);
+    out.extend_from_slice(&words[..5]);
+    let mut cap_emitted = has_cap;
+    let mut ext_emitted = has_ext;
+    let mut dec_emitted = false;
+    let emit_ext = |dst: &mut Vec<u32>| {
+        let name = b"SPV_EXT_mesh_shader\0";
+        let word_len = name.len().div_ceil(4);
+        dst.push((((1 + word_len) as u32) << 16) | u32::from(OP_EXTENSION));
+        for chunk in name.chunks(4) {
+            let mut buf = [0u8; 4];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            dst.push(u32::from_le_bytes(buf));
+        }
+    };
+
+    i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if !cap_emitted && op != OP_CAPABILITY {
+            out.push((2u32 << 16) | u32::from(OP_CAPABILITY));
+            out.push(CAP_MESH_SHADING_EXT);
+            cap_emitted = true;
+        }
+        if !ext_emitted && matches!(op, OP_EXT_INST_IMPORT | OP_MEMORY_MODEL) {
+            emit_ext(&mut out);
+            ext_emitted = true;
+        }
+        if !dec_emitted && op == OP_DECORATE {
+            for &id in &targets {
+                out.push((3u32 << 16) | u32::from(OP_DECORATE));
+                out.push(id);
+                out.push(DEC_PER_PRIMITIVE_EXT);
+            }
+            dec_emitted = true;
+        }
+        out.extend_from_slice(&words[i..i + wc]);
+        i += wc;
+    }
+    if !dec_emitted {
+        return Err("SPIR-V missing OpDecorate section for PerPrimitiveEXT".into());
+    }
+    let mut patched = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        patched.extend_from_slice(&w.to_le_bytes());
+    }
+    Ok(patched)
+}
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest_dir.join("../../shaders");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed={}", shader_dir.display());
+    println!("cargo:rerun-if-changed=build.rs");
 
     let compiler = env::var_os("SLANGC").unwrap_or_else(|| "slangc".into());
-    let targets = [
-        ("GEOMETRY_VIS_VERT", "geometry_vis.slang", "vs_main", "vertex", "geometry_vis.vert.spv"),
-        ("GEOMETRY_VIS_FRAG", "geometry_vis.slang", "fs_main", "fragment", "geometry_vis.frag.spv"),
-        ("CLUSTER_INSTANCES_COMP", "cluster_instances.slang", "cs_main", "compute", "cluster_instances.comp.spv"),
-        ("CLUSTER_BVH_COMP", "cluster_bvh.slang", "cs_main", "compute", "cluster_bvh.comp.spv"),
-        ("CLUSTER_OCCLUSION_COMP", "cluster_occlusion.slang", "cs_main", "compute", "cluster_occlusion.comp.spv"),
-        ("CLUSTER_MESH_MESH", "cluster_mesh.slang", "ms_main", "mesh", "cluster_mesh.mesh.spv"),
-        ("BRICK_MESH_MESH", "brick_mesh.slang", "ms_main", "mesh", "brick_mesh.mesh.spv"),
-        ("BRICK_FRAG_FRAG", "brick_frag.slang", "fs_main", "fragment", "brick_frag.frag.spv"),
-        ("CLUSTER_SHADOW_MESH", "cluster_shadow_mesh.slang", "ms_main", "mesh", "cluster_shadow.mesh.spv"),
-        ("CULL_FRUSTUM_COMP", "cull_frustum.slang", "cs_main", "compute", "cull_frustum.comp.spv"),
-        ("HIZ_BUILD_COMP", "hiz_build.slang", "cs_main", "compute", "hiz_build.comp.spv"),
-        ("VSM_MARK_COMP", "vsm_mark.slang", "cs_main", "compute", "vsm_mark.comp.spv"),
-        ("VSM_ALLOCATE_COMP", "vsm_allocate.slang", "cs_main", "compute", "vsm_allocate.comp.spv"),
-        ("VSM_POPULATE_COMP", "vsm_populate.slang", "cs_main", "compute", "vsm_populate.comp.spv"),
-        ("SHADOW_DEPTH_VERT", "shadow_depth.slang", "vs_main", "vertex", "shadow_depth.vert.spv"),
-        ("SHADOW_MASK_COMP", "shadow_mask.slang", "cs_main", "compute", "shadow_mask.comp.spv"),
-        ("LIGHTING_DIRECT_COMP", "lighting_direct.slang", "cs_main", "compute", "lighting_direct.comp.spv"),
-        ("DENOISE_ATROUS_COMP", "denoise_atrous.slang", "cs_main", "compute", "denoise_atrous.comp.spv"),
-        ("SKY_EFFECTS_COMP", "sky_effects.slang", "cs_main", "compute", "sky_effects.comp.spv"),
-        ("POST_TAA_ACES_COMP", "post_taa_aces.slang", "cs_main", "compute", "post_taa_aces.comp.spv"),
+    let targets: &[(&str, &str, &str, &str, &str, &[u32])] = &[
+        ("GEOMETRY_VIS_VERT", "geometry_vis.slang", "vs_main", "vertex", "geometry_vis.vert.spv", &[]),
+        ("GEOMETRY_VIS_FRAG", "geometry_vis.slang", "fs_main", "fragment", "geometry_vis.frag.spv", &[]),
+        ("CLUSTER_INSTANCES_COMP", "cluster_instances.slang", "cs_main", "compute", "cluster_instances.comp.spv", &[]),
+        ("CLUSTER_BVH_COMP", "cluster_bvh.slang", "cs_main", "compute", "cluster_bvh.comp.spv", &[]),
+        ("CLUSTER_OCCLUSION_COMP", "cluster_occlusion.slang", "cs_main", "compute", "cluster_occlusion.comp.spv", &[]),
+        ("CLUSTER_MESH_MESH", "cluster_mesh.slang", "ms_main", "mesh", "cluster_mesh.mesh.spv", &[]),
+        ("VIS_TRI_FRAG", "vis_tri_frag.slang", "fs_main", "fragment", "vis_tri.frag.spv", &[2]),
+        ("BRICK_MESH_MESH", "brick_mesh.slang", "ms_main", "mesh", "brick_mesh.mesh.spv", &[]),
+        ("BRICK_FRAG_FRAG", "brick_frag.slang", "fs_main", "fragment", "brick_frag.frag.spv", &[0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        ("BRICK_SOFT_RAST_COMP", "brick_soft_rast.slang", "cs_main", "compute", "brick_soft_rast.comp.spv", &[]),
+        ("CLUSTER_SHADOW_MESH", "cluster_shadow_mesh.slang", "ms_main", "mesh", "cluster_shadow.mesh.spv", &[]),
+        ("BRICK_SHADOW_MESH", "brick_shadow_mesh.slang", "ms_main", "mesh", "brick_shadow.mesh.spv", &[]),
+        ("BRICK_SHADOW_FRAG", "brick_shadow_frag.slang", "fs_main", "fragment", "brick_shadow.frag.spv", &[0, 1, 2, 3, 4, 5]),
+        ("MATERIAL_CLASSIFY_COMP", "material_classify.slang", "cs_main", "compute", "material_classify.comp.spv", &[]),
+        ("MATERIAL_RESOLVE_COMP", "material_resolve.slang", "cs_main", "compute", "material_resolve.comp.spv", &[]),
+        ("CULL_FRUSTUM_COMP", "cull_frustum.slang", "cs_main", "compute", "cull_frustum.comp.spv", &[]),
+        ("HIZ_BUILD_COMP", "hiz_build.slang", "cs_main", "compute", "hiz_build.comp.spv", &[]),
+        ("VSM_MARK_COMP", "vsm_mark.slang", "cs_main", "compute", "vsm_mark.comp.spv", &[]),
+        ("VSM_ALLOCATE_COMP", "vsm_allocate.slang", "cs_main", "compute", "vsm_allocate.comp.spv", &[]),
+        ("VSM_POPULATE_COMP", "vsm_populate.slang", "cs_main", "compute", "vsm_populate.comp.spv", &[]),
+        ("SHADOW_DEPTH_VERT", "shadow_depth.slang", "vs_main", "vertex", "shadow_depth.vert.spv", &[]),
+        ("SHADOW_MASK_COMP", "shadow_mask.slang", "cs_main", "compute", "shadow_mask.comp.spv", &[]),
+        ("LIGHTING_DIRECT_COMP", "lighting_direct.slang", "cs_main", "compute", "lighting_direct.comp.spv", &[]),
+        ("DENOISE_ATROUS_COMP", "denoise_atrous.slang", "cs_main", "compute", "denoise_atrous.comp.spv", &[]),
+        ("SKY_EFFECTS_COMP", "sky_effects.slang", "cs_main", "compute", "sky_effects.comp.spv", &[]),
+        ("POST_TAA_ACES_COMP", "post_taa_aces.slang", "cs_main", "compute", "post_taa_aces.comp.spv", &[]),
     ];
 
     let mut code = String::new();
-    for (const_name, file, entry, stage, out_name) in targets {
+    for &(const_name, file, entry, stage, out_name, per_prim_locs) in targets {
         let src = shader_dir.join(file);
         println!("cargo:rerun-if-changed={}", src.display());
         let dst = out_dir.join(out_name);
@@ -57,6 +201,12 @@ fn main() {
             .status()
             .expect("invoke slangc");
         assert!(status.success(), "slangc failed on {file}:{entry}");
+        if !per_prim_locs.is_empty() {
+            let raw = fs::read(&dst).expect("read compiled SPIR-V");
+            let patched = inject_per_primitive_ext(&raw, per_prim_locs)
+                .unwrap_or_else(|e| panic!("PerPrimitiveEXT patch failed for {file}: {e}"));
+            fs::write(&dst, patched).expect("write patched SPIR-V");
+        }
         let escaped = dst.display().to_string().replace('\\', "\\\\");
         code.push_str(&format!(
             "pub const {const_name}: &[u8] = include_bytes!(\"{escaped}\");\n"
