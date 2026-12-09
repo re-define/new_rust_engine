@@ -1,7 +1,7 @@
 use crate::render_thread::{RenderThread, RenderThreadMetrics};
 use crate::telemetry::{EngineBridgeEnd, TelemetrySnapshot, UiCommand};
 use anyhow::Result;
-use engine_assets::{AssetRegistry, SkeletonAsset};
+use engine_assets::{AssetRegistry, SkeletonAsset, evaluate_foliage_wind_palettes};
 use engine_core::{AssetHandle, EntityId, EntityTags};
 use engine_jobs::WorkerPool;
 use engine_mover::{MoverComponent, MoverInputCmd, TrajectoryPrediction};
@@ -39,7 +39,7 @@ impl Default for EngineConfig {
             worker_threads: std::thread::available_parallelism()
                 .map(|n| n.get().clamp(2, 8))
                 .unwrap_or(4),
-            world_arena_mib: 64,
+            world_arena_mib: 128,
             streaming: StreamingConfig::default(),
         }
     }
@@ -746,6 +746,12 @@ impl EngineRuntime {
         } else {
             self.prev_view_proj
         };
+        // Append 32 hierarchical 4-bone Skeletal Foliage wind palettes (128 Mat4s = 8 KiB)
+        // so all wind-animated trees & voxel canopies deform via GPU bones instead of vertex WPO!
+        let foliage_skin_base = Some(skin_matrices.len() as u32);
+        let foliage_mats = evaluate_foliage_wind_palettes(self.elapsed_s, camera.wind_strength, 9.0);
+        skin_matrices.extend(foliage_mats);
+
         let snapshot = extract_snapshot(
             self.frame_index,
             &self.world,
@@ -754,6 +760,7 @@ impl EngineRuntime {
             prev_vp,
             &mut self.prev_world_models,
             &entity_skin_slices,
+            foliage_skin_base,
             skin_matrices,
             self.selected_entity,
         );

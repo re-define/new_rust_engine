@@ -18,17 +18,19 @@ cargo build --release --locked -p citadel-studio
 ### 常用启动模式
 
 ```powershell
-# 交互式 gpui Studio 窗口（默认 Skybridge Grand Concourse，支持自由飞行视角）
+# 交互式 gpui Studio 窗口（默认 3.2 km Kovir 高山峡湾场景，支持自由飞行视角）
 .\target\release\citadel-studio.exe
 
-# 切换到经典 Citadel 场景
+# 切换到 Skybridge 或 Citadel 场景
+.\target\release\citadel-studio.exe --scene skybridge
 .\target\release\citadel-studio.exe --scene citadel
 
 # 1080p 无读回实时吞吐基准测试
-.\target\release\citadel-studio.exe --scene skybridge --width 1920 --height 1080 --benchmark 240
+.\target\release\citadel-studio.exe --scene kovir --width 1920 --height 1080 --benchmark 240
+.\target\release\citadel-studio.exe --scene skybridge --width 1920 --height 1080 --benchmark 120
 
 # 录制 1080p30 巡游视频并导出关键帧截图
-.\target\release\citadel-studio.exe --scene skybridge --record-video captures/skybridge_tour.mp4 --keyframes-dir captures/skybridge_keyframes --width 1920 --height 1080 --fps 30 --seconds 30
+.\target\release\citadel-studio.exe --scene kovir --record-video captures/kovir_tour.mp4 --keyframes-dir captures/kovir_keyframes --width 1920 --height 1080 --fps 30 --seconds 18
 ```
 
 ### 交互控制
@@ -41,18 +43,21 @@ cargo build --release --locked -p citadel-studio
 
 | 场景 / 模块 | 说明 | 入口 |
 | --- | --- | --- |
+| Kovir Alpine Fjord & Valdrest Port | 3.2 km × 3.2 km（`25×25 = 625` 块 128m 分块）高山峡湾与中世纪海港流式大世界：14 套 Poly Haven CC0 摄影测量 glTF + 7 套 1K PBR（Diffuse/NormalGL/ARM）贴图、三平面红铁矿/玄武岩/积雪地形、75,000+ 骨骼风动云杉与远景 3D 微体素森林、峡湾云雾光线步进、100 名 UAF 角色与 Rapier3D 港口物理 | [kovir.rs](apps/citadel-studio/src/kovir.rs) · [kovir_assets.rs](apps/citadel-studio/src/kovir_assets.rs) |
 | Skybridge Grand Concourse | 1.4 km 浮空群岛流式大世界（128m 分块、320m 物理/动画活跃区、520m 高模保持、1800m 代理地平线、180 名多动作 UAF NPC、Rapier3D 动态碰撞与弹簧弹射） | [skybridge.rs](apps/citadel-studio/src/skybridge.rs) |
 | Astral Botanical Citadel | 植物园与圣殿基准场景、24 小时昼夜天体周期、7 类光源实体、多角色巡逻与物理转盘 | [citadel.rs](apps/citadel-studio/src/citadel.rs) |
+| 骨骼植被与远景 3D 微体素 | 彻底移除顶点 WPO，全部近景树木采用 4 骨骼层级蒙皮风动（32 组相移骨骼调色板），远景代理自动烘焙 6 邻域剔除 + 26 邻域体积 AO + 顶面积雪的 3D 微体素树簇 | [foliage.rs](crates/engine-assets/src/foliage.rs) |
+| GPU 驱动视锥与阴影级联剔除 | 单次 Compute Dispatch（`cull_frustum.slang`）并行完成主相机 5 平面 Reverse-Z 视锥 + 阴影近/远双级联剔除，原子压缩实例索引并驱动 `vkCmdDrawIndexedIndirect` | [cull_frustum.slang](shaders/cull_frustum.slang) · [render-geometry](crates/render-geometry/src/lib.rs) |
 | 空间流式与 64 KiB Arena | 预分配 64 KiB SoA 内存块、O(1) 实体跨区迁移与零碎片卸载、四态流式驻留 | [engine-world](crates/engine-world/src/world.rs) |
 | UAF 动画 + Mover 2.0 | 24D→6D PCA KD-Tree Motion Matching、弹簧阻尼 Inertialization、SkewWarp Motion Warping、并行蒙皮烘焙 | [engine-uaf](crates/engine-uaf/src/traits.rs) · [engine-mover](crates/engine-mover/src/mover.rs) |
-| 模块化渲染管线与 RDG | 独立 `render-geometry`、`render-shadow`（双级联 CSM）、`render-material`、`render-lighting`、`render-denoise`、`render-effects`、`render-post`（TAA + ACES + CAS） | [engine-render-core](crates/engine-render-core/src/rdg.rs) · [render_thread.rs](crates/engine-runtime/src/render_thread.rs) |
+| 模块化渲染管线与 RDG | 独立 `render-geometry`、`render-shadow`（双级联 CSM）、`render-material`、`render-lighting`、`render-denoise`、`render-effects`（峡湾高度雾 + 悬崖云雾）、`render-post`（TAA + ACES + CAS） | [engine-render-core](crates/engine-render-core/src/rdg.rs) · [render_thread.rs](crates/engine-runtime/src/render_thread.rs) |
 | Vulkan 1.3 RHI 与 Bindless | 独立 RHI 线程、Worker 并行 Secondary Command Buffer、专用 Transfer 队列 64 KiB 虚拟页流式上传、非阻塞 Swapchain 缩放 | [engine-rhi-vulkan](crates/engine-rhi-vulkan/src/rhi_thread.rs) |
 | `gpui` 编辑器界面 | 无锁三缓冲遥测桥接、独立原生 Win32 Vulkan 视口、实时渲染开关与实体检查器 | [engine-ui](crates/engine-ui/src/studio.rs) |
 
 ## 实测参考（NVIDIA GeForce RTX 5070 · 1920×1080）
 
-- 场景：`Skybridge Grand Concourse`（180 名 UAF 蒙皮 NPC、2850 实体、110 个 128m 流式区块、`A:21 D:28 P:61 U:0`、主通道 22.36M 三角形 + 双级联 2048² 方向光阴影、150+ 物理光源）
-- 三阶段并行流水线（`GT(N+1) || Physics(N+1) || RT(N) || RHI(N) || GPU(N-1)`）无读回实时吞吐（240 帧均值）：**107.7 FPS（9.29 ms/frame）**（GT 2.35 ms · RT 0.37 ms · RHI submit 0.12 ms · 100% CPU/GPU 重叠）
+- **Kovir Alpine Fjord（3.2 km × 3.2 km · 625 分块）**：26,120–28,933 活跃实体（含 75,000+ 近景骨骼针叶树 + 远景 3D 微体素林簇、14 套摄影测量模型、100 名 UAF NPC、双级联 CSM 与悬崖云雾），`106` 次区块升级 / `198` 次区块降级，三阶段流水线 + GPU 视锥剔除实测：**76.7 FPS（13.04 ms/frame）**（GT 9.41 ms · RT 7.01 ms · RHI submit 0.29 ms）
+- **Skybridge Grand Concourse（1.4 km · 110 分块）**：180 名 UAF 蒙皮 NPC、2,628 实体、22.53M 主通道三角形 + 双级联 2048² 阴影，开启三阶段流水线 + GPU 计算视锥/阴影剔除后实测：**141.2 FPS（7.08 ms/frame）**（GT 2.97 ms · RT 0.41 ms · RHI submit 0.16 ms，相比剔除前 107.7 FPS 再提升 +31.1%）
 
 ## 目录结构
 

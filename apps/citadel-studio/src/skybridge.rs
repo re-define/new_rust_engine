@@ -17,14 +17,15 @@ use crate::citadel::CitadelLightRig;
 use crate::skybridge_assets::{
     MAT_BASALT, MAT_GOLD, MAT_JADE, MAT_MARBLE, MAT_SAPPHIRE, build_beveled_monolith,
     build_celestial_gyroscope_ring, build_clockwork_gear, build_floating_island,
-    build_kinetic_launch_ramp, build_proxy_floating_island, build_proxy_monument, build_proxy_tree,
+    build_kinetic_launch_ramp, build_proxy_floating_island, build_proxy_monument,
     build_skybridge_deck_segment, build_skybridge_pylon,
 };
 use anyhow::Result;
 use engine_assets::{
     ColliderShape, MaterialAsset, MeshAsset, OutlineMode, ShadingModel,
+    build_voxel_foliage_from_meshes,
     gltf_loader::{load_gltf_scene, load_image_texture},
-    load_clod_v2, primitives,
+    load_clod_v2, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_mover::MoverComponent;
@@ -330,7 +331,7 @@ pub fn build_skybridge_scene(
     );
 
     // 2. Load ALL 10 high-precision `.clod` v2 + `.pages` GPU-streamed assets + our 7 new sculpted Skybridge meshes!
-    let mut load_clod = |name: &str, file: &str, unit_id: u32| -> Result<AssetHandle<MeshAsset>> {
+    let mut load_clod_raw = |file: &str, unit_id: u32| -> Result<MeshAsset> {
         let path = assets_root.join("citadel").join(file);
         let arc = load_clod_v2(&path)?;
         if let Some(ref pages) = arc.mesh.pages_path {
@@ -339,7 +340,11 @@ pub fn build_skybridge_scene(
                 .register_virtual_package(unit_id, pages.clone());
             engine.registered_virtual_units.push(unit_id);
         }
-        Ok(reg.insert_named(name, arc.mesh))
+        Ok(arc.mesh)
+    };
+    let mut load_clod = |name: &str, file: &str, unit_id: u32| -> Result<AssetHandle<MeshAsset>> {
+        let mesh = load_clod_raw(file, unit_id)?;
+        Ok(reg.insert_named(name, mesh))
     };
 
     let m_spire = load_clod("sky::spire", "astral_spire.clod", 1)?;
@@ -347,11 +352,71 @@ pub fn build_skybridge_scene(
     let m_obelisk = load_clod("sky::obelisk", "runic_obelisk.clod", 3)?;
     let m_shrine = load_clod("sky::shrine", "sanctuary_shrine.clod", 4)?;
     let m_medallion = load_clod("sky::medallion", "relief_medallion.clod", 5)?;
-    let m_banyan_wood = load_clod("sky::banyan_wood", "sacred_banyan_wood.clod", 6)?;
-    let m_banyan_leaf = load_clod("sky::banyan_leaf", "sacred_banyan_canopy.clod", 7)?;
-    let m_pine_wood = load_clod("sky::pine_wood", "imperial_pine_wood.clod", 8)?;
-    let m_pine_leaf = load_clod("sky::pine_leaf", "imperial_pine_canopy.clod", 9)?;
-    let m_fern = load_clod("sky::fern", "blossom_fern.clod", 10)?;
+
+    // Rig foliage `.clod` trees with 4-bone hierarchical wind skeletons (zero WPO!) AND bake
+    // 3D Micro-Voxel distant proxy assemblies directly from the high-precision trunk + canopy meshes!
+    let mut banyan_wood_mesh = load_clod_raw("sacred_banyan_wood.clod", 6)?;
+    let mut banyan_leaf_mesh = load_clod_raw("sacred_banyan_canopy.clod", 7)?;
+    let (b_miny, b_maxy, b_maxr) = [&banyan_wood_mesh, &banyan_leaf_mesh]
+        .iter()
+        .flat_map(|m| m.positions.iter())
+        .fold((f32::INFINITY, f32::NEG_INFINITY, 0.05f32), |acc, p| {
+            (acc.0.min(p[1]), acc.1.max(p[1]), acc.2.max(p[0].hypot(p[2])))
+        });
+    skin_foliage_mesh_in_bounds(&mut banyan_wood_mesh, b_miny, b_maxy, b_maxr);
+    skin_foliage_mesh_in_bounds(&mut banyan_leaf_mesh, b_miny, b_maxy, b_maxr);
+    let m_voxel_banyan = reg.insert_named(
+        "sky::voxel_banyan",
+        build_voxel_foliage_from_meshes("sky_voxel_banyan", &[&banyan_wood_mesh], &[&banyan_leaf_mesh], 10, 12, 0.0),
+    );
+    let m_banyan_wood = reg.insert_named("sky::banyan_wood", banyan_wood_mesh);
+    let m_banyan_leaf = reg.insert_named("sky::banyan_leaf", banyan_leaf_mesh);
+
+    let mut pine_wood_mesh = load_clod_raw("imperial_pine_wood.clod", 8)?;
+    let mut pine_leaf_mesh = load_clod_raw("imperial_pine_canopy.clod", 9)?;
+    let (p_miny, p_maxy, p_maxr) = [&pine_wood_mesh, &pine_leaf_mesh]
+        .iter()
+        .flat_map(|m| m.positions.iter())
+        .fold((f32::INFINITY, f32::NEG_INFINITY, 0.05f32), |acc, p| {
+            (acc.0.min(p[1]), acc.1.max(p[1]), acc.2.max(p[0].hypot(p[2])))
+        });
+    skin_foliage_mesh_in_bounds(&mut pine_wood_mesh, p_miny, p_maxy, p_maxr);
+    skin_foliage_mesh_in_bounds(&mut pine_leaf_mesh, p_miny, p_maxy, p_maxr);
+    let m_voxel_pine = reg.insert_named(
+        "sky::voxel_pine",
+        build_voxel_foliage_from_meshes("sky_voxel_pine", &[&pine_wood_mesh], &[&pine_leaf_mesh], 10, 16, 0.0),
+    );
+    let m_pine_wood = reg.insert_named("sky::pine_wood", pine_wood_mesh);
+    let m_pine_leaf = reg.insert_named("sky::pine_leaf", pine_leaf_mesh);
+
+    let mut fern_mesh = load_clod_raw("blossom_fern.clod", 10)?;
+    skin_foliage_mesh(&mut fern_mesh);
+    let m_fern = reg.insert_named("sky::fern", fern_mesh);
+
+    let mat_voxel_banyan = reg.insert_named(
+        "sky::mat_voxel_banyan",
+        MaterialAsset {
+            name: "Skybridge Voxel Banyan".into(),
+            shading: ShadingModel::Foliage,
+            base_color: [0.18, 0.42, 0.13, 1.0],
+            roughness: 0.72,
+            double_sided: true,
+            alpine_biome: true,
+            ..Default::default()
+        },
+    );
+    let mat_voxel_pine = reg.insert_named(
+        "sky::mat_voxel_pine",
+        MaterialAsset {
+            name: "Skybridge Voxel Pine".into(),
+            shading: ShadingModel::Foliage,
+            base_color: [0.13, 0.32, 0.11, 1.0],
+            roughness: 0.74,
+            double_sided: true,
+            alpine_biome: true,
+            ..Default::default()
+        },
+    );
 
     // Brand-new high-precision procedural sculpted Skybridge assets
     let m_gear_lg = reg.insert_named("sky::gear_large", build_clockwork_gear(24, 12.6, 0.85));
@@ -368,12 +433,6 @@ pub fn build_skybridge_scene(
     let m_island_proxy = reg.insert_named("sky::island_proxy", build_proxy_floating_island(22.0, 28.0));
     let m_spire_proxy = reg.insert_named("sky::spire_proxy", build_proxy_monument(true));
     let m_obelisk_proxy = reg.insert_named("sky::obelisk_proxy", build_proxy_monument(false));
-    let (pt_b_trunk, pt_b_canopy) = build_proxy_tree(true);
-    let (pt_p_trunk, pt_p_canopy) = build_proxy_tree(false);
-    let m_proxy_banyan_wood = reg.insert_named("sky::proxy_banyan_wood", pt_b_trunk);
-    let m_proxy_banyan_leaf = reg.insert_named("sky::proxy_banyan_leaf", pt_b_canopy);
-    let m_proxy_pine_wood = reg.insert_named("sky::proxy_pine_wood", pt_p_trunk);
-    let m_proxy_pine_leaf = reg.insert_named("sky::proxy_pine_leaf", pt_p_canopy);
     let m_domino = reg.insert_named("sky::domino", build_beveled_monolith(MAT_MARBLE, MAT_GOLD));
     let m_hurdle = reg.insert_named("sky::hurdle", build_beveled_monolith(MAT_BASALT, MAT_GOLD));
     let m_jade_blk = reg.insert_named("sky::jade_blk", build_beveled_monolith(MAT_JADE, MAT_GOLD));
@@ -1324,14 +1383,14 @@ pub fn build_skybridge_scene(
                     let tr = 10.0 * isc;
                     let (tx, tz) = (ix + ta.cos() * tr, iz + ta.sin() * tr);
                     let is_b = t % 2 == 0;
-                    let (wm, bm, lm, fm, pwm, plm) = if is_b {
+                    let (wm, bm, lm, fm, vox_m, vox_mat) = if is_b {
                         (
                             m_banyan_wood,
                             mat_banyan_bark,
                             m_banyan_leaf,
                             mat_banyan_leaf,
-                            m_proxy_banyan_wood,
-                            m_proxy_banyan_leaf,
+                            m_voxel_banyan,
+                            mat_voxel_banyan,
                         )
                     } else {
                         (
@@ -1339,32 +1398,21 @@ pub fn build_skybridge_scene(
                             mat_pine_bark,
                             m_pine_leaf,
                             mat_pine_leaf,
-                            m_proxy_pine_wood,
-                            m_proxy_pine_leaf,
+                            m_voxel_pine,
+                            mat_voxel_pine,
                         )
                     };
                     let trot = Quat::from_rotation_y(ta);
-                    // Faceted low-poly proxy tree in `ProxyOnly` (participates in direct sun, far shadows, foliage back-scatter & beacon light!)
+                    // Distant 3D Micro-Voxel Tree in `ProxyOnly` (26-neighbor volumetric AO, skeletal wind bones, far shadows & beacon light!)
                     bp.proxy_entities.push(EntitySpawnDesc {
-                        name: format!("Proxy Island Wood ({gx},{gz})-{slot_idx}-{t}"),
-                        world_position: DVec3::new(tx as f64, (iy - 0.05) as f64, tz as f64),
-                        rotation: trot,
-                        scale: Vec3::splat(0.85 * isc),
-                        bounds_radius: 8.0 * isc,
-                        tags: static_clod,
-                        mesh: pwm.id,
-                        material: bm.id,
-                        ..Default::default()
-                    });
-                    bp.proxy_entities.push(EntitySpawnDesc {
-                        name: format!("Proxy Island Leaf ({gx},{gz})-{slot_idx}-{t}"),
+                        name: format!("Voxel Proxy Tree ({gx},{gz})-{slot_idx}-{t}"),
                         world_position: DVec3::new(tx as f64, (iy - 0.05) as f64, tz as f64),
                         rotation: trot,
                         scale: Vec3::splat(0.85 * isc),
                         bounds_radius: 9.0 * isc,
-                        tags: static_clod,
-                        mesh: plm.id,
-                        material: fm.id,
+                        tags: foliage_tags | EntityTags::HLOD_PROXY,
+                        mesh: vox_m.id,
+                        material: vox_mat.id,
                         ..Default::default()
                     });
                     // Full wind-animated `.clod` v2 detail tree in `LoadedDormant` / `ActiveSim`

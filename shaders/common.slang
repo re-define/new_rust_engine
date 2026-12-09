@@ -27,6 +27,7 @@ struct GpuCamera {
     float4x4 prev_view_proj;
     float4x4 shadow_view_proj;
     float4x4 shadow_view_proj_far;
+    float4 frustum_planes[6];  // 5 Reverse-Z main camera frustum planes (L,R,B,T,Near) + pad
     float4 camera_world_pos;   // xyz: world pos, w: time_s
     float4 sun_dir_and_hour;   // xyz: toward sky, w: hour (0..24)
     float4 moon_dir_and_wind;  // xyz: toward sky, w: wind_strength
@@ -46,13 +47,15 @@ struct GpuMaterial {
     float4 base_color;         // rgba
     float4 pbr_params;         // x: metallic, y: roughness, z: alpha_cutoff, w: shading_model
     float4 emissive_and_flags; // rgb: emissive, w: outline_mode
-    uint4 tex_slots;           // x: albedo_slot (0xFFFFFFFF=none), y: palette_slot, z: double_sided, w: pad
+    uint4 tex_slots;           // x: albedo, y: palette, z: normal_gl, w: orm (R=AO, G=Rough, B=Met)
+    uint4 extra_slots;         // x: detail_a (snow), y: detail_b (red cliff), z: detail_c (forest), w: flags (bit0: double_sided, bit1: alpine_biome)
 };
 
 struct GpuDrawInstance {
     float4x4 model;            // camera-relative
     float4x4 prev_model;       // previous frame camera-relative
     float4 tint;               // linear RGBA multiplier
+    float4 bounds_sphere;      // xyz: camera-relative world center, w: world bounding radius
     uint64_t vertex_bda;
     uint64_t index_bda;
     uint material_idx;
@@ -60,9 +63,9 @@ struct GpuDrawInstance {
     uint tags_lo;
     uint skin_offset;          // 0xFFFFFFFF = unskinned
     uint skin_count;
-    uint flags;                // bit0: wind, bit1: water, bit2: outline, bit3: proxy
-    uint _pad0;
-    uint _pad1;
+    uint flags;                // bit0: foliage, bit1: water, bit2: outline, bit3: proxy, bit4: cast_shadow, bit5: far_shadow
+    uint batch_idx;            // GPU indirect draw batch index
+    uint batch_base_instance;  // base slice into visible_indices[]
 };
 
 static const uint TAG_OUTLINE       = 1u << 26;

@@ -6,8 +6,8 @@
 
 use crate::blackboard::RenderImageResource;
 use engine_rhi_vulkan::{
-    BarrierPlan, CompiledPassSubmit, DynamicRenderingPassDesc, ImageBarrierDesc, RhiFramePacket,
-    StagingCopyCmd,
+    BarrierPlan, BufferBarrierDesc, CompiledPassSubmit, DynamicRenderingPassDesc, ImageBarrierDesc,
+    RhiFramePacket, StagingCopyCmd,
 };
 use ash::vk;
 use std::collections::{HashMap, HashSet};
@@ -106,6 +106,9 @@ pub enum RdgPassKind {
     CopyImageToBuffer {
         src_image: RdgImageId,
         dst_buffer: vk::Buffer,
+    },
+    BufferBarrier {
+        barriers: Vec<BufferBarrierDesc>,
     },
 }
 
@@ -291,6 +294,15 @@ impl RdgBuilder {
                         src_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         dst_buffer,
                         extent: info.extent,
+                    });
+                }
+                RdgPassKind::BufferBarrier {
+                    barriers: buf_barriers,
+                } => {
+                    barriers.buffer_barriers.extend(buf_barriers);
+                    compiled.push(CompiledPassSubmit::BarrierOnly {
+                        name: pass.name,
+                        barriers,
                     });
                 }
             }

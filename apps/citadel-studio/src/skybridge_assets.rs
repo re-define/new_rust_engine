@@ -84,47 +84,6 @@ impl Sculptor {
         }
     }
 
-    /// Add a faceted low-poly bipyramid / ellipsoid rock or foliage crown with true per-face outward normals
-    /// so every facet responds distinctly to direct sunlight, shadows, sky IBL, and local point lights.
-    fn add_faceted_crown(
-        &mut self,
-        center: Vec3,
-        rx: f32,
-        ry: f32,
-        rz: f32,
-        segs: u32,
-        mat: f32,
-        phase: f32,
-    ) {
-        let top = center + Vec3::new(0.0, ry, 0.0);
-        let bot = center - Vec3::new(0.0, ry * 0.72, 0.0);
-        let mut upper = Vec::with_capacity(segs as usize);
-        let mut lower = Vec::with_capacity(segs as usize);
-        for i in 0..segs {
-            let a0 = (i as f32 / segs as f32) * TAU + phase;
-            let a1 = ((i as f32 + 0.5) / segs as f32) * TAU + phase;
-            let j0 = 1.0 + 0.12 * (a0 * 3.0 + phase).sin();
-            let j1 = 1.0 + 0.12 * (a1 * 3.0 - phase).cos();
-            upper.push(center + Vec3::new(a0.cos() * rx * 0.78 * j0, ry * 0.42, a0.sin() * rz * 0.78 * j0));
-            lower.push(center + Vec3::new(a1.cos() * rx * j1, -ry * 0.16, a1.sin() * rz * j1));
-        }
-        for i in 0..segs as usize {
-            let ni = (i + 1) % segs as usize;
-            let pi = (i + segs as usize - 1) % segs as usize;
-            // Top cap facets
-            let mid_t = (top + upper[i] + upper[ni]) / 3.0 - center;
-            self.push_faceted_tri(top, upper[ni], upper[i], mid_t, mat);
-            // Equatorial diamond facets (catch strong side sunlight & local lights!)
-            let mid_m1 = (upper[i] + upper[ni] + lower[i]) / 3.0 - center;
-            self.push_faceted_tri(upper[i], upper[ni], lower[i], mid_m1, mat);
-            let mid_m2 = (upper[i] + lower[i] + lower[pi]) / 3.0 - center;
-            self.push_faceted_tri(upper[i], lower[i], lower[pi], mid_m2, mat);
-            // Underside facets (catch upward beacon bounce & foliage translucency)
-            let mid_b = (bot + lower[i] + lower[ni]) / 3.0 - center;
-            self.push_faceted_tri(bot, lower[i], lower[ni], mid_b, mat);
-        }
-    }
-
     /// Add an oriented beveled box with crisp flat face normals.
     fn add_box(&mut self, xf: Mat4, half: Vec3, mat: f32) {
         let nmat = Mat3::from_mat4(xf).inverse().transpose();
@@ -951,65 +910,7 @@ pub fn build_proxy_floating_island(radius: f32, depth: f32) -> MeshAsset {
     s.finish("proxy_floating_island")
 }
 
-/// 9. Lightweight HLOD Proxy Tree Canopy & Trunk (multi-cluster faceted polyhedral foliage matching
-///    Banyan / Pine `.clod` silhouettes with outward face normals so sunlight, shadows & beacon lights
-///    illuminate every low-poly canopy cleanly!).
-pub fn build_proxy_tree(is_banyan: bool) -> (MeshAsset, MeshAsset) {
-    let mut trunk = Sculptor::new(96);
-    let mut canopy = Sculptor::new(220);
-    if is_banyan {
-        // Faceted 6-sided banyan trunk
-        let segs = 6usize;
-        let mut r_bot = Vec::with_capacity(segs);
-        let mut r_top = Vec::with_capacity(segs);
-        for i in 0..segs {
-            let a = (i as f32 / segs as f32) * TAU;
-            r_bot.push(Vec3::new(a.cos() * 0.95, 0.0, a.sin() * 0.95));
-            r_top.push(Vec3::new(a.cos() * 0.42, 4.9, a.sin() * 0.42));
-        }
-        for i in 0..segs {
-            let ni = (i + 1) % segs;
-            let rad = (r_bot[i] + r_bot[ni]).normalize_or_zero();
-            trunk.push_faceted_quad(r_bot[i], r_bot[ni], r_top[ni], r_top[i], rad, MAT_BRONZE);
-        }
-        // Broad layered faceted umbrella crown (central dome + 3 flanking bough lobes!)
-        canopy.add_faceted_crown(Vec3::new(0.0, 6.0, 0.0), 4.6, 2.2, 4.6, 7, MAT_JADE, 0.0);
-        for k in 0..3 {
-            let a = (k as f32 / 3.0) * TAU + 0.4;
-            canopy.add_faceted_crown(
-                Vec3::new(a.cos() * 2.4, 5.1, a.sin() * 2.4),
-                2.9,
-                1.6,
-                2.9,
-                6,
-                MAT_JADE,
-                a,
-            );
-        }
-    } else {
-        // Faceted 6-sided imperial pine trunk
-        let segs = 6usize;
-        let mut r_bot = Vec::with_capacity(segs);
-        let mut r_top = Vec::with_capacity(segs);
-        for i in 0..segs {
-            let a = (i as f32 / segs as f32) * TAU;
-            r_bot.push(Vec3::new(a.cos() * 0.48, 0.0, a.sin() * 0.48));
-            r_top.push(Vec3::new(a.cos() * 0.18, 6.4, a.sin() * 0.18));
-        }
-        for i in 0..segs {
-            let ni = (i + 1) % segs;
-            let rad = (r_bot[i] + r_bot[ni]).normalize_or_zero();
-            trunk.push_faceted_quad(r_bot[i], r_bot[ni], r_top[ni], r_top[i], rad, MAT_BRONZE);
-        }
-        // 3 stacked faceted coniferous tiers catching sun & sky IBL across every stepped tier!
-        canopy.add_faceted_crown(Vec3::new(0.0, 4.1, 0.0), 3.3, 1.5, 3.3, 7, MAT_JADE, 0.0);
-        canopy.add_faceted_crown(Vec3::new(0.0, 6.0, 0.0), 2.5, 1.5, 2.5, 7, MAT_JADE, 0.45);
-        canopy.add_faceted_crown(Vec3::new(0.0, 7.8, 0.0), 1.6, 1.4, 1.6, 6, MAT_JADE, 0.9);
-    }
-    (trunk.finish("proxy_tree_trunk"), canopy.finish("proxy_tree_canopy"))
-}
-
-/// 10. Lightweight HLOD Proxy Monument Silhouette (faceted octagonal Spire / beveled Obelisk with
+/// 9. Lightweight HLOD Proxy Monument Silhouette (faceted octagonal Spire / beveled Obelisk with
 ///     crisp outward normals so distant monuments gleam in sunlight, cast far shadows & catch beacon light!).
 pub fn build_proxy_monument(is_spire: bool) -> MeshAsset {
     let mut s = Sculptor::new(200);

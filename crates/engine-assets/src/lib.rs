@@ -3,6 +3,7 @@
 //! glTF 2.0 rigged characters/scenes, HDR/LDR textures, and procedural primitives.
 
 pub mod clod;
+pub mod foliage;
 pub mod gltf_loader;
 pub mod io_service;
 pub mod primitives;
@@ -10,7 +11,12 @@ pub mod registry;
 pub mod types;
 
 pub use clod::{ClodArchive, ClodPagingMeta, ClodPlantBone, ClodPlantData, ClodStreams, load_clod_v2};
-pub use gltf_loader::{GltfSceneData, load_gltf_scene};
+pub use foliage::{
+    FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, build_voxel_foliage_from_meshes,
+    create_foliage_skeleton, evaluate_foliage_wind_palettes, skin_foliage_mesh,
+    skin_foliage_mesh_in_bounds,
+};
+pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};
 pub use io_service::{DiskIoService, PageReadCompleted, PageReadRequest, PageTarget, PAGE_BYTES, crc32};
 pub use registry::{Asset, AssetRegistry, AssetState};
 pub use types::{

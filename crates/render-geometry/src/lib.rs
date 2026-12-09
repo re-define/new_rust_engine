@@ -1,19 +1,36 @@
 //! Modular Geometry & Visibility Buffer Pass (`RenderModule`).
-//! Splits all scene draw batches across `WorkerPool` threads and records Vulkan 1.3
-//! Secondary Command Buffers directly in parallel via `SecondaryRecorder`, then submits
-//! them into RDG for RHI Thread `vkCmdExecuteCommands` stitching.
+//! 1. Dispatches GPU-Driven Compute Frustum & Dual-Cascade Shadow Culling (`cull_frustum.slang`),
+//!    atomically compacting visible instances into BDA buffers and `VkDrawIndexedIndirectCommand`s.
+//! 2. Splits all scene draw batches across `WorkerPool` threads and records Vulkan 1.3
+//!    Secondary Command Buffers via `vkCmdDrawIndexedIndirect` for RHI Thread execution.
 
 use anyhow::Result;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     RdgBuilder, RdgPassKind, RdgUsage, RenderBlackboard, RenderModule, RenderStage,
-    modules::ModuleBuildEnv,
+    gpu_scene::DrawIndexedIndirectCmd, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{
-    DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT, SecondaryRecorder,
+    BufferBarrierDesc, DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT,
+    SecondaryRecorder,
 };
 use std::sync::Mutex;
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct CullPush {
+    camera_bda: u64,
+    instances_bda: u64,
+    indirect_main_bda: u64,
+    indirect_near_bda: u64,
+    indirect_far_bda: u64,
+    visible_main_bda: u64,
+    visible_near_bda: u64,
+    visible_far_bda: u64,
+    instance_count: u32,
+    _pad0: u32,
+}
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -22,6 +39,7 @@ struct GeometryPush {
     instances_bda: u64,
     materials_bda: u64,
     skin_mats_bda: u64,
+    visible_indices_bda: u64,
     base_instance: u32,
     outline_pass: u32,
     _p0: u32,
@@ -58,6 +76,68 @@ impl RenderModule for VisibilityGeometryModule {
         let inst_bda = fb.instances_buf.device_address;
         let mat_bda = fb.materials_buf.device_address;
         let skin_bda = fb.skins_buf.device_address;
+        let vis_main_bda = fb.visible_main_buf.device_address;
+        let indirect_main_buf = fb.indirect_main_buf.handle;
+        let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
+
+        // 0. GPU-Driven Compute Frustum & Dual-Cascade Shadow Culling Pass!
+        let inst_count = env.gpu_scene.active_instance_count;
+        if inst_count > 0 {
+            let cull_pc = CullPush {
+                camera_bda: cam_bda,
+                instances_bda: inst_bda,
+                indirect_main_bda: fb.indirect_main_buf.device_address,
+                indirect_near_bda: fb.indirect_near_buf.device_address,
+                indirect_far_bda: fb.indirect_far_buf.device_address,
+                visible_main_bda: fb.visible_main_buf.device_address,
+                visible_near_bda: fb.visible_near_buf.device_address,
+                visible_far_bda: fb.visible_far_buf.device_address,
+                instance_count: inst_count,
+                _pad0: 0,
+            };
+            rdg.add_pass(
+                "GpuFrustumAndShadowCullPass",
+                vec![],
+                RdgPassKind::Compute {
+                    pipeline: env.gpu_scene.pipelines.cull_frustum,
+                    push_constants: bytemuck::bytes_of(&cull_pc).to_vec(),
+                    groups: [inst_count.div_ceil(64), 1, 1],
+                },
+                true,
+            );
+            let make_bar = |buf: vk::Buffer, is_indirect: bool| BufferBarrierDesc {
+                buffer: buf,
+                offset: 0,
+                size: vk::WHOLE_SIZE,
+                src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                dst_stage: if is_indirect {
+                    vk::PipelineStageFlags2::DRAW_INDIRECT
+                } else {
+                    vk::PipelineStageFlags2::VERTEX_SHADER
+                },
+                dst_access: if is_indirect {
+                    vk::AccessFlags2::INDIRECT_COMMAND_READ
+                } else {
+                    vk::AccessFlags2::SHADER_STORAGE_READ
+                },
+            };
+            rdg.add_pass(
+                "GpuCullToIndirectBarrier",
+                vec![],
+                RdgPassKind::BufferBarrier {
+                    barriers: vec![
+                        make_bar(fb.indirect_main_buf.handle, true),
+                        make_bar(fb.indirect_near_buf.handle, true),
+                        make_bar(fb.indirect_far_buf.handle, true),
+                        make_bar(fb.visible_main_buf.handle, false),
+                        make_bar(fb.visible_near_buf.handle, false),
+                        make_bar(fb.visible_far_buf.handle, false),
+                    ],
+                },
+                true,
+            );
+        }
 
         let extent = vk::Extent2D {
             width: env.gpu_scene.targets.width,
@@ -71,7 +151,7 @@ impl RenderModule for VisibilityGeometryModule {
             vk::Format::R16G16_SFLOAT,
         ];
 
-        // Partition draw batches across Task Workers -> parallel Vulkan Secondary Command Buffers!
+        // 1. Partition indirect draw batches across Render Workers -> parallel Vulkan Secondary Command Buffers!
         let batches = &env.gpu_scene.draw_batches;
         let worker_chunks = env.workers.total_slots().min(batches.len().max(1));
         let per_chunk = batches.len().div_ceil(worker_chunks.max(1)).max(1);
@@ -108,6 +188,7 @@ impl RenderModule for VisibilityGeometryModule {
                     instances_bda: inst_bda,
                     materials_bda: mat_bda,
                     skin_mats_bda: skin_bda,
+                    visible_indices_bda: vis_main_bda,
                     base_instance: b.base_instance,
                     outline_pass: 0,
                     _p0: 0,
@@ -115,7 +196,12 @@ impl RenderModule for VisibilityGeometryModule {
                 };
                 rec.push_constants(&pc);
                 rec.bind_index_buffer(b.index_buffer, 0, vk::IndexType::UINT32);
-                rec.draw_indexed(b.index_count, b.instance_count, 0, 0, 0);
+                rec.draw_indexed_indirect(
+                    indirect_main_buf,
+                    (b.batch_idx as u64) * (indirect_stride as u64),
+                    1,
+                    indirect_stride,
+                );
             }
 
             if enable_outlines {
@@ -133,6 +219,7 @@ impl RenderModule for VisibilityGeometryModule {
                         instances_bda: inst_bda,
                         materials_bda: mat_bda,
                         skin_mats_bda: skin_bda,
+                        visible_indices_bda: vis_main_bda,
                         base_instance: b.base_instance,
                         outline_pass: 1,
                         _p0: 0,
@@ -140,7 +227,12 @@ impl RenderModule for VisibilityGeometryModule {
                     };
                     rec.push_constants(&pc);
                     rec.bind_index_buffer(b.index_buffer, 0, vk::IndexType::UINT32);
-                    rec.draw_indexed(b.index_count, b.instance_count, 0, 0, 0);
+                    rec.draw_indexed_indirect(
+                        indirect_main_buf,
+                        (b.batch_idx as u64) * (indirect_stride as u64),
+                        1,
+                        indirect_stride,
+                    );
                 }
             }
 
@@ -164,7 +256,7 @@ impl RenderModule for VisibilityGeometryModule {
         };
         let clear_depth_rev_z = vk::ClearValue {
             depth_stencil: vk::ClearDepthStencilValue {
-                depth: 0.0, // Reverse-Z clear to far = 0.0
+                depth: 0.0,
                 stencil: 0,
             },
         };

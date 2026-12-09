@@ -52,10 +52,36 @@ pub fn load_gltf_scene(
     path: &Path,
     default_shading: ShadingModel,
 ) -> Result<GltfSceneData> {
+    load_gltf_scene_with_options(registry, prefix, path, default_shading, false, false)
+}
+
+/// Extended glTF 2.0 loader supporting automatic 4-bone skeletal foliage wind rigging
+/// (`skin_as_foliage = true`, zero vertex WPO!) and alpine top-snow biome flag (`alpine_biome = true`).
+pub fn load_gltf_scene_with_options(
+    registry: &AssetRegistry,
+    prefix: &str,
+    path: &Path,
+    default_shading: ShadingModel,
+    skin_as_foliage: bool,
+    alpine_biome: bool,
+) -> Result<GltfSceneData> {
     let (doc, buffers, images) =
         gltf::import(path).with_context(|| format!("import glTF {}", path.display()))?;
 
-    // 1. Register textures
+    // 1. Detect linear (normal / metallic-roughness) vs sRGB image indices before uploading
+    let mut linear_images = std::collections::HashSet::new();
+    for mat in doc.materials() {
+        if let Some(n) = mat.normal_texture() {
+            linear_images.insert(n.texture().source().index());
+        }
+        if let Some(mr) = mat.pbr_metallic_roughness().metallic_roughness_texture() {
+            linear_images.insert(mr.texture().source().index());
+        }
+        if let Some(occ) = mat.occlusion_texture() {
+            linear_images.insert(occ.texture().source().index());
+        }
+    }
+
     let mut tex_handles = Vec::with_capacity(images.len());
     for (idx, img) in images.iter().enumerate() {
         let rgba8 = match img.format {
@@ -89,20 +115,31 @@ pub fn load_gltf_scene(
                 name: format!("{prefix}_tex_{idx}"),
                 width: img.width,
                 height: img.height,
-                srgb: true,
+                srgb: !linear_images.contains(&idx),
                 rgba8,
             },
         );
         tex_handles.push(handle);
     }
 
-    // 2. Register materials
+    // 2. Register materials (with full BaseColor + NormalGL + MetallicRoughness/ARM bindings)
     let mut mat_handles = Vec::new();
     for (idx, mat) in doc.materials().enumerate() {
         let pbr = mat.pbr_metallic_roughness();
         let albedo_tex = pbr
             .base_color_texture()
             .and_then(|info| tex_handles.get(info.texture().source().index()).copied());
+        let normal_tex = mat
+            .normal_texture()
+            .and_then(|info| tex_handles.get(info.texture().source().index()).copied());
+        let orm_tex = pbr
+            .metallic_roughness_texture()
+            .and_then(|info| tex_handles.get(info.texture().source().index()).copied());
+        let alpha_cutoff = match mat.alpha_mode() {
+            gltf::material::AlphaMode::Mask => mat.alpha_cutoff().unwrap_or(0.45),
+            gltf::material::AlphaMode::Blend if default_shading == ShadingModel::Foliage => 0.42,
+            _ => mat.alpha_cutoff().unwrap_or(0.0),
+        };
         let handle = registry.insert_named(
             &format!("{prefix}::mat::{idx}"),
             MaterialAsset {
@@ -112,8 +149,8 @@ pub fn load_gltf_scene(
                 metallic: pbr.metallic_factor(),
                 roughness: pbr.roughness_factor(),
                 emissive: mat.emissive_factor(),
-                alpha_cutoff: mat.alpha_cutoff().unwrap_or(0.0),
-                double_sided: mat.double_sided(),
+                alpha_cutoff,
+                double_sided: mat.double_sided() || default_shading == ShadingModel::Foliage,
                 outline: if default_shading == ShadingModel::Toon {
                     OutlineMode::Hull
                 } else {
@@ -121,6 +158,12 @@ pub fn load_gltf_scene(
                 },
                 albedo_tex,
                 surface_palette_tex: None,
+                normal_tex,
+                orm_tex,
+                detail_tex_a: None,
+                detail_tex_b: None,
+                detail_tex_c: None,
+                alpine_biome,
             },
         );
         mat_handles.push(handle);
@@ -185,6 +228,26 @@ pub fn load_gltf_scene(
     }
 
     // 4. Register mesh primitives & walk scene graph to collect instances
+    // If `skin_as_foliage`, compute a single shared height/radius envelope across ALL primitives so
+    // trunk & needle primitives sway together in lockstep via our 4-bone hierarchical tree skeleton!
+    let mut foliage_bounds = (f32::INFINITY, f32::NEG_INFINITY, 0.05f32);
+    if skin_as_foliage {
+        for mesh in doc.meshes() {
+            for prim in mesh.primitives() {
+                let reader = prim.reader(|b| Some(&buffers[b.index()]));
+                if let Some(positions) = reader.read_positions() {
+                    for p in positions {
+                        foliage_bounds.0 = foliage_bounds.0.min(p[1]);
+                        foliage_bounds.1 = foliage_bounds.1.max(p[1]);
+                        foliage_bounds.2 = foliage_bounds.2.max(p[0].hypot(p[2]));
+                    }
+                }
+            }
+        }
+        if !foliage_bounds.0.is_finite() {
+            foliage_bounds = (0.0, 1.0, 0.5);
+        }
+    }
     let mut mesh_prims: HashMap<usize, Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>> =
         HashMap::new();
     for mesh in doc.meshes() {
@@ -230,6 +293,14 @@ pub fn load_gltf_scene(
                 pages_path: None,
                 plant: None,
             };
+            if skin_as_foliage && asset.joints.is_empty() {
+                crate::foliage::skin_foliage_mesh_in_bounds(
+                    &mut asset,
+                    foliage_bounds.0,
+                    foliage_bounds.1,
+                    foliage_bounds.2,
+                );
+            }
             asset.compute_bounds();
             let mh = registry.insert_named(&format!("{prefix}::mesh::{}::{pidx}", mesh.index()), asset);
             let mat_h = prim

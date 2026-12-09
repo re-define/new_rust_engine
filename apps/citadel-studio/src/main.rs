@@ -1,13 +1,15 @@
 //! NewRustEngine Studio Entry Point (`citadel-studio`):
 //! - Default (no flag)          : Launches interactive `gpui` Studio window with live Vulkan 1.3
 //!                                Swapchain rendering inside an owned Win32 viewport surface.
-//! - `--scene skybridge|citadel`: Selects the 1.2 km Skybridge Grand Concourse (default) or Citadel.
+//! - `--scene kovir|skybridge|citadel`: Selects the 3.2 km Kovir Alpine Fjord (default), 1.2 km Skybridge, or Citadel.
 //! - `--benchmark <frames>`     : Measures pure live GPU/CPU throughput (no host readback / video encode).
 //! - `--record-video <out.mp4>` : Drives GT/RT/RHI + Physics + IO across the cinematic tour and encodes
 //!                                a crisp high-bitrate native H.264 `.mp4` video.
 
 mod citadel;
 mod day_night;
+mod kovir;
+mod kovir_assets;
 mod skybridge;
 mod skybridge_assets;
 mod tour;
@@ -21,6 +23,7 @@ use engine_runtime::{
     telemetry::{create_ui_bridge, input_keys},
 };
 use glam::{DVec3, Vec3};
+use kovir::{KOVIR_TOUR_SECONDS, build_kovir_scene, sample_kovir_tour};
 use skybridge::{SKYBRIDGE_TOUR_SECONDS, build_skybridge_scene, sample_skybridge_tour};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -48,6 +51,7 @@ fn resolve_default_assets_root() -> PathBuf {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SceneKind {
+    Kovir,
     Skybridge,
     Citadel,
 }
@@ -55,24 +59,28 @@ enum SceneKind {
 impl SceneKind {
     fn label(self) -> &'static str {
         match self {
+            Self::Kovir => "Kovir Alpine Fjord & Valdrest Port",
             Self::Skybridge => "Skybridge Grand Concourse",
             Self::Citadel => "Astral Botanical Citadel",
         }
     }
     fn default_tour_seconds(self) -> f32 {
         match self {
+            Self::Kovir => KOVIR_TOUR_SECONDS,
             Self::Skybridge => SKYBRIDGE_TOUR_SECONDS,
             Self::Citadel => tour::DEFAULT_TOUR_SECONDS,
         }
     }
     fn build(self, engine: &mut EngineRuntime, assets_root: &Path, npcs: usize) -> Result<CitadelLightRig> {
         match self {
+            Self::Kovir => build_kovir_scene(engine, assets_root, npcs),
             Self::Skybridge => build_skybridge_scene(engine, assets_root, npcs),
             Self::Citadel => build_citadel_scene(engine, assets_root, npcs),
         }
     }
     fn sample_camera(self, progress: f32) -> (DVec3, DVec3) {
         match self {
+            Self::Kovir => sample_kovir_tour(progress),
             Self::Skybridge => sample_skybridge_tour(progress),
             Self::Citadel => tour::sample_tour(progress),
         }
@@ -92,7 +100,7 @@ fn halton(mut index: u32, base: u32) -> f32 {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let mut scene = SceneKind::Skybridge;
+    let mut scene = SceneKind::Kovir;
     let mut record_path: Option<PathBuf> = None;
     let mut keyframes_dir: Option<PathBuf> = None;
     let mut benchmark_frames: Option<u32> = None;
@@ -110,7 +118,8 @@ fn main() -> Result<()> {
                 i += 1;
                 scene = match args[i].to_ascii_lowercase().as_str() {
                     "citadel" => SceneKind::Citadel,
-                    _ => SceneKind::Skybridge,
+                    "skybridge" => SceneKind::Skybridge,
+                    _ => SceneKind::Kovir,
                 };
             }
             "--record-video" => {
@@ -155,6 +164,7 @@ fn main() -> Result<()> {
     }
 
     let npc_count = npcs.unwrap_or(match scene {
+        SceneKind::Kovir => 100,
         SceneKind::Skybridge => 180,
         SceneKind::Citadel => 160,
     });
@@ -319,8 +329,12 @@ fn run_video_capture(
     )?;
     let mut light_rig = scene.build(&mut engine, assets_root, npcs)?;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
-    // Complete full Golden Afternoon -> Sunset -> Twilight -> Starry Night arc across the video!
-    light_rig.cycle_seconds = (seconds * 3.6).max(30.0);
+    // Keep Kovir in crisp Afternoon -> Golden Alpine Hour across the showcase tour; full day->night arc on Skybridge/Citadel!
+    light_rig.cycle_seconds = if scene == SceneKind::Kovir {
+        (seconds * 9.5).max(120.0)
+    } else {
+        (seconds * 3.6).max(30.0)
+    };
     println!(
         "Built {} in {:.2}s | GPU: {} | Entities: {} | 64KiB Blocks: {}/{} | Virtual Packages: {}",
         scene.label(),
@@ -564,7 +578,7 @@ impl FreeCamera {
                     user_acted = true;
                 }
                 InputEvent::Scroll { delta } => {
-                    self.fly_speed = (self.fly_speed * 1.15_f32.powf(delta)).clamp(2.5, 120.0);
+                    self.fly_speed = (self.fly_speed * 1.15_f32.powf(delta)).clamp(2.5, 260.0);
                 }
             }
         }

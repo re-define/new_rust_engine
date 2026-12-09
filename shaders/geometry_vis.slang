@@ -1,5 +1,6 @@
 // Modular Geometry + Visibility Buffer + GBuffer + Motion Vectors Pass
-// Supports Static, Cluster LOD, Wind-animated Voxel Foliage, GPU Skinned Characters, and Cascade Water.
+// Supports Static, Cluster LOD, Skeletal-Animated & Distant Voxel Foliage (zero WPO!),
+// Normal/ARM PBR textures, World-Space Tri-Planar Alpine Terrain, GPU Skinned Characters, and Glacial Water.
 import common;
 
 struct GeometryPush {
@@ -7,6 +8,7 @@ struct GeometryPush {
     uint64_t instances_bda;
     uint64_t materials_bda;
     uint64_t skin_mats_bda;
+    uint64_t visible_indices_bda;
     uint base_instance;
     uint outline_pass; // 0 = main geometry, 1 = backface hull outline
     uint _p0;
@@ -30,19 +32,80 @@ struct VsOut {
     float2 pal_rm : TEXCOORD10;
 };
 
+// Fast procedural 2D hash / value noise for alpine snow drift & ironstone geological strata
+float hash21(float2 p) {
+    p = frac(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return frac(p.x * p.y);
+}
+
+float vnoise2(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float fbm2(float2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int k = 0; k < 4; ++k) {
+        v += a * vnoise2(p);
+        p = p * 2.03 + float2(17.1, 31.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Screen-space cotangent frame (Schuler) for zero-vertex-overhead tangent-space normal mapping
+float3 perturbNormal(float3 N, float3 P, float2 uv, float3 mapN) {
+    float3 dp1 = ddx(P);
+    float3 dp2 = ddy(P);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+    float3 dp2perp = cross(dp2, N);
+    float3 dp1perp = cross(N, dp1);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invmax = rsqrt(max(dot(T, T), dot(B, B)) + 1e-8);
+    return normalize(T * (mapN.x * invmax) + B * (mapN.y * invmax) + N * mapN.z);
+}
+
+// World-space tri-planar texture sample (eliminates stretching on vertical 300m alpine cliffs!)
+float3 sampleTriplanar(uint slot, float3 wp, float3 wts, float scale) {
+    float3 cx = srgbToLinear(gTextures[NonUniformResourceIndex(slot)].Sample(gSamplers[0], wp.zy * scale).rgb);
+    float3 cy = srgbToLinear(gTextures[NonUniformResourceIndex(slot)].Sample(gSamplers[0], wp.xz * scale).rgb);
+    float3 cz = srgbToLinear(gTextures[NonUniformResourceIndex(slot)].Sample(gSamplers[0], wp.xy * scale).rgb);
+    return cx * wts.x + cy * wts.y + cz * wts.z;
+}
+
+float3 sampleTriplanarNormal(uint slot, float3 wp, float3 wn, float3 wts, float scale, float strength) {
+    float3 nx = gTextures[NonUniformResourceIndex(slot)].Sample(gSamplers[0], wp.zy * scale).xyz * 2.0 - 1.0;
+    float3 ny = gTextures[NonUniformResourceIndex(slot)].Sample(gSamplers[0], wp.xz * scale).xyz * 2.0 - 1.0;
+    float3 nz = gTextures[NonUniformResourceIndex(slot)].Sample(gSamplers[0], wp.xy * scale).xyz * 2.0 - 1.0;
+    nx.xy *= strength; ny.xy *= strength; nz.xy *= strength;
+    // Whiteout tri-planar world normal blend
+    float3 wx = float3(nx.z * sign(wn.x), nx.y + wn.y, nx.x + wn.z);
+    float3 wy = float3(ny.x + wn.x, ny.z * sign(wn.y), ny.y + wn.z);
+    float3 wz = float3(nz.x + wn.x, nz.y + wn.y, nz.z * sign(wn.z));
+    return normalize(wx * wts.x + wy * wts.y + wz * wts.z);
+}
+
 [shader("vertex")]
 VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    uint inst_idx = pc.base_instance + inst_offset;
+    uint inst_idx = (pc.visible_indices_bda != 0)
+        ? ((uint*)pc.visible_indices_bda)[pc.base_instance + inst_offset]
+        : (pc.base_instance + inst_offset);
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inst.material_idx];
     VertexData v = ((VertexData*)inst.vertex_bda)[vertex_id];
 
-    // Barycentric-prefiltered SurfacePalette decode at vertex stage:
-    // - Exact 1-tap palette value when all 3 triangle vertices share the same slot (sharp close-ups).
-    // - Smooth linear albedo + (roughness, metallic) blend across mixed-slot triangles (e.g. Corinthian
-    //   Arches, Pylon crests, Floating Islands), eliminating ghost intermediate material stripes and
-    //   Voronoi round(uv.x) popping/flickering under TAA sub-pixel jitter!
+    // Barycentric-prefiltered SurfacePalette decode at vertex stage
     float3 pal_albedo = float3(1.0, 1.0, 1.0);
     float2 pal_rm = float2(mat.pbr_params.y, mat.pbr_params.x);
     if (mat.tex_slots.y != 0xFFFFFFFFu) {
@@ -57,7 +120,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
     float3 local_nrm = v.normal;
     float3 prev_local_pos = v.pos;
 
-    // 1. GPU Skinning (when entity carries HAS_SKELETON and valid skin_offset)
+    // 1. Unified GPU Skeletal Skinning (Characters + Hierarchical Skeletal Foliage Trees — zero WPO!)
     if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0) {
         float4x4* skins = (float4x4*)pc.skin_mats_bda;
         float wsum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
@@ -74,30 +137,14 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
         }
     }
 
-    // 2. Procedural GPU Wind sway for foliage / botanical groves
-    if ((inst.flags & 1u) != 0u) {
-        float t = cam.camera_world_pos.w;
-        float wind = cam.moon_dir_and_wind.w;
-        float height_w = saturate(local_pos.y * 0.18);
-        float phase = t * 1.85 + inst.model[0][3] * 0.17 + inst.model[2][3] * 0.13 + local_pos.y * 0.5;
-        float sway_x = sin(phase) * 0.14 * wind * height_w;
-        float sway_z = cos(phase * 0.83) * 0.10 * wind * height_w;
-        local_pos.x += sway_x;
-        local_pos.z += sway_z;
-
-        float phase_prev = (t - 0.0166) * 1.85 + inst.model[0][3] * 0.17 + inst.model[2][3] * 0.13 + local_pos.y * 0.5;
-        prev_local_pos.x += sin(phase_prev) * 0.14 * wind * height_w;
-        prev_local_pos.z += cos(phase_prev * 0.83) * 0.10 * wind * height_w;
-    }
-
-    // 3. Animated cascade waterfall wave ripples
-    if ((inst.flags & 2u) != 0u) {
+    // 2. Animated waterfall wave ripples (water meshes only)
+    if ((inst.flags & 2u) != 0u && (mat.extra_slots.w & 2u) == 0u) {
         float t = cam.camera_world_pos.w;
         float wave = sin(v.uv.y * 28.0 - t * 9.0 + v.uv.x * 6.0) * 0.045;
         local_pos += local_nrm * wave;
     }
 
-    // 4. Optional Hull Backface Cartoon Outline extrusion
+    // 3. Optional Hull Backface Cartoon Outline extrusion
     if (pc.outline_pass != 0u) {
         local_pos += normalize(local_nrm) * 0.018;
     }
@@ -142,37 +189,166 @@ FsOut fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
     float metallic = mat.pbr_params.x;
     float roughness = mat.pbr_params.y;
     uint shading = (uint)(mat.pbr_params.w + 0.5);
+    bool alpine_biome = (mat.extra_slots.w & 2u) != 0u;
+    float3 wn = normalize(inp.world_normal);
+    float3 abs_wp = inp.world_pos + cam.camera_world_pos.xyz;
 
-    // Barycentric-prefiltered 2-row Citadel SurfacePalette (decoded per-vertex to eliminate ghost slots & flicker)
-    if (mat.tex_slots.y != 0xFFFFFFFFu) {
+    // 1. Barycentric-prefiltered SurfacePalette OR Tri-Planar Alpine Terrain OR Standard PBR Texture + Normal + ARM
+    if (shading == SHADING_TERRAIN && alpine_biome) {
+        // Kovir / Witcher-4 style Tri-Planar Alpine Biome:
+        // Steep Cliffs = Dramatic Dark Charcoal Basalt + Vivid Oxidized Crimson-Red Ironstone Strata
+        // Flatter Benches, Gullies & High Ridges = Crisp Wind-Swept Alpine Snow
+        // Lower Valley Slopes = Dark Evergreen Mossy Forest Floor & Snow Patches
+        float3 tw = pow(abs(wn), 4.0);
+        tw /= max(tw.x + tw.y + tw.z, 1e-4);
+
+        float rock_scale = 0.048;
+        float snow_scale = 0.060;
+        float3 base_rock = (mat.tex_slots.x != 0xFFFFFFFFu)
+            ? sampleTriplanar(mat.tex_slots.x, abs_wp, tw, rock_scale)
+            : float3(0.11, 0.12, 0.14);
+        float3 red_rock = (mat.extra_slots.y != 0xFFFFFFFFu)
+            ? sampleTriplanar(mat.extra_slots.y, abs_wp, tw, 0.036) * float3(1.55, 0.24, 0.16)
+            : float3(0.52, 0.07, 0.05);
+        float3 snow_col = (mat.extra_slots.x != 0xFFFFFFFFu)
+            ? sampleTriplanar(mat.extra_slots.x, abs_wp, tw, snow_scale)
+            : float3(0.86, 0.90, 0.95);
+        float3 forest_col = (mat.extra_slots.z != 0xFFFFFFFFu)
+            ? sampleTriplanar(mat.extra_slots.z, abs_wp, tw, 0.075)
+            : float3(0.08, 0.12, 0.07);
+
+        // Multi-scale geological noise for Kovir oxidized crimson-red ironstone outcrops & snowy gullies
+        float macro_n = fbm2(abs_wp.xz * 0.0024);
+        float strata_n = fbm2(float2(abs_wp.x * 0.0045 - abs_wp.z * 0.0038, abs_wp.y * 0.018));
+        float detail_n = fbm2(abs_wp.xz * 0.016);
+
+        // Dark charcoal basalt rock contrasted with bold crimson-rust Kovir ironstone faces (signature East/NE crags!)
+        float east_iron = smoothstep(-20.0, 220.0, abs_wp.x + macro_n * 160.0);
+        float cliff_steep = 1.0 - smoothstep(0.46, 0.84, wn.y);
+        float red_vein = saturate(smoothstep(0.24, 0.58, strata_n + east_iron * 0.52) * cliff_steep * smoothstep(32.0, 95.0, abs_wp.y));
+        float3 dark_basalt = base_rock * float3(0.34, 0.38, 0.44);
+        float3 rock_albedo = lerp(dark_basalt, red_rock * float3(1.18, 0.82, 0.78), red_vein * 0.94);
+
+        // Forest needle floor beneath conifer slopes (y = 4..95m on walkable slopes)
+        float forest_mask = smoothstep(0.58, 0.82, wn.y) * (1.0 - smoothstep(28.0, 96.0, abs_wp.y + (macro_n - 0.5) * 36.0));
+        // Dark wet slate pebbles along immediate glacial shoreline (y = 0..2.8m)
+        float shore_mask = (1.0 - smoothstep(0.0, 2.8, abs_wp.y)) * smoothstep(0.35, 0.75, wn.y);
+        float3 ground_albedo = lerp(rock_albedo, forest_col * float3(0.48, 0.62, 0.42), forest_mask);
+        ground_albedo = lerp(ground_albedo, dark_basalt * 0.72, shore_mask * 0.78);
+
+        // Alpine Snow Accumulation: clings to flatter benches, peaks, gullies & village riverbank terraces,
+        // shearing crisply off steep dark basalt & vivid crimson ironstone cliff walls (Witcher 4 Kovir look!)
+        float alt_snow = smoothstep(45.0, 185.0, abs_wp.y + (macro_n - 0.5) * 52.0);
+        float slope_thresh = lerp(0.86, 0.64, alt_snow);
+        float snow_crag = smoothstep(slope_thresh - 0.08, slope_thresh + 0.09, wn.y + (detail_n - 0.5) * 0.28);
+        // Valdrest snowy riverbank snow-blanket & drift patches around flat terraces (y = 2.5..24m)
+        float valley_snow = smoothstep(0.80, 0.94, wn.y) * smoothstep(0.28, 0.62, detail_n + 0.16 * macro_n) * smoothstep(1.8, 5.5, abs_wp.y) * (1.0 - smoothstep(18.0, 42.0, abs_wp.y));
+        float snow_mask = saturate(max(snow_crag * smoothstep(28.0, 66.0, abs_wp.y), valley_snow * 0.84));
+
+        albedo = lerp(ground_albedo, snow_col * float3(0.92, 0.95, 1.00), snow_mask) * inp.tint.rgb;
+        roughness = lerp(lerp(0.86, 0.72, red_vein), 0.34, snow_mask);
+        metallic = 0.02;
+
+        if (mat.tex_slots.z != 0xFFFFFFFFu) {
+            float n_str = lerp(1.05, 0.24, snow_mask);
+            wn = sampleTriplanarNormal(mat.tex_slots.z, abs_wp, wn, tw, rock_scale, n_str);
+        }
+    } else if (shading == SHADING_FOLIAGE && alpine_biome && mat.tex_slots.x == 0xFFFFFFFFu) {
+        // Distant 3D Micro-Voxel Foliage Assembly shading:
+        //   uv.x = precomputed 26-neighbor 3D volumetric AO in [0.24..1.0]
+        //   uv.y = material class (0.0=bark, 0.5=evergreen conifer needle, 1.0=snow-dusted crown)
+        float vox_ao = clamp(inp.uv.x, 0.22, 1.0);
+        float vox_cls = saturate(inp.uv.y);
+        float3 bark_c = float3(0.16, 0.11, 0.07);
+        float3 pine_c = mat.base_color.rgb * inp.tint.rgb;
+        float3 snow_c = float3(0.84, 0.89, 0.96);
+        float3 col = (vox_cls < 0.25)
+            ? bark_c
+            : lerp(pine_c, snow_c, smoothstep(0.62, 0.96, vox_cls));
+        // Subtle world-space canopy variation so vast voxel forests never look repetitive
+        float var_n = 0.84 + 0.32 * vnoise2(abs_wp.xz * 0.045);
+        albedo = col * vox_ao * var_n;
+        roughness = lerp(0.76, 0.34, smoothstep(0.62, 0.96, vox_cls));
+        metallic = 0.0;
+    } else if (mat.tex_slots.y != 0xFFFFFFFFu) {
         albedo *= inp.pal_albedo;
         roughness = clamp(inp.pal_rm.x, 0.06, 0.98);
         metallic = saturate(inp.pal_rm.y);
-    } else if (mat.tex_slots.x != 0xFFFFFFFFu) {
-        float4 tex = gTextures[NonUniformResourceIndex(mat.tex_slots.x)].Sample(gSamplers[0], inp.uv);
-        if (mat.pbr_params.z > 0.0 && tex.a < mat.pbr_params.z) {
-            discard;
+    } else {
+        if (mat.tex_slots.x != 0xFFFFFFFFu) {
+            float4 tex = gTextures[NonUniformResourceIndex(mat.tex_slots.x)].Sample(gSamplers[0], inp.uv);
+            if (mat.pbr_params.z > 0.0 && tex.a < mat.pbr_params.z) {
+                discard;
+            }
+            albedo *= srgbToLinear(tex.rgb);
         }
-        albedo *= srgbToLinear(tex.rgb);
+        if (mat.tex_slots.w != 0xFFFFFFFFu) {
+            float4 orm = gTextures[NonUniformResourceIndex(mat.tex_slots.w)].Sample(gSamplers[0], inp.uv);
+            albedo *= lerp(1.0, orm.r, 0.65);
+            roughness = clamp(roughness * orm.g, 0.08, 0.98);
+            metallic = saturate(metallic * orm.b);
+        }
+        if (mat.tex_slots.z != 0xFFFFFFFFu) {
+            float3 nmap = gTextures[NonUniformResourceIndex(mat.tex_slots.z)].Sample(gSamplers[0], inp.uv).xyz * 2.0 - 1.0;
+            wn = perturbNormal(wn, inp.world_pos, inp.uv, nmap);
+        }
+        // Subtle snow dusting on top surfaces of Alpine boulders / forts / cliffs when alpine_biome is set
+        if (alpine_biome && shading == SHADING_PBR) {
+            float top_snow = smoothstep(0.64, 0.88, wn.y) * smoothstep(2.0, 20.0, abs_wp.y);
+            albedo = lerp(albedo, float3(0.84, 0.89, 0.95), top_snow * 0.72);
+            roughness = lerp(roughness, 0.32, top_snow * 0.72);
+        }
     }
 
-    // Cascade waterfall animated foam & turquoise refraction tint
+    // 2. Water Shading (Glacial Alpine Fjord vs Citadel Cascade Waterfall)
     if (shading == SHADING_WATER) {
         float t = cam.camera_world_pos.w;
-        float streak = sin(inp.uv.y * 42.0 - t * 11.0 + sin(inp.uv.x * 16.0) * 1.5);
-        float foam = smoothstep(0.55, 0.95, streak) * 0.75;
-        albedo = lerp(float3(0.03, 0.28, 0.34), float3(0.88, 0.95, 0.98), foam);
-        roughness = lerp(0.08, 0.55, foam);
-        metallic = 0.05;
+        if (alpine_biome) {
+            // 6 non-axis-aligned analytical wave octaves for crisp sparkling glacial fjord ripples (zero grid seams!)
+            float2 p = abs_wp.xz;
+            float2 grad = float2(0.0, 0.0);
+            float crest = 0.0;
+            const float2 dirs[6] = {
+                float2( 0.951,  0.309),
+                float2( 0.383,  0.924),
+                float2(-0.487,  0.873),
+                float2(-0.876, -0.482),
+                float2( 0.191, -0.982),
+                float2( 0.793, -0.609)
+            };
+            const float freqs[6] = { 0.19, 0.31, 0.53, 0.89, 1.47, 2.35 };
+            const float amps[6]  = { 0.055, 0.042, 0.032, 0.024, 0.017, 0.012 };
+            const float speeds[6] = { 1.15, -1.45, 1.95, -2.25, 2.70, -3.10 };
+            [unroll]
+            for (int w = 0; w < 6; ++w) {
+                float ph = dot(p, dirs[w]) * freqs[w] + t * speeds[w];
+                float c = cos(ph);
+                float s = sin(ph);
+                grad += dirs[w] * (c * freqs[w] * amps[w]);
+                crest += (0.5 + 0.5 * s) * amps[w];
+            }
+            // Fade high-frequency ripples smoothly at long distance to prevent shimmering
+            float dist_fade = 1.0 / (1.0 + length(inp.world_pos) * 0.0022);
+            wn = normalize(float3(-grad.x * 2.2 * dist_fade, 1.0, -grad.y * 2.2 * dist_fade));
+            albedo = lerp(float3(0.012, 0.052, 0.078), float3(0.032, 0.115, 0.155), saturate(crest * 4.5));
+            roughness = lerp(0.06, 0.14, 1.0 - dist_fade);
+            metallic = 0.05;
+        } else {
+            float streak = sin(inp.uv.y * 42.0 - t * 11.0 + sin(inp.uv.x * 16.0) * 1.5);
+            float foam = smoothstep(0.55, 0.95, streak) * 0.75;
+            albedo = lerp(float3(0.03, 0.28, 0.34), float3(0.88, 0.95, 0.98), foam);
+            roughness = lerp(0.08, 0.55, foam);
+            metallic = 0.05;
+        }
     }
 
-    // Subtle procedural stone/soil micro-variation so plaza & hills stay crisp
-    if (shading == SHADING_TERRAIN) {
+    // Subtle stone micro-variation for non-alpine standard terrain
+    if (shading == SHADING_TERRAIN && !alpine_biome) {
         float grid = sin(inp.world_pos.x * 1.8) * sin(inp.world_pos.z * 1.8);
         albedo *= (0.94 + 0.06 * grid);
     }
 
-    // Emissive crystal orbs pack boost into albedo with SHADING_EMITTER
+    // Emissive crystal orbs / warm village lanterns & hearth windows
     if (shading == SHADING_EMITTER) {
         albedo = max(albedo, mat.emissive_and_flags.rgb) * 3.2;
     }
@@ -185,14 +361,12 @@ FsOut fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
         shading = SHADING_EMITTER;
     }
 
-    // Remove projection sub-pixel jitter from current clip to match unjittered prev_clip cleanly
+    // Unjittered NDC motion vectors
     float2 cur_ndc = inp.cur_clip.xy / max(abs(inp.cur_clip.w), 1e-5) + cam.jitter_and_flags.xy;
     float2 prev_ndc = inp.prev_clip.xy / max(abs(inp.prev_clip.w), 1e-5);
     float2 vel = (cur_ndc - prev_ndc) * 0.5;
 
-    // Tokuyoshi & Kaplanyan Geometric Specular AA: widen roughness on sub-pixel high-curvature normals
-    // to eliminate metallic gold/bronze firefly sparkle while keeping flat mirrors razor-sharp!
-    float3 wn = normalize(inp.world_normal);
+    // Tokuyoshi & Kaplanyan Geometric Specular AA
     float3 dndu = ddx(wn);
     float3 dndv = ddy(wn);
     float normVar = 0.25 * (dot(dndu, dndu) + dot(dndv, dndv));

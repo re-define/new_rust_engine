@@ -1,8 +1,11 @@
 use bytemuck::{Pod, Zeroable};
-use engine_assets::{AssetRegistry, MaterialAsset, MeshAsset, ShadingModel};
+use engine_assets::{
+    AssetRegistry, FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, MaterialAsset, MeshAsset,
+    ShadingModel,
+};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_world::{ChunkResidency, LightKind, World};
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 
 /// 80-byte GPU vertex matching `VertexData` in `shaders/common.slang` (scalar layout).
@@ -30,6 +33,7 @@ pub struct GpuCamera {
     pub prev_view_proj: [[f32; 4]; 4],
     pub shadow_view_proj: [[f32; 4]; 4],
     pub shadow_view_proj_far: [[f32; 4]; 4],
+    pub frustum_planes: [[f32; 4]; 6],
     pub camera_world_pos: [f32; 4],
     pub sun_dir_and_hour: [f32; 4],
     pub moon_dir_and_wind: [f32; 4],
@@ -49,7 +53,7 @@ pub struct GpuLight {
 }
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 64);
 
-/// 64-byte GPU material record pointing to Bindless texture slots.
+/// 80-byte GPU material record pointing to Bindless texture slots (Albedo, Palette, NormalGL, ORM, Alpine Details).
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuMaterial {
@@ -57,15 +61,17 @@ pub struct GpuMaterial {
     pub pbr_params: [f32; 4],
     pub emissive_and_flags: [f32; 4],
     pub tex_slots: [u32; 4],
+    pub extra_slots: [u32; 4],
 }
 
-/// Per-instance GPU record addressed via BDA in `geometry_vis.slang` and `shadow_depth.slang`.
+/// Per-instance GPU record addressed via BDA in `cull_frustum.slang`, `geometry_vis.slang` and `shadow_depth.slang`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuDrawInstance {
     pub model: [[f32; 4]; 4],
     pub prev_model: [[f32; 4]; 4],
     pub tint: [f32; 4],
+    pub bounds_sphere: [f32; 4],
     pub vertex_bda: u64,
     pub index_bda: u64,
     pub material_idx: u32,
@@ -74,8 +80,8 @@ pub struct GpuDrawInstance {
     pub skin_offset: u32,
     pub skin_count: u32,
     pub flags: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
+    pub batch_idx: u32,
+    pub batch_base_instance: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +179,29 @@ impl CameraSnapshot {
         self.shadow_view_proj_cascade(100.0, 180.0, 380.0)
     }
 
+    /// Extract 5 normalized infinite Reverse-Z camera frustum planes `(L, R, B, T, Near)` in
+    /// camera-relative world space for GPU-driven Compute Frustum Culling (`cull_frustum.slang`).
+    pub fn frustum_planes(&self) -> [[f32; 4]; 6] {
+        let m = self.proj_matrix_unjittered() * self.view_matrix();
+        let row = |i: usize| Vec4::new(m.x_axis[i], m.y_axis[i], m.z_axis[i], m.w_axis[i]);
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+        let norm_p = |p: Vec4| -> [f32; 4] {
+            let len = Vec3::new(p.x, p.y, p.z).length().max(1e-6);
+            (p / len).to_array()
+        };
+        [
+            norm_p(r3 + r0), // Left:   x + w >= 0
+            norm_p(r3 - r0), // Right:  w - x >= 0
+            norm_p(r3 + r1), // Bottom: y + w >= 0
+            norm_p(r3 - r1), // Top:    w - y >= 0
+            norm_p(r3 - r2), // Near (Reverse-Z z <= w): w - z >= 0
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    }
+
     /// Cascade 1 (Far ±720m @ 2048²): 1.44 km directional shadow coverage including distant
     /// full-detail islands AND low-poly HLOD proxy chunks!
     pub fn shadow_view_proj_far(&self) -> Mat4 {
@@ -192,6 +221,7 @@ pub struct ExtractedRenderItem {
     pub skin_offset: u32,
     pub skin_count: u32,
     pub residency: ChunkResidency,
+    pub bounds_center_rel: [f32; 3],
     pub bounds_radius: f32,
 }
 
@@ -210,6 +240,7 @@ pub struct RenderSnapshot {
 /// Extract an immutable `RenderSnapshot` from the chunked `World` at the end of a Game Thread tick.
 /// Converts all double-precision chunk positions to Camera-Relative float32 and packs Light Entities
 /// into 64B `GpuLight`s.
+#[allow(clippy::too_many_arguments)]
 pub fn extract_snapshot(
     frame_index: u64,
     world: &World,
@@ -218,6 +249,7 @@ pub fn extract_snapshot(
     prev_view_proj: Mat4,
     prev_world_models: &mut HashMap<EntityId, (DVec3, Mat4)>,
     entity_skin_slices: &HashMap<EntityId, (u32, u32)>,
+    foliage_skin_base: Option<u32>,
     skin_matrices: Vec<Mat4>,
     selected_entity: Option<EntityId>,
 ) -> RenderSnapshot {
@@ -310,9 +342,9 @@ pub fn extract_snapshot(
         } else {
             AssetId::INVALID
         });
-        if assets.get(mesh_h).is_none() {
+        let Some(mesh_asset) = assets.get(mesh_h) else {
             return;
-        }
+        };
 
         let world_pos = chunk_origin + row.transform.pos().as_dvec3();
         let model = row
@@ -332,10 +364,30 @@ pub fn extract_snapshot(
         );
         prev_world_models.insert(row.id, (world_pos, rot_scl));
 
-        let (skin_offset, skin_count) = entity_skin_slices
-            .get(&row.id)
-            .copied()
-            .unwrap_or((u32::MAX, 0));
+        // Assign either Character UAF skin slice OR Skeletal Foliage Wind bone slice (zero WPO!)
+        let (skin_offset, skin_count) = if let Some(&slice) = entity_skin_slices.get(&row.id) {
+            slice
+        } else if let Some(base) = foliage_skin_base
+            && !mesh_asset.joints.is_empty()
+            && (row.tags.contains(EntityTags::WIND_ANIMATED)
+                || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
+        {
+            let h = ((world_pos.x.floor() as i64).wrapping_mul(73856093)
+                ^ (world_pos.z.floor() as i64).wrapping_mul(19349663)) as usize;
+            let variant = h % FOLIAGE_WIND_VARIANTS;
+            (
+                base + (variant * FOLIAGE_BONE_COUNT) as u32,
+                FOLIAGE_BONE_COUNT as u32,
+            )
+        } else {
+            (u32::MAX, 0)
+        };
+
+        // Exact camera-relative world bounding sphere for GPU-driven compute frustum & shadow culling
+        let scl = row.transform.scl();
+        let max_scl = scl.x.abs().max(scl.y.abs()).max(scl.z.abs()).max(0.01);
+        let center_rel = model.transform_point3(Vec3::from_array(mesh_asset.bounds_center));
+        let world_radius = (mesh_asset.bounds_radius * max_scl).max(row.bounds[3]);
 
         items.push(ExtractedRenderItem {
             entity: row.id,
@@ -348,7 +400,8 @@ pub fn extract_snapshot(
             skin_offset,
             skin_count,
             residency,
-            bounds_radius: row.bounds[3],
+            bounds_center_rel: center_rel.to_array(),
+            bounds_radius: world_radius,
         });
     });
 
@@ -369,10 +422,16 @@ pub fn extract_snapshot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_material_gpu(
     mat: &MaterialAsset,
     albedo_slot: u32,
     palette_slot: u32,
+    normal_slot: u32,
+    orm_slot: u32,
+    detail_a_slot: u32,
+    detail_b_slot: u32,
+    detail_c_slot: u32,
 ) -> GpuMaterial {
     let shading_code = match mat.shading {
         ShadingModel::Pbr => 0.0,
@@ -382,6 +441,13 @@ pub fn encode_material_gpu(
         ShadingModel::Emitter => 4.0,
         ShadingModel::Terrain => 5.0,
     };
+    let mut mat_flags = 0u32;
+    if mat.double_sided {
+        mat_flags |= 1;
+    }
+    if mat.alpine_biome {
+        mat_flags |= 2;
+    }
     GpuMaterial {
         base_color: mat.base_color,
         pbr_params: [mat.metallic, mat.roughness, mat.alpha_cutoff, shading_code],
@@ -391,11 +457,7 @@ pub fn encode_material_gpu(
             mat.emissive[2],
             mat.outline as u32 as f32,
         ],
-        tex_slots: [
-            albedo_slot,
-            palette_slot,
-            if mat.double_sided { 1 } else { 0 },
-            0,
-        ],
+        tex_slots: [albedo_slot, palette_slot, normal_slot, orm_slot],
+        extra_slots: [detail_a_slot, detail_b_slot, detail_c_slot, mat_flags],
     }
 }

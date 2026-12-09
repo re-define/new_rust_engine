@@ -11,8 +11,9 @@ use crate::day_night::{CelestialFrame, sample_celestial};
 use anyhow::Result;
 use engine_assets::{
     ColliderShape, MaterialAsset, MeshAsset, OutlineMode, ShadingModel,
+    build_voxel_foliage_from_meshes,
     gltf_loader::{load_gltf_scene, load_image_texture},
-    load_clod_v2, primitives,
+    load_clod_v2, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_mover::MoverComponent;
@@ -296,7 +297,7 @@ pub fn build_citadel_scene(
     );
 
     // 2. Load ALL 10 pre-cooked Citadel `.clod` v2 assets + register `.pages` with GPU Virtual Page Streamer!
-    let mut load_clod = |name: &str, file: &str, unit_id: u32| -> Result<AssetHandle<MeshAsset>> {
+    let mut load_clod_raw = |file: &str, unit_id: u32| -> Result<MeshAsset> {
         let path = assets_root.join("citadel").join(file);
         let arc = load_clod_v2(&path)?;
         if let Some(ref pages) = arc.mesh.pages_path {
@@ -305,7 +306,11 @@ pub fn build_citadel_scene(
                 .register_virtual_package(unit_id, pages.clone());
             engine.registered_virtual_units.push(unit_id);
         }
-        Ok(reg.insert_named(name, arc.mesh))
+        Ok(arc.mesh)
+    };
+    let mut load_clod = |name: &str, file: &str, unit_id: u32| -> Result<AssetHandle<MeshAsset>> {
+        let mesh = load_clod_raw(file, unit_id)?;
+        Ok(reg.insert_named(name, mesh))
     };
 
     let m_spire = load_clod("clod::spire", "astral_spire.clod", 1)?;
@@ -313,11 +318,69 @@ pub fn build_citadel_scene(
     let m_obelisk = load_clod("clod::obelisk", "runic_obelisk.clod", 3)?;
     let m_shrine = load_clod("clod::shrine", "sanctuary_shrine.clod", 4)?;
     let m_medallion = load_clod("clod::medallion", "relief_medallion.clod", 5)?;
-    let m_banyan_wood = load_clod("clod::banyan_wood", "sacred_banyan_wood.clod", 6)?;
-    let m_banyan_canopy = load_clod("clod::banyan_canopy", "sacred_banyan_canopy.clod", 7)?;
-    let m_pine_wood = load_clod("clod::pine_wood", "imperial_pine_wood.clod", 8)?;
-    let m_pine_canopy = load_clod("clod::pine_canopy", "imperial_pine_canopy.clod", 9)?;
-    let m_fern = load_clod("clod::fern", "blossom_fern.clod", 10)?;
+
+    let mut banyan_wood_m = load_clod_raw("sacred_banyan_wood.clod", 6)?;
+    let mut banyan_canopy_m = load_clod_raw("sacred_banyan_canopy.clod", 7)?;
+    let (b_miny, b_maxy, b_maxr) = [&banyan_wood_m, &banyan_canopy_m]
+        .iter()
+        .flat_map(|m| m.positions.iter())
+        .fold((f32::INFINITY, f32::NEG_INFINITY, 0.05f32), |acc, p| {
+            (acc.0.min(p[1]), acc.1.max(p[1]), acc.2.max(p[0].hypot(p[2])))
+        });
+    skin_foliage_mesh_in_bounds(&mut banyan_wood_m, b_miny, b_maxy, b_maxr);
+    skin_foliage_mesh_in_bounds(&mut banyan_canopy_m, b_miny, b_maxy, b_maxr);
+    let m_voxel_banyan = reg.insert_named(
+        "clod::voxel_banyan",
+        build_voxel_foliage_from_meshes("citadel_voxel_banyan", &[&banyan_wood_m], &[&banyan_canopy_m], 10, 12, 0.0),
+    );
+    let m_banyan_wood = reg.insert_named("clod::banyan_wood", banyan_wood_m);
+    let m_banyan_canopy = reg.insert_named("clod::banyan_canopy", banyan_canopy_m);
+
+    let mut pine_wood_m = load_clod_raw("imperial_pine_wood.clod", 8)?;
+    let mut pine_canopy_m = load_clod_raw("imperial_pine_canopy.clod", 9)?;
+    let (p_miny, p_maxy, p_maxr) = [&pine_wood_m, &pine_canopy_m]
+        .iter()
+        .flat_map(|m| m.positions.iter())
+        .fold((f32::INFINITY, f32::NEG_INFINITY, 0.05f32), |acc, p| {
+            (acc.0.min(p[1]), acc.1.max(p[1]), acc.2.max(p[0].hypot(p[2])))
+        });
+    skin_foliage_mesh_in_bounds(&mut pine_wood_m, p_miny, p_maxy, p_maxr);
+    skin_foliage_mesh_in_bounds(&mut pine_canopy_m, p_miny, p_maxy, p_maxr);
+    let m_voxel_pine = reg.insert_named(
+        "clod::voxel_pine",
+        build_voxel_foliage_from_meshes("citadel_voxel_pine", &[&pine_wood_m], &[&pine_canopy_m], 10, 16, 0.0),
+    );
+    let m_pine_wood = reg.insert_named("clod::pine_wood", pine_wood_m);
+    let m_pine_canopy = reg.insert_named("clod::pine_canopy", pine_canopy_m);
+
+    let mut fern_m = load_clod_raw("blossom_fern.clod", 10)?;
+    skin_foliage_mesh(&mut fern_m);
+    let m_fern = reg.insert_named("clod::fern", fern_m);
+
+    let mat_voxel_banyan = reg.insert_named(
+        "mat::voxel_banyan",
+        MaterialAsset {
+            name: "Citadel Voxel Banyan".into(),
+            shading: ShadingModel::Foliage,
+            base_color: [0.16, 0.38, 0.11, 1.0],
+            roughness: 0.72,
+            double_sided: true,
+            alpine_biome: true,
+            ..Default::default()
+        },
+    );
+    let mat_voxel_pine = reg.insert_named(
+        "mat::voxel_pine",
+        MaterialAsset {
+            name: "Citadel Voxel Pine".into(),
+            shading: ShadingModel::Foliage,
+            base_color: [0.11, 0.29, 0.10, 1.0],
+            roughness: 0.74,
+            double_sided: true,
+            alpine_biome: true,
+            ..Default::default()
+        },
+    );
 
     let m_cube = reg.insert_named("prim::cube", primitives::unit_cube());
     let m_sphere = reg.insert_named("prim::sphere", primitives::uv_sphere(24, 16));
@@ -759,8 +822,17 @@ pub fn build_citadel_scene(
                             material: mat_banyan_foliage.id,
                             ..Default::default()
                         };
-                        bp.proxy_entities.push(trunk.clone());
-                        bp.proxy_entities.push(leaf.clone());
+                        bp.proxy_entities.push(EntitySpawnDesc {
+                            name: format!("Estate Voxel Banyan ({gx},{gz})-{k}"),
+                            world_position: DVec3::new(px as f64, py as f64, pz as f64),
+                            rotation: rot,
+                            scale: Vec3::splat(1.10),
+                            bounds_radius: 11.0,
+                            tags: foliage_tags | EntityTags::HLOD_PROXY,
+                            mesh: m_voxel_banyan.id,
+                            material: mat_voxel_banyan.id,
+                            ..Default::default()
+                        });
                         bp.detail_entities.push(trunk);
                         bp.detail_entities.push(leaf);
                     }
@@ -787,8 +859,17 @@ pub fn build_citadel_scene(
                             material: mat_pine_foliage.id,
                             ..Default::default()
                         };
-                        bp.proxy_entities.push(trunk.clone());
-                        bp.proxy_entities.push(leaf.clone());
+                        bp.proxy_entities.push(EntitySpawnDesc {
+                            name: format!("Estate Voxel Pine ({gx},{gz})-{k}"),
+                            world_position: DVec3::new(px as f64, py as f64, pz as f64),
+                            rotation: rot,
+                            scale: Vec3::splat(1.10),
+                            bounds_radius: 11.0,
+                            tags: foliage_tags | EntityTags::HLOD_PROXY,
+                            mesh: m_voxel_pine.id,
+                            material: mat_voxel_pine.id,
+                            ..Default::default()
+                        });
                         bp.detail_entities.push(trunk);
                         bp.detail_entities.push(leaf);
                     }

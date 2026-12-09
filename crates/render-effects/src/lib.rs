@@ -56,7 +56,13 @@ impl RenderModule for AerialSkyEffectsModule {
             out_hdr_slot: rdg.image_info(hdr_id).storage_slot,
             width: w,
             height: h,
-            enable_aerial_fog: if env.config.enable_aerial_fog { 1 } else { 0 },
+            enable_aerial_fog: if !env.config.enable_aerial_fog {
+                0
+            } else if env.config.alpine_atmosphere {
+                2
+            } else {
+                1
+            },
             _pad0: 0,
         };
 

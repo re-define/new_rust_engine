@@ -95,6 +95,14 @@ pub struct MaterialAsset {
     pub outline: OutlineMode,
     pub albedo_tex: Option<AssetHandle<TextureAsset>>,
     pub surface_palette_tex: Option<AssetHandle<TextureAsset>>,
+    pub normal_tex: Option<AssetHandle<TextureAsset>>,
+    pub orm_tex: Option<AssetHandle<TextureAsset>>,
+    /// Extra biome textures (used by Tri-planar Alpine Terrain: A=Snow, B=Red Ironstone Cliff, C=Forest Floor).
+    pub detail_tex_a: Option<AssetHandle<TextureAsset>>,
+    pub detail_tex_b: Option<AssetHandle<TextureAsset>>,
+    pub detail_tex_c: Option<AssetHandle<TextureAsset>>,
+    /// Enables Alpine Tri-Planar terrain blending, glacial fjord water ripples, or voxel foliage AO shading.
+    pub alpine_biome: bool,
 }
 
 impl Default for MaterialAsset {
@@ -111,6 +119,12 @@ impl Default for MaterialAsset {
             outline: OutlineMode::Off,
             albedo_tex: None,
             surface_palette_tex: None,
+            normal_tex: None,
+            orm_tex: None,
+            detail_tex_a: None,
+            detail_tex_b: None,
+            detail_tex_c: None,
+            alpine_biome: false,
         }
     }
 }

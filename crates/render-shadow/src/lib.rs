@@ -8,7 +8,8 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     RdgBuilder, RdgImageId, RdgPassKind, RdgUsage, RenderBlackboard, ShadowAlgorithm,
-    gpu_scene::DrawBatch, modules::ModuleBuildEnv,
+    gpu_scene::{DrawBatch, DrawIndexedIndirectCmd},
+    modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{
     DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT, SecondaryRecorder,
@@ -21,6 +22,7 @@ struct ShadowDepthPush {
     camera_bda: u64,
     instances_bda: u64,
     skin_mats_bda: u64,
+    visible_indices_bda: u64,
     base_instance: u32,
     cascade_idx: u32,
 }
@@ -50,6 +52,8 @@ impl DirectionalShadowAlgorithm {
         smap_id: RdgImageId,
         cascade_idx: u32,
         casters: &[DrawBatch],
+        indirect_buf: vk::Buffer,
+        visible_bda: u64,
         slot: usize,
         cam_bda: u64,
         inst_bda: u64,
@@ -59,6 +63,7 @@ impl DirectionalShadowAlgorithm {
             width: rdg.image_info(smap_id).extent.width,
             height: rdg.image_info(smap_id).extent.height,
         };
+        let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
         let worker_chunks = env.workers.total_slots().min(casters.len().max(1));
         let per_chunk = casters.len().div_ceil(worker_chunks.max(1)).max(1);
         let num_chunks = if casters.is_empty() {
@@ -90,12 +95,18 @@ impl DirectionalShadowAlgorithm {
                     camera_bda: cam_bda,
                     instances_bda: inst_bda,
                     skin_mats_bda: skin_bda,
+                    visible_indices_bda: visible_bda,
                     base_instance: b.base_instance,
                     cascade_idx,
                 };
                 rec.push_constants(&pc);
                 rec.bind_index_buffer(b.index_buffer, 0, vk::IndexType::UINT32);
-                rec.draw_indexed(b.index_count, b.instance_count, 0, 0, 0);
+                rec.draw_indexed_indirect(
+                    indirect_buf,
+                    (b.batch_idx as u64) * (indirect_stride as u64),
+                    1,
+                    indirect_stride,
+                );
             }
             if let Ok(finished) = rec.finish() {
                 recorded.lock().unwrap().push((chunk_idx, finished));
@@ -160,7 +171,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         let inst_bda = fb.instances_buf.device_address;
         let skin_bda = fb.skins_buf.device_address;
 
-        // 1. Cascade 0 (Near ±100m): ALL shadow casters (NPCs, arches, bridge, props, trees)
+        // 1. Cascade 0 (Near ±100m): GPU-culled via `indirect_near_buf` + `visible_near_buf`!
         let near_casters: Vec<_> = env
             .gpu_scene
             .draw_batches
@@ -175,13 +186,15 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             smap_id,
             0,
             &near_casters,
+            fb.indirect_near_buf.handle,
+            fb.visible_near_buf.device_address,
             slot,
             cam_bda,
             inst_bda,
             skin_bda,
         );
 
-        // 2. Cascade 1 (Far ±720m): large architecture, islands, trees & ALL low-poly HLOD proxies!
+        // 2. Cascade 1 (Far ±720m): GPU-culled via `indirect_far_buf` + `visible_far_buf` (includes HLOD proxies!)
         let far_casters: Vec<_> = env
             .gpu_scene
             .draw_batches
@@ -196,6 +209,8 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             smap_far_id,
             1,
             &far_casters,
+            fb.indirect_far_buf.handle,
+            fb.visible_far_buf.device_address,
             slot,
             cam_bda,
             inst_bda,

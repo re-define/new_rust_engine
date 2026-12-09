@@ -211,6 +211,20 @@ impl<'a> SecondaryRecorder<'a> {
         }
     }
 
+    /// GPU-driven indirect indexed draw consuming `VkDrawIndexedIndirectCommand` written by compute culling.
+    pub fn draw_indexed_indirect(
+        &self,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        unsafe {
+            self.device
+                .cmd_draw_indexed_indirect(self.cmd, buffer, offset, draw_count, stride);
+        }
+    }
+
     pub fn finish(self) -> Result<vk::CommandBuffer> {
         unsafe { self.device.end_command_buffer(self.cmd)? };
         Ok(self.cmd)

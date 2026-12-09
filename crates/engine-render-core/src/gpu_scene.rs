@@ -31,6 +31,7 @@ pub struct GpuTextureEntry {
 
 pub struct RenderPipelines {
     device: Arc<VulkanDevice>,
+    pub cull_frustum: vk::Pipeline,
     pub geometry_vis: vk::Pipeline,
     pub geometry_outline_hull: vk::Pipeline,
     pub shadow_depth: vk::Pipeline,
@@ -80,6 +81,8 @@ impl RenderPipelines {
             vk::CullModeFlags::NONE,
             true,
         )?;
+        let cull_frustum =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::CULL_FRUSTUM_COMP)?;
         let shadow_mask = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::SHADOW_MASK_COMP)?;
         let lighting_direct = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::LIGHTING_DIRECT_COMP)?;
         let denoise_atrous = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::DENOISE_ATROUS_COMP)?;
@@ -88,6 +91,7 @@ impl RenderPipelines {
 
         Ok(Self {
             device,
+            cull_frustum,
             geometry_vis,
             geometry_outline_hull,
             shadow_depth,
@@ -103,6 +107,7 @@ impl RenderPipelines {
 impl Drop for RenderPipelines {
     fn drop(&mut self) {
         let pipes = [
+            self.cull_frustum,
             self.geometry_vis,
             self.geometry_outline_hull,
             self.shadow_depth,
@@ -438,6 +443,18 @@ impl FrameRenderTargets {
     }
 }
 
+/// Standard 20-byte Vulkan `VkDrawIndexedIndirectCommand` populated atomically by `cull_frustum.slang`.
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct DrawIndexedIndirectCmd {
+    pub index_count: u32,
+    pub instance_count: u32,
+    pub first_index: u32,
+    pub vertex_offset: i32,
+    pub first_instance: u32,
+}
+const _: () = assert!(std::mem::size_of::<DrawIndexedIndirectCmd>() == 20);
+
 /// Per-frame dynamic GPU buffers (double-buffered by `frame_slot`).
 pub struct DynamicFrameBuffers {
     pub camera_buf: GpuBuffer,
@@ -445,10 +462,19 @@ pub struct DynamicFrameBuffers {
     pub lights_buf: GpuBuffer,
     pub materials_buf: GpuBuffer,
     pub skins_buf: GpuBuffer,
+    /// GPU-driven indirect draw commands populated atomically by `GpuFrustumCullPass`.
+    pub indirect_main_buf: GpuBuffer,
+    pub indirect_near_buf: GpuBuffer,
+    pub indirect_far_buf: GpuBuffer,
+    /// Compacted visible instance index tables written by `GpuFrustumCullPass` and read by vertex shaders.
+    pub visible_main_buf: GpuBuffer,
+    pub visible_near_buf: GpuBuffer,
+    pub visible_far_buf: GpuBuffer,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct DrawBatch {
+    pub batch_idx: u32,
     pub index_buffer: vk::Buffer,
     pub index_count: u32,
     pub base_instance: u32,
@@ -469,14 +495,16 @@ pub struct GpuSceneCache {
     pub textures: HashMap<AssetId, GpuTextureEntry>,
     pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
     pub draw_batches: Vec<DrawBatch>,
+    pub active_instance_count: u32,
     pub active_light_count: u32,
     pub total_triangles_drawn: u64,
 }
 
 impl GpuSceneCache {
-    pub const MAX_INSTANCES: usize = 65_536;
+    pub const MAX_INSTANCES: usize = 131_072;
+    pub const MAX_BATCHES: usize = 4_096;
     pub const MAX_LIGHTS: usize = 512;
-    pub const MAX_MATERIALS: usize = 512;
+    pub const MAX_MATERIALS: usize = 1_024;
     pub const MAX_SKIN_MATRICES: usize = 262_144;
 
     pub fn new(
@@ -490,6 +518,11 @@ impl GpuSceneCache {
 
         let make_frame_bufs = |slot: usize| -> Result<DynamicFrameBuffers> {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER;
+            let indirect_usage =
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            let vis_bytes = (Self::MAX_INSTANCES * std::mem::size_of::<u32>()) as u64;
+            let ind_bytes =
+                (Self::MAX_BATCHES * std::mem::size_of::<DrawIndexedIndirectCmd>()) as u64;
             Ok(DynamicFrameBuffers {
                 camera_buf: GpuBuffer::new(
                     Arc::clone(&device),
@@ -526,6 +559,48 @@ impl GpuSceneCache {
                     usage,
                     MemoryLocation::CpuToGpu,
                 )?,
+                indirect_main_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("IndirectMain_{slot}"),
+                    ind_bytes,
+                    indirect_usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
+                indirect_near_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("IndirectNear_{slot}"),
+                    ind_bytes,
+                    indirect_usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
+                indirect_far_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("IndirectFar_{slot}"),
+                    ind_bytes,
+                    indirect_usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
+                visible_main_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("VisibleMain_{slot}"),
+                    vis_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                visible_near_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("VisibleNear_{slot}"),
+                    vis_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                visible_far_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("VisibleFar_{slot}"),
+                    vis_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
             })
         };
 
@@ -540,6 +615,7 @@ impl GpuSceneCache {
             textures: HashMap::new(),
             frame_bufs,
             draw_batches: Vec::new(),
+            active_instance_count: 0,
             active_light_count: 0,
             total_triangles_drawn: 0,
         })
@@ -848,11 +924,20 @@ impl GpuSceneCache {
     ) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
 
-        // 1. Collect & upload materials
+        // 1. Collect & upload materials (Albedo, Palette, NormalGL, ORM, Alpine Biome Details)
         let mut mat_map: HashMap<AssetId, u32> = HashMap::new();
         let mut gpu_mats = Vec::new();
         // Default fallback material at index 0
-        gpu_mats.push(encode_material_gpu(&MaterialAsset::default(), u32::MAX, u32::MAX));
+        gpu_mats.push(encode_material_gpu(
+            &MaterialAsset::default(),
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+        ));
 
         for item in &snapshot.items {
             if item.material.is_valid() && !mat_map.contains_key(&item.material.id) {
@@ -865,16 +950,45 @@ impl GpuSceneCache {
                         Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
                         None => u32::MAX,
                     };
+                    let normal_slot = match m.normal_tex {
+                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                        None => u32::MAX,
+                    };
+                    let orm_slot = match m.orm_tex {
+                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                        None => u32::MAX,
+                    };
+                    let detail_a_slot = match m.detail_tex_a {
+                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                        None => u32::MAX,
+                    };
+                    let detail_b_slot = match m.detail_tex_b {
+                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                        None => u32::MAX,
+                    };
+                    let detail_c_slot = match m.detail_tex_c {
+                        Some(th) => self.ensure_texture_uploaded(th.id, assets)?,
+                        None => u32::MAX,
+                    };
                     let idx = gpu_mats.len() as u32;
                     if (idx as usize) < Self::MAX_MATERIALS {
-                        gpu_mats.push(encode_material_gpu(&m, albedo_slot, palette_slot));
+                        gpu_mats.push(encode_material_gpu(
+                            &m,
+                            albedo_slot,
+                            palette_slot,
+                            normal_slot,
+                            orm_slot,
+                            detail_a_slot,
+                            detail_b_slot,
+                            detail_c_slot,
+                        ));
                         mat_map.insert(item.material.id, idx);
                     }
                 }
             }
         }
 
-        // 2. Ensure all referenced meshes are uploaded & coalesce instances by MeshAsset
+        // 2. Ensure all referenced meshes are uploaded & coalesce instances into GPU indirect batches
         let mut gpu_instances = Vec::with_capacity(snapshot.items.len());
         self.draw_batches.clear();
         let mut cur_mesh: Option<(AssetId, vk::Buffer, u32, bool, bool, bool)> = None;
@@ -908,33 +1022,15 @@ impl GpuSceneCache {
                 flags |= 8;
             }
             let cast_shadow = item.tags.contains(EntityTags::CAST_SHADOW);
+            if cast_shadow {
+                flags |= 16;
+            }
             let far_shadow_caster = cast_shadow && (is_proxy || item.bounds_radius >= 3.0);
+            if far_shadow_caster {
+                flags |= 32;
+            }
 
-            let (safe_skin_off, safe_skin_cnt) = if item.skin_offset != u32::MAX
-                && (item.skin_offset as usize).saturating_add(item.skin_count as usize)
-                    <= Self::MAX_SKIN_MATRICES
-            {
-                (item.skin_offset, item.skin_count)
-            } else {
-                (u32::MAX, 0)
-            };
             let inst_idx = gpu_instances.len() as u32;
-            gpu_instances.push(GpuDrawInstance {
-                model: item.model.to_cols_array_2d(),
-                prev_model: item.prev_model.to_cols_array_2d(),
-                tint: item.tint,
-                vertex_bda: v_bda,
-                index_bda: 0,
-                material_idx: mat_idx,
-                entity_id_lo: item.entity.index,
-                tags_lo: item.tags.0 as u32,
-                skin_offset: safe_skin_off,
-                skin_count: safe_skin_cnt,
-                flags,
-                _pad0: 0,
-                _pad1: 0,
-            });
-
             match cur_mesh {
                 Some((prev_id, prev_ib, prev_ic, prev_out, prev_sh, prev_far))
                     if prev_id == item.mesh.id
@@ -945,7 +1041,12 @@ impl GpuSceneCache {
                     let _ = (prev_ib, prev_ic);
                 }
                 Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) => {
+                    if self.draw_batches.len() + 1 >= Self::MAX_BATCHES {
+                        break;
+                    }
+                    let b_idx = self.draw_batches.len() as u32;
                     self.draw_batches.push(DrawBatch {
+                        batch_idx: b_idx,
                         index_buffer: prev_ib,
                         index_count: prev_ic,
                         base_instance: batch_start,
@@ -976,11 +1077,44 @@ impl GpuSceneCache {
                     ));
                 }
             }
+
+            let cur_batch_idx = self.draw_batches.len() as u32;
+            let (safe_skin_off, safe_skin_cnt) = if item.skin_offset != u32::MAX
+                && (item.skin_offset as usize).saturating_add(item.skin_count as usize)
+                    <= Self::MAX_SKIN_MATRICES
+            {
+                (item.skin_offset, item.skin_count)
+            } else {
+                (u32::MAX, 0)
+            };
+            gpu_instances.push(GpuDrawInstance {
+                model: item.model.to_cols_array_2d(),
+                prev_model: item.prev_model.to_cols_array_2d(),
+                tint: item.tint,
+                bounds_sphere: [
+                    item.bounds_center_rel[0],
+                    item.bounds_center_rel[1],
+                    item.bounds_center_rel[2],
+                    item.bounds_radius,
+                ],
+                vertex_bda: v_bda,
+                index_bda: 0,
+                material_idx: mat_idx,
+                entity_id_lo: item.entity.index,
+                tags_lo: item.tags.0 as u32,
+                skin_offset: safe_skin_off,
+                skin_count: safe_skin_cnt,
+                flags,
+                batch_idx: cur_batch_idx,
+                batch_base_instance: batch_start,
+            });
         }
         if let Some((_, prev_ib, prev_ic, prev_out, prev_sh, prev_far)) = cur_mesh {
             let total = gpu_instances.len() as u32;
-            if total > batch_start {
+            if total > batch_start && self.draw_batches.len() < Self::MAX_BATCHES {
+                let b_idx = self.draw_batches.len() as u32;
                 self.draw_batches.push(DrawBatch {
+                    batch_idx: b_idx,
                     index_buffer: prev_ib,
                     index_count: prev_ic,
                     base_instance: batch_start,
@@ -991,6 +1125,20 @@ impl GpuSceneCache {
                 });
             }
         }
+        self.active_instance_count = gpu_instances.len() as u32;
+
+        // Pre-seed indirect draw buffers (`instance_count = 0`; GPU compute culling atomically increments!)
+        let init_indirect: Vec<DrawIndexedIndirectCmd> = self
+            .draw_batches
+            .iter()
+            .map(|b| DrawIndexedIndirectCmd {
+                index_count: b.index_count,
+                instance_count: 0,
+                first_index: 0,
+                vertex_offset: 0,
+                first_instance: 0,
+            })
+            .collect();
 
         let mut tri_sum = 0u64;
         for b in &self.draw_batches {
@@ -998,7 +1146,7 @@ impl GpuSceneCache {
         }
         self.total_triangles_drawn = tri_sum;
 
-        // 3. Upload Camera, Lights, Materials, Instances, Skin Matrices
+        // 3. Upload Camera (with GPU frustum planes), Lights, Materials, Instances, Indirect Cmds & Skins
         let cam = &snapshot.camera;
         let view = cam.view_matrix();
         let proj = cam.proj_matrix_reverse_z();
@@ -1006,6 +1154,7 @@ impl GpuSceneCache {
         let inv_vp = vp.inverse();
         let shadow_vp = cam.shadow_view_proj();
         let shadow_vp_far = cam.shadow_view_proj_far();
+        let frustum_planes = cam.frustum_planes();
         let light_count = snapshot.lights.len().min(Self::MAX_LIGHTS) as u32;
         self.active_light_count = light_count;
 
@@ -1017,6 +1166,7 @@ impl GpuSceneCache {
             prev_view_proj: snapshot.prev_view_proj.to_cols_array_2d(),
             shadow_view_proj: shadow_vp.to_cols_array_2d(),
             shadow_view_proj_far: shadow_vp_far.to_cols_array_2d(),
+            frustum_planes,
             camera_world_pos: [
                 cam.world_pos.x as f32,
                 cam.world_pos.y as f32,
@@ -1055,6 +1205,12 @@ impl GpuSceneCache {
         if !gpu_instances.is_empty() {
             fb.instances_buf
                 .write_mapped(0, bytemuck::cast_slice(&gpu_instances))?;
+        }
+        if !init_indirect.is_empty() {
+            let ind_bytes = bytemuck::cast_slice(&init_indirect);
+            fb.indirect_main_buf.write_mapped(0, ind_bytes)?;
+            fb.indirect_near_buf.write_mapped(0, ind_bytes)?;
+            fb.indirect_far_buf.write_mapped(0, ind_bytes)?;
         }
         if light_count > 0 {
             fb.lights_buf.write_mapped(

@@ -13,6 +13,7 @@ fn main() {
     let targets = [
         ("GEOMETRY_VIS_VERT", "geometry_vis.slang", "vs_main", "vertex", "geometry_vis.vert.spv"),
         ("GEOMETRY_VIS_FRAG", "geometry_vis.slang", "fs_main", "fragment", "geometry_vis.frag.spv"),
+        ("CULL_FRUSTUM_COMP", "cull_frustum.slang", "cs_main", "compute", "cull_frustum.comp.spv"),
         ("SHADOW_DEPTH_VERT", "shadow_depth.slang", "vs_main", "vertex", "shadow_depth.vert.spv"),
         ("SHADOW_MASK_COMP", "shadow_mask.slang", "cs_main", "compute", "shadow_mask.comp.spv"),
         ("LIGHTING_DIRECT_COMP", "lighting_direct.slang", "cs_main", "compute", "lighting_direct.comp.spv"),
