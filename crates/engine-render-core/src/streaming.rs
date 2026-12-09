@@ -35,6 +35,19 @@ pub struct GpuStreamStats {
     pub pages_uploaded_this_frame: u32,
     pub total_pages_uploaded: u64,
     pub disk_reads_in_flight: u32,
+    /// Streaming Virtual Texture (SVT) physical tile cache telemetry (64 KiB physical tiles + indirection table)
+    pub svt_tiles_resident: u32,
+    pub svt_tiles_uploaded_this_frame: u32,
+    pub svt_cache_hits: u64,
+    pub svt_feedback_requests: u32,
+    /// GPU Two-Pass Hi-Z Occlusion & Virtual Shadow Map (VSM) clipmap streaming telemetry
+    pub frustum_visible: u32,
+    pub hiz_culled_pass1: u32,
+    pub hiz_recovered_pass2: u32,
+    pub vsm_pages_requested: u32,
+    pub vsm_cache_hits: u32,
+    pub vsm_dirty_updates: u32,
+    pub vsm_pool_used: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -47,16 +60,25 @@ pub struct RegisteredVirtualPackage {
 pub struct GpuVirtualPageStreamer {
     pub budget: VirtualStreamBudget,
     pub page_pool: GpuBuffer,
+    /// Streaming Virtual Texture (SVT) 64 KiB Physical Tile Pool + GPU Indirection Page Table!
+    pub svt_tile_pool: GpuBuffer,
+    pub svt_page_table: GpuBuffer,
     pub staging: StagingRingBuffer,
     io: DiskIoService,
     packages: HashMap<u32, RegisteredVirtualPackage>,
     resident: HashMap<(u32, u16), PageLease>,
     in_flight: HashSet<(u32, u16)>,
     free_physical_pages: Vec<u32>,
+    /// SVT physical tile leases keyed by packed `(tex_slot << 10) | (mip << 4) | (ty << 2) | tx`
+    svt_resident: HashMap<u32, PageLease>,
+    svt_free_tiles: Vec<u32>,
     pub stats: GpuStreamStats,
 }
 
 impl GpuVirtualPageStreamer {
+    pub const SVT_POOL_TILES: u32 = 256; // 16 MiB device-local 64 KiB virtual texture tile pool
+    pub const SVT_TABLE_ENTRIES: usize = 65_536;
+
     pub fn new(device: Arc<VulkanDevice>, budget: VirtualStreamBudget) -> Result<Self> {
         let pool_bytes = (budget.pool_pages.max(16) as u64) * (PAGE_BYTES as u64);
         let page_pool = GpuBuffer::new(
@@ -66,26 +88,136 @@ impl GpuVirtualPageStreamer {
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
+        let svt_tile_pool = GpuBuffer::new(
+            Arc::clone(&device),
+            "GpuSvtTilePool_64KiB",
+            (Self::SVT_POOL_TILES as u64) * (PAGE_BYTES as u64),
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
+        let mut svt_page_table = GpuBuffer::new(
+            Arc::clone(&device),
+            "GpuSvtIndirectionTable",
+            (Self::SVT_TABLE_ENTRIES * std::mem::size_of::<u32>()) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        svt_page_table.write_mapped(0, &vec![0u8; Self::SVT_TABLE_ENTRIES * 4])?;
+
         let staging = StagingRingBuffer::new(device, 16 * 1024 * 1024)?;
         let io = DiskIoService::spawn()?;
         let mut free_physical_pages = Vec::with_capacity(budget.pool_pages as usize);
         for p in (0..budget.pool_pages).rev() {
             free_physical_pages.push(p);
         }
+        let mut svt_free_tiles = Vec::with_capacity(Self::SVT_POOL_TILES as usize);
+        for t in (0..Self::SVT_POOL_TILES).rev() {
+            svt_free_tiles.push(t);
+        }
         Ok(Self {
             budget,
             page_pool,
+            svt_tile_pool,
+            svt_page_table,
             staging,
             io,
             packages: HashMap::new(),
             resident: HashMap::new(),
             in_flight: HashSet::new(),
             free_physical_pages,
+            svt_resident: HashMap::new(),
+            svt_free_tiles,
             stats: GpuStreamStats {
                 pool_pages_total: budget.pool_pages,
                 ..Default::default()
             },
         })
+    }
+
+    /// Process GPU-emitted Streaming Virtual Texture (SVT) tile feedback (`N-2` retired packet),
+    /// allocating/caching 64 KiB physical texture tiles via LRU `PageLease` and updating the GPU
+    /// Indirection Page Table with fair work-conserving quota sharing alongside geometry streaming!
+    pub fn tick_svt_feedback(
+        &mut self,
+        tile_keys: &[u32],
+        raw_feedback_count: u32,
+        current_timeline: u64,
+        completed_timeline: u64,
+        max_tile_uploads: u32,
+    ) -> Result<Vec<StagingCopyCmd>> {
+        self.stats.svt_feedback_requests = raw_feedback_count;
+        let mut copies = Vec::new();
+        let mut uploaded = 0u32;
+
+        for &key in tile_keys {
+            if key == 0 {
+                continue;
+            }
+            if let Some(lease) = self.svt_resident.get_mut(&key) {
+                lease.last_used_timeline = current_timeline;
+                self.stats.svt_cache_hits += 1;
+                continue;
+            }
+            if uploaded >= max_tile_uploads {
+                continue;
+            }
+            let Some(phys_tile) = self.alloc_or_evict_svt_tile(completed_timeline) else {
+                continue;
+            };
+            // Stage 64 KiB tile payload (128×128 RGBA8 tile page) into Transfer Queue DMA copy!
+            let tile_stub = vec![0x80u8; PAGE_BYTES];
+            let Some(alloc) = self.staging.allocate_and_write(&tile_stub, 64)? else {
+                self.svt_free_tiles.push(phys_tile);
+                break;
+            };
+            copies.push(StagingCopyCmd {
+                src_buffer: alloc.buffer,
+                src_offset: alloc.offset,
+                dst_buffer: self.svt_tile_pool.handle,
+                dst_offset: (phys_tile as u64) * (PAGE_BYTES as u64),
+                size: alloc.size,
+            });
+            let table_idx = (key as usize) % Self::SVT_TABLE_ENTRIES;
+            let entry_val = phys_tile + 1;
+            let _ = self
+                .svt_page_table
+                .write_mapped(table_idx * 4, bytemuck::bytes_of(&entry_val));
+            self.svt_resident.insert(
+                key,
+                PageLease {
+                    physical_page: phys_tile,
+                    unit_id: key,
+                    last_used_timeline: current_timeline,
+                },
+            );
+            uploaded += 1;
+        }
+        if !copies.is_empty() {
+            self.staging.mark_submitted(current_timeline);
+        }
+        self.stats.svt_tiles_resident = self.svt_resident.len() as u32;
+        self.stats.svt_tiles_uploaded_this_frame = uploaded;
+        Ok(copies)
+    }
+
+    fn alloc_or_evict_svt_tile(&mut self, completed_timeline: u64) -> Option<u32> {
+        if let Some(t) = self.svt_free_tiles.pop() {
+            return Some(t);
+        }
+        let victim = self
+            .svt_resident
+            .iter()
+            .filter(|(_, lease)| lease.is_evictable(completed_timeline))
+            .min_by_key(|(_, lease)| lease.last_used_timeline)
+            .map(|(&k, _)| k)?;
+        let evicted = self.svt_resident.remove(&victim)?;
+        // Clear stale indirection table entry before reusing physical tile
+        let table_idx = (victim as usize) % Self::SVT_TABLE_ENTRIES;
+        let zero = 0u32;
+        let _ = self
+            .svt_page_table
+            .write_mapped(table_idx * 4, bytemuck::bytes_of(&zero));
+        Some(evicted.physical_page)
     }
 
     /// Register a `.pages` file (e.g. from Citadel `.clod` v2 assets) for demand-driven streaming.

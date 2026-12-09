@@ -9,10 +9,9 @@ struct GeometryPush {
     uint64_t materials_bda;
     uint64_t skin_mats_bda;
     uint64_t visible_indices_bda;
+    uint64_t feedback_bda;   // uint[32] GPU SVT virtual texture tile feedback + telemetry
     uint base_instance;
     uint outline_pass; // 0 = main geometry, 1 = backface hull outline
-    uint _p0;
-    uint _p1;
 };
 
 [[vk::push_constant]] ConstantBuffer<GeometryPush> pc;
@@ -281,6 +280,21 @@ FsOut fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
                 discard;
             }
             albedo *= srgbToLinear(tex.rgb);
+
+            // UE5 SVT-style GPU Streaming Virtual Texture Feedback (subsampled 8×8 pixel grid -> near-zero atomic cost!)
+            if (pc.feedback_bda != 0 && pc.outline_pass == 0u) {
+                uint2 px = uint2(inp.clip_pos.xy);
+                if (((px.x | px.y) & 7u) == 0u) {
+                    float2 duv = max(abs(ddx(inp.uv)), abs(ddy(inp.uv))) * 1024.0;
+                    uint req_mip = clamp(uint(floor(log2(max(max(duv.x, duv.y), 1.0)))), 0u, 4u);
+                    uint2 tile = uint2(frac(inp.uv) * 4.0) & 3u; // 4×4 virtual 256px tiles per 1K texture
+                    uint tile_key = ((mat.tex_slots.x & 0x3FFu) << 10u) | ((req_mip & 7u) << 4u) | (tile.y << 2u) | tile.x;
+                    uint* fb = (uint*)pc.feedback_bda;
+                    uint prev = 0;
+                    InterlockedAdd(fb[10], 1u, prev);
+                    fb[12u + (prev & 15u)] = tile_key;
+                }
+            }
         }
         if (mat.tex_slots.w != 0xFFFFFFFFu) {
             float4 orm = gTextures[NonUniformResourceIndex(mat.tex_slots.w)].Sample(gSamplers[0], inp.uv);

@@ -31,6 +31,10 @@ use engine_assets::{
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_mover::MoverComponent;
 use engine_physics::{BodyKind, PhysicsBodySpawn};
+use engine_procgen::{
+    BiomeLayerRule, FoliageRecipe, GeologyRecipe, bake_cluster_lod_and_voxels, evaluate_pcg_chunk,
+    generate_high_precision_rock, generate_high_precision_tree, write_virtual_pages_package,
+};
 use engine_runtime::{EngineRuntime, NpcAgent};
 use engine_uaf::{MotionBank, UafInstance};
 use engine_world::{ChunkBlueprint, EntitySpawnDesc, LightComponent, LightKind};
@@ -577,6 +581,129 @@ pub fn build_kovir_scene(
         },
     );
 
+    // =========================================================================
+    // 2B. HIGH-PRECISION `engine-procgen` BOTANICAL 3D TREES, 3D VORONOI CLIFFS & `.pages` BAKER!
+    //     UE5.6/5.7-style zero-alpha-card botanical fronds + 4-bone skeletal rigging + 3D Voronoi
+    //     brittle-fractured Crimson Ironstone & Basalt Crags + Morton Meshlets + 64 KiB `.pages`!
+    // =========================================================================
+    let mut r_spruce = FoliageRecipe::alpine_spruce("kovir_proc_spruce", 18.0, 0x51a7_3001);
+    r_spruce.whorl_count = 10;
+    r_spruce.branches_per_whorl = 5;
+    r_spruce.shoots_per_branch = 4;
+    let proc_spruce = generate_high_precision_tree(&r_spruce);
+
+    let mut r_pine = FoliageRecipe::scots_pine("kovir_proc_pine", 15.5, 0x51a7_3002);
+    r_pine.whorl_count = 8;
+    r_pine.branches_per_whorl = 5;
+    r_pine.shoots_per_branch = 4;
+    let proc_pine = generate_high_precision_tree(&r_pine);
+
+    let mut r_fir = FoliageRecipe::subalpine_fir("kovir_proc_fir", 16.5, 0x51a7_3003);
+    r_fir.whorl_count = 11;
+    r_fir.branches_per_whorl = 4;
+    r_fir.shoots_per_branch = 3;
+    let proc_fir = generate_high_precision_tree(&r_fir);
+
+    let proc_crimson_crag = generate_high_precision_rock(&GeologyRecipe::crimson_ironstone_cliff(
+        "kovir_voronoi_crimson_crag",
+        [15.0, 22.0, 13.0],
+        0x9910_0001,
+    ));
+    let proc_basalt_crag = generate_high_precision_rock(&GeologyRecipe::dark_basalt_crag(
+        "kovir_voronoi_basalt_crag",
+        [12.0, 18.0, 11.0],
+        0x9910_0002,
+    ));
+    let proc_granite_boulder = generate_high_precision_rock(&GeologyRecipe::granite_boulder(
+        "kovir_voronoi_granite_boulder",
+        2.4,
+        0x9910_0003,
+    ));
+
+    // Bake Nanite-style Morton Meshlets + 4×4×4 Sparse Voxel Bricks + 64 KiB `.pages` into temp dir
+    // and register with `GpuVirtualPageStreamer` for demand-driven GPU Transfer Queue streaming!
+    let proc_bake_dir = std::env::temp_dir().join("new_rust_engine_procgen");
+    let _ = std::fs::create_dir_all(&proc_bake_dir);
+    let mut proc_virtual_pkgs: Vec<(u32, std::path::PathBuf)> = Vec::new();
+    let baked_tree = bake_cluster_lod_and_voxels(&proc_spruce.unified_mesh, 96, true, 0.28);
+    let tree_pages = proc_bake_dir.join("proc_spruce.pages");
+    let tree_index = proc_bake_dir.join("proc_spruce.index");
+    if write_virtual_pages_package(&baked_tree, &tree_pages, &tree_index).is_ok() {
+        proc_virtual_pkgs.push((10, tree_pages));
+    }
+    let baked_crag = bake_cluster_lod_and_voxels(&proc_crimson_crag.mesh, 96, false, 0.0);
+    let crag_pages = proc_bake_dir.join("proc_crimson_crag.pages");
+    let crag_index = proc_bake_dir.join("proc_crimson_crag.index");
+    if write_virtual_pages_package(&baked_crag, &crag_pages, &crag_index).is_ok() {
+        proc_virtual_pkgs.push((11, crag_pages));
+    }
+
+    let proc_tree_meshes = [
+        reg.insert_named("kovir::proc_spruce", proc_spruce.unified_mesh),
+        reg.insert_named("kovir::proc_pine", proc_pine.unified_mesh),
+        reg.insert_named("kovir::proc_fir", proc_fir.unified_mesh),
+    ];
+    let proc_tree_voxels = [
+        reg.insert_named("kovir::proc_spruce_vox", proc_spruce.voxel_proxy_mesh),
+        reg.insert_named("kovir::proc_pine_vox", proc_pine.voxel_proxy_mesh),
+        reg.insert_named("kovir::proc_fir_vox", proc_fir.voxel_proxy_mesh),
+    ];
+
+    let t_vcrim_alb = reg.insert_named("kovir::vcrim_alb", proc_crimson_crag.albedo_tex);
+    let t_vcrim_nor = reg.insert_named("kovir::vcrim_nor", proc_crimson_crag.normal_tex);
+    let t_vcrim_orm = reg.insert_named("kovir::vcrim_orm", proc_crimson_crag.orm_tex);
+    let mat_voronoi_crimson = reg.insert_named(
+        "kovir::mat_voronoi_crimson",
+        MaterialAsset {
+            name: "Voronoi Crimson Ironstone Crag".into(),
+            shading: ShadingModel::Pbr,
+            base_color: [1.05, 0.88, 0.85, 1.0],
+            roughness: 0.82,
+            albedo_tex: Some(t_vcrim_alb),
+            normal_tex: Some(t_vcrim_nor),
+            orm_tex: Some(t_vcrim_orm),
+            alpine_biome: true,
+            ..Default::default()
+        },
+    );
+    let t_vbas_alb = reg.insert_named("kovir::vbas_alb", proc_basalt_crag.albedo_tex);
+    let t_vbas_nor = reg.insert_named("kovir::vbas_nor", proc_basalt_crag.normal_tex);
+    let t_vbas_orm = reg.insert_named("kovir::vbas_orm", proc_basalt_crag.orm_tex);
+    let mat_voronoi_basalt = reg.insert_named(
+        "kovir::mat_voronoi_basalt",
+        MaterialAsset {
+            name: "Voronoi Dark Alpine Basalt Crag".into(),
+            shading: ShadingModel::Pbr,
+            base_color: [0.82, 0.85, 0.90, 1.0],
+            roughness: 0.85,
+            albedo_tex: Some(t_vbas_alb),
+            normal_tex: Some(t_vbas_nor),
+            orm_tex: Some(t_vbas_orm),
+            alpine_biome: true,
+            ..Default::default()
+        },
+    );
+    let t_vgran_alb = reg.insert_named("kovir::vgran_alb", proc_granite_boulder.albedo_tex);
+    let t_vgran_nor = reg.insert_named("kovir::vgran_nor", proc_granite_boulder.normal_tex);
+    let t_vgran_orm = reg.insert_named("kovir::vgran_orm", proc_granite_boulder.orm_tex);
+    let mat_voronoi_granite = reg.insert_named(
+        "kovir::mat_voronoi_granite",
+        MaterialAsset {
+            name: "Voronoi Alpine Granite Talus".into(),
+            shading: ShadingModel::Pbr,
+            base_color: [0.86, 0.86, 0.88, 1.0],
+            roughness: 0.84,
+            albedo_tex: Some(t_vgran_alb),
+            normal_tex: Some(t_vgran_nor),
+            orm_tex: Some(t_vgran_orm),
+            alpine_biome: true,
+            ..Default::default()
+        },
+    );
+    let m_voronoi_crimson = reg.insert_named("kovir::m_voronoi_crimson", proc_crimson_crag.mesh);
+    let m_voronoi_basalt = reg.insert_named("kovir::m_voronoi_basalt", proc_basalt_crag.mesh);
+    let m_voronoi_granite = reg.insert_named("kovir::m_voronoi_granite", proc_granite_boulder.mesh);
+
     // Skeletal 4-Bone `.clod` v2 Imperial Pine (accent ancient pines) + Blossom Fern + Boulder + Tree Stump!
     let mut pine_wood_m = load_clod_raw("citadel/imperial_pine_wood.clod", 1)?;
     let mut pine_leaf_m = load_clod_raw("citadel/imperial_pine_canopy.clod", 2)?;
@@ -607,6 +734,11 @@ pub fn build_kovir_scene(
         "kovir::stump_clod",
         load_clod_raw("environments/tree_stump_01/tree_stump_01.clod", 5)?,
     );
+    drop(load_clod_raw);
+    for (uid, ppath) in proc_virtual_pkgs {
+        engine.render_thread.register_virtual_package(uid, ppath);
+        engine.registered_virtual_units.push(uid);
+    }
 
     // Load Poly Haven CC0 photogrammetry `fir_sapling` (3 distinct 3D conifer variants rigged with 4-bone skeletal wind!)
     let fir_gltf = load_gltf_scene_with_options(
@@ -1068,6 +1200,96 @@ pub fn build_kovir_scene(
                     }
                 }
             }
+
+            // UE5-PCG Ecological Biome Scatter (`engine_procgen::evaluate_pcg_chunk`):
+            // Places high-precision 3D botanical Scots Pines & Alpine Spruces on rocky ridges +
+            // Voronoi brittle-fractured Granite Talus boulders at cliff feet across the core valley!
+            if gx.abs() <= 4 && gz.abs() <= 4 {
+                let pcg_rules = [
+                    BiomeLayerRule {
+                        layer_id: 0, // Rocky ridge high-precision 3D botanical conifer
+                        min_altitude: 16.0,
+                        max_altitude: 138.0,
+                        min_normal_y: 0.44,
+                        max_normal_y: 0.78,
+                        min_shore_dist: 6.0,
+                        competition_radius: 26.0,
+                        scale_range: [0.85, 1.25],
+                        candidates_per_chunk: 12,
+                    },
+                    BiomeLayerRule {
+                        layer_id: 1, // Cliff-base Voronoi fractured granite talus boulder
+                        min_altitude: 3.0,
+                        max_altitude: 160.0,
+                        min_normal_y: 0.36,
+                        max_normal_y: 0.72,
+                        min_shore_dist: 1.5,
+                        competition_radius: 20.0,
+                        scale_range: [0.75, 1.85],
+                        candidates_per_chunk: 12,
+                    },
+                ];
+                let chunk_seed = ((gx as i64 as u64).wrapping_mul(73_856_093))
+                    ^ ((gz as i64 as u64).wrapping_mul(19_349_663))
+                    ^ 0x7a1c_beef;
+                let placements = evaluate_pcg_chunk(
+                    ox,
+                    oz,
+                    chunk_sz,
+                    &pcg_rules,
+                    chunk_seed,
+                    kovir_height,
+                    kovir_normal,
+                    river_signed_dist,
+                    |x, z| {
+                        valdrest_town_blend(x, z) > 0.30
+                            || peninsula_fort_blend(x, z) > 0.65
+                            || (x - 198.0).hypot(z - 276.0) < 16.0
+                            || ((z + 128.0).abs() < 14.0 && (x - river_center_x(-128.0)).abs() < 72.0)
+                    },
+                );
+                for pl in placements {
+                    let rot = Quat::from_rotation_y(pl.yaw);
+                    if pl.layer_id == 0 {
+                        let vi = pl.variant % proc_tree_meshes.len();
+                        let pos = DVec3::new(pl.position.x as f64, (pl.position.y - 0.5) as f64, pl.position.z as f64);
+                        bp.detail_entities.push(EntitySpawnDesc {
+                            name: format!("Kovir ProcGen Botanical Tree ({gx},{gz})"),
+                            world_position: pos,
+                            rotation: rot,
+                            scale: Vec3::splat(pl.scale),
+                            bounds_radius: 11.0 * pl.scale,
+                            tags: foliage_tags,
+                            mesh: proc_tree_meshes[vi].id,
+                            material: if vi == 1 { mat_spruce_olive.id } else { mat_spruce_emerald.id },
+                            ..Default::default()
+                        });
+                        bp.proxy_entities.push(EntitySpawnDesc {
+                            name: format!("Kovir ProcGen Voxel Tree ({gx},{gz})"),
+                            world_position: pos,
+                            rotation: rot,
+                            scale: Vec3::splat(pl.scale),
+                            bounds_radius: 11.0 * pl.scale,
+                            tags: voxel_tags,
+                            mesh: proc_tree_voxels[vi].id,
+                            material: mat_voxel_spruce.id,
+                            ..Default::default()
+                        });
+                    } else {
+                        bp.detail_entities.push(EntitySpawnDesc {
+                            name: format!("Kovir Voronoi Granite Talus ({gx},{gz})"),
+                            world_position: DVec3::new(pl.position.x as f64, (pl.position.y - 0.55) as f64, pl.position.z as f64),
+                            rotation: rot,
+                            scale: Vec3::splat(pl.scale),
+                            bounds_radius: 3.4 * pl.scale,
+                            tags: static_tags | EntityTags::CLUSTER_LOD,
+                            mesh: m_voronoi_granite.id,
+                            material: mat_voronoi_granite.id,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1186,6 +1408,48 @@ pub fn build_kovir_scene(
             static_tags,
             also_px,
         );
+    }
+    // High-Precision 3D Voronoi Brittle-Fractured Crimson Ironstone & Dark Basalt Hero Crags
+    // generated by `engine-procgen::generate_high_precision_rock` (5,120 crisp faceted tris + procedural PBR!)
+    for (ci, &(cx, cz, yaw, sc, is_crimson)) in [
+        (242.0f32, 168.0f32, 0.42f32, 1.35f32, true),
+        (264.0, 52.0, 1.25, 1.55, true),
+        (252.0, -76.0, 2.08, 1.65, true),
+        (216.0, -192.0, -0.88, 1.50, true),
+        (124.0, -278.0, 0.64, 1.75, true),
+        (-28.0, -334.0, 1.92, 1.80, false),
+        (-188.0, -312.0, -1.42, 1.65, false),
+        (192.0, 246.0, 0.78, 0.55, true),  // Sharp crimson outcrop near foreground cliff overlook!
+        (-236.0, -84.0, 2.35, 1.45, false),
+        (-268.0, 74.0, -0.52, 1.50, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cy = kovir_height(cx, cz);
+        let mesh_id = if is_crimson {
+            m_voronoi_crimson.id
+        } else {
+            m_voronoi_basalt.id
+        };
+        let mat_id = if is_crimson {
+            mat_voronoi_crimson.id
+        } else {
+            mat_voronoi_basalt.id
+        };
+        let desc = EntitySpawnDesc {
+            name: format!("Kovir Voronoi ProcGen Crag {ci}"),
+            world_position: DVec3::new(cx as f64, (cy - 4.0 * sc) as f64, cz as f64),
+            rotation: Quat::from_rotation_y(yaw),
+            scale: Vec3::splat(sc),
+            bounds_radius: 26.0 * sc,
+            tags: static_tags | EntityTags::CLUSTER_LOD,
+            mesh: mesh_id,
+            material: mat_id,
+            ..Default::default()
+        };
+        push_bp_proxy(chunk_sz, &mut bps, desc.clone());
+        push_bp_detail(chunk_sz, &mut bps, desc);
     }
     // Scatter mossy alpine rocks around the foreground cliff ledge & river shoreline
     for k in 0..24usize {

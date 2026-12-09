@@ -1,7 +1,16 @@
-//! Modular Shadow Algorithm (`ShadowAlgorithm`).
-//! Renders 2-Cascade Reverse-Z Directional Sun/Moon Shadow Maps (Near ±100m + Far ±720m covering
-//! distant detail chunks AND low-poly HLOD proxies!) using parallel Worker Secondary Command Buffers,
-//! then computes a pre-shade `[0, 1]` `ShadowMaskSlot` via Compute 12-tap Poisson PCF.
+//! Modular Virtual Shadow Map (VSM) + Far-Horizon Shadow Algorithm (`ShadowAlgorithm`).
+//!
+//! 1. Renders Near (±100m) & Far (±720m) directional shadow depth cascades using GPU-culled
+//!    parallel Worker Secondary Command Buffers.
+//! 2. `VsmMarkVisiblePagesPass`: 8×8 shared-memory 320-bit bitmask marking ONLY virtual shadow
+//!    pages (5 clipmap levels × 8×8 pages) overlapping visible pixels on screen!
+//! 3. `VsmAllocatePhysicalPagesPass`: Cross-frame persistent 128-slot physical shadow page cache
+//!    (`vsm_tags_buf[128]` -> `vsm_mapping_buf[320]` + `vsm_dirty_buf[128]`), tracking exact
+//!    cache hit rates and dirty update budget (`<= 48` pages/frame)!
+//! 4. `VsmPopulateDirtyPagesPass`: Populates ONLY dirty/newly-allocated `128×128` tiles into the
+//!    persistent `2048×1024` R32F VSM Physical Page Pool Atlas (`16×8 = 128` tiles).
+//! 5. `ShadowMaskResolvePass`: Continuous 5-level VSM clipmap lookup with 9-tap rotated PCF
+//!    blending smoothly into Far Cascade 1 (±720m)!
 
 use anyhow::Result;
 use ash::vk;
@@ -12,7 +21,8 @@ use engine_render_core::{
     modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{
-    DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT, SecondaryRecorder,
+    BufferBarrierDesc, DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT,
+    SecondaryRecorder,
 };
 use std::sync::Mutex;
 
@@ -29,17 +39,62 @@ struct ShadowDepthPush {
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct ShadowMaskPush {
+struct VsmMarkPush {
     camera_bda: u64,
+    vsm_frame_bda: u64,
+    vsm_wanted_bda: u64,
     gbuf_pos_slot: u32,
-    gbuf_nrm_slot: u32,
-    shadow_map_slot: u32,
-    shadow_map_far_slot: u32,
-    out_shadow_mask_slot: u32,
     width: u32,
     height: u32,
     _pad0: u32,
 }
+const _: () = assert!(std::mem::size_of::<VsmMarkPush>() == 40);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct VsmAllocPush {
+    vsm_frame_bda: u64,
+    vsm_wanted_bda: u64,
+    vsm_tags_bda: u64,
+    vsm_mapping_bda: u64,
+    vsm_dirty_bda: u64,
+    vsm_args_bda: u64,
+    stats_bda: u64,
+}
+const _: () = assert!(std::mem::size_of::<VsmAllocPush>() == 56);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct VsmPopPush {
+    camera_bda: u64,
+    vsm_frame_bda: u64,
+    vsm_dirty_bda: u64,
+    vsm_args_bda: u64,
+    shadow_map_near_slot: u32,
+    shadow_map_far_slot: u32,
+    out_vsm_pool_slot: u32,
+    _pad0: u32,
+}
+const _: () = assert!(std::mem::size_of::<VsmPopPush>() == 48);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct ShadowMaskPush {
+    camera_bda: u64,
+    vsm_frame_bda: u64,
+    vsm_mapping_bda: u64,
+    gbuf_pos_slot: u32,
+    gbuf_nrm_slot: u32,
+    shadow_map_slot: u32,
+    shadow_map_far_slot: u32,
+    vsm_pool_slot: u32,
+    out_shadow_mask_slot: u32,
+    width: u32,
+    height: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+const _: () = assert!(std::mem::size_of::<ShadowMaskPush>() == 64);
 
 pub struct DirectionalShadowAlgorithm;
 
@@ -150,7 +205,7 @@ impl DirectionalShadowAlgorithm {
 
 impl ShadowAlgorithm for DirectionalShadowAlgorithm {
     fn name(&self) -> &'static str {
-        "render-shadow::DirectionalShadowAlgorithm"
+        "render-shadow::VirtualShadowMapAlgorithm"
     }
 
     fn build_shadow_passes(
@@ -161,6 +216,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
     ) -> Result<()> {
         let smap_id = bb.shadow_map.expect("shadow_map registered");
         let smap_far_id = bb.shadow_map_far.expect("shadow_map_far registered");
+        let vsm_pool_id = bb.vsm_pool.expect("vsm_pool registered");
         let smask_id = bb.shadow_mask.expect("shadow_mask registered");
         let pos_id = bb.gbuf_pos.expect("gbuf_pos registered");
         let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
@@ -171,7 +227,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         let inst_bda = fb.instances_buf.device_address;
         let skin_bda = fb.skins_buf.device_address;
 
-        // 1. Cascade 0 (Near ±100m): GPU-culled via `indirect_near_buf` + `visible_near_buf`!
+        // 1. Cascade 0 (Near ±100m) + Cascade 1 (Far ±720m) backing directional depth maps
         let near_casters: Vec<_> = env
             .gpu_scene
             .draw_batches
@@ -194,7 +250,6 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             skin_bda,
         );
 
-        // 2. Cascade 1 (Far ±720m): GPU-culled via `indirect_far_buf` + `visible_far_buf` (includes HLOD proxies!)
         let far_casters: Vec<_> = env
             .gpu_scene
             .draw_batches
@@ -217,19 +272,129 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             skin_bda,
         );
 
-        // 3. Pre-shade 2-Cascade PCF ShadowMaskSlot Compute Pass
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
-        let pc = ShadowMaskPush {
+
+        // 2. VSM Stage A: Mark visible screen-space virtual shadow pages into 320-bit bitmask!
+        let mark_pc = VsmMarkPush {
             camera_bda: cam_bda,
+            vsm_frame_bda: fb.vsm_frame_buf.device_address,
+            vsm_wanted_bda: fb.vsm_wanted_buf.device_address,
+            gbuf_pos_slot: rdg.image_info(pos_id).sampled_slot,
+            width: w,
+            height: h,
+            _pad0: 0,
+        };
+        rdg.add_pass(
+            "VsmMarkVisiblePagesPass",
+            vec![(pos_id, RdgUsage::ShaderSampledRead)],
+            RdgPassKind::Compute {
+                pipeline: env.gpu_scene.pipelines.vsm_mark,
+                push_constants: bytemuck::bytes_of(&mark_pc).to_vec(),
+                groups: [w.div_ceil(8), h.div_ceil(8), 1],
+            },
+            true,
+        );
+        rdg.add_pass(
+            "VsmMarkToAllocBarrier",
+            vec![],
+            RdgPassKind::BufferBarrier {
+                barriers: vec![BufferBarrierDesc {
+                    buffer: fb.vsm_wanted_buf.handle,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+                }],
+            },
+            true,
+        );
+
+        // 3. VSM Stage B: Cross-Frame Physical Page Cache Allocator (128 physical tiles!)
+        let alloc_pc = VsmAllocPush {
+            vsm_frame_bda: fb.vsm_frame_buf.device_address,
+            vsm_wanted_bda: fb.vsm_wanted_buf.device_address,
+            vsm_tags_bda: env.gpu_scene.vsm_tags_buf.device_address,
+            vsm_mapping_bda: env.gpu_scene.vsm_mapping_buf.device_address,
+            vsm_dirty_bda: env.gpu_scene.vsm_dirty_buf.device_address,
+            vsm_args_bda: env.gpu_scene.vsm_args_buf.device_address,
+            stats_bda: fb.feedback_buf.device_address,
+        };
+        rdg.add_pass(
+            "VsmAllocatePhysicalPagesPass",
+            vec![],
+            RdgPassKind::Compute {
+                pipeline: env.gpu_scene.pipelines.vsm_allocate,
+                push_constants: bytemuck::bytes_of(&alloc_pc).to_vec(),
+                groups: [1, 1, 1],
+            },
+            true,
+        );
+        let compute_rw_bar = |buf: vk::Buffer| BufferBarrierDesc {
+            buffer: buf,
+            offset: 0,
+            size: vk::WHOLE_SIZE,
+            src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+            src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+            dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+        };
+        rdg.add_pass(
+            "VsmAllocToPopulateBarrier",
+            vec![],
+            RdgPassKind::BufferBarrier {
+                barriers: vec![
+                    compute_rw_bar(env.gpu_scene.vsm_mapping_buf.handle),
+                    compute_rw_bar(env.gpu_scene.vsm_dirty_buf.handle),
+                    compute_rw_bar(env.gpu_scene.vsm_args_buf.handle),
+                ],
+            },
+            true,
+        );
+
+        // 4. VSM Stage C: Populate ONLY newly-allocated/dirty `128×128` physical tiles (budget <= 48/frame)!
+        let pop_pc = VsmPopPush {
+            camera_bda: cam_bda,
+            vsm_frame_bda: fb.vsm_frame_buf.device_address,
+            vsm_dirty_bda: env.gpu_scene.vsm_dirty_buf.device_address,
+            vsm_args_bda: env.gpu_scene.vsm_args_buf.device_address,
+            shadow_map_near_slot: rdg.image_info(smap_id).sampled_slot,
+            shadow_map_far_slot: rdg.image_info(smap_far_id).sampled_slot,
+            out_vsm_pool_slot: rdg.image_info(vsm_pool_id).storage_slot,
+            _pad0: 0,
+        };
+        rdg.add_pass(
+            "VsmPopulateDirtyPagesPass",
+            vec![
+                (smap_id, RdgUsage::DepthAttachmentReadOnly),
+                (smap_far_id, RdgUsage::DepthAttachmentReadOnly),
+                (vsm_pool_id, RdgUsage::ComputeStorageWrite),
+            ],
+            RdgPassKind::Compute {
+                pipeline: env.gpu_scene.pipelines.vsm_populate,
+                push_constants: bytemuck::bytes_of(&pop_pc).to_vec(),
+                groups: [16, 16, 48],
+            },
+            false,
+        );
+
+        // 5. VSM Stage D: Continuous 5-Level VSM Physical Pool + Far-Horizon ShadowMask Resolve!
+        let mask_pc = ShadowMaskPush {
+            camera_bda: cam_bda,
+            vsm_frame_bda: fb.vsm_frame_buf.device_address,
+            vsm_mapping_bda: env.gpu_scene.vsm_mapping_buf.device_address,
             gbuf_pos_slot: rdg.image_info(pos_id).sampled_slot,
             gbuf_nrm_slot: rdg.image_info(nrm_id).sampled_slot,
             shadow_map_slot: rdg.image_info(smap_id).sampled_slot,
             shadow_map_far_slot: rdg.image_info(smap_far_id).sampled_slot,
+            vsm_pool_slot: rdg.image_info(vsm_pool_id).sampled_slot,
             out_shadow_mask_slot: rdg.image_info(smask_id).storage_slot,
             width: w,
             height: h,
             _pad0: 0,
+            _pad1: 0,
         };
         rdg.add_pass(
             "ShadowMaskResolvePass",
@@ -238,11 +403,12 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 (nrm_id, RdgUsage::ShaderSampledRead),
                 (smap_id, RdgUsage::DepthAttachmentReadOnly),
                 (smap_far_id, RdgUsage::DepthAttachmentReadOnly),
+                (vsm_pool_id, RdgUsage::ShaderSampledRead),
                 (smask_id, RdgUsage::ComputeStorageWrite),
             ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.shadow_mask,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                push_constants: bytemuck::bytes_of(&mask_pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],
             },
             false,

@@ -79,6 +79,56 @@ static const uint SHADING_WATER   = 3u;
 static const uint SHADING_EMITTER = 4u;
 static const uint SHADING_TERRAIN = 5u;
 
+// =============================================================================
+// Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap ABI (UE5 / render_lab)
+// 5 clipmap levels × (8×8 = 64) virtual pages = 320 virtual pages, backed by
+// 128 physical 128×128 pages in a 2048×1024 R32F Physical Shadow Page Pool!
+// =============================================================================
+static const uint VSM_LEVELS = 5u;
+static const uint VSM_GRID_SIDE = 8u;
+static const uint VSM_PAGE_TEXELS = 128u;
+static const uint VSM_TOTAL_PAGES = 320u; // 5 * 8 * 8
+static const uint VSM_POOL_CAPACITY = 128u;
+static const uint VSM_POOL_TILES_X = 16u; // 16 * 128 = 2048 wide, 8 * 128 = 1024 tall
+
+struct GpuVsmFrame {
+    float4x4 world_to_sun;     // rows: light_right, light_up, light_toward_sky (world meters!)
+    int4 levels[5];            // xy: abs integer page origin, z: asint(page_width_m), w: light_dir_hash
+    uint4 limits;              // x: 8 (grid_side), y: 128 (page_texels), z: 128 (pool_cap), w: update_budget
+    float4 view_center;        // xy: camera light-space XY (m), z: focus_near_sun_z, w: focus_far_sun_z
+    float4 cascade_params;     // x: near_eye_dist, y: near_far, z: far_eye_dist, w: far_far
+};
+
+float vsmPageWidth(GpuVsmFrame f, uint l) {
+    return asfloat(f.levels[l].z);
+}
+
+uint vsmPageId(GpuVsmFrame f, int2 abs_page, uint l) {
+    int2 p = abs_page - f.levels[l].xy;
+    int n = int(f.limits.x);
+    if (p.x < 0 || p.y < 0 || p.x >= n || p.y >= n) return 0xFFFFFFFFu;
+    return l * uint(n * n) + uint(p.y) * uint(n) + uint(p.x);
+}
+
+uint vsmFirstLevel(GpuVsmFrame f, float2 light_xy) {
+    float edge = float(f.limits.x) * 0.5 - 0.75;
+    [unroll]
+    for (uint l = 0u; l + 1u < VSM_LEVELS; ++l) {
+        float2 d = abs(light_xy - f.view_center.xy) / max(vsmPageWidth(f, l), 1.0);
+        if (max(d.x, d.y) < edge) return l;
+    }
+    return VSM_LEVELS - 1u;
+}
+
+bool vsmPageCoords(GpuVsmFrame f, float2 light_xy, uint l, out int2 local_page, out float2 page_uv) {
+    float pw = max(vsmPageWidth(f, l), 1.0);
+    float2 pf = light_xy / pw - float2(f.levels[l].xy);
+    local_page = int2(floor(pf));
+    page_uv = frac(pf);
+    int n = int(f.limits.x);
+    return local_page.x >= 0 && local_page.y >= 0 && local_page.x < n && local_page.y < n;
+}
+
 float3 srgbToLinear(float3 c) {
     return pow(max(c, 0.0), 2.2);
 }

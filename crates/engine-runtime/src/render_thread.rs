@@ -320,15 +320,8 @@ fn execute_render_frame(
 
     let t0 = Instant::now();
 
-    // 1. Tick 64 KiB GPU Virtual Page Streamer -> produces Dedicated Transfer Queue DMA copies
-    let completed_tl = device.completed_graphics_timeline()?;
-    let cur_tl = device
-        .graphics_timeline_value
-        .load(std::sync::atomic::Ordering::Relaxed)
-        + 1;
-    let transfer_copies = vstreamer.tick(requested_virtual_units, cur_tl, completed_tl)?;
-
-    // 2. Upload frame Camera / Instances / 64B Lights / Materials / Skin Matrices into BDA buffers
+    // 1. Upload frame Camera / VSM Clipmap / Instances / 64B Lights / Materials / Skin Matrices
+    //    AND collect zero-stall retired `N - 2` GPU->CPU feedback (Hi-Z, VSM, SVT, Cluster-LOD)!
     gpu_scene.prepare_frame(
         frame_slot,
         snapshot,
@@ -336,6 +329,49 @@ fn execute_render_frame(
         config.taa_blend,
         config.denoise_mode as u32,
     )?;
+
+    // 2. Tick 64 KiB GPU Virtual Geometry & SVT Virtual Texture Streamer with work-conserving quota sharing!
+    let completed_tl = device.completed_graphics_timeline()?;
+    let cur_tl = device
+        .graphics_timeline_value
+        .load(std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    let gpu_fb = gpu_scene.last_gpu_feedback;
+    let mut combined_units = requested_virtual_units.to_vec();
+    for (word_i, &word) in gpu_fb.cluster_unit_mask().iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        for bit in 0..32u32 {
+            if (word & (1u32 << bit)) != 0 {
+                let unit_id = (word_i as u32) * 32 + bit;
+                if !combined_units.contains(&unit_id) {
+                    combined_units.push(unit_id);
+                }
+            }
+        }
+    }
+    let mut transfer_copies = vstreamer.tick(&combined_units, cur_tl, completed_tl)?;
+    let svt_budget = vstreamer
+        .budget
+        .max_upload_pages_per_frame
+        .saturating_sub(transfer_copies.len() as u32)
+        .max(8);
+    let svt_copies = vstreamer.tick_svt_feedback(
+        gpu_fb.svt_tile_keys(),
+        gpu_fb.svt_feedback_count(),
+        cur_tl,
+        completed_tl,
+        svt_budget,
+    )?;
+    transfer_copies.extend(svt_copies);
+    vstreamer.stats.frustum_visible = gpu_fb.frustum_visible();
+    vstreamer.stats.hiz_culled_pass1 = gpu_fb.hiz_culled_pass1();
+    vstreamer.stats.hiz_recovered_pass2 = gpu_fb.hiz_recovered_pass2();
+    vstreamer.stats.vsm_pages_requested = gpu_fb.vsm_requested();
+    vstreamer.stats.vsm_cache_hits = gpu_fb.vsm_cache_hits();
+    vstreamer.stats.vsm_dirty_updates = gpu_fb.vsm_dirty_updates();
+    vstreamer.stats.vsm_pool_used = gpu_fb.vsm_pool_used();
 
     // 3. Reset per-worker Vulkan CommandPools for this frame slot (lock-free)
     cmd_pools.reset_frame_slot(frame_slot)?;
@@ -365,7 +401,7 @@ fn execute_render_frame(
         vk::ImageLayout::UNDEFINED,
     ));
     bb.depth_reverse_z = Some(rdg.register_image(
-        FrameRenderTargets::as_rdg_resource(&t.depth, 0, 0),
+        FrameRenderTargets::as_rdg_resource(&t.depth, s.depth_s, 0),
         vk::ImageLayout::UNDEFINED,
     ));
     bb.motion_vectors = Some(rdg.register_image(
@@ -379,6 +415,10 @@ fn execute_render_frame(
     bb.shadow_map_far = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.shadow_map_far, s.shadow_map_far_s, 0),
         vk::ImageLayout::UNDEFINED,
+    ));
+    bb.vsm_pool = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.vsm_pool, s.vsm_pool_s, s.vsm_pool_u),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     ));
     bb.shadow_mask = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.shadow_mask, s.shadow_mask_s, s.shadow_mask_u),

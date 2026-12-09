@@ -4,6 +4,7 @@ members = [
     "crates/engine-core",
     "crates/engine-jobs",
     "crates/engine-assets",
+    "crates/engine-procgen",
     "crates/engine-world",
     "crates/engine-physics",
     "crates/engine-mover",
@@ -63,6 +64,7 @@ windows-sys = { version = "0.61", features = [
 engine-core = { path = "crates/engine-core" }
 engine-jobs = { path = "crates/engine-jobs" }
 engine-assets = { path = "crates/engine-assets" }
+engine-procgen = { path = "crates/engine-procgen" }
 engine-world = { path = "crates/engine-world" }
 engine-physics = { path = "crates/engine-physics" }
 engine-mover = { path = "crates/engine-mover" }

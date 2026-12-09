@@ -20,14 +20,16 @@ pub mod shaders {
 }
 
 pub use blackboard::{RenderBlackboard, RenderImageResource};
-pub use gpu_scene::{FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, RenderPipelines};
+pub use gpu_scene::{
+    FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout, RenderPipelines,
+};
 pub use modules::{
     DenoiseMode, DenoiserBackend, LightingAlgorithm, ModularRenderPipeline, PostProcessStage,
     RenderConfig, RenderModule, RenderStage, ShadowAlgorithm,
 };
 pub use rdg::{RdgBuildContext, RdgBuilder, RdgCompileReport, RdgImageId, RdgPassKind, RdgUsage};
 pub use snapshot::{
-    CameraSnapshot, ExtractedRenderItem, GpuCamera, GpuDrawInstance, GpuLight, GpuMaterial,
-    GpuVertex, RenderSnapshot, extract_snapshot,
+    CameraSnapshot, ExtractedRenderItem, GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuLight,
+    GpuMaterial, GpuVertex, GpuVsmFrame, RenderSnapshot, extract_snapshot,
 };
 pub use streaming::{GpuStreamStats, GpuVirtualPageStreamer, VirtualStreamBudget};

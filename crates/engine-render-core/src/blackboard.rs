@@ -27,6 +27,7 @@ pub struct RenderBlackboard {
     pub motion_vectors: Option<RdgImageId>,
     pub shadow_map: Option<RdgImageId>,
     pub shadow_map_far: Option<RdgImageId>,
+    pub vsm_pool: Option<RdgImageId>,
     pub shadow_mask: Option<RdgImageId>,
     pub raw_direct: Option<RdgImageId>,
     pub raw_indirect: Option<RdgImageId>,

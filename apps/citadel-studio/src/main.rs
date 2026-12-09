@@ -254,6 +254,13 @@ fn run_benchmark(
     let mut sum_migrations = 0u64;
     let mut sum_chunks_loaded = 0u64;
     let mut sum_chunks_unloaded = 0u64;
+    let mut sum_frustum_vis = 0u64;
+    let mut sum_hiz_culled = 0u64;
+    let mut sum_hiz_recovered = 0u64;
+    let mut sum_vsm_req = 0u64;
+    let mut sum_vsm_hits = 0u64;
+    let mut sum_vsm_dirty = 0u64;
+    let mut last_stream = engine_render_core::GpuStreamStats::default();
 
     for f in 0..frames {
         let progress = f as f32 / frames.max(1) as f32;
@@ -273,6 +280,14 @@ fn run_benchmark(
         sum_migrations += engine.world.last_streaming_stats.migrations_this_frame as u64;
         sum_chunks_loaded += engine.world.last_streaming_stats.chunks_loaded_this_frame as u64;
         sum_chunks_unloaded += engine.world.last_streaming_stats.chunks_unloaded_this_frame as u64;
+        let gs = out.metrics.gpu_stream;
+        sum_frustum_vis += gs.frustum_visible as u64;
+        sum_hiz_culled += gs.hiz_culled_pass1 as u64;
+        sum_hiz_recovered += gs.hiz_recovered_pass2 as u64;
+        sum_vsm_req += gs.vsm_pages_requested as u64;
+        sum_vsm_hits += gs.vsm_cache_hits as u64;
+        sum_vsm_dirty += gs.vsm_dirty_updates as u64;
+        last_stream = gs;
     }
     // Wait for all in-flight pipelined frames to complete on GPU before stopping the benchmark clock!
     engine.flush_gpu()?;
@@ -285,6 +300,17 @@ fn run_benchmark(
     let avg_rhi = sum_rhi / n;
     let avg_gpu_wait = sum_gpu_wait / n;
     let avg_tris = sum_tris as f64 / n;
+    let net_hiz_culled = sum_hiz_culled.saturating_sub(sum_hiz_recovered);
+    let hiz_cull_pct = if sum_frustum_vis > 0 {
+        (net_hiz_culled as f64 * 100.0) / sum_frustum_vis as f64
+    } else {
+        0.0
+    };
+    let vsm_hit_pct = if sum_vsm_req > 0 {
+        (sum_vsm_hits as f64 * 100.0) / sum_vsm_req as f64
+    } else {
+        0.0
+    };
     println!("=== Benchmark Results ({frames} frames, pipelined GT||RT||RHI||GPU, zero readback) ===");
     println!("Wall Throughput : {:.1} FPS ({:.2} ms/frame over {:.2}s)", wall_fps, wall_s * 1000.0 / n, wall_s);
     println!(
@@ -292,6 +318,29 @@ fn run_benchmark(
         avg_gt, avg_rt, avg_rhi, avg_gpu_wait
     );
     println!("Geometry Load   : {:.2}M tris/frame (main pass) | {:.2}M tris/frame (main + shadow)", avg_tris / 1e6, avg_tris * 2.0 / 1e6);
+    println!(
+        "Two-Pass Hi-Z   : FrustumVis {:.0}/f | Pass1 Culled {:.0}/f | Pass2 Recovered {:.0}/f | Net Occluded {:.1}%",
+        sum_frustum_vis as f64 / n,
+        sum_hiz_culled as f64 / n,
+        sum_hiz_recovered as f64 / n,
+        hiz_cull_pct
+    );
+    println!(
+        "VSM Clipmaps    : Req {:.1}/f | Cache Hit {:.1}% | Dirty Updates {:.1}/f | Physical Pool {}/128",
+        sum_vsm_req as f64 / n,
+        vsm_hit_pct,
+        sum_vsm_dirty as f64 / n,
+        last_stream.vsm_pool_used
+    );
+    println!(
+        "GPU Streaming   : Geom Pages {}/{} (uploaded {}) | SVT Tiles {}/256 (hits {}, reqs {}/f)",
+        last_stream.pages_resident,
+        last_stream.pool_pages_total,
+        last_stream.total_pages_uploaded,
+        last_stream.svt_tiles_resident,
+        last_stream.svt_cache_hits,
+        last_stream.svt_feedback_requests
+    );
     println!(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
         sum_migrations, sum_chunks_loaded, sum_chunks_unloaded, sum_contacts

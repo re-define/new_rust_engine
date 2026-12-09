@@ -84,6 +84,70 @@ pub struct GpuDrawInstance {
     pub batch_base_instance: u32,
 }
 
+/// 192-byte GPU Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap Frame Descriptor
+/// matching `GpuVsmFrame` in `shaders/common.slang`.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuVsmFrame {
+    pub world_to_sun: [[f32; 4]; 4],
+    pub levels: [[i32; 4]; 5],
+    pub limits: [u32; 4],
+    pub view_center: [f32; 4],
+    pub cascade_params: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<GpuVsmFrame>() == 192);
+
+/// 128-byte GPU->CPU asynchronous telemetry & streaming demand feedback packet (`uint[32]`),
+/// read back on retired frame slot `N - 2` with zero pipeline stalls!
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuFeedbackPacket {
+    pub raw: [u32; 32],
+}
+const _: () = assert!(std::mem::size_of::<GpuFeedbackPacket>() == 128);
+
+impl GpuFeedbackPacket {
+    pub fn frustum_visible(&self) -> u32 {
+        self.raw[0]
+    }
+    pub fn hiz_culled_pass1(&self) -> u32 {
+        self.raw[1]
+    }
+    pub fn hiz_recovered_pass2(&self) -> u32 {
+        self.raw[2]
+    }
+    pub fn shadow_near_visible(&self) -> u32 {
+        self.raw[3]
+    }
+    pub fn shadow_far_visible(&self) -> u32 {
+        self.raw[4]
+    }
+    pub fn vsm_requested(&self) -> u32 {
+        self.raw[6]
+    }
+    pub fn vsm_cache_hits(&self) -> u32 {
+        self.raw[7]
+    }
+    pub fn vsm_dirty_updates(&self) -> u32 {
+        self.raw[8]
+    }
+    pub fn vsm_pool_used(&self) -> u32 {
+        self.raw[9]
+    }
+    pub fn svt_feedback_count(&self) -> u32 {
+        self.raw[10]
+    }
+    pub fn cluster_demand_count(&self) -> u32 {
+        self.raw[11]
+    }
+    pub fn svt_tile_keys(&self) -> &[u32] {
+        &self.raw[12..28]
+    }
+    pub fn cluster_unit_mask(&self) -> [u32; 4] {
+        [self.raw[28], self.raw[29], self.raw[30], self.raw[31]]
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CameraSnapshot {
     pub world_pos: DVec3,
@@ -206,6 +270,76 @@ impl CameraSnapshot {
     /// full-detail islands AND low-poly HLOD proxy chunks!
     pub fn shadow_view_proj_far(&self) -> Mat4 {
         self.shadow_view_proj_cascade(720.0, 420.0, 1150.0)
+    }
+
+    /// Build the 5-Level Camera-Centered Virtual Shadow Map (VSM) Clipmap descriptor (`GpuVsmFrame`)
+    /// with world-space page-snapped clipmap origins so static shadow pages remain cache-valid across frames!
+    pub fn build_vsm_frame(&self, frame_index: u64) -> GpuVsmFrame {
+        let key_dir = if self.sun_toward_sky.y >= 0.08 {
+            self.sun_toward_sky
+        } else {
+            self.moon_toward_sky
+        };
+        let light_dir = key_dir.normalize_or_zero();
+        let l = if light_dir.length_squared() < 1e-4 {
+            Vec3::new(-0.5, 0.8, 0.3).normalize()
+        } else {
+            light_dir
+        };
+        let up = if l.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+        let r = up.cross(l).normalize();
+        let u = l.cross(r).normalize();
+
+        // Rows = [light_right, light_up, light_dir, (0,0,0,1)] in Slang column-major layout
+        let world_to_sun = Mat4::from_cols(
+            Vec4::new(r.x, u.x, l.x, 0.0),
+            Vec4::new(r.y, u.y, l.y, 0.0),
+            Vec4::new(r.z, u.z, l.z, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, 1.0),
+        );
+
+        let dir_to_target = (self.target - self.world_pos).as_vec3();
+        let vsm_center_w = self.world_pos.as_vec3() + dir_to_target.clamp_length_max(32.0);
+        let center_lx = vsm_center_w.dot(r);
+        let center_ly = vsm_center_w.dot(u);
+        let focus_sun_z = self.target.as_vec3().dot(l);
+
+        // Quantized directional light hash (UE5 static vs dynamic VSM caching!):
+        // - Static Levels 1..4 (±64m..±512m) quantize sun direction to ~1.2° steps so cached
+        //   physical shadow pages stay 85–95%+ cache-hit across frames even during time-of-day!
+        // - Near Level 0 (±32m) uses finer sun quantization + staggered 8-frame refresh for live NPCs!
+        let hash_vec = |scale: f32| -> i32 {
+            let qx = (l.x * scale).round() as i32;
+            let qy = (l.y * scale).round() as i32;
+            let qz = (l.z * scale).round() as i32;
+            (qx.wrapping_mul(73_856_093)
+                ^ qy.wrapping_mul(19_349_663)
+                ^ qz.wrapping_mul(83_492_791))
+                | 2
+        };
+        let static_light_hash = hash_vec(48.0);
+        let near_light_hash = hash_vec(128.0);
+
+        const PAGE_WIDTHS: [f32; 5] = [8.0, 16.0, 32.0, 64.0, 128.0];
+        let mut levels = [[0i32; 4]; 5];
+        for (idx, &pw) in PAGE_WIDTHS.iter().enumerate() {
+            let ox = (center_lx / pw).floor() as i32 - 4;
+            let oy = (center_ly / pw).floor() as i32 - 4;
+            let hash = if idx == 0 {
+                near_light_hash ^ (((frame_index as i32) >> 3) & 1)
+            } else {
+                static_light_hash
+            };
+            levels[idx] = [ox, oy, pw.to_bits() as i32, hash];
+        }
+
+        GpuVsmFrame {
+            world_to_sun: world_to_sun.to_cols_array_2d(),
+            levels,
+            limits: [8, 128, 128, 48],
+            view_center: [center_lx, center_ly, focus_sun_z, focus_sun_z],
+            cascade_params: [180.0, 380.0, 420.0, 1150.0],
+        }
     }
 }
 

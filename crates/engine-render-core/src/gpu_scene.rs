@@ -3,8 +3,8 @@
 use crate::blackboard::RenderImageResource;
 use crate::shaders;
 use crate::snapshot::{
-    GpuCamera, GpuDrawInstance, GpuLight, GpuMaterial, GpuVertex, RenderSnapshot,
-    encode_material_gpu,
+    GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuLight, GpuMaterial, GpuVertex, GpuVsmFrame,
+    RenderSnapshot, encode_material_gpu,
 };
 use anyhow::Result;
 use ash::vk;
@@ -32,9 +32,13 @@ pub struct GpuTextureEntry {
 pub struct RenderPipelines {
     device: Arc<VulkanDevice>,
     pub cull_frustum: vk::Pipeline,
+    pub hiz_build: vk::Pipeline,
     pub geometry_vis: vk::Pipeline,
     pub geometry_outline_hull: vk::Pipeline,
     pub shadow_depth: vk::Pipeline,
+    pub vsm_mark: vk::Pipeline,
+    pub vsm_allocate: vk::Pipeline,
+    pub vsm_populate: vk::Pipeline,
     pub shadow_mask: vk::Pipeline,
     pub lighting_direct: vk::Pipeline,
     pub denoise_atrous: vk::Pipeline,
@@ -83,6 +87,14 @@ impl RenderPipelines {
         )?;
         let cull_frustum =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::CULL_FRUSTUM_COMP)?;
+        let hiz_build =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::HIZ_BUILD_COMP)?;
+        let vsm_mark =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_MARK_COMP)?;
+        let vsm_allocate =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_ALLOCATE_COMP)?;
+        let vsm_populate =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_POPULATE_COMP)?;
         let shadow_mask = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::SHADOW_MASK_COMP)?;
         let lighting_direct = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::LIGHTING_DIRECT_COMP)?;
         let denoise_atrous = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::DENOISE_ATROUS_COMP)?;
@@ -92,9 +104,13 @@ impl RenderPipelines {
         Ok(Self {
             device,
             cull_frustum,
+            hiz_build,
             geometry_vis,
             geometry_outline_hull,
             shadow_depth,
+            vsm_mark,
+            vsm_allocate,
+            vsm_populate,
             shadow_mask,
             lighting_direct,
             denoise_atrous,
@@ -108,9 +124,13 @@ impl Drop for RenderPipelines {
     fn drop(&mut self) {
         let pipes = [
             self.cull_frustum,
+            self.hiz_build,
             self.geometry_vis,
             self.geometry_outline_hull,
             self.shadow_depth,
+            self.vsm_mark,
+            self.vsm_allocate,
+            self.vsm_populate,
             self.shadow_mask,
             self.lighting_direct,
             self.denoise_atrous,
@@ -121,6 +141,46 @@ impl Drop for RenderPipelines {
             if p != vk::Pipeline::null() {
                 unsafe { self.device.device.destroy_pipeline(p, None) };
             }
+        }
+    }
+}
+
+/// Flat BDA Reverse-Z Furthest-Depth Hi-Z Pyramid mip-chain layout (`mip 0` = half-res down to `1×1` + 24-float footer).
+#[derive(Clone, Debug)]
+pub struct HiZLayout {
+    pub mip0_width: u32,
+    pub mip0_height: u32,
+    /// `(width, height, float_offset)` for each mip level starting at half-res.
+    pub mips: Vec<(u32, u32, u32)>,
+    pub footer_offset: u32,
+    pub total_floats: u32,
+}
+
+impl HiZLayout {
+    pub fn for_extent(width: u32, height: u32) -> Self {
+        let mut w = (width.max(1) + 1) / 2;
+        let mut h = (height.max(1) + 1) / 2;
+        let mip0_width = w.max(1);
+        let mip0_height = h.max(1);
+        let mut mips = Vec::with_capacity(14);
+        let mut offset = 0u32;
+        loop {
+            mips.push((w, h, offset));
+            offset += w * h;
+            if w == 1 && h == 1 {
+                break;
+            }
+            w = ((w + 1) / 2).max(1);
+            h = ((h + 1) / 2).max(1);
+        }
+        let footer_offset = offset;
+        let total_floats = footer_offset + 24;
+        Self {
+            mip0_width,
+            mip0_height,
+            mips,
+            footer_offset,
+            total_floats,
         }
     }
 }
@@ -137,6 +197,8 @@ pub struct FrameRenderTargets {
     pub motion: GpuImage,
     pub shadow_map: GpuImage,
     pub shadow_map_far: GpuImage,
+    /// 2048×1024 R32F Virtual Shadow Map Physical Page Pool (`16×8 = 128` cached `128×128` tiles).
+    pub vsm_pool: GpuImage,
     pub shadow_mask: GpuImage,
     pub raw_direct: GpuImage,
     pub raw_indirect: GpuImage,
@@ -145,6 +207,9 @@ pub struct FrameRenderTargets {
     pub taa_history: [GpuImage; 2],
     pub ldr_output: GpuImage,
     pub readback_rgba8: GpuBuffer,
+    /// Flat BDA Hi-Z pyramid buffer (`mips[0..N]` + camera footer) for Two-Pass Hi-Z Occlusion Culling.
+    pub hiz_pyramid_buf: GpuBuffer,
+    pub hiz_layout: HiZLayout,
     // Fixed bindless descriptor slots for every target
     pub slots: TargetBindlessSlots,
 }
@@ -154,9 +219,12 @@ pub struct TargetBindlessSlots {
     pub gbuf_albedo_s: u32,
     pub gbuf_normal_s: u32,
     pub gbuf_pos_s: u32,
+    pub depth_s: u32,
     pub motion_s: u32,
     pub shadow_map_s: u32,
     pub shadow_map_far_s: u32,
+    pub vsm_pool_s: u32,
+    pub vsm_pool_u: u32,
     pub shadow_mask_s: u32,
     pub shadow_mask_u: u32,
     pub raw_direct_s: u32,
@@ -267,6 +335,24 @@ impl FrameRenderTargets {
             vk::ImageAspectFlags::DEPTH,
             1,
         )?;
+        let vsm_pool = GpuImage::new_2d(
+            Arc::clone(&device),
+            "VsmPhysicalPool_2048x1024",
+            2048,
+            1024,
+            vk::Format::R32_SFLOAT,
+            compute_s_u,
+            vk::ImageAspectFlags::COLOR,
+            1,
+        )?;
+        let hiz_layout = HiZLayout::for_extent(w, h);
+        let hiz_pyramid_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "HiZPyramidBuf",
+            (hiz_layout.total_floats as u64) * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
         let shadow_mask = GpuImage::new_2d(
             Arc::clone(&device),
             "ShadowMaskSlot",
@@ -360,9 +446,17 @@ impl FrameRenderTargets {
             gbuf_albedo_s: bindless.register_sampled_image(gbuf_albedo.view, ro),
             gbuf_normal_s: bindless.register_sampled_image(gbuf_normal.view, ro),
             gbuf_pos_s: bindless.register_sampled_image(gbuf_pos.view, ro),
+            depth_s: bindless
+                .register_sampled_image(depth.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
             motion_s: bindless.register_sampled_image(motion.view, ro),
-            shadow_map_s: bindless.register_sampled_image(shadow_map.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
-            shadow_map_far_s: bindless.register_sampled_image(shadow_map_far.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
+            shadow_map_s: bindless
+                .register_sampled_image(shadow_map.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
+            shadow_map_far_s: bindless.register_sampled_image(
+                shadow_map_far.view,
+                vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
+            ),
+            vsm_pool_s: bindless.register_sampled_image(vsm_pool.view, ro),
+            vsm_pool_u: bindless.register_storage_image(vsm_pool.view),
             shadow_mask_s: bindless.register_sampled_image(shadow_mask.view, ro),
             shadow_mask_u: bindless.register_storage_image(shadow_mask.view),
             raw_direct_s: bindless.register_sampled_image(raw_direct.view, ro),
@@ -385,9 +479,9 @@ impl FrameRenderTargets {
             ldr_u: bindless.register_storage_image(ldr_output.view),
         };
 
-        // Transition initial TAA histories to SHADER_READ_ONLY_OPTIMAL cleanly
+        // Transition initial TAA histories & VSM physical pool cleanly, and zero-init Hi-Z pyramid footer!
         device.immediate_submit(|cmd| {
-            let barriers = [taa0.handle, taa1.handle].map(|img| {
+            let barriers = [taa0.handle, taa1.handle, vsm_pool.handle].map(|img| {
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
                     .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -404,7 +498,12 @@ impl FrameRenderTargets {
                     })
             });
             let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
-            unsafe { device.device.cmd_pipeline_barrier2(cmd, &dep) };
+            unsafe {
+                device.device.cmd_pipeline_barrier2(cmd, &dep);
+                device
+                    .device
+                    .cmd_fill_buffer(cmd, hiz_pyramid_buf.handle, 0, vk::WHOLE_SIZE, 0);
+            }
         })?;
 
         Ok(Self {
@@ -418,6 +517,7 @@ impl FrameRenderTargets {
             motion,
             shadow_map,
             shadow_map_far,
+            vsm_pool,
             shadow_mask,
             raw_direct,
             raw_indirect,
@@ -426,6 +526,8 @@ impl FrameRenderTargets {
             taa_history: [taa0, taa1],
             ldr_output,
             readback_rgba8,
+            hiz_pyramid_buf,
+            hiz_layout,
             slots,
         })
     }
@@ -462,14 +564,24 @@ pub struct DynamicFrameBuffers {
     pub lights_buf: GpuBuffer,
     pub materials_buf: GpuBuffer,
     pub skins_buf: GpuBuffer,
-    /// GPU-driven indirect draw commands populated atomically by `GpuFrustumCullPass`.
+    /// GPU-driven indirect draw commands populated atomically by Two-Pass `cull_frustum.slang`.
     pub indirect_main_buf: GpuBuffer,
+    pub indirect_pass2_buf: GpuBuffer,
     pub indirect_near_buf: GpuBuffer,
     pub indirect_far_buf: GpuBuffer,
-    /// Compacted visible instance index tables written by `GpuFrustumCullPass` and read by vertex shaders.
+    /// Compacted visible instance index tables written by `cull_frustum.slang` and read by vertex shaders.
     pub visible_main_buf: GpuBuffer,
+    pub visible_pass2_buf: GpuBuffer,
     pub visible_near_buf: GpuBuffer,
     pub visible_far_buf: GpuBuffer,
+    /// Pass-1 Hi-Z deferred occluded candidates re-tested in Pass-2 against current-frame Hi-Z!
+    pub deferred_occ_buf: GpuBuffer,
+    /// 5-Level Virtual Shadow Map clipmap descriptor for this frame.
+    pub vsm_frame_buf: GpuBuffer,
+    /// 320-bit (`uint[10]`) screen-space VSM page request bitmask zeroed every frame.
+    pub vsm_wanted_buf: GpuBuffer,
+    /// 128-byte (`uint[32]`) GPU->CPU feedback & telemetry buffer read back on retired frame `N - 2`!
+    pub feedback_buf: GpuBuffer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -494,6 +606,14 @@ pub struct GpuSceneCache {
     pub meshes: HashMap<AssetId, GpuMeshBuffers>,
     pub textures: HashMap<AssetId, GpuTextureEntry>,
     pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
+    /// Persistent cross-frame VSM physical page cache tags (`int4[128]`), virtual->physical mapping (`uint[320]`),
+    /// dirty page worklist (`uint2[128]`), and dispatch indirect args (`uint[4]`).
+    pub vsm_tags_buf: GpuBuffer,
+    pub vsm_mapping_buf: GpuBuffer,
+    pub vsm_dirty_buf: GpuBuffer,
+    pub vsm_args_buf: GpuBuffer,
+    /// Latest zero-stall GPU->CPU feedback packet retired from frame `N - 2`.
+    pub last_gpu_feedback: GpuFeedbackPacket,
     pub draw_batches: Vec<DrawBatch>,
     pub active_instance_count: u32,
     pub active_light_count: u32,
@@ -566,6 +686,13 @@ impl GpuSceneCache {
                     indirect_usage,
                     MemoryLocation::CpuToGpu,
                 )?,
+                indirect_pass2_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("IndirectPass2_{slot}"),
+                    ind_bytes,
+                    indirect_usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
                 indirect_near_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("IndirectNear_{slot}"),
@@ -587,6 +714,13 @@ impl GpuSceneCache {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
+                visible_pass2_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("VisiblePass2_{slot}"),
+                    vis_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
                 visible_near_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("VisibleNear_{slot}"),
@@ -601,10 +735,83 @@ impl GpuSceneCache {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
+                deferred_occ_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("DeferredOcc_{slot}"),
+                    vis_bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                vsm_frame_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("VsmFrame_{slot}"),
+                    std::mem::size_of::<GpuVsmFrame>() as u64,
+                    usage,
+                    MemoryLocation::CpuToGpu,
+                )?,
+                vsm_wanted_buf: {
+                    let mut b = GpuBuffer::new(
+                        Arc::clone(&device),
+                        &format!("VsmWanted_{slot}"),
+                        40,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        MemoryLocation::CpuToGpu,
+                    )?;
+                    b.write_mapped(0, &[0u8; 40])?;
+                    b
+                },
+                feedback_buf: {
+                    let mut b = GpuBuffer::new(
+                        Arc::clone(&device),
+                        &format!("GpuFeedback_{slot}"),
+                        std::mem::size_of::<GpuFeedbackPacket>() as u64,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        MemoryLocation::GpuToCpu,
+                    )?;
+                    b.write_mapped(0, &[0u8; 128])?;
+                    b
+                },
             })
         };
 
         let frame_bufs = [make_frame_bufs(0)?, make_frame_bufs(1)?];
+
+        let vsm_tags_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "VsmPersistentTags",
+            128 * 16,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
+        let vsm_mapping_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "VsmMapping320",
+            320 * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
+        let vsm_dirty_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "VsmDirtyList128",
+            128 * 8,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
+        let vsm_args_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "VsmDispatchArgs",
+            16,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
+        device.immediate_submit(|cmd| unsafe {
+            device
+                .device
+                .cmd_fill_buffer(cmd, vsm_tags_buf.handle, 0, vk::WHOLE_SIZE, 0);
+            device
+                .device
+                .cmd_fill_buffer(cmd, vsm_mapping_buf.handle, 0, vk::WHOLE_SIZE, 0);
+        })?;
 
         Ok(Self {
             device,
@@ -614,6 +821,11 @@ impl GpuSceneCache {
             meshes: HashMap::new(),
             textures: HashMap::new(),
             frame_bufs,
+            vsm_tags_buf,
+            vsm_mapping_buf,
+            vsm_dirty_buf,
+            vsm_args_buf,
+            last_gpu_feedback: GpuFeedbackPacket::default(),
             draw_batches: Vec::new(),
             active_instance_count: 0,
             active_light_count: 0,
@@ -924,6 +1136,22 @@ impl GpuSceneCache {
     ) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
 
+        // 0. Zero-stall readback of GPU->CPU feedback packet from retired frame `N - 2`!
+        if snapshot.frame_index >= MAX_FRAMES_IN_FLIGHT as u64
+            && let Ok(bytes) = self.frame_bufs[slot].feedback_buf.read_mapped()
+            && bytes.len() >= std::mem::size_of::<GpuFeedbackPacket>()
+        {
+            self.last_gpu_feedback = *bytemuck::from_bytes::<GpuFeedbackPacket>(
+                &bytes[..std::mem::size_of::<GpuFeedbackPacket>()],
+            );
+        }
+        self.frame_bufs[slot]
+            .feedback_buf
+            .write_mapped(0, &[0u8; 128])?;
+        self.frame_bufs[slot]
+            .vsm_wanted_buf
+            .write_mapped(0, &[0u8; 40])?;
+
         // 1. Collect & upload materials (Albedo, Palette, NormalGL, ORM, Alpine Biome Details)
         let mut mat_map: HashMap<AssetId, u32> = HashMap::new();
         let mut gpu_mats = Vec::new();
@@ -1200,8 +1428,11 @@ impl GpuSceneCache {
             ],
         };
 
+        let gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);
         let fb = &mut self.frame_bufs[slot];
         fb.camera_buf.write_mapped(0, bytemuck::bytes_of(&gpu_cam))?;
+        fb.vsm_frame_buf
+            .write_mapped(0, bytemuck::bytes_of(&gpu_vsm))?;
         if !gpu_instances.is_empty() {
             fb.instances_buf
                 .write_mapped(0, bytemuck::cast_slice(&gpu_instances))?;
@@ -1209,6 +1440,7 @@ impl GpuSceneCache {
         if !init_indirect.is_empty() {
             let ind_bytes = bytemuck::cast_slice(&init_indirect);
             fb.indirect_main_buf.write_mapped(0, ind_bytes)?;
+            fb.indirect_pass2_buf.write_mapped(0, ind_bytes)?;
             fb.indirect_near_buf.write_mapped(0, ind_bytes)?;
             fb.indirect_far_buf.write_mapped(0, ind_bytes)?;
         }

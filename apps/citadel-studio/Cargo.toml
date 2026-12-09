@@ -10,6 +10,7 @@ engine-assets.workspace = true
 engine-core.workspace = true
 engine-mover.workspace = true
 engine-physics.workspace = true
+engine-procgen.workspace = true
 engine-render-core.workspace = true
 engine-rhi-vulkan.workspace = true
 engine-runtime.workspace = true

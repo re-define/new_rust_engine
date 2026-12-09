@@ -1,14 +1,23 @@
-//! Modular Geometry & Visibility Buffer Pass (`RenderModule`).
-//! 1. Dispatches GPU-Driven Compute Frustum & Dual-Cascade Shadow Culling (`cull_frustum.slang`),
-//!    atomically compacting visible instances into BDA buffers and `VkDrawIndexedIndirectCommand`s.
-//! 2. Splits all scene draw batches across `WorkerPool` threads and records Vulkan 1.3
-//!    Secondary Command Buffers via `vkCmdDrawIndexedIndirect` for RHI Thread execution.
+//! Modular Geometry & Visibility Buffer Pass (`RenderModule`) with Full Two-Pass Hi-Z Occlusion Culling!
+//!
+//! Execution sequence per frame:
+//! 1. `GpuCullPass1_FrustumAndPrevHiZ`: 5-plane Reverse-Z Frustum + Previous-Frame Hi-Z Occlusion
+//!    (with exact camera-origin rebase) + Dual-Cascade Shadow Frustum Culling + Cluster-LOD feedback!
+//!    Unoccluded instances go to `indirect_main_buf`; occluded candidates defer to `deferred_occ_buf`.
+//! 2. `VisibilityGeometryPass1`: Parallel Worker Secondary Command Buffers draw Pass-1 unoccluded
+//!    geometry (`LOAD_OP_CLEAR`), emitting 8×8 subsampled GPU SVT virtual texture feedback!
+//! 3. `HiZBuildMidFrame`: Builds current-frame Reverse-Z furthest-depth Hi-Z mip pyramid from Pass-1 depth.
+//! 4. `GpuCullPass2_RecoverDisoccluded`: Re-tests ONLY `deferred_occ_buf` against current-frame Hi-Z
+//!    and recovers any newly disoccluded geometry into `indirect_pass2_buf` (zero false occlusion!).
+//! 5. `VisibilityGeometryPass2_Recovered`: Parallel Worker Secondary Command Buffers draw recovered
+//!    Pass-2 geometry (`LOAD_OP_LOAD`), seamlessly completing the Visibility + GBuffer!
+//! 6. `HiZBuildFinalForNextFrame`: Refreshes Hi-Z pyramid from final depth for Frame `N + 1`.
 
 use anyhow::Result;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    RdgBuilder, RdgPassKind, RdgUsage, RenderBlackboard, RenderModule, RenderStage,
+    RdgBuilder, RdgImageId, RdgPassKind, RdgUsage, RenderBlackboard, RenderModule, RenderStage,
     gpu_scene::DrawIndexedIndirectCmd, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{
@@ -28,9 +37,33 @@ struct CullPush {
     visible_main_bda: u64,
     visible_near_bda: u64,
     visible_far_bda: u64,
+    hiz_bda: u64,
+    deferred_occ_bda: u64,
+    stats_bda: u64,
     instance_count: u32,
+    hiz_width: u32,
+    hiz_height: u32,
+    hiz_footer_offset: u32,
+    pass_mode: u32,
     _pad0: u32,
 }
+const _: () = assert!(std::mem::size_of::<CullPush>() == 112);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct HiZPush {
+    hiz_bda: u64,
+    camera_bda: u64,
+    depth_slot: u32,
+    src_width: u32,
+    src_height: u32,
+    src_offset: u32,
+    dst_offset: u32,
+    footer_offset: u32,
+    mode: u32,
+    _pad0: u32,
+}
+const _: () = assert!(std::mem::size_of::<HiZPush>() == 48);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -40,105 +73,151 @@ struct GeometryPush {
     materials_bda: u64,
     skin_mats_bda: u64,
     visible_indices_bda: u64,
+    feedback_bda: u64,
     base_instance: u32,
     outline_pass: u32,
-    _p0: u32,
-    _p1: u32,
 }
+const _: () = assert!(std::mem::size_of::<GeometryPush>() == 56);
 
 pub struct VisibilityGeometryModule;
 
-impl RenderModule for VisibilityGeometryModule {
-    fn name(&self) -> &'static str {
-        "render-geometry::VisibilityGeometryModule"
-    }
-
-    fn stage(&self) -> RenderStage {
-        RenderStage::VisibilityGeometry
-    }
-
-    fn build_passes(
-        &self,
+impl VisibilityGeometryModule {
+    fn emit_hiz_build(
         env: &ModuleBuildEnv,
         rdg: &mut RdgBuilder,
-        bb: &mut RenderBlackboard,
-    ) -> Result<()> {
-        let vis_id = bb.visibility_buffer.expect("visibility_buffer registered");
-        let alb_id = bb.gbuf_albedo.expect("gbuf_albedo registered");
-        let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
-        let pos_id = bb.gbuf_pos.expect("gbuf_pos registered");
-        let mot_id = bb.motion_vectors.expect("motion_vectors registered");
-        let dep_id = bb.depth_reverse_z.expect("depth_reverse_z registered");
+        dep_id: RdgImageId,
+        cam_bda: u64,
+        is_final: bool,
+    ) {
+        let targets = &env.gpu_scene.targets;
+        let layout = &targets.hiz_layout;
+        let hiz_buf = targets.hiz_pyramid_buf.handle;
+        let hiz_bda = targets.hiz_pyramid_buf.device_address;
+        let depth_slot = targets.slots.depth_s;
+        let hiz_pipe = env.gpu_scene.pipelines.hiz_build;
 
-        let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-        let fb = &env.gpu_scene.frame_bufs[slot];
-        let cam_bda = fb.camera_buf.device_address;
-        let inst_bda = fb.instances_buf.device_address;
-        let mat_bda = fb.materials_buf.device_address;
-        let skin_bda = fb.skins_buf.device_address;
-        let vis_main_bda = fb.visible_main_buf.device_address;
-        let indirect_main_buf = fb.indirect_main_buf.handle;
-        let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
-
-        // 0. GPU-Driven Compute Frustum & Dual-Cascade Shadow Culling Pass!
-        let inst_count = env.gpu_scene.active_instance_count;
-        if inst_count > 0 {
-            let cull_pc = CullPush {
+        // Mip 0: conservative min-depth downsample from full-res Depth_ReverseZ
+        if let Some(&(dst_w, dst_h, dst_off)) = layout.mips.first() {
+            let pc = HiZPush {
+                hiz_bda,
                 camera_bda: cam_bda,
-                instances_bda: inst_bda,
-                indirect_main_bda: fb.indirect_main_buf.device_address,
-                indirect_near_bda: fb.indirect_near_buf.device_address,
-                indirect_far_bda: fb.indirect_far_buf.device_address,
-                visible_main_bda: fb.visible_main_buf.device_address,
-                visible_near_bda: fb.visible_near_buf.device_address,
-                visible_far_bda: fb.visible_far_buf.device_address,
-                instance_count: inst_count,
+                depth_slot,
+                src_width: targets.width,
+                src_height: targets.height,
+                src_offset: 0,
+                dst_offset: dst_off,
+                footer_offset: layout.footer_offset,
+                mode: 0,
                 _pad0: 0,
             };
             rdg.add_pass(
-                "GpuFrustumAndShadowCullPass",
-                vec![],
+                if is_final {
+                    "HiZBuildFinal_Mip0"
+                } else {
+                    "HiZBuildMid_Mip0"
+                },
+                vec![(dep_id, RdgUsage::DepthAttachmentReadOnly)],
                 RdgPassKind::Compute {
-                    pipeline: env.gpu_scene.pipelines.cull_frustum,
-                    push_constants: bytemuck::bytes_of(&cull_pc).to_vec(),
-                    groups: [inst_count.div_ceil(64), 1, 1],
-                },
-                true,
-            );
-            let make_bar = |buf: vk::Buffer, is_indirect: bool| BufferBarrierDesc {
-                buffer: buf,
-                offset: 0,
-                size: vk::WHOLE_SIZE,
-                src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                dst_stage: if is_indirect {
-                    vk::PipelineStageFlags2::DRAW_INDIRECT
-                } else {
-                    vk::PipelineStageFlags2::VERTEX_SHADER
-                },
-                dst_access: if is_indirect {
-                    vk::AccessFlags2::INDIRECT_COMMAND_READ
-                } else {
-                    vk::AccessFlags2::SHADER_STORAGE_READ
-                },
-            };
-            rdg.add_pass(
-                "GpuCullToIndirectBarrier",
-                vec![],
-                RdgPassKind::BufferBarrier {
-                    barriers: vec![
-                        make_bar(fb.indirect_main_buf.handle, true),
-                        make_bar(fb.indirect_near_buf.handle, true),
-                        make_bar(fb.indirect_far_buf.handle, true),
-                        make_bar(fb.visible_main_buf.handle, false),
-                        make_bar(fb.visible_near_buf.handle, false),
-                        make_bar(fb.visible_far_buf.handle, false),
-                    ],
+                    pipeline: hiz_pipe,
+                    push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                    groups: [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
                 },
                 true,
             );
         }
 
+        // Mips 1..N down to 1×1 (+ camera view_proj & valid=1.0 footer on final 1×1 mip)
+        for m in 1..layout.mips.len() {
+            let (src_w, src_h, src_off) = layout.mips[m - 1];
+            let (dst_w, dst_h, dst_off) = layout.mips[m];
+            rdg.add_pass(
+                "HiZMipBarrier",
+                vec![],
+                RdgPassKind::BufferBarrier {
+                    barriers: vec![BufferBarrierDesc {
+                        buffer: hiz_buf,
+                        offset: 0,
+                        size: vk::WHOLE_SIZE,
+                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+                    }],
+                },
+                true,
+            );
+            let pc = HiZPush {
+                hiz_bda,
+                camera_bda: cam_bda,
+                depth_slot,
+                src_width: src_w,
+                src_height: src_h,
+                src_offset: src_off,
+                dst_offset: dst_off,
+                footer_offset: layout.footer_offset,
+                mode: 1,
+                _pad0: 0,
+            };
+            rdg.add_pass(
+                if is_final {
+                    "HiZBuildFinal_Downsample"
+                } else {
+                    "HiZBuildMid_Downsample"
+                },
+                vec![],
+                RdgPassKind::Compute {
+                    pipeline: hiz_pipe,
+                    push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                    groups: [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
+                },
+                true,
+            );
+        }
+
+        // Final barrier so subsequent compute culling (Pass 2 or Frame N+1 Pass 1) sees complete Hi-Z + footer
+        rdg.add_pass(
+            if is_final {
+                "HiZFinalReadyBarrier"
+            } else {
+                "HiZMidReadyBarrier"
+            },
+            vec![],
+            RdgPassKind::BufferBarrier {
+                barriers: vec![BufferBarrierDesc {
+                    buffer: hiz_buf,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+                }],
+            },
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_geometry_pass(
+        env: &ModuleBuildEnv,
+        rdg: &mut RdgBuilder,
+        pass_name: &'static str,
+        vis_id: RdgImageId,
+        alb_id: RdgImageId,
+        nrm_id: RdgImageId,
+        pos_id: RdgImageId,
+        mot_id: RdgImageId,
+        dep_id: RdgImageId,
+        slot: usize,
+        cam_bda: u64,
+        inst_bda: u64,
+        mat_bda: u64,
+        skin_bda: u64,
+        visible_bda: u64,
+        feedback_bda: u64,
+        indirect_buf: vk::Buffer,
+        clear_targets: bool,
+    ) {
         let extent = vk::Extent2D {
             width: env.gpu_scene.targets.width,
             height: env.gpu_scene.targets.height,
@@ -150,8 +229,7 @@ impl RenderModule for VisibilityGeometryModule {
             vk::Format::R32G32B32A32_SFLOAT,
             vk::Format::R16G16_SFLOAT,
         ];
-
-        // 1. Partition indirect draw batches across Render Workers -> parallel Vulkan Secondary Command Buffers!
+        let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
         let batches = &env.gpu_scene.draw_batches;
         let worker_chunks = env.workers.total_slots().min(batches.len().max(1));
         let per_chunk = batches.len().div_ceil(worker_chunks.max(1)).max(1);
@@ -188,16 +266,15 @@ impl RenderModule for VisibilityGeometryModule {
                     instances_bda: inst_bda,
                     materials_bda: mat_bda,
                     skin_mats_bda: skin_bda,
-                    visible_indices_bda: vis_main_bda,
+                    visible_indices_bda: visible_bda,
+                    feedback_bda,
                     base_instance: b.base_instance,
                     outline_pass: 0,
-                    _p0: 0,
-                    _p1: 0,
                 };
                 rec.push_constants(&pc);
                 rec.bind_index_buffer(b.index_buffer, 0, vk::IndexType::UINT32);
                 rec.draw_indexed_indirect(
-                    indirect_main_buf,
+                    indirect_buf,
                     (b.batch_idx as u64) * (indirect_stride as u64),
                     1,
                     indirect_stride,
@@ -219,16 +296,15 @@ impl RenderModule for VisibilityGeometryModule {
                         instances_bda: inst_bda,
                         materials_bda: mat_bda,
                         skin_mats_bda: skin_bda,
-                        visible_indices_bda: vis_main_bda,
+                        visible_indices_bda: visible_bda,
+                        feedback_bda,
                         base_instance: b.base_instance,
                         outline_pass: 1,
-                        _p0: 0,
-                        _p1: 0,
                     };
                     rec.push_constants(&pc);
                     rec.bind_index_buffer(b.index_buffer, 0, vk::IndexType::UINT32);
                     rec.draw_indexed_indirect(
-                        indirect_main_buf,
+                        indirect_buf,
                         (b.batch_idx as u64) * (indirect_stride as u64),
                         1,
                         indirect_stride,
@@ -246,6 +322,11 @@ impl RenderModule for VisibilityGeometryModule {
         let secondary_cmds: Vec<vk::CommandBuffer> =
             sec_list.into_iter().map(|(_, c)| c).collect();
 
+        let load_op = if clear_targets {
+            vk::AttachmentLoadOp::CLEAR
+        } else {
+            vk::AttachmentLoadOp::LOAD
+        };
         let clear_zero = vk::ClearValue {
             color: vk::ClearColorValue {
                 float32: [0.0, 0.0, 0.0, 0.0],
@@ -270,35 +351,35 @@ impl RenderModule for VisibilityGeometryModule {
                 DynamicAttachmentDesc {
                     view: rdg.image_info(vis_id).view,
                     layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    load_op: vk::AttachmentLoadOp::CLEAR,
+                    load_op,
                     store_op: vk::AttachmentStoreOp::STORE,
                     clear_value: clear_uint,
                 },
                 DynamicAttachmentDesc {
                     view: rdg.image_info(alb_id).view,
                     layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    load_op: vk::AttachmentLoadOp::CLEAR,
+                    load_op,
                     store_op: vk::AttachmentStoreOp::STORE,
                     clear_value: clear_zero,
                 },
                 DynamicAttachmentDesc {
                     view: rdg.image_info(nrm_id).view,
                     layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    load_op: vk::AttachmentLoadOp::CLEAR,
+                    load_op,
                     store_op: vk::AttachmentStoreOp::STORE,
                     clear_value: clear_zero,
                 },
                 DynamicAttachmentDesc {
                     view: rdg.image_info(pos_id).view,
                     layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    load_op: vk::AttachmentLoadOp::CLEAR,
+                    load_op,
                     store_op: vk::AttachmentStoreOp::STORE,
                     clear_value: clear_zero,
                 },
                 DynamicAttachmentDesc {
                     view: rdg.image_info(mot_id).view,
                     layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    load_op: vk::AttachmentLoadOp::CLEAR,
+                    load_op,
                     store_op: vk::AttachmentStoreOp::STORE,
                     clear_value: clear_zero,
                 },
@@ -306,14 +387,14 @@ impl RenderModule for VisibilityGeometryModule {
             depth_attachment: Some(DynamicAttachmentDesc {
                 view: rdg.image_info(dep_id).view,
                 layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                load_op: vk::AttachmentLoadOp::CLEAR,
+                load_op,
                 store_op: vk::AttachmentStoreOp::STORE,
                 clear_value: clear_depth_rev_z,
             }),
         };
 
         rdg.add_pass(
-            "VisibilityGeometryPass",
+            pass_name,
             vec![
                 (vis_id, RdgUsage::ColorAttachmentWrite),
                 (alb_id, RdgUsage::ColorAttachmentWrite),
@@ -326,8 +407,241 @@ impl RenderModule for VisibilityGeometryModule {
                 rendering,
                 secondary_cmds,
             },
-            false,
+            true,
         );
+    }
+}
+
+impl RenderModule for VisibilityGeometryModule {
+    fn name(&self) -> &'static str {
+        "render-geometry::VisibilityGeometryModule"
+    }
+
+    fn stage(&self) -> RenderStage {
+        RenderStage::VisibilityGeometry
+    }
+
+    fn build_passes(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut RdgBuilder,
+        bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        let vis_id = bb.visibility_buffer.expect("visibility_buffer registered");
+        let alb_id = bb.gbuf_albedo.expect("gbuf_albedo registered");
+        let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
+        let pos_id = bb.gbuf_pos.expect("gbuf_pos registered");
+        let mot_id = bb.motion_vectors.expect("motion_vectors registered");
+        let dep_id = bb.depth_reverse_z.expect("depth_reverse_z registered");
+
+        let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
+        let fb = &env.gpu_scene.frame_bufs[slot];
+        let cam_bda = fb.camera_buf.device_address;
+        let inst_bda = fb.instances_buf.device_address;
+        let mat_bda = fb.materials_buf.device_address;
+        let skin_bda = fb.skins_buf.device_address;
+        let hiz_bda = env.gpu_scene.targets.hiz_pyramid_buf.device_address;
+        let hiz_layout = &env.gpu_scene.targets.hiz_layout;
+        let deferred_bda = fb.deferred_occ_buf.device_address;
+        let feedback_bda = fb.feedback_buf.device_address;
+        let inst_count = env.gpu_scene.active_instance_count;
+
+        let make_bar = |buf: vk::Buffer, dst_stage, dst_access| BufferBarrierDesc {
+            buffer: buf,
+            offset: 0,
+            size: vk::WHOLE_SIZE,
+            src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+            src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            dst_stage,
+            dst_access,
+        };
+
+        // 1. PASS 1 GPU Culling: 5-Plane Frustum + Previous-Frame Hi-Z Occlusion + Shadow Cascades + Cluster-LOD feedback!
+        if inst_count > 0 {
+            let cull_p1 = CullPush {
+                camera_bda: cam_bda,
+                instances_bda: inst_bda,
+                indirect_main_bda: fb.indirect_main_buf.device_address,
+                indirect_near_bda: fb.indirect_near_buf.device_address,
+                indirect_far_bda: fb.indirect_far_buf.device_address,
+                visible_main_bda: fb.visible_main_buf.device_address,
+                visible_near_bda: fb.visible_near_buf.device_address,
+                visible_far_bda: fb.visible_far_buf.device_address,
+                hiz_bda,
+                deferred_occ_bda: deferred_bda,
+                stats_bda: feedback_bda,
+                instance_count: inst_count,
+                hiz_width: hiz_layout.mip0_width,
+                hiz_height: hiz_layout.mip0_height,
+                hiz_footer_offset: hiz_layout.footer_offset,
+                pass_mode: 0,
+                _pad0: 0,
+            };
+            rdg.add_pass(
+                "GpuCullPass1_FrustumAndPrevHiZ",
+                vec![],
+                RdgPassKind::Compute {
+                    pipeline: env.gpu_scene.pipelines.cull_frustum,
+                    push_constants: bytemuck::bytes_of(&cull_p1).to_vec(),
+                    groups: [inst_count.div_ceil(64), 1, 1],
+                },
+                true,
+            );
+            rdg.add_pass(
+                "GpuCullPass1ToIndirectBarrier",
+                vec![],
+                RdgPassKind::BufferBarrier {
+                    barriers: vec![
+                        make_bar(
+                            fb.indirect_main_buf.handle,
+                            vk::PipelineStageFlags2::DRAW_INDIRECT,
+                            vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                        ),
+                        make_bar(
+                            fb.indirect_near_buf.handle,
+                            vk::PipelineStageFlags2::DRAW_INDIRECT,
+                            vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                        ),
+                        make_bar(
+                            fb.indirect_far_buf.handle,
+                            vk::PipelineStageFlags2::DRAW_INDIRECT,
+                            vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                        ),
+                        make_bar(
+                            fb.visible_main_buf.handle,
+                            vk::PipelineStageFlags2::VERTEX_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ,
+                        ),
+                        make_bar(
+                            fb.visible_near_buf.handle,
+                            vk::PipelineStageFlags2::VERTEX_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ,
+                        ),
+                        make_bar(
+                            fb.visible_far_buf.handle,
+                            vk::PipelineStageFlags2::VERTEX_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ,
+                        ),
+                        make_bar(
+                            fb.deferred_occ_buf.handle,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ,
+                        ),
+                        make_bar(
+                            fb.feedback_buf.handle,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER
+                                | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ
+                                | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        ),
+                    ],
+                },
+                true,
+            );
+        }
+
+        // 2. PASS 1 Visibility + GBuffer Rasterization (CLEAR)
+        Self::record_geometry_pass(
+            env,
+            rdg,
+            "VisibilityGeometryPass1",
+            vis_id,
+            alb_id,
+            nrm_id,
+            pos_id,
+            mot_id,
+            dep_id,
+            slot,
+            cam_bda,
+            inst_bda,
+            mat_bda,
+            skin_bda,
+            fb.visible_main_buf.device_address,
+            feedback_bda,
+            fb.indirect_main_buf.handle,
+            true,
+        );
+
+        // 3. Mid-Frame Reverse-Z Hi-Z Pyramid Build from Pass-1 Occluders!
+        Self::emit_hiz_build(env, rdg, dep_id, cam_bda, false);
+
+        // 4. PASS 2 Disocclusion Recovery: Re-test ONLY deferred occluded candidates against CURRENT Hi-Z!
+        if inst_count > 0 {
+            let cull_p2 = CullPush {
+                camera_bda: cam_bda,
+                instances_bda: inst_bda,
+                indirect_main_bda: fb.indirect_pass2_buf.device_address,
+                indirect_near_bda: fb.indirect_near_buf.device_address,
+                indirect_far_bda: fb.indirect_far_buf.device_address,
+                visible_main_bda: fb.visible_pass2_buf.device_address,
+                visible_near_bda: fb.visible_near_buf.device_address,
+                visible_far_bda: fb.visible_far_buf.device_address,
+                hiz_bda,
+                deferred_occ_bda: deferred_bda,
+                stats_bda: feedback_bda,
+                instance_count: inst_count,
+                hiz_width: hiz_layout.mip0_width,
+                hiz_height: hiz_layout.mip0_height,
+                hiz_footer_offset: hiz_layout.footer_offset,
+                pass_mode: 1,
+                _pad0: 0,
+            };
+            rdg.add_pass(
+                "GpuCullPass2_RecoverDisoccluded",
+                vec![],
+                RdgPassKind::Compute {
+                    pipeline: env.gpu_scene.pipelines.cull_frustum,
+                    push_constants: bytemuck::bytes_of(&cull_p2).to_vec(),
+                    groups: [inst_count.div_ceil(64), 1, 1],
+                },
+                true,
+            );
+            rdg.add_pass(
+                "GpuCullPass2ToIndirectBarrier",
+                vec![],
+                RdgPassKind::BufferBarrier {
+                    barriers: vec![
+                        make_bar(
+                            fb.indirect_pass2_buf.handle,
+                            vk::PipelineStageFlags2::DRAW_INDIRECT,
+                            vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                        ),
+                        make_bar(
+                            fb.visible_pass2_buf.handle,
+                            vk::PipelineStageFlags2::VERTEX_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ,
+                        ),
+                    ],
+                },
+                true,
+            );
+
+            // 5. PASS 2 Recovered Geometry Rasterization (LOAD - zero popping!)
+            Self::record_geometry_pass(
+                env,
+                rdg,
+                "VisibilityGeometryPass2_Recovered",
+                vis_id,
+                alb_id,
+                nrm_id,
+                pos_id,
+                mot_id,
+                dep_id,
+                slot,
+                cam_bda,
+                inst_bda,
+                mat_bda,
+                skin_bda,
+                fb.visible_pass2_buf.device_address,
+                feedback_bda,
+                fb.indirect_pass2_buf.handle,
+                false,
+            );
+
+            // 6. Final Hi-Z Refresh from complete depth buffer (Pass 1 + Pass 2) for Frame `N + 1`!
+            Self::emit_hiz_build(env, rdg, dep_id, cam_bda, true);
+        }
+
         Ok(())
     }
 }

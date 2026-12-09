@@ -735,6 +735,7 @@ dependencies = [
  "engine-core",
  "engine-mover",
  "engine-physics",
+ "engine-procgen",
  "engine-render-core",
  "engine-rhi-vulkan",
  "engine-runtime",
@@ -1326,6 +1327,19 @@ dependencies = [
  "engine-core",
  "glam",
  "rapier3d",
+]
+
+[[package]]
+name = "engine-procgen"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "engine-assets",
+ "engine-core",
+ "glam",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
