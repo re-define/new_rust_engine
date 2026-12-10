@@ -1,4 +1,4 @@
-# Unreal Engine 5.7+（`ue5-main`）五大核心子系统源码级剖析与 `new_rust_engine` 深度对比
+# Unreal Engine 5.7+（`ue5-main`）六大核心子系统源码级剖析与 `new_rust_engine` 深度对比
 
 > 本文档系列直接基于 **Unreal Engine `ue5-main`（版本标识 `5.10.0`）** 完整 C++/HLSL 源码与 **`new_rust_engine`**（Rust 2024 + Vulkan 1.3 + Slang）当前实现逐行交叉验证撰写。所有类名、数据结构、着色器入口、管线阶段与源码路径均来自真实代码库，力求清晰揭示工业级 AAA 引擎的底层工程哲学、`ue5-main` 的最新演进方向，以及 `new_rust_engine` 现阶段的优势、真实短板与高 ROI 演进路线。
 
@@ -13,12 +13,13 @@
 | **03** | **程序化内容生成（PCG）** | `UPCGGraph` / `FPCGGraphCompiler`（静态+CNF动态裁剪 / HiGen `GridLinkage`）、`FPCGGraphExecutor` 时间片并发、`UPCGPointArrayData` SoA 单值压缩与 COW Metadata、`FPCGRuntimeGenScheduler` + 无组件运行源、**GPU Compute PCG**（`UPCGComputeGraph` / `FPCGSceneWriterCS` 直写 `GPUScene`）、`PCGBiomeCore` / PVE | `engine-procgen`（`foliage` / `geology` / `baker` / `biome`）、`assembly.rs`、`engine-world`、`kovir.rs` | [03_pcg_system.md](ue5_analysis/03_pcg_system.md) |
 | **04** | **UAF 动画系统（原 AnimNext）** | **重大动向：旧 Trait Stack + `FEvaluationVM` 已标记废弃，转向 `FUAFAnimNode` + `FUAFAnimOp` + `ValueRuntime`**、RigVM `UUAFSystem` 与 `EUAFVariableScope`、ISPC Dead Blending & Cubic Hermite 惯性化、**PoseSearch**（Schema / Nanoflann KD-Tree / PCA）、**MotionWarping**（Sync-Space SkewWarp / AlignWarp）、**`MoverAnimNext`** 模拟线程回滚耦合 | `engine-uaf`（`traits` / `motion_bank` / `warping`）、`engine-mover`（`mover` / `modes` / `layered`）、`engine-runtime` | [04_uaf_animation_system.md](ue5_analysis/04_uaf_animation_system.md) |
 | **05** | **Chaos 物理系统（Physics）** | `FPBDRigidsSOAs` 9 类分桶 SoA、`FChaosMarshallingManager` 增量同步与时间戳防覆盖、`FPBDRigidsEvolutionGBF` 步进管线、4-Wide Double SIMD `TAABBTree` + 分片异步重建 + 三缓冲 `ExternalStructuresQueue`、**局部岛休眠（Partial Island Sleep）** + 岛内着色/空间分区 + `ApplyConstraintsFusedWaves`、`FRigidClustering` / `Chaos::Softs` / `FRewindData` 气泡回滚 / `ChaosMover` / CVD | `engine-physics`（`backend` / `rapier_backend` / `thread`）、`engine-mover`、`engine-world`、`engine-runtime` | [05_chaos_physics_system.md](ue5_analysis/05_chaos_physics_system.md) |
+| **06** | **光照系统（Lighting / VSM / MegaLights / Lumen / Atmosphere）** | 分层直接光 + `64×64×32` 两级 Froxel LightGrid + 3D `WorldLightGrid` + Heitz LTC 面光源、**MegaLights**（分层 RIS / 128-bit 可见性哈希引导 / HWRT+VSM / 去调制时空降噪）、**VSM**（双切片动静物理池 / 脏页直栅 / GPU 失效 / SMRT）、**Lumen**（4K Surface Cache / World Cache / Radiosity / Screen Probes / Radiance Cache / Short-Range AO / Reflections）、Bruneton/Hillaire 5-LUT `SkyAtmosphere` + 实时 SkyLight + Froxel 体积雾与体积云 | `engine-world/light`、`render-shadow`（VSM/CSM/体素砖阴影）、`render-lighting`（7 类光源 / 解析 SGGX）、`render-denoise`、`render-effects`（峡湾雾与悬崖云雾）、`render-post`、`day_night.rs` | [06_lighting_system.md](ue5_analysis/06_lighting_system.md) |
 
 ---
 
 ## 一、`ue5-main` 跨子系统演进的五大共同工程哲学
 
-通读上述五大子系统在 `ue5-main` 中的最新实现，可以清晰提炼出虚幻引擎面向次世代（UE 5.7+ → UE6）的五条统一底层主线：
+通读上述六大子系统在 `ue5-main` 中的最新实现，可以清晰提炼出虚幻引擎面向次世代（UE 5.7+ → UE6）的五条统一底层主线：
 
 ```mermaid
 flowchart TB
@@ -42,6 +43,7 @@ flowchart TB
         R2["Nanite VisBuffer64 + Per-Pixel/Quad 分桶\n(独立材质 Compute/WorkGraph Shader Bundle)"]
         R3["Substrate 自适应 GBuffer + MaterialCache\n(8B~变长 BSDF 流 + UV 空间 VT 烘焙)"]
         R4["FVirtualTextureSystem (SVT / RVT / Adaptive)\n(GPU 哈希表反馈压缩 + 分层页表 + UAV 实时 BCn 压缩)"]
+        R5["光照闭环: LightGrid / MegaLights / VSM(SMRT)\n+ Lumen (SurfaceCache/Probes/RC) + SkyAtmosphere/Froxel"]
     end
 
     A1 --> R2
@@ -60,6 +62,9 @@ flowchart TB
     R1 -->|"ProceduralISM / FastGeo"| R2
     R2 --> R3
     R3 <-->|"VT 反馈与 MaterialCache 烘焙"| R4
+    R3 --> R5
+    R2 -->|"Nanite VSM 脏页直栅"| R5
+    R4 -->|"RVT / CloudShadow / SkyLight"| R5
 ```
 
 1. **全面 SoA + Copy-On-Write + 单值压缩的数据布局**：
@@ -75,7 +80,7 @@ flowchart TB
 
 ---
 
-## 二、五大子系统全景对照矩阵（UE 5.7+ vs `new_rust_engine`）
+## 二、六大子系统全景对照矩阵（UE 5.7+ vs `new_rust_engine`）
 
 | 子系统 | 能力维度 | UE 5.7+（`ue5-main`）现状 | `new_rust_engine` 现状 | 当前成熟度与主要差距 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -84,12 +89,13 @@ flowchart TB
 | **3. PCG** | 生成与流式 | 编译型 DAG + 5 ms 时间片 + SoA `UPCGPointArrayData` + 多级网格运行时流式 + 无组件源 + **GPU Compute PCG 直写 `GPUScene`** | 纯 Rust 3D 植物/Voronoi 岩体/Nanite Assembly/规则分布器；4 态 64 KiB SoA 分块流式底座扎实 | **对齐度：中（纯 Rust 程序化资产质量高，但缺乏图执行/异步按需/GPU PCG）**。核心短板：625 块启动时同步全量预生成、无 DAG/属性表、`biome.rs` 层间竞争未跨层且无跨块无缝处理、Assembly 在 CPU 展平为 ~50 实体/树。 |
 | **4. UAF** | 动画与移动 | `UUAFSystem` RigVM + 新一代 `FUAFAnimNode`/`AnimOp`/`FPoseValueBundle` + ISPC Dead Blend & Cubic Hermite + 通用 PoseSearch + Sync-Space SkewWarp + `MoverAnimNext` PT 锁步回滚 | 5 级线性 `TraitStack` + 24D→6D 正交 PCA KD-Tree + 一阶指数衰减惯性化 + 近似 SkewWarp + 独立 `MoverComponent` + 并行 `evaluate_uaf_batch` 与**双帧骨骼 TAA 速度场** | **对齐度：中-高（工程闭环清晰、零依赖且双帧蒙皮完备）**。核心短板：`bake_skin_matrices` 每帧重建 `HashMap`、直播场景强制 `desired_clip_range` 绕过 KD-Tree、`runtime.rs` 未回灌 Root Motion 且传 `query = None`、缺少速度连续惯性化与分支图。 |
 | **5. 物理** | 求解与同步 | 9 类 SoA + 增量无锁 Marshalling + 三缓冲 SIMD `TAABBTree` + 局部岛休眠 + 岛内着色/分区 + 破碎/布料/载具 + 气泡回滚 + `ChaosMover` + CVD | `Rapier3D 0.22`（`simd-stable`）+ 独立 `PhysicsThread` 双缓冲异步步进 + `PhysicsBackend` Trait 抽象 | **对齐度：中（线程流水线骨架正确，但查询隔离与流式联动断链）**。核心短板：未向 GT 暴露双缓冲 `QueryPipeline`（导致 Mover 碰撞退化）、`World` 流式 `PHYSICS_ACTIVE` 未联动 `PhysicsInputBuffer` 增删、`ContactEvent.point` 存局部坐标、单线程求解、直接转 `f32` 损 LWC 精度。 |
+| **6. 光照** | 直接/阴影/GI/大气 | Clustered LightGrid + LTC + **MegaLights** + 双切片直栅 **VSM & SMRT** + **Lumen**（Surface/World Cache + 探针 + Radiance Cache + 反射 + Short-Range AO）+ 5-LUT `SkyAtmosphere` + 实时 SkyLight + Froxel 体积雾/体积云 | 7 类光源实体 + 解析 SGGX 植被 BRDF + 3 路粗 DAG/体素砖阴影 + 5 级重投影 VSM + 解析天空 IBL + 单 Pass 3×3 空域降噪 + 指数雾/8 步悬崖雾 + 单 Pass TAA/Bloom/ACES | **对齐度：低-中（光源实体化、SGGX 植被与体素砖阴影领先，VSM 缓存/GI/大气缺口明显）**。核心短板：无 LightGrid、无局部光阴影、VSM 靠重投影而非直栅脏页且无动态失效、无 LTC 面光源、无接触 AO/反射/反弹 GI、1px Bloom 且天空速度归零。 |
 
 ---
 
 ## 三、`new_rust_engine` 跨子系统统一演进路线图（按 ROI 排序）
 
-综合五篇专题分析中暴露的真实代码缺陷与性能瓶颈，建议按 **P0（立即可见收益/缺陷修复）→ P1（核心架构补齐）→ P2（次世代特性升级）** 三阶段演进：
+综合六篇专题分析中暴露的真实代码缺陷与性能瓶颈，建议按 **P0（立即可见收益/缺陷修复）→ P1（核心架构补齐）→ P2（次世代特性升级）** 三阶段演进：
 
 ### P0：高 ROI 性能、显存与正确性闭环（1–2 周可落地，零架构颠覆）
 1. **材质 GBuffer 瘦身与分桶专用化（Material）**：删除未使用的 `Visibility_RG32UI`（8B/px）与可深度重建的 `GBuf_WorldPos`（16B/px），将 GBuffer 压至 12–16B/px（八面体法线 + SGGX Alpha + Roughness/Metallic）；新增 16-bit `ShadingMask` 消除 `material_bin_scatter` 二次 BDA 追踪；用 Slang 泛型/特化将 `material_resolve.slang` 拆分为 6 个精简低 VGPR 管线。
@@ -97,14 +103,17 @@ flowchart TB
 3. **打通物理 GT 查询快照、流式生命周期与固定步长（Chaos/Physics）**：在 `PhysicsOutputBuffer` 发布双缓冲只读 `Arc<SceneQuerySnapshot>`，使 `MoverComponent::simulate_step` 与 `FootIkTrait` 获得真实胶囊扫掠与地面射线查询；将 `World` 的 `ActiveSim` 进出事件联动到 `phys_in.spawn_bodies` / `remove_bodies`；修复 `ContactEvent.point` 世界坐标变换、过滤休眠刚体、移除破坏固定步长确定性的可变 `dt` 回退分支并引入渲染插值 `alpha`。
 4. **消除 UAF 批处理每帧堆分配与闭合 Root Motion（UAF）**：预计算 `SkeletonBankBinding` 消除 `bake_skin_matrices` 每帧 `HashMap<&str, Quat>` 构造与 `UafInstance` 克隆；在 `MotionBank` 预计算累积根运动表，升级 `WarpMode::SkewWarp` 为 UE5 精确 `ToRootSyncSpace` 剪切矩阵，并将 UAF `last_root_motion` 接入 `MoverComponent`。
 5. **修复 `biome.rs` 跨层/跨块生态竞争（PCG）**：将 `layer_pts` 提升为跨层共享的 2D 空间哈希网格并增加块边界 Halo，消除 $O(N^2)$ 扫描与块缝重叠。
+6. **补齐 HZB 接触 AO、LTC 面光源与后处理三大短板（Lighting）**：复用 `HiZPyramidBuf` 新增半分辨率 GTAO + Bent Normal；为 `RectArea`/`DiskArea` 接入 64×64 LTC 与 `CapsuleLight` 半径粗糙度归一化；在 `post_taa_aces.slang` 补齐天空解析旋转速度矢量、6 级 Dual-Kawase Bloom 与 64-Bin 直方图自动曝光。
 
 ### P1：真正的大世界与次世代管线补全
-6. **将 SVT 桩升级为真实页表 + 物理瓦片图集 + GPU 哈希反馈压缩（Texture）**：将 `svt_tile_pool` 改为带 4px 边框的格式分池 2D BC7/BC5 `GpuImage` 图集，替换 `key % 65536` 为分层 `R32_UINT` 页表纹理 + 祖先回退，并在 `virtual_texture.slang` 加入时间抖动、各向异性 Mip 与 3-Pass GPU 哈希表反馈压缩 + `O(log N)` 最小堆 LRU 与动态 `ResidencyMipMapBias`。
-7. **按需懒生成 `RuntimePcgScheduler` + SoA `PointCloud` DAG（PCG）**：替代 `kovir.rs` 启动全量生成 625 块，按 `(网格层级, 距离, 视锥方向)` 在 Worker 池按需生成并限帧提交（2–4 ms），同时引入模仿 `UPCGPointArrayData` 的 `Uniform | Dense` COW 列式点云与多级网格（512m → 128m → 32m）。
-8. **UAF 升级至速度连续 Dead Blending / Cubic Hermite + 轻量 `AnimNode/AnimOp` 图（UAF）**：直接对标 `ue5-main` 的新方向（而非已废弃的旧 Trait 栈），引入 `AnimNode` + 线性 `AnimOp` 字节码评估器、2-Bone 脚部锁定 IK、骨骼遮罩分层、镜像表与过去+未来轨迹历史，真正启用 `PcaKdTree` 与 `assets/motion/pose-graphs/*.json`。
-9. **物理 LWC 浮动原点、复合/网格碰撞体与并行岛求解（Physics）**：为 `RapierBackend` 增加区块级浮动原点重定位（匹配 LWC `DVec3`），扩展 `ConvexHull` / `TriMesh` / `HeightField` / `Compound` 形状与碰撞层掩码，开启并行岛求解与按需 CCD。
+7. **将 SVT 桩升级为真实页表 + 物理瓦片图集 + GPU 哈希反馈压缩（Texture）**：将 `svt_tile_pool` 改为带 4px 边框的格式分池 2D BC7/BC5 `GpuImage` 图集，替换 `key % 65536` 为分层 `R32_UINT` 页表纹理 + 祖先回退，并在 `virtual_texture.slang` 加入时间抖动、各向异性 Mip 与 3-Pass GPU 哈希表反馈压缩 + `O(log N)` 最小堆 LRU 与动态 `ResidencyMipMapBias`。
+8. **将 VSM 升级为双切片动静直栅 + SMRT，补齐 Froxel LightGrid 与物理大气/体积雾（Lighting）**：将 `vsm_pool` 升为 Dynamic/Static 双切片并直接光栅化脏页 + 接入动态实例 GPU 失效，升级至跨页 SMRT 软影；构建 `64×64×32` Froxel LightGrid + 局部光 VSM One-Pass；以 4-LUT `SkyAtmosphere` + 分帧动态 SkyLight 立方体/SH + `160×90×64` Froxel 体积雾替代解析天空与无阴影高度雾。
+9. **按需懒生成 `RuntimePcgScheduler` + SoA `PointCloud` DAG（PCG）**：替代 `kovir.rs` 启动全量生成 625 块，按 `(网格层级, 距离, 视锥方向)` 在 Worker 池按需生成并限帧提交（2–4 ms），同时引入模仿 `UPCGPointArrayData` 的 `Uniform | Dense` COW 列式点云与多级网格（512m → 128m → 32m）。
+10. **UAF 升级至速度连续 Dead Blending / Cubic Hermite + 轻量 `AnimNode/AnimOp` 图（UAF）**：直接对标 `ue5-main` 的新方向（而非已废弃的旧 Trait 栈），引入 `AnimNode` + 线性 `AnimOp` 字节码评估器、2-Bone 脚部锁定 IK、骨骼遮罩分层、镜像表与过去+未来轨迹历史，真正启用 `PcaKdTree` 与 `assets/motion/pose-graphs/*.json`。
+11. **物理 LWC 浮动原点、复合/网格碰撞体与并行岛求解（Physics）**：为 `RapierBackend` 增加区块级浮动原点重定位（匹配 LWC `DVec3`），扩展 `ConvexHull` / `TriMesh` / `HeightField` / `Compound` 形状与碰撞层掩码，开启并行岛求解与按需 CCD。
 
 ### P2：对标 UE 5.7+ / UE6 前沿特性
-10. **Substrate-Lite 统一 BSDF Slab + 分块光照分类 + MaterialCache / RVT（Material & Texture）**：以精简双瓣 Slab 统一材质表达，将地形 15 次/像素三平面采样烘焙至 RVT/MaterialCache（配 UAV 格式别名 Compute BCn 压缩），并在光照阶段加入 8×8 Tile 分类与光源分簇。
-11. **原生 GPU Nanite Assembly 展开与 GPU Compute PCG 散布（PCG）**：保留单棵树 1 个 ECS 实体，在 Compute 剔除阶段直接按 `AssemblyPartPlacement` SSBO 展开 12 骨骼蒙皮枝簇；将草丛/蕨类/碎石迁移至 Slang Compute Shader 采样地形图直写 `GpuInstanceData`（零 CPU 回读）。
-12. **统一物理驱动角色（ChaosMover 风格）+ 确定性快照回滚 + 轻量化可视化调试器（Physics & UAF）**：以 PT 地面约束统一 `MoverComponent` 与 `DynamicCharacter`，打通物理/移动/动画快照回滚，并在 `gpui` Studio 内集成碰撞体/接触力/岛状态帧回放调试视图。
+12. **Substrate-Lite 统一 BSDF Slab + 分块光照分类 + MaterialCache / RVT（Material & Texture）**：以精简双瓣 Slab 统一材质表达，将地形 15 次/像素三平面采样烘焙至 RVT/MaterialCache（配 UAV 格式别名 Compute BCn 压缩），并在光照阶段加入 8×8 Tile 分类与光源分簇。
+13. **真实 SVGF/ReLAX 时空降噪 + HZB SSR/SSGI → 辐射缓存/内联光追 + 轻量化 MegaLights + VRT 体积云（Lighting）**：先复用 `HiZPyramidBuf` + `TaaHistory` 落地屏幕空间反射与 SSGI，再叠加 3D 世界辐射缓存 / `VK_KHR_ray_query` 内联光追、分层 RIS 多光源与四分之一分辨率时域体积云（含 `512²` 云影图）。
+14. **原生 GPU Nanite Assembly 展开与 GPU Compute PCG 散布（PCG）**：保留单棵树 1 个 ECS 实体，在 Compute 剔除阶段直接按 `AssemblyPartPlacement` SSBO 展开 12 骨骼蒙皮枝簇；将草丛/蕨类/碎石迁移至 Slang Compute Shader 采样地形图直写 `GpuInstanceData`（零 CPU 回读）。
+15. **统一物理驱动角色（ChaosMover 风格）+ 确定性快照回滚 + 轻量化可视化调试器（Physics & UAF）**：以 PT 地面约束统一 `MoverComponent` 与 `DynamicCharacter`，打通物理/移动/动画快照回滚，并在 `gpui` Studio 内集成碰撞体/接触力/岛状态帧回放调试视图。
