@@ -4,7 +4,7 @@
 
 引擎主干采用 **Game Thread / Render Thread / RHI Thread** 三线程流水线，辅以独立 **Physics Thread**、**IO Streaming Thread** 与无锁 **Task Worker 队列**；Render Thread 将不可变 `RenderSnapshot` 编排为 RDG（Render Dependency Graph），由 Worker 线程并行直录 Vulkan Secondary Command Buffer 并交由 RHI 线程汇总提交。
 
-[架构总览](docs/architecture.md) · [Rust 核心接口规范](docs/rust_interfaces.md) · [贡献规范](CONTRIBUTING.md)
+[架构总览](docs/architecture.md) · [Rust 核心接口规范](docs/rust_interfaces.md) · [UE5 五大子系统源码剖析与对比](docs/ue5_source_analysis.md) · [贡献规范](CONTRIBUTING.md)
 
 ## 构建与启动
 
@@ -71,4 +71,4 @@ cargo build --release --locked -p citadel-studio
 - `shaders/`：Slang 着色器（Bindless + BDA 统一 ABI）
 - `assets/`：自包含分发资产与原作者许可署名（详见 [资产清单](assets/README.md)）
 - `captures/`：实验关键帧截图（大体积 `.mp4` / `.gif` 视频由 `.gitignore` 忽略）
-- `docs/`：引擎架构方案与接口设计文档
+- `docs/`：引擎架构方案、接口设计文档与 [UE 5.7+ 五大子系统（材质 / 贴图 / PCG / UAF / Chaos）源码剖析与对比](docs/ue5_source_analysis.md)
