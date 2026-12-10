@@ -87,7 +87,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     bool main_via_proxy_voxels = vis_main && is_proxy_inst && has_voxel_root && (pc.out_candidates_bda != 0);
     uint local_proxy_voxels = 0u;
     if (main_via_proxy_voxels) {
-        const float PROXY_VOXEL_THRESH_PX = 2.2;
+        const float PROXY_VOXEL_THRESH_PX = 1.40;
         uint4* cands = (uint4*)pc.out_candidates_bda;
         uint proxy_start = (asset.group_count > 24u) ? (asset.group_count - 24u) : 0u;
         float min_tail_voxel_err = 1e30;

@@ -758,9 +758,26 @@ impl EngineRuntime {
         // Zero-copy double-buffered swap: previous frame poses become `npc_prev_skins` in O(1)!
         std::mem::swap(&mut self.npc_prev_skins, &mut self.npc_cached_skins);
 
+        // Place Dual Current + Previous 32 × 12-Bone Hierarchical Nanite Foliage Wind Palettes
+        // at FIXED offset `0..768` BEFORE variable-count NPC palettes so all 12,000+ static trees keep
+        // bit-identical `skin_offset` & `prev_skin_offset` forever (eliminates 16,000+/f GPUScene dirty patches!)
+        let (curr_foliage_mats, prev_foliage_mats) = evaluate_foliage_wind_palettes_dual(
+            self.elapsed_s,
+            self.prev_elapsed_s,
+            camera.wind_strength,
+            9.0,
+        );
+        let foliage_skin_base = Some(0u32);
+        let prev_foliage_skin_base = Some(curr_foliage_mats.len() as u32);
+        let mut skin_matrices: Vec<Mat4> =
+            Vec::with_capacity(curr_foliage_mats.len() + prev_foliage_mats.len() + active_npc_indices.len() * 64);
+        skin_matrices.extend(curr_foliage_mats);
+        skin_matrices.extend(prev_foliage_mats);
+        let npc_skin_base = skin_matrices.len() as u32;
+
         // Parallel IN-PLACE UAF evaluation on WorkerPool with precomputed `SkeletonBankBinding` (ZERO UafInstance clones & ZERO HashMap allocs!)
         let active_npc_count = active_npc_indices.len() as u32;
-        let (mut skin_matrices, mut entity_skin_slices) = if let (Some(bank), Some(skel_h)) =
+        let mut entity_skin_slices: HashMap<EntityId, (u32, u32)> = if let (Some(bank), Some(skel_h)) =
             (&self.motion_bank, self.shared_skeleton)
             && let Some(skel) = self.assets.get(skel_h)
             && !active_npc_indices.is_empty()
@@ -776,7 +793,7 @@ impl EngineRuntime {
                     uaf_refs.push(&mut npc.uaf);
                 }
             }
-            let res = evaluate_uaf_batch_bound(
+            let (npc_mats, mut npc_slices) = evaluate_uaf_batch_bound(
                 &self.workers,
                 &self.uaf_stack,
                 bank,
@@ -792,19 +809,23 @@ impl EngineRuntime {
             );
             for &idx in &active_npc_indices {
                 let eid = self.npcs[idx].entity;
-                if let Some(&(off, cnt)) = res.1.get(&eid) {
+                if let Some(&(off, cnt)) = npc_slices.get(&eid) {
                     let s = off as usize;
                     let e = s + cnt as usize;
-                    if e <= res.0.len() {
+                    if e <= npc_mats.len() {
                         let dst = self.npc_cached_skins.entry(eid).or_default();
                         dst.clear();
-                        dst.extend_from_slice(&res.0[s..e]);
+                        dst.extend_from_slice(&npc_mats[s..e]);
                     }
                 }
             }
-            res
+            skin_matrices.extend(npc_mats);
+            for (off, _) in npc_slices.values_mut() {
+                *off += npc_skin_base;
+            }
+            npc_slices
         } else {
-            (Vec::new(), HashMap::new())
+            HashMap::new()
         };
 
         // Append cached poses for any dormant out-of-range NPCs so they never snap to T-pose
@@ -876,19 +897,6 @@ impl EngineRuntime {
             let cam_delta = (camera.world_pos - self.prev_camera_world_pos).as_vec3();
             self.prev_view_proj * Mat4::from_translation(cam_delta)
         };
-        // Append Dual Current + Previous 32 × 12-Bone Hierarchical Nanite Foliage Wind Palettes
-        // (384 curr + 384 prev Mat4s = 48 KiB total -> fits in L2 cache, ZERO WPO, exact skeletal TAA velocity!)
-        let foliage_skin_base = Some(skin_matrices.len() as u32);
-        let (curr_foliage_mats, prev_foliage_mats) = evaluate_foliage_wind_palettes_dual(
-            self.elapsed_s,
-            self.prev_elapsed_s,
-            camera.wind_strength,
-            9.0,
-        );
-        skin_matrices.extend(curr_foliage_mats);
-        let prev_foliage_skin_base = Some(skin_matrices.len() as u32);
-        skin_matrices.extend(prev_foliage_mats);
-
         let snapshot = extract_snapshot(
             self.frame_index,
             &self.world,

@@ -49,12 +49,12 @@ ShadowDepthOut fs_main(BrickShadowIn inp) {
     }
 
     int axis = minAxis3(-enter);
-    float t = enter[axis];
-    float t_end = min(leave.x, min(leave.y, leave.z));
+    float t = enter[axis] + 0.04;
+    float t_end = min(leave.x, min(leave.y, leave.z)) - 0.04;
     if (t_end <= t) discard;
 
     int3 step_dir = int3(sign(dir));
-    int3 cell = clamp(int3(floor(origin + dir * t + float3(step_dir) * 0.0001)), lo, hi - 1);
+    int3 cell = clamp(int3(floor(origin + dir * t)), lo, hi - 1);
     float3 next_t = (float3(cell) + select(step_dir > int3(0, 0, 0), float3(1.0), float3(0.0)) - origin) * inv;
     [unroll]
     for (int a = 0; a < 3; ++a) {

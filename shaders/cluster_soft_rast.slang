@@ -29,7 +29,7 @@ groupshared uint   sBehind[64];
 [numthreads(64, 1, 1)]
 void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint slot = groupID.x;
-    uint total = ((uint*)pc.cluster_args_bda)[pc.count_word_idx];
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], 524288u);
     if (slot >= total) return;
 
     uint4 job = ((uint4*)pc.soft_tri_jobs_bda)[slot];
@@ -131,13 +131,13 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             area2 = -area2;
         }
 
-        // Tight pixel bounding box clamped to screen & capped at 32×32 safety bound
+        // Tight pixel bounding box clamped to screen & capped at 64×64 safety bound (prevents long branch drops!)
         int min_x = max((min(v0.x, min(v1.x, v2.x)) + 127) >> 8, 0);
         int max_x = min((max(v0.x, max(v1.x, v2.x)) - 128) >> 8, int(scr_w) - 1);
         int min_y = max((min(v0.y, min(v1.y, v2.y)) + 127) >> 8, 0);
         int max_y = min((max(v0.y, max(v1.y, v2.y)) - 128) >> 8, int(scr_h) - 1);
         if (min_x > max_x || min_y > max_y) continue;
-        if ((max_x - min_x) > 32 || (max_y - min_y) > 32) continue;
+        if ((max_x - min_x) > 64 || (max_y - min_y) > 64) continue;
 
         // Top-left fill convention bias (prevents double-shading shared edges!)
         int bias0 = (e12.y < 0 || (e12.y == 0 && e12.x > 0)) ? 0 : -1;
@@ -160,6 +160,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float inv_area = 256.0 / area2;
         uint vis_id = packVisDagTri(pc.pass_bit, slot | VIS_DAG_SOFT_BIT, t);
 
+        uint stable_seed = instStableSeed(inst);
         for (int py = min_y; py <= max_y; ++py) {
             int64_t c0 = row_c0;
             int64_t c1 = row_c1;
@@ -167,7 +168,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint row_off = uint(py) * scr_w;
             for (int px = min_x; px <= max_x; ++px) {
                 if ((c0 | c1 | c2) >= 0ll) {
-                    if (packed_fade == 0xFFFF0000u || coversLodDither(uint2(uint(px), uint(py)), packed_fade, inst_idx)) {
+                    if (packed_fade == 0xFFFF0000u || coversLodDither(uint2(uint(px), uint(py)), packed_fade, stable_seed)) {
                         float b0 = float(c0) * inv_area;
                         float b1 = float(c1) * inv_area;
                         float b2 = 1.0 - b0 - b1;

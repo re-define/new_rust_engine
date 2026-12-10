@@ -106,6 +106,7 @@ pub struct RenderPipelines {
     pub bloom_down: vk::Pipeline,
     pub bloom_up: vk::Pipeline,
     pub post_taa_aces: vk::Pipeline,
+    pub post_tonemap: vk::Pipeline,
 }
 
 impl RenderPipelines {
@@ -355,6 +356,7 @@ impl RenderPipelines {
         let bloom_up =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::BLOOM_UP_COMP)?;
         let post_taa_aces = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::POST_TAA_ACES_COMP)?;
+        let post_tonemap = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::POST_TONEMAP_COMP)?;
 
         Ok(Self {
             device,
@@ -404,6 +406,7 @@ impl RenderPipelines {
             bloom_down,
             bloom_up,
             post_taa_aces,
+            post_tonemap,
         })
     }
 }
@@ -462,6 +465,7 @@ impl Drop for RenderPipelines {
             self.bloom_down,
             self.bloom_up,
             self.post_taa_aces,
+            self.post_tonemap,
         ];
         for p in pipes {
             if p != vk::Pipeline::null() {
@@ -1250,10 +1254,11 @@ impl GpuSceneCache {
     pub const MAX_LIGHTS: usize = 512;
     pub const MAX_MATERIALS: usize = 1_024;
     pub const MAX_SKIN_MATRICES: usize = 262_144;
-    pub const MAX_BVH_QUEUE: usize = 524_288;
-    pub const MAX_CLUSTERS: usize = 524_288;
-    pub const MAX_BRICK_JOBS: usize = 131_072;
-    pub const MAX_SOFT_BRICKS: usize = 1_048_576;
+    pub const MAX_BVH_QUEUE: usize = 1_048_576;
+    pub const MAX_CLUSTERS: usize = 2_097_152;
+    pub const MAX_VISIBLE_TRIS: usize = 524_288;
+    pub const MAX_BRICK_JOBS: usize = 524_288;
+    pub const MAX_SOFT_BRICKS: usize = 3_145_728;
     pub const MAX_SHADOW_CLUSTERS: usize = 262_144;
     pub const MAX_SHADED_PIXELS: usize = 4_194_304; // Supports up to 2560×1600 / 4K compacted per-pixel bins!
 
@@ -1504,28 +1509,28 @@ impl GpuSceneCache {
                 cluster_vis_pass1_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ClusterVisP1_{slot}"),
-                    (Self::MAX_CLUSTERS * 16) as u64,
+                    (Self::MAX_VISIBLE_TRIS * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
                 cluster_vis_pass2_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ClusterVisP2_{slot}"),
-                    (Self::MAX_CLUSTERS * 16) as u64,
+                    (Self::MAX_VISIBLE_TRIS * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
                 cluster_soft_tri_pass1_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ClusterSoftTriP1_{slot}"),
-                    (Self::MAX_CLUSTERS * 16) as u64,
+                    (Self::MAX_VISIBLE_TRIS * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
                 cluster_soft_tri_pass2_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ClusterSoftTriP2_{slot}"),
-                    (Self::MAX_CLUSTERS * 16) as u64,
+                    (Self::MAX_VISIBLE_TRIS * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,

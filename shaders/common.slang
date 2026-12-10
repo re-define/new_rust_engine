@@ -118,6 +118,16 @@ uint instSkinCount(GpuDrawInstance inst)    { return (inst.flags_and_skin >> 16u
 bool instIsTombstone(GpuDrawInstance inst)  { return (inst.flags_and_skin & INST_FLAG_TOMBSTONE) != 0u; }
 bool instIsClusterLod(GpuDrawInstance inst) { return (inst.flags_and_skin & INST_FLAG_CLUSTER_LOD) != 0u; }
 uint instBatchIdx(GpuDrawInstance inst)     { return inst.batch_and_base & 0xFFFu; }
+
+// Streaming-invariant per-instance seed derived from scene-relative world position (1cm grid) + mesh_idx:
+// immune to `inst_idx` shifts when distant World Partition chunks stream in or out!
+uint instStableSeed(GpuDrawInstance inst) {
+    int3 q = int3(round(float3(inst.model_row0.w, inst.model_row1.w, inst.model_row2.w) * 100.0));
+    uint h = uint(q.x) * 73856093u ^ uint(q.y) * 19349663u ^ uint(q.z) * 83492791u ^ (inst.mesh_idx * 2654435761u);
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    return h ^ (h >> 15u);
+}
 uint instBatchBase(GpuDrawInstance inst)    { return (inst.batch_and_base >> 12u) & 0xFFFFFu; }
 
 float4 instTint(GpuDrawInstance inst) {

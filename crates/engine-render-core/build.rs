@@ -202,7 +202,8 @@ fn main() {
         ("BLOOM_PREFILTER_COMP", "bloom_pass.slang", "cs_prefilter_down", "compute", "bloom_prefilter.comp.spv", &[]),
         ("BLOOM_DOWN_COMP", "bloom_pass.slang", "cs_downsample", "compute", "bloom_down.comp.spv", &[]),
         ("BLOOM_UP_COMP", "bloom_pass.slang", "cs_upsample", "compute", "bloom_up.comp.spv", &[]),
-        ("POST_TAA_ACES_COMP", "post_taa_aces.slang", "cs_main", "compute", "post_taa_aces.comp.spv", &[]),
+        ("POST_TAA_ACES_COMP", "post_taa_aces.slang", "cs_taa", "compute", "post_taa.comp.spv", &[]),
+        ("POST_TONEMAP_COMP", "post_taa_aces.slang", "cs_tonemap", "compute", "post_tonemap.comp.spv", &[]),
     ];
 
     let mut code = String::new();

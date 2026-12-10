@@ -37,7 +37,7 @@ void ms_main(
     out primitives ClusterPrimOut prims[124]
 ) {
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
-    uint total = ((uint*)pc.cluster_args_bda)[pc.count_word_idx];
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], 524288u);
     bool valid = slot < total;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
@@ -97,11 +97,12 @@ void ms_main(
         verts[i] = o;
     }
 
+    uint stable_seed = instStableSeed(inst);
     for (uint t = gtid.x; t < tcnt; t += 32u) {
         uint packed = m_tris[m.triangle_offset + t];
         tris[t] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
         ClusterPrimOut po;
-        po.vis_meta = uint4(packVisDagTri(pc.pass_bit, slot, t), job.x, inst.material_idx, job.z);
+        po.vis_meta = uint4(packVisDagTri(pc.pass_bit, slot, t), stable_seed, inst.material_idx, job.z);
         prims[t] = po;
     }
 }

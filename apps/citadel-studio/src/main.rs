@@ -675,16 +675,20 @@ fn run_flicker_audit(
             sync_npc_scene_graph_children(&mut engine);
             let gs = out.metrics.gpu_stream;
             if f == 5 || f == 10 || f == 15 {
+                let cands_est = gs.tri_clusters_pass1 + gs.tri_clusters_hiz_culled + gs.voxel_clusters_visible;
                 println!(
-                    "[{label}] f={f:2} | hour={:.4} | VSM req={} hit={} dirty={} pool={} | HiZ vis={} cull={} rec={}",
+                    "[{label}] f={f:2} | hour={:.4} | VSM req={} hit={} dirty={} pool={} | BVH={} Grp={} Cand~={} SWBr={} HWBr={} ShBr={}",
                     cel.hour,
                     gs.vsm_pages_requested,
                     gs.vsm_cache_hits,
                     gs.vsm_dirty_updates,
                     gs.vsm_pool_used,
-                    gs.frustum_visible,
-                    gs.hiz_culled_pass1,
-                    gs.hiz_recovered_pass2,
+                    gs.bvh_nodes_visited,
+                    gs.dag_groups_selected,
+                    cands_est,
+                    gs.soft_bricks_rendered,
+                    gs.voxel_bricks_rendered,
+                    gs.shadow_far_bricks,
                 );
             }
             frames.push(out.rgba8.unwrap());

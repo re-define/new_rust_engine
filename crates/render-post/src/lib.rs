@@ -1,7 +1,9 @@
-//! Modular Post-Processing Stage (`PostProcessStage`):
-//! 1. **64-Bin Log-Luminance Histogram Auto-Exposure** (`auto_exposure.slang`: outlier-trimmed smooth eye adaptation!)
-//! 2. **6-Level Dual-Kawase / Karis-Average HDR Bloom Pyramid** (`bloom_pass.slang`: zero firefly artifacts!)
-//! 3. **Ping-Pong Catmull-Rom TAA** (with **Analytic Sky Camera-Rotation Motion Vectors**!) + **CAS** + **ACES Filmic**!
+//! Modular Post-Processing Stage (`PostProcessStage`, aligned to official UE 5.7 `PostProcessing.cpp` order):
+//! 1. **Ping-Pong Catmull-Rom TAA** in UE 5.7 Perceptual GCS (`c/(c+0.17)`) with **Analytic Sky Camera-Rotation Motion Vectors**
+//!    & **Thin-Geometry Stationary History Relaxation** -> writes temporally stable Post-TAA HDR (`taa_history_next`)!
+//! 2. **64-Bin Log-Luminance Histogram Auto-Exposure** (`auto_exposure.slang` on Post-TAA HDR -> zero micro-exposure flicker!)
+//! 3. **6-Level Dual-Kawase / Karis-Average HDR Bloom Pyramid** (`bloom_pass.slang` on Post-TAA HDR -> zero window/glint bloom pulse!)
+//! 4. **Post-TAA Contrast Adaptive Sharpening (CAS) + Bloom Composite + ACES Filmic** -> sRGB LDR!
 
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -92,7 +94,40 @@ impl PostProcessStage for TaaAndAcesPostStage {
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
 
-        // 1A. 64-Bin Log-Luminance Histogram Reduction (`hdr_color` at half-res stride -> ~0.015 ms!)
+        // 1. Pre-Bloom TAA Resolve (`cs_taa`): writes temporally stable Post-TAA HDR into `taa_history_next`!
+        let taa_pc = PostPush {
+            camera_bda: cam_bda,
+            exposure_bda: exp_bda,
+            hdr_slot: rdg.image_info(hdr_id).sampled_slot,
+            bloom_slot: 0,
+            history_slot: rdg.image_info(hist_prev).sampled_slot,
+            motion_slot: rdg.image_info(mot_id).sampled_slot,
+            out_history_slot: rdg.image_info(hist_next).storage_slot,
+            out_ldr_slot: 0,
+            width: w,
+            height: h,
+            enable_taa: if env.config.enable_taa { 1 } else { 0 },
+            _pad0: 0,
+        };
+        rdg.add_pass(
+            "TaaResolvePass",
+            vec![
+                (hdr_id, RdgUsage::ShaderSampledRead),
+                (hist_prev, RdgUsage::ShaderSampledRead),
+                (mot_id, RdgUsage::ShaderSampledRead),
+                (hist_next, RdgUsage::ComputeStorageWrite),
+            ],
+            RdgPassKind::Compute {
+                pipeline: env.gpu_scene.pipelines.post_taa_aces,
+                push_constants: bytemuck::bytes_of(&taa_pc).to_vec(),
+                groups: [w.div_ceil(8), h.div_ceil(8), 1],
+            },
+            false,
+        );
+
+        let post_taa_hdr_slot = rdg.image_info(hist_next).sampled_slot;
+
+        // 2A. 64-Bin Log-Luminance Histogram Reduction on Post-TAA HDR (`hist_next`, ~0.015 ms!)
         rdg.add_pass(
             "PreAutoExposureBarrier",
             vec![],
@@ -113,14 +148,14 @@ impl PostProcessStage for TaaAndAcesPostStage {
         let exp_pc = ExposurePush {
             camera_bda: cam_bda,
             exposure_bda: exp_bda,
-            hdr_slot: rdg.image_info(hdr_id).sampled_slot,
+            hdr_slot: post_taa_hdr_slot,
             width: w,
             height: h,
             delta_time: 1.0 / 60.0,
         };
         rdg.add_pass(
             "AutoExposureHistogramPass",
-            vec![(hdr_id, RdgUsage::ShaderSampledRead)],
+            vec![(hist_next, RdgUsage::ShaderSampledRead)],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.auto_exposure_hist,
                 push_constants: bytemuck::bytes_of(&exp_pc).to_vec(),
@@ -145,7 +180,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             },
             true,
         );
-        // 1B. Outlier-Trimmed Smooth Eye Adaptation (`cs_adapt`, 1 WG!)
+        // 2B. Outlier-Trimmed Smooth Eye Adaptation (`cs_adapt`, 1 WG!)
         rdg.add_pass(
             "AutoExposureAdaptPass",
             vec![],
@@ -173,10 +208,10 @@ impl PostProcessStage for TaaAndAcesPostStage {
             true,
         );
 
-        // 2A. 6-Level Dual-Kawase Bloom Pyramid — Mip 0: 13-Tap Karis-Weighted Soft-Knee Prefilter
+        // 3A. 6-Level Dual-Kawase Bloom Pyramid on Post-TAA HDR (`hist_next` -> ZERO jitter bloom pulse!)
         let m0_ext = rdg.image_info(bloom_ids[0]).extent;
         let pre_pc = BloomPush {
-            src_slot: rdg.image_info(hdr_id).sampled_slot,
+            src_slot: post_taa_hdr_slot,
             add_slot: u32::MAX,
             dst_slot: rdg.image_info(bloom_ids[0]).storage_slot,
             dst_w: m0_ext.width,
@@ -188,7 +223,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
         rdg.add_pass(
             "BloomPrefilterDownMip0",
             vec![
-                (hdr_id, RdgUsage::ShaderSampledRead),
+                (hist_next, RdgUsage::ShaderSampledRead),
                 (bloom_ids[0], RdgUsage::ComputeStorageWrite),
             ],
             RdgPassKind::Compute {
@@ -199,7 +234,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             false,
         );
 
-        // 2B. Downsample Chain: Mip 0 -> 1 -> 2 -> 3 -> 4 -> 5
+        // 3B. Downsample Chain: Mip 0 -> 1 -> 2 -> 3 -> 4 -> 5
         const DOWN_NAMES: [&str; 5] = [
             "BloomDownMip1",
             "BloomDownMip2",
@@ -234,7 +269,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             );
         }
 
-        // 2C. Dual-Kawase 9-Tap Additive Upsample Chain: Mip 5 -> 4 -> 3 -> 2 -> 1 -> 0
+        // 3C. Dual-Kawase 9-Tap Additive Upsample Chain: Mip 5 -> 4 -> 3 -> 2 -> 1 -> 0
         const UP_NAMES: [&str; 5] = [
             "BloomUpMip4",
             "BloomUpMip3",
@@ -272,35 +307,31 @@ impl PostProcessStage for TaaAndAcesPostStage {
             );
         }
 
-        // 3. Final TAA (Analytic Sky Motion Vectors) + Dual-Kawase Bloom + Auto-Exposure + CAS + ACES!
-        let pc = PostPush {
+        // 4. Final Post-TAA CAS + Dual-Kawase Bloom + Histogram Auto-Exposure + ACES Filmic -> sRGB LDR!
+        let tm_pc = PostPush {
             camera_bda: cam_bda,
             exposure_bda: exp_bda,
-            hdr_slot: rdg.image_info(hdr_id).sampled_slot,
+            hdr_slot: post_taa_hdr_slot,
             bloom_slot: rdg.image_info(bloom_ids[0]).sampled_slot,
-            history_slot: rdg.image_info(hist_prev).sampled_slot,
-            motion_slot: rdg.image_info(mot_id).sampled_slot,
-            out_history_slot: rdg.image_info(hist_next).storage_slot,
+            history_slot: 0,
+            motion_slot: 0,
+            out_history_slot: 0,
             out_ldr_slot: rdg.image_info(ldr_id).storage_slot,
             width: w,
             height: h,
             enable_taa: if env.config.enable_taa { 1 } else { 0 },
             _pad0: 0,
         };
-
         rdg.add_pass(
-            "TaaBloomAcesPostPass",
+            "CasBloomAcesTonemapPass",
             vec![
-                (hdr_id, RdgUsage::ShaderSampledRead),
+                (hist_next, RdgUsage::ShaderSampledRead),
                 (bloom_ids[0], RdgUsage::ShaderSampledRead),
-                (hist_prev, RdgUsage::ShaderSampledRead),
-                (mot_id, RdgUsage::ShaderSampledRead),
-                (hist_next, RdgUsage::ComputeStorageWrite),
                 (ldr_id, RdgUsage::ComputeStorageWrite),
             ],
             RdgPassKind::Compute {
-                pipeline: env.gpu_scene.pipelines.post_taa_aces,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                pipeline: env.gpu_scene.pipelines.post_tonemap,
+                push_constants: bytemuck::bytes_of(&tm_pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],
             },
             false,

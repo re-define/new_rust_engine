@@ -24,7 +24,7 @@ struct ClusterMeshPush {
 struct ClusterVisFragIn {
     float4 clip_pos : SV_Position;
     [[vk::location(0)]] float2 uv : TEXCOORD0;
-    [[vk::location(2)]] nointerpolation uint4 vis_meta : TEXCOORD1; // x: vis_id, y: inst_idx, z: mat_idx, w: lod_fade
+    [[vk::location(2)]] nointerpolation uint4 vis_meta : TEXCOORD1; // x: vis_id, y: stable_seed, z: mat_idx, w: lod_fade
 };
 
 [shader("fragment")]

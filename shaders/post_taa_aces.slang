@@ -1,15 +1,20 @@
-// Modular Post-Processing Pass (`post_taa_aces.slang`):
-// - 5-Tap Catmull-Rom Sharpening History TAA with Variance Clamping & Velocity-Adaptive Blend
-// - Analytic Sky Camera-Rotation Motion Vectors (ZERO ghosting on sky & clouds during camera rotation!)
-// - 6-Level Dual-Kawase / Karis-Average HDR Bloom Pyramid Compositing!
-// - 64-Bin Log-Luminance Histogram Auto-Exposure (`exposure_bda[64]`)!
-// - Contrast Adaptive Sharpening (CAS) + ACES Filmic Tone Mapping -> sRGB LDR!
+// Official UE 5.7 Canonical Post-Processing Order (`post_taa_aces.slang`, matching `PostProcessing.cpp` & `TSRColorSpace.ush`):
+// Pass 1 (`cs_taa`):
+//   - 5-Tap Catmull-Rom History TAA in UE 5.7 Perceptual Guide Color Space (`LinearToGCS: c / (c + 0.17)`)!
+//   - Full-viewport reprojection (`prevUv in [0, 1]`, zero 2px screen-border shimmer!).
+//   - UE 5.7 `TSRShadingAnalysis`-style Thin-Geometry / High-Contrast Stationary History Relaxation
+//     (crushes emissive window rim, ship rigging & pine-needle/snow Halton jitter oscillation with zero motion ghosting!).
+//   - Analytic Sky Camera-Rotation Motion Vectors.
+//   - Writes temporally stable HDR + sky mask (`a = 0` sky, `1` scene) into `taa_history_next` BEFORE AutoExposure & Bloom!
+// Pass 2 (`cs_tonemap`, runs AFTER Post-TAA AutoExposure & 6-Level Dual-Kawase Bloom):
+//   - True Post-TAA Contrast Adaptive Sharpening (CAS on `taa_history_next`, NEVER on raw jittered pre-TAA neighbors!).
+//   - Post-TAA Bloom compositing + 64-Bin Histogram Auto-Exposure + ACES Filmic Tone Mapping -> sRGB LDR!
 import common;
 
 struct PostPush {
     uint64_t camera_bda;
     uint64_t exposure_bda;
-    uint hdr_slot;
+    uint hdr_slot;         // cs_taa: raw hdr_color | cs_tonemap: post-TAA taa_history_next
     uint bloom_slot;
     uint history_slot;
     uint motion_slot;
@@ -23,17 +28,26 @@ struct PostPush {
 
 [[vk::push_constant]] ConstantBuffer<PostPush> pc;
 
-float3 reinhard(float3 c) {
-    return c / (1.0 + max(c.r, max(c.g, c.b)));
+// Official UE 5.7 `TSRColorSpace.ush:51-79` Perceptual Guide Color Space (`kGCSPreceptionAdd = 0.17`):
+// Matches ACES highlight & shadow perceptual weighting so TAA variance clamping & blending remain rock-solid
+// across both dark conifer needles (`0.02..0.15`) AND bright emissive windows (`8.0..20.0`) before Bloom!
+static const float kGCSPerceptionAdd = 0.17;
+
+float3 linearToGCS(float3 c) {
+    float3 x = max(c, 0.0);
+    return x / (x + kGCSPerceptionAdd);
 }
 
-float3 invReinhard(float3 c) {
-    return c / max(1.0 - max(c.r, max(c.g, c.b)), 0.005);
+float3 gcsToLinear(float3 g) {
+    float3 cg = clamp(g, 0.0, 0.996);
+    return (cg * kGCSPerceptionAdd) / max(1.0 - cg, 0.004);
 }
 
 // 5-tap Catmull-Rom bicubic history lookup (sharp, prevents repeated bilinear TAA blur)
 float3 sampleHistoryCatmullRom(uint slot, float2 uv, float2 texSize) {
-    float2 pos = uv * texSize;
+    float2 minUv = 0.5 / texSize;
+    float2 maxUv = 1.0 - minUv;
+    float2 pos = clamp(uv, minUv, maxUv) * texSize;
     float2 center = floor(pos - 0.5) + 0.5;
     float2 f = pos - center;
     float2 f2 = f * f;
@@ -45,9 +59,9 @@ float3 sampleHistoryCatmullRom(uint slot, float2 uv, float2 texSize) {
     float2 w2 = 1.0 - w0 - w1 - w3;
 
     float2 w12 = w1 + w2;
-    float2 tc0 = (center - 1.0) / texSize;
-    float2 tc3 = (center + 2.0) / texSize;
-    float2 tc12 = (center + w2 / max(w12, 1e-4)) / texSize;
+    float2 tc0 = clamp((center - 1.0) / texSize, minUv, maxUv);
+    float2 tc3 = clamp((center + 2.0) / texSize, minUv, maxUv);
+    float2 tc12 = clamp((center + w2 / max(w12, 1e-4)) / texSize, minUv, maxUv);
 
     float3 s0 = gTextures[slot].SampleLevel(gSamplers[3], float2(tc12.x, tc0.y), 0).rgb;
     float3 s1 = gTextures[slot].SampleLevel(gSamplers[3], float2(tc0.x, tc12.y), 0).rgb;
@@ -64,47 +78,46 @@ float3 sampleHistoryCatmullRom(uint slot, float2 uv, float2 texSize) {
     return max((s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(wsum, 1e-4), 0.0);
 }
 
+// =============================================================================
+// Pass 1: Pre-Bloom Temporal Anti-Aliasing Resolve (`cs_taa`)
+// =============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void cs_main(uint3 tid : SV_DispatchThreadID) {
+void cs_taa(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= pc.width || tid.y >= pc.height) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
 
     float4 curSample = gTextures[pc.hdr_slot].Load(int3(tid.xy, 0));
-    float3 curHdr = curSample.rgb;
+    float3 curHdr = max(curSample.rgb, 0.0);
     bool isSky = curSample.a < 0.5;
     float3 resolvedHdr = curHdr;
 
     float2 texSize = float2(pc.width, pc.height);
     float2 uv = (float2(tid.xy) + 0.5) / texSize;
 
-    // 3x3 neighborhood stats (used for TAA variance clamp + subtle CAS sharpening)
-    float3 m1 = float3(0.0);
-    float3 m2 = float3(0.0);
-    float3 nN = curHdr, nS = curHdr, nE = curHdr, nW = curHdr;
-
-    [unroll]
-    for (int dy = -1; dy <= 1; ++dy) {
-        [unroll]
-        for (int dx = -1; dx <= 1; ++dx) {
-            int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), int2(pc.width - 1, pc.height - 1));
-            float3 raw = gTextures[pc.hdr_slot].Load(int3(q, 0)).rgb;
-            if (dx == 0 && dy == -1) nN = raw;
-            if (dx == 0 && dy ==  1) nS = raw;
-            if (dx == 1 && dy ==  0) nE = raw;
-            if (dx ==-1 && dy ==  0) nW = raw;
-
-            float3 s = reinhard(raw);
-            m1 += s;
-            m2 += s * s;
-        }
-    }
-
     if (pc.enable_taa != 0u && cam.screen_and_counts.w > 1u) {
+        // 3x3 neighborhood stats in UE 5.7 perceptual GCS (`c / (c + 0.17)`)
+        float3 m1 = float3(0.0);
+        float3 m2 = float3(0.0);
+        float3 nbMin = float3(1e6);
+        float3 nbMax = float3(-1e6);
+
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), int2(pc.width - 1, pc.height - 1));
+                float3 raw = max(gTextures[pc.hdr_slot].Load(int3(q, 0)).rgb, 0.0);
+                float3 s = linearToGCS(raw);
+                m1 += s;
+                m2 += s * s;
+                nbMin = min(nbMin, s);
+                nbMax = max(nbMax, s);
+            }
+        }
+
         float3 mean = m1 / 9.0;
         float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
-        float3 cmin = mean - sigma * 1.45;
-        float3 cmax = mean + sigma * 1.45;
 
         float2 vel;
         if (isSky) {
@@ -122,31 +135,68 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
 
         float2 prevUv = uv - vel;
-        if (all(prevUv >= 0.001) && all(prevUv <= 0.999)) {
-            float3 hist = sampleHistoryCatmullRom(pc.history_slot, prevUv, texSize);
-            float3 clampedHist = clamp(reinhard(hist), cmin, cmax);
-            float3 curTone = reinhard(curHdr);
+        // Full-viewport check `[0, 1]` (fixes 2-pixel border shimmer caused by `0.001..0.999` cutoff!)
+        if (all(prevUv >= 0.0) && all(prevUv <= 1.0)) {
             float speed = length(vel * texSize);
-            float baseAlpha = clamp(cam.jitter_and_flags.z * 0.65, 0.10, 0.24);
-            float alpha = lerp(baseAlpha, 0.38, saturate(speed * 0.14));
-            resolvedHdr = invReinhard(lerp(clampedHist, curTone, alpha));
+            float stationary = 1.0 - saturate(speed * 1.5);
+            float3 boxRange = nbMax - nbMin;
+            float edgeContrast = max(boxRange.r, max(boxRange.g, boxRange.b));
+
+            // UE 5.7 `TSRShadingAnalysis.ush`: relax variance clamp & deepen integration on stationary
+            // high-contrast thin-geometry / emissive edges (pine needles, ship rigging, cottage window rims!)
+            // while keeping moving regions tightly clamped (`gamma = 1.25`, `alpha = 0.38`) for zero ghosting!
+            float thinRelax = stationary * saturate((edgeContrast - 0.08) * 3.0);
+            float clampGamma = lerp(1.25, lerp(1.75, 2.55, thinRelax), stationary);
+            float3 cmin = min(nbMin, mean - sigma * clampGamma);
+            float3 cmax = max(nbMax, mean + sigma * clampGamma);
+
+            float3 hist = sampleHistoryCatmullRom(pc.history_slot, prevUv, texSize);
+            float3 histGcs = linearToGCS(hist);
+            float3 clampedHist = clamp(histGcs, cmin, cmax);
+            float3 curGcs = linearToGCS(curHdr);
+
+            float baseAlpha = lerp(clamp(cam.jitter_and_flags.z * 0.50, 0.065, 0.14), 0.055, thinRelax);
+            float alpha = lerp(baseAlpha, 0.38, saturate(speed * 0.18));
+            resolvedHdr = gcsToLinear(lerp(clampedHist, curGcs, alpha));
         }
     }
 
-    // Write Ping-Pong HDR history for next frame
-    gStorageImages[pc.out_history_slot][tid.xy] = float4(resolvedHdr, 1.0);
+    // Store Post-TAA HDR + sky mask (`0.0` sky, `1.0` scene) into `taa_history_next` for Bloom, Exposure & Tonemap!
+    gStorageImages[pc.out_history_slot][tid.xy] = float4(resolvedHdr, isSky ? 0.0 : 1.0);
+}
 
-    // Subtle Contrast Adaptive Sharpening (CAS) in linear space to keep carvings & foliage crisp
+// =============================================================================
+// Pass 2: Post-TAA CAS + Dual-Kawase Bloom + Histogram Auto-Exposure + ACES (`cs_tonemap`)
+// =============================================================================
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cs_tonemap(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= pc.width || tid.y >= pc.height) return;
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+
+    float4 postSample = gTextures[pc.hdr_slot].Load(int3(tid.xy, 0));
+    float3 resolvedHdr = max(postSample.rgb, 0.0);
+    bool isSky = postSample.a < 0.5;
+
+    float2 texSize = float2(pc.width, pc.height);
+    float2 uv = (float2(tid.xy) + 0.5) / texSize;
+
+    // True Post-TAA Contrast Adaptive Sharpening (reads `taa_history_next` neighbors — ZERO raw-jitter reinjection!)
     float3 sharpHdr = resolvedHdr;
     if (!isSky) {
+        int2 maxPx = int2(pc.width - 1, pc.height - 1);
+        float3 nN = max(gTextures[pc.hdr_slot].Load(int3(clamp(int2(tid.xy) + int2(0, -1), int2(0, 0), maxPx), 0)).rgb, 0.0);
+        float3 nS = max(gTextures[pc.hdr_slot].Load(int3(clamp(int2(tid.xy) + int2(0,  1), int2(0, 0), maxPx), 0)).rgb, 0.0);
+        float3 nE = max(gTextures[pc.hdr_slot].Load(int3(clamp(int2(tid.xy) + int2(1,  0), int2(0, 0), maxPx), 0)).rgb, 0.0);
+        float3 nW = max(gTextures[pc.hdr_slot].Load(int3(clamp(int2(tid.xy) + int2(-1, 0), int2(0, 0), maxPx), 0)).rgb, 0.0);
         float3 avgNb = 0.25 * (nN + nS + nE + nW);
         float3 hiPass = resolvedHdr - avgNb;
         float contrast = length(hiPass) / (length(resolvedHdr) + 0.25);
-        float sharpenAmt = 0.22 * saturate(1.0 - contrast * 1.4);
+        float sharpenAmt = 0.18 * saturate(1.0 - contrast * 1.8);
         sharpHdr = max(resolvedHdr + hiPass * sharpenAmt, 0.0);
     }
 
-    // 6-Level Dual-Kawase HDR Bloom Pyramid + 64-Bin Log-Luminance Histogram Auto-Exposure!
+    // Post-TAA 6-Level Dual-Kawase HDR Bloom Pyramid + 64-Bin Log-Luminance Histogram Auto-Exposure!
     float3 bloom = gTextures[pc.bloom_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
     float ev = cam.sky_and_exposure.w + 0.25;
     if (pc.exposure_bda != 0) {

@@ -43,7 +43,7 @@ void ms_main(
     out primitives BrickPrimOut prims[16]
 ) {
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
-    uint total = ((uint*)pc.cluster_args_bda)[pc.count_word_idx];
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], 524288u);
     bool valid = slot < total;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
@@ -170,7 +170,7 @@ void ms_main(
         po.ray_y = ray_y;
         po.ray_center = ray_center;
         po.rev_occ_bounds_off = uint4(br.rev_occ_lo, br.rev_occ_hi, br.bounds_packed, br.cell_offset);
-        po.vis_ids = uint4(job.x, job.w, packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u), 0u);
+        po.vis_ids = uint4(instStableSeed(inst), job.w, packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u), 0u);
         po.depth_row = clip[2];
         po.w_row = clip[3];
         po.cells_bda_u2 = uint2(uint(asset.cells_bda & 0xFFFFFFFFull), uint(asset.cells_bda >> 32ull));

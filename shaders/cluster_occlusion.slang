@@ -33,7 +33,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint pass_mode = pc.pass_and_soft_cap & 1u;
     uint max_soft_brick = pc.pass_and_soft_cap >> 1u;
     uint* args = (uint*)pc.cluster_args_bda;
-    uint in_count = (pass_mode == 0u) ? args[19] : args[23];
+    uint in_count = min((pass_mode == 0u) ? args[19] : args[23], pc.max_vis_tri);
     uint idx = tid.x;
     if (idx >= in_count) return;
 
@@ -112,7 +112,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         && (cluster_px <= 24.0) && (length(world_c) > (world_r * 2.5 + 6.0));
     bool is_hw_tri = is_tri && !is_soft_tri;
 
-    // 3A-i. HW MeshShader Triangle Clusters
+    // 3A-i. HW MeshShader Triangle Clusters (`MAX_VISIBLE_TRIS = 524,288`, separate from 2M candidate queue!)
+    uint max_tri_out = min(pc.max_vis_tri, 524288u);
     uint tri_args_base = (pass_mode == 0u) ? 24u : 28u;
     uint t_cnt = WaveActiveCountBits(is_hw_tri);
     uint t_off = WavePrefixCountBits(is_hw_tri);
@@ -120,8 +121,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint t_base = 0u;
     if (WaveIsFirstLane() && t_cnt > 0u) {
         InterlockedAdd(args[tri_args_base + 3u], t_cnt, t_base);
-        if (t_base < pc.max_vis_tri) {
-            uint last_t = min(t_base + t_cnt - 1u, pc.max_vis_tri - 1u);
+        if (t_base < max_tri_out) {
+            uint last_t = min(t_base + t_cnt - 1u, max_tri_out - 1u);
             publishMeshIndirect(args + tri_args_base, last_t);
             uint dummy;
             if (pass_mode == 0u) {
@@ -136,7 +137,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     t_base = WaveReadLaneFirst(t_base);
     if (is_hw_tri) {
         uint tslot = t_base + t_off;
-        if (tslot < pc.max_vis_tri) {
+        if (tslot < max_tri_out) {
             ((uint4*)pc.out_vis_tri_bda)[tslot] = job;
         }
     }
@@ -148,8 +149,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint st_base = 0u;
     if (WaveIsFirstLane() && st_cnt > 0u) {
         InterlockedAdd(args[sw_tri_base + 3u], st_cnt, st_base);
-        if (st_base < pc.max_vis_tri) {
-            uint last_st = min(st_base + st_cnt - 1u, pc.max_vis_tri - 1u);
+        if (st_base < max_tri_out) {
+            uint last_st = min(st_base + st_cnt - 1u, max_tri_out - 1u);
             publishComputeIndirect(args + sw_tri_base, last_st, 1u); // 1 WG per micro-triangle cluster!
             uint dummy;
             InterlockedAdd(args[100], st_cnt, dummy);
@@ -161,7 +162,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     st_base = WaveReadLaneFirst(st_base);
     if (is_soft_tri) {
         uint stslot = st_base + st_off;
-        if (stslot < pc.max_vis_tri) {
+        if (stslot < max_tri_out) {
             ((uint4*)pc.out_soft_tri_bda)[stslot] = job;
         }
     }

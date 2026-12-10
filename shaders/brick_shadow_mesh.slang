@@ -39,7 +39,7 @@ void ms_main(
     out primitives BrickShadowPrim prims[16]
 ) {
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
-    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], 65536u);
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], 262144u);
     bool valid = slot < total;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;

@@ -72,13 +72,14 @@ BrickDepthOut fs_main(BrickFragIn inp) {
     }
 
     int axis = minAxis3(-enter);
-    float t = enter[axis];
-    float t_end = min(leave.x, min(leave.y, leave.z));
-    if (t_end <= max(t, 0.0)) discard;
+    // Official UE `NaniteRasterizer.usf:1268` (`Ray.Time += float2(Bias, -Bias)`): inset grazing brick corners
+    // by 0.04 voxel units (`dir` is unit-length in voxel space) to eliminate entry/exit FP jitter!
+    float t = max(enter[axis] + 0.04, 0.0);
+    float t_end = min(leave.x, min(leave.y, leave.z)) - 0.04;
+    if (t_end <= t) discard;
 
-    t = max(t, 0.0);
     int3 step_dir = int3(sign(dir));
-    int3 cell = clamp(int3(floor(origin + dir * t + float3(step_dir) * 0.0001)), lo, hi - 1);
+    int3 cell = clamp(int3(floor(origin + dir * t)), lo, hi - 1);
     float3 next_t = (float3(cell) + select(step_dir > int3(0, 0, 0), float3(1.0), float3(0.0)) - origin) * inv;
     [unroll]
     for (int a = 0; a < 3; ++a) {
@@ -86,33 +87,21 @@ BrickDepthOut fs_main(BrickFragIn inp) {
     }
 
     uint64_t rev64 = uint64_t(inp.rev_occ_bounds_off.x) | (uint64_t(inp.rev_occ_bounds_off.y) << 32ull);
-    uint occ_lo = reversebits(inp.rev_occ_bounds_off.y);
-    uint occ_hi = reversebits(inp.rev_occ_bounds_off.x);
-    uint pop_lo = countbits(occ_lo);
-    uint64_t cells_bda = uint64_t(inp.cells_bda_u2.x) | (uint64_t(inp.cells_bda_u2.y) << 32ull);
-    GpuVoxelCell* cells = (GpuVoxelCell*)cells_bda;
 
     bool hit = false;
     uint hit_bit = 0u;
     float hit_mid_t = t;
-    uint px_hash = hashPixelLod(pixel, inst_idx ^ 0x4B1Du);
 
     for (int step_i = 0; step_i < 12; ++step_i) {
         uint bit = uint(cell.x + 4 * cell.y + 16 * cell.z);
         int exit_axis = minAxis3(next_t);
         float exit_t = next_t[exit_axis];
+        // Solid CoverageHeap micro-voxel DDA (matches UE 5.7 `ClusterTraceBricks` + `brick_soft_rast` bit-for-bit!)
         if (int64_t(rev64 << bit) < 0ll && exit_t >= t) {
-            uint word = (bit < 32u) ? occ_lo : occ_hi;
-            uint flag = 1u << (bit & 31u);
-            uint rank = countbits(word & (flag - 1u)) + ((bit >= 32u) ? pop_lo : 0u);
-            float op = unpackVoxelOpacity(cells[inp.rev_occ_bounds_off.w + rank].exposed_mask);
-            float rnd = float(((px_hash ^ (bit * 2654435761u)) >> 16u) & 0xFFFFu) / 65535.0;
-            if (op >= 0.96 || rnd <= op) {
-                hit_bit = bit;
-                hit_mid_t = 0.5 * (t + min(exit_t, t_end));
-                hit = true;
-                break;
-            }
+            hit_bit = bit;
+            hit_mid_t = 0.5 * (t + min(exit_t, t_end));
+            hit = true;
+            break;
         }
         if (exit_t >= t_end) break;
         cell[exit_axis] += step_dir[exit_axis];

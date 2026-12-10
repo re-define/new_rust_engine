@@ -29,7 +29,7 @@ int minAxis3(float3 v) {
 void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
     uint* args = (uint*)pc.cluster_args_bda;
-    uint total = args[pc.count_word_idx];
+    uint total = min(args[pc.count_word_idx], 3145728u);
     if (idx >= total) return;
 
     uint4 job = ((uint4*)pc.soft_bricks_bda)[idx];
@@ -99,11 +99,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     int x0 = clamp(int(floor(px_lo.x)), 0, int(scr_w) - 1);
     int y0 = clamp(int(floor(px_lo.y)), 0, int(scr_h) - 1);
-    int x1 = clamp(int(ceil(px_hi.x)) - 1, 0, int(scr_w) - 1);
-    int y1 = clamp(int(ceil(px_hi.y)) - 1, 0, int(scr_h) - 1);
+    int x1 = clamp(int(ceil(px_hi.x)), 0, int(scr_w) - 1);
+    int y1 = clamp(int(ceil(px_hi.y)), 0, int(scr_h) - 1);
     if (x1 < x0 || y1 < y0) return;
-    x1 = min(x1, x0 + 11);
-    y1 = min(y1, y0 + 11);
+    // Allow full diagonal projection of `<= 11.5 px` 3D bricks (UE `NaniteRasterizer.usf:1654` caps at +30!)
+    x1 = min(x1, x0 + 31);
+    y1 = min(y1, y0 + 31);
 
     float3x3 m3 = float3x3(
         model[0][0], model[0][1], model[0][2],
@@ -128,13 +129,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float4 depth_row = clip[2];
     float4 w_row = clip[3];
     uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
-    GpuVoxelCell* cells = (GpuVoxelCell*)asset.cells_bda;
 
     // Official UE `ReverseBrickBits`: single 64-bit left-shift + sign-bit test!
+    // Coverage-preserving reduction already happened offline in `CoverageHeap`, so every surviving
+    // set bit in `rev64` is a temporally-solid opaque micro-voxel (zero screen-space white-noise boiling!).
     uint64_t rev64 = uint64_t(br.rev_occ_lo) | (uint64_t(br.rev_occ_hi) << 32ull);
-    uint occ_lo = reversebits(br.rev_occ_hi);
-    uint occ_hi = reversebits(br.rev_occ_lo);
-    uint pop_lo = countbits(occ_lo);
+    uint stable_seed = instStableSeed(inst);
 
     uint vis_base = packVisBrick(pc.pass_bit, 1u, idx >> 3u, idx & 7u, 0u);
     uint64_t nearest_key = uint64_t(asuint(nearest_z)) << 32ull;
@@ -153,7 +153,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 continue;
             }
 
-            if (packed_fade != 0xFFFF0000u && !coversLodDither(pixel, packed_fade, inst_idx)) {
+            if (packed_fade != 0xFFFF0000u && !coversLodDither(pixel, packed_fade, stable_seed)) {
                 continue;
             }
             local_traced += 1u;
@@ -182,44 +182,37 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 }
             }
             int axis = minAxis3(-enter);
-            float t = enter[axis];
-            float t_end = min(leave.x, min(leave.y, leave.z));
-            if (t_end <= max(t, 0.0)) continue;
+            // Official UE `NaniteRasterizer.usf:1268` (`Ray.Time += float2(Bias, -Bias)`): inset grazing brick corners
+            // by 0.04 voxel units (`dir` is unit-length in voxel space) to eliminate entry/exit FP jitter!
+            float t = max(enter[axis] + 0.04, 0.0);
+            float t_end = min(leave.x, min(leave.y, leave.z)) - 0.04;
+            if (t_end <= t) continue;
 
-            t = max(t, 0.0);
             int3 step_dir = int3(sign(dir));
-            int3 cell = clamp(int3(floor(origin + dir * t + float3(step_dir) * 0.0001)), lo, hi - 1);
+            int3 cell = clamp(int3(floor(origin + dir * t)), lo, hi - 1);
             float3 next_t = (float3(cell) + select(step_dir > int3(0, 0, 0), float3(1.0), float3(0.0)) - origin) * inv_d;
             [unroll]
             for (int a = 0; a < 3; ++a) {
                 if (abs(dir[a]) < 1e-8) next_t[a] = 1e30;
             }
 
-            uint px_hash = hashPixelLod(pixel, inst_idx ^ 0x4B1Du);
             for (int step_i = 0; step_i < 12; ++step_i) {
                 uint bit = uint(cell.x + 4 * cell.y + 16 * cell.z);
                 int exit_axis = minAxis3(next_t);
                 float exit_t = next_t[exit_axis];
-                // Official UE `ReverseBrickBits` 1-shift sign test!
+                // Official UE `ReverseBrickBits` 1-shift sign test (solid CoverageHeap micro-voxel, zero white-noise flicker!)
                 if (int64_t(rev64 << bit) < 0ll && exit_t >= t) {
-                    uint word = (bit < 32u) ? occ_lo : occ_hi;
-                    uint flag = 1u << (bit & 31u);
-                    uint rank = countbits(word & (flag - 1u)) + ((bit >= 32u) ? pop_lo : 0u);
-                    float op = unpackVoxelOpacity(cells[br.cell_offset + rank].exposed_mask);
-                    float rnd = float(((px_hash ^ (bit * 2654435761u)) >> 16u) & 0xFFFFu) / 65535.0;
-                    if (op >= 0.96 || rnd <= op) {
-                        // Official UE `NaniteRasterizer.usf:1671` midpoint voxel depth!
-                        float mid_t = 0.5 * (t + min(exit_t, t_end));
-                        float4 hit_grid = float4(origin + dir * mid_t, 1.0);
-                        float hit_w = dot(w_row, hit_grid);
-                        if (hit_w > 0.05) {
-                            float hit_depth = dot(depth_row, hit_grid) / hit_w;
-                            if (hit_depth > 0.0 && hit_depth <= 1.0) {
-                                InterlockedMax(vis64[flat_px], packVis64(hit_depth, vis_base | (bit & 63u)));
-                            }
+                    // Official UE `NaniteRasterizer.usf:1671` midpoint voxel depth!
+                    float mid_t = 0.5 * (t + min(exit_t, t_end));
+                    float4 hit_grid = float4(origin + dir * mid_t, 1.0);
+                    float hit_w = dot(w_row, hit_grid);
+                    if (hit_w > 0.05) {
+                        float hit_depth = dot(depth_row, hit_grid) / hit_w;
+                        if (hit_depth > 0.0 && hit_depth <= 1.0) {
+                            InterlockedMax(vis64[flat_px], packVis64(hit_depth, vis_base | (bit & 63u)));
                         }
-                        break;
                     }
+                    break;
                 }
                 if (exit_t >= t_end) break;
                 cell[exit_axis] += step_dir[exit_axis];
