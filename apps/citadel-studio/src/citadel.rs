@@ -11,9 +11,9 @@ use crate::day_night::{CelestialFrame, sample_celestial};
 use anyhow::Result;
 use engine_assets::{
     ColliderShape, MaterialAsset, MeshAsset, OutlineMode, ShadingModel,
-    build_voxel_foliage_from_meshes,
     gltf_loader::{load_gltf_scene, load_image_texture},
-    load_clod_v2, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
+    load_clod_v2, merge_foliage_wood_canopy, primitives, skin_foliage_mesh,
+    skin_foliage_mesh_in_bounds,
 };
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_mover::MoverComponent;
@@ -329,9 +329,9 @@ pub fn build_citadel_scene(
         });
     skin_foliage_mesh_in_bounds(&mut banyan_wood_m, b_miny, b_maxy, b_maxr);
     skin_foliage_mesh_in_bounds(&mut banyan_canopy_m, b_miny, b_maxy, b_maxr);
-    let m_voxel_banyan = reg.insert_named(
-        "clod::voxel_banyan",
-        build_voxel_foliage_from_meshes("citadel_voxel_banyan", &[&banyan_wood_m], &[&banyan_canopy_m], 10, 12, 0.0),
+    let m_banyan_unified = reg.insert_named(
+        "clod::banyan_unified",
+        merge_foliage_wood_canopy("citadel_banyan_unified", &[&banyan_wood_m], &[&banyan_canopy_m], 0.0),
     );
     let m_banyan_wood = reg.insert_named("clod::banyan_wood", banyan_wood_m);
     let m_banyan_canopy = reg.insert_named("clod::banyan_canopy", banyan_canopy_m);
@@ -346,9 +346,9 @@ pub fn build_citadel_scene(
         });
     skin_foliage_mesh_in_bounds(&mut pine_wood_m, p_miny, p_maxy, p_maxr);
     skin_foliage_mesh_in_bounds(&mut pine_canopy_m, p_miny, p_maxy, p_maxr);
-    let m_voxel_pine = reg.insert_named(
-        "clod::voxel_pine",
-        build_voxel_foliage_from_meshes("citadel_voxel_pine", &[&pine_wood_m], &[&pine_canopy_m], 10, 16, 0.0),
+    let m_pine_unified = reg.insert_named(
+        "clod::pine_unified",
+        merge_foliage_wood_canopy("citadel_pine_unified", &[&pine_wood_m], &[&pine_canopy_m], 0.0),
     );
     let m_pine_wood = reg.insert_named("clod::pine_wood", pine_wood_m);
     let m_pine_canopy = reg.insert_named("clod::pine_canopy", pine_canopy_m);
@@ -829,7 +829,7 @@ pub fn build_citadel_scene(
                             scale: Vec3::splat(1.10),
                             bounds_radius: 11.0,
                             tags: foliage_tags | EntityTags::HLOD_PROXY,
-                            mesh: m_voxel_banyan.id,
+                            mesh: m_banyan_unified.id,
                             material: mat_voxel_banyan.id,
                             ..Default::default()
                         });
@@ -866,7 +866,7 @@ pub fn build_citadel_scene(
                             scale: Vec3::splat(1.10),
                             bounds_radius: 11.0,
                             tags: foliage_tags | EntityTags::HLOD_PROXY,
-                            mesh: m_voxel_pine.id,
+                            mesh: m_pine_unified.id,
                             material: mat_voxel_pine.id,
                             ..Default::default()
                         });

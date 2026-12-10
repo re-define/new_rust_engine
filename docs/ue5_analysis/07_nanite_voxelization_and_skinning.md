@@ -205,8 +205,11 @@ flowchart TB
 | **64 深度桶前向后光栅化** | `NaniteRasterBinning.usf`（`RasterGroupDepthBlock`）+ `OcclusionTestPixel` | **已完整对齐**（`brick_depth_prefix/scatter` + HW/SW 混合，**Kovir 实测 Early-Z 拒绝率 94.3%**） |
 | **解析 SGGX 微表面 BRDF** | `SGGX.ush` + `ShadingModels.ush:851-941` | **已完整对齐**（[lighting_direct.slang](../../shaders/lighting_direct.slang) + 无额外附件法线长度编码） |
 | **Nanite Skinning（零 WPO）** | `NaniteEncodeSkinning.cpp` + `NaniteVertexDeformation.ush` | **已完整对齐**（12 骨骼树干+主枝、`QuantizeWeights`、双帧蒙皮速度、`skinClusterBounds`） |
-| **后续可演进差异** | 持久化全局块分配（Streaming Pages 64 KiB 压缩页流）、非均匀 `8×8` 砖打包与可变体素颜色调色板、GPU 驱动每实例自定义骨骼缓冲（支持物理折断/受击形变） | 当前植被复用 32 组相移 12 骨骼调色板（单棵树无法独立受击弯曲）；体素单元采用 16B `GpuVoxelCell`（可进一步位压缩至 8B/cell 减半显存） |
+| **统一烘焙器与离线 `.ndag` 落盘** | 离线 Cooking 写入持久化 Nanite 流式资源，运行时零烘焙 | **已完整对齐**（`baker.rs` 与 `dag_bvh.rs` 彻底统一，CRC32 校验内容寻址 `assets/baked_dag/dag_<hash16>.ndag` + `--bake-dags` 离线烘焙 CLI，启动 **100% 命中零现烘**） |
+| **`ProxyOnly` 超远体素快路径** | 远景 HLOD / Impostor 直接消费粗级 Nanite Voxel 簇 | **已完整对齐**（彻底淘汰旧立方体网格代理，`cluster_instances.slang` 绕过 4 级 BVH8 按屏幕误差直出统一 DAG 的 SGGX 体素簇） |
+| **后续可演进差异** | 非均匀 `8×8` 砖打包与可变体素颜色调色板、GPU 驱动每实例自定义骨骼缓冲（支持物理折断/受击形变） | 当前植被复用 32 组相移 12 骨骼调色板（单棵树无法独立受击弯曲）；体素单元采用 16B `GpuVoxelCell`（可进一步位压缩至 8B/cell 减半显存） |
 
 ### 实测验证（NVIDIA GeForce RTX 5070 · 1920×1080）
-- **Kovir 峡湾森林（9,522 株 12 骨骼植被 + 3,664 株远景体素 + 26,435 实体）**：**92.5 FPS（10.82 ms/f）**，主通道选中 7,969 体素簇 → 1,773 HW + 75,160 SW `4×4×4` 砖，**64 深度桶前向后 Early-Z 拒绝率 94.3%**；静态太阳闪烁审计仅 `0.63% >8/255`，900 帧巡游 `Avg dLuma = 0.254/255`。
-- **Skybridge / Citadel**：Early-Z 拒绝率分别为 **63.4% / 76.8%**，实测 **112.6 FPS / 126.9 FPS**。
+- **离线统一烘焙（`--bake-dags`）**：三场景 206 份唯一 `.ndag`（含 28 套 SGGX 植被 DAG / 10,038 砖 / 31,614 单元，总占用 69.22 MiB），冷烘 4.05 s，运行时 **100% 离线缓存命中（0 misses）**。
+- **Kovir 峡湾森林（9,522 株 12 骨骼植被 + 3,664 株 `ProxyOnly` SGGX 远景体素 + 26,435 实体）**：**101.0 FPS（9.90 ms/f）**（GPU 预热 0.36 s），`ProxyOnly` 快路径直出 58,084 体素候选/帧，主通道渲染 38,849 体素簇 → 14,085 HW + 139,662 SW `4×4×4` 砖（**64 深度桶前向后 Early-Z 拒绝率 89.2%**，集群级 Two-Pass Hi-Z 净剔除 **53.3%**）；静态太阳闪烁审计仅 `0.47% >8/255` / `0.17% >22/255`，半岛城堡视角 `0.19%` / `0.03%`。
+- **Skybridge / Citadel**：Early-Z 拒绝率分别为 **64.3% / 76.2%**，实测 **114.0 FPS / 130.4 FPS**（`NDAG` 命中率 `47/47` 与 `72/72`）。

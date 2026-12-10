@@ -621,16 +621,16 @@ pub fn build_proxy_fortress_mesh(name: &str) -> MeshAsset {
 /// Sculpted High-Precision Unified Pointed Nordic Alpine Spruce / Fir Tree (trunk + 7 cascading
 /// serrated conifer bough tiers + precomputed volumetric crown AO in `uv.x` + bark/needle/snow class
 /// in `uv.y`) in ONE single draw-instanced mesh!
-/// Rigged with our 4-bone hierarchical wind skeleton (`skin_foliage_mesh`) — ZERO WPO!
+/// Rigged with our 12-bone hierarchical Nanite Skinning wind skeleton (`skin_foliage_mesh`) — ZERO WPO!
 pub fn build_unified_alpine_spruce(
     name: &str,
     height: f32,
     base_radius: f32,
     snow_dusting: f32,
     seed: u32,
-) -> (MeshAsset, MeshAsset, MeshAsset) {
-    // We build separate trunk & canopy first so we can ALSO feed them directly into `build_voxel_foliage_from_meshes`,
-    // AND we merge them into a single unified AO/material-tagged `MeshAsset` for ultra-dense 1-entity-per-tree instancing!
+) -> MeshAsset {
+    // Build separate trunk & canopy geometry first, then merge into a single unified AO/material-tagged
+    // 12-bone skinned `MeshAsset` whose Unified Tri+SGGX Voxel DAG renders both near triangles & far voxels!
     let mut trunk = SimpleMeshBuilder::new();
     let mut canopy = SimpleMeshBuilder::new();
 
@@ -768,15 +768,16 @@ pub fn build_unified_alpine_spruce(
     };
     unified.compute_bounds();
     engine_assets::skin_foliage_mesh(&mut unified);
-    (unified, trunk_mesh, canopy_mesh)
+    unified
 }
 
-/// Pack `count` (e.g. 4) tightly-clustered varied-height 3D Micro-Voxel Conifers into ONE single
-/// distant `ProxyOnly` Voxel Grove Mesh! Enables **60,000+ visible distant 3D Micro-Voxel Conifers**
-/// across a 3.2 km valley in a single GPU-culled instanced draw call, with 4-bone skeletal wind rigging!
-pub fn build_voxel_spruce_grove(
+/// Pack `count` (e.g. 4) varied-height unified alpine conifers into ONE single 12-bone skinned
+/// `ProxyOnly` Grove `MeshAsset` baked into a Unified Tri+SGGX Voxel Cluster DAG (`NDAG`).
+/// At `ProxyOnly` horizon distances, `cluster_instances.slang` bypasses BVH8 traversal and emits
+/// this grove's root SGGX `4×4×4` voxel clusters directly (zero legacy cube-mesh proxies!).
+pub fn build_unified_spruce_grove(
     name: &str,
-    voxel_species: &[&MeshAsset],
+    species: &[&MeshAsset],
     count: usize,
     spread_r: f32,
     seed: u32,
@@ -787,7 +788,7 @@ pub fn build_voxel_spruce_grove(
     let mut indices = Vec::new();
 
     for i in 0..count {
-        let src = voxel_species[(i + seed as usize) % voxel_species.len()];
+        let src = species[(i + seed as usize) % species.len()];
         let (ox, oz, sc, yaw, y_drop) = if i == 0 {
             (0.0f32, 0.0f32, 1.08f32, seed as f32 * 0.7, -0.6f32)
         } else {

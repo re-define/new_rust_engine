@@ -1,0 +1,19 @@
+{
+  "format": "NDAG_v1",
+  "mesh": "kovir_proc_spruce",
+  "dag_hash": "4e27769207e24de4",
+  "payload_bytes": 119140,
+  "page_bytes": 65536,
+  "page_count": 2,
+  "lod_levels": 5,
+  "bvh_nodes": 63,
+  "groups": 54,
+  "meshlets": 209,
+  "voxel_clusters": 21,
+  "voxel_bricks": 219,
+  "voxel_cells": 756,
+  "crc32": [
+    769005341,
+    547492755
+  ]
+}

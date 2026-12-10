@@ -19,6 +19,7 @@ use engine_world::{StreamingConfig, World};
 use glam::{DVec3, Mat4, Quat, Vec3};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,6 +30,8 @@ pub struct EngineConfig {
     pub worker_threads: usize,
     pub world_arena_mib: u32,
     pub streaming: StreamingConfig,
+    /// Optional offline `.ndag` disk cache directory for instant zero-bake SGGX Cluster DAG loading.
+    pub dag_cache_dir: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -41,6 +44,7 @@ impl Default for EngineConfig {
                 .unwrap_or(4),
             world_arena_mib: 128,
             streaming: StreamingConfig::default(),
+            dag_cache_dir: None,
         }
     }
 }
@@ -166,6 +170,7 @@ impl EngineRuntime {
             cfg.width,
             cfg.height,
             swapchain,
+            cfg.dag_cache_dir.clone(),
         )?;
 
         let mut warper = MotionWarpingTrait::default();

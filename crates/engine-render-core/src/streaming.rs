@@ -51,6 +51,8 @@ pub struct GpuStreamStats {
     /// Nanite-Grade Cluster DAG + 8-Way BVH + `VK_EXT_mesh_shader` + Sparse `4×4×4` Voxel Brick telemetry
     pub mesh_shader_active: bool,
     pub dag_assets_baked: u32,
+    pub dag_cache_hits: u32,
+    pub dag_cache_misses: u32,
     pub dag_instances_active: u32,
     pub bvh_nodes_visited: u32,
     pub dag_groups_selected: u32,
@@ -61,6 +63,7 @@ pub struct GpuStreamStats {
     pub soft_bricks_rendered: u32,
     pub shadow_far_bricks: u32,
     pub voxel_clusters_visible: u32,
+    pub proxy_root_voxel_clusters: u32,
     pub sw_bricks_early_z_rejected: u32,
     pub sw_bricks_traced_pixels: u32,
     pub effective_cluster_tris_main: u32,

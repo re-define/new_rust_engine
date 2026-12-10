@@ -3,13 +3,10 @@
 //! - Generates true 3D curved fluted trunks with flared roots, golden-angle phyllotaxis primary whorl
 //!   boughs, secondary lateral shoots, and dense V-folded 3D needle/frond assemblies (ZERO alpha cards!)
 //! - Encodes 3D volumetric crown AO in `uv.x` and bark/needle/snow material class in `uv.y`
-//! - Automatically binds our 4-bone hierarchical wind skeleton (`skin_foliage_mesh`) — ZERO WPO!
+//! - Automatically binds our 12-bone hierarchical wind skeleton (`skin_foliage_mesh`) — ZERO WPO!
 //! - Also synthesizes procedural seamless bark PBR textures (`Albedo`, `NormalGL`, `ORM`).
 
-use engine_assets::{
-    AssemblyPartPlacement, MeshAsset, TextureAsset, build_voxel_foliage_from_meshes,
-    skin_foliage_mesh,
-};
+use engine_assets::{AssemblyPartPlacement, MeshAsset, TextureAsset, skin_foliage_mesh};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
@@ -96,14 +93,13 @@ impl FoliageRecipe {
 }
 
 pub struct GeneratedFoliageAsset {
-    /// Unified single-draw 4-bone skeletal mesh (trunk + branches + 3D needle fronds + baked volumetric AO/snow).
+    /// Unified single-draw 12-bone skeletal mesh (trunk + branches + 3D needle fronds + baked volumetric AO/snow);
+    /// distant `ProxyOnly` chunks directly render its Unified DAG Root SGGX Voxel Clusters (zero legacy cube proxies!).
     pub unified_mesh: MeshAsset,
-    /// Separated wood mesh (trunk + primary/secondary boughs) for multi-material or voxel baking.
+    /// Separated wood mesh (trunk + primary/secondary boughs) for multi-material rendering.
     pub wood_mesh: MeshAsset,
     /// Separated 3D needle/foliage assembly mesh (ZERO alpha cards!).
     pub canopy_mesh: MeshAsset,
-    /// Automatically baked distant 3D Micro-Voxel Assembly (26-neighbor AO + snow frosting + 4-bone skeletal wind!).
-    pub voxel_proxy_mesh: MeshAsset,
     /// Procedural seamless bark Albedo / NormalGL / ORM textures.
     pub bark_albedo: TextureAsset,
     pub bark_normal: TextureAsset,
@@ -430,22 +426,12 @@ pub fn generate_high_precision_tree(recipe: &FoliageRecipe) -> GeneratedFoliageA
     skin_foliage_mesh(&mut wood_mesh);
     skin_foliage_mesh(&mut canopy_mesh);
 
-    let voxel_proxy_mesh = build_voxel_foliage_from_meshes(
-        &format!("{}_voxel", recipe.name),
-        &[&wood_mesh],
-        &[&canopy_mesh],
-        8,
-        14,
-        recipe.snow_dusting,
-    );
-
     let (bark_albedo, bark_normal, bark_orm) = generate_bark_pbr_textures(&recipe.name, 256, recipe.seed);
 
     GeneratedFoliageAsset {
         unified_mesh,
         wood_mesh,
         canopy_mesh,
-        voxel_proxy_mesh,
         bark_albedo,
         bark_normal,
         bark_orm,

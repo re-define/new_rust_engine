@@ -16,15 +16,16 @@ pub mod types;
 pub use assembly::{AssemblyPartPlacement, NaniteAssemblyAsset, NaniteAssemblyPart};
 pub use clod::{ClodArchive, ClodPagingMeta, ClodPlantBone, ClodPlantData, ClodStreams, load_clod_v2};
 pub use dag_bvh::{
-    BakedClusterDag, GROUP_FLAG_RESIDENT, GROUP_FLAG_VOXEL_REPLACEMENT, GpuBvhNode,
-    GpuClusterAsset, GpuClusterGroup, GpuMeshlet, GpuVoxelBrick, GpuVoxelCell,
-    MAX_BRICKS_PER_VOXEL_CLUSTER, MAX_BVH_FANOUT, MAX_CLUSTER_BONE_INFLUENCES, MAX_MESHLET_TRIS,
-    MAX_MESHLET_VERTS, MESHLET_FLAG_ROOT_FALLBACK, MESHLET_FLAG_SKINNED, MESHLET_FLAG_VOXEL_BRICKS,
-    bake_mesh_dag_bvh,
+    BakedClusterDag, DAG_BINARY_MAGIC, DAG_BINARY_VERSION, GROUP_FLAG_RESIDENT,
+    GROUP_FLAG_VOXEL_REPLACEMENT, GpuBvhNode, GpuClusterAsset, GpuClusterGroup, GpuMeshlet,
+    GpuVoxelBrick, GpuVoxelCell, MAX_BRICKS_PER_VOXEL_CLUSTER, MAX_BVH_FANOUT,
+    MAX_CLUSTER_BONE_INFLUENCES, MAX_MESHLET_TRIS, MAX_MESHLET_VERTS, MESHLET_FLAG_ROOT_FALLBACK,
+    MESHLET_FLAG_SKINNED, MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh, compute_mesh_dag_hash,
+    dag_cache_filename, is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh,
 };
 pub use foliage::{
-    FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, build_voxel_foliage_from_meshes,
-    create_foliage_skeleton, evaluate_foliage_wind_palettes, evaluate_foliage_wind_palettes_dual,
+    FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, create_foliage_skeleton,
+    evaluate_foliage_wind_palettes, evaluate_foliage_wind_palettes_dual, merge_foliage_wood_canopy,
     skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};

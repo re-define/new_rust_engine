@@ -117,11 +117,10 @@ mod tests {
 
     #[test]
     fn procgen_foliage_geology_baker_and_pcg_all_work() {
-        // 1. High-precision 3D botanical conifer + 4-bone skinning + bark PBR + voxel proxy
+        // 1. High-precision 3D botanical conifer + 12-bone skinning + bark PBR
         let tree = generate_high_precision_tree(&FoliageRecipe::alpine_spruce("test_spruce", 16.0, 42));
         assert!(tree.unified_mesh.indices.len() >= 3000, "high-precision 3D branches & needle sprays");
         assert_eq!(tree.unified_mesh.joints.len(), tree.unified_mesh.positions.len());
-        assert!(!tree.voxel_proxy_mesh.positions.is_empty());
         assert_eq!(tree.bark_albedo.width, 256);
 
         // 2. High-precision 3D Voronoi fractured crimson ironstone cliff + 16-bit displacement
@@ -129,11 +128,12 @@ mod tests {
         assert_eq!(rock.mesh.indices.len(), 5120 * 3);
         assert_eq!(rock.displacement_u16.len(), 256 * 256);
 
-        // 3. Nanite-style Morton Meshlet Clusterizer + 4×4×4 64-bit Sparse Voxel Brick Baker + 64 KiB .pages
-        let baked = bake_cluster_lod_and_voxels(&tree.unified_mesh, 64, true, 0.35);
-        assert!(!baked.clusters.is_empty());
-        assert!(!baked.voxel_bricks.is_empty());
-        assert!(baked.voxel_bricks.iter().all(|b| (b.occ_lo | b.occ_hi) != 0));
+        // 3. Unified UE 5.7+ Mixed Tri+Voxel SGGX DAG Baker + 64 KiB NDAG .pages roundtrip
+        let baked = bake_cluster_lod_and_voxels(&tree.unified_mesh, true, None).expect("unified DAG");
+        assert!(!baked.dag.meshlets.is_empty());
+        assert!(!baked.dag.voxel_bricks.is_empty());
+        assert!(!baked.dag.voxel_cells.is_empty());
+        assert!(baked.dag.voxel_bricks.iter().all(|b| (b.rev_occ_lo | b.rev_occ_hi) != 0));
         let tmp = std::env::temp_dir().join("procgen_test_spruce");
         let pages_p = tmp.with_extension("pages");
         let index_p = tmp.with_extension("index");

@@ -1,5 +1,5 @@
 //! Official UE 5.7+ Nanite Skinning for Foliage (ZERO vertex WPO!) and
-//! 3D Micro-Voxel Distant Foliage Assembly Builder (`build_voxel_foliage_from_meshes`).
+//! Unified Wood+Canopy Foliage Merger (`merge_foliage_wood_canopy`) for SGGX Cluster DAG Baking.
 //!
 //! Architecture ported from UE `ue5-main` (`NaniteEncodeSkinning.cpp`, `SkinningSceneDataDecode.ush`,
 //! `NaniteVertexDeformation.ush`, `TransformProviders.usf`):
@@ -329,29 +329,26 @@ pub fn evaluate_foliage_wind_palettes_dual(
     )
 }
 
-/// Build a distant **3D Micro-Voxel Foliage Assembly** directly by voxelizing real high-precision
-/// tree meshes (`trunk + canopy`) into a surface-culled 3D voxel grid with:
-/// - Exact 6-neighbor internal face culling (~85% triangle reduction vs naive cubes)
-/// - Exact 26-neighbor 3D volumetric Ambient Occlusion baked into `uv.x` (`[0.24 .. 1.0]`)
-/// - Material class + alpine snow frosting baked into `uv.y` (`0.0 = bark`, `0.5 = evergreen needle`, `1.0 = snow-dusted crown`)
-/// - Crown-blended spherical + face normals so distant voxel forests catch sunlight, translucency,
-///   and 2-cascade far directional shadows with lush volumetric depth!
-/// - Automatic 4-bone skeletal rigging (`skin_foliage_mesh`) so even voxel foliage uses bones, never WPO.
-pub fn build_voxel_foliage_from_meshes(
+/// Merge high-precision trunk + canopy foliage meshes into a single unified 12-bone skinned
+/// `MeshAsset` whose `uv.x` encodes volumetric crown AO (`[0.32..1.0]`) and `uv.y` encodes
+/// material class (`0.0 = bark`, `0.55 = evergreen canopy`, `0.85..1.0 = snow-dusted tips`).
+///
+/// Fed directly into `dag_bvh::bake_mesh_dag_bvh` so distant `ProxyOnly` chunks render true
+/// **Unified DAG Root SGGX Voxel Clusters** (via 64-bucket Front-to-Back DDA + Analytic SGGX BRDF)
+/// instead of legacy exposed-face cube proxies!
+pub fn merge_foliage_wood_canopy(
     name: &str,
     trunk_meshes: &[&MeshAsset],
     canopy_meshes: &[&MeshAsset],
-    grid_xz: usize,
-    grid_y: usize,
     snow_dusting: f32,
 ) -> MeshAsset {
-    let gx = grid_xz.clamp(4, 24);
-    let gy = grid_y.clamp(6, 36);
-    let gz = gx;
-
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    let mut total_verts = 0usize;
+    let mut total_indices = 0usize;
     for m in trunk_meshes.iter().chain(canopy_meshes.iter()) {
+        total_verts += m.positions.len();
+        total_indices += m.indices.len();
         for &p in &m.positions {
             let v = Vec3::from_array(p);
             bmin = bmin.min(v);
@@ -362,219 +359,39 @@ pub fn build_voxel_foliage_from_meshes(
         bmin = Vec3::new(-2.0, 0.0, -2.0);
         bmax = Vec3::new(2.0, 8.0, 2.0);
     }
-    let extent = (bmax - bmin).max(Vec3::splat(0.5));
-    let cell = Vec3::new(extent.x / gx as f32, extent.y / gy as f32, extent.z / gz as f32);
+    let ext_y = (bmax.y - bmin.y).max(0.5);
+    let center_xz = Vec3::new((bmin.x + bmax.x) * 0.5, 0.0, (bmin.z + bmax.z) * 0.5);
+    let max_r = ((bmax.x - bmin.x).hypot(bmax.z - bmin.z) * 0.5).max(0.5);
+    let snow = snow_dusting.clamp(0.0, 1.0);
 
-    // 0 = empty, 1 = bark/trunk, 2 = green needle foliage, 3 = snow-dusted upper foliage
-    let mut grid = vec![0u8; gx * gy * gz];
-    let idx_of = |x: usize, y: usize, z: usize| -> usize { (y * gz + z) * gx + x };
+    let mut positions = Vec::with_capacity(total_verts);
+    let mut normals = Vec::with_capacity(total_verts);
+    let mut uvs = Vec::with_capacity(total_verts);
+    let mut indices = Vec::with_capacity(total_indices);
 
-    let mut stamp = |p: Vec3, kind: u8| {
-        let rel = (p - bmin) / extent;
-        let ix = ((rel.x * gx as f32).floor() as isize).clamp(0, gx as isize - 1) as usize;
-        let iy = ((rel.y * gy as f32).floor() as isize).clamp(0, gy as isize - 1) as usize;
-        let iz = ((rel.z * gz as f32).floor() as isize).clamp(0, gz as isize - 1) as usize;
-        let slot = &mut grid[idx_of(ix, iy, iz)];
-        // Foliage overrides empty; bark preserves trunk visibility when not already foliage
-        if *slot == 0 || (kind == 2 && *slot == 1) {
-            *slot = kind;
-        }
-    };
-
-    // Rasterize triangle vertices + edge/centroid samples into the 3D voxel grid
-    for (meshes, kind) in [(trunk_meshes, 1u8), (canopy_meshes, 2u8)] {
+    for (meshes, is_canopy) in [(trunk_meshes, false), (canopy_meshes, true)] {
         for m in meshes {
-            for tri in m.indices.chunks_exact(3) {
-                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                if i0 >= m.positions.len() || i1 >= m.positions.len() || i2 >= m.positions.len() {
-                    continue;
-                }
-                let p0 = Vec3::from_array(m.positions[i0]);
-                let p1 = Vec3::from_array(m.positions[i1]);
-                let p2 = Vec3::from_array(m.positions[i2]);
-                stamp(p0, kind);
-                stamp(p1, kind);
-                stamp(p2, kind);
-                stamp((p0 + p1 + p2) * (1.0 / 3.0), kind);
-                stamp((p0 + p1) * 0.5, kind);
-                stamp((p1 + p2) * 0.5, kind);
-                stamp((p2 + p0) * 0.5, kind);
+            let base = positions.len() as u32;
+            for (vi, &p) in m.positions.iter().enumerate() {
+                let n = m.normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]);
+                let h_frac = ((p[1] - bmin.y) / ext_y).clamp(0.0, 1.0);
+                let rad_frac =
+                    ((p[0] - center_xz.x).hypot(p[2] - center_xz.z) / max_r).clamp(0.0, 1.0);
+                let ao = (0.36 + 0.34 * h_frac + 0.30 * rad_frac).clamp(0.30, 1.0);
+                let cls = if !is_canopy {
+                    0.0
+                } else {
+                    let sky_top = (n[1] * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let frost = snow * (h_frac * 0.65 + sky_top * 0.35);
+                    (0.54 + frost * 0.44).clamp(0.50, 0.98)
+                };
+                positions.push(p);
+                normals.push(n);
+                uvs.push([ao, cls]);
             }
-        }
-    }
-
-    // Mark snow-dusted upper/exposed canopy voxels (top of branches exposed to sky!)
-    if snow_dusting > 0.01 {
-        let snow_y_min = ((gy as f32) * (0.35 - 0.15 * snow_dusting.clamp(0.0, 1.0))) as usize;
-        for y in snow_y_min..gy {
-            for z in 0..gz {
-                for x in 0..gx {
-                    if grid[idx_of(x, y, z)] == 2 {
-                        let sky_open = y + 1 >= gy || grid[idx_of(x, y + 1, z)] == 0;
-                        let hash = ((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) & 0xFF;
-                        if sky_open && (hash as f32 / 255.0) < snow_dusting {
-                            grid[idx_of(x, y, z)] = 3;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let crown_center = Vec3::new(
-        (bmin.x + bmax.x) * 0.5,
-        bmin.y + extent.y * 0.52,
-        (bmin.z + bmax.z) * 0.5,
-    );
-
-    let mut positions = Vec::with_capacity(4096);
-    let mut normals = Vec::with_capacity(4096);
-    let mut uvs = Vec::with_capacity(4096);
-    let mut indices = Vec::with_capacity(6144);
-
-    let is_occ = |x: isize, y: isize, z: isize| -> bool {
-        if x < 0 || y < 0 || z < 0 || x >= gx as isize || y >= gy as isize || z >= gz as isize {
-            return false;
-        }
-        grid[idx_of(x as usize, y as usize, z as usize)] != 0
-    };
-
-    let faces: [([isize; 3], Vec3, [Vec3; 4]); 6] = [
-        (
-            [1, 0, 0],
-            Vec3::X,
-            [
-                Vec3::new(0.5, -0.5, 0.5),
-                Vec3::new(0.5, -0.5, -0.5),
-                Vec3::new(0.5, 0.5, -0.5),
-                Vec3::new(0.5, 0.5, 0.5),
-            ],
-        ),
-        (
-            [-1, 0, 0],
-            Vec3::NEG_X,
-            [
-                Vec3::new(-0.5, -0.5, -0.5),
-                Vec3::new(-0.5, -0.5, 0.5),
-                Vec3::new(-0.5, 0.5, 0.5),
-                Vec3::new(-0.5, 0.5, -0.5),
-            ],
-        ),
-        (
-            [0, 1, 0],
-            Vec3::Y,
-            [
-                Vec3::new(-0.5, 0.5, 0.5),
-                Vec3::new(0.5, 0.5, 0.5),
-                Vec3::new(0.5, 0.5, -0.5),
-                Vec3::new(-0.5, 0.5, -0.5),
-            ],
-        ),
-        (
-            [0, -1, 0],
-            Vec3::NEG_Y,
-            [
-                Vec3::new(-0.5, -0.5, -0.5),
-                Vec3::new(0.5, -0.5, -0.5),
-                Vec3::new(0.5, -0.5, 0.5),
-                Vec3::new(-0.5, -0.5, 0.5),
-            ],
-        ),
-        (
-            [0, 0, 1],
-            Vec3::Z,
-            [
-                Vec3::new(-0.5, -0.5, 0.5),
-                Vec3::new(0.5, -0.5, 0.5),
-                Vec3::new(0.5, 0.5, 0.5),
-                Vec3::new(-0.5, 0.5, 0.5),
-            ],
-        ),
-        (
-            [0, 0, -1],
-            Vec3::NEG_Z,
-            [
-                Vec3::new(0.5, -0.5, -0.5),
-                Vec3::new(-0.5, -0.5, -0.5),
-                Vec3::new(-0.5, 0.5, -0.5),
-                Vec3::new(0.5, 0.5, -0.5),
-            ],
-        ),
-    ];
-
-    // Slight voxel puff (1.14x) avoids micro-pinholes between diagonal pine branches at distance
-    let puff = cell * 1.14;
-
-    for y in 0..gy {
-        for z in 0..gz {
-            for x in 0..gx {
-                let kind = grid[idx_of(x, y, z)];
-                if kind == 0 {
-                    continue;
-                }
-                let center = bmin
-                    + Vec3::new(
-                        (x as f32 + 0.5) * cell.x,
-                        (y as f32 + 0.5) * cell.y,
-                        (z as f32 + 0.5) * cell.z,
-                    );
-
-                // 26-neighbor 3D volumetric Ambient Occlusion (interior dark, outer needle clusters bright!)
-                let mut occ_neighbors = 0u32;
-                for dy in -1..=1isize {
-                    for dz in -1..=1isize {
-                        for dx in -1..=1isize {
-                            if dx == 0 && dy == 0 && dz == 0 {
-                                continue;
-                            }
-                            if is_occ(x as isize + dx, y as isize + dy, z as isize + dz) {
-                                occ_neighbors += 1;
-                            }
-                        }
-                    }
-                }
-                let height_ao = 0.55 + 0.45 * (y as f32 / gy.max(1) as f32);
-                let ao = ((1.0 - (occ_neighbors as f32 / 26.0) * 0.72) * height_ao).clamp(0.24, 1.0);
-                let radial = (center - crown_center).normalize_or_zero();
-
-                for &(dir, face_n, corners) in &faces {
-                    if is_occ(
-                        x as isize + dir[0],
-                        y as isize + dir[1],
-                        z as isize + dir[2],
-                    ) {
-                        continue;
-                    }
-                    // Crown-blended normal gives lush volumetric shading while preserving crisp voxel facets
-                    let n = if kind == 1 {
-                        face_n
-                    } else {
-                        face_n.lerp(radial, 0.46).normalize_or_zero()
-                    };
-                    // Material channel packed into uv.y:
-                    //   0.0 = bark, 0.5 = dark evergreen needle, 1.0 = snow-dusted top face
-                    let mat_v = if kind == 1 {
-                        0.0f32
-                    } else if kind == 3 && dir[1] >= 0 {
-                        if dir[1] > 0 { 1.0 } else { 0.78 }
-                    } else {
-                        0.5f32
-                    };
-                    let base_v = positions.len() as u32;
-                    for c in corners {
-                        let wp = center + c * puff;
-                        positions.push(wp.to_array());
-                        normals.push(n.to_array());
-                        uvs.push([ao, mat_v]);
-                    }
-                    indices.extend_from_slice(&[
-                        base_v,
-                        base_v + 1,
-                        base_v + 2,
-                        base_v,
-                        base_v + 2,
-                        base_v + 3,
-                    ]);
+            for &idx in &m.indices {
+                if (idx as usize) < m.positions.len() {
+                    indices.push(base + idx);
                 }
             }
         }
@@ -606,7 +423,7 @@ mod tests {
     use crate::primitives;
 
     #[test]
-    fn foliage_skeletal_skinning_and_3d_voxelizer_work() {
+    fn foliage_12_bone_skinning_and_unified_merger_work() {
         let mut trunk = primitives::unit_cube();
         for p in &mut trunk.positions {
             p[0] *= 0.4;
@@ -620,20 +437,21 @@ mod tests {
             p[2] *= 2.4;
         }
 
-        let vox = build_voxel_foliage_from_meshes("test_voxel_pine", &[&trunk], &[&canopy], 8, 12, 0.5);
-        assert!(!vox.positions.is_empty());
-        assert!(!vox.indices.is_empty());
-        assert_eq!(vox.joints.len(), vox.positions.len());
-        assert_eq!(vox.weights.len(), vox.positions.len());
-        // Verify volumetric AO in uv.x and snow-dusted crowns in uv.y
-        assert!(vox.uvs.iter().all(|uv| uv[0] >= 0.23 && uv[0] <= 1.01));
-        assert!(vox.uvs.iter().any(|uv| uv[1] > 0.8));
+        let unified = merge_foliage_wood_canopy("test_unified_pine", &[&trunk], &[&canopy], 0.65);
+        assert_eq!(unified.positions.len(), trunk.positions.len() + canopy.positions.len());
+        assert_eq!(unified.indices.len(), trunk.indices.len() + canopy.indices.len());
+        assert_eq!(unified.joints.len(), unified.positions.len());
+        assert_eq!(unified.weights.len(), unified.positions.len());
+        assert!(unified.uvs.iter().all(|uv| uv[0] >= 0.29 && uv[0] <= 1.01));
+        assert!(unified.uvs.iter().any(|uv| uv[1] == 0.0));
+        assert!(unified.uvs.iter().any(|uv| uv[1] > 0.78));
 
-        let palettes = evaluate_foliage_wind_palettes(3.2, 1.2, 10.0);
-        assert_eq!(palettes.len(), FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT);
-        // Bone 0 is strictly identity (anchored root!)
+        let (curr, prev) = evaluate_foliage_wind_palettes_dual(3.2, 3.18, 1.2, 10.0);
+        assert_eq!(curr.len(), FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT);
+        assert_eq!(prev.len(), FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT);
         for v in 0..FOLIAGE_WIND_VARIANTS {
-            assert_eq!(palettes[v * FOLIAGE_BONE_COUNT], Mat4::IDENTITY);
+            assert_eq!(curr[v * FOLIAGE_BONE_COUNT], Mat4::IDENTITY);
+            assert_eq!(prev[v * FOLIAGE_BONE_COUNT], Mat4::IDENTITY);
         }
     }
 }

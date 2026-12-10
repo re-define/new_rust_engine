@@ -11,7 +11,10 @@ use crate::virtual_texture::{
 };
 use anyhow::Result;
 use ash::vk;
-use engine_assets::{AssetRegistry, GpuClusterAsset, MaterialAsset, MeshAsset, bake_mesh_dag_bvh};
+use engine_assets::{
+    AssetRegistry, GpuClusterAsset, MaterialAsset, MeshAsset, is_dag_eligible_mesh,
+    is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh,
+};
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_rhi_vulkan::{
     BindlessHeap, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, VulkanDevice,
@@ -19,6 +22,7 @@ use engine_rhi_vulkan::{
 use gpu_allocator::MemoryLocation;
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// GPU-resident Unified Tri+Voxel Cluster DAG + 8-Way Spatial BVH + `TSGGX` Bricks + Bone Influences!
@@ -825,7 +829,11 @@ pub struct GpuSceneCache {
     pub last_gpu_feedback: GpuFeedbackPacket,
     /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + Depth-Bucket Brick + Per-Pixel Bin counters retired from frame `N - 2`.
     pub last_cluster_args: [u32; 128],
+    /// Optional offline `.ndag` disk cache directory (zero runtime re-baking when populated!).
+    pub dag_cache_dir: Option<PathBuf>,
     pub dag_assets_baked: u32,
+    pub dag_cache_hits: u32,
+    pub dag_cache_misses: u32,
     pub active_dag_instance_count: u32,
     pub draw_batches: Vec<DrawBatch>,
     pub active_instance_count: u32,
@@ -853,6 +861,7 @@ impl GpuSceneCache {
         bindless: Arc<BindlessHeap>,
         width: u32,
         height: u32,
+        dag_cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
         let pipelines = RenderPipelines::new(Arc::clone(&device), &bindless)?;
         let targets = FrameRenderTargets::new(Arc::clone(&device), &bindless, width, height)?;
@@ -1217,7 +1226,10 @@ impl GpuSceneCache {
             vsm_args_buf,
             last_gpu_feedback: GpuFeedbackPacket::default(),
             last_cluster_args: [0u32; 128],
+            dag_cache_dir,
             dag_assets_baked: 0,
+            dag_cache_hits: 0,
+            dag_cache_misses: 0,
             active_dag_instance_count: 0,
             draw_batches: Vec::new(),
             active_instance_count: 0,
@@ -1341,33 +1353,23 @@ impl GpuSceneCache {
         let i_handle = index_buf.handle;
         let count = mesh.indices.len() as u32;
 
-        // Automatically bake Multi-Level Boundary-Locked QEM Cluster DAG + 8-Way Spatial BVH
-        // (+ UE 5.7 Sparse `4×4×4` Voxel Bricks for skeletal foliage!) whenever `VK_EXT_mesh_shader` is active!
-        let ln = mesh.name.to_ascii_lowercase();
-        let dag_eligible = self.device.supports_mesh_shader
-            && mesh.indices.len() >= 144
-            && !ln.starts_with("terr_")
-            && !ln.contains("terrain")
-            && !ln.contains("water")
-            && !ln.contains("voxel_")
-            && !ln.contains("proxy_")
-            && !ln.contains("river")
-            && !ln.contains("fjord")
-            && !ln.contains("lake");
-        let is_foliage = !ln.contains("stump")
-            && (ln.contains("spruce")
-                || ln.contains("pine")
-                || ln.contains("fir")
-                || ln.contains("conifer")
-                || ln.contains("canopy")
-                || ln.contains("fern")
-                || ln.contains("banyan")
-                || ln.contains("foliage")
-                || ln.contains("bush")
-                || ln.contains("leaf"));
+        // Automatically load (or bake) Multi-Level Boundary-Locked QEM Cluster DAG + 8-Way Spatial BVH
+        // (+ UE 5.7 Unified SGGX `4×4×4` Voxel Clusters for skeletal foliage!) whenever `VK_EXT_mesh_shader` is active!
+        let dag_eligible = self.device.supports_mesh_shader && is_dag_eligible_mesh(&mesh);
+        let is_foliage = is_foliage_dag_mesh(&mesh);
 
         let cluster = if dag_eligible {
-            if let Some(baked) = bake_mesh_dag_bvh(&mesh, is_foliage, Some((id.0 as u32) & 127)) {
+            if let Some((baked, cache_hit)) = load_or_bake_mesh_dag_bvh(
+                &mesh,
+                is_foliage,
+                Some((id.0 as u32) & 127),
+                self.dag_cache_dir.as_deref(),
+            ) {
+                if cache_hit {
+                    self.dag_cache_hits += 1;
+                } else {
+                    self.dag_cache_misses += 1;
+                }
                 let mut stages: Vec<GpuBuffer> = Vec::with_capacity(8);
                 let mut pending_copies: Vec<(vk::Buffer, vk::Buffer, u64)> = Vec::with_capacity(8);
                 let mut prep_gpu_buf = |label: &str, bytes: &[u8]| -> Result<GpuBuffer> {

@@ -23,9 +23,9 @@ use crate::skybridge_assets::{
 use anyhow::Result;
 use engine_assets::{
     ColliderShape, MaterialAsset, MeshAsset, OutlineMode, ShadingModel,
-    build_voxel_foliage_from_meshes,
     gltf_loader::{load_gltf_scene, load_image_texture},
-    load_clod_v2, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
+    load_clod_v2, merge_foliage_wood_canopy, primitives, skin_foliage_mesh,
+    skin_foliage_mesh_in_bounds,
 };
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_mover::MoverComponent;
@@ -353,8 +353,8 @@ pub fn build_skybridge_scene(
     let m_shrine = load_clod("sky::shrine", "sanctuary_shrine.clod", 4)?;
     let m_medallion = load_clod("sky::medallion", "relief_medallion.clod", 5)?;
 
-    // Rig foliage `.clod` trees with 4-bone hierarchical wind skeletons (zero WPO!) AND bake
-    // 3D Micro-Voxel distant proxy assemblies directly from the high-precision trunk + canopy meshes!
+    // Rig foliage `.clod` trees with 12-bone hierarchical Nanite Skinning (zero WPO!) AND merge
+    // trunk + canopy into unified meshes whose DAG root SGGX Voxel Clusters render in `ProxyOnly`!
     let mut banyan_wood_mesh = load_clod_raw("sacred_banyan_wood.clod", 6)?;
     let mut banyan_leaf_mesh = load_clod_raw("sacred_banyan_canopy.clod", 7)?;
     let (b_miny, b_maxy, b_maxr) = [&banyan_wood_mesh, &banyan_leaf_mesh]
@@ -365,9 +365,9 @@ pub fn build_skybridge_scene(
         });
     skin_foliage_mesh_in_bounds(&mut banyan_wood_mesh, b_miny, b_maxy, b_maxr);
     skin_foliage_mesh_in_bounds(&mut banyan_leaf_mesh, b_miny, b_maxy, b_maxr);
-    let m_voxel_banyan = reg.insert_named(
-        "sky::voxel_banyan",
-        build_voxel_foliage_from_meshes("sky_voxel_banyan", &[&banyan_wood_mesh], &[&banyan_leaf_mesh], 10, 12, 0.0),
+    let m_banyan_unified = reg.insert_named(
+        "sky::banyan_unified",
+        merge_foliage_wood_canopy("sky_banyan_unified", &[&banyan_wood_mesh], &[&banyan_leaf_mesh], 0.0),
     );
     let m_banyan_wood = reg.insert_named("sky::banyan_wood", banyan_wood_mesh);
     let m_banyan_leaf = reg.insert_named("sky::banyan_leaf", banyan_leaf_mesh);
@@ -382,9 +382,9 @@ pub fn build_skybridge_scene(
         });
     skin_foliage_mesh_in_bounds(&mut pine_wood_mesh, p_miny, p_maxy, p_maxr);
     skin_foliage_mesh_in_bounds(&mut pine_leaf_mesh, p_miny, p_maxy, p_maxr);
-    let m_voxel_pine = reg.insert_named(
-        "sky::voxel_pine",
-        build_voxel_foliage_from_meshes("sky_voxel_pine", &[&pine_wood_mesh], &[&pine_leaf_mesh], 10, 16, 0.0),
+    let m_pine_unified = reg.insert_named(
+        "sky::pine_unified",
+        merge_foliage_wood_canopy("sky_pine_unified", &[&pine_wood_mesh], &[&pine_leaf_mesh], 0.0),
     );
     let m_pine_wood = reg.insert_named("sky::pine_wood", pine_wood_mesh);
     let m_pine_leaf = reg.insert_named("sky::pine_leaf", pine_leaf_mesh);
@@ -1389,7 +1389,7 @@ pub fn build_skybridge_scene(
                             mat_banyan_bark,
                             m_banyan_leaf,
                             mat_banyan_leaf,
-                            m_voxel_banyan,
+                            m_banyan_unified,
                             mat_voxel_banyan,
                         )
                     } else {
@@ -1398,7 +1398,7 @@ pub fn build_skybridge_scene(
                             mat_pine_bark,
                             m_pine_leaf,
                             mat_pine_leaf,
-                            m_voxel_pine,
+                            m_pine_unified,
                             mat_voxel_pine,
                         )
                     };

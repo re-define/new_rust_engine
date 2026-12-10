@@ -3,6 +3,8 @@
 //!                                Swapchain rendering inside an owned Win32 viewport surface.
 //! - `--scene kovir|skybridge|citadel`: Selects the 3.2 km Kovir Alpine Fjord (default), 1.2 km Skybridge, or Citadel.
 //! - `--benchmark <frames>`     : Measures pure live GPU/CPU throughput (no host readback / video encode).
+//! - `--bake-dags`              : Offline-bakes all Unified Tri+SGGX Voxel DAGs (`.ndag`) for every scene
+//!                                into `assets/baked_dag/` for instant zero-bake startup.
 //! - `--record-video <out.mp4>` : Drives GT/RT/RHI + Physics + IO across the cinematic tour and encodes
 //!                                a crisp high-bitrate native H.264 `.mp4` video.
 
@@ -17,6 +19,10 @@ mod video;
 
 use anyhow::Result;
 use citadel::{CitadelLightRig, build_citadel_scene, sync_npc_scene_graph_children};
+use engine_assets::{
+    MeshAsset, compute_mesh_dag_hash, is_dag_eligible_mesh, is_foliage_dag_mesh,
+    load_or_bake_mesh_dag_bvh,
+};
 use engine_render_core::CameraSnapshot;
 use engine_runtime::{
     EngineConfig, EngineRuntime, InputEvent,
@@ -105,6 +111,7 @@ fn main() -> Result<()> {
     let mut keyframes_dir: Option<PathBuf> = None;
     let mut flicker_audit_dir: Option<PathBuf> = None;
     let mut benchmark_frames: Option<u32> = None;
+    let mut bake_dags = false;
     let mut assets_root = resolve_default_assets_root();
     let mut width = 1280u32;
     let mut height = 720u32;
@@ -138,6 +145,9 @@ fn main() -> Result<()> {
             "--benchmark" => {
                 i += 1;
                 benchmark_frames = Some(args[i].parse()?);
+            }
+            "--bake-dags" => {
+                bake_dags = true;
             }
             "--assets" => {
                 i += 1;
@@ -174,7 +184,9 @@ fn main() -> Result<()> {
         SceneKind::Citadel => 160,
     });
 
-    if let Some(frames) = benchmark_frames {
+    if bake_dags {
+        run_bake_dags(&assets_root)?;
+    } else if let Some(frames) = benchmark_frames {
         run_benchmark(scene, &assets_root, width, height, frames, npc_count)?;
     } else if let Some(audit_dir) = flicker_audit_dir {
         run_flicker_audit(scene, &assets_root, &audit_dir, width, height, npc_count)?;
@@ -196,6 +208,140 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Offline Unified Tri+SGGX Voxel Cluster DAG Baker (`--bake-dags`):
+/// Builds every scene (`kovir`, `skybridge`, `citadel`), deduplicates all DAG-eligible `MeshAsset`s
+/// by content hash, and bakes canonical CRC32-verified `.ndag` caches in parallel into `assets/baked_dag/`.
+fn run_bake_dags(assets_root: &Path) -> Result<()> {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let t_all = Instant::now();
+    let baked_dir = assets_root.join("baked_dag");
+    std::fs::create_dir_all(&baked_dir)?;
+    println!("=== NewRustEngine Offline Unified SGGX DAG Baker (--bake-dags) ===");
+    println!("Output Dir: {}", baked_dir.display());
+
+    let mut seen_hashes: HashSet<u64> = HashSet::new();
+    let mut total_baked = 0u32;
+    let mut total_hits = 0u32;
+    let mut total_foliage_dags = 0u32;
+    let mut total_bricks = 0u64;
+    let mut total_cells = 0u64;
+
+    for scene in [SceneKind::Kovir, SceneKind::Skybridge, SceneKind::Citadel] {
+        let t_scene = Instant::now();
+        let mut engine = EngineRuntime::new(
+            EngineConfig {
+                width: 128,
+                height: 128,
+                dag_cache_dir: Some(baked_dir.clone()),
+                ..Default::default()
+            },
+            None,
+        )?;
+        let _ = scene.build(&mut engine, assets_root, 8)?;
+
+        let mut work: Vec<(u32, std::sync::Arc<MeshAsset>, bool)> = Vec::new();
+        for (h, mesh) in engine.assets.iter::<MeshAsset>() {
+            if !is_dag_eligible_mesh(&mesh) {
+                continue;
+            }
+            let is_fol = is_foliage_dag_mesh(&mesh);
+            let hash = compute_mesh_dag_hash(&mesh, is_fol);
+            if seen_hashes.insert(hash) {
+                work.push(((h.id.0 as u32) & 127, mesh, is_fol));
+            }
+        }
+
+        let scene_baked = AtomicU32::new(0);
+        let scene_hits = AtomicU32::new(0);
+        let scene_fol = AtomicU32::new(0);
+        let scene_bricks = std::sync::atomic::AtomicU64::new(0);
+        let scene_cells = std::sync::atomic::AtomicU64::new(0);
+
+        engine.workers.parallel_for(work.len(), 1, |idx, _| {
+            let (unit_base, ref mesh, is_fol) = work[idx];
+            if let Some((dag, hit)) =
+                load_or_bake_mesh_dag_bvh(mesh, is_fol, Some(unit_base), Some(&baked_dir))
+            {
+                if hit {
+                    scene_hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    scene_baked.fetch_add(1, Ordering::Relaxed);
+                }
+                if dag.has_voxel_bricks {
+                    scene_fol.fetch_add(1, Ordering::Relaxed);
+                    scene_bricks.fetch_add(dag.voxel_bricks.len() as u64, Ordering::Relaxed);
+                    scene_cells.fetch_add(dag.voxel_cells.len() as u64, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let sb = scene_baked.load(Ordering::Relaxed);
+        let sh = scene_hits.load(Ordering::Relaxed);
+        let sf = scene_fol.load(Ordering::Relaxed);
+        let sbr = scene_bricks.load(Ordering::Relaxed);
+        let scl = scene_cells.load(Ordering::Relaxed);
+        total_baked += sb;
+        total_hits += sh;
+        total_foliage_dags += sf;
+        total_bricks += sbr;
+        total_cells += scl;
+        println!(
+            "  [{:<34}] {:3} unique DAGs ({:3} freshly baked, {:3} cache hits) | {:2} SGGX Foliage DAGs ({} bricks, {} cells) in {:.2}s",
+            scene.label(),
+            work.len(),
+            sb,
+            sh,
+            sf,
+            sbr,
+            scl,
+            t_scene.elapsed().as_secs_f32(),
+        );
+    }
+
+    let mut ndag_files = 0usize;
+    let mut ndag_bytes = 0u64;
+    let mut pages_files = 0usize;
+    let mut pages_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&baked_dir) {
+        for entry in rd.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                match entry.path().extension().and_then(|e| e.to_str()) {
+                    Some("ndag") => {
+                        ndag_files += 1;
+                        ndag_bytes += meta.len();
+                    }
+                    Some("pages") | Some("index") => {
+                        pages_files += 1;
+                        pages_bytes += meta.len();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    println!(
+        "=== Offline Bake Complete in {:.2}s | Fresh: {} | Cache Hits: {} | Foliage SGGX DAGs: {} ({} bricks, {} cells) ===",
+        t_all.elapsed().as_secs_f32(),
+        total_baked,
+        total_hits,
+        total_foliage_dags,
+        total_bricks,
+        total_cells,
+    );
+    println!(
+        "Disk Footprint  : {} .ndag files ({:.2} MiB) + {} .pages/.index files ({:.2} MiB)",
+        ndag_files,
+        ndag_bytes as f64 / (1024.0 * 1024.0),
+        pages_files,
+        pages_bytes as f64 / (1024.0 * 1024.0),
+    );
+    Ok(())
+}
+
 /// Measure pure live Vulkan GPU/CPU rendering throughput (no RGBA8 GPU->CPU readback or video encode).
 fn run_benchmark(
     scene: SceneKind,
@@ -211,6 +357,7 @@ fn run_benchmark(
         EngineConfig {
             width,
             height,
+            dag_cache_dir: Some(assets_root.join("baked_dag")),
             ..Default::default()
         },
         None,
@@ -241,6 +388,7 @@ fn run_benchmark(
         engine.world.last_streaming_stats.unloaded_blueprints,
     );
 
+    let t_warm = Instant::now();
     let dt = 1.0 / 60.0;
     // Warmup 10 frames so pipelines, meshes, mipmaps & streaming settle, then flush cleanly before timing
     for w in 0..10 {
@@ -250,6 +398,7 @@ fn run_benchmark(
         let _ = engine.step_frame(cam, dt, false, None, cel.phase)?;
     }
     engine.flush_gpu()?;
+    let warmup_s = t_warm.elapsed().as_secs_f32();
 
     let t0 = Instant::now();
     let mut sum_gt = 0.0f64;
@@ -275,6 +424,7 @@ fn run_benchmark(
     let mut sum_voxel_bricks = 0u64;
     let mut sum_soft_bricks = 0u64;
     let mut sum_voxel_clusters = 0u64;
+    let mut sum_proxy_root_voxels = 0u64;
     let mut sum_sw_early_z_rej = 0u64;
     let mut sum_sw_traced_px = 0u64;
     let mut sum_eff_tris_main = 0u64;
@@ -321,6 +471,7 @@ fn run_benchmark(
         sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
         sum_soft_bricks += gs.soft_bricks_rendered as u64;
         sum_voxel_clusters += gs.voxel_clusters_visible as u64;
+        sum_proxy_root_voxels += gs.proxy_root_voxel_clusters as u64;
         sum_sw_early_z_rej += gs.sw_bricks_early_z_rejected as u64;
         sum_sw_traced_px += gs.sw_bricks_traced_pixels as u64;
         sum_eff_tris_main += gs.effective_cluster_tris_main as u64;
@@ -380,9 +531,12 @@ fn run_benchmark(
         0.0
     };
     println!(
-        "Nanite DAG+BVH8 : VK_EXT_mesh_shader={} | DAG Assets {} ({} insts) | BVH8 Nodes {:.0}/f | DAG Groups {:.0}/f",
+        "Nanite DAG+BVH8 : VK_EXT_mesh_shader={} | DAG Assets {} (NDAG Cache: {} hits / {} misses, warmup {:.2}s) | {} insts | BVH8 Nodes {:.0}/f | DAG Groups {:.0}/f",
         if last_stream.mesh_shader_active { "ACTIVE" } else { "FALLBACK" },
         last_stream.dag_assets_baked,
+        last_stream.dag_cache_hits,
+        last_stream.dag_cache_misses,
+        warmup_s,
         last_stream.dag_instances_active,
         sum_bvh_nodes as f64 / n,
         sum_dag_groups as f64 / n,
@@ -394,12 +548,13 @@ fn run_benchmark(
         0.0
     };
     println!(
-        "Meshlet+Bricks  : TriMeshlets {:.0}/f (Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | VoxelClusters {:.0}/f -> 4x4x4 Bricks HW {:.0} + SW {:.0}/f (Depth-Bucket Early-Z {:.1}%)",
+        "Meshlet+Bricks  : TriMeshlets {:.0}/f (Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | VoxelClusters {:.0}/f (ProxyOnly RootFastPath {:.0}/f) -> 4x4x4 Bricks HW {:.0} + SW {:.0}/f (Depth-Bucket Early-Z {:.1}%)",
         (sum_tri_cl_p1 + sum_tri_cl_rec) as f64 / n,
         sum_tri_cl_hiz as f64 / n,
         sum_tri_cl_rec as f64 / n,
         cl_hiz_pct,
         sum_voxel_clusters as f64 / n,
+        sum_proxy_root_voxels as f64 / n,
         sum_voxel_bricks as f64 / n,
         sum_soft_bricks as f64 / n,
         sw_early_z_pct,
@@ -472,6 +627,7 @@ fn run_flicker_audit(
         EngineConfig {
             width,
             height,
+            dag_cache_dir: Some(assets_root.join("baked_dag")),
             ..Default::default()
         },
         None,
@@ -607,6 +763,7 @@ fn run_video_capture(
         EngineConfig {
             width,
             height,
+            dag_cache_dir: Some(assets_root.join("baked_dag")),
             ..Default::default()
         },
         None,
@@ -989,6 +1146,7 @@ fn run_interactive_studio(
                 EngineConfig {
                     width,
                     height,
+                    dag_cache_dir: Some(assets_root.join("baked_dag")),
                     ..Default::default()
                 },
                 handles.window,

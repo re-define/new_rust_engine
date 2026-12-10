@@ -78,6 +78,7 @@ impl RenderThread {
         width: u32,
         height: u32,
         swapchain: Option<VulkanSwapchain>,
+        dag_cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
         let device_name = device.device_name.clone();
         let has_swapchain = swapchain.is_some();
@@ -99,8 +100,13 @@ impl RenderThread {
                         workers.total_slots(),
                         device.queues.graphics,
                     )?;
-                    let gpu_scene =
-                        GpuSceneCache::new(Arc::clone(&device), Arc::clone(&bindless), width, height)?;
+                    let gpu_scene = GpuSceneCache::new(
+                        Arc::clone(&device),
+                        Arc::clone(&bindless),
+                        width,
+                        height,
+                        dag_cache_dir,
+                    )?;
                     let vstreamer = GpuVirtualPageStreamer::new(
                         Arc::clone(&device),
                         VirtualStreamBudget::default(),
@@ -377,6 +383,8 @@ fn execute_render_frame(
     let ca = gpu_scene.last_cluster_args;
     vstreamer.stats.mesh_shader_active = device.supports_mesh_shader;
     vstreamer.stats.dag_assets_baked = gpu_scene.dag_assets_baked;
+    vstreamer.stats.dag_cache_hits = gpu_scene.dag_cache_hits;
+    vstreamer.stats.dag_cache_misses = gpu_scene.dag_cache_misses;
     vstreamer.stats.dag_instances_active = gpu_scene.active_dag_instance_count;
     vstreamer.stats.bvh_nodes_visited = ca[48];
     vstreamer.stats.dag_groups_selected = ca[49];
@@ -386,6 +394,7 @@ fn execute_render_frame(
     vstreamer.stats.voxel_bricks_rendered = ca[53];
     vstreamer.stats.soft_bricks_rendered = ca[58];
     vstreamer.stats.voxel_clusters_visible = ca[63];
+    vstreamer.stats.proxy_root_voxel_clusters = ca[90];
     vstreamer.stats.sw_bricks_early_z_rejected = ca[61];
     vstreamer.stats.sw_bricks_traced_pixels = ca[62];
     vstreamer.stats.effective_cluster_tris_main = ca[54];

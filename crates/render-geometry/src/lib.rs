@@ -88,16 +88,19 @@ struct ClusterInstPush {
     instances_bda: u64,
     skin_mats_bda: u64,
     bvh_nodes_0_bda: u64,
+    out_candidates_bda: u64,
     shadow_near_buf_bda: u64,
     shadow_far_buf_bda: u64,
     shadow_far_bricks_bda: u64,
     cluster_args_bda: u64,
     instance_count: u32,
     max_bvh_nodes: u32,
+    max_candidates: u32,
     max_shadow_clusters: u32,
     max_shadow_bricks: u32,
+    _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterInstPush>() == 80);
+const _: () = assert!(std::mem::size_of::<ClusterInstPush>() == 96);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -841,20 +844,23 @@ impl RenderModule for VisibilityGeometryModule {
 
         // 1B. Nanite Cluster DAG + 8-Way Level-by-Level Indirect BVH + Per-Cluster Hi-Z Pass 1!
         if inst_count > 0 && dag_active {
-            // Stage 0: Seed BVH root nodes + Coarse-LOD Near/Far Triangle & Far Voxel-Brick Shadow Queues
+            // Stage 0: Seed BVH root nodes + ProxyOnly Root SGGX Voxel fast-path + Coarse-LOD Shadow Queues
             let seed_pc = ClusterInstPush {
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
                 skin_mats_bda: skin_bda,
                 bvh_nodes_0_bda: fb.bvh_nodes_a_buf.device_address,
+                out_candidates_bda: fb.cluster_candidates_buf.device_address,
                 shadow_near_buf_bda: fb.shadow_near_clusters_buf.device_address,
                 shadow_far_buf_bda: fb.shadow_far_clusters_buf.device_address,
                 shadow_far_bricks_bda: fb.shadow_far_bricks_buf.device_address,
                 cluster_args_bda: c_args_bda,
                 instance_count: inst_count,
                 max_bvh_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
+                max_candidates: GpuSceneCache::MAX_CLUSTERS as u32,
                 max_shadow_clusters: GpuSceneCache::MAX_SHADOW_CLUSTERS as u32,
                 max_shadow_bricks: GpuSceneCache::MAX_BRICK_JOBS as u32,
+                _pad0: 0,
             };
             rdg.add_pass(
                 "ClusterInstancesSeedPass",
@@ -875,6 +881,12 @@ impl RenderModule for VisibilityGeometryModule {
                             fb.bvh_nodes_a_buf.handle,
                             vk::PipelineStageFlags2::COMPUTE_SHADER,
                             vk::AccessFlags2::SHADER_STORAGE_READ,
+                        ),
+                        make_bar(
+                            fb.cluster_candidates_buf.handle,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ
+                                | vk::AccessFlags2::SHADER_STORAGE_WRITE,
                         ),
                         make_bar(
                             fb.shadow_near_clusters_buf.handle,

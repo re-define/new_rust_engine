@@ -18,15 +18,16 @@ use crate::citadel::CitadelLightRig;
 use crate::kovir_assets::{
     build_kovir_terrain_chunk, build_nordic_cottage, build_proxy_cottage_mesh,
     build_proxy_fortress_mesh, build_stone_bridge_mesh, build_unified_alpine_spruce,
-    build_voxel_spruce_grove, fbm2, kovir_height, kovir_normal, peninsula_fort_blend,
+    build_unified_spruce_grove, fbm2, kovir_height, kovir_normal, peninsula_fort_blend,
     river_center_x, river_half_width, river_signed_dist, valdrest_town_blend,
 };
 use anyhow::Result;
 use engine_assets::{
     ColliderShape, GltfSceneData, MaterialAsset, MeshAsset, NaniteAssemblyAsset,
-    NaniteAssemblyPart, ShadingModel, build_voxel_foliage_from_meshes,
+    NaniteAssemblyPart, ShadingModel,
     gltf_loader::{load_gltf_scene, load_gltf_scene_with_options, load_image_texture},
-    load_clod_v2, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
+    load_clod_v2, merge_foliage_wood_canopy, primitives, skin_foliage_mesh,
+    skin_foliage_mesh_in_bounds,
 };
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_mover::MoverComponent;
@@ -516,11 +517,10 @@ pub fn build_kovir_scene(
         Ok(arc.mesh)
     };
 
-    // 3 Sculpted High-Precision Unified Pointed Nordic Alpine Spruces (1 entity per tree! 4-bone skeletal
-    // wind rigging, baked volumetric crown AO + bark/needle/snow channels, ZERO WPO!)
-    // + matching 4-tree 3D Micro-Voxel Conifer Grove Assemblies for 60,000+ distant voxel trees!
-    let mut spruce_meshes: Vec<AssetHandle<MeshAsset>> = Vec::with_capacity(3);
-    let mut single_voxel_spruces: Vec<MeshAsset> = Vec::with_capacity(3);
+    // 3 Sculpted High-Precision Unified Pointed Nordic Alpine Spruces (1 entity per tree! 12-bone Nanite
+    // Skinning wind rigging, baked volumetric crown AO + bark/needle/snow channels, ZERO WPO!)
+    // + matching 4-tree Unified Spruce Groves whose DAG root SGGX Voxel Clusters render in `ProxyOnly`!
+    let mut spruce_raw: Vec<MeshAsset> = Vec::with_capacity(3);
     for (vi, &(sh, sr, snow)) in [
         (16.0f32, 4.4f32, 0.0f32),  // Deep emerald valley spruce
         (19.5, 4.9, 0.35),          // Tall snow-dusted ridge spruce
@@ -529,28 +529,28 @@ pub fn build_kovir_scene(
     .iter()
     .enumerate()
     {
-        let (unified, st, sc) =
-            build_unified_alpine_spruce(&format!("kovir_spruce_{vi}"), sh, sr, snow, (vi + 1) as u32 * 17);
-        single_voxel_spruces.push(build_voxel_foliage_from_meshes(
-            &format!("kovir_voxel_spruce_{vi}"),
-            &[&st],
-            &[&sc],
-            7,
-            13,
-            snow * 0.9 + 0.10,
+        spruce_raw.push(build_unified_alpine_spruce(
+            &format!("kovir_spruce_{vi}"),
+            sh,
+            sr,
+            snow,
+            (vi + 1) as u32 * 17,
         ));
+    }
+    let sp_refs: Vec<&MeshAsset> = spruce_raw.iter().collect();
+    // 2 Varied 4-tree Unified Spruce Grove Assemblies (baked into SGGX DAG root voxel clusters for `ProxyOnly`!)
+    let m_spruce_grove_a = reg.insert_named(
+        "kovir::spruce_grove_a",
+        build_unified_spruce_grove("kovir_spruce_grove_a", &sp_refs, 4, 4.8, 11),
+    );
+    let m_spruce_grove_b = reg.insert_named(
+        "kovir::spruce_grove_b",
+        build_unified_spruce_grove("kovir_spruce_grove_b", &sp_refs, 4, 5.4, 29),
+    );
+    let mut spruce_meshes: Vec<AssetHandle<MeshAsset>> = Vec::with_capacity(3);
+    for (vi, unified) in spruce_raw.into_iter().enumerate() {
         spruce_meshes.push(reg.insert_named(&format!("kovir::spruce_{vi}"), unified));
     }
-    let sv_refs: Vec<&MeshAsset> = single_voxel_spruces.iter().collect();
-    // 2 Varied 4-tree 3D Micro-Voxel Spruce Grove Assemblies (each 1 entity = 4 lush 3D micro-voxel conifers!)
-    let m_voxel_grove_a = reg.insert_named(
-        "kovir::voxel_grove_a",
-        build_voxel_spruce_grove("kovir_voxel_grove_a", &sv_refs, 4, 4.8, 11),
-    );
-    let m_voxel_grove_b = reg.insert_named(
-        "kovir::voxel_grove_b",
-        build_voxel_spruce_grove("kovir_voxel_grove_b", &sv_refs, 4, 5.4, 29),
-    );
     let mat_spruce_emerald = reg.insert_named(
         "kovir::mat_spruce_emerald",
         MaterialAsset {
@@ -656,21 +656,29 @@ pub fn build_kovir_scene(
         0x9910_0003,
     ));
 
-    // Bake Nanite-style Morton Meshlets + 4×4×4 Sparse Voxel Bricks + 64 KiB `.pages` into temp dir
-    // and register with `GpuVirtualPageStreamer` for demand-driven GPU Transfer Queue streaming!
-    let proc_bake_dir = std::env::temp_dir().join("new_rust_engine_procgen");
-    let _ = std::fs::create_dir_all(&proc_bake_dir);
+    // Persist Unified Tri+SGGX Voxel DAG 64 KiB `.pages` into `assets/baked_dag/` (built once offline;
+    // zero runtime re-baking on subsequent launches!) and register with `GpuVirtualPageStreamer`.
+    let baked_dag_dir = assets_root.join("baked_dag");
+    let _ = std::fs::create_dir_all(&baked_dag_dir);
     let mut proc_virtual_pkgs: Vec<(u32, std::path::PathBuf)> = Vec::new();
-    let baked_tree = bake_cluster_lod_and_voxels(&proc_spruce.unified_mesh, 96, true, 0.28);
-    let tree_pages = proc_bake_dir.join("proc_spruce.pages");
-    let tree_index = proc_bake_dir.join("proc_spruce.index");
-    if write_virtual_pages_package(&baked_tree, &tree_pages, &tree_index).is_ok() {
+    let tree_pages = baked_dag_dir.join("proc_spruce.pages");
+    let tree_index = baked_dag_dir.join("proc_spruce.index");
+    if tree_pages.exists() && tree_index.exists() {
+        proc_virtual_pkgs.push((10, tree_pages));
+    } else if let Some(baked_tree) =
+        bake_cluster_lod_and_voxels(&proc_spruce.unified_mesh, true, Some(&baked_dag_dir))
+        && write_virtual_pages_package(&baked_tree, &tree_pages, &tree_index).is_ok()
+    {
         proc_virtual_pkgs.push((10, tree_pages));
     }
-    let baked_crag = bake_cluster_lod_and_voxels(&proc_crimson_crag.mesh, 96, false, 0.0);
-    let crag_pages = proc_bake_dir.join("proc_crimson_crag.pages");
-    let crag_index = proc_bake_dir.join("proc_crimson_crag.index");
-    if write_virtual_pages_package(&baked_crag, &crag_pages, &crag_index).is_ok() {
+    let crag_pages = baked_dag_dir.join("proc_crimson_crag.pages");
+    let crag_index = baked_dag_dir.join("proc_crimson_crag.index");
+    if crag_pages.exists() && crag_index.exists() {
+        proc_virtual_pkgs.push((11, crag_pages));
+    } else if let Some(baked_crag) =
+        bake_cluster_lod_and_voxels(&proc_crimson_crag.mesh, false, Some(&baked_dag_dir))
+        && write_virtual_pages_package(&baked_crag, &crag_pages, &crag_index).is_ok()
+    {
         proc_virtual_pkgs.push((11, crag_pages));
     }
 
@@ -678,11 +686,6 @@ pub fn build_kovir_scene(
         reg.insert_named("kovir::proc_spruce", proc_spruce.unified_mesh),
         reg.insert_named("kovir::proc_pine", proc_pine.unified_mesh),
         reg.insert_named("kovir::proc_fir", proc_fir.unified_mesh),
-    ];
-    let proc_tree_voxels = [
-        reg.insert_named("kovir::proc_spruce_vox", proc_spruce.voxel_proxy_mesh),
-        reg.insert_named("kovir::proc_pine_vox", proc_pine.voxel_proxy_mesh),
-        reg.insert_named("kovir::proc_fir_vox", proc_fir.voxel_proxy_mesh),
     ];
 
     let t_vcrim_alb = reg.insert_named("kovir::vcrim_alb", proc_crimson_crag.albedo_tex);
@@ -751,9 +754,9 @@ pub fn build_kovir_scene(
         });
     skin_foliage_mesh_in_bounds(&mut pine_wood_m, p_miny, p_maxy, p_maxr);
     skin_foliage_mesh_in_bounds(&mut pine_leaf_m, p_miny, p_maxy, p_maxr);
-    let m_voxel_pine = reg.insert_named(
-        "kovir::voxel_pine",
-        build_voxel_foliage_from_meshes("kovir_voxel_pine", &[&pine_wood_m], &[&pine_leaf_m], 8, 14, 0.22),
+    let m_pine_unified = reg.insert_named(
+        "kovir::pine_unified",
+        merge_foliage_wood_canopy("kovir_pine_unified", &[&pine_wood_m], &[&pine_leaf_m], 0.22),
     );
     let m_pine_wood = reg.insert_named("kovir::pine_wood", pine_wood_m);
     let m_pine_leaf = reg.insert_named("kovir::pine_leaf", pine_leaf_m);
@@ -798,15 +801,15 @@ pub fn build_kovir_scene(
         };
         fir_variants[slot].push((inst.mesh, inst.material));
     }
-    // Bake a 2nd 3D Micro-Voxel Conifer species directly from photogrammetry `fir_sapling_a`!
+    // Build unified 12-bone photogrammetry fir mesh whose DAG root SGGX Voxel Clusters serve `ProxyOnly`!
     let fir_a_arcs: Vec<Arc<MeshAsset>> = fir_variants[0]
         .iter()
         .filter_map(|(mh, _)| reg.get(*mh))
         .collect();
     let fir_a_refs: Vec<&MeshAsset> = fir_a_arcs.iter().map(|a| a.as_ref()).collect();
-    let m_voxel_fir = reg.insert_named(
-        "kovir::voxel_fir",
-        build_voxel_foliage_from_meshes("kovir_voxel_fir", &[], &fir_a_refs, 8, 14, 0.30),
+    let m_fir_unified = reg.insert_named(
+        "kovir::fir_unified",
+        merge_foliage_wood_canopy("kovir_fir_unified", &[], &fir_a_refs, 0.30),
     );
 
     // Photoscanned Cliffs, Mountains & Rocks (with `alpine_biome = true` so crisp snow collects on ledges!)
@@ -983,6 +986,7 @@ pub fn build_kovir_scene(
         | EntityTags::SPATIALLY_LOADED;
     let voxel_tags = EntityTags::VISIBLE
         | EntityTags::CAST_SHADOW
+        | EntityTags::CLUSTER_LOD
         | EntityTags::VOXEL_FOLIAGE
         | EntityTags::WIND_ANIMATED
         | EntityTags::HLOD_PROXY
@@ -1173,15 +1177,15 @@ pub fn build_kovir_scene(
                     });
                 }
 
-                // Matching 4-tree 3D Micro-Voxel Spruce Grove in `proxy_entities` (dense distant voxel sea!)
+                // Matching 4-tree Unified Spruce Grove in `proxy_entities` -> GPU emits DAG root SGGX Voxel Clusters!
                 let proxy_stride = (detail_attempts / proxy_attempts.max(1)).max(1);
                 if k % proxy_stride == 0 && placed_proxy < proxy_attempts {
                     placed_proxy += 1;
                     let (vox_mesh, vox_mat, vox_sc) = match placed_proxy % 6 {
-                        0 => (m_voxel_fir, mat_voxel_fir, sc * 10.5),
-                        1 => (m_voxel_pine, mat_voxel_pine, sc * 1.18),
-                        2 | 4 => (m_voxel_grove_a, mat_voxel_spruce, sc * 1.05),
-                        _ => (m_voxel_grove_b, mat_voxel_spruce, sc * 1.08),
+                        0 => (m_fir_unified, mat_voxel_fir, sc * 10.5),
+                        1 => (m_pine_unified, mat_voxel_pine, sc * 1.18),
+                        2 | 4 => (m_spruce_grove_a, mat_voxel_spruce, sc * 1.05),
+                        _ => (m_spruce_grove_b, mat_voxel_spruce, sc * 1.08),
                     };
                     bp.proxy_entities.push(EntitySpawnDesc {
                         name: format!("Kovir 3D Voxel Grove ({gx},{gz})-{k}"),
@@ -1301,13 +1305,13 @@ pub fn build_kovir_scene(
                             ..Default::default()
                         });
                         bp.proxy_entities.push(EntitySpawnDesc {
-                            name: format!("Kovir ProcGen Voxel Tree ({gx},{gz})"),
+                            name: format!("Kovir ProcGen SGGX Voxel Tree ({gx},{gz})"),
                             world_position: pos,
                             rotation: rot,
                             scale: Vec3::splat(pl.scale),
                             bounds_radius: 11.0 * pl.scale,
                             tags: voxel_tags,
-                            mesh: proc_tree_voxels[vi].id,
+                            mesh: proc_tree_meshes[vi].id,
                             material: mat_voxel_spruce.id,
                             ..Default::default()
                         });
@@ -1395,7 +1399,7 @@ pub fn build_kovir_scene(
                 scale: Vec3::splat(fscale * 0.92),
                 bounds_radius: 1.1 * fscale,
                 tags: voxel_tags,
-                mesh: m_voxel_fir.id,
+                mesh: m_fir_unified.id,
                 material: mat_voxel_fir.id,
                 ..Default::default()
             },
