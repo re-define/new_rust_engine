@@ -1,17 +1,14 @@
-// Stage 3B (HW Large Bricks): UE 5.7 Sparse `4×4×4` 64-Bit Voxel Brick `VK_EXT_mesh_shader`
-// (`brick_mesh.slang`) — Decoupled Visibility-Buffer-Only!
-// - ZERO material attributes (`tint`/`model_col` removed -> 45% smaller primitive payload!)
-// - Projects up to 8 large/mid-distance (`> 5.5 px`) skeletal-bone-bound `GpuVoxelBrick`s per WG
-//   into screen-space proxy quads feeding `brick_frag.slang` -> `InterlockedMax(vis64_buf)`!
+// Stage 3B (HW Large Depth-Bucketed Bricks): UE 5.7+ Sparse `4×4×4` Voxel Brick `VK_EXT_mesh_shader`
+// (`brick_mesh.slang`) — Front-to-Back sorted + `ReverseBrickBits` + 12-bone Foliage Skinning!
 import common;
 
 struct BrickMeshPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
-    uint64_t visible_bricks_bda; // uint4[]: (inst_idx, meshlet_idx, brick_base, packed_fade)
+    uint64_t visible_bricks_bda; // Front-to-Back sorted uint4[]: (inst_idx, meshlet_idx, brick_base, packed_fade)
     uint64_t vis64_bda;          // uint64_t[width * height] canonical VisBuffer64!
-    uint64_t cluster_args_bda;   // uint[96]
+    uint64_t cluster_args_bda;   // uint[128]
     uint count_word_idx;         // 35 = pass1, 39 = pass2
     uint pass_bit;               // 0 = pass1, 1 = pass2
 };
@@ -23,29 +20,17 @@ struct BrickVertOut {
 };
 
 struct BrickPrimOut {
-    [[vk::location(0)]] nointerpolation float4 grid_eye_size : LOC0;  // xyz: eye in [0..4] brick grid, w: cell_size
+    [[vk::location(0)]] nointerpolation float4 grid_eye_size : LOC0;
     [[vk::location(1)]] nointerpolation float3 ray_x : LOC1;
     [[vk::location(2)]] nointerpolation float3 ray_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_center : LOC3;
-    [[vk::location(4)]] nointerpolation uint4 occ_bounds_off : LOC4;  // x: occ_lo, y: occ_hi, z: bounds_packed, w: cell_offset
-    [[vk::location(5)]] nointerpolation uint4 vis_ids : LOC5;         // x: inst_idx, y: packed_fade, z: vis_brick_base (without cell_bit!), w: 0
+    [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds_off : LOC4; // x: rev_occ_lo, y: rev_occ_hi, z: bounds, w: cell_off
+    [[vk::location(5)]] nointerpolation uint4 vis_ids : LOC5;
     [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
     [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
     [[vk::location(8)]] nointerpolation uint2 cells_bda_u2 : LOC8;
     bool cull : SV_CullPrimitive;
 };
-
-float3x3 invert3x3(float3x3 m) {
-    float3 c0 = float3(m[0][0], m[1][0], m[2][0]);
-    float3 c1 = float3(m[0][1], m[1][1], m[2][1]);
-    float3 c2 = float3(m[0][2], m[1][2], m[2][2]);
-    float3 r0 = cross(c1, c2);
-    float3 r1 = cross(c2, c0);
-    float3 r2 = cross(c0, c1);
-    float det = dot(c0, r0);
-    float inv_det = (abs(det) > 1e-10) ? (1.0 / det) : 0.0;
-    return float3x3(r0 * inv_det, r1 * inv_det, r2 * inv_det);
-}
 
 [shader("mesh")]
 [outputtopology("triangle")]
@@ -86,7 +71,7 @@ void ms_main(
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVoxelBrick br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset + job.z + b_idx];
 
-    // Apply hierarchical skeletal foliage bone transform (`joint_idx` in 0..3 -> ZERO WPO!)
+    // Apply hierarchical 12-bone botanical foliage skinning (`br.joint_idx` -> ZERO WPO!)
     float4x4 model = inst.model;
     if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && inst.skin_count > 0u) {
         uint j = min(br.joint_idx, inst.skin_count - 1u);
@@ -182,7 +167,7 @@ void ms_main(
         po.ray_x = ray_x;
         po.ray_y = ray_y;
         po.ray_center = ray_center;
-        po.occ_bounds_off = uint4(br.occ_lo, br.occ_hi, br.bounds_packed, br.cell_offset);
+        po.rev_occ_bounds_off = uint4(br.rev_occ_lo, br.rev_occ_hi, br.bounds_packed, br.cell_offset);
         po.vis_ids = uint4(job.x, job.w, packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u), 0u);
         po.depth_row = clip[2];
         po.w_row = clip[3];

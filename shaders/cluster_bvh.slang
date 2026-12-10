@@ -1,27 +1,21 @@
-// Stage 1: Deadlock-Free 8-Way Level-by-Level Indirect BVH Traversal + Crack-Free Nanite DAG Cut
-// (`cluster_bvh.slang`, inspired by UE 5.7 Nanite + `render_lab/shaders/geometry/bvh.slang`).
-// - Dispatched via `vkCmdDispatchIndirect` for levels `0..3` (`8^4 = 4,096` DAG groups/mesh!)
-// - `numthreads(64, 1, 1)` = 8 BVH nodes/workgroup × 8 parallel child lanes/node (zero divergence!)
-// - Performs:
-//   1. Child 5-plane Reverse-Z Frustum culling
-//   2. Subtree LOD Error Pruning (`projectErrorPixels(node.max_error) <= threshold`)
-//   3. Leaf `GpuClusterGroup` Residency Check + GPU 64 KiB Streaming Feedback emission
-//   4. Exact Crack-Free Nanite DAG Cut + Smooth UE 5.7 Foliage Triangle<->Voxel Dither Weighting!
+// Stage 1: Deadlock-Free 8-Way Level-by-Level Indirect BVH Traversal + Crack-Free Unified Tri+Voxel DAG Cut
+// (`cluster_bvh.slang`) — Official UE Nanite Skinning (`SkinNodeBounds`) + Unified Mixed DAG!
 import common;
 
 struct ClusterBvhPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
+    uint64_t skin_mats_bda;         // Dual-frame bone transform bank for `skinBvhNodeBounds`!
     uint64_t in_nodes_bda;          // uint2[] = (inst_idx, node_idx)
     uint64_t out_nodes_bda;         // uint2[] for next BVH level
     uint64_t out_candidates_bda;    // uint4[] = (inst_idx, meshlet_idx, packed_fade, 0)
-    uint64_t cluster_args_bda;      // uint[64]
+    uint64_t cluster_args_bda;      // uint[128]
     uint64_t feedback_bda;          // uint[32] GPU page demand mask
     uint in_args_word;              // 0, 4, 8, or 12
     uint out_args_word;             // 4, 8, 12, or 0xFFFFFFFF if last level
     uint max_out_nodes;
     uint max_candidates;
-    float error_threshold_px;       // e.g. 1.35 px for crisp high-precision DAG cut!
+    float error_threshold_px;
     uint _pad0;
 };
 
@@ -48,20 +42,19 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint visit_sum = WaveActiveSum((lane == 0u) ? child_count : 0u);
     if (WaveIsFirstLane() && visit_sum > 0u) {
         uint dummy;
-        InterlockedAdd(args[48], visit_sum, dummy); // bvh_nodes_visited
+        InterlockedAdd(args[48], visit_sum, dummy);
     }
     if (lane >= child_count) return;
 
-    // Single-group asset has its leaf right at root (`parent.child_count == 0`)
     uint child_idx = (parent.child_count == 0u) ? job.y : (parent.first_child_or_group + lane);
     GpuBvhNode node = bvh[child_idx];
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    float sc = modelMaxScale(inst.model);
-    float3 world_c = mul(inst.model, float4(node.bounds_sphere.xyz, 1.0)).xyz;
-    float world_r = node.bounds_sphere.w * sc + 0.35;
+    float3 world_c;
+    float world_r;
+    skinBvhNodeBounds(pc.skin_mats_bda, inst, node, world_c, world_r);
 
-    // 1. Node-level Frustum Culling + 2. Subtree LOD Pruning
+    // 1. Skinned Node-level Frustum Culling + 2. Subtree LOD Pruning
     bool is_foliage = (inst.flags & 1u) != 0u;
     float prune_thresh = is_foliage ? (pc.error_threshold_px * 0.80) : pc.error_threshold_px;
     bool alive = sphereVisibleFrustum(cam, world_c, world_r)
@@ -89,11 +82,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
     if (!alive || node.child_count > 0u) return;
 
-    // 4. Leaf Node -> Evaluate Crack-Free Nanite DAG Cut on `GpuClusterGroup`!
+    // 4. Leaf Node -> Evaluate Crack-Free Unified Tri+Voxel Nanite DAG Cut on `GpuClusterGroup`!
     if (node.first_child_or_group >= asset.group_count) return;
     GpuClusterGroup grp = ((GpuClusterGroup*)asset.groups_bda)[node.first_child_or_group];
 
-    // Streaming Virtual Geometry page demand feedback & residency gate!
     if (grp.page_unit_id != 0xFFFFFFFFu && pc.feedback_bda != 0) {
         uint bit = grp.page_unit_id & 127u;
         uint* fb = (uint*)pc.feedback_bda;
@@ -103,10 +95,6 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
     if ((grp.flags & GROUP_FLAG_RESIDENT) == 0u) return;
 
-    // Exact Crack-Free Nanite DAG Cut (Karis SIGGRAPH 2021):
-    // `parent_px` is evaluated on `grp.bounds_sphere` & `grp.parent_error` (shared bit-for-bit with
-    // parent clusters' `(lod_sphere, cluster_error)`!), while `self_px` is evaluated per cluster `m`
-    // on `m.lod_sphere` & `m.cluster_error` (shared bit-for-bit with child group's `(bounds_sphere, parent_error)`!)!
     float parent_px = projectErrorPixels(cam, inst.model, grp.bounds_sphere, grp.parent_error);
     float f_thresh = pc.error_threshold_px * 1.15;
     float hi_f = 1.0;
@@ -126,7 +114,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GpuMeshlet m = meshlets[mid];
         float self_px = projectErrorPixels(cam, inst.model, m.lod_sphere, m.cluster_error);
 
-        uint packed_fade = 0xFFFF0000u; // opaque [0.0, 1.0]
+        uint packed_fade = 0xFFFF0000u;
         if (is_foliage) {
             float lo_f = (m.cluster_error <= 0.0) ? 0.0 : smoothstep(0.82 * f_thresh, 1.18 * f_thresh, self_px);
             if (lo_f >= 0.998 || lo_f >= hi_f) continue;
@@ -148,6 +136,6 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     if (selected_any) {
         uint dummy;
-        InterlockedAdd(args[49], 1u, dummy); // dag_groups_selected
+        InterlockedAdd(args[49], 1u, dummy);
     }
 }

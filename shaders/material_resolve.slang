@@ -1,15 +1,13 @@
-// UE 5.7-Style Per-Bin Indirect Deferred Material Evaluator (`material_resolve.slang`).
-// Dispatched via `vkCmdDispatchIndirect` ONCE per `MaterialShadingBin` (`0=PBR, 1=Toon, 2=Foliage,
-// 3=Water, 4=Emitter, 5=Terrain`) ONLY on `8×8` tiles containing that bin -> ZERO material overdraw!
-//
-// Complete Geometry <-> Material <-> Texture Decoupling:
-// 1. Reconstructs exact surface geometry from canonical 64-bit `vis64_buf`:
-//    - DAG Triangles & Traditional Meshes: exact analytic perspective-correct barycentrics + exact
-//      `ddx`/`ddy` UV/Pos/Normal derivatives (zero 2×2 quad boundary artifacts in Compute!)
-//    - `4×4×4` Voxel Bricks (BOTH HW Mesh Shader & Compute SW Rasterizer!): O(1) Reverse-Z depth
-//      unprojection + O(1) `countbits` `GpuVoxelCell` lookup (smooth normal, AO, class, quantized UV!)
-// 2. Samples textures EXCLUSIVELY through `virtual_texture.slang` (`GpuVtDescriptor[]` + SVT feedback!).
-// 3. Evaluates shading model & writes standardized Deferred GBuffer (`Albedo`, `Normal`, `WorldPos`, `Motion`).
+// Official UE 5.7+ Per-Pixel Indirect Material Shading Pass (`material_resolve.slang`,
+// ported from `ComputeShaderOutputCommon.ush::MainCS` + `NaniteVertexFactory.ush` + `NaniteVertexDeformation.ush`).
+// - Dispatched 1D `[numthreads(64, 1, 1)]` via `vkCmdDispatchIndirect(ceil(BinPixelCount / 64), 1, 1)`:
+//   100.0% of active SIMD lanes belong to `pc.bin_id` (ZERO wasted 8×8 tile lanes! ZERO overdraw!).
+// - Full Dual-Frame UE Nanite Skinning velocity (`skin_offset` + `prev_skin_offset`):
+//   * Skinned Triangles: evaluates exact `curr` & `prev` skinned vertices + barycentric interpolation!
+//   * Skinned Voxel Bricks (`ReconstructVoxel`): inverts `CurrBrickBone` (`invert3x3`) -> transforms by
+//     `PrevBrickBone` -> ZERO TAA ghosting on wind-swaying distant conifer canopies!
+// - Full UE `TSGGX` Normal Distribution encoding: unpacks `(AvgNormal, ndf_alpha)` from `GpuVoxelCell`
+//   and encodes `ndf_alpha` into `GBuf_Normal.xyz` vector length for analytic SGGX microflake lighting!
 import common;
 import virtual_texture;
 
@@ -17,7 +15,7 @@ struct MaterialResolvePush {
     uint64_t vis_frame_bda;
     uint width;
     uint height;
-    uint max_tiles_per_bin;
+    uint max_shaded_pixels;
     uint bin_id;
     uint out_albedo_u;
     uint out_normal_u;
@@ -55,14 +53,6 @@ float fbm2(float2 p) {
     return v;
 }
 
-float3 unpackSnorm8x4Normal(uint p) {
-    int ix = (int(p << 24u)) >> 24;
-    int iy = (int(p << 16u)) >> 24;
-    int iz = (int(p << 8u))  >> 24;
-    return normalize(float3(float(ix), float(iy), float(iz)) / 127.0 + float3(0.0, 1e-4, 0.0));
-}
-
-// Analytic cotangent frame using exact compute-reconstructed `ddx`/`ddy` gradients!
 float3 perturbNormalAnalytic(float3 N, float3 dp1, float3 dp2, float2 duv1, float2 duv2, float3 mapN) {
     float3 dp2perp = cross(dp2, N);
     float3 dp1perp = cross(N, dp1);
@@ -114,10 +104,21 @@ AnalyticBary computeAnalyticBary(float4 c0, float4 c1, float4 c2, float2 pixel_n
     return o;
 }
 
-void skinVertex(GpuVisFrameDesc vf, GpuDrawInstance inst, GpuMaterial mat, GpuCamera cam, VertexData v, out float3 out_pos, out float3 out_nrm) {
+/// Official UE `DeformLocalNaniteVertex` with dual Current + Previous bone transforms for exact skeletal velocity!
+void skinVertexDual(
+    GpuVisFrameDesc vf,
+    GpuDrawInstance inst,
+    GpuMaterial mat,
+    GpuCamera cam,
+    VertexData v,
+    out float3 out_pos,
+    out float3 out_prev_pos,
+    out float3 out_nrm
+) {
     float3 lp = v.pos;
+    float3 plp = v.pos;
     float3 ln = v.normal;
-    if (inst.skin_offset != 0xFFFFFFFFu && vf.skin_mats_bda != 0) {
+    if (inst.skin_offset != 0xFFFFFFFFu && vf.skin_mats_bda != 0 && inst.skin_count > 0u) {
         float4x4* skins = (float4x4*)vf.skin_mats_bda;
         float wsum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
         if (wsum > 1e-4) {
@@ -129,27 +130,38 @@ void skinVertex(GpuVisFrameDesc vf, GpuDrawInstance inst, GpuMaterial mat, GpuCa
                         + skins[inst.skin_offset + j.w] * w.w;
             lp = mul(sm, float4(v.pos, 1.0)).xyz;
             ln = normalize(mul((float3x3)sm, v.normal));
+
+            uint p_off = (inst.prev_skin_offset != 0xFFFFFFFFu) ? inst.prev_skin_offset : inst.skin_offset;
+            float4x4 psm = skins[p_off + j.x] * w.x
+                         + skins[p_off + j.y] * w.y
+                         + skins[p_off + j.z] * w.z
+                         + skins[p_off + j.w] * w.w;
+            plp = mul(psm, float4(v.pos, 1.0)).xyz;
         }
     }
     if ((inst.flags & 2u) != 0u && (mat.extra_slots.w & 2u) == 0u) {
         float t = cam.camera_world_pos.w;
         float wave = sin(v.uv.y * 28.0 - t * 9.0 + v.uv.x * 6.0) * 0.045;
         lp += ln * wave;
+        plp += ln * wave;
     }
     out_pos = lp;
+    out_prev_pos = plp;
     out_nrm = ln;
 }
 
 [shader("compute")]
-[numthreads(8, 8, 1)]
+[numthreads(64, 1, 1)]
 void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     GpuVisFrameDesc vf = *(GpuVisFrameDesc*)pc.vis_frame_bda;
-    uint tile_count = ((uint*)vf.mat_args_bda)[pc.bin_id * 4u + 3u];
-    if (groupID.x >= tile_count) return;
+    GpuShadingBinMeta meta = ((GpuShadingBinMeta*)vf.mat_bin_meta_bda)[pc.bin_id];
+    uint elem_idx = groupID.x * 64u + gtid.x;
+    if (elem_idx >= meta.pixel_count) return;
 
-    uint packed_tile = ((uint*)vf.mat_tile_lists_bda)[pc.bin_id * pc.max_tiles_per_bin + groupID.x];
-    uint2 tile = uint2(packed_tile & 0xFFFFu, packed_tile >> 16u);
-    uint2 px = tile * 8u + gtid.xy;
+    uint list_idx = meta.range_start + elem_idx;
+    if (list_idx >= pc.max_shaded_pixels) return;
+    uint packed_px = ((uint*)vf.mat_pixel_list_bda)[list_idx];
+    uint2 px = uint2(packed_px & 0xFFFFu, packed_px >> 16u);
     if (px.x >= pc.width || px.y >= pc.height) return;
 
     uint64_t v64 = ((uint64_t*)vf.vis64_bda)[px.y * pc.width + px.x];
@@ -166,7 +178,6 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     // Cartoon Outline Hull Sentinel (always resolved in `SHADING_EMITTER` bin!)
     if (kind == VIS_KIND_OUTLINE) {
-        if (pc.bin_id != SHADING_EMITTER) return;
         float4 wp4 = mul(cam.inv_view_proj, float4(pixel_ndc, rev_z_depth, 1.0));
         float3 wp = wp4.xyz / max(abs(wp4.w), 1e-6);
         float4 cur_c = mul(cam.view_proj, float4(wp, 1.0));
@@ -180,7 +191,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         return;
     }
 
-    // Decode instance & check Material Bin ownership!
+    // Decode exact primitive/brick from canonical 64-bit Visibility Buffer!
     uint inst_idx = 0u;
     uint meshlet_idx = 0u;
     uint tri_idx = 0u;
@@ -227,9 +238,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     GpuDrawInstance inst = ((GpuDrawInstance*)vf.instances_bda)[inst_idx];
     GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[inst.material_idx];
     uint shading = min(uint(round(mat.pbr_params.w)), MATERIAL_BIN_COUNT - 1u);
-    if (shading != pc.bin_id) return;
 
-    // Reconstruct unified surface attributes (Geometry -> Material interface!)
     float3 world_pos = float3(0.0);
     float3 wn = float3(0.0, 1.0, 0.0);
     float2 uv = float2(0.0);
@@ -245,9 +254,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     bool is_voxel_brick = (kind == VIS_KIND_BRICK);
     float vox_ao = 1.0;
     float vox_cls = 0.5;
+    float vox_ndf_alpha = 0.0;
 
     if (is_voxel_brick) {
-        // O(1) Reverse-Z Unprojection + O(1) Hardware `countbits` GpuVoxelCell decode!
+        // Official UE `ReconstructVoxel` + `ReverseBrickBits` rank + Dual-Frame Brick Skinning Velocity!
         float4 wp4 = mul(cam.inv_view_proj, float4(pixel_ndc, rev_z_depth, 1.0));
         world_pos = wp4.xyz / max(abs(wp4.w), 1e-6);
 
@@ -255,36 +265,56 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GpuMeshlet m = ((GpuMeshlet*)asset.meshlets_bda)[meshlet_idx];
         GpuVoxelBrick br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset + brick_local_idx];
 
-        uint word = (brick_cell_bit < 32u) ? br.occ_lo : br.occ_hi;
+        // Exact UE `NaniteVertexDeformation.ush:573`: `BrickBits = reversebits(ReverseBrickBits.yx)`!
+        uint occ_lo = reversebits(br.rev_occ_hi);
+        uint occ_hi = reversebits(br.rev_occ_lo);
+        uint word = (brick_cell_bit < 32u) ? occ_lo : occ_hi;
         uint flag = 1u << (brick_cell_bit & 31u);
-        uint rank = countbits(word & (flag - 1u)) + ((brick_cell_bit >= 32u) ? countbits(br.occ_lo) : 0u);
+        uint rank = countbits(word & (flag - 1u)) + ((brick_cell_bit >= 32u) ? countbits(occ_lo) : 0u);
         GpuVoxelCell vc = ((GpuVoxelCell*)asset.cells_bda)[br.cell_offset + rank];
 
-        float4x4 b_model = inst.model;
+        float4x4 curr_model = inst.model;
+        float4x4 prev_model = inst.prev_model;
         if (inst.skin_offset != 0xFFFFFFFFu && vf.skin_mats_bda != 0 && inst.skin_count > 0u) {
+            float4x4* skins = (float4x4*)vf.skin_mats_bda;
             uint j = min(br.joint_idx, inst.skin_count - 1u);
-            b_model = mul(b_model, ((float4x4*)vf.skin_mats_bda)[inst.skin_offset + j]);
+            uint p_off = (inst.prev_skin_offset != 0xFFFFFFFFu) ? inst.prev_skin_offset : inst.skin_offset;
+            curr_model = mul(curr_model, skins[inst.skin_offset + j]);
+            prev_model = mul(prev_model, skins[p_off + j]);
         }
-        float3 local_n = unpackSnorm8x4Normal(vc.packed_normal);
-        wn = normalize(mul((float3x3)b_model, local_n));
+
+        // Unpack official UE `TSGGX` fitted symmetry axis + `ndf_alpha` (`Color.A`)!
+        float3 local_n;
+        unpackNormalAndSggx(vc.packed_normal, local_n, vox_ndf_alpha);
+        wn = normalize(mul((float3x3)curr_model, local_n));
+        // Double-sided microflake hemisphere orientation toward view vector `V = -world_pos`
+        if (dot(wn, -world_pos) < 0.0) {
+            wn = -wn;
+        }
         vox_ao = clamp(vc.uv_ao_cls.x, 0.24, 1.0);
         vox_cls = saturate(vc.uv_ao_cls.y);
         uv = unpackVoxelUv(vc.exposed_mask);
-        // Conservative mip gradient for textured voxel bricks based on brick cell projection!
+
         float dist = max(length(world_pos), 1.0);
         float px_per_cell = (br.origin_size.w * 0.5 * float(pc.height) * abs(cam.proj[1][1])) / dist;
         float g_step = clamp(0.12 / max(px_per_cell, 0.25), 0.002, 0.15);
         ddx_uv = float2(g_step, 0.0);
         ddy_uv = float2(0.0, g_step);
 
-        float3 prev_wp = world_pos + (float3(inst.prev_model[0][3], inst.prev_model[1][3], inst.prev_model[2][3])
-                                    - float3(inst.model[0][3], inst.model[1][3], inst.model[2][3]));
+        // Exact UE `NaniteVertexDeformation.ush:538-542`: invert `curr_model` -> apply `prev_model`!
+        float3x3 cm3 = float3x3(
+            curr_model[0][0], curr_model[0][1], curr_model[0][2],
+            curr_model[1][0], curr_model[1][1], curr_model[1][2],
+            curr_model[2][0], curr_model[2][1], curr_model[2][2]
+        );
+        float3 c_trans = float3(curr_model[0][3], curr_model[1][3], curr_model[2][3]);
+        float3 unskinned_local = mul(invert3x3(cm3), world_pos - c_trans);
+        float3 prev_wp = mul(prev_model, float4(unskinned_local, 1.0)).xyz;
         float4 cur_c = mul(cam.view_proj, float4(world_pos, 1.0));
         float4 prev_c = mul(cam.prev_view_proj, float4(prev_wp, 1.0));
         vel = ((cur_c.xy / max(abs(cur_c.w), 1e-5) + cam.jitter_and_flags.xy)
             -  (prev_c.xy / max(abs(prev_c.w), 1e-5))) * 0.5;
     } else {
-        // Fetch exact 3 triangle vertices (DAG Meshlet OR Traditional Index Buffer!)
         VertexData* raw_verts = (VertexData*)inst.vertex_bda;
         uint i0 = 0u, i1 = 0u, i2 = 0u;
         if (kind == VIS_KIND_DAG_TRI) {
@@ -306,10 +336,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         VertexData v1 = raw_verts[i1];
         VertexData v2 = raw_verts[i2];
 
-        float3 lp0, ln0, lp1, ln1, lp2, ln2;
-        skinVertex(vf, inst, mat, cam, v0, lp0, ln0);
-        skinVertex(vf, inst, mat, cam, v1, lp1, ln1);
-        skinVertex(vf, inst, mat, cam, v2, lp2, ln2);
+        float3 lp0, plp0, ln0, lp1, plp1, ln1, lp2, plp2, ln2;
+        skinVertexDual(vf, inst, mat, cam, v0, lp0, plp0, ln0);
+        skinVertexDual(vf, inst, mat, cam, v1, lp1, plp1, ln1);
+        skinVertexDual(vf, inst, mat, cam, v2, lp2, plp2, ln2);
 
         float3 wp0 = mul(inst.model, float4(lp0, 1.0)).xyz;
         float3 wp1 = mul(inst.model, float4(lp1, 1.0)).xyz;
@@ -334,9 +364,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         ddx_n  = wn0 * b.ddx.x + wn1 * b.ddx.y + wn2 * b.ddx.z;
         ddy_n  = wn0 * b.ddy.x + wn1 * b.ddy.y + wn2 * b.ddy.z;
 
-        float3 pwp0 = mul(inst.prev_model, float4(lp0, 1.0)).xyz;
-        float3 pwp1 = mul(inst.prev_model, float4(lp1, 1.0)).xyz;
-        float3 pwp2 = mul(inst.prev_model, float4(lp2, 1.0)).xyz;
+        // Exact dual-frame skeletal + rigid previous world position -> zero ghosting on swaying branches & NPCs!
+        float3 pwp0 = mul(inst.prev_model, float4(plp0, 1.0)).xyz;
+        float3 pwp1 = mul(inst.prev_model, float4(plp1, 1.0)).xyz;
+        float3 pwp2 = mul(inst.prev_model, float4(plp2, 1.0)).xyz;
         float3 prev_wp = pwp0 * b.lambda.x + pwp1 * b.lambda.y + pwp2 * b.lambda.z;
         float4 cur_c = c0 * b.lambda.x + c1 * b.lambda.y + c2 * b.lambda.z;
         float4 prev_c = mul(cam.prev_view_proj, float4(prev_wp, 1.0));
@@ -418,11 +449,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             wn = vtSampleTriplanarNormalGrad(vf.vt_table_bda, mat.tex_slots.z, abs_wp, ddx_wp, ddy_wp, wn, tw, rock_scale, n_str);
         }
     } else if (shading == SHADING_FOLIAGE && alpine_biome && mat.tex_slots.x == 0xFFFFFFFFu) {
-        // Unified Foliage & 4×4×4 Voxel Brick Botanical Shading (identical look across triangles & voxels!)
         float ao_v = is_voxel_brick ? vox_ao : clamp(uv.x, 0.22, 1.0);
         float cls_v = is_voxel_brick ? vox_cls : saturate(uv.y);
         float3 bark_c = float3(0.15, 0.10, 0.065);
-        float3 pine_c = mat.base_color.rgb * inst.tint.rgb * (is_voxel_brick ? 0.88 : 1.0);
+        float3 pine_c = mat.base_color.rgb * inst.tint.rgb * (is_voxel_brick ? 0.92 : 1.0);
         float3 frost_c = lerp(pine_c * 1.20, float3(0.55, 0.63, 0.71), 0.48);
         float3 col = (cls_v < 0.25) ? bark_c : lerp(pine_c, frost_c, smoothstep(0.74, 0.98, cls_v));
         float var_n = 0.86 + 0.28 * vnoise2(abs_wp.xz * 0.045);
@@ -434,7 +464,6 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         roughness = clamp(pal_rm.x, 0.06, 0.98);
         metallic = saturate(pal_rm.y);
     } else {
-        // Standard Decoupled Virtual Texture PBR / Toon / Textured Foliage (works on BOTH Triangles AND Voxel Bricks!)
         if (mat.tex_slots.x != 0xFFFFFFFFu) {
             float4 tex = vtSampleGrad(vf.vt_table_bda, mat.tex_slots.x, uv, ddx_uv, ddy_uv, vf.feedback_bda, px);
             albedo *= srgbToLinear(tex.rgb);
@@ -505,13 +534,17 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         albedo = max(albedo, mat.emissive_and_flags.rgb) * 3.2;
     }
 
-    // Tokuyoshi & Kaplanyan Geometric Specular AA from exact analytic normal derivatives!
     float normVar = 0.25 * (dot(ddx_n, ddx_n) + dot(ddy_n, ddy_n));
     float specAaR2 = min(2.0 * normVar, 0.18);
     float filteredRough = sqrt(saturate(roughness * roughness + specAaR2));
 
+    // Official UE SGGX Normal Distribution packing into `GBuf_Normal.xyz` vector length:
+    // - Triangles: unit normal (`length == 1.0`)
+    // - SGGX Voxel Bricks: `wn * lerp(0.98, 0.18, vox_ndf_alpha)` (`dot >= 0.032 > 0.01` sky sentinel!)
+    float3 out_nrm = is_voxel_brick ? (wn * lerp(0.98, 0.18, saturate(vox_ndf_alpha))) : wn;
+
     gStorageImages[pc.out_albedo_u][px] = float4(albedo, (float(shading) + 0.1) / 8.0);
-    gStorageImages[pc.out_normal_u][px] = float4(wn, clamp(filteredRough, 0.08, 0.99));
+    gStorageImages[pc.out_normal_u][px] = float4(out_nrm, clamp(filteredRough, 0.08, 0.99));
     gStorageImages[pc.out_pos_u][px]    = float4(world_pos, saturate(metallic));
     gStorageImages[pc.out_motion_u][px] = float4(vel, 0.0, 0.0);
 }

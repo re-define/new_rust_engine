@@ -385,13 +385,17 @@ fn execute_render_frame(
     vstreamer.stats.tri_clusters_recovered = ca[52];
     vstreamer.stats.voxel_bricks_rendered = ca[53];
     vstreamer.stats.soft_bricks_rendered = ca[58];
+    vstreamer.stats.voxel_clusters_visible = ca[63];
+    vstreamer.stats.sw_bricks_early_z_rejected = ca[61];
+    vstreamer.stats.sw_bricks_traced_pixels = ca[62];
     vstreamer.stats.effective_cluster_tris_main = ca[54];
     vstreamer.stats.effective_cluster_tris_shadow = ca[55];
     vstreamer.stats.shadow_near_clusters = ca[56];
     vstreamer.stats.shadow_far_clusters = ca[57];
     vstreamer.stats.shadow_far_bricks = ca[59];
     vstreamer.stats.vis64_deferred_material_active = true;
-    vstreamer.stats.material_tiles_classified = ca[60];
+    vstreamer.stats.material_pixels_binned = ca[60];
+    vstreamer.stats.material_bin_pixels = [ca[76], ca[77], ca[78], ca[79], ca[80], ca[81]];
     vstreamer.stats.virtual_textures_registered = gpu_scene.vt.len() as u32;
 
     // 3. Reset per-worker Vulkan CommandPools for this frame slot (lock-free)
@@ -548,7 +552,7 @@ fn execute_render_frame(
             RdgPassKind::CopyBuffer {
                 src: fb.cluster_args_buf.handle,
                 dst: fb.cluster_args_readback_buf.handle,
-                size: 384,
+                size: 512,
             },
             true,
         );

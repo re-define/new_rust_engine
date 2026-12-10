@@ -1,9 +1,5 @@
-// Stage 3B Fragment (HW Large Bricks): Decoupled UE 5.7 Visibility-Buffer-Only 3D DDA Tracer!
+// Stage 3B Fragment (HW Large Depth-Bucketed Bricks): Decoupled UE 5.7+ `ReverseBrickBits` DDA!
 // (`brick_frag.slang`)
-// - ZERO material evaluation! ZERO GBuffer writes! ZERO texture reads!
-// - Traces exact pixel ray through 64-bit occupancy bitmask (Amanatides-Woo DDA, <=12 steps),
-//   evaluates UE 5.7 stochastic volumetric `opacity_u8` density preservation on multi-level voxels,
-//   writes conservative `SV_DepthLessEqual`, and atomically writes `vis64_buf[px]`!
 import common;
 
 struct BrickMeshPush {
@@ -25,7 +21,7 @@ struct BrickFragIn {
     [[vk::location(1)]] nointerpolation float3 ray_x : LOC1;
     [[vk::location(2)]] nointerpolation float3 ray_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_center : LOC3;
-    [[vk::location(4)]] nointerpolation uint4 occ_bounds_off : LOC4;
+    [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds_off : LOC4;
     [[vk::location(5)]] nointerpolation uint4 vis_ids : LOC5;
     [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
     [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
@@ -52,7 +48,7 @@ BrickDepthOut fs_main(BrickFragIn inp) {
     float3 origin = inp.grid_eye_size.xyz;
     float3 dir = normalize(inp.ray_center + float(pixel.x) * inp.ray_x + float(pixel.y) * inp.ray_y);
 
-    uint bounds = inp.occ_bounds_off.z;
+    uint bounds = inp.rev_occ_bounds_off.z;
     int3 lo = int3((uint3(bounds) >> uint3(0u, 2u, 4u)) & 3u);
     int3 hi = int3((uint3(bounds) >> uint3(6u, 8u, 10u)) & 3u) + 1;
 
@@ -89,27 +85,31 @@ BrickDepthOut fs_main(BrickFragIn inp) {
         if (abs(dir[a]) < 1e-8) next_t[a] = 1e30;
     }
 
-    uint occ_lo = inp.occ_bounds_off.x;
-    uint occ_hi = inp.occ_bounds_off.y;
+    uint64_t rev64 = uint64_t(inp.rev_occ_bounds_off.x) | (uint64_t(inp.rev_occ_bounds_off.y) << 32ull);
+    uint occ_lo = reversebits(inp.rev_occ_bounds_off.y);
+    uint occ_hi = reversebits(inp.rev_occ_bounds_off.x);
+    uint pop_lo = countbits(occ_lo);
     uint64_t cells_bda = uint64_t(inp.cells_bda_u2.x) | (uint64_t(inp.cells_bda_u2.y) << 32ull);
     GpuVoxelCell* cells = (GpuVoxelCell*)cells_bda;
 
     bool hit = false;
     uint hit_bit = 0u;
+    float hit_mid_t = t;
     uint px_hash = hashPixelLod(pixel, inst_idx ^ 0x4B1Du);
 
     for (int step_i = 0; step_i < 12; ++step_i) {
         uint bit = uint(cell.x + 4 * cell.y + 16 * cell.z);
-        uint word = (bit < 32u) ? occ_lo : occ_hi;
-        uint flag = 1u << (bit & 31u);
         int exit_axis = minAxis3(next_t);
         float exit_t = next_t[exit_axis];
-        if ((word & flag) != 0u && exit_t >= t) {
-            uint rank = countbits(word & (flag - 1u)) + ((bit >= 32u) ? countbits(occ_lo) : 0u);
-            float op = unpackVoxelOpacity(cells[inp.occ_bounds_off.w + rank].exposed_mask);
+        if (int64_t(rev64 << bit) < 0ll && exit_t >= t) {
+            uint word = (bit < 32u) ? occ_lo : occ_hi;
+            uint flag = 1u << (bit & 31u);
+            uint rank = countbits(word & (flag - 1u)) + ((bit >= 32u) ? pop_lo : 0u);
+            float op = unpackVoxelOpacity(cells[inp.rev_occ_bounds_off.w + rank].exposed_mask);
             float rnd = float(((px_hash ^ (bit * 2654435761u)) >> 16u) & 0xFFFFu) / 65535.0;
             if (op >= 0.96 || rnd <= op) {
                 hit_bit = bit;
+                hit_mid_t = 0.5 * (t + min(exit_t, t_end));
                 hit = true;
                 break;
             }
@@ -123,7 +123,7 @@ BrickDepthOut fs_main(BrickFragIn inp) {
 
     if (!hit) discard;
 
-    float4 hit_grid = float4(origin + dir * t, 1.0);
+    float4 hit_grid = float4(origin + dir * hit_mid_t, 1.0);
     float hit_w = dot(inp.w_row, hit_grid);
     if (hit_w <= 0.05) discard;
     float hit_depth = dot(inp.depth_row, hit_grid) / hit_w;

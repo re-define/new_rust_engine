@@ -83,7 +83,7 @@ pub struct GpuDrawInstance {
     pub flags: u32,
     pub batch_idx: u32,
     pub batch_base_instance: u32,
-    pub _pad0: u32,
+    pub prev_skin_offset: u32,
     pub _pad1: u32,
 }
 
@@ -100,7 +100,7 @@ pub struct GpuVsmFrame {
 }
 const _: () = assert!(std::mem::size_of::<GpuVsmFrame>() == 192);
 
-/// 144-byte per-frame Visibility + Material + VirtualTexture BDA table matching `GpuVisFrameDesc` in `shaders/common.slang`.
+/// 160-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture BDA table matching `GpuVisFrameDesc` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVisFrameDesc {
@@ -119,11 +119,13 @@ pub struct GpuVisFrameDesc {
     pub soft_brick_p2_bda: u64,
     pub trad_vis_p1_bda: u64,
     pub trad_vis_p2_bda: u64,
-    pub mat_tile_lists_bda: u64,
+    pub mat_pixel_list_bda: u64,
+    pub mat_bin_meta_bda: u64,
     pub mat_args_bda: u64,
     pub cluster_args_bda: u64,
+    pub _pad0: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 144);
+const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 160);
 
 /// 128-byte GPU->CPU asynchronous telemetry & streaming demand feedback packet (`uint[32]`),
 /// read back on retired frame slot `N - 2` with zero pipeline stalls!
@@ -373,6 +375,7 @@ pub struct ExtractedRenderItem {
     pub prev_model: Mat4,
     pub tint: [f32; 4],
     pub skin_offset: u32,
+    pub prev_skin_offset: u32,
     pub skin_count: u32,
     pub residency: ChunkResidency,
     pub bounds_center_rel: [f32; 3],
@@ -403,13 +406,17 @@ pub fn extract_snapshot(
     prev_view_proj: Mat4,
     prev_world_models: &mut HashMap<EntityId, (DVec3, Mat4)>,
     entity_skin_slices: &HashMap<EntityId, (u32, u32)>,
+    entity_prev_skin_slices: &HashMap<EntityId, (u32, u32)>,
     foliage_skin_base: Option<u32>,
+    prev_foliage_skin_base: Option<u32>,
     skin_matrices: Vec<Mat4>,
     selected_entity: Option<EntityId>,
 ) -> RenderSnapshot {
-    let mut items = Vec::with_capacity(2048);
+    let mut items = Vec::with_capacity(28_000);
     let mut dir_lights = Vec::new();
     let mut local_lights = Vec::new();
+    let mut mesh_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
+        HashMap::with_capacity(64);
 
     world.for_each_entity(|_coord, chunk_origin, residency, row| {
         // 1. Light Entities -> 64B GpuLight
@@ -496,7 +503,14 @@ pub fn extract_snapshot(
         } else {
             AssetId::INVALID
         });
-        let Some(mesh_asset) = assets.get(mesh_h) else {
+        let Some((bounds_center, bounds_radius, has_joints)) = *mesh_meta_cache
+            .entry(row.mesh)
+            .or_insert_with(|| {
+                assets.get(mesh_h).map(|m| {
+                    (m.bounds_center, m.bounds_radius, !m.joints.is_empty())
+                })
+            })
+        else {
             return;
         };
 
@@ -504,44 +518,68 @@ pub fn extract_snapshot(
         let model = row
             .transform
             .to_camera_relative_mat4(chunk_origin, camera.world_pos);
-        let prev_model = prev_world_models
-            .get(&row.id)
-            .map(|(prev_wp, prev_rot_scl)| {
-                let rel = (*prev_wp - camera.world_pos).as_vec3();
-                Mat4::from_translation(rel) * *prev_rot_scl
-            })
-            .unwrap_or(model);
-        let rot_scl = Mat4::from_scale_rotation_translation(
-            row.transform.scl(),
-            row.transform.rot(),
-            Vec3::ZERO,
+        const DYNAMIC_MASK: EntityTags = EntityTags(
+            EntityTags::MOVABLE.0
+                | EntityTags::PHYSICS_ACTIVE.0
+                | EntityTags::DYNAMIC_BODY.0
+                | EntityTags::KINEMATIC.0,
         );
-        prev_world_models.insert(row.id, (world_pos, rot_scl));
-
-        // Assign either Character UAF skin slice OR Skeletal Foliage Wind bone slice (zero WPO!)
-        let (skin_offset, skin_count) = if let Some(&slice) = entity_skin_slices.get(&row.id) {
-            slice
-        } else if let Some(base) = foliage_skin_base
-            && !mesh_asset.joints.is_empty()
-            && (row.tags.contains(EntityTags::WIND_ANIMATED)
-                || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
-        {
-            let h = ((world_pos.x.floor() as i64).wrapping_mul(73856093)
-                ^ (world_pos.z.floor() as i64).wrapping_mul(19349663)) as usize;
-            let variant = h % FOLIAGE_WIND_VARIANTS;
-            (
-                base + (variant * FOLIAGE_BONE_COUNT) as u32,
-                FOLIAGE_BONE_COUNT as u32,
-            )
+        let is_dynamic_transform =
+            row.tags.intersects(DYNAMIC_MASK) || entity_skin_slices.contains_key(&row.id);
+        let prev_model = if is_dynamic_transform {
+            let pm = prev_world_models
+                .get(&row.id)
+                .map(|(prev_wp, prev_rot_scl)| {
+                    let rel = (*prev_wp - camera.world_pos).as_vec3();
+                    Mat4::from_translation(rel) * *prev_rot_scl
+                })
+                .unwrap_or(model);
+            let rot_scl = Mat4::from_scale_rotation_translation(
+                row.transform.scl(),
+                row.transform.rot(),
+                Vec3::ZERO,
+            );
+            prev_world_models.insert(row.id, (world_pos, rot_scl));
+            pm
         } else {
-            (u32::MAX, 0)
+            // Static world transform: `prev_vp` is already rebased to current camera-relative space,
+            // so `prev_vp * model` equals `prev_vp_old * model_old` identically without 26k HashMap ops!
+            model
         };
+
+        // Assign either Character UAF dual-frame skin slice OR 12-Bone Foliage Nanite Skin slice (zero WPO!)
+        let (skin_offset, prev_skin_offset, skin_count) =
+            if let Some(&(off, cnt)) = entity_skin_slices.get(&row.id) {
+                let prev_off = entity_prev_skin_slices
+                    .get(&row.id)
+                    .filter(|&&(_, pc)| pc == cnt)
+                    .map(|&(po, _)| po)
+                    .unwrap_or(off);
+                (off, prev_off, cnt)
+            } else if let Some(base) = foliage_skin_base
+                && has_joints
+                && (row.tags.contains(EntityTags::WIND_ANIMATED)
+                    || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
+            {
+                let h = ((world_pos.x.floor() as i64).wrapping_mul(73856093)
+                    ^ (world_pos.z.floor() as i64).wrapping_mul(19349663))
+                    as usize;
+                let variant = h % FOLIAGE_WIND_VARIANTS;
+                let rel_off = (variant * FOLIAGE_BONE_COUNT) as u32;
+                let curr_off = base + rel_off;
+                let prev_off = prev_foliage_skin_base
+                    .map(|pb| pb + rel_off)
+                    .unwrap_or(curr_off);
+                (curr_off, prev_off, FOLIAGE_BONE_COUNT as u32)
+            } else {
+                (u32::MAX, u32::MAX, 0)
+            };
 
         // Exact camera-relative world bounding sphere for GPU-driven compute frustum & shadow culling
         let scl = row.transform.scl();
         let max_scl = scl.x.abs().max(scl.y.abs()).max(scl.z.abs()).max(0.01);
-        let center_rel = model.transform_point3(Vec3::from_array(mesh_asset.bounds_center));
-        let world_radius = (mesh_asset.bounds_radius * max_scl).max(row.bounds[3]);
+        let center_rel = model.transform_point3(Vec3::from_array(bounds_center));
+        let world_radius = (bounds_radius * max_scl).max(row.bounds[3]);
 
         items.push(ExtractedRenderItem {
             entity: row.id,
@@ -552,6 +590,7 @@ pub fn extract_snapshot(
             prev_model,
             tint: row.tint,
             skin_offset,
+            prev_skin_offset,
             skin_count,
             residency,
             bounds_center_rel: center_rel.to_array(),

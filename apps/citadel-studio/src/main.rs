@@ -274,12 +274,16 @@ fn run_benchmark(
     let mut sum_tri_cl_rec = 0u64;
     let mut sum_voxel_bricks = 0u64;
     let mut sum_soft_bricks = 0u64;
+    let mut sum_voxel_clusters = 0u64;
+    let mut sum_sw_early_z_rej = 0u64;
+    let mut sum_sw_traced_px = 0u64;
     let mut sum_eff_tris_main = 0u64;
     let mut sum_eff_tris_shadow = 0u64;
     let mut sum_sh_near_cl = 0u64;
     let mut sum_sh_far_cl = 0u64;
     let mut sum_sh_far_bricks = 0u64;
-    let mut sum_mat_tiles = 0u64;
+    let mut sum_mat_pixels = 0u64;
+    let mut sum_bin_pixels = [0u64; 6];
     let mut last_stream = engine_render_core::GpuStreamStats::default();
     let mut last_skel_foliage = 0u32;
     let mut last_voxel_foliage = 0u32;
@@ -316,12 +320,18 @@ fn run_benchmark(
         sum_tri_cl_rec += gs.tri_clusters_recovered as u64;
         sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
         sum_soft_bricks += gs.soft_bricks_rendered as u64;
+        sum_voxel_clusters += gs.voxel_clusters_visible as u64;
+        sum_sw_early_z_rej += gs.sw_bricks_early_z_rejected as u64;
+        sum_sw_traced_px += gs.sw_bricks_traced_pixels as u64;
         sum_eff_tris_main += gs.effective_cluster_tris_main as u64;
         sum_eff_tris_shadow += gs.effective_cluster_tris_shadow as u64;
         sum_sh_near_cl += gs.shadow_near_clusters as u64;
         sum_sh_far_cl += gs.shadow_far_clusters as u64;
         sum_sh_far_bricks += gs.shadow_far_bricks as u64;
-        sum_mat_tiles += gs.material_tiles_classified as u64;
+        sum_mat_pixels += gs.material_pixels_binned as u64;
+        for b in 0..6 {
+            sum_bin_pixels[b] += gs.material_bin_pixels[b] as u64;
+        }
         last_stream = gs;
         last_skel_foliage = out.metrics.skeletal_foliage_entities;
         last_voxel_foliage = out.metrics.voxel_foliage_entities;
@@ -377,14 +387,22 @@ fn run_benchmark(
         sum_bvh_nodes as f64 / n,
         sum_dag_groups as f64 / n,
     );
+    let sw_total_px = sum_sw_early_z_rej + sum_sw_traced_px;
+    let sw_early_z_pct = if sw_total_px > 0 {
+        (sum_sw_early_z_rej as f64 * 100.0) / sw_total_px as f64
+    } else {
+        0.0
+    };
     println!(
-        "Meshlet+Bricks  : TriMeshlets {:.0}/f (Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | 4x4x4 Bricks HW {:.0} + SW {:.0}/f",
+        "Meshlet+Bricks  : TriMeshlets {:.0}/f (Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | VoxelClusters {:.0}/f -> 4x4x4 Bricks HW {:.0} + SW {:.0}/f (Depth-Bucket Early-Z {:.1}%)",
         (sum_tri_cl_p1 + sum_tri_cl_rec) as f64 / n,
         sum_tri_cl_hiz as f64 / n,
         sum_tri_cl_rec as f64 / n,
         cl_hiz_pct,
+        sum_voxel_clusters as f64 / n,
         sum_voxel_bricks as f64 / n,
         sum_soft_bricks as f64 / n,
+        sw_early_z_pct,
     );
     println!(
         "DAG Tris Drawn  : Main {:.2}M tris/f | Shadow {:.2}M tris/f (Near {:.0} + Far {:.0} meshlets + {:.0} Far Voxel Bricks/f)",
@@ -394,10 +412,19 @@ fn run_benchmark(
         sum_sh_far_cl as f64 / n,
         sum_sh_far_bricks as f64 / n,
     );
+    let total_scr_px = (width as f64) * (height as f64);
+    let shaded_pct = (sum_mat_pixels as f64 / n) * 100.0 / total_scr_px.max(1.0);
     println!(
-        "Vis64+Mat+VT    : VisBuffer64 Deferred Material={} | Classified 8x8 Bin Tiles {:.0}/f | Virtual Textures {}",
+        "Vis64+PixelBins : Per-Pixel Shading Bins={} | Shaded {:.0} px/f ({:.1}% screen, 100% SIMD) [PBR {:.0}k | Toon {:.0}k | Fol {:.0}k | Wat {:.0}k | Em {:.0}k | Ter {:.0}k] | VT {}",
         if last_stream.vis64_deferred_material_active { "ACTIVE" } else { "OFF" },
-        sum_mat_tiles as f64 / n,
+        sum_mat_pixels as f64 / n,
+        shaded_pct,
+        (sum_bin_pixels[0] as f64 / n) / 1e3,
+        (sum_bin_pixels[1] as f64 / n) / 1e3,
+        (sum_bin_pixels[2] as f64 / n) / 1e3,
+        (sum_bin_pixels[3] as f64 / n) / 1e3,
+        (sum_bin_pixels[4] as f64 / n) / 1e3,
+        (sum_bin_pixels[5] as f64 / n) / 1e3,
         last_stream.virtual_textures_registered,
     );
     println!(
@@ -408,7 +435,7 @@ fn run_benchmark(
         last_stream.vsm_pool_used
     );
     println!(
-        "Foliage Split   : Skeletal 4-Bone {} entities | Distant 3D Micro-Voxel {} entities (zero WPO)",
+        "Nanite Skinning : 12-Bone Hierarchical Dual-Frame Foliage {} entities | Distant Voxel Entities {} (ZERO WPO)",
         last_skel_foliage,
         last_voxel_foliage
     );

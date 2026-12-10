@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Arc;
 
-/// GPU-resident Multi-Level QEM Cluster DAG + 8-Way Spatial BVH + Optional UE 5.7 `4×4×4` Voxel Bricks!
+/// GPU-resident Unified Tri+Voxel Cluster DAG + 8-Way Spatial BVH + `TSGGX` Bricks + Bone Influences!
 pub struct GpuClusterMeshBuffers {
     pub bvh_buf: GpuBuffer,
     pub groups_buf: GpuBuffer,
@@ -30,7 +30,8 @@ pub struct GpuClusterMeshBuffers {
     pub m_tris_buf: GpuBuffer,
     pub bricks_buf: Option<GpuBuffer>,
     pub cells_buf: Option<GpuBuffer>,
-    /// 80-byte GPU POD `GpuClusterAsset` header addressed via `GpuDrawInstance.cluster_asset_bda`!
+    pub bone_inf_buf: Option<GpuBuffer>,
+    /// 96-byte GPU POD `GpuClusterAsset` header addressed via `GpuDrawInstance.cluster_asset_bda`!
     pub asset_desc_buf: GpuBuffer,
     pub has_voxel_bricks: bool,
 }
@@ -56,11 +57,15 @@ pub struct RenderPipelines {
     pub cluster_occlusion: vk::Pipeline,
     pub cluster_mesh: vk::Pipeline,
     pub brick_mesh: vk::Pipeline,
+    pub brick_depth_prefix: vk::Pipeline,
+    pub brick_depth_scatter: vk::Pipeline,
     pub brick_soft_rast: vk::Pipeline,
     pub cluster_shadow_mesh: vk::Pipeline,
     pub brick_shadow_mesh: vk::Pipeline,
-    /// Decoupled UE 5.7 Tile-Classified Deferred Material Shading Bins (`render-material`)
-    pub material_classify: vk::Pipeline,
+    /// Decoupled Official UE Per-Pixel Material Shading Binning (`render-material`)
+    pub material_bin_count: vk::Pipeline,
+    pub material_bin_reserve: vk::Pipeline,
+    pub material_bin_scatter: vk::Pipeline,
     pub material_resolve: vk::Pipeline,
     pub vsm_mark: vk::Pipeline,
     pub vsm_allocate: vk::Pipeline,
@@ -121,6 +126,16 @@ impl RenderPipelines {
             bindless.pipeline_layout,
             shaders::CLUSTER_OCCLUSION_COMP,
         )?;
+        let brick_depth_prefix = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::BRICK_DEPTH_PREFIX_COMP,
+        )?;
+        let brick_depth_scatter = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::BRICK_DEPTH_SCATTER_COMP,
+        )?;
         let brick_soft_rast = create_compute_pipeline(
             &device,
             bindless.pipeline_layout,
@@ -178,10 +193,20 @@ impl RenderPipelines {
                     vk::Pipeline::null(),
                 )
             };
-        let material_classify = create_compute_pipeline(
+        let material_bin_count = create_compute_pipeline(
             &device,
             bindless.pipeline_layout,
-            shaders::MATERIAL_CLASSIFY_COMP,
+            shaders::MATERIAL_BIN_COUNT_COMP,
+        )?;
+        let material_bin_reserve = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::MATERIAL_BIN_RESERVE_COMP,
+        )?;
+        let material_bin_scatter = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::MATERIAL_BIN_SCATTER_COMP,
         )?;
         let material_resolve = create_compute_pipeline(
             &device,
@@ -212,10 +237,14 @@ impl RenderPipelines {
             cluster_occlusion,
             cluster_mesh,
             brick_mesh,
+            brick_depth_prefix,
+            brick_depth_scatter,
             brick_soft_rast,
             cluster_shadow_mesh,
             brick_shadow_mesh,
-            material_classify,
+            material_bin_count,
+            material_bin_reserve,
+            material_bin_scatter,
             material_resolve,
             vsm_mark,
             vsm_allocate,
@@ -242,10 +271,14 @@ impl Drop for RenderPipelines {
             self.cluster_occlusion,
             self.cluster_mesh,
             self.brick_mesh,
+            self.brick_depth_prefix,
+            self.brick_depth_scatter,
             self.brick_soft_rast,
             self.cluster_shadow_mesh,
             self.brick_shadow_mesh,
-            self.material_classify,
+            self.material_bin_count,
+            self.material_bin_reserve,
+            self.material_bin_scatter,
             self.material_resolve,
             self.vsm_mark,
             self.vsm_allocate,
@@ -732,23 +765,28 @@ pub struct DynamicFrameBuffers {
     pub cluster_deferred_buf: GpuBuffer,
     pub cluster_vis_pass1_buf: GpuBuffer,
     pub cluster_vis_pass2_buf: GpuBuffer,
+    pub brick_vis_unsorted_buf: GpuBuffer,
     pub brick_vis_pass1_buf: GpuBuffer,
     pub brick_vis_pass2_buf: GpuBuffer,
-    /// Compute Software Brick Rasterizer work queues (`brick_soft_rast.slang` for `<= 5.5 px` bricks)
+    /// Compute Software Brick Rasterizer Front-to-Back depth-bucketed work queues (`<= 6.5 px` bricks)
+    pub brick_soft_unsorted_buf: GpuBuffer,
     pub brick_soft_pass1_buf: GpuBuffer,
     pub brick_soft_pass2_buf: GpuBuffer,
+    /// 4 blocks × 64 logarithmic depth buckets (`uint[256] = 1024B`) for Front-to-Back Voxel Sort!
+    pub brick_depth_buckets_buf: GpuBuffer,
     pub shadow_near_clusters_buf: GpuBuffer,
     pub shadow_far_clusters_buf: GpuBuffer,
     /// Far Shadow Cascade `4×4×4` Voxel Brick work queue (`brick_shadow_mesh.slang`)
     pub shadow_far_bricks_buf: GpuBuffer,
-    /// Decoupled UE 5.7 Material Shading Bin tile lists (`6 × MAX_MAT_TILES × uint`) + indirect dispatch args (`6 × 16B`)
-    pub mat_tile_lists_buf: GpuBuffer,
+    /// Official UE Per-Pixel Material Shading Binning (`uint[MAX_SHADED_PIXELS]` + `GpuShadingBinMeta[6]` + `VkDispatchIndirectCommand[6]`)
+    pub mat_pixel_list_buf: GpuBuffer,
+    pub mat_bin_meta_buf: GpuBuffer,
     pub mat_args_buf: GpuBuffer,
-    /// 144-byte per-frame Visibility + Material + VirtualTexture BDA descriptor table (`GpuVisFrameDesc`)
+    /// 160-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture BDA descriptor table (`GpuVisFrameDesc`)
     pub vis_frame_buf: GpuBuffer,
-    /// 384-byte (`uint[96]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
+    /// 512-byte (`uint[128]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
     pub cluster_args_buf: GpuBuffer,
-    /// Host-visible 384-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
+    /// Host-visible 512-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
     pub cluster_args_readback_buf: GpuBuffer,
 }
 
@@ -785,8 +823,8 @@ pub struct GpuSceneCache {
     pub vsm_args_buf: GpuBuffer,
     /// Latest zero-stall GPU->CPU feedback packet retired from frame `N - 2`.
     pub last_gpu_feedback: GpuFeedbackPacket,
-    /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + HW/SW Brick + Material Bin counters retired from frame `N - 2`.
-    pub last_cluster_args: [u32; 96],
+    /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + Depth-Bucket Brick + Per-Pixel Bin counters retired from frame `N - 2`.
+    pub last_cluster_args: [u32; 128],
     pub dag_assets_baked: u32,
     pub active_dag_instance_count: u32,
     pub draw_batches: Vec<DrawBatch>,
@@ -808,7 +846,7 @@ impl GpuSceneCache {
     pub const MAX_BRICK_JOBS: usize = 131_072;
     pub const MAX_SOFT_BRICKS: usize = 524_288;
     pub const MAX_SHADOW_CLUSTERS: usize = 262_144;
-    pub const MAX_MAT_TILES: usize = 131_072;
+    pub const MAX_SHADED_PIXELS: usize = 4_194_304; // Supports up to 2560×1600 / 4K compacted per-pixel bins!
 
     pub fn new(
         device: Arc<VulkanDevice>,
@@ -1002,6 +1040,13 @@ impl GpuSceneCache {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
+                brick_vis_unsorted_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("BrickVisUnsorted_{slot}"),
+                    (Self::MAX_BRICK_JOBS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
                 brick_vis_pass1_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("BrickVisP1_{slot}"),
@@ -1013,6 +1058,13 @@ impl GpuSceneCache {
                     Arc::clone(&device),
                     &format!("BrickVisP2_{slot}"),
                     (Self::MAX_BRICK_JOBS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                brick_soft_unsorted_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("BrickSoftUnsorted_{slot}"),
+                    (Self::MAX_SOFT_BRICKS * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
@@ -1028,6 +1080,13 @@ impl GpuSceneCache {
                     &format!("BrickSoftP2_{slot}"),
                     (Self::MAX_SOFT_BRICKS * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                brick_depth_buckets_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("BrickDepthBuckets_{slot}"),
+                    1024, // 4 blocks × 64 logarithmic depth buckets × 4 bytes
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                     MemoryLocation::GpuOnly,
                 )?,
                 shadow_near_clusters_buf: GpuBuffer::new(
@@ -1051,11 +1110,18 @@ impl GpuSceneCache {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
-                mat_tile_lists_buf: GpuBuffer::new(
+                mat_pixel_list_buf: GpuBuffer::new(
                     Arc::clone(&device),
-                    &format!("MatTileLists_{slot}"),
-                    (6 * Self::MAX_MAT_TILES * 4) as u64,
+                    &format!("MatPixelList_{slot}"),
+                    (Self::MAX_SHADED_PIXELS * 4) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
+                mat_bin_meta_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("MatBinMeta_{slot}"),
+                    96, // 6 Shading Bins × 16-byte GpuShadingBinMeta
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                     MemoryLocation::GpuOnly,
                 )?,
                 mat_args_buf: GpuBuffer::new(
@@ -1077,7 +1143,7 @@ impl GpuSceneCache {
                 cluster_args_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ClusterArgs_{slot}"),
-                    384,
+                    512,
                     vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::INDIRECT_BUFFER
                         | vk::BufferUsageFlags::TRANSFER_DST
@@ -1088,11 +1154,11 @@ impl GpuSceneCache {
                     let mut b = GpuBuffer::new(
                         Arc::clone(&device),
                         &format!("ClusterArgsReadback_{slot}"),
-                        384,
+                        512,
                         vk::BufferUsageFlags::TRANSFER_DST,
                         MemoryLocation::GpuToCpu,
                     )?;
-                    b.write_mapped(0, &[0u8; 384])?;
+                    b.write_mapped(0, &[0u8; 512])?;
                     b
                 },
             })
@@ -1150,7 +1216,7 @@ impl GpuSceneCache {
             vsm_dirty_buf,
             vsm_args_buf,
             last_gpu_feedback: GpuFeedbackPacket::default(),
-            last_cluster_args: [0u32; 96],
+            last_cluster_args: [0u32; 128],
             dag_assets_baked: 0,
             active_dag_instance_count: 0,
             draw_batches: Vec::new(),
@@ -1364,6 +1430,15 @@ impl GpuSceneCache {
                         (None, None)
                     };
 
+                let bone_inf_buf = if !baked.cluster_bone_influences.is_empty() {
+                    Some(prep_gpu_buf(
+                        &format!("DagBoneInf_{}", mesh.name),
+                        bytemuck::cast_slice(&baked.cluster_bone_influences),
+                    )?)
+                } else {
+                    None
+                };
+
                 let desc = GpuClusterAsset {
                     vertices_bda: v_bda,
                     bvh_bda: bvh_buf.device_address,
@@ -1373,16 +1448,19 @@ impl GpuSceneCache {
                     meshlet_tris_bda: m_tris_buf.device_address,
                     bricks_bda: bricks_buf.as_ref().map(|b| b.device_address).unwrap_or(0),
                     cells_bda: cells_buf.as_ref().map(|b| b.device_address).unwrap_or(0),
+                    bone_influences_bda: bone_inf_buf.as_ref().map(|b| b.device_address).unwrap_or(0),
                     bvh_node_count: baked.bvh_nodes.len() as u32,
                     group_count: baked.groups.len() as u32,
                     meshlet_count: baked.meshlets.len() as u32,
                     bvh_depth: baked.bvh_depth,
+                    voxel_cluster_count: baked.voxel_cluster_count,
+                    _pad0: 0,
                 };
                 let asset_desc_buf = prep_gpu_buf(
                     &format!("DagDesc_{}", mesh.name),
                     bytemuck::bytes_of(&desc),
                 )?;
-                // Submit ALL 8 DAG buffer copies in ONE Dedicated Async Transfer Queue DMA batch (zero graphics stall!)
+                // Submit ALL DAG buffer copies in ONE Dedicated Async Transfer Queue DMA batch!
                 self.device.immediate_transfer_submit(|cmd| unsafe {
                     for &(src, dst, sz) in &pending_copies {
                         self.device.device.cmd_copy_buffer(
@@ -1407,6 +1485,7 @@ impl GpuSceneCache {
                     m_tris_buf,
                     bricks_buf,
                     cells_buf,
+                    bone_inf_buf,
                     asset_desc_buf,
                     has_voxel_bricks: baked.has_voxel_bricks,
                 })
@@ -1457,9 +1536,9 @@ impl GpuSceneCache {
                 );
             }
             if let Ok(cbytes) = self.frame_bufs[slot].cluster_args_readback_buf.read_mapped()
-                && cbytes.len() >= 384
+                && cbytes.len() >= 512
             {
-                self.last_cluster_args = *bytemuck::from_bytes::<[u32; 96]>(&cbytes[..384]);
+                self.last_cluster_args = *bytemuck::from_bytes::<[u32; 128]>(&cbytes[..512]);
             }
         }
 
@@ -1648,13 +1727,21 @@ impl GpuSceneCache {
 
             tri_sum += (i_count as u64) / 3;
 
-            let (safe_skin_off, safe_skin_cnt) = if item.skin_offset != u32::MAX
+            let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) = if item.skin_offset != u32::MAX
                 && (item.skin_offset as usize).saturating_add(item.skin_count as usize)
                     <= Self::MAX_SKIN_MATRICES
             {
-                (item.skin_offset, item.skin_count)
+                let p_off = if item.prev_skin_offset != u32::MAX
+                    && (item.prev_skin_offset as usize).saturating_add(item.skin_count as usize)
+                        <= Self::MAX_SKIN_MATRICES
+                {
+                    item.prev_skin_offset
+                } else {
+                    item.skin_offset
+                };
+                (item.skin_offset, p_off, item.skin_count)
             } else {
-                (u32::MAX, 0)
+                (u32::MAX, u32::MAX, 0)
             };
             gpu_instances.push(GpuDrawInstance {
                 model: item.model.to_cols_array_2d(),
@@ -1677,7 +1764,7 @@ impl GpuSceneCache {
                 flags,
                 batch_idx: cur_batch_idx,
                 batch_base_instance: cur_batch_base,
-                _pad0: 0,
+                prev_skin_offset: safe_prev_skin_off,
                 _pad1: 0,
             });
         }
@@ -1792,9 +1879,11 @@ impl GpuSceneCache {
             soft_brick_p2_bda: fb.brick_soft_pass2_buf.device_address,
             trad_vis_p1_bda: fb.visible_main_buf.device_address,
             trad_vis_p2_bda: fb.visible_pass2_buf.device_address,
-            mat_tile_lists_bda: fb.mat_tile_lists_buf.device_address,
+            mat_pixel_list_bda: fb.mat_pixel_list_buf.device_address,
+            mat_bin_meta_bda: fb.mat_bin_meta_buf.device_address,
             mat_args_bda: fb.mat_args_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
+            _pad0: 0,
         };
         fb.vis_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vis_frame))?;

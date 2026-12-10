@@ -1,5 +1,4 @@
-// Stage 4B Fragment: Orthographic 3D DDA Shadow Ray-Marcher for `4×4×4` Sparse Voxel Bricks!
-// (`brick_shadow_frag.slang`)
+// Stage 4B Fragment: Orthographic 3D `ReverseBrickBits` DDA Shadow Ray-Marcher (`brick_shadow_frag.slang`)!
 import common;
 
 struct BrickShadowIn {
@@ -8,7 +7,7 @@ struct BrickShadowIn {
     [[vk::location(1)]] nointerpolation float3 orig_x : LOC1;
     [[vk::location(2)]] nointerpolation float3 orig_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_dir : LOC3;
-    [[vk::location(4)]] nointerpolation uint4 occ_bounds : LOC4;
+    [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds : LOC4;
     [[vk::location(5)]] nointerpolation float4 depth_row : LOC5;
 };
 
@@ -26,7 +25,7 @@ ShadowDepthOut fs_main(BrickShadowIn inp) {
     float3 origin = inp.orig_00 + float(texel.x) * inp.orig_x + float(texel.y) * inp.orig_y;
     float3 dir = inp.ray_dir;
 
-    uint bounds = inp.occ_bounds.z;
+    uint bounds = inp.rev_occ_bounds.z;
     int3 lo = int3((uint3(bounds) >> uint3(0u, 2u, 4u)) & 3u);
     int3 hi = int3((uint3(bounds) >> uint3(6u, 8u, 10u)) & 3u) + 1;
 
@@ -62,17 +61,16 @@ ShadowDepthOut fs_main(BrickShadowIn inp) {
         if (abs(dir[a]) < 1e-8) next_t[a] = 1e30;
     }
 
-    uint occ_lo = inp.occ_bounds.x;
-    uint occ_hi = inp.occ_bounds.y;
+    uint64_t rev64 = uint64_t(inp.rev_occ_bounds.x) | (uint64_t(inp.rev_occ_bounds.y) << 32ull);
     bool hit = false;
+    float hit_mid_t = t;
 
     for (int step_i = 0; step_i < 12; ++step_i) {
         uint bit = uint(cell.x + 4 * cell.y + 16 * cell.z);
-        uint word = (bit < 32u) ? occ_lo : occ_hi;
-        uint flag = 1u << (bit & 31u);
         int exit_axis = minAxis3(next_t);
         float exit_t = next_t[exit_axis];
-        if ((word & flag) != 0u && exit_t >= t) {
+        if (int64_t(rev64 << bit) < 0ll && exit_t >= t) {
+            hit_mid_t = 0.5 * (t + min(exit_t, t_end));
             hit = true;
             break;
         }
@@ -85,7 +83,7 @@ ShadowDepthOut fs_main(BrickShadowIn inp) {
 
     if (!hit) discard;
 
-    float4 hit_grid = float4(origin + dir * t, 1.0);
+    float4 hit_grid = float4(origin + dir * hit_mid_t, 1.0);
     float hit_depth = dot(inp.depth_row, hit_grid);
     if (!(hit_depth > 0.0 && hit_depth <= 1.0)) discard;
 

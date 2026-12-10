@@ -1,35 +1,24 @@
-// Stage 3C (UE 5.7 Compute Software Brick Rasterizer): `brick_soft_rast.slang`!
-// - Handles ALL small/distant (`<= 5.5 px`) `4×4×4` Sparse Voxel Bricks directly in Compute!
-// - Eliminates hardware 2×2 pixel-quad helper-lane waste completely (zero quad overdraw!)
-// - Each thread projects 1 skeletal-bone-transformed brick, loops ONLY over exact covered integer
-//   pixels `[x0..x1] × [y0..y1]`, traces the 64-bit occupancy bitmask + volumetric `opacity_u8`
-//   via Amanatides-Woo DDA, and atomically `InterlockedMax`es into canonical `vis64_buf`!
+// Stage 3C (Official UE Depth-Bucketed Front-to-Back Compute SW Voxel Rasterizer): `brick_soft_rast.slang`!
+// Ported from UE `NaniteRasterizer.usf::ClusterTraceBricks`:
+// - Input queue is strictly Front-to-Back depth-bucketed (`brick_depth_prefix` + `brick_depth_scatter`),
+//   maximizing immediate `vis64_buf[flat_px] >= nearest_key` Early-Z rejection BEFORE running DDA!
+// - Uses UE's `ReverseBrickBits` 1-shift sign test (`int64_t(rev64 << bit) < 0`) + midpoint voxel depth
+//   (`0.5 * (t + exit_t)`) to eliminate entry-face Z-fighting between overlapping foliage crowns!
+// - Supports all 12 hierarchical botanical foliage bones (`br.joint_idx`, ZERO WPO!).
 import common;
 
 struct BrickSoftPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
-    uint64_t soft_bricks_bda;    // uint4[]: (inst_idx, meshlet_idx, brick_local_idx, packed_fade)
+    uint64_t soft_bricks_bda;    // Front-to-Back sorted uint4[]: (inst_idx, meshlet_idx, brick_local, packed_fade)
     uint64_t vis64_bda;          // uint64_t[width * height] canonical VisBuffer64!
-    uint64_t cluster_args_bda;   // uint[96]
+    uint64_t cluster_args_bda;   // uint[128]
     uint count_word_idx;         // 67 = pass1, 71 = pass2
     uint pass_bit;               // 0 = pass1, 1 = pass2
 };
 
 [[vk::push_constant]] ConstantBuffer<BrickSoftPush> pc;
-
-float3x3 invert3x3(float3x3 m) {
-    float3 c0 = float3(m[0][0], m[1][0], m[2][0]);
-    float3 c1 = float3(m[0][1], m[1][1], m[2][1]);
-    float3 c2 = float3(m[0][2], m[1][2], m[2][2]);
-    float3 r0 = cross(c1, c2);
-    float3 r1 = cross(c2, c0);
-    float3 r2 = cross(c0, c1);
-    float det = dot(c0, r0);
-    float inv_det = (abs(det) > 1e-10) ? (1.0 / det) : 0.0;
-    return float3x3(r0 * inv_det, r1 * inv_det, r2 * inv_det);
-}
 
 int minAxis3(float3 v) {
     return (v.x <= v.y && v.x <= v.z) ? 0 : ((v.y <= v.z) ? 1 : 2);
@@ -39,7 +28,8 @@ int minAxis3(float3 v) {
 [numthreads(64, 1, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
-    uint total = ((uint*)pc.cluster_args_bda)[pc.count_word_idx];
+    uint* args = (uint*)pc.cluster_args_bda;
+    uint total = args[pc.count_word_idx];
     if (idx >= total) return;
 
     uint4 job = ((uint4*)pc.soft_bricks_bda)[idx];
@@ -110,11 +100,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     int x1 = clamp(int(ceil(px_hi.x)) - 1, 0, int(scr_w) - 1);
     int y1 = clamp(int(ceil(px_hi.y)) - 1, 0, int(scr_h) - 1);
     if (x1 < x0 || y1 < y0) return;
-    // Safety clamp against degenerate grazing screen bounds (large bricks route to HW `brick_mesh`!)
-    x1 = min(x1, x0 + 9);
-    y1 = min(y1, y0 + 9);
+    x1 = min(x1, x0 + 11);
+    y1 = min(y1, y0 + 11);
 
-    // Precompute exact brick-grid ray basis once per brick!
     float3x3 m3 = float3x3(
         model[0][0], model[0][1], model[0][2],
         model[1][0], model[1][1], model[1][2],
@@ -140,20 +128,33 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
     GpuVoxelCell* cells = (GpuVoxelCell*)asset.cells_bda;
 
-    // Encode soft brick slot: `(idx >> 3)` in job_slot, `(idx & 7)` in b_idx -> supports up to 4,194,304 soft bricks/pass!
+    // Official UE `ReverseBrickBits`: single 64-bit left-shift + sign-bit test!
+    uint64_t rev64 = uint64_t(br.rev_occ_lo) | (uint64_t(br.rev_occ_hi) << 32ull);
+    uint occ_lo = reversebits(br.rev_occ_hi);
+    uint occ_hi = reversebits(br.rev_occ_lo);
+    uint pop_lo = countbits(occ_lo);
+
     uint vis_base = packVisBrick(pc.pass_bit, 1u, idx >> 3u, idx & 7u, 0u);
     uint64_t nearest_key = uint64_t(asuint(nearest_z)) << 32ull;
+
+    uint local_early_z_rej = 0u;
+    uint local_traced = 0u;
 
     for (int py = y0; py <= y1; ++py) {
         for (int px = x0; px <= x1; ++px) {
             uint2 pixel = uint2(uint(px), uint(py));
-            // Fast software Early-Z reject against existing VisBuffer64 BEFORE tracing DDA!
             uint flat_px = pixel.y * scr_w + pixel.x;
-            if (vis64[flat_px] >= nearest_key) continue;
+
+            // Official UE `OcclusionTestPixel`: Front-to-Back Early-Z reject BEFORE DDA!
+            if (vis64[flat_px] >= nearest_key) {
+                local_early_z_rej += 1u;
+                continue;
+            }
 
             if (packed_fade != 0xFFFF0000u && !coversLodDither(pixel, packed_fade, inst_idx)) {
                 continue;
             }
+            local_traced += 1u;
 
             float3 dir = normalize(ray_center + float(pixel.x) * ray_x + float(pixel.y) * ray_y);
             float3 inv_d = float3(0.0);
@@ -195,16 +196,19 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             uint px_hash = hashPixelLod(pixel, inst_idx ^ 0x4B1Du);
             for (int step_i = 0; step_i < 12; ++step_i) {
                 uint bit = uint(cell.x + 4 * cell.y + 16 * cell.z);
-                uint word = (bit < 32u) ? br.occ_lo : br.occ_hi;
-                uint flag = 1u << (bit & 31u);
                 int exit_axis = minAxis3(next_t);
                 float exit_t = next_t[exit_axis];
-                if ((word & flag) != 0u && exit_t >= t) {
-                    uint rank = countbits(word & (flag - 1u)) + ((bit >= 32u) ? countbits(br.occ_lo) : 0u);
+                // Official UE `ReverseBrickBits` 1-shift sign test!
+                if (int64_t(rev64 << bit) < 0ll && exit_t >= t) {
+                    uint word = (bit < 32u) ? occ_lo : occ_hi;
+                    uint flag = 1u << (bit & 31u);
+                    uint rank = countbits(word & (flag - 1u)) + ((bit >= 32u) ? pop_lo : 0u);
                     float op = unpackVoxelOpacity(cells[br.cell_offset + rank].exposed_mask);
                     float rnd = float(((px_hash ^ (bit * 2654435761u)) >> 16u) & 0xFFFFu) / 65535.0;
                     if (op >= 0.96 || rnd <= op) {
-                        float4 hit_grid = float4(origin + dir * t, 1.0);
+                        // Official UE `NaniteRasterizer.usf:1671` midpoint voxel depth!
+                        float mid_t = 0.5 * (t + min(exit_t, t_end));
+                        float4 hit_grid = float4(origin + dir * mid_t, 1.0);
                         float hit_w = dot(w_row, hit_grid);
                         if (hit_w > 0.05) {
                             float hit_depth = dot(depth_row, hit_grid) / hit_w;
@@ -222,5 +226,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 t = exit_t;
             }
         }
+    }
+
+    uint wave_rej = WaveActiveSum(local_early_z_rej);
+    uint wave_trc = WaveActiveSum(local_traced);
+    if (WaveIsFirstLane()) {
+        uint dummy;
+        if (wave_rej > 0u) InterlockedAdd(args[61], wave_rej, dummy);
+        if (wave_trc > 0u) InterlockedAdd(args[62], wave_trc, dummy);
     }
 }

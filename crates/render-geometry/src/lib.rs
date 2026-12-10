@@ -86,6 +86,7 @@ const _: () = assert!(std::mem::size_of::<GeometryPush>() == 72);
 struct ClusterInstPush {
     camera_bda: u64,
     instances_bda: u64,
+    skin_mats_bda: u64,
     bvh_nodes_0_bda: u64,
     shadow_near_buf_bda: u64,
     shadow_far_buf_bda: u64,
@@ -96,13 +97,14 @@ struct ClusterInstPush {
     max_shadow_clusters: u32,
     max_shadow_bricks: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterInstPush>() == 72);
+const _: () = assert!(std::mem::size_of::<ClusterInstPush>() == 80);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct ClusterBvhPush {
     camera_bda: u64,
     instances_bda: u64,
+    skin_mats_bda: u64,
     in_nodes_bda: u64,
     out_nodes_bda: u64,
     out_candidates_bda: u64,
@@ -115,13 +117,14 @@ struct ClusterBvhPush {
     error_threshold_px: f32,
     _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterBvhPush>() == 80);
+const _: () = assert!(std::mem::size_of::<ClusterBvhPush>() == 88);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct ClusterOccPush {
     camera_bda: u64,
     instances_bda: u64,
+    skin_mats_bda: u64,
     in_candidates_bda: u64,
     out_deferred_bda: u64,
     out_vis_tri_bda: u64,
@@ -129,6 +132,7 @@ struct ClusterOccPush {
     out_soft_brick_bda: u64,
     hiz_bda: u64,
     cluster_args_bda: u64,
+    depth_buckets_bda: u64,
     hiz_width: u32,
     hiz_height: u32,
     hiz_footer_offset: u32,
@@ -140,7 +144,30 @@ struct ClusterOccPush {
     _pad0: u32,
     _pad1: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterOccPush>() == 112);
+const _: () = assert!(std::mem::size_of::<ClusterOccPush>() == 128);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct DepthPrefixPush {
+    depth_buckets_bda: u64,
+    base_block: u32,
+    _pad0: u32,
+}
+const _: () = assert!(std::mem::size_of::<DepthPrefixPush>() == 16);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct DepthScatterPush {
+    in_unsorted_bda: u64,
+    out_sorted_bda: u64,
+    depth_buckets_bda: u64,
+    cluster_args_bda: u64,
+    count_word_idx: u32,
+    bucket_block: u32,
+    max_items: u32,
+    _pad0: u32,
+}
+const _: () = assert!(std::mem::size_of::<DepthScatterPush>() == 48);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -653,6 +680,24 @@ impl RenderModule for VisibilityGeometryModule {
             true,
         );
         rdg.add_pass(
+            "ClearMatBinMetaBuf",
+            vec![],
+            RdgPassKind::FillBuffer {
+                buffer: fb.mat_bin_meta_buf.handle,
+                value: 0,
+            },
+            true,
+        );
+        rdg.add_pass(
+            "ClearBrickDepthBucketsBuf",
+            vec![],
+            RdgPassKind::FillBuffer {
+                buffer: fb.brick_depth_buckets_buf.handle,
+                value: 0,
+            },
+            true,
+        );
+        rdg.add_pass(
             "ClearGpuFeedbackBuf",
             vec![],
             RdgPassKind::FillBuffer {
@@ -700,6 +745,8 @@ impl RenderModule for VisibilityGeometryModule {
                 barriers: vec![
                     clear_bar(vis64_handle),
                     clear_bar(fb.mat_args_buf.handle),
+                    clear_bar(fb.mat_bin_meta_buf.handle),
+                    clear_bar(fb.brick_depth_buckets_buf.handle),
                     clear_bar(fb.feedback_buf.handle),
                     clear_bar(c_args_handle),
                     clear_bar(fb.vsm_wanted_buf.handle),
@@ -798,6 +845,7 @@ impl RenderModule for VisibilityGeometryModule {
             let seed_pc = ClusterInstPush {
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
+                skin_mats_bda: skin_bda,
                 bvh_nodes_0_bda: fb.bvh_nodes_a_buf.device_address,
                 shadow_near_buf_bda: fb.shadow_near_clusters_buf.device_address,
                 shadow_far_buf_bda: fb.shadow_far_clusters_buf.device_address,
@@ -873,6 +921,7 @@ impl RenderModule for VisibilityGeometryModule {
                 let bvh_pc = ClusterBvhPush {
                     camera_bda: cam_bda,
                     instances_bda: inst_bda,
+                    skin_mats_bda: skin_bda,
                     in_nodes_bda: in_buf.device_address,
                     out_nodes_bda: out_buf.device_address,
                     out_candidates_bda: fb.cluster_candidates_buf.device_address,
@@ -931,18 +980,20 @@ impl RenderModule for VisibilityGeometryModule {
                 );
             }
 
-            // Stage 2 Pass 1: Per-Cluster Frustum + Prev-Hi-Z Occlusion & 3-Way Hybrid Route
-            // (Tri Meshlets + HW Large Bricks + Compute SW Small Bricks!)
+            // Stage 2 Pass 1: Per-Cluster Frustum + Prev-Hi-Z Occlusion + UE Logarithmic Depth-Bucket Count!
+            let depth_buckets_bda = fb.brick_depth_buckets_buf.device_address;
             let occ_p1 = ClusterOccPush {
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
+                skin_mats_bda: skin_bda,
                 in_candidates_bda: fb.cluster_candidates_buf.device_address,
                 out_deferred_bda: fb.cluster_deferred_buf.device_address,
                 out_vis_tri_bda: fb.cluster_vis_pass1_buf.device_address,
-                out_vis_brick_bda: fb.brick_vis_pass1_buf.device_address,
-                out_soft_brick_bda: fb.brick_soft_pass1_buf.device_address,
+                out_vis_brick_bda: fb.brick_vis_unsorted_buf.device_address,
+                out_soft_brick_bda: fb.brick_soft_unsorted_buf.device_address,
                 hiz_bda,
                 cluster_args_bda: c_args_bda,
+                depth_buckets_bda,
                 hiz_width: hiz_layout.mip0_width,
                 hiz_height: hiz_layout.mip0_height,
                 hiz_footer_offset: hiz_layout.footer_offset,
@@ -962,6 +1013,110 @@ impl RenderModule for VisibilityGeometryModule {
                     push_constants: bytemuck::bytes_of(&occ_p1).to_vec(),
                     args_buffer: c_args_handle,
                     args_offset: 64,
+                },
+                true,
+            );
+            // Official UE Depth-Bucket Prefix Sum (`RasterGroupDepthBlock`) + Front-to-Back Scatter!
+            rdg.add_pass(
+                "ClusterOccP1ToDepthSortBarrier",
+                vec![],
+                RdgPassKind::BufferBarrier {
+                    barriers: vec![
+                        make_bar(
+                            c_args_handle,
+                            vk::PipelineStageFlags2::DRAW_INDIRECT
+                                | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::INDIRECT_COMMAND_READ
+                                | vk::AccessFlags2::SHADER_STORAGE_READ
+                                | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        ),
+                        make_bar(
+                            fb.brick_depth_buckets_buf.handle,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ
+                                | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        ),
+                        make_bar(
+                            fb.brick_vis_unsorted_buf.handle,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ,
+                        ),
+                        make_bar(
+                            fb.brick_soft_unsorted_buf.handle,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ,
+                        ),
+                    ],
+                },
+                true,
+            );
+            let pref_p1 = DepthPrefixPush {
+                depth_buckets_bda,
+                base_block: 0,
+                _pad0: 0,
+            };
+            rdg.add_pass(
+                "BrickDepthPrefixPass1",
+                vec![],
+                RdgPassKind::Compute {
+                    pipeline: env.gpu_scene.pipelines.brick_depth_prefix,
+                    push_constants: bytemuck::bytes_of(&pref_p1).to_vec(),
+                    groups: [2, 1, 1], // WG 0 = SW block 0, WG 1 = HW block 1
+                },
+                true,
+            );
+            rdg.add_pass(
+                "BrickDepthPrefixP1ToScatterBarrier",
+                vec![],
+                RdgPassKind::BufferBarrier {
+                    barriers: vec![make_bar(
+                        fb.brick_depth_buckets_buf.handle,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_STORAGE_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    )],
+                },
+                true,
+            );
+            let scat_sw_p1 = DepthScatterPush {
+                in_unsorted_bda: fb.brick_soft_unsorted_buf.device_address,
+                out_sorted_bda: fb.brick_soft_pass1_buf.device_address,
+                depth_buckets_bda,
+                cluster_args_bda: c_args_bda,
+                count_word_idx: 67,
+                bucket_block: 0,
+                max_items: GpuSceneCache::MAX_SOFT_BRICKS as u32,
+                _pad0: 0,
+            };
+            rdg.add_pass(
+                "BrickDepthScatterSW_Pass1",
+                vec![],
+                RdgPassKind::ComputeIndirect {
+                    pipeline: env.gpu_scene.pipelines.brick_depth_scatter,
+                    push_constants: bytemuck::bytes_of(&scat_sw_p1).to_vec(),
+                    args_buffer: c_args_handle,
+                    args_offset: 64 * 4, // args[64..67]
+                },
+                true,
+            );
+            let scat_hw_p1 = DepthScatterPush {
+                in_unsorted_bda: fb.brick_vis_unsorted_buf.device_address,
+                out_sorted_bda: fb.brick_vis_pass1_buf.device_address,
+                depth_buckets_bda,
+                cluster_args_bda: c_args_bda,
+                count_word_idx: 85,
+                bucket_block: 1,
+                max_items: GpuSceneCache::MAX_BRICK_JOBS as u32,
+                _pad0: 0,
+            };
+            rdg.add_pass(
+                "BrickDepthScatterHW_Pass1",
+                vec![],
+                RdgPassKind::ComputeIndirect {
+                    pipeline: env.gpu_scene.pipelines.brick_depth_scatter,
+                    push_constants: bytemuck::bytes_of(&scat_hw_p1).to_vec(),
+                    args_buffer: c_args_handle,
+                    args_offset: 82 * 4, // args[82..85]
                 },
                 true,
             );
@@ -1131,16 +1286,19 @@ impl RenderModule for VisibilityGeometryModule {
             }
 
             if dag_active {
+                let depth_buckets_bda = fb.brick_depth_buckets_buf.device_address;
                 let occ_p2 = ClusterOccPush {
                     camera_bda: cam_bda,
                     instances_bda: inst_bda,
+                    skin_mats_bda: skin_bda,
                     in_candidates_bda: fb.cluster_deferred_buf.device_address,
                     out_deferred_bda: fb.cluster_deferred_buf.device_address,
                     out_vis_tri_bda: fb.cluster_vis_pass2_buf.device_address,
-                    out_vis_brick_bda: fb.brick_vis_pass2_buf.device_address,
-                    out_soft_brick_bda: fb.brick_soft_pass2_buf.device_address,
+                    out_vis_brick_bda: fb.brick_vis_unsorted_buf.device_address,
+                    out_soft_brick_bda: fb.brick_soft_unsorted_buf.device_address,
                     hiz_bda,
                     cluster_args_bda: c_args_bda,
+                    depth_buckets_bda,
                     hiz_width: hiz_layout.mip0_width,
                     hiz_height: hiz_layout.mip0_height,
                     hiz_footer_offset: hiz_layout.footer_offset,
@@ -1160,6 +1318,109 @@ impl RenderModule for VisibilityGeometryModule {
                         push_constants: bytemuck::bytes_of(&occ_p2).to_vec(),
                         args_buffer: c_args_handle,
                         args_offset: 80,
+                    },
+                    true,
+                );
+                rdg.add_pass(
+                    "ClusterOccP2ToDepthSortBarrier",
+                    vec![],
+                    RdgPassKind::BufferBarrier {
+                        barriers: vec![
+                            make_bar(
+                                c_args_handle,
+                                vk::PipelineStageFlags2::DRAW_INDIRECT
+                                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::INDIRECT_COMMAND_READ
+                                    | vk::AccessFlags2::SHADER_STORAGE_READ
+                                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                            ),
+                            make_bar(
+                                fb.brick_depth_buckets_buf.handle,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_STORAGE_READ
+                                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                            ),
+                            make_bar(
+                                fb.brick_vis_unsorted_buf.handle,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_STORAGE_READ,
+                            ),
+                            make_bar(
+                                fb.brick_soft_unsorted_buf.handle,
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_STORAGE_READ,
+                            ),
+                        ],
+                    },
+                    true,
+                );
+                let pref_p2 = DepthPrefixPush {
+                    depth_buckets_bda,
+                    base_block: 2,
+                    _pad0: 0,
+                };
+                rdg.add_pass(
+                    "BrickDepthPrefixPass2",
+                    vec![],
+                    RdgPassKind::Compute {
+                        pipeline: env.gpu_scene.pipelines.brick_depth_prefix,
+                        push_constants: bytemuck::bytes_of(&pref_p2).to_vec(),
+                        groups: [2, 1, 1], // WG 0 = SW block 2, WG 1 = HW block 3
+                    },
+                    true,
+                );
+                rdg.add_pass(
+                    "BrickDepthPrefixP2ToScatterBarrier",
+                    vec![],
+                    RdgPassKind::BufferBarrier {
+                        barriers: vec![make_bar(
+                            fb.brick_depth_buckets_buf.handle,
+                            vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            vk::AccessFlags2::SHADER_STORAGE_READ
+                                | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        )],
+                    },
+                    true,
+                );
+                let scat_sw_p2 = DepthScatterPush {
+                    in_unsorted_bda: fb.brick_soft_unsorted_buf.device_address,
+                    out_sorted_bda: fb.brick_soft_pass2_buf.device_address,
+                    depth_buckets_bda,
+                    cluster_args_bda: c_args_bda,
+                    count_word_idx: 71,
+                    bucket_block: 2,
+                    max_items: GpuSceneCache::MAX_SOFT_BRICKS as u32,
+                    _pad0: 0,
+                };
+                rdg.add_pass(
+                    "BrickDepthScatterSW_Pass2",
+                    vec![],
+                    RdgPassKind::ComputeIndirect {
+                        pipeline: env.gpu_scene.pipelines.brick_depth_scatter,
+                        push_constants: bytemuck::bytes_of(&scat_sw_p2).to_vec(),
+                        args_buffer: c_args_handle,
+                        args_offset: 68 * 4, // args[68..71]
+                    },
+                    true,
+                );
+                let scat_hw_p2 = DepthScatterPush {
+                    in_unsorted_bda: fb.brick_vis_unsorted_buf.device_address,
+                    out_sorted_bda: fb.brick_vis_pass2_buf.device_address,
+                    depth_buckets_bda,
+                    cluster_args_bda: c_args_bda,
+                    count_word_idx: 89,
+                    bucket_block: 3,
+                    max_items: GpuSceneCache::MAX_BRICK_JOBS as u32,
+                    _pad0: 0,
+                };
+                rdg.add_pass(
+                    "BrickDepthScatterHW_Pass2",
+                    vec![],
+                    RdgPassKind::ComputeIndirect {
+                        pipeline: env.gpu_scene.pipelines.brick_depth_scatter,
+                        push_constants: bytemuck::bytes_of(&scat_hw_p2).to_vec(),
+                        args_buffer: c_args_handle,
+                        args_offset: 86 * 4, // args[86..89]
                     },
                     true,
                 );

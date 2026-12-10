@@ -1,7 +1,7 @@
 use crate::render_thread::{RenderThread, RenderThreadMetrics};
 use crate::telemetry::{EngineBridgeEnd, TelemetrySnapshot, UiCommand};
 use anyhow::Result;
-use engine_assets::{AssetRegistry, SkeletonAsset, evaluate_foliage_wind_palettes};
+use engine_assets::{AssetRegistry, SkeletonAsset, evaluate_foliage_wind_palettes_dual};
 use engine_core::{AssetHandle, EntityId, EntityTags};
 use engine_jobs::WorkerPool;
 use engine_mover::{MoverComponent, MoverInputCmd, TrajectoryPrediction};
@@ -107,6 +107,8 @@ pub struct EngineRuntime {
     prev_camera_world_pos: DVec3,
     npc_sim_active: HashMap<EntityId, bool>,
     npc_cached_skins: HashMap<EntityId, Vec<Mat4>>,
+    npc_prev_skins: HashMap<EntityId, Vec<Mat4>>,
+    prev_elapsed_s: f32,
     pub registered_virtual_units: Vec<u32>,
     pub selected_entity: Option<EntityId>,
     pub day_cycle_enabled: bool,
@@ -199,6 +201,8 @@ impl EngineRuntime {
             prev_camera_world_pos: DVec3::ZERO,
             npc_sim_active: HashMap::new(),
             npc_cached_skins: HashMap::new(),
+            npc_prev_skins: HashMap::new(),
+            prev_elapsed_s: 0.0,
             registered_virtual_units: Vec::new(),
             selected_entity: None,
             day_cycle_enabled: true,
@@ -659,6 +663,14 @@ impl EngineRuntime {
             warp_lists.push(npc.warp_targets.clone());
         }
 
+        // Snapshot previous frame NPC poses in-place (zero heap allocs!) BEFORE overwriting `npc_cached_skins`
+        // so every character receives exact dual-frame skeletal velocity (`prev_skin_offset`)!
+        for (&eid, pose) in &self.npc_cached_skins {
+            let dst = self.npc_prev_skins.entry(eid).or_default();
+            dst.clear();
+            dst.extend_from_slice(pose);
+        }
+
         // Parallel UAF pose & GPU skin matrix evaluation on WorkerPool for all active-range NPCs!
         let active_npc_count = active_npc_indices.len() as u32;
         let (mut skin_matrices, mut entity_skin_slices) = if let (Some(bank), Some(skel_h)) =
@@ -731,6 +743,21 @@ impl EngineRuntime {
             entity_skin_slices.insert(child, slice);
         }
 
+        // Append previous-frame NPC bone palettes so `material_resolve` computes exact skeletal motion vectors!
+        let mut entity_prev_skin_slices: HashMap<EntityId, (u32, u32)> =
+            HashMap::with_capacity(entity_skin_slices.len());
+        for npc in &self.npcs {
+            if let Some(prev_pose) = self.npc_prev_skins.get(&npc.entity) {
+                let off = skin_matrices.len() as u32;
+                let cnt = prev_pose.len() as u32;
+                skin_matrices.extend_from_slice(prev_pose);
+                entity_prev_skin_slices.insert(npc.entity, (off, cnt));
+                for child in self.world.scene_graph.children(npc.entity) {
+                    entity_prev_skin_slices.insert(child, (off, cnt));
+                }
+            }
+        }
+
         // 5. Cross-Chunk Entity Migration Sync Point (zero-fragmentation 64 KiB SoA relocation)
         let mig_reqs = self.world.collect_migrations();
         if !mig_reqs.is_empty() {
@@ -750,11 +777,18 @@ impl EngineRuntime {
             let cam_delta = (camera.world_pos - self.prev_camera_world_pos).as_vec3();
             self.prev_view_proj * Mat4::from_translation(cam_delta)
         };
-        // Append 32 hierarchical 4-bone Skeletal Foliage wind palettes (128 Mat4s = 8 KiB)
-        // so all wind-animated trees & voxel canopies deform via GPU bones instead of vertex WPO!
+        // Append Dual Current + Previous 32 × 12-Bone Hierarchical Nanite Foliage Wind Palettes
+        // (384 curr + 384 prev Mat4s = 48 KiB total -> fits in L2 cache, ZERO WPO, exact skeletal TAA velocity!)
         let foliage_skin_base = Some(skin_matrices.len() as u32);
-        let foliage_mats = evaluate_foliage_wind_palettes(self.elapsed_s, camera.wind_strength, 9.0);
-        skin_matrices.extend(foliage_mats);
+        let (curr_foliage_mats, prev_foliage_mats) = evaluate_foliage_wind_palettes_dual(
+            self.elapsed_s,
+            self.prev_elapsed_s,
+            camera.wind_strength,
+            9.0,
+        );
+        skin_matrices.extend(curr_foliage_mats);
+        let prev_foliage_skin_base = Some(skin_matrices.len() as u32);
+        skin_matrices.extend(prev_foliage_mats);
 
         let snapshot = extract_snapshot(
             self.frame_index,
@@ -764,12 +798,15 @@ impl EngineRuntime {
             prev_vp,
             &mut self.prev_world_models,
             &entity_skin_slices,
+            &entity_prev_skin_slices,
             foliage_skin_base,
+            prev_foliage_skin_base,
             skin_matrices,
             self.selected_entity,
         );
         self.prev_view_proj = cur_vp_unjittered;
         self.prev_camera_world_pos = camera.world_pos;
+        self.prev_elapsed_s = self.elapsed_s;
         let active_lights = snapshot.lights.len() as u32;
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;
 

@@ -1,17 +1,15 @@
-// Stage 4B (UE 5.7 VSM Nanite Voxels): Far-Cascade `4×4×4` Sparse Voxel Brick Shadow Mesh Shader!
-// (`brick_shadow_mesh.slang`)
-// Projects skeletal-bone-bound coarse `4×4×4` foliage voxel bricks into orthographic `ShadowMap_Far_2048`
-// and computes exact orthographic DDA ray basis `(orig_00, orig_x, orig_y, ray_dir)` for `brick_shadow_frag.slang`!
+// Stage 4B (UE 5.7+ VSM Nanite Voxels): Far-Cascade `4×4×4` Sparse Voxel Brick Shadow Mesh Shader!
+// (`brick_shadow_mesh.slang`) — Upgraded to `ReverseBrickBits` + 12-bone Foliage Skinning!
 import common;
 
 struct BrickShadowPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
-    uint64_t shadow_bricks_bda; // uint4[]: (inst_idx, meshlet_idx, brick_base, 0)
-    uint64_t cluster_args_bda;  // uint[96]
-    uint count_word_idx;        // 75 = far shadow bricks
-    uint shadow_res;            // 2048
+    uint64_t shadow_bricks_bda;
+    uint64_t cluster_args_bda;
+    uint count_word_idx;
+    uint shadow_res;
 };
 
 [[vk::push_constant]] ConstantBuffer<BrickShadowPush> pc;
@@ -25,22 +23,10 @@ struct BrickShadowPrim {
     [[vk::location(1)]] nointerpolation float3 orig_x : LOC1;
     [[vk::location(2)]] nointerpolation float3 orig_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_dir : LOC3;
-    [[vk::location(4)]] nointerpolation uint4 occ_bounds : LOC4; // x: occ_lo, y: occ_hi, z: bounds_packed, w: 0
+    [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds : LOC4; // x: rev_occ_lo, y: rev_occ_hi, z: bounds
     [[vk::location(5)]] nointerpolation float4 depth_row : LOC5;
     bool cull : SV_CullPrimitive;
 };
-
-float3x3 invert3x3(float3x3 m) {
-    float3 c0 = float3(m[0][0], m[1][0], m[2][0]);
-    float3 c1 = float3(m[0][1], m[1][1], m[2][1]);
-    float3 c2 = float3(m[0][2], m[1][2], m[2][2]);
-    float3 r0 = cross(c1, c2);
-    float3 r1 = cross(c2, c0);
-    float3 r2 = cross(c0, c1);
-    float det = dot(c0, r0);
-    float inv_det = (abs(det) > 1e-12) ? (1.0 / det) : 0.0;
-    return float3x3(r0 * inv_det, r1 * inv_det, r2 * inv_det);
-}
 
 [shader("mesh")]
 [outputtopology("triangle")]
@@ -141,7 +127,6 @@ void ms_main(
             return;
         }
 
-        // Exact affine inverse of orthographic `clip = [A | t; 0 | 1]`!
         float3x3 A = float3x3(
             clip[0][0], clip[0][1], clip[0][2],
             clip[1][0], clip[1][1], clip[1][2],
@@ -156,7 +141,7 @@ void ms_main(
         po.orig_x  = mul(A_inv, float3(step_n, 0.0, 0.0));
         po.orig_y  = mul(A_inv, float3(0.0, step_n, 0.0));
         po.ray_dir = normalize(mul(A_inv, float3(0.0, 0.0, -1.0)));
-        po.occ_bounds = uint4(br.occ_lo, br.occ_hi, br.bounds_packed, 0u);
+        po.rev_occ_bounds = uint4(br.rev_occ_lo, br.rev_occ_hi, br.bounds_packed, 0u);
         po.depth_row = clip[2];
         po.cull = false;
         prims[t_idx] = po;

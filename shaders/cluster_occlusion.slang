@@ -1,31 +1,30 @@
-// Stage 2: Per-Cluster Two-Pass Hi-Z Occlusion Culling + UE 5.7 Hybrid HW/SW Brick Routing!
-// (`cluster_occlusion.slang`)
-// Routes visible clusters into 3 specialized VisBuffer64 rasterizers:
-// 1. Triangle Meshlet -> `cluster_mesh.slang` (HW `VK_EXT_mesh_shader`)
-// 2. Large `4×4×4` Voxel Bricks (`brick_px > 5.5`) -> `brick_mesh.slang` (HW `VK_EXT_mesh_shader`)
-// 3. Small/Distant `4×4×4` Voxel Bricks (`brick_px <= 5.5`) -> `brick_soft_rast.slang` (Compute SW Rasterizer!)
+// Stage 2: Per-Cluster Two-Pass Hi-Z Occlusion Culling + Official UE `SkinClusterBounds`
+// + Logarithmic Depth-Bucket Histogram Counting for Front-to-Back Voxel Rasterization!
+// (`cluster_occlusion.slang`, ported from UE `NaniteClusterCulling.usf` & `NaniteRasterBinning.usf`)
 import common;
 
 struct ClusterOccPush {
-    uint64_t camera_bda;
-    uint64_t instances_bda;
-    uint64_t in_candidates_bda;
-    uint64_t out_deferred_bda;
-    uint64_t out_vis_tri_bda;
-    uint64_t out_vis_brick_bda;     // HW brick_mesh jobs (`uint4[]: inst, meshlet, brick_base, fade`)
-    uint64_t out_soft_brick_bda;    // Compute SW brick_soft_rast items (`uint4[]: inst, meshlet, brick_local, fade`)
-    uint64_t hiz_bda;
-    uint64_t cluster_args_bda;      // uint[96]
-    uint hiz_width;
-    uint hiz_height;
-    uint hiz_footer_offset;
-    uint max_vis_tri;
-    uint max_vis_brick;
-    uint max_soft_brick;
-    uint max_deferred;
-    uint pass_mode;                 // 0 = Pass 1 (Prev Hi-Z), 1 = Pass 2 (Cur Hi-Z Recover)
-    uint _pad0;
-    uint _pad1;
+    uint64_t camera_bda;            // 0
+    uint64_t instances_bda;         // 8
+    uint64_t skin_mats_bda;         // 16
+    uint64_t in_candidates_bda;     // 24
+    uint64_t out_deferred_bda;      // 32
+    uint64_t out_vis_tri_bda;       // 40
+    uint64_t out_vis_brick_bda;     // 48 (unsorted HW brick jobs, tagged with depth_bucket << 24)
+    uint64_t out_soft_brick_bda;    // 56 (unsorted SW brick jobs, tagged with depth_bucket << 24)
+    uint64_t hiz_bda;               // 64
+    uint64_t cluster_args_bda;      // 72 (uint[128])
+    uint64_t depth_buckets_bda;     // 80 (uint[256]: 4 blocks × 64 buckets!)
+    uint hiz_width;                 // 88
+    uint hiz_height;                // 92
+    uint hiz_footer_offset;         // 96
+    uint max_vis_tri;               // 100
+    uint max_vis_brick;             // 104
+    uint max_soft_brick;            // 108
+    uint max_deferred;              // 112
+    uint pass_mode;                 // 116 (0 = Pass 1, 1 = Pass 2)
+    uint _pad0;                     // 120
+    uint _pad1;                     // 124 -> total 128B!
 };
 
 [[vk::push_constant]] ConstantBuffer<ClusterOccPush> pc;
@@ -119,9 +118,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuMeshlet m = ((GpuMeshlet*)asset.meshlets_bda)[meshlet_idx];
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
 
+    // Official UE `SkinClusterBounds` (conservative union for tris, weighted blend for voxels!)
+    float3 world_c;
+    float world_r;
+    skinClusterBounds(pc.skin_mats_bda, inst, asset, m, world_c, world_r);
     float sc = modelMaxScale(inst.model);
-    float3 world_c = mul(inst.model, float4(m.bounds_sphere.xyz, 1.0)).xyz;
-    float world_r = m.bounds_sphere.w * sc + 0.25;
 
     bool frustum_ok = sphereVisibleFrustum(cam, world_c, world_r);
     bool occluded = frustum_ok && clusterOccludedByHiZ(cam, world_c, world_r, pc.pass_mode == 0u);
@@ -185,52 +186,78 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // 3B. UE 5.7 Hybrid Hardware vs Compute Software Routing for `4×4×4` Sparse Voxel Bricks!
+    // 3B. Unified DAG Voxel Brick Clusters -> Logarithmic Depth-Bucketed Front-to-Back Rasterization!
+    // Exact UE `NaniteClusterCulling.usf:773`: `DepthToBucket(dot(ViewForward, world_c))`!
+    uint vc_cnt = WaveActiveCountBits(is_brick);
+    if (WaveIsFirstLane() && vc_cnt > 0u) {
+        uint dummy;
+        InterlockedAdd(args[63], vc_cnt, dummy); // voxel_clusters_visible
+    }
+
     if (is_brick) {
         uint brick_count = m.vertex_count;
         GpuVoxelBrick sample_br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset];
         float brick_world_extent = sample_br.origin_size.w * 4.0 * sc;
+        // View-space forward depth (`-view_z` in right-handed Vulkan view matrix!)
+        float view_z = max(-mul(cam.view, float4(world_c, 1.0)).z, 0.5);
+        uint depth_bucket = depthToBucket(view_z);
+
         float dist = max(length(world_c) - world_r, 1.0);
         float focal_px = 0.5 * float(cam.screen_and_counts.y) * abs(cam.proj[1][1]);
         float brick_px = (brick_world_extent * focal_px) / dist;
 
-        if (brick_px <= 5.5 && pc.out_soft_brick_bda != 0) {
-            // Small/distant bricks (<= 5.5 px): route to Compute Software Brick Rasterizer (`brick_soft_rast.slang`)!
+        uint* depth_buckets = (uint*)pc.depth_buckets_bda;
+        uint sw_block = (pc.pass_mode == 0u) ? 0u : (2u * DEPTH_BUCKET_COUNT);
+        uint hw_block = (pc.pass_mode == 0u) ? DEPTH_BUCKET_COUNT : (3u * DEPTH_BUCKET_COUNT);
+
+        if (brick_px <= 6.5 && pc.out_soft_brick_bda != 0) {
+            // Small/distant bricks (<= 6.5 px): Depth-Bucketed Compute SW Rasterizer (`brick_soft_rast`)!
             uint sw_args_base = (pc.pass_mode == 0u) ? 64u : 68u;
             uint sbase = 0u;
             InterlockedAdd(args[sw_args_base + 3u], brick_count, sbase);
             uint4* sw_out = (uint4*)pc.out_soft_brick_bda;
+            uint emitted = 0u;
             for (uint bi = 0u; bi < brick_count; ++bi) {
                 uint s = sbase + bi;
                 if (s < pc.max_soft_brick) {
-                    sw_out[s] = uint4(inst_idx, meshlet_idx, bi, packed_fade);
+                    // Tag high 8 bits of `job.z` with logarithmic `depth_bucket` (0..63) for Front-to-Back scatter!
+                    sw_out[s] = uint4(inst_idx, meshlet_idx, bi | (depth_bucket << 24u), packed_fade);
+                    emitted += 1u;
                 }
             }
-            if (sbase < pc.max_soft_brick && brick_count > 0u) {
-                uint last_s = min(sbase + brick_count - 1u, pc.max_soft_brick - 1u);
+            if (emitted > 0u) {
+                uint last_s = min(sbase + emitted - 1u, pc.max_soft_brick - 1u);
                 publishComputeIndirect(args + sw_args_base, last_s, 64u);
+                uint dummy;
+                InterlockedAdd(depth_buckets[sw_block + depth_bucket], emitted, dummy);
+                InterlockedAdd(args[58], emitted, dummy); // sw_voxel_bricks_rendered
             }
-            uint dummy;
-            InterlockedAdd(args[58], brick_count, dummy); // sw_voxel_bricks_rendered
         } else {
-            // Larger mid-distance bricks (> 5.5 px): route to HW `brick_mesh.slang` (`8` bricks/WG)!
+            // Larger mid-distance bricks (> 6.5 px): Depth-Bucketed HW `brick_mesh.slang` (`8` bricks/WG)!
             uint wg_count = (brick_count + 7u) / 8u;
             uint brick_args_base = (pc.pass_mode == 0u) ? 32u : 36u;
+            uint hw_scat_args = (pc.pass_mode == 0u) ? 82u : 86u;
             uint bslot = 0u;
             InterlockedAdd(args[brick_args_base + 3u], wg_count, bslot);
             uint4* brick_out = (uint4*)pc.out_vis_brick_bda;
+            uint emitted_wg = 0u;
             for (uint g = 0u; g < wg_count; ++g) {
                 uint s = bslot + g;
                 if (s < pc.max_vis_brick) {
-                    brick_out[s] = uint4(inst_idx, meshlet_idx, g * 8u, packed_fade);
+                    brick_out[s] = uint4(inst_idx, meshlet_idx, (g * 8u) | (depth_bucket << 24u), packed_fade);
+                    emitted_wg += 1u;
                 }
             }
-            if (bslot < pc.max_vis_brick && wg_count > 0u) {
-                uint last_b = min(bslot + wg_count - 1u, pc.max_vis_brick - 1u);
+            if (emitted_wg > 0u) {
+                uint last_b = min(bslot + emitted_wg - 1u, pc.max_vis_brick - 1u);
                 publishMeshIndirect(args + brick_args_base, last_b);
+                // Also publish compute indirect args for `brick_depth_scatter` on HW brick WGs!
+                uint dummy;
+                InterlockedAdd(args[hw_scat_args + 3u], emitted_wg, dummy);
+                publishComputeIndirect(args + hw_scat_args, last_b, 64u);
+                InterlockedAdd(depth_buckets[hw_block + depth_bucket], emitted_wg, dummy);
+                InterlockedAdd(args[53], brick_count, dummy); // hw_voxel_bricks_rendered
             }
-            uint dummy;
-            InterlockedAdd(args[53], brick_count, dummy); // hw_voxel_bricks_rendered
         }
     }
 }

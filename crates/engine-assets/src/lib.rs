@@ -10,24 +10,27 @@ pub mod gltf_loader;
 pub mod io_service;
 pub mod primitives;
 pub mod registry;
+pub mod sggx;
 pub mod types;
 
 pub use assembly::{AssemblyPartPlacement, NaniteAssemblyAsset, NaniteAssemblyPart};
 pub use clod::{ClodArchive, ClodPagingMeta, ClodPlantBone, ClodPlantData, ClodStreams, load_clod_v2};
 pub use dag_bvh::{
     BakedClusterDag, GROUP_FLAG_RESIDENT, GROUP_FLAG_VOXEL_REPLACEMENT, GpuBvhNode,
-    GpuClusterAsset, GpuClusterGroup, GpuMeshlet, GpuVoxelBrick, GpuVoxelCell, MAX_BVH_FANOUT,
-    MAX_MESHLET_TRIS, MAX_MESHLET_VERTS, MESHLET_FLAG_ROOT_FALLBACK, MESHLET_FLAG_SKINNED,
-    MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh,
+    GpuClusterAsset, GpuClusterGroup, GpuMeshlet, GpuVoxelBrick, GpuVoxelCell,
+    MAX_BRICKS_PER_VOXEL_CLUSTER, MAX_BVH_FANOUT, MAX_CLUSTER_BONE_INFLUENCES, MAX_MESHLET_TRIS,
+    MAX_MESHLET_VERTS, MESHLET_FLAG_ROOT_FALLBACK, MESHLET_FLAG_SKINNED, MESHLET_FLAG_VOXEL_BRICKS,
+    bake_mesh_dag_bvh,
 };
 pub use foliage::{
     FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, build_voxel_foliage_from_meshes,
-    create_foliage_skeleton, evaluate_foliage_wind_palettes, skin_foliage_mesh,
-    skin_foliage_mesh_in_bounds,
+    create_foliage_skeleton, evaluate_foliage_wind_palettes, evaluate_foliage_wind_palettes_dual,
+    skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};
 pub use io_service::{DiskIoService, PageReadCompleted, PageReadRequest, PageTarget, PAGE_BYTES, crc32};
 pub use registry::{Asset, AssetRegistry, AssetState};
+pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{
     ColliderShape, IesProfileAsset, MaterialAsset, MeshAsset, OutlineMode, PhysicsProxyAsset,
     ShadingModel, SkeletonAsset, TextureAsset,
