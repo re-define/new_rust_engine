@@ -10,6 +10,7 @@ pub struct RenderImageResource {
     pub format: ash::vk::Format,
     pub aspect: ash::vk::ImageAspectFlags,
     pub extent: ash::vk::Extent3D,
+    pub mip_levels: u32,
     pub sampled_slot: u32,
     pub storage_slot: u32,
 }
@@ -43,8 +44,11 @@ pub struct RenderBlackboard {
     pub vol_fog_raw: Option<RdgImageId>,
     pub vol_fog_integrated: Option<RdgImageId>,
     pub hdr_color: Option<RdgImageId>,
-    /// 6-Level Dual-Kawase HDR Bloom Pyramid
-    pub bloom_mips: [Option<RdgImageId>; 6],
+    /// Single 6-Mip Dual-Kawase HDR Bloom Pyramid tracked per-mip by RDG Subresource Tracker!
+    pub bloom_pyramid: Option<RdgImageId>,
+    pub bloom_mip_count: u32,
+    pub bloom_mip_slots_s: [u32; 6],
+    pub bloom_mip_slots_u: [u32; 6],
     pub taa_history_prev: Option<RdgImageId>,
     pub taa_history_next: Option<RdgImageId>,
     pub ldr_output: Option<RdgImageId>,

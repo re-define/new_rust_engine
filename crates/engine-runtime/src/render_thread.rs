@@ -5,8 +5,9 @@ use engine_assets::AssetRegistry;
 use engine_jobs::WorkerPool;
 use engine_render_core::{
     FrameRenderTargets, GpuSceneCache, GpuStreamStats, GpuVirtualPageStreamer,
-    ModularRenderPipeline, RdgBuilder, RdgCompileReport, RdgPassKind, RdgUsage, RenderBlackboard,
-    RenderConfig, RenderSnapshot, VirtualStreamBudget, modules::ModuleBuildEnv,
+    ModularRenderPipeline, RdgBufferUsage, RdgBuilder, RdgCompileReport, RdgImageAccess,
+    RdgPassKind, RdgQueue, RdgUsage, RenderBlackboard, RenderConfig, RenderSnapshot,
+    VirtualStreamBudget, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, RhiStats, RhiThread, VulkanDevice,
@@ -432,17 +433,22 @@ fn execute_render_frame(
     // 3. Reset per-worker Vulkan CommandPools for this frame slot (lock-free)
     cmd_pools.reset_frame_slot(frame_slot)?;
 
-    // 4. Register all RenderTargets onto RDG & RenderBlackboard
+    // 4. Register all RenderTargets onto UE 5.7-Grade RDG & RenderBlackboard
     let mut rdg = RdgBuilder::new();
+    rdg.set_async_compute_enabled(gpu_scene.device.queues.has_dedicated_compute);
+    rdg.set_transient_saved_bytes(gpu_scene.targets.transient_vram_saved_bytes);
     let mut bb = RenderBlackboard::default();
     let t = &gpu_scene.targets;
     let s = &t.slots;
+    let ar = &t.alias_regions;
     let ping = (snapshot.frame_index as usize) % 2;
     let pong = 1 - ping;
 
-    bb.gbuf_albedo = Some(rdg.register_image(
+    // Transient-Aliased Heap A (`gbuf_albedo | hdr_color | ldr_output`)
+    bb.gbuf_albedo = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.gbuf_albedo, s.gbuf_albedo_s, s.gbuf_albedo_u),
         vk::ImageLayout::UNDEFINED,
+        ar.gbuf_albedo,
     ));
     bb.gbuf_normal = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.gbuf_normal, s.gbuf_normal_s, s.gbuf_normal_u),
@@ -468,9 +474,11 @@ fn execute_render_frame(
         FrameRenderTargets::as_rdg_resource(&t.vsm_pool, s.vsm_pool_s, s.vsm_pool_u),
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     ));
-    bb.shadow_mask = Some(rdg.register_image(
+    // Transient-Aliased Heap C (`[shadow_mask, gtao_raw, gtao_filtered] | resolved_lighting`)
+    bb.shadow_mask = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.shadow_mask, s.shadow_mask_s, s.shadow_mask_u),
         vk::ImageLayout::UNDEFINED,
+        ar.shadow_mask,
     ));
     bb.sky_transmittance = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(
@@ -500,52 +508,61 @@ fn execute_render_frame(
         FrameRenderTargets::as_rdg_resource(&t.sky_prefilter, s.sky_prefilter_s, s.sky_prefilter_u),
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     ));
-    bb.gtao_raw = Some(rdg.register_image(
+    bb.gtao_raw = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.gtao_raw, s.gtao_raw_s, s.gtao_raw_u),
         vk::ImageLayout::UNDEFINED,
+        ar.gtao_raw,
     ));
-    bb.gtao_filtered = Some(rdg.register_image(
+    bb.gtao_filtered = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.gtao_filtered, s.gtao_filtered_s, s.gtao_filtered_u),
         vk::ImageLayout::UNDEFINED,
+        ar.gtao_filtered,
     ));
-    bb.raw_direct = Some(rdg.register_image(
+    // Transient-Aliased Heap B (`raw_direct | vol_fog_raw | bloom_pyramid`)
+    bb.raw_direct = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.raw_direct, s.raw_direct_s, s.raw_direct_u),
         vk::ImageLayout::UNDEFINED,
+        ar.raw_direct,
     ));
-    bb.raw_indirect = Some(rdg.register_image(
+    // Transient-Aliased Heap D (`raw_indirect | vol_fog_integrated`)
+    bb.raw_indirect = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.raw_indirect, s.raw_indirect_s, s.raw_indirect_u),
         vk::ImageLayout::UNDEFINED,
+        ar.raw_indirect,
     ));
-    bb.resolved_lighting = Some(rdg.register_image(
+    bb.resolved_lighting = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.resolved_lighting, s.resolved_s, s.resolved_u),
         vk::ImageLayout::UNDEFINED,
+        ar.resolved_lighting,
     ));
-    bb.vol_fog_raw = Some(rdg.register_image(
+    bb.vol_fog_raw = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.vol_fog_raw, s.vol_fog_raw_s, s.vol_fog_raw_u),
         vk::ImageLayout::UNDEFINED,
+        ar.vol_fog_raw,
     ));
-    bb.vol_fog_integrated = Some(rdg.register_image(
+    bb.vol_fog_integrated = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(
             &t.vol_fog_integrated,
             s.vol_fog_integrated_s,
             s.vol_fog_integrated_u,
         ),
         vk::ImageLayout::UNDEFINED,
+        ar.vol_fog_integrated,
     ));
-    bb.hdr_color = Some(rdg.register_image(
+    bb.hdr_color = Some(rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.hdr_color, s.hdr_s, s.hdr_u),
         vk::ImageLayout::UNDEFINED,
+        ar.hdr_color,
     ));
-    for lvl in 0..6usize {
-        bb.bloom_mips[lvl] = Some(rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(
-                &t.bloom_mips[lvl],
-                s.bloom_s[lvl],
-                s.bloom_u[lvl],
-            ),
-            vk::ImageLayout::UNDEFINED,
-        ));
-    }
+    // Single 6-Mip Bloom Pyramid tracked per-mip by RDG & aliased on Heap B!
+    bb.bloom_pyramid = Some(rdg.register_aliased_image(
+        FrameRenderTargets::as_rdg_resource(&t.bloom_pyramid, s.bloom_s[0], s.bloom_u[0]),
+        vk::ImageLayout::UNDEFINED,
+        ar.bloom_pyramid,
+    ));
+    bb.bloom_mip_count = t.bloom_mip_count;
+    bb.bloom_mip_slots_s = s.bloom_s;
+    bb.bloom_mip_slots_u = s.bloom_u;
     bb.taa_history_prev = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.taa_history[ping], s.taa_s[ping], s.taa_u[ping]),
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -554,9 +571,10 @@ fn execute_render_frame(
         FrameRenderTargets::as_rdg_resource(&t.taa_history[pong], s.taa_s[pong], s.taa_u[pong]),
         vk::ImageLayout::UNDEFINED,
     ));
-    let ldr_id = rdg.register_image(
+    let ldr_id = rdg.register_aliased_image(
         FrameRenderTargets::as_rdg_resource(&t.ldr_output, s.ldr_s, s.ldr_u),
         vk::ImageLayout::UNDEFINED,
+        ar.ldr_output,
     );
     bb.ldr_output = Some(ldr_id);
 
@@ -571,118 +589,94 @@ fn execute_render_frame(
     };
     pipeline.build_frame_graph(&env, &mut rdg, &mut bb)?;
 
-    // Ensure TAA next history transitions cleanly to SHADER_READ_ONLY_OPTIMAL for next frame
+    // Native RDG External Final Usage: transition TAA next history to SHADER_READ_ONLY_OPTIMAL
+    // for next frame (replaces dummy 0-group compute pass!)
     if let Some(hist_next) = bb.taa_history_next {
-        rdg.add_pass(
-            "TransitionTaaHistoryForNextFrame",
-            vec![(hist_next, RdgUsage::ShaderSampledRead)],
-            RdgPassKind::Compute {
-                pipeline: vk::Pipeline::null(),
-                push_constants: vec![],
-                groups: [0, 0, 0],
-            },
-            false,
-        );
+        rdg.mark_external_output_with_usage(hist_next, RdgUsage::ShaderSampledRead);
     }
 
-    // Copy `GpuOnly` VRAM feedback + Cluster DAG counters (128B + 256B) to host-visible readback
-    // mirrors ONCE per frame (zero PCIe atomic stalls during rendering, zero-stall `N - 2` readback!)
+    // Copy `GpuOnly` VRAM feedback + Cluster DAG counters (128B + 576B + 1028B) to host-visible
+    // readback mirrors ONCE per frame via first-class RDG buffer tracking (zero manual barrier!)
     {
         let fb = &gpu_scene.frame_bufs[frame_slot];
-        rdg.add_pass(
-            "TelemetryCopyBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![
-                    engine_rhi_vulkan::BufferBarrierDesc {
-                        buffer: fb.feedback_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER
-                            | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COPY,
-                        dst_access: vk::AccessFlags2::TRANSFER_READ,
-                    },
-                    engine_rhi_vulkan::BufferBarrierDesc {
-                        buffer: fb.cluster_args_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COPY,
-                        dst_access: vk::AccessFlags2::TRANSFER_READ,
-                    },
-                    engine_rhi_vulkan::BufferBarrierDesc {
-                        buffer: fb.svt_feedback_compact_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COPY,
-                        dst_access: vk::AccessFlags2::TRANSFER_READ,
-                    },
-                ],
-            },
-            true,
-        );
-        rdg.add_pass(
+        let fb_buf = rdg.track_buffer(fb.feedback_buf.handle);
+        let fb_rb_buf = rdg.track_buffer(fb.feedback_readback_buf.handle);
+        let ca_buf = rdg.track_buffer(fb.cluster_args_buf.handle);
+        let ca_rb_buf = rdg.track_buffer(fb.cluster_args_readback_buf.handle);
+        let svt_buf = rdg.track_buffer(fb.svt_feedback_compact_buf.handle);
+        let svt_rb_buf = rdg.track_buffer(fb.svt_feedback_compact_readback_buf.handle);
+
+        rdg.add_pass_full(
             "CopyGpuFeedbackToHost",
+            RdgQueue::Graphics,
             vec![],
+            vec![
+                (fb_buf, RdgBufferUsage::TransferSrc),
+                (fb_rb_buf, RdgBufferUsage::TransferDst),
+            ],
             RdgPassKind::CopyBuffer {
                 src: fb.feedback_buf.handle,
                 dst: fb.feedback_readback_buf.handle,
                 size: 128,
             },
-            true,
+            false,
         );
-        rdg.add_pass(
+        rdg.add_pass_full(
             "CopyClusterArgsToHost",
+            RdgQueue::Graphics,
             vec![],
+            vec![
+                (ca_buf, RdgBufferUsage::TransferSrc),
+                (ca_rb_buf, RdgBufferUsage::TransferDst),
+            ],
             RdgPassKind::CopyBuffer {
                 src: fb.cluster_args_buf.handle,
                 dst: fb.cluster_args_readback_buf.handle,
                 size: 576,
             },
-            true,
+            false,
         );
-        rdg.add_pass(
+        rdg.add_pass_full(
             "CopySvtFeedbackCompactToHost",
+            RdgQueue::Graphics,
             vec![],
+            vec![
+                (svt_buf, RdgBufferUsage::TransferSrc),
+                (svt_rb_buf, RdgBufferUsage::TransferDst),
+            ],
             RdgPassKind::CopyBuffer {
                 src: fb.svt_feedback_compact_buf.handle,
                 dst: fb.svt_feedback_compact_readback_buf.handle,
                 size: 257 * 4,
             },
-            true,
+            false,
         );
+        rdg.mark_external_buffer_output(fb_rb_buf);
+        rdg.mark_external_buffer_output(ca_rb_buf);
+        rdg.mark_external_buffer_output(svt_rb_buf);
     }
 
     rdg.mark_external_output(ldr_id);
     if readback_rgba {
-        rdg.add_pass(
+        let ldr_rb_buf = rdg.track_buffer(t.readback_rgba8.handle);
+        rdg.add_pass_full(
             "ReadbackLdrToHost",
-            vec![(ldr_id, RdgUsage::TransferSrc)],
+            RdgQueue::Graphics,
+            vec![RdgImageAccess::all(ldr_id, RdgUsage::TransferSrc)],
+            vec![(ldr_rb_buf, RdgBufferUsage::TransferDst)],
             RdgPassKind::CopyImageToBuffer {
                 src_image: ldr_id,
                 dst_buffer: t.readback_rgba8.handle,
             },
-            true,
+            false,
         );
+        rdg.mark_external_buffer_output(ldr_rb_buf);
     } else if has_swapchain {
-        rdg.add_pass(
-            "PreparePresentBlit",
-            vec![(ldr_id, RdgUsage::TransferSrc)],
-            RdgPassKind::Compute {
-                pipeline: vk::Pipeline::null(),
-                push_constants: vec![],
-                groups: [0, 0, 0],
-            },
-            true,
-        );
+        rdg.mark_external_output_with_usage(ldr_id, RdgUsage::TransferSrc);
     }
 
-    // 6. Compile RDG (Dead-Pass Culling + Synchronization2 Barrier synthesis)
+    // 6. Compile RDG (Dual Image+Buffer Dead-Pass Culling + AsyncCompute Fork/Join + Transient Aliasing
+    //    + Per-Mip Synchronization2 + GPU Split Events + Automatic RenderPass Merging!)
     let (mut packet, rdg_report) = rdg.compile(snapshot.frame_index, transfer_copies, None);
     packet.image_copies = image_copies;
     if has_swapchain {
@@ -693,22 +687,6 @@ fn execute_render_frame(
                 height: t.height,
             },
         ));
-    }
-    // Replace the dummy 0-group transition compute pass with BarrierOnly
-    for p in &mut packet.passes {
-        if let engine_rhi_vulkan::CompiledPassSubmit::ComputeDispatch {
-            name,
-            barriers,
-            groups,
-            ..
-        } = p
-            && *groups == [0, 0, 0]
-        {
-            *p = engine_rhi_vulkan::CompiledPassSubmit::BarrierOnly {
-                name,
-                barriers: std::mem::take(barriers),
-            };
-        }
     }
 
     let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;

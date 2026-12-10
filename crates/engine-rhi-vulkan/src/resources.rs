@@ -29,17 +29,31 @@ impl GpuBuffer {
     ) -> Result<Self> {
         let size = size.max(16);
         let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-        let qfams = [device.queues.graphics, device.queues.transfer];
-        let use_concurrent = device.queues.transfer != device.queues.graphics
+        // Include dedicated Async Compute & Transfer queue families in CONCURRENT sharing so RDG can
+        // schedule buffers seamlessly across Graphics, AsyncCompute & Transfer queues with zero QFOT!
+        let mut qfams = [0u32; 3];
+        let mut qf_len = 0usize;
+        qfams[qf_len] = device.queues.graphics;
+        qf_len += 1;
+        if device.queues.has_dedicated_compute && device.queues.compute != device.queues.graphics {
+            qfams[qf_len] = device.queues.compute;
+            qf_len += 1;
+        }
+        if device.queues.transfer != device.queues.graphics
+            && device.queues.transfer != device.queues.compute
             && usage.intersects(
                 vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
-            );
-        let info = if use_concurrent {
+            )
+        {
+            qfams[qf_len] = device.queues.transfer;
+            qf_len += 1;
+        }
+        let info = if qf_len > 1 {
             vk::BufferCreateInfo::default()
                 .size(size)
                 .usage(usage)
                 .sharing_mode(vk::SharingMode::CONCURRENT)
-                .queue_family_indices(&qfams)
+                .queue_family_indices(&qfams[..qf_len])
         } else {
             vk::BufferCreateInfo::default()
                 .size(size)
@@ -116,7 +130,96 @@ impl Drop for GpuBuffer {
     }
 }
 
-/// Device-local 2D Vulkan image + default view backed by `gpu-allocator`.
+/// Shared Vulkan 1.3 physical VRAM heap backing multiple lifetime-disjoint transient `GpuImage`s
+/// via `VK_IMAGE_CREATE_ALIAS_BIT` + `vkBindImageMemory` (UE 5.7 `FRHITransientResourceAllocator` pattern!).
+pub struct TransientMemoryHeap {
+    pub name: String,
+    pub allocation: Option<Allocation>,
+    pub size_bytes: u64,
+    pub unaliased_total_bytes: u64,
+    pub device: Arc<VulkanDevice>,
+}
+
+impl TransientMemoryHeap {
+    /// Allocate ONE physical `GpuOnly` device memory block sized to `max(offset + reqs.size)` across
+    /// all aliased images, then bind every `VkImage` to its non-overlapping/aliased sub-offset!
+    pub fn allocate_and_bind_images(
+        device: Arc<VulkanDevice>,
+        name: &str,
+        bindings: &[(vk::Image, vk::MemoryRequirements, u64)],
+    ) -> Result<Arc<Self>> {
+        ensure!(!bindings.is_empty(), "TransientMemoryHeap requires at least one image");
+        let mut total_size = 0u64;
+        let mut unaliased = 0u64;
+        let mut max_align = 1u64;
+        let mut mem_type_bits = u32::MAX;
+        for &(_, reqs, sub_off) in bindings {
+            let aligned_off = align_up_u64(sub_off, reqs.alignment.max(1));
+            total_size = total_size.max(aligned_off + reqs.size);
+            unaliased += reqs.size;
+            max_align = max_align.max(reqs.alignment.max(1));
+            mem_type_bits &= reqs.memory_type_bits;
+        }
+        ensure!(
+            mem_type_bits != 0,
+            "TransientMemoryHeap '{name}' images have incompatible Vulkan memory_type_bits"
+        );
+        let heap_reqs = vk::MemoryRequirements {
+            size: total_size,
+            alignment: max_align,
+            memory_type_bits: mem_type_bits,
+        };
+        let allocation = device
+            .allocator
+            .lock()
+            .unwrap()
+            .as_mut()
+            .context("allocator dropped")?
+            .allocate(&AllocationCreateDesc {
+                name,
+                requirements: heap_reqs,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(|e| anyhow::anyhow!("gpu-allocator transient heap '{name}' failed: {e}"))?;
+
+        for &(img, reqs, sub_off) in bindings {
+            let aligned_off = align_up_u64(sub_off, reqs.alignment.max(1));
+            unsafe {
+                device
+                    .device
+                    .bind_image_memory(img, allocation.memory(), allocation.offset() + aligned_off)?;
+            }
+        }
+
+        Ok(Arc::new(Self {
+            name: name.to_string(),
+            allocation: Some(allocation),
+            size_bytes: total_size,
+            unaliased_total_bytes: unaliased,
+            device,
+        }))
+    }
+}
+
+impl Drop for TransientMemoryHeap {
+    fn drop(&mut self) {
+        if let Some(alloc) = self.allocation.take()
+            && let Some(allocator) = self.device.allocator.lock().unwrap().as_mut()
+        {
+            let _ = allocator.free(alloc);
+        }
+    }
+}
+
+#[inline]
+pub fn align_up_u64(val: u64, align: u64) -> u64 {
+    let a = align.max(1);
+    val.div_ceil(a) * a
+}
+
+/// Device-local 2D Vulkan image + default view backed by `gpu-allocator` or an aliased `TransientMemoryHeap`.
 pub struct GpuImage {
     pub handle: vk::Image,
     pub view: vk::ImageView,
@@ -126,10 +229,152 @@ pub struct GpuImage {
     pub mip_levels: u32,
     pub array_layers: u32,
     pub allocation: Option<Allocation>,
+    /// Optional shared physical VRAM heap for `VK_IMAGE_CREATE_ALIAS_BIT` transient targets.
+    /// Dropped AFTER `Drop::drop` destroys `self.handle` & `self.view`!
+    pub transient_heap: Option<Arc<TransientMemoryHeap>>,
     pub device: Arc<VulkanDevice>,
 }
 
+fn image_queue_families(
+    device: &VulkanDevice,
+    usage: vk::ImageUsageFlags,
+) -> ([u32; 3], usize) {
+    let mut qfams = [0u32; 3];
+    let mut len = 0usize;
+    qfams[len] = device.queues.graphics;
+    len += 1;
+    // Allow Async Compute sharing on compute/storage images (keep Depth attachments EXCLUSIVE for Z-compression!)
+    if device.queues.has_dedicated_compute
+        && device.queues.compute != device.queues.graphics
+        && !usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        && usage.intersects(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED)
+    {
+        qfams[len] = device.queues.compute;
+        len += 1;
+    }
+    if device.queues.transfer != device.queues.graphics
+        && device.queues.transfer != device.queues.compute
+        && usage.intersects(
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+        )
+    {
+        qfams[len] = device.queues.transfer;
+        len += 1;
+    }
+    (qfams, len)
+}
+
 impl GpuImage {
+    /// Create an unbacked `VK_IMAGE_CREATE_ALIAS_BIT` 2D `VkImage` + query its exact memory requirements
+    /// for packing into a shared `TransientMemoryHeap`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_unbacked_aliased_2d(
+        device: &VulkanDevice,
+        name: &str,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        mip_levels: u32,
+    ) -> Result<(vk::Image, vk::MemoryRequirements)> {
+        let extent = vk::Extent3D {
+            width: width.max(1),
+            height: height.max(1),
+            depth: 1,
+        };
+        let (qfams, qf_len) = image_queue_families(device, usage);
+        let mut info = vk::ImageCreateInfo::default()
+            .flags(vk::ImageCreateFlags::ALIAS)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(extent)
+            .mip_levels(mip_levels.max(1))
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        if qf_len > 1 {
+            info = info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&qfams[..qf_len]);
+        } else {
+            info = info.sharing_mode(vk::SharingMode::EXCLUSIVE);
+        }
+        let handle = unsafe { device.device.create_image(&info, None) }
+            .with_context(|| format!("create aliased VkImage '{name}'"))?;
+        let reqs = unsafe { device.device.get_image_memory_requirements(handle) };
+        Ok((handle, reqs))
+    }
+
+    /// Wrap an already-bound aliased `VkImage` into a full `GpuImage` holding an `Arc<TransientMemoryHeap>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_bound_aliased_2d(
+        device: Arc<VulkanDevice>,
+        name: &str,
+        handle: vk::Image,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        mip_levels: u32,
+        transient_heap: Arc<TransientMemoryHeap>,
+    ) -> Result<Self> {
+        let mips = mip_levels.max(1);
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(handle)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: mips,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = unsafe { device.device.create_image_view(&view_info, None) }
+            .with_context(|| format!("create aliased VkImageView '{name}'"))?;
+        Ok(Self {
+            handle,
+            view,
+            format,
+            extent: vk::Extent3D {
+                width: width.max(1),
+                height: height.max(1),
+                depth: 1,
+            },
+            aspect,
+            mip_levels: mips,
+            array_layers: 1,
+            allocation: None,
+            transient_heap: Some(transient_heap),
+            device,
+        })
+    }
+
+    /// Create a single-mip `VkImageView` for per-subresource sampling/storage (e.g., 6-mip Bloom pyramid).
+    pub fn create_mip_view(&self, mip_level: u32) -> Result<vk::ImageView> {
+        ensure!(
+            mip_level < self.mip_levels,
+            "mip_level {mip_level} out of bounds ({})",
+            self.mip_levels
+        );
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(self.handle)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(self.format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: self.aspect,
+                base_mip_level: mip_level,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = unsafe { self.device.device.create_image_view(&view_info, None) }
+            .with_context(|| format!("create single-mip VkImageView (mip {mip_level})"))?;
+        Ok(view)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new_2d(
         device: Arc<VulkanDevice>,
@@ -146,12 +391,8 @@ impl GpuImage {
             height: height.max(1),
             depth: 1,
         };
-        let qfams = [device.queues.graphics, device.queues.transfer];
-        let use_concurrent = device.queues.transfer != device.queues.graphics
-            && usage.intersects(
-                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
-            );
-        let info = if use_concurrent {
+        let (qfams, qf_len) = image_queue_families(&device, usage);
+        let info = if qf_len > 1 {
             vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
@@ -162,7 +403,7 @@ impl GpuImage {
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
                 .sharing_mode(vk::SharingMode::CONCURRENT)
-                .queue_family_indices(&qfams)
+                .queue_family_indices(&qfams[..qf_len])
                 .initial_layout(vk::ImageLayout::UNDEFINED)
         } else {
             vk::ImageCreateInfo::default()
@@ -226,6 +467,7 @@ impl GpuImage {
             mip_levels: mip_levels.max(1),
             array_layers: 1,
             allocation: Some(allocation),
+            transient_heap: None,
             device,
         })
     }
@@ -321,6 +563,7 @@ impl GpuImage {
             mip_levels: mip_levels.max(1),
             array_layers: layers,
             allocation: Some(allocation),
+            transient_heap: None,
             device,
         })
     }

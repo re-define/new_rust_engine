@@ -10,10 +10,10 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    LightingAlgorithm, RdgBuilder, RdgPassKind, RdgUsage, RenderBlackboard,
-    modules::ModuleBuildEnv,
+    LightingAlgorithm, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
+    RenderBlackboard, modules::ModuleBuildEnv,
 };
-use engine_rhi_vulkan::{BufferBarrierDesc, MAX_FRAMES_IN_FLIGHT, vk};
+use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -122,6 +122,19 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         let half_h = (h / 2).max(8);
         let atmo_flags = if env.config.alpine_atmosphere { 1 } else { 0 };
 
+        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        let hiz_buf = rdg.track_buffer(env.gpu_scene.targets.hiz_pyramid_buf.handle);
+        let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
+        let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
+
+        // -----------------------------------------------------------------------------------------
+        // Async Compute Wave (`RdgQueue::AsyncCompute`):
+        // All 9 Shadow-independent Lighting prepasses (SkyAtmosphere 4-LUTs, Real-Time SkyLight SH &
+        // GGX Prefilter, Half-Res HZB GTAO + Bilateral Blur, 16×10×24 Clustered LightGrid Cull) are
+        // automatically Forked right after `MaterialShading`, execute in 100% hardware overlap with
+        // Graphics Shadow Cascades & VSM on `device.compute_queue`, and Join cleanly before Direct Lighting!
+        // -----------------------------------------------------------------------------------------
+
         // 1A. Bruneton/Hillaire Transmittance LUT (256 × 64)
         let trans_pc = SkyLutPush {
             camera_bda: cam_bda,
@@ -135,9 +148,11 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             flags: atmo_flags,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "SkyAtmosphereTransmittanceLut",
-            vec![(trans_id, RdgUsage::ComputeStorageWrite)],
+            RdgQueue::AsyncCompute,
+            vec![RdgImageAccess::all(trans_id, RdgUsage::ComputeStorageWrite)],
+            vec![],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_transmittance,
                 push_constants: bytemuck::bytes_of(&trans_pc).to_vec(),
@@ -159,12 +174,14 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             flags: atmo_flags,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "SkyAtmosphereMultiScatterLut",
+            RdgQueue::AsyncCompute,
             vec![
-                (trans_id, RdgUsage::ShaderSampledRead),
-                (ms_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(trans_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(ms_id, RdgUsage::ComputeStorageWrite),
             ],
+            vec![],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_multiscatter,
                 push_constants: bytemuck::bytes_of(&ms_pc).to_vec(),
@@ -186,13 +203,15 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             flags: atmo_flags,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "SkyAtmosphereViewLut",
+            RdgQueue::AsyncCompute,
             vec![
-                (trans_id, RdgUsage::ShaderSampledRead),
-                (ms_id, RdgUsage::ShaderSampledRead),
-                (sv_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(trans_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(ms_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(sv_id, RdgUsage::ComputeStorageWrite),
             ],
+            vec![],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_view,
                 push_constants: bytemuck::bytes_of(&sv_pc).to_vec(),
@@ -214,13 +233,15 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             flags: atmo_flags,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "SkyAtmosphereAerialPerspectiveLut",
+            RdgQueue::AsyncCompute,
             vec![
-                (trans_id, RdgUsage::ShaderSampledRead),
-                (ms_id, RdgUsage::ShaderSampledRead),
-                (aer_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(trans_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(ms_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(aer_id, RdgUsage::ComputeStorageWrite),
             ],
+            vec![],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_aerial,
                 push_constants: bytemuck::bytes_of(&aer_pc).to_vec(),
@@ -229,23 +250,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             false,
         );
 
-        // 1E. Real-Time SkyLight L2 SH Irradiance Integration (`sky_sh_buf`, 1 WG!)
-        rdg.add_pass(
-            "PreSkyShUpdateBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![BufferBarrierDesc {
-                    buffer: env.gpu_scene.sky_sh_buf.handle,
-                    offset: 0,
-                    size: vk::WHOLE_SIZE,
-                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    dst_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                }],
-            },
-            true,
-        );
+        // 1E. Real-Time SkyLight L2 SH Irradiance Integration (`sky_sh_buf`, 1 WG, tracked by RDG!)
         let sh_pc = SkyLutPush {
             camera_bda: cam_bda,
             sky_sh_bda,
@@ -258,18 +263,20 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             flags: atmo_flags,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "RealTimeSkyLightSHPass",
+            RdgQueue::AsyncCompute,
             vec![
-                (trans_id, RdgUsage::ShaderSampledRead),
-                (sv_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(trans_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
             ],
+            vec![(sky_sh_buf, RdgBufferUsage::ComputeStorageWrite)],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_ibl_sh,
                 push_constants: bytemuck::bytes_of(&sh_pc).to_vec(),
                 groups: [1, 1, 1],
             },
-            true,
+            false,
         );
 
         // 1F. Time-Sliced 4-Band Octahedral GGX Specular SkyLight Prefilter (`256×64`, 1 band / frame!)
@@ -285,12 +292,14 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             flags: atmo_flags,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "RealTimeSkyLightPrefilterPass",
+            RdgQueue::AsyncCompute,
             vec![
-                (sv_id, RdgUsage::ShaderSampledRead),
-                (pref_id, RdgUsage::ComputeStorageReadWrite),
+                RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(pref_id, RdgUsage::ComputeStorageReadWrite),
             ],
+            vec![],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_ibl_prefilter,
                 push_constants: bytemuck::bytes_of(&pref_pc).to_vec(),
@@ -315,11 +324,16 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             hiz_h: env.gpu_scene.targets.hiz_layout.mip0_height,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "HalfResHzbGtaoPass",
+            RdgQueue::AsyncCompute,
             vec![
-                (nrm_id, RdgUsage::ShaderSampledRead),
-                (gtao_raw_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(gtao_raw_id, RdgUsage::ComputeStorageWrite),
+            ],
+            vec![
+                (vis64_buf, RdgBufferUsage::ComputeStorageRead),
+                (hiz_buf, RdgBufferUsage::ComputeStorageRead),
             ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.gtao,
@@ -335,13 +349,15 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             out_gtao_slot: rdg.image_info(gtao_filt_id).storage_slot,
             ..gtao_pc
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "HalfResGtaoBilateralBlurPass",
+            RdgQueue::AsyncCompute,
             vec![
-                (nrm_id, RdgUsage::ShaderSampledRead),
-                (gtao_raw_id, RdgUsage::ShaderSampledRead),
-                (gtao_filt_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(gtao_raw_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(gtao_filt_id, RdgUsage::ComputeStorageWrite),
             ],
+            vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.gtao_blur,
                 push_constants: bytemuck::bytes_of(&gtao_blur_pc).to_vec(),
@@ -358,46 +374,20 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             light_count: env.gpu_scene.active_light_count,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "ClusteredLightGridCullPass",
+            RdgQueue::AsyncCompute,
             vec![],
+            vec![(light_grid_buf, RdgBufferUsage::ComputeStorageWrite)],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.light_grid_cull,
                 push_constants: bytemuck::bytes_of(&lg_pc).to_vec(),
                 groups: [16, 10, 24],
             },
-            true,
+            false,
         );
 
-        rdg.add_pass(
-            "LightingInputsReadyBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![
-                    BufferBarrierDesc {
-                        buffer: env.gpu_scene.sky_sh_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
-                    },
-                    BufferBarrierDesc {
-                        buffer: fb.light_grid_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
-                    },
-                ],
-            },
-            true,
-        );
-
-        // 4. Physical Direct (Clustered LightGrid + Heitz LTC + Karis Area) & Indirect (GTAO + SkyLight SH/IBL)!
+        // 4. Physical Direct & Indirect Lighting (Graphics Join — consumes ShadowMask + AsyncCompute outputs!)
         let pc = LightingPush {
             camera_bda: cam_bda,
             lights_bda: fb.lights_buf.device_address,
@@ -418,16 +408,22 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             height: h,
         };
 
-        rdg.add_pass(
+        rdg.add_pass_full(
             "PhysicalDirectAndIndirectLightingPass",
+            RdgQueue::Graphics,
             vec![
-                (alb_id, RdgUsage::ShaderSampledRead),
-                (nrm_id, RdgUsage::ShaderSampledRead),
-                (smask_id, RdgUsage::ShaderSampledRead),
-                (gtao_filt_id, RdgUsage::ShaderSampledRead),
-                (pref_id, RdgUsage::ShaderSampledRead),
-                (dir_id, RdgUsage::ComputeStorageWrite),
-                (ind_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(alb_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(smask_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(gtao_filt_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(pref_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(dir_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(ind_id, RdgUsage::ComputeStorageWrite),
+            ],
+            vec![
+                (vis64_buf, RdgBufferUsage::ComputeStorageRead),
+                (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
+                (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
             ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.lighting_direct,
@@ -436,6 +432,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             },
             false,
         );
+        rdg.mark_external_output_with_usage(pref_id, RdgUsage::ShaderSampledRead);
         Ok(())
     }
 }

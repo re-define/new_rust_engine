@@ -3,8 +3,8 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    RdgBuilder, RdgPassKind, RdgUsage, RenderBlackboard, RenderModule, RenderStage,
-    modules::ModuleBuildEnv,
+    RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage, RenderBlackboard,
+    RenderModule, RenderStage, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
@@ -81,6 +81,11 @@ impl RenderModule for AerialSkyEffectsModule {
             1
         };
 
+        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
+        let vsm_mapping_buf = rdg.track_buffer(env.gpu_scene.vsm_mapping_buf.handle);
+        let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
+
         // 1A. `160 × 90 × 64` Froxel Volumetric Fog Scattering & VSM God-Rays Injection!
         let vf_inj_pc = VolFogPush {
             camera_bda: cam_bda,
@@ -94,11 +99,17 @@ impl RenderModule for AerialSkyEffectsModule {
             out_fog_slot: rdg.image_info(vf_raw_id).storage_slot,
             mode_flags,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "VolumetricFogInjectPass",
+            RdgQueue::Graphics,
             vec![
-                (vsm_pool_id, RdgUsage::ShaderSampledRead),
-                (vf_raw_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(vsm_pool_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(vf_raw_id, RdgUsage::ComputeStorageWrite),
+            ],
+            vec![
+                (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
+                (vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead),
+                (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
             ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.vol_fog_inject,
@@ -144,16 +155,18 @@ impl RenderModule for AerialSkyEffectsModule {
             _pad0: 0,
         };
 
-        rdg.add_pass(
+        rdg.add_pass_full(
             "PhysicalSkyAndVolumetricFogPass",
+            RdgQueue::Graphics,
             vec![
-                (res_id, RdgUsage::ShaderSampledRead),
-                (nrm_id, RdgUsage::ShaderSampledRead),
-                (sv_id, RdgUsage::ShaderSampledRead),
-                (aer_id, RdgUsage::ShaderSampledRead),
-                (vf_int_id, RdgUsage::ShaderSampledRead),
-                (hdr_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(res_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(aer_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(vf_int_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(hdr_id, RdgUsage::ComputeStorageWrite),
             ],
+            vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_effects,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),

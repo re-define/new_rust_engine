@@ -16,13 +16,13 @@ use anyhow::Result;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    RdgBuilder, RdgImageId, RdgPassKind, RdgUsage, RenderBlackboard, ShadowAlgorithm,
+    RdgBufferId, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgImageId, RdgPassKind, RdgQueue,
+    RdgUsage, RenderBlackboard, ShadowAlgorithm,
     gpu_scene::{DrawBatch, DrawIndexedIndirectCmd},
     modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{
-    BufferBarrierDesc, DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT,
-    SecondaryRecorder,
+    DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT, SecondaryRecorder,
 };
 use std::sync::Mutex;
 
@@ -157,6 +157,7 @@ impl DirectionalShadowAlgorithm {
         shadow_count_word: u32,
         shadow_indirect_offset: u64,
         far_shadow_bricks: Option<(u64, u32, u64)>,
+        buffer_accesses: Vec<(RdgBufferId, RdgBufferUsage)>,
     ) {
         let sm_ext = vk::Extent2D {
             width: rdg.image_info(smap_id).extent.width,
@@ -269,9 +270,11 @@ impl DirectionalShadowAlgorithm {
             }
         }
 
-        rdg.add_pass(
+        rdg.add_pass_full(
             pass_name,
-            vec![(smap_id, RdgUsage::DepthAttachmentWrite)],
+            RdgQueue::Graphics,
+            vec![RdgImageAccess::all(smap_id, RdgUsage::DepthAttachmentWrite)],
+            buffer_accesses,
             RdgPassKind::GraphicsSecondary {
                 rendering: DynamicRenderingPassDesc {
                     render_area: vk::Rect2D {
@@ -327,6 +330,25 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         let c_args_handle = fb.cluster_args_buf.handle;
         let c_args_bda = fb.cluster_args_buf.device_address;
 
+        // First-class RDG buffer handles (eliminating ALL manual BufferBarrier passes!)
+        let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
+        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        let c_args_buf = rdg.track_buffer(c_args_handle);
+        let ind_near_buf = rdg.track_buffer(fb.indirect_near_buf.handle);
+        let ind_far_buf = rdg.track_buffer(fb.indirect_far_buf.handle);
+        let vis_near_buf = rdg.track_buffer(fb.visible_near_buf.handle);
+        let vis_far_buf = rdg.track_buffer(fb.visible_far_buf.handle);
+        let sh_near_cl_buf = rdg.track_buffer(fb.shadow_near_clusters_buf.handle);
+        let sh_far_cl_buf = rdg.track_buffer(fb.shadow_far_clusters_buf.handle);
+        let sh_far_brk_buf = rdg.track_buffer(fb.shadow_far_bricks_buf.handle);
+        let vsm_dyn_buf = rdg.track_buffer(fb.vsm_dynamic_mask_buf.handle);
+        let vsm_wanted_buf = rdg.track_buffer(fb.vsm_wanted_buf.handle);
+        let vsm_tags_buf = rdg.track_buffer(env.gpu_scene.vsm_tags_buf.handle);
+        let vsm_mapping_buf = rdg.track_buffer(env.gpu_scene.vsm_mapping_buf.handle);
+        let vsm_dirty_buf = rdg.track_buffer(env.gpu_scene.vsm_dirty_buf.handle);
+        let vsm_args_buf = rdg.track_buffer(env.gpu_scene.vsm_args_buf.handle);
+        let feedback_buf = rdg.track_buffer(fb.feedback_buf.handle);
+
         // 1. Cascade 0 (Near ±100m) + Cascade 1 (Far ±720m) backing directional depth maps
         let near_casters: Vec<_> = env
             .gpu_scene
@@ -337,6 +359,16 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             .collect();
         let near_bricks_bda = fb.shadow_far_bricks_buf.device_address
             + ((engine_render_core::GpuSceneCache::MAX_BRICK_JOBS as u64) / 2) * 16;
+        let mut near_bufs = vec![
+            (inst_buf, RdgBufferUsage::GraphicsStorageRead),
+            (ind_near_buf, RdgBufferUsage::IndirectArgsRead),
+            (vis_near_buf, RdgBufferUsage::GraphicsStorageRead),
+        ];
+        if dag_active {
+            near_bufs.push((c_args_buf, RdgBufferUsage::IndirectAndGraphicsRead));
+            near_bufs.push((sh_near_cl_buf, RdgBufferUsage::GraphicsStorageRead));
+            near_bufs.push((sh_far_brk_buf, RdgBufferUsage::GraphicsStorageRead));
+        }
         Self::record_shadow_cascade(
             env,
             rdg,
@@ -357,6 +389,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             43,
             160,
             Some((near_bricks_bda, 131, 512)),
+            near_bufs,
         );
 
         let far_casters: Vec<_> = env
@@ -366,6 +399,16 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             .copied()
             .filter(|b| b.far_shadow_caster)
             .collect();
+        let mut far_bufs = vec![
+            (inst_buf, RdgBufferUsage::GraphicsStorageRead),
+            (ind_far_buf, RdgBufferUsage::IndirectArgsRead),
+            (vis_far_buf, RdgBufferUsage::GraphicsStorageRead),
+        ];
+        if dag_active {
+            far_bufs.push((c_args_buf, RdgBufferUsage::IndirectAndGraphicsRead));
+            far_bufs.push((sh_far_cl_buf, RdgBufferUsage::GraphicsStorageRead));
+            far_bufs.push((sh_far_brk_buf, RdgBufferUsage::GraphicsStorageRead));
+        }
         Self::record_shadow_cascade(
             env,
             rdg,
@@ -386,37 +429,23 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             47,
             176,
             Some((fb.shadow_far_bricks_buf.device_address, 75, 288)),
+            far_bufs,
         );
 
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
 
         // 2A. VSM Stage A0: Clear & compute GPU Dynamic Instance VSM Invalidation Mask (`vsm_dynamic_mask_buf`)!
-        rdg.add_pass(
+        rdg.add_pass_full(
             "ClearVsmDynamicMask",
+            RdgQueue::Graphics,
             vec![],
+            vec![(vsm_dyn_buf, RdgBufferUsage::TransferDst)],
             RdgPassKind::FillBuffer {
                 buffer: fb.vsm_dynamic_mask_buf.handle,
                 value: 0,
             },
-            true,
-        );
-        rdg.add_pass(
-            "ClearVsmDynToInvalidBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![BufferBarrierDesc {
-                    buffer: fb.vsm_dynamic_mask_buf.handle,
-                    offset: 0,
-                    size: vk::WHOLE_SIZE,
-                    src_stage: vk::PipelineStageFlags2::CLEAR,
-                    src_access: vk::AccessFlags2::TRANSFER_WRITE,
-                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
-                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                }],
-            },
-            true,
+            false,
         );
         let inst_count = env.gpu_scene.active_instance_count;
         if inst_count > 0 {
@@ -428,15 +457,20 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 instance_count: inst_count,
                 _pad0: 0,
             };
-            rdg.add_pass(
+            rdg.add_pass_full(
                 "VsmInvalidateDynamicPass",
+                RdgQueue::Graphics,
                 vec![],
+                vec![
+                    (inst_buf, RdgBufferUsage::ComputeStorageRead),
+                    (vsm_dyn_buf, RdgBufferUsage::ComputeStorageReadWrite),
+                ],
                 RdgPassKind::Compute {
                     pipeline: env.gpu_scene.pipelines.vsm_invalidate,
                     push_constants: bytemuck::bytes_of(&inv_pc).to_vec(),
                     groups: [inst_count.div_ceil(64), 1, 1],
                 },
-                true,
+                false,
             );
         }
 
@@ -449,42 +483,20 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             width: w,
             height: h,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "VsmMarkVisiblePagesPass",
+            RdgQueue::Graphics,
             vec![],
+            vec![
+                (vis64_buf, RdgBufferUsage::ComputeStorageRead),
+                (vsm_wanted_buf, RdgBufferUsage::ComputeStorageReadWrite),
+            ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.vsm_mark,
                 push_constants: bytemuck::bytes_of(&mark_pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],
             },
-            true,
-        );
-        rdg.add_pass(
-            "VsmMarkToAllocBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![
-                    BufferBarrierDesc {
-                        buffer: fb.vsm_wanted_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
-                    },
-                    BufferBarrierDesc {
-                        buffer: fb.vsm_dynamic_mask_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
-                    },
-                ],
-            },
-            true,
+            false,
         );
 
         // 3. VSM Stage B: Dual-Slice Static/Dynamic Physical Page Cache Allocator (`256` tiles × 2 slices!)
@@ -498,49 +510,28 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             vsm_args_bda: env.gpu_scene.vsm_args_buf.device_address,
             stats_bda: fb.feedback_buf.device_address,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "VsmAllocatePhysicalPagesPass",
+            RdgQueue::Graphics,
             vec![],
+            vec![
+                (vsm_wanted_buf, RdgBufferUsage::ComputeStorageRead),
+                (vsm_dyn_buf, RdgBufferUsage::ComputeStorageRead),
+                (vsm_tags_buf, RdgBufferUsage::ComputeStorageReadWrite),
+                (vsm_mapping_buf, RdgBufferUsage::ComputeStorageWrite),
+                (vsm_dirty_buf, RdgBufferUsage::ComputeStorageWrite),
+                (vsm_args_buf, RdgBufferUsage::ComputeStorageWrite),
+                (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
+            ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.vsm_allocate,
                 push_constants: bytemuck::bytes_of(&alloc_pc).to_vec(),
                 groups: [1, 1, 1],
             },
-            true,
-        );
-        let compute_rw_bar = |buf: vk::Buffer| BufferBarrierDesc {
-            buffer: buf,
-            offset: 0,
-            size: vk::WHOLE_SIZE,
-            src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-            src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-            dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
-        };
-        rdg.add_pass(
-            "VsmAllocToPopulateBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![
-                    compute_rw_bar(env.gpu_scene.vsm_mapping_buf.handle),
-                    compute_rw_bar(env.gpu_scene.vsm_dirty_buf.handle),
-                    BufferBarrierDesc {
-                        buffer: env.gpu_scene.vsm_args_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::DRAW_INDIRECT
-                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        dst_access: vk::AccessFlags2::INDIRECT_COMMAND_READ
-                            | vk::AccessFlags2::SHADER_STORAGE_READ,
-                    },
-                ],
-            },
-            true,
+            false,
         );
 
-        // 4. VSM Stage C: Indirect Dirty Page Populate (`vkCmdDispatchIndirect(16, 16, dirty_count)` -> ZERO wasted workgroups!)
+        // 4. VSM Stage C: Indirect Dirty Page Populate (`vkCmdDispatchIndirect(16, 16, dirty_count)`)
         let pop_pc = VsmPopPush {
             camera_bda: cam_bda,
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
@@ -551,12 +542,17 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             out_vsm_pool_slot: rdg.image_info(vsm_pool_id).storage_slot,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "VsmPopulateDirtyPagesPass",
+            RdgQueue::Graphics,
             vec![
-                (smap_id, RdgUsage::DepthAttachmentReadOnly),
-                (smap_far_id, RdgUsage::DepthAttachmentReadOnly),
-                (vsm_pool_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(smap_id, RdgUsage::DepthAttachmentReadOnly),
+                RdgImageAccess::all(smap_far_id, RdgUsage::DepthAttachmentReadOnly),
+                RdgImageAccess::all(vsm_pool_id, RdgUsage::ComputeStorageWrite),
+            ],
+            vec![
+                (vsm_dirty_buf, RdgBufferUsage::ComputeStorageRead),
+                (vsm_args_buf, RdgBufferUsage::IndirectAndComputeRead),
             ],
             RdgPassKind::ComputeIndirect {
                 pipeline: env.gpu_scene.pipelines.vsm_populate,
@@ -582,14 +578,19 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             height: h,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "ShadowMaskResolvePass",
+            RdgQueue::Graphics,
             vec![
-                (nrm_id, RdgUsage::ShaderSampledRead),
-                (smap_id, RdgUsage::DepthAttachmentReadOnly),
-                (smap_far_id, RdgUsage::DepthAttachmentReadOnly),
-                (vsm_pool_id, RdgUsage::ShaderSampledRead),
-                (smask_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(smap_id, RdgUsage::DepthAttachmentReadOnly),
+                RdgImageAccess::all(smap_far_id, RdgUsage::DepthAttachmentReadOnly),
+                RdgImageAccess::all(vsm_pool_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(smask_id, RdgUsage::ComputeStorageWrite),
+            ],
+            vec![
+                (vis64_buf, RdgBufferUsage::ComputeStorageRead),
+                (vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead),
             ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.shadow_mask,
@@ -598,6 +599,8 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             },
             false,
         );
+        rdg.mark_external_output_with_usage(vsm_pool_id, RdgUsage::ShaderSampledRead);
+        rdg.mark_external_buffer_output(vsm_tags_buf);
         Ok(())
     }
 }

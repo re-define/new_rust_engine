@@ -10,13 +10,12 @@
 //! - GPU Hash-Table Deduplicated SVT Feedback (`svt_feedback_hash_buf` -> `svt_feedback_compact_buf`)!
 
 use anyhow::Result;
-use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuSceneCache, RdgBuilder, RdgPassKind, RdgUsage, RenderBlackboard, RenderModule, RenderStage,
-    modules::ModuleBuildEnv,
+    GpuSceneCache, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderModule, RenderStage, modules::ModuleBuildEnv,
 };
-use engine_rhi_vulkan::{BufferBarrierDesc, MAX_FRAMES_IN_FLIGHT};
+use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -97,123 +96,49 @@ impl RenderModule for SurfaceMaterialModule {
         let vis_frame_bda = fb.vis_frame_buf.device_address;
         let max_shaded_pixels = GpuSceneCache::MAX_SHADED_PIXELS as u32;
 
-        let make_cs_bar = |buf: vk::Buffer, dst_stage, dst_access| BufferBarrierDesc {
-            buffer: buf,
-            offset: 0,
-            size: vk::WHOLE_SIZE,
-            src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-            src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            dst_stage,
-            dst_access,
-        };
+        // First-class RDG buffer handles (eliminating ALL manual BufferBarrier passes!)
+        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
+        let svt_hash_buf = rdg.track_buffer(fb.svt_feedback_hash_buf.handle);
+        let svt_compact_buf = rdg.track_buffer(fb.svt_feedback_compact_buf.handle);
+        let shading_mask_buf = rdg.track_buffer(env.gpu_scene.targets.shading_mask_buf.handle);
+        let mat_bin_meta_buf = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
+        let mat_args_buf = rdg.track_buffer(fb.mat_args_buf.handle);
+        let mat_pixel_list_buf = rdg.track_buffer(fb.mat_pixel_list_buf.handle);
+        let cluster_args_buf = rdg.track_buffer(fb.cluster_args_buf.handle);
+        let vis_main_buf = rdg.track_buffer(fb.visible_main_buf.handle);
+        let vis_p2_buf = rdg.track_buffer(fb.visible_pass2_buf.handle);
+        let cl_vis_p1_buf = rdg.track_buffer(fb.cluster_vis_pass1_buf.handle);
+        let cl_vis_p2_buf = rdg.track_buffer(fb.cluster_vis_pass2_buf.handle);
+        let cl_soft_p1_buf = rdg.track_buffer(fb.cluster_soft_tri_pass1_buf.handle);
+        let cl_soft_p2_buf = rdg.track_buffer(fb.cluster_soft_tri_pass2_buf.handle);
+        let brk_vis_p1_buf = rdg.track_buffer(fb.brick_vis_pass1_buf.handle);
+        let brk_vis_p2_buf = rdg.track_buffer(fb.brick_vis_pass2_buf.handle);
+        let brk_soft_p1_buf = rdg.track_buffer(fb.brick_soft_pass1_buf.handle);
+        let brk_soft_p2_buf = rdg.track_buffer(fb.brick_soft_pass2_buf.handle);
 
-        // 0. Clear GPU SVT feedback hash-table & compacted unique-key buffer + synchronize Vis64 writers!
-        rdg.add_pass(
+        // 0. Clear GPU SVT feedback hash-table & compacted unique-key buffer (RDG handles sync!)
+        rdg.add_pass_full(
             "ClearSvtFeedbackHash",
+            RdgQueue::Graphics,
             vec![],
+            vec![(svt_hash_buf, RdgBufferUsage::TransferDst)],
             RdgPassKind::FillBuffer {
                 buffer: fb.svt_feedback_hash_buf.handle,
                 value: 0,
             },
-            true,
+            false,
         );
-        rdg.add_pass(
+        rdg.add_pass_full(
             "ClearSvtFeedbackCompact",
+            RdgQueue::Graphics,
             vec![],
+            vec![(svt_compact_buf, RdgBufferUsage::TransferDst)],
             RdgPassKind::FillBuffer {
                 buffer: fb.svt_feedback_compact_buf.handle,
                 value: 0,
             },
-            true,
-        );
-        rdg.add_pass(
-            "Vis64ReadyForMaterialBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![
-                    BufferBarrierDesc {
-                        buffer: env.gpu_scene.targets.vis64_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
-                    },
-                    BufferBarrierDesc {
-                        buffer: fb.svt_feedback_hash_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::TRANSFER,
-                        src_access: vk::AccessFlags2::TRANSFER_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
-                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                    },
-                    BufferBarrierDesc {
-                        buffer: fb.svt_feedback_compact_buf.handle,
-                        offset: 0,
-                        size: vk::WHOLE_SIZE,
-                        src_stage: vk::PipelineStageFlags2::TRANSFER,
-                        src_access: vk::AccessFlags2::TRANSFER_WRITE,
-                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
-                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                    },
-                    make_cs_bar(
-                        fb.visible_main_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.visible_pass2_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.cluster_vis_pass1_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.cluster_vis_pass2_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.cluster_soft_tri_pass1_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.cluster_soft_tri_pass2_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.brick_vis_pass1_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.brick_vis_pass2_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.brick_soft_pass1_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.brick_soft_pass2_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                ],
-            },
-            true,
+            false,
         );
 
         let bin_pc = MaterialBinPush {
@@ -229,40 +154,37 @@ impl RenderModule for SurfaceMaterialModule {
         };
 
         // 1. Official UE Pass 1: `SHADING_BIN_COUNT` (Morton Z-Order + 4-bit ShadingMask + Sky Clear)
-        rdg.add_pass(
+        rdg.add_pass_full(
             "MaterialBinCountPass",
+            RdgQueue::Graphics,
             vec![
-                (alb_id, RdgUsage::ComputeStorageWrite),
-                (nrm_id, RdgUsage::ComputeStorageWrite),
-                (mot_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(alb_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(nrm_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(mot_id, RdgUsage::ComputeStorageWrite),
+            ],
+            vec![
+                (vis64_buf, RdgBufferUsage::ComputeStorageRead),
+                (inst_buf, RdgBufferUsage::ComputeStorageRead),
+                (vis_main_buf, RdgBufferUsage::ComputeStorageRead),
+                (vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                (cl_vis_p1_buf, RdgBufferUsage::ComputeStorageRead),
+                (cl_vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                (cl_soft_p1_buf, RdgBufferUsage::ComputeStorageRead),
+                (cl_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                (brk_vis_p1_buf, RdgBufferUsage::ComputeStorageRead),
+                (brk_vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                (brk_soft_p1_buf, RdgBufferUsage::ComputeStorageRead),
+                (brk_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageReadWrite),
+                (shading_mask_buf, RdgBufferUsage::ComputeStorageWrite),
+                (cluster_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
             ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_count,
                 push_constants: bytemuck::bytes_of(&bin_pc).to_vec(),
                 groups: [tiles_x, tiles_y, 1],
             },
-            true,
-        );
-
-        rdg.add_pass(
-            "MaterialCountToReserveBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![
-                    make_cs_bar(
-                        fb.mat_bin_meta_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ
-                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                    ),
-                    make_cs_bar(
-                        env.gpu_scene.targets.shading_mask_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                ],
-            },
-            true,
+            false,
         );
 
         // 2. Official UE Pass 2: `SHADING_BIN_RESERVE` (1 WG prefix sum -> contiguous pixel slices & indirect args)
@@ -271,70 +193,39 @@ impl RenderModule for SurfaceMaterialModule {
             max_shaded_pixels,
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_pass_full(
             "MaterialBinReservePass",
+            RdgQueue::Graphics,
             vec![],
+            vec![
+                (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageReadWrite),
+                (mat_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
+                (cluster_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
+            ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_reserve,
                 push_constants: bytemuck::bytes_of(&resv_pc).to_vec(),
                 groups: [1, 1, 1],
             },
-            true,
-        );
-
-        rdg.add_pass(
-            "MaterialReserveToScatterBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![
-                    make_cs_bar(
-                        fb.mat_bin_meta_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ
-                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                    ),
-                    make_cs_bar(
-                        fb.mat_args_buf.handle,
-                        vk::PipelineStageFlags2::DRAW_INDIRECT
-                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::INDIRECT_COMMAND_READ
-                            | vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                ],
-            },
-            true,
+            false,
         );
 
         // 3. Official UE Pass 3: `SHADING_BIN_SCATTER` (O(1) cached 4-bit ShadingMask read + Wave Scalarization!)
-        rdg.add_pass(
+        rdg.add_pass_full(
             "MaterialBinScatterPass",
+            RdgQueue::Graphics,
             vec![],
+            vec![
+                (shading_mask_buf, RdgBufferUsage::ComputeStorageRead),
+                (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageReadWrite),
+                (mat_pixel_list_buf, RdgBufferUsage::ComputeStorageWrite),
+            ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_scatter,
                 push_constants: bytemuck::bytes_of(&bin_pc).to_vec(),
                 groups: [tiles_x, tiles_y, 1],
             },
-            true,
-        );
-
-        rdg.add_pass(
-            "MaterialScatterToShadeBarrier",
-            vec![],
-            RdgPassKind::BufferBarrier {
-                barriers: vec![
-                    make_cs_bar(
-                        fb.mat_pixel_list_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                    make_cs_bar(
-                        fb.mat_bin_meta_buf.handle,
-                        vk::PipelineStageFlags2::COMPUTE_SHADER,
-                        vk::AccessFlags2::SHADER_STORAGE_READ,
-                    ),
-                ],
-            },
-            true,
+            false,
         );
 
         // 4. 6× Compile-Time Specialized Per-Bin Indirect Material Shading Dispatches!
@@ -358,12 +249,32 @@ impl RenderModule for SurfaceMaterialModule {
                 out_motion_u,
                 _pad0: 0,
             };
-            rdg.add_pass(
+            rdg.add_pass_full(
                 pass_name,
+                RdgQueue::Graphics,
                 vec![
-                    (alb_id, RdgUsage::ComputeStorageWrite),
-                    (nrm_id, RdgUsage::ComputeStorageWrite),
-                    (mot_id, RdgUsage::ComputeStorageWrite),
+                    RdgImageAccess::all(alb_id, RdgUsage::ComputeStorageWrite),
+                    RdgImageAccess::all(nrm_id, RdgUsage::ComputeStorageWrite),
+                    RdgImageAccess::all(mot_id, RdgUsage::ComputeStorageWrite),
+                ],
+                vec![
+                    (vis64_buf, RdgBufferUsage::ComputeStorageRead),
+                    (inst_buf, RdgBufferUsage::ComputeStorageRead),
+                    (mat_args_buf, RdgBufferUsage::IndirectAndComputeRead),
+                    (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageRead),
+                    (mat_pixel_list_buf, RdgBufferUsage::ComputeStorageRead),
+                    (vis_main_buf, RdgBufferUsage::ComputeStorageRead),
+                    (vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                    (cl_vis_p1_buf, RdgBufferUsage::ComputeStorageRead),
+                    (cl_vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                    (cl_soft_p1_buf, RdgBufferUsage::ComputeStorageRead),
+                    (cl_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                    (brk_vis_p1_buf, RdgBufferUsage::ComputeStorageRead),
+                    (brk_vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                    (brk_soft_p1_buf, RdgBufferUsage::ComputeStorageRead),
+                    (brk_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
+                    (svt_hash_buf, RdgBufferUsage::ComputeAtomicOverlap),
+                    (svt_compact_buf, RdgBufferUsage::ComputeAtomicOverlap),
                 ],
                 RdgPassKind::ComputeIndirect {
                     pipeline: env.gpu_scene.pipelines.material_resolve_bins[bin_idx],
@@ -371,7 +282,7 @@ impl RenderModule for SurfaceMaterialModule {
                     args_buffer: fb.mat_args_buf.handle,
                     args_offset: (bin_idx as u64) * 16,
                 },
-                true,
+                false,
             );
         }
 

@@ -246,17 +246,59 @@ impl<'a> SecondaryRecorder<'a> {
     }
 }
 
-/// RDG-computed image barrier translated by RHI Thread into `vkCmdPipelineBarrier2`.
+/// RDG-computed per-subresource image barrier translated by RHI Thread into `vkCmdPipelineBarrier2`.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageBarrierDesc {
     pub image: vk::Image,
     pub aspect: vk::ImageAspectFlags,
+    pub base_mip: u32,
+    pub mip_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
     pub src_stage: vk::PipelineStageFlags2,
     pub src_access: vk::AccessFlags2,
     pub dst_stage: vk::PipelineStageFlags2,
     pub dst_access: vk::AccessFlags2,
     pub old_layout: vk::ImageLayout,
     pub new_layout: vk::ImageLayout,
+}
+
+impl ImageBarrierDesc {
+    #[allow(clippy::too_many_arguments)]
+    pub fn full_range(
+        image: vk::Image,
+        aspect: vk::ImageAspectFlags,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+    ) -> Self {
+        Self {
+            image,
+            aspect,
+            base_mip: 0,
+            mip_count: vk::REMAINING_MIP_LEVELS,
+            base_layer: 0,
+            layer_count: vk::REMAINING_ARRAY_LAYERS,
+            src_stage,
+            src_access,
+            dst_stage,
+            dst_access,
+            old_layout,
+            new_layout,
+        }
+    }
+}
+
+/// Global memory barrier (e.g. Vulkan 1.3 `VK_IMAGE_CREATE_ALIAS_BIT` transient heap aliasing handoff).
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryBarrierDesc {
+    pub src_stage: vk::PipelineStageFlags2,
+    pub src_access: vk::AccessFlags2,
+    pub dst_stage: vk::PipelineStageFlags2,
+    pub dst_access: vk::AccessFlags2,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -272,9 +314,28 @@ pub struct BufferBarrierDesc {
 
 #[derive(Clone, Debug, Default)]
 pub struct BarrierPlan {
+    pub memory_barriers: Vec<MemoryBarrierDesc>,
     pub image_barriers: Vec<ImageBarrierDesc>,
     pub buffer_barriers: Vec<BufferBarrierDesc>,
 }
+
+impl BarrierPlan {
+    pub fn is_empty(&self) -> bool {
+        self.memory_barriers.is_empty()
+            && self.image_barriers.is_empty()
+            && self.buffer_barriers.is_empty()
+    }
+}
+
+/// Target hardware execution queue for an RDG-scheduled submission batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RhiQueueKind {
+    Graphics,
+    AsyncCompute,
+}
+
+/// Maximum GPU-only `VkEvent` slots per frame-in-flight for Vulkan 1.3 Split Barriers (`SetEvent2`/`WaitEvents2`).
+pub const MAX_SPLIT_BARRIER_EVENTS: usize = 32;
 
 #[derive(Clone, Copy)]
 pub struct DynamicAttachmentDesc {
@@ -377,6 +438,30 @@ pub enum CompiledPassSubmit {
         dst: vk::Buffer,
         size: vk::DeviceSize,
     },
+    /// Vulkan 1.3 Split Barrier begin (`vkCmdSetEvent2`, GPU-only `VkEvent`) placed at Producer Epilogue!
+    SetSplitEvent {
+        name: &'static str,
+        event_idx: u32,
+        barriers: BarrierPlan,
+    },
+    /// Vulkan 1.3 Split Barrier end (`vkCmdWaitEvents2`, GPU-only `VkEvent`) placed at Consumer Prologue!
+    WaitSplitEvent {
+        name: &'static str,
+        event_idx: u32,
+        barriers: BarrierPlan,
+    },
+}
+
+/// One GPU hardware queue submission batch produced by the RDG Async Compute Fork/Join scheduler.
+pub struct RhiSubmitBatch {
+    pub queue: RhiQueueKind,
+    pub passes: Vec<CompiledPassSubmit>,
+    /// `(batch_index, wait_stage)` on the opposite hardware queue that this batch must wait for!
+    pub wait_batches: Vec<(usize, vk::PipelineStageFlags2)>,
+    /// True when a later batch on the opposite queue depends on this batch's timeline signal.
+    pub needs_signal: bool,
+    /// Number of Vulkan 1.3 GPU-only split barrier events (`0..MAX_SPLIT_BARRIER_EVENTS`) used in this batch.
+    pub used_split_events: u32,
 }
 
 /// Complete frame execution packet sent from Render Thread to RHI Thread.
@@ -384,8 +469,11 @@ pub struct RhiFramePacket {
     pub frame_index: u64,
     pub transfer_copies: Vec<StagingCopyCmd>,
     pub image_copies: Vec<StagingImageCopyCmd>,
+    /// Legacy single-batch Graphics passes (used when `batches` is empty).
     pub passes: Vec<CompiledPassSubmit>,
-    /// Optional swapchain image index to present after executing `passes`.
+    /// Multi-queue RDG Fork/Join submission batches (`Graphics` || `AsyncCompute`).
+    pub batches: Vec<RhiSubmitBatch>,
+    /// Optional swapchain image index to present after executing `passes`/`batches`.
     pub present_swapchain_image: Option<u32>,
     /// Optional LDR image (`TRANSFER_SRC_OPTIMAL`) to blit into the active `VulkanSwapchain` and present.
     pub present_blit_src: Option<(vk::Image, vk::Extent2D)>,

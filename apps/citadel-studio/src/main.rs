@@ -438,6 +438,7 @@ fn run_benchmark(
     let mut sum_mat_pixels = 0u64;
     let mut sum_bin_pixels = [0u64; 6];
     let mut last_stream = engine_render_core::GpuStreamStats::default();
+    let mut last_rdg = engine_render_core::RdgCompileReport::default();
     let mut last_skel_foliage = 0u32;
     let mut last_voxel_foliage = 0u32;
 
@@ -490,6 +491,7 @@ fn run_benchmark(
             sum_bin_pixels[b] += gs.material_bin_pixels[b] as u64;
         }
         last_stream = gs;
+        last_rdg = out.metrics.rdg.clone();
         last_skel_foliage = out.metrics.skeletal_foliage_entities;
         last_voxel_foliage = out.metrics.voxel_foliage_entities;
     }
@@ -520,6 +522,22 @@ fn run_benchmark(
     println!(
         "Stage Timings   : GT {:.2} ms | RT {:.2} ms | RHI submit {:.2} ms | GPU slot-wait {:.2} ms",
         avg_gt, avg_rt, avg_rhi, avg_gpu_wait
+    );
+    println!(
+        "RDG Compiler    : Passes {}/{} (culled {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}) | SplitEvents {} | MergedRP {} | AsyncCompute {} passes ({} batches) | TransientVRAM Saved {:.2} MiB",
+        last_rdg.executed_passes,
+        last_rdg.total_declared_passes,
+        last_rdg.culled_dead_passes,
+        last_rdg.generated_barriers,
+        last_rdg.generated_image_barriers,
+        last_rdg.generated_buffer_barriers,
+        last_rdg.generated_aliasing_barriers,
+        last_rdg.merged_read_barriers_saved,
+        last_rdg.split_barrier_events,
+        last_rdg.merged_render_passes,
+        last_rdg.async_compute_passes,
+        last_rdg.submit_batches,
+        last_rdg.transient_heap_saved_bytes as f64 / (1024.0 * 1024.0),
     );
     println!("Geometry Load   : {:.2}M tris/frame (main pass) | {:.2}M tris/frame (main + shadow)", avg_tris / 1e6, avg_tris * 2.0 / 1e6);
     println!(

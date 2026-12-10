@@ -1,6 +1,7 @@
 //! GPU Scene Cache, Vulkan 1.3 Dynamic Rendering Pipeline Cache, and Frame Render Targets.
 
 use crate::blackboard::RenderImageResource;
+use crate::rdg::RdgAliasRegion;
 use crate::shaders;
 use crate::snapshot::{
     GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial,
@@ -20,7 +21,7 @@ use engine_assets::{
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_rhi_vulkan::{
     BindlessHeap, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd, StagingRingBuffer,
-    VulkanDevice,
+    TransientMemoryHeap, VulkanDevice, align_up_u64,
 };
 use gpu_allocator::MemoryLocation;
 use std::collections::{HashMap, HashSet};
@@ -518,6 +519,25 @@ impl HiZLayout {
 /// Resolution-dependent render targets registered into `BindlessHeap` once upon resize.
 /// Slim 16 B/px Deferred GBuffer (`GBuf_Albedo` + `GBuf_Normal`, saving 24 B/px vs legacy 40 B/px
 /// by eliminating dead `Visibility_RG32UI` & `GBuf_WorldPos` and reconstructing world pos from `vis64_buf`!).
+/// Exact transient physical memory alias regions for every aliased target in `FrameRenderTargets`.
+/// Passed to `RdgBuilder::register_aliased_image` so RDG validates zero lifetime overlap (including
+/// across Async Compute Fork/Join windows) and synthesizes exact `VkMemoryBarrier2` handoffs!
+#[derive(Clone, Copy, Debug)]
+pub struct TargetAliasRegions {
+    pub gbuf_albedo: RdgAliasRegion,
+    pub hdr_color: RdgAliasRegion,
+    pub ldr_output: RdgAliasRegion,
+    pub raw_direct: RdgAliasRegion,
+    pub vol_fog_raw: RdgAliasRegion,
+    pub bloom_pyramid: RdgAliasRegion,
+    pub shadow_mask: RdgAliasRegion,
+    pub gtao_raw: RdgAliasRegion,
+    pub gtao_filtered: RdgAliasRegion,
+    pub resolved_lighting: RdgAliasRegion,
+    pub raw_indirect: RdgAliasRegion,
+    pub vol_fog_integrated: RdgAliasRegion,
+}
+
 pub struct FrameRenderTargets {
     pub width: u32,
     pub height: u32,
@@ -546,8 +566,10 @@ pub struct FrameRenderTargets {
     pub vol_fog_raw: GpuImage,
     pub vol_fog_integrated: GpuImage,
     pub hdr_color: GpuImage,
-    /// 6-Level Dual-Kawase HDR Bloom Pyramid (`w/2 .. w/64`)
-    pub bloom_mips: [GpuImage; 6],
+    /// Single 6-Mip Dual-Kawase HDR Bloom Pyramid (`w/2 .. w/64`, per-mip subresource tracked in RDG!)
+    pub bloom_pyramid: GpuImage,
+    pub bloom_mip_views: [vk::ImageView; 6],
+    pub bloom_mip_count: u32,
     pub taa_history: [GpuImage; 2],
     pub ldr_output: GpuImage,
     pub readback_rgba8: GpuBuffer,
@@ -560,6 +582,10 @@ pub struct FrameRenderTargets {
     /// Flat BDA Hi-Z pyramid buffer (`mips[0..N]` + camera footer) for Two-Pass Hi-Z Occlusion Culling.
     pub hiz_pyramid_buf: GpuBuffer,
     pub hiz_layout: HiZLayout,
+    pub alias_regions: TargetAliasRegions,
+    pub transient_vram_physical_bytes: u64,
+    pub transient_vram_unaliased_bytes: u64,
+    pub transient_vram_saved_bytes: u64,
     // Fixed bindless descriptor slots for every target
     pub slots: TargetBindlessSlots,
 }
@@ -627,16 +653,7 @@ impl FrameRenderTargets {
             | vk::ImageUsageFlags::STORAGE;
         let compute_s_u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
 
-        let gbuf_albedo = GpuImage::new_2d(
-            Arc::clone(&device),
-            "GBuf_Albedo",
-            w,
-            h,
-            vk::Format::R16G16B16A16_SFLOAT,
-            color_s_u,
-            vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
+        // Persistent / long-lived non-aliased targets
         let gbuf_normal = GpuImage::new_2d(
             Arc::clone(&device),
             "GBuf_Normal",
@@ -747,70 +764,325 @@ impl FrameRenderTargets {
             vk::ImageAspectFlags::COLOR,
             1,
         )?;
+
+        // =========================================================================================
+        // UE 5.7 `FRHITransientResourceAllocator`: 4 Physical VRAM Transient Aliasing Heaps!
+        // Packs 12 lifetime-disjoint full/half/bloom/volfog targets (`VK_IMAGE_CREATE_ALIAS_BIT`)
+        // into 4 shared device-memory blocks (~47% transient RT VRAM saved, validated by RDG!).
+        // =========================================================================================
         let half_w = (w / 2).max(8);
         let half_h = (h / 2).max(8);
-        let gtao_raw = GpuImage::new_2d(
-            Arc::clone(&device),
-            "GtaoRaw_HalfRes",
-            half_w,
-            half_h,
+        let bloom_w = (w >> 1).max(8);
+        let bloom_h = (h >> 1).max(8);
+        let bloom_mip_count = (bloom_w.max(bloom_h).ilog2() + 1).min(6);
+
+        // --- Transient Heap 0 (`RdgTransientHeap_A`): gbuf_albedo [Mat..Light] | hdr_color [Eff..TAA] | ldr_output [TM..Present]
+        let (h_albedo, req_albedo) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "GBuf_Albedo",
+            w,
+            h,
             vk::Format::R16G16B16A16_SFLOAT,
-            compute_s_u,
-            vk::ImageAspectFlags::COLOR,
+            color_s_u,
             1,
         )?;
-        let gtao_filtered = GpuImage::new_2d(
-            Arc::clone(&device),
-            "GtaoFiltered_HalfRes",
-            half_w,
-            half_h,
+        let (h_hdr, req_hdr) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "HdrColor",
+            w,
+            h,
             vk::Format::R16G16B16A16_SFLOAT,
             compute_s_u,
-            vk::ImageAspectFlags::COLOR,
             1,
         )?;
-        let vol_fog_raw = GpuImage::new_2d(
+        let (h_ldr, req_ldr) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "LdrOutput_RGBA8",
+            w,
+            h,
+            vk::Format::R8G8B8A8_UNORM,
+            compute_s_u | vk::ImageUsageFlags::TRANSFER_SRC,
+            1,
+        )?;
+        let heap_a = TransientMemoryHeap::allocate_and_bind_images(
             Arc::clone(&device),
+            "RdgTransientHeap_A",
+            &[(h_albedo, req_albedo, 0), (h_hdr, req_hdr, 0), (h_ldr, req_ldr, 0)],
+        )?;
+        let gbuf_albedo = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "GBuf_Albedo",
+            h_albedo,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_a),
+        )?;
+        let hdr_color = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "HdrColor",
+            h_hdr,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_a),
+        )?;
+        let ldr_output = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "LdrOutput_RGBA8",
+            h_ldr,
+            w,
+            h,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_a),
+        )?;
+
+        // --- Transient Heap 1 (`RdgTransientHeap_B`): raw_direct [Light..Den] | vol_fog_raw [Inj..Int] | bloom_pyramid [Bloom..TM]
+        let (h_raw_dir, req_raw_dir) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "RawDirect",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            1,
+        )?;
+        let (h_vf_raw, req_vf_raw) = GpuImage::create_unbacked_aliased_2d(
+            &device,
             "VolFogRaw_1280x720",
             1280,
             720,
             vk::Format::R16G16B16A16_SFLOAT,
             compute_s_u,
-            vk::ImageAspectFlags::COLOR,
             1,
         )?;
-        let vol_fog_integrated = GpuImage::new_2d(
+        let (h_bloom, req_bloom) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "BloomPyramid_6Mip",
+            bloom_w,
+            bloom_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            bloom_mip_count,
+        )?;
+        let heap_b = TransientMemoryHeap::allocate_and_bind_images(
             Arc::clone(&device),
+            "RdgTransientHeap_B",
+            &[(h_raw_dir, req_raw_dir, 0), (h_vf_raw, req_vf_raw, 0), (h_bloom, req_bloom, 0)],
+        )?;
+        let raw_direct = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "RawDirect",
+            h_raw_dir,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_b),
+        )?;
+        let vol_fog_raw = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "VolFogRaw_1280x720",
+            h_vf_raw,
+            1280,
+            720,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_b),
+        )?;
+        let bloom_pyramid = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "BloomPyramid_6Mip",
+            h_bloom,
+            bloom_w,
+            bloom_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            bloom_mip_count,
+            Arc::clone(&heap_b),
+        )?;
+        let mut bloom_mip_views = [vk::ImageView::null(); 6];
+        for lvl in 0..6u32 {
+            let clamped = lvl.min(bloom_mip_count - 1);
+            bloom_mip_views[lvl as usize] = bloom_pyramid.create_mip_view(clamped)?;
+        }
+
+        // --- Transient Heap 2 (`RdgTransientHeap_C`):
+        //     Disjoint sub-offsets [shadow_mask | gtao_raw | gtao_filtered] (concurrently live in Shadow || AsyncGTAO -> Light)
+        //     aliased cleanly against resolved_lighting [Denoise -> Effects]!
+        let (h_smask, req_smask) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "ShadowMaskSlot",
+            w,
+            h,
+            vk::Format::R16_SFLOAT,
+            compute_s_u,
+            1,
+        )?;
+        let (h_gtao_raw, req_gtao_raw) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "GtaoRaw_HalfRes",
+            half_w,
+            half_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            1,
+        )?;
+        let (h_gtao_filt, req_gtao_filt) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "GtaoFiltered_HalfRes",
+            half_w,
+            half_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            1,
+        )?;
+        let (h_resolved, req_resolved) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "ResolvedLighting",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            1,
+        )?;
+        let off_smask = 0u64;
+        let off_gtao_raw = align_up_u64(off_smask + req_smask.size, req_gtao_raw.alignment);
+        let off_gtao_filt = align_up_u64(off_gtao_raw + req_gtao_raw.size, req_gtao_filt.alignment);
+        let heap_c = TransientMemoryHeap::allocate_and_bind_images(
+            Arc::clone(&device),
+            "RdgTransientHeap_C",
+            &[
+                (h_smask, req_smask, off_smask),
+                (h_gtao_raw, req_gtao_raw, off_gtao_raw),
+                (h_gtao_filt, req_gtao_filt, off_gtao_filt),
+                (h_resolved, req_resolved, 0),
+            ],
+        )?;
+        let shadow_mask = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "ShadowMaskSlot",
+            h_smask,
+            w,
+            h,
+            vk::Format::R16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_c),
+        )?;
+        let gtao_raw = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "GtaoRaw_HalfRes",
+            h_gtao_raw,
+            half_w,
+            half_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_c),
+        )?;
+        let gtao_filtered = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "GtaoFiltered_HalfRes",
+            h_gtao_filt,
+            half_w,
+            half_h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_c),
+        )?;
+        let resolved_lighting = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "ResolvedLighting",
+            h_resolved,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_c),
+        )?;
+
+        // --- Transient Heap 3 (`RdgTransientHeap_D`): raw_indirect [Light..Den] | vol_fog_integrated [Int..Eff]
+        let (h_raw_ind, req_raw_ind) = GpuImage::create_unbacked_aliased_2d(
+            &device,
+            "RawIndirect",
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            compute_s_u,
+            1,
+        )?;
+        let (h_vf_int, req_vf_int) = GpuImage::create_unbacked_aliased_2d(
+            &device,
             "VolFogIntegrated_1280x720",
             1280,
             720,
             vk::Format::R16G16B16A16_SFLOAT,
             compute_s_u,
-            vk::ImageAspectFlags::COLOR,
             1,
         )?;
-        let make_bloom_mip = |lvl: u32| -> Result<GpuImage> {
-            let bw = (w >> (lvl + 1)).max(4);
-            let bh = (h >> (lvl + 1)).max(4);
-            GpuImage::new_2d(
-                Arc::clone(&device),
-                &format!("BloomMip_{lvl}_{bw}x{bh}"),
-                bw,
-                bh,
-                vk::Format::R16G16B16A16_SFLOAT,
-                compute_s_u,
-                vk::ImageAspectFlags::COLOR,
-                1,
-            )
+        let heap_d = TransientMemoryHeap::allocate_and_bind_images(
+            Arc::clone(&device),
+            "RdgTransientHeap_D",
+            &[(h_raw_ind, req_raw_ind, 0), (h_vf_int, req_vf_int, 0)],
+        )?;
+        let raw_indirect = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "RawIndirect",
+            h_raw_ind,
+            w,
+            h,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_d),
+        )?;
+        let vol_fog_integrated = GpuImage::from_bound_aliased_2d(
+            Arc::clone(&device),
+            "VolFogIntegrated_1280x720",
+            h_vf_int,
+            1280,
+            720,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageAspectFlags::COLOR,
+            1,
+            Arc::clone(&heap_d),
+        )?;
+
+        let transient_vram_physical_bytes =
+            heap_a.size_bytes + heap_b.size_bytes + heap_c.size_bytes + heap_d.size_bytes;
+        let transient_vram_unaliased_bytes = heap_a.unaliased_total_bytes
+            + heap_b.unaliased_total_bytes
+            + heap_c.unaliased_total_bytes
+            + heap_d.unaliased_total_bytes;
+        let transient_vram_saved_bytes =
+            transient_vram_unaliased_bytes.saturating_sub(transient_vram_physical_bytes);
+
+        let alias_regions = TargetAliasRegions {
+            gbuf_albedo: RdgAliasRegion { heap_id: 0, byte_start: 0, byte_end: req_albedo.size },
+            hdr_color: RdgAliasRegion { heap_id: 0, byte_start: 0, byte_end: req_hdr.size },
+            ldr_output: RdgAliasRegion { heap_id: 0, byte_start: 0, byte_end: req_ldr.size },
+            raw_direct: RdgAliasRegion { heap_id: 1, byte_start: 0, byte_end: req_raw_dir.size },
+            vol_fog_raw: RdgAliasRegion { heap_id: 1, byte_start: 0, byte_end: req_vf_raw.size },
+            bloom_pyramid: RdgAliasRegion { heap_id: 1, byte_start: 0, byte_end: req_bloom.size },
+            shadow_mask: RdgAliasRegion { heap_id: 2, byte_start: off_smask, byte_end: off_smask + req_smask.size },
+            gtao_raw: RdgAliasRegion { heap_id: 2, byte_start: off_gtao_raw, byte_end: off_gtao_raw + req_gtao_raw.size },
+            gtao_filtered: RdgAliasRegion { heap_id: 2, byte_start: off_gtao_filt, byte_end: off_gtao_filt + req_gtao_filt.size },
+            resolved_lighting: RdgAliasRegion { heap_id: 2, byte_start: 0, byte_end: req_resolved.size },
+            raw_indirect: RdgAliasRegion { heap_id: 3, byte_start: 0, byte_end: req_raw_ind.size },
+            vol_fog_integrated: RdgAliasRegion { heap_id: 3, byte_start: 0, byte_end: req_vf_int.size },
         };
-        let bloom_mips = [
-            make_bloom_mip(0)?,
-            make_bloom_mip(1)?,
-            make_bloom_mip(2)?,
-            make_bloom_mip(3)?,
-            make_bloom_mip(4)?,
-            make_bloom_mip(5)?,
-        ];
+
         let hiz_layout = HiZLayout::for_extent(w, h);
         let vis64_buf = GpuBuffer::new(
             Arc::clone(&device),
@@ -834,56 +1106,6 @@ impl FrameRenderTargets {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
-        let shadow_mask = GpuImage::new_2d(
-            Arc::clone(&device),
-            "ShadowMaskSlot",
-            w,
-            h,
-            vk::Format::R16_SFLOAT,
-            compute_s_u,
-            vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
-        let raw_direct = GpuImage::new_2d(
-            Arc::clone(&device),
-            "RawDirect",
-            w,
-            h,
-            vk::Format::R16G16B16A16_SFLOAT,
-            compute_s_u,
-            vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
-        let raw_indirect = GpuImage::new_2d(
-            Arc::clone(&device),
-            "RawIndirect",
-            w,
-            h,
-            vk::Format::R16G16B16A16_SFLOAT,
-            compute_s_u,
-            vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
-        let resolved_lighting = GpuImage::new_2d(
-            Arc::clone(&device),
-            "ResolvedLighting",
-            w,
-            h,
-            vk::Format::R16G16B16A16_SFLOAT,
-            compute_s_u,
-            vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
-        let hdr_color = GpuImage::new_2d(
-            Arc::clone(&device),
-            "HdrColor",
-            w,
-            h,
-            vk::Format::R16G16B16A16_SFLOAT,
-            compute_s_u,
-            vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
         let taa0 = GpuImage::new_2d(
             Arc::clone(&device),
             "TaaHistory_0",
@@ -901,16 +1123,6 @@ impl FrameRenderTargets {
             h,
             vk::Format::R16G16B16A16_SFLOAT,
             compute_s_u,
-            vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
-        let ldr_output = GpuImage::new_2d(
-            Arc::clone(&device),
-            "LdrOutput_RGBA8",
-            w,
-            h,
-            vk::Format::R8G8B8A8_UNORM,
-            compute_s_u | vk::ImageUsageFlags::TRANSFER_SRC,
             vk::ImageAspectFlags::COLOR,
             1,
         )?;
@@ -969,20 +1181,20 @@ impl FrameRenderTargets {
             hdr_s: bindless.register_sampled_image(hdr_color.view, ro),
             hdr_u: bindless.register_storage_image(hdr_color.view),
             bloom_s: [
-                bindless.register_sampled_image(bloom_mips[0].view, ro),
-                bindless.register_sampled_image(bloom_mips[1].view, ro),
-                bindless.register_sampled_image(bloom_mips[2].view, ro),
-                bindless.register_sampled_image(bloom_mips[3].view, ro),
-                bindless.register_sampled_image(bloom_mips[4].view, ro),
-                bindless.register_sampled_image(bloom_mips[5].view, ro),
+                bindless.register_sampled_image(bloom_mip_views[0], ro),
+                bindless.register_sampled_image(bloom_mip_views[1], ro),
+                bindless.register_sampled_image(bloom_mip_views[2], ro),
+                bindless.register_sampled_image(bloom_mip_views[3], ro),
+                bindless.register_sampled_image(bloom_mip_views[4], ro),
+                bindless.register_sampled_image(bloom_mip_views[5], ro),
             ],
             bloom_u: [
-                bindless.register_storage_image(bloom_mips[0].view),
-                bindless.register_storage_image(bloom_mips[1].view),
-                bindless.register_storage_image(bloom_mips[2].view),
-                bindless.register_storage_image(bloom_mips[3].view),
-                bindless.register_storage_image(bloom_mips[4].view),
-                bindless.register_storage_image(bloom_mips[5].view),
+                bindless.register_storage_image(bloom_mip_views[0]),
+                bindless.register_storage_image(bloom_mip_views[1]),
+                bindless.register_storage_image(bloom_mip_views[2]),
+                bindless.register_storage_image(bloom_mip_views[3]),
+                bindless.register_storage_image(bloom_mip_views[4]),
+                bindless.register_storage_image(bloom_mip_views[5]),
             ],
             taa_s: [
                 bindless.register_sampled_image(taa0.view, ro),
@@ -1050,7 +1262,9 @@ impl FrameRenderTargets {
             vol_fog_raw,
             vol_fog_integrated,
             hdr_color,
-            bloom_mips,
+            bloom_pyramid,
+            bloom_mip_views,
+            bloom_mip_count,
             taa_history: [taa0, taa1],
             ldr_output,
             readback_rgba8,
@@ -1058,6 +1272,10 @@ impl FrameRenderTargets {
             shading_mask_buf,
             hiz_pyramid_buf,
             hiz_layout,
+            alias_regions,
+            transient_vram_physical_bytes,
+            transient_vram_unaliased_bytes,
+            transient_vram_saved_bytes,
             slots,
         })
     }
@@ -1069,8 +1287,19 @@ impl FrameRenderTargets {
             format: img.format,
             aspect: img.aspect,
             extent: img.extent,
+            mip_levels: img.mip_levels,
             sampled_slot,
             storage_slot,
+        }
+    }
+}
+
+impl Drop for FrameRenderTargets {
+    fn drop(&mut self) {
+        for &v in &self.bloom_mip_views {
+            if v != vk::ImageView::null() {
+                unsafe { self.bloom_pyramid.device.device.destroy_image_view(v, None) };
+            }
         }
     }
 }

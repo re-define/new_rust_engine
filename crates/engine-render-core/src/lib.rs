@@ -29,7 +29,10 @@ pub use modules::{
     DenoiseMode, DenoiserBackend, LightingAlgorithm, ModularRenderPipeline, PostProcessStage,
     RenderConfig, RenderModule, RenderStage, ShadowAlgorithm,
 };
-pub use rdg::{RdgBuildContext, RdgBuilder, RdgCompileReport, RdgImageId, RdgPassKind, RdgUsage};
+pub use rdg::{
+    RdgAliasRegion, RdgBufferId, RdgBufferUsage, RdgBuildContext, RdgBuilder, RdgCompileReport,
+    RdgImageAccess, RdgImageId, RdgPassKind, RdgQueue, RdgUsage,
+};
 pub use snapshot::{
     CameraSnapshot, ExtractedRenderItem, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
     GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuSkinVertex,

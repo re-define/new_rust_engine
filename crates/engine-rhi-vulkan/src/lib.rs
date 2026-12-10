@@ -17,13 +17,14 @@ pub mod swapchain;
 pub use ash::vk;
 pub use commands::{
     BarrierPlan, BufferBarrierDesc, CompiledPassSubmit, DynamicAttachmentDesc,
-    DynamicRenderingPassDesc, ImageBarrierDesc, RhiFramePacket, SecondaryRecorder,
-    StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, WorkerCommandPools,
+    DynamicRenderingPassDesc, ImageBarrierDesc, MAX_SPLIT_BARRIER_EVENTS, MemoryBarrierDesc,
+    RhiFramePacket, RhiQueueKind, RhiSubmitBatch, SecondaryRecorder, StagingCopyCmd,
+    StagingImageCopyCmd, StagingImageRegion, WorkerCommandPools,
 };
 pub use device::{MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice};
 pub use resources::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, PageLease, StagingAllocation,
-    StagingRingBuffer,
+    StagingRingBuffer, TransientMemoryHeap, align_up_u64,
 };
 pub use rhi_thread::{RhiStats, RhiThread, RhiThreadHandle};
 pub use swapchain::VulkanSwapchain;

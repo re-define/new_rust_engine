@@ -5,7 +5,8 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DenoiserBackend, RdgBuilder, RdgPassKind, RdgUsage, RenderBlackboard, modules::ModuleBuildEnv,
+    DenoiserBackend, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
+    RenderBlackboard, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
@@ -60,14 +61,17 @@ impl DenoiserBackend for RelaxAtrousDenoiser {
             _pad0: 0,
         };
 
-        rdg.add_pass(
+        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        rdg.add_pass_full(
             "DenoiseAtrousPass",
+            RdgQueue::Graphics,
             vec![
-                (dir_id, RdgUsage::ShaderSampledRead),
-                (ind_id, RdgUsage::ShaderSampledRead),
-                (nrm_id, RdgUsage::ShaderSampledRead),
-                (out_id, RdgUsage::ComputeStorageWrite),
+                RdgImageAccess::all(dir_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(ind_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(out_id, RdgUsage::ComputeStorageWrite),
             ],
+            vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.denoise_atrous,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),
