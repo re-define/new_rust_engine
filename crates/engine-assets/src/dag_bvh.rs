@@ -1092,6 +1092,7 @@ fn voxelize_group_triangles_sggx(
         p: [Vec3; 3],
         nrm: Vec3,
         area: f32,
+        uvs: [Vec2; 3],
         uv: Vec2,
         ao: f32,
         cls: f32,
@@ -1112,12 +1113,15 @@ fn voxelize_group_triangles_sggx(
         let raw_n = if area > 1e-5 { cross.normalize() } else { Vec3::Y };
         let nrm = if raw_n.y < -0.25 { -raw_n } else { raw_n };
 
+        let mut tri_uvs = [Vec2::ZERO; 3];
         let mut uv_avg = Vec2::ZERO;
         let mut bones = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
         for k in 0..3 {
             let vi = t[k] as usize;
             if let Some(&uv) = mesh.uvs.get(vi) {
-                uv_avg += Vec2::from_array(uv) * (1.0 / 3.0);
+                let v2 = Vec2::from_array(uv);
+                tri_uvs[k] = v2;
+                uv_avg += v2 * (1.0 / 3.0);
             }
             if has_skin {
                 let jj = mesh.joints[vi];
@@ -1148,6 +1152,7 @@ fn voxelize_group_triangles_sggx(
             p,
             nrm,
             area,
+            uvs: tri_uvs,
             uv: uv_avg,
             ao,
             cls,
@@ -1221,19 +1226,26 @@ fn voxelize_group_triangles_sggx(
 
         let mut ndf = Sggx::ZERO;
         let mut avg_nrm = Vec3::ZERO;
-        let mut uv_sum = Vec2::ZERO;
+        let mut rep_uv = Vec2::ZERO;
+        let mut best_tri_area = -1.0f32;
+        let mut hit_rep_uv: Option<(f32, Vec2)> = None;
         let mut ao_sum = 0.0f32;
         let mut cls_sum = 0.0f32;
         let mut bone_votes = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
         let mut area_sum = 0.0f32;
 
         // 1. Seed baseline area-weighted surface distribution from overlapping triangles
+        //    (UE 5.7 `Cluster.cpp:1961`: NEVER average UVs across disconnected UV islands! Pick single
+        //    representative triangle / ray-hit barycentric UV so textured voxels keep exact needle/bark color!)
         for &ti in t_list {
             let tri = &tri_infos[ti];
             let w = tri.area;
             ndf.add_normal(tri.nrm, w * 0.35);
             avg_nrm += tri.nrm * (w * 0.35);
-            uv_sum += tri.uv * w;
+            if w > best_tri_area {
+                best_tri_area = w;
+                rep_uv = tri.uv;
+            }
             ao_sum += tri.ao * w;
             cls_sum += tri.cls * w;
             for b in 0..MAX_CLUSTER_BONE_INFLUENCES {
@@ -1255,23 +1267,29 @@ fn voxelize_group_triangles_sggx(
             let orig = cell_center - rdir * ray_half + tan_u * jx + tan_v * jy;
 
             let mut best_t = ray_half * 2.0;
-            let mut hit_ti: Option<usize> = None;
+            let mut hit_res: Option<(usize, f32, f32)> = None;
             let step = (t_list.len() / 64).max(1);
             let mut idx_t = 0usize;
             while idx_t < t_list.len() {
                 let ti = t_list[idx_t];
                 let tri = &tri_infos[ti];
-                if let Some((t, _, _)) = intersect_ray_tri(orig, rdir, tri.p[0], tri.p[1], tri.p[2], best_t) {
+                if let Some((t, bu, bv)) = intersect_ray_tri(orig, rdir, tri.p[0], tri.p[1], tri.p[2], best_t) {
                     best_t = t;
-                    hit_ti = Some(ti);
+                    hit_res = Some((ti, bu, bv));
                 }
                 idx_t += step;
             }
-            if let Some(ti) = hit_ti {
+            if let Some((ti, bu, bv)) = hit_res {
                 let tri = &tri_infos[ti];
                 ray_hits += 1;
                 ndf.add_normal(tri.nrm, 1.0);
                 avg_nrm += tri.nrm;
+                // Record exact barycentric hit UV of the dominant (largest-area) ray-hit triangle!
+                let bw = (1.0 - bu - bv).max(0.0);
+                let exact_uv = tri.uvs[0] * bw + tri.uvs[1] * bu + tri.uvs[2] * bv;
+                if hit_rep_uv.map_or(true, |(prev_a, _)| tri.area > prev_a) {
+                    hit_rep_uv = Some((tri.area, exact_uv));
+                }
             }
         }
 
@@ -1284,6 +1302,7 @@ fn voxelize_group_triangles_sggx(
         } else {
             (area_cov * 0.65).clamp(0.10, 0.75)
         };
+        let final_uv = hit_rep_uv.map_or(rep_uv, |(_, u)| u);
 
         grid.insert(
             g,
@@ -1293,7 +1312,7 @@ fn voxelize_group_triangles_sggx(
                 ndf,
                 avg_nrm_dir: if avg_nrm.length_squared() > 1e-6 { avg_nrm.normalize() } else { Vec3::Y },
                 coverage,
-                uv: uv_sum * inv_area,
+                uv: final_uv,
                 ao: (ao_sum * inv_area).clamp(0.24, 1.0),
                 cls: (cls_sum * inv_area).clamp(0.0, 1.0),
                 bone_votes,
@@ -1318,7 +1337,7 @@ fn voxelize_group_child_voxels_sggx(
 ) -> (HashMap<[i32; 3], DagVoxel>, Vec<DagVoxel>) {
     let vs = voxel_size.max(0.006);
     let inv_vs = 1.0 / vs;
-    let mut accum: HashMap<[i32; 3], (DagVoxel, f32, f32)> = HashMap::new(); // (voxel, trans_prod, w_sum)
+    let mut accum: HashMap<[i32; 3], (DagVoxel, f32, f32, f32)> = HashMap::new(); // (voxel, trans_prod, w_sum, best_uv_w)
 
     for cv in child_voxels {
         let half = cv.size * 0.5;
@@ -1350,8 +1369,8 @@ fn voxelize_group_child_voxels_sggx(
                     // Fractional overlap contribution of child voxel inside this coarser parent voxel
                     let child_frac = (ov_vol / child_vol).clamp(0.0, 1.0);
                     let vol_ratio = (ov_vol / parent_vol).clamp(0.0, 1.0);
-                    // Preserve projected cross-sectional coverage (`vol_ratio^(2/3)` matches surface-area scaling!)
-                    let proj_cov = (cv.coverage * vol_ratio.powf(0.6667) * 1.45).clamp(0.02, 0.96);
+                    // Preserve projected cross-sectional coverage without inflating coarser silhouette volume!
+                    let proj_cov = (cv.coverage * vol_ratio.powf(0.6667) * 1.15).clamp(0.02, 0.96);
                     let attr_w = cv.coverage * child_frac;
 
                     let entry = accum.entry([gx, gy, gz]).or_insert_with(|| {
@@ -1362,18 +1381,24 @@ fn voxelize_group_child_voxels_sggx(
                                 ndf: Sggx::ZERO,
                                 avg_nrm_dir: Vec3::ZERO,
                                 coverage: 0.0,
-                                uv: Vec2::ZERO,
+                                uv: cv.uv,
                                 ao: 0.0,
                                 cls: 0.0,
                                 bone_votes: [0.0; MAX_CLUSTER_BONE_INFLUENCES],
                             },
                             1.0,
                             0.0,
+                            -1.0,
                         )
                     });
                     entry.0.ndf.add_weighted(cv.ndf, attr_w);
                     entry.0.avg_nrm_dir += cv.avg_nrm_dir * attr_w;
-                    entry.0.uv += cv.uv * attr_w;
+                    // UE 5.7 discrete representative UV propagation: pick dominant child voxel's exact UV
+                    // instead of averaging across UV islands (prevents distant trees drifting toward atlas center!)
+                    if attr_w > entry.3 {
+                        entry.3 = attr_w;
+                        entry.0.uv = cv.uv;
+                    }
                     entry.0.ao += cv.ao * attr_w;
                     entry.0.cls += cv.cls * attr_w;
                     for b in 0..MAX_CLUSTER_BONE_INFLUENCES {
@@ -1387,9 +1412,8 @@ fn voxelize_group_child_voxels_sggx(
     }
 
     let mut grid: HashMap<[i32; 3], DagVoxel> = HashMap::with_capacity(accum.len());
-    for (g, (mut v, trans_prod, w_sum)) in accum {
+    for (g, (mut v, trans_prod, w_sum, _)) in accum {
         let inv_w = 1.0 / w_sum.max(1e-6);
-        v.uv *= inv_w;
         v.ao = (v.ao * inv_w).clamp(0.24, 1.0);
         v.cls = (v.cls * inv_w).clamp(0.0, 1.0);
         v.avg_nrm_dir = if v.avg_nrm_dir.length_squared() > 1e-6 {
@@ -1977,11 +2001,11 @@ pub fn bake_mesh_dag_bvh(
                         target_voxels = ((combined_tris.len() * 2) / 5).clamp(24, 128);
                         // Scale-invariant voxel size relative to mesh height (`mesh_ext_y`): balanced for
                         // 0.8m ferns, 1.0–1.3m photogrammetry saplings scaled 14×, AND 8.7–18m tall conifers!
-                        let min_vs = (mesh_ext_y * 0.015).max(0.012);
-                        let max_init_vs = (mesh_ext_y * 0.075).max(0.035);
+                        let min_vs = (mesh_ext_y * 0.012).max(0.010);
+                        let max_init_vs = (mesh_ext_y * 0.062).max(0.032);
                         cand_voxel_size = (0.75 * (group_area / target_voxels as f32).sqrt())
                             .max(g_max_err * 0.92)
-                            .max((g_sphere[3] * 0.055).max(min_vs))
+                            .max((g_sphere[3] * 0.045).max(min_vs))
                             .min(max_init_vs);
                         // Official UE competition: switch this cluster group to Voxels when QEM can't
                         // simplify cleanly, when QEM error exceeds `VoxelSize`, or once past LOD 1!
@@ -2011,7 +2035,7 @@ pub fn bake_mesh_dag_bvh(
                             made_progress = true;
                             has_voxel_bricks = true;
                             let new_err = (g_max_err * 1.45 + mesh_ext_y * 0.0022)
-                                .max(cand_voxel_size * 0.38)
+                                .max(cand_voxel_size * 0.62)
                                 .max(g_sphere[3] * 0.015);
                             for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                                 parent_sphere = merge_spheres(parent_sphere, vsph);
@@ -2082,9 +2106,9 @@ pub fn bake_mesh_dag_bvh(
                     // Re-voxelizes child voxels + preserved `extra_voxels` into coarser SGGX bricks!
                     // =========================================================================
                     let max_root_vs = (mesh_ext_y * 0.115).max(0.055);
-                    let next_vs = (max_child_vox_size * 1.68)
-                        .max(g_max_err * 1.25)
-                        .max(mesh_ext_y * 0.018)
+                    let next_vs = (max_child_vox_size * 1.52)
+                        .max(g_max_err * 1.20)
+                        .max(mesh_ext_y * 0.016)
                         .min(max_root_vs);
                     let target_vox = (combined_voxels.len() / 3).clamp(12, 56);
                     let (vgrid, extra_vox) =
@@ -2098,7 +2122,7 @@ pub fn bake_mesh_dag_bvh(
                     if !v_parts.is_empty() {
                         made_progress = true;
                         has_voxel_bricks = true;
-                        let new_err = (g_max_err * 1.72 + mesh_ext_y * 0.003).max(next_vs * 0.42);
+                        let new_err = (g_max_err * 1.58 + mesh_ext_y * 0.003).max(next_vs * 0.62);
                         for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                             parent_sphere = merge_spheres(parent_sphere, vsph);
                         }
@@ -2276,7 +2300,7 @@ pub fn bake_mesh_dag_bvh(
 
 /// Magic & version for canonical offline Unified Tri+Voxel SGGX Cluster DAG archives (`.ndag`).
 pub const DAG_BINARY_MAGIC: [u8; 4] = *b"NDAG";
-pub const DAG_BINARY_VERSION: u32 = 6;
+pub const DAG_BINARY_VERSION: u32 = 7;
 
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]

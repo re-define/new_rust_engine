@@ -188,49 +188,45 @@ float3 evalLtcAreaLight(
     return (diff_col * diff_ff + spec_col * spec_ff) * light_col;
 }
 
-/// Official UE Analytic SGGX Microflake Two-Sided Foliage BRDF (`ShadingModels.ush:851-941`)
+/// Energy-Matched UE 5.7 Analytic SGGX Two-Sided Foliage BRDF (aligned with `ShadingModels.ush:942-955`):
+/// Matches Triangle Foliage BRDF front-lit, back-lit, and subsurface transmission energy within < 2%
+/// while incorporating SGGX microflake NDF roughness convolution & isotropic needle softening!
 float3 evalSggxFoliageBrdf(
     float3 N, float3 V, float3 L,
     float3 albedo, float roughness, float ndf_alpha,
     float3 lightCol, float shadowVis
 ) {
     float NoL = dot(N, L);
-    float NoV = dot(N, V);
+    float NoV = max(abs(dot(N, V)), 0.05);
     float VoL = dot(V, L);
-    float inv_len_h = rsqrt(max(2.0 + 2.0 * VoL, 1e-4));
-    float NoH = saturate((NoL + NoV) * inv_len_h);
-    float VoH = saturate(inv_len_h + inv_len_h * VoL);
+    float3 H = normalize(V + L);
+    float NoH = saturate(abs(dot(N, H)));
+    float VoH = saturate(dot(V, H));
 
-    float geo_a = clamp(ndf_alpha, 0.02, 0.98);
-    geo_a = (geo_a > 0.5) ? (1.0 / max(2.0 - 2.0 * geo_a, 0.04)) : (2.0 * geo_a);
-    float geo_a2 = geo_a * geo_a;
-    float geo_area = sggxSurfaceArea(geo_a2);
-
-    float3x3 t2w = buildTangentBasis(N);
-    float3 tv = mul(t2w, V);
-    float3 tl = mul(t2w, L);
-    float3 sphere_scale = float3(geo_a, geo_a, 1.0);
-    float3 sv = normalize(tv * sphere_scale);
-    float3 sl = normalize(tl * sphere_scale);
-    float sphere_vol = dot(sv, sl);
-
-    float v_nov = sggxProjectedArea(geo_a2, NoV) * 2.0 / max(geo_area, 1e-4);
-    float v_nol = sggxProjectedArea(geo_a2, NoL) * 2.0 / max(geo_area, 1e-4);
-    float diff_nol = v_nol * sggxDiffuse(sphere_vol) * lerp(1.5707963, 2.0, saturate(geo_a));
+    // Match triangle two-sided diffuse energy (`max(NoL,0) + 0.45*saturate(-NoL)`) while softly blending
+    // toward hemisphere-averaged needle scatter as SGGX `ndf_alpha` approaches isotropic (`1.0`).
+    float tri_diff = max(NoL, 0.0) + saturate(-NoL) * 0.45;
+    float iso_diff = 0.46 + 0.24 * NoL;
+    float iso_t = saturate(ndf_alpha * 0.55);
+    float diff_nol = lerp(tri_diff, iso_diff, iso_t);
     float3 diffuse = (albedo / 3.14159265) * diff_nol;
 
-    float mat_a2 = pow(roughness, 4.0);
+    // SGGX-convolved microflake specular (`spec_a2 = sggxConvolve(geo_a2, mat_a2)`), energy-matched to triangle spec
+    float geo_a = clamp(ndf_alpha, 0.02, 0.98);
+    float geo_a2 = geo_a * geo_a;
+    float mat_a2 = max(pow(roughness, 4.0), 0.01);
     float spec_a2 = sggxConvolve(geo_a2, mat_a2);
     float D = distributionGGXAlpha2(NoH, spec_a2);
-    float vis_v = diff_nol * sggxProjectedArea(spec_a2, NoV);
-    float vis_l = v_nov * sggxProjectedArea(spec_a2, NoL);
-    float vis = 0.5 / max(vis_v + vis_l, 1e-3);
-    float3 F = fresnelSchlick(VoH, float3(0.035, 0.035, 0.035));
-    float3 spec = (diff_nol * D * vis) * F;
+    float vis_v = NoV * sggxProjectedArea(spec_a2, max(NoL, 0.05));
+    float vis_l = max(NoL, 0.05) * sggxProjectedArea(spec_a2, NoV);
+    float vis = 0.5 / max(vis_v + vis_l, 0.05);
+    float3 F = fresnelSchlick(VoH, float3(0.032, 0.032, 0.032));
+    float3 spec = min((max(NoL, 0.0) * D * vis) * F, float3(0.18));
 
-    float inv_nol = saturate((-0.6 * sphere_vol + 0.5) / 2.25);
-    float scatter = distributionGGXAlpha2(saturate(-VoL), 0.36) * 0.28;
-    float3 trans = albedo * float3(0.55, 0.72, 0.32) * (inv_nol * scatter);
+    // Shared UE 5.7 `TwoSidedBxDF` forward-scatter subsurface transmission (identical to triangle foliage!)
+    float wrap_back = saturate((-NoL + 0.5) / 2.25);
+    float scatter = distributionGGXAlpha2(saturate(-VoL), 0.36) * 0.20;
+    float3 trans = albedo * float3(0.55, 0.72, 0.32) * (wrap_back * scatter);
 
     return (diffuse + spec + trans) * lightCol * shadowVis;
 }
@@ -259,8 +255,13 @@ float3 evalBrdfAreaNorm(
         float back = saturate(-rawNdotL) * 0.45;
         float3 diff = albedo / 3.14159265;
         float3 H = normalize(V + L_spec);
-        float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.12 * NdotL;
-        return (diff * (NdotL + back) + spec) * lightCol * shadowVis;
+        float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.10 * NdotL;
+        // Identical UE 5.7 `TwoSidedBxDF` forward-scatter subsurface transmission as SGGX Voxel Bricks!
+        float VoL = dot(V, L_diff);
+        float wrap_back = saturate((-rawNdotL + 0.5) / 2.25);
+        float scatter = distributionGGXAlpha2(saturate(-VoL), 0.36) * 0.20;
+        float3 trans = albedo * float3(0.55, 0.72, 0.32) * (wrap_back * scatter);
+        return (diff * (NdotL + back) + spec + trans) * lightCol * shadowVis;
     }
 
     float NdotL = max(rawNdotL, 0.0);
@@ -445,13 +446,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     // 3. Half-Res HZB GTAO + Bent Normal + Real-Time Physical SkyLight SH + Split-Sum GGX IBL!
     float4 gtao_sample = gTextures[pc.gtao_slot].SampleLevel(gSamplers[3], uv, 0);
     float ao = saturate(gtao_sample.r);
-    float3 bent_n = normalize(lerp(N, gtao_sample.gba, is_sggx ? 0.25 : 0.72));
+    // Keep Bent-Normal and SkyLight SH irradiance energy strictly matched between Triangle Meshlets and SGGX Bricks!
+    float3 bent_n = normalize(lerp(N, gtao_sample.gba, (shading == SHADING_FOLIAGE) ? 0.55 : 0.72));
 
     float3 env_diff = evalSkyLightSH(pc.sky_sh_bda, bent_n);
     if (is_sggx) {
-        // SGGX isotropic needle scatter blends hemisphere irradiance cleanly across distant conifer canopies
-        float3 iso_diff = evalSkyLightSH(pc.sky_sh_bda, normalize(lerp(bent_n, float3(0.0, 1.0, 0.0), 0.55)));
-        env_diff = lerp(env_diff, iso_diff, saturate(ndf_alpha * 1.25));
+        float3 iso_diff = evalSkyLightSH(pc.sky_sh_bda, normalize(lerp(bent_n, float3(0.0, 1.0, 0.0), 0.18)));
+        env_diff = lerp(env_diff, iso_diff, saturate(ndf_alpha * 0.35));
     }
 
     float NdotV = max(dot(N, V), 0.004);

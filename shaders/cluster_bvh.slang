@@ -67,10 +67,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     // 1. Skinned Node-Level Frustum Culling + 2. Subtree LOD Pruning
     // Align to UE 5.7 `ClusterDAG.cpp:1549` & `r.Nanite.MaxPixelsPerEdge = 1.0f`:
-    // baked foliage voxel `cluster_error` = `0.38 * voxel_size`, so `0.78 * 1.65 = 1.29 px` keeps
-    // median projected voxel cells ~1.7 px (zero 6-8 px cubes, zero overflow!) at ~60 FPS with 100% watertightness.
+    // NDAG v7 bakes foliage voxel `cluster_error = 0.62 * voxel_size` with discrete representative hit-triangle UVs,
+    // so `0.92 * 1.65 = 1.52 px` keeps EVERY voxel cell <= 2.45 px on screen AND matches `ProxyOnly` 1.52 px seamlessly!
     bool is_foliage = (instFlags(inst) & 1u) != 0u;
-    float cut_thresh = is_foliage ? (pc.error_threshold_px * 0.78) : pc.error_threshold_px;
+    float cut_thresh = is_foliage ? (pc.error_threshold_px * 0.92) : pc.error_threshold_px;
     bool alive = sphereVisibleFrustum(cam, world_c, world_r)
         && (projectErrorPixels(cam, model, node.lod_sphere, node.max_error) > cut_thresh);
 

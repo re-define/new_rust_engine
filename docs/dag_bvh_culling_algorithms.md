@@ -88,7 +88,7 @@ flowchart TB
 | **`GpuVoxelCell`** | **16 B** | `uv_ao_cls[2]`（26 邻域体素 AO + 材质类）、`packed_normal`（`snorm8x3` 拟合 SGGX 对称轴 + `unorm8` SGGX `ndf_alpha`）、`exposed_mask`（6 面暴露掩码 6-bit + `coverage` 8-bit + `uv.xy` 各 9-bit 量化） |
 | **`GpuClusterAsset`** | **96 B** | 单资产 BDA 总表：9 个 64-bit 设备地址（`bvh`/`groups`/`meshlets`/`vertices`/`meshlet_verts`/`meshlet_tris`/`bricks`/`cells`/`bone_influences`）+ 计数与 `bvh_depth` |
 
-### 2.2 离线 `NDAG` v6 二进制格式（`dag_bvh.rs`）
+### 2.2 离线 `NDAG` v7 二进制格式（`dag_bvh.rs`）
 
 内容寻址文件名遵循 `assets/baked_dag/dag_<hash16>.ndag`，哈希由 64-bit FNV-1a 覆盖 `DAG_BINARY_MAGIC ("NDAG")`、`DAG_BINARY_VERSION (6)`、`is_foliage` 以及 `positions`/`indices`/`uvs`/`joints`/`weights` 全部几何与蒙皮字节，确保跨场景完全一致的资产（如 `silver_wolf`、`dragon`、`.clod` 植被）自动 100% 磁盘去重：
 
@@ -271,7 +271,7 @@ fn build_rec(groups, group_boxes, ids, allow_lod_split) -> BuildNode {
 2. **O(1) 根体素簇检测**：
    - 由于 `bake_mesh_dag_bvh` 严格按 LOD 升序发射组，根组必然位于 `groups[]` 尾部。着色器仅扫描最后最多 8 个组（`root_start = max(group_count - 8, 0)`）即可 O(1) 确认 `has_voxel_root`，彻底消除对 1,800+ 组高精树的线性扫描。
 3. **主视角双路分流**：
-   - **路径 1A（`ProxyOnly` 远景 SGGX 快路径，660m–2,050m）**：若实例带有 `HLOD_PROXY` 标记（`flags & 8`）且存在根体素簇，**完全跳过 BVH8 遍历**，仅扫描最后 `<= 24` 个粗体素组，按 `PROXY_VOXEL_THRESH_PX = 1.40` 直接切割并将 SGGX 体素簇推入 `cluster_candidates_buf`（`args[19]`，容量 `2,097,152`）。
+   - **路径 1A（`ProxyOnly` 远景 SGGX 快路径，660m–2,050m）**：若实例带有 `HLOD_PROXY` 标记（`flags & 8`）且存在根体素簇，**完全跳过 BVH8 遍历**，仅扫描最后 `<= 24` 个粗体素组，按 `PROXY_VOXEL_THRESH_PX = 1.52`（与 `LoadedDormant` 植被阈值 `0.92 × 1.65 = 1.52 px` 严格齐平，660m 分块边界零跳变）直接切割并将 SGGX 体素簇推入 `cluster_candidates_buf`（`args[19]`，容量 `2,097,152`）。
    - **路径 1B（近/中景完整实例）**：对所有 `vis_main && !main_via_proxy_voxels` 实例执行 Subgroup 聚合（`WaveActiveCountBits` / `WavePrefixCountBits` + 仅首活跃 Lane 执行 1 次 `InterlockedAdd(args[3])`），将 `(inst_idx, 0)` 写入 `bvh_nodes_a_buf`（容量 `1,048,576`）作为 BVH Level 0 种子。
 4. **阴影双轨发射**：
    - **植被近/远双级联 SGGX 体素砖阴影**：将 `MAX_BRICK_JOBS = 524,288` 槽的 `shadow_far_bricks_buf` 均分为两半（各 `262,144` WG，最多承载 `2,097,152` 阴影体素砖/级联，零原子竞争溢出）：
@@ -288,7 +288,7 @@ Render Thread 根据当前场景最大树深 `bvh_levels = max_scene_bvh_depth.c
      $$\text{node\_job\_idx} = \text{groupID}.x \times 8 + \lfloor \text{gtid}.x / 8 \rfloor, \qquad \text{lane} = \text{gtid}.x \bmod 8$$
 2. **四级节点剪枝**：
    - `skinBvhNodeBounds` 实时计算蒙皮后世界包围球 `(world_c, world_r)`。
-   - **视锥 + 子树误差剪枝**：`sphereVisibleFrustum && projectErrorPixels(node.lod_sphere, node.max_error) > cut_thresh`（硬表面 `T = 1.65 px`；植被对齐 UE 5.7 `ClusterDAG.cpp:1549` & `r.Nanite.MaxPixelsPerEdge = 1.0f`，因离线烘焙 `cluster_error = 0.38 * voxel_size`，取 `cut_thresh = 0.78 * 1.65 = 1.29 px`，保证中远景体素单元清晰细腻而不退化为粗方块）。
+   - **视锥 + 子树误差剪枝**：`sphereVisibleFrustum && projectErrorPixels(node.lod_sphere, node.max_error) > cut_thresh`（硬表面 `T = 1.65 px`；植被在 `NDAG` v7 中将体素误差烘焙为 `0.62 * voxel_size` 且采用 UE 5.7 离散代表命中三角形 UV，运行期取 `cut_thresh = 0.92 * 1.65 = 1.52 px`，使所有体素单元严格保持 `<= 2.45 px` 并与 660m `ProxyOnly` 阈值无缝衔接）。
    - **节点级双趟 Hi-Z 遮挡剔除**：仅在底部 3 层（`bvh_levels - lvl <= 3`）开启，确保 Pass 2 的 3 步恢复（`ClusterBvhRecover0/1/2`）必定能将所有被延迟的内部节点完整展开至叶节点！Pass 1 被 `sphereOccludedByHiZ(..., use_prev_rebase=true)` 判遮的内部节点经 Wave 聚合写入 `bvh_deferred_buf`（`args[112..116]`）。
    - **存活内部节点下钻**：Wave 聚合写入下一级 Ping-Pong 缓冲并更新下一级 `publishComputeIndirect`。
 3. **叶节点无裂缝 DAG 切割 + 流式驻留兜底**：
@@ -351,4 +351,4 @@ Render Thread 根据当前场景最大树深 `bvh_levels = max_scene_bvh_depth.c
 | **2. 高精树远景队列溢出裁掉帆船船体** | ① 初始体素误差取 `1.35×voxel_size` 过高，导致 685k 树 229m 内都留在 LOD 0（5,442 簇/树）；② 纯空间 BVH 混入粗级 `∞` 误差破坏剪枝 | ① 改为符合 Nyquist 半体素半径的 `0.38×voxel_size` 误差梯度；② `build_bvh8` 升级为**单层根部 LOD 分桶 BVH8**；③ 自适应 BVH 遍历扩展至 **1–8 层** | BVH8 访问量骤降 **3.6×**，DAG 组降 **3.5×**，船体与密林完整渲染 |
 | **3. 高精树近景阴影三角形爆炸** | `has_voxel_root` 植被近级联（±100m）沿三角路径吐出全部 LOD 0 针叶（单树 5,442 簇） | 在 `cluster_instances` + `brick_shadow_mesh` 落地 UE 5.7 **近/远双级联体素砖阴影**（共享缓冲双半区，独立 `args[128..132]` 避免与 BVH 恢复槽位冲突） | 近景植被阴影工作量降 **360×**，Vulkan Validation Layer **0 错误** |
 | **4. 中距离体素砖硬件光栅开销偏高** | 6.5–11.5 px 细体素砖落入 HW `brick_mesh` 触发 2×2 Quad 辅助像素开销 | 将 SW/HW 体素砖分流阈值由 `6.5 px` 调优至 `11.5 px`，充分发挥 64 深度桶早停优势 | 深度桶 Early-Z 拒绝率 **86.7%–88.6%**，Hi-Z 净剔除 **55.7%** |
-| **5. Kovir 森林几何逐帧闪烁与中景块状感** | ① 植被体素 DDA 存在多余屏幕白噪声 `rnd<=op` + 宽幅抖动 LOD 带 + `12×12` SW 砖裁剪；② 重负载镜头 `shadow_far_bricks`（`531k` 砖 > `65k` WG）、`Cand`（`1.12M` > `1.05M`）、`SWBr`（`2.12M` > `2.10M`）原子竞争随机丢簇；③ `Bloom` 与 `CAS` 在 Pre-TAA 原始抖动图上采样 + `0.001..0.999` 裁掉四边 2px；④ `1.15×` 过松阈值使中景体素单元达 5–8px | 对照 UE 5.7 源码彻底重构：① 取消植被屏幕抖动带与白噪声抛硬币，补齐 `NaniteRasterizer.usf:1268` `0.04` 掠射偏置、`+31` SW 砖盒与固定槽 `0..768` 植被风场蒙皮表；② 仿 `NaniteShared.cpp` 分离 `MAX_CLUSTERS=2M / MAX_VISIBLE_TRIS=524k / MAX_BRICK_JOBS=524k / MAX_SOFT_BRICKS=3M` 零溢出队列并收紧植被阈值至 `0.78×`；③ 按 `PostProcessing.cpp` + `TSRColorSpace.ush` 重排为 **`TAA(LinearToGCS) → Exposure → Bloom → Post-TAA CAS → ACES`** | 1080p 闪烁审计暴降 **97.8%**（`valdrest_steady_sun` `0.84% -> 0.02%`，严重 `>22/255` `0.09% -> 0.00%` 仅 19 px；`valdrest_moving_sun` `0.89% -> 0.02%`），全场景零队列溢出、零块状伪影、Vulkan 校验 **0 错误**，Kovir **53.0 FPS** / Skybridge **124.3 FPS** / Citadel **112.3 FPS** |
+| **5. Kovir 森林几何逐帧闪烁与三角↔体素渐变断层** | ① 植被体素 DDA 存在多余屏幕白噪声 `rnd<=op` + 宽幅抖动 LOD 带 + `12×12` SW 砖裁剪；② 重负载镜头 `shadow_far_bricks`/`Cand`/`SWBr` 原子竞争溢出随机丢簇；③ `Bloom`/`CAS` 在 Pre-TAA 原始抖动图采样 + `0.001..0.999` 裁边；④ 贴图体素额外乘 `vox_ao`（骤暗 45%）、跨 UV 岛线性平均拉偏色彩、法线翻转导致霜雪突变、不透明球 `sggxDiffuse` 与 55% 天顶 IBL 破坏三角↔体素能量连续性 | 对照 UE 5.7 源码彻底重构：① 取消植被屏幕抖动带与白噪声抛硬币，补齐 `NaniteRasterizer.usf:1268` `0.04` 掠射偏置与 `+31` SW 砖盒；② 仿 `NaniteShared.cpp` 扩容零溢出队列（`2M/524k/524k/3M`）；③ 按 `PostProcessing.cpp` + `TSRColorSpace.ush` 重排为 **`TAA(LinearToGCS) → Exposure → Bloom → Post-TAA CAS → ACES`**；④ 升级 `NDAG` v7 仿 `Cluster.cpp:1961` 改用主命中三角形精确重心 UV 与离散主权重子体素 UV 继承、`0.62×voxel_size` 误差与 `1.52×` 柔和粗化步幅；⑤ 移除贴图体素假 `vox_ao` 与法线翻转、校准 `g_step` Mip 梯度，并按 `ShadingModels.ush:942` 严格统一三角面与 SGGX 体素双面光照、透射与 SH IBL 能量 | 1080p 闪烁审计暴降 **97.6%**（`valdrest_steady_sun` `0.84% -> 0.02%` 仅 345 px，严重 `>22/255` **`0.00%` 仅 13 px**），三角↔体素全山坡无明暗/色偏/轮廓断层，BVH8 节点再降 23%，Vulkan 校验 **0 错误**，Kovir **54.5 FPS** / Skybridge **117.1 FPS** / Citadel **112.5 FPS** |

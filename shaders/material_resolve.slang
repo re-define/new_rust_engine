@@ -307,17 +307,17 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
 
         float3 local_n;
         unpackNormalAndSggx(vc.packed_normal, local_n, vox_ndf_alpha);
+        // Preserve world-space SGGX symmetry axis without view-flipping `wn.y` upside-down
+        // (keeps altitude frost dusting & SkyLight SH irradiance seamless with Triangle meshlets!).
         wn = normalize(mul((float3x3)curr_model, local_n));
-        if (dot(wn, -world_pos) < 0.0) {
-            wn = -wn;
-        }
         vox_ao = clamp(vc.uv_ao_cls.x, 0.24, 1.0);
         vox_cls = saturate(vc.uv_ao_cls.y);
         uv = unpackVoxelUv(vc.exposed_mask);
 
         float dist = max(length(world_pos), 1.0);
         float px_per_cell = (br.origin_size.w * 0.5 * float(pc.height) * abs(cam.proj[1][1])) / dist;
-        float g_step = clamp(0.12 / max(px_per_cell, 0.25), 0.002, 0.15);
+        // Match voxel texture mip gradient closely to Triangle meshlet `ddx_uv` across the LOD seam!
+        float g_step = clamp(0.014 / max(px_per_cell, 0.35), 0.0015, 0.035);
         ddx_uv = float2(g_step, 0.0);
         ddy_uv = float2(0.0, g_step);
 
@@ -490,24 +490,23 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             if (mat.tex_slots.x != 0xFFFFFFFFu) {
                 albedo *= vtSampleColorGrad(vf, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
             }
-            if (is_voxel_brick) {
-                albedo *= vox_ao;
-            }
             if (mat.tex_slots.w != 0xFFFFFFFFu) {
                 GpuVtDescriptor orm_d;
                 float4 orm = vtSampleGradEx(vf, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias, false, orm_d);
                 albedo *= lerp(1.0, orm.r, 0.65);
                 roughness = clamp(roughness * orm.g, 0.08, 0.98);
             }
+            // Compute Nordic altitude frost from un-perturbed geometric normal BEFORE triangle normal map
+            // so Triangle Meshlets and SGGX Voxel Bricks receive identical snow/frost dusting across the seam!
+            float geo_ny = wn.y;
             if (mat.tex_slots.z != 0xFFFFFFFFu && !is_voxel_brick) {
                 float3 nmap = vtSampleNormalGrad(vf, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
                 wn = perturbNormalAnalytic(wn, ddx_wp, ddy_wp, ddx_uv, ddy_uv, nmap);
             }
             if (alpine_biome) {
-                // Organic altitude-aware Nordic frost/snow dusting on sky-facing upper boughs of textured photogrammetry conifers!
                 float frost_alt = smoothstep(32.0, 96.0, abs_wp.y);
                 float frost_n = vnoise2(abs_wp.xz * 0.09 + float2(abs_wp.y * 0.14, 0.0));
-                float frost_w = frost_alt * smoothstep(0.42, 0.85, wn.y + (frost_n - 0.5) * 0.28) * mpc.foliage_bark_frost.w;
+                float frost_w = frost_alt * smoothstep(0.42, 0.85, geo_ny + (frost_n - 0.5) * 0.28) * mpc.foliage_bark_frost.w;
                 albedo = lerp(albedo, mpc.snow_tint_rough.rgb * 0.88, saturate(frost_w * 0.65));
                 roughness = lerp(roughness, 0.52, saturate(frost_w * 0.65));
             }
@@ -562,7 +561,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             if (mat.tex_slots.x != 0xFFFFFFFFu) {
                 albedo *= vtSampleColorGrad(vf, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
             }
-            if (is_voxel_brick) {
+            if (is_voxel_brick && mat.tex_slots.x == 0xFFFFFFFFu) {
                 albedo *= vox_ao;
             }
             if (mat.tex_slots.w != 0xFFFFFFFFu) {

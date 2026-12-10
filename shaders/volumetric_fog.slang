@@ -140,10 +140,11 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
         float h_decay = exp(-max(abs_pos.y - 4.0, 0.0) * 0.012);
         density = 0.00018 + 0.00062 * h_decay;
         float band = exp(-pow((abs_pos.y - 125.0) / 48.0, 2.0));
-        if (band > 0.05 && ray_t > 120.0) {
+        float mist_dist = smoothstep(95.0, 185.0, ray_t);
+        if (band > 0.05 && mist_dist > 0.001) {
             float t_anim = cam.camera_world_pos.w;
             float n = vnoise3(abs_pos * float3(0.0038, 0.011, 0.0038) + float3(t_anim * 0.012, 0.0, -t_anim * 0.008));
-            density += saturate((n - 0.52) * 3.0) * band * 0.0022;
+            density += saturate((n - 0.52) * 3.0) * band * mist_dist * 0.0022;
         }
         albedo = float3(0.68, 0.80, 0.90);
     }
