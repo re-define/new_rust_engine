@@ -191,6 +191,9 @@ impl VulkanDevice {
             .multi_draw_indirect(true)
             .draw_indirect_first_instance(true);
 
+        let mut features11 =
+            vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
             .buffer_device_address(true)
@@ -208,7 +211,8 @@ impl VulkanDevice {
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
-            .maintenance4(true);
+            .maintenance4(true)
+            .shader_demote_to_helper_invocation(true);
 
         let mut mesh_shader_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
             .mesh_shader(true)
@@ -216,6 +220,7 @@ impl VulkanDevice {
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
             .features(features10)
+            .push_next(&mut features11)
             .push_next(&mut features12)
             .push_next(&mut features13);
         if mesh_shader_supported {

@@ -1,20 +1,13 @@
 //! Official UE 5.7+ Per-Pixel Material Shading Binning Module (`RenderModule`).
 //!
-//! Directly ported from UE `ue5-main` (`NaniteShadeBinning.usf` + `ComputeShaderOutputCommon.ush`):
-//! 1. `Vis64ReadyForMaterialBarrier`: synchronizes HW Fragment + Compute SW `vis64_buf` writes.
-//! 2. `MaterialBinCountPass` (`material_bin_count.slang`, `SHADING_BIN_COUNT`):
-//!    - Walks canonical `vis64_buf` in 2D Morton Z-Order (`decodeMorton2D`), clears Sky GBuffer
-//!      outputs immediately, and counts EXACT pixels per Shading Bin (`0..5`) via Wave Scalarization.
-//! 3. `MaterialBinReservePass` (`material_bin_reserve.slang`, `SHADING_BIN_RESERVE`, 1 WG):
-//!    - Computes exclusive prefix sum over `mat_bin_meta[0..5].pixel_count` -> allocates contiguous
-//!      `[range_start, range_start + pixel_count)` slices inside flat `mat_pixel_list[]` (`uint[W*H]`)
-//!      and writes exact `VkDispatchIndirectCommand(ceil(pixel_count / 64), 1, 1)` into `mat_args[]`!
-//! 4. `MaterialBinScatterPass` (`material_bin_scatter.slang`, `SHADING_BIN_SCATTER`):
-//!    - Walks `vis64_buf` in 2D Morton Z-Order and wave-scalarizes packed `(px.y << 16) | px.x`
-//!      pixel coordinates into `mat_pixel_list[range_start + slot]`.
-//! 5. 6× `ComputeIndirect` `MaterialShadeBin_*` (`material_resolve.slang`, `[numthreads(64,1,1)]`):
-//!    - 100.0% active SIMD lanes per shading bin (ZERO wasted tile lanes! ZERO overdraw!), dual-frame
-//!      skeletal motion vectors, `TSGGX` Normal Distribution GBuffer export, and VirtualTexture sampling!
+//! P0/P1 Upgrades:
+//! - Slim 16 B/px Deferred GBuffer (`GBuf_Albedo` + `GBuf_Normal` with Octahedral Normal & SGGX alpha,
+//!   zero `GBuf_WorldPos` -> 60% bandwidth reduction!).
+//! - Cached 4-bit/pixel `ShadingMask` (`0.5 B/px`, 8 uints / 8×8 tile) written in `MaterialBinCountPass`
+//!   so `MaterialBinScatterPass` runs in O(1) without re-chasing VisBuffer/Instance/Material pointers!
+//! - 6× Compile-Time Specialized Per-Bin SPIR-V PSOs (`material_resolve_bins[0..6]`) eliminating cross-bin
+//!   branch bloat & VGPR register pressure!
+//! - GPU Hash-Table Deduplicated SVT Feedback (`svt_feedback_hash_buf` -> `svt_feedback_compact_buf`)!
 
 use anyhow::Result;
 use ash::vk;
@@ -34,8 +27,8 @@ struct MaterialBinPush {
     max_shaded_pixels: u32,
     out_albedo_u: u32,
     out_normal_u: u32,
-    out_pos_u: u32,
     out_motion_u: u32,
+    tiles_x: u32,
     _pad0: u32,
 }
 const _: () = assert!(std::mem::size_of::<MaterialBinPush>() == 40);
@@ -59,8 +52,8 @@ struct MaterialResolvePush {
     bin_id: u32,
     out_albedo_u: u32,
     out_normal_u: u32,
-    out_pos_u: u32,
     out_motion_u: u32,
+    _pad0: u32,
 }
 const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 40);
 
@@ -89,17 +82,17 @@ impl RenderModule for SurfaceMaterialModule {
     ) -> Result<()> {
         let alb_id = bb.gbuf_albedo.expect("gbuf_albedo registered");
         let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
-        let pos_id = bb.gbuf_pos.expect("gbuf_pos registered");
         let mot_id = bb.motion_vectors.expect("motion_vectors registered");
 
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let fb = &env.gpu_scene.frame_bufs[slot];
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
+        let tiles_x = w.div_ceil(8);
+        let tiles_y = h.div_ceil(8);
 
         let out_albedo_u = rdg.image_info(alb_id).storage_slot;
         let out_normal_u = rdg.image_info(nrm_id).storage_slot;
-        let out_pos_u = rdg.image_info(pos_id).storage_slot;
         let out_motion_u = rdg.image_info(mot_id).storage_slot;
         let vis_frame_bda = fb.vis_frame_buf.device_address;
         let max_shaded_pixels = GpuSceneCache::MAX_SHADED_PIXELS as u32;
@@ -114,8 +107,25 @@ impl RenderModule for SurfaceMaterialModule {
             dst_access,
         };
 
-        // 0. Ensure ALL Visibility Buffer writers (HW Fragment + Depth-Bucketed SW Brick Rasterizer)
-        //    and all visibility job tables are visible to Per-Pixel Material Binning!
+        // 0. Clear GPU SVT feedback hash-table & compacted unique-key buffer + synchronize Vis64 writers!
+        rdg.add_pass(
+            "ClearSvtFeedbackHash",
+            vec![],
+            RdgPassKind::FillBuffer {
+                buffer: fb.svt_feedback_hash_buf.handle,
+                value: 0,
+            },
+            true,
+        );
+        rdg.add_pass(
+            "ClearSvtFeedbackCompact",
+            vec![],
+            RdgPassKind::FillBuffer {
+                buffer: fb.svt_feedback_compact_buf.handle,
+                value: 0,
+            },
+            true,
+        );
         rdg.add_pass(
             "Vis64ReadyForMaterialBarrier",
             vec![],
@@ -130,6 +140,26 @@ impl RenderModule for SurfaceMaterialModule {
                         src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
                         dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
                         dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+                    },
+                    BufferBarrierDesc {
+                        buffer: fb.svt_feedback_hash_buf.handle,
+                        offset: 0,
+                        size: vk::WHOLE_SIZE,
+                        src_stage: vk::PipelineStageFlags2::TRANSFER,
+                        src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    },
+                    BufferBarrierDesc {
+                        buffer: fb.svt_feedback_compact_buf.handle,
+                        offset: 0,
+                        size: vk::WHOLE_SIZE,
+                        src_stage: vk::PipelineStageFlags2::TRANSFER,
+                        src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
                     },
                     make_cs_bar(
                         fb.visible_main_buf.handle,
@@ -148,6 +178,16 @@ impl RenderModule for SurfaceMaterialModule {
                     ),
                     make_cs_bar(
                         fb.cluster_vis_pass2_buf.handle,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_STORAGE_READ,
+                    ),
+                    make_cs_bar(
+                        fb.cluster_soft_tri_pass1_buf.handle,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_STORAGE_READ,
+                    ),
+                    make_cs_bar(
+                        fb.cluster_soft_tri_pass2_buf.handle,
                         vk::PipelineStageFlags2::COMPUTE_SHADER,
                         vk::AccessFlags2::SHADER_STORAGE_READ,
                     ),
@@ -183,24 +223,23 @@ impl RenderModule for SurfaceMaterialModule {
             max_shaded_pixels,
             out_albedo_u,
             out_normal_u,
-            out_pos_u,
             out_motion_u,
+            tiles_x,
             _pad0: 0,
         };
 
-        // 1. Official UE Pass 1: `SHADING_BIN_COUNT` (Morton Z-Order + Wave Scalarization + Sky Clear)
+        // 1. Official UE Pass 1: `SHADING_BIN_COUNT` (Morton Z-Order + 4-bit ShadingMask + Sky Clear)
         rdg.add_pass(
             "MaterialBinCountPass",
             vec![
                 (alb_id, RdgUsage::ComputeStorageWrite),
                 (nrm_id, RdgUsage::ComputeStorageWrite),
-                (pos_id, RdgUsage::ComputeStorageWrite),
                 (mot_id, RdgUsage::ComputeStorageWrite),
             ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_count,
                 push_constants: bytemuck::bytes_of(&bin_pc).to_vec(),
-                groups: [w.div_ceil(8), h.div_ceil(8), 1],
+                groups: [tiles_x, tiles_y, 1],
             },
             true,
         );
@@ -209,11 +248,19 @@ impl RenderModule for SurfaceMaterialModule {
             "MaterialCountToReserveBarrier",
             vec![],
             RdgPassKind::BufferBarrier {
-                barriers: vec![make_cs_bar(
-                    fb.mat_bin_meta_buf.handle,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                )],
+                barriers: vec![
+                    make_cs_bar(
+                        fb.mat_bin_meta_buf.handle,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_STORAGE_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    ),
+                    make_cs_bar(
+                        env.gpu_scene.targets.shading_mask_buf.handle,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        vk::AccessFlags2::SHADER_STORAGE_READ,
+                    ),
+                ],
             },
             true,
         );
@@ -258,14 +305,14 @@ impl RenderModule for SurfaceMaterialModule {
             true,
         );
 
-        // 3. Official UE Pass 3: `SHADING_BIN_SCATTER` (Morton Z-Order wave-scalarized per-pixel scatter!)
+        // 3. Official UE Pass 3: `SHADING_BIN_SCATTER` (O(1) cached 4-bit ShadingMask read + Wave Scalarization!)
         rdg.add_pass(
             "MaterialBinScatterPass",
             vec![],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_scatter,
                 push_constants: bytemuck::bytes_of(&bin_pc).to_vec(),
-                groups: [w.div_ceil(8), h.div_ceil(8), 1],
+                groups: [tiles_x, tiles_y, 1],
             },
             true,
         );
@@ -290,7 +337,7 @@ impl RenderModule for SurfaceMaterialModule {
             true,
         );
 
-        // 4. 6× Per-Pixel Indirect Material Shading Dispatches (100% SIMD wave occupancy — ZERO wasted lanes!)
+        // 4. 6× Compile-Time Specialized Per-Bin Indirect Material Shading Dispatches!
         const BIN_NAMES: [&str; 6] = [
             "MaterialShadeBin_Pbr",
             "MaterialShadeBin_Toon",
@@ -308,19 +355,18 @@ impl RenderModule for SurfaceMaterialModule {
                 bin_id: bin_idx as u32,
                 out_albedo_u,
                 out_normal_u,
-                out_pos_u,
                 out_motion_u,
+                _pad0: 0,
             };
             rdg.add_pass(
                 pass_name,
                 vec![
                     (alb_id, RdgUsage::ComputeStorageWrite),
                     (nrm_id, RdgUsage::ComputeStorageWrite),
-                    (pos_id, RdgUsage::ComputeStorageWrite),
                     (mot_id, RdgUsage::ComputeStorageWrite),
                 ],
                 RdgPassKind::ComputeIndirect {
-                    pipeline: env.gpu_scene.pipelines.material_resolve,
+                    pipeline: env.gpu_scene.pipelines.material_resolve_bins[bin_idx],
                     push_constants: bytemuck::bytes_of(&res_pc).to_vec(),
                     args_buffer: fb.mat_args_buf.handle,
                     args_offset: (bin_idx as u64) * 16,

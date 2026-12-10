@@ -15,15 +15,35 @@
 [[vk::binding(1, 0)]] RWTexture2D<float4> gStorageImages[];
 [[vk::binding(2, 0)]] SamplerState gSamplers[];
 
+// Slim 24-byte static vertex (`80 B -> 24 B`, 70% VRAM & bandwidth reduction!)
+// Skinning attributes (`joints_u8x4`, `weights_u8x4`) live in an optional 8B `GpuSkinVertex` side-stream!
 struct VertexData {
-    float3 pos;
-    float _p0;
-    float3 normal;
-    float _p1;
-    float2 uv;
-    float2 _p2;
-    uint4 joints;
-    float4 weights;
+    float3 pos;        // 12 B
+    uint   oct_normal; // 4 B (`snorm16x2` octahedral encoded unit normal -> 0.003 deg precision!)
+    float2 uv;         // 8 B (full f32 UV for zero shimmer on 4K/tiled terrain)
+};
+
+// Optional 8-byte skinning side-stream allocated ONLY for skinned meshes (`mesh.skin_verts_bda != 0`)!
+struct GpuSkinVertex {
+    uint joints_u8x4;  // 4 × u8 bone indices (`0..255`)
+    uint weights_u8x4; // 4 × u8 normalized weights (sum == 255)
+};
+
+// 40-byte persistent Mesh Table Entry (`mesh_table_buf[4096]` in GpuOnly VRAM)
+struct GpuMeshTableEntry {
+    uint64_t vertex_bda;
+    uint64_t skin_verts_bda;    // 0 if static / unskinned
+    uint64_t index_bda;
+    uint64_t cluster_asset_bda; // 0 if traditional VS/FS mesh
+    uint     mesh_flags;        // bit 0: INDEX_U16, bit 1: FOLIAGE_VOXEL_DAG
+    uint     index_count;
+};
+
+// 48-byte dynamic-only previous-frame affine transform (`prev_models_buf`, allocated ONLY for moving entities!)
+struct GpuPrevModel {
+    float4 row0;
+    float4 row1;
+    float4 row2;
 };
 
 struct GpuCamera {
@@ -41,6 +61,11 @@ struct GpuCamera {
     float4 sky_and_exposure;   // xyz: zenith tint, w: exposure_ev
     uint4 screen_and_counts;   // x: width, y: height, z: light_count, w: frame_index
     float4 jitter_and_flags;   // xy: jitter_uv, z: taa_blend, w: denoise_mode
+    float4 scene_origin_delta; // xyz: (camera_world_pos - persistent_scene_origin), w: max_bvh_depth
+    uint64_t mesh_table_bda;   // Persistent `GpuMeshTableEntry[4096]`
+    uint64_t prev_models_bda;  // Dynamic-only `GpuPrevModel[]`
+    uint64_t page_residency_bda;// Streaming `.pages` unit residency bitmask (`uint[1024]`)
+    uint64_t _cam_pad0;
 };
 
 struct GpuLight {
@@ -58,25 +83,112 @@ struct GpuMaterial {
     uint4 extra_slots;         // x: detail_a (snow), y: detail_b (red cliff), z: detail_c (forest), w: flags (bit0: double_sided, bit1: alpine_biome)
 };
 
+// Slim 96-byte persistent `GpuOnly` GPUScene Instance (`224 B -> 96 B`, 57% reduction!)
+// Updated sparsely via `gpu_scene_scatter.slang`!
 struct GpuDrawInstance {
-    float4x4 model;            // camera-relative
-    float4x4 prev_model;       // previous frame camera-relative
-    float4 tint;               // linear RGBA multiplier
-    float4 bounds_sphere;      // xyz: camera-relative world center, w: world bounding radius
-    uint64_t vertex_bda;
-    uint64_t index_bda;        // BDA of uint32[] (for Visibility Buffer triangle vertex fetch!)
-    uint64_t cluster_asset_bda;// 0 = traditional draw, non-zero = BDA of GpuClusterAsset
-    uint material_idx;
-    uint entity_id_lo;
-    uint tags_lo;
-    uint skin_offset;          // Current-frame bone base in `skins_buf` (0xFFFFFFFF = unskinned)
-    uint skin_count;
-    uint flags;                // bit0: foliage, bit1: water, bit2: outline, bit3: proxy, bit4: cast_shadow, bit5: far_shadow
-    uint batch_idx;            // GPU indirect draw batch index
-    uint batch_base_instance;  // base slice into visible_indices[]
-    uint prev_skin_offset;     // Previous-frame bone base in `skins_buf` (exact skeletal velocity!)
-    uint _pad1;
+    float4 model_row0;       // xyz + tx relative to LWC `scene_origin`
+    float4 model_row1;       // xyz + ty relative to LWC `scene_origin`
+    float4 model_row2;       // xyz + tz relative to LWC `scene_origin`
+    float4 bounds_sphere;    // xyz relative to LWC `scene_origin`, w: world bounding radius
+    uint   tint_packed;      // unorm8x4 linear RGBA tint
+    uint   mesh_idx;         // index into `cam.mesh_table_bda`
+    uint   material_idx;     // index into persistent `material_table_buf`
+    uint   prev_model_idx;   // index into `cam.prev_models_bda` (`0xFFFFFFFF` = static!)
+    uint   skin_offset;      // Current-frame bone base in `skins_buf` (`0xFFFFFFFF` = unskinned)
+    uint   prev_skin_offset; // Previous-frame bone base in `skins_buf`
+    uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count, bit 24: CLUSTER_LOD, bit 31: TOMBSTONE
+    uint   batch_and_base;   // bits 0..11: batch_idx (0..4095), bits 12..31: batch_base_instance (0..1M)
 };
+
+// 112-byte dirty patch record consumed by `gpu_scene_scatter.slang`
+struct GpuInstancePatch {
+    uint dst_slot;
+    uint _p0;
+    uint _p1;
+    uint _p2;
+    GpuDrawInstance inst;
+};
+
+static const uint INST_FLAG_TOMBSTONE   = 1u << 31;
+static const uint INST_FLAG_CLUSTER_LOD = 1u << 24;
+static const uint MESH_FLAG_INDEX_U16   = 1u << 0;
+
+uint instFlags(GpuDrawInstance inst)        { return inst.flags_and_skin & 0xFFFFu; }
+uint instSkinCount(GpuDrawInstance inst)    { return (inst.flags_and_skin >> 16u) & 0xFFu; }
+bool instIsTombstone(GpuDrawInstance inst)  { return (inst.flags_and_skin & INST_FLAG_TOMBSTONE) != 0u; }
+bool instIsClusterLod(GpuDrawInstance inst) { return (inst.flags_and_skin & INST_FLAG_CLUSTER_LOD) != 0u; }
+uint instBatchIdx(GpuDrawInstance inst)     { return inst.batch_and_base & 0xFFFu; }
+uint instBatchBase(GpuDrawInstance inst)    { return (inst.batch_and_base >> 12u) & 0xFFFFFu; }
+
+float4 instTint(GpuDrawInstance inst) {
+    return float4(
+        float(inst.tint_packed & 0xFFu),
+        float((inst.tint_packed >> 8u) & 0xFFu),
+        float((inst.tint_packed >> 16u) & 0xFFu),
+        float((inst.tint_packed >> 24u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+GpuMeshTableEntry instMesh(GpuDrawInstance inst, GpuCamera cam) {
+    return ((GpuMeshTableEntry*)cam.mesh_table_bda)[inst.mesh_idx];
+}
+
+float4x4 instModelRel(GpuDrawInstance inst, GpuCamera cam) {
+    return float4x4(
+        float4(inst.model_row0.xyz, inst.model_row0.w - cam.scene_origin_delta.x),
+        float4(inst.model_row1.xyz, inst.model_row1.w - cam.scene_origin_delta.y),
+        float4(inst.model_row2.xyz, inst.model_row2.w - cam.scene_origin_delta.z),
+        float4(0.0, 0.0, 0.0, 1.0)
+    );
+}
+
+float4x4 instPrevModelRel(GpuDrawInstance inst, GpuCamera cam) {
+    if (inst.prev_model_idx != 0xFFFFFFFFu && cam.prev_models_bda != 0) {
+        GpuPrevModel pm = ((GpuPrevModel*)cam.prev_models_bda)[inst.prev_model_idx];
+        return float4x4(pm.row0, pm.row1, pm.row2, float4(0.0, 0.0, 0.0, 1.0));
+    }
+    return instModelRel(inst, cam);
+}
+
+float3 instBoundsCenterRel(GpuDrawInstance inst, GpuCamera cam) {
+    return inst.bounds_sphere.xyz - cam.scene_origin_delta.xyz;
+}
+
+uint loadMeshIndex(GpuMeshTableEntry mesh, uint idx) {
+    if ((mesh.mesh_flags & MESH_FLAG_INDEX_U16) != 0u) {
+        uint word = ((uint*)mesh.index_bda)[idx >> 1u];
+        return (word >> ((idx & 1u) * 16u)) & 0xFFFFu;
+    }
+    return ((uint*)mesh.index_bda)[idx];
+}
+
+void unpackSkinVertex(uint64_t skin_verts_bda, uint v_idx, out uint4 out_joints, out float4 out_weights) {
+    if (skin_verts_bda == 0) {
+        out_joints = uint4(0u);
+        out_weights = float4(0.0);
+        return;
+    }
+    GpuSkinVertex sv = ((GpuSkinVertex*)skin_verts_bda)[v_idx];
+    out_joints = uint4(
+        sv.joints_u8x4 & 0xFFu,
+        (sv.joints_u8x4 >> 8u) & 0xFFu,
+        (sv.joints_u8x4 >> 16u) & 0xFFu,
+        (sv.joints_u8x4 >> 24u) & 0xFFu
+    );
+    out_weights = float4(
+        float(sv.weights_u8x4 & 0xFFu),
+        float((sv.weights_u8x4 >> 8u) & 0xFFu),
+        float((sv.weights_u8x4 >> 16u) & 0xFFu),
+        float((sv.weights_u8x4 >> 24u) & 0xFFu)
+    ) * (1.0 / 255.0);
+}
+
+/// Check live streaming `.pages` residency bitmask (ancestor-closed DAG gating!).
+bool isPageUnitResident(GpuCamera cam, uint page_unit_id) {
+    if (page_unit_id == 0xFFFFFFFFu || cam.page_residency_bda == 0) return true;
+    uint word = ((uint*)cam.page_residency_bda)[(page_unit_id >> 5u) & 1023u];
+    return (word & (1u << (page_unit_id & 31u))) != 0u;
+}
 
 static const uint TAG_OUTLINE       = 1u << 26;
 static const uint TAG_VOXEL_FOLIAGE = 1u << 28;
@@ -106,15 +218,16 @@ struct GpuShadingBinMeta {
 // UE 5.7 Canonical 64-Bit Visibility Buffer (`UVisBuffer64`) ABI
 // High 32 bits: asuint(reverse_z_depth) -> single InterlockedMax = Depth + Vis!
 // Low  32 bits: vis_id:
-//   kind 0b00: DAG Cluster Meshlet Triangle (pass:1, slot:22, tri:7)
+//   kind 0b00: DAG Cluster Meshlet Triangle (pass:1, slot:22 [bit21 = SW micro-tri!], tri:7)
 //   kind 0b01: 4×4×4 Voxel Brick Cell HW/SW (pass:1, soft:1, job:19, b:3, bit:6)
-//   kind 0b10: Traditional Mesh Triangle    (pass:1, trad_slot:16, prim:13)
+//   kind 0b10: Traditional Mesh Triangle    (pass:1, trad_slot:13 [8,192 draws], prim:16 [65,536 tris!])
 //   kind 0b11: Cartoon Outline Hull         (inst_idx:30)
 // =============================================================================
 static const uint VIS_KIND_DAG_TRI  = 0u;
 static const uint VIS_KIND_BRICK    = 1u;
 static const uint VIS_KIND_TRAD_TRI = 2u;
 static const uint VIS_KIND_OUTLINE  = 3u;
+static const uint VIS_DAG_SOFT_BIT  = 0x200000u;
 
 uint64_t packVis64(float reverse_z_depth, uint vis_id) {
     return (uint64_t(asuint(reverse_z_depth)) << 32ull) | uint64_t(vis_id);
@@ -139,8 +252,8 @@ uint packVisBrick(uint pass_bit, uint is_soft, uint job_slot, uint b_idx, uint c
 uint packVisTradTri(uint pass_bit, uint trad_vis_slot, uint prim_id) {
     return (VIS_KIND_TRAD_TRI << 30u)
          | ((pass_bit & 1u) << 29u)
-         | ((trad_vis_slot & 0xFFFFu) << 13u)
-         | (prim_id & 0x1FFFu);
+         | ((trad_vis_slot & 0x1FFFu) << 16u)
+         | (prim_id & 0xFFFFu);
 }
 
 uint packVisOutline(uint inst_idx) {
@@ -164,7 +277,111 @@ void unpackNormalAndSggx(uint packed, out float3 out_nrm, out float out_ndf_alph
     out_ndf_alpha = clamp(float((packed >> 24u) & 0xFFu) / 255.0, 0.01, 0.99);
 }
 
-/// 160-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture BDA descriptor table.
+/// 128-byte UE-style Material Parameter Collection (MPC) driving global biome/weather/SVT tuning.
+struct GpuMaterialParamCollection {
+    float4 terrain_scales;     // x: rock, y: ground, z: snow, w: snow_alt_min
+    float4 terrain_snow;       // x: snow_alt_max, y: snow_cov, z: cliff_vein_str, w: normal_str_rock
+    float4 snow_tint_rough;    // rgb: snow_tint, w: snow_roughness
+    float4 cliff_tint_wetness; // rgb: red_cliff_tint, w: global_wetness
+    float4 water_deep_speed;   // rgb: water_deep_color, w: wave_speed_scale
+    float4 water_foam_params;  // rgb: water_foam_color, w: foam_strength
+    float4 foliage_bark_frost; // rgb: bark_color, w: frost_blend
+    float4 misc_globals;       // x: foliage_var_str, y: emitter_boost, z: svt_mip_bias, w: jitter_seed
+};
+
+// =============================================================================
+// Slim 16 B/px Deferred GBuffer Packing (Octahedral Normal + SGGX Alpha + Vis64 WorldPos)
+// Saves 24 B/px (60% VRAM & bandwidth vs 40 B/px) by eliminating GBuf_WorldPos & Visibility_RG32UI!
+//   GBuf_Albedo (RGBA16F, 8B): .rgb = albedo/emissive, .a = float(shading) + saturate(metallic)*0.95
+//   GBuf_Normal (RGBA16F, 8B): .xy  = octEncode(N),    .z = roughness, .w = -1 (sky) | 0 (tri) | sggx_alpha
+// =============================================================================
+float2 octSignNotZero(float2 v) {
+    return float2((v.x >= 0.0) ? 1.0 : -1.0, (v.y >= 0.0) ? 1.0 : -1.0);
+}
+
+float2 octEncode(float3 n) {
+    float3 vn = normalize(n + float3(0.0, 1e-6, 0.0));
+    float l1 = abs(vn.x) + abs(vn.y) + abs(vn.z);
+    float2 p = vn.xy / max(l1, 1e-6);
+    if (vn.z < 0.0) {
+        p = (1.0 - abs(p.yx)) * octSignNotZero(p);
+    }
+    return p;
+}
+
+float3 octDecode(float2 e) {
+    float3 n = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * octSignNotZero(n.xy);
+    }
+    return normalize(n);
+}
+
+float3 unpackVertexNormal(uint packed) {
+    int ix = (int(packed << 16u)) >> 16;
+    int iy = (int(packed)) >> 16;
+    return octDecode(clamp(float2(float(ix), float(iy)) * (1.0 / 32767.0), -1.0, 1.0));
+}
+
+float4 packGbufAlbedo(float3 albedo, uint shading, float metallic) {
+    return float4(albedo, float(shading) + saturate(metallic) * 0.95);
+}
+
+void unpackGbufAlbedo(float4 raw, out float3 out_albedo, out uint out_shading, out float out_metallic) {
+    out_albedo = raw.rgb;
+    float a = max(raw.a, 0.0);
+    out_shading = min(uint(floor(a)), MATERIAL_BIN_COUNT - 1u);
+    out_metallic = saturate(frac(a) / 0.95);
+}
+
+float4 packGbufNormal(float3 wn, float roughness, bool is_voxel_brick, float vox_ndf_alpha) {
+    float w_tag = is_voxel_brick ? clamp(vox_ndf_alpha, 0.02, 0.98) : 0.0;
+    return float4(octEncode(wn), clamp(roughness, 0.08, 0.99), w_tag);
+}
+
+bool unpackGbufNormal(
+    float4 raw,
+    out float3 out_n,
+    out float out_rough,
+    out bool out_is_sggx,
+    out float out_ndf_alpha
+) {
+    if (raw.w < -0.5) {
+        out_n = float3(0.0, 1.0, 0.0);
+        out_rough = 1.0;
+        out_is_sggx = false;
+        out_ndf_alpha = 0.0;
+        return false;
+    }
+    out_n = octDecode(raw.xy);
+    out_rough = clamp(raw.z, 0.08, 0.99);
+    out_is_sggx = (raw.w > 0.005);
+    out_ndf_alpha = out_is_sggx ? clamp(raw.w, 0.02, 0.98) : 0.0;
+    return true;
+}
+
+/// Reconstruct exact camera-relative world position from canonical 64-bit `vis64_buf` Reverse-Z depth!
+/// Works identically for HW DAG triangles, HW bricks, Compute SW bricks, AND traditional meshes.
+bool reconstructWorldPosFromVis64(
+    GpuCamera cam,
+    uint64_t vis64_bda,
+    uint2 px,
+    uint2 screen_sz,
+    out float3 out_pos
+) {
+    uint64_t v64 = ((uint64_t*)vis64_bda)[px.y * screen_sz.x + px.x];
+    if (v64 == 0ull) {
+        out_pos = float3(0.0);
+        return false;
+    }
+    float rev_z = asfloat(uint(v64 >> 32ull));
+    float2 ndc = (float2(px) + 0.5) / float2(screen_sz) * 2.0 - 1.0;
+    float4 wp4 = mul(cam.inv_view_proj, float4(ndc, rev_z, 1.0));
+    out_pos = wp4.xyz / max(abs(wp4.w), 1e-6);
+    return true;
+}
+
+/// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + MPC BDA descriptor table.
 struct GpuVisFrameDesc {
     uint64_t camera_bda;
     uint64_t vis64_bda;
@@ -181,11 +398,17 @@ struct GpuVisFrameDesc {
     uint64_t soft_brick_p2_bda;
     uint64_t trad_vis_p1_bda;
     uint64_t trad_vis_p2_bda;
-    uint64_t mat_pixel_list_bda; // Compacted per-pixel coordinate list (`uint[W*H]`)!
-    uint64_t mat_bin_meta_bda;   // `GpuShadingBinMeta[6]` (pixel_count, range_start, scatter_cursor)
-    uint64_t mat_args_bda;       // `VkDispatchIndirectCommand[6]` (`ceil(pixel_count / 64), 1, 1`)
+    uint64_t mat_pixel_list_bda;       // Compacted per-pixel coordinate list (`uint[W*H]`)!
+    uint64_t mat_bin_meta_bda;         // `GpuShadingBinMeta[6]` (pixel_count, range_start, scatter_cursor)
+    uint64_t mat_args_bda;             // `VkDispatchIndirectCommand[6]` (`ceil(pixel_count / 64), 1, 1`)
     uint64_t cluster_args_bda;
-    uint64_t _pad0;
+    uint64_t shading_mask_bda;         // Packed 4-bit/pixel 8×8-tile ShadingMask (`8 uints / tile = 0.5 B/px`)!
+    uint64_t mpc_bda;                  // `GpuMaterialParamCollection` (128B global biome/material uniforms)
+    uint64_t svt_feedback_hash_bda;    // `uint[512]` open-addressing GPU feedback deduplication hash table
+    uint64_t svt_feedback_compact_bda; // `uint[257]` (`[0]` = unique count, `[1..257]` = unique tile keys)
+    uint64_t svt_page_table_bda;       // `uint[65536]` mipped SVT page table indirection + ancestor fallback
+    uint64_t soft_tri_p1_bda;          // Compute SW micro-triangle cluster jobs (Pass 1)
+    uint64_t soft_tri_p2_bda;          // Compute SW micro-triangle cluster jobs (Pass 2)
 };
 
 // =============================================================================
@@ -322,13 +545,16 @@ float3 transformAabbExtent(float4x4 m, float3 ext) {
 /// bones present in `bone_mask` so swaying foliage branches NEVER falsely frustum-cull!
 void skinBvhNodeBounds(
     uint64_t skin_mats_bda,
+    GpuCamera cam,
     GpuDrawInstance inst,
     GpuBvhNode node,
     out float3 out_world_c,
     out float out_world_r
 ) {
-    float sc = modelMaxScale(inst.model);
-    if (inst.skin_offset != 0xFFFFFFFFu && skin_mats_bda != 0 && inst.skin_count > 0u && node.bone_mask != 0u) {
+    float4x4 model = instModelRel(inst, cam);
+    float sc = modelMaxScale(model);
+    uint skin_cnt = instSkinCount(inst);
+    if (inst.skin_offset != 0xFFFFFFFFu && skin_mats_bda != 0 && skin_cnt > 0u && node.bone_mask != 0u) {
         float4x4* skins = (float4x4*)skin_mats_bda;
         float3 bmin = float3(1e20, 1e20, 1e20);
         float3 bmax = float3(-1e20, -1e20, -1e20);
@@ -336,7 +562,7 @@ void skinBvhNodeBounds(
         while (mask != 0u) {
             uint bit = firstbitlow(mask);
             mask &= (mask - 1u);
-            if (bit < inst.skin_count) {
+            if (bit < skin_cnt) {
                 float4x4 bm = skins[inst.skin_offset + bit];
                 float3 c = mul(bm, float4(node.box_center, 1.0)).xyz;
                 float3 d = transformAabbExtent(bm, node.box_extent);
@@ -347,12 +573,12 @@ void skinBvhNodeBounds(
         if (bmax.x >= bmin.x) {
             float3 lc = 0.5 * (bmin + bmax);
             float3 le = 0.5 * (bmax - bmin);
-            out_world_c = mul(inst.model, float4(lc, 1.0)).xyz;
+            out_world_c = mul(model, float4(lc, 1.0)).xyz;
             out_world_r = length(le) * sc + 0.35;
             return;
         }
     }
-    out_world_c = mul(inst.model, float4(node.bounds_sphere.xyz, 1.0)).xyz;
+    out_world_c = mul(model, float4(node.bounds_sphere.xyz, 1.0)).xyz;
     out_world_r = node.bounds_sphere.w * sc + 0.35;
 }
 
@@ -361,26 +587,28 @@ void skinBvhNodeBounds(
 /// - For Triangle Clusters: evaluates conservative union AABB over every `ClusterBoneInfluence`!
 void skinClusterBounds(
     uint64_t skin_mats_bda,
+    GpuCamera cam,
     GpuDrawInstance inst,
     GpuClusterAsset asset,
     GpuMeshlet m,
     out float3 out_world_c,
     out float out_world_r
 ) {
-    float sc = modelMaxScale(inst.model);
-    if (inst.skin_offset != 0xFFFFFFFFu && skin_mats_bda != 0 && inst.skin_count > 0u
+    float4x4 model = instModelRel(inst, cam);
+    float sc = modelMaxScale(model);
+    uint skin_cnt = instSkinCount(inst);
+    if (inst.skin_offset != 0xFFFFFFFFu && skin_mats_bda != 0 && skin_cnt > 0u
         && asset.bone_influences_bda != 0 && m.bone_influence_count > 0u) {
         float4x4* skins = (float4x4*)skin_mats_bda;
         uint* infs = (uint*)asset.bone_influences_bda;
         uint cnt = min(m.bone_influence_count, 12u);
 
         if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) != 0u) {
-            // `SampleVoxelPerClusterSkinningTransform`: exact weighted bone blend
             float4x4 blend = float4x4(0.0);
             float wsum = 0.0;
             for (uint i = 0u; i < cnt; ++i) {
                 uint packed = infs[m.bone_influence_offset + i];
-                uint bidx = min(packed >> 8u, inst.skin_count - 1u);
+                uint bidx = min(packed >> 8u, skin_cnt - 1u);
                 float w = float(packed & 0xFFu) / 255.0;
                 blend += skins[inst.skin_offset + bidx] * w;
                 wsum += w;
@@ -389,17 +617,16 @@ void skinClusterBounds(
                 blend *= (1.0 / wsum);
                 float3 lc = mul(blend, float4(m.box_center, 1.0)).xyz;
                 float3 le = transformAabbExtent(blend, m.box_extent);
-                out_world_c = mul(inst.model, float4(lc, 1.0)).xyz;
+                out_world_c = mul(model, float4(lc, 1.0)).xyz;
                 out_world_r = length(le) * sc + 0.30;
                 return;
             }
         } else {
-            // `SkinClusterBounds`: conservative union across all influencing bones
             float3 bmin = float3(1e20, 1e20, 1e20);
             float3 bmax = float3(-1e20, -1e20, -1e20);
             for (uint i = 0u; i < cnt; ++i) {
                 uint packed = infs[m.bone_influence_offset + i];
-                uint bidx = min(packed >> 8u, inst.skin_count - 1u);
+                uint bidx = min(packed >> 8u, skin_cnt - 1u);
                 float4x4 bm = skins[inst.skin_offset + bidx];
                 float3 c = mul(bm, float4(m.box_center, 1.0)).xyz;
                 float3 d = transformAabbExtent(bm, m.box_extent);
@@ -409,13 +636,13 @@ void skinClusterBounds(
             if (bmax.x >= bmin.x) {
                 float3 lc = 0.5 * (bmin + bmax);
                 float3 le = 0.5 * (bmax - bmin);
-                out_world_c = mul(inst.model, float4(lc, 1.0)).xyz;
+                out_world_c = mul(model, float4(lc, 1.0)).xyz;
                 out_world_r = length(le) * sc + 0.25;
                 return;
             }
         }
     }
-    out_world_c = mul(inst.model, float4(m.bounds_sphere.xyz, 1.0)).xyz;
+    out_world_c = mul(model, float4(m.bounds_sphere.xyz, 1.0)).xyz;
     out_world_r = m.bounds_sphere.w * sc + 0.25;
 }
 
@@ -519,15 +746,106 @@ bool coversLodDither(uint2 pixel, uint packed_fade, uint inst) {
     return s >= lo && s < hi;
 }
 
+// Shared Reverse-Z Hi-Z Occlusion test usable by BVH8 node culling AND per-cluster culling!
+bool sphereOccludedByHiZ(
+    GpuCamera cam,
+    uint64_t hiz_bda,
+    uint hiz_width,
+    uint hiz_height,
+    uint hiz_footer_offset,
+    float3 center_rel,
+    float radius,
+    bool use_prev_rebase
+) {
+    if (hiz_bda == 0 || hiz_width == 0u || hiz_height == 0u) return false;
+    if (radius > 92.0 || length(center_rel) < (radius + 4.5)) return false;
+
+    float* hiz = (float*)hiz_bda;
+    if (hiz[hiz_footer_offset + 19u] < 0.5) return false;
+
+    float4x4 vp;
+    [unroll]
+    for (uint col = 0u; col < 4u; ++col) {
+        vp[0][col] = hiz[hiz_footer_offset + col * 4u + 0u];
+        vp[1][col] = hiz[hiz_footer_offset + col * 4u + 1u];
+        vp[2][col] = hiz[hiz_footer_offset + col * 4u + 2u];
+        vp[3][col] = hiz[hiz_footer_offset + col * 4u + 3u];
+    }
+
+    float3 c = center_rel;
+    if (use_prev_rebase) {
+        float3 prev_cam = float3(
+            hiz[hiz_footer_offset + 16u],
+            hiz[hiz_footer_offset + 17u],
+            hiz[hiz_footer_offset + 18u]
+        );
+        c += (cam.camera_world_pos.xyz - prev_cam);
+    }
+
+    float2 ndc_lo = float2(1.0, 1.0);
+    float2 ndc_hi = float2(-1.0, -1.0);
+    float nearest_z = 0.0;
+
+    [unroll]
+    for (uint k = 0u; k < 8u; ++k) {
+        float3 sgn = float3(
+            (k & 1u) != 0u ? 1.0 : -1.0,
+            (k & 2u) != 0u ? 1.0 : -1.0,
+            (k & 4u) != 0u ? 1.0 : -1.0
+        );
+        float4 clip = mul(vp, float4(c + sgn * radius, 1.0));
+        if (clip.w <= 0.05 || clip.z >= clip.w) return false;
+        float3 ndc = clip.xyz / clip.w;
+        ndc_lo = min(ndc_lo, ndc.xy);
+        ndc_hi = max(ndc_hi, ndc.xy);
+        nearest_z = max(nearest_z, ndc.z);
+    }
+
+    if (ndc_lo.x < -0.99 || ndc_lo.y < -0.99 || ndc_hi.x > 0.99 || ndc_hi.y > 0.99
+        || ndc_lo.x > ndc_hi.x || ndc_lo.y > ndc_hi.y) {
+        return false;
+    }
+
+    uint2 sz = uint2(hiz_width, hiz_height);
+    uint2 a = min(uint2(floor((ndc_lo * 0.5 + 0.5) * float2(sz))), sz - 1u);
+    uint2 b = min(uint2(ceil((ndc_hi * 0.5 + 0.5) * float2(sz))), sz - 1u);
+
+    uint offset = 0u;
+    while ((b.x - a.x) > 1u || (b.y - a.y) > 1u) {
+        offset += sz.x * sz.y;
+        sz = max((sz + 1u) / 2u, uint2(1u, 1u));
+        a /= 2u;
+        b /= 2u;
+        if (sz.x == 1u && sz.y == 1u) break;
+    }
+
+    float farthest = 1.0;
+    for (uint y = a.y; y <= b.y; ++y) {
+        for (uint x = a.x; x <= b.x; ++x) {
+            farthest = min(farthest, hiz[offset + y * sz.x + x]);
+        }
+    }
+    return (nearest_z + 0.000012) < farthest;
+}
+
 // Decode instance index from canonical 64-bit Visibility Buffer `vis_id` across ALL 4 geometry kinds!
 uint decodeInstanceFromVis(GpuVisFrameDesc vf, uint vis_id) {
     uint kind = vis_id >> 30u;
     uint pass_bit = (vis_id >> 29u) & 1u;
     if (kind == VIS_KIND_DAG_TRI) {
-        uint slot = (vis_id >> 7u) & 0x3FFFFFu;
-        uint4 job = (pass_bit == 0u)
-            ? ((uint4*)vf.vis_tri_p1_bda)[slot]
-            : ((uint4*)vf.vis_tri_p2_bda)[slot];
+        uint raw_slot = (vis_id >> 7u) & 0x3FFFFFu;
+        bool is_soft_tri = (raw_slot & VIS_DAG_SOFT_BIT) != 0u;
+        uint slot = raw_slot & 0x1FFFFFu;
+        uint4 job;
+        if (is_soft_tri) {
+            job = (pass_bit == 0u)
+                ? ((uint4*)vf.soft_tri_p1_bda)[slot]
+                : ((uint4*)vf.soft_tri_p2_bda)[slot];
+        } else {
+            job = (pass_bit == 0u)
+                ? ((uint4*)vf.vis_tri_p1_bda)[slot]
+                : ((uint4*)vf.vis_tri_p2_bda)[slot];
+        }
         return job.x;
     } else if (kind == VIS_KIND_BRICK) {
         uint is_soft = (vis_id >> 28u) & 1u;
@@ -545,7 +863,7 @@ uint decodeInstanceFromVis(GpuVisFrameDesc vf, uint vis_id) {
             return job.x;
         }
     } else if (kind == VIS_KIND_TRAD_TRI) {
-        uint trad_slot = (vis_id >> 13u) & 0xFFFFu;
+        uint trad_slot = (vis_id >> 16u) & 0x1FFFu;
         return (pass_bit == 0u)
             ? ((uint*)vf.trad_vis_p1_bda)[trad_slot]
             : ((uint*)vf.trad_vis_p2_bda)[trad_slot];

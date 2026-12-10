@@ -1,7 +1,9 @@
 // Official UE 5.7+ Per-Pixel Material Shading Binning — Pass 1: `SHADING_BIN_COUNT`
 // (`material_bin_count.slang`, ported from `NaniteShadeBinning.usf::ShadingBinBuildCS` + `FCountPixelsTask`).
 // - Dispatched `[ceil(W/8), ceil(H/8), 1]` × `[numthreads(64, 1, 1)]` using 2D Morton Z-Order (`decodeMorton2D`).
-// - Clears Sky (`vis64 == 0`) GBuffer outputs immediately so Sky pixels NEVER enter shading bins!
+// - Clears Sky (`vis64 == 0`) slim GBuffer outputs immediately (`GBuf_Normal.w = -1.0` sky sentinel!).
+// - Packs 4-bit per-pixel ShadingMask (`8 uints / 8×8 tile = 0.5 B/px`) into `vf.shading_mask_bda`
+//   so Pass 3 (`material_bin_scatter.slang`) runs in O(1) with ZERO VisBuffer/Instance/Material BDA chases!
 // - Counts EXACT pixels per Shading Bin (`0..5`) via UE Wave Scalarization (<= 6 atomics per wave!).
 import common;
 
@@ -12,16 +14,21 @@ struct MaterialBinPush {
     uint max_shaded_pixels;
     uint out_albedo_u;
     uint out_normal_u;
-    uint out_pos_u;
     uint out_motion_u;
+    uint tiles_x;
     uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<MaterialBinPush> pc;
 
+groupshared uint sTileBins[8]; // 64 pixels × 4 bits = 8 uint32 words per 8×8 tile
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    if (gtid.x < 8u) sTileBins[gtid.x] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
     // Official UE `ZOrder2D` Morton walk inside each 8×8 tile for L1 VisBuffer & texture locality!
     uint2 local_px = decodeMorton2D(gtid.x);
     uint2 px = groupID.xy * 8u + local_px;
@@ -30,13 +37,12 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     GpuVisFrameDesc vf = *(GpuVisFrameDesc*)pc.vis_frame_bda;
 
     bool has_pixel = false;
-    uint bin = 0u;
+    uint bin = 15u; // 0xF = Sky / out-of-bounds sentinel
     if (in_bounds) {
         uint64_t v = ((uint64_t*)vf.vis64_bda)[px.y * pc.width + px.x];
         if (v == 0ull) {
             gStorageImages[pc.out_albedo_u][px] = float4(0.0, 0.0, 0.0, 0.0);
-            gStorageImages[pc.out_normal_u][px] = float4(0.0, 0.0, 0.0, 0.0);
-            gStorageImages[pc.out_pos_u][px]    = float4(0.0, 0.0, 0.0, 0.0);
+            gStorageImages[pc.out_normal_u][px] = float4(0.0, 0.0, 0.0, -1.0); // Sky sentinel
             gStorageImages[pc.out_motion_u][px] = float4(0.0, 0.0, 0.0, 0.0);
         } else {
             uint vis_id = uint(v & 0xFFFFFFFFull);
@@ -50,6 +56,14 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             }
             has_pixel = true;
         }
+    }
+
+    // Pack 4-bit shading bin into shared 8-word tile mask and burst-write to `shading_mask_bda`!
+    InterlockedOr(sTileBins[gtid.x >> 3u], (bin & 0xFu) << ((gtid.x & 7u) * 4u));
+    GroupMemoryBarrierWithGroupSync();
+    if (gtid.x < 8u && vf.shading_mask_bda != 0) {
+        uint tile_idx = groupID.y * pc.tiles_x + groupID.x;
+        ((uint*)vf.shading_mask_bda)[tile_idx * 8u + gtid.x] = sTileBins[gtid.x];
     }
 
     // Official UE `BinScalarization` wave-coalesced pixel count (`FCountPixelsTask`)!

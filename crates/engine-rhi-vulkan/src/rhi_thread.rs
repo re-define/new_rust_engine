@@ -248,6 +248,7 @@ fn rhi_thread_loop(
                     && let Ok(done_tl) = device.completed_graphics_timeline()
                 {
                     deletion_queue.collect(done_tl);
+                    bindless.reclaim_completed(done_tl);
                 }
                 let _ = done.send(res);
             }
@@ -266,11 +267,13 @@ fn rhi_thread_loop(
                     }
                     let completed_tl = device.completed_graphics_timeline()?;
                     deletion_queue.collect(completed_tl);
+                    bindless.reclaim_completed(completed_tl);
 
-                    // 1. Optional Dedicated Transfer Queue DMA batch for 64 KiB virtual pages
+                    // 1. Optional Dedicated Transfer Queue DMA batch for 64 KiB virtual pages + async BCn/SVT images!
                     let mut wait_transfer_val = 0u64;
-                    let transfer_copies = packet.transfer_copies.len() as u32;
-                    if !packet.transfer_copies.is_empty() {
+                    let transfer_copies =
+                        (packet.transfer_copies.len() + packet.image_copies.len()) as u32;
+                    if !packet.transfer_copies.is_empty() || !packet.image_copies.is_empty() {
                         unsafe {
                             device.device.reset_command_pool(
                                 xfer_pools[slot],
@@ -291,6 +294,85 @@ fn rhi_thread_loop(
                                     .dst_buffer(cp.dst_buffer)
                                     .regions(&region);
                                 device.device.cmd_copy_buffer2(xfer_cmds[slot], &copy_info);
+                            }
+                            if !packet.image_copies.is_empty() {
+                                let mut to_dst_barriers = Vec::with_capacity(packet.image_copies.len());
+                                for ic in &packet.image_copies {
+                                    to_dst_barriers.push(
+                                        vk::ImageMemoryBarrier2::default()
+                                            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                                            .src_access_mask(vk::AccessFlags2::NONE)
+                                            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                                            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                                            .old_layout(ic.old_layout)
+                                            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                                            .image(ic.dst_image)
+                                            .subresource_range(vk::ImageSubresourceRange {
+                                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                                base_mip_level: 0,
+                                                level_count: ic.mip_levels.max(1),
+                                                base_array_layer: 0,
+                                                layer_count: 1,
+                                            }),
+                                    );
+                                }
+                                let dep_pre = vk::DependencyInfo::default()
+                                    .image_memory_barriers(&to_dst_barriers);
+                                device.device.cmd_pipeline_barrier2(xfer_cmds[slot], &dep_pre);
+
+                                for ic in &packet.image_copies {
+                                    let vk_regions: Vec<vk::BufferImageCopy> = ic
+                                        .regions
+                                        .iter()
+                                        .map(|r| {
+                                            vk::BufferImageCopy::default()
+                                                .buffer_offset(r.buffer_offset)
+                                                .image_subresource(vk::ImageSubresourceLayers {
+                                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                                    mip_level: r.mip_level,
+                                                    base_array_layer: 0,
+                                                    layer_count: 1,
+                                                })
+                                                .image_offset(vk::Offset3D {
+                                                    x: r.dst_offset[0],
+                                                    y: r.dst_offset[1],
+                                                    z: r.dst_offset[2],
+                                                })
+                                                .image_extent(r.extent)
+                                        })
+                                        .collect();
+                                    device.device.cmd_copy_buffer_to_image(
+                                        xfer_cmds[slot],
+                                        ic.src_buffer,
+                                        ic.dst_image,
+                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                        &vk_regions,
+                                    );
+                                }
+
+                                let mut to_ro_barriers = Vec::with_capacity(packet.image_copies.len());
+                                for ic in &packet.image_copies {
+                                    to_ro_barriers.push(
+                                        vk::ImageMemoryBarrier2::default()
+                                            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                                            .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                                            .dst_access_mask(vk::AccessFlags2::NONE)
+                                            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                                            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                            .image(ic.dst_image)
+                                            .subresource_range(vk::ImageSubresourceRange {
+                                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                                base_mip_level: 0,
+                                                level_count: ic.mip_levels.max(1),
+                                                base_array_layer: 0,
+                                                layer_count: 1,
+                                            }),
+                                    );
+                                }
+                                let dep_post = vk::DependencyInfo::default()
+                                    .image_memory_barriers(&to_ro_barriers);
+                                device.device.cmd_pipeline_barrier2(xfer_cmds[slot], &dep_post);
                             }
                             device.device.end_command_buffer(xfer_cmds[slot])?;
                         }
@@ -902,6 +984,7 @@ mod tests {
                 dst_offset: 0,
                 size: alloc.size,
             }],
+            image_copies: vec![],
             passes: vec![
                 CompiledPassSubmit::GraphicsSecondary {
                     name: "clear_and_secondary",
@@ -991,6 +1074,7 @@ mod tests {
             let pkt = RhiFramePacket {
                 frame_index: f,
                 transfer_copies: vec![],
+                image_copies: vec![],
                 passes: vec![],
                 present_swapchain_image: None,
                 present_blit_src: None,

@@ -55,8 +55,132 @@ pub fn load_gltf_scene(
     load_gltf_scene_with_options(registry, prefix, path, default_shading, false, false)
 }
 
-/// Extended glTF 2.0 loader supporting automatic 4-bone skeletal foliage wind rigging
-/// (`skin_as_foliage = true`, zero vertex WPO!) and alpine top-snow biome flag (`alpine_biome = true`).
+#[derive(Clone, Copy, Debug)]
+struct UvTransform2D {
+    offset: [f32; 2],
+    scale: [f32; 2],
+    rotation: f32,
+}
+
+impl Default for UvTransform2D {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            rotation: 0.0,
+        }
+    }
+}
+
+impl UvTransform2D {
+    fn is_identity(&self) -> bool {
+        self.offset == [0.0, 0.0] && self.scale == [1.0, 1.0] && self.rotation == 0.0
+    }
+    #[inline]
+    fn apply(&self, uv: [f32; 2]) -> [f32; 2] {
+        let su = uv[0] * self.scale[0];
+        let sv = uv[1] * self.scale[1];
+        if self.rotation == 0.0 {
+            [su + self.offset[0], sv + self.offset[1]]
+        } else {
+            let (s, c) = self.rotation.sin_cos();
+            [su * c + sv * s + self.offset[0], -su * s + sv * c + self.offset[1]]
+        }
+    }
+}
+
+/// Import a glTF 2.0 / GLB scene while natively supporting `KHR_texture_transform` UV transforms
+/// (common in Poly Haven CC0 photogrammetry kits) without requiring extra crate feature flags.
+fn import_gltf_with_khr_uv(
+    path: &Path,
+) -> Result<(
+    gltf::Document,
+    Vec<gltf::buffer::Data>,
+    Vec<gltf::image::Data>,
+    Vec<UvTransform2D>,
+)> {
+    let mut mat_uv_xforms: Vec<UvTransform2D> = Vec::new();
+    let is_json_gltf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gltf"));
+
+    if is_json_gltf {
+        let raw_bytes =
+            std::fs::read(path).with_context(|| format!("read glTF JSON {}", path.display()))?;
+        if let Ok(mut root_val) = serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
+            if let Some(mats) = root_val.get("materials").and_then(|v| v.as_array()) {
+                mat_uv_xforms.reserve(mats.len());
+                for m in mats {
+                    let xf_val = m
+                        .get("pbrMetallicRoughness")
+                        .and_then(|p| p.get("baseColorTexture"))
+                        .and_then(|t| t.get("extensions"))
+                        .and_then(|e| e.get("KHR_texture_transform"))
+                        .or_else(|| {
+                            m.get("normalTexture")
+                                .and_then(|t| t.get("extensions"))
+                                .and_then(|e| e.get("KHR_texture_transform"))
+                        });
+                    let mut xf = UvTransform2D::default();
+                    if let Some(obj) = xf_val {
+                        if let Some(arr) = obj.get("offset").and_then(|v| v.as_array())
+                            && arr.len() >= 2
+                        {
+                            xf.offset = [
+                                arr[0].as_f64().unwrap_or(0.0) as f32,
+                                arr[1].as_f64().unwrap_or(0.0) as f32,
+                            ];
+                        }
+                        if let Some(arr) = obj.get("scale").and_then(|v| v.as_array())
+                            && arr.len() >= 2
+                        {
+                            xf.scale = [
+                                arr[0].as_f64().unwrap_or(1.0) as f32,
+                                arr[1].as_f64().unwrap_or(1.0) as f32,
+                            ];
+                        }
+                        if let Some(rot) = obj.get("rotation").and_then(|v| v.as_f64()) {
+                            xf.rotation = rot as f32;
+                        }
+                    }
+                    mat_uv_xforms.push(xf);
+                }
+            }
+            let stripped_khr = if let Some(req) = root_val
+                .get_mut("extensionsRequired")
+                .and_then(|v| v.as_array_mut())
+            {
+                let before = req.len();
+                req.retain(|v| v.as_str() != Some("KHR_texture_transform"));
+                req.len() != before
+            } else {
+                false
+            };
+            if stripped_khr {
+                let patched = serde_json::to_vec(&root_val)?;
+                let json_root = gltf::json::Root::from_slice(&patched)
+                    .with_context(|| format!("parse patched glTF {}", path.display()))?;
+                let doc = gltf::Document::from_json(json_root)
+                    .with_context(|| format!("validate patched glTF {}", path.display()))?;
+                let base_dir = path.parent();
+                let buffers = gltf::import_buffers(&doc, base_dir, None)
+                    .with_context(|| format!("import glTF buffers {}", path.display()))?;
+                let images = gltf::import_images(&doc, base_dir, &buffers)
+                    .with_context(|| format!("import glTF images {}", path.display()))?;
+                return Ok((doc, buffers, images, mat_uv_xforms));
+            }
+        }
+    }
+
+    let (doc, buffers, images) =
+        gltf::import(path).with_context(|| format!("import glTF {}", path.display()))?;
+    Ok((doc, buffers, images, mat_uv_xforms))
+}
+
+/// Extended glTF 2.0 loader supporting automatic 12-bone skeletal foliage wind rigging
+/// (`skin_as_foliage = true`, zero vertex WPO!), native `KHR_texture_transform` UV baking,
+/// and alpine top-snow biome flag (`alpine_biome = true`).
 pub fn load_gltf_scene_with_options(
     registry: &AssetRegistry,
     prefix: &str,
@@ -65,8 +189,7 @@ pub fn load_gltf_scene_with_options(
     skin_as_foliage: bool,
     alpine_biome: bool,
 ) -> Result<GltfSceneData> {
-    let (doc, buffers, images) =
-        gltf::import(path).with_context(|| format!("import glTF {}", path.display()))?;
+    let (doc, buffers, images, mat_uv_xforms) = import_gltf_with_khr_uv(path)?;
 
     // 1. Detect linear (normal / metallic-roughness) vs sRGB image indices before uploading
     let mut linear_images = std::collections::HashSet::new();
@@ -83,31 +206,35 @@ pub fn load_gltf_scene_with_options(
     }
 
     let mut tex_handles = Vec::with_capacity(images.len());
+    let mut tex_has_alpha = Vec::with_capacity(images.len());
     for (idx, img) in images.iter().enumerate() {
-        let rgba8 = match img.format {
-            gltf::image::Format::R8G8B8A8 => img.pixels.clone(),
+        let (rgba8, has_alpha) = match img.format {
+            gltf::image::Format::R8G8B8A8 => {
+                let any_trans = img.pixels.chunks_exact(4).any(|p| p[3] < 250);
+                (img.pixels.clone(), any_trans)
+            }
             gltf::image::Format::R8G8B8 => {
                 let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
                 for rgb in img.pixels.chunks_exact(3) {
                     out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
-                out
+                (out, false)
             }
             gltf::image::Format::R8 => {
                 let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
                 for &g in &img.pixels {
                     out.extend_from_slice(&[g, g, g, 255]);
                 }
-                out
+                (out, false)
             }
             gltf::image::Format::R8G8 => {
                 let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
                 for rg in img.pixels.chunks_exact(2) {
                     out.extend_from_slice(&[rg[0], rg[1], 0, 255]);
                 }
-                out
+                (out, false)
             }
-            _ => vec![255u8; (img.width * img.height * 4) as usize],
+            _ => (vec![255u8; (img.width * img.height * 4) as usize], false),
         };
         let handle = registry.insert_named(
             &format!("{prefix}::tex::{idx}"),
@@ -120,25 +247,35 @@ pub fn load_gltf_scene_with_options(
             },
         );
         tex_handles.push(handle);
+        tex_has_alpha.push(has_alpha);
     }
 
     // 2. Register materials (with full BaseColor + NormalGL + MetallicRoughness/ARM bindings)
     let mut mat_handles = Vec::new();
     for (idx, mat) in doc.materials().enumerate() {
         let pbr = mat.pbr_metallic_roughness();
-        let albedo_tex = pbr
-            .base_color_texture()
-            .and_then(|info| tex_handles.get(info.texture().source().index()).copied());
+        let base_tex_idx = pbr.base_color_texture().map(|info| info.texture().source().index());
+        let albedo_tex = base_tex_idx.and_then(|i| tex_handles.get(i).copied());
+        let base_has_alpha = base_tex_idx
+            .and_then(|i| tex_has_alpha.get(i).copied())
+            .unwrap_or(false);
         let normal_tex = mat
             .normal_texture()
             .and_then(|info| tex_handles.get(info.texture().source().index()).copied());
         let orm_tex = pbr
             .metallic_roughness_texture()
             .and_then(|info| tex_handles.get(info.texture().source().index()).copied());
-        let alpha_cutoff = match mat.alpha_mode() {
-            gltf::material::AlphaMode::Mask => mat.alpha_cutoff().unwrap_or(0.45),
-            gltf::material::AlphaMode::Blend if default_shading == ShadingModel::Foliage => 0.42,
-            _ => mat.alpha_cutoff().unwrap_or(0.0),
+        // Only enable alpha cutout when the base texture actually carries an alpha channel!
+        // Opaque 3D photogrammetry needle glTFs (`.jpg` textures) stay alpha_cutoff = 0.0 ->
+        // unlocking 100% opaque zero-discard Compute SW Micro-Triangle Rasterization!
+        let alpha_cutoff = if !base_has_alpha {
+            0.0
+        } else {
+            match mat.alpha_mode() {
+                gltf::material::AlphaMode::Mask => mat.alpha_cutoff().unwrap_or(0.45),
+                gltf::material::AlphaMode::Blend if default_shading == ShadingModel::Foliage => 0.42,
+                _ => mat.alpha_cutoff().unwrap_or(0.0),
+            }
         };
         let handle = registry.insert_named(
             &format!("{prefix}::mat::{idx}"),
@@ -227,12 +364,15 @@ pub fn load_gltf_scene_with_options(
         skeletons.push(skel);
     }
 
-    // 4. Register mesh primitives & walk scene graph to collect instances
-    // If `skin_as_foliage`, compute a single shared height/radius envelope across ALL primitives so
-    // trunk & needle primitives sway together in lockstep via our 4-bone hierarchical tree skeleton!
-    let mut foliage_bounds = (f32::INFINITY, f32::NEG_INFINITY, 0.05f32);
-    if skin_as_foliage {
-        for mesh in doc.meshes() {
+    // 4. Register mesh primitives & walk scene graph to collect instances.
+    // If `skin_as_foliage`, compute per-mesh height/radius envelopes across each mesh's primitives
+    // so multi-variant foliage showcase glTFs (`fir_sapling_medium_a/b/c`, `pine_sapling_small_a/b/c`)
+    // bind exact 12-bone hierarchical Nanite Skinning for EVERY tree variant independently!
+    let mut mesh_prims: HashMap<usize, Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>> =
+        HashMap::new();
+    for mesh in doc.meshes() {
+        let mut foliage_bounds = (f32::INFINITY, f32::NEG_INFINITY, 0.05f32);
+        if skin_as_foliage {
             for prim in mesh.primitives() {
                 let reader = prim.reader(|b| Some(&buffers[b.index()]));
                 if let Some(positions) = reader.read_positions() {
@@ -243,14 +383,10 @@ pub fn load_gltf_scene_with_options(
                     }
                 }
             }
+            if !foliage_bounds.0.is_finite() {
+                foliage_bounds = (0.0, 1.0, 0.5);
+            }
         }
-        if !foliage_bounds.0.is_finite() {
-            foliage_bounds = (0.0, 1.0, 0.5);
-        }
-    }
-    let mut mesh_prims: HashMap<usize, Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>> =
-        HashMap::new();
-    for mesh in doc.meshes() {
         let mut prim_list = Vec::new();
         for (pidx, prim) in mesh.primitives().enumerate() {
             let reader = prim.reader(|b| Some(&buffers[b.index()]));
@@ -261,10 +397,18 @@ pub fn load_gltf_scene_with_options(
                 .read_normals()
                 .map(|it| it.collect())
                 .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
-            let uvs: Vec<[f32; 2]> = reader
+            let mut uvs: Vec<[f32; 2]> = reader
                 .read_tex_coords(0)
                 .map(|tc| tc.into_f32().collect())
                 .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+            if let Some(m_idx) = prim.material().index()
+                && let Some(xf) = mat_uv_xforms.get(m_idx)
+                && !xf.is_identity()
+            {
+                for uv in &mut uvs {
+                    *uv = xf.apply(*uv);
+                }
+            }
             let joints: Vec<[u16; 4]> = reader
                 .read_joints(0)
                 .map(|j| j.into_u16().collect())
@@ -288,6 +432,13 @@ pub fn load_gltf_scene_with_options(
                 indices,
                 bounds_center: [0.0; 3],
                 bounds_radius: 0.0,
+                flags: if skin_as_foliage {
+                    crate::types::MeshFlags::EXPLICIT_SET
+                        | crate::types::MeshFlags::DAG_ELIGIBLE
+                        | crate::types::MeshFlags::FOLIAGE_VOXEL_DAG
+                } else {
+                    crate::types::MeshFlags::EXPLICIT_SET | crate::types::MeshFlags::DAG_ELIGIBLE
+                },
                 clod_streams: None,
                 clod_paging: None,
                 pages_path: None,

@@ -894,21 +894,27 @@ fn group_tri_clusters(clusters: &[TempCluster], indices_slice: &[usize]) -> Vec<
                     clusters[indices_slice[start]].bounds_sphere[1],
                     clusters[indices_slice[start]].bounds_sphere[2],
                 ]);
-                (0..n)
+                // Clusters are already spatial Morton-3D sorted; check a fast local O(1) window
+                // `(start+1)..(start+192)` first (all indices `< start` are already used!) before
+                // falling back to scanning the remaining tail — turns 5,400-meshlet trees from O(N^2) to O(N)!
+                let win_end = (start + 192).min(n);
+                let cmp_dist = |a: &usize, b: &usize| {
+                    let ca = Vec3::from_array([
+                        clusters[indices_slice[*a]].bounds_sphere[0],
+                        clusters[indices_slice[*a]].bounds_sphere[1],
+                        clusters[indices_slice[*a]].bounds_sphere[2],
+                    ]);
+                    let cb = Vec3::from_array([
+                        clusters[indices_slice[*b]].bounds_sphere[0],
+                        clusters[indices_slice[*b]].bounds_sphere[1],
+                        clusters[indices_slice[*b]].bounds_sphere[2],
+                    ]);
+                    ca.distance_squared(c0).total_cmp(&cb.distance_squared(c0))
+                };
+                ((start + 1)..win_end)
                     .filter(|&i| !used[i])
-                    .min_by(|&a, &b| {
-                        let ca = Vec3::from_array([
-                            clusters[indices_slice[a]].bounds_sphere[0],
-                            clusters[indices_slice[a]].bounds_sphere[1],
-                            clusters[indices_slice[a]].bounds_sphere[2],
-                        ]);
-                        let cb = Vec3::from_array([
-                            clusters[indices_slice[b]].bounds_sphere[0],
-                            clusters[indices_slice[b]].bounds_sphere[1],
-                            clusters[indices_slice[b]].bounds_sphere[2],
-                        ]);
-                        ca.distance_squared(c0).total_cmp(&cb.distance_squared(c0))
-                    })
+                    .min_by(cmp_dist)
+                    .or_else(|| ((start + 1)..n).filter(|&i| !used[i]).min_by(cmp_dist))
             };
             if let Some(nb) = picked {
                 used[nb] = true;
@@ -1075,9 +1081,12 @@ fn voxelize_group_triangles_sggx(
     mesh_min_y: f32,
     mesh_ext_y: f32,
 ) -> (HashMap<[i32; 3], DagVoxel>, Vec<DagVoxel>) {
-    let vs = voxel_size.max(0.04);
+    let vs = voxel_size.max(0.004);
     let inv_vs = 1.0 / vs;
     let has_skin = mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
+    let is_uv_encoded_ao = mesh.name.starts_with("kovir_spruce")
+        || mesh.name.starts_with("kovir_proc_")
+        || mesh.name.starts_with("kovir_nanite_asm");
 
     struct TriInfo {
         p: [Vec3; 3],
@@ -1121,17 +1130,17 @@ fn voxelize_group_triangles_sggx(
         }
         let centroid = (p[0] + p[1] + p[2]) * (1.0 / 3.0);
         let h_frac = ((centroid.y - mesh_min_y) / mesh_ext_y.max(0.25)).clamp(0.0, 1.0);
-        let cls = if uv_avg.y > 0.01 && uv_avg.y <= 1.05 {
+        let cls = if is_uv_encoded_ao && uv_avg.y > 0.01 && uv_avg.y <= 1.05 {
             uv_avg.y.clamp(0.0, 1.0)
         } else if h_frac < 0.16 {
             0.0
         } else {
             0.5 + 0.35 * h_frac * h_frac
         };
-        let ao = if uv_avg.x >= 0.22 && uv_avg.x <= 1.0 {
+        let ao = if is_uv_encoded_ao && uv_avg.x >= 0.22 && uv_avg.x <= 1.0 {
             uv_avg.x
         } else {
-            0.52 + 0.48 * h_frac
+            0.60 + 0.40 * h_frac
         };
 
         let ti = tri_infos.len();
@@ -1247,12 +1256,16 @@ fn voxelize_group_triangles_sggx(
 
             let mut best_t = ray_half * 2.0;
             let mut hit_ti: Option<usize> = None;
-            for &ti in t_list {
+            let step = (t_list.len() / 64).max(1);
+            let mut idx_t = 0usize;
+            while idx_t < t_list.len() {
+                let ti = t_list[idx_t];
                 let tri = &tri_infos[ti];
                 if let Some((t, _, _)) = intersect_ray_tri(orig, rdir, tri.p[0], tri.p[1], tri.p[2], best_t) {
                     best_t = t;
                     hit_ti = Some(ti);
                 }
+                idx_t += step;
             }
             if let Some(ti) = hit_ti {
                 let tri = &tri_infos[ti];
@@ -1303,7 +1316,7 @@ fn voxelize_group_child_voxels_sggx(
     voxel_size: f32,
     target_voxels: usize,
 ) -> (HashMap<[i32; 3], DagVoxel>, Vec<DagVoxel>) {
-    let vs = voxel_size.max(0.06);
+    let vs = voxel_size.max(0.006);
     let inv_vs = 1.0 / vs;
     let mut accum: HashMap<[i32; 3], (DagVoxel, f32, f32)> = HashMap::new(); // (voxel, trans_prod, w_sum)
 
@@ -1622,6 +1635,7 @@ fn build_bvh8(
         groups: &[GpuClusterGroup],
         group_boxes: &[([f32; 3], [f32; 3], u32)],
         mut ids: Vec<u32>,
+        allow_lod_split: bool,
     ) -> BuildNode {
         if ids.len() == 1 {
             let idx = ids[0] as usize;
@@ -1666,9 +1680,35 @@ fn build_bvh8(
         if ids.len() <= MAX_BVH_FANOUT {
             let children: Vec<BuildNode> = ids
                 .into_iter()
-                .map(|id| build_rec(groups, group_boxes, vec![id]))
+                .map(|id| build_rec(groups, group_boxes, vec![id], false))
                 .collect();
             return merge_children(children);
+        }
+
+        // Official UE 5.7 Single-Level LOD-Stratified BVH8 (`NaniteBuilder::BuildHierarchy`):
+        // Partition multi-LOD group lists into <= 8 LOD bands ONCE at the root (never wasting
+        // two levels on LOD bands!) so fine LOD 0/1 subtrees are NEVER polluted by `INFINITY`
+        // root error while keeping `bvh_depth <= 6` even on 685k-tri photogrammetry trees!
+        if allow_lod_split {
+            let mut min_lod = u32::MAX;
+            let mut max_lod = 0u32;
+            for &id in &ids {
+                let l = groups[id as usize].lod_level;
+                min_lod = min_lod.min(l);
+                max_lod = max_lod.max(l);
+            }
+            if min_lod < max_lod {
+                let mut by_lod: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+                for id in ids {
+                    let b = (groups[id as usize].lod_level - min_lod).min((MAX_BVH_FANOUT - 1) as u32);
+                    by_lod.entry(b).or_default().push(id);
+                }
+                let children: Vec<BuildNode> = by_lod
+                    .into_values()
+                    .map(|bucket| build_rec(groups, group_boxes, bucket, false))
+                    .collect();
+                return merge_children(children);
+            }
         }
 
         let mut cmin = Vec3::splat(f32::INFINITY);
@@ -1694,12 +1734,12 @@ fn build_bvh8(
         let chunk_sz = ids.len().div_ceil(MAX_BVH_FANOUT);
         let children: Vec<BuildNode> = ids
             .chunks(chunk_sz)
-            .map(|slice| build_rec(groups, group_boxes, slice.to_vec()))
+            .map(|slice| build_rec(groups, group_boxes, slice.to_vec(), false))
             .collect();
         merge_children(children)
     }
 
-    let root = build_rec(groups, group_boxes, (0..groups.len() as u32).collect());
+    let root = build_rec(groups, group_boxes, (0..groups.len() as u32).collect(), true);
     let mut flat: Vec<GpuBvhNode> = Vec::new();
     let mut max_depth = 0u32;
 
@@ -1934,13 +1974,18 @@ pub fn bake_mesh_dag_bvh(
                             let p2 = Vec3::from_array(mesh.positions[t[2] as usize]);
                             group_area += (p1 - p0).cross(p2 - p0).length() * 0.5;
                         }
-                        target_voxels = ((combined_tris.len() * 2) / 5).clamp(24, 144);
+                        target_voxels = ((combined_tris.len() * 2) / 5).clamp(24, 128);
+                        // Scale-invariant voxel size relative to mesh height (`mesh_ext_y`): balanced for
+                        // 0.8m ferns, 1.0–1.3m photogrammetry saplings scaled 14×, AND 8.7–18m tall conifers!
+                        let min_vs = (mesh_ext_y * 0.015).max(0.012);
+                        let max_init_vs = (mesh_ext_y * 0.075).max(0.035);
                         cand_voxel_size = (0.75 * (group_area / target_voxels as f32).sqrt())
                             .max(g_max_err * 0.92)
-                            .max((g_sphere[3] * 0.055).max(0.08));
+                            .max((g_sphere[3] * 0.055).max(min_vs))
+                            .min(max_init_vs);
                         // Official UE competition: switch this cluster group to Voxels when QEM can't
                         // simplify cleanly, when QEM error exceeds `VoxelSize`, or once past LOD 1!
-                        let qem_new_err = (g_max_err + qem_step_err).max(g_max_err * 1.35 + 0.004);
+                        let qem_new_err = (g_max_err + qem_step_err).max(g_max_err * 1.35 + mesh_ext_y * 0.001);
                         choose_voxelize = !qem_ok
                             || (lod_level >= 1 && (cand_voxel_size < qem_new_err * 1.5 || lod_level >= 2))
                             || cur_level_cluster_ids.len() <= 2;
@@ -1965,9 +2010,9 @@ pub fn bake_mesh_dag_bvh(
                         if !v_parts.is_empty() {
                             made_progress = true;
                             has_voxel_bricks = true;
-                            let new_err = (g_max_err * 1.45 + 0.02)
-                                .max(cand_voxel_size * 1.25)
-                                .max(g_sphere[3] * 0.045);
+                            let new_err = (g_max_err * 1.45 + mesh_ext_y * 0.0022)
+                                .max(cand_voxel_size * 0.38)
+                                .max(g_sphere[3] * 0.015);
                             for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                                 parent_sphere = merge_spheres(parent_sphere, vsph);
                             }
@@ -2002,7 +2047,7 @@ pub fn bake_mesh_dag_bvh(
                     } else if qem_ok {
                         made_progress = true;
                         let new_err = (g_max_err + qem_step_err.max(g_sphere[3] * 0.008))
-                            .max(g_max_err * 1.35 + 0.004);
+                            .max(g_max_err * 1.35 + mesh_ext_y * 0.001);
                         let parent_parts = build_meshlets_from_tris(&mesh.positions, &qem_tris);
                         for &(_, psph, _, _) in &parent_parts {
                             parent_sphere = merge_spheres(parent_sphere, psph);
@@ -2036,8 +2081,12 @@ pub fn bake_mesh_dag_bvh(
                     // UE `ClusterDAG.cpp::ReduceGroup` Path B: Voxel Group -> Coarser Voxel Cluster(s)!
                     // Re-voxelizes child voxels + preserved `extra_voxels` into coarser SGGX bricks!
                     // =========================================================================
-                    let next_vs = (max_child_vox_size * 1.80).max(g_max_err * 1.35).max(0.14);
-                    let target_vox = (combined_voxels.len() / 3).clamp(10, 64);
+                    let max_root_vs = (mesh_ext_y * 0.115).max(0.055);
+                    let next_vs = (max_child_vox_size * 1.68)
+                        .max(g_max_err * 1.25)
+                        .max(mesh_ext_y * 0.018)
+                        .min(max_root_vs);
+                    let target_vox = (combined_voxels.len() / 3).clamp(12, 56);
                     let (vgrid, extra_vox) =
                         voxelize_group_child_voxels_sggx(&combined_voxels, next_vs, target_vox);
                     let v_parts = pack_voxels_into_clusters(
@@ -2049,7 +2098,7 @@ pub fn bake_mesh_dag_bvh(
                     if !v_parts.is_empty() {
                         made_progress = true;
                         has_voxel_bricks = true;
-                        let new_err = (g_max_err * 1.75 + 0.04).max(next_vs * 1.30);
+                        let new_err = (g_max_err * 1.72 + mesh_ext_y * 0.003).max(next_vs * 0.42);
                         for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                             parent_sphere = merge_spheres(parent_sphere, vsph);
                         }
@@ -2227,7 +2276,7 @@ pub fn bake_mesh_dag_bvh(
 
 /// Magic & version for canonical offline Unified Tri+Voxel SGGX Cluster DAG archives (`.ndag`).
 pub const DAG_BINARY_MAGIC: [u8; 4] = *b"NDAG";
-pub const DAG_BINARY_VERSION: u32 = 1;
+pub const DAG_BINARY_VERSION: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
@@ -2252,11 +2301,19 @@ struct NdagHeader {
 const _: () = assert!(std::mem::size_of::<NdagHeader>() == 64);
 
 /// Canonical predicate determining whether a `MeshAsset` should be baked into a Unified Tri+Voxel Cluster DAG.
-/// Shared identically between `GpuSceneCache::ensure_mesh_uploaded` and the offline `--bake-dags` CLI!
+/// Inspects explicit `MeshFlags` first (replacing brittle string heuristics!), falling back only for unflagged meshes.
 pub fn is_dag_eligible_mesh(mesh: &MeshAsset) -> bool {
+    if mesh.indices.len() < 144 {
+        return false;
+    }
+    if mesh.flags.contains(crate::types::MeshFlags::EXPLICIT_SET) {
+        return mesh.flags.contains(crate::types::MeshFlags::DAG_ELIGIBLE)
+            && !mesh.flags.contains(crate::types::MeshFlags::TERRAIN_TRADITIONAL)
+            && !mesh.flags.contains(crate::types::MeshFlags::WATER)
+            && !mesh.flags.contains(crate::types::MeshFlags::PROXY_HLOD);
+    }
     let ln = mesh.name.to_ascii_lowercase();
-    mesh.indices.len() >= 144
-        && !ln.starts_with("terr_")
+    !ln.starts_with("terr_")
         && !ln.contains("terrain")
         && !ln.contains("water")
         && !ln.contains("voxel_")
@@ -2267,7 +2324,14 @@ pub fn is_dag_eligible_mesh(mesh: &MeshAsset) -> bool {
 }
 
 /// Canonical predicate determining whether a DAG-eligible `MeshAsset` should emit Unified SGGX Voxel Clusters.
+/// Inspects explicit `MeshFlags::FOLIAGE_VOXEL_DAG` and `.clod` `plant` metadata first!
 pub fn is_foliage_dag_mesh(mesh: &MeshAsset) -> bool {
+    if mesh.flags.contains(crate::types::MeshFlags::EXPLICIT_SET) {
+        return mesh.flags.contains(crate::types::MeshFlags::FOLIAGE_VOXEL_DAG);
+    }
+    if mesh.plant.is_some() {
+        return true;
+    }
     let ln = mesh.name.to_ascii_lowercase();
     !ln.contains("stump")
         && (ln.contains("spruce")

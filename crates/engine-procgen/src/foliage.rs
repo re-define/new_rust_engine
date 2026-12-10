@@ -256,6 +256,7 @@ impl MeshAcc {
             indices: self.indices,
             bounds_center: [0.0; 3],
             bounds_radius: 0.0,
+            flags: engine_assets::MeshFlags::NONE,
             clod_streams: None,
             clod_paging: None,
             pages_path: None,

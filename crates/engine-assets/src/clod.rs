@@ -219,6 +219,10 @@ pub fn load_clod_v2(path: &Path) -> Result<ClodArchive> {
     let pages_path = path.with_extension("pages");
     let pages_path = pages_path.is_file().then_some(pages_path);
 
+    let mut flags = crate::types::MeshFlags::EXPLICIT_SET | crate::types::MeshFlags::DAG_ELIGIBLE;
+    if plant.is_some() {
+        flags = flags | crate::types::MeshFlags::FOLIAGE_VOXEL_DAG;
+    }
     let mut mesh = MeshAsset {
         name: path
             .file_stem()
@@ -232,6 +236,7 @@ pub fn load_clod_v2(path: &Path) -> Result<ClodArchive> {
         indices: final_indices,
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
+        flags,
         clod_streams: Some(ClodStreams {
             gpu_clusters,
             voxel_clusters,

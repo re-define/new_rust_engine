@@ -1,54 +1,94 @@
-// Modular Effects Pass: 24-hour Celestial Sky Dome + Aerial Perspective Fog +
-// Kovir Alpine Valley Height Fog + Depth-Aware Ray-Marched Cliffside Mountain Cloud Mist!
+// Official UE5-Style Physical SkyAtmosphere + 3D Aerial Perspective + 160×90×64 Froxel Volumetric Fog Composite
+// (`sky_effects.slang`):
+// - Samples Bruneton/Hillaire `SkyView` LUT (`192×108`) for physically scattered sky dome + solar/lunar discs + stars!
+// - Samples `32×32×32` 3D Aerial Perspective LUT (`1024×32` atlas) for true Rayleigh/Mie mountain depth haze!
+// - Trilinearly samples `160×90×64` Froxel Volumetric Fog (`1280×720` atlas) for VSM volumetric god-rays,
+//   clustered local light shafts, and Kovir alpine valley/cliff mist!
 import common;
 
 struct EffectsPush {
     uint64_t camera_bda;
+    uint64_t vis64_bda;
     uint resolved_lighting_slot;
-    uint gbuf_pos_slot;
     uint gbuf_normal_slot;
+    uint sky_view_slot;
+    uint sky_aerial_slot;
+    uint vol_fog_slot;
     uint out_hdr_slot;
     uint width;
     uint height;
-    uint enable_aerial_fog; // 0 = off, 1 = standard aerial fog, 2 = alpine valley height fog + cliff cloud mist
+    uint enable_aerial_fog; // 0 = off, 1 = standard aerial + vol fog, 2 = alpine valley + cliff mist + vol fog
+    uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<EffectsPush> pc;
 
-float hash31(float3 p) {
-    p = frac(p * float3(0.1031, 0.1030, 0.0973));
-    p += dot(p, p.yxz + 33.33);
-    return frac((p.x + p.y) * p.z);
-}
+static const float VF_Z_NEAR = 1.0;
+static const float VF_Z_FAR  = 650.0;
+static const float VF_SLICES = 64.0;
 
-float vnoise3(float3 p) {
-    float3 i = floor(p);
-    float3 f = frac(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float n000 = hash31(i + float3(0, 0, 0));
-    float n100 = hash31(i + float3(1, 0, 0));
-    float n010 = hash31(i + float3(0, 1, 0));
-    float n110 = hash31(i + float3(1, 1, 0));
-    float n001 = hash31(i + float3(0, 0, 1));
-    float n101 = hash31(i + float3(1, 0, 1));
-    float n011 = hash31(i + float3(0, 1, 1));
-    float n111 = hash31(i + float3(1, 1, 1));
-    float nx00 = lerp(n000, n100, f.x);
-    float nx10 = lerp(n010, n110, f.x);
-    float nx01 = lerp(n001, n101, f.x);
-    float nx11 = lerp(n011, n111, f.x);
-    return lerp(lerp(nx00, nx10, f.y), lerp(nx01, nx11, f.y), f.z);
-}
+float3 sampleSkyViewPhysical(uint skyview_slot, float3 dir, float3 sun_dir, float3 moon_dir) {
+    float3 d = normalize(dir);
+    float az = atan2(d.z, d.x);
+    if (az < 0.0) az += 6.283185307;
+    float u = az / 6.283185307;
+    float elev = asin(clamp(d.y, -1.0, 1.0));
+    float e_norm = elev / 1.5707963;
+    float v = (e_norm < 0.0)
+        ? 0.5 - 0.5 * sqrt(saturate(-e_norm))
+        : 0.5 + 0.5 * sqrt(saturate(e_norm));
+    float3 sky = gTextures[skyview_slot].SampleLevel(gSamplers[3], float2(u, clamp(v, 0.005, 0.995)), 0).rgb;
 
-float cloudFbm(float3 p) {
-    float v = 0.0;
-    float a = 0.52;
-    for (int k = 0; k < 3; ++k) {
-        v += a * vnoise3(p);
-        p = p * 2.04 + float3(13.7, 7.3, 21.1);
-        a *= 0.48;
+    // Analytic limb-darkened Solar & Lunar discs + high-altitude starfield at night!
+    float sun_elev = sun_dir.y;
+    float day_t = smoothstep(-0.12, 0.25, sun_elev);
+    float sun_dot = max(dot(d, normalize(sun_dir)), 0.0);
+    float sun_disc = smoothstep(0.99945, 0.99988, sun_dot) * 22.0;
+    float3 sun_col = lerp(float3(1.0, 0.44, 0.16), float3(1.0, 0.95, 0.86), smoothstep(0.0, 0.35, sun_elev));
+    sky += sun_col * sun_disc * smoothstep(-0.04, 0.06, sun_elev);
+
+    float moon_dot = max(dot(d, normalize(moon_dir)), 0.0);
+    float moon_disc = smoothstep(0.9992, 0.9997, moon_dot) * 4.2;
+    sky += float3(0.62, 0.76, 1.0) * moon_disc * smoothstep(-0.04, 0.14, moon_dir.y);
+
+    if (day_t < 0.35 && d.y > 0.06) {
+        float3 p = floor(d * 260.0);
+        float h = frac(sin(dot(p, float3(12.9898, 78.233, 37.719))) * 43758.5453);
+        if (h > 0.9965) {
+            sky += float3(0.9, 0.95, 1.0) * ((1.0 - day_t * 2.8) * (h - 0.9965) * 480.0);
+        }
     }
-    return v;
+    return sky;
+}
+
+float4 sampleAerialLutTrilinear(uint aerial_slot, float2 uv, float dist_km) {
+    float z_norm = sqrt(saturate(dist_km / 32.0));
+    float slice_f = clamp(z_norm * 32.0 - 0.5, 0.0, 31.0);
+    uint s0 = uint(floor(slice_f));
+    uint s1 = min(s0 + 1u, 31u);
+    float f = slice_f - float(s0);
+
+    float2 cuv = clamp(uv, float2(0.016), float2(0.984));
+    float2 uv0 = float2((float(s0) + cuv.x) / 32.0, cuv.y);
+    float2 uv1 = float2((float(s1) + cuv.x) / 32.0, cuv.y);
+    float4 a0 = gTextures[aerial_slot].SampleLevel(gSamplers[3], uv0, 0);
+    float4 a1 = gTextures[aerial_slot].SampleLevel(gSamplers[3], uv1, 0);
+    return lerp(a0, a1, f);
+}
+
+float4 sampleVolFogTrilinear(uint vol_slot, float2 uv, float view_z) {
+    float z_norm = log(max(view_z, VF_Z_NEAR) / VF_Z_NEAR) / log(VF_Z_FAR / VF_Z_NEAR);
+    float slice_f = clamp(z_norm * VF_SLICES - 0.5, 0.0, VF_SLICES - 1.0);
+    uint s0 = uint(floor(slice_f));
+    uint s1 = min(s0 + 1u, uint(VF_SLICES) - 1u);
+    float f = slice_f - float(s0);
+
+    float2 cuv = clamp(uv, float2(0.004, 0.006), float2(0.996, 0.994));
+    float2 uv0 = (float2(float(s0 & 7u), float(s0 >> 3u)) + cuv) * 0.125;
+    float2 uv1 = (float2(float(s1 & 7u), float(s1 >> 3u)) + cuv) * 0.125;
+    float4 v0 = gTextures[vol_slot].SampleLevel(gSamplers[3], uv0, 0);
+    float4 v1 = gTextures[vol_slot].SampleLevel(gSamplers[3], uv1, 0);
+    return lerp(v0, v1, f);
 }
 
 [shader("compute")]
@@ -59,81 +99,40 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     float2 uv = (float2(tid.xy) + 0.5) / float2(pc.width, pc.height);
     float2 ndc = uv * 2.0 - 1.0;
-    float4 farW = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
-    float3 viewDir = normalize(farW.xyz / max(abs(farW.w), 1e-5));
+    float4 far_w = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
+    float3 view_dir = normalize(far_w.xyz / max(abs(far_w.w), 1e-5));
 
-    float3 sunDir = cam.sun_dir_and_hour.xyz;
-    float3 moonDir = cam.moon_dir_and_wind.xyz;
-    float hour = cam.sun_dir_and_hour.w;
-    float3 skyCol = evalCelestialSky(viewDir, sunDir, moonDir, hour, true);
+    float3 sun_dir = cam.sun_dir_and_hour.xyz;
+    float3 moon_dir = cam.moon_dir_and_wind.xyz;
 
     float4 nrm = gTextures[pc.gbuf_normal_slot].Load(int3(tid.xy, 0));
-    bool is_sky = dot(nrm.xyz, nrm.xyz) < 0.01;
-    float3 pos = gTextures[pc.gbuf_pos_slot].Load(int3(tid.xy, 0)).xyz;
-    float dist = is_sky ? 2400.0 : length(pos);
-    float3 lit = is_sky ? skyCol : gTextures[pc.resolved_lighting_slot].Load(int3(tid.xy, 0)).rgb;
+    float3 pos = float3(0.0);
+    bool is_sky = (nrm.w < -0.5)
+        || !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, uint2(pc.width, pc.height), pos);
 
-    if (pc.enable_aerial_fog == 1u && !is_sky) {
-        // Gentle horizon perspective starting past 120m so distant lit & shadowed HLOD proxies retain vivid lighting contrast
-        float fogDist = max(dist - 120.0, 0.0);
-        float fogDensity = 0.00050;
-        float fog = 1.0 - exp(-fogDist * fogDensity);
-        float3 horizonSky = evalCelestialSky(normalize(float3(viewDir.x, max(viewDir.y, 0.04), viewDir.z)), sunDir, moonDir, hour, false);
-        lit = lerp(lit, horizonSky, saturate(fog * 0.42));
-    } else if (pc.enable_aerial_fog == 2u) {
-        // Kovir Alpine Valley Atmosphere:
-        // 1. Cold blue-teal exponential height fog settled in the glacial valley & fjord
-        float dayT = smoothstep(-0.10, 0.25, sunDir.y);
-        float sunForward = pow(max(dot(viewDir, normalize(sunDir)), 0.0), 6.0);
-        float3 valleyFogCol = lerp(
-            float3(0.03, 0.06, 0.11),
-            lerp(float3(0.28, 0.44, 0.56), float3(0.74, 0.64, 0.54), sunForward * 0.42),
-            dayT
-        );
+    float3 lit = is_sky
+        ? sampleSkyViewPhysical(pc.sky_view_slot, view_dir, sun_dir, moon_dir)
+        : gTextures[pc.resolved_lighting_slot].Load(int3(tid.xy, 0)).rgb;
+
+    if (pc.enable_aerial_fog != 0u) {
         if (!is_sky) {
-            float worldY = pos.y + cam.camera_world_pos.y;
-            float heightDecay = exp(-max(worldY - 6.0, 0.0) * 0.0095);
-            float valleyFog = 1.0 - exp(-max(dist - 90.0, 0.0) * (0.00028 + 0.00082 * heightDecay));
-            lit = lerp(lit, valleyFogCol, saturate(valleyFog * 0.72));
-        }
-
-        // 2. Depth-aware 8-step Ray-Marched Cliffside Mountain Cloud Mist (clinging around y = 55..175m!)
-        float t_anim = cam.camera_world_pos.w;
-        float march_max = min(dist, 1950.0);
-        float march_min = 140.0;
-        if (march_max > march_min) {
-            float jitter = frac(sin(dot(float2(tid.xy), float2(12.9898, 78.233))) * 43758.5453);
-            const int STEPS = 8;
-            float step_len = (march_max - march_min) / float(STEPS);
-            float trans = 1.0;
-            float3 cloud_accum = float3(0.0);
-            float3 sun_cloud_col = lerp(float3(0.10, 0.15, 0.24), float3(1.05, 0.98, 0.92), dayT);
-            float3 amb_cloud_col = lerp(float3(0.04, 0.08, 0.14), float3(0.56, 0.68, 0.80), dayT);
-            float phase = 0.45 + 0.55 * pow(max(dot(viewDir, normalize(sunDir)), 0.0), 4.0);
-
-            [unroll]
-            for (int i = 0; i < STEPS; ++i) {
-                float ray_t = march_min + (float(i) + jitter) * step_len;
-                float3 wp = cam.camera_world_pos.xyz + viewDir * ray_t;
-                // Band concentrated along mid-cliff faces (y = 65..220m), billowing mountain clouds clinging to crags!
-                float band = exp(-pow((wp.y - 132.0) / 56.0, 2.0));
-                if (band > 0.04) {
-                    float wall_bias = smoothstep(70.0, 380.0, abs(wp.x) + abs(wp.z) * 0.22);
-                    float3 q = wp * float3(0.0034, 0.0095, 0.0034) + float3(t_anim * 0.012, 0.0, -t_anim * 0.008);
-                    float n = cloudFbm(q);
-                    float dens = saturate((n - 0.45) * 3.4) * band * (0.48 + 0.52 * wall_bias);
-                    if (dens > 0.002) {
-                        float alpha = 1.0 - exp(-dens * step_len * 0.0062);
-                        float top_lit = saturate((wp.y - 68.0) / 85.0);
-                        float3 sc = lerp(amb_cloud_col, sun_cloud_col, top_lit * 0.65 + phase * 0.35);
-                        cloud_accum += trans * sc * alpha;
-                        trans *= (1.0 - alpha);
-                    }
-                }
+            // 1. Long-Range Physical Rayleigh + Mie 3D Aerial Perspective LUT (`0..32 km`)!
+            float dist_m = length(pos);
+            float dist_km = dist_m * 0.001;
+            float aerial_fade = smoothstep(0.06, 0.25, dist_km);
+            if (aerial_fade > 0.001) {
+                float4 ap = sampleAerialLutTrilinear(pc.sky_aerial_slot, uv, dist_km);
+                float ap_w = (pc.enable_aerial_fog == 2u) ? 0.50 : 0.36;
+                float t_eff = lerp(1.0, ap.a, aerial_fade * ap_w);
+                lit = lit * t_eff + ap.rgb * (aerial_fade * ap_w);
             }
-            lit = lit * trans + cloud_accum;
         }
+
+        // 2. Near/Mid `160×90×64` Froxel Volumetric Fog (VSM God-Rays + Local Light Shafts + Valley Mist)!
+        float view_z = is_sky ? VF_Z_FAR : max(-mul(cam.view, float4(pos, 1.0)).z, VF_Z_NEAR);
+        float4 vf = sampleVolFogTrilinear(pc.vol_fog_slot, uv, min(view_z, VF_Z_FAR));
+        lit = lit * vf.a + vf.rgb;
     }
 
-    gStorageImages[pc.out_hdr_slot][tid.xy] = float4(lit, is_sky ? 0.0 : 1.0);
+    gStorageImages[pc.out_hdr_slot][tid.xy] = float4(max(lit, 0.0), is_sky ? 0.0 : 1.0);
 }

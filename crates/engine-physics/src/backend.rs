@@ -1,6 +1,7 @@
 use engine_assets::ColliderShape;
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyKind {
@@ -11,7 +12,7 @@ pub enum BodyKind {
     DynamicCharacter,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PhysicsBodySpawn {
     pub entity: EntityId,
     pub kind: BodyKind,
@@ -36,6 +37,15 @@ pub struct ContactEvent {
     pub impulse: f32,
 }
 
+/// Generic trigger volume / impulse zone activation event emitted on overlap/contact
+/// (replaces hardcoded game-specific spring-pad rules inside the physics solver).
+#[derive(Clone, Copy, Debug)]
+pub struct TriggerEvent {
+    pub trigger_entity: EntityId,
+    pub other_entity: EntityId,
+    pub impulse_applied: Vec3,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SweepHit {
     pub toi: f32,
@@ -55,6 +65,12 @@ pub struct PhysicsInputBuffer {
     pub character_drives: Vec<(EntityId, Vec3)>,
     /// Hard-reset teleports `(entity, world_pos)` when a dynamic body/character falls into an abyss.
     pub teleports: Vec<(EntityId, DVec3)>,
+    /// Optional per-entity collision group bitmasks `(entity, memberships, filter)`.
+    pub collision_filters: Vec<(EntityId, u32, u32)>,
+    /// Optional generic trigger impulse zones `(trigger_entity, velocity_impulse)`.
+    pub trigger_zones: Vec<(EntityId, Vec3)>,
+    /// Optional LWC viewer world position to drive chunk-quantized Floating Origin rebasing (`128 m` grid).
+    pub viewer_origin: Option<DVec3>,
 }
 
 impl PhysicsInputBuffer {
@@ -65,27 +81,59 @@ impl PhysicsInputBuffer {
         self.impulses.clear();
         self.character_drives.clear();
         self.teleports.clear();
+        self.collision_filters.clear();
+        self.trigger_zones.clear();
+        self.viewer_origin = None;
     }
 }
 
 /// Written by Physics Thread after stepping -> consumed by Game Thread at start of Frame N+1
 /// to drive dynamic transforms, Mover collision adjudication, UAF feedback, and impact audio.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct PhysicsOutputBuffer {
     pub dynamic_transforms: Vec<(EntityId, DVec3, Quat, Vec3)>,
     pub contacts: Vec<ContactEvent>,
+    pub trigger_events: Vec<TriggerEvent>,
+    /// Double-buffered read-only spatial query snapshot (`ExternalStructuresQueue` pattern)
+    /// consumed safely by Game Thread `MoverComponent` & `FootIkTrait` with zero locks!
+    pub query_snapshot: Option<Arc<dyn PhysicsSceneQuery>>,
+    /// Exact fixed-step render interpolation factor `accumulator / fixed_dt` in `[0, 1)`.
+    pub interpolation_alpha: f32,
+    pub substeps_executed: u32,
     pub active_body_count: u32,
+    pub sleeping_body_count: u32,
+    /// Current chunk-quantized LWC floating origin used by the physics solver.
+    pub physics_origin: DVec3,
     pub step_ms: f32,
+}
+
+impl std::fmt::Debug for PhysicsOutputBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhysicsOutputBuffer")
+            .field("dynamic_transforms", &self.dynamic_transforms.len())
+            .field("contacts", &self.contacts.len())
+            .field("trigger_events", &self.trigger_events.len())
+            .field("has_query_snapshot", &self.query_snapshot.is_some())
+            .field("interpolation_alpha", &self.interpolation_alpha)
+            .field("substeps_executed", &self.substeps_executed)
+            .field("active_body_count", &self.active_body_count)
+            .field("sleeping_body_count", &self.sleeping_body_count)
+            .field("physics_origin", &self.physics_origin)
+            .field("step_ms", &self.step_ms)
+            .finish()
+    }
 }
 
 impl PhysicsOutputBuffer {
     pub fn clear(&mut self) {
         self.dynamic_transforms.clear();
         self.contacts.clear();
+        self.trigger_events.clear();
+        self.query_snapshot = None;
     }
 }
 
-/// Read-only spatial query view consumed by Mover 2.0 for deterministic Sweep & Slide adjudication.
+/// Read-only spatial query view consumed by Mover 2.0 & FootIK for deterministic Sweep & Slide adjudication.
 pub trait PhysicsSceneQuery: Send + Sync {
     fn raycast_down(&self, origin: DVec3, max_dist: f32, ignore: Option<EntityId>) -> Option<SweepHit>;
     fn sweep_capsule(
@@ -102,6 +150,6 @@ pub trait PhysicsSceneQuery: Send + Sync {
 pub trait PhysicsBackend: Send + 'static {
     fn sync_inputs(&mut self, inputs: &PhysicsInputBuffer);
     fn step(&mut self, fixed_dt: f32);
-    fn write_outputs(&self, outputs: &mut PhysicsOutputBuffer);
+    fn write_outputs(&mut self, outputs: &mut PhysicsOutputBuffer);
     fn scene_query(&self) -> &dyn PhysicsSceneQuery;
 }

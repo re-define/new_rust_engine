@@ -421,6 +421,9 @@ fn run_benchmark(
     let mut sum_tri_cl_p1 = 0u64;
     let mut sum_tri_cl_hiz = 0u64;
     let mut sum_tri_cl_rec = 0u64;
+    let mut sum_soft_tri_cl = 0u64;
+    let mut sum_bvh_hiz_culled = 0u64;
+    let mut sum_dirty_patches = 0u64;
     let mut sum_voxel_bricks = 0u64;
     let mut sum_soft_bricks = 0u64;
     let mut sum_voxel_clusters = 0u64;
@@ -468,6 +471,9 @@ fn run_benchmark(
         sum_tri_cl_p1 += gs.tri_clusters_pass1 as u64;
         sum_tri_cl_hiz += gs.tri_clusters_hiz_culled as u64;
         sum_tri_cl_rec += gs.tri_clusters_recovered as u64;
+        sum_soft_tri_cl += gs.soft_tri_clusters_rendered as u64;
+        sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
+        sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
         sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
         sum_soft_bricks += gs.soft_bricks_rendered as u64;
         sum_voxel_clusters += gs.voxel_clusters_visible as u64;
@@ -531,7 +537,7 @@ fn run_benchmark(
         0.0
     };
     println!(
-        "Nanite DAG+BVH8 : VK_EXT_mesh_shader={} | DAG Assets {} (NDAG Cache: {} hits / {} misses, warmup {:.2}s) | {} insts | BVH8 Nodes {:.0}/f | DAG Groups {:.0}/f",
+        "Nanite DAG+BVH8 : VK_EXT_mesh_shader={} | DAG Assets {} (NDAG Cache: {} hits / {} misses, warmup {:.2}s) | {} insts | BVH8 Nodes {:.0}/f (Hi-Z Culled {:.0}/f) | DAG Groups {:.0}/f",
         if last_stream.mesh_shader_active { "ACTIVE" } else { "FALLBACK" },
         last_stream.dag_assets_baked,
         last_stream.dag_cache_hits,
@@ -539,6 +545,7 @@ fn run_benchmark(
         warmup_s,
         last_stream.dag_instances_active,
         sum_bvh_nodes as f64 / n,
+        sum_bvh_hiz_culled as f64 / n,
         sum_dag_groups as f64 / n,
     );
     let sw_total_px = sum_sw_early_z_rej + sum_sw_traced_px;
@@ -548,8 +555,9 @@ fn run_benchmark(
         0.0
     };
     println!(
-        "Meshlet+Bricks  : TriMeshlets {:.0}/f (Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | VoxelClusters {:.0}/f (ProxyOnly RootFastPath {:.0}/f) -> 4x4x4 Bricks HW {:.0} + SW {:.0}/f (Depth-Bucket Early-Z {:.1}%)",
+        "Meshlet+Bricks  : TriMeshlets {:.0}/f (SW MicroTri {:.0}/f, Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | VoxelClusters {:.0}/f (ProxyOnly RootFastPath {:.0}/f) -> 4x4x4 Bricks HW {:.0} + SW {:.0}/f (Depth-Bucket Early-Z {:.1}%)",
         (sum_tri_cl_p1 + sum_tri_cl_rec) as f64 / n,
+        sum_soft_tri_cl as f64 / n,
         sum_tri_cl_hiz as f64 / n,
         sum_tri_cl_rec as f64 / n,
         cl_hiz_pct,
@@ -558,6 +566,12 @@ fn run_benchmark(
         sum_voxel_bricks as f64 / n,
         sum_soft_bricks as f64 / n,
         sw_early_z_pct,
+    );
+    println!(
+        "GPUScene+SVT    : DirtyPatches {:.0}/f (avg of {} insts) | SVT MipBias {:.2}",
+        sum_dirty_patches as f64 / n,
+        last_stream.dag_instances_active,
+        last_stream.svt_residency_mip_bias,
     );
     println!(
         "DAG Tris Drawn  : Main {:.2}M tris/f | Shadow {:.2}M tris/f (Near {:.0} + Far {:.0} meshlets + {:.0} Far Voxel Bricks/f)",

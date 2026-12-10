@@ -11,10 +11,13 @@ pub mod motion_bank;
 pub mod traits;
 pub mod warping;
 
-pub use motion_bank::{CharacterProfile, MotionBank, MotionPose, PcaKdTree, SearchHit};
+pub use motion_bank::{
+    BoneMask, CharacterProfile, MirrorBoneTable, MotionBank, MotionPose, PcaKdTree, SearchHit,
+    SkeletonBankBinding,
+};
 pub use traits::{
     AnimTrait, CompactPose, FootIkTrait, InertializationTrait, MotionMatchingTrait,
     PhysicsAnimFeedback, TraitStack, UafEvalContext, UafInstance, UpperBodyOverlayTrait,
-    evaluate_uaf_batch,
+    bake_skin_matrices, bake_skin_matrices_bound, evaluate_uaf_batch, evaluate_uaf_batch_bound,
 };
 pub use warping::{MotionWarpingTrait, WarpMode, WarpTarget, WarpWindow};

@@ -14,10 +14,11 @@ pub mod resources;
 pub mod rhi_thread;
 pub mod swapchain;
 
+pub use ash::vk;
 pub use commands::{
     BarrierPlan, BufferBarrierDesc, CompiledPassSubmit, DynamicAttachmentDesc,
     DynamicRenderingPassDesc, ImageBarrierDesc, RhiFramePacket, SecondaryRecorder,
-    StagingCopyCmd, WorkerCommandPools,
+    StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, WorkerCommandPools,
 };
 pub use device::{MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice};
 pub use resources::{

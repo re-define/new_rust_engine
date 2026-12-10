@@ -8,18 +8,119 @@ use engine_world::{ChunkResidency, LightKind, World};
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 
-/// 80-byte GPU vertex matching `VertexData` in `shaders/common.slang` (scalar layout).
+/// Slim 24-byte GPU static vertex (`80 B -> 24 B`, 70% reduction!) matching `VertexData` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVertex {
     pub pos: [f32; 3],
-    pub _p0: f32,
-    pub normal: [f32; 3],
-    pub _p1: f32,
+    pub oct_normal: u32,
     pub uv: [f32; 2],
-    pub _p2: [f32; 2],
-    pub joints: [u32; 4],
-    pub weights: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<GpuVertex>() == 24);
+
+/// Optional 8-byte GPU skinning side-stream allocated ONLY for skinned meshes (`GpuSkinVertex`).
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuSkinVertex {
+    pub joints_u8x4: u32,
+    pub weights_u8x4: u32,
+}
+const _: () = assert!(std::mem::size_of::<GpuSkinVertex>() == 8);
+
+/// 40-byte persistent Mesh Table Entry (`GpuMeshTableEntry` in `shaders/common.slang`).
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuMeshTableEntry {
+    pub vertex_bda: u64,
+    pub skin_verts_bda: u64,
+    pub index_bda: u64,
+    pub cluster_asset_bda: u64,
+    pub mesh_flags: u32,
+    pub index_count: u32,
+}
+const _: () = assert!(std::mem::size_of::<GpuMeshTableEntry>() == 40);
+
+pub const MESH_FLAG_INDEX_U16: u32 = 1 << 0;
+pub const INST_FLAG_CLUSTER_LOD: u32 = 1 << 24;
+pub const INST_FLAG_TOMBSTONE: u32 = 1 << 31;
+
+/// 48-byte dynamic-only previous-frame affine transform (`GpuPrevModel`).
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuPrevModel {
+    pub row0: [f32; 4],
+    pub row1: [f32; 4],
+    pub row2: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<GpuPrevModel>() == 48);
+
+#[inline]
+pub fn pack_oct_normal_snorm16x2(n: [f32; 3]) -> u32 {
+    let v = Vec3::from_array(n).normalize_or(Vec3::Y);
+    let l1 = (v.x.abs() + v.y.abs() + v.z.abs()).max(1e-6);
+    let mut ox = v.x / l1;
+    let mut oy = v.y / l1;
+    if v.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
+        let nx = (1.0 - oy.abs()) * sx;
+        let ny = (1.0 - ox.abs()) * sy;
+        ox = nx;
+        oy = ny;
+    }
+    let ix = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    let iy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    (ix as u16 as u32) | ((iy as u16 as u32) << 16)
+}
+
+#[inline]
+pub fn pack_skin_vertex(joints: [u16; 4], weights: [f32; 4]) -> GpuSkinVertex {
+    let j0 = joints[0].min(255) as u32;
+    let j1 = joints[1].min(255) as u32;
+    let j2 = joints[2].min(255) as u32;
+    let j3 = joints[3].min(255) as u32;
+    let sum = (weights[0] + weights[1] + weights[2] + weights[3]).max(0.0);
+    let wu = if sum > 1e-5 {
+        let mut q = [0u32; 4];
+        let mut rem = 255i32;
+        let mut best_i = 0usize;
+        let mut best_w = -1.0f32;
+        for i in 0..4 {
+            let wn = (weights[i].max(0.0) / sum).clamp(0.0, 1.0);
+            if wn > best_w {
+                best_w = wn;
+                best_i = i;
+            }
+            q[i] = (wn * 255.0).round().min(255.0) as u32;
+            rem -= q[i] as i32;
+        }
+        q[best_i] = (q[best_i] as i32 + rem).clamp(0, 255) as u32;
+        q
+    } else {
+        [0, 0, 0, 0]
+    };
+    GpuSkinVertex {
+        joints_u8x4: j0 | (j1 << 8) | (j2 << 16) | (j3 << 24),
+        weights_u8x4: wu[0] | (wu[1] << 8) | (wu[2] << 16) | (wu[3] << 24),
+    }
+}
+
+#[inline]
+pub fn pack_unorm8x4(c: [f32; 4]) -> u32 {
+    let r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let a = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+#[inline]
+pub fn mat4_to_rows3(m: Mat4) -> [[f32; 4]; 3] {
+    [
+        [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x],
+        [m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y],
+        [m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z],
+    ]
 }
 
 /// Camera & celestial frame uniform buffer (BDA-addressed).
@@ -40,6 +141,11 @@ pub struct GpuCamera {
     pub sky_and_exposure: [f32; 4],
     pub screen_and_counts: [u32; 4],
     pub jitter_and_flags: [f32; 4],
+    pub scene_origin_delta: [f32; 4],
+    pub mesh_table_bda: u64,
+    pub prev_models_bda: u64,
+    pub page_residency_bda: u64,
+    pub _cam_pad0: u64,
 }
 
 /// Cache-line aligned 64-byte physical light matching Citadel's 7 light kinds.
@@ -64,28 +170,37 @@ pub struct GpuMaterial {
     pub extra_slots: [u32; 4],
 }
 
-/// Per-instance GPU record addressed via BDA in `cull_frustum.slang`, `geometry_vis.slang` and `shadow_depth.slang`.
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+/// Slim 96-byte persistent `GpuOnly` GPUScene Instance (`224 B -> 96 B`, 57% reduction!)
+/// matching `GpuDrawInstance` in `shaders/common.slang`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuDrawInstance {
-    pub model: [[f32; 4]; 4],
-    pub prev_model: [[f32; 4]; 4],
-    pub tint: [f32; 4],
+    pub model_row0: [f32; 4],
+    pub model_row1: [f32; 4],
+    pub model_row2: [f32; 4],
     pub bounds_sphere: [f32; 4],
-    pub vertex_bda: u64,
-    pub index_bda: u64,
-    pub cluster_asset_bda: u64,
+    pub tint_packed: u32,
+    pub mesh_idx: u32,
     pub material_idx: u32,
-    pub entity_id_lo: u32,
-    pub tags_lo: u32,
+    pub prev_model_idx: u32,
     pub skin_offset: u32,
-    pub skin_count: u32,
-    pub flags: u32,
-    pub batch_idx: u32,
-    pub batch_base_instance: u32,
     pub prev_skin_offset: u32,
-    pub _pad1: u32,
+    pub flags_and_skin: u32,
+    pub batch_and_base: u32,
 }
+const _: () = assert!(std::mem::size_of::<GpuDrawInstance>() == 96);
+
+/// 112-byte dirty patch record scattered into persistent `GpuOnly` `instances_gpu_buf` by `gpu_scene_scatter.slang`.
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuInstancePatch {
+    pub dst_slot: u32,
+    pub _p0: u32,
+    pub _p1: u32,
+    pub _p2: u32,
+    pub inst: GpuDrawInstance,
+}
+const _: () = assert!(std::mem::size_of::<GpuInstancePatch>() == 112);
 
 /// 192-byte GPU Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap Frame Descriptor
 /// matching `GpuVsmFrame` in `shaders/common.slang`.
@@ -100,7 +215,8 @@ pub struct GpuVsmFrame {
 }
 const _: () = assert!(std::mem::size_of::<GpuVsmFrame>() == 192);
 
-/// 160-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture BDA table matching `GpuVisFrameDesc` in `shaders/common.slang`.
+/// 208-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + MPC BDA table
+/// matching `GpuVisFrameDesc` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVisFrameDesc {
@@ -123,9 +239,15 @@ pub struct GpuVisFrameDesc {
     pub mat_bin_meta_bda: u64,
     pub mat_args_bda: u64,
     pub cluster_args_bda: u64,
-    pub _pad0: u64,
+    pub shading_mask_bda: u64,
+    pub mpc_bda: u64,
+    pub svt_feedback_hash_bda: u64,
+    pub svt_feedback_compact_bda: u64,
+    pub svt_page_table_bda: u64,
+    pub soft_tri_p1_bda: u64,
+    pub soft_tri_p2_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 160);
+const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 208);
 
 /// 128-byte GPU->CPU asynchronous telemetry & streaming demand feedback packet (`uint[32]`),
 /// read back on retired frame slot `N - 2` with zero pipeline stalls!
@@ -380,6 +502,9 @@ pub struct ExtractedRenderItem {
     pub residency: ChunkResidency,
     pub bounds_center_rel: [f32; 3],
     pub bounds_radius: f32,
+    pub world_pos: DVec3,
+    pub bounds_center_world: DVec3,
+    pub is_dynamic_transform: bool,
 }
 
 /// Completely immutable, zero-entity-pointer RenderSnapshot handed from Game Thread -> Render Thread.
@@ -575,10 +700,13 @@ pub fn extract_snapshot(
                 (u32::MAX, u32::MAX, 0)
             };
 
-        // Exact camera-relative world bounding sphere for GPU-driven compute frustum & shadow culling
+        // Exact world & camera-relative bounding sphere for GPU-driven culling + persistent GPUScene diffing!
         let scl = row.transform.scl();
         let max_scl = scl.x.abs().max(scl.y.abs()).max(scl.z.abs()).max(0.01);
-        let center_rel = model.transform_point3(Vec3::from_array(bounds_center));
+        let rot_scl_mat = Mat4::from_scale_rotation_translation(scl, row.transform.rot(), Vec3::ZERO);
+        let bounds_offset_w = rot_scl_mat.transform_point3(Vec3::from_array(bounds_center));
+        let bounds_center_world = world_pos + bounds_offset_w.as_dvec3();
+        let center_rel = (bounds_center_world - camera.world_pos).as_vec3();
         let world_radius = (bounds_radius * max_scl).max(row.bounds[3]);
 
         items.push(ExtractedRenderItem {
@@ -595,6 +723,9 @@ pub fn extract_snapshot(
             residency,
             bounds_center_rel: center_rel.to_array(),
             bounds_radius: world_radius,
+            world_pos,
+            bounds_center_world,
+            is_dynamic_transform,
         });
     });
 

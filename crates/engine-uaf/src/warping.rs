@@ -98,17 +98,28 @@ impl MotionWarpingTrait {
 
             match w.mode {
                 WarpMode::SkewWarp => {
-                    // Skew remaining positional error proportionally to authored motion progress
+                    // UE5 `URootMotionModifier_SkewWarp`: transform into RootSyncSpace aligned with
+                    // the authored remaining travel direction -> scale along authored axis + smooth
+                    // orthogonal shear so original clip acceleration/deceleration cadence is preserved!
                     let predicted_end = authored_remaining_travel;
-                    let error = remaining_world - predicted_end;
-                    let travel_len = authored_remaining_travel.length();
-                    let step_weight = if travel_len > 0.05 {
-                        (authored_step.translation.length() / travel_len)
-                            .clamp(frac * 0.5, (frac * 1.6).min(1.0))
+                    let pred_len = predicted_end.length();
+                    if pred_len > 0.05 {
+                        let sync_axis = predicted_end / pred_len;
+                        // Parallel progress along authored motion curve
+                        let step_par = authored_step.translation.dot(sync_axis);
+                        let step_perp = authored_step.translation - sync_axis * step_par;
+                        let target_par = remaining_world.dot(sync_axis);
+                        let target_perp = remaining_world - sync_axis * target_par;
+
+                        let scale_par = (target_par / pred_len).clamp(0.25, 3.25);
+                        let shear_progress = (step_par.abs() / pred_len)
+                            .clamp(frac * 0.45, (frac * 1.65).min(1.0));
+                        out.translation = sync_axis * (step_par * scale_par)
+                            + step_perp
+                            + target_perp * shear_progress;
                     } else {
-                        frac
-                    };
-                    out.translation = authored_step.translation + error * step_weight;
+                        out.translation = remaining_world * frac;
+                    }
                 }
                 WarpMode::ScaleWarp => {
                     let cur_len = authored_remaining_travel.length().max(0.05);

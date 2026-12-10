@@ -109,6 +109,7 @@ impl RenderThread {
                     )?;
                     let vstreamer = GpuVirtualPageStreamer::new(
                         Arc::clone(&device),
+                        &bindless,
                         VirtualStreamBudget::default(),
                     )?;
                     let rhi = RhiThread::spawn(
@@ -328,7 +329,7 @@ fn execute_render_frame(
 
     let t0 = Instant::now();
 
-    // 1. Upload frame Camera / VSM Clipmap / Instances / 64B Lights / Materials / Skin Matrices
+    // 1. Upload frame Camera / VSM Clipmap / Instances / 64B Lights / Skin Matrices / MPC
     //    AND collect zero-stall retired `N - 2` GPU->CPU feedback (Hi-Z, VSM, SVT, Cluster-LOD)!
     gpu_scene.prepare_frame(
         frame_slot,
@@ -336,9 +337,12 @@ fn execute_render_frame(
         assets,
         config.taa_blend,
         config.denoise_mode as u32,
+        vstreamer.svt_page_table.device_address,
+        vstreamer.residency_mip_bias,
+        vstreamer.page_residency_bda(),
     )?;
 
-    // 2. Tick 64 KiB GPU Virtual Geometry & SVT Virtual Texture Streamer with work-conserving quota sharing!
+    // 2. Tick 64 KiB GPU Virtual Geometry, Async BC7/BC5 Texture Uploads & Real 2D SVT Atlas Streaming!
     let completed_tl = device.completed_graphics_timeline()?;
     let cur_tl = device
         .graphics_timeline_value
@@ -360,19 +364,34 @@ fn execute_render_frame(
         }
     }
     let mut transfer_copies = vstreamer.tick(&combined_units, cur_tl, completed_tl)?;
+    // Drain persistent `GpuOnly` Material Table, Mesh Table & Per-Slot Skinning DMA updates into Dedicated Transfer Queue!
+    let scene_copies =
+        gpu_scene.drain_gpu_scene_transfers(frame_slot, &mut vstreamer.staging, cur_tl)?;
+    transfer_copies.extend(scene_copies);
+    // Drain async BC7/BC5/RGBA8 texture mip-chain uploads (ZERO `immediate_submit()` stalls!)
+    let mut image_copies = gpu_scene
+        .vt
+        .drain_async_uploads(&mut vstreamer.staging, cur_tl)?;
     let svt_budget = vstreamer
         .budget
         .max_upload_pages_per_frame
         .saturating_sub(transfer_copies.len() as u32)
-        .max(8);
-    let svt_copies = vstreamer.tick_svt_feedback(
-        gpu_fb.svt_tile_keys(),
+        .max(12);
+    let svt_keys: &[u32] = if !gpu_scene.last_svt_compact_keys.is_empty() {
+        &gpu_scene.last_svt_compact_keys
+    } else {
+        gpu_fb.svt_tile_keys()
+    };
+    let svt_img_copies = vstreamer.tick_svt_feedback(
+        svt_keys,
         gpu_fb.svt_feedback_count(),
+        assets,
+        &gpu_scene.vt,
         cur_tl,
         completed_tl,
         svt_budget,
     )?;
-    transfer_copies.extend(svt_copies);
+    image_copies.extend(svt_img_copies);
     vstreamer.stats.frustum_visible = gpu_fb.frustum_visible();
     vstreamer.stats.hiz_culled_pass1 = gpu_fb.hiz_culled_pass1();
     vstreamer.stats.hiz_recovered_pass2 = gpu_fb.hiz_recovered_pass2();
@@ -391,6 +410,9 @@ fn execute_render_frame(
     vstreamer.stats.tri_clusters_pass1 = ca[50];
     vstreamer.stats.tri_clusters_hiz_culled = ca[51];
     vstreamer.stats.tri_clusters_recovered = ca[52];
+    vstreamer.stats.soft_tri_clusters_rendered = ca[100];
+    vstreamer.stats.bvh_nodes_hiz_culled = ca[116];
+    vstreamer.stats.gpu_scene_dirty_patches = gpu_scene.dirty_patch_count;
     vstreamer.stats.voxel_bricks_rendered = ca[53];
     vstreamer.stats.soft_bricks_rendered = ca[58];
     vstreamer.stats.voxel_clusters_visible = ca[63];
@@ -418,20 +440,12 @@ fn execute_render_frame(
     let ping = (snapshot.frame_index as usize) % 2;
     let pong = 1 - ping;
 
-    bb.visibility_buffer = Some(rdg.register_image(
-        FrameRenderTargets::as_rdg_resource(&t.visibility, 0, 0),
-        vk::ImageLayout::UNDEFINED,
-    ));
     bb.gbuf_albedo = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.gbuf_albedo, s.gbuf_albedo_s, s.gbuf_albedo_u),
         vk::ImageLayout::UNDEFINED,
     ));
     bb.gbuf_normal = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.gbuf_normal, s.gbuf_normal_s, s.gbuf_normal_u),
-        vk::ImageLayout::UNDEFINED,
-    ));
-    bb.gbuf_pos = Some(rdg.register_image(
-        FrameRenderTargets::as_rdg_resource(&t.gbuf_pos, s.gbuf_pos_s, s.gbuf_pos_u),
         vk::ImageLayout::UNDEFINED,
     ));
     bb.depth_reverse_z = Some(rdg.register_image(
@@ -458,6 +472,42 @@ fn execute_render_frame(
         FrameRenderTargets::as_rdg_resource(&t.shadow_mask, s.shadow_mask_s, s.shadow_mask_u),
         vk::ImageLayout::UNDEFINED,
     ));
+    bb.sky_transmittance = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(
+            &t.sky_transmittance,
+            s.sky_transmittance_s,
+            s.sky_transmittance_u,
+        ),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.sky_multiscatter = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(
+            &t.sky_multiscatter,
+            s.sky_multiscatter_s,
+            s.sky_multiscatter_u,
+        ),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.sky_view = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.sky_view, s.sky_view_s, s.sky_view_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.sky_aerial = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.sky_aerial, s.sky_aerial_s, s.sky_aerial_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.sky_prefilter = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.sky_prefilter, s.sky_prefilter_s, s.sky_prefilter_u),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    ));
+    bb.gtao_raw = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.gtao_raw, s.gtao_raw_s, s.gtao_raw_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.gtao_filtered = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.gtao_filtered, s.gtao_filtered_s, s.gtao_filtered_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
     bb.raw_direct = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.raw_direct, s.raw_direct_s, s.raw_direct_u),
         vk::ImageLayout::UNDEFINED,
@@ -470,10 +520,32 @@ fn execute_render_frame(
         FrameRenderTargets::as_rdg_resource(&t.resolved_lighting, s.resolved_s, s.resolved_u),
         vk::ImageLayout::UNDEFINED,
     ));
+    bb.vol_fog_raw = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(&t.vol_fog_raw, s.vol_fog_raw_s, s.vol_fog_raw_u),
+        vk::ImageLayout::UNDEFINED,
+    ));
+    bb.vol_fog_integrated = Some(rdg.register_image(
+        FrameRenderTargets::as_rdg_resource(
+            &t.vol_fog_integrated,
+            s.vol_fog_integrated_s,
+            s.vol_fog_integrated_u,
+        ),
+        vk::ImageLayout::UNDEFINED,
+    ));
     bb.hdr_color = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.hdr_color, s.hdr_s, s.hdr_u),
         vk::ImageLayout::UNDEFINED,
     ));
+    for lvl in 0..6usize {
+        bb.bloom_mips[lvl] = Some(rdg.register_image(
+            FrameRenderTargets::as_rdg_resource(
+                &t.bloom_mips[lvl],
+                s.bloom_s[lvl],
+                s.bloom_u[lvl],
+            ),
+            vk::ImageLayout::UNDEFINED,
+        ));
+    }
     bb.taa_history_prev = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.taa_history[ping], s.taa_s[ping], s.taa_u[ping]),
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -541,6 +613,15 @@ fn execute_render_frame(
                         dst_stage: vk::PipelineStageFlags2::COPY,
                         dst_access: vk::AccessFlags2::TRANSFER_READ,
                     },
+                    engine_rhi_vulkan::BufferBarrierDesc {
+                        buffer: fb.svt_feedback_compact_buf.handle,
+                        offset: 0,
+                        size: vk::WHOLE_SIZE,
+                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::COPY,
+                        dst_access: vk::AccessFlags2::TRANSFER_READ,
+                    },
                 ],
             },
             true,
@@ -561,7 +642,17 @@ fn execute_render_frame(
             RdgPassKind::CopyBuffer {
                 src: fb.cluster_args_buf.handle,
                 dst: fb.cluster_args_readback_buf.handle,
-                size: 512,
+                size: 576,
+            },
+            true,
+        );
+        rdg.add_pass(
+            "CopySvtFeedbackCompactToHost",
+            vec![],
+            RdgPassKind::CopyBuffer {
+                src: fb.svt_feedback_compact_buf.handle,
+                dst: fb.svt_feedback_compact_readback_buf.handle,
+                size: 257 * 4,
             },
             true,
         );
@@ -593,6 +684,7 @@ fn execute_render_frame(
 
     // 6. Compile RDG (Dead-Pass Culling + Synchronization2 Barrier synthesis)
     let (mut packet, rdg_report) = rdg.compile(snapshot.frame_index, transfer_copies, None);
+    packet.image_copies = image_copies;
     if has_swapchain {
         packet.present_blit_src = Some((
             t.ldr_output.handle,

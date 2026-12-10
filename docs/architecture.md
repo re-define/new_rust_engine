@@ -318,7 +318,7 @@ flowchart LR
 ## 6. 独立工程目录结构与分阶段实施计划
 
 ### 6.1 独立新建目录 Workspace 规划
-建议在仓库同级新建独立目录（例如 `d:\resource\code\rust\next_engine\`），通过配置指向 `../render_lab/assets` 零拷贝复用全部资产：
+建议在仓库同级新建独立目录（例如 `../next_engine/`），通过配置指向 `../render_lab/assets` 零拷贝复用全部资产：
 
 ```text
 next_engine/

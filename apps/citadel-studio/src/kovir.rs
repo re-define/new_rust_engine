@@ -17,9 +17,8 @@
 use crate::citadel::CitadelLightRig;
 use crate::kovir_assets::{
     build_kovir_terrain_chunk, build_nordic_cottage, build_proxy_cottage_mesh,
-    build_proxy_fortress_mesh, build_stone_bridge_mesh, build_unified_alpine_spruce,
-    build_unified_spruce_grove, fbm2, kovir_height, kovir_normal, peninsula_fort_blend,
-    river_center_x, river_half_width, river_signed_dist, valdrest_town_blend,
+    build_proxy_fortress_mesh, build_stone_bridge_mesh, fbm2, kovir_height, kovir_normal,
+    peninsula_fort_blend, river_center_x, river_half_width, river_signed_dist, valdrest_town_blend,
 };
 use anyhow::Result;
 use engine_assets::{
@@ -411,7 +410,7 @@ pub fn build_kovir_scene(
             ..Default::default()
         },
     );
-    // Distant 3D Micro-Voxel Conifer Materials (`SHADING_FOLIAGE` + `alpine_biome = true` -> reads baked 26-neighbor AO & snow class!)
+    // Distant 3D Micro-Voxel Conifer Material for `.clod` Ancient Imperial Pine accent proxies
     let mat_voxel_pine = reg.insert_named(
         "kovir::mat_voxel_pine",
         MaterialAsset {
@@ -419,18 +418,6 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.10, 0.23, 0.09, 1.0],
             roughness: 0.76,
-            double_sided: true,
-            alpine_biome: true,
-            ..Default::default()
-        },
-    );
-    let mat_voxel_fir = reg.insert_named(
-        "kovir::mat_voxel_fir",
-        MaterialAsset {
-            name: "Kovir 3D Micro-Voxel Alpine Fir".into(),
-            shading: ShadingModel::Foliage,
-            base_color: [0.13, 0.27, 0.10, 1.0],
-            roughness: 0.74,
             double_sided: true,
             alpine_biome: true,
             ..Default::default()
@@ -517,40 +504,7 @@ pub fn build_kovir_scene(
         Ok(arc.mesh)
     };
 
-    // 3 Sculpted High-Precision Unified Pointed Nordic Alpine Spruces (1 entity per tree! 12-bone Nanite
-    // Skinning wind rigging, baked volumetric crown AO + bark/needle/snow channels, ZERO WPO!)
-    // + matching 4-tree Unified Spruce Groves whose DAG root SGGX Voxel Clusters render in `ProxyOnly`!
-    let mut spruce_raw: Vec<MeshAsset> = Vec::with_capacity(3);
-    for (vi, &(sh, sr, snow)) in [
-        (16.0f32, 4.4f32, 0.0f32),  // Deep emerald valley spruce
-        (19.5, 4.9, 0.35),          // Tall snow-dusted ridge spruce
-        (13.0, 3.8, 0.12),          // Dense olive alpine fir
-    ]
-    .iter()
-    .enumerate()
-    {
-        spruce_raw.push(build_unified_alpine_spruce(
-            &format!("kovir_spruce_{vi}"),
-            sh,
-            sr,
-            snow,
-            (vi + 1) as u32 * 17,
-        ));
-    }
-    let sp_refs: Vec<&MeshAsset> = spruce_raw.iter().collect();
-    // 2 Varied 4-tree Unified Spruce Grove Assemblies (baked into SGGX DAG root voxel clusters for `ProxyOnly`!)
-    let m_spruce_grove_a = reg.insert_named(
-        "kovir::spruce_grove_a",
-        build_unified_spruce_grove("kovir_spruce_grove_a", &sp_refs, 4, 4.8, 11),
-    );
-    let m_spruce_grove_b = reg.insert_named(
-        "kovir::spruce_grove_b",
-        build_unified_spruce_grove("kovir_spruce_grove_b", &sp_refs, 4, 5.4, 29),
-    );
-    let mut spruce_meshes: Vec<AssetHandle<MeshAsset>> = Vec::with_capacity(3);
-    for (vi, unified) in spruce_raw.into_iter().enumerate() {
-        spruce_meshes.push(reg.insert_named(&format!("kovir::spruce_{vi}"), unified));
-    }
+    // Procedural foliage materials used by UE5-PCG rocky-ridge botanical conifers & Nanite Assembly hero showcase trees
     let mat_spruce_emerald = reg.insert_named(
         "kovir::mat_spruce_emerald",
         MaterialAsset {
@@ -779,38 +733,102 @@ pub fn build_kovir_scene(
         engine.registered_virtual_units.push(uid);
     }
 
-    // Load Poly Haven CC0 photogrammetry `fir_sapling` (3 distinct 3D conifer variants rigged with 4-bone skeletal wind!)
+    // Load 3 Poly Haven CC0 High-Precision Photogrammetry 3D Conifer Kits (9 distinct species/variants:
+    // 122k–685k 100%-opaque 3D needle triangles each! Zero alpha cutout cards, per-variant 12-bone
+    // Nanite Skinning wind rigging, and Unified Tri+SGGX Voxel Cluster DAGs for seamless ProxyOnly LOD!):
+    //   1. `fir_sapling_medium` (`_a`: 685k tris / 8.74m, `_b`: 421k tris / 7.68m, `_c`: 428k tris / 5.75m)
+    //   2. `pine_sapling_small` (`_a`: 142k tris / 1.28m, `_b`: 122k tris / 1.05m, `_c`: 133k tris / 0.96m)
+    //   3. `fir_sapling`        (`_a`: 157k tris / 1.29m, `_b`: 151k tris / 1.08m, `_c`: 125k tris / 0.74m)
+    struct PhotoConiferKit {
+        hero_prims: Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>,
+        valley_prims: Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>,
+        proxy_crown: (AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>),
+        norm_scale: f32,
+        local_radius: f32,
+    }
+    let collect_conifer_variants = |scene: &GltfSceneData,
+                                    norm_scales: [f32; 3],
+                                    local_radii: [f32; 3]|
+     -> Vec<PhotoConiferKit> {
+        let mut grouped: [Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>; 3] =
+            [Vec::new(), Vec::new(), Vec::new()];
+        for inst in &scene.instances {
+            let slot = if inst.name.contains("_a") {
+                0
+            } else if inst.name.contains("_b") {
+                1
+            } else {
+                2
+            };
+            grouped[slot].push((inst.mesh, inst.material));
+        }
+        let mut out = Vec::with_capacity(3);
+        for (slot, prims) in grouped.into_iter().enumerate() {
+            if prims.is_empty() {
+                continue;
+            }
+            // In all 3 Poly Haven conifer kits: `prim[0]` = bark/branches, `prim[1]` = dense 3D needles/twigs,
+            // optional `prim[2]` = dead branches. Keep `(branches + needles)` in valley and all prims on hero trees!
+            let valley_prims = if prims.len() >= 2 {
+                prims[..2].to_vec()
+            } else {
+                prims.clone()
+            };
+            let proxy_crown = prims.get(1).copied().unwrap_or(prims[0]);
+            out.push(PhotoConiferKit {
+                hero_prims: prims,
+                valley_prims,
+                proxy_crown,
+                norm_scale: norm_scales[slot],
+                local_radius: local_radii[slot],
+            });
+        }
+        out
+    };
+
+    let fir_med_gltf = load_gltf_scene_with_options(
+        &reg,
+        "kovir::fir_sapling_medium",
+        &mod_root.join("fir_sapling_medium/fir_sapling_medium_1k.gltf"),
+        ShadingModel::Foliage,
+        true,
+        true,
+    )?;
+    let pine_sm_gltf = load_gltf_scene_with_options(
+        &reg,
+        "kovir::pine_sapling_small",
+        &mod_root.join("pine_sapling_small/pine_sapling_small_1k.gltf"),
+        ShadingModel::Foliage,
+        true,
+        true,
+    )?;
     let fir_gltf = load_gltf_scene_with_options(
         &reg,
         "kovir::fir_sapling",
         &mod_root.join("fir_sapling/fir_sapling_1k.gltf"),
         ShadingModel::Foliage,
         true,
-        false,
+        true,
     )?;
-    // Collect distinct variants (`fir_sapling_a`, `fir_sapling_b`, `fir_sapling_c`) by node name so each spawns centered at (0,0,0)!
-    let mut fir_variants: Vec<Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>> =
-        vec![Vec::new(), Vec::new(), Vec::new()];
-    for inst in &fir_gltf.instances {
-        let slot = if inst.name.contains("_a") {
-            0
-        } else if inst.name.contains("_b") {
-            1
-        } else {
-            2
-        };
-        fir_variants[slot].push((inst.mesh, inst.material));
-    }
-    // Build unified 12-bone photogrammetry fir mesh whose DAG root SGGX Voxel Clusters serve `ProxyOnly`!
-    let fir_a_arcs: Vec<Arc<MeshAsset>> = fir_variants[0]
-        .iter()
-        .filter_map(|(mh, _)| reg.get(*mh))
-        .collect();
-    let fir_a_refs: Vec<&MeshAsset> = fir_a_arcs.iter().map(|a| a.as_ref()).collect();
-    let m_fir_unified = reg.insert_named(
-        "kovir::fir_unified",
-        merge_foliage_wood_canopy("kovir_fir_unified", &[], &fir_a_refs, 0.30),
-    );
+
+    let mut photo_conifers: Vec<PhotoConiferKit> = Vec::with_capacity(9);
+    photo_conifers.extend(collect_conifer_variants(
+        &fir_med_gltf,
+        [2.28, 2.48, 2.90],
+        [5.4, 4.7, 4.1],
+    ));
+    photo_conifers.extend(collect_conifer_variants(
+        &pine_sm_gltf,
+        [13.8, 15.8, 17.0],
+        [0.86, 0.82, 0.80],
+    ));
+    photo_conifers.extend(collect_conifer_variants(
+        &fir_gltf,
+        [14.2, 16.2, 20.2],
+        [0.86, 0.82, 0.78],
+    ));
+    // Weighted valley species mix: 50% towering 420k–685k `fir_sapling_medium`, 25% `pine_sapling_small`, 25% `fir_sapling`!
+    let valley_species_lut: [usize; 12] = [0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8];
 
     // Photoscanned Cliffs, Mountains & Rocks (with `alpine_biome = true` so crisp snow collects on ledges!)
     let g_cliff_red1 = load_gltf_scene_with_options(
@@ -1057,26 +1075,26 @@ pub fn build_kovir_scene(
                 ..Default::default()
             });
 
-            // ULTRA-DENSE Witcher-4-Style Conifer Spruce Forest Blanket across the entire 3.2 km valley!
-            // - Near/Mid (`detail_entities`): up to 430 interlocking 4-bone skeletal Alpine Spruces per 128m chunk
-            //   (~1 tree every 5.4m -> unbroken emerald/olive conifer sea!) + dense undergrowth ferns & ancient `.clod` pines!
-            // - Far (`proxy_entities`): up to 72 4-tree 3D Micro-Voxel Spruce Groves per chunk (= ~288 visible 3D voxel
-            //   conifers per 128m chunk -> 80,000+ lush distant voxel trees climbing organic wavy alpine treelines!)
+            // HIGH-PRECISION Photogrammetry Conifer Forest Blanket across the entire 3.2 km valley!
+            // - Near/Mid (`detail_entities`): up to 260 interlocking 12-bone Nanite-Skinned Poly Haven CC0
+            //   photogrammetry conifers per 128m chunk (122k–685k 3D needle tris each -> billions of source tris!)
+            // - Far (`proxy_entities`): up to 130 matching Unified DAG Root SGGX Voxel Conifers per chunk
+            //   using the EXACT same photogrammetry crown assets & 1K PBR needle textures for pop-free transitions!
             let is_core_valley = gx.abs() <= 5 && gz.abs() <= 5;
             let is_mid_valley = gx.abs() <= 8 && gz.abs() <= 8;
             let detail_attempts = if is_core_valley {
-                430
+                310
             } else if is_mid_valley {
-                210
+                175
             } else {
                 84
             };
             let proxy_attempts = if is_core_valley {
-                72
+                145
             } else if is_mid_valley {
-                52
+                100
             } else {
-                32
+                60
             };
 
             // Jittered stratified grid inside each 128m chunk for ultra-even continuous canopy coverage!
@@ -1130,6 +1148,12 @@ pub fn build_kovir_scene(
                     _ => [0.96, 1.02, 0.88, 1.0],
                 };
 
+                let species_slot = valley_species_lut
+                    [(k + (gx * 5 + gz * 11).unsigned_abs() as usize) % valley_species_lut.len()]
+                    % photo_conifers.len();
+                let kit = &photo_conifers[species_slot];
+                let tree_sc = sc * kit.norm_scale;
+
                 let use_clod_pine = is_core_valley && k % 47 == 0;
                 if use_clod_pine {
                     bp.detail_entities.push(EntitySpawnDesc {
@@ -1156,43 +1180,44 @@ pub fn build_kovir_scene(
                         ..Default::default()
                     });
                 } else {
-                    // Single unified 4-bone skeletal Alpine Spruce (trunk + 7 serrated tiers + AO + snow!)
-                    let sp_mesh = spruce_meshes[k % spruce_meshes.len()];
-                    let sp_mat = if (k + gx.unsigned_abs() as usize) % 3 == 0 {
-                        mat_spruce_olive
-                    } else {
-                        mat_spruce_emerald
-                    };
-                    bp.detail_entities.push(EntitySpawnDesc {
-                        name: format!("Kovir Skeletal Spruce ({gx},{gz})-{k}"),
-                        world_position: pos,
-                        rotation: rot,
-                        scale: Vec3::splat(sc),
-                        bounds_radius: 11.5 * sc,
-                        tags: foliage_tags,
-                        mesh: sp_mesh.id,
-                        material: sp_mat.id,
-                        tint,
-                        ..Default::default()
-                    });
+                    // High-precision 12-bone Nanite-Skinned Poly Haven photogrammetry conifer (branches + 3D needles!)
+                    for &(mh, mat_h) in &kit.valley_prims {
+                        bp.detail_entities.push(EntitySpawnDesc {
+                            name: format!("Kovir Photogrammetry Conifer ({gx},{gz})-{k}"),
+                            world_position: pos,
+                            rotation: rot,
+                            scale: Vec3::splat(tree_sc),
+                            bounds_radius: kit.local_radius * tree_sc,
+                            tags: foliage_tags,
+                            mesh: mh.id,
+                            material: mat_h.id,
+                            tint,
+                            ..Default::default()
+                        });
+                    }
                 }
 
-                // Matching 4-tree Unified Spruce Grove in `proxy_entities` -> GPU emits DAG root SGGX Voxel Clusters!
+                // Matching Unified DAG Root SGGX Voxel Conifer in `proxy_entities` (exact same photogrammetry
+                // 3D crown asset + 1K PBR needle texture -> zero color/silhouette pop at the 660m streaming ring!)
                 let proxy_stride = (detail_attempts / proxy_attempts.max(1)).max(1);
                 if k % proxy_stride == 0 && placed_proxy < proxy_attempts {
                     placed_proxy += 1;
-                    let (vox_mesh, vox_mat, vox_sc) = match placed_proxy % 6 {
-                        0 => (m_fir_unified, mat_voxel_fir, sc * 10.5),
-                        1 => (m_pine_unified, mat_voxel_pine, sc * 1.18),
-                        2 | 4 => (m_spruce_grove_a, mat_voxel_spruce, sc * 1.05),
-                        _ => (m_spruce_grove_b, mat_voxel_spruce, sc * 1.08),
+                    let (vox_mesh, vox_mat, vox_sc, vox_rad) = if placed_proxy % 12 == 0 {
+                        (m_pine_unified, mat_voxel_pine, sc * 1.24, 13.5 * sc)
+                    } else {
+                        (
+                            kit.proxy_crown.0,
+                            kit.proxy_crown.1,
+                            tree_sc * 1.12,
+                            kit.local_radius * tree_sc * 1.15,
+                        )
                     };
                     bp.proxy_entities.push(EntitySpawnDesc {
-                        name: format!("Kovir 3D Voxel Grove ({gx},{gz})-{k}"),
+                        name: format!("Kovir Photogrammetry SGGX Voxel ({gx},{gz})-{k}"),
                         world_position: pos,
                         rotation: rot,
                         scale: Vec3::splat(vox_sc),
-                        bounds_radius: 16.0 * sc,
+                        bounds_radius: vox_rad,
                         tags: voxel_tags,
                         mesh: vox_mesh.id,
                         material: vox_mat.id,
@@ -1334,54 +1359,57 @@ pub fn build_kovir_scene(
     }
 
     // =========================================================================
-    // 5. HERO FOREGROUND PHOTOGRAMMETRY CONIFERS (`fir_sapling_a/b/c`, 4-bone skeletal!)
+    // 5. HERO FOREGROUND PHOTOGRAMMETRY CONIFERS (685k-tri `fir_sapling_medium_a/b/c` +
+    //    `pine_sapling_small` + `fir_sapling`, 12-bone Nanite Skinning!)
     //    Framing the iconic rocky cliff overlook edge (bottom-right of Frame 0!) & Valdrest edges!
     // =========================================================================
     let hero_firs: &[(f32, f32, f32, usize)] = &[
         // Right cliff edge & canyon drop-off right in front of Frame 0 overlook (`eye=(198, *, 276)`)!
-        (178.0, 232.0, 15.5, 0),
-        (194.0, 236.0, 17.5, 1),
-        (164.0, 224.0, 14.5, 2),
-        (152.0, 238.0, 16.0, 0),
-        (184.0, 212.0, 15.0, 1),
-        (162.0, 200.0, 16.5, 0),
-        (142.0, 208.0, 15.5, 1),
-        (170.0, 184.0, 14.8, 2),
-        (134.0, 180.0, 16.2, 0),
-        (198.0, 204.0, 15.2, 0),
-        (118.0, 158.0, 14.5, 1),
-        (102.0, 136.0, 14.0, 2),
+        (178.0, 232.0, 1.18, 0),
+        (194.0, 236.0, 1.28, 1),
+        (164.0, 224.0, 1.12, 2),
+        (152.0, 238.0, 1.22, 0),
+        (184.0, 212.0, 1.15, 3),
+        (162.0, 200.0, 1.24, 0),
+        (142.0, 208.0, 1.18, 1),
+        (170.0, 184.0, 1.14, 6),
+        (134.0, 180.0, 1.25, 0),
+        (198.0, 204.0, 1.16, 2),
+        (118.0, 158.0, 1.12, 1),
+        (102.0, 136.0, 1.10, 4),
         // Forest edges framing Valdrest village & harbor
-        (98.0, 56.0, 12.5, 0),
-        (114.0, 24.0, 13.5, 1),
-        (118.0, -22.0, 14.0, 0),
-        (110.0, -78.0, 12.8, 2),
-        (78.0, -110.0, 12.0, 1),
-        (-18.0, 92.0, 13.2, 0),
-        (-92.0, -16.0, 13.5, 1),
-        (-102.0, -76.0, 12.5, 0),
+        (98.0, 56.0, 1.04, 0),
+        (114.0, 24.0, 1.12, 1),
+        (118.0, -22.0, 1.16, 2),
+        (110.0, -78.0, 1.06, 5),
+        (78.0, -110.0, 1.02, 7),
+        (-18.0, 92.0, 1.08, 0),
+        (-92.0, -16.0, 1.12, 1),
+        (-102.0, -76.0, 1.05, 3),
         // Around the Arched Stone Bridge approaches
-        (-62.0, -152.0, 12.2, 0),
-        (-174.0, -148.0, 13.0, 1),
-        (-182.0, -106.0, 12.8, 2),
+        (-62.0, -152.0, 1.04, 0),
+        (-174.0, -148.0, 1.10, 1),
+        (-182.0, -106.0, 1.08, 2),
     ];
-    for (idx, &(fx, fz, fscale, variant)) in hero_firs.iter().enumerate() {
+    for (idx, &(fx, fz, rel_scale, variant)) in hero_firs.iter().enumerate() {
         let fy = kovir_height(fx, fz);
         if fy < 3.0 {
             continue;
         }
         let rot = Quat::from_rotation_y(idx as f32 * 1.37);
         let pos = DVec3::new(fx as f64, (fy - 0.5) as f64, fz as f64);
-        for &(mh, mat_h) in &fir_variants[variant % fir_variants.len()] {
+        let kit = &photo_conifers[variant % photo_conifers.len()];
+        let fscale = rel_scale * kit.norm_scale;
+        for &(mh, mat_h) in &kit.hero_prims {
             push_bp_detail(
                 chunk_sz,
                 &mut bps,
                 EntitySpawnDesc {
-                    name: format!("Hero Skeletal Photogrammetry Fir {idx}"),
+                    name: format!("Hero Skeletal Photogrammetry Conifer {idx}"),
                     world_position: pos,
                     rotation: rot,
                     scale: Vec3::splat(fscale),
-                    bounds_radius: 1.1 * fscale,
+                    bounds_radius: kit.local_radius * fscale,
                     tags: foliage_tags,
                     mesh: mh.id,
                     material: mat_h.id,
@@ -1393,14 +1421,14 @@ pub fn build_kovir_scene(
             chunk_sz,
             &mut bps,
             EntitySpawnDesc {
-                name: format!("Hero Voxel Fir Proxy {idx}"),
+                name: format!("Hero Voxel Conifer Proxy {idx}"),
                 world_position: pos,
                 rotation: rot,
-                scale: Vec3::splat(fscale * 0.92),
-                bounds_radius: 1.1 * fscale,
+                scale: Vec3::splat(fscale * 1.06),
+                bounds_radius: kit.local_radius * fscale * 1.10,
                 tags: voxel_tags,
-                mesh: m_fir_unified.id,
-                material: mat_voxel_fir.id,
+                mesh: kit.proxy_crown.0.id,
+                material: kit.proxy_crown.1.id,
                 ..Default::default()
             },
         );

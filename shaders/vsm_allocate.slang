@@ -1,26 +1,26 @@
-// Virtual Shadow Map (VSM) Physical Page Pool Allocator & Cross-Frame Static Cache (`vsm_allocate.slang`).
-// Matches persistent `tags[128]` against `wanted[10]` (320 virtual pages):
-// - If a requested virtual page already resides in the physical pool with matching `(abs_xy, level, light_hash)`:
-//   -> CACHE HIT! Zero re-population needed!
-// - If missing or invalidated by sun movement / camera motion:
-//   -> Allocates a free or evicted physical slot (up to `limits.w` dirty pages/frame), writes `mapping[vid]`
-//      and appends `(vid, phys_slot)` into `dirty_bda[]` for `vsm_populate.slang`!
+// Virtual Shadow Map (VSM) Dual-Slice Static/Dynamic Physical Page Allocator (`vsm_allocate.slang`).
+// Ported from UE5 `VSMStaticCaching`:
+// - Static Slice 0 (`y in [0..2048)`): preserved across frames whenever `(abs_xy, level, sun_hash)` matches!
+// - Dynamic Slice 1 (`y in [2048..4096)`): ONLY populated for virtual pages marked dirty by `vsm_invalidate.slang`!
+// - Writes exact `VkDispatchIndirectCommand(16, 16, work)` into `vsm_args_bda` so `VsmPopulateDirtyPagesPass`
+//   dispatches ZERO wasted workgroups when static pages hit cache!
 import common;
 
 struct VsmAllocPush {
     uint64_t vsm_frame_bda;
-    uint64_t vsm_wanted_bda;  // uint[10]
-    uint64_t vsm_tags_bda;    // int4[128] persistent across frames!
-    uint64_t vsm_mapping_bda; // uint[320] (0 = unmapped, slot+1 = mapped physical page!)
-    uint64_t vsm_dirty_bda;   // uint2[128] = (virtual_page_id, phys_slot)
-    uint64_t vsm_args_bda;    // uint[4] = DispatchIndirect (16, 16, dirty_count, 0)
-    uint64_t stats_bda;       // uint[32]
+    uint64_t vsm_wanted_bda;       // uint[10]
+    uint64_t vsm_dynamic_mask_bda; // uint[10] from `vsm_invalidate.slang`
+    uint64_t vsm_tags_bda;         // int4[256] persistent across frames!
+    uint64_t vsm_mapping_bda;      // uint[320] (bits 0..15: slot+1, bit 16: has_dynamic_slice!)
+    uint64_t vsm_dirty_bda;        // uint2[256] = (vid | (slice_flags << 16), phys_slot)
+    uint64_t vsm_args_bda;         // uint[4] = DispatchIndirect (16, 16, work, 0)
+    uint64_t stats_bda;            // uint[32]
 };
 
 [[vk::push_constant]] ConstantBuffer<VsmAllocPush> pc;
 
 groupshared uint sOldSlot[VSM_TOTAL_PAGES];
-groupshared uint sSelected[VSM_TOTAL_PAGES];
+groupshared uint sSliceFlags[VSM_TOTAL_PAGES]; // bit 0: update static slice 0, bit 1: update dynamic slice 1
 groupshared uint sUsed[VSM_POOL_CAPACITY];
 
 [shader("compute")]
@@ -28,6 +28,7 @@ groupshared uint sUsed[VSM_POOL_CAPACITY];
 void cs_main(uint lane : SV_GroupIndex) {
     GpuVsmFrame f = *(GpuVsmFrame*)pc.vsm_frame_bda;
     uint* wanted = (uint*)pc.vsm_wanted_bda;
+    uint* dyn_mask = (uint*)pc.vsm_dynamic_mask_bda;
     int4* tags = (int4*)pc.vsm_tags_bda;
     uint* mapping = (uint*)pc.vsm_mapping_bda;
     uint2* dirty = (uint2*)pc.vsm_dirty_bda;
@@ -40,7 +41,7 @@ void cs_main(uint lane : SV_GroupIndex) {
 
     for (uint i = lane; i < total; i += 64u) {
         sOldSlot[i] = 0u;
-        sSelected[i] = 0u;
+        sSliceFlags[i] = 0u;
         mapping[i] = 0u;
     }
     for (uint s = lane; s < cap; s += 64u) {
@@ -71,31 +72,40 @@ void cs_main(uint lane : SV_GroupIndex) {
     for (uint j = 0u; j < total; ++j) {
         uint level = VSM_LEVELS - 1u - (j / (n * n));
         uint id = level * (n * n) + (j % (n * n));
-        if ((wanted[id / 32u] & (1u << (id % 32u))) == 0u) continue;
+        uint word_idx = id / 32u;
+        uint bit_mask = 1u << (id % 32u);
+        if ((wanted[word_idx] & bit_mask) == 0u) continue;
         requested++;
 
         uint old = sOldSlot[id];
-        bool cache_valid = (old != 0u) && (tags[old - 1u].w == f.levels[level].w);
+        bool static_valid = (old != 0u) && (tags[old - 1u].w == f.levels[level].w);
+        bool has_dyn = (pc.vsm_dynamic_mask_bda != 0) && ((dyn_mask[word_idx] & bit_mask) != 0u);
+
         if (admitted >= cap) {
             continue;
         }
-        if (!cache_valid && updates >= f.limits.w) {
-            // Never unmap an already-resident page when update budget is saturated (eliminates flashing holes!)
+
+        uint needed_slices = (static_valid ? 0u : 1u) | (has_dyn ? 2u : 0u);
+        if (needed_slices != 0u && updates >= f.limits.w) {
+            // Never unmap an already-resident static page when update budget is saturated (zero holes!)
             if (old != 0u) {
                 admitted++;
                 sUsed[old - 1u] = 1u;
-                mapping[id] = old;
+                mapping[id] = old; // Fall back safely to pristine Static Slice 0!
                 hits++;
             }
             continue;
         }
+
         admitted++;
         if (old != 0u) sUsed[old - 1u] = 1u;
-        if (cache_valid) {
+        if (needed_slices == 0u) {
+            // 100% STATIC CACHE HIT -> ZERO GPU work!
             mapping[id] = old;
             hits++;
         } else {
-            sSelected[id] = 1u;
+            if (static_valid) hits++; // Static layer survived; only dynamic slice updates!
+            sSliceFlags[id] = needed_slices;
             updates++;
         }
     }
@@ -103,7 +113,8 @@ void cs_main(uint lane : SV_GroupIndex) {
     uint work = 0u;
     uint cursor = 0u;
     for (uint id = 0u; id < total; ++id) {
-        if (sSelected[id] != 0u) {
+        uint sf = sSliceFlags[id];
+        if (sf != 0u) {
             uint slot = sOldSlot[id];
             if (slot == 0u) {
                 while (cursor < cap && sUsed[cursor] != 0u) cursor++;
@@ -114,12 +125,13 @@ void cs_main(uint lane : SV_GroupIndex) {
             uint l = id / (n * n);
             int2 abs_xy = f.levels[l].xy + int2(int(id % n), int((id / n) % n));
             tags[slot - 1u] = int4(abs_xy, int(l + 1u), f.levels[l].w);
-            mapping[id] = slot;
-            dirty[work++] = uint2(id, slot - 1u);
+            uint dyn_bit = ((sf & 2u) != 0u) ? 0x10000u : 0u;
+            mapping[id] = slot | dyn_bit;
+            dirty[work++] = uint2(id | (sf << 16u), slot - 1u);
         }
     }
 
-    // DispatchIndirect dimensions for `vsm_populate.slang`: (128/8, 128/8, work)
+    // Exact DispatchIndirect dimensions for `vsm_populate.slang`: `(16, 16, work)`!
     args[0] = VSM_PAGE_TEXELS / 8u;
     args[1] = VSM_PAGE_TEXELS / 8u;
     args[2] = work;

@@ -116,6 +116,10 @@ pub struct World {
     pub lights: HashMap<EntityId, LightComponent>,
     pub extra_assets: HashMap<EntityId, Vec<UntypedAssetRef>>,
     pub last_streaming_stats: StreamingStats,
+    /// Entities that entered `ActiveSim` with `PHYSICS_CAPABLE` since last drain (consumed by Runtime -> PhysicsThread).
+    entered_active_physics: Vec<EntityId>,
+    /// Entities that left `ActiveSim` or unloaded since last drain (consumed by Runtime -> PhysicsThread).
+    exited_active_physics: Vec<EntityId>,
 }
 
 impl World {
@@ -134,7 +138,18 @@ impl World {
             lights: HashMap::new(),
             extra_assets: HashMap::new(),
             last_streaming_stats: StreamingStats::default(),
+            entered_active_physics: Vec::new(),
+            exited_active_physics: Vec::new(),
         })
+    }
+
+    /// Drain streaming physics lifecycle events (`entered_active_sim`, `exited_active_sim`) emitted
+    /// by `update_streaming` / `unload_chunk` so `EngineRuntime` automatically synchronizes `PhysicsThread`!
+    pub fn take_streaming_physics_events(&mut self) -> (Vec<EntityId>, Vec<EntityId>) {
+        (
+            std::mem::take(&mut self.entered_active_physics),
+            std::mem::take(&mut self.exited_active_physics),
+        )
     }
 
     #[inline]
@@ -509,9 +524,21 @@ impl World {
         };
         let mut to_recycle = Vec::new();
         for &bid in &chunk.blocks {
-            let ids: Vec<EntityId> = block_soa::ids(self.arena.block_bytes(bid)).to_vec();
-            for id in ids {
+            let bytes = self.arena.block_bytes(bid);
+            let n = block_soa::block_count(bytes);
+            let ids: Vec<(EntityId, EntityTags)> = (0..n)
+                .map(|r| {
+                    let row = block_soa::read_row(bytes, r);
+                    (row.id, row.tags)
+                })
+                .collect();
+            for (id, tags) in ids {
                 if self.is_alive(id) {
+                    if tags.contains(EntityTags::PHYSICS_ACTIVE)
+                        || tags.contains(EntityTags::PHYSICS_CAPABLE)
+                    {
+                        self.exited_active_physics.push(id);
+                    }
                     let loc = &mut self.locations[id.index as usize];
                     loc.alive = false;
                     loc.generation = loc.generation.wrapping_add(1).max(1);
@@ -608,7 +635,8 @@ impl World {
                         let activate = desired == ChunkResidency::ActiveSim;
                         for mut d in bp.detail_entities {
                             d.tags.insert(EntityTags::SPATIALLY_LOADED);
-                            if activate && d.tags.contains(EntityTags::PHYSICS_CAPABLE) {
+                            let phys_act = activate && d.tags.contains(EntityTags::PHYSICS_CAPABLE);
+                            if phys_act {
                                 d.tags.insert(EntityTags::PHYSICS_ACTIVE);
                             } else {
                                 d.tags.remove(EntityTags::PHYSICS_ACTIVE);
@@ -618,7 +646,10 @@ impl World {
                             } else {
                                 d.tags.remove(EntityTags::UAF_ACTIVE);
                             }
-                            self.spawn(d)?;
+                            let eid = self.spawn(d)?;
+                            if phys_act {
+                                self.entered_active_physics.push(eid);
+                            }
                         }
                         stats.chunks_loaded_this_frame += 1;
                     }
@@ -626,7 +657,15 @@ impl World {
                         if let Some(chunk) = self.chunks.get_mut(&coord) {
                             chunk.residency = ChunkResidency::ActiveSim;
                             for &bid in &chunk.blocks {
-                                let tags = block_soa::tags_mut(self.arena.block_bytes_mut(bid));
+                                let bytes = self.arena.block_bytes_mut(bid);
+                                let n = block_soa::block_count(bytes);
+                                for r in 0..n {
+                                    let row = block_soa::read_row(bytes, r);
+                                    if row.tags.contains(EntityTags::PHYSICS_CAPABLE) {
+                                        self.entered_active_physics.push(row.id);
+                                    }
+                                }
+                                let tags = block_soa::tags_mut(bytes);
                                 for t in tags {
                                     if t.contains(EntityTags::PHYSICS_CAPABLE) {
                                         t.insert(EntityTags::PHYSICS_ACTIVE);
@@ -642,7 +681,17 @@ impl World {
                         if let Some(chunk) = self.chunks.get_mut(&coord) {
                             chunk.residency = ChunkResidency::LoadedDormant;
                             for &bid in &chunk.blocks {
-                                let tags = block_soa::tags_mut(self.arena.block_bytes_mut(bid));
+                                let bytes = self.arena.block_bytes_mut(bid);
+                                let n = block_soa::block_count(bytes);
+                                for r in 0..n {
+                                    let row = block_soa::read_row(bytes, r);
+                                    if row.tags.contains(EntityTags::PHYSICS_ACTIVE)
+                                        || row.tags.contains(EntityTags::PHYSICS_CAPABLE)
+                                    {
+                                        self.exited_active_physics.push(row.id);
+                                    }
+                                }
+                                let tags = block_soa::tags_mut(bytes);
                                 for t in tags {
                                     t.remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
                                 }
@@ -720,6 +769,78 @@ impl World {
                 }
             }
         }
+    }
+
+    /// Snapshot all known spatial chunks (resident + unloaded blueprints) for UI World Partition visualization:
+    /// returns `(coord, residency, entity_count, block_count)` sorted by `(z, x)`.
+    pub fn chunk_grid_summary(&self) -> Vec<(IVec3, ChunkResidency, u32, u32)> {
+        let mut by_coord: HashMap<IVec3, (ChunkResidency, u32, u32)> =
+            HashMap::with_capacity(self.blueprints.len().max(self.chunks.len()));
+        for &coord in self.blueprints.keys() {
+            by_coord.insert(coord, (ChunkResidency::Unloaded, 0, 0));
+        }
+        for (&coord, chunk) in &self.chunks {
+            let mut ent_cnt = 0u32;
+            for &bid in &chunk.blocks {
+                ent_cnt += block_soa::block_count(self.arena.block_bytes(bid)) as u32;
+            }
+            by_coord.insert(coord, (chunk.residency, ent_cnt, chunk.blocks.len() as u32));
+        }
+        let mut out: Vec<(IVec3, ChunkResidency, u32, u32)> = by_coord
+            .into_iter()
+            .map(|(c, (r, e, b))| (c, r, e, b))
+            .collect();
+        out.sort_unstable_by_key(|(c, _, _, _)| (c.z, c.x));
+        out
+    }
+
+    /// Count live entities stored in the Persistent Layer.
+    pub fn persistent_entity_count(&self) -> u32 {
+        self.persistent
+            .blocks
+            .iter()
+            .map(|&bid| block_soa::block_count(self.arena.block_bytes(bid)) as u32)
+            .sum()
+    }
+
+    /// Collect entities living inside a specific spatial chunk (`Some(coord)`) or Persistent Layer (`None`).
+    /// Returns `(residency, block_count, total_entities, sampled_rows)` where each row contains
+    /// `(EntityRowData, world_position, display_name)`.
+    pub fn inspect_chunk_entities(
+        &self,
+        coord: Option<IVec3>,
+        max_items: usize,
+    ) -> (ChunkResidency, u32, u32, Vec<(EntityRowData, DVec3, String)>) {
+        let (chunk_opt, origin) = match coord {
+            Some(c) => (self.chunks.get(&c), self.chunk_origin(c)),
+            None => (Some(&self.persistent), DVec3::ZERO),
+        };
+        let Some(chunk) = chunk_opt else {
+            return (ChunkResidency::Unloaded, 0, 0, Vec::new());
+        };
+        let mut total = 0u32;
+        let mut rows = Vec::with_capacity(max_items.min(256));
+        for &bid in &chunk.blocks {
+            let bytes = self.arena.block_bytes(bid);
+            let n = block_soa::block_count(bytes);
+            total += n as u32;
+            if rows.len() < max_items {
+                for r in 0..n {
+                    if rows.len() >= max_items {
+                        break;
+                    }
+                    let row = block_soa::read_row(bytes, r);
+                    let wpos = origin + row.transform.pos().as_dvec3();
+                    let name = self
+                        .names
+                        .get(&row.id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Entity#{}", row.id.index));
+                    rows.push((row, wpos, name));
+                }
+            }
+        }
+        (chunk.residency, chunk.blocks.len() as u32, total, rows)
     }
 
     pub fn world_mat4(&self, id: EntityId) -> Option<Mat4> {

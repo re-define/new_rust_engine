@@ -276,6 +276,8 @@ pub fn build_kovir_terrain_chunk(
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
+        flags: engine_assets::MeshFlags::EXPLICIT_SET
+            | engine_assets::MeshFlags::TERRAIN_TRADITIONAL,
         clod_streams: None,
         clod_paging: None,
         pages_path: None,
@@ -360,6 +362,7 @@ impl SimpleMeshBuilder {
             indices: self.indices,
             bounds_center: [0.0; 3],
             bounds_radius: 0.0,
+            flags: engine_assets::MeshFlags::NONE,
             clod_streams: None,
             clod_paging: None,
             pages_path: None,
@@ -622,6 +625,7 @@ pub fn build_proxy_fortress_mesh(name: &str) -> MeshAsset {
 /// serrated conifer bough tiers + precomputed volumetric crown AO in `uv.x` + bark/needle/snow class
 /// in `uv.y`) in ONE single draw-instanced mesh!
 /// Rigged with our 12-bone hierarchical Nanite Skinning wind skeleton (`skin_foliage_mesh`) — ZERO WPO!
+#[allow(dead_code)]
 pub fn build_unified_alpine_spruce(
     name: &str,
     height: f32,
@@ -761,6 +765,9 @@ pub fn build_unified_alpine_spruce(
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
+        flags: engine_assets::MeshFlags::EXPLICIT_SET
+            | engine_assets::MeshFlags::DAG_ELIGIBLE
+            | engine_assets::MeshFlags::FOLIAGE_VOXEL_DAG,
         clod_streams: None,
         clod_paging: None,
         pages_path: None,
@@ -775,6 +782,7 @@ pub fn build_unified_alpine_spruce(
 /// `ProxyOnly` Grove `MeshAsset` baked into a Unified Tri+SGGX Voxel Cluster DAG (`NDAG`).
 /// At `ProxyOnly` horizon distances, `cluster_instances.slang` bypasses BVH8 traversal and emits
 /// this grove's root SGGX `4×4×4` voxel clusters directly (zero legacy cube-mesh proxies!).
+#[allow(dead_code)]
 pub fn build_unified_spruce_grove(
     name: &str,
     species: &[&MeshAsset],
@@ -825,6 +833,9 @@ pub fn build_unified_spruce_grove(
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
+        flags: engine_assets::MeshFlags::EXPLICIT_SET
+            | engine_assets::MeshFlags::DAG_ELIGIBLE
+            | engine_assets::MeshFlags::FOLIAGE_VOXEL_DAG,
         clod_streams: None,
         clod_paging: None,
         pages_path: None,

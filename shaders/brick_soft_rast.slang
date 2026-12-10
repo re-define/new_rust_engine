@@ -38,17 +38,19 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint brick_local = job.z;
     uint packed_fade = job.w;
 
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
-    GpuClusterAsset asset = *(GpuClusterAsset*)inst.cluster_asset_bda;
+    GpuMeshTableEntry mesh = instMesh(inst, cam);
+    GpuClusterAsset asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
     GpuMeshlet m = ((GpuMeshlet*)asset.meshlets_bda)[meshlet_idx];
     if (brick_local >= m.vertex_count) return;
 
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVoxelBrick br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset + brick_local];
 
-    float4x4 model = inst.model;
-    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && inst.skin_count > 0u) {
-        uint j = min(br.joint_idx, inst.skin_count - 1u);
+    float4x4 model = instModelRel(inst, cam);
+    uint skin_cnt = instSkinCount(inst);
+    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u) {
+        uint j = min(br.joint_idx, skin_cnt - 1u);
         float4x4 bone = ((float4x4*)pc.skin_mats_bda)[inst.skin_offset + j];
         model = mul(model, bone);
     }

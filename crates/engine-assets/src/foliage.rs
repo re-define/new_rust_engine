@@ -407,6 +407,9 @@ pub fn merge_foliage_wood_canopy(
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
+        flags: crate::types::MeshFlags::EXPLICIT_SET
+            | crate::types::MeshFlags::DAG_ELIGIBLE
+            | crate::types::MeshFlags::FOLIAGE_VOXEL_DAG,
         clod_streams: None,
         clod_paging: None,
         pages_path: None,

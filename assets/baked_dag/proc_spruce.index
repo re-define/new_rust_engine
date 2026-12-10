@@ -1,19 +1,19 @@
 {
-  "format": "NDAG_v1",
+  "format": "NDAG_v6",
   "mesh": "kovir_proc_spruce",
-  "dag_hash": "4e27769207e24de4",
-  "payload_bytes": 119140,
+  "dag_hash": "f6b8774e190937ed",
+  "payload_bytes": 122980,
   "page_bytes": 65536,
   "page_count": 2,
-  "lod_levels": 5,
-  "bvh_nodes": 63,
-  "groups": 54,
-  "meshlets": 209,
-  "voxel_clusters": 21,
-  "voxel_bricks": 219,
-  "voxel_cells": 756,
+  "lod_levels": 6,
+  "bvh_nodes": 75,
+  "groups": 55,
+  "meshlets": 213,
+  "voxel_clusters": 23,
+  "voxel_bricks": 245,
+  "voxel_cells": 808,
   "crc32": [
-    769005341,
-    547492755
+    624792241,
+    1176764068
   ]
 }

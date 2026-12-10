@@ -3,6 +3,7 @@
 //! glTF 2.0 rigged characters/scenes, HDR/LDR textures, and procedural primitives.
 
 pub mod assembly;
+pub mod bcn;
 pub mod clod;
 pub mod dag_bvh;
 pub mod foliage;
@@ -14,6 +15,11 @@ pub mod sggx;
 pub mod types;
 
 pub use assembly::{AssemblyPartPlacement, NaniteAssemblyAsset, NaniteAssemblyPart};
+pub use bcn::{
+    CompressedFormat, CompressedMipLevel, CompressedTexture, VTEX_MAGIC, VTEX_VERSION,
+    compress_rgba8_to_bc5, compress_rgba8_to_bc7, encode_bc5_block, encode_bc7_mode6_block,
+    generate_rgba8_mip_chain, load_or_compress_texture,
+};
 pub use clod::{ClodArchive, ClodPagingMeta, ClodPlantBone, ClodPlantData, ClodStreams, load_clod_v2};
 pub use dag_bvh::{
     BakedClusterDag, DAG_BINARY_MAGIC, DAG_BINARY_VERSION, GROUP_FLAG_RESIDENT,
@@ -33,6 +39,7 @@ pub use io_service::{DiskIoService, PageReadCompleted, PageReadRequest, PageTarg
 pub use registry::{Asset, AssetRegistry, AssetState};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{
-    ColliderShape, IesProfileAsset, MaterialAsset, MeshAsset, OutlineMode, PhysicsProxyAsset,
-    ShadingModel, SkeletonAsset, TextureAsset,
+    ColliderShape, GpuMaterialParamCollection, IesProfileAsset, MaterialAsset,
+    MaterialInstanceAsset, MaterialParamValue, MeshAsset, MeshFlags, OutlineMode,
+    PhysicsProxyAsset, ShadingModel, SkeletonAsset, TextureAsset,
 };

@@ -65,14 +65,25 @@ const _: () = assert!(std::mem::size_of::<BrickShadowPush>() == 48);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
+struct VsmInvalidPush {
+    camera_bda: u64,
+    instances_bda: u64,
+    vsm_frame_bda: u64,
+    vsm_dynamic_mask_bda: u64,
+    instance_count: u32,
+    _pad0: u32,
+}
+const _: () = assert!(std::mem::size_of::<VsmInvalidPush>() == 40);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
 struct VsmMarkPush {
     camera_bda: u64,
     vsm_frame_bda: u64,
     vsm_wanted_bda: u64,
-    gbuf_pos_slot: u32,
+    vis64_bda: u64,
     width: u32,
     height: u32,
-    _pad0: u32,
 }
 const _: () = assert!(std::mem::size_of::<VsmMarkPush>() == 40);
 
@@ -81,13 +92,14 @@ const _: () = assert!(std::mem::size_of::<VsmMarkPush>() == 40);
 struct VsmAllocPush {
     vsm_frame_bda: u64,
     vsm_wanted_bda: u64,
+    vsm_dynamic_mask_bda: u64,
     vsm_tags_bda: u64,
     vsm_mapping_bda: u64,
     vsm_dirty_bda: u64,
     vsm_args_bda: u64,
     stats_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<VsmAllocPush>() == 56);
+const _: () = assert!(std::mem::size_of::<VsmAllocPush>() == 64);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -109,7 +121,7 @@ struct ShadowMaskPush {
     camera_bda: u64,
     vsm_frame_bda: u64,
     vsm_mapping_bda: u64,
-    gbuf_pos_slot: u32,
+    vis64_bda: u64,
     gbuf_nrm_slot: u32,
     shadow_map_slot: u32,
     shadow_map_far_slot: u32,
@@ -118,7 +130,6 @@ struct ShadowMaskPush {
     width: u32,
     height: u32,
     _pad0: u32,
-    _pad1: u32,
 }
 const _: () = assert!(std::mem::size_of::<ShadowMaskPush>() == 64);
 
@@ -188,7 +199,7 @@ impl DirectionalShadowAlgorithm {
                     cascade_idx,
                 };
                 rec.push_constants(&pc);
-                rec.bind_index_buffer(b.index_buffer, 0, vk::IndexType::UINT32);
+                rec.bind_index_buffer(b.index_buffer, 0, b.index_type);
                 rec.draw_indexed_indirect(
                     indirect_buf,
                     (b.batch_idx as u64) * (indirect_stride as u64),
@@ -232,7 +243,7 @@ impl DirectionalShadowAlgorithm {
             rec.push_constants(&pc);
             rec.draw_mesh_tasks_indirect_ext(mesh_fn, cluster_args_buf, shadow_indirect_offset, 1, 16);
 
-            // UE 5.7 VSM Nanite Voxels: Far-Cascade `4×4×4` Sparse Voxel Brick Shadow DDA!
+            // UE 5.7 VSM Nanite Voxels: Near & Far Cascade `4×4×4` Sparse Voxel Brick Shadow DDA!
             if let Some((bricks_bda, brick_count_word, brick_indirect_off)) = far_shadow_bricks {
                 let bpc = BrickShadowPush {
                     camera_bda: cam_bda,
@@ -241,7 +252,7 @@ impl DirectionalShadowAlgorithm {
                     shadow_bricks_bda: bricks_bda,
                     cluster_args_bda,
                     count_word_idx: brick_count_word,
-                    shadow_res: sm_ext.width,
+                    shadow_res: sm_ext.width | (cascade_idx << 16),
                 };
                 rec.bind_graphics_pipeline(env.gpu_scene.pipelines.brick_shadow_mesh);
                 rec.push_constants(&bpc);
@@ -303,14 +314,14 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         let smap_far_id = bb.shadow_map_far.expect("shadow_map_far registered");
         let vsm_pool_id = bb.vsm_pool.expect("vsm_pool registered");
         let smask_id = bb.shadow_mask.expect("shadow_mask registered");
-        let pos_id = bb.gbuf_pos.expect("gbuf_pos registered");
         let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
+        let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
 
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let fb = &env.gpu_scene.frame_bufs[slot];
         let cam_bda = fb.camera_buf.device_address;
-        let inst_bda = fb.instances_buf.device_address;
-        let skin_bda = fb.skins_buf.device_address;
+        let inst_bda = env.gpu_scene.instances_gpu_buf.device_address;
+        let skin_bda = fb.skins_gpu_buf.device_address;
         let dag_active = env.gpu_scene.device.supports_mesh_shader
             && env.gpu_scene.active_dag_instance_count > 0;
         let c_args_handle = fb.cluster_args_buf.handle;
@@ -324,6 +335,8 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             .copied()
             .filter(|b| b.cast_shadow)
             .collect();
+        let near_bricks_bda = fb.shadow_far_bricks_buf.device_address
+            + ((engine_render_core::GpuSceneCache::MAX_BRICK_JOBS as u64) / 2) * 16;
         Self::record_shadow_cascade(
             env,
             rdg,
@@ -343,7 +356,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             c_args_bda,
             43,
             160,
-            None,
+            Some((near_bricks_bda, 131, 512)),
         );
 
         let far_casters: Vec<_> = env
@@ -378,19 +391,67 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
 
-        // 2. VSM Stage A: Mark visible screen-space virtual shadow pages into 320-bit bitmask!
+        // 2A. VSM Stage A0: Clear & compute GPU Dynamic Instance VSM Invalidation Mask (`vsm_dynamic_mask_buf`)!
+        rdg.add_pass(
+            "ClearVsmDynamicMask",
+            vec![],
+            RdgPassKind::FillBuffer {
+                buffer: fb.vsm_dynamic_mask_buf.handle,
+                value: 0,
+            },
+            true,
+        );
+        rdg.add_pass(
+            "ClearVsmDynToInvalidBarrier",
+            vec![],
+            RdgPassKind::BufferBarrier {
+                barriers: vec![BufferBarrierDesc {
+                    buffer: fb.vsm_dynamic_mask_buf.handle,
+                    offset: 0,
+                    size: vk::WHOLE_SIZE,
+                    src_stage: vk::PipelineStageFlags2::CLEAR,
+                    src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    dst_access: vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                }],
+            },
+            true,
+        );
+        let inst_count = env.gpu_scene.active_instance_count;
+        if inst_count > 0 {
+            let inv_pc = VsmInvalidPush {
+                camera_bda: cam_bda,
+                instances_bda: inst_bda,
+                vsm_frame_bda: fb.vsm_frame_buf.device_address,
+                vsm_dynamic_mask_bda: fb.vsm_dynamic_mask_buf.device_address,
+                instance_count: inst_count,
+                _pad0: 0,
+            };
+            rdg.add_pass(
+                "VsmInvalidateDynamicPass",
+                vec![],
+                RdgPassKind::Compute {
+                    pipeline: env.gpu_scene.pipelines.vsm_invalidate,
+                    push_constants: bytemuck::bytes_of(&inv_pc).to_vec(),
+                    groups: [inst_count.div_ceil(64), 1, 1],
+                },
+                true,
+            );
+        }
+
+        // 2B. VSM Stage A: Mark visible screen-space virtual shadow pages directly from canonical `vis64_buf`!
         let mark_pc = VsmMarkPush {
             camera_bda: cam_bda,
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
             vsm_wanted_bda: fb.vsm_wanted_buf.device_address,
-            gbuf_pos_slot: rdg.image_info(pos_id).sampled_slot,
+            vis64_bda,
             width: w,
             height: h,
-            _pad0: 0,
         };
         rdg.add_pass(
             "VsmMarkVisiblePagesPass",
-            vec![(pos_id, RdgUsage::ShaderSampledRead)],
+            vec![],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.vsm_mark,
                 push_constants: bytemuck::bytes_of(&mark_pc).to_vec(),
@@ -402,23 +463,35 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             "VsmMarkToAllocBarrier",
             vec![],
             RdgPassKind::BufferBarrier {
-                barriers: vec![BufferBarrierDesc {
-                    buffer: fb.vsm_wanted_buf.handle,
-                    offset: 0,
-                    size: vk::WHOLE_SIZE,
-                    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
-                    dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
-                }],
+                barriers: vec![
+                    BufferBarrierDesc {
+                        buffer: fb.vsm_wanted_buf.handle,
+                        offset: 0,
+                        size: vk::WHOLE_SIZE,
+                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+                    },
+                    BufferBarrierDesc {
+                        buffer: fb.vsm_dynamic_mask_buf.handle,
+                        offset: 0,
+                        size: vk::WHOLE_SIZE,
+                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
+                    },
+                ],
             },
             true,
         );
 
-        // 3. VSM Stage B: Cross-Frame Physical Page Cache Allocator (128 physical tiles!)
+        // 3. VSM Stage B: Dual-Slice Static/Dynamic Physical Page Cache Allocator (`256` tiles × 2 slices!)
         let alloc_pc = VsmAllocPush {
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
             vsm_wanted_bda: fb.vsm_wanted_buf.device_address,
+            vsm_dynamic_mask_bda: fb.vsm_dynamic_mask_buf.device_address,
             vsm_tags_bda: env.gpu_scene.vsm_tags_buf.device_address,
             vsm_mapping_bda: env.gpu_scene.vsm_mapping_buf.device_address,
             vsm_dirty_bda: env.gpu_scene.vsm_dirty_buf.device_address,
@@ -451,13 +524,23 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 barriers: vec![
                     compute_rw_bar(env.gpu_scene.vsm_mapping_buf.handle),
                     compute_rw_bar(env.gpu_scene.vsm_dirty_buf.handle),
-                    compute_rw_bar(env.gpu_scene.vsm_args_buf.handle),
+                    BufferBarrierDesc {
+                        buffer: env.gpu_scene.vsm_args_buf.handle,
+                        offset: 0,
+                        size: vk::WHOLE_SIZE,
+                        src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        src_access: vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::DRAW_INDIRECT
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        dst_access: vk::AccessFlags2::INDIRECT_COMMAND_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_READ,
+                    },
                 ],
             },
             true,
         );
 
-        // 4. VSM Stage C: Populate ONLY newly-allocated/dirty `128×128` physical tiles (budget <= 48/frame)!
+        // 4. VSM Stage C: Indirect Dirty Page Populate (`vkCmdDispatchIndirect(16, 16, dirty_count)` -> ZERO wasted workgroups!)
         let pop_pc = VsmPopPush {
             camera_bda: cam_bda,
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
@@ -475,10 +558,11 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 (smap_far_id, RdgUsage::DepthAttachmentReadOnly),
                 (vsm_pool_id, RdgUsage::ComputeStorageWrite),
             ],
-            RdgPassKind::Compute {
+            RdgPassKind::ComputeIndirect {
                 pipeline: env.gpu_scene.pipelines.vsm_populate,
                 push_constants: bytemuck::bytes_of(&pop_pc).to_vec(),
-                groups: [16, 16, 160],
+                args_buffer: env.gpu_scene.vsm_args_buf.handle,
+                args_offset: 0,
             },
             false,
         );
@@ -488,7 +572,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             camera_bda: cam_bda,
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
             vsm_mapping_bda: env.gpu_scene.vsm_mapping_buf.device_address,
-            gbuf_pos_slot: rdg.image_info(pos_id).sampled_slot,
+            vis64_bda,
             gbuf_nrm_slot: rdg.image_info(nrm_id).sampled_slot,
             shadow_map_slot: rdg.image_info(smap_id).sampled_slot,
             shadow_map_far_slot: rdg.image_info(smap_far_id).sampled_slot,
@@ -497,12 +581,10 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             width: w,
             height: h,
             _pad0: 0,
-            _pad1: 0,
         };
         rdg.add_pass(
             "ShadowMaskResolvePass",
             vec![
-                (pos_id, RdgUsage::ShaderSampledRead),
                 (nrm_id, RdgUsage::ShaderSampledRead),
                 (smap_id, RdgUsage::DepthAttachmentReadOnly),
                 (smap_far_id, RdgUsage::DepthAttachmentReadOnly),

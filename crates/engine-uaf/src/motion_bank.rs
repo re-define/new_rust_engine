@@ -1,13 +1,128 @@
 //! Kimodo-SOMA 30 Hz Motion Bank + 24-D Feature / 6-D Orthonormal PCA KD-Tree Motion Matching Index.
 
 use anyhow::{Context, Result, ensure};
-use engine_assets::Asset;
+use engine_assets::{Asset, SkeletonAsset};
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
+
+/// Precomputed O(1) mapping from `SkeletonAsset` joint indices -> `MotionBank` bone channel indices.
+/// Eliminates per-frame `HashMap<&str, Quat>` construction inside `bake_skin_matrices`!
+#[derive(Clone, Debug)]
+pub struct SkeletonBankBinding {
+    pub joint_to_bank_bone: Vec<Option<u16>>,
+    pub hip_joint_idx: Option<usize>,
+}
+
+impl SkeletonBankBinding {
+    pub fn build(skeleton: &SkeletonAsset, bank_bone_names: &[String]) -> Self {
+        let mut name_to_idx: HashMap<&str, u16> = HashMap::with_capacity(bank_bone_names.len());
+        for (i, bname) in bank_bone_names.iter().enumerate() {
+            name_to_idx.insert(bname.as_str(), i as u16);
+        }
+        let joint_to_bank_bone = skeleton
+            .joint_names
+            .iter()
+            .map(|jn| name_to_idx.get(jn.as_str()).copied())
+            .collect();
+        let hip_joint_idx = skeleton
+            .joint_names
+            .iter()
+            .position(|jn| {
+                let l = jn.to_ascii_lowercase();
+                l.contains("hips") || l.contains("pelvis") || l.contains("root")
+            })
+            .or_else(|| (skeleton.joint_names.len() > 1).then_some(1));
+        Self {
+            joint_to_bank_bone,
+            hip_joint_idx,
+        }
+    }
+}
+
+/// Data-driven per-bone blend weight mask resolved once by semantic bone names (replaces hardcoded indices).
+#[derive(Clone, Debug)]
+pub struct BoneMask {
+    pub weights: Vec<f32>,
+}
+
+impl BoneMask {
+    pub fn from_substrings(bone_names: &[String], weighted_substrings: &[(&str, f32)]) -> Self {
+        let weights = bone_names
+            .iter()
+            .map(|name| {
+                let lower = name.to_ascii_lowercase();
+                let mut best = 0.0f32;
+                for &(sub, w) in weighted_substrings {
+                    if lower.contains(sub) {
+                        best = best.max(w);
+                    }
+                }
+                best
+            })
+            .collect();
+        Self { weights }
+    }
+}
+
+/// Left/Right symmetric mirror lookup table built automatically from `MotionBank::bone_names`.
+#[derive(Clone, Debug)]
+pub struct MirrorBoneTable {
+    pub paired_bone: Vec<usize>,
+    pub is_swapped: Vec<bool>,
+}
+
+impl MirrorBoneTable {
+    pub fn from_bone_names(bone_names: &[String]) -> Self {
+        let n = bone_names.len();
+        let mut paired_bone: Vec<usize> = (0..n).collect();
+        let mut is_swapped = vec![false; n];
+        let lower_names: Vec<String> = bone_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+        for i in 0..n {
+            let name = &lower_names[i];
+            let candidate = if name.contains("left") {
+                Some(name.replacen("left", "right", 1))
+            } else if name.contains("right") {
+                Some(name.replacen("right", "left", 1))
+            } else if name.ends_with("_l") {
+                Some(format!("{}_r", &name[..name.len() - 2]))
+            } else if name.ends_with("_r") {
+                Some(format!("{}_l", &name[..name.len() - 2]))
+            } else if name.starts_with("l_") {
+                Some(format!("r_{}", &name[2..]))
+            } else if name.starts_with("r_") {
+                Some(format!("l_{}", &name[2..]))
+            } else {
+                None
+            };
+            if let Some(cand) = candidate
+                && let Some(j) = lower_names.iter().position(|other| other == &cand)
+                && j != i
+            {
+                paired_bone[i] = j;
+                is_swapped[i] = true;
+            }
+        }
+        Self {
+            paired_bone,
+            is_swapped,
+        }
+    }
+
+    /// Mirror a pose across the YZ plane (flipping X translation & Y/Z quaternion twist while swapping L/R bones).
+    pub fn mirror_rotations(&self, src: &[Quat], dst: &mut [Quat]) {
+        let n = src.len().min(dst.len()).min(self.paired_bone.len());
+        for i in 0..n {
+            let q = src[self.paired_bone[i]];
+            // Reflection across X=0 plane negates y and z imaginary components
+            dst[i] = Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize();
+        }
+    }
+}
 
 pub type Feature24 = [f32; 24];
 type Point6 = [f32; 6];
@@ -165,6 +280,128 @@ impl PcaKdTree {
         }
     }
 
+    /// Tag/Range-filtered branch-and-bound 6-D PCA KD-Tree search with `PoseReselectHistory` penalty
+    /// and clip-end forward runway guard (eliminates linear style-range scanning!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_filtered(
+        &self,
+        query: &Feature24,
+        samples: &[Feature24],
+        current_sample: usize,
+        continuing_bias: f32,
+        allowed_range: Option<&Range<usize>>,
+        valid_runway: &[bool],
+        reselect_history: &[usize],
+        exclude_near: Option<usize>,
+    ) -> SearchHit {
+        if self.nodes.is_empty() || samples.is_empty() {
+            return SearchHit {
+                sample_index: current_sample.min(samples.len().saturating_sub(1)),
+                cost: 0.0,
+                evaluated: 0,
+            };
+        }
+        let q6 = self.project(query);
+        let in_allowed = |idx: usize| -> bool {
+            if idx >= samples.len() {
+                return false;
+            }
+            if let Some(r) = allowed_range
+                && !r.contains(&idx)
+            {
+                return false;
+            }
+            if let Some(ex) = exclude_near
+                && idx.abs_diff(ex) <= 28
+            {
+                return false;
+            }
+            valid_runway.get(idx).copied().unwrap_or(true)
+        };
+
+        let mut best_idx = if in_allowed(current_sample) {
+            current_sample
+        } else {
+            allowed_range
+                .map(|r| r.start.min(samples.len() - 1))
+                .unwrap_or(0)
+        };
+        let mut best_cost = if in_allowed(current_sample) {
+            (self.weighted_dist_sq(query, &samples[best_idx]) - continuing_bias).max(0.0)
+        } else {
+            f32::MAX
+        };
+        let mut evaluated = 1usize;
+
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+
+        while sp > 0 {
+            sp -= 1;
+            let nidx = stack[sp];
+            let node = &self.nodes[nidx];
+            if node.lower_bound_sq(&q6) >= best_cost {
+                continue;
+            }
+            if node.count > 0 {
+                let end = (node.first + node.count).min(self.order.len());
+                for &sample_idx in &self.order[node.first..end] {
+                    if !in_allowed(sample_idx) {
+                        continue;
+                    }
+                    let mut c = self.weighted_dist_sq(query, &samples[sample_idx]);
+                    if sample_idx == current_sample {
+                        c = (c - continuing_bias).max(0.0);
+                    } else if reselect_history
+                        .iter()
+                        .any(|&h| h != usize::MAX && sample_idx.abs_diff(h) <= 10)
+                    {
+                        // UE5 PoseReselectHistory penalty: prevent rapid A<->B ping-pong jumps!
+                        c += 1.5;
+                    }
+                    evaluated += 1;
+                    if c < best_cost {
+                        best_cost = c;
+                        best_idx = sample_idx;
+                    }
+                }
+            } else {
+                let left = node.first;
+                let right = node.first + 1;
+                if right < self.nodes.len() {
+                    let dl = self.nodes[left].lower_bound_sq(&q6);
+                    let dr = self.nodes[right].lower_bound_sq(&q6);
+                    if dl < dr {
+                        if dr < best_cost && sp < stack.len() {
+                            stack[sp] = right;
+                            sp += 1;
+                        }
+                        if dl < best_cost && sp < stack.len() {
+                            stack[sp] = left;
+                            sp += 1;
+                        }
+                    } else {
+                        if dl < best_cost && sp < stack.len() {
+                            stack[sp] = left;
+                            sp += 1;
+                        }
+                        if dr < best_cost && sp < stack.len() {
+                            stack[sp] = right;
+                            sp += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        SearchHit {
+            sample_index: best_idx,
+            cost: best_cost,
+            evaluated,
+        }
+    }
+
     #[inline]
     fn weighted_dist_sq(&self, a: &Feature24, b: &Feature24) -> f32 {
         let mut sum = 0.0f32;
@@ -213,6 +450,16 @@ pub struct MotionBank {
     pub clips: Vec<(Range<usize>, String)>,
     pub poses: Vec<MotionPose>,
     pub features: Vec<Feature24>,
+    /// Precomputed per-sample cumulative local XZ root travel within each clip (for exact SkewWarp!).
+    pub cumulative_root_xz: Vec<Vec2>,
+    /// Per-sample safe forward runway flag (`true` if >= 36 frames remain before owning clip's end).
+    pub valid_runway: Vec<bool>,
+    /// Automatic Left/Right bone mirror mapping.
+    pub mirror_table: MirrorBoneTable,
+    /// Data-driven upper-body bone mask resolved by semantic bone names.
+    pub upper_body_mask: BoneMask,
+    /// Semantic leg bone indices `[right_thigh, right_knee, left_thigh, left_knee]` resolved by name for 2-Bone IK.
+    pub leg_ik_bones: [Option<usize>; 4],
     pub kd_tree: Option<PcaKdTree>,
     pub profile: Option<CharacterProfile>,
 }
@@ -290,15 +537,86 @@ impl MotionBank {
             .ok()
             .and_then(|s| serde_json::from_str::<CharacterProfile>(&s).ok());
 
+        let fps = manifest.fps as f32;
+        let inv_fps = 1.0 / fps.max(1.0);
+        let mut cumulative_root_xz = vec![Vec2::ZERO; poses.len()];
+        let mut valid_runway = vec![false; poses.len()];
+        for (r, _) in &clips {
+            let mut acc = Vec2::ZERO;
+            let safe_end = r.end.saturating_sub(36).max(r.start + 1);
+            for idx in r.clone() {
+                cumulative_root_xz[idx] = acc;
+                acc += poses[idx].ground_velocity * inv_fps;
+                valid_runway[idx] = idx < safe_end;
+            }
+        }
+        let mirror_table = MirrorBoneTable::from_bone_names(&manifest.bones);
+        let upper_body_mask = BoneMask::from_substrings(
+            &manifest.bones,
+            &[
+                ("spine", 0.35),
+                ("chest", 0.45),
+                ("shoulder", 0.85),
+                ("upperarm", 1.0),
+                ("arm", 0.90),
+                ("neck", 0.25),
+            ],
+        );
+        let find_bone = |needles: &[&str], side: &str| -> Option<usize> {
+            manifest.bones.iter().position(|b| {
+                let l = b.to_ascii_lowercase();
+                let side_ok = if side == "r" {
+                    l.contains("right") || l.ends_with("_r") || l.starts_with("r_")
+                } else {
+                    l.contains("left") || l.ends_with("_l") || l.starts_with("l_")
+                };
+                side_ok && needles.iter().any(|k| l.contains(k))
+            })
+        };
+        let leg_ik_bones = [
+            find_bone(&["thigh", "upleg", "hip_r"], "r")
+                .or_else(|| (manifest.bones.len() > 13).then_some(13)),
+            find_bone(&["knee", "shin", "leg"], "r")
+                .or_else(|| (manifest.bones.len() > 14).then_some(14)),
+            find_bone(&["thigh", "upleg", "hip_l"], "l")
+                .or_else(|| (manifest.bones.len() > 17).then_some(17)),
+            find_bone(&["knee", "shin", "leg"], "l")
+                .or_else(|| (manifest.bones.len() > 18).then_some(18)),
+        ];
+
         Ok(Self {
-            fps: manifest.fps as f32,
+            fps,
             bone_names: manifest.bones,
             clips,
             poses,
             features,
+            cumulative_root_xz,
+            valid_runway,
+            mirror_table,
+            upper_body_mask,
+            leg_ik_bones,
             kd_tree,
             profile,
         })
+    }
+
+    /// Exact remaining authored root translation over `remaining_s` from `sample_idx` using
+    /// the precomputed `cumulative_root_xz` table (for UE5 `ToRootSyncSpace` SkewWarp!).
+    pub fn remaining_authored_travel(
+        &self,
+        sample_idx: usize,
+        remaining_s: f32,
+        world_rot: Quat,
+    ) -> Vec3 {
+        if self.cumulative_root_xz.is_empty() {
+            return Vec3::ZERO;
+        }
+        let range = self.clip_range_of(sample_idx);
+        let s = sample_idx.clamp(range.start, range.end.saturating_sub(1));
+        let steps = (remaining_s.max(0.0) * self.fps).round() as usize;
+        let e = (s + steps).min(range.end.saturating_sub(1));
+        let delta_xz = self.cumulative_root_xz[e] - self.cumulative_root_xz[s];
+        world_rot * Vec3::new(delta_xz.x, 0.0, delta_xz.y)
     }
 
     /// Find clip range owning `sample_idx`.

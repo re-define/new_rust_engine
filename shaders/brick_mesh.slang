@@ -46,6 +46,7 @@ void ms_main(
     uint total = ((uint*)pc.cluster_args_bda)[pc.count_word_idx];
     bool valid = slot < total;
 
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     uint4 job = uint4(0u, 0u, 0u, 0xFFFF0000u);
     uint bricks = 0u;
     GpuDrawInstance inst;
@@ -55,7 +56,8 @@ void ms_main(
     if (valid) {
         job = ((uint4*)pc.visible_bricks_bda)[slot];
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
-        asset = *(GpuClusterAsset*)inst.cluster_asset_bda;
+        GpuMeshTableEntry mesh = instMesh(inst, cam);
+        asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
         m = ((GpuMeshlet*)asset.meshlets_bda)[job.y];
         uint rem = (m.vertex_count > job.z) ? (m.vertex_count - job.z) : 0u;
         bricks = min(rem, 8u);
@@ -68,13 +70,13 @@ void ms_main(
     uint lane = gtid.x % 4u;
     if (b_idx >= bricks) return;
 
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVoxelBrick br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset + job.z + b_idx];
 
     // Apply hierarchical 12-bone botanical foliage skinning (`br.joint_idx` -> ZERO WPO!)
-    float4x4 model = inst.model;
-    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && inst.skin_count > 0u) {
-        uint j = min(br.joint_idx, inst.skin_count - 1u);
+    float4x4 model = instModelRel(inst, cam);
+    uint skin_cnt = instSkinCount(inst);
+    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u) {
+        uint j = min(br.joint_idx, skin_cnt - 1u);
         float4x4 bone = ((float4x4*)pc.skin_mats_bda)[inst.skin_offset + j];
         model = mul(model, bone);
     }

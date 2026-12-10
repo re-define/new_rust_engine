@@ -19,20 +19,32 @@ pub struct RenderImageResource {
 /// `render-effects`, and `render-post`.
 #[derive(Default)]
 pub struct RenderBlackboard {
-    pub visibility_buffer: Option<RdgImageId>,
     pub gbuf_albedo: Option<RdgImageId>,
     pub gbuf_normal: Option<RdgImageId>,
-    pub gbuf_pos: Option<RdgImageId>,
     pub depth_reverse_z: Option<RdgImageId>,
     pub motion_vectors: Option<RdgImageId>,
     pub shadow_map: Option<RdgImageId>,
     pub shadow_map_far: Option<RdgImageId>,
     pub vsm_pool: Option<RdgImageId>,
     pub shadow_mask: Option<RdgImageId>,
+    /// Physical SkyAtmosphere 4-LUTs + Time-Sliced SkyLight Specular Prefilter
+    pub sky_transmittance: Option<RdgImageId>,
+    pub sky_multiscatter: Option<RdgImageId>,
+    pub sky_view: Option<RdgImageId>,
+    pub sky_aerial: Option<RdgImageId>,
+    pub sky_prefilter: Option<RdgImageId>,
+    /// Half-Res HZB Short-Range GTAO + Bent Normal
+    pub gtao_raw: Option<RdgImageId>,
+    pub gtao_filtered: Option<RdgImageId>,
     pub raw_direct: Option<RdgImageId>,
     pub raw_indirect: Option<RdgImageId>,
     pub resolved_lighting: Option<RdgImageId>,
+    /// 160×90×64 Froxel Volumetric Fog Atlas (`1280×720`)
+    pub vol_fog_raw: Option<RdgImageId>,
+    pub vol_fog_integrated: Option<RdgImageId>,
     pub hdr_color: Option<RdgImageId>,
+    /// 6-Level Dual-Kawase HDR Bloom Pyramid
+    pub bloom_mips: [Option<RdgImageId>; 6],
     pub taa_history_prev: Option<RdgImageId>,
     pub taa_history_next: Option<RdgImageId>,
     pub ldr_output: Option<RdgImageId>,

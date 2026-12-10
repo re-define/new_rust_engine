@@ -10,6 +10,7 @@
 
 pub mod blackboard;
 pub mod gpu_scene;
+pub mod lighting_luts;
 pub mod modules;
 pub mod rdg;
 pub mod snapshot;
@@ -30,11 +31,13 @@ pub use modules::{
 };
 pub use rdg::{RdgBuildContext, RdgBuilder, RdgCompileReport, RdgImageId, RdgPassKind, RdgUsage};
 pub use snapshot::{
-    CameraSnapshot, ExtractedRenderItem, GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuLight,
-    GpuMaterial, GpuVertex, GpuVisFrameDesc, GpuVsmFrame, RenderSnapshot, extract_snapshot,
+    CameraSnapshot, ExtractedRenderItem, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
+    GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuSkinVertex,
+    GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CLUSTER_LOD, INST_FLAG_TOMBSTONE,
+    MESH_FLAG_INDEX_U16, RenderSnapshot, extract_snapshot,
 };
 pub use streaming::{GpuStreamStats, GpuVirtualPageStreamer, VirtualStreamBudget};
 pub use virtual_texture::{
-    GpuVtDescriptor, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_SURFACE_PALETTE,
-    VirtualTextureSystem,
+    GpuVtDescriptor, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT,
+    VT_FLAG_SRGB, VT_FLAG_SURFACE_PALETTE, VirtualTextureSystem,
 };

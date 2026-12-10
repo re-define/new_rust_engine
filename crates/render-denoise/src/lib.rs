@@ -1,6 +1,6 @@
 //! Modular Hot-Switchable Denoiser (`DenoiserBackend`).
 //! Supports edge-stopping 3×3 À-trous indirect filtering (`RelaxAtrous`) and zero-overhead
-//! `Off` pass-through, completely decoupled from lighting algorithms via `RenderBlackboard`.
+//! `Off` pass-through, consuming slim 16 B/px Octahedral Normal + canonical `vis64_buf` depth!
 
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -13,15 +13,17 @@ use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 #[repr(C)]
 struct DenoisePush {
     camera_bda: u64,
+    vis64_bda: u64,
     in_direct_slot: u32,
     in_indirect_slot: u32,
     gbuf_normal_slot: u32,
-    gbuf_pos_slot: u32,
     out_resolved_slot: u32,
     width: u32,
     height: u32,
     mode: u32,
+    _pad0: u32,
 }
+const _: () = assert!(std::mem::size_of::<DenoisePush>() == 48);
 
 pub struct RelaxAtrousDenoiser;
 
@@ -39,7 +41,6 @@ impl DenoiserBackend for RelaxAtrousDenoiser {
         let dir_id = bb.raw_direct.expect("raw_direct registered");
         let ind_id = bb.raw_indirect.expect("raw_indirect registered");
         let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
-        let pos_id = bb.gbuf_pos.expect("gbuf_pos registered");
         let out_id = bb.resolved_lighting.expect("resolved_lighting registered");
 
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
@@ -48,14 +49,15 @@ impl DenoiserBackend for RelaxAtrousDenoiser {
 
         let pc = DenoisePush {
             camera_bda: env.gpu_scene.frame_bufs[slot].camera_buf.device_address,
+            vis64_bda: env.gpu_scene.targets.vis64_buf.device_address,
             in_direct_slot: rdg.image_info(dir_id).sampled_slot,
             in_indirect_slot: rdg.image_info(ind_id).sampled_slot,
             gbuf_normal_slot: rdg.image_info(nrm_id).sampled_slot,
-            gbuf_pos_slot: rdg.image_info(pos_id).sampled_slot,
             out_resolved_slot: rdg.image_info(out_id).storage_slot,
             width: w,
             height: h,
             mode: env.config.denoise_mode as u32,
+            _pad0: 0,
         };
 
         rdg.add_pass(
@@ -64,7 +66,6 @@ impl DenoiserBackend for RelaxAtrousDenoiser {
                 (dir_id, RdgUsage::ShaderSampledRead),
                 (ind_id, RdgUsage::ShaderSampledRead),
                 (nrm_id, RdgUsage::ShaderSampledRead),
-                (pos_id, RdgUsage::ShaderSampledRead),
                 (out_id, RdgUsage::ComputeStorageWrite),
             ],
             RdgPassKind::Compute {

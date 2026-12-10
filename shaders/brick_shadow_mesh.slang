@@ -39,9 +39,10 @@ void ms_main(
     out primitives BrickShadowPrim prims[16]
 ) {
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
-    uint total = ((uint*)pc.cluster_args_bda)[pc.count_word_idx];
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], 65536u);
     bool valid = slot < total;
 
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     uint4 job = uint4(0u, 0u, 0u, 0u);
     uint bricks = 0u;
     GpuDrawInstance inst;
@@ -51,7 +52,8 @@ void ms_main(
     if (valid) {
         job = ((uint4*)pc.shadow_bricks_bda)[slot];
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
-        asset = *(GpuClusterAsset*)inst.cluster_asset_bda;
+        GpuMeshTableEntry mesh = instMesh(inst, cam);
+        asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
         m = ((GpuMeshlet*)asset.meshlets_bda)[job.y];
         uint rem = (m.vertex_count > job.z) ? (m.vertex_count - job.z) : 0u;
         bricks = min(rem, 8u);
@@ -64,12 +66,12 @@ void ms_main(
     uint lane = gtid.x % 4u;
     if (b_idx >= bricks) return;
 
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVoxelBrick br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset + job.z + b_idx];
 
-    float4x4 model = inst.model;
-    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && inst.skin_count > 0u) {
-        uint j = min(br.joint_idx, inst.skin_count - 1u);
+    float4x4 model = instModelRel(inst, cam);
+    uint skin_cnt = instSkinCount(inst);
+    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u) {
+        uint j = min(br.joint_idx, skin_cnt - 1u);
         float4x4 bone = ((float4x4*)pc.skin_mats_bda)[inst.skin_offset + j];
         model = mul(model, bone);
     }
@@ -81,11 +83,14 @@ void ms_main(
         0.0, 0.0, s, br.origin_size.z,
         0.0, 0.0, 0.0, 1.0
     );
-    float4x4 clip = mul(cam.shadow_view_proj_far, mul(model, grid_mat));
+    uint cascade = pc.shadow_res >> 16u;
+    uint res_u = pc.shadow_res & 0xFFFFu;
+    float4x4 svp = (cascade == 0u) ? cam.shadow_view_proj : cam.shadow_view_proj_far;
+    float4x4 clip = mul(svp, mul(model, grid_mat));
 
     uint3 lo = (uint3(br.bounds_packed) >> uint3(0u, 2u, 4u)) & 3u;
     uint3 hi = ((uint3(br.bounds_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
-    float res = float(pc.shadow_res);
+    float res = float(res_u);
     float2 sz = float2(res, res);
 
     float2 px_lo = sz;

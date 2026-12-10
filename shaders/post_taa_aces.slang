@@ -1,13 +1,16 @@
-// Modular Post-Processing Pass:
-// - 5-Tap Catmull-Rom Sharpening History TAA (eliminates bilinear blur)
-// - Unjittered Motion Vectors + Variance Clamping + Velocity-Adaptive Blend
-// - Smooth 9-Tap Soft-Knee Gaussian Bloom on TAA-Resolved HDR (zero firefly crosses)
-// - ACES Filmic Tone Mapping + Contrast Adaptive Sharpening (CAS) -> sRGB LDR
+// Modular Post-Processing Pass (`post_taa_aces.slang`):
+// - 5-Tap Catmull-Rom Sharpening History TAA with Variance Clamping & Velocity-Adaptive Blend
+// - Analytic Sky Camera-Rotation Motion Vectors (ZERO ghosting on sky & clouds during camera rotation!)
+// - 6-Level Dual-Kawase / Karis-Average HDR Bloom Pyramid Compositing!
+// - 64-Bin Log-Luminance Histogram Auto-Exposure (`exposure_bda[64]`)!
+// - Contrast Adaptive Sharpening (CAS) + ACES Filmic Tone Mapping -> sRGB LDR!
 import common;
 
 struct PostPush {
     uint64_t camera_bda;
+    uint64_t exposure_bda;
     uint hdr_slot;
+    uint bloom_slot;
     uint history_slot;
     uint motion_slot;
     uint out_history_slot;
@@ -15,6 +18,7 @@ struct PostPush {
     uint width;
     uint height;
     uint enable_taa;
+    uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<PostPush> pc;
@@ -74,12 +78,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float2 texSize = float2(pc.width, pc.height);
     float2 uv = (float2(tid.xy) + 0.5) / texSize;
 
-    // 3x3 neighborhood stats (also reused for subtle CAS sharpening)
+    // 3x3 neighborhood stats (used for TAA variance clamp + subtle CAS sharpening)
     float3 m1 = float3(0.0);
     float3 m2 = float3(0.0);
     float3 nN = curHdr, nS = curHdr, nE = curHdr, nW = curHdr;
-    float3 bloomAccum = float3(0.0);
-    const float gw[3] = { 0.25, 0.5, 0.25 };
 
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
@@ -95,11 +97,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             float3 s = reinhard(raw);
             m1 += s;
             m2 += s * s;
-
-            // Smooth 3x3 Gaussian soft-knee bloom (no sparse +2px blinking cross artifacts)
-            float lum = dot(raw, float3(0.2126, 0.7152, 0.0722));
-            float softKnee = saturate((lum - 1.4) / 2.0);
-            bloomAccum += raw * (softKnee * softKnee) * (gw[dx + 1] * gw[dy + 1]);
         }
     }
 
@@ -109,13 +106,26 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         float3 cmin = mean - sigma * 1.45;
         float3 cmax = mean + sigma * 1.45;
 
-        float2 vel = isSky ? float2(0.0, 0.0) : gTextures[pc.motion_slot].Load(int3(tid.xy, 0)).rg;
+        float2 vel;
+        if (isSky) {
+            // Analytic Sky Camera-Rotation Motion Vector (reprojects infinite sky ray via prev_view_proj!)
+            float2 ndc = uv * 2.0 - 1.0;
+            float4 farW = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
+            float3 viewDir = normalize(farW.xyz / max(abs(farW.w), 1e-5));
+            float4 curClip = mul(cam.view_proj, float4(viewDir * 2000.0, 1.0));
+            float4 prevClip = mul(cam.prev_view_proj, float4(viewDir * 2000.0, 1.0));
+            float2 curNdc = curClip.xy / max(abs(curClip.w), 1e-5) + cam.jitter_and_flags.xy;
+            float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-5);
+            vel = (curNdc - prevNdc) * 0.5;
+        } else {
+            vel = gTextures[pc.motion_slot].Load(int3(tid.xy, 0)).rg;
+        }
+
         float2 prevUv = uv - vel;
         if (all(prevUv >= 0.001) && all(prevUv <= 0.999)) {
             float3 hist = sampleHistoryCatmullRom(pc.history_slot, prevUv, texSize);
             float3 clampedHist = clamp(reinhard(hist), cmin, cmax);
             float3 curTone = reinhard(curHdr);
-            // Velocity-adaptive blend: rock-steady subpixel AA when still, crisp during motion
             float speed = length(vel * texSize);
             float baseAlpha = clamp(cam.jitter_and_flags.z * 0.65, 0.10, 0.24);
             float alpha = lerp(baseAlpha, 0.38, saturate(speed * 0.14));
@@ -136,8 +146,17 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         sharpHdr = max(resolvedHdr + hiPass * sharpenAmt, 0.0);
     }
 
-    float exposure = exp2(cam.sky_and_exposure.w + 0.25);
-    float3 mapped = acesFilmic((sharpHdr + bloomAccum * 0.16) * exposure);
+    // 6-Level Dual-Kawase HDR Bloom Pyramid + 64-Bin Log-Luminance Histogram Auto-Exposure!
+    float3 bloom = gTextures[pc.bloom_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+    float ev = cam.sky_and_exposure.w + 0.25;
+    if (pc.exposure_bda != 0) {
+        uint* exp_buf = (uint*)pc.exposure_bda;
+        if (exp_buf[67] != 0u) {
+            ev = asfloat(exp_buf[64]);
+        }
+    }
+    float exposure = exp2(ev);
+    float3 mapped = acesFilmic((sharpHdr + bloom * 0.065) * exposure);
     float3 srgb = linearToSrgb(mapped);
     gStorageImages[pc.out_ldr_slot][tid.xy] = float4(srgb, 1.0);
 }

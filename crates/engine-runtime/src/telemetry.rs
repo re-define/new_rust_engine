@@ -30,6 +30,10 @@ pub enum InputEvent {
 pub enum UiCommand {
     ExecuteConsole(String),
     SelectEntity(Option<EntityId>),
+    /// Inspect entities inside spatial chunk `(gx, gz)` (or `None` to close chunk inspector).
+    InspectChunk(Option<[i32; 2]>),
+    /// Inspect entities inside the global Persistent Layer (Sun/Moon/NPCs/etc.).
+    InspectPersistentLayer,
     SetViewportExtent([u32; 2]),
     SetShadowsEnabled(bool),
     SetDenoiseMode(DenoiseMode),
@@ -40,6 +44,41 @@ pub enum UiCommand {
     ToggleTour(bool),
     ToggleRenderTag { tag: EntityTags, enabled: bool },
     Shutdown,
+}
+
+/// Compact per-chunk summary rendered in the `gpui` World Partition Chunk Map & List.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChunkSummaryItem {
+    pub coord: [i32; 2],
+    /// `0 = Unloaded, 1 = ProxyOnly, 2 = LoadedDormant, 3 = ActiveSim`
+    pub residency: u8,
+    pub entity_count: u32,
+    pub block_count: u32,
+}
+
+/// Single entity entry inside an inspected chunk's entity list.
+#[derive(Clone, Debug)]
+pub struct ChunkEntityEntry {
+    pub id: EntityId,
+    pub name: String,
+    pub tags_summary: String,
+    pub world_pos: [f64; 3],
+    pub has_mesh: bool,
+    pub has_physics: bool,
+    pub has_skeleton: bool,
+    pub is_light: bool,
+    pub is_proxy: bool,
+}
+
+/// Live entity-list snapshot for the currently clicked/inspected World Partition chunk.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkInspectorSnapshot {
+    pub coord: [i32; 2],
+    pub is_persistent: bool,
+    pub residency: u8,
+    pub block_count: u32,
+    pub total_entities: u32,
+    pub entities: Vec<ChunkEntityEntry>,
 }
 
 /// Wait-free Triple-Buffered read-only telemetry snapshot consumed by `gpui` HUD & Inspector.
@@ -56,6 +95,11 @@ pub struct TelemetrySnapshot {
     pub active_chunks: u32,
     pub dormant_chunks: u32,
     pub proxy_chunks: u32,
+    pub unloaded_chunks: u32,
+    pub chunk_size_m: f32,
+    pub camera_chunk: [i32; 2],
+    pub camera_world_pos: [f64; 3],
+    pub persistent_entities: u32,
     pub total_entities: u32,
     pub migrations_this_frame: u32,
     pub gpu_pages_resident: u32,
@@ -71,6 +115,9 @@ pub struct TelemetrySnapshot {
     pub gpu_name: String,
     pub tour_enabled: bool,
     pub camera_fly_speed: f32,
+    pub chunks: Vec<ChunkSummaryItem>,
+    pub inspected_chunk: Option<ChunkInspectorSnapshot>,
+    pub selected_entity: Option<EntityId>,
     pub selected_details: Vec<String>,
     pub console_log: Vec<String>,
 }

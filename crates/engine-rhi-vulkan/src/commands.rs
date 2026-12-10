@@ -301,6 +301,27 @@ pub struct StagingCopyCmd {
     pub size: u64,
 }
 
+/// One mip/sub-rect DMA copy region inside a `StagingImageCopyCmd`.
+#[derive(Clone, Copy, Debug)]
+pub struct StagingImageRegion {
+    pub buffer_offset: u64,
+    pub mip_level: u32,
+    pub dst_offset: [i32; 3],
+    pub extent: vk::Extent3D,
+}
+
+/// Non-blocking Dedicated Transfer Queue buffer-to-image DMA copy command (full BCn mip-chains
+/// or SVT physical atlas tile patches), synchronized to Graphics via `transfer_timeline`!
+#[derive(Clone, Debug)]
+pub struct StagingImageCopyCmd {
+    pub src_buffer: vk::Buffer,
+    pub dst_image: vk::Image,
+    pub mip_levels: u32,
+    /// `UNDEFINED` for fresh textures, `SHADER_READ_ONLY_OPTIMAL` for persistent SVT atlas patches.
+    pub old_layout: vk::ImageLayout,
+    pub regions: Vec<StagingImageRegion>,
+}
+
 pub enum CompiledPassSubmit {
     /// Dynamic Rendering pass whose draws were recorded in parallel by Task Workers
     /// into Vulkan Secondary Command Buffers and stitched via `vkCmdExecuteCommands`.
@@ -362,6 +383,7 @@ pub enum CompiledPassSubmit {
 pub struct RhiFramePacket {
     pub frame_index: u64,
     pub transfer_copies: Vec<StagingCopyCmd>,
+    pub image_copies: Vec<StagingImageCopyCmd>,
     pub passes: Vec<CompiledPassSubmit>,
     /// Optional swapchain image index to present after executing `passes`.
     pub present_swapchain_image: Option<u32>,

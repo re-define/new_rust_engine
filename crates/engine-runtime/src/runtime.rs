@@ -1,5 +1,8 @@
 use crate::render_thread::{RenderThread, RenderThreadMetrics};
-use crate::telemetry::{EngineBridgeEnd, TelemetrySnapshot, UiCommand};
+use crate::telemetry::{
+    ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, EngineBridgeEnd, TelemetrySnapshot,
+    UiCommand,
+};
 use anyhow::Result;
 use engine_assets::{AssetRegistry, SkeletonAsset, evaluate_foliage_wind_palettes_dual};
 use engine_core::{AssetHandle, EntityId, EntityTags};
@@ -12,8 +15,8 @@ use engine_physics::{
 use engine_render_core::{CameraSnapshot, RenderConfig, extract_snapshot};
 use engine_rhi_vulkan::{VulkanDevice, VulkanSwapchain};
 use engine_uaf::{
-    MotionBank, MotionWarpingTrait, PhysicsAnimFeedback, TraitStack, UafInstance, WarpMode,
-    WarpTarget, WarpWindow, evaluate_uaf_batch,
+    MotionBank, MotionWarpingTrait, PhysicsAnimFeedback, SkeletonBankBinding, TraitStack,
+    UafInstance, WarpMode, WarpTarget, WarpWindow, evaluate_uaf_batch_bound,
 };
 use engine_world::{StreamingConfig, World};
 use glam::{DVec3, Mat4, Quat, Vec3};
@@ -102,6 +105,7 @@ pub struct EngineRuntime {
     pub turntables: Vec<TurntableRecord>,
     pub motion_bank: Option<Arc<MotionBank>>,
     pub shared_skeleton: Option<AssetHandle<SkeletonAsset>>,
+    skeleton_binding: Option<SkeletonBankBinding>,
     pub uaf_stack: TraitStack,
     pub pending_physics_spawns: Vec<PhysicsBodySpawn>,
     registered_physics: HashSet<EntityId>,
@@ -115,6 +119,9 @@ pub struct EngineRuntime {
     prev_elapsed_s: f32,
     pub registered_virtual_units: Vec<u32>,
     pub selected_entity: Option<EntityId>,
+    /// Currently inspected chunk in the `gpui` World Partition Visualizer (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gz]))` = spatial chunk).
+    pub inspected_chunk_target: Option<Option<[i32; 2]>>,
+    cached_chunk_summary: Vec<ChunkSummaryItem>,
     pub day_cycle_enabled: bool,
     pub tour_enabled: bool,
     pub hour_override: Option<f32>,
@@ -197,6 +204,7 @@ impl EngineRuntime {
             turntables: Vec::new(),
             motion_bank: None,
             shared_skeleton: None,
+            skeleton_binding: None,
             uaf_stack,
             pending_physics_spawns: Vec::new(),
             registered_physics: HashSet::new(),
@@ -210,6 +218,8 @@ impl EngineRuntime {
             prev_elapsed_s: 0.0,
             registered_virtual_units: Vec::new(),
             selected_entity: None,
+            inspected_chunk_target: None,
+            cached_chunk_summary: Vec::new(),
             day_cycle_enabled: true,
             tour_enabled: true,
             hour_override: None,
@@ -236,6 +246,12 @@ impl EngineRuntime {
             match cmd {
                 UiCommand::Shutdown => return false,
                 UiCommand::SelectEntity(e) => self.selected_entity = e,
+                UiCommand::InspectChunk(c) => {
+                    self.inspected_chunk_target = c.map(Some);
+                }
+                UiCommand::InspectPersistentLayer => {
+                    self.inspected_chunk_target = Some(None);
+                }
                 UiCommand::SetShadowsEnabled(v) => self.render_config.enable_shadows = v,
                 UiCommand::SetDenoiseMode(m) => self.render_config.denoise_mode = m,
                 UiCommand::SetTaaEnabled(v) => self.render_config.enable_taa = v,
@@ -306,8 +322,10 @@ impl EngineRuntime {
         self.elapsed_s += dt;
 
         // 1. Frame N start: harvest previous frame's asynchronous Rapier3D physics outputs
+        //    (recycles old output buffer cleanly + exposes lock-free `Arc<dyn PhysicsSceneQuery>`!)
         if let Some(out) = self.physics_thread.collect_previous_output() {
-            self.last_physics_output = out;
+            let prev = std::mem::replace(&mut self.last_physics_output, out);
+            self.physics_thread.recycle_output(prev);
         }
         let mut contact_impulses: HashMap<EntityId, f32> = HashMap::new();
         for c in &self.last_physics_output.contacts {
@@ -322,7 +340,10 @@ impl EngineRuntime {
             .collect();
         let mut dynamic_npc_states: HashMap<EntityId, (DVec3, Vec3)> =
             HashMap::with_capacity(dynamic_npc_ids.len());
-        let mut phys_in = PhysicsInputBuffer::default();
+        let mut phys_in = PhysicsInputBuffer {
+            viewer_origin: Some(camera.world_pos),
+            ..Default::default()
+        };
         phys_in.spawn_bodies.append(&mut self.pending_physics_spawns);
 
         for &(entity, pos, rot, vel) in &self.last_physics_output.dynamic_transforms {
@@ -343,7 +364,51 @@ impl EngineRuntime {
         }
 
         // 2. Advance CPU 4-state Streaming Rings around current camera streaming source
+        //    AND synchronize World Partition `ActiveSim` physics lifecycle -> PhysicsThread!
         let stream_stats = self.world.update_streaming(camera.world_pos)?;
+        let (entered_phys, exited_phys) = self.world.take_streaming_physics_events();
+        for eid in exited_phys {
+            if self.registered_physics.remove(&eid) {
+                phys_in.remove_bodies.push(eid);
+            }
+        }
+        for eid in entered_phys {
+            if self.registered_physics.contains(&eid) {
+                continue;
+            }
+            if let Some(row) = self.world.get_row(eid)
+                && row.physics_proxy.is_valid()
+                && let Some(proxy) = self
+                    .assets
+                    .get(AssetHandle::<engine_assets::PhysicsProxyAsset>::new(
+                        row.physics_proxy,
+                    ))
+                && let Some(wpos) = self.world.world_position(eid)
+            {
+                let kind = if row.tags.contains(EntityTags::DYNAMIC_BODY) {
+                    BodyKind::Dynamic
+                } else if row.tags.contains(EntityTags::KINEMATIC) {
+                    BodyKind::Kinematic
+                } else {
+                    BodyKind::Static
+                };
+                self.registered_physics.insert(eid);
+                phys_in.spawn_bodies.push(PhysicsBodySpawn {
+                    entity: eid,
+                    kind,
+                    position: wpos,
+                    rotation: row.transform.rot(),
+                    shape: proxy.shape.clone(),
+                    mass: proxy.mass,
+                    friction: proxy.friction,
+                    restitution: proxy.restitution,
+                    linear_velocity: Vec3::ZERO,
+                    angular_velocity: Vec3::ZERO,
+                    is_spring_pad: false,
+                    spring_impulse: 0.0,
+                });
+            }
+        }
 
         // 3. Advance rotating Citadel Astrolabe Turntable Carousels (kinematic physics targets)
         for tt in &mut self.turntables {
@@ -376,6 +441,7 @@ impl EngineRuntime {
         let mut warp_lists = Vec::with_capacity(npc_count);
 
         let bank_ref = self.motion_bank.as_deref();
+        let phys_query = self.last_physics_output.query_snapshot.as_deref();
         let t_now = self.elapsed_s;
         for (npc_idx, npc) in self.npcs.iter_mut().enumerate() {
             let was_active = self.npc_sim_active.get(&npc.entity).copied().unwrap_or(true);
@@ -599,13 +665,18 @@ impl EngineRuntime {
                 npc.uaf.desired_clip_range = bank.sample_range_by_prefix(prefix);
             }
 
+            let warped_rm = if vault_trigger && npc.uaf.last_root_motion.ignore_obstacles {
+                Some(npc.uaf.last_root_motion)
+            } else {
+                None
+            };
             let input = MoverInputCmd {
                 move_intent,
                 look_dir,
                 jump_pressed: jump_trigger,
                 vault_pressed: vault_trigger,
                 sprint_down,
-                warped_root_motion: None,
+                warped_root_motion: warped_rm,
             };
             let pred: TrajectoryPrediction = if npc.role_kind == 4 {
                 // Orbiters keep exact circular radius on gear rim while updating facing orientation smoothly
@@ -616,7 +687,8 @@ impl EngineRuntime {
                     ..Default::default()
                 }
             } else {
-                npc.mover.simulate_step(&input, None, dt)
+                // Pass double-buffered read-only `PhysicsSceneQuery` for real Sweep & Slide adjudication!
+                npc.mover.simulate_step(&input, phys_query, dt)
             };
 
             let actual_planar = Vec3::new(npc.mover.state.velocity.x, 0.0, npc.mover.state.velocity.z).length();
@@ -656,58 +728,77 @@ impl EngineRuntime {
                 rot,
             ));
 
+            // Ground height raycast via lock-free double-buffered `PhysicsSceneQuery` -> drives FootIK!
+            let ground_offset = phys_query
+                .and_then(|q| {
+                    q.raycast_down(pos + DVec3::new(0.0, 0.9, 0.0), 1.6, Some(npc.entity))
+                        .map(|h| (h.point.y - pos.y).clamp(-0.35, 0.35) as f32)
+                })
+                .unwrap_or(0.0);
             trajectories.push(pred);
             positions.push(pos);
             rotations.push(rot);
             phys_fb.push(PhysicsAnimFeedback {
                 grounded: npc.mover.state.grounded,
-                ground_height_offset: 0.0,
+                ground_height_offset: ground_offset,
                 impact_impulse: impact_now,
                 velocity: npc.mover.state.velocity,
             });
-            warp_lists.push(npc.warp_targets.clone());
+            let mut resolved_warps = npc.warp_targets.clone();
+            for wt in &mut resolved_warps {
+                if let Some(anchor) = wt.anchor_entity
+                    && let Some(anchor_pos) = self.world.world_position(anchor)
+                {
+                    wt.world_pos = anchor_pos;
+                }
+            }
+            warp_lists.push(resolved_warps);
         }
 
-        // Snapshot previous frame NPC poses in-place (zero heap allocs!) BEFORE overwriting `npc_cached_skins`
-        // so every character receives exact dual-frame skeletal velocity (`prev_skin_offset`)!
-        for (&eid, pose) in &self.npc_cached_skins {
-            let dst = self.npc_prev_skins.entry(eid).or_default();
-            dst.clear();
-            dst.extend_from_slice(pose);
-        }
+        // Zero-copy double-buffered swap: previous frame poses become `npc_prev_skins` in O(1)!
+        std::mem::swap(&mut self.npc_prev_skins, &mut self.npc_cached_skins);
 
-        // Parallel UAF pose & GPU skin matrix evaluation on WorkerPool for all active-range NPCs!
+        // Parallel IN-PLACE UAF evaluation on WorkerPool with precomputed `SkeletonBankBinding` (ZERO UafInstance clones & ZERO HashMap allocs!)
         let active_npc_count = active_npc_indices.len() as u32;
         let (mut skin_matrices, mut entity_skin_slices) = if let (Some(bank), Some(skel_h)) =
             (&self.motion_bank, self.shared_skeleton)
             && let Some(skel) = self.assets.get(skel_h)
             && !active_npc_indices.is_empty()
         {
-            let mut uaf_insts: Vec<UafInstance> = active_npc_indices
-                .iter()
-                .map(|&idx| self.npcs[idx].uaf.clone())
-                .collect();
-            let res = evaluate_uaf_batch(
+            if self.skeleton_binding.is_none() {
+                self.skeleton_binding = Some(SkeletonBankBinding::build(&skel, &bank.bone_names));
+            }
+            let binding = self.skeleton_binding.as_ref().unwrap();
+            let active_set: HashSet<usize> = active_npc_indices.iter().copied().collect();
+            let mut uaf_refs: Vec<&mut UafInstance> = Vec::with_capacity(active_npc_indices.len());
+            for (idx, npc) in self.npcs.iter_mut().enumerate() {
+                if active_set.contains(&idx) {
+                    uaf_refs.push(&mut npc.uaf);
+                }
+            }
+            let res = evaluate_uaf_batch_bound(
                 &self.workers,
                 &self.uaf_stack,
                 bank,
                 &skel,
+                binding,
                 dt,
-                &mut uaf_insts,
+                &mut uaf_refs,
                 &positions,
                 &rotations,
                 &trajectories,
                 &phys_fb,
                 &warp_lists,
             );
-            for (&idx, updated) in active_npc_indices.iter().zip(uaf_insts.into_iter()) {
+            for &idx in &active_npc_indices {
                 let eid = self.npcs[idx].entity;
-                self.npcs[idx].uaf = updated;
                 if let Some(&(off, cnt)) = res.1.get(&eid) {
                     let s = off as usize;
                     let e = s + cnt as usize;
                     if e <= res.0.len() {
-                        self.npc_cached_skins.insert(eid, res.0[s..e].to_vec());
+                        let dst = self.npc_cached_skins.entry(eid).or_default();
+                        dst.clear();
+                        dst.extend_from_slice(&res.0[s..e]);
                     }
                 }
             }
@@ -719,12 +810,15 @@ impl EngineRuntime {
         // Append cached poses for any dormant out-of-range NPCs so they never snap to T-pose
         for npc in &self.npcs {
             if !entity_skin_slices.contains_key(&npc.entity)
-                && let Some(cached) = self.npc_cached_skins.get(&npc.entity)
+                && let Some(prev_cached) = self.npc_prev_skins.get(&npc.entity)
             {
                 let off = skin_matrices.len() as u32;
-                let cnt = cached.len() as u32;
-                skin_matrices.extend_from_slice(cached);
+                let cnt = prev_cached.len() as u32;
+                skin_matrices.extend_from_slice(prev_cached);
                 entity_skin_slices.insert(npc.entity, (off, cnt));
+                let dst = self.npc_cached_skins.entry(npc.entity).or_default();
+                dst.clear();
+                dst.extend_from_slice(prev_cached);
             }
         }
 
@@ -833,6 +927,26 @@ impl EngineRuntime {
 
         // 9. Publish wait-free TripleBuffer TelemetrySnapshot to gpui UI if attached
         if let Some(ref mut br) = bridge {
+            // Refresh the full World Partition grid summary every 4 frames or on chunk transition
+            if self.cached_chunk_summary.is_empty()
+                || self.frame_index % 4 == 0
+                || stream_stats.chunks_loaded_this_frame > 0
+                || stream_stats.chunks_unloaded_this_frame > 0
+            {
+                self.cached_chunk_summary = self
+                    .world
+                    .chunk_grid_summary()
+                    .into_iter()
+                    .map(|(coord, res, entity_count, block_count)| ChunkSummaryItem {
+                        coord: [coord.x, coord.z],
+                        residency: res as u8,
+                        entity_count,
+                        block_count,
+                    })
+                    .collect();
+            }
+            let cam_cc = self.world.chunk_coord_for_pos(camera.world_pos);
+            let inspected_chunk = self.build_inspected_chunk_snapshot();
             let slot = br.telemetry_tx.write_slot_mut();
             let frame_ms = self.smoothed_wall_ms.max(0.1);
             *slot = TelemetrySnapshot {
@@ -847,6 +961,11 @@ impl EngineRuntime {
                 active_chunks: stream_stats.active_chunks,
                 dormant_chunks: stream_stats.dormant_chunks,
                 proxy_chunks: stream_stats.proxy_chunks,
+                unloaded_chunks: stream_stats.unloaded_blueprints,
+                chunk_size_m: self.world.config.chunk_size_m,
+                camera_chunk: [cam_cc.x, cam_cc.z],
+                camera_world_pos: camera.world_pos.to_array(),
+                persistent_entities: self.world.persistent_entity_count(),
                 total_entities: stream_stats.total_entities,
                 migrations_this_frame: self.world.last_streaming_stats.migrations_this_frame,
                 gpu_pages_resident: metrics.gpu_stream.pages_resident,
@@ -862,6 +981,9 @@ impl EngineRuntime {
                 gpu_name: self.render_thread.device_name.clone(),
                 tour_enabled: self.tour_enabled,
                 camera_fly_speed: self.camera_fly_speed,
+                chunks: self.cached_chunk_summary.clone(),
+                inspected_chunk,
+                selected_entity: self.selected_entity,
                 selected_details: self.describe_selected_entity(),
                 console_log: self.console_log.clone(),
             };
@@ -886,26 +1008,106 @@ impl EngineRuntime {
         })
     }
 
+    fn format_tags_short(tags: EntityTags) -> String {
+        let mut parts: Vec<&'static str> = Vec::with_capacity(6);
+        if tags.contains(EntityTags::HLOD_PROXY) {
+            parts.push("PROXY");
+        }
+        if tags.contains(EntityTags::VOXEL_FOLIAGE) {
+            parts.push("VOX");
+        } else if tags.contains(EntityTags::WIND_ANIMATED) {
+            parts.push("SKEL-FOL");
+        }
+        if tags.contains(EntityTags::UAF_ACTIVE) || tags.contains(EntityTags::HAS_SKELETON) {
+            parts.push("UAF");
+        }
+        if tags.contains(EntityTags::PHYSICS_ACTIVE) || tags.contains(EntityTags::DYNAMIC_BODY) {
+            parts.push("PHYS");
+        }
+        if tags.contains(EntityTags::LIGHT) {
+            parts.push("LIGHT");
+        }
+        if tags.contains(EntityTags::CLUSTER_LOD) {
+            parts.push("DAG");
+        }
+        if tags.contains(EntityTags::OUTLINE) {
+            parts.push("TOON");
+        }
+        if parts.is_empty() {
+            "STATIC".to_owned()
+        } else {
+            parts.join("·")
+        }
+    }
+
+    fn build_inspected_chunk_snapshot(&self) -> Option<ChunkInspectorSnapshot> {
+        let target = self.inspected_chunk_target?;
+        let (coord_ivec, coord_arr, is_persistent) = match target {
+            Some([gx, gz]) => (Some(glam::IVec3::new(gx, 0, gz)), [gx, gz], false),
+            None => (None, [0, 0], true),
+        };
+        let (residency, block_count, total_entities, rows) =
+            self.world.inspect_chunk_entities(coord_ivec, 160);
+        let entities = rows
+            .into_iter()
+            .map(|(row, wpos, name)| ChunkEntityEntry {
+                id: row.id,
+                name,
+                tags_summary: Self::format_tags_short(row.tags),
+                world_pos: wpos.to_array(),
+                has_mesh: row.mesh.is_valid(),
+                has_physics: row.tags.contains(EntityTags::PHYSICS_ACTIVE)
+                    || row.tags.contains(EntityTags::PHYSICS_CAPABLE),
+                has_skeleton: row.tags.contains(EntityTags::HAS_SKELETON)
+                    || row.tags.contains(EntityTags::WIND_ANIMATED),
+                is_light: row.tags.contains(EntityTags::LIGHT),
+                is_proxy: row.tags.contains(EntityTags::HLOD_PROXY),
+            })
+            .collect();
+        Some(ChunkInspectorSnapshot {
+            coord: coord_arr,
+            is_persistent,
+            residency: residency as u8,
+            block_count,
+            total_entities,
+            entities,
+        })
+    }
+
     fn describe_selected_entity(&self) -> Vec<String> {
         let Some(id) = self.selected_entity else {
-            return vec!["No entity selected".into()];
+            return vec!["Click any entity in a chunk to inspect".into()];
         };
         let mut lines = Vec::new();
         if let Some(name) = self.world.names.get(&id) {
-            lines.push(format!("Entity: {name} ({}:{})", id.index, id.generation));
+            lines.push(format!("Entity: {name} (#{}:g{})", id.index, id.generation));
         }
         if let Some(pos) = self.world.world_position(id) {
             lines.push(format!("WorldPos: ({:.2}, {:.2}, {:.2})", pos.x, pos.y, pos.z));
         }
         if let Some(loc) = self.world.locations.get(id.index as usize) {
-            lines.push(format!(
-                "Chunk: ({},{},{}) Block#{} Row#{}",
-                loc.chunk_coord.x, loc.chunk_coord.y, loc.chunk_coord.z, loc.block_id.0, loc.row_index
-            ));
+            if loc.persistent {
+                lines.push(format!(
+                    "Layer: Persistent | Block#{} Row#{}",
+                    loc.block_id.0, loc.row_index
+                ));
+            } else {
+                lines.push(format!(
+                    "Chunk: ({}, {}) | Block#{} Row#{}",
+                    loc.chunk_coord.x, loc.chunk_coord.z, loc.block_id.0, loc.row_index
+                ));
+            }
         }
         if let Some(row) = self.world.get_row(id) {
-            lines.push(format!("Tags: {:#018x}", row.tags.0));
-            lines.push(format!("MeshAsset: {:#x} | MatAsset: {:#x}", row.mesh.0, row.material.0));
+            lines.push(format!("Tags: {} ({:#x})", Self::format_tags_short(row.tags), row.tags.0));
+            lines.push(format!(
+                "Scale: ({:.2}, {:.2}, {:.2}) | BoundsR: {:.1}m",
+                row.transform.scl().x,
+                row.transform.scl().y,
+                row.transform.scl().z,
+                row.bounds[3]
+            ));
+            lines.push(format!("Mesh: {:#x} | Mat: {:#x}", row.mesh.0, row.material.0));
         }
         lines
     }

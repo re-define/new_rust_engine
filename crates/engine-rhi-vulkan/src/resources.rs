@@ -146,17 +146,37 @@ impl GpuImage {
             height: height.max(1),
             depth: 1,
         };
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(extent)
-            .mip_levels(mip_levels.max(1))
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let qfams = [device.queues.graphics, device.queues.transfer];
+        let use_concurrent = device.queues.transfer != device.queues.graphics
+            && usage.intersects(
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+            );
+        let info = if use_concurrent {
+            vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(extent)
+                .mip_levels(mip_levels.max(1))
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&qfams)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+        } else {
+            vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(extent)
+                .mip_levels(mip_levels.max(1))
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+        };
 
         let handle = unsafe { device.device.create_image(&info, None) }
             .with_context(|| format!("create VkImage '{name}'"))?;
@@ -209,6 +229,101 @@ impl GpuImage {
             device,
         })
     }
+
+    /// Create a 2D array (or cubemap) image with `array_layers >= 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_2d_array(
+        device: Arc<VulkanDevice>,
+        name: &str,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        mip_levels: u32,
+        array_layers: u32,
+        cube_compatible: bool,
+    ) -> Result<Self> {
+        let extent = vk::Extent3D {
+            width: width.max(1),
+            height: height.max(1),
+            depth: 1,
+        };
+        let layers = array_layers.max(1);
+        let flags = if cube_compatible {
+            vk::ImageCreateFlags::CUBE_COMPATIBLE
+        } else {
+            vk::ImageCreateFlags::empty()
+        };
+        let info = vk::ImageCreateInfo::default()
+            .flags(flags)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(extent)
+            .mip_levels(mip_levels.max(1))
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        let handle = unsafe { device.device.create_image(&info, None) }
+            .with_context(|| format!("create VkImage array '{name}'"))?;
+        let reqs = unsafe { device.device.get_image_memory_requirements(handle) };
+
+        let allocation = device
+            .allocator
+            .lock()
+            .unwrap()
+            .as_mut()
+            .context("allocator dropped")?
+            .allocate(&AllocationCreateDesc {
+                name,
+                requirements: reqs,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(|e| anyhow::anyhow!("gpu-allocator image array '{name}' failed: {e}"))?;
+
+        unsafe {
+            device
+                .device
+                .bind_image_memory(handle, allocation.memory(), allocation.offset())?;
+        }
+
+        let view_type = if cube_compatible && layers == 6 {
+            vk::ImageViewType::CUBE
+        } else {
+            vk::ImageViewType::TYPE_2D_ARRAY
+        };
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(handle)
+            .view_type(view_type)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: mip_levels.max(1),
+                base_array_layer: 0,
+                layer_count: layers,
+            });
+        let view = unsafe { device.device.create_image_view(&view_info, None) }
+            .with_context(|| format!("create VkImageView array '{name}'"))?;
+
+        Ok(Self {
+            handle,
+            view,
+            format,
+            extent,
+            aspect,
+            mip_levels: mip_levels.max(1),
+            array_layers: layers,
+            allocation: Some(allocation),
+            device,
+        })
+    }
 }
 
 impl Drop for GpuImage {
@@ -245,6 +360,11 @@ pub struct BindlessHeap {
     next_sampled: AtomicU32,
     next_storage: AtomicU32,
     next_sampler: AtomicU32,
+    /// Timeline-gated Free-List preventing descriptor exhaustion on resize / streaming eviction!
+    free_sampled: Mutex<Vec<u32>>,
+    free_storage: Mutex<Vec<u32>>,
+    retired_sampled: Mutex<Vec<(u64, u32)>>,
+    retired_storage: Mutex<Vec<(u64, u32)>>,
 }
 
 impl BindlessHeap {
@@ -396,6 +516,10 @@ impl BindlessHeap {
             next_sampled: AtomicU32::new(0),
             next_storage: AtomicU32::new(0),
             next_sampler: AtomicU32::new(0),
+            free_sampled: Mutex::new(Vec::new()),
+            free_storage: Mutex::new(Vec::new()),
+            retired_sampled: Mutex::new(Vec::new()),
+            retired_storage: Mutex::new(Vec::new()),
         });
 
         // Register built-in samplers at fixed indices 0, 1, 2, 3
@@ -407,10 +531,24 @@ impl BindlessHeap {
     }
 
     pub fn register_sampled_image(&self, view: vk::ImageView, layout: vk::ImageLayout) -> u32 {
-        let slot = self.next_sampled.fetch_add(1, Ordering::Relaxed);
+        let slot = if let Some(reused) = self.free_sampled.lock().unwrap().pop() {
+            reused
+        } else {
+            self.next_sampled.fetch_add(1, Ordering::Relaxed)
+        };
         assert!(slot < Self::MAX_SAMPLED_IMAGES, "Bindless sampled image heap full");
         self.write_sampled_image(slot, view, layout);
         slot
+    }
+
+    /// Schedule a sampled bindless slot for reuse once the GPU reaches `retire_timeline`.
+    pub fn retire_sampled_image(&self, slot: u32, retire_timeline: u64) {
+        if slot < Self::MAX_SAMPLED_IMAGES {
+            self.retired_sampled
+                .lock()
+                .unwrap()
+                .push((retire_timeline, slot));
+        }
     }
 
     pub fn write_sampled_image(&self, slot: u32, view: vk::ImageView, layout: vk::ImageLayout) {
@@ -427,10 +565,56 @@ impl BindlessHeap {
     }
 
     pub fn register_storage_image(&self, view: vk::ImageView) -> u32 {
-        let slot = self.next_storage.fetch_add(1, Ordering::Relaxed);
+        let slot = if let Some(reused) = self.free_storage.lock().unwrap().pop() {
+            reused
+        } else {
+            self.next_storage.fetch_add(1, Ordering::Relaxed)
+        };
         assert!(slot < Self::MAX_STORAGE_IMAGES, "Bindless storage image heap full");
         self.write_storage_image(slot, view);
         slot
+    }
+
+    /// Schedule a storage bindless slot for reuse once the GPU reaches `retire_timeline`.
+    pub fn retire_storage_image(&self, slot: u32, retire_timeline: u64) {
+        if slot < Self::MAX_STORAGE_IMAGES {
+            self.retired_storage
+                .lock()
+                .unwrap()
+                .push((retire_timeline, slot));
+        }
+    }
+
+    /// Reclaim all retired sampled/storage bindless slots whose timeline has completed on the GPU.
+    pub fn reclaim_completed(&self, completed_timeline: u64) -> usize {
+        let mut reclaimed = 0usize;
+        {
+            let mut retired = self.retired_sampled.lock().unwrap();
+            let mut free = self.free_sampled.lock().unwrap();
+            retired.retain(|&(tl, slot)| {
+                if tl <= completed_timeline {
+                    free.push(slot);
+                    reclaimed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        {
+            let mut retired = self.retired_storage.lock().unwrap();
+            let mut free = self.free_storage.lock().unwrap();
+            retired.retain(|&(tl, slot)| {
+                if tl <= completed_timeline {
+                    free.push(slot);
+                    reclaimed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        reclaimed
     }
 
     pub fn write_storage_image(&self, slot: u32, view: vk::ImageView) {

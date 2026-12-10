@@ -1303,6 +1303,8 @@ fn build_heightfield(
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: span,
+        flags: engine_assets::MeshFlags::EXPLICIT_SET
+            | engine_assets::MeshFlags::TERRAIN_TRADITIONAL,
         clod_streams: None,
         clod_paging: None,
         pages_path: None,
@@ -1405,6 +1407,7 @@ fn build_waterfall_ribbon() -> MeshAsset {
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 6.0,
+        flags: engine_assets::MeshFlags::EXPLICIT_SET | engine_assets::MeshFlags::WATER,
         clod_streams: None,
         clod_paging: None,
         pages_path: None,

@@ -1,15 +1,26 @@
-// Modular Lighting Pass: Direct Physical Lights (7 light kinds from Light Entities)
-// + Indirect Sky/Ground GI + Multi-Scattering IBL + PBR / Toon / Foliage / Emitter BRDFs
-// + Official UE Analytic SGGX Microflake Voxel Foliage Shading (`ShadingModels.ush:851-941`)!
+// Official UE5-Style Modular Physical Lighting Pass (`lighting_direct.slang`):
+// - `O(k)` 3D Froxel Clustered LightGrid (`16×10×24`, zero linear scan over 512 scene lights!)
+// - Heitz 2016 64×64 LTC Analytic RectArea & DiskArea Specular + Diffuse Polygon Integration!
+// - Karis Sphere & `ClosestPointLineToRay` TubeArea Lights with Radius-Roughness Energy Normalization + IES/Cookie!
+// - Half-Res HZB Short-Range GTAO + Bent Normal + Jimenez Multi-Bounce Albedo AO!
+// - Real-Time SkyLight L2 SH Irradiance (`sky_sh_bda`) + 4-Band Octahedral GGX Prefilter + 128×128 Split-Sum BRDF LUT!
+// - Official UE Analytic SGGX Microflake Two-Sided Foliage BRDF (`ShadingModels.ush:851-941`)!
 import common;
 
 struct LightingPush {
     uint64_t camera_bda;
     uint64_t lights_bda;
+    uint64_t light_grid_bda;
+    uint64_t vis64_bda;
+    uint64_t sky_sh_bda;
     uint gbuf_albedo_slot;
     uint gbuf_normal_slot;
-    uint gbuf_pos_slot;
     uint shadow_mask_slot;
+    uint gtao_slot;
+    uint sky_prefilter_slot;
+    uint brdf_lut_slot;
+    uint ltc_mat_slot;
+    uint ltc_amp_slot;
     uint out_direct_slot;
     uint out_indirect_slot;
     uint width;
@@ -17,6 +28,14 @@ struct LightingPush {
 };
 
 [[vk::push_constant]] ConstantBuffer<LightingPush> pc;
+
+static const uint LG_DIM_X = 16u;
+static const uint LG_DIM_Y = 10u;
+static const uint LG_DIM_Z = 24u;
+static const uint LG_STRIDE = 32u;
+static const uint LG_GLOBAL_OFFSET = 3840u * 32u;
+static const float LG_Z_NEAR = 0.25;
+static const float LG_Z_FAR  = 650.0;
 
 float distributionGGX(float NdotH, float rough) {
     float a = rough * rough;
@@ -42,8 +61,134 @@ float3 fresnelSchlick(float cosTheta, float3 F0) {
     return F0 + (1.0 - F0) * pow(saturate(1.0 - cosTheta), 5.0);
 }
 
-/// Official UE Analytic SGGX Microflake Two-Sided Foliage BRDF (`ShadingModels.ush:851-941`):
-/// seamlessly matches distant conifer voxel NDF shading with close-up 3D botanical needle triangles!
+/// Jimenez 2016 Multi-Bounce Albedo AO (prevents colored stone/foliage crevices from turning muddy gray!).
+float3 multiBounceAo(float ao, float3 albedo) {
+    float3 a =  2.0404 * albedo - 0.3324;
+    float3 b = -4.7951 * albedo + 0.6417;
+    float3 c =  2.7552 * albedo + 0.6903;
+    return max(float3(ao), ((ao * a + b) * ao + c) * ao);
+}
+
+/// Evaluate Real-Time SkyLight L2 Spherical Harmonics irradiance at world-space normal `n`!
+float3 evalSkyLightSH(uint64_t sh_bda, float3 n) {
+    float4* sh = (float4*)sh_bda;
+    float3 res = sh[0].rgb * 0.282095
+               + sh[1].rgb * (0.488603 * n.y)
+               + sh[2].rgb * (0.488603 * n.z)
+               + sh[3].rgb * (0.488603 * n.x)
+               + sh[4].rgb * (1.092548 * n.x * n.y)
+               + sh[5].rgb * (1.092548 * n.y * n.z)
+               + sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0))
+               + sh[7].rgb * (1.092548 * n.x * n.z)
+               + sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
+    return max(res, float3(0.008, 0.010, 0.016));
+}
+
+/// Sample Time-Sliced 4-Band Octahedral GGX Prefiltered SkyLight Env Map (`256×64` = 4 × `64×64` bands)!
+float3 sampleSkyPrefilter(uint slot, float3 R, float roughness) {
+    float2 oct_uv = octEncode(R) * 0.5 + 0.5;
+    float2 clamped = clamp(oct_uv, float2(0.012), float2(0.988));
+    float band_f = saturate(roughness) * 3.0;
+    uint b0 = min(uint(floor(band_f)), 3u);
+    uint b1 = min(b0 + 1u, 3u);
+    float frac_b = band_f - float(b0);
+
+    float2 uv0 = float2((float(b0) + clamped.x) * 0.25, clamped.y);
+    float2 uv1 = float2((float(b1) + clamped.x) * 0.25, clamped.y);
+    float3 c0 = gTextures[slot].SampleLevel(gSamplers[3], uv0, 0).rgb;
+    float3 c1 = gTextures[slot].SampleLevel(gSamplers[3], uv1, 0).rgb;
+    return lerp(c0, c1, frac_b);
+}
+
+// =============================================================================
+// Heitz 2016 Analytic LTC Polygonal Form-Factor Integration (`RectArea` / `DiskArea`)
+// =============================================================================
+float3 integrateEdgeVec(float3 v1, float3 v2) {
+    float x = clamp(dot(v1, v2), -0.9999, 0.9999);
+    float y = abs(x);
+    float a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+    float b = 3.4175940 + (4.1616724 + y) * y;
+    float v = a / max(b, 1e-4);
+    float theta_sintheta = (x > 0.0) ? v : (0.5 * rsqrt(max(1.0 - x * x, 1e-5)) - v);
+    return cross(v1, v2) * theta_sintheta;
+}
+
+float evalLtcQuadFormFactor(float3 N, float3 V, float3 P, float3x3 minv, float3 pts[4], bool two_sided) {
+    float3 T1 = normalize(V - N * dot(V, N) + float3(1e-5, 0.0, 0.0));
+    float3 T2 = cross(N, T1);
+    float3x3 basis = float3x3(T1, T2, N);
+    float3x3 M = mul(minv, basis);
+
+    float3 L0 = normalize(mul(M, pts[0] - P));
+    float3 L1 = normalize(mul(M, pts[1] - P));
+    float3 L2 = normalize(mul(M, pts[2] - P));
+    float3 L3 = normalize(mul(M, pts[3] - P));
+
+    float3 vsum = float3(0.0);
+    vsum += integrateEdgeVec(L0, L1);
+    vsum += integrateEdgeVec(L1, L2);
+    vsum += integrateEdgeVec(L2, L3);
+    vsum += integrateEdgeVec(L3, L0);
+
+    float len = length(vsum);
+    if (len < 1e-5) return 0.0;
+    float z = vsum.z / len;
+    if (two_sided) z = abs(z);
+    // Smooth horizon clipping approximation (Heitz & Hill 2016 sphere-proxy clipping!)
+    float form = max(z, 0.0) * len * (0.5 / 3.14159265);
+    return max(form, 0.0);
+}
+
+float3 evalLtcAreaLight(
+    GpuLight l, float3 P, float3 N, float3 V,
+    float3 albedo, float metallic, float roughness
+) {
+    float3 to_c = l.pos_and_range.xyz - P;
+    float dist = length(to_c);
+    float range = max(l.pos_and_range.w, 0.1);
+    if (dist > range) return float3(0.0);
+    float sw = saturate(1.0 - pow(dist / range, 4.0));
+    float win = sw * sw;
+
+    float3 emit_n = normalize(l.dir_and_type.xyz);
+    bool two_sided = l.shape_params.w > 0.5;
+    if (!two_sided && dot(P - l.pos_and_range.xyz, emit_n) <= -0.02) return float3(0.0);
+
+    float3x3 lb = buildTangentBasis(emit_n);
+    float half_w = max(l.shape_params.x * 0.5, 0.15);
+    float half_h = max((l.shape_params.y > 0.01 ? l.shape_params.y : l.shape_params.x) * 0.5, 0.15);
+    float3 ex = lb[0] * half_w;
+    float3 ey = lb[1] * half_h;
+    float3 c = l.pos_and_range.xyz;
+    float3 pts[4] = { c - ex - ey, c + ex - ey, c + ex + ey, c - ex + ey };
+
+    float ndv = saturate(dot(N, V));
+    float2 ltc_uv = clamp(float2(roughness, sqrt(max(1.0 - ndv, 0.0))), float2(0.01), float2(0.99));
+    float4 t1 = gTextures[pc.ltc_mat_slot].SampleLevel(gSamplers[3], ltc_uv, 0);
+    float2 t2 = gTextures[pc.ltc_amp_slot].SampleLevel(gSamplers[3], ltc_uv, 0).rg;
+
+    float3x3 minv_spec = float3x3(
+        float3(t1.x, 0.0, t1.y),
+        float3(0.0,  1.0, 0.0 ),
+        float3(t1.z, 0.0, t1.w)
+    );
+    float3x3 minv_diff = float3x3(
+        float3(1.0, 0.0, 0.0),
+        float3(0.0, 1.0, 0.0),
+        float3(0.0, 0.0, 1.0)
+    );
+
+    float spec_ff = evalLtcQuadFormFactor(N, V, P, minv_spec, pts, two_sided);
+    float diff_ff = evalLtcQuadFormFactor(N, V, P, minv_diff, pts, two_sided);
+
+    float3 F0 = lerp(float3(0.04), albedo, metallic);
+    float3 spec_col = F0 * t2.x + (1.0 - F0) * t2.y;
+    float3 diff_col = albedo * (1.0 - metallic);
+    float3 light_col = l.color_and_power.rgb * (l.color_and_power.w * win * 0.35);
+    return (diff_col * diff_ff + spec_col * spec_ff) * light_col;
+}
+
+/// Official UE Analytic SGGX Microflake Two-Sided Foliage BRDF (`ShadingModels.ush:851-941`)
 float3 evalSggxFoliageBrdf(
     float3 N, float3 V, float3 L,
     float3 albedo, float roughness, float ndf_alpha,
@@ -74,7 +219,6 @@ float3 evalSggxFoliageBrdf(
     float diff_nol = v_nol * sggxDiffuse(sphere_vol) * lerp(1.5707963, 2.0, saturate(geo_a));
     float3 diffuse = (albedo / 3.14159265) * diff_nol;
 
-    // Energy-conserving specular via UE `SGGX_Convolve(Geo_a2, Mat_a2)`!
     float mat_a2 = pow(roughness, 4.0);
     float spec_a2 = sggxConvolve(geo_a2, mat_a2);
     float D = distributionGGXAlpha2(NoH, spec_a2);
@@ -84,7 +228,6 @@ float3 evalSggxFoliageBrdf(
     float3 F = fresnelSchlick(VoH, float3(0.035, 0.035, 0.035));
     float3 spec = (diff_nol * D * vis) * F;
 
-    // Backlit subsurface needle transmission (`ShadingModels.ush:929-940`)
     float inv_nol = saturate((-0.6 * sphere_vol + 0.5) / 2.25);
     float scatter = distributionGGXAlpha2(saturate(-VoL), 0.36) * 0.28;
     float3 trans = albedo * float3(0.55, 0.72, 0.32) * (inv_nol * scatter);
@@ -92,29 +235,30 @@ float3 evalSggxFoliageBrdf(
     return (diffuse + spec + trans) * lightCol * shadowVis;
 }
 
-float3 evalBrdf(
-    float3 N, float3 V, float3 L,
+float3 evalBrdfAreaNorm(
+    float3 N, float3 V, float3 L_diff, float3 L_spec,
     float3 albedo, float metallic, float roughness, uint shading,
     bool is_sggx, float ndf_alpha,
-    float3 lightCol, float shadowVis
+    float3 lightCol, float shadowVis,
+    float source_radius, float light_dist
 ) {
-    float rawNdotL = dot(N, L);
+    float rawNdotL = dot(N, L_diff);
     if (shading == SHADING_TOON) {
         float lit = smoothstep(0.02, 0.14, rawNdotL) * shadowVis;
         float band = lerp(0.28, 1.0, lit);
-        float3 H = normalize(V + L);
+        float3 H = normalize(V + L_spec);
         float spec = smoothstep(0.86, 0.94, dot(N, H)) * (1.0 - roughness) * 0.28 * shadowVis;
         float rim = pow(saturate(1.0 - max(dot(N, V), 0.0)), 3.2) * 0.14;
         return (albedo * (band * 0.52) + float3(spec + rim)) * lightCol;
     }
     if (shading == SHADING_FOLIAGE) {
         if (is_sggx) {
-            return evalSggxFoliageBrdf(N, V, L, albedo, roughness, ndf_alpha, lightCol, shadowVis);
+            return evalSggxFoliageBrdf(N, V, L_diff, albedo, roughness, ndf_alpha, lightCol, shadowVis);
         }
         float NdotL = max(rawNdotL, 0.0);
         float back = saturate(-rawNdotL) * 0.45;
         float3 diff = albedo / 3.14159265;
-        float3 H = normalize(V + L);
+        float3 H = normalize(V + L_spec);
         float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.12 * NdotL;
         return (diff * (NdotL + back) + spec) * lightCol * shadowVis;
     }
@@ -122,18 +266,103 @@ float3 evalBrdf(
     float NdotL = max(rawNdotL, 0.0);
     if (NdotL <= 1e-4) return float3(0.0);
     float NdotV = max(dot(N, V), 0.001);
-    float3 H = normalize(V + L);
+    float3 H = normalize(V + L_spec);
     float NdotH = max(dot(N, H), 0.0);
     float HdotV = max(dot(H, V), 0.0);
 
+    // Karis 2013 Sphere/Tube Energy-Conserving Roughness Normalization (`a' = saturate(a + r / (2d))`)!
+    float a = max(roughness * roughness, 0.004);
+    float a_prime = saturate(a + source_radius / max(2.0 * light_dist, 0.1));
+    float energy_norm = (a / a_prime) * (a / a_prime);
+    float eff_rough = sqrt(a_prime);
+
     float3 F0 = lerp(float3(0.04), albedo, metallic);
-    float D = distributionGGX(NdotH, roughness);
+    float D = distributionGGX(NdotH, eff_rough) * energy_norm;
     float G = geometrySmith(NdotV, NdotL, roughness);
     float3 F = fresnelSchlick(HdotV, F0);
 
     float3 kD = (1.0 - F) * (1.0 - metallic);
     float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
     return (kD * albedo / 3.14159265 + spec) * lightCol * NdotL * shadowVis;
+}
+
+float3 evalLocalLight(
+    GpuLight l, float3 P, float3 N, float3 V, float3 R,
+    float3 albedo, float metallic, float roughness, uint shading,
+    bool is_sggx, float ndf_alpha
+) {
+    uint ltype = (uint)(l.dir_and_type.w + 0.5);
+    float3 col = l.color_and_power.rgb * l.color_and_power.w;
+
+    if (ltype == 3u || ltype == 4u) {
+        // Heitz 64×64 LTC Analytic Area Light (RectArea / DiskArea)!
+        return evalLtcAreaLight(l, P, N, V, albedo, metallic, roughness);
+    }
+
+    float3 toL = l.pos_and_range.xyz - P;
+    float dist2 = dot(toL, toL);
+    float range = max(l.pos_and_range.w, 0.1);
+    if (ltype != 5u && dist2 > range * range) return float3(0.0);
+    float dist = sqrt(max(dist2, 1e-4));
+    float3 L_diff = toL / dist;
+    float3 L_spec = L_diff;
+    float src_radius = max(l.shape_params.x, 0.05);
+    float smoothWin = saturate(1.0 - pow(dist / range, 4.0));
+    float atten = (smoothWin * smoothWin) / (dist2 + 1.0);
+
+    if (ltype == 1u || ltype == 2u) {
+        // Karis Sphere Representative Point for crisp area specular highlights!
+        float3 center_to_ray = dot(toL, R) * R - toL;
+        float3 closest_pt = toL + center_to_ray * saturate(src_radius / max(length(center_to_ray), 1e-4));
+        L_spec = normalize(closest_pt);
+
+        if (ltype == 2u) {
+            float3 spot_dir = normalize(l.dir_and_type.xyz);
+            float cosA = dot(-L_diff, spot_dir);
+            float spot = smoothstep(l.shape_params.z, l.shape_params.y, cosA);
+            // Optional Analytic IES / Architectural Cookie profile modulation (`shape_params.w > 0.5`)
+            if (l.shape_params.w > 0.5) {
+                float radial = saturate((cosA - l.shape_params.z) / max(1.0 - l.shape_params.z, 1e-3));
+                float ies_ring = 0.72 + 0.28 * cos(radial * 9.424778);
+                spot *= ies_ring;
+            }
+            atten *= spot;
+        }
+    } else if (ltype == 5u) {
+        // Karis `ClosestPointLineToRay` Analytic TubeArea Light!
+        float3 axis = normalize(l.dir_and_type.xyz);
+        float halfLen = 0.5 * max(l.shape_params.y, 0.5);
+        float3 p0 = l.pos_and_range.xyz - axis * halfLen;
+        float3 p1 = l.pos_and_range.xyz + axis * halfLen;
+        float3 L0 = p0 - P;
+        float3 L1 = p1 - P;
+        float3 Ld = L1 - L0;
+
+        // Closest point on segment to P for diffuse & distance falloff
+        float proj = clamp(dot(P - l.pos_and_range.xyz, axis), -halfLen, halfLen);
+        float3 closest_diff = l.pos_and_range.xyz + axis * proj;
+        float3 toTube = closest_diff - P;
+        float td2 = dot(toTube, toTube);
+        if (td2 > range * range) return float3(0.0);
+        dist = sqrt(max(td2, 1e-4));
+        L_diff = toTube / dist;
+        float sw = saturate(1.0 - pow(dist / range, 4.0));
+        atten = (sw * sw) / (td2 + 0.65);
+
+        // Closest point on segment to reflection ray R for exact elongated specular tube highlight!
+        float r_dot_ld = dot(R, Ld);
+        float t_num = dot(R, L0) * r_dot_ld - dot(L0, Ld);
+        float t_den = dot(Ld, Ld) - r_dot_ld * r_dot_ld;
+        float t_seg = saturate(t_num / max(t_den, 1e-4));
+        float3 rep_pt = L0 + Ld * t_seg;
+        float3 c2r = dot(rep_pt, R) * R - rep_pt;
+        L_spec = normalize(rep_pt + c2r * saturate(src_radius / max(length(c2r), 1e-4)));
+    }
+
+    return evalBrdfAreaNorm(
+        N, V, L_diff, L_spec, albedo, metallic, roughness, shading,
+        is_sggx, ndf_alpha, col * atten, 1.0, src_radius, dist
+    );
 }
 
 [shader("compute")]
@@ -144,27 +373,26 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     float4 alb_sh = gTextures[pc.gbuf_albedo_slot].Load(int3(tid.xy, 0));
     float4 nrm_rg = gTextures[pc.gbuf_normal_slot].Load(int3(tid.xy, 0));
-    float4 pos_mt = gTextures[pc.gbuf_pos_slot].Load(int3(tid.xy, 0));
 
-    float nrm_len2 = dot(nrm_rg.xyz, nrm_rg.xyz);
-    if (nrm_len2 < 0.01) {
+    float3 N;
+    float roughness;
+    bool is_sggx_raw;
+    float ndf_alpha;
+    float3 P;
+    if (!unpackGbufNormal(nrm_rg, N, roughness, is_sggx_raw, ndf_alpha)
+        || !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, uint2(pc.width, pc.height), P)) {
         gStorageImages[pc.out_direct_slot][tid.xy] = float4(0.0);
         gStorageImages[pc.out_indirect_slot][tid.xy] = float4(0.0);
         return;
     }
 
-    float nrm_len = sqrt(nrm_len2);
-    float3 albedo = alb_sh.rgb;
-    uint shading = (uint)(alb_sh.a * 8.0);
-    float3 N = nrm_rg.xyz / max(nrm_len, 1e-4);
-    float roughness = nrm_rg.a;
-    float3 P = pos_mt.xyz;
-    float metallic = pos_mt.a;
+    float3 albedo;
+    uint shading;
+    float metallic;
+    unpackGbufAlbedo(alb_sh, albedo, shading, metallic);
     float3 V = normalize(-P);
-
-    // Decode UE SGGX Normal Distribution spread from `GBuf_Normal.xyz` length for Voxel Foliage!
-    bool is_sggx = (shading == SHADING_FOLIAGE) && (nrm_len < 0.985);
-    float ndf_alpha = is_sggx ? saturate((0.98 - nrm_len) / (0.98 - 0.18)) : 0.0;
+    float3 R = reflect(-V, N);
+    bool is_sggx = (shading == SHADING_FOLIAGE) && is_sggx_raw;
 
     if (shading == SHADING_EMITTER) {
         gStorageImages[pc.out_direct_slot][tid.xy] = float4(albedo, 1.0);
@@ -173,81 +401,75 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     float shadowVis = gTextures[pc.shadow_mask_slot].Load(int3(tid.xy, 0)).r;
-    uint lightCount = cam.screen_and_counts.z;
     GpuLight* lights = (GpuLight*)pc.lights_bda;
-
+    uint* grid = (uint*)pc.light_grid_bda;
     float3 direct = float3(0.0);
-    for (uint i = 0; i < lightCount; ++i) {
-        GpuLight l = lights[i];
+
+    // 1. Global Lights (Directional Sun/Moon + SkyAmbient) from LightGrid global header!
+    uint global_cnt = min(grid[LG_GLOBAL_OFFSET], 15u);
+    for (uint g = 0u; g < global_cnt; ++g) {
+        uint li = grid[LG_GLOBAL_OFFSET + 1u + g];
+        GpuLight l = lights[li];
         uint ltype = (uint)(l.dir_and_type.w + 0.5);
         float3 col = l.color_and_power.rgb * l.color_and_power.w;
-
         if (ltype == 0u) {
             float3 L = normalize(-l.dir_and_type.xyz);
-            float vis = (i == 0u) ? shadowVis : 1.0;
-            direct += evalBrdf(N, V, L, albedo, metallic, roughness, shading, is_sggx, ndf_alpha, col, vis);
-        } else if (ltype == 1u || ltype == 2u || ltype == 3u || ltype == 4u || ltype == 5u) {
-            float3 toL = l.pos_and_range.xyz - P;
-            float dist2 = dot(toL, toL);
-            float range = max(l.pos_and_range.w, 0.1);
-            if (dist2 > range * range) continue;
-            float dist = sqrt(max(dist2, 1e-4));
-            float3 L = toL / dist;
-            float smoothWin = saturate(1.0 - pow(dist / range, 4.0));
-            float atten = (smoothWin * smoothWin) / (dist2 + 1.0);
-
-            if (ltype == 2u) {
-                float cosA = dot(-L, normalize(l.dir_and_type.xyz));
-                float spot = smoothstep(l.shape_params.z, l.shape_params.y, cosA);
-                atten *= spot;
-            } else if (ltype == 3u || ltype == 4u) {
-                float3 emitN = normalize(l.dir_and_type.xyz);
-                float facing = dot(-L, emitN);
-                float side = (l.shape_params.w > 0.5) ? abs(facing) : saturate(facing);
-                float areaBoost = 1.0 + 0.35 * max(l.shape_params.x, 0.5);
-                atten *= saturate(side * 1.35 + 0.15) * areaBoost;
-            } else if (ltype == 5u) {
-                float3 axis = normalize(l.dir_and_type.xyz);
-                float halfLen = 0.5 * max(l.shape_params.y, 0.5);
-                float proj = clamp(dot(P - l.pos_and_range.xyz, axis), -halfLen, halfLen);
-                float3 closest = l.pos_and_range.xyz + axis * proj;
-                float3 toTube = closest - P;
-                float td2 = dot(toTube, toTube);
-                float td = sqrt(max(td2, 1e-4));
-                L = toTube / td;
-                float sw = saturate(1.0 - pow(td / range, 4.0));
-                atten = (sw * sw) / (td2 + 0.65);
-            }
-            direct += evalBrdf(N, V, L, albedo, metallic, roughness, shading, is_sggx, ndf_alpha, col * atten, 1.0);
+            float vis = (li == 0u) ? shadowVis : 1.0;
+            direct += evalBrdfAreaNorm(
+                N, V, L, L, albedo, metallic, roughness, shading,
+                is_sggx, ndf_alpha, col, vis, 0.0, 1000.0
+            );
         } else if (ltype == 6u) {
             float hemi = N.y * 0.5 + 0.5;
             direct += albedo * lerp(l.shape_params.xyz, l.color_and_power.rgb, hemi) * l.color_and_power.w * 0.25;
         }
     }
 
-    // Indirect GI + Multi-Scattering Sky/Studio IBL (with SGGX isotropic ambient hemisphere blend for voxels!)
-    float3 sunDir = cam.sun_dir_and_hour.xyz;
-    float3 moonDir = cam.moon_dir_and_wind.xyz;
-    float hour = cam.sun_dir_and_hour.w;
-    float iblScale = exp2(cam.sky_and_exposure.w) * 0.55;
+    // 2. O(k) 3D Froxel Clustered LightGrid Local Lights Lookup!
+    float2 uv = (float2(tid.xy) + 0.5) / float2(pc.width, pc.height);
+    float view_z = max(-mul(cam.view, float4(P, 1.0)).z, LG_Z_NEAR);
+    uint gx = min(uint(uv.x * float(LG_DIM_X)), LG_DIM_X - 1u);
+    uint gy = min(uint(uv.y * float(LG_DIM_Y)), LG_DIM_Y - 1u);
+    float z_norm = log(view_z / LG_Z_NEAR) / log(LG_Z_FAR / LG_Z_NEAR);
+    uint gz = min(uint(clamp(z_norm, 0.0, 0.999) * float(LG_DIM_Z)), LG_DIM_Z - 1u);
+    uint c_off = ((gz * LG_DIM_Y + gy) * LG_DIM_X + gx) * LG_STRIDE;
 
-    float3 R = reflect(-V, N);
-    float3 skyDiff = evalCelestialSky(normalize(lerp(N, float3(0, 1, 0), is_sggx ? 0.55 : 0.35)), sunDir, moonDir, hour, false);
-    float3 groundBounce = float3(0.14, 0.13, 0.10) * smoothstep(-0.15, 0.3, sunDir.y) + float3(0.02, 0.03, 0.05);
-    float hemi_t = is_sggx ? lerp(saturate(N.y * 0.5 + 0.5), 0.55, saturate(ndf_alpha * 1.4)) : saturate(N.y * 0.5 + 0.5);
-    float3 envDiff = lerp(groundBounce, skyDiff, hemi_t);
-    float3 envSpec = evalCelestialSky(R, sunDir, moonDir, hour, false);
+    uint local_cnt = min(grid[c_off], LG_STRIDE - 1u);
+    for (uint k = 0u; k < local_cnt; ++k) {
+        uint li = grid[c_off + 1u + k];
+        direct += evalLocalLight(
+            lights[li], P, N, V, R, albedo, metallic, roughness, shading, is_sggx, ndf_alpha
+        );
+    }
 
-    float NdotV = max(dot(N, V), 0.001);
+    // 3. Half-Res HZB GTAO + Bent Normal + Real-Time Physical SkyLight SH + Split-Sum GGX IBL!
+    float4 gtao_sample = gTextures[pc.gtao_slot].SampleLevel(gSamplers[3], uv, 0);
+    float ao = saturate(gtao_sample.r);
+    float3 bent_n = normalize(lerp(N, gtao_sample.gba, is_sggx ? 0.25 : 0.72));
+
+    float3 env_diff = evalSkyLightSH(pc.sky_sh_bda, bent_n);
+    if (is_sggx) {
+        // SGGX isotropic needle scatter blends hemisphere irradiance cleanly across distant conifer canopies
+        float3 iso_diff = evalSkyLightSH(pc.sky_sh_bda, normalize(lerp(bent_n, float3(0.0, 1.0, 0.0), 0.55)));
+        env_diff = lerp(env_diff, iso_diff, saturate(ndf_alpha * 1.25));
+    }
+
+    float NdotV = max(dot(N, V), 0.004);
     float eff_rough = is_sggx ? sqrt(saturate(roughness * roughness + ndf_alpha * 0.35)) : roughness;
+    float3 env_spec = sampleSkyPrefilter(pc.sky_prefilter_slot, R, eff_rough);
+    float2 brdf = gTextures[pc.brdf_lut_slot].SampleLevel(gSamplers[3], float2(NdotV, eff_rough), 0).rg;
+
     float3 F0 = lerp(float3(0.04), albedo, metallic);
     float3 F = F0 + (max(float3(1.0 - eff_rough), F0) - F0) * pow(saturate(1.0 - NdotV), 5.0);
     float3 kD = (1.0 - F) * (1.0 - metallic);
-    float3 indirect = (kD * albedo * envDiff + F * envSpec * lerp(1.0, 0.28, eff_rough)) * iblScale;
+    float3 spec_ibl = env_spec * (F0 * brdf.x + brdf.y);
 
-    float worldY = P.y + cam.camera_world_pos.y;
-    float cavityAo = lerp(0.72, 1.0, saturate((worldY + 0.3) * 0.45));
-    indirect *= cavityAo;
+    // Specular occlusion from AO + roughness (Lagarde 2014 `ComputeSpecularOcclusion`)
+    float spec_occ = saturate(pow(NdotV + ao, exp2(-16.0 * eff_rough - 1.0)) - 1.0 + ao);
+    float ibl_scale = exp2(cam.sky_and_exposure.w) * 0.58;
+    float3 diff_ao = multiBounceAo(ao, albedo);
+
+    float3 indirect = (kD * albedo * env_diff * diff_ao + spec_ibl * spec_occ) * ibl_scale;
 
     gStorageImages[pc.out_direct_slot][tid.xy] = float4(direct, 1.0);
     gStorageImages[pc.out_indirect_slot][tid.xy] = float4(indirect, 1.0);

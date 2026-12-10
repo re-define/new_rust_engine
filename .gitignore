@@ -21,3 +21,4 @@ Thumbs.db
 /captures/**/*.gif
 /captures/**/*.jsonl
 /captures/**/profile.json
+/assets/baked_vtex/

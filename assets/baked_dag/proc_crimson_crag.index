@@ -1,19 +1,19 @@
 {
-  "format": "NDAG_v1",
+  "format": "NDAG_v6",
   "mesh": "kovir_voronoi_crimson_crag",
-  "dag_hash": "9572a5fdbd41b75a",
-  "payload_bytes": 103584,
+  "dag_hash": "5d0dd6b3f06bb777",
+  "payload_bytes": 104304,
   "page_bytes": 65536,
   "page_count": 2,
   "lod_levels": 7,
-  "bvh_nodes": 56,
+  "bvh_nodes": 65,
   "groups": 47,
   "meshlets": 173,
   "voxel_clusters": 0,
   "voxel_bricks": 0,
   "voxel_cells": 0,
   "crc32": [
-    3188853125,
-    243439124
+    3310432613,
+    3373550676
   ]
 }

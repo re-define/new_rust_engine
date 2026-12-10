@@ -1,16 +1,18 @@
 // Modular Edge-Stopping Denoiser (NRD ReLAX / Spatial À-trous / PassThrough hot-switchable)
+// Consumes slim 16 B/px Octahedral Normal + canonical `vis64_buf` reconstructed world positions!
 import common;
 
 struct DenoisePush {
     uint64_t camera_bda;
+    uint64_t vis64_bda;
     uint in_direct_slot;
     uint in_indirect_slot;
     uint gbuf_normal_slot;
-    uint gbuf_pos_slot;
     uint out_resolved_slot;
     uint width;
     uint height;
     uint mode; // 0 = pass-through, 1 = spatial edge-stopping atrous
+    uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<DenoisePush> pc;
@@ -27,13 +29,18 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+    uint2 screen_sz = uint2(pc.width, pc.height);
+
     float4 n0 = gTextures[pc.gbuf_normal_slot].Load(int3(tid.xy, 0));
-    if (dot(n0.xyz, n0.xyz) < 0.01) {
+    float3 N0, P0;
+    float r0, a0;
+    bool s0;
+    if (!unpackGbufNormal(n0, N0, r0, s0, a0)
+        || !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, screen_sz, P0)) {
         gStorageImages[pc.out_resolved_slot][tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
-    float3 N0 = normalize(n0.xyz);
-    float3 P0 = gTextures[pc.gbuf_pos_slot].Load(int3(tid.xy, 0)).xyz;
 
     // Edge-stopping 3x3 À-trous filter on indirect illumination (keeps direct specular razor sharp)
     float3 accumI = centerI;
@@ -46,9 +53,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             if (dx == 0 && dy == 0) continue;
             int2 q = clamp(int2(tid.xy) + int2(dx, dy) * 2, int2(0, 0), int2(pc.width - 1, pc.height - 1));
             float4 nq = gTextures[pc.gbuf_normal_slot].Load(int3(q, 0));
-            if (dot(nq.xyz, nq.xyz) < 0.01) continue;
-            float3 Pq = gTextures[pc.gbuf_pos_slot].Load(int3(q, 0)).xyz;
-            float wn = pow(saturate(dot(N0, normalize(nq.xyz))), 16.0);
+            float3 Nq, Pq;
+            float rq, aq;
+            bool sq;
+            if (!unpackGbufNormal(nq, Nq, rq, sq, aq)) continue;
+            if (!reconstructWorldPosFromVis64(cam, pc.vis64_bda, uint2(q), screen_sz, Pq)) continue;
+            float wn = pow(saturate(dot(N0, Nq)), 16.0);
             float wp = exp(-dot(Pq - P0, Pq - P0) * 1.5);
             float w = k[dx + 1] * k[dy + 1] * wn * wp;
             accumI += gTextures[pc.in_indirect_slot].Load(int3(q, 0)).rgb * w;

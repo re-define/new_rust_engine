@@ -14,4 +14,7 @@ pub mod telemetry;
 
 pub use render_thread::{RenderThread, RenderThreadMetrics};
 pub use runtime::{EngineConfig, EngineRuntime, FrameOutcome, NpcAgent};
-pub use telemetry::{InputEvent, TelemetrySnapshot, UiBridge, UiCommand};
+pub use telemetry::{
+    ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, InputEvent, TelemetrySnapshot,
+    UiBridge, UiCommand,
+};

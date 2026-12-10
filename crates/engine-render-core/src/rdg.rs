@@ -362,6 +362,7 @@ impl RdgBuilder {
         let packet = RhiFramePacket {
             frame_index,
             transfer_copies,
+            image_copies: Vec::new(),
             passes: compiled,
             present_swapchain_image,
             present_blit_src: None,

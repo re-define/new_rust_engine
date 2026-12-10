@@ -1,4 +1,5 @@
 // Modular Shadow Depth Pass (Directional Sun/Moon VSM/CSM depth rasterizer)
+// Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` + 96-byte `GpuDrawInstance`!
 import common;
 
 struct ShadowPush {
@@ -7,7 +8,7 @@ struct ShadowPush {
     uint64_t skin_mats_bda;
     uint64_t visible_indices_bda;
     uint base_instance;
-    uint cascade_idx; // 0 = Near Cascade (±100m), 1 = Far Cascade (±720m covering HLOD proxies!)
+    uint cascade_idx;
 };
 
 [[vk::push_constant]] ConstantBuffer<ShadowPush> pc;
@@ -19,16 +20,20 @@ float4 vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) :
         ? ((uint*)pc.visible_indices_bda)[pc.base_instance + inst_offset]
         : (pc.base_instance + inst_offset);
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
-    VertexData v = ((VertexData*)inst.vertex_bda)[vertex_id];
+    GpuMeshTableEntry mesh = instMesh(inst, cam);
+    VertexData v = ((VertexData*)mesh.vertex_bda)[vertex_id];
 
     float3 local_pos = v.pos;
-    // Unified GPU Skeletal Skinning (both Characters AND Hierarchical Skeletal Foliage Trees — zero WPO!)
-    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0) {
-        float4x4* skins = (float4x4*)pc.skin_mats_bda;
-        float wsum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
+    uint skin_cnt = instSkinCount(inst);
+    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u && mesh.skin_verts_bda != 0) {
+        uint4 j;
+        float4 w;
+        unpackSkinVertex(mesh.skin_verts_bda, vertex_id, j, w);
+        float wsum = w.x + w.y + w.z + w.w;
         if (wsum > 1e-4) {
-            float4 w = v.weights / wsum;
-            uint4 j = min(v.joints, uint4(inst.skin_count - 1u));
+            w /= wsum;
+            j = min(j, uint4(skin_cnt - 1u));
+            float4x4* skins = (float4x4*)pc.skin_mats_bda;
             float4x4 sm = skins[inst.skin_offset + j.x] * w.x
                         + skins[inst.skin_offset + j.y] * w.y
                         + skins[inst.skin_offset + j.z] * w.z
@@ -37,7 +42,7 @@ float4 vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) :
         }
     }
 
-    float4 world4 = mul(inst.model, float4(local_pos, 1.0));
+    float4 world4 = mul(instModelRel(inst, cam), float4(local_pos, 1.0));
     float4x4 svp = (pc.cascade_idx == 0u) ? cam.shadow_view_proj : cam.shadow_view_proj_far;
     return mul(svp, world4);
 }
