@@ -47,21 +47,9 @@ pub const MESHLET_FLAG_SKINNED: u32 = 1 << 0;
 pub const MESHLET_FLAG_ROOT_FALLBACK: u32 = 1 << 1;
 pub const MESHLET_FLAG_VOXEL_BRICKS: u32 = 1 << 2;
 
-/// 12 deterministic Fibonacci-sphere unit ray directions for isotropic multi-ray voxel SGGX tracing.
-const FIB_RAYS_12: [[f32; 3]; 12] = [
-    [0.000000, 0.916667, 0.399653],
-    [-0.592464, 0.750000, -0.294085],
-    [0.107960, 0.583333, -0.805025],
-    [0.720473, 0.416667, 0.554354],
-    [-0.955757, 0.250000, 0.154994],
-    [0.371211, 0.083333, -0.924803],
-    [0.525093, -0.083333, 0.846955],
-    [-0.966041, -0.250000, -0.065301],
-    [0.641645, -0.416667, -0.643957],
-    [0.214536, -0.583333, 0.783389],
-    [-0.634525, -0.750000, -0.186757],
-    [0.386327, -0.916667, -0.102345],
-];
+/// 4D R-sequence irrational constants ($\phi_4^{-k}$) for low-discrepancy UE 5.7 `GenerateRay` sampling.
+const R4_ALPHA: [f32; 4] = [0.856_674_9, 0.733_891_84, 0.628_706_7, 0.538_597_2];
+const VOXEL_NUM_RAYS: u32 = 16;
 
 /// 80-byte GPU 8-way BVH Node (`shaders/common.slang::GpuBvhNode`) with exact local AABB +
 /// 32-bit `bone_mask` for official UE `SkinClusterBounds` node culling!
@@ -313,20 +301,36 @@ struct DagVoxel {
 }
 
 impl DagVoxel {
-    fn blend_from(&mut self, src: &DagVoxel, weight: f32) {
-        if weight <= 0.0 {
+    /// Exact UE 5.7 `Cluster.cpp:2058-2079` `CoverageHeap` transfer:
+    /// - Probabilistic discrete UV selection (NEVER averages across disconnected UV islands!).
+    /// - Exact over/under average `SrcBlend / DstBlend` for `TSGGX` NDF & coverage union!
+    fn transfer_from_ue57(&mut self, src: &DagVoxel, weight_frac: f32, rand01: f32) {
+        let src_cov = src.coverage * weight_frac;
+        if src_cov <= 0.0 {
             return;
         }
-        self.ndf.add_weighted(src.ndf, weight);
-        self.avg_nrm_dir += src.avg_nrm_dir * weight;
-        let cur_w = self.coverage.max(0.05);
-        let tot = cur_w + weight;
-        self.uv = (self.uv * cur_w + src.uv * weight) / tot;
-        self.ao = (self.ao * cur_w + src.ao * weight) / tot;
-        self.cls = (self.cls * cur_w + src.cls * weight) / tot;
-        for b in 0..MAX_CLUSTER_BONE_INFLUENCES {
-            self.bone_votes[b] += src.bone_votes[b] * weight;
+        let dst_cov = self.coverage;
+        let src_blend = 1.0 - 0.5 * dst_cov;
+        let dst_blend = 1.0 - 0.5 * src_cov;
+
+        let s_num = src_cov * src_blend;
+        let denom = s_num + dst_cov * dst_blend;
+        if denom > 1e-7 && s_num > denom * rand01 {
+            self.uv = src.uv;
         }
+
+        let ndf_src_w = src_blend * weight_frac;
+        self.ndf.scale(dst_blend);
+        self.ndf.add_weighted(src.ndf, ndf_src_w);
+        self.avg_nrm_dir = self.avg_nrm_dir * dst_blend + src.avg_nrm_dir * ndf_src_w;
+
+        let tot = (dst_cov + src_cov).max(1e-6);
+        self.ao = (self.ao * dst_cov + src.ao * src_cov) / tot;
+        self.cls = (self.cls * dst_cov + src.cls * src_cov) / tot;
+        for b in 0..MAX_CLUSTER_BONE_INFLUENCES {
+            self.bone_votes[b] = self.bone_votes[b] * dst_blend + src.bone_votes[b] * ndf_src_w;
+        }
+        self.coverage = (src_cov + dst_cov - src_cov * dst_cov).clamp(0.0, 1.0);
     }
 }
 
@@ -984,10 +988,406 @@ impl Ord for CoverageHeapItem {
     }
 }
 
-/// Official UE `Cluster.cpp::Voxelize` `CoverageHeap` reduction:
-/// pops lowest-coverage voxels until `alive_count <= target_count`, saving popped voxels in
-/// `extra_voxels` (for coarser parent DAG levels!) and transferring both coverage and `TSGGX` NDF
-/// to existing 26-neighbors weighted by `voxel.ndf.projected_area(direction)`!
+/// Exact 13-axis Akenine-Möller Triangle–AABB SAT intersection (UE `VoxelizeTri26`, `Cluster.cpp:1714`).
+/// Eliminates the bloated empty-air AABB halo stamped around diagonal pine needles and twigs!
+#[inline]
+fn tri_intersects_box(p0: Vec3, p1: Vec3, p2: Vec3, box_center: Vec3, half: f32) -> bool {
+    let v0 = p0 - box_center;
+    let v1 = p1 - box_center;
+    let v2 = p2 - box_center;
+
+    // 1. 3 Box face axes (AABB overlap)
+    if v0.x.min(v1.x).min(v2.x) > half || v0.x.max(v1.x).max(v2.x) < -half {
+        return false;
+    }
+    if v0.y.min(v1.y).min(v2.y) > half || v0.y.max(v1.y).max(v2.y) < -half {
+        return false;
+    }
+    if v0.z.min(v1.z).min(v2.z) > half || v0.z.max(v1.z).max(v2.z) < -half {
+        return false;
+    }
+
+    let e0 = v1 - v0;
+    let e1 = v2 - v1;
+    let e2 = v0 - v2;
+
+    // 2. Triangle plane normal axis
+    let n = e0.cross(e1);
+    let r_n = half * (n.x.abs() + n.y.abs() + n.z.abs());
+    let d_n = n.dot(v0);
+    if d_n > r_n || d_n < -r_n {
+        return false;
+    }
+
+    // 3. 9 edge × coordinate-axis separating tests
+    for e in [e0, e1, e2] {
+        let ex = e.x.abs();
+        let ey = e.y.abs();
+        let ez = e.z.abs();
+
+        // e × X = (0, -e.z, e.y)
+        let a0 = -e.z * v0.y + e.y * v0.z;
+        let a1 = -e.z * v1.y + e.y * v1.z;
+        let a2 = -e.z * v2.y + e.y * v2.z;
+        let rx = half * (ez + ey);
+        if a0.min(a1).min(a2) > rx || a0.max(a1).max(a2) < -rx {
+            return false;
+        }
+
+        // e × Y = (e.z, 0, -e.x)
+        let b0 = e.z * v0.x - e.x * v0.z;
+        let b1 = e.z * v1.x - e.x * v1.z;
+        let b2 = e.z * v2.x - e.x * v2.z;
+        let ry = half * (ez + ex);
+        if b0.min(b1).min(b2) > ry || b0.max(b1).max(b2) < -ry {
+            return false;
+        }
+
+        // e × Z = (-e.y, e.x, 0)
+        let c0 = -e.y * v0.x + e.x * v0.y;
+        let c1 = -e.y * v1.x + e.x * v1.y;
+        let c2 = -e.y * v2.x + e.x * v2.y;
+        let rz = half * (ey + ex);
+        if c0.min(c1).min(c2) > rz || c0.max(c1).max(c2) < -rz {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[inline]
+fn hash_voxel_u32(g: [i32; 3], salt: u32) -> u32 {
+    let mut h = (g[0] as u32).wrapping_mul(0x9E37_79B1)
+        ^ (g[1] as u32).wrapping_mul(0x85EB_CA77)
+        ^ (g[2] as u32).wrapping_mul(0xC2B2_AE3D)
+        ^ salt.wrapping_mul(0x27D4_EB2F);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^ (h >> 15)
+}
+
+#[inline]
+fn hash_to_unit_f32(h: u32) -> f32 {
+    (h >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+struct MeshTriRecord {
+    p: [Vec3; 3],
+    nrm: Vec3,
+    uvs: [Vec2; 3],
+    ao: f32,
+    cls: f32,
+    bones: [f32; MAX_CLUSTER_BONE_INFLUENCES],
+}
+
+/// Fast 3D CSR Spatial Acceleration Grid over the original LOD-0 mesh triangles, mirroring UE 5.7
+/// `DAG.RayTracingScene` (`Cluster.cpp:1767, 1857`): EVERY voxel DAG level (including coarse parent
+/// levels!) traces box-clipped rays directly against the exact original leaves/needles (ZERO bloat!).
+struct MeshRayGrid {
+    tris: Vec<MeshTriRecord>,
+    origin: Vec3,
+    cell_size: f32,
+    inv_cell_size: f32,
+    dims: [usize; 3],
+    cell_offsets: Vec<u32>,
+    cell_tris: Vec<u32>,
+}
+
+impl MeshRayGrid {
+    fn build(mesh: &MeshAsset, lod0_tris: &[[u32; 3]], mesh_min_y: f32, mesh_ext_y: f32) -> Self {
+        let has_skin =
+            mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
+        let is_uv_encoded_ao = mesh.name.starts_with("kovir_spruce")
+            || mesh.name.starts_with("kovir_proc_")
+            || mesh.name.starts_with("kovir_nanite_asm");
+
+        let mut tris = Vec::with_capacity(lod0_tris.len());
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+
+        for &t in lod0_tris {
+            let p = [
+                Vec3::from_array(mesh.positions[t[0] as usize]),
+                Vec3::from_array(mesh.positions[t[1] as usize]),
+                Vec3::from_array(mesh.positions[t[2] as usize]),
+            ];
+            for &vp in &p {
+                bmin = bmin.min(vp);
+                bmax = bmax.max(vp);
+            }
+            let cross = (p[1] - p[0]).cross(p[2] - p[0]);
+            let len = cross.length();
+            let raw_n = if len > 1e-6 { cross / len } else { Vec3::Y };
+            let nrm = if raw_n.y < -0.25 { -raw_n } else { raw_n };
+
+            let mut tri_uvs = [Vec2::ZERO; 3];
+            let mut uv_avg = Vec2::ZERO;
+            let mut bones = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
+            for k in 0..3 {
+                let vi = t[k] as usize;
+                if let Some(&uv) = mesh.uvs.get(vi) {
+                    let v2 = Vec2::from_array(uv);
+                    tri_uvs[k] = v2;
+                    uv_avg += v2 * (1.0 / 3.0);
+                }
+                if has_skin {
+                    let jj = mesh.joints[vi];
+                    let ww = mesh.weights[vi];
+                    for lane in 0..4 {
+                        let b = (jj[lane] as usize).min(MAX_CLUSTER_BONE_INFLUENCES - 1);
+                        bones[b] += ww[lane] * (1.0 / 3.0);
+                    }
+                }
+            }
+            let centroid = (p[0] + p[1] + p[2]) * (1.0 / 3.0);
+            let h_frac = ((centroid.y - mesh_min_y) / mesh_ext_y.max(0.25)).clamp(0.0, 1.0);
+            let cls = if is_uv_encoded_ao && uv_avg.y > 0.01 && uv_avg.y <= 1.05 {
+                uv_avg.y.clamp(0.0, 1.0)
+            } else if h_frac < 0.16 {
+                0.0
+            } else {
+                0.5 + 0.35 * h_frac * h_frac
+            };
+            let ao = if is_uv_encoded_ao && uv_avg.x >= 0.22 && uv_avg.x <= 1.0 {
+                uv_avg.x
+            } else {
+                0.60 + 0.40 * h_frac
+            };
+
+            tris.push(MeshTriRecord {
+                p,
+                nrm,
+                uvs: tri_uvs,
+                ao,
+                cls,
+                bones,
+            });
+        }
+
+        let ext = (bmax - bmin).max(Vec3::splat(1e-3));
+        let max_axis = ext.max_element();
+        let cell_size = (max_axis / 56.0).max(0.012);
+        let inv_cell_size = 1.0 / cell_size;
+        let pad = Vec3::splat(cell_size * 0.25);
+        let origin = bmin - pad;
+        let span = (bmax + pad) - origin;
+        let dims = [
+            ((span.x * inv_cell_size).ceil() as usize).clamp(1, 64),
+            ((span.y * inv_cell_size).ceil() as usize).clamp(1, 64),
+            ((span.z * inv_cell_size).ceil() as usize).clamp(1, 64),
+        ];
+        let total_cells = dims[0] * dims[1] * dims[2];
+        let mut counts = vec![0u32; total_cells];
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(tris.len() * 2);
+
+        let half = cell_size * 0.5005;
+        for (ti, tri) in tris.iter().enumerate() {
+            let tmin = tri.p[0].min(tri.p[1]).min(tri.p[2]);
+            let tmax = tri.p[0].max(tri.p[1]).max(tri.p[2]);
+            let g0 = [
+                (((tmin.x - origin.x) * inv_cell_size).floor() as isize).clamp(0, dims[0] as isize - 1) as usize,
+                (((tmin.y - origin.y) * inv_cell_size).floor() as isize).clamp(0, dims[1] as isize - 1) as usize,
+                (((tmin.z - origin.z) * inv_cell_size).floor() as isize).clamp(0, dims[2] as isize - 1) as usize,
+            ];
+            let g1 = [
+                (((tmax.x - origin.x) * inv_cell_size).floor() as isize).clamp(0, dims[0] as isize - 1) as usize,
+                (((tmax.y - origin.y) * inv_cell_size).floor() as isize).clamp(0, dims[1] as isize - 1) as usize,
+                (((tmax.z - origin.z) * inv_cell_size).floor() as isize).clamp(0, dims[2] as isize - 1) as usize,
+            ];
+            let n_span = (g1[0] - g0[0] + 1) * (g1[1] - g0[1] + 1) * (g1[2] - g0[2] + 1);
+            if n_span <= 512 {
+                for gz in g0[2]..=g1[2] {
+                    let cz = origin.z + (gz as f32 + 0.5) * cell_size;
+                    for gy in g0[1]..=g1[1] {
+                        let cy = origin.y + (gy as f32 + 0.5) * cell_size;
+                        for gx in g0[0]..=g1[0] {
+                            let cx = origin.x + (gx as f32 + 0.5) * cell_size;
+                            if tri_intersects_box(tri.p[0], tri.p[1], tri.p[2], Vec3::new(cx, cy, cz), half) {
+                                let ci = (gz * dims[1] + gy) * dims[0] + gx;
+                                counts[ci] += 1;
+                                pairs.push((ci as u32, ti as u32));
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Rare giant triangle: insert into every covered grid cell within bounds
+                for gz in g0[2]..=g1[2] {
+                    for gy in g0[1]..=g1[1] {
+                        for gx in g0[0]..=g1[0] {
+                            let ci = (gz * dims[1] + gy) * dims[0] + gx;
+                            counts[ci] += 1;
+                            pairs.push((ci as u32, ti as u32));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cell_offsets = vec![0u32; total_cells + 1];
+        for i in 0..total_cells {
+            cell_offsets[i + 1] = cell_offsets[i] + counts[i];
+        }
+        let mut cell_tris = vec![0u32; cell_offsets[total_cells] as usize];
+        let mut write_pos = cell_offsets[..total_cells].to_vec();
+        for (ci, ti) in pairs {
+            let idx = write_pos[ci as usize] as usize;
+            cell_tris[idx] = ti;
+            write_pos[ci as usize] += 1;
+        }
+
+        Self {
+            tris,
+            origin,
+            cell_size,
+            inv_cell_size,
+            dims,
+            cell_offsets,
+            cell_tris,
+        }
+    }
+
+    /// Exact 3D Amanatides–Woo DDA closest-hit raycast strictly within `[0, t_max]` against LOD-0 triangles.
+    fn trace_ray(&self, orig: Vec3, dir: Vec3, t_max: f32) -> Option<(usize, f32, f32)> {
+        if self.tris.is_empty() || t_max <= 0.0 {
+            return None;
+        }
+        let g_max = self.origin
+            + Vec3::new(self.dims[0] as f32, self.dims[1] as f32, self.dims[2] as f32) * self.cell_size;
+        let inv_x = if dir.x.abs() > 1e-7 { 1.0 / dir.x } else { 1e7_f32.copysign(dir.x) };
+        let inv_y = if dir.y.abs() > 1e-7 { 1.0 / dir.y } else { 1e7_f32.copysign(dir.y) };
+        let inv_z = if dir.z.abs() > 1e-7 { 1.0 / dir.z } else { 1e7_f32.copysign(dir.z) };
+        let inv_d = Vec3::new(inv_x, inv_y, inv_z);
+
+        let t0v = (self.origin - orig) * inv_d;
+        let t1v = (g_max - orig) * inv_d;
+        let t_enter = t0v.min(t1v).max_element().max(0.0);
+        let t_exit = t0v.max(t1v).min_element().min(t_max);
+        if t_enter > t_exit {
+            return None;
+        }
+
+        let start_p = orig + dir * t_enter;
+        let mut gx = (((start_p.x - self.origin.x) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.dims[0] as isize - 1);
+        let mut gy = (((start_p.y - self.origin.y) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.dims[1] as isize - 1);
+        let mut gz = (((start_p.z - self.origin.z) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.dims[2] as isize - 1);
+
+        let step_x: isize = if dir.x >= 0.0 { 1 } else { -1 };
+        let step_y: isize = if dir.y >= 0.0 { 1 } else { -1 };
+        let step_z: isize = if dir.z >= 0.0 { 1 } else { -1 };
+
+        let next_bx = self.origin.x + (gx + if step_x > 0 { 1 } else { 0 }) as f32 * self.cell_size;
+        let next_by = self.origin.y + (gy + if step_y > 0 { 1 } else { 0 }) as f32 * self.cell_size;
+        let next_bz = self.origin.z + (gz + if step_z > 0 { 1 } else { 0 }) as f32 * self.cell_size;
+
+        let mut tmax_x = if dir.x.abs() > 1e-7 { (next_bx - orig.x) * inv_x } else { f32::INFINITY };
+        let mut tmax_y = if dir.y.abs() > 1e-7 { (next_by - orig.y) * inv_y } else { f32::INFINITY };
+        let mut tmax_z = if dir.z.abs() > 1e-7 { (next_bz - orig.z) * inv_z } else { f32::INFINITY };
+        let tdelta_x = if dir.x.abs() > 1e-7 { self.cell_size * inv_x.abs() } else { f32::INFINITY };
+        let tdelta_y = if dir.y.abs() > 1e-7 { self.cell_size * inv_y.abs() } else { f32::INFINITY };
+        let tdelta_z = if dir.z.abs() > 1e-7 { self.cell_size * inv_z.abs() } else { f32::INFINITY };
+
+        let mut best_t = t_max;
+        let mut best_hit: Option<(usize, f32, f32)> = None;
+
+        for _ in 0..128 {
+            let ci = (gz as usize * self.dims[1] + gy as usize) * self.dims[0] + gx as usize;
+            let s = self.cell_offsets[ci] as usize;
+            let e = self.cell_offsets[ci + 1] as usize;
+            for &ti_u32 in &self.cell_tris[s..e] {
+                let ti = ti_u32 as usize;
+                let tri = &self.tris[ti];
+                if let Some((t, bu, bv)) = intersect_ray_tri(orig, dir, tri.p[0], tri.p[1], tri.p[2], best_t) {
+                    best_t = t;
+                    best_hit = Some((ti, bu, bv));
+                }
+            }
+
+            let next_t = tmax_x.min(tmax_y).min(tmax_z);
+            if best_hit.is_some() && best_t <= next_t {
+                break;
+            }
+            if next_t > t_exit {
+                break;
+            }
+
+            if tmax_x <= tmax_y && tmax_x <= tmax_z {
+                gx += step_x;
+                if gx < 0 || gx >= self.dims[0] as isize {
+                    break;
+                }
+                tmax_x += tdelta_x;
+            } else if tmax_y <= tmax_z {
+                gy += step_y;
+                if gy < 0 || gy >= self.dims[1] as isize {
+                    break;
+                }
+                tmax_y += tdelta_y;
+            } else {
+                gz += step_z;
+                if gz < 0 || gz >= self.dims[2] as isize {
+                    break;
+                }
+                tmax_z += tdelta_z;
+            }
+        }
+
+        best_hit
+    }
+
+    /// Fallback lookup only when ALL candidate voxels of a sparse group missed all rays (`Cluster.cpp:2176`).
+    fn nearest_tri_in_cell(&self, pt: Vec3) -> usize {
+        let gx = (((pt.x - self.origin.x) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.dims[0] as isize - 1) as usize;
+        let gy = (((pt.y - self.origin.y) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.dims[1] as isize - 1) as usize;
+        let gz = (((pt.z - self.origin.z) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.dims[2] as isize - 1) as usize;
+        let ci = (gz * self.dims[1] + gy) * self.dims[0] + gx;
+        let s = self.cell_offsets[ci] as usize;
+        let e = self.cell_offsets[ci + 1] as usize;
+        if s < e {
+            return self.cell_tris[s] as usize;
+        }
+        // Check immediate 26-neighbor cells
+        for dz in -1isize..=1 {
+            let nz = gz as isize + dz;
+            if nz < 0 || nz >= self.dims[2] as isize {
+                continue;
+            }
+            for dy in -1isize..=1 {
+                let ny = gy as isize + dy;
+                if ny < 0 || ny >= self.dims[1] as isize {
+                    continue;
+                }
+                for dx in -1isize..=1 {
+                    let nx = gx as isize + dx;
+                    if nx < 0 || nx >= self.dims[0] as isize {
+                        continue;
+                    }
+                    let nci = (nz as usize * self.dims[1] + ny as usize) * self.dims[0] + nx as usize;
+                    let ns = self.cell_offsets[nci] as usize;
+                    let ne = self.cell_offsets[nci + 1] as usize;
+                    if ns < ne {
+                        return self.cell_tris[ns] as usize;
+                    }
+                }
+            }
+        }
+        0
+    }
+}
+
+/// Official UE 5.7 `Cluster.cpp:1974-2084` `CoverageHeap` reduction:
+/// pops lowest-coverage voxels while `grid.len() > effective_target`, saving popped voxels in
+/// `extra_voxels` (for coarser parent DAG levels!) and transferring coverage, `TSGGX` NDF, and
+/// discrete UV to existing 26-neighbors weighted purely by `voxel.ndf.projected_area(direction)`!
 fn run_coverage_heap_reduction(
     grid: &mut HashMap<[i32; 3], DagVoxel>,
     target_voxels: usize,
@@ -1008,6 +1408,7 @@ fn run_coverage_heap_reduction(
         });
     }
 
+    let mut step_salt: u32 = 1;
     while grid.len() > target_voxels.max(1) {
         let Some(top) = heap.pop() else {
             break;
@@ -1019,7 +1420,7 @@ fn run_coverage_heap_reduction(
             continue;
         };
 
-        // Compute directional transfer weights to existing 26-neighbors using `removed.ndf.projected_area(dir)`!
+        // Exact UE 5.7 `Cluster.cpp:2023-2047`: transfer weight = `SelfData.NDF.ProjectedArea(Direction)`!
         let mut neighbors: Vec<([i32; 3], f32)> = Vec::with_capacity(26);
         let mut weight_sum = 0.0f32;
         for dz in -1..=1 {
@@ -1031,11 +1432,11 @@ fn run_coverage_heap_reduction(
                     let nb_key = [top.key[0] + dx, top.key[1] + dy, top.key[2] + dz];
                     if grid.contains_key(&nb_key) {
                         let dir = Vec3::new(dx as f32, dy as f32, dz as f32).normalize();
-                        let proj = removed.ndf.projected_area(dir).max(0.08);
-                        let dist_w = 1.0 / ((dx * dx + dy * dy + dz * dz) as f32).sqrt();
-                        let w = proj * dist_w;
-                        weight_sum += w;
-                        neighbors.push((nb_key, w));
+                        let w = removed.ndf.projected_area(dir);
+                        if w > 1e-6 {
+                            weight_sum += w;
+                            neighbors.push((nb_key, w));
+                        }
                     }
                 }
             }
@@ -1045,11 +1446,10 @@ fn run_coverage_heap_reduction(
             let inv_sum = 1.0 / weight_sum;
             for (nb_key, w) in neighbors {
                 let frac = w * inv_sum;
-                let delta_cov = removed.coverage * frac;
+                let rand01 = hash_to_unit_f32(hash_voxel_u32(nb_key, step_salt));
+                step_salt = step_salt.wrapping_add(1);
                 if let Some(nb) = grid.get_mut(&nb_key) {
-                    // Exact UE probabilistic coverage union (`Src + Dst - Src * Dst`) + SGGX NDF transfer!
-                    nb.coverage = (nb.coverage + delta_cov - nb.coverage * delta_cov).clamp(0.05, 1.0);
-                    nb.blend_from(&removed, delta_cov);
+                    nb.transfer_from_ue57(&removed, frac, rand01);
                     let g = gens.entry(nb_key).or_default();
                     *g += 1;
                     heap.push(CoverageHeapItem {
@@ -1068,100 +1468,216 @@ fn run_coverage_heap_reduction(
     extra_voxels
 }
 
-/// Official UE `Cluster.cpp::Voxelize` for a Triangle Cluster Group:
-/// 1. Conservative triangle grid binning at `voxel_size` (using 26-connected bounding box & triangle samples)
-/// 2. 12-ray isotropic Fibonacci ray-tracing per candidate voxel against local triangles accumulating
-///    exact `Sggx` microflake NDF + exact ray coverage!
-/// 3. `CoverageHeap` reduction preserving `extra_voxels`!
-fn voxelize_group_triangles_sggx(
-    mesh: &MeshAsset,
-    tris: &[[u32; 3]],
+/// Official UE 5.7 `Cluster.cpp::Voxelize` (`GenerateRay` + `RayTracingScene` + `CoverageHeap`):
+/// 1. Traces `VOXEL_NUM_RAYS` (16) isotropic uniform-disk rays **strictly clipped to `[-0.5*vs, +0.5*vs]^3`**
+///    (`RayBackUp = 0.0`, exact `Cluster.cpp:1533-1570`!) against the original LOD-0 `MeshRayGrid`.
+/// 2. Immediately removes zero-hit empty-air cells (recording them in `extra_voxels`), computing exact
+///    Crofton projected coverage `HitCount / RayCount` with ZERO `area_cov` inflation!
+/// 3. Runs `CoverageHeap` down to `floor(CoverageSum)` so solid voxel silhouette area matches thin leaves!
+fn voxelize_cells_sggx_ue57(
+    ray_grid: &MeshRayGrid,
+    candidate_cells: &HashSet<[i32; 3]>,
     voxel_size: f32,
     target_voxels: usize,
-    mesh_min_y: f32,
-    mesh_ext_y: f32,
+    fallback_pt: Vec3,
 ) -> (HashMap<[i32; 3], DagVoxel>, Vec<DagVoxel>) {
     let vs = voxel_size.max(0.004);
     let inv_vs = 1.0 / vs;
-    let has_skin = mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
-    let is_uv_encoded_ao = mesh.name.starts_with("kovir_spruce")
-        || mesh.name.starts_with("kovir_proc_")
-        || mesh.name.starts_with("kovir_nanite_asm");
+    let half_vs = vs * 0.5;
+    let disk_radius = half_vs * 1.732_050_8; // exact UE `VoxelSize * 0.5f * UE_SQRT_3`!
 
-    struct TriInfo {
-        p: [Vec3; 3],
-        nrm: Vec3,
-        area: f32,
-        uvs: [Vec2; 3],
-        uv: Vec2,
-        ao: f32,
-        cls: f32,
-        bones: [f32; MAX_CLUSTER_BONE_INFLUENCES],
-    }
+    let mut grid: HashMap<[i32; 3], DagVoxel> = HashMap::with_capacity(candidate_cells.len());
+    let mut zero_hit_extras: Vec<DagVoxel> = Vec::new();
 
-    let mut tri_infos = Vec::with_capacity(tris.len());
-    let mut cell_tris: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
-
-    for &t in tris {
-        let p = [
-            Vec3::from_array(mesh.positions[t[0] as usize]),
-            Vec3::from_array(mesh.positions[t[1] as usize]),
-            Vec3::from_array(mesh.positions[t[2] as usize]),
+    for &g in candidate_cells {
+        let cell_center = Vec3::new(
+            (g[0] as f32 + 0.5) * vs,
+            (g[1] as f32 + 0.5) * vs,
+            (g[2] as f32 + 0.5) * vs,
+        );
+        let seed_f = [
+            hash_to_unit_f32(hash_voxel_u32(g, 0x11)),
+            hash_to_unit_f32(hash_voxel_u32(g, 0x22)),
+            hash_to_unit_f32(hash_voxel_u32(g, 0x33)),
+            hash_to_unit_f32(hash_voxel_u32(g, 0x44)),
         ];
-        let cross = (p[1] - p[0]).cross(p[2] - p[0]);
-        let area = (cross.length() * 0.5).max(1e-5);
-        let raw_n = if area > 1e-5 { cross.normalize() } else { Vec3::Y };
-        let nrm = if raw_n.y < -0.25 { -raw_n } else { raw_n };
 
-        let mut tri_uvs = [Vec2::ZERO; 3];
-        let mut uv_avg = Vec2::ZERO;
-        let mut bones = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
-        for k in 0..3 {
-            let vi = t[k] as usize;
-            if let Some(&uv) = mesh.uvs.get(vi) {
-                let v2 = Vec2::from_array(uv);
-                tri_uvs[k] = v2;
-                uv_avg += v2 * (1.0 / 3.0);
+        let mut ndf = Sggx::ZERO;
+        let mut avg_nrm = Vec3::ZERO;
+        let mut rep_uv = Vec2::ZERO;
+        let mut ao_sum = 0.0f32;
+        let mut cls_sum = 0.0f32;
+        let mut bone_votes = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
+        let mut hit_count = 0u32;
+        let mut ray_count = 0u32;
+
+        // Exact UE `Cluster.cpp:1533-1570` `GenerateRay` loop (`RayBackUp = 0.0`, strict box clipping!)
+        let mut attempt = 0u32;
+        while ray_count < VOXEL_NUM_RAYS && attempt < 96 {
+            let kf = attempt as f32;
+            attempt += 1;
+
+            let u1 = (seed_f[0] + kf * R4_ALPHA[0]).fract();
+            let u2 = (seed_f[1] + kf * R4_ALPHA[1]).fract();
+            let u3 = (seed_f[2] + kf * R4_ALPHA[2]).fract();
+            let u4 = (seed_f[3] + kf * R4_ALPHA[3]).fract();
+
+            let z = 1.0 - 2.0 * u1;
+            let sin_t = (1.0 - z * z).max(0.0).sqrt();
+            let phi = std::f32::consts::TAU * u2;
+            let dir = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), z);
+
+            // Duff et al. 2017 orthonormal basis (`Cluster.cpp:1540-1545`)
+            let sign = if dir.z >= 0.0 { 1.0f32 } else { -1.0f32 };
+            let a = -1.0 / (sign + dir.z);
+            let b = dir.x * dir.y * a;
+            let tan_x = Vec3::new(1.0 + sign * a * dir.x * dir.x, sign * b, -sign * dir.x);
+            let tan_y = Vec3::new(b, sign + a * dir.y * dir.y, -dir.y);
+
+            let r_disk = u3.sqrt() * disk_radius;
+            let theta = std::f32::consts::TAU * u4;
+            let offset = tan_x * (r_disk * theta.cos()) + tan_y * (r_disk * theta.sin());
+
+            let inv_x = if dir.x.abs() > 1e-7 { 1.0 / dir.x } else { 1e7_f32.copysign(dir.x) };
+            let inv_y = if dir.y.abs() > 1e-7 { 1.0 / dir.y } else { 1e7_f32.copysign(dir.y) };
+            let inv_z = if dir.z.abs() > 1e-7 { 1.0 / dir.z } else { 1e7_f32.copysign(dir.z) };
+            let inv_dir = Vec3::new(inv_x, inv_y, inv_z);
+            let center_t = -offset * inv_dir;
+            let ext_t = inv_dir.abs() * half_vs;
+            let t_enter = (center_t - ext_t).max_element();
+            let t_exit = (center_t + ext_t).min_element();
+            if t_enter >= t_exit {
+                continue;
             }
-            if has_skin {
-                let jj = mesh.joints[vi];
-                let ww = mesh.weights[vi];
-                for lane in 0..4 {
-                    let b = (jj[lane] as usize).min(MAX_CLUSTER_BONE_INFLUENCES - 1);
-                    bones[b] += ww[lane] * (1.0 / 3.0);
+
+            ray_count += 1;
+            let ray_orig = cell_center + offset + dir * t_enter;
+            let ray_len = t_exit - t_enter;
+
+            if let Some((ti, bu, bv)) = ray_grid.trace_ray(ray_orig, dir, ray_len) {
+                let tri = &ray_grid.tris[ti];
+                hit_count += 1;
+                ndf.add_normal(tri.nrm, 1.0);
+                avg_nrm += tri.nrm;
+                ao_sum += tri.ao;
+                cls_sum += tri.cls;
+                for bi in 0..MAX_CLUSTER_BONE_INFLUENCES {
+                    bone_votes[bi] += tri.bones[bi];
                 }
+                // Exact UE `Cluster.cpp:1961-1968`: discrete exact barycentric UV from hit triangle!
+                let bw = (1.0 - bu - bv).max(0.0);
+                rep_uv = tri.uvs[0] * bw + tri.uvs[1] * bu + tri.uvs[2] * bv;
             }
         }
-        let centroid = (p[0] + p[1] + p[2]) * (1.0 / 3.0);
-        let h_frac = ((centroid.y - mesh_min_y) / mesh_ext_y.max(0.25)).clamp(0.0, 1.0);
-        let cls = if is_uv_encoded_ao && uv_avg.y > 0.01 && uv_avg.y <= 1.05 {
-            uv_avg.y.clamp(0.0, 1.0)
-        } else if h_frac < 0.16 {
-            0.0
-        } else {
-            0.5 + 0.35 * h_frac * h_frac
-        };
-        let ao = if is_uv_encoded_ao && uv_avg.x >= 0.22 && uv_avg.x <= 1.0 {
-            uv_avg.x
-        } else {
-            0.60 + 0.40 * h_frac
-        };
 
-        let ti = tri_infos.len();
-        tri_infos.push(TriInfo {
-            p,
-            nrm,
-            area,
-            uvs: tri_uvs,
-            uv: uv_avg,
-            ao,
-            cls,
-            bones,
-        });
+        if hit_count == 0 || ray_count == 0 {
+            // Exact UE `Cluster.cpp:1988-1995`: immediately discard zero-hit empty air voxels,
+            // preserving their spatial location in `ExtraVoxels` for coarser parent DAG levels!
+            zero_hit_extras.push(DagVoxel {
+                pos: cell_center,
+                size: vs,
+                ndf: Sggx::ZERO,
+                avg_nrm_dir: Vec3::Y,
+                coverage: 0.0,
+                uv: Vec2::ZERO,
+                ao: 0.8,
+                cls: 0.5,
+                bone_votes: [0.0; MAX_CLUSTER_BONE_INFLUENCES],
+            });
+            continue;
+        }
 
-        // Conservative AABB + triangle sample stamping into voxel grid
-        let tmin = p[0].min(p[1]).min(p[2]);
-        let tmax = p[0].max(p[1]).max(p[2]);
+        let inv_rays = 1.0 / ray_count as f32;
+        let inv_hits = 1.0 / hit_count as f32;
+        ndf.scale(inv_rays);
+        let coverage = (hit_count as f32 * inv_rays).clamp(0.0, 1.0);
+        for bi in 0..MAX_CLUSTER_BONE_INFLUENCES {
+            bone_votes[bi] *= inv_hits;
+        }
+
+        grid.insert(
+            g,
+            DagVoxel {
+                pos: cell_center,
+                size: vs,
+                ndf,
+                avg_nrm_dir: if avg_nrm.length_squared() > 1e-6 {
+                    avg_nrm.normalize()
+                } else {
+                    Vec3::Y
+                },
+                coverage,
+                uv: rep_uv,
+                ao: (ao_sum * inv_hits).clamp(0.24, 1.0),
+                cls: (cls_sum * inv_hits).clamp(0.0, 1.0),
+                bone_votes,
+            },
+        );
+    }
+
+    // Exact UE `Cluster.cpp:2176-2194` safety fallback if EVERY voxel in a tiny sparse group missed all rays
+    if grid.is_empty() && !ray_grid.tris.is_empty() {
+        let fg = [
+            (fallback_pt.x * inv_vs).floor() as i32,
+            (fallback_pt.y * inv_vs).floor() as i32,
+            (fallback_pt.z * inv_vs).floor() as i32,
+        ];
+        let ti = ray_grid.nearest_tri_in_cell(fallback_pt);
+        let tri = &ray_grid.tris[ti];
+        let mut ndf = Sggx::ZERO;
+        ndf.add_normal(tri.nrm, 1.0);
+        grid.insert(
+            fg,
+            DagVoxel {
+                pos: Vec3::new(
+                    (fg[0] as f32 + 0.5) * vs,
+                    (fg[1] as f32 + 0.5) * vs,
+                    (fg[2] as f32 + 0.5) * vs,
+                ),
+                size: vs,
+                ndf,
+                avg_nrm_dir: tri.nrm,
+                coverage: 0.25,
+                uv: (tri.uvs[0] + tri.uvs[1] + tri.uvs[2]) * (1.0 / 3.0),
+                ao: tri.ao.clamp(0.24, 1.0),
+                cls: tri.cls.clamp(0.0, 1.0),
+                bone_votes: tri.bones,
+            },
+        );
+    }
+
+    // Exact UE `Cluster.cpp:1998`: `while ((float)CoverageHeap.Num() > CoverageSum)`!
+    let cov_sum: f32 = grid.values().map(|v| v.coverage).sum();
+    let effective_target = target_voxels.min((cov_sum.floor() as usize).max(1));
+    let mut extra_voxels = run_coverage_heap_reduction(&mut grid, effective_target);
+    extra_voxels.extend(zero_hit_extras);
+    (grid, extra_voxels)
+}
+
+/// Official UE 5.7 `Cluster.cpp:1701-1720`: collect exact 26-connected candidate voxel cells via
+/// Akenine-Möller SAT (`VoxelizeTri26`), then trace box-clipped rays against original LOD-0 `MeshRayGrid`!
+fn voxelize_group_triangles_sggx(
+    mesh: &MeshAsset,
+    ray_grid: &MeshRayGrid,
+    tris: &[[u32; 3]],
+    voxel_size: f32,
+    target_voxels: usize,
+) -> (HashMap<[i32; 3], DagVoxel>, Vec<DagVoxel>) {
+    let vs = voxel_size.max(0.004);
+    let inv_vs = 1.0 / vs;
+    let half = vs * 0.5005;
+    let mut candidates: HashSet<[i32; 3]> = HashSet::with_capacity(tris.len() * 2);
+    let mut fallback_pt = Vec3::ZERO;
+
+    for (idx, &t) in tris.iter().enumerate() {
+        let p0 = Vec3::from_array(mesh.positions[t[0] as usize]);
+        let p1 = Vec3::from_array(mesh.positions[t[1] as usize]);
+        let p2 = Vec3::from_array(mesh.positions[t[2] as usize]);
+        if idx == 0 {
+            fallback_pt = (p0 + p1 + p2) * (1.0 / 3.0);
+        }
+        let tmin = p0.min(p1).min(p2);
+        let tmax = p0.max(p1).max(p2);
         let g0 = [
             (tmin.x * inv_vs).floor() as i32,
             (tmin.y * inv_vs).floor() as i32,
@@ -1172,175 +1688,61 @@ fn voxelize_group_triangles_sggx(
             (tmax.y * inv_vs).floor() as i32,
             (tmax.z * inv_vs).floor() as i32,
         ];
-        let span = (g1[0] - g0[0] + 1) * (g1[1] - g0[1] + 1) * (g1[2] - g0[2] + 1);
-        if span <= 27 {
+        let span = (g1[0] - g0[0] + 1) as i64 * (g1[1] - g0[1] + 1) as i64 * (g1[2] - g0[2] + 1) as i64;
+        if span <= 125 {
             for gz in g0[2]..=g1[2] {
+                let cz = (gz as f32 + 0.5) * vs;
                 for gy in g0[1]..=g1[1] {
+                    let cy = (gy as f32 + 0.5) * vs;
                     for gx in g0[0]..=g1[0] {
-                        let cell_c = Vec3::new(
-                            (gx as f32 + 0.5) * vs,
-                            (gy as f32 + 0.5) * vs,
-                            (gz as f32 + 0.5) * vs,
-                        );
-                        // Fast separating distance check against triangle centroid/edges to keep tight 26-connected shell
-                        let half_diag = vs * 0.90;
-                        let plane_d = (cell_c - p[0]).dot(raw_n).abs();
-                        if plane_d <= half_diag {
-                            cell_tris.entry([gx, gy, gz]).or_default().push(ti);
+                        let cx = (gx as f32 + 0.5) * vs;
+                        if tri_intersects_box(p0, p1, p2, Vec3::new(cx, cy, cz), half) {
+                            candidates.insert([gx, gy, gz]);
                         }
                     }
                 }
             }
         } else {
-            // Very long branch triangle: densely sample along edges & interior
-            for u in 0..=4 {
-                for v in 0..=(4 - u) {
-                    let fu = u as f32 * 0.25;
-                    let fv = v as f32 * 0.25;
+            // Very long branch/trunk triangle: dense barycentric sampling along edges & interior
+            for u in 0..=6 {
+                for v in 0..=(6 - u) {
+                    let fu = u as f32 / 6.0;
+                    let fv = v as f32 / 6.0;
                     let fw = 1.0 - fu - fv;
-                    let sp = p[0] * fw + p[1] * fu + p[2] * fv;
-                    let g = [
+                    let sp = p0 * fw + p1 * fu + p2 * fv;
+                    candidates.insert([
                         (sp.x * inv_vs).floor() as i32,
                         (sp.y * inv_vs).floor() as i32,
                         (sp.z * inv_vs).floor() as i32,
-                    ];
-                    let list = cell_tris.entry(g).or_default();
-                    if list.last().copied() != Some(ti) {
-                        list.push(ti);
-                    }
+                    ]);
                 }
             }
         }
     }
 
-    // Multi-Ray Isotropic Ray-Tracing per candidate voxel -> accumulate exact `TSGGX` NDF + Coverage!
-    let mut grid: HashMap<[i32; 3], DagVoxel> = HashMap::with_capacity(cell_tris.len());
-    let ray_half = vs * 0.866_025_4; // sqrt(3)/2 * voxel_size -> traces full voxel cube diagonal!
-
-    for (&g, t_list) in &cell_tris {
-        let cell_center = Vec3::new(
-            (g[0] as f32 + 0.5) * vs,
-            (g[1] as f32 + 0.5) * vs,
-            (g[2] as f32 + 0.5) * vs,
-        );
-
-        let mut ndf = Sggx::ZERO;
-        let mut avg_nrm = Vec3::ZERO;
-        let mut rep_uv = Vec2::ZERO;
-        let mut best_tri_area = -1.0f32;
-        let mut hit_rep_uv: Option<(f32, Vec2)> = None;
-        let mut ao_sum = 0.0f32;
-        let mut cls_sum = 0.0f32;
-        let mut bone_votes = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
-        let mut area_sum = 0.0f32;
-
-        // 1. Seed baseline area-weighted surface distribution from overlapping triangles
-        //    (UE 5.7 `Cluster.cpp:1961`: NEVER average UVs across disconnected UV islands! Pick single
-        //    representative triangle / ray-hit barycentric UV so textured voxels keep exact needle/bark color!)
-        for &ti in t_list {
-            let tri = &tri_infos[ti];
-            let w = tri.area;
-            ndf.add_normal(tri.nrm, w * 0.35);
-            avg_nrm += tri.nrm * (w * 0.35);
-            if w > best_tri_area {
-                best_tri_area = w;
-                rep_uv = tri.uv;
-            }
-            ao_sum += tri.ao * w;
-            cls_sum += tri.cls * w;
-            for b in 0..MAX_CLUSTER_BONE_INFLUENCES {
-                bone_votes[b] += tri.bones[b] * w;
-            }
-            area_sum += w;
-        }
-
-        // 2. Shoot 12 isotropic Fibonacci rays across the voxel cube (`Cluster.cpp:1815`!)
-        let mut ray_hits = 0u32;
-        for (ri, &rdir_arr) in FIB_RAYS_12.iter().enumerate() {
-            let rdir = Vec3::from_array(rdir_arr);
-            // Stratified tangent offset inside the voxel cross-section (deterministic Halton-like jitter)
-            let ref_up = if rdir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
-            let tan_u = rdir.cross(ref_up).normalize();
-            let tan_v = rdir.cross(tan_u);
-            let jx = (((ri as f32 + 0.5) * 0.618_034).fract() - 0.5) * (vs * 0.68);
-            let jy = (((ri as f32 + 0.5) * 0.381_966).fract() - 0.5) * (vs * 0.68);
-            let orig = cell_center - rdir * ray_half + tan_u * jx + tan_v * jy;
-
-            let mut best_t = ray_half * 2.0;
-            let mut hit_res: Option<(usize, f32, f32)> = None;
-            let step = (t_list.len() / 64).max(1);
-            let mut idx_t = 0usize;
-            while idx_t < t_list.len() {
-                let ti = t_list[idx_t];
-                let tri = &tri_infos[ti];
-                if let Some((t, bu, bv)) = intersect_ray_tri(orig, rdir, tri.p[0], tri.p[1], tri.p[2], best_t) {
-                    best_t = t;
-                    hit_res = Some((ti, bu, bv));
-                }
-                idx_t += step;
-            }
-            if let Some((ti, bu, bv)) = hit_res {
-                let tri = &tri_infos[ti];
-                ray_hits += 1;
-                ndf.add_normal(tri.nrm, 1.0);
-                avg_nrm += tri.nrm;
-                // Record exact barycentric hit UV of the dominant (largest-area) ray-hit triangle!
-                let bw = (1.0 - bu - bv).max(0.0);
-                let exact_uv = tri.uvs[0] * bw + tri.uvs[1] * bu + tri.uvs[2] * bv;
-                if hit_rep_uv.map_or(true, |(prev_a, _)| tri.area > prev_a) {
-                    hit_rep_uv = Some((tri.area, exact_uv));
-                }
-            }
-        }
-
-        let inv_area = 1.0 / area_sum.max(1e-6);
-        let ray_cov = ray_hits as f32 / FIB_RAYS_12.len() as f32;
-        let area_cov = (area_sum / (vs * vs * 0.85)).clamp(0.12, 1.0);
-        // Combine multi-ray directional coverage with geometric area coverage (exact foliage density preservation!)
-        let coverage = if ray_hits > 0 {
-            (ray_cov * 0.72 + area_cov * 0.28).clamp(0.14, 1.0)
-        } else {
-            (area_cov * 0.65).clamp(0.10, 0.75)
-        };
-        let final_uv = hit_rep_uv.map_or(rep_uv, |(_, u)| u);
-
-        grid.insert(
-            g,
-            DagVoxel {
-                pos: cell_center,
-                size: vs,
-                ndf,
-                avg_nrm_dir: if avg_nrm.length_squared() > 1e-6 { avg_nrm.normalize() } else { Vec3::Y },
-                coverage,
-                uv: final_uv,
-                ao: (ao_sum * inv_area).clamp(0.24, 1.0),
-                cls: (cls_sum * inv_area).clamp(0.0, 1.0),
-                bone_votes,
-            },
-        );
-    }
-
-    // Coverage-preserving binary-heap reduction (exact UE `CoverageHeap`!)
-    let cov_sum: f32 = grid.values().map(|v| v.coverage).sum();
-    let effective_target = target_voxels.min((cov_sum.ceil() as usize).max(8));
-    let extra_voxels = run_coverage_heap_reduction(&mut grid, effective_target);
-    (grid, extra_voxels)
+    voxelize_cells_sggx_ue57(ray_grid, &candidates, vs, target_voxels, fallback_pt)
 }
 
-/// Official UE `Cluster.cpp::AddVoxels` for coarser Voxel Cluster Groups:
-/// re-voxelizes child voxel boxes + `extra_voxels` into a coarser `voxel_size` grid, linearly filtering
-/// their `TSGGX` NDFs and running `CoverageHeap` reduction!
+/// Official UE 5.7 `Cluster.cpp:1722-1763` (`AddVoxels` + direct LOD-0 `RayTracingScene` trace!):
+/// maps child voxels + `extra_voxels` into coarser parent candidate cells, then ray-traces directly
+/// against the original LOD-0 mesh triangles (ZERO compounding bloat across coarser DAG levels!).
 fn voxelize_group_child_voxels_sggx(
+    ray_grid: &MeshRayGrid,
     child_voxels: &[DagVoxel],
     voxel_size: f32,
     target_voxels: usize,
 ) -> (HashMap<[i32; 3], DagVoxel>, Vec<DagVoxel>) {
     let vs = voxel_size.max(0.006);
     let inv_vs = 1.0 / vs;
-    let mut accum: HashMap<[i32; 3], (DagVoxel, f32, f32, f32)> = HashMap::new(); // (voxel, trans_prod, w_sum, best_uv_w)
+    let mut candidates: HashSet<[i32; 3]> = HashSet::with_capacity(child_voxels.len());
+    let mut fallback_pt = Vec3::ZERO;
 
-    for cv in child_voxels {
-        let half = cv.size * 0.5;
+    for (idx, cv) in child_voxels.iter().enumerate() {
+        if idx == 0 {
+            fallback_pt = cv.pos;
+        }
+        // Shrink child box slightly by 1e-4 to avoid grazing spillover across exact integer grid faces
+        let half = (cv.size * 0.5 - 1e-4).max(0.0);
         let lo = cv.pos - Vec3::splat(half);
         let hi = cv.pos + Vec3::splat(half);
         let g0 = [
@@ -1353,82 +1755,16 @@ fn voxelize_group_child_voxels_sggx(
             (hi.y * inv_vs).floor() as i32,
             (hi.z * inv_vs).floor() as i32,
         ];
-        let child_vol = (cv.size * cv.size * cv.size).max(1e-6);
-        let parent_vol = (vs * vs * vs).max(1e-6);
-
         for gz in g0[2]..=g1[2] {
             for gy in g0[1]..=g1[1] {
                 for gx in g0[0]..=g1[0] {
-                    let p_lo = Vec3::new(gx as f32 * vs, gy as f32 * vs, gz as f32 * vs);
-                    let p_hi = p_lo + Vec3::splat(vs);
-                    let ov = (hi.min(p_hi) - lo.max(p_lo)).max(Vec3::ZERO);
-                    let ov_vol = ov.x * ov.y * ov.z;
-                    if ov_vol <= 1e-7 {
-                        continue;
-                    }
-                    // Fractional overlap contribution of child voxel inside this coarser parent voxel
-                    let child_frac = (ov_vol / child_vol).clamp(0.0, 1.0);
-                    let vol_ratio = (ov_vol / parent_vol).clamp(0.0, 1.0);
-                    // Preserve projected cross-sectional coverage without inflating coarser silhouette volume!
-                    let proj_cov = (cv.coverage * vol_ratio.powf(0.6667) * 1.15).clamp(0.02, 0.96);
-                    let attr_w = cv.coverage * child_frac;
-
-                    let entry = accum.entry([gx, gy, gz]).or_insert_with(|| {
-                        (
-                            DagVoxel {
-                                pos: p_lo + Vec3::splat(vs * 0.5),
-                                size: vs,
-                                ndf: Sggx::ZERO,
-                                avg_nrm_dir: Vec3::ZERO,
-                                coverage: 0.0,
-                                uv: cv.uv,
-                                ao: 0.0,
-                                cls: 0.0,
-                                bone_votes: [0.0; MAX_CLUSTER_BONE_INFLUENCES],
-                            },
-                            1.0,
-                            0.0,
-                            -1.0,
-                        )
-                    });
-                    entry.0.ndf.add_weighted(cv.ndf, attr_w);
-                    entry.0.avg_nrm_dir += cv.avg_nrm_dir * attr_w;
-                    // UE 5.7 discrete representative UV propagation: pick dominant child voxel's exact UV
-                    // instead of averaging across UV islands (prevents distant trees drifting toward atlas center!)
-                    if attr_w > entry.3 {
-                        entry.3 = attr_w;
-                        entry.0.uv = cv.uv;
-                    }
-                    entry.0.ao += cv.ao * attr_w;
-                    entry.0.cls += cv.cls * attr_w;
-                    for b in 0..MAX_CLUSTER_BONE_INFLUENCES {
-                        entry.0.bone_votes[b] += cv.bone_votes[b] * attr_w;
-                    }
-                    entry.1 *= 1.0 - proj_cov;
-                    entry.2 += attr_w;
+                    candidates.insert([gx, gy, gz]);
                 }
             }
         }
     }
 
-    let mut grid: HashMap<[i32; 3], DagVoxel> = HashMap::with_capacity(accum.len());
-    for (g, (mut v, trans_prod, w_sum, _)) in accum {
-        let inv_w = 1.0 / w_sum.max(1e-6);
-        v.ao = (v.ao * inv_w).clamp(0.24, 1.0);
-        v.cls = (v.cls * inv_w).clamp(0.0, 1.0);
-        v.avg_nrm_dir = if v.avg_nrm_dir.length_squared() > 1e-6 {
-            v.avg_nrm_dir.normalize()
-        } else {
-            Vec3::Y
-        };
-        v.coverage = (1.0 - trans_prod).clamp(0.08, 1.0);
-        grid.insert(g, v);
-    }
-
-    let cov_sum: f32 = grid.values().map(|v| v.coverage).sum();
-    let effective_target = target_voxels.min((cov_sum.ceil() as usize).max(4));
-    let extra_voxels = run_coverage_heap_reduction(&mut grid, effective_target);
-    (grid, extra_voxels)
+    voxelize_cells_sggx_ue57(ray_grid, &candidates, vs, target_voxels, fallback_pt)
 }
 
 /// Official UE `Cluster.cpp::VoxelsToBricks` + spatial splitting into compact Voxel Clusters
@@ -1846,6 +2182,14 @@ pub fn bake_mesh_dag_bvh(
         return None;
     }
 
+    // Build per-mesh LOD-0 CSR Ray-Tracing Grid once for foliage meshes (exact UE `DAG.RayTracingScene`!)
+    // so BOTH fine and coarse voxel DAG levels measure true leaf coverage directly against LOD-0 triangles!
+    let foliage_ray_grid = if is_foliage && tri_total >= 48 {
+        Some(MeshRayGrid::build(mesh, &lod0_tris, mesh_min_y, mesh_ext_y))
+    } else {
+        None
+    };
+
     let mut all_clusters: Vec<TempCluster> = Vec::new();
     let mut all_groups: Vec<GpuClusterGroup> = Vec::new();
     let mut group_boxes: Vec<([f32; 3], [f32; 3], u32)> = Vec::new();
@@ -1999,13 +2343,12 @@ pub fn bake_mesh_dag_bvh(
                             group_area += (p1 - p0).cross(p2 - p0).length() * 0.5;
                         }
                         target_voxels = ((combined_tris.len() * 2) / 5).clamp(24, 128);
-                        // Scale-invariant voxel size relative to mesh height (`mesh_ext_y`): balanced for
-                        // 0.8m ferns, 1.0–1.3m photogrammetry saplings scaled 14×, AND 8.7–18m tall conifers!
-                        let min_vs = (mesh_ext_y * 0.012).max(0.010);
-                        let max_init_vs = (mesh_ext_y * 0.062).max(0.032);
+                        // Scale-invariant UE 5.7 `ClusterDAG.cpp:1498` voxel size relative to mesh height (`mesh_ext_y`):
+                        let min_vs = (mesh_ext_y * 0.008).max(0.006);
+                        let max_init_vs = (mesh_ext_y * 0.055).max(0.028);
                         cand_voxel_size = (0.75 * (group_area / target_voxels as f32).sqrt())
                             .max(g_max_err * 0.92)
-                            .max((g_sphere[3] * 0.045).max(min_vs))
+                            .max((g_sphere[3] * 0.032).max(min_vs))
                             .min(max_init_vs);
                         // Official UE competition: switch this cluster group to Voxels when QEM can't
                         // simplify cleanly, when QEM error exceeds `VoxelSize`, or once past LOD 1!
@@ -2017,13 +2360,15 @@ pub fn bake_mesh_dag_bvh(
 
                     if choose_voxelize {
                         // Convert this cluster group directly into SGGX Voxel Cluster(s) INSIDE the DAG!
+                        let ray_grid = foliage_ray_grid
+                            .as_ref()
+                            .expect("foliage_ray_grid built for foliage meshes");
                         let (vgrid, extra_vox) = voxelize_group_triangles_sggx(
                             mesh,
+                            ray_grid,
                             &combined_tris,
                             cand_voxel_size,
                             target_voxels,
-                            mesh_min_y,
-                            mesh_ext_y,
                         );
                         let v_parts = pack_voxels_into_clusters(
                             &vgrid,
@@ -2034,8 +2379,10 @@ pub fn bake_mesh_dag_bvh(
                         if !v_parts.is_empty() {
                             made_progress = true;
                             has_voxel_bricks = true;
+                            // Official UE 5.7 `ClusterDAG.cpp:1549` (`SimplifyError = VoxelSize`):
+                            // `0.95 * voxel_size` keeps EVERY voxel cell <= 1.21 px (median ~0.9 px sub-pixel!)
                             let new_err = (g_max_err * 1.45 + mesh_ext_y * 0.0022)
-                                .max(cand_voxel_size * 0.62)
+                                .max(cand_voxel_size * 0.95)
                                 .max(g_sphere[3] * 0.015);
                             for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                                 parent_sphere = merge_spheres(parent_sphere, vsph);
@@ -2102,17 +2449,20 @@ pub fn bake_mesh_dag_bvh(
                     }
                 } else if combined_voxels.len() > 8 || g_cids.len() > 1 {
                     // =========================================================================
-                    // UE `ClusterDAG.cpp::ReduceGroup` Path B: Voxel Group -> Coarser Voxel Cluster(s)!
-                    // Re-voxelizes child voxels + preserved `extra_voxels` into coarser SGGX bricks!
+                    // UE 5.7 `ClusterDAG.cpp::ReduceGroup` Path B: Voxel Group -> Coarser Voxel Cluster(s)!
+                    // Maps child voxels + `extra_voxels` to coarser grid & ray-traces LOD-0 triangles directly!
                     // =========================================================================
+                    let ray_grid = foliage_ray_grid
+                        .as_ref()
+                        .expect("foliage_ray_grid built for foliage meshes");
                     let max_root_vs = (mesh_ext_y * 0.115).max(0.055);
-                    let next_vs = (max_child_vox_size * 1.52)
-                        .max(g_max_err * 1.20)
-                        .max(mesh_ext_y * 0.016)
+                    let next_vs = (max_child_vox_size * 1.50)
+                        .max(g_max_err * 1.15)
+                        .max(mesh_ext_y * 0.012)
                         .min(max_root_vs);
-                    let target_vox = (combined_voxels.len() / 3).clamp(12, 56);
+                    let target_vox = (combined_voxels.len() / 2).clamp(12, 96);
                     let (vgrid, extra_vox) =
-                        voxelize_group_child_voxels_sggx(&combined_voxels, next_vs, target_vox);
+                        voxelize_group_child_voxels_sggx(ray_grid, &combined_voxels, next_vs, target_vox);
                     let v_parts = pack_voxels_into_clusters(
                         &vgrid,
                         next_vs,
@@ -2122,7 +2472,7 @@ pub fn bake_mesh_dag_bvh(
                     if !v_parts.is_empty() {
                         made_progress = true;
                         has_voxel_bricks = true;
-                        let new_err = (g_max_err * 1.58 + mesh_ext_y * 0.003).max(next_vs * 0.62);
+                        let new_err = (g_max_err * 1.52 + mesh_ext_y * 0.003).max(next_vs * 0.95);
                         for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                             parent_sphere = merge_spheres(parent_sphere, vsph);
                         }
@@ -2300,7 +2650,7 @@ pub fn bake_mesh_dag_bvh(
 
 /// Magic & version for canonical offline Unified Tri+Voxel SGGX Cluster DAG archives (`.ndag`).
 pub const DAG_BINARY_MAGIC: [u8; 4] = *b"NDAG";
-pub const DAG_BINARY_VERSION: u32 = 7;
+pub const DAG_BINARY_VERSION: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]

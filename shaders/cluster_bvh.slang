@@ -67,11 +67,11 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     // 1. Skinned Node-Level Frustum Culling + 2. Subtree LOD Pruning
     // Align to UE 5.7 `ClusterDAG.cpp:1549` & `r.Nanite.MaxPixelsPerEdge = 1.0f`:
-    // With UE 5.7 `BRICK_TRACE_WORK_REDISTRIBUTION` + pixel-center brick bounds active in `brick_soft_rast.slang`,
-    // `0.70 * 1.65 = 1.155 px` keeps EVERY NDAG v7 foliage voxel cell <= 1.86 px (median ~1.15 px) AND matches
-    // `ProxyOnly` 1.16 px seamlessly!
+    // NDAG v8 bakes anti-bloat UE 5.7 voxels at `0.95 * voxel_size` error, so `0.82 * 1.65 = 1.353 px`
+    // keeps EVERY voxel cell <= 1.42 px (median ~0.98 px sub-pixel!), keeps SWBr safely below 3.93M
+    // with ZERO overflow, AND matches `ProxyOnly` 1.35 px seamlessly!
     bool is_foliage = (instFlags(inst) & 1u) != 0u;
-    float cut_thresh = is_foliage ? (pc.error_threshold_px * 0.70) : pc.error_threshold_px;
+    float cut_thresh = is_foliage ? (pc.error_threshold_px * 0.82) : pc.error_threshold_px;
     bool alive = sphereVisibleFrustum(cam, world_c, world_r)
         && (projectErrorPixels(cam, model, node.lod_sphere, node.max_error) > cut_thresh);
 

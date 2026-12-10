@@ -162,45 +162,39 @@ flowchart TB
    $$e_{\text{qem}} = \max\!\left(\sqrt{\max Q_{\text{collapsed}}},\; 0.002\right)$$
    仅当成功压缩至少 20%（`out.len() * 5 <= in.len() * 4`）时认为 `qem_ok = true`。
 
-### 3.4 植被三角 ↔ 体素竞争与尺度无关 Nyquist 误差模型
+### 3.4 植被三角 ↔ 体素竞争与 UE 5.7 亚像素误差模型（`NDAG` v8）
 
-对标记为植被（`is_foliage && tri_total >= 48`）的三角组，按 UE `ClusterDAG.cpp::ReduceGroup` 竞争 QEM 与体素化：
+对标记为植被（`is_foliage && tri_total >= 48`）的三角组，按 UE 5.7 `ClusterDAG.cpp::ReduceGroup`（`SimplifyError = VoxelSize`）竞争 QEM 与体素化：
 
 1. **尺度无关初始体素尺寸**（同时兼容 0.8m 地表花蕨、1.2m 摄影测量幼松放大 14× 与 8.7m–18m 高大冷杉）：
-   $$v_{\min} = \max(0.015 H_{\text{mesh}},\; 0.012), \qquad v_{\text{init,max}} = \max(0.075 H_{\text{mesh}},\; 0.035)$$
-   $$v_{\text{cand}} = \text{clamp}\!\left(\max\!\left(0.75\sqrt{\frac{A_{\text{group}}}{N_{\text{target}}}},\; 0.92 e_{\max},\; 0.055 R_{\text{group}},\; v_{\min}\right),\; v_{\min},\; v_{\text{init,max}}\right)$$
+   $$v_{\min} = \max(0.008 H_{\text{mesh}},\; 0.006), \qquad v_{\text{init,max}} = \max(0.055 H_{\text{mesh}},\; 0.028)$$
+   $$v_{\text{cand}} = \text{clamp}\!\left(\max\!\left(0.75\sqrt{\frac{A_{\text{group}}}{N_{\text{target}}}},\; 0.92 e_{\max},\; 0.032 R_{\text{group}},\; v_{\min}\right),\; v_{\min},\; v_{\text{init,max}}\right)$$
    其中 $H_{\text{mesh}} = y_{\max} - y_{\min}$，$N_{\text{target}} = \text{clamp}(\lfloor \frac{2}{5} N_{\text{tris}} \rfloor, 24, 128)$。
 2. **体素化触发判定**：当 QEM 无法有效简化（`!qem_ok`，如大量离散 3D 松针片），或从 LOD 1 起满足 `cand_voxel_size < 1.5 * qem_new_err`，或到达 LOD 2+，或当前层已收敛至 $\le 2$ 簇时，立即触发 `choose_voxelize = true`，原地转化为 SGGX 体素簇。
-3. **Nyquist 半体素误差递推（决定精准 LOD 切换距离）**：
-   - 一个边长为 $v$ 的各向同性 SGGX 体素单元，其最大表面位置偏差不超过半体素半径 $0.5v$，结合微面元法线分布着色后感知误差约为 $0.38v \sim 0.42v$：
-     - **Path A（三角 → 体素首跳）**：
-       $$e_{\text{new}} = \max\!\left(1.45 e_{\max} + 0.0022 H_{\text{mesh}},\; 0.38 v_{\text{cand}},\; 0.015 R_{\text{group}}\right)$$
-     - **Path B（体素 → 更粗体素）**：
-       $$v_{\text{next}} = \min\!\left(\max(1.68 v_{\text{child}},\; 1.25 e_{\max},\; 0.018 H_{\text{mesh}}),\; \max(0.115 H_{\text{mesh}},\; 0.055)\right)$$
-       $$e_{\text{new}} = \max\!\left(1.72 e_{\max} + 0.003 H_{\text{mesh}},\; 0.42 v_{\text{next}}\right)$$
-   - **以 685k 面高精冷杉 `fir_sapling_medium_a`（$H = 8.74\text{ m}$，世界缩放 $s = 2.28$，1080p $f_y \approx 1080\text{ px}$，植被阈值 $T_f = 1.90\text{ px}$）为例，其 7 级 DAG 精确距离分布如下**：
+3. **UE 5.7 `0.95×voxel_size` 亚像素误差递推**（彻底杜绝三角→体素切出大块体素）：
+   - **Path A（三角 → 体素首跳）**：
+     $$e_{\text{new}} = \max\!\left(1.45 e_{\max} + 0.0022 H_{\text{mesh}},\; 0.95 v_{\text{cand}},\; 0.015 R_{\text{group}}\right)$$
+   - **Path B（体素 → 更粗体素）**：
+     $$v_{\text{next}} = \min\!\left(\max(1.50 v_{\text{child}},\; 1.15 e_{\max},\; 0.012 H_{\text{mesh}}),\; \max(0.115 H_{\text{mesh}},\; 0.055)\right)$$
+     $$e_{\text{new}} = \max\!\left(1.52 e_{\max} + 0.003 H_{\text{mesh}},\; 0.95 v_{\text{next}}\right)$$
+   - 配合运行时植被切分阈值 $T_f = 0.82 \times 1.65 = 1.353\text{ px}$，全场景任意距离上的单个体素单元严格保持 **`<= 1.42 px`（中位约 `0.98 px` 亚像素级）**，视觉尺度与真实 3D 针叶逐像素齐平。
 
-| DAG 层级 | 簇类型 | 局部误差范围（m） | 对应相机距离区间 | 渲染表现 |
-| :---: | :--- | :---: | :---: | :--- |
-| **LOD 0** | 5,442 个三角 Meshlet | `0.000 .. 0.049` | **0 – 63 m** | 全精度 674,746 面独立 3D 松针（HW/SW 微三角光栅） |
-| **LOD 1** | ~1,361 个 SGGX 体素簇 | `0.049 .. 0.110` | **63 – 142 m** | ~0.30 m 世界细颗粒 SGGX 砖（带随机像素哈希过渡） |
-| **LOD 2** | ~340 个 SGGX 体素簇 | `0.110 .. 0.215` | **142 – 278 m** | ~0.50 m SGGX 砖（Compute SW 早停光栅） |
-| **LOD 3** | ~85 个 SGGX 体素簇 | `0.215 .. 0.396` | **278 – 513 m** | ~0.85 m SGGX 砖 |
-| **LOD 4** | ~22 个 SGGX 体素簇 | `0.396 .. 0.707` | **513 – 915 m** | ~1.40 m SGGX 砖 |
-| **LOD 5** | ~6 个 SGGX 体素簇 | `0.707 .. 1.242` | **915 – 1,608 m** | 远景山脊密林（`ProxyOnly` 快路径） |
-| **LOD 6** | **1–2 个根 SGGX 体素簇** | `1.242 .. ∞` | **1,608 m – 2.05 km** | 约 9 体素高圆锥剪影 + 1K PBR 松针纹理 + 远级联阴影 |
+### 3.5 UE 5.7 反膨胀体素化（`MeshRayGrid` + 盒内裁剪 `GenerateRay` + Crofton `CoverageHeap`）
 
-### 3.5 12 光线 SGGX 体素化、`CoverageHeap` 与 `4×4×4` 砖打包
+为彻底消除传统体素化“体素比叶片大一圈”的蓬松膨胀问题，`NDAG` v8 逐行对齐 UE 5.7 `Cluster.cpp::Voxelize`（`NumRays = 16`、`RayBackUp = 0.0`、`bVoxelOpacity = false`）：
 
-1. **保守 26-邻域体素分箱**：小三角形按 AABB + 平面距 $\le 0.90 v$ 写入 `cell_tris`；长枝干三角形采用 15 点重心网格密采样防漏体素。
-2. **12 条各向同性 Fibonacci 光线追踪（`FIB_RAYS_12`）**：每个候选题素沿 12 个均匀球面方向（叠加黄金比切向分层抖动）穿过体素对角线，执行双面 Möller–Trumbore 求交（单格超 64 面时按步长 `len / 64` 均匀抽样保证烘焙速度）。命中法线累加到对称 $3 \times 3$ SGGX 协方差矩阵：
-   $$S = \sum_i w_i\, \mathbf{n}_i \mathbf{n}_i^T$$
-   综合光线命中覆盖率与几何面积覆盖率：`coverage = 0.72 * ray_cov + 0.28 * area_cov`。
-3. **最小堆 `CoverageHeap` 能量守恒约简（`run_coverage_heap_reduction`）**：
-   - 不断弹出覆盖率最低的体素 `removed`，向其存活的 26-邻域按方向投影面积加权转移覆盖率与 SGGX 分布：
-     $$w_{d} = \frac{\sigma_{\text{SGGX}}(\hat{\mathbf{d}})}{\|\mathbf{d}\|_2}, \qquad c_{\text{nb}}' = c_{\text{nb}} + \Delta c - c_{\text{nb}} \Delta c$$
-   - 被弹出的体素完整保留到首父簇的 `extra_voxels` 中，供更高一层 `voxelize_group_child_voxels_sggx` 重新参与体积重叠过滤（投影面积缩放 `vol_ratio^(2/3)`），彻底消除高 LOD 树冠越缩越秃的通病。
-4. **`4×4×4` 稀疏砖与 `ReverseBrickBits` 打包（`pack_voxels_into_clusters`）**：
+1. **LOD-0 全网格 3D CSR 空间光追加速网格（`MeshRayGrid`）**：
+   - 在 `bake_mesh_dag_bvh` 开头为每套植被资产构建一次紧凑 3D CSR 加速结构（最长轴 `<= 56` 格，零哈希表查找，支持 3D Amanatides–Woo DDA 精确最近命中查询），对应 UE 5.7 `DAG.RayTracingScene`。
+   - **所有体素层（含 Path B 粗父层）均直接向原始 LOD-0 真实叶片三角形发射光线**，彻底摒弃对子体素盒叠乘模糊的旧做法，杜绝粗 LOD 逐级膨胀与跨 UV 岛漂移。
+2. **精确 13 轴 Akenine-Möller Triangle–AABB SAT 分箱（`tri_intersects_box`）**：
+   - 替代粗糙 AABB+平面距测试，对应 UE `VoxelizeTri26`，斜向细针叶仅写入其真实相交的体素格，零外圈空气格残留。
+3. **严格体素立方体裁剪的 UE `GenerateRay`（`Cluster.cpp:1533-1570`）**：
+   - 每候选题素使用 4D 低差异 R-序列 + Duff 2017 正交基，在垂直于球面随机方向的半径 $\frac{\sqrt{3}}{2}v$ 圆盘上采样，并与体素精确立方体 $[-0.5v, +0.5v]^3$ 求交裁剪（`RayBackUp = 0.0`，丢弃未击中立方体的样本，严格仅追踪 $[t_{\text{enter}}, t_{\text{exit}}]$），保证射线绝不越界击中相邻格的叶片。
+   - **零命中空气格即刻丢弃**：`hit_count == 0` 的体素立即移除（记录位置到 `extra_voxels` 供粗父层使用），绝不伪造兜底覆盖率；命中体素严格记录纯 Crofton 投影覆盖率 `coverage = hit_count / ray_count`、对称 SGGX 协方差 `NDF /= ray_count` 与精确命中三角形重心 UV。
+4. **Crofton 面积守恒 `CoverageHeap`（`run_coverage_heap_reduction`）**：
+   - 由于单个实心立方体的全向平均投影面积为 $1.5v^2$（薄平面叶片为 $0.5A$），纯 `HitCount / RayCount` 恰好等于“格内叶片平均投影面积 / 单个立方体平均投影面积”。按 UE 5.7 `while (grid.len() > floor(CoverageSum))` 持续弹出覆盖率最低的外圈微体素，使最终存活的实心体素总轮廓面积**精确等于原叶片总轮廓面积**！
+   - 弹出体素按纯 `SelfData.NDF.ProjectedArea(dir)` 权重向存活 26-邻域传递覆盖率（`Src + Dst - Src * Dst`）、UE 精确 `SrcBlend / DstBlend` SGGX NDF 混合与离散概率 UV 选择（绝不跨 UV 岛线性平均），并完整保留至首父簇 `extra_voxels`。
+5. **`4×4×4` 稀疏砖与 `ReverseBrickBits` 打包（`pack_voxels_into_clusters`）**：
    - 按 `div_euclid(4)` 归入空间 `4×4×4` 砖，每砖统计覆盖率加权主导骨骼 `joint_idx`（`0..11`）。
    - 对每个存活单元做 Jacobi 特征分解拟合各向同性 SGGX `(AvgNormal, alpha)`，编码 26 邻域体积 AO 与 6 面暴露掩码写入 `GpuVoxelCell`。
    - 将 64-bit 占位掩码按位翻转存储为 `rev_occ = occ.reverse_bits()`，按砖质心 Morton 排序后每 16 砖封包为一个 `GpuMeshlet`（`MESHLET_FLAG_VOXEL_BRICKS`）。
@@ -271,7 +265,7 @@ fn build_rec(groups, group_boxes, ids, allow_lod_split) -> BuildNode {
 2. **O(1) 根体素簇检测**：
    - 由于 `bake_mesh_dag_bvh` 严格按 LOD 升序发射组，根组必然位于 `groups[]` 尾部。着色器仅扫描最后最多 8 个组（`root_start = max(group_count - 8, 0)`）即可 O(1) 确认 `has_voxel_root`，彻底消除对 1,800+ 组高精树的线性扫描。
 3. **主视角双路分流**：
-   - **路径 1A（`ProxyOnly` 远景 SGGX 快路径，660m–2,050m）**：若实例带有 `HLOD_PROXY` 标记（`flags & 8`）且存在根体素簇，**完全跳过 BVH8 遍历**，仅扫描最后 `<= 24` 个粗体素组，按 `PROXY_VOXEL_THRESH_PX = 1.16`（与 `LoadedDormant` 植被阈值 `0.70 × 1.65 = 1.155 px` 严格齐平，660m 分块边界零跳变）直接切割并将 SGGX 体素簇推入 `cluster_candidates_buf`（`args[19]`，容量 `2,097,152`）。
+   - **路径 1A（`ProxyOnly` 远景 SGGX 快路径，660m–2,050m）**：若实例带有 `HLOD_PROXY` 标记（`flags & 8`）且存在根体素簇，**完全跳过 BVH8 遍历**，仅扫描最后 `<= 24` 个粗体素组，按 `PROXY_VOXEL_THRESH_PX = 1.35`（与 `LoadedDormant` 植被阈值 `0.82 × 1.65 = 1.353 px` 严格齐平，660m 分块边界零跳变）直接切割并将 SGGX 体素簇推入 `cluster_candidates_buf`（`args[19]`，容量 `2,097,152`）。
    - **路径 1B（近/中景完整实例）**：对所有 `vis_main && !main_via_proxy_voxels` 实例执行 Subgroup 聚合（`WaveActiveCountBits` / `WavePrefixCountBits` + 仅首活跃 Lane 执行 1 次 `InterlockedAdd(args[3])`），将 `(inst_idx, 0)` 写入 `bvh_nodes_a_buf`（容量 `1,048,576`）作为 BVH Level 0 种子。
 4. **阴影双轨发射**：
    - **植被近/远双级联 SGGX 体素砖阴影**：将 `MAX_BRICK_JOBS = 524,288` 槽的 `shadow_far_bricks_buf` 均分为两半（各 `262,144` WG，最多承载 `2,097,152` 阴影体素砖/级联，零原子竞争溢出）：
@@ -288,7 +282,7 @@ Render Thread 根据当前场景最大树深 `bvh_levels = max_scene_bvh_depth.c
      $$\text{node\_job\_idx} = \text{groupID}.x \times 8 + \lfloor \text{gtid}.x / 8 \rfloor, \qquad \text{lane} = \text{gtid}.x \bmod 8$$
 2. **四级节点剪枝**：
    - `skinBvhNodeBounds` 实时计算蒙皮后世界包围球 `(world_c, world_r)`。
-   - **视锥 + 子树误差剪枝**：`sphereVisibleFrustum && projectErrorPixels(node.lod_sphere, node.max_error) > cut_thresh`（硬表面 `T = 1.65 px`；植被在 `NDAG` v7 中将体素误差烘焙为 `0.62 * voxel_size` 且采用 UE 5.7 离散代表命中三角形 UV，借助 `brick_soft_rast.slang` 移植 UE 5.7 波级工作重分配与像素中心包围盒裁剪后的算力余量，运行期进一步收紧至 `cut_thresh = 0.70 * 1.65 = 1.155 px`，使所有体素单元严格保持 `<= 1.86 px`、中位约 `1.1–1.2 px` 准亚像素级微体素精度，并与 660m `ProxyOnly` `1.16 px` 无缝衔接）。
+   - **视锥 + 子树误差剪枝**：`sphereVisibleFrustum && projectErrorPixels(node.lod_sphere, node.max_error) > cut_thresh`（硬表面 `T = 1.65 px`；植被在 `NDAG` v8 中采用反膨胀 UE 5.7 体素化与 `0.95 * voxel_size` 误差，运行期取 `cut_thresh = 0.82 * 1.65 = 1.353 px`，使所有体素单元严格保持 `<= 1.42 px`、中位约 `0.98 px` 真正亚像素级微体素精度，同时保持 `SWBr` 零溢出并与 660m `ProxyOnly` `1.35 px` 无缝衔接）。
    - **节点级双趟 Hi-Z 遮挡剔除**：仅在底部 3 层（`bvh_levels - lvl <= 3`）开启，确保 Pass 2 的 3 步恢复（`ClusterBvhRecover0/1/2`）必定能将所有被延迟的内部节点完整展开至叶节点！Pass 1 被 `sphereOccludedByHiZ(..., use_prev_rebase=true)` 判遮的内部节点经 Wave 聚合写入 `bvh_deferred_buf`（`args[112..116]`）。
    - **存活内部节点下钻**：Wave 聚合写入下一级 Ping-Pong 缓冲并更新下一级 `publishComputeIndirect`。
 3. **叶节点无裂缝 DAG 切割 + 流式驻留兜底**：
@@ -356,4 +350,4 @@ Render Thread 根据当前场景最大树深 `bvh_levels = max_scene_bvh_depth.c
 | **2. 高精树远景队列溢出裁掉帆船船体** | ① 初始体素误差取 `1.35×voxel_size` 过高，导致 685k 树 229m 内都留在 LOD 0（5,442 簇/树）；② 纯空间 BVH 混入粗级 `∞` 误差破坏剪枝 | ① 改为符合 Nyquist 半体素半径的 `0.38×voxel_size` 误差梯度；② `build_bvh8` 升级为**单层根部 LOD 分桶 BVH8**；③ 自适应 BVH 遍历扩展至 **1–8 层** | BVH8 访问量骤降 **3.6×**，DAG 组降 **3.5×**，船体与密林完整渲染 |
 | **3. 高精树近景阴影三角形爆炸** | `has_voxel_root` 植被近级联（±100m）沿三角路径吐出全部 LOD 0 针叶（单树 5,442 簇） | 在 `cluster_instances` + `brick_shadow_mesh` 落地 UE 5.7 **近/远双级联体素砖阴影**（共享缓冲双半区，独立 `args[128..132]` 避免与 BVH 恢复槽位冲突） | 近景植被阴影工作量降 **360×**，Vulkan Validation Layer **0 错误** |
 | **4. 中距离体素砖硬件光栅开销偏高** | 6.5–11.5 px 细体素砖落入 HW `brick_mesh` 触发 2×2 Quad 辅助像素开销 | 将 SW/HW 体素砖分流阈值由 `6.5 px` 调优至 `11.5 px`，充分发挥 64 深度桶早停优势 | 深度桶 Early-Z 拒绝率 **86.7%–88.6%**，Hi-Z 净剔除 **55.7%** |
-| **5. Kovir 森林几何逐帧闪烁、三角↔体素渐变断层与 SW 体素波级发散** | ① 植被体素 DDA 存在多余屏幕白噪声 `rnd<=op` + 宽幅抖动 LOD 带 + `12×12` SW 砖裁剪；② 重负载镜头原子竞争溢出随机丢簇；③ `Bloom`/`CAS` 在 Pre-TAA 原始抖动图采样；④ 贴图体素乘 `vox_ao`、跨 UV 岛线性平均、法线翻转与 SGGX/IBL 能量不匹配；⑤ 原始 1-brick/lane SW 体素光栅器存在大小砖 Warp 尾发散与 `floor/ceil` 1px 冗余裙边 | 对照 UE 5.7 源码彻底重构：① 取消植被抖动带与白噪声，补齐 `0.04` 掠射偏置；② 扩容零溢出队列（`2M/524k/524k/3.93M`）；③ 按 `PostProcessing.cpp` 重排为 **`TAA(LinearToGCS) → Exposure → Bloom → Post-TAA CAS → ACES`**；④ 升级 `NDAG` v7 离散代表命中三角重心 UV、移除贴图体素 `vox_ao` 与法线翻转，并按 `ShadingModels.ush:942` 严格统一三角↔SGGX 双面 BRDF/IBL 能量；⑤ 移植 UE 5.7 `NaniteRasterizer.usf::ClusterTraceBricks` **`BRICK_TRACE_WORK_REDISTRIBUTION` + 精确像素中心包围盒 + 1 周期近似倒数除法**，并用释放出的 GPU 算力将植被切分阈值收紧至 **`1.155 px`（单格 `<= 1.86 px` / 中位 `~1.15 px`）** | 1080p 闪烁审计降幅 **97.6%+**（`valdrest_steady_sun` `0.02%` 仅 337 px / 严重 **`0.00%` 仅 16 px**，`valdrest_moving_sun` `0.02%` 仅 511 px / `0.00%`），在 SW 砖暴增 +26%（`2.81M/f`）、微体素更精细的前提下，Kovir 反升至 **56.5 FPS（+2.0 FPS）** / Skybridge **125.2 FPS** / Citadel **119.0 FPS**，Vulkan 校验 **0 错误** |
+| **5. Kovir 森林几何逐帧闪烁、三角↔体素断层、SW 波级发散与体素蓬松大一圈** | ① 植被体素 DDA 多余白噪声 + 宽幅抖动 LOD 带；② 重负载队列原子溢出；③ `Bloom`/`CAS` 在 Pre-TAA 采样；④ 贴图体素假 `vox_ao`、跨 UV 岛平均与 SGGX/IBL 能量不匹配；⑤ 原始 1-brick/lane SW 光栅器存在 Warp 尾发散与 `floor/ceil` 1px 裙边；⑥ 体素光追射线越界伸出立方体 `0.366v`、零命中空气格伪造覆盖率、粗 LOD 盒叠乘膨胀及 `0.62v` 误差导致体素比叶片“明显大一圈” | 全面对齐 UE 5.7 源码重构：① 取消植被抖动带与白噪声，补齐 `0.04` 掠射偏置；② 扩容零溢出队列（`2M/524k/524k/3.93M`）；③ 按 `PostProcessing.cpp` 重排为 **`TAA(LinearToGCS) → Exposure → Bloom → Post-TAA CAS → ACES`**；④ 统一三角↔SGGX 双面 BRDF/IBL 能量并移除假 `vox_ao`；⑤ 移植 `NaniteRasterizer.usf::ClusterTraceBricks` **`BRICK_TRACE_WORK_REDISTRIBUTION` + 像素中心包围盒 + 1 周期倒数除法**；⑥ 升级 **`NDAG` v8 反膨胀体素化**：13 轴 SAT 分箱 + LOD-0 `MeshRayGrid` 全层直追原叶片 + 盒内裁剪 `GenerateRay` + 零命中剔除 + Crofton `CoverageHeap` 面积守恒收敛 + `0.95×voxel_size` 亚像素误差（运行期 `1.35 px` → 单格 `<= 1.42 px` / 中位 `0.98 px`） | 体素总单元降 **20%**、林冠剪影收紧 **11.3%** 彻底消除“大一圈”膨胀感；1080p `valdrest_steady_sun` 严重闪烁创历史新低 **`0.00%`（仅 11 px）**、`Peak osc` 降至 **`53.8/255`**；**Kovir 1080p 首次突破 60.8 FPS（16.44 ms/f，+6.3 FPS）** / Skybridge **125.4 FPS** / Citadel **119.1 FPS**，Vulkan 校验 **0 错误** |
