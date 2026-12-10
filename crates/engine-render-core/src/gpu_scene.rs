@@ -1258,7 +1258,7 @@ impl GpuSceneCache {
     pub const MAX_CLUSTERS: usize = 2_097_152;
     pub const MAX_VISIBLE_TRIS: usize = 524_288;
     pub const MAX_BRICK_JOBS: usize = 524_288;
-    pub const MAX_SOFT_BRICKS: usize = 3_145_728;
+    pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
     pub const MAX_SHADOW_CLUSTERS: usize = 262_144;
     pub const MAX_SHADED_PIXELS: usize = 4_194_304; // Supports up to 2560×1600 / 4K compacted per-pixel bins!
 
