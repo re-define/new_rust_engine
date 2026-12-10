@@ -54,6 +54,73 @@ flowchart TB
 
 ---
 
+## 1.5 核心物理求解与碰撞检测算法详解（Chaos PBD/XPBD vs Rapier TGS-Soft）
+
+### A. 刚体半隐式欧拉积分、隐式陀螺力矩与惯性调理
+
+在 `FPBDRigidsEvolutionGBF::Integrate(Dt)` 中，对每个活跃动态刚体执行以下预测积分（输出预测位姿 $P, Q$ 供后续约束投影修正，而非直接覆盖 $X, R$）：
+
+1. **线速度与角速度积分 + 空气阻尼（Ether Drag）**：
+   $$
+   v \leftarrow \frac{v + (g + a_{\text{ext}})\Delta t}{1 + c_{\text{lin}} \Delta t}, \qquad \omega \leftarrow \frac{\omega + \alpha_{\text{ext}}\Delta t}{1 + c_{\text{ang}} \Delta t}
+   $$
+2. **世界空间逆惯性张量与隐式陀螺稳定项**：
+   刚体在世界坐标系下的逆惯性张量为 $I_w^{-1} = R\, I_b^{-1}\, R^T$。高速旋转的非对称刚体（网球拍效应）若用显式陀螺项 $-\omega \times (I\omega)$ 易能量爆炸，Chaos 在 `GetAngularVelocityAdjustedForGyroscopicTorques` 中采用 **Newton-Raphson 隐式求解**（Erin Catto 2015）：在物体局部系解 $f(\omega_{n+1}) = I_b(\omega_{n+1} - \omega_n) + \Delta t\,\omega_{n+1}\times(I_b\omega_{n+1}) = 0$，单次迭代雅可比 $J = I_b + \Delta t\left([\omega]_\times I_b - [I_b\omega]_\times\right)$ 即保持绝对能量稳定。
+3. **惯性张量调理（`UpdateInertiaConditioning`）**：
+   面对细长杆、薄板或大质量比堆叠，原始 $I_b$ 主轴特征值比极大导致约束求解条件数恶化。Chaos 按刚体包围盒尺度与最大约束力臂适当抬高最小主轴惯量下界，极大改善堆叠稳定性。
+4. **预测位姿与速度膨胀包围盒**：
+   $$
+   P = X + v\,\Delta t, \qquad Q = \text{normalize}\!\left(R + \frac{\Delta t}{2}(0, \omega)\otimes R\right)
+   $$
+   同时沿位移向量 $v\Delta t$ 膨胀宽相 AABB（`BoundsVelocityInflation` / MACD）以捕获高速穿透候选对。
+
+### B. 宽相 4-Wide Double SIMD `TAABBTree` 与窄相 GJK / 向量化 EPA / 流形裁剪
+
+1. **宽相 4-Wide 双精度 SIMD 遍历**：`TAABBTree` 叶节点将 4 个子盒的 `MinX/Y/Z`、`MaxX/Y/Z` 按 SoA 打包进 `VectorRegister4Double`（支持 LWC 公里级双精度不抖动）。射线 Slab 检测一次并行计算 4 个盒子的 $t_{\min} = \max_a \min((b_{\min,a}-o_a)d_a^{-1}, (b_{\max,a}-o_a)d_a^{-1})$ 与 $t_{\max}$ 并压出 4-bit 命中掩码；高频移动体写入 2D 空间哈希脏网格，避免每帧全树重建。
+2. **窄相 GJK + 向量化 EPA**：
+   - **GJK（Gilbert-Johnson-Keerthi）**：在 Minkowski 差 $A \ominus B = \{a - b\}$ 上迭代调用支撑函数 $S_{A\ominus B}(d) = S_A(d) - S_B(-d)$，将单纯形（点→线段→三角形→四面体）不断朝原点推近；若原点被四面体包围则判定穿透，否则输出精确最近点与分离距离。
+   - **向量化 EPA（Expanding Polytope Algorithm，`EPAVectorized.h`）**：穿透时从 GJK 四面体出发，用小顶堆选出距原点最近的面，沿其外法线求新支撑点并将多面体沿可视地平线边扩张，直至距离收敛，即得最小穿透深度 $\phi$ 与法线 $n$。
+   - **接触流形裁剪与棱边剔除**：取主碰撞面作为参考面、对方最平行面作为入射面，执行 2D Sutherland-Hodgman 裁剪并缩减至最多 4 个最大面积接触点（持久缓存于 `FParticlePairMidPhase`）；对静态三角网格调用 `PruneEdgeCollisions`，若接触法线落在相邻三角形法线扇区之外则修正至面法线，消除地面网格接缝处高速物体被莫名绊飞的经典 Bug。
+
+### C. Chaos PBD/XPBD 接触、Split Impulse、Shock Propagation 与库仑摩擦算法
+
+核心源码位于 `Engine/Source/Runtime/Experimental/Chaos/Public/Chaos/Collision/PBDCollisionSolver.h:452-620` 与 `PBDCollisionSolver.cpp:100-182`，每步执行 **8 位置迭代 → 速度导出 → 2 速度迭代 → 1 投影迭代**：
+
+1. **单接触点广义逆质量（Generalized Inverse Mass）**：
+   设接触点相对两刚体质心力臂为 $r_0, r_1$，接触法线为 $n$，则法向有效逆质量（`ContactMassInvNormal`）与有效质量为：
+   $$
+   w_n = m_0^{-1} + (r_0 \times n)^T I_0^{-1}(r_0 \times n) + m_1^{-1} + (r_1 \times n)^T I_1^{-1}(r_1 \times n), \qquad K_n = \frac{1}{w_n}
+   $$
+2. **法向单边位置修正与 Split Impulse**（`CalculatePositionCorrectionNormal` / `ApplyPositionCorrectionNormal`）：
+   - 穿透深度 $\phi < 0$ 时计算推挤冲量 $\Delta \lambda_n = -\text{Stiffness}\cdot \phi \cdot K_n$；单边非粘附约束要求**累计净推挤** $\lambda_n^{\text{net}} + \Delta \lambda_n \ge 0$（否则钳制为 $\Delta \lambda_n = -\lambda_n^{\text{net}}$，允许同子步内回退过度修正但不允许拉扯粘连）。
+   - 位姿更新：$\Delta P_0 = m_0^{-1}\Delta \lambda_n\, n$，$\Delta \theta_0 = I_0^{-1}(r_0\times n)\Delta \lambda_n$（刚体 1 取反）。
+   - **Split Impulse 机制（`bSplitImpulse`）**：当初始重叠深度较大时，若把 $\Delta P$ 直接算入最终速度导出 $v = (P - X)/\Delta t$，物体会获得虚假的高速弹飞能量！开启 Split Impulse 后，超出容差的推挤仅施加到独立位置修正偏移而不计入 `NetPushOutNormal` 速度导出，做到“瞬间解穿插、零能量爆炸”。
+3. **2D 库仑静/动摩擦圆锥投影**（`ApplyFrictionCone`，`PBDCollisionSolver.h:484-530`）：
+   - 对接触切面双正交轴 $(u, v)$ 分别求双边切向修正 $\Delta \lambda_u, \Delta \lambda_v$，累加至候选净切向冲量 $(\lambda_u', \lambda_v')$。
+   - 若 $\|\lambda_t'\|_2 \le \mu_s \lambda_n^{\text{max}}$（落入静摩擦圆锥内），完全钉死滑动（`StaticFrictionRatio = 1`）；一旦突破静摩擦锥，按动摩擦系数等比缩回圆锥表面：
+     $$
+     \lambda_t^{\text{clamped}} = \frac{\mu_d \lambda_n^{\text{max}}}{\|\lambda_t'\|_2}\, \lambda_t'
+     $$
+4. **Shock Propagation（冲击波传播，支撑百层稳定堆叠）**：
+   - 构岛阶段按静态/运动学支撑面执行 BFS 计算每个刚体的**支撑层级 `Level`**（直接触地为 1，压在上面为 2，以此类推）。
+   - 在位置/速度求解末轮按 `Level` 由底向上遍历，临时大幅缩小下层刚体的逆质量与逆惯量（趋近于无限重基座），彻底阻断高层重力抖动向下回传引发的“多米诺骨牌塌陷”。
+5. **速度恢复与 `SolveVelocityAverage`**（`PBDCollisionSolver.cpp:100-182`）：
+   - 位置迭代结束后导出隐式速度 $v = (P - X)/\Delta t$、$\omega = 2\text{Vec}(Q R^{-1})/\Delta t$；速度迭代先对所有活跃接触点的平均质心位置一次性求解弹性恢复与隐式推挤误差修正，再均摊回各接触点，消除方块平落地面时因 4 角依次求解导致的诡异侧翻旋转。
+6. **与 `Rapier3D` TGS-Soft 求解器的算法对比**：
+   - `new_rust_engine` 采用的 `Rapier3D 0.22` 使用 **TGS-Soft（Temporal Gauss-Seidel with Soft Constraints）**：同样在每子步内做小步长位置积分（类似 PBD），但约束直接采用 Erin Catto 2024 软约束弹簧-阻尼参数化（由自然频率 $f$ 与阻尼比 $\zeta$ 导出 $\text{biasRate} = \frac{2\pi f \zeta}{1 + 2\pi f \zeta \Delta t}$ 与软化质量因子），在单个速度求解框架内统一处理穿透修正与弹性，无需独立位置/速度两套迭代循环，刚性大质量比场景稳定性极佳，但目前在 `new_rust_engine` 中为单线程运行且未开启并行岛求解。
+
+### D. 局部岛休眠、岛内着色/空间分区、破碎与角色地面约束
+
+- **局部岛休眠（Partial Island Sleep）**：传统物理引擎必须整堆物体全部静止才能休眠（如一个角色轻轻碰触 500 个箱子堆的角落就会唤醒全部 500 个箱子）。Chaos 在活跃岛内单独检测静止粒子的速度与动量，满足阈值即局部置眠，仅当相邻碰撞冲量超唤醒阈值时沿约束边 `PropagatePartialIslandWake` 局部扩散唤醒。
+- **岛内双并行算法 + Fused Waves**：
+  - **贪心图着色（`FGreedyConstraintColoring`）**：为共享刚体的相邻约束分配不同颜色（64-bit 掩码），同色约束互不冲突可并行求解；
+  - **确定性空间切片（`FSpatialRegionPartitioning`）**：沿岛最宽轴按约束权重切分为 $K$ 块空间带——Batch 0 并行求解 $K$ 块内部约束，Batch 1 串行求解跨块边界约束（对固定 $K$ 严格位确定）；
+  - **Fused Waves**：所有 Worker 线程不退出任务图，直接通过原子递增计数器 `FusedClaimed/FusedDone` 自旋衔接各波次，将同步延迟压至亚微秒级。
+- **刚体簇破碎（`FRigidClustering`）**：预碎块构成带连接边与应变阈值 `Strain` 的图；每次碰撞将冲量按距离衰减转化为局部应变，超过阈值的边断裂后对剩余子图运行连通分量搜索，动态劈出独立的子刚体簇继续模拟。
+- **角色地面约束（`FCharacterGroundConstraint`）**：`ChaosMover` 将动态胶囊以“虚拟地面接触点”作为 PBD 约束接入求解器——法向施加限幅支撑冲量维持目标悬停高度与斜坡跟随，切向按角色期望速度施加限幅驱动力，并在接触运动学/动态平台时自动叠加上层平台线速度与角速度 $v_{\text{plat}} + \omega_{\text{plat}}\times r$，同时把反作用力真实回传给踩踏的动态物体！
+
+---
+
 ## 2. `new_rust_engine`（`engine-physics` + `engine-mover`）源码现状
 
 - **清晰简洁的异步线程底座**（[backend.rs](../../crates/engine-physics/src/backend.rs)、[rapier_backend.rs](../../crates/engine-physics/src/rapier_backend.rs)、[thread.rs](../../crates/engine-physics/src/thread.rs)）：

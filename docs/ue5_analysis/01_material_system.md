@@ -94,6 +94,78 @@ Substrate 彻底取代了 UE4 固定枚举式 `ShadingModel`，将任意复杂�
 
 ---
 
+## 2.5 材质的数学计算链路与视觉表现机理（UE5 Substrate vs `new_rust_engine`）
+
+材质系统最终决定像素“**如何响应光线、呈现出金属/冰雪/岩石/水面/针叶/卡通的真实或风格化视觉质感**”。以下从数学公式与着色器执行逐层剖析：
+
+### A. 微表面 PBR 物理渲染核心方程（Cook-Torrance GGX + 法线方差抗锯齿）
+
+对任意不透明表面，反射率方程 $L_o(V) = \int_\Omega f_r(L, V) L_i(L) (N \cdot L)\, d\omega_i$ 的微表面 BRDF 拆分为能量守恒的漫反射项与镜面项（对应 `new_rust_engine` [lighting_direct.slang](../../shaders/lighting_direct.slang) 与 UE `BRDF.ush`）：
+
+$$
+f_r(L, V) = k_D \frac{\text{albedo}}{\pi} + \frac{D(N\cdot H, \alpha)\, G(N\cdot V, N\cdot L, \alpha)\, F(V\cdot H, F_0)}{4\,(N\cdot V)(N\cdot L)}
+$$
+
+1. **法线分布函数 NDF（Trowbridge-Reitz GGX，决定高光形状与长尾光晕）**：令 $\alpha = \text{roughness}^2$，半程向量 $H = \frac{V+L}{\|V+L\|}$：
+   $$
+   D(N\cdot H, \alpha) = \frac{\alpha^2}{\pi \left[(N\cdot H)^2(\alpha^2 - 1) + 1\right]^2}
+   $$
+   - **视觉表现**：$\alpha$ 越小（如积雪 `0.32`、水面 `0.07`），高光越锐利集中；GGX 的长尾特性使粗糙金属/岩石在边缘仍有自然的渐隐辉光。
+2. **几何遮蔽项（Smith-Schlick GGX，决定掠射角微表面自阴影）**：$k = \frac{(r+1)^2}{8}$，$G_1(x) = \frac{x}{x(1-k)+k}$，$G = G_1(N\cdot V)\,G_1(N\cdot L)$（UE5 高阶路径采用高度相关 Smith 可见性函数 $V_{\text{SmithJoint}}$ 直接吸收分母 $4(N\cdot V)(N\cdot L)$）。
+3. **菲涅尔项（Schlick 近似，决定掠射角镜面反射激增与金属着色）**：
+   $$
+   F_0 = \text{lerp}(0.04,\ \text{albedo},\ \text{metallic}), \qquad F(V\cdot H, F_0) = F_0 + (1 - F_0)(1 - V\cdot H)^5
+   $$
+   - 能量守恒漫反射系数 $k_D = (1 - F)(1 - \text{metallic})$：纯金属（`metallic = 1`）漫反射归零、所有反射带本色高光；绝缘体（岩石/雪/水 `metallic ≈ 0`）正视时约 4% 白高光、掠射角反射趋近 100%。
+4. **法线方差高光抗锯齿（Specular AA，[material_resolve.slang](../../shaders/material_resolve.slang)）**：
+   远景高频法线贴图或细碎几何在单像素内剧烈变化会引发刺眼高光闪烁。通过屏幕空间解析法线导数估算像素内法线方差，并折算入等效粗糙度：
+   $$
+   \sigma_n^2 = \frac{1}{4}\left(\|\partial_x N\|^2 + \|\partial_y N\|^2\right), \qquad r_{\text{filtered}} = \sqrt{\text{saturate}\!\left(r^2 + \min(2\sigma_n^2,\ 0.18)\right)}
+   $$
+   - **视觉表现**：近看锐利反光、拉远后自动平滑柔化为柔和缎面高光，彻底消除远景像素噪点闪烁。
+
+### B. UE5 Substrate 物理叠层与多瓣统计光学（Belcour 2018）
+
+UE5 Substrate（`Engine/Shaders/Private/Substrate/SubstrateStatisticalOperators.ush`）不再用经验参数拼凑车漆/湿岩/丝绸，而是将每一层界面建模为含**方向均值 $\mu$、能量 $E$、角方差 $\sigma$** 的光瓣 `FSubstrateLobeStatistic`，经精确统计变换自顶向下复合：
+
+1. **粗糙度与角方差互换（Eq. 6）**：
+   $$
+   \sigma(r) = \frac{r^{1.1}}{1 - r^{1.1}}, \qquad r(\sigma) = \left(\frac{\sigma}{1 + \sigma}\right)^{1/1.1}
+   $$
+2. **垂直叠层三大物理算子**（如湿润岩石 = 水膜清漆层 + 底层岩石；车漆 = 清漆 + 金属漆）：
+   - **顶层镜面反射**（`SubstrateGetReflectedLobe`）：$E_o = E_i F_{DG}$，$\mu_o = (-\mu_x, -\mu_y, \mu_z)$，$\sigma_o = \sigma_i + \sigma(r_{\text{top}})$ → 产生锐利的第一高光。
+   - **透射折射进入底层**（`SubstrateGetRefractedLobe`）：能量按 $E_o = E_i (1 - F_{DG})$ 衰减，折射方向缩放 $\mu_{o,xy} = -\eta_{12} \mu_{i,xy}$，角方差按 $\sigma_o = \frac{\sigma_i}{\eta_{12}} + \sigma(r_{\text{top}})$ 展宽 → 穿过磨砂清漆后底层金属高光自然变模糊（`RoughRefraction`）。
+   - **介质吸收（Beer-Lambert 定律，`SubstrateGetTransmittedLobe`）**：按光学厚度 $\tau = \sigma_t \cdot d$（即厚度 / 次表面平均自由程 MFP）衰减 $E_o = E_i e^{-\tau}$ → 形成玉石/树叶/水体的厚度染色与深邃感。
+3. **特殊物理视觉表现**：
+   - **各向异性 GGX**：将标量 $\alpha$ 沿切线/副切线拆分为 $(\alpha_x, \alpha_y)$，拉丝金属/头发呈现垂直于纹理方向的长条状高光带。
+   - **织物绒毛（Fuzz / Sheen）**：叠加倒置分布的微纤维背向散射光瓣，在织物/苔藓边缘产生柔和绒感泛白。
+   - **双波瓣（Haziness）**：按 `SecondRoughnessWeight` 混合尖锐核与宽晕尾两个 GGX 波瓣，消除单波瓣的“塑料感”。
+
+### C. VisBuffer64 解析透视重心与解析偏导算法（无 2×2 Quad Helper Lanes）
+
+在 Compute Shader（如 [material_resolve.slang](../../shaders/material_resolve.slang) `computeAnalyticBary`）中无法使用像素着色器的硬件 `ddx/ddy`，但可通过 3 个裁剪空间顶点 $c_0, c_1, c_2$ 精确解析求出透视校正重心 $\lambda$ 及屏幕微分 $\partial_x \lambda, \partial_y \lambda$：
+
+1. 令 $w_i^{-1} = 1/c_{i,w}$，NDC 坐标 $p_i = c_{i,xy} \cdot w_i^{-1}$，面积行列式 $\det = (p_1 - p_0) \times (p_2 - p_0)$。
+2. 屏幕空间仿射边函数梯度 $D_i = (p_{j,y} - p_{k,y})/\det$，$E_i = (p_{k,x} - p_{j,x})/\det$，乘以透视倒数得 $D_w = D \odot w^{-1}$，$E_w = E \odot w^{-1}$。
+3. 在像素中心 $\Delta = p_{\text{pixel}} - p_0$ 处，齐次分子 $n = (w_0^{-1}, 0, 0) + D_w \Delta_x + E_w \Delta_y$，分母 $S = n_x + n_y + n_z$，由商法则一步得精确透视重心与每像素偏导：
+   $$
+   \lambda = \frac{n}{S}, \qquad \frac{\partial \lambda}{\partial x} = \frac{D_w - \lambda \sum D_w}{S} \cdot \frac{2}{W}, \qquad \frac{\partial \lambda}{\partial y} = \frac{E_w - \lambda \sum E_w}{S} \cdot \frac{2}{H}
+   $$
+4. 由此直接导出任意顶点属性（UV、世界坐标、法线）的精确梯度：$\partial_x u = \sum u_i \partial_x \lambda_i$，驱动 `SampleGrad` 各向异性 Mip 选择与无切线缓冲的解析切空间法线贴图（`perturbNormalAnalytic`），**彻底免除硬件 2×2 Quad 边缘辅助像素的 20%–60% 算力浪费**。
+
+### D. `new_rust_engine` 六大材质的计算与视觉表现对照
+
+| 材质分桶 | 着色器核心算法（[material_resolve.slang](../../shaders/material_resolve.slang) + [lighting_direct.slang](../../shaders/lighting_direct.slang)） | 最终视觉表现 |
+| :--- | :--- | :--- |
+| **PBR + 高山积雪** | 采样 Albedo（`srgbToLinear`）、ORM（AO×0.65 / Roughness / Metallic）、解析 TBN 法线贴图；高山模式下按法线朝上度与海拔 `smoothstep(0.64,0.88,N.y) * smoothstep(2,20,y)` 混入高反照率低粗糙（`0.32`）积雪层 | 建筑屋顶/岩石顶面自然覆盖薄雪并具柔和冰晶高光，背风立面保留木石原质 |
+| **高山三平面地形** | 按 $\|N\|^4$ 归一化三平面权重采样玄武岩、雪、红铁矿、林地 4 套贴图 + 三平面法线；叠加宏/微双频 `fbm2` 与正弦岩层 `sin(0.085y + 5.2·macro)`，陡坡高海拔析出红铁矿脉，平缓低海拔铺林地苔藓，高海拔/河谷平地按曲率噪声覆雪 | 悬崖峭壁零 UV 拉伸，呈现红铁矿断层脉络与层次分明的雪线过渡 |
+| **峡湾水面 / 瀑布** | 峡湾模式叠加 6 组不同方向/频率/相速的 Gerstner 正弦波求解析梯度扰动法线，波峰超过阈值 `smoothstep(0.045,0.095,crest)` 混出白沫并提高粗糙度（`0.07→0.24`）；瀑布模式按纵向相位条纹生成高速流水泡沫 | 深蓝绿镜面低糙峡湾波光粼粼、动态涌浪带细碎泡沫 |
+| **双面植被 + SGGX 体素** | 近景三角采用双面漫反射 + 背光透射 `saturate(-N·L)*0.45`；远景稀疏体素由 `GBuf_Normal.xyz` 长度还原 `ndf_alpha`，执行 UE5 解析 **SGGX 微表面 BRDF**（`sggxProjectedArea` + `sggxDiffuse` + `sggxConvolve` 高光卷积 + 逆光 GGX 透射，详见 [07 篇体素化与 SGGX 算法全解](07_nanite_voxelization_and_skinning.md)） | 近景 3D 针叶清晰锐利，远景体素林呈毛茸茸体散射质感，与近景无缝衔接无方块感 |
+| **卡通 Toon** | 2 段硬边缘台阶 `smoothstep(0.02,0.14,N·L)*shadow`（暗部 0.28 / 亮部 1.0）、锐利高光块 `smoothstep(0.86,0.94,N·H)`、菲涅尔边缘光 `pow(1-N·V, 3.2)`，配合独立 `VIS_KIND_OUTLINE` 背面外扩描边 | 角色层次鲜明，在大世界写实光影下仍具清晰的轮廓识别度 |
+| **自发光 Emitter** | `max(albedo, emissive) * 3.2` 跳过直接光照直通写入 HDR 缓冲 | 窗灯/符文灯塔在暮色与夜晚形成高动态范围视觉锚点 |
+
+---
+
 ## 3. 核心架构逐项对比表
 
 | 对比维度 | UE 5.7+（`ue5-main`） | `new_rust_engine`（当前实现） |
