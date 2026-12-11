@@ -14,6 +14,7 @@ use std::sync::Arc;
 pub struct GpuStreamStats {
     /// Real compressed BC7/BC5 Streaming Virtual Texture (SVT) telemetry from `VirtualTextureSystem`
     pub svt_tiles_resident: u32,
+    pub svt_tiles_capacity: u32,
     pub svt_tiles_uploaded_this_frame: u32,
     pub svt_cache_hits: u64,
     pub svt_feedback_requests: u32,

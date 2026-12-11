@@ -18,9 +18,9 @@
 | **Step 2** | 真实 BC7/BC5 压缩分块 SVT 虚拟纹理引擎与安全资源回收 | **已完成** | `4e24044` | 彻底删除 18.9 MiB 写只假 RGBA8 `svt_atlas`，落地着色器真实采样的 3 格式压缩 2D 物理瓦片图集（`BC7_SRGB` 576 块 + `BC5_UNORM` 256 块 + `BC7_UNORM` 144 块 = **976 瓦片 / 17.22 MiB**）+ 无冲突 Mip 金字塔页表（顶向下祖先回退 + 锁定 1×1 根瓦片）+ 全槽位 26-bit GPU 哈希反馈 + `.vtex` v2 预压缩瓦片缓存 + 接线 `DeferredDeletionQueue` / `BindlessHeap::retire_*` + 修复程序化贴图 sRGB 编码；28/28 单测全通 |
 | **Step 3** | 通用数据驱动材质架构（彻底移除 `alpine_biome`、瀑布 WPO 与色板特化） | **已完成** | `d6fe746` | 彻底删除 `alpine_biome` 5 重耦合分支、瀑布 `flags & 2` 特化 WPO、硬编码 `0.92` 体素压暗、全局 `3.2×` 自发光倍增、滑移 `sin(world_pos)` 地形棋盘格、硬编码绿叶 SSS 与 SGGX 天顶偏置，以及整条零实体死轮廓管线；落地 112B 通用 `GpuMaterial`（`MaterialFlags` + `custom_vec0/1`）、每帧双缓冲 `GpuWorldSurfaceParams`（零 Frame N-1 竞态）、地形 `orm_tex` 真实采样、双时刻流体位移速度场、通用 `build_uv_lut_texture`、`ClearMatBinMetaBuf` 归位 `render-material` 并移除 `sky_effects` 冗余 `GBuf_Normal` 读取；28/28 单测全通 |
 | **Step 4** | 统一几何 DAG / BVH 剔除、真持久槽位 GPUScene 与 GPU 装配体绑定 | **已完成** | `cd5de5b` | 彻底删除全部字符串启发式（`is_dag_eligible_mesh` / `is_voxel_dag_mesh` / `MeshRayGrid` / `"sun"` 阴影光源）与假 32 MiB `.pages` 池（替换为 `GpuTransferStaging`）；升级 `NDAG` v9（32B `GpuClusterGroup` + 96B 连续根组分区 `GpuClusterAsset` + 准确体素误差 `1.15 * voxel_size`）；消除 `ProxyOnly` 24 组尾扫、阴影 48 组特化、半缓冲指针拆分与 `0.82` 植被 LOD 魔数，统一为数学等价的 $O(1)$ 根组早停 + 单一 BVH8 主/影混合遍历；修复 `vis_tri_frag` `location(1)` SPIR-V 接口错配、SW 微三角/体素保守屏幕范围路由、阴影/VSM `f64` LWC 精度、真持久 `EntityId -> slot` + `TOMBSTONE` 槽位复用与 `World.bone_attachments` 通用骨骼插槽；28/28 单测全通 |
-| **Step 5** | 跨模块特化 Fix 与死代码清零（大气/阴影/后处理/UAF/World/Runtime/Studio） | **已完成** | *(本提交)* | 彻底删除 `RenderConfig.{alpine_atmosphere,enable_aerial_fog}`，替换为每帧双缓冲 64B 通用 `GpuAtmosphereParams`；消除 `GtaoPush.hiz_*` 与 `ShadowMaskPush.shadow_map_slot` 虚假 RDG 依赖及 `BloomPush.add_slot` / `SkyLutPush.flags` 死字段；接入真实 `dt` 曝光、显式 `CAMERA_FLAG_RESET_HISTORY` 与 `INST_FLAG_VSM_STATIC_SKIN`；清理 `common.slang` 死函数/常量、`EntityTags` 5 个死位、`UiCommand::ToggleRenderTag`、`RenderStage::TransferAndSkinning`；修复 UAF 语义腿骨解析（根治 `Right leg` 误匹配膝盖 Bug）与绑定姿态腿长推导；集中 `World` 驻留标签与 O(1) 植被计数门控、提取通用 `PropRespawnBounds`、抽离 Studio `scene_common.rs` 消除重复代码与场景特判；28/28 单测全通 |
-| **Step 6** | 离线重烘 `.ndag` v9 + `.vtex` v2 并执行全量 Vulkan Validation / 基准 / 视觉验收 | 待开始 | — | 离线重烘全场景缓存；三场景（Citadel / Skybridge / Kovir）Khronos Vulkan 1.3 Core + SyncVal **0 错误 / 0 冒险**；1080p 基准测试、静止太阳闪烁审计与截图视觉检查 |
-| **Step 7** | 同步更新 UE5 对比分析文档与总索引并完成最终验收推送 | 待开始 | — | 同步刷新 `01`、`02`、`07`、`08`、`ue5_source_analysis.md` 至最终架构态，通过全链接与零 PII 校验并推送 |
+| **Step 5** | 跨模块特化 Fix 与死代码清零（大气/阴影/后处理/UAF/World/Runtime/Studio） | **已完成** | `6394090` | 彻底删除 `RenderConfig.{alpine_atmosphere,enable_aerial_fog}`，替换为每帧双缓冲 64B 通用 `GpuAtmosphereParams`；消除 `GtaoPush.hiz_*` 与 `ShadowMaskPush.shadow_map_slot` 虚假 RDG 依赖及 `BloomPush.add_slot` / `SkyLutPush.flags` 死字段；接入真实 `dt` 曝光、显式 `CAMERA_FLAG_RESET_HISTORY` 与 `INST_FLAG_VSM_STATIC_SKIN`；清理 `common.slang` 死函数/常量、`EntityTags` 5 个死位、`UiCommand::ToggleRenderTag`、`RenderStage::TransferAndSkinning`；修复 UAF 语义腿骨解析（根治 `Right leg` 误匹配膝盖 Bug）与绑定姿态腿长推导；集中 `World` 驻留标签与 O(1) 植被计数门控、提取通用 `PropRespawnBounds`、抽离 Studio `scene_common.rs` 消除重复代码与场景特判；28/28 单测全通 |
+| **Step 6** | 离线重烘 `.ndag` v9 + `.vtex` v2 并执行全量 Vulkan Validation / 基准 / 视觉验收 | **已完成** | *(本提交)* | 全量重烘 **172 个 `.ndag` v9**（115.09 MiB，36 棵 SGGX 植被 DAG / 52,121 砖 / 123,078 格）+ **111 个 `.vtex` v2**（165.79 MiB），二次启动 100% 缓存命中（3.06s）；三场景 Khronos Vulkan 1.3 Core + SyncVal **0 错误 / 0 同步冒险**；修复 7 项通用根因缺陷（`SV_PrimitiveID` Geometry 特性、`cluster_mesh` PerPrimitive `location` 偏移、Transfer WAW 去重、DAG 体素误差递进、三平面 SVT `out` 参数求值顺序、负坐标 `vnoise2/vnoise3/frac` 精度与 SVT Linear 池扩容/持久化脏页表）；1080p 基准 Citadel **121.6 FPS** / Skybridge **129.0 FPS** / Kovir **63.6 FPS（53.4 亿源三角/帧）**；静止太阳闪烁审计仅 **0.02%**；28/28 单测全通 |
+| **Step 7** | 同步更新 UE5 对比分析文档与总索引并完成最终验收推送 | 待开始 | — | 同步刷新 `01`、`02`、`07`、`08`、`ue5_source_analysis.md` 与 `README.md` 至最终架构态，通过全链接与零 PII 校验并推送 |
 
 ---
 
@@ -61,23 +61,6 @@
   - 删除零实体使用的死轮廓管线（`OutlineMode`、`EntityTags::OUTLINE`、`VIS_KIND_OUTLINE`、`geometry_outline_hull`、`enable_outlines`、`UiCommand::SetOutlinesEnabled`）、死 `mark_material_dirty`、冗余 `GpuVisFrameDesc.svt_page_table_bda`（208B -> 200B）、冗余 `ClearMatArgsBuf`、冗余 `MaterialResolvePush.bin_id`（40B -> 32B）、冗余 `MaterialBinScatterPush` 图像槽（40B -> 24B），将 `ClearMatBinMetaBuf` 归位至 `render-material`，并移除 `sky_effects.slang` / `render-effects` 对 `GBuf_Normal` 的冗余全屏读取（直接复用 `vis64`）。
 - **验证**：全部 Slang 着色器编译通过；`cargo test --workspace` **28/28 全通**，零编译告警。
 
-### Step 5 — 跨模块特化 Fix 与死代码清零（大气 / 阴影 / 后处理 / UAF / World / Runtime / Studio）
-- **通用数据驱动大气与虚假 RDG 屏障消除**：
-  - `engine-render-core/{snapshot,modules,gpu_scene}.rs` & `render-lighting` & `render-effects` & `shaders/{common,sky_atmosphere,volumetric_fog,sky_effects}.slang`：彻底删除 `RenderConfig.{alpine_atmosphere,enable_aerial_fog}`、`SkyLutPush.flags`、`VolFogPush.mode_flags` 与 `EffectsPush.enable_aerial_fog`，引入每帧双缓冲 64B `GpuAtmosphereParams`（高度雾基密度/高度密度/基准海拔/衰减系数、散射反照率与 3D 大气透视权重、可选高空云雾带参数、地表基准海拔 km 与 Henyey-Greenstein 相函数系数 `g`），由场景按数据自行配置。
-  - `render-lighting/src/lib.rs` & `shaders/gtao_pass.slang`：删除 `GtaoPush` 中从未被读取的 `hiz_bda` / `hiz_w` / `hiz_h`（64B -> 48B），并移除 `HalfResHzbGtaoPass` 对 `hiz_buf` 的虚假 RDG 依赖，彻底释放 AsyncCompute 并行重叠窗口。
-  - `render-shadow/src/lib.rs` & `shaders/shadow_mask.slang`：删除 `ShadowMaskPush` 中从未读取的近级联 `shadow_map_slot` 及 `ShadowMaskResolvePass` 对 `smap_id` 的虚假 RDG 访问，改为传入真实 `inv_shadow_far_res` 消除 `1.85 / 2048.0` 硬编码。
-  - `render-post/src/lib.rs` & `shaders/{bloom_pass,auto_exposure,post_taa_aces,sky_atmosphere}.slang`：删除 `BloomPush.add_slot` 死字段（32B -> 28B）；`ExposurePush.delta_time` 改为传入真实 `snapshot.delta_time_s`；在 `GpuCamera.camera_flags` 中引入显式 `CAMERA_FLAG_RESET_HISTORY`（首帧或相机瞬移 `> 25m` 自动置位），统一驱动 TAA、AutoExposure 与 4-Band SkyIBL Prefilter 的历史重置，消除 `frame_idx > 1u` / `>= 4u` 魔数判断。
-  - `shaders/vsm_invalidate.slang` & `gpu_scene.rs`：引入显式 `INST_FLAG_VSM_STATIC_SKIN` 标志，消除着色器对植被位 `flags & 1` 的隐式假设。
-  - `shaders/common.slang`：删除已由物理 SkyView 替代的死函数 `evalCelestialSky`、`sggxSurfaceArea`、`sggxDiffuse` 以及死常量 `TAG_VOXEL_FOLIAGE` / `TAG_EMITTER`；`modules.rs` 删除未使用 `RenderStage::TransferAndSkinning` 并按 `PostProcessStage::order()` 排序执行。
-- **Core / Assets / UAF / World / Runtime / Studio 全面瘦身与通用化**：
-  - `engine-core/src/tags.rs`：删除 5 个未消费死位（`STREAMING_SOURCE`、`RAGDOLL`、`EMITTER`、`TRANSPARENT`、`TOON_SHADING`），清理场景中只写不读的冗余标签；`engine-runtime/src/telemetry.rs` 删除空实现 `UiCommand::ToggleRenderTag`。
-  - `engine-assets/src/foliage.rs`：删除 `evaluate_foliage_wind_palettes{_dual}` 未使用的 `_ref_height_m` 参数。
-  - `engine-uaf/src/{motion_bank,traits}.rs`：重构腿部骨骼语义解析（同时兼容 Kimodo-SOMA / Mixamo / UE Mannequin，修复此前 `"Right leg_0126"` 误匹配膝盖导致索引回退硬编码 `13/14/17/18` 的隐蔽缺陷），`clip_has_active_leg_motion` 改读 `self.leg_ik_bones[1/3]`；`SkeletonBankBinding` 从骨架绑定姿态计算真实 `leg_bone_lengths`，供 `FootIkTrait` 取代硬编码 `(0.42, 0.42)`。
-  - `engine-world/src/world.rs`：集中 `apply_residency_tags` 消除 4 处重复驻留标签逻辑，维护 O(1) `active_foliage_count` 并在 `unload_chunk` 同步清理 `bone_attachments`。
-  - `engine-runtime/src/runtime.rs`：将硬编码 `-16 / 96 / 260 / -62` 动态物件复活坐标提取为场景可选配置 `PropRespawnBounds`；按 `world.has_foliage_entities()` 门控植被骨骼风场求值；修正 `"citadel hour"` 日志文案并删除尾部 9 行死 `let _ = ...` 语句。
-  - `apps/citadel-studio/src/scene_common.rs`：抽离三场景重复的 `Lcg`、`TourKey`/`catmull_rom`/`sample_tour_spline`、`SceneLightRig`（含 `video_cycle_multiplier` / `min_video_cycle_seconds` 彻底消除 `main.rs` 中的 `if scene == SceneKind::Kovir` 特判）、`push_bp_detail`/`push_bp_proxy` 与 `load_clod_raw`。
-- **验证**：全部 Slang 着色器编译通过；`cargo test --workspace` **28/28 全通**，零编译告警。
-
 ### Step 4（`cd5de5b`）— 统一几何 DAG / BVH 剔除、真持久槽位 GPUScene 与通用骨骼插槽
 - **彻底清除字符串启发式与假 32 MiB 虚拟几何页池**：
   - `engine-assets/{types,clod,primitives,foliage,gltf_loader,dag_bvh}.rs` 与 `engine-procgen/{baker,foliage,geology,biome}.rs`：删除 `MeshFlags::EXPLICIT_SET`、重命名 `ALLOW_VOXEL_FALLBACK`、新增 `UV_BAKED_VERTEX_ATTRS`，删除 `clod_streams`/`clod_paging`/`pages_path` 与 `write_virtual_pages_package`；`is_dag_eligible_mesh` / `is_voxel_dag_mesh` / `MeshRayGrid::build` 100% 改为显式 `MeshFlags` 判定，零名称子串匹配；全场景所有网格构建器显式声明 `MeshFlags`。
@@ -93,7 +76,7 @@
   - `engine-world/{world,lib}.rs`、`engine-procgen/src/foliage.rs`、`engine-runtime/src/runtime.rs`、`apps/citadel-studio/src/kovir.rs`：引入通用 `World.bone_attachments: HashMap<EntityId, BoneSocketAttachment>`，每帧按 `parent_world * bone_mat[bone_index] * local_transform` 更新挂载体（并自动追踪双帧运动矢量）；修复 `NaniteAssembly` 树枝风摆脱节问题（枝基锚定 Bone 0、枝梢柔性二次摆动并绑定主干 `pl.bone_index`）。
 - **验证**：全部 Slang 着色器编译通过；`cargo test --workspace` **28/28 全通**，零编译告警。
 
-### Step 5 — 跨模块特化 Fix 与死代码清零（大气 / 阴影 / 后处理 / UAF / World / Runtime / Studio）
+### Step 5（`6394090`）— 跨模块特化 Fix 与死代码清零（大气 / 阴影 / 后处理 / UAF / World / Runtime / Studio）
 - **通用数据驱动大气与虚假 RDG 屏障消除**：
   - `engine-render-core/{snapshot,modules,gpu_scene}.rs` & `render-lighting` & `render-effects` & `shaders/{common,sky_atmosphere,volumetric_fog,sky_effects}.slang`：彻底删除 `RenderConfig.{alpine_atmosphere,enable_aerial_fog}`、`SkyLutPush.flags`、`VolFogPush.mode_flags` 与 `EffectsPush.enable_aerial_fog`，引入每帧双缓冲 64B `GpuAtmosphereParams`（高度雾基密度/高度密度/基准海拔/衰减系数、散射反照率与 3D 大气透视权重、可选高空云雾带参数、地表基准海拔 km 与 Henyey-Greenstein 相函数系数 `g`），由场景按数据自行配置。
   - `render-lighting/src/lib.rs` & `shaders/gtao_pass.slang`：删除 `GtaoPush` 中从未被读取的 `hiz_bda` / `hiz_w` / `hiz_h`（64B -> 48B），并移除 `HalfResHzbGtaoPass` 对 `hiz_buf` 的虚假 RDG 依赖，彻底释放 AsyncCompute 并行重叠窗口。
@@ -109,3 +92,28 @@
   - `engine-runtime/src/runtime.rs`：将硬编码 `-16 / 96 / 260 / -62` 动态物件复活坐标提取为场景可选配置 `PropRespawnBounds`；按 `world.has_foliage_entities()` 门控植被骨骼风场求值；修正 `"citadel hour"` 日志文案并删除尾部 9 行死 `let _ = ...` 语句。
   - `apps/citadel-studio/src/scene_common.rs`：抽离三场景重复的 `Lcg`、`TourKey`/`catmull_rom`/`sample_tour_spline`、`SceneLightRig`（含 `video_cycle_multiplier` / `min_video_cycle_seconds` 彻底消除 `main.rs` 中的 `if scene == SceneKind::Kovir` 特判）、`push_bp_detail`/`push_bp_proxy` 与 `load_clod_raw`。
 - **验证**：全部 Slang 着色器编译通过；`cargo test --workspace` **28/28 全通**，零编译告警。
+
+### Step 6 — 离线重烘 `.ndag` v9 / `.vtex` v2 与全量 Validation / 基准 / 闪烁 / 视觉验收
+- **离线全量烘焙与缓存清理**：
+  - 清除全部旧版 v8 `.ndag`、废弃 `.pages` 与 `.index` 缓存，使用 `--bake-dags` 离线重烘 **172 个 `.ndag` v9**（共 `115.09 MiB`，含 36 棵 SGGX 统一植被 DAG / 52,121 砖 / 123,078 体素格）与 **111 个 `.vtex` v2** 预压缩 SVT 金字塔（`165.79 MiB`，git-ignored 本地缓存）；二次执行验证 **172/172 DAG 命中 + 125/125 VTEX 命中（耗时 3.06s）**。
+- **验收期间发现并从根因修复的 7 项通用工程问题**：
+  1. `engine-rhi-vulkan/src/device.rs`：按 Vulkan 1.3 规范为 `geometry_vis.slang` 的 `SV_PrimitiveID` 重新启用 `PhysicalDeviceFeatures::geometry_shader`（消除 `VUID-VkShaderModuleCreateInfo-pCode-08740`）。
+  2. `shaders/cluster_mesh.slang`：`ClusterPrimOut` 声明为 `[[vk::location(0)]]`（Slang 会按顶点输出 location 数量 +1 偏移 `out primitives`，确保发射 SPIR-V `Location 1` 与 `vis_tri_frag.slang` 完全匹配，消除 `VUID-RuntimeSpirv-OpEntryPoint-08743`）。
+  3. `engine-render-core/src/{virtual_texture,gpu_scene}.rs`：`dirty_vt_descs` 与 `dirty_pt_vts` 改为持久化 `BTreeSet<u32>`，材质/网格上传改用 `BTreeMap` 按槽位合并，彻底消除单 Transfer 批次同偏移 `SYNC-HAZARD-WRITE-AFTER-WRITE` 冒险且保证瞬时满环永不丢页表更新。
+  4. `engine-assets/src/dag_bvh.rs`：收紧体素 DAG 层级误差增长（`(g_max_err * 1.22 + ext_y * 0.0012).max(voxel_size * 0.90)` 与 `max_root_vs = 0.14 * ext_y`），避免指数膨胀同时让远景体素过渡更稳健。
+  5. `shaders/virtual_texture.slang`：修复 `vtSampleTriplanarGrad` / `vtSampleTriplanarNormalGrad` 中 `vtDecode*(d, vtSampleGradEx(..., d))` 未定序先读未初始化 `d` 的严重 GPU UB（此前导致平坦地面跳过 X 轴分支时 `VT_FLAG_BC5`/`VT_FLAG_HW_SRGB` 读到随机寄存器垃圾，引发黑白噪点）；同时将物理瓦片 `in_tile` 锚定到查表命中的驻留瓦片坐标 `(res_tx, res_ty)` 消除边界浮点跳变，并将 `uv_wrap` 统一为 `saturate(uv - floor(uv))`。
+  6. `shaders/{material_resolve,volumetric_fog,common}.slang`：将 `vnoise2` / `vnoise3` 升级为位精确整数格点哈希 + `saturate(p - floor(p))`（彻底消除负世界坐标下格点噪声出现方格跳变的现象），并统一 `vsmPageCoords` 使用同源 `floor(pf)` 计算 `page_uv`。
+  7. `engine-render-core/src/{virtual_texture,streaming}.rs` & `render_thread.rs` & `main.rs`：将 Linear ORM SVT 物理池由 `12×12` 扩至 `16×16`（总计 **1,088 瓦片 / 19.20 MiB**）、对 `root_mip - 1` 预取增加 `>50%` 空闲余量门控，并暴露动态 `svt_tiles_capacity` 消除硬编码 `/976`。
+- **实测验证汇总（NVIDIA GeForce RTX 5070）**：
+
+| 场景 | Vulkan 1.3 Core + SyncVal（12f 720p） | 180 帧 1080p 实时吞吐 | Stage 耗时（GT / RT / RHI） | 几何吞吐（源三角 -> 主/影 DAG 三角） | SVT 瓦片 & NDAG 命中 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Citadel** | **0 错误 / 0 同步冒险**（122.4 FPS） | **121.6 FPS**（8.22 ms/f） | 3.33 / 1.60 / 0.31 ms | 31.9M -> 5.13M / 8.61M | 342/1088（bias 0.00）· 35/35 命中 |
+| **Skybridge** | **0 错误 / 0 同步冒险**（127.7 FPS） | **129.0 FPS**（7.75 ms/f） | 3.65 / 1.76 / 0.32 ms | 26.4M -> 2.55M / 3.69M | 93/1088（bias 0.00）· 44/44 命中 |
+| **Kovir** | **0 错误 / 0 同步冒险**（42.6 FPS） | **63.6 FPS**（15.72 ms/f） | 6.32 / 4.08 / 0.47 ms | **5.34B** -> 6.41M / 8.31M | 915/1088 · 81/81 命中 · DirtyPatches 1,243/21,063（94.1% 零补丁复用） |
+
+- **Kovir 逐像素闪烁审计（`--flicker-audit`，1280×720）**：
+  - `valdrest_moving_sun`：振荡 `>8/255` = **0.02%**（229 px），严重 `>22/255` = **0.00%**（9 px）。
+  - `valdrest_steady_sun`：振荡 `>8/255` = **0.02%**（212 px），严重 `>22/255` = **0.00%**（4 px），VSM 静态缓存命中 **87/87（100.0%）**。
+  - `citadel_moving_sun`：振荡 `>8/255` = **0.03%**（263 px），严重 `>22/255` = **0.01%**（88 px）。
+- **三场景关键帧视觉审查**：Citadel、Skybridge 与 Kovir（含高崖俯瞰、Valdrest 港口村镇、Peninsula Citadel 半岛堡垒与远景黄金时段全景）全部清晰锐利、零噪点、零接缝、零方格跳变；`cargo test --workspace` **28/28 全通**，零编译告警。

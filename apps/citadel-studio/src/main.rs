@@ -677,8 +677,9 @@ fn run_benchmark(
         last_voxel_foliage
     );
     println!(
-        "GPU Streaming   : BC7/BC5 SVT Tiles {}/976 (up {}/f, hits {}, reqs {}/f, mipBias {:.2})",
+        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (up {}/f, hits {}, reqs {}/f, mipBias {:.2})",
         last_stream.svt_tiles_resident,
+        last_stream.svt_tiles_capacity,
         last_stream.svt_tiles_uploaded_this_frame,
         last_stream.svt_cache_hits,
         last_stream.svt_feedback_requests,

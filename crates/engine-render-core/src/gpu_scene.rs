@@ -2548,9 +2548,14 @@ impl GpuSceneCache {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
         let mut copies = Vec::new();
         if !self.pending_mat_uploads.is_empty() {
+            // Coalesce duplicate slot writes in the same frame to prevent Transfer WAW hazards!
+            let mut latest: BTreeMap<u32, GpuMaterial> = BTreeMap::new();
+            for (slot_idx, gpu_mat) in self.pending_mat_uploads.drain(..) {
+                latest.insert(slot_idx, gpu_mat);
+            }
             let mat_size = std::mem::size_of::<GpuMaterial>() as u64;
             let mut remaining = Vec::new();
-            for (slot_idx, gpu_mat) in self.pending_mat_uploads.drain(..) {
+            for (slot_idx, gpu_mat) in latest {
                 if let Some(alloc) = staging.allocate_and_write(bytemuck::bytes_of(&gpu_mat), 16)? {
                     copies.push(StagingCopyCmd {
                         src_buffer: alloc.buffer,
@@ -2566,9 +2571,13 @@ impl GpuSceneCache {
             self.pending_mat_uploads = remaining;
         }
         if !self.pending_mesh_uploads.is_empty() {
+            let mut latest: BTreeMap<u32, GpuMeshTableEntry> = BTreeMap::new();
+            for (mesh_idx, entry) in self.pending_mesh_uploads.drain(..) {
+                latest.insert(mesh_idx, entry);
+            }
             let entry_size = std::mem::size_of::<GpuMeshTableEntry>() as u64;
             let mut remaining = Vec::new();
-            for (mesh_idx, entry) in self.pending_mesh_uploads.drain(..) {
+            for (mesh_idx, entry) in latest {
                 if let Some(alloc) = staging.allocate_and_write(bytemuck::bytes_of(&entry), 16)? {
                     copies.push(StagingCopyCmd {
                         src_buffer: alloc.buffer,

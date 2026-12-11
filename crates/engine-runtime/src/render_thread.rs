@@ -334,6 +334,7 @@ fn execute_render_frame(
     let ca = gpu_scene.last_cluster_args;
     let st = &mut transfer.stats;
     st.svt_tiles_resident = gpu_scene.vt.stats.tiles_resident;
+    st.svt_tiles_capacity = gpu_scene.vt.stats.tiles_capacity;
     st.svt_tiles_uploaded_this_frame = gpu_scene.vt.stats.tiles_uploaded_this_frame;
     st.svt_cache_hits = gpu_scene.vt.stats.cache_hits;
     st.svt_feedback_requests = gpu_scene.vt.stats.feedback_unique_requests;

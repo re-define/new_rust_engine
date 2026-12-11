@@ -23,7 +23,9 @@ struct ClusterVertOut {
 };
 
 struct ClusterPrimOut {
-    [[vk::location(1)]] nointerpolation uint4 vis_meta : TEXCOORD1;
+    // Slang offsets `out primitives` locations by the vertex-output location count (1),
+    // so `vk::location(0)` here emits SPIR-V `Location 1`, matching `vis_tri_frag.slang`!
+    [[vk::location(0)]] nointerpolation uint4 vis_meta : TEXCOORD0;
 };
 
 [shader("mesh")]

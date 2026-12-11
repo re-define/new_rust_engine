@@ -996,8 +996,9 @@ uint vsmFirstLevel(GpuVsmFrame f, float2 light_xy) {
 bool vsmPageCoords(GpuVsmFrame f, float2 light_xy, uint l, out int2 local_page, out float2 page_uv) {
     float pw = max(vsmPageWidth(f, l), 1.0);
     float2 pf = light_xy / pw - float2(f.levels[l].xy);
-    local_page = int2(floor(pf));
-    page_uv = frac(pf);
+    float2 fl = floor(pf);
+    local_page = int2(fl);
+    page_uv = saturate(pf - fl);
     int n = int(f.limits.x);
     return local_page.x >= 0 && local_page.y >= 0 && local_page.x < n && local_page.y < n;
 }

@@ -153,7 +153,7 @@ float4 vtSampleGradEx(
         uint gy = vtTilesDim(out_desc.height, req_mip);
         uint mip_w = max(out_desc.width >> req_mip, 1u);
         uint mip_h = max(out_desc.height >> req_mip, 1u);
-        float2 uv_wrap = frac(uv);
+        float2 uv_wrap = saturate(uv - floor(uv));
         uint tx = min(uint(floor(uv_wrap.x * float(mip_w) * (1.0 / SVT_TILE_INNER_F))), gx - 1u);
         uint ty = min(uint(floor(uv_wrap.y * float(mip_h) * (1.0 / SVT_TILE_INNER_F))), gy - 1u);
 
@@ -176,11 +176,20 @@ float4 vtSampleGradEx(
         uint phys_ty = (entry >> 8u) & 0xFFu;
         uint res_mip = (entry >> 16u) & 0xFu;
 
-        // 5. Exact physical tile UV + 4px border-clamped 8× anisotropic gradients (`gSamplers[2]`)!
+        // 5. Exact physical tile UV from looked-up resident tile + 4px border-clamped 8× aniso (`gSamplers[2]`)!
         float res_mw = float(max(out_desc.width >> res_mip, 1u));
         float res_mh = float(max(out_desc.height >> res_mip, 1u));
+        uint res_gx = vtTilesDim(out_desc.width, res_mip);
+        uint res_gy = vtTilesDim(out_desc.height, res_mip);
+        uint mip_shift = (res_mip >= req_mip) ? (res_mip - req_mip) : 0u;
+        uint res_tx = min(tx >> mip_shift, res_gx - 1u);
+        uint res_ty = min(ty >> mip_shift, res_gy - 1u);
         float2 res_texel = uv_wrap * float2(res_mw, res_mh);
-        float2 in_tile = res_texel - floor(res_texel * (1.0 / SVT_TILE_INNER_F)) * SVT_TILE_INNER_F;
+        float2 in_tile = clamp(
+            res_texel - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
+            float2(-SVT_TILE_BORDER_F + 0.5),
+            float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
+        );
         float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
                         + SVT_TILE_BORDER_F + in_tile) * inv_atlas;
         float2 phys_ddx = ddx_uv * float2(res_mw, res_mh) * inv_atlas;
@@ -257,7 +266,7 @@ float vtSampleAlpha(GpuCamera cam, uint64_t vt_table_bda, uint vt_id, float2 uv)
     if ((d.flags & VT_FLAG_TILED_SVT) != 0u && cam.svt_page_table_bda != 0) {
         uint atlas_tpr = (d.flags >> 8u) & 0xFFu;
         float inv_atlas = 1.0 / (float(max(atlas_tpr, 1u)) * SVT_TILE_STRIDE_F);
-        float2 uv_wrap = frac(uv);
+        float2 uv_wrap = saturate(uv - floor(uv));
         uint gx = vtTilesDim(d.width, 0u);
         uint gy = vtTilesDim(d.height, 0u);
         uint tx = min(uint(floor(uv_wrap.x * float(d.width) * (1.0 / SVT_TILE_INNER_F))), gx - 1u);
@@ -269,8 +278,16 @@ float vtSampleAlpha(GpuCamera cam, uint64_t vt_table_bda, uint vt_id, float2 uv)
         uint res_mip = (entry >> 16u) & 0xFu;
         float res_mw = float(max(d.width >> res_mip, 1u));
         float res_mh = float(max(d.height >> res_mip, 1u));
+        uint res_gx = vtTilesDim(d.width, res_mip);
+        uint res_gy = vtTilesDim(d.height, res_mip);
+        uint res_tx = min(tx >> res_mip, res_gx - 1u);
+        uint res_ty = min(ty >> res_mip, res_gy - 1u);
         float2 res_texel = uv_wrap * float2(res_mw, res_mh);
-        float2 in_tile = res_texel - floor(res_texel * (1.0 / SVT_TILE_INNER_F)) * SVT_TILE_INNER_F;
+        float2 in_tile = clamp(
+            res_texel - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
+            float2(-SVT_TILE_BORDER_F + 0.5),
+            float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
+        );
         float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
                         + SVT_TILE_BORDER_F + in_tile) * inv_atlas;
         return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[2], phys_uv, 0.0).a;
@@ -308,18 +325,21 @@ float3 vtSampleTriplanarGrad(
     uint slot_salt
 ) {
     if (vt_id == 0xFFFFFFFFu || vf.vt_table_bda == 0) return float3(0.5, 0.5, 0.5);
-    GpuVtDescriptor d;
+    GpuVtDescriptor d = (GpuVtDescriptor)0;
     float3 cx = float3(0.0);
     float3 cy = float3(0.0);
     float3 cz = float3(0.0);
     if (wts.x > 0.01) {
-        cx = vtDecodeColor(d, vtSampleGradEx(vf, cam, vt_id, wp.zy * scale, ddx_wp.zy * scale, ddy_wp.zy * scale, px, frame_idx, mip_bias, slot_salt, d).rgb);
+        float4 sx = vtSampleGradEx(vf, cam, vt_id, wp.zy * scale, ddx_wp.zy * scale, ddy_wp.zy * scale, px, frame_idx, mip_bias, slot_salt, d);
+        cx = vtDecodeColor(d, sx.rgb);
     }
     if (wts.y > 0.01) {
-        cy = vtDecodeColor(d, vtSampleGradEx(vf, cam, vt_id, wp.xz * scale, ddx_wp.xz * scale, ddy_wp.xz * scale, px, frame_idx, mip_bias, slot_salt, d).rgb);
+        float4 sy = vtSampleGradEx(vf, cam, vt_id, wp.xz * scale, ddx_wp.xz * scale, ddy_wp.xz * scale, px, frame_idx, mip_bias, slot_salt, d);
+        cy = vtDecodeColor(d, sy.rgb);
     }
     if (wts.z > 0.01) {
-        cz = vtDecodeColor(d, vtSampleGradEx(vf, cam, vt_id, wp.xy * scale, ddx_wp.xy * scale, ddy_wp.xy * scale, px, frame_idx, mip_bias, slot_salt, d).rgb);
+        float4 sz = vtSampleGradEx(vf, cam, vt_id, wp.xy * scale, ddx_wp.xy * scale, ddy_wp.xy * scale, px, frame_idx, mip_bias, slot_salt, d);
+        cz = vtDecodeColor(d, sz.rgb);
     }
     return cx * wts.x + cy * wts.y + cz * wts.z;
 }
@@ -342,22 +362,25 @@ float3 vtSampleTriplanarNormalGrad(
     uint slot_salt
 ) {
     if (vt_id == 0xFFFFFFFFu || vf.vt_table_bda == 0) return wn;
-    GpuVtDescriptor d;
+    GpuVtDescriptor d = (GpuVtDescriptor)0;
     float3 wx = wn;
     float3 wy = wn;
     float3 wz = wn;
     if (wts.x > 0.01) {
-        float3 nx = vtDecodeNormal(d, vtSampleGradEx(vf, cam, vt_id, wp.zy * scale, ddx_wp.zy * scale, ddy_wp.zy * scale, px, frame_idx, mip_bias, slot_salt, d));
+        float4 sx = vtSampleGradEx(vf, cam, vt_id, wp.zy * scale, ddx_wp.zy * scale, ddy_wp.zy * scale, px, frame_idx, mip_bias, slot_salt, d);
+        float3 nx = vtDecodeNormal(d, sx);
         nx.xy *= strength;
         wx = float3(nx.z * sign(wn.x), nx.y + wn.y, nx.x + wn.z);
     }
     if (wts.y > 0.01) {
-        float3 ny = vtDecodeNormal(d, vtSampleGradEx(vf, cam, vt_id, wp.xz * scale, ddx_wp.xz * scale, ddy_wp.xz * scale, px, frame_idx, mip_bias, slot_salt, d));
+        float4 sy = vtSampleGradEx(vf, cam, vt_id, wp.xz * scale, ddx_wp.xz * scale, ddy_wp.xz * scale, px, frame_idx, mip_bias, slot_salt, d);
+        float3 ny = vtDecodeNormal(d, sy);
         ny.xy *= strength;
         wy = float3(ny.x + wn.x, ny.z * sign(wn.y), ny.y + wn.z);
     }
     if (wts.z > 0.01) {
-        float3 nz = vtDecodeNormal(d, vtSampleGradEx(vf, cam, vt_id, wp.xy * scale, ddx_wp.xy * scale, ddy_wp.xy * scale, px, frame_idx, mip_bias, slot_salt, d));
+        float4 sz = vtSampleGradEx(vf, cam, vt_id, wp.xy * scale, ddx_wp.xy * scale, ddy_wp.xy * scale, px, frame_idx, mip_bias, slot_salt, d);
+        float3 nz = vtDecodeNormal(d, sz);
         nz.xy *= strength;
         wz = float3(nz.x + wn.x, nz.y + wn.y, nz.z * sign(wn.z));
     }

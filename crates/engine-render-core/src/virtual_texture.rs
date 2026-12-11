@@ -5,7 +5,7 @@
 //!    block-aligned `34×34` BC 4×4 blocks = 18,496 B/tile):
 //!    - Pool 0 (`BC7_SRGB_BLOCK`): `24×24 = 576` tiles (`3264×3264`, 10.16 MiB VRAM)
 //!    - Pool 1 (`BC5_UNORM_BLOCK`): `16×16 = 256` tiles (`2176×2176`, 4.52 MiB VRAM)
-//!    - Pool 2 (`BC7_UNORM_BLOCK`): `12×12 = 144` tiles (`1632×1632`, 2.54 MiB VRAM)
+//!    - Pool 2 (`BC7_UNORM_BLOCK`): `16×16 = 256` tiles (`2176×2176`, 4.52 MiB VRAM)
 //!    (Automatically falls back to `RGBA8_UNORM` pools when hardware lacks `texture_compression_bc`.)
 //! 2. **Collision-Free Mip-Pyramid Page Table (`GpuOnly`) + Top-Down Ancestor Fallback**:
 //!    Each SVT texture owns a contiguous linear slice in `svt_page_table_buf` and permanently pins its
@@ -34,7 +34,7 @@ use engine_rhi_vulkan::{
 };
 use gpu_allocator::MemoryLocation;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -284,10 +284,11 @@ pub struct VirtualTextureSystem {
     placeholder_orm_slot: u32,
     /// `GpuOnly` descriptor table (`GpuVtDescriptor[MAX_VIRTUAL_TEXTURES]`), updated via Transfer DMA.
     pub vt_table_buf: GpuBuffer,
-    dirty_vt_descs: Vec<u32>,
+    dirty_vt_descs: BTreeSet<u32>,
     /// `GpuOnly` collision-free mip-pyramid SVT Page Table (`u32[SVT_PAGE_TABLE_CAPACITY]`).
     pub svt_page_table_buf: GpuBuffer,
     svt_page_table_cpu: Vec<u32>,
+    dirty_pt_vts: BTreeSet<u32>,
     next_page_table_offset: u32,
     pub stats: SvtRuntimeStats,
 }
@@ -356,8 +357,8 @@ impl VirtualTextureSystem {
         let pool_linear = SvtPhysicalPool::new(
             &device,
             &bindless,
-            "SvtPool_LinearUnorm_12x12",
-            12,
+            "SvtPool_LinearUnorm_16x16",
+            16,
             if bc {
                 vk::Format::BC7_UNORM_BLOCK
             } else {
@@ -391,9 +392,10 @@ impl VirtualTextureSystem {
             placeholder_normal_slot,
             placeholder_orm_slot,
             vt_table_buf,
-            dirty_vt_descs: Vec::new(),
+            dirty_vt_descs: BTreeSet::new(),
             svt_page_table_buf,
             svt_page_table_cpu: vec![0u32; Self::SVT_PAGE_TABLE_CAPACITY],
+            dirty_pt_vts: BTreeSet::new(),
             next_page_table_offset: 0,
             stats: SvtRuntimeStats {
                 tiles_capacity: total_cap,
@@ -496,10 +498,10 @@ impl VirtualTextureSystem {
             let mip_levels = svt.mips.len() as u32;
             let root_mip = svt.root_mip();
 
-            // Queue mandatory 1×1 Root Tile (+ prefetch 2×2 mip if pool has plenty of headroom)
+            // Queue mandatory 1×1 Root Tile (+ prefetch 2×2 mip only while pool has > 50% headroom)
             let root_key = pack_svt_tile_key(vt_id, root_mip, 0, 0);
             self.priority_svt_tiles.push_back(root_key);
-            if root_mip > 0 && pool.free_tiles.len() > 64 {
+            if root_mip > 0 && pool.free_tiles.len() > (pool.capacity as usize) / 2 {
                 let pm = root_mip - 1;
                 let mdesc = svt.mips[pm as usize];
                 for ty in 0..mdesc.tiles_y {
@@ -535,7 +537,7 @@ impl VirtualTextureSystem {
                 desc,
             });
             self.asset_to_vt.insert((id, usage), vt_id);
-            self.dirty_vt_descs.push(vt_id);
+            self.dirty_vt_descs.insert(vt_id);
             return Ok(vt_id);
         }
 
@@ -590,7 +592,7 @@ impl VirtualTextureSystem {
             desc,
         });
         self.asset_to_vt.insert((id, usage), vt_id);
-        self.dirty_vt_descs.push(vt_id);
+        self.dirty_vt_descs.insert(vt_id);
         self.pending_direct.push_back(PendingDirectUpload {
             vt_id,
             target_slot,
@@ -737,13 +739,12 @@ impl VirtualTextureSystem {
             if let Some(Some(entry)) = self.entries.get_mut(up.vt_id as usize) {
                 entry.desc.physical_slot = up.target_slot;
                 entry.desc.flags = up.target_flags;
-                self.dirty_vt_descs.push(up.vt_id);
+                self.dirty_vt_descs.insert(up.vt_id);
             }
         }
 
         // 2. Process mandatory Root/Prefetch tiles + GPU-deduplicated feedback tile requests
         let mut pool_regions: [Vec<StagingImageRegion>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        let mut dirty_pt_vts: HashSet<u32> = HashSet::new();
         let mut uploaded_tiles = 0u32;
 
         // Build unified request stream: priority root tiles first (pinned), then GPU feedback keys
@@ -804,7 +805,7 @@ impl VirtualTextureSystem {
                 continue;
             };
             if let Some(ev) = evicted_vt {
-                dirty_pt_vts.insert(ev);
+                self.dirty_pt_vts.insert(ev);
             }
             let Some(alloc) = staging.allocate_and_write(tile_bytes, 16)? else {
                 self.pools[pool_idx].free_tiles.push(phys_tile);
@@ -844,7 +845,7 @@ impl VirtualTextureSystem {
                     .lru
                     .push(Reverse((SvtPhysicalPool::lru_priority(cur_tl, mip), key)));
             }
-            dirty_pt_vts.insert(vt_id);
+            self.dirty_pt_vts.insert(vt_id);
             uploaded_tiles += 1;
         }
         for k in defer_priority.into_iter().rev() {
@@ -864,7 +865,9 @@ impl VirtualTextureSystem {
         }
 
         // 3. Top-down DP rebuild + atomic Transfer DMA upload of every modified VT page-table slice!
-        for vt_id in dirty_pt_vts {
+        // Persisted in `self.dirty_pt_vts` so transient staging-ring pressure can never drop a page-table update.
+        let pending_pts = std::mem::take(&mut self.dirty_pt_vts);
+        for vt_id in pending_pts {
             if let Some((base, count)) = self.rebuild_vt_page_table_slice(vt_id) {
                 let slice = &self.svt_page_table_cpu[base as usize..(base + count) as usize];
                 let bytes: &[u8] = bytemuck::cast_slice(slice);
@@ -877,6 +880,8 @@ impl VirtualTextureSystem {
                         dst_offset: (base as u64) * 4,
                         size: alloc.size,
                     });
+                } else {
+                    self.dirty_pt_vts.insert(vt_id);
                 }
             }
         }
@@ -902,6 +907,8 @@ impl VirtualTextureSystem {
                     dst_offset: (vt_id as u64) * (std::mem::size_of::<GpuVtDescriptor>() as u64),
                     size: alloc.size,
                 });
+            } else {
+                self.dirty_vt_descs.insert(vt_id);
             }
         }
 

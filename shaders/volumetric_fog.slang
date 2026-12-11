@@ -52,24 +52,27 @@ float hgPhase(float cos_t, float g) {
     return (1.0 - g2) / (4.0 * 3.14159265 * pow(d, 1.5));
 }
 
-float hash31(float3 p) {
-    p = frac(p * float3(0.1031, 0.1030, 0.0973));
-    p += dot(p, p.yxz + 33.33);
-    return frac((p.x + p.y) * p.z);
+float hash31(int3 p) {
+    uint3 q = uint3(p) * uint3(1597334677u, 3812015801u, 2798796415u);
+    uint n = (q.x ^ q.y ^ q.z) * 1597334677u;
+    n = (n ^ (n >> 16u)) * 0x45d9f3bu;
+    n ^= (n >> 16u);
+    return float(n & 0x00FFFFFFu) * (1.0 / 16777216.0);
 }
 
 float vnoise3(float3 p) {
-    float3 i = floor(p);
-    float3 f = frac(p);
+    float3 fl = floor(p);
+    int3 i = int3(fl);
+    float3 f = saturate(p - fl);
     f = f * f * (3.0 - 2.0 * f);
-    float n000 = hash31(i + float3(0, 0, 0));
-    float n100 = hash31(i + float3(1, 0, 0));
-    float n010 = hash31(i + float3(0, 1, 0));
-    float n110 = hash31(i + float3(1, 1, 0));
-    float n001 = hash31(i + float3(0, 0, 1));
-    float n101 = hash31(i + float3(1, 0, 1));
-    float n011 = hash31(i + float3(0, 1, 1));
-    float n111 = hash31(i + float3(1, 1, 1));
+    float n000 = hash31(i + int3(0, 0, 0));
+    float n100 = hash31(i + int3(1, 0, 0));
+    float n010 = hash31(i + int3(0, 1, 0));
+    float n110 = hash31(i + int3(1, 1, 0));
+    float n001 = hash31(i + int3(0, 0, 1));
+    float n101 = hash31(i + int3(1, 0, 1));
+    float n011 = hash31(i + int3(0, 1, 1));
+    float n111 = hash31(i + int3(1, 1, 1));
     float nx00 = lerp(n000, n100, f.x);
     float nx10 = lerp(n010, n110, f.x);
     float nx01 = lerp(n001, n101, f.x);

@@ -24,20 +24,23 @@ struct MaterialResolvePush {
 
 [[vk::push_constant]] ConstantBuffer<MaterialResolvePush> pc;
 
-float hash21(float2 p) {
-    p = frac(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return frac(p.x * p.y);
+float hash21(int2 p) {
+    uint2 q = uint2(p) * uint2(1597334677u, 3812015801u);
+    uint n = (q.x ^ q.y) * 1597334677u;
+    n = (n ^ (n >> 16u)) * 0x45d9f3bu;
+    n ^= (n >> 16u);
+    return float(n & 0x00FFFFFFu) * (1.0 / 16777216.0);
 }
 
 float vnoise2(float2 p) {
-    float2 i = floor(p);
-    float2 f = frac(p);
+    float2 fl = floor(p);
+    int2 i = int2(fl);
+    float2 f = saturate(p - fl);
     f = f * f * (3.0 - 2.0 * f);
     float a = hash21(i);
-    float b = hash21(i + float2(1.0, 0.0));
-    float c = hash21(i + float2(0.0, 1.0));
-    float d = hash21(i + float2(1.0, 1.0));
+    float b = hash21(i + int2(1, 0));
+    float c = hash21(i + int2(0, 1));
+    float d = hash21(i + int2(1, 1));
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
 

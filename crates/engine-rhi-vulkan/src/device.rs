@@ -172,6 +172,7 @@ impl VulkanDevice {
         let mut feat12_query = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12_query);
         unsafe { instance.get_physical_device_features2(physical_device, &mut feat12_query) };
         let supports_bc_compression = feat12_query.features.texture_compression_bc == vk::TRUE;
+        let supports_geometry_shader = feat12_query.features.geometry_shader == vk::TRUE;
         let supports_int64_atomics = v12_query.shader_buffer_int64_atomics == vk::TRUE;
 
         let mut device_exts: Vec<*const i8> = Vec::new();
@@ -185,6 +186,7 @@ impl VulkanDevice {
         let features10 = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(true)
             .texture_compression_bc(supports_bc_compression)
+            .geometry_shader(supports_geometry_shader) // Required by Vulkan 1.3 SPIR-V Capability Geometry for `SV_PrimitiveID` in fragment shaders
             .shader_int64(true)
             .fragment_stores_and_atomics(true)
             .shader_storage_image_read_without_format(true)

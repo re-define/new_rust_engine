@@ -2376,12 +2376,11 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                         if !v_parts.is_empty() {
                             made_progress = true;
                             has_voxel_bricks = true;
-                            // Bake accurate voxel error (`1.15 * voxel_size`) directly into the DAG so
-                            // `cluster_bvh.slang` uses ONE universal `error_threshold_px` for ALL meshes
-                            // (zero per-category `0.82` runtime fudge factor!).
-                            let new_err = (g_max_err * 1.45 + mesh_ext_y * 0.0022)
-                                .max(cand_voxel_size * 1.15)
-                                .max(g_sphere[3] * 0.015);
+                            // Bake physically tight voxel quantization error (`~sqrt(3)/2 * voxel_size`)
+                            // directly into the DAG so `cluster_bvh.slang` uses ONE universal threshold!
+                            let new_err = (g_max_err * 1.22 + mesh_ext_y * 0.0012)
+                                .max(cand_voxel_size * 0.90)
+                                .max(g_sphere[3] * 0.012);
                             for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                                 parent_sphere = merge_spheres(parent_sphere, vsph);
                             }
@@ -2453,9 +2452,9 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                     let ray_grid = foliage_ray_grid
                         .as_ref()
                         .expect("foliage_ray_grid built for voxel-fallback meshes");
-                    let max_root_vs = (mesh_ext_y * 0.115).max(0.055);
-                    let next_vs = (max_child_vox_size * 1.50)
-                        .max(g_max_err * 1.15)
+                    let max_root_vs = (mesh_ext_y * 0.14).max(0.08);
+                    let next_vs = (max_child_vox_size * 1.55)
+                        .max(g_max_err * 1.10)
                         .max(mesh_ext_y * 0.012)
                         .min(max_root_vs);
                     let target_vox = (combined_voxels.len() / 2).clamp(12, 96);
@@ -2470,7 +2469,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                     if !v_parts.is_empty() {
                         made_progress = true;
                         has_voxel_bricks = true;
-                        let new_err = (g_max_err * 1.52 + mesh_ext_y * 0.003).max(next_vs * 1.15);
+                        let new_err = (g_max_err * 1.22 + mesh_ext_y * 0.0012).max(next_vs * 0.90);
                         for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                             parent_sphere = merge_spheres(parent_sphere, vsph);
                         }
