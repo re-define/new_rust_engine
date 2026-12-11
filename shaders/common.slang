@@ -63,11 +63,17 @@ struct GpuCamera {
     float4 jitter_and_flags;   // xy: jitter_uv, z: taa_blend, w: denoise_mode
     float4 scene_origin_delta;    // xyz: (camera_world_pos - persistent_scene_origin), w: max_bvh_depth
     float4 shadow_cascade_params; // x: near_half_m, y: far_half_m, z: near_err_m, w: far_err_m
-    uint64_t mesh_table_bda;      // Persistent `GpuMeshTableEntry[4096]`
-    uint64_t prev_models_bda;     // Dynamic-only `GpuPrevModel[]`
-    uint64_t svt_page_table_bda;  // Real collision-free mip-pyramid SVT Page Table (`u32[65536]`)
-    uint primary_shadow_light_idx;// Explicit `lights[]` index for primary shadow caster (`0xFFFFFFFF` = none)
-    uint camera_flags;            // Camera control bits (`CAMERA_FLAG_*`)
+    uint64_t mesh_table_bda;          // Persistent `GpuMeshTableEntry[4096]`
+    uint64_t prev_models_bda;         // Dynamic-only `GpuPrevModel[]`
+    uint64_t svt_page_table_bda;      // Real collision-free mip-pyramid SVT Page Table (`u32[65536]`)
+    uint primary_shadow_light_idx;    // Explicit `lights[]` index for primary shadow caster (`0xFFFFFFFF` = none)
+    uint camera_flags;                // Camera control bits (`CAMERA_FLAG_*`)
+    uint64_t geom_root_pool_bda;      // P2 `GpuOnly` 64 KiB pinned Root Geometry Page Pool
+    uint64_t geom_stream_pool_bda;    // P2 `GpuOnly` 128 KiB on-demand Streaming Geometry Page Pool
+    uint64_t geom_feedback_hash_bda;  // `uint[1024]` GPU page request deduplication hash table
+    uint64_t geom_feedback_compact_bda; // `uint2[513]` (`[0].x` = count, `[1..]` = `(req_key, prio)`)
+    uint64_t geom_page_used_bits_bda; // `uint[32]` 1024-bit resident streaming page LRU keep-alive bitmask
+    uint64_t assembly_transforms_bda; // Persistent `GpuOnly` `GpuAssemblyPart[]` SSBO (P2-3)
 };
 
 static const uint CAMERA_FLAG_RESET_HISTORY = 1u << 0;
@@ -475,9 +481,19 @@ struct GpuVisFrameDesc {
 };
 
 // =============================================================================
-// Official UE 5.7+ Unified Mixed Tri+Voxel Cluster DAG + 8-Way Spatial BVH ABI
+// Official UE 5.7+ Paged Unified Tri+Voxel Cluster DAG (`NDAG` v10) + 8-Way Spatial BVH ABI
 // =============================================================================
-static const uint MESHLET_FLAG_VOXEL_BRICKS = 1u << 0;
+static const uint MESHLET_FLAG_VOXEL_BRICKS   = 1u << 0;
+static const uint MESHLET_FLAG_STREAMING_LEAF = 1u << 1;
+
+static const uint ROOT_PAGE_BYTES       = 65536u;
+static const uint STREAMING_PAGE_BYTES  = 131072u;
+static const uint PHYS_PAGE_ROOT_BIT    = 0x80000000u;
+static const uint PHYS_PAGE_INVALID     = 0xFFFFFFFFu;
+static const uint CHILD_PAGE_NONE       = 0xFFFFu;
+static const uint PAGE_FLAG_HAS_SKIN    = 1u << 0;
+static const uint PAGE_FLAG_HAS_VOXELS  = 1u << 1;
+static const uint PAGE_FLAG_IS_ROOT     = 1u << 2;
 
 static const uint MESH_ROW_GROUPS  = 32768u;
 static const uint BVH_FANOUT       = 8u;
@@ -497,13 +513,33 @@ struct GpuBvhNode {
     uint _pad0;
 };
 
-// Slim 32-byte GPU Cluster Group (`NDAG` v9)
+// 64-byte self-contained physical page header at byte offset 0 of every 64 KiB Root / 128 KiB Streaming Page
+struct GpuGeomPageHeader {
+    uint cluster_count;
+    uint meshlets_off;
+    uint vertices_off;
+    uint skin_verts_off;
+    uint triangles_off;
+    uint bricks_off;
+    uint cells_off;
+    uint bone_inf_off;
+    uint payload_bytes;
+    uint page_flags;
+    uint runtime_asset_id;
+    uint resource_page_idx;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint _pad3;
+};
+
+// Slim 32-byte Paged GPU Cluster Group (`NDAG` v10) patched atomically by `FFixupChunk`
 struct GpuClusterGroup {
     float4 bounds_sphere;
     float geometric_error;
     float parent_error;
-    uint first_cluster;
-    uint cluster_count;
+    uint resident_page_cluster; // `(is_root << 31) | (phys_page_slot << 9) | first_local_cluster` or `PHYS_PAGE_INVALID`
+    uint count_and_page;        // low 16b: cluster_count, high 16b: logical resource_page_idx
 };
 
 // 96-byte Unified Cluster (Triangle Meshlet OR Voxel Brick Cluster!) + `ClusterBoneInfluences`
@@ -514,13 +550,13 @@ struct GpuMeshlet {
     float cluster_error;
     float3 box_extent;
     float parent_error;
-    uint vertex_offset;        // tri: meshlet_vertices offset | voxel: voxel_bricks offset
-    uint vertex_count;         // tri: 1..64 unique verts      | voxel: brick count (1..16)
-    uint triangle_offset;      // tri: meshlet_triangles off   | voxel: base cell offset
-    uint triangle_count;       // tri: 1..124 triangles        | voxel: occupied cell count
+    uint vertex_offset;        // tri: page-local VertexData offset | voxel: page-local GpuVoxelBrick offset
+    uint vertex_count;         // tri: 1..64 unique verts           | voxel: brick count (1..16)
+    uint triangle_offset;      // tri: page-local triangles offset  | voxel: page-local base cell offset
+    uint triangle_count;       // tri: 1..124 triangles             | voxel: occupied cell count
     uint group_idx;
-    uint flags;
-    uint bone_influence_offset;// Offset into `bone_influences[]` (`(bone_idx << 8) | weight_u8`)
+    uint flags;                // low 16b: MESHLET_FLAG_*, high 16b: child_resource_page_idx (`0xFFFF` = none)
+    uint bone_influence_offset;// Offset into page-local `bone_influences[]` (`(bone_idx << 8) | weight_u8`)
     uint bone_influence_count; // 0 = unskinned, 1..12 = influencing bones
 };
 
@@ -531,7 +567,7 @@ struct GpuVoxelBrick {
     uint rev_occ_hi;           // High 32 bits of `occ.reverse_bits()` (`ReverseBrickBits.y`)
     uint bounds_packed;        // lo_xyz (bits 0..5) | hi_xyz (bits 6..11)
     uint joint_idx;            // Dominant skeletal bone index (`0..11`, exact UE `Brick.BoneIndex`)
-    uint cell_offset;          // Index into `GpuVoxelCell[]`
+    uint cell_offset;          // Index into page-local `GpuVoxelCell[]`
     uint cell_count;           // popcount(occ)
     uint _pad0;
     uint _pad1;
@@ -544,17 +580,10 @@ struct GpuVoxelCell {
     uint exposed_mask;         // bits 0..5: exposed6, 6..13: coverage_u8, 14..22: uv.x q9, 23..31: uv.y q9
 };
 
-// 96-byte per-asset GPU Cluster DAG descriptor table (`NDAG` v9)
-// Vertices are fetched via `mesh.vertex_bda`; contiguous root groups enable O(1) root early-termination!
+// 64-byte per-asset Paged Cluster DAG descriptor (`NDAG` v10): ZERO per-asset cluster/vertex/index VRAM!
 struct GpuClusterAsset {
     uint64_t bvh_bda;
     uint64_t groups_bda;
-    uint64_t meshlets_bda;
-    uint64_t meshlet_verts_bda;
-    uint64_t meshlet_tris_bda;
-    uint64_t bricks_bda;
-    uint64_t cells_bda;
-    uint64_t bone_influences_bda;
     uint bvh_node_count;
     uint group_count;
     uint meshlet_count;
@@ -563,7 +592,81 @@ struct GpuClusterAsset {
     uint root_group_start;
     uint root_group_count;
     float root_max_error;
+    uint runtime_asset_id;
+    uint num_root_pages;
+    uint num_streaming_pages;
+    uint flags;
 };
+
+uint64_t geomPageBda(GpuCamera cam, uint packed) {
+    uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
+    if ((packed & PHYS_PAGE_ROOT_BIT) != 0u) {
+        return cam.geom_root_pool_bda + uint64_t(phys_slot) * uint64_t(ROOT_PAGE_BYTES);
+    }
+    return cam.geom_stream_pool_bda + uint64_t(phys_slot) * uint64_t(STREAMING_PAGE_BYTES);
+}
+
+uint geomPageLocalCluster(uint packed) {
+    return packed & 0x1FFu;
+}
+
+void fetchPagedCluster(
+    GpuCamera cam,
+    uint packed,
+    out uint64_t out_page_bda,
+    out GpuGeomPageHeader out_hdr,
+    out GpuMeshlet out_m
+) {
+    out_page_bda = geomPageBda(cam, packed);
+    out_hdr = *(GpuGeomPageHeader*)out_page_bda;
+    uint local_c = geomPageLocalCluster(packed);
+    out_m = ((GpuMeshlet*)(out_page_bda + uint64_t(out_hdr.meshlets_off)))[local_c];
+}
+
+// Mark a resident 128 KiB streaming physical page hot in the 1024-bit GPU LRU keep-alive bitmask!
+void markGeomPageUsed(GpuCamera cam, uint packed) {
+    if ((packed & PHYS_PAGE_ROOT_BIT) != 0u || packed == PHYS_PAGE_INVALID || cam.geom_page_used_bits_bda == 0) {
+        return;
+    }
+    uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
+    if (phys_slot >= 1024u) return;
+    uint word_idx = phys_slot >> 5u;
+    uint bit_mask = 1u << (phys_slot & 31u);
+    uint* bits = (uint*)cam.geom_page_used_bits_bda;
+    if ((bits[word_idx] & bit_mask) == 0u) {
+        uint dummy;
+        InterlockedOr(bits[word_idx], bit_mask, dummy);
+    }
+}
+
+// Emit a GPU-deduplicated `(runtime_asset_id, req_page, priority)` streaming page request!
+void emitGeomPageRequest(GpuCamera cam, uint runtime_asset_id, uint req_page, float err_px) {
+    if (cam.geom_feedback_hash_bda == 0 || cam.geom_feedback_compact_bda == 0 || req_page == CHILD_PAGE_NONE) {
+        return;
+    }
+    uint key = (((runtime_asset_id & 0xFFFu) << 16u) | (req_page & 0xFFFFu)) + 1u;
+    uint* htab = (uint*)cam.geom_feedback_hash_bda;
+    uint slot = ((key * 2654435761u) >> 22u) & 1023u;
+    for (uint p = 0u; p < 8u; ++p) {
+        uint idx = (slot + p) & 1023u;
+        uint prev = 0u;
+        InterlockedCompareExchange(htab[idx], 0u, key, prev);
+        if (prev == key) {
+            return;
+        }
+        if (prev == 0u) {
+            uint* compact = (uint*)cam.geom_feedback_compact_bda;
+            uint out_i = 0u;
+            InterlockedAdd(compact[0], 1u, out_i);
+            if (out_i < 512u) {
+                uint prio = min(uint(clamp(err_px * 16.0, 1.0, 65500.0)), 65500u);
+                compact[(out_i + 1u) * 2u + 0u] = key;
+                compact[(out_i + 1u) * 2u + 1u] = prio;
+            }
+            return;
+        }
+    }
+}
 
 // Exact 3×3 inverse (matching UE `VoxelInverse` for brick ray-space & `ReconstructVoxel` velocity!)
 float3x3 invert3x3(float3x3 m) {
@@ -645,7 +748,8 @@ void skinClusterBounds(
     uint64_t skin_mats_bda,
     GpuCamera cam,
     GpuDrawInstance inst,
-    GpuClusterAsset asset,
+    uint64_t page_bda,
+    GpuGeomPageHeader hdr,
     GpuMeshlet m,
     out float3 out_world_c,
     out float out_world_r
@@ -654,9 +758,9 @@ void skinClusterBounds(
     float sc = modelMaxScale(model);
     uint skin_cnt = instSkinCount(inst);
     if (inst.skin_offset != 0xFFFFFFFFu && skin_mats_bda != 0 && skin_cnt > 0u
-        && asset.bone_influences_bda != 0 && m.bone_influence_count > 0u) {
+        && hdr.bone_inf_off != 0u && m.bone_influence_count > 0u) {
         float4x4* skins = (float4x4*)skin_mats_bda;
-        uint* infs = (uint*)asset.bone_influences_bda;
+        uint* infs = (uint*)(page_bda + uint64_t(hdr.bone_inf_off));
         uint cnt = min(m.bone_influence_count, 12u);
 
         if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) != 0u) {

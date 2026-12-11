@@ -9,6 +9,7 @@
 //! - `GpuSceneCache` & `FrameRenderTargets` backed by `ash` + `gpu-allocator` + `BindlessHeap`.
 
 pub mod blackboard;
+pub mod geometry_streaming;
 pub mod gpu_scene;
 pub mod lighting_luts;
 pub mod modules;
@@ -22,6 +23,7 @@ pub mod shaders {
 }
 
 pub use blackboard::{RenderBlackboard, RenderImageResource};
+pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
     FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout, RenderPipelines,
 };

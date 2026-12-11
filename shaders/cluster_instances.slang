@@ -119,7 +119,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         && sphereInOrtho(cam.shadow_view_proj_far, center, radius, far_half);
 
     GpuClusterGroup* groups = (GpuClusterGroup*)asset.groups_bda;
-    GpuMeshlet* meshlets = (GpuMeshlet*)asset.meshlets_bda;
 
     // 1A. Universal Mathematically-Exact O(1) Root-Group Early Termination (Main Camera):
     // Because `bvh[0].lod_sphere` encloses all root clusters and `asset.root_max_error` is the exact
@@ -137,12 +136,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         uint root_end = min(asset.root_group_start + asset.root_group_count, asset.group_count);
         for (uint g = asset.root_group_start; g < root_end; ++g) {
             GpuClusterGroup grp = groups[g];
-            for (uint c = 0u; c < grp.cluster_count; ++c) {
-                uint mid = grp.first_cluster + c;
+            if (grp.resident_page_cluster == PHYS_PAGE_INVALID) continue;
+            uint c_cnt = grp.count_and_page & 0xFFFFu;
+            for (uint c = 0u; c < c_cnt; ++c) {
+                uint packed = grp.resident_page_cluster + c;
                 uint s = 0u;
                 InterlockedAdd(args[CARGS_CAND_PASS1 + 3u], 1u, s);
                 if (s < pc.max_candidates) {
-                    cands[s] = uint4(idx, mid, 0u, 0u);
+                    cands[s] = uint4(idx, packed, 0u, 0u);
                     publishComputeIndirect(args + CARGS_CAND_PASS1, s, 64u);
                     local_root_clusters += 1u;
                 }
@@ -190,14 +191,20 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         uint root_end = min(asset.root_group_start + asset.root_group_count, asset.group_count);
         for (uint g = asset.root_group_start; g < root_end; ++g) {
             GpuClusterGroup grp = groups[g];
-            for (uint c = 0u; c < grp.cluster_count; ++c) {
-                uint mid = grp.first_cluster + c;
-                GpuMeshlet m = meshlets[mid];
+            if (grp.resident_page_cluster == PHYS_PAGE_INVALID) continue;
+            uint c_cnt = grp.count_and_page & 0xFFFFu;
+            uint64_t page_bda = geomPageBda(cam, grp.resident_page_cluster);
+            GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
+            GpuMeshlet* page_meshlets = (GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off));
+            uint first_local = geomPageLocalCluster(grp.resident_page_cluster);
+            for (uint c = 0u; c < c_cnt; ++c) {
+                uint packed = grp.resident_page_cluster + c;
+                GpuMeshlet m = page_meshlets[first_local + c];
                 if (root_near) {
-                    emitShadowCluster(idx, mid, m, true, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                    emitShadowCluster(idx, packed, m, true, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
                 }
                 if (root_far) {
-                    emitShadowCluster(idx, mid, m, false, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                    emitShadowCluster(idx, packed, m, false, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
                 }
             }
         }
@@ -235,21 +242,35 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 }
             } else if (node.first_child_or_group < asset.group_count) {
                 GpuClusterGroup grp = groups[node.first_child_or_group];
+                if (grp.resident_page_cluster == PHYS_PAGE_INVALID) continue;
                 float eff_parent_err = grp.parent_error * sc;
                 bool grp_near_ok = bvh_near && (eff_parent_err > near_err);
                 bool grp_far_ok  = bvh_far  && (eff_parent_err > far_err);
                 if (!grp_near_ok && !grp_far_ok) continue;
 
-                for (uint c = 0u; c < grp.cluster_count; ++c) {
-                    uint mid = grp.first_cluster + c;
-                    GpuMeshlet m = meshlets[mid];
+                uint c_cnt = grp.count_and_page & 0xFFFFu;
+                uint64_t page_bda = geomPageBda(cam, grp.resident_page_cluster);
+                GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
+                GpuMeshlet* page_meshlets = (GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off));
+                uint first_local = geomPageLocalCluster(grp.resident_page_cluster);
+                bool used_page = false;
+
+                for (uint c = 0u; c < c_cnt; ++c) {
+                    uint packed = grp.resident_page_cluster + c;
+                    GpuMeshlet m = page_meshlets[first_local + c];
                     float self_err = m.cluster_error * sc;
-                    if (grp_near_ok && (self_err <= near_err)) {
-                        emitShadowCluster(idx, mid, m, true, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                    bool is_stream_leaf = (m.flags & MESHLET_FLAG_STREAMING_LEAF) != 0u;
+                    if (grp_near_ok && (self_err <= near_err || is_stream_leaf)) {
+                        emitShadowCluster(idx, packed, m, true, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                        used_page = true;
                     }
-                    if (grp_far_ok && (self_err <= far_err)) {
-                        emitShadowCluster(idx, mid, m, false, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                    if (grp_far_ok && (self_err <= far_err || is_stream_leaf)) {
+                        emitShadowCluster(idx, packed, m, false, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                        used_page = true;
                     }
+                }
+                if (used_page) {
+                    markGeomPageUsed(cam, grp.resident_page_cluster);
                 }
             }
         }

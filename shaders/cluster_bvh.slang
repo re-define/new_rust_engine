@@ -121,36 +121,50 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
     if (!alive || node.child_count > 0u) return;
 
-    // 4. Leaf Node -> Exact UE 5.7 Watertight Monotonic DAG Cut (`self_px <= cut_thresh < parent_px`)!
+    // 4. Leaf Node -> Exact UE 5.7+ Paged Watertight DAG Cut + On-Demand Streaming Page Feedback!
     if (node.first_child_or_group >= asset.group_count) return;
     GpuClusterGroup* groups = (GpuClusterGroup*)asset.groups_bda;
     GpuClusterGroup grp = groups[node.first_child_or_group];
+    if (grp.resident_page_cluster == PHYS_PAGE_INVALID) return;
 
     bool is_root_group = (grp.parent_error >= 1e30);
     float parent_px = projectErrorPixels(cam, model, grp.bounds_sphere, grp.parent_error);
     if (!is_root_group && parent_px <= cut_thresh) return;
 
-    GpuMeshlet* meshlets = (GpuMeshlet*)asset.meshlets_bda;
+    uint cluster_count = grp.count_and_page & 0xFFFFu;
+    uint64_t page_bda = geomPageBda(cam, grp.resident_page_cluster);
+    GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
+    GpuMeshlet* page_meshlets = (GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off));
+    uint first_local = geomPageLocalCluster(grp.resident_page_cluster);
+
     uint4* cands = (uint4*)pc.out_candidates_bda;
     uint out_cand_word = (pc.pass_mode == 0u) ? CARGS_CAND_PASS1 : CARGS_CAND_PASS2;
     bool selected_any = false;
 
-    for (uint c = 0u; c < grp.cluster_count; ++c) {
-        uint mid = grp.first_cluster + c;
-        GpuMeshlet m = meshlets[mid];
+    for (uint c = 0u; c < cluster_count; ++c) {
+        uint packed = grp.resident_page_cluster + c;
+        GpuMeshlet m = page_meshlets[first_local + c];
         float self_px = projectErrorPixels(cam, model, m.lod_sphere, m.cluster_error);
-        if (self_px > cut_thresh) continue;
+        if (self_px > cut_thresh) {
+            if ((m.flags & MESHLET_FLAG_STREAMING_LEAF) != 0u) {
+                emitGeomPageRequest(cam, asset.runtime_asset_id, m.flags >> 16u, self_px);
+                // Watertight fallback: draw this streaming-leaf cluster until child page installs!
+            } else {
+                continue;
+            }
+        }
 
         selected_any = true;
         uint s = 0u;
         InterlockedAdd(args[out_cand_word + 3u], 1u, s);
         if (s < pc.max_candidates) {
-            cands[s] = uint4(job.x, mid, 0u, 0u);
+            cands[s] = uint4(job.x, packed, 0u, 0u);
             publishComputeIndirect(args + out_cand_word, s, 64u);
         }
     }
 
     if (selected_any) {
+        markGeomPageUsed(cam, grp.resident_page_cluster);
         uint dummy;
         InterlockedAdd(args[CARGS_STAT_GROUPS_SELECTED], 1u, dummy);
     }

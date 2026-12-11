@@ -111,7 +111,7 @@ AnalyticBary computeAnalyticBary(float4 c0, float4 c1, float4 c2, float2 pixel_n
 void skinVertexDual(
     GpuVisFrameDesc vf,
     GpuDrawInstance inst,
-    GpuMeshTableEntry mesh,
+    uint64_t skin_verts_bda,
     GpuMaterial mat,
     GpuCamera cam,
     GpuWorldSurfaceParams ws,
@@ -125,10 +125,10 @@ void skinVertexDual(
     float3 plp = v.pos;
     float3 ln = unpackVertexNormal(v.oct_normal);
     uint skin_cnt = instSkinCount(inst);
-    if (inst.skin_offset != 0xFFFFFFFFu && vf.skin_mats_bda != 0 && skin_cnt > 0u && mesh.skin_verts_bda != 0) {
+    if (inst.skin_offset != 0xFFFFFFFFu && vf.skin_mats_bda != 0 && skin_cnt > 0u && skin_verts_bda != 0) {
         uint4 j;
         float4 w;
-        unpackSkinVertex(mesh.skin_verts_bda, v_idx, j, w);
+        unpackSkinVertex(skin_verts_bda, v_idx, j, w);
         float wsum = w.x + w.y + w.z + w.w;
         if (wsum > 1e-4) {
             w /= wsum;
@@ -276,16 +276,18 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         float4 wp4 = mul(cam.inv_view_proj, float4(pixel_ndc, rev_z_depth, 1.0));
         world_pos = wp4.xyz / max(abs(wp4.w), 1e-6);
 
-        GpuClusterAsset asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
-        GpuMeshlet m = ((GpuMeshlet*)asset.meshlets_bda)[meshlet_idx];
-        GpuVoxelBrick br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset + brick_local_idx];
+        uint64_t page_bda;
+        GpuGeomPageHeader hdr;
+        GpuMeshlet m;
+        fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
+        GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + brick_local_idx];
 
         uint occ_lo = reversebits(br.rev_occ_hi);
         uint occ_hi = reversebits(br.rev_occ_lo);
         uint word = (brick_cell_bit < 32u) ? occ_lo : occ_hi;
         uint flag = 1u << (brick_cell_bit & 31u);
         uint rank = countbits(word & (flag - 1u)) + ((brick_cell_bit >= 32u) ? countbits(occ_lo) : 0u);
-        GpuVoxelCell vc = ((GpuVoxelCell*)asset.cells_bda)[br.cell_offset + rank];
+        GpuVoxelCell vc = ((GpuVoxelCell*)(page_bda + uint64_t(hdr.cells_off)))[br.cell_offset + rank];
 
         float4x4 curr_model = inst_model;
         float4x4 prev_model = inst_prev_model;
@@ -326,17 +328,23 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         vel = ((cur_c.xy / max(abs(cur_c.w), 1e-5) + cam.jitter_and_flags.xy)
             -  (prev_c.xy / max(abs(prev_c.w), 1e-5))) * 0.5;
     } else {
-        VertexData* raw_verts = (VertexData*)mesh.vertex_bda;
+        VertexData* raw_verts;
+        uint64_t skin_verts_bda;
         uint i0 = 0u, i1 = 0u, i2 = 0u;
         if (kind == VIS_KIND_DAG_TRI) {
-            GpuClusterAsset asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
-            GpuMeshlet m = ((GpuMeshlet*)asset.meshlets_bda)[meshlet_idx];
-            uint* m_verts = (uint*)asset.meshlet_verts_bda;
-            uint packed = ((uint*)asset.meshlet_tris_bda)[m.triangle_offset + tri_idx];
-            i0 = m_verts[m.vertex_offset + (packed & 0xFFu)];
-            i1 = m_verts[m.vertex_offset + ((packed >> 8u) & 0xFFu)];
-            i2 = m_verts[m.vertex_offset + ((packed >> 16u) & 0xFFu)];
+            uint64_t page_bda;
+            GpuGeomPageHeader hdr;
+            GpuMeshlet m;
+            fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
+            raw_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
+            skin_verts_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
+            uint packed = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[m.triangle_offset + tri_idx];
+            i0 = m.vertex_offset + (packed & 0xFFu);
+            i1 = m.vertex_offset + ((packed >> 8u) & 0xFFu);
+            i2 = m.vertex_offset + ((packed >> 16u) & 0xFFu);
         } else {
+            raw_verts = (VertexData*)mesh.vertex_bda;
+            skin_verts_bda = mesh.skin_verts_bda;
             i0 = loadMeshIndex(mesh, tri_idx * 3u + 0u);
             i1 = loadMeshIndex(mesh, tri_idx * 3u + 1u);
             i2 = loadMeshIndex(mesh, tri_idx * 3u + 2u);
@@ -347,9 +355,9 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         VertexData v2 = raw_verts[i2];
 
         float3 lp0, plp0, ln0, lp1, plp1, ln1, lp2, plp2, ln2;
-        skinVertexDual(vf, inst, mesh, mat, cam, ws, i0, v0, lp0, plp0, ln0);
-        skinVertexDual(vf, inst, mesh, mat, cam, ws, i1, v1, lp1, plp1, ln1);
-        skinVertexDual(vf, inst, mesh, mat, cam, ws, i2, v2, lp2, plp2, ln2);
+        skinVertexDual(vf, inst, skin_verts_bda, mat, cam, ws, i0, v0, lp0, plp0, ln0);
+        skinVertexDual(vf, inst, skin_verts_bda, mat, cam, ws, i1, v1, lp1, plp1, ln1);
+        skinVertexDual(vf, inst, skin_verts_bda, mat, cam, ws, i2, v2, lp2, plp2, ln2);
 
         float3 wp0 = mul(inst_model, float4(lp0, 1.0)).xyz;
         float3 wp1 = mul(inst_model, float4(lp1, 1.0)).xyz;

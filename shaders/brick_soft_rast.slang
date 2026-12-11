@@ -215,12 +215,13 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint brick_local = job.z;
 
             GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
-            GpuMeshTableEntry mesh = instMesh(inst, cam);
-            GpuClusterAsset asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
-            GpuMeshlet m = ((GpuMeshlet*)asset.meshlets_bda)[meshlet_idx];
+            uint64_t page_bda;
+            GpuGeomPageHeader hdr;
+            GpuMeshlet m;
+            fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
 
             if (brick_local < m.vertex_count) {
-                GpuVoxelBrick br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset + brick_local];
+                GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + brick_local];
 
                 float4x4 model = instModelRel(inst, cam);
                 uint skin_cnt = instSkinCount(inst);

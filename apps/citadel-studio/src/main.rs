@@ -22,8 +22,8 @@ use anyhow::Result;
 use citadel::build_citadel_scene;
 use scene_common::SceneLightRig;
 use engine_assets::{
-    MaterialAsset, MeshAsset, TextureAsset, TextureUsage, compute_mesh_dag_hash,
-    is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_mesh_dag_bvh, load_or_compress_texture,
+    MaterialAsset, MeshAsset, TextureAsset, TextureUsage, bake_and_write_paged_dag,
+    compute_paged_dag_hash, is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_compress_texture,
 };
 use engine_render_core::CameraSnapshot;
 use engine_runtime::{
@@ -230,8 +230,8 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
     let mut total_baked = 0u32;
     let mut total_hits = 0u32;
     let mut total_foliage_dags = 0u32;
-    let mut total_bricks = 0u64;
-    let mut total_cells = 0u64;
+    let mut total_root_pages = 0u64;
+    let mut total_stream_pages = 0u64;
     let mut total_vtex_baked = 0u32;
     let mut total_vtex_hits = 0u32;
 
@@ -254,7 +254,7 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
                 continue;
             }
             let allow_vox = is_voxel_dag_mesh(&mesh);
-            let hash = compute_mesh_dag_hash(&mesh, allow_vox);
+            let hash = compute_paged_dag_hash(&mesh, allow_vox);
             if seen_hashes.insert(hash) {
                 work.push((mesh, allow_vox));
             }
@@ -263,24 +263,24 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
         let scene_baked = AtomicU32::new(0);
         let scene_hits = AtomicU32::new(0);
         let scene_fol = AtomicU32::new(0);
-        let scene_bricks = std::sync::atomic::AtomicU64::new(0);
-        let scene_cells = std::sync::atomic::AtomicU64::new(0);
+        let scene_root_pages = std::sync::atomic::AtomicU64::new(0);
+        let scene_stream_pages = std::sync::atomic::AtomicU64::new(0);
 
         engine.workers.parallel_for(work.len(), 1, |idx, _| {
             let (ref mesh, allow_vox) = work[idx];
-            if let Some((dag, hit)) =
-                load_or_bake_mesh_dag_bvh(mesh, allow_vox, Some(&baked_dir))
+            if let Some((hit, _fbytes, nr, ns, _depth)) =
+                bake_and_write_paged_dag(mesh, allow_vox, &baked_dir)
             {
                 if hit {
                     scene_hits.fetch_add(1, Ordering::Relaxed);
                 } else {
                     scene_baked.fetch_add(1, Ordering::Relaxed);
                 }
-                if dag.has_voxel_bricks {
+                if allow_vox {
                     scene_fol.fetch_add(1, Ordering::Relaxed);
-                    scene_bricks.fetch_add(dag.voxel_bricks.len() as u64, Ordering::Relaxed);
-                    scene_cells.fetch_add(dag.voxel_cells.len() as u64, Ordering::Relaxed);
                 }
+                scene_root_pages.fetch_add(nr as u64, Ordering::Relaxed);
+                scene_stream_pages.fetch_add(ns as u64, Ordering::Relaxed);
             }
         });
 
@@ -322,22 +322,22 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
         let sb = scene_baked.load(Ordering::Relaxed);
         let sh = scene_hits.load(Ordering::Relaxed);
         let sf = scene_fol.load(Ordering::Relaxed);
-        let sbr = scene_bricks.load(Ordering::Relaxed);
-        let scl = scene_cells.load(Ordering::Relaxed);
+        let srp = scene_root_pages.load(Ordering::Relaxed);
+        let ssp = scene_stream_pages.load(Ordering::Relaxed);
         total_baked += sb;
         total_hits += sh;
         total_foliage_dags += sf;
-        total_bricks += sbr;
-        total_cells += scl;
+        total_root_pages += srp;
+        total_stream_pages += ssp;
         println!(
-            "  [{:<34}] {:3} unique DAGs ({:3} baked, {:3} hits) | {:2} SGGX ({} brk, {} cell) | {:2} VTEX ({} baked, {} hits) in {:.2}s",
+            "  [{:<34}] {:3} unique NDAG v10 ({:3} baked, {:3} hits) | {:2} SGGX | {:3} root + {:4} stream pgs | {:2} VTEX ({} baked, {} hits) in {:.2}s",
             scene.label(),
             work.len(),
             sb,
             sh,
             sf,
-            sbr,
-            scl,
+            srp,
+            ssp,
             tex_jobs.len(),
             sv_baked,
             sv_hits,
@@ -372,18 +372,18 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
         }
     }
     println!(
-        "=== Offline Bake Complete in {:.2}s | DAG Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} ({} brk, {} cell) ===",
+        "=== Offline Bake Complete in {:.2}s | NDAG v10 Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} | Pages: {} root + {} stream ===",
         t_all.elapsed().as_secs_f32(),
         total_baked,
         total_hits,
         total_vtex_baked,
         total_vtex_hits,
         total_foliage_dags,
-        total_bricks,
-        total_cells,
+        total_root_pages,
+        total_stream_pages,
     );
     println!(
-        "Disk Footprint  : {} .ndag v9 files ({:.2} MiB) + {} .vtex v2 files ({:.2} MiB)",
+        "Disk Footprint  : {} .ndag v10 files ({:.2} MiB) + {} .vtex v2 files ({:.2} MiB)",
         ndag_files,
         ndag_bytes as f64 / (1024.0 * 1024.0),
         vtex_files,
@@ -677,13 +677,26 @@ fn run_benchmark(
         last_voxel_foliage
     );
     println!(
-        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (up {}/f, hits {}, reqs {}/f, mipBias {:.2})",
+        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (up {}/f, hits {}, reqs {}/f, mipBias {:.2}) | NDAG v10 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, evicted {}, reqs {}/f, ioPend {}, VRAM {:.1}/{:.1} MiB)",
         last_stream.svt_tiles_resident,
         last_stream.svt_tiles_capacity,
         last_stream.svt_tiles_uploaded_this_frame,
         last_stream.svt_cache_hits,
         last_stream.svt_feedback_requests,
         last_stream.svt_residency_mip_bias,
+        last_stream.geom_root_pages_resident,
+        last_stream.geom_root_pages_capacity,
+        last_stream.geom_stream_pages_resident,
+        last_stream.geom_stream_pages_capacity,
+        last_stream.geom_active_used_pages,
+        last_stream.geom_total_pages_streamed,
+        last_stream.geom_total_pages_evicted,
+        last_stream.geom_feedback_requests,
+        last_stream.geom_io_pending,
+        last_stream.geom_resident_vram_bytes as f64 / (1024.0 * 1024.0),
+        (last_stream.geom_total_streamable_bytes as f64
+            + (last_stream.geom_root_pages_resident as f64) * 65536.0)
+            / (1024.0 * 1024.0),
     );
     println!(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",

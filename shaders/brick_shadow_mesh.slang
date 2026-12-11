@@ -46,15 +46,14 @@ void ms_main(
     uint4 job = uint4(0u, 0u, 0u, 0u);
     uint bricks = 0u;
     GpuDrawInstance inst;
-    GpuClusterAsset asset;
+    uint64_t page_bda = 0ull;
+    GpuGeomPageHeader hdr;
     GpuMeshlet m;
 
     if (valid) {
         job = ((uint4*)pc.shadow_bricks_bda)[slot];
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
-        GpuMeshTableEntry mesh = instMesh(inst, cam);
-        asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
-        m = ((GpuMeshlet*)asset.meshlets_bda)[job.y];
+        fetchPagedCluster(cam, job.y, page_bda, hdr, m);
         uint rem = (m.vertex_count > job.z) ? (m.vertex_count - job.z) : 0u;
         bricks = min(rem, 8u);
     }
@@ -66,7 +65,7 @@ void ms_main(
     uint lane = gtid.x % 4u;
     if (b_idx >= bricks) return;
 
-    GpuVoxelBrick br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset + job.z + b_idx];
+    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + job.z + b_idx];
 
     float4x4 model = instModelRel(inst, cam);
     uint skin_cnt = instSkinCount(inst);

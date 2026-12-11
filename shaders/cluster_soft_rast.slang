@@ -38,11 +38,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
-    GpuMeshTableEntry mesh = instMesh(inst, cam);
-    if (mesh.cluster_asset_bda == 0) return;
-
-    GpuClusterAsset asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
-    GpuMeshlet m = ((GpuMeshlet*)asset.meshlets_bda)[meshlet_idx];
+    uint64_t page_bda;
+    GpuGeomPageHeader hdr;
+    GpuMeshlet m;
+    fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
     uint vcnt = min(m.vertex_count, 64u);
     uint tcnt = min(m.triangle_count, 124u);
 
@@ -51,17 +50,18 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float2 scr_sz = float2(scr_w, scr_h);
     float4x4 model = instModelRel(inst, cam);
     uint skin_cnt = instSkinCount(inst);
+    uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
 
     // Phase A: Cooperative 64-thread vertex transform into shared memory (1 vert / lane!)
     if (gtid.x < vcnt) {
-        uint gvi = ((uint*)asset.meshlet_verts_bda)[m.vertex_offset + gtid.x];
-        VertexData v = ((VertexData*)mesh.vertex_bda)[gvi];
+        uint pvi = m.vertex_offset + gtid.x;
+        VertexData v = ((VertexData*)(page_bda + uint64_t(hdr.vertices_off)))[pvi];
         float3 lp = v.pos;
 
-        if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u && mesh.skin_verts_bda != 0) {
+        if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u && skin_bda != 0) {
             uint4 j;
             float4 w;
-            unpackSkinVertex(mesh.skin_verts_bda, gvi, j, w);
+            unpackSkinVertex(skin_bda, pvi, j, w);
             float wsum = w.x + w.y + w.z + w.w;
             if (wsum > 1e-4) {
                 w /= wsum;
@@ -91,7 +91,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     GroupMemoryBarrierWithGroupSync();
 
     // Phase B: UE `SetupTriangle<256>` Fixed-Point 24.8 Subpixel Scanline Rasterizer!
-    uint* m_tris = (uint*)asset.meshlet_tris_bda;
+    uint* m_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
     uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
     const float SUBPIXEL_SCALE = 256.0;
 

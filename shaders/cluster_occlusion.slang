@@ -46,16 +46,15 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
-    GpuMeshTableEntry mesh = instMesh(inst, cam);
-    if (mesh.cluster_asset_bda == 0) return;
-
-    GpuClusterAsset asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
-    GpuMeshlet m = ((GpuMeshlet*)asset.meshlets_bda)[meshlet_idx];
+    uint64_t page_bda;
+    GpuGeomPageHeader hdr;
+    GpuMeshlet m;
+    fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
 
     // Official UE `SkinClusterBounds` (conservative union for tris, weighted blend for voxels!)
     float3 world_c;
     float world_r;
-    skinClusterBounds(pc.skin_mats_bda, cam, inst, asset, m, world_c, world_r);
+    skinClusterBounds(pc.skin_mats_bda, cam, inst, page_bda, hdr, m, world_c, world_r);
     float4x4 model = instModelRel(inst, cam);
     float sc = modelMaxScale(model);
 
@@ -180,7 +179,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     if (is_brick) {
         uint brick_count = m.vertex_count;
-        GpuVoxelBrick sample_br = ((GpuVoxelBrick*)asset.bricks_bda)[m.vertex_offset];
+        GpuVoxelBrick sample_br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset];
         float brick_diag_world = sample_br.origin_size.w * (4.0 * 1.7320508) * sc;
         float focal_max = 0.5 * max(
             float(cam.screen_and_counts.x) * abs(cam.proj[0][0]),

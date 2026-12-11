@@ -1,6 +1,7 @@
 //! GPU Scene Cache, Vulkan 1.3 Dynamic Rendering Pipeline Cache, and Frame Render Targets.
 
 use crate::blackboard::RenderImageResource;
+use crate::geometry_streaming::GeometryStreamingSystem;
 use crate::rdg::RdgAliasRegion;
 use crate::shaders;
 use crate::snapshot::{
@@ -16,8 +17,8 @@ use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
 use ash::vk;
 use engine_assets::{
-    AssetRegistry, GpuClusterAsset, GpuWorldSurfaceParams, MaterialAsset, MeshAsset, TextureUsage,
-    is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_mesh_dag_bvh,
+    AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, MeshAsset, TextureUsage,
+    is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_rhi_vulkan::{
@@ -30,30 +31,20 @@ use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// GPU-resident Unified Tri+Voxel Cluster DAG + 8-Way Spatial BVH + `TSGGX` Bricks + Bone Influences!
-pub struct GpuClusterMeshBuffers {
-    pub bvh_buf: GpuBuffer,
-    pub groups_buf: GpuBuffer,
-    pub meshlets_buf: GpuBuffer,
-    pub m_verts_buf: GpuBuffer,
-    pub m_tris_buf: GpuBuffer,
-    pub bricks_buf: Option<GpuBuffer>,
-    pub cells_buf: Option<GpuBuffer>,
-    pub bone_inf_buf: Option<GpuBuffer>,
-    /// 96-byte GPU POD `GpuClusterAsset` header addressed via `GpuDrawInstance.cluster_asset_bda`!
-    pub asset_desc_buf: GpuBuffer,
-    pub has_voxel_bricks: bool,
-}
-
+/// Per-mesh GPU handle record:
+/// - Traditional VS/FS meshes (`dag_asset_id == None`) own `vertex_buf`, optional `skin_buf`, and `index_buf`.
+/// - Paged Virtual Geometry DAG meshes (`dag_asset_id == Some(id)`) own **ZERO** full-asset vertex/skin/index
+///   buffers — all cluster payloads stream on demand through `GeometryStreamingSystem` (64/128 KiB pools)!
 pub struct GpuMeshBuffers {
-    pub vertex_buf: GpuBuffer,
+    pub vertex_buf: Option<GpuBuffer>,
     pub skin_buf: Option<GpuBuffer>,
-    pub index_buf: GpuBuffer,
+    pub index_buf: Option<GpuBuffer>,
     pub index_type: vk::IndexType,
     pub index_count: u32,
     pub mesh_idx: u32,
     pub bvh_depth: u32,
-    pub cluster: Option<GpuClusterMeshBuffers>,
+    pub dag_asset_id: Option<u32>,
+    pub has_voxel_bricks: bool,
 }
 
 pub struct RenderPipelines {
@@ -1372,7 +1363,14 @@ pub struct DynamicFrameBuffers {
     pub svt_feedback_hash_buf: GpuBuffer,
     pub svt_feedback_compact_buf: GpuBuffer,
     pub svt_feedback_compact_readback_buf: GpuBuffer,
-    /// 512-byte (`uint[128]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
+    /// GPU open-addressing hash-table Geometry Page Streaming feedback (`uint[1024]` + compacted `uint2[513]`
+    /// + 1024-bit resident streaming page active-use bitmask `uint[32]` + zero-stall `N - 2` readbacks)!
+    pub geom_feedback_hash_buf: GpuBuffer,
+    pub geom_feedback_compact_buf: GpuBuffer,
+    pub geom_feedback_compact_readback_buf: GpuBuffer,
+    pub geom_page_used_bits_buf: GpuBuffer,
+    pub geom_page_used_bits_readback_buf: GpuBuffer,
+    /// 576-byte (`uint[144]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
     pub cluster_args_buf: GpuBuffer,
     /// Host-visible 512-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
     pub cluster_args_readback_buf: GpuBuffer,
@@ -1423,6 +1421,8 @@ pub struct GpuSceneCache {
     pub max_scene_bvh_depth: u32,
     /// Decoupled Virtual Texture & Physical Cache Subsystem (opaque `VirtualTextureId` -> `GpuVtDescriptor[]`)!
     pub vt: VirtualTextureSystem,
+    /// Real P2 Cluster-Page-Level On-Demand Virtual Geometry Streaming Engine (`64 KiB` Root + `128 KiB` Streaming)!
+    pub geom_streaming: GeometryStreamingSystem,
     /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
     pub material_table_buf: GpuBuffer,
     asset_to_mat_slot: HashMap<AssetId, u32>,
@@ -1450,6 +1450,10 @@ pub struct GpuSceneCache {
     pub last_gpu_feedback: GpuFeedbackPacket,
     /// Latest zero-stall GPU-deduplicated SVT tile feedback keys retired from frame `N - 2` (up to 256/frame!).
     pub last_svt_compact_keys: Vec<u32>,
+    /// Latest zero-stall GPU-deduplicated Geometry Page Streaming requests `(req_key, prio)` retired from `N - 2`.
+    pub last_geom_feedback_requests: Vec<(u32, u32)>,
+    /// Latest zero-stall 1024-bit resident streaming geometry page active-use bitmask retired from `N - 2`.
+    pub last_geom_page_used_bits: [u32; 32],
     /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + Depth-Bucket Brick + Per-Pixel Bin counters retired from frame `N - 2`.
     pub last_cluster_args: [u32; 144],
     /// Optional offline `.ndag` disk cache directory (zero runtime re-baking when populated!).
@@ -1502,6 +1506,7 @@ impl GpuSceneCache {
             deletions,
             vtex_cache_dir,
         )?;
+        let geom_streaming = GeometryStreamingSystem::new(Arc::clone(&device))?;
 
         let mesh_table_buf = GpuBuffer::new(
             Arc::clone(&device),
@@ -1908,6 +1913,53 @@ impl GpuSceneCache {
                     b.write_mapped(0, &vec![0u8; 257 * 4])?;
                     b
                 },
+                geom_feedback_hash_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("GeomFbHash_{slot}"),
+                    1024 * 4,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    MemoryLocation::GpuOnly,
+                )?,
+                geom_feedback_compact_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("GeomFbCompact_{slot}"),
+                    513 * 8,
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::TRANSFER_SRC,
+                    MemoryLocation::GpuOnly,
+                )?,
+                geom_feedback_compact_readback_buf: {
+                    let mut b = GpuBuffer::new(
+                        Arc::clone(&device),
+                        &format!("GeomFbCompactReadback_{slot}"),
+                        513 * 8,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                        MemoryLocation::GpuToCpu,
+                    )?;
+                    b.write_mapped(0, &vec![0u8; 513 * 8])?;
+                    b
+                },
+                geom_page_used_bits_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("GeomPageUsedBits_{slot}"),
+                    32 * 4,
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::TRANSFER_SRC,
+                    MemoryLocation::GpuOnly,
+                )?,
+                geom_page_used_bits_readback_buf: {
+                    let mut b = GpuBuffer::new(
+                        Arc::clone(&device),
+                        &format!("GeomPageUsedBitsReadback_{slot}"),
+                        32 * 4,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                        MemoryLocation::GpuToCpu,
+                    )?;
+                    b.write_mapped(0, &[0u8; 32 * 4])?;
+                    b
+                },
                 cluster_args_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ClusterArgs_{slot}"),
@@ -2148,6 +2200,7 @@ impl GpuSceneCache {
             dirty_patch_count: 0,
             max_scene_bvh_depth: 1,
             vt,
+            geom_streaming,
             material_table_buf,
             asset_to_mat_slot: HashMap::new(),
             dirty_materials: HashSet::new(),
@@ -2168,6 +2221,8 @@ impl GpuSceneCache {
             exposure_buf,
             last_gpu_feedback: GpuFeedbackPacket::default(),
             last_svt_compact_keys: Vec::with_capacity(256),
+            last_geom_feedback_requests: Vec::with_capacity(512),
+            last_geom_page_used_bits: [0u32; 32],
             last_cluster_args: [0u32; 144],
             dag_cache_dir,
             dag_assets_baked: 0,
@@ -2191,10 +2246,10 @@ impl GpuSceneCache {
         if let Some(m) = self.meshes.get(&id) {
             return Ok(Some((
                 m.mesh_idx,
-                m.index_buf.handle,
+                m.index_buf.as_ref().map(|b| b.handle).unwrap_or(vk::Buffer::null()),
                 m.index_type,
                 m.index_count,
-                m.cluster.is_some(),
+                m.dag_asset_id.is_some(),
                 m.bvh_depth,
             )));
         }
@@ -2208,7 +2263,74 @@ impl GpuSceneCache {
             return Ok(None);
         }
 
-        // Slim 24-byte Static Vertex (`80 B -> 24 B`) + optional 8-byte Skinning Side-Stream!
+        let dag_eligible = self.device.supports_mesh_shader && is_dag_eligible_mesh(&mesh);
+        let allow_voxels = is_voxel_dag_mesh(&mesh);
+        let count = mesh.indices.len() as u32;
+
+        // P2 Real Cluster-Page-Level Virtual Geometry Path:
+        // Loads ONLY `.ndag` v10 metadata + pinned 64 KiB Root Pages (`ZERO` full-asset vertex/skin/index
+        // VRAM allocation!). Fine 128 KiB Streaming Pages stream asynchronously via `DiskIoService` + Transfer DMA!
+        if dag_eligible
+            && let Some((meta, cache_hit)) = load_or_bake_paged_dag_metadata(
+                &mesh,
+                allow_voxels,
+                self.dag_cache_dir.as_deref(),
+            )
+        {
+            let bvh_depth = meta.bvh_depth.max(1);
+            if let Some((runtime_aid, ca_bda, has_voxel_bricks)) =
+                self.geom_streaming.register_asset(&mesh.name, meta)?
+            {
+                if cache_hit {
+                    self.dag_cache_hits += 1;
+                } else {
+                    self.dag_cache_misses += 1;
+                }
+                self.dag_assets_baked += 1;
+                let mesh_idx = self.next_mesh_idx;
+                self.next_mesh_idx += 1;
+                let mut mesh_flags = 0u32;
+                if allow_voxels {
+                    mesh_flags |= MESH_FLAG_VOXEL_DAG;
+                }
+                self.pending_mesh_uploads.push((
+                    mesh_idx,
+                    GpuMeshTableEntry {
+                        vertex_bda: 0,
+                        skin_verts_bda: 0,
+                        index_bda: 0,
+                        cluster_asset_bda: ca_bda,
+                        mesh_flags,
+                        index_count: count,
+                    },
+                ));
+                self.meshes.insert(
+                    id,
+                    GpuMeshBuffers {
+                        vertex_buf: None,
+                        skin_buf: None,
+                        index_buf: None,
+                        index_type: vk::IndexType::UINT32,
+                        index_count: count,
+                        mesh_idx,
+                        bvh_depth,
+                        dag_asset_id: Some(runtime_aid),
+                        has_voxel_bricks,
+                    },
+                );
+                return Ok(Some((
+                    mesh_idx,
+                    vk::Buffer::null(),
+                    vk::IndexType::UINT32,
+                    count,
+                    true,
+                    bvh_depth,
+                )));
+            }
+        }
+
+        // Traditional VS/FS Mesh Path (Terrain, Water, Proxies, small props < 144 indices, or fallback GPU):
+        // Slim 24-byte Static Vertex + optional 8-byte Skinning Side-Stream + 16/32-bit Index Buffer!
         let mut verts = Vec::with_capacity(mesh.positions.len());
         let has_skin = mesh.joints.len() == mesh.positions.len()
             && mesh.weights.len() == mesh.positions.len();
@@ -2230,7 +2352,6 @@ impl GpuSceneCache {
             }
         }
 
-        // 16-bit Index Buffer when `positions.len() <= 65535` (2× VRAM & fetch bandwidth savings!)
         let use_u16 = mesh.positions.len() <= 65_535;
         let idx_u16: Vec<u16> = if use_u16 {
             let mut v: Vec<u16> = mesh.indices.iter().map(|&i| i as u16).collect();
@@ -2311,7 +2432,6 @@ impl GpuSceneCache {
             MemoryLocation::GpuOnly,
         )?;
 
-        // Upload vertex + optional skin side-stream + index buffers on the Dedicated Async Transfer Queue!
         self.device.immediate_transfer_submit(|cmd| {
             let rv = [vk::BufferCopy {
                 src_offset: 0,
@@ -2347,176 +2467,20 @@ impl GpuSceneCache {
         let s_bda = skin_buf.as_ref().map(|b| b.device_address).unwrap_or(0);
         let i_bda = index_buf.device_address;
         let i_handle = index_buf.handle;
-        let count = mesh.indices.len() as u32;
 
-        // Automatically load (or bake) Multi-Level Boundary-Locked QEM Cluster DAG + 8-Way Spatial BVH
-        // (+ UE 5.7 Unified SGGX `4×4×4` Voxel Clusters for voxel-fallback meshes!) whenever `VK_EXT_mesh_shader` is active!
-        let dag_eligible = self.device.supports_mesh_shader && is_dag_eligible_mesh(&mesh);
-        let allow_voxels = is_voxel_dag_mesh(&mesh);
-
-        let mut bvh_depth = 1u32;
-        let cluster = if dag_eligible {
-            if let Some((baked, cache_hit)) = load_or_bake_mesh_dag_bvh(
-                &mesh,
-                allow_voxels,
-                self.dag_cache_dir.as_deref(),
-            ) {
-                bvh_depth = baked.bvh_depth.max(1);
-                if cache_hit {
-                    self.dag_cache_hits += 1;
-                } else {
-                    self.dag_cache_misses += 1;
-                }
-                let mut stages: Vec<GpuBuffer> = Vec::with_capacity(8);
-                let mut pending_copies: Vec<(vk::Buffer, vk::Buffer, u64)> = Vec::with_capacity(8);
-                let mut prep_gpu_buf = |label: &str, bytes: &[u8]| -> Result<GpuBuffer> {
-                    let sz = bytes.len().max(16) as u64;
-                    let mut stg = GpuBuffer::new(
-                        Arc::clone(&self.device),
-                        "StageDag",
-                        sz,
-                        vk::BufferUsageFlags::TRANSFER_SRC,
-                        MemoryLocation::CpuToGpu,
-                    )?;
-                    if !bytes.is_empty() {
-                        stg.write_mapped(0, bytes)?;
-                    }
-                    let dst = GpuBuffer::new(
-                        Arc::clone(&self.device),
-                        label,
-                        sz,
-                        vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
-                        MemoryLocation::GpuOnly,
-                    )?;
-                    pending_copies.push((stg.handle, dst.handle, sz));
-                    stages.push(stg);
-                    Ok(dst)
-                };
-
-                let bvh_buf = prep_gpu_buf(
-                    &format!("DagBvh_{}", mesh.name),
-                    bytemuck::cast_slice(&baked.bvh_nodes),
-                )?;
-                let groups_buf = prep_gpu_buf(
-                    &format!("DagGrp_{}", mesh.name),
-                    bytemuck::cast_slice(&baked.groups),
-                )?;
-                let meshlets_buf = prep_gpu_buf(
-                    &format!("DagMsh_{}", mesh.name),
-                    bytemuck::cast_slice(&baked.meshlets),
-                )?;
-                let m_verts_buf = prep_gpu_buf(
-                    &format!("DagMV_{}", mesh.name),
-                    bytemuck::cast_slice(&baked.meshlet_vertices),
-                )?;
-                let m_tris_buf = prep_gpu_buf(
-                    &format!("DagMT_{}", mesh.name),
-                    bytemuck::cast_slice(&baked.meshlet_triangles),
-                )?;
-                let (bricks_buf, cells_buf) =
-                    if !baked.voxel_bricks.is_empty() && !baked.voxel_cells.is_empty() {
-                        (
-                            Some(prep_gpu_buf(
-                                &format!("DagBrk_{}", mesh.name),
-                                bytemuck::cast_slice(&baked.voxel_bricks),
-                            )?),
-                            Some(prep_gpu_buf(
-                                &format!("DagCel_{}", mesh.name),
-                                bytemuck::cast_slice(&baked.voxel_cells),
-                            )?),
-                        )
-                    } else {
-                        (None, None)
-                    };
-
-                let bone_inf_buf = if !baked.cluster_bone_influences.is_empty() {
-                    Some(prep_gpu_buf(
-                        &format!("DagBoneInf_{}", mesh.name),
-                        bytemuck::cast_slice(&baked.cluster_bone_influences),
-                    )?)
-                } else {
-                    None
-                };
-
-                let desc = GpuClusterAsset {
-                    bvh_bda: bvh_buf.device_address,
-                    groups_bda: groups_buf.device_address,
-                    meshlets_bda: meshlets_buf.device_address,
-                    meshlet_verts_bda: m_verts_buf.device_address,
-                    meshlet_tris_bda: m_tris_buf.device_address,
-                    bricks_bda: bricks_buf.as_ref().map(|b| b.device_address).unwrap_or(0),
-                    cells_bda: cells_buf.as_ref().map(|b| b.device_address).unwrap_or(0),
-                    bone_influences_bda: bone_inf_buf.as_ref().map(|b| b.device_address).unwrap_or(0),
-                    bvh_node_count: baked.bvh_nodes.len() as u32,
-                    group_count: baked.groups.len() as u32,
-                    meshlet_count: baked.meshlets.len() as u32,
-                    bvh_depth: baked.bvh_depth,
-                    voxel_cluster_count: baked.voxel_cluster_count,
-                    root_group_start: baked.root_group_start,
-                    root_group_count: baked.root_group_count,
-                    root_max_error: baked.root_max_error,
-                };
-                let asset_desc_buf = prep_gpu_buf(
-                    &format!("DagDesc_{}", mesh.name),
-                    bytemuck::bytes_of(&desc),
-                )?;
-                // Submit ALL DAG buffer copies in ONE Dedicated Async Transfer Queue DMA batch!
-                self.device.immediate_transfer_submit(|cmd| unsafe {
-                    for &(src, dst, sz) in &pending_copies {
-                        self.device.device.cmd_copy_buffer(
-                            cmd,
-                            src,
-                            dst,
-                            &[vk::BufferCopy {
-                                src_offset: 0,
-                                dst_offset: 0,
-                                size: sz,
-                            }],
-                        );
-                    }
-                })?;
-                drop(stages);
-                self.dag_assets_baked += 1;
-                Some(GpuClusterMeshBuffers {
-                    bvh_buf,
-                    groups_buf,
-                    meshlets_buf,
-                    m_verts_buf,
-                    m_tris_buf,
-                    bricks_buf,
-                    cells_buf,
-                    bone_inf_buf,
-                    asset_desc_buf,
-                    has_voxel_bricks: baked.has_voxel_bricks,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let ca_bda = cluster
-            .as_ref()
-            .map(|c| c.asset_desc_buf.device_address)
-            .unwrap_or(0);
         let mesh_idx = self.next_mesh_idx;
         self.next_mesh_idx += 1;
         let mut mesh_flags = 0u32;
         if use_u16 {
             mesh_flags |= MESH_FLAG_INDEX_U16;
         }
-        if allow_voxels {
-            mesh_flags |= MESH_FLAG_VOXEL_DAG;
-        }
-        let has_cluster = cluster.is_some();
         self.pending_mesh_uploads.push((
             mesh_idx,
             GpuMeshTableEntry {
                 vertex_bda: v_bda,
                 skin_verts_bda: s_bda,
                 index_bda: i_bda,
-                cluster_asset_bda: ca_bda,
+                cluster_asset_bda: 0,
                 mesh_flags,
                 index_count: count,
             },
@@ -2524,17 +2488,18 @@ impl GpuSceneCache {
         self.meshes.insert(
             id,
             GpuMeshBuffers {
-                vertex_buf,
+                vertex_buf: Some(vertex_buf),
                 skin_buf,
-                index_buf,
+                index_buf: Some(index_buf),
                 index_type,
                 index_count: count,
                 mesh_idx,
-                bvh_depth,
-                cluster,
+                bvh_depth: 1,
+                dag_asset_id: None,
+                has_voxel_bricks: false,
             },
         );
-        Ok(Some((mesh_idx, i_handle, index_type, count, has_cluster, bvh_depth)))
+        Ok(Some((mesh_idx, i_handle, index_type, count, false, 1)))
     }
 
     /// Drain newly-registered materials, mesh-table entries, and per-slot skinning matrices into
@@ -2652,6 +2617,27 @@ impl GpuSceneCache {
                 let words: &[u32] = bytemuck::cast_slice(&sbytes[..257 * 4]);
                 let cnt = (words[0] as usize).min(256);
                 self.last_svt_compact_keys.extend_from_slice(&words[1..1 + cnt]);
+            }
+            self.last_geom_feedback_requests.clear();
+            if let Ok(gbytes) = self.frame_bufs[slot]
+                .geom_feedback_compact_readback_buf
+                .read_mapped()
+                && gbytes.len() >= 513 * 8
+            {
+                let pairs: &[[u32; 2]] = bytemuck::cast_slice(&gbytes[..513 * 8]);
+                let cnt = (pairs[0][0] as usize).min(512);
+                for &[k, prio] in &pairs[1..1 + cnt] {
+                    self.last_geom_feedback_requests.push((k, prio));
+                }
+            }
+            self.last_geom_page_used_bits = [0u32; 32];
+            if let Ok(ubytes) = self.frame_bufs[slot]
+                .geom_page_used_bits_readback_buf
+                .read_mapped()
+                && ubytes.len() >= 32 * 4
+            {
+                self.last_geom_page_used_bits
+                    .copy_from_slice(bytemuck::cast_slice(&ubytes[..32 * 4]));
             }
         }
 
@@ -3074,6 +3060,12 @@ impl GpuSceneCache {
             svt_page_table_bda: self.vt.page_table_bda(),
             primary_shadow_light_idx: snapshot.primary_shadow_light_idx,
             camera_flags,
+            geom_root_pool_bda: self.geom_streaming.root_pool_bda(),
+            geom_stream_pool_bda: self.geom_streaming.stream_pool_bda(),
+            geom_feedback_hash_bda: self.frame_bufs[slot].geom_feedback_hash_buf.device_address,
+            geom_feedback_compact_bda: self.frame_bufs[slot].geom_feedback_compact_buf.device_address,
+            geom_page_used_bits_bda: self.frame_bufs[slot].geom_page_used_bits_buf.device_address,
+            assembly_transforms_bda: 0,
         };
 
         let gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);

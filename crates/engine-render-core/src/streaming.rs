@@ -57,6 +57,20 @@ pub struct GpuStreamStats {
     pub material_pixels_binned: u32,
     pub material_bin_pixels: [u32; 6],
     pub virtual_textures_registered: u32,
+    /// Real P2 Cluster-Page-Level On-Demand Virtual Geometry Streaming telemetry (`GeometryStreamingSystem`)
+    pub geom_root_pages_resident: u32,
+    pub geom_root_pages_capacity: u32,
+    pub geom_stream_pages_resident: u32,
+    pub geom_stream_pages_capacity: u32,
+    pub geom_pages_uploaded_this_frame: u32,
+    pub geom_pages_evicted_this_frame: u32,
+    pub geom_total_pages_streamed: u64,
+    pub geom_total_pages_evicted: u64,
+    pub geom_feedback_requests: u32,
+    pub geom_active_used_pages: u32,
+    pub geom_io_pending: u32,
+    pub geom_total_streamable_bytes: u64,
+    pub geom_resident_vram_bytes: u64,
 }
 
 /// Render-thread owner of the 64 MiB DMA `StagingRingBuffer` and unified GPU streaming stats.

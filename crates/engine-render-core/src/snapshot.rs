@@ -174,8 +174,16 @@ pub struct GpuCamera {
     /// Explicit index into `lights[]` for the primary shadow-casting light (`u32::MAX` = none).
     pub primary_shadow_light_idx: u32,
     pub camera_flags: u32,
+    /// P2 Real Paged Virtual Geometry Physical Pools (`GpuOnly` 64 KiB Root / 128 KiB Streaming) + Feedback!
+    pub geom_root_pool_bda: u64,
+    pub geom_stream_pool_bda: u64,
+    pub geom_feedback_hash_bda: u64,
+    pub geom_feedback_compact_bda: u64,
+    pub geom_page_used_bits_bda: u64,
+    /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[]`) for zero-flattening Nanite Assemblies!
+    pub assembly_transforms_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuCamera>() == 704);
+const _: () = assert!(std::mem::size_of::<GpuCamera>() == 752);
 
 /// Cache-line aligned 64-byte physical light matching Citadel's 7 light kinds.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

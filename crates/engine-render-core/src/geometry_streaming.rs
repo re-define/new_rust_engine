@@ -1,0 +1,1034 @@
+//! Real UE 5.7+ Cluster-Page-Level On-Demand Virtual Geometry Streaming Engine (`geometry_streaming.rs`).
+//!
+//! Eliminates full-asset cluster/vertex/index VRAM residency via:
+//! 1. **Dedicated `GpuOnly` Physical Geometry Page Pools**:
+//!    - Root Page Pool (`geom_root_pool_buf`): `512 × 64 KiB = 32 MiB` (permanently pinned root cuts)
+//!    - Streaming Page Pool (`geom_stream_pool_buf`): `512 × 128 KiB = 64 MiB` (on-demand LRU managed)
+//! 2. **Asynchronous Background `DiskIoService` + Dedicated Transfer Queue DMA**:
+//!    - Startup reads ONLY `NDAG` v10 metadata + pinned 64 KiB Root Pages (`PagedDagMetadata::load_from_file`).
+//!    - GPU BVH traversal emits deduplicated `(runtime_asset_id, resource_page_idx, priority)` requests
+//!      whenever a `MESHLET_FLAG_STREAMING_LEAF` parent cluster fails `self_px <= cut_thresh`, plus
+//!      a 1024-bit `geom_page_used_bits_buf` keep-alive bitmask marking resident streaming pages in use.
+//!    - `DiskIoService` seeks directly to `PageStreamingState.bulk_offset` on disk (with CRC32 verification)
+//!      without stalling GT or RT, and delivers `[FixupChunk || GpuGeomPagePayload]` blobs to RT.
+//! 3. **Watertight `FFixupChunk` Install / Uninstall + Zero-WAW Transfer Coalescing**:
+//!    - Enforces topological dependency ordering (`AddParentRequests` + `child_resident_count` refcounts)
+//!      so parents ALWAYS install before children and children ALWAYS evict before parents.
+//!    - `O(log N)` lazy min-heap LRU `(last_used_timeline << 8) | lod_level` evicts oldest frames first
+//!      and finest LOD leaves before coarser ancestors, gated by `PageLease::is_evictable(completed_tl)`.
+//!    - All page uploads and 4-byte `resident_page_cluster` / `MESHLET_FLAG_STREAMING_LEAF` fixups
+//!      coalesce strictly before emitting `StagingCopyCmd`s (zero overlapping Transfer WAW hazards!).
+
+use anyhow::{Context, Result};
+use ash::vk;
+use engine_assets::{
+    DiskIoService, FIXUP_FLAG_INSTALLED, FixupChunk, GpuClusterAsset, GpuGeomPageHeader,
+    GpuMeshlet, GpuPagedClusterGroup, MESHLET_FLAG_STREAMING_LEAF, PHYS_PAGE_INVALID,
+    PageReadRequest, PageStreamingState, PageTarget, PagedDagMetadata, ROOT_PAGE_BYTES,
+    STREAMING_PAGE_BYTES, decode_streaming_page_blob, pack_page_cluster,
+};
+use engine_rhi_vulkan::{GpuBuffer, StagingCopyCmd, StagingRingBuffer, VulkanDevice};
+use gpu_allocator::MemoryLocation;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Byte offset of `GpuMeshlet.flags` inside the 96-byte `GpuMeshlet` struct!
+const MESHLET_FLAGS_BYTE_OFF: usize = std::mem::offset_of!(GpuMeshlet, flags);
+/// Byte offset of `GpuPagedClusterGroup.resident_page_cluster` inside the 32-byte group struct!
+const GROUP_RESIDENT_BYTE_OFF: usize = std::mem::offset_of!(GpuPagedClusterGroup, resident_page_cluster);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GeomStreamStats {
+    pub root_pages_resident: u32,
+    pub root_pages_capacity: u32,
+    pub stream_pages_resident: u32,
+    pub stream_pages_capacity: u32,
+    pub pages_uploaded_this_frame: u32,
+    pub pages_evicted_this_frame: u32,
+    pub total_pages_streamed_in: u64,
+    pub total_pages_evicted: u64,
+    pub feedback_requests: u32,
+    pub active_used_pages: u32,
+    pub io_pending: u32,
+    pub total_streamable_bytes: u64,
+    pub resident_vram_bytes: u64,
+}
+
+struct RegisteredDagAsset {
+    _bvh_buf: GpuBuffer,
+    groups_buf: GpuBuffer,
+    _asset_desc_buf: GpuBuffer,
+    groups_cpu: Vec<GpuPagedClusterGroup>,
+    page_states: Vec<PageStreamingState>,
+    page_dependencies: Vec<u32>,
+    num_root_pages: u32,
+    num_streaming_pages: u32,
+    file_path: Option<PathBuf>,
+    in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,
+    /// Physical root-pool slot for each root page `0..num_root_pages`.
+    root_phys_slots: Vec<u32>,
+    root_fixups: Vec<FixupChunk>,
+    root_meshlets_off: Vec<u32>,
+    root_meshlet_flags: Vec<Vec<u32>>,
+    /// Maps streaming page `(page_idx - num_root_pages)` -> physical slot in `stream_pool_buf`.
+    stream_to_phys: Vec<Option<u32>>,
+    /// Prevents duplicate `DiskIoService` requests for the same streaming page while in flight.
+    stream_pending_io: Vec<bool>,
+}
+
+struct ResidentStreamingPage {
+    runtime_asset_id: u32,
+    resource_page_idx: u32,
+    lod_level: u8,
+    last_used_timeline: u64,
+    /// Number of currently-resident finer streaming pages depending on this page (UE5 `RefCount`).
+    /// Never evicted while `> 0` so children always evict strictly before parents!
+    child_resident_count: u32,
+    fixup: FixupChunk,
+    meshlets_off: u32,
+    meshlet_flags: Vec<u32>,
+}
+
+struct PendingRootUpload {
+    runtime_asset_id: u32,
+    root_page_idx: u32,
+    phys_slot: u32,
+    payload: Vec<u8>,
+}
+
+struct ReadyStreamingPage {
+    runtime_asset_id: u32,
+    resource_page_idx: u32,
+    fixup: FixupChunk,
+    payload: Vec<u8>,
+}
+
+/// Render-thread owner of the 64 KiB Root / 128 KiB Streaming `GpuOnly` Physical Geometry Page Pools,
+/// `DiskIoService`, `FFixupChunk` residency state machine, and `O(log N)` LRU page cache.
+pub struct GeometryStreamingSystem {
+    device: Arc<VulkanDevice>,
+    io: DiskIoService,
+    /// `GpuOnly` 64 KiB pinned Root Geometry Page Pool (`MAX_ROOT_PAGES × 64 KiB = 32 MiB`).
+    pub root_pool_buf: GpuBuffer,
+    /// `GpuOnly` 128 KiB on-demand Streaming Geometry Page Pool (`MAX_STREAMING_PAGES × 128 KiB = 64 MiB`).
+    pub stream_pool_buf: GpuBuffer,
+    free_root_slots: Vec<u32>,
+    free_stream_slots: Vec<u32>,
+    resident_stream: Vec<Option<ResidentStreamingPage>>,
+    /// UE5 `O(log N)` lazy min-heap LRU: `(last_used_timeline << 8) | lod_level` -> `phys_slot`.
+    lru: BinaryHeap<Reverse<(u64, u32)>>,
+    assets: Vec<RegisteredDagAsset>,
+    pending_root_uploads: VecDeque<PendingRootUpload>,
+    ready_stream_pages: Vec<ReadyStreamingPage>,
+    /// Persisted coalesced 4-byte `StagingCopyCmd` patches surviving rare StagingRingBuffer pressure.
+    deferred_word_patches: BTreeMap<(vk::Buffer, u64), u32>,
+    io_in_flight: u32,
+    pub stats: GeomStreamStats,
+}
+
+impl GeometryStreamingSystem {
+    pub const MAX_ROOT_PAGES: u32 = 512;
+    pub const MAX_STREAMING_PAGES: u32 = 512;
+    pub const MAX_REGISTERED_ASSETS: usize = 4_096;
+
+    pub fn new(device: Arc<VulkanDevice>) -> Result<Self> {
+        let io = DiskIoService::spawn().context("spawn DiskIoService for GeometryStreamingSystem")?;
+        let root_bytes = (Self::MAX_ROOT_PAGES as u64) * (ROOT_PAGE_BYTES as u64);
+        let stream_bytes = (Self::MAX_STREAMING_PAGES as u64) * (STREAMING_PAGE_BYTES as u64);
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let root_pool_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "GeomRootPagePool_64KiB_GpuOnly",
+            root_bytes,
+            usage,
+            MemoryLocation::GpuOnly,
+        )?;
+        let stream_pool_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "GeomStreamPagePool_128KiB_GpuOnly",
+            stream_bytes,
+            usage,
+            MemoryLocation::GpuOnly,
+        )?;
+        let mut free_root_slots = Vec::with_capacity(Self::MAX_ROOT_PAGES as usize);
+        for s in (0..Self::MAX_ROOT_PAGES).rev() {
+            free_root_slots.push(s);
+        }
+        let mut free_stream_slots = Vec::with_capacity(Self::MAX_STREAMING_PAGES as usize);
+        for s in (0..Self::MAX_STREAMING_PAGES).rev() {
+            free_stream_slots.push(s);
+        }
+        let mut resident_stream = Vec::with_capacity(Self::MAX_STREAMING_PAGES as usize);
+        resident_stream.resize_with(Self::MAX_STREAMING_PAGES as usize, || None);
+
+        Ok(Self {
+            device,
+            io,
+            root_pool_buf,
+            stream_pool_buf,
+            free_root_slots,
+            free_stream_slots,
+            resident_stream,
+            lru: BinaryHeap::new(),
+            assets: Vec::with_capacity(128),
+            pending_root_uploads: VecDeque::new(),
+            ready_stream_pages: Vec::new(),
+            deferred_word_patches: BTreeMap::new(),
+            io_in_flight: 0,
+            stats: GeomStreamStats {
+                root_pages_capacity: Self::MAX_ROOT_PAGES,
+                stream_pages_capacity: Self::MAX_STREAMING_PAGES,
+                ..Default::default()
+            },
+        })
+    }
+
+    #[inline]
+    pub fn root_pool_bda(&self) -> u64 {
+        self.root_pool_buf.device_address
+    }
+
+    #[inline]
+    pub fn stream_pool_bda(&self) -> u64 {
+        self.stream_pool_buf.device_address
+    }
+
+    #[inline]
+    fn lru_priority(timeline: u64, lod_level: u8) -> u64 {
+        (timeline << 8) | (lod_level as u64)
+    }
+
+    fn extract_page_meshlet_flags(payload: &[u8]) -> (u32, Vec<u32>) {
+        let hsz = std::mem::size_of::<GpuGeomPageHeader>();
+        if payload.len() < hsz {
+            return (0, Vec::new());
+        }
+        let hdr: GpuGeomPageHeader = *bytemuck::from_bytes(&payload[..hsz]);
+        let m_off = hdr.meshlets_off as usize;
+        let m_sz = std::mem::size_of::<GpuMeshlet>();
+        let mut flags = Vec::with_capacity(hdr.cluster_count as usize);
+        for c in 0..(hdr.cluster_count as usize) {
+            let off = m_off + c * m_sz + MESHLET_FLAGS_BYTE_OFF;
+            if off + 4 <= payload.len() {
+                flags.push(u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()));
+            }
+        }
+        (hdr.meshlets_off, flags)
+    }
+
+    /// Register a baked `PagedDagMetadata` asset:
+    /// - Uploads ONLY `bvh_buf`, initial `groups_buf`, and 64-byte `GpuClusterAsset` immediately
+    ///   (brand-new buffers -> zero Frame N-1 hazard!).
+    /// - Queues its pinned 64 KiB Root Page(s) onto the per-frame Transfer DMA batch (zero SyncVal hazard!)
+    ///   and leaves ALL 128 KiB Streaming Pages on disk for on-demand `DiskIoService` streaming!
+    /// Returns `(runtime_asset_id, cluster_asset_bda, has_voxel_bricks)`.
+    pub fn register_asset(
+        &mut self,
+        mesh_name: &str,
+        meta: PagedDagMetadata,
+    ) -> Result<Option<(u32, u64, bool)>> {
+        if self.assets.len() >= Self::MAX_REGISTERED_ASSETS {
+            return Ok(None);
+        }
+        let nr = meta.num_root_pages as usize;
+        if nr == 0 || self.free_root_slots.len() < nr {
+            return Ok(None);
+        }
+        let runtime_asset_id = self.assets.len() as u32;
+
+        // Allocate brand-new per-asset `GpuOnly` metadata buffers (tiny: BVH + Groups + 64B Desc!)
+        let bvh_bytes: &[u8] = bytemuck::cast_slice(&meta.bvh_nodes);
+        let grp_bytes: &[u8] = bytemuck::cast_slice(&meta.groups);
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let bvh_buf = GpuBuffer::new(
+            Arc::clone(&self.device),
+            &format!("DagBvh_{mesh_name}"),
+            bvh_bytes.len().max(16) as u64,
+            usage,
+            MemoryLocation::GpuOnly,
+        )?;
+        let groups_buf = GpuBuffer::new(
+            Arc::clone(&self.device),
+            &format!("DagGrp_{mesh_name}"),
+            grp_bytes.len().max(16) as u64,
+            usage,
+            MemoryLocation::GpuOnly,
+        )?;
+        let mut aflags = 0u32;
+        if meta.has_voxel_bricks {
+            aflags |= 1 << 0;
+        }
+        if meta.has_skin_stream {
+            aflags |= 1 << 1;
+        }
+        let desc = GpuClusterAsset {
+            bvh_bda: bvh_buf.device_address,
+            groups_bda: groups_buf.device_address,
+            bvh_node_count: meta.bvh_nodes.len() as u32,
+            group_count: meta.groups.len() as u32,
+            meshlet_count: meta.total_meshlets,
+            bvh_depth: meta.bvh_depth,
+            voxel_cluster_count: meta.voxel_cluster_count,
+            root_group_start: meta.root_group_start,
+            root_group_count: meta.root_group_count,
+            root_max_error: meta.root_max_error,
+            runtime_asset_id,
+            num_root_pages: meta.num_root_pages,
+            num_streaming_pages: meta.num_streaming_pages,
+            flags: aflags,
+        };
+        let desc_bytes = bytemuck::bytes_of(&desc);
+        let asset_desc_buf = GpuBuffer::new(
+            Arc::clone(&self.device),
+            &format!("DagDesc_{mesh_name}"),
+            desc_bytes.len() as u64,
+            usage,
+            MemoryLocation::GpuOnly,
+        )?;
+
+        // Upload brand-new per-asset metadata buffers in ONE immediate transfer batch (never aliases live buffers!)
+        let mut stg_bvh = GpuBuffer::new(
+            Arc::clone(&self.device),
+            "StageDagBvh",
+            bvh_bytes.len().max(16) as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+        if !bvh_bytes.is_empty() {
+            stg_bvh.write_mapped(0, bvh_bytes)?;
+        }
+        let mut stg_grp = GpuBuffer::new(
+            Arc::clone(&self.device),
+            "StageDagGrp",
+            grp_bytes.len().max(16) as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+        if !grp_bytes.is_empty() {
+            stg_grp.write_mapped(0, grp_bytes)?;
+        }
+        let mut stg_desc = GpuBuffer::new(
+            Arc::clone(&self.device),
+            "StageDagDesc",
+            desc_bytes.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::CpuToGpu,
+        )?;
+        stg_desc.write_mapped(0, desc_bytes)?;
+
+        self.device.immediate_transfer_submit(|cmd| unsafe {
+            let cp = |src: vk::Buffer, dst: vk::Buffer, sz: u64| {
+                self.device.device.cmd_copy_buffer(
+                    cmd,
+                    src,
+                    dst,
+                    &[vk::BufferCopy {
+                        src_offset: 0,
+                        dst_offset: 0,
+                        size: sz,
+                    }],
+                );
+            };
+            cp(stg_bvh.handle, bvh_buf.handle, bvh_buf.size);
+            cp(stg_grp.handle, groups_buf.handle, groups_buf.size);
+            cp(stg_desc.handle, asset_desc_buf.handle, asset_desc_buf.size);
+        })?;
+        drop((stg_bvh, stg_grp, stg_desc));
+
+        // Allocate pinned 64 KiB Root Pool slots and enqueue root page DMAs for next Transfer batch
+        let mut root_phys_slots = Vec::with_capacity(nr);
+        let mut root_fixups = Vec::with_capacity(nr);
+        let mut root_meshlets_off = Vec::with_capacity(nr);
+        let mut root_meshlet_flags = Vec::with_capacity(nr);
+        for (rp_idx, (fixup, mut payload)) in meta.root_pages.into_iter().enumerate() {
+            let phys_slot = self.free_root_slots.pop().unwrap();
+            // Stamp `runtime_asset_id` into page header
+            let hdr_sz = std::mem::size_of::<GpuGeomPageHeader>();
+            if payload.len() >= hdr_sz {
+                let mut hdr: GpuGeomPageHeader = *bytemuck::from_bytes(&payload[..hdr_sz]);
+                hdr.runtime_asset_id = runtime_asset_id;
+                payload[..hdr_sz].copy_from_slice(bytemuck::bytes_of(&hdr));
+            }
+            let (m_off, m_flags) = Self::extract_page_meshlet_flags(&payload);
+            root_phys_slots.push(phys_slot);
+            root_fixups.push(fixup);
+            root_meshlets_off.push(m_off);
+            root_meshlet_flags.push(m_flags);
+            self.pending_root_uploads.push_back(PendingRootUpload {
+                runtime_asset_id,
+                root_page_idx: rp_idx as u32,
+                phys_slot,
+                payload,
+            });
+        }
+
+        let streamable_bytes: u64 = meta.page_states[nr..]
+            .iter()
+            .map(|s| s.page_size as u64)
+            .sum();
+        self.stats.total_streamable_bytes += streamable_bytes;
+        self.stats.root_pages_resident += nr as u32;
+
+        let asset_bda = asset_desc_buf.device_address;
+        let has_voxels = meta.has_voxel_bricks;
+        let ns = meta.num_streaming_pages as usize;
+        self.assets.push(RegisteredDagAsset {
+            _bvh_buf: bvh_buf,
+            groups_buf,
+            _asset_desc_buf: asset_desc_buf,
+            groups_cpu: meta.groups,
+            page_states: meta.page_states,
+            page_dependencies: meta.page_dependencies,
+            num_root_pages: meta.num_root_pages,
+            num_streaming_pages: meta.num_streaming_pages,
+            file_path: meta.file_path,
+            in_memory_streaming_blobs: meta.in_memory_streaming_blobs,
+            root_phys_slots,
+            root_fixups,
+            root_meshlets_off,
+            root_meshlet_flags,
+            stream_to_phys: vec![None; ns],
+            stream_pending_io: vec![false; ns],
+        });
+
+        Ok(Some((runtime_asset_id, asset_bda, has_voxels)))
+    }
+
+    /// Touch a resident streaming page AND recursively touch all of its streaming parent dependencies
+    /// so LRU never ages a parent older than an actively rendered child page.
+    fn touch_streaming_page_and_ancestors(&mut self, phys_slot: u32, cur_tl: u64) {
+        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(8);
+        if let Some(res) = self.resident_stream.get_mut(phys_slot as usize).and_then(|o| o.as_mut()) {
+            if res.last_used_timeline < cur_tl {
+                res.last_used_timeline = cur_tl;
+                self.lru
+                    .push(Reverse((Self::lru_priority(cur_tl, res.lod_level), phys_slot)));
+                stack.push((res.runtime_asset_id, res.resource_page_idx));
+            }
+        }
+        while let Some((aid, pidx)) = stack.pop() {
+            let Some(asset) = self.assets.get(aid as usize) else {
+                continue;
+            };
+            let Some(&st) = asset.page_states.get(pidx as usize) else {
+                continue;
+            };
+            let nr = asset.num_root_pages;
+            let deps = &asset.page_dependencies
+                [st.deps_start as usize..(st.deps_start as usize + st.deps_count as usize)];
+            for &dep_p in deps {
+                if dep_p < nr {
+                    continue;
+                }
+                if let Some(dep_slot) = asset
+                    .stream_to_phys
+                    .get((dep_p - nr) as usize)
+                    .copied()
+                    .flatten()
+                    && let Some(dep_res) = self
+                        .resident_stream
+                        .get_mut(dep_slot as usize)
+                        .and_then(|o| o.as_mut())
+                    && dep_res.last_used_timeline < cur_tl
+                {
+                    dep_res.last_used_timeline = cur_tl;
+                    self.lru.push(Reverse((
+                        Self::lru_priority(cur_tl, dep_res.lod_level),
+                        dep_slot,
+                    )));
+                    stack.push((aid, dep_p));
+                }
+            }
+        }
+    }
+
+    /// Enqueue a streaming page (and recursively any missing non-root parent dependency pages at
+    /// strictly higher priority `prio + 1`, matching UE `AddParentRequests`!) onto `DiskIoService`.
+    fn request_streaming_page_with_parents(&mut self, aid: u32, req_page: u32, prio: u16, cur_tl: u64) {
+        let mut stack = vec![(req_page, prio)];
+        while let Some((p_idx, p_prio)) = stack.pop() {
+            let Some(asset) = self.assets.get_mut(aid as usize) else {
+                continue;
+            };
+            if p_idx < asset.num_root_pages {
+                continue;
+            }
+            let s_idx = (p_idx - asset.num_root_pages) as usize;
+            if s_idx >= asset.num_streaming_pages as usize {
+                continue;
+            }
+            if let Some(phys_slot) = asset.stream_to_phys[s_idx] {
+                self.touch_streaming_page_and_ancestors(phys_slot, cur_tl);
+                continue;
+            }
+            // Queue missing non-root parent dependencies FIRST at `p_prio + 1`!
+            let st = asset.page_states[p_idx as usize];
+            let nr = asset.num_root_pages;
+            let mut missing_deps = Vec::new();
+            for &dp in &asset.page_dependencies
+                [st.deps_start as usize..(st.deps_start as usize + st.deps_count as usize)]
+            {
+                if dp >= nr && asset.stream_to_phys[(dp - nr) as usize].is_none() {
+                    missing_deps.push(dp);
+                }
+            }
+            if !asset.stream_pending_io[s_idx] {
+                asset.stream_pending_io[s_idx] = true;
+                if let Some(path) = asset.file_path.clone() {
+                    self.io.submit(PageReadRequest {
+                        priority: p_prio,
+                        path,
+                        offset: st.bulk_offset,
+                        len: st.bulk_size as usize,
+                        expected_crc32: Some(st.page_crc32),
+                        target: PageTarget::GpuVirtualPage {
+                            unit_id: aid,
+                            page_in_unit: p_idx as u16,
+                        },
+                    });
+                    self.io_in_flight += 1;
+                } else if let Some(blobs) = asset.in_memory_streaming_blobs.as_ref()
+                    && let Some(raw) = blobs.get(s_idx)
+                    && let Some((fixup, payload)) =
+                        decode_streaming_page_blob(raw, st.fixup_size, st.page_size)
+                {
+                    self.ready_stream_pages.push(ReadyStreamingPage {
+                        runtime_asset_id: aid,
+                        resource_page_idx: p_idx,
+                        fixup,
+                        payload,
+                    });
+                } else {
+                    asset.stream_pending_io[s_idx] = false;
+                }
+            }
+            let parent_prio = p_prio.saturating_add(1);
+            for dp in missing_deps {
+                stack.push((dp, parent_prio));
+            }
+        }
+    }
+
+    /// Allocate a free 128 KiB streaming physical slot or evict the oldest evictable leaf page
+    /// (`child_resident_count == 0` AND `last_used_timeline <= completed_tl`) via `O(log N)` LRU.
+    fn alloc_or_evict_stream_slot(&mut self, completed_tl: u64) -> Option<(u32, Option<ResidentStreamingPage>)> {
+        if let Some(slot) = self.free_stream_slots.pop() {
+            return Some((slot, None));
+        }
+        let mut skipped_non_leaf: Vec<Reverse<(u64, u32)>> = Vec::new();
+        let mut found = None;
+        while let Some(entry @ Reverse((prio, slot))) = self.lru.pop() {
+            let Some(res) = self.resident_stream[slot as usize].as_ref() else {
+                continue;
+            };
+            if Self::lru_priority(res.last_used_timeline, res.lod_level) != prio {
+                continue; // Stale lazy-heap entry
+            }
+            if res.last_used_timeline > completed_tl {
+                // Still referenced by an in-flight GPU frame -> stop scanning newer entries!
+                skipped_non_leaf.push(entry);
+                break;
+            }
+            if res.child_resident_count > 0 {
+                // Parent page still has resident child page(s) -> keep in heap & scan next leaf!
+                skipped_non_leaf.push(entry);
+                continue;
+            }
+            let evicted = self.resident_stream[slot as usize].take().unwrap();
+            found = Some((slot, Some(evicted)));
+            break;
+        }
+        for e in skipped_non_leaf {
+            self.lru.push(e);
+        }
+        found
+    }
+
+    /// Coalesced 4-byte write helper: mutates `full_page_writes` in-place when targeting a page
+    /// being uploaded this frame, otherwise inserts into `word_patches` (guaranteed zero WAW!).
+    fn queue_u32_write(
+        root_buf: vk::Buffer,
+        stream_buf: vk::Buffer,
+        full_page_writes: &mut BTreeMap<(vk::Buffer, u64), Vec<u8>>,
+        word_patches: &mut BTreeMap<(vk::Buffer, u64), u32>,
+        dst_buf: vk::Buffer,
+        dst_off: u64,
+        val: u32,
+    ) {
+        let page_stride = if dst_buf == root_buf {
+            Some(ROOT_PAGE_BYTES as u64)
+        } else if dst_buf == stream_buf {
+            Some(STREAMING_PAGE_BYTES as u64)
+        } else {
+            None
+        };
+        if let Some(stride) = page_stride {
+            let page_base = (dst_off / stride) * stride;
+            let local_off = (dst_off - page_base) as usize;
+            if let Some(bytes) = full_page_writes.get_mut(&(dst_buf, page_base))
+                && local_off + 4 <= bytes.len()
+            {
+                bytes[local_off..local_off + 4].copy_from_slice(&val.to_le_bytes());
+                return;
+            }
+        }
+        word_patches.insert((dst_buf, dst_off), val);
+    }
+
+    /// Execute UE 5.10-style `FFixupChunk::ApplyFixups` for either Install (`uninstall = false`)
+    /// or Eviction (`uninstall = true`), updating CPU mirrors and emitting coalesced GPU patches!
+    #[allow(clippy::too_many_arguments)]
+    fn apply_page_fixups(
+        assets: &mut [RegisteredDagAsset],
+        resident_stream: &mut [Option<ResidentStreamingPage>],
+        root_buf: vk::Buffer,
+        stream_buf: vk::Buffer,
+        full_page_writes: &mut BTreeMap<(vk::Buffer, u64), Vec<u8>>,
+        word_patches: &mut BTreeMap<(vk::Buffer, u64), u32>,
+        aid: u32,
+        is_root: bool,
+        phys_slot: u32,
+        fixup: &mut FixupChunk,
+        uninstall: bool,
+    ) {
+        let grp_sz = std::mem::size_of::<GpuPagedClusterGroup>() as u64;
+        let m_sz = std::mem::size_of::<GpuMeshlet>() as u64;
+        let asset_idx = aid as usize;
+        if asset_idx >= assets.len() {
+            return;
+        }
+        let groups_handle = assets[asset_idx].groups_buf.handle;
+        let num_root = assets[asset_idx].num_root_pages;
+
+        for gf in &mut fixup.group_fixups {
+            let was_installed = (gf.flags & FIXUP_FLAG_INSTALLED) != 0;
+            if uninstall == !was_installed {
+                continue;
+            }
+            if uninstall {
+                gf.flags &= !FIXUP_FLAG_INSTALLED;
+            } else {
+                gf.flags |= FIXUP_FLAG_INSTALLED;
+            }
+
+            // 1. Part fixups: patch `GpuPagedClusterGroup[g].resident_page_cluster`
+            let ps = gf.first_part as usize;
+            let pe = (ps + gf.num_parts as usize).min(fixup.part_fixups.len());
+            for pf in &fixup.part_fixups[ps..pe] {
+                let g_idx = pf.group_idx as usize;
+                if g_idx >= assets[asset_idx].groups_cpu.len() {
+                    continue;
+                }
+                let new_val = if uninstall {
+                    PHYS_PAGE_INVALID
+                } else {
+                    pack_page_cluster(is_root, phys_slot, pf.first_local_cluster)
+                };
+                assets[asset_idx].groups_cpu[g_idx].resident_page_cluster = new_val;
+                let dst_off = (g_idx as u64) * grp_sz + (GROUP_RESIDENT_BYTE_OFF as u64);
+                Self::queue_u32_write(
+                    root_buf,
+                    stream_buf,
+                    full_page_writes,
+                    word_patches,
+                    groups_handle,
+                    dst_off,
+                    new_val,
+                );
+            }
+
+            // 2. Parent fixups: toggle `MESHLET_FLAG_STREAMING_LEAF` on parent cluster(s)!
+            let prs = gf.first_parent as usize;
+            let pre = (prs + gf.num_parents as usize).min(fixup.parent_fixups.len());
+            for par in &fixup.parent_fixups[prs..pre] {
+                let pp = par.parent_page_idx;
+                let pl = par.parent_local_cluster as usize;
+                if pp < num_root {
+                    let rp = pp as usize;
+                    let r_slot = assets[asset_idx].root_phys_slots[rp];
+                    let m_off = assets[asset_idx].root_meshlets_off[rp] as u64;
+                    if let Some(fl) = assets[asset_idx].root_meshlet_flags[rp].get_mut(pl) {
+                        if uninstall {
+                            *fl |= MESHLET_FLAG_STREAMING_LEAF;
+                        } else {
+                            *fl &= !MESHLET_FLAG_STREAMING_LEAF;
+                        }
+                        let new_fl = *fl;
+                        let dst_off = (r_slot as u64) * (ROOT_PAGE_BYTES as u64)
+                            + m_off
+                            + (pl as u64) * m_sz
+                            + (MESHLET_FLAGS_BYTE_OFF as u64);
+                        Self::queue_u32_write(
+                            root_buf,
+                            stream_buf,
+                            full_page_writes,
+                            word_patches,
+                            root_buf,
+                            dst_off,
+                            new_fl,
+                        );
+                    }
+                } else {
+                    let s_idx = (pp - num_root) as usize;
+                    if let Some(p_slot) = assets[asset_idx]
+                        .stream_to_phys
+                        .get(s_idx)
+                        .copied()
+                        .flatten()
+                        && let Some(pres) = resident_stream[p_slot as usize].as_mut()
+                        && let Some(fl) = pres.meshlet_flags.get_mut(pl)
+                    {
+                        if uninstall {
+                            *fl |= MESHLET_FLAG_STREAMING_LEAF;
+                        } else {
+                            *fl &= !MESHLET_FLAG_STREAMING_LEAF;
+                        }
+                        let new_fl = *fl;
+                        let dst_off = (p_slot as u64) * (STREAMING_PAGE_BYTES as u64)
+                            + (pres.meshlets_off as u64)
+                            + (pl as u64) * m_sz
+                            + (MESHLET_FLAGS_BYTE_OFF as u64);
+                        Self::queue_u32_write(
+                            root_buf,
+                            stream_buf,
+                            full_page_writes,
+                            word_patches,
+                            stream_buf,
+                            dst_off,
+                            new_fl,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Process retired `N - 2` GPU page requests + LRU active-use bitmask, poll `DiskIoService`,
+    /// run `FFixupChunk` install/eviction, and emit coalesced Dedicated Transfer Queue `StagingCopyCmd`s!
+    pub fn tick_streaming_and_uploads(
+        &mut self,
+        feedback_requests: &[(u32, u32)],
+        used_bits: &[u32; 32],
+        staging: &mut StagingRingBuffer,
+        cur_tl: u64,
+        completed_tl: u64,
+        max_stream_uploads: usize,
+    ) -> Result<Vec<StagingCopyCmd>> {
+        self.stats.pages_uploaded_this_frame = 0;
+        self.stats.pages_evicted_this_frame = 0;
+        self.stats.feedback_requests = feedback_requests.len() as u32;
+
+        // 1. Mark all resident streaming pages actively rendered by GPU frame `N - 2` hot in LRU!
+        let mut active_used = 0u32;
+        for (wi, &word) in used_bits.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros();
+                w &= w - 1;
+                let slot = (wi as u32) * 32 + bit;
+                if slot < Self::MAX_STREAMING_PAGES {
+                    active_used += 1;
+                    self.touch_streaming_page_and_ancestors(slot, cur_tl);
+                }
+            }
+        }
+        self.stats.active_used_pages = active_used;
+
+        // 2. Process GPU deduplicated streaming requests (with automatic parent dependency escalation!)
+        for &(req_key, raw_prio) in feedback_requests {
+            if req_key == 0 {
+                continue;
+            }
+            let raw = req_key - 1;
+            let aid = (raw >> 16) & 0xFFF;
+            let req_page = raw & 0xFFFF;
+            let prio = raw_prio.min(u16::MAX as u32 - 16) as u16;
+            self.request_streaming_page_with_parents(aid, req_page, prio, cur_tl);
+        }
+
+        // 3. Poll completed background `DiskIoService` streaming page reads!
+        for comp in self.io.poll_completed(64) {
+            self.io_in_flight = self.io_in_flight.saturating_sub(1);
+            let PageTarget::GpuVirtualPage {
+                unit_id: aid,
+                page_in_unit,
+            } = comp.target
+            else {
+                continue;
+            };
+            let p_idx = page_in_unit as u32;
+            let Some(asset) = self.assets.get_mut(aid as usize) else {
+                continue;
+            };
+            if p_idx < asset.num_root_pages {
+                continue;
+            }
+            let s_idx = (p_idx - asset.num_root_pages) as usize;
+            if s_idx >= asset.num_streaming_pages as usize {
+                continue;
+            }
+            asset.stream_pending_io[s_idx] = false;
+            if asset.stream_to_phys[s_idx].is_some() {
+                continue;
+            }
+            let st = asset.page_states[p_idx as usize];
+            if let Ok(raw) = comp.data
+                && let Some((fixup, mut payload)) =
+                    decode_streaming_page_blob(&raw, st.fixup_size, st.page_size)
+            {
+                let hsz = std::mem::size_of::<GpuGeomPageHeader>();
+                if payload.len() >= hsz {
+                    let mut hdr: GpuGeomPageHeader = *bytemuck::from_bytes(&payload[..hsz]);
+                    hdr.runtime_asset_id = aid;
+                    payload[..hsz].copy_from_slice(bytemuck::bytes_of(&hdr));
+                }
+                self.ready_stream_pages.push(ReadyStreamingPage {
+                    runtime_asset_id: aid,
+                    resource_page_idx: p_idx,
+                    fixup,
+                    payload,
+                });
+            }
+        }
+
+        // Sort ready streaming pages strictly coarse-to-fine (`resource_page_idx ASC`) so parent pages
+        // install cleanly BEFORE child pages arriving in the same frame!
+        self.ready_stream_pages
+            .sort_unstable_by_key(|r| (r.runtime_asset_id, r.resource_page_idx));
+
+        let root_handle = self.root_pool_buf.handle;
+        let stream_handle = self.stream_pool_buf.handle;
+        let mut full_page_writes: BTreeMap<(vk::Buffer, u64), Vec<u8>> = BTreeMap::new();
+        let mut word_patches: BTreeMap<(vk::Buffer, u64), u32> =
+            std::mem::take(&mut self.deferred_word_patches);
+
+        // Track remaining staging headroom conservatively so page + fixups install atomically
+        let mut avail_budget = staging.available_bytes();
+        let reserve_for_fixups = 512 * 1024u64;
+
+        // 4A. Drain mandatory pinned 64 KiB Root Pages first!
+        while let Some(front) = self.pending_root_uploads.front() {
+            let need = front.payload.len() as u64 + 4096;
+            if avail_budget < need + reserve_for_fixups {
+                break;
+            }
+            let up = self.pending_root_uploads.pop_front().unwrap();
+            avail_budget = avail_budget.saturating_sub(need);
+            let dst_off = (up.phys_slot as u64) * (ROOT_PAGE_BYTES as u64);
+            full_page_writes.insert((root_handle, dst_off), up.payload);
+
+            // Install Root Page via unified `apply_page_fixups`!
+            let aid = up.runtime_asset_id as usize;
+            let rp = up.root_page_idx as usize;
+            let mut fx = std::mem::take(&mut self.assets[aid].root_fixups[rp]);
+            Self::apply_page_fixups(
+                &mut self.assets,
+                &mut self.resident_stream,
+                root_handle,
+                stream_handle,
+                &mut full_page_writes,
+                &mut word_patches,
+                up.runtime_asset_id,
+                true,
+                up.phys_slot,
+                &mut fx,
+                false,
+            );
+            self.assets[aid].root_fixups[rp] = fx;
+            self.stats.pages_uploaded_this_frame += 1;
+        }
+
+        // 4B. Install ready 128 KiB Streaming Pages up to per-frame bandwidth budget!
+        let mut deferred_ready: Vec<ReadyStreamingPage> = Vec::new();
+        let mut stream_uploaded = 0usize;
+        let incoming = std::mem::take(&mut self.ready_stream_pages);
+        for mut ready in incoming {
+            let aid = ready.runtime_asset_id;
+            let p_idx = ready.resource_page_idx;
+            let Some(asset) = self.assets.get(aid as usize) else {
+                continue;
+            };
+            let nr = asset.num_root_pages;
+            if p_idx < nr {
+                continue;
+            }
+            let s_idx = (p_idx - nr) as usize;
+            if s_idx >= asset.num_streaming_pages as usize || asset.stream_to_phys[s_idx].is_some() {
+                continue;
+            }
+            if stream_uploaded >= max_stream_uploads {
+                deferred_ready.push(ready);
+                continue;
+            }
+            let need = ready.payload.len() as u64 + 8192;
+            if avail_budget < need + reserve_for_fixups {
+                deferred_ready.push(ready);
+                continue;
+            }
+
+            // Verify all non-root parent dependency pages are ALREADY resident!
+            let st = asset.page_states[p_idx as usize];
+            let mut deps_ok = true;
+            let mut missing_parent: Option<u32> = None;
+            let mut stream_deps: Vec<u32> = Vec::new();
+            for &dp in &asset.page_dependencies
+                [st.deps_start as usize..(st.deps_start as usize + st.deps_count as usize)]
+            {
+                if dp >= nr {
+                    if let Some(dslot) = asset.stream_to_phys[(dp - nr) as usize] {
+                        stream_deps.push(dslot);
+                    } else {
+                        deps_ok = false;
+                        missing_parent = Some(dp);
+                        break;
+                    }
+                }
+            }
+            if !deps_ok {
+                if let Some(mp) = missing_parent {
+                    self.request_streaming_page_with_parents(aid, mp, u16::MAX - 32, cur_tl);
+                }
+                deferred_ready.push(ready);
+                continue;
+            }
+
+            let Some((phys_slot, evicted_opt)) = self.alloc_or_evict_stream_slot(completed_tl)
+            else {
+                deferred_ready.push(ready);
+                continue;
+            };
+
+            // Uninstall evicted page via `FFixupChunk` BEFORE installing the new page into `phys_slot`!
+            if let Some(mut old) = evicted_opt {
+                let old_aid = old.runtime_asset_id;
+                let old_p = old.resource_page_idx;
+                Self::apply_page_fixups(
+                    &mut self.assets,
+                    &mut self.resident_stream,
+                    root_handle,
+                    stream_handle,
+                    &mut full_page_writes,
+                    &mut word_patches,
+                    old_aid,
+                    false,
+                    phys_slot,
+                    &mut old.fixup,
+                    true,
+                );
+                // Detach `old` from asset map & decrement parent dependency `child_resident_count`s!
+                if let Some(old_asset) = self.assets.get_mut(old_aid as usize) {
+                    let old_nr = old_asset.num_root_pages;
+                    if old_p >= old_nr {
+                        old_asset.stream_to_phys[(old_p - old_nr) as usize] = None;
+                    }
+                    let old_st = old_asset.page_states[old_p as usize];
+                    let old_deps: Vec<u32> = old_asset.page_dependencies[old_st.deps_start as usize
+                        ..(old_st.deps_start as usize + old_st.deps_count as usize)]
+                        .to_vec();
+                    for dp in old_deps {
+                        if dp >= old_nr
+                            && let Some(dslot) = old_asset.stream_to_phys[(dp - old_nr) as usize]
+                            && let Some(dres) = self.resident_stream[dslot as usize].as_mut()
+                        {
+                            dres.child_resident_count = dres.child_resident_count.saturating_sub(1);
+                        }
+                    }
+                }
+                self.stats.pages_evicted_this_frame += 1;
+                self.stats.total_pages_evicted += 1;
+            }
+
+            // Clear any stale 4-byte patches falling inside this reused physical page slot
+            let dst_off = (phys_slot as u64) * (STREAMING_PAGE_BYTES as u64);
+            let slot_end = dst_off + (STREAMING_PAGE_BYTES as u64);
+            word_patches.retain(|&(b, off), _| !(b == stream_handle && off >= dst_off && off < slot_end));
+
+            let (m_off, m_flags) = Self::extract_page_meshlet_flags(&ready.payload);
+            full_page_writes.insert((stream_handle, dst_off), ready.payload);
+            avail_budget = avail_budget.saturating_sub(need);
+
+            // Increment parent dependency `child_resident_count`s & register resident page!
+            for dslot in stream_deps {
+                if let Some(dres) = self.resident_stream[dslot as usize].as_mut() {
+                    dres.child_resident_count += 1;
+                }
+            }
+            self.assets[aid as usize].stream_to_phys[s_idx] = Some(phys_slot);
+
+            Self::apply_page_fixups(
+                &mut self.assets,
+                &mut self.resident_stream,
+                root_handle,
+                stream_handle,
+                &mut full_page_writes,
+                &mut word_patches,
+                aid,
+                false,
+                phys_slot,
+                &mut ready.fixup,
+                false,
+            );
+
+            self.resident_stream[phys_slot as usize] = Some(ResidentStreamingPage {
+                runtime_asset_id: aid,
+                resource_page_idx: p_idx,
+                lod_level: st.lod_level,
+                last_used_timeline: cur_tl,
+                child_resident_count: 0,
+                fixup: ready.fixup,
+                meshlets_off: m_off,
+                meshlet_flags: m_flags,
+            });
+            self.lru.push(Reverse((
+                Self::lru_priority(cur_tl, st.lod_level),
+                phys_slot,
+            )));
+            stream_uploaded += 1;
+            self.stats.pages_uploaded_this_frame += 1;
+            self.stats.total_pages_streamed_in += 1;
+        }
+        self.ready_stream_pages = deferred_ready;
+
+        // 5. Emit coalesced non-overlapping `StagingCopyCmd`s onto Dedicated Transfer Queue!
+        let mut copies = Vec::with_capacity(full_page_writes.len() + word_patches.len());
+        for ((dst_buf, dst_off), payload) in full_page_writes {
+            if let Some(alloc) = staging.allocate_and_write(&payload, 16)? {
+                copies.push(StagingCopyCmd {
+                    src_buffer: alloc.buffer,
+                    src_offset: alloc.offset,
+                    dst_buffer: dst_buf,
+                    dst_offset: dst_off,
+                    size: alloc.size,
+                });
+            }
+        }
+        for ((dst_buf, dst_off), val) in word_patches {
+            if let Some(alloc) = staging.allocate_and_write(&val.to_le_bytes(), 4)? {
+                copies.push(StagingCopyCmd {
+                    src_buffer: alloc.buffer,
+                    src_offset: alloc.offset,
+                    dst_buffer: dst_buf,
+                    dst_offset: dst_off,
+                    size: 4,
+                });
+            } else {
+                self.deferred_word_patches.insert((dst_buf, dst_off), val);
+            }
+        }
+        if !copies.is_empty() {
+            staging.mark_submitted(cur_tl);
+        }
+
+        // Update telemetry
+        let stream_res = self.resident_stream.iter().filter(|o| o.is_some()).count() as u32;
+        self.stats.stream_pages_resident = stream_res;
+        self.stats.io_pending = self.io_in_flight + (self.ready_stream_pages.len() as u32);
+        self.stats.resident_vram_bytes = (self.stats.root_pages_resident as u64)
+            * (ROOT_PAGE_BYTES as u64)
+            + (stream_res as u64) * (STREAMING_PAGE_BYTES as u64);
+
+        Ok(copies)
+    }
+}

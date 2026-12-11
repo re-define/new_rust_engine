@@ -898,6 +898,13 @@ impl StagingRingBuffer {
     pub fn mark_submitted(&mut self, timeline_value: u64) {
         self.retirements.push((timeline_value, self.head));
     }
+
+    /// Remaining free bytes in the ring buffer available before wrapping into unretired GPU reads.
+    #[inline]
+    pub fn available_bytes(&self) -> u64 {
+        self.capacity
+            .saturating_sub(self.head.saturating_sub(self.tail))
+    }
 }
 
 /// Tracks GPU frame lease for each 64 KiB physical virtual page so pages are never

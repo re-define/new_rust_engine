@@ -108,6 +108,30 @@ pub const fn align_up_usize(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
 }
 
+/// 64-byte per-asset Paged Cluster DAG BDA descriptor (`NDAG` v10), matching `GpuClusterAsset`
+/// in `shaders/common.slang`. All cluster payloads live in the shared 64 KiB Root / 128 KiB
+/// Streaming Physical Geometry Page Pools (`GpuOnly`) — zero per-asset cluster/vertex/index VRAM!
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuClusterAsset {
+    pub bvh_bda: u64,
+    pub groups_bda: u64,
+    pub bvh_node_count: u32,
+    pub group_count: u32,
+    pub meshlet_count: u32,
+    pub bvh_depth: u32,
+    pub voxel_cluster_count: u32,
+    pub root_group_start: u32,
+    pub root_group_count: u32,
+    pub root_max_error: f32,
+    pub runtime_asset_id: u32,
+    pub num_root_pages: u32,
+    pub num_streaming_pages: u32,
+    /// bit 0: HAS_VOXEL_BRICKS, bit 1: HAS_SKIN_STREAM
+    pub flags: u32,
+}
+const _: () = assert!(std::mem::size_of::<GpuClusterAsset>() == 64);
+
 /// 64-byte self-contained header at byte offset 0 of every 64 KiB Root / 128 KiB Streaming Geometry Page.
 /// Matches `GpuGeomPageHeader` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]

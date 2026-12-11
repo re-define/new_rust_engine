@@ -687,6 +687,9 @@ impl RenderModule for VisibilityGeometryModule {
         let sh_far_cl_buf = rdg.track_buffer(fb.shadow_far_clusters_buf.handle);
         let sh_near_brk_buf = rdg.track_buffer(fb.shadow_near_bricks_buf.handle);
         let sh_far_brk_buf = rdg.track_buffer(fb.shadow_far_bricks_buf.handle);
+        let geom_fb_hash_buf = rdg.track_buffer(fb.geom_feedback_hash_buf.handle);
+        let geom_fb_compact_buf = rdg.track_buffer(fb.geom_feedback_compact_buf.handle);
+        let geom_used_bits_buf = rdg.track_buffer(fb.geom_page_used_bits_buf.handle);
 
         // 0A. Persistent `GpuOnly` GPUScene Dirty-Scatter (scatters ONLY changed 96B instances!)
         if dirty_patches > 0 {
@@ -764,6 +767,39 @@ impl RenderModule for VisibilityGeometryModule {
             vec![(vsm_wanted_buf, RdgBufferUsage::TransferDst)],
             RdgPassKind::FillBuffer {
                 buffer: fb.vsm_wanted_buf.handle,
+                value: 0,
+            },
+            false,
+        );
+        rdg.add_pass_full(
+            "ClearGeomFbHashBuf",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(geom_fb_hash_buf, RdgBufferUsage::TransferDst)],
+            RdgPassKind::FillBuffer {
+                buffer: fb.geom_feedback_hash_buf.handle,
+                value: 0,
+            },
+            false,
+        );
+        rdg.add_pass_full(
+            "ClearGeomFbCompactBuf",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(geom_fb_compact_buf, RdgBufferUsage::TransferDst)],
+            RdgPassKind::FillBuffer {
+                buffer: fb.geom_feedback_compact_buf.handle,
+                value: 0,
+            },
+            false,
+        );
+        rdg.add_pass_full(
+            "ClearGeomUsedBitsBuf",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(geom_used_bits_buf, RdgBufferUsage::TransferDst)],
+            RdgPassKind::FillBuffer {
+                buffer: fb.geom_page_used_bits_buf.handle,
                 value: 0,
             },
             false,
@@ -850,6 +886,7 @@ impl RenderModule for VisibilityGeometryModule {
                     (sh_near_brk_buf, RdgBufferUsage::ComputeStorageWrite),
                     (sh_far_brk_buf, RdgBufferUsage::ComputeStorageWrite),
                     (c_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
+                    (geom_used_bits_buf, RdgBufferUsage::ComputeAtomicOverlap),
                 ],
                 RdgPassKind::Compute {
                     pipeline: env.gpu_scene.pipelines.cluster_instances,
@@ -926,6 +963,9 @@ impl RenderModule for VisibilityGeometryModule {
                     (in_buf_id, RdgBufferUsage::ComputeStorageRead),
                     (cl_cand_buf, RdgBufferUsage::ComputeStorageReadWrite),
                     (c_args_buf, RdgBufferUsage::IndirectAndComputeReadWrite),
+                    (geom_fb_hash_buf, RdgBufferUsage::ComputeAtomicOverlap),
+                    (geom_fb_compact_buf, RdgBufferUsage::ComputeAtomicOverlap),
+                    (geom_used_bits_buf, RdgBufferUsage::ComputeAtomicOverlap),
                 ];
                 if !is_last {
                     bvh_bufs.push((out_buf_id, RdgBufferUsage::ComputeStorageWrite));
@@ -1260,6 +1300,9 @@ impl RenderModule for VisibilityGeometryModule {
                         (in_buf_id, RdgBufferUsage::ComputeStorageRead),
                         (cl_def_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         (c_args_buf, RdgBufferUsage::IndirectAndComputeReadWrite),
+                        (geom_fb_hash_buf, RdgBufferUsage::ComputeAtomicOverlap),
+                        (geom_fb_compact_buf, RdgBufferUsage::ComputeAtomicOverlap),
+                        (geom_used_bits_buf, RdgBufferUsage::ComputeAtomicOverlap),
                     ];
                     if !is_last_rec {
                         rec_bufs.push((out_buf_id, RdgBufferUsage::ComputeStorageWrite));

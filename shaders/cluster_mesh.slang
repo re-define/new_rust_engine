@@ -47,16 +47,14 @@ void ms_main(
     uint vcnt = 0u;
     uint tcnt = 0u;
     GpuDrawInstance inst;
-    GpuMeshTableEntry mesh;
-    GpuClusterAsset asset;
+    uint64_t page_bda = 0ull;
+    GpuGeomPageHeader hdr;
     GpuMeshlet m;
 
     if (valid) {
         job = ((uint4*)pc.visible_clusters_bda)[slot];
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
-        mesh = instMesh(inst, cam);
-        asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
-        m = ((GpuMeshlet*)asset.meshlets_bda)[job.y];
+        fetchPagedCluster(cam, job.y, page_bda, hdr, m);
         vcnt = min(m.vertex_count, 64u);
         tcnt = min(m.triangle_count, 124u);
     }
@@ -66,19 +64,19 @@ void ms_main(
 
     float4x4 model = instModelRel(inst, cam);
     uint skin_cnt = instSkinCount(inst);
-    VertexData* raw_verts = (VertexData*)mesh.vertex_bda;
-    uint* m_verts = (uint*)asset.meshlet_verts_bda;
-    uint* m_tris = (uint*)asset.meshlet_tris_bda;
+    VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
+    uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
+    uint* page_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
 
     for (uint i = gtid.x; i < vcnt; i += 32u) {
-        uint gvi = m_verts[m.vertex_offset + i];
-        VertexData v = raw_verts[gvi];
+        uint pvi = m.vertex_offset + i;
+        VertexData v = page_verts[pvi];
         float3 local_pos = v.pos;
 
-        if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u && mesh.skin_verts_bda != 0) {
+        if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u && skin_bda != 0) {
             uint4 j;
             float4 w;
-            unpackSkinVertex(mesh.skin_verts_bda, gvi, j, w);
+            unpackSkinVertex(skin_bda, pvi, j, w);
             float wsum = w.x + w.y + w.z + w.w;
             if (wsum > 1e-4) {
                 w /= wsum;
@@ -101,7 +99,7 @@ void ms_main(
 
     uint stable_seed = instStableSeed(inst);
     for (uint t = gtid.x; t < tcnt; t += 32u) {
-        uint packed = m_tris[m.triangle_offset + t];
+        uint packed = page_tris[m.triangle_offset + t];
         tris[t] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
         ClusterPrimOut po;
         po.vis_meta = uint4(packVisDagTri(pc.pass_bit, slot, t), stable_seed, inst.material_idx, 0u);

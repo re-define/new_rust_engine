@@ -329,6 +329,15 @@ fn execute_render_frame(
         64,
     )?;
     transfer_copies.extend(vt_buf_copies);
+    let geom_buf_copies = gpu_scene.geom_streaming.tick_streaming_and_uploads(
+        &gpu_scene.last_geom_feedback_requests,
+        &gpu_scene.last_geom_page_used_bits,
+        &mut transfer.staging,
+        cur_tl,
+        completed_tl,
+        24,
+    )?;
+    transfer_copies.extend(geom_buf_copies);
 
     let gpu_fb = gpu_scene.last_gpu_feedback;
     let ca = gpu_scene.last_cluster_args;
@@ -375,6 +384,20 @@ fn execute_render_frame(
     let mb = cluster_args::STAT_MAT_BIN_PIXELS_BASE;
     st.material_bin_pixels = [ca[mb], ca[mb + 1], ca[mb + 2], ca[mb + 3], ca[mb + 4], ca[mb + 5]];
     st.virtual_textures_registered = gpu_scene.vt.len() as u32;
+    let gs = gpu_scene.geom_streaming.stats;
+    st.geom_root_pages_resident = gs.root_pages_resident;
+    st.geom_root_pages_capacity = gs.root_pages_capacity;
+    st.geom_stream_pages_resident = gs.stream_pages_resident;
+    st.geom_stream_pages_capacity = gs.stream_pages_capacity;
+    st.geom_pages_uploaded_this_frame = gs.pages_uploaded_this_frame;
+    st.geom_pages_evicted_this_frame = gs.pages_evicted_this_frame;
+    st.geom_total_pages_streamed = gs.total_pages_streamed_in;
+    st.geom_total_pages_evicted = gs.total_pages_evicted;
+    st.geom_feedback_requests = gs.feedback_requests;
+    st.geom_active_used_pages = gs.active_used_pages;
+    st.geom_io_pending = gs.io_pending;
+    st.geom_total_streamable_bytes = gs.total_streamable_bytes;
+    st.geom_resident_vram_bytes = gs.resident_vram_bytes;
 
     // 3. Reset per-worker Vulkan CommandPools for this frame slot (lock-free)
     cmd_pools.reset_frame_slot(frame_slot)?;
@@ -551,6 +574,10 @@ fn execute_render_frame(
         let ca_rb_buf = rdg.track_buffer(fb.cluster_args_readback_buf.handle);
         let svt_buf = rdg.track_buffer(fb.svt_feedback_compact_buf.handle);
         let svt_rb_buf = rdg.track_buffer(fb.svt_feedback_compact_readback_buf.handle);
+        let gfb_buf = rdg.track_buffer(fb.geom_feedback_compact_buf.handle);
+        let gfb_rb_buf = rdg.track_buffer(fb.geom_feedback_compact_readback_buf.handle);
+        let gub_buf = rdg.track_buffer(fb.geom_page_used_bits_buf.handle);
+        let gub_rb_buf = rdg.track_buffer(fb.geom_page_used_bits_readback_buf.handle);
 
         rdg.add_pass_full(
             "CopyGpuFeedbackToHost",
@@ -597,9 +624,41 @@ fn execute_render_frame(
             },
             false,
         );
+        rdg.add_pass_full(
+            "CopyGeomFeedbackCompactToHost",
+            RdgQueue::Graphics,
+            vec![],
+            vec![
+                (gfb_buf, RdgBufferUsage::TransferSrc),
+                (gfb_rb_buf, RdgBufferUsage::TransferDst),
+            ],
+            RdgPassKind::CopyBuffer {
+                src: fb.geom_feedback_compact_buf.handle,
+                dst: fb.geom_feedback_compact_readback_buf.handle,
+                size: 513 * 8,
+            },
+            false,
+        );
+        rdg.add_pass_full(
+            "CopyGeomPageUsedBitsToHost",
+            RdgQueue::Graphics,
+            vec![],
+            vec![
+                (gub_buf, RdgBufferUsage::TransferSrc),
+                (gub_rb_buf, RdgBufferUsage::TransferDst),
+            ],
+            RdgPassKind::CopyBuffer {
+                src: fb.geom_page_used_bits_buf.handle,
+                dst: fb.geom_page_used_bits_readback_buf.handle,
+                size: 32 * 4,
+            },
+            false,
+        );
         rdg.mark_external_buffer_output(fb_rb_buf);
         rdg.mark_external_buffer_output(ca_rb_buf);
         rdg.mark_external_buffer_output(svt_rb_buf);
+        rdg.mark_external_buffer_output(gfb_rb_buf);
+        rdg.mark_external_buffer_output(gub_rb_buf);
     }
 
     rdg.mark_external_output(ldr_id);

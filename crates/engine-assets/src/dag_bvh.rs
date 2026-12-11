@@ -32,7 +32,6 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
-use std::path::Path;
 
 pub const MAX_MESHLET_VERTS: usize = 64;
 pub const MAX_MESHLET_TRIS: usize = 124;
@@ -145,32 +144,8 @@ pub struct GpuVoxelCell {
 }
 const _: () = assert!(std::mem::size_of::<GpuVoxelCell>() == 16);
 
-/// 96-byte per-asset GPU BDA descriptor table (`shaders/common.slang::GpuClusterAsset`).
-/// Stores explicit contiguous root group range `[root_group_start .. root_group_start + root_group_count)`
-/// and `root_max_error` enabling exact O(1) root-cut early termination for ANY distant asset!
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-#[repr(C)]
-pub struct GpuClusterAsset {
-    pub bvh_bda: u64,
-    pub groups_bda: u64,
-    pub meshlets_bda: u64,
-    pub meshlet_verts_bda: u64,
-    pub meshlet_tris_bda: u64,
-    pub bricks_bda: u64,
-    pub cells_bda: u64,
-    pub bone_influences_bda: u64,
-    pub bvh_node_count: u32,
-    pub group_count: u32,
-    pub meshlet_count: u32,
-    pub bvh_depth: u32,
-    pub voxel_cluster_count: u32,
-    pub root_group_start: u32,
-    pub root_group_count: u32,
-    pub root_max_error: f32,
-}
-const _: () = assert!(std::mem::size_of::<GpuClusterAsset>() == 96);
-
-/// Complete baked Unified Mixed Tri+Voxel Cluster DAG + 8-Way BVH + `TSGGX` Bricks + Bone Influences!
+/// Complete baked Unified Mixed Tri+Voxel Cluster DAG + 8-Way BVH + `TSGGX` Bricks + Bone Influences
+/// (intermediate builder output consumed by `dag_paging::pack_dag_into_pages` for `NDAG` v10!).
 #[derive(Clone, Debug)]
 pub struct BakedClusterDag {
     pub bvh_nodes: Vec<GpuBvhNode>,
@@ -2692,33 +2667,8 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
     })
 }
 
-/// Magic & version for canonical offline Unified Tri+Voxel SGGX Cluster DAG archives (`.ndag` v9).
+/// Magic for canonical offline Unified Tri+Voxel SGGX Cluster DAG archives (`.ndag` v10).
 pub const DAG_BINARY_MAGIC: [u8; 4] = *b"NDAG";
-pub const DAG_BINARY_VERSION: u32 = 9;
-
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-#[repr(C)]
-struct NdagHeader {
-    magic: [u8; 4],
-    version: u32,
-    bvh_depth: u32,
-    lod_level_count: u32,
-    root_group_start: u32,
-    root_group_count: u32,
-    root_max_error: f32,
-    voxel_cluster_count: u32,
-    flags: u32,
-    payload_crc32: u32,
-    bvh_nodes_len: u32,
-    groups_len: u32,
-    meshlets_len: u32,
-    meshlet_vertices_len: u32,
-    meshlet_triangles_len: u32,
-    voxel_bricks_len: u32,
-    voxel_cells_len: u32,
-    bone_influences_len: u32,
-}
-const _: () = assert!(std::mem::size_of::<NdagHeader>() == 72);
 
 /// Canonical predicate determining whether a `MeshAsset` should be baked into a Unified Tri+Voxel Cluster DAG.
 /// Driven 100% by explicit `MeshFlags` (zero string-name heuristics!).
@@ -2735,181 +2685,6 @@ pub fn is_dag_eligible_mesh(mesh: &MeshAsset) -> bool {
 pub fn is_voxel_dag_mesh(mesh: &MeshAsset) -> bool {
     mesh.flags
         .contains(crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK)
-}
-
-/// Fast deterministic 64-bit FNV-1a content fingerprint over mesh geometry + flags + skinning + voxel mode.
-pub fn compute_mesh_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    mix(&DAG_BINARY_MAGIC);
-    mix(&DAG_BINARY_VERSION.to_le_bytes());
-    mix(&[allow_voxels as u8]);
-    mix(&mesh.flags.0.to_le_bytes());
-    mix(&(mesh.positions.len() as u64).to_le_bytes());
-    mix(&(mesh.indices.len() as u64).to_le_bytes());
-    mix(&(mesh.uvs.len() as u64).to_le_bytes());
-    mix(&(mesh.joints.len() as u64).to_le_bytes());
-    mix(&(mesh.weights.len() as u64).to_le_bytes());
-    mix(bytemuck::cast_slice(&mesh.positions));
-    mix(bytemuck::cast_slice(&mesh.indices));
-    mix(bytemuck::cast_slice(&mesh.uvs));
-    mix(bytemuck::cast_slice(&mesh.joints));
-    mix(bytemuck::cast_slice(&mesh.weights));
-    h
-}
-
-/// Pure content-addressed cache filename `dag_<hash16>.ndag` so identical meshes shared across
-/// different scenes deduplicate 100% on disk with zero cross-scene misses!
-pub fn dag_cache_filename(_mesh_name: &str, hash: u64) -> String {
-    format!("dag_{hash:016x}.ndag")
-}
-
-impl BakedClusterDag {
-    /// Serialize into canonical `NDAG` v9 binary with CRC32 integrity verification (zero serde overhead).
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let payload_len = self.bvh_nodes.len() * std::mem::size_of::<GpuBvhNode>()
-            + self.groups.len() * std::mem::size_of::<GpuClusterGroup>()
-            + self.meshlets.len() * std::mem::size_of::<GpuMeshlet>()
-            + self.meshlet_vertices.len() * std::mem::size_of::<u32>()
-            + self.meshlet_triangles.len() * std::mem::size_of::<u32>()
-            + self.voxel_bricks.len() * std::mem::size_of::<GpuVoxelBrick>()
-            + self.voxel_cells.len() * std::mem::size_of::<GpuVoxelCell>()
-            + self.cluster_bone_influences.len() * std::mem::size_of::<u32>();
-
-        let mut out = Vec::with_capacity(std::mem::size_of::<NdagHeader>() + payload_len);
-        out.resize(std::mem::size_of::<NdagHeader>(), 0);
-        out.extend_from_slice(bytemuck::cast_slice(&self.bvh_nodes));
-        out.extend_from_slice(bytemuck::cast_slice(&self.groups));
-        out.extend_from_slice(bytemuck::cast_slice(&self.meshlets));
-        out.extend_from_slice(bytemuck::cast_slice(&self.meshlet_vertices));
-        out.extend_from_slice(bytemuck::cast_slice(&self.meshlet_triangles));
-        out.extend_from_slice(bytemuck::cast_slice(&self.voxel_bricks));
-        out.extend_from_slice(bytemuck::cast_slice(&self.voxel_cells));
-        out.extend_from_slice(bytemuck::cast_slice(&self.cluster_bone_influences));
-
-        let payload_crc32 = crate::crc32(&out[std::mem::size_of::<NdagHeader>()..]);
-        let hdr = NdagHeader {
-            magic: DAG_BINARY_MAGIC,
-            version: DAG_BINARY_VERSION,
-            bvh_depth: self.bvh_depth,
-            lod_level_count: self.lod_level_count,
-            root_group_start: self.root_group_start,
-            root_group_count: self.root_group_count,
-            root_max_error: self.root_max_error,
-            voxel_cluster_count: self.voxel_cluster_count,
-            flags: if self.has_voxel_bricks { 1 } else { 0 },
-            payload_crc32,
-            bvh_nodes_len: self.bvh_nodes.len() as u32,
-            groups_len: self.groups.len() as u32,
-            meshlets_len: self.meshlets.len() as u32,
-            meshlet_vertices_len: self.meshlet_vertices.len() as u32,
-            meshlet_triangles_len: self.meshlet_triangles.len() as u32,
-            voxel_bricks_len: self.voxel_bricks.len() as u32,
-            voxel_cells_len: self.voxel_cells.len() as u32,
-            bone_influences_len: self.cluster_bone_influences.len() as u32,
-        };
-        out[..std::mem::size_of::<NdagHeader>()].copy_from_slice(bytemuck::bytes_of(&hdr));
-        out
-    }
-
-    /// Deserialize & verify CRC32 from canonical `NDAG` v9 bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let hdr_sz = std::mem::size_of::<NdagHeader>();
-        if bytes.len() < hdr_sz {
-            return None;
-        }
-        let hdr: NdagHeader = *bytemuck::try_from_bytes(&bytes[..hdr_sz]).ok()?;
-        if hdr.magic != DAG_BINARY_MAGIC || hdr.version != DAG_BINARY_VERSION {
-            return None;
-        }
-        let payload = &bytes[hdr_sz..];
-        if crate::crc32(payload) != hdr.payload_crc32 {
-            return None;
-        }
-
-        let mut cur = 0usize;
-        fn read_vec<T: Pod>(payload: &[u8], cur: &mut usize, count: u32) -> Option<Vec<T>> {
-            let nbytes = (count as usize).checked_mul(std::mem::size_of::<T>())?;
-            let end = cur.checked_add(nbytes)?;
-            if end > payload.len() {
-                return None;
-            }
-            let slice = &payload[*cur..end];
-            *cur = end;
-            let mut v = vec![T::zeroed(); count as usize];
-            bytemuck::cast_slice_mut(&mut v).copy_from_slice(slice);
-            Some(v)
-        }
-
-        let bvh_nodes = read_vec::<GpuBvhNode>(payload, &mut cur, hdr.bvh_nodes_len)?;
-        let groups = read_vec::<GpuClusterGroup>(payload, &mut cur, hdr.groups_len)?;
-        let meshlets = read_vec::<GpuMeshlet>(payload, &mut cur, hdr.meshlets_len)?;
-        let meshlet_vertices = read_vec::<u32>(payload, &mut cur, hdr.meshlet_vertices_len)?;
-        let meshlet_triangles = read_vec::<u32>(payload, &mut cur, hdr.meshlet_triangles_len)?;
-        let voxel_bricks = read_vec::<GpuVoxelBrick>(payload, &mut cur, hdr.voxel_bricks_len)?;
-        let voxel_cells = read_vec::<GpuVoxelCell>(payload, &mut cur, hdr.voxel_cells_len)?;
-        let cluster_bone_influences = read_vec::<u32>(payload, &mut cur, hdr.bone_influences_len)?;
-        if cur != payload.len() {
-            return None;
-        }
-
-        Some(Self {
-            bvh_nodes,
-            bvh_depth: hdr.bvh_depth,
-            groups,
-            meshlets,
-            meshlet_vertices,
-            meshlet_triangles,
-            voxel_bricks,
-            voxel_cells,
-            cluster_bone_influences,
-            lod_level_count: hdr.lod_level_count,
-            root_group_start: hdr.root_group_start,
-            root_group_count: hdr.root_group_count,
-            root_max_error: hdr.root_max_error,
-            voxel_cluster_count: hdr.voxel_cluster_count,
-            has_voxel_bricks: (hdr.flags & 1) != 0,
-            cluster_child_group: vec![u32::MAX; hdr.meshlets_len as usize],
-            group_lod_levels: vec![0; hdr.groups_len as usize],
-        })
-    }
-}
-
-/// Load a pre-baked `.ndag` v9 from `cache_dir` (zero runtime QEM/SGGX raytracing!) or bake & persist it atomically.
-/// Returns `(dag, cache_hit)`.
-pub fn load_or_bake_mesh_dag_bvh(
-    mesh: &MeshAsset,
-    allow_voxels: bool,
-    cache_dir: Option<&Path>,
-) -> Option<(BakedClusterDag, bool)> {
-    let hash = compute_mesh_dag_hash(mesh, allow_voxels);
-    if let Some(dir) = cache_dir {
-        let path = dir.join(dag_cache_filename(&mesh.name, hash));
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Some(dag) = BakedClusterDag::from_bytes(&bytes)
-        {
-            return Some((dag, true));
-        }
-        let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
-        if std::fs::create_dir_all(dir).is_ok() {
-            let tmp = dir.join(format!("{}.tmp", dag_cache_filename(&mesh.name, hash)));
-            let raw = dag.to_bytes();
-            if std::fs::write(&tmp, &raw).is_ok() {
-                if std::fs::rename(&tmp, &path).is_err() {
-                    let _ = std::fs::write(&path, &raw);
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-        }
-        return Some((dag, false));
-    }
-    let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
-    Some((dag, false))
 }
 
 #[cfg(test)]
@@ -2975,30 +2750,23 @@ mod tests {
             assert_eq!(occ64.count_ones(), b.cell_count);
             assert!((b.joint_idx as usize) < FOLIAGE_BONE_COUNT);
         }
-
-        // Verify canonical NDAG v9 binary serialization + CRC32 tamper detection + disk cache roundtrip!
-        let mut raw = dag.to_bytes();
-        let decoded = BakedClusterDag::from_bytes(&raw).expect("decode NDAG v9");
-        assert_eq!(decoded.bvh_nodes.len(), dag.bvh_nodes.len());
-        assert_eq!(decoded.groups.len(), dag.groups.len());
-        assert_eq!(decoded.root_group_start, dag.root_group_start);
-        assert_eq!(decoded.root_group_count, dag.root_group_count);
-        assert_eq!(decoded.root_max_error, dag.root_max_error);
-        assert_eq!(decoded.meshlets.len(), dag.meshlets.len());
-        assert_eq!(decoded.voxel_bricks.len(), dag.voxel_bricks.len());
-        assert_eq!(decoded.voxel_cells.len(), dag.voxel_cells.len());
-        assert_eq!(decoded.cluster_bone_influences.len(), dag.cluster_bone_influences.len());
-        let last_idx = raw.len() - 1;
-        raw[last_idx] ^= 0xFF;
-        assert!(BakedClusterDag::from_bytes(&raw).is_none(), "tampered CRC must reject");
-
-        let tmp_dir = std::env::temp_dir().join("new_rust_engine_ndag_test");
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        let (d1, hit1) = load_or_bake_mesh_dag_bvh(&sphere, true, Some(&tmp_dir)).unwrap();
-        assert!(!hit1, "first load should miss and bake");
-        let (d2, hit2) = load_or_bake_mesh_dag_bvh(&sphere, true, Some(&tmp_dir)).unwrap();
-        assert!(hit2, "second load should hit .ndag offline cache");
-        assert_eq!(d1.meshlets.len(), d2.meshlets.len());
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        // Verify exact DAG parent-cluster <-> child-group dependency links!
+        let mut covered_non_root = vec![false; dag.root_group_start as usize];
+        for (cid, &cg) in dag.cluster_child_group.iter().enumerate() {
+            if cg != u32::MAX {
+                let pg = dag.meshlets[cid].group_idx as usize;
+                assert!(
+                    dag.group_lod_levels[pg] > dag.group_lod_levels[cg as usize],
+                    "parent group LOD must strictly exceed child group LOD"
+                );
+                if (cg as usize) < covered_non_root.len() {
+                    covered_non_root[cg as usize] = true;
+                }
+            }
+        }
+        assert!(
+            covered_non_root.iter().all(|&c| c),
+            "every non-root DAG group must have at least one parent cluster"
+        );
     }
 }
