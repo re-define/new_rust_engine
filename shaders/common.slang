@@ -9,7 +9,7 @@
 // Descriptor Set 0 (global long-lived BindlessHeap):
 //   binding 0: SampledImage2D[]
 //   binding 1: StorageImage2D[] (RWTexture2D)
-//   binding 2: SamplerState[]   (0=linear, 1=nearest, 2=shadow_cmp)
+//   binding 2: SamplerState[]   (0=linear_repeat_aniso, 1=nearest_clamp, 2=linear_clamp_aniso_svt, 3=linear_clamp)
 
 [[vk::binding(0, 0)]] Texture2D<float4> gTextures[];
 [[vk::binding(1, 0)]] RWTexture2D<float4> gStorageImages[];
@@ -65,7 +65,7 @@ struct GpuCamera {
     uint64_t mesh_table_bda;   // Persistent `GpuMeshTableEntry[4096]`
     uint64_t prev_models_bda;  // Dynamic-only `GpuPrevModel[]`
     uint64_t page_residency_bda;// Streaming `.pages` unit residency bitmask (`uint[1024]`)
-    uint64_t _cam_pad0;
+    uint64_t svt_page_table_bda;// Real collision-free mip-pyramid SVT Page Table (`u32[65536]`)
 };
 
 struct GpuLight {

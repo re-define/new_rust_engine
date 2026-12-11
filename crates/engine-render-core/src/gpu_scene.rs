@@ -9,19 +9,17 @@ use crate::snapshot::{
     INST_FLAG_CLUSTER_LOD, MESH_FLAG_INDEX_U16, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
     pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
-use crate::virtual_texture::{
-    VT_FLAG_NORMAL_MAP, VT_FLAG_SRGB, VT_FLAG_SURFACE_PALETTE, VirtualTextureSystem,
-};
+use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
 use ash::vk;
 use engine_assets::{
     AssetRegistry, GpuClusterAsset, GpuMaterialParamCollection, MaterialAsset, MeshAsset,
-    is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh,
+    TextureUsage, is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh,
 };
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_rhi_vulkan::{
-    BindlessHeap, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd, StagingRingBuffer,
-    TransientMemoryHeap, VulkanDevice, align_up_u64,
+    BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
+    StagingRingBuffer, TransientMemoryHeap, VulkanDevice, align_up_u64,
 };
 use gpu_allocator::MemoryLocation;
 use std::collections::{HashMap, HashSet};
@@ -1488,6 +1486,7 @@ impl GpuSceneCache {
     pub fn new(
         device: Arc<VulkanDevice>,
         bindless: Arc<BindlessHeap>,
+        deletions: Arc<DeferredDeletionQueue>,
         width: u32,
         height: u32,
         dag_cache_dir: Option<PathBuf>,
@@ -1497,7 +1496,12 @@ impl GpuSceneCache {
         let vtex_cache_dir = dag_cache_dir
             .as_ref()
             .and_then(|d| d.parent().map(|p| p.join("baked_vtex")));
-        let vt = VirtualTextureSystem::new(Arc::clone(&device), Arc::clone(&bindless), vtex_cache_dir)?;
+        let vt = VirtualTextureSystem::new(
+            Arc::clone(&device),
+            Arc::clone(&bindless),
+            deletions,
+            vtex_cache_dir,
+        )?;
 
         let mesh_table_buf = GpuBuffer::new(
             Arc::clone(&device),
@@ -2586,8 +2590,6 @@ impl GpuSceneCache {
         assets: &AssetRegistry,
         taa_blend: f32,
         denoise_mode: u32,
-        svt_page_table_bda: u64,
-        svt_residency_mip_bias: f32,
         page_residency_bda: u64,
     ) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
@@ -2601,11 +2603,12 @@ impl GpuSceneCache {
                     &bytes[..std::mem::size_of::<GpuFeedbackPacket>()],
                 );
             }
+            let args_bytes = std::mem::size_of_val(&self.last_cluster_args);
             if let Ok(cbytes) = self.frame_bufs[slot].cluster_args_readback_buf.read_mapped()
-                && cbytes.len() >= 512
+                && cbytes.len() >= args_bytes
             {
                 self.last_cluster_args
-                    .copy_from_slice(bytemuck::cast_slice(&cbytes[..576]));
+                    .copy_from_slice(bytemuck::cast_slice(&cbytes[..args_bytes]));
             }
             self.last_svt_compact_keys.clear();
             if let Ok(sbytes) = self.frame_bufs[slot]
@@ -2632,31 +2635,31 @@ impl GpuSceneCache {
             }
             if let Some(m) = assets.get(item.material) {
                 let albedo_vt = match m.albedo_tex {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SRGB)?,
+                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
                     None => u32::MAX,
                 };
                 let palette_vt = match m.surface_palette_tex {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SURFACE_PALETTE)?,
+                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::LutPalette)?,
                     None => u32::MAX,
                 };
                 let normal_vt = match m.normal_tex {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_NORMAL_MAP)?,
+                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::NormalMap)?,
                     None => u32::MAX,
                 };
                 let orm_vt = match m.orm_tex {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, 0)?,
+                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::LinearData)?,
                     None => u32::MAX,
                 };
                 let detail_a_vt = match m.detail_tex_a {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SRGB)?,
+                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
                     None => u32::MAX,
                 };
                 let detail_b_vt = match m.detail_tex_b {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SRGB)?,
+                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
                     None => u32::MAX,
                 };
                 let detail_c_vt = match m.detail_tex_c {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, VT_FLAG_SRGB)?,
+                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
                     None => u32::MAX,
                 };
                 let mat_slot = if let Some(s) = existing_slot {
@@ -2999,15 +3002,16 @@ impl GpuSceneCache {
             mesh_table_bda,
             prev_models_bda: self.frame_bufs[slot].prev_models_buf.device_address,
             page_residency_bda,
-            _cam_pad0: 0,
+            svt_page_table_bda: self.vt.page_table_bda(),
         };
 
         let gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);
         let vis64_bda = self.targets.vis64_buf.device_address;
         let shading_mask_bda = self.targets.shading_mask_buf.device_address;
         let vt_table_bda = self.vt.table_bda();
+        let svt_page_table_bda = self.vt.page_table_bda();
         let mat_table_bda = self.material_table_buf.device_address;
-        self.mpc.misc_globals[2] = svt_residency_mip_bias;
+        self.mpc.misc_globals[2] = self.vt.stats.residency_mip_bias;
         self.mpc.misc_globals[3] = (snapshot.frame_index & 0x3F) as f32;
         self.mpc_buf.write_mapped(0, bytemuck::bytes_of(&self.mpc))?;
         let mpc_bda = self.mpc_buf.device_address;

@@ -104,13 +104,13 @@ impl RenderThread {
                     let gpu_scene = GpuSceneCache::new(
                         Arc::clone(&device),
                         Arc::clone(&bindless),
+                        Arc::clone(&deletions),
                         width,
                         height,
                         dag_cache_dir,
                     )?;
                     let vstreamer = GpuVirtualPageStreamer::new(
                         Arc::clone(&device),
-                        &bindless,
                         VirtualStreamBudget::default(),
                     )?;
                     let rhi = RhiThread::spawn(
@@ -338,12 +338,10 @@ fn execute_render_frame(
         assets,
         config.taa_blend,
         config.denoise_mode as u32,
-        vstreamer.svt_page_table.device_address,
-        vstreamer.residency_mip_bias,
         vstreamer.page_residency_bda(),
     )?;
 
-    // 2. Tick 64 KiB GPU Virtual Geometry, Async BC7/BC5 Texture Uploads & Real 2D SVT Atlas Streaming!
+    // 2. Tick 64 KiB GPU Virtual Geometry, Async Direct Textures & Real Compressed BC7/BC5 SVT Streaming!
     let completed_tl = device.completed_graphics_timeline()?;
     let cur_tl = device
         .graphics_timeline_value
@@ -369,30 +367,20 @@ fn execute_render_frame(
     let scene_copies =
         gpu_scene.drain_gpu_scene_transfers(frame_slot, &mut vstreamer.staging, cur_tl)?;
     transfer_copies.extend(scene_copies);
-    // Drain async BC7/BC5/RGBA8 texture mip-chain uploads (ZERO `immediate_submit()` stalls!)
-    let mut image_copies = gpu_scene
-        .vt
-        .drain_async_uploads(&mut vstreamer.staging, cur_tl)?;
-    let svt_budget = vstreamer
-        .budget
-        .max_upload_pages_per_frame
-        .saturating_sub(transfer_copies.len() as u32)
-        .max(12);
-    let svt_keys: &[u32] = if !gpu_scene.last_svt_compact_keys.is_empty() {
-        &gpu_scene.last_svt_compact_keys
-    } else {
-        gpu_fb.svt_tile_keys()
-    };
-    let svt_img_copies = vstreamer.tick_svt_feedback(
-        svt_keys,
-        gpu_fb.svt_feedback_count(),
-        assets,
-        &gpu_scene.vt,
+    // Drain async direct textures + real compressed BC7/BC5 SVT tiles + atomic GpuOnly Page Table updates!
+    let (vt_buf_copies, image_copies) = gpu_scene.vt.tick_svt_feedback_and_uploads(
+        &gpu_scene.last_svt_compact_keys,
+        &mut vstreamer.staging,
         cur_tl,
         completed_tl,
-        svt_budget,
+        64,
     )?;
-    image_copies.extend(svt_img_copies);
+    transfer_copies.extend(vt_buf_copies);
+    vstreamer.stats.svt_tiles_resident = gpu_scene.vt.stats.tiles_resident;
+    vstreamer.stats.svt_tiles_uploaded_this_frame = gpu_scene.vt.stats.tiles_uploaded_this_frame;
+    vstreamer.stats.svt_cache_hits = gpu_scene.vt.stats.cache_hits;
+    vstreamer.stats.svt_feedback_requests = gpu_scene.vt.stats.feedback_unique_requests;
+    vstreamer.stats.svt_residency_mip_bias = gpu_scene.vt.stats.residency_mip_bias;
     vstreamer.stats.frustum_visible = gpu_fb.frustum_visible();
     vstreamer.stats.hiz_culled_pass1 = gpu_fb.hiz_culled_pass1();
     vstreamer.stats.hiz_recovered_pass2 = gpu_fb.hiz_recovered_pass2();

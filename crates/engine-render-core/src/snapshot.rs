@@ -145,8 +145,9 @@ pub struct GpuCamera {
     pub mesh_table_bda: u64,
     pub prev_models_bda: u64,
     pub page_residency_bda: u64,
-    pub _cam_pad0: u64,
+    pub svt_page_table_bda: u64,
 }
+const _: () = assert!(std::mem::size_of::<GpuCamera>() == 688);
 
 /// Cache-line aligned 64-byte physical light matching Citadel's 7 light kinds.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -286,14 +287,8 @@ impl GpuFeedbackPacket {
     pub fn vsm_pool_used(&self) -> u32 {
         self.raw[9]
     }
-    pub fn svt_feedback_count(&self) -> u32 {
-        self.raw[10]
-    }
     pub fn cluster_demand_count(&self) -> u32 {
         self.raw[11]
-    }
-    pub fn svt_tile_keys(&self) -> &[u32] {
-        &self.raw[12..28]
     }
     pub fn cluster_unit_mask(&self) -> [u32; 4] {
         [self.raw[28], self.raw[29], self.raw[30], self.raw[31]]

@@ -473,10 +473,10 @@ pub fn generate_bark_pbr_textures(
             let n = Vec3::new((hl - hr) * 3.2, (hu - hd) * 3.2, 1.0).normalize();
 
             let i = (y * s + x) * 4;
-            // Dark weathered conifer bark crevices -> warm reddish-brown outer scales
-            alb[i] = ((0.16 + 0.24 * h) * 255.0).clamp(0.0, 255.0) as u8;
-            alb[i + 1] = ((0.11 + 0.17 * h) * 255.0).clamp(0.0, 255.0) as u8;
-            alb[i + 2] = ((0.08 + 0.11 * h) * 255.0).clamp(0.0, 255.0) as u8;
+            // Dark weathered conifer bark crevices -> warm reddish-brown outer scales (true sRGB)
+            alb[i] = engine_assets::linear_to_srgb_u8(0.16 + 0.24 * h);
+            alb[i + 1] = engine_assets::linear_to_srgb_u8(0.11 + 0.17 * h);
+            alb[i + 2] = engine_assets::linear_to_srgb_u8(0.08 + 0.11 * h);
             alb[i + 3] = 255;
 
             nrm[i] = ((n.x * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0) as u8;
@@ -492,7 +492,6 @@ pub fn generate_bark_pbr_textures(
             orm[i + 3] = 255;
         }
     }
-    let _ = Quat::IDENTITY;
     (
         TextureAsset { name: format!("{prefix}_bark_alb"), width: s as u32, height: s as u32, srgb: true, rgba8: alb },
         TextureAsset { name: format!("{prefix}_bark_nor"), width: s as u32, height: s as u32, srgb: false, rgba8: nrm },

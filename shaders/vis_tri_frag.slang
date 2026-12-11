@@ -35,14 +35,14 @@ void fs_main(ClusterVisFragIn inp) {
         discard;
     }
 
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.z];
     if (mat.pbr_params.z > 0.0 && mat.tex_slots.x != 0xFFFFFFFFu) {
-        if (vtSampleAlpha(pc.vt_table_bda, mat.tex_slots.x, inp.uv) < mat.pbr_params.z) {
+        if (vtSampleAlpha(cam, pc.vt_table_bda, mat.tex_slots.x, inp.uv) < mat.pbr_params.z) {
             discard;
         }
     }
 
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
         uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
         InterlockedMax(vis64[px.y * cam.screen_and_counts.x + px.x], packVis64(inp.clip_pos.z, inp.vis_meta.x));

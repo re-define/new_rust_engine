@@ -420,16 +420,16 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             float snow_scale   = mpc.terrain_scales.z;
 
             float3 base_rock = (mat.tex_slots.x != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf.vt_table_bda, mat.tex_slots.x, abs_wp, ddx_wp, ddy_wp, tw, rock_scale)
+                ? vtSampleTriplanarGrad(vf, cam, mat.tex_slots.x, abs_wp, ddx_wp, ddy_wp, tw, rock_scale, px, frame_idx, svt_mip_bias, 3u)
                 : float3(0.24, 0.25, 0.28);
             float3 snow_col = (mat.extra_slots.x != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf.vt_table_bda, mat.extra_slots.x, abs_wp, ddx_wp, ddy_wp, tw, snow_scale)
+                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.x, abs_wp, ddx_wp, ddy_wp, tw, snow_scale, px, frame_idx, svt_mip_bias, 4u)
                 : float3(0.84, 0.88, 0.94);
             float3 red_cliff = (mat.extra_slots.y != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf.vt_table_bda, mat.extra_slots.y, abs_wp, ddx_wp, ddy_wp, tw, rock_scale * 0.9)
+                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.y, abs_wp, ddx_wp, ddy_wp, tw, rock_scale * 0.9, px, frame_idx, svt_mip_bias, 5u)
                 : float3(0.46, 0.14, 0.10);
             float3 forest_col = (mat.extra_slots.z != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf.vt_table_bda, mat.extra_slots.z, abs_wp, ddx_wp, ddy_wp, tw, ground_scale)
+                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.z, abs_wp, ddx_wp, ddy_wp, tw, ground_scale, px, frame_idx, svt_mip_bias, 6u)
                 : float3(0.14, 0.17, 0.11);
 
             float macro_n = fbm2(abs_wp.xz * 0.0042 + float2(3.1, 7.4));
@@ -465,11 +465,11 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
 
             if (mat.tex_slots.z != 0xFFFFFFFFu) {
                 float n_str = lerp(mpc.terrain_snow.w, 0.24, snow_mask);
-                wn = vtSampleTriplanarNormalGrad(vf.vt_table_bda, mat.tex_slots.z, abs_wp, ddx_wp, ddy_wp, wn, tw, rock_scale, n_str);
+                wn = vtSampleTriplanarNormalGrad(vf, cam, mat.tex_slots.z, abs_wp, ddx_wp, ddy_wp, wn, tw, rock_scale, n_str, px, frame_idx, svt_mip_bias, 7u);
             }
         } else {
             if (mat.tex_slots.x != 0xFFFFFFFFu) {
-                albedo *= vtSampleColorGrad(vf, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
+                albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
             }
             float grid = sin(world_pos.x * 1.8) * sin(world_pos.z * 1.8);
             albedo *= (0.94 + 0.06 * grid);
@@ -488,11 +488,10 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             metallic = 0.0;
         } else {
             if (mat.tex_slots.x != 0xFFFFFFFFu) {
-                albedo *= vtSampleColorGrad(vf, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
+                albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
             }
             if (mat.tex_slots.w != 0xFFFFFFFFu) {
-                GpuVtDescriptor orm_d;
-                float4 orm = vtSampleGradEx(vf, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias, false, orm_d);
+                float4 orm = vtSampleLinearGrad(vf, cam, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
                 albedo *= lerp(1.0, orm.r, 0.65);
                 roughness = clamp(roughness * orm.g, 0.08, 0.98);
             }
@@ -500,7 +499,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             // so Triangle Meshlets and SGGX Voxel Bricks receive identical snow/frost dusting across the seam!
             float geo_ny = wn.y;
             if (mat.tex_slots.z != 0xFFFFFFFFu && !is_voxel_brick) {
-                float3 nmap = vtSampleNormalGrad(vf, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
+                float3 nmap = vtSampleNormalGrad(vf, cam, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
                 wn = perturbNormalAnalytic(wn, ddx_wp, ddy_wp, ddx_uv, ddy_uv, nmap);
             }
             if (alpine_biome) {
@@ -548,7 +547,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         }
     } else if (SHADING_BIN == SHADING_EMITTER) {
         if (mat.tex_slots.x != 0xFFFFFFFFu) {
-            albedo *= vtSampleColorGrad(vf, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
+            albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
         }
         albedo = max(albedo, mat.emissive_and_flags.rgb) * mpc.misc_globals.y;
     } else {
@@ -559,20 +558,19 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             metallic = saturate(pal_rm.y);
         } else {
             if (mat.tex_slots.x != 0xFFFFFFFFu) {
-                albedo *= vtSampleColorGrad(vf, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
+                albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
             }
             if (is_voxel_brick && mat.tex_slots.x == 0xFFFFFFFFu) {
                 albedo *= vox_ao;
             }
             if (mat.tex_slots.w != 0xFFFFFFFFu) {
-                GpuVtDescriptor orm_d;
-                float4 orm = vtSampleGradEx(vf, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias, false, orm_d);
+                float4 orm = vtSampleLinearGrad(vf, cam, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
                 albedo *= lerp(1.0, orm.r, 0.65);
                 roughness = clamp(roughness * orm.g, 0.08, 0.98);
                 metallic = saturate(metallic * orm.b);
             }
             if (mat.tex_slots.z != 0xFFFFFFFFu && !is_voxel_brick) {
-                float3 nmap = vtSampleNormalGrad(vf, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
+                float3 nmap = vtSampleNormalGrad(vf, cam, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
                 wn = perturbNormalAnalytic(wn, ddx_wp, ddy_wp, ddx_uv, ddy_uv, nmap);
             }
             if (SHADING_BIN == SHADING_PBR && alpine_biome) {

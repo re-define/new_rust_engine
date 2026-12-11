@@ -41,6 +41,6 @@ pub use snapshot::{
 };
 pub use streaming::{GpuStreamStats, GpuVirtualPageStreamer, VirtualStreamBudget};
 pub use virtual_texture::{
-    GpuVtDescriptor, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT,
-    VT_FLAG_SRGB, VT_FLAG_SURFACE_PALETTE, VirtualTextureSystem,
+    GpuVtDescriptor, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,
+    VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT, VirtualTextureSystem,
 };

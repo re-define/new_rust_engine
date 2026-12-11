@@ -20,8 +20,8 @@ mod video;
 use anyhow::Result;
 use citadel::{CitadelLightRig, build_citadel_scene};
 use engine_assets::{
-    MeshAsset, compute_mesh_dag_hash, is_dag_eligible_mesh, is_foliage_dag_mesh,
-    load_or_bake_mesh_dag_bvh,
+    MaterialAsset, MeshAsset, TextureAsset, TextureUsage, compute_mesh_dag_hash,
+    is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh, load_or_compress_texture,
 };
 use engine_render_core::CameraSnapshot;
 use engine_runtime::{
@@ -217,9 +217,12 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
 
     let t_all = Instant::now();
     let baked_dir = assets_root.join("baked_dag");
+    let vtex_dir = assets_root.join("baked_vtex");
     std::fs::create_dir_all(&baked_dir)?;
-    println!("=== NewRustEngine Offline Unified SGGX DAG Baker (--bake-dags) ===");
-    println!("Output Dir: {}", baked_dir.display());
+    std::fs::create_dir_all(&vtex_dir)?;
+    println!("=== NewRustEngine Offline Unified SGGX DAG + Compressed SVT (.vtex v2) Baker ===");
+    println!("DAG Dir : {}", baked_dir.display());
+    println!("VTEX Dir: {}", vtex_dir.display());
 
     let mut seen_hashes: HashSet<u64> = HashSet::new();
     let mut total_baked = 0u32;
@@ -227,6 +230,8 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
     let mut total_foliage_dags = 0u32;
     let mut total_bricks = 0u64;
     let mut total_cells = 0u64;
+    let mut total_vtex_baked = 0u32;
+    let mut total_vtex_hits = 0u32;
 
     for scene in [SceneKind::Kovir, SceneKind::Skybridge, SceneKind::Citadel] {
         let t_scene = Instant::now();
@@ -277,6 +282,41 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
             }
         });
 
+        // Pre-bake `.vtex` v2 compressed tiled SVT / direct BC7/BC5 caches for all referenced textures!
+        let mut tex_jobs: Vec<(std::sync::Arc<TextureAsset>, TextureUsage)> = Vec::new();
+        let mut seen_tex_usage: HashSet<(u64, TextureUsage)> = HashSet::new();
+        for (_, mat) in engine.assets.iter::<MaterialAsset>() {
+            let slots: [(Option<_>, TextureUsage); 7] = [
+                (mat.albedo_tex, TextureUsage::Color),
+                (mat.surface_palette_tex, TextureUsage::LutPalette),
+                (mat.normal_tex, TextureUsage::NormalMap),
+                (mat.orm_tex, TextureUsage::LinearData),
+                (mat.detail_tex_a, TextureUsage::Color),
+                (mat.detail_tex_b, TextureUsage::Color),
+                (mat.detail_tex_c, TextureUsage::Color),
+            ];
+            for (opt_h, usage) in slots {
+                if let Some(th) = opt_h
+                    && seen_tex_usage.insert((th.id.0, usage))
+                    && let Some(tex) = engine.assets.get(th)
+                {
+                    tex_jobs.push((tex, usage));
+                }
+            }
+        }
+        let mut sv_baked = 0u32;
+        let mut sv_hits = 0u32;
+        for (tex, usage) in &tex_jobs {
+            let (_, hit) = load_or_compress_texture(tex, *usage, true, Some(&vtex_dir));
+            if hit {
+                sv_hits += 1;
+            } else {
+                sv_baked += 1;
+            }
+        }
+        total_vtex_baked += sv_baked;
+        total_vtex_hits += sv_hits;
+
         let sb = scene_baked.load(Ordering::Relaxed);
         let sh = scene_hits.load(Ordering::Relaxed);
         let sf = scene_fol.load(Ordering::Relaxed);
@@ -288,7 +328,7 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
         total_bricks += sbr;
         total_cells += scl;
         println!(
-            "  [{:<34}] {:3} unique DAGs ({:3} freshly baked, {:3} cache hits) | {:2} SGGX Foliage DAGs ({} bricks, {} cells) in {:.2}s",
+            "  [{:<34}] {:3} unique DAGs ({:3} baked, {:3} hits) | {:2} SGGX ({} brk, {} cell) | {:2} VTEX ({} baked, {} hits) in {:.2}s",
             scene.label(),
             work.len(),
             sb,
@@ -296,6 +336,9 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
             sf,
             sbr,
             scl,
+            tex_jobs.len(),
+            sv_baked,
+            sv_hits,
             t_scene.elapsed().as_secs_f32(),
         );
     }
@@ -324,10 +367,12 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
         }
     }
     println!(
-        "=== Offline Bake Complete in {:.2}s | Fresh: {} | Cache Hits: {} | Foliage SGGX DAGs: {} ({} bricks, {} cells) ===",
+        "=== Offline Bake Complete in {:.2}s | DAG Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} ({} brk, {} cell) ===",
         t_all.elapsed().as_secs_f32(),
         total_baked,
         total_hits,
+        total_vtex_baked,
+        total_vtex_hits,
         total_foliage_dags,
         total_bricks,
         total_cells,

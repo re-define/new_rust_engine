@@ -81,14 +81,14 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
 
 [shader("fragment")]
 void fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.z];
     if (pc.outline_pass == 0u && mat.pbr_params.z > 0.0 && mat.tex_slots.x != 0xFFFFFFFFu) {
-        if (vtSampleAlpha(pc.vt_table_bda, mat.tex_slots.x, inp.uv) < mat.pbr_params.z) {
+        if (vtSampleAlpha(cam, pc.vt_table_bda, mat.tex_slots.x, inp.uv) < mat.pbr_params.z) {
             discard;
         }
     }
 
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     uint2 px = uint2(inp.clip_pos.xy);
     if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
         uint vis_id = (pc.outline_pass != 0u)

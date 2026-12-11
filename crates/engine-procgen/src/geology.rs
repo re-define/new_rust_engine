@@ -385,9 +385,9 @@ pub fn generate_rock_pbr_textures(
             let col = base_lo.lerp(base_hi, (h * 0.72 + edge_wear * 0.28).clamp(0.0, 1.0));
 
             let i = (y * s + x) * 4;
-            alb[i] = (col.x * 255.0).clamp(0.0, 255.0) as u8;
-            alb[i + 1] = (col.y * 255.0).clamp(0.0, 255.0) as u8;
-            alb[i + 2] = (col.z * 255.0).clamp(0.0, 255.0) as u8;
+            alb[i] = engine_assets::linear_to_srgb_u8(col.x);
+            alb[i + 1] = engine_assets::linear_to_srgb_u8(col.y);
+            alb[i + 2] = engine_assets::linear_to_srgb_u8(col.z);
             alb[i + 3] = 255;
 
             nrm[i] = ((n.x * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0) as u8;
