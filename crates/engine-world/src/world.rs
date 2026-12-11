@@ -126,6 +126,27 @@ pub struct World {
     entered_active_physics: Vec<EntityId>,
     /// Entities that left `ActiveSim` or unloaded since last drain (consumed by Runtime -> PhysicsThread).
     exited_active_physics: Vec<EntityId>,
+    /// Live count of entities tagged `WIND_ANIMATED | VOXEL_FOLIAGE` so Runtime skips foliage skinning when 0.
+    active_foliage_count: u32,
+}
+
+#[inline]
+fn is_foliage_entity(tags: EntityTags) -> bool {
+    tags.intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
+}
+
+#[inline]
+fn apply_residency_tags(tags: &mut EntityTags, active: bool) {
+    if active {
+        if tags.contains(EntityTags::PHYSICS_CAPABLE) {
+            tags.insert(EntityTags::PHYSICS_ACTIVE);
+        }
+        if tags.contains(EntityTags::HAS_SKELETON) {
+            tags.insert(EntityTags::UAF_ACTIVE);
+        }
+    } else {
+        tags.remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
+    }
 }
 
 impl World {
@@ -146,7 +167,13 @@ impl World {
             last_streaming_stats: StreamingStats::default(),
             entered_active_physics: Vec::new(),
             exited_active_physics: Vec::new(),
+            active_foliage_count: 0,
         })
+    }
+
+    #[inline]
+    pub fn has_foliage_entities(&self) -> bool {
+        self.active_foliage_count > 0
     }
 
     /// Drain streaming physics lifecycle events (`entered_active_sim`, `exited_active_sim`) emitted
@@ -294,6 +321,9 @@ impl World {
         if let Some(light) = desc.light {
             self.lights.insert(id, light);
         }
+        if is_foliage_entity(desc.tags) {
+            self.active_foliage_count = self.active_foliage_count.saturating_add(1);
+        }
         Ok(id)
     }
 
@@ -302,6 +332,14 @@ impl World {
             return;
         }
         let loc = self.locations[id.index as usize];
+        let prev_tags = block_soa::read_row(
+            self.arena.block_bytes(loc.block_id),
+            loc.row_index as usize,
+        )
+        .tags;
+        if is_foliage_entity(prev_tags) {
+            self.active_foliage_count = self.active_foliage_count.saturating_sub(1);
+        }
         let moved = block_soa::swap_remove_row(
             self.arena.block_bytes_mut(loc.block_id),
             loc.row_index as usize,
@@ -354,16 +392,7 @@ impl World {
         let loc = self.locations[id.index as usize];
         let tags = block_soa::tags_mut(self.arena.block_bytes_mut(loc.block_id));
         if let Some(t) = tags.get_mut(loc.row_index as usize) {
-            if active {
-                if t.contains(EntityTags::PHYSICS_CAPABLE) {
-                    t.insert(EntityTags::PHYSICS_ACTIVE);
-                }
-                if t.contains(EntityTags::HAS_SKELETON) {
-                    t.insert(EntityTags::UAF_ACTIVE);
-                }
-            } else {
-                t.remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
-            }
+            apply_residency_tags(t, active);
         }
     }
 
@@ -389,6 +418,14 @@ impl World {
         }
         let loc = self.locations[id.index as usize];
         let cols = block_soa::tags_mut(self.arena.block_bytes_mut(loc.block_id));
+        let prev = cols[loc.row_index as usize];
+        if is_foliage_entity(prev) != is_foliage_entity(tags) {
+            if is_foliage_entity(tags) {
+                self.active_foliage_count = self.active_foliage_count.saturating_add(1);
+            } else {
+                self.active_foliage_count = self.active_foliage_count.saturating_sub(1);
+            }
+        }
         cols[loc.row_index as usize] = tags;
     }
 
@@ -499,6 +536,9 @@ impl World {
                 .collect();
             for (id, tags) in ids {
                 if self.is_alive(id) {
+                    if is_foliage_entity(tags) {
+                        self.active_foliage_count = self.active_foliage_count.saturating_sub(1);
+                    }
                     if tags.contains(EntityTags::PHYSICS_ACTIVE)
                         || tags.contains(EntityTags::PHYSICS_CAPABLE)
                     {
@@ -512,6 +552,7 @@ impl World {
                     self.scene_graph.remove_entity(id);
                     self.names.remove(&id);
                     self.lights.remove(&id);
+                    self.bone_attachments.remove(&id);
                 }
             }
             to_recycle.push(bid);
@@ -599,17 +640,8 @@ impl World {
                         let activate = desired == ChunkResidency::ActiveSim;
                         for mut d in bp.detail_entities {
                             d.tags.insert(EntityTags::SPATIALLY_LOADED);
-                            let phys_act = activate && d.tags.contains(EntityTags::PHYSICS_CAPABLE);
-                            if phys_act {
-                                d.tags.insert(EntityTags::PHYSICS_ACTIVE);
-                            } else {
-                                d.tags.remove(EntityTags::PHYSICS_ACTIVE);
-                            }
-                            if activate && d.tags.contains(EntityTags::HAS_SKELETON) {
-                                d.tags.insert(EntityTags::UAF_ACTIVE);
-                            } else {
-                                d.tags.remove(EntityTags::UAF_ACTIVE);
-                            }
+                            apply_residency_tags(&mut d.tags, activate);
+                            let phys_act = d.tags.contains(EntityTags::PHYSICS_ACTIVE);
                             let eid = self.spawn(d)?;
                             if phys_act {
                                 self.entered_active_physics.push(eid);
@@ -629,14 +661,8 @@ impl World {
                                         self.entered_active_physics.push(row.id);
                                     }
                                 }
-                                let tags = block_soa::tags_mut(bytes);
-                                for t in tags {
-                                    if t.contains(EntityTags::PHYSICS_CAPABLE) {
-                                        t.insert(EntityTags::PHYSICS_ACTIVE);
-                                    }
-                                    if t.contains(EntityTags::HAS_SKELETON) {
-                                        t.insert(EntityTags::UAF_ACTIVE);
-                                    }
+                                for t in block_soa::tags_mut(bytes) {
+                                    apply_residency_tags(t, true);
                                 }
                             }
                         }
@@ -655,9 +681,8 @@ impl World {
                                         self.exited_active_physics.push(row.id);
                                     }
                                 }
-                                let tags = block_soa::tags_mut(bytes);
-                                for t in tags {
-                                    t.remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
+                                for t in block_soa::tags_mut(bytes) {
+                                    apply_residency_tags(t, false);
                                 }
                             }
                         }

@@ -7,7 +7,6 @@ import common;
 
 struct BloomPush {
     uint src_slot;
-    uint add_slot; // For upsample: existing mip N slot (or 0xFFFFFFFF)
     uint dst_slot;
     uint dst_w;
     uint dst_h;

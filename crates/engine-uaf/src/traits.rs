@@ -33,6 +33,8 @@ pub struct UafEvalContext<'a> {
     pub warp_targets: &'a [WarpTarget],
     pub physics: PhysicsAnimFeedback,
     pub bank: &'a MotionBank,
+    /// Bind-pose leg lengths `[[r_upper, r_lower], [l_upper, l_lower]]` derived from `SkeletonBankBinding`.
+    pub leg_bone_lengths: [[f32; 2]; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -627,7 +629,9 @@ impl AnimTrait for FootIkTrait {
                 .unwrap_or(0.0);
             let total_adjust = (crouch - ground_off * 0.65 + lock_drift * lock_w).clamp(-0.22, 0.28);
             if total_adjust.abs() > 0.005 {
-                let (d_thigh, d_knee) = Self::solve_two_bone_knee_delta(0.42, 0.42, total_adjust);
+                let [upper_len, lower_len] = ctx.leg_bone_lengths[foot_i];
+                let (d_thigh, d_knee) =
+                    Self::solve_two_bone_knee_delta(upper_len, lower_len, total_adjust);
                 if let Some(ti) = thigh_opt
                     && ti < inst.current_pose.rotations.len()
                 {
@@ -795,6 +799,7 @@ pub fn evaluate_uaf_batch_bound(
             warp_targets: &warp_targets[i],
             physics: physics[i],
             bank,
+            leg_bone_lengths: binding.leg_bone_lengths,
         };
         stack.evaluate(&ctx, inst);
         let mut scratch = [Mat4::IDENTITY; 128];
@@ -857,6 +862,7 @@ mod tests {
                 ..Default::default()
             },
             bank: &bank,
+            leg_bone_lengths: [[0.42, 0.42]; 2],
         };
         let rm = stack.evaluate(&ctx, &mut inst);
         assert!(rm.translation.y > 0.0);
@@ -900,12 +906,15 @@ mod tests {
                             ..Default::default()
                         },
                         bank: &bank,
+                        leg_bone_lengths: [[0.42, 0.42]; 2],
                     };
                     stack.evaluate(&ctx, &mut inst);
                     recent_window.push(inst.current_sample);
                     if tick >= 120 {
-                        let rk = (2.0 * inst.current_pose.rotations[14].w.abs().clamp(0.0, 1.0).acos()).to_degrees();
-                        let lk = (2.0 * inst.current_pose.rotations[18].w.abs().clamp(0.0, 1.0).acos()).to_degrees();
+                        let rk_idx = bank.leg_ik_bones[1].expect("right knee bone");
+                        let lk_idx = bank.leg_ik_bones[3].expect("left knee bone");
+                        let rk = (2.0 * inst.current_pose.rotations[rk_idx].w.abs().clamp(0.0, 1.0).acos()).to_degrees();
+                        let lk = (2.0 * inst.current_pose.rotations[lk_idx].w.abs().clamp(0.0, 1.0).acos()).to_degrees();
                         rknee_min = rknee_min.min(rk);
                         rknee_max = rknee_max.max(rk);
                         lknee_min = lknee_min.min(lk);

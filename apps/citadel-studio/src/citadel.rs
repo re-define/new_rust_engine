@@ -7,18 +7,17 @@
 //! - Full Rapier3D Physics Arena (4 Spinning Bronze Carousels, Spring Chutes, 40 Dynamic Bodies)
 //! - 160 Silver-Wolf Animated NPCs driven by Mover 2.0 + UAF (Kimodo Motion Matching + SkewWarp).
 
-use crate::day_night::{CelestialFrame, sample_celestial};
+use crate::scene_common::{Lcg, SceneLightRig, load_clod_raw};
 use anyhow::Result;
 use engine_assets::{
     ColliderShape, MaterialAsset, MaterialFlags, MeshAsset, ShadingModel, TextureAsset,
     gltf_loader::{load_gltf_scene, load_image_texture},
-    load_clod_v2, merge_foliage_wood_canopy, primitives, skin_foliage_mesh,
-    skin_foliage_mesh_in_bounds,
+    merge_foliage_wood_canopy, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
-use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
+use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_mover::MoverComponent;
 use engine_physics::{BodyKind, PhysicsBodySpawn};
-use engine_runtime::{EngineRuntime, NpcAgent, runtime::TurntableRecord};
+use engine_runtime::{EngineRuntime, NpcAgent, PropRespawnBounds, runtime::TurntableRecord};
 use engine_uaf::{MotionBank, UafInstance, WarpTarget};
 use engine_world::{ChunkBlueprint, EntitySpawnDesc, LightComponent};
 use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
@@ -26,21 +25,6 @@ use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::path::Path;
 use std::sync::Arc;
-
-/// Deterministic PRNG matching `render_lab` foliage scattering.
-struct Lcg(u64);
-impl Lcg {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32)
-    }
-    fn signed(&mut self) -> f32 {
-        self.next_f32() * 2.0 - 1.0
-    }
-}
 
 pub fn estate_ground_height(x: f32, z: f32) -> f32 {
     let r = (x * x + z * z).sqrt();
@@ -54,60 +38,6 @@ pub fn estate_ground_height(x: f32, z: f32) -> f32 {
         + 1.6 * (z * 0.043 - x * 0.019).cos()
         + 0.85 * (x * 0.075).sin() * (z * 0.068).cos();
     blend * hills.max(0.0)
-}
-
-pub struct CitadelLightRig {
-    pub sun_entity: EntityId,
-    pub sky_fill_entity: EntityId,
-    pub uplight_entities: Vec<EntityId>,
-    pub beacon_entities: Vec<(EntityId, bool /* warm */)>,
-    pub hour: f32,
-    pub cycle_seconds: f32,
-}
-
-impl CitadelLightRig {
-    pub fn update_day_night(
-        &mut self,
-        engine: &mut EngineRuntime,
-        dt: f32,
-    ) -> CelestialFrame {
-        if let Some(ov) = engine.hour_override {
-            self.hour = ov;
-        } else if engine.day_cycle_enabled {
-            self.hour = (self.hour + 24.0 * dt / self.cycle_seconds).rem_euclid(24.0);
-        }
-        let cel = sample_celestial(self.hour);
-
-        // Update Sun/Moon key directional light entity
-        let sun_rot = LightComponent::aiming_rotation(-cel.key_toward_sky);
-        engine
-            .world
-            .set_world_transform(self.sun_entity, DVec3::ZERO, sun_rot, None);
-        if let Some(l) = engine.world.lights.get_mut(&self.sun_entity) {
-            l.color = cel.key_color;
-            l.intensity = 2.15 * cel.key_intensity_scale;
-        }
-
-        // Update Zenith Sky Fill light entity
-        if let Some(l) = engine.world.lights.get_mut(&self.sky_fill_entity) {
-            l.color = cel.sky_fill_color;
-            l.intensity = 0.44 * cel.sky_fill_intensity_scale;
-        }
-
-        // Modulate 4 Central Spire Uplights & 16 Runic Obelisk Beacon Point Light entities
-        for &u in &self.uplight_entities {
-            if let Some(l) = engine.world.lights.get_mut(&u) {
-                l.intensity = 34.0 * cel.beacon_intensity_scale;
-            }
-        }
-        for &(b, warm) in &self.beacon_entities {
-            if let Some(l) = engine.world.lights.get_mut(&b) {
-                let base = if warm { 26.0 } else { 24.0 };
-                l.intensity = base * cel.beacon_intensity_scale;
-            }
-        }
-        cel
-    }
 }
 
 /// Citadel architectural 8-material UV LUT palette
@@ -131,7 +61,13 @@ pub fn build_citadel_scene(
     engine: &mut EngineRuntime,
     assets_root: &Path,
     npc_count: usize,
-) -> Result<CitadelLightRig> {
+) -> Result<SceneLightRig> {
+    engine.prop_respawn_bounds = Some(PropRespawnBounds {
+        min_y: -16.0,
+        max_abs_x: 96.0,
+        max_abs_z: 260.0,
+        respawn_anchor: DVec3::new(0.0, 5.5, 0.0),
+    });
     let reg = Arc::clone(&engine.assets);
 
     // 1. Materials & Citadel Architectural UV LUT (Gold/Bronze/Marble/Basalt/Jade/Limestone/Porphyry/Sapphire)
@@ -320,13 +256,11 @@ pub fn build_citadel_scene(
     );
 
     // 2. Load ALL 10 pre-cooked Citadel `.clod` v2 assets!
-    let load_clod_raw = |file: &str| -> Result<MeshAsset> {
-        let path = assets_root.join("citadel").join(file);
-        let arc = load_clod_v2(&path)?;
-        Ok(arc.mesh)
+    let load_citadel_clod = |file: &str| -> Result<MeshAsset> {
+        load_clod_raw(&assets_root.join("citadel").join(file))
     };
     let load_clod = |name: &str, file: &str| -> Result<AssetHandle<MeshAsset>> {
-        let mesh = load_clod_raw(file)?;
+        let mesh = load_citadel_clod(file)?;
         Ok(reg.insert_named(name, mesh))
     };
 
@@ -336,8 +270,8 @@ pub fn build_citadel_scene(
     let m_shrine = load_clod("clod::shrine", "sanctuary_shrine.clod")?;
     let m_medallion = load_clod("clod::medallion", "relief_medallion.clod")?;
 
-    let mut banyan_wood_m = load_clod_raw("sacred_banyan_wood.clod")?;
-    let mut banyan_canopy_m = load_clod_raw("sacred_banyan_canopy.clod")?;
+    let mut banyan_wood_m = load_citadel_clod("sacred_banyan_wood.clod")?;
+    let mut banyan_canopy_m = load_citadel_clod("sacred_banyan_canopy.clod")?;
     let (b_miny, b_maxy, b_maxr) = [&banyan_wood_m, &banyan_canopy_m]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -353,8 +287,8 @@ pub fn build_citadel_scene(
     let m_banyan_wood = reg.insert_named("clod::banyan_wood", banyan_wood_m);
     let m_banyan_canopy = reg.insert_named("clod::banyan_canopy", banyan_canopy_m);
 
-    let mut pine_wood_m = load_clod_raw("imperial_pine_wood.clod")?;
-    let mut pine_canopy_m = load_clod_raw("imperial_pine_canopy.clod")?;
+    let mut pine_wood_m = load_citadel_clod("imperial_pine_wood.clod")?;
+    let mut pine_canopy_m = load_citadel_clod("imperial_pine_canopy.clod")?;
     let (p_miny, p_maxy, p_maxr) = [&pine_wood_m, &pine_canopy_m]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -370,7 +304,7 @@ pub fn build_citadel_scene(
     let m_pine_wood = reg.insert_named("clod::pine_wood", pine_wood_m);
     let m_pine_canopy = reg.insert_named("clod::pine_canopy", pine_canopy_m);
 
-    let mut fern_m = load_clod_raw("blossom_fern.clod")?;
+    let mut fern_m = load_citadel_clod("blossom_fern.clod")?;
     fern_m.flags |= engine_assets::MeshFlags::ALLOW_VOXEL_FALLBACK;
     skin_foliage_mesh(&mut fern_m);
     let m_fern = reg.insert_named("clod::fern", fern_m);
@@ -550,7 +484,7 @@ pub fn build_citadel_scene(
                 name: format!("Obelisk Crystal {ring}-{k}"),
                 world_position: tip.as_dvec3(),
                 scale: Vec3::splat(0.56),
-                tags: EntityTags::VISIBLE | EntityTags::EMITTER | EntityTags::SPATIALLY_LOADED,
+                tags: EntityTags::VISIBLE | EntityTags::SPATIALLY_LOADED,
                 mesh: m_sphere.id,
                 material: emit_mat.id,
                 ..Default::default()
@@ -613,11 +547,7 @@ pub fn build_citadel_scene(
         let dragon_rot = Quat::from_rotation_y(FRAC_PI_2 - angle);
         let dragon_base = pos + Vec3::Y * 1.68 - dragon_rot * (dragon_pivot * dragon_scale);
         let d_mat = if i % 2 == 1 { mat_dragon_jade } else { mat_dragon_bronze };
-        let d_tags = if i % 2 == 1 {
-            static_clod | EntityTags::TOON_SHADING
-        } else {
-            static_clod
-        };
+        let d_tags = static_clod;
         for inst in &dragon_gltf.instances {
             let full = Mat4::from_scale_rotation_translation(Vec3::splat(dragon_scale), dragon_rot, dragon_base)
                 * inst.transform;
@@ -1124,8 +1054,7 @@ pub fn build_citadel_scene(
                     | EntityTags::UAF_ACTIVE
                     | EntityTags::MOVER_ENABLED
                     | EntityTags::MOTION_MATCHING
-                    | EntityTags::MOTION_WARPING
-                    | EntityTags::TOON_SHADING,
+                    | EntityTags::MOTION_WARPING,
                 mesh: primary.mesh.id,
                 material: primary.material.id,
                 skeleton: skel_id,
@@ -1145,8 +1074,7 @@ pub fn build_citadel_scene(
                         | EntityTags::MOVABLE
                         | EntityTags::SPATIALLY_LOADED
                         | EntityTags::HAS_SKELETON
-                        | EntityTags::UAF_ACTIVE
-                        | EntityTags::TOON_SHADING,
+                        | EntityTags::UAF_ACTIVE,
                     mesh: sub.mesh.id,
                     material: sub.material.id,
                     skeleton: skel_id,
@@ -1236,13 +1164,15 @@ pub fn build_citadel_scene(
     }
 
     // Sync submesh children with parent NPCs each frame via helper in main loop
-    Ok(CitadelLightRig {
+    Ok(SceneLightRig {
         sun_entity,
         sky_fill_entity,
         uplight_entities,
         beacon_entities,
-        hour: 15.8, // Golden Hour opening vista matching config/citadel.json!
+        hour: 15.8, // Golden Hour opening vista!
         cycle_seconds: 72.0,
+        video_cycle_multiplier: 3.6,
+        min_video_cycle_seconds: 30.0,
     })
 }
 

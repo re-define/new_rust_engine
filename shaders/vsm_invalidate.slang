@@ -27,13 +27,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[i];
     if (instIsTombstone(inst)) return;
 
-    // Static geometry & rooted wind-swaying conifers stay on Static Slice 0; ONLY moving entities
-    // and animated characters invalidate Dynamic Slice 1!
+    // Static geometry and rooted static-skin instances (`INST_FLAG_VSM_STATIC_SKIN`) stay on Static Slice 0;
+    // ONLY moving transforms and dynamic skinned characters invalidate Dynamic Slice 1!
     uint flags = instFlags(inst);
-    bool casts_shadow = (flags & 16u) != 0u;
-    bool is_foliage = (flags & 1u) != 0u;
+    bool casts_shadow = (flags & INST_FLAG_CAST_SHADOW_NEAR) != 0u;
+    bool vsm_static_skin = (flags & INST_FLAG_VSM_STATIC_SKIN) != 0u;
     bool is_dynamic = (inst.prev_model_idx != 0xFFFFFFFFu)
-        || ((inst.skin_offset != 0xFFFFFFFFu) && !is_foliage);
+        || ((inst.skin_offset != 0xFFFFFFFFu) && !vsm_static_skin);
     if (!casts_shadow || !is_dynamic) return;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;

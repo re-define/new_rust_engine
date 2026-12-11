@@ -300,7 +300,7 @@ fn execute_render_frame(
 
     let t0 = Instant::now();
 
-    // 1. Upload frame Camera / VSM Clipmap / Instances / 64B Lights / Skin Matrices / WorldSurface
+    // 1. Upload frame Camera / VSM Clipmap / Instances / 64B Lights / Skin Matrices / Atmosphere / WorldSurface
     //    AND collect zero-stall retired `N - 2` GPU->CPU feedback (Hi-Z, VSM, SVT, DAG)!
     gpu_scene.prepare_frame(
         frame_slot,
@@ -308,6 +308,7 @@ fn execute_render_frame(
         assets,
         config.taa_blend,
         config.denoise_mode as u32,
+        config.atmosphere,
         config.world_surface,
     )?;
 

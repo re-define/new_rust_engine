@@ -13,7 +13,8 @@
 //! - 40+ Physical Light Entities spanning ALL 7 LightKind types (Directional, Point, Spot, RectArea,
 //!   DiskArea, TubeArea neon bridge strips, Hemisphere) under a continuous Golden Hour -> Night arc.
 
-use crate::citadel::{CitadelLightRig, build_citadel_surface_lut};
+use crate::citadel::build_citadel_surface_lut;
+use crate::scene_common::{Lcg, SceneLightRig, TourKey, load_clod_raw, sample_tour_spline};
 use crate::skybridge_assets::{
     MAT_BASALT, MAT_GOLD, MAT_JADE, MAT_MARBLE, MAT_SAPPHIRE, build_beveled_monolith,
     build_celestial_gyroscope_ring, build_clockwork_gear, build_floating_island,
@@ -24,13 +25,12 @@ use anyhow::Result;
 use engine_assets::{
     ColliderShape, MaterialAsset, MaterialFlags, MeshAsset, ShadingModel,
     gltf_loader::{load_gltf_scene, load_image_texture},
-    load_clod_v2, merge_foliage_wood_canopy, primitives, skin_foliage_mesh,
-    skin_foliage_mesh_in_bounds,
+    merge_foliage_wood_canopy, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_mover::MoverComponent;
 use engine_physics::{BodyKind, PhysicsBodySpawn};
-use engine_runtime::{EngineRuntime, NpcAgent, runtime::TurntableRecord};
+use engine_runtime::{EngineRuntime, NpcAgent, PropRespawnBounds, runtime::TurntableRecord};
 use engine_uaf::{MotionBank, UafInstance, WarpTarget};
 use engine_world::{ChunkBlueprint, EntitySpawnDesc, LightComponent, LightKind};
 use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
@@ -39,24 +39,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const SKYBRIDGE_TOUR_SECONDS: f32 = 32.0;
-
-struct Lcg(u64);
-impl Lcg {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TourKey {
-    t: f32,
-    eye: Vec3,
-    target: Vec3,
-}
 
 /// 6-shot 380-meter continuous fly-through from South Celestial Gate (Z=-205) to North Dragon Sanctum (Z=+205),
 /// driving live 4-state CPU chunk streaming, cross-chunk NPC migrations, domino physics, and dusk-to-night lighting.
@@ -111,30 +93,8 @@ const SKYBRIDGE_KEYS: &[TourKey] = &[
     },
 ];
 
-fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32) -> Vec3 {
-    let u2 = u * u;
-    let u3 = u2 * u;
-    0.5 * ((2.0 * p1)
-        + (-p0 + p2) * u
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
-}
-
 pub fn sample_skybridge_tour(progress: f32) -> (DVec3, DVec3) {
-    let t = progress.clamp(0.0, 1.0);
-    let last = SKYBRIDGE_KEYS.len() - 1;
-    let seg = SKYBRIDGE_KEYS
-        .windows(2)
-        .position(|w| t <= w[1].t)
-        .unwrap_or(last - 1);
-    let k0 = SKYBRIDGE_KEYS[seg.saturating_sub(1)];
-    let k1 = SKYBRIDGE_KEYS[seg];
-    let k2 = SKYBRIDGE_KEYS[(seg + 1).min(last)];
-    let k3 = SKYBRIDGE_KEYS[(seg + 2).min(last)];
-    let span = (k2.t - k1.t).max(1e-5);
-    let u = ((t - k1.t) / span).clamp(0.0, 1.0);
-    let eye = catmull_rom(k0.eye, k1.eye, k2.eye, k3.eye, u);
-    let target = catmull_rom(k0.target, k1.target, k2.target, k3.target, u);
+    let (eye, target) = sample_tour_spline(SKYBRIDGE_KEYS, progress);
     (eye.as_dvec3(), target.as_dvec3())
 }
 
@@ -143,7 +103,13 @@ pub fn build_skybridge_scene(
     engine: &mut EngineRuntime,
     assets_root: &Path,
     npc_count: usize,
-) -> Result<CitadelLightRig> {
+) -> Result<SceneLightRig> {
+    engine.prop_respawn_bounds = Some(PropRespawnBounds {
+        min_y: -16.0,
+        max_abs_x: 96.0,
+        max_abs_z: 260.0,
+        respawn_anchor: DVec3::new(0.0, 5.5, -62.0),
+    });
     let reg = Arc::clone(&engine.assets);
 
     // 1. Physical Materials (Architectural UV LUT + PBR metals + Jade Toon + Emitters + Foliage)
@@ -333,13 +299,11 @@ pub fn build_skybridge_scene(
     );
 
     // 2. Load ALL 10 high-precision `.clod` v2 assets + our 7 sculpted Skybridge meshes!
-    let load_clod_raw = |file: &str| -> Result<MeshAsset> {
-        let path = assets_root.join("citadel").join(file);
-        let arc = load_clod_v2(&path)?;
-        Ok(arc.mesh)
+    let load_sky_clod = |file: &str| -> Result<MeshAsset> {
+        load_clod_raw(&assets_root.join("citadel").join(file))
     };
     let load_clod = |name: &str, file: &str| -> Result<AssetHandle<MeshAsset>> {
-        let mesh = load_clod_raw(file)?;
+        let mesh = load_sky_clod(file)?;
         Ok(reg.insert_named(name, mesh))
     };
 
@@ -351,8 +315,8 @@ pub fn build_skybridge_scene(
 
     // Rig foliage `.clod` trees with 12-bone hierarchical Nanite Skinning (zero WPO!) AND merge
     // trunk + canopy into unified meshes whose DAG root SGGX Voxel Clusters render in `ProxyOnly`!
-    let mut banyan_wood_mesh = load_clod_raw("sacred_banyan_wood.clod")?;
-    let mut banyan_leaf_mesh = load_clod_raw("sacred_banyan_canopy.clod")?;
+    let mut banyan_wood_mesh = load_sky_clod("sacred_banyan_wood.clod")?;
+    let mut banyan_leaf_mesh = load_sky_clod("sacred_banyan_canopy.clod")?;
     let (b_miny, b_maxy, b_maxr) = [&banyan_wood_mesh, &banyan_leaf_mesh]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -368,8 +332,8 @@ pub fn build_skybridge_scene(
     let m_banyan_wood = reg.insert_named("sky::banyan_wood", banyan_wood_mesh);
     let m_banyan_leaf = reg.insert_named("sky::banyan_leaf", banyan_leaf_mesh);
 
-    let mut pine_wood_mesh = load_clod_raw("imperial_pine_wood.clod")?;
-    let mut pine_leaf_mesh = load_clod_raw("imperial_pine_canopy.clod")?;
+    let mut pine_wood_mesh = load_sky_clod("imperial_pine_wood.clod")?;
+    let mut pine_leaf_mesh = load_sky_clod("imperial_pine_canopy.clod")?;
     let (p_miny, p_maxy, p_maxr) = [&pine_wood_mesh, &pine_leaf_mesh]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -385,7 +349,7 @@ pub fn build_skybridge_scene(
     let m_pine_wood = reg.insert_named("sky::pine_wood", pine_wood_mesh);
     let m_pine_leaf = reg.insert_named("sky::pine_leaf", pine_leaf_mesh);
 
-    let mut fern_mesh = load_clod_raw("blossom_fern.clod")?;
+    let mut fern_mesh = load_sky_clod("blossom_fern.clod")?;
     fern_mesh.flags |= engine_assets::MeshFlags::ALLOW_VOXEL_FALLBACK;
     skin_foliage_mesh(&mut fern_mesh);
     let m_fern = reg.insert_named("sky::fern", fern_mesh);
@@ -514,7 +478,7 @@ pub fn build_skybridge_scene(
         let drot = Quat::from_rotation_y(yaw);
         let dbase = pos + Vec3::Y * 1.8 - drot * (d_pivot * d_scale);
         let dmat = if is_jade { mat_dragon_jade } else { mat_dragon_bronze };
-        let dtags = if is_jade { static_clod | EntityTags::TOON_SHADING } else { static_clod };
+        let dtags = static_clod;
         for inst in &dragon_gltf.instances {
             let full = Mat4::from_scale_rotation_translation(Vec3::splat(d_scale), drot, dbase) * inst.transform;
             let (sc, rt, tr) = full.to_scale_rotation_translation();
@@ -677,7 +641,7 @@ pub fn build_skybridge_scene(
                 name: format!("Deck Neon Rail Strip {idx}"),
                 world_position: DVec3::new(x as f64, 0.42, sz as f64),
                 scale: Vec3::new(0.18, 0.14, 24.0),
-                tags: EntityTags::VISIBLE | EntityTags::EMITTER | EntityTags::SPATIALLY_LOADED,
+                tags: EntityTags::VISIBLE | EntityTags::SPATIALLY_LOADED,
                 mesh: m_cube.id,
                 material: emat.id,
                 ..Default::default()
@@ -1137,7 +1101,7 @@ pub fn build_skybridge_scene(
             name: format!("Sanctum Beacon Orb {k}"),
             world_position: tip.as_dvec3(),
             scale: Vec3::splat(0.62),
-            tags: EntityTags::VISIBLE | EntityTags::EMITTER | EntityTags::SPATIALLY_LOADED,
+            tags: EntityTags::VISIBLE | EntityTags::SPATIALLY_LOADED,
             mesh: m_sphere.id,
             material: if warm { mat_emit_amber.id } else { mat_emit_cyan.id },
             ..Default::default()
@@ -1329,7 +1293,7 @@ pub fn build_skybridge_scene(
                     name: format!("Streamed Island Beacon ({gx},{gz})-{slot_idx}"),
                     world_position: beacon_pos,
                     scale: Vec3::splat(0.80),
-                    tags: EntityTags::VISIBLE | EntityTags::EMITTER | EntityTags::SPATIALLY_LOADED,
+                    tags: EntityTags::VISIBLE | EntityTags::SPATIALLY_LOADED,
                     mesh: m_sphere.id,
                     material: if is_amber { mat_emit_amber.id } else { mat_emit_cyan.id },
                     ..Default::default()
@@ -1577,8 +1541,7 @@ pub fn build_skybridge_scene(
                 | EntityTags::MOTION_MATCHING
                 | EntityTags::MOTION_WARPING
                 | EntityTags::PHYSICS_CAPABLE
-                | EntityTags::PHYSICS_ACTIVE
-                | EntityTags::TOON_SHADING;
+                | EntityTags::PHYSICS_ACTIVE;
             if is_dynamic_phys {
                 root_tags.insert(EntityTags::DYNAMIC_BODY);
             }
@@ -1634,8 +1597,7 @@ pub fn build_skybridge_scene(
                         | EntityTags::MOVABLE
                         | EntityTags::SPATIALLY_LOADED
                         | EntityTags::HAS_SKELETON
-                        | EntityTags::UAF_ACTIVE
-                        | EntityTags::TOON_SHADING,
+                        | EntityTags::UAF_ACTIVE,
                     mesh: sub.mesh.id,
                     material: sub.material.id,
                     skeleton: skel_id,
@@ -1704,12 +1666,14 @@ pub fn build_skybridge_scene(
         ..Default::default()
     })?;
 
-    Ok(CitadelLightRig {
+    Ok(SceneLightRig {
         sun_entity,
         sky_fill_entity,
         uplight_entities,
         beacon_entities,
         hour: 15.2, // Warm Golden Afternoon opening -> Sunset on Viaduct -> Starry Astral Night at North Dragon Sanctum!
         cycle_seconds: 112.0,
+        video_cycle_multiplier: 3.6,
+        min_video_cycle_seconds: 30.0,
     })
 }

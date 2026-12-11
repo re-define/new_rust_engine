@@ -2,28 +2,31 @@
 
 use anyhow::{Context, Result, ensure};
 use engine_assets::{Asset, SkeletonAsset};
-use glam::{Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
 
-/// Precomputed O(1) mapping from `SkeletonAsset` joint indices -> `MotionBank` bone channel indices.
-/// Eliminates per-frame `HashMap<&str, Quat>` construction inside `bake_skin_matrices`!
+/// Precomputed O(1) mapping from `SkeletonAsset` joint indices -> `MotionBank` bone channel indices,
+/// plus bind-pose upper/lower leg lengths derived directly from the skeleton hierarchy (zero hardcoded constants!).
 #[derive(Clone, Debug)]
 pub struct SkeletonBankBinding {
     pub joint_to_bank_bone: Vec<Option<u16>>,
     pub hip_joint_idx: Option<usize>,
+    /// Bind-pose leg segment lengths `[[r_upper, r_lower], [l_upper, l_lower]]` in meters.
+    pub leg_bone_lengths: [[f32; 2]; 2],
 }
 
 impl SkeletonBankBinding {
-    pub fn build(skeleton: &SkeletonAsset, bank_bone_names: &[String]) -> Self {
+    pub fn build(skeleton: &SkeletonAsset, bank: &MotionBank) -> Self {
+        let bank_bone_names = &bank.bone_names;
         let mut name_to_idx: HashMap<&str, u16> = HashMap::with_capacity(bank_bone_names.len());
         for (i, bname) in bank_bone_names.iter().enumerate() {
             name_to_idx.insert(bname.as_str(), i as u16);
         }
-        let joint_to_bank_bone = skeleton
+        let joint_to_bank_bone: Vec<Option<u16>> = skeleton
             .joint_names
             .iter()
             .map(|jn| name_to_idx.get(jn.as_str()).copied())
@@ -36,9 +39,43 @@ impl SkeletonBankBinding {
                 l.contains("hips") || l.contains("pelvis") || l.contains("root")
             })
             .or_else(|| (skeleton.joint_names.len() > 1).then_some(1));
+
+        // Compute global bind-pose joint positions to derive exact 2-Bone IK thigh/shin lengths!
+        let n = skeleton.joint_names.len();
+        let mut global_bind = vec![Mat4::IDENTITY; n];
+        for j in 0..n {
+            let local = skeleton.bind_local_transforms[j];
+            global_bind[j] = match skeleton.parents[j] {
+                Some(p) if (p as usize) < j => global_bind[p as usize] * local,
+                _ => local,
+            };
+        }
+        let bank_to_joint = |b: Option<usize>| -> Option<usize> {
+            let bi = b? as u16;
+            joint_to_bank_bone.iter().position(|&opt| opt == Some(bi))
+        };
+        let seg_len = |a: Option<usize>, b: Option<usize>| -> f32 {
+            if let (Some(ja), Some(jb)) = (bank_to_joint(a), bank_to_joint(b)) {
+                let pa = global_bind[ja].w_axis.truncate();
+                let pb = global_bind[jb].w_axis.truncate();
+                let d = (pb - pa).length();
+                if d > 0.08 && d < 2.5 {
+                    return d;
+                }
+            }
+            0.42
+        };
+        let [r_thigh, r_knee, l_thigh, l_knee] = bank.leg_ik_bones;
+        let [r_ankle, l_ankle] = bank.leg_ankle_bones;
+        let leg_bone_lengths = [
+            [seg_len(r_thigh, r_knee), seg_len(r_knee, r_ankle)],
+            [seg_len(l_thigh, l_knee), seg_len(l_knee, l_ankle)],
+        ];
+
         Self {
             joint_to_bank_bone,
             hip_joint_idx,
+            leg_bone_lengths,
         }
     }
 }
@@ -460,6 +497,8 @@ pub struct MotionBank {
     pub upper_body_mask: BoneMask,
     /// Semantic leg bone indices `[right_thigh, right_knee, left_thigh, left_knee]` resolved by name for 2-Bone IK.
     pub leg_ik_bones: [Option<usize>; 4],
+    /// Semantic ankle/foot bone indices `[right_ankle, left_ankle]` resolved by name for bind-pose length derivation.
+    pub leg_ankle_bones: [Option<usize>; 2],
     pub kd_tree: Option<PcaKdTree>,
     pub profile: Option<CharacterProfile>,
 }
@@ -562,8 +601,11 @@ impl MotionBank {
                 ("neck", 0.25),
             ],
         );
-        let find_bone = |needles: &[&str], side: &str| -> Option<usize> {
-            manifest.bones.iter().position(|b| {
+        let find_bone = |needles: &[&str], side: &str, exclude: Option<usize>| -> Option<usize> {
+            manifest.bones.iter().enumerate().position(|(idx, b)| {
+                if exclude == Some(idx) {
+                    return false;
+                }
                 let l = b.to_ascii_lowercase();
                 let side_ok = if side == "r" {
                     l.contains("right") || l.ends_with("_r") || l.starts_with("r_")
@@ -573,16 +615,20 @@ impl MotionBank {
                 side_ok && needles.iter().any(|k| l.contains(k))
             })
         };
-        let leg_ik_bones = [
-            find_bone(&["thigh", "upleg", "hip_r"], "r")
-                .or_else(|| (manifest.bones.len() > 13).then_some(13)),
-            find_bone(&["knee", "shin", "leg"], "r")
-                .or_else(|| (manifest.bones.len() > 14).then_some(14)),
-            find_bone(&["thigh", "upleg", "hip_l"], "l")
-                .or_else(|| (manifest.bones.len() > 17).then_some(17)),
-            find_bone(&["knee", "shin", "leg"], "l")
-                .or_else(|| (manifest.bones.len() > 18).then_some(18)),
-        ];
+        let resolve_leg_chain = |side: &str| -> (Option<usize>, Option<usize>, Option<usize>) {
+            // Works uniformly across Kimodo-SOMA (`Right leg`/`Right knee`/`Right ankle`),
+            // Mixamo (`RightUpLeg`/`RightLeg`/`RightFoot`), and UE Mannequin (`thigh_r`/`calf_r`/`foot_r`).
+            let explicit_knee = find_bone(&["knee", "shin", "calf", "lowerleg"], side, None);
+            let thigh = find_bone(&["thigh", "upleg", "upperleg"], side, explicit_knee)
+                .or_else(|| find_bone(&["leg"], side, explicit_knee));
+            let knee = explicit_knee.or_else(|| find_bone(&["leg"], side, thigh));
+            let ankle = find_bone(&["ankle", "foot"], side, None);
+            (thigh, knee, ankle)
+        };
+        let (r_thigh, r_knee, r_ankle) = resolve_leg_chain("r");
+        let (l_thigh, l_knee, l_ankle) = resolve_leg_chain("l");
+        let leg_ik_bones = [r_thigh, r_knee, l_thigh, l_knee];
+        let leg_ankle_bones = [r_ankle, l_ankle];
 
         Ok(Self {
             fps,
@@ -595,6 +641,7 @@ impl MotionBank {
             mirror_table,
             upper_body_mask,
             leg_ik_bones,
+            leg_ankle_bones,
             kd_tree,
             profile,
         })
@@ -663,20 +710,22 @@ impl MotionBank {
     }
 
     /// Check that a locomotion clip actually bends its knees dynamically across the cycle
-    /// (filters out degenerate skating clips like `run_41` while keeping `run_42`/`run_43`, `walk_*`, etc.).
+    /// using semantically resolved knee channels (`leg_ik_bones[1]` and `leg_ik_bones[3]`).
     fn clip_has_active_leg_motion(&self, range: Range<usize>) -> bool {
-        // SOMA/Silver-Wolf bank channels 14 = Right knee_0127, 18 = Left knee_0132
+        let (Some(rk_idx), Some(lk_idx)) = (self.leg_ik_bones[1], self.leg_ik_bones[3]) else {
+            return true;
+        };
         let mut rk_min = f32::MAX;
         let mut rk_max = 0.0f32;
         let mut lk_min = f32::MAX;
         let mut lk_max = 0.0f32;
         for p in &self.poses[range.start.min(self.poses.len())..range.end.min(self.poses.len())] {
-            if let Some(&q) = p.rotations.get(14) {
+            if let Some(&q) = p.rotations.get(rk_idx) {
                 let deg = (2.0 * q.w.abs().clamp(0.0, 1.0).acos()).to_degrees();
                 rk_min = rk_min.min(deg);
                 rk_max = rk_max.max(deg);
             }
-            if let Some(&q) = p.rotations.get(18) {
+            if let Some(&q) = p.rotations.get(lk_idx) {
                 let deg = (2.0 * q.w.abs().clamp(0.0, 1.0).acos()).to_degrees();
                 lk_min = lk_min.min(deg);
                 lk_max = lk_max.max(deg);

@@ -12,7 +12,7 @@ struct ShadowMaskPush {
     uint64_t vsm_mapping_bda;
     uint64_t vis64_bda;
     uint gbuf_nrm_slot;
-    uint shadow_map_slot;
+    float inv_shadow_far_res;
     uint shadow_map_far_slot;
     uint vsm_pool_slot;
     uint out_shadow_mask_slot;
@@ -204,7 +204,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     bool in_far = (uv1.x > 0.004) && (uv1.x < 0.996) && (uv1.y > 0.004) && (uv1.y < 0.996)
                   && (ndc1.z > 0.001) && (ndc1.z < 0.999);
     if (in_far) {
-        vis_far = samplePcf12(pc.shadow_map_far_slot, uv1, ndc1.z - 0.00055, rot, 1.85 / 2048.0);
+        vis_far = samplePcf12(pc.shadow_map_far_slot, uv1, ndc1.z - 0.00055, rot, 1.85 * pc.inv_shadow_far_res);
     }
 
     // 2. Continuous 5-Level Dual-Slice Cross-Page VSM + SMRT Contact-Hardening Soft Shadows!

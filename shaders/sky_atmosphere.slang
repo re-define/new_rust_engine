@@ -11,15 +11,14 @@ import common;
 
 struct SkyLutPush {
     uint64_t camera_bda;
-    uint64_t sky_sh_bda; // float4[16] L2 Spherical Harmonics + Sun Transmittance
+    uint64_t sky_sh_bda;     // float4[16] L2 Spherical Harmonics + Sun Transmittance
+    uint64_t atmosphere_bda; // GpuAtmosphereParams*
     uint transmittance_s;
     uint multiscatter_s;
     uint skyview_s;
     uint out_slot_u;
     uint width;
     uint height;
-    uint flags; // bit 0: alpine_atmosphere
-    uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<SkyLutPush> pc;
@@ -35,6 +34,13 @@ static const float  SIGMA_MIE_SCAT = 3.996e-3;
 static const float  SIGMA_MIE_EXT  = 4.440e-3;
 static const float3 GROUND_ALBEDO  = float3(0.18, 0.20, 0.22);
 static const float  SUN_IRRADIANCE = 9.8;
+
+float atmosphereGroundAltKm() {
+    if (pc.atmosphere_bda != 0) {
+        return max(((GpuAtmosphereParams*)pc.atmosphere_bda)->mist_density_and_globals.y, 0.01);
+    }
+    return 0.18;
+}
 
 float raySphereIntersectNearest(float3 ro, float3 rd, float r) {
     float b = dot(ro, rd);
@@ -276,7 +282,7 @@ void cs_skyview(uint3 tid : SV_DispatchThreadID) {
     float cos_e = cos(elev);
     float3 rd = float3(cos_e * cos(azimuth), sin(elev), cos_e * sin(azimuth));
 
-    float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + 0.18, 0.05, 20.0);
+    float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
     float3 ro = float3(0.0, ATMO_R_BOTTOM + cam_h_km, 0.0);
     float3 sun_dir = normalize(cam.sun_dir_and_hour.xyz);
     float3 moon_dir = normalize(cam.moon_dir_and_wind.xyz);
@@ -313,7 +319,7 @@ void cs_aerial(uint3 tid : SV_DispatchThreadID) {
     float z_norm = (float(slice_z) + 0.5) / 32.0;
     float dist_km = z_norm * z_norm * 32.0; // Quadratic depth distribution: 30m precision near camera up to 32km!
 
-    float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + 0.18, 0.05, 20.0);
+    float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
     float3 ro = float3(0.0, ATMO_R_BOTTOM + cam_h_km, 0.0);
     float3 sun_dir = normalize(cam.sun_dir_and_hour.xyz);
     float3 moon_dir = normalize(cam.moon_dir_and_wind.xyz);
@@ -385,7 +391,7 @@ void cs_ibl_sh(uint lane : SV_GroupIndex) {
         }
         ((float4*)pc.sky_sh_bda)[lane] = float4(sum, 1.0);
     } else if (lane == 9u) {
-        float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + 0.18, 0.05, 20.0);
+        float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
         float3 sun_t = sampleTransmittance(pc.transmittance_s, ATMO_R_BOTTOM + cam_h_km, cam.sun_dir_and_hour.y);
         ((float4*)pc.sky_sh_bda)[9] = float4(sun_t, 1.0);
     }
@@ -403,7 +409,8 @@ void cs_ibl_prefilter(uint3 tid : SV_DispatchThreadID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     uint band = tid.x / 64u;
     uint frame_idx = cam.screen_and_counts.w;
-    if (frame_idx >= 4u && (frame_idx & 3u) != band) return; // Time-sliced 1 roughness band / frame!
+    bool reset_hist = (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0u;
+    if (!reset_hist && (frame_idx & 3u) != band) return; // Time-sliced 1 roughness band / frame!
 
     uint lx = tid.x % 64u;
     uint ly = tid.y;

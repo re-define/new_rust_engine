@@ -1,5 +1,5 @@
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use engine_core::{EntityId, EntityTags};
+use engine_core::EntityId;
 use engine_jobs::{TripleBuffer, TripleReader, TripleWriter};
 use engine_render_core::DenoiseMode;
 
@@ -41,7 +41,6 @@ pub enum UiCommand {
     SetDayCycleEnabled(bool),
     SetHourOfDay(f32),
     ToggleTour(bool),
-    ToggleRenderTag { tag: EntityTags, enabled: bool },
     Shutdown,
 }
 

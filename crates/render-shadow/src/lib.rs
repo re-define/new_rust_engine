@@ -123,7 +123,7 @@ struct ShadowMaskPush {
     vsm_mapping_bda: u64,
     vis64_bda: u64,
     gbuf_nrm_slot: u32,
-    shadow_map_slot: u32,
+    inv_shadow_far_res: f32,
     shadow_map_far_slot: u32,
     vsm_pool_slot: u32,
     out_shadow_mask_slot: u32,
@@ -571,14 +571,16 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         );
 
         // 5. VSM Stage D: Continuous 5-Level VSM Physical Pool + Far-Horizon ShadowMask Resolve!
+        let smap_far_info = rdg.image_info(smap_far_id);
+        let inv_shadow_far_res = 1.0 / (smap_far_info.extent.width.max(1) as f32);
         let mask_pc = ShadowMaskPush {
             camera_bda: cam_bda,
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
             vsm_mapping_bda: env.gpu_scene.vsm_mapping_buf.device_address,
             vis64_bda,
             gbuf_nrm_slot: rdg.image_info(nrm_id).sampled_slot,
-            shadow_map_slot: rdg.image_info(smap_id).sampled_slot,
-            shadow_map_far_slot: rdg.image_info(smap_far_id).sampled_slot,
+            inv_shadow_far_res,
+            shadow_map_far_slot: smap_far_info.sampled_slot,
             vsm_pool_slot: rdg.image_info(vsm_pool_id).sampled_slot,
             out_shadow_mask_slot: rdg.image_info(smask_id).storage_slot,
             width: w,
@@ -590,7 +592,6 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             RdgQueue::Graphics,
             vec![
                 RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(smap_id, RdgUsage::DepthAttachmentReadOnly),
                 RdgImageAccess::all(smap_far_id, RdgUsage::DepthAttachmentReadOnly),
                 RdgImageAccess::all(vsm_pool_id, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(smask_id, RdgUsage::ComputeStorageWrite),

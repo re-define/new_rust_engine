@@ -12,13 +12,15 @@ mod citadel;
 mod day_night;
 mod kovir;
 mod kovir_assets;
+mod scene_common;
 mod skybridge;
 mod skybridge_assets;
 mod tour;
 mod video;
 
 use anyhow::Result;
-use citadel::{CitadelLightRig, build_citadel_scene};
+use citadel::build_citadel_scene;
+use scene_common::SceneLightRig;
 use engine_assets::{
     MaterialAsset, MeshAsset, TextureAsset, TextureUsage, compute_mesh_dag_hash,
     is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_mesh_dag_bvh, load_or_compress_texture,
@@ -77,7 +79,7 @@ impl SceneKind {
             Self::Citadel => tour::DEFAULT_TOUR_SECONDS,
         }
     }
-    fn build(self, engine: &mut EngineRuntime, assets_root: &Path, npcs: usize) -> Result<CitadelLightRig> {
+    fn build(self, engine: &mut EngineRuntime, assets_root: &Path, npcs: usize) -> Result<SceneLightRig> {
         match self {
             Self::Kovir => build_kovir_scene(engine, assets_root, npcs),
             Self::Skybridge => build_skybridge_scene(engine, assets_root, npcs),
@@ -851,12 +853,7 @@ fn run_video_capture(
     )?;
     let mut light_rig = scene.build(&mut engine, assets_root, npcs)?;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
-    // Keep Kovir in crisp Afternoon -> Golden Alpine Hour across the showcase tour; full day->night arc on Skybridge/Citadel!
-    light_rig.cycle_seconds = if scene == SceneKind::Kovir {
-        (seconds * 9.5).max(120.0)
-    } else {
-        (seconds * 3.6).max(30.0)
-    };
+    light_rig.apply_video_duration(seconds);
     println!(
         "Built {} in {:.2}s | GPU: {} | Entities: {} | 64KiB Blocks: {}/{}",
         scene.label(),

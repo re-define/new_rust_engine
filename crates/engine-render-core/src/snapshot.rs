@@ -49,8 +49,38 @@ pub const INST_FLAG_WATER: u32 = 1 << 1;
 pub const INST_FLAG_HLOD_PROXY: u32 = 1 << 3;
 pub const INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
 pub const INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
+pub const INST_FLAG_VSM_STATIC_SKIN: u32 = 1 << 6;
 pub const INST_FLAG_CLUSTER_LOD: u32 = 1 << 24;
 pub const INST_FLAG_TOMBSTONE: u32 = 1 << 31;
+
+/// `GpuCamera.camera_flags` bit definitions matching `shaders/common.slang`.
+pub const CAMERA_FLAG_RESET_HISTORY: u32 = 1 << 0;
+
+/// 64-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuAtmosphereParams {
+    /// x: base_density, y: height_density, z: base_height_m, w: height_falloff
+    pub fog_height_params: [f32; 4],
+    /// rgb: linear fog scattering albedo, w: 3D aerial perspective weight (0..1)
+    pub fog_albedo_and_aerial: [f32; 4],
+    /// x: band_center_y, y: band_half_height, z: dist_fade_start_m, w: dist_fade_end_m
+    pub mist_band_params: [f32; 4],
+    /// x: mist_density, y: ground_altitude_km, z: enable_fog (>0.5), w: hg_g
+    pub mist_density_and_globals: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<GpuAtmosphereParams>() == 64);
+
+impl Default for GpuAtmosphereParams {
+    fn default() -> Self {
+        Self {
+            fog_height_params: [0.0, 0.00022, -4.0, 0.018],
+            fog_albedo_and_aerial: [0.75, 0.84, 0.92, 0.36],
+            mist_band_params: [0.0, 1.0, 0.0, 1.0],
+            mist_density_and_globals: [0.0, 0.18, 1.0, 0.62],
+        }
+    }
+}
 
 /// Minimum world bounding radius for Far Shadow Cascade casters (consistent across CPU & GPU!).
 pub const FAR_SHADOW_MIN_RADIUS_M: f32 = 5.0;

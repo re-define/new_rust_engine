@@ -20,14 +20,13 @@ use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 struct SkyLutPush {
     camera_bda: u64,
     sky_sh_bda: u64,
+    atmosphere_bda: u64,
     transmittance_s: u32,
     multiscatter_s: u32,
     skyview_s: u32,
     out_slot_u: u32,
     width: u32,
     height: u32,
-    flags: u32,
-    _pad0: u32,
 }
 const _: () = assert!(std::mem::size_of::<SkyLutPush>() == 48);
 
@@ -36,7 +35,6 @@ const _: () = assert!(std::mem::size_of::<SkyLutPush>() == 48);
 struct GtaoPush {
     camera_bda: u64,
     vis64_bda: u64,
-    hiz_bda: u64,
     gbuf_normal_slot: u32,
     in_gtao_slot: u32,
     out_gtao_slot: u32,
@@ -44,11 +42,9 @@ struct GtaoPush {
     half_h: u32,
     full_w: u32,
     full_h: u32,
-    hiz_w: u32,
-    hiz_h: u32,
     _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<GtaoPush>() == 64);
+const _: () = assert!(std::mem::size_of::<GtaoPush>() == 48);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -113,17 +109,15 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let fb = &env.gpu_scene.frame_bufs[slot];
         let cam_bda = fb.camera_buf.device_address;
+        let atmo_bda = fb.atmosphere_buf.device_address;
         let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
-        let hiz_bda = env.gpu_scene.targets.hiz_pyramid_buf.device_address;
         let sky_sh_bda = env.gpu_scene.sky_sh_buf.device_address;
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
         let half_w = (w / 2).max(8);
         let half_h = (h / 2).max(8);
-        let atmo_flags = if env.config.alpine_atmosphere { 1 } else { 0 };
 
         let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
-        let hiz_buf = rdg.track_buffer(env.gpu_scene.targets.hiz_pyramid_buf.handle);
         let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
         let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
 
@@ -139,14 +133,13 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         let trans_pc = SkyLutPush {
             camera_bda: cam_bda,
             sky_sh_bda,
+            atmosphere_bda: atmo_bda,
             transmittance_s: 0,
             multiscatter_s: 0,
             skyview_s: 0,
             out_slot_u: rdg.image_info(trans_id).storage_slot,
             width: 256,
             height: 64,
-            flags: atmo_flags,
-            _pad0: 0,
         };
         rdg.add_pass_full(
             "SkyAtmosphereTransmittanceLut",
@@ -165,14 +158,13 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         let ms_pc = SkyLutPush {
             camera_bda: cam_bda,
             sky_sh_bda,
+            atmosphere_bda: atmo_bda,
             transmittance_s: rdg.image_info(trans_id).sampled_slot,
             multiscatter_s: 0,
             skyview_s: 0,
             out_slot_u: rdg.image_info(ms_id).storage_slot,
             width: 32,
             height: 32,
-            flags: atmo_flags,
-            _pad0: 0,
         };
         rdg.add_pass_full(
             "SkyAtmosphereMultiScatterLut",
@@ -194,14 +186,13 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         let sv_pc = SkyLutPush {
             camera_bda: cam_bda,
             sky_sh_bda,
+            atmosphere_bda: atmo_bda,
             transmittance_s: rdg.image_info(trans_id).sampled_slot,
             multiscatter_s: rdg.image_info(ms_id).sampled_slot,
             skyview_s: 0,
             out_slot_u: rdg.image_info(sv_id).storage_slot,
             width: 192,
             height: 108,
-            flags: atmo_flags,
-            _pad0: 0,
         };
         rdg.add_pass_full(
             "SkyAtmosphereViewLut",
@@ -224,14 +215,13 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         let aer_pc = SkyLutPush {
             camera_bda: cam_bda,
             sky_sh_bda,
+            atmosphere_bda: atmo_bda,
             transmittance_s: rdg.image_info(trans_id).sampled_slot,
             multiscatter_s: rdg.image_info(ms_id).sampled_slot,
             skyview_s: 0,
             out_slot_u: rdg.image_info(aer_id).storage_slot,
             width: 1024,
             height: 32,
-            flags: atmo_flags,
-            _pad0: 0,
         };
         rdg.add_pass_full(
             "SkyAtmosphereAerialPerspectiveLut",
@@ -254,14 +244,13 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         let sh_pc = SkyLutPush {
             camera_bda: cam_bda,
             sky_sh_bda,
+            atmosphere_bda: atmo_bda,
             transmittance_s: rdg.image_info(trans_id).sampled_slot,
             multiscatter_s: rdg.image_info(ms_id).sampled_slot,
             skyview_s: rdg.image_info(sv_id).sampled_slot,
             out_slot_u: 0,
             width: 64,
             height: 1,
-            flags: atmo_flags,
-            _pad0: 0,
         };
         rdg.add_pass_full(
             "RealTimeSkyLightSHPass",
@@ -283,14 +272,13 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         let pref_pc = SkyLutPush {
             camera_bda: cam_bda,
             sky_sh_bda,
+            atmosphere_bda: atmo_bda,
             transmittance_s: rdg.image_info(trans_id).sampled_slot,
             multiscatter_s: rdg.image_info(ms_id).sampled_slot,
             skyview_s: rdg.image_info(sv_id).sampled_slot,
             out_slot_u: rdg.image_info(pref_id).storage_slot,
             width: 256,
             height: 64,
-            flags: atmo_flags,
-            _pad0: 0,
         };
         rdg.add_pass_full(
             "RealTimeSkyLightPrefilterPass",
@@ -308,11 +296,10 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             false,
         );
 
-        // 2A. Half-Res HZB Short-Range GTAO + Bent Normal (`gtao_raw`)
+        // 2A. Half-Res Short-Range GTAO + Bent Normal (`gtao_raw`, reads `vis64_buf` directly — zero HiZ barrier!)
         let gtao_pc = GtaoPush {
             camera_bda: cam_bda,
             vis64_bda,
-            hiz_bda,
             gbuf_normal_slot: rdg.image_info(nrm_id).sampled_slot,
             in_gtao_slot: 0,
             out_gtao_slot: rdg.image_info(gtao_raw_id).storage_slot,
@@ -320,8 +307,6 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             half_h,
             full_w: w,
             full_h: h,
-            hiz_w: env.gpu_scene.targets.hiz_layout.mip0_width,
-            hiz_h: env.gpu_scene.targets.hiz_layout.mip0_height,
             _pad0: 0,
         };
         rdg.add_pass_full(
@@ -331,10 +316,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
                 RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(gtao_raw_id, RdgUsage::ComputeStorageWrite),
             ],
-            vec![
-                (vis64_buf, RdgBufferUsage::ComputeStorageRead),
-                (hiz_buf, RdgBufferUsage::ComputeStorageRead),
-            ],
+            vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.gtao,
                 push_constants: bytemuck::bytes_of(&gtao_pc).to_vec(),

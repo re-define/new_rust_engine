@@ -17,18 +17,20 @@ struct VolFogPush {
     vsm_frame_bda: u64,
     vsm_mapping_bda: u64,
     sky_sh_bda: u64,
+    atmosphere_bda: u64,
     vsm_pool_slot: u32,
     in_fog_slot: u32,
     out_fog_slot: u32,
-    mode_flags: u32,
+    _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<VolFogPush>() == 64);
+const _: () = assert!(std::mem::size_of::<VolFogPush>() == 72);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct EffectsPush {
     camera_bda: u64,
     vis64_bda: u64,
+    atmosphere_bda: u64,
     resolved_lighting_slot: u32,
     sky_view_slot: u32,
     sky_aerial_slot: u32,
@@ -36,9 +38,9 @@ struct EffectsPush {
     out_hdr_slot: u32,
     width: u32,
     height: u32,
-    enable_aerial_fog: u32,
+    _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<EffectsPush>() == 48);
+const _: () = assert!(std::mem::size_of::<EffectsPush>() == 56);
 
 pub struct AerialSkyEffectsModule;
 
@@ -68,15 +70,9 @@ impl RenderModule for AerialSkyEffectsModule {
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let fb = &env.gpu_scene.frame_bufs[slot];
         let cam_bda = fb.camera_buf.device_address;
+        let atmo_bda = fb.atmosphere_buf.device_address;
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
-        let mode_flags = if !env.config.enable_aerial_fog {
-            0
-        } else if env.config.alpine_atmosphere {
-            2
-        } else {
-            1
-        };
 
         let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
         let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
@@ -91,10 +87,11 @@ impl RenderModule for AerialSkyEffectsModule {
             vsm_frame_bda: fb.vsm_frame_buf.device_address,
             vsm_mapping_bda: env.gpu_scene.vsm_mapping_buf.device_address,
             sky_sh_bda: env.gpu_scene.sky_sh_buf.device_address,
+            atmosphere_bda: atmo_bda,
             vsm_pool_slot: rdg.image_info(vsm_pool_id).sampled_slot,
             in_fog_slot: 0,
             out_fog_slot: rdg.image_info(vf_raw_id).storage_slot,
-            mode_flags,
+            _pad0: 0,
         };
         rdg.add_pass_full(
             "VolumetricFogInjectPass",
@@ -140,6 +137,7 @@ impl RenderModule for AerialSkyEffectsModule {
         let pc = EffectsPush {
             camera_bda: cam_bda,
             vis64_bda: env.gpu_scene.targets.vis64_buf.device_address,
+            atmosphere_bda: atmo_bda,
             resolved_lighting_slot: rdg.image_info(res_id).sampled_slot,
             sky_view_slot: rdg.image_info(sv_id).sampled_slot,
             sky_aerial_slot: rdg.image_info(aer_id).sampled_slot,
@@ -147,7 +145,7 @@ impl RenderModule for AerialSkyEffectsModule {
             out_hdr_slot: rdg.image_info(hdr_id).storage_slot,
             width: w,
             height: h,
-            enable_aerial_fog: mode_flags,
+            _pad0: 0,
         };
 
         rdg.add_pass_full(

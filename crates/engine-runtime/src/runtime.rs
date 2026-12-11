@@ -11,8 +11,8 @@ use engine_core::{AssetHandle, EntityId, EntityTags};
 use engine_jobs::WorkerPool;
 use engine_mover::{MoverComponent, MoverInputCmd, TrajectoryPrediction};
 use engine_physics::{
-    BodyKind, ContactEvent, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer,
-    PhysicsThread, RapierBackend,
+    BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsThread,
+    RapierBackend,
 };
 use engine_render_core::{CameraSnapshot, RenderConfig, extract_snapshot, snapshot::foliage_wind_variant};
 use engine_rhi_vulkan::{VulkanDevice, VulkanSwapchain};
@@ -85,6 +85,15 @@ pub struct TurntableRecord {
     pub is_kinematic_physics: bool,
 }
 
+/// Optional scene-configured arena bounds for recycling out-of-bounds dynamic physics props.
+#[derive(Clone, Copy, Debug)]
+pub struct PropRespawnBounds {
+    pub min_y: f64,
+    pub max_abs_x: f64,
+    pub max_abs_z: f64,
+    pub respawn_anchor: DVec3,
+}
+
 pub struct FrameOutcome {
     pub metrics: RenderThreadMetrics,
     pub gt_ms: f32,
@@ -101,6 +110,8 @@ pub struct EngineRuntime {
     pub physics_thread: PhysicsThread,
     pub render_thread: RenderThread,
     pub render_config: RenderConfig,
+    /// Optional scene-authored dynamic prop respawn bounds (`None` = no automatic respawn).
+    pub prop_respawn_bounds: Option<PropRespawnBounds>,
     pub frame_index: u64,
     pub elapsed_s: f32,
     pub npcs: Vec<NpcAgent>,
@@ -200,6 +211,7 @@ impl EngineRuntime {
             physics_thread,
             render_thread,
             render_config: RenderConfig::default(),
+            prop_respawn_bounds: None,
             frame_index: 0,
             elapsed_s: 0.0,
             npcs: Vec::new(),
@@ -273,7 +285,6 @@ impl EngineRuntime {
                         self.render_thread.resize_swapchain(ext);
                     }
                 }
-                UiCommand::ToggleRenderTag { .. } => {}
             }
         }
         true
@@ -301,7 +312,7 @@ impl EngineRuntime {
             ["time", h] => {
                 if let Ok(val) = h.parse::<f32>() {
                     self.hour_override = Some(val.rem_euclid(24.0));
-                    self.console_log.push(format!("citadel hour -> {:.2}", val));
+                    self.console_log.push(format!("time of day -> {:.2}", val));
                 }
             }
             _ => {
@@ -357,11 +368,13 @@ impl EngineRuntime {
                 dynamic_npc_states.insert(entity, (pos, vel));
                 continue;
             }
-            // Respawn dynamic props back onto the arena if blasted far off a floating ledge
-            if pos.y < -16.0 || pos.x.abs() > 96.0 || pos.z.abs() > 260.0 {
+            if let Some(bounds) = self.prop_respawn_bounds
+                && (pos.y < bounds.min_y
+                    || pos.x.abs() > bounds.max_abs_x
+                    || pos.z.abs() > bounds.max_abs_z)
+            {
                 let rx = ((entity.index % 9) as f64 - 4.0) * 1.6;
-                let rz = if pos.z < -20.0 { -62.0 } else { 0.0 };
-                let reset_pos = DVec3::new(rx, 5.5, rz);
+                let reset_pos = bounds.respawn_anchor + DVec3::new(rx, 0.0, 0.0);
                 phys_in.teleports.push((entity, reset_pos));
                 self.world.set_world_transform(entity, reset_pos, rot, None);
             } else {
@@ -763,20 +776,25 @@ impl EngineRuntime {
         std::mem::swap(&mut self.npc_prev_skins, &mut self.npc_cached_skins);
 
         // Place Dual Current + Previous 32 × 12-Bone Hierarchical Nanite Foliage Wind Palettes
-        // at FIXED offset `0..768` BEFORE variable-count NPC palettes so all 12,000+ static trees keep
-        // bit-identical `skin_offset` & `prev_skin_offset` forever (eliminates 16,000+/f GPUScene dirty patches!)
-        let (curr_foliage_mats, prev_foliage_mats) = evaluate_foliage_wind_palettes_dual(
-            self.elapsed_s,
-            self.prev_elapsed_s,
-            camera.wind_strength,
-            9.0,
-        );
-        let foliage_skin_base = Some(0u32);
-        let prev_foliage_skin_base = Some(curr_foliage_mats.len() as u32);
-        let mut skin_matrices: Vec<Mat4> =
-            Vec::with_capacity(curr_foliage_mats.len() + prev_foliage_mats.len() + active_npc_indices.len() * 64);
-        skin_matrices.extend(curr_foliage_mats);
-        skin_matrices.extend(prev_foliage_mats);
+        // at FIXED offset `0..768` BEFORE variable-count NPC palettes ONLY when foliage exists in the World
+        // (keeping static tree `skin_offset` bit-identical across frames & skipping work on foliage-free worlds!).
+        let (foliage_skin_base, prev_foliage_skin_base, mut skin_matrices) =
+            if self.world.has_foliage_entities() {
+                let (curr_foliage_mats, prev_foliage_mats) = evaluate_foliage_wind_palettes_dual(
+                    self.elapsed_s,
+                    self.prev_elapsed_s,
+                    camera.wind_strength,
+                );
+                let curr_len = curr_foliage_mats.len() as u32;
+                let mut mats = Vec::with_capacity(
+                    curr_foliage_mats.len() + prev_foliage_mats.len() + active_npc_indices.len() * 64,
+                );
+                mats.extend(curr_foliage_mats);
+                mats.extend(prev_foliage_mats);
+                (Some(0u32), Some(curr_len), mats)
+            } else {
+                (None, None, Vec::with_capacity(active_npc_indices.len() * 64))
+            };
         let npc_skin_base = skin_matrices.len() as u32;
 
         // Parallel IN-PLACE UAF evaluation on WorkerPool with precomputed `SkeletonBankBinding` (ZERO UafInstance clones & ZERO HashMap allocs!)
@@ -787,7 +805,7 @@ impl EngineRuntime {
             && !active_npc_indices.is_empty()
         {
             if self.skeleton_binding.is_none() {
-                self.skeleton_binding = Some(SkeletonBankBinding::build(&skel, &bank.bone_names));
+                self.skeleton_binding = Some(SkeletonBankBinding::build(&skel, bank));
             }
             let binding = self.skeleton_binding.as_ref().unwrap();
             let active_set: HashSet<usize> = active_npc_indices.iter().copied().collect();
@@ -1048,16 +1066,6 @@ impl EngineRuntime {
             };
             br.telemetry_tx.publish();
         }
-
-        let _ = EntityTags::MOVABLE;
-        let _ = BodyKind::Dynamic;
-        let _ = ContactEvent {
-            entity_a: EntityId::INVALID,
-            entity_b: EntityId::INVALID,
-            normal: Vec3::Y,
-            point: DVec3::ZERO,
-            impulse: 0.0,
-        };
 
         Ok(FrameOutcome {
             metrics,

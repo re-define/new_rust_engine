@@ -67,7 +67,17 @@ struct GpuCamera {
     uint64_t prev_models_bda;     // Dynamic-only `GpuPrevModel[]`
     uint64_t svt_page_table_bda;  // Real collision-free mip-pyramid SVT Page Table (`u32[65536]`)
     uint primary_shadow_light_idx;// Explicit `lights[]` index for primary shadow caster (`0xFFFFFFFF` = none)
-    uint camera_flags;            // Camera control bits
+    uint camera_flags;            // Camera control bits (`CAMERA_FLAG_*`)
+};
+
+static const uint CAMERA_FLAG_RESET_HISTORY = 1u << 0;
+
+// 64-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
+struct GpuAtmosphereParams {
+    float4 fog_height_params;        // x: base_density, y: height_density, z: base_height_m, w: height_falloff
+    float4 fog_albedo_and_aerial;    // rgb: linear fog scattering albedo, w: 3D aerial perspective weight (0..1)
+    float4 mist_band_params;         // x: band_center_y, y: band_half_height, z: dist_fade_start, w: dist_fade_end
+    float4 mist_density_and_globals; // x: mist_density, y: ground_altitude_km, z: enable_fog (>0.5), w: hg_g
 };
 
 struct GpuLight {
@@ -125,6 +135,7 @@ static const uint INST_FLAG_WATER            = 1u << 1;
 static const uint INST_FLAG_HLOD_PROXY       = 1u << 3;
 static const uint INST_FLAG_CAST_SHADOW_NEAR = 1u << 4;
 static const uint INST_FLAG_CAST_SHADOW_FAR  = 1u << 5;
+static const uint INST_FLAG_VSM_STATIC_SKIN  = 1u << 6;
 static const uint INST_FLAG_CLUSTER_LOD      = 1u << 24;
 static const uint INST_FLAG_TOMBSTONE        = 1u << 31;
 static const uint MESH_FLAG_INDEX_U16        = 1u << 0;
@@ -251,9 +262,6 @@ void unpackSkinVertex(uint64_t skin_verts_bda, uint v_idx, out uint4 out_joints,
         float((sv.weights_u8x4 >> 24u) & 0xFFu)
     ) * (1.0 / 255.0);
 }
-
-static const uint TAG_VOXEL_FOLIAGE = 1u << 28;
-static const uint TAG_EMITTER       = 1u << 31;
 
 static const uint SHADING_PBR     = 0u;
 static const uint SHADING_TOON    = 1u;
@@ -731,17 +739,6 @@ float sggxProjectedArea(float a2, float NoV) {
     return sqrt(max(NoV * NoV + a2 * (1.0 - NoV * NoV), 1e-6));
 }
 
-float sggxSurfaceArea(float a2) {
-    const float inv_sqrt3 = 0.57735027;
-    return (1.0 - inv_sqrt3) * (sqrt(max(a2, 1e-6)) * 2.0 + 1.0)
-         + (1.0 + inv_sqrt3) * sqrt(max(a2 * 2.0 + 1.0, 1e-6));
-}
-
-float sggxDiffuse(float VoL) {
-    float x = VoL + 1.0;
-    return x * x * 0.115 + x * 0.1;
-}
-
 float sggxConvolve(float geo_a2, float mat_a2) {
     float geo_a = sqrt(max(geo_a2, 1e-6));
     float mat_a = sqrt(max(mat_a2, 1e-6));
@@ -1020,44 +1017,4 @@ float3 acesFilmic(float3 x) {
     const float d = 0.59;
     const float e = 0.14;
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
-}
-
-float3 evalCelestialSky(float3 dir, float3 sunDir, float3 moonDir, float hour, bool isSkyDome) {
-    float3 d = normalize(dir);
-    float up = saturate(d.y);
-    float sunElev = sunDir.y;
-    float dayT = smoothstep(-0.12, 0.25, sunElev);
-    float twilight = exp(-pow((sunElev - 0.02) / 0.15, 2.0));
-
-    float3 nightZenith = float3(0.015, 0.028, 0.075);
-    float3 nightHorizon = float3(0.04, 0.07, 0.14);
-    float3 dayZenith = float3(0.10, 0.28, 0.68);
-    float3 dayHorizon = float3(0.55, 0.72, 0.92);
-    float3 sunsetHorizon = float3(1.05, 0.44, 0.18);
-
-    float3 zenith = lerp(nightZenith, dayZenith, dayT);
-    float3 horizon = lerp(nightHorizon, dayHorizon, dayT);
-    horizon = lerp(horizon, sunsetHorizon, twilight * 0.75);
-
-    float3 sky = lerp(horizon, zenith, pow(up, 0.55));
-
-    float sunDot = max(dot(d, normalize(sunDir)), 0.0);
-    float sunGlow = pow(sunDot, 10.0) * (0.28 + 0.55 * twilight) + (isSkyDome ? pow(sunDot, 256.0) * 3.5 : 0.0);
-    float sunDisc = isSkyDome ? smoothstep(0.9994, 0.99985, sunDot) * 18.0 : 0.0;
-    float3 sunCol = lerp(float3(1.0, 0.42, 0.14), float3(1.0, 0.94, 0.82), smoothstep(0.0, 0.35, sunElev));
-    sky += sunCol * (sunGlow + sunDisc) * smoothstep(-0.08, 0.08, sunElev);
-
-    float moonDot = max(dot(d, normalize(moonDir)), 0.0);
-    float moonDisc = isSkyDome ? smoothstep(0.9992, 0.9997, moonDot) * 4.5 : 0.0;
-    float moonGlow = pow(moonDot, 24.0) * 0.18;
-    sky += float3(0.55, 0.72, 1.0) * (moonDisc + moonGlow) * smoothstep(-0.05, 0.15, moonDir.y);
-
-    if (isSkyDome && dayT < 0.35 && d.y > 0.08) {
-        float3 p = floor(d * 260.0);
-        float h = frac(sin(dot(p, float3(12.9898, 78.233, 37.719))) * 43758.5453);
-        if (h > 0.9965) {
-            sky += float3(0.9, 0.95, 1.0) * ((1.0 - dayT * 2.8) * (h - 0.9965) * 480.0);
-        }
-    }
-    return sky;
 }

@@ -10,7 +10,6 @@ import common;
 struct GtaoPush {
     uint64_t camera_bda;
     uint64_t vis64_bda;
-    uint64_t hiz_bda;
     uint gbuf_normal_slot;
     uint in_gtao_slot;
     uint out_gtao_slot;
@@ -18,8 +17,6 @@ struct GtaoPush {
     uint half_h;
     uint full_w;
     uint full_h;
-    uint hiz_w;
-    uint hiz_h;
     uint _pad0;
 };
 

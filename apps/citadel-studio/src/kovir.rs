@@ -8,25 +8,26 @@
 //!   (`TrunkBase -> LowerTrunk -> UpperTrunk -> CrownTip`), while ALL distant forests (`ProxyOnly`) use
 //!   real 3D Micro-Voxel Conifer Assemblies (26-neighbor volumetric AO, snow-dusted tops, far shadows!)
 //! - GPU-Driven Compute Frustum & 2-Cascade Shadow Culling (`cull_frustum.slang` + `vkCmdDrawIndexedIndirect`)
-//! - Alpine Valley Atmosphere: Cold blue-teal exponential height fog + depth-aware 8-step ray-marched
-//!   drifting cliffside mountain cloud mist (`alpine_atmosphere = true`)
+//! - Alpine Valley Atmosphere: Cold blue-teal exponential height fog + depth-aware ray-marched
+//!   drifting cliffside mountain cloud mist (configured via generic `GpuAtmosphereParams`)
 //! - Living Valdrest Port Town: 36 sculpted Nordic slate/timber cottages with warm hearth windows & street
 //!   lanterns, `modular_fort_01` keep & distant Peninsula Citadel, `modular_wooden_pier` docks, 3 rigged
 //!   `dutch_ship_medium` sailing ships, Arched Stone River Bridge, 120 UAF NPCs & Rapier3D physics props!
 
-use crate::citadel::CitadelLightRig;
 use crate::kovir_assets::{
     build_kovir_terrain_chunk, build_nordic_cottage, build_proxy_cottage_mesh,
     build_proxy_fortress_mesh, build_stone_bridge_mesh, fbm2, kovir_height, kovir_normal,
     peninsula_fort_blend, river_center_x, river_half_width, river_signed_dist, valdrest_town_blend,
+};
+use crate::scene_common::{
+    self, Lcg, SceneLightRig, TourKey, load_clod_raw, sample_tour_spline,
 };
 use anyhow::Result;
 use engine_assets::{
     ColliderShape, GltfSceneData, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags, MeshAsset,
     NaniteAssemblyAsset, NaniteAssemblyPart, ShadingModel,
     gltf_loader::{load_gltf_scene, load_gltf_scene_with_options, load_image_texture},
-    load_clod_v2, merge_foliage_wood_canopy, primitives, skin_foliage_mesh,
-    skin_foliage_mesh_in_bounds,
+    merge_foliage_wood_canopy, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_mover::MoverComponent;
@@ -35,6 +36,7 @@ use engine_procgen::{
     BiomeLayerRule, FoliageRecipe, GeologyRecipe, evaluate_pcg_chunk, generate_conifer_assembly,
     generate_high_precision_rock, generate_high_precision_tree,
 };
+use engine_render_core::GpuAtmosphereParams;
 use engine_runtime::{EngineRuntime, NpcAgent};
 use engine_uaf::{MotionBank, UafInstance};
 use engine_world::{
@@ -47,27 +49,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const KOVIR_TOUR_SECONDS: f32 = 34.0;
-
-struct Lcg(u64);
-impl Lcg {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32)
-    }
-    fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.next_f32()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TourKey {
-    t: f32,
-    eye: Vec3,
-    target: Vec3,
-}
 
 /// 1.4+ km continuous Witcher-4-inspired alpine fly-through:
 /// Starts high on the East-South-East rocky cliff overlook gazing down over a sweeping dense spruce canopy,
@@ -126,81 +107,30 @@ const KOVIR_KEYS: &[TourKey] = &[
     },
 ];
 
-fn catmull_rom(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f32) -> Vec3 {
-    let u2 = u * u;
-    let u3 = u2 * u;
-    0.5 * ((2.0 * p1)
-        + (-p0 + p2) * u
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
-}
-
 pub fn sample_kovir_tour(progress: f32) -> (DVec3, DVec3) {
-    let t = progress.clamp(0.0, 1.0);
-    let last = KOVIR_KEYS.len() - 1;
-    let seg = KOVIR_KEYS
-        .windows(2)
-        .position(|w| t <= w[1].t)
-        .unwrap_or(last - 1);
-    let k0 = KOVIR_KEYS[seg.saturating_sub(1)];
-    let k1 = KOVIR_KEYS[seg];
-    let k2 = KOVIR_KEYS[(seg + 1).min(last)];
-    let k3 = KOVIR_KEYS[(seg + 2).min(last)];
-    let span = (k2.t - k1.t).max(1e-5);
-    let u = ((t - k1.t) / span).clamp(0.0, 1.0);
-    let mut eye = catmull_rom(k0.eye, k1.eye, k2.eye, k3.eye, u);
-    let target = catmull_rom(k0.target, k1.target, k2.target, k3.target, u);
+    let (mut eye, target) = sample_tour_spline(KOVIR_KEYS, progress);
     // Guarantee camera always maintains safe clearance above rugged alpine terrain & cliff outcrops!
     let ground_y = kovir_height(eye.x, eye.z).max(0.0);
     eye.y = eye.y.max(ground_y + 15.0);
     (eye.as_dvec3(), target.as_dvec3())
 }
 
-/// Helper: insert an entity into the `ChunkBlueprint` owning `pos` (strictly keeping all entities
-/// inside their exact spatial chunk so 4-state `Unloaded <-> ProxyOnly <-> LoadedDormant <-> ActiveSim`
-/// transitions stay 100% deterministic with zero orphaned entities!).
+#[inline]
 fn push_bp_detail(
     world_chunk_sz: f32,
     bps: &mut HashMap<IVec3, ChunkBlueprint>,
     desc: EntitySpawnDesc,
 ) {
-    let coord = IVec3::new(
-        (desc.world_position.x / world_chunk_sz as f64).floor() as i32,
-        0,
-        (desc.world_position.z / world_chunk_sz as f64).floor() as i32,
-    );
-    if coord.x.abs() > 12 || coord.z.abs() > 12 {
-        return;
-    }
-    bps.entry(coord)
-        .or_insert_with(|| ChunkBlueprint {
-            coord,
-            ..Default::default()
-        })
-        .detail_entities
-        .push(desc);
+    scene_common::push_bp_detail(world_chunk_sz, 12, bps, desc);
 }
 
+#[inline]
 fn push_bp_proxy(
     world_chunk_sz: f32,
     bps: &mut HashMap<IVec3, ChunkBlueprint>,
     desc: EntitySpawnDesc,
 ) {
-    let coord = IVec3::new(
-        (desc.world_position.x / world_chunk_sz as f64).floor() as i32,
-        0,
-        (desc.world_position.z / world_chunk_sz as f64).floor() as i32,
-    );
-    if coord.x.abs() > 12 || coord.z.abs() > 12 {
-        return;
-    }
-    bps.entry(coord)
-        .or_insert_with(|| ChunkBlueprint {
-            coord,
-            ..Default::default()
-        })
-        .proxy_entities
-        .push(desc);
+    scene_common::push_bp_proxy(world_chunk_sz, 12, bps, desc);
 }
 
 /// Push all primitives of a unified glTF model (origin `[0, 0, 0]`, e.g. `dutch_ship_medium`,
@@ -246,7 +176,7 @@ pub fn build_kovir_scene(
     engine: &mut EngineRuntime,
     assets_root: &Path,
     npc_count: usize,
-) -> Result<CitadelLightRig> {
+) -> Result<SceneLightRig> {
     let reg = Arc::clone(&engine.assets);
 
     // Configure World Partition streaming radii for a sweeping 3.2 km open alpine valley:
@@ -259,8 +189,12 @@ pub fn build_kovir_scene(
     engine.world.config.prefetch_radius_m = 660.0;
     engine.world.config.proxy_radius_m = 2050.0;
     engine.world.config.ring_hysteresis_m = 32.0;
-    engine.render_config.alpine_atmosphere = true;
-    engine.render_config.enable_aerial_fog = true;
+    engine.render_config.atmosphere = GpuAtmosphereParams {
+        fog_height_params: [0.00018, 0.00062, 4.0, 0.012],
+        fog_albedo_and_aerial: [0.68, 0.80, 0.90, 0.50],
+        mist_band_params: [125.0, 48.0, 95.0, 185.0],
+        mist_density_and_globals: [0.0022, 0.18, 1.0, 0.62],
+    };
     engine.render_config.world_surface = GpuWorldSurfaceParams {
         triplanar_scales: [0.055, 0.085, 0.070, 0.050],
         coat_altitude: [45.0, 185.0, 1.0, 1.05],
@@ -509,10 +443,7 @@ pub fn build_kovir_scene(
     // =========================================================================
     // 2. LOAD `.clod` V2 ASSETS + ALL 14 POLY HAVEN CC0 PHOTOGRAMMETRY glTFs
     // =========================================================================
-    let load_clod_raw = |rel: &str| -> Result<MeshAsset> {
-        let arc = load_clod_v2(&assets_root.join(rel))?;
-        Ok(arc.mesh)
-    };
+    let load_kovir_clod = |rel: &str| -> Result<MeshAsset> { load_clod_raw(&assets_root.join(rel)) };
 
     // Procedural foliage materials used by UE5-PCG rocky-ridge botanical conifers & Nanite Assembly hero showcase trees
     let mat_spruce_emerald = reg.insert_named(
@@ -691,8 +622,8 @@ pub fn build_kovir_scene(
     let m_voronoi_granite = reg.insert_named("kovir::m_voronoi_granite", proc_granite_boulder.mesh);
 
     // Skeletal 12-Bone `.clod` v2 Imperial Pine (accent ancient pines) + Blossom Fern + Boulder + Tree Stump!
-    let mut pine_wood_m = load_clod_raw("citadel/imperial_pine_wood.clod")?;
-    let mut pine_leaf_m = load_clod_raw("citadel/imperial_pine_canopy.clod")?;
+    let mut pine_wood_m = load_kovir_clod("citadel/imperial_pine_wood.clod")?;
+    let mut pine_leaf_m = load_kovir_clod("citadel/imperial_pine_canopy.clod")?;
     let (p_miny, p_maxy, p_maxr) = [&pine_wood_m, &pine_leaf_m]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -708,18 +639,18 @@ pub fn build_kovir_scene(
     let m_pine_wood = reg.insert_named("kovir::pine_wood", pine_wood_m);
     let m_pine_leaf = reg.insert_named("kovir::pine_leaf", pine_leaf_m);
 
-    let mut fern_m = load_clod_raw("citadel/blossom_fern.clod")?;
+    let mut fern_m = load_kovir_clod("citadel/blossom_fern.clod")?;
     fern_m.flags |= engine_assets::MeshFlags::ALLOW_VOXEL_FALLBACK;
     skin_foliage_mesh(&mut fern_m);
     let m_fern = reg.insert_named("kovir::fern", fern_m);
 
     let m_boulder_clod = reg.insert_named(
         "kovir::boulder_clod",
-        load_clod_raw("environments/boulder_01/boulder_01.clod")?,
+        load_kovir_clod("environments/boulder_01/boulder_01.clod")?,
     );
     let m_stump_clod = reg.insert_named(
         "kovir::stump_clod",
-        load_clod_raw("environments/tree_stump_01/tree_stump_01.clod")?,
+        load_kovir_clod("environments/tree_stump_01/tree_stump_01.clod")?,
     );
 
     // Load 3 Poly Haven CC0 High-Precision Photogrammetry 3D Conifer Kits (9 distinct species/variants:
@@ -1646,7 +1577,7 @@ pub fn build_kovir_scene(
             (st, mat_medieval_stone, static_tags, "Stone"),
             (tm, mat_nordic_timber, static_tags, "Timber"),
             (rf, mat_slate_roof, static_tags, "Roof"),
-            (wn, mat_hearth_window, EntityTags::VISIBLE | EntityTags::EMITTER | EntityTags::SPATIALLY_LOADED, "Windows"),
+            (wn, mat_hearth_window, EntityTags::VISIBLE | EntityTags::SPATIALLY_LOADED, "Windows"),
         ] {
             push_bp_detail(
                 chunk_sz,
@@ -1889,7 +1820,7 @@ pub fn build_kovir_scene(
             world_position: DVec3::new(fp_x as f64, (fp_y + 0.55) as f64, fp_z as f64),
             scale: Vec3::new(1.15, 0.55, 1.15),
             bounds_radius: 1.5,
-            tags: EntityTags::VISIBLE | EntityTags::EMITTER | EntityTags::SPATIALLY_LOADED,
+            tags: EntityTags::VISIBLE | EntityTags::SPATIALLY_LOADED,
             mesh: m_sphere.id,
             material: mat_fire_ember.id,
             ..Default::default()
@@ -2099,8 +2030,7 @@ pub fn build_kovir_scene(
                 | EntityTags::HAS_SKELETON
                 | EntityTags::UAF_ACTIVE
                 | EntityTags::MOVER_ENABLED
-                | EntityTags::MOTION_MATCHING
-                | EntityTags::TOON_SHADING;
+                | EntityTags::MOTION_MATCHING;
 
             let root_id = engine.world.spawn(EntitySpawnDesc {
                 name: format!("Valdrest Citizen {idx}"),
@@ -2128,8 +2058,7 @@ pub fn build_kovir_scene(
                         | EntityTags::MOVABLE
                         | EntityTags::PERSISTENT
                         | EntityTags::HAS_SKELETON
-                        | EntityTags::UAF_ACTIVE
-                        | EntityTags::TOON_SHADING,
+                        | EntityTags::UAF_ACTIVE,
                     mesh: sub.mesh.id,
                     material: sub.material.id,
                     skeleton: skel_id,
@@ -2194,7 +2123,7 @@ pub fn build_kovir_scene(
     })?;
     uplight_entities.push(keep_lid);
 
-    Ok(CitadelLightRig {
+    Ok(SceneLightRig {
         sun_entity,
         sky_fill_entity,
         uplight_entities,
@@ -2202,5 +2131,7 @@ pub fn build_kovir_scene(
         // Start at 14.9h (crisp West-North-West alpine afternoon sunlight blazing across East crimson ironstone cliffs!)
         hour: 14.9,
         cycle_seconds: 190.0,
+        video_cycle_multiplier: 9.5,
+        min_video_cycle_seconds: 120.0,
     })
 }

@@ -4,11 +4,12 @@ use crate::blackboard::RenderImageResource;
 use crate::rdg::RdgAliasRegion;
 use crate::shaders;
 use crate::snapshot::{
-    FAR_SHADOW_MIN_RADIUS_M, GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch,
-    GpuLight, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc,
-    GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD,
-    INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE, INST_FLAG_WATER,
-    MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
+    CAMERA_FLAG_RESET_HISTORY, FAR_SHADOW_MIN_RADIUS_M, GpuAtmosphereParams, GpuCamera,
+    GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry,
+    GpuPrevModel, GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR,
+    INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD, INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY,
+    INST_FLAG_TOMBSTONE, INST_FLAG_VSM_STATIC_SKIN, INST_FLAG_WATER, MESH_FLAG_INDEX_U16,
+    MESH_FLAG_VOXEL_DAG, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
     pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
@@ -1365,6 +1366,8 @@ pub struct DynamicFrameBuffers {
     pub vis_frame_buf: GpuBuffer,
     /// Double-buffered 128-byte scene-agnostic `GpuWorldSurfaceParams` uniform buffer (zero Frame N-1 race!).
     pub world_surface_buf: GpuBuffer,
+    /// Double-buffered 64-byte data-driven `GpuAtmosphereParams` uniform buffer.
+    pub atmosphere_buf: GpuBuffer,
     /// GPU open-addressing hash-table SVT feedback deduplication (`uint[512]` + compacted `uint[257]`)!
     pub svt_feedback_hash_buf: GpuBuffer,
     pub svt_feedback_compact_buf: GpuBuffer,
@@ -1405,6 +1408,8 @@ pub struct GpuSceneCache {
     /// Chunk-quantized LWC scene origin (1024m snap) keeping static instances bit-identical in `instances_gpu_buf`!
     scene_origin: glam::DVec3,
     scene_origin_initialized: bool,
+    last_cam_world_pos: glam::DVec3,
+    has_prev_camera: bool,
     /// Persistent `EntityId -> GPUScene slot` allocator with tombstone free-list (zero cascade shifting on chunk stream!).
     entity_to_slot: HashMap<EntityId, u32>,
     slot_to_entity: Vec<Option<EntityId>>,
@@ -1865,6 +1870,17 @@ impl GpuSceneCache {
                     b.write_mapped(0, bytemuck::bytes_of(&GpuWorldSurfaceParams::default()))?;
                     b
                 },
+                atmosphere_buf: {
+                    let mut b = GpuBuffer::new(
+                        Arc::clone(&device),
+                        &format!("AtmosphereParams_{slot}"),
+                        std::mem::size_of::<GpuAtmosphereParams>() as u64,
+                        usage,
+                        MemoryLocation::CpuToGpu,
+                    )?;
+                    b.write_mapped(0, bytemuck::bytes_of(&GpuAtmosphereParams::default()))?;
+                    b
+                },
                 svt_feedback_hash_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("SvtFbHash_{slot}"),
@@ -2119,6 +2135,8 @@ impl GpuSceneCache {
             pending_skin_bytes: None,
             scene_origin: glam::DVec3::ZERO,
             scene_origin_initialized: false,
+            last_cam_world_pos: glam::DVec3::ZERO,
+            has_prev_camera: false,
             entity_to_slot: HashMap::with_capacity(32_768),
             slot_to_entity: Vec::with_capacity(32_768),
             slot_seen_stamp: Vec::with_capacity(32_768),
@@ -2595,6 +2613,7 @@ impl GpuSceneCache {
         assets: &AssetRegistry,
         taa_blend: f32,
         denoise_mode: u32,
+        atmosphere: GpuAtmosphereParams,
         world_surface: GpuWorldSurfaceParams,
     ) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
@@ -2731,9 +2750,15 @@ impl GpuSceneCache {
             let mut flags = 0u32;
             if item.tags.contains(EntityTags::VOXEL_FOLIAGE) {
                 flags |= INST_FLAG_FOLIAGE;
+                if !item.is_dynamic_transform {
+                    flags |= INST_FLAG_VSM_STATIC_SKIN;
+                }
                 voxel_foliage_cnt += 1;
             } else if item.tags.contains(EntityTags::WIND_ANIMATED) {
                 flags |= INST_FLAG_FOLIAGE;
+                if !item.is_dynamic_transform {
+                    flags |= INST_FLAG_VSM_STATIC_SKIN;
+                }
                 skeletal_foliage_cnt += 1;
             }
             if item.tags.contains(EntityTags::WATER_EFFECT) {
@@ -2974,6 +2999,17 @@ impl GpuSceneCache {
         let light_count = snapshot.lights.len().min(Self::MAX_LIGHTS) as u32;
         self.active_light_count = light_count;
 
+        let camera_cut = snapshot.frame_index <= 1
+            || !self.has_prev_camera
+            || (cam_wp - self.last_cam_world_pos).length() > 25.0;
+        self.last_cam_world_pos = cam_wp;
+        self.has_prev_camera = true;
+        let camera_flags = if camera_cut {
+            CAMERA_FLAG_RESET_HISTORY
+        } else {
+            0
+        };
+
         let mesh_table_bda = self.mesh_table_buf.device_address;
         let instances_gpu_bda = self.instances_gpu_buf.device_address;
         let skins_gpu_bda = self.frame_bufs[slot].skins_gpu_buf.device_address;
@@ -3028,7 +3064,7 @@ impl GpuSceneCache {
             prev_models_bda: self.frame_bufs[slot].prev_models_buf.device_address,
             svt_page_table_bda: self.vt.page_table_bda(),
             primary_shadow_light_idx: snapshot.primary_shadow_light_idx,
-            camera_flags: 0,
+            camera_flags,
         };
 
         let gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);
@@ -3042,6 +3078,8 @@ impl GpuSceneCache {
         let fb = &mut self.frame_bufs[slot];
         fb.world_surface_buf
             .write_mapped(0, bytemuck::bytes_of(&ws))?;
+        fb.atmosphere_buf
+            .write_mapped(0, bytemuck::bytes_of(&atmosphere))?;
         let world_surface_bda = fb.world_surface_buf.device_address;
         let gpu_vis_frame = GpuVisFrameDesc {
             camera_bda: fb.camera_buf.device_address,

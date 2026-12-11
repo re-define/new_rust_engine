@@ -154,11 +154,7 @@ pub fn skin_foliage_mesh(mesh: &mut MeshAsset) {
 /// skinning matrices (Trunk spine `0..=4` + 4 Lower Boughs `5..=8` + 3 Upper Boughs `9..=11`) for GPU
 /// Nanite Skinning without WPO. Scale-invariant root-anchored FK so 0.6m ferns and 22m pines alike
 /// bend organically with independent radial branch phase lag!
-pub fn evaluate_foliage_wind_palettes(
-    time_s: f32,
-    wind_strength: f32,
-    _ref_height_m: f32,
-) -> Vec<Mat4> {
+pub fn evaluate_foliage_wind_palettes(time_s: f32, wind_strength: f32) -> Vec<Mat4> {
     let wind = wind_strength.clamp(0.0, 3.0);
     let mut out = Vec::with_capacity(FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT);
 
@@ -251,11 +247,10 @@ pub fn evaluate_foliage_wind_palettes_dual(
     time_s: f32,
     prev_time_s: f32,
     wind_strength: f32,
-    ref_height_m: f32,
 ) -> (Vec<Mat4>, Vec<Mat4>) {
     (
-        evaluate_foliage_wind_palettes(time_s, wind_strength, ref_height_m),
-        evaluate_foliage_wind_palettes(prev_time_s, wind_strength, ref_height_m),
+        evaluate_foliage_wind_palettes(time_s, wind_strength),
+        evaluate_foliage_wind_palettes(prev_time_s, wind_strength),
     )
 }
 
@@ -376,7 +371,7 @@ mod tests {
         assert!(unified.uvs.iter().any(|uv| uv[1] == 0.0));
         assert!(unified.uvs.iter().any(|uv| uv[1] > 0.78));
 
-        let (curr, prev) = evaluate_foliage_wind_palettes_dual(3.2, 3.18, 1.2, 10.0);
+        let (curr, prev) = evaluate_foliage_wind_palettes_dual(3.2, 3.18, 1.2);
         assert_eq!(curr.len(), FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT);
         assert_eq!(prev.len(), FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT);
         for v in 0..FOLIAGE_WIND_VARIANTS {

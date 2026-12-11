@@ -29,7 +29,6 @@ const _: () = assert!(std::mem::size_of::<ExposurePush>() == 32);
 #[repr(C)]
 struct BloomPush {
     src_slot: u32,
-    add_slot: u32,
     dst_slot: u32,
     dst_w: u32,
     dst_h: u32,
@@ -37,7 +36,7 @@ struct BloomPush {
     knee: f32,
     blend_weight: f32,
 }
-const _: () = assert!(std::mem::size_of::<BloomPush>() == 32);
+const _: () = assert!(std::mem::size_of::<BloomPush>() == 28);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -137,7 +136,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             hdr_slot: post_taa_hdr_slot,
             width: w,
             height: h,
-            delta_time: 1.0 / 60.0,
+            delta_time: env.snapshot.delta_time_s.clamp(1.0e-4, 0.1),
         };
         rdg.add_pass_full(
             "AutoExposureHistogramPass",
@@ -169,7 +168,6 @@ impl PostProcessStage for TaaAndAcesPostStage {
         let (m0_w, m0_h) = mip_extent(0);
         let pre_pc = BloomPush {
             src_slot: post_taa_hdr_slot,
-            add_slot: u32::MAX,
             dst_slot: bloom_mip_u[0],
             dst_w: m0_w,
             dst_h: m0_h,
@@ -205,7 +203,6 @@ impl PostProcessStage for TaaAndAcesPostStage {
             let (dst_w, dst_h) = mip_extent(lvl);
             let down_pc = BloomPush {
                 src_slot: bloom_mip_s[lvl - 1],
-                add_slot: u32::MAX,
                 dst_slot: bloom_mip_u[lvl],
                 dst_w,
                 dst_h,
@@ -245,7 +242,6 @@ impl PostProcessStage for TaaAndAcesPostStage {
             let (dst_w, dst_h) = mip_extent(dst_lvl);
             let up_pc = BloomPush {
                 src_slot: bloom_mip_s[src_lvl],
-                add_slot: u32::MAX,
                 dst_slot: bloom_mip_u[dst_lvl],
                 dst_w,
                 dst_h,

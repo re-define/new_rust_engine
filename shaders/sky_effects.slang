@@ -9,6 +9,7 @@ import common;
 struct EffectsPush {
     uint64_t camera_bda;
     uint64_t vis64_bda;
+    uint64_t atmosphere_bda;
     uint resolved_lighting_slot;
     uint sky_view_slot;
     uint sky_aerial_slot;
@@ -16,7 +17,7 @@ struct EffectsPush {
     uint out_hdr_slot;
     uint width;
     uint height;
-    uint enable_aerial_fog; // 0 = off, 1 = standard aerial + vol fog, 2 = alpine valley + cliff mist + vol fog
+    uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<EffectsPush> pc;
@@ -110,24 +111,27 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         ? sampleSkyViewPhysical(pc.sky_view_slot, view_dir, sun_dir, moon_dir)
         : gTextures[pc.resolved_lighting_slot].Load(int3(tid.xy, 0)).rgb;
 
-    if (pc.enable_aerial_fog != 0u) {
-        if (!is_sky) {
-            // 1. Long-Range Physical Rayleigh + Mie 3D Aerial Perspective LUT (`0..32 km`)!
-            float dist_m = length(pos);
-            float dist_km = dist_m * 0.001;
-            float aerial_fade = smoothstep(0.06, 0.25, dist_km);
-            if (aerial_fade > 0.001) {
-                float4 ap = sampleAerialLutTrilinear(pc.sky_aerial_slot, uv, dist_km);
-                float ap_w = (pc.enable_aerial_fog == 2u) ? 0.50 : 0.36;
-                float t_eff = lerp(1.0, ap.a, aerial_fade * ap_w);
-                lit = lit * t_eff + ap.rgb * (aerial_fade * ap_w);
+    if (pc.atmosphere_bda != 0) {
+        GpuAtmosphereParams atmo = *(GpuAtmosphereParams*)pc.atmosphere_bda;
+        if (atmo.mist_density_and_globals.z > 0.5) {
+            float ap_w = saturate(atmo.fog_albedo_and_aerial.w);
+            if (!is_sky && ap_w > 0.001) {
+                // 1. Long-Range Physical Rayleigh + Mie 3D Aerial Perspective LUT (`0..32 km`)!
+                float dist_m = length(pos);
+                float dist_km = dist_m * 0.001;
+                float aerial_fade = smoothstep(0.06, 0.25, dist_km);
+                if (aerial_fade > 0.001) {
+                    float4 ap = sampleAerialLutTrilinear(pc.sky_aerial_slot, uv, dist_km);
+                    float t_eff = lerp(1.0, ap.a, aerial_fade * ap_w);
+                    lit = lit * t_eff + ap.rgb * (aerial_fade * ap_w);
+                }
             }
-        }
 
-        // 2. Near/Mid `160×90×64` Froxel Volumetric Fog (VSM God-Rays + Local Light Shafts + Valley Mist)!
-        float view_z = is_sky ? VF_Z_FAR : max(-mul(cam.view, float4(pos, 1.0)).z, VF_Z_NEAR);
-        float4 vf = sampleVolFogTrilinear(pc.vol_fog_slot, uv, min(view_z, VF_Z_FAR));
-        lit = lit * vf.a + vf.rgb;
+            // 2. Near/Mid `160×90×64` Froxel Volumetric Fog (VSM God-Rays + Local Light Shafts + Participating Medium)!
+            float view_z = is_sky ? VF_Z_FAR : max(-mul(cam.view, float4(pos, 1.0)).z, VF_Z_NEAR);
+            float4 vf = sampleVolFogTrilinear(pc.vol_fog_slot, uv, min(view_z, VF_Z_FAR));
+            lit = lit * vf.a + vf.rgb;
+        }
     }
 
     gStorageImages[pc.out_hdr_slot][tid.xy] = float4(max(lit, 0.0), is_sky ? 0.0 : 1.0);

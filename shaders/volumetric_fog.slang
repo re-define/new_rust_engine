@@ -14,10 +14,11 @@ struct VolFogPush {
     uint64_t vsm_frame_bda;
     uint64_t vsm_mapping_bda;
     uint64_t sky_sh_bda;
+    uint64_t atmosphere_bda;
     uint vsm_pool_slot;
     uint in_fog_slot;
     uint out_fog_slot;
-    uint mode_flags; // 0 = off, 1 = standard aerial, 2 = alpine valley + cliff mist
+    uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<VolFogPush> pc;
@@ -107,7 +108,12 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= VF_W || tid.y >= VF_H || tid.z >= VF_D) return;
     uint2 dst_px = froxelToAtlasPx(tid);
 
-    if (pc.mode_flags == 0u) {
+    if (pc.atmosphere_bda == 0) {
+        gStorageImages[pc.out_fog_slot][dst_px] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    GpuAtmosphereParams atmo = *(GpuAtmosphereParams*)pc.atmosphere_bda;
+    if (atmo.mist_density_and_globals.z <= 0.5) {
         gStorageImages[pc.out_fog_slot][dst_px] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -129,25 +135,26 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
     float3 rel_pos = view_dir * ray_t;
     float3 abs_pos = rel_pos + cam.camera_world_pos.xyz;
 
-    // 1. Height-exponential participating medium density + subtle animated cliff mist
-    float density = 0.0;
-    float3 albedo = float3(0.75, 0.84, 0.92);
-    if (pc.mode_flags == 1u) {
-        float h_decay = exp(-max(abs_pos.y + 4.0, 0.0) * 0.018);
-        density = 0.00022 * h_decay;
-    } else {
-        // Kovir alpine glacial valley mist + light mountain cloud wisps (keeps hero sightlines crisp!)
-        float h_decay = exp(-max(abs_pos.y - 4.0, 0.0) * 0.012);
-        density = 0.00018 + 0.00062 * h_decay;
-        float band = exp(-pow((abs_pos.y - 125.0) / 48.0, 2.0));
-        float mist_dist = smoothstep(95.0, 185.0, ray_t);
+    // 1. Generic data-driven height-exponential participating medium + optional altitude mist band
+    float base_density = max(atmo.fog_height_params.x, 0.0);
+    float height_density = max(atmo.fog_height_params.y, 0.0);
+    float base_height_m = atmo.fog_height_params.z;
+    float height_falloff = max(atmo.fog_height_params.w, 0.0);
+    float h_decay = exp(-max(abs_pos.y - base_height_m, 0.0) * height_falloff);
+    float density = base_density + height_density * h_decay;
+
+    float mist_density = atmo.mist_density_and_globals.x;
+    if (mist_density > 1e-6) {
+        float half_h = max(atmo.mist_band_params.y, 1.0);
+        float band = exp(-pow((abs_pos.y - atmo.mist_band_params.x) / half_h, 2.0));
+        float mist_dist = smoothstep(atmo.mist_band_params.z, max(atmo.mist_band_params.w, atmo.mist_band_params.z + 1.0), ray_t);
         if (band > 0.05 && mist_dist > 0.001) {
             float t_anim = cam.camera_world_pos.w;
             float n = vnoise3(abs_pos * float3(0.0038, 0.011, 0.0038) + float3(t_anim * 0.012, 0.0, -t_anim * 0.008));
-            density += saturate((n - 0.52) * 3.0) * band * mist_dist * 0.0022;
+            density += saturate((n - 0.52) * 3.0) * band * mist_dist * mist_density;
         }
-        albedo = float3(0.68, 0.80, 0.90);
     }
+    float3 albedo = atmo.fog_albedo_and_aerial.rgb;
 
     if (density <= 1e-6) {
         gStorageImages[pc.out_fog_slot][dst_px] = float4(0.0, 0.0, 0.0, 0.0);
@@ -171,7 +178,7 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
         ? max(((float4*)pc.sky_sh_bda)[0].rgb * 0.282095, float3(0.02, 0.03, 0.05))
         : lerp(float3(0.03, 0.05, 0.09), float3(0.28, 0.42, 0.56), day_t);
 
-    float phase = hgPhase(dot(view_dir, L_dir), 0.62);
+    float phase = hgPhase(dot(view_dir, L_dir), clamp(atmo.mist_density_and_globals.w, -0.9, 0.9));
     float3 dir_col = (sun_dir.y >= 0.04)
         ? (sun_trans * (3.2 * day_t))
         : (float3(0.18, 0.26, 0.44) * smoothstep(-0.05, 0.18, moon_dir.y));

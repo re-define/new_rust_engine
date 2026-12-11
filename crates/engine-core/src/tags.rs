@@ -17,7 +17,6 @@ impl EntityTags {
     pub const SPATIALLY_LOADED: Self = Self(1 << 1);
     pub const HLOD_PROXY: Self       = Self(1 << 2);
     pub const PERSISTENT: Self       = Self(1 << 3);
-    pub const STREAMING_SOURCE: Self = Self(1 << 4);
 
     // Physics (bits 8..15)
     pub const PHYSICS_CAPABLE: Self  = Self(1 << 8);
@@ -25,7 +24,6 @@ impl EntityTags {
     pub const KINEMATIC: Self        = Self(1 << 10);
     pub const DYNAMIC_BODY: Self     = Self(1 << 11);
     pub const STATIC_COLLIDER: Self  = Self(1 << 12);
-    pub const RAGDOLL: Self          = Self(1 << 13);
 
     // Animation & Mover (bits 16..23)
     pub const HAS_SKELETON: Self     = Self(1 << 16);
@@ -41,10 +39,7 @@ impl EntityTags {
     pub const VOXEL_FOLIAGE: Self    = Self(1 << 28);
     pub const LIGHT: Self            = Self(1 << 29);
     pub const LIGHT_INFINITE: Self   = Self(1 << 30);
-    pub const EMITTER: Self          = Self(1 << 31);
-    pub const TRANSPARENT: Self      = Self(1 << 32);
     pub const WATER_EFFECT: Self     = Self(1 << 33);
-    pub const TOON_SHADING: Self     = Self(1 << 34);
     pub const WIND_ANIMATED: Self    = Self(1 << 35);
 
     #[inline]

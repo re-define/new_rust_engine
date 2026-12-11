@@ -5,7 +5,7 @@
 use crate::blackboard::RenderBlackboard;
 use crate::gpu_scene::GpuSceneCache;
 use crate::rdg::RdgBuilder;
-use crate::snapshot::RenderSnapshot;
+use crate::snapshot::{GpuAtmosphereParams, RenderSnapshot};
 use anyhow::Result;
 use engine_assets::GpuWorldSurfaceParams;
 use engine_jobs::WorkerPool;
@@ -13,7 +13,6 @@ use engine_rhi_vulkan::WorkerCommandPools;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RenderStage {
-    TransferAndSkinning,
     VisibilityGeometry,
     Shadow,
     MaterialShading,
@@ -33,11 +32,10 @@ pub enum DenoiseMode {
 pub struct RenderConfig {
     pub enable_shadows: bool,
     pub denoise_mode: DenoiseMode,
-    pub enable_aerial_fog: bool,
-    /// Enables Kovir Alpine Valley height fog + depth-aware ray-marched cliffside cloud mist.
-    pub alpine_atmosphere: bool,
     pub enable_taa: bool,
     pub taa_blend: f32,
+    /// Scene-authored generic Atmosphere & Volumetric Fog parameter collection.
+    pub atmosphere: GpuAtmosphereParams,
     /// Scene-authored generic World Surface Parameter Collection (triplanar terrain layers,
     /// top-coat deposition, and global wetness).
     pub world_surface: GpuWorldSurfaceParams,
@@ -48,10 +46,9 @@ impl Default for RenderConfig {
         Self {
             enable_shadows: true,
             denoise_mode: DenoiseMode::RelaxAtrous,
-            enable_aerial_fog: true,
-            alpine_atmosphere: false,
             enable_taa: true,
             taa_blend: 0.16,
+            atmosphere: GpuAtmosphereParams::default(),
             world_surface: GpuWorldSurfaceParams::default(),
         }
     }
@@ -171,8 +168,10 @@ impl ModularRenderPipeline {
                 e.build_passes(env, rdg, blackboard)?;
             }
         }
-        for p in &self.post_stages {
-            p.build_post_passes(env, rdg, blackboard)?;
+        let mut post_order: Vec<usize> = (0..self.post_stages.len()).collect();
+        post_order.sort_by_key(|&i| self.post_stages[i].order());
+        for i in post_order {
+            self.post_stages[i].build_post_passes(env, rdg, blackboard)?;
         }
         Ok(())
     }
