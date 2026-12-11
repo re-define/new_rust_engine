@@ -20,7 +20,7 @@ flowchart TB
         Comp -->|"曲面/近景"| QEM["边界锁定 QEM 半边塌缩\n-> 更粗三角簇"]
         Comp -->|"植被/拓扑耗尽"| Vox["精确 13 轴 SAT 分箱 +\nLOD-0 3D CSR MeshRayGrid 直追原始叶片\n16 条盒内裁剪 GenerateRay (RayBackUp=0)"]
         Vox --> Heap["零命中空气格即刻剔除 +\nCrofton CoverageHeap (<= floor(CoverageSum))\n-> 离散命中三角形重心 UV + 3x3 TSGGX"]
-        Heap --> Pack["空间 4x4x4 砖打包\n-> 选举主导 Brick.BoneIndex\n-> FitIsotropic(Axis, Alpha) + ReverseBrickBits\n-> NDAG v9 离线缓存 (32B Group + 连续根分区)"]
+        Heap --> Pack["空间 4x4x4 砖打包\n-> 选举主导 Brick.BoneIndex\n-> FitIsotropic(Axis, Alpha) + ReverseBrickBits\n-> NDAG v10 自包含页离线缓存 (32B Group + 连续根分区)"]
         QEM --> Next["进入下一 DAG 层 (最高 10 层)\n直至收敛至 1~2 个根体素簇 -> 8 叉 BVH"]
         Pack --> Next
     end
@@ -62,7 +62,7 @@ flowchart TB
 
 ---
 
-## 3. 算法二：UE 5.7 反膨胀体素化（`NDAG` v9）——13 轴 SAT、`MeshRayGrid`、`TSGGX` 与 Crofton `CoverageHeap`
+## 3. 算法二：UE 5.7 反膨胀体素化（`NDAG` v10）——13 轴 SAT、`MeshRayGrid`、`TSGGX` 与 Crofton `CoverageHeap`
 
 体素化绝不是简单的“三角形 AABB 落入格子就置 1”，那样会导致树冠轮廓比原始叶片大出一圈、体积严重膨胀且失去法线统计特性。UE 5.7 `Cluster.cpp::Voxelize` + `SGGX.h`（完整反膨胀移植于 [sggx.rs](../../crates/engine-assets/src/sggx.rs) 与 [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) `NDAG` v9）执行以下四步精确物理体素化：
 
@@ -199,11 +199,13 @@ flowchart TB
 | **64 深度桶前向后光栅化** | `NaniteRasterBinning.usf`（`RasterGroupDepthBlock`）+ `OcclusionTestPixel` | **已完整对齐**（`brick_depth_prefix/scatter` + HW/SW 混合，**Kovir 实测 Early-Z 拒绝率 94.3%**） |
 | **解析 SGGX 微表面 BRDF** | `SGGX.ush` + `ShadingModels.ush:851-941` | **已完整对齐**（[lighting_direct.slang](../../shaders/lighting_direct.slang) + 无额外附件法线长度编码） |
 | **Nanite Skinning（零 WPO）** | `NaniteEncodeSkinning.cpp` + `NaniteVertexDeformation.ush` | **已完整对齐**（12 骨骼树干+主枝、`QuantizeWeights`、双帧蒙皮速度、`skinClusterBounds`） |
-| **统一烘焙器与离线 `.ndag` 落盘** | 离线 Cooking 写入持久化 Nanite 流式资源，运行时零烘焙 | **已完整对齐**（`baker.rs` 与 `dag_bvh.rs` 彻底统一，CRC32 校验内容寻址 `assets/baked_dag/dag_<hash16>.ndag` + `--bake-dags` 离线烘焙 CLI，启动 **100% 命中零现烘**） |
+| **统一烘焙器与离线 `.ndag` 落盘** | 离线 Cooking 写入持久化 Nanite 流式资源，运行时零烘焙 | **已完整对齐**（`baker.rs` 与 `dag_bvh.rs` 彻底统一，内容寻址 `assets/baked_dag/dag_<hash16>.ndag` + `--bake-dags` 离线烘焙 CLI；`NDAG` v10 将体素簇与三角簇统一打包进自包含 64 KiB 根页 / 128 KiB 流式页，启动仅读元数据与根页，细粒度体素砖按 GPU 反馈按需流入） |
 | **通用 $O(1)$ 根组早停与统一混合阴影遍历** | 远景 HLOD / Impostor 直接消费粗级 Nanite Voxel 簇 | **已完整对齐**（彻底消除 `ProxyOnly` 24 组 / 阴影 48 组尾扫 Hack，改为数学等价的连续根组 $O(1)$ 早停 + 单一 64 深栈 BVH8 主/影混合遍历） |
-| **后续可演进差异** | 非均匀 `8×8` 砖打包与可变体素颜色调色板、GPU 驱动每实例自定义骨骼缓冲（支持物理折断/受击形变） | 当前植被复用 32 组相移 12 骨骼调色板（单棵树无法独立受击弯曲）；体素单元采用 16B `GpuVoxelCell`（可进一步位压缩至 8B/cell 减半显存） |
+| **后续可演进差异** | 非均匀 `8×8` 砖打包与可变体素颜色调色板、GPU 驱动每实例自定义骨骼缓冲（支持物理折断/受击形变） | 当前植被复用 32 组相移 12 骨骼调色板（单棵树无法独立受击弯曲）；体素单元采用 16B `GpuVoxelCell`（可进一步位压缩至 8B/cell）；页内顶点与体素数据尚未比特流量化 |
+| **GPU 零展平装配体与骨骼继承** | `NaniteAssemblyTransform.ush`（正交化父骨 + 绑定姿态算 LOD） | **已对齐**（共享 80B `GpuAssemblyPart` SSBO；Modified Gram-Schmidt 正交化 `cur_bone * part_local`；未蒙皮矩阵算 LOD 误差保证风摆中 DAG 截断时间稳定，蒙皮矩阵用于剔除与光栅；体素砖与三角簇共用同一部件变换） |
 
-### 实测验证（NVIDIA GeForce RTX 5070 · 1920×1080 · `NDAG` v9）
-- **离线统一烘焙（`--bake-dags`）**：全三场景共 **172 份** 唯一 `NDAG` v9（含 36 套 SGGX 植被 DAG / 52,121 砖 / 123,078 单元，总占用 `115.09 MiB`）+ **111 份** `.vtex` v2 预压缩 SVT 缓存（`165.79 MiB`），二次启动 **100% 离线缓存命中（172/172 DAG + 125/125 VTEX，3.06s）**；三场景全部通过 Khronos Vulkan 1.3 Core + SyncVal **0 错误 / 0 同步冒险**。
-- **Kovir（53.4 亿源三角/帧 · 35,198 实体 · 1080p）**：`NDAG` v9 缓存命中 **`81/81`**，21,063 DAG 实例中仅 `1,243/f` 脏补丁（**94.1% 静态槽位零覆写**），主通道 6.41M + 阴影 8.31M DAG 三角/帧，单帧 95,004 HW + 1,608,740 SW `4×4×4` 亚像素体素砖（64 深度桶 Early-Z 拒绝率 **`78.3%`**，簇级 Hi-Z 净剔除 **`30.1%`**），全管线实测 **`63.6 FPS`（`15.72 ms/frame`）**；720p 闪烁审计 `valdrest_steady_sun` 仅 **`0.02%`（212 px）/ Severe `0.00%`（4 px）**（VSM 静态缓存 **87/87 = 100.0%**），`valdrest_moving_sun` 仅 `0.02%` / `0.00%`。
-- **Skybridge / Citadel（1080p）**：`NDAG` v9 命中率 **`44/44`** 与 **`35/35`**，深度桶 Early-Z 拒绝率 **`57.5% / 68.9%`**，实测 **`129.0 FPS（7.75 ms/f）`** 与 **`121.6 FPS（8.22 ms/f）`**。
+### 实测验证（NVIDIA GeForce RTX 5070 · 1920×1080 · `NDAG` v10 簇页级流式）
+- **离线统一烘焙（`--bake-dags`）**：三场景共 **172 份** `NDAG` v10（36 套 SGGX 植被 DAG；234 个根页 + 3,353 个流式页，磁盘 `422.10 MiB`，作为本地派生缓存不入库），二次执行 **172/172 命中（3.15s）**；三场景 Khronos Vulkan 1.3 Core + SyncVal **0 校验消息**。
+- **Kovir（53.4 亿源三角/帧 · 1080p）**：实测 **58.7–59.7 FPS**；主通道 6.42M + 阴影 7.87M DAG 三角/帧，单帧约 11.5 万 HW + 165 万 SW `4×4×4` 体素砖（64 深度桶 Early-Z 拒绝率 **79.0%**）；几何页 98 根 + 1,557 流式驻留、850 活跃、稳态 0 淘汰；5 个 GPU 零展平装配体针叶树。720p 闪烁审计 `valdrest_steady_sun` **0.02% / Severe 0.00%**（VSM 静态缓存 **87/87**），`valdrest_moving_sun` **0.05% / 0.01%**。
+- **Skybridge / Citadel（1080p）**：实测 **107.9–119.7 FPS** 与 **101.2–112.4 FPS**，深度桶 Early-Z 拒绝率 **57.1% / 69.3%**。
+- **与 v9 全量驻留对比**：Step 6 时 Kovir 63.6 / Skybridge 129.0 / Citadel 121.6 FPS；当前约低 6–15%，来自每簇多一次页头读取与更宽 BVH 队列，换取 DAG 网格全量顶点/索引显存清零与按需驻留。

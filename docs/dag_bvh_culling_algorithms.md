@@ -1,10 +1,12 @@
 # Cluster DAG、LOD 分层 8 路 BVH 构建与 GPU 运行时筛选算法详解
 
-> 本文档系统梳理 **`new_rust_engine`**（Rust 2024 + Vulkan 1.3 + Slang）中对标 **Unreal Engine 5.7+ Nanite** 的完整几何层级构建与运行时 GPU-Driven 筛选管线，涵盖从离线网格切分、`NDAG` v6 混合三角+体素 Cluster DAG 烘焙、单层根部 LOD 分桶的 8 路空间 BVH 构建，到运行时自适应 1–8 层间接 BVH 遍历、双趟 Reverse-Z Hi-Z 遮挡恢复、4 路软硬件光栅分流与 64 对数深度桶排序的全部核心算法、数学公式、数据结构字节布局与工程调优实战。
+> 本文档系统梳理 **`new_rust_engine`**（Rust 2024 + Vulkan 1.3 + Slang）中对标 **Unreal Engine 5.7+ Nanite** 的完整几何层级构建与运行时 GPU-Driven 筛选管线，涵盖从离线网格切分、混合三角+体素 Cluster DAG 烘焙、`NDAG` v10 自包含 64 KiB 根页 / 128 KiB 流式页分页、单层根部 LOD 分桶的 8 路空间 BVH 构建，到运行时自适应 1–8 层间接 BVH 遍历、GPU 反馈驱动的簇页级按需流式、GPU 原生零展平 Nanite Assemblies、双趟 Reverse-Z Hi-Z 遮挡恢复、4 路软硬件光栅分流与 64 对数深度桶排序的全部核心算法、数学公式、数据结构字节布局与工程调优实战。
+
+> **版本说明**：第三 ~ 六章记录离线 DAG/BVH 构建算法与运行时筛选主干的推导；后续重构引入的分页格式、流式状态机与装配体遍历见第二章（已更新）与[第七章](#七p2-更新ndag-v10-簇页级按需流式与-gpu-零展平装配体)，两者描述不一致处以第七章为准。
 
 **核心源码入口：**
-- 离线 DAG + SGGX 体素 + 8 路 BVH 烘焙器：`crates/engine-assets/src/dag_bvh.rs` · `crates/engine-assets/src/sggx.rs` · `crates/engine-assets/src/foliage.rs`
-- 运行时 GPU 资源与管线编排：`crates/engine-render-core/src/gpu_scene.rs` · `crates/render-geometry/src/lib.rs` · `crates/render-shadow/src/lib.rs`
+- 离线 DAG + SGGX 体素 + 8 路 BVH 烘焙器与分页：`crates/engine-assets/src/dag_bvh.rs` · `crates/engine-assets/src/dag_paging.rs` · `crates/engine-assets/src/sggx.rs` · `crates/engine-assets/src/foliage.rs`
+- 运行时 GPU 资源、几何页流式与管线编排：`crates/engine-render-core/src/gpu_scene.rs` · `crates/engine-render-core/src/geometry_streaming.rs` · `crates/render-geometry/src/lib.rs` · `crates/render-shadow/src/lib.rs`
 - GPU 筛选与光栅分流着色器：`shaders/common.slang` · `shaders/cluster_instances.slang` · `shaders/cluster_bvh.slang` · `shaders/cluster_occlusion.slang` · `shaders/brick_depth_prefix.slang` · `shaders/brick_depth_scatter.slang` · `shaders/hiz_build.slang` · `shaders/cluster_soft_rast.slang`
 
 ---
@@ -15,7 +17,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph Offline["离线烘焙阶段 (dag_bvh.rs --bake-dags -> NDAG v6)"]
+    subgraph Offline["离线烘焙阶段 (dag_bvh.rs + dag_paging.rs --bake-dags -> NDAG v10)"]
         O1["MeshAsset 输入\n(位置 / 法线 / UV / 12骨骼蒙皮)"]
         O2["Morton-3D 排序与 Meshlet 切分\n(<= 64 顶点, <= 124 三角面)"]
         O3["同层聚类分组 (每组 <= 4 簇)\n三角簇: 边邻接+O(N)Morton滑窗\n体素簇: 空间质心最近邻"]
@@ -23,7 +25,7 @@ flowchart TB
         O5["边界锁定 Garland-Heckbert QEM\n(跨组边界顶点锁定, 无裂缝简化)"]
         O6["12光线 Fibonacci SGGX 体素化\n+ CoverageHeap + ExtraVoxels\n-> 4x4x4 ReverseBrickBits 砖"]
         O7["单层根部 LOD 分桶 BVH8\n(根按 lod_level <= 8 桶, 桶内8路空间划分)"]
-        O8["NDAG v6 内容寻址落盘\n(64B Header + CRC32, 启动100%命中)"]
+        O8["NDAG v10 内容寻址落盘\n(元数据 + 64 KiB 根页 | 128 KiB 流式页, 逐页 CRC32)"]
 
         O1 --> O2 --> O3 --> O4
         O4 -->|"硬表面 / 近景清晰几何"| O5 -->|"下一层循环 (至根组 <= 2 簇)"| O3
@@ -32,8 +34,8 @@ flowchart TB
     end
 
     subgraph Runtime["运行时 GPU-Driven 双趟筛选阶段 (render-geometry + shaders)"]
-        R0["Stage 0: cluster_instances.slang\n1. 蒙皮根视锥剔除 -> 写 BVH L0 队列\n2. ProxyOnly O(1) 尾部直出 SGGX 体素\n3. 近/远体素砖阴影 + O(log N) BVH8 阴影"]
-        R1["Stage 1 (Pass 1): cluster_bvh.slang\n自适应 1~8 层 Ping-Pong 间接遍历\n节点级蒙皮视锥 + 子树误差 + Prev-Hi-Z 剪枝\n叶节点无缝 DAG Cut + 流式页驻留门控"]
+        R0["Stage 0: cluster_instances.slang\n1. 实例/装配体粗剔除 -> 展开共享部件子 DAG\n2. O(1) 根组早停或写 BVH L0 队列\n3. 统一 BVH8 近/远阴影遍历"]
+        R1["Stage 1 (Pass 1): cluster_bvh.slang\n自适应 1~8 层 Ping-Pong 间接遍历\n节点级蒙皮视锥 + 子树误差 + Prev-Hi-Z 剪枝\n叶节点无缝 DAG Cut + STREAMING_LEAF 页请求"]
         R2["Stage 2 (Pass 1): cluster_occlusion.slang\n簇级 SkinClusterBounds + Prev-Hi-Z 剔除\n4路光栅分流 (SW微三角/HW三角/SW砖/HW砖)\n+ 64 对数深度桶直方图计数"]
         R3["Stage 2B: Blelloch 前缀和 + Wave 标量化散布\n(brick_depth_prefix + brick_depth_scatter)"]
         R4["Pass 1 光栅化写入统一 VisBuffer64\n(HW Mesh + SW MicroTri + HW/SW Voxel Bricks)"]
@@ -44,7 +46,7 @@ flowchart TB
         R0 --> R1 --> R2 --> R3 --> R4 --> R5 --> R6 --> R7
     end
 
-    O8 ==>|"零现烘秒级加载至 GpuOnly VRAM"| R0
+    O8 ==>|"启动仅读元数据+根页; 流式页由 GPU 反馈按需调入"| R0
 ```
 
 ### 1.2 保证“零裂缝、零破洞、零闪烁”的四条核心数学不变量
@@ -66,8 +68,8 @@ flowchart TB
    - 因此若在某内部节点处已有 $E_{\text{px}}(S_{\text{lod}}(u), e_{\max}(u)) \le T$，则其子树内**不可能存在任何满足 $E_{\text{px}} > T$ 的叶组**，整棵子树可安全剪枝。
 
 3. **祖先闭合流式驻留不变量（Ancestor-Closed Streaming Residency）**
-   - 根组（$e_{\text{parent}} = +\infty$）常驻显存永不驱逐；非根组携带 `page_unit_id` 与指向更细子组的 `finer_group_hint`。
-   - 若某细层流式页尚未驻留（`!isPageUnitResident(finer.page_unit_id)`），运行时将父组**强制钳制为叶节点（`finer_not_resident = true`）**并跳过自身 `self_px <= T` 剔除，保证模型在流式加载期间绝不出现局部缺失破洞。
+   - 根组位于常驻 64 KiB 根页永不驱逐；非根组按 `(lod_level DESC, Morton3D)` 打包进 128 KiB 流式页，数学保证 `page(父组) <= page(子组)`。
+   - 子组所在页未驻留时，父簇携带 `MESHLET_FLAG_STREAMING_LEAF`（`flags[31:16]` 为子页号），运行时即使 `self_px > T` 也绘制该父簇并发出页请求；子页安装时 `FFixupChunk` 同批写入子组 `resident_page_cluster` 并清除父簇叶位，淘汰时反向恢复。安装严格父先于子、淘汰严格子先于父（`child_resident_count`），流式期间无破洞、无重叠。
 
 4. **双趟 Hi-Z 零漏画不变量（Zero-Popping Two-Pass Occlusion）**
    - Pass 1 使用**上一帧** Hi-Z 剔除被遮挡的 BVH 节点与簇，但**不直接丢弃**，而是压入延迟队列（`bvh_deferred_buf` / `cluster_deferred_buf`）。
@@ -82,18 +84,21 @@ flowchart TB
 | 结构体 | 大小 | 核心字段与设计意图 |
 | :--- | :---: | :--- |
 | **`GpuBvhNode`** | **80 B** | `bounds_sphere[4]`（紧致剔除球）、`lod_sphere[4]`（单调 LOD 球）、`box_center[3]` + `box_extent[3]`（局部 AABB，供 `skinBvhNodeBounds` 蒙皮扩展）、`max_error`（子树最大父误差）、`bone_mask`（32-bit 后代骨骼并集掩码）、`first_child_or_group`、`child_count`（`0` 表示叶节点，指向 `groups[]`）、`level` |
-| **`GpuClusterGroup`** | **48 B** | `bounds_sphere[4]`（全组共享的父误差评估球）、`geometric_error`、`parent_error`（根组为 `f32::INFINITY`）、`first_cluster` + `cluster_count`（连续切片索引 `meshlets[]`）、`lod_level`、`page_unit_id`（`u32::MAX` 表示常驻）、`flags`（`RESIDENT \| VOXEL_REPLACEMENT`）、`finer_group_hint` |
+| **`GpuClusterGroup`** | **32 B** | `bounds_sphere[4]`（全组共享的父误差评估球）、`geometric_error`、`parent_error`（根组为 `f32::INFINITY`）、`resident_page_cluster`（`(is_root << 31) \| (phys_slot << 9) \| first_local_cluster`，未驻留为 `0xFFFFFFFF`，由 `FFixupChunk` 修补）、`count_and_page`（低 16 位簇数 + 高 16 位逻辑页号） |
 | **`GpuMeshlet`** | **96 B** | 统一表示**三角 Meshlet** 或 **体素砖簇**（由 `MESHLET_FLAG_VOXEL_BRICKS` 区分）：`bounds_sphere[4]`、`lod_sphere[4]`、`box_center/extent`、`cluster_error`、`parent_error`；四元组复用字段：`vertex_offset/count`（三角：局部顶点偏移与个数 `1..=64`；体素：`voxel_bricks[]` 偏移与砖数 `1..=16`）、`triangle_offset/count`（三角：三角形偏移与面数 `1..=124`；体素：起始单元偏移与占满单元数）；`group_idx`、`flags`、`bone_influence_offset/count` |
 | **`GpuVoxelBrick`** | **48 B** | `origin_size[4]`（砖最小角 + `voxel_size`）、`rev_occ_lo/hi`（64-bit `occ.reverse_bits()`，实现 UE 单条有符号左移命中测试 `int64_t(rev64 << bit) < 0`）、`bounds_packed`（紧致占满子盒 12-bit：`lo_xyz` 各 2-bit + `hi_xyz` 各 2-bit）、`joint_idx`（主导植被骨骼 `0..11`）、`cell_offset/count` |
 | **`GpuVoxelCell`** | **16 B** | `uv_ao_cls[2]`（26 邻域体素 AO + 材质类）、`packed_normal`（`snorm8x3` 拟合 SGGX 对称轴 + `unorm8` SGGX `ndf_alpha`）、`exposed_mask`（6 面暴露掩码 6-bit + `coverage` 8-bit + `uv.xy` 各 9-bit 量化） |
-| **`GpuClusterAsset`** | **96 B** | 单资产 BDA 总表：9 个 64-bit 设备地址（`bvh`/`groups`/`meshlets`/`vertices`/`meshlet_verts`/`meshlet_tris`/`bricks`/`cells`/`bone_influences`）+ 计数与 `bvh_depth` |
+| **`GpuClusterAsset`** | **64 B** | 单资产总表：仅 `bvh_bda` + `groups_bda` 两个设备地址 + 计数、`bvh_depth`、连续根组区间、`root_max_error`、`runtime_asset_id`（页请求键）与根/流式页数；簇、顶点、三角、砖、单元与骨骼影响全部位于物理几何页内 |
+| **`GpuGeomPageHeader`** | **64 B** | 每个 64 KiB 根页 / 128 KiB 流式页偏移 0 处的自包含页头：簇数与 `meshlets` / `vertices` / `skin_verts` / `triangles` / `bricks` / `cells` / `bone_inf` 各段 16B 对齐偏移、`page_flags`、`runtime_asset_id`、`resource_page_idx` |
+| **`GpuAssemblyPart`** | **80 B** | 持久化 `AssemblyTransforms` SSBO 记录：部件局部 `float3x4`、`part_mesh_idx`、`part_material_idx`、`parent_bone_idx`、`tint_packed`、部件局部包围球；同一装配体资产的所有实例共享同一切片 |
 
-### 2.2 离线 `NDAG` v7 二进制格式（`dag_bvh.rs`）
+### 2.2 离线 `NDAG` v10 分页二进制格式（`dag_paging.rs`）
 
-内容寻址文件名遵循 `assets/baked_dag/dag_<hash16>.ndag`，哈希由 64-bit FNV-1a 覆盖 `DAG_BINARY_MAGIC ("NDAG")`、`DAG_BINARY_VERSION (6)`、`is_foliage` 以及 `positions`/`indices`/`uvs`/`joints`/`weights` 全部几何与蒙皮字节，确保跨场景完全一致的资产（如 `silver_wolf`、`dragon`、`.clod` 植被）自动 100% 磁盘去重：
+内容寻址文件名遵循 `assets/baked_dag/dag_<hash16>.ndag`，哈希覆盖格式版本、体素开关以及 `positions`/`indices`/`uvs`/`joints`/`weights` 全部几何与蒙皮字节，跨场景完全一致的资产自动磁盘去重；该目录是本地派生缓存（git 忽略，缺失时运行期自动重烘）：
 
-- **Header（固定 64 B）**：`magic[4]`、`version = 6`、`bvh_depth`、`lod_level_count`、`root_group_count`、`voxel_cluster_count`、`flags`、`payload_crc32` 及 8 个扁平数组的长度字段。
-- **Payload**：零 `serde` 开销，直接按顺序紧致存放 8 个 POD 数组的原始小端字节流，加载时校验 CRC32 后一次性零拷贝反序列化并执行 `rebind_page_unit_base()` 绑定运行时流式页单元号。
+- **头部区**：80 B `NdagHeaderV10` + BVH + `GpuPagedClusterGroup[]` + `PageStreamingState[]`（40 B/页：`bulk_offset`、`bulk_size`、`fixup_size`、`page_size`、依赖区间、`lod_level`、根页标志、`page_crc32`）+ 页依赖表 + 全部根页 `[FixupChunk || 页载荷]`，整体 `header_crc32` 校验；`PagedDagMetadata::load_from_file` 启动时只读这一区。
+- **流式页区**：按页号顺序追加的 `[FixupChunk || 128 KiB 页载荷]`，逐页 CRC32；运行时由 `DiskIoService` 按 `bulk_offset` 随机读取。
+- **页载荷自包含**：页内簇的 `vertex_offset` / `triangle_offset` / `bone_influence_offset` 均为页内局部偏移，顶点按簇复制而非全局共享，因此任何页可独立安装到任意物理槽位。代价是磁盘体积增大（三场景 172 个资产由 115 MiB 增至 422 MiB），待 P3 比特流量化缩减。
 
 ### 2.3 `cluster_args_buf`（576 B = 144 `u32` Words）间接调度与遥测槽位表
 
@@ -351,3 +356,55 @@ Render Thread 根据当前场景最大树深 `bvh_levels = max_scene_bvh_depth.c
 | **3. 高精树近景阴影三角形爆炸** | `has_voxel_root` 植被近级联（±100m）沿三角路径吐出全部 LOD 0 针叶（单树 5,442 簇） | 在 `cluster_instances` + `brick_shadow_mesh` 落地 UE 5.7 **近/远双级联体素砖阴影**（共享缓冲双半区，独立 `args[128..132]` 避免与 BVH 恢复槽位冲突） | 近景植被阴影工作量降 **360×**，Vulkan Validation Layer **0 错误** |
 | **4. 中距离体素砖硬件光栅开销偏高** | 6.5–11.5 px 细体素砖落入 HW `brick_mesh` 触发 2×2 Quad 辅助像素开销 | 将 SW/HW 体素砖分流阈值由 `6.5 px` 调优至 `11.5 px`，充分发挥 64 深度桶早停优势 | 深度桶 Early-Z 拒绝率 **86.7%–88.6%**，Hi-Z 净剔除 **55.7%** |
 | **5. Kovir 森林几何逐帧闪烁、三角↔体素断层、SW 波级发散与体素蓬松大一圈** | ① 植被体素 DDA 多余白噪声 + 宽幅抖动 LOD 带；② 重负载队列原子溢出；③ `Bloom`/`CAS` 在 Pre-TAA 采样；④ 贴图体素假 `vox_ao`、跨 UV 岛平均与 SGGX/IBL 能量不匹配；⑤ 原始 1-brick/lane SW 光栅器存在 Warp 尾发散与 `floor/ceil` 1px 裙边；⑥ 体素光追射线越界伸出立方体 `0.366v`、零命中空气格伪造覆盖率、粗 LOD 盒叠乘膨胀及 `0.62v` 误差导致体素比叶片“明显大一圈” | 全面对齐 UE 5.7 源码重构：① 取消植被抖动带与白噪声，补齐 `0.04` 掠射偏置；② 扩容零溢出队列（`2M/524k/524k/3.93M`）；③ 按 `PostProcessing.cpp` 重排为 **`TAA(LinearToGCS) → Exposure → Bloom → Post-TAA CAS → ACES`**；④ 统一三角↔SGGX 双面 BRDF/IBL 能量并移除假 `vox_ao`；⑤ 移植 `NaniteRasterizer.usf::ClusterTraceBricks` **`BRICK_TRACE_WORK_REDISTRIBUTION` + 像素中心包围盒 + 1 周期倒数除法**；⑥ 升级 **`NDAG` v8 反膨胀体素化**：13 轴 SAT 分箱 + LOD-0 `MeshRayGrid` 全层直追原叶片 + 盒内裁剪 `GenerateRay` + 零命中剔除 + Crofton `CoverageHeap` 面积守恒收敛 + `0.95×voxel_size` 亚像素误差（运行期 `1.35 px` → 单格 `<= 1.42 px` / 中位 `0.98 px`） | 体素总单元降 **20%**、林冠剪影收紧 **11.3%** 彻底消除“大一圈”膨胀感；1080p `valdrest_steady_sun` 严重闪烁创历史新低 **`0.00%`（仅 11 px）**、`Peak osc` 降至 **`53.8/255`**；**Kovir 1080p 首次突破 60.8 FPS（16.44 ms/f，+6.3 FPS）** / Skybridge **125.4 FPS** / Citadel **119.1 FPS**，Vulkan 校验 **0 错误** |
+
+---
+
+## 七、P2 更新：NDAG v10 簇页级按需流式与 GPU 零展平装配体
+
+本章汇总几何 P2 对运行时筛选流水线的改动（实现细节与实测见 [refactor_progress.md](refactor_progress.md) P2-1 ~ P2-4）。
+
+### 7.1 簇寻址：从全局 `meshlet_idx` 到物理页打包索引
+
+- 所有簇队列（候选、可见、软光栅、体素砖、阴影）的 `job.y` 不再是资产内全局簇号，而是 32-bit 打包值：`bit31 = 是否根页`、`bits 9..30 = 物理槽位`、`bits 0..8 = 页内簇号`。根页步长 64 KiB，流式页步长 128 KiB。
+- `fetchPagedCluster(cam, packed)` 先由打包值算出页基址，再读 64 B 页头取得各段偏移，最后读 `GpuMeshlet`；顶点、三角、体素砖、体素单元与骨骼影响都相对于同一页基址寻址，不存在任何跨页间接查表。
+- `VisBuffer64` 位布局完全不变：可见性 ID 仍只存队列槽位，材质解析时回读队列 `job` 即可得到打包簇地址。
+
+### 7.2 叶组选择与流式反馈
+
+`cluster_bvh.slang` 的叶节点处理变为：
+
+1. 组 `resident_page_cluster == 0xFFFFFFFF`（所在页未驻留）则整组跳过——其祖先中必有携带 `STREAMING_LEAF` 的簇正在代替它绘制。
+2. 对组内每个簇计算 `self_px`：
+   - `self_px <= T`：正常选中（原无裂缝切割条件）。
+   - `self_px > T` 且簇带 `MESHLET_FLAG_STREAMING_LEAF`：它想细化但子页不在显存，于是**仍然选中自己**作为水密回退，同时调用 `emitGeomPageRequest(runtime_asset_id, flags >> 16, self_px)`。
+   - 其余 `self_px > T` 的簇跳过（更细一层会负责）。
+3. 有簇被选中时 `markGeomPageUsed` 置位该页的保活位。
+
+页请求在 GPU 侧用 1024 槽开放寻址哈希（`InterlockedCompareExchange`，最多 8 次线性探测）去重，唯一请求连同优先级 `clamp(self_px * 16)` 写入压缩列表；CPU 在 `N - 2` 帧回读列表与 2,048-bit 保活位图。阴影 BVH8 遍历使用同样的 `STREAMING_LEAF` 回退规则，保证主视图与阴影切到同一水密截面。
+
+### 7.3 CPU 流式状态机（`geometry_streaming.rs`）
+
+```mermaid
+stateDiagram-v2
+    [*] --> OnDisk
+    OnDisk --> Pending: GPU 请求 / 子页依赖\n(在途+就绪 < MAX_PENDING_PAGES)
+    Pending --> Ready: DiskIoService 读完 + CRC32 通过
+    Ready --> Resident: 父依赖页已驻留 且 有空闲槽或可淘汰页\n-> 上传页体 + FFixupChunk 安装
+    Ready --> OnDisk: 连续 6 帧未再被请求 (老化)
+    Resident --> Resident: 保活位置位 -> LRU 触碰自身与全部祖先
+    Resident --> OnDisk: 无子页驻留 且 最近使用帧已完成 -> LRU 淘汰\n-> FFixupChunk 卸载
+```
+
+- **去重**：页面从提交读请求到安装（或老化丢弃）期间始终处于 pending，绝不重复读盘。
+- **有界在途**：`MAX_PENDING_PAGES = 128`（CPU 侧 ≤ 16 MiB），请求按优先级降序处理，超出预算的请求直接丢弃，由下一帧 GPU 反馈重新发出。
+- **拓扑顺序**：请求时先递归提交缺失的父依赖页（优先级 +1，对应 UE `AddParentRequests`）；安装时校验全部父依赖已驻留；淘汰只选 `child_resident_count == 0` 的页。
+- **LRU 键**：`(last_used_timeline << 8) | lod_level`，同一时间戳下优先淘汰最细 LOD；`last_used_timeline > completed_timeline` 的页仍被在途 GPU 帧引用，不可淘汰。
+- **零 WAW 修补**：同一帧中，落在本帧正在上传页体内的 4 字节修补直接改写页体字节，其余修补经 `BTreeMap<(buffer, offset)>` 去重，因此 Transfer 队列内不存在重叠写入。
+
+### 7.4 GPU 零展平 Nanite Assemblies
+
+- `GpuDrawInstance.assembly_transform_count > 0` 的实例在 `cluster_instances.slang` 中先用实例包围球做视锥与两级阴影粗剔除，再对每个部件槽 `part_slot = offset + p` 独立执行“根组早停 / BVH 播种 / 阴影遍历”。BVH 队列扩为 `uint4(inst, node, part_slot, 0)`，候选与光栅队列把 `part_slot` 放在 `job.w`。
+- `resolveAssemblyEffective` 为每个部件给出两套矩阵：
+  - **LOD 矩阵** `instModel * part_local`（不含骨骼），用于全部 `projectErrorPixels`，保证风摆时 DAG 截面不随骨骼抖动；
+  - **几何矩阵** `instModel * Orthogonalize(bone_cur * part_local)`，用于包围体剔除与 HW/SW 光栅化。`Orthogonalize` 为 Modified Gram-Schmidt：保留各轴长度与平移，去除父骨非均匀缩放带来的剪切。
+- 材质分桶与解析通过 `decodeVisInstanceAndPart` 取得 `(inst_idx, part_slot)`，使用部件自身材质（树干 PBR、枝叶 Foliage 分别进入各自分桶），并用 `bone_prev` 计算上帧几何矩阵得到精确运动矢量。

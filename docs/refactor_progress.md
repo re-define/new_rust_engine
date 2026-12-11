@@ -24,8 +24,8 @@
 | **P2-1** | `NDAG` v10 自包含 64 KiB/128 KiB 几何页格式与 `FFixupChunk` 依赖图 | **已完成** | `7710063` | 在 `engine-assets` 落地 `dag_paging.rs`（64B `GpuGeomPageHeader`、32B `GpuPagedClusterGroup`、40B `PageStreamingState`、完整 `FixupChunk` / `GroupFixup` / `PartFixup` / `ParentFixup`）；追踪真实 DAG 父簇 <-> 子组依赖边并按 `(lod_level DESC, Morton3D)` 打包无环 64 KiB 根页 + 128 KiB 流式页（页内自包含 24B `GpuVertex` + 8B `GpuSkinVertex` + 三角/体素/骨骼影响）；支持 `.ndag` v10 仅读元数据与根页（零流式页预读）；新增单测形式化验证逐页安装/淘汰全过程 100% 无缝；29/29 单测全通 |
 | **P2-2** | `GeometryStreamingSystem`（64/128 KiB `GpuOnly` 物理页池 + `DiskIoService` + GPU 反馈 + Transfer 修补） | **已完成** | `a98f6b4` | 新增 `geometry_streaming.rs`（512×64 KiB 根页池 32 MiB + 512×128 KiB 流式页池 64 MiB、`DiskIoService` 异步读取、`O(log N)` LRU + `child_resident_count` 引用计数 + `AddParentRequests` 父页提权 + 零 WAW 合并 `FFixupChunk` 修补）；删除 `GpuClusterMeshBuffers` 与 DAG 网格整资产顶点/蒙皮/索引显存缓冲及 v9 序列化；升级全部 11 个几何/阴影/材质 Slang 着色器支持 `NDAG` v10 物理页访问、GPU 去重页请求哈希与 1024-bit 活跃页 LRU 位图；29/29 单测全通 |
 | **P2-3** | GPU 原生零展平 Nanite Assemblies（`GpuDrawInstance` + `AssemblyTransforms` SSBO + 直接子 DAG 遍历） | **已完成** | `b3bf932` | 在 `GpuDrawInstance`（112B）新增 `assembly_transform_offset/count` 并建立持久化 `GpuOnly` `AssemblyTransforms` SSBO（80B `GpuAssemblyPart`，按唯一装配体资产零重复共享）；BVH8 队列扩为 `uint4(inst, node, part_slot, 0)`，全管线 12 个 Slang 着色器支持 Modified Gram-Schmidt 双帧父骨正交化（未蒙皮矩阵算 LOD 误差、蒙皮矩阵算剔除与光栅化）、逐部件材质分桶与双帧运动矢量；`kovir.rs` 6 棵英雄装配针叶树由 ~300 个 CPU 展平实体收敛为 6 个单一实体（0 展平子实体 / 0 CPU `bone_attachments`）；30/30 单测全通 |
-| **P2-4** | 全量离线重烘 `.ndag` v10 与三场景 Vulkan 1.3 SyncVal / 1080p 基准 / 闪烁 / 视觉验收 | **已完成** | *(本提交)* | 重烘 172 个 `.ndag` v10（234 根页 + 3,353 流式页，二次 100% 命中）并改为与 `.vtex` 一致的 git 忽略本地派生缓存；验收中从根因修复 3 项通用流式缺陷（重复页 I/O 与无界就绪队列 -> `MAX_PENDING_PAGES` + 预取老化；64 MiB 流式池小于 Kovir 工作集导致抖动 -> 256 MiB；录制首帧冷缓存 -> 流式收敛预热）；三场景 SyncVal 0 错误、1080p Citadel 101–112 / Skybridge 108–120 / Kovir 58.7–59.7 FPS、闪烁 ≤ 0.05%、VSM 静态命中 87/87 |
-| **P2-5** | 同步更新 UE5 分析文档 / README / 进度文档并执行最终零 PII 与链接审计推送 | **待开始** | — | 更新 `07`/`08` 文档与总索引至 P2 落地态并推送 |
+| **P2-4** | 全量离线重烘 `.ndag` v10 与三场景 Vulkan 1.3 SyncVal / 1080p 基准 / 闪烁 / 视觉验收 | **已完成** | `5529e8d` | 重烘 172 个 `.ndag` v10（234 根页 + 3,353 流式页，二次 100% 命中）并改为与 `.vtex` 一致的 git 忽略本地派生缓存；验收中从根因修复 3 项通用流式缺陷（重复页 I/O 与无界就绪队列 -> `MAX_PENDING_PAGES` + 预取老化；64 MiB 流式池小于 Kovir 工作集导致抖动 -> 256 MiB；录制首帧冷缓存 -> 流式收敛预热）；三场景 SyncVal 0 错误、1080p Citadel 101–112 / Skybridge 108–120 / Kovir 58.7–59.7 FPS、闪烁 ≤ 0.05%、VSM 静态命中 87/87 |
+| **P2-5** | 同步更新 UE5 分析文档 / README / 进度文档并执行最终零 PII 与链接审计推送 | **已完成** | *(本提交)* | 更新 `07` / `08` / `ue5_source_analysis.md` / `dag_bvh_culling_algorithms.md`（新增第七章分页流式与装配体算法）/ `README.md` 至 P2 落地态与实测指标；全仓零 PII / 零本地路径、Markdown 相对链接完整、外部仓库零改动 |
 
 ---
 
@@ -168,7 +168,7 @@
   - 移除 `kovir.rs` 中将 6 棵英雄装配针叶树 CPU 展平为 ~300 个独立实体 + ~294 条 `World.bone_attachments` 每帧更新的代码，改为仅生成 **6 个单一 ECS 实体**；顺带修正 `engine-procgen/src/foliage.rs` 低枝骨骼匹配拼写 `"bough_low"`。
   - 新增 `gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_bounds` 单测；`cargo test --workspace` **30/30 全通**，零编译告警。
 
-### P2-4 — 全量重烘 `.ndag` v10 与三场景 Validation / 基准 / 闪烁 / 视觉验收
+### P2-4（`5529e8d`）— 全量重烘 `.ndag` v10 与三场景 Validation / 基准 / 闪烁 / 视觉验收
 - **离线重烘与缓存策略**：
   - 删除全部 v9 `.ndag`，`--bake-dags` 重烘 **172 个 `.ndag` v10**（Kovir 137 + Skybridge 35；共 **234 个 64 KiB 根页 + 3,353 个 128 KiB 流式页**，36 棵 SGGX 植被 DAG），首次 18.31s，二次执行 **172/172 命中（3.15s）**。
   - v10 自包含页按簇组复制顶点并做 16B 对齐，磁盘体积由 115.09 MiB 增至 **422.10 MiB**（单文件最大 78.13 MiB）。`.ndag` 是由网格内容哈希确定性派生、运行时缺失即自动重烘的缓存，因此改为与 `.vtex` 一致的 git 忽略本地缓存（`/assets/baked_dag/`），仓库不再提交派生二进制。
@@ -189,3 +189,7 @@
 - **视觉验收**：34s Kovir 巡游视频（1,020 帧）`Temporal Spikes: 0`、`Max dLuma 1.90/255`；关键帧检查高崖俯瞰、Valdrest 港口、峡湾与半岛城堡均无流式空洞或簇缺失。
 - **已知待办**：Kovir 1080p 下 SVT 物理池 927/1088 驻留并触发 `mipBias 2.00`（纹理侧压力，与本次几何改动无关）；v10 页内顶点为未压缩 24B 格式，后续可参照 UE 的位打包量化缩减磁盘与页池占用。
 - **验证**：`cargo test --workspace` **30/30 全通**，零编译告警。
+
+### P2-5 — UE5 分析文档同步与最终审计
+- **文档同步**：[08_geometry_system.md](ue5_analysis/08_geometry_system.md)（对比表“顶点布局 / GPUScene / 虚拟几何流式 / Assemblies”四行与演进路线改为 P2 落地态，P3 改为比特流量化 + `TranscodePageToGPU` + 流式质量缩放）、[07_nanite_voxelization_and_skinning.md](ue5_analysis/07_nanite_voxelization_and_skinning.md)（`NDAG` v10 统一打包、新增装配体骨骼继承对齐行、实测改为 v10 数据并列出与 v9 的差异）、[ue5_source_analysis.md](ue5_source_analysis.md)（架构图、07/08 行、路线图前言）、[dag_bvh_culling_algorithms.md](dag_bvh_culling_algorithms.md)（第二章结构体与磁盘格式改为 v10，新增第七章：页寻址、`STREAMING_LEAF` 回退与 GPU 请求去重、CPU 流式状态机、零展平装配体双矩阵规则）与 [README.md](../README.md)。
+- **审计**：全部 git 追踪文本文件零 PII / 零本地绝对路径；修复 [assets/README.md](../assets/README.md) 中从旧仓库沿用、指向不存在路径的 13 处失效链接（代码链接改指本仓库实际源码，未随仓库分发的资产去掉链接并注明），全部 Markdown 相对链接可解析；`render_lab` 与 `UnrealEngine` 工作区零改动。
