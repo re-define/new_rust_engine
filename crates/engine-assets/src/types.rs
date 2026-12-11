@@ -307,3 +307,73 @@ pub struct PhysicsProxyAsset {
 impl Asset for PhysicsProxyAsset {
     const TYPE_NAME: &'static str = "PhysicsProxyAsset";
 }
+
+/// Slim 24-byte GPU static vertex matching `VertexData` in `shaders/common.slang`.
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct GpuVertex {
+    pub pos: [f32; 3],
+    pub oct_normal: u32,
+    pub uv: [f32; 2],
+}
+const _: () = assert!(std::mem::size_of::<GpuVertex>() == 24);
+
+/// Optional 8-byte GPU skinning side-stream allocated ONLY for skinned meshes (`GpuSkinVertex`).
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct GpuSkinVertex {
+    pub joints_u8x4: u32,
+    pub weights_u8x4: u32,
+}
+const _: () = assert!(std::mem::size_of::<GpuSkinVertex>() == 8);
+
+#[inline]
+pub fn pack_oct_normal_snorm16x2(n: [f32; 3]) -> u32 {
+    let v = Vec3::from_array(n).normalize_or(Vec3::Y);
+    let l1 = (v.x.abs() + v.y.abs() + v.z.abs()).max(1e-6);
+    let mut ox = v.x / l1;
+    let mut oy = v.y / l1;
+    if v.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
+        let nx = (1.0 - oy.abs()) * sx;
+        let ny = (1.0 - ox.abs()) * sy;
+        ox = nx;
+        oy = ny;
+    }
+    let ix = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    let iy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    (ix as u16 as u32) | ((iy as u16 as u32) << 16)
+}
+
+#[inline]
+pub fn pack_skin_vertex(joints: [u16; 4], weights: [f32; 4]) -> GpuSkinVertex {
+    let j0 = joints[0].min(255) as u32;
+    let j1 = joints[1].min(255) as u32;
+    let j2 = joints[2].min(255) as u32;
+    let j3 = joints[3].min(255) as u32;
+    let sum = (weights[0] + weights[1] + weights[2] + weights[3]).max(0.0);
+    let wu = if sum > 1e-5 {
+        let mut q = [0u32; 4];
+        let mut rem = 255i32;
+        let mut best_i = 0usize;
+        let mut best_w = -1.0f32;
+        for i in 0..4 {
+            let wn = (weights[i].max(0.0) / sum).clamp(0.0, 1.0);
+            if wn > best_w {
+                best_w = wn;
+                best_i = i;
+            }
+            q[i] = (wn * 255.0).round().min(255.0) as u32;
+            rem -= q[i] as i32;
+        }
+        q[best_i] = (q[best_i] as i32 + rem).clamp(0, 255) as u32;
+        q
+    } else {
+        [0, 0, 0, 0]
+    };
+    GpuSkinVertex {
+        joints_u8x4: j0 | (j1 << 8) | (j2 << 16) | (j3 << 24),
+        weights_u8x4: wu[0] | (wu[1] << 8) | (wu[2] << 16) | (wu[3] << 24),
+    }
+}

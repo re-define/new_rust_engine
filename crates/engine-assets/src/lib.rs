@@ -6,6 +6,7 @@ pub mod assembly;
 pub mod bcn;
 pub mod clod;
 pub mod dag_bvh;
+pub mod dag_paging;
 pub mod foliage;
 pub mod gltf_loader;
 pub mod io_service;
@@ -29,6 +30,17 @@ pub use dag_bvh::{
     MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh, compute_mesh_dag_hash, dag_cache_filename,
     is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_mesh_dag_bvh,
 };
+pub use dag_paging::{
+    CHILD_PAGE_NONE, CLUSTER_INDEX_BITS, CLUSTER_INDEX_MASK, FIXUP_FLAG_INSTALLED, FixupChunk,
+    GpuGeomPageHeader, GpuPagedClusterGroup, GroupFixup, MAX_CLUSTERS_PER_PAGE,
+    MESHLET_FLAG_STREAMING_LEAF, NDAG_V10_VERSION, PAGE_FLAG_HAS_SKIN, PAGE_FLAG_HAS_VOXELS,
+    PAGE_FLAG_IS_ROOT, PHYS_PAGE_INVALID, PHYS_PAGE_ROOT_BIT, PageStreamingState, PagedClusterDag,
+    PagedDagMetadata, ParentFixup, PartFixup, ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES,
+    bake_and_write_paged_dag, compute_paged_dag_hash, decode_streaming_page_blob,
+    load_or_bake_paged_dag_metadata, pack_dag_into_pages, pack_group_count_and_page,
+    pack_meshlet_flags, pack_page_cluster, paged_dag_cache_filename, unpack_group_count_and_page,
+    unpack_page_cluster,
+};
 pub use foliage::{
     FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, evaluate_foliage_wind_palettes,
     evaluate_foliage_wind_palettes_dual, merge_foliage_wood_canopy, skin_foliage_mesh,
@@ -39,6 +51,7 @@ pub use io_service::{DiskIoService, PageReadCompleted, PageReadRequest, PageTarg
 pub use registry::{Asset, AssetRegistry, AssetState};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{
-    ColliderShape, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags, MeshAsset, MeshFlags,
-    PhysicsProxyAsset, ShadingModel, SkeletonAsset, TextureAsset,
+    ColliderShape, GpuSkinVertex, GpuVertex, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags,
+    MeshAsset, MeshFlags, PhysicsProxyAsset, ShadingModel, SkeletonAsset, TextureAsset,
+    pack_oct_normal_snorm16x2, pack_skin_vertex,
 };

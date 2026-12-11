@@ -20,7 +20,12 @@
 | **Step 4** | 统一几何 DAG / BVH 剔除、真持久槽位 GPUScene 与 GPU 装配体绑定 | **已完成** | `cd5de5b` | 彻底删除全部字符串启发式（`is_dag_eligible_mesh` / `is_voxel_dag_mesh` / `MeshRayGrid` / `"sun"` 阴影光源）与假 32 MiB `.pages` 池（替换为 `GpuTransferStaging`）；升级 `NDAG` v9（32B `GpuClusterGroup` + 96B 连续根组分区 `GpuClusterAsset` + 准确体素误差 `1.15 * voxel_size`）；消除 `ProxyOnly` 24 组尾扫、阴影 48 组特化、半缓冲指针拆分与 `0.82` 植被 LOD 魔数，统一为数学等价的 $O(1)$ 根组早停 + 单一 BVH8 主/影混合遍历；修复 `vis_tri_frag` `location(1)` SPIR-V 接口错配、SW 微三角/体素保守屏幕范围路由、阴影/VSM `f64` LWC 精度、真持久 `EntityId -> slot` + `TOMBSTONE` 槽位复用与 `World.bone_attachments` 通用骨骼插槽；28/28 单测全通 |
 | **Step 5** | 跨模块特化 Fix 与死代码清零（大气/阴影/后处理/UAF/World/Runtime/Studio） | **已完成** | `6394090` | 彻底删除 `RenderConfig.{alpine_atmosphere,enable_aerial_fog}`，替换为每帧双缓冲 64B 通用 `GpuAtmosphereParams`；消除 `GtaoPush.hiz_*` 与 `ShadowMaskPush.shadow_map_slot` 虚假 RDG 依赖及 `BloomPush.add_slot` / `SkyLutPush.flags` 死字段；接入真实 `dt` 曝光、显式 `CAMERA_FLAG_RESET_HISTORY` 与 `INST_FLAG_VSM_STATIC_SKIN`；清理 `common.slang` 死函数/常量、`EntityTags` 5 个死位、`UiCommand::ToggleRenderTag`、`RenderStage::TransferAndSkinning`；修复 UAF 语义腿骨解析（根治 `Right leg` 误匹配膝盖 Bug）与绑定姿态腿长推导；集中 `World` 驻留标签与 O(1) 植被计数门控、提取通用 `PropRespawnBounds`、抽离 Studio `scene_common.rs` 消除重复代码与场景特判；28/28 单测全通 |
 | **Step 6** | 离线重烘 `.ndag` v9 + `.vtex` v2 并执行全量 Vulkan Validation / 基准 / 视觉验收 | **已完成** | `d54986f` | 全量重烘 **172 个 `.ndag` v9**（115.09 MiB，36 棵 SGGX 植被 DAG / 52,121 砖 / 123,078 格）+ **111 个 `.vtex` v2**（165.79 MiB），二次启动 100% 缓存命中（3.06s）；三场景 Khronos Vulkan 1.3 Core + SyncVal **0 错误 / 0 同步冒险**；修复 7 项通用根因缺陷（`SV_PrimitiveID` Geometry 特性、`cluster_mesh` PerPrimitive `location` 偏移、Transfer WAW 去重、DAG 体素误差递进、三平面 SVT `out` 参数求值顺序、负坐标 `vnoise2/vnoise3/frac` 精度与 SVT Linear 池扩容/持久化脏页表）；1080p 基准 Citadel **121.6 FPS** / Skybridge **129.0 FPS** / Kovir **63.6 FPS（53.4 亿源三角/帧）**；静止太阳闪烁审计仅 **0.02%**；28/28 单测全通 |
-| **Step 7** | 同步更新 UE5 对比分析文档与总索引并完成最终验收推送 | **已完成** | *(本提交)* | 同步更新 `01_material_system.md`、`02_texture_and_vt_system.md`、`07_nanite_voxelization_and_skinning.md`、`08_geometry_system.md`、`ue5_source_analysis.md`、`README.md` 与 `refactor_progress.md` 至最终重构态；通过全仓零 PII / 零本地路径、全 Markdown 相对链接完整性与外部仓库零改动审计并推送 |
+| **Step 7** | 同步更新 UE5 对比分析文档与总索引并完成最终验收推送 | **已完成** | `0fdb506` | 同步更新 `01_material_system.md`、`02_texture_and_vt_system.md`、`07_nanite_voxelization_and_skinning.md`、`08_geometry_system.md`、`ue5_source_analysis.md`、`README.md` 与 `refactor_progress.md` 至最终重构态；通过全仓零 PII / 零本地路径、全 Markdown 相对链接完整性与外部仓库零改动审计并推送 |
+| **P2-1** | `NDAG` v10 自包含 64 KiB/128 KiB 几何页格式与 `FFixupChunk` 依赖图 | **已完成** | *(本提交)* | 在 `engine-assets` 落地 `dag_paging.rs`（64B `GpuGeomPageHeader`、32B `GpuPagedClusterGroup`、40B `PageStreamingState`、完整 `FixupChunk` / `GroupFixup` / `PartFixup` / `ParentFixup`）；追踪真实 DAG 父簇 <-> 子组依赖边并按 `(lod_level DESC, Morton3D)` 打包无环 64 KiB 根页 + 128 KiB 流式页（页内自包含 24B `GpuVertex` + 8B `GpuSkinVertex` + 三角/体素/骨骼影响）；支持 `.ndag` v10 仅读元数据与根页（零流式页预读）；新增单测形式化验证逐页安装/淘汰全过程 100% 无缝；29/29 单测全通 |
+| **P2-2** | `GeometryStreamingSystem`（64/128 KiB `GpuOnly` 物理页池 + `DiskIoService` + GPU 反馈 + Transfer 修补） | **待开始** | — | 淘汰全量整资产 `GpuClusterMeshBuffers` 与 DAG 网格全量顶点/索引缓冲，接入 GPU 去重页请求哈希与 1024-bit 活跃页 LRU 触碰位图 |
+| **P2-3** | GPU 原生零展平 Nanite Assemblies（`GpuDrawInstance` + `AssemblyTransforms` SSBO + 直接子 DAG 遍历） | **待开始** | — | 在 `GpuDrawInstance` 增加 `assembly_transform_offset/count`，BVH/剔除/HW+SW 光栅化/阴影/材质解析直接索引共享部件子 DAG 与双帧父骨蒙皮 |
+| **P2-4** | 全量离线重烘 `.ndag` v10 与三场景 Vulkan 1.3 SyncVal / 1080p 基准 / 闪烁 / 视觉验收 | **待开始** | — | 清除 v9 `.ndag` 重烘全部 v10 缓存，验证零同步冒险、流式页按需调入与零展平装配体画质/性能 |
+| **P2-5** | 同步更新 UE5 分析文档 / README / 进度文档并执行最终零 PII 与链接审计推送 | **待开始** | — | 更新 `07`/`08` 文档与总索引至 P2 落地态并推送 |
 
 ---
 
@@ -126,3 +131,16 @@
   - [08_geometry_system.md](ue5_analysis/08_geometry_system.md)：更新至真持久 `EntityId -> slot` + `TOMBSTONE` 空闲表 `GpuOnly` GPUScene（94.1% 静态零覆写）、24B 精简顶点 + 8B 可选蒙皮流、显式 `MeshFlags`、保守裁剪范围 SW 微三角 & 体素路由、阴影/VSM `f64` LWC 精度与通用 `World.bone_attachments`。
   - [ue5_source_analysis.md](ue5_source_analysis.md) 与 [README.md](../README.md)：同步 19 库 Crate + 1 Studio 应用、40 个 Slang 着色器、172 份 `.ndag` v9 与三场景实测指标，并接入本进度文档入口。
 - **全仓最终安全与完整性审计**：全追踪文本文件零 PII / 零本地绝对路径，全 Markdown 相对链接 100% 有效，工作区 `render_lab` 与 `UnrealEngine` 源码目录保持零改动。
+
+---
+
+## 几何 P2 演进日志（簇页级按需几何流式 + GPU 原生零展平 Nanite Assemblies）
+
+### P2-1 — `NDAG` v10 自包含 64 KiB/128 KiB 几何页格式与 `FFixupChunk` 依赖引擎
+- **真实 DAG 父子依赖追踪（`engine-assets/src/dag_bvh.rs`）**：在 `bake_mesh_dag_bvh` 的 `ReduceGroup` 阶段显式记录每个父簇对应的生成子组 `child_group_idx`（含根组连续分区后的索引重映射）以及各组 `group_lod_levels`，导出 `BakedClusterDag::{cluster_child_group, group_lod_levels}`。
+- **共享紧致顶点 ABI 上移（`engine-assets/src/types.rs`）**：将 24B `GpuVertex`、8B `GpuSkinVertex`、`pack_oct_normal_snorm16x2` 与 `pack_skin_vertex` 提升至 `engine-assets` 单一真源（`engine-render-core::snapshot` 直接重导出，消除跨 Crate 重复）。
+- **UE 5.10 风格分页与 `FFixupChunk` 打包器（`engine-assets/src/dag_paging.rs`）**：
+  - 定义 64B `GpuGeomPageHeader`、32B `GpuPagedClusterGroup`（含动态修补的 `resident_page_cluster`）、40B `PageStreamingState`（含绝对 `bulk_offset`、`fixup_size`、`page_size`、拓扑 `deps_start/count`、`lod_level` 与 `page_crc32`）、`FixupChunk`（`GroupFixup` / `PartFixup` / `ParentFixup`）与 80B `NdagHeaderV10`。
+  - 小资产（整资产 `<= 64 KiB`）自动单根页封装实现零流式开销；大资产将根截断组封入常驻 **64 KiB 根页**，非根组严格按 `(lod_level DESC, Morton3D ASC)` 打包为 **128 KiB 流式页**，数学保证所有页依赖无环（`dep_page < page_idx`）；每页内 16B 对齐自包含 `GpuMeshlet[]`、`GpuVertex[]`、可选 `GpuSkinVertex[]`、局部三角索引、`GpuVoxelBrick[]`、`GpuVoxelCell[]` 与 `bone_influences[]`。
+  - 拆分 `.ndag` v10 磁盘布局为 `[Header | Metadata + Root Pages (header_crc32)] + [Streaming Pages (逐页 page_crc32)]`，`PagedDagMetadata::load_from_file` 仅读元数据与根页，彻底跳过磁盘上的多 MiB 流式页，留待 `DiskIoService` 按偏移异步按需读取。
+- **验证**：`cargo test --workspace` **29/29 全通**（含新增 `paged_ndag_v10_fixup_chunk_and_watertight_residency_invariants` 单测，形式化验证从根页 -> 逐页安装 -> 逐页淘汰的每一步 `MESHLET_FLAG_STREAMING_LEAF` 均为 100% 无缝截断），零编译告警。

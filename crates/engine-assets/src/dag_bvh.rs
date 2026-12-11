@@ -189,6 +189,11 @@ pub struct BakedClusterDag {
     pub root_max_error: f32,
     pub voxel_cluster_count: u32,
     pub has_voxel_bricks: bool,
+    /// Per-cluster exact child group index (`u32::MAX` for true LOD 0 leaves, else `0..groups.len()`),
+    /// establishing the exact DAG parent-cluster <-> child-group dependency graph for `FFixupChunk`!
+    pub cluster_child_group: Vec<u32>,
+    /// Per-group DAG LOD level (`0` = finest LOD 0, increasing toward root).
+    pub group_lod_levels: Vec<u32>,
 }
 
 #[inline]
@@ -350,6 +355,8 @@ struct TempCluster {
     /// Packed UE `ClusterBoneInfluences` / `VoxelBoneInfluences`: `(bone_idx << 8) | weight_u8`.
     bone_influences: Vec<u32>,
     bone_mask: u32,
+    /// Exact generating child group index in `all_groups` (`None` for LOD 0 leaf clusters).
+    child_group_idx: Option<u32>,
 }
 
 impl TempCluster {
@@ -2216,6 +2223,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
             voxel_bricks_range: None,
             bone_influences: bone_inf,
             bone_mask,
+            child_group_idx: None,
         });
         cur_level_cluster_ids.push(cid);
     }
@@ -2404,6 +2412,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                                     voxel_bricks_range: Some((b_off, b_cnt, c_off, c_cnt)),
                                     bone_influences: v_bones,
                                     bone_mask: v_bmask,
+                                    child_group_idx: Some(group_idx),
                                 });
                                 next_level_cluster_ids.push(pcid);
                                 voxel_cluster_count += 1;
@@ -2439,6 +2448,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                                 voxel_bricks_range: None,
                                 bone_influences: p_bones,
                                 bone_mask: p_bmask,
+                                child_group_idx: Some(group_idx),
                             });
                             next_level_cluster_ids.push(pcid);
                         }
@@ -2493,6 +2503,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                                 voxel_bricks_range: Some((b_off, b_cnt, c_off, c_cnt)),
                                 bone_influences: v_bones,
                                 bone_mask: v_bmask,
+                                child_group_idx: Some(group_idx),
                             });
                             next_level_cluster_ids.push(pcid);
                             voxel_cluster_count += 1;
@@ -2554,6 +2565,11 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
         if (cl.group_idx as usize) < old_to_new.len() {
             cl.group_idx = old_to_new[cl.group_idx as usize];
         }
+        if let Some(cg) = cl.child_group_idx
+            && (cg as usize) < old_to_new.len()
+        {
+            cl.child_group_idx = Some(old_to_new[cg as usize]);
+        }
     }
     let mut all_groups = ordered_groups;
     let group_boxes = ordered_boxes;
@@ -2568,6 +2584,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
     }
 
     let mut gpu_meshlets: Vec<GpuMeshlet> = Vec::with_capacity(all_clusters.len());
+    let mut cluster_child_group: Vec<u32> = Vec::with_capacity(all_clusters.len());
     let mut meshlet_vertices: Vec<u32> = Vec::new();
     let mut meshlet_triangles: Vec<u32> = Vec::new();
     let mut cluster_bone_influences: Vec<u32> = Vec::new();
@@ -2579,6 +2596,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
             let bi_off = cluster_bone_influences.len() as u32;
             let bi_cnt = cl.bone_influences.len() as u32;
             cluster_bone_influences.extend_from_slice(&cl.bone_influences);
+            cluster_child_group.push(cl.child_group_idx.unwrap_or(u32::MAX));
 
             if let Some((b_off, b_cnt, c_off, c_cnt)) = cl.voxel_bricks_range {
                 gpu_meshlets.push(GpuMeshlet {
@@ -2669,6 +2687,8 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
         root_max_error,
         voxel_cluster_count,
         has_voxel_bricks,
+        cluster_child_group,
+        group_lod_levels,
     })
 }
 
@@ -2854,6 +2874,8 @@ impl BakedClusterDag {
             root_max_error: hdr.root_max_error,
             voxel_cluster_count: hdr.voxel_cluster_count,
             has_voxel_bricks: (hdr.flags & 1) != 0,
+            cluster_child_group: vec![u32::MAX; hdr.meshlets_len as usize],
+            group_lod_levels: vec![0; hdr.groups_len as usize],
         })
     }
 }
