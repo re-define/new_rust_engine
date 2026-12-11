@@ -4,7 +4,7 @@
 
 引擎主干采用 **Game Thread / Render Thread / RHI Thread** 三线程流水线，辅以独立 **Physics Thread**、**IO Streaming Thread** 与无锁 **Task Worker 队列**；Render Thread 将不可变 `RenderSnapshot` 编排为 RDG（Render Dependency Graph），由 Worker 线程并行直录 Vulkan Secondary Command Buffer 并交由 RHI 线程汇总提交。
 
-[架构总览](docs/architecture.md) · [Rust 核心接口规范](docs/rust_interfaces.md) · [DAG/BVH 构建与运行时筛选算法](docs/dag_bvh_culling_algorithms.md) · [UE5 八大子系统源码与算法剖析](docs/ue5_source_analysis.md) · [贡献规范](CONTRIBUTING.md)
+[架构总览](docs/architecture.md) · [Rust 核心接口规范](docs/rust_interfaces.md) · [DAG/BVH 构建与运行时筛选算法](docs/dag_bvh_culling_algorithms.md) · [UE5 十五大全模块算法与架构深度对比](docs/ue5_source_analysis.md) · [贡献规范](CONTRIBUTING.md)
 
 ## 构建与启动
 
@@ -76,4 +76,4 @@ cargo build --release --locked -p citadel-studio
 - `shaders/`：Slang 着色器（Bindless + BDA 统一 ABI）
 - `assets/`：自包含分发资产与原作者许可署名（详见 [资产清单](assets/README.md)）
 - `captures/`：实验关键帧截图（大体积 `.mp4` / `.gif` 视频由 `.gitignore` 忽略）
-- `docs/`：引擎架构方案、接口设计文档、[Cluster DAG / LOD 分层 BVH8 构建与 GPU 运行时筛选算法详解](docs/dag_bvh_culling_algorithms.md) 与 [UE 5.7+ 八大子系统（材质 / 贴图 / PCG / UAF / Chaos / 光照 / Nanite 体素化 / 几何与 GPUScene）源码与算法深度剖析](docs/ue5_source_analysis.md)
+- `docs/`：引擎架构方案、接口设计文档、[Cluster DAG / LOD 分层 BVH8 构建与 GPU 运行时筛选算法详解](docs/dag_bvh_culling_algorithms.md) 与 [UE 5.7+ 十五大全模块（材质 / 贴图 / PCG / UAF / Chaos / 光照 / Nanite 体素化 / 几何 / RDG / Vulkan RHI / World Partition & ECS & IO / 多线程与 Task System / Mover 2.0 / 后处理与降噪体积雾 / 编辑器 UI）逻辑与算法深度对比](docs/ue5_source_analysis.md)

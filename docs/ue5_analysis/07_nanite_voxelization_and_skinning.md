@@ -1,6 +1,6 @@
 # 07. Unreal Engine 5.7+ Nanite 统一三角/体素 Cluster DAG、SGGX 体素化、深度桶光栅化与 Nanite Skinning 算法全解
 
-> 返回总索引：[UE5 七大核心子系统源码分析总览](../ue5_source_analysis.md)
+> 返回总索引：[UE 5.7+ 全模块源码逻辑、核心算法与 `new_rust_engine` 深度对比总览](../ue5_source_analysis.md)
 
 ---
 
@@ -18,22 +18,22 @@ flowchart TB
         M0["LOD0 Morton Meshlets\n(<=64 verts, <=124 tris + 12 骨骼 QuantizeWeights)"] --> G0["簇分组 (三角按共享边 / 体素按空间质心，4簇/组)"]
         G0 --> Comp{"ReduceGroup 竞争判据\nQEM 误差 vs VoxelSize"}
         Comp -->|"曲面/近景"| QEM["边界锁定 QEM 半边塌缩\n-> 更粗三角簇"]
-        Comp -->|"植被/拓扑耗尽"| Vox["12 光线 Fibonacci 追踪\n-> 累积 3x3 TSGGX 协方差 + Coverage"]
-        Vox --> Heap["CoverageHeap 最小堆缩减\n-> 按 NDF.ProjectedArea 传给 26 邻域\n-> 弹出体素存入 ExtraVoxels 馈给父层"]
-        Heap --> Pack["空间 4x4x4 砖打包\n-> 选举主导 Brick.BoneIndex\n-> FitIsotropic(Axis, Alpha) + ReverseBrickBits"]
+        Comp -->|"植被/拓扑耗尽"| Vox["精确 13 轴 SAT 分箱 +\nLOD-0 3D CSR MeshRayGrid 直追原始叶片\n16 条盒内裁剪 GenerateRay (RayBackUp=0)"]
+        Vox --> Heap["零命中空气格即刻剔除 +\nCrofton CoverageHeap (<= floor(CoverageSum))\n-> 离散命中三角形重心 UV + 3x3 TSGGX"]
+        Heap --> Pack["空间 4x4x4 砖打包\n-> 选举主导 Brick.BoneIndex\n-> FitIsotropic(Axis, Alpha) + ReverseBrickBits\n-> NDAG v8 离线缓存 (0.95*voxel_size 误差)"]
         QEM --> Next["进入下一 DAG 层 (最高 10 层)\n直至收敛至 1~2 个根体素簇 -> 8 叉 BVH"]
         Pack --> Next
     end
 
     subgraph RuntimeCull["二、GPU 剔除与 64 深度桶排序 (cluster_*.slang + brick_depth_*.slang)"]
-        BVH["GPU BVH8 遍历 + skinBvhNodeBounds / skinClusterBounds\n(按 12 骨骼双帧矩阵实时求蒙皮包围盒)"] --> Cut["DAG LOD Cut\n(像素投影误差截断 -> 三角簇 + 原生体素簇)"]
+        BVH["GPU BVH8 遍历 + skinBvhNodeBounds / skinClusterBounds\n(按 12 骨骼双帧矩阵实时求蒙皮包围盒)"] --> Cut["DAG LOD Cut\n(1.35 px 植被阈值 & ProxyOnly 对齐\n-> 三角簇 + 原生亚像素体素簇)"]
         Cut --> Bucket["depthToBucket(view_z) -> 64 对数深度桶直方图\n-> Blelloch 排他前缀和 -> Wave 标量化散布"]
     end
 
     subgraph RuntimeRast["三、前向后混合 HW/SW DDA 光栅化 + 延迟 SGGX 着色"]
-        Bucket --> HW["大砖 (>5.5px): VK_EXT_mesh_shader\n(brick_mesh + brick_frag)"]
-        Bucket --> SW["小/远砖 (<=5.5px): Compute SW\n(brick_soft_rast, 零 2x2 Quad 浪费)"]
-        HW --> Vis["Early-Z vis64 拒绝 (Kovir 94.3%)\n+ ReverseBrickBits 单移位 DDA\n+ 中点深度 0.5*(t+exit_t) -> VisBuffer64"]
+        Bucket --> HW["大砖 (>6.5px): VK_EXT_mesh_shader\n(brick_mesh + brick_frag)"]
+        Bucket --> SW["小/远砖 (<=6.5px): Compute SW\n(brick_soft_rast: UE 5.7 波级工作重分配\nBRICK_TRACE_WORK_REDISTRIBUTION +\n像素中心包围盒 + 1 周期近似倒数除法)"]
+        HW --> Vis["64 槽 Early-Z 环形队列 (Kovir 76.2%)\n+ ReverseBrickBits 单移位 DDA\n+ 中点深度 0.5*(t+exit_t) -> VisBuffer64"]
         SW --> Vis
         Vis --> Mat["Per-Pixel Shading Bins -> material_resolve\n(invert3x3 反投影 + 双帧体素速度 + SGGX 长度编码)"]
         Mat --> Light["lighting_direct: 解析 SGGX 微表面双面植被 BRDF\n(sggxProjectedArea / sggxDiffuse / sggxConvolve + 背光透射)"]
@@ -62,39 +62,33 @@ flowchart TB
 
 ---
 
-## 3. 算法二：12 光线 Fibonacci 追踪、`TSGGX` 微表面 NDF 与 `CoverageHeap`
+## 3. 算法二：UE 5.7 反膨胀体素化（`NDAG` v8）——13 轴 SAT、`MeshRayGrid`、`TSGGX` 与 Crofton `CoverageHeap`
 
-体素化绝不是简单的“三角形落入格子就置 1”，那样会导致体积严重膨胀且失去法线统计特性。UE `Cluster.cpp::Voxelize` + `SGGX.h`（完整移植于 [sggx.rs](../../crates/engine-assets/src/sggx.rs) 与 [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) `voxelize_group_triangles_sggx`）执行以下三步精确物理体素化：
+体素化绝不是简单的“三角形 AABB 落入格子就置 1”，那样会导致树冠轮廓比原始叶片大出一圈、体积严重膨胀且失去法线统计特性。UE 5.7 `Cluster.cpp::Voxelize` + `SGGX.h`（完整反膨胀移植于 [sggx.rs](../../crates/engine-assets/src/sggx.rs) 与 [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) `NDAG` v8）执行以下四步精确物理体素化：
 
-### 3.1 12 光线各向同性 Fibonacci 追踪与 SGGX 协方差累积
+### 3.1 精确 13 轴 Triangle–AABB SAT 与 LOD-0 3D CSR `MeshRayGrid` 全层直追
 
-对每个保守入格（三角形 AABB + 平面距离 $\le 0.90\,s_{\text{vox}}$）的候选题素单元 $c$：
-1. 生成 **12 条各向同性 Fibonacci 球面方向** $\omega_k$（$k=0\dots 11$），在垂直于 $\omega_k$ 的切平面内施加确定性黄金比例 Halton 偏移 $(j_x, j_y) \in [-0.34s, +0.34s]^2$，起点退后半对角线 $r_{\text{half}} = \frac{\sqrt{3}}{2} s_{\text{vox}}$ 穿透整个体素立方体。
-2. 对该体素内所有候选三角形执行双面 **Möller–Trumbore** 光线求交，命中最近三角形时累积：
-   - **对称 3×3 SGGX 二阶矩（协方差）张量** $S \in \mathbb{R}^{3\times 3}$（对称仅需 6 个浮点数 `xx, yy, zz, xy, xz, yz`）：
-     $$
-     S = \sum_{i} w_i\, (n_i n_i^T)
-     $$
-   - 方向投影面积（用于微表面消光与 26 邻域传递权重）：
-     $$
-     \sigma(\omega) = \sqrt{\max\!\left(0,\ \omega^T S \omega\right)}
-     $$
-   - 组合多光线命中率 $c_{\text{ray}} = \text{hits}/12$ 与面积比 $c_{\text{area}} = A / (0.85 s^2)$ 得出物理覆盖率 $c = 0.72 c_{\text{ray}} + 0.28 c_{\text{area}}$，同步面积加权累积 UV、AO、材质类别与 12 骨骼投票 `bone_votes[12]`。
+1. **精确 13 轴 SAT 分箱（`tri_intersects_box`）**：彻底淘汰宽松 AABB 扩张入格，对候选体素单元严格做 3 个盒面轴 + 1 个三角形法线轴 + 9 个边叉积轴分离测试，剔除全部仅与三角形包围盒相交、却未真正触碰叶片的空气格；
+2. **LOD-0 3D CSR `MeshRayGrid` 全层直追原始叶片**：粗层 DAG 不再反复对上一代粗糙体素做盒重采样（递归重采样会逐层放大树冠外框），而是将原始 LOD-0 三角形索引构建为紧凑 3D CSR 空间网格，**无论细层还是最粗根层，每一级体素化都直接向 LOD-0 原始真实叶片发射光线**！
+3. **16 条严格体素立方体内裁剪 `GenerateRay`（`RayBackUp = 0.0`）**：
+   - 在每个候选体素单元内生成 **16 条各向同性射线**，经 Slab 测试将射线起点/终点严格裁剪在**当前体素立方体内部**（`RayBackUp = 0.0`，杜绝射线从相邻格子“偷瞄”命中导致轮廓外扩一圈！）；
+   - **零命中空气格即刻剔除**：16 条盒内射线全部未命中原始叶片的格子立即删除；
+   - 命中最近三角形时累积 **对称 3×3 SGGX 二阶矩（协方差）张量** $S = \sum_i w_i (n_i n_i^T)$（方向投影面积 $\sigma(\omega) = \sqrt{\max(0, \omega^T S \omega)}$）、Crofton 投影面积覆盖率、12 骨骼投票 `bone_votes[12]`，并记录**离散命中三角形重心 UV**（杜绝多片树叶 UV 平均后错采到贴图透明空白区）。
 
-### 3.2 `CoverageHeap` 最小堆覆盖率守恒缩减与 `ExtraVoxels`
+### 3.2 Crofton 面积守恒 `CoverageHeap` 缩减
 
-若直接保留所有命中体素，栅格离散化会让树冠视觉体积膨胀 2× 以上。UE 采用精确体积守恒的 **`CoverageHeap`**（[dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) `run_coverage_heap_reduction`）：
-1. 计算总覆盖率之和 $N_{\text{eff}} = \min\!\left(N_{\text{target}}, \lceil\sum c_i\rceil\right)$，将全部体素按覆盖率 $c_i$ 压入**最小堆**（带时间戳 `stamp` 处理延迟删除）。
-2. 当存活体素数 $> N_{\text{eff}}$ 时，弹出当前**覆盖率最低**的体素 $u$：
+若直接保留所有命中体素，栅格离散化仍会让轮廓偏厚。UE 5.7 采用 Crofton 投影截面积守恒的 **`CoverageHeap`**（[dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) `run_coverage_heap_reduction`）：
+1. 计算全簇 Crofton 覆盖率之和 $N_{\text{eff}} = \min\!\left(N_{\text{target}}, \lfloor\sum c_i\rfloor\right)$，将全部体素按覆盖率 $c_i$ 压入**最小堆**（带时间戳 `stamp` 处理延迟删除）。
+2. 当存活体素数 $> N_{\text{eff}}$ 时，弹出当前**覆盖率最低**的边缘薄体素 $u$：
    - 遍历其 26 邻域中所有存活邻居 $v$，以从 $u$ 指向 $v$ 的单位方向 $d_{uv}$ 计算物理定向权重：
      $$
      w_{uv} = \frac{\max(\sigma_u(d_{uv}),\ 0.08)}{\|v - u\|_2}
      $$
-   - 归一化份额 $f_{uv} = w_{uv} / \sum w$，将移除体素的覆盖率 $\Delta c = c_u f_{uv}$ 以**概率并集**传递给邻居（防止总密度凭空消失或溢出 1.0），同时将 $u$ 的 SGGX 张量 $S_u$、平均法线、UV、AO 与骨骼投票按 $\Delta c$ 线性混入邻居，并重新入堆更新：
+   - 归一化份额 $f_{uv} = w_{uv} / \sum w$，将移除体素的覆盖率 $\Delta c = c_u f_{uv}$ 以**概率并集**传递给邻居（防止总密度凭空消失或溢出 1.0），同时将 $u$ 的 SGGX 张量 $S_u$、平均法线、AO 与骨骼投票按 $\Delta c$ 混入邻居并重新入堆：
      $$
      c_v' = \text{clamp}\!\left(c_v + \Delta c - c_v \Delta c,\ 0.05,\ 1.0\right), \qquad S_v' = S_v + \Delta c \cdot S_u
      $$
-   - **关键细节 `ExtraVoxels`**：被弹出的体素 $u$ **不会丢弃**，而是保存在该簇的 `extra_voxels` 列表中！当构建更粗的父级 DAG 层时，父级将子簇的 `voxels + extra_voxels` 全部重新合并重体素化（按三维盒重叠体积比 $\text{vol\_ratio}^{2/3}$ 守恒投影截面积），彻底解决远景树冠逐级变秃的难题。
+   - 由于父层直接向 LOD-0 `MeshRayGrid` 发射盒内裁剪光线，所有层级均精确收敛到真实叶片包络，无需叠加膨胀型盒重采样误差，并将体素误差标定为 `0.95 × voxel_size`（配合 `1.35 px` 植被切分阈值，屏幕单格中位仅 `~0.98 px` 真正达到亚像素级！）。
 
 ### 3.3 3×3 Jacobi 特征分解与各向同性 SGGX 椭球拟合（`FitIsotropic`）
 
@@ -212,4 +206,5 @@ flowchart TB
 ### 实测验证（NVIDIA GeForce RTX 5070 · 1920×1080）
 - **离线统一烘焙（`--bake-dags`）**：三场景 206 份唯一 `.ndag`（含 28 套 SGGX 植被 DAG / 10,038 砖 / 31,614 单元，总占用 69.22 MiB），冷烘 4.05 s，运行时 **100% 离线缓存命中（0 misses）**。
 - **Kovir 峡湾森林（9,522 株 12 骨骼植被 + 3,664 株 `ProxyOnly` SGGX 远景体素 + 26,435 实体）**：**101.0 FPS（9.90 ms/f）**（GPU 预热 0.36 s），`ProxyOnly` 快路径直出 58,084 体素候选/帧，主通道渲染 38,849 体素簇 → 14,085 HW + 139,662 SW `4×4×4` 砖（**64 深度桶前向后 Early-Z 拒绝率 89.2%**，集群级 Two-Pass Hi-Z 净剔除 **53.3%**）；静态太阳闪烁审计仅 `0.47% >8/255` / `0.17% >22/255`，半岛城堡视角 `0.19%` / `0.03%`。
-- **Skybridge / Citadel**：Early-Z 拒绝率分别为 **64.3% / 76.2%**，实测 **114.0 FPS / 130.4 FPS**（`NDAG` 命中率 `47/47` 与 `72/72`）。
+- **Kovir（53.4 亿源面 · 1080p）**：`NDAG` v8 缓存命中率 **`84/84`**，单帧发射 `4` HW + **`3,133,798` SW** `4×4×4` 亚像素体素砖 + `450,214` 远景阴影砖；经 UE 5.7 `BRICK_TRACE_WORK_REDISTRIBUTION` 波级重分配 + 64 深度桶 Early-Z（拒绝率 **`76.2%`**），全管线实测 **`60.9 FPS`（`16.41 ms/frame`）**，1080p 静止太阳闪烁仅 `0.02% (392 px)` / Severe `0.00% (11 px)`。
+- **Skybridge / Citadel（1080p）**：`NDAG` v8 命中率 **`47/47`** 与 **`35/35`**，深度桶 Early-Z 拒绝率 **`56.5% / 68.0%`**，实测 **`127.7 FPS / 121.7 FPS`**。
