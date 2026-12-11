@@ -4,7 +4,9 @@ use crate::telemetry::{
     UiCommand,
 };
 use anyhow::Result;
-use engine_assets::{AssetRegistry, SkeletonAsset, evaluate_foliage_wind_palettes_dual};
+use engine_assets::{
+    AssetRegistry, FOLIAGE_BONE_COUNT, SkeletonAsset, evaluate_foliage_wind_palettes_dual,
+};
 use engine_core::{AssetHandle, EntityId, EntityTags};
 use engine_jobs::WorkerPool;
 use engine_mover::{MoverComponent, MoverInputCmd, TrajectoryPrediction};
@@ -12,7 +14,7 @@ use engine_physics::{
     BodyKind, ContactEvent, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer,
     PhysicsThread, RapierBackend,
 };
-use engine_render_core::{CameraSnapshot, RenderConfig, extract_snapshot};
+use engine_render_core::{CameraSnapshot, RenderConfig, extract_snapshot, snapshot::foliage_wind_variant};
 use engine_rhi_vulkan::{VulkanDevice, VulkanSwapchain};
 use engine_uaf::{
     MotionBank, MotionWarpingTrait, PhysicsAnimFeedback, SkeletonBankBinding, TraitStack,
@@ -118,7 +120,6 @@ pub struct EngineRuntime {
     npc_cached_skins: HashMap<EntityId, Vec<Mat4>>,
     npc_prev_skins: HashMap<EntityId, Vec<Mat4>>,
     prev_elapsed_s: f32,
-    pub registered_virtual_units: Vec<u32>,
     pub selected_entity: Option<EntityId>,
     /// Currently inspected chunk in the `gpui` World Partition Visualizer (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gz]))` = spatial chunk).
     pub inspected_chunk_target: Option<Option<[i32; 2]>>,
@@ -218,7 +219,6 @@ impl EngineRuntime {
             npc_cached_skins: HashMap::new(),
             npc_prev_skins: HashMap::new(),
             prev_elapsed_s: 0.0,
-            registered_virtual_units: Vec::new(),
             selected_entity: None,
             inspected_chunk_target: None,
             cached_chunk_summary: Vec::new(),
@@ -882,6 +882,53 @@ impl EngineRuntime {
             }
         }
 
+        // 4B. Generic Bone-Socket Attachment Evaluation (`World.bone_attachments`):
+        // Locks ANY attached entity (Nanite Assembly boughs, character equipment, props) cleanly
+        // onto its parent entity's animated bone matrix (`child = parent_world * bone[idx] * local`).
+        if !self.world.bone_attachments.is_empty() {
+            let mut socket_updates: Vec<(EntityId, DVec3, Quat, Vec3)> =
+                Vec::with_capacity(self.world.bone_attachments.len());
+            for (&child, att) in &self.world.bone_attachments {
+                let (Some(parent_pos), Some(parent_row)) = (
+                    self.world.world_position(att.parent),
+                    self.world.get_row(att.parent),
+                ) else {
+                    continue;
+                };
+                let bone_mat = if let Some(&(off, cnt)) = entity_skin_slices.get(&att.parent)
+                    && cnt > 0
+                {
+                    let b = (att.bone_index as u32).min(cnt - 1);
+                    skin_matrices
+                        .get((off + b) as usize)
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY)
+                } else if parent_row.tags.contains(EntityTags::WIND_ANIMATED)
+                    || parent_row.tags.contains(EntityTags::VOXEL_FOLIAGE)
+                {
+                    let variant = foliage_wind_variant(parent_pos);
+                    let b = (att.bone_index as usize).min(FOLIAGE_BONE_COUNT - 1);
+                    skin_matrices
+                        .get(variant * FOLIAGE_BONE_COUNT + b)
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY)
+                } else {
+                    Mat4::IDENTITY
+                };
+                let parent_rs = Mat4::from_scale_rotation_translation(
+                    parent_row.transform.scl(),
+                    parent_row.transform.rot(),
+                    Vec3::ZERO,
+                );
+                let combined = parent_rs * bone_mat * att.local_transform;
+                let (scl, rot, off_rel) = combined.to_scale_rotation_translation();
+                socket_updates.push((child, parent_pos + off_rel.as_dvec3(), rot, scl));
+            }
+            for (child, wpos, rot, scl) in socket_updates {
+                self.world.set_world_transform(child, wpos, rot, Some(scl));
+            }
+        }
+
         // 5. Cross-Chunk Entity Migration Sync Point (zero-fragmentation 64 KiB SoA relocation)
         let mig_reqs = self.world.collect_migrations();
         if !mig_reqs.is_empty() {
@@ -928,7 +975,6 @@ impl EngineRuntime {
         let (metrics, rgba8) = self.render_thread.render_frame(
             snapshot,
             self.render_config,
-            self.registered_virtual_units.clone(),
             readback_rgba,
         )?;
 
@@ -981,8 +1027,8 @@ impl EngineRuntime {
                 persistent_entities: self.world.persistent_entity_count(),
                 total_entities: stream_stats.total_entities,
                 migrations_this_frame: self.world.last_streaming_stats.migrations_this_frame,
-                gpu_pages_resident: metrics.gpu_stream.pages_resident,
-                gpu_pages_uploaded: metrics.gpu_stream.pages_uploaded_this_frame,
+                svt_tiles_resident: metrics.gpu_stream.svt_tiles_resident,
+                svt_tiles_uploaded: metrics.gpu_stream.svt_tiles_uploaded_this_frame,
                 active_lights,
                 active_npcs: active_npc_count,
                 active_physics_bodies: self.last_physics_output.active_body_count,

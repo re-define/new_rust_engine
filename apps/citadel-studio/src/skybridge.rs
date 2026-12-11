@@ -332,33 +332,27 @@ pub fn build_skybridge_scene(
         },
     );
 
-    // 2. Load ALL 10 high-precision `.clod` v2 + `.pages` GPU-streamed assets + our 7 new sculpted Skybridge meshes!
-    let mut load_clod_raw = |file: &str, unit_id: u32| -> Result<MeshAsset> {
+    // 2. Load ALL 10 high-precision `.clod` v2 assets + our 7 sculpted Skybridge meshes!
+    let load_clod_raw = |file: &str| -> Result<MeshAsset> {
         let path = assets_root.join("citadel").join(file);
         let arc = load_clod_v2(&path)?;
-        if let Some(ref pages) = arc.mesh.pages_path {
-            engine
-                .render_thread
-                .register_virtual_package(unit_id, pages.clone());
-            engine.registered_virtual_units.push(unit_id);
-        }
         Ok(arc.mesh)
     };
-    let mut load_clod = |name: &str, file: &str, unit_id: u32| -> Result<AssetHandle<MeshAsset>> {
-        let mesh = load_clod_raw(file, unit_id)?;
+    let load_clod = |name: &str, file: &str| -> Result<AssetHandle<MeshAsset>> {
+        let mesh = load_clod_raw(file)?;
         Ok(reg.insert_named(name, mesh))
     };
 
-    let m_spire = load_clod("sky::spire", "astral_spire.clod", 1)?;
-    let m_arch = load_clod("sky::arch", "corinthian_arch.clod", 2)?;
-    let m_obelisk = load_clod("sky::obelisk", "runic_obelisk.clod", 3)?;
-    let m_shrine = load_clod("sky::shrine", "sanctuary_shrine.clod", 4)?;
-    let m_medallion = load_clod("sky::medallion", "relief_medallion.clod", 5)?;
+    let m_spire = load_clod("sky::spire", "astral_spire.clod")?;
+    let m_arch = load_clod("sky::arch", "corinthian_arch.clod")?;
+    let m_obelisk = load_clod("sky::obelisk", "runic_obelisk.clod")?;
+    let m_shrine = load_clod("sky::shrine", "sanctuary_shrine.clod")?;
+    let m_medallion = load_clod("sky::medallion", "relief_medallion.clod")?;
 
     // Rig foliage `.clod` trees with 12-bone hierarchical Nanite Skinning (zero WPO!) AND merge
     // trunk + canopy into unified meshes whose DAG root SGGX Voxel Clusters render in `ProxyOnly`!
-    let mut banyan_wood_mesh = load_clod_raw("sacred_banyan_wood.clod", 6)?;
-    let mut banyan_leaf_mesh = load_clod_raw("sacred_banyan_canopy.clod", 7)?;
+    let mut banyan_wood_mesh = load_clod_raw("sacred_banyan_wood.clod")?;
+    let mut banyan_leaf_mesh = load_clod_raw("sacred_banyan_canopy.clod")?;
     let (b_miny, b_maxy, b_maxr) = [&banyan_wood_mesh, &banyan_leaf_mesh]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -374,8 +368,8 @@ pub fn build_skybridge_scene(
     let m_banyan_wood = reg.insert_named("sky::banyan_wood", banyan_wood_mesh);
     let m_banyan_leaf = reg.insert_named("sky::banyan_leaf", banyan_leaf_mesh);
 
-    let mut pine_wood_mesh = load_clod_raw("imperial_pine_wood.clod", 8)?;
-    let mut pine_leaf_mesh = load_clod_raw("imperial_pine_canopy.clod", 9)?;
+    let mut pine_wood_mesh = load_clod_raw("imperial_pine_wood.clod")?;
+    let mut pine_leaf_mesh = load_clod_raw("imperial_pine_canopy.clod")?;
     let (p_miny, p_maxy, p_maxr) = [&pine_wood_mesh, &pine_leaf_mesh]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -391,7 +385,8 @@ pub fn build_skybridge_scene(
     let m_pine_wood = reg.insert_named("sky::pine_wood", pine_wood_mesh);
     let m_pine_leaf = reg.insert_named("sky::pine_leaf", pine_leaf_mesh);
 
-    let mut fern_mesh = load_clod_raw("blossom_fern.clod", 10)?;
+    let mut fern_mesh = load_clod_raw("blossom_fern.clod")?;
+    fern_mesh.flags |= engine_assets::MeshFlags::ALLOW_VOXEL_FALLBACK;
     skin_foliage_mesh(&mut fern_mesh);
     let m_fern = reg.insert_named("sky::fern", fern_mesh);
 
@@ -663,6 +658,7 @@ pub fn build_skybridge_scene(
                     },
                     color: if pidx == 1 { [0.32, 0.85, 1.0] } else { [1.0, 0.74, 0.34] },
                     intensity: 46.0,
+                    casts_shadows: false,
                 }),
                 ..Default::default()
             })?;
@@ -699,6 +695,7 @@ pub fn build_skybridge_scene(
                     },
                     color: lcol,
                     intensity: 18.0,
+                    casts_shadows: false,
                 }),
                 ..Default::default()
             })?;
@@ -772,6 +769,7 @@ pub fn build_skybridge_scene(
                 },
                 color: [1.0, 0.72, 0.32],
                 intensity: 24.0,
+                casts_shadows: false,
             }),
             ..Default::default()
         })?;
@@ -1244,6 +1242,7 @@ pub fn build_skybridge_scene(
                 },
                 color: [1.0, 0.78, 0.38],
                 intensity: 38.0,
+                casts_shadows: false,
             }),
             ..Default::default()
         })?;
@@ -1678,7 +1677,7 @@ pub fn build_skybridge_scene(
         world_position: DVec3::ZERO,
         rotation: LightComponent::aiming_rotation(-Vec3::new(-0.52, 0.76, 0.39).normalize()),
         tags: EntityTags::LIGHT | EntityTags::LIGHT_INFINITE | EntityTags::PERSISTENT,
-        light: Some(LightComponent::directional([1.0, 0.90, 0.72], 2.20, 0.30, 0.0)),
+        light: Some(LightComponent::directional([1.0, 0.90, 0.72], 2.20, 0.30, 0.0).with_casts_shadows(true)),
         ..Default::default()
     })?;
     let sky_fill_entity = engine.world.spawn(EntitySpawnDesc {
@@ -1700,6 +1699,7 @@ pub fn build_skybridge_scene(
             },
             color: [0.45, 0.62, 0.92],
             intensity: 0.40,
+            casts_shadows: false,
         }),
         ..Default::default()
     })?;

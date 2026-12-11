@@ -112,7 +112,7 @@ mod tests {
     use super::*;
     use crate::{
         FoliageRecipe, GeologyRecipe, bake_cluster_lod_and_voxels, generate_high_precision_rock,
-        generate_high_precision_tree, write_virtual_pages_package,
+        generate_high_precision_tree,
     };
 
     #[test]
@@ -128,19 +128,13 @@ mod tests {
         assert_eq!(rock.mesh.indices.len(), 5120 * 3);
         assert_eq!(rock.displacement_u16.len(), 256 * 256);
 
-        // 3. Unified UE 5.7+ Mixed Tri+Voxel SGGX DAG Baker + 64 KiB NDAG .pages roundtrip
+        // 3. Unified UE 5.7+ Mixed Tri+Voxel SGGX DAG Baker roundtrip
         let baked = bake_cluster_lod_and_voxels(&tree.unified_mesh, true, None).expect("unified DAG");
         assert!(!baked.dag.meshlets.is_empty());
         assert!(!baked.dag.voxel_bricks.is_empty());
         assert!(!baked.dag.voxel_cells.is_empty());
         assert!(baked.dag.voxel_bricks.iter().all(|b| (b.rev_occ_lo | b.rev_occ_hi) != 0));
-        let tmp = std::env::temp_dir().join("procgen_test_spruce");
-        let pages_p = tmp.with_extension("pages");
-        let index_p = tmp.with_extension("index");
-        let pages = write_virtual_pages_package(&baked, &pages_p, &index_p).unwrap();
-        assert!(pages >= 1);
-        let _ = std::fs::remove_file(&pages_p);
-        let _ = std::fs::remove_file(&index_p);
+        assert!(baked.dag.root_group_count >= 1);
 
         // 4. Rule-based PCG Biome scatter
         let rules = vec![BiomeLayerRule {

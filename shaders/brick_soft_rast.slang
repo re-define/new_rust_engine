@@ -426,7 +426,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint wave_trc = WaveActiveSum(local_traced);
     if (WaveIsFirstLane()) {
         uint dummy;
-        if (wave_rej > 0u) InterlockedAdd(args[61], wave_rej, dummy);
-        if (wave_trc > 0u) InterlockedAdd(args[62], wave_trc, dummy);
+        if (wave_rej > 0u) InterlockedAdd(args[CARGS_STAT_SW_BRICK_EARLY_Z], wave_rej, dummy);
+        if (wave_trc > 0u) InterlockedAdd(args[CARGS_STAT_SW_BRICK_TRACED_PX], wave_trc, dummy);
     }
 }

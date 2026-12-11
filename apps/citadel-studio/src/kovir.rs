@@ -32,13 +32,14 @@ use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_mover::MoverComponent;
 use engine_physics::{BodyKind, PhysicsBodySpawn};
 use engine_procgen::{
-    BiomeLayerRule, FoliageRecipe, GeologyRecipe, bake_cluster_lod_and_voxels, evaluate_pcg_chunk,
-    generate_conifer_assembly, generate_high_precision_rock, generate_high_precision_tree,
-    write_virtual_pages_package,
+    BiomeLayerRule, FoliageRecipe, GeologyRecipe, evaluate_pcg_chunk, generate_conifer_assembly,
+    generate_high_precision_rock, generate_high_precision_tree,
 };
 use engine_runtime::{EngineRuntime, NpcAgent};
 use engine_uaf::{MotionBank, UafInstance};
-use engine_world::{ChunkBlueprint, EntitySpawnDesc, LightComponent, LightKind};
+use engine_world::{
+    BoneSocketAttachment, ChunkBlueprint, EntitySpawnDesc, LightComponent, LightKind,
+};
 use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -506,16 +507,10 @@ pub fn build_kovir_scene(
     );
 
     // =========================================================================
-    // 2. LOAD `.clod` V2 VIRTUAL ASSETS + ALL 14 POLY HAVEN CC0 PHOTOGRAMMETRY glTFs
+    // 2. LOAD `.clod` V2 ASSETS + ALL 14 POLY HAVEN CC0 PHOTOGRAMMETRY glTFs
     // =========================================================================
-    let mut load_clod_raw = |rel: &str, unit_id: u32| -> Result<MeshAsset> {
+    let load_clod_raw = |rel: &str| -> Result<MeshAsset> {
         let arc = load_clod_v2(&assets_root.join(rel))?;
-        if let Some(ref pages) = arc.mesh.pages_path {
-            engine
-                .render_thread
-                .register_virtual_package(unit_id, pages.clone());
-            engine.registered_virtual_units.push(unit_id);
-        }
         Ok(arc.mesh)
     };
 
@@ -634,32 +629,6 @@ pub fn build_kovir_scene(
         0x9910_0003,
     ));
 
-    // Persist Unified Tri+SGGX Voxel DAG 64 KiB `.pages` into `assets/baked_dag/` (built once offline;
-    // zero runtime re-baking on subsequent launches!) and register with `GpuVirtualPageStreamer`.
-    let baked_dag_dir = assets_root.join("baked_dag");
-    let _ = std::fs::create_dir_all(&baked_dag_dir);
-    let mut proc_virtual_pkgs: Vec<(u32, std::path::PathBuf)> = Vec::new();
-    let tree_pages = baked_dag_dir.join("proc_spruce.pages");
-    let tree_index = baked_dag_dir.join("proc_spruce.index");
-    if tree_pages.exists() && tree_index.exists() {
-        proc_virtual_pkgs.push((10, tree_pages));
-    } else if let Some(baked_tree) =
-        bake_cluster_lod_and_voxels(&proc_spruce.unified_mesh, true, Some(&baked_dag_dir))
-        && write_virtual_pages_package(&baked_tree, &tree_pages, &tree_index).is_ok()
-    {
-        proc_virtual_pkgs.push((10, tree_pages));
-    }
-    let crag_pages = baked_dag_dir.join("proc_crimson_crag.pages");
-    let crag_index = baked_dag_dir.join("proc_crimson_crag.index");
-    if crag_pages.exists() && crag_index.exists() {
-        proc_virtual_pkgs.push((11, crag_pages));
-    } else if let Some(baked_crag) =
-        bake_cluster_lod_and_voxels(&proc_crimson_crag.mesh, false, Some(&baked_dag_dir))
-        && write_virtual_pages_package(&baked_crag, &crag_pages, &crag_index).is_ok()
-    {
-        proc_virtual_pkgs.push((11, crag_pages));
-    }
-
     let proc_tree_meshes = [
         reg.insert_named("kovir::proc_spruce", proc_spruce.unified_mesh),
         reg.insert_named("kovir::proc_pine", proc_pine.unified_mesh),
@@ -721,9 +690,9 @@ pub fn build_kovir_scene(
     let m_voronoi_basalt = reg.insert_named("kovir::m_voronoi_basalt", proc_basalt_crag.mesh);
     let m_voronoi_granite = reg.insert_named("kovir::m_voronoi_granite", proc_granite_boulder.mesh);
 
-    // Skeletal 4-Bone `.clod` v2 Imperial Pine (accent ancient pines) + Blossom Fern + Boulder + Tree Stump!
-    let mut pine_wood_m = load_clod_raw("citadel/imperial_pine_wood.clod", 1)?;
-    let mut pine_leaf_m = load_clod_raw("citadel/imperial_pine_canopy.clod", 2)?;
+    // Skeletal 12-Bone `.clod` v2 Imperial Pine (accent ancient pines) + Blossom Fern + Boulder + Tree Stump!
+    let mut pine_wood_m = load_clod_raw("citadel/imperial_pine_wood.clod")?;
+    let mut pine_leaf_m = load_clod_raw("citadel/imperial_pine_canopy.clod")?;
     let (p_miny, p_maxy, p_maxr) = [&pine_wood_m, &pine_leaf_m]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -739,23 +708,19 @@ pub fn build_kovir_scene(
     let m_pine_wood = reg.insert_named("kovir::pine_wood", pine_wood_m);
     let m_pine_leaf = reg.insert_named("kovir::pine_leaf", pine_leaf_m);
 
-    let mut fern_m = load_clod_raw("citadel/blossom_fern.clod", 3)?;
+    let mut fern_m = load_clod_raw("citadel/blossom_fern.clod")?;
+    fern_m.flags |= engine_assets::MeshFlags::ALLOW_VOXEL_FALLBACK;
     skin_foliage_mesh(&mut fern_m);
     let m_fern = reg.insert_named("kovir::fern", fern_m);
 
     let m_boulder_clod = reg.insert_named(
         "kovir::boulder_clod",
-        load_clod_raw("environments/boulder_01/boulder_01.clod", 4)?,
+        load_clod_raw("environments/boulder_01/boulder_01.clod")?,
     );
     let m_stump_clod = reg.insert_named(
         "kovir::stump_clod",
-        load_clod_raw("environments/tree_stump_01/tree_stump_01.clod", 5)?,
+        load_clod_raw("environments/tree_stump_01/tree_stump_01.clod")?,
     );
-    drop(load_clod_raw);
-    for (uid, ppath) in proc_virtual_pkgs {
-        engine.render_thread.register_virtual_package(uid, ppath);
-        engine.registered_virtual_units.push(uid);
-    }
 
     // Load 3 Poly Haven CC0 High-Precision Photogrammetry 3D Conifer Kits (9 distinct species/variants:
     // 122k–685k 100%-opaque 3D needle triangles each! Zero alpha cutout cards, per-variant 12-bone
@@ -1459,7 +1424,8 @@ pub fn build_kovir_scene(
     }
 
     // UE 5.7 Nanite Assembly Hero Conifers (1 trunk + 3 reusable 3D branch cluster parts micro-instanced
-    // across 50+ skeletal-bone-bound placements per tree -> ~6x-10x unique geometry compression!)
+    // across 50+ skeletal-bone-socket placements per tree -> ~6x-10x unique geometry compression,
+    // locked to parent trunk `pl.bone_index` via generic `World.bone_attachments` so boughs sway cleanly!)
     if let Some(asm) = reg.get(hero_asm_asset) {
         let asm_spots: &[(f32, f32, f32)] = &[
             (188.0, 222.0, 1.15),
@@ -1469,39 +1435,68 @@ pub fn build_kovir_scene(
             (108.0, -48.0, 1.10),
             (-76.0, -144.0, 1.04),
         ];
+        let asm_tags = EntityTags::VISIBLE
+            | EntityTags::CAST_SHADOW
+            | EntityTags::WIND_ANIMATED
+            | EntityTags::CLUSTER_LOD
+            | EntityTags::PERSISTENT;
         for (ai, &(ax, az, ascale)) in asm_spots.iter().enumerate() {
             let ay = kovir_height(ax, az);
             if ay < 3.0 {
                 continue;
             }
+            let tree_pos = DVec3::new(ax as f64, (ay - 0.5) as f64, az as f64);
             let tree_rot = Quat::from_rotation_y(ai as f32 * 1.19 + 0.4);
             let tree_xform = Mat4::from_scale_rotation_translation(
                 Vec3::splat(ascale),
                 tree_rot,
                 Vec3::new(ax, ay - 0.5, az),
             );
+            let mut trunk_entity = None;
             for (pi, pl) in asm.placements.iter().enumerate() {
                 let Some(part) = asm.parts.get(pl.part_index as usize) else {
                     continue;
                 };
-                let world_m = tree_xform * pl.local_transform;
-                let (s, r, t) = world_m.to_scale_rotation_translation();
-                push_bp_detail(
-                    chunk_sz,
-                    &mut bps,
-                    EntitySpawnDesc {
-                        name: format!("Kovir Nanite Assembly Conifer {ai} Part {pi}"),
-                        world_position: t.as_dvec3(),
-                        rotation: r,
-                        scale: s,
-                        bounds_radius: (s.max_element() * 2.2).max(3.5),
-                        tags: foliage_tags,
+                if pl.part_index == 0 {
+                    let eid = engine.world.spawn(EntitySpawnDesc {
+                        name: format!("Kovir Nanite Assembly Conifer {ai} Trunk"),
+                        world_position: tree_pos,
+                        rotation: tree_rot,
+                        scale: Vec3::splat(ascale),
+                        bounds_radius: asm.bounds_radius * ascale,
+                        tags: asm_tags,
                         mesh: part.mesh.id,
                         material: part.material.id,
                         tint: pl.tint,
                         ..Default::default()
-                    },
-                );
+                    })?;
+                    trunk_entity = Some(eid);
+                    continue;
+                }
+                let world_m = tree_xform * pl.local_transform;
+                let (s, r, t) = world_m.to_scale_rotation_translation();
+                let branch_id = engine.world.spawn(EntitySpawnDesc {
+                    name: format!("Kovir Nanite Assembly Conifer {ai} Part {pi}"),
+                    world_position: t.as_dvec3(),
+                    rotation: r,
+                    scale: s,
+                    bounds_radius: (s.max_element() * 2.2).max(3.5),
+                    tags: asm_tags,
+                    mesh: part.mesh.id,
+                    material: part.material.id,
+                    tint: pl.tint,
+                    ..Default::default()
+                })?;
+                if let Some(parent) = trunk_entity {
+                    engine.world.bone_attachments.insert(
+                        branch_id,
+                        BoneSocketAttachment {
+                            parent,
+                            bone_index: pl.bone_index as u16,
+                            local_transform: pl.local_transform,
+                        },
+                    );
+                }
             }
         }
     }
@@ -2170,7 +2165,7 @@ pub fn build_kovir_scene(
         world_position: DVec3::ZERO,
         rotation: LightComponent::aiming_rotation(Vec3::new(0.68, -0.58, 0.44).normalize()),
         tags: EntityTags::LIGHT | EntityTags::LIGHT_INFINITE | EntityTags::PERSISTENT,
-        light: Some(LightComponent::directional([1.0, 0.94, 0.86], 2.25, 0.55, 1.0)),
+        light: Some(LightComponent::directional([1.0, 0.94, 0.86], 2.25, 0.55, 1.0).with_casts_shadows(true)),
         ..Default::default()
     })?;
     let sky_fill_entity = engine.world.spawn(EntitySpawnDesc {
@@ -2184,6 +2179,7 @@ pub fn build_kovir_scene(
             },
             color: [0.46, 0.72, 1.0],
             intensity: 0.48,
+            casts_shadows: false,
         }),
         ..Default::default()
     })?;

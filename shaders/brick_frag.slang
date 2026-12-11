@@ -25,7 +25,6 @@ struct BrickFragIn {
     [[vk::location(5)]] nointerpolation uint4 vis_ids : LOC5;
     [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
     [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
-    [[vk::location(8)]] nointerpolation uint2 cells_bda_u2 : LOC8;
 };
 
 struct BrickDepthOut {
@@ -39,12 +38,6 @@ int minAxis3(float3 v) {
 [shader("fragment")]
 BrickDepthOut fs_main(BrickFragIn inp) {
     uint2 pixel = uint2(inp.fragCoord.xy);
-    uint inst_idx = inp.vis_ids.x;
-    uint packed_fade = inp.vis_ids.y;
-    if (packed_fade != 0xFFFF0000u && !coversLodDither(pixel, packed_fade, inst_idx)) {
-        discard;
-    }
-
     float3 origin = inp.grid_eye_size.xyz;
     float3 dir = normalize(inp.ray_center + float(pixel.x) * inp.ray_x + float(pixel.y) * inp.ray_y);
 

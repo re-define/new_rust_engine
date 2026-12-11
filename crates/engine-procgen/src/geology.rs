@@ -310,10 +310,7 @@ pub fn generate_high_precision_rock(recipe: &GeologyRecipe) -> GeneratedRockAsse
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
-        flags: engine_assets::MeshFlags::EXPLICIT_SET | engine_assets::MeshFlags::DAG_ELIGIBLE,
-        clod_streams: None,
-        clod_paging: None,
-        pages_path: None,
+        flags: engine_assets::MeshFlags::DAG_ELIGIBLE,
         plant: None,
     };
     mesh.compute_bounds();

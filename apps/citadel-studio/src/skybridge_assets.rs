@@ -344,7 +344,7 @@ impl Sculptor {
         }
     }
 
-    fn finish(self, name: &str) -> MeshAsset {
+    fn finish(self, name: &str, flags: engine_assets::MeshFlags) -> MeshAsset {
         let mut m = MeshAsset {
             name: name.into(),
             positions: self.positions,
@@ -355,10 +355,7 @@ impl Sculptor {
             indices: self.indices,
             bounds_center: [0.0; 3],
             bounds_radius: 0.0,
-            flags: engine_assets::MeshFlags::NONE,
-            clod_streams: None,
-            clod_paging: None,
-            pages_path: None,
+            flags,
             plant: None,
         };
         m.compute_bounds();
@@ -462,7 +459,7 @@ pub fn build_clockwork_gear(teeth: u32, radius: f32, thickness: f32) -> MeshAsse
         MAT_GOLD,
     );
 
-    s.finish("clockwork_gear")
+    s.finish("clockwork_gear", engine_assets::MeshFlags::DAG_ELIGIBLE)
 }
 
 /// 2. Monumental Cable-Stayed Skybridge Arch Pylon (26m tall twin fluted marble towers + 16 bronze tension cables).
@@ -584,7 +581,7 @@ pub fn build_skybridge_pylon() -> MeshAsset {
         MAT_SAPPHIRE,
     );
 
-    s.finish("skybridge_pylon")
+    s.finish("skybridge_pylon", engine_assets::MeshFlags::DAG_ELIGIBLE)
 }
 
 /// 3. Grand Skybridge Deck Segment (marble deck + gilded inlays + side parapets + under-deck gothic ribs).
@@ -667,7 +664,7 @@ pub fn build_skybridge_deck_segment(length: f32, width: f32) -> MeshAsset {
         );
     }
 
-    s.finish("skybridge_deck")
+    s.finish("skybridge_deck", engine_assets::MeshFlags::TERRAIN_TRADITIONAL)
 }
 
 /// 4. Sculpted Celestial Gyroscope Astrolabe Ring (spins above the North Dragon Sanctum).
@@ -700,7 +697,7 @@ pub fn build_celestial_gyroscope_ring(radius: f32, tube_r: f32) -> MeshAsset {
             if is_cardinal { MAT_SAPPHIRE } else { MAT_GOLD },
         );
     }
-    s.finish("celestial_gyroscope_ring")
+    s.finish("celestial_gyroscope_ring", engine_assets::MeshFlags::DAG_ELIGIBLE)
 }
 
 /// 5. Faceted Floating Sky-Island (flat terraced Limestone/Marble plateau top + tapered rocky Basalt crags below).
@@ -766,7 +763,7 @@ pub fn build_floating_island(radius: f32, depth: f32, seed: u64) -> MeshAsset {
         }
     }
 
-    s.finish("floating_island")
+    s.finish("floating_island", engine_assets::MeshFlags::DAG_ELIGIBLE)
 }
 
 /// 6. Chamfered Multi-Material Monolith (for Domino slabs, Parkour hurdle walls, and stacked crystal blocks).
@@ -784,7 +781,7 @@ pub fn build_beveled_monolith(main_mat: f32, trim_mat: f32) -> MeshAsset {
         Vec3::new(0.50, 0.06, 0.50),
         trim_mat,
     );
-    s.finish("beveled_monolith")
+    s.finish("beveled_monolith", engine_assets::MeshFlags::NONE)
 }
 
 /// 7. Sloped Kinetic Sphere Launch Ramp with Bronze/Gold Guardrails.
@@ -824,7 +821,7 @@ pub fn build_kinetic_launch_ramp(length: f32, width: f32, rise: f32) -> MeshAsse
         );
     }
 
-    s.finish("kinetic_launch_ramp")
+    s.finish("kinetic_launch_ramp", engine_assets::MeshFlags::NONE)
 }
 
 /// 8. Lightweight HLOD Proxy Floating Island (exact silhouette & palette of `build_floating_island`
@@ -908,7 +905,7 @@ pub fn build_proxy_floating_island(radius: f32, depth: f32) -> MeshAsset {
         );
     }
 
-    s.finish("proxy_floating_island")
+    s.finish("proxy_floating_island", engine_assets::MeshFlags::PROXY_HLOD)
 }
 
 /// 9. Lightweight HLOD Proxy Monument Silhouette (faceted octagonal Spire / beveled Obelisk with
@@ -979,5 +976,5 @@ pub fn build_proxy_monument(is_spire: bool) -> MeshAsset {
             s.push_faceted_tri(apex, t0[ni], t0[i], rad + Vec3::Y * 0.5, MAT_GOLD);
         }
     }
-    s.finish("proxy_monument")
+    s.finish("proxy_monument", engine_assets::MeshFlags::PROXY_HLOD)
 }

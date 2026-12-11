@@ -1,11 +1,10 @@
-use crate::clod::{ClodPagingMeta, ClodPlantData, ClodStreams};
+use crate::clod::ClodPlantData;
 use crate::registry::Asset;
 use engine_core::AssetHandle;
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
-/// Explicit asset-level geometry classification flags replacing brittle string-name heuristics.
+/// Explicit asset-level geometry classification flags (single source of truth — zero string heuristics!).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeshFlags(pub u32);
 
@@ -13,16 +12,16 @@ impl MeshFlags {
     pub const NONE: Self = Self(0);
     /// Asset should be baked/streamed through the Unified Cluster DAG + 8-Way BVH + Mesh Shader pipeline.
     pub const DAG_ELIGIBLE: Self = Self(1 << 0);
-    /// Asset is botanical foliage whose coarse DAG levels transition into SGGX `4×4×4` Voxel Clusters.
-    pub const FOLIAGE_VOXEL_DAG: Self = Self(1 << 1);
+    /// Asset's coarse DAG levels transition into SGGX `4×4×4` Voxel Clusters (`ShapePreservation::Voxelize`).
+    pub const ALLOW_VOXEL_FALLBACK: Self = Self(1 << 1);
     /// Asset is a traditional terrain heightfield chunk (rendered via traditional VS/FS + 16-bit prim_id).
     pub const TERRAIN_TRADITIONAL: Self = Self(1 << 2);
     /// Asset is an animated water surface / ribbon.
     pub const WATER: Self = Self(1 << 3);
     /// Asset is a low-poly HLOD proxy mesh (not re-baked into a multi-level DAG).
     pub const PROXY_HLOD: Self = Self(1 << 4);
-    /// Marks that `flags` were explicitly authored so string-name fallbacks are bypassed.
-    pub const EXPLICIT_SET: Self = Self(1 << 31);
+    /// Asset encodes `(ao, surface_class)` in `uv.xy` (read directly by voxelizer instead of heuristic height AO).
+    pub const UV_BAKED_VERTEX_ATTRS: Self = Self(1 << 5);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -37,7 +36,13 @@ impl std::ops::BitOr for MeshFlags {
     }
 }
 
-/// Triangle mesh asset supporting static meshes, skinned meshes, and `.clod` v2 Cluster LOD + Voxel foliage.
+impl std::ops::BitOrAssign for MeshFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Triangle mesh asset supporting static meshes, skinned meshes, and Unified Tri+Voxel DAG assets.
 #[derive(Clone, Debug)]
 pub struct MeshAsset {
     pub name: String,
@@ -50,9 +55,6 @@ pub struct MeshAsset {
     pub bounds_center: [f32; 3],
     pub bounds_radius: f32,
     pub flags: MeshFlags,
-    pub clod_streams: Option<ClodStreams>,
-    pub clod_paging: Option<ClodPagingMeta>,
-    pub pages_path: Option<PathBuf>,
     pub plant: Option<ClodPlantData>,
 }
 

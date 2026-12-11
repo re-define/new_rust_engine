@@ -34,12 +34,14 @@ pub use rdg::{
     RdgImageId, RdgPassKind, RdgQueue, RdgUsage,
 };
 pub use snapshot::{
-    CameraSnapshot, ExtractedRenderItem, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
-    GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuSkinVertex,
-    GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CLUSTER_LOD, INST_FLAG_TOMBSTONE,
-    MESH_FLAG_INDEX_U16, RenderSnapshot, extract_snapshot,
+    CameraSnapshot, ExtractedRenderItem, FAR_SHADOW_MIN_RADIUS_M, GpuCamera, GpuDrawInstance,
+    GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry, GpuPrevModel,
+    GpuSkinVertex, GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR,
+    INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD, INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY,
+    INST_FLAG_TOMBSTONE, INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderSnapshot,
+    cluster_args, extract_snapshot,
 };
-pub use streaming::{GpuStreamStats, GpuVirtualPageStreamer, VirtualStreamBudget};
+pub use streaming::{GpuStreamStats, GpuTransferStaging};
 pub use virtual_texture::{
     GpuVtDescriptor, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,
     VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT, VirtualTextureSystem,

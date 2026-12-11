@@ -28,7 +28,6 @@ struct BrickPrimOut {
     [[vk::location(5)]] nointerpolation uint4 vis_ids : LOC5;
     [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
     [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
-    [[vk::location(8)]] nointerpolation uint2 cells_bda_u2 : LOC8;
     bool cull : SV_CullPrimitive;
 };
 
@@ -170,10 +169,9 @@ void ms_main(
         po.ray_y = ray_y;
         po.ray_center = ray_center;
         po.rev_occ_bounds_off = uint4(br.rev_occ_lo, br.rev_occ_hi, br.bounds_packed, br.cell_offset);
-        po.vis_ids = uint4(instStableSeed(inst), job.w, packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u), 0u);
+        po.vis_ids = uint4(instStableSeed(inst), 0u, packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u), 0u);
         po.depth_row = clip[2];
         po.w_row = clip[3];
-        po.cells_bda_u2 = uint2(uint(asset.cells_bda & 0xFFFFFFFFull), uint(asset.cells_bda >> 32ull));
         po.cull = false;
         prims[t_idx] = po;
     }

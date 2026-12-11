@@ -276,11 +276,7 @@ pub fn build_kovir_terrain_chunk(
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
-        flags: engine_assets::MeshFlags::EXPLICIT_SET
-            | engine_assets::MeshFlags::TERRAIN_TRADITIONAL,
-        clod_streams: None,
-        clod_paging: None,
-        pages_path: None,
+        flags: engine_assets::MeshFlags::TERRAIN_TRADITIONAL,
         plant: None,
     };
     mesh.compute_bounds();
@@ -351,7 +347,7 @@ impl SimpleMeshBuilder {
         self.push_quad(Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1), Vec3::new(x0, y0, z1), uv_scale);
     }
 
-    fn finish(self, name: &str) -> MeshAsset {
+    fn finish(self, name: &str, flags: engine_assets::MeshFlags) -> MeshAsset {
         let mut m = MeshAsset {
             name: name.into(),
             positions: self.positions,
@@ -362,10 +358,7 @@ impl SimpleMeshBuilder {
             indices: self.indices,
             bounds_center: [0.0; 3],
             bounds_radius: 0.0,
-            flags: engine_assets::MeshFlags::NONE,
-            clod_streams: None,
-            clod_paging: None,
-            pages_path: None,
+            flags,
             plant: None,
         };
         m.compute_bounds();
@@ -483,10 +476,10 @@ pub fn build_nordic_cottage(name: &str, width: f32, depth: f32, wall_h: f32, roo
     );
 
     NordicCottageKit {
-        stone: stone.finish(&format!("{name}_stone")),
-        timber: timber.finish(&format!("{name}_timber")),
-        roof: roof.finish(&format!("{name}_roof")),
-        windows: windows.finish(&format!("{name}_windows")),
+        stone: stone.finish(&format!("{name}_stone"), engine_assets::MeshFlags::DAG_ELIGIBLE),
+        timber: timber.finish(&format!("{name}_timber"), engine_assets::MeshFlags::DAG_ELIGIBLE),
+        roof: roof.finish(&format!("{name}_roof"), engine_assets::MeshFlags::DAG_ELIGIBLE),
+        windows: windows.finish(&format!("{name}_windows"), engine_assets::MeshFlags::NONE),
     }
 }
 
@@ -504,7 +497,7 @@ pub fn build_proxy_cottage_mesh(name: &str, width: f32, depth: f32, wall_h: f32,
     b.push_quad(Vec3::new(-ex, wall_h - 0.2, -ez), Vec3::new(-ex, wall_h - 0.2, ez), Vec3::new(0.0, ridge_y, ez), Vec3::new(0.0, ridge_y, -ez), 0.35);
     b.push_tri(Vec3::new(-ex, wall_h - 0.2, ez), Vec3::new(ex, wall_h - 0.2, ez), Vec3::new(0.0, ridge_y, ez), 0.35);
     b.push_tri(Vec3::new(ex, wall_h - 0.2, -ez), Vec3::new(-ex, wall_h - 0.2, -ez), Vec3::new(0.0, ridge_y, -ez), 0.35);
-    b.finish(name)
+    b.finish(name, engine_assets::MeshFlags::PROXY_HLOD)
 }
 
 /// Sculpted Multi-Arch Medieval Stone Bridge spanning `length` meters along local X (width along Z),
@@ -581,7 +574,7 @@ pub fn build_stone_bridge_mesh(name: &str, length: f32, width: f32, arch_count: 
         }
     }
 
-    b.finish(name)
+    b.finish(name, engine_assets::MeshFlags::DAG_ELIGIBLE)
 }
 
 /// Faceted HLOD Proxy Fortress Keep (central keep + 4 corner round towers + curtain walls) for
@@ -618,5 +611,5 @@ pub fn build_proxy_fortress_mesh(name: &str) -> MeshAsset {
             b.push_tri(top[i], top[ni], apex, 0.25);
         }
     }
-    b.finish(name)
+    b.finish(name, engine_assets::MeshFlags::PROXY_HLOD)
 }

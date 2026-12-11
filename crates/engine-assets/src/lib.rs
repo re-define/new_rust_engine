@@ -21,14 +21,13 @@ pub use bcn::{
     compress_rgba8_to_bc5, compress_rgba8_to_bc7, encode_bc5_block, encode_bc7_mode6_block,
     generate_rgba8_mip_chain, linear_to_srgb_u8, load_or_compress_texture,
 };
-pub use clod::{ClodArchive, ClodPagingMeta, ClodPlantBone, ClodPlantData, ClodStreams, load_clod_v2};
+pub use clod::{ClodArchive, ClodPlantBone, ClodPlantData, load_clod_v2};
 pub use dag_bvh::{
-    BakedClusterDag, DAG_BINARY_MAGIC, DAG_BINARY_VERSION, GROUP_FLAG_RESIDENT,
-    GROUP_FLAG_VOXEL_REPLACEMENT, GpuBvhNode, GpuClusterAsset, GpuClusterGroup, GpuMeshlet,
-    GpuVoxelBrick, GpuVoxelCell, MAX_BRICKS_PER_VOXEL_CLUSTER, MAX_BVH_FANOUT,
-    MAX_CLUSTER_BONE_INFLUENCES, MAX_MESHLET_TRIS, MAX_MESHLET_VERTS, MESHLET_FLAG_ROOT_FALLBACK,
-    MESHLET_FLAG_SKINNED, MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh, compute_mesh_dag_hash,
-    dag_cache_filename, is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh,
+    BakedClusterDag, DAG_BINARY_MAGIC, DAG_BINARY_VERSION, GpuBvhNode, GpuClusterAsset,
+    GpuClusterGroup, GpuMeshlet, GpuVoxelBrick, GpuVoxelCell, MAX_BRICKS_PER_VOXEL_CLUSTER,
+    MAX_BVH_FANOUT, MAX_CLUSTER_BONE_INFLUENCES, MAX_MESHLET_TRIS, MAX_MESHLET_VERTS,
+    MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh, compute_mesh_dag_hash, dag_cache_filename,
+    is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_mesh_dag_bvh,
 };
 pub use foliage::{
     FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, evaluate_foliage_wind_palettes,

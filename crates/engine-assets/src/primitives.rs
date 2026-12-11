@@ -42,9 +42,6 @@ pub fn unit_cube() -> MeshAsset {
         bounds_center: [0.0; 3],
         bounds_radius: 0.866,
         flags: crate::types::MeshFlags::NONE,
-        clod_streams: None,
-        clod_paging: None,
-        pages_path: None,
         plant: None,
     };
     mesh.compute_bounds();
@@ -92,10 +89,7 @@ pub fn uv_sphere(segments: u32, rings: u32) -> MeshAsset {
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 0.5,
-        flags: crate::types::MeshFlags::NONE,
-        clod_streams: None,
-        clod_paging: None,
-        pages_path: None,
+        flags: crate::types::MeshFlags::DAG_ELIGIBLE,
         plant: None,
     };
     mesh.compute_bounds();
@@ -145,8 +139,7 @@ mod tests {
             let arc = load_clod_v2(&p).expect("decode Citadel astral_spire.clod");
             assert!(arc.mesh.positions.len() > 1000);
             assert!(arc.mesh.indices.len() > 3000);
-            assert!(arc.mesh.clod_streams.is_some());
-            assert!(arc.mesh.clod_paging.is_some());
+            assert!(arc.mesh.flags.contains(crate::types::MeshFlags::DAG_ELIGIBLE));
         }
     }
 }

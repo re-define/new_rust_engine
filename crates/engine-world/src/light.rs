@@ -80,10 +80,17 @@ pub struct LightComponent {
     pub kind: LightKind,
     pub color: [f32; 3],
     pub intensity: f32,
+    /// Explicitly marks this light as a shadow-casting light (replaces brittle `"sun"` name heuristics!).
+    pub casts_shadows: bool,
 }
 
 impl LightComponent {
-    pub fn directional(color: [f32; 3], intensity: f32, angular_radius_deg: f32, sky_fraction: f32) -> Self {
+    pub fn directional(
+        color: [f32; 3],
+        intensity: f32,
+        angular_radius_deg: f32,
+        sky_fraction: f32,
+    ) -> Self {
         Self {
             kind: LightKind::Directional {
                 angular_radius_deg,
@@ -91,6 +98,7 @@ impl LightComponent {
             },
             color,
             intensity,
+            casts_shadows: false,
         }
     }
 
@@ -99,7 +107,14 @@ impl LightComponent {
             kind: LightKind::Point { range, radius },
             color,
             intensity,
+            casts_shadows: false,
         }
+    }
+
+    #[inline]
+    pub const fn with_casts_shadows(mut self, casts_shadows: bool) -> Self {
+        self.casts_shadows = casts_shadows;
+        self
     }
 
     /// Build a rotation whose `-Z` forward axis aims along `direction` (matching Citadel Light::aiming).

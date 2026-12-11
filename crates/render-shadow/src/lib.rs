@@ -17,7 +17,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     RdgBufferId, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgImageId, RdgPassKind, RdgQueue,
-    RdgUsage, RenderBlackboard, ShadowAlgorithm,
+    RdgUsage, RenderBlackboard, ShadowAlgorithm, cluster_args,
     gpu_scene::{DrawBatch, DrawIndexedIndirectCmd},
     modules::ModuleBuildEnv,
 };
@@ -340,6 +340,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         let vis_far_buf = rdg.track_buffer(fb.visible_far_buf.handle);
         let sh_near_cl_buf = rdg.track_buffer(fb.shadow_near_clusters_buf.handle);
         let sh_far_cl_buf = rdg.track_buffer(fb.shadow_far_clusters_buf.handle);
+        let sh_near_brk_buf = rdg.track_buffer(fb.shadow_near_bricks_buf.handle);
         let sh_far_brk_buf = rdg.track_buffer(fb.shadow_far_bricks_buf.handle);
         let vsm_dyn_buf = rdg.track_buffer(fb.vsm_dynamic_mask_buf.handle);
         let vsm_wanted_buf = rdg.track_buffer(fb.vsm_wanted_buf.handle);
@@ -357,8 +358,6 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             .copied()
             .filter(|b| b.cast_shadow)
             .collect();
-        let near_bricks_bda = fb.shadow_far_bricks_buf.device_address
-            + ((engine_render_core::GpuSceneCache::MAX_BRICK_JOBS as u64) / 2) * 16;
         let mut near_bufs = vec![
             (inst_buf, RdgBufferUsage::GraphicsStorageRead),
             (ind_near_buf, RdgBufferUsage::IndirectArgsRead),
@@ -367,7 +366,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         if dag_active {
             near_bufs.push((c_args_buf, RdgBufferUsage::IndirectAndGraphicsRead));
             near_bufs.push((sh_near_cl_buf, RdgBufferUsage::GraphicsStorageRead));
-            near_bufs.push((sh_far_brk_buf, RdgBufferUsage::GraphicsStorageRead));
+            near_bufs.push((sh_near_brk_buf, RdgBufferUsage::GraphicsStorageRead));
         }
         Self::record_shadow_cascade(
             env,
@@ -386,9 +385,13 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             fb.shadow_near_clusters_buf.device_address,
             c_args_handle,
             c_args_bda,
-            43,
-            160,
-            Some((near_bricks_bda, 131, 512)),
+            cluster_args::SHADOW_NEAR_TRI + 3,
+            (cluster_args::SHADOW_NEAR_TRI as u64) * 4,
+            Some((
+                fb.shadow_near_bricks_buf.device_address,
+                cluster_args::SHADOW_NEAR_BRICK + 3,
+                (cluster_args::SHADOW_NEAR_BRICK as u64) * 4,
+            )),
             near_bufs,
         );
 
@@ -426,9 +429,13 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             fb.shadow_far_clusters_buf.device_address,
             c_args_handle,
             c_args_bda,
-            47,
-            176,
-            Some((fb.shadow_far_bricks_buf.device_address, 75, 288)),
+            cluster_args::SHADOW_FAR_TRI + 3,
+            (cluster_args::SHADOW_FAR_TRI as u64) * 4,
+            Some((
+                fb.shadow_far_bricks_buf.device_address,
+                cluster_args::SHADOW_FAR_BRICK + 3,
+                (cluster_args::SHADOW_FAR_BRICK as u64) * 4,
+            )),
             far_bufs,
         );
 

@@ -417,7 +417,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         float3 col = l.color_and_power.rgb * l.color_and_power.w;
         if (ltype == 0u) {
             float3 L = normalize(-l.dir_and_type.xyz);
-            float vis = (li == 0u) ? shadowVis : 1.0;
+            float vis = (li == cam.primary_shadow_light_idx) ? shadowVis : 1.0;
             direct += evalBrdfAreaNorm(
                 N, V, L, L, albedo, metallic, roughness, shading,
                 is_sggx, ndf_alpha, col, vis, 0.0, 1000.0

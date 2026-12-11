@@ -1,29 +1,29 @@
-// Stage 1: Adaptive Multi-Level 8-Way Indirect BVH Traversal + Node-Level Hi-Z Occlusion Culling
-// + Live Streaming Page Residency Ancestor-Closed Gating + Crack-Free Unified Tri+Voxel DAG Cut!
-// (`cluster_bvh.slang`) — Official UE Nanite Skinning (`SkinNodeBounds`) + Unified Mixed DAG!
+// Stage 1: Universal Multi-Level 8-Way Indirect BVH Traversal + Node-Level Two-Pass Hi-Z Occlusion
+// + Crack-Free Watertight Unified Tri+Voxel DAG Cut (`cluster_bvh.slang`)!
+// - Zero per-category error fudge factors (accurate voxel error `1.15 * voxel_size` baked in NDAG v9!)
+// - Zero fake `.pages` residency checks!
 import common;
 
 struct ClusterBvhPush {
-    uint64_t camera_bda;            // 0
-    uint64_t instances_bda;         // 8
-    uint64_t skin_mats_bda;         // 16
-    uint64_t in_nodes_bda;          // 24: uint2[] = (inst_idx, node_idx)
-    uint64_t out_nodes_bda;         // 32: uint2[] for next BVH level
-    uint64_t out_candidates_bda;    // 40: uint4[] = (inst_idx, meshlet_idx, packed_fade, 0)
-    uint64_t cluster_args_bda;      // 48: uint[128]
-    uint64_t feedback_bda;          // 56: uint[32] GPU page demand mask
-    uint64_t hiz_bda;               // 64: Flat Reverse-Z Hi-Z pyramid for Node-Level Hi-Z Culling!
-    uint64_t deferred_nodes_bda;    // 72: uint2[] occluded internal/leaf BVH nodes deferred to Pass 2!
-    uint in_args_word;              // 80
-    uint out_args_word;             // 84 (0xFFFFFFFF if last level)
-    uint max_out_nodes;             // 88
-    uint max_candidates;            // 92
-    float error_threshold_px;       // 96
-    uint hiz_width;                 // 100
-    uint hiz_height;                // 104
-    uint hiz_footer_offset;         // 108
-    uint pass_mode;                 // 112 (0 = Pass 1 Prev-Hi-Z, 1 = Pass 2 Cur-Hi-Z Recovery)
-    uint _pad0;                     // 116 -> total 120B (<= 128B!)
+    uint64_t camera_bda;         // 0
+    uint64_t instances_bda;      // 8
+    uint64_t skin_mats_bda;      // 16
+    uint64_t in_nodes_bda;       // 24: uint2[] = (inst_idx, node_idx)
+    uint64_t out_nodes_bda;      // 32: uint2[] for next BVH level
+    uint64_t out_candidates_bda; // 40: uint4[] = (inst_idx, meshlet_idx, 0, 0)
+    uint64_t cluster_args_bda;   // 48: uint[144]
+    uint64_t hiz_bda;            // 56: Flat Reverse-Z Hi-Z pyramid for Node-Level Hi-Z Culling!
+    uint64_t deferred_nodes_bda; // 64: uint2[] occluded internal/leaf BVH nodes deferred to Pass 2!
+    uint in_args_word;           // 72
+    uint out_args_word;          // 76 (0xFFFFFFFF if last level)
+    uint max_out_nodes;          // 80
+    uint max_candidates;         // 84
+    float error_threshold_px;    // 88
+    uint hiz_width;              // 92
+    uint hiz_height;             // 96
+    uint hiz_footer_offset;      // 100
+    uint pass_mode;              // 104 (0 = Pass 1 Prev-Hi-Z, 1 = Pass 2 Cur-Hi-Z Recovery)
+    uint _pad0;                  // 108 -> total 112B (<= 128B!)
 };
 
 [[vk::push_constant]] ConstantBuffer<ClusterBvhPush> pc;
@@ -53,7 +53,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint visit_sum = WaveActiveSum((lane == 0u) ? child_count : 0u);
     if (WaveIsFirstLane() && visit_sum > 0u) {
         uint dummy;
-        InterlockedAdd(args[48], visit_sum, dummy);
+        InterlockedAdd(args[CARGS_STAT_BVH_NODES_VISITED], visit_sum, dummy);
     }
     if (lane >= child_count) return;
 
@@ -65,19 +65,12 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float world_r;
     skinBvhNodeBounds(pc.skin_mats_bda, cam, inst, node, world_c, world_r);
 
-    // 1. Skinned Node-Level Frustum Culling + 2. Subtree LOD Pruning
-    // Align to UE 5.7 `ClusterDAG.cpp:1549` & `r.Nanite.MaxPixelsPerEdge = 1.0f`:
-    // NDAG v8 bakes anti-bloat UE 5.7 voxels at `0.95 * voxel_size` error, so `0.82 * 1.65 = 1.353 px`
-    // keeps EVERY voxel cell <= 1.42 px (median ~0.98 px sub-pixel!), keeps SWBr safely below 3.93M
-    // with ZERO overflow, AND matches `ProxyOnly` 1.35 px seamlessly!
-    bool is_foliage = (instFlags(inst) & 1u) != 0u;
-    float cut_thresh = is_foliage ? (pc.error_threshold_px * 0.82) : pc.error_threshold_px;
+    // 1. Universal Skinned Node-Level Frustum Culling + 2. Subtree LOD Pruning
+    float cut_thresh = pc.error_threshold_px;
     bool alive = sphereVisibleFrustum(cam, world_c, world_r)
         && (projectErrorPixels(cam, model, node.lod_sphere, node.max_error) > cut_thresh);
 
     // 2B. Node-Level Two-Pass Reverse-Z Hi-Z Occlusion Culling!
-    // Prunes entire occluded BVH8 subtrees before expanding children; Pass-1 occluded nodes defer
-    // to `deferred_nodes_bda` and recover cleanly in Pass 2 against Current-Frame Hi-Z (ZERO popping!).
     bool node_occluded = alive && (pc.hiz_bda != 0) && (node.child_count > 0u)
         && sphereOccludedByHiZ(
             cam, pc.hiz_bda, pc.hiz_width, pc.hiz_height, pc.hiz_footer_offset,
@@ -88,13 +81,13 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint dn_off = WavePrefixCountBits(defer_node);
     uint dn_base = 0u;
     if (WaveIsFirstLane() && dn_cnt > 0u) {
-        InterlockedAdd(args[115], dn_cnt, dn_base);
+        InterlockedAdd(args[CARGS_BVH_DEFERRED + 3u], dn_cnt, dn_base);
         if (dn_base < pc.max_out_nodes) {
             uint last_dn = min(dn_base + dn_cnt - 1u, pc.max_out_nodes - 1u);
-            publishComputeIndirect(args + 112u, last_dn, BVH_NODES_PER_WG);
+            publishComputeIndirect(args + CARGS_BVH_DEFERRED, last_dn, BVH_NODES_PER_WG);
         }
         uint dummy;
-        InterlockedAdd(args[116], dn_cnt, dummy); // bvh_nodes_hiz_culled
+        InterlockedAdd(args[CARGS_STAT_BVH_HIZ_CULLED], dn_cnt, dummy);
     }
     dn_base = WaveReadLaneFirst(dn_base);
     if (defer_node) {
@@ -128,64 +121,37 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
     if (!alive || node.child_count > 0u) return;
 
-    // 4. Leaf Node -> Evaluate Crack-Free Unified Tri+Voxel Nanite DAG Cut + Streaming Residency Gating!
+    // 4. Leaf Node -> Exact UE 5.7 Watertight Monotonic DAG Cut (`self_px <= cut_thresh < parent_px`)!
     if (node.first_child_or_group >= asset.group_count) return;
     GpuClusterGroup* groups = (GpuClusterGroup*)asset.groups_bda;
     GpuClusterGroup grp = groups[node.first_child_or_group];
 
-    if (grp.page_unit_id != 0xFFFFFFFFu && pc.feedback_bda != 0) {
-        uint bit = grp.page_unit_id & 127u;
-        uint* fb = (uint*)pc.feedback_bda;
-        InterlockedOr(fb[28u + (bit / 32u)], 1u << (bit % 32u));
-        uint dummy;
-        InterlockedAdd(fb[11], 1u, dummy);
-    }
-
-    // Live `FFixupChunk`-style ancestor-closed streaming residency check:
-    // - Root groups (`parent_error >= 1e30`) are ALWAYS resident.
-    // - Non-root paged groups require BOTH static `GROUP_FLAG_RESIDENT` AND live page residency!
-    // - If a finer child group is NOT resident yet, clamp this parent group as a leaf (`force_leaf`)
-    //   so geometry NEVER develops holes while streaming pages from disk!
     bool is_root_group = (grp.parent_error >= 1e30);
-    bool grp_resident = ((grp.flags & GROUP_FLAG_RESIDENT) != 0u)
-        && (is_root_group || isPageUnitResident(cam, grp.page_unit_id));
-    if (!grp_resident) return;
-
-    bool finer_not_resident = false;
-    if (grp.finer_group_hint < asset.group_count) {
-        GpuClusterGroup finer = groups[grp.finer_group_hint];
-        finer_not_resident = !isPageUnitResident(cam, finer.page_unit_id);
-    }
-
-    // Exact UE 5.7 watertight monotonic DAG cut (`self_px <= cut_thresh < parent_px`) for BOTH hard
-    // surfaces and foliage: eliminates screen-space dither checkerboards, transition holes & Z-fighting!
     float parent_px = projectErrorPixels(cam, model, grp.bounds_sphere, grp.parent_error);
     if (!is_root_group && parent_px <= cut_thresh) return;
 
     GpuMeshlet* meshlets = (GpuMeshlet*)asset.meshlets_bda;
     uint4* cands = (uint4*)pc.out_candidates_bda;
-    uint out_cand_word = (pc.pass_mode == 0u) ? 16u : 20u;
+    uint out_cand_word = (pc.pass_mode == 0u) ? CARGS_CAND_PASS1 : CARGS_CAND_PASS2;
     bool selected_any = false;
 
     for (uint c = 0u; c < grp.cluster_count; ++c) {
         uint mid = grp.first_cluster + c;
         GpuMeshlet m = meshlets[mid];
         float self_px = projectErrorPixels(cam, model, m.lod_sphere, m.cluster_error);
-        if (!finer_not_resident && self_px > cut_thresh) continue;
-
-        uint packed_fade = 0xFFFF0000u;
+        if (self_px > cut_thresh) continue;
 
         selected_any = true;
-        uint s = 0;
+        uint s = 0u;
         InterlockedAdd(args[out_cand_word + 3u], 1u, s);
         if (s < pc.max_candidates) {
-            cands[s] = uint4(job.x, mid, packed_fade, 0u);
+            cands[s] = uint4(job.x, mid, 0u, 0u);
             publishComputeIndirect(args + out_cand_word, s, 64u);
         }
     }
 
     if (selected_any) {
         uint dummy;
-        InterlockedAdd(args[49], 1u, dummy);
+        InterlockedAdd(args[CARGS_STAT_GROUPS_SELECTED], 1u, dummy);
     }
 }

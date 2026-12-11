@@ -88,16 +88,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         uint dummy;
         InterlockedAdd(stats[0], 1u, dummy);
 
-        if (instIsClusterLod(inst)) {
-            float dist = max(length(center), 1.0);
-            float proj_px = (radius * float(cam.screen_and_counts.y)) / dist;
-            if (proj_px > 18.0) {
-                uint unit_bit = (b % 128u);
-                InterlockedOr(stats[28u + (unit_bit / 32u)], 1u << (unit_bit % 32u));
-                InterlockedAdd(stats[11], 1u, dummy);
-            }
-        }
-
         float hiz_radius = max(inst.bounds_sphere.w, 1.0);
         if (sphereOccludedByHiZ(
             cam, pc.hiz_bda, pc.hiz_width, pc.hiz_height, pc.hiz_footer_offset,
@@ -118,8 +108,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // 2. Shadow Cascade 0 (±100m)
-    if ((flags & 16u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj, center, radius, 100.0)) {
+    // 2. Shadow Cascade 0 (Near)
+    if ((flags & INST_FLAG_CAST_SHADOW_NEAR) != 0u
+        && sphereInOrthoCascade(cam.shadow_view_proj, center, radius, cam.shadow_cascade_params.x)) {
         IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_near_bda;
         uint* vis = (uint*)pc.visible_near_bda;
         uint slot = 0;
@@ -129,8 +120,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         InterlockedAdd(stats[3], 1u, dummy);
     }
 
-    // 3. Shadow Cascade 1 (±720m)
-    if ((flags & 32u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius, 720.0)) {
+    // 3. Shadow Cascade 1 (Far)
+    if ((flags & INST_FLAG_CAST_SHADOW_FAR) != 0u
+        && sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius, cam.shadow_cascade_params.y)) {
         IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_far_bda;
         uint* vis = (uint*)pc.visible_far_bda;
         uint slot = 0;

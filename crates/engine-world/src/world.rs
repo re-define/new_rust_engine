@@ -97,6 +97,16 @@ pub struct MigrationRequest {
     pub new_local_pos: Vec3,
 }
 
+/// Generic skeletal bone-socket attachment (UE5 `AttachToComponent(SocketName)` /
+/// `FNaniteAssembly` bone inheritance): locks a child entity's world transform each frame to
+/// `parent_world * parent_bone_matrix[bone_index] * local_transform`!
+#[derive(Clone, Copy, Debug)]
+pub struct BoneSocketAttachment {
+    pub parent: EntityId,
+    pub bone_index: u16,
+    pub local_transform: glam::Mat4,
+}
+
 /// Chunk-partitioned open World backed by a pre-allocated 64 KiB `WorldMemoryArena`.
 pub struct World {
     pub config: StreamingConfig,
@@ -110,6 +120,7 @@ pub struct World {
     pub scene_graph: SceneGraph,
     pub names: HashMap<EntityId, String>,
     pub lights: HashMap<EntityId, LightComponent>,
+    pub bone_attachments: HashMap<EntityId, BoneSocketAttachment>,
     pub last_streaming_stats: StreamingStats,
     /// Entities that entered `ActiveSim` with `PHYSICS_CAPABLE` since last drain (consumed by Runtime -> PhysicsThread).
     entered_active_physics: Vec<EntityId>,
@@ -131,6 +142,7 @@ impl World {
             scene_graph: SceneGraph::default(),
             names: HashMap::new(),
             lights: HashMap::new(),
+            bone_attachments: HashMap::new(),
             last_streaming_stats: StreamingStats::default(),
             entered_active_physics: Vec::new(),
             exited_active_physics: Vec::new(),
@@ -306,6 +318,7 @@ impl World {
         self.scene_graph.remove_entity(id);
         self.names.remove(&id);
         self.lights.remove(&id);
+        self.bone_attachments.remove(&id);
     }
 
     pub fn world_position(&self, id: EntityId) -> Option<DVec3> {

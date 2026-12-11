@@ -4,9 +4,11 @@ use crate::blackboard::RenderImageResource;
 use crate::rdg::RdgAliasRegion;
 use crate::shaders;
 use crate::snapshot::{
-    GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial,
-    GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc, GpuVsmFrame,
-    INST_FLAG_CLUSTER_LOD, MESH_FLAG_INDEX_U16, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
+    FAR_SHADOW_MIN_RADIUS_M, GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch,
+    GpuLight, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc,
+    GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD,
+    INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE, INST_FLAG_WATER,
+    MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
     pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
@@ -14,15 +16,15 @@ use anyhow::Result;
 use ash::vk;
 use engine_assets::{
     AssetRegistry, GpuClusterAsset, GpuWorldSurfaceParams, MaterialAsset, MeshAsset, TextureUsage,
-    is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh,
+    is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_mesh_dag_bvh,
 };
-use engine_core::{AssetHandle, AssetId, EntityTags};
+use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, TransientMemoryHeap, VulkanDevice, align_up_u64,
 };
 use gpu_allocator::MemoryLocation;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1352,7 +1354,8 @@ pub struct DynamicFrameBuffers {
     pub brick_depth_buckets_buf: GpuBuffer,
     pub shadow_near_clusters_buf: GpuBuffer,
     pub shadow_far_clusters_buf: GpuBuffer,
-    /// Far Shadow Cascade `4×4×4` Voxel Brick work queue (`brick_shadow_mesh.slang`)
+    /// Dedicated Near & Far Shadow Cascade `4×4×4` Voxel Brick work queues (`brick_shadow_mesh.slang`)
+    pub shadow_near_bricks_buf: GpuBuffer,
     pub shadow_far_bricks_buf: GpuBuffer,
     /// Official UE Per-Pixel Material Shading Binning (`uint[MAX_SHADED_PIXELS]` + `GpuShadingBinMeta[6]` + `VkDispatchIndirectCommand[6]`)
     pub mat_pixel_list_buf: GpuBuffer,
@@ -1402,7 +1405,15 @@ pub struct GpuSceneCache {
     /// Chunk-quantized LWC scene origin (1024m snap) keeping static instances bit-identical in `instances_gpu_buf`!
     scene_origin: glam::DVec3,
     scene_origin_initialized: bool,
+    /// Persistent `EntityId -> GPUScene slot` allocator with tombstone free-list (zero cascade shifting on chunk stream!).
+    entity_to_slot: HashMap<EntityId, u32>,
+    slot_to_entity: Vec<Option<EntityId>>,
+    slot_seen_stamp: Vec<u64>,
+    free_instance_slots: Vec<u32>,
     prev_instances_cpu: Vec<GpuDrawInstance>,
+    high_water_slot: u32,
+    frame_stamp: u64,
+    force_full_instance_sync: bool,
     pub dirty_patch_count: u32,
     pub max_scene_bvh_depth: u32,
     /// Decoupled Virtual Texture & Physical Cache Subsystem (opaque `VirtualTextureId` -> `GpuVtDescriptor[]`)!
@@ -1462,6 +1473,7 @@ impl GpuSceneCache {
     pub const MAX_CLUSTERS: usize = 2_097_152;
     pub const MAX_VISIBLE_TRIS: usize = 524_288;
     pub const MAX_BRICK_JOBS: usize = 524_288;
+    pub const MAX_SHADOW_BRICKS: usize = 262_144;
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
     pub const MAX_SHADOW_CLUSTERS: usize = 262_144;
     pub const MAX_SHADED_PIXELS: usize = 4_194_304; // Supports up to 2560×1600 / 4K compacted per-pixel bins!
@@ -1798,10 +1810,17 @@ impl GpuSceneCache {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
+                shadow_near_bricks_buf: GpuBuffer::new(
+                    Arc::clone(&device),
+                    &format!("ShadowNearBricks_{slot}"),
+                    (Self::MAX_SHADOW_BRICKS * 16) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    MemoryLocation::GpuOnly,
+                )?,
                 shadow_far_bricks_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ShadowFarBricks_{slot}"),
-                    (Self::MAX_BRICK_JOBS * 16) as u64,
+                    (Self::MAX_SHADOW_BRICKS * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
@@ -2100,7 +2119,14 @@ impl GpuSceneCache {
             pending_skin_bytes: None,
             scene_origin: glam::DVec3::ZERO,
             scene_origin_initialized: false,
-            prev_instances_cpu: Vec::new(),
+            entity_to_slot: HashMap::with_capacity(32_768),
+            slot_to_entity: Vec::with_capacity(32_768),
+            slot_seen_stamp: Vec::with_capacity(32_768),
+            free_instance_slots: Vec::with_capacity(4_096),
+            prev_instances_cpu: Vec::with_capacity(32_768),
+            high_water_slot: 0,
+            frame_stamp: 0,
+            force_full_instance_sync: false,
             dirty_patch_count: 0,
             max_scene_bvh_depth: 1,
             vt,
@@ -2306,16 +2332,15 @@ impl GpuSceneCache {
         let count = mesh.indices.len() as u32;
 
         // Automatically load (or bake) Multi-Level Boundary-Locked QEM Cluster DAG + 8-Way Spatial BVH
-        // (+ UE 5.7 Unified SGGX `4×4×4` Voxel Clusters for skeletal foliage!) whenever `VK_EXT_mesh_shader` is active!
+        // (+ UE 5.7 Unified SGGX `4×4×4` Voxel Clusters for voxel-fallback meshes!) whenever `VK_EXT_mesh_shader` is active!
         let dag_eligible = self.device.supports_mesh_shader && is_dag_eligible_mesh(&mesh);
-        let is_foliage = is_foliage_dag_mesh(&mesh);
+        let allow_voxels = is_voxel_dag_mesh(&mesh);
 
         let mut bvh_depth = 1u32;
         let cluster = if dag_eligible {
             if let Some((baked, cache_hit)) = load_or_bake_mesh_dag_bvh(
                 &mesh,
-                is_foliage,
-                Some((id.0 as u32) & 127),
+                allow_voxels,
                 self.dag_cache_dir.as_deref(),
             ) {
                 bvh_depth = baked.bvh_depth.max(1);
@@ -2396,7 +2421,6 @@ impl GpuSceneCache {
                 };
 
                 let desc = GpuClusterAsset {
-                    vertices_bda: v_bda,
                     bvh_bda: bvh_buf.device_address,
                     groups_bda: groups_buf.device_address,
                     meshlets_bda: meshlets_buf.device_address,
@@ -2410,7 +2434,9 @@ impl GpuSceneCache {
                     meshlet_count: baked.meshlets.len() as u32,
                     bvh_depth: baked.bvh_depth,
                     voxel_cluster_count: baked.voxel_cluster_count,
-                    _pad0: 0,
+                    root_group_start: baked.root_group_start,
+                    root_group_count: baked.root_group_count,
+                    root_max_error: baked.root_max_error,
                 };
                 let asset_desc_buf = prep_gpu_buf(
                     &format!("DagDesc_{}", mesh.name),
@@ -2462,8 +2488,8 @@ impl GpuSceneCache {
         if use_u16 {
             mesh_flags |= MESH_FLAG_INDEX_U16;
         }
-        if is_foliage {
-            mesh_flags |= 2;
+        if allow_voxels {
+            mesh_flags |= MESH_FLAG_VOXEL_DAG;
         }
         let has_cluster = cluster.is_some();
         self.pending_mesh_uploads.push((
@@ -2570,7 +2596,6 @@ impl GpuSceneCache {
         taa_blend: f32,
         denoise_mode: u32,
         world_surface: GpuWorldSurfaceParams,
-        page_residency_bda: u64,
     ) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
 
@@ -2673,29 +2698,30 @@ impl GpuSceneCache {
         {
             self.scene_origin = (cam_wp / 1024.0).floor() * 1024.0;
             self.scene_origin_initialized = true;
-            self.prev_instances_cpu.clear();
+            self.force_full_instance_sync = true;
         }
         let scene_origin = self.scene_origin;
         let scene_origin_delta = (cam_wp - scene_origin).as_vec3();
 
-        // Ensure all referenced meshes are uploaded & build slim 96B instances + dynamic-only prev_models!
-        let mut gpu_instances = Vec::with_capacity(snapshot.items.len());
-        let mut dynamic_prev_models: Vec<GpuPrevModel> = Vec::with_capacity(256);
-        self.draw_batches.clear();
+        // 2A. Upload referenced meshes & group traditional (non-DAG) items deterministically via `BTreeMap`
+        // (eliminating per-frame O(N log N) sorting of all 28k+ snapshot items!).
+        struct PreparedMeta {
+            item_idx: usize,
+            mesh_idx: u32,
+            mat_idx: u32,
+            flags: u32,
+            use_dag: bool,
+        }
+        let mut prepared: Vec<PreparedMeta> = Vec::with_capacity(snapshot.items.len());
+        let mut trad_groups: BTreeMap<(AssetId, bool, bool), (vk::Buffer, vk::IndexType, u32, Vec<usize>)> =
+            BTreeMap::new();
         let mut skeletal_foliage_cnt = 0u32;
         let mut voxel_foliage_cnt = 0u32;
         let mut dag_inst_cnt = 0u32;
         let mut max_bvh_depth = 1u32;
         let mut tri_sum = 0u64;
-        // (mesh_id, index_buf, index_type, index_count, cast_shadow, far_shadow_caster)
-        let mut cur_mesh: Option<(AssetId, vk::Buffer, vk::IndexType, u32, bool, bool)> = None;
-        let mut trad_slot_cursor = 0u32;
-        let mut batch_start = 0u32;
 
-        for item in &snapshot.items {
-            if gpu_instances.len() >= Self::MAX_INSTANCES {
-                break;
-            }
+        for (item_idx, item) in snapshot.items.iter().enumerate() {
             let Some((mesh_idx, i_buf, i_type, i_count, use_dag, mesh_bvh_depth)) =
                 self.ensure_mesh_uploaded(item.mesh.id, assets)?
             else {
@@ -2704,87 +2730,111 @@ impl GpuSceneCache {
             let mat_idx = self.asset_to_mat_slot.get(&item.material.id).copied().unwrap_or(0);
             let mut flags = 0u32;
             if item.tags.contains(EntityTags::VOXEL_FOLIAGE) {
-                flags |= 1;
+                flags |= INST_FLAG_FOLIAGE;
                 voxel_foliage_cnt += 1;
             } else if item.tags.contains(EntityTags::WIND_ANIMATED) {
-                flags |= 1;
+                flags |= INST_FLAG_FOLIAGE;
                 skeletal_foliage_cnt += 1;
             }
             if item.tags.contains(EntityTags::WATER_EFFECT) {
-                flags |= 2;
+                flags |= INST_FLAG_WATER;
             }
             let is_proxy = item.tags.contains(EntityTags::HLOD_PROXY);
             if is_proxy {
-                flags |= 8;
+                flags |= INST_FLAG_HLOD_PROXY;
             }
             let cast_shadow = item.tags.contains(EntityTags::CAST_SHADOW);
             if cast_shadow {
-                flags |= 16;
+                flags |= INST_FLAG_CAST_SHADOW_NEAR;
             }
-            let far_shadow_caster = cast_shadow && (is_proxy || item.bounds_radius >= 3.0);
+            let far_shadow_caster =
+                cast_shadow && (is_proxy || item.bounds_radius >= FAR_SHADOW_MIN_RADIUS_M);
             if far_shadow_caster {
-                flags |= 32;
+                flags |= INST_FLAG_CAST_SHADOW_FAR;
             }
 
             if use_dag {
                 dag_inst_cnt += 1;
                 max_bvh_depth = max_bvh_depth.max(mesh_bvh_depth);
-            }
-
-            let (cur_batch_idx, cur_batch_base) = if use_dag {
-                (0u32, 0u32)
             } else {
-                let t_slot = trad_slot_cursor;
-                match cur_mesh {
-                    Some((prev_id, prev_ib, prev_it, prev_ic, prev_sh, prev_far))
-                        if prev_id == item.mesh.id
-                            && prev_sh == cast_shadow
-                            && prev_far == far_shadow_caster =>
-                    {
-                        let _ = (prev_ib, prev_it, prev_ic);
-                    }
-                    Some((_, prev_ib, prev_it, prev_ic, prev_sh, prev_far)) => {
-                        if self.draw_batches.len() + 1 >= Self::MAX_BATCHES {
-                            break;
-                        }
-                        let b_idx = self.draw_batches.len() as u32;
-                        self.draw_batches.push(DrawBatch {
-                            batch_idx: b_idx,
-                            index_buffer: prev_ib,
-                            index_type: prev_it,
-                            index_count: prev_ic,
-                            base_instance: batch_start,
-                            instance_count: t_slot - batch_start,
-                            cast_shadow: prev_sh,
-                            far_shadow_caster: prev_far,
-                        });
-                        batch_start = t_slot;
-                        cur_mesh = Some((
-                            item.mesh.id,
-                            i_buf,
-                            i_type,
-                            i_count,
-                            cast_shadow,
-                            far_shadow_caster,
-                        ));
-                    }
-                    None => {
-                        batch_start = t_slot;
-                        cur_mesh = Some((
-                            item.mesh.id,
-                            i_buf,
-                            i_type,
-                            i_count,
-                            cast_shadow,
-                            far_shadow_caster,
-                        ));
-                    }
-                }
-                trad_slot_cursor += 1;
-                (self.draw_batches.len() as u32, batch_start)
-            };
-
+                let p_idx = prepared.len();
+                trad_groups
+                    .entry((item.mesh.id, cast_shadow, far_shadow_caster))
+                    .or_insert_with(|| (i_buf, i_type, i_count, Vec::new()))
+                    .3
+                    .push(p_idx);
+            }
             tri_sum += (i_count as u64) / 3;
+            prepared.push(PreparedMeta {
+                item_idx,
+                mesh_idx,
+                mat_idx,
+                flags,
+                use_dag,
+            });
+        }
+
+        // Assign deterministic traditional draw batches & `visible_*` offsets
+        self.draw_batches.clear();
+        let mut trad_batch_map: Vec<(u32, u32)> = vec![(0, 0); prepared.len()];
+        let mut trad_slot_cursor = 0u32;
+        for ((_, cast_shadow, far_shadow_caster), (ib, it, ic, members)) in trad_groups {
+            if self.draw_batches.len() >= Self::MAX_BATCHES {
+                break;
+            }
+            let b_idx = self.draw_batches.len() as u32;
+            let b_base = trad_slot_cursor;
+            let count = members.len() as u32;
+            for p_idx in members {
+                trad_batch_map[p_idx] = (b_idx, b_base);
+            }
+            self.draw_batches.push(DrawBatch {
+                batch_idx: b_idx,
+                index_buffer: ib,
+                index_type: it,
+                index_count: ic,
+                base_instance: b_base,
+                instance_count: count,
+                cast_shadow,
+                far_shadow_caster,
+            });
+            trad_slot_cursor += count;
+        }
+
+        // 2B. Persistent `EntityId -> GPUScene slot` allocator with `INST_FLAG_TOMBSTONE` free-list!
+        // Static entities keep identical slots across chunk streaming -> zero cascade dirty re-uploads!
+        self.frame_stamp = self.frame_stamp.wrapping_add(1).max(1);
+        let stamp = self.frame_stamp;
+        let mut dynamic_prev_models: Vec<GpuPrevModel> = Vec::with_capacity(256);
+        let mut dirty_patches: Vec<GpuInstancePatch> = Vec::with_capacity(256);
+
+        for (p_idx, meta) in prepared.iter().enumerate() {
+            let item = &snapshot.items[meta.item_idx];
+            let slot_idx = if let Some(&existing) = self.entity_to_slot.get(&item.entity) {
+                existing
+            } else if let Some(reused) = self.free_instance_slots.pop() {
+                self.entity_to_slot.insert(item.entity, reused);
+                self.slot_to_entity[reused as usize] = Some(item.entity);
+                reused
+            } else if self.slot_to_entity.len() < Self::MAX_INSTANCES {
+                let s = self.slot_to_entity.len() as u32;
+                self.entity_to_slot.insert(item.entity, s);
+                self.slot_to_entity.push(Some(item.entity));
+                self.slot_seen_stamp.push(0);
+                self.prev_instances_cpu.push(GpuDrawInstance {
+                    flags_and_skin: INST_FLAG_TOMBSTONE,
+                    ..Default::default()
+                });
+                s
+            } else {
+                break;
+            };
+            let s_usize = slot_idx as usize;
+            if self.slot_seen_stamp[s_usize] == stamp {
+                continue;
+            }
+            self.slot_seen_stamp[s_usize] = stamp;
+            self.high_water_slot = self.high_water_slot.max(slot_idx + 1);
 
             let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) = if item.skin_offset != u32::MAX
                 && (item.skin_offset as usize).saturating_add(item.skin_count as usize)
@@ -2818,62 +2868,41 @@ impl GpuSceneCache {
                 u32::MAX
             };
 
-            // Bit-identical scene-origin transform (`item.world_pos - scene_origin`) for 99.5% static cache hit!
             let mut m_scene = item.model;
             let pos_scene = (item.world_pos - scene_origin).as_vec3();
             m_scene.w_axis = glam::Vec4::new(pos_scene.x, pos_scene.y, pos_scene.z, 1.0);
             let rows = mat4_to_rows3(m_scene);
             let bc_scene = (item.bounds_center_world - scene_origin).as_vec3();
-            let mut flags_and_skin = (flags & 0xFFFF) | ((safe_skin_cnt.min(255)) << 16);
+            let mut flags_and_skin = (meta.flags & 0xFFFF) | ((safe_skin_cnt.min(255)) << 16);
             if item.tags.contains(EntityTags::CLUSTER_LOD) {
                 flags_and_skin |= INST_FLAG_CLUSTER_LOD;
             }
+            let (cur_batch_idx, cur_batch_base) = if meta.use_dag {
+                (0u32, 0u32)
+            } else {
+                trad_batch_map[p_idx]
+            };
             let batch_and_base = (cur_batch_idx & 0xFFF) | ((cur_batch_base & 0xF_FFFF) << 12);
 
-            gpu_instances.push(GpuDrawInstance {
+            let inst = GpuDrawInstance {
                 model_row0: rows[0],
                 model_row1: rows[1],
                 model_row2: rows[2],
                 bounds_sphere: [bc_scene.x, bc_scene.y, bc_scene.z, item.bounds_radius],
                 tint_packed: pack_unorm8x4(item.tint),
-                mesh_idx,
-                material_idx: mat_idx,
+                mesh_idx: meta.mesh_idx,
+                material_idx: meta.mat_idx,
                 prev_model_idx,
                 skin_offset: safe_skin_off,
                 prev_skin_offset: safe_prev_skin_off,
                 flags_and_skin,
                 batch_and_base,
-            });
-        }
-        if let Some((_, prev_ib, prev_it, prev_ic, prev_sh, prev_far)) = cur_mesh
-            && trad_slot_cursor > batch_start
-            && self.draw_batches.len() < Self::MAX_BATCHES
-        {
-            let b_idx = self.draw_batches.len() as u32;
-            self.draw_batches.push(DrawBatch {
-                batch_idx: b_idx,
-                index_buffer: prev_ib,
-                index_type: prev_it,
-                index_count: prev_ic,
-                base_instance: batch_start,
-                instance_count: trad_slot_cursor - batch_start,
-                cast_shadow: prev_sh,
-                far_shadow_caster: prev_far,
-            });
-        }
-        self.active_instance_count = gpu_instances.len() as u32;
-        self.active_dag_instance_count = dag_inst_cnt;
-        self.active_skeletal_foliage_count = skeletal_foliage_cnt;
-        self.active_voxel_foliage_count = voxel_foliage_cnt;
-        self.max_scene_bvh_depth = max_bvh_depth.clamp(1, 8);
+            };
 
-        // Diff against persistent CPU mirror -> emit ONLY changed/new `GpuInstancePatch`es!
-        let mut dirty_patches: Vec<GpuInstancePatch> = Vec::with_capacity(256);
-        let prev_len = self.prev_instances_cpu.len();
-        for (i, &inst) in gpu_instances.iter().enumerate() {
-            if i >= prev_len || self.prev_instances_cpu[i] != inst {
+            if self.force_full_instance_sync || self.prev_instances_cpu[s_usize] != inst {
+                self.prev_instances_cpu[s_usize] = inst;
                 dirty_patches.push(GpuInstancePatch {
-                    dst_slot: i as u32,
+                    dst_slot: slot_idx,
                     _p0: 0,
                     _p1: 0,
                     _p2: 0,
@@ -2881,7 +2910,41 @@ impl GpuSceneCache {
                 });
             }
         }
-        self.prev_instances_cpu = gpu_instances;
+
+        // Tombstone any entity that despawned or streamed out this frame & return its slot to the free-list!
+        let tomb_inst = GpuDrawInstance {
+            flags_and_skin: INST_FLAG_TOMBSTONE,
+            ..Default::default()
+        };
+        for s_usize in 0..(self.high_water_slot as usize) {
+            if let Some(eid) = self.slot_to_entity[s_usize]
+                && self.slot_seen_stamp[s_usize] != stamp
+            {
+                self.entity_to_slot.remove(&eid);
+                self.slot_to_entity[s_usize] = None;
+                self.free_instance_slots.push(s_usize as u32);
+                self.prev_instances_cpu[s_usize] = tomb_inst;
+                dirty_patches.push(GpuInstancePatch {
+                    dst_slot: s_usize as u32,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                    inst: tomb_inst,
+                });
+            }
+        }
+        while self.high_water_slot > 0
+            && self.slot_to_entity[(self.high_water_slot - 1) as usize].is_none()
+        {
+            self.high_water_slot -= 1;
+        }
+        self.force_full_instance_sync = false;
+
+        self.active_instance_count = self.high_water_slot;
+        self.active_dag_instance_count = dag_inst_cnt;
+        self.active_skeletal_foliage_count = skeletal_foliage_cnt;
+        self.active_voxel_foliage_count = voxel_foliage_cnt;
+        self.max_scene_bvh_depth = max_bvh_depth.clamp(1, 8);
         self.dirty_patch_count = dirty_patches.len() as u32;
 
         // Pre-seed indirect draw buffers (`instance_count = 0`; GPU compute culling atomically increments!)
@@ -2960,10 +3023,12 @@ impl GpuSceneCache {
                 scene_origin_delta.z,
                 self.max_scene_bvh_depth as f32,
             ],
+            shadow_cascade_params: [100.0, 720.0, 0.22, 1.80],
             mesh_table_bda,
             prev_models_bda: self.frame_bufs[slot].prev_models_buf.device_address,
-            page_residency_bda,
             svt_page_table_bda: self.vt.page_table_bda(),
+            primary_shadow_light_idx: snapshot.primary_shadow_light_idx,
+            camera_flags: 0,
         };
 
         let gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);

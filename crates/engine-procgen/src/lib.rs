@@ -14,9 +14,7 @@ pub mod biome;
 pub mod foliage;
 pub mod geology;
 
-pub use baker::{
-    BakedVirtualGeometry, bake_cluster_lod_and_voxels, write_virtual_pages_package,
-};
+pub use baker::{BakedVirtualGeometry, bake_cluster_lod_and_voxels};
 pub use biome::{BiomeLayerRule, PcgPlacement, evaluate_pcg_chunk};
 pub use foliage::{
     FoliageRecipe, GeneratedFoliageAssembly, GeneratedFoliageAsset, TreeSpecies,

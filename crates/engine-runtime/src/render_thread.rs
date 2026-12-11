@@ -4,10 +4,9 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use engine_assets::AssetRegistry;
 use engine_jobs::WorkerPool;
 use engine_render_core::{
-    FrameRenderTargets, GpuSceneCache, GpuStreamStats, GpuVirtualPageStreamer,
-    ModularRenderPipeline, RdgBufferUsage, RdgBuilder, RdgCompileReport, RdgImageAccess,
-    RdgPassKind, RdgQueue, RdgUsage, RenderBlackboard, RenderConfig, RenderSnapshot,
-    VirtualStreamBudget, modules::ModuleBuildEnv,
+    FrameRenderTargets, GpuSceneCache, GpuStreamStats, GpuTransferStaging, ModularRenderPipeline,
+    RdgBufferUsage, RdgBuilder, RdgCompileReport, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderConfig, RenderSnapshot, cluster_args, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, RhiStats, RhiThread, VulkanDevice,
@@ -40,14 +39,9 @@ pub struct RenderThreadMetrics {
 }
 
 enum RtMsg {
-    RegisterVirtualPackage {
-        unit_id: u32,
-        pages_path: PathBuf,
-    },
     RenderFrame {
         snapshot: RenderSnapshot,
         config: RenderConfig,
-        requested_virtual_units: Vec<u32>,
         readback_rgba: bool,
         reply: Sender<Result<(RenderThreadMetrics, Option<Vec<u8>>)>>,
     },
@@ -57,7 +51,7 @@ enum RtMsg {
     Shutdown,
 }
 
-/// Dedicated Render Thread owning `GpuSceneCache`, `ModularRenderPipeline`, `GpuVirtualPageStreamer`,
+/// Dedicated Render Thread owning `GpuSceneCache`, `ModularRenderPipeline`, `GpuTransferStaging`,
 /// `WorkerCommandPools`, and dispatching compiled `RhiFramePacket`s asynchronously to `RhiThread`
 /// so CPU (Game Thread + Render Thread) prepares Frame N+1 / N while the GPU executes Frame N-1!
 pub struct RenderThread {
@@ -109,10 +103,7 @@ impl RenderThread {
                         height,
                         dag_cache_dir,
                     )?;
-                    let vstreamer = GpuVirtualPageStreamer::new(
-                        Arc::clone(&device),
-                        VirtualStreamBudget::default(),
-                    )?;
+                    let transfer = GpuTransferStaging::new(Arc::clone(&device))?;
                     let rhi = RhiThread::spawn(
                         Arc::clone(&device),
                         Arc::clone(&bindless),
@@ -120,10 +111,10 @@ impl RenderThread {
                         swapchain,
                     )?;
                     let pipeline = build_default_modular_pipeline();
-                    Ok((cmd_pools, gpu_scene, vstreamer, rhi, pipeline))
+                    Ok((cmd_pools, gpu_scene, transfer, rhi, pipeline))
                 })();
 
-                let (cmd_pools, mut gpu_scene, mut vstreamer, rhi, pipeline) = match init {
+                let (cmd_pools, mut gpu_scene, mut transfer, rhi, pipeline) = match init {
                     Ok(v) => {
                         let _ = init_tx.send(Ok(()));
                         v
@@ -144,16 +135,9 @@ impl RenderThread {
                             slot_in_flight_tl = [0; MAX_FRAMES_IN_FLIGHT];
                             let _ = done.send(res);
                         }
-                        RtMsg::RegisterVirtualPackage {
-                            unit_id,
-                            pages_path,
-                        } => {
-                            vstreamer.register_package(unit_id, pages_path);
-                        }
                         RtMsg::RenderFrame {
                             snapshot,
                             config,
-                            requested_virtual_units,
                             readback_rgba,
                             reply,
                         } => {
@@ -171,13 +155,12 @@ impl RenderThread {
                                 &workers,
                                 &cmd_pools,
                                 &mut gpu_scene,
-                                &mut vstreamer,
+                                &mut transfer,
                                 &rhi,
                                 &pipeline,
                                 &mut slot_in_flight_tl,
                                 &snapshot,
                                 &config,
-                                &requested_virtual_units,
                                 readback_rgba,
                                 has_swapchain,
                             );
@@ -200,13 +183,6 @@ impl RenderThread {
         })
     }
 
-    pub fn register_virtual_package(&self, unit_id: u32, pages_path: PathBuf) {
-        let _ = self.tx.send(RtMsg::RegisterVirtualPackage {
-            unit_id,
-            pages_path,
-        });
-    }
-
     pub fn resize_swapchain(&self, extent: [u32; 2]) {
         let packed = ((extent[0] as u64) << 32) | (extent[1] as u64);
         self.desired_extent
@@ -223,7 +199,6 @@ impl RenderThread {
         &mut self,
         snapshot: RenderSnapshot,
         config: RenderConfig,
-        requested_virtual_units: Vec<u32>,
         readback_rgba: bool,
     ) -> Result<(RenderThreadMetrics, Option<Vec<u8>>)> {
         if !readback_rgba {
@@ -238,7 +213,6 @@ impl RenderThread {
             self.tx.send(RtMsg::RenderFrame {
                 snapshot,
                 config,
-                requested_virtual_units,
                 readback_rgba: false,
                 reply: reply_tx,
             })?;
@@ -255,7 +229,6 @@ impl RenderThread {
         self.tx.send(RtMsg::RenderFrame {
             snapshot,
             config,
-            requested_virtual_units,
             readback_rgba: true,
             reply: reply_tx,
         })?;
@@ -305,13 +278,12 @@ fn execute_render_frame(
     workers: &WorkerPool,
     cmd_pools: &WorkerCommandPools,
     gpu_scene: &mut GpuSceneCache,
-    vstreamer: &mut GpuVirtualPageStreamer,
+    transfer: &mut GpuTransferStaging,
     rhi: &RhiThread,
     pipeline: &ModularRenderPipeline,
     slot_in_flight_tl: &mut [u64; MAX_FRAMES_IN_FLIGHT],
     snapshot: &RenderSnapshot,
     config: &RenderConfig,
-    requested_virtual_units: &[u32],
     readback_rgba: bool,
     has_swapchain: bool,
 ) -> Result<(RenderThreadMetrics, Option<Vec<u8>>)> {
@@ -320,8 +292,6 @@ fn execute_render_frame(
 
     // 0. Wait ONLY for THIS frame slot's previous GPU execution (Frame N - MAX_FRAMES_IN_FLIGHT),
     //    NEVER waiting for Frame N - 1 currently executing on the GPU!
-    //    This guarantees `frame_bufs[frame_slot]` and `cmd_pools[frame_slot]` are free to overwrite
-    //    while the GPU is busy rendering Frame N - 1 in parallel.
     let t_wait = Instant::now();
     if slot_in_flight_tl[frame_slot] > 0 {
         device.wait_timeline(device.graphics_timeline, slot_in_flight_tl[frame_slot])?;
@@ -330,8 +300,8 @@ fn execute_render_frame(
 
     let t0 = Instant::now();
 
-    // 1. Upload frame Camera / VSM Clipmap / Instances / 64B Lights / Skin Matrices / MPC
-    //    AND collect zero-stall retired `N - 2` GPU->CPU feedback (Hi-Z, VSM, SVT, Cluster-LOD)!
+    // 1. Upload frame Camera / VSM Clipmap / Instances / 64B Lights / Skin Matrices / WorldSurface
+    //    AND collect zero-stall retired `N - 2` GPU->CPU feedback (Hi-Z, VSM, SVT, DAG)!
     gpu_scene.prepare_frame(
         frame_slot,
         snapshot,
@@ -339,85 +309,70 @@ fn execute_render_frame(
         config.taa_blend,
         config.denoise_mode as u32,
         config.world_surface,
-        vstreamer.page_residency_bda(),
     )?;
 
-    // 2. Tick 64 KiB GPU Virtual Geometry, Async Direct Textures & Real Compressed BC7/BC5 SVT Streaming!
+    // 2. Reclaim completed DMA staging + drain GPUScene tables, Skins & Real Compressed BC7/BC5 SVT!
     let completed_tl = device.completed_graphics_timeline()?;
     let cur_tl = device
         .graphics_timeline_value
         .load(std::sync::atomic::Ordering::Relaxed)
         + 1;
-    let gpu_fb = gpu_scene.last_gpu_feedback;
-    let mut combined_units = requested_virtual_units.to_vec();
-    for (word_i, &word) in gpu_fb.cluster_unit_mask().iter().enumerate() {
-        if word == 0 {
-            continue;
-        }
-        for bit in 0..32u32 {
-            if (word & (1u32 << bit)) != 0 {
-                let unit_id = (word_i as u32) * 32 + bit;
-                if !combined_units.contains(&unit_id) {
-                    combined_units.push(unit_id);
-                }
-            }
-        }
-    }
-    let mut transfer_copies = vstreamer.tick(&combined_units, cur_tl, completed_tl)?;
-    // Drain persistent `GpuOnly` Material Table, Mesh Table & Per-Slot Skinning DMA updates into Dedicated Transfer Queue!
-    let scene_copies =
-        gpu_scene.drain_gpu_scene_transfers(frame_slot, &mut vstreamer.staging, cur_tl)?;
-    transfer_copies.extend(scene_copies);
-    // Drain async direct textures + real compressed BC7/BC5 SVT tiles + atomic GpuOnly Page Table updates!
+    transfer.reclaim(completed_tl);
+    let mut transfer_copies =
+        gpu_scene.drain_gpu_scene_transfers(frame_slot, &mut transfer.staging, cur_tl)?;
     let (vt_buf_copies, image_copies) = gpu_scene.vt.tick_svt_feedback_and_uploads(
         &gpu_scene.last_svt_compact_keys,
-        &mut vstreamer.staging,
+        &mut transfer.staging,
         cur_tl,
         completed_tl,
         64,
     )?;
     transfer_copies.extend(vt_buf_copies);
-    vstreamer.stats.svt_tiles_resident = gpu_scene.vt.stats.tiles_resident;
-    vstreamer.stats.svt_tiles_uploaded_this_frame = gpu_scene.vt.stats.tiles_uploaded_this_frame;
-    vstreamer.stats.svt_cache_hits = gpu_scene.vt.stats.cache_hits;
-    vstreamer.stats.svt_feedback_requests = gpu_scene.vt.stats.feedback_unique_requests;
-    vstreamer.stats.svt_residency_mip_bias = gpu_scene.vt.stats.residency_mip_bias;
-    vstreamer.stats.frustum_visible = gpu_fb.frustum_visible();
-    vstreamer.stats.hiz_culled_pass1 = gpu_fb.hiz_culled_pass1();
-    vstreamer.stats.hiz_recovered_pass2 = gpu_fb.hiz_recovered_pass2();
-    vstreamer.stats.vsm_pages_requested = gpu_fb.vsm_requested();
-    vstreamer.stats.vsm_cache_hits = gpu_fb.vsm_cache_hits();
-    vstreamer.stats.vsm_dirty_updates = gpu_fb.vsm_dirty_updates();
-    vstreamer.stats.vsm_pool_used = gpu_fb.vsm_pool_used();
+
+    let gpu_fb = gpu_scene.last_gpu_feedback;
     let ca = gpu_scene.last_cluster_args;
-    vstreamer.stats.mesh_shader_active = device.supports_mesh_shader;
-    vstreamer.stats.dag_assets_baked = gpu_scene.dag_assets_baked;
-    vstreamer.stats.dag_cache_hits = gpu_scene.dag_cache_hits;
-    vstreamer.stats.dag_cache_misses = gpu_scene.dag_cache_misses;
-    vstreamer.stats.dag_instances_active = gpu_scene.active_dag_instance_count;
-    vstreamer.stats.bvh_nodes_visited = ca[48];
-    vstreamer.stats.dag_groups_selected = ca[49];
-    vstreamer.stats.tri_clusters_pass1 = ca[50];
-    vstreamer.stats.tri_clusters_hiz_culled = ca[51];
-    vstreamer.stats.tri_clusters_recovered = ca[52];
-    vstreamer.stats.soft_tri_clusters_rendered = ca[100];
-    vstreamer.stats.bvh_nodes_hiz_culled = ca[116];
-    vstreamer.stats.gpu_scene_dirty_patches = gpu_scene.dirty_patch_count;
-    vstreamer.stats.voxel_bricks_rendered = ca[53];
-    vstreamer.stats.soft_bricks_rendered = ca[58];
-    vstreamer.stats.voxel_clusters_visible = ca[63];
-    vstreamer.stats.proxy_root_voxel_clusters = ca[90];
-    vstreamer.stats.sw_bricks_early_z_rejected = ca[61];
-    vstreamer.stats.sw_bricks_traced_pixels = ca[62];
-    vstreamer.stats.effective_cluster_tris_main = ca[54];
-    vstreamer.stats.effective_cluster_tris_shadow = ca[55];
-    vstreamer.stats.shadow_near_clusters = ca[56];
-    vstreamer.stats.shadow_far_clusters = ca[57];
-    vstreamer.stats.shadow_far_bricks = ca[59];
-    vstreamer.stats.vis64_deferred_material_active = true;
-    vstreamer.stats.material_pixels_binned = ca[60];
-    vstreamer.stats.material_bin_pixels = [ca[76], ca[77], ca[78], ca[79], ca[80], ca[81]];
-    vstreamer.stats.virtual_textures_registered = gpu_scene.vt.len() as u32;
+    let st = &mut transfer.stats;
+    st.svt_tiles_resident = gpu_scene.vt.stats.tiles_resident;
+    st.svt_tiles_uploaded_this_frame = gpu_scene.vt.stats.tiles_uploaded_this_frame;
+    st.svt_cache_hits = gpu_scene.vt.stats.cache_hits;
+    st.svt_feedback_requests = gpu_scene.vt.stats.feedback_unique_requests;
+    st.svt_residency_mip_bias = gpu_scene.vt.stats.residency_mip_bias;
+    st.frustum_visible = gpu_fb.frustum_visible();
+    st.hiz_culled_pass1 = gpu_fb.hiz_culled_pass1();
+    st.hiz_recovered_pass2 = gpu_fb.hiz_recovered_pass2();
+    st.vsm_pages_requested = gpu_fb.vsm_requested();
+    st.vsm_cache_hits = gpu_fb.vsm_cache_hits();
+    st.vsm_dirty_updates = gpu_fb.vsm_dirty_updates();
+    st.vsm_pool_used = gpu_fb.vsm_pool_used();
+    st.mesh_shader_active = device.supports_mesh_shader;
+    st.dag_assets_baked = gpu_scene.dag_assets_baked;
+    st.dag_cache_hits = gpu_scene.dag_cache_hits;
+    st.dag_cache_misses = gpu_scene.dag_cache_misses;
+    st.dag_instances_active = gpu_scene.active_dag_instance_count;
+    st.bvh_nodes_visited = ca[cluster_args::STAT_BVH_NODES_VISITED];
+    st.dag_groups_selected = ca[cluster_args::STAT_GROUPS_SELECTED];
+    st.tri_clusters_pass1 = ca[cluster_args::STAT_TRI_CLUSTERS_P1];
+    st.tri_clusters_hiz_culled = ca[cluster_args::STAT_CLUSTERS_HIZ_CULLED];
+    st.tri_clusters_recovered = ca[cluster_args::STAT_CLUSTERS_RECOVERED];
+    st.soft_tri_clusters_rendered = ca[cluster_args::STAT_SW_TRI_CLUSTERS];
+    st.bvh_nodes_hiz_culled = ca[cluster_args::STAT_BVH_HIZ_CULLED];
+    st.gpu_scene_dirty_patches = gpu_scene.dirty_patch_count;
+    st.voxel_bricks_rendered = ca[cluster_args::STAT_HW_BRICKS];
+    st.soft_bricks_rendered = ca[cluster_args::STAT_SW_BRICKS];
+    st.voxel_clusters_visible = ca[cluster_args::STAT_VOXEL_CLUSTERS];
+    st.root_early_term_clusters = ca[cluster_args::STAT_ROOT_EARLY_TERM_CLUSTERS];
+    st.sw_bricks_early_z_rejected = ca[cluster_args::STAT_SW_BRICK_EARLY_Z_REJ];
+    st.sw_bricks_traced_pixels = ca[cluster_args::STAT_SW_BRICK_TRACED_PX];
+    st.effective_cluster_tris_main = ca[cluster_args::STAT_MAIN_TRIS];
+    st.effective_cluster_tris_shadow = ca[cluster_args::STAT_SHADOW_TRIS];
+    st.shadow_near_clusters = ca[cluster_args::STAT_SHADOW_NEAR_CLUSTERS];
+    st.shadow_far_clusters = ca[cluster_args::STAT_SHADOW_FAR_CLUSTERS];
+    st.shadow_far_bricks = ca[cluster_args::STAT_SHADOW_BRICKS];
+    st.vis64_deferred_material_active = true;
+    st.material_pixels_binned = ca[cluster_args::STAT_SHADED_PIXELS];
+    let mb = cluster_args::STAT_MAT_BIN_PIXELS_BASE;
+    st.material_bin_pixels = [ca[mb], ca[mb + 1], ca[mb + 2], ca[mb + 3], ca[mb + 4], ca[mb + 5]];
+    st.virtual_textures_registered = gpu_scene.vt.len() as u32;
 
     // 3. Reset per-worker Vulkan CommandPools for this frame slot (lock-free)
     cmd_pools.reset_frame_slot(frame_slot)?;
@@ -700,7 +655,7 @@ fn execute_render_frame(
             gpu_wait_ms,
             rhi: rhi_stats,
             rdg: rdg_report,
-            gpu_stream: vstreamer.stats,
+            gpu_stream: transfer.stats,
             width: gpu_scene.targets.width,
             height: gpu_scene.targets.height,
             triangles_drawn: gpu_scene.total_triangles_drawn,

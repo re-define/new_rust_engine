@@ -41,8 +41,69 @@ pub struct GpuMeshTableEntry {
 const _: () = assert!(std::mem::size_of::<GpuMeshTableEntry>() == 40);
 
 pub const MESH_FLAG_INDEX_U16: u32 = 1 << 0;
+pub const MESH_FLAG_VOXEL_DAG: u32 = 1 << 1;
+
+/// Shared `GpuDrawInstance.flags_and_skin` bit definitions matching `shaders/common.slang`.
+pub const INST_FLAG_FOLIAGE: u32 = 1 << 0;
+pub const INST_FLAG_WATER: u32 = 1 << 1;
+pub const INST_FLAG_HLOD_PROXY: u32 = 1 << 3;
+pub const INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
+pub const INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
 pub const INST_FLAG_CLUSTER_LOD: u32 = 1 << 24;
 pub const INST_FLAG_TOMBSTONE: u32 = 1 << 31;
+
+/// Minimum world bounding radius for Far Shadow Cascade casters (consistent across CPU & GPU!).
+pub const FAR_SHADOW_MIN_RADIUS_M: f32 = 5.0;
+
+/// Shared `cluster_args_buf` (`uint[144]`, 576B) word offsets matching `shaders/common.slang`.
+pub mod cluster_args {
+    pub const BVH_PING_A: u32 = 0;
+    pub const BVH_PING_B: u32 = 4;
+    pub const BVH_PASS2_A: u32 = 8;
+    pub const BVH_PASS2_B: u32 = 12;
+    pub const CAND_PASS1: u32 = 16;
+    pub const CAND_PASS2: u32 = 20;
+    pub const HW_TRI_PASS1: u32 = 24;
+    pub const HW_TRI_PASS2: u32 = 28;
+    pub const HW_BRICK_PASS1: u32 = 32;
+    pub const HW_BRICK_PASS2: u32 = 36;
+    pub const SHADOW_NEAR_TRI: u32 = 40;
+    pub const SHADOW_FAR_TRI: u32 = 44;
+
+    pub const STAT_BVH_NODES_VISITED: usize = 48;
+    pub const STAT_GROUPS_SELECTED: usize = 49;
+    pub const STAT_TRI_CLUSTERS_P1: usize = 50;
+    pub const STAT_CLUSTERS_HIZ_CULLED: usize = 51;
+    pub const STAT_CLUSTERS_RECOVERED: usize = 52;
+    pub const STAT_HW_BRICKS: usize = 53;
+    pub const STAT_MAIN_TRIS: usize = 54;
+    pub const STAT_SHADOW_TRIS: usize = 55;
+    pub const STAT_SHADOW_NEAR_CLUSTERS: usize = 56;
+    pub const STAT_SHADOW_FAR_CLUSTERS: usize = 57;
+    pub const STAT_SW_BRICKS: usize = 58;
+    pub const STAT_SHADOW_BRICKS: usize = 59;
+    pub const STAT_SHADED_PIXELS: usize = 60;
+    pub const STAT_SW_BRICK_EARLY_Z_REJ: usize = 61;
+    pub const STAT_SW_BRICK_TRACED_PX: usize = 62;
+    pub const STAT_VOXEL_CLUSTERS: usize = 63;
+
+    pub const SW_BRICK_PASS1: u32 = 64;
+    pub const SW_BRICK_PASS2: u32 = 68;
+    pub const SHADOW_FAR_BRICK: u32 = 72;
+    pub const STAT_MAT_BIN_PIXELS_BASE: usize = 76;
+    pub const HW_BRICK_SCATTER_P1: u32 = 82;
+    pub const HW_BRICK_SCATTER_P2: u32 = 86;
+    pub const STAT_ROOT_EARLY_TERM_CLUSTERS: usize = 90;
+
+    pub const SW_TRI_PASS1: u32 = 92;
+    pub const SW_TRI_PASS2: u32 = 96;
+    pub const STAT_SW_TRI_CLUSTERS: usize = 100;
+
+    pub const BVH_DEFERRED: u32 = 112;
+    pub const STAT_BVH_HIZ_CULLED: usize = 116;
+
+    pub const SHADOW_NEAR_BRICK: u32 = 128;
+}
 
 /// 48-byte dynamic-only previous-frame affine transform (`GpuPrevModel`).
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -142,12 +203,16 @@ pub struct GpuCamera {
     pub screen_and_counts: [u32; 4],
     pub jitter_and_flags: [f32; 4],
     pub scene_origin_delta: [f32; 4],
+    /// x: near_cascade_half_m, y: far_cascade_half_m, z: near_shadow_err_m, w: far_shadow_err_m
+    pub shadow_cascade_params: [f32; 4],
     pub mesh_table_bda: u64,
     pub prev_models_bda: u64,
-    pub page_residency_bda: u64,
     pub svt_page_table_bda: u64,
+    /// Explicit index into `lights[]` for the primary shadow-casting light (`u32::MAX` = none).
+    pub primary_shadow_light_idx: u32,
+    pub camera_flags: u32,
 }
-const _: () = assert!(std::mem::size_of::<GpuCamera>() == 688);
+const _: () = assert!(std::mem::size_of::<GpuCamera>() == 704);
 
 /// Cache-line aligned 64-byte physical light matching Citadel's 7 light kinds.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -298,12 +363,6 @@ impl GpuFeedbackPacket {
     pub fn vsm_pool_used(&self) -> u32 {
         self.raw[9]
     }
-    pub fn cluster_demand_count(&self) -> u32 {
-        self.raw[11]
-    }
-    pub fn cluster_unit_mask(&self) -> [u32; 4] {
-        [self.raw[28], self.raw[29], self.raw[30], self.raw[31]]
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -375,15 +434,18 @@ impl CameraSnapshot {
         let light_right = up.cross(l).normalize();
         let light_up = l.cross(light_right).normalize();
 
-        // Snap shadow focus in light-space texel grid increments (2*half / 2048) to stop edge crawl
-        let texel_world = (2.0 * half) / 2048.0;
-        let raw_focus = self.target.as_vec3();
-        let rx = (raw_focus.dot(light_right) / texel_world).round() * texel_world;
-        let ry = (raw_focus.dot(light_up) / texel_world).round() * texel_world;
-        let rz = raw_focus.dot(l);
-        let snapped_world = light_right * rx + light_up * ry + l * rz;
+        // Snap shadow focus in light-space texel grid increments (2*half / 2048) in full f64 LWC
+        // precision BEFORE subtracting `self.world_pos`, preventing shadow crawl far from world origin!
+        let texel_world = (2.0 * half as f64) / 2048.0;
+        let lr_d = light_right.as_dvec3();
+        let lu_d = light_up.as_dvec3();
+        let l_d = l.as_dvec3();
+        let rx = (self.target.dot(lr_d) / texel_world).round() * texel_world;
+        let ry = (self.target.dot(lu_d) / texel_world).round() * texel_world;
+        let rz = self.target.dot(l_d);
+        let snapped_world = lr_d * rx + lu_d * ry + l_d * rz;
 
-        let focus = (snapped_world.as_dvec3() - self.world_pos).as_vec3();
+        let focus = (snapped_world - self.world_pos).as_vec3();
         let eye = focus + l * eye_dist;
         let view = Mat4::look_at_rh(eye, focus, up);
 
@@ -458,11 +520,15 @@ impl CameraSnapshot {
             Vec4::new(0.0, 0.0, 0.0, 1.0),
         );
 
-        let dir_to_target = (self.target - self.world_pos).as_vec3();
-        let vsm_center_w = self.world_pos.as_vec3() + dir_to_target.clamp_length_max(32.0);
-        let center_lx = vsm_center_w.dot(r);
-        let center_ly = vsm_center_w.dot(u);
-        let focus_sun_z = self.target.as_vec3().dot(l);
+        // Full f64 LWC projection into light-space clipmap page indices (zero precision loss at >10 km!)
+        let dir_to_target = (self.target - self.world_pos).as_vec3().clamp_length_max(32.0);
+        let vsm_center_w = self.world_pos + dir_to_target.as_dvec3();
+        let r_d = r.as_dvec3();
+        let u_d = u.as_dvec3();
+        let l_d = l.as_dvec3();
+        let center_lx = vsm_center_w.dot(r_d);
+        let center_ly = vsm_center_w.dot(u_d);
+        let focus_sun_z = self.target.dot(l_d) as f32;
 
         // Exact sub-texel sun-direction hash (matching UE5 VSM invariant: cached pages are reused at
         // 90%+ hit rate whenever the directional sun is stationary, and cleanly refreshed without ANY
@@ -478,8 +544,9 @@ impl CameraSnapshot {
         const PAGE_WIDTHS: [f32; 5] = [8.0, 16.0, 32.0, 64.0, 128.0];
         let mut levels = [[0i32; 4]; 5];
         for (idx, &pw) in PAGE_WIDTHS.iter().enumerate() {
-            let ox = (center_lx / pw).floor() as i32 - 4;
-            let oy = (center_ly / pw).floor() as i32 - 4;
+            let pw_d = pw as f64;
+            let ox = (center_lx / pw_d).floor() as i32 - 4;
+            let oy = (center_ly / pw_d).floor() as i32 - 4;
             levels[idx] = [ox, oy, pw.to_bits() as i32, light_hash];
         }
 
@@ -487,7 +554,7 @@ impl CameraSnapshot {
             world_to_sun: world_to_sun.to_cols_array_2d(),
             levels,
             limits: [8, 128, 256, 160],
-            view_center: [center_lx, center_ly, focus_sun_z, focus_sun_z],
+            view_center: [center_lx as f32, center_ly as f32, focus_sun_z, focus_sun_z],
             cascade_params: [380.0, 820.0, 460.0, 1250.0],
         }
     }
@@ -522,8 +589,18 @@ pub struct RenderSnapshot {
     pub prev_view_proj: Mat4,
     pub items: Vec<ExtractedRenderItem>,
     pub lights: Vec<GpuLight>,
+    /// Explicit index into `lights[]` for the primary directional shadow caster (`u32::MAX` = none).
+    pub primary_shadow_light_idx: u32,
     pub skin_matrices: Vec<Mat4>,
     pub selected_entity: Option<EntityId>,
+}
+
+/// Deterministic spatial foliage wind-variant index shared by GPU skinning & CPU bone sockets.
+#[inline]
+pub fn foliage_wind_variant(world_pos: DVec3) -> usize {
+    let h = ((world_pos.x.floor() as i64).wrapping_mul(73856093)
+        ^ (world_pos.z.floor() as i64).wrapping_mul(19349663)) as usize;
+    h % FOLIAGE_WIND_VARIANTS
 }
 
 /// Extract an immutable `RenderSnapshot` from the chunked `World` at the end of a Game Thread tick.
@@ -546,7 +623,7 @@ pub fn extract_snapshot(
     selected_entity: Option<EntityId>,
 ) -> RenderSnapshot {
     let mut items = Vec::with_capacity(28_000);
-    let mut dir_lights = Vec::new();
+    let mut dir_lights: Vec<(GpuLight, bool)> = Vec::new();
     let mut local_lights = Vec::new();
     let mut mesh_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
         HashMap::with_capacity(64);
@@ -611,16 +688,7 @@ pub fn extract_snapshot(
                 shape_params,
             };
             if matches!(light.kind, LightKind::Directional { .. }) {
-                // Keep primary sun/moon directional key at slot 0 for ShadowMaskSlot alignment
-                if world
-                    .names
-                    .get(&row.id)
-                    .is_some_and(|n| n.contains("sun") || n.contains("Sun"))
-                {
-                    dir_lights.insert(0, gpu_l);
-                } else {
-                    dir_lights.push(gpu_l);
-                }
+                dir_lights.push((gpu_l, light.casts_shadows));
             } else {
                 local_lights.push(gpu_l);
             }
@@ -657,8 +725,9 @@ pub fn extract_snapshot(
                 | EntityTags::DYNAMIC_BODY.0
                 | EntityTags::KINEMATIC.0,
         );
-        let is_dynamic_transform =
-            row.tags.intersects(DYNAMIC_MASK) || entity_skin_slices.contains_key(&row.id);
+        let is_dynamic_transform = row.tags.intersects(DYNAMIC_MASK)
+            || entity_skin_slices.contains_key(&row.id)
+            || world.bone_attachments.contains_key(&row.id);
         let prev_model = if is_dynamic_transform {
             let pm = prev_world_models
                 .get(&row.id)
@@ -694,10 +763,7 @@ pub fn extract_snapshot(
                 && (row.tags.contains(EntityTags::WIND_ANIMATED)
                     || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
             {
-                let h = ((world_pos.x.floor() as i64).wrapping_mul(73856093)
-                    ^ (world_pos.z.floor() as i64).wrapping_mul(19349663))
-                    as usize;
-                let variant = h % FOLIAGE_WIND_VARIANTS;
+                let variant = foliage_wind_variant(world_pos);
                 let rel_off = (variant * FOLIAGE_BONE_COUNT) as u32;
                 let curr_off = base + rel_off;
                 let prev_off = prev_foliage_skin_base
@@ -737,10 +803,15 @@ pub fn extract_snapshot(
         });
     });
 
-    // Sort draw items by mesh & material to maximize instancing/cache locality
-    items.sort_unstable_by_key(|it| (it.mesh.id.0, it.material.id.0, it.entity.index));
-
-    let mut lights = dir_lights;
+    // Explicit shadow-casting light index (zero `"sun"` string heuristics!)
+    let mut primary_shadow_light_idx = u32::MAX;
+    let mut lights = Vec::with_capacity(dir_lights.len() + local_lights.len());
+    for (gpu_l, casts_shadows) in dir_lights {
+        if casts_shadows && primary_shadow_light_idx == u32::MAX {
+            primary_shadow_light_idx = lights.len() as u32;
+        }
+        lights.push(gpu_l);
+    }
     lights.extend(local_lights);
 
     RenderSnapshot {
@@ -750,6 +821,7 @@ pub fn extract_snapshot(
         prev_view_proj,
         items,
         lights,
+        primary_shadow_light_idx,
         skin_matrices,
         selected_entity,
     }

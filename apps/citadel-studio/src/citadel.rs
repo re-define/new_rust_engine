@@ -319,31 +319,25 @@ pub fn build_citadel_scene(
         },
     );
 
-    // 2. Load ALL 10 pre-cooked Citadel `.clod` v2 assets + register `.pages` with GPU Virtual Page Streamer!
-    let mut load_clod_raw = |file: &str, unit_id: u32| -> Result<MeshAsset> {
+    // 2. Load ALL 10 pre-cooked Citadel `.clod` v2 assets!
+    let load_clod_raw = |file: &str| -> Result<MeshAsset> {
         let path = assets_root.join("citadel").join(file);
         let arc = load_clod_v2(&path)?;
-        if let Some(ref pages) = arc.mesh.pages_path {
-            engine
-                .render_thread
-                .register_virtual_package(unit_id, pages.clone());
-            engine.registered_virtual_units.push(unit_id);
-        }
         Ok(arc.mesh)
     };
-    let mut load_clod = |name: &str, file: &str, unit_id: u32| -> Result<AssetHandle<MeshAsset>> {
-        let mesh = load_clod_raw(file, unit_id)?;
+    let load_clod = |name: &str, file: &str| -> Result<AssetHandle<MeshAsset>> {
+        let mesh = load_clod_raw(file)?;
         Ok(reg.insert_named(name, mesh))
     };
 
-    let m_spire = load_clod("clod::spire", "astral_spire.clod", 1)?;
-    let m_arch = load_clod("clod::arch", "corinthian_arch.clod", 2)?;
-    let m_obelisk = load_clod("clod::obelisk", "runic_obelisk.clod", 3)?;
-    let m_shrine = load_clod("clod::shrine", "sanctuary_shrine.clod", 4)?;
-    let m_medallion = load_clod("clod::medallion", "relief_medallion.clod", 5)?;
+    let m_spire = load_clod("clod::spire", "astral_spire.clod")?;
+    let m_arch = load_clod("clod::arch", "corinthian_arch.clod")?;
+    let m_obelisk = load_clod("clod::obelisk", "runic_obelisk.clod")?;
+    let m_shrine = load_clod("clod::shrine", "sanctuary_shrine.clod")?;
+    let m_medallion = load_clod("clod::medallion", "relief_medallion.clod")?;
 
-    let mut banyan_wood_m = load_clod_raw("sacred_banyan_wood.clod", 6)?;
-    let mut banyan_canopy_m = load_clod_raw("sacred_banyan_canopy.clod", 7)?;
+    let mut banyan_wood_m = load_clod_raw("sacred_banyan_wood.clod")?;
+    let mut banyan_canopy_m = load_clod_raw("sacred_banyan_canopy.clod")?;
     let (b_miny, b_maxy, b_maxr) = [&banyan_wood_m, &banyan_canopy_m]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -359,8 +353,8 @@ pub fn build_citadel_scene(
     let m_banyan_wood = reg.insert_named("clod::banyan_wood", banyan_wood_m);
     let m_banyan_canopy = reg.insert_named("clod::banyan_canopy", banyan_canopy_m);
 
-    let mut pine_wood_m = load_clod_raw("imperial_pine_wood.clod", 8)?;
-    let mut pine_canopy_m = load_clod_raw("imperial_pine_canopy.clod", 9)?;
+    let mut pine_wood_m = load_clod_raw("imperial_pine_wood.clod")?;
+    let mut pine_canopy_m = load_clod_raw("imperial_pine_canopy.clod")?;
     let (p_miny, p_maxy, p_maxr) = [&pine_wood_m, &pine_canopy_m]
         .iter()
         .flat_map(|m| m.positions.iter())
@@ -376,7 +370,8 @@ pub fn build_citadel_scene(
     let m_pine_wood = reg.insert_named("clod::pine_wood", pine_wood_m);
     let m_pine_canopy = reg.insert_named("clod::pine_canopy", pine_canopy_m);
 
-    let mut fern_m = load_clod_raw("blossom_fern.clod", 10)?;
+    let mut fern_m = load_clod_raw("blossom_fern.clod")?;
+    fern_m.flags |= engine_assets::MeshFlags::ALLOW_VOXEL_FALLBACK;
     skin_foliage_mesh(&mut fern_m);
     let m_fern = reg.insert_named("clod::fern", fern_m);
 
@@ -1215,7 +1210,7 @@ pub fn build_citadel_scene(
         world_position: DVec3::ZERO,
         rotation: LightComponent::aiming_rotation(-Vec3::new(-0.52, 0.76, 0.39).normalize()),
         tags: EntityTags::LIGHT | EntityTags::LIGHT_INFINITE | EntityTags::PERSISTENT,
-        light: Some(LightComponent::directional([1.0, 0.88, 0.68], 2.15, 0.30, 0.0)),
+        light: Some(LightComponent::directional([1.0, 0.88, 0.68], 2.15, 0.30, 0.0).with_casts_shadows(true)),
         ..Default::default()
     })?;
     let sky_fill_entity = engine.world.spawn(EntitySpawnDesc {
@@ -1301,11 +1296,7 @@ fn build_heightfield(
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: span,
-        flags: engine_assets::MeshFlags::EXPLICIT_SET
-            | engine_assets::MeshFlags::TERRAIN_TRADITIONAL,
-        clod_streams: None,
-        clod_paging: None,
-        pages_path: None,
+        flags: engine_assets::MeshFlags::TERRAIN_TRADITIONAL,
         plant: None,
     };
     m.compute_bounds();
@@ -1405,10 +1396,7 @@ fn build_waterfall_ribbon() -> MeshAsset {
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 6.0,
-        flags: engine_assets::MeshFlags::EXPLICIT_SET | engine_assets::MeshFlags::WATER,
-        clod_streams: None,
-        clod_paging: None,
-        pages_path: None,
+        flags: engine_assets::MeshFlags::WATER,
         plant: None,
     };
     m.compute_bounds();

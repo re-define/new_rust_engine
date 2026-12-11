@@ -40,12 +40,7 @@ pub const MAX_BVH_FANOUT: usize = 8;
 pub const MAX_CLUSTER_BONE_INFLUENCES: usize = 12;
 pub const MAX_BRICKS_PER_VOXEL_CLUSTER: usize = 16;
 
-pub const GROUP_FLAG_RESIDENT: u32 = 1 << 0;
-pub const GROUP_FLAG_VOXEL_REPLACEMENT: u32 = 1 << 1;
-
-pub const MESHLET_FLAG_SKINNED: u32 = 1 << 0;
-pub const MESHLET_FLAG_ROOT_FALLBACK: u32 = 1 << 1;
-pub const MESHLET_FLAG_VOXEL_BRICKS: u32 = 1 << 2;
+pub const MESHLET_FLAG_VOXEL_BRICKS: u32 = 1 << 0;
 
 /// 4D R-sequence irrational constants ($\phi_4^{-k}$) for low-discrepancy UE 5.7 `GenerateRay` sampling.
 const R4_ALPHA: [f32; 4] = [0.856_674_9, 0.733_891_84, 0.628_706_7, 0.538_597_2];
@@ -70,7 +65,7 @@ pub struct GpuBvhNode {
 }
 const _: () = assert!(std::mem::size_of::<GpuBvhNode>() == 80);
 
-/// 48-byte GPU Nanite Cluster DAG Group (`shaders/common.slang::GpuClusterGroup`).
+/// Slim 32-byte GPU Nanite Cluster DAG Group (`shaders/common.slang::GpuClusterGroup`).
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuClusterGroup {
@@ -79,12 +74,8 @@ pub struct GpuClusterGroup {
     pub parent_error: f32,
     pub first_cluster: u32,
     pub cluster_count: u32,
-    pub lod_level: u32,
-    pub page_unit_id: u32,
-    pub flags: u32,
-    pub finer_group_hint: u32,
 }
-const _: () = assert!(std::mem::size_of::<GpuClusterGroup>() == 48);
+const _: () = assert!(std::mem::size_of::<GpuClusterGroup>() == 32);
 
 /// 96-byte GPU Unified Nanite Cluster (`shaders/common.slang::GpuMeshlet`) — represents EITHER a
 /// Triangle Meshlet (`flags & MESHLET_FLAG_VOXEL_BRICKS == 0`) OR a Voxel Brick Cluster
@@ -155,13 +146,14 @@ pub struct GpuVoxelCell {
 const _: () = assert!(std::mem::size_of::<GpuVoxelCell>() == 16);
 
 /// 96-byte per-asset GPU BDA descriptor table (`shaders/common.slang::GpuClusterAsset`).
+/// Stores explicit contiguous root group range `[root_group_start .. root_group_start + root_group_count)`
+/// and `root_max_error` enabling exact O(1) root-cut early termination for ANY distant asset!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuClusterAsset {
     pub bvh_bda: u64,
     pub groups_bda: u64,
     pub meshlets_bda: u64,
-    pub vertices_bda: u64,
     pub meshlet_verts_bda: u64,
     pub meshlet_tris_bda: u64,
     pub bricks_bda: u64,
@@ -172,7 +164,9 @@ pub struct GpuClusterAsset {
     pub meshlet_count: u32,
     pub bvh_depth: u32,
     pub voxel_cluster_count: u32,
-    pub _pad0: u32,
+    pub root_group_start: u32,
+    pub root_group_count: u32,
+    pub root_max_error: f32,
 }
 const _: () = assert!(std::mem::size_of::<GpuClusterAsset>() == 96);
 
@@ -190,7 +184,9 @@ pub struct BakedClusterDag {
     /// Packed UE `ClusterBoneInfluences` / `VoxelBoneInfluences`: `(bone_idx << 8) | weight_u8`.
     pub cluster_bone_influences: Vec<u32>,
     pub lod_level_count: u32,
+    pub root_group_start: u32,
     pub root_group_count: u32,
+    pub root_max_error: f32,
     pub voxel_cluster_count: u32,
     pub has_voxel_bricks: bool,
 }
@@ -1100,9 +1096,9 @@ impl MeshRayGrid {
     fn build(mesh: &MeshAsset, lod0_tris: &[[u32; 3]], mesh_min_y: f32, mesh_ext_y: f32) -> Self {
         let has_skin =
             mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
-        let is_uv_encoded_ao = mesh.name.starts_with("kovir_spruce")
-            || mesh.name.starts_with("kovir_proc_")
-            || mesh.name.starts_with("kovir_nanite_asm");
+        let is_uv_encoded_ao = mesh
+            .flags
+            .contains(crate::types::MeshFlags::UV_BAKED_VERTEX_ATTRS);
 
         let mut tris = Vec::with_capacity(lod0_tris.len());
         let mut bmin = Vec3::splat(f32::INFINITY);
@@ -1976,6 +1972,7 @@ fn pack_voxels_into_clusters(
 fn build_bvh8(
     groups: &[GpuClusterGroup],
     group_boxes: &[([f32; 3], [f32; 3], u32)],
+    group_lod_levels: &[u32],
 ) -> (Vec<GpuBvhNode>, u32) {
     if groups.is_empty() {
         return (Vec::new(), 0);
@@ -1994,6 +1991,7 @@ fn build_bvh8(
     fn build_rec(
         groups: &[GpuClusterGroup],
         group_boxes: &[([f32; 3], [f32; 3], u32)],
+        group_lod_levels: &[u32],
         mut ids: Vec<u32>,
         allow_lod_split: bool,
     ) -> BuildNode {
@@ -2040,7 +2038,7 @@ fn build_bvh8(
         if ids.len() <= MAX_BVH_FANOUT {
             let children: Vec<BuildNode> = ids
                 .into_iter()
-                .map(|id| build_rec(groups, group_boxes, vec![id], false))
+                .map(|id| build_rec(groups, group_boxes, group_lod_levels, vec![id], false))
                 .collect();
             return merge_children(children);
         }
@@ -2053,19 +2051,20 @@ fn build_bvh8(
             let mut min_lod = u32::MAX;
             let mut max_lod = 0u32;
             for &id in &ids {
-                let l = groups[id as usize].lod_level;
+                let l = group_lod_levels[id as usize];
                 min_lod = min_lod.min(l);
                 max_lod = max_lod.max(l);
             }
             if min_lod < max_lod {
                 let mut by_lod: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
                 for id in ids {
-                    let b = (groups[id as usize].lod_level - min_lod).min((MAX_BVH_FANOUT - 1) as u32);
+                    let b =
+                        (group_lod_levels[id as usize] - min_lod).min((MAX_BVH_FANOUT - 1) as u32);
                     by_lod.entry(b).or_default().push(id);
                 }
                 let children: Vec<BuildNode> = by_lod
                     .into_values()
-                    .map(|bucket| build_rec(groups, group_boxes, bucket, false))
+                    .map(|bucket| build_rec(groups, group_boxes, group_lod_levels, bucket, false))
                     .collect();
                 return merge_children(children);
             }
@@ -2094,12 +2093,18 @@ fn build_bvh8(
         let chunk_sz = ids.len().div_ceil(MAX_BVH_FANOUT);
         let children: Vec<BuildNode> = ids
             .chunks(chunk_sz)
-            .map(|slice| build_rec(groups, group_boxes, slice.to_vec(), false))
+            .map(|slice| build_rec(groups, group_boxes, group_lod_levels, slice.to_vec(), false))
             .collect();
         merge_children(children)
     }
 
-    let root = build_rec(groups, group_boxes, (0..groups.len() as u32).collect(), true);
+    let root = build_rec(
+        groups,
+        group_boxes,
+        group_lod_levels,
+        (0..groups.len() as u32).collect(),
+        true,
+    );
     let mut flat: Vec<GpuBvhNode> = Vec::new();
     let mut max_depth = 0u32;
 
@@ -2144,19 +2149,11 @@ fn build_bvh8(
 
 /// Bake ANY `MeshAsset` into an Official UE 5.7+ Unified Mixed Triangle + Voxel Cluster DAG +
 /// 8-Way Spatial BVH + `TSGGX` Microflake Bricks + `NaniteEncodeSkinning` Bone Influences!
-pub fn bake_mesh_dag_bvh(
-    mesh: &MeshAsset,
-    is_foliage: bool,
-    page_unit_base: Option<u32>,
-) -> Option<BakedClusterDag> {
+pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedClusterDag> {
     let tri_total = mesh.indices.len() / 3;
     if tri_total < 8 || mesh.positions.is_empty() {
         return None;
     }
-
-    let has_skin =
-        mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
-    let skin_flag = if has_skin { MESHLET_FLAG_SKINNED } else { 0 };
 
     let mut lod0_tris = Vec::with_capacity(tri_total);
     let mut mesh_min_y = f32::INFINITY;
@@ -2182,9 +2179,9 @@ pub fn bake_mesh_dag_bvh(
         return None;
     }
 
-    // Build per-mesh LOD-0 CSR Ray-Tracing Grid once for foliage meshes (exact UE `DAG.RayTracingScene`!)
-    // so BOTH fine and coarse voxel DAG levels measure true leaf coverage directly against LOD-0 triangles!
-    let foliage_ray_grid = if is_foliage && tri_total >= 48 {
+    // Build per-mesh LOD-0 CSR Ray-Tracing Grid once for voxel-fallback meshes (exact UE `DAG.RayTracingScene`!)
+    // so BOTH fine and coarse voxel DAG levels measure true micro-geometry coverage directly against LOD-0 triangles!
+    let foliage_ray_grid = if allow_voxels && tri_total >= 48 {
         Some(MeshRayGrid::build(mesh, &lod0_tris, mesh_min_y, mesh_ext_y))
     } else {
         None
@@ -2193,6 +2190,7 @@ pub fn bake_mesh_dag_bvh(
     let mut all_clusters: Vec<TempCluster> = Vec::new();
     let mut all_groups: Vec<GpuClusterGroup> = Vec::new();
     let mut group_boxes: Vec<([f32; 3], [f32; 3], u32)> = Vec::new();
+    let mut group_lod_levels: Vec<u32> = Vec::new();
     let mut voxel_bricks: Vec<GpuVoxelBrick> = Vec::new();
     let mut voxel_cells: Vec<GpuVoxelCell> = Vec::new();
 
@@ -2214,7 +2212,7 @@ pub fn bake_mesh_dag_bvh(
             cluster_error: 0.0,
             parent_error: f32::INFINITY,
             group_idx: u32::MAX,
-            flags: skin_flag,
+            flags: 0,
             voxel_bricks_range: None,
             bone_influences: bone_inf,
             bone_mask,
@@ -2224,7 +2222,6 @@ pub fn bake_mesh_dag_bvh(
 
     let mut lod_level: u32 = 0;
     const MAX_DAG_LEVELS: u32 = 10;
-    let mut root_group_count = 0u32;
     let mut voxel_cluster_count = 0u32;
     let mut has_voxel_bricks = false;
 
@@ -2232,9 +2229,9 @@ pub fn bake_mesh_dag_bvh(
     // Triangle clusters and Voxel clusters coexist in the SAME DAG levels and monotonically reduce to root!
     loop {
         let grouped = partition_clusters_into_groups(&all_clusters, &cur_level_cluster_ids);
-        // For foliage, keep reducing until the root itself is a compact Voxel Cluster (<= 2 clusters & voxelized)!
+        // For voxel-fallback meshes, keep reducing until the root itself is a compact Voxel Cluster!
         let all_are_voxels = cur_level_cluster_ids.iter().all(|&cid| all_clusters[cid].is_voxel());
-        let allow_root_now = !is_foliage || tri_total < 48 || all_are_voxels;
+        let allow_root_now = !allow_voxels || tri_total < 48 || all_are_voxels;
         let is_root_level =
             (cur_level_cluster_ids.len() <= 2 && allow_root_now) || lod_level + 1 >= MAX_DAG_LEVELS;
 
@@ -2334,7 +2331,7 @@ pub fn bake_mesh_dag_bvh(
                     let mut choose_voxelize = false;
                     let mut cand_voxel_size = 0.16f32;
                     let mut target_voxels = 48usize;
-                    if is_foliage && tri_total >= 48 {
+                    if allow_voxels && tri_total >= 48 {
                         let mut group_area = 0.0f32;
                         for &t in &combined_tris {
                             let p0 = Vec3::from_array(mesh.positions[t[0] as usize]);
@@ -2379,10 +2376,11 @@ pub fn bake_mesh_dag_bvh(
                         if !v_parts.is_empty() {
                             made_progress = true;
                             has_voxel_bricks = true;
-                            // Official UE 5.7 `ClusterDAG.cpp:1549` (`SimplifyError = VoxelSize`):
-                            // `0.95 * voxel_size` keeps EVERY voxel cell <= 1.21 px (median ~0.9 px sub-pixel!)
+                            // Bake accurate voxel error (`1.15 * voxel_size`) directly into the DAG so
+                            // `cluster_bvh.slang` uses ONE universal `error_threshold_px` for ALL meshes
+                            // (zero per-category `0.82` runtime fudge factor!).
                             let new_err = (g_max_err * 1.45 + mesh_ext_y * 0.0022)
-                                .max(cand_voxel_size * 0.95)
+                                .max(cand_voxel_size * 1.15)
                                 .max(g_sphere[3] * 0.015);
                             for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                                 parent_sphere = merge_spheres(parent_sphere, vsph);
@@ -2403,7 +2401,7 @@ pub fn bake_mesh_dag_bvh(
                                     cluster_error: new_err,
                                     parent_error: f32::INFINITY,
                                     group_idx: u32::MAX,
-                                    flags: skin_flag | MESHLET_FLAG_VOXEL_BRICKS,
+                                    flags: MESHLET_FLAG_VOXEL_BRICKS,
                                     voxel_bricks_range: Some((b_off, b_cnt, c_off, c_cnt)),
                                     bone_influences: v_bones,
                                     bone_mask: v_bmask,
@@ -2438,7 +2436,7 @@ pub fn bake_mesh_dag_bvh(
                                 cluster_error: new_err,
                                 parent_error: f32::INFINITY,
                                 group_idx: u32::MAX,
-                                flags: skin_flag,
+                                flags: 0,
                                 voxel_bricks_range: None,
                                 bone_influences: p_bones,
                                 bone_mask: p_bmask,
@@ -2454,7 +2452,7 @@ pub fn bake_mesh_dag_bvh(
                     // =========================================================================
                     let ray_grid = foliage_ray_grid
                         .as_ref()
-                        .expect("foliage_ray_grid built for foliage meshes");
+                        .expect("foliage_ray_grid built for voxel-fallback meshes");
                     let max_root_vs = (mesh_ext_y * 0.115).max(0.055);
                     let next_vs = (max_child_vox_size * 1.50)
                         .max(g_max_err * 1.15)
@@ -2472,7 +2470,7 @@ pub fn bake_mesh_dag_bvh(
                     if !v_parts.is_empty() {
                         made_progress = true;
                         has_voxel_bricks = true;
-                        let new_err = (g_max_err * 1.52 + mesh_ext_y * 0.003).max(next_vs * 0.95);
+                        let new_err = (g_max_err * 1.52 + mesh_ext_y * 0.003).max(next_vs * 1.15);
                         for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                             parent_sphere = merge_spheres(parent_sphere, vsph);
                         }
@@ -2492,7 +2490,7 @@ pub fn bake_mesh_dag_bvh(
                                 cluster_error: new_err,
                                 parent_error: f32::INFINITY,
                                 group_idx: u32::MAX,
-                                flags: skin_flag | MESHLET_FLAG_VOXEL_BRICKS,
+                                flags: MESHLET_FLAG_VOXEL_BRICKS,
                                 voxel_bricks_range: Some((b_off, b_cnt, c_off, c_cnt)),
                                 bone_influences: v_bones,
                                 bone_mask: v_bmask,
@@ -2506,23 +2504,10 @@ pub fn bake_mesh_dag_bvh(
                 }
             }
 
-            let page_unit = if parent_err.is_infinite() {
-                u32::MAX
-            } else {
-                page_unit_base.map(|b| b + lod_level).unwrap_or(u32::MAX)
-            };
-            let root_flag = if parent_err.is_infinite() {
-                root_group_count += 1;
-                MESHLET_FLAG_ROOT_FALLBACK
-            } else {
-                0
-            };
-
             let first_cl = g_cids[0] as u32;
             for &cid in g_cids {
                 all_clusters[cid].group_idx = group_idx;
                 all_clusters[cid].parent_error = parent_err;
-                all_clusters[cid].flags |= root_flag;
             }
             all_groups.push(GpuClusterGroup {
                 bounds_sphere: parent_sphere,
@@ -2530,13 +2515,9 @@ pub fn bake_mesh_dag_bvh(
                 parent_error: parent_err,
                 first_cluster: first_cl,
                 cluster_count: g_cids.len() as u32,
-                lod_level,
-                page_unit_id: page_unit,
-                flags: GROUP_FLAG_RESIDENT
-                    | if group_is_voxel { GROUP_FLAG_VOXEL_REPLACEMENT } else { 0 },
-                finer_group_hint: u32::MAX,
             });
             group_boxes.push((g_aabb.0, g_aabb.1, g_bmask));
+            group_lod_levels.push(lod_level);
         }
 
         if is_root_level || !made_progress || next_level_cluster_ids.is_empty() {
@@ -2545,6 +2526,39 @@ pub fn bake_mesh_dag_bvh(
         cur_level_cluster_ids = next_level_cluster_ids;
         lod_level += 1;
     }
+
+    // Partition all root groups (`parent_error.is_infinite()`) contiguously to the tail of `all_groups`
+    // so `[root_group_start .. root_group_start + root_group_count)` is the EXACT complete watertight
+    // root cut enabling general O(1) root early termination for ANY distant asset!
+    let mut non_root_order: Vec<usize> = Vec::with_capacity(all_groups.len());
+    let mut root_order: Vec<usize> = Vec::new();
+    for (gi, g) in all_groups.iter().enumerate() {
+        if g.parent_error.is_infinite() {
+            root_order.push(gi);
+        } else {
+            non_root_order.push(gi);
+        }
+    }
+    let root_group_start = non_root_order.len() as u32;
+    let root_group_count = root_order.len() as u32;
+    let mut old_to_new = vec![0u32; all_groups.len()];
+    let mut ordered_groups = Vec::with_capacity(all_groups.len());
+    let mut ordered_boxes = Vec::with_capacity(group_boxes.len());
+    let mut ordered_lods = Vec::with_capacity(group_lod_levels.len());
+    for (new_gi, old_gi) in non_root_order.into_iter().chain(root_order).enumerate() {
+        old_to_new[old_gi] = new_gi as u32;
+        ordered_groups.push(all_groups[old_gi]);
+        ordered_boxes.push(group_boxes[old_gi]);
+        ordered_lods.push(group_lod_levels[old_gi]);
+    }
+    for cl in &mut all_clusters {
+        if (cl.group_idx as usize) < old_to_new.len() {
+            cl.group_idx = old_to_new[cl.group_idx as usize];
+        }
+    }
+    let mut all_groups = ordered_groups;
+    let group_boxes = ordered_boxes;
+    let group_lod_levels = ordered_lods;
 
     // Pack all clusters contiguously grouped by `group_idx` so `group.first_cluster..+cluster_count` is exact!
     let mut group_buckets: Vec<Vec<usize>> = vec![Vec::new(); all_groups.len()];
@@ -2629,7 +2643,16 @@ pub fn bake_mesh_dag_bvh(
         all_groups[gi].cluster_count = gpu_meshlets.len() as u32 - first_m;
     }
 
-    let (bvh_nodes, bvh_depth) = build_bvh8(&all_groups, &group_boxes);
+    let mut root_max_error = 0.0f32;
+    for g in &all_groups[root_group_start as usize..] {
+        let s = g.first_cluster as usize;
+        let e = (s + g.cluster_count as usize).min(gpu_meshlets.len());
+        for m in &gpu_meshlets[s..e] {
+            root_max_error = root_max_error.max(m.cluster_error);
+        }
+    }
+
+    let (bvh_nodes, bvh_depth) = build_bvh8(&all_groups, &group_boxes, &group_lod_levels);
 
     Some(BakedClusterDag {
         bvh_nodes,
@@ -2642,15 +2665,17 @@ pub fn bake_mesh_dag_bvh(
         voxel_cells,
         cluster_bone_influences,
         lod_level_count: lod_level + 1,
+        root_group_start,
         root_group_count,
+        root_max_error,
         voxel_cluster_count,
         has_voxel_bricks,
     })
 }
 
-/// Magic & version for canonical offline Unified Tri+Voxel SGGX Cluster DAG archives (`.ndag`).
+/// Magic & version for canonical offline Unified Tri+Voxel SGGX Cluster DAG archives (`.ndag` v9).
 pub const DAG_BINARY_MAGIC: [u8; 4] = *b"NDAG";
-pub const DAG_BINARY_VERSION: u32 = 8;
+pub const DAG_BINARY_VERSION: u32 = 9;
 
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
@@ -2659,7 +2684,9 @@ struct NdagHeader {
     version: u32,
     bvh_depth: u32,
     lod_level_count: u32,
+    root_group_start: u32,
     root_group_count: u32,
+    root_max_error: f32,
     voxel_cluster_count: u32,
     flags: u32,
     payload_crc32: u32,
@@ -2672,57 +2699,27 @@ struct NdagHeader {
     voxel_cells_len: u32,
     bone_influences_len: u32,
 }
-const _: () = assert!(std::mem::size_of::<NdagHeader>() == 64);
+const _: () = assert!(std::mem::size_of::<NdagHeader>() == 72);
 
 /// Canonical predicate determining whether a `MeshAsset` should be baked into a Unified Tri+Voxel Cluster DAG.
-/// Inspects explicit `MeshFlags` first (replacing brittle string heuristics!), falling back only for unflagged meshes.
+/// Driven 100% by explicit `MeshFlags` (zero string-name heuristics!).
 pub fn is_dag_eligible_mesh(mesh: &MeshAsset) -> bool {
-    if mesh.indices.len() < 144 {
-        return false;
-    }
-    if mesh.flags.contains(crate::types::MeshFlags::EXPLICIT_SET) {
-        return mesh.flags.contains(crate::types::MeshFlags::DAG_ELIGIBLE)
-            && !mesh.flags.contains(crate::types::MeshFlags::TERRAIN_TRADITIONAL)
-            && !mesh.flags.contains(crate::types::MeshFlags::WATER)
-            && !mesh.flags.contains(crate::types::MeshFlags::PROXY_HLOD);
-    }
-    let ln = mesh.name.to_ascii_lowercase();
-    !ln.starts_with("terr_")
-        && !ln.contains("terrain")
-        && !ln.contains("water")
-        && !ln.contains("voxel_")
-        && !ln.contains("proxy_")
-        && !ln.contains("river")
-        && !ln.contains("fjord")
-        && !ln.contains("lake")
+    mesh.indices.len() >= 144
+        && mesh.flags.contains(crate::types::MeshFlags::DAG_ELIGIBLE)
+        && !mesh.flags.contains(crate::types::MeshFlags::TERRAIN_TRADITIONAL)
+        && !mesh.flags.contains(crate::types::MeshFlags::WATER)
+        && !mesh.flags.contains(crate::types::MeshFlags::PROXY_HLOD)
 }
 
 /// Canonical predicate determining whether a DAG-eligible `MeshAsset` should emit Unified SGGX Voxel Clusters.
-/// Inspects explicit `MeshFlags::FOLIAGE_VOXEL_DAG` and `.clod` `plant` metadata first!
-pub fn is_foliage_dag_mesh(mesh: &MeshAsset) -> bool {
-    if mesh.flags.contains(crate::types::MeshFlags::EXPLICIT_SET) {
-        return mesh.flags.contains(crate::types::MeshFlags::FOLIAGE_VOXEL_DAG);
-    }
-    if mesh.plant.is_some() {
-        return true;
-    }
-    let ln = mesh.name.to_ascii_lowercase();
-    !ln.contains("stump")
-        && (ln.contains("spruce")
-            || ln.contains("pine")
-            || ln.contains("fir")
-            || ln.contains("grove")
-            || ln.contains("conifer")
-            || ln.contains("canopy")
-            || ln.contains("fern")
-            || ln.contains("banyan")
-            || ln.contains("foliage")
-            || ln.contains("bush")
-            || ln.contains("leaf"))
+/// Driven 100% by explicit `MeshFlags::ALLOW_VOXEL_FALLBACK` (zero string-name heuristics!).
+pub fn is_voxel_dag_mesh(mesh: &MeshAsset) -> bool {
+    mesh.flags
+        .contains(crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK)
 }
 
-/// Fast deterministic 64-bit FNV-1a content fingerprint over mesh geometry + skinning + foliage mode.
-pub fn compute_mesh_dag_hash(mesh: &MeshAsset, is_foliage: bool) -> u64 {
+/// Fast deterministic 64-bit FNV-1a content fingerprint over mesh geometry + flags + skinning + voxel mode.
+pub fn compute_mesh_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {
@@ -2732,7 +2729,8 @@ pub fn compute_mesh_dag_hash(mesh: &MeshAsset, is_foliage: bool) -> u64 {
     };
     mix(&DAG_BINARY_MAGIC);
     mix(&DAG_BINARY_VERSION.to_le_bytes());
-    mix(&[is_foliage as u8]);
+    mix(&[allow_voxels as u8]);
+    mix(&mesh.flags.0.to_le_bytes());
     mix(&(mesh.positions.len() as u64).to_le_bytes());
     mix(&(mesh.indices.len() as u64).to_le_bytes());
     mix(&(mesh.uvs.len() as u64).to_le_bytes());
@@ -2747,25 +2745,13 @@ pub fn compute_mesh_dag_hash(mesh: &MeshAsset, is_foliage: bool) -> u64 {
 }
 
 /// Pure content-addressed cache filename `dag_<hash16>.ndag` so identical meshes shared across
-/// different scenes (`sky::dragon` vs `citadel::dragon`, `sky_pine_unified` vs `citadel_pine_unified`,
-/// `silver_wolf`, `.clod` monuments) deduplicate 100% on disk with zero cross-scene misses!
+/// different scenes deduplicate 100% on disk with zero cross-scene misses!
 pub fn dag_cache_filename(_mesh_name: &str, hash: u64) -> String {
     format!("dag_{hash:016x}.ndag")
 }
 
 impl BakedClusterDag {
-    /// Rebind per-group `page_unit_id` after deserializing a cached `.ndag` for a runtime `AssetId`.
-    pub fn rebind_page_unit_base(&mut self, page_unit_base: Option<u32>) {
-        for g in &mut self.groups {
-            g.page_unit_id = if g.parent_error.is_infinite() {
-                u32::MAX
-            } else {
-                page_unit_base.map(|b| b + g.lod_level).unwrap_or(u32::MAX)
-            };
-        }
-    }
-
-    /// Serialize into canonical `NDAG` v1 binary with CRC32 integrity verification (zero serde overhead).
+    /// Serialize into canonical `NDAG` v9 binary with CRC32 integrity verification (zero serde overhead).
     pub fn to_bytes(&self) -> Vec<u8> {
         let payload_len = self.bvh_nodes.len() * std::mem::size_of::<GpuBvhNode>()
             + self.groups.len() * std::mem::size_of::<GpuClusterGroup>()
@@ -2793,7 +2779,9 @@ impl BakedClusterDag {
             version: DAG_BINARY_VERSION,
             bvh_depth: self.bvh_depth,
             lod_level_count: self.lod_level_count,
+            root_group_start: self.root_group_start,
             root_group_count: self.root_group_count,
+            root_max_error: self.root_max_error,
             voxel_cluster_count: self.voxel_cluster_count,
             flags: if self.has_voxel_bricks { 1 } else { 0 },
             payload_crc32,
@@ -2810,7 +2798,7 @@ impl BakedClusterDag {
         out
     }
 
-    /// Deserialize & verify CRC32 from canonical `NDAG` v1 bytes.
+    /// Deserialize & verify CRC32 from canonical `NDAG` v9 bytes.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let hdr_sz = std::mem::size_of::<NdagHeader>();
         if bytes.len() < hdr_sz {
@@ -2862,31 +2850,31 @@ impl BakedClusterDag {
             voxel_cells,
             cluster_bone_influences,
             lod_level_count: hdr.lod_level_count,
+            root_group_start: hdr.root_group_start,
             root_group_count: hdr.root_group_count,
+            root_max_error: hdr.root_max_error,
             voxel_cluster_count: hdr.voxel_cluster_count,
             has_voxel_bricks: (hdr.flags & 1) != 0,
         })
     }
 }
 
-/// Load a pre-baked `.ndag` from `cache_dir` (zero runtime QEM/SGGX raytracing!) or bake & persist it atomically.
+/// Load a pre-baked `.ndag` v9 from `cache_dir` (zero runtime QEM/SGGX raytracing!) or bake & persist it atomically.
 /// Returns `(dag, cache_hit)`.
 pub fn load_or_bake_mesh_dag_bvh(
     mesh: &MeshAsset,
-    is_foliage: bool,
-    page_unit_base: Option<u32>,
+    allow_voxels: bool,
     cache_dir: Option<&Path>,
 ) -> Option<(BakedClusterDag, bool)> {
-    let hash = compute_mesh_dag_hash(mesh, is_foliage);
+    let hash = compute_mesh_dag_hash(mesh, allow_voxels);
     if let Some(dir) = cache_dir {
         let path = dir.join(dag_cache_filename(&mesh.name, hash));
         if let Ok(bytes) = std::fs::read(&path)
-            && let Some(mut dag) = BakedClusterDag::from_bytes(&bytes)
+            && let Some(dag) = BakedClusterDag::from_bytes(&bytes)
         {
-            dag.rebind_page_unit_base(page_unit_base);
             return Some((dag, true));
         }
-        let dag = bake_mesh_dag_bvh(mesh, is_foliage, page_unit_base)?;
+        let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
         if std::fs::create_dir_all(dir).is_ok() {
             let tmp = dir.join(format!("{}.tmp", dag_cache_filename(&mesh.name, hash)));
             let raw = dag.to_bytes();
@@ -2899,7 +2887,7 @@ pub fn load_or_bake_mesh_dag_bvh(
         }
         return Some((dag, false));
     }
-    let dag = bake_mesh_dag_bvh(mesh, is_foliage, page_unit_base)?;
+    let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
     Some((dag, false))
 }
 
@@ -2912,13 +2900,26 @@ mod tests {
     #[test]
     fn unified_mixed_tri_voxel_dag_sggx_and_nanite_skinning_are_strictly_monotonic() {
         let mut sphere = primitives::uv_sphere(32, 24);
+        sphere.flags |= crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK;
         crate::foliage::skin_foliage_mesh(&mut sphere);
-        let dag = bake_mesh_dag_bvh(&sphere, true, Some(10)).expect("bake unified DAG+BVH");
+        let dag = bake_mesh_dag_bvh(&sphere, true).expect("bake unified DAG+BVH");
         assert!(dag.lod_level_count >= 3, "expected multi-level unified DAG, got {}", dag.lod_level_count);
         assert!(dag.bvh_depth >= 2 && dag.bvh_depth <= 6);
         assert!(dag.has_voxel_bricks && dag.voxel_cluster_count >= 2);
         assert!(!dag.voxel_bricks.is_empty() && !dag.voxel_cells.is_empty());
         assert!(!dag.cluster_bone_influences.is_empty(), "expected NaniteEncodeSkinning bone influences");
+        assert!(dag.root_group_count >= 1);
+        assert_eq!(
+            (dag.root_group_start + dag.root_group_count) as usize,
+            dag.groups.len(),
+            "root groups must be partitioned contiguously at tail"
+        );
+        for g in &dag.groups[..dag.root_group_start as usize] {
+            assert!(g.parent_error.is_finite());
+        }
+        for g in &dag.groups[dag.root_group_start as usize..] {
+            assert!(g.parent_error.is_infinite());
+        }
 
         let mut root_voxel_clusters = 0usize;
         for m in &dag.meshlets {
@@ -2934,19 +2935,12 @@ mod tests {
                 assert!(m.triangle_count <= MAX_MESHLET_TRIS as u32);
             } else {
                 assert!(m.vertex_count >= 1 && m.vertex_count <= MAX_BRICKS_PER_VOXEL_CLUSTER as u32);
-                if (m.flags & MESHLET_FLAG_ROOT_FALLBACK) != 0 {
+                if m.parent_error.is_infinite() {
                     root_voxel_clusters += 1;
                 }
             }
         }
-        assert!(root_voxel_clusters >= 1, "foliage DAG root must reduce cleanly into Voxel Cluster(s)");
-
-        let voxel_groups = dag
-            .groups
-            .iter()
-            .filter(|g| (g.flags & GROUP_FLAG_VOXEL_REPLACEMENT) != 0)
-            .count();
-        assert!(voxel_groups >= 2, "expected multi-level Voxel Groups in unified DAG, got {voxel_groups}");
+        assert!(root_voxel_clusters >= 1, "voxel-fallback DAG root must reduce cleanly into Voxel Cluster(s)");
 
         for c in &dag.voxel_cells {
             let cov_u8 = (c.exposed_mask >> 6) & 0xFF;
@@ -2961,11 +2955,14 @@ mod tests {
             assert!((b.joint_idx as usize) < FOLIAGE_BONE_COUNT);
         }
 
-        // Verify canonical NDAG v1 binary serialization + CRC32 tamper detection + disk cache roundtrip!
+        // Verify canonical NDAG v9 binary serialization + CRC32 tamper detection + disk cache roundtrip!
         let mut raw = dag.to_bytes();
-        let decoded = BakedClusterDag::from_bytes(&raw).expect("decode NDAG v1");
+        let decoded = BakedClusterDag::from_bytes(&raw).expect("decode NDAG v9");
         assert_eq!(decoded.bvh_nodes.len(), dag.bvh_nodes.len());
         assert_eq!(decoded.groups.len(), dag.groups.len());
+        assert_eq!(decoded.root_group_start, dag.root_group_start);
+        assert_eq!(decoded.root_group_count, dag.root_group_count);
+        assert_eq!(decoded.root_max_error, dag.root_max_error);
         assert_eq!(decoded.meshlets.len(), dag.meshlets.len());
         assert_eq!(decoded.voxel_bricks.len(), dag.voxel_bricks.len());
         assert_eq!(decoded.voxel_cells.len(), dag.voxel_cells.len());
@@ -2976,9 +2973,9 @@ mod tests {
 
         let tmp_dir = std::env::temp_dir().join("new_rust_engine_ndag_test");
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        let (d1, hit1) = load_or_bake_mesh_dag_bvh(&sphere, true, Some(5), Some(&tmp_dir)).unwrap();
+        let (d1, hit1) = load_or_bake_mesh_dag_bvh(&sphere, true, Some(&tmp_dir)).unwrap();
         assert!(!hit1, "first load should miss and bake");
-        let (d2, hit2) = load_or_bake_mesh_dag_bvh(&sphere, true, Some(99), Some(&tmp_dir)).unwrap();
+        let (d2, hit2) = load_or_bake_mesh_dag_bvh(&sphere, true, Some(&tmp_dir)).unwrap();
         assert!(hit2, "second load should hit .ndag offline cache");
         assert_eq!(d1.meshlets.len(), d2.meshlets.len());
         let _ = std::fs::remove_dir_all(&tmp_dir);

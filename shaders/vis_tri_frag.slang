@@ -24,17 +24,12 @@ struct ClusterMeshPush {
 struct ClusterVisFragIn {
     float4 clip_pos : SV_Position;
     [[vk::location(0)]] float2 uv : TEXCOORD0;
-    [[vk::location(2)]] nointerpolation uint4 vis_meta : TEXCOORD1; // x: vis_id, y: stable_seed, z: mat_idx, w: lod_fade
+    [[vk::location(1)]] nointerpolation uint4 vis_meta : TEXCOORD1; // x: vis_id, y: stable_seed, z: mat_idx, w: reserved
 };
 
 [shader("fragment")]
 void fs_main(ClusterVisFragIn inp) {
     uint2 px = uint2(inp.clip_pos.xy);
-    uint lod_fade = inp.vis_meta.w;
-    if (lod_fade != 0xFFFF0000u && !coversLodDither(px, lod_fade, inp.vis_meta.y)) {
-        discard;
-    }
-
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.z];
     if (mat.pbr_params.z > 0.0 && mat.tex_slots.x != 0xFFFFFFFFu) {

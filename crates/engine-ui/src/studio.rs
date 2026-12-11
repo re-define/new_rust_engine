@@ -863,8 +863,8 @@ impl Render for StudioView {
             sidebar = sidebar
                 .child(div().text_color(rgb(0x7cc4fa)).child("GPU & SIMULATION"))
                 .child(format!(
-                    "GPU 64KiB Pages: {} Res · {} Up/f",
-                    t.gpu_pages_resident, t.gpu_pages_uploaded
+                    "SVT BC7/BC5 Tiles: {} Res · {} Up/f",
+                    t.svt_tiles_resident, t.svt_tiles_uploaded
                 ))
                 .child(format!(
                     "Lights: {} · UAF NPCs: {} · Phys Bodies: {}",

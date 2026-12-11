@@ -1,19 +1,15 @@
-//! Binary `.clod` v2 parser directly compatible with `render_lab/assets/citadel/*.clod`
-//! and companion `.pages`/`.index` 64 KiB virtual geometry archives.
+//! Binary `.clod` v2 LOD0 source mesh & plant metadata parser.
 
-use crate::types::MeshAsset;
+use crate::types::{MeshAsset, MeshFlags};
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"CLOD";
 const VERSION: u32 = 2;
 const FLAG_PLANT: u8 = 1 << 0;
-const FLAG_PAGED: u8 = 1 << 2;
 
 #[derive(Clone, Debug)]
 pub struct ClodPlantBone {
@@ -27,28 +23,6 @@ pub struct ClodPlantData {
     pub bones: Vec<ClodPlantBone>,
     pub displacement_bound: f32,
     pub voxel_cell_size: Option<f32>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClodPagingMeta {
-    pub unit_page_counts: Vec<u32>,
-    pub group_local_unit: Vec<Option<u32>>,
-    pub group_parents: Vec<Vec<u32>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ClodStreams {
-    pub gpu_clusters: u32,
-    pub voxel_clusters: u32,
-    pub brick_draws: u32,
-    pub shadow_count: u32,
-    pub shadow_elements: [u64; 2],
-    pub level_widths: Vec<u32>,
-    pub tree: Arc<[u8]>,
-    pub groups: Arc<[u8]>,
-    pub clusters: Arc<[u8]>,
-    pub vertices: Arc<[u8]>,
-    pub indices: Arc<[u8]>,
 }
 
 pub struct ClodArchive {
@@ -82,9 +56,6 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
     fn f32(&mut self) -> Result<f32> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -98,14 +69,10 @@ impl<'a> Reader<'a> {
         bytemuck::cast_slice_mut::<T, u8>(&mut out).copy_from_slice(raw);
         Ok(out)
     }
-    fn arc_bytes(&mut self) -> Result<Arc<[u8]>> {
-        let len = self.u32()? as usize;
-        Ok(Arc::from(self.take(len)?))
-    }
 }
 
-/// Load a pre-cooked `CLOD\x02` file from `assets/citadel/*.clod`, verifying its SHA-256 checksum
-/// and decoding source mesh, plant wind/voxel data, Cluster LOD streams, and `.pages` paging metadata.
+/// Load a pre-cooked `CLOD\x02` file, verifying its SHA-256 checksum and decoding LOD0 source mesh
+/// geometry + optional plant metadata (re-baked into our canonical `NDAG` v9 DAG+BVH!).
 pub fn load_clod_v2(path: &Path) -> Result<ClodArchive> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut bytes = Vec::new();
@@ -125,9 +92,9 @@ pub fn load_clod_v2(path: &Path) -> Result<ClodArchive> {
     let mut r = Reader { buf: payload, pos: 0 };
     let flags = r.u8()?;
     let voxel_replacements = r.u32()?;
-    let gpu_clusters = r.u32()?;
-    let voxel_clusters = r.u32()?;
-    let brick_draws = r.u32()?;
+    let _gpu_clusters = r.u32()?;
+    let _voxel_clusters = r.u32()?;
+    let _brick_draws = r.u32()?;
 
     let positions: Vec<[f32; 3]> = r.pod_vec()?;
     let normals: Vec<[f32; 3]> = r.pod_vec()?;
@@ -200,28 +167,9 @@ pub fn load_clod_v2(path: &Path) -> Result<ClodArchive> {
         let _ = r.take(ml_count * 4)?;
     }
 
-    let shadow_count = r.u32()?;
-    let shadow_elements = [r.u64()?, r.u64()?];
-    let level_widths: Vec<u32> = r.pod_vec()?;
-    let tree = r.arc_bytes()?;
-    let groups = r.arc_bytes()?;
-    let clusters = r.arc_bytes()?;
-    let vertices = r.arc_bytes()?;
-    let stream_indices = r.arc_bytes()?;
-
-    let paging_meta = if (flags & FLAG_PAGED) != 0 {
-        let meta_bytes = r.arc_bytes()?;
-        Some(serde_json::from_slice::<ClodPagingMeta>(&meta_bytes)?)
-    } else {
-        None
-    };
-
-    let pages_path = path.with_extension("pages");
-    let pages_path = pages_path.is_file().then_some(pages_path);
-
-    let mut flags = crate::types::MeshFlags::EXPLICIT_SET | crate::types::MeshFlags::DAG_ELIGIBLE;
+    let mut mesh_flags = MeshFlags::DAG_ELIGIBLE;
     if plant.is_some() {
-        flags = flags | crate::types::MeshFlags::FOLIAGE_VOXEL_DAG;
+        mesh_flags |= MeshFlags::ALLOW_VOXEL_FALLBACK;
     }
     let mut mesh = MeshAsset {
         name: path
@@ -236,22 +184,7 @@ pub fn load_clod_v2(path: &Path) -> Result<ClodArchive> {
         indices: final_indices,
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
-        flags,
-        clod_streams: Some(ClodStreams {
-            gpu_clusters,
-            voxel_clusters,
-            brick_draws,
-            shadow_count,
-            shadow_elements,
-            level_widths,
-            tree,
-            groups,
-            clusters,
-            vertices,
-            indices: stream_indices,
-        }),
-        clod_paging: paging_meta,
-        pages_path,
+        flags: mesh_flags,
         plant,
     };
     mesh.compute_bounds();

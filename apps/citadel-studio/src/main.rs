@@ -21,7 +21,7 @@ use anyhow::Result;
 use citadel::{CitadelLightRig, build_citadel_scene};
 use engine_assets::{
     MaterialAsset, MeshAsset, TextureAsset, TextureUsage, compute_mesh_dag_hash,
-    is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh, load_or_compress_texture,
+    is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_mesh_dag_bvh, load_or_compress_texture,
 };
 use engine_render_core::CameraSnapshot;
 use engine_runtime::{
@@ -246,15 +246,15 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
         )?;
         let _ = scene.build(&mut engine, assets_root, 8)?;
 
-        let mut work: Vec<(u32, std::sync::Arc<MeshAsset>, bool)> = Vec::new();
-        for (h, mesh) in engine.assets.iter::<MeshAsset>() {
+        let mut work: Vec<(std::sync::Arc<MeshAsset>, bool)> = Vec::new();
+        for (_h, mesh) in engine.assets.iter::<MeshAsset>() {
             if !is_dag_eligible_mesh(&mesh) {
                 continue;
             }
-            let is_fol = is_foliage_dag_mesh(&mesh);
-            let hash = compute_mesh_dag_hash(&mesh, is_fol);
+            let allow_vox = is_voxel_dag_mesh(&mesh);
+            let hash = compute_mesh_dag_hash(&mesh, allow_vox);
             if seen_hashes.insert(hash) {
-                work.push(((h.id.0 as u32) & 127, mesh, is_fol));
+                work.push((mesh, allow_vox));
             }
         }
 
@@ -265,9 +265,9 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
         let scene_cells = std::sync::atomic::AtomicU64::new(0);
 
         engine.workers.parallel_for(work.len(), 1, |idx, _| {
-            let (unit_base, ref mesh, is_fol) = work[idx];
+            let (ref mesh, allow_vox) = work[idx];
             if let Some((dag, hit)) =
-                load_or_bake_mesh_dag_bvh(mesh, is_fol, Some(unit_base), Some(&baked_dir))
+                load_or_bake_mesh_dag_bvh(mesh, allow_vox, Some(&baked_dir))
             {
                 if hit {
                     scene_hits.fetch_add(1, Ordering::Relaxed);
@@ -345,24 +345,27 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
 
     let mut ndag_files = 0usize;
     let mut ndag_bytes = 0u64;
-    let mut pages_files = 0usize;
-    let mut pages_bytes = 0u64;
     if let Ok(rd) = std::fs::read_dir(&baked_dir) {
         for entry in rd.flatten() {
             if let Ok(meta) = entry.metadata()
                 && meta.is_file()
+                && entry.path().extension().and_then(|e| e.to_str()) == Some("ndag")
             {
-                match entry.path().extension().and_then(|e| e.to_str()) {
-                    Some("ndag") => {
-                        ndag_files += 1;
-                        ndag_bytes += meta.len();
-                    }
-                    Some("pages") | Some("index") => {
-                        pages_files += 1;
-                        pages_bytes += meta.len();
-                    }
-                    _ => {}
-                }
+                ndag_files += 1;
+                ndag_bytes += meta.len();
+            }
+        }
+    }
+    let mut vtex_files = 0usize;
+    let mut vtex_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&vtex_dir) {
+        for entry in rd.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && entry.path().extension().and_then(|e| e.to_str()) == Some("vtex")
+            {
+                vtex_files += 1;
+                vtex_bytes += meta.len();
             }
         }
     }
@@ -378,11 +381,11 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
         total_cells,
     );
     println!(
-        "Disk Footprint  : {} .ndag files ({:.2} MiB) + {} .pages/.index files ({:.2} MiB)",
+        "Disk Footprint  : {} .ndag v9 files ({:.2} MiB) + {} .vtex v2 files ({:.2} MiB)",
         ndag_files,
         ndag_bytes as f64 / (1024.0 * 1024.0),
-        pages_files,
-        pages_bytes as f64 / (1024.0 * 1024.0),
+        vtex_files,
+        vtex_bytes as f64 / (1024.0 * 1024.0),
     );
     Ok(())
 }
@@ -472,7 +475,7 @@ fn run_benchmark(
     let mut sum_voxel_bricks = 0u64;
     let mut sum_soft_bricks = 0u64;
     let mut sum_voxel_clusters = 0u64;
-    let mut sum_proxy_root_voxels = 0u64;
+    let mut sum_root_early_term = 0u64;
     let mut sum_sw_early_z_rej = 0u64;
     let mut sum_sw_traced_px = 0u64;
     let mut sum_eff_tris_main = 0u64;
@@ -523,7 +526,7 @@ fn run_benchmark(
         sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
         sum_soft_bricks += gs.soft_bricks_rendered as u64;
         sum_voxel_clusters += gs.voxel_clusters_visible as u64;
-        sum_proxy_root_voxels += gs.proxy_root_voxel_clusters as u64;
+        sum_root_early_term += gs.root_early_term_clusters as u64;
         sum_sw_early_z_rej += gs.sw_bricks_early_z_rejected as u64;
         sum_sw_traced_px += gs.sw_bricks_traced_pixels as u64;
         sum_eff_tris_main += gs.effective_cluster_tris_main as u64;
@@ -618,14 +621,14 @@ fn run_benchmark(
         0.0
     };
     println!(
-        "Meshlet+Bricks  : TriMeshlets {:.0}/f (SW MicroTri {:.0}/f, Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | VoxelClusters {:.0}/f (ProxyOnly RootFastPath {:.0}/f) -> 4x4x4 Bricks HW {:.0} + SW {:.0}/f (Depth-Bucket Early-Z {:.1}%)",
+        "Meshlet+Bricks  : TriMeshlets {:.0}/f (SW MicroTri {:.0}/f, Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | VoxelClusters {:.0}/f (O(1) RootEarlyTerm {:.0}/f) -> 4x4x4 Bricks HW {:.0} + SW {:.0}/f (Depth-Bucket Early-Z {:.1}%)",
         (sum_tri_cl_p1 + sum_tri_cl_rec) as f64 / n,
         sum_soft_tri_cl as f64 / n,
         sum_tri_cl_hiz as f64 / n,
         sum_tri_cl_rec as f64 / n,
         cl_hiz_pct,
         sum_voxel_clusters as f64 / n,
-        sum_proxy_root_voxels as f64 / n,
+        sum_root_early_term as f64 / n,
         sum_voxel_bricks as f64 / n,
         sum_soft_bricks as f64 / n,
         sw_early_z_pct,
@@ -672,13 +675,12 @@ fn run_benchmark(
         last_voxel_foliage
     );
     println!(
-        "GPU Streaming   : Geom Pages {}/{} (uploaded {}) | SVT Tiles {}/256 (hits {}, reqs {}/f)",
-        last_stream.pages_resident,
-        last_stream.pool_pages_total,
-        last_stream.total_pages_uploaded,
+        "GPU Streaming   : BC7/BC5 SVT Tiles {}/976 (up {}/f, hits {}, reqs {}/f, mipBias {:.2})",
         last_stream.svt_tiles_resident,
+        last_stream.svt_tiles_uploaded_this_frame,
         last_stream.svt_cache_hits,
-        last_stream.svt_feedback_requests
+        last_stream.svt_feedback_requests,
+        last_stream.svt_residency_mip_bias,
     );
     println!(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
@@ -856,14 +858,13 @@ fn run_video_capture(
         (seconds * 3.6).max(30.0)
     };
     println!(
-        "Built {} in {:.2}s | GPU: {} | Entities: {} | 64KiB Blocks: {}/{} | Virtual Packages: {}",
+        "Built {} in {:.2}s | GPU: {} | Entities: {} | 64KiB Blocks: {}/{}",
         scene.label(),
         t_boot.elapsed().as_secs_f32(),
         engine.render_thread.device_name,
         engine.world.last_streaming_stats.total_entities,
         engine.world.arena.used_blocks_count(),
         engine.world.arena.total_blocks(),
-        engine.registered_virtual_units.len(),
     );
 
     if let Some(dir) = keyframes_dir {

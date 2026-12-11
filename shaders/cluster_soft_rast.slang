@@ -35,7 +35,6 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint4 job = ((uint4*)pc.soft_tri_jobs_bda)[slot];
     uint inst_idx = job.x;
     uint meshlet_idx = job.y;
-    uint packed_fade = job.z;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
@@ -56,7 +55,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     // Phase A: Cooperative 64-thread vertex transform into shared memory (1 vert / lane!)
     if (gtid.x < vcnt) {
         uint gvi = ((uint*)asset.meshlet_verts_bda)[m.vertex_offset + gtid.x];
-        VertexData v = ((VertexData*)asset.vertices_bda)[gvi];
+        VertexData v = ((VertexData*)mesh.vertex_bda)[gvi];
         float3 lp = v.pos;
 
         if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u && mesh.skin_verts_bda != 0) {
@@ -131,13 +130,12 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             area2 = -area2;
         }
 
-        // Tight pixel bounding box clamped to screen & capped at 64×64 safety bound (prevents long branch drops!)
+        // Tight pixel bounding box clamped to screen (`cluster_occlusion.slang` mathematically guarantees <= 28 px!)
         int min_x = max((min(v0.x, min(v1.x, v2.x)) + 127) >> 8, 0);
         int max_x = min((max(v0.x, max(v1.x, v2.x)) - 128) >> 8, int(scr_w) - 1);
         int min_y = max((min(v0.y, min(v1.y, v2.y)) + 127) >> 8, 0);
         int max_y = min((max(v0.y, max(v1.y, v2.y)) - 128) >> 8, int(scr_h) - 1);
         if (min_x > max_x || min_y > max_y) continue;
-        if ((max_x - min_x) > 64 || (max_y - min_y) > 64) continue;
 
         // Top-left fill convention bias (prevents double-shading shared edges!)
         int bias0 = (e12.y < 0 || (e12.y == 0 && e12.x > 0)) ? 0 : -1;
@@ -160,7 +158,6 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float inv_area = 256.0 / area2;
         uint vis_id = packVisDagTri(pc.pass_bit, slot | VIS_DAG_SOFT_BIT, t);
 
-        uint stable_seed = instStableSeed(inst);
         for (int py = min_y; py <= max_y; ++py) {
             int64_t c0 = row_c0;
             int64_t c1 = row_c1;
@@ -168,14 +165,12 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint row_off = uint(py) * scr_w;
             for (int px = min_x; px <= max_x; ++px) {
                 if ((c0 | c1 | c2) >= 0ll) {
-                    if (packed_fade == 0xFFFF0000u || coversLodDither(uint2(uint(px), uint(py)), packed_fade, stable_seed)) {
-                        float b0 = float(c0) * inv_area;
-                        float b1 = float(c1) * inv_area;
-                        float b2 = 1.0 - b0 - b1;
-                        float depth = z0 * b0 + z1 * b1 + z2 * b2;
-                        if (depth > 0.0 && depth <= 1.0) {
-                            InterlockedMax(vis64[row_off + uint(px)], packVis64(depth, vis_id));
-                        }
+                    float b0 = float(c0) * inv_area;
+                    float b1 = float(c1) * inv_area;
+                    float b2 = 1.0 - b0 - b1;
+                    float depth = z0 * b0 + z1 * b1 + z2 * b2;
+                    if (depth > 0.0 && depth <= 1.0) {
+                        InterlockedMax(vis64[row_off + uint(px)], packVis64(depth, vis_id));
                     }
                 }
                 c0 += dx0;

@@ -256,10 +256,9 @@ impl MeshAcc {
             indices: self.indices,
             bounds_center: [0.0; 3],
             bounds_radius: 0.0,
-            flags: engine_assets::MeshFlags::NONE,
-            clod_streams: None,
-            clod_paging: None,
-            pages_path: None,
+            flags: engine_assets::MeshFlags::DAG_ELIGIBLE
+                | engine_assets::MeshFlags::ALLOW_VOXEL_FALLBACK
+                | engine_assets::MeshFlags::UV_BAKED_VERTEX_ATTRS,
             plant: None,
         };
         m.compute_bounds();
@@ -575,7 +574,23 @@ pub fn generate_conifer_assembly(recipe: &FoliageRecipe) -> GeneratedFoliageAsse
             snow_cls,
         );
         let mut bm = acc.finish(&format!("{}_asm_{label}", recipe.name));
-        skin_foliage_mesh(&mut bm);
+        // Bough base `(x == 0)` stays anchored to bone 0 (identity) so `BoneSocketAttachment` locks
+        // it cleanly onto its parent trunk bone `pl.bone_index`, while outer needle tips blend smoothly
+        // onto a secondary bough bone for gentle independent tip flutter!
+        let max_x = bm.positions.iter().map(|p| p[0].max(0.0)).fold(0.25f32, f32::max);
+        bm.joints.reserve(bm.positions.len());
+        bm.weights.reserve(bm.positions.len());
+        let tip_bone: u16 = match label {
+            "bough_lo" => 5,
+            "bough_mid" => 9,
+            _ => 4,
+        };
+        for &p in &bm.positions {
+            let t = (p[0] / max_x).clamp(0.0, 1.0);
+            let w_tip = (t * t * 0.45).clamp(0.0, 0.45);
+            bm.joints.push([0, tip_bone, 0, 0]);
+            bm.weights.push([1.0 - w_tip, w_tip, 0.0, 0.0]);
+        }
         part_meshes.push(bm);
     }
 

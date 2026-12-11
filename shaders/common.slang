@@ -35,7 +35,7 @@ struct GpuMeshTableEntry {
     uint64_t skin_verts_bda;    // 0 if static / unskinned
     uint64_t index_bda;
     uint64_t cluster_asset_bda; // 0 if traditional VS/FS mesh
-    uint     mesh_flags;        // bit 0: INDEX_U16, bit 1: FOLIAGE_VOXEL_DAG
+    uint     mesh_flags;        // bit 0: MESH_FLAG_INDEX_U16, bit 1: MESH_FLAG_VOXEL_DAG
     uint     index_count;
 };
 
@@ -61,11 +61,13 @@ struct GpuCamera {
     float4 sky_and_exposure;   // xyz: zenith tint, w: exposure_ev
     uint4 screen_and_counts;   // x: width, y: height, z: light_count, w: frame_index
     float4 jitter_and_flags;   // xy: jitter_uv, z: taa_blend, w: denoise_mode
-    float4 scene_origin_delta; // xyz: (camera_world_pos - persistent_scene_origin), w: max_bvh_depth
-    uint64_t mesh_table_bda;   // Persistent `GpuMeshTableEntry[4096]`
-    uint64_t prev_models_bda;  // Dynamic-only `GpuPrevModel[]`
-    uint64_t page_residency_bda;// Streaming `.pages` unit residency bitmask (`uint[1024]`)
-    uint64_t svt_page_table_bda;// Real collision-free mip-pyramid SVT Page Table (`u32[65536]`)
+    float4 scene_origin_delta;    // xyz: (camera_world_pos - persistent_scene_origin), w: max_bvh_depth
+    float4 shadow_cascade_params; // x: near_half_m, y: far_half_m, z: near_err_m, w: far_err_m
+    uint64_t mesh_table_bda;      // Persistent `GpuMeshTableEntry[4096]`
+    uint64_t prev_models_bda;     // Dynamic-only `GpuPrevModel[]`
+    uint64_t svt_page_table_bda;  // Real collision-free mip-pyramid SVT Page Table (`u32[65536]`)
+    uint primary_shadow_light_idx;// Explicit `lights[]` index for primary shadow caster (`0xFFFFFFFF` = none)
+    uint camera_flags;            // Camera control bits
 };
 
 struct GpuLight {
@@ -118,9 +120,57 @@ struct GpuInstancePatch {
     GpuDrawInstance inst;
 };
 
-static const uint INST_FLAG_TOMBSTONE   = 1u << 31;
-static const uint INST_FLAG_CLUSTER_LOD = 1u << 24;
-static const uint MESH_FLAG_INDEX_U16   = 1u << 0;
+static const uint INST_FLAG_FOLIAGE          = 1u << 0;
+static const uint INST_FLAG_WATER            = 1u << 1;
+static const uint INST_FLAG_HLOD_PROXY       = 1u << 3;
+static const uint INST_FLAG_CAST_SHADOW_NEAR = 1u << 4;
+static const uint INST_FLAG_CAST_SHADOW_FAR  = 1u << 5;
+static const uint INST_FLAG_CLUSTER_LOD      = 1u << 24;
+static const uint INST_FLAG_TOMBSTONE        = 1u << 31;
+static const uint MESH_FLAG_INDEX_U16        = 1u << 0;
+static const uint MESH_FLAG_VOXEL_DAG        = 1u << 1;
+
+// Shared `cluster_args_buf` (`uint[144]`, 576B) word offsets matching `snapshot.rs::cluster_args`!
+static const uint CARGS_BVH_PING_A              = 0u;
+static const uint CARGS_BVH_PING_B              = 4u;
+static const uint CARGS_BVH_PASS2_A             = 8u;
+static const uint CARGS_BVH_PASS2_B             = 12u;
+static const uint CARGS_CAND_PASS1              = 16u;
+static const uint CARGS_CAND_PASS2              = 20u;
+static const uint CARGS_HW_TRI_PASS1            = 24u;
+static const uint CARGS_HW_TRI_PASS2            = 28u;
+static const uint CARGS_HW_BRICK_PASS1          = 32u;
+static const uint CARGS_HW_BRICK_PASS2          = 36u;
+static const uint CARGS_SHADOW_NEAR_TRI         = 40u;
+static const uint CARGS_SHADOW_FAR_TRI          = 44u;
+static const uint CARGS_STAT_BVH_NODES_VISITED  = 48u;
+static const uint CARGS_STAT_GROUPS_SELECTED    = 49u;
+static const uint CARGS_STAT_TRI_CLUSTERS_P1    = 50u;
+static const uint CARGS_STAT_CLUSTERS_HIZ_CULLED= 51u;
+static const uint CARGS_STAT_CLUSTERS_RECOVERED = 52u;
+static const uint CARGS_STAT_HW_BRICKS          = 53u;
+static const uint CARGS_STAT_MAIN_TRIS          = 54u;
+static const uint CARGS_STAT_SHADOW_TRIS        = 55u;
+static const uint CARGS_STAT_SHADOW_NEAR_CL     = 56u;
+static const uint CARGS_STAT_SHADOW_FAR_CL      = 57u;
+static const uint CARGS_STAT_SW_BRICKS          = 58u;
+static const uint CARGS_STAT_SHADOW_BRICKS      = 59u;
+static const uint CARGS_STAT_SHADED_PIXELS      = 60u;
+static const uint CARGS_STAT_SW_BRICK_EARLY_Z   = 61u;
+static const uint CARGS_STAT_SW_BRICK_TRACED_PX = 62u;
+static const uint CARGS_STAT_VOXEL_CLUSTERS     = 63u;
+static const uint CARGS_SW_BRICK_PASS1          = 64u;
+static const uint CARGS_SW_BRICK_PASS2          = 68u;
+static const uint CARGS_SHADOW_FAR_BRICK        = 72u;
+static const uint CARGS_HW_BRICK_SCATTER_P1     = 82u;
+static const uint CARGS_HW_BRICK_SCATTER_P2     = 86u;
+static const uint CARGS_STAT_ROOT_EARLY_TERM_CL = 90u;
+static const uint CARGS_SW_TRI_PASS1            = 92u;
+static const uint CARGS_SW_TRI_PASS2            = 96u;
+static const uint CARGS_STAT_SW_TRI_CLUSTERS    = 100u;
+static const uint CARGS_BVH_DEFERRED            = 112u;
+static const uint CARGS_STAT_BVH_HIZ_CULLED     = 116u;
+static const uint CARGS_SHADOW_NEAR_BRICK       = 128u;
 
 uint instFlags(GpuDrawInstance inst)        { return inst.flags_and_skin & 0xFFFFu; }
 uint instSkinCount(GpuDrawInstance inst)    { return (inst.flags_and_skin >> 16u) & 0xFFu; }
@@ -200,13 +250,6 @@ void unpackSkinVertex(uint64_t skin_verts_bda, uint v_idx, out uint4 out_joints,
         float((sv.weights_u8x4 >> 16u) & 0xFFu),
         float((sv.weights_u8x4 >> 24u) & 0xFFu)
     ) * (1.0 / 255.0);
-}
-
-/// Check live streaming `.pages` residency bitmask (ancestor-closed DAG gating!).
-bool isPageUnitResident(GpuCamera cam, uint page_unit_id) {
-    if (page_unit_id == 0xFFFFFFFFu || cam.page_residency_bda == 0) return true;
-    uint word = ((uint*)cam.page_residency_bda)[(page_unit_id >> 5u) & 1023u];
-    return (word & (1u << (page_unit_id & 31u))) != 0u;
 }
 
 static const uint TAG_VOXEL_FOLIAGE = 1u << 28;
@@ -426,12 +469,7 @@ struct GpuVisFrameDesc {
 // =============================================================================
 // Official UE 5.7+ Unified Mixed Tri+Voxel Cluster DAG + 8-Way Spatial BVH ABI
 // =============================================================================
-static const uint GROUP_FLAG_RESIDENT          = 1u << 0;
-static const uint GROUP_FLAG_VOXEL_REPLACEMENT = 1u << 1;
-
-static const uint MESHLET_FLAG_SKINNED       = 1u << 0;
-static const uint MESHLET_FLAG_ROOT_FALLBACK = 1u << 1;
-static const uint MESHLET_FLAG_VOXEL_BRICKS  = 1u << 2;
+static const uint MESHLET_FLAG_VOXEL_BRICKS = 1u << 0;
 
 static const uint MESH_ROW_GROUPS  = 32768u;
 static const uint BVH_FANOUT       = 8u;
@@ -451,17 +489,13 @@ struct GpuBvhNode {
     uint _pad0;
 };
 
-// 48-byte GPU Cluster Group
+// Slim 32-byte GPU Cluster Group (`NDAG` v9)
 struct GpuClusterGroup {
     float4 bounds_sphere;
     float geometric_error;
     float parent_error;
     uint first_cluster;
     uint cluster_count;
-    uint lod_level;
-    uint page_unit_id;
-    uint flags;
-    uint finer_group_hint;
 };
 
 // 96-byte Unified Cluster (Triangle Meshlet OR Voxel Brick Cluster!) + `ClusterBoneInfluences`
@@ -502,12 +536,12 @@ struct GpuVoxelCell {
     uint exposed_mask;         // bits 0..5: exposed6, 6..13: coverage_u8, 14..22: uv.x q9, 23..31: uv.y q9
 };
 
-// 96-byte per-asset GPU Cluster DAG descriptor table
+// 96-byte per-asset GPU Cluster DAG descriptor table (`NDAG` v9)
+// Vertices are fetched via `mesh.vertex_bda`; contiguous root groups enable O(1) root early-termination!
 struct GpuClusterAsset {
     uint64_t bvh_bda;
     uint64_t groups_bda;
     uint64_t meshlets_bda;
-    uint64_t vertices_bda;
     uint64_t meshlet_verts_bda;
     uint64_t meshlet_tris_bda;
     uint64_t bricks_bda;
@@ -518,7 +552,9 @@ struct GpuClusterAsset {
     uint meshlet_count;
     uint bvh_depth;
     uint voxel_cluster_count;
-    uint _pad0;
+    uint root_group_start;
+    uint root_group_count;
+    float root_max_error;
 };
 
 // Exact 3×3 inverse (matching UE `VoxelInverse` for brick ray-space & `ReconstructVoxel` velocity!)
@@ -740,22 +776,41 @@ bool sphereVisibleFrustum(GpuCamera cam, float3 center_rel, float radius) {
     return true;
 }
 
-// Stochastic per-pixel hash dither for pop-free Triangle Meshlet <-> 4×4×4 Sparse Voxel Brick LOD fade!
-uint hashPixelLod(uint2 pixel, uint inst) {
-    uint v = pixel.x * 0x1f123bb5u ^ pixel.y * 0x05491333u ^ (inst * 0x9e3779b9u);
-    v ^= v >> 16u;
-    v *= 0x7feb352du;
-    v ^= v >> 15u;
-    v *= 0x846ca68bu;
-    return v ^ (v >> 16u);
-}
-
-bool coversLodDither(uint2 pixel, uint packed_fade, uint inst) {
-    if (packed_fade == 0xFFFF0000u) return true;
-    float lo = float(packed_fade & 0xFFFFu) / 65535.0;
-    float hi = float(packed_fade >> 16u) / 65535.0;
-    float s = (float(hashPixelLod(pixel, inst) & 0xFFFFu) + 0.5) / 65536.0;
-    return s >= lo && s < hi;
+// Conservative clip-space screen extent of an AABB enclosing `(center_rel, radius)`.
+// Returns `false` if any corner crosses/sits behind the near clip plane (`clip.w <= 0.1`),
+// guaranteeing that SW rasterizers NEVER receive near-plane-straddling or oversized primitives!
+bool projectSphereScreenExtent(
+    GpuCamera cam,
+    float3 center_rel,
+    float radius,
+    out float out_max_px,
+    out float out_min_w
+) {
+    float2 ndc_lo = float2(1e10, 1e10);
+    float2 ndc_hi = float2(-1e10, -1e10);
+    float min_w = 1e30;
+    [unroll]
+    for (uint k = 0u; k < 8u; ++k) {
+        float3 sgn = float3(
+            (k & 1u) != 0u ? 1.0 : -1.0,
+            (k & 2u) != 0u ? 1.0 : -1.0,
+            (k & 4u) != 0u ? 1.0 : -1.0
+        );
+        float4 clip = mul(cam.view_proj, float4(center_rel + sgn * radius, 1.0));
+        if (clip.w <= 0.1) {
+            out_max_px = 1e10;
+            out_min_w = 0.0;
+            return false;
+        }
+        min_w = min(min_w, clip.w);
+        float2 ndc = clip.xy / clip.w;
+        ndc_lo = min(ndc_lo, ndc);
+        ndc_hi = max(ndc_hi, ndc);
+    }
+    float2 ext_px = (ndc_hi - ndc_lo) * 0.5 * float2(cam.screen_and_counts.xy);
+    out_max_px = max(ext_px.x, ext_px.y);
+    out_min_w = min_w;
+    return true;
 }
 
 // Shared Reverse-Z Hi-Z Occlusion test usable by BVH8 node culling AND per-cluster culling!

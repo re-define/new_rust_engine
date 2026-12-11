@@ -56,7 +56,7 @@ void ms_main(
     float4x4 model = instModelRel(inst, cam);
     float4x4 svp = (pc.cascade_idx == 0u) ? cam.shadow_view_proj : cam.shadow_view_proj_far;
     uint skin_cnt = instSkinCount(inst);
-    VertexData* raw_verts = (VertexData*)asset.vertices_bda;
+    VertexData* raw_verts = (VertexData*)mesh.vertex_bda;
     uint* m_verts = (uint*)asset.meshlet_verts_bda;
     uint* m_tris = (uint*)asset.meshlet_tris_bda;
 

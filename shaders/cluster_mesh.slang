@@ -64,7 +64,7 @@ void ms_main(
 
     float4x4 model = instModelRel(inst, cam);
     uint skin_cnt = instSkinCount(inst);
-    VertexData* raw_verts = (VertexData*)asset.vertices_bda;
+    VertexData* raw_verts = (VertexData*)mesh.vertex_bda;
     uint* m_verts = (uint*)asset.meshlet_verts_bda;
     uint* m_tris = (uint*)asset.meshlet_tris_bda;
 
@@ -102,7 +102,7 @@ void ms_main(
         uint packed = m_tris[m.triangle_offset + t];
         tris[t] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
         ClusterPrimOut po;
-        po.vis_meta = uint4(packVisDagTri(pc.pass_bit, slot, t), stable_seed, inst.material_idx, job.z);
+        po.vis_meta = uint4(packVisDagTri(pc.pass_bit, slot, t), stable_seed, inst.material_idx, 0u);
         prims[t] = po;
     }
 }

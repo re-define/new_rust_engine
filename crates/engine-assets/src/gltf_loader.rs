@@ -444,15 +444,11 @@ pub fn load_gltf_scene_with_options(
                 bounds_center: [0.0; 3],
                 bounds_radius: 0.0,
                 flags: if skin_as_foliage {
-                    crate::types::MeshFlags::EXPLICIT_SET
-                        | crate::types::MeshFlags::DAG_ELIGIBLE
-                        | crate::types::MeshFlags::FOLIAGE_VOXEL_DAG
+                    crate::types::MeshFlags::DAG_ELIGIBLE
+                        | crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK
                 } else {
-                    crate::types::MeshFlags::EXPLICIT_SET | crate::types::MeshFlags::DAG_ELIGIBLE
+                    crate::types::MeshFlags::DAG_ELIGIBLE
                 },
-                clod_streams: None,
-                clod_paging: None,
-                pages_path: None,
                 plant: None,
             };
             if skin_as_foliage && asset.joints.is_empty() {
