@@ -7,8 +7,8 @@
 //    branches & slashing VGPR register pressure for maximum GPU wave occupancy!
 // 2. Slim 16 B/px GBuffer Output (`GBuf_Albedo` + `GBuf_Normal` with Octahedral Normal + exact SGGX
 //    `ndf_alpha` in `.w`, deleting `GBuf_WorldPos` entirely -> 60% bandwidth cut!).
-// 3. Data-driven `GpuMaterialParamCollection` (`vf.mpc_bda`) replacing hardcoded biome constants!
-// 4. Hardware `BC7_SRGB` / `BC7_UNORM` / `BC5_UNORM` sampling + GPU-deduplicated SVT feedback!
+// 3. Scene-agnostic double-buffered `GpuWorldSurfaceParams` (`vf.world_surface_bda`) — zero hardcoded biome hacks!
+// 4. Hardware `BC7_SRGB` / `BC7_UNORM` / `BC5_UNORM` compressed SVT sampling + GPU-deduplicated feedback!
 import common;
 import virtual_texture;
 
@@ -17,11 +17,9 @@ struct MaterialResolvePush {
     uint width;
     uint height;
     uint max_shaded_pixels;
-    uint bin_id;
     uint out_albedo_u;
     uint out_normal_u;
     uint out_motion_u;
-    uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<MaterialResolvePush> pc;
@@ -106,13 +104,14 @@ AnalyticBary computeAnalyticBary(float4 c0, float4 c1, float4 c2, float2 pixel_n
     return o;
 }
 
-/// Official UE `DeformLocalNaniteVertex` with dual Current + Previous bone transforms for exact skeletal velocity!
+/// Official UE `DeformLocalNaniteVertex` with dual Current + Previous transforms for exact velocity!
 void skinVertexDual(
     GpuVisFrameDesc vf,
     GpuDrawInstance inst,
     GpuMeshTableEntry mesh,
     GpuMaterial mat,
     GpuCamera cam,
+    GpuWorldSurfaceParams ws,
     uint v_idx,
     VertexData v,
     out float3 out_pos,
@@ -147,11 +146,15 @@ void skinVertexDual(
             plp = mul(psm, float4(v.pos, 1.0)).xyz;
         }
     }
-    if ((instFlags(inst) & 2u) != 0u && (mat.extra_slots.w & 2u) == 0u) {
-        float t = cam.camera_world_pos.w;
-        float wave = sin(v.uv.y * 28.0 - t * 9.0 + v.uv.x * 6.0) * 0.045;
-        lp += ln * wave;
-        plp += ln * wave;
+    // Generic data-driven UV-flow surface displacement (evaluates both `t` and `t - dt` for exact motion vectors!)
+    if (uint(round(mat.pbr_params.w)) == SHADING_WATER && mat.custom_vec1.w > 0.0) {
+        float t_cur = cam.camera_world_pos.w * mat.custom_vec1.x;
+        float t_prev = (cam.camera_world_pos.w - ws.weather_and_globals.w) * mat.custom_vec1.x;
+        float flow_spd = mat.custom_vec1.z;
+        float wave_cur = sin(v.uv.y * 28.0 - t_cur * flow_spd + v.uv.x * 6.0) * mat.custom_vec1.w;
+        float wave_prev = sin(v.uv.y * 28.0 - t_prev * flow_spd + v.uv.x * 6.0) * mat.custom_vec1.w;
+        lp += ln * wave_cur;
+        plp += ln * wave_prev;
     }
     out_pos = lp;
     out_prev_pos = plp;
@@ -181,26 +184,12 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     uint pass_bit = (vis_id >> 29u) & 1u;
 
     GpuCamera cam = *(GpuCamera*)vf.camera_bda;
-    GpuMaterialParamCollection mpc = *(GpuMaterialParamCollection*)vf.mpc_bda;
+    GpuWorldSurfaceParams ws = *(GpuWorldSurfaceParams*)vf.world_surface_bda;
     uint frame_idx = cam.screen_and_counts.w;
-    float svt_mip_bias = mpc.misc_globals.z;
+    float svt_mip_bias = ws.weather_and_globals.z;
 
     float2 inv_screen = 1.0 / float2(pc.width, pc.height);
     float2 pixel_ndc = (float2(px) + 0.5) * inv_screen * 2.0 - 1.0;
-
-    // Cartoon Outline Hull Sentinel (compiled ONLY into `SHADING_EMITTER` PSO!)
-    if (SHADING_BIN == SHADING_EMITTER && kind == VIS_KIND_OUTLINE) {
-        float4 wp4 = mul(cam.inv_view_proj, float4(pixel_ndc, rev_z_depth, 1.0));
-        float3 wp = wp4.xyz / max(abs(wp4.w), 1e-6);
-        float4 cur_c = mul(cam.view_proj, float4(wp, 1.0));
-        float4 prev_c = mul(cam.prev_view_proj, float4(wp, 1.0));
-        float2 vel = ((cur_c.xy / max(abs(cur_c.w), 1e-5) + cam.jitter_and_flags.xy)
-                   -  (prev_c.xy / max(abs(prev_c.w), 1e-5))) * 0.5;
-        gStorageImages[pc.out_albedo_u][px] = packGbufAlbedo(float3(0.02, 0.02, 0.03), SHADING_EMITTER, 0.0);
-        gStorageImages[pc.out_normal_u][px] = packGbufNormal(float3(0.0, 1.0, 0.0), 0.9, false, 0.0);
-        gStorageImages[pc.out_motion_u][px] = float4(vel, 0.0, 0.0);
-        return;
-    }
 
     // Decode exact primitive/brick from canonical 64-bit Visibility Buffer!
     uint inst_idx = 0u;
@@ -355,9 +344,9 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         VertexData v2 = raw_verts[i2];
 
         float3 lp0, plp0, ln0, lp1, plp1, ln1, lp2, plp2, ln2;
-        skinVertexDual(vf, inst, mesh, mat, cam, i0, v0, lp0, plp0, ln0);
-        skinVertexDual(vf, inst, mesh, mat, cam, i1, v1, lp1, plp1, ln1);
-        skinVertexDual(vf, inst, mesh, mat, cam, i2, v2, lp2, plp2, ln2);
+        skinVertexDual(vf, inst, mesh, mat, cam, ws, i0, v0, lp0, plp0, ln0);
+        skinVertexDual(vf, inst, mesh, mat, cam, ws, i1, v1, lp1, plp1, ln1);
+        skinVertexDual(vf, inst, mesh, mat, cam, ws, i2, v2, lp2, plp2, ln2);
 
         float3 wp0 = mul(inst_model, float4(lp0, 1.0)).xyz;
         float3 wp1 = mul(inst_model, float4(lp1, 1.0)).xyz;
@@ -391,7 +380,9 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         vel = ((cur_c.xy / max(abs(cur_c.w), 1e-5) + cam.jitter_and_flags.xy)
             -  (prev_c.xy / max(abs(prev_c.w), 1e-5))) * 0.5;
 
-        if ((SHADING_BIN == SHADING_PBR || SHADING_BIN == SHADING_TOON) && mat.tex_slots.y != 0xFFFFFFFFu) {
+        if ((SHADING_BIN == SHADING_PBR || SHADING_BIN == SHADING_TOON)
+            && (mat.extra_slots.w & MAT_FLAG_UV_LUT) != 0u
+            && mat.tex_slots.y != 0xFFFFFFFFu) {
             float3 pa0, pa1, pa2;
             float2 pr0, pr1, pr2;
             vtLoadPalette(vf.vt_table_bda, mat.tex_slots.y, int(round(v0.uv.x)), pa0, pr0);
@@ -403,88 +394,118 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     }
 
     // =========================================================================
-    // Compile-Time Specialized Per-Bin Material Evaluation (Zero Cross-Bin Bloat!)
+    // Compile-Time Specialized Generic Data-Driven Material Evaluation
     // =========================================================================
     float3 albedo = mat.base_color.rgb * tint.rgb;
     float roughness = clamp(mat.pbr_params.y, 0.08, 0.98);
     float metallic = saturate(mat.pbr_params.x);
-    bool alpine_biome = (mat.extra_slots.w & 2u) != 0u;
+    uint mat_flags = mat.extra_slots.w;
     float3 abs_wp = world_pos + cam.camera_world_pos.xyz;
+    uint out_shading = SHADING_BIN;
+
+    // Two-sided normal orientation for PBR/Toon triangle surfaces (Foliage uses symmetric two-sided BRDF!)
+    if ((SHADING_BIN == SHADING_PBR || SHADING_BIN == SHADING_TOON)
+        && !is_voxel_brick
+        && (mat_flags & MAT_FLAG_DOUBLE_SIDED) != 0u
+        && dot(wn, -world_pos) < 0.0) {
+        wn = -wn;
+    }
 
     if (SHADING_BIN == SHADING_TERRAIN) {
-        if (alpine_biome) {
+        if ((mat_flags & MAT_FLAG_TRIPLANAR_LAYERS) != 0u) {
             float3 tw = pow(abs(wn), float3(4.0, 4.0, 4.0));
             tw /= max(tw.x + tw.y + tw.z, 1e-4);
-            float rock_scale   = mpc.terrain_scales.x;
-            float ground_scale = mpc.terrain_scales.y;
-            float snow_scale   = mpc.terrain_scales.z;
+            float base_scale   = ws.triplanar_scales.x;
+            float ground_scale = ws.triplanar_scales.y;
+            float coat_scale   = ws.triplanar_scales.z;
+            float strata_scale = ws.triplanar_scales.w;
 
-            float3 base_rock = (mat.tex_slots.x != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf, cam, mat.tex_slots.x, abs_wp, ddx_wp, ddy_wp, tw, rock_scale, px, frame_idx, svt_mip_bias, 3u)
-                : float3(0.24, 0.25, 0.28);
-            float3 snow_col = (mat.extra_slots.x != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.x, abs_wp, ddx_wp, ddy_wp, tw, snow_scale, px, frame_idx, svt_mip_bias, 4u)
-                : float3(0.84, 0.88, 0.94);
-            float3 red_cliff = (mat.extra_slots.y != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.y, abs_wp, ddx_wp, ddy_wp, tw, rock_scale * 0.9, px, frame_idx, svt_mip_bias, 5u)
-                : float3(0.46, 0.14, 0.10);
-            float3 forest_col = (mat.extra_slots.z != 0xFFFFFFFFu)
+            float3 base_col = (mat.tex_slots.x != 0xFFFFFFFFu)
+                ? vtSampleTriplanarGrad(vf, cam, mat.tex_slots.x, abs_wp, ddx_wp, ddy_wp, tw, base_scale, px, frame_idx, svt_mip_bias, 3u)
+                : float3(0.26, 0.27, 0.30);
+            float3 coat_col = (mat.extra_slots.x != 0xFFFFFFFFu)
+                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.x, abs_wp, ddx_wp, ddy_wp, tw, coat_scale, px, frame_idx, svt_mip_bias, 4u)
+                : float3(0.86, 0.89, 0.94);
+            float3 strata_col = (mat.extra_slots.y != 0xFFFFFFFFu)
+                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.y, abs_wp, ddx_wp, ddy_wp, tw, strata_scale, px, frame_idx, svt_mip_bias, 5u)
+                : base_col;
+            float3 ground_col = (mat.extra_slots.z != 0xFFFFFFFFu)
                 ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.z, abs_wp, ddx_wp, ddy_wp, tw, ground_scale, px, frame_idx, svt_mip_bias, 6u)
-                : float3(0.14, 0.17, 0.11);
+                : base_col;
 
             float macro_n = fbm2(abs_wp.xz * 0.0042 + float2(3.1, 7.4));
             float detail_n = fbm2(abs_wp.xz * 0.028 + float2(abs_wp.y * 0.015, 0.0));
             float strata_n = sin(abs_wp.y * 0.085 + macro_n * 5.2) * 0.5 + 0.5;
-            float cliff_mask = smoothstep(0.50, 0.86, 1.0 - wn.y);
-            float red_vein = cliff_mask
+
+            float steep_mask = smoothstep(ws.strata_mask_params.z, ws.strata_mask_params.w, 1.0 - wn.y);
+            float strata_mask = steep_mask
                 * smoothstep(0.32, 0.68, macro_n * 0.65 + strata_n * 0.35)
-                * smoothstep(14.0, 56.0, abs_wp.y);
-            float3 rock_albedo = lerp(
-                base_rock * float3(0.68, 0.72, 0.78),
-                red_cliff * mpc.cliff_tint_wetness.rgb,
-                red_vein * mpc.terrain_snow.z
-            );
-            float slope_flat = smoothstep(0.64, 0.88, wn.y);
-            float forest_mask = slope_flat * (1.0 - smoothstep(145.0, 235.0, abs_wp.y));
-            float shore_mask = (1.0 - smoothstep(0.5, 4.5, abs_wp.y)) * smoothstep(0.45, 0.85, wn.y);
-            float3 ground_albedo = lerp(rock_albedo, forest_col * float3(0.68, 0.74, 0.62), forest_mask * 0.85);
-            ground_albedo = lerp(ground_albedo, base_rock * float3(0.55, 0.52, 0.48), shore_mask * 0.65);
+                * smoothstep(ws.strata_mask_params.x, ws.strata_mask_params.y, abs_wp.y)
+                * saturate(ws.strata_tint_strength.w);
+            float3 rock_albedo = lerp(base_col * 0.72, strata_col * ws.strata_tint_strength.rgb, strata_mask);
 
-            float alt_snow = smoothstep(mpc.terrain_scales.w, mpc.terrain_snow.x, abs_wp.y + (macro_n - 0.5) * 52.0);
-            float slope_thresh = lerp(0.86, 0.64, alt_snow);
-            float snow_crag = smoothstep(slope_thresh - 0.08, slope_thresh + 0.09, wn.y + (detail_n - 0.5) * 0.28);
-            float valley_snow = smoothstep(0.80, 0.94, wn.y)
-                * smoothstep(0.28, 0.62, detail_n + 0.16 * macro_n)
-                * smoothstep(1.8, 5.5, abs_wp.y)
-                * (1.0 - smoothstep(18.0, 42.0, abs_wp.y));
-            float snow_mask = saturate(max(snow_crag * smoothstep(28.0, 66.0, abs_wp.y), valley_snow * 0.84) * mpc.terrain_snow.y);
+            float slope_flat = smoothstep(ws.ground_mask_params.z, ws.ground_mask_params.w, wn.y);
+            float ground_mask = slope_flat
+                * (1.0 - smoothstep(ws.ground_mask_params.x, ws.ground_mask_params.y, abs_wp.y));
+            float3 blended = lerp(rock_albedo, ground_col * ws.ground_tint_prop_alt.rgb, ground_mask * 0.85);
 
-            albedo = lerp(ground_albedo, snow_col * mpc.snow_tint_rough.rgb, snow_mask) * tint.rgb;
-            roughness = lerp(lerp(0.86, 0.72, red_vein), mpc.snow_tint_rough.w, snow_mask);
-            metallic = 0.02;
+            // Sample terrain ORM triplanarly when authored (R=AO, G=Roughness, B=Metallic)
+            if (mat.tex_slots.w != 0xFFFFFFFFu) {
+                float4 orm = vtSampleTriplanarLinearGrad(vf, cam, mat.tex_slots.w, abs_wp, ddx_wp, ddy_wp, tw, base_scale, px, frame_idx, svt_mip_bias, 8u);
+                blended *= lerp(1.0, orm.r, 0.55);
+                roughness = clamp(roughness * orm.g, 0.10, 0.98);
+                metallic = saturate(metallic * orm.b);
+            }
+
+            float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
+            float coat_mask = 0.0;
+            if (coat_cov > 0.001) {
+                float alt_span = max(ws.coat_altitude.y - ws.coat_altitude.x, 1.0);
+                float alt_coat = smoothstep(ws.coat_altitude.x, ws.coat_altitude.y, abs_wp.y + (macro_n - 0.5) * alt_span * 0.35);
+                float slope_thresh = lerp(0.86, 0.64, alt_coat);
+                float high_coat = smoothstep(slope_thresh - 0.08, slope_thresh + 0.09, wn.y + (detail_n - 0.5) * 0.28)
+                    * smoothstep(ws.coat_altitude.x * 0.6, ws.coat_altitude.x * 1.45 + 1.0, abs_wp.y);
+                float low_patch = smoothstep(0.80, 0.94, wn.y)
+                    * smoothstep(0.28, 0.62, detail_n + 0.16 * macro_n)
+                    * smoothstep(ws.ground_tint_prop_alt.w, ws.ground_tint_prop_alt.w + 4.0, abs_wp.y)
+                    * (1.0 - smoothstep(ws.coat_altitude.x * 0.4, ws.coat_altitude.x, abs_wp.y));
+                coat_mask = saturate(max(high_coat, low_patch * 0.82) * coat_cov);
+            }
+
+            albedo = lerp(blended, coat_col * ws.coat_tint_rough.rgb, coat_mask) * albedo;
+            roughness = lerp(lerp(roughness, 0.72, strata_mask), ws.coat_tint_rough.w, coat_mask);
 
             if (mat.tex_slots.z != 0xFFFFFFFFu) {
-                float n_str = lerp(mpc.terrain_snow.w, 0.24, snow_mask);
-                wn = vtSampleTriplanarNormalGrad(vf, cam, mat.tex_slots.z, abs_wp, ddx_wp, ddy_wp, wn, tw, rock_scale, n_str, px, frame_idx, svt_mip_bias, 7u);
+                float n_str = lerp(ws.coat_altitude.w, 0.24, coat_mask);
+                wn = vtSampleTriplanarNormalGrad(vf, cam, mat.tex_slots.z, abs_wp, ddx_wp, ddy_wp, wn, tw, base_scale, n_str, px, frame_idx, svt_mip_bias, 7u);
             }
         } else {
             if (mat.tex_slots.x != 0xFFFFFFFFu) {
                 albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
             }
-            float grid = sin(world_pos.x * 1.8) * sin(world_pos.z * 1.8);
-            albedo *= (0.94 + 0.06 * grid);
+            if (mat.tex_slots.w != 0xFFFFFFFFu) {
+                float4 orm = vtSampleLinearGrad(vf, cam, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
+                albedo *= lerp(1.0, orm.r, 0.65);
+                roughness = clamp(roughness * orm.g, 0.08, 0.98);
+                metallic = saturate(metallic * orm.b);
+            }
+            if (mat.tex_slots.z != 0xFFFFFFFFu && !is_voxel_brick) {
+                float3 nmap = vtSampleNormalGrad(vf, cam, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
+                wn = perturbNormalAnalytic(wn, ddx_wp, ddy_wp, ddx_uv, ddy_uv, nmap);
+            }
         }
     } else if (SHADING_BIN == SHADING_FOLIAGE) {
-        if (alpine_biome && mat.tex_slots.x == 0xFFFFFFFFu) {
+        if ((mat_flags & MAT_FLAG_VERTEX_PALETTE) != 0u) {
             float ao_v = is_voxel_brick ? vox_ao : clamp(uv.x, 0.22, 1.0);
             float cls_v = is_voxel_brick ? vox_cls : saturate(uv.y);
-            float3 bark_c = mpc.foliage_bark_frost.rgb;
-            float3 pine_c = mat.base_color.rgb * tint.rgb * (is_voxel_brick ? 0.92 : 1.0);
-            float3 frost_c = lerp(pine_c * 1.20, float3(0.55, 0.63, 0.71), mpc.foliage_bark_frost.w);
-            float3 col = (cls_v < 0.25) ? bark_c : lerp(pine_c, frost_c, smoothstep(0.74, 0.98, cls_v));
-            float var_n = (1.0 - 0.5 * mpc.misc_globals.x) + mpc.misc_globals.x * vnoise2(abs_wp.xz * 0.045);
+            float3 secondary_c = mat.custom_vec0.rgb;
+            float3 primary_c = albedo;
+            float3 tip_c = lerp(primary_c * 1.20, mat.custom_vec1.rgb, saturate(mat.custom_vec0.w));
+            float3 col = (cls_v < 0.25) ? secondary_c : lerp(primary_c, tip_c, smoothstep(0.74, 0.98, cls_v));
+            float var_str = saturate(mat.custom_vec1.w);
+            float var_n = (1.0 - 0.5 * var_str) + var_str * vnoise2(abs_wp.xz * 0.045);
             albedo = col * ao_v * var_n;
-            roughness = lerp(0.80, 0.50, smoothstep(0.74, 0.98, cls_v));
+            roughness = lerp(roughness, max(roughness * 0.65, 0.35), smoothstep(0.74, 0.98, cls_v));
             metallic = 0.0;
         } else {
             if (mat.tex_slots.x != 0xFFFFFFFFu) {
@@ -495,24 +516,30 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
                 albedo *= lerp(1.0, orm.r, 0.65);
                 roughness = clamp(roughness * orm.g, 0.08, 0.98);
             }
-            // Compute Nordic altitude frost from un-perturbed geometric normal BEFORE triangle normal map
-            // so Triangle Meshlets and SGGX Voxel Bricks receive identical snow/frost dusting across the seam!
+            // Evaluate generic top-coat from un-perturbed geometric normal BEFORE normal map so
+            // Triangle Meshlets and SGGX Voxel Bricks receive identical coat dusting across the LOD seam!
             float geo_ny = wn.y;
             if (mat.tex_slots.z != 0xFFFFFFFFu && !is_voxel_brick) {
                 float3 nmap = vtSampleNormalGrad(vf, cam, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
                 wn = perturbNormalAnalytic(wn, ddx_wp, ddy_wp, ddx_uv, ddy_uv, nmap);
             }
-            if (alpine_biome) {
-                float frost_alt = smoothstep(32.0, 96.0, abs_wp.y);
-                float frost_n = vnoise2(abs_wp.xz * 0.09 + float2(abs_wp.y * 0.14, 0.0));
-                float frost_w = frost_alt * smoothstep(0.42, 0.85, geo_ny + (frost_n - 0.5) * 0.28) * mpc.foliage_bark_frost.w;
-                albedo = lerp(albedo, mpc.snow_tint_rough.rgb * 0.88, saturate(frost_w * 0.65));
-                roughness = lerp(roughness, 0.52, saturate(frost_w * 0.65));
+            float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
+            if ((mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
+                float coat_alt = smoothstep(ws.coat_altitude.x * 0.7, ws.coat_altitude.y * 0.55, abs_wp.y);
+                float coat_n = vnoise2(abs_wp.xz * 0.09 + float2(abs_wp.y * 0.14, 0.0));
+                float coat_w = coat_alt * smoothstep(0.42, 0.85, geo_ny + (coat_n - 0.5) * 0.28) * coat_cov;
+                albedo = lerp(albedo, ws.coat_tint_rough.rgb * 0.88, saturate(coat_w * 0.55));
+                roughness = lerp(roughness, ws.coat_tint_rough.w, saturate(coat_w * 0.55));
             }
         }
     } else if (SHADING_BIN == SHADING_WATER) {
-        float t = cam.camera_world_pos.w * mpc.water_deep_speed.w;
-        if (alpine_biome) {
+        // Unified data-driven water model: combines world-space multi-octave wave normals & UV-flow streaks
+        float t = cam.camera_world_pos.w * mat.custom_vec1.x;
+        float world_amp = mat.custom_vec1.y;
+        float flow_spd = mat.custom_vec1.z;
+        float foam_acc = 0.0;
+
+        if (world_amp > 1e-4) {
             float2 p = abs_wp.xz;
             float2 grad = float2(0.0, 0.0);
             float crest = 0.0;
@@ -530,29 +557,31 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             [unroll]
             for (int k = 0; k < 6; ++k) {
                 float ph = dot(p, dirs[k]) * freqs[k] + t * speeds[k];
-                grad += dirs[k] * (cos(ph) * amps[k]);
-                crest += sin(ph) * amps[k];
+                float a = amps[k] * world_amp;
+                grad += dirs[k] * (cos(ph) * a);
+                crest += sin(ph) * a;
             }
             wn = normalize(wn + float3(grad.x, 0.0, grad.y));
-            float foam = smoothstep(0.045, 0.095, crest) * mpc.water_foam_params.w;
-            albedo = lerp(mpc.water_deep_speed.rgb, mpc.water_foam_params.rgb, foam);
-            roughness = lerp(0.07, 0.24, foam);
-            metallic = 0.04;
-        } else {
-            float streak = sin(uv.y * 42.0 - t * 11.0 + sin(uv.x * 16.0) * 1.5);
-            float foam = smoothstep(0.55, 0.95, streak) * 0.75;
-            albedo = lerp(float3(0.03, 0.28, 0.34), float3(0.88, 0.95, 0.98), foam);
-            roughness = lerp(0.08, 0.55, foam);
-            metallic = 0.05;
+            foam_acc = max(foam_acc, smoothstep(0.045 * world_amp, 0.095 * world_amp, crest));
         }
+
+        if (flow_spd > 1e-4) {
+            float streak = sin(uv.y * 42.0 - t * flow_spd + sin(uv.x * 16.0) * 1.5);
+            foam_acc = max(foam_acc, smoothstep(0.55, 0.95, streak));
+        }
+
+        float foam = saturate(foam_acc * mat.custom_vec0.w);
+        albedo = lerp(albedo, mat.custom_vec0.rgb, foam);
+        roughness = lerp(roughness, clamp(roughness + 0.32, 0.20, 0.65), foam);
     } else if (SHADING_BIN == SHADING_EMITTER) {
         if (mat.tex_slots.x != 0xFFFFFFFFu) {
             albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
         }
-        albedo = max(albedo, mat.emissive_and_flags.rgb) * mpc.misc_globals.y;
+        // Direct physical HDR radiance authored in `MaterialAsset.emissive` (zero silent multiplier!)
+        albedo = max(albedo, mat.emissive_and_coat.rgb);
     } else {
         // `SHADING_PBR` or `SHADING_TOON`
-        if (mat.tex_slots.y != 0xFFFFFFFFu && !is_voxel_brick) {
+        if ((mat_flags & MAT_FLAG_UV_LUT) != 0u && mat.tex_slots.y != 0xFFFFFFFFu && !is_voxel_brick) {
             albedo *= pal_albedo;
             roughness = clamp(pal_rm.x, 0.06, 0.98);
             metallic = saturate(pal_rm.y);
@@ -573,17 +602,26 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
                 float3 nmap = vtSampleNormalGrad(vf, cam, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
                 wn = perturbNormalAnalytic(wn, ddx_wp, ddy_wp, ddx_uv, ddy_uv, nmap);
             }
-            if (SHADING_BIN == SHADING_PBR && alpine_biome) {
-                float top_snow = smoothstep(0.64, 0.88, wn.y) * smoothstep(2.0, 20.0, abs_wp.y) * mpc.terrain_snow.y;
-                albedo = lerp(albedo, mpc.snow_tint_rough.rgb * 0.94, top_snow * 0.72);
-                roughness = lerp(roughness, mpc.snow_tint_rough.w, top_snow * 0.72);
+            float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
+            if (SHADING_BIN == SHADING_PBR && (mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
+                float top_coat = smoothstep(0.64, 0.88, wn.y)
+                    * smoothstep(ws.ground_tint_prop_alt.w, ws.weather_and_globals.y, abs_wp.y)
+                    * coat_cov;
+                albedo = lerp(albedo, ws.coat_tint_rough.rgb * 0.94, top_coat * 0.72);
+                roughness = lerp(roughness, ws.coat_tint_rough.w, top_coat * 0.72);
             }
+        }
+        // Honor non-zero authored emissive on PBR/Toon materials without dropping emission!
+        float max_e = max(mat.emissive_and_coat.r, max(mat.emissive_and_coat.g, mat.emissive_and_coat.b));
+        if (max_e > 0.05) {
+            albedo = albedo * 0.25 + mat.emissive_and_coat.rgb;
+            out_shading = SHADING_EMITTER;
         }
     }
 
-    // Global MPC wetness darkening + gloss response (0 when dry)
-    float wet = saturate(mpc.cliff_tint_wetness.w);
-    if (wet > 0.001 && SHADING_BIN != SHADING_EMITTER && SHADING_BIN != SHADING_WATER) {
+    // Global wetness darkening + gloss response (0 when dry)
+    float wet = saturate(ws.weather_and_globals.x);
+    if (wet > 0.001 && out_shading != SHADING_EMITTER && SHADING_BIN != SHADING_WATER) {
         albedo *= lerp(1.0, 0.65, wet);
         roughness = lerp(roughness, 0.14, wet * 0.75);
     }
@@ -593,7 +631,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     float filteredRough = sqrt(saturate(roughness * roughness + specAaR2));
 
     // Write Slim 16 B/px GBuffer (`GBuf_Albedo` + `GBuf_Normal` with Octahedral N & exact SGGX alpha)!
-    gStorageImages[pc.out_albedo_u][px] = packGbufAlbedo(albedo, SHADING_BIN, metallic);
+    gStorageImages[pc.out_albedo_u][px] = packGbufAlbedo(albedo, out_shading, metallic);
     gStorageImages[pc.out_normal_u][px] = packGbufNormal(wn, filteredRough, is_voxel_brick, vox_ndf_alpha);
     gStorageImages[pc.out_motion_u][px] = float4(vel, 0.0, 0.0);
 }

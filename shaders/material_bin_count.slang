@@ -46,14 +46,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             gStorageImages[pc.out_motion_u][px] = float4(0.0, 0.0, 0.0, 0.0);
         } else {
             uint vis_id = uint(v & 0xFFFFFFFFull);
-            uint kind = vis_id >> 30u;
-            bin = SHADING_EMITTER;
-            if (kind != VIS_KIND_OUTLINE) {
-                uint inst_idx = decodeInstanceFromVis(vf, vis_id);
-                GpuDrawInstance inst = ((GpuDrawInstance*)vf.instances_bda)[inst_idx];
-                GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[inst.material_idx];
-                bin = min(uint(round(mat.pbr_params.w)), MATERIAL_BIN_COUNT - 1u);
-            }
+            uint inst_idx = decodeInstanceFromVis(vf, vis_id);
+            GpuDrawInstance inst = ((GpuDrawInstance*)vf.instances_bda)[inst_idx];
+            GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[inst.material_idx];
+            bin = min(uint(round(mat.pbr_params.w)), MATERIAL_BIN_COUNT - 1u);
             has_pixel = true;
         }
     }

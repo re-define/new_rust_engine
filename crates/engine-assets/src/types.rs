@@ -108,11 +108,40 @@ pub enum ShadingModel {
     Terrain = 5,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OutlineMode {
-    Off = 0,
-    Hull = 1,
-    Image = 2,
+/// Explicit, scene-agnostic per-material feature bitflags packed into `GpuMaterial.extra_slots.w`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialFlags(pub u32);
+
+impl MaterialFlags {
+    pub const NONE: Self = Self(0);
+    /// Two-sided geometry: flip geometric normal on backfaces for PBR/Toon; two-sided transmission for Foliage.
+    pub const DOUBLE_SIDED: Self = Self(1 << 0);
+    /// Receive generic world-space environmental top-coat deposition driven by `GpuWorldSurfaceParams`.
+    pub const TOP_COAT: Self = Self(1 << 1);
+    /// Procedural multi-part vertex-palette encoding `(ao, class)` in `uv.xy` (blends `vertex_palette_secondary` / `base_color` / `vertex_palette_tip`).
+    pub const VERTEX_PALETTE: Self = Self(1 << 2);
+    /// 4-layer world-space height/slope/strata triplanar terrain blending driven by `GpuWorldSurfaceParams`.
+    pub const TRIPLANAR_LAYERS: Self = Self(1 << 3);
+    /// Discrete 1D UV-index surface lookup table (`uv_lut_tex`: row 0 = sRGB albedo, row 1 = [_, roughness, metallic, _]).
+    pub const UV_LUT: Self = Self(1 << 4);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl std::ops::BitOr for MaterialFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for MaterialFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -122,20 +151,37 @@ pub struct MaterialAsset {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// Direct linear HDR radiance (no implicit multiplier in shaders).
     pub emissive: [f32; 3],
     pub alpha_cutoff: f32,
-    pub double_sided: bool,
-    pub outline: OutlineMode,
+    pub flags: MaterialFlags,
+    /// Per-material scale on world top-coat deposition (`MaterialFlags::TOP_COAT`).
+    pub coat_strength: f32,
     pub albedo_tex: Option<AssetHandle<TextureAsset>>,
-    pub surface_palette_tex: Option<AssetHandle<TextureAsset>>,
+    /// Generic width-dynamic 2-row discrete UV lookup table texture (`MaterialFlags::UV_LUT`).
+    pub uv_lut_tex: Option<AssetHandle<TextureAsset>>,
     pub normal_tex: Option<AssetHandle<TextureAsset>>,
     pub orm_tex: Option<AssetHandle<TextureAsset>>,
-    /// Extra biome textures (used by Tri-planar Alpine Terrain: A=Snow, B=Red Ironstone Cliff, C=Forest Floor).
+    /// Extra triplanar terrain layer textures (`MaterialFlags::TRIPLANAR_LAYERS`):
+    /// A = top-coat layer, B = steep strata/vein layer, C = flat ground layer.
     pub detail_tex_a: Option<AssetHandle<TextureAsset>>,
     pub detail_tex_b: Option<AssetHandle<TextureAsset>>,
     pub detail_tex_c: Option<AssetHandle<TextureAsset>>,
-    /// Enables Alpine Tri-Planar terrain blending, glacial fjord water ripples, or voxel foliage AO shading.
-    pub alpine_biome: bool,
+    /// Secondary linear color for `MaterialFlags::VERTEX_PALETTE` (e.g. wood/bark when `uv.y < 0.25`).
+    pub vertex_palette_secondary: [f32; 3],
+    /// Tip/highlight linear color for `MaterialFlags::VERTEX_PALETTE` (`uv.y -> 1.0`).
+    pub vertex_palette_tip: [f32; 3],
+    /// Tip color blend weight (`0..1`) for `MaterialFlags::VERTEX_PALETTE`.
+    pub vertex_palette_tip_blend: f32,
+    /// Low-frequency world-space color variation amplitude for `MaterialFlags::VERTEX_PALETTE`.
+    pub vertex_palette_variation: f32,
+    /// Water foam albedo (`ShadingModel::Water`).
+    pub water_foam_color: [f32; 3],
+    /// Water foam blend strength (`ShadingModel::Water`).
+    pub water_foam_strength: f32,
+    /// Generic water wave & flow parameters (`ShadingModel::Water`):
+    /// `[wave_speed, world_wave_amp, uv_flow_speed, uv_disp_amp]`.
+    pub water_wave_params: [f32; 4],
 }
 
 impl Default for MaterialAsset {
@@ -148,16 +194,22 @@ impl Default for MaterialAsset {
             roughness: 0.5,
             emissive: [0.0; 3],
             alpha_cutoff: 0.0,
-            double_sided: false,
-            outline: OutlineMode::Off,
+            flags: MaterialFlags::NONE,
+            coat_strength: 1.0,
             albedo_tex: None,
-            surface_palette_tex: None,
+            uv_lut_tex: None,
             normal_tex: None,
             orm_tex: None,
             detail_tex_a: None,
             detail_tex_b: None,
             detail_tex_c: None,
-            alpine_biome: false,
+            vertex_palette_secondary: [0.15, 0.10, 0.065],
+            vertex_palette_tip: [0.55, 0.63, 0.71],
+            vertex_palette_tip_blend: 0.0,
+            vertex_palette_variation: 0.0,
+            water_foam_color: [0.75, 0.85, 0.90],
+            water_foam_strength: 0.35,
+            water_wave_params: [1.0, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -166,41 +218,43 @@ impl Asset for MaterialAsset {
     const TYPE_NAME: &'static str = "MaterialAsset";
 }
 
-/// 128-byte UE-style `MaterialParameterCollection` (MPC) GPU Uniform Buffer (BDA-addressed).
-/// Replaces hardcoded alpine/biome/water/foliage shader constants with live data-driven parameters!
+/// 128-byte scene-agnostic per-frame World Surface Parameter Collection (`GpuWorldSurfaceParams`).
+/// Double-buffered per frame-in-flight slot in `DynamicFrameBuffers` (zero Frame N-1 overwrite race!).
+/// Drives generic 4-layer triplanar terrain blending, world-space top-coat deposition, global wetness,
+/// SVT residency mip bias, and frame `dt` with zero scene-specific constants in shaders.
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
-pub struct GpuMaterialParamCollection {
-    /// x: rock_triplanar_scale, y: ground_triplanar_scale, z: snow_triplanar_scale, w: snow_altitude_min
-    pub terrain_scales: [f32; 4],
-    /// x: snow_altitude_max, y: snow_coverage_scale, z: cliff_vein_strength, w: normal_strength_rock
-    pub terrain_snow: [f32; 4],
-    /// rgb: snow_tint, w: snow_roughness
-    pub snow_tint_rough: [f32; 4],
-    /// rgb: red_cliff_tint, w: global_wetness (0..1)
-    pub cliff_tint_wetness: [f32; 4],
-    /// rgb: water_deep_color, w: water_wave_speed_scale
-    pub water_deep_speed: [f32; 4],
-    /// rgb: water_foam_color, w: water_foam_strength
-    pub water_foam_params: [f32; 4],
-    /// rgb: foliage_bark_color, w: foliage_frost_blend
-    pub foliage_bark_frost: [f32; 4],
-    /// x: foliage_var_strength, y: emitter_boost, z: svt_residency_mip_bias, w: frame_jitter_seed
-    pub misc_globals: [f32; 4],
+pub struct GpuWorldSurfaceParams {
+    /// x: base_triplanar_scale, y: ground_triplanar_scale, z: coat_triplanar_scale, w: strata_triplanar_scale
+    pub triplanar_scales: [f32; 4],
+    /// x: coat_alt_min, y: coat_alt_max, z: coat_coverage (0 = disabled), w: base_normal_strength
+    pub coat_altitude: [f32; 4],
+    /// rgb: coat_tint, w: coat_roughness
+    pub coat_tint_rough: [f32; 4],
+    /// rgb: strata_tint, w: strata_strength (0 = disabled)
+    pub strata_tint_strength: [f32; 4],
+    /// x: strata_alt_min, y: strata_alt_max, z: strata_slope_min, w: strata_slope_max
+    pub strata_mask_params: [f32; 4],
+    /// x: ground_alt_fade_start, y: ground_alt_fade_end, z: ground_slope_min, w: ground_slope_max
+    pub ground_mask_params: [f32; 4],
+    /// rgb: ground_tint, w: prop_coat_alt_min
+    pub ground_tint_prop_alt: [f32; 4],
+    /// x: global_wetness (0..1), y: prop_coat_alt_max, z: svt_residency_mip_bias, w: delta_time_s
+    pub weather_and_globals: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuMaterialParamCollection>() == 128);
+const _: () = assert!(std::mem::size_of::<GpuWorldSurfaceParams>() == 128);
 
-impl Default for GpuMaterialParamCollection {
+impl Default for GpuWorldSurfaceParams {
     fn default() -> Self {
         Self {
-            terrain_scales: [0.055, 0.085, 0.070, 45.0],
-            terrain_snow: [185.0, 1.0, 0.86, 1.05],
-            snow_tint_rough: [0.92, 0.95, 1.00, 0.34],
-            cliff_tint_wetness: [1.22, 0.50, 0.38, 0.0],
-            water_deep_speed: [0.025, 0.115, 0.165, 1.0],
-            water_foam_params: [0.58, 0.70, 0.78, 0.28],
-            foliage_bark_frost: [0.15, 0.10, 0.065, 0.48],
-            misc_globals: [0.28, 3.2, 0.0, 0.0],
+            triplanar_scales: [0.06, 0.08, 0.07, 0.05],
+            coat_altitude: [0.0, 100.0, 0.0, 1.0],
+            coat_tint_rough: [0.90, 0.90, 0.90, 0.45],
+            strata_tint_strength: [1.0, 1.0, 1.0, 0.0],
+            strata_mask_params: [0.0, 100.0, 0.50, 0.85],
+            ground_mask_params: [100.0, 200.0, 0.65, 0.88],
+            ground_tint_prop_alt: [1.0, 1.0, 1.0, 0.0],
+            weather_and_globals: [0.0, 50.0, 0.0, 1.0 / 60.0],
         }
     }
 }

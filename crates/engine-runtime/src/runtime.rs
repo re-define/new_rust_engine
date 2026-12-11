@@ -261,7 +261,6 @@ impl EngineRuntime {
                 UiCommand::SetShadowsEnabled(v) => self.render_config.enable_shadows = v,
                 UiCommand::SetDenoiseMode(m) => self.render_config.denoise_mode = m,
                 UiCommand::SetTaaEnabled(v) => self.render_config.enable_taa = v,
-                UiCommand::SetOutlinesEnabled(v) => self.render_config.enable_outlines = v,
                 UiCommand::SetDayCycleEnabled(v) => self.day_cycle_enabled = v,
                 UiCommand::SetHourOfDay(h) => self.hour_override = Some(h.rem_euclid(24.0)),
                 UiCommand::ToggleTour(v) => self.tour_enabled = v,
@@ -904,6 +903,7 @@ impl EngineRuntime {
         };
         let snapshot = extract_snapshot(
             self.frame_index,
+            dt,
             &self.world,
             &self.assets,
             camera.clone(),
@@ -1042,9 +1042,6 @@ impl EngineRuntime {
         }
         if tags.contains(EntityTags::CLUSTER_LOD) {
             parts.push("DAG");
-        }
-        if tags.contains(EntityTags::OUTLINE) {
-            parts.push("TOON");
         }
         if parts.is_empty() {
             "STATIC".to_owned()

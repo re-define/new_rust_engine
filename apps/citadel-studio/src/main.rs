@@ -288,7 +288,7 @@ fn run_bake_dags(assets_root: &Path) -> Result<()> {
         for (_, mat) in engine.assets.iter::<MaterialAsset>() {
             let slots: [(Option<_>, TextureUsage); 7] = [
                 (mat.albedo_tex, TextureUsage::Color),
-                (mat.surface_palette_tex, TextureUsage::LutPalette),
+                (mat.uv_lut_tex, TextureUsage::LutPalette),
                 (mat.normal_tex, TextureUsage::NormalMap),
                 (mat.orm_tex, TextureUsage::LinearData),
                 (mat.detail_tex_a, TextureUsage::Color),

@@ -223,10 +223,11 @@ float3 evalSggxFoliageBrdf(
     float3 F = fresnelSchlick(VoH, float3(0.032, 0.032, 0.032));
     float3 spec = min((max(NoL, 0.0) * D * vis) * F, float3(0.18));
 
-    // Shared UE 5.7 `TwoSidedBxDF` forward-scatter subsurface transmission (identical to triangle foliage!)
+    // Shared UE 5.7 `TwoSidedBxDF` forward-scatter subsurface transmission derived from surface albedo!
     float wrap_back = saturate((-NoL + 0.5) / 2.25);
     float scatter = distributionGGXAlpha2(saturate(-VoL), 0.36) * 0.20;
-    float3 trans = albedo * float3(0.55, 0.72, 0.32) * (wrap_back * scatter);
+    float3 trans_tint = saturate(albedo * 1.4 + float3(0.10));
+    float3 trans = albedo * trans_tint * (wrap_back * scatter);
 
     return (diffuse + spec + trans) * lightCol * shadowVis;
 }
@@ -256,11 +257,12 @@ float3 evalBrdfAreaNorm(
         float3 diff = albedo / 3.14159265;
         float3 H = normalize(V + L_spec);
         float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.10 * NdotL;
-        // Identical UE 5.7 `TwoSidedBxDF` forward-scatter subsurface transmission as SGGX Voxel Bricks!
+        // Identical UE 5.7 `TwoSidedBxDF` forward-scatter subsurface transmission derived from surface albedo!
         float VoL = dot(V, L_diff);
         float wrap_back = saturate((-rawNdotL + 0.5) / 2.25);
         float scatter = distributionGGXAlpha2(saturate(-VoL), 0.36) * 0.20;
-        float3 trans = albedo * float3(0.55, 0.72, 0.32) * (wrap_back * scatter);
+        float3 trans_tint = saturate(albedo * 1.4 + float3(0.10));
+        float3 trans = albedo * trans_tint * (wrap_back * scatter);
         return (diff * (NdotL + back) + spec + trans) * lightCol * shadowVis;
     }
 
@@ -446,13 +448,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     // 3. Half-Res HZB GTAO + Bent Normal + Real-Time Physical SkyLight SH + Split-Sum GGX IBL!
     float4 gtao_sample = gTextures[pc.gtao_slot].SampleLevel(gSamplers[3], uv, 0);
     float ao = saturate(gtao_sample.r);
-    // Keep Bent-Normal and SkyLight SH irradiance energy strictly matched between Triangle Meshlets and SGGX Bricks!
-    float3 bent_n = normalize(lerp(N, gtao_sample.gba, (shading == SHADING_FOLIAGE) ? 0.55 : 0.72));
+    float3 bent_n = normalize(lerp(N, gtao_sample.gba, 0.65));
 
     float3 env_diff = evalSkyLightSH(pc.sky_sh_bda, bent_n);
     if (is_sggx) {
-        float3 iso_diff = evalSkyLightSH(pc.sky_sh_bda, normalize(lerp(bent_n, float3(0.0, 1.0, 0.0), 0.18)));
-        env_diff = lerp(env_diff, iso_diff, saturate(ndf_alpha * 0.35));
+        // Exact analytical spherical average of L2 SH irradiance is DC band `sh[0] * Y_00`!
+        float3 iso_sh = max(((float4*)pc.sky_sh_bda)[0].rgb * 0.282095, float3(0.008, 0.010, 0.016));
+        env_diff = lerp(env_diff, iso_sh, saturate(ndf_alpha * 0.35));
     }
 
     float NdotV = max(dot(N, V), 0.004);

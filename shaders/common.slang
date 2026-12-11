@@ -75,12 +75,21 @@ struct GpuLight {
     float4 shape_params;       // x: radius/width, y: height/cos_inner, z: cos_outer/sky_frac, w: two_sided
 };
 
+static const uint MAT_FLAG_DOUBLE_SIDED     = 1u << 0;
+static const uint MAT_FLAG_TOP_COAT         = 1u << 1;
+static const uint MAT_FLAG_VERTEX_PALETTE   = 1u << 2;
+static const uint MAT_FLAG_TRIPLANAR_LAYERS = 1u << 3;
+static const uint MAT_FLAG_UV_LUT           = 1u << 4;
+
+// 112-byte scene-agnostic GPU Material record matching `GpuMaterial` in `snapshot.rs`.
 struct GpuMaterial {
     float4 base_color;         // rgba
     float4 pbr_params;         // x: metallic, y: roughness, z: alpha_cutoff, w: shading_model
-    float4 emissive_and_flags; // rgb: emissive, w: outline_mode
-    uint4 tex_slots;           // x: albedo, y: palette, z: normal_gl, w: orm (R=AO, G=Rough, B=Met)
-    uint4 extra_slots;         // x: detail_a (snow), y: detail_b (red cliff), z: detail_c (forest), w: flags (bit0: double_sided, bit1: alpine_biome)
+    float4 emissive_and_coat;  // rgb: direct linear HDR emissive radiance, w: top-coat strength scale
+    uint4 tex_slots;           // x: albedo, y: uv_lut, z: normal_gl, w: orm (R=AO, G=Rough, B=Met)
+    uint4 extra_slots;         // x: detail_a, y: detail_b, z: detail_c, w: MAT_FLAG_* bitmask
+    float4 custom_vec0;        // Foliage(VERTEX_PALETTE): rgb=secondary_color, w=tip_blend | Water: rgb=foam_color, w=foam_strength
+    float4 custom_vec1;        // Foliage(VERTEX_PALETTE): rgb=tip_color, w=variation       | Water: x=wave_speed, y=world_wave_amp, z=uv_flow_speed, w=uv_disp_amp
 };
 
 // Slim 96-byte persistent `GpuOnly` GPUScene Instance (`224 B -> 96 B`, 57% reduction!)
@@ -200,7 +209,6 @@ bool isPageUnitResident(GpuCamera cam, uint page_unit_id) {
     return (word & (1u << (page_unit_id & 31u))) != 0u;
 }
 
-static const uint TAG_OUTLINE       = 1u << 26;
 static const uint TAG_VOXEL_FOLIAGE = 1u << 28;
 static const uint TAG_EMITTER       = 1u << 31;
 
@@ -231,12 +239,10 @@ struct GpuShadingBinMeta {
 //   kind 0b00: DAG Cluster Meshlet Triangle (pass:1, slot:22 [bit21 = SW micro-tri!], tri:7)
 //   kind 0b01: 4×4×4 Voxel Brick Cell HW/SW (pass:1, soft:1, job:19, b:3, bit:6)
 //   kind 0b10: Traditional Mesh Triangle    (pass:1, trad_slot:13 [8,192 draws], prim:16 [65,536 tris!])
-//   kind 0b11: Cartoon Outline Hull         (inst_idx:30)
 // =============================================================================
 static const uint VIS_KIND_DAG_TRI  = 0u;
 static const uint VIS_KIND_BRICK    = 1u;
 static const uint VIS_KIND_TRAD_TRI = 2u;
-static const uint VIS_KIND_OUTLINE  = 3u;
 static const uint VIS_DAG_SOFT_BIT  = 0x200000u;
 
 uint64_t packVis64(float reverse_z_depth, uint vis_id) {
@@ -266,10 +272,6 @@ uint packVisTradTri(uint pass_bit, uint trad_vis_slot, uint prim_id) {
          | (prim_id & 0xFFFFu);
 }
 
-uint packVisOutline(uint inst_idx) {
-    return (VIS_KIND_OUTLINE << 30u) | (inst_idx & 0x3FFFFFFFu);
-}
-
 float unpackVoxelOpacity(uint meta) {
     return float((meta >> 6u) & 0xFFu) / 255.0;
 }
@@ -287,16 +289,17 @@ void unpackNormalAndSggx(uint packed, out float3 out_nrm, out float out_ndf_alph
     out_ndf_alpha = clamp(float((packed >> 24u) & 0xFFu) / 255.0, 0.01, 0.99);
 }
 
-/// 128-byte UE-style Material Parameter Collection (MPC) driving global biome/weather/SVT tuning.
-struct GpuMaterialParamCollection {
-    float4 terrain_scales;     // x: rock, y: ground, z: snow, w: snow_alt_min
-    float4 terrain_snow;       // x: snow_alt_max, y: snow_cov, z: cliff_vein_str, w: normal_str_rock
-    float4 snow_tint_rough;    // rgb: snow_tint, w: snow_roughness
-    float4 cliff_tint_wetness; // rgb: red_cliff_tint, w: global_wetness
-    float4 water_deep_speed;   // rgb: water_deep_color, w: wave_speed_scale
-    float4 water_foam_params;  // rgb: water_foam_color, w: foam_strength
-    float4 foliage_bark_frost; // rgb: bark_color, w: frost_blend
-    float4 misc_globals;       // x: foliage_var_str, y: emitter_boost, z: svt_mip_bias, w: jitter_seed
+/// 128-byte scene-agnostic per-frame World Surface Parameter Collection (`GpuWorldSurfaceParams`).
+/// Double-buffered per frame-in-flight slot (zero Frame N-1 race!).
+struct GpuWorldSurfaceParams {
+    float4 triplanar_scales;     // x: base, y: ground, z: coat, w: strata
+    float4 coat_altitude;        // x: coat_alt_min, y: coat_alt_max, z: coat_coverage, w: base_normal_strength
+    float4 coat_tint_rough;      // rgb: coat_tint, w: coat_roughness
+    float4 strata_tint_strength; // rgb: strata_tint, w: strata_strength
+    float4 strata_mask_params;   // x: alt_min, y: alt_max, z: slope_min, w: slope_max
+    float4 ground_mask_params;   // x: alt_fade_start, y: alt_fade_end, z: slope_min, w: slope_max
+    float4 ground_tint_prop_alt; // rgb: ground_tint, w: prop_coat_alt_min
+    float4 weather_and_globals;  // x: global_wetness, y: prop_coat_alt_max, z: svt_mip_bias, w: delta_time_s
 };
 
 // =============================================================================
@@ -391,7 +394,7 @@ bool reconstructWorldPosFromVis64(
     return true;
 }
 
-/// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + MPC BDA descriptor table.
+/// 200-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA descriptor table.
 struct GpuVisFrameDesc {
     uint64_t camera_bda;
     uint64_t vis64_bda;
@@ -413,10 +416,9 @@ struct GpuVisFrameDesc {
     uint64_t mat_args_bda;             // `VkDispatchIndirectCommand[6]` (`ceil(pixel_count / 64), 1, 1`)
     uint64_t cluster_args_bda;
     uint64_t shading_mask_bda;         // Packed 4-bit/pixel 8×8-tile ShadingMask (`8 uints / tile = 0.5 B/px`)!
-    uint64_t mpc_bda;                  // `GpuMaterialParamCollection` (128B global biome/material uniforms)
+    uint64_t world_surface_bda;        // Double-buffered `GpuWorldSurfaceParams` (128B global surface uniforms)
     uint64_t svt_feedback_hash_bda;    // `uint[512]` open-addressing GPU feedback deduplication hash table
     uint64_t svt_feedback_compact_bda; // `uint[257]` (`[0]` = unique count, `[1..257]` = unique tile keys)
-    uint64_t svt_page_table_bda;       // `uint[65536]` mipped SVT page table indirection + ancestor fallback
     uint64_t soft_tri_p1_bda;          // Compute SW micro-triangle cluster jobs (Pass 1)
     uint64_t soft_tri_p2_bda;          // Compute SW micro-triangle cluster jobs (Pass 2)
 };
@@ -872,13 +874,11 @@ uint decodeInstanceFromVis(GpuVisFrameDesc vf, uint vis_id) {
                 : ((uint4*)vf.vis_brick_p2_bda)[job_slot];
             return job.x;
         }
-    } else if (kind == VIS_KIND_TRAD_TRI) {
+    } else {
         uint trad_slot = (vis_id >> 16u) & 0x1FFFu;
         return (pass_bit == 0u)
             ? ((uint*)vf.trad_vis_p1_bda)[trad_slot]
             : ((uint*)vf.trad_vis_p2_bda)[trad_slot];
-    } else {
-        return vis_id & 0x3FFFFFFFu;
     }
 }
 

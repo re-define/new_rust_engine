@@ -15,8 +15,8 @@
 | 步骤 | 阶段目标 | 状态 | 提交 SHA | 核心产出与删减摘要 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Step 1** | 删除死 Crate / 死脚手架并修复 Vulkan RHI / Transfer / RDG 边界隐患 | **已完成** | `66aec4f` | 净删 **1,002 行**（删除零引用 crate `engine-motion-gen`、`TaskGraph`、`FrameArena`、`IesProfileAsset`、`Prefab`/`extra_assets`、`is_spring_pad` 兼容垫片、`past_trajectory`、225 行死云杉生成器等）；开启 `texture_compression_bc`、修复 Transfer 队列合法布局转换与 `StagingRingBuffer` 满环覆盖、修复 4 处 RDG 编译器边界；26/26 单测全通 |
-| **Step 2** | 真实 BC7/BC5 压缩分块 SVT 虚拟纹理引擎与安全资源回收 | **已完成** | *(本提交)* | 彻底删除 18.9 MiB 写只假 RGBA8 `svt_atlas`，落地着色器真实采样的 3 格式压缩 2D 物理瓦片图集（`BC7_SRGB` 576 块 + `BC5_UNORM` 256 块 + `BC7_UNORM` 144 块 = **976 瓦片 / 17.22 MiB**）+ 无冲突 Mip 金字塔页表（顶向下祖先回退 + 锁定 1×1 根瓦片）+ 全槽位 26-bit GPU 哈希反馈 + `.vtex` v2 预压缩瓦片缓存 + 接线 `DeferredDeletionQueue` / `BindlessHeap::retire_*` + 修复程序化贴图 sRGB 编码；28/28 单测全通 |
-| **Step 3** | 通用数据驱动材质架构（彻底移除 `alpine_biome`、瀑布 WPO 与色板特化） | 待开始 | — | 删除 `alpine_biome` 5 重耦合分支、瀑布 `flags & 2` 特化 WPO、硬编码 `0.92` 体素压暗、硬编码绿叶 SSS 与滑移棋盘格；以通用层参数块、通用表面覆层（Coat）、通用流体波纹/流向参数与宽动态 UV LUT 替代；移除 `sky_effects` 冗余 `GBuf_Normal` 读取与死轮廓管线 |
+| **Step 2** | 真实 BC7/BC5 压缩分块 SVT 虚拟纹理引擎与安全资源回收 | **已完成** | `4e24044` | 彻底删除 18.9 MiB 写只假 RGBA8 `svt_atlas`，落地着色器真实采样的 3 格式压缩 2D 物理瓦片图集（`BC7_SRGB` 576 块 + `BC5_UNORM` 256 块 + `BC7_UNORM` 144 块 = **976 瓦片 / 17.22 MiB**）+ 无冲突 Mip 金字塔页表（顶向下祖先回退 + 锁定 1×1 根瓦片）+ 全槽位 26-bit GPU 哈希反馈 + `.vtex` v2 预压缩瓦片缓存 + 接线 `DeferredDeletionQueue` / `BindlessHeap::retire_*` + 修复程序化贴图 sRGB 编码；28/28 单测全通 |
+| **Step 3** | 通用数据驱动材质架构（彻底移除 `alpine_biome`、瀑布 WPO 与色板特化） | **已完成** | *(本提交)* | 彻底删除 `alpine_biome` 5 重耦合分支、瀑布 `flags & 2` 特化 WPO、硬编码 `0.92` 体素压暗、全局 `3.2×` 自发光倍增、滑移 `sin(world_pos)` 地形棋盘格、硬编码绿叶 SSS 与 SGGX 天顶偏置，以及整条零实体死轮廓管线；落地 112B 通用 `GpuMaterial`（`MaterialFlags` + `custom_vec0/1`）、每帧双缓冲 `GpuWorldSurfaceParams`（零 Frame N-1 竞态）、地形 `orm_tex` 真实采样、双时刻流体位移速度场、通用 `build_uv_lut_texture`、`ClearMatBinMetaBuf` 归位 `render-material` 并移除 `sky_effects` 冗余 `GBuf_Normal` 读取；28/28 单测全通 |
 | **Step 4** | 统一几何 DAG / BVH 剔除、真持久槽位 GPUScene 与 GPU 装配体绑定 | 待开始 | — | 彻底消除全部字符串名称启发式（`dag_bvh.rs`、`snapshot.rs`、`gltf_loader.rs`）；删除假 32 MiB `page_pool` 与错位 `id & 127` 单元映射；删除 `ProxyOnly` 尾扫特化旁路与 `0.82` 植被 LOD 魔数，统一为显式 `root_group_start/count` 通用早停 + 单一 BVH8 主/影遍历；修复 SW 微三角静默丢弃与 `NaniteAssembly` 骨骼继承；落地稳定 `EntityId -> slot` + `TOMBSTONE` 持久 GPUScene 与阴影 LWC 精度修复 |
 | **Step 5** | 跨模块特化 Fix 与死代码清零（大气/阴影/后处理/UAF/World/Runtime/Studio） | 待开始 | — | 移除 `RenderConfig.alpine_atmosphere` 替换为通用 `AtmosphereConfig`；移除 `GtaoPush.hiz_*` 与 `ShadowMaskPush.shadow_map_slot` 虚假 RDG 依赖；修复曝光真实 `dt`、显式 `RESET_HISTORY` 标志、UAF 硬编码骨骼号 `14/18` 与固定腿长、Runtime 硬编码复活边界与 Studio 重复代码 |
 | **Step 6** | 离线重烘 `.ndag` v9 + `.vtex` v2 并执行全量 Vulkan Validation / 基准 / 视觉验收 | 待开始 | — | 离线重烘全场景缓存；三场景（Citadel / Skybridge / Kovir）Khronos Vulkan 1.3 Core + SyncVal **0 错误 / 0 冒险**；1080p 基准测试、静止太阳闪烁审计与截图视觉检查 |
@@ -36,7 +36,7 @@
 - **RDG 编译器边界加固（`rdg.rs`）**：移除死 `BufferBarrier` 与无用枚举变体，修复单 Batch 丢失 `used_split_events` 重置、`MergeRenderPasses` 继承尾 Pass `store_op`、跨队列 Epilogue / External-Final 多 Mip 逐层转换以及 Post-Join 精确消费阶段并集计算。
 - **验证**：`cargo test --workspace` 26/26 全通，零编译告警。
 
-### Step 2 — 真实 BC7/BC5 压缩分块 SVT 虚拟纹理引擎与安全资源回收
+### Step 2（`4e24044`）— 真实 BC7/BC5 压缩分块 SVT 虚拟纹理引擎与安全资源回收
 - **`.vtex` v2 预压缩分块格式（`engine-assets/src/bcn.rs`）**：
   - 引入 `TextureUsage::{Color, NormalMap, LinearData, LutPalette}`；`> 128px` 贴图离线/多线程按 `136×136`（`128² + 4px` 环绕边界、`34×34` BC 块 = 18,496 B/瓦片）预压缩整棵 SVT Mip 金字塔至 `1×1` 根瓦片并落盘 `.vtex` v2；`<= 128px` 或 `LutPalette` 走直接 Bindless 压缩 mip 链；`--bake-dags` 同步预烘 `assets/baked_vtex/`。
   - 导出 `linear_to_srgb_u8` 并修复 `engine-procgen/{geology,foliage}.rs` 程序化 Albedo 贴图线性字节标 `srgb: true` 的双重压暗缺陷。
@@ -48,3 +48,15 @@
 - **着色器真采样与全槽位无冲突反馈（`shaders/{common,virtual_texture,material_resolve,vis_tri_frag,geometry_vis}.slang`）**：
   - `GpuCamera` 暴露 `svt_page_table_bda`（静态断言 `size_of::<GpuCamera>() == 688`）；`vtSampleGradEx` 对 `VT_FLAG_TILED_SVT` 纹理执行 IGN 随机三线性 + 4px 边界钳位 8× 各向异性物理图集采样（`gSamplers[2]`）；`vtSampleAlpha` 同步支持 SVT 透明度裁切；`vtLoadPalette` 改为按 `d.width` 动态钳位；26-bit 无冲突 GPU 开放寻址哈希反馈覆盖 Albedo / Normal / ORM / Triplanar 全部槽位并删除旧 16 槽反馈环。
 - **验证**：38 个 Slang 着色器全编通过；`cargo test --workspace` **28/28 全通**，零编译告警。
+
+### Step 3 — 通用数据驱动材质架构与特化分支清零
+- **彻底删除场景/材质特化 Hack**：
+  - 删除 `MaterialAsset.alpine_biome` 与全仓 5 处耦合分支（包括 Citadel 热带榕树被迫挂 `alpine_biome` 的失真写法）；引入显式场景无关 `MaterialFlags`（`DOUBLE_SIDED` / `TOP_COAT` / `VERTEX_PALETTE` / `TRIPLANAR_LAYERS` / `UV_LUT`）。
+  - 删除 `geometry_vis.slang` 与 `material_resolve.slang` 中的瀑布 `(instFlags & 2) && !(mat.flags & 2)` 硬编码位移，统一为 `SHADING_WATER` 材质数据驱动的波纹/流向参数 `water_wave_params = [wave_speed, world_wave_amp, uv_flow_speed, uv_disp_amp]`，并在 `skinVertexDual` 同步求值 `t` 与 `t - dt` 修复动态水体运动矢量。
+  - 将 `citadel_surface_palette()` 移出核心 `engine-assets` 归位至 `apps/citadel-studio/src/citadel.rs`，核心仅提供通用 `primitives::build_uv_lut_texture` 与 `MaterialAsset.uv_lut_tex`。
+  - 删除 `SHADING_TERRAIN` 相机相对滑移 `sin(world_pos.x * 1.8)` 棋盘格 Hack，并新增 `vtSampleTriplanarLinearGrad` 真实接入地形 `orm_tex`；删除 `SHADING_FOLIAGE` 体素 `0.92` 压暗补丁；删除 `SHADING_EMITTER` 静默 `3.2×` 倍增（场景直接书写线性 HDR 辐亮度），并在 `gltf_loader` 与 `material_resolve` 中尊重所有材质的 `emissive` 字段与 PBR/Toon 双面法线翻转。
+  - `lighting_direct.slang`：将硬编码绿叶透射色 `(0.55, 0.72, 0.32)` 替换为由表面 `albedo` 推导的通用次表面透射；将 SGGX 天顶偏置 Hack `lerp(bent_n, up, 0.18)` 替换为 L2 SH 精确解析各向同性 DC 项 `sh[0] * Y_00`；统一 Bent-Normal 混合权重（移除 `0.55 vs 0.72` 特化）。
+- **每帧双缓冲通用世界表面参数与管线瘦身**：
+  - 将单缓冲 `CpuToGpu` 的 Kovir 默认 `GpuMaterialParamCollection` 替换为位于 `DynamicFrameBuffers` 每帧槽位的双缓冲场景无关 `GpuWorldSurfaceParams`（128B，零 Frame N-1 覆写竞态），Kovir 场景在 `kovir.rs` 自行配置山地参数。
+  - 删除零实体使用的死轮廓管线（`OutlineMode`、`EntityTags::OUTLINE`、`VIS_KIND_OUTLINE`、`geometry_outline_hull`、`enable_outlines`、`UiCommand::SetOutlinesEnabled`）、死 `mark_material_dirty`、冗余 `GpuVisFrameDesc.svt_page_table_bda`（208B -> 200B）、冗余 `ClearMatArgsBuf`、冗余 `MaterialResolvePush.bin_id`（40B -> 32B）、冗余 `MaterialBinScatterPush` 图像槽（40B -> 24B），将 `ClearMatBinMetaBuf` 归位至 `render-material`，并移除 `sky_effects.slang` / `render-effects` 对 `GBuf_Normal` 的冗余全屏读取（直接复用 `vis64`）。
+- **验证**：全部 Slang 着色器编译通过；`cargo test --workspace` **28/28 全通**，零编译告警。

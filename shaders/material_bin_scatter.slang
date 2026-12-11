@@ -6,19 +6,15 @@
 // - Packs exact pixel coordinate `(px.y << 16) | px.x` into `mat_pixel_list[range_start + base + lane_off]`!
 import common;
 
-struct MaterialBinPush {
+struct MaterialBinScatterPush {
     uint64_t vis_frame_bda;
     uint width;
     uint height;
     uint max_shaded_pixels;
-    uint out_albedo_u;
-    uint out_normal_u;
-    uint out_motion_u;
     uint tiles_x;
-    uint _pad0;
 };
 
-[[vk::push_constant]] ConstantBuffer<MaterialBinPush> pc;
+[[vk::push_constant]] ConstantBuffer<MaterialBinScatterPush> pc;
 
 groupshared uint sTileBins[8];
 

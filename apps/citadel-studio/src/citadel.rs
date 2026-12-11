@@ -10,7 +10,7 @@
 use crate::day_night::{CelestialFrame, sample_celestial};
 use anyhow::Result;
 use engine_assets::{
-    ColliderShape, MaterialAsset, MeshAsset, OutlineMode, ShadingModel,
+    ColliderShape, MaterialAsset, MaterialFlags, MeshAsset, ShadingModel, TextureAsset,
     gltf_loader::{load_gltf_scene, load_image_texture},
     load_clod_v2, merge_foliage_wood_canopy, primitives, skin_foliage_mesh,
     skin_foliage_mesh_in_bounds,
@@ -110,6 +110,23 @@ impl CitadelLightRig {
     }
 }
 
+/// Citadel architectural 8-material UV LUT palette
+/// (Gold, Bronze, Marble, Basalt, Jade, Limestone, Porphyry, Sapphire),
+/// authored as scene content on top of the generic `primitives::build_uv_lut_texture` engine API.
+pub fn build_citadel_surface_lut(name: &str) -> TextureAsset {
+    const CITADEL_SWATCHES: [([f32; 3], f32, f32); 8] = [
+        ([0.92, 0.72, 0.28], 0.16, 0.95), // 0: Gold
+        ([0.38, 0.27, 0.17], 0.36, 0.86), // 1: Bronze
+        ([0.83, 0.80, 0.74], 0.32, 0.00), // 2: Marble
+        ([0.10, 0.11, 0.13], 0.44, 0.10), // 3: Basalt
+        ([0.13, 0.50, 0.37], 0.24, 0.06), // 4: Jade
+        ([0.55, 0.52, 0.45], 0.76, 0.00), // 5: Limestone
+        ([0.48, 0.19, 0.17], 0.54, 0.00), // 6: Porphyry
+        ([0.12, 0.27, 0.64], 0.20, 0.35), // 7: Sapphire
+    ];
+    primitives::build_uv_lut_texture(name, &CITADEL_SWATCHES)
+}
+
 pub fn build_citadel_scene(
     engine: &mut EngineRuntime,
     assets_root: &Path,
@@ -117,8 +134,11 @@ pub fn build_citadel_scene(
 ) -> Result<CitadelLightRig> {
     let reg = Arc::clone(&engine.assets);
 
-    // 1. Materials & Citadel Physical Surface Palette (Gold/Bronze/Marble/Basalt/Jade/Limestone/Porphyry/Sapphire)
-    let palette_tex = reg.insert_named("citadel::surface_palette", primitives::citadel_surface_palette());
+    // 1. Materials & Citadel Architectural UV LUT (Gold/Bronze/Marble/Basalt/Jade/Limestone/Porphyry/Sapphire)
+    let palette_tex = reg.insert_named(
+        "citadel::surface_palette",
+        build_citadel_surface_lut("citadel_surface_palette"),
+    );
     let rock_tex = load_image_texture(
         &reg,
         "citadel::rock_tex",
@@ -142,7 +162,8 @@ pub fn build_citadel_scene(
             base_color: [1.0; 4],
             metallic: 1.0,
             roughness: 1.0,
-            surface_palette_tex: Some(palette_tex),
+            flags: MaterialFlags::UV_LUT,
+            uv_lut_tex: Some(palette_tex),
             ..Default::default()
         },
     );
@@ -154,8 +175,8 @@ pub fn build_citadel_scene(
             base_color: [1.0; 4],
             metallic: 1.0,
             roughness: 1.0,
-            outline: OutlineMode::Hull,
-            surface_palette_tex: Some(palette_tex),
+            flags: MaterialFlags::UV_LUT,
+            uv_lut_tex: Some(palette_tex),
             ..Default::default()
         },
     );
@@ -178,7 +199,6 @@ pub fn build_citadel_scene(
             base_color: [0.14, 0.68, 0.48, 1.0],
             metallic: 0.08,
             roughness: 0.26,
-            outline: OutlineMode::Hull,
             ..Default::default()
         },
     );
@@ -201,7 +221,7 @@ pub fn build_citadel_scene(
             base_color: [0.16, 0.36, 0.11, 1.0],
             metallic: 0.0,
             roughness: 0.68,
-            double_sided: true,
+            flags: MaterialFlags::DOUBLE_SIDED,
             ..Default::default()
         },
     );
@@ -224,7 +244,7 @@ pub fn build_citadel_scene(
             base_color: [0.10, 0.27, 0.09, 1.0],
             metallic: 0.0,
             roughness: 0.72,
-            double_sided: true,
+            flags: MaterialFlags::DOUBLE_SIDED,
             ..Default::default()
         },
     );
@@ -236,7 +256,7 @@ pub fn build_citadel_scene(
             base_color: [0.22, 0.42, 0.15, 1.0],
             metallic: 0.0,
             roughness: 0.62,
-            double_sided: true,
+            flags: MaterialFlags::DOUBLE_SIDED,
             ..Default::default()
         },
     );
@@ -271,7 +291,10 @@ pub fn build_citadel_scene(
             shading: ShadingModel::Water,
             base_color: [0.03, 0.28, 0.34, 1.0],
             metallic: 0.05,
-            roughness: 0.12,
+            roughness: 0.08,
+            water_foam_color: [0.88, 0.95, 0.98],
+            water_foam_strength: 0.75,
+            water_wave_params: [1.0, 0.0, 11.0, 0.045],
             ..Default::default()
         },
     );
@@ -281,7 +304,7 @@ pub fn build_citadel_scene(
             name: "Beacon Amber Crystal".into(),
             shading: ShadingModel::Emitter,
             base_color: [1.0, 0.68, 0.24, 1.0],
-            emissive: [2.8, 1.5, 0.4],
+            emissive: [9.0, 4.8, 1.3],
             ..Default::default()
         },
     );
@@ -291,7 +314,7 @@ pub fn build_citadel_scene(
             name: "Beacon Cyan Crystal".into(),
             shading: ShadingModel::Emitter,
             base_color: [0.24, 0.86, 1.0, 1.0],
-            emissive: [0.4, 2.0, 2.8],
+            emissive: [1.3, 6.4, 9.0],
             ..Default::default()
         },
     );
@@ -364,8 +387,11 @@ pub fn build_citadel_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.16, 0.38, 0.11, 1.0],
             roughness: 0.72,
-            double_sided: true,
-            alpine_biome: true,
+            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::VERTEX_PALETTE,
+            vertex_palette_secondary: [0.32, 0.24, 0.17],
+            vertex_palette_tip: [0.26, 0.48, 0.16],
+            vertex_palette_tip_blend: 0.25,
+            vertex_palette_variation: 0.18,
             ..Default::default()
         },
     );
@@ -376,8 +402,11 @@ pub fn build_citadel_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.11, 0.29, 0.10, 1.0],
             roughness: 0.74,
-            double_sided: true,
-            alpine_biome: true,
+            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::VERTEX_PALETTE,
+            vertex_palette_secondary: [0.26, 0.18, 0.12],
+            vertex_palette_tip: [0.18, 0.38, 0.14],
+            vertex_palette_tip_blend: 0.20,
+            vertex_palette_variation: 0.18,
             ..Default::default()
         },
     );
@@ -920,7 +949,6 @@ pub fn build_citadel_scene(
             base_color: [0.18, 0.42, 0.88, 1.0],
             metallic: 0.12,
             roughness: 0.24,
-            outline: OutlineMode::Hull,
             ..Default::default()
         },
     );

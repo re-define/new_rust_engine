@@ -10,7 +10,6 @@ struct EffectsPush {
     uint64_t camera_bda;
     uint64_t vis64_bda;
     uint resolved_lighting_slot;
-    uint gbuf_normal_slot;
     uint sky_view_slot;
     uint sky_aerial_slot;
     uint vol_fog_slot;
@@ -18,7 +17,6 @@ struct EffectsPush {
     uint width;
     uint height;
     uint enable_aerial_fog; // 0 = off, 1 = standard aerial + vol fog, 2 = alpine valley + cliff mist + vol fog
-    uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<EffectsPush> pc;
@@ -105,10 +103,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 sun_dir = cam.sun_dir_and_hour.xyz;
     float3 moon_dir = cam.moon_dir_and_wind.xyz;
 
-    float4 nrm = gTextures[pc.gbuf_normal_slot].Load(int3(tid.xy, 0));
     float3 pos = float3(0.0);
-    bool is_sky = (nrm.w < -0.5)
-        || !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, uint2(pc.width, pc.height), pos);
+    bool is_sky = !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, uint2(pc.width, pc.height), pos);
 
     float3 lit = is_sky
         ? sampleSkyViewPhysical(pc.sky_view_slot, view_dir, sun_dir, moon_dir)

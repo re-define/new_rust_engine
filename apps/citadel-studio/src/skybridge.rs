@@ -13,7 +13,7 @@
 //! - 40+ Physical Light Entities spanning ALL 7 LightKind types (Directional, Point, Spot, RectArea,
 //!   DiskArea, TubeArea neon bridge strips, Hemisphere) under a continuous Golden Hour -> Night arc.
 
-use crate::citadel::CitadelLightRig;
+use crate::citadel::{CitadelLightRig, build_citadel_surface_lut};
 use crate::skybridge_assets::{
     MAT_BASALT, MAT_GOLD, MAT_JADE, MAT_MARBLE, MAT_SAPPHIRE, build_beveled_monolith,
     build_celestial_gyroscope_ring, build_clockwork_gear, build_floating_island,
@@ -22,7 +22,7 @@ use crate::skybridge_assets::{
 };
 use anyhow::Result;
 use engine_assets::{
-    ColliderShape, MaterialAsset, MeshAsset, OutlineMode, ShadingModel,
+    ColliderShape, MaterialAsset, MaterialFlags, MeshAsset, ShadingModel,
     gltf_loader::{load_gltf_scene, load_image_texture},
     load_clod_v2, merge_foliage_wood_canopy, primitives, skin_foliage_mesh,
     skin_foliage_mesh_in_bounds,
@@ -146,8 +146,11 @@ pub fn build_skybridge_scene(
 ) -> Result<CitadelLightRig> {
     let reg = Arc::clone(&engine.assets);
 
-    // 1. Physical Materials (Citadel 8-material SurfacePalette + PBR metals + Jade Toon + Emitters + Foliage)
-    let palette_tex = reg.insert_named("sky::surface_palette", primitives::citadel_surface_palette());
+    // 1. Physical Materials (Architectural UV LUT + PBR metals + Jade Toon + Emitters + Foliage)
+    let palette_tex = reg.insert_named(
+        "sky::surface_palette",
+        build_citadel_surface_lut("sky_surface_palette"),
+    );
     let rock_tex = load_image_texture(
         &reg,
         "sky::rock_tex",
@@ -164,7 +167,8 @@ pub fn build_skybridge_scene(
             base_color: [1.0; 4],
             metallic: 1.0,
             roughness: 1.0,
-            surface_palette_tex: Some(palette_tex),
+            flags: MaterialFlags::UV_LUT,
+            uv_lut_tex: Some(palette_tex),
             ..Default::default()
         },
     );
@@ -176,8 +180,8 @@ pub fn build_skybridge_scene(
             base_color: [1.0; 4],
             metallic: 1.0,
             roughness: 1.0,
-            outline: OutlineMode::Hull,
-            surface_palette_tex: Some(palette_tex),
+            flags: MaterialFlags::UV_LUT,
+            uv_lut_tex: Some(palette_tex),
             ..Default::default()
         },
     );
@@ -212,7 +216,6 @@ pub fn build_skybridge_scene(
             base_color: [0.16, 0.70, 0.50, 1.0],
             metallic: 0.08,
             roughness: 0.24,
-            outline: OutlineMode::Hull,
             ..Default::default()
         },
     );
@@ -246,7 +249,6 @@ pub fn build_skybridge_scene(
             base_color: [0.18, 0.50, 0.96, 1.0],
             metallic: 0.18,
             roughness: 0.20,
-            outline: OutlineMode::Hull,
             ..Default::default()
         },
     );
@@ -256,7 +258,7 @@ pub fn build_skybridge_scene(
             name: "Amber Astral Strip".into(),
             shading: ShadingModel::Emitter,
             base_color: [1.0, 0.68, 0.24, 1.0],
-            emissive: [2.8, 1.5, 0.4],
+            emissive: [9.0, 4.8, 1.3],
             ..Default::default()
         },
     );
@@ -266,7 +268,7 @@ pub fn build_skybridge_scene(
             name: "Cyan Neon Strip".into(),
             shading: ShadingModel::Emitter,
             base_color: [0.22, 0.86, 1.0, 1.0],
-            emissive: [0.4, 2.0, 2.8],
+            emissive: [1.3, 6.4, 9.0],
             ..Default::default()
         },
     );
@@ -285,7 +287,7 @@ pub fn build_skybridge_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.16, 0.38, 0.12, 1.0],
             roughness: 0.68,
-            double_sided: true,
+            flags: MaterialFlags::DOUBLE_SIDED,
             ..Default::default()
         },
     );
@@ -304,7 +306,7 @@ pub fn build_skybridge_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.11, 0.28, 0.10, 1.0],
             roughness: 0.72,
-            double_sided: true,
+            flags: MaterialFlags::DOUBLE_SIDED,
             ..Default::default()
         },
     );
@@ -314,7 +316,7 @@ pub fn build_skybridge_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.22, 0.44, 0.15, 1.0],
             roughness: 0.62,
-            double_sided: true,
+            flags: MaterialFlags::DOUBLE_SIDED,
             ..Default::default()
         },
     );
@@ -400,8 +402,11 @@ pub fn build_skybridge_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.18, 0.42, 0.13, 1.0],
             roughness: 0.72,
-            double_sided: true,
-            alpine_biome: true,
+            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::VERTEX_PALETTE,
+            vertex_palette_secondary: [0.32, 0.24, 0.17],
+            vertex_palette_tip: [0.28, 0.50, 0.18],
+            vertex_palette_tip_blend: 0.25,
+            vertex_palette_variation: 0.18,
             ..Default::default()
         },
     );
@@ -412,8 +417,11 @@ pub fn build_skybridge_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.13, 0.32, 0.11, 1.0],
             roughness: 0.74,
-            double_sided: true,
-            alpine_biome: true,
+            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::VERTEX_PALETTE,
+            vertex_palette_secondary: [0.26, 0.18, 0.12],
+            vertex_palette_tip: [0.20, 0.40, 0.15],
+            vertex_palette_tip_blend: 0.20,
+            vertex_palette_variation: 0.18,
             ..Default::default()
         },
     );

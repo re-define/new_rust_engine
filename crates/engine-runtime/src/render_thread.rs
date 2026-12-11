@@ -338,6 +338,7 @@ fn execute_render_frame(
         assets,
         config.taa_blend,
         config.denoise_mode as u32,
+        config.world_surface,
         vstreamer.page_residency_bda(),
     )?;
 

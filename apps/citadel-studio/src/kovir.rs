@@ -22,8 +22,8 @@ use crate::kovir_assets::{
 };
 use anyhow::Result;
 use engine_assets::{
-    ColliderShape, GltfSceneData, MaterialAsset, MeshAsset, NaniteAssemblyAsset,
-    NaniteAssemblyPart, ShadingModel,
+    ColliderShape, GltfSceneData, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags, MeshAsset,
+    NaniteAssemblyAsset, NaniteAssemblyPart, ShadingModel,
     gltf_loader::{load_gltf_scene, load_gltf_scene_with_options, load_image_texture},
     load_clod_v2, merge_foliage_wood_canopy, primitives, skin_foliage_mesh,
     skin_foliage_mesh_in_bounds,
@@ -260,6 +260,16 @@ pub fn build_kovir_scene(
     engine.world.config.ring_hysteresis_m = 32.0;
     engine.render_config.alpine_atmosphere = true;
     engine.render_config.enable_aerial_fog = true;
+    engine.render_config.world_surface = GpuWorldSurfaceParams {
+        triplanar_scales: [0.055, 0.085, 0.070, 0.050],
+        coat_altitude: [45.0, 185.0, 1.0, 1.05],
+        coat_tint_rough: [0.92, 0.95, 1.00, 0.34],
+        strata_tint_strength: [1.22, 0.50, 0.38, 0.86],
+        strata_mask_params: [14.0, 56.0, 0.50, 0.86],
+        ground_mask_params: [145.0, 235.0, 0.64, 0.88],
+        ground_tint_prop_alt: [0.68, 0.74, 0.62, 2.0],
+        weather_and_globals: [0.0, 20.0, 0.0, 1.0 / 60.0],
+    };
 
     let chunk_sz = engine.world.config.chunk_size_m;
     let kovir_root = assets_root.join("kovir");
@@ -286,7 +296,7 @@ pub fn build_kovir_scene(
     let t_planks_diff = load_tex("kovir::planks_diff", "weathered_brown_planks/diffuse.jpg", true);
     let t_planks_nor = load_tex("kovir::planks_nor", "weathered_brown_planks/nor_gl.jpg", false);
 
-    // Tri-Planar Alpine Biome Terrain Material (Charcoal Basalt + Crimson Red Ironstone + Snow + Forest Floor!)
+    // Tri-Planar 4-Layer Terrain Material (Basalt + Crimson Ironstone Strata + Snow Coat + Forest Floor)
     let mat_alpine_terrain = reg.insert_named(
         "kovir::mat_terrain",
         MaterialAsset {
@@ -294,14 +304,14 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Terrain,
             base_color: [1.0, 1.0, 1.0, 1.0],
             metallic: 0.02,
-            roughness: 0.82,
+            roughness: 0.86,
+            flags: MaterialFlags::TRIPLANAR_LAYERS,
             albedo_tex: t_cliff_diff,
             normal_tex: t_cliff_nor,
             orm_tex: t_cliff_arm,
             detail_tex_a: t_snow_diff,
             detail_tex_b: t_red_diff,
             detail_tex_c: t_forest_diff,
-            alpine_biome: true,
             ..Default::default()
         },
     );
@@ -310,10 +320,12 @@ pub fn build_kovir_scene(
         MaterialAsset {
             name: "Kovir Glacial Fjord Water".into(),
             shading: ShadingModel::Water,
-            base_color: [0.03, 0.14, 0.19, 1.0],
-            metallic: 0.05,
+            base_color: [0.025, 0.115, 0.165, 1.0],
+            metallic: 0.04,
             roughness: 0.07,
-            alpine_biome: true,
+            water_foam_color: [0.58, 0.70, 0.78],
+            water_foam_strength: 0.28,
+            water_wave_params: [1.0, 1.0, 0.0, 0.0],
             ..Default::default()
         },
     );
@@ -325,9 +337,9 @@ pub fn build_kovir_scene(
             base_color: [0.88, 0.87, 0.85, 1.0],
             metallic: 0.02,
             roughness: 0.78,
+            flags: MaterialFlags::TOP_COAT,
             albedo_tex: t_blocks_diff,
             normal_tex: t_blocks_nor,
-            alpine_biome: true,
             ..Default::default()
         },
     );
@@ -352,9 +364,9 @@ pub fn build_kovir_scene(
             base_color: [0.68, 0.72, 0.78, 1.0],
             metallic: 0.05,
             roughness: 0.62,
+            flags: MaterialFlags::TOP_COAT,
             albedo_tex: t_roof_diff,
             normal_tex: t_roof_nor,
-            alpine_biome: true,
             ..Default::default()
         },
     );
@@ -364,7 +376,7 @@ pub fn build_kovir_scene(
             name: "Valdrest Warm Hearth Window".into(),
             shading: ShadingModel::Emitter,
             base_color: [1.0, 0.74, 0.34, 1.0],
-            emissive: [2.8, 1.55, 0.45],
+            emissive: [9.0, 5.0, 1.45],
             ..Default::default()
         },
     );
@@ -374,7 +386,7 @@ pub fn build_kovir_scene(
             name: "Harbor Fire Pit Embers".into(),
             shading: ShadingModel::Emitter,
             base_color: [1.0, 0.46, 0.12, 1.0],
-            emissive: [4.5, 1.8, 0.35],
+            emissive: [14.4, 5.8, 1.12],
             ..Default::default()
         },
     );
@@ -395,7 +407,7 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.09, 0.22, 0.08, 1.0],
             roughness: 0.76,
-            double_sided: true,
+            flags: MaterialFlags::DOUBLE_SIDED,
             ..Default::default()
         },
     );
@@ -406,7 +418,7 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.16, 0.31, 0.11, 1.0],
             roughness: 0.68,
-            double_sided: true,
+            flags: MaterialFlags::DOUBLE_SIDED,
             ..Default::default()
         },
     );
@@ -418,8 +430,11 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.10, 0.23, 0.09, 1.0],
             roughness: 0.76,
-            double_sided: true,
-            alpine_biome: true,
+            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::VERTEX_PALETTE,
+            vertex_palette_secondary: [0.15, 0.10, 0.065],
+            vertex_palette_tip: [0.55, 0.63, 0.71],
+            vertex_palette_tip_blend: 0.48,
+            vertex_palette_variation: 0.28,
             ..Default::default()
         },
     );
@@ -432,6 +447,7 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Pbr,
             base_color: [0.85, 0.84, 0.82, 1.0],
             roughness: 0.85,
+            flags: MaterialFlags::TOP_COAT,
             albedo_tex: load_image_texture(
                 &reg,
                 "kovir::boulder_diff",
@@ -453,7 +469,6 @@ pub fn build_kovir_scene(
                 false,
             )
             .ok(),
-            alpine_biome: true,
             ..Default::default()
         },
     );
@@ -464,6 +479,7 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Pbr,
             base_color: [0.82, 0.78, 0.74, 1.0],
             roughness: 0.88,
+            flags: MaterialFlags::TOP_COAT,
             albedo_tex: load_image_texture(
                 &reg,
                 "kovir::stump_diff",
@@ -485,7 +501,6 @@ pub fn build_kovir_scene(
                 false,
             )
             .ok(),
-            alpine_biome: true,
             ..Default::default()
         },
     );
@@ -512,8 +527,11 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.065, 0.175, 0.060, 1.0],
             roughness: 0.78,
-            double_sided: true,
-            alpine_biome: true,
+            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::VERTEX_PALETTE,
+            vertex_palette_secondary: [0.15, 0.10, 0.065],
+            vertex_palette_tip: [0.55, 0.63, 0.71],
+            vertex_palette_tip_blend: 0.48,
+            vertex_palette_variation: 0.28,
             ..Default::default()
         },
     );
@@ -524,8 +542,11 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.115, 0.225, 0.068, 1.0],
             roughness: 0.74,
-            double_sided: true,
-            alpine_biome: true,
+            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::VERTEX_PALETTE,
+            vertex_palette_secondary: [0.15, 0.10, 0.065],
+            vertex_palette_tip: [0.55, 0.63, 0.71],
+            vertex_palette_tip_blend: 0.48,
+            vertex_palette_variation: 0.28,
             ..Default::default()
         },
     );
@@ -536,8 +557,11 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Foliage,
             base_color: [0.075, 0.185, 0.065, 1.0],
             roughness: 0.78,
-            double_sided: true,
-            alpine_biome: true,
+            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::VERTEX_PALETTE,
+            vertex_palette_secondary: [0.15, 0.10, 0.065],
+            vertex_palette_tip: [0.55, 0.63, 0.71],
+            vertex_palette_tip_blend: 0.48,
+            vertex_palette_variation: 0.28,
             ..Default::default()
         },
     );
@@ -652,10 +676,10 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Pbr,
             base_color: [1.05, 0.88, 0.85, 1.0],
             roughness: 0.82,
+            flags: MaterialFlags::TOP_COAT,
             albedo_tex: Some(t_vcrim_alb),
             normal_tex: Some(t_vcrim_nor),
             orm_tex: Some(t_vcrim_orm),
-            alpine_biome: true,
             ..Default::default()
         },
     );
@@ -669,10 +693,10 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Pbr,
             base_color: [0.82, 0.85, 0.90, 1.0],
             roughness: 0.85,
+            flags: MaterialFlags::TOP_COAT,
             albedo_tex: Some(t_vbas_alb),
             normal_tex: Some(t_vbas_nor),
             orm_tex: Some(t_vbas_orm),
-            alpine_biome: true,
             ..Default::default()
         },
     );
@@ -686,10 +710,10 @@ pub fn build_kovir_scene(
             shading: ShadingModel::Pbr,
             base_color: [0.86, 0.86, 0.88, 1.0],
             roughness: 0.84,
+            flags: MaterialFlags::TOP_COAT,
             albedo_tex: Some(t_vgran_alb),
             normal_tex: Some(t_vgran_nor),
             orm_tex: Some(t_vgran_orm),
-            alpine_biome: true,
             ..Default::default()
         },
     );
@@ -792,7 +816,7 @@ pub fn build_kovir_scene(
         &mod_root.join("fir_sapling_medium/fir_sapling_medium_1k.gltf"),
         ShadingModel::Foliage,
         true,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
     let pine_sm_gltf = load_gltf_scene_with_options(
         &reg,
@@ -800,7 +824,7 @@ pub fn build_kovir_scene(
         &mod_root.join("pine_sapling_small/pine_sapling_small_1k.gltf"),
         ShadingModel::Foliage,
         true,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
     let fir_gltf = load_gltf_scene_with_options(
         &reg,
@@ -808,7 +832,7 @@ pub fn build_kovir_scene(
         &mod_root.join("fir_sapling/fir_sapling_1k.gltf"),
         ShadingModel::Foliage,
         true,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
 
     let mut photo_conifers: Vec<PhotoConiferKit> = Vec::with_capacity(9);
@@ -830,14 +854,14 @@ pub fn build_kovir_scene(
     // Weighted valley species mix: 50% towering 420k–685k `fir_sapling_medium`, 25% `pine_sapling_small`, 25% `fir_sapling`!
     let valley_species_lut: [usize; 12] = [0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8];
 
-    // Photoscanned Cliffs, Mountains & Rocks (with `alpine_biome = true` so crisp snow collects on ledges!)
+    // Photoscanned Cliffs, Mountains & Rocks (with `MaterialFlags::TOP_COAT` for generic world coat deposition!)
     let g_cliff_red1 = load_gltf_scene_with_options(
         &reg,
         "kovir::cliff_red1",
         &mod_root.join("namaqualand_cliff_01/namaqualand_cliff_01_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
     let g_cliff_red2 = load_gltf_scene_with_options(
         &reg,
@@ -845,7 +869,7 @@ pub fn build_kovir_scene(
         &mod_root.join("namaqualand_cliff_02/namaqualand_cliff_02_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
     let g_mountainside = load_gltf_scene_with_options(
         &reg,
@@ -853,7 +877,7 @@ pub fn build_kovir_scene(
         &mod_root.join("mountainside/mountainside_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
     let g_rock_face = load_gltf_scene_with_options(
         &reg,
@@ -861,7 +885,7 @@ pub fn build_kovir_scene(
         &mod_root.join("rock_face_01/rock_face_01_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
     let g_rock_moss = load_gltf_scene_with_options(
         &reg,
@@ -869,7 +893,7 @@ pub fn build_kovir_scene(
         &mod_root.join("rock_moss_set_01/rock_moss_set_01_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
 
     // Medieval Port Town, Harbor, Fortress & Sailing Ship Photogrammetry Kits
@@ -879,7 +903,7 @@ pub fn build_kovir_scene(
         &mod_root.join("modular_fort_01/modular_fort_01_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
     let g_pier = load_gltf_scene_with_options(
         &reg,
@@ -887,7 +911,7 @@ pub fn build_kovir_scene(
         &mod_root.join("modular_wooden_pier/modular_wooden_pier_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        true,
+        MaterialFlags::TOP_COAT,
     )?;
     let g_ship = load_gltf_scene_with_options(
         &reg,
@@ -895,7 +919,7 @@ pub fn build_kovir_scene(
         &mod_root.join("dutch_ship_medium/dutch_ship_medium_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        false,
+        MaterialFlags::NONE,
     )?;
     let g_barrels = load_gltf_scene_with_options(
         &reg,
@@ -903,7 +927,7 @@ pub fn build_kovir_scene(
         &mod_root.join("wooden_barrels_01/wooden_barrels_01_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        false,
+        MaterialFlags::NONE,
     )?;
     let g_crate = load_gltf_scene_with_options(
         &reg,
@@ -911,7 +935,7 @@ pub fn build_kovir_scene(
         &mod_root.join("wooden_crate_01/wooden_crate_01_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        false,
+        MaterialFlags::NONE,
     )?;
     let g_lantern = load_gltf_scene_with_options(
         &reg,
@@ -919,7 +943,7 @@ pub fn build_kovir_scene(
         &mod_root.join("wooden_lantern_01/wooden_lantern_01_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        false,
+        MaterialFlags::NONE,
     )?;
     let g_fire_pit = load_gltf_scene_with_options(
         &reg,
@@ -927,7 +951,7 @@ pub fn build_kovir_scene(
         &mod_root.join("stone_fire_pit/stone_fire_pit_1k.gltf"),
         ShadingModel::Pbr,
         false,
-        false,
+        MaterialFlags::NONE,
     )?;
 
     // Extract named modular kit parts (centered at local origin by ignoring showcase layout offsets!)

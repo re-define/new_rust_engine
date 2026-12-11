@@ -363,3 +363,35 @@ float3 vtSampleTriplanarNormalGrad(
     }
     return normalize(wx * wts.x + wy * wts.y + wz * wts.z);
 }
+
+/// Triplanar linear data sampling (e.g. Terrain ORM: R=AO, G=Roughness, B=Metallic) routed through SVT!
+float4 vtSampleTriplanarLinearGrad(
+    GpuVisFrameDesc vf,
+    GpuCamera cam,
+    uint vt_id,
+    float3 wp,
+    float3 ddx_wp,
+    float3 ddy_wp,
+    float3 wts,
+    float scale,
+    uint2 px,
+    uint frame_idx,
+    float mip_bias,
+    uint slot_salt
+) {
+    if (vt_id == 0xFFFFFFFFu || vf.vt_table_bda == 0) return float4(1.0, 1.0, 0.0, 1.0);
+    GpuVtDescriptor d;
+    float4 cx = float4(0.0);
+    float4 cy = float4(0.0);
+    float4 cz = float4(0.0);
+    if (wts.x > 0.01) {
+        cx = vtSampleGradEx(vf, cam, vt_id, wp.zy * scale, ddx_wp.zy * scale, ddy_wp.zy * scale, px, frame_idx, mip_bias, slot_salt, d);
+    }
+    if (wts.y > 0.01) {
+        cy = vtSampleGradEx(vf, cam, vt_id, wp.xz * scale, ddx_wp.xz * scale, ddy_wp.xz * scale, px, frame_idx, mip_bias, slot_salt, d);
+    }
+    if (wts.z > 0.01) {
+        cz = vtSampleGradEx(vf, cam, vt_id, wp.xy * scale, ddx_wp.xy * scale, ddy_wp.xy * scale, px, frame_idx, mip_bias, slot_salt, d);
+    }
+    return cx * wts.x + cy * wts.y + cz * wts.z;
+}

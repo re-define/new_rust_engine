@@ -38,7 +38,6 @@ pub enum UiCommand {
     SetShadowsEnabled(bool),
     SetDenoiseMode(DenoiseMode),
     SetTaaEnabled(bool),
-    SetOutlinesEnabled(bool),
     SetDayCycleEnabled(bool),
     SetHourOfDay(f32),
     ToggleTour(bool),

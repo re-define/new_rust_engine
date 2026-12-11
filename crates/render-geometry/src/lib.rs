@@ -85,11 +85,9 @@ struct GeometryPush {
     vis64_bda: u64,
     vt_table_bda: u64,
     base_instance: u32,
-    outline_pass: u32,
     pass_bit: u32,
-    _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<GeometryPush>() == 72);
+const _: () = assert!(std::mem::size_of::<GeometryPush>() == 64);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -377,7 +375,6 @@ impl VisibilityGeometryModule {
         };
 
         let recorded: Mutex<Vec<(usize, vk::CommandBuffer)>> = Mutex::new(Vec::new());
-        let enable_outlines = env.config.enable_outlines;
 
         // DEPTH-ONLY Dynamic Rendering (`color_formats = &[]` -> ZERO GBuffer bandwidth in Geometry Pass!)
         env.workers.parallel_for(num_chunks, 1, |chunk_idx, ctx| {
@@ -399,9 +396,6 @@ impl VisibilityGeometryModule {
 
             let mut bound_vis = false;
             for b in &batches[start..end] {
-                if b.outline_only {
-                    continue; // Main body rendered via Nanite `cluster_mesh`!
-                }
                 if !bound_vis {
                     rec.bind_graphics_pipeline(env.gpu_scene.pipelines.geometry_vis);
                     bound_vis = true;
@@ -415,9 +409,7 @@ impl VisibilityGeometryModule {
                     vis64_bda,
                     vt_table_bda,
                     base_instance: b.base_instance,
-                    outline_pass: 0,
                     pass_bit,
-                    _pad0: 0,
                 };
                 rec.push_constants(&pc);
                 rec.bind_index_buffer(b.index_buffer, 0, b.index_type);
@@ -427,40 +419,6 @@ impl VisibilityGeometryModule {
                     1,
                     indirect_stride,
                 );
-            }
-
-            if enable_outlines {
-                let mut bound_outline = false;
-                for b in &batches[start..end] {
-                    if !b.outline_hull {
-                        continue;
-                    }
-                    if !bound_outline {
-                        rec.bind_graphics_pipeline(env.gpu_scene.pipelines.geometry_outline_hull);
-                        bound_outline = true;
-                    }
-                    let pc = GeometryPush {
-                        camera_bda: cam_bda,
-                        instances_bda: inst_bda,
-                        materials_bda: mat_bda,
-                        skin_mats_bda: skin_bda,
-                        visible_indices_bda: visible_bda,
-                        vis64_bda,
-                        vt_table_bda,
-                        base_instance: b.base_instance,
-                        outline_pass: 1,
-                        pass_bit,
-                        _pad0: 0,
-                    };
-                    rec.push_constants(&pc);
-                    rec.bind_index_buffer(b.index_buffer, 0, b.index_type);
-                    rec.draw_indexed_indirect(
-                        indirect_buf,
-                        (b.batch_idx as u64) * (indirect_stride as u64),
-                        1,
-                        indirect_stride,
-                    );
-                }
             }
 
             if let Ok(finished) = rec.finish() {
@@ -697,8 +655,6 @@ impl RenderModule for VisibilityGeometryModule {
         let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
         let vis64_buf = rdg.track_buffer(vis64_handle);
         let hiz_buf = rdg.track_buffer(env.gpu_scene.targets.hiz_pyramid_buf.handle);
-        let mat_args_buf = rdg.track_buffer(fb.mat_args_buf.handle);
-        let mat_bin_meta_buf = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
         let depth_buckets_buf = rdg.track_buffer(fb.brick_depth_buckets_buf.handle);
         let feedback_buf = rdg.track_buffer(fb.feedback_buf.handle);
         let c_args_buf = rdg.track_buffer(c_args_handle);
@@ -763,28 +719,6 @@ impl RenderModule for VisibilityGeometryModule {
             vec![(vis64_buf, RdgBufferUsage::TransferDst)],
             RdgPassKind::FillBuffer {
                 buffer: vis64_handle,
-                value: 0,
-            },
-            false,
-        );
-        rdg.add_pass_full(
-            "ClearMatArgsBuf",
-            RdgQueue::Graphics,
-            vec![],
-            vec![(mat_args_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
-                buffer: fb.mat_args_buf.handle,
-                value: 0,
-            },
-            false,
-        );
-        rdg.add_pass_full(
-            "ClearMatBinMetaBuf",
-            RdgQueue::Graphics,
-            vec![],
-            vec![(mat_bin_meta_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
-                buffer: fb.mat_bin_meta_buf.handle,
                 value: 0,
             },
             false,

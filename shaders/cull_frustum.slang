@@ -76,8 +76,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuMeshTableEntry mesh = instMesh(inst, cam);
     uint flags = instFlags(inst);
 
-    bool is_dag_outline_only = (mesh.cluster_asset_bda != 0) && ((flags & 4u) != 0u);
-    if (mesh.cluster_asset_bda != 0 && !is_dag_outline_only) return;
+    if (mesh.cluster_asset_bda != 0) return;
 
     float3 center = instBoundsCenterRel(inst, cam);
     float radius = max(inst.bounds_sphere.w, 1.5) + 1.25;
@@ -120,7 +119,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     // 2. Shadow Cascade 0 (±100m)
-    if (!is_dag_outline_only && (flags & 16u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj, center, radius, 100.0)) {
+    if ((flags & 16u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj, center, radius, 100.0)) {
         IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_near_bda;
         uint* vis = (uint*)pc.visible_near_bda;
         uint slot = 0;
@@ -131,7 +130,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     // 3. Shadow Cascade 1 (±720m)
-    if (!is_dag_outline_only && (flags & 32u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius, 720.0)) {
+    if ((flags & 32u) != 0u && sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius, 720.0)) {
         IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_far_bda;
         uint* vis = (uint*)pc.visible_far_bda;
         uint slot = 0;

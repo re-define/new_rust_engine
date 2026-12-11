@@ -2,7 +2,9 @@
 //! (`dragon_core.gltf`), and environment assets.
 
 use crate::registry::AssetRegistry;
-use crate::types::{MaterialAsset, MeshAsset, OutlineMode, ShadingModel, SkeletonAsset, TextureAsset};
+use crate::types::{
+    MaterialAsset, MaterialFlags, MeshAsset, ShadingModel, SkeletonAsset, TextureAsset,
+};
 use anyhow::{Context, Result};
 use engine_core::AssetHandle;
 use glam::{Mat4, Vec3};
@@ -52,7 +54,14 @@ pub fn load_gltf_scene(
     path: &Path,
     default_shading: ShadingModel,
 ) -> Result<GltfSceneData> {
-    load_gltf_scene_with_options(registry, prefix, path, default_shading, false, false)
+    load_gltf_scene_with_options(
+        registry,
+        prefix,
+        path,
+        default_shading,
+        false,
+        MaterialFlags::NONE,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,14 +189,14 @@ fn import_gltf_with_khr_uv(
 
 /// Extended glTF 2.0 loader supporting automatic 12-bone skeletal foliage wind rigging
 /// (`skin_as_foliage = true`, zero vertex WPO!), native `KHR_texture_transform` UV baking,
-/// and alpine top-snow biome flag (`alpine_biome = true`).
+/// and generic extra `MaterialFlags` (e.g. `MaterialFlags::TOP_COAT`).
 pub fn load_gltf_scene_with_options(
     registry: &AssetRegistry,
     prefix: &str,
     path: &Path,
     default_shading: ShadingModel,
     skin_as_foliage: bool,
-    alpine_biome: bool,
+    extra_mat_flags: MaterialFlags,
 ) -> Result<GltfSceneData> {
     let (doc, buffers, images, mat_uv_xforms) = import_gltf_with_khr_uv(path)?;
 
@@ -277,30 +286,32 @@ pub fn load_gltf_scene_with_options(
                 _ => mat.alpha_cutoff().unwrap_or(0.0),
             }
         };
+        let emissive = mat.emissive_factor();
+        let has_emissive = emissive[0].max(emissive[1]).max(emissive[2]) > 0.05;
+        let shading = if has_emissive {
+            ShadingModel::Emitter
+        } else {
+            default_shading
+        };
+        let mut flags = extra_mat_flags;
+        if mat.double_sided() || shading == ShadingModel::Foliage {
+            flags |= MaterialFlags::DOUBLE_SIDED;
+        }
         let handle = registry.insert_named(
             &format!("{prefix}::mat::{idx}"),
             MaterialAsset {
                 name: mat.name().unwrap_or("gltf_mat").into(),
-                shading: default_shading,
+                shading,
                 base_color: pbr.base_color_factor(),
                 metallic: pbr.metallic_factor(),
                 roughness: pbr.roughness_factor(),
-                emissive: mat.emissive_factor(),
+                emissive,
                 alpha_cutoff,
-                double_sided: mat.double_sided() || default_shading == ShadingModel::Foliage,
-                outline: if default_shading == ShadingModel::Toon {
-                    OutlineMode::Hull
-                } else {
-                    OutlineMode::Off
-                },
+                flags,
                 albedo_tex,
-                surface_palette_tex: None,
                 normal_tex,
                 orm_tex,
-                detail_tex_a: None,
-                detail_tex_b: None,
-                detail_tex_c: None,
-                alpine_biome,
+                ..Default::default()
             },
         );
         mat_handles.push(handle);

@@ -13,8 +13,8 @@ use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
 use ash::vk;
 use engine_assets::{
-    AssetRegistry, GpuClusterAsset, GpuMaterialParamCollection, MaterialAsset, MeshAsset,
-    TextureUsage, is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh,
+    AssetRegistry, GpuClusterAsset, GpuWorldSurfaceParams, MaterialAsset, MeshAsset, TextureUsage,
+    is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh,
 };
 use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_rhi_vulkan::{
@@ -58,9 +58,8 @@ pub struct RenderPipelines {
     pub gpu_scene_scatter: vk::Pipeline,
     pub cull_frustum: vk::Pipeline,
     pub hiz_build: vk::Pipeline,
-    /// Decoupled UE 5.7 Geometry-Only VisBuffer64 + Depth Pipelines (ZERO GBuffer attachments!)
+    /// Decoupled UE 5.7 Geometry-Only VisBuffer64 + Depth Pipeline (ZERO GBuffer attachments!)
     pub geometry_vis: vk::Pipeline,
-    pub geometry_outline_hull: vk::Pipeline,
     pub shadow_depth: vk::Pipeline,
     /// Nanite-Grade Cluster DAG + 8-Way Spatial BVH + `VK_EXT_mesh_shader` + Compute SW Micro-Tris & Voxel Bricks!
     pub cluster_instances: vk::Pipeline,
@@ -119,16 +118,6 @@ impl RenderPipelines {
             &[],
             vk::Format::D32_SFLOAT,
             vk::CullModeFlags::NONE, // Safe for double-sided foliage & mixed glTF windings
-            true,
-        )?;
-        let geometry_outline_hull = create_graphics_pipeline(
-            &device,
-            bindless.pipeline_layout,
-            shaders::GEOMETRY_VIS_VERT,
-            Some(shaders::GEOMETRY_VIS_FRAG),
-            &[],
-            vk::Format::D32_SFLOAT,
-            vk::CullModeFlags::FRONT,
             true,
         )?;
         let shadow_depth = create_graphics_pipeline(
@@ -363,7 +352,6 @@ impl RenderPipelines {
             cull_frustum,
             hiz_build,
             geometry_vis,
-            geometry_outline_hull,
             shadow_depth,
             cluster_instances,
             cluster_bvh,
@@ -417,7 +405,6 @@ impl Drop for RenderPipelines {
             self.cull_frustum,
             self.hiz_build,
             self.geometry_vis,
-            self.geometry_outline_hull,
             self.shadow_depth,
             self.cluster_instances,
             self.cluster_bvh,
@@ -1371,8 +1358,10 @@ pub struct DynamicFrameBuffers {
     pub mat_pixel_list_buf: GpuBuffer,
     pub mat_bin_meta_buf: GpuBuffer,
     pub mat_args_buf: GpuBuffer,
-    /// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + MPC BDA descriptor table (`GpuVisFrameDesc`)
+    /// 200-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA descriptor table (`GpuVisFrameDesc`)
     pub vis_frame_buf: GpuBuffer,
+    /// Double-buffered 128-byte scene-agnostic `GpuWorldSurfaceParams` uniform buffer (zero Frame N-1 race!).
+    pub world_surface_buf: GpuBuffer,
     /// GPU open-addressing hash-table SVT feedback deduplication (`uint[512]` + compacted `uint[257]`)!
     pub svt_feedback_hash_buf: GpuBuffer,
     pub svt_feedback_compact_buf: GpuBuffer,
@@ -1391,9 +1380,6 @@ pub struct DrawBatch {
     pub index_count: u32,
     pub base_instance: u32,
     pub instance_count: u32,
-    pub outline_hull: bool,
-    /// True when the instance's main body already rendered via Nanite `cluster_mesh` and ONLY the outline hull needs drawing!
-    pub outline_only: bool,
     pub cast_shadow: bool,
     pub far_shadow_caster: bool,
 }
@@ -1427,9 +1413,6 @@ pub struct GpuSceneCache {
     dirty_materials: HashSet<AssetId>,
     pending_mat_uploads: Vec<(u32, GpuMaterial)>,
     material_slots_used: u32,
-    /// 128-byte UE-style `MaterialParameterCollection` (MPC) global biome/material uniform buffer!
-    pub mpc_buf: GpuBuffer,
-    pub mpc: GpuMaterialParamCollection,
     pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
     /// Persistent cross-frame VSM physical page cache tags (`int4[256]`), virtual->physical mapping (`uint[320]`),
     /// dirty page worklist (`uint2[256]`), and dispatch indirect args (`uint[4]`).
@@ -1534,15 +1517,6 @@ impl GpuSceneCache {
             u32::MAX,
             u32::MAX,
         );
-        let mpc = GpuMaterialParamCollection::default();
-        let mut mpc_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            "MaterialParamCollection_128B",
-            std::mem::size_of::<GpuMaterialParamCollection>() as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER,
-            MemoryLocation::CpuToGpu,
-        )?;
-        mpc_buf.write_mapped(0, bytemuck::bytes_of(&mpc))?;
 
         let make_frame_bufs = |slot: usize| -> Result<DynamicFrameBuffers> {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER;
@@ -1861,6 +1835,17 @@ impl GpuSceneCache {
                     usage,
                     MemoryLocation::CpuToGpu,
                 )?,
+                world_surface_buf: {
+                    let mut b = GpuBuffer::new(
+                        Arc::clone(&device),
+                        &format!("WorldSurfaceParams_{slot}"),
+                        std::mem::size_of::<GpuWorldSurfaceParams>() as u64,
+                        usage,
+                        MemoryLocation::CpuToGpu,
+                    )?;
+                    b.write_mapped(0, bytemuck::bytes_of(&GpuWorldSurfaceParams::default()))?;
+                    b
+                },
                 svt_feedback_hash_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("SvtFbHash_{slot}"),
@@ -2124,8 +2109,6 @@ impl GpuSceneCache {
             dirty_materials: HashSet::new(),
             pending_mat_uploads: vec![(0, default_mat)],
             material_slots_used: 1,
-            mpc_buf,
-            mpc,
             frame_bufs,
             vsm_tags_buf,
             vsm_mapping_buf,
@@ -2510,11 +2493,6 @@ impl GpuSceneCache {
         Ok(Some((mesh_idx, i_handle, index_type, count, has_cluster, bvh_depth)))
     }
 
-    /// Mark a material asset dirty so its `GpuMaterial` slot is re-uploaded on the next Transfer DMA.
-    pub fn mark_material_dirty(&mut self, id: AssetId) {
-        self.dirty_materials.insert(id);
-    }
-
     /// Drain newly-registered materials, mesh-table entries, and per-slot skinning matrices into
     /// `StagingRingBuffer` for zero-stall Dedicated Transfer Queue DMA updates into `GpuOnly` VRAM!
     pub fn drain_gpu_scene_transfers(
@@ -2581,7 +2559,8 @@ impl GpuSceneCache {
 
     /// Upload current frame's `RenderSnapshot` into persistent `GpuOnly` GPUScene via dirty-scatter
     /// patches (99%+ PCIe upload savings for static scenes!), dynamic-only `prev_models_buf`,
-    /// persistent `material_table_buf` & `mesh_table_buf`, and 208-byte `GpuVisFrameDesc`.
+    /// persistent `material_table_buf` & `mesh_table_buf`, double-buffered `GpuWorldSurfaceParams`,
+    /// and 200-byte `GpuVisFrameDesc`.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_frame(
         &mut self,
@@ -2590,6 +2569,7 @@ impl GpuSceneCache {
         assets: &AssetRegistry,
         taa_blend: f32,
         denoise_mode: u32,
+        world_surface: GpuWorldSurfaceParams,
         page_residency_bda: u64,
     ) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
@@ -2638,7 +2618,7 @@ impl GpuSceneCache {
                     Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
                     None => u32::MAX,
                 };
-                let palette_vt = match m.surface_palette_tex {
+                let uv_lut_vt = match m.uv_lut_tex {
                     Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::LutPalette)?,
                     None => u32::MAX,
                 };
@@ -2675,7 +2655,7 @@ impl GpuSceneCache {
                 let encoded = encode_material_gpu(
                     &m,
                     albedo_vt,
-                    palette_vt,
+                    uv_lut_vt,
                     normal_vt,
                     orm_vt,
                     detail_a_vt,
@@ -2707,9 +2687,8 @@ impl GpuSceneCache {
         let mut dag_inst_cnt = 0u32;
         let mut max_bvh_depth = 1u32;
         let mut tri_sum = 0u64;
-        // (mesh_id, index_buf, index_type, index_count, outline_hull, outline_only, cast_shadow, far_shadow_caster)
-        let mut cur_mesh: Option<(AssetId, vk::Buffer, vk::IndexType, u32, bool, bool, bool, bool)> =
-            None;
+        // (mesh_id, index_buf, index_type, index_count, cast_shadow, far_shadow_caster)
+        let mut cur_mesh: Option<(AssetId, vk::Buffer, vk::IndexType, u32, bool, bool)> = None;
         let mut trad_slot_cursor = 0u32;
         let mut batch_start = 0u32;
 
@@ -2734,10 +2713,6 @@ impl GpuSceneCache {
             if item.tags.contains(EntityTags::WATER_EFFECT) {
                 flags |= 2;
             }
-            let wants_outline = item.tags.contains(EntityTags::OUTLINE);
-            if wants_outline {
-                flags |= 4;
-            }
             let is_proxy = item.tags.contains(EntityTags::HLOD_PROXY);
             if is_proxy {
                 flags |= 8;
@@ -2751,30 +2726,24 @@ impl GpuSceneCache {
                 flags |= 32;
             }
 
-            let needs_trad_batch = !use_dag || wants_outline;
-            let outline_only = use_dag && wants_outline;
-            let batch_cast_shadow = if outline_only { false } else { cast_shadow };
-            let batch_far_shadow = if outline_only { false } else { far_shadow_caster };
             if use_dag {
                 dag_inst_cnt += 1;
                 max_bvh_depth = max_bvh_depth.max(mesh_bvh_depth);
             }
 
-            let (cur_batch_idx, cur_batch_base) = if !needs_trad_batch {
+            let (cur_batch_idx, cur_batch_base) = if use_dag {
                 (0u32, 0u32)
             } else {
                 let t_slot = trad_slot_cursor;
                 match cur_mesh {
-                    Some((prev_id, prev_ib, prev_it, prev_ic, prev_out, prev_oo, prev_sh, prev_far))
+                    Some((prev_id, prev_ib, prev_it, prev_ic, prev_sh, prev_far))
                         if prev_id == item.mesh.id
-                            && prev_out == wants_outline
-                            && prev_oo == outline_only
-                            && prev_sh == batch_cast_shadow
-                            && prev_far == batch_far_shadow =>
+                            && prev_sh == cast_shadow
+                            && prev_far == far_shadow_caster =>
                     {
                         let _ = (prev_ib, prev_it, prev_ic);
                     }
-                    Some((_, prev_ib, prev_it, prev_ic, prev_out, prev_oo, prev_sh, prev_far)) => {
+                    Some((_, prev_ib, prev_it, prev_ic, prev_sh, prev_far)) => {
                         if self.draw_batches.len() + 1 >= Self::MAX_BATCHES {
                             break;
                         }
@@ -2786,8 +2755,6 @@ impl GpuSceneCache {
                             index_count: prev_ic,
                             base_instance: batch_start,
                             instance_count: t_slot - batch_start,
-                            outline_hull: prev_out,
-                            outline_only: prev_oo,
                             cast_shadow: prev_sh,
                             far_shadow_caster: prev_far,
                         });
@@ -2797,10 +2764,8 @@ impl GpuSceneCache {
                             i_buf,
                             i_type,
                             i_count,
-                            wants_outline,
-                            outline_only,
-                            batch_cast_shadow,
-                            batch_far_shadow,
+                            cast_shadow,
+                            far_shadow_caster,
                         ));
                     }
                     None => {
@@ -2810,10 +2775,8 @@ impl GpuSceneCache {
                             i_buf,
                             i_type,
                             i_count,
-                            wants_outline,
-                            outline_only,
-                            batch_cast_shadow,
-                            batch_far_shadow,
+                            cast_shadow,
+                            far_shadow_caster,
                         ));
                     }
                 }
@@ -2882,7 +2845,7 @@ impl GpuSceneCache {
                 batch_and_base,
             });
         }
-        if let Some((_, prev_ib, prev_it, prev_ic, prev_out, prev_oo, prev_sh, prev_far)) = cur_mesh
+        if let Some((_, prev_ib, prev_it, prev_ic, prev_sh, prev_far)) = cur_mesh
             && trad_slot_cursor > batch_start
             && self.draw_batches.len() < Self::MAX_BATCHES
         {
@@ -2894,8 +2857,6 @@ impl GpuSceneCache {
                 index_count: prev_ic,
                 base_instance: batch_start,
                 instance_count: trad_slot_cursor - batch_start,
-                outline_hull: prev_out,
-                outline_only: prev_oo,
                 cast_shadow: prev_sh,
                 far_shadow_caster: prev_far,
             });
@@ -3009,13 +2970,14 @@ impl GpuSceneCache {
         let vis64_bda = self.targets.vis64_buf.device_address;
         let shading_mask_bda = self.targets.shading_mask_buf.device_address;
         let vt_table_bda = self.vt.table_bda();
-        let svt_page_table_bda = self.vt.page_table_bda();
         let mat_table_bda = self.material_table_buf.device_address;
-        self.mpc.misc_globals[2] = self.vt.stats.residency_mip_bias;
-        self.mpc.misc_globals[3] = (snapshot.frame_index & 0x3F) as f32;
-        self.mpc_buf.write_mapped(0, bytemuck::bytes_of(&self.mpc))?;
-        let mpc_bda = self.mpc_buf.device_address;
+        let mut ws = world_surface;
+        ws.weather_and_globals[2] = self.vt.stats.residency_mip_bias;
+        ws.weather_and_globals[3] = snapshot.delta_time_s.clamp(1.0e-4, 0.1);
         let fb = &mut self.frame_bufs[slot];
+        fb.world_surface_buf
+            .write_mapped(0, bytemuck::bytes_of(&ws))?;
+        let world_surface_bda = fb.world_surface_buf.device_address;
         let gpu_vis_frame = GpuVisFrameDesc {
             camera_bda: fb.camera_buf.device_address,
             vis64_bda,
@@ -3037,10 +2999,9 @@ impl GpuSceneCache {
             mat_args_bda: fb.mat_args_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
             shading_mask_bda,
-            mpc_bda,
+            world_surface_bda,
             svt_feedback_hash_bda: fb.svt_feedback_hash_buf.device_address,
             svt_feedback_compact_bda: fb.svt_feedback_compact_buf.device_address,
-            svt_page_table_bda,
             soft_tri_p1_bda: fb.cluster_soft_tri_pass1_buf.device_address,
             soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
         };

@@ -160,16 +160,28 @@ pub struct GpuLight {
 }
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 64);
 
-/// 80-byte GPU material record pointing to Bindless texture slots (Albedo, Palette, NormalGL, ORM, Alpine Details).
+/// 112-byte scene-agnostic GPU material record pointing to Bindless/SVT texture slots + generic custom params.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuMaterial {
     pub base_color: [f32; 4],
     pub pbr_params: [f32; 4],
-    pub emissive_and_flags: [f32; 4],
+    /// rgb: direct linear HDR emissive radiance, w: per-material top-coat strength scale
+    pub emissive_and_coat: [f32; 4],
+    /// x: albedo, y: uv_lut, z: normal_gl, w: orm
     pub tex_slots: [u32; 4],
+    /// x: detail_a, y: detail_b, z: detail_c, w: `MaterialFlags` bitmask
     pub extra_slots: [u32; 4],
+    /// Generic material parameters slot 0:
+    /// - Foliage (`VERTEX_PALETTE`): rgb = secondary_color, w = tip_blend
+    /// - Water: rgb = foam_color, w = foam_strength
+    pub custom_vec0: [f32; 4],
+    /// Generic material parameters slot 1:
+    /// - Foliage (`VERTEX_PALETTE`): rgb = tip_color, w = spatial_variation
+    /// - Water: x = wave_speed, y = world_wave_amp, z = uv_flow_speed, w = uv_disp_amp
+    pub custom_vec1: [f32; 4],
 }
+const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 112);
 
 /// Slim 96-byte persistent `GpuOnly` GPUScene Instance (`224 B -> 96 B`, 57% reduction!)
 /// matching `GpuDrawInstance` in `shaders/common.slang`.
@@ -216,7 +228,7 @@ pub struct GpuVsmFrame {
 }
 const _: () = assert!(std::mem::size_of::<GpuVsmFrame>() == 192);
 
-/// 208-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + MPC BDA table
+/// 200-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA table
 /// matching `GpuVisFrameDesc` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -241,14 +253,13 @@ pub struct GpuVisFrameDesc {
     pub mat_args_bda: u64,
     pub cluster_args_bda: u64,
     pub shading_mask_bda: u64,
-    pub mpc_bda: u64,
+    pub world_surface_bda: u64,
     pub svt_feedback_hash_bda: u64,
     pub svt_feedback_compact_bda: u64,
-    pub svt_page_table_bda: u64,
     pub soft_tri_p1_bda: u64,
     pub soft_tri_p2_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 208);
+const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 200);
 
 /// 128-byte GPU->CPU asynchronous telemetry & streaming demand feedback packet (`uint[32]`),
 /// read back on retired frame slot `N - 2` with zero pipeline stalls!
@@ -506,6 +517,7 @@ pub struct ExtractedRenderItem {
 #[derive(Clone)]
 pub struct RenderSnapshot {
     pub frame_index: u64,
+    pub delta_time_s: f32,
     pub camera: CameraSnapshot,
     pub prev_view_proj: Mat4,
     pub items: Vec<ExtractedRenderItem>,
@@ -520,6 +532,7 @@ pub struct RenderSnapshot {
 #[allow(clippy::too_many_arguments)]
 pub fn extract_snapshot(
     frame_index: u64,
+    delta_time_s: f32,
     world: &World,
     assets: &AssetRegistry,
     camera: CameraSnapshot,
@@ -732,6 +745,7 @@ pub fn extract_snapshot(
 
     RenderSnapshot {
         frame_index,
+        delta_time_s,
         camera,
         prev_view_proj,
         items,
@@ -745,7 +759,7 @@ pub fn extract_snapshot(
 pub fn encode_material_gpu(
     mat: &MaterialAsset,
     albedo_slot: u32,
-    palette_slot: u32,
+    uv_lut_slot: u32,
     normal_slot: u32,
     orm_slot: u32,
     detail_a_slot: u32,
@@ -760,23 +774,47 @@ pub fn encode_material_gpu(
         ShadingModel::Emitter => 4.0,
         ShadingModel::Terrain => 5.0,
     };
-    let mut mat_flags = 0u32;
-    if mat.double_sided {
-        mat_flags |= 1;
+    let mut mat_flags = mat.flags.0;
+    if uv_lut_slot != u32::MAX {
+        mat_flags |= engine_assets::MaterialFlags::UV_LUT.0;
     }
-    if mat.alpine_biome {
-        mat_flags |= 2;
-    }
+    let (custom_vec0, custom_vec1) = match mat.shading {
+        ShadingModel::Water => (
+            [
+                mat.water_foam_color[0],
+                mat.water_foam_color[1],
+                mat.water_foam_color[2],
+                mat.water_foam_strength,
+            ],
+            mat.water_wave_params,
+        ),
+        _ => (
+            [
+                mat.vertex_palette_secondary[0],
+                mat.vertex_palette_secondary[1],
+                mat.vertex_palette_secondary[2],
+                mat.vertex_palette_tip_blend,
+            ],
+            [
+                mat.vertex_palette_tip[0],
+                mat.vertex_palette_tip[1],
+                mat.vertex_palette_tip[2],
+                mat.vertex_palette_variation,
+            ],
+        ),
+    };
     GpuMaterial {
         base_color: mat.base_color,
         pbr_params: [mat.metallic, mat.roughness, mat.alpha_cutoff, shading_code],
-        emissive_and_flags: [
+        emissive_and_coat: [
             mat.emissive[0],
             mat.emissive[1],
             mat.emissive[2],
-            mat.outline as u32 as f32,
+            mat.coat_strength,
         ],
-        tex_slots: [albedo_slot, palette_slot, normal_slot, orm_slot],
+        tex_slots: [albedo_slot, uv_lut_slot, normal_slot, orm_slot],
         extra_slots: [detail_a_slot, detail_b_slot, detail_c_slot, mat_flags],
+        custom_vec0,
+        custom_vec1,
     }
 }

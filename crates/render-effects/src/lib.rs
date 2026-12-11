@@ -30,7 +30,6 @@ struct EffectsPush {
     camera_bda: u64,
     vis64_bda: u64,
     resolved_lighting_slot: u32,
-    gbuf_normal_slot: u32,
     sky_view_slot: u32,
     sky_aerial_slot: u32,
     vol_fog_slot: u32,
@@ -38,9 +37,8 @@ struct EffectsPush {
     width: u32,
     height: u32,
     enable_aerial_fog: u32,
-    _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<EffectsPush>() == 56);
+const _: () = assert!(std::mem::size_of::<EffectsPush>() == 48);
 
 pub struct AerialSkyEffectsModule;
 
@@ -60,7 +58,6 @@ impl RenderModule for AerialSkyEffectsModule {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let res_id = bb.resolved_lighting.expect("resolved_lighting registered");
-        let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
         let hdr_id = bb.hdr_color.expect("hdr_color registered");
         let sv_id = bb.sky_view.expect("sky_view registered");
         let aer_id = bb.sky_aerial.expect("sky_aerial registered");
@@ -144,7 +141,6 @@ impl RenderModule for AerialSkyEffectsModule {
             camera_bda: cam_bda,
             vis64_bda: env.gpu_scene.targets.vis64_buf.device_address,
             resolved_lighting_slot: rdg.image_info(res_id).sampled_slot,
-            gbuf_normal_slot: rdg.image_info(nrm_id).sampled_slot,
             sky_view_slot: rdg.image_info(sv_id).sampled_slot,
             sky_aerial_slot: rdg.image_info(aer_id).sampled_slot,
             vol_fog_slot: rdg.image_info(vf_int_id).sampled_slot,
@@ -152,7 +148,6 @@ impl RenderModule for AerialSkyEffectsModule {
             width: w,
             height: h,
             enable_aerial_fog: mode_flags,
-            _pad0: 0,
         };
 
         rdg.add_pass_full(
@@ -160,7 +155,6 @@ impl RenderModule for AerialSkyEffectsModule {
             RdgQueue::Graphics,
             vec![
                 RdgImageAccess::all(res_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(aer_id, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(vf_int_id, RdgUsage::ShaderSampledRead),

@@ -34,6 +34,17 @@ const _: () = assert!(std::mem::size_of::<MaterialBinPush>() == 40);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
+struct MaterialBinScatterPush {
+    vis_frame_bda: u64,
+    width: u32,
+    height: u32,
+    max_shaded_pixels: u32,
+    tiles_x: u32,
+}
+const _: () = assert!(std::mem::size_of::<MaterialBinScatterPush>() == 24);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
 struct MaterialReservePush {
     vis_frame_bda: u64,
     max_shaded_pixels: u32,
@@ -48,13 +59,11 @@ struct MaterialResolvePush {
     width: u32,
     height: u32,
     max_shaded_pixels: u32,
-    bin_id: u32,
     out_albedo_u: u32,
     out_normal_u: u32,
     out_motion_u: u32,
-    _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 40);
+const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 32);
 
 pub struct SurfaceMaterialModule;
 
@@ -111,7 +120,19 @@ impl RenderModule for SurfaceMaterialModule {
         let brk_soft_p1_buf = rdg.track_buffer(fb.brick_soft_pass1_buf.handle);
         let brk_soft_p2_buf = rdg.track_buffer(fb.brick_soft_pass2_buf.handle);
 
-        // 0. Clear GPU SVT feedback hash-table & compacted unique-key buffer (RDG handles sync!)
+        // 0. Clear GPU SVT feedback & per-bin counters (owned cleanly by render-material;
+        //    `mat_args_buf` is unconditionally overwritten by `MaterialBinReservePass` so needs no clear!)
+        rdg.add_pass_full(
+            "ClearMatBinMetaBuf",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(mat_bin_meta_buf, RdgBufferUsage::TransferDst)],
+            RdgPassKind::FillBuffer {
+                buffer: fb.mat_bin_meta_buf.handle,
+                value: 0,
+            },
+            false,
+        );
         rdg.add_pass_full(
             "ClearSvtFeedbackHash",
             RdgQueue::Graphics,
@@ -204,6 +225,13 @@ impl RenderModule for SurfaceMaterialModule {
         );
 
         // 3. Official UE Pass 3: `SHADING_BIN_SCATTER` (O(1) cached 4-bit ShadingMask read + Wave Scalarization!)
+        let scatter_pc = MaterialBinScatterPush {
+            vis_frame_bda,
+            width: w,
+            height: h,
+            max_shaded_pixels,
+            tiles_x,
+        };
         rdg.add_pass_full(
             "MaterialBinScatterPass",
             RdgQueue::Graphics,
@@ -215,7 +243,7 @@ impl RenderModule for SurfaceMaterialModule {
             ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_scatter,
-                push_constants: bytemuck::bytes_of(&bin_pc).to_vec(),
+                push_constants: bytemuck::bytes_of(&scatter_pc).to_vec(),
                 groups: [tiles_x, tiles_y, 1],
             },
             false,
@@ -230,18 +258,16 @@ impl RenderModule for SurfaceMaterialModule {
             "MaterialShadeBin_Emitter",
             "MaterialShadeBin_Terrain",
         ];
+        let res_pc = MaterialResolvePush {
+            vis_frame_bda,
+            width: w,
+            height: h,
+            max_shaded_pixels,
+            out_albedo_u,
+            out_normal_u,
+            out_motion_u,
+        };
         for (bin_idx, &pass_name) in BIN_NAMES.iter().enumerate() {
-            let res_pc = MaterialResolvePush {
-                vis_frame_bda,
-                width: w,
-                height: h,
-                max_shaded_pixels,
-                bin_id: bin_idx as u32,
-                out_albedo_u,
-                out_normal_u,
-                out_motion_u,
-                _pad0: 0,
-            };
             rdg.add_pass_full(
                 pass_name,
                 RdgQueue::Graphics,

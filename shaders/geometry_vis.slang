@@ -1,5 +1,5 @@
 // Decoupled Geometry-Only Visibility Buffer Pass for Traditional Meshes (`geometry_vis.slang`:
-// Streaming Terrain, Glacial Water, Pre-baked Horizon Proxies, and Cartoon Outline Hulls).
+// Streaming Terrain, Animated Water, and Pre-baked Horizon Proxies).
 // Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` + 96-byte `GpuDrawInstance`
 // + 16-bit `prim_id` (65,536 triangles per traditional mesh without overflow!).
 import common;
@@ -14,9 +14,7 @@ struct GeometryPush {
     uint64_t vis64_bda;           // offset 40
     uint64_t vt_table_bda;        // offset 48
     uint base_instance;           // offset 56
-    uint outline_pass;            // offset 60
-    uint pass_bit;                // offset 64
-    uint _pad0;                   // offset 68
+    uint pass_bit;                // offset 60
 };
 
 [[vk::push_constant]] ConstantBuffer<GeometryPush> pc;
@@ -61,14 +59,12 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
         }
     }
 
-    if ((instFlags(inst) & 2u) != 0u && (mat.extra_slots.w & 2u) == 0u) {
-        float t = cam.camera_world_pos.w;
-        float wave = sin(v.uv.y * 28.0 - t * 9.0 + v.uv.x * 6.0) * 0.045;
+    // Generic data-driven UV-flow surface displacement (enabled solely by `SHADING_WATER` + `custom_vec1.w > 0`)
+    if (uint(round(mat.pbr_params.w)) == SHADING_WATER && mat.custom_vec1.w > 0.0) {
+        float t = cam.camera_world_pos.w * mat.custom_vec1.x;
+        float flow_spd = mat.custom_vec1.z;
+        float wave = sin(v.uv.y * 28.0 - t * flow_spd + v.uv.x * 6.0) * mat.custom_vec1.w;
         local_pos += local_nrm * wave;
-    }
-
-    if (pc.outline_pass != 0u) {
-        local_pos += normalize(local_nrm) * 0.018;
     }
 
     float4 world4 = mul(instModelRel(inst, cam), float4(local_pos, 1.0));
@@ -83,7 +79,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
 void fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.z];
-    if (pc.outline_pass == 0u && mat.pbr_params.z > 0.0 && mat.tex_slots.x != 0xFFFFFFFFu) {
+    if (mat.pbr_params.z > 0.0 && mat.tex_slots.x != 0xFFFFFFFFu) {
         if (vtSampleAlpha(cam, pc.vt_table_bda, mat.tex_slots.x, inp.uv) < mat.pbr_params.z) {
             discard;
         }
@@ -91,9 +87,7 @@ void fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
 
     uint2 px = uint2(inp.clip_pos.xy);
     if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
-        uint vis_id = (pc.outline_pass != 0u)
-            ? packVisOutline(inp.vis_meta.y)
-            : packVisTradTri(pc.pass_bit, inp.vis_meta.x, prim_id);
+        uint vis_id = packVisTradTri(pc.pass_bit, inp.vis_meta.x, prim_id);
         uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
         InterlockedMax(vis64[px.y * cam.screen_and_counts.x + px.x], packVis64(inp.clip_pos.z, vis_id));
     }

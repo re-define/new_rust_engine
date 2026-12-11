@@ -40,6 +40,6 @@ pub use io_service::{DiskIoService, PageReadCompleted, PageReadRequest, PageTarg
 pub use registry::{Asset, AssetRegistry, AssetState};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{
-    ColliderShape, GpuMaterialParamCollection, MaterialAsset, MeshAsset, MeshFlags, OutlineMode,
+    ColliderShape, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags, MeshAsset, MeshFlags,
     PhysicsProxyAsset, ShadingModel, SkeletonAsset, TextureAsset,
 };

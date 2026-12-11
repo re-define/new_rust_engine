@@ -7,6 +7,7 @@ use crate::gpu_scene::GpuSceneCache;
 use crate::rdg::RdgBuilder;
 use crate::snapshot::RenderSnapshot;
 use anyhow::Result;
+use engine_assets::GpuWorldSurfaceParams;
 use engine_jobs::WorkerPool;
 use engine_rhi_vulkan::WorkerCommandPools;
 
@@ -31,25 +32,27 @@ pub enum DenoiseMode {
 #[derive(Clone, Copy, Debug)]
 pub struct RenderConfig {
     pub enable_shadows: bool,
-    pub enable_outlines: bool,
     pub denoise_mode: DenoiseMode,
     pub enable_aerial_fog: bool,
     /// Enables Kovir Alpine Valley height fog + depth-aware ray-marched cliffside cloud mist.
     pub alpine_atmosphere: bool,
     pub enable_taa: bool,
     pub taa_blend: f32,
+    /// Scene-authored generic World Surface Parameter Collection (triplanar terrain layers,
+    /// top-coat deposition, and global wetness).
+    pub world_surface: GpuWorldSurfaceParams,
 }
 
 impl Default for RenderConfig {
     fn default() -> Self {
         Self {
             enable_shadows: true,
-            enable_outlines: true,
             denoise_mode: DenoiseMode::RelaxAtrous,
             enable_aerial_fog: true,
             alpine_atmosphere: false,
             enable_taa: true,
             taa_blend: 0.16,
+            world_surface: GpuWorldSurfaceParams::default(),
         }
     }
 }

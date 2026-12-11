@@ -37,7 +37,6 @@ impl EntityTags {
     // Rendering & Lighting (bits 24..39)
     pub const VISIBLE: Self          = Self(1 << 24);
     pub const CAST_SHADOW: Self      = Self(1 << 25);
-    pub const OUTLINE: Self          = Self(1 << 26);
     pub const CLUSTER_LOD: Self      = Self(1 << 27);
     pub const VOXEL_FOLIAGE: Self    = Self(1 << 28);
     pub const LIGHT: Self            = Self(1 << 29);
