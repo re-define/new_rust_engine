@@ -18,7 +18,7 @@ mod tour;
 mod video;
 
 use anyhow::Result;
-use citadel::{CitadelLightRig, build_citadel_scene, sync_npc_scene_graph_children};
+use citadel::{CitadelLightRig, build_citadel_scene};
 use engine_assets::{
     MeshAsset, compute_mesh_dag_hash, is_dag_eligible_mesh, is_foliage_dag_mesh,
     load_or_bake_mesh_dag_bvh,
@@ -680,7 +680,6 @@ fn run_flicker_audit(
             let cel = light_rig.update_day_night(&mut engine, if moving_sun { dt } else { 0.0 });
             let cam = make_camera(eye, target, width, height, w as f32 * dt, &cel, [0.0, 0.0]);
             let _ = engine.step_frame(cam, dt, false, None, cel.phase)?;
-            sync_npc_scene_graph_children(&mut engine);
         }
 
         let mut frames: Vec<Vec<u8>> = Vec::new();
@@ -690,7 +689,6 @@ fn run_flicker_audit(
             let jy = (halton((f % 8) + 1, 3) - 0.5) / (height as f32) * 2.0;
             let cam = make_camera(eye, target, width, height, engine.elapsed_s, &cel, [jx, jy]);
             let out = engine.step_frame(cam, dt, true, None, cel.phase)?;
-            sync_npc_scene_graph_children(&mut engine);
             let gs = out.metrics.gpu_stream;
             if f == 5 || f == 10 || f == 15 {
                 let cands_est = gs.tri_clusters_pass1 + gs.tri_clusters_hiz_culled + gs.voxel_clusters_visible;
@@ -837,7 +835,6 @@ fn run_video_capture(
         let (eye, target) = scene.sample_camera(0.0);
         let cam = make_camera(eye, target, width, height, w as f32 * dt, &cel, [0.0, 0.0]);
         let _ = engine.step_frame(cam, dt, false, None, cel.phase)?;
-        sync_npc_scene_graph_children(&mut engine);
     }
 
     let mut total_gt = 0.0f32;
@@ -867,7 +864,6 @@ fn run_video_capture(
 
         let cam = make_camera(eye, target, width, height, engine.elapsed_s, &cel, [jx, jy]);
         let outcome = engine.step_frame(cam, dt, true, None, cel.phase)?;
-        sync_npc_scene_graph_children(&mut engine);
 
         total_gt += outcome.gt_ms;
         total_rt += outcome.metrics.rt_ms;
@@ -1251,7 +1247,6 @@ fn run_interactive_studio(
                     eprintln!("step_frame error: {e:#}");
                     break;
                 }
-                sync_npc_scene_graph_children(&mut engine);
             }
             let _ = engine.flush_gpu();
         })?;

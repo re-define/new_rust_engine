@@ -188,45 +188,6 @@ impl Drop for WorldMemoryArena {
     }
 }
 
-/// Linear bump allocator reset in O(1) at frame boundaries for temporary per-frame snapshots.
-pub struct FrameArena {
-    buf: Vec<u8>,
-    cursor: usize,
-}
-
-impl FrameArena {
-    pub fn with_capacity(bytes: usize) -> Self {
-        Self {
-            buf: vec![0u8; bytes.max(64 * 1024)],
-            cursor: 0,
-        }
-    }
-
-    #[inline]
-    pub fn reset(&mut self) {
-        self.cursor = 0;
-    }
-
-    #[inline]
-    pub fn used_bytes(&self) -> usize {
-        self.cursor
-    }
-
-    pub fn alloc_slice_copy<T: Pod>(&mut self, src: &[T]) -> Option<&mut [T]> {
-        let align = std::mem::align_of::<T>().max(1);
-        let bytes = std::mem::size_of_val(src);
-        let start = (self.cursor + align - 1) & !(align - 1);
-        let end = start.checked_add(bytes)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        self.cursor = end;
-        let dst = &mut self.buf[start..end];
-        dst.copy_from_slice(bytemuck::cast_slice(src));
-        Some(bytemuck::cast_slice_mut(dst))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -455,7 +455,7 @@ fn execute_render_frame(
         vk::ImageLayout::UNDEFINED,
     ));
     bb.depth_reverse_z = Some(rdg.register_image(
-        FrameRenderTargets::as_rdg_resource(&t.depth, s.depth_s, 0),
+        FrameRenderTargets::as_rdg_resource(&t.depth, u32::MAX, 0),
         vk::ImageLayout::UNDEFINED,
     ));
     bb.motion_vectors = Some(rdg.register_image(
@@ -677,7 +677,7 @@ fn execute_render_frame(
 
     // 6. Compile RDG (Dual Image+Buffer Dead-Pass Culling + AsyncCompute Fork/Join + Transient Aliasing
     //    + Per-Mip Synchronization2 + GPU Split Events + Automatic RenderPass Merging!)
-    let (mut packet, rdg_report) = rdg.compile(snapshot.frame_index, transfer_copies, None);
+    let (mut packet, rdg_report) = rdg.compile(snapshot.frame_index, transfer_copies);
     packet.image_copies = image_copies;
     if has_swapchain {
         packet.present_blit_src = Some((

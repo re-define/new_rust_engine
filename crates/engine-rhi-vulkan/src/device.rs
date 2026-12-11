@@ -44,6 +44,7 @@ pub struct VulkanDevice {
     pub mesh_shader_fn: Option<ash::ext::mesh_shader::Device>,
     pub supports_mesh_shader: bool,
     pub supports_int64_atomics: bool,
+    pub supports_bc_compression: bool,
 }
 
 impl VulkanDevice {
@@ -170,6 +171,7 @@ impl VulkanDevice {
         let mut v12_query = vk::PhysicalDeviceVulkan12Features::default();
         let mut feat12_query = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12_query);
         unsafe { instance.get_physical_device_features2(physical_device, &mut feat12_query) };
+        let supports_bc_compression = feat12_query.features.texture_compression_bc == vk::TRUE;
         let supports_int64_atomics = v12_query.shader_buffer_int64_atomics == vk::TRUE;
 
         let mut device_exts: Vec<*const i8> = Vec::new();
@@ -182,8 +184,7 @@ impl VulkanDevice {
 
         let features10 = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(true)
-            .fill_mode_non_solid(true)
-            .geometry_shader(true)
+            .texture_compression_bc(supports_bc_compression)
             .shader_int64(true)
             .fragment_stores_and_atomics(true)
             .shader_storage_image_read_without_format(true)
@@ -290,6 +291,7 @@ impl VulkanDevice {
             mesh_shader_fn,
             supports_mesh_shader: mesh_shader_supported,
             supports_int64_atomics,
+            supports_bc_compression,
         }))
     }
 

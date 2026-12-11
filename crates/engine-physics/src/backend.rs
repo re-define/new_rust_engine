@@ -24,8 +24,6 @@ pub struct PhysicsBodySpawn {
     pub restitution: f32,
     pub linear_velocity: Vec3,
     pub angular_velocity: Vec3,
-    pub is_spring_pad: bool,
-    pub spring_impulse: f32,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -11,6 +11,6 @@ pub mod world;
 
 pub use block_soa::{BLOCK_ENTITY_CAPACITY, EntityRowData};
 pub use light::{LightComponent, LightKind};
-pub use scene_graph::{Prefab, PrefabNode, SceneGraph};
+pub use scene_graph::SceneGraph;
 pub use streaming::{ChunkBlueprint, ChunkResidency, StreamingConfig, StreamingStats};
 pub use world::{EntityLocation, EntitySpawnDesc, MigrationRequest, SpatialChunk, World};

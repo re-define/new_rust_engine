@@ -56,12 +56,6 @@ struct MaterialResolvePush {
 }
 const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 40);
 
-#[derive(Clone, Copy, Debug)]
-pub struct MaterialFrameSummary {
-    pub draw_batches: usize,
-    pub virtual_textures: usize,
-}
-
 pub struct SurfaceMaterialModule;
 
 impl RenderModule for SurfaceMaterialModule {
@@ -177,7 +171,6 @@ impl RenderModule for SurfaceMaterialModule {
                 (brk_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
                 (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageReadWrite),
                 (shading_mask_buf, RdgBufferUsage::ComputeStorageWrite),
-                (cluster_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
             ],
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_count,
@@ -286,10 +279,6 @@ impl RenderModule for SurfaceMaterialModule {
             );
         }
 
-        bb.insert_custom(MaterialFrameSummary {
-            draw_batches: env.gpu_scene.draw_batches.len(),
-            virtual_textures: env.gpu_scene.vt.len(),
-        });
         Ok(())
     }
 }

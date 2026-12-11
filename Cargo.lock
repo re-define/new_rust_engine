@@ -1296,17 +1296,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "engine-motion-gen"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "engine-uaf",
- "glam",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "engine-mover"
 version = "0.1.0"
 dependencies = [

@@ -471,102 +471,6 @@ impl GpuImage {
             device,
         })
     }
-
-    /// Create a 2D array (or cubemap) image with `array_layers >= 1`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_2d_array(
-        device: Arc<VulkanDevice>,
-        name: &str,
-        width: u32,
-        height: u32,
-        format: vk::Format,
-        usage: vk::ImageUsageFlags,
-        aspect: vk::ImageAspectFlags,
-        mip_levels: u32,
-        array_layers: u32,
-        cube_compatible: bool,
-    ) -> Result<Self> {
-        let extent = vk::Extent3D {
-            width: width.max(1),
-            height: height.max(1),
-            depth: 1,
-        };
-        let layers = array_layers.max(1);
-        let flags = if cube_compatible {
-            vk::ImageCreateFlags::CUBE_COMPATIBLE
-        } else {
-            vk::ImageCreateFlags::empty()
-        };
-        let info = vk::ImageCreateInfo::default()
-            .flags(flags)
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(extent)
-            .mip_levels(mip_levels.max(1))
-            .array_layers(layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-
-        let handle = unsafe { device.device.create_image(&info, None) }
-            .with_context(|| format!("create VkImage array '{name}'"))?;
-        let reqs = unsafe { device.device.get_image_memory_requirements(handle) };
-
-        let allocation = device
-            .allocator
-            .lock()
-            .unwrap()
-            .as_mut()
-            .context("allocator dropped")?
-            .allocate(&AllocationCreateDesc {
-                name,
-                requirements: reqs,
-                location: MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .map_err(|e| anyhow::anyhow!("gpu-allocator image array '{name}' failed: {e}"))?;
-
-        unsafe {
-            device
-                .device
-                .bind_image_memory(handle, allocation.memory(), allocation.offset())?;
-        }
-
-        let view_type = if cube_compatible && layers == 6 {
-            vk::ImageViewType::CUBE
-        } else {
-            vk::ImageViewType::TYPE_2D_ARRAY
-        };
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(handle)
-            .view_type(view_type)
-            .format(format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: aspect,
-                base_mip_level: 0,
-                level_count: mip_levels.max(1),
-                base_array_layer: 0,
-                layer_count: layers,
-            });
-        let view = unsafe { device.device.create_image_view(&view_info, None) }
-            .with_context(|| format!("create VkImageView array '{name}'"))?;
-
-        Ok(Self {
-            handle,
-            view,
-            format,
-            extent,
-            aspect,
-            mip_levels: mip_levels.max(1),
-            array_layers: layers,
-            allocation: Some(allocation),
-            transient_heap: None,
-            device,
-        })
-    }
 }
 
 impl Drop for GpuImage {
@@ -598,7 +502,7 @@ pub struct BindlessHeap {
     pub pipeline_layout: vk::PipelineLayout,
     pub linear_sampler: vk::Sampler,
     pub nearest_sampler: vk::Sampler,
-    pub shadow_sampler: vk::Sampler,
+    pub linear_clamp_aniso_sampler: vk::Sampler,
     pub linear_clamp_sampler: vk::Sampler,
     next_sampled: AtomicU32,
     next_storage: AtomicU32,
@@ -719,15 +623,19 @@ impl BindlessHeap {
             )
         }?;
 
-        let shadow_sampler = unsafe {
+        // Slot 2: Linear + ClampToEdge + 8× Anisotropy for bordered SVT Physical Tile Atlases!
+        let linear_clamp_aniso_sampler = unsafe {
             device.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
                     .mag_filter(vk::Filter::LINEAR)
                     .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
                     .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                     .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    .compare_enable(true)
-                    .compare_op(vk::CompareOp::GREATER_OR_EQUAL),
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .anisotropy_enable(true)
+                    .max_anisotropy(8.0)
+                    .max_lod(vk::LOD_CLAMP_NONE),
                 None,
             )
         }?;
@@ -754,7 +662,7 @@ impl BindlessHeap {
             pipeline_layout,
             linear_sampler,
             nearest_sampler,
-            shadow_sampler,
+            linear_clamp_aniso_sampler,
             linear_clamp_sampler,
             next_sampled: AtomicU32::new(0),
             next_storage: AtomicU32::new(0),
@@ -768,7 +676,7 @@ impl BindlessHeap {
         // Register built-in samplers at fixed indices 0, 1, 2, 3
         heap.register_sampler(linear_sampler);
         heap.register_sampler(nearest_sampler);
-        heap.register_sampler(shadow_sampler);
+        heap.register_sampler(linear_clamp_aniso_sampler);
         heap.register_sampler(linear_clamp_sampler);
         Ok(heap)
     }
@@ -893,7 +801,9 @@ impl Drop for BindlessHeap {
         unsafe {
             self.device.device.destroy_sampler(self.linear_sampler, None);
             self.device.device.destroy_sampler(self.nearest_sampler, None);
-            self.device.device.destroy_sampler(self.shadow_sampler, None);
+            self.device
+                .device
+                .destroy_sampler(self.linear_clamp_aniso_sampler, None);
             self.device.device.destroy_sampler(self.linear_clamp_sampler, None);
             self.device.device.destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.device.destroy_descriptor_pool(self.pool, None);
@@ -902,14 +812,17 @@ impl Drop for BindlessHeap {
     }
 }
 
-/// Persistent host-mapped staging ring buffer for zero-allocation 64 KiB virtual page
-/// DMA uploads via the Dedicated Transfer Queue.
+/// Persistent host-mapped staging ring buffer for zero-allocation DMA uploads
+/// via the Dedicated Transfer Queue. Uses monotonic 64-bit head/tail cursors
+/// so full-wrap boundary allocations can never alias or overwrite live bytes.
 pub struct StagingRingBuffer {
     pub buffer: GpuBuffer,
     pub capacity: u64,
+    /// Monotonic total bytes advanced (including alignment & wrap padding).
     pub head: u64,
+    /// Monotonic total bytes retired by completed GPU timeline submissions.
     pub tail: u64,
-    /// Pending retirements `(timeline_value, new_tail_offset)`.
+    /// Pending retirements `(timeline_value, monotonic_head_after_submit)`.
     retirements: Vec<(u64, u64)>,
 }
 
@@ -942,7 +855,7 @@ impl StagingRingBuffer {
         let mut i = 0;
         while i < self.retirements.len() {
             if self.retirements[i].0 <= completed_timeline {
-                self.tail = self.retirements[i].1;
+                self.tail = self.tail.max(self.retirements[i].1);
                 i += 1;
             } else {
                 break;
@@ -959,24 +872,25 @@ impl StagingRingBuffer {
             return Ok(None);
         }
         let align = align.max(16);
-        let mut offset = (self.head + align - 1) & !(align - 1);
-        if offset + size > self.capacity {
-            offset = 0;
-        }
-        // Check overlap with tail
-        if self.head >= self.tail {
-            if offset < self.head && offset + size > self.tail {
-                return Ok(None);
-            }
-        } else if offset + size > self.tail {
+        let aligned_head = align_up_u64(self.head, align);
+        let mut phys_off = aligned_head % self.capacity;
+        let start = if phys_off + size > self.capacity {
+            let pad = self.capacity - phys_off;
+            phys_off = 0;
+            aligned_head + pad
+        } else {
+            aligned_head
+        };
+        let end = start + size;
+        if end.saturating_sub(self.tail) > self.capacity {
             return Ok(None);
         }
 
-        self.buffer.write_mapped(offset as usize, data)?;
-        self.head = (offset + size) % self.capacity;
+        self.buffer.write_mapped(phys_off as usize, data)?;
+        self.head = end;
         Ok(Some(StagingAllocation {
             buffer: self.buffer.handle,
-            offset,
+            offset: phys_off,
             size,
         }))
     }

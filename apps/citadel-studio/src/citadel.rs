@@ -404,8 +404,6 @@ pub fn build_citadel_scene(
             restitution: 0.2,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
         Ok(())
     };
@@ -957,8 +955,6 @@ pub fn build_citadel_scene(
             restitution: 0.1,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
         engine.turntables.push(TurntableRecord {
             entity: id,
@@ -994,9 +990,8 @@ pub fn build_citadel_scene(
             restitution: 0.85,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: true,
-            spring_impulse: 8.8,
         });
+        engine.register_trigger_zone(id, Vec3::new(0.0, 8.8, 0.0));
     }
 
     // 40 Dynamic Rigid Bodies bouncing & tumbling across Kinetic Chutes & Plaza
@@ -1036,8 +1031,6 @@ pub fn build_citadel_scene(
             restitution: 0.65,
             linear_velocity: Vec3::new(if ne { -0.4 } else { 0.4 }, 0.0, if ne { 0.8 } else { -0.8 }),
             angular_velocity: Vec3::new(1.2, 0.8, -0.9),
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
     }
 
@@ -1170,8 +1163,6 @@ pub fn build_citadel_scene(
                 restitution: if is_dyn { 0.55 } else { 0.25 },
                 linear_velocity: Vec3::ZERO,
                 angular_velocity: Vec3::ZERO,
-                is_spring_pad: false,
-                spring_impulse: 0.0,
             });
 
             engine.npcs.push(NpcAgent {
@@ -1230,27 +1221,6 @@ pub fn build_citadel_scene(
         hour: 15.8, // Golden Hour opening vista matching config/citadel.json!
         cycle_seconds: 72.0,
     })
-}
-
-/// Propagate parent NPC transforms to attached SceneGraph child submeshes.
-pub fn sync_npc_scene_graph_children(engine: &mut EngineRuntime) {
-    let updates: Vec<(EntityId, DVec3, Quat)> = engine
-        .npcs
-        .iter()
-        .flat_map(|npc| {
-            let p = npc.mover.state.position;
-            let r = npc.mover.state.orientation * npc.mesh_root_rot;
-            engine
-                .world
-                .scene_graph
-                .children(npc.entity)
-                .map(move |c| (c, p, r))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    for (child, pos, rot) in updates {
-        engine.world.set_world_transform(child, pos, rot, None);
-    }
 }
 
 fn build_heightfield(

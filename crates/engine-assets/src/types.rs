@@ -166,85 +166,6 @@ impl Asset for MaterialAsset {
     const TYPE_NAME: &'static str = "MaterialAsset";
 }
 
-/// Dynamic parameter override value for UE-style `MaterialInstanceAsset` inheritance.
-#[derive(Clone, Debug)]
-pub enum MaterialParamValue {
-    Scalar(f32),
-    Vector([f32; 4]),
-    Texture(AssetHandle<TextureAsset>),
-}
-
-/// UE-style `MaterialInstanceConstant` / `MaterialInstanceDynamic`: inherits from a parent
-/// `MaterialAsset` and overrides only changed scalar/vector/texture parameters without
-/// duplicating shaders or material graphs!
-#[derive(Clone, Debug)]
-pub struct MaterialInstanceAsset {
-    pub name: String,
-    pub parent: AssetHandle<MaterialAsset>,
-    pub base_color_override: Option<[f32; 4]>,
-    pub metallic_override: Option<f32>,
-    pub roughness_override: Option<f32>,
-    pub emissive_override: Option<[f32; 3]>,
-    pub albedo_tex_override: Option<AssetHandle<TextureAsset>>,
-    pub normal_tex_override: Option<AssetHandle<TextureAsset>>,
-    pub orm_tex_override: Option<AssetHandle<TextureAsset>>,
-    pub scalar_params: std::collections::HashMap<String, f32>,
-    pub vector_params: std::collections::HashMap<String, [f32; 4]>,
-}
-
-impl MaterialInstanceAsset {
-    pub fn new(name: impl Into<String>, parent: AssetHandle<MaterialAsset>) -> Self {
-        Self {
-            name: name.into(),
-            parent,
-            base_color_override: None,
-            metallic_override: None,
-            roughness_override: None,
-            emissive_override: None,
-            albedo_tex_override: None,
-            normal_tex_override: None,
-            orm_tex_override: None,
-            scalar_params: std::collections::HashMap::new(),
-            vector_params: std::collections::HashMap::new(),
-        }
-    }
-
-    /// Resolve this instance against its parent `MaterialAsset` into a concrete `MaterialAsset`.
-    pub fn resolve(&self, assets: &crate::registry::AssetRegistry) -> MaterialAsset {
-        let mut mat = assets
-            .get(self.parent)
-            .map(|m| (*m).clone())
-            .unwrap_or_default();
-        mat.name = self.name.clone();
-        if let Some(c) = self.base_color_override {
-            mat.base_color = c;
-        }
-        if let Some(m) = self.metallic_override {
-            mat.metallic = m;
-        }
-        if let Some(r) = self.roughness_override {
-            mat.roughness = r;
-        }
-        if let Some(e) = self.emissive_override {
-            mat.emissive = e;
-        }
-        if let Some(t) = self.albedo_tex_override {
-            mat.albedo_tex = Some(t);
-        }
-        if let Some(t) = self.normal_tex_override {
-            mat.normal_tex = Some(t);
-        }
-        if let Some(t) = self.orm_tex_override {
-            mat.orm_tex = Some(t);
-        }
-        mat
-    }
-}
-
-impl Asset for MaterialInstanceAsset {
-    const TYPE_NAME: &'static str = "MaterialInstanceAsset";
-}
-
 /// 128-byte UE-style `MaterialParameterCollection` (MPC) GPU Uniform Buffer (BDA-addressed).
 /// Replaces hardcoded alpine/biome/water/foliage shader constants with live data-driven parameters!
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -329,15 +250,4 @@ pub struct PhysicsProxyAsset {
 
 impl Asset for PhysicsProxyAsset {
     const TYPE_NAME: &'static str = "PhysicsProxyAsset";
-}
-
-/// Optional photometric IES profile asset attachable to Light entities.
-#[derive(Clone, Debug)]
-pub struct IesProfileAsset {
-    pub name: String,
-    pub samples: Vec<f32>,
-}
-
-impl Asset for IesProfileAsset {
-    const TYPE_NAME: &'static str = "IesProfileAsset";
 }

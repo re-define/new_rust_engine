@@ -46,22 +46,15 @@ pub enum RdgQueue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RdgUsage {
-    ColorAttachmentWrite,
     DepthAttachmentWrite,
     DepthAttachmentReadOnly,
     ShaderSampledRead,
     ComputeStorageWrite,
     ComputeStorageReadWrite,
     TransferSrc,
-    TransferDst,
-    Present,
 }
 
 impl RdgUsage {
-    pub fn vk_state(self) -> (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2) {
-        self.vk_state_for_queue(RhiQueueKind::Graphics)
-    }
-
     /// Queue-aware Synchronization2 state: strips graphics-only stages (`FRAGMENT_SHADER`, etc.)
     /// when executing on a dedicated `AsyncCompute` queue (`VUID-vkCmdPipelineBarrier2-dstStageMask-03850`)!
     pub fn vk_state_for_queue(
@@ -70,11 +63,6 @@ impl RdgUsage {
     ) -> (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2) {
         let is_async = queue == RhiQueueKind::AsyncCompute;
         match self {
-            Self::ColorAttachmentWrite => (
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_READ,
-            ),
             Self::DepthAttachmentWrite => (
                 vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
                 vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
@@ -117,27 +105,15 @@ impl RdgUsage {
                 vk::PipelineStageFlags2::TRANSFER,
                 vk::AccessFlags2::TRANSFER_READ,
             ),
-            Self::TransferDst => (
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            ),
-            Self::Present => (
-                vk::ImageLayout::PRESENT_SRC_KHR,
-                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-                vk::AccessFlags2::NONE,
-            ),
         }
     }
 
     pub fn is_write(self) -> bool {
         matches!(
             self,
-            Self::ColorAttachmentWrite
-                | Self::DepthAttachmentWrite
+            Self::DepthAttachmentWrite
                 | Self::ComputeStorageWrite
                 | Self::ComputeStorageReadWrite
-                | Self::TransferDst
         )
     }
 }
@@ -153,16 +129,12 @@ pub enum RdgBufferUsage {
     /// `ComputeAtomicOverlap` dispatches to overlap concurrently on GPU SMs with ZERO WAW flush!
     ComputeAtomicOverlap,
     GraphicsStorageRead,
-    GraphicsStorageWrite,
     GraphicsStorageReadWrite,
     AllShaderStorageRead,
-    AllShaderStorageWrite,
-    AllShaderStorageReadWrite,
     IndirectArgsRead,
     IndirectAndComputeRead,
     IndirectAndComputeReadWrite,
     IndirectAndGraphicsRead,
-    IndirectAndAllShaderRead,
     TransferSrc,
     TransferDst,
 }
@@ -197,14 +169,6 @@ impl RdgBufferUsage {
                 },
                 vk::AccessFlags2::SHADER_STORAGE_READ,
             ),
-            Self::GraphicsStorageWrite => (
-                if is_async {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                } else {
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER
-                },
-                vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            ),
             Self::GraphicsStorageReadWrite => (
                 if is_async {
                     vk::PipelineStageFlags2::COMPUTE_SHADER
@@ -220,24 +184,6 @@ impl RdgBufferUsage {
                     vk::PipelineStageFlags2::COMPUTE_SHADER | gfx_stages
                 },
                 vk::AccessFlags2::SHADER_STORAGE_READ,
-            ),
-            Self::AllShaderStorageWrite => (
-                if is_async {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                } else {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                },
-                vk::AccessFlags2::SHADER_STORAGE_WRITE,
-            ),
-            Self::AllShaderStorageReadWrite => (
-                if is_async {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                } else {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                },
-                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             ),
             Self::IndirectArgsRead => (
                 vk::PipelineStageFlags2::DRAW_INDIRECT,
@@ -262,17 +208,6 @@ impl RdgBufferUsage {
                 },
                 vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
             ),
-            Self::IndirectAndAllShaderRead => (
-                if is_async {
-                    vk::PipelineStageFlags2::DRAW_INDIRECT
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER
-                } else {
-                    vk::PipelineStageFlags2::DRAW_INDIRECT
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | gfx_stages
-                },
-                vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
-            ),
             Self::TransferSrc => (
                 vk::PipelineStageFlags2::TRANSFER,
                 vk::AccessFlags2::TRANSFER_READ,
@@ -291,10 +226,7 @@ impl RdgBufferUsage {
                 | Self::ComputeStorageReadWrite
                 | Self::ComputeAtomicOverlap
                 | Self::IndirectAndComputeReadWrite
-                | Self::GraphicsStorageWrite
                 | Self::GraphicsStorageReadWrite
-                | Self::AllShaderStorageWrite
-                | Self::AllShaderStorageReadWrite
                 | Self::TransferDst
         )
     }
@@ -388,9 +320,6 @@ pub enum RdgPassKind {
         src_image: RdgImageId,
         dst_buffer: vk::Buffer,
     },
-    BufferBarrier {
-        barriers: Vec<BufferBarrierDesc>,
-    },
     FillBuffer {
         buffer: vk::Buffer,
         value: u32,
@@ -420,7 +349,6 @@ struct SubresourceTrack {
     visible_accesses: vk::AccessFlags2,
     ever_written: bool,
     last_was_write: bool,
-    last_was_atomic_overlap: bool,
     last_pass_in_batch: Option<usize>,
     last_batch_idx: Option<usize>,
     last_queue: RhiQueueKind,
@@ -476,8 +404,6 @@ pub struct RdgBuilder {
     enable_split_barriers: bool,
     transient_saved_bytes: u64,
 }
-
-pub type RdgBuildContext<'a> = RdgBuilder;
 
 impl Default for RdgBuilder {
     fn default() -> Self {
@@ -548,7 +474,6 @@ impl RdgBuilder {
             visible_accesses: vk::AccessFlags2::NONE,
             ever_written: false,
             last_was_write: false,
-            last_was_atomic_overlap: false,
             last_pass_in_batch: None,
             last_batch_idx: None,
             last_queue: RhiQueueKind::Graphics,
@@ -658,7 +583,6 @@ impl RdgBuilder {
         mut self,
         frame_index: u64,
         transfer_copies: Vec<StagingCopyCmd>,
-        present_swapchain_image: Option<u32>,
     ) -> (RhiFramePacket, RdgCompileReport) {
         let total = self.passes.len();
 
@@ -1058,26 +982,33 @@ impl RdgBuilder {
                         }
                     }
                 }
-                // Collect images & buffers written by this AsyncCompute wave that later Graphics passes read
+                // Collect images & buffers written by this AsyncCompute wave that later Graphics passes read,
+                // along with the exact union of Vulkan consumer stages for the Post-Join timeline wait!
                 let mut join_read_imgs: Vec<RdgImageId> = Vec::new();
                 let mut join_read_bufs: Vec<RdgBufferId> = Vec::new();
+                let mut join_wait_stage = vk::PipelineStageFlags2::NONE;
                 for &gi in &gfx_indices[wave.join_gfx.min(gfx_indices.len())..] {
                     for a in &surviving[gi].image_accesses {
-                        if !a.usage.is_write()
-                            && wave_written_imgs.contains(&a.id)
-                            && !join_read_imgs.contains(&a.id)
-                        {
-                            join_read_imgs.push(a.id);
+                        if !a.usage.is_write() && wave_written_imgs.contains(&a.id) {
+                            let (_, st, _) = a.usage.vk_state_for_queue(RhiQueueKind::Graphics);
+                            join_wait_stage |= st;
+                            if !join_read_imgs.contains(&a.id) {
+                                join_read_imgs.push(a.id);
+                            }
                         }
                     }
                     for &(bid, u) in &surviving[gi].buffer_accesses {
-                        if !u.is_write()
-                            && wave_written_bufs.contains(&bid)
-                            && !join_read_bufs.contains(&bid)
-                        {
-                            join_read_bufs.push(bid);
+                        if !u.is_write() && wave_written_bufs.contains(&bid) {
+                            let (st, _) = u.vk_state_for_queue(RhiQueueKind::Graphics);
+                            join_wait_stage |= st;
+                            if !join_read_bufs.contains(&bid) {
+                                join_read_bufs.push(bid);
+                            }
                         }
                     }
+                }
+                if join_wait_stage == vk::PipelineStageFlags2::NONE {
+                    join_wait_stage = vk::PipelineStageFlags2::COMPUTE_SHADER;
                 }
 
                 batch_plans.push(BatchPlan {
@@ -1119,7 +1050,7 @@ impl RdgBuilder {
                 batch_plans.push(BatchPlan {
                     queue: RhiQueueKind::Graphics,
                     pass_indices: Vec::new(),
-                    wait_batches: vec![(async_batch_idx, vk::PipelineStageFlags2::COMPUTE_SHADER)],
+                    wait_batches: vec![(async_batch_idx, join_wait_stage)],
                     needs_signal: false,
                     epilogue_read_images: vec![],
                     epilogue_read_buffers: vec![],
@@ -1568,16 +1499,6 @@ impl RdgBuilder {
                             extent: info.extent,
                         }
                     }
-                    RdgPassKind::BufferBarrier {
-                        barriers: buf_barriers,
-                    } => {
-                        generated_buffer_barriers += buf_barriers.len();
-                        barriers.buffer_barriers.extend(buf_barriers);
-                        CompiledPassSubmit::BarrierOnly {
-                            name: pass.name,
-                            barriers,
-                        }
-                    }
                     RdgPassKind::FillBuffer { buffer, value } => CompiledPassSubmit::FillBuffer {
                         name: pass.name,
                         barriers,
@@ -1625,6 +1546,18 @@ impl RdgBuilder {
                     }) = batch_passes.last_mut()
                     && can_merge_dynamic_rendering(prev_ren, cur_ren)
                 {
+                    for (dst_att, src_att) in prev_ren
+                        .color_attachments
+                        .iter_mut()
+                        .zip(&cur_ren.color_attachments)
+                    {
+                        dst_att.store_op = src_att.store_op;
+                    }
+                    if let (Some(dst_dep), Some(src_dep)) =
+                        (prev_ren.depth_attachment.as_mut(), cur_ren.depth_attachment)
+                    {
+                        dst_dep.store_op = src_dep.store_op;
+                    }
                     prev_cmds.extend_from_slice(cur_cmds);
                     merged_render_passes += 1;
                     true
@@ -1655,42 +1588,87 @@ impl RdgBuilder {
                     let img = &mut self.images[img_id.0 as usize];
                     let img_handle = img.res.image;
                     let aspect = img.res.aspect;
-                    let any_diff = img.mips.iter().any(|s| {
-                        s.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL || s.last_was_write
-                    });
-                    if any_diff {
+                    let uniform = img.mips[1..].iter().all(|s| *s == img.mips[0]);
+                    if uniform {
                         let sub0 = img.mips[0];
-                        epi_bar.image_barriers.push(ImageBarrierDesc::full_range(
-                            img_handle,
-                            aspect,
-                            if sub0.last_queue == queue && sub0.last_batch_idx.is_some() {
-                                sub0.stage
-                            } else {
-                                vk::PipelineStageFlags2::TOP_OF_PIPE
-                            },
-                            if sub0.last_queue == queue
-                                && sub0.last_batch_idx.is_some()
-                                && sub0.last_was_write
+                        if sub0.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                            || sub0.last_was_write
+                        {
+                            epi_bar.image_barriers.push(ImageBarrierDesc::full_range(
+                                img_handle,
+                                aspect,
+                                if sub0.last_queue == queue && sub0.last_batch_idx.is_some() {
+                                    sub0.stage
+                                } else {
+                                    vk::PipelineStageFlags2::TOP_OF_PIPE
+                                },
+                                if sub0.last_queue == queue
+                                    && sub0.last_batch_idx.is_some()
+                                    && sub0.last_was_write
+                                {
+                                    sub0.access
+                                } else {
+                                    vk::AccessFlags2::NONE
+                                },
+                                epi_img_stage,
+                                epi_img_access,
+                                sub0.layout,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            ));
+                            generated_image_barriers += 1;
+                            for sub in &mut img.mips {
+                                sub.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                                sub.stage = epi_img_stage;
+                                sub.access = epi_img_access;
+                                sub.visible_stages = epi_img_stage;
+                                sub.visible_accesses = epi_img_access;
+                                sub.last_was_write = false;
+                                sub.last_batch_idx = Some(b_idx);
+                                sub.last_queue = queue;
+                            }
+                        }
+                    } else {
+                        for (m, sub) in img.mips.iter_mut().enumerate() {
+                            if sub.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                                || sub.last_was_write
                             {
-                                sub0.access
-                            } else {
-                                vk::AccessFlags2::NONE
-                            },
-                            epi_img_stage,
-                            epi_img_access,
-                            sub0.layout,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        ));
-                        generated_image_barriers += 1;
-                        for sub in &mut img.mips {
-                            sub.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-                            sub.stage = epi_img_stage;
-                            sub.access = epi_img_access;
-                            sub.visible_stages = epi_img_stage;
-                            sub.visible_accesses = epi_img_access;
-                            sub.last_was_write = false;
-                            sub.last_batch_idx = Some(b_idx);
-                            sub.last_queue = queue;
+                                epi_bar.image_barriers.push(ImageBarrierDesc {
+                                    image: img_handle,
+                                    aspect,
+                                    base_mip: m as u32,
+                                    mip_count: 1,
+                                    base_layer: 0,
+                                    layer_count: vk::REMAINING_ARRAY_LAYERS,
+                                    src_stage: if sub.last_queue == queue
+                                        && sub.last_batch_idx.is_some()
+                                    {
+                                        sub.stage
+                                    } else {
+                                        vk::PipelineStageFlags2::TOP_OF_PIPE
+                                    },
+                                    src_access: if sub.last_queue == queue
+                                        && sub.last_batch_idx.is_some()
+                                        && sub.last_was_write
+                                    {
+                                        sub.access
+                                    } else {
+                                        vk::AccessFlags2::NONE
+                                    },
+                                    dst_stage: epi_img_stage,
+                                    dst_access: epi_img_access,
+                                    old_layout: sub.layout,
+                                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                });
+                                generated_image_barriers += 1;
+                                sub.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                                sub.stage = epi_img_stage;
+                                sub.access = epi_img_access;
+                                sub.visible_stages = epi_img_stage;
+                                sub.visible_accesses = epi_img_access;
+                                sub.last_was_write = false;
+                                sub.last_batch_idx = Some(b_idx);
+                                sub.last_queue = queue;
+                            }
                         }
                     }
                 }
@@ -1732,36 +1710,77 @@ impl RdgBuilder {
                 let mut final_bar = BarrierPlan::default();
                 for &(img_id, final_usage) in &self.external_final_usages {
                     let img = &mut self.images[img_id.0 as usize];
+                    let img_handle = img.res.image;
+                    let aspect = img.res.aspect;
                     let (dst_layout, dst_stage, dst_access) =
                         final_usage.vk_state_for_queue(RhiQueueKind::Graphics);
-                    let sub0 = img.mips[0];
-                    let needs = sub0.layout != dst_layout
-                        || (sub0.last_was_write && sub0.last_batch_idx == Some(b_idx));
-                    if needs {
-                        final_bar.image_barriers.push(ImageBarrierDesc::full_range(
-                            img.res.image,
-                            img.res.aspect,
-                            if sub0.last_batch_idx == Some(b_idx) {
-                                sub0.stage
-                            } else {
-                                vk::PipelineStageFlags2::TOP_OF_PIPE
-                            },
-                            if sub0.last_batch_idx == Some(b_idx) && sub0.last_was_write {
-                                sub0.access
-                            } else {
-                                vk::AccessFlags2::NONE
-                            },
-                            dst_stage,
-                            dst_access,
-                            sub0.layout,
-                            dst_layout,
-                        ));
-                        generated_image_barriers += 1;
-                        for sub in &mut img.mips {
-                            sub.layout = dst_layout;
-                            sub.stage = dst_stage;
-                            sub.access = dst_access;
-                            sub.last_was_write = false;
+                    let uniform = img.mips[1..].iter().all(|s| *s == img.mips[0]);
+                    if uniform {
+                        let sub0 = img.mips[0];
+                        let needs = sub0.layout != dst_layout
+                            || (sub0.last_was_write && sub0.last_batch_idx == Some(b_idx));
+                        if needs {
+                            final_bar.image_barriers.push(ImageBarrierDesc::full_range(
+                                img_handle,
+                                aspect,
+                                if sub0.last_batch_idx == Some(b_idx) {
+                                    sub0.stage
+                                } else {
+                                    vk::PipelineStageFlags2::TOP_OF_PIPE
+                                },
+                                if sub0.last_batch_idx == Some(b_idx) && sub0.last_was_write {
+                                    sub0.access
+                                } else {
+                                    vk::AccessFlags2::NONE
+                                },
+                                dst_stage,
+                                dst_access,
+                                sub0.layout,
+                                dst_layout,
+                            ));
+                            generated_image_barriers += 1;
+                            for sub in &mut img.mips {
+                                sub.layout = dst_layout;
+                                sub.stage = dst_stage;
+                                sub.access = dst_access;
+                                sub.last_was_write = false;
+                            }
+                        }
+                    } else {
+                        for (m, sub) in img.mips.iter_mut().enumerate() {
+                            let needs = sub.layout != dst_layout
+                                || (sub.last_was_write && sub.last_batch_idx == Some(b_idx));
+                            if needs {
+                                final_bar.image_barriers.push(ImageBarrierDesc {
+                                    image: img_handle,
+                                    aspect,
+                                    base_mip: m as u32,
+                                    mip_count: 1,
+                                    base_layer: 0,
+                                    layer_count: vk::REMAINING_ARRAY_LAYERS,
+                                    src_stage: if sub.last_batch_idx == Some(b_idx) {
+                                        sub.stage
+                                    } else {
+                                        vk::PipelineStageFlags2::TOP_OF_PIPE
+                                    },
+                                    src_access: if sub.last_batch_idx == Some(b_idx)
+                                        && sub.last_was_write
+                                    {
+                                        sub.access
+                                    } else {
+                                        vk::AccessFlags2::NONE
+                                    },
+                                    dst_stage,
+                                    dst_access,
+                                    old_layout: sub.layout,
+                                    new_layout: dst_layout,
+                                });
+                                generated_image_barriers += 1;
+                                sub.layout = dst_layout;
+                                sub.stage = dst_stage;
+                                sub.access = dst_access;
+                                sub.last_was_write = false;
+                            }
                         }
                     }
                 }
@@ -1786,13 +1805,6 @@ impl RdgBuilder {
             generated_image_barriers + generated_buffer_barriers + generated_aliasing_barriers;
         let submit_batches = compiled_batches.len();
 
-        // Populate legacy `packet.passes` when single-batch so tests inspecting `packet.passes` still work!
-        let legacy_passes = if compiled_batches.len() == 1 {
-            compiled_batches.pop().unwrap().passes
-        } else {
-            Vec::new()
-        };
-
         let report = RdgCompileReport {
             total_declared_passes: total,
             executed_passes: executed,
@@ -1812,9 +1824,7 @@ impl RdgBuilder {
             frame_index,
             transfer_copies,
             image_copies: Vec::new(),
-            passes: legacy_passes,
             batches: compiled_batches,
-            present_swapchain_image,
             present_blit_src: None,
         };
         (packet, report)
@@ -1911,12 +1921,13 @@ mod tests {
         );
         rdg.mark_external_output(b);
 
-        let (packet, report) = rdg.compile(1, vec![], None);
+        let (packet, report) = rdg.compile(1, vec![]);
         assert_eq!(report.total_declared_passes, 3);
         assert_eq!(report.executed_passes, 2);
         assert_eq!(report.culled_dead_passes, 1);
         assert!(report.generated_barriers >= 3);
-        assert_eq!(packet.passes.len(), 2);
+        assert_eq!(packet.batches.len(), 1);
+        assert_eq!(packet.batches[0].passes.len(), 2);
     }
 
     #[test]
@@ -1998,7 +2009,7 @@ mod tests {
         );
         rdg.mark_external_output_with_usage(bloom, RdgUsage::TransferSrc);
 
-        let (_pkt, rep) = rdg.compile(1, vec![], None);
+        let (_pkt, rep) = rdg.compile(1, vec![]);
         assert_eq!(rep.culled_dead_passes, 1, "dead buffer producer must be culled");
         assert_eq!(rep.executed_passes, 4);
         assert_eq!(
@@ -2108,7 +2119,7 @@ mod tests {
         );
         rdg.mark_external_output(hdr);
 
-        let (pkt, rep) = rdg.compile(1, vec![], None);
+        let (pkt, rep) = rdg.compile(1, vec![]);
         assert_eq!(rep.async_compute_passes, 1);
         assert_eq!(rep.submit_batches, 4, "Fork Gfx + AsyncCompute + Overlap Shadow Gfx + Join Gfx");
         assert_eq!(pkt.batches[1].queue, RhiQueueKind::AsyncCompute);
@@ -2164,7 +2175,7 @@ mod tests {
         );
         rdg.mark_external_output(out);
 
-        let (_pkt, rep) = rdg.compile(1, vec![], None);
+        let (_pkt, rep) = rdg.compile(1, vec![]);
         assert_eq!(rep.split_barrier_events, 1, "a's P0->P2 RAW barrier should split across P1!");
     }
 }

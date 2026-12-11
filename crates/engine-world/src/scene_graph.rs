@@ -1,8 +1,6 @@
-//! UE6-inspired compositional `SceneGraph` (parent-child hierarchy keyed purely by `EntityId`)
-//! and reusable `Prefab` templates.
+//! Compositional `SceneGraph` (parent-child hierarchy keyed purely by `EntityId`).
 
-use crate::light::LightComponent;
-use engine_core::{AssetId, EntityId, EntityTags, Transform};
+use engine_core::EntityId;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,25 +78,4 @@ impl SceneGraph {
             Some(id)
         })
     }
-}
-
-/// Reusable compositional Prefab node (UE6 Scene Graph composition over inheritance).
-#[derive(Clone, Debug)]
-pub struct PrefabNode {
-    pub name: String,
-    pub local_transform: Transform,
-    pub tags: EntityTags,
-    pub mesh: AssetId,
-    pub material: AssetId,
-    pub skeleton: AssetId,
-    pub physics_proxy: AssetId,
-    pub tint: [f32; 4],
-    pub light: Option<LightComponent>,
-    pub children: Vec<PrefabNode>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Prefab {
-    pub name: String,
-    pub root: PrefabNode,
 }

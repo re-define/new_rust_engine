@@ -30,8 +30,8 @@ pub use modules::{
     RenderConfig, RenderModule, RenderStage, ShadowAlgorithm,
 };
 pub use rdg::{
-    RdgAliasRegion, RdgBufferId, RdgBufferUsage, RdgBuildContext, RdgBuilder, RdgCompileReport,
-    RdgImageAccess, RdgImageId, RdgPassKind, RdgQueue, RdgUsage,
+    RdgAliasRegion, RdgBufferId, RdgBufferUsage, RdgBuilder, RdgCompileReport, RdgImageAccess,
+    RdgImageId, RdgPassKind, RdgQueue, RdgUsage,
 };
 pub use snapshot::{
     CameraSnapshot, ExtractedRenderItem, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,

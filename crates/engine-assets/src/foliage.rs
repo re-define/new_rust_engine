@@ -11,10 +11,8 @@
 //! - **Dual Current + Previous Frame `TransformProvider`** (`evaluate_foliage_wind_palettes_dual`)
 //!   giving BOTH skinned triangle meshlets AND skinned `4×4×4` voxel bricks exact TAA motion vectors!
 
-use crate::registry::AssetRegistry;
 use crate::sggx::quantize_weights_u8;
-use crate::types::{MeshAsset, SkeletonAsset};
-use engine_core::AssetHandle;
+use crate::types::MeshAsset;
 use glam::{Mat4, Quat, Vec3};
 use std::f32::consts::TAU;
 
@@ -31,74 +29,6 @@ pub const FOLIAGE_WIND_VARIANTS: usize = 32;
 
 const LOWER_BOUGH_ANGLES: [f32; 4] = [0.0, TAU * 0.25, TAU * 0.50, TAU * 0.75];
 const UPPER_BOUGH_ANGLES: [f32; 3] = [TAU * 0.125, TAU * 0.4583333, TAU * 0.7916667];
-
-/// Register a real 12-bone hierarchical botanical tree `SkeletonAsset` in `AssetRegistry`.
-pub fn create_foliage_skeleton(
-    registry: &AssetRegistry,
-    key: &str,
-    height_m: f32,
-) -> AssetHandle<SkeletonAsset> {
-    let h = height_m.max(1.0);
-    let r = h * 0.16;
-    let pivots = [
-        Vec3::new(0.0, 0.0, 0.0),                                                // 0: TrunkBase
-        Vec3::new(0.0, h * 0.24, 0.0),                                           // 1: LowerTrunk
-        Vec3::new(0.0, h * 0.52, 0.0),                                           // 2: MidTrunk
-        Vec3::new(0.0, h * 0.76, 0.0),                                           // 3: UpperTrunk
-        Vec3::new(0.0, h * 0.92, 0.0),                                           // 4: CrownTip
-        Vec3::new(r * LOWER_BOUGH_ANGLES[0].cos(), h * 0.34, r * LOWER_BOUGH_ANGLES[0].sin()), // 5
-        Vec3::new(r * LOWER_BOUGH_ANGLES[1].cos(), h * 0.34, r * LOWER_BOUGH_ANGLES[1].sin()), // 6
-        Vec3::new(r * LOWER_BOUGH_ANGLES[2].cos(), h * 0.34, r * LOWER_BOUGH_ANGLES[2].sin()), // 7
-        Vec3::new(r * LOWER_BOUGH_ANGLES[3].cos(), h * 0.34, r * LOWER_BOUGH_ANGLES[3].sin()), // 8
-        Vec3::new(r * 0.7 * UPPER_BOUGH_ANGLES[0].cos(), h * 0.64, r * 0.7 * UPPER_BOUGH_ANGLES[0].sin()), // 9
-        Vec3::new(r * 0.7 * UPPER_BOUGH_ANGLES[1].cos(), h * 0.64, r * 0.7 * UPPER_BOUGH_ANGLES[1].sin()), // 10
-        Vec3::new(r * 0.7 * UPPER_BOUGH_ANGLES[2].cos(), h * 0.64, r * 0.7 * UPPER_BOUGH_ANGLES[2].sin()), // 11
-    ];
-    let parents: Vec<Option<u16>> = vec![
-        None,    // 0
-        Some(0), // 1
-        Some(1), // 2
-        Some(2), // 3
-        Some(3), // 4
-        Some(1), // 5: LowerBough_E
-        Some(1), // 6: LowerBough_N
-        Some(1), // 7: LowerBough_W
-        Some(1), // 8: LowerBough_S
-        Some(2), // 9: UpperBough_0
-        Some(2), // 10: UpperBough_1
-        Some(2), // 11: UpperBough_2
-    ];
-    let mut locals = Vec::with_capacity(FOLIAGE_BONE_COUNT);
-    let mut ibms = Vec::with_capacity(FOLIAGE_BONE_COUNT);
-    for i in 0..FOLIAGE_BONE_COUNT {
-        let parent_p = parents[i].map(|pi| pivots[pi as usize]).unwrap_or(Vec3::ZERO);
-        locals.push(Mat4::from_translation(pivots[i] - parent_p));
-        ibms.push(Mat4::from_translation(-pivots[i]));
-    }
-    registry.insert_named(
-        key,
-        SkeletonAsset {
-            name: key.into(),
-            joint_names: vec![
-                "TrunkBase".into(),
-                "LowerTrunk".into(),
-                "MidTrunk".into(),
-                "UpperTrunk".into(),
-                "CrownTip".into(),
-                "LowerBough_0".into(),
-                "LowerBough_1".into(),
-                "LowerBough_2".into(),
-                "LowerBough_3".into(),
-                "UpperBough_0".into(),
-                "UpperBough_1".into(),
-                "UpperBough_2".into(),
-            ],
-            parents,
-            inverse_bind_matrices: ibms,
-            bind_local_transforms: locals,
-        },
-    )
-}
 
 /// Bind smooth hierarchical 12-bone botanical skin weights (`joints` & `weights`, quantized via
 /// official UE `QuantizeWeights` exact-sum normalization) onto any foliage `MeshAsset` using a shared

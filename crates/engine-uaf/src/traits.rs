@@ -76,9 +76,6 @@ pub struct UafInstance {
     pub hermite_hip_v0: Vec3,
     pub hermite_elapsed_s: f32,
     pub hermite_duration_s: f32,
-    /// Past trajectory ring buffer `(timestamp_s, world_pos)` for past+future trajectory matching.
-    pub past_trajectory: [(f32, DVec3); 4],
-    pub past_traj_cursor: usize,
     /// UE5 `PoseReselectHistory`: recently jumped-to sample indices penalized to avoid A<->B thrash.
     pub reselect_history: [usize; 8],
     pub reselect_cursor: usize,
@@ -113,8 +110,6 @@ impl UafInstance {
             hermite_hip_v0: Vec3::ZERO,
             hermite_elapsed_s: 1.0,
             hermite_duration_s: 0.22,
-            past_trajectory: [(0.0, DVec3::ZERO); 4],
-            past_traj_cursor: 0,
             reselect_history: [usize::MAX; 8],
             reselect_cursor: 0,
             foot_lock_world: [None; 2],
@@ -129,11 +124,6 @@ impl UafInstance {
         self.reselect_history[self.reselect_cursor] = sample_idx;
         self.reselect_cursor = (self.reselect_cursor + 1) % self.reselect_history.len();
         self.time_since_last_jump_s = 0.0;
-    }
-
-    pub fn record_past_position(&mut self, world_pos: DVec3) {
-        self.past_trajectory[self.past_traj_cursor] = (self.clip_time_s, world_pos);
-        self.past_traj_cursor = (self.past_traj_cursor + 1) % self.past_trajectory.len();
     }
 }
 
@@ -344,7 +334,6 @@ impl AnimTrait for MotionMatchingTrait {
                 .copy_from_slice(&inst.current_pose.rotations);
         }
         inst.prev_dt = ctx.dt.max(1.0 / 120.0);
-        inst.record_past_position(ctx.world_pos);
 
         // 1. Advance playback continuously at 30 Hz * playback_speed along the active clip!
         let clip_range = bank.clip_range_of(inst.current_sample);
@@ -756,18 +745,6 @@ pub fn bake_skin_matrices_bound(
     }
 }
 
-/// Convenience wrapper for callers without a cached `SkeletonBankBinding`.
-pub fn bake_skin_matrices(
-    skeleton: &SkeletonAsset,
-    bank_bone_names: &[String],
-    pose: &CompactPose,
-    out: &mut [Mat4],
-) {
-    let binding = SkeletonBankBinding::build(skeleton, bank_bone_names);
-    let mut global_mats = vec![Mat4::IDENTITY; skeleton.joint_names.len()];
-    bake_skin_matrices_bound(skeleton, &binding, pose, &mut global_mats, out);
-}
-
 /// Evaluate all active near-chunk UAF characters IN PARALLEL across `WorkerPool` using a precomputed
 /// `SkeletonBankBinding` (ZERO per-character `HashMap` allocations!), outputting flat GPU skinning matrices.
 #[allow(clippy::too_many_arguments)]
@@ -830,39 +807,6 @@ pub fn evaluate_uaf_batch_bound(
     });
 
     (all_skins, slices)
-}
-
-/// Backward-compatible batch evaluator accepting `&mut [UafInstance]`.
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_uaf_batch(
-    pool: &WorkerPool,
-    stack: &TraitStack,
-    bank: &MotionBank,
-    skeleton: &SkeletonAsset,
-    dt: f32,
-    instances: &mut [UafInstance],
-    positions: &[DVec3],
-    rotations: &[Quat],
-    trajectories: &[TrajectoryPrediction],
-    physics: &[PhysicsAnimFeedback],
-    warp_targets: &[Vec<WarpTarget>],
-) -> (Vec<Mat4>, HashMap<EntityId, (u32, u32)>) {
-    let binding = SkeletonBankBinding::build(skeleton, &bank.bone_names);
-    let mut refs: Vec<&mut UafInstance> = instances.iter_mut().collect();
-    evaluate_uaf_batch_bound(
-        pool,
-        stack,
-        bank,
-        skeleton,
-        &binding,
-        dt,
-        &mut refs,
-        positions,
-        rotations,
-        trajectories,
-        physics,
-        warp_targets,
-    )
 }
 
 #[cfg(test)]

@@ -2,15 +2,16 @@ use crate::device::{MAX_FRAMES_IN_FLIGHT, VulkanDevice};
 use crate::resources::BindlessHeap;
 use anyhow::Result;
 use ash::vk;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Per-Worker × Per-Frame-in-Flight lock-free Vulkan CommandPool matrix.
 /// Worker `w` exclusively owns `pools[w][frame_slot]` during frame recording,
-/// allowing parallel Vulkan Secondary Command Buffer recording with zero mutexes.
+/// allowing parallel Vulkan Secondary Command Buffer recording with zero contention.
 pub struct WorkerCommandPools {
     device: Arc<VulkanDevice>,
     pools: Vec<[vk::CommandPool; MAX_FRAMES_IN_FLIGHT]>,
     secondary_buffers: Vec<[Vec<vk::CommandBuffer>; MAX_FRAMES_IN_FLIGHT]>,
+    overflow_buffers: Vec<[Mutex<Vec<vk::CommandBuffer>>; MAX_FRAMES_IN_FLIGHT]>,
     cursors: Vec<[std::sync::atomic::AtomicUsize; MAX_FRAMES_IN_FLIGHT]>,
 }
 
@@ -18,6 +19,7 @@ impl WorkerCommandPools {
     pub fn new(device: Arc<VulkanDevice>, worker_slots: usize, queue_family: u32) -> Result<Self> {
         let mut pools = Vec::with_capacity(worker_slots);
         let mut secondary_buffers = Vec::with_capacity(worker_slots);
+        let mut overflow_buffers = Vec::with_capacity(worker_slots);
         let mut cursors = Vec::with_capacity(worker_slots);
 
         for _ in 0..worker_slots {
@@ -39,6 +41,7 @@ impl WorkerCommandPools {
             }
             pools.push(per_frame_pools);
             secondary_buffers.push(per_frame_bufs);
+            overflow_buffers.push(std::array::from_fn(|_| Mutex::new(Vec::new())));
             cursors.push(std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)));
         }
 
@@ -46,6 +49,7 @@ impl WorkerCommandPools {
             device,
             pools,
             secondary_buffers,
+            overflow_buffers,
             cursors,
         })
     }
@@ -64,20 +68,27 @@ impl WorkerCommandPools {
         Ok(())
     }
 
-    /// Lock-free checkout of a Secondary Command Buffer belonging exclusively to `worker_index`.
+    /// Checkout a Secondary Command Buffer belonging exclusively to `worker_index`,
+    /// caching any dynamically allocated overflow buffers for reuse on subsequent frames.
     pub fn acquire_secondary(&self, worker_index: usize, frame_slot: usize) -> Result<vk::CommandBuffer> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
         let w = worker_index % self.pools.len();
         let idx = self.cursors[w][slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if idx < self.secondary_buffers[w][slot].len() {
+        let prealloc_len = self.secondary_buffers[w][slot].len();
+        if idx < prealloc_len {
             Ok(self.secondary_buffers[w][slot][idx])
         } else {
-            let alloc_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.pools[w][slot])
-                .level(vk::CommandBufferLevel::SECONDARY)
-                .command_buffer_count(1);
-            let cmd = unsafe { self.device.device.allocate_command_buffers(&alloc_info) }?[0];
-            Ok(cmd)
+            let ov_idx = idx - prealloc_len;
+            let mut ov = self.overflow_buffers[w][slot].lock().unwrap();
+            while ov.len() <= ov_idx {
+                let alloc_info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.pools[w][slot])
+                    .level(vk::CommandBufferLevel::SECONDARY)
+                    .command_buffer_count(4);
+                let batch = unsafe { self.device.device.allocate_command_buffers(&alloc_info) }?;
+                ov.extend(batch);
+            }
+            Ok(ov[ov_idx])
         }
     }
 }
@@ -469,12 +480,8 @@ pub struct RhiFramePacket {
     pub frame_index: u64,
     pub transfer_copies: Vec<StagingCopyCmd>,
     pub image_copies: Vec<StagingImageCopyCmd>,
-    /// Legacy single-batch Graphics passes (used when `batches` is empty).
-    pub passes: Vec<CompiledPassSubmit>,
     /// Multi-queue RDG Fork/Join submission batches (`Graphics` || `AsyncCompute`).
     pub batches: Vec<RhiSubmitBatch>,
-    /// Optional swapchain image index to present after executing `passes`/`batches`.
-    pub present_swapchain_image: Option<u32>,
     /// Optional LDR image (`TRANSFER_SRC_OPTIMAL`) to blit into the active `VulkanSwapchain` and present.
     pub present_blit_src: Option<(vk::Image, vk::Extent2D)>,
 }

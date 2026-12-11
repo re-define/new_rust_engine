@@ -464,8 +464,6 @@ pub fn build_skybridge_scene(
             restitution: 0.25,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
         Ok(())
     };
@@ -657,8 +655,6 @@ pub fn build_skybridge_scene(
                     },
                     color: if pidx == 1 { [0.32, 0.85, 1.0] } else { [1.0, 0.74, 0.34] },
                     intensity: 46.0,
-                    ies_profile: None,
-                    cookie_tex: None,
                 }),
                 ..Default::default()
             })?;
@@ -695,8 +691,6 @@ pub fn build_skybridge_scene(
                     },
                     color: lcol,
                     intensity: 18.0,
-                    ies_profile: None,
-                    cookie_tex: None,
                 }),
                 ..Default::default()
             })?;
@@ -742,8 +736,6 @@ pub fn build_skybridge_scene(
             restitution: 0.15,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
         engine.turntables.push(TurntableRecord {
             entity: gid,
@@ -772,8 +764,6 @@ pub fn build_skybridge_scene(
                 },
                 color: [1.0, 0.72, 0.32],
                 intensity: 24.0,
-                ies_profile: None,
-                    cookie_tex: None,
             }),
             ..Default::default()
         })?;
@@ -846,8 +836,6 @@ pub fn build_skybridge_scene(
                 restitution: 0.52,
                 linear_velocity: Vec3::new(0.0, 0.0, 12.5 + (k % 3) as f32 * 1.8),
                 angular_velocity: Vec3::new(9.0, 0.0, 0.0),
-                is_spring_pad: false,
-                spring_impulse: 0.0,
             });
         }
 
@@ -885,8 +873,6 @@ pub fn build_skybridge_scene(
                 restitution: 0.22,
                 linear_velocity: Vec3::ZERO,
                 angular_velocity: Vec3::ZERO,
-                is_spring_pad: false,
-                spring_impulse: 0.0,
             });
         }
     }
@@ -923,9 +909,8 @@ pub fn build_skybridge_scene(
             restitution: 0.92,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: true,
-            spring_impulse: 10.5,
         });
+        engine.register_trigger_zone(id, Vec3::new(0.0, 10.5, 0.0));
 
         // Stacked 3-tier Jade/Sapphire Crystal Pyramid Towers + Bouncing Orbs right over each spring/catapult zone
         for b in 0..10usize {
@@ -976,8 +961,6 @@ pub fn build_skybridge_scene(
                 restitution: 0.72,
                 linear_velocity: Vec3::new(((b as f32) - 4.5) * 0.25, 1.5, ((idx as f32) - 1.5) * 0.4),
                 angular_velocity: Vec3::new(1.2, 1.8, -0.9),
-                is_spring_pad: false,
-                spring_impulse: 0.0,
             });
         }
     }
@@ -1016,8 +999,6 @@ pub fn build_skybridge_scene(
             restitution: 0.55,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::new(0.5, 1.2, 0.3),
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
     }
 
@@ -1255,8 +1236,6 @@ pub fn build_skybridge_scene(
                 },
                 color: [1.0, 0.78, 0.38],
                 intensity: 38.0,
-                ies_profile: None,
-                    cookie_tex: None,
             }),
             ..Default::default()
         })?;
@@ -1633,8 +1612,6 @@ pub fn build_skybridge_scene(
                 restitution: if is_dynamic_phys { 0.55 } else { 0.25 },
                 linear_velocity: Vec3::ZERO,
                 angular_velocity: Vec3::ZERO,
-                is_spring_pad: false,
-                spring_impulse: 0.0,
             });
 
             // Attach all 5 remaining character submeshes (hair/dress/glasses/boots) for full visual fidelity!
@@ -1715,8 +1692,6 @@ pub fn build_skybridge_scene(
             },
             color: [0.45, 0.62, 0.92],
             intensity: 0.40,
-            ies_profile: None,
-                    cookie_tex: None,
         }),
         ..Default::default()
     })?;

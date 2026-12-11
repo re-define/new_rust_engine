@@ -133,9 +133,10 @@ mod tests {
             restitution: 0.6,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: true,
-            spring_impulse: 8.5,
         });
+        inputs
+            .trigger_zones
+            .push((floor, Vec3::new(0.0, 8.5, 0.0)));
         inputs.spawn_bodies.push(PhysicsBodySpawn {
             entity: ball,
             kind: BodyKind::Dynamic,
@@ -147,8 +148,6 @@ mod tests {
             restitution: 0.5,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
 
         let mut hit_spring = false;
@@ -229,8 +228,6 @@ mod tests {
             restitution: 0.1,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
         inputs.spawn_bodies.push(PhysicsBodySpawn {
             entity: hull_e,
@@ -250,8 +247,6 @@ mod tests {
             restitution: 0.2,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
         inputs.spawn_bodies.push(PhysicsBodySpawn {
             entity: tri_e,
@@ -267,8 +262,6 @@ mod tests {
             restitution: 0.1,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
         inputs.spawn_bodies.push(PhysicsBodySpawn {
             entity: comp_e,
@@ -286,8 +279,6 @@ mod tests {
             restitution: 0.2,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
 
         backend.sync_inputs(&inputs);

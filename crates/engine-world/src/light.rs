@@ -2,8 +2,6 @@
 //! Finite lights live in spatial chunks (supporting streaming & cross-chunk movement when `MOVABLE`);
 //! infinite lights (`Directional`, `Hemisphere`) live in the persistent layer.
 
-use engine_assets::{IesProfileAsset, TextureAsset};
-use engine_core::AssetHandle;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -82,8 +80,6 @@ pub struct LightComponent {
     pub kind: LightKind,
     pub color: [f32; 3],
     pub intensity: f32,
-    pub ies_profile: Option<AssetHandle<IesProfileAsset>>,
-    pub cookie_tex: Option<AssetHandle<TextureAsset>>,
 }
 
 impl LightComponent {
@@ -95,8 +91,6 @@ impl LightComponent {
             },
             color,
             intensity,
-            ies_profile: None,
-            cookie_tex: None,
         }
     }
 
@@ -105,8 +99,6 @@ impl LightComponent {
             kind: LightKind::Point { range, radius },
             color,
             intensity,
-            ies_profile: None,
-            cookie_tex: None,
         }
     }
 

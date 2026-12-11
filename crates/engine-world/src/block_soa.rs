@@ -2,7 +2,7 @@
 //! Packing 448 entities per 64 KiB block enables SIMD-friendly linear iteration for
 //! culling, Mover, UAF, physics sync, and RenderSnapshot extraction with zero heap churn.
 
-use bytemuck::{Pod, Zeroable};
+use bytemuck::Pod;
 use engine_core::{AssetId, BlockHeader, CHUNK_BLOCK_BYTES, EntityId, EntityTags, Transform};
 
 pub const BLOCK_ENTITY_CAPACITY: usize = 448;
@@ -175,6 +175,3 @@ pub fn swap_remove_row(block: &mut [u8; CHUNK_BLOCK_BYTES], row: usize) -> Optio
     header.version = header.version.wrapping_add(1);
     moved
 }
-
-#[allow(dead_code)]
-fn _assert_pod<T: Pod + Zeroable>() {}

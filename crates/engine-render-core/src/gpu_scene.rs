@@ -596,7 +596,6 @@ pub struct TargetBindlessSlots {
     pub gbuf_albedo_u: u32,
     pub gbuf_normal_s: u32,
     pub gbuf_normal_u: u32,
-    pub depth_s: u32,
     pub motion_s: u32,
     pub motion_u: u32,
     pub shadow_map_s: u32,
@@ -648,9 +647,6 @@ impl FrameRenderTargets {
     ) -> Result<Self> {
         let w = width.max(16);
         let h = height.max(16);
-        let color_s_u = vk::ImageUsageFlags::COLOR_ATTACHMENT
-            | vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::STORAGE;
         let compute_s_u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
 
         // Persistent / long-lived non-aliased targets
@@ -660,7 +656,7 @@ impl FrameRenderTargets {
             w,
             h,
             vk::Format::R16G16B16A16_SFLOAT,
-            color_s_u,
+            compute_s_u,
             vk::ImageAspectFlags::COLOR,
             1,
         )?;
@@ -670,7 +666,7 @@ impl FrameRenderTargets {
             w,
             h,
             vk::Format::D32_SFLOAT,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
             vk::ImageAspectFlags::DEPTH,
             1,
         )?;
@@ -680,7 +676,7 @@ impl FrameRenderTargets {
             w,
             h,
             vk::Format::R16G16_SFLOAT,
-            color_s_u,
+            compute_s_u,
             vk::ImageAspectFlags::COLOR,
             1,
         )?;
@@ -783,7 +779,7 @@ impl FrameRenderTargets {
             w,
             h,
             vk::Format::R16G16B16A16_SFLOAT,
-            color_s_u,
+            compute_s_u,
             1,
         )?;
         let (h_hdr, req_hdr) = GpuImage::create_unbacked_aliased_2d(
@@ -1140,8 +1136,6 @@ impl FrameRenderTargets {
             gbuf_albedo_u: bindless.register_storage_image(gbuf_albedo.view),
             gbuf_normal_s: bindless.register_sampled_image(gbuf_normal.view, ro),
             gbuf_normal_u: bindless.register_storage_image(gbuf_normal.view),
-            depth_s: bindless
-                .register_sampled_image(depth.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
             motion_s: bindless.register_sampled_image(motion.view, ro),
             motion_u: bindless.register_storage_image(motion.view),
             shadow_map_s: bindless

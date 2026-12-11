@@ -30,16 +30,15 @@ pub use dag_bvh::{
     dag_cache_filename, is_dag_eligible_mesh, is_foliage_dag_mesh, load_or_bake_mesh_dag_bvh,
 };
 pub use foliage::{
-    FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, create_foliage_skeleton,
-    evaluate_foliage_wind_palettes, evaluate_foliage_wind_palettes_dual, merge_foliage_wood_canopy,
-    skin_foliage_mesh, skin_foliage_mesh_in_bounds,
+    FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, evaluate_foliage_wind_palettes,
+    evaluate_foliage_wind_palettes_dual, merge_foliage_wood_canopy, skin_foliage_mesh,
+    skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};
 pub use io_service::{DiskIoService, PageReadCompleted, PageReadRequest, PageTarget, PAGE_BYTES, crc32};
 pub use registry::{Asset, AssetRegistry, AssetState};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{
-    ColliderShape, GpuMaterialParamCollection, IesProfileAsset, MaterialAsset,
-    MaterialInstanceAsset, MaterialParamValue, MeshAsset, MeshFlags, OutlineMode,
+    ColliderShape, GpuMaterialParamCollection, MaterialAsset, MeshAsset, MeshFlags, OutlineMode,
     PhysicsProxyAsset, ShadingModel, SkeletonAsset, TextureAsset,
 };

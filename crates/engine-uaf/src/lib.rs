@@ -18,6 +18,6 @@ pub use motion_bank::{
 pub use traits::{
     AnimTrait, CompactPose, FootIkTrait, InertializationTrait, MotionMatchingTrait,
     PhysicsAnimFeedback, TraitStack, UafEvalContext, UafInstance, UpperBodyOverlayTrait,
-    bake_skin_matrices, bake_skin_matrices_bound, evaluate_uaf_batch, evaluate_uaf_batch_bound,
+    bake_skin_matrices_bound, evaluate_uaf_batch_bound,
 };
 pub use warping::{MotionWarpingTrait, WarpMode, WarpTarget, WarpWindow};

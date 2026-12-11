@@ -1437,7 +1437,6 @@ pub fn build_kovir_scene(
     // UE 5.7 Nanite Assembly Hero Conifers (1 trunk + 3 reusable 3D branch cluster parts micro-instanced
     // across 50+ skeletal-bone-bound placements per tree -> ~6x-10x unique geometry compression!)
     if let Some(asm) = reg.get(hero_asm_asset) {
-        let _compression = asm.compression_ratio();
         let asm_spots: &[(f32, f32, f32)] = &[
             (188.0, 222.0, 1.15),
             (156.0, 214.0, 1.08),
@@ -1964,8 +1963,6 @@ pub fn build_kovir_scene(
             restitution: 0.25,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
     }
     // 24 Dynamic Rapier3D Wooden Harbor Barrels & Cargo Crates near Valdrest Plaza & Piers!
@@ -2013,8 +2010,6 @@ pub fn build_kovir_scene(
             restitution: 0.22,
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
-            is_spring_pad: false,
-            spring_impulse: 0.0,
         });
     }
 
@@ -2165,8 +2160,6 @@ pub fn build_kovir_scene(
             },
             color: [0.46, 0.72, 1.0],
             intensity: 0.48,
-            ies_profile: None,
-            cookie_tex: None,
         }),
         ..Default::default()
     })?;
@@ -2181,7 +2174,6 @@ pub fn build_kovir_scene(
     })?;
     uplight_entities.push(keep_lid);
 
-    let _ = AssetId::INVALID;
     Ok(CitadelLightRig {
         sun_entity,
         sky_fill_entity,

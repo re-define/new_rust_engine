@@ -26,5 +26,5 @@ pub use resources::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, PageLease, StagingAllocation,
     StagingRingBuffer, TransientMemoryHeap, align_up_u64,
 };
-pub use rhi_thread::{RhiStats, RhiThread, RhiThreadHandle};
+pub use rhi_thread::{RhiStats, RhiThread};
 pub use swapchain::VulkanSwapchain;

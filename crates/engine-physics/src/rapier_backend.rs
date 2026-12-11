@@ -381,11 +381,6 @@ impl PhysicsBackend for RapierBackend {
             if matches!(spawn.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter) {
                 self.awake_last_step.insert(spawn.entity);
             }
-            // Register legacy spring-pad flag cleanly as a generic Trigger Impulse Zone!
-            if spawn.is_spring_pad && spawn.spring_impulse.abs() > 1e-4 {
-                self.trigger_zones
-                    .insert(spawn.entity, Vec3::new(0.0, spawn.spring_impulse, 0.0));
-            }
         }
 
         // 2B. Apply CollisionGroups bitmask filters & generic trigger impulse zones

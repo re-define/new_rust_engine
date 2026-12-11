@@ -9,7 +9,6 @@ members = [
     "crates/engine-physics",
     "crates/engine-mover",
     "crates/engine-uaf",
-    "crates/engine-motion-gen",
     "crates/engine-rhi-vulkan",
     "crates/engine-render-core",
     "crates/render-geometry",
@@ -69,7 +68,6 @@ engine-world = { path = "crates/engine-world" }
 engine-physics = { path = "crates/engine-physics" }
 engine-mover = { path = "crates/engine-mover" }
 engine-uaf = { path = "crates/engine-uaf" }
-engine-motion-gen = { path = "crates/engine-motion-gen" }
 engine-rhi-vulkan = { path = "crates/engine-rhi-vulkan" }
 engine-render-core = { path = "crates/engine-render-core" }
 render-geometry = { path = "crates/render-geometry" }

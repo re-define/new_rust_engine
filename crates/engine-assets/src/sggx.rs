@@ -223,14 +223,6 @@ impl Sggx {
         };
         code.clamp(0.01, 0.99)
     }
-
-    /// Exact UE `TSGGX::SurfaceArea()` approximation (`SGGX.h:227-244`).
-    pub fn surface_area(&self) -> f32 {
-        let (values, _) = self.eigen_solve();
-        let inv_sqrt3 = 1.0f32 / 3.0f32.sqrt();
-        (1.0 - inv_sqrt3) * (values[0].sqrt() + values[1].sqrt() + values[2].sqrt())
-            + (1.0 + inv_sqrt3) * (values[0] + values[1] + values[2]).sqrt()
-    }
 }
 
 /// Exact Rust port of UE `NaniteEncodeSkinning.cpp::QuantizeWeights`:

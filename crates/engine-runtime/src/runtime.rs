@@ -108,6 +108,7 @@ pub struct EngineRuntime {
     skeleton_binding: Option<SkeletonBankBinding>,
     pub uaf_stack: TraitStack,
     pub pending_physics_spawns: Vec<PhysicsBodySpawn>,
+    pub pending_trigger_zones: Vec<(EntityId, Vec3)>,
     registered_physics: HashSet<EntityId>,
     last_physics_output: PhysicsOutputBuffer,
     prev_world_models: HashMap<EntityId, (DVec3, Mat4)>,
@@ -207,6 +208,7 @@ impl EngineRuntime {
             skeleton_binding: None,
             uaf_stack,
             pending_physics_spawns: Vec::new(),
+            pending_trigger_zones: Vec::new(),
             registered_physics: HashSet::new(),
             last_physics_output: PhysicsOutputBuffer::default(),
             prev_world_models: HashMap::new(),
@@ -239,6 +241,10 @@ impl EngineRuntime {
     pub fn register_physics_body(&mut self, spawn: PhysicsBodySpawn) {
         self.registered_physics.insert(spawn.entity);
         self.pending_physics_spawns.push(spawn);
+    }
+
+    pub fn register_trigger_zone(&mut self, entity: EntityId, impulse: Vec3) {
+        self.pending_trigger_zones.push((entity, impulse));
     }
 
     pub fn drain_ui_commands(&mut self, bridge: &mut EngineBridgeEnd) -> bool {
@@ -345,6 +351,7 @@ impl EngineRuntime {
             ..Default::default()
         };
         phys_in.spawn_bodies.append(&mut self.pending_physics_spawns);
+        phys_in.trigger_zones.append(&mut self.pending_trigger_zones);
 
         for &(entity, pos, rot, vel) in &self.last_physics_output.dynamic_transforms {
             if dynamic_npc_ids.contains(&entity) {
@@ -404,8 +411,6 @@ impl EngineRuntime {
                     restitution: proxy.restitution,
                     linear_velocity: Vec3::ZERO,
                     angular_velocity: Vec3::ZERO,
-                    is_spring_pad: false,
-                    spring_impulse: 0.0,
                 });
             }
         }

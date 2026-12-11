@@ -1,11 +1,9 @@
 use crate::block_soa::{self, BLOCK_ENTITY_CAPACITY, EntityRowData};
 use crate::light::LightComponent;
-use crate::scene_graph::{Prefab, PrefabNode, SceneGraph};
+use crate::scene_graph::SceneGraph;
 use crate::streaming::{ChunkBlueprint, ChunkResidency, StreamingConfig, StreamingStats};
 use anyhow::Result;
-use engine_core::{
-    AssetId, BlockId, EntityId, EntityTags, Transform, UntypedAssetRef, WorldMemoryArena,
-};
+use engine_core::{AssetId, BlockId, EntityId, EntityTags, Transform, WorldMemoryArena};
 use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 
@@ -69,7 +67,6 @@ pub struct EntitySpawnDesc {
     pub skeleton: AssetId,
     pub physics_proxy: AssetId,
     pub tint: [f32; 4],
-    pub extra_assets: Vec<UntypedAssetRef>,
     pub light: Option<LightComponent>,
 }
 
@@ -87,7 +84,6 @@ impl Default for EntitySpawnDesc {
             skeleton: AssetId::INVALID,
             physics_proxy: AssetId::INVALID,
             tint: [1.0, 1.0, 1.0, 1.0],
-            extra_assets: Vec::new(),
             light: None,
         }
     }
@@ -114,7 +110,6 @@ pub struct World {
     pub scene_graph: SceneGraph,
     pub names: HashMap<EntityId, String>,
     pub lights: HashMap<EntityId, LightComponent>,
-    pub extra_assets: HashMap<EntityId, Vec<UntypedAssetRef>>,
     pub last_streaming_stats: StreamingStats,
     /// Entities that entered `ActiveSim` with `PHYSICS_CAPABLE` since last drain (consumed by Runtime -> PhysicsThread).
     entered_active_physics: Vec<EntityId>,
@@ -136,7 +131,6 @@ impl World {
             scene_graph: SceneGraph::default(),
             names: HashMap::new(),
             lights: HashMap::new(),
-            extra_assets: HashMap::new(),
             last_streaming_stats: StreamingStats::default(),
             entered_active_physics: Vec::new(),
             exited_active_physics: Vec::new(),
@@ -288,47 +282,6 @@ impl World {
         if let Some(light) = desc.light {
             self.lights.insert(id, light);
         }
-        if !desc.extra_assets.is_empty() {
-            self.extra_assets.insert(id, desc.extra_assets);
-        }
-        Ok(id)
-    }
-
-    /// Instantiate a UE6-style compositional `Prefab` hierarchy into the World.
-    pub fn spawn_prefab(&mut self, prefab: &Prefab, root_world_pos: DVec3, root_rot: Quat) -> Result<EntityId> {
-        self.spawn_prefab_node(&prefab.root, None, root_world_pos, root_rot)
-    }
-
-    fn spawn_prefab_node(
-        &mut self,
-        node: &PrefabNode,
-        parent: Option<EntityId>,
-        parent_pos: DVec3,
-        parent_rot: Quat,
-    ) -> Result<EntityId> {
-        let world_pos = parent_pos + (parent_rot * node.local_transform.pos()).as_dvec3();
-        let world_rot = (parent_rot * node.local_transform.rot()).normalize();
-        let id = self.spawn(EntitySpawnDesc {
-            name: node.name.clone(),
-            world_position: world_pos,
-            rotation: world_rot,
-            scale: node.local_transform.scl(),
-            bounds_radius: 1.5,
-            tags: node.tags,
-            mesh: node.mesh,
-            material: node.material,
-            skeleton: node.skeleton,
-            physics_proxy: node.physics_proxy,
-            tint: node.tint,
-            extra_assets: Vec::new(),
-            light: node.light,
-        })?;
-        if let Some(p) = parent {
-            self.scene_graph.attach(id, p);
-        }
-        for child in &node.children {
-            self.spawn_prefab_node(child, Some(id), world_pos, world_rot)?;
-        }
         Ok(id)
     }
 
@@ -353,7 +306,6 @@ impl World {
         self.scene_graph.remove_entity(id);
         self.names.remove(&id);
         self.lights.remove(&id);
-        self.extra_assets.remove(&id);
     }
 
     pub fn world_position(&self, id: EntityId) -> Option<DVec3> {
@@ -547,7 +499,6 @@ impl World {
                     self.scene_graph.remove_entity(id);
                     self.names.remove(&id);
                     self.lights.remove(&id);
-                    self.extra_assets.remove(&id);
                 }
             }
             to_recycle.push(bid);
