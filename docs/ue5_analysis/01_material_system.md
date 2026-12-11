@@ -75,22 +75,22 @@ Substrate 彻底取代了 UE4 固定枚举式 `ShadingModel`，将任意复杂�
 
 ---
 
-## 2. `new_rust_engine` 材质系统源码现状
+## 2. `new_rust_engine` 材质系统源码现状（通用数据驱动重构态）
 
 - **资产与 CPU 布局**（[types.rs](../../crates/engine-assets/src/types.rs)、[sggx.rs](../../crates/engine-assets/src/sggx.rs)）：
-  - 固定 6 枚举 `ShadingModel::{ Pbr, Toon, Foliage, Water, Emitter, Terrain }` + `OutlineMode::{ Off, Hull, Image }`。
-  - 扁平结构 `MaterialAsset` 含 `base_color`、`metallic`、`roughness`、`emissive`、`alpha_cutoff`、`double_sided`、场景特化开关 `alpine_biome` 与 7 个固定贴图句柄槽位（`albedo`、`surface_palette`、`normal`、`orm`、`detail_a/b/c`）。无节点图、无实例继承、无全局参数集。
-  - SGGX 微表面 NDF（[sggx.rs](../../crates/engine-assets/src/sggx.rs)）完整移植了 UE `TSGGX<float>`（16 轮 Jacobi 特征值求解 + 各向同性拟合 `fit_isotropic`），与体素单元打包精度对齐。
-- **GPU BDA ABI 与编译流程**（[snapshot.rs](../../crates/engine-render-core/src/snapshot.rs)、[gpu_scene.rs](../../crates/engine-render-core/src/gpu_scene.rs)、[build.rs](../../crates/engine-render-core/build.rs)）：
-  - 80 字节 `GpuMaterial` POD 经每帧遍历 `RenderSnapshot::items` + 临时 `HashMap<AssetId, u32>` 重建上传至 `CpuToGpu` `materials_buf`（硬上限 `MAX_MATERIALS = 1024`）。
-  - 全部 30 个 `.slang` 着色器在 `cargo build` 阶段由 `build.rs` 静态编译为 SPIR-V 并 `include_bytes!` 内嵌，无运行时材质编译、无排列组合管理、无磁盘管线缓存。
-- **VisBuffer64 + 3-Pass 像素级分桶 + 单一 Uber-Shader 解析**（[render-material/src/lib.rs](../../crates/render-material/src/lib.rs)、[material_bin_count.slang](../../shaders/material_bin_count.slang)、[material_bin_reserve.slang](../../shaders/material_bin_reserve.slang)、[material_bin_scatter.slang](../../shaders/material_bin_scatter.slang)、[material_resolve.slang](../../shaders/material_resolve.slang)、[lighting_direct.slang](../../shaders/lighting_direct.slang)）：
-  - **已对齐 UE5 的核心亮点**：几何层彻底剥离材质代码仅输出 64-bit `vis64_buf`；材质层采用 `Count`（8×8 Morton Z-Order + Wave 标量化 + 天空清理）→ `Reserve`（6 桶前缀和 + Indirect 参数）→ `Scatter`（紧凑 1D 像素表）三阶段像素级分桶，100% 活跃 SIMD 通道；`material_resolve.slang` 具备精确透视重心解析 `ddx/ddy` 导数、双帧骨骼运动矢量、体素 `ReverseBrickBits` 逆矩阵反投影及 SGGX 展宽向量长度编码；[lighting_direct.slang](../../shaders/lighting_direct.slang) 落地了 UE5 解析 SGGX 双面植被微表面 BRDF。
-  - **源码暴露的真实瓶颈**：
-    1. **6 次 Indirect 派发均绑定同一巨型 `pipelines.material_resolve`**：简单 PBR 像素被迫背负 4 贴图三平面 FBM 地形 + 6 波 Gerstner 水面 + 调色板 + 体素砖的全部 VGPR 寄存器开销，且内部仍有大量 `alpine_biome` / `is_voxel_brick` 运行时分支。
-    2. **GBuffer 带宽偏重且存在死目标**：`FrameRenderTargets`（[gpu_scene.rs](../../crates/engine-render-core/src/gpu_scene.rs)）分配了 **32 B/px** GBuffer（`Albedo` RGBA16F 8B + `Normal` RGBA16F 8B + `WorldPos` RGBA32F **16B**），外加 4B Motion、8B `vis64_buf`、4B D32 以及一个**完全未使用的 8B/px `Visibility_RG32UI` 纹理**（合计 56 B/px，其中 `WorldPos` + `Visibility_RG32UI` 净浪费 24 B/px）。
-    3. **`material_bin_scatter` 二次指针追踪**：因缺少类似 UE5 的 16-bit `ShadingMask`，Scatter 阶段重复执行 `vis64 → job → instance → material` 的随机 BDA 读取。
-    4. **光照单 Pass 无分块分类**：`lighting_direct.slang` 以单一全屏 `[8,8,1]` Compute Pass 线性遍历所有 `GpuLight`，不同着色模型在同一 Wave 内分歧。
+  - 6 类通用着色模型 `ShadingModel::{ Pbr, Toon, Foliage, Water, Emitter, Terrain }` + 场景无关显式位掩码 `MaterialFlags`（`DOUBLE_SIDED`、`TOP_COAT`、`VERTEX_PALETTE`、`TRIPLANAR_LAYERS`、`UV_LUT`），彻底清除了旧版 `alpine_biome`、瀑布硬编码 WPO、`OutlineMode` 死轮廓管线与核心层硬编码关卡色板（`citadel_surface_palette()` 归位至场景层，核心仅保留通用 `primitives::build_uv_lut_texture`）。
+  - 通用 `MaterialAsset` 承载 `base_color`、`metallic`、`roughness`、`emissive`（线性 HDR 辐亮度，零静默倍增）、`alpha_cutoff`、`coat_strength`、多部件顶点色板参数（`vertex_palette_secondary` / `vertex_palette_tip` / `vertex_palette_tip_blend` / `vertex_palette_variation`）、水体波纹/流向参数（`water_foam_color` / `water_foam_strength` / `water_wave_params`）及 7 个不透明贴图槽（`albedo_tex`、`uv_lut_tex`、`normal_tex`、`orm_tex`、`detail_tex_a/b/c`）。
+  - SGGX 微表面 NDF（[sggx.rs](../../crates/engine-assets/src/sggx.rs)）完整移植了 UE `TSGGX<float>`（16 轮 Jacobi 特征值求解 + 各向同性拟合 `fit_isotropic`），与体素单元打包精度严格对齐。
+- **持久化 `GpuOnly` ABI 与每帧双缓冲全局表面参数**（[snapshot.rs](../../crates/engine-render-core/src/snapshot.rs)、[gpu_scene.rs](../../crates/engine-render-core/src/gpu_scene.rs)、[build.rs](../../crates/engine-render-core/build.rs)）：
+  - **112 字节 `GpuMaterial`**（含 `extra_slots.w = MaterialFlags` 与通用 `custom_vec0/1`）存储在 `MemoryLocation::GpuOnly` `materials_buf` 中，按 `AssetId` 脏追踪 + `BTreeMap` 槽位合并经专用 Transfer 队列增量上传（彻底消除每帧全量重建与同偏移 WAW 冒险）。
+  - 每帧双缓冲 **128 字节 `GpuWorldSurfaceParams`** 位于 `DynamicFrameBuffers[frame_slot]`（零 Frame N-1 覆写竞态），由各场景自行配置三平面尺度、海拔覆层阈值、陡坡岩层与平地混合参数；同样配置双缓冲 **64 字节 `GpuAtmosphereParams`** 驱动通用高度雾与大气散射。
+  - `build.rs` 通过 Slang 编译期特化（`SHADING_BIN` 常量折叠）将 [material_resolve.slang](../../shaders/material_resolve.slang) 静态生成 **6 个独立低 VGPR SPIR-V PSO**（`cs_pbr` / `cs_toon` / `cs_foliage` / `cs_water` / `cs_emitter` / `cs_terrain`），彻底消除 Uber-Shader 寄存器溢出。
+- **VisBuffer64 + 4-bit `ShadingMask` + 3-Pass 像素级分桶与 16 B/px 瘦身 GBuffer**（[render-material/src/lib.rs](../../crates/render-material/src/lib.rs)、[material_bin_count.slang](../../shaders/material_bin_count.slang)、[material_bin_reserve.slang](../../shaders/material_bin_reserve.slang)、[material_bin_scatter.slang](../../shaders/material_bin_scatter.slang)、[material_resolve.slang](../../shaders/material_resolve.slang)、[lighting_direct.slang](../../shaders/lighting_direct.slang)）：
+  - **已完整落地的 UE 5.7 核心优化**：
+    1. **16 B/px 瘦身 GBuffer（较旧版 32 B/px 直降 50% 带宽，且删去 8 B/px 死 `Visibility_RG32UI` 与 16 B/px `GBuf_WorldPos`）**：仅写出 `GBuf_Albedo`（8B）与 `GBuf_Normal`（8B，八面体法线 + 粗糙度 + 向量长度编码 SGGX `ndf_alpha`），下游 `shadow_mask`、`lighting_direct`、`gtao`、`sky_effects` 均直接由 64-bit `vis64_buf` Reverse-Z 深度解析重建相机相对坐标。
+    2. **4-bit/px 缓存 `ShadingMask`（0.5 B/px）**：`material_bin_count` 写出每 8×8 瓦片 8 uint 的紧凑 `ShadingMask`，`material_bin_scatter` O(1) 直读桶号，砍掉 75% 随机 BDA 指针追踪；`ClearMatBinMetaBuf` 归位 `render-material`，无冗余图像槽或 push 字段。
+    3. **6× 编译期特化低 VGPR PSO + 精确解析偏导**：每个可见材质桶仅执行自身分支（100% 活跃 SIMD 通道）；`material_resolve.slang` 具备透视重心解析 `ddx/ddy`、双时刻动态水体/双帧骨骼运动矢量、体素 `ReverseBrickBits` 逆矩阵反投影、位精确整数格点噪声 `vnoise2`（全象限零方格跳变）与地形三平面 ORM 真实采样；[lighting_direct.slang](../../shaders/lighting_direct.slang) 使用通用表面 `albedo` 推导演算次表面透射与 L2 SH 解析 DC 项，零场景特化魔数。
+  - **与 UE5 的剩余代际差异**：仍使用编译期 Slang 静态 6 着色模型与固定 `MaterialAsset`，尚无可视化节点图编译器 / `MIR` / Preshader VM、无多 Closure 叠层 Substrate 算子树、无 8×8 光照 Tile 分桶及 UV 空间 `MaterialCache`。
 
 ---
 
@@ -157,37 +157,32 @@ UE5 Substrate（`Engine/Shaders/Private/Substrate/SubstrateStatisticalOperators.
 
 | 材质分桶 | 着色器核心算法（[material_resolve.slang](../../shaders/material_resolve.slang) + [lighting_direct.slang](../../shaders/lighting_direct.slang)） | 最终视觉表现 |
 | :--- | :--- | :--- |
-| **PBR + 高山积雪** | 采样 Albedo（`srgbToLinear`）、ORM（AO×0.65 / Roughness / Metallic）、解析 TBN 法线贴图；高山模式下按法线朝上度与海拔 `smoothstep(0.64,0.88,N.y) * smoothstep(2,20,y)` 混入高反照率低粗糙（`0.32`）积雪层 | 建筑屋顶/岩石顶面自然覆盖薄雪并具柔和冰晶高光，背风立面保留木石原质 |
-| **高山三平面地形** | 按 $\|N\|^4$ 归一化三平面权重采样玄武岩、雪、红铁矿、林地 4 套贴图 + 三平面法线；叠加宏/微双频 `fbm2` 与正弦岩层 `sin(0.085y + 5.2·macro)`，陡坡高海拔析出红铁矿脉，平缓低海拔铺林地苔藓，高海拔/河谷平地按曲率噪声覆雪 | 悬崖峭壁零 UV 拉伸，呈现红铁矿断层脉络与层次分明的雪线过渡 |
-| **峡湾水面 / 瀑布** | 峡湾模式叠加 6 组不同方向/频率/相速的 Gerstner 正弦波求解析梯度扰动法线，波峰超过阈值 `smoothstep(0.045,0.095,crest)` 混出白沫并提高粗糙度（`0.07→0.24`）；瀑布模式按纵向相位条纹生成高速流水泡沫 | 深蓝绿镜面低糙峡湾波光粼粼、动态涌浪带细碎泡沫 |
-| **双面植被 + SGGX 体素** | 近景三角采用双面漫反射 + 背光透射 `saturate(-N·L)*0.45`；远景稀疏体素由 `GBuf_Normal.xyz` 长度还原 `ndf_alpha`，执行 UE5 解析 **SGGX 微表面 BRDF**（`sggxProjectedArea` + `sggxDiffuse` + `sggxConvolve` 高光卷积 + 逆光 GGX 透射，详见 [07 篇体素化与 SGGX 算法全解](07_nanite_voxelization_and_skinning.md)） | 近景 3D 针叶清晰锐利，远景体素林呈毛茸茸体散射质感，与近景无缝衔接无方块感 |
-| **卡通 Toon** | 2 段硬边缘台阶 `smoothstep(0.02,0.14,N·L)*shadow`（暗部 0.28 / 亮部 1.0）、锐利高光块 `smoothstep(0.86,0.94,N·H)`、菲涅尔边缘光 `pow(1-N·V, 3.2)`，配合独立 `VIS_KIND_OUTLINE` 背面外扩描边 | 角色层次鲜明，在大世界写实光影下仍具清晰的轮廓识别度 |
-| **自发光 Emitter** | `max(albedo, emissive) * 3.2` 跳过直接光照直通写入 HDR 缓冲 | 窗灯/符文灯塔在暮色与夜晚形成高动态范围视觉锚点 |
+| **PBR + 通用环境覆层** | 硬件 `BC7_SRGB` 采样 Albedo、线性 ORM（AO×0.65 / Roughness / Metallic）、`BC5_UNORM` 解析 TBN 法线贴图、可选动态宽度 `UV_LUT` 调色板与双面法线翻转；携带 `MAT_FLAG_TOP_COAT` 时按 `GpuWorldSurfaceParams` 海拔与法线朝上度叠加通用环境顶层覆层（积雪/霜/灰尘） | 建筑屋顶/岩石顶面自然覆盖薄雪并具柔和冰晶高光，背风立面保留木石原质，且不污染未标记 `TOP_COAT` 的热带/室内资产 |
+| **三平面多层地形** | 携带 `MAT_FLAG_TRIPLANAR_LAYERS` 时按 $\|N\|^4$ 归一化三平面权重经 SVT 采样 `base / coat / strata / ground` 4 套贴图、三平面 `BC5` 法线与三平面 `ORM`；结合位精确整数格点 `fbm2` 与正弦岩层 `sin(0.085y + 5.2·macro)` 按 `GpuWorldSurfaceParams` 参数混合陡坡岩脉、平地地表与高/低海拔覆层 | 悬崖峭壁零 UV 拉伸、全象限负坐标零接缝/零方格，呈现清晰断层脉络与自然覆层过渡 |
+| **通用数据驱动水体 / 流体** | 由 `custom_vec0`（泡沫色与强度）和 `custom_vec1`（`[wave_speed, world_wave_amp, uv_flow_speed, uv_disp_amp]`）统一驱动：既可叠加 6 组多方向 Gerstner 正弦波求解析梯度与波峰泡沫，也可驱动 UV 纵向流向波纹与双时刻速度场（无需任何瀑布特化位） | 镜面低糙峡湾涌浪波光粼粼、瀑布/急流具连贯高速泡沫与准确 TAA 运动矢量 |
+| **双面植被 + SGGX 体素** | 支持纹理模式与通用 `MAT_FLAG_VERTEX_PALETTE`（`custom_vec0/1` 控制次色/叶梢色/空间变化）；近景三角采用由表面 `albedo` 推导的通用双面漫反射 + 次表面背光透射；远景稀疏体素由 `GBuf_Normal.xyz` 长度还原 `ndf_alpha`，执行 UE5 解析 **SGGX 微表面 BRDF**（配合 L2 SH 精确 DC 项，详见 [07 篇](07_nanite_voxelization_and_skinning.md)） | 近景 3D 针叶清晰锐利，远景体素林呈毛茸茸体散射质感，与近景无缝衔接无方块感或压暗跳变 |
+| **卡通 Toon** | 2 段硬边缘台阶 `smoothstep(0.02,0.14,N·L)*shadow`（暗部 0.28 / 亮部 1.0）、锐利高光块 `smoothstep(0.86,0.94,N·H)`、菲涅尔边缘光 `pow(1-N·V, 3.2)`，支持双面法线与动态 `UV_LUT` 色板 | 角色层次鲜明，在大世界写实光影下保持清晰轮廓识别度 |
+| **自发光 Emitter** | 直接输出作者线性 HDR `emissive`（无全局硬编码倍率）并直通写入 HDR 缓冲；所有其他着色模型亦尊重 `mat.emissive` 叠加 | 窗灯/火盆/符文灯塔在暮色与夜晚形成物理可控的高动态范围视觉锚点 |
 
 ---
 
 ## 3. 核心架构逐项对比表
 
-| 对比维度 | UE 5.7+（`ue5-main`） | `new_rust_engine`（当前实现） |
+| 对比维度 | UE 5.7+（`ue5-main`） | `new_rust_engine`（当前重构落地态） |
 | :--- | :--- | :--- |
-| **材质创作与继承** | 任意节点图（`UMaterialExpression` + Function + Layer + Substrate 算子树）+ `UMaterial → MIC → MID` 继承 + 全局 `MPC` | 固定扁平 `MaterialAsset`（6 枚举 + 7 槽位 + `alpine_biome` 布尔），无图、无继承、无全局参数集 |
-| **编译与缓存体系** | 双翻译器（`FHLSLMaterialTranslator` + `MIR::FModule`）+ 按 VF/Pass 排列的 `FMaterialShaderMap` + 分布式编译 + 二级 DDC/ODSC + 异步 `IPSOCollector` 预缓存 | `build.rs` 构建期静态编译 30 个 `.slang` 并内嵌二进制；零排列、零运行时编译、零 PSO 磁盘缓存 |
-| **运行时代理与参数** | GT/RT 严格分离（`FMaterialRenderProxy`），CPU **Preshader VM** 延迟/异步求值并填充独立 UB + VS 紧凑 `UniformBufferVS` | 每帧全量扫描 `snapshot.items` + 临时 `HashMap` 重建 80B `GpuMaterial` 表（上限 1,024）；无脏标记、无 Preshader |
-| **BRDF 与着色表达** | 物理组合式 **Substrate** 多瓣 BSDF 代数（最多 8 Closure/px：清漆/双波瓣/各向异性/绒毛/微闪点/SSS-MFP/薄片干涉/Hair/Eye/SLW/ToonProfile）+ 解析 SGGX | 单瓣 Cook-Torrance GGX + 2 段 Toon + 双面植被 & **UE5 解析 SGGX 微表面 BRDF** + 自发光；无清漆/各向异性/SSS/多层 |
-| **VisBuffer 分桶与 GBuffer** | 7 模式分桶（自动区分 Pixel / 2×2 Quad、Full-Tile/Loose 打包、VRS、Per-Pipeline 独立 Shader Bundle）→ 自适应 `MaterialTextureArray`（Simple 仅 **8B+4B TopLayer = 12B/px**）+ Tile/Closure 分类 + **MaterialCache** | 3-Pass Morton 像素分桶（解析导数、100% SIMD）→ 6 次 Indirect 全部执行单一 Uber `material_resolve.slang` → 固定 **32B/px** GBuffer（含可重建的 16B `WorldPos`）+ 8B 废弃 `Visibility_RG32UI` |
-| **业务与核心解耦** | 编译层（`Engine`）、RHI（`RenderCore`）、渲染扩展（`Renderer`）通过抽象接口与 Uniform 协议彻底解耦 | Crate 物理分层清晰，但关卡特定逻辑（`alpine_biome` 海拔积雪/红铁矿脉、瀑布 WPO `inst.flags & 2u`、网格名启发式）直接耦合在核心着色器内 |
+| **材质创作与继承** | 任意节点图（`UMaterialExpression` + Function + Layer + Substrate 算子树）+ `UMaterial → MIC → MID` 继承 + 全局 `MPC` | 6 通用着色模型 + 场景无关 `MaterialFlags` + `custom_vec0/1` + 每帧双缓冲 128B `GpuWorldSurfaceParams`（零关卡硬编码）；尚无节点图与 MIC/MID 继承 |
+| **编译与缓存体系** | 双翻译器（`FHLSLMaterialTranslator` + `MIR::FModule`）+ 按 VF/Pass 排列的 `FMaterialShaderMap` + 分布式编译 + 二级 DDC/ODSC + 异步 `IPSOCollector` 预缓存 | `build.rs` 编译期静态特化 6 个低 VGPR 材质分桶 PSO（共 40 个 `.slang` 着色器）并内嵌 SPIR-V；零运行时图编译与磁盘 `VkPipelineCache` |
+| **运行时代理与参数** | GT/RT 严格分离（`FMaterialRenderProxy`），CPU **Preshader VM** 延迟/异步求值并填充独立 UB + VS 紧凑 `UniformBufferVS` | 持久化 `GpuOnly` 112B `GpuMaterial` 表 + 按 `AssetId` 脏追踪 + `BTreeMap` 合并经专用 Transfer DMA 增量上传 + 双缓冲 `GpuWorldSurfaceParams`（零帧间竞态） |
+| **BRDF 与着色表达** | 物理组合式 **Substrate** 多瓣 BSDF 代数（最多 8 Closure/px：清漆/双波瓣/各向异性/绒毛/微闪点/SSS-MFP/薄片干涉/Hair/Eye/SLW/ToonProfile）+ 解析 SGGX | 单瓣 Cook-Torrance GGX + 2 段 Toon + 通用双面植被/次表面透射 & **UE5 解析 SGGX 微表面 BRDF** + 通用流体水体 + HDR 自发光；无多层 Substrate 算子树 |
+| **VisBuffer 分桶与 GBuffer** | 7 模式分桶（自动区分 Pixel / 2×2 Quad、Full-Tile/Loose 打包、VRS、Per-Pipeline 独立 Shader Bundle）→ 自适应 `MaterialTextureArray`（Simple 仅 **12B/px**）+ Tile/Closure 分类 + **MaterialCache** | 3-Pass Morton 像素分桶 + **4-bit `ShadingMask`（0.5 B/px）** + **6× 特化低 VGPR PSO**（解析偏导、100% SIMD）→ **16 B/px 瘦身 GBuffer**（删除 `GBuf_WorldPos` 与死 `Visibility_RG32UI`） |
+| **业务与核心解耦** | 编译层（`Engine`）、RHI（`RenderCore`）、渲染扩展（`Renderer`）通过抽象接口与 Uniform 协议彻底解耦 | **核心层 100% 场景无关**：彻底清除 `alpine_biome`、瀑布特化、色板硬编码与死轮廓管线，全部差异通过 `MaterialFlags`、`custom_vec0/1`、`GpuWorldSurfaceParams` 与 `GpuAtmosphereParams` 数据驱动 |
 
 ---
 
-## 4. `new_rust_engine` 演进路线建议
+## 4. `new_rust_engine` 演进路线（现状与下一阶段）
 
-1. **P0 — 瘦身 GBuffer（-24 B/px）+ 消除二次追踪 + Slang 管线特化**：
-   - 删除死目标 `Visibility_RG32UI` 与 `GBuf_WorldPos`，改为在 `lighting_direct.slang` / `shadow_mask.slang` 中由 Reverse-Z 深度重建相机相对坐标；GBuffer 压缩至 12–16 B/px（Oct 16:16 法线 + 8-bit 粗糙度 + 8-bit SGGX `ndf_alpha` + 打包元数据）。
-   - 在 `material_bin_count` 写出 `R16_UINT` `ShadingMask`，让 `material_bin_scatter` O(1) 读取 Bin ID，砍掉 75% 随机 BDA 指针追踪。
-   - 利用 Slang 编译期特化/泛型（`IMaterialSurface`）将 `material_resolve.slang` 拆分为 6–8 个独立低 VGPR 管线（如 `PbrTri`、`FoliageSggxVoxel`、`Terrain`、`Water`、`Toon` 等），真正释放按桶分派的寄存器与 Occupancy 红利。
-2. **P1 — 持久脏跟踪材质表 + 材质实例 + 参数块 ABI**：
-   - 将 `GpuMaterial` 演进为 `16B 头 { pipeline_id, flags, param_offset, vt_offset } + 变长 BDA 参数池`，引入 `MaterialInstanceAsset` 与全局 `MaterialParameterCollection` BDA，彻底移除 `alpine_biome` 硬编码与每帧全量重建。
-3. **P2 — Substrate-Lite 统一 Slab + 8×8 光照 Tile 分类 + 地形 MaterialCache**：
-   - 以统一双瓣 Slab + 可选 ToonRamp 解耦表面材质求值与光照积分，增加 8×8 Tile 分类与分簇光源网格（Clustered Lighting）；对当前每像素 15 次采样的三平面地形引入 UE5 **MaterialCache** 式按需 UV/世界瓦片烘焙至物理 VT 池。
-4. **P3 — 轻量材质图编译器与持久化缓存**：
+- **已完成（P0 + P1）**：16 B/px 瘦身 GBuffer（删去 `GBuf_WorldPos` 与死 `Visibility_RG32UI`）、4-bit `ShadingMask` O(1) Scatter、6× 编译期特化低 VGPR PSO、持久化 `GpuOnly` 脏追踪 112B `GpuMaterial`、每帧双缓冲 128B `GpuWorldSurfaceParams`、全仓场景特化清零与全象限位精确 `vnoise2`。
+1. **P2 — Substrate-Lite 双瓣 Slab + 8×8 光照 Tile 分类 + 地形 MaterialCache**：
+   - 引入 `MaterialInstanceAsset` 覆写链，以统一双瓣 Slab + 可选 ToonRamp 解耦表面材质求值与光照积分，增加 8×8 Tile 分类避免多模型同 Wave 分歧；对三平面地形引入 UE5 **MaterialCache** 式按需 UV/世界瓦片烘焙至物理 VT 池。
+2. **P3 — 轻量材质图编译器与持久化缓存**：
    - 构建 `material-compiler` crate（JSON/RON 材质图 → IR → Slang 模块），以内容哈希磁盘缓存 SPIR-V 与 `VkPipelineCache`，支持异步 Worker 编译。

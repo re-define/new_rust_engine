@@ -94,45 +94,44 @@ flowchart LR
 
 ---
 
-## 2. `new_rust_engine` 贴图与虚拟纹理系统源码现状
+## 2. `new_rust_engine` 贴图与虚拟纹理系统源码现状（真实压缩 SVT 重构态）
 
-- **资产表示与加载**（[types.rs](../../crates/engine-assets/src/types.rs)、[gltf_loader.rs](../../crates/engine-assets/src/gltf_loader.rs)）：
-  - `TextureAsset` 仅保存未压缩 CPU 内存 `rgba8: Vec<u8>`（同步解码 PNG/JPG/glTF 并全部扩展为 4 字节/像素）。无 BCn/ASTC 压缩、无离线 Mip 链、无 DDC、无块状虚拟贴图文件格式。
-  - GPU 端忽略 `TextureAsset.srgb` 字段，统一创建 `VK_FORMAT_R8G8B8A8_UNORM`，由着色器手动 `srgbToLinear()`。
-- **Bindless 描述符与 `VirtualTextureSystem` 逻辑解耦**（[resources.rs](../../crates/engine-rhi-vulkan/src/resources.rs)、[virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs)、[virtual_texture.slang](../../shaders/virtual_texture.slang)）：
-  - **已具备的良好工程骨架**：全局 Vulkan 1.3 `UPDATE_AFTER_BIND` Bindless 堆（4096 Sampled / 1024 Storage / 64 Samplers）；逻辑资产通过不透明 `vt_id` → 32 字节 `GpuVtDescriptor` BDA 表完全与材质解耦；`RhiThread` 拥有专用 Vulkan Transfer 队列（`transfer_queue` + `transfer_timeline`）、16 MiB `StagingRingBuffer`、Timeline 门控 `PageLease` 以及单线程优先队列 `DiskIoService`（CRC32 校验，当前供 64 KiB 几何 `.pages` 使用）。
-  - **源码审计发现的关键断层（必须正视的现实）**：
-    1. **同步阻塞全量上传**：`VirtualTextureSystem::resolve_or_upload()`（[virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs)）完全绕过了 `RhiThread` 专用 Transfer 队列，直接调用 `device.immediate_submit()` 在 `graphics_queue` 上创建整张未压缩全 Mip 链 `GpuImage`、串行 `vkCmdBlitImage` 生成 Mip（且对 sRGB 字节做线性过滤导致低 Mip 偏暗）并 **Timeline 硬阻塞渲染线程**；上传后永久驻留且 `BindlessHeap` 单调 `AtomicU32` 分配**无 Free-List 回收**。
-    2. **着色器直采整图、未接页表**：[virtual_texture.slang](../../shaders/virtual_texture.slang) 的 `vtSampleGrad` 直接对完整 Bindless 图像执行 `gTextures[d.physical_slot].SampleGrad`，**无页表查表、无虚拟→物理 UV 重映射、无边框物理图集、无祖先 Mip 回退**。
-    3. **`svt_tile_pool` 与 `svt_page_table` 处于桩代码状态**：[streaming.rs](../../crates/engine-render-core/src/streaming.rs) 中的 `svt_tile_pool` 是 16 MiB `STORAGE_BUFFER`（非 2D `VkImage`，硬件采样器无法读取），`tick_svt_feedback()` 仅构造 `vec![0x80u8; 65536]` 灰色桩数据走 DMA 跑通压测；`svt_page_table` 为无冲突解决、无祖先回退的 `key % 65536` 平坦数组且从未传给任何着色器；淘汰为 $O(N)$ 线性扫描。
-    4. **反馈通道受限**：`emitSvtFeedback()` 采用固定 8×8 步长（**无帧间时间抖动**）、各向同性 Mip `0..7`、硬编码 4×4 瓦片网格、仅对 Albedo 槽发反馈（法线/ORM/三平面地形全漏发），且直写 128B `GpuFeedbackPacket` 的 **16 个无去重环形槽位**（单帧严重覆盖）。
+- **纯 Rust 线性 Mip 链、BC7/BC5 硬件块压缩与 `.vtex` v2 预压缩分块缓存**（[bcn.rs](../../crates/engine-assets/src/bcn.rs)、[gltf_loader.rs](../../crates/engine-assets/src/gltf_loader.rs)）：
+  - 引入语义分类 `TextureUsage::{ Color, NormalMap, LinearData, LutPalette }`；在线性辐亮度空间生成 Mip 链（法线贴图逐级重归一化），彻底消除 sRGB 硬件 Blit 低 Mip 偏暗缺陷，同时修复程序化 Albedo 贴图线性字节标 `srgb: true` 的压暗问题（`linear_to_srgb_u8`）。
+  - 启用 Vulkan `PhysicalDeviceFeatures::texture_compression_bc`，实现 Khronos 规范 **BC7 Mode-6**（Color `BC7_SRGB_BLOCK` / ORM `BC7_UNORM_BLOCK`）与 **BC5**（Normal `BC5_UNORM_BLOCK`，解析重建 $z=\sqrt{1-x^2-y^2}$），单像素显存直降 **4×**。
+  - 尺寸 `> 128 px` 贴图在多核 CPU 上并行切分并预压缩为 **`136×136`（`128² + 4px` 环绕边框、`34×34` BC 块 = `18,496 B`/瓦片）** 完整 Mip 金字塔（收敛至 `1×1` 根瓦片），落盘至内容寻址 **`.vtex` v2** 缓存（`assets/baked_vtex/`，`--bake-dags` 一并预烘，二次启动 125/125 100% 命中）；`<= 128×128` 或 `LutPalette` 走直接 Bindless 压缩 Mip 链。
+- **格式分离 3 池真实 2D SVT 引擎与安全资源回收**（[virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs)、[resources.rs](../../crates/engine-rhi-vulkan/src/resources.rs)、[rhi_thread.rs](../../crates/engine-rhi-vulkan/src/rhi_thread.rs)）：
+  - **彻底清除假写只桩代码**：删除旧版 `streaming.rs` 中 18.9 MiB 未被着色器采样的假 RGBA8 `svt_atlas` 与冲突式 `key % 65536` 桩页表。
+  - **3 个格式分离压缩 2D 物理瓦片池（总容量 `1,088` 瓦片 / `19.20 MiB` VRAM，无 BC 硬件时自动回退 RGBA8）**：
+    - `Pool 0`（`BC7_SRGB_BLOCK`）：`24×24 = 576` 瓦片（`3264×3264`，`10.16 MiB`）；
+    - `Pool 1`（`BC5_UNORM_BLOCK`）：`16×16 = 256` 瓦片（`2176×2176`，`4.52 MiB`）；
+    - `Pool 2`（`BC7_UNORM_BLOCK`）：`16×16 = 256` 瓦片（`2176×2176`，`4.52 MiB`）。
+  - **无冲突 Mip 金字塔页表 + 锁定根瓦片 + 顶向下 DP 祖先回退**：`vt_table_buf`（32B `GpuVtDescriptor`）与 `svt_page_table_buf`（`u32[65536]`）均常驻 `MemoryLocation::GpuOnly`；每张 SVT 纹理拥有独立无冲突连续切片并永久锁定 `1×1` 根瓦片（`root_mip - 1` 预取受 `>50%` 空闲余量门控），每次映射/淘汰执行顶向下 DP 保证单次 BDA 查表必中有效祖先；持久化 `BTreeSet` 脏集合（`dirty_vt_descs` / `dirty_pt_vts`）防止同偏移 Transfer WAW 冒险且保证瞬时满环永不丢页表更新。
+  - **`O(log N)` 惰性最小堆 LRU + 动态 `ResidencyMipMapBias` + 合法异步 DMA & 回收**：LRU 优先级键 `(last_used_timeline << 4) | (mip & 0xF)`；全量上传走 64 MiB 单调 64-bit 游标 `StagingRingBuffer`（新图在专用 `transfer_queue` 写入 `TRANSFER_DST_OPTIMAL`，首 Graphics Batch 入口合法转 `SHADER_READ_ONLY_OPTIMAL` 并执行在位物理图集瓦片拷入）；`unload_texture` 完整接入 Timeline 门控 `DeferredDeletionQueue` 与 `BindlessHeap::retire_sampled_image`。
+- **着色器真 SVT 采样与全槽位 26-bit GPU 哈希反馈**（[virtual_texture.slang](../../shaders/virtual_texture.slang)）：
+  - `GpuCamera.svt_page_table_bda` 直通所有着色器；`vtSampleGradEx` 执行真实 8× 各向异性 Mip + `ResidencyMipMapBias` + IGN 随机三线性选级、26-bit 无冲突开放寻址 GPU 哈希去重反馈（`uint[512]` 哈希表 + `uint[257]` 紧凑键表，带帧间时间抖动与 `slot_salt` 覆盖 Albedo / Normal / ORM / Triplanar 全部槽位）、单次页表加载、基于查表驻留瓦片 `(res_tx, res_ty)` 锚定防缝隙跳变的物理 UV 计算（`saturate(uv - floor(uv))`）与 4px 边界钳位 `gSamplers[2]` 8× 各向异性采样；`vtSampleAlpha` 同步支持 SVT 透明度裁切；`vtLoadPalette` 按 `d.width` 动态钳位；三平面采样函数严格先调用 `vtSampleGradEx` 填充描述符再调用 `vtDecodeColor`/`vtDecodeNormal`。
 
 ---
 
 ## 3. 核心架构逐项对比表
 
-| 对比维度 | UE 5.7+（`ue5-main`） | `new_rust_engine`（当前源码真实状态） |
+| 对比维度 | UE 5.7+（`ue5-main`） | `new_rust_engine`（当前重构落地态） |
 | :--- | :--- | :--- |
-| **资产 / DDC / 压缩** | UDIM/多层 `FTextureSource` → 异步 DDC + Oodle RDO **BC1/BC3/BC4/BC5/BC6H/BC7/ASTC**；三层 Cooked BulkData（Inline+MipTail / Streamed / Optional） | 未压缩 `RGBA8` CPU 同步解码；无 BCn 压缩、无预计算 Mip 链、无 DDC、无硬件 sRGB 视图（线性 Blit 过滤 sRGB 字节） |
-| **流式架构** | **双引擎**：SIMD `FBounds4` 传统 Mip 流式（3 阶段预算仲裁 + PRT / AsyncCreate / AsyncReallocate）+ 完整 **SVT** 瓦片流式 + 预取锁 | **暂无真实贴图流式**：首次遇见时 `immediate_submit()` 同步上传整图并永久驻留；`tick_svt_feedback` 并行空转 `0x80` 桩 DMA |
-| **页表与物理池** | 四叉树 `FVirtualTextureSpace` + 1–2 张 Mipped 整型 GPU 页表（8 层）+ `FTexturePageMap` 祖先回退 + 2D 带边框格式分池图集 + `O(log N)` 最小堆 LRU `(Frame<<4)\|vLevel` + 动态 `ResidencyMipMapBias` & 池扩容 | `GpuVtDescriptor[2048]` 映射至整图 `BindlessHeap` 槽（无 Free-List）；桩 `svt_page_table` 为碰撞不处理的 `key % 65536` 缓冲，桩 `svt_tile_pool` 为 `STORAGE_BUFFER`，着色器零消费 |
-| **GPU 反馈机制** | 每像素轮询/蓄水池采样 + 时间抖动空间降采样 → **3-Pass GPU 哈希表压缩（~16× 去重+计数）** → 8 槽 Staging Ring + `FGPUFenceRHIRef` 异步读回 | 固定 8×8 无抖动、仅 Albedo、各向同性 Mip `0..7`、硬编码 4×4 网格 → **16 槽无去重覆盖式环形缓冲**（N-2 帧无阻塞读回） |
-| **RVT 与 Adaptive VT** | 完整 **RVT** 地形/贴花按需渲染 + `VirtualTextureCompress.usf` UAV 别名实时 BCn 压缩；完整 **Adaptive VT**（`PageTableIndirection` + `RemapPages`） | **无 RVT / 无 Adaptive VT**；地形每像素每帧现场评估 4× 三平面 Albedo + 法线 + FBM（多达 15 次贴图采样） |
-| **着色器解耦** | 统一走 `VirtualTextureCommon.ush`（各向异性 Mip、随机/手动三线性、祖先回退与 Fallback 值） | 几何与材质解耦良好，全部通过 `virtual_texture.slang` 封装，但内部实为直接 `gTextures[].SampleGrad` |
-| **异步 IO 与 DMA** | IOStore `FBulkDataBatchRequest` + TaskGraph `FTranscodeTask` + 持久化 `UploadCache` | **已有优秀 RHI 底座**（专用 Transfer 队列 + 16 MiB `StagingRingBuffer` + `DiskIoService`），但贴图上传尚未接入该底座 |
+| **资产 / DDC / 压缩** | UDIM/多层 `FTextureSource` → 异步 DDC + Oodle RDO **BC1/BC3/BC4/BC5/BC6H/BC7/ASTC**；三层 Cooked BulkData（Inline+MipTail / Streamed / Optional） | 纯 Rust 线性空间 Mip 链 + **BC7 Mode-6（sRGB/Unorm）+ BC5** 硬件块压缩 + 内容寻址 **`.vtex` v2** 预压缩分块缓存（4× VRAM 压缩，硬件 sRGB 解码）；暂无 Oodle RDO 与逐页按需磁盘流读 |
+| **流式架构** | **双引擎**：SIMD `FBounds4` 传统 Mip 流式（3 阶段预算仲裁 + PRT / AsyncCreate / AsyncReallocate）+ 完整 **SVT** 瓦片流式 + 预取锁 | **真实压缩分块 SVT 引擎已落地**：`>128px` 走 3 池 BC7/BC5 SVT 按需瓦片 DMA + 锁定根瓦片 + 头 room 门控预取；`<=128px`/LUT 走专用 Transfer 异步直传 + 1×1 占位（零 `immediate_submit()` 卡顿） |
+| **页表与物理池** | 四叉树 `FVirtualTextureSpace` + 1–2 张 Mipped 整型 GPU 页表（8 层）+ `FTexturePageMap` 祖先回退 + 2D 带边框格式分池图集 + `O(log N)` 最小堆 LRU `(Frame<<4)\|vLevel` + 动态 `ResidencyMipMapBias` & 池扩容 | **3 格式分离压缩 2D 物理池**（576 BC7_SRGB + 256 BC5 + 256 BC7_UNORM = **1,088 瓦片 / 19.20 MiB**，`136×136` 含 4px 边框）+ 无冲突 `GpuOnly` 连续页表 + 顶向下 DP 祖先回退 + `O(log N)` 惰性最小堆 LRU + 动态 `ResidencyMipMapBias` + Timeline 回收 Free-List；池容量固定（暂无动态扩容） |
+| **GPU 反馈机制** | 每像素轮询/蓄水池采样 + 时间抖动空间降采样 → **3-Pass GPU 哈希表压缩（~16× 去重+计数）** → 8 槽 Staging Ring + `FGPUFenceRHIRef` 异步读回 | 时间抖动 8×8 + `slot_salt` 全槽位采样 → **26-bit 无冲突 GPU 开放寻址哈希表（512 槽）+ 256 项紧凑读回队列**（N-2 帧零停顿读回）；单帧唯一键上限 256 |
+| **RVT 与 Adaptive VT** | 完整 **RVT** 地形/贴花按需渲染 + `VirtualTextureCompress.usf` UAV 别名实时 BCn 压缩；完整 **Adaptive VT**（`PageTableIndirection` + `RemapPages`） | **暂无 RVT / Adaptive VT**；三平面地形直接消费 SVT 物理图集（4 贴图 + 法线 + ORM） |
+| **着色器解耦** | 统一走 `VirtualTextureCommon.ush`（各向异性 Mip、随机/手动三线性、祖先回退与 Fallback 值） | 全部纹理采样统一经 `virtual_texture.slang` 封装，无缝支持直采小图与 SVT 物理池（含三平面、法线 BC5、ORM 线性与 Alpha-Cutout） |
+| **异步 IO 与 DMA** | IOStore `FBulkDataBatchRequest` + TaskGraph `FTranscodeTask` + 持久化 `UploadCache` | **全面接入专用 Transfer 队列 + 64 MiB 单调 64-bit `StagingRingBuffer`**（SyncVal 0 冒险）；`.vtex` 文件加载目前在首次注册时同步读盘，尚待接入 `DiskIoService` 异步磁盘按瓦片读 |
 
 ---
 
-## 4. `new_rust_engine` 演进路线建议
+## 4. `new_rust_engine` 演进路线（现状与下一阶段）
 
-1. **P0 — 立刻见效（显存/带宽直降 4×–8×，消灭加载掉帧）**：
-   - **离线/加载期 BCn 压缩 + 线性预生成 Mip**：引入 `.vtex` / KTX2 容器，Albedo 存 `VK_FORMAT_BC7_SRGB_BLOCK`、法线存 `VK_FORMAT_BC5_UNORM_BLOCK`、ORM 存 `BC7_UNORM`/`BC1`，彻底修复 sRGB Blit 偏暗问题。
-   - **贴图上传接入 `RhiThread` 专用 Transfer 队列**：扩展 `StagingCopyCmd` 支持 `vkCmdCopyBufferToImage2` 与布局转换，上传期间 `GpuVtDescriptor` 指向默认 1×1 占位槽或低 Mip Tail，彻底拔除 `immediate_submit()` 卡顿。
-   - **`BindlessHeap` 增加 Timeline 门控 Free-List**：配合 `DeferredDeletionQueue` 让卸载区块的贴图可真正释放显存与槽位。
-2. **P1 — 将 SVT 桩扶正为真实虚拟纹理引擎**：
-   - 将 `svt_tile_pool` 替换为按格式分池的 2D `GpuImage` 物理图集（`136×136` = `128²` 瓦片 + `4px` 边框以安全支持 8× 各向异性）。
-   - 用 Mipped `VK_FORMAT_R32_UINT` 页表纹理 + 祖先回退更新 Pass 替代 `key % 65536` 缓冲，升级 `vtSampleGrad` 执行完整页表寻址与祖先 UV 缩放。
-   - 用专用 `RWStructuredBuffer<uint>` + GPU 哈希表压缩 Pass 替代 16 槽环形缓冲，补充帧间时间抖动、各向异性 Mip、全槽位轮询/蓄水池反馈、`O(log N)` 最小堆 LRU（`(timeline<<4)|mip`）与动态 `ResidencyMipMapBias`。
-3. **P2 — 地形 RVT 与可选硬件稀疏 Mip 流式**：
-   - 为 `SHADING_TERRAIN` 实现按需正交渲染 RVT 生产者 + 基于 `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT` 的 Compute BCn 压缩，将 15+ 次/像素三平面采样压降至 2 次 VT 采样。
-   - 对非 VT 资产（UI/天空盒/小道具）可选接入 `VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT`（`vkQueueBindSparse`）轻量化 Mip 流式。
+- **已完成（P0 + P1）**：纯 Rust 线性 Mip + BC7/BC5 压缩 + `.vtex` v2 预压缩分块缓存；3 格式分离压缩 2D 物理瓦片池（1,088 瓦片 / 19.20 MiB）+ 无冲突 `GpuOnly` 页表 + 顶向下 DP 祖先回退 + 锁定根瓦片 + `O(log N)` 最小堆 LRU + 动态 `ResidencyMipMapBias` + 全槽位 26-bit GPU 哈希反馈 + 专用 Transfer 队列合法 DMA + `DeferredDeletionQueue` / `BindlessHeap` 回收。
+1. **P2 — 逐瓦片异步磁盘流读与地形 RVT**：
+   - 将 `.vtex` v2 瓦片载荷改为按偏移经 `DiskIoService` 异步按需流读（仅将 `root_mip` 常驻 CPU 内存，消除大场景主机 RAM 占用）。
+   - 为 `SHADING_TERRAIN` 实现按需正交渲染 RVT 生产者 + 基于 `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT` 的 Compute BCn 实时压缩，将三平面地形多层采样压降至 2 次 VT 采样。
+2. **P3 — 动态物理池扩容、Adaptive VT 与可选硬件稀疏 Mip**：
+   - 按池分别计算 `ResidencyMipMapBias` 并支持溢出时动态扩容物理图集；对超大地形/UI/天空盒可选引入 Adaptive VT 与 `VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT`。

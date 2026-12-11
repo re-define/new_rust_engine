@@ -20,20 +20,20 @@ flowchart TB
         Comp -->|"曲面/近景"| QEM["边界锁定 QEM 半边塌缩\n-> 更粗三角簇"]
         Comp -->|"植被/拓扑耗尽"| Vox["精确 13 轴 SAT 分箱 +\nLOD-0 3D CSR MeshRayGrid 直追原始叶片\n16 条盒内裁剪 GenerateRay (RayBackUp=0)"]
         Vox --> Heap["零命中空气格即刻剔除 +\nCrofton CoverageHeap (<= floor(CoverageSum))\n-> 离散命中三角形重心 UV + 3x3 TSGGX"]
-        Heap --> Pack["空间 4x4x4 砖打包\n-> 选举主导 Brick.BoneIndex\n-> FitIsotropic(Axis, Alpha) + ReverseBrickBits\n-> NDAG v8 离线缓存 (0.95*voxel_size 误差)"]
+        Heap --> Pack["空间 4x4x4 砖打包\n-> 选举主导 Brick.BoneIndex\n-> FitIsotropic(Axis, Alpha) + ReverseBrickBits\n-> NDAG v9 离线缓存 (32B Group + 连续根分区)"]
         QEM --> Next["进入下一 DAG 层 (最高 10 层)\n直至收敛至 1~2 个根体素簇 -> 8 叉 BVH"]
         Pack --> Next
     end
 
     subgraph RuntimeCull["二、GPU 剔除与 64 深度桶排序 (cluster_*.slang + brick_depth_*.slang)"]
-        BVH["GPU BVH8 遍历 + skinBvhNodeBounds / skinClusterBounds\n(按 12 骨骼双帧矩阵实时求蒙皮包围盒)"] --> Cut["DAG LOD Cut\n(1.35 px 植被阈值 & ProxyOnly 对齐\n-> 三角簇 + 原生亚像素体素簇)"]
+        BVH["GPU BVH8 遍历 + skinBvhNodeBounds / skinClusterBounds\n(O(1) 根组早停 + 统一主/影混合遍历)"] --> Cut["DAG LOD Cut\n(通用单调误差阈值 -> 三角簇 + 原生亚像素体素簇)"]
         Cut --> Bucket["depthToBucket(view_z) -> 64 对数深度桶直方图\n-> Blelloch 排他前缀和 -> Wave 标量化散布"]
     end
 
     subgraph RuntimeRast["三、前向后混合 HW/SW DDA 光栅化 + 延迟 SGGX 着色"]
-        Bucket --> HW["大砖 (>6.5px): VK_EXT_mesh_shader\n(brick_mesh + brick_frag)"]
-        Bucket --> SW["小/远砖 (<=6.5px): Compute SW\n(brick_soft_rast: UE 5.7 波级工作重分配\nBRICK_TRACE_WORK_REDISTRIBUTION +\n像素中心包围盒 + 1 周期近似倒数除法)"]
-        HW --> Vis["64 槽 Early-Z 环形队列 (Kovir 76.2%)\n+ ReverseBrickBits 单移位 DDA\n+ 中点深度 0.5*(t+exit_t) -> VisBuffer64"]
+        Bucket --> HW["大砖 (>14px 或跨近面): VK_EXT_mesh_shader\n(brick_mesh + brick_frag)"]
+        Bucket --> SW["小/远砖 (<=14px 保守投影): Compute SW\n(brick_soft_rast: UE 5.7 波级工作重分配\nBRICK_TRACE_WORK_REDISTRIBUTION +\n像素中心包围盒 + 1 周期近似倒数除法)"]
+        HW --> Vis["64 槽 Early-Z 环形队列 (Kovir 78.3%)\n+ ReverseBrickBits 单移位 DDA\n+ 中点深度 0.5*(t+exit_t) -> VisBuffer64"]
         SW --> Vis
         Vis --> Mat["Per-Pixel Shading Bins -> material_resolve\n(invert3x3 反投影 + 双帧体素速度 + SGGX 长度编码)"]
         Mat --> Light["lighting_direct: 解析 SGGX 微表面双面植被 BRDF\n(sggxProjectedArea / sggxDiffuse / sggxConvolve + 背光透射)"]
@@ -62,9 +62,9 @@ flowchart TB
 
 ---
 
-## 3. 算法二：UE 5.7 反膨胀体素化（`NDAG` v8）——13 轴 SAT、`MeshRayGrid`、`TSGGX` 与 Crofton `CoverageHeap`
+## 3. 算法二：UE 5.7 反膨胀体素化（`NDAG` v9）——13 轴 SAT、`MeshRayGrid`、`TSGGX` 与 Crofton `CoverageHeap`
 
-体素化绝不是简单的“三角形 AABB 落入格子就置 1”，那样会导致树冠轮廓比原始叶片大出一圈、体积严重膨胀且失去法线统计特性。UE 5.7 `Cluster.cpp::Voxelize` + `SGGX.h`（完整反膨胀移植于 [sggx.rs](../../crates/engine-assets/src/sggx.rs) 与 [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) `NDAG` v8）执行以下四步精确物理体素化：
+体素化绝不是简单的“三角形 AABB 落入格子就置 1”，那样会导致树冠轮廓比原始叶片大出一圈、体积严重膨胀且失去法线统计特性。UE 5.7 `Cluster.cpp::Voxelize` + `SGGX.h`（完整反膨胀移植于 [sggx.rs](../../crates/engine-assets/src/sggx.rs) 与 [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) `NDAG` v9）执行以下四步精确物理体素化：
 
 ### 3.1 精确 13 轴 Triangle–AABB SAT 与 LOD-0 3D CSR `MeshRayGrid` 全层直追
 
@@ -88,7 +88,7 @@ flowchart TB
      $$
      c_v' = \text{clamp}\!\left(c_v + \Delta c - c_v \Delta c,\ 0.05,\ 1.0\right), \qquad S_v' = S_v + \Delta c \cdot S_u
      $$
-   - 由于父层直接向 LOD-0 `MeshRayGrid` 发射盒内裁剪光线，所有层级均精确收敛到真实叶片包络，无需叠加膨胀型盒重采样误差，并将体素误差标定为 `0.95 × voxel_size`（配合 `1.35 px` 植被切分阈值，屏幕单格中位仅 `~0.98 px` 真正达到亚像素级！）。
+   - 由于父层直接向 LOD-0 `MeshRayGrid` 发射盒内裁剪光线，所有层级均精确收敛到真实叶片包络；烘焙期严格按 `(g_max_err * 1.22 + ext_y * 0.0012).max(voxel_size * 0.90)`（并封顶根层 `max_root_vs = 0.14 * ext_y`）标定单调误差，并将全部 `parent_error = INF` 根组连续分区存储于 `groups[root_group_start..+root_group_count]`（`NDAG` v9），彻底消除运行时 `0.82` 植被魔数与尾扫假设！
 
 ### 3.3 3×3 Jacobi 特征分解与各向同性 SGGX 椭球拟合（`FitIsotropic`）
 
@@ -200,11 +200,10 @@ flowchart TB
 | **解析 SGGX 微表面 BRDF** | `SGGX.ush` + `ShadingModels.ush:851-941` | **已完整对齐**（[lighting_direct.slang](../../shaders/lighting_direct.slang) + 无额外附件法线长度编码） |
 | **Nanite Skinning（零 WPO）** | `NaniteEncodeSkinning.cpp` + `NaniteVertexDeformation.ush` | **已完整对齐**（12 骨骼树干+主枝、`QuantizeWeights`、双帧蒙皮速度、`skinClusterBounds`） |
 | **统一烘焙器与离线 `.ndag` 落盘** | 离线 Cooking 写入持久化 Nanite 流式资源，运行时零烘焙 | **已完整对齐**（`baker.rs` 与 `dag_bvh.rs` 彻底统一，CRC32 校验内容寻址 `assets/baked_dag/dag_<hash16>.ndag` + `--bake-dags` 离线烘焙 CLI，启动 **100% 命中零现烘**） |
-| **`ProxyOnly` 超远体素快路径** | 远景 HLOD / Impostor 直接消费粗级 Nanite Voxel 簇 | **已完整对齐**（彻底淘汰旧立方体网格代理，`cluster_instances.slang` 绕过 4 级 BVH8 按屏幕误差直出统一 DAG 的 SGGX 体素簇） |
+| **通用 $O(1)$ 根组早停与统一混合阴影遍历** | 远景 HLOD / Impostor 直接消费粗级 Nanite Voxel 簇 | **已完整对齐**（彻底消除 `ProxyOnly` 24 组 / 阴影 48 组尾扫 Hack，改为数学等价的连续根组 $O(1)$ 早停 + 单一 64 深栈 BVH8 主/影混合遍历） |
 | **后续可演进差异** | 非均匀 `8×8` 砖打包与可变体素颜色调色板、GPU 驱动每实例自定义骨骼缓冲（支持物理折断/受击形变） | 当前植被复用 32 组相移 12 骨骼调色板（单棵树无法独立受击弯曲）；体素单元采用 16B `GpuVoxelCell`（可进一步位压缩至 8B/cell 减半显存） |
 
-### 实测验证（NVIDIA GeForce RTX 5070 · 1920×1080）
-- **离线统一烘焙（`--bake-dags`）**：三场景 206 份唯一 `.ndag`（含 28 套 SGGX 植被 DAG / 10,038 砖 / 31,614 单元，总占用 69.22 MiB），冷烘 4.05 s，运行时 **100% 离线缓存命中（0 misses）**。
-- **Kovir 峡湾森林（9,522 株 12 骨骼植被 + 3,664 株 `ProxyOnly` SGGX 远景体素 + 26,435 实体）**：**101.0 FPS（9.90 ms/f）**（GPU 预热 0.36 s），`ProxyOnly` 快路径直出 58,084 体素候选/帧，主通道渲染 38,849 体素簇 → 14,085 HW + 139,662 SW `4×4×4` 砖（**64 深度桶前向后 Early-Z 拒绝率 89.2%**，集群级 Two-Pass Hi-Z 净剔除 **53.3%**）；静态太阳闪烁审计仅 `0.47% >8/255` / `0.17% >22/255`，半岛城堡视角 `0.19%` / `0.03%`。
-- **Kovir（53.4 亿源面 · 1080p）**：`NDAG` v8 缓存命中率 **`84/84`**，单帧发射 `4` HW + **`3,133,798` SW** `4×4×4` 亚像素体素砖 + `450,214` 远景阴影砖；经 UE 5.7 `BRICK_TRACE_WORK_REDISTRIBUTION` 波级重分配 + 64 深度桶 Early-Z（拒绝率 **`76.2%`**），全管线实测 **`60.9 FPS`（`16.41 ms/frame`）**，1080p 静止太阳闪烁仅 `0.02% (392 px)` / Severe `0.00% (11 px)`。
-- **Skybridge / Citadel（1080p）**：`NDAG` v8 命中率 **`47/47`** 与 **`35/35`**，深度桶 Early-Z 拒绝率 **`56.5% / 68.0%`**，实测 **`127.7 FPS / 121.7 FPS`**。
+### 实测验证（NVIDIA GeForce RTX 5070 · 1920×1080 · `NDAG` v9）
+- **离线统一烘焙（`--bake-dags`）**：全三场景共 **172 份** 唯一 `NDAG` v9（含 36 套 SGGX 植被 DAG / 52,121 砖 / 123,078 单元，总占用 `115.09 MiB`）+ **111 份** `.vtex` v2 预压缩 SVT 缓存（`165.79 MiB`），二次启动 **100% 离线缓存命中（172/172 DAG + 125/125 VTEX，3.06s）**；三场景全部通过 Khronos Vulkan 1.3 Core + SyncVal **0 错误 / 0 同步冒险**。
+- **Kovir（53.4 亿源三角/帧 · 35,198 实体 · 1080p）**：`NDAG` v9 缓存命中 **`81/81`**，21,063 DAG 实例中仅 `1,243/f` 脏补丁（**94.1% 静态槽位零覆写**），主通道 6.41M + 阴影 8.31M DAG 三角/帧，单帧 95,004 HW + 1,608,740 SW `4×4×4` 亚像素体素砖（64 深度桶 Early-Z 拒绝率 **`78.3%`**，簇级 Hi-Z 净剔除 **`30.1%`**），全管线实测 **`63.6 FPS`（`15.72 ms/frame`）**；720p 闪烁审计 `valdrest_steady_sun` 仅 **`0.02%`（212 px）/ Severe `0.00%`（4 px）**（VSM 静态缓存 **87/87 = 100.0%**），`valdrest_moving_sun` 仅 `0.02%` / `0.00%`。
+- **Skybridge / Citadel（1080p）**：`NDAG` v9 命中率 **`44/44`** 与 **`35/35`**，深度桶 Early-Z 拒绝率 **`57.5% / 68.9%`**，实测 **`129.0 FPS（7.75 ms/f）`** 与 **`121.6 FPS（8.22 ms/f）`**。

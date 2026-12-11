@@ -151,31 +151,28 @@ $$
 
 ---
 
-## 5. `new_rust_engine` 几何管线源码现状与逐项对比
+## 5. `new_rust_engine` 几何管线源码现状与逐项对比（通用化重构态）
 
-`new_rust_engine` 拥有干净的 Bindless + BDA 几何专用 VisBuffer64 管线（[dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs)、[gpu_scene.rs](../../crates/engine-render-core/src/gpu_scene.rs)、[streaming.rs](../../crates/engine-render-core/src/streaming.rs)、[render-geometry/src/lib.rs](../../crates/render-geometry/src/lib.rs)），已落地统一混合三角+SGGX 体素 DAG、8 叉 BVH、两阶段统一 HW/SW Hi-Z 遮挡剔除与 64 深度桶 SW 体素砖光栅化。但对照 `ue5-main` 源码，也暴露出 6 项硬核实码差距：
+`new_rust_engine` 现已落地完全解耦、零启发式、零假流式桩的 Bindless + BDA VisBuffer64 几何管线（[dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs)、[gpu_scene.rs](../../crates/engine-render-core/src/gpu_scene.rs)、[streaming.rs](../../crates/engine-render-core/src/streaming.rs)、[render-geometry/src/lib.rs](../../crates/render-geometry/src/lib.rs)）：彻底删除旧版字符串启发式（全部改用显式 `MeshFlags` 与 `LightComponent.casts_shadows`）、删除未接着色器的假 32 MiB `.pages` 页池、升级 `NDAG` v9（32B `GpuClusterGroup` + 96B 连续根组分区 `GpuClusterAsset`）、落地真持久 `EntityId -> GPUScene slot` 槽位分配器、保守屏幕范围 SW 微三角/体素路由、通用 $O(1)$ 根组早停 + 单一 64 深栈 BVH8 混合阴影遍历、阴影/VSM `f64` LWC 精度与通用 `World.bone_attachments` 骨骼插槽。
 
-| 对比维度 | UE 5.7+（`ue5-main`） | `new_rust_engine`（当前源码实态） |
+| 对比维度 | UE 5.7+（`ue5-main`） | `new_rust_engine`（当前重构落地态） |
 | :--- | :--- | :--- |
-| **顶点与索引布局** | 传统拆分 SOA **24 B/vert**（12B Pos + 8B 法切 + 4B 半精度 UV）+ 16/32-bit 索引 + `DepthOnlyIB`；Nanite 比特流量化（Pos $\le 21$b/轴、8+8b 八面体法线、5b 增量索引） | 统一未压缩 **80 B/vert** `GpuVertex`（[snapshot.rs](../../crates/engine-render-core/src/snapshot.rs) 静态模型也背负 32B 零蒙皮+16B 对齐！）；传统通道强制 32-bit 索引；`.clod` 流读出后被 `gpu_scene.rs` 忽略并重新现场烘焙 |
-| **GPU 场景与实例同步** | 持久化 `FGPUScene`：4096/Tile SOA + 2 GiB Reserved Resources + **48 B/实例**压缩变换 + 0 B 静态上帧变换 + 脏增量散射上传（静态世界 ~0 B/帧） | 每帧全量 CPU 相机相对转换 + 重排 + `write_mapped` 写入 **`CpuToGpu`** 内存的 **224 B/实例** `GpuDrawInstance`（静态物体也存 64B `prev_model` 与 3×8B BDA），着色器跨 PCIe/ReBAR 读取 |
-| **BVH 遍历与剔除** | 废除持久线程 → **Simple/Complex 双端队列 + 单次最多 3 层投机自适应扇出** + 32 簇稀疏范围记录 + **节点级 HZB** + 精确切线球投影 `GetProjectedEdgeScales` | 硬编码 4 级 Ping-Pong 间接派发（`ClusterBvhLevel0..3`，[render-geometry/src/lib.rs](../../crates/render-geometry/src/lib.rs)，**深度 > 4 的内部节点会被静默截断**，且无节点级 Hi-Z）；阴影通道 [cluster_instances.slang](../../shaders/cluster_instances.slang) 对每实例做 `O(groups×clusters)` 线性扫描 |
-| **混合 HW/SW 光栅化** | HW Mesh/WorkGraph + **SW Compute 16.8 亚像素无分支 Top-Left 三角形扫描线光栅化** + SW 体素砖 + SW 曲线 | **仅小体素砖（`<= 6.5 px`）有 Compute SW 光栅化器**（[brick_soft_rast.slang](../../shaders/brick_soft_rast.slang)）；**所有三角簇强制走 HW Mesh Shader**（[cluster_mesh.slang](../../shaders/cluster_mesh.slang)），微三角承受 2×2 Quad 浪费；传统 `packVisTradTri` 仅 13-bit `prim_id`（单网格上限 8,192 三角） |
-| **虚拟几何流式** | 32 KB Root + 128 KB Streaming 页 + `FFixupChunk` + GPU 请求/LRU/质量缩放 + 两阶段 `TranscodePageToGPU` + 哈希合并散射修补 | [streaming.rs](../../crates/engine-render-core/src/streaming.rs) 已有 32 MiB `page_pool` + `DiskIoService` DMA，但 **`page_pool` BDA 从未接入任何着色器**，所有 `GpuClusterGroup` 均常驻全量 VRAM（`GROUP_FLAG_RESIDENT`） |
-| **Assemblies / Tessellation / Skinning** | 零展平 GPU `AssemblyTransforms`（静态 1 槽 / 蒙皮 3 槽）；两阶段无裂缝 Tessellation & Displacement；统一持久化 `FSkinningSceneExtension`（48B/32B 骨）+ `HalfEdgeGather` `FGPUSkinCache` | `NaniteAssemblyAsset` 在 [kovir.rs](../../apps/citadel-studio/src/kovir.rs) **CPU 展平为 ~50+ 独立实体并丢弃 `bone_index`**；无细分置换；64B `Mat4` 骨骼每帧全量传 `CpuToGpu` 并在多通道重复内联蒙皮 |
+| **顶点与索引布局** | 传统拆分 SOA **24 B/vert**（12B Pos + 8B 法切 + 4B 半精度 UV）+ 16/32-bit 索引 + `DepthOnlyIB`；Nanite 比特流量化（Pos $\le 21$b/轴、8+8b 八面体法线、5b 增量索引） | **24 B/vert** 紧致 `GpuVertex`（12B Pos + 4B Oct 法线 + 8B UV）+ 可选 **8 B/vert** 旁路 `GpuSkinVertex` 蒙皮流 + 自动 16/32-bit 索引 + 显式 `MeshFlags`（零名称字符串启发式）；全量 `.ndag` v9 离线缓存（暂无簇内比特流量化） |
+| **GPU 场景与实例同步** | 持久化 `FGPUScene`：4096/Tile SOA + 2 GiB Reserved Resources + **48 B/实例**压缩变换 + 0 B 静态上帧变换 + 脏增量散射上传（静态世界 ~0 B/帧） | 持久化 `MemoryLocation::GpuOnly` GPUScene：**96 B/实例** `GpuDrawInstance`（`float3x4` + LWC 1024m 区块偏移 + 按需动态 `prev_model` 索引）+ **真持久 `EntityId -> slot` 分配器 + `INST_FLAG_TOMBSTONE` 空闲表复用** + Compute 脏散射上传（Kovir 21,063 实例仅 1,243 补丁/帧 = **94.1% 静态零覆写**）；传统网格按 `BTreeMap` 确定性分批；阴影/VSM 矩阵全 `f64` LWC 精度 |
+| **BVH 遍历与剔除** | 废除持久线程 → **Simple/Complex 双端队列 + 单次最多 3 层投机自适应扇出** + 32 簇稀疏范围记录 + **节点级 HZB** + 精确切线球投影 `GetProjectedEdgeScales` | **1–8 层自适应 LOD 分桶 BVH8 遍历 + 节点级双趟 Hi-Z 剔除** + 数学等价的通用 **$O(1)$ 连续根组早停**（消除 `ProxyOnly` 24 组 / 阴影 48 组尾扫 Hack）+ **单一 64 深栈 BVH8 主/影混合（三角+体素砖）遍历**；共享 Rust/Slang `cluster_args::*` / `CARGS_*` 常量与数据驱动 `shadow_cascade_params` |
+| **混合 HW/SW 光栅化** | HW Mesh/WorkGraph + **SW Compute 16.8 亚像素无分支 Top-Left 三角形扫描线光栅化** + SW 体素砖 + SW 曲线 | **双 Compute SW 光栅化器 + HW `VK_EXT_mesh_shader` 全打通**：UE `SetupTriangle<256>` 24.8 定点无裂缝 SW 微三角光栅器（[cluster_soft_rast.slang](../../shaders/cluster_soft_rast.slang)）+ UE 5.7 `BRICK_TRACE_WORK_REDISTRIBUTION` 64 深度桶 SW SGGX 体素砖光栅器（[brick_soft_rast.slang](../../shaders/brick_soft_rast.slang)）；通过保守裁剪空间 `projectSphereScreenExtent` 路由（微三角 `<= 28 px`、体素砖 `<= 14 px` 且 8 角点严格在近平面前），彻底杜绝裁剪截断 |
+| **虚拟几何流式** | 32 KB Root + 128 KB Streaming 页 + `FFixupChunk` + GPU 请求/LRU/质量缩放 + 两阶段 `TranscodePageToGPU` + 哈希合并散射修补 | 彻底删除未接入着色器的假 32 MiB `.pages` 池与死读桩；`GpuTransferStaging`（64 MiB 单调 64-bit `StagingRingBuffer`）专职高效 DMA；全部 `NDAG` v9 离线缓存秒级加载进 `GpuOnly` VRAM（尚待按需页级流式与 `FFixupChunk`） |
+| **Assemblies / Tessellation / Skinning** | 零展平 GPU `AssemblyTransforms`（静态 1 槽 / 蒙皮 3 槽）；两阶段无裂缝 Tessellation & Displacement；统一持久化 `FSkinningSceneExtension`（48B/32B 骨）+ `HalfEdgeGather` `FGPUSkinCache` | 通用 `World.bone_attachments` 骨骼插槽（树枝/武器等挂载体随父骨骼精确双帧运动）+ 12 骨骼双帧 Nanite Foliage 蒙皮；尚待 GPU 原生 `AssemblyTransforms` 零展平、持久化 `float3x4` 骨骼池与两阶段细分置换 |
 | **世界流式容器与程序化拓扑** | `FastGeo` 去 `UObject` 化；`FMeshDescription` + `FDynamicMesh3`（双精度流形编辑） | **结构优势**：64 KiB SoA 分块 ECS 天然零 `UObject`/GC 负担；但缺少索引边-三角流形编辑 IR |
 
 ---
 
-## 6. `new_rust_engine` 几何系统演进路线建议
+## 6. `new_rust_engine` 几何系统演进路线（现状与下一阶段）
 
-1. **P0 — 持久化 `GpuOnly` GPUScene + 顶点/实例大幅瘦身（立即降 3–4× 显存与带宽）**：
-   - 将 `instances_buf`、`materials_buf`、`skins_buf` 迁入持久化 `MemoryLocation::GpuOnly` 显存，由空闲表 + 脏散射 Compute 增量更新；将 `GpuDrawInstance` 从 **224 B 压至 64–80 B**（静态与可选动态 `prev_model` 分离、`float3x4` 或 32B 压缩变换、16-bit `mesh_id` 查表取代 3×8B BDA、区块 LWC 偏移替代 CPU 2.6 万次矩阵重定位）。
-   - 拆分 `GpuVertex`（**80 B → 静态 20–24 B**：12B 位置流 + 8–12B 八面体法线/`f16` UV 流 + 可选 8–12B 蒙皮流），支持 16-bit 索引，直接消费预烘焙 `.clod` 并将 `is_foliage` 字符串启发式改为显式 `MeshFlags`；修复 `packVisTradTri` 13-bit `prim_id` 溢出（>8K 三角地形分块走 DAG）。
-2. **P1 — 真正接通虚拟几何页池、自适应 BVH 剔除与 SW 三角光栅化**：
-   - 将 `GpuVirtualPageStreamer::page_pool` 正式接入 `GpuClusterAsset` 与 `FFixupChunk` 式驻留指针，复用 `clod.rs` 已解析的 `group_parents` 依赖闭环，淘汰每网格全量常驻缓冲。
-   - 摒弃硬编码 4 级 Ping-Pong：对标 UE 5.7+ 引入 **Simple/Complex 双端队列 + 自适应多级下探 + 节点级 Hi-Z 剔除**，并用 BVH8 遍历取代 `cluster_instances.slang` 的 `O(groups×clusters)` 线性阴影扫描。
-   - 新增 **Compute SW 微三角光栅化器（`cluster_soft_rast.slang`）**：移植 `SetupTriangle<256>` 16.8 亚像素无分支 Top-Left 扫描线算法，彻底消除远景微三角 2×2 Quad 辅助像素浪费。
-3. **P2 — GPU 原生 Nanite Assemblies、统一持久化蒙皮与 Tessellation**：
-   - 在 `GpuDrawInstance` 增加 `assembly_transform_offset/count` 索引持久化 `AssemblyTransforms` SSBO，在 BVH 遍历时直接引用共享部件子 DAG 并原生绑定 `pl.bone_index`。
-   - 升级 `skins_buf` 为持久化 `GpuOnly` 双槽乒乓 `float3x4`（48 B）骨骼池，支持 GPU Compute 植被风动 Provider 零 CPU 上传；按需叠加两阶段无裂缝 Nanite Displacement（雪地脚印/绝壁微置换）与轻量化 `DynamicMesh` 流形拓扑 crate。
+- **已完成（P0 + P1 + 通用化重构）**：持久化 `GpuOnly` GPUScene（真持久 `EntityId -> slot` + `TOMBSTONE` 空闲表 + 96B 实例脏散射）、24B `GpuVertex` + 8B 可选蒙皮流 + 16/32-bit 索引、显式 `MeshFlags`（零启发式）、`NDAG` v9（32B `GpuClusterGroup` + 96B 连续根组分区 `GpuClusterAsset`）、1–8 层自适应 BVH8 + 节点级双趟 Hi-Z + 通用 $O(1)$ 根组早停 + 单一混合 BVH8 阴影遍历、保守范围路由的 SW 微三角与 SW SGGX 体素砖光栅化器、阴影/VSM `f64` LWC 精度以及通用 `World.bone_attachments`。
+1. **P2 — 真实簇页级按需几何流式与 GPU 原生 Nanite Assemblies**：
+   - 基于真实 `NDAG` 组间父子依赖构建 `FFixupChunk` 驻留修补与 64 KiB/128 KiB `GpuOnly` 物理几何页池，由 GPU 反馈按需经 `DiskIoService` + Transfer 队列流式调入精细簇（淘汰全量整资产驻留）。
+   - 在 `GpuDrawInstance` 中引入 `assembly_transform_offset/count` 索引持久化 `AssemblyTransforms` SSBO，在 BVH 遍历时直接引用共享部件子 DAG，实现完全零展平 GPU 装配体。
+2. **P3 — 簇内比特流压缩、持久化 `float3x4` 蒙皮池与两阶段 Tessellation**：
+   - 为 `NDAG` 引入簇内 21-bit 位置量化与 32 顶点滑动窗增量索引 + Compute 转码，将静态几何 VRAM 再降 3–4×。
+   - 升级 `skins_buf` 为持久化 `GpuOnly` 双槽乒乓 `float3x4`（48 B/骨）池，支持 GPU Compute 植被风动 Provider 零 CPU 上传，并按需叠加无裂缝 Nanite Tessellation & Displacement。

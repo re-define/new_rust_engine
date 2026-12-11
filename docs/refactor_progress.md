@@ -19,8 +19,8 @@
 | **Step 3** | 通用数据驱动材质架构（彻底移除 `alpine_biome`、瀑布 WPO 与色板特化） | **已完成** | `d6fe746` | 彻底删除 `alpine_biome` 5 重耦合分支、瀑布 `flags & 2` 特化 WPO、硬编码 `0.92` 体素压暗、全局 `3.2×` 自发光倍增、滑移 `sin(world_pos)` 地形棋盘格、硬编码绿叶 SSS 与 SGGX 天顶偏置，以及整条零实体死轮廓管线；落地 112B 通用 `GpuMaterial`（`MaterialFlags` + `custom_vec0/1`）、每帧双缓冲 `GpuWorldSurfaceParams`（零 Frame N-1 竞态）、地形 `orm_tex` 真实采样、双时刻流体位移速度场、通用 `build_uv_lut_texture`、`ClearMatBinMetaBuf` 归位 `render-material` 并移除 `sky_effects` 冗余 `GBuf_Normal` 读取；28/28 单测全通 |
 | **Step 4** | 统一几何 DAG / BVH 剔除、真持久槽位 GPUScene 与 GPU 装配体绑定 | **已完成** | `cd5de5b` | 彻底删除全部字符串启发式（`is_dag_eligible_mesh` / `is_voxel_dag_mesh` / `MeshRayGrid` / `"sun"` 阴影光源）与假 32 MiB `.pages` 池（替换为 `GpuTransferStaging`）；升级 `NDAG` v9（32B `GpuClusterGroup` + 96B 连续根组分区 `GpuClusterAsset` + 准确体素误差 `1.15 * voxel_size`）；消除 `ProxyOnly` 24 组尾扫、阴影 48 组特化、半缓冲指针拆分与 `0.82` 植被 LOD 魔数，统一为数学等价的 $O(1)$ 根组早停 + 单一 BVH8 主/影混合遍历；修复 `vis_tri_frag` `location(1)` SPIR-V 接口错配、SW 微三角/体素保守屏幕范围路由、阴影/VSM `f64` LWC 精度、真持久 `EntityId -> slot` + `TOMBSTONE` 槽位复用与 `World.bone_attachments` 通用骨骼插槽；28/28 单测全通 |
 | **Step 5** | 跨模块特化 Fix 与死代码清零（大气/阴影/后处理/UAF/World/Runtime/Studio） | **已完成** | `6394090` | 彻底删除 `RenderConfig.{alpine_atmosphere,enable_aerial_fog}`，替换为每帧双缓冲 64B 通用 `GpuAtmosphereParams`；消除 `GtaoPush.hiz_*` 与 `ShadowMaskPush.shadow_map_slot` 虚假 RDG 依赖及 `BloomPush.add_slot` / `SkyLutPush.flags` 死字段；接入真实 `dt` 曝光、显式 `CAMERA_FLAG_RESET_HISTORY` 与 `INST_FLAG_VSM_STATIC_SKIN`；清理 `common.slang` 死函数/常量、`EntityTags` 5 个死位、`UiCommand::ToggleRenderTag`、`RenderStage::TransferAndSkinning`；修复 UAF 语义腿骨解析（根治 `Right leg` 误匹配膝盖 Bug）与绑定姿态腿长推导；集中 `World` 驻留标签与 O(1) 植被计数门控、提取通用 `PropRespawnBounds`、抽离 Studio `scene_common.rs` 消除重复代码与场景特判；28/28 单测全通 |
-| **Step 6** | 离线重烘 `.ndag` v9 + `.vtex` v2 并执行全量 Vulkan Validation / 基准 / 视觉验收 | **已完成** | *(本提交)* | 全量重烘 **172 个 `.ndag` v9**（115.09 MiB，36 棵 SGGX 植被 DAG / 52,121 砖 / 123,078 格）+ **111 个 `.vtex` v2**（165.79 MiB），二次启动 100% 缓存命中（3.06s）；三场景 Khronos Vulkan 1.3 Core + SyncVal **0 错误 / 0 同步冒险**；修复 7 项通用根因缺陷（`SV_PrimitiveID` Geometry 特性、`cluster_mesh` PerPrimitive `location` 偏移、Transfer WAW 去重、DAG 体素误差递进、三平面 SVT `out` 参数求值顺序、负坐标 `vnoise2/vnoise3/frac` 精度与 SVT Linear 池扩容/持久化脏页表）；1080p 基准 Citadel **121.6 FPS** / Skybridge **129.0 FPS** / Kovir **63.6 FPS（53.4 亿源三角/帧）**；静止太阳闪烁审计仅 **0.02%**；28/28 单测全通 |
-| **Step 7** | 同步更新 UE5 对比分析文档与总索引并完成最终验收推送 | 待开始 | — | 同步刷新 `01`、`02`、`07`、`08`、`ue5_source_analysis.md` 与 `README.md` 至最终架构态，通过全链接与零 PII 校验并推送 |
+| **Step 6** | 离线重烘 `.ndag` v9 + `.vtex` v2 并执行全量 Vulkan Validation / 基准 / 视觉验收 | **已完成** | `d54986f` | 全量重烘 **172 个 `.ndag` v9**（115.09 MiB，36 棵 SGGX 植被 DAG / 52,121 砖 / 123,078 格）+ **111 个 `.vtex` v2**（165.79 MiB），二次启动 100% 缓存命中（3.06s）；三场景 Khronos Vulkan 1.3 Core + SyncVal **0 错误 / 0 同步冒险**；修复 7 项通用根因缺陷（`SV_PrimitiveID` Geometry 特性、`cluster_mesh` PerPrimitive `location` 偏移、Transfer WAW 去重、DAG 体素误差递进、三平面 SVT `out` 参数求值顺序、负坐标 `vnoise2/vnoise3/frac` 精度与 SVT Linear 池扩容/持久化脏页表）；1080p 基准 Citadel **121.6 FPS** / Skybridge **129.0 FPS** / Kovir **63.6 FPS（53.4 亿源三角/帧）**；静止太阳闪烁审计仅 **0.02%**；28/28 单测全通 |
+| **Step 7** | 同步更新 UE5 对比分析文档与总索引并完成最终验收推送 | **已完成** | *(本提交)* | 同步更新 `01_material_system.md`、`02_texture_and_vt_system.md`、`07_nanite_voxelization_and_skinning.md`、`08_geometry_system.md`、`ue5_source_analysis.md`、`README.md` 与 `refactor_progress.md` 至最终重构态；通过全仓零 PII / 零本地路径、全 Markdown 相对链接完整性与外部仓库零改动审计并推送 |
 
 ---
 
@@ -93,7 +93,7 @@
   - `apps/citadel-studio/src/scene_common.rs`：抽离三场景重复的 `Lcg`、`TourKey`/`catmull_rom`/`sample_tour_spline`、`SceneLightRig`（含 `video_cycle_multiplier` / `min_video_cycle_seconds` 彻底消除 `main.rs` 中的 `if scene == SceneKind::Kovir` 特判）、`push_bp_detail`/`push_bp_proxy` 与 `load_clod_raw`。
 - **验证**：全部 Slang 着色器编译通过；`cargo test --workspace` **28/28 全通**，零编译告警。
 
-### Step 6 — 离线重烘 `.ndag` v9 / `.vtex` v2 与全量 Validation / 基准 / 闪烁 / 视觉验收
+### Step 6（`d54986f`）— 离线重烘 `.ndag` v9 / `.vtex` v2 与全量 Validation / 基准 / 闪烁 / 视觉验收
 - **离线全量烘焙与缓存清理**：
   - 清除全部旧版 v8 `.ndag`、废弃 `.pages` 与 `.index` 缓存，使用 `--bake-dags` 离线重烘 **172 个 `.ndag` v9**（共 `115.09 MiB`，含 36 棵 SGGX 统一植被 DAG / 52,121 砖 / 123,078 体素格）与 **111 个 `.vtex` v2** 预压缩 SVT 金字塔（`165.79 MiB`，git-ignored 本地缓存）；二次执行验证 **172/172 DAG 命中 + 125/125 VTEX 命中（耗时 3.06s）**。
 - **验收期间发现并从根因修复的 7 项通用工程问题**：
@@ -117,3 +117,12 @@
   - `valdrest_steady_sun`：振荡 `>8/255` = **0.02%**（212 px），严重 `>22/255` = **0.00%**（4 px），VSM 静态缓存命中 **87/87（100.0%）**。
   - `citadel_moving_sun`：振荡 `>8/255` = **0.03%**（263 px），严重 `>22/255` = **0.01%**（88 px）。
 - **三场景关键帧视觉审查**：Citadel、Skybridge 与 Kovir（含高崖俯瞰、Valdrest 港口村镇、Peninsula Citadel 半岛堡垒与远景黄金时段全景）全部清晰锐利、零噪点、零接缝、零方格跳变；`cargo test --workspace` **28/28 全通**，零编译告警。
+
+### Step 7 — 同步更新 UE5 对比分析文档与最终全仓审计推送
+- **文档全面同步至重构落地态**：
+  - [01_material_system.md](ue5_analysis/01_material_system.md)：更新至 16 B/px 瘦身 GBuffer、4-bit `ShadingMask`、6× 特化低 VGPR PSO、112B 脏追踪 `GpuOnly` `GpuMaterial`（`MaterialFlags` + `custom_vec0/1`）与每帧双缓冲 128B `GpuWorldSurfaceParams`，全面反映清除 `alpine_biome`、瀑布特化与死轮廓管线后的现状。
+  - [02_texture_and_vt_system.md](ue5_analysis/02_texture_and_vt_system.md)：更新至纯 Rust 线性 Mip + BC7/BC5 压缩 + `.vtex` v2 预压缩分块缓存、3 格式分离 2D 物理图集（576 + 256 + 256 = 1,088 瓦片 / 19.20 MiB）、无冲突 `GpuOnly` 祖先回退页表、`O(log N)` LRU、全槽位 26-bit GPU 哈希反馈及 `DeferredDeletionQueue` / `BindlessHeap` 安全回收。
+  - [07_nanite_voxelization_and_skinning.md](ue5_analysis/07_nanite_voxelization_and_skinning.md)：更新至 `NDAG` v9（32B `GpuClusterGroup` + 连续根组分区 + 平滑误差递进 + 通用 $O(1)$ 根组早停与统一 BVH8 主/影混合遍历）及 Step 6 三场景 1080p 基准与 0.02% 闪烁审计结果。
+  - [08_geometry_system.md](ue5_analysis/08_geometry_system.md)：更新至真持久 `EntityId -> slot` + `TOMBSTONE` 空闲表 `GpuOnly` GPUScene（94.1% 静态零覆写）、24B 精简顶点 + 8B 可选蒙皮流、显式 `MeshFlags`、保守裁剪范围 SW 微三角 & 体素路由、阴影/VSM `f64` LWC 精度与通用 `World.bone_attachments`。
+  - [ue5_source_analysis.md](ue5_source_analysis.md) 与 [README.md](../README.md)：同步 19 库 Crate + 1 Studio 应用、40 个 Slang 着色器、172 份 `.ndag` v9 与三场景实测指标，并接入本进度文档入口。
+- **全仓最终安全与完整性审计**：全追踪文本文件零 PII / 零本地绝对路径，全 Markdown 相对链接 100% 有效，工作区 `render_lab` 与 `UnrealEngine` 源码目录保持零改动。
