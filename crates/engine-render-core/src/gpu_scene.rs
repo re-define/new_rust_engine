@@ -1460,8 +1460,8 @@ pub struct GpuSceneCache {
     pub last_svt_compact_keys: Vec<u32>,
     /// Latest zero-stall GPU-deduplicated Geometry Page Streaming requests `(req_key, prio)` retired from `N - 2`.
     pub last_geom_feedback_requests: Vec<(u32, u32)>,
-    /// Latest zero-stall 1024-bit resident streaming geometry page active-use bitmask retired from `N - 2`.
-    pub last_geom_page_used_bits: [u32; 32],
+    /// Latest zero-stall resident streaming geometry page active-use bitmask (1 bit / physical slot) retired from `N - 2`.
+    pub last_geom_page_used_bits: [u32; GeometryStreamingSystem::USED_BITS_WORDS],
     /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + Depth-Bucket Brick + Per-Pixel Bin counters retired from frame `N - 2`.
     pub last_cluster_args: [u32; 144],
     /// Optional offline `.ndag` disk cache directory (zero runtime re-baking when populated!).
@@ -1959,7 +1959,7 @@ impl GpuSceneCache {
                 geom_page_used_bits_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("GeomPageUsedBits_{slot}"),
-                    32 * 4,
+                    (GeometryStreamingSystem::USED_BITS_WORDS * 4) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::TRANSFER_DST
                         | vk::BufferUsageFlags::TRANSFER_SRC,
@@ -1969,11 +1969,11 @@ impl GpuSceneCache {
                     let mut b = GpuBuffer::new(
                         Arc::clone(&device),
                         &format!("GeomPageUsedBitsReadback_{slot}"),
-                        32 * 4,
+                        (GeometryStreamingSystem::USED_BITS_WORDS * 4) as u64,
                         vk::BufferUsageFlags::TRANSFER_DST,
                         MemoryLocation::GpuToCpu,
                     )?;
-                    b.write_mapped(0, &[0u8; 32 * 4])?;
+                    b.write_mapped(0, &[0u8; GeometryStreamingSystem::USED_BITS_WORDS * 4])?;
                     b
                 },
                 cluster_args_buf: GpuBuffer::new(
@@ -2243,7 +2243,7 @@ impl GpuSceneCache {
             last_gpu_feedback: GpuFeedbackPacket::default(),
             last_svt_compact_keys: Vec::with_capacity(256),
             last_geom_feedback_requests: Vec::with_capacity(512),
-            last_geom_page_used_bits: [0u32; 32],
+            last_geom_page_used_bits: [0u32; GeometryStreamingSystem::USED_BITS_WORDS],
             last_cluster_args: [0u32; 144],
             dag_cache_dir,
             dag_assets_baked: 0,
@@ -2837,14 +2837,15 @@ impl GpuSceneCache {
                     self.last_geom_feedback_requests.push((k, prio));
                 }
             }
-            self.last_geom_page_used_bits = [0u32; 32];
+            self.last_geom_page_used_bits = [0u32; GeometryStreamingSystem::USED_BITS_WORDS];
+            let used_bytes = GeometryStreamingSystem::USED_BITS_WORDS * 4;
             if let Ok(ubytes) = self.frame_bufs[slot]
                 .geom_page_used_bits_readback_buf
                 .read_mapped()
-                && ubytes.len() >= 32 * 4
+                && ubytes.len() >= used_bytes
             {
                 self.last_geom_page_used_bits
-                    .copy_from_slice(bytemuck::cast_slice(&ubytes[..32 * 4]));
+                    .copy_from_slice(bytemuck::cast_slice(&ubytes[..used_bytes]));
             }
         }
 

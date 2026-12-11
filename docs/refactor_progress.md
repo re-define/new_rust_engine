@@ -23,8 +23,8 @@
 | **Step 7** | 同步更新 UE5 对比分析文档与总索引并完成最终验收推送 | **已完成** | `0fdb506` | 同步更新 `01_material_system.md`、`02_texture_and_vt_system.md`、`07_nanite_voxelization_and_skinning.md`、`08_geometry_system.md`、`ue5_source_analysis.md`、`README.md` 与 `refactor_progress.md` 至最终重构态；通过全仓零 PII / 零本地路径、全 Markdown 相对链接完整性与外部仓库零改动审计并推送 |
 | **P2-1** | `NDAG` v10 自包含 64 KiB/128 KiB 几何页格式与 `FFixupChunk` 依赖图 | **已完成** | `7710063` | 在 `engine-assets` 落地 `dag_paging.rs`（64B `GpuGeomPageHeader`、32B `GpuPagedClusterGroup`、40B `PageStreamingState`、完整 `FixupChunk` / `GroupFixup` / `PartFixup` / `ParentFixup`）；追踪真实 DAG 父簇 <-> 子组依赖边并按 `(lod_level DESC, Morton3D)` 打包无环 64 KiB 根页 + 128 KiB 流式页（页内自包含 24B `GpuVertex` + 8B `GpuSkinVertex` + 三角/体素/骨骼影响）；支持 `.ndag` v10 仅读元数据与根页（零流式页预读）；新增单测形式化验证逐页安装/淘汰全过程 100% 无缝；29/29 单测全通 |
 | **P2-2** | `GeometryStreamingSystem`（64/128 KiB `GpuOnly` 物理页池 + `DiskIoService` + GPU 反馈 + Transfer 修补） | **已完成** | `a98f6b4` | 新增 `geometry_streaming.rs`（512×64 KiB 根页池 32 MiB + 512×128 KiB 流式页池 64 MiB、`DiskIoService` 异步读取、`O(log N)` LRU + `child_resident_count` 引用计数 + `AddParentRequests` 父页提权 + 零 WAW 合并 `FFixupChunk` 修补）；删除 `GpuClusterMeshBuffers` 与 DAG 网格整资产顶点/蒙皮/索引显存缓冲及 v9 序列化；升级全部 11 个几何/阴影/材质 Slang 着色器支持 `NDAG` v10 物理页访问、GPU 去重页请求哈希与 1024-bit 活跃页 LRU 位图；29/29 单测全通 |
-| **P2-3** | GPU 原生零展平 Nanite Assemblies（`GpuDrawInstance` + `AssemblyTransforms` SSBO + 直接子 DAG 遍历） | **已完成** | *(本提交)* | 在 `GpuDrawInstance`（112B）新增 `assembly_transform_offset/count` 并建立持久化 `GpuOnly` `AssemblyTransforms` SSBO（80B `GpuAssemblyPart`，按唯一装配体资产零重复共享）；BVH8 队列扩为 `uint4(inst, node, part_slot, 0)`，全管线 12 个 Slang 着色器支持 Modified Gram-Schmidt 双帧父骨正交化（未蒙皮矩阵算 LOD 误差、蒙皮矩阵算剔除与光栅化）、逐部件材质分桶与双帧运动矢量；`kovir.rs` 6 棵英雄装配针叶树由 ~300 个 CPU 展平实体收敛为 6 个单一实体（0 展平子实体 / 0 CPU `bone_attachments`）；30/30 单测全通 |
-| **P2-4** | 全量离线重烘 `.ndag` v10 与三场景 Vulkan 1.3 SyncVal / 1080p 基准 / 闪烁 / 视觉验收 | **待开始** | — | 清除 v9 `.ndag` 重烘全部 v10 缓存，验证零同步冒险、流式页按需调入与零展平装配体画质/性能 |
+| **P2-3** | GPU 原生零展平 Nanite Assemblies（`GpuDrawInstance` + `AssemblyTransforms` SSBO + 直接子 DAG 遍历） | **已完成** | `b3bf932` | 在 `GpuDrawInstance`（112B）新增 `assembly_transform_offset/count` 并建立持久化 `GpuOnly` `AssemblyTransforms` SSBO（80B `GpuAssemblyPart`，按唯一装配体资产零重复共享）；BVH8 队列扩为 `uint4(inst, node, part_slot, 0)`，全管线 12 个 Slang 着色器支持 Modified Gram-Schmidt 双帧父骨正交化（未蒙皮矩阵算 LOD 误差、蒙皮矩阵算剔除与光栅化）、逐部件材质分桶与双帧运动矢量；`kovir.rs` 6 棵英雄装配针叶树由 ~300 个 CPU 展平实体收敛为 6 个单一实体（0 展平子实体 / 0 CPU `bone_attachments`）；30/30 单测全通 |
+| **P2-4** | 全量离线重烘 `.ndag` v10 与三场景 Vulkan 1.3 SyncVal / 1080p 基准 / 闪烁 / 视觉验收 | **已完成** | *(本提交)* | 重烘 172 个 `.ndag` v10（234 根页 + 3,353 流式页，二次 100% 命中）并改为与 `.vtex` 一致的 git 忽略本地派生缓存；验收中从根因修复 3 项通用流式缺陷（重复页 I/O 与无界就绪队列 -> `MAX_PENDING_PAGES` + 预取老化；64 MiB 流式池小于 Kovir 工作集导致抖动 -> 256 MiB；录制首帧冷缓存 -> 流式收敛预热）；三场景 SyncVal 0 错误、1080p Citadel 101–112 / Skybridge 108–120 / Kovir 58.7–59.7 FPS、闪烁 ≤ 0.05%、VSM 静态命中 87/87 |
 | **P2-5** | 同步更新 UE5 分析文档 / README / 进度文档并执行最终零 PII 与链接审计推送 | **待开始** | — | 更新 `07`/`08` 文档与总索引至 P2 落地态并推送 |
 
 ---
@@ -157,7 +157,7 @@
   - 更新 `common.slang`、`cluster_instances.slang`、`cluster_bvh.slang`、`cluster_occlusion.slang`、`cluster_mesh.slang`、`cluster_soft_rast.slang`、`cluster_shadow_mesh.slang`、`brick_mesh.slang`、`brick_soft_rast.slang`、`brick_shadow_mesh.slang` 与 `material_resolve.slang`：取消全局 `meshlet_vertices` 间接查表，直接通过 `fetchPagedCluster` 读取自包含物理页载荷；`cluster_bvh.slang` 在 `MESHLET_FLAG_STREAMING_LEAF` 节点触发 `emitGeomPageRequest` 并无缝回退绘制父簇；主/影遍历统一经 `markGeomPageUsed` 置位活跃页位图；`VisBuffer64` 位布局保持 100% 兼容。
 - **验证**：全部 40 个 Slang 着色器零错全编通过；`cargo test --workspace` **29/29 全通**，零编译告警。
 
-### P2-3 — GPU 原生零展平 Nanite Assemblies（`AssemblyTransforms` SSBO + 直接子 DAG 遍历）
+### P2-3（`b3bf932`）— GPU 原生零展平 Nanite Assemblies（`AssemblyTransforms` SSBO + 直接子 DAG 遍历）
 - **世界层与持久化 `AssemblyTransforms` SSBO（`engine-world` / `engine-render-core` / `engine-runtime`）**：
   - `EntitySpawnDesc` 与 `World` 新增可选 `assembly: AssetId` 绑定（`World.assemblies` 在 `despawn` 与 `unload_chunk` 中同步清理，64 KiB SoA 内存块布局保持 0 膨胀）；`extract_snapshot` 为装配体实体提取精确复合局部包围球与 12 骨双帧植被风场切片。
   - 新增 80B POD `GpuAssemblyPart` 与 1.25 MiB 持久化 `GpuOnly` `assembly_transforms_buf`（`MAX_ASSEMBLY_PARTS = 16,384`，通过 `GpuCamera.assembly_transforms_bda` 暴露），`ensure_assembly_uploaded` 按唯一 `NaniteAssemblyAsset` 去重注册全部共享部件子 DAG 与材质，并在 `drain_gpu_scene_transfers` 经 `BTreeMap` 合并零 WAW 上传；`GpuDrawInstance` 扩至 112B（新增 `assembly_transform_offset/count`，`GpuInstancePatch` 恰为 128B 两缓存行）；`bvh_nodes_a/b/deferred_buf` 升级为 `uint4`（`MAX_BVH_QUEUE = 524,288`，总显存不变）。
@@ -167,3 +167,25 @@
 - **Kovir 场景零展平升级与单测验证（`apps/citadel-studio/src/kovir.rs` / `engine-procgen`）**：
   - 移除 `kovir.rs` 中将 6 棵英雄装配针叶树 CPU 展平为 ~300 个独立实体 + ~294 条 `World.bone_attachments` 每帧更新的代码，改为仅生成 **6 个单一 ECS 实体**；顺带修正 `engine-procgen/src/foliage.rs` 低枝骨骼匹配拼写 `"bough_low"`。
   - 新增 `gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_bounds` 单测；`cargo test --workspace` **30/30 全通**，零编译告警。
+
+### P2-4 — 全量重烘 `.ndag` v10 与三场景 Validation / 基准 / 闪烁 / 视觉验收
+- **离线重烘与缓存策略**：
+  - 删除全部 v9 `.ndag`，`--bake-dags` 重烘 **172 个 `.ndag` v10**（Kovir 137 + Skybridge 35；共 **234 个 64 KiB 根页 + 3,353 个 128 KiB 流式页**，36 棵 SGGX 植被 DAG），首次 18.31s，二次执行 **172/172 命中（3.15s）**。
+  - v10 自包含页按簇组复制顶点并做 16B 对齐，磁盘体积由 115.09 MiB 增至 **422.10 MiB**（单文件最大 78.13 MiB）。`.ndag` 是由网格内容哈希确定性派生、运行时缺失即自动重烘的缓存，因此改为与 `.vtex` 一致的 git 忽略本地缓存（`/assets/baked_dag/`），仓库不再提交派生二进制。
+- **验收中发现并从根因修复的 3 项通用流式缺陷（`geometry_streaming.rs` / `main.rs`）**：
+  1. **重复页 I/O 与无界就绪队列**：磁盘读完成即清除 `stream_pending_io`，而页面可能因页池已满在就绪队列中滞留，下一帧 GPU 反馈再次提交同一页读取（Kovir `ioPend` 峰值 7,673，远超该场景全部 2,751 个流式页）。改为页面从提交到安装（或丢弃）全程保持 pending；引入 UE `MaxPendingPages` 等价的 `MAX_PENDING_PAGES = 128`（CPU 侧在途 + 就绪上限 16 MiB）；反馈请求按优先级降序处理，父依赖页先于子页提交；就绪但连续 `PENDING_PAGE_MAX_AGE_FRAMES = 6` 帧未被再次请求的页面自动老化释放。修复后 Kovir `ioPend` 7,673 → 107，相同 180 帧内流入 1,260 → 751、淘汰 748 → 239，RT 7.04 → 4.77 ms。
+  2. **流式页池小于工作集导致 LRU 抖动**：512 × 128 KiB（64 MiB）页池在 Kovir 中持续满载并反复淘汰（静止相机 300 帧仍无法收敛）。按 UE `r.Nanite.Streaming.StreamingPoolSize` 的量级扩容为 **2,048 × 128 KiB = 256 MiB**，GPU 活跃页位图同步扩为 2,048 bit（Rust `USED_BITS_WORDS` 与 Slang `GEOM_MAX_STREAM_PAGES` 镜像常量）。扩容后三场景 180 帧内 **0 淘汰、0 未决请求、0 在途 I/O**，Kovir 实际活跃页 850（证实旧池容量不足），主视图三角由 5.68M 提升至 6.42M。
+  3. **录制首帧冷缓存**：视频录制原先固定预热 4 帧，首帧植被仍为粗糙根簇体素块。改为 UE Movie Render Queue 式“流式收敛预热”：几何页与 SVT 瓦片连续 3 帧无上传且无在途 I/O 才开始录制（上限 300 帧），Kovir 41 帧（1.02s）收敛，首帧与稳态画面一致。
+- **实测验证（NVIDIA GeForce RTX 5070）**：
+
+| 场景 | Vulkan 1.3 Core + SyncVal（12f 720p） | 180 帧 1080p 吞吐 | Stage（GT / RT / RHI） | DAG 主 / 影三角 | NDAG v10 几何页（根 + 流式 / 活跃 / 淘汰） |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Citadel** | **0 校验消息** | **101.2–112.4 FPS** | 3.55 / 1.93 / 0.43 ms | 5.09M / 8.58M | 79 + 563 / 414 / 0 |
+| **Skybridge** | **0 校验消息** | **107.9–119.7 FPS** | 3.82 / 2.05 / 0.42 ms | 2.51M / 3.67M | 88 + 540 / 414 / 0 |
+| **Kovir** | **0 校验消息** | **58.7–59.7 FPS（53.4 亿源三角/帧）** | 6.48 / 5.48 / 0.61 ms | 6.42M / 7.87M | 98 + 1,557 / 850 / 0 · 5 个 GPU 零展平装配体（45 个共享部件槽） |
+
+- **与 Step 6（v9 全量驻留）对比**：Citadel 121.6 / Skybridge 129.0 / Kovir 63.6 FPS → 本轮多次运行区间如上，Citadel 与 Skybridge 约低 8–15%、Kovir 约低 6–8%，三者均为 GPU 受限（slot-wait 6–11 ms）。主要开销来源是每簇额外一次页头读取与 BVH 队列 `uint2 -> uint4`；换来的是 DAG 网格全量顶点/索引显存清零与按需驻留。
+- **Kovir 闪烁审计（1280×720）**：`valdrest_moving_sun` 振荡 **0.05%**（严重 0.01%）、`valdrest_steady_sun` **0.02%**（严重 0.00%，VSM 静态缓存 **87/87**）、`citadel_moving_sun` **0.02%**（严重 0.01%）。
+- **视觉验收**：34s Kovir 巡游视频（1,020 帧）`Temporal Spikes: 0`、`Max dLuma 1.90/255`；关键帧检查高崖俯瞰、Valdrest 港口、峡湾与半岛城堡均无流式空洞或簇缺失。
+- **已知待办**：Kovir 1080p 下 SVT 物理池 927/1088 驻留并触发 `mipBias 2.00`（纹理侧压力，与本次几何改动无关）；v10 页内顶点为未压缩 24B 格式，后续可参照 UE 的位打包量化缩减磁盘与页池占用。
+- **验证**：`cargo test --workspace` **30/30 全通**，零编译告警。

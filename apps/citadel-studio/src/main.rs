@@ -888,13 +888,37 @@ fn run_video_capture(
     let dt = 1.0 / (fps as f32);
     let mut recorder = video::Mp4VideoRecorder::new(width, height, fps, 22_000_000)?;
 
-    // Warmup 4 frames so TAA history, mipmaps, Physics, and 64 KiB GPU virtual page streamer settle
-    for w in 0..4 {
+    // Streaming-convergence warm-up (UE Movie Render Queue "warm-up frames + flush streaming"):
+    // hold the first shot until TAA history settles AND both on-demand pipelines (NDAG v10 geometry
+    // pages + BC7/BC5 SVT tiles) stop making progress, so recorded frame 0 never shows cold-cache
+    // coarse root clusters. Bounded by `MAX_WARMUP_FRAMES` for working sets larger than the pools.
+    const MIN_WARMUP_FRAMES: u32 = 4;
+    const MAX_WARMUP_FRAMES: u32 = 300;
+    const QUIESCENT_FRAMES: u32 = 3;
+    let t_warm = Instant::now();
+    let mut quiescent = 0u32;
+    let mut warm_frames = 0u32;
+    while warm_frames < MAX_WARMUP_FRAMES {
         let cel = light_rig.update_day_night(&mut engine, 0.0);
         let (eye, target) = scene.sample_camera(0.0);
-        let cam = make_camera(eye, target, width, height, w as f32 * dt, &cel, [0.0, 0.0]);
-        let _ = engine.step_frame(cam, dt, false, None, cel.phase)?;
+        let cam = make_camera(eye, target, width, height, warm_frames as f32 * dt, &cel, [0.0, 0.0]);
+        let outcome = engine.step_frame(cam, dt, false, None, cel.phase)?;
+        warm_frames += 1;
+        let gs = outcome.metrics.gpu_stream;
+        let streaming_idle = gs.geom_pages_uploaded_this_frame == 0
+            && gs.geom_io_pending == 0
+            && gs.svt_tiles_uploaded_this_frame == 0;
+        quiescent = if streaming_idle { quiescent + 1 } else { 0 };
+        if warm_frames >= MIN_WARMUP_FRAMES && quiescent >= QUIESCENT_FRAMES {
+            break;
+        }
     }
+    println!(
+        "Streaming warm-up: {} frames in {:.2}s ({})",
+        warm_frames,
+        t_warm.elapsed().as_secs_f32(),
+        if quiescent >= QUIESCENT_FRAMES { "converged" } else { "pool-bound, capped" },
+    );
 
     let mut total_gt = 0.0f32;
     let mut total_rt = 0.0f32;

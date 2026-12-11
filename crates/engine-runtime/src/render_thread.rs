@@ -652,7 +652,7 @@ fn execute_render_frame(
             RdgPassKind::CopyBuffer {
                 src: fb.geom_page_used_bits_buf.handle,
                 dst: fb.geom_page_used_bits_readback_buf.handle,
-                size: 32 * 4,
+                size: (engine_render_core::GeometryStreamingSystem::USED_BITS_WORDS * 4) as u64,
             },
             false,
         );

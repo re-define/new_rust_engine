@@ -72,7 +72,7 @@ struct GpuCamera {
     uint64_t geom_stream_pool_bda;    // P2 `GpuOnly` 128 KiB on-demand Streaming Geometry Page Pool
     uint64_t geom_feedback_hash_bda;  // `uint[1024]` GPU page request deduplication hash table
     uint64_t geom_feedback_compact_bda; // `uint2[513]` (`[0].x` = count, `[1..]` = `(req_key, prio)`)
-    uint64_t geom_page_used_bits_bda; // `uint[32]` 1024-bit resident streaming page LRU keep-alive bitmask
+    uint64_t geom_page_used_bits_bda; // `uint[GEOM_MAX_STREAM_PAGES / 32]` resident streaming page LRU keep-alive bitmask
     uint64_t assembly_transforms_bda; // Persistent `GpuOnly` `GpuAssemblyPart[]` SSBO (P2-3)
 };
 
@@ -636,6 +636,8 @@ static const uint CHILD_PAGE_NONE       = 0xFFFFu;
 static const uint PAGE_FLAG_HAS_SKIN    = 1u << 0;
 static const uint PAGE_FLAG_HAS_VOXELS  = 1u << 1;
 static const uint PAGE_FLAG_IS_ROOT     = 1u << 2;
+// Mirrors `GeometryStreamingSystem::MAX_STREAMING_PAGES` (1 keep-alive bit per physical streaming slot).
+static const uint GEOM_MAX_STREAM_PAGES = 2048u;
 
 static const uint MESH_ROW_GROUPS  = 32768u;
 static const uint BVH_FANOUT       = 8u;
@@ -765,13 +767,13 @@ void fetchPagedCluster(
     out_m = ((GpuMeshlet*)(out_page_bda + uint64_t(out_hdr.meshlets_off)))[local_c];
 }
 
-// Mark a resident 128 KiB streaming physical page hot in the 1024-bit GPU LRU keep-alive bitmask!
+// Mark a resident 128 KiB streaming physical page hot in the GPU LRU keep-alive bitmask!
 void markGeomPageUsed(GpuCamera cam, uint packed) {
     if ((packed & PHYS_PAGE_ROOT_BIT) != 0u || packed == PHYS_PAGE_INVALID || cam.geom_page_used_bits_bda == 0) {
         return;
     }
     uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
-    if (phys_slot >= 1024u) return;
+    if (phys_slot >= GEOM_MAX_STREAM_PAGES) return;
     uint word_idx = phys_slot >> 5u;
     uint bit_mask = 1u << (phys_slot & 31u);
     uint* bits = (uint*)cam.geom_page_used_bits_bda;
