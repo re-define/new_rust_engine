@@ -70,8 +70,12 @@ void ms_main(
 
     GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + job.z + b_idx];
 
-    // Apply hierarchical 12-bone botanical foliage skinning (`br.joint_idx` -> ZERO WPO!)
-    float4x4 model = instModelRel(inst, cam);
+    // Apply GPU-native assembly transform + hierarchical 12-bone botanical foliage skinning (`br.joint_idx` -> ZERO WPO!)
+    GpuMeshTableEntry eff_mesh;
+    uint eff_mat_idx;
+    float4x4 model;
+    float4x4 lod_model;
+    resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
     uint skin_cnt = instSkinCount(inst);
     if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u) {
         uint j = min(br.joint_idx, skin_cnt - 1u);

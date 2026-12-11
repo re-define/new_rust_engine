@@ -48,7 +48,11 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint scr_w = cam.screen_and_counts.x;
     uint scr_h = cam.screen_and_counts.y;
     float2 scr_sz = float2(scr_w, scr_h);
-    float4x4 model = instModelRel(inst, cam);
+    GpuMeshTableEntry eff_mesh;
+    uint eff_mat_idx;
+    float4x4 model;
+    float4x4 lod_model;
+    resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
     uint skin_cnt = instSkinCount(inst);
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
 

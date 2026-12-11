@@ -5,20 +5,21 @@ use crate::geometry_streaming::GeometryStreamingSystem;
 use crate::rdg::RdgAliasRegion;
 use crate::shaders;
 use crate::snapshot::{
-    CAMERA_FLAG_RESET_HISTORY, FAR_SHADOW_MIN_RADIUS_M, GpuAtmosphereParams, GpuCamera,
-    GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry,
-    GpuPrevModel, GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR,
-    INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD, INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY,
-    INST_FLAG_TOMBSTONE, INST_FLAG_VSM_STATIC_SKIN, INST_FLAG_WATER, MESH_FLAG_INDEX_U16,
-    MESH_FLAG_VOXEL_DAG, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
-    pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
+    CAMERA_FLAG_RESET_HISTORY, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuAtmosphereParams,
+    GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial,
+    GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc, GpuVsmFrame,
+    INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD,
+    INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE, INST_FLAG_VSM_STATIC_SKIN,
+    INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderSnapshot,
+    encode_material_gpu, mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex,
+    pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
 use ash::vk;
 use engine_assets::{
-    AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, MeshAsset, TextureUsage,
-    is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
+    AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, MeshAsset, NaniteAssemblyAsset,
+    TextureUsage, is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_rhi_vulkan::{
@@ -1400,7 +1401,14 @@ pub struct GpuSceneCache {
     pub mesh_table_buf: GpuBuffer,
     next_mesh_idx: u32,
     pending_mesh_uploads: Vec<(u32, GpuMeshTableEntry)>,
-    /// Persistent `GpuOnly` GPUScene Instance Buffer (`GpuDrawInstance[MAX_INSTANCES]`, 96B each) updated via dirty-scatter!
+    /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 80B each)
+    /// for 100% zero-flattening GPU-native Nanite Assemblies!
+    pub assembly_transforms_buf: GpuBuffer,
+    asset_to_assembly_slice: HashMap<AssetId, (u32, u32, u32, u64)>,
+    assembly_parts_used: u32,
+    pending_assembly_uploads: Vec<(u32, GpuAssemblyPart)>,
+    pub active_assembly_instance_count: u32,
+    /// Persistent `GpuOnly` GPUScene Instance Buffer (`GpuDrawInstance[MAX_INSTANCES]`, 112B each) updated via dirty-scatter!
     pub instances_gpu_buf: GpuBuffer,
     pending_skin_bytes: Option<Vec<u8>>,
     /// Chunk-quantized LWC scene origin (1024m snap) keeping static instances bit-identical in `instances_gpu_buf`!
@@ -1473,12 +1481,13 @@ pub struct GpuSceneCache {
 impl GpuSceneCache {
     pub const MAX_INSTANCES: usize = 131_072;
     pub const MAX_MESHES: usize = 4_096;
+    pub const MAX_ASSEMBLY_PARTS: usize = 16_384;
     pub const MAX_DYNAMIC_PREV_MODELS: usize = 16_384;
     pub const MAX_BATCHES: usize = 4_096;
     pub const MAX_LIGHTS: usize = 512;
     pub const MAX_MATERIALS: usize = 1_024;
     pub const MAX_SKIN_MATRICES: usize = 262_144;
-    pub const MAX_BVH_QUEUE: usize = 1_048_576;
+    pub const MAX_BVH_QUEUE: usize = 524_288;
     pub const MAX_CLUSTERS: usize = 2_097_152;
     pub const MAX_VISIBLE_TRIS: usize = 524_288;
     pub const MAX_BRICK_JOBS: usize = 524_288;
@@ -1515,9 +1524,16 @@ impl GpuSceneCache {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
+        let assembly_transforms_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "PersistentAssemblyTransforms_GpuOnly_80B",
+            (Self::MAX_ASSEMBLY_PARTS * std::mem::size_of::<GpuAssemblyPart>()) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
         let instances_gpu_buf = GpuBuffer::new(
             Arc::clone(&device),
-            "PersistentInstances_GpuOnly_96B",
+            "PersistentInstances_GpuOnly_112B",
             (Self::MAX_INSTANCES * std::mem::size_of::<GpuDrawInstance>()) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
@@ -1697,21 +1713,21 @@ impl GpuSceneCache {
                 bvh_nodes_a_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("BvhNodesA_{slot}"),
-                    (Self::MAX_BVH_QUEUE * 8) as u64,
+                    (Self::MAX_BVH_QUEUE * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
                 bvh_nodes_b_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("BvhNodesB_{slot}"),
-                    (Self::MAX_BVH_QUEUE * 8) as u64,
+                    (Self::MAX_BVH_QUEUE * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
                 bvh_deferred_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("BvhDeferred_{slot}"),
-                    (Self::MAX_BVH_QUEUE * 8) as u64,
+                    (Self::MAX_BVH_QUEUE * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
@@ -2183,6 +2199,11 @@ impl GpuSceneCache {
             mesh_table_buf,
             next_mesh_idx: 0,
             pending_mesh_uploads: Vec::new(),
+            assembly_transforms_buf,
+            asset_to_assembly_slice: HashMap::new(),
+            assembly_parts_used: 0,
+            pending_assembly_uploads: Vec::new(),
+            active_assembly_instance_count: 0,
             instances_gpu_buf,
             pending_skin_bytes: None,
             scene_origin: glam::DVec3::ZERO,
@@ -2502,8 +2523,172 @@ impl GpuSceneCache {
         Ok(Some((mesh_idx, i_handle, index_type, count, false, 1)))
     }
 
-    /// Drain newly-registered materials, mesh-table entries, and per-slot skinning matrices into
-    /// `StagingRingBuffer` for zero-stall Dedicated Transfer Queue DMA updates into `GpuOnly` VRAM!
+    #[inline]
+    pub fn assembly_parts_used(&self) -> u32 {
+        self.assembly_parts_used
+    }
+
+    fn ensure_material_slot(
+        &mut self,
+        mat_h: AssetHandle<MaterialAsset>,
+        assets: &AssetRegistry,
+    ) -> Result<u32> {
+        if !mat_h.is_valid() {
+            return Ok(0);
+        }
+        let id = mat_h.id;
+        let is_dirty = self.dirty_materials.remove(&id);
+        let existing_slot = self.asset_to_mat_slot.get(&id).copied();
+        if let Some(s) = existing_slot
+            && !is_dirty
+        {
+            return Ok(s);
+        }
+        let Some(m) = assets.get(mat_h) else {
+            return Ok(existing_slot.unwrap_or(0));
+        };
+        let albedo_vt = match m.albedo_tex {
+            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
+            None => u32::MAX,
+        };
+        let uv_lut_vt = match m.uv_lut_tex {
+            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::LutPalette)?,
+            None => u32::MAX,
+        };
+        let normal_vt = match m.normal_tex {
+            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::NormalMap)?,
+            None => u32::MAX,
+        };
+        let orm_vt = match m.orm_tex {
+            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::LinearData)?,
+            None => u32::MAX,
+        };
+        let detail_a_vt = match m.detail_tex_a {
+            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
+            None => u32::MAX,
+        };
+        let detail_b_vt = match m.detail_tex_b {
+            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
+            None => u32::MAX,
+        };
+        let detail_c_vt = match m.detail_tex_c {
+            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
+            None => u32::MAX,
+        };
+        let mat_slot = if let Some(s) = existing_slot {
+            s
+        } else if (self.material_slots_used as usize) < Self::MAX_MATERIALS {
+            let s = self.material_slots_used;
+            self.material_slots_used += 1;
+            self.asset_to_mat_slot.insert(id, s);
+            s
+        } else {
+            return Ok(0);
+        };
+        let encoded = encode_material_gpu(
+            &m,
+            albedo_vt,
+            uv_lut_vt,
+            normal_vt,
+            orm_vt,
+            detail_a_vt,
+            detail_b_vt,
+            detail_c_vt,
+        );
+        self.pending_mat_uploads.push((mat_slot, encoded));
+        Ok(mat_slot)
+    }
+
+    /// Upload a `NaniteAssemblyAsset` ONCE into the persistent `GpuOnly` `AssemblyTransforms` SSBO!
+    /// All instances of the same assembly share the exact same `(offset, count)` slice on GPU
+    /// (zero CPU flattening, zero duplicated part transforms or DAGs!).
+    pub fn ensure_assembly_uploaded(
+        &mut self,
+        asm_id: AssetId,
+        assets: &AssetRegistry,
+    ) -> Result<Option<(u32, u32, u32, u64)>> {
+        if let Some(&cached) = self.asset_to_assembly_slice.get(&asm_id) {
+            return Ok(Some(cached));
+        }
+        let Some(asm) = assets.get(AssetHandle::<NaniteAssemblyAsset>::new(asm_id)) else {
+            return Ok(None);
+        };
+        if asm.placements.is_empty() {
+            return Ok(None);
+        }
+
+        // Resolve every unique part mesh & material ONCE!
+        struct ResolvedPart {
+            mesh_idx: u32,
+            mat_idx: u32,
+            bounds_sphere: [f32; 4],
+            bvh_depth: u32,
+            tri_count: u64,
+        }
+        let mut resolved_parts: Vec<Option<ResolvedPart>> = Vec::with_capacity(asm.parts.len());
+        for part in &asm.parts {
+            let Some((mesh_idx, _, _, i_count, use_dag, bvh_depth)) =
+                self.ensure_mesh_uploaded(part.mesh.id, assets)?
+            else {
+                resolved_parts.push(None);
+                continue;
+            };
+            if !use_dag {
+                resolved_parts.push(None);
+                continue;
+            }
+            let mat_idx = self.ensure_material_slot(part.material, assets)?;
+            let bounds_sphere = assets
+                .get(part.mesh)
+                .map(|m| [m.bounds_center[0], m.bounds_center[1], m.bounds_center[2], m.bounds_radius])
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            resolved_parts.push(Some(ResolvedPart {
+                mesh_idx,
+                mat_idx,
+                bounds_sphere,
+                bvh_depth,
+                tri_count: (i_count as u64) / 3,
+            }));
+        }
+
+        let offset = self.assembly_parts_used;
+        let mut count = 0u32;
+        let mut max_depth = 1u32;
+        let mut eff_tris = 0u64;
+        for pl in &asm.placements {
+            let Some(Some(rp)) = resolved_parts.get(pl.part_index as usize) else {
+                continue;
+            };
+            if (offset + count) as usize >= Self::MAX_ASSEMBLY_PARTS {
+                break;
+            }
+            let rows = mat4_to_rows3(pl.local_transform);
+            let gpu_part = GpuAssemblyPart {
+                local_row0: rows[0],
+                local_row1: rows[1],
+                local_row2: rows[2],
+                part_mesh_idx: rp.mesh_idx,
+                part_material_idx: rp.mat_idx,
+                parent_bone_idx: pl.bone_index,
+                tint_packed: pack_unorm8x4(pl.tint),
+                part_bounds_sphere: rp.bounds_sphere,
+            };
+            self.pending_assembly_uploads.push((offset + count, gpu_part));
+            count += 1;
+            max_depth = max_depth.max(rp.bvh_depth);
+            eff_tris += rp.tri_count;
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        self.assembly_parts_used = offset + count;
+        let entry = (offset, count, max_depth, eff_tris);
+        self.asset_to_assembly_slice.insert(asm_id, entry);
+        Ok(Some(entry))
+    }
+
+    /// Drain newly-registered materials, mesh-table entries, assembly transforms, and per-slot skinning
+    /// matrices into `StagingRingBuffer` for zero-stall Dedicated Transfer Queue DMA updates!
     pub fn drain_gpu_scene_transfers(
         &mut self,
         frame_slot: usize,
@@ -2556,6 +2741,28 @@ impl GpuSceneCache {
                 }
             }
             self.pending_mesh_uploads = remaining;
+        }
+        if !self.pending_assembly_uploads.is_empty() {
+            let mut latest: BTreeMap<u32, GpuAssemblyPart> = BTreeMap::new();
+            for (part_slot, part) in self.pending_assembly_uploads.drain(..) {
+                latest.insert(part_slot, part);
+            }
+            let part_size = std::mem::size_of::<GpuAssemblyPart>() as u64;
+            let mut remaining = Vec::new();
+            for (part_slot, part) in latest {
+                if let Some(alloc) = staging.allocate_and_write(bytemuck::bytes_of(&part), 16)? {
+                    copies.push(StagingCopyCmd {
+                        src_buffer: alloc.buffer,
+                        src_offset: alloc.offset,
+                        dst_buffer: self.assembly_transforms_buf.handle,
+                        dst_offset: (part_slot as u64) * part_size,
+                        size: part_size,
+                    });
+                } else {
+                    remaining.push((part_slot, part));
+                }
+            }
+            self.pending_assembly_uploads = remaining;
         }
         if let Some(skin_bytes) = self.pending_skin_bytes.take()
             && !skin_bytes.is_empty()
@@ -2643,65 +2850,8 @@ impl GpuSceneCache {
 
         // 1. Persistent Dirty-Tracked Material Table: only resolve & queue NEW or DIRTY materials!
         for item in &snapshot.items {
-            if !item.material.is_valid() {
-                continue;
-            }
-            let id = item.material.id;
-            let is_dirty = self.dirty_materials.remove(&id);
-            let existing_slot = self.asset_to_mat_slot.get(&id).copied();
-            if existing_slot.is_some() && !is_dirty {
-                continue;
-            }
-            if let Some(m) = assets.get(item.material) {
-                let albedo_vt = match m.albedo_tex {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
-                    None => u32::MAX,
-                };
-                let uv_lut_vt = match m.uv_lut_tex {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::LutPalette)?,
-                    None => u32::MAX,
-                };
-                let normal_vt = match m.normal_tex {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::NormalMap)?,
-                    None => u32::MAX,
-                };
-                let orm_vt = match m.orm_tex {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::LinearData)?,
-                    None => u32::MAX,
-                };
-                let detail_a_vt = match m.detail_tex_a {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
-                    None => u32::MAX,
-                };
-                let detail_b_vt = match m.detail_tex_b {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
-                    None => u32::MAX,
-                };
-                let detail_c_vt = match m.detail_tex_c {
-                    Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
-                    None => u32::MAX,
-                };
-                let mat_slot = if let Some(s) = existing_slot {
-                    s
-                } else if (self.material_slots_used as usize) < Self::MAX_MATERIALS {
-                    let s = self.material_slots_used;
-                    self.material_slots_used += 1;
-                    self.asset_to_mat_slot.insert(id, s);
-                    s
-                } else {
-                    continue;
-                };
-                let encoded = encode_material_gpu(
-                    &m,
-                    albedo_vt,
-                    uv_lut_vt,
-                    normal_vt,
-                    orm_vt,
-                    detail_a_vt,
-                    detail_b_vt,
-                    detail_c_vt,
-                );
-                self.pending_mat_uploads.push((mat_slot, encoded));
+            if item.material.is_valid() {
+                let _ = self.ensure_material_slot(item.material, assets)?;
             }
         }
 
@@ -2725,6 +2875,8 @@ impl GpuSceneCache {
             mat_idx: u32,
             flags: u32,
             use_dag: bool,
+            asm_offset: u32,
+            asm_count: u32,
         }
         let mut prepared: Vec<PreparedMeta> = Vec::with_capacity(snapshot.items.len());
         let mut trad_groups: BTreeMap<(AssetId, bool, bool), (vk::Buffer, vk::IndexType, u32, Vec<usize>)> =
@@ -2732,16 +2884,11 @@ impl GpuSceneCache {
         let mut skeletal_foliage_cnt = 0u32;
         let mut voxel_foliage_cnt = 0u32;
         let mut dag_inst_cnt = 0u32;
+        let mut asm_inst_cnt = 0u32;
         let mut max_bvh_depth = 1u32;
         let mut tri_sum = 0u64;
 
         for (item_idx, item) in snapshot.items.iter().enumerate() {
-            let Some((mesh_idx, i_buf, i_type, i_count, use_dag, mesh_bvh_depth)) =
-                self.ensure_mesh_uploaded(item.mesh.id, assets)?
-            else {
-                continue;
-            };
-            let mat_idx = self.asset_to_mat_slot.get(&item.material.id).copied().unwrap_or(0);
             let mut flags = 0u32;
             if item.tags.contains(EntityTags::VOXEL_FOLIAGE) {
                 flags |= INST_FLAG_FOLIAGE;
@@ -2773,6 +2920,35 @@ impl GpuSceneCache {
                 flags |= INST_FLAG_CAST_SHADOW_FAR;
             }
 
+            if item.assembly.is_valid() {
+                let Some((asm_offset, asm_count, asm_depth, asm_tris)) =
+                    self.ensure_assembly_uploaded(item.assembly, assets)?
+                else {
+                    continue;
+                };
+                dag_inst_cnt += 1;
+                asm_inst_cnt += 1;
+                max_bvh_depth = max_bvh_depth.max(asm_depth);
+                tri_sum += asm_tris;
+                prepared.push(PreparedMeta {
+                    item_idx,
+                    mesh_idx: 0,
+                    mat_idx: 0,
+                    flags,
+                    use_dag: true,
+                    asm_offset,
+                    asm_count,
+                });
+                continue;
+            }
+
+            let Some((mesh_idx, i_buf, i_type, i_count, use_dag, mesh_bvh_depth)) =
+                self.ensure_mesh_uploaded(item.mesh.id, assets)?
+            else {
+                continue;
+            };
+            let mat_idx = self.asset_to_mat_slot.get(&item.material.id).copied().unwrap_or(0);
+
             if use_dag {
                 dag_inst_cnt += 1;
                 max_bvh_depth = max_bvh_depth.max(mesh_bvh_depth);
@@ -2791,6 +2967,8 @@ impl GpuSceneCache {
                 mat_idx,
                 flags,
                 use_dag,
+                asm_offset: 0,
+                asm_count: 0,
             });
         }
 
@@ -2917,6 +3095,10 @@ impl GpuSceneCache {
                 prev_skin_offset: safe_prev_skin_off,
                 flags_and_skin,
                 batch_and_base,
+                assembly_transform_offset: meta.asm_offset,
+                assembly_transform_count: meta.asm_count,
+                _asm_pad0: 0,
+                _asm_pad1: 0,
             };
 
             if self.force_full_instance_sync || self.prev_instances_cpu[s_usize] != inst {
@@ -2962,6 +3144,7 @@ impl GpuSceneCache {
 
         self.active_instance_count = self.high_water_slot;
         self.active_dag_instance_count = dag_inst_cnt;
+        self.active_assembly_instance_count = asm_inst_cnt;
         self.active_skeletal_foliage_count = skeletal_foliage_cnt;
         self.active_voxel_foliage_count = voxel_foliage_cnt;
         self.max_scene_bvh_depth = max_bvh_depth.clamp(1, 8);
@@ -3065,7 +3248,7 @@ impl GpuSceneCache {
             geom_feedback_hash_bda: self.frame_bufs[slot].geom_feedback_hash_buf.device_address,
             geom_feedback_compact_bda: self.frame_bufs[slot].geom_feedback_compact_buf.device_address,
             geom_page_used_bits_bda: self.frame_bufs[slot].geom_page_used_bits_buf.device_address,
-            assembly_transforms_bda: 0,
+            assembly_transforms_bda: self.assembly_transforms_buf.device_address,
         };
 
         let gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);

@@ -581,7 +581,7 @@ pub fn generate_conifer_assembly(recipe: &FoliageRecipe) -> GeneratedFoliageAsse
         bm.joints.reserve(bm.positions.len());
         bm.weights.reserve(bm.positions.len());
         let tip_bone: u16 = match label {
-            "bough_lo" => 5,
+            "bough_low" => 5,
             "bough_mid" => 9,
             _ => 4,
         };

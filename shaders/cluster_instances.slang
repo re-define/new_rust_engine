@@ -38,6 +38,7 @@ bool sphereInOrtho(float4x4 svp, float3 center, float radius, float half_extent)
 void emitShadowCluster(
     uint inst_idx,
     uint mid,
+    uint part_slot,
     GpuMeshlet m,
     bool is_near,
     uint* args,
@@ -59,7 +60,7 @@ void emitShadowCluster(
         for (uint w = 0u; w < wg_count; ++w) {
             uint s = bslot + w;
             if (s < pc.max_shadow_bricks) {
-                sb[s] = uint4(inst_idx, mid, w * 8u, 0u);
+                sb[s] = uint4(inst_idx, mid, w * 8u, part_slot);
             }
         }
         if (bslot < pc.max_shadow_bricks) {
@@ -73,7 +74,7 @@ void emitShadowCluster(
         uint s = 0u;
         InterlockedAdd(args[args_base + 3u], 1u, s);
         if (s < pc.max_shadow_clusters) {
-            ((uint4*)dst_bda)[s] = uint4(inst_idx, mid, 0u, 0u);
+            ((uint4*)dst_bda)[s] = uint4(inst_idx, mid, 0u, part_slot);
             publishMeshIndirect(args + args_base, s);
             local_shadow_tris += m.triangle_count;
             if (is_near) local_near_cnt += 1u;
@@ -82,17 +83,27 @@ void emitShadowCluster(
     }
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void cs_main(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
-    if (idx >= pc.instance_count) return;
-
-    GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
-    if (instIsTombstone(inst)) return;
-
-    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    GpuMeshTableEntry mesh = instMesh(inst, cam);
+void processSubDag(
+    uint idx,
+    uint part_slot,
+    GpuCamera cam,
+    GpuDrawInstance inst,
+    uint flags,
+    uint* args,
+    bool allow_main,
+    bool allow_near,
+    bool allow_far,
+    inout uint local_root_clusters,
+    inout uint local_shadow_tris,
+    inout uint local_near_cnt,
+    inout uint local_far_cnt,
+    inout uint local_shadow_bricks
+) {
+    GpuMeshTableEntry mesh;
+    uint eff_mat_idx;
+    float4x4 model;
+    float4x4 lod_model;
+    resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, part_slot, mesh, eff_mat_idx, model, lod_model);
     if (mesh.cluster_asset_bda == 0) return;
 
     GpuClusterAsset asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
@@ -101,36 +112,28 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuBvhNode* bvh = (GpuBvhNode*)asset.bvh_bda;
     float3 center;
     float radius;
-    skinBvhNodeBounds(pc.skin_mats_bda, cam, inst, bvh[0], center, radius);
-    float4x4 model = instModelRel(inst, cam);
-    float sc = modelMaxScale(model);
-    uint flags = instFlags(inst);
-    uint* args = (uint*)pc.cluster_args_bda;
+    skinBvhNodeBounds(pc.skin_mats_bda, inst, model, bvh[0], center, radius);
+    float sc = modelMaxScale(lod_model);
 
     float near_half = cam.shadow_cascade_params.x;
     float far_half  = cam.shadow_cascade_params.y;
     float near_err  = cam.shadow_cascade_params.z;
     float far_err   = cam.shadow_cascade_params.w;
 
-    bool vis_main  = sphereVisibleFrustum(cam, center, radius);
-    bool want_near = (flags & INST_FLAG_CAST_SHADOW_NEAR) != 0u
+    bool vis_main  = allow_main && sphereVisibleFrustum(cam, center, radius);
+    bool want_near = allow_near && ((flags & INST_FLAG_CAST_SHADOW_NEAR) != 0u)
         && sphereInOrtho(cam.shadow_view_proj, center, radius, near_half);
-    bool want_far  = (flags & INST_FLAG_CAST_SHADOW_FAR) != 0u
+    bool want_far  = allow_far && ((flags & INST_FLAG_CAST_SHADOW_FAR) != 0u)
         && sphereInOrtho(cam.shadow_view_proj_far, center, radius, far_half);
 
     GpuClusterGroup* groups = (GpuClusterGroup*)asset.groups_bda;
 
-    // 1A. Universal Mathematically-Exact O(1) Root-Group Early Termination (Main Camera):
-    // Because `bvh[0].lod_sphere` encloses all root clusters and `asset.root_max_error` is the exact
-    // max `cluster_error` across contiguous `[root_group_start..+root_group_count)`, whenever
-    // `projectErrorPixels(bvh[0].lod_sphere, root_max_error) <= error_threshold_px`, the full BVH8
-    // traversal is guaranteed to select ONLY those root groups — emit them directly in O(1)!
+    // 1A. Universal Mathematically-Exact O(1) Root-Group Early Termination (Main Camera)
     bool early_term_root = vis_main
         && (asset.root_group_count > 0u)
         && (pc.out_candidates_bda != 0)
-        && (projectErrorPixels(cam, model, bvh[0].lod_sphere, asset.root_max_error) <= pc.error_threshold_px);
+        && (projectErrorPixels(cam, lod_model, bvh[0].lod_sphere, asset.root_max_error) <= pc.error_threshold_px);
 
-    uint local_root_clusters = 0u;
     if (early_term_root) {
         uint4* cands = (uint4*)pc.out_candidates_bda;
         uint root_end = min(asset.root_group_start + asset.root_group_count, asset.group_count);
@@ -143,46 +146,24 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 uint s = 0u;
                 InterlockedAdd(args[CARGS_CAND_PASS1 + 3u], 1u, s);
                 if (s < pc.max_candidates) {
-                    cands[s] = uint4(idx, packed, 0u, 0u);
+                    cands[s] = uint4(idx, packed, 0u, part_slot);
                     publishComputeIndirect(args + CARGS_CAND_PASS1, s, 64u);
                     local_root_clusters += 1u;
                 }
             }
         }
-    }
-    uint sum_root_clusters = WaveActiveSum(local_root_clusters);
-    if (WaveIsFirstLane() && sum_root_clusters > 0u) {
-        uint dummy;
-        InterlockedAdd(args[CARGS_STAT_ROOT_EARLY_TERM_CL], sum_root_clusters, dummy);
-    }
-
-    // 1B. Seed Main Camera 8-Way BVH Traversal Queue (Level 0) for all non-early-terminated instances!
-    bool seed_bvh = vis_main && !early_term_root;
-    uint w_cnt = WaveActiveCountBits(seed_bvh);
-    uint w_off = WavePrefixCountBits(seed_bvh);
-    uint w_base = 0u;
-    if (WaveIsFirstLane() && w_cnt > 0u) {
-        InterlockedAdd(args[CARGS_BVH_PING_A + 3u], w_cnt, w_base);
-        if (w_base < pc.max_bvh_nodes) {
-            uint last_s = min(w_base + w_cnt - 1u, pc.max_bvh_nodes - 1u);
-            publishComputeIndirect(args + CARGS_BVH_PING_A, last_s, BVH_NODES_PER_WG);
-        }
-    }
-    w_base = WaveReadLaneFirst(w_base);
-    if (seed_bvh) {
-        uint slot = w_base + w_off;
+    } else if (vis_main) {
+        // 1B. Seed Main Camera 8-Way BVH Traversal Queue (Level 0) with `(inst_idx, 0, part_slot, 0)`!
+        uint slot = 0u;
+        InterlockedAdd(args[CARGS_BVH_PING_A + 3u], 1u, slot);
         if (slot < pc.max_bvh_nodes) {
-            ((uint2*)pc.bvh_nodes_0_bda)[slot] = uint2(idx, 0u);
+            ((uint4*)pc.bvh_nodes_0_bda)[slot] = uint4(idx, 0u, part_slot, 0u);
+            publishComputeIndirect(args + CARGS_BVH_PING_A, slot, BVH_NODES_PER_WG);
         }
     }
 
     // 2. Unified Shadow Cascades (Triangles AND Voxel Bricks from ONE identical DAG cut!)
     if (!want_near && !want_far) return;
-
-    uint local_shadow_tris = 0u;
-    uint local_near_cnt = 0u;
-    uint local_far_cnt = 0u;
-    uint local_shadow_bricks = 0u;
 
     // 2A. Universal O(1) Root-Group Early Termination for Shadows whenever `root_max_error * sc <= err`
     bool root_near = want_near && (asset.root_group_count > 0u) && ((asset.root_max_error * sc) <= near_err);
@@ -201,10 +182,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 uint packed = grp.resident_page_cluster + c;
                 GpuMeshlet m = page_meshlets[first_local + c];
                 if (root_near) {
-                    emitShadowCluster(idx, packed, m, true, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                    emitShadowCluster(idx, packed, part_slot, m, true, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
                 }
                 if (root_far) {
-                    emitShadowCluster(idx, packed, m, false, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                    emitShadowCluster(idx, packed, part_slot, m, false, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
                 }
             }
         }
@@ -261,11 +242,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                     float self_err = m.cluster_error * sc;
                     bool is_stream_leaf = (m.flags & MESHLET_FLAG_STREAMING_LEAF) != 0u;
                     if (grp_near_ok && (self_err <= near_err || is_stream_leaf)) {
-                        emitShadowCluster(idx, packed, m, true, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                        emitShadowCluster(idx, packed, part_slot, m, true, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
                         used_page = true;
                     }
                     if (grp_far_ok && (self_err <= far_err || is_stream_leaf)) {
-                        emitShadowCluster(idx, packed, m, false, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
+                        emitShadowCluster(idx, packed, part_slot, m, false, args, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks);
                         used_page = true;
                     }
                 }
@@ -275,13 +256,62 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             }
         }
     }
+}
 
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {
+    uint idx = tid.x;
+    if (idx >= pc.instance_count) return;
+
+    GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
+    if (instIsTombstone(inst)) return;
+
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+    uint flags = instFlags(inst);
+    uint* args = (uint*)pc.cluster_args_bda;
+
+    uint local_root_clusters = 0u;
+    uint local_shadow_tris = 0u;
+    uint local_near_cnt = 0u;
+    uint local_far_cnt = 0u;
+    uint local_shadow_bricks = 0u;
+
+    if (inst.assembly_transform_count > 0u && cam.assembly_transforms_bda != 0) {
+        // Coarse assembly-level frustum/shadow reject before expanding shared part sub-DAGs!
+        float3 inst_c = instBoundsCenterRel(inst, cam);
+        float inst_r = max(inst.bounds_sphere.w, 1.0) + 1.5;
+        bool inst_main = sphereVisibleFrustum(cam, inst_c, inst_r);
+        bool inst_near = ((flags & INST_FLAG_CAST_SHADOW_NEAR) != 0u)
+            && sphereInOrtho(cam.shadow_view_proj, inst_c, inst_r, cam.shadow_cascade_params.x);
+        bool inst_far  = ((flags & INST_FLAG_CAST_SHADOW_FAR) != 0u)
+            && sphereInOrtho(cam.shadow_view_proj_far, inst_c, inst_r, cam.shadow_cascade_params.y);
+        if (inst_main || inst_near || inst_far) {
+            for (uint p = 0u; p < inst.assembly_transform_count; ++p) {
+                uint part_slot = inst.assembly_transform_offset + p;
+                processSubDag(
+                    idx, part_slot, cam, inst, flags, args,
+                    inst_main, inst_near, inst_far,
+                    local_root_clusters, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks
+                );
+            }
+        }
+    } else {
+        processSubDag(
+            idx, ASSEMBLY_PART_NONE, cam, inst, flags, args,
+            true, true, true,
+            local_root_clusters, local_shadow_tris, local_near_cnt, local_far_cnt, local_shadow_bricks
+        );
+    }
+
+    uint sum_root_clusters = WaveActiveSum(local_root_clusters);
     uint sum_tris   = WaveActiveSum(local_shadow_tris);
     uint sum_near   = WaveActiveSum(local_near_cnt);
     uint sum_far    = WaveActiveSum(local_far_cnt);
     uint sum_bricks = WaveActiveSum(local_shadow_bricks);
     if (WaveIsFirstLane()) {
         uint dummy;
+        if (sum_root_clusters > 0u) InterlockedAdd(args[CARGS_STAT_ROOT_EARLY_TERM_CL], sum_root_clusters, dummy);
         if (sum_tris   > 0u) InterlockedAdd(args[CARGS_STAT_SHADOW_TRIS], sum_tris, dummy);
         if (sum_near   > 0u) InterlockedAdd(args[CARGS_STAT_SHADOW_NEAR_CL], sum_near, dummy);
         if (sum_far    > 0u) InterlockedAdd(args[CARGS_STAT_SHADOW_FAR_CL], sum_far, dummy);

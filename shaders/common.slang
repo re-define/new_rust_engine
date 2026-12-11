@@ -110,7 +110,22 @@ struct GpuMaterial {
     float4 custom_vec1;        // Foliage(VERTEX_PALETTE): rgb=tip_color, w=variation       | Water: x=wave_speed, y=world_wave_amp, z=uv_flow_speed, w=uv_disp_amp
 };
 
-// Slim 96-byte persistent `GpuOnly` GPUScene Instance (`224 B -> 96 B`, 57% reduction!)
+// 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),
+// shared ONCE per unique `NaniteAssemblyAsset` across all GPU instances referencing it!
+struct GpuAssemblyPart {
+    float4 local_row0;
+    float4 local_row1;
+    float4 local_row2;
+    uint   part_mesh_idx;
+    uint   part_material_idx;
+    uint   parent_bone_idx;    // `0xFFFFFFFF` = rigid, or `0..skin_count-1` for dual-frame skeletal socket
+    uint   tint_packed;        // `unorm8x4` per-placement tint (multiplied with parent `instTint`)
+    float4 part_bounds_sphere; // part-local bounding sphere (xyz center, w radius)
+};
+
+static const uint ASSEMBLY_PART_NONE = 0xFFFFFFFFu;
+
+// 112-byte persistent `GpuOnly` GPUScene Instance with native zero-flattening Nanite Assembly slice!
 // Updated sparsely via `gpu_scene_scatter.slang`!
 struct GpuDrawInstance {
     float4 model_row0;       // xyz + tx relative to LWC `scene_origin`
@@ -125,9 +140,13 @@ struct GpuDrawInstance {
     uint   prev_skin_offset; // Previous-frame bone base in `skins_buf`
     uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count, bit 24: CLUSTER_LOD, bit 31: TOMBSTONE
     uint   batch_and_base;   // bits 0..11: batch_idx (0..4095), bits 12..31: batch_base_instance (0..1M)
+    uint   assembly_transform_offset; // Start index in persistent `AssemblyTransforms` SSBO
+    uint   assembly_transform_count;  // Number of `GpuAssemblyPart` records (`0` = regular mesh!)
+    uint   _asm_pad0;
+    uint   _asm_pad1;
 };
 
-// 112-byte dirty patch record consumed by `gpu_scene_scatter.slang`
+// 128-byte (2 cache lines!) dirty patch record consumed by `gpu_scene_scatter.slang`
 struct GpuInstancePatch {
     uint dst_slot;
     uint _p0;
@@ -206,13 +225,136 @@ uint instStableSeed(GpuDrawInstance inst) {
 }
 uint instBatchBase(GpuDrawInstance inst)    { return (inst.batch_and_base >> 12u) & 0xFFFFFu; }
 
-float4 instTint(GpuDrawInstance inst) {
+float4 unpackColorU8x4(uint packed) {
     return float4(
-        float(inst.tint_packed & 0xFFu),
-        float((inst.tint_packed >> 8u) & 0xFFu),
-        float((inst.tint_packed >> 16u) & 0xFFu),
-        float((inst.tint_packed >> 24u) & 0xFFu)
+        float(packed & 0xFFu),
+        float((packed >> 8u) & 0xFFu),
+        float((packed >> 16u) & 0xFFu),
+        float((packed >> 24u) & 0xFFu)
     ) * (1.0 / 255.0);
+}
+
+float4 instTint(GpuDrawInstance inst) {
+    return unpackColorU8x4(inst.tint_packed);
+}
+
+float4x4 assemblyPartMat4(GpuAssemblyPart ap) {
+    return float4x4(
+        ap.local_row0,
+        ap.local_row1,
+        ap.local_row2,
+        float4(0.0, 0.0, 0.0, 1.0)
+    );
+}
+
+// UE 5.10 `NaniteAssemblyTransform.ush` Modified Gram-Schmidt orthogonalization:
+// eliminates shear introduced by non-uniform parent bone transforms while preserving axis lengths!
+float4x4 orthogonalizeMat4(float4x4 m) {
+    float3 c0 = float3(m[0][0], m[1][0], m[2][0]);
+    float3 c1 = float3(m[0][1], m[1][1], m[2][1]);
+    float3 c2 = float3(m[0][2], m[1][2], m[2][2]);
+    float l0 = length(c0);
+    float l1 = length(c1);
+    float l2 = length(c2);
+    float3 u0 = (l0 > 1e-6) ? (c0 / l0) : float3(1.0, 0.0, 0.0);
+    float3 o1 = c1 - u0 * dot(c1, u0);
+    float ol1 = length(o1);
+    float3 u1 = (ol1 > 1e-6) ? (o1 / ol1) : float3(0.0, 1.0, 0.0);
+    float3 o2 = c2 - u0 * dot(c2, u0) - u1 * dot(c2, u1);
+    float ol2 = length(o2);
+    float3 u2 = (ol2 > 1e-6) ? (o2 / ol2) : cross(u0, u1);
+    float3 r0 = u0 * l0;
+    float3 r1 = u1 * l1;
+    float3 r2 = u2 * l2;
+    return float4x4(
+        float4(r0.x, r1.x, r2.x, m[0][3]),
+        float4(r0.y, r1.y, r2.y, m[1][3]),
+        float4(r0.z, r1.z, r2.z, m[2][3]),
+        float4(0.0, 0.0, 0.0, 1.0)
+    );
+}
+
+// Resolve effective mesh, material, skinned culling/raster model, and unskinned LOD-cut model
+// for either a regular single-mesh instance (`part_slot == ASSEMBLY_PART_NONE`) OR a GPU-native
+// zero-flattening Nanite Assembly part placement (`part_slot != ASSEMBLY_PART_NONE`)!
+void resolveAssemblyEffective(
+    GpuCamera cam,
+    GpuDrawInstance inst,
+    uint64_t skin_mats_bda,
+    uint part_slot,
+    out GpuMeshTableEntry out_mesh,
+    out uint out_mat_idx,
+    out float4x4 out_model,
+    out float4x4 out_lod_model
+) {
+    float4x4 base_model = instModelRel(inst, cam);
+    if (part_slot == ASSEMBLY_PART_NONE || cam.assembly_transforms_bda == 0) {
+        out_mesh = instMesh(inst, cam);
+        out_mat_idx = inst.material_idx;
+        out_model = base_model;
+        out_lod_model = base_model;
+        return;
+    }
+    GpuAssemblyPart ap = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[part_slot];
+    out_mesh = ((GpuMeshTableEntry*)cam.mesh_table_bda)[ap.part_mesh_idx];
+    out_mat_idx = ap.part_material_idx;
+    float4x4 part_local = assemblyPartMat4(ap);
+    out_lod_model = mul(base_model, part_local);
+
+    uint skin_cnt = instSkinCount(inst);
+    if (ap.parent_bone_idx != 0xFFFFFFFFu && inst.skin_offset != 0xFFFFFFFFu
+        && skin_mats_bda != 0 && skin_cnt > 0u) {
+        uint b = min(ap.parent_bone_idx, skin_cnt - 1u);
+        float4x4 cur_bone = ((float4x4*)skin_mats_bda)[inst.skin_offset + b];
+        out_model = mul(base_model, orthogonalizeMat4(mul(cur_bone, part_local)));
+    } else {
+        out_model = out_lod_model;
+    }
+}
+
+// Dual-frame variant for `material_resolve.slang` giving exact TAA velocity on bone-attached parts!
+void resolveAssemblyEffectiveDual(
+    GpuCamera cam,
+    GpuDrawInstance inst,
+    uint64_t skin_mats_bda,
+    uint part_slot,
+    out GpuMeshTableEntry out_mesh,
+    out uint out_mat_idx,
+    out float4x4 out_model,
+    out float4x4 out_prev_model,
+    out float4 out_tint
+) {
+    float4x4 base_model = instModelRel(inst, cam);
+    float4x4 base_prev = instPrevModelRel(inst, cam);
+    float4 base_tint = instTint(inst);
+    if (part_slot == ASSEMBLY_PART_NONE || cam.assembly_transforms_bda == 0) {
+        out_mesh = instMesh(inst, cam);
+        out_mat_idx = inst.material_idx;
+        out_model = base_model;
+        out_prev_model = base_prev;
+        out_tint = base_tint;
+        return;
+    }
+    GpuAssemblyPart ap = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[part_slot];
+    out_mesh = ((GpuMeshTableEntry*)cam.mesh_table_bda)[ap.part_mesh_idx];
+    out_mat_idx = ap.part_material_idx;
+    out_tint = base_tint * unpackColorU8x4(ap.tint_packed);
+    float4x4 part_local = assemblyPartMat4(ap);
+
+    uint skin_cnt = instSkinCount(inst);
+    if (ap.parent_bone_idx != 0xFFFFFFFFu && inst.skin_offset != 0xFFFFFFFFu
+        && skin_mats_bda != 0 && skin_cnt > 0u) {
+        uint b = min(ap.parent_bone_idx, skin_cnt - 1u);
+        float4x4* skins = (float4x4*)skin_mats_bda;
+        float4x4 cur_bone = skins[inst.skin_offset + b];
+        uint p_off = (inst.prev_skin_offset != 0xFFFFFFFFu) ? inst.prev_skin_offset : inst.skin_offset;
+        float4x4 prev_bone = skins[p_off + b];
+        out_model = mul(base_model, orthogonalizeMat4(mul(cur_bone, part_local)));
+        out_prev_model = mul(base_prev, orthogonalizeMat4(mul(prev_bone, part_local)));
+    } else {
+        out_model = mul(base_model, part_local);
+        out_prev_model = mul(base_prev, part_local);
+    }
 }
 
 GpuMeshTableEntry instMesh(GpuDrawInstance inst, GpuCamera cam) {
@@ -704,13 +846,12 @@ float3 transformAabbExtent(float4x4 m, float3 ext) {
 /// bones present in `bone_mask` so swaying foliage branches NEVER falsely frustum-cull!
 void skinBvhNodeBounds(
     uint64_t skin_mats_bda,
-    GpuCamera cam,
     GpuDrawInstance inst,
+    float4x4 model,
     GpuBvhNode node,
     out float3 out_world_c,
     out float out_world_r
 ) {
-    float4x4 model = instModelRel(inst, cam);
     float sc = modelMaxScale(model);
     uint skin_cnt = instSkinCount(inst);
     if (inst.skin_offset != 0xFFFFFFFFu && skin_mats_bda != 0 && skin_cnt > 0u && node.bone_mask != 0u) {
@@ -746,15 +887,14 @@ void skinBvhNodeBounds(
 /// - For Triangle Clusters: evaluates conservative union AABB over every `ClusterBoneInfluence`!
 void skinClusterBounds(
     uint64_t skin_mats_bda,
-    GpuCamera cam,
     GpuDrawInstance inst,
+    float4x4 model,
     uint64_t page_bda,
     GpuGeomPageHeader hdr,
     GpuMeshlet m,
     out float3 out_world_c,
     out float out_world_r
 ) {
-    float4x4 model = instModelRel(inst, cam);
     float sc = modelMaxScale(model);
     uint skin_cnt = instSkinCount(inst);
     if (inst.skin_offset != 0xFFFFFFFFu && skin_mats_bda != 0 && skin_cnt > 0u
@@ -996,8 +1136,13 @@ bool sphereOccludedByHiZ(
     return (nearest_z + 0.000012) < farthest;
 }
 
-// Decode instance index from canonical 64-bit Visibility Buffer `vis_id` across ALL 4 geometry kinds!
-uint decodeInstanceFromVis(GpuVisFrameDesc vf, uint vis_id) {
+// Decode `(instance_idx, assembly_part_slot)` from canonical 64-bit Visibility Buffer `vis_id` across ALL 4 geometry kinds!
+void decodeVisInstanceAndPart(
+    GpuVisFrameDesc vf,
+    uint vis_id,
+    out uint out_inst_idx,
+    out uint out_part_slot
+) {
     uint kind = vis_id >> 30u;
     uint pass_bit = (vis_id >> 29u) & 1u;
     if (kind == VIS_KIND_DAG_TRI) {
@@ -1014,7 +1159,8 @@ uint decodeInstanceFromVis(GpuVisFrameDesc vf, uint vis_id) {
                 ? ((uint4*)vf.vis_tri_p1_bda)[slot]
                 : ((uint4*)vf.vis_tri_p2_bda)[slot];
         }
-        return job.x;
+        out_inst_idx = job.x;
+        out_part_slot = job.w;
     } else if (kind == VIS_KIND_BRICK) {
         uint is_soft = (vis_id >> 28u) & 1u;
         if (is_soft != 0u) {
@@ -1022,19 +1168,22 @@ uint decodeInstanceFromVis(GpuVisFrameDesc vf, uint vis_id) {
             uint4 job = (pass_bit == 0u)
                 ? ((uint4*)vf.soft_brick_p1_bda)[soft_idx]
                 : ((uint4*)vf.soft_brick_p2_bda)[soft_idx];
-            return job.x;
+            out_inst_idx = job.x;
+            out_part_slot = job.w;
         } else {
             uint job_slot = (vis_id >> 9u) & 0x7FFFFu;
             uint4 job = (pass_bit == 0u)
                 ? ((uint4*)vf.vis_brick_p1_bda)[job_slot]
                 : ((uint4*)vf.vis_brick_p2_bda)[job_slot];
-            return job.x;
+            out_inst_idx = job.x;
+            out_part_slot = job.w;
         }
     } else {
         uint trad_slot = (vis_id >> 16u) & 0x1FFFu;
-        return (pass_bit == 0u)
+        out_inst_idx = (pass_bit == 0u)
             ? ((uint*)vf.trad_vis_p1_bda)[trad_slot]
             : ((uint*)vf.trad_vis_p2_bda)[trad_slot];
+        out_part_slot = ASSEMBLY_PART_NONE;
     }
 }
 

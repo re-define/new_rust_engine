@@ -37,12 +37,12 @@ pub use rdg::{
 };
 pub use snapshot::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, ExtractedRenderItem, FAR_SHADOW_MIN_RADIUS_M,
-    GpuAtmosphereParams, GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight,
-    GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuSkinVertex, GpuVertex, GpuVisFrameDesc,
-    GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD,
-    INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE, INST_FLAG_VSM_STATIC_SKIN,
-    INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderSnapshot, cluster_args,
-    extract_snapshot,
+    GpuAssemblyPart, GpuAtmosphereParams, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
+    GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuSkinVertex,
+    GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR,
+    INST_FLAG_CLUSTER_LOD, INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE,
+    INST_FLAG_VSM_STATIC_SKIN, INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG,
+    RenderSnapshot, cluster_args, extract_snapshot,
 };
 pub use streaming::{GpuStreamStats, GpuTransferStaging};
 pub use virtual_texture::{

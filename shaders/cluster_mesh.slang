@@ -62,7 +62,11 @@ void ms_main(
     SetMeshOutputCounts(vcnt, tcnt);
     if (!valid || vcnt == 0u || tcnt == 0u) return;
 
-    float4x4 model = instModelRel(inst, cam);
+    GpuMeshTableEntry eff_mesh;
+    uint eff_mat_idx;
+    float4x4 model;
+    float4x4 lod_model;
+    resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
     uint skin_cnt = instSkinCount(inst);
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
@@ -102,7 +106,7 @@ void ms_main(
         uint packed = page_tris[m.triangle_offset + t];
         tris[t] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
         ClusterPrimOut po;
-        po.vis_meta = uint4(packVisDagTri(pc.pass_bit, slot, t), stable_seed, inst.material_idx, 0u);
+        po.vis_meta = uint4(packVisDagTri(pc.pass_bit, slot, t), stable_seed, eff_mat_idx, 0u);
         prims[t] = po;
     }
 }

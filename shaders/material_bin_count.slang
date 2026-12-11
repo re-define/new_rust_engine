@@ -46,9 +46,18 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             gStorageImages[pc.out_motion_u][px] = float4(0.0, 0.0, 0.0, 0.0);
         } else {
             uint vis_id = uint(v & 0xFFFFFFFFull);
-            uint inst_idx = decodeInstanceFromVis(vf, vis_id);
+            uint inst_idx;
+            uint part_slot;
+            decodeVisInstanceAndPart(vf, vis_id, inst_idx, part_slot);
             GpuDrawInstance inst = ((GpuDrawInstance*)vf.instances_bda)[inst_idx];
-            GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[inst.material_idx];
+            uint mat_idx = inst.material_idx;
+            if (part_slot != ASSEMBLY_PART_NONE) {
+                GpuCamera cam = *(GpuCamera*)vf.camera_bda;
+                if (cam.assembly_transforms_bda != 0) {
+                    mat_idx = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[part_slot].part_material_idx;
+                }
+            }
+            GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[mat_idx];
             bin = min(uint(round(mat.pbr_params.w)), MATERIAL_BIN_COUNT - 1u);
             has_pixel = true;
         }

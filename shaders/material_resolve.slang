@@ -194,12 +194,13 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     float2 inv_screen = 1.0 / float2(pc.width, pc.height);
     float2 pixel_ndc = (float2(px) + 0.5) * inv_screen * 2.0 - 1.0;
 
-    // Decode exact primitive/brick from canonical 64-bit Visibility Buffer!
+    // Decode exact primitive/brick + optional GPU-native assembly part slot from VisBuffer64!
     uint inst_idx = 0u;
     uint meshlet_idx = 0u;
     uint tri_idx = 0u;
     uint brick_local_idx = 0u;
     uint brick_cell_bit = 0u;
+    uint part_slot = ASSEMBLY_PART_NONE;
 
     if (kind == VIS_KIND_DAG_TRI) {
         uint raw_slot = (vis_id >> 7u) & 0x3FFFFFu;
@@ -218,6 +219,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         }
         inst_idx = job.x;
         meshlet_idx = job.y;
+        part_slot = job.w;
     } else if (kind == VIS_KIND_BRICK) {
         uint is_soft = (vis_id >> 28u) & 1u;
         brick_cell_bit = vis_id & 63u;
@@ -229,6 +231,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             inst_idx = job.x;
             meshlet_idx = job.y;
             brick_local_idx = job.z;
+            part_slot = job.w;
         } else {
             uint job_slot = (vis_id >> 9u) & 0x7FFFFu;
             uint b_idx = (vis_id >> 6u) & 7u;
@@ -238,6 +241,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             inst_idx = job.x;
             meshlet_idx = job.y;
             brick_local_idx = job.z + b_idx;
+            part_slot = job.w;
         }
     } else {
         uint trad_slot = (vis_id >> 16u) & 0x1FFFu;
@@ -248,11 +252,16 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     }
 
     GpuDrawInstance inst = ((GpuDrawInstance*)vf.instances_bda)[inst_idx];
-    GpuMeshTableEntry mesh = instMesh(inst, cam);
-    GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[inst.material_idx];
-    float4x4 inst_model = instModelRel(inst, cam);
-    float4x4 inst_prev_model = instPrevModelRel(inst, cam);
-    float4 tint = instTint(inst);
+    GpuMeshTableEntry mesh;
+    uint eff_mat_idx;
+    float4x4 inst_model;
+    float4x4 inst_prev_model;
+    float4 tint;
+    resolveAssemblyEffectiveDual(
+        cam, inst, vf.skin_mats_bda, part_slot,
+        mesh, eff_mat_idx, inst_model, inst_prev_model, tint
+    );
+    GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[eff_mat_idx];
     uint skin_cnt = instSkinCount(inst);
 
     float3 world_pos = float3(0.0);

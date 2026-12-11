@@ -37,12 +37,17 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint lane = gtid.x % BVH_FANOUT;
     if (node_job_idx >= in_count) return;
 
-    uint2 job = ((uint2*)pc.in_nodes_bda)[node_job_idx];
+    uint4 job = ((uint4*)pc.in_nodes_bda)[node_job_idx];
+    uint part_slot = job.z;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
     if (instIsTombstone(inst)) return;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    GpuMeshTableEntry mesh = instMesh(inst, cam);
+    GpuMeshTableEntry mesh;
+    uint eff_mat_idx;
+    float4x4 model;
+    float4x4 lod_model;
+    resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, part_slot, mesh, eff_mat_idx, model, lod_model);
     if (mesh.cluster_asset_bda == 0) return;
 
     GpuClusterAsset asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
@@ -60,15 +65,14 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint child_idx = (parent.child_count == 0u) ? job.y : (parent.first_child_or_group + lane);
     GpuBvhNode node = bvh[child_idx];
 
-    float4x4 model = instModelRel(inst, cam);
     float3 world_c;
     float world_r;
-    skinBvhNodeBounds(pc.skin_mats_bda, cam, inst, node, world_c, world_r);
+    skinBvhNodeBounds(pc.skin_mats_bda, inst, model, node, world_c, world_r);
 
-    // 1. Universal Skinned Node-Level Frustum Culling + 2. Subtree LOD Pruning
+    // 1. Universal Skinned Node-Level Frustum Culling + 2. Subtree LOD Pruning (unskinned `lod_model`!)
     float cut_thresh = pc.error_threshold_px;
     bool alive = sphereVisibleFrustum(cam, world_c, world_r)
-        && (projectErrorPixels(cam, model, node.lod_sphere, node.max_error) > cut_thresh);
+        && (projectErrorPixels(cam, lod_model, node.lod_sphere, node.max_error) > cut_thresh);
 
     // 2B. Node-Level Two-Pass Reverse-Z Hi-Z Occlusion Culling!
     bool node_occluded = alive && (pc.hiz_bda != 0) && (node.child_count > 0u)
@@ -93,7 +97,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     if (defer_node) {
         uint slot = dn_base + dn_off;
         if (slot < pc.max_out_nodes) {
-            ((uint2*)pc.deferred_nodes_bda)[slot] = uint2(job.x, child_idx);
+            ((uint4*)pc.deferred_nodes_bda)[slot] = uint4(job.x, child_idx, part_slot, 0u);
         }
         return;
     }
@@ -115,7 +119,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     if (descend) {
         uint slot = d_base + d_off;
         if (slot < pc.max_out_nodes) {
-            ((uint2*)pc.out_nodes_bda)[slot] = uint2(job.x, child_idx);
+            ((uint4*)pc.out_nodes_bda)[slot] = uint4(job.x, child_idx, part_slot, 0u);
         }
         return;
     }
@@ -128,7 +132,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     if (grp.resident_page_cluster == PHYS_PAGE_INVALID) return;
 
     bool is_root_group = (grp.parent_error >= 1e30);
-    float parent_px = projectErrorPixels(cam, model, grp.bounds_sphere, grp.parent_error);
+    float parent_px = projectErrorPixels(cam, lod_model, grp.bounds_sphere, grp.parent_error);
     if (!is_root_group && parent_px <= cut_thresh) return;
 
     uint cluster_count = grp.count_and_page & 0xFFFFu;
@@ -144,7 +148,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     for (uint c = 0u; c < cluster_count; ++c) {
         uint packed = grp.resident_page_cluster + c;
         GpuMeshlet m = page_meshlets[first_local + c];
-        float self_px = projectErrorPixels(cam, model, m.lod_sphere, m.cluster_error);
+        float self_px = projectErrorPixels(cam, lod_model, m.lod_sphere, m.cluster_error);
         if (self_px > cut_thresh) {
             if ((m.flags & MESHLET_FLAG_STREAMING_LEAF) != 0u) {
                 emitGeomPageRequest(cam, asset.runtime_asset_id, m.flags >> 16u, self_px);
@@ -158,7 +162,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         uint s = 0u;
         InterlockedAdd(args[out_cand_word + 3u], 1u, s);
         if (s < pc.max_candidates) {
-            cands[s] = uint4(job.x, packed, 0u, 0u);
+            cands[s] = uint4(job.x, packed, 0u, part_slot);
             publishComputeIndirect(args + out_cand_word, s, 64u);
         }
     }

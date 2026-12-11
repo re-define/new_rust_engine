@@ -43,9 +43,16 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint4 job = ((uint4*)pc.in_candidates_bda)[idx];
     uint inst_idx = job.x;
     uint meshlet_idx = job.y;
+    uint part_slot = job.w;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
+    GpuMeshTableEntry eff_mesh;
+    uint eff_mat_idx;
+    float4x4 model;
+    float4x4 lod_model;
+    resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, part_slot, eff_mesh, eff_mat_idx, model, lod_model);
+
     uint64_t page_bda;
     GpuGeomPageHeader hdr;
     GpuMeshlet m;
@@ -54,8 +61,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     // Official UE `SkinClusterBounds` (conservative union for tris, weighted blend for voxels!)
     float3 world_c;
     float world_r;
-    skinClusterBounds(pc.skin_mats_bda, cam, inst, page_bda, hdr, m, world_c, world_r);
-    float4x4 model = instModelRel(inst, cam);
+    skinClusterBounds(pc.skin_mats_bda, inst, model, page_bda, hdr, m, world_c, world_r);
     float sc = modelMaxScale(model);
 
     bool frustum_ok = sphereVisibleFrustum(cam, world_c, world_r);
@@ -108,7 +114,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     //     - Hardware `VK_EXT_mesh_shader` (`cluster_mesh`, > 28 px, near-straddling, or alpha-cutout)
     bool has_alpha_cutout = false;
     if (is_tri && pc.materials_bda != 0) {
-        GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inst.material_idx];
+        GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
         has_alpha_cutout = (mat.pbr_params.z > 0.0);
     }
     bool is_soft_tri = is_tri && all_in_front && (pc.out_soft_tri_bda != 0)
@@ -207,7 +213,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             for (uint bi = 0u; bi < brick_count; ++bi) {
                 uint s = sbase + bi;
                 if (s < max_soft_brick) {
-                    sw_out[s] = uint4(inst_idx, meshlet_idx, bi | (depth_bucket << 24u), 0u);
+                    sw_out[s] = uint4(inst_idx, meshlet_idx, bi | (depth_bucket << 24u), part_slot);
                     emitted += 1u;
                 }
             }
@@ -229,7 +235,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             for (uint g = 0u; g < wg_count; ++g) {
                 uint s = bslot + g;
                 if (s < pc.max_vis_brick) {
-                    brick_out[s] = uint4(inst_idx, meshlet_idx, (g * 8u) | (depth_bucket << 24u), 0u);
+                    brick_out[s] = uint4(inst_idx, meshlet_idx, (g * 8u) | (depth_bucket << 24u), part_slot);
                     emitted_wg += 1u;
                 }
             }

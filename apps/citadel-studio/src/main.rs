@@ -672,9 +672,11 @@ fn run_benchmark(
         last_stream.vsm_pool_used
     );
     println!(
-        "Nanite Skinning : 12-Bone Hierarchical Dual-Frame Foliage {} entities | Distant Voxel Entities {} (ZERO WPO)",
+        "Nanite Skinning : 12-Bone Hierarchical Dual-Frame Foliage {} entities | Distant Voxel Entities {} (ZERO WPO) | GPU Zero-Flatten Assemblies {} insts ({} shared part slots)",
         last_skel_foliage,
-        last_voxel_foliage
+        last_voxel_foliage,
+        last_stream.assembly_instances_active,
+        last_stream.assembly_parts_shared,
     );
     println!(
         "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (up {}/f, hits {}, reqs {}/f, mipBias {:.2}) | NDAG v10 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, evicted {}, reqs {}/f, ioPend {}, VRAM {:.1}/{:.1} MiB)",

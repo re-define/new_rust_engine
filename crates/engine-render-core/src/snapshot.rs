@@ -219,8 +219,28 @@ pub struct GpuMaterial {
 }
 const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 112);
 
-/// Slim 96-byte persistent `GpuOnly` GPUScene Instance (`224 B -> 96 B`, 57% reduction!)
-/// matching `GpuDrawInstance` in `shaders/common.slang`.
+/// 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),
+/// shared ONCE per unique `NaniteAssemblyAsset` across all GPU instances referencing it!
+/// Matches `GpuAssemblyPart` in `shaders/common.slang`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuAssemblyPart {
+    pub local_row0: [f32; 4],
+    pub local_row1: [f32; 4],
+    pub local_row2: [f32; 4],
+    pub part_mesh_idx: u32,
+    pub part_material_idx: u32,
+    /// Parent bone index (`0xFFFFFFFF` = rigid, or `0..skin_count-1` for dual-frame skeletal socket!).
+    pub parent_bone_idx: u32,
+    /// `unorm8x4` per-placement RGBA tint (multiplied with parent `GpuDrawInstance.tint_packed`).
+    pub tint_packed: u32,
+    /// Shared part local bounding sphere (`xyz` center, `w` radius) in part-local coordinates.
+    pub part_bounds_sphere: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<GpuAssemblyPart>() == 80);
+
+/// 112-byte persistent `GpuOnly` GPUScene Instance with native zero-flattening Nanite Assembly
+/// slice indexing (`assembly_transform_offset/count`), matching `GpuDrawInstance` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuDrawInstance {
@@ -236,10 +256,17 @@ pub struct GpuDrawInstance {
     pub prev_skin_offset: u32,
     pub flags_and_skin: u32,
     pub batch_and_base: u32,
+    /// Start index into persistent `AssemblyTransforms` SSBO (`0` when non-assembly).
+    pub assembly_transform_offset: u32,
+    /// Number of `GpuAssemblyPart` micro-instances (`0` = regular single-mesh instance!).
+    pub assembly_transform_count: u32,
+    pub _asm_pad0: u32,
+    pub _asm_pad1: u32,
 }
-const _: () = assert!(std::mem::size_of::<GpuDrawInstance>() == 96);
+const _: () = assert!(std::mem::size_of::<GpuDrawInstance>() == 112);
 
-/// 112-byte dirty patch record scattered into persistent `GpuOnly` `instances_gpu_buf` by `gpu_scene_scatter.slang`.
+/// 128-byte (2 exact cache lines!) dirty patch record scattered into persistent `GpuOnly`
+/// `instances_gpu_buf` by `gpu_scene_scatter.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuInstancePatch {
@@ -249,7 +276,7 @@ pub struct GpuInstancePatch {
     pub _p2: u32,
     pub inst: GpuDrawInstance,
 }
-const _: () = assert!(std::mem::size_of::<GpuInstancePatch>() == 112);
+const _: () = assert!(std::mem::size_of::<GpuInstancePatch>() == 128);
 
 /// 192-byte GPU Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap Frame Descriptor
 /// matching `GpuVsmFrame` in `shaders/common.slang`.
@@ -536,6 +563,8 @@ pub struct ExtractedRenderItem {
     pub entity: EntityId,
     pub mesh: AssetHandle<MeshAsset>,
     pub material: AssetHandle<MaterialAsset>,
+    /// Optional GPU-native zero-flattening `NaniteAssemblyAsset` handle (`AssetId::INVALID` for regular meshes).
+    pub assembly: AssetId,
     pub tags: EntityTags,
     pub model: Mat4,
     pub prev_model: Mat4,
@@ -598,6 +627,8 @@ pub fn extract_snapshot(
     let mut local_lights = Vec::new();
     let mut mesh_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
         HashMap::with_capacity(64);
+    let mut asm_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
+        HashMap::with_capacity(16);
 
     world.for_each_entity(|_coord, chunk_origin, residency, row| {
         // 1. Light Entities -> 64B GpuLight
@@ -665,8 +696,12 @@ pub fn extract_snapshot(
             }
         }
 
-        // 2. Visible Renderable Entities -> ExtractedRenderItem
-        if !row.tags.contains(EntityTags::VISIBLE) || !row.mesh.is_valid() {
+        // 2. Visible Renderable Entities -> ExtractedRenderItem (regular mesh OR GPU-native Nanite Assembly!)
+        if !row.tags.contains(EntityTags::VISIBLE) {
+            return;
+        }
+        let asm_id = world.assemblies.get(&row.id).copied().unwrap_or(AssetId::INVALID);
+        if !asm_id.is_valid() && !row.mesh.is_valid() {
             return;
         }
         let mesh_h = AssetHandle::<MeshAsset>::new(row.mesh);
@@ -675,14 +710,50 @@ pub fn extract_snapshot(
         } else {
             AssetId::INVALID
         });
-        let Some((bounds_center, bounds_radius, has_joints)) = *mesh_meta_cache
-            .entry(row.mesh)
-            .or_insert_with(|| {
+        let Some((bounds_center, bounds_radius, has_joints)) = (if asm_id.is_valid() {
+            *asm_meta_cache.entry(asm_id).or_insert_with(|| {
+                let asm = assets.get(AssetHandle::<engine_assets::NaniteAssemblyAsset>::new(asm_id))?;
+                let mut bmin = Vec3::splat(f32::INFINITY);
+                let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+                let mut any_joints = false;
+                let mut part_spheres: Vec<([f32; 3], f32, bool)> = Vec::with_capacity(asm.parts.len());
+                for part in &asm.parts {
+                    if let Some(pm) = assets.get(part.mesh) {
+                        if !pm.joints.is_empty() {
+                            any_joints = true;
+                        }
+                        part_spheres.push((pm.bounds_center, pm.bounds_radius, !pm.joints.is_empty()));
+                    } else {
+                        part_spheres.push(([0.0; 3], 1.0, false));
+                    }
+                }
+                for pl in &asm.placements {
+                    if let Some(&(pc, pr, _)) = part_spheres.get(pl.part_index as usize) {
+                        let c = pl.local_transform.transform_point3(Vec3::from_array(pc));
+                        let sx = pl.local_transform.x_axis.truncate().length();
+                        let sy = pl.local_transform.y_axis.truncate().length();
+                        let sz = pl.local_transform.z_axis.truncate().length();
+                        let r = pr * sx.max(sy).max(sz).max(0.01);
+                        bmin = bmin.min(c - Vec3::splat(r));
+                        bmax = bmax.max(c + Vec3::splat(r));
+                    }
+                }
+                let (bc, br) = if bmax.x >= bmin.x {
+                    let c = 0.5 * (bmin + bmax);
+                    let r = (0.5 * (bmax - bmin)).length().max(asm.bounds_radius);
+                    (c.to_array(), r)
+                } else {
+                    ([0.0, asm.bounds_radius * 0.5, 0.0], asm.bounds_radius.max(1.0))
+                };
+                Some((bc, br, any_joints))
+            })
+        } else {
+            *mesh_meta_cache.entry(row.mesh).or_insert_with(|| {
                 assets.get(mesh_h).map(|m| {
                     (m.bounds_center, m.bounds_radius, !m.joints.is_empty())
                 })
             })
-        else {
+        }) else {
             return;
         };
 
@@ -758,6 +829,7 @@ pub fn extract_snapshot(
             entity: row.id,
             mesh: mesh_h,
             material: mat_h,
+            assembly: asm_id,
             tags: row.tags,
             model,
             prev_model,
@@ -859,5 +931,154 @@ pub fn encode_material_gpu(
         extra_slots: [detail_a_slot, detail_b_slot, detail_c_slot, mat_flags],
         custom_vec0,
         custom_vec1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_assets::{
+        AssemblyPartPlacement, MaterialAsset, NaniteAssemblyAsset, NaniteAssemblyPart, primitives,
+        skin_foliage_mesh,
+    };
+    use engine_world::{EntitySpawnDesc, StreamingConfig, World};
+    use glam::Quat;
+
+    #[test]
+    fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_bounds() {
+        let assets = AssetRegistry::new();
+        let mut trunk = primitives::unit_cube();
+        skin_foliage_mesh(&mut trunk);
+        let mut bough = primitives::unit_cube();
+        skin_foliage_mesh(&mut bough);
+        let trunk_h = assets.insert_named("test_trunk", trunk);
+        let bough_h = assets.insert_named("test_bough", bough);
+        let mat_h = assets.insert_named("test_mat", MaterialAsset::default());
+
+        let asm_h = assets.insert_named(
+            "test_conifer_assembly",
+            NaniteAssemblyAsset {
+                name: "test_conifer_assembly".into(),
+                parts: vec![
+                    NaniteAssemblyPart {
+                        name: "trunk".into(),
+                        mesh: trunk_h,
+                        material: mat_h,
+                        is_foliage: false,
+                        triangle_count: 12,
+                    },
+                    NaniteAssemblyPart {
+                        name: "bough".into(),
+                        mesh: bough_h,
+                        material: mat_h,
+                        is_foliage: true,
+                        triangle_count: 12,
+                    },
+                ],
+                placements: vec![
+                    AssemblyPartPlacement {
+                        part_index: 0,
+                        local_transform: Mat4::IDENTITY,
+                        bone_index: 0,
+                        tint: [1.0; 4],
+                    },
+                    AssemblyPartPlacement {
+                        part_index: 1,
+                        local_transform: Mat4::from_translation(Vec3::new(1.5, 3.0, 0.0)),
+                        bone_index: 2,
+                        tint: [0.9, 1.0, 0.9, 1.0],
+                    },
+                    AssemblyPartPlacement {
+                        part_index: 1,
+                        local_transform: Mat4::from_translation(Vec3::new(-1.5, 3.5, 0.0)),
+                        bone_index: 3,
+                        tint: [0.95, 1.0, 0.95, 1.0],
+                    },
+                ],
+                bounds_radius: 4.5,
+            },
+        );
+
+        let mut world = World::new(StreamingConfig::default(), 4).expect("create world");
+        let e0 = world
+            .spawn(EntitySpawnDesc {
+                name: "ZeroFlattenTree0".into(),
+                world_position: DVec3::new(10.0, 0.0, 20.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::splat(1.2),
+                bounds_radius: 4.5,
+                tags: EntityTags::VISIBLE
+                    | EntityTags::CAST_SHADOW
+                    | EntityTags::WIND_ANIMATED
+                    | EntityTags::CLUSTER_LOD
+                    | EntityTags::PERSISTENT,
+                assembly: asm_h.id,
+                ..Default::default()
+            })
+            .expect("spawn assembly 0");
+        let e1 = world
+            .spawn(EntitySpawnDesc {
+                name: "ZeroFlattenTree1".into(),
+                world_position: DVec3::new(25.0, 0.0, 40.0),
+                rotation: Quat::from_rotation_y(1.0),
+                scale: Vec3::ONE,
+                bounds_radius: 4.5,
+                tags: EntityTags::VISIBLE
+                    | EntityTags::CAST_SHADOW
+                    | EntityTags::WIND_ANIMATED
+                    | EntityTags::CLUSTER_LOD
+                    | EntityTags::PERSISTENT,
+                assembly: asm_h.id,
+                ..Default::default()
+            })
+            .expect("spawn assembly 1");
+
+        // Zero flattened child entities, zero CPU bone_attachments!
+        assert!(world.bone_attachments.is_empty());
+        assert_eq!(world.assemblies.len(), 2);
+
+        let cam = CameraSnapshot {
+            world_pos: DVec3::ZERO,
+            target: DVec3::new(0.0, 0.0, -10.0),
+            fov_y_rad: 1.0,
+            near: 0.1,
+            aspect: 16.0 / 9.0,
+            width: 1280,
+            height: 720,
+            time_s: 0.0,
+            hour_of_day: 12.0,
+            sun_toward_sky: Vec3::Y,
+            moon_toward_sky: Vec3::NEG_Y,
+            wind_strength: 0.5,
+            exposure_ev: 0.0,
+            jitter_ndc: [0.0, 0.0],
+        };
+        let mut prev_models = HashMap::new();
+        let snap = extract_snapshot(
+            1,
+            1.0 / 60.0,
+            &world,
+            &assets,
+            cam,
+            Mat4::IDENTITY,
+            &mut prev_models,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(0),
+            Some(0),
+            vec![Mat4::IDENTITY; 384],
+            None,
+        );
+        assert_eq!(snap.items.len(), 2, "2 assembly entities must emit 2 items (zero flattening!)");
+        for item in &snap.items {
+            assert_eq!(item.assembly, asm_h.id);
+            assert!(item.skin_offset != u32::MAX && item.skin_count == 12);
+            assert!(item.bounds_radius >= 4.5);
+        }
+
+        // Despawn cleans up `world.assemblies` cleanly with zero leak!
+        world.despawn(e0);
+        world.despawn(e1);
+        assert!(world.assemblies.is_empty());
     }
 }

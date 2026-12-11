@@ -398,6 +398,8 @@ fn execute_render_frame(
     st.geom_io_pending = gs.io_pending;
     st.geom_total_streamable_bytes = gs.total_streamable_bytes;
     st.geom_resident_vram_bytes = gs.resident_vram_bytes;
+    st.assembly_instances_active = gpu_scene.active_assembly_instance_count;
+    st.assembly_parts_shared = gpu_scene.assembly_parts_used();
 
     // 3. Reset per-worker Vulkan CommandPools for this frame slot (lock-free)
     cmd_pools.reset_frame_slot(frame_slot)?;

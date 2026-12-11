@@ -66,6 +66,8 @@ pub struct EntitySpawnDesc {
     pub material: AssetId,
     pub skeleton: AssetId,
     pub physics_proxy: AssetId,
+    /// Optional GPU-native zero-flattening `NaniteAssemblyAsset` handle (overrides single-mesh draw).
+    pub assembly: AssetId,
     pub tint: [f32; 4],
     pub light: Option<LightComponent>,
 }
@@ -83,6 +85,7 @@ impl Default for EntitySpawnDesc {
             material: AssetId::INVALID,
             skeleton: AssetId::INVALID,
             physics_proxy: AssetId::INVALID,
+            assembly: AssetId::INVALID,
             tint: [1.0, 1.0, 1.0, 1.0],
             light: None,
         }
@@ -121,6 +124,8 @@ pub struct World {
     pub names: HashMap<EntityId, String>,
     pub lights: HashMap<EntityId, LightComponent>,
     pub bone_attachments: HashMap<EntityId, BoneSocketAttachment>,
+    /// Optional GPU-native zero-flattening `NaniteAssemblyAsset` binding per entity (keeps 64 KiB SoA blocks unchanged!).
+    pub assemblies: HashMap<EntityId, AssetId>,
     pub last_streaming_stats: StreamingStats,
     /// Entities that entered `ActiveSim` with `PHYSICS_CAPABLE` since last drain (consumed by Runtime -> PhysicsThread).
     entered_active_physics: Vec<EntityId>,
@@ -164,6 +169,7 @@ impl World {
             names: HashMap::new(),
             lights: HashMap::new(),
             bone_attachments: HashMap::new(),
+            assemblies: HashMap::new(),
             last_streaming_stats: StreamingStats::default(),
             entered_active_physics: Vec::new(),
             exited_active_physics: Vec::new(),
@@ -321,6 +327,9 @@ impl World {
         if let Some(light) = desc.light {
             self.lights.insert(id, light);
         }
+        if desc.assembly.is_valid() {
+            self.assemblies.insert(id, desc.assembly);
+        }
         if is_foliage_entity(desc.tags) {
             self.active_foliage_count = self.active_foliage_count.saturating_add(1);
         }
@@ -357,6 +366,7 @@ impl World {
         self.names.remove(&id);
         self.lights.remove(&id);
         self.bone_attachments.remove(&id);
+        self.assemblies.remove(&id);
     }
 
     pub fn world_position(&self, id: EntityId) -> Option<DVec3> {
@@ -553,6 +563,7 @@ impl World {
                     self.names.remove(&id);
                     self.lights.remove(&id);
                     self.bone_attachments.remove(&id);
+                    self.assemblies.remove(&id);
                 }
             }
             to_recycle.push(bid);

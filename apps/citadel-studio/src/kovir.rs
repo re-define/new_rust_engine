@@ -39,9 +39,7 @@ use engine_procgen::{
 use engine_render_core::GpuAtmosphereParams;
 use engine_runtime::{EngineRuntime, NpcAgent};
 use engine_uaf::{MotionBank, UafInstance};
-use engine_world::{
-    BoneSocketAttachment, ChunkBlueprint, EntitySpawnDesc, LightComponent, LightKind,
-};
+use engine_world::{ChunkBlueprint, EntitySpawnDesc, LightComponent, LightKind};
 use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -1354,9 +1352,11 @@ pub fn build_kovir_scene(
         );
     }
 
-    // UE 5.7 Nanite Assembly Hero Conifers (1 trunk + 3 reusable 3D branch cluster parts micro-instanced
-    // across 50+ skeletal-bone-socket placements per tree -> ~6x-10x unique geometry compression,
-    // locked to parent trunk `pl.bone_index` via generic `World.bone_attachments` so boughs sway cleanly!)
+    // UE 5.7+ GPU-Native Zero-Flattening Nanite Assembly Hero Conifers:
+    // 1 SINGLE ECS entity & 1 SINGLE `GpuDrawInstance` per tree indexing shared `AssemblyTransforms` SSBO!
+    // ZERO CPU flattening, ZERO child entities, ZERO per-frame CPU bone-socket updates — BVH traversal
+    // directly references the 4 shared part sub-DAGs (1 trunk + 3 boughs) with Modified Gram-Schmidt
+    // dual-frame parent bone inheritance on GPU!
     if let Some(asm) = reg.get(hero_asm_asset) {
         let asm_spots: &[(f32, f32, f32)] = &[
             (188.0, 222.0, 1.15),
@@ -1378,57 +1378,16 @@ pub fn build_kovir_scene(
             }
             let tree_pos = DVec3::new(ax as f64, (ay - 0.5) as f64, az as f64);
             let tree_rot = Quat::from_rotation_y(ai as f32 * 1.19 + 0.4);
-            let tree_xform = Mat4::from_scale_rotation_translation(
-                Vec3::splat(ascale),
-                tree_rot,
-                Vec3::new(ax, ay - 0.5, az),
-            );
-            let mut trunk_entity = None;
-            for (pi, pl) in asm.placements.iter().enumerate() {
-                let Some(part) = asm.parts.get(pl.part_index as usize) else {
-                    continue;
-                };
-                if pl.part_index == 0 {
-                    let eid = engine.world.spawn(EntitySpawnDesc {
-                        name: format!("Kovir Nanite Assembly Conifer {ai} Trunk"),
-                        world_position: tree_pos,
-                        rotation: tree_rot,
-                        scale: Vec3::splat(ascale),
-                        bounds_radius: asm.bounds_radius * ascale,
-                        tags: asm_tags,
-                        mesh: part.mesh.id,
-                        material: part.material.id,
-                        tint: pl.tint,
-                        ..Default::default()
-                    })?;
-                    trunk_entity = Some(eid);
-                    continue;
-                }
-                let world_m = tree_xform * pl.local_transform;
-                let (s, r, t) = world_m.to_scale_rotation_translation();
-                let branch_id = engine.world.spawn(EntitySpawnDesc {
-                    name: format!("Kovir Nanite Assembly Conifer {ai} Part {pi}"),
-                    world_position: t.as_dvec3(),
-                    rotation: r,
-                    scale: s,
-                    bounds_radius: (s.max_element() * 2.2).max(3.5),
-                    tags: asm_tags,
-                    mesh: part.mesh.id,
-                    material: part.material.id,
-                    tint: pl.tint,
-                    ..Default::default()
-                })?;
-                if let Some(parent) = trunk_entity {
-                    engine.world.bone_attachments.insert(
-                        branch_id,
-                        BoneSocketAttachment {
-                            parent,
-                            bone_index: pl.bone_index as u16,
-                            local_transform: pl.local_transform,
-                        },
-                    );
-                }
-            }
+            let _ = engine.world.spawn(EntitySpawnDesc {
+                name: format!("Kovir GPU Nanite Assembly Conifer {ai}"),
+                world_position: tree_pos,
+                rotation: tree_rot,
+                scale: Vec3::splat(ascale),
+                bounds_radius: asm.bounds_radius * ascale,
+                tags: asm_tags,
+                assembly: hero_asm_asset.id,
+                ..Default::default()
+            })?;
         }
     }
 

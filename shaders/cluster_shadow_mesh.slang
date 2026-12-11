@@ -51,7 +51,11 @@ void ms_main(
     SetMeshOutputCounts(vcnt, tcnt);
     if (!valid || vcnt == 0u || tcnt == 0u) return;
 
-    float4x4 model = instModelRel(inst, cam);
+    GpuMeshTableEntry eff_mesh;
+    uint eff_mat_idx;
+    float4x4 model;
+    float4x4 lod_model;
+    resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
     float4x4 svp = (pc.cascade_idx == 0u) ? cam.shadow_view_proj : cam.shadow_view_proj_far;
     uint skin_cnt = instSkinCount(inst);
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));

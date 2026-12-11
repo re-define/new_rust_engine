@@ -71,6 +71,9 @@ pub struct GpuStreamStats {
     pub geom_io_pending: u32,
     pub geom_total_streamable_bytes: u64,
     pub geom_resident_vram_bytes: u64,
+    /// GPU-Native Zero-Flattening Nanite Assemblies telemetry (`AssemblyTransforms` SSBO)
+    pub assembly_instances_active: u32,
+    pub assembly_parts_shared: u32,
 }
 
 /// Render-thread owner of the 64 MiB DMA `StagingRingBuffer` and unified GPU streaming stats.
