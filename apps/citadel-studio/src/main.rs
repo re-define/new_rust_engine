@@ -55,6 +55,12 @@ fn main() -> Result<()> {
     };
     match args.mode {
         Mode::Bake => bake::run_bake_dags(&assets, vec![scene]),
+        Mode::CookCells(path) => {
+            let (engine, _) = packages::load_offscreen(&scene, &assets, run)?;
+            let count = scene.cook_cells(&engine.world, &path, npcs)?;
+            println!("Cooked {count} world cells in {}", path.display());
+            Ok(())
+        }
         Mode::Benchmark(frames) => benchmark::run_benchmark(
             scene,
             &assets,

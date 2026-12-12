@@ -11,6 +11,7 @@ pub(super) const HELP: &str =
   [--shadows auto|mega|vsm] [--direct mega|clustered] [--gi gi12|ibl]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   --list-scenes
+  --cook-cells <new directory>             export a binary scene package
   --bake-dags                              all scenes unless --scene is set
   --benchmark <frames> [--gpu-profile <csv> [--gpu-overlap]] [--shadow-job-limit <count>]
   --flicker-audit <dir>
@@ -22,6 +23,7 @@ pub(super) enum Mode {
     Help,
     List,
     Bake,
+    CookCells(PathBuf),
     Benchmark(u32),
     Audit(PathBuf),
     Record(PathBuf),
@@ -82,6 +84,7 @@ impl Options {
                 }
                 "--list-scenes" => Mode::List,
                 "--bake-dags" => Mode::Bake,
+                "--cook-cells" => Mode::CookCells(value(&mut args, &flag)?),
                 "--benchmark" => Mode::Benchmark(value(&mut args, &flag)?),
                 "--flicker-audit" => Mode::Audit(value(&mut args, &flag)?),
                 "--record-video" => Mode::Record(value(&mut args, &flag)?),

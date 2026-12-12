@@ -1,5 +1,6 @@
 //! Streaming ownership and commit barriers. Spatial blocks remain accessible to render extraction.
 use super::*;
+mod build;
 
 #[derive(Default)]
 pub(super) struct WorldPartition {
@@ -8,6 +9,7 @@ pub(super) struct WorldPartition {
     pub(super) promoted: HashMap<IVec3, HashMap<(bool, usize), EntityId>>,
     stream_index: crate::streaming::StreamIndex,
     stream_queue: StreamQueue,
+    building: Option<build::Build>,
     other_origins: Vec<DVec3>,
 }
 impl World {
@@ -34,6 +36,7 @@ impl World {
     pub fn unload_chunk(&mut self, coord: IVec3) {
         self.partition.stream_index.reset(coord);
         self.retire_blocks(coord, false);
+        self.cancel_build(coord);
         self.partition.stream_queue.cancel(coord);
     }
 
@@ -69,6 +72,7 @@ impl World {
     }
 
     fn register_source(&mut self, coord: IVec3, source: ChunkSource) {
+        self.cancel_build(coord);
         self.partition.stream_queue.cancel(coord);
         self.partition.promoted.remove(&coord);
         if self.partition.blueprints.insert(coord, source).is_none() {
@@ -174,6 +178,125 @@ impl World {
             <= self.spatial.arena.free_blocks_count() as usize + reclaim
     }
 
+    fn cancel_build(&mut self, coord: IVec3) {
+        if self
+            .partition
+            .building
+            .as_ref()
+            .is_some_and(|b| b.coord == coord)
+        {
+            self.partition.building.take().unwrap().cancel(self);
+        }
+    }
+
+    fn prepare_row(
+        &self,
+        coord: IVec3,
+        desired: ChunkResidency,
+        index: usize,
+        d: &mut EntitySpawnDesc,
+    ) -> bool {
+        let detail = desired >= ChunkResidency::LoadedDormant;
+        if self
+            .partition
+            .promoted
+            .get(&coord)
+            .and_then(|slots| slots.get(&(detail, index)))
+            .is_some_and(|&id| self.is_alive(id))
+        {
+            return false;
+        }
+        d.tags.insert(EntityTags::SPATIALLY_LOADED);
+        if desired == ChunkResidency::ProxyOnly {
+            d.tags.insert(EntityTags::HLOD_PROXY);
+        }
+        apply_residency_tags(&mut d.tags, desired == ChunkResidency::ActiveSim);
+        true
+    }
+
+    // Only small cells are committed directly during an asynchronous frame.
+    // A synchronous load deliberately bypasses frame budgets.
+    fn commit_layer(
+        &mut self,
+        coord: IVec3,
+        desired: ChunkResidency,
+        stats: &mut StreamingStats,
+        budget: Option<std::time::Instant>,
+    ) -> Result<bool> {
+        let detail = desired >= ChunkResidency::LoadedDormant;
+        let rows = if let Some(start) = budget {
+            let staging = self
+                .partition
+                .building
+                .as_ref()
+                .is_some_and(|b| b.coord == coord);
+            if !staging {
+                let Some(total) = self.partition.stream_queue.ready(coord) else {
+                    return Ok(false);
+                };
+                let len = self.spawn_count(coord, detail, total);
+                if !self.has_room(coord, len) {
+                    return Ok(false);
+                }
+                let large = len > self.config.max_spawns_per_frame.min(256);
+                if large && self.partition.building.is_some()
+                    || !large
+                        && stats.committed_entities as usize + len
+                            > self.config.max_spawns_per_frame
+                {
+                    return Ok(false);
+                }
+                let rows = self.partition.stream_queue.take(coord)?;
+                if large {
+                    self.partition.building =
+                        Some(build::Build::new(self, coord, desired, rows, len)?);
+                } else {
+                    self.publish_rows(coord, desired, rows, stats)?;
+                    return Ok(true);
+                }
+            }
+            let mut building = self.partition.building.take().unwrap();
+            if !building.step(self, stats, start) {
+                self.partition.building = Some(building);
+                return Ok(false);
+            }
+            building.publish(self);
+            return Ok(true);
+        } else {
+            self.partition.blueprints[&coord].read(coord, detail)?
+        };
+        anyhow::ensure!(
+            self.has_room(coord, self.spawn_count(coord, detail, rows.len())),
+            "no space for chunk {coord:?}"
+        );
+        self.publish_rows(coord, desired, rows, stats)?;
+        Ok(true)
+    }
+
+    fn publish_rows(
+        &mut self,
+        coord: IVec3,
+        desired: ChunkResidency,
+        rows: Vec<EntitySpawnDesc>,
+        stats: &mut StreamingStats,
+    ) -> Result<()> {
+        self.retire_blocks(coord, true);
+        self.ensure_chunk(coord, desired).residency = desired;
+        for (index, mut d) in rows.into_iter().enumerate() {
+            if !self.prepare_row(coord, desired, index, &mut d) {
+                continue;
+            }
+            let phys = d.tags.contains(EntityTags::PHYSICS_ACTIVE);
+            let id = self.spawn_inner(d, Some(coord))?;
+            self.registry.locations[id.index as usize].source_row = index as u32;
+            if phys {
+                self.activity.entered_active_physics.push(id);
+            }
+            stats.committed_entities += 1;
+        }
+        Ok(())
+    }
+
     fn stream(&mut self, sources: StreamSources, budgeted: bool) -> Result<StreamingStats> {
         use ChunkResidency::*;
         // A physics result can move an authored row in the same frame that
@@ -206,6 +329,13 @@ impl World {
                 }
             },
         );
+        if let Some(b) = &self.partition.building
+            && (!budgeted
+                || !changes.iter().any(|c| c.0 == b.coord && c.2 == b.desired)
+                || self.spawn_count(b.coord, b.desired >= LoadedDormant, b.total) != b.count)
+        {
+            self.cancel_build(b.coord);
+        }
         if budgeted {
             // Make space, then prioritize active simulation and near full-detail cells.
             changes.sort_by(|a, b| {
@@ -218,11 +348,19 @@ impl World {
                 rank(a.2).cmp(&rank(b.2)).then_with(|| a.3.total_cmp(&b.3))
             });
             for &(coord, _, desired, _, toggle, _) in &changes {
-                if !toggle && desired != Unloaded {
+                if !toggle
+                    && desired != Unloaded
+                    && self
+                        .partition
+                        .building
+                        .as_ref()
+                        .is_none_or(|b| b.coord != coord)
+                {
                     self.partition.stream_queue.request(
                         coord,
                         desired >= LoadedDormant,
                         &self.partition.blueprints[&coord],
+                        cfg.io_workers,
                     )?;
                 }
             }
@@ -237,7 +375,7 @@ impl World {
         stats.deferred_transitions = changes.len() as u32;
         for (coord, current, desired, _, toggle, index) in changes {
             if budgeted
-                && committed > 0
+                && (committed > 0 || stats.committed_entities > 0)
                 && (committed >= cfg.max_transitions_per_frame
                     || start.elapsed().as_secs_f32() * 1000. >= cfg.commit_budget_ms)
             {
@@ -249,55 +387,10 @@ impl World {
             } else if toggle {
                 self.toggle_simulation(coord, desired);
             } else {
-                let detail = desired >= LoadedDormant;
-                let rows = if budgeted {
-                    let Some(len) = self.partition.stream_queue.ready(coord) else {
-                        continue;
-                    };
-                    let len = self.spawn_count(coord, detail, len);
-                    // A single large cell may consume a whole frame to avoid starvation.
-                    if (committed > 0
-                        && stats.committed_entities as usize + len > cfg.max_spawns_per_frame)
-                        || !self.has_room(coord, len)
-                    {
-                        continue;
-                    }
-                    stats.prepared_chunks += 1;
-                    self.partition.stream_queue.take(coord)?
-                } else {
-                    let rows = self.partition.blueprints[&coord].read(coord, detail)?;
-                    anyhow::ensure!(
-                        self.has_room(coord, self.spawn_count(coord, detail, rows.len())),
-                        "no space for chunk {coord:?}"
-                    );
-                    rows
-                };
-                // All data and arena capacity are guaranteed before retiring the old proxy.
-                self.retire_blocks(coord, true);
-                self.ensure_chunk(coord, desired).residency = desired;
-                for (index, mut d) in rows.into_iter().enumerate() {
-                    if self
-                        .partition
-                        .promoted
-                        .get(&coord)
-                        .and_then(|m| m.get(&(detail, index)))
-                        .is_some_and(|&id| self.is_alive(id))
-                    {
-                        continue;
-                    }
-                    stats.committed_entities += 1;
-                    d.tags.insert(EntityTags::SPATIALLY_LOADED);
-                    if desired == ProxyOnly {
-                        d.tags.insert(EntityTags::HLOD_PROXY);
-                    }
-                    apply_residency_tags(&mut d.tags, desired == ActiveSim);
-                    let phys = d.tags.contains(EntityTags::PHYSICS_ACTIVE);
-                    let id = self.spawn_inner(d, Some(coord))?;
-                    self.registry.locations[id.index as usize].source_row = index as u32;
-                    if phys {
-                        self.activity.entered_active_physics.push(id);
-                    }
+                if !self.commit_layer(coord, desired, &mut stats, budgeted.then_some(start))? {
+                    continue;
                 }
+                stats.prepared_chunks += u32::from(budgeted);
                 if desired > current {
                     stats.chunks_loaded_this_frame += 1;
                 } else {
@@ -320,6 +413,8 @@ impl World {
                 ChunkResidency::Unloaded => {}
             }
         }
+        stats.pending_builds = u32::from(self.partition.building.is_some());
+        stats.pending_reads = self.partition.stream_queue.waiting() as u32;
         stats.total_entities = self.activity.entity_count;
         self.last_streaming_stats = stats;
         Ok(stats)

@@ -5,7 +5,7 @@ use glam::{DVec3, Vec3};
 use serde::Deserialize;
 use std::f64::consts::{PI, TAU};
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Key {
     t: f32,
@@ -13,7 +13,7 @@ struct Key {
     target: Vec3,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraPath {
     pub tour_seconds: f32,

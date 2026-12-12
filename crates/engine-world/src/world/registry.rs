@@ -72,6 +72,18 @@ impl EntityRegistry {
         }
     }
 
+    // Hidden rows own an index but must fail every public generation check.
+    pub(super) fn reserve(&mut self) -> EntityId {
+        let id = self.allocate();
+        self.locations[id.index as usize].alive = false;
+        id
+    }
+    pub(super) fn cancel_reserved(&mut self, id: EntityId) {
+        let loc = &mut self.locations[id.index as usize];
+        debug_assert!(!loc.alive && loc.generation == id.generation);
+        loc.alive = true;
+        self.retire(id);
+    }
     pub(super) fn retire(&mut self, id: EntityId) {
         let entry = &mut self.locations[id.index as usize];
         debug_assert!(entry.alive && entry.generation == id.generation);

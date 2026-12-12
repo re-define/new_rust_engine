@@ -318,6 +318,21 @@ impl World {
         result
     }
 
+    fn make_row(id: EntityId, desc: &EntitySpawnDesc, origin: DVec3) -> EntityRowData {
+        let local_pos = (desc.world_position - origin).as_vec3();
+        EntityRowData {
+            id,
+            tags: desc.tags,
+            transform: Transform::from_trs(local_pos, desc.rotation, desc.scale),
+            bounds: [0.0, 0.0, 0.0, desc.bounds_radius],
+            mesh: desc.mesh,
+            material: desc.material,
+            skeleton: desc.skeleton,
+            physics_proxy: desc.physics_proxy,
+            tint: desc.tint,
+        }
+    }
+
     fn allocate_row(
         &mut self,
         id: EntityId,
@@ -332,18 +347,7 @@ impl World {
         } else {
             authored.unwrap_or_else(|| self.chunk_coord_for_pos(desc.world_position))
         };
-        let local_pos = (desc.world_position - self.chunk_origin(chunk_coord)).as_vec3();
-        let row = EntityRowData {
-            id,
-            tags: desc.tags,
-            transform: Transform::from_trs(local_pos, desc.rotation, desc.scale),
-            bounds: [0.0, 0.0, 0.0, desc.bounds_radius],
-            mesh: desc.mesh,
-            material: desc.material,
-            skeleton: desc.skeleton,
-            physics_proxy: desc.physics_proxy,
-            tint: desc.tint,
-        };
+        let row = Self::make_row(id, &desc, self.chunk_origin(chunk_coord));
         let (bid, ridx) = if is_persistent {
             let location = Self::insert_into_chunk_blocks(
                 &mut self.spatial.arena,

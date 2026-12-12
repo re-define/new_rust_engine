@@ -139,14 +139,14 @@ impl SceneBuilder<'_> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExternalChunk {
     coord: [i32; 2],
     file: PathBuf,
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
@@ -287,6 +287,39 @@ impl<S> ScenePackage<S> {
     pub fn sample_camera(&self, progress: f32) -> (DVec3, DVec3) {
         let (eye, target) = self.camera().sample(progress);
         ((self.adjust_eye)(eye), target)
+    }
+
+    /// Export the current registered sources, never the simulated live rows.
+    /// Publish the manifest last so an incomplete cook cannot be discovered.
+    pub fn cook_cells(mut self, world: &World, out: &Path, npcs: usize) -> Result<usize> {
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir(out)
+            .with_context(|| format!("create new package {}", out.display()))?;
+        self.manifest.chunks.clear();
+        self.manifest.npcs = npcs;
+        let mut cells: Vec<_> = world.blueprints().iter().collect();
+        cells.sort_unstable_by_key(|(c, _)| (c.z, c.x));
+        for (&coord, source) in cells {
+            ensure!(coord.y == 0, "cannot cook a non-horizontal partition");
+            let file = PathBuf::from(format!("cell_{}_{}.wcell", coord.x, coord.z));
+            let bp = engine_world::ChunkBlueprint {
+                coord,
+                proxy_entities: source.read(coord, false)?,
+                detail_entities: source.read(coord, true)?,
+            };
+            let dst = std::fs::File::create_new(out.join(&file))?;
+            bp.write_binary(std::io::BufWriter::new(dst))?;
+            self.manifest.chunks.push(ExternalChunk {
+                coord: [coord.x, coord.z],
+                file,
+            });
+        }
+        self.manifest.validate()?;
+        let mut manifest = std::fs::File::create_new(out.join("scene.json"))?;
+        serde_json::to_writer_pretty(&mut manifest, &self.manifest)?;
+        Ok(self.manifest.chunks.len())
     }
 
     /// Each load gets a fresh world. A failed build drops the incomplete runtime.

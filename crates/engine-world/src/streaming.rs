@@ -2,6 +2,7 @@
 //! Distant chunks only instantiate lightweight HLOD/CLOD root proxies (zero physics/animation cost);
 //! near chunks activate full Mover, UAF animation, and Rapier3D physics.
 
+mod cell;
 use crate::world::EntitySpawnDesc;
 use glam::{DVec3, IVec3};
 
@@ -26,7 +27,7 @@ pub enum ChunkResidency {
     ActiveSim = 3,
 }
 
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StreamingConfig {
     pub chunk_size_m: f32,
@@ -35,7 +36,9 @@ pub struct StreamingConfig {
     pub proxy_radius_m: f32,
     pub ring_hysteresis_m: f32,
     pub migration_hysteresis_m: f32,
-    /// A transition is atomic. A single oversized chunk may use the whole frame.
+    /// Concurrent file reads and layer decoders per world.
+    pub io_workers: usize,
+    /// Bound transitions and hidden entity construction independently.
     pub max_transitions_per_frame: usize,
     pub max_spawns_per_frame: usize,
     pub commit_budget_ms: f32,
@@ -55,6 +58,7 @@ impl Default for StreamingConfig {
             proxy_radius_m: 1800.0,
             ring_hysteresis_m: 28.0,
             migration_hysteresis_m: 1.0,
+            io_workers: 4,
             max_transitions_per_frame: 24,
             max_spawns_per_frame: 2048,
             commit_budget_ms: 1.5,
@@ -98,7 +102,8 @@ impl StreamingConfig {
             "streaming hysteresis must be nonnegative"
         );
         anyhow::ensure!(
-            self.max_transitions_per_frame > 0
+            (1..=32).contains(&self.io_workers)
+                && self.max_transitions_per_frame > 0
                 && self.max_spawns_per_frame > 0
                 && self.commit_budget_ms.is_finite()
                 && self.commit_budget_ms > 0.
@@ -132,6 +137,9 @@ pub struct StreamingStats {
     pub deferred_transitions: u32,
     pub committed_entities: u32,
     pub prepared_chunks: u32,
+    pub staged_entities: u32,
+    pub pending_builds: u32,
+    pub pending_reads: u32,
 }
 
 /// Simulation drives physics. View and predicted view only request render content.
@@ -190,7 +198,7 @@ impl StreamSources {
 }
 
 use anyhow::{Context, Result, ensure};
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug)]
@@ -209,39 +217,39 @@ impl ChunkSource {
                     bp.proxy_entities.clone()
                 }
             }
-            Self::File(path) => {
-                let bytes =
-                    std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-                let bp: ChunkBlueprint = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("decoding {}", path.display()))?;
-                ensure!(
-                    bp.coord == coord,
-                    "chunk coordinate mismatch in {}",
-                    path.display()
-                );
-                if detail {
-                    bp.detail_entities
-                } else {
-                    bp.proxy_entities
-                }
-            }
+            Self::File(path) => cell::read(path, coord, detail)
+                .with_context(|| format!("loading {} ({coord:?})", path.display()))?,
         };
-        for row in &rows {
-            ensure!(
-                row.world_position.is_finite()
-                    && row.rotation.is_normalized()
-                    && row.scale.is_finite()
-                    && row.bounds_radius.is_finite()
-                    && !row.tags.contains(engine_core::EntityTags::PERSISTENT)
-                    && !row.light.as_ref().is_some_and(|l| l.kind.is_infinite()),
-                "invalid spatial entity in {coord:?}"
-            );
-        }
+        validate_rows(coord, &rows)?;
         Ok(rows)
     }
 }
 
+fn validate_rows(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
+    for row in rows {
+        ensure!(
+            row.world_position.is_finite()
+                && row.rotation.is_normalized()
+                && row.scale.is_finite()
+                && row.bounds_radius.is_finite()
+                && !row.tags.contains(engine_core::EntityTags::PERSISTENT)
+                && !row.light.as_ref().is_some_and(|l| l.kind.is_infinite()),
+            "invalid spatial entity in {coord:?}"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Ticket(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 struct Pending {
+    _cancel: Ticket,
     requested: bool,
     ticket: u64,
     detail: bool,
@@ -249,6 +257,7 @@ struct Pending {
 }
 
 struct Job {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
     coord: IVec3,
     ticket: u64,
     detail: bool,
@@ -361,19 +370,27 @@ impl StreamIndex {
 const MAX_PENDING: usize = 32;
 
 impl Loader {
-    fn start() -> Result<Self> {
+    fn start(workers: usize) -> Result<Self> {
         let (jobs, rx) = bounded::<Job>(MAX_PENDING);
-        let (tx, results) = unbounded();
-        std::thread::Builder::new()
-            .name("engine-world-streaming".into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let rows = job.source.read(job.coord, job.detail);
-                    if tx.send((job.coord, job.ticket, rows)).is_err() {
-                        break;
+        let (tx, results) = bounded(MAX_PENDING);
+        for n in 0..workers {
+            let rx = rx.clone();
+            let tx = tx.clone();
+            std::thread::Builder::new()
+                .name(format!("world-io-{n}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let cancelled = || job.cancelled.load(std::sync::atomic::Ordering::Acquire);
+                        if cancelled() {
+                            continue;
+                        }
+                        let rows = job.source.read(job.coord, job.detail);
+                        if !cancelled() && tx.send((job.coord, job.ticket, rows)).is_err() {
+                            break;
+                        }
                     }
-                }
-            })?;
+                })?;
+        }
         Ok(Self { jobs, results })
     }
 }
@@ -387,6 +404,9 @@ pub(crate) struct StreamQueue {
 }
 
 impl StreamQueue {
+    pub fn waiting(&self) -> usize {
+        self.pending.values().filter(|p| p.rows.is_none()).count()
+    }
     pub fn drain(&mut self) {
         if let Some(loader) = &self.loader {
             for (coord, ticket, rows) in loader.results.try_iter() {
@@ -405,7 +425,13 @@ impl StreamQueue {
         }
     }
 
-    pub fn request(&mut self, coord: IVec3, detail: bool, source: &ChunkSource) -> Result<()> {
+    pub fn request(
+        &mut self,
+        coord: IVec3,
+        detail: bool,
+        source: &ChunkSource,
+        workers: usize,
+    ) -> Result<()> {
         if let Some(p) = self.pending.get_mut(&coord) {
             if p.detail == detail {
                 p.requested = true;
@@ -417,11 +443,13 @@ impl StreamQueue {
             return Ok(());
         }
         if self.loader.is_none() {
-            self.loader = Some(Loader::start()?);
+            self.loader = Some(Loader::start(workers)?);
         }
         self.ticket = self.ticket.wrapping_add(1);
         let ticket = self.ticket;
+        let cancel = Ticket::default();
         let job = Job {
+            cancelled: Arc::clone(&cancel.0),
             coord,
             ticket,
             detail,
@@ -432,6 +460,7 @@ impl StreamQueue {
                 self.pending.insert(
                     coord,
                     Pending {
+                        _cancel: cancel,
                         ticket,
                         detail,
                         rows: None,
@@ -464,5 +493,32 @@ impl StreamQueue {
             .remove(&coord)
             .and_then(|p| p.rows)
             .expect("ready checked before commit")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn late_results_cannot_replace_a_new_request() -> Result<()> {
+        let (jobs, rx) = bounded(4);
+        let (tx, results) = bounded(4);
+        let mut queue = StreamQueue {
+            loader: Some(Loader { jobs, results }),
+            ..Default::default()
+        };
+        let src = ChunkSource::Memory(Arc::new(Default::default()));
+        let coord = IVec3::Z;
+        queue.request(coord, true, &src, 2)?;
+        let old = rx.recv()?;
+        queue.cancel(coord);
+        assert!(old.cancelled.load(std::sync::atomic::Ordering::Acquire));
+        queue.request(coord, true, &src, 2)?;
+        let current = rx.recv()?;
+        tx.send((coord, current.ticket, Ok(vec![Default::default()])))?;
+        tx.send((coord, old.ticket, Err(anyhow::anyhow!("stale"))))?;
+        queue.drain();
+        assert_eq!(queue.take(coord)?.len(), 1);
+        Ok(())
     }
 }

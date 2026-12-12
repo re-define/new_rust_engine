@@ -88,6 +88,7 @@ pub(super) fn run_benchmark(
     let mut poses = 0u64;
     let mut agents = [0usize; 7];
     let mut pages = [0_usize; 4];
+    let (mut peak_rows, mut staged, mut peak_reads, mut building_frames) = (0u32, 0u64, 0u32, 0u32);
     let (mut reused, mut prepared, mut max_deferred) = (0u64, 0u64, 0u32);
     let mut sum_gt = 0.0f64;
     let mut sum_rt = 0.0f64;
@@ -227,7 +228,12 @@ pub(super) fn run_benchmark(
         {
             *sum += value;
         }
-        prepared += engine.world.last_streaming_stats.prepared_chunks as u64;
+        let stream = engine.world.last_streaming_stats;
+        peak_rows = peak_rows.max(stream.committed_entities);
+        staged += u64::from(stream.staged_entities);
+        peak_reads = peak_reads.max(stream.pending_reads);
+        building_frames += stream.pending_builds;
+        prepared += stream.prepared_chunks as u64;
         max_deferred = max_deferred.max(engine.world.last_streaming_stats.deferred_transitions);
         sum_migrations += engine.world.last_streaming_stats.migrations_this_frame as u64;
         sum_chunks_loaded += engine.world.last_streaming_stats.chunks_loaded_this_frame as u64;
@@ -317,6 +323,10 @@ pub(super) fn run_benchmark(
     println!(
         "Agent sets      : full/reduced/background/dormant, checked/cold/background ticks per frame {:.1?}",
         agents.map(|v| v as f64 / frames as f64)
+    );
+    println!(
+        "World streaming : workers {} | peak reads {peak_reads} | peak rows {peak_rows}/{} | staged {staged} | unfinished build frames {building_frames}",
+        sc.io_workers, sc.max_spawns_per_frame
     );
     println!(
         "World cache     : Static items reused {}/f | async chunks {prepared} | peak deferred {max_deferred} | pending {}",
