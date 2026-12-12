@@ -69,7 +69,7 @@ fn install(scene: &mut SceneBuilder<'_>) {
 
 1. [Runtime](../crates/engine-runtime/src/runtime.rs) 收取上一份物理输出。模拟位置写回 World，显示插值进入临时表。
 2. [分区](../crates/engine-world/src/world/partition.rs) 先处理脏迁移，再按最近模拟中心和当前、预测视点决定目标。已驻留集合也进入候选，确保大跳转能卸载旧区域。
-3. 提交场景系统后，`AgentActivity` 重建池下标并统一角色、物理和动画启停。`AgentPart` 标记随角色销毁的外观实体。普通父子链接只表示关系。
+3. 提交场景系统后，`AgentSets` 按需修复池下标，`AgentActivity` 统一角色、物理和动画启停。`AgentPart` 标记随角色销毁的外观实体。普通父子链接只表示关系。
 4. `BodyBindings` 汇总进入、离开和资产重试。未到达查询快照的新碰撞层会阻止角色提前迈步。Mover 更新根位置，物理后端接收运动学目标。
 5. UAF 求值后，`BoneCollider` 根据源姿态更新运动学骨骼或驱动动力学关节。混合结果写显示矩阵。完成后再迁移当帧移动实体、发送物理包并提取快照。
 
@@ -84,7 +84,7 @@ fn install(scene: &mut SceneBuilder<'_>) {
 | Background | 保留位置和速度，撤销碰撞体 | 在预取范围内按模拟时间约 4 Hz 调用 `AgentBehavior::background`。默认空操作，游戏可在行为对象中更新计划。 |
 | Dormant | 撤销碰撞体 | 超出范围或 `enabled=false`，冻结姿态与行为 |
 
-`EngineRuntime::npcs()` 提供只读切片，`agent(id)` 校验代次和槽号。调度时按槽位有序借用互斥的控制器和 UAF 实例，首帧无姿态的远处角色单独补一次显示姿态。显示阶段还会为所有有姿态的角色打包蒙皮切片。骨骼绑定变化时重建归属，否则按角色活动变化与物理事件同步。`agent_counts()` 可读取各层数量，Highpass 的 `Agent sets` 行输出各层及复查、冷启动和后台更新的帧均值。
+`EngineRuntime::npcs()` 提供只读切片，`agent(id)` 校验代次和槽号。调度时按槽位有序借用互斥的控制器和 UAF 实例，首帧无姿态的远处角色单独补一次显示姿态。显示阶段还会为所有有姿态的角色打包蒙皮切片。`SkinSlices` 通过稀疏页定位当帧稠密行，核对代次后读取角色或部件的矩阵范围。骨骼绑定变化时重建归属，否则按角色活动变化与物理事件同步。`agent_counts()` 可读取各层数量，Highpass 的 `Agent sets` 行输出各层及复查、冷启动和后台更新的帧均值。
 
 [RenderWorld](../crates/engine-render-core/src/snapshot/extract.rs) 持有独立的 `RenderComponent` 游标和静态页。新增、修改和移除只使关联块重新提取。可见性、网格和材质变化会中断运动历史，已有覆盖的染色与投影变化保留历史。显式网格优先于组合体。灯光独立打包，隐藏外观不会自动关灯。
 
@@ -95,6 +95,8 @@ fn install(scene: &mut SceneBuilder<'_>) {
 `set_simulation_origins` 替换所有额外中心，空切片清除它们。`EngineRuntime.simulation_origin` 是主模拟中心的可选覆盖，默认跟随镜头。所有中心都在同一世界中计算 XZ 距离并使用退出迟滞。多中心仍共用一套单精度 Rapier 求解器和一个浮动原点，不能保证相隔很远的模拟岛同时具有近原点精度。CPU 分区和 GPU 页缓存分别管理。Highpass 的蓝图在建场时生成，外部分区文件路径另见[场景加载](scenes.md)。
 
 ## 验证
+
+[角色集合与分区实测](highpass-p45.md) 记录休眠索引、跨区、文件加载与大分区发布结果。
 
 ```powershell
 cargo test --locked -p engine-world -p engine-runtime -p engine-render-core

@@ -57,13 +57,13 @@ New-Item -ItemType Directory -Force -Path target/measurements
 & $studio --scene highpass --bake-dags
 ```
 
-`--assets` 指定资源根目录，`--npcs 0` 可关闭场景默认的人群。内部尺寸至少 16×16，MP4 的宽高还需为偶数。视频默认 30 秒、每秒 30 帧。省略场景运行 `--bake-dags` 会处理全部已发现场景。
+`--cook-cells <新目录>` 导出可加载的[二进制分区包](docs/scenes.md)。`--assets` 指定资源根目录，`--npcs 0` 可关闭场景默认的人群。内部尺寸至少 16×16，MP4 的宽高还需为偶数。视频默认 30 秒、每秒 30 帧。省略场景运行 `--bake-dags` 会处理全部已发现场景。
 
 ## 开发导航
 
 - [模块运行手册](docs/modules.md) 列出全部工作区包、依赖方向和源码入口。
 - [场景与模拟](docs/scenes.md) 说明场景包、分区流送、物理和动画如何协作。
-- [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。参见 [Highpass 重构对照](docs/highpass-p03.md)。
+- [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。参见 [P0 到 P3 对照](docs/highpass-p03.md) 与 [P4、P5 角色和分区实测](docs/highpass-p45.md)。
 - [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。
 - [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。
 - [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。

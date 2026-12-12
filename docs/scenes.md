@@ -53,7 +53,22 @@
 }
 ```
 
-两组数组承载 `EntitySpawnDesc`。示例是空分区。坐标不匹配在读取文件时返回错误，同一清单不能重复声明坐标。场景构建器和清单应分开管理各自的坐标，后注册的来源会替换旧来源。
+两组数组承载 `EntitySpawnDesc`。示例是空分区。坐标不匹配在读取文件时返回错误，同一清单不能重复声明坐标。构建器先注册内存来源，清单后注册，重合坐标使用清单中的文件。
+
+## 二进制分区
+
+在仓库根目录构建 Studio。下例生成一个新的目录，原有清单保持不变。输出路径已存在时需指定另一个目录。
+
+```powershell
+cargo build --release --locked -p citadel-studio
+$studio = "target/release/citadel-studio.exe"
+& $studio --scene highpass --cook-cells target/highpass-cooked
+& $studio --scene target/highpass-cooked --npcs 500 --width 1280 --height 720 --benchmark 600
+```
+
+1. `ScenePackage::cook_cells` 从已注册的蓝图或文件读取两层，按 Z、X 顺序写出 `.wcell` 文件，最后生成 `scene.json`。Highpass 共 240 个分区。该命令通过离屏运行时创建场景，需要 Vulkan 和原场景资产。加载时原构建器仍负责建立资产、角色与行为，因此 Highpass 的建场过程还会生成一次内存蓝图。
+2. [文件格式](../crates/engine-world/src/streaming/cell.rs) 使用 48 字节小端文件头。前 8 字节为 `NRECell` 和零字节，接下来是 `u32` 版本号及三个 `i32` 坐标。代理与细节层各有 `u64` 字节数和 `u32` CRC32。两段载荷分别按 Postcard 编码。加载一层时仅校验和解码该层，单层最多 512 MiB。实体或嵌套类型改变编码结构时应升级版本并重新烘焙。
+3. 文件中的资源引用沿用构建器注册的 `AssetId`。导出内容是分区来源，运行中修改的实体状态、控制器和外部资产不在文件内。使用同一个构建器和匹配的资产版本。现有 JSON 分区仍可加载。
 
 ## 驻留与更新
 
@@ -66,7 +81,9 @@
 | `ProxyOnly` | 到视点或预测位置不超过 1800 米 | 代理层 |
 | `Unloaded` | 其余情况 | 释放场景分层数据，保留来源 |
 
-- `World::stream_frame` 使用异步准备和主线程提交。默认每帧目标为 24 次转换、2048 个实体、1.5 ms 提交时间。整块切换可能超过单帧目标，避免把一个分区拆成半成品。检查 `deferred_transitions` 和 `committed_entities` 判断是否积压。
+- `World::stream_frame` 使用异步准备与主线程提交。`streaming.io_workers` 默认为 4，支持 1 到 32。每个工作线程都能读取、解码和验证独立分区。请求队列、完成队列及待处理坐标表各有 32 个槽位。早已取消的请求可在读取前跳过，读盘中取消时丢弃结果。主线程还会检查票号，防止迟到的旧结果覆盖新来源。
+- 默认每帧最多完成 24 次状态切换，构建 2048 行，目标提交时间 1.5 ms。Highpass 覆盖成 16 次和 768 行。分区行数超过 256 或一帧行上限时启动[隐藏构建](../crates/engine-world/src/world/partition/build.rs)。每个 World 同时最多一个隐藏构建，其他小分区仍可使用剩余预算。等待期间旧代理继续渲染，预留的实体无法被查询，也不向物理线程提交。完成后一次替换层级。取消时回收块和预留 ID。
+- `committed_entities` 统计本次构建行数，包含尚未发布的 `staged_entities`。`pending_reads` 是尚未得到结果的请求数，`pending_builds` 是未完成构建数，`deferred_transitions` 统计未达目标的状态变化。构建行数有硬上限，时间按批次检查。最终发布、旧层退役以及资源分配可能超过时间目标。
 - 默认预测时间为 0.2 秒，预测距离限制为一个分区。`simulation_origin` 可让离开角色的镜头继续保留角色附近的模拟。同步模式使用当前视点作为预测点，仍保留独立的模拟中心。
 - `World::stream_sync` 用于显式指定来源的同步加载。`update_streaming(position)` 将视点、预测点和主模拟中心设到同一点，可用于初始化。捕获时的同步分区加载不会强制所有 GPU 虚拟页立刻驻留。
 - 场景分层数据与运行时生成的实体分开管理。蓝图中的可移动对象首次跨区后转为运行时对象。它仍按自身位置切换模拟，原分区重载时会跳过对应的蓝图行。直接生成的常驻对象由场景控制。

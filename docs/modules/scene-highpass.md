@@ -13,6 +13,10 @@
 3. 三道障碍位于 Z 等于 −3、6 和 17 米处，分别触发单跳、二段跳和翻越请求。首名角色绑定一对手臂碰撞体，其中一个由动画跟随，另一个通过关节驱动并按 0.32 权重混入姿态。
 4. 两盏吊灯由固定锚点与动态球关节连接。用 `insert_bundle` 一次挂载 `JointLink`、`Beacon` 和 `RenderComponent`。默认 `PreSimulation` 阶段先写入信标相位，灯光强度和外观染色两个系统可共享读取相位。自由滚动的球提供真实接触，碰撞冲量进入动画反馈。
 
+## 文件流送验证
+
+用 `--scene highpass --cook-cells target/highpass-cooked` 导出 240 个来源。加载生成的目录时，清单中的分区替换构建器生成的同坐标内存蓝图，路线、骨架和灯光仍由 Highpass 负责。用 `--scene target/highpass-cooked --npcs 500 --benchmark 600` 观察 `Agent sets` 和 `World streaming`。完整对照见[压力测试](../highpass-p45.md)。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
