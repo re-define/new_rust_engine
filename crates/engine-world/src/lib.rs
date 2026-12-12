@@ -5,7 +5,9 @@
 
 pub mod block_soa;
 pub mod ecs;
-pub use ecs::{Commands, Component, Schedule, SystemContext};
+pub use ecs::{
+    Bundle, Commands, Component, ComponentTicks, Phase, Schedule, SystemContext, SystemId,
+};
 pub mod light;
 pub mod scene_graph;
 pub mod streaming;

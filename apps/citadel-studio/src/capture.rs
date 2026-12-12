@@ -201,8 +201,8 @@ pub(super) fn run_video_capture(
         t_boot.elapsed().as_secs_f32(),
         engine.render_thread.device_name,
         engine.world.last_streaming_stats.total_entities,
-        engine.world.arena.used_blocks_count(),
-        engine.world.arena.total_blocks(),
+        engine.world.arena().used_blocks_count(),
+        engine.world.arena().total_blocks(),
     );
 
     if let Some(dir) = keyframes_dir {
@@ -596,7 +596,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
                 .all(|m| m.is_finite())
         );
     }
-    let parts: Vec<_> = engine.world.scene_graph.children(actor).collect();
+    let parts: Vec<_> = engine.world.children(actor).collect();
     assert_eq!(parts.len(), 3);
     engine.world.despawn(actor);
     for _ in 0..3 {

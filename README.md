@@ -63,7 +63,7 @@ New-Item -ItemType Directory -Force -Path target/measurements
 
 - [模块运行手册](docs/modules.md) 列出全部工作区包、依赖方向和源码入口。
 - [场景与模拟](docs/scenes.md) 说明场景包、分区流送、物理和动画如何协作。
-- [世界分区与 ECS](docs/world-ecs.md) 给出场景系统示例、实体生命周期、渲染快照与多中心模拟策略。
+- [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。参见 [Highpass 重构对照](docs/highpass-p03.md)。
 - [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。
 - [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。
 - [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。

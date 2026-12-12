@@ -1,0 +1,222 @@
+//! Spatial block allocation and migration. ECS rows never move with spatial rows.
+use super::*;
+pub(super) struct SpatialStore {
+    pub(super) arena: WorldMemoryArena,
+    pub(super) chunks: HashMap<IVec3, SpatialChunk>,
+    pub(super) persistent: SpatialChunk,
+    pub(super) persistent_positions: HashMap<EntityId, DVec3>,
+    pub(super) migration_dirty: HashSet<EntityId>,
+    next_chunk_slot: u32,
+}
+impl SpatialStore {
+    pub(super) fn new(arena_mib: u32) -> Result<Self> {
+        Ok(Self {
+            arena: WorldMemoryArena::with_megabytes(arena_mib)?,
+            chunks: HashMap::new(),
+            persistent: SpatialChunk::new(
+                IVec3::ZERO,
+                PERSISTENT_CHUNK_SLOT,
+                ChunkResidency::ActiveSim,
+            ),
+            migration_dirty: HashSet::new(),
+            persistent_positions: HashMap::new(),
+            next_chunk_slot: 1,
+        })
+    }
+}
+
+impl World {
+    pub(super) fn ensure_chunk(
+        &mut self,
+        coord: IVec3,
+        default_residency: ChunkResidency,
+    ) -> &mut SpatialChunk {
+        let next_slot = &mut self.spatial.next_chunk_slot;
+        self.spatial.chunks.entry(coord).or_insert_with(|| {
+            let slot = *next_slot;
+            *next_slot += 1;
+            SpatialChunk::new(coord, slot, default_residency)
+        })
+    }
+
+    pub(super) fn insert_into_chunk_blocks(
+        arena: &mut WorldMemoryArena,
+        chunk: &mut SpatialChunk,
+        row: EntityRowData,
+        owner: u32,
+    ) -> Result<(BlockId, u16)> {
+        // Find a block with spare capacity, or borrow a fresh 64 KiB block in O(1)
+        for &bid in &chunk.blocks {
+            let header = arena.header(bid);
+            if header.archetype_id != owner || header.count == header.capacity {
+                continue;
+            }
+            let bytes = arena.block_bytes_mut(bid);
+            if let Some(ridx) = block_soa::push_row(bytes, row) {
+                return Ok((bid, ridx));
+            }
+        }
+        let bid = arena
+            .alloc_block(chunk.slot_id, owner, BLOCK_ENTITY_CAPACITY as u16)
+            .ok_or_else(|| {
+                anyhow::anyhow!("WorldMemoryArena exhausted (all 64 KiB blocks in use)")
+            })?;
+        chunk.blocks.push(bid);
+        let ridx = block_soa::push_row(arena.block_bytes_mut(bid), row)
+            .expect("fresh 64 KiB block has capacity");
+        Ok((bid, ridx))
+    }
+
+    pub(super) fn insert_spatial_row(
+        &mut self,
+        coord: IVec3,
+        row: EntityRowData,
+        owner: u32,
+    ) -> Result<(BlockId, u16)> {
+        use std::collections::hash_map::Entry;
+        match self.spatial.chunks.entry(coord) {
+            Entry::Occupied(mut entry) => {
+                Self::insert_into_chunk_blocks(&mut self.spatial.arena, entry.get_mut(), row, owner)
+            }
+            Entry::Vacant(entry) => {
+                let initial = if self.partition.blueprints.contains_key(&coord) {
+                    ChunkResidency::Unloaded
+                } else {
+                    ChunkResidency::ActiveSim
+                };
+                let mut chunk = SpatialChunk::new(coord, self.spatial.next_chunk_slot, initial);
+                // Do not publish a phantom cell when the arena is exhausted.
+                let location = Self::insert_into_chunk_blocks(
+                    &mut self.spatial.arena,
+                    &mut chunk,
+                    row,
+                    owner,
+                )?;
+                self.spatial.next_chunk_slot += 1;
+                entry.insert(chunk);
+                Ok(location)
+            }
+        }
+    }
+
+    pub(super) fn release_empty_block(&mut self, loc: EntityLocation) {
+        if self.spatial.arena.header(loc.block_id).count != 0 {
+            return;
+        }
+        if loc.persistent {
+            self.spatial
+                .persistent
+                .blocks
+                .retain(|id| *id != loc.block_id);
+        } else if let Some(chunk) = self.spatial.chunks.get_mut(&loc.chunk_coord) {
+            chunk.blocks.retain(|id| *id != loc.block_id);
+            if chunk.blocks.is_empty()
+                && (chunk.residency == ChunkResidency::Unloaded
+                    || !self.partition.blueprints.contains_key(&loc.chunk_coord))
+            {
+                self.spatial.chunks.remove(&loc.chunk_coord);
+            }
+        }
+        self.spatial.arena.free_block(loc.block_id);
+    }
+
+    /// Only transforms written since the previous migration barrier can have crossed a boundary.
+    pub fn collect_migrations(&self) -> Vec<MigrationRequest> {
+        let mut requests = Vec::new();
+        let size = self.config.chunk_size_m;
+        let h = self.config.migration_hysteresis_m;
+        for &entity in &self.spatial.migration_dirty {
+            let Some(row) = self.get_row(entity) else {
+                continue;
+            };
+            if !row.tags.contains(EntityTags::MOVABLE) {
+                continue;
+            }
+            let p = row.transform.pos();
+            if p.x >= -h && p.x < size + h && p.z >= -h && p.z < size + h {
+                continue;
+            }
+            let from_chunk = self.registry.locations[entity.index as usize].chunk_coord;
+            let position = self.chunk_origin(from_chunk) + p.as_dvec3();
+            let to_chunk = self.chunk_coord_for_pos(position);
+            if to_chunk != from_chunk {
+                requests.push(MigrationRequest {
+                    entity,
+                    from_chunk,
+                    to_chunk,
+                    new_local_pos: (position - self.chunk_origin(to_chunk)).as_vec3(),
+                });
+            }
+        }
+        requests.sort_unstable_by_key(|m| m.entity.index);
+        requests
+    }
+
+    pub fn migrate_dirty(&mut self) -> Result<u32> {
+        let requests = self.collect_migrations();
+        let moved = self.flush_migrations(&requests)?;
+        self.spatial.migration_dirty.clear();
+        Ok(moved)
+    }
+
+    /// Execute deferred cross-chunk migrations atomically in a GT sync point:
+    /// 1) Read source SoA row, 2) Write into destination chunk's 64 KiB block with updated local pos,
+    /// 3) Update `EntityLocationTable`, 4) Swap-remove source block (zero holes!),
+    /// 5) Return empty source blocks if needed. All external `EntityId` handles stay 100% valid.
+    pub fn flush_migrations(&mut self, requests: &[MigrationRequest]) -> Result<u32> {
+        let mut migrated = 0u32;
+        for req in requests {
+            if !self.is_alive(req.entity) {
+                continue;
+            }
+            let src_loc = self.registry.locations[req.entity.index as usize];
+            if src_loc.persistent || src_loc.chunk_coord != req.from_chunk {
+                continue;
+            }
+
+            let mut row = block_soa::read_row(
+                self.spatial.arena.block_bytes(src_loc.block_id),
+                src_loc.row_index as usize,
+            );
+            row.transform.position = req.new_local_pos.to_array();
+
+            let (dst_bid, dst_row) = self.insert_spatial_row(req.to_chunk, row, 0)?;
+
+            if self.spatial.arena.header(src_loc.block_id).archetype_id == AUTHORED {
+                let detail =
+                    self.spatial.chunks[&req.from_chunk].residency >= ChunkResidency::LoadedDormant;
+                let slot = (detail, src_loc.source_row as usize);
+                self.partition
+                    .promoted
+                    .entry(req.from_chunk)
+                    .or_default()
+                    .insert(slot, req.entity);
+                self.insert_component(
+                    req.entity,
+                    PromotedActor {
+                        source: req.from_chunk,
+                        slot,
+                    },
+                );
+            }
+            // Swap-remove from source 64 KiB block
+            let moved_tail = block_soa::swap_remove_row(
+                self.spatial.arena.block_bytes_mut(src_loc.block_id),
+                src_loc.row_index as usize,
+            );
+            if let Some(tail_id) = moved_tail {
+                self.registry.locations[tail_id.index as usize].row_index = src_loc.row_index;
+            }
+
+            self.release_empty_block(src_loc);
+            // Update migrated entity's indirection entry
+            let loc = &mut self.registry.locations[req.entity.index as usize];
+            loc.chunk_coord = req.to_chunk;
+            loc.block_id = dst_bid;
+            loc.row_index = dst_row;
+            migrated += 1;
+        }
+        self.last_streaming_stats.migrations_this_frame = migrated;
+        Ok(migrated)
+    }
+}

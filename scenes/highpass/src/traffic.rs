@@ -126,7 +126,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<(
                 ..Default::default()
             })?;
             if let Some(parent) = root {
-                engine.world().scene_graph.attach(id, parent);
+                engine.world().attach(id, parent);
                 engine
                     .world()
                     .insert_component(id, engine_runtime::AgentPart(parent));

@@ -11,6 +11,16 @@ pub struct EntityLocation {
     pub block_id: BlockId,
     pub row_index: u16,
     pub(super) source_row: u32,
+    // Optional ECS columns use their own swap-remove order, independent of spatial rows.
+    pub(crate) table: u32,
+    pub(crate) table_row: u32,
+}
+
+impl EntityLocation {
+    /// Zero means the entity only owns spatial columns.
+    pub fn archetype_row(&self) -> Option<(u32, u32)> {
+        (self.table != 0).then_some((self.table, self.table_row))
+    }
 }
 
 impl Default for EntityLocation {
@@ -23,13 +33,15 @@ impl Default for EntityLocation {
             block_id: BlockId::INVALID,
             row_index: 0,
             source_row: 0,
+            table: 0,
+            table_row: 0,
         }
     }
 }
 
 #[derive(Default)]
 pub struct EntityRegistry {
-    pub(super) locations: Vec<EntityLocation>,
+    pub(crate) locations: Vec<EntityLocation>,
     free_entity_indices: Vec<u32>,
 }
 
@@ -63,6 +75,7 @@ impl EntityRegistry {
     pub(super) fn retire(&mut self, id: EntityId) {
         let entry = &mut self.locations[id.index as usize];
         debug_assert!(entry.alive && entry.generation == id.generation);
+        debug_assert_eq!(entry.table, 0);
         entry.alive = false;
         entry.generation = entry.generation.wrapping_add(1).max(1);
         entry.block_id = BlockId::INVALID;

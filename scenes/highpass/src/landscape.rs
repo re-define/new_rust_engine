@@ -110,7 +110,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
     )?;
     let tags = T::VISIBLE | T::SPATIALLY_LOADED | T::CAST_SHADOW;
     let mut cells = BTreeMap::<(i32, i32), ChunkBlueprint>::new();
-    let size = engine.world().config.chunk_size_m;
+    let size = engine.world().config().chunk_size_m;
     let mut add = |row: EntitySpawnDesc, far: bool| {
         let c = engine_world::streaming::chunk_coord(row.world_position, size);
         let bp = cells.entry((c.z, c.x)).or_insert_with(|| ChunkBlueprint {

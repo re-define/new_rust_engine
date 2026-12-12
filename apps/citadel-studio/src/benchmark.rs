@@ -23,7 +23,7 @@ pub(super) fn run_benchmark(
     let (mut engine, mut light_rig) = packages::load_offscreen(&scene, assets_root, run)?;
     engine.render_config.page_budgets.shadow_job_limit = shadow_job_limit;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
-    let sc = engine.world.config;
+    let sc = engine.world.config();
     println!(
         "Scene built in {:.2}s | GPU: {} | {}x{} | Entities: {} | NPCs: {} | Blocks: {}/{}",
         t_boot.elapsed().as_secs_f32(),
@@ -32,8 +32,8 @@ pub(super) fn run_benchmark(
         height,
         engine.world.last_streaming_stats.total_entities,
         engine.npcs.len(),
-        engine.world.arena.used_blocks_count(),
-        engine.world.arena.total_blocks(),
+        engine.world.arena().used_blocks_count(),
+        engine.world.arena().total_blocks(),
     );
     println!(
         "Streaming Config: Chunk {:.0}m | ActiveSim (Phys+UAF) {:.0}m | FullDetail {:.0}m | ProxyHorizon {:.0}m | Chunks A:{} D:{} P:{} U:{}",
@@ -86,6 +86,7 @@ pub(super) fn run_benchmark(
     let t0 = Instant::now();
     let mut stages = [const { Vec::new() }; 8];
     let mut poses = 0u64;
+    let mut pages = [0_usize; 4];
     let (mut reused, mut prepared, mut max_deferred) = (0u64, 0u64, 0u32);
     let mut sum_gt = 0.0f64;
     let mut sum_rt = 0.0f64;
@@ -205,6 +206,14 @@ pub(super) fn run_benchmark(
         sum_contacts += out.contacts_this_frame as u64;
         poses += engine.evaluated_poses as u64;
         reused += engine.extraction_cache.reused_items as u64;
+        let stats = engine.extraction_cache.render_world.stats();
+        for (sum, value) in
+            pages
+                .iter_mut()
+                .zip([stats.created, stats.updated, stats.retired, stats.shared])
+        {
+            *sum += value;
+        }
         prepared += engine.world.last_streaming_stats.prepared_chunks as u64;
         max_deferred = max_deferred.max(engine.world.last_streaming_stats.deferred_transitions);
         sum_migrations += engine.world.last_streaming_stats.migrations_this_frame as u64;
@@ -296,6 +305,14 @@ pub(super) fn run_benchmark(
         "World cache     : Static items reused {}/f | async chunks {prepared} | peak deferred {max_deferred} | pending {}",
         reused / frames as u64,
         engine.world.last_streaming_stats.deferred_transitions
+    );
+    println!(
+        "RenderWorld     : Pages created {} | updated {} | retired {} | shared {:.1}/f | live {}",
+        pages[0],
+        pages[1],
+        pages[2],
+        pages[3] as f64 / frames as f64,
+        engine.extraction_cache.render_world.page_count()
     );
     for (label, mut samples) in [
         "Physics receive",

@@ -65,8 +65,7 @@ impl BodyBindings {
         !self.pending_cells.contains(&cell)
             && (!world.blueprints().contains_key(&cell)
                 || world
-                    .chunks
-                    .get(&cell)
+                    .chunk(cell)
                     .is_some_and(|c| c.residency == engine_world::ChunkResidency::ActiveSim))
     }
     pub fn sync(
@@ -530,7 +529,7 @@ mod tests {
         w.update_streaming(p)?;
         assert!(bindings.query_ready(&w, p, None));
         let owner = w.chunk_coord_for_pos(p);
-        let across = p + DVec3::X * f64::from(w.config.chunk_size_m);
+        let across = p + DVec3::X * f64::from(w.config().chunk_size_m);
         assert!(bindings.query_ready(&w, across, Some(owner)));
         w.update_streaming(p + DVec3::X * 4000.)?;
         assert!(bindings.query_ready(&w, across, None));

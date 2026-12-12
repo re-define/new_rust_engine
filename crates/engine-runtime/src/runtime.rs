@@ -23,7 +23,7 @@ use engine_uaf::{
     MotionBank, MotionWarpingTrait, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, TraitStack,
     UafEvalContext, UafInstance, WarpTarget, evaluate_pose_jobs,
 };
-use engine_world::{Schedule, StreamingConfig, SystemContext, World};
+use engine_world::{Phase, Schedule, StreamingConfig, SystemContext, World};
 use glam::{DVec3, Mat4, Quat, Vec3};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::collections::HashMap;
@@ -277,6 +277,7 @@ pub struct EngineRuntime {
     pub elapsed_s: f32,
     pub npcs: Vec<NpcAgent>,
     pub systems: Schedule,
+    fixed_clock: FixedClock,
     pub motion_bank: Option<Arc<MotionBank>>,
     pub shared_skeleton: Option<AssetHandle<SkeletonAsset>>,
     animation: AnimationScratch,
@@ -372,6 +373,7 @@ impl EngineRuntime {
             frame_index: 0,
             elapsed_s: 0.0,
             npcs: Vec::new(),
+            fixed_clock: FixedClock::default(),
             systems: {
                 let mut systems = Schedule::default();
                 systems.add_write(simulation::advance_motors);
@@ -556,11 +558,20 @@ impl EngineRuntime {
             }
         }
 
+        let ctx = SystemContext {
+            frame: self.frame_index,
+            dt,
+            simulation_origin: self.simulation_origin.unwrap_or(camera.world_pos),
+        };
+        self.systems
+            .run_phase(Phase::PostPhysics, &mut self.world, ctx, &self.workers)?;
         // 2. Advance CPU 4-state Streaming Rings around current camera streaming source
         //    AND synchronize World Partition `ActiveSim` physics lifecycle -> PhysicsThread!
         let start = Instant::now();
-        let cam_pos = self.simulation_origin.unwrap_or(camera.world_pos);
-        let cfg = self.world.config;
+        self.systems
+            .run_phase(Phase::PreStreaming, &mut self.world, ctx, &self.workers)?;
+        let cam_pos = ctx.simulation_origin;
+        let cfg = self.world.config();
         let view = camera.world_pos;
         let delta = view - self.prev_camera_world_pos;
         let lead = if self.frame_index > 1 && delta.length() < cfg.chunk_size_m as f64 {
@@ -583,15 +594,23 @@ impl EngineRuntime {
         } else {
             self.world.stream_frame(sources)?
         };
-        self.systems.run_parallel(
-            &mut self.world,
-            SystemContext {
-                frame: self.frame_index,
-                dt,
-                simulation_origin: cam_pos,
-            },
-            &self.workers,
-        )?;
+        self.systems
+            .run_phase(Phase::StreamingCommit, &mut self.world, ctx, &self.workers)?;
+        self.systems
+            .run_phase(Phase::PreSimulation, &mut self.world, ctx, &self.workers)?;
+        if self.systems.has_phase(Phase::FixedSimulation) {
+            for _ in 0..self.fixed_clock.advance(dt) {
+                self.systems.run_phase(
+                    Phase::FixedSimulation,
+                    &mut self.world,
+                    SystemContext {
+                        dt: FixedClock::STEP,
+                        ..ctx
+                    },
+                    &self.workers,
+                )?;
+            }
+        }
         simulation::update_agents(&mut self.world, &mut self.npcs, cam_pos);
         crate::physical::reconcile(&mut self.world, &mut anim.physical);
         self.bodies.sync(
@@ -723,7 +742,7 @@ impl EngineRuntime {
             if let Some(feet) = motion.teleport {
                 // A discontinuity invalidates reprojection on the entire character.
                 self.prev_world_models.remove(&npc.entity);
-                for child in self.world.scene_graph.children(npc.entity) {
+                for child in self.world.children(npc.entity) {
                     self.prev_world_models.remove(&child);
                 }
                 phys_in
@@ -743,8 +762,7 @@ impl EngineRuntime {
                 self.extraction_cache.display.insert(npc.entity, pose);
             }
             anim.children.clear();
-            anim.children
-                .extend(self.world.scene_graph.children(npc.entity));
+            anim.children.extend(self.world.children(npc.entity));
             for &child in &anim.children {
                 if let Some(pose) = display {
                     self.extraction_cache.display.insert(child, pose);
@@ -816,6 +834,8 @@ impl EngineRuntime {
 
         timings.movement = start.elapsed().as_secs_f32() * 1000.0;
         let start = Instant::now();
+        self.systems
+            .run_phase(Phase::Animation, &mut self.world, ctx, &self.workers)?;
         let palette_size = self.npcs.iter().map(|n| n.uaf.palette.len()).sum::<usize>() * 2;
         // Keep both foliage palettes at fixed offsets before character data.
         // Keep the actual wind pose, including the previous wind strength.
@@ -923,7 +943,7 @@ impl EngineRuntime {
                 entity_prev_skin_slices.insert(npc.entity, slice);
             }
             let previous = entity_prev_skin_slices.get(&npc.entity).copied();
-            for child in self.world.scene_graph.children(npc.entity) {
+            for child in self.world.children(npc.entity) {
                 entity_skin_slices.insert(child, slice);
                 if let Some(prev) = previous {
                     entity_prev_skin_slices.insert(child, prev);
@@ -941,10 +961,10 @@ impl EngineRuntime {
         // 4B. Generic Bone-Socket Attachment Evaluation (`World.bone_attachments`):
         // Locks ANY attached entity (Nanite Assembly boughs, character equipment, props) cleanly
         // onto its parent entity's animated bone matrix (`child = parent_world * bone[idx] * local`).
-        if !self.world.bone_attachments.is_empty() {
+        if !self.world.bone_attachments().is_empty() {
             let mut socket_updates: Vec<(EntityId, DVec3, Quat, Vec3)> =
-                Vec::with_capacity(self.world.bone_attachments.len());
-            for (&child, att) in &self.world.bone_attachments {
+                Vec::with_capacity(self.world.bone_attachments().len());
+            for (&child, att) in self.world.bone_attachments() {
                 let (Some(parent_pos), Some(parent_row)) = (
                     self.world.world_position(att.parent),
                     self.world.get_row(att.parent),
@@ -996,6 +1016,8 @@ impl EngineRuntime {
 
         timings.animation = start.elapsed().as_secs_f32() * 1000.0;
         let start = Instant::now();
+        self.systems
+            .run_phase(Phase::LateTransform, &mut self.world, ctx, &self.workers)?;
         // 5. Cross-Chunk Entity Migration Sync Point (zero-fragmentation 64 KiB SoA relocation)
         let late_migrations = self.world.migrate_dirty()?;
         self.world.last_streaming_stats.migrations_this_frame =
@@ -1006,6 +1028,8 @@ impl EngineRuntime {
         self.physics_thread.submit_step(phys_in, dt)?;
 
         let start = Instant::now();
+        self.systems
+            .run_phase(Phase::RenderExtraction, &mut self.world, ctx, &self.workers)?;
         // 7. Extract completely immutable RenderSnapshot (Camera-Relative + 64B GpuLight + Skin palettes)
         // Store UNJITTERED view_proj AND rebase previous frame's view_proj into CURRENT camera-relative
         // coordinates so TAA motion vectors are 100% exact during camera translation!
@@ -1032,6 +1056,8 @@ impl EngineRuntime {
             self.selected_entity,
             &mut self.extraction_cache,
         );
+        self.systems
+            .run_phase(Phase::EndFrame, &mut self.world, ctx, &self.workers)?;
         self.prev_view_proj = cur_vp_unjittered;
         self.prev_camera_world_pos = camera.world_pos;
         let active_lights = snapshot.scene.lights.len() as u32;
@@ -1083,13 +1109,13 @@ impl EngineRuntime {
                 rhi_ms: metrics.rhi.last_submit_ms,
                 gpu_profile: self.render_thread.gpu_profiler.latest(),
                 phys_ms: self.last_physics_output.step_ms,
-                cpu_blocks_used: self.world.arena.used_blocks_count(),
-                cpu_blocks_total: self.world.arena.total_blocks(),
+                cpu_blocks_used: self.world.arena().used_blocks_count(),
+                cpu_blocks_total: self.world.arena().total_blocks(),
                 active_chunks: stream_stats.active_chunks,
                 dormant_chunks: stream_stats.dormant_chunks,
                 proxy_chunks: stream_stats.proxy_chunks,
                 unloaded_chunks: stream_stats.unloaded_blueprints,
-                chunk_size_m: self.world.config.chunk_size_m,
+                chunk_size_m: self.world.config().chunk_size_m,
                 camera_chunk: [cam_cc.x, cam_cc.z],
                 camera_world_pos: camera.world_pos.to_array(),
                 persistent_entities: self.world.persistent_entity_count(),
@@ -1194,7 +1220,7 @@ impl EngineRuntime {
             return vec!["Click any entity in a chunk to inspect".into()];
         };
         let mut lines = Vec::new();
-        if let Some(name) = self.world.names.get(&id) {
+        if let Some(name) = self.world.name(id) {
             lines.push(format!("Entity: {name} (#{}:g{})", id.index, id.generation));
         }
         if let Some(pos) = self.world.world_position(id) {
@@ -1203,7 +1229,7 @@ impl EngineRuntime {
                 pos.x, pos.y, pos.z
             ));
         }
-        if let Some(loc) = self.world.registry.location(id) {
+        if let Some(loc) = self.world.location(id) {
             if loc.persistent {
                 lines.push(format!(
                     "Layer: Persistent | Block#{} Row#{}",
@@ -1311,4 +1337,32 @@ mod controller_tests {
         assert_eq!(serial[5].2, None);
         assert_eq!(serial, simulate(true));
     }
+}
+
+// Gameplay fixed updates are independent of the asynchronous physics solver.
+#[derive(Default)]
+struct FixedClock {
+    remainder: f64,
+}
+impl FixedClock {
+    const STEP: f32 = 1. / 60.;
+    fn advance(&mut self, dt: f32) -> usize {
+        if !dt.is_finite() || dt <= 0. {
+            return 0;
+        }
+        self.remainder += f64::from(dt) * 60.;
+        let steps = self.remainder.floor();
+        self.remainder -= steps;
+        (steps as usize).min(4)
+    }
+}
+#[test]
+fn fixed_clock_preserves_fraction_and_limits_catchup() {
+    let mut c = FixedClock::default();
+    assert_eq!(c.advance(1. / 120.), 0);
+    assert_eq!(c.advance(1. / 120.), 1);
+    assert_eq!(c.advance(1. / 30.), 2);
+    assert_eq!(c.advance(2.), 4);
+    assert_eq!(c.advance(1. / 120.), 0);
+    assert_eq!(c.advance(f32::NAN), 0);
 }

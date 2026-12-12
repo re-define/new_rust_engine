@@ -12,15 +12,102 @@ fn reuse_vec<T>(mut buffer: Vec<T>, needed: usize) -> Vec<T> {
     buffer
 }
 
+use engine_core::BlockId;
+use std::{collections::HashSet, sync::Arc};
+
+#[derive(Default, Debug, Copy, Clone)]
+pub struct RenderPageStats {
+    pub created: usize,
+    pub updated: usize,
+    pub retired: usize,
+    pub shared: usize,
+}
+
+/// Persistent projection owned by the game thread. Published snapshots own
+/// their own strong references and never need to replay an earlier delta.
+#[derive(Default)]
+pub struct RenderWorld {
+    source: u64,
+    tick: u64,
+    blocks: HashMap<BlockId, StaticBlock>,
+    overrides: HashMap<EntityId, RenderComponent>,
+    dirty: HashSet<BlockId>,
+    discontinuities: HashSet<EntityId>,
+    asset_revision: u64,
+    foliage_offsets: (Option<u32>, Option<u32>),
+    stats: RenderPageStats,
+}
+impl RenderWorld {
+    pub fn stats(&self) -> RenderPageStats {
+        self.stats
+    }
+    pub fn page_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn invalidate(&mut self, world: &World, id: EntityId, discontinuous: bool) {
+        if let Some(loc) = world.location(id) {
+            self.dirty.insert(loc.block_id);
+            if discontinuous {
+                self.discontinuities.insert(id);
+            }
+        }
+    }
+    fn prepare(&mut self, world: &World, revision: u64, offsets: (Option<u32>, Option<u32>)) {
+        self.stats = Default::default();
+        self.dirty.clear();
+        self.discontinuities.clear();
+        let switched = self.source != world.world_id();
+        if switched || self.asset_revision != revision || self.foliage_offsets != offsets {
+            self.stats.retired = self.blocks.len();
+            self.blocks.clear();
+            self.asset_revision = revision;
+            self.foliage_offsets = offsets;
+        }
+        if switched {
+            self.source = world.world_id();
+            self.tick = 0;
+            self.overrides.clear();
+        }
+        if let Some(removed) = world.removed_since::<RenderComponent>(self.tick) {
+            for id in removed {
+                self.overrides.remove(&id);
+                self.invalidate(world, id, true);
+            }
+        } else {
+            // A slow consumer missed part of the removal log.
+            for (id, _) in std::mem::take(&mut self.overrides) {
+                self.invalidate(world, id, true);
+            }
+            self.tick = 0;
+        }
+        for (id, &next) in world.query_changed::<RenderComponent>(self.tick) {
+            let prev = self.overrides.insert(id, next);
+            if prev != Some(next) {
+                let discontinuous = prev.is_none_or(|v| {
+                    (v.visible, v.mesh, v.material) != (next.visible, next.mesh, next.material)
+                });
+                self.invalidate(world, id, discontinuous);
+            }
+        }
+        self.tick = world.change_tick();
+    }
+
+    fn finish(&mut self) {
+        let before = self.blocks.len();
+        self.blocks
+            .retain(|_, block| std::mem::take(&mut block.used));
+        self.stats.retired += before - self.blocks.len();
+    }
+}
+
 #[derive(Default)]
 pub struct ExtractionCache {
     spare: SnapshotBuffers,
-    affected: std::collections::HashSet<engine_core::BlockId>,
-    previous_overrides: HashMap<EntityId, RenderComponent>,
-    changed: std::collections::HashSet<EntityId>,
-    blocks: HashMap<engine_core::BlockId, StaticBlock>,
-    asset_revision: u64,
-    foliage_offsets: (Option<u32>, Option<u32>),
+    last_frame: Option<u64>,
+    current_models: HashMap<EntityId, (DVec3, Mat4)>,
+    affected: HashSet<BlockId>,
+    pub render_world: RenderWorld,
     pub reused_items: usize,
     /// Interpolated visual poses never feed back into simulation or movement.
     pub display: HashMap<EntityId, (DVec3, glam::Quat)>,
@@ -38,11 +125,11 @@ struct StaticBlock {
     version: u64,
     residency: ChunkResidency,
     used: bool,
-    items: Vec<ExtractedRenderItem>,
+    items: Arc<[ExtractedRenderItem]>,
 }
 
 /// Extract an immutable `RenderSnapshot` from the chunked `World` at the end of a Game Thread tick.
-/// Converts all double-precision chunk positions to Camera-Relative float32 and packs Light Entities
+/// Keeps instance positions in world space and packs camera-relative lights
 /// into 64B `GpuLight`s.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_snapshot(
@@ -95,47 +182,26 @@ pub fn extract_snapshot_cached(
     selected_entity: Option<EntityId>,
     cache: &mut ExtractionCache,
 ) -> RenderSnapshot {
-    let revision = assets.revision();
-    let offsets = (foliage_skin_base, prev_foliage_skin_base);
-    if cache.asset_revision != revision || cache.foliage_offsets != offsets {
-        cache.blocks.clear();
-        cache.asset_revision = revision;
-        cache.foliage_offsets = offsets;
+    let render = &mut cache.render_world;
+    if (render.source != 0 && render.source != world.world_id())
+        || cache
+            .last_frame
+            .is_some_and(|prev| frame_index != prev.wrapping_add(1))
+    {
+        prev_world_models.clear();
     }
+    render.prepare(
+        world,
+        assets.revision(),
+        (foliage_skin_base, prev_foliage_skin_base),
+    );
     cache.reused_items = 0;
-    // Table rows may migrate without touching the spatial block version. Bypass
-    // static caching only for blocks that contain external presentation state.
     cache.affected.clear();
-    cache.changed.clear();
     let mut touch = |id| {
-        if let Some(loc) = world.registry.location(id) {
+        if let Some(loc) = world.location(id) {
             cache.affected.insert(loc.block_id);
         }
     };
-    for (ids, values) in world.query_batches::<RenderComponent>() {
-        for (&id, &value) in ids.iter().zip(values) {
-            touch(id);
-            // Tint and shadow participation can change every frame without breaking motion.
-            if cache
-                .previous_overrides
-                .insert(id, value)
-                .is_none_or(|prev| {
-                    (prev.visible, prev.mesh, prev.material)
-                        != (value.visible, value.mesh, value.material)
-                })
-            {
-                cache.changed.insert(id);
-            }
-        }
-    }
-    cache.previous_overrides.retain(|&id, _| {
-        let keep = world.component::<RenderComponent>(id).is_some();
-        if !keep && world.is_alive(id) {
-            touch(id);
-            cache.changed.insert(id);
-        }
-        keep
-    });
     for (id, _) in world.query::<engine_world::LightComponent>() {
         touch(id);
     }
@@ -143,10 +209,11 @@ pub fn extract_snapshot_cached(
         touch(id);
     }
     let mut batches = reuse_vec(std::mem::take(&mut cache.spare.batches), 0);
-    prev_world_models.retain(|id, _| world.is_alive(*id));
+    cache.last_frame = Some(frame_index);
+    cache.current_models.clear();
     let mut items = reuse_vec(
         std::mem::take(&mut cache.spare.items),
-        world.last_streaming_stats.total_entities as usize,
+        entity_skin_slices.len() + cache.display.len(),
     );
     let mut dir_lights: Vec<(EntityId, GpuLight, bool)> = Vec::new();
     let mut local_lights = Vec::new();
@@ -157,48 +224,29 @@ pub fn extract_snapshot_cached(
 
     world.for_each_block(|bid, chunk_origin, residency, authored| {
         use engine_world::block_soa;
-        let header = world.arena.header(bid);
+        let header = world.arena().header(bid);
         let start = items.len();
         let affected = cache.affected.contains(&bid);
-        let finish = |batches: &mut Vec<RenderBatch>, end: usize| {
-            if start < end {
-                batches.push(RenderBatch {
-                    instances: start..end,
-                    residency,
-                });
-            }
-        };
         if authored
             && !affected
-            && let Some(block) = cache.blocks.get_mut(&bid)
+            && !render.dirty.contains(&bid)
+            && let Some(block) = render.blocks.get_mut(&bid)
             && (block.slot, block.version, block.residency)
                 == (header.chunk_slot, header.version, residency)
         {
             block.used = true;
+            render.stats.shared += 1;
             cache.reused_items += block.items.len();
-            // Preserve world-space bounds and orientation. Both motion-vector matrices use
-            // the current view origin, even across a floating-origin shift.
-            items.extend(block.items.iter().map(|cached| {
-                let mut item = cached.clone();
-                item.model.w_axis = (item.world_pos - camera.world_pos).as_vec3().extend(1.0);
-                item.prev_model = item.model;
-                item.bounds_center_rel = (item.bounds_center_world - camera.world_pos)
-                    .as_vec3()
-                    .to_array();
-                item
-            }));
-            finish(&mut batches, items.len());
+            if !block.items.is_empty() {
+                batches.push(RenderBatch::Shared(block.items.clone()));
+            }
             return;
         }
-        let bytes = world.arena.block_bytes(bid);
+        let bytes = world.arena().block_bytes(bid);
         let mut cacheable = authored && !affected;
         for i in 0..block_soa::block_count(bytes) {
             let mut row = block_soa::read_row(bytes, i);
-            let overrides = if affected {
-                world.component::<RenderComponent>(row.id)
-            } else {
-                None
-            };
+            let overrides = render.overrides.get(&row.id);
             if let Some(o) = overrides {
                 if let Some(v) = o.mesh {
                     row.mesh = v;
@@ -310,9 +358,6 @@ pub fn extract_snapshot_cached(
 
             // 2. Visible Renderable Entities -> ExtractedRenderItem (regular mesh OR GPU-native Nanite Assembly!)
             if !row.tags.contains(EntityTags::VISIBLE) {
-                if affected {
-                    prev_world_models.remove(&row.id);
-                }
                 continue;
             }
             let asm_id = if overrides.is_some_and(|o| o.mesh.is_some()) {
@@ -391,11 +436,8 @@ pub fn extract_snapshot_cached(
                 continue;
             };
 
-            let model = Mat4::from_scale_rotation_translation(
-                row.transform.scl(),
-                rotation,
-                (world_pos - camera.world_pos).as_vec3(),
-            );
+            let rotation_scale =
+                Mat4::from_scale_rotation_translation(row.transform.scl(), rotation, Vec3::ZERO);
             const DYNAMIC_MASK: EntityTags = EntityTags(
                 EntityTags::MOVABLE.0
                     | EntityTags::PHYSICS_ACTIVE.0
@@ -405,30 +447,17 @@ pub fn extract_snapshot_cached(
             let is_dynamic_transform = display.is_some()
                 || row.tags.intersects(DYNAMIC_MASK)
                 || entity_skin_slices.contains_key(&row.id)
-                || world.bone_attachments.contains_key(&row.id);
-            let mut motion_valid = !affected || !cache.changed.contains(&row.id);
-            let prev_model = if is_dynamic_transform {
-                let pm = prev_world_models
-                    .get(&row.id)
-                    .map(|(prev_wp, prev_rot_scl)| {
-                        let rel = (*prev_wp - camera.world_pos).as_vec3();
-                        Mat4::from_translation(rel) * *prev_rot_scl
-                    })
-                    .unwrap_or_else(|| {
-                        motion_valid = false;
-                        model
-                    });
-                let rot_scl = Mat4::from_scale_rotation_translation(
-                    row.transform.scl(),
-                    rotation,
-                    Vec3::ZERO,
-                );
-                prev_world_models.insert(row.id, (world_pos, rot_scl));
-                pm
+                || world.bone_attachments().contains_key(&row.id);
+            let mut motion_valid = !render.discontinuities.contains(&row.id);
+            let current = (world_pos, rotation_scale);
+            let (previous_world_pos, previous_rotation_scale) = if is_dynamic_transform {
+                cache.current_models.insert(row.id, current);
+                prev_world_models.get(&row.id).copied().unwrap_or_else(|| {
+                    motion_valid = false;
+                    current
+                })
             } else {
-                // Static world transform: `prev_vp` is already rebased to current camera-relative space,
-                // so `prev_vp * model` equals `prev_vp_old * model_old` identically without 26k HashMap ops!
-                model
+                current
             };
 
             // Assign either Character UAF dual-frame skin slice OR 12-Bone Foliage Nanite Skin slice (zero WPO!)
@@ -465,10 +494,8 @@ pub fn extract_snapshot_cached(
             // Exact world & camera-relative bounding sphere for GPU-driven culling + persistent GPUScene diffing!
             let scl = row.transform.scl();
             let max_scl = scl.x.abs().max(scl.y.abs()).max(scl.z.abs()).max(0.01);
-            let rot_scl_mat = Mat4::from_scale_rotation_translation(scl, rotation, Vec3::ZERO);
-            let bounds_offset_w = rot_scl_mat.transform_point3(Vec3::from_array(bounds_center));
+            let bounds_offset_w = rotation_scale.transform_point3(Vec3::from_array(bounds_center));
             let bounds_center_world = world_pos + bounds_offset_w.as_dvec3();
-            let center_rel = (bounds_center_world - camera.world_pos).as_vec3();
             let world_radius = (bounds_radius * max_scl).max(row.bounds[3]);
 
             items.push(ExtractedRenderItem {
@@ -477,38 +504,59 @@ pub fn extract_snapshot_cached(
                 material: mat_h,
                 assembly: asm_id,
                 tags: row.tags,
-                model,
-                prev_model,
+                rotation_scale,
+                previous_rotation_scale,
+                previous_world_pos,
                 motion_valid,
                 tint: row.tint,
                 skin_offset,
                 prev_skin_offset,
                 skin_count,
                 residency,
-                bounds_center_rel: center_rel.to_array(),
                 bounds_radius: world_radius,
                 world_pos,
                 bounds_center_world,
                 is_dynamic_transform,
             });
         }
-        finish(&mut batches, items.len());
-        if cacheable && !items[start..].iter().any(|item| item.is_dynamic_transform) {
-            cache.blocks.insert(
+        if cacheable
+            && !items[start..]
+                .iter()
+                .any(|item| item.is_dynamic_transform || !item.motion_valid)
+        {
+            let page: Arc<[_]> = Arc::from(&items[start..]);
+            items.truncate(start);
+            if !page.is_empty() {
+                batches.push(RenderBatch::Shared(page.clone()));
+            }
+            let old = render.blocks.insert(
                 bid,
                 StaticBlock {
                     slot: header.chunk_slot,
                     version: header.version,
                     residency,
                     used: true,
-                    items: items[start..].to_vec(),
+                    items: page,
                 },
             );
+            if old.is_some() {
+                render.stats.updated += 1;
+            } else {
+                render.stats.created += 1;
+            }
+        } else if items.len() > start {
+            batches.push(RenderBatch::Transient(start..items.len()));
         }
     });
-    cache
-        .blocks
-        .retain(|_, block| std::mem::take(&mut block.used));
+    render.finish();
+    std::mem::swap(prev_world_models, &mut cache.current_models);
+    let instance_count = batches
+        .iter()
+        .map(|b| match b {
+            RenderBatch::Shared(p) => p.len(),
+            RenderBatch::Transient(r) => r.len(),
+        })
+        .sum();
 
     // Explicit shadow-casting light index (zero `"sun"` string heuristics!)
     let mut primary_shadow_light_idx = u32::MAX;
@@ -533,7 +581,8 @@ pub fn extract_snapshot_cached(
         camera,
         prev_view_proj,
         scene: RenderScene {
-            instances: items,
+            transient: items,
+            instance_count,
             batches,
             lights,
             light_entities,

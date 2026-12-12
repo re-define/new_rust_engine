@@ -4,6 +4,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct WorldPartition {
     pub(super) blueprints: HashMap<IVec3, ChunkSource>,
+    // Authored slot -> live actor promoted out of its original layer.
+    pub(super) promoted: HashMap<IVec3, HashMap<(bool, usize), EntityId>>,
     stream_index: crate::streaming::StreamIndex,
     stream_queue: StreamQueue,
     other_origins: Vec<DVec3>,
@@ -36,25 +38,25 @@ impl World {
     }
 
     fn retire_blocks(&mut self, coord: IVec3, authored_only: bool) {
-        let Some(mut chunk) = self.chunks.remove(&coord) else {
+        let Some(mut chunk) = self.spatial.chunks.remove(&coord) else {
             return;
         };
         chunk.blocks.retain(|&bid| {
-            if authored_only && self.arena.header(bid).archetype_id != AUTHORED {
+            if authored_only && self.spatial.arena.header(bid).archetype_id != AUTHORED {
                 return true;
             }
-            let count = self.arena.header(bid).count as usize;
+            let count = self.spatial.arena.header(bid).count as usize;
             for i in 0..count {
-                let bytes = self.arena.block_bytes(bid);
+                let bytes = self.spatial.arena.block_bytes(bid);
                 let (id, tags) = (block_soa::ids(bytes)[i], block_soa::tags(bytes)[i]);
                 self.retire_entity(id, tags);
             }
-            self.arena.free_block(bid);
+            self.spatial.arena.free_block(bid);
             false
         });
         if !chunk.blocks.is_empty() {
             chunk.residency = ChunkResidency::Unloaded;
-            self.chunks.insert(coord, chunk);
+            self.spatial.chunks.insert(coord, chunk);
         }
     }
 
@@ -68,7 +70,7 @@ impl World {
 
     fn register_source(&mut self, coord: IVec3, source: ChunkSource) {
         self.partition.stream_queue.cancel(coord);
-        self.promoted.remove(&coord);
+        self.partition.promoted.remove(&coord);
         if self.partition.blueprints.insert(coord, source).is_none() {
             self.partition.stream_index.add(coord);
         } else {
@@ -95,22 +97,26 @@ impl World {
     }
 
     fn toggle_simulation(&mut self, coord: IVec3, desired: ChunkResidency) {
-        let chunk = self.chunks.get_mut(&coord).expect("resident detail layer");
+        let chunk = self
+            .spatial
+            .chunks
+            .get_mut(&coord)
+            .expect("resident detail layer");
         chunk.residency = desired;
         let active = desired == ChunkResidency::ActiveSim;
         for &bid in &chunk.blocks {
-            if self.arena.header(bid).archetype_id != AUTHORED {
+            if self.spatial.arena.header(bid).archetype_id != AUTHORED {
                 continue;
             }
-            let bytes = self.arena.block_bytes_mut(bid);
+            let bytes = self.spatial.arena.block_bytes_mut(bid);
             for (&id, &tags) in block_soa::ids(bytes).iter().zip(block_soa::tags(bytes)) {
                 if tags.contains(EntityTags::PHYSICS_CAPABLE)
                     && tags.contains(EntityTags::PHYSICS_ACTIVE) != active
                 {
                     if active {
-                        self.entered_active_physics.push(id)
+                        self.activity.entered_active_physics.push(id)
                     } else {
-                        self.exited_active_physics.push(id)
+                        self.activity.exited_active_physics.push(id)
                     }
                 }
             }
@@ -126,7 +132,7 @@ impl World {
         let mut changed = Vec::new();
         for (id, _) in self.query::<PromotedActor>() {
             let loc = self.registry.locations[id.index as usize];
-            let bytes = self.arena.block_bytes(loc.block_id);
+            let bytes = self.spatial.arena.block_bytes(loc.block_id);
             let i = loc.row_index as usize;
             let tags = block_soa::tags(bytes)[i];
             let was_active = tags.intersects(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
@@ -145,7 +151,7 @@ impl World {
     }
 
     fn spawn_count(&self, coord: IVec3, detail: bool, rows: usize) -> usize {
-        let moved = self.promoted.get(&coord).map_or(0, |slots| {
+        let moved = self.partition.promoted.get(&coord).map_or(0, |slots| {
             slots
                 .iter()
                 .filter(|&(&(layer, index), &id)| {
@@ -157,14 +163,15 @@ impl World {
     }
 
     fn has_room(&self, coord: IVec3, rows: usize) -> bool {
-        let reclaim = self.chunks.get(&coord).map_or(0, |chunk| {
+        let reclaim = self.spatial.chunks.get(&coord).map_or(0, |chunk| {
             chunk
                 .blocks
                 .iter()
-                .filter(|&&bid| self.arena.header(bid).archetype_id == AUTHORED)
+                .filter(|&&bid| self.spatial.arena.header(bid).archetype_id == AUTHORED)
                 .count()
         });
-        rows.div_ceil(BLOCK_ENTITY_CAPACITY) <= self.arena.free_blocks_count() as usize + reclaim
+        rows.div_ceil(BLOCK_ENTITY_CAPACITY)
+            <= self.spatial.arena.free_blocks_count() as usize + reclaim
     }
 
     fn stream(&mut self, sources: StreamSources, budgeted: bool) -> Result<StreamingStats> {
@@ -270,6 +277,7 @@ impl World {
                 self.ensure_chunk(coord, desired).residency = desired;
                 for (index, mut d) in rows.into_iter().enumerate() {
                     if self
+                        .partition
                         .promoted
                         .get(&coord)
                         .and_then(|m| m.get(&(detail, index)))
@@ -287,7 +295,7 @@ impl World {
                     let id = self.spawn_inner(d, Some(coord))?;
                     self.registry.locations[id.index as usize].source_row = index as u32;
                     if phys {
-                        self.entered_active_physics.push(id);
+                        self.activity.entered_active_physics.push(id);
                     }
                 }
                 if desired > current {
@@ -304,7 +312,7 @@ impl World {
         }
 
         // Gather stats
-        for chunk in self.chunks.values() {
+        for chunk in self.spatial.chunks.values() {
             match chunk.residency {
                 ChunkResidency::ActiveSim => stats.active_chunks += 1,
                 ChunkResidency::LoadedDormant => stats.dormant_chunks += 1,
@@ -312,7 +320,7 @@ impl World {
                 ChunkResidency::Unloaded => {}
             }
         }
-        stats.total_entities = self.entity_count;
+        stats.total_entities = self.activity.entity_count;
         self.last_streaming_stats = stats;
         Ok(stats)
     }

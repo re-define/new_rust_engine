@@ -46,7 +46,7 @@ impl RayScene {
         slot.resources = BuildResources::default();
         let mut missing = BTreeSet::new();
         let mut animated = Vec::new();
-        let mut placements = Vec::with_capacity(snapshot.scene.instances.len());
+        let mut placements = Vec::with_capacity(snapshot.scene.instance_count());
         let mut place = |id: AssetId, model: Mat4| {
             if !id.is_valid() || !model.is_finite() || model.determinant().abs() < 1e-12 {
                 return;
@@ -56,10 +56,11 @@ impl RayScene {
             }
             placements.push((id, model));
         };
-        for item in snapshot.scene.instance_batches().flatten() {
+        for item in snapshot.scene.instances() {
             if !item.tags.contains(EntityTags::CAST_SHADOW) {
                 continue;
             }
+            let model = item.model_at(snapshot.camera.world_pos);
             if item.assembly.is_valid() {
                 if let Some(assembly) =
                     assets.get(AssetHandle::<NaniteAssemblyAsset>::new(item.assembly))
@@ -76,7 +77,7 @@ impl RayScene {
                             } else {
                                 Mat4::IDENTITY
                             };
-                            place(part.mesh.id, item.model * bone * p.local_transform);
+                            place(part.mesh.id, model * bone * p.local_transform);
                         }
                     }
                 }
@@ -90,8 +91,8 @@ impl RayScene {
                         .skin_matrices
                         .len()
                         .min(crate::GpuSceneCache::MAX_SKIN_MATRICES)
-                && item.model.is_finite()
-                && item.model.determinant().abs() >= 1e-12
+                && model.is_finite()
+                && model.determinant().abs() >= 1e-12
                 && let Some(mesh) = assets.get(item.mesh)
                 && !mesh.indices.is_empty()
                 && mesh.joints.len() == mesh.positions.len()
@@ -99,7 +100,7 @@ impl RayScene {
             {
                 animated.push((item, mesh));
             } else {
-                place(item.mesh.id, item.model);
+                place(item.mesh.id, model);
             }
         }
         if !missing.is_empty() {
@@ -169,7 +170,7 @@ impl RayScene {
             batch.record(rdg, &animated, skin, changed)?;
             for ((item, _), &blas) in animated.iter().zip(&batch.resident.bottom_addresses) {
                 instances.push(RayInstance {
-                    transform: transform(item.model),
+                    transform: transform(item.model_at(snapshot.camera.world_pos)),
                     id_and_mask: 0xff000000,
                     flags: 0,
                     blas,

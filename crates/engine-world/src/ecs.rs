@@ -12,15 +12,38 @@ pub trait Component: Send + Sync + 'static {}
 impl<T: Send + Sync + 'static> Component for T {}
 
 mod archetype;
+mod bundle;
+mod changes;
 pub(crate) use archetype::Components;
+pub use bundle::Bundle;
+pub use changes::ComponentTicks;
 mod schedule;
-pub use schedule::Schedule;
+pub use schedule::{Phase, Schedule, SystemId};
+pub(crate) type Resources = HashMap<TypeId, Box<dyn Any + Send + Sync>>;
+impl World {
+    pub fn insert_resource<R: Component>(&mut self, value: R) -> Option<R> {
+        self.resources
+            .insert(TypeId::of::<R>(), Box::new(value))
+            .map(|v| *v.downcast::<R>().unwrap())
+    }
+    pub fn resource<R: Component>(&self) -> Option<&R> {
+        self.resources.get(&TypeId::of::<R>())?.downcast_ref()
+    }
+    pub fn resource_mut<R: Component>(&mut self) -> Option<&mut R> {
+        self.resources.get_mut(&TypeId::of::<R>())?.downcast_mut()
+    }
+    pub fn remove_resource<R: Component>(&mut self) -> Option<R> {
+        self.resources
+            .remove(&TypeId::of::<R>())
+            .map(|v| *v.downcast::<R>().unwrap())
+    }
+}
 
 impl World {
     /// Filter the built-in SoA columns without copying a full EntityRowData.
     pub fn for_each_tagged(&self, all: EntityTags, none: EntityTags, mut f: impl FnMut(EntityId)) {
         self.for_each_block(|bid, _, _, _| {
-            let bytes = self.arena.block_bytes(bid);
+            let bytes = self.arena().block_bytes(bid);
             for (&id, &tags) in crate::block_soa::ids(bytes)
                 .iter()
                 .zip(crate::block_soa::tags(bytes))
@@ -100,6 +123,85 @@ mod tests {
     use super::*;
     use crate::{ChunkBlueprint, ChunkResidency, StreamSources};
     use glam::IVec3;
+
+    #[test]
+    fn bundle_locations_and_change_cursors_survive_moves() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 2)?;
+        assert_eq!(w.query2::<i32, String>().count(), 0);
+        let ids =
+            w.spawn_batch((0..8).map(|i| (EntitySpawnDesc::default(), (i, i.to_string()))))?;
+        assert_eq!(w.query2::<i32, String>().count(), 8);
+        let tick = w.change_tick();
+        let a = ids[0];
+        let b = ids[7];
+        w.insert_component(a, true);
+        assert_eq!(w.location(b).unwrap().archetype_row().unwrap().1, 0);
+        assert_eq!(w.query_changed::<i32>(tick).count(), 0);
+        w.insert_bundle_batch([(b, (7i32, 4u16)), (b, (12i32, 8u16))]);
+        assert_eq!(w.query_added::<i32>(tick).count(), 0);
+        assert_eq!(w.query_added::<u16>(tick).count(), 1);
+        assert_eq!(
+            w.query_changed::<i32>(tick).collect::<Vec<_>>(),
+            vec![(b, &12)]
+        );
+        assert_eq!(w.query_changed::<i32>(0).count(), 8);
+        w.despawn(a);
+        let new = w.spawn(Default::default())?;
+        assert_eq!(new.index, a.index);
+        assert!(w.location(new).unwrap().archetype_row().is_none());
+        assert!(!w.insert_bundle(a, (1, 2u16)));
+        assert_eq!(w.remove_component::<i32>(b), Some(12));
+        assert_eq!(
+            w.removed_since::<i32>(tick).unwrap().collect::<Vec<_>>(),
+            vec![a, b]
+        );
+        let before = w.change_tick();
+        for i in 0..4097 {
+            w.insert_component(new, i);
+            w.remove_component::<i32>(new);
+        }
+        assert!(w.removed_since::<i32>(before).is_none());
+        assert_eq!(w.removed_since::<i32>(w.change_tick()).unwrap().count(), 0);
+        Ok(())
+    }
+    #[test]
+    fn graph_resources_chunks_and_phase_commits() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 4)?;
+        let pool = engine_jobs::WorkerPool::new("dag-test", 4);
+        let ids = w.spawn_batch((0..2049).map(|n| (EntitySpawnDesc::default(), (n,))))?;
+        let tick = w.change_tick();
+        let mut s = Schedule::default();
+        let first = s.add_resource_mut::<i64>(|r, _, _| *r += 3);
+        let target = ids[0];
+        let second = s.add_with_resource::<i32, i64>(move |_, v, r, _, cmd| {
+            *v += *r as i32;
+            cmd.insert(target, *v as u32);
+        });
+        let third = s.add_read::<u32>(|_, v, _, _| assert_eq!(*v, 2052));
+        s.set_phase(third, Phase::LateTransform);
+        let ctx = SystemContext {
+            frame: 1,
+            dt: 0.1,
+            simulation_origin: DVec3::ZERO,
+        };
+        assert!(s.run_parallel(&mut w, ctx, &pool).is_err());
+        w.insert_resource(1i64);
+        assert_eq!(s.stage_count(), 3);
+        s.run_parallel(&mut w, ctx, &pool)?;
+        assert_eq!(w.query_changed::<i32>(tick).count(), ids.len());
+        assert_eq!(w.component::<u32>(target), Some(&2052));
+        assert_eq!(w.resource::<i64>(), Some(&4));
+        s.after(first, second);
+        assert!(s.validate().is_err());
+        let mut invalid = Schedule::default();
+        let a = invalid.add_read::<i32>(|_, _, _, _| {});
+        let b = invalid.add_read::<u32>(|_, _, _, _| {});
+        invalid.after(a, b);
+        assert_eq!(invalid.stage_count(), 2);
+        invalid.set_phase(b, Phase::EndFrame);
+        assert!(invalid.validate().is_err());
+        Ok(())
+    }
 
     #[test]
     fn archetypes_move_noncopy_rows_and_repair_indices() -> anyhow::Result<()> {
@@ -334,7 +436,7 @@ mod tests {
             w.registry.slots().iter().filter(|loc| loc.alive).count(),
             16
         );
-        assert_eq!(w.chunks.len(), 16);
+        assert_eq!(w.chunk_count(), 16);
         w.despawn(ids[1]);
         let new = w.spawn(EntitySpawnDesc {
             world_position: -DVec3::X * 256.,
@@ -387,8 +489,7 @@ mod tests {
                 *state = sources.target_with(center, *state, &w.config, origins).0;
                 unloaded += u32::from(*state == ChunkResidency::Unloaded);
                 assert_eq!(
-                    w.chunks
-                        .get(coord)
+                    w.chunk(*coord)
                         .map_or(ChunkResidency::Unloaded, |c| c.residency),
                     *state,
                     "{coord:?}"

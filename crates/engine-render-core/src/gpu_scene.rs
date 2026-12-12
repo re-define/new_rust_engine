@@ -3100,7 +3100,7 @@ impl GpuSceneCache {
         }
 
         // 1. Persistent Dirty-Tracked Material Table: only resolve & queue NEW or DIRTY materials!
-        for item in &snapshot.scene.instances {
+        for item in snapshot.scene.instances() {
             if item.material.is_valid() {
                 let _ = self.ensure_material_slot(item.material, assets)?;
             }
@@ -3120,8 +3120,8 @@ impl GpuSceneCache {
 
         // 2A. Upload referenced meshes & group traditional (non-DAG) items deterministically via `BTreeMap`
         // (eliminating per-frame O(N log N) sorting of all 28k+ snapshot items!).
-        struct PreparedMeta {
-            item_idx: usize,
+        struct PreparedMeta<'a> {
+            item: &'a crate::snapshot::ExtractedRenderItem,
             mesh_idx: u32,
             mat_idx: u32,
             flags: u32,
@@ -3129,7 +3129,7 @@ impl GpuSceneCache {
             asm_offset: u32,
             asm_count: u32,
         }
-        let mut prepared: Vec<PreparedMeta> = Vec::with_capacity(snapshot.scene.instances.len());
+        let mut prepared: Vec<PreparedMeta> = Vec::with_capacity(snapshot.scene.instance_count());
         type BatchKey = (AssetId, bool, bool);
         type BatchData = (vk::Buffer, vk::IndexType, u32, Vec<usize>);
         let mut trad_groups = BTreeMap::<BatchKey, BatchData>::new();
@@ -3140,7 +3140,7 @@ impl GpuSceneCache {
         let mut max_bvh_depth = 1u32;
         let mut tri_sum = 0u64;
 
-        for (item_idx, item) in snapshot.scene.instances.iter().enumerate() {
+        for item in snapshot.scene.instances() {
             let mut flags = 0u32;
             if item.tags.contains(EntityTags::VOXEL_FOLIAGE) {
                 flags |= INST_FLAG_FOLIAGE;
@@ -3183,7 +3183,7 @@ impl GpuSceneCache {
                 max_bvh_depth = max_bvh_depth.max(asm_depth);
                 tri_sum += asm_tris;
                 prepared.push(PreparedMeta {
-                    item_idx,
+                    item,
                     mesh_idx: 0,
                     mat_idx: 0,
                     flags,
@@ -3218,7 +3218,7 @@ impl GpuSceneCache {
             }
             tri_sum += (i_count as u64) / 3;
             prepared.push(PreparedMeta {
-                item_idx,
+                item,
                 mesh_idx,
                 mat_idx,
                 flags,
@@ -3268,7 +3268,7 @@ impl GpuSceneCache {
         let mut dirty_patches: Vec<GpuInstancePatch> = Vec::with_capacity(256);
 
         for (p_idx, meta) in prepared.iter().enumerate() {
-            let item = &snapshot.scene.instances[meta.item_idx];
+            let item = meta.item;
             let slot_idx = if let Some(&existing) = self.entity_to_slot.get(&item.entity) {
                 existing
             } else if let Some(reused) = self.free_instance_slots.pop() {
@@ -3316,7 +3316,7 @@ impl GpuSceneCache {
                 && dynamic_prev_models.len() < Self::MAX_DYNAMIC_PREV_MODELS
             {
                 let pm_idx = dynamic_prev_models.len() as u32;
-                let pr = mat4_to_rows3(item.prev_model);
+                let pr = mat4_to_rows3(item.previous_model_at(cam_wp));
                 dynamic_prev_models.push(GpuPrevModel {
                     row0: pr[0],
                     row1: pr[1],
@@ -3327,11 +3327,9 @@ impl GpuSceneCache {
                 u32::MAX
             };
 
-            let mut m_scene = item.model;
-            let pos_scene = (item.world_pos - scene_origin).as_vec3();
-            m_scene.w_axis = glam::Vec4::new(pos_scene.x, pos_scene.y, pos_scene.z, 1.0);
+            let m_scene = item.model_at(scene_origin);
             let rows = mat4_to_rows3(m_scene);
-            let bc_scene = (item.bounds_center_world - scene_origin).as_vec3();
+            let bc_scene = item.bounds_center_at(scene_origin);
             let mut flags_and_skin = (meta.flags & 0xFFFF) | ((safe_skin_cnt.min(255)) << 16);
             if item.tags.contains(EntityTags::CLUSTER_LOD) {
                 flags_and_skin |= INST_FLAG_CLUSTER_LOD;

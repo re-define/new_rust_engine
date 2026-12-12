@@ -182,19 +182,19 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
         });
         lamp.linear_velocity = Vec3::Z * side as f32 * 1.6;
         engine.register_physics_body(lamp);
-        engine.world().insert_component(
+        engine.world().insert_bundle(
             id,
-            JointLink {
-                parent: anchor,
-                parent_anchor: Vec3::ZERO,
-                child_anchor: Vec3::Y * 1.6,
-                angular_limit: Some(1.1),
-            },
+            (
+                JointLink {
+                    parent: anchor,
+                    parent_anchor: Vec3::ZERO,
+                    child_anchor: Vec3::Y * 1.6,
+                    angular_limit: Some(1.1),
+                },
+                Beacon(side as f32),
+                RenderComponent::default(),
+            ),
         );
-        engine.world().insert_component(id, Beacon(side as f32));
-        engine
-            .world()
-            .insert_component(id, RenderComponent::default());
     }
     engine
         .systems()
