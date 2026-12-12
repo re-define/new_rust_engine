@@ -535,6 +535,13 @@ impl Asset for MotionBank {
 }
 
 impl MotionBank {
+    /// Validate an authored evaluation graph against this bank before replacing
+    /// the current one. On failure all existing playback state remains usable.
+    pub fn set_evaluation_graph(&mut self, json: &[u8]) -> Result<()> {
+        self.graph.evaluation = crate::EvaluationGraph::compile(json, &self.clips)?;
+        Ok(())
+    }
+
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         let bank_str = fs::read_to_string(dir.join("bank.json"))
             .with_context(|| format!("read {}/bank.json", dir.display()))?;
@@ -657,7 +664,7 @@ impl MotionBank {
         let leg_ik_bones = [r_thigh, r_knee, l_thigh, l_knee];
         let leg_ankle_bones = [r_ankle, l_ankle];
 
-        let graph = crate::AnimationGraph::load(dir, &manifest.bones, profile.as_ref())?;
+        let graph = crate::AnimationGraph::load(dir, &manifest.bones, profile.as_ref(), &clips)?;
         let mut bank = Self {
             graph,
             clip_by_sample: vec![0; poses.len()],

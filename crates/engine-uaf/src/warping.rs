@@ -1,6 +1,5 @@
-//! Unreal-style Motion Warping (`SkewWarp`, `ScaleWarp`, `DirectBlend`) integrated cleanly
-//! as a UAF `AnimTrait` whose warped `RootMotionDelta` feeds directly into Mover 2.0's
-//! `RootMotionWarpMove` LayeredMove.
+//! Root motion warping produces a delta for the caller. The Mover remains
+//! responsible for capsule travel, collision tests and traversal.
 
 use engine_core::EntityId;
 use engine_mover::RootMotionDelta;

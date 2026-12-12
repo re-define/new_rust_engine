@@ -774,15 +774,8 @@ impl EngineRuntime {
                 ground_height_offset: ground_offset,
                 impact_impulse: impact_now,
             };
-            let graph_changed = anim.rigs.get(&skeleton).is_some_and(|rig| {
-                npc.uaf
-                    .graph
-                    .advance(&rig.bank, &physics, dt, &npc.uaf.current_pose)
-            });
-            let critical = graph_changed
-                || npc.uaf.graph.hit_weight > 0.
-                || npc.uaf.graph.state == engine_uaf::AnimState::Land
-                || self.selected_entity == Some(npc.entity)
+            // The animation worker handles transitions and hit/landing deadlines.
+            let critical = self.selected_entity == Some(npc.entity)
                 || !npc.warp_targets.is_empty()
                 || !npc.mover.state.grounded
                 || impact_now > 2.0
@@ -794,7 +787,7 @@ impl EngineRuntime {
                 prediction,
                 targets: first..anim.warps.len(),
                 interval: pose_interval(projected, critical),
-                reset: reset || graph_changed,
+                reset,
                 physics,
             });
         }

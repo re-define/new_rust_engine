@@ -15,7 +15,7 @@ Studio 负责选择场景和运行方式。场景包向运行时注册构建函�
 | [engine-world](../crates/engine-world/src/world.rs) | 维护实体、块、场景图、分区索引和 [ECS 组件与命令](../crates/engine-world/src/ecs.rs)。区分运行时对象与场景分层数据。同步与预算流送共用来源选择和驻留规则。 |
 | [engine-physics](../crates/engine-physics/src/thread.rs) | 独立线程推进后端，回收输出缓冲。每个提交都对应一次取回，重复提交会返回错误，关闭通过释放发送端完成。 |
 | [engine-mover](../crates/engine-mover/src/mover.rs) | 维护角色移动模式、分层移动、轨迹和显示姿态。地面与碰撞查询由物理接口提供。 |
-| [engine-uaf](../crates/engine-uaf/src/traits.rs) | 负责[动画图](../crates/engine-uaf/src/graph.rs)、姿态栈、动作检索、镜像和运动扭曲。批次并行写入互不重叠的可变切片，镜像骨骼使用名字索引查找。 |
+| [engine-uaf](../crates/engine-uaf/src/traits.rs) | 负责[动画状态](../crates/engine-uaf/src/graph.rs)、[图编译与姿态任务](../crates/engine-uaf/src/program.rs)、动作检索、镜像和运动扭曲。详见 [UAF 运行时](uaf.md)。批次并行写入互不重叠的可变切片，镜像骨骼使用名字索引查找。 |
 | [engine-runtime](../crates/engine-runtime/src/runtime.rs) | 拥有引擎生命周期、场景加载、相机、帧调度和遥测。[模拟绑定](../crates/engine-runtime/src/simulation.rs) 按实体最终激活状态提交刚体变更。渲染线程复用单个有界回传通道，交互、离屏读回和 flush 共用结果处理。 |
 | [engine-ui](../crates/engine-ui/src/studio.rs) | 管理 gpui 面板、Win32 视口事件和性能显示。输入经桥接通道传给相机控制器，界面读取遥测。 |
 

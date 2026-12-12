@@ -1,12 +1,9 @@
-//! Unreal Animation Framework (UAF / AnimNext) implementation:
-//! - Strict read-only `UafEvalContext` Data Interface
-//! - Composable `AnimTrait` & `TraitStack` (`MotionMatchingTrait`, `InertializationTrait`,
-//!   `MotionWarpingTrait` with `SkewWarp` / `ScaleWarp` / `DirectBlend`, `FootIkTrait`,
-//!   `UpperBodyOverlayTrait`)
-//! - Native loader for Kimodo-SOMA `bank.json` + `poses.bin` + 24D->6D PCA KD-Tree `search.json`
-//!   + `character-profile.json` + declarative `pose-graphs/*.json`
-//! - Parallel multi-character evaluation via `WorkerPool` -> flat GPU skinning matrix buffer.
+//! Rust animation runtime using a shared pose graph, per-actor playback state,
+//! and worker-local evaluation programs. See `docs/uaf.md` for graph authoring,
+//! update/evaluation boundaries and the supported subset of UAF concepts.
 
+pub mod program;
+pub use program::{EvaluationGraph, EvaluationStats};
 pub mod graph;
 pub use graph::{AnimState, AnimationGraph, GraphPlayer};
 pub mod motion_bank;

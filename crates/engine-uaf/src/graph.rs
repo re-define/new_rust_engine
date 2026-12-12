@@ -1,7 +1,7 @@
 //! Ordered state selection, phase-sampled traversal and a separate hit layer.
 //! The Mover owns displacement. Clip root travel never moves the capsule.
 use crate::{CompactPose, MotionBank, PhysicsAnimFeedback};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use serde::Deserialize;
 use std::{fs, path::Path};
@@ -99,8 +99,7 @@ impl Clip {
             landing,
         }))
     }
-    fn sample(&self, pose: &mut CompactPose, start: f32, end: f32, u: f32) {
-        let f = start + (end - start) * u.clamp(0., 1.);
+    fn sample(&self, pose: &mut CompactPose, f: f32) {
         let i = f.floor() as usize;
         let a = &self.frames[i];
         let b = &self.frames[(i + 1).min(self.frames.len() - 1)];
@@ -117,7 +116,14 @@ impl Clip {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TraversalSample {
+    vault: bool,
+    frame: f32,
+}
+
 pub struct AnimationGraph {
+    pub(crate) evaluation: crate::EvaluationGraph,
     rules: Rules,
     jump: Option<Clip>,
     vault: Option<Clip>,
@@ -137,10 +143,15 @@ pub struct GraphPlayer {
     initialized: bool,
 }
 impl AnimationGraph {
+    pub fn evaluation(&self) -> &crate::EvaluationGraph {
+        &self.evaluation
+    }
+
     pub(crate) fn load(
         dir: &Path,
         bones: &[String],
         profile: Option<&crate::CharacterProfile>,
+        clips: &[(std::ops::Range<usize>, String)],
     ) -> Result<Self> {
         let path = dir.join("pose-graphs/locomotion.json");
         let rules: Rules = if path.exists() {
@@ -169,7 +180,18 @@ impl AnimationGraph {
                 .all(|x| x.is_finite() && *x > 0.),
             "invalid locomotion graph"
         );
+        let program_path = dir.join("pose-graphs/evaluation.json");
+        let json = match fs::read(&program_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                include_bytes!("../../../assets/motion/pose-graphs/evaluation.json").to_vec()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let evaluation = crate::EvaluationGraph::compile(&json, clips)
+            .with_context(|| format!("compile {}", program_path.display()))?;
         Ok(Self {
+            evaluation,
             rules,
             jump: Clip::load(dir, "jump", bones.len(), profile)?,
             vault: Clip::load(dir, "vault", bones.len(), profile)?,
@@ -177,6 +199,17 @@ impl AnimationGraph {
                 .iter()
                 .position(|b| b.to_lowercase().contains("chest")),
         })
+    }
+
+    pub(crate) fn sample_action(&self, sample: TraversalSample, pose: &mut CompactPose) {
+        let clip = if sample.vault {
+            &self.vault
+        } else {
+            &self.jump
+        };
+        clip.as_ref()
+            .expect("selected traversal clip")
+            .sample(pose, sample.frame);
     }
 
     /// Align the supporting wrist during the authored palm window. Preserve
@@ -272,8 +305,7 @@ impl GraphPlayer {
                 let source = self
                     .previous
                     .get_or_insert_with(|| CompactPose::identity(0));
-                source.hip = last.hip;
-                source.rotations.clone_from(&last.rotations);
+                source.copy_from(last);
             }
         }
         self.initialized = true;
@@ -289,70 +321,63 @@ impl GraphPlayer {
         changed || hit
     }
 
-    pub(crate) fn compose(
+    pub(crate) fn frozen_pose(&self) -> Option<&CompactPose> {
+        self.previous.as_ref()
+    }
+
+    pub(crate) fn transition_weight(&self, bank: &MotionBank) -> f32 {
+        if self.previous.is_none() {
+            return 1.;
+        }
+        let u = (self.time / bank.graph.rules.blend_s).clamp(0., 1.);
+        u * u * (3. - 2. * u)
+    }
+
+    pub(crate) fn traversal_sample(
         &self,
         bank: &MotionBank,
         feedback: &PhysicsAnimFeedback,
-        pose: &mut CompactPose,
-    ) {
+    ) -> Option<TraversalSample> {
         use AnimState::*;
-        let graph = &bank.graph;
-        let clip = if self.state == Vault || self.landed_from_vault {
-            &graph.vault
+        let vault = self.state == Vault || (self.state == Land && self.landed_from_vault);
+        let c = if vault {
+            bank.graph.vault.as_ref()
         } else {
-            &graph.jump
+            bank.graph.jump.as_ref()
+        }?;
+        let apex = (c.takeoff + c.landing) * 0.5;
+        let speed = feedback.velocity.y / feedback.jump_speed.max(0.01);
+        let (start, end, u) = match self.state {
+            Jump | DoubleJump => (c.takeoff, apex, 1. - speed),
+            Fall => (apex, c.landing, -speed),
+            Vault => (c.takeoff, c.landing, feedback.vault_phase.unwrap_or(0.)),
+            Land => (
+                c.landing,
+                (c.frames.len() - 1) as f32,
+                self.time / bank.graph.rules.landing_s,
+            ),
+            _ => return None,
         };
-        if let Some(c) = clip {
-            let apex = (c.takeoff + c.landing) * 0.5;
-            match self.state {
-                Jump | DoubleJump => c.sample(
-                    pose,
-                    c.takeoff,
-                    apex,
-                    1. - feedback.velocity.y / feedback.jump_speed.max(0.01),
-                ),
-                Fall => c.sample(
-                    pose,
-                    apex,
-                    c.landing,
-                    -feedback.velocity.y / feedback.jump_speed.max(0.01),
-                ),
-                Vault => c.sample(
-                    pose,
-                    c.takeoff,
-                    c.landing,
-                    feedback.vault_phase.unwrap_or(0.),
-                ),
-                Land => c.sample(
-                    pose,
-                    c.landing,
-                    (c.frames.len() - 1) as f32,
-                    self.time / graph.rules.landing_s,
-                ),
-                _ => {}
+        Some(TraversalSample {
+            vault,
+            frame: start + (end - start) * u.clamp(0., 1.),
+        })
+    }
+
+    pub(crate) fn double_jump(&self, bank: &MotionBank, pose: &mut CompactPose) {
+        let bend = (self.time * 9.).min(std::f32::consts::PI).sin();
+        for (i, index) in bank.leg_ik_bones.iter().enumerate() {
+            if let Some(j) = index
+                && let Some(q) = pose.rotations.get_mut(*j)
+            {
+                let angle = [-0.44, 0.68, -0.2, 0.34][i] * bend;
+                *q = (*q * Quat::from_rotation_x(angle)).normalize();
             }
         }
-        if self.state == DoubleJump {
-            let bend = (self.time * 9.).min(std::f32::consts::PI).sin();
-            for (i, index) in bank.leg_ik_bones.iter().enumerate() {
-                if let Some(j) = index
-                    && let Some(q) = pose.rotations.get_mut(*j)
-                {
-                    let angle = [-0.44, 0.68, -0.2, 0.34][i] * bend;
-                    *q = (*q * Quat::from_rotation_x(angle)).normalize();
-                }
-            }
-        }
-        if let Some(from) = &self.previous
-            && self.time < graph.rules.blend_s
-        {
-            let u = (self.time / graph.rules.blend_s).clamp(0., 1.);
-            let a = u * u * (3. - 2. * u);
-            pose.hip = from.hip.lerp(pose.hip, a);
-            for (q, p) in pose.rotations.iter_mut().zip(&from.rotations) {
-                *q = p.slerp(*q, a);
-            }
-        }
+    }
+
+    pub(crate) fn apply_hit(&self, bank: &MotionBank, pose: &mut CompactPose) {
+        let graph = &bank.graph;
         if self.hit_weight > 0.
             && let Some(j) = graph.chest
             && let Some(q) = pose.rotations.get_mut(j)
@@ -405,18 +430,17 @@ mod tests {
             };
             player.advance(&bank, &feedback, 0.1, &last);
             assert_eq!(player.state, expected);
-            player.compose(&bank, &feedback, &mut last);
+            if let Some(sample) = player.traversal_sample(&bank, &feedback) {
+                bank.graph.sample_action(sample, &mut last);
+            }
             assert!(last.rotations.iter().all(|q| q.is_normalized()));
         }
         feedback.impact_impulse = 8.;
         assert!(player.advance(&bank, &feedback, 0.12, &last));
         assert_eq!(player.state, Vault);
         assert!(player.hit_weight > 0.);
-        let mut baseline = player.clone();
-        baseline.hit_weight = 0.;
-        let mut before = last.clone();
-        baseline.compose(&bank, &feedback, &mut before);
-        player.compose(&bank, &feedback, &mut last);
+        let before = last.clone();
+        player.apply_hit(&bank, &mut last);
         let chest = bank.graph.chest.unwrap();
         assert_ne!(last.rotations[chest], before.rotations[chest]);
         assert_eq!(last.rotations[0], before.rotations[0]);

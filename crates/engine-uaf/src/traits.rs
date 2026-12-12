@@ -1,12 +1,8 @@
-//! UAF (Unreal Animation Framework) modular TraitStack & Parallel Evaluator (P0 + P1):
-//! - Zero-alloc precomputed `SkeletonBankBinding` skinning (`bake_skin_matrices_bound`)
-//! - Velocity-continuous UE5 **Cubic Hermite `FInertialize`** (`W_0 = 2t^3 - 3t^2 + 1`, `W_1 = (t^3 - 2t^2 + t) D`)
-//! - Tag/Range-filtered **6-D PCA KD-Tree** Motion Matching + `PoseJumpThresholdTime` + `PoseReselectHistory`
-//!   + Past/Future Trajectory Ring History + `MirrorBoneTable`
-//! - Exact cumulative-root-motion `ToRootSyncSpace` SkewWarp Motion Warping
-//! - Analytic **2-Bone Leg IK** + `planted` Foot Locking + data-driven `BoneMask` Upper-Body Overlay.
+//! Per-actor motion matching, inertialization, IK and parallel pose presentation.
+//! The graph compiler and task interpreter live in `crate::program`.
 
 use crate::motion_bank::{Feature24, MotionBank, SkeletonBankBinding};
+use crate::program::{EvaluationStats, EvaluationVm};
 use crate::warping::{MotionWarpingTrait, WarpTarget};
 use engine_assets::SkeletonAsset;
 use engine_core::EntityId;
@@ -57,6 +53,11 @@ pub struct CompactPose {
 }
 
 impl CompactPose {
+    pub(crate) fn copy_from(&mut self, other: &Self) {
+        self.hip = other.hip;
+        self.rotations.clone_from(&other.rotations);
+    }
+
     pub fn identity(bone_count: usize) -> Self {
         Self {
             hip: Vec3::new(0.0, 0.9, 0.0),
@@ -102,6 +103,8 @@ pub struct UafInstance {
     pub last_search_cost: f32,
     pub last_kd_evaluated: usize,
     pub palette: Vec<Mat4>,
+    pub last_evaluation: EvaluationStats,
+    pub(crate) sequence_frames: Vec<f32>,
     cadence: PoseCadence,
 }
 
@@ -142,6 +145,8 @@ impl UafInstance {
             last_search_cost: 0.0,
             last_kd_evaluated: 0,
             palette: Vec::new(),
+            last_evaluation: EvaluationStats::default(),
+            sequence_frames: Vec::new(),
             cadence: PoseCadence::default(),
         }
     }
@@ -335,7 +340,15 @@ impl AnimTrait for MotionMatchingTrait {
         "UAF::MotionMatchingTrait"
     }
 
-    fn evaluate(
+    fn evaluate(&self, ctx: &UafEvalContext, inst: &mut UafInstance, out: &mut RootMotionDelta) {
+        self.advance(ctx, inst, out);
+        inst.begin_pose(ctx.dt);
+        inst.sample_current(ctx.bank);
+    }
+}
+
+impl MotionMatchingTrait {
+    pub(crate) fn advance(
         &self,
         ctx: &UafEvalContext,
         inst: &mut UafInstance,
@@ -431,43 +444,7 @@ impl AnimTrait for MotionMatchingTrait {
             }
         }
 
-        // Interpolate frame A -> frame B within clip
-        let cur_range = bank.clip_range_of(inst.current_sample);
-        let a = inst.current_sample.min(bank.poses.len() - 1);
-        let b = if a + 1 < cur_range.end {
-            a + 1
-        } else {
-            cur_range.start
-        };
-        let pa = &bank.poses[a];
-        let pb = &bank.poses[b];
-        let t = inst.sample_fraction.clamp(0.0, 1.0);
-
-        // Preserve both historical poses until a possible inertialized cut has consumed
-        // their velocity. Swap the two buffers only when the new pose is ready to write.
-        std::mem::swap(&mut inst.current_pose, &mut inst.prev_pose);
-        inst.prev_dt = ctx.dt.max(1.0 / 120.0);
-        inst.current_pose.hip = pa.hip.lerp(pb.hip, t);
-        for (i, dst) in inst.current_pose.rotations.iter_mut().enumerate() {
-            let src = if inst.mirrored {
-                bank.mirror_table.paired_bone.get(i).copied().unwrap_or(i)
-            } else {
-                i
-            };
-            let (Some(a), Some(b)) = (pa.rotations.get(src), pb.rotations.get(src)) else {
-                continue;
-            };
-            let q = a.slerp(*b, t);
-            *dst = if inst.mirrored {
-                Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize()
-            } else {
-                q
-            };
-        }
-        if inst.mirrored {
-            inst.current_pose.hip.x = -inst.current_pose.hip.x;
-        }
-
+        let pa = &bank.poses[inst.current_sample.min(bank.poses.len() - 1)];
         let vel_x = if inst.mirrored {
             -pa.ground_velocity.x
         } else {
@@ -475,6 +452,68 @@ impl AnimTrait for MotionMatchingTrait {
         };
         let step_local = Vec3::new(vel_x, 0.0, pa.ground_velocity.y) * ctx.dt;
         out_root_motion.translation = ctx.world_rot * step_local;
+    }
+}
+
+impl UafInstance {
+    pub(crate) fn begin_pose(&mut self, dt: f32) {
+        // Preserve both historical poses until a cut has consumed their velocity.
+        std::mem::swap(&mut self.current_pose, &mut self.prev_pose);
+        self.prev_dt = dt.max(1. / 120.);
+    }
+
+    pub(crate) fn sample_current(&mut self, bank: &MotionBank) {
+        if bank.poses.is_empty() {
+            self.current_pose.copy_from(&self.prev_pose);
+            return;
+        }
+        let a = self.current_sample.min(bank.poses.len() - 1);
+        let range = bank.clip_range_of(a);
+        let b = if a + 1 < range.end {
+            a + 1
+        } else {
+            range.start
+        };
+        sample_pose(
+            bank,
+            a,
+            b,
+            self.sample_fraction.clamp(0., 1.),
+            self.mirrored,
+            &mut self.current_pose,
+        );
+    }
+}
+
+pub(crate) fn sample_pose(
+    bank: &MotionBank,
+    a: usize,
+    b: usize,
+    t: f32,
+    mirrored: bool,
+    pose: &mut CompactPose,
+) {
+    let pa = &bank.poses[a];
+    let pb = &bank.poses[b];
+    pose.hip = pa.hip.lerp(pb.hip, t);
+    for (i, dst) in pose.rotations.iter_mut().enumerate() {
+        let src = if mirrored {
+            bank.mirror_table.paired_bone.get(i).copied().unwrap_or(i)
+        } else {
+            i
+        };
+        let (Some(a), Some(b)) = (pa.rotations.get(src), pb.rotations.get(src)) else {
+            continue;
+        };
+        let q = a.slerp(*b, t);
+        *dst = if mirrored {
+            Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize()
+        } else {
+            q
+        };
+    }
+    if mirrored {
+        pose.hip.x = -pose.hip.x;
     }
 }
 
@@ -516,16 +555,28 @@ impl AnimTrait for InertializationTrait {
         inst: &mut UafInstance,
         _out_root_motion: &mut RootMotionDelta,
     ) {
-        let d = if inst.hermite_duration_s > 0.01 {
+        if self.advance(ctx.dt, inst) {
+            self.apply(inst);
+        }
+    }
+}
+
+impl InertializationTrait {
+    fn duration(&self, inst: &UafInstance) -> f32 {
+        if inst.hermite_duration_s > 0.01 {
             inst.hermite_duration_s
         } else {
             self.default_duration_s
-        };
-        inst.hermite_elapsed_s += ctx.dt;
-        if inst.hermite_elapsed_s >= d {
-            return;
         }
-        let (w0, w1) = Self::hermite_weights(inst.hermite_elapsed_s, d);
+    }
+
+    pub(crate) fn advance(&self, dt: f32, inst: &mut UafInstance) -> bool {
+        inst.hermite_elapsed_s += dt;
+        inst.hermite_elapsed_s < self.duration(inst)
+    }
+
+    pub(crate) fn apply(&self, inst: &mut UafInstance) {
+        let (w0, w1) = Self::hermite_weights(inst.hermite_elapsed_s, self.duration(inst));
         let hip_off = inst.hermite_hip_x0 * w0 + inst.hermite_hip_v0 * w1;
         inst.current_pose.hip += hip_off;
 
@@ -723,33 +774,43 @@ impl AnimTrait for UpperBodyOverlayTrait {
     }
 }
 
-/// Composable UAF TraitStack (declared like Unreal AnimNext TraitStack).
+/// Shared policies. Stateless pose modifiers and their links are compiled
+/// from the bank's evaluation graph, independently of per-actor state.
 pub struct TraitStack {
-    traits: Vec<Box<dyn AnimTrait>>,
+    pub matching: MotionMatchingTrait,
+    pub inertialization: InertializationTrait,
+    pub warping: MotionWarpingStackTrait,
 }
 
 impl TraitStack {
     pub fn default_locomotion(warper: MotionWarpingTrait) -> Self {
         Self {
-            traits: vec![
-                Box::new(MotionMatchingTrait::default()),
-                Box::new(InertializationTrait::default()),
-                Box::new(MotionWarpingStackTrait { warper }),
-                Box::new(FootIkTrait),
-                Box::new(UpperBodyOverlayTrait),
-            ],
+            matching: MotionMatchingTrait::default(),
+            inertialization: InertializationTrait::default(),
+            warping: MotionWarpingStackTrait { warper },
         }
     }
 
+    /// Advance state and events once per simulation frame, even at reduced pose rates.
+    pub fn update(&self, ctx: &UafEvalContext, inst: &mut UafInstance) -> bool {
+        let transition = inst
+            .graph
+            .advance(ctx.bank, &ctx.physics, ctx.dt, &inst.current_pose);
+        transition
+            || ctx
+                .bank
+                .graph
+                .evaluation()
+                .changed_since(&inst.last_evaluation)
+    }
+
+    /// Evaluate an updated instance. Repeated calls do not re-run graph transitions.
     pub fn evaluate(&self, ctx: &UafEvalContext, inst: &mut UafInstance) -> RootMotionDelta {
-        let mut rm = RootMotionDelta::default();
-        for t in &self.traits {
-            t.evaluate(ctx, inst, &mut rm);
+        thread_local! {
+            static VM: std::cell::RefCell<EvaluationVm> =
+                std::cell::RefCell::new(EvaluationVm::default());
         }
-        inst.graph
-            .compose(ctx.bank, &ctx.physics, &mut inst.current_pose);
-        inst.last_root_motion = rm;
-        rm
+        VM.with(|vm| vm.borrow_mut().evaluate(self, ctx, inst))
     }
 }
 
@@ -842,25 +903,30 @@ pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize 
     let grain = jobs.len().div_ceil(pool.total_slots() * 2).max(4);
     pool.count_chunks_mut(jobs, grain, |batch| {
         thread_local! {
-            static SCRATCH: std::cell::RefCell<(Vec<Mat4>,CompactPose)> =
-                std::cell::RefCell::new((Vec::new(),CompactPose::identity(0)));
+            static SCRATCH: std::cell::RefCell<(Vec<Mat4>, CompactPose, EvaluationVm)> =
+                std::cell::RefCell::new((Vec::new(), CompactPose::identity(0), EvaluationVm::default()));
         }
         let mut ticks = 0;
         SCRATCH.with(|local| {
-            let (global, blended) = &mut *local.borrow_mut();
+            let (global, blended, vm) = &mut *local.borrow_mut();
             for task in batch.iter_mut() {
                 let inst = &mut task.instance;
                 let count = task.skeleton.joint_names.len();
+                let changed = task.stack.update(&task.ctx, inst);
+                // A one-shot refresh must not change the configured interval:
+                // otherwise returning to it would force a second refresh next tick.
+                let active_blend = inst.graph.transition_weight(task.ctx.bank) < 1.
+                    || inst.graph.hit_weight > 0.
+                    || inst.graph.state == crate::AnimState::Land;
                 let (step, alpha) = inst.cadence.tick(
                     task.ctx.dt,
                     task.interval,
                     inst.entity.index,
-                    task.reset || inst.palette.len() != count,
+                    changed || active_blend || task.reset || inst.palette.len() != count,
                 );
                 if let Some(delta) = step {
-                    let original = std::mem::replace(&mut task.ctx.dt, delta);
-                    task.stack.evaluate(&task.ctx, inst);
-                    task.ctx.dt = original;
+                    let eval = UafEvalContext { dt: delta, ..task.ctx };
+                    vm.evaluate(task.stack, &eval, inst);
                     ticks += 1;
                 }
                 let pose = if alpha >= 1.0 {

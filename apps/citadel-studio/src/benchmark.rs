@@ -137,6 +137,12 @@ pub(super) fn run_benchmark(
 
     // Track actors entering each graph state, independent of pose LOD/cadence.
     let mut visited = vec![0u16; engine.npcs.len()];
+    let mut revisions: Vec<_> = engine
+        .npcs
+        .iter()
+        .map(|a| a.uaf.last_evaluation.revision)
+        .collect();
+    let (mut tasks, mut samples, mut cache_hits, mut max_depth) = (0u64, 0u64, 0u64, 0usize);
     for f in 0..frames {
         let progress = f as f32 / frames.max(1) as f32;
         let cel = light_rig.update_day_night(
@@ -161,7 +167,15 @@ pub(super) fn run_benchmark(
         if let Some(report) = &mut report {
             report.collect()?;
         }
-        for (mask, actor) in visited.iter_mut().zip(&engine.npcs) {
+        for ((mask, revision), actor) in visited.iter_mut().zip(&mut revisions).zip(&engine.npcs) {
+            let stats = actor.uaf.last_evaluation;
+            if stats.revision != *revision {
+                *revision = stats.revision;
+                tasks += stats.task_count as u64;
+                samples += stats.samples as u64;
+                cache_hits += stats.cache_hits as u64;
+                max_depth = max_depth.max(stats.blend_depth);
+            }
             if !actor.uaf.graph.initialized() {
                 continue;
             }
@@ -255,6 +269,13 @@ pub(super) fn run_benchmark(
         "UAF             : {:.1} graph evaluations/frame",
         poses as f64 / n
     );
+    if poses != 0 {
+        println!(
+            "UAF VM          : {:.2} tasks/pose | {:.2} samples/pose | {cache_hits} cache hits | peak blend depth {max_depth}",
+            tasks as f64 / poses as f64,
+            samples as f64 / poses as f64
+        );
+    }
     if !visited.is_empty() {
         use engine_uaf::AnimState::*;
         let counts = [Idle, Walk, Run, Jump, DoubleJump, Fall, Vault, Land].map(|state| {

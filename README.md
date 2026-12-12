@@ -63,6 +63,7 @@ New-Item -ItemType Directory -Force -Path target/measurements
 - [模块职责与审查记录](docs/modules.md) 列出全部工作区包、依赖方向和本次接口变化。
 - [场景与模拟](docs/scenes.md) 说明场景包、分区流送、物理和动画如何协作。
 - [世界分区与 ECS](docs/world-ecs.md) 给出场景系统示例、实体生命周期、性能测量方法和大世界重构顺序。
+- [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。
 - [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。
 - [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。
 - [开发与验证](CONTRIBUTING.md) 提供测试、验证层和压力测试命令。

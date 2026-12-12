@@ -36,6 +36,8 @@ $studio = '.\target\release\citadel-studio.exe'
 
 ## 动画图
 
+[UAF 动画运行时](uaf.md) 介绍[求值图](../assets/motion/pose-graphs/evaluation.json)的控制分支、片段播放、分层遮罩、任务执行和性能诊断。
+
 [locomotion.json](../assets/motion/pose-graphs/locomotion.json) 定义状态优先级、速度阈值、切换时间、落地时长以及受击阈值和衰减时间。加载时检查状态完整性和参数范围。每个角色独立持有状态和计时器，同一动作库共享只读规则及片段。
 
 ```mermaid
