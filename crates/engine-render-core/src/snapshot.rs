@@ -706,6 +706,8 @@ impl RenderSnapshot {
     }
 }
 
+mod skin_slices;
+pub use skin_slices::{SkinLookup, SkinSlices};
 mod extract;
 pub use extract::{
     ExtractionCache, RenderPageStats, RenderWorld, extract_snapshot, extract_snapshot_cached,

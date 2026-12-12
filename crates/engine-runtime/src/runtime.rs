@@ -16,7 +16,9 @@ use engine_physics::{
 };
 use engine_render_core::{
     CameraSnapshot, RenderConfig,
-    snapshot::{ExtractionCache, extract_snapshot_cached, foliage_wind_variant},
+    snapshot::{
+        ExtractionCache, SkinLookup, SkinSlices, extract_snapshot_cached, foliage_wind_variant,
+    },
 };
 use engine_rhi_vulkan::{VulkanDevice, VulkanSwapchain};
 use engine_uaf::{
@@ -95,8 +97,8 @@ struct AnimationScratch {
     inputs: Vec<ActorInput>,
     warps: Vec<WarpTarget>,
     children: Vec<EntityId>,
-    current: HashMap<EntityId, (u32, u32)>,
-    previous: HashMap<EntityId, (u32, u32)>,
+    current: SkinSlices,
+    previous: SkinSlices,
     palette_capacity: usize,
     rigs: HashMap<AssetId, RigBinding>,
     revision: u64,

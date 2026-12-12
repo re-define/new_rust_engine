@@ -140,8 +140,8 @@ pub fn extract_snapshot(
     camera: CameraSnapshot,
     prev_view_proj: Mat4,
     prev_world_models: &mut HashMap<EntityId, (DVec3, Mat4)>,
-    entity_skin_slices: &HashMap<EntityId, (u32, u32)>,
-    entity_prev_skin_slices: &HashMap<EntityId, (u32, u32)>,
+    entity_skin_slices: &impl SkinLookup,
+    entity_prev_skin_slices: &impl SkinLookup,
     foliage_skin_base: Option<u32>,
     prev_foliage_skin_base: Option<u32>,
     skin_matrices: Vec<Mat4>,
@@ -174,8 +174,8 @@ pub fn extract_snapshot_cached(
     camera: CameraSnapshot,
     prev_view_proj: Mat4,
     prev_world_models: &mut HashMap<EntityId, (DVec3, Mat4)>,
-    entity_skin_slices: &HashMap<EntityId, (u32, u32)>,
-    entity_prev_skin_slices: &HashMap<EntityId, (u32, u32)>,
+    entity_skin_slices: &impl SkinLookup,
+    entity_prev_skin_slices: &impl SkinLookup,
     foliage_skin_base: Option<u32>,
     prev_foliage_skin_base: Option<u32>,
     skin_matrices: Vec<Mat4>,
@@ -213,7 +213,7 @@ pub fn extract_snapshot_cached(
     cache.current_models.clear();
     let mut items = reuse_vec(
         std::mem::take(&mut cache.spare.items),
-        entity_skin_slices.len() + cache.display.len(),
+        entity_skin_slices.keys().len() + cache.display.len(),
     );
     let mut dir_lights: Vec<(EntityId, GpuLight, bool)> = Vec::new();
     let mut local_lights = Vec::new();
@@ -444,9 +444,10 @@ pub fn extract_snapshot_cached(
                     | EntityTags::DYNAMIC_BODY.0
                     | EntityTags::KINEMATIC.0,
             );
+            let skin = entity_skin_slices.get(&row.id);
             let is_dynamic_transform = display.is_some()
                 || row.tags.intersects(DYNAMIC_MASK)
-                || entity_skin_slices.contains_key(&row.id)
+                || skin.is_some()
                 || world.bone_attachments().contains_key(&row.id);
             let mut motion_valid = !render.discontinuities.contains(&row.id);
             let current = (world_pos, rotation_scale);
@@ -461,35 +462,34 @@ pub fn extract_snapshot_cached(
             };
 
             // Assign either Character UAF dual-frame skin slice OR 12-Bone Foliage Nanite Skin slice (zero WPO!)
-            let (skin_offset, prev_skin_offset, skin_count) =
-                if let Some(&(off, cnt)) = entity_skin_slices.get(&row.id) {
-                    let prev_off = entity_prev_skin_slices
-                        .get(&row.id)
-                        .filter(|&&(_, pc)| pc == cnt)
-                        .map(|&(po, _)| po)
-                        .unwrap_or_else(|| {
-                            motion_valid = false;
-                            off
-                        });
-                    (off, prev_off, cnt)
-                } else if let Some(base) = foliage_skin_base
-                    && has_joints
-                    && (row.tags.contains(EntityTags::WIND_ANIMATED)
-                        || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
-                {
-                    let variant = foliage_wind_variant(world_pos);
-                    let rel_off = (variant * FOLIAGE_BONE_COUNT) as u32;
-                    let curr_off = base + rel_off;
-                    let prev_off = prev_foliage_skin_base
-                        .map(|pb| pb + rel_off)
-                        .unwrap_or_else(|| {
-                            motion_valid = false;
-                            curr_off
-                        });
-                    (curr_off, prev_off, FOLIAGE_BONE_COUNT as u32)
-                } else {
-                    (u32::MAX, u32::MAX, 0)
-                };
+            let (skin_offset, prev_skin_offset, skin_count) = if let Some(&(off, cnt)) = skin {
+                let prev_off = entity_prev_skin_slices
+                    .get(&row.id)
+                    .filter(|&&(_, pc)| pc == cnt)
+                    .map(|&(po, _)| po)
+                    .unwrap_or_else(|| {
+                        motion_valid = false;
+                        off
+                    });
+                (off, prev_off, cnt)
+            } else if let Some(base) = foliage_skin_base
+                && has_joints
+                && (row.tags.contains(EntityTags::WIND_ANIMATED)
+                    || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
+            {
+                let variant = foliage_wind_variant(world_pos);
+                let rel_off = (variant * FOLIAGE_BONE_COUNT) as u32;
+                let curr_off = base + rel_off;
+                let prev_off = prev_foliage_skin_base
+                    .map(|pb| pb + rel_off)
+                    .unwrap_or_else(|| {
+                        motion_valid = false;
+                        curr_off
+                    });
+                (curr_off, prev_off, FOLIAGE_BONE_COUNT as u32)
+            } else {
+                (u32::MAX, u32::MAX, 0)
+            };
 
             // Exact world & camera-relative bounding sphere for GPU-driven culling + persistent GPUScene diffing!
             let scl = row.transform.scl();
