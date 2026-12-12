@@ -125,13 +125,14 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
             float2 ndc = uv * 2.0 - 1.0;
             float4 farW = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
             float3 viewDir = normalize(farW.xyz / max(abs(farW.w), 1e-5));
-            float4 curClip = mul(cam.view_proj, float4(viewDir * 2000.0, 1.0));
-            float4 prevClip = mul(cam.prev_view_proj, float4(viewDir * 2000.0, 1.0));
+            float4 curClip = mul(cam.view_proj, float4(viewDir, 0.0));
+            float4 prevClip = mul(cam.prev_view_proj, float4(viewDir, 0.0));
             float2 curNdc = curClip.xy / max(abs(curClip.w), 1e-5) + cam.jitter_and_flags.xy;
             float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-5);
-            vel = (curNdc - prevNdc) * 0.5;
+            vel = prevClip.w > 0 ? (curNdc - prevNdc) * 0.5 : float2(2.0);
         } else {
-            vel = gTextures[pc.motion_slot].Load(int3(tid.xy, 0)).rg;
+            float4 motion = gTextures[pc.motion_slot].Load(int3(tid.xy, 0));
+            vel = motion.z > 0 ? motion.xy : float2(2.0);
         }
 
         float2 prevUv = uv - vel;

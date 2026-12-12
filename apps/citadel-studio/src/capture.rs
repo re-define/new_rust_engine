@@ -400,3 +400,65 @@ pub(super) fn run_video_capture(
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan and the mover-lab scene assets"]
+fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
+    use engine_render_core::{
+        DenoiseMode,
+        modules::{ParticleMode, RenderOptions},
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/mover-lab"))?;
+    let run = packages::StudioRun {
+        size: [642, 362], // include partially covered probe tiles
+        npcs: 1,
+        render: RenderOptions {
+            particles: ParticleMode::Off,
+            ..Default::default()
+        },
+    };
+    let (mut engine, mut lights) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    engine.synchronous_streaming = true;
+    engine.render_config.enable_taa = false;
+    let cel = lights.update_day_night(&mut engine.world, engine.hour_override, false, 0.);
+    let cam = make_camera(
+        scene.camera(),
+        scene.sample_camera(0.),
+        run.size,
+        run.size,
+        0.,
+        &cel,
+        [0.; 2],
+    );
+
+    // Freeze transforms and jitter, vary only the stochastic samples. Switch
+    // denoising on an existing renderer so stale resources cannot seed the run.
+    let mut measure = |mode| -> Result<f64> {
+        engine.render_config.denoise_mode = mode;
+        let mut previous = Vec::<u8>::new();
+        let mut delta = 0u64;
+        for frame in 0..32 {
+            let out = engine.step_frame(cam.clone(), 0., frame >= 16, None, cel.phase)?;
+            if let Some(pixels) = out.rgba8 {
+                delta += pixels
+                    .chunks_exact(4)
+                    .zip(previous.chunks_exact(4))
+                    .map(|(a, b)| (0..3).map(|c| u64::from(a[c].abs_diff(b[c]))).sum::<u64>())
+                    .sum::<u64>();
+                previous = pixels;
+            }
+        }
+        assert_eq!(previous.len(), (run.size[0] * run.size[1] * 4) as usize);
+        Ok(delta as f64 / (15. * 3. * f64::from(run.size[0] * run.size[1])))
+    };
+    let raw = measure(DenoiseMode::Off)?;
+    let filtered = measure(DenoiseMode::RelaxAtrous)?;
+    let bypass = measure(DenoiseMode::Off)?;
+    let restored = measure(DenoiseMode::RelaxAtrous)?;
+    println!(
+        "Mean absolute RGB delta (8-bit) {raw:.4} -> {filtered:.4} -> {bypass:.4} -> {restored:.4}"
+    );
+    assert!(filtered.max(restored) < raw.min(bypass));
+    Ok(())
+}

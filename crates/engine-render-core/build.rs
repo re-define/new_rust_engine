@@ -225,6 +225,7 @@ fn main() {
         ("FOG_RT_COMP", "fog_rt.slang", "cs_inject", "compute", "fog_rt.comp.spv", &[]),
         ("RAY_SHADOW_COMP", "ray_shadow.slang", "cs_main", "compute", "ray_shadow.comp.spv", &[]),
         ("GI_TRACE_COMP", "gi.slang", "cs_trace", "compute", "gi_trace.comp.spv", &[]),
+        ("GI_FILTER_COMP", "gi.slang", "cs_filter", "compute", "gi_filter.comp.spv", &[]),
         ("GI_RESOLVE_COMP", "gi.slang", "cs_resolve", "compute", "gi_resolve.comp.spv", &[]),
         ("GI_RT_COMP", "gi_rt.slang", "cs_trace", "compute", "gi_rt.comp.spv", &[]),
         ("PCG_POINTS_COMP", "particles.slang", "cs_points", "compute", "pcg_points.comp.spv", &[]),

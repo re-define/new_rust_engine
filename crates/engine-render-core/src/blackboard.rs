@@ -25,6 +25,8 @@ pub struct RenderBlackboard {
     pub gbuf_albedo: Option<RdgImageId>,
     pub gbuf_normal: Option<RdgImageId>,
     pub depth_reverse_z: Option<RdgImageId>,
+    /// RGBA16F: unjittered UV delta (current minus previous), previous view depth
+    /// (zero invalidates reprojection), and a surface signature (zero for sky).
     pub motion_vectors: Option<RdgImageId>,
     pub shadow_map_far: Option<RdgImageId>,
     pub vsm_pool: Option<RdgImageId>,

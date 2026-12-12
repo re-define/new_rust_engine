@@ -124,6 +124,7 @@ void skinVertexDual(
     float3 lp = v.pos;
     float3 plp = v.pos;
     float3 ln = unpackVertexNormal(v.oct_normal);
+    float3 prev_ln = ln;
     uint skin_cnt = instSkinCount(inst);
     if (inst.skin_offset != 0xFFFFFFFFu && vf.skin_mats_bda != 0 && skin_cnt > 0u && skin_verts_bda != 0) {
         uint4 j;
@@ -147,6 +148,7 @@ void skinVertexDual(
                          + skins[p_off + j.z] * w.z
                          + skins[p_off + j.w] * w.w;
             plp = mul(psm, float4(v.pos, 1.0)).xyz;
+            prev_ln = normalize(mul((float3x3)psm, prev_ln));
         }
     }
     // Generic data-driven UV-flow surface displacement (evaluates both `t` and `t - dt` for exact motion vectors!)
@@ -157,11 +159,28 @@ void skinVertexDual(
         float wave_cur = sin(v.uv.y * 28.0 - t_cur * flow_spd + v.uv.x * 6.0) * mat.custom_vec1.w;
         float wave_prev = sin(v.uv.y * 28.0 - t_prev * flow_spd + v.uv.x * 6.0) * mat.custom_vec1.w;
         lp += ln * wave_cur;
-        plp += ln * wave_prev;
+        plp += prev_ln * wave_prev;
     }
     out_pos = lp;
     out_prev_pos = plp;
     out_nrm = ln;
+}
+
+// UV displacement excludes projection jitter. Z is expected previous view
+// depth (zero rejects history). W is an exactly representable fp16 surface
+// signature independent of the streaming page, triangle and draw-job index.
+float4 surfaceMotion(GpuCamera cam, GpuDrawInstance inst, float2 ndc, float3 previous,
+                     uint part, uint material) {
+    uint placement = part == ASSEMBLY_PART_NONE ? part : part - inst.assembly_transform_offset;
+    uint key = inst.motion_key ^ (placement * 0x85ebca6bu) ^ (material * 0xc2b2ae35u);
+    key = (key ^ (key >> 16)) * 0x7feb352du;
+    float tag = float(((key ^ (key >> 15)) & 2047u) + 1u);
+    float4 p = mul(cam.prev_view_proj, float4(previous,1));
+    if (inst.motion_invalid != 0 || (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0
+        || p.w <= 1e-5 || p.w > 65504 || any(!isfinite(p)) || any(abs(p.xy)>p.w))
+        return float4(0,0,0,tag);
+    float2 delta = (ndc + cam.jitter_and_flags.xy - p.xy/p.w)*0.5;
+    return float4(delta,p.w,tag);
 }
 
 /// Compile-time specialized per-bin material evaluator (`SHADING_BIN` is a compile-time constant ->
@@ -273,7 +292,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     float3 ddy_wp = float3(0.0);
     float3 ddx_n  = float3(0.0);
     float3 ddy_n  = float3(0.0);
-    float2 vel    = float2(0.0);
+    float3 previous_position;
     float3 pal_albedo = float3(1.0);
     float2 pal_rm = float2(mat.pbr_params.y, mat.pbr_params.x);
     bool is_voxel_brick = (kind == VIS_KIND_BRICK);
@@ -331,11 +350,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         );
         float3 c_trans = float3(curr_model[0][3], curr_model[1][3], curr_model[2][3]);
         float3 unskinned_local = mul(invert3x3(cm3), world_pos - c_trans);
-        float3 prev_wp = mul(prev_model, float4(unskinned_local, 1.0)).xyz;
-        float4 cur_c = mul(cam.view_proj, float4(world_pos, 1.0));
-        float4 prev_c = mul(cam.prev_view_proj, float4(prev_wp, 1.0));
-        vel = ((cur_c.xy / max(abs(cur_c.w), 1e-5) + cam.jitter_and_flags.xy)
-            -  (prev_c.xy / max(abs(prev_c.w), 1e-5))) * 0.5;
+        previous_position = mul(prev_model, float4(unskinned_local, 1.0)).xyz;
     } else {
         VertexData* raw_verts;
         uint64_t skin_verts_bda;
@@ -391,14 +406,10 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         ddx_n  = wn0 * b.ddx.x + wn1 * b.ddx.y + wn2 * b.ddx.z;
         ddy_n  = wn0 * b.ddy.x + wn1 * b.ddy.y + wn2 * b.ddy.z;
 
-        float3 pwp0 = mul(inst_prev_model, float4(plp0, 1.0)).xyz;
-        float3 pwp1 = mul(inst_prev_model, float4(plp1, 1.0)).xyz;
-        float3 pwp2 = mul(inst_prev_model, float4(plp2, 1.0)).xyz;
-        float3 prev_wp = pwp0 * b.lambda.x + pwp1 * b.lambda.y + pwp2 * b.lambda.z;
-        float4 cur_c = c0 * b.lambda.x + c1 * b.lambda.y + c2 * b.lambda.z;
-        float4 prev_c = mul(cam.prev_view_proj, float4(prev_wp, 1.0));
-        vel = ((cur_c.xy / max(abs(cur_c.w), 1e-5) + cam.jitter_and_flags.xy)
-            -  (prev_c.xy / max(abs(prev_c.w), 1e-5))) * 0.5;
+        // Use the visible triangle's perspective-correct barycentrics for
+        // both traditional and paged hardware/software cluster rasterization.
+        float3 prev_local = plp0 * b.lambda.x + plp1 * b.lambda.y + plp2 * b.lambda.z;
+        previous_position = mul(inst_prev_model, float4(prev_local, 1.0)).xyz;
 
         if ((SHADING_BIN == SHADING_PBR || SHADING_BIN == SHADING_TOON)
             && (mat.extra_slots.w & MAT_FLAG_UV_LUT) != 0u
@@ -653,7 +664,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     // Write Slim 16 B/px GBuffer (`GBuf_Albedo` + `GBuf_Normal` with Octahedral N & exact SGGX alpha)!
     gStorageImages[pc.out_albedo_u][px] = packGbufAlbedo(albedo, out_shading, metallic);
     gStorageImages[pc.out_normal_u][px] = packGbufNormal(wn, filteredRough, is_voxel_brick, vox_ndf_alpha);
-    gStorageImages[pc.out_motion_u][px] = float4(vel, 0.0, 0.0);
+    gStorageImages[pc.out_motion_u][px] = surfaceMotion(cam, inst, pixel_ndc, previous_position, part_slot, eff_mat_idx);
 }
 
 [shader("compute")] [numthreads(64, 1, 1)]

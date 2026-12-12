@@ -273,8 +273,8 @@ pub struct GpuDrawInstance {
     pub assembly_transform_offset: u32,
     /// Number of `GpuAssemblyPart` micro-instances (`0` = regular single-mesh instance!).
     pub assembly_transform_count: u32,
-    pub _asm_pad0: u32,
-    pub _asm_pad1: u32,
+    pub motion_key: u32,
+    pub motion_invalid: u32,
 }
 const _: () = assert!(std::mem::size_of::<GpuDrawInstance>() == 112);
 
@@ -592,6 +592,7 @@ pub struct ExtractedRenderItem {
     pub tags: EntityTags,
     pub model: Mat4,
     pub prev_model: Mat4,
+    pub motion_valid: bool,
     pub tint: [f32; 4],
     pub skin_offset: u32,
     pub prev_skin_offset: u32,
@@ -898,7 +899,8 @@ pub fn extract_snapshot_cached(
                     )?;
                     let mut bmin = Vec3::splat(f32::INFINITY);
                     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-                    let mut any_joints = false;
+                    // Even a rigid part may inherit a moving parent bone.
+                    let mut any_joints = asm.placements.iter().any(|p| p.bone_index != u32::MAX);
                     let mut part_spheres: Vec<([f32; 3], f32, bool)> =
                         Vec::with_capacity(asm.parts.len());
                     for part in &asm.parts {
@@ -963,6 +965,7 @@ pub fn extract_snapshot_cached(
                 || row.tags.intersects(DYNAMIC_MASK)
                 || entity_skin_slices.contains_key(&row.id)
                 || world.bone_attachments.contains_key(&row.id);
+            let mut motion_valid = true;
             let prev_model = if is_dynamic_transform {
                 let pm = prev_world_models
                     .get(&row.id)
@@ -970,7 +973,10 @@ pub fn extract_snapshot_cached(
                         let rel = (*prev_wp - camera.world_pos).as_vec3();
                         Mat4::from_translation(rel) * *prev_rot_scl
                     })
-                    .unwrap_or(model);
+                    .unwrap_or_else(|| {
+                        motion_valid = false;
+                        model
+                    });
                 let rot_scl = Mat4::from_scale_rotation_translation(
                     row.transform.scl(),
                     rotation,
@@ -991,7 +997,10 @@ pub fn extract_snapshot_cached(
                         .get(&row.id)
                         .filter(|&&(_, pc)| pc == cnt)
                         .map(|&(po, _)| po)
-                        .unwrap_or(off);
+                        .unwrap_or_else(|| {
+                            motion_valid = false;
+                            off
+                        });
                     (off, prev_off, cnt)
                 } else if let Some(base) = foliage_skin_base
                     && has_joints
@@ -1003,7 +1012,10 @@ pub fn extract_snapshot_cached(
                     let curr_off = base + rel_off;
                     let prev_off = prev_foliage_skin_base
                         .map(|pb| pb + rel_off)
-                        .unwrap_or(curr_off);
+                        .unwrap_or_else(|| {
+                            motion_valid = false;
+                            curr_off
+                        });
                     (curr_off, prev_off, FOLIAGE_BONE_COUNT as u32)
                 } else {
                     (u32::MAX, u32::MAX, 0)
@@ -1026,6 +1038,7 @@ pub fn extract_snapshot_cached(
                 tags: row.tags,
                 model,
                 prev_model,
+                motion_valid,
                 tint: row.tint,
                 skin_offset,
                 prev_skin_offset,
@@ -1187,6 +1200,103 @@ mod tests {
         assert!(!occupied[STAT_BVH_NODES_VISITED]);
     }
 
+    fn test_camera() -> CameraSnapshot {
+        CameraSnapshot {
+            world_pos: DVec3::ZERO,
+            target: DVec3::new(0.0, 0.0, -10.0),
+            fov_y_rad: 1.0,
+            near: 0.1,
+            aspect: 16.0 / 9.0,
+            width: 1280,
+            height: 720,
+            time_s: 0.0,
+            hour_of_day: 12.0,
+            sun_toward_sky: Vec3::Y,
+            moon_toward_sky: Vec3::NEG_Y,
+            wind_strength: 0.5,
+            exposure_ev: 0.0,
+            jitter_ndc: [0.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn skin_motion_reprojects_into_previous_jittered_frame_after_rebase() {
+        let assets = AssetRegistry::new();
+        let mesh = assets.insert_named("moving", primitives::unit_cube());
+        let mut world = World::new(StreamingConfig::default(), 1).unwrap();
+        let mut old = test_camera();
+        old.world_pos = DVec3::new(100_000.0, 0.0, 0.0);
+        old.target += old.world_pos;
+        old.jitter_ndc = [-0.0004, 0.001];
+        let pos = old.world_pos + DVec3::new(0.0, 0.0, -5.0);
+        let id = world
+            .spawn(EntitySpawnDesc {
+                mesh: mesh.id,
+                world_position: pos,
+                tags: EntityTags::VISIBLE | EntityTags::PERSISTENT | EntityTags::CLUSTER_LOD,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut prev_models = HashMap::new();
+        let slices = HashMap::from([(id, (0, 1))]);
+        let mut extract = |world: &World, cam: CameraSnapshot, previous: &HashMap<_, _>| {
+            let vp = old.proj_matrix_unjittered()
+                * old.view_matrix()
+                * Mat4::from_translation((cam.world_pos - old.world_pos).as_vec3());
+            extract_snapshot(
+                2,
+                1. / 60.,
+                world,
+                &assets,
+                cam,
+                vp,
+                &mut prev_models,
+                &slices,
+                previous,
+                None,
+                None,
+                if previous.is_empty() {
+                    vec![Mat4::IDENTITY]
+                } else {
+                    vec![Mat4::from_translation(Vec3::Y * 0.1), Mat4::IDENTITY]
+                },
+                None,
+            )
+        };
+        let first = extract(&world, old.clone(), &HashMap::new());
+        assert!(!first.items[0].motion_valid);
+        world.set_world_transform(id, pos + DVec3::X * 0.25, Quat::IDENTITY, None);
+        let mut cam = old.clone();
+        cam.world_pos.x += 0.125;
+        cam.jitter_ndc = [0.0002, -0.0005];
+        let frame = extract(&world, cam.clone(), &HashMap::from([(id, (1, 1))]));
+        let item = &frame.items[0];
+        assert!(item.motion_valid);
+        let vertex = Vec3::new(0.15, 0.3, 0.).extend(1.);
+        let uv = |p: glam::Vec4| p.truncate().truncate() / p.w * 0.5 + 0.5;
+        let jitter = |c: &CameraSnapshot| glam::Vec2::from_array(c.jitter_ndc) * 0.5;
+        let current = uv(cam.proj_matrix_reverse_z()
+            * cam.view_matrix()
+            * item.model
+            * frame.skin_matrices[item.skin_offset as usize]
+            * vertex);
+        let previous = uv(frame.prev_view_proj
+            * item.prev_model
+            * frame.skin_matrices[item.prev_skin_offset as usize]
+            * vertex);
+        let velocity = current + jitter(&cam) - previous;
+        let reprojected = current - velocity + jitter(&cam) - jitter(&old);
+        let expected = uv(old.proj_matrix_reverse_z()
+            * old.view_matrix()
+            * first.items[0].model
+            * first.skin_matrices[0]
+            * vertex);
+        assert!(reprojected.abs_diff_eq(expected, 1e-6));
+        assert!(velocity.x > 0. && velocity.y < 0.);
+        let changed = extract(&world, cam, &HashMap::from([(id, (1, 2))]));
+        assert!(!changed.items[0].motion_valid);
+    }
+
     #[test]
     fn cached_blocks_rebase_and_invalidate_on_transform_asset_and_slot_reuse() {
         let assets = AssetRegistry::new();
@@ -1202,22 +1312,7 @@ mod tests {
             ..Default::default()
         });
         w.update_streaming(DVec3::ZERO).unwrap();
-        let cam = CameraSnapshot {
-            world_pos: DVec3::ZERO,
-            target: DVec3::new(0.0, 0.0, -10.0),
-            fov_y_rad: 1.0,
-            near: 0.1,
-            aspect: 16.0 / 9.0,
-            width: 1280,
-            height: 720,
-            time_s: 0.0,
-            hour_of_day: 12.0,
-            sun_toward_sky: Vec3::Y,
-            moon_toward_sky: Vec3::NEG_Y,
-            wind_strength: 0.5,
-            exposure_ev: 0.0,
-            jitter_ndc: [0.0, 0.0],
-        };
+        let cam = test_camera();
         let extract = |w: &World, cache: &mut ExtractionCache, x: f64| {
             let mut eye = cam.clone();
             eye.world_pos.x = x;
@@ -1363,22 +1458,7 @@ mod tests {
         assert!(world.bone_attachments.is_empty());
         assert_eq!(world.assemblies().len(), 2);
 
-        let cam = CameraSnapshot {
-            world_pos: DVec3::ZERO,
-            target: DVec3::new(0.0, 0.0, -10.0),
-            fov_y_rad: 1.0,
-            near: 0.1,
-            aspect: 16.0 / 9.0,
-            width: 1280,
-            height: 720,
-            time_s: 0.0,
-            hour_of_day: 12.0,
-            sun_toward_sky: Vec3::Y,
-            moon_toward_sky: Vec3::NEG_Y,
-            wind_strength: 0.5,
-            exposure_ev: 0.0,
-            jitter_ndc: [0.0, 0.0],
-        };
+        let cam = test_camera();
         let mut prev_models = HashMap::new();
         let snap = extract_snapshot(
             1,
@@ -1391,8 +1471,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             Some(0),
-            Some(0),
-            vec![Mat4::IDENTITY; 384],
+            Some((FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT) as u32),
+            vec![Mat4::IDENTITY; FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT * 2],
             None,
         );
         assert_eq!(
@@ -1402,11 +1482,41 @@ mod tests {
         );
         for item in &snap.items {
             assert_eq!(item.assembly, asm_h.id);
-            assert!(item.skin_offset != u32::MAX && item.skin_count == 12);
+            assert_ne!(item.skin_offset, u32::MAX);
+            assert_eq!(item.skin_count as usize, FOLIAGE_BONE_COUNT);
+            assert_eq!(
+                (item.prev_skin_offset - item.skin_offset) as usize,
+                FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT
+            );
+            assert!(item.motion_valid);
             assert!(item.bounds_radius >= 4.5);
         }
 
-        // Despawn cleans up `world.assemblies` cleanly with zero leak!
+        // Rigid placements inherit their parent palette even without vertex weights.
+        assets.insert_with_id(trunk_h.id, primitives::unit_cube());
+        assets.insert_with_id(bough_h.id, primitives::unit_cube());
+        let count = FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT;
+        let rigid = extract_snapshot(
+            2,
+            1. / 60.,
+            &world,
+            &assets,
+            test_camera(),
+            Mat4::IDENTITY,
+            &mut prev_models,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(0),
+            Some(count as u32),
+            vec![Mat4::IDENTITY; count * 2],
+            None,
+        );
+        assert_eq!(rigid.items.len(), 2);
+        for item in &rigid.items {
+            assert_eq!(item.skin_count as usize, FOLIAGE_BONE_COUNT);
+            assert_eq!(item.prev_skin_offset, item.skin_offset + count as u32);
+        }
+
         world.despawn(e0);
         world.despawn(e1);
         assert!(world.assemblies().is_empty());

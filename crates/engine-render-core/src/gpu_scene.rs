@@ -114,6 +114,7 @@ pub struct RenderPipelines {
     pub fog_rt: vk::Pipeline,
     pub ray_shadow: vk::Pipeline,
     pub gi_trace: vk::Pipeline,
+    pub gi_filter: vk::Pipeline,
     pub gi_resolve: vk::Pipeline,
     pub gi_rt: vk::Pipeline,
     pub pcg_points: vk::Pipeline,
@@ -401,6 +402,8 @@ impl RenderPipelines {
         };
         let gi_trace =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::GI_TRACE_COMP)?;
+        let gi_filter =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::GI_FILTER_COMP)?;
         let gi_resolve =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::GI_RESOLVE_COMP)?;
         let gi_rt = if device.mega.is_some() {
@@ -523,6 +526,7 @@ impl RenderPipelines {
             fog_rt,
             ray_shadow,
             gi_trace,
+            gi_filter,
             gi_resolve,
             gi_rt,
             pcg_points,
@@ -597,6 +601,7 @@ impl Drop for RenderPipelines {
             self.fog_rt,
             self.ray_shadow,
             self.gi_trace,
+            self.gi_filter,
             self.gi_resolve,
             self.gi_rt,
             self.pcg_points,
@@ -823,7 +828,7 @@ impl FrameRenderTargets {
             "MotionVectors",
             w,
             h,
-            vk::Format::R16G16_SFLOAT,
+            vk::Format::R16G16B16A16_SFLOAT,
             compute_s_u,
             vk::ImageAspectFlags::COLOR,
             1,
@@ -1631,7 +1636,9 @@ pub struct GpuSceneCache {
     scene_origin: glam::DVec3,
     scene_origin_initialized: bool,
     last_cam_world_pos: glam::DVec3,
-    has_prev_camera: bool,
+    last_view_direction: glam::Vec3,
+    last_frame_index: u64,
+    last_render_time_s: f32,
     /// Persistent `EntityId -> GPUScene slot` allocator with tombstone free-list (zero cascade shifting on chunk stream!).
     entity_to_slot: HashMap<EntityId, u32>,
     slot_to_entity: Vec<Option<EntityId>>,
@@ -2431,7 +2438,9 @@ impl GpuSceneCache {
             scene_origin: glam::DVec3::ZERO,
             scene_origin_initialized: false,
             last_cam_world_pos: glam::DVec3::ZERO,
-            has_prev_camera: false,
+            last_view_direction: glam::Vec3::ZERO,
+            last_frame_index: 0,
+            last_render_time_s: 0.0,
             entity_to_slot: HashMap::with_capacity(32_768),
             slot_to_entity: Vec::with_capacity(32_768),
             slot_seen_stamp: Vec::with_capacity(32_768),
@@ -3238,6 +3247,7 @@ impl GpuSceneCache {
         // Static entities keep identical slots across chunk streaming -> zero cascade dirty re-uploads!
         self.frame_stamp = self.frame_stamp.wrapping_add(1).max(1);
         let stamp = self.frame_stamp;
+        let uploaded_skin_count = snapshot.skin_matrices.len().min(Self::MAX_SKIN_MATRICES);
         let mut dynamic_prev_models: Vec<GpuPrevModel> = Vec::with_capacity(256);
         let mut dirty_patches: Vec<GpuInstancePatch> = Vec::with_capacity(256);
 
@@ -3271,11 +3281,11 @@ impl GpuSceneCache {
 
             let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) = if item.skin_offset != u32::MAX
                 && (item.skin_offset as usize).saturating_add(item.skin_count as usize)
-                    <= Self::MAX_SKIN_MATRICES
+                    <= uploaded_skin_count
             {
                 let p_off = if item.prev_skin_offset != u32::MAX
                     && (item.prev_skin_offset as usize).saturating_add(item.skin_count as usize)
-                        <= Self::MAX_SKIN_MATRICES
+                        <= uploaded_skin_count
                 {
                     item.prev_skin_offset
                 } else {
@@ -3332,8 +3342,14 @@ impl GpuSceneCache {
                 batch_and_base,
                 assembly_transform_offset: meta.asm_offset,
                 assembly_transform_count: meta.asm_count,
-                _asm_pad0: 0,
-                _asm_pad1: 0,
+                // Key follows the entity across GPU slot reuse, LOD and page changes.
+                motion_key: item.entity.index ^ item.entity.generation.wrapping_mul(0x9e3779b9),
+                motion_invalid: u32::from(
+                    !item.motion_valid
+                        || (item.is_dynamic_transform && prev_model_idx == u32::MAX)
+                        || safe_skin_cnt.min(255) != item.skin_count
+                        || safe_prev_skin_off != item.prev_skin_offset,
+                ),
             };
 
             if self.force_full_instance_sync || self.prev_instances_cpu[s_usize] != inst {
@@ -3412,11 +3428,14 @@ impl GpuSceneCache {
         let light_count = snapshot.lights.len().min(Self::MAX_LIGHTS) as u32;
         self.active_light_count = light_count;
 
+        let direction = (cam.target - cam.world_pos).as_vec3().normalize_or_zero();
         let camera_cut = snapshot.frame_index <= 1
-            || !self.has_prev_camera
+            || direction.dot(self.last_view_direction) < 0.7
+            || snapshot.frame_index != self.last_frame_index.wrapping_add(1)
             || (cam_wp - self.last_cam_world_pos).length() > 25.0;
+        self.last_view_direction = direction;
         self.last_cam_world_pos = cam_wp;
-        self.has_prev_camera = true;
+        self.last_frame_index = snapshot.frame_index;
         let camera_flags = if camera_cut {
             CAMERA_FLAG_RESET_HISTORY
         } else {
@@ -3505,7 +3524,13 @@ impl GpuSceneCache {
         let mat_table_bda = self.material_table_buf.device_address;
         let mut ws = world_surface;
         ws.weather_and_globals[2] = self.vt.stats.residency_mip_bias;
-        ws.weather_and_globals[3] = snapshot.delta_time_s.clamp(1.0e-4, 0.1);
+        // Displacement uses the render clock, which can pause or scrub independently of simulation.
+        ws.weather_and_globals[3] = if camera_cut {
+            0.0
+        } else {
+            cam.time_s - self.last_render_time_s
+        };
+        self.last_render_time_s = cam.time_s;
         let fb = &mut self.frame_bufs[slot];
         fb.world_surface_buf
             .write_mapped(0, bytemuck::bytes_of(&ws))?;

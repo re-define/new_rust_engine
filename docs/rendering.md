@@ -28,9 +28,23 @@
 
 [直接光着色器](../shaders/lighting_direct.slang) 借鉴 [Epic MegaLights](https://dev.epicgames.com/documentation/en-us/unreal-engine/megalights-in-unreal-engine) 的固定采样预算。光源网格按最多 512 个场景光源分配空间。在每个像素，超过 4 个局部候选时，按能量、距离、朝向和前一帧同一 8×8 区域里可见的光源建立累积分布，分层抽取 4 个样本并用采样概率补偿。筛选仍需遍历候选列表。标记 `casts_shadows` 的局部光在 `mega` 直接光模式下使用到光源的射线，VSM 路径改用短距离屏幕空间接触阴影。`clustered` 保留原有逐灯求值。
 
-[GI 探针](../shaders/gi.slang) 参考 [AMD GI-1.2](https://gpuopen.com/learn/gi-1-2-multibounce-indirect-rendering/) 的屏幕探针和两级世界空间辐射缓存。每个 8×8 区域从中心表面发出 4 条余弦加权射线。第二级记录第二个交点的直接光，第一级记录首个交点的直接光及第二级贡献。两个层级各有 131072 个单元，按世界位置和法线散列。前后帧独立存储，冲突时只允许一个写入者。探针使用前帧矩阵重投影，拒绝镜头切换、跳帧、平面距离或法线变化过大的历史，再按表面相似度插值到像素。
+[GI 探针](../shaders/gi.slang) 参考 [AMD GI-1.2](https://gpuopen.com/learn/gi-1-2-multibounce-indirect-rendering/) 的屏幕探针和两级世界空间辐射缓存。每个 8×8 区域从中心的漫反射表面发出 4 条余弦加权射线，按投影圆盘面积分层采样。第二级记录第二个交点的直接光，第一级记录首个交点的直接光及第二级贡献。两个层级各有 131072 个单元，按世界位置和法线散列。前后帧独立存储，冲突时只允许一个写入者。
 
-这两条路径是引擎内的独立实现。直接光沿用现有降噪和 TAA。间接光复用屏幕可见交点的 GBuffer 和直接光，屏幕外的硬件射线命中采用朝向入射方向的灰色漫反射近似，仅计算主方向光。屏幕空间路径无法恢复画面外的遮挡物。极亮光源、细薄几何和新显露区域仍可能有噪点或漏光。
+这两条路径是引擎内的独立实现。直接光保留高光细节，合成后参与 TAA。间接光复用屏幕可见交点的 GBuffer 和直接光，屏幕外的硬件射线命中采用朝向入射方向的灰色漫反射近似，仅计算主方向光。屏幕空间路径无法恢复画面外的遮挡物。极亮光源、细薄几何和新显露区域仍可能有噪点或漏光。
+
+### GI 降噪与运动向量
+
+[Gi12 调度](../crates/render-lighting/src/gi.rs) 在漫反射颜色调制前处理多次反弹的辐照度。默认的 `denoise relax` 模式按以下顺序运行。
+
+1. `Gi12TraceProbes` 记录相机相对位置、表面标识、法线、视深、平均辐照度和亮度二阶矩。`Gi12Filter1` 和 `Gi12Filter2` 以 1、2 个探针为步长做 3×3 à-trous 滤波，按表面归属、法线与平面距离限制邻域，第二级用方差估计区分光照突变和采样噪声。
+2. `Gi12Resolve` 按像素重建辐照度，使用运动向量和两帧的投影抖动定位上一帧。双线性采样的四个历史像素分别通过表面标识、预期深度和法线检查后才参与混合。按亮度方差裁剪历史，静止时最多积累 24 帧，快速运动时缩短到 8 帧。镜头切换、帧号不连续、光追模式或降噪开关变化会使旧历史失效。
+3. [最终合成](../shaders/denoise_atrous.slang) 对含环境光的间接光做一次保边滤波，随后叠加直接光。`denoise off` 旁路探针滤波、历史复用和最终滤波。`--gi ibl` 跳过整个 Gi12 路径。Gi12 的全分辨率历史按需分配两份，每份 16 字节/像素，1280×720 共约 28.1 MiB。关闭降噪后已分配的缓冲仍保留到渲染目标重建。
+
+[材质解析](../shaders/material_resolve.slang) 写入 RGBA16F 运动缓冲。RG 是去抖动的当前 UV 减上一帧 UV，B 是同一表面上一帧的线性视深，0 表示不可重投影。A 是实体、组合件局部序号和材质的 11 位散列加 1，天空保留 0。散列可能冲突，因此仍需检查深度和法线。
+
+普通三角形和 Nanite 硬件、软件光栅化的分页三角簇共用当前可见点的透视校正重心坐标。上一帧位置取自上次显示的骨骼矩阵、组合件父骨骼和实例变换。体素砖从当前命中点反算局部坐标，再应用前一帧变换。动画图切换保留旧姿态，瞬移或缺少匹配的骨骼矩阵时拒绝历史。TAA 对天空只计算相机旋转。
+
+在有 Vulkan 和场景资源的机器上运行 `cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture`。测试固定相机、灯光和姿态，关闭粒子、TAA 与投影抖动，交替切换两次降噪，比较每轮预热后相邻帧的 RGB 平均绝对差。
 
 ### 簇模板与阴影
 
@@ -46,7 +60,7 @@
 
 [WorldScatter 和 ParticleSystem](../crates/render-effects/src/particles.rs) 通过 `RenderBlackboard` 的 `PcgPoints` 交换点集。每点为 12 字节世界坐标和 4 字节种子，默认覆盖相机附近 13³ 个边长 4 米的单元。点由单元坐标确定，移动相机时重叠单元保持稳定。替换点源时在粒子模块前写入同类型数据。粒子按时间解析求值，通过可见性缓冲做深度测试，定点原子累加后写回 HDR。没有消费者的点生成会由 RDG 裁剪。场景内地形散布可单独实现 [PointPattern](../crates/engine-procgen/src/biome.rs)，复用高度、坡度、海岸距离和间距筛选。
 
-在 CSV 中查找 `MegaGeometryCompileTemplates`、`MegaGeometryInstantiateCLAS`、`MegaGeometryBuildBLAS`、`MegaGeometryBuildTLAS`、`MegaGeometryRayShadows`、`MegaLightsDirect`、`Gi12TraceProbes`、`Gi12Resolve` 和 `ParticleComposite`。基准预热期间完成的首次编译可能不在统计区间内。固定相机检查光照噪声时先指定 `--particles off`，避免粒子的实际运动影响像素差。
+在 CSV 中查找 `MegaGeometryCompileTemplates`、`MegaGeometryInstantiateCLAS`、`MegaGeometryBuildBLAS`、`MegaGeometryBuildTLAS`、`MegaGeometryRayShadows`、`MegaLightsDirect`、`Gi12TraceProbes`、`Gi12Filter1`、`Gi12Filter2`、`Gi12Resolve` 和 `ParticleComposite`。基准预热期间完成的首次编译可能不在统计区间内。固定相机检查光照噪声时先指定 `--particles off`，避免粒子的实际运动影响像素差。
 
 ## 三类页分别跟踪什么
 

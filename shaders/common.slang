@@ -78,7 +78,7 @@ struct GpuCamera {
     float4 moon_dir_and_wind;  // xyz: toward sky, w: wind_strength
     float4 sky_and_exposure;   // xyz: zenith tint, w: exposure_ev
     uint4 screen_and_counts;   // x: width, y: height, z: light_count, w: frame_index
-    float4 jitter_and_flags;   // xy: jitter_uv, z: taa_blend, w: denoise_mode
+    float4 jitter_and_flags;   // xy: jitter_ndc, z: taa_blend, w: denoise_mode
     float4 scene_origin_delta;    // xyz: (camera_world_pos - persistent_scene_origin), w: max_bvh_depth
     float4 shadow_cascade_params; // x: near_half_m, y: far_half_m, z: near_err_m, w: far_err_m
     uint64_t mesh_table_bda;          // Persistent `GpuMeshTableEntry[4096]`
@@ -161,8 +161,8 @@ struct GpuDrawInstance {
     uint   batch_and_base;   // bits 0..11: batch_idx (0..4095), bits 12..31: batch_base_instance (0..1M)
     uint   assembly_transform_offset; // Start index in persistent `AssemblyTransforms` SSBO
     uint   assembly_transform_count;  // Number of `GpuAssemblyPart` records (`0` = regular mesh!)
-    uint   _asm_pad0;
-    uint   _asm_pad1;
+    uint   motion_key;
+    uint   motion_invalid;
 };
 
 // 128-byte (2 cache lines!) dirty patch record consumed by `gpu_scene_scatter.slang`

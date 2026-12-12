@@ -6,7 +6,7 @@ use crate::telemetry::{
 };
 use anyhow::Result;
 use engine_assets::{
-    AssetRegistry, FOLIAGE_BONE_COUNT, SkeletonAsset, evaluate_foliage_wind_palettes_dual,
+    AssetRegistry, FOLIAGE_BONE_COUNT, SkeletonAsset, evaluate_foliage_wind_palettes,
 };
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_jobs::WorkerPool;
@@ -288,7 +288,7 @@ pub struct EngineRuntime {
     prev_world_models: HashMap<EntityId, (DVec3, Mat4)>,
     prev_view_proj: Mat4,
     prev_camera_world_pos: DVec3,
-    prev_elapsed_s: f32,
+    last_foliage_pose: Vec<Mat4>,
     pub selected_entity: Option<EntityId>,
     /// Currently inspected chunk in the `gpui` World Partition Visualizer (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gz]))` = spatial chunk).
     pub inspected_chunk_target: Option<Option<[i32; 2]>>,
@@ -388,7 +388,7 @@ impl EngineRuntime {
             prev_world_models: HashMap::new(),
             prev_view_proj: Mat4::IDENTITY,
             prev_camera_world_pos: DVec3::ZERO,
-            prev_elapsed_s: 0.0,
+            last_foliage_pose: Vec::new(),
             selected_entity: None,
             inspected_chunk_target: None,
             cached_chunk_summary: Vec::new(),
@@ -532,6 +532,7 @@ impl EngineRuntime {
                 .as_ref()
                 .and_then(|policy| policy(entity, pos))
             {
+                self.prev_world_models.remove(&entity);
                 phys_in.teleports.push((entity, reset_pos));
                 self.world.set_world_transform(entity, reset_pos, rot, None);
             } else {
@@ -703,6 +704,11 @@ impl EngineRuntime {
             }
             active_npc_count += 1;
             if let Some(feet) = motion.teleport {
+                // A discontinuity invalidates reprojection on the entire character.
+                self.prev_world_models.remove(&npc.entity);
+                for child in self.world.scene_graph.children(npc.entity) {
+                    self.prev_world_models.remove(&child);
+                }
                 phys_in
                     .teleports
                     .push((npc.entity, feet + npc.mover.body_offset()));
@@ -797,26 +803,32 @@ impl EngineRuntime {
         let start = Instant::now();
         let palette_size = self.npcs.iter().map(|n| n.uaf.palette.len()).sum::<usize>() * 2;
         // Keep both foliage palettes at fixed offsets before character data.
-        let foliage = self.world.has_foliage_entities().then(|| {
-            evaluate_foliage_wind_palettes_dual(
-                self.elapsed_s,
-                self.prev_elapsed_s,
-                camera.wind_strength,
-            )
-        });
-        let foliage_size = foliage.as_ref().map_or(0, |(a, b)| a.len() + b.len());
+        // Keep the actual wind pose, including the previous wind strength.
+        let foliage = self
+            .world
+            .has_foliage_entities()
+            .then(|| evaluate_foliage_wind_palettes(self.elapsed_s, camera.wind_strength));
+        let foliage_size = foliage.as_ref().map_or(0, |m| m.len() * 2);
         let mut skin_matrices = self.extraction_cache.begin_frame(
             self.render_thread.take_buffers(),
             palette_size + foliage_size,
         );
-        let (foliage_skin_base, prev_foliage_skin_base) = if let Some((curr, prev)) = foliage {
+        let (foliage_skin_base, prev_foliage_skin_base) = if let Some(curr) = foliage {
             let curr_len = curr.len() as u32;
-            skin_matrices.extend(curr);
-            skin_matrices.extend(prev);
+            skin_matrices.extend_from_slice(&curr);
+            let previous = if self.last_foliage_pose.len() == curr.len() {
+                &self.last_foliage_pose
+            } else {
+                &curr
+            };
+            skin_matrices.extend_from_slice(previous);
+            self.last_foliage_pose = curr;
             (Some(0), Some(curr_len))
         } else {
+            self.last_foliage_pose.clear();
             (None, None)
         };
+
         // Copy the last displayed palettes directly into the immutable frame before
         // workers overwrite the actors' persistent palettes. Dormant actors need only one copy.
         let entity_prev_skin_slices = &mut anim.previous;
@@ -830,7 +842,11 @@ impl EngineRuntime {
             let Some(rig) = anim.rigs.get(&input.skeleton) else {
                 continue;
             };
-            if !npc.uaf.palette.is_empty() && !input.reset {
+            // Pose cadence resets on state/clip changes. The last displayed
+            // palette is still the source of vertex motion on those frames.
+            if !npc.uaf.palette.is_empty()
+                && npc.uaf.palette.len() == rig.skeleton.joint_names.len()
+            {
                 let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
                 skin_matrices.extend_from_slice(&npc.uaf.palette);
                 entity_prev_skin_slices.insert(npc.entity, slice);
@@ -862,20 +878,26 @@ impl EngineRuntime {
             jobs.sort_unstable_by_key(|job| job.skeleton as *const SkeletonAsset);
         }
         self.evaluated_poses = evaluate_pose_jobs(&self.workers, &mut jobs);
-        for npc in &self.npcs {
+        let mut inputs = anim.inputs.iter().peekable();
+        for (index, npc) in self.npcs.iter().enumerate() {
+            let dormant = inputs.next_if(|a| a.index == index).is_none();
             if npc.uaf.palette.is_empty() || !self.world.is_alive(npc.entity) {
                 continue;
             }
             let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
             skin_matrices.extend_from_slice(&npc.uaf.palette);
             entity_skin_slices.insert(npc.entity, slice);
-            let previous = entity_prev_skin_slices
-                .get(&npc.entity)
-                .copied()
-                .unwrap_or(slice);
+            // Dormant poses did not change. A first evaluation or a changed
+            // skeleton, however, has no compatible history for any of its parts.
+            if dormant {
+                entity_prev_skin_slices.insert(npc.entity, slice);
+            }
+            let previous = entity_prev_skin_slices.get(&npc.entity).copied();
             for child in self.world.scene_graph.children(npc.entity) {
                 entity_skin_slices.insert(child, slice);
-                entity_prev_skin_slices.insert(child, previous);
+                if let Some(prev) = previous {
+                    entity_prev_skin_slices.insert(child, prev);
+                }
             }
         }
 
@@ -975,7 +997,6 @@ impl EngineRuntime {
         );
         self.prev_view_proj = cur_vp_unjittered;
         self.prev_camera_world_pos = camera.world_pos;
-        self.prev_elapsed_s = self.elapsed_s;
         let active_lights = snapshot.lights.len() as u32;
         timings.extraction = start.elapsed().as_secs_f32() * 1000.0;
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;
