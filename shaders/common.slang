@@ -109,7 +109,7 @@ struct GpuLight {
     float4 pos_and_range;      // xyz: camera-relative pos, w: range
     float4 dir_and_type;       // xyz: normalized aim dir, w: encoded type (0..6)
     float4 color_and_power;    // rgb: linear color, w: intensity
-    float4 shape_params;       // x: radius/width, y: height/cos_inner, z: cos_outer/sky_frac, w: two_sided
+    float4 shape_params;       // x: radius/width, y: height/cos_inner, z: cos_outer/sky_frac, w: flags (bit 0 two_sided/cookie, bit 1 casts shadows)
 };
 
 static const uint MAT_FLAG_DOUBLE_SIDED     = 1u << 0;

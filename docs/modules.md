@@ -27,10 +27,10 @@ Studio 负责选择场景和运行方式。场景包向运行时注册构建函�
 | [engine-render-core](../crates/engine-render-core/src/lib.rs) | 管理快照、GPU 场景缓存、页策略、RDG 和渲染接口。[布局定义](../crates/engine-render-core/src/layout.rs) 同时驱动 Rust 分配和构建时生成的 Slang 常量。 |
 | [render-geometry](../crates/render-geometry/src/lib.rs) | 主通道和恢复通道按阶段绑定传统绘制、簇和体素列表。硬件及软件光栅由同一阶段确定间接参数。 |
 | [render-material](../crates/render-material/src/lib.rs) | 依据可见性缓冲统计、分配和填充材质分桶，再进行间接着色。改动材质分桶时要检查 GPU 计数和缓冲容量。 |
-| [render-shadow](../crates/render-shadow/src/lib.rs) | 管理虚拟阴影深度页、远景阴影、提交预算与重试。和几何模块共享深度批次录制，任一批次出错都会中止该 Pass。 |
-| [render-lighting](../crates/render-lighting/src/lib.rs) | 天空查找表和 GTAO 调度读取 RDG 图像尺寸。灯光网格与体积雾使用同一套光源索引约定。 |
+| [render-shadow](../crates/render-shadow/src/lib.rs) | 在簇光追可用时写入方向光可见性掩码，VSM 模式下管理虚拟阴影深度页、远景阴影、提交预算与重试。和几何模块共享深度批次录制，任一批次出错都会中止该 Pass。 |
+| [render-lighting](../crates/render-lighting/src/lib.rs) | 直接光采样和分层 GI 由独立算法调度。天空查找表和 GTAO 调度读取 RDG 图像尺寸。灯光网格与体积雾使用同一套光源索引约定。 |
 | [render-denoise](../crates/render-denoise/src/lib.rs) | 根据降噪模式处理光照，发布后续模块读取的结果。修改旁路时仍需保证下游输入有效。 |
-| [render-effects](../crates/render-effects/src/lib.rs) | 注入、积分和合成体积雾。切片位置、图集大小和采样边界由格子尺寸推导。 |
+| [render-effects](../crates/render-effects/src/lib.rs) | 注入、积分和合成体积雾，生成世界空间点集并合成 GPU 粒子。切片位置、图集大小和采样边界由格子尺寸推导。 |
 | [render-post](../crates/render-post/src/lib.rs) | 处理 TAA、曝光、Bloom 和色调映射。Bloom 根据真实 mip 数构建降采样与升采样链，最多 6 层。 |
 
 ## 内容和程序入口

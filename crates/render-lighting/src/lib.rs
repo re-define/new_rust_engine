@@ -7,6 +7,7 @@
 //!    `O(k)` Clustered LightGrid, Heitz 64×64 LTC Rect/Disk Area lights, Karis Sphere/Tube Area lights,
 //!    Multi-Bounce GTAO + Bent Normal + Real-Time SkyLight SH + Split-Sum GGX BRDF LUT!
 
+mod gi;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -14,6 +15,7 @@ use engine_render_core::{
     RenderBlackboard, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
+pub use gi::Gi12;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -77,8 +79,12 @@ struct LightingPush {
     out_indirect_slot: u32,
     width: u32,
     height: u32,
+    tlas: u64,
+    samples: u32,
+    shadows: u32,
+    guide: [u64; 2],
 }
-const _: () = assert!(std::mem::size_of::<LightingPush>() == 88);
+const _: () = assert!(std::mem::size_of::<LightingPush>() == 120);
 
 pub struct PhysicalLightingAlgorithm;
 
@@ -364,7 +370,44 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         );
 
         // 4. Physical Direct & Indirect Lighting (Graphics Join — consumes ShadowMask + AsyncCompute outputs!)
+        let mega = env.config.options.direct == engine_render_core::modules::DirectMode::Mega;
+        let tlas = env.gpu_scene.rays.tlas;
+        let mut images = vec![
+            RdgImageAccess::all(alb_id, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(gtao_filt_id, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(pref_id, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(dir_id, RdgUsage::ComputeStorageWrite),
+            RdgImageAccess::all(ind_id, RdgUsage::ComputeStorageWrite),
+        ];
+        if env.config.enable_shadows {
+            images.push(RdgImageAccess::all(smask_id, RdgUsage::ShaderSampledRead));
+        }
+        let mut buffers = vec![
+            (vis64_buf, RdgBufferUsage::ComputeStorageRead),
+            (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
+            (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
+        ];
+        let mut guide = [0; 2];
+        if mega {
+            let names = ["VisibleLightsA", "VisibleLightsB"];
+            let ping = env.snapshot.frame_index as usize & 1;
+            let bytes = u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8)) * 8;
+            let old = env.compute_buffer(rdg, names[ping ^ 1], bytes)?;
+            let new = env.compute_buffer(rdg, names[ping], bytes)?;
+            if old.fresh {
+                old.clear(rdg, "MegaLightsInitGuide");
+            }
+            buffers.push((old.id, RdgBufferUsage::ComputeStorageRead));
+            buffers.push((new.id, RdgBufferUsage::ComputeStorageWrite));
+            rdg.mark_external_buffer_output(new.id);
+            guide = [old.address, new.address];
+        }
         let pc = LightingPush {
+            guide,
+            tlas,
+            samples: if mega { 4 } else { 0 },
+            shadows: u32::from(env.config.enable_shadows),
             camera_bda: cam_bda,
             lights_bda: fb.lights_buf.device_address,
             light_grid_bda: fb.light_grid_buf.device_address,
@@ -385,24 +428,20 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         };
 
         rdg.add_pass_full(
-            "PhysicalDirectAndIndirectLightingPass",
+            if mega {
+                "MegaLightsDirect"
+            } else {
+                "ClusteredDirect"
+            },
             RdgQueue::Graphics,
-            vec![
-                RdgImageAccess::all(alb_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(smask_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(gtao_filt_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(pref_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(dir_id, RdgUsage::ComputeStorageWrite),
-                RdgImageAccess::all(ind_id, RdgUsage::ComputeStorageWrite),
-            ],
-            vec![
-                (vis64_buf, RdgBufferUsage::ComputeStorageRead),
-                (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
-                (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
-            ],
+            images,
+            buffers,
             RdgPassKind::Compute {
-                pipeline: env.gpu_scene.pipelines.lighting_direct,
+                pipeline: if tlas != 0 {
+                    env.gpu_scene.pipelines.lighting_rt
+                } else {
+                    env.gpu_scene.pipelines.lighting_direct
+                },
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],
             },

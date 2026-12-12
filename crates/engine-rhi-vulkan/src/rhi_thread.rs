@@ -454,7 +454,7 @@ fn rhi_thread_loop(
                             .wait_semaphore_infos(&xfer_waits)
                             .command_buffer_infos(&cb_info)
                             .signal_semaphore_infos(&sig_info)];
-                        let _lock = device.transfer_queue_lock.lock().unwrap();
+                        let _lock = device.transfer_lock().lock().unwrap();
                         unsafe {
                             device.device.queue_submit2(
                                 device.transfer_queue,
@@ -726,6 +726,12 @@ fn rhi_thread_loop(
 
                             for pass in &batch.passes {
                                 match pass {
+                                    CompiledPassSubmit::Acceleration {
+                                        barriers, build, ..
+                                    } => {
+                                        record_barriers(&device.device, cmd, barriers);
+                                        build.record(&device, cmd);
+                                    }
                                     CompiledPassSubmit::BarrierOnly { barriers, .. } => {
                                         record_barriers(&device.device, cmd, barriers);
                                     }
@@ -1533,7 +1539,12 @@ mod tests {
                 present_blit_src: None,
             };
             let tl = rhi.submit_async(pkt).expect("async submit pipelined frame");
-            assert!(tl > last_tl);
+            // Immediate uploads can finish while the preceding frame packet
+            // is still in the RHI channel. They must not retire that packet.
+            device.immediate_submit(|_| {}).unwrap();
+            device.immediate_transfer_submit(|_| {}).unwrap();
+            assert_eq!(tl, last_tl + 1);
+            assert!(device.completed_graphics_timeline().unwrap() <= tl);
             last_tl = tl;
         }
         rhi.flush().expect("flush all pipelined frames");

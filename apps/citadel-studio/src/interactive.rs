@@ -17,9 +17,10 @@ unsafe impl Send for SendSurfaceHandles {}
 pub(super) fn run_interactive_studio(
     scene: StudioScene,
     assets_root: PathBuf,
-    [width, height]: [u32; 2],
-    npcs: usize,
+    run: packages::StudioRun,
 ) -> Result<()> {
+    let [width, height] = run.size;
+    let npcs = run.npcs;
     let (ui_bridge, mut engine_bridge) = create_ui_bridge();
     let (surf_tx, surf_rx) = crossbeam_channel::bounded::<SendSurfaceHandles>(1);
 
@@ -31,7 +32,7 @@ pub(super) fn run_interactive_studio(
                 return;
             };
             let (mut engine, mut light_rig) = match scene.load(
-                packages::config(&assets_root, width, height), &assets_root, npcs,
+                packages::config(&assets_root,run), &assets_root, npcs,
                 |cfg| EngineRuntime::new_with_surface(cfg, handles.window, handles.display),
             ) {
                 Ok(result) => result,

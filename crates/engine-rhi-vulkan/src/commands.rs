@@ -421,6 +421,11 @@ pub struct StagingImageCopyCmd {
 }
 
 pub enum CompiledPassSubmit {
+    Acceleration {
+        name: &'static str,
+        barriers: BarrierPlan,
+        build: crate::mega::AccelerationBuild,
+    },
     /// Dynamic Rendering pass whose draws were recorded in parallel by Task Workers
     /// into Vulkan Secondary Command Buffers and stitched via `vkCmdExecuteCommands`.
     GraphicsSecondary {

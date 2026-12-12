@@ -76,8 +76,8 @@ impl RenderThread {
         device: Arc<VulkanDevice>,
         assets: Arc<AssetRegistry>,
         workers: Arc<WorkerPool>,
-        width: u32,
-        height: u32,
+        [width, height]: [u32; 2],
+        make_pipeline: fn() -> ModularRenderPipeline,
         swapchain: Option<VulkanSwapchain>,
         dag_cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
@@ -117,7 +117,7 @@ impl RenderThread {
                         Arc::clone(&deletions),
                         swapchain,
                     )?;
-                    let pipeline = build_default_modular_pipeline();
+                    let pipeline = make_pipeline();
                     Ok((cmd_pools, gpu_scene, transfer, rhi, pipeline))
                 })();
 
@@ -256,9 +256,16 @@ pub fn build_default_modular_pipeline() -> ModularRenderPipeline {
         geometry_modules: vec![Box::new(VisibilityGeometryModule)],
         shadow_algorithms: vec![Box::new(DirectionalShadowAlgorithm)],
         material_modules: vec![Box::new(SurfaceMaterialModule)],
-        lighting_algorithms: vec![Box::new(PhysicalLightingAlgorithm)],
+        lighting_algorithms: vec![
+            Box::new(PhysicalLightingAlgorithm),
+            Box::new(render_lighting::Gi12),
+        ],
         denoiser: Box::new(RelaxAtrousDenoiser),
-        effect_modules: vec![Box::new(AerialSkyEffectsModule)],
+        effect_modules: vec![
+            Box::new(AerialSkyEffectsModule),
+            Box::new(render_effects::WorldScatter),
+            Box::new(render_effects::ParticleSystem),
+        ],
         post_stages: vec![Box::new(TaaAndAcesPostStage)],
     }
 }
@@ -294,6 +301,13 @@ fn execute_render_frame(
 
     // 1. Upload frame Camera / VSM Clipmap / Instances / 64B Lights / Skin Matrices / Atmosphere / WorldSurface
     //    AND collect zero-stall retired `N - 2` GPU->CPU feedback (Hi-Z, VSM, SVT, DAG)!
+    let ray_shadows = config.use_ray_scene(
+        device.mega.is_some(),
+        pipeline
+            .shadow_algorithms
+            .iter()
+            .any(|s| s.uses_ray_scene()),
+    )?;
     gpu_scene.prepare_frame(
         frame_slot,
         snapshot,
@@ -303,7 +317,7 @@ fn execute_render_frame(
         config.atmosphere,
         config.world_surface,
         config.page_budgets,
-        config.enable_shadows,
+        config.enable_shadows && !ray_shadows,
     )?;
 
     // 2. Reclaim completed DMA staging + drain GPUScene tables, Skins & Real Compressed BC7/BC5 SVT!
@@ -438,6 +452,22 @@ fn execute_render_frame(
 
     // 4. Register all RenderTargets onto UE 5.7-Grade RDG & RenderBlackboard
     let mut rdg = RdgBuilder::new();
+    gpu_scene.rays.tlas = 0;
+    if ray_shadows {
+        gpu_scene.rays.prepare(
+            &gpu_scene.device,
+            &mut rdg,
+            snapshot,
+            assets,
+            gpu_scene.dag_cache_dir.as_deref(),
+            (
+                gpu_scene.pipelines.ray_skin,
+                gpu_scene.frame_bufs[frame_slot]
+                    .skins_gpu_buf
+                    .device_address,
+            ),
+        )?;
+    }
     rdg.set_async_compute_enabled(gpu_scene.device.queues.has_dedicated_compute);
     rdg.set_transient_saved_bytes(gpu_scene.targets.transient_vram_saved_bytes);
     let mut bb = RenderBlackboard::default();

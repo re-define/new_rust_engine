@@ -20,6 +20,7 @@ pub enum GpuQueue {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum GpuPassKind {
+    Acceleration,
     Draw,
     Dispatch,
     Indirect,
@@ -37,7 +38,8 @@ impl GpuPassKind {
     fn writes_data(self) -> bool {
         matches!(
             self,
-            Self::Draw
+            Self::Acceleration
+                | Self::Draw
                 | Self::Dispatch
                 | Self::Indirect
                 | Self::Readback
@@ -155,6 +157,7 @@ impl GpuProfiler {
 impl CompiledPassSubmit {
     fn label(&self) -> (Cow<'static, str>, GpuPassKind) {
         match self {
+            Self::Acceleration { name, .. } => ((*name).into(), GpuPassKind::Acceleration),
             Self::GraphicsSecondary { name, .. } => (name.clone(), GpuPassKind::Draw),
             Self::ComputeDispatch { name, .. } => ((*name).into(), GpuPassKind::Dispatch),
             Self::ComputeDispatchIndirect { name, .. } => ((*name).into(), GpuPassKind::Indirect),

@@ -1214,16 +1214,19 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
             name: format!("Sanctum Point Light {k}"),
             world_position: (tip + Vec3::Y * 0.4).as_dvec3(),
             tags: EntityTags::LIGHT | EntityTags::SPATIALLY_LOADED,
-            light: Some(LightComponent::point(
-                if warm {
-                    [1.0, 0.66, 0.24]
-                } else {
-                    [0.22, 0.84, 1.0]
-                },
-                32.0,
-                28.0,
-                0.28,
-            )),
+            light: Some(
+                LightComponent::point(
+                    if warm {
+                        [1.0, 0.66, 0.24]
+                    } else {
+                        [0.22, 0.84, 1.0]
+                    },
+                    32.0,
+                    28.0,
+                    0.28,
+                )
+                .with_casts_shadows(true),
+            ),
             ..Default::default()
         })?;
         beacon_entities.push((lid, warm));

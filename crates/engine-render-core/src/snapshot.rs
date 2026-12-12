@@ -763,7 +763,7 @@ pub fn extract_snapshot_cached(
             {
                 let rel_pos = (world_pos - camera.world_pos).as_vec3();
                 let aim_dir = (rotation * Vec3::NEG_Z).normalize_or_zero();
-                let (shape_params, range) = match light.kind {
+                let (mut shape_params, range) = match light.kind {
                     LightKind::Directional {
                         angular_radius_deg,
                         sky_fraction,
@@ -807,6 +807,10 @@ pub fn extract_snapshot_cached(
                         0.0,
                     ),
                 };
+                // Integer flags in a float lane preserve the 64-byte light ABI.
+                if light.casts_shadows {
+                    shape_params[3] += 2.0;
+                }
                 let gpu_l = GpuLight {
                     pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
                     dir_and_type: [

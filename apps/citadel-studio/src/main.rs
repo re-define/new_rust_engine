@@ -48,29 +48,31 @@ fn main() -> Result<()> {
         args.scene.as_deref().unwrap_or("kovir"),
     ))?;
     let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
-    let size = args.size;
+    let run = packages::StudioRun {
+        size: args.size,
+        npcs,
+        render: args.render,
+    };
     match args.mode {
         Mode::Bake => bake::run_bake_dags(&assets, vec![scene]),
         Mode::Benchmark(frames) => benchmark::run_benchmark(
             scene,
             &assets,
-            size,
+            run,
             frames,
-            npcs,
             args.shadow_limit,
             args.profile.as_deref().map(|p| (p, args.profile_mode)),
         ),
-        Mode::Audit(dir) => capture::run_flicker_audit(scene, &assets, &dir, size, npcs),
+        Mode::Audit(dir) => capture::run_flicker_audit(scene, &assets, &dir, run),
         Mode::Record(out) => capture::run_video_capture(
             scene,
             &assets,
             &out,
             args.keyframes.as_deref(),
-            size,
+            run,
             args.timing,
-            npcs,
         ),
-        Mode::Interactive => interactive::run_interactive_studio(scene, assets, size, npcs),
+        Mode::Interactive => interactive::run_interactive_studio(scene, assets, run),
         Mode::Help | Mode::List => unreachable!(),
     }
 }

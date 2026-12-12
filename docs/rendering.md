@@ -12,6 +12,42 @@
 
 当前间接参数表支持最多 8 层 BVH，节点级遮挡只在恢复队列能遍历到底的层级启用。若导入数据超出层数，构图会报错。扩容时需要同时更新 [间接参数布局](../crates/engine-render-core/src/snapshot.rs)、着色器中的字偏移和 Pass 名称，并验证各段不重叠。
 
+## 切换光照、阴影、粒子和 PCG
+
+这些开关可用于交互、录制、闪烁检查和基准。下表第一项为默认值。
+
+| 选项 | 可选值 | 影响范围 |
+| --- | --- | --- |
+| `--direct` | `mega`、`clustered` | 局部光按重要性选样或逐灯累加。方向光和天空光走单独的全局列表。 |
+| `--gi` | `gi12`、`ibl` | 在环境光基础上追加漫反射多次反弹，或只保留原有天空光、GTAO 与 IBL。 |
+| `--shadows` | `auto`、`mega`、`vsm` | 自动选路、强制 NV 簇光追或强制虚拟阴影页。运行中还可用控制台 `shadows off` 关闭。 |
+| `--particles` | `fireflies`、`snow`、`off` | 萤火虫、降雪或关闭。粒子参与 HDR 后处理。 |
+| `--pcg` | `scatter`、`grid`、`off` | GPU 世界空间点分布和 Kovir 建场时的生态散布。关闭后，仍开启的粒子使用一个邻近发射器。 |
+
+### 光照估计
+
+[直接光着色器](../shaders/lighting_direct.slang) 借鉴 [Epic MegaLights](https://dev.epicgames.com/documentation/en-us/unreal-engine/megalights-in-unreal-engine) 的固定采样预算。光源网格按最多 512 个场景光源分配空间。在每个像素，超过 4 个局部候选时，按能量、距离、朝向和前一帧同一 8×8 区域里可见的光源建立累积分布，分层抽取 4 个样本并用采样概率补偿。筛选仍需遍历候选列表。标记 `casts_shadows` 的局部光在 `mega` 直接光模式下使用到光源的射线，VSM 路径改用短距离屏幕空间接触阴影。`clustered` 保留原有逐灯求值。
+
+[GI 探针](../shaders/gi.slang) 参考 [AMD GI-1.2](https://gpuopen.com/learn/gi-1-2-multibounce-indirect-rendering/) 的屏幕探针和两级世界空间辐射缓存。每个 8×8 区域从中心表面发出 4 条余弦加权射线。第二级记录第二个交点的直接光，第一级记录首个交点的直接光及第二级贡献。两个层级各有 131072 个单元，按世界位置和法线散列。前后帧独立存储，冲突时只允许一个写入者。探针使用前帧矩阵重投影，拒绝镜头切换、跳帧、平面距离或法线变化过大的历史，再按表面相似度插值到像素。
+
+这两条路径是引擎内的独立实现。直接光沿用现有降噪和 TAA。间接光复用屏幕可见交点的 GBuffer 和直接光，屏幕外的硬件射线命中采用朝向入射方向的灰色漫反射近似，仅计算主方向光。屏幕空间路径无法恢复画面外的遮挡物。极亮光源、细薄几何和新显露区域仍可能有噪点或漏光。
+
+### 簇模板与阴影
+
+`--bake-dags` 同时在 `assets/baked_dag` 写入 [`.rtpl` 拓扑模板](../crates/engine-render-core/src/cluster_templates.rs)。模板包含顶点重映射和局部 8 位索引，每簇至多 128 个三角形、128 个顶点。加载时校验版本、CRC 和范围，缺失或损坏时从原始网格重建。驱动相关的模板在首次使用时通过 [Vulkan NV 簇加速结构](https://docs.vulkan.org/features/latest/features/proposals/VK_NV_cluster_acceleration_structure.html) 在 GPU 编译。
+
+[光追场景](../crates/engine-render-core/src/ray_scene.rs) 从投影实体创建相机相对的 TLAS。静态实例共享网格 BLAS，组合件按零件及骨骼变换放置。蒙皮角色按帧槽保留模板、地址及工作区，网格序列不变时只更新姿态，重新实例化 CLAS 并构建 BLAS。主方向光和体积雾使用同一 TLAS。启用光追时，VSM 页生成与阴影几何反馈停用。`auto` 遇到不支持的设备或 `--shadow-job-limit` 压测时选择 VSM。强制 `mega` 要求 `VK_NV_cluster_acceleration_structure`、`VK_KHR_acceleration_structure` 和 `VK_KHR_ray_query`，缺失时返回错误。
+
+光追按原网格重新分簇，与光栅当前的 DAG 细节层级独立。静态 BLAS 随场景缓存驻留，尚无按页淘汰。风动画植被的非组合网格使用静态姿态，三角形按不透明处理，镂空叶片、风摆和体素代理周边可能与光栅轮廓不一致。比较两条路径时应同时记录显存和 GPU 时间。
+
+### 增加或替换模块
+
+`EngineConfig.pipeline` 接收返回 `ModularRenderPipeline` 的工厂函数。可从 [默认工厂](../crates/engine-runtime/src/render_thread.rs) 取得管线，替换 `shadow_algorithms`、`lighting_algorithms` 或 `effect_modules` 中的实现。光照先写入直接光和环境光，随后 `Gi12` 叠加多次反弹，降噪完成后再合成天空、雾和粒子。自定义阴影模块需要光追场景时应让 `uses_ray_scene()` 返回 `true`。只使用传统几何时选择 `ShadowMode::Vsm`。
+
+[WorldScatter 和 ParticleSystem](../crates/render-effects/src/particles.rs) 通过 `RenderBlackboard` 的 `PcgPoints` 交换点集。每点为 12 字节世界坐标和 4 字节种子，默认覆盖相机附近 13³ 个边长 4 米的单元。点由单元坐标确定，移动相机时重叠单元保持稳定。替换点源时在粒子模块前写入同类型数据。粒子按时间解析求值，通过可见性缓冲做深度测试，定点原子累加后写回 HDR。没有消费者的点生成会由 RDG 裁剪。场景内地形散布可单独实现 [PointPattern](../crates/engine-procgen/src/biome.rs)，复用高度、坡度、海岸距离和间距筛选。
+
+在 CSV 中查找 `MegaGeometryCompileTemplates`、`MegaGeometryInstantiateCLAS`、`MegaGeometryBuildBLAS`、`MegaGeometryBuildTLAS`、`MegaGeometryRayShadows`、`MegaLightsDirect`、`Gi12TraceProbes`、`Gi12Resolve` 和 `ParticleComposite`。基准预热期间完成的首次编译可能不在统计区间内。固定相机检查光照噪声时先指定 `--particles off`，避免粒子的实际运动影响像素差。
+
 ## 三类页分别跟踪什么
 
 | 数据 | 请求和回退 | 预算 |

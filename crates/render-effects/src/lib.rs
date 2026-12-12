@@ -1,5 +1,6 @@
 //! Modular Physical SkyAtmosphere, 3D Aerial Perspective & 160×90×64 Froxel Volumetric Fog (`RenderModule`).
 
+mod particles;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -7,6 +8,7 @@ use engine_render_core::{
     RenderModule, RenderStage, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
+pub use particles::{ParticleSystem, PcgPoints, WorldScatter};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -84,11 +86,32 @@ impl RenderModule for AerialSkyEffectsModule {
         use engine_render_core::layout::{FOG_ATLAS_SIDE, FOG_TILE};
         let [gx, gy] = FOG_TILE.map(|d| d.div_ceil(8));
         // 1A. `160 × 90 × 64` Froxel Volumetric Fog Scattering & VSM God-Rays Injection!
+        let tlas = env.gpu_scene.rays.tlas;
+        let vsm = env.config.enable_shadows && tlas == 0;
+        let mut images = vec![RdgImageAccess::all(
+            vf_raw_id,
+            RdgUsage::ComputeStorageWrite,
+        )];
+        let mut buffers = vec![
+            (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
+            (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
+        ];
+        if vsm {
+            images.push(RdgImageAccess::all(
+                vsm_pool_id,
+                RdgUsage::ShaderSampledRead,
+            ));
+            buffers.push((vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead));
+        }
         let vf_inj_pc = VolFogPush {
             camera_bda: cam_bda,
             lights_bda: fb.lights_buf.device_address,
             light_grid_bda: fb.light_grid_buf.device_address,
-            vsm_frame_bda: fb.vsm_frame_buf.device_address,
+            vsm_frame_bda: if vsm {
+                fb.vsm_frame_buf.device_address
+            } else {
+                tlas
+            },
             vsm_mapping_bda: env.gpu_scene.vsm_mapping_buf.device_address,
             sky_sh_bda: env.gpu_scene.sky_sh_buf.device_address,
             atmosphere_bda: atmo_bda,
@@ -100,17 +123,14 @@ impl RenderModule for AerialSkyEffectsModule {
         rdg.add_pass_full(
             "VolumetricFogInjectPass",
             RdgQueue::Graphics,
-            vec![
-                RdgImageAccess::all(vsm_pool_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(vf_raw_id, RdgUsage::ComputeStorageWrite),
-            ],
-            vec![
-                (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
-                (vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead),
-                (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
-            ],
+            images,
+            buffers,
             RdgPassKind::Compute {
-                pipeline: env.gpu_scene.pipelines.vol_fog_inject,
+                pipeline: if tlas != 0 {
+                    env.gpu_scene.pipelines.fog_rt
+                } else {
+                    env.gpu_scene.pipelines.vol_fog_inject
+                },
                 push_constants: bytemuck::bytes_of(&vf_inj_pc).to_vec(),
                 groups: [gx, gy, FOG_ATLAS_SIDE * FOG_ATLAS_SIDE],
             },

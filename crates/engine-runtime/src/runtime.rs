@@ -33,6 +33,8 @@ use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
+    pub pipeline: fn() -> engine_render_core::ModularRenderPipeline,
+    pub render: engine_render_core::modules::RenderOptions,
     pub width: u32,
     pub height: u32,
     pub worker_threads: usize,
@@ -45,6 +47,8 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            pipeline: crate::render_thread::build_default_modular_pipeline,
+            render: Default::default(),
             width: 1280,
             height: 720,
             worker_threads: std::thread::available_parallelism()
@@ -259,8 +263,8 @@ impl EngineRuntime {
             Arc::clone(&device),
             Arc::clone(&assets),
             Arc::clone(&render_workers),
-            cfg.width,
-            cfg.height,
+            [cfg.width, cfg.height],
+            cfg.pipeline,
             swapchain,
             cfg.dag_cache_dir.clone(),
         )?;
@@ -277,7 +281,10 @@ impl EngineRuntime {
             render_workers,
             physics_thread,
             render_thread,
-            render_config: RenderConfig::default(),
+            render_config: RenderConfig {
+                options: cfg.render,
+                ..Default::default()
+            },
             respawn_policy: None,
             frame_index: 0,
             elapsed_s: 0.0,

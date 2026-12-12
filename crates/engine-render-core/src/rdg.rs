@@ -119,6 +119,7 @@ impl RdgUsage {
 /// First-class GPU buffer access states tracked automatically by the RDG compiler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RdgBufferUsage {
+    AccelerationInput,
     ComputeStorageRead,
     ComputeStorageWrite,
     ComputeStorageReadWrite,
@@ -147,6 +148,10 @@ impl RdgBufferUsage {
             | vk::PipelineStageFlags2::MESH_SHADER_EXT
             | vk::PipelineStageFlags2::FRAGMENT_SHADER;
         match self {
+            Self::AccelerationInput => (
+                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
+            ),
             Self::ComputeStorageRead => (
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
                 vk::AccessFlags2::SHADER_STORAGE_READ,
@@ -298,6 +303,7 @@ impl RdgAliasRegion {
 }
 
 pub enum RdgPassKind {
+    Acceleration(engine_rhi_vulkan::mega::AccelerationBuild),
     GraphicsSecondary {
         rendering: DynamicRenderingPassDesc,
         secondary_cmds: Vec<vk::CommandBuffer>,
@@ -504,6 +510,18 @@ impl RdgBuilder {
             last_queue: RhiQueueKind::Graphics,
         });
         self.buffer_lookup.insert(handle, id);
+        id
+    }
+
+    /// Import a persistent buffer whose last use was compute on Graphics.
+    /// The next frame can start before the previous GPU dispatch has retired.
+    pub(crate) fn import_graphics_compute(&mut self, handle: vk::Buffer) -> RdgBufferId {
+        let id = self.track_buffer(handle);
+        let b = &mut self.buffers[id.0 as usize];
+        b.stage = vk::PipelineStageFlags2::COMPUTE_SHADER;
+        b.access = vk::AccessFlags2::SHADER_STORAGE_WRITE;
+        b.ever_written = true;
+        b.last_was_write = true;
         id
     }
 
@@ -1403,7 +1421,8 @@ impl RdgBuilder {
 
                     // Same-queue hazard (RAW, WAW, WAR, or new reader stage/access scope needing visibility!)
                     // Cross-queue hazard is already synchronized by the Fork/Join Timeline Semaphore.
-                    let needs_bar = same_queue && btrack.last_batch_idx.is_some();
+                    let needs_bar =
+                        same_queue && (btrack.last_batch_idx.is_some() || btrack.ever_written);
                     if needs_bar {
                         let desc = BufferBarrierDesc {
                             buffer: btrack.handle,
@@ -1451,6 +1470,11 @@ impl RdgBuilder {
 
                 // 5C. Emit CompiledPassSubmit
                 let compiled = match pass.kind {
+                    RdgPassKind::Acceleration(build) => CompiledPassSubmit::Acceleration {
+                        name: pass.name,
+                        barriers,
+                        build,
+                    },
                     RdgPassKind::GraphicsSecondary {
                         rendering,
                         secondary_cmds,

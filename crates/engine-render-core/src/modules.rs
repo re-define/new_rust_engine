@@ -28,8 +28,51 @@ pub enum DenoiseMode {
     RelaxAtrous = 1,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ShadowMode {
+    #[default]
+    Auto,
+    Mega,
+    Vsm,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DirectMode {
+    #[default]
+    Mega,
+    Clustered,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IndirectMode {
+    #[default]
+    Gi12,
+    Ibl,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ParticleMode {
+    #[default]
+    Fireflies,
+    Snow,
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PcgMode {
+    #[default]
+    Scatter,
+    Grid,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RenderOptions {
+    pub shadow: ShadowMode,
+    pub direct: DirectMode,
+    pub indirect: IndirectMode,
+    pub particles: ParticleMode,
+    pub pcg: PcgMode,
+}
 #[derive(Clone, Copy, Debug)]
 pub struct RenderConfig {
+    pub options: RenderOptions,
     pub enable_shadows: bool,
     pub page_budgets: crate::PageBudgets,
     pub denoise_mode: DenoiseMode,
@@ -42,10 +85,29 @@ pub struct RenderConfig {
     pub world_surface: GpuWorldSurfaceParams,
 }
 
+impl RenderConfig {
+    pub fn use_ray_scene(&self, supported: bool, requested: bool) -> Result<bool> {
+        if !self.enable_shadows || !requested {
+            return Ok(false);
+        }
+        match self.options.shadow {
+            ShadowMode::Auto => Ok(supported && self.page_budgets.shadow_job_limit == u32::MAX),
+            ShadowMode::Vsm => Ok(false),
+            ShadowMode::Mega => {
+                anyhow::ensure!(
+                    supported,
+                    "MegaGeometry requires VK_NV_cluster_acceleration_structure and KHR ray queries"
+                );
+                Ok(true)
+            }
+        }
+    }
+}
 impl Default for RenderConfig {
     fn default() -> Self {
         Self {
             enable_shadows: true,
+            options: Default::default(),
             page_budgets: crate::PageBudgets::default(),
             denoise_mode: DenoiseMode::RelaxAtrous,
             enable_taa: true,
@@ -66,7 +128,66 @@ pub struct ModuleBuildEnv<'a> {
     pub frame_slot: usize,
 }
 
+#[derive(Clone, Copy)]
+pub struct ComputeBuffer {
+    pub id: crate::RdgBufferId,
+    pub address: u64,
+    pub handle: vk::Buffer,
+    pub fresh: bool,
+}
+impl ComputeBuffer {
+    pub fn clear(&self, rdg: &mut RdgBuilder, pass: &'static str) {
+        rdg.add_pass_full(
+            pass,
+            crate::RdgQueue::Graphics,
+            vec![],
+            vec![(self.id, crate::RdgBufferUsage::TransferDst)],
+            crate::RdgPassKind::FillBuffer {
+                buffer: self.handle,
+                value: 0,
+            },
+            false,
+        );
+    }
+}
 impl ModuleBuildEnv<'_> {
+    /// Lazily allocated for this render extent. Use only in compute passes
+    /// submitted on Graphics. All modules sharing a name share the same buffer.
+    pub fn compute_buffer(
+        &self,
+        rdg: &mut RdgBuilder,
+        name: &'static str,
+        bytes: u64,
+    ) -> Result<ComputeBuffer> {
+        use std::collections::hash_map::Entry;
+        let mut pool = self.gpu_scene.targets.compute_buffers.lock().unwrap();
+        let (buf, fresh) = match pool.entry(name) {
+            Entry::Occupied(e) => (e.into_mut(), false),
+            Entry::Vacant(e) => (
+                e.insert(engine_rhi_vulkan::GpuBuffer::new(
+                    self.gpu_scene.device.clone(),
+                    name,
+                    bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    gpu_allocator::MemoryLocation::GpuOnly,
+                )?),
+                true,
+            ),
+        };
+        anyhow::ensure!(buf.size == bytes, "inconsistent buffer size for {name}");
+        let id = if fresh {
+            rdg.track_buffer(buf.handle)
+        } else {
+            rdg.import_graphics_compute(buf.handle)
+        };
+        Ok(ComputeBuffer {
+            id,
+            address: buf.device_address,
+            handle: buf.handle,
+            fresh,
+        })
+    }
+
     pub fn begin_secondary(
         &self,
         worker: usize,
@@ -122,6 +243,10 @@ pub trait RenderModule: Send + Sync + 'static {
 
 /// Dedicated pluggable Shadow Algorithm (Directional VSM / Skinned VSM / CSM).
 pub trait ShadowAlgorithm: Send + Sync + 'static {
+    /// Opt into building a ray scene when the device supports it.
+    fn uses_ray_scene(&self) -> bool {
+        false
+    }
     fn name(&self) -> &'static str;
     fn build_shadow_passes(
         &self,
@@ -213,6 +338,25 @@ impl ModularRenderPipeline {
         for i in post_order {
             self.post_stages[i].build_post_passes(env, rdg, blackboard)?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ray_scene_requires_a_consumer_and_handles_missing_features() -> Result<()> {
+        let mut config = RenderConfig::default();
+        assert!(config.use_ray_scene(true, true)?);
+        assert!(!config.use_ray_scene(false, true)?);
+        assert!(!config.use_ray_scene(true, false)?);
+        config.page_budgets.shadow_job_limit = 8;
+        assert!(!config.use_ray_scene(true, true)?);
+        config.options.shadow = ShadowMode::Mega;
+        assert!(config.use_ray_scene(false, true).is_err());
+        config.enable_shadows = false;
+        assert!(!config.use_ray_scene(true, true)?);
         Ok(())
     }
 }

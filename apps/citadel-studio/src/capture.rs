@@ -12,12 +12,11 @@ pub(super) fn run_flicker_audit(
     scene: StudioScene,
     assets_root: &Path,
     out_dir: &Path,
-    [width, height]: [u32; 2],
-    npcs: usize,
+    run: packages::StudioRun,
 ) -> Result<()> {
+    let [width, height] = run.size;
     std::fs::create_dir_all(out_dir)?;
-    let (mut engine, mut light_rig) =
-        packages::load_offscreen(&scene, assets_root, width, height, npcs)?;
+    let (mut engine, mut light_rig) = packages::load_offscreen(&scene, assets_root, run)?;
     engine.synchronous_streaming = true;
     light_rig.cycle_seconds = 323.0;
     let dt = 1.0 / 30.0;
@@ -156,10 +155,11 @@ pub(super) fn run_video_capture(
     assets_root: &Path,
     out_mp4: &Path,
     keyframes_dir: Option<&Path>,
-    [width, height]: [u32; 2],
+    run: packages::StudioRun,
     timing: crate::cli::Timing,
-    npcs: usize,
 ) -> Result<()> {
+    let [width, height] = run.size;
+    let npcs = run.npcs;
     let crate::cli::Timing { fps, seconds } = timing;
     let t_boot = Instant::now();
     println!("=== NewRustEngine Video Recorder ({}) ===", scene.label());
@@ -169,8 +169,7 @@ pub(super) fn run_video_capture(
         out_mp4.display()
     );
 
-    let (mut engine, mut light_rig) =
-        packages::load_offscreen(&scene, assets_root, width, height, npcs)?;
+    let (mut engine, mut light_rig) = packages::load_offscreen(&scene, assets_root, run)?;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
     engine.synchronous_streaming = true;
     light_rig.apply_video_duration(seconds);

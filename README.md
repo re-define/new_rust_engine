@@ -24,6 +24,16 @@ $studio = '.\target\release\citadel-studio.exe'
 | 改变飞行速度 | 滚轮调速，Shift 临时加速 |
 | 切换巡游 | F 或 Tab |
 
+## 选择渲染模块
+
+默认启用按重要性采样的直接光和双反弹漫反射 GI。支持 NV 簇加速结构及 KHR Ray Query 的设备会自动使用实验性光追阴影。其他设备使用 VSM 和屏幕空间追踪。可以在同一场景中切换算法，详见[实现范围与替换接口](docs/rendering.md)。
+
+```powershell
+& $studio --scene skybridge --shadows auto --direct mega --gi gi12 --particles fireflies --pcg scatter
+& $studio --scene skybridge --shadows vsm --direct clustered --gi ibl --particles off --pcg off
+& $studio --scene kovir --pcg grid --particles snow --benchmark 120 --gpu-profile target/snow.csv
+```
+
 ## 常用命令
 
 以下命令沿用上面的 `$studio`。每次运行选择一种模式。

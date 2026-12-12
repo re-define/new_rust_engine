@@ -51,8 +51,22 @@ pub fn resolve_scene(root: &Path, arg: &str) -> PathBuf {
     }
 }
 
-pub fn config(assets: &Path, width: u32, height: u32) -> EngineConfig {
+#[derive(Clone, Copy)]
+pub struct StudioRun {
+    pub size: [u32; 2],
+    pub npcs: usize,
+    pub render: engine_render_core::modules::RenderOptions,
+}
+pub fn config(
+    assets: &Path,
+    StudioRun {
+        size: [width, height],
+        render,
+        ..
+    }: StudioRun,
+) -> EngineConfig {
     EngineConfig {
+        render,
         width,
         height,
         dag_cache_dir: Some(assets.join("baked_dag")),
@@ -63,11 +77,9 @@ pub fn config(assets: &Path, width: u32, height: u32) -> EngineConfig {
 pub fn load_offscreen(
     scene: &StudioScene,
     assets: &Path,
-    width: u32,
-    height: u32,
-    npcs: usize,
+    run: StudioRun,
 ) -> Result<(EngineRuntime, SceneLightRig)> {
-    scene.load(config(assets, width, height), assets, npcs, |cfg| {
+    scene.load(config(assets, run), assets, run.npcs, |cfg| {
         EngineRuntime::new(cfg, None)
     })
 }

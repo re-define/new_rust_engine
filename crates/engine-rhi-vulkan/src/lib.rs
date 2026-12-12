@@ -11,6 +11,7 @@
 mod batch_pool;
 pub mod commands;
 pub mod device;
+pub mod mega;
 pub mod profiler;
 pub mod resources;
 pub mod rhi_thread;

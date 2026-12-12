@@ -1,10 +1,15 @@
 use anyhow::{Context, Result, bail, ensure};
+use engine_render_core::modules::{
+    DirectMode, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
+};
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
 
 pub(super) const HELP: &str =
     "citadel-studio [--scene <name|folder|scene.json>] [--assets <dir>] [--npcs <count>]
   [--width <pixels>] [--height <pixels>]    default 1280x720
+  [--shadows auto|mega|vsm] [--direct mega|clustered] [--gi gi12|ibl]
+  [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   --list-scenes
   --bake-dags                              all scenes unless --scene is set
   --benchmark <frames> [--gpu-profile <csv> [--gpu-overlap]] [--shadow-job-limit <count>]
@@ -29,6 +34,7 @@ pub(super) struct Options {
     pub mode: Mode,
     pub scene: Option<String>,
     pub assets: Option<PathBuf>,
+    pub render: RenderOptions,
     pub npcs: Option<usize>,
     pub size: [u32; 2],
     pub profile: Option<PathBuf>,
@@ -54,6 +60,7 @@ impl Options {
             mode: Mode::Interactive,
             scene: None,
             assets: None,
+            render: Default::default(),
             npcs: None,
             size: [1280, 720],
             profile: None,
@@ -80,6 +87,46 @@ impl Options {
                 "--record-video" => Mode::Record(value(&mut args, &flag)?),
                 _ => {
                     match flag.as_str() {
+                        "--shadows" => {
+                            opts.render.shadow = match value::<String>(&mut args, &flag)?.as_str() {
+                                "auto" => ShadowMode::Auto,
+                                "mega" => ShadowMode::Mega,
+                                "vsm" => ShadowMode::Vsm,
+                                _ => bail!("--shadows expects auto|mega|vsm"),
+                            }
+                        }
+                        "--direct" => {
+                            opts.render.direct = match value::<String>(&mut args, &flag)?.as_str() {
+                                "mega" => DirectMode::Mega,
+                                "clustered" => DirectMode::Clustered,
+                                _ => bail!("--direct expects mega|clustered"),
+                            }
+                        }
+                        "--gi" => {
+                            opts.render.indirect = match value::<String>(&mut args, &flag)?.as_str()
+                            {
+                                "gi12" => IndirectMode::Gi12,
+                                "ibl" => IndirectMode::Ibl,
+                                _ => bail!("--gi expects gi12|ibl"),
+                            }
+                        }
+                        "--particles" => {
+                            opts.render.particles =
+                                match value::<String>(&mut args, &flag)?.as_str() {
+                                    "fireflies" => ParticleMode::Fireflies,
+                                    "snow" => ParticleMode::Snow,
+                                    "off" => ParticleMode::Off,
+                                    _ => bail!("--particles expects fireflies|snow|off"),
+                                }
+                        }
+                        "--pcg" => {
+                            opts.render.pcg = match value::<String>(&mut args, &flag)?.as_str() {
+                                "scatter" => PcgMode::Scatter,
+                                "grid" => PcgMode::Grid,
+                                "off" => PcgMode::Off,
+                                _ => bail!("--pcg expects scatter|grid|off"),
+                            }
+                        }
                         "--scene" => opts.scene = Some(value(&mut args, &flag)?),
                         "--assets" => opts.assets = Some(value(&mut args, &flag)?),
                         "--width" => opts.size[0] = value(&mut args, &flag)?,
@@ -108,6 +155,10 @@ impl Options {
             ensure!(mode.replace(next).is_none(), "choose one mode, see --help");
         }
         opts.mode = mode.unwrap_or(Mode::Interactive);
+        ensure!(
+            !(benchmark_flags && opts.render.shadow == ShadowMode::Mega),
+            "--shadow-job-limit only applies to VSM"
+        );
         let [w, h] = opts.size;
         ensure!(
             w >= 16 && h >= 16 && w.checked_mul(h).and_then(|p| p.checked_mul(4)).is_some(),
@@ -157,6 +208,11 @@ mod tests {
             "--width 15",
             "--width 4294967295",
             "--unknown",
+            "--particles dust",
+            "--shadows mega --benchmark 1 --shadow-job-limit 1",
+            "--gi invalid",
+            "--pcg invalid",
+            "--direct invalid",
             "--list-scenes --bake-dags",
             "--gpu-overlap",
             "--gpu-profile out.csv",
@@ -167,6 +223,24 @@ mod tests {
         ] {
             assert!(parse(line).is_err(), "{line}");
         }
+    }
+    #[test]
+    fn selects_backends_independently() -> Result<()> {
+        let defaults = parse("")?.render;
+        assert_eq!(defaults.direct, DirectMode::Mega);
+        assert_eq!(defaults.indirect, IndirectMode::Gi12);
+        let opts = parse("--direct clustered --gi ibl --particles snow --pcg off --shadows vsm")?;
+        assert_eq!(
+            opts.render,
+            RenderOptions {
+                shadow: ShadowMode::Vsm,
+                direct: DirectMode::Clustered,
+                indirect: IndirectMode::Ibl,
+                pcg: PcgMode::Off,
+                particles: ParticleMode::Snow
+            }
+        );
+        Ok(())
     }
     #[test]
     fn accepts_profile_options_in_any_order() -> Result<()> {

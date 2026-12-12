@@ -110,6 +110,16 @@ pub struct RenderPipelines {
     pub gtao: vk::Pipeline,
     pub gtao_blur: vk::Pipeline,
     pub light_grid_cull: vk::Pipeline,
+    pub lighting_rt: vk::Pipeline,
+    pub fog_rt: vk::Pipeline,
+    pub ray_shadow: vk::Pipeline,
+    pub gi_trace: vk::Pipeline,
+    pub gi_resolve: vk::Pipeline,
+    pub gi_rt: vk::Pipeline,
+    pub pcg_points: vk::Pipeline,
+    pub particle_splat: vk::Pipeline,
+    pub particle_resolve: vk::Pipeline,
+    pub ray_skin: vk::Pipeline,
     pub lighting_direct: vk::Pipeline,
     pub denoise_atrous: vk::Pipeline,
     pub vol_fog_inject: vk::Pipeline,
@@ -374,6 +384,47 @@ impl RenderPipelines {
             bindless.pipeline_layout,
             shaders::LIGHT_GRID_CULL_COMP,
         )?;
+        let lighting_rt = if device.mega.is_some() {
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::LIGHTING_RT_COMP)?
+        } else {
+            vk::Pipeline::null()
+        };
+        let fog_rt = if device.mega.is_some() {
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::FOG_RT_COMP)?
+        } else {
+            vk::Pipeline::null()
+        };
+        let ray_shadow = if device.mega.is_some() {
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::RAY_SHADOW_COMP)?
+        } else {
+            vk::Pipeline::null()
+        };
+        let gi_trace =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::GI_TRACE_COMP)?;
+        let gi_resolve =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::GI_RESOLVE_COMP)?;
+        let gi_rt = if device.mega.is_some() {
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::GI_RT_COMP)?
+        } else {
+            vk::Pipeline::null()
+        };
+        let pcg_points =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::PCG_POINTS_COMP)?;
+        let particle_splat = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::PARTICLE_SPLAT_COMP,
+        )?;
+        let particle_resolve = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::PARTICLE_RESOLVE_COMP,
+        )?;
+        let ray_skin = if device.mega.is_some() {
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::RAY_SKIN_COMP)?
+        } else {
+            vk::Pipeline::null()
+        };
         let lighting_direct = create_compute_pipeline(
             &device,
             bindless.pipeline_layout,
@@ -468,6 +519,16 @@ impl RenderPipelines {
             gtao,
             gtao_blur,
             light_grid_cull,
+            lighting_rt,
+            fog_rt,
+            ray_shadow,
+            gi_trace,
+            gi_resolve,
+            gi_rt,
+            pcg_points,
+            particle_splat,
+            particle_resolve,
+            ray_skin,
             lighting_direct,
             denoise_atrous,
             vol_fog_inject,
@@ -532,6 +593,16 @@ impl Drop for RenderPipelines {
             self.gtao,
             self.gtao_blur,
             self.light_grid_cull,
+            self.lighting_rt,
+            self.fog_rt,
+            self.ray_shadow,
+            self.gi_trace,
+            self.gi_resolve,
+            self.gi_rt,
+            self.pcg_points,
+            self.particle_splat,
+            self.particle_resolve,
+            self.ray_skin,
             self.lighting_direct,
             self.denoise_atrous,
             self.vol_fog_inject,
@@ -616,6 +687,7 @@ pub struct TargetAliasRegions {
 }
 
 pub struct FrameRenderTargets {
+    pub(crate) compute_buffers: std::sync::Mutex<HashMap<&'static str, GpuBuffer>>,
     pub width: u32,
     pub height: u32,
     pub gbuf_albedo: GpuImage,
@@ -1358,6 +1430,7 @@ impl FrameRenderTargets {
         Ok(Self {
             width: w,
             height: h,
+            compute_buffers: Default::default(),
             gbuf_albedo,
             gbuf_normal,
             depth,
@@ -1534,6 +1607,7 @@ pub struct DrawBatch {
 /// Central Render Thread GPU Cache holding uploaded meshes, decoupled `VirtualTextureSystem`,
 /// pipelines, render targets, and per-frame prepared `DrawBatch`es.
 pub struct GpuSceneCache {
+    pub rays: crate::ray_scene::RayScene,
     pub device: Arc<VulkanDevice>,
     pub bindless: Arc<BindlessHeap>,
     pub pipelines: RenderPipelines,
@@ -1632,7 +1706,7 @@ impl GpuSceneCache {
     pub const MAX_ASSEMBLY_PARTS: usize = 16_384;
     pub const MAX_DYNAMIC_PREV_MODELS: usize = 16_384;
     pub const MAX_BATCHES: usize = 4_096;
-    pub const MAX_LIGHTS: usize = 512;
+    pub const MAX_LIGHTS: usize = crate::layout::MAX_LIGHTS as usize;
     pub const MAX_MATERIALS: usize = 1_024;
     pub const MAX_SKIN_MATRICES: usize = 262_144;
     pub const MAX_BVH_QUEUE: usize = 524_288;
@@ -2399,6 +2473,7 @@ impl GpuSceneCache {
             last_geom_feedback_requests: Vec::with_capacity(512),
             last_geom_page_used_bits: [0u32; GeometryStreamingSystem::USED_BITS_WORDS],
             last_cluster_args: [0u32; cluster_args::WORD_COUNT],
+            rays: Default::default(),
             dag_cache_dir,
             dag_assets_baked: 0,
             dag_cache_hits: 0,

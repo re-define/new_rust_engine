@@ -2,10 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use std::ffi::{CStr, CString};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
@@ -19,6 +16,7 @@ pub struct QueueFamilyIndices {
 }
 
 pub struct VulkanDevice {
+    pub mega: Option<crate::mega::MegaDevice>,
     pub entry: ash::Entry,
     pub instance: ash::Instance,
     pub physical_device: vk::PhysicalDevice,
@@ -192,6 +190,16 @@ impl VulkanDevice {
             device_exts.push(ash::ext::mesh_shader::NAME.as_ptr());
         }
 
+        let mut nv = crate::mega::Features::new();
+        let mega_enabled = nv.probe(
+            &instance,
+            physical_device,
+            &available_exts,
+            &mut device_exts,
+        );
+        let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+        let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+            .acceleration_structure(true);
         let features10 = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(true)
             .texture_compression_bc(supports_bc_compression)
@@ -240,6 +248,12 @@ impl VulkanDevice {
             features2 = features2.push_next(&mut mesh_shader_features);
         }
 
+        if mega_enabled {
+            features2 = features2
+                .push_next(&mut nv)
+                .push_next(&mut ray_query)
+                .push_next(&mut accel);
+        }
         let dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&device_exts)
@@ -279,7 +293,11 @@ impl VulkanDevice {
         let compute_timeline = create_timeline()?;
         let transfer_timeline = create_timeline()?;
 
+        let mega = mega_enabled
+            .then(|| crate::mega::MegaDevice::load(&instance, physical_device, &device))
+            .transpose()?;
         Ok(Arc::new(Self {
+            mega,
             entry,
             instance,
             physical_device,
@@ -358,96 +376,75 @@ impl VulkanDevice {
         Ok(unsafe { self.device.create_shader_module(&info, None) }?)
     }
 
-    /// One-shot synchronous graphics command helper (for initialization / shader uploads).
+    /// Synchronous initialization must not signal frame timelines. The RHI may
+    /// have reserved an earlier frame value whose packet is still being recorded.
     pub fn immediate_submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(self.queues.graphics)
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
-        let pool = unsafe { self.device.create_command_pool(&pool_info, None) }?;
-        let alloc_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let cmd = unsafe { self.device.allocate_command_buffers(&alloc_info) }?[0];
-
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        unsafe {
-            self.device.begin_command_buffer(cmd, &begin)?;
-            record(cmd);
-            self.device.end_command_buffer(cmd)?;
-        }
-
-        let next_val = self.graphics_timeline_value.fetch_add(1, Ordering::AcqRel) + 1;
-        let cmd_info = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
-        let sig_info = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.graphics_timeline)
-            .value(next_val)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let submit = [vk::SubmitInfo2::default()
-            .command_buffer_infos(&cmd_info)
-            .signal_semaphore_infos(&sig_info)];
-
-        {
-            let _lock = self.graphics_queue_lock.lock().unwrap();
-            unsafe {
-                self.device
-                    .queue_submit2(self.graphics_queue, &submit, vk::Fence::null())?;
-            }
-        }
-        self.wait_timeline(self.graphics_timeline, next_val)?;
-        unsafe {
-            self.device.destroy_command_pool(pool, None);
-        }
-        Ok(())
+        self.submit_and_wait(
+            self.queues.graphics,
+            self.graphics_queue,
+            &self.graphics_queue_lock,
+            record,
+        )
     }
 
-    /// One-shot DMA buffer copy helper on the Dedicated Async Transfer Queue (`transfer_queue`).
-    /// Completes in ~0.04 ms in parallel with `graphics_queue` without EVER stalling in-flight render frames!
     pub fn immediate_transfer_submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
-        if self.queues.transfer == self.queues.graphics {
-            return self.immediate_submit(record);
+        self.submit_and_wait(
+            self.queues.transfer,
+            self.transfer_queue,
+            self.transfer_lock(),
+            record,
+        )
+    }
+
+    pub(crate) fn transfer_lock(&self) -> &Mutex<()> {
+        if self.transfer_queue == self.graphics_queue {
+            &self.graphics_queue_lock
+        } else if self.transfer_queue == self.compute_queue {
+            &self.compute_queue_lock
+        } else {
+            &self.transfer_queue_lock
         }
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(self.queues.transfer)
+    }
+
+    fn submit_and_wait(
+        &self,
+        family: u32,
+        queue: vk::Queue,
+        lock: &Mutex<()>,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<()> {
+        let info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
-        let pool = unsafe { self.device.create_command_pool(&pool_info, None) }?;
-        let alloc_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let cmd = unsafe { self.device.allocate_command_buffers(&alloc_info) }?[0];
-
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        unsafe {
-            self.device.begin_command_buffer(cmd, &begin)?;
+        let pool = unsafe { self.device.create_command_pool(&info, None) }?;
+        let result = (|| -> Result<()> {
+            let alloc = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = unsafe { self.device.allocate_command_buffers(&alloc) }?[0];
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            unsafe { self.device.begin_command_buffer(cmd, &begin)? };
             record(cmd);
-            self.device.end_command_buffer(cmd)?;
-        }
-
-        let next_val = self.transfer_timeline_value.fetch_add(1, Ordering::AcqRel) + 1;
-        let cmd_info = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
-        let sig_info = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.transfer_timeline)
-            .value(next_val)
-            .stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)];
-        let submit = [vk::SubmitInfo2::default()
-            .command_buffer_infos(&cmd_info)
-            .signal_semaphore_infos(&sig_info)];
-
-        {
-            let _lock = self.transfer_queue_lock.lock().unwrap();
-            unsafe {
+            unsafe { self.device.end_command_buffer(cmd)? };
+            let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            let submit = [vk::SubmitInfo2::default().command_buffer_infos(&commands)];
+            let fence = unsafe {
                 self.device
-                    .queue_submit2(self.transfer_queue, &submit, vk::Fence::null())?;
-            }
-        }
-        self.wait_timeline(self.transfer_timeline, next_val)?;
-        unsafe {
-            self.device.destroy_command_pool(pool, None);
-        }
-        Ok(())
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            }?;
+            let submitted = {
+                let _queue_guard = lock.lock().unwrap();
+                unsafe { self.device.queue_submit2(queue, &submit, fence) }
+            };
+            let done = submitted
+                .and_then(|_| unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) });
+            unsafe { self.device.destroy_fence(fence, None) };
+            Ok(done?)
+        })();
+        unsafe { self.device.destroy_command_pool(pool, None) };
+        result
     }
 }
 

@@ -1,0 +1,333 @@
+//! Mesh-local cluster geometry is shared by all placements. A camera-relative
+//! TLAS is rebuilt into the retired frame slot; BLAS addresses remain stable.
+use crate::{
+    RdgBufferUsage, RdgBuilder, RdgPassKind, RdgQueue, RenderSnapshot,
+    cluster_templates::ClusterTemplate,
+};
+use anyhow::Result;
+use engine_assets::{AssetRegistry, MeshAsset, NaniteAssemblyAsset};
+use engine_core::{AssetHandle, AssetId, EntityTags};
+use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*, vk};
+use glam::Mat4;
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+    sync::Arc,
+};
+
+#[derive(Default)]
+struct Slot {
+    top: Option<RayTopLevel>,
+    skin: Option<SkinnedBatch>,
+    resources: BuildResources,
+}
+#[derive(Default)]
+pub struct RayScene {
+    slots: [Slot; MAX_FRAMES_IN_FLIGHT],
+    resident: Vec<ResidentClusters>,
+    bottom: HashMap<AssetId, u64>,
+    pub tlas: u64,
+}
+fn transform(model: Mat4) -> [f32; 12] {
+    let cols = model.transpose().to_cols_array();
+    cols[..12].try_into().unwrap()
+}
+impl RayScene {
+    pub fn prepare(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut RdgBuilder,
+        snapshot: &RenderSnapshot,
+        assets: &AssetRegistry,
+        dir: Option<&Path>,
+        skin: (vk::Pipeline, u64),
+    ) -> Result<()> {
+        let slot = &mut self.slots[snapshot.frame_index as usize % MAX_FRAMES_IN_FLIGHT];
+        slot.resources = BuildResources::default();
+        let mut missing = BTreeSet::new();
+        let mut animated = Vec::new();
+        let mut placements = Vec::with_capacity(snapshot.items.len());
+        let mut place = |id: AssetId, model: Mat4| {
+            if !id.is_valid() || !model.is_finite() || model.determinant().abs() < 1e-12 {
+                return;
+            }
+            if !self.bottom.contains_key(&id) {
+                missing.insert(id);
+            }
+            placements.push((id, model));
+        };
+        for item in &snapshot.items {
+            if !item.tags.contains(EntityTags::CAST_SHADOW) {
+                continue;
+            }
+            if item.assembly.is_valid() {
+                if let Some(assembly) =
+                    assets.get(AssetHandle::<NaniteAssemblyAsset>::new(item.assembly))
+                {
+                    for p in &assembly.placements {
+                        if let Some(part) = assembly.parts.get(p.part_index as usize) {
+                            let bone = if p.bone_index < item.skin_count {
+                                snapshot
+                                    .skin_matrices
+                                    .get((item.skin_offset + p.bone_index) as usize)
+                                    .copied()
+                                    .unwrap_or(Mat4::IDENTITY)
+                            } else {
+                                Mat4::IDENTITY
+                            };
+                            place(part.mesh.id, item.model * bone * p.local_transform);
+                        }
+                    }
+                }
+            } else if item.skin_count > 0
+                && !item
+                    .tags
+                    .intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
+                && item.skin_offset as usize + item.skin_count as usize
+                    <= snapshot
+                        .skin_matrices
+                        .len()
+                        .min(crate::GpuSceneCache::MAX_SKIN_MATRICES)
+                && item.model.is_finite()
+                && item.model.determinant().abs() >= 1e-12
+                && let Some(mesh) = assets.get(item.mesh)
+                && !mesh.indices.is_empty()
+                && mesh.joints.len() == mesh.positions.len()
+                && mesh.weights.len() == mesh.positions.len()
+            {
+                animated.push((item, mesh));
+            } else {
+                place(item.mesh.id, item.model);
+            }
+        }
+        if !missing.is_empty() {
+            let mut input = GeometryInput::default();
+            let mut ids = Vec::new();
+            for id in missing {
+                let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
+                    continue;
+                };
+                if mesh.indices.is_empty() || mesh.positions.is_empty() {
+                    continue;
+                }
+                ClusterTemplate::load(&mesh, dir)?.append(&mesh, &mut input);
+                ids.push(id);
+            }
+            if !ids.is_empty() {
+                let (resident, builds) = slot.resources.compile(d, &input, None)?;
+                self.bottom.extend(
+                    ids.iter()
+                        .copied()
+                        .zip(resident.bottom_addresses.iter().copied()),
+                );
+                for (name, build) in [
+                    "MegaGeometryCompileTemplates",
+                    "MegaGeometryInstantiateCLAS",
+                    "MegaGeometryBuildBLAS",
+                ]
+                .into_iter()
+                .zip(builds)
+                {
+                    rdg.add_pass(name, vec![], RdgPassKind::Acceleration(build), true);
+                }
+                println!(
+                    "[MegaGeometry] {} meshes, {} templates, {} triangles",
+                    ids.len(),
+                    input.clusters.len(),
+                    input.clusters.iter().map(|c| c.triangles).sum::<u32>()
+                );
+                self.resident.push(resident);
+            }
+        }
+        let mut instances: Vec<_> = placements
+            .into_iter()
+            .filter_map(|(id, model)| {
+                Some(RayInstance {
+                    transform: transform(model),
+                    id_and_mask: 0xff000000,
+                    flags: 0,
+                    blas: *self.bottom.get(&id)?,
+                })
+            })
+            .collect();
+        if !animated.is_empty() {
+            // Keep the batch ordering independent of entity iteration order.
+            animated.sort_by_key(|(item, _)| item.mesh.id);
+            let changed = slot.skin.as_ref().is_none_or(|batch| {
+                batch
+                    .meshes
+                    .iter()
+                    .copied()
+                    .ne(animated.iter().map(|(i, _)| i.mesh.id))
+            });
+            if changed {
+                slot.skin = Some(SkinnedBatch::new(d, &animated, dir)?);
+            }
+            let batch = slot.skin.as_mut().unwrap();
+            batch.record(rdg, &animated, skin, changed)?;
+            for ((item, _), &blas) in animated.iter().zip(&batch.resident.bottom_addresses) {
+                instances.push(RayInstance {
+                    transform: transform(item.model),
+                    id_and_mask: 0xff000000,
+                    flags: 0,
+                    blas,
+                });
+            }
+        }
+        let build = RayTopLevel::prepare(d, &mut slot.top, &instances)?;
+        rdg.add_pass(
+            "MegaGeometryBuildTLAS",
+            vec![],
+            RdgPassKind::Acceleration(build),
+            true,
+        );
+        self.tlas = slot.top.as_ref().unwrap().address;
+        Ok(())
+    }
+}
+
+type Actor<'a> = (&'a crate::ExtractedRenderItem, Arc<MeshAsset>);
+
+/// One copy per frame slot. Only the pose table is uploaded each frame.
+/// As long as the mesh sequence is unchanged the NV templates, input
+/// addresses and scratch allocation can be used again after slot retirement.
+struct SkinnedBatch {
+    meshes: Vec<AssetId>,
+    bind: GpuBuffer,
+    actors: GpuBuffer,
+    positions: GpuBuffer,
+    vertex_count: u32,
+    _resources: BuildResources,
+    resident: ResidentClusters,
+    commands: [AccelerationBuild; 3],
+}
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BindVertex {
+    position: [f32; 3],
+    skin: crate::GpuSkinVertex,
+    actor: u32,
+}
+impl SkinnedBatch {
+    fn new(d: &Arc<VulkanDevice>, items: &[Actor], dir: Option<&Path>) -> Result<Self> {
+        use gpu_allocator::MemoryLocation::*;
+        let mut topology = HashMap::new();
+        let mut data = GeometryInput::default();
+        let mut input = Vec::new();
+        for (actor, (item, mesh)) in items.iter().enumerate() {
+            let t = match topology.entry(item.mesh.id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(ClusterTemplate::load(mesh, dir)?)
+                }
+            };
+            t.append(mesh, &mut data);
+            input.extend(t.vertices.iter().map(|&v| {
+                let i = v as usize;
+                BindVertex {
+                    position: mesh.positions[i],
+                    skin: engine_assets::pack_skin_vertex(mesh.joints[i], mesh.weights[i]),
+                    actor: actor as u32,
+                }
+            }));
+        }
+        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let bytes = bytemuck::cast_slice(&input);
+        let mut bind = GpuBuffer::new(
+            d.clone(),
+            "CLAS bind vertices",
+            bytes.len() as u64,
+            storage,
+            CpuToGpu,
+        )?;
+        bind.write_mapped(0, bytes)?;
+        let actors = GpuBuffer::new(
+            d.clone(),
+            "CLAS pose ranges",
+            items.len() as u64 * 8,
+            storage,
+            CpuToGpu,
+        )?;
+        let vertex_count = u32::try_from(input.len())?;
+        let positions = GpuBuffer::new(
+            d.clone(),
+            "Skinned CLAS vertices",
+            u64::from(vertex_count) * 12,
+            storage | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+            GpuOnly,
+        )?;
+        let mut resources = BuildResources::default();
+        let (resident, commands) = resources.compile(d, &data, Some(&positions))?;
+        Ok(Self {
+            meshes: items.iter().map(|(i, _)| i.mesh.id).collect(),
+            bind,
+            actors,
+            positions,
+            vertex_count,
+            _resources: resources,
+            resident,
+            commands,
+        })
+    }
+
+    fn record(
+        &mut self,
+        rdg: &mut RdgBuilder,
+        items: &[Actor],
+        (pipeline, matrices): (vk::Pipeline, u64),
+        compile: bool,
+    ) -> Result<()> {
+        let ranges: Vec<_> = items
+            .iter()
+            .map(|(i, _)| [i.skin_offset, i.skin_count])
+            .collect();
+        self.actors.write_mapped(0, bytemuck::cast_slice(&ranges))?;
+        let out = rdg.track_buffer(self.positions.handle);
+        let pc = [
+            self.bind.device_address,
+            self.actors.device_address,
+            matrices,
+            self.positions.device_address,
+            u64::from(self.vertex_count),
+        ];
+        let groups = self.vertex_count.div_ceil(128);
+        rdg.add_pass_full(
+            "MegaGeometrySkinVertices",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(out, RdgBufferUsage::ComputeStorageWrite)],
+            RdgPassKind::Compute {
+                pipeline,
+                push_constants: bytemuck::cast_slice(&pc).to_vec(),
+                groups: [groups.min(65535), groups.div_ceil(65535), 1],
+            },
+            false,
+        );
+        for (i, name) in [
+            "MegaGeometryCompileSkinTemplates",
+            "MegaGeometryInstantiateSkinCLAS",
+            "MegaGeometryBuildSkinBLAS",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if !compile && i == 0 {
+                continue;
+            }
+            let inputs = if i < 2 {
+                vec![(out, RdgBufferUsage::AccelerationInput)]
+            } else {
+                vec![]
+            };
+            rdg.add_pass_full(
+                name,
+                RdgQueue::Graphics,
+                vec![],
+                inputs,
+                RdgPassKind::Acceleration(self.commands[i].clone()),
+                true,
+            );
+        }
+        Ok(())
+    }
+}

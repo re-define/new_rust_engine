@@ -12,16 +12,15 @@ use std::time::Instant;
 pub(super) fn run_benchmark(
     scene: StudioScene,
     assets_root: &Path,
-    [width, height]: [u32; 2],
+    run: packages::StudioRun,
     frames: u32,
-    npcs: usize,
     shadow_job_limit: u32,
     gpu_profile: Option<(&Path, engine_runtime::GpuProfileMode)>,
 ) -> Result<()> {
+    let [width, height] = run.size;
     let t_boot = Instant::now();
     println!("=== NewRustEngine Live Benchmark ({}) ===", scene.label());
-    let (mut engine, mut light_rig) =
-        packages::load_offscreen(&scene, assets_root, width, height, npcs)?;
+    let (mut engine, mut light_rig) = packages::load_offscreen(&scene, assets_root, run)?;
     engine.render_config.page_budgets.shadow_job_limit = shadow_job_limit;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
     let sc = engine.world.config;

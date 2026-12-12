@@ -6,6 +6,12 @@
 // - Real-Time SkyLight L2 SH Irradiance (`sky_sh_bda`) + 4-Band Octahedral GGX Prefilter + 128×128 Split-Sum BRDF LUT!
 // - Official UE Analytic SGGX Microflake Two-Sided Foliage BRDF (`ShadingModels.ush:851-941`)!
 import common;
+#include "light_sampling.slang"
+#ifdef USE_RAY_QUERY
+#include "ray_query.slang"
+#else
+#include "surface_trace.slang"
+#endif
 
 struct LightingPush {
     uint64_t camera_bda;
@@ -25,6 +31,10 @@ struct LightingPush {
     uint out_indirect_slot;
     uint width;
     uint height;
+    uint64_t tlas;
+    uint samples;
+    uint shadows;
+    uint64_t previousGuide, nextGuide;
 };
 
 [[vk::push_constant]] ConstantBuffer<LightingPush> pc;
@@ -143,7 +153,7 @@ float3 evalLtcAreaLight(
     float win = sw * sw;
 
     float3 emit_n = normalize(l.dir_and_type.xyz);
-    bool two_sided = l.shape_params.w > 0.5;
+    bool two_sided = (uint(l.shape_params.w) & 1u) != 0;
     if (!two_sided && dot(P - l.pos_and_range.xyz, emit_n) <= -0.02) return float3(0.0);
 
     float3x3 lb = buildTangentBasis(emit_n);
@@ -316,7 +326,7 @@ float3 evalLocalLight(
             float cosA = dot(-L_diff, spot_dir);
             float spot = smoothstep(l.shape_params.z, l.shape_params.y, cosA);
             // Optional Analytic IES / Architectural Cookie profile modulation (`shape_params.w > 0.5`)
-            if (l.shape_params.w > 0.5) {
+            if ((uint(l.shape_params.w) & 1u) != 0) {
                 float radial = saturate((cosA - l.shape_params.z) / max(1.0 - l.shape_params.z, 1e-3));
                 float ies_ring = 0.72 + 0.28 * cos(radial * 9.424778);
                 spot *= ies_ring;
@@ -360,11 +370,47 @@ float3 evalLocalLight(
     );
 }
 
+// A positive support floor covers wide emitters, glossy lobes and backlit foliage.
+float proposal(GpuLight l, float3 p, float3 n, bool recent) {
+    float3 d = l.pos_and_range.xyz - p;
+    float d2 = max(dot(d,d), 0.01);
+    float energy = dot(l.color_and_power.rgb, float3(0.2126,0.7152,0.0722)) * l.color_and_power.w;
+    return (recent ? 2.0 : 1.0) * max(1e-8, energy * (0.08 + saturate(dot(n,d)*rsqrt(d2))) / (1 + d2));
+}
+
+float localVisibility(GpuCamera cam, GpuLight light, float3 p, float3 n, uint seed) {
+    if (pc.shadows == 0 || (uint(light.shape_params.w) & 2u) == 0) return 1;
+    float3 d = light.pos_and_range.xyz - p;
+    float distance = length(d);
+    if (distance < 0.05) return 1;
+    float3 l = d / distance;
+    float radius = min(max(light.shape_params.x,0), distance * 0.35);
+    d += sampleDisk(l,seed) * radius;
+    float3 origin = offsetSurface(p,n,l);
+    float3 dir = normalize(d);
+#ifdef USE_RAY_QUERY
+    return occluded(pc.tlas, origin, dir, length(d)-0.03) ? 0 : 1;
+#else
+    float3 hit;
+    return traceDepth(cam,pc.vis64_bda,origin,dir,min(1.2,distance-0.03),6,hit) ? 0 : 1;
+#endif
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= pc.width || tid.y >= pc.height) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+
+    uint tile = (tid.y / 8) * ((pc.width+7)/8) + tid.x/8;
+    bool writer = pc.samples != 0 && all((tid.xy & 7u) == 0);
+    uint frame = cam.screen_and_counts.w;
+    uint last = 0xffffffffu;
+    if (pc.samples != 0) {
+        if (writer) ((uint2*)pc.nextGuide)[tile] = uint2(frame,0xffffffffu);
+        uint2 old = ((uint2*)pc.previousGuide)[tile];
+        if (old.x + 1 == frame && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) == 0) last = old.y;
+    }
 
     float4 alb_sh = gTextures[pc.gbuf_albedo_slot].Load(int3(tid.xy, 0));
     float4 nrm_rg = gTextures[pc.gbuf_normal_slot].Load(int3(tid.xy, 0));
@@ -395,7 +441,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    float shadowVis = gTextures[pc.shadow_mask_slot].Load(int3(tid.xy, 0)).r;
+    float shadowVis = 1.0;
+    if (pc.shadows != 0) shadowVis = gTextures[pc.shadow_mask_slot].Load(int3(tid.xy, 0)).r;
     GpuLight* lights = (GpuLight*)pc.lights_bda;
     uint* grid = (uint*)pc.light_grid_bda;
     float3 direct = float3(0.0);
@@ -426,11 +473,48 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint c_off = lightGridOffset(uv, view_z);
 
     uint local_cnt = min(grid[c_off], LG_STRIDE - 1u);
-    for (uint k = 0u; k < local_cnt; ++k) {
-        uint li = grid[c_off + 1u + k];
-        direct += evalLocalLight(
-            lights[li], P, N, V, R, albedo, metallic, roughness, shading, is_sggx, ndf_alpha
-        );
+    // Stratified inverse CDF. One monotone walk selects a bounded number of
+    // expensive BRDF + visibility samples even in densely populated cells.
+    bool sampleLights = pc.samples > 0 && local_cnt > pc.samples;
+    float mass = 0;
+    if (sampleLights) {
+        for (uint i=0; i<local_cnt; ++i)
+            mass += proposal(lights[grid[c_off + 1 + i]], P, N, grid[c_off+1+i] == last);
+    }
+    uint seed = mixBits(tid.y * pc.width + tid.x) ^ cam.screen_and_counts.w;
+    float jitter = unitSample(seed);
+    float cdf = 0;
+    uint cursor = 0;
+    float strongest = 0;
+    uint count = sampleLights ? pc.samples : local_cnt;
+    for (uint k=0; k<count; ++k) {
+        float weight = 1;
+        uint selected = k;
+        if (sampleLights) {
+            float target = mass * (k + jitter) / count;
+            while (cursor < local_cnt) {
+                float m = proposal(lights[grid[c_off+1+cursor]], P, N, grid[c_off+1+cursor] == last);
+                if (target < cdf + m || cursor+1 == local_cnt) {
+                    selected = cursor;
+                    weight = mass / (m * count);
+                    break;
+                }
+                cdf += m;
+                ++cursor;
+            }
+        }
+        GpuLight l = lights[grid[c_off+1+selected]];
+        float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, is_sggx, ndf_alpha);
+        if (any(value > 0) && pc.samples != 0)
+            value *= localVisibility(cam, l, P, N, seed + 0x9e3779b9u * (k+1));
+        // The brightest visible sample at one representative pixel guides
+        // this tile next frame. A stale index only changes the proposal PDF.
+        float power = dot(value,float3(0.2126,0.7152,0.0722));
+        if (writer && power > strongest) {
+            strongest = power;
+            ((uint2*)pc.nextGuide)[tile] = uint2(frame,grid[c_off+1+selected]);
+        }
+        direct += weight * value;
     }
 
     // 3. Half-Res HZB GTAO + Bent Normal + Real-Time Physical SkyLight SH + Split-Sum GGX IBL!

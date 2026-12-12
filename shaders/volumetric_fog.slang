@@ -6,6 +6,9 @@
 // - `cs_integrate`: Dispatched `[20, 12, 1]`. Front-to-back exponential transmittance integration across
 //   slices `z = 0..63`, storing `(in_scatter.rgb, transmittance)` in `vol_fog_integrated`!
 import common;
+#ifdef USE_RAY_QUERY
+#include "ray_query.slang"
+#endif
 
 struct VolFogPush {
     uint64_t camera_bda;
@@ -158,11 +161,15 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
     float3 L_dir = (sun_dir.y >= 0.04) ? sun_dir : moon_dir;
 
     float vsm_vis = 1.0;
+#ifdef USE_RAY_QUERY
+    vsm_vis = occluded(pc.vsm_frame_bda, rel_pos, L_dir, 10000.0) ? 0 : 1;
+#else
     if (pc.vsm_frame_bda != 0 && pc.vsm_mapping_bda != 0 && pc.vsm_pool_slot != 0xFFFFFFFFu) {
         GpuVsmFrame f = *(GpuVsmFrame*)pc.vsm_frame_bda;
         vsm_vis = sampleVsmShadowAtPoint(f, (uint*)pc.vsm_mapping_bda, abs_pos);
     }
 
+#endif
     float3 sun_trans = (pc.sky_sh_bda != 0) ? ((float4*)pc.sky_sh_bda)[9].rgb : float3(1.0, 0.92, 0.82);
     float3 amb_sky = (pc.sky_sh_bda != 0)
         ? max(((float4*)pc.sky_sh_bda)[0].rgb * 0.282095, float3(0.02, 0.03, 0.05))

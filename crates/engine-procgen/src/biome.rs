@@ -54,9 +54,28 @@ pub struct PcgChunk {
     pub seed: u64,
 }
 
+/// A scene can override candidate placement without reimplementing terrain
+/// tests, spacing, scaling, or deterministic seeding. Offsets are cell-local.
+pub trait PointPattern {
+    fn offset(&self, cell: [usize; 2], jitter: [f32; 2]) -> [f32; 2];
+}
+pub struct Scatter;
+impl PointPattern for Scatter {
+    fn offset(&self, _: [usize; 2], jitter: [f32; 2]) -> [f32; 2] {
+        jitter
+    }
+}
+pub struct Grid;
+impl PointPattern for Grid {
+    fn offset(&self, _: [usize; 2], _: [f32; 2]) -> [f32; 2] {
+        [0.5; 2]
+    }
+}
+
 /// Evaluate a stack of `BiomeLayerRule`s over one spatial chunk `[origin_x..origin_x+size] × [origin_z..origin_z+size]`.
-/// Earlier layers (e.g. tall canopy spruces) reserve competition footprints that suppress overlapping trunks!
+/// Competition is evaluated independently within each layer.
 pub fn evaluate_pcg_chunk<H, N, S, E>(
+    pattern: &dyn PointPattern,
     chunk: PcgChunk,
     rules: &[BiomeLayerRule],
     height_fn: H,
@@ -87,8 +106,9 @@ where
         for k in 0..rule.candidates_per_chunk {
             let gx = k % grid_side;
             let gz = (k / grid_side) % grid_side;
-            let x = origin_x + 1.0 + (gx as f32 + rng.range(0.08, 0.92)) * cell_w;
-            let z = origin_z + 1.0 + (gz as f32 + rng.range(0.08, 0.92)) * cell_w;
+            let [dx, dz] = pattern.offset([gx, gz], [rng.range(0.08, 0.92), rng.range(0.08, 0.92)]);
+            let x = origin_x + 1.0 + (gx as f32 + dx) * cell_w;
+            let z = origin_z + 1.0 + (gz as f32 + dz) * cell_w;
             if exclude_fn(x, z) {
                 continue;
             }
@@ -131,6 +151,44 @@ mod tests {
         generate_high_precision_tree,
     };
 
+    #[test]
+    fn patterns_keep_terrain_constraints_and_world_seed() {
+        let rule = BiomeLayerRule {
+            layer_id: 7,
+            min_altitude: 0.0,
+            max_altitude: 1.0,
+            min_normal_y: 0.8,
+            max_normal_y: 1.0,
+            min_shore_dist: 0.0,
+            competition_radius: 0.0,
+            scale_range: [1.0, 1.0],
+            candidates_per_chunk: 4,
+        };
+        let scatter = |pattern: &dyn PointPattern, seed| {
+            evaluate_pcg_chunk(
+                pattern,
+                PcgChunk {
+                    origin: [-5., -5.],
+                    size: 10.,
+                    seed,
+                },
+                std::slice::from_ref(&rule),
+                |_, _| 0.,
+                |_, _| Vec3::Y,
+                |_, _| 1.,
+                |x, _| x < 0.,
+            )
+            .into_iter()
+            .map(|p| p.position)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            scatter(&Grid, 1),
+            [Vec3::new(2., 0., -2.), Vec3::new(2., 0., 2.)]
+        );
+        assert_eq!(scatter(&Scatter, 5), scatter(&Scatter, 5));
+        assert_ne!(scatter(&Scatter, 5), scatter(&Scatter, 6));
+    }
     #[test]
     fn procgen_foliage_geology_baker_and_pcg_all_work() {
         // 1. High-precision 3D botanical conifer + 12-bone skinning + bark PBR
@@ -176,6 +234,7 @@ mod tests {
             candidates_per_chunk: 144,
         }];
         let placements = evaluate_pcg_chunk(
+            &Scatter,
             PcgChunk {
                 origin: [0., 0.],
                 size: 128.,

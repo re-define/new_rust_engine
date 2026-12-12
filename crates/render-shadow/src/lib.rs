@@ -330,6 +330,10 @@ impl DirectionalShadowAlgorithm {
 }
 
 impl ShadowAlgorithm for DirectionalShadowAlgorithm {
+    fn uses_ray_scene(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "render-shadow::VirtualShadowMapAlgorithm"
     }
@@ -340,6 +344,47 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         rdg: &mut RdgBuilder,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
+        if env.gpu_scene.rays.tlas != 0 {
+            #[derive(Clone, Copy, Pod, Zeroable)]
+            #[repr(C)]
+            struct RayShadowPush {
+                camera: u64,
+                lights: u64,
+                vis64: u64,
+                tlas: u64,
+                normal: u32,
+                mask: u32,
+            }
+            let targets = &env.gpu_scene.targets;
+            let fb = &env.gpu_scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+            let normal = bb.gbuf_normal.unwrap();
+            let mask = bb.shadow_mask.unwrap();
+            let vis = rdg.track_buffer(targets.vis64_buf.handle);
+            let pc = RayShadowPush {
+                camera: fb.camera_buf.device_address,
+                lights: fb.lights_buf.device_address,
+                vis64: targets.vis64_buf.device_address,
+                tlas: env.gpu_scene.rays.tlas,
+                normal: rdg.image_info(normal).sampled_slot,
+                mask: rdg.image_info(mask).storage_slot,
+            };
+            rdg.add_pass_full(
+                "MegaGeometryRayShadows",
+                RdgQueue::Graphics,
+                vec![
+                    RdgImageAccess::all(normal, RdgUsage::ShaderSampledRead),
+                    RdgImageAccess::all(mask, RdgUsage::ComputeStorageWrite),
+                ],
+                vec![(vis, RdgBufferUsage::ComputeStorageRead)],
+                RdgPassKind::Compute {
+                    pipeline: env.gpu_scene.pipelines.ray_shadow,
+                    push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                    groups: [targets.width.div_ceil(8), targets.height.div_ceil(8), 1],
+                },
+                false,
+            );
+            return Ok(());
+        }
         let smap_far_id = bb.shadow_map_far.expect("shadow_map_far registered");
         let vsm_pool_id = bb.vsm_pool.expect("vsm_pool registered");
         let smask_id = bb.shadow_mask.expect("shadow_mask registered");

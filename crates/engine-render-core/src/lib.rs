@@ -9,12 +9,14 @@
 //! - `GpuSceneCache` & `FrameRenderTargets` backed by `ash` + `gpu-allocator` + `BindlessHeap`.
 
 pub mod blackboard;
+pub mod cluster_templates;
 pub mod geometry_streaming;
 pub mod gpu_scene;
 pub mod layout;
 pub mod lighting_luts;
 pub mod modules;
 pub mod paging;
+pub mod ray_scene;
 pub mod rdg;
 pub mod snapshot;
 pub mod streaming;

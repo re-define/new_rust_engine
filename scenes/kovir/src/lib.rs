@@ -107,6 +107,13 @@ fn push_gltf_unified(
 
 /// Build the complete 3.2 km × 3.2 km Kovir Alpine Valley & Valdrest Port scene!
 fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Result<SceneLightRig> {
+    use engine_render_core::modules::PcgMode;
+    let pattern: Option<&dyn engine_procgen::PointPattern> =
+        match engine.render_config().options.pcg {
+            PcgMode::Scatter => Some(&engine_procgen::Scatter),
+            PcgMode::Grid => Some(&engine_procgen::Grid),
+            PcgMode::Off => None,
+        };
     let reg = engine.assets();
 
     engine.render_config().atmosphere = GpuAtmosphereParams {
@@ -1163,7 +1170,10 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
             // UE5-PCG Ecological Biome Scatter (`engine_procgen::evaluate_pcg_chunk`):
             // Places high-precision 3D botanical Scots Pines & Alpine Spruces on rocky ridges +
             // Voronoi brittle-fractured Granite Talus boulders at cliff feet across the core valley!
-            if gx.abs() <= 4 && gz.abs() <= 4 {
+            if let Some(pattern) = pattern
+                && gx.abs() <= 4
+                && gz.abs() <= 4
+            {
                 let pcg_rules = [
                     BiomeLayerRule {
                         layer_id: 0, // Rocky ridge high-precision 3D botanical conifer
@@ -1192,6 +1202,7 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                     ^ ((gz as i64 as u64).wrapping_mul(19_349_663))
                     ^ 0x7a1c_beef;
                 let placements = evaluate_pcg_chunk(
+                    pattern,
                     PcgChunk {
                         origin: [ox, oz],
                         size: chunk_sz,

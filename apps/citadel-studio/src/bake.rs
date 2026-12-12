@@ -48,7 +48,14 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         )?;
 
         let mut work: Vec<(std::sync::Arc<MeshAsset>, bool)> = Vec::new();
-        for (_h, mesh) in engine.assets.iter::<MeshAsset>() {
+        for (_, mesh) in engine.assets.iter::<MeshAsset>() {
+            if !mesh.indices.is_empty() {
+                engine_render_core::cluster_templates::ClusterTemplate::load(
+                    &mesh,
+                    Some(&baked_dir),
+                )?;
+            }
+
             if !is_dag_eligible_mesh(&mesh) {
                 continue;
             }
