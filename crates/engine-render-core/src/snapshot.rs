@@ -627,14 +627,51 @@ pub fn foliage_wind_variant(world_pos: DVec3) -> usize {
     h % FOLIAGE_WIND_VARIANTS
 }
 
+/// CPU storage returned only after the render thread has finished reading
+/// the immutable snapshot. No GPU resource or simulation reference is retained.
+#[derive(Default)]
+pub struct SnapshotBuffers {
+    items: Vec<ExtractedRenderItem>,
+    skin: Vec<Mat4>,
+}
+
+impl RenderSnapshot {
+    pub fn into_buffers(self) -> SnapshotBuffers {
+        SnapshotBuffers {
+            items: self.items,
+            skin: self.skin_matrices,
+        }
+    }
+}
+
+fn reuse_vec<T>(mut buffer: Vec<T>, needed: usize) -> Vec<T> {
+    buffer.clear();
+    // Release an outlier after a large population or residency drop.
+    if buffer.capacity() > needed.saturating_mul(4)
+        && buffer.capacity() * std::mem::size_of::<T>() > 4 * 1024 * 1024
+    {
+        return Vec::with_capacity(needed);
+    }
+    buffer.reserve(needed);
+    buffer
+}
+
 #[derive(Default)]
 pub struct ExtractionCache {
+    spare_items: Vec<ExtractedRenderItem>,
     blocks: HashMap<engine_core::BlockId, StaticBlock>,
     asset_revision: u64,
     foliage_offsets: (Option<u32>, Option<u32>),
     pub reused_items: usize,
     /// Interpolated visual poses never feed back into simulation or movement.
     pub display: HashMap<EntityId, (DVec3, glam::Quat)>,
+}
+
+impl ExtractionCache {
+    pub fn begin_frame(&mut self, buffers: SnapshotBuffers, skin_capacity: usize) -> Vec<Mat4> {
+        self.spare_items = buffers.items;
+        reuse_vec(buffers.skin, skin_capacity)
+    }
 }
 
 struct StaticBlock {
@@ -708,8 +745,10 @@ pub fn extract_snapshot_cached(
     }
     cache.reused_items = 0;
     prev_world_models.retain(|id, _| world.is_alive(*id));
-    let mut items: Vec<ExtractedRenderItem> =
-        Vec::with_capacity(world.last_streaming_stats.total_entities as usize);
+    let mut items = reuse_vec(
+        std::mem::take(&mut cache.spare_items),
+        world.last_streaming_stats.total_entities as usize,
+    );
     let mut dir_lights: Vec<(GpuLight, bool)> = Vec::new();
     let mut local_lights = Vec::new();
     let mut mesh_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
@@ -1182,7 +1221,7 @@ mod tests {
         let extract = |w: &World, cache: &mut ExtractionCache, x: f64| {
             let mut eye = cam.clone();
             eye.world_pos.x = x;
-            extract_snapshot_cached(
+            let frame = extract_snapshot_cached(
                 1,
                 1. / 60.,
                 w,
@@ -1194,12 +1233,17 @@ mod tests {
                 &HashMap::new(),
                 None,
                 None,
-                vec![],
+                vec![Mat4::IDENTITY],
                 None,
                 cache,
-            )
-            .items
-            .remove(0)
+            );
+            assert_eq!(frame.items.len(), 1);
+            let first = frame.items[0].clone();
+            let ptr = frame.skin_matrices.as_ptr();
+            let skin = cache.begin_frame(frame.into_buffers(), 1);
+            assert!(skin.is_empty());
+            assert_eq!(ptr, skin.as_ptr());
+            first
         };
         let mut cache = ExtractionCache::default();
         let first = extract(&w, &mut cache, 0.);

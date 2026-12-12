@@ -11,6 +11,12 @@ use std::collections::{HashMap, HashSet};
 /// Arena blocks with this owner are replaced by streaming. Live actors use separate blocks.
 const AUTHORED: u32 = 1;
 
+/// Stable across swap-removal in an authored block, for the lifetime of this source.
+struct PromotedActor {
+    source: IVec3,
+    slot: (bool, usize),
+}
+
 pub const PERSISTENT_CHUNK_SLOT: u32 = u32::MAX;
 
 /// Global O(1) indirection table entry mapping `EntityId.index -> (chunk, 64 KiB block, row)`.
@@ -22,6 +28,7 @@ pub struct EntityLocation {
     pub chunk_coord: IVec3,
     pub block_id: BlockId,
     pub row_index: u16,
+    source_row: u32,
 }
 
 impl Default for EntityLocation {
@@ -33,6 +40,7 @@ impl Default for EntityLocation {
             chunk_coord: IVec3::ZERO,
             block_id: BlockId::INVALID,
             row_index: 0,
+            source_row: 0,
         }
     }
 }
@@ -117,6 +125,7 @@ pub struct BoneSocketAttachment {
 
 /// Chunk-partitioned open World backed by a pre-allocated 64 KiB `WorldMemoryArena`.
 pub struct World {
+    pub(crate) components: crate::ecs::Components,
     pub config: StreamingConfig,
     pub arena: WorldMemoryArena,
     pub chunks: HashMap<IVec3, SpatialChunk>,
@@ -125,11 +134,10 @@ pub struct World {
     stream_queue: StreamQueue,
     migration_dirty: HashSet<EntityId>,
     persistent_positions: HashMap<EntityId, DVec3>,
-    // Dense, sorted state for distance tests. A streaming pass only follows
-    // chunk/arena pointers for cells that actually change.
-    blueprint_coords: Vec<(IVec3, ChunkResidency)>,
+    stream_index: crate::streaming::StreamIndex,
+    // Source slot -> live actor promoted out of its authored layer.
+    promoted: HashMap<IVec3, HashMap<(bool, usize), EntityId>>,
     entity_count: u32,
-    coords_dirty: bool,
     pub locations: Vec<EntityLocation>,
     free_entity_indices: Vec<u32>,
     next_chunk_slot: u32,
@@ -172,6 +180,7 @@ impl World {
         config.validate()?;
         Ok(Self {
             config,
+            components: Default::default(),
             arena: WorldMemoryArena::with_megabytes(arena_mib)?,
             chunks: HashMap::new(),
             persistent: SpatialChunk::new(
@@ -183,9 +192,9 @@ impl World {
             stream_queue: StreamQueue::default(),
             migration_dirty: HashSet::new(),
             persistent_positions: HashMap::new(),
-            blueprint_coords: Vec::new(),
+            stream_index: Default::default(),
+            promoted: HashMap::new(),
             entity_count: 0,
-            coords_dirty: false,
             locations: Vec::with_capacity(4096),
             free_entity_indices: Vec::new(),
             next_chunk_slot: 1,
@@ -231,6 +240,17 @@ impl World {
         self.locations
             .get(id.index as usize)
             .is_some_and(|l| l.alive && l.generation == id.generation)
+    }
+
+    /// Cell that owns this streamed entity. Direct spawns and promoted
+    /// runtime entities have no dependency on an authored layer.
+    pub fn authored_cell(&self, id: EntityId) -> Option<IVec3> {
+        let loc = self.locations.get(id.index as usize)?;
+        (loc.alive
+            && loc.generation == id.generation
+            && !loc.persistent
+            && self.arena.header(loc.block_id).archetype_id == AUTHORED)
+            .then_some(loc.chunk_coord)
     }
 
     fn alloc_entity_id(&mut self) -> EntityId {
@@ -290,9 +310,42 @@ impl World {
         Ok((bid, ridx))
     }
 
+    fn insert_spatial_row(
+        &mut self,
+        coord: IVec3,
+        row: EntityRowData,
+        owner: u32,
+    ) -> Result<(BlockId, u16)> {
+        use std::collections::hash_map::Entry;
+        match self.chunks.entry(coord) {
+            Entry::Occupied(mut entry) => {
+                Self::insert_into_chunk_blocks(&mut self.arena, entry.get_mut(), row, owner)
+            }
+            Entry::Vacant(entry) => {
+                let initial = if self.blueprints.contains_key(&coord) {
+                    ChunkResidency::Unloaded
+                } else {
+                    ChunkResidency::ActiveSim
+                };
+                let mut chunk = SpatialChunk::new(coord, self.next_chunk_slot, initial);
+                // Do not publish a phantom cell when the arena is exhausted.
+                let location =
+                    Self::insert_into_chunk_blocks(&mut self.arena, &mut chunk, row, owner)?;
+                self.next_chunk_slot += 1;
+                entry.insert(chunk);
+                Ok(location)
+            }
+        }
+    }
+
     /// Spawn an entity into its owning spatial chunk (or Persistent Layer if `PERSISTENT`/`LIGHT_INFINITE`).
     pub fn spawn(&mut self, desc: EntitySpawnDesc) -> Result<EntityId> {
-        self.spawn_inner(desc, None)
+        let active = desc.tags.contains(EntityTags::PHYSICS_ACTIVE);
+        let id = self.spawn_inner(desc, None)?;
+        if active {
+            self.entered_active_physics.push(id);
+        }
+        Ok(id)
     }
 
     fn spawn_inner(
@@ -309,61 +362,52 @@ impl World {
         }
 
         let id = self.alloc_entity_id();
+        let result = self.allocate_row(id, desc, authored);
+        if result.is_err() {
+            self.locations[id.index as usize].alive = false;
+            self.free_entity_indices.push(id.index);
+        }
+        result
+    }
+
+    fn allocate_row(
+        &mut self,
+        id: EntityId,
+        desc: EntitySpawnDesc,
+        authored: Option<IVec3>,
+    ) -> Result<EntityId> {
         let is_persistent = desc.tags.contains(EntityTags::PERSISTENT)
             || !desc.tags.contains(EntityTags::SPATIALLY_LOADED);
 
-        let (chunk_coord, local_pos, bid, ridx) = if is_persistent {
-            let local_pos = desc.world_position.as_vec3();
-            let row = EntityRowData {
-                id,
-                tags: desc.tags,
-                transform: Transform::from_trs(local_pos, desc.rotation, desc.scale),
-                bounds: [0.0, 0.0, 0.0, desc.bounds_radius],
-                mesh: desc.mesh,
-                material: desc.material,
-                skeleton: desc.skeleton,
-                physics_proxy: desc.physics_proxy,
-                tint: desc.tint,
-            };
-            let (bid, ridx) =
+        let chunk_coord = if is_persistent {
+            IVec3::ZERO
+        } else {
+            authored.unwrap_or_else(|| self.chunk_coord_for_pos(desc.world_position))
+        };
+        let local_pos = (desc.world_position - self.chunk_origin(chunk_coord)).as_vec3();
+        let row = EntityRowData {
+            id,
+            tags: desc.tags,
+            transform: Transform::from_trs(local_pos, desc.rotation, desc.scale),
+            bounds: [0.0, 0.0, 0.0, desc.bounds_radius],
+            mesh: desc.mesh,
+            material: desc.material,
+            skeleton: desc.skeleton,
+            physics_proxy: desc.physics_proxy,
+            tint: desc.tint,
+        };
+        let (bid, ridx) = if is_persistent {
+            let location =
                 Self::insert_into_chunk_blocks(&mut self.arena, &mut self.persistent, row, 0)?;
             self.persistent_positions.insert(id, desc.world_position);
-            (IVec3::ZERO, local_pos, bid, ridx)
+            location
         } else {
-            let coord = authored.unwrap_or_else(|| self.chunk_coord_for_pos(desc.world_position));
-            let origin = self.chunk_origin(coord);
-            let local_pos = (desc.world_position - origin).as_vec3();
-            let row = EntityRowData {
-                id,
-                tags: desc.tags,
-                transform: Transform::from_trs(local_pos, desc.rotation, desc.scale),
-                bounds: [0.0, 0.0, 0.0, desc.bounds_radius],
-                mesh: desc.mesh,
-                material: desc.material,
-                skeleton: desc.skeleton,
-                physics_proxy: desc.physics_proxy,
-                tint: desc.tint,
-            };
-            let next_slot = &mut self.next_chunk_slot;
-            let initial = if self.blueprints.contains_key(&coord) {
-                ChunkResidency::Unloaded
-            } else {
-                ChunkResidency::ActiveSim
-            };
-            let chunk = self.chunks.entry(coord).or_insert_with(|| {
-                let s = *next_slot;
-                *next_slot += 1;
-                SpatialChunk::new(coord, s, initial)
-            });
-            let (bid, ridx) = Self::insert_into_chunk_blocks(
-                &mut self.arena,
-                chunk,
+            self.insert_spatial_row(
+                chunk_coord,
                 row,
                 if authored.is_some() { AUTHORED } else { 0 },
-            )?;
-            (coord, local_pos, bid, ridx)
+            )?
         };
-        let _ = local_pos;
 
         let loc = &mut self.locations[id.index as usize];
         loc.alive = true;
@@ -371,6 +415,7 @@ impl World {
         loc.chunk_coord = chunk_coord;
         loc.block_id = bid;
         loc.row_index = ridx;
+        loc.source_row = 0;
 
         if !desc.name.is_empty() {
             self.names.insert(id, desc.name);
@@ -393,11 +438,7 @@ impl World {
             return;
         }
         let loc = self.locations[id.index as usize];
-        let prev_tags =
-            block_soa::read_row(self.arena.block_bytes(loc.block_id), loc.row_index as usize).tags;
-        if is_foliage_entity(prev_tags) {
-            self.active_foliage_count = self.active_foliage_count.saturating_sub(1);
-        }
+        let tags = block_soa::tags(self.arena.block_bytes(loc.block_id))[loc.row_index as usize];
         let moved = block_soa::swap_remove_row(
             self.arena.block_bytes_mut(loc.block_id),
             loc.row_index as usize,
@@ -405,14 +446,38 @@ impl World {
         if let Some(moved_id) = moved {
             self.locations[moved_id.index as usize].row_index = loc.row_index;
         }
+        self.release_empty_block(loc);
+        self.retire_entity(id, tags);
+    }
+
+    fn retire_entity(&mut self, id: EntityId, tags: EntityTags) {
+        if is_foliage_entity(tags) {
+            self.active_foliage_count = self.active_foliage_count.saturating_sub(1);
+        }
+        if !self.promoted.is_empty()
+            && let Some(actor) = self.component::<PromotedActor>(id)
+        {
+            let (source, slot) = (actor.source, actor.slot);
+            if let Some(slots) = self.promoted.get_mut(&source)
+                && slots.get(&slot) == Some(&id)
+            {
+                slots.remove(&slot);
+                if slots.is_empty() {
+                    self.promoted.remove(&source);
+                }
+            }
+        }
         let entry = &mut self.locations[id.index as usize];
         entry.alive = false;
         entry.generation = entry.generation.wrapping_add(1).max(1);
         entry.block_id = BlockId::INVALID;
         self.free_entity_indices.push(id.index);
 
-        self.release_empty_block(loc);
         self.entity_count -= 1;
+        self.components.clear_entity(id);
+        if tags.contains(EntityTags::PHYSICS_ACTIVE) {
+            self.exited_active_physics.push(id);
+        }
         self.persistent_positions.remove(&id);
         self.migration_dirty.remove(&id);
         self.scene_graph.remove_entity(id);
@@ -467,8 +532,9 @@ impl World {
         if loc.persistent {
             return self.persistent_positions.get(&id).copied();
         }
-        let row = block_soa::read_row(self.arena.block_bytes(loc.block_id), loc.row_index as usize);
-        Some(self.chunk_origin(loc.chunk_coord) + row.transform.pos().as_dvec3())
+        let transform =
+            block_soa::transforms(self.arena.block_bytes(loc.block_id))[loc.row_index as usize];
+        Some(self.chunk_origin(loc.chunk_coord) + transform.pos().as_dvec3())
     }
 
     pub fn get_row(&self, id: EntityId) -> Option<EntityRowData> {
@@ -488,9 +554,11 @@ impl World {
             return;
         }
         let loc = self.locations[id.index as usize];
-        let tags = block_soa::tags_mut(self.arena.block_bytes_mut(loc.block_id));
-        if let Some(t) = tags.get_mut(loc.row_index as usize) {
-            apply_residency_tags(t, active);
+        let prev = block_soa::tags(self.arena.block_bytes(loc.block_id))[loc.row_index as usize];
+        let mut tags = prev;
+        apply_residency_tags(&mut tags, active);
+        if tags != prev {
+            self.set_tags(id, tags);
         }
     }
 
@@ -509,7 +577,11 @@ impl World {
             self.persistent_positions.insert(id, world_pos);
             DVec3::ZERO
         } else {
-            self.migration_dirty.insert(id);
+            if block_soa::tags(self.arena.block_bytes(loc.block_id))[loc.row_index as usize]
+                .contains(EntityTags::MOVABLE)
+            {
+                self.migration_dirty.insert(id);
+            }
             self.chunk_origin(loc.chunk_coord)
         };
         let local = (world_pos - origin).as_vec3();
@@ -532,8 +604,20 @@ impl World {
                 self.active_foliage_count = self.active_foliage_count.saturating_sub(1);
             }
         }
+        let before = prev.contains(EntityTags::PHYSICS_ACTIVE);
+        let after = tags.contains(EntityTags::PHYSICS_ACTIVE);
+        if before != after {
+            if after {
+                self.entered_active_physics.push(id);
+            } else {
+                self.exited_active_physics.push(id);
+            }
+        }
         cols[loc.row_index as usize] = tags;
-        if !loc.persistent && tags.contains(EntityTags::MOVABLE) {
+        if !loc.persistent
+            && !prev.contains(EntityTags::MOVABLE)
+            && tags.contains(EntityTags::MOVABLE)
+        {
             self.migration_dirty.insert(id);
         }
     }
@@ -598,21 +682,24 @@ impl World {
             );
             row.transform.position = req.new_local_pos.to_array();
 
-            // Ensure destination chunk exists (activate if a movable entity enters it!)
-            let next_slot = &mut self.next_chunk_slot;
-            let initial = if self.blueprints.contains_key(&req.to_chunk) {
-                ChunkResidency::Unloaded
-            } else {
-                ChunkResidency::ActiveSim
-            };
-            let dst_chunk = self.chunks.entry(req.to_chunk).or_insert_with(|| {
-                let s = *next_slot;
-                *next_slot += 1;
-                SpatialChunk::new(req.to_chunk, s, initial)
-            });
-            let (dst_bid, dst_row) =
-                Self::insert_into_chunk_blocks(&mut self.arena, dst_chunk, row, 0)?;
+            let (dst_bid, dst_row) = self.insert_spatial_row(req.to_chunk, row, 0)?;
 
+            if self.arena.header(src_loc.block_id).archetype_id == AUTHORED {
+                let detail =
+                    self.chunks[&req.from_chunk].residency >= ChunkResidency::LoadedDormant;
+                let slot = (detail, src_loc.source_row as usize);
+                self.promoted
+                    .entry(req.from_chunk)
+                    .or_default()
+                    .insert(slot, req.entity);
+                self.insert_component(
+                    req.entity,
+                    PromotedActor {
+                        source: req.from_chunk,
+                        slot,
+                    },
+                );
+            }
             // Swap-remove from source 64 KiB block
             let moved_tail = block_soa::swap_remove_row(
                 self.arena.block_bytes_mut(src_loc.block_id),
@@ -637,7 +724,7 @@ impl World {
     /// Recycle the entities in this spatial chunk and return all
     /// its 64 KiB `BlockId`s directly back to `WorldMemoryArena`'s free-list with zero heap fragmentation.
     pub fn unload_chunk(&mut self, coord: IVec3) {
-        self.mark_unloaded(coord);
+        self.stream_index.reset(coord);
         self.retire_blocks(coord, false);
         self.stream_queue.cancel(coord);
     }
@@ -650,27 +737,12 @@ impl World {
             if authored_only && self.arena.header(bid).archetype_id != AUTHORED {
                 return true;
             }
-            let bytes = self.arena.block_bytes(bid);
-            for (&id, &tags) in block_soa::ids(bytes).iter().zip(block_soa::tags(bytes)) {
-                if is_foliage_entity(tags) {
-                    self.active_foliage_count = self.active_foliage_count.saturating_sub(1);
-                }
-                if tags.intersects(EntityTags::PHYSICS_ACTIVE | EntityTags::PHYSICS_CAPABLE) {
-                    self.exited_active_physics.push(id);
-                }
-                let loc = &mut self.locations[id.index as usize];
-                loc.alive = false;
-                loc.generation = loc.generation.wrapping_add(1).max(1);
-                loc.block_id = BlockId::INVALID;
-                self.free_entity_indices.push(id.index);
-                self.migration_dirty.remove(&id);
-                self.scene_graph.remove_entity(id);
-                self.names.remove(&id);
-                self.lights.remove(&id);
-                self.bone_attachments.remove(&id);
-                self.assemblies.remove(&id);
+            let count = self.arena.header(bid).count as usize;
+            for i in 0..count {
+                let bytes = self.arena.block_bytes(bid);
+                let (id, tags) = (block_soa::ids(bytes)[i], block_soa::tags(bytes)[i]);
+                self.retire_entity(id, tags);
             }
-            self.entity_count -= block_soa::block_count(bytes) as u32;
             self.arena.free_block(bid);
             false
         });
@@ -688,20 +760,13 @@ impl World {
         self.register_source(coord, ChunkSource::File(file));
     }
 
-    fn mark_unloaded(&mut self, coord: IVec3) {
-        if let Some(cell) = self.blueprint_coords.iter_mut().find(|(p, _)| *p == coord) {
-            cell.1 = ChunkResidency::Unloaded;
-        }
-    }
-
     fn register_source(&mut self, coord: IVec3, source: ChunkSource) {
         self.stream_queue.cancel(coord);
+        self.promoted.remove(&coord);
         if self.blueprints.insert(coord, source).is_none() {
-            self.blueprint_coords
-                .push((coord, ChunkResidency::Unloaded));
-            self.coords_dirty = true;
+            self.stream_index.add(coord);
         } else {
-            self.mark_unloaded(coord);
+            self.stream_index.reset(coord);
         }
         self.retire_blocks(coord, true);
     }
@@ -733,7 +798,9 @@ impl World {
             }
             let bytes = self.arena.block_bytes_mut(bid);
             for (&id, &tags) in block_soa::ids(bytes).iter().zip(block_soa::tags(bytes)) {
-                if tags.contains(EntityTags::PHYSICS_CAPABLE) {
+                if tags.contains(EntityTags::PHYSICS_CAPABLE)
+                    && tags.contains(EntityTags::PHYSICS_ACTIVE) != active
+                {
                     if active {
                         self.entered_active_physics.push(id)
                     } else {
@@ -745,6 +812,42 @@ impl World {
                 apply_residency_tags(tags, active);
             }
         }
+    }
+
+    // After migration the source cell can no longer drive physics or animation.
+    // Visit just these actors, without touching the static population.
+    fn update_promoted(&mut self, origin: DVec3) {
+        let mut changed = Vec::new();
+        for (id, _) in self.query::<PromotedActor>() {
+            let loc = self.locations[id.index as usize];
+            let bytes = self.arena.block_bytes(loc.block_id);
+            let i = loc.row_index as usize;
+            let tags = block_soa::tags(bytes)[i];
+            let was_active = tags.intersects(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
+            let pos = self.chunk_origin(loc.chunk_coord)
+                + block_soa::transforms(bytes)[i].pos().as_dvec3();
+            let active = self.config.simulation_active(pos, origin, was_active);
+            let mut next = tags;
+            apply_residency_tags(&mut next, active);
+            if tags != next {
+                changed.push((id, next));
+            }
+        }
+        for (id, tags) in changed {
+            self.set_tags(id, tags);
+        }
+    }
+
+    fn spawn_count(&self, coord: IVec3, detail: bool, rows: usize) -> usize {
+        let moved = self.promoted.get(&coord).map_or(0, |slots| {
+            slots
+                .iter()
+                .filter(|&(&(layer, index), &id)| {
+                    layer == detail && index < rows && self.is_alive(id)
+                })
+                .count()
+        });
+        rows - moved
     }
 
     fn has_room(&self, coord: IVec3, rows: usize) -> bool {
@@ -760,25 +863,31 @@ impl World {
 
     fn stream(&mut self, sources: StreamSources, budgeted: bool) -> Result<StreamingStats> {
         use ChunkResidency::*;
-        let mut stats = StreamingStats::default();
-        if self.coords_dirty {
-            self.blueprint_coords
-                .sort_unstable_by_key(|(p, _)| (p.z, p.x, p.y));
-            self.coords_dirty = false;
-        }
+        // A physics result can move an authored row in the same frame that
+        // streaming retires its source cell. Transfer ownership first.
+        let mut stats = StreamingStats {
+            migrations_this_frame: self.migrate_dirty()?,
+            ..Default::default()
+        };
+        self.update_promoted(sources.simulation);
         self.stream_queue.drain();
         let cfg = self.config;
-        let half = f64::from(cfg.chunk_size_m) * 0.5;
+        let size = f64::from(cfg.chunk_size_m);
         let mut changes = Vec::new();
-        for (index, &(coord, current)) in self.blueprint_coords.iter().enumerate() {
-            let center = self.chunk_origin(coord) + DVec3::new(half, 0., half);
-            let (desired, distance) = sources.target(center, current, &cfg);
-            stats.unloaded_blueprints += u32::from(current == Unloaded);
-            let toggle = current >= LoadedDormant && desired >= LoadedDormant;
-            if current != desired {
-                changes.push((coord, current, desired, distance, toggle, index));
-            }
-        }
+        stats.unloaded_blueprints = self.stream_index.unloaded();
+        self.stream_index
+            .visit(&cfg, sources, |index, coord, current| {
+                let center = DVec3::new(
+                    (coord.x as f64 + 0.5) * size,
+                    0.,
+                    (coord.z as f64 + 0.5) * size,
+                );
+                let (desired, distance) = sources.target(center, current, &cfg);
+                let toggle = current >= LoadedDormant && desired >= LoadedDormant;
+                if current != desired {
+                    changes.push((coord, current, desired, distance, toggle, index));
+                }
+            });
         if budgeted {
             // Make space, then prioritize active simulation and near full-detail cells.
             changes.sort_by(|a, b| {
@@ -799,6 +908,9 @@ impl World {
                     )?;
                 }
             }
+        } else if changes.iter().any(|c| c.2 == Unloaded) {
+            // A synchronous teleport may need every block from the previous area.
+            changes.sort_by_key(|c| c.2 != Unloaded);
         }
 
         self.stream_queue.discard_unrequested();
@@ -819,10 +931,12 @@ impl World {
             } else if toggle {
                 self.toggle_simulation(coord, desired);
             } else {
+                let detail = desired >= LoadedDormant;
                 let rows = if budgeted {
                     let Some(len) = self.stream_queue.ready(coord) else {
                         continue;
                     };
+                    let len = self.spawn_count(coord, detail, len);
                     // A single large cell may consume a whole frame to avoid starvation.
                     if (committed > 0
                         && stats.committed_entities as usize + len > cfg.max_spawns_per_frame)
@@ -833,9 +947,9 @@ impl World {
                     stats.prepared_chunks += 1;
                     self.stream_queue.take(coord)?
                 } else {
-                    let rows = self.blueprints[&coord].read(coord, desired >= LoadedDormant)?;
+                    let rows = self.blueprints[&coord].read(coord, detail)?;
                     anyhow::ensure!(
-                        self.has_room(coord, rows.len()),
+                        self.has_room(coord, self.spawn_count(coord, detail, rows.len())),
                         "no space for chunk {coord:?}"
                     );
                     rows
@@ -843,8 +957,16 @@ impl World {
                 // All data and arena capacity are guaranteed before retiring the old proxy.
                 self.retire_blocks(coord, true);
                 self.ensure_chunk(coord, desired).residency = desired;
-                stats.committed_entities += rows.len() as u32;
-                for mut d in rows {
+                for (index, mut d) in rows.into_iter().enumerate() {
+                    if self
+                        .promoted
+                        .get(&coord)
+                        .and_then(|m| m.get(&(detail, index)))
+                        .is_some_and(|&id| self.is_alive(id))
+                    {
+                        continue;
+                    }
+                    stats.committed_entities += 1;
                     d.tags.insert(EntityTags::SPATIALLY_LOADED);
                     if desired == ProxyOnly {
                         d.tags.insert(EntityTags::HLOD_PROXY);
@@ -852,6 +974,7 @@ impl World {
                     apply_residency_tags(&mut d.tags, desired == ActiveSim);
                     let phys = d.tags.contains(EntityTags::PHYSICS_ACTIVE);
                     let id = self.spawn_inner(d, Some(coord))?;
+                    self.locations[id.index as usize].source_row = index as u32;
                     if phys {
                         self.entered_active_physics.push(id);
                     }
@@ -862,7 +985,7 @@ impl World {
                     stats.chunks_unloaded_this_frame += 1;
                 }
             }
-            self.blueprint_coords[index].1 = desired;
+            self.stream_index.set(index, desired);
             stats.unloaded_blueprints += u32::from(desired == Unloaded);
             stats.unloaded_blueprints -= u32::from(current == Unloaded);
             stats.deferred_transitions -= 1;
@@ -1209,6 +1332,36 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert_eq!(w.stream_frame(near).unwrap().active_chunks, 1);
         assert_eq!(w.stream_frame(near).unwrap().active_chunks, 2);
+    }
+
+    #[test]
+    fn synchronous_teleport_can_reuse_the_entire_arena() -> Result<()> {
+        let mut w = World::new(StreamingConfig::default(), 1)?;
+        // The destination sorts ahead of the source in the spatial index.
+        for base in [-100, 100] {
+            for x in -2..2 {
+                for z in -2..2 {
+                    let coord = IVec3::new(x, 0, z + base);
+                    w.register_chunk_blueprint(ChunkBlueprint {
+                        coord,
+                        detail_entities: vec![EntitySpawnDesc {
+                            world_position: w.chunk_origin(coord),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        for z in [100, -100, 100] {
+            let origin = w.chunk_origin(IVec3::new(0, 0, z));
+            let stats = w.update_streaming(origin)?;
+            assert_eq!(stats.active_chunks, 16);
+            assert_eq!(stats.unloaded_blueprints, 16);
+            assert_eq!(stats.total_entities, 16);
+            assert_eq!(w.arena.free_blocks_count(), 0);
+        }
+        Ok(())
     }
 
     #[test]

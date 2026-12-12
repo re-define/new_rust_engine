@@ -17,13 +17,14 @@
 mod assets;
 use anyhow::Result;
 use assets::{
-    build_kovir_terrain_chunk, build_nordic_cottage, build_proxy_cottage_mesh,
-    build_proxy_fortress_mesh, build_stone_bridge_mesh, fbm2, kovir_height, kovir_normal,
-    peninsula_fort_blend, river_center_x, river_half_width, river_signed_dist, valdrest_town_blend,
+    BRIDGE_Y, TERRAIN_DIVS, build_kovir_terrain_chunk, build_nordic_cottage,
+    build_proxy_cottage_mesh, build_proxy_fortress_mesh, build_stone_bridge_mesh, fbm2,
+    kovir_height, kovir_normal, peninsula_fort_blend, river_center_x, river_half_width,
+    river_signed_dist, terrain_surface_y, valdrest_town_blend,
 };
 use engine_assets::{
     ColliderShape, GltfSceneData, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags, MeshAsset,
-    NaniteAssemblyAsset, NaniteAssemblyPart, ShadingModel,
+    NaniteAssemblyAsset, NaniteAssemblyPart, PhysicsProxyAsset, ShadingModel,
     gltf_loader::{load_gltf_scene, load_gltf_scene_with_options, load_image_texture},
     merge_foliage_wood_canopy, primitives, skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
@@ -919,17 +920,36 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
             let cz = oz + chunk_sz * 0.5;
 
             // Detail terrain chunk (`17×17` = 8m resolution) & Proxy terrain chunk (`9×9` = 16m resolution), both with 14m anti-crack skirts!
-            let m_terr_hi = reg.insert_named(
-                &format!("kovir::terr_hi_{gx}_{gz}"),
-                build_kovir_terrain_chunk(
-                    &format!("terr_hi_{gx}_{gz}"),
-                    ox,
-                    oz,
-                    chunk_sz,
-                    16,
-                    14.0,
-                ),
+            let surface = build_kovir_terrain_chunk(
+                &format!("terr_hi_{gx}_{gz}"),
+                ox,
+                oz,
+                chunk_sz,
+                TERRAIN_DIVS,
+                14.,
             );
+            let side = TERRAIN_DIVS + 1;
+            // Mesh rows run along Z. Ignore the vertical LOD skirts.
+            let heights = surface.positions[..side * side]
+                .iter()
+                .map(|p| p[1])
+                .collect();
+            let ground = reg.insert_named(
+                &format!("kovir::ground_{gx}_{gz}"),
+                PhysicsProxyAsset {
+                    name: surface.name.clone(),
+                    shape: ColliderShape::HeightField {
+                        nrows: side,
+                        ncols: side,
+                        heights,
+                        scale: [chunk_sz, 1., chunk_sz],
+                    },
+                    mass: 0.,
+                    friction: 0.65,
+                    restitution: 0.12,
+                },
+            );
+            let m_terr_hi = reg.insert_named(&format!("kovir::terr_hi_{gx}_{gz}"), surface);
             let m_terr_lo = reg.insert_named(
                 &format!("kovir::terr_lo_{gx}_{gz}"),
                 build_kovir_terrain_chunk(&format!("terr_lo_{gx}_{gz}"), ox, oz, chunk_sz, 8, 14.0),
@@ -944,7 +964,8 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                 name: format!("Kovir Terrain Hi ({gx},{gz})"),
                 world_position: DVec3::new(cx as f64, 0.0, cz as f64),
                 bounds_radius: 185.0 + center_y.abs() * 0.45,
-                tags: static_tags,
+                tags: static_tags | EntityTags::PHYSICS_CAPABLE | EntityTags::STATIC_COLLIDER,
+                physics_proxy: ground.id,
                 mesh: m_terr_hi.id,
                 material: mat_alpine_terrain.id,
                 ..Default::default()
@@ -1799,6 +1820,40 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
     // Arched Medieval Stone Bridge spanning the glacial river at `z = -128`!
     let br_z = -128.0f32;
     let br_x = river_center_x(br_z);
+    let bridge_proxy = reg.insert_named(
+        "kovir::bridge_collision",
+        PhysicsProxyAsset {
+            name: "Valdrest bridge roadway and rails".into(),
+            shape: ColliderShape::Compound {
+                parts: vec![
+                    (
+                        [0., BRIDGE_Y - 0.575, 0.],
+                        Quat::IDENTITY.to_array(),
+                        Box::new(ColliderShape::Box {
+                            half_extents: [52., 0.575, 4.8],
+                        }),
+                    ),
+                    (
+                        [0., BRIDGE_Y + 0.59, -4.525],
+                        Quat::IDENTITY.to_array(),
+                        Box::new(ColliderShape::Box {
+                            half_extents: [52., 0.59, 0.275],
+                        }),
+                    ),
+                    (
+                        [0., BRIDGE_Y + 0.59, 4.525],
+                        Quat::IDENTITY.to_array(),
+                        Box::new(ColliderShape::Box {
+                            half_extents: [52., 0.59, 0.275],
+                        }),
+                    ),
+                ],
+            },
+            mass: 0.,
+            friction: 0.7,
+            restitution: 0.12,
+        },
+    );
     let bridge_desc = EntitySpawnDesc {
         name: "Valdrest Arched Stone River Bridge".into(),
         world_position: DVec3::new(br_x as f64, 0.0, br_z as f64),
@@ -1810,7 +1865,15 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
         material: mat_medieval_stone.id,
         ..Default::default()
     };
-    push_bp_detail(chunk_sz, &mut bps, bridge_desc.clone());
+    push_bp_detail(
+        chunk_sz,
+        &mut bps,
+        EntitySpawnDesc {
+            tags: static_tags | EntityTags::STATIC_COLLIDER | EntityTags::PHYSICS_CAPABLE,
+            physics_proxy: bridge_proxy.id,
+            ..bridge_desc.clone()
+        },
+    );
     push_bp_proxy(
         chunk_sz,
         &mut bps,
@@ -1947,33 +2010,6 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
     // =========================================================================
     // 9. RAPIER3D DYNAMIC PHYSICS PROPS IN VALDREST HARBOR (Barrels & Cargo Crates!)
     // =========================================================================
-    // Ground static collider slabs under Valdrest harbor plaza so stacked crates & barrels bounce crisply!
-    for &(cx, cz) in &[(16.0f32, -24.0f32), (2.0, -24.0), (2.0, -60.0)] {
-        let gy = kovir_height(cx, cz);
-        let id = engine.world().spawn(EntitySpawnDesc {
-            name: "Valdrest Plaza Physics Floor".into(),
-            world_position: DVec3::new(cx as f64, (gy - 0.5) as f64, cz as f64),
-            tags: EntityTags::PERSISTENT
-                | EntityTags::PHYSICS_CAPABLE
-                | EntityTags::PHYSICS_ACTIVE
-                | EntityTags::STATIC_COLLIDER,
-            ..Default::default()
-        })?;
-        engine.register_physics_body(PhysicsBodySpawn {
-            entity: id,
-            kind: BodyKind::Static,
-            position: DVec3::new(cx as f64, (gy - 0.5) as f64, cz as f64),
-            rotation: Quat::IDENTITY,
-            shape: ColliderShape::Box {
-                half_extents: [16.0, 0.5, 16.0],
-            },
-            mass: 0.0,
-            friction: 0.65,
-            restitution: 0.25,
-            linear_velocity: Vec3::ZERO,
-            angular_velocity: Vec3::ZERO,
-        });
-    }
     // 24 Dynamic Rapier3D Wooden Harbor Barrels & Cargo Crates near Valdrest Plaza & Piers!
     for i in 0..24usize {
         let cluster = i / 8;
@@ -1981,7 +2017,7 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
         let base_xz = [(10.0f32, -16.0f32), (4.0, -32.0), (6.0, -56.0)][cluster];
         let bx = base_xz.0 + ((slot % 3) as f32 - 1.0) * 1.15;
         let bz = base_xz.1 + ((slot / 3) as f32 - 1.0) * 1.15;
-        let by = kovir_height(bx, bz) + 0.6 + (slot / 6) as f32 * 1.1;
+        let by = terrain_surface_y(bx, bz, chunk_sz) + 0.6 + (slot / 6) as f32 * 1.1;
         let is_barrel = !intact_barrels.is_empty() && i % 2 == 0;
         let (mh, mat_h, sc, half) = if is_barrel {
             let (bm, bmat) = intact_barrels[i % intact_barrels.len()];
@@ -2053,7 +2089,7 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                     let t = (idx / 4) as f32 / (active_npcs / 4).max(1) as f32;
                     let z = -84.0 + t * 124.0;
                     let x = river_center_x(z) + river_half_width(z) + 9.0 + (idx % 3) as f32 * 2.2;
-                    let y = kovir_height(x, z).max(2.6);
+                    let y = terrain_surface_y(x, z, chunk_sz);
                     (
                         DVec3::new(x as f64, y as f64, z as f64),
                         Vec3::Z,
@@ -2067,7 +2103,7 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                     let a = TAU * (idx as f32) / active_npcs.max(1) as f32;
                     let x = 16.0 + a.cos() * (5.5 + (idx % 4) as f32 * 2.4);
                     let z = -24.0 + a.sin() * (5.5 + (idx % 4) as f32 * 2.4);
-                    let y = kovir_height(x, z).max(2.8);
+                    let y = terrain_surface_y(x, z, chunk_sz);
                     let dir = Vec3::new(-a.sin(), 0.0, a.cos());
                     (
                         DVec3::new(x as f64, y as f64, z as f64),
@@ -2078,19 +2114,24 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                     )
                 }
                 2 => {
-                    // Arched Stone River Bridge patrolling guards (exact deck elevation y = 6.22m!)
-                    let u = ((idx / 4) % 8) as f32 / 7.0 - 0.5;
+                    // Arched Stone River Bridge patrolling guards
+                    let u = (idx / 4) as f32 / (active_npcs / 4).max(1) as f32 - 0.5;
                     let rot_b = Quat::from_rotation_y(-0.18);
                     let bridge_axis = (rot_b * Vec3::X).normalize();
-                    let offset = rot_b * Vec3::new(u * 68.0, 0.0, ((idx % 2) as f32 - 0.5) * 3.4);
-                    let pos = DVec3::new((br_x + offset.x) as f64, 6.22, (br_z + offset.z) as f64);
+                    let offset =
+                        rot_b * Vec3::new(u * 68.0, 0.0, (((idx / 4) % 2) as f32 - 0.5) * 3.4);
+                    let pos = DVec3::new(
+                        (br_x + offset.x) as f64,
+                        f64::from(BRIDGE_Y),
+                        (br_z + offset.z) as f64,
+                    );
                     (pos, bridge_axis, 18.0, 2u8, [1.04, 0.98, 0.92, 1.0])
                 }
                 _ => {
                     // Upper Village Harbor Lane citizens
                     let z = -66.0 + ((idx * 17) % 106) as f32;
                     let x = river_center_x(z) + river_half_width(z) + 26.0 + (idx % 3) as f32 * 3.5;
-                    let y = kovir_height(x, z).max(3.0);
+                    let y = terrain_surface_y(x, z, chunk_sz);
                     (
                         DVec3::new(x as f64, y as f64, z as f64),
                         Vec3::Z,
@@ -2157,9 +2198,7 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                 uaf,
                 mesh_root_rot,
                 behavior: Box::new(StudioBehavior::new(role_kind, origin, dir, reach, phase)),
-                body_offset: DVec3::new(0.0, 0.85, 0.0),
                 warp_targets: Vec::new(),
-                is_dynamic_physics: false,
             });
         }
     }
@@ -2230,4 +2269,55 @@ pub fn register(registry: &mut SceneRegistry<SceneLightRig>) -> Result<()> {
             .max(kovir_height(eye.x as f32, eye.z as f32).max(0.0) as f64 + 15.0);
         eye
     })
+}
+
+#[cfg(test)]
+mod collision_tests {
+    use super::*;
+    use engine_core::EntityId;
+    use engine_physics::{PhysicsBackend, PhysicsInputBuffer, PhysicsOutputBuffer, RapierBackend};
+
+    #[test]
+    fn collision_matches_both_triangles_on_the_rendered_slope() {
+        let surface = build_kovir_terrain_chunk("probe", -128., -128., 128., TERRAIN_DIVS, 14.);
+        let side = TERRAIN_DIVS + 1;
+        let heights = surface.positions[..side * side]
+            .iter()
+            .map(|p| p[1])
+            .collect();
+        let mut backend = RapierBackend::new();
+        let mut input = PhysicsInputBuffer::default();
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: EntityId::new(1, 1),
+            kind: BodyKind::Static,
+            position: DVec3::new(-64., 0., -64.),
+            rotation: Quat::IDENTITY,
+            shape: ColliderShape::HeightField {
+                nrows: side,
+                ncols: side,
+                heights,
+                scale: [128., 1., 128.],
+            },
+            mass: 0.,
+            friction: 0.7,
+            restitution: 0.,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        backend.advance(&input, 1. / 60., 0);
+        let mut out = PhysicsOutputBuffer::default();
+        backend.write_outputs(&mut out);
+        let q = out.query_snapshot.unwrap();
+        for (x, z) in [(-78., -113.), (-73., -107.), (-87., -62.), (-13., -29.)] {
+            let y = terrain_surface_y(x, z, 128.) as f64;
+            let hit = q
+                .raycast_down(DVec3::new(x as f64, y + 3., z as f64), 6., None)
+                .unwrap();
+            assert!(
+                (hit.point.y - y).abs() < 0.001,
+                "{x} {z} mesh {y} collision {}",
+                hit.point.y
+            );
+        }
+    }
 }

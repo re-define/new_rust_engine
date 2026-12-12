@@ -49,12 +49,51 @@ impl SceneBuilder<'_> {
         self.runtime.register_trigger_zone(id, impulse);
     }
     pub fn add_motor(&mut self, motor: RotationMotor) {
-        self.runtime.rotation_motors.push(motor);
+        self.runtime.world.insert_component(motor.entity, motor);
     }
     pub fn set_respawn_policy(&mut self, policy: RespawnPolicy) {
         self.runtime.respawn_policy = Some(policy);
     }
+    /// Systems run after cell commits and before physics bindings and actor control.
+    pub fn add_system(
+        &mut self,
+        system: impl FnMut(&mut World, engine_world::SystemContext, &mut engine_world::Commands)
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.runtime.systems.add(system);
+    }
     pub fn add_agent(&mut self, npc: NpcAgent) {
+        let id = npc.entity;
+        let Some(row) = self.runtime.world.get_row(id) else {
+            return;
+        };
+        let mut tags = row.tags
+            | engine_core::EntityTags::KINEMATIC
+            | engine_core::EntityTags::MOVABLE
+            | engine_core::EntityTags::MOVER_ENABLED
+            | engine_core::EntityTags::PHYSICS_CAPABLE
+            | engine_core::EntityTags::PHYSICS_ACTIVE;
+        tags.remove(engine_core::EntityTags::DYNAMIC_BODY);
+        self.runtime.world.set_tags(id, tags);
+        let half_height = npc.mover.capsule_half_height;
+        let radius = npc.mover.capsule_radius;
+        self.runtime.register_physics_body(PhysicsBodySpawn {
+            entity: id,
+            kind: engine_physics::BodyKind::Kinematic,
+            position: npc.mover.state.position + npc.mover.body_offset(),
+            rotation: npc.mover.state.orientation,
+            shape: engine_assets::ColliderShape::CapsuleY {
+                half_height,
+                radius,
+            },
+            mass: 0.,
+            friction: 0.3,
+            restitution: 0.,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
         self.runtime.npcs.push(npc);
     }
     /// Optional skeleton-specific bank and graph. Other rigs keep using the scene default.

@@ -1,0 +1,431 @@
+//! Reconcile the desired ECS state once before sending the physics packet.
+//! Scene-authored bodies and streamed asset proxies share the same exit path.
+use crate::{NpcAgent, runtime::RotationMotor};
+use engine_assets::{AssetRegistry, PhysicsProxyAsset};
+use engine_core::{AssetHandle, EntityId, EntityTags};
+use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer};
+use engine_world::{Commands, SystemContext, World};
+use glam::{DVec3, Quat, Vec3};
+use std::collections::HashSet;
+
+struct BodyRecipe {
+    body: PhysicsBodySpawn,
+    offset: DVec3,
+    relative_rotation: Quat,
+    first_submission: bool,
+}
+struct Trigger(Vec3);
+struct SuspendedVelocity(Vec3);
+
+#[derive(Default)]
+pub(crate) struct BodyBindings {
+    live: HashSet<EntityId>,
+    dirty: Vec<EntityId>,
+    seen: HashSet<EntityId>,
+    waiting: HashSet<EntityId>,
+    revision: u64,
+    // The current input becomes queryable only on the next physics reply.
+    pending_cells: HashSet<glam::IVec3>,
+}
+impl BodyBindings {
+    pub fn register(&mut self, world: &mut World, body: PhysicsBodySpawn) {
+        let id = body.entity;
+        let Some(row) = world.get_row(id) else { return };
+        let offset = body.position - world.world_position(id).unwrap();
+        let relative_rotation = row.transform.rot().inverse() * body.rotation;
+        world.insert_component(
+            id,
+            BodyRecipe {
+                body,
+                offset,
+                relative_rotation,
+                first_submission: true,
+            },
+        );
+        world.set_tags(
+            id,
+            row.tags | EntityTags::PHYSICS_CAPABLE | EntityTags::PHYSICS_ACTIVE,
+        );
+        self.dirty.push(id);
+    }
+
+    pub fn trigger(&mut self, world: &mut World, id: EntityId, impulse: Vec3) {
+        if world.insert_component(id, Trigger(impulse)) {
+            self.dirty.push(id);
+        }
+    }
+
+    pub fn query_ready(&self, world: &World, feet: DVec3, support: Option<glam::IVec3>) -> bool {
+        let cell = world.chunk_coord_for_pos(feet);
+        self.cell_ready(world, cell)
+            && support.is_none_or(|c| c == cell || self.cell_ready(world, c))
+    }
+    fn cell_ready(&self, world: &World, cell: glam::IVec3) -> bool {
+        !self.pending_cells.contains(&cell)
+            && (!world.blueprints().contains_key(&cell)
+                || world
+                    .chunks
+                    .get(&cell)
+                    .is_some_and(|c| c.residency == engine_world::ChunkResidency::ActiveSim))
+    }
+    pub fn sync(
+        &mut self,
+        world: &mut World,
+        assets: &AssetRegistry,
+        previous: &PhysicsOutputBuffer,
+        input: &mut PhysicsInputBuffer,
+    ) {
+        self.pending_cells.clear();
+        let (entered, exited) = world.take_streaming_physics_events();
+        // A suspended entity survives in the world. Preserve its latest linear
+        // velocity without allocating per-frame storage for all dynamic bodies.
+        if !exited.is_empty() {
+            for &(id, _, _, velocity) in &previous.dynamic_transforms {
+                if self.live.contains(&id)
+                    && world
+                        .get_row(id)
+                        .is_some_and(|row| !row.tags.contains(EntityTags::PHYSICS_ACTIVE))
+                {
+                    world.insert_component(id, SuspendedVelocity(velocity));
+                }
+            }
+        }
+        self.dirty.extend(entered);
+        self.dirty.extend(exited);
+        let revision = assets.revision();
+        if self.revision != revision {
+            self.revision = revision;
+            let start = self.dirty.len();
+            self.dirty.extend(self.waiting.drain());
+            self.dirty[start..].sort_unstable_by_key(|id| id.to_u64());
+        }
+        // A cell can enter and leave before the solver gets another step.
+        // Resolve only the final state and preserve the full handle generation.
+        // Preserve scene registration order. Reordering collider insertion
+        // changes solver contact ordering even when the entity set is identical.
+        self.seen.clear();
+        for id in self.dirty.drain(..) {
+            if !self.seen.insert(id) {
+                continue;
+            }
+            let first = world
+                .component_mut::<BodyRecipe>(id)
+                .is_some_and(|recipe| std::mem::take(&mut recipe.first_submission));
+            let Some(row) = world
+                .get_row(id)
+                .filter(|row| row.tags.contains(EntityTags::PHYSICS_ACTIVE))
+            else {
+                self.waiting.remove(&id);
+                if self.live.remove(&id) {
+                    input.remove_bodies.push(id);
+                }
+                continue;
+            };
+            let trigger = world.component::<Trigger>(id);
+            if self.live.contains(&id) {
+                if let Some(t) = trigger {
+                    input.trigger_zones.push((id, t.0));
+                }
+                continue;
+            }
+            let position = world.world_position(id).unwrap();
+            let mut body = if let Some(recipe) = world.component::<BodyRecipe>(id) {
+                let mut body = recipe.body.clone();
+                // Use the exact initial pose, especially for kinematic motors.
+                // Their target for this same tick is submitted separately.
+                if !first {
+                    body.position = position + recipe.offset;
+                    body.rotation = row.transform.rot() * recipe.relative_rotation;
+                }
+                body
+            } else {
+                if !row.physics_proxy.is_valid() {
+                    continue;
+                }
+                let Some(proxy) =
+                    assets.get(AssetHandle::<PhysicsProxyAsset>::new(row.physics_proxy))
+                else {
+                    self.waiting.insert(id);
+                    continue;
+                };
+                let kind = if row.tags.contains(EntityTags::DYNAMIC_BODY) {
+                    BodyKind::Dynamic
+                } else if row.tags.contains(EntityTags::KINEMATIC) {
+                    BodyKind::Kinematic
+                } else {
+                    BodyKind::Static
+                };
+                PhysicsBodySpawn {
+                    entity: id,
+                    kind,
+                    position,
+                    rotation: row.transform.rot(),
+                    shape: proxy.shape.clone(),
+                    mass: proxy.mass,
+                    friction: proxy.friction,
+                    restitution: proxy.restitution,
+                    linear_velocity: Vec3::ZERO,
+                    angular_velocity: Vec3::ZERO,
+                }
+            };
+            if let Some(t) = trigger {
+                input.trigger_zones.push((id, t.0));
+            }
+            if let Some(velocity) = world.remove_component::<SuspendedVelocity>(id) {
+                body.linear_velocity = velocity.0;
+            }
+            self.waiting.remove(&id);
+            if body.kind == BodyKind::Static {
+                self.pending_cells
+                    .insert(world.chunk_coord_for_pos(position));
+            }
+            self.live.insert(id);
+            input.spawn_bodies.push(body);
+        }
+        for id in &self.waiting {
+            if let Some(pos) = world.world_position(*id) {
+                self.pending_cells.insert(world.chunk_coord_for_pos(pos));
+            }
+        }
+    }
+}
+
+impl RotationMotor {
+    /// Feed both consumers from the simulated angle. Reading back the visual
+    /// transform introduces extra quaternion normalization into the solver.
+    pub(crate) fn rotation(&self) -> Quat {
+        let axis = if self.axis.length_squared() > 1e-4 {
+            self.axis.normalize()
+        } else {
+            Vec3::Y
+        };
+        self.base_rot * Quat::from_axis_angle(axis, self.angle)
+    }
+}
+
+pub(crate) fn advance_motors(world: &mut World, ctx: SystemContext, cmd: &mut Commands) {
+    for (id, motor) in world.query_mut::<RotationMotor>() {
+        motor.angle += motor.omega * ctx.dt;
+        cmd.transform(id, motor.center, motor.rotation(), None);
+    }
+}
+
+/// A dormant actor may initialize its display palette without enabling
+/// a controller or registering a transient physics body.
+pub(crate) struct AgentActivity {
+    pub active: bool,
+    pub resumed: bool,
+    // A bridge can support actors across multiple cells. Retain the owner
+    // when the collider becomes dormant or its handle is retired.
+    pub support: Option<glam::IVec3>,
+    ground: Option<EntityId>,
+}
+pub(crate) fn update_agents(world: &mut World, npcs: &mut Vec<NpcAgent>, origin: DVec3) {
+    npcs.retain(|npc| world.is_alive(npc.entity));
+    let config = world.config;
+    for npc in npcs {
+        let id = npc.entity;
+        let previous = world.component::<AgentActivity>(id);
+        let was_active = previous.is_some_and(|p| p.active);
+        let feet = npc.mover.state.position;
+        let active = config.simulation_active(feet, origin, was_active);
+        let changed = previous.is_none() || active != was_active;
+        let resumed = active && !was_active;
+        let ground = npc.mover.state.support;
+        let update = changed || previous.is_some_and(|p| p.resumed || p.ground != ground);
+        if update {
+            let support = match previous {
+                Some(p) if p.ground == ground => p.support,
+                _ => ground.and_then(|id| world.authored_cell(id)),
+            };
+            world.insert_component(
+                id,
+                AgentActivity {
+                    active,
+                    resumed,
+                    support,
+                    ground,
+                },
+            );
+        }
+        // The authored cell may have toggled while this actor stayed in range.
+        // The setter skips unchanged tags and leaves the block version intact.
+        world.set_entity_sim_active(id, active);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{AgentBehavior, AgentMotion, AgentUpdate};
+    use engine_assets::ColliderShape;
+    use engine_core::AssetId;
+    use engine_mover::MoverComponent;
+    use engine_physics::{PhysicsBackend, PhysicsOutputBuffer, RapierBackend};
+    use engine_uaf::UafInstance;
+    use engine_world::EntitySpawnDesc;
+
+    struct Idle;
+    impl AgentBehavior for Idle {
+        fn update(&mut self, _: AgentUpdate<'_>) -> AgentMotion {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 2)?;
+        let id = w.spawn(EntitySpawnDesc {
+            tags: EntityTags::HAS_SKELETON | EntityTags::MOVABLE | EntityTags::SPATIALLY_LOADED,
+            ..Default::default()
+        })?;
+        let mut agents = vec![NpcAgent {
+            entity: id,
+            mover: MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY),
+            uaf: UafInstance::new(id, 1, 0., false),
+            mesh_root_rot: Quat::IDENTITY,
+            behavior: Box::new(Idle),
+            warp_targets: vec![],
+        }];
+        let mut bindings = BodyBindings::default();
+        let assets = AssetRegistry::new();
+        bindings.register(
+            &mut w,
+            PhysicsBodySpawn {
+                entity: id,
+                kind: BodyKind::Kinematic,
+                position: DVec3::Y,
+                rotation: Quat::IDENTITY,
+                shape: ColliderShape::Sphere { radius: 0.5 },
+                mass: 1.,
+                friction: 0.5,
+                restitution: 0.,
+                linear_velocity: Vec3::ZERO,
+                angular_velocity: Vec3::ZERO,
+            },
+        );
+        bindings.trigger(&mut w, id, Vec3::Y);
+        let mut backend = RapierBackend::new();
+        let mut previous = PhysicsOutputBuffer::default();
+        let mut submit = |world: &mut World, expected| {
+            let mut input = PhysicsInputBuffer::default();
+            bindings.sync(world, &assets, &previous, &mut input);
+            backend.advance(&input, 1. / 60., 0);
+            backend.write_outputs(&mut previous);
+            assert_eq!(previous.active_body_count, expected);
+            input
+        };
+        let flags = EntityTags::UAF_ACTIVE | EntityTags::PHYSICS_ACTIVE;
+
+        // A cold, distant actor must not enter the solver for one frame.
+        update_agents(&mut w, &mut agents, DVec3::Z * 500.);
+        assert!(!w.component::<AgentActivity>(id).unwrap().active);
+        assert!(submit(&mut w, 0).spawn_bodies.is_empty());
+        update_agents(&mut w, &mut agents, DVec3::ZERO);
+        assert_eq!(submit(&mut w, 1).spawn_bodies.len(), 1);
+        assert!(w.get_row(id).unwrap().tags.contains(flags));
+        agents[0].uaf.palette.push(glam::Mat4::IDENTITY);
+        let feet = DVec3::X * 400.;
+        let pos = feet + DVec3::Y;
+        agents[0].mover.state.position = feet;
+        agents[0].mover.state.velocity = Vec3::X;
+        w.set_world_transform(id, feet, Quat::IDENTITY, None);
+        update_agents(&mut w, &mut agents, DVec3::ZERO);
+        assert!(!w.get_row(id).unwrap().tags.intersects(flags));
+        assert_eq!(submit(&mut w, 0).remove_bodies, vec![id]);
+        assert_eq!(w.world_position(id), Some(feet));
+        update_agents(&mut w, &mut agents, feet);
+        assert!(w.component::<AgentActivity>(id).unwrap().resumed);
+        let resumed = submit(&mut w, 1);
+        assert_eq!(resumed.spawn_bodies[0].position, pos);
+        assert_eq!(agents[0].mover.state.velocity, Vec3::X);
+        assert_eq!(resumed.trigger_zones, vec![(id, Vec3::Y)]);
+        update_agents(&mut w, &mut agents, feet);
+        assert!(!w.component::<AgentActivity>(id).unwrap().resumed);
+        assert!(submit(&mut w, 1).spawn_bodies.is_empty());
+        w.despawn(id);
+        update_agents(&mut w, &mut agents, feet);
+        assert!(agents.is_empty());
+        assert_eq!(submit(&mut w, 0).remove_bodies, vec![id]);
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_proxy_and_cancelled_spawns_respect_generation() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 2)?;
+        let mut bindings = BodyBindings::default();
+        let assets = AssetRegistry::new();
+        let asset = AssetId::from_path("crate.proxy");
+        let row = || EntitySpawnDesc {
+            tags: EntityTags::PHYSICS_ACTIVE | EntityTags::PHYSICS_CAPABLE,
+            physics_proxy: asset,
+            ..Default::default()
+        };
+        let old = w.spawn(row())?;
+        bindings.trigger(&mut w, old, Vec3::Y);
+        let mut input = PhysicsInputBuffer::default();
+        bindings.sync(&mut w, &assets, &PhysicsOutputBuffer::default(), &mut input);
+        assert!(input.trigger_zones.is_empty() && input.spawn_bodies.is_empty());
+        assert!(bindings.waiting.contains(&old));
+        assert!(!bindings.query_ready(&w, DVec3::ZERO, None));
+        assert!(bindings.query_ready(&w, DVec3::X * 500., None));
+        w.despawn(old);
+        let cancelled = w.spawn(row())?;
+        w.set_entity_sim_active(cancelled, false);
+        let live = w.spawn(row())?;
+        bindings.sync(&mut w, &assets, &PhysicsOutputBuffer::default(), &mut input);
+        assert_eq!(bindings.waiting, HashSet::from([live]));
+        assets.insert_with_id(
+            asset,
+            PhysicsProxyAsset {
+                name: "crate".into(),
+                shape: ColliderShape::Sphere { radius: 1. },
+                mass: 1.,
+                friction: 0.5,
+                restitution: 0.,
+            },
+        );
+        bindings.sync(&mut w, &assets, &PhysicsOutputBuffer::default(), &mut input);
+        assert_eq!(input.spawn_bodies.len(), 1);
+        assert_eq!(input.spawn_bodies[0].entity, live);
+        assert!(input.remove_bodies.is_empty() && bindings.waiting.is_empty());
+        assert!(!bindings.query_ready(&w, DVec3::ZERO, None));
+        let mut backend = RapierBackend::new();
+        backend.advance(&input, 1. / 60., 0);
+        let mut reply = PhysicsOutputBuffer::default();
+        backend.write_outputs(&mut reply);
+        bindings.sync(&mut w, &assets, &reply, &mut PhysicsInputBuffer::default());
+        assert!(bindings.query_ready(&w, DVec3::ZERO, None));
+        assert!(
+            reply
+                .query_snapshot
+                .unwrap()
+                .raycast_down(DVec3::Y * 2., 3., None)
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_actors_wait_for_their_source_and_pause_on_eviction() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 2)?;
+        let p = DVec3::new(2., 0., 1.);
+        let bindings = BodyBindings::default();
+        assert!(bindings.query_ready(&w, p, None));
+        w.register_chunk_blueprint(engine_world::ChunkBlueprint {
+            coord: w.chunk_coord_for_pos(p),
+            ..Default::default()
+        });
+        assert!(!bindings.query_ready(&w, p, None));
+        w.update_streaming(p)?;
+        assert!(bindings.query_ready(&w, p, None));
+        let owner = w.chunk_coord_for_pos(p);
+        let across = p + DVec3::X * f64::from(w.config.chunk_size_m);
+        assert!(bindings.query_ready(&w, across, Some(owner)));
+        w.update_streaming(p + DVec3::X * 4000.)?;
+        assert!(bindings.query_ready(&w, across, None));
+        assert!(!bindings.query_ready(&w, across, Some(owner)));
+        assert!(!bindings.query_ready(&w, p, None));
+        Ok(())
+    }
+}

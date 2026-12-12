@@ -36,4 +36,4 @@ Kovir 的下列模型和纹理来自 [Poly Haven](https://polyhaven.com/license)
 
 ## 动作数据
 
-[motion/source](motion/source/) 中的源动作由 NVIDIA Kimodo-SOMA-RP-v1.2 生成。参见 [Kimodo 项目](https://github.com/nv-tlabs/kimodo) 和 [模型与许可](https://huggingface.co/nvidia/Kimodo-SOMA-RP-v1.2)。`bank.json`、`poses.bin` 和 `search.json` 共同提供动作检索数据。[角色配置](motion/character-profile.json)、[默认姿态图](motion/pose-graphs/default.json)、[上身姿态图](motion/pose-graphs/upper-body.json) 和 [穿越轨迹](motion/traversal/) 属于运行时输入。
+[motion/source](motion/source/) 中的源动作由 NVIDIA Kimodo-SOMA-RP-v1.2 生成。参见 [Kimodo 项目](https://github.com/nv-tlabs/kimodo) 和 [模型与许可](https://huggingface.co/nvidia/Kimodo-SOMA-RP-v1.2)。`bank.json`、`poses.bin` 和 `search.json` 共同提供动作检索数据。[角色配置](motion/character-profile.json)、[移动动画图](motion/pose-graphs/locomotion.json)、[默认姿态图](motion/pose-graphs/default.json)、[上身姿态图](motion/pose-graphs/upper-body.json) 和 [穿越轨迹](motion/traversal/) 属于运行时输入。

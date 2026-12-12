@@ -27,6 +27,22 @@ pub struct TrajectoryPrediction {
     pub desired_speed: f32,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct VaultPath {
+    pub start: DVec3,
+    pub end: DVec3,
+    pub lift: f32,
+    pub support: DVec3,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MovementEvents {
+    pub jump: u8,
+    pub landed: bool,
+    pub landing_speed: f32,
+    pub vault_started: bool,
+}
+
 /// Authoritative Mover 2.0 state (pure data; safe to snapshot, network, or rollback).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct MoverSyncState {
@@ -36,7 +52,13 @@ pub struct MoverSyncState {
     pub active_mode: ModeId,
     pub grounded: bool,
     pub ground_normal: Vec3,
+    #[serde(default)]
+    pub support: Option<EntityId>,
     pub mode_time: f32,
+    #[serde(default)]
+    pub jumps: u8,
+    #[serde(default)]
+    pub vault: Option<VaultPath>,
 }
 
 impl Default for MoverSyncState {
@@ -48,7 +70,10 @@ impl Default for MoverSyncState {
             active_mode: ModeId::Walking,
             grounded: true,
             ground_normal: Vec3::Y,
+            support: None,
             mode_time: 0.0,
+            jumps: 0,
+            vault: None,
         }
     }
 }
@@ -85,10 +110,11 @@ struct MovementFrame {
 pub struct MoverComponent {
     pub entity: EntityId,
     pub state: MoverSyncState,
+    pub events: MovementEvents,
+    pub max_jumps: u8,
+    pub jump_speed: f32,
     pub capsule_half_height: f32,
     pub capsule_radius: f32,
-    pub max_walk_speed: f32,
-    pub max_sprint_speed: f32,
     pub layered_moves: Vec<Box<dyn LayeredMove>>,
     frame: MovementFrame,
     walking: WalkingMode,
@@ -100,6 +126,9 @@ impl MoverComponent {
     pub fn new(entity: EntityId, start_pos: DVec3, start_rot: Quat) -> Self {
         Self {
             entity,
+            events: MovementEvents::default(),
+            max_jumps: 2,
+            jump_speed: 5.6,
             state: MoverSyncState {
                 position: start_pos,
                 orientation: start_rot,
@@ -107,8 +136,6 @@ impl MoverComponent {
             },
             capsule_half_height: 0.55,
             capsule_radius: 0.30,
-            max_walk_speed: 3.4,
-            max_sprint_speed: 6.2,
             layered_moves: Vec::new(),
             frame: MovementFrame::default(),
             walking: WalkingMode::default(),
@@ -117,11 +144,16 @@ impl MoverComponent {
         }
     }
 
+    /// Physics uses the capsule center, animation and movement use the feet.
+    pub fn body_offset(&self) -> DVec3 {
+        DVec3::Y * f64::from(self.capsule_half_height + self.capsule_radius)
+    }
+
     pub fn set_speeds(&mut self, walk_speed: f32, sprint_speed: f32) {
-        self.max_walk_speed = walk_speed;
-        self.max_sprint_speed = sprint_speed;
         self.walking.walk_speed = walk_speed;
         self.walking.sprint_speed = sprint_speed;
+        self.falling.walk_speed = walk_speed;
+        self.falling.sprint_speed = sprint_speed;
     }
 
     pub fn queue_layered_move(&mut self, lm: Box<dyn LayeredMove>) {
@@ -144,6 +176,7 @@ impl MoverComponent {
         query: Option<&dyn PhysicsSceneQuery>,
         dt: f32,
     ) -> TrajectoryPrediction {
+        self.events = MovementEvents::default();
         let buttons = u8::from(input.jump_pressed) | (u8::from(input.vault_pressed) << 1);
         self.frame.pending_buttons |= buttons & !self.frame.last_buttons;
         self.frame.last_buttons = buttons;
@@ -167,7 +200,7 @@ impl MoverComponent {
                 self.frame.pending_buttons = 0;
                 self.frame.previous = Some((self.state.position, self.state.orientation));
                 self.frame.prediction =
-                    self.simulate_step(&cmd, query, engine_physics::SimulationClock::STEP);
+                    self.integrate(&cmd, query, engine_physics::SimulationClock::STEP);
             }
         }
         self.frame.prediction
@@ -198,8 +231,113 @@ impl MoverComponent {
         query: Option<&dyn PhysicsSceneQuery>,
         dt: f32,
     ) -> TrajectoryPrediction {
-        let dt = dt.clamp(1e-4, 0.05);
+        self.events = MovementEvents::default();
+        self.integrate(input, query, dt)
+    }
 
+    pub fn teleport(&mut self, feet: DVec3) {
+        self.reset_frame();
+        self.layered_moves.clear();
+        self.state = MoverSyncState {
+            position: feet,
+            orientation: self.state.orientation,
+            ..Default::default()
+        };
+    }
+
+    pub fn vault_duration(&self) -> f32 {
+        self.vaulting.duration_s
+    }
+
+    /// Probe the near face, top, landing support and clearance along the full
+    /// capsule path. Every actual step is swept again against the latest snapshot.
+    pub fn probe_vault(&self, dir: Vec3, q: &dyn PhysicsSceneQuery) -> Option<VaultPath> {
+        let fwd = Vec3::new(dir.x, 0., dir.z).try_normalize()?;
+        let start = self.state.position;
+        let center =
+            start + DVec3::Y * f64::from(self.capsule_half_height + self.capsule_radius + 0.03);
+        let reach = 1.55;
+        let cast = |pos, delta| {
+            q.sweep_capsule(
+                pos,
+                self.capsule_half_height,
+                self.capsule_radius,
+                delta,
+                Some(self.entity),
+            )
+        };
+        let hit = cast(center, fwd * reach)?;
+        if hit.normal.dot(fwd) > -0.45 {
+            return None;
+        }
+        let face = hit.toi * reach + self.capsule_radius;
+        let peak = start + (fwd * (face + 0.08)).as_dvec3();
+        let top = q.support(peak, 1.6, 0., self.entity)?;
+        let height = (top.point.y - start.y) as f32;
+        if !(0.25..=1.25).contains(&height) || top.hit_entity != hit.hit_entity {
+            return None;
+        }
+        let travel = self.vaulting.forward_speed * self.vaulting.duration_s;
+        let exit = start + (fwd * travel).as_dvec3();
+        let floor = q.support(exit, 0.35, 0.45, self.entity)?;
+        if floor.hit_entity == hit.hit_entity {
+            return None;
+        }
+        let end = floor.point;
+        let lift = self.vaulting.apex_height.max(height + 0.26);
+        let mut last = center;
+        for i in 1..=12 {
+            let u = i as f64 / 12.;
+            let p = center + (end - start) * u + DVec3::Y * (4. * u * (1. - u) * f64::from(lift));
+            if cast(last, (p - last).as_vec3()).is_some() {
+                return None;
+            }
+            last = p;
+        }
+        Some(VaultPath {
+            start,
+            end,
+            lift,
+            support: top.point,
+        })
+    }
+
+    fn integrate(
+        &mut self,
+        input: &MoverInputCmd,
+        query: Option<&dyn PhysicsSceneQuery>,
+        dt: f32,
+    ) -> TrajectoryPrediction {
+        let dt = dt.clamp(1e-4, 0.05);
+        let was_grounded = self.state.grounded;
+        if input.vault_pressed
+            && was_grounded
+            && self.state.active_mode == ModeId::Walking
+            && let Some(q) = query
+            && let Some(path) = self.probe_vault(input.move_intent, q)
+        {
+            self.state.vault = Some(path);
+            self.state.active_mode = ModeId::Vaulting;
+            self.state.grounded = false;
+            self.state.mode_time = 0.;
+            self.events.vault_started = true;
+        } else if input.jump_pressed && self.state.active_mode != ModeId::Vaulting {
+            // Walking off a ledge consumes the ground jump.
+            let used = if was_grounded {
+                0
+            } else {
+                self.state.jumps.max(1)
+            };
+            if used < self.max_jumps {
+                self.state.jumps = used + 1;
+                self.state.velocity.y = self.jump_speed;
+                self.state.grounded = false;
+                self.state.active_mode = ModeId::Falling;
+                self.state.mode_time = 0.;
+                self.events.jump = self.state.jumps;
+            }
+        }
+        let vaulting = self.state.active_mode == ModeId::Vaulting;
         // 1. Base mode proposed move
         let mut proposed = self.active_mode_ref().generate_move(input, &self.state, dt);
 
@@ -245,60 +383,87 @@ impl MoverComponent {
             }
         }
 
-        // 3. Sweep & Slide collision resolution
+        // 3. Resolve only inward velocity. A second sweep prevents sliding
+        // through a corner. Keep a small gap above the supporting surface.
         let mut delta = proposed.linear_velocity * dt;
         if let Some(q) = query
-            && !proposed.ignore_obstacles
-            && delta.length_squared() > 1e-8
+            && (!proposed.ignore_obstacles || vaulting)
         {
-            let center = self.state.position
-                + DVec3::new(
-                    0.0,
-                    f64::from(self.capsule_half_height + self.capsule_radius),
-                    0.0,
-                );
-            if let Some(hit) = q.sweep_capsule(
-                center,
-                self.capsule_half_height,
-                self.capsule_radius,
-                delta,
-                Some(self.entity),
-            ) {
-                let safe = delta * (hit.toi - 0.02).max(0.0);
-                let rem = delta - safe;
-                // Slide remaining displacement along collision surface plane
-                let slide = rem - hit.normal * rem.dot(hit.normal);
-                delta = safe + slide;
-                if hit.normal.y > 0.6 {
-                    self.state.grounded = true;
-                    self.state.ground_normal = hit.normal;
+            let mut origin = self.state.position
+                + DVec3::Y * f64::from(self.capsule_half_height + self.capsule_radius + 0.01);
+            let mut remaining = delta;
+            delta = Vec3::ZERO;
+            for _ in 0..3 {
+                if remaining.length_squared() < 1e-10 {
+                    break;
+                }
+                let Some(hit) = q.sweep_capsule(
+                    origin,
+                    self.capsule_half_height,
+                    self.capsule_radius,
+                    remaining,
+                    Some(self.entity),
+                ) else {
+                    delta += remaining;
+                    break;
+                };
+                let safe = remaining * (hit.toi - 0.001 / remaining.length()).clamp(0., 1.);
+                delta += safe;
+                origin += safe.as_dvec3();
+                remaining -= safe;
+                let inward = remaining.dot(hit.normal);
+                if inward >= -1e-6 {
+                    delta += remaining;
+                    break;
+                }
+                remaining -= hit.normal * inward;
+                if vaulting && hit.normal.y < 0.65 {
+                    self.state.vault = None;
+                    break;
                 }
             }
         }
-
         self.state.position += delta.as_dvec3();
         self.state.velocity = delta / dt;
-
-        // Ground snap / probe
+        self.state.grounded = false;
+        self.state.support = None;
+        let can_snap = proposed.linear_velocity.y <= 0.01
+            && (!vaulting
+                || self.state.vault.is_none()
+                || self.state.mode_time + dt >= self.vaulting.duration_s);
         if let Some(q) = query {
-            let probe = self.state.position + DVec3::new(0.0, 0.35, 0.0);
-            if let Some(ghit) = q.raycast_down(probe, 0.65, Some(self.entity))
-                && self.state.velocity.y <= 0.1
-            {
-                self.state.position.y = ghit.point.y;
-                self.state.velocity.y = 0.0;
+            let down = if was_grounded { 0.22 } else { 0.04 };
+            if can_snap && let Some(hit) = q.support(self.state.position, 0.20, down, self.entity) {
+                self.state.position.y = hit.point.y;
                 self.state.grounded = true;
-                self.state.ground_normal = ghit.normal;
-            } else if self.state.active_mode == ModeId::Walking && self.state.position.y > 0.08 {
-                self.state.grounded = false;
+                self.state.ground_normal = hit.normal;
+                self.state.support = hit.hit_entity;
+                if let Some(kick) = hit.hit_entity.and_then(|e| q.surface_impulse(e))
+                    && kick.y > 0.
+                {
+                    self.state.velocity.y = 0.;
+                    self.state.velocity += kick;
+                    self.state.support = None;
+                    self.state.grounded = false;
+                    self.state.active_mode = ModeId::Falling;
+                    self.state.mode_time = 0.;
+                    self.state.vault = None;
+                    self.state.jumps = 1;
+                    self.events.jump = 1;
+                }
             }
-        } else if self.state.position.y <= 0.0 {
-            self.state.position.y = 0.0;
-            if self.state.velocity.y < 0.0 {
-                self.state.velocity.y = 0.0;
-            }
+        } else if can_snap && self.state.position.y <= 0. {
+            self.state.position.y = 0.;
             self.state.grounded = true;
             self.state.ground_normal = Vec3::Y;
+        }
+        if self.state.grounded {
+            if !was_grounded {
+                self.events.landed = true;
+                self.events.landing_speed = (-proposed.linear_velocity.y).max(0.);
+            }
+            self.state.velocity.y = 0.;
+            self.state.jumps = 0;
         }
 
         // Smooth orientation toward explicit look_dir (preserves strafing & backward retreat) or movement velocity
@@ -332,18 +497,17 @@ impl MoverComponent {
         {
             self.state.active_mode = m;
             self.state.mode_time = 0.0;
-            if m == ModeId::Falling && input.jump_pressed {
-                self.state.velocity.y = 5.6;
-                self.state.grounded = false;
+            if m != ModeId::Vaulting {
+                self.state.vault = None;
             }
         }
 
         // 5. Predict future trajectory (+0.2s, +0.4s, +0.6s) in character-local space for UAF Motion Matching
         let inv_rot = self.state.orientation.inverse();
         let target_speed = if input.sprint_down {
-            self.max_sprint_speed
+            self.walking.sprint_speed
         } else {
-            self.max_walk_speed
+            self.walking.walk_speed
         };
         let desired_vel = Vec3::new(input.move_intent.x, 0.0, input.move_intent.z) * target_speed;
         let mut pts = [TrajectoryPoint::default(); 3];
@@ -397,5 +561,31 @@ mod tests {
         for fps in [30, 144] {
             assert!(reference.distance(run(fps)) < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_hold_cannot_consume_the_second_jump_and_landing_rearms_both() {
+        let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::ZERO, Quat::IDENTITY);
+        let mut step = |down| {
+            mover.simulate_frame(
+                &MoverInputCmd {
+                    jump_pressed: down,
+                    ..Default::default()
+                },
+                None,
+                1. / 60.,
+            );
+            (mover.events, mover.state.jumps)
+        };
+        assert_eq!(step(true).0.jump, 1);
+        for _ in 0..12 {
+            assert_eq!(step(true).1, 1);
+        }
+        step(false);
+        assert_eq!(step(true).0.jump, 2);
+        step(false);
+        assert_eq!(step(true).0.jump, 0);
+        assert!((0..90).any(|_| step(false).0.landed));
+        assert_eq!(step(true).0.jump, 1);
     }
 }

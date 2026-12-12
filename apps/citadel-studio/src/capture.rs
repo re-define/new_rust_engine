@@ -218,7 +218,8 @@ pub(super) fn run_video_capture(
             &cel,
             [0.0, 0.0],
         );
-        let outcome = engine.step_frame(cam, dt, false, None, cel.phase)?;
+        // Let uploads converge without consuming the first seconds of simulation.
+        let outcome = engine.step_frame(cam, 0.0, false, None, cel.phase)?;
         warm_frames += 1;
         let gs = outcome.metrics.gpu_stream;
         let streaming_idle = gs.geom_pages_uploaded_this_frame == 0

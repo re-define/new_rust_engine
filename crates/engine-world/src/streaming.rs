@@ -64,6 +64,18 @@ impl Default for StreamingConfig {
 }
 
 impl StreamingConfig {
+    /// The same horizontal activation band applies to cell centers and mobile actors.
+    pub fn simulation_active(&self, position: DVec3, origin: DVec3, was_active: bool) -> bool {
+        let radius = self.active_radius_m
+            + if was_active {
+                self.ring_hysteresis_m
+            } else {
+                0.
+            };
+        let d = position - origin;
+        d.x * d.x + d.z * d.z <= f64::from(radius).powi(2)
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         let radii = [
             self.active_radius_m,
@@ -147,7 +159,9 @@ impl StreamSources {
     ) -> (ChunkResidency, f64) {
         use ChunkResidency::*;
         let distance = |p: DVec3| (p.x - center.x).powi(2) + (p.z - center.z).powi(2);
-        let sim = distance(self.simulation);
+        if cfg.simulation_active(center, self.simulation, current == ActiveSim) {
+            return (ActiveSim, distance(self.simulation));
+        }
         let view = distance(self.view).min(distance(self.predicted));
         let within = |level, r: f32, d: f64| {
             let h = if current >= level {
@@ -157,9 +171,7 @@ impl StreamSources {
             };
             d <= f64::from(r + h).powi(2)
         };
-        if within(ActiveSim, cfg.active_radius_m, sim) {
-            (ActiveSim, sim)
-        } else if within(LoadedDormant, cfg.prefetch_radius_m, view) {
+        if within(LoadedDormant, cfg.prefetch_radius_m, view) {
             (LoadedDormant, view)
         } else if within(ProxyOnly, cfg.proxy_radius_m, view) {
             (ProxyOnly, view)
@@ -240,6 +252,99 @@ type Completion = (IVec3, u64, Result<Vec<EntitySpawnDesc>>);
 struct Loader {
     jobs: Sender<Job>,
     results: Receiver<Completion>,
+}
+
+/// Sorted Z/X rows bound the work to the three source rectangles and
+/// already resident cells. A teleport must still visit the old working set.
+#[derive(Default)]
+pub(crate) struct StreamIndex {
+    cells: Vec<(IVec3, ChunkResidency)>,
+    dirty: bool,
+    resident: std::collections::BTreeSet<usize>,
+    candidates: Vec<usize>,
+}
+impl StreamIndex {
+    pub fn add(&mut self, coord: IVec3) {
+        self.cells.push((coord, ChunkResidency::Unloaded));
+        self.dirty = true;
+    }
+    pub fn reset(&mut self, coord: IVec3) {
+        if let Some(i) = self
+            .resident
+            .iter()
+            .copied()
+            .find(|&i| self.cells[i].0 == coord)
+        {
+            self.set(i, ChunkResidency::Unloaded);
+        }
+    }
+    pub fn set(&mut self, i: usize, state: ChunkResidency) {
+        self.cells[i].1 = state;
+        if state == ChunkResidency::Unloaded {
+            self.resident.remove(&i);
+        } else {
+            self.resident.insert(i);
+        }
+    }
+    pub fn unloaded(&self) -> u32 {
+        (self.cells.len() - self.resident.len()) as u32
+    }
+    pub fn visit(
+        &mut self,
+        cfg: &StreamingConfig,
+        sources: StreamSources,
+        mut visit: impl FnMut(usize, IVec3, ChunkResidency),
+    ) {
+        if self.dirty {
+            self.cells.sort_unstable_by_key(|(p, _)| (p.z, p.x, p.y));
+            self.resident = self
+                .cells
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, s))| (*s != ChunkResidency::Unloaded).then_some(i))
+                .collect();
+            self.dirty = false;
+        }
+        let size = f64::from(cfg.chunk_size_m);
+        let radius = |r: f32| (f64::from(r) / size).ceil() as i32;
+        let r = radius(cfg.proxy_radius_m);
+        let width = (r as usize).saturating_mul(2).saturating_add(1);
+        // Dense traversal is faster on a small map and caps pathological radii.
+        if self.cells.len() <= width.saturating_mul(width).saturating_mul(4).max(4096) {
+            for (i, &(p, s)) in self.cells.iter().enumerate() {
+                visit(i, p, s);
+            }
+            return;
+        }
+        self.candidates.clear();
+        self.candidates.extend(self.resident.iter().copied());
+        let view = chunk_coord(sources.view, cfg.chunk_size_m);
+        let predicted = chunk_coord(sources.predicted, cfg.chunk_size_m);
+        let sim = chunk_coord(sources.simulation, cfg.chunk_size_m);
+        let windows = [
+            (view, r),
+            (predicted, r),
+            (sim, radius(cfg.active_radius_m)),
+        ];
+        for (n, &(c, rad)) in windows.iter().enumerate() {
+            if windows[..n].iter().any(|&(p, r)| p == c && r >= rad) {
+                continue;
+            }
+            let left = c.x.saturating_sub(rad);
+            let right = c.x.saturating_add(rad);
+            for z in c.z.saturating_sub(rad)..=c.z.saturating_add(rad) {
+                let start = self.cells.partition_point(|(p, _)| (p.z, p.x) < (z, left));
+                let count = self.cells[start..].partition_point(|(p, _)| (p.z, p.x) <= (z, right));
+                self.candidates.extend(start..start + count);
+            }
+        }
+        self.candidates.sort_unstable();
+        self.candidates.dedup();
+        for &i in &self.candidates {
+            let (coord, current) = self.cells[i];
+            visit(i, coord, current);
+        }
+    }
 }
 
 const MAX_PENDING: usize = 32;

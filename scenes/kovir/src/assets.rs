@@ -635,7 +635,7 @@ pub fn build_stone_bridge_mesh(
     let mut b = SimpleMeshBuilder::new();
     let half_l = length * 0.5;
     let half_w = width * 0.5;
-    let deck_y = 6.2f32;
+    let deck_y = BRIDGE_Y;
     let span = length / arch_count as f32;
 
     // Continuous roadway deck + side stone parapets
@@ -769,4 +769,23 @@ pub fn build_proxy_fortress_mesh(name: &str) -> MeshAsset {
         }
     }
     b.finish(name, engine_assets::MeshFlags::PROXY_HLOD)
+}
+
+pub const TERRAIN_DIVS: usize = 16;
+pub const BRIDGE_Y: f32 = 6.2;
+
+/// Use the same diagonal as the detailed mesh and collision height field.
+pub fn terrain_surface_y(x: f32, z: f32, size: f32) -> f32 {
+    let step = size / TERRAIN_DIVS as f32;
+    let x0 = (x / step).floor() * step;
+    let z0 = (z / step).floor() * step;
+    let u = (x - x0) / step;
+    let v = (z - z0) / step;
+    let b = kovir_height(x0 + step, z0);
+    let c = kovir_height(x0, z0 + step);
+    if u + v <= 1. {
+        kovir_height(x0, z0) * (1. - u - v) + b * u + c * v
+    } else {
+        kovir_height(x0 + step, z0 + step) * (u + v - 1.) + b * (1. - v) + c * (1. - u)
+    }
 }

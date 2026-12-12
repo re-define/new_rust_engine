@@ -1,5 +1,5 @@
 use crate::mover::{MoverInputCmd, MoverSyncState, ProposedMove};
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -14,7 +14,8 @@ pub trait MovementMode: Send + Sync + 'static {
     fn id(&self) -> ModeId;
     fn generate_move(&self, input: &MoverInputCmd, state: &MoverSyncState, dt: f32)
     -> ProposedMove;
-    fn evaluate_transition(&self, input: &MoverInputCmd, state: &MoverSyncState) -> Option<ModeId>;
+    fn evaluate_transition(&self, _input: &MoverInputCmd, state: &MoverSyncState)
+    -> Option<ModeId>;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,11 +67,12 @@ impl MovementMode for WalkingMode {
         }
     }
 
-    fn evaluate_transition(&self, input: &MoverInputCmd, state: &MoverSyncState) -> Option<ModeId> {
-        if input.vault_pressed {
-            return Some(ModeId::Vaulting);
-        }
-        if input.jump_pressed || !state.grounded {
+    fn evaluate_transition(
+        &self,
+        _input: &MoverInputCmd,
+        state: &MoverSyncState,
+    ) -> Option<ModeId> {
+        if !state.grounded {
             return Some(ModeId::Falling);
         }
         None
@@ -81,13 +83,17 @@ impl MovementMode for WalkingMode {
 pub struct FallingMode {
     pub gravity: f32,
     pub air_control: f32,
+    pub walk_speed: f32,
+    pub sprint_speed: f32,
 }
 
 impl Default for FallingMode {
     fn default() -> Self {
         Self {
             gravity: -16.0,
-            air_control: 3.0,
+            air_control: 5.0,
+            walk_speed: WalkingMode::default().walk_speed,
+            sprint_speed: WalkingMode::default().sprint_speed,
         }
     }
 }
@@ -104,8 +110,18 @@ impl MovementMode for FallingMode {
         dt: f32,
     ) -> ProposedMove {
         let mut vel = state.velocity;
-        vel.x += input.move_intent.x * self.air_control * dt;
-        vel.z += input.move_intent.z * self.air_control * dt;
+        // No input preserves momentum. Steering approaches the requested speed
+        // without injecting more speed on every airborne step.
+        let intent = input.move_intent.with_y(0.).clamp_length_max(1.);
+        if intent.length_squared() > 1e-6 {
+            let target = intent
+                * if input.sprint_down {
+                    self.sprint_speed
+                } else {
+                    self.walk_speed
+                };
+            vel += (target - vel.with_y(0.)).clamp_length_max(self.air_control * dt);
+        }
         vel.y += self.gravity * dt;
         ProposedMove {
             linear_velocity: vel,
@@ -140,7 +156,7 @@ impl Default for VaultingMode {
         Self {
             duration_s: 0.72,
             forward_speed: 4.5,
-            apex_height: 1.25,
+            apex_height: 1.1,
         }
     }
 }
@@ -154,18 +170,17 @@ impl MovementMode for VaultingMode {
         &self,
         _input: &MoverInputCmd,
         state: &MoverSyncState,
-        _dt: f32,
+        dt: f32,
     ) -> ProposedMove {
-        let u = (state.mode_time / self.duration_s).clamp(0.0, 1.0);
-        let fwd = state.orientation * Vec3::Z;
-        // Parabolic vertical velocity derivative of sin(pi * u) * apex_height
-        let vy = (std::f32::consts::PI * u).cos() * self.apex_height * std::f32::consts::PI
-            / self.duration_s;
+        let Some(path) = state.vault else {
+            return ProposedMove::default();
+        };
+        let u = ((state.mode_time + dt) / self.duration_s).min(1.);
+        let target = path.start.lerp(path.end, f64::from(u))
+            + DVec3::Y * f64::from(path.lift * 4. * u * (1. - u));
         ProposedMove {
-            linear_velocity: Vec3::new(fwd.x * self.forward_speed, vy, fwd.z * self.forward_speed),
-            delta_yaw: 0.0,
-            ignore_obstacles: true,
-            preferred_mode: None,
+            linear_velocity: (target - state.position).as_vec3() / dt,
+            ..Default::default()
         }
     }
 
@@ -174,8 +189,12 @@ impl MovementMode for VaultingMode {
         _input: &MoverInputCmd,
         state: &MoverSyncState,
     ) -> Option<ModeId> {
-        if state.mode_time >= self.duration_s {
-            Some(ModeId::Walking)
+        if state.mode_time >= self.duration_s || state.vault.is_none() {
+            Some(if state.grounded {
+                ModeId::Walking
+            } else {
+                ModeId::Falling
+            })
         } else {
             None
         }

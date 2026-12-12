@@ -9,6 +9,7 @@ crossbeam-channel.workspace = true
 engine-assets.workspace = true
 engine-render-core.workspace = true
 engine-runtime.workspace = true
+engine-uaf.workspace = true
 engine-ui.workspace = true
 glam.workspace = true
 image.workspace = true
@@ -18,4 +19,5 @@ raw-window-handle.workspace = true
 scene-citadel = { path = "../../scenes/citadel" }
 scene-kovir = { path = "../../scenes/kovir" }
 scene-shared = { path = "../../scenes/shared" }
+scene-mover-lab = { path = "../../scenes/mover-lab" }
 scene-skybridge = { path = "../../scenes/skybridge" }

@@ -734,6 +734,7 @@ dependencies = [
  "engine-assets",
  "engine-render-core",
  "engine-runtime",
+ "engine-uaf",
  "engine-ui",
  "glam",
  "image",
@@ -742,6 +743,7 @@ dependencies = [
  "raw-window-handle",
  "scene-citadel",
  "scene-kovir",
+ "scene-mover-lab",
  "scene-shared",
  "scene-skybridge",
 ]
@@ -4513,6 +4515,22 @@ dependencies = [
  "engine-physics",
  "engine-procgen",
  "engine-render-core",
+ "engine-runtime",
+ "engine-uaf",
+ "engine-world",
+ "glam",
+ "scene-shared",
+]
+
+[[package]]
+name = "scene-mover-lab"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-physics",
  "engine-runtime",
  "engine-uaf",
  "engine-world",

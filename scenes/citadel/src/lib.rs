@@ -1247,36 +1247,13 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                 Vec::new()
             };
 
-            let is_dyn = role_kind == 1;
-            engine.register_physics_body(PhysicsBodySpawn {
-                entity: root_id,
-                kind: if is_dyn {
-                    BodyKind::DynamicCharacter
-                } else {
-                    BodyKind::Kinematic
-                },
-                position: start_pos + DVec3::new(0.0, 0.85, 0.0),
-                rotation: start_rot,
-                shape: ColliderShape::CapsuleY {
-                    half_height: 0.55,
-                    radius: 0.30,
-                },
-                mass: if is_dyn { 48.0 } else { 0.0 },
-                friction: 0.30,
-                restitution: if is_dyn { 0.55 } else { 0.25 },
-                linear_velocity: Vec3::ZERO,
-                angular_velocity: Vec3::ZERO,
-            });
-
             engine.add_agent(NpcAgent {
                 entity: root_id,
                 mover: MoverComponent::new(root_id, start_pos, start_rot),
                 uaf,
                 mesh_root_rot,
                 behavior: Box::new(StudioBehavior::new(role_kind, origin, dir, reach, phase)),
-                body_offset: DVec3::new(0.0, 0.85, 0.0),
                 warp_targets,
-                is_dynamic_physics: is_dyn,
             });
         }
     }

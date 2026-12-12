@@ -20,12 +20,16 @@
 
 清单使用版本 1，必填字段为 `version`、`builder`、`title`、`npcs` 和 `camera`。`streaming` 可按字段覆盖默认值。相机的 `keys` 至少有两项，`t` 从 0 到 1 严格递增。视线须有非零水平分量，`near` 为正数。镜头采样和输入规则见 [camera.rs](../crates/engine-runtime/src/camera.rs)。
 
+[单人](../scenes/mover-lab/scene.json)和[多人](../scenes/mover-crowd/scene.json)跑道共享 [mover-lab 构建器](../scenes/mover-lab/src/lib.rs)。场景决定路线、障碍物、骨架外观和镜头。引擎提供移动模式、碰撞查询和[动画图](mover.md)。
+
 ### 添加新构建器
 
 1. 在 `scenes/<name>/` 建立含 `Cargo.toml`、`scene.json` 和 `src/lib.rs` 的包。构建函数接收 `SceneBuilder`、资源路径及 NPC 数，返回场景状态。Studio 使用 `SceneLightRig` 作为公共状态。
 2. 在 [工作区清单](../Cargo.toml) 添加成员，在 [Studio 清单](../apps/citadel-studio/Cargo.toml) 添加路径依赖。
 3. 在 [catalog](../apps/citadel-studio/src/packages.rs) 调用新包的 `register`，把清单的 `builder` 对应到注册名，重新编译。新增 Rust 构建器需要编译链接。清单可在运行前独立修改。
 4. 先用 `--list-scenes` 核对识别结果，再用 `--scene <name> --npcs 0 --benchmark 30` 验证世界创建与离屏渲染，最后按默认人数运行。
+
+在场景包内定义可选组件，通过 `SceneBuilder::add_system` 注册更新逻辑。见[世界分区与 ECS](world-ecs.md) 的可编译示例与命令生效顺序。
 
 ## 按需读取分区
 
@@ -65,13 +69,13 @@
 - `World::stream_frame` 使用异步准备和主线程提交。默认每帧目标为 24 次转换、2048 个实体、1.5 ms 提交时间。整块切换可能超过单帧目标，避免把一个分区拆成半成品。检查 `deferred_transitions` 和 `committed_entities` 判断是否积压。
 - 默认预测时间为 0.2 秒，预测距离限制为一个分区。`simulation_origin` 可让离开角色的镜头继续保留角色附近的模拟。同步模式使用当前视点作为预测点，仍保留独立的模拟中心。
 - `World::stream_sync` 用于显式指定来源的同步加载。`update_streaming(position)` 将所有来源设到同一点，可用于初始化。捕获时的同步分区加载不会强制所有 GPU 虚拟页立刻驻留。
-- 场景分层数据与运行时生成的实体分开管理。运行时移动对象通过迁移更新归属，父子关系按实体 ID 保持。
+- 场景分层数据与运行时生成的实体分开管理。蓝图中的可移动对象首次跨区后转为运行时对象。它仍按自身位置切换模拟，原分区重载时会跳过对应的蓝图行。直接生成的常驻对象由场景控制。
 
 ## 物理、移动与动画
 
-[运行时](../crates/engine-runtime/src/runtime.rs) 取回上一轮物理结果，处理分区激活及退出事件，更新角色移动和动画，提交新的物理输入。物理后端按 60 Hz 运行，单次输入时间最多计入 50 ms。显示插值、查询快照和碰撞事件有不同的用途。无物理子步的帧复用查询快照，避免重复消费上次接触事件。
+[运行时](../crates/engine-runtime/src/runtime.rs) 取回上一轮物理结果，迁移跨区对象并提交分区变化，按顺序运行 ECS 系统。随后统一角色和刚体的激活状态，更新移动和动画，再提交新的物理输入。场景行为可以[选择并行更新](world-ecs.md#人群更新与快照复用)。物理后端按 60 Hz 运行，单次输入时间最多计入 50 ms。显示插值、查询快照和碰撞事件有不同的用途。无物理子步的帧复用查询快照，避免重复消费上次接触事件。
 
-[Mover](../crates/engine-mover/src/mover.rs) 维护角色轨迹和移动模式。[姿态任务](../crates/engine-uaf/src/traits.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。
+[Mover](../crates/engine-mover/src/mover.rs) 独立维护角色根变换、速度、跳跃次数和移动模式。`SceneBuilder::add_agent` 自动将角色注册为运动学胶囊。场景行为通过 `AgentMotion` 提交意图。[姿态任务](../crates/engine-uaf/src/traits.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。
 
 | 条件 | 姿态更新目标 |
 | --- | --- |
@@ -79,4 +83,4 @@
 | 大于 20 且不超过 48 像素 | 30 Hz |
 | 其余活动角色 | 15 Hz |
 
-首次激活、瞬移和动作范围变化会触发刷新。该策略减少完整姿态求值的次数，单次求值仍包含骨骼层级计算。定位角色抖动时分别检查物理插值、动画更新间隔和快照里的当前与前一帧变换。
+首次激活、瞬移、动画图状态切换、冲击和动作范围变化会触发刷新。该策略减少完整姿态求值的次数，单次求值仍包含骨骼层级计算。定位角色抖动时分别检查物理插值、动画更新间隔和快照里的当前与前一帧变换。

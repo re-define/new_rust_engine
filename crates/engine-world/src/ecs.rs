@@ -1,0 +1,487 @@
+//! Optional per-entity data lives in packed, typed stores. Core render and
+//! spatial columns stay in their arena blocks. No raw pointers cross a move.
+use crate::{EntitySpawnDesc, World};
+use engine_core::{EntityId, EntityTags};
+use glam::{DVec3, Quat, Vec3};
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+};
+
+pub trait Component: Send + Sync + 'static {}
+impl<T: Send + Sync + 'static> Component for T {}
+
+struct Store<T> {
+    index: HashMap<EntityId, usize>,
+    dense: Vec<(EntityId, T)>,
+}
+impl<T> Store<T> {
+    fn insert(&mut self, id: EntityId, value: T) {
+        if let Some(&i) = self.index.get(&id) {
+            self.dense[i].1 = value;
+        } else {
+            self.index.insert(id, self.dense.len());
+            self.dense.push((id, value));
+        }
+    }
+    fn get(&self, id: EntityId) -> Option<&T> {
+        Some(&self.dense[*self.index.get(&id)?].1)
+    }
+    fn remove(&mut self, id: EntityId) -> Option<T> {
+        let i = self.index.remove(&id)?;
+        let (_, value) = self.dense.swap_remove(i);
+        if let Some((moved, _)) = self.dense.get(i) {
+            *self.index.get_mut(moved).unwrap() = i;
+        }
+        Some(value)
+    }
+}
+
+trait ErasedStore: Any + Send + Sync {
+    fn erase(&mut self, id: EntityId);
+}
+impl<T: Component> ErasedStore for Store<T> {
+    fn erase(&mut self, id: EntityId) {
+        self.remove(id);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Components {
+    stores: HashMap<TypeId, Box<dyn ErasedStore>>,
+    // Most streamed entities have no extra components. Their retirement
+    // should not visit every registered store.
+    counts: HashMap<EntityId, usize>,
+}
+impl Components {
+    fn store<T: Component>(&self) -> Option<&Store<T>> {
+        let store: &dyn Any = self.stores.get(&TypeId::of::<T>())?.as_ref();
+        store.downcast_ref()
+    }
+    fn store_mut<T: Component>(&mut self) -> Option<&mut Store<T>> {
+        let store: &mut dyn Any = self.stores.get_mut(&TypeId::of::<T>())?.as_mut();
+        store.downcast_mut()
+    }
+    pub(crate) fn clear_entity(&mut self, id: EntityId) {
+        if self.counts.remove(&id).is_some() {
+            for store in self.stores.values_mut() {
+                store.erase(id);
+            }
+        }
+    }
+}
+
+impl World {
+    /// Replacing a value keeps its dense index. Stale generations are rejected.
+    pub fn insert_component<T: Component>(&mut self, id: EntityId, value: T) -> bool {
+        if !self.is_alive(id) {
+            return false;
+        }
+        let c = &mut self.components;
+        let erased: &mut dyn Any = c
+            .stores
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| {
+                Box::new(Store::<T> {
+                    index: HashMap::new(),
+                    dense: Vec::new(),
+                })
+            })
+            .as_mut();
+        let store = erased.downcast_mut::<Store<T>>().unwrap();
+        let before = store.dense.len();
+        store.insert(id, value);
+        if before != store.dense.len() {
+            *c.counts.entry(id).or_default() += 1;
+        }
+        true
+    }
+    pub fn remove_component<T: Component>(&mut self, id: EntityId) -> Option<T> {
+        let value = self.components.store_mut::<T>()?.remove(id)?;
+        let count = self.components.counts.get_mut(&id).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            self.components.counts.remove(&id);
+        }
+        Some(value)
+    }
+    pub fn component<T: Component>(&self, id: EntityId) -> Option<&T> {
+        self.components.store::<T>()?.get(id)
+    }
+    pub fn component_mut<T: Component>(&mut self, id: EntityId) -> Option<&mut T> {
+        let store = self.components.store_mut::<T>()?;
+        Some(&mut store.dense[*store.index.get(&id)?].1)
+    }
+    /// One type lookup per batch. Order can change when a component is removed.
+    pub fn query<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
+        self.components
+            .store::<T>()
+            .into_iter()
+            .flat_map(|s| s.dense.iter())
+            .map(|(id, v)| (*id, v))
+    }
+    pub fn query_mut<T: Component>(&mut self) -> impl Iterator<Item = (EntityId, &mut T)> {
+        self.components
+            .store_mut::<T>()
+            .into_iter()
+            .flat_map(|s| s.dense.iter_mut())
+            .map(|(id, v)| (*id, v))
+    }
+    /// Iterate the smaller column and probe the other by full generational ID.
+    pub fn query2<A: Component, B: Component>(&self) -> impl Iterator<Item = (EntityId, &A, &B)> {
+        let a = self.components.store::<A>();
+        let b = self.components.store::<B>();
+        let first = a.map_or(0, |s| s.dense.len()) <= b.map_or(0, |s| s.dense.len());
+        let left = a
+            .filter(|_| first)
+            .into_iter()
+            .flat_map(|s| s.dense.iter())
+            .filter_map(move |(id, v)| Some((*id, v, b?.get(*id)?)));
+        let right = b
+            .filter(|_| !first)
+            .into_iter()
+            .flat_map(|s| s.dense.iter())
+            .filter_map(move |(id, v)| Some((*id, a?.get(*id)?, v)));
+        left.chain(right)
+    }
+    /// Write column A while reading column B, without per-row type lookups.
+    ///
+    /// # Panics
+    /// A and B must be distinct. For a single column use `query_mut`.
+    pub fn for_each_mut_with<A: Component, B: Component>(
+        &mut self,
+        mut visit: impl FnMut(EntityId, &mut A, &B),
+    ) {
+        let [Some(a), Some(b)] = self
+            .components
+            .stores
+            .get_disjoint_mut([&TypeId::of::<A>(), &TypeId::of::<B>()])
+        else {
+            return;
+        };
+        let a: &mut dyn Any = a.as_mut();
+        let b: &dyn Any = b.as_ref();
+        let a = a.downcast_mut::<Store<A>>().unwrap();
+        let b = b.downcast_ref::<Store<B>>().unwrap();
+        if a.dense.len() <= b.dense.len() {
+            for (id, v) in &mut a.dense {
+                if let Some(other) = b.get(*id) {
+                    visit(*id, v, other);
+                }
+            }
+        } else {
+            for (id, v) in &b.dense {
+                if let Some(&i) = a.index.get(id) {
+                    visit(*id, &mut a.dense[i].1, v);
+                }
+            }
+        }
+    }
+    /// Filter the built-in SoA columns without copying a full EntityRowData.
+    pub fn for_each_tagged(&self, all: EntityTags, none: EntityTags, mut f: impl FnMut(EntityId)) {
+        self.for_each_block(|bid, _, _, _| {
+            let bytes = self.arena.block_bytes(bid);
+            for (&id, &tags) in crate::block_soa::ids(bytes)
+                .iter()
+                .zip(crate::block_soa::tags(bytes))
+            {
+                if tags.contains(all) && !tags.intersects(none) {
+                    f(id);
+                }
+            }
+        });
+    }
+}
+
+type SpawnInit = Box<dyn FnOnce(&mut World, EntityId) + Send + Sync>;
+
+enum Command {
+    Spawn(Box<EntitySpawnDesc>, SpawnInit),
+    Transform(EntityId, DVec3, Quat, Option<Vec3>),
+    Despawn(EntityId),
+    Edit(Box<dyn FnOnce(&mut World) + Send + Sync>),
+}
+
+/// Record edits while iterating. Applying in insertion order preserves the
+/// generation checks even when an earlier despawn freed the same index.
+#[derive(Default)]
+pub struct Commands(Vec<Command>);
+impl Commands {
+    /// Initialize components after a successful allocation at the commit barrier.
+    pub fn spawn(
+        &mut self,
+        desc: EntitySpawnDesc,
+        init: impl FnOnce(&mut World, EntityId) + Send + Sync + 'static,
+    ) {
+        self.0.push(Command::Spawn(Box::new(desc), Box::new(init)));
+    }
+    pub fn transform(&mut self, id: EntityId, pos: DVec3, rot: Quat, scale: Option<Vec3>) {
+        self.0.push(Command::Transform(id, pos, rot, scale));
+    }
+    pub fn despawn(&mut self, id: EntityId) {
+        self.0.push(Command::Despawn(id));
+    }
+    pub fn insert<T: Component>(&mut self, id: EntityId, value: T) {
+        self.0.push(Command::Edit(Box::new(move |w| {
+            w.insert_component(id, value);
+        })));
+    }
+    pub fn remove<T: Component>(&mut self, id: EntityId) {
+        self.0.push(Command::Edit(Box::new(move |w| {
+            w.remove_component::<T>(id);
+        })));
+    }
+    /// On allocation failure earlier edits stand, remaining commands are discarded.
+    pub fn apply(&mut self, world: &mut World) -> anyhow::Result<()> {
+        for cmd in self.0.drain(..) {
+            match cmd {
+                Command::Spawn(desc, init) => {
+                    let id = world.spawn(*desc)?;
+                    init(world, id);
+                }
+                Command::Transform(id, p, q, s) => world.set_world_transform(id, p, q, s),
+                Command::Despawn(id) => world.despawn(id),
+                Command::Edit(f) => f(world),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SystemContext {
+    pub frame: u64,
+    pub dt: f32,
+    pub simulation_origin: DVec3,
+}
+
+type System = Box<dyn FnMut(&mut World, SystemContext, &mut Commands) + Send + Sync>;
+/// Runs after streaming commits and before actor control. Component writes
+/// are visible in order, deferred edits are committed once at the end.
+#[derive(Default)]
+pub struct Schedule {
+    systems: Vec<System>,
+    commands: Commands,
+}
+impl Schedule {
+    pub fn add(
+        &mut self,
+        system: impl FnMut(&mut World, SystemContext, &mut Commands) + Send + Sync + 'static,
+    ) {
+        self.systems.push(Box::new(system));
+    }
+    pub fn run(&mut self, world: &mut World, ctx: SystemContext) -> anyhow::Result<()> {
+        for system in &mut self.systems {
+            system(world, ctx, &mut self.commands);
+        }
+        self.commands.apply(world)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChunkBlueprint, ChunkResidency, StreamSources};
+    use glam::IVec3;
+
+    #[test]
+    fn packed_queries_survive_swap_remove_and_join_in_either_order() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 2)?;
+        let a = w.spawn(Default::default())?;
+        let b = w.spawn(Default::default())?;
+        let c = w.spawn(Default::default())?;
+        for (id, x) in [(a, 1), (b, 2), (c, 3)] {
+            assert!(w.insert_component(id, x));
+        }
+        w.insert_component(b, 10_u16);
+        w.insert_component(c, 20_u16);
+        w.insert_component(b, 4_i32);
+        assert_eq!(w.query::<i32>().count(), 3);
+        w.for_each_mut_with::<i32, u16>(|_, x, v| *x += i32::from(*v));
+        w.for_each_mut_with::<u16, i32>(|_, x, v| *x += *v as u16);
+        assert_eq!(w.query2::<u16, i32>().count(), 2);
+        assert_eq!(w.query2::<i32, u16>().count(), 2);
+        assert_eq!(w.remove_component::<i32>(a), Some(1));
+        assert_eq!(w.component::<i32>(c), Some(&23));
+        w.despawn(b);
+        assert_eq!(
+            w.query2::<u16, i32>().collect::<Vec<_>>(),
+            vec![(c, &43, &23)]
+        );
+        assert_eq!(w.query2::<u16, String>().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn schedules_commit_once_and_stale_commands_cannot_edit_recycled_entities() -> anyhow::Result<()>
+    {
+        let mut w = World::new(Default::default(), 2)?;
+        let old = w.spawn(Default::default())?;
+        w.insert_component(old, 2_i32);
+        let mut schedule = Schedule::default();
+        schedule.add(|world, _, cmd| {
+            for (id, value) in world.query_mut::<i32>() {
+                *value += 1;
+                cmd.despawn(id);
+                cmd.spawn(Default::default(), |w, new| {
+                    w.insert_component(new, 9_i32);
+                });
+                cmd.insert(id, 42_i32);
+                cmd.remove::<i32>(id);
+                cmd.transform(id, DVec3::X, Quat::IDENTITY, None);
+            }
+        });
+        schedule.add(move |world, _, _| assert_eq!(world.component::<i32>(old), Some(&3)));
+        schedule.run(
+            &mut w,
+            SystemContext {
+                frame: 1,
+                dt: 0.01,
+                simulation_origin: DVec3::ZERO,
+            },
+        )?;
+        let (new, v) = w.query::<i32>().next().unwrap();
+        assert_eq!(*v, 9);
+        assert_eq!(old.index, new.index);
+        assert_ne!(old, new);
+        assert_eq!(w.world_position(new), Some(DVec3::ZERO));
+        assert!(!w.insert_component(old, 1_u8));
+        Ok(())
+    }
+
+    #[test]
+    fn mobile_rows_keep_components_and_do_not_duplicate_on_reload() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 2)?;
+        let row = || EntitySpawnDesc {
+            tags: EntityTags::MOVABLE | EntityTags::PHYSICS_CAPABLE,
+            ..Default::default()
+        };
+        w.register_chunk_blueprint(ChunkBlueprint {
+            detail_entities: vec![row(), row(), row()],
+            ..Default::default()
+        });
+        w.update_streaming(DVec3::ZERO)?;
+        let ids = w.take_streaming_physics_events().0;
+        for &id in &ids {
+            w.insert_component(id, 17_u32);
+        }
+        // Moving the first row swaps the last into its slot. Both must retain their source identity.
+        for &i in &[0, 2] {
+            w.set_world_transform(ids[i], DVec3::X * 155., Quat::IDENTITY, None);
+            if i == 0 {
+                assert_eq!(w.migrate_dirty()?, 1);
+            }
+        }
+        // The second write arrived in the same frame as a camera teleport.
+        assert_eq!(
+            w.update_streaming(DVec3::Z * 4000.)?.migrations_this_frame,
+            1
+        );
+        assert_eq!(w.query::<u32>().count(), 2);
+        assert!(!w.is_alive(ids[1]));
+        let (_, exited) = w.take_streaming_physics_events();
+        assert_eq!(exited.len(), 3);
+        assert!(ids.iter().all(|id| exited.contains(id)));
+        let stats = w.update_streaming(DVec3::ZERO)?;
+        assert_eq!(stats.total_entities, 3);
+        assert_eq!(stats.committed_entities, 1);
+        let (entered, exited) = w.take_streaming_physics_events();
+        assert_eq!(entered.len(), 3);
+        assert!(entered.contains(&ids[0]) && entered.contains(&ids[2]) && exited.is_empty());
+        assert_eq!(w.component::<u32>(ids[2]), Some(&17));
+        let mut active = Vec::new();
+        w.for_each_tagged(
+            EntityTags::MOVABLE | EntityTags::PHYSICS_ACTIVE,
+            EntityTags::HLOD_PROXY,
+            |id| active.push(id),
+        );
+        assert_eq!(active.len(), 3);
+        w.set_entity_sim_active(ids[0], false);
+        w.despawn(ids[0]);
+        assert_eq!(w.take_streaming_physics_events().1, vec![ids[0]]);
+        assert_eq!(w.query::<u32>().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_deferred_spawn_releases_its_handle_and_discards_the_tail() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 1)?;
+        let mut ids = Vec::new();
+        for x in 0..16 {
+            ids.push(w.spawn(EntitySpawnDesc {
+                world_position: DVec3::X * (200. * x as f64),
+                ..Default::default()
+            })?);
+        }
+        let mut cmd = Commands::default();
+        cmd.insert(ids[0], 10_i32);
+        cmd.spawn(
+            EntitySpawnDesc {
+                world_position: -DVec3::X * 256.,
+                ..Default::default()
+            },
+            |_, _| panic!("initializer ran after a failed allocation"),
+        );
+        cmd.despawn(ids[0]);
+        assert!(cmd.apply(&mut w).is_err());
+        cmd.apply(&mut w)?;
+        assert_eq!(w.component::<i32>(ids[0]), Some(&10));
+        assert_eq!(w.locations.iter().filter(|loc| loc.alive).count(), 16);
+        assert_eq!(w.chunks.len(), 16);
+        w.despawn(ids[1]);
+        let new = w.spawn(EntitySpawnDesc {
+            world_position: -DVec3::X * 256.,
+            ..Default::default()
+        })?;
+        assert!(w.is_alive(new));
+        assert_eq!(w.locations.len(), 17);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_candidates_match_full_scan_on_teleport_and_source_separation() -> anyhow::Result<()>
+    {
+        let mut w = World::new(Default::default(), 2)?;
+        let mut expected = Vec::new();
+        for x in -60..60 {
+            for z in -50..50 {
+                let coord = IVec3::new(x, 0, z);
+                w.register_chunk_blueprint(ChunkBlueprint {
+                    coord,
+                    ..Default::default()
+                });
+                expected.push((coord, ChunkResidency::Unloaded));
+            }
+        }
+        let p = |x, z| DVec3::new(x, 0., z);
+        for sources in [
+            StreamSources::camera(p(-0.01, -130.)),
+            StreamSources::camera(p(25., -130.)),
+            StreamSources {
+                simulation: p(-6000., -4500.),
+                view: p(3100., 2933.),
+                predicted: p(3100., -2260.),
+            },
+            StreamSources::camera(p(2e8, -2e8)),
+            StreamSources::camera(p(-1., -1.)),
+        ] {
+            let stats = w.stream_sync(sources)?;
+            let mut unloaded = 0;
+            for (coord, state) in &mut expected {
+                let center =
+                    w.chunk_origin(*coord) + DVec3::splat(f64::from(w.config.chunk_size_m) * 0.5);
+                *state = sources.target(center, *state, &w.config).0;
+                unloaded += u32::from(*state == ChunkResidency::Unloaded);
+                assert_eq!(
+                    w.chunks
+                        .get(coord)
+                        .map_or(ChunkResidency::Unloaded, |c| c.residency),
+                    *state,
+                    "{coord:?}"
+                );
+            }
+            assert_eq!(stats.unloaded_blueprints, unloaded);
+        }
+        Ok(())
+    }
+}

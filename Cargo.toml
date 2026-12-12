@@ -23,6 +23,7 @@ members = [
     "scenes/shared",
     "scenes/kovir",
     "scenes/skybridge",
+    "scenes/mover-lab",
     "scenes/citadel",
     "apps/citadel-studio",
 ]

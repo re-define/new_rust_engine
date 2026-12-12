@@ -8,8 +8,6 @@ pub enum BodyKind {
     Static,
     Kinematic,
     Dynamic,
-    /// Dynamic upright-locked rigid-body character capsule driven by steering forces + gravity + impacts.
-    DynamicCharacter,
 }
 
 #[derive(Clone, Debug)]
@@ -59,8 +57,6 @@ pub struct PhysicsInputBuffer {
     pub remove_bodies: Vec<EntityId>,
     pub kinematic_targets: Vec<(EntityId, DVec3, Quat)>,
     pub impulses: Vec<(EntityId, Vec3)>,
-    /// Desired horizontal locomotion velocities `(entity, desired_vel_xz)` for `DynamicCharacter` bodies.
-    pub character_drives: Vec<(EntityId, Vec3)>,
     /// Hard-reset teleports `(entity, world_pos)` when a dynamic body/character falls into an abyss.
     pub teleports: Vec<(EntityId, DVec3)>,
     /// Optional per-entity collision group bitmasks `(entity, memberships, filter)`.
@@ -77,7 +73,6 @@ impl PhysicsInputBuffer {
         self.remove_bodies.clear();
         self.kinematic_targets.clear();
         self.impulses.clear();
-        self.character_drives.clear();
         self.teleports.clear();
         self.collision_filters.clear();
         self.trigger_zones.clear();
@@ -105,6 +100,8 @@ pub struct PhysicsOutputBuffer {
     /// Current chunk-quantized LWC floating origin used by the physics solver.
     pub physics_origin: DVec3,
     pub step_ms: f32,
+    /// CPU time spent cloning an immutable query snapshot. Zero on reuse.
+    pub query_clone_ms: f32,
 }
 
 impl std::fmt::Debug for PhysicsOutputBuffer {
@@ -120,6 +117,7 @@ impl std::fmt::Debug for PhysicsOutputBuffer {
             .field("sleeping_body_count", &self.sleeping_body_count)
             .field("physics_origin", &self.physics_origin)
             .field("step_ms", &self.step_ms)
+            .field("query_clone_ms", &self.query_clone_ms)
             .finish()
     }
 }
@@ -144,11 +142,30 @@ impl PhysicsOutputBuffer {
         self.contacts.clear();
         self.trigger_events.clear();
         self.query_snapshot = None;
+        self.query_clone_ms = 0.;
     }
 }
 
 /// Read-only spatial query view consumed by Mover 2.0 & FootIK for deterministic Sweep & Slide adjudication.
 pub trait PhysicsSceneQuery: Send + Sync {
+    /// Support and spring surfaces are queried by character controllers.
+    fn surface_impulse(&self, _entity: EntityId) -> Option<Vec3> {
+        None
+    }
+    fn support(
+        &self,
+        feet: DVec3,
+        step_up: f32,
+        step_down: f32,
+        ignore: EntityId,
+    ) -> Option<SweepHit> {
+        self.raycast_down(
+            feet + DVec3::Y * f64::from(step_up),
+            step_up + step_down,
+            Some(ignore),
+        )
+        .filter(|h| h.normal.y >= 0.65)
+    }
     fn raycast_down(
         &self,
         origin: DVec3,

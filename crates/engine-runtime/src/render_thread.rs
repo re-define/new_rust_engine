@@ -3,6 +3,7 @@ use ash::vk;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use engine_assets::AssetRegistry;
 use engine_jobs::WorkerPool;
+use engine_render_core::snapshot::SnapshotBuffers;
 use engine_render_core::{
     FrameRenderTargets, GpuSceneCache, GpuStreamStats, GpuTransferStaging, ModularRenderPipeline,
     RdgBufferUsage, RdgBuilder, RdgCompileReport, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
@@ -39,6 +40,7 @@ pub struct RenderThreadMetrics {
 }
 
 type FrameOutput = (RenderThreadMetrics, Option<Vec<u8>>);
+type FrameReply = Result<(FrameOutput, SnapshotBuffers)>;
 
 // The bounded queue owns its slots for the lifetime of the thread. Inline the
 // snapshot to avoid a per-frame Box allocation on the game thread.
@@ -62,7 +64,8 @@ pub struct RenderThread {
     pub gpu_profiler: engine_rhi_vulkan::GpuProfiler,
     tx: Sender<RtMsg>,
     /// 1-frame overlapped GT -> RT pipeline reply channel (bounded backpressure without GPU stall).
-    replies: Receiver<Result<FrameOutput>>,
+    replies: Receiver<FrameReply>,
+    retired: SnapshotBuffers,
     in_flight: bool,
     last_metrics: RenderThreadMetrics,
     /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
@@ -88,7 +91,7 @@ impl RenderThread {
         ));
         let ext_clone = Arc::clone(&desired_extent);
         let (tx, rx) = bounded::<RtMsg>(1);
-        let (reply, replies) = bounded::<Result<FrameOutput>>(1);
+        let (reply, replies) = bounded::<FrameReply>(1);
         let (init_tx, init_rx) = bounded::<Result<engine_rhi_vulkan::GpuProfiler>>(1);
 
         let join = thread::Builder::new()
@@ -170,7 +173,8 @@ impl RenderThread {
                                 readback_rgba,
                                 has_swapchain,
                             );
-                            let _ = reply.send(res);
+                            // All CPU reads have ended. The RHI packet owns its upload data.
+                            let _ = reply.send(res.map(|out| (out, snapshot.into_buffers())));
                         }
                     }
                 }
@@ -185,6 +189,7 @@ impl RenderThread {
             replies,
             in_flight: false,
             last_metrics: RenderThreadMetrics::default(),
+            retired: SnapshotBuffers::default(),
             desired_extent,
             device_name,
             join: Some(join),
@@ -224,11 +229,17 @@ impl RenderThread {
         Ok((self.last_metrics.clone(), pixels))
     }
 
+    /// Do not wait for an in-flight snapshot. A pipelined frame reuses N-2.
+    pub(crate) fn take_buffers(&mut self) -> SnapshotBuffers {
+        std::mem::take(&mut self.retired)
+    }
+
     fn collect_pending(&mut self) -> Result<Option<Vec<u8>>> {
         if !std::mem::take(&mut self.in_flight) {
             return Ok(None);
         }
-        let (metrics, pixels) = self.replies.recv()??;
+        let ((metrics, pixels), retired) = self.replies.recv()??;
+        self.retired = retired;
         self.last_metrics = metrics;
         Ok(pixels)
     }

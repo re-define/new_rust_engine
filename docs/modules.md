@@ -12,11 +12,11 @@ Studio 负责选择场景和运行方式。场景包向运行时注册构建函�
 | [engine-jobs](../crates/engine-jobs/src/pool.rs) | 独立 Rayon 线程池承担有作用域的并行工作。渲染工作线程的索引对应命令池，分块录制按输入顺序收集，失败会返回错误。 |
 | [engine-assets](../crates/engine-assets/src/lib.rs) | 管理资源注册、glTF、压缩纹理、DAG 烘焙和页读取。单个 I/O 线程持有文件缓存，页标识全程使用 u32，校验使用 crc32fast。 |
 | [engine-procgen](../crates/engine-procgen/src/lib.rs) | 提供地质、植被、群落采样与烘焙函数。输入配方、采样函数和种子，具体场景决定摆放。 |
-| [engine-world](../crates/engine-world/src/world.rs) | 维护实体、块、场景图和分区。区分运行时对象与场景分层数据。同步与预算流送共用来源选择和驻留规则。 |
+| [engine-world](../crates/engine-world/src/world.rs) | 维护实体、块、场景图、分区索引和 [ECS 组件与命令](../crates/engine-world/src/ecs.rs)。区分运行时对象与场景分层数据。同步与预算流送共用来源选择和驻留规则。 |
 | [engine-physics](../crates/engine-physics/src/thread.rs) | 独立线程推进后端，回收输出缓冲。每个提交都对应一次取回，重复提交会返回错误，关闭通过释放发送端完成。 |
 | [engine-mover](../crates/engine-mover/src/mover.rs) | 维护角色移动模式、分层移动、轨迹和显示姿态。地面与碰撞查询由物理接口提供。 |
-| [engine-uaf](../crates/engine-uaf/src/traits.rs) | 负责姿态栈、动作检索、镜像和运动扭曲。批次并行写入互不重叠的可变切片，镜像骨骼使用名字索引查找。 |
-| [engine-runtime](../crates/engine-runtime/src/runtime.rs) | 拥有引擎生命周期、场景加载、相机、帧调度和遥测。渲染线程复用单个有界回传通道，交互、离屏读回和 flush 共用结果处理。 |
+| [engine-uaf](../crates/engine-uaf/src/traits.rs) | 负责[动画图](../crates/engine-uaf/src/graph.rs)、姿态栈、动作检索、镜像和运动扭曲。批次并行写入互不重叠的可变切片，镜像骨骼使用名字索引查找。 |
+| [engine-runtime](../crates/engine-runtime/src/runtime.rs) | 拥有引擎生命周期、场景加载、相机、帧调度和遥测。[模拟绑定](../crates/engine-runtime/src/simulation.rs) 按实体最终激活状态提交刚体变更。渲染线程复用单个有界回传通道，交互、离屏读回和 flush 共用结果处理。 |
 | [engine-ui](../crates/engine-ui/src/studio.rs) | 管理 gpui 面板、Win32 视口事件和性能显示。输入经桥接通道传给相机控制器，界面读取遥测。 |
 
 ## GPU 工作
@@ -40,6 +40,7 @@ Studio 负责选择场景和运行方式。场景包向运行时注册构建函�
 | [scene-shared](../scenes/shared/src/lib.rs) | 放置多场景共用的角色、日夜变化和场景光照状态。 |
 | [scene-kovir](../scenes/kovir/src/lib.rs) | 峡湾地形、植被、港口资产和场景专有的布置逻辑。 |
 | [scene-skybridge](../scenes/skybridge/src/lib.rs) | 连廊建筑、行人布置和专有几何资源。 |
+| [scene-mover-lab](../scenes/mover-lab/src/lib.rs) | 单人和 36 人跑道共用的障碍、角色外壳、移动意图和场景测试。 |
 | [scene-citadel](../scenes/citadel/src/lib.rs) | 城堡、庭院和植物资源组合，使用本场景的构建入口。 |
 | [citadel-studio](../apps/citadel-studio/src/main.rs) | 组合场景注册表，按模式分发到烘焙、基准、捕获或交互模块。参数错误在创建 GPU 设备前返回。 |
 

@@ -7,6 +7,8 @@
 //!   + `character-profile.json` + declarative `pose-graphs/*.json`
 //! - Parallel multi-character evaluation via `WorkerPool` -> flat GPU skinning matrix buffer.
 
+pub mod graph;
+pub use graph::{AnimState, AnimationGraph, GraphPlayer};
 pub mod motion_bank;
 pub mod traits;
 pub mod warping;

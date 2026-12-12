@@ -25,6 +25,7 @@ struct BodyRecord {
 /// Lock-free double-buffered read-only spatial query snapshot handed from Physics Thread -> Game Thread
 /// (`ExternalStructuresQueue` pattern), preserving LWC floating-origin coordinate conversion!
 pub struct RapierQuerySnapshot {
+    trigger_zones: Arc<HashMap<EntityId, Vec3>>,
     bodies: RigidBodySet,
     colliders: ColliderSet,
     query_pipeline: QueryPipeline,
@@ -34,6 +35,9 @@ pub struct RapierQuerySnapshot {
 }
 
 impl PhysicsSceneQuery for RapierQuerySnapshot {
+    fn surface_impulse(&self, id: EntityId) -> Option<Vec3> {
+        self.trigger_zones.get(&id).copied()
+    }
     fn raycast_down(
         &self,
         origin: DVec3,
@@ -140,9 +144,8 @@ pub struct RapierBackend {
     physics_origin: DVec3,
     entity_map: HashMap<EntityId, BodyRecord>,
     collider_to_entity: Arc<HashMap<ColliderHandle, EntityId>>,
-    trigger_zones: HashMap<EntityId, Vec3>,
+    trigger_zones: Arc<HashMap<EntityId, Vec3>>,
     awake_last_step: HashSet<EntityId>,
-    drives: Vec<(EntityId, Vec3)>,
     queries_dirty: bool,
     entity_to_collider: Arc<HashMap<EntityId, ColliderHandle>>,
     published: Option<Arc<RapierQuerySnapshot>>,
@@ -177,9 +180,8 @@ impl RapierBackend {
             collider_to_entity: Arc::default(),
             entity_to_collider: Arc::default(),
             published: None,
-            trigger_zones: HashMap::new(),
+            trigger_zones: Arc::default(),
             awake_last_step: HashSet::new(),
-            drives: Vec::new(),
             queries_dirty: false,
             last_contacts: Vec::new(),
             last_triggers: Vec::new(),
@@ -289,8 +291,7 @@ impl RapierBackend {
             .friction(spawn.friction)
             .restitution(spawn.restitution)
             .user_data(spawn.entity.to_u64() as u128);
-        if matches!(spawn.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter) && spawn.mass > 0.0
-        {
+        if matches!(spawn.kind, BodyKind::Dynamic) && spawn.mass > 0.0 {
             builder = builder.mass(spawn.mass);
         }
         builder.build()
@@ -298,6 +299,7 @@ impl RapierBackend {
 
     pub fn snapshot_query(&self) -> RapierQuerySnapshot {
         RapierQuerySnapshot {
+            trigger_zones: Arc::clone(&self.trigger_zones),
             bodies: self.bodies.clone(),
             colliders: self.colliders.clone(),
             query_pipeline: self.query_pipeline.clone(),
@@ -328,7 +330,9 @@ impl PhysicsBackend for RapierBackend {
             if let Some(rec) = self.entity_map.remove(&entity) {
                 Arc::make_mut(&mut self.collider_to_entity).remove(&rec.col);
                 Arc::make_mut(&mut self.entity_to_collider).remove(&entity);
-                self.trigger_zones.remove(&entity);
+                if self.trigger_zones.contains_key(&entity) {
+                    Arc::make_mut(&mut self.trigger_zones).remove(&entity);
+                }
                 self.awake_last_step.remove(&entity);
                 self.bodies.remove(
                     rec.rb,
@@ -373,15 +377,6 @@ impl PhysicsBackend for RapierBackend {
                     .linear_damping(0.08)
                     .angular_damping(0.15)
                     .ccd_enabled(init_fast),
-                BodyKind::DynamicCharacter => RigidBodyBuilder::dynamic()
-                    .lock_rotations()
-                    .linvel(vector![
-                        spawn.linear_velocity.x,
-                        spawn.linear_velocity.y,
-                        spawn.linear_velocity.z
-                    ])
-                    .linear_damping(0.35)
-                    .ccd_enabled(init_fast),
             };
             rb_builder = rb_builder
                 .position(iso)
@@ -404,7 +399,7 @@ impl PhysicsBackend for RapierBackend {
                     previous: None,
                 },
             );
-            if matches!(spawn.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter) {
+            if matches!(spawn.kind, BodyKind::Dynamic) {
                 self.awake_last_step.insert(spawn.entity);
             }
         }
@@ -421,7 +416,8 @@ impl PhysicsBackend for RapierBackend {
             }
         }
         for &(entity, impulse) in &inputs.trigger_zones {
-            self.trigger_zones.insert(entity, impulse);
+            Arc::make_mut(&mut self.trigger_zones).insert(entity, impulse);
+            self.queries_dirty = true;
         }
 
         // 3. Apply kinematic targets (characters and rotation motors)
@@ -450,7 +446,6 @@ impl PhysicsBackend for RapierBackend {
         }
 
         // Steering is continuous. Consume it once per fixed step, not once per draw.
-        self.drives.clone_from(&inputs.character_drives);
 
         // 6. Hard-reset teleports (respawn dynamic characters/bodies that got blasted off ledges)
         for &(entity, pos) in &inputs.teleports {
@@ -503,24 +498,10 @@ impl PhysicsBackend for RapierBackend {
         let t0 = Instant::now();
         self.integration_parameters.dt = fixed_dt;
 
-        // Apply proportional horizontal steering velocity onto DynamicCharacter bodies
-        for &(entity, desired_xz) in &self.drives {
-            if let Some(rec) = self.entity_map.get(&entity)
-                && rec.kind == BodyKind::DynamicCharacter
-                && let Some(body) = self.bodies.get_mut(rec.rb)
-            {
-                let v = *body.linvel();
-                let blend = if v.y.abs() < 1.8 { 0.14 } else { 0.03 };
-                let nx = v.x + (desired_xz.x - v.x) * blend;
-                let nz = v.z + (desired_xz.z - v.z) * blend;
-                body.set_linvel(vector![nx, v.y, nz], true);
-            }
-        }
-
         // Velocity-threshold on-demand CCD: only engage swept CCD on fast-moving bodies (>8 m/s)!
         self.published = None;
         for rec in self.entity_map.values_mut() {
-            if !matches!(rec.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter) {
+            if !matches!(rec.kind, BodyKind::Dynamic) {
                 continue;
             }
             if let Some(body) = self.bodies.get_mut(rec.rb) {
@@ -602,8 +583,8 @@ impl PhysicsBackend for RapierBackend {
                 }
             }
             if let (Some(ra), Some(rb)) = (self.entity_map.get(&ea), self.entity_map.get(&eb)) {
-                let a_dyn = matches!(ra.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter);
-                let b_dyn = matches!(rb.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter);
+                let a_dyn = matches!(ra.kind, BodyKind::Dynamic);
+                let b_dyn = matches!(rb.kind, BodyKind::Dynamic);
                 if max_imp <= 0.25 && found_pt && (a_dyn || b_dyn) {
                     let va = self
                         .bodies
@@ -688,7 +669,7 @@ impl PhysicsBackend for RapierBackend {
         let mut sleeping = 0u32;
 
         for (&entity, rec) in &self.entity_map {
-            if !matches!(rec.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter) {
+            if !matches!(rec.kind, BodyKind::Dynamic) {
                 continue;
             }
             if let Some(body) = self.bodies.get(rec.rb) {
@@ -729,7 +710,9 @@ impl PhysicsBackend for RapierBackend {
             .extend_from_slice(&self.last_triggers);
         // No integration and no structural edit means the immutable query is still current.
         if self.published.is_none() {
+            let start = std::time::Instant::now();
             self.published = Some(Arc::new(self.snapshot_query()));
+            outputs.query_clone_ms = start.elapsed().as_secs_f32() * 1000.;
         }
         outputs.query_snapshot = Some(self.published.as_ref().unwrap().clone());
     }
@@ -740,6 +723,9 @@ impl PhysicsBackend for RapierBackend {
 }
 
 impl PhysicsSceneQuery for RapierBackend {
+    fn surface_impulse(&self, id: EntityId) -> Option<Vec3> {
+        self.trigger_zones.get(&id).copied()
+    }
     fn raycast_down(
         &self,
         origin: DVec3,

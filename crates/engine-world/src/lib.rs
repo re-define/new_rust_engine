@@ -4,6 +4,8 @@
 //! and zero-fragmentation cross-chunk entity migration with hysteresis.
 
 pub mod block_soa;
+pub mod ecs;
+pub use ecs::{Commands, Component, Schedule, SystemContext};
 pub mod light;
 pub mod scene_graph;
 pub mod streaming;

@@ -230,6 +230,7 @@ mod tests {
                 assert_eq!(idle.substeps_executed, 0);
                 assert!(idle.trigger_events.is_empty() && idle.contacts.is_empty());
                 assert_eq!(idle.step_ms, 0.0);
+                assert_eq!(idle.query_clone_ms, 0.0);
                 assert!(std::sync::Arc::ptr_eq(
                     out.query_snapshot.as_ref().unwrap(),
                     idle.query_snapshot.as_ref().unwrap()

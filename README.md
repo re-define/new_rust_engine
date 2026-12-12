@@ -24,6 +24,15 @@ $studio = '.\target\release\citadel-studio.exe'
 | 改变飞行速度 | 滚轮调速，Shift 临时加速 |
 | 切换巡游 | F 或 Tab |
 
+## 角色运动演示
+
+`mover-lab` 用侧面跟拍展示一个角色，`mover-crowd` 用同一跑道测试 36 个角色。两组都由 NPC 自行控制。按 F 切换巡游。详见[角色移动、物理与动画图](docs/mover.md)。
+
+```powershell
+& $studio --scene mover-lab
+& $studio --scene mover-crowd --benchmark 600 --gpu-overlap
+```
+
 ## 选择渲染模块
 
 默认启用按重要性采样的直接光和双反弹漫反射 GI。支持 NV 簇加速结构及 KHR Ray Query 的设备会自动使用实验性光追阴影。其他设备使用 VSM 和屏幕空间追踪。可以在同一场景中切换算法，详见[实现范围与替换接口](docs/rendering.md)。
@@ -53,6 +62,7 @@ New-Item -ItemType Directory -Force -Path target/measurements
 
 - [模块职责与审查记录](docs/modules.md) 列出全部工作区包、依赖方向和本次接口变化。
 - [场景与模拟](docs/scenes.md) 说明场景包、分区流送、物理和动画如何协作。
+- [世界分区与 ECS](docs/world-ecs.md) 给出场景系统示例、实体生命周期、性能测量方法和大世界重构顺序。
 - [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。
 - [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。
 - [开发与验证](CONTRIBUTING.md) 提供测试、验证层和压力测试命令。

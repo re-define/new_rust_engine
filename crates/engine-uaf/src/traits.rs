@@ -14,10 +14,24 @@ use engine_jobs::WorkerPool;
 use engine_mover::{RootMotionDelta, TrajectoryPrediction};
 use glam::{DVec3, Mat4, Quat, Vec3};
 
-/// Physics feedback injected into UAF via Data Interface on Frame N+1.
+/// Support point and axes relative to the render root in skeleton coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct VaultContact {
+    pub point: Vec3,
+    pub up: Vec3,
+    pub forward: Vec3,
+}
+
+/// Current Mover state plus contacts from the last completed physics step.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PhysicsAnimFeedback {
     pub grounded: bool,
+    pub landed: bool,
+    pub jumps: u8,
+    pub jump_speed: f32,
+    pub vault_phase: Option<f32>,
+    pub vault_contact: Option<VaultContact>,
+    pub landing_speed: f32,
     pub ground_height_offset: f32,
     pub impact_impulse: f32,
     pub velocity: Vec3,
@@ -54,6 +68,7 @@ impl CompactPose {
 /// Persistent per-entity UAF evaluation memory (owned per active near-chunk character).
 #[derive(Clone, Debug)]
 pub struct UafInstance {
+    pub graph: crate::GraphPlayer,
     pub entity: EntityId,
     pub current_sample: usize,
     pub sample_fraction: f32,
@@ -99,6 +114,7 @@ impl UafInstance {
     ) -> Self {
         Self {
             entity,
+            graph: Default::default(),
             current_sample: 0,
             sample_fraction: 0.0,
             search_cooldown_s: 0.0,
@@ -609,6 +625,11 @@ impl AnimTrait for FootIkTrait {
         inst: &mut UafInstance,
         _out_root_motion: &mut RootMotionDelta,
     ) {
+        if !ctx.physics.grounded {
+            inst.foot_lock_world = [None; 2];
+            inst.foot_lock_blend = [0.; 2];
+            return;
+        }
         let crouch = (ctx.physics.impact_impulse * 0.04).clamp(0.0, 0.18);
         let ground_off = ctx.physics.ground_height_offset.clamp(-0.30, 0.30);
         inst.current_pose.hip.y += ground_off - crouch;
@@ -725,6 +746,8 @@ impl TraitStack {
         for t in &self.traits {
             t.evaluate(ctx, inst, &mut rm);
         }
+        inst.graph
+            .compose(ctx.bank, &ctx.physics, &mut inst.current_pose);
         inst.last_root_motion = rm;
         rm
     }
@@ -863,6 +886,15 @@ pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize 
                     global,
                     &mut inst.palette,
                 );
+                if let Some(contact) = task.ctx.physics.vault_contact {
+                    task.ctx.bank.graph.align_palm(
+                        task.ctx.physics.vault_phase.unwrap_or(0.),
+                        contact,
+                        &task.binding.wrist_joints,
+                        global,
+                        &mut inst.palette,
+                    );
+                }
             }
         });
         ticks

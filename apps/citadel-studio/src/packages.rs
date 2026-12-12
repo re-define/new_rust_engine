@@ -12,6 +12,7 @@ pub type StudioScene = ScenePackage<SceneLightRig>;
 pub fn catalog() -> Result<SceneRegistry<SceneLightRig>> {
     let mut registry = SceneRegistry::default();
     scene_kovir::register(&mut registry)?;
+    scene_mover_lab::register(&mut registry)?;
     scene_skybridge::register(&mut registry)?;
     scene_citadel::register(&mut registry)?;
     Ok(registry)
@@ -93,7 +94,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes");
         let registry = catalog()?;
         let discovered = registry.discover(&root)?;
-        for name in ["kovir", "skybridge", "citadel"] {
+        for name in ["kovir", "skybridge", "citadel", "mover-lab", "mover-crowd"] {
             let directory = root.join(name);
             assert!(discovered.iter().any(|p| p.directory() == directory));
             let package = registry.open(resolve_scene(&root, name))?;

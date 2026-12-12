@@ -1060,6 +1060,13 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                 material: mat_arch_pbr.id,
                 ..Default::default()
             })?;
+            spawn_box_collider(
+                engine,
+                "Hurdle",
+                pos,
+                Vec3::new(1.6, 0.55, 0.275),
+                Quat::IDENTITY,
+            )?;
             hurdle_warp_targets.push(WarpTarget::new(
                 "VaultApex",
                 DVec3::new(lx as f64, 1.35, hz as f64),
@@ -1073,6 +1080,13 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
         for s_idx in 0..9usize {
             let sz = 2.0 + s_idx as f32 * 8.5;
             let sp = Vec3::new(side * 15.8, -0.25, sz);
+            spawn_box_collider(
+                engine,
+                "Stepping stone",
+                sp,
+                Vec3::new(1.9, 0.275, 2.6),
+                Quat::IDENTITY,
+            )?;
             engine.world().spawn(EntitySpawnDesc {
                 name: format!("Stepping Stone Platform {s_idx}"),
                 world_position: sp.as_dvec3(),
@@ -1548,9 +1562,9 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
 
         for i in 0..npc_count {
             // Divide cleanly across 7 well-spaced cohorts across all 4 Skybridge districts
-            // (Cohort 6 = 1/5th of all NPCs -> full Rapier3D DynamicCharacter physics capsules!):
+            // (Cohort 6 = 1/5th of all NPCs -> Mover-controlled arena characters!):
             let cohort = match i % 10 {
-                0 | 1 => 6u8, // 20% = Kinetic Arena Dynamic Physics Characters (real gravity + spring pads + sphere/domino collisions!)
+                0 | 1 => 6u8, // 20% = Kinetic Arena runners (real gravity + spring pads + sphere/domino collisions!)
                 2 => 0,       // Parkour Hurdlers on 4 clean central lanes
                 3 => 1,       // Gap Leapers on flanking stepping stones
                 4 | 5 => 2, // Outer Viaduct Sidewalk Walkers & Joggers (zero overlap with hurdles!)
@@ -1559,9 +1573,8 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                 _ => 5,     // South Celestial Gate & North Sanctum Ceremonial Strollers
             };
             let slot = i / 10;
-            let (role_kind, origin, dir, reach, upper_overlay, tint, is_dynamic_phys) = match cohort
-            {
-                // Cohort 6: Rapier3D Dynamic Physics Characters right in the Kinetic Proving Grounds!
+            let (role_kind, origin, dir, reach, upper_overlay, tint, arena_start) = match cohort {
+                // Cohort 6: Mover runners right in the Kinetic Proving Grounds!
                 // Placed across the 4 Sapphire Spring Catapult Pads, Domino Bowling Lanes & Crystal Plaza!
                 6 => {
                     let sub = i % 2;
@@ -1609,10 +1622,10 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                 1 => {
                     let side = if slot % 2 == 0 { 1.0f32 } else { -1.0 };
                     let row = slot / 2;
-                    let sz = 4.0 + ((row as f32) * 7.8) % 68.0;
+                    let sz = 2.0 + (row % 9) as f32 * 8.5 + ((row / 9) % 3) as f32 * 0.85;
                     (
                         1u8,
-                        DVec3::new((side * 15.8) as f64, 0.04, sz as f64),
+                        DVec3::new((side * 15.8) as f64, 0.025, sz as f64),
                         Vec3::Z,
                         32.0,
                         false,
@@ -1700,7 +1713,7 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                         0.0,
                         (phase.sin() * reach) as f64,
                     )
-            } else if is_dynamic_phys {
+            } else if arena_start {
                 origin + DVec3::new(0.0, 0.25, 0.0)
             } else {
                 origin
@@ -1708,7 +1721,7 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
             let start_rot = Quat::from_rotation_y(dir.x.atan2(dir.z));
             let visual_rot = start_rot * mesh_root_rot;
 
-            let mut root_tags = EntityTags::VISIBLE
+            let root_tags = EntityTags::VISIBLE
                 | EntityTags::CAST_SHADOW
                 | EntityTags::MOVABLE
                 | EntityTags::SPATIALLY_LOADED
@@ -1719,10 +1732,6 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                 | EntityTags::MOTION_WARPING
                 | EntityTags::PHYSICS_CAPABLE
                 | EntityTags::PHYSICS_ACTIVE;
-            if is_dynamic_phys {
-                root_tags.insert(EntityTags::DYNAMIC_BODY);
-            }
-
             let root_id = engine.world().spawn(EntitySpawnDesc {
                 name: format!("Skybridge NPC {i} (Role {role_kind})"),
                 world_position: start_pos,
@@ -1736,30 +1745,6 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                 tint,
                 ..Default::default()
             })?;
-
-            // Register real Rapier3D physics capsule for EVERY NPC:
-            //   - Cohort 6 (`is_dynamic_phys`): `BodyKind::DynamicCharacter` (real gravity, spring bounces,
-            //     bowling-ball knockbacks & domino impacts!)
-            //   - Cohorts 0..5: `BodyKind::Kinematic` capsule (physically pushes stray blocks/spheres!)
-            engine.register_physics_body(PhysicsBodySpawn {
-                entity: root_id,
-                kind: if is_dynamic_phys {
-                    BodyKind::DynamicCharacter
-                } else {
-                    BodyKind::Kinematic
-                },
-                position: start_pos + DVec3::new(0.0, 0.85, 0.0),
-                rotation: start_rot,
-                shape: ColliderShape::CapsuleY {
-                    half_height: 0.55,
-                    radius: 0.30,
-                },
-                mass: if is_dynamic_phys { 48.0 } else { 0.0 },
-                friction: 0.30,
-                restitution: if is_dynamic_phys { 0.55 } else { 0.25 },
-                linear_velocity: Vec3::ZERO,
-                angular_velocity: Vec3::ZERO,
-            });
 
             // Attach all 5 remaining character submeshes (hair/dress/glasses/boots) for full visual fidelity!
             for sub in sw_gltf.instances.iter().skip(1) {
@@ -1797,10 +1782,15 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
                 mover: MoverComponent::new(root_id, start_pos, start_rot),
                 uaf,
                 mesh_root_rot,
-                behavior: Box::new(StudioBehavior::new(role_kind, origin, dir, reach, phase)),
-                body_offset: DVec3::new(0.0, 0.85, 0.0),
+                behavior: if role_kind == 1 {
+                    Box::new(StoneRunner {
+                        home: origin,
+                        sign: if origin.z > 35. { -1. } else { 1. },
+                    })
+                } else {
+                    Box::new(StudioBehavior::new(role_kind, origin, dir, reach, phase))
+                },
                 warp_targets,
-                is_dynamic_physics: is_dynamic_phys,
             });
         }
     }
@@ -1864,4 +1854,55 @@ fn build(engine: &mut SceneBuilder, assets_root: &Path, npc_count: usize) -> Res
 /// Register this scene without creating a world or initializing Vulkan.
 pub fn register(registry: &mut SceneRegistry<SceneLightRig>) -> Result<()> {
     registry.register("skybridge", build, |eye| eye)
+}
+
+/// Jump only when a gap and the far landing have both been observed.
+struct StoneRunner {
+    home: DVec3,
+    sign: f32,
+}
+impl engine_runtime::runtime::AgentBehavior for StoneRunner {
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+    fn update(
+        &mut self,
+        agent: engine_runtime::runtime::AgentUpdate<'_>,
+    ) -> engine_runtime::runtime::AgentMotion {
+        let state = &agent.mover.state;
+        let mut jump = false;
+        if state.grounded
+            && let Some(q) = agent.query
+        {
+            let supported = |d: f32| {
+                q.support(
+                    state.position + DVec3::Z * f64::from(self.sign * d),
+                    0.15,
+                    0.28,
+                    agent.mover.entity,
+                )
+                .is_some()
+            };
+            if !supported(0.45) {
+                if supported(4.35) && state.velocity.z * self.sign > 5.8 {
+                    jump = true;
+                } else {
+                    self.sign = -self.sign;
+                }
+            }
+        }
+        let dir = Vec3::Z * self.sign;
+        engine_runtime::runtime::AgentMotion {
+            input: engine_mover::MoverInputCmd {
+                move_intent: dir,
+                look_dir: dir,
+                jump_pressed: jump,
+                sprint_down: true,
+                ..Default::default()
+            },
+            teleport: (state.position.y < self.home.y - 4.).then_some(self.home),
+            speeds: Some((1.35, 6.45)),
+            ..Default::default()
+        }
+    }
 }

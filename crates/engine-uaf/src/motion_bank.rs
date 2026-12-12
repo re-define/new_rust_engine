@@ -15,6 +15,7 @@ use std::path::Path;
 pub struct SkeletonBankBinding {
     pub joint_to_bank_bone: Vec<Option<u16>>,
     pub hip_joint_idx: Option<usize>,
+    pub wrist_joints: Vec<usize>,
     /// Scale and translation never change for rotation-only animation channels.
     pub bind_trs: Vec<(Vec3, Vec3)>,
     /// Bind-pose leg segment lengths `[[r_upper, r_lower], [l_upper, l_lower]]` in meters.
@@ -85,6 +86,15 @@ impl SkeletonBankBinding {
                 })
                 .collect(),
             hip_joint_idx,
+            wrist_joints: skeleton
+                .joint_names
+                .iter()
+                .enumerate()
+                .filter_map(|(i, name)| {
+                    let name = name.to_ascii_lowercase();
+                    (name.contains("wrist") || name == "hand_l" || name == "hand_r").then_some(i)
+                })
+                .collect(),
             leg_bone_lengths,
         }
     }
@@ -496,6 +506,7 @@ pub struct CharacterProfile {
 
 /// Complete 30 Hz Motion Bank loaded from `assets/motion/{bank.json, poses.bin, search.json, character-profile.json}`.
 pub struct MotionBank {
+    pub graph: crate::AnimationGraph,
     pub fps: f32,
     pub bone_names: Vec<String>,
     clips: Vec<(Range<usize>, String)>,
@@ -646,7 +657,9 @@ impl MotionBank {
         let leg_ik_bones = [r_thigh, r_knee, l_thigh, l_knee];
         let leg_ankle_bones = [r_ankle, l_ankle];
 
+        let graph = crate::AnimationGraph::load(dir, &manifest.bones, profile.as_ref())?;
         let mut bank = Self {
+            graph,
             clip_by_sample: vec![0; poses.len()],
             style_ranges: HashMap::new(),
             fps,

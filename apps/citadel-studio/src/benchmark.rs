@@ -84,7 +84,7 @@ pub(super) fn run_benchmark(
         .transpose()?;
 
     let t0 = Instant::now();
-    let mut stages = [const { Vec::new() }; 7];
+    let mut stages = [const { Vec::new() }; 8];
     let mut poses = 0u64;
     let (mut reused, mut prepared, mut max_deferred) = (0u64, 0u64, 0u32);
     let mut sum_gt = 0.0f64;
@@ -135,6 +135,8 @@ pub(super) fn run_benchmark(
     let mut last_skel_foliage = 0u32;
     let mut last_voxel_foliage = 0u32;
 
+    // Track actors entering each graph state, independent of pose LOD/cadence.
+    let mut visited = vec![0u16; engine.npcs.len()];
     for f in 0..frames {
         let progress = f as f32 / frames.max(1) as f32;
         let cel = light_rig.update_day_night(
@@ -159,10 +161,20 @@ pub(super) fn run_benchmark(
         if let Some(report) = &mut report {
             report.collect()?;
         }
+        for (mask, actor) in visited.iter_mut().zip(&engine.npcs) {
+            if !actor.uaf.graph.initialized() {
+                continue;
+            }
+            *mask |= 1 << actor.uaf.graph.state as u8;
+            if actor.uaf.graph.hit_weight > 0. {
+                *mask |= 1 << 8;
+            }
+        }
         let t = out.timings;
         for (samples, value) in stages.iter_mut().zip([
             t.physics_receive,
             t.physics_solve,
+            t.physics_query_clone,
             t.streaming,
             t.movement,
             t.animation,
@@ -243,6 +255,22 @@ pub(super) fn run_benchmark(
         "UAF             : {:.1} graph evaluations/frame",
         poses as f64 / n
     );
+    if !visited.is_empty() {
+        use engine_uaf::AnimState::*;
+        let counts = [Idle, Walk, Run, Jump, DoubleJump, Fall, Vault, Land].map(|state| {
+            let n = visited
+                .iter()
+                .filter(|&&v| v & (1 << state as u8) != 0)
+                .count();
+            format!("{state:?} {n}")
+        });
+        let hits = visited.iter().filter(|&&v| v & (1 << 8) != 0).count();
+        println!(
+            "Animation actors: {} | Hit {hits} / {}",
+            counts.join(" | "),
+            visited.len()
+        );
+    }
     println!(
         "World cache     : Static items reused {}/f | async chunks {prepared} | peak deferred {max_deferred} | pending {}",
         reused / frames as u64,
@@ -251,8 +279,9 @@ pub(super) fn run_benchmark(
     for (label, mut samples) in [
         "Physics receive",
         "Physics solve (async)",
-        "Streaming + body sync",
-        "Agents + motors",
+        "Query clone (async)",
+        "Streaming + ECS + bodies",
+        "Agent controllers",
         "Animation + skinning",
         "Migration",
         "Snapshot extraction",
@@ -266,7 +295,7 @@ pub(super) fn run_benchmark(
             .get((samples.len() * 95).div_ceil(100).saturating_sub(1))
             .copied()
             .unwrap_or_default();
-        println!("CPU {label:<22} mean={mean:.3} ms p95={p95:.3} ms");
+        println!("CPU {label:<24} mean={mean:.3} ms p95={p95:.3} ms");
     }
     let wall_fps = n / wall_s;
     let avg_gt = sum_gt / n;
