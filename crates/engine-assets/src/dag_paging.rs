@@ -964,6 +964,9 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     };
     mix(&DAG_BINARY_MAGIC);
     mix(&NDAG_V10_VERSION.to_le_bytes());
+    // Baking policy changed, on-disk layout did not. Ignore old cuts with missing faces.
+    const SIMPLIFICATION_REVISION: u32 = 3;
+    mix(&SIMPLIFICATION_REVISION.to_le_bytes());
     mix(&[allow_voxels as u8]);
     mix(&mesh.flags.0.to_le_bytes());
     mix(&(mesh.positions.len() as u64).to_le_bytes());

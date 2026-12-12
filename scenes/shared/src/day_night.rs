@@ -1,4 +1,4 @@
-//! Continuous 24-hour celestial ephemeris matching `render_lab/src/experiments/citadel/day_night.rs`.
+//! Continuous 24-hour sun, moon and sky parameters shared by scene lighting and cameras.
 
 use glam::{Quat, Vec3};
 use std::f32::consts::TAU;

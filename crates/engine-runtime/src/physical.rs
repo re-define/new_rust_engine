@@ -1,0 +1,150 @@
+//! Optional bone bodies. Simulation never writes the actor's Mover root or UAF source pose.
+use crate::AgentActivity;
+use engine_assets::SkeletonAsset;
+use engine_core::{EntityId, EntityTags};
+use engine_physics::{JointDrive, JointLink, PhysicsInputBuffer};
+use engine_world::World;
+use glam::Mat4;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BoneCollider {
+    pub owner: EntityId,
+    pub joint: usize,
+    /// Dynamic body contribution to the displayed pose.
+    pub weight: f32,
+    /// Zero stiffness and damping give a freely swinging joint.
+    pub stiffness: f32,
+    pub damping: f32,
+}
+#[derive(Default)]
+pub(crate) struct PhysicalPose {
+    bindings: Vec<(EntityId, BoneCollider)>,
+    source: Vec<Mat4>,
+    displayed: Vec<Mat4>,
+    pub previous: Vec<Mat4>,
+}
+pub(crate) fn reconcile(world: &mut World, poses: &mut HashMap<EntityId, PhysicalPose>) {
+    for state in poses.values_mut() {
+        state.bindings.clear();
+    }
+    let mut changes = vec![];
+    for (body, &binding) in world.query::<BoneCollider>() {
+        if body == binding.owner {
+            continue;
+        }
+        let active = world
+            .component::<AgentActivity>(binding.owner)
+            .map(|a| a.active);
+        if let Some(enabled) = active {
+            poses
+                .entry(binding.owner)
+                .or_default()
+                .bindings
+                .push((body, binding));
+            if world
+                .get_row(body)
+                .is_some_and(|r| r.tags.contains(EntityTags::PHYSICS_ACTIVE) == enabled)
+            {
+                continue;
+            }
+        }
+        changes.push((body, active));
+    }
+    for (body, active) in changes {
+        if let Some(enabled) = active {
+            world.set_entity_sim_active(body, enabled);
+        } else {
+            world.despawn(body);
+        }
+    }
+    poses.retain(|_, p| !p.bindings.is_empty());
+}
+impl PhysicalPose {
+    pub fn apply(
+        &mut self,
+        world: &World,
+        skeleton: &SkeletonAsset,
+        palette: &mut [Mat4],
+        input: &mut PhysicsInputBuffer,
+    ) {
+        let owner = self.bindings[0].1.owner;
+        if !world
+            .component::<AgentActivity>(owner)
+            .is_some_and(|a| a.active)
+        {
+            if self.previous.len() == palette.len() {
+                palette.copy_from_slice(&self.previous);
+            }
+            return;
+        }
+        let Some(row) = world.get_row(owner) else {
+            return;
+        };
+        let origin = world.world_position(owner).unwrap();
+        let root = row.transform.rot();
+        let scale = row.transform.scl();
+        if scale.abs().min_element() < 1e-6 || skeleton.inverse_bind_matrices.len() != palette.len()
+        {
+            return;
+        }
+        self.source.clear();
+        self.source.extend(
+            palette
+                .iter()
+                .zip(&skeleton.inverse_bind_matrices)
+                .map(|(skin, ibm)| *skin * ibm.inverse()),
+        );
+        self.displayed.clear();
+        for (i, &pose) in self.source.iter().enumerate() {
+            let mut output = match skeleton.parents[i] {
+                Some(parent) if (parent as usize) < i => {
+                    let p = parent as usize;
+                    self.displayed[p] * self.source[p].inverse() * pose
+                }
+                _ => pose,
+            };
+            if let Some(&(id, binding)) = self.bindings.iter().find(|(_, b)| b.joint == i)
+                && let Some(body) = world.get_row(id)
+            {
+                let (_, q, t) = pose.to_scale_rotation_translation();
+                if body.tags.contains(EntityTags::KINEMATIC) {
+                    input.kinematic_targets.push((
+                        id,
+                        origin + (root * (scale * t)).as_dvec3(),
+                        (root * q).normalize(),
+                    ));
+                } else if body.tags.contains(EntityTags::DYNAMIC_BODY) {
+                    if let Some(link) = world.component::<JointLink>(id)
+                        && let Some(parent) = world.component::<BoneCollider>(link.parent)
+                        && parent.owner == owner
+                        && parent.joint < self.source.len()
+                    {
+                        let parent_q = self.source[parent.joint].to_scale_rotation_translation().1;
+                        input.drives.push(JointDrive {
+                            child: id,
+                            relative_rotation: (parent_q.inverse() * q).normalize(),
+                            stiffness: binding.stiffness,
+                            damping: binding.damping,
+                        });
+                    }
+                    let (s, r, p) = output.to_scale_rotation_translation();
+                    let local_p = (root.inverse()
+                        * (world.world_position(id).unwrap() - origin).as_vec3())
+                        / scale;
+                    let local_q = root.inverse() * body.transform.rot();
+                    let weight = binding.weight.clamp(0., 1.);
+                    output = Mat4::from_scale_rotation_translation(
+                        s,
+                        r.normalize().slerp(local_q, weight),
+                        p.lerp(local_p, weight),
+                    );
+                }
+            }
+            self.displayed.push(output);
+            palette[i] = output * skeleton.inverse_bind_matrices[i];
+        }
+        self.previous.clear();
+        self.previous.extend_from_slice(palette);
+    }
+}

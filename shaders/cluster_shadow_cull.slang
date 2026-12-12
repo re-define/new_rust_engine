@@ -61,7 +61,7 @@ void emitShadowCluster(
         uint s = 0u;
         InterlockedAdd(args[args_base + 3u], 1u, s);
         if (s < pc.max_shadow_clusters) {
-            ((uint4*)dst_bda)[s] = uint4(inst_idx, mid, level << 16u, part_slot);
+            ((uint2*)dst_bda)[s] = packShadowTriangleJob(inst_idx, mid, level, part_slot);
             publishMeshIndirect(args + args_base, s);
             local_shadow_tris += m.triangle_count;
             if (is_near) local_near_cnt += 1u;

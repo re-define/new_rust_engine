@@ -64,11 +64,30 @@ impl SceneBuilder<'_> {
     ) {
         self.runtime.systems.add(system);
     }
+    pub fn systems(&mut self) -> &mut engine_world::Schedule {
+        &mut self.runtime.systems
+    }
+    pub fn set_simulation_origins(&mut self, origins: &[glam::DVec3]) -> anyhow::Result<()> {
+        self.runtime.world.set_simulation_origins(origins)
+    }
     pub fn add_agent(&mut self, npc: NpcAgent) {
         let id = npc.entity;
         let Some(row) = self.runtime.world.get_row(id) else {
             return;
         };
+        if self
+            .runtime
+            .world
+            .component::<crate::AgentPolicy>(id)
+            .is_none()
+        {
+            self.runtime
+                .world
+                .insert_component(id, crate::AgentPolicy::default());
+        }
+        if !crate::simulation::bind_agent(&mut self.runtime.world, id, self.runtime.npcs.len()) {
+            return;
+        }
         let mut tags = row.tags
             | engine_core::EntityTags::KINEMATIC
             | engine_core::EntityTags::MOVABLE

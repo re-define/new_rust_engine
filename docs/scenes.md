@@ -7,8 +7,8 @@
 | 需求 | 修改位置 |
 | --- | --- |
 | 调整标题、人数、镜头或加载半径 | 对应场景目录内的 `scene.json` |
-| 添加建筑、植被组合、出生点或剧情规则 | 对应场景的 `src/`，例如 [Skybridge](../scenes/skybridge/src/lib.rs) |
-| 多个场景复用同一种角色配置或日夜逻辑 | [scenes/shared](../scenes/shared/src/lib.rs) |
+| 添加建筑、植被组合、出生点或剧情规则 | 对应场景的 `src/`，例如 [Highpass](../scenes/highpass/src/lib.rs) |
+| 复用日夜和审计镜头逻辑 | [scenes/shared](../scenes/shared/src/lib.rs) |
 | 改变实体生命周期、流送规则、物理步进或渲染算法 | 对应的 [引擎包](modules.md) |
 | 决定应用链接哪些构建器、使用哪个窗口或如何导出文件 | [Studio](../apps/citadel-studio/src/main.rs) |
 
@@ -16,11 +16,11 @@
 
 ### 复用已有场景
 
-从 [Kovir](../scenes/kovir/scene.json)、[Skybridge](../scenes/skybridge/scene.json) 或 [Citadel](../scenes/citadel/scene.json) 复制清单到新目录，保留 `builder`，修改镜头和配置。若有场景相对路径资源，一起复制。运行 `--scene 新目录` 即可加载。`--list-scenes` 枚举场景根目录中包含清单的子目录。
+从 [Highpass](../scenes/highpass/scene.json) 复制清单到新目录，保留 `builder`，修改镜头和配置。若有场景相对路径资源，一起复制。运行 `--scene 新目录` 即可加载。`--list-scenes` 枚举场景根目录中包含清单的子目录。
 
 清单使用版本 1，必填字段为 `version`、`builder`、`title`、`npcs` 和 `camera`。`streaming` 可按字段覆盖默认值。相机的 `keys` 至少有两项，`t` 从 0 到 1 严格递增。视线须有非零水平分量，`near` 为正数。镜头采样和输入规则见 [camera.rs](../crates/engine-runtime/src/camera.rs)。
 
-[单人](../scenes/mover-lab/scene.json)和[多人](../scenes/mover-crowd/scene.json)跑道共享 [mover-lab 构建器](../scenes/mover-lab/src/lib.rs)。场景决定路线、障碍物、骨架外观和镜头。引擎提供移动模式、碰撞查询和[动画图](mover.md)。
+[Highpass 构建器](../scenes/highpass/src/lib.rs) 接受 `--npcs` 覆盖。场景决定路线、障碍物、骨架外观和镜头。引擎提供移动模式、碰撞查询和[动画图](mover.md)。
 
 ### 添加新构建器
 
@@ -29,7 +29,7 @@
 3. 在 [catalog](../apps/citadel-studio/src/packages.rs) 调用新包的 `register`，把清单的 `builder` 对应到注册名，重新编译。新增 Rust 构建器需要编译链接。清单可在运行前独立修改。
 4. 先用 `--list-scenes` 核对识别结果，再用 `--scene <name> --npcs 0 --benchmark 30` 验证世界创建与离屏渲染，最后按默认人数运行。
 
-在场景包内定义可选组件，通过 `SceneBuilder::add_system` 注册更新逻辑。见[世界分区与 ECS](world-ecs.md) 的可编译示例与命令生效顺序。
+在场景包内定义可选组件，通过 `SceneBuilder::systems` 注册类型化系统，或用 `add_system` 注册需要独占 World 的回调。见[世界分区与 ECS](world-ecs.md) 的可编译示例与命令生效顺序。
 
 ## 按需读取分区
 
@@ -57,25 +57,25 @@
 
 ## 驻留与更新
 
-[StreamSources](../crates/engine-world/src/streaming.rs) 用分区中心到来源的水平距离判定驻留，按以下顺序选择第一个满足的状态。表中为默认进入距离，已驻留区域有 28 米退出缓冲。
+[StreamSources](../crates/engine-world/src/streaming.rs) 用分区中心到来源的水平距离判定驻留，按以下顺序选择第一个满足的状态。Highpass 在清单中覆盖为 85、136、240 米和 7 米退出缓冲，`World::set_simulation_origins` 可增加模拟中心。表中为引擎默认进入距离，已驻留区域有 28 米退出缓冲。
 
 | 状态 | 进入条件 | 数据和模拟 |
 | --- | --- | --- |
-| `ActiveSim` | 到模拟中心不超过 320 米 | 细节实体，激活可模拟对象 |
+| `ActiveSim` | 到最近模拟中心不超过 320 米 | 细节实体，激活可模拟对象 |
 | `LoadedDormant` | 到视点或预测位置不超过 520 米 | 细节实体，暂停该层的模拟 |
 | `ProxyOnly` | 到视点或预测位置不超过 1800 米 | 代理层 |
 | `Unloaded` | 其余情况 | 释放场景分层数据，保留来源 |
 
 - `World::stream_frame` 使用异步准备和主线程提交。默认每帧目标为 24 次转换、2048 个实体、1.5 ms 提交时间。整块切换可能超过单帧目标，避免把一个分区拆成半成品。检查 `deferred_transitions` 和 `committed_entities` 判断是否积压。
 - 默认预测时间为 0.2 秒，预测距离限制为一个分区。`simulation_origin` 可让离开角色的镜头继续保留角色附近的模拟。同步模式使用当前视点作为预测点，仍保留独立的模拟中心。
-- `World::stream_sync` 用于显式指定来源的同步加载。`update_streaming(position)` 将所有来源设到同一点，可用于初始化。捕获时的同步分区加载不会强制所有 GPU 虚拟页立刻驻留。
+- `World::stream_sync` 用于显式指定来源的同步加载。`update_streaming(position)` 将视点、预测点和主模拟中心设到同一点，可用于初始化。捕获时的同步分区加载不会强制所有 GPU 虚拟页立刻驻留。
 - 场景分层数据与运行时生成的实体分开管理。蓝图中的可移动对象首次跨区后转为运行时对象。它仍按自身位置切换模拟，原分区重载时会跳过对应的蓝图行。直接生成的常驻对象由场景控制。
 
 ## 物理、移动与动画
 
-[运行时](../crates/engine-runtime/src/runtime.rs) 取回上一轮物理结果，迁移跨区对象并提交分区变化，按顺序运行 ECS 系统。随后统一角色和刚体的激活状态，更新移动和动画，再提交新的物理输入。场景行为可以[选择并行更新](world-ecs.md#人群更新与快照复用)。物理后端按 60 Hz 运行，单次输入时间最多计入 50 ms。显示插值、查询快照和碰撞事件有不同的用途。无物理子步的帧复用查询快照，避免重复消费上次接触事件。
+[运行时](../crates/engine-runtime/src/runtime.rs) 取回上一轮物理结果，迁移跨区对象并提交分区变化，按依赖分组运行 ECS 系统。随后统一角色和刚体的激活状态，更新移动和动画，再提交新的物理输入。场景行为可以[选择并行更新](world-ecs.md#人群更新与快照复用)。物理后端按 60 Hz 运行，单次输入时间最多计入 50 ms。显示插值、查询快照和碰撞事件有不同的用途。无物理子步且查询数据未变化时复用查询快照，避免重复消费上次接触事件。
 
-[Mover](../crates/engine-mover/src/mover.rs) 独立维护角色根变换、速度、跳跃次数和移动模式。`SceneBuilder::add_agent` 自动将角色注册为运动学胶囊。场景行为通过 `AgentMotion` 提交意图。[姿态任务](../crates/engine-uaf/src/traits.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。
+[Mover](../crates/engine-mover/src/mover.rs) 独立维护角色根变换、速度、跳跃次数和移动模式。`SceneBuilder::add_agent` 自动将角色注册为运动学胶囊。场景行为通过 `AgentMotion` 提交意图。[姿态任务](../crates/engine-uaf/src/traits.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。`AgentPolicy.max_pose_hz` 还能限制非关键状态的最高更新频率。
 
 | 条件 | 姿态更新目标 |
 | --- | --- |

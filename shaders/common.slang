@@ -657,6 +657,18 @@ static const uint PAGE_FLAG_IS_ROOT     = 1u << 2;
 // Mirrors `GeometryStreamingSystem::MAX_STREAMING_PAGES` (1 keep-alive bit per physical streaming slot).
 static const uint GEOM_MAX_STREAM_PAGES = 2048u;
 
+// Triangle shadow jobs only. The Rust capacity assertions in GpuSceneCache
+// reserve 17 bits for instances and 15 for part+1 (0 = ASSEMBLY_PART_NONE).
+// Keep the root bit at 31 and use bits 28..30 above the physical page ID.
+uint2 packShadowTriangleJob(uint inst, uint cluster, uint level, uint part) {
+    return uint2(inst | ((part + 1u) << 17u), cluster | (level << 28u));
+}
+
+uint4 unpackShadowTriangleJob(uint2 job) {
+    return uint4(job.x & 0x1ffffu, job.y & 0x8fffffffu,
+                 (job.y >> 28u) & 7u, (job.x >> 17u) - 1u);
+}
+
 static const uint SHADOW_BRICKS_PER_JOB = 16u;
 static const uint MESH_ROW_GROUPS  = 32768u;
 static const uint BVH_FANOUT       = 8u;

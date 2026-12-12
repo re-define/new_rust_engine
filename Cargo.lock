@@ -741,11 +741,8 @@ dependencies = [
  "mp4",
  "openh264",
  "raw-window-handle",
- "scene-citadel",
- "scene-kovir",
- "scene-mover-lab",
+ "scene-highpass",
  "scene-shared",
- "scene-skybridge",
 ]
 
 [[package]]
@@ -1411,6 +1408,7 @@ dependencies = [
  "bytemuck",
  "crossbeam-channel",
  "engine-core",
+ "engine-jobs",
  "glam",
  "serde",
  "serde_json",
@@ -4489,23 +4487,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scene-citadel"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
- "engine-runtime",
- "engine-uaf",
- "engine-world",
- "glam",
- "scene-shared",
-]
-
-[[package]]
-name = "scene-kovir"
+name = "scene-highpass"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -4523,49 +4505,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "scene-mover-lab"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
- "engine-runtime",
- "engine-uaf",
- "engine-world",
- "glam",
- "scene-shared",
-]
-
-[[package]]
 name = "scene-shared"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine-assets",
  "engine-core",
- "engine-mover",
- "engine-runtime",
- "engine-uaf",
  "engine-world",
  "glam",
-]
-
-[[package]]
-name = "scene-skybridge"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
- "engine-runtime",
- "engine-uaf",
- "engine-world",
- "glam",
- "scene-shared",
 ]
 
 [[package]]

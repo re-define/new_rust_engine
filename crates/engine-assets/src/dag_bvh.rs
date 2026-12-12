@@ -578,6 +578,32 @@ impl Ord for CollapseCandidate {
     }
 }
 
+/// Exporters can split an otherwise continuous static surface at tiny
+/// normal quantization differences. Reconnect only coincident vertices on
+/// the same UV chart, with normals less than ~0.6 degrees apart. Keep the
+/// original LOD0 attributes and never weld potentially independent skin.
+fn simplification_vertices(mesh: &MeshAsset) -> Vec<u32> {
+    if !mesh.joints.is_empty() || !mesh.weights.is_empty() {
+        return Vec::new();
+    }
+    let mut first = HashMap::with_capacity(mesh.positions.len());
+    let bits = |x: f32| if x == 0. { 0 } else { x.to_bits() };
+    mesh.positions
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let uv = mesh.uvs.get(i).copied().map(|uv| uv.map(bits));
+            let j = *first.entry((p.map(bits), uv)).or_insert(i);
+            let normal = |k| mesh.normals.get(k).copied().map(Vec3::from_array);
+            match (normal(i), normal(j)) {
+                (Some(a), Some(b)) if a.distance_squared(b) <= 0.0001 => j as u32,
+                (None, None) => j as u32,
+                _ => i as u32,
+            }
+        })
+        .collect()
+}
+
 /// Real Boundary-Locked Garland-Heckbert QEM Half-Edge Collapse Simplifier!
 fn simplify_group_qem(
     positions: &[[f32; 3]],
@@ -643,6 +669,17 @@ fn simplify_group_qem(
         }
     }
 
+    // Open edges include attribute seams whose geometric neighbours have
+    // different indices. A plane quadric cannot measure motion inside the
+    // plane, so a finite cost multiplier cannot protect these boundaries.
+    // Conservatively pin non-manifold edges as well.
+    for (&(a, b), &uses) in &edge_use {
+        if uses != 2 {
+            locked[a] = true;
+            locked[b] = true;
+        }
+    }
+
     let mut remap: Vec<usize> = (0..nv).collect();
     let find = |remap: &mut [usize], mut x: usize| -> usize {
         while remap[x] != x {
@@ -653,7 +690,7 @@ fn simplify_group_qem(
     };
 
     let mut heap: BinaryHeap<CollapseCandidate> = BinaryHeap::with_capacity(edge_use.len());
-    for (&(a, b), &cnt) in &edge_use {
+    for &(a, b) in edge_use.keys() {
         if locked[a] && locked[b] {
             continue;
         }
@@ -661,19 +698,14 @@ fn simplify_group_qem(
         let pb = Vec3::from_array(positions[l2g[b] as usize]);
         let mut q = quadrics[a];
         q.add(&quadrics[b]);
-        let border_pen = if cnt == 1 { 4.0 } else { 1.0 };
         let (cost, keep_v) = if locked[a] {
-            (q.eval(pa) * border_pen, false)
+            (q.eval(pa), false)
         } else if locked[b] {
-            (q.eval(pb) * border_pen, true)
+            (q.eval(pb), true)
         } else {
             let ca = q.eval(pa);
             let cb = q.eval(pb);
-            if cb < ca {
-                (cb * border_pen, true)
-            } else {
-                (ca * border_pen, false)
-            }
+            if cb < ca { (cb, true) } else { (ca, false) }
         };
         let edge_len = pa.distance(pb) as f64;
         heap.push(CollapseCandidate {
@@ -761,6 +793,7 @@ fn simplify_group_qem(
 /// Voxel Clusters via spatial nearest-centroid grouping, matching UE `ClusterDAG.cpp:365-380`!).
 fn partition_clusters_into_groups(
     clusters: &[TempCluster],
+    welded: &[u32],
     indices_slice: &[usize],
 ) -> Vec<Vec<usize>> {
     let mut tri_ids = Vec::new();
@@ -774,7 +807,7 @@ fn partition_clusters_into_groups(
     }
     let mut groups = Vec::new();
     if !tri_ids.is_empty() {
-        groups.extend(group_tri_clusters(clusters, &tri_ids));
+        groups.extend(group_tri_clusters(clusters, &tri_ids, welded));
     }
     if !vox_ids.is_empty() {
         groups.extend(group_spatial_clusters(clusters, &vox_ids));
@@ -826,16 +859,24 @@ fn group_spatial_clusters(clusters: &[TempCluster], ids: &[usize]) -> Vec<Vec<us
     groups
 }
 
-fn group_tri_clusters(clusters: &[TempCluster], indices_slice: &[usize]) -> Vec<Vec<usize>> {
-    if indices_slice.len() <= 4 {
+fn group_tri_clusters(
+    clusters: &[TempCluster],
+    indices_slice: &[usize],
+    welded: &[u32],
+) -> Vec<Vec<usize>> {
+    // Larger static patches leave more interior vertices for the simplifier.
+    // Skinned/voxel groups keep the smaller bone and brick footprint.
+    let group_size = if welded.is_empty() { 4 } else { 16 };
+    let vertex = |v: u32| welded.get(v as usize).copied().unwrap_or(v);
+    if indices_slice.len() <= group_size {
         return vec![indices_slice.to_vec()];
     }
     let mut edge_to_clusters: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
     for (li, &ci) in indices_slice.iter().enumerate() {
         for &t in &clusters[ci].tris {
             for k in 0..3 {
-                let a = t[k];
-                let b = t[(k + 1) % 3];
+                let a = vertex(t[k]);
+                let b = vertex(t[(k + 1) % 3]);
                 let key = if a < b { (a, b) } else { (b, a) };
                 let list = edge_to_clusters.entry(key).or_default();
                 if list.last().copied() != Some(li) && !list.contains(&li) {
@@ -867,15 +908,16 @@ fn group_tri_clusters(clusters: &[TempCluster], indices_slice: &[usize]) -> Vec<
         }
         used[start] = true;
         let mut grp = vec![start];
-        while grp.len() < 4 {
-            let mut best: Option<(usize, u32)> = None;
-            for &member in &grp {
-                for (&nb, &w) in &adj[member] {
-                    if !used[nb] && best.is_none_or(|(_, bw)| w > bw) {
-                        best = Some((nb, w));
-                    }
-                }
+        let mut weights = HashMap::<usize, u32>::new();
+        while grp.len() < group_size {
+            for (&nb, &w) in &adj[*grp.last().unwrap()] {
+                *weights.entry(nb).or_default() += w;
             }
+            let best = weights
+                .iter()
+                .filter(|&(&nb, _)| !used[nb])
+                .map(|(&nb, &w)| (nb, w))
+                .max_by_key(|&(nb, w)| (w, std::cmp::Reverse(nb)));
             let picked = if let Some((nb, _)) = best {
                 Some(nb)
             } else {
@@ -2284,6 +2326,8 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
 
     // LOD 0: spatial Morton meshlet partition (`<= 64` verts, `<= 124` tris) + exact bone influences
     let lod0_parts = build_meshlets_from_tris(&mesh.positions, &lod0_tris);
+    let welded = simplification_vertices(mesh);
+    let qem_vertex = |v: u32| welded.get(v as usize).copied().unwrap_or(v);
     let mut cur_level_cluster_ids: Vec<usize> = Vec::with_capacity(lod0_parts.len());
     for (tris, sph, bc, be) in lod0_parts {
         let (bone_inf, bone_mask) = compute_tri_cluster_bone_influences(mesh, &tris);
@@ -2317,7 +2361,8 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
     // Unified UE `FClusterDAG::BuildDAG` + `ReduceGroup` loop!
     // Triangle clusters and Voxel clusters coexist in the SAME DAG levels and monotonically reduce to root!
     loop {
-        let grouped = partition_clusters_into_groups(&all_clusters, &cur_level_cluster_ids);
+        let grouped =
+            partition_clusters_into_groups(&all_clusters, &welded, &cur_level_cluster_ids);
         // For voxel-fallback meshes, keep reducing until the root itself is a compact Voxel Cluster!
         let all_are_voxels = cur_level_cluster_ids
             .iter()
@@ -2338,6 +2383,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                 for &cid in g_cids {
                     for &t in &all_clusters[cid].tris {
                         for v in t {
+                            let v = qem_vertex(v);
                             match vert_group_owner.get(&v) {
                                 None => {
                                     vert_group_owner.insert(v, g_tag);
@@ -2384,7 +2430,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                     combined_voxels.extend_from_slice(&cl.extra_voxels);
                     max_child_vox_size = max_child_vox_size.max(cl.voxel_size);
                 } else {
-                    combined_tris.extend_from_slice(&cl.tris);
+                    combined_tris.extend(cl.tris.iter().map(|tri| tri.map(qem_vertex)));
                 }
             }
             if !g_min_err.is_finite() {
@@ -2809,6 +2855,66 @@ mod tests {
     use super::*;
     use crate::foliage::FOLIAGE_BONE_COUNT;
     use crate::primitives;
+
+    #[test]
+    fn qem_reconnects_static_export_noise_without_welding_discontinuities() {
+        let mut mesh = primitives::unit_cube();
+        mesh.positions[..5].fill([1., 0., 0.]);
+        mesh.normals[..5].fill([0., 0., 1.]);
+        mesh.uvs[..5].fill([0., 0.]);
+        mesh.normals[1] = [0.0001, 0., 1.];
+        mesh.uvs[2] = [1., 0.];
+        mesh.normals[3] = [1., 0., 0.];
+        mesh.positions[4][1] = 1e-6;
+        assert_eq!(&simplification_vertices(&mesh)[..5], &[0, 0, 2, 3, 4]);
+        mesh.joints = vec![[0; 4]; mesh.positions.len()];
+        mesh.weights = vec![[1., 0., 0., 0.]; mesh.positions.len()];
+        assert!(simplification_vertices(&mesh).is_empty());
+    }
+
+    #[test]
+    fn qem_keeps_split_panel_coverage_and_still_reduces_interior() {
+        // Every adjoining strip duplicates the seam for UVs or normals. QEM
+        // point-to-plane error is zero even if an entire strip disappears.
+        let mut positions = vec![];
+        let mut faces = vec![];
+        for i in 0..24 {
+            let a = i as f32 * 0.125;
+            let b = a + 0.125;
+            let v = positions.len() as u32;
+            positions.extend([[a, 0., 0.], [b, 0., 0.], [b, 1., 0.], [a, 1., 0.]]);
+            faces.extend([[v, v + 1, v + 2], [v, v + 2, v + 3]]);
+        }
+        let (result, _) = simplify_group_qem(&positions, &faces, &HashSet::new(), 24);
+        assert_eq!(result.len(), faces.len(), "open panels lost triangles");
+        assert_eq!(result, faces);
+        // A connected planar grid has reducible vertices away from its perimeter.
+        positions.clear();
+        faces.clear();
+        for y in 0..=6 {
+            for x in 0..=6 {
+                let v = positions.len() as u32;
+                positions.push([x as f32, y as f32, 0.]);
+                if x < 6 && y < 6 {
+                    faces.extend([[v, v + 1, v + 8], [v, v + 8, v + 7]]);
+                }
+            }
+        }
+        let (result, _) = simplify_group_qem(&positions, &faces, &HashSet::new(), 48);
+        assert!(result.len() < faces.len());
+        let boundary = |tris: &[[u32; 3]]| {
+            let mut edges = HashSet::new();
+            for &[a, b, c] in tris {
+                for (v, w) in [(a, b), (b, c), (c, a)] {
+                    if !edges.remove(&(w, v)) {
+                        edges.insert((v, w));
+                    }
+                }
+            }
+            edges
+        };
+        assert_eq!(boundary(&result), boundary(&faces));
+    }
 
     #[test]
     fn unified_mixed_tri_voxel_dag_sggx_and_nanite_skinning_are_strictly_monotonic() {

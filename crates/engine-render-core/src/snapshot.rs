@@ -612,12 +612,41 @@ pub struct RenderSnapshot {
     pub delta_time_s: f32,
     pub camera: CameraSnapshot,
     pub prev_view_proj: Mat4,
-    pub items: Vec<ExtractedRenderItem>,
+    pub selected_entity: Option<EntityId>,
+    pub scene: RenderScene,
+}
+
+/// Render-facing data only. No ECS row addresses, archetype IDs or World references.
+#[derive(Clone)]
+pub struct RenderScene {
+    pub instances: Vec<ExtractedRenderItem>,
+    pub batches: Vec<RenderBatch>,
     pub lights: Vec<GpuLight>,
-    /// Explicit index into `lights[]` for the primary directional shadow caster (`u32::MAX` = none).
+    pub light_entities: Vec<EntityId>,
     pub primary_shadow_light_idx: u32,
     pub skin_matrices: Vec<Mat4>,
-    pub selected_entity: Option<EntityId>,
+}
+#[derive(Clone, Debug)]
+pub struct RenderBatch {
+    pub instances: std::ops::Range<usize>,
+    pub residency: ChunkResidency,
+}
+impl RenderScene {
+    pub fn instance_batches(&self) -> impl Iterator<Item = &[ExtractedRenderItem]> {
+        self.batches
+            .iter()
+            .map(|b| &self.instances[b.instances.clone()])
+    }
+}
+/// Optional typed ECS overrides, independent of gameplay tags and the spatial block.
+/// Setting mesh replaces an assembly for this entity only.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderComponent {
+    pub visible: Option<bool>,
+    pub mesh: Option<AssetId>,
+    pub material: Option<AssetId>,
+    pub tint: Option<[f32; 4]>,
+    pub cast_shadow: Option<bool>,
 }
 
 /// Deterministic spatial foliage wind-variant index shared by GPU skinning & CPU bone sockets.
@@ -634,463 +663,25 @@ pub fn foliage_wind_variant(world_pos: DVec3) -> usize {
 pub struct SnapshotBuffers {
     items: Vec<ExtractedRenderItem>,
     skin: Vec<Mat4>,
+    batches: Vec<RenderBatch>,
+    lights: Vec<GpuLight>,
+    light_entities: Vec<EntityId>,
 }
 
 impl RenderSnapshot {
     pub fn into_buffers(self) -> SnapshotBuffers {
         SnapshotBuffers {
-            items: self.items,
-            skin: self.skin_matrices,
+            items: self.scene.instances,
+            skin: self.scene.skin_matrices,
+            batches: self.scene.batches,
+            lights: self.scene.lights,
+            light_entities: self.scene.light_entities,
         }
     }
 }
 
-fn reuse_vec<T>(mut buffer: Vec<T>, needed: usize) -> Vec<T> {
-    buffer.clear();
-    // Release an outlier after a large population or residency drop.
-    if buffer.capacity() > needed.saturating_mul(4)
-        && buffer.capacity() * std::mem::size_of::<T>() > 4 * 1024 * 1024
-    {
-        return Vec::with_capacity(needed);
-    }
-    buffer.reserve(needed);
-    buffer
-}
-
-#[derive(Default)]
-pub struct ExtractionCache {
-    spare_items: Vec<ExtractedRenderItem>,
-    blocks: HashMap<engine_core::BlockId, StaticBlock>,
-    asset_revision: u64,
-    foliage_offsets: (Option<u32>, Option<u32>),
-    pub reused_items: usize,
-    /// Interpolated visual poses never feed back into simulation or movement.
-    pub display: HashMap<EntityId, (DVec3, glam::Quat)>,
-}
-
-impl ExtractionCache {
-    pub fn begin_frame(&mut self, buffers: SnapshotBuffers, skin_capacity: usize) -> Vec<Mat4> {
-        self.spare_items = buffers.items;
-        reuse_vec(buffers.skin, skin_capacity)
-    }
-}
-
-struct StaticBlock {
-    slot: u32,
-    version: u64,
-    residency: ChunkResidency,
-    used: bool,
-    items: Vec<ExtractedRenderItem>,
-}
-
-/// Extract an immutable `RenderSnapshot` from the chunked `World` at the end of a Game Thread tick.
-/// Converts all double-precision chunk positions to Camera-Relative float32 and packs Light Entities
-/// into 64B `GpuLight`s.
-#[allow(clippy::too_many_arguments)]
-pub fn extract_snapshot(
-    frame_index: u64,
-    delta_time_s: f32,
-    world: &World,
-    assets: &AssetRegistry,
-    camera: CameraSnapshot,
-    prev_view_proj: Mat4,
-    prev_world_models: &mut HashMap<EntityId, (DVec3, Mat4)>,
-    entity_skin_slices: &HashMap<EntityId, (u32, u32)>,
-    entity_prev_skin_slices: &HashMap<EntityId, (u32, u32)>,
-    foliage_skin_base: Option<u32>,
-    prev_foliage_skin_base: Option<u32>,
-    skin_matrices: Vec<Mat4>,
-    selected_entity: Option<EntityId>,
-) -> RenderSnapshot {
-    extract_snapshot_cached(
-        frame_index,
-        delta_time_s,
-        world,
-        assets,
-        camera,
-        prev_view_proj,
-        prev_world_models,
-        entity_skin_slices,
-        entity_prev_skin_slices,
-        foliage_skin_base,
-        prev_foliage_skin_base,
-        skin_matrices,
-        selected_entity,
-        &mut ExtractionCache::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn extract_snapshot_cached(
-    frame_index: u64,
-    delta_time_s: f32,
-    world: &World,
-    assets: &AssetRegistry,
-    camera: CameraSnapshot,
-    prev_view_proj: Mat4,
-    prev_world_models: &mut HashMap<EntityId, (DVec3, Mat4)>,
-    entity_skin_slices: &HashMap<EntityId, (u32, u32)>,
-    entity_prev_skin_slices: &HashMap<EntityId, (u32, u32)>,
-    foliage_skin_base: Option<u32>,
-    prev_foliage_skin_base: Option<u32>,
-    skin_matrices: Vec<Mat4>,
-    selected_entity: Option<EntityId>,
-    cache: &mut ExtractionCache,
-) -> RenderSnapshot {
-    let revision = assets.revision();
-    let offsets = (foliage_skin_base, prev_foliage_skin_base);
-    if cache.asset_revision != revision || cache.foliage_offsets != offsets {
-        cache.blocks.clear();
-        cache.asset_revision = revision;
-        cache.foliage_offsets = offsets;
-    }
-    cache.reused_items = 0;
-    prev_world_models.retain(|id, _| world.is_alive(*id));
-    let mut items = reuse_vec(
-        std::mem::take(&mut cache.spare_items),
-        world.last_streaming_stats.total_entities as usize,
-    );
-    let mut dir_lights: Vec<(GpuLight, bool)> = Vec::new();
-    let mut local_lights = Vec::new();
-    let mut mesh_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
-        HashMap::with_capacity(64);
-    let mut asm_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
-        HashMap::with_capacity(16);
-
-    world.for_each_block(|bid, chunk_origin, residency, authored| {
-        use engine_world::block_soa;
-        let header = world.arena.header(bid);
-        let start = items.len();
-        if authored
-            && let Some(block) = cache.blocks.get_mut(&bid)
-            && (block.slot, block.version, block.residency)
-                == (header.chunk_slot, header.version, residency)
-        {
-            block.used = true;
-            cache.reused_items += block.items.len();
-            // Preserve world-space bounds and orientation. Both motion-vector matrices use
-            // the current view origin, even across a floating-origin shift.
-            items.extend(block.items.iter().map(|cached| {
-                let mut item = cached.clone();
-                item.model.w_axis = (item.world_pos - camera.world_pos).as_vec3().extend(1.0);
-                item.prev_model = item.model;
-                item.bounds_center_rel = (item.bounds_center_world - camera.world_pos)
-                    .as_vec3()
-                    .to_array();
-                item
-            }));
-            return;
-        }
-        let bytes = world.arena.block_bytes(bid);
-        let mut cacheable = authored;
-        for i in 0..block_soa::block_count(bytes) {
-            let row = block_soa::read_row(bytes, i);
-            let display = cache.display.get(&row.id);
-            let (world_pos, rotation) = display.copied().unwrap_or_else(|| {
-                let pos = if header.chunk_slot == engine_world::world::PERSISTENT_CHUNK_SLOT {
-                    world.world_position(row.id).unwrap()
-                } else {
-                    chunk_origin + row.transform.pos().as_dvec3()
-                };
-                (pos, row.transform.rot())
-            });
-            cacheable &= !row
-                .tags
-                .intersects(EntityTags::LIGHT | EntityTags::MOVABLE | EntityTags::HAS_SKELETON);
-            // 1. Light Entities -> 64B GpuLight
-            if row.tags.contains(EntityTags::LIGHT)
-                && let Some(light) = world.lights.get(&row.id)
-            {
-                let rel_pos = (world_pos - camera.world_pos).as_vec3();
-                let aim_dir = (rotation * Vec3::NEG_Z).normalize_or_zero();
-                let (mut shape_params, range) = match light.kind {
-                    LightKind::Directional {
-                        angular_radius_deg,
-                        sky_fraction,
-                    } => ([angular_radius_deg, 0.0, sky_fraction, 0.0], 0.0),
-                    LightKind::Point { range, radius } => ([radius, 0.0, 0.0, 0.0], range),
-                    LightKind::Spot {
-                        range,
-                        inner_cone_deg,
-                        outer_cone_deg,
-                        radius,
-                    } => (
-                        [
-                            radius,
-                            inner_cone_deg.to_radians().cos(),
-                            outer_cone_deg.to_radians().cos(),
-                            0.0,
-                        ],
-                        range,
-                    ),
-                    LightKind::RectArea {
-                        width,
-                        height,
-                        range,
-                        two_sided,
-                    } => (
-                        [width, height, 0.0, if two_sided { 1.0 } else { 0.0 }],
-                        range,
-                    ),
-                    LightKind::DiskArea {
-                        radius,
-                        range,
-                        two_sided,
-                    } => ([radius, 0.0, 0.0, if two_sided { 1.0 } else { 0.0 }], range),
-                    LightKind::TubeArea {
-                        length,
-                        radius,
-                        range,
-                    } => ([radius, length, 0.0, 0.0], range),
-                    LightKind::Hemisphere { ground_color } => (
-                        [ground_color[0], ground_color[1], ground_color[2], 0.0],
-                        0.0,
-                    ),
-                };
-                // Integer flags in a float lane preserve the 64-byte light ABI.
-                if light.casts_shadows {
-                    shape_params[3] += 2.0;
-                }
-                let gpu_l = GpuLight {
-                    pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
-                    dir_and_type: [
-                        aim_dir.x,
-                        aim_dir.y,
-                        aim_dir.z,
-                        light.kind.type_code() as f32,
-                    ],
-                    color_and_power: [
-                        light.color[0],
-                        light.color[1],
-                        light.color[2],
-                        light.intensity,
-                    ],
-                    shape_params,
-                };
-                if matches!(light.kind, LightKind::Directional { .. }) {
-                    dir_lights.push((gpu_l, light.casts_shadows));
-                } else {
-                    local_lights.push(gpu_l);
-                }
-            }
-
-            // 2. Visible Renderable Entities -> ExtractedRenderItem (regular mesh OR GPU-native Nanite Assembly!)
-            if !row.tags.contains(EntityTags::VISIBLE) {
-                continue;
-            }
-            let asm_id = world
-                .assemblies()
-                .get(&row.id)
-                .copied()
-                .unwrap_or(AssetId::INVALID);
-            if !asm_id.is_valid() && !row.mesh.is_valid() {
-                continue;
-            }
-            let mesh_h = AssetHandle::<MeshAsset>::new(row.mesh);
-            let mat_h = AssetHandle::<MaterialAsset>::new(if row.material.is_valid() {
-                row.material
-            } else {
-                AssetId::INVALID
-            });
-            let Some((bounds_center, bounds_radius, has_joints)) = (if asm_id.is_valid() {
-                *asm_meta_cache.entry(asm_id).or_insert_with(|| {
-                    let asm = assets.get(
-                        AssetHandle::<engine_assets::NaniteAssemblyAsset>::new(asm_id),
-                    )?;
-                    let mut bmin = Vec3::splat(f32::INFINITY);
-                    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-                    // Even a rigid part may inherit a moving parent bone.
-                    let mut any_joints = asm.placements.iter().any(|p| p.bone_index != u32::MAX);
-                    let mut part_spheres: Vec<([f32; 3], f32, bool)> =
-                        Vec::with_capacity(asm.parts.len());
-                    for part in &asm.parts {
-                        if let Some(pm) = assets.get(part.mesh) {
-                            if !pm.joints.is_empty() {
-                                any_joints = true;
-                            }
-                            part_spheres.push((
-                                pm.bounds_center,
-                                pm.bounds_radius,
-                                !pm.joints.is_empty(),
-                            ));
-                        } else {
-                            part_spheres.push(([0.0; 3], 1.0, false));
-                        }
-                    }
-                    for pl in &asm.placements {
-                        if let Some(&(pc, pr, _)) = part_spheres.get(pl.part_index as usize) {
-                            let c = pl.local_transform.transform_point3(Vec3::from_array(pc));
-                            let sx = pl.local_transform.x_axis.truncate().length();
-                            let sy = pl.local_transform.y_axis.truncate().length();
-                            let sz = pl.local_transform.z_axis.truncate().length();
-                            let r = pr * sx.max(sy).max(sz).max(0.01);
-                            bmin = bmin.min(c - Vec3::splat(r));
-                            bmax = bmax.max(c + Vec3::splat(r));
-                        }
-                    }
-                    let (bc, br) = if bmax.x >= bmin.x {
-                        let c = 0.5 * (bmin + bmax);
-                        let r = (0.5 * (bmax - bmin)).length().max(asm.bounds_radius);
-                        (c.to_array(), r)
-                    } else {
-                        (
-                            [0.0, asm.bounds_radius * 0.5, 0.0],
-                            asm.bounds_radius.max(1.0),
-                        )
-                    };
-                    Some((bc, br, any_joints))
-                })
-            } else {
-                *mesh_meta_cache.entry(row.mesh).or_insert_with(|| {
-                    assets
-                        .get(mesh_h)
-                        .map(|m| (m.bounds_center, m.bounds_radius, !m.joints.is_empty()))
-                })
-            }) else {
-                continue;
-            };
-
-            let model = Mat4::from_scale_rotation_translation(
-                row.transform.scl(),
-                rotation,
-                (world_pos - camera.world_pos).as_vec3(),
-            );
-            const DYNAMIC_MASK: EntityTags = EntityTags(
-                EntityTags::MOVABLE.0
-                    | EntityTags::PHYSICS_ACTIVE.0
-                    | EntityTags::DYNAMIC_BODY.0
-                    | EntityTags::KINEMATIC.0,
-            );
-            let is_dynamic_transform = display.is_some()
-                || row.tags.intersects(DYNAMIC_MASK)
-                || entity_skin_slices.contains_key(&row.id)
-                || world.bone_attachments.contains_key(&row.id);
-            let mut motion_valid = true;
-            let prev_model = if is_dynamic_transform {
-                let pm = prev_world_models
-                    .get(&row.id)
-                    .map(|(prev_wp, prev_rot_scl)| {
-                        let rel = (*prev_wp - camera.world_pos).as_vec3();
-                        Mat4::from_translation(rel) * *prev_rot_scl
-                    })
-                    .unwrap_or_else(|| {
-                        motion_valid = false;
-                        model
-                    });
-                let rot_scl = Mat4::from_scale_rotation_translation(
-                    row.transform.scl(),
-                    rotation,
-                    Vec3::ZERO,
-                );
-                prev_world_models.insert(row.id, (world_pos, rot_scl));
-                pm
-            } else {
-                // Static world transform: `prev_vp` is already rebased to current camera-relative space,
-                // so `prev_vp * model` equals `prev_vp_old * model_old` identically without 26k HashMap ops!
-                model
-            };
-
-            // Assign either Character UAF dual-frame skin slice OR 12-Bone Foliage Nanite Skin slice (zero WPO!)
-            let (skin_offset, prev_skin_offset, skin_count) =
-                if let Some(&(off, cnt)) = entity_skin_slices.get(&row.id) {
-                    let prev_off = entity_prev_skin_slices
-                        .get(&row.id)
-                        .filter(|&&(_, pc)| pc == cnt)
-                        .map(|&(po, _)| po)
-                        .unwrap_or_else(|| {
-                            motion_valid = false;
-                            off
-                        });
-                    (off, prev_off, cnt)
-                } else if let Some(base) = foliage_skin_base
-                    && has_joints
-                    && (row.tags.contains(EntityTags::WIND_ANIMATED)
-                        || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
-                {
-                    let variant = foliage_wind_variant(world_pos);
-                    let rel_off = (variant * FOLIAGE_BONE_COUNT) as u32;
-                    let curr_off = base + rel_off;
-                    let prev_off = prev_foliage_skin_base
-                        .map(|pb| pb + rel_off)
-                        .unwrap_or_else(|| {
-                            motion_valid = false;
-                            curr_off
-                        });
-                    (curr_off, prev_off, FOLIAGE_BONE_COUNT as u32)
-                } else {
-                    (u32::MAX, u32::MAX, 0)
-                };
-
-            // Exact world & camera-relative bounding sphere for GPU-driven culling + persistent GPUScene diffing!
-            let scl = row.transform.scl();
-            let max_scl = scl.x.abs().max(scl.y.abs()).max(scl.z.abs()).max(0.01);
-            let rot_scl_mat = Mat4::from_scale_rotation_translation(scl, rotation, Vec3::ZERO);
-            let bounds_offset_w = rot_scl_mat.transform_point3(Vec3::from_array(bounds_center));
-            let bounds_center_world = world_pos + bounds_offset_w.as_dvec3();
-            let center_rel = (bounds_center_world - camera.world_pos).as_vec3();
-            let world_radius = (bounds_radius * max_scl).max(row.bounds[3]);
-
-            items.push(ExtractedRenderItem {
-                entity: row.id,
-                mesh: mesh_h,
-                material: mat_h,
-                assembly: asm_id,
-                tags: row.tags,
-                model,
-                prev_model,
-                motion_valid,
-                tint: row.tint,
-                skin_offset,
-                prev_skin_offset,
-                skin_count,
-                residency,
-                bounds_center_rel: center_rel.to_array(),
-                bounds_radius: world_radius,
-                world_pos,
-                bounds_center_world,
-                is_dynamic_transform,
-            });
-        }
-        if cacheable && !items[start..].iter().any(|item| item.is_dynamic_transform) {
-            cache.blocks.insert(
-                bid,
-                StaticBlock {
-                    slot: header.chunk_slot,
-                    version: header.version,
-                    residency,
-                    used: true,
-                    items: items[start..].to_vec(),
-                },
-            );
-        }
-    });
-    cache
-        .blocks
-        .retain(|_, block| std::mem::take(&mut block.used));
-
-    // Explicit shadow-casting light index (zero `"sun"` string heuristics!)
-    let mut primary_shadow_light_idx = u32::MAX;
-    let mut lights = Vec::with_capacity(dir_lights.len() + local_lights.len());
-    for (gpu_l, casts_shadows) in dir_lights {
-        if casts_shadows && primary_shadow_light_idx == u32::MAX {
-            primary_shadow_light_idx = lights.len() as u32;
-        }
-        lights.push(gpu_l);
-    }
-    lights.extend(local_lights);
-
-    RenderSnapshot {
-        frame_index,
-        delta_time_s,
-        camera,
-        prev_view_proj,
-        items,
-        lights,
-        primary_shadow_light_idx,
-        skin_matrices,
-        selected_entity,
-    }
-}
+mod extract;
+pub use extract::{ExtractionCache, extract_snapshot, extract_snapshot_cached};
 
 #[allow(clippy::too_many_arguments)]
 pub fn encode_material_gpu(
@@ -1264,13 +855,13 @@ mod tests {
             )
         };
         let first = extract(&world, old.clone(), &HashMap::new());
-        assert!(!first.items[0].motion_valid);
+        assert!(!first.scene.instances[0].motion_valid);
         world.set_world_transform(id, pos + DVec3::X * 0.25, Quat::IDENTITY, None);
         let mut cam = old.clone();
         cam.world_pos.x += 0.125;
         cam.jitter_ndc = [0.0002, -0.0005];
         let frame = extract(&world, cam.clone(), &HashMap::from([(id, (1, 1))]));
-        let item = &frame.items[0];
+        let item = &frame.scene.instances[0];
         assert!(item.motion_valid);
         let vertex = Vec3::new(0.15, 0.3, 0.).extend(1.);
         let uv = |p: glam::Vec4| p.truncate().truncate() / p.w * 0.5 + 0.5;
@@ -1278,23 +869,90 @@ mod tests {
         let current = uv(cam.proj_matrix_reverse_z()
             * cam.view_matrix()
             * item.model
-            * frame.skin_matrices[item.skin_offset as usize]
+            * frame.scene.skin_matrices[item.skin_offset as usize]
             * vertex);
         let previous = uv(frame.prev_view_proj
             * item.prev_model
-            * frame.skin_matrices[item.prev_skin_offset as usize]
+            * frame.scene.skin_matrices[item.prev_skin_offset as usize]
             * vertex);
         let velocity = current + jitter(&cam) - previous;
         let reprojected = current - velocity + jitter(&cam) - jitter(&old);
         let expected = uv(old.proj_matrix_reverse_z()
             * old.view_matrix()
-            * first.items[0].model
-            * first.skin_matrices[0]
+            * first.scene.instances[0].model
+            * first.scene.skin_matrices[0]
             * vertex);
         assert!(reprojected.abs_diff_eq(expected, 1e-6));
         assert!(velocity.x > 0. && velocity.y < 0.);
         let changed = extract(&world, cam, &HashMap::from([(id, (1, 2))]));
-        assert!(!changed.items[0].motion_valid);
+        assert!(!changed.scene.instances[0].motion_valid);
+    }
+
+    #[test]
+    fn ecs_projection_replaces_cached_geometry_and_lights_without_aliasing() {
+        let assets = AssetRegistry::new();
+        let mesh = assets.insert_named("source", primitives::unit_cube());
+        let other = assets.insert_named("override", primitives::unit_cube());
+        let mut w = World::new(Default::default(), 1).unwrap();
+        w.register_chunk_blueprint(engine_world::ChunkBlueprint {
+            detail_entities: vec![EntitySpawnDesc {
+                mesh: mesh.id,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        w.update_streaming(DVec3::ZERO).unwrap();
+        let mut cache = ExtractionCache::default();
+        let mut capture = |world: &World| {
+            extract_snapshot_cached(
+                1,
+                0.016,
+                world,
+                &assets,
+                test_camera(),
+                Mat4::IDENTITY,
+                &mut HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                None,
+                vec![],
+                None,
+                &mut cache,
+            )
+            .scene
+        };
+        let original = capture(&w);
+        let id = original.instances[0].entity;
+        w.insert_component(
+            id,
+            RenderComponent {
+                mesh: Some(other.id),
+                cast_shadow: Some(true),
+                ..Default::default()
+            },
+        );
+        w.insert_component(
+            id,
+            engine_world::LightComponent::point([1.; 3], 3., 20., 0.2),
+        );
+        let replaced = capture(&w);
+        assert_eq!(replaced.instance_batches().flatten().count(), 1);
+        assert_eq!(replaced.instances[0].mesh.id, other.id);
+        assert!(replaced.instances[0].tags.contains(EntityTags::CAST_SHADOW));
+        assert!(!replaced.instances[0].motion_valid);
+        assert_eq!(replaced.light_entities, [id]);
+        w.component_mut::<RenderComponent>(id).unwrap().visible = Some(false);
+        assert!(capture(&w).instances.is_empty());
+        w.remove_component::<engine_world::LightComponent>(id);
+        w.remove_component::<RenderComponent>(id);
+        let restored = capture(&w);
+        assert_eq!(restored.instances[0].mesh.id, mesh.id);
+        assert!(restored.lights.is_empty());
+        assert_eq!(original.instances[0].mesh.id, mesh.id);
+        assert_eq!(replaced.lights[0].color_and_power[3], 3.);
+        assert!(!restored.instances[0].motion_valid);
+        assert!(capture(&w).instances[0].motion_valid);
     }
 
     #[test]
@@ -1332,9 +990,9 @@ mod tests {
                 None,
                 cache,
             );
-            assert_eq!(frame.items.len(), 1);
-            let first = frame.items[0].clone();
-            let ptr = frame.skin_matrices.as_ptr();
+            assert_eq!(frame.scene.instances.len(), 1);
+            let first = frame.scene.instances[0].clone();
+            let ptr = frame.scene.skin_matrices.as_ptr();
             let skin = cache.begin_frame(frame.into_buffers(), 1);
             assert!(skin.is_empty());
             assert_eq!(ptr, skin.as_ptr());
@@ -1476,11 +1134,11 @@ mod tests {
             None,
         );
         assert_eq!(
-            snap.items.len(),
+            snap.scene.instances.len(),
             2,
             "2 assembly entities must emit 2 items (zero flattening!)"
         );
-        for item in &snap.items {
+        for item in &snap.scene.instances {
             assert_eq!(item.assembly, asm_h.id);
             assert_ne!(item.skin_offset, u32::MAX);
             assert_eq!(item.skin_count as usize, FOLIAGE_BONE_COUNT);
@@ -1511,8 +1169,8 @@ mod tests {
             vec![Mat4::IDENTITY; count * 2],
             None,
         );
-        assert_eq!(rigid.items.len(), 2);
-        for item in &rigid.items {
+        assert_eq!(rigid.scene.instances.len(), 2);
+        for item in &rigid.scene.instances {
             assert_eq!(item.skin_count as usize, FOLIAGE_BONE_COUNT);
             assert_eq!(item.prev_skin_offset, item.skin_offset + count as u32);
         }

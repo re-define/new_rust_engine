@@ -47,7 +47,7 @@ pub use snapshot::{
     GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR,
     INST_FLAG_CLUSTER_LOD, INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE,
     INST_FLAG_VSM_STATIC_SKIN, INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG,
-    RenderSnapshot, cluster_args, extract_snapshot,
+    RenderBatch, RenderComponent, RenderScene, RenderSnapshot, cluster_args, extract_snapshot,
 };
 pub use streaming::{GpuStreamStats, GpuTransferStaging};
 pub use virtual_texture::{

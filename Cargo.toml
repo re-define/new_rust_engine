@@ -21,10 +21,7 @@ members = [
     "crates/engine-runtime",
     "crates/engine-ui",
     "scenes/shared",
-    "scenes/kovir",
-    "scenes/skybridge",
-    "scenes/mover-lab",
-    "scenes/citadel",
+    "scenes/highpass",
     "apps/citadel-studio",
 ]
 

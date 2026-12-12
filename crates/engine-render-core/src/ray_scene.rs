@@ -46,7 +46,7 @@ impl RayScene {
         slot.resources = BuildResources::default();
         let mut missing = BTreeSet::new();
         let mut animated = Vec::new();
-        let mut placements = Vec::with_capacity(snapshot.items.len());
+        let mut placements = Vec::with_capacity(snapshot.scene.instances.len());
         let mut place = |id: AssetId, model: Mat4| {
             if !id.is_valid() || !model.is_finite() || model.determinant().abs() < 1e-12 {
                 return;
@@ -56,7 +56,7 @@ impl RayScene {
             }
             placements.push((id, model));
         };
-        for item in &snapshot.items {
+        for item in snapshot.scene.instance_batches().flatten() {
             if !item.tags.contains(EntityTags::CAST_SHADOW) {
                 continue;
             }
@@ -68,6 +68,7 @@ impl RayScene {
                         if let Some(part) = assembly.parts.get(p.part_index as usize) {
                             let bone = if p.bone_index < item.skin_count {
                                 snapshot
+                                    .scene
                                     .skin_matrices
                                     .get((item.skin_offset + p.bone_index) as usize)
                                     .copied()
@@ -85,6 +86,7 @@ impl RayScene {
                     .intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
                 && item.skin_offset as usize + item.skin_count as usize
                     <= snapshot
+                        .scene
                         .skin_matrices
                         .len()
                         .min(crate::GpuSceneCache::MAX_SKIN_MATRICES)

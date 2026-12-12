@@ -50,15 +50,36 @@ pub struct SweepHit {
     pub hit_entity: Option<EntityId>,
 }
 
+/// A child may have one inbound spherical joint. Anchor positions are body-local.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointLink {
+    pub parent: EntityId,
+    pub parent_anchor: Vec3,
+    pub child_anchor: Vec3,
+    pub angular_limit: Option<f32>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct JointDrive {
+    pub child: EntityId,
+    pub relative_rotation: Quat,
+    pub stiffness: f32,
+    pub damping: f32,
+}
+
 /// Written by Game Thread at end of Frame N -> consumed by Physics Thread for Frame N+1 step.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicsInputBuffer {
+    pub joints: Vec<(EntityId, JointLink)>,
+    pub remove_joints: Vec<EntityId>,
+    pub drives: Vec<JointDrive>,
     pub spawn_bodies: Vec<PhysicsBodySpawn>,
     pub remove_bodies: Vec<EntityId>,
     pub kinematic_targets: Vec<(EntityId, DVec3, Quat)>,
     pub impulses: Vec<(EntityId, Vec3)>,
     /// Hard-reset teleports `(entity, world_pos)` when a dynamic body/character falls into an abyss.
     pub teleports: Vec<(EntityId, DVec3)>,
+    /// Bone and owning actor, so a controller can exclude its own bone proxies.
+    pub bone_owners: Vec<(EntityId, EntityId)>,
     /// Optional per-entity collision group bitmasks `(entity, memberships, filter)`.
     pub collision_filters: Vec<(EntityId, u32, u32)>,
     /// Optional generic trigger impulse zones `(trigger_entity, velocity_impulse)`.
@@ -69,11 +90,15 @@ pub struct PhysicsInputBuffer {
 
 impl PhysicsInputBuffer {
     pub fn clear(&mut self) {
+        self.joints.clear();
+        self.remove_joints.clear();
+        self.drives.clear();
         self.spawn_bodies.clear();
         self.remove_bodies.clear();
         self.kinematic_targets.clear();
         self.impulses.clear();
         self.teleports.clear();
+        self.bone_owners.clear();
         self.collision_filters.clear();
         self.trigger_zones.clear();
         self.viewer_origin = None;
@@ -85,6 +110,7 @@ impl PhysicsInputBuffer {
 #[derive(Clone, Default)]
 pub struct PhysicsOutputBuffer {
     pub dynamic_transforms: Vec<(EntityId, DVec3, Quat, Vec3)>,
+    pub angular_velocities: Vec<Vec3>,
     /// Poses immediately before the final solver step, aligned with dynamic_transforms.
     pub previous_dynamic: Vec<(DVec3, Quat)>,
     pub contacts: Vec<ContactEvent>,
@@ -95,13 +121,16 @@ pub struct PhysicsOutputBuffer {
     /// Exact fixed-step render interpolation factor `accumulator / fixed_dt` in `[0, 1)`.
     pub interpolation_alpha: f32,
     pub substeps_executed: u32,
+    pub joint_count: u32,
     pub active_body_count: u32,
     pub sleeping_body_count: u32,
     /// Current chunk-quantized LWC floating origin used by the physics solver.
     pub physics_origin: DVec3,
     pub step_ms: f32,
-    /// CPU time spent cloning an immutable query snapshot. Zero on reuse.
+    /// CPU time spent building or refitting an immutable query snapshot. Zero on reuse.
     pub query_clone_ms: f32,
+    /// None on a full rebuild or an unchanged snapshot, otherwise the refit count.
+    pub refitted_colliders: Option<usize>,
 }
 
 impl std::fmt::Debug for PhysicsOutputBuffer {
@@ -139,6 +168,8 @@ impl PhysicsOutputBuffer {
     pub fn clear(&mut self) {
         self.dynamic_transforms.clear();
         self.previous_dynamic.clear();
+        self.angular_velocities.clear();
+        self.refitted_colliders = None;
         self.contacts.clear();
         self.trigger_events.clear();
         self.query_snapshot = None;
@@ -147,7 +178,31 @@ impl PhysicsOutputBuffer {
 }
 
 /// Read-only spatial query view consumed by Mover 2.0 & FootIK for deterministic Sweep & Slide adjudication.
-pub trait PhysicsSceneQuery: Send + Sync {
+pub trait PhysicsSceneQuery: std::any::Any + Send + Sync {
+    /// Direction is normalized here. TOI is distance in meters.
+    fn raycast(
+        &self,
+        origin: DVec3,
+        direction: Vec3,
+        max_dist: f32,
+        ignore: Option<EntityId>,
+    ) -> Option<SweepHit>;
+    fn overlap_sphere(
+        &self,
+        origin: DVec3,
+        radius: f32,
+        ignore: Option<EntityId>,
+        hits: &mut Vec<EntityId>,
+    );
+    fn sweep_sphere(
+        &self,
+        origin: DVec3,
+        radius: f32,
+        delta: Vec3,
+        ignore: Option<EntityId>,
+    ) -> Option<SweepHit> {
+        self.sweep_capsule(origin, 0., radius, delta, ignore)
+    }
     /// Support and spring surfaces are queried by character controllers.
     fn surface_impulse(&self, _entity: EntityId) -> Option<Vec3> {
         None
@@ -171,7 +226,10 @@ pub trait PhysicsSceneQuery: Send + Sync {
         origin: DVec3,
         max_dist: f32,
         ignore: Option<EntityId>,
-    ) -> Option<SweepHit>;
+    ) -> Option<SweepHit> {
+        self.raycast(origin, Vec3::NEG_Y, max_dist, ignore)
+    }
+    /// TOI is a fraction of delta.
     fn sweep_capsule(
         &self,
         origin: DVec3,

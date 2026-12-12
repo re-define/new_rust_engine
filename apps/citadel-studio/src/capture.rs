@@ -402,14 +402,14 @@ pub(super) fn run_video_capture(
 }
 
 #[test]
-#[ignore = "requires Vulkan and the mover-lab scene assets"]
+#[ignore = "requires Vulkan and the highpass scene assets"]
 fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
     use engine_render_core::{
         DenoiseMode,
         modules::{ParticleMode, RenderOptions},
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scene = packages::catalog()?.open(root.join("scenes/mover-lab"))?;
+    let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
         size: [642, 362], // include partially covered probe tiles
         npcs: 1,
@@ -460,5 +460,129 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
         "Mean absolute RGB delta (8-bit) {raw:.4} -> {filtered:.4} -> {bypass:.4} -> {restored:.4}"
     );
     assert!(filtered.max(restored) < raw.min(bypass));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Highpass assets"]
+fn highpass_streaming_round_trip() -> Result<()> {
+    use engine_runtime::{AgentActivity, BoneCollider};
+    use glam::DVec3;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
+    let run = packages::StudioRun {
+        size: [480, 270],
+        npcs: 36,
+        render: Default::default(),
+    };
+    let (mut engine, mut lights) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    let cel = lights.update_day_night(&mut engine.world, engine.hour_override, false, 0.);
+    let cam = make_camera(
+        scene.camera(),
+        scene.sample_camera(0.),
+        run.size,
+        run.size,
+        0.,
+        &cel,
+        [0.; 2],
+    );
+    let actor = engine.npcs[0].entity;
+    let mut events = [0usize; 6];
+    let mut max_joints = 0;
+    let mut refits = 0;
+    for i in 0..365 {
+        let out = engine.step_frame(cam.clone(), 1. / 30., i == 364, None, cel.phase)?;
+        let state = engine.agent(actor).unwrap();
+        assert!(state.mover.state.position.is_finite());
+        let e = &state.mover.events;
+        for (n, hit) in [e.jump == 1, e.jump == 2, e.vault_started, e.landed]
+            .into_iter()
+            .enumerate()
+        {
+            events[n] += usize::from(hit);
+        }
+        events[4] += out.contacts_this_frame;
+        events[5] += engine.world.last_streaming_stats.migrations_this_frame as usize;
+        max_joints = max_joints.max(engine.physics_output().joint_count);
+        refits += usize::from(engine.physics_output().refitted_colliders.is_some());
+        if i == 364 {
+            let image = out.rgba8.unwrap();
+            assert!(image.chunks_exact(4).any(|px| px[0] > 40));
+        }
+    }
+    println!(
+        "Highpass movement, contacts and migrations {events:?} joints {max_joints} refits {refits} position {:?}",
+        engine.agent(actor).unwrap().mover.state.position
+    );
+    assert!(events.iter().all(|n| *n > 0));
+    let position = engine.agent(actor).unwrap().mover.state.position;
+    assert!(
+        position.z > 20. && position.y.abs() < 0.2,
+        "agent failed to clear the final obstacle: {position:?}"
+    );
+    assert_eq!(max_joints, 3);
+    assert!(refits > 0);
+    // Every courier that started before the three obstacles must get through,
+    // even if a predecessor or a rolling body prevented a vault.
+    for _ in 0..175 {
+        engine.step_frame(cam.clone(), 1. / 30., false, None, cel.phase)?;
+    }
+    let blocked: Vec<_> = engine
+        .npcs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, npc)| {
+            let p = npc.mover.state.position;
+            (p.z <= 18.).then_some((index, p))
+        })
+        .collect();
+    assert!(blocked.is_empty(), "blocked couriers {blocked:?}");
+    let mut far = cam.clone();
+    far.world_pos = DVec3::Z * 370.;
+    for (view, extra, active) in [
+        (&far, false, false),
+        (&far, true, true),
+        (&far, false, false),
+        (&cam, false, true),
+    ] {
+        let centers = if extra { vec![DVec3::ZERO] } else { vec![] };
+        engine.world.set_simulation_origins(&centers)?;
+        for _ in 0..20 {
+            engine.step_frame(view.clone(), 1. / 60., false, None, cel.phase)?;
+        }
+        assert_eq!(
+            engine
+                .world
+                .component::<AgentActivity>(actor)
+                .unwrap()
+                .active,
+            active
+        );
+        assert_eq!(
+            engine.physics_output().joint_count,
+            if active { 3 } else { 2 }
+        );
+        assert_eq!(engine.world.query::<BoneCollider>().count(), 2);
+        assert_eq!(engine.npcs.len(), 36);
+        assert!(
+            engine
+                .agent(actor)
+                .unwrap()
+                .uaf
+                .palette
+                .iter()
+                .all(|m| m.is_finite())
+        );
+    }
+    let parts: Vec<_> = engine.world.scene_graph.children(actor).collect();
+    assert_eq!(parts.len(), 3);
+    engine.world.despawn(actor);
+    for _ in 0..3 {
+        engine.step_frame(cam.clone(), 1. / 60., false, None, cel.phase)?;
+    }
+    assert!(engine.agent(actor).is_none());
+    assert!(parts.iter().all(|id| !engine.world.is_alive(*id)));
+    assert_eq!(engine.world.query::<BoneCollider>().count(), 0);
+    assert_eq!(engine.physics_output().joint_count, 2);
     Ok(())
 }

@@ -58,7 +58,9 @@ impl PhysicsThread {
 
     /// Return a previously consumed `PhysicsOutputBuffer` so its `Vec` allocations are recycled cleanly.
     pub fn recycle_output(&mut self, mut buf: PhysicsOutputBuffer) {
+        let old = buf.query_snapshot.take();
         buf.clear();
+        buf.query_snapshot = old;
         self.recycled_out = Some(buf);
     }
 
@@ -106,6 +108,50 @@ mod tests {
     use engine_assets::ColliderShape;
     use engine_core::EntityId;
     use glam::{DVec3, Quat, Vec3};
+
+    #[test]
+    fn recycled_query_refits_exclusive_buffers_and_preserves_pinned_readers() {
+        let mut physics = PhysicsThread::spawn(RapierBackend::new()).unwrap();
+        let mut input = PhysicsInputBuffer::default();
+        let actor = EntityId::new(3, 4);
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: actor,
+            kind: BodyKind::Dynamic,
+            position: DVec3::ZERO,
+            rotation: Quat::IDENTITY,
+            shape: ColliderShape::Sphere { radius: 0.25 },
+            mass: 1.,
+            friction: 0.,
+            restitution: 0.,
+            linear_velocity: Vec3::X * 6.,
+            angular_velocity: Vec3::Y,
+        });
+        physics.submit_step(input, 0.).unwrap();
+        let first = physics.collect_previous_output().unwrap();
+        let pinned = first.query_snapshot.clone().unwrap();
+        physics.recycle_output(first);
+        physics.submit_step(Default::default(), 1. / 60.).unwrap();
+        let second = physics.collect_previous_output().unwrap();
+        assert_eq!(second.refitted_colliders, None);
+        physics.recycle_output(second);
+        physics.submit_step(Default::default(), 1. / 60.).unwrap();
+        let third = physics.collect_previous_output().unwrap();
+        assert_eq!(third.refitted_colliders, Some(1));
+        let q = third.query_snapshot.unwrap();
+        let start = -DVec3::X;
+        let old = pinned.raycast(start, Vec3::X * 2., 2., None).unwrap();
+        let new = q.raycast(start, Vec3::X, 2., None).unwrap();
+        assert!((old.toi - 0.75).abs() < 0.001 && new.toi > 0.94);
+        assert!(q.raycast(start, Vec3::X, 2., Some(actor)).is_none());
+        assert!(q.raycast(start, Vec3::ZERO, 2., None).is_none());
+        let mut hits = vec![];
+        q.overlap_sphere(DVec3::X * 0.4, 0.01, None, &mut hits);
+        assert_eq!(hits, [actor]);
+        q.overlap_sphere(DVec3::X * 0.4, 0.01, Some(actor), &mut hits);
+        assert!(hits.is_empty());
+        assert!(q.sweep_sphere(start, 0.1, Vec3::X * 2., None).unwrap().toi < 0.45);
+        assert!(third.angular_velocities[0].y > 0.);
+    }
 
     #[test]
     fn interpolation_uses_final_substep_and_resets_on_teleport() {

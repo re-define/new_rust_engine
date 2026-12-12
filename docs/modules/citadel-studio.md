@@ -1,0 +1,33 @@
+# citadel-studio · 程序入口、交互与离屏验证
+
+[运行手册索引](../modules.md) · [包清单](../../apps/citadel-studio/Cargo.toml) · [场景验证](../highpass.md)
+
+## 输入与输出
+
+`main.rs` 接收启动参数。`cli.rs` 在创建 Vulkan 设备之前检查模式、尺寸和参数组合。Studio 是工作区的组装入口，注册场景构建器，决定运行交互视口、基准、审计、视频还是烘焙。
+
+## 执行顺序
+
+1. `packages::catalog` 链接 Highpass。按名称、目录或 scene.json 路径解析清单。`--list-scenes` 只读取清单。`StudioRun` 提供尺寸、NPC 数量和渲染设置，场景再覆盖本身的流送配置。
+2. 交互路径建立 UI 与游戏线程的桥接，处理输入、切换巡游并驱动相机。离屏路径通过 `load_offscreen` 创建无交换链运行时，仍需要 Vulkan 和当前后端支持的设备能力。
+3. 基准逐帧采样镜头并汇总 CPU 阶段、动画状态、页表和 GPU 批次。`gpu_report.rs` 导出时间戳结果，重叠模式用于分析实际提交。帧数决定相机路径采样密度。
+4. 闪烁审计在固定机位预热后采集 16 帧并输出热力图。视频路径先等待流送趋稳，再以设定帧率回读并编码。烘焙路径只处理发现的场景使用的派生资源。
+
+## 调用关系与源码
+
+| 方向 | 工作区包 |
+| --- | --- |
+| 直接依赖 | [engine-assets](engine-assets.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-ui](engine-ui.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
+| 上层使用者 | 应用入口或独立调用方 |
+
+[main.rs](../../apps/citadel-studio/src/main.rs) · [cli.rs](../../apps/citadel-studio/src/cli.rs) · [packages.rs](../../apps/citadel-studio/src/packages.rs) · [interactive.rs](../../apps/citadel-studio/src/interactive.rs) · [benchmark.rs](../../apps/citadel-studio/src/benchmark.rs) · [gpu_report.rs](../../apps/citadel-studio/src/gpu_report.rs) · [capture.rs](../../apps/citadel-studio/src/capture.rs) · [camera.rs](../../apps/citadel-studio/src/camera.rs) · [video.rs](../../apps/citadel-studio/src/video.rs) · [bake.rs](../../apps/citadel-studio/src/bake.rs)
+
+## 排查和验证
+
+基准吞吐不含录制编码成本。比较测试时固定分辨率、驱动、阴影后端、缓存状态和采样长度。切换模式后检查实际选中的算法和设备特性。
+
+先运行 `--list-scenes` 确认只发现 Highpass，再执行清单测试及 `cargo test --locked -p citadel-studio -- --ignored --test-threads=1`。两项硬件测试分别覆盖 GI 与场景生命周期。
+
+```powershell
+cargo test --locked -p citadel-studio
+```

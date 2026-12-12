@@ -11,172 +11,12 @@ use std::{
 pub trait Component: Send + Sync + 'static {}
 impl<T: Send + Sync + 'static> Component for T {}
 
-struct Store<T> {
-    index: HashMap<EntityId, usize>,
-    dense: Vec<(EntityId, T)>,
-}
-impl<T> Store<T> {
-    fn insert(&mut self, id: EntityId, value: T) {
-        if let Some(&i) = self.index.get(&id) {
-            self.dense[i].1 = value;
-        } else {
-            self.index.insert(id, self.dense.len());
-            self.dense.push((id, value));
-        }
-    }
-    fn get(&self, id: EntityId) -> Option<&T> {
-        Some(&self.dense[*self.index.get(&id)?].1)
-    }
-    fn remove(&mut self, id: EntityId) -> Option<T> {
-        let i = self.index.remove(&id)?;
-        let (_, value) = self.dense.swap_remove(i);
-        if let Some((moved, _)) = self.dense.get(i) {
-            *self.index.get_mut(moved).unwrap() = i;
-        }
-        Some(value)
-    }
-}
-
-trait ErasedStore: Any + Send + Sync {
-    fn erase(&mut self, id: EntityId);
-}
-impl<T: Component> ErasedStore for Store<T> {
-    fn erase(&mut self, id: EntityId) {
-        self.remove(id);
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct Components {
-    stores: HashMap<TypeId, Box<dyn ErasedStore>>,
-    // Most streamed entities have no extra components. Their retirement
-    // should not visit every registered store.
-    counts: HashMap<EntityId, usize>,
-}
-impl Components {
-    fn store<T: Component>(&self) -> Option<&Store<T>> {
-        let store: &dyn Any = self.stores.get(&TypeId::of::<T>())?.as_ref();
-        store.downcast_ref()
-    }
-    fn store_mut<T: Component>(&mut self) -> Option<&mut Store<T>> {
-        let store: &mut dyn Any = self.stores.get_mut(&TypeId::of::<T>())?.as_mut();
-        store.downcast_mut()
-    }
-    pub(crate) fn clear_entity(&mut self, id: EntityId) {
-        if self.counts.remove(&id).is_some() {
-            for store in self.stores.values_mut() {
-                store.erase(id);
-            }
-        }
-    }
-}
+mod archetype;
+pub(crate) use archetype::Components;
+mod schedule;
+pub use schedule::Schedule;
 
 impl World {
-    /// Replacing a value keeps its dense index. Stale generations are rejected.
-    pub fn insert_component<T: Component>(&mut self, id: EntityId, value: T) -> bool {
-        if !self.is_alive(id) {
-            return false;
-        }
-        let c = &mut self.components;
-        let erased: &mut dyn Any = c
-            .stores
-            .entry(TypeId::of::<T>())
-            .or_insert_with(|| {
-                Box::new(Store::<T> {
-                    index: HashMap::new(),
-                    dense: Vec::new(),
-                })
-            })
-            .as_mut();
-        let store = erased.downcast_mut::<Store<T>>().unwrap();
-        let before = store.dense.len();
-        store.insert(id, value);
-        if before != store.dense.len() {
-            *c.counts.entry(id).or_default() += 1;
-        }
-        true
-    }
-    pub fn remove_component<T: Component>(&mut self, id: EntityId) -> Option<T> {
-        let value = self.components.store_mut::<T>()?.remove(id)?;
-        let count = self.components.counts.get_mut(&id).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            self.components.counts.remove(&id);
-        }
-        Some(value)
-    }
-    pub fn component<T: Component>(&self, id: EntityId) -> Option<&T> {
-        self.components.store::<T>()?.get(id)
-    }
-    pub fn component_mut<T: Component>(&mut self, id: EntityId) -> Option<&mut T> {
-        let store = self.components.store_mut::<T>()?;
-        Some(&mut store.dense[*store.index.get(&id)?].1)
-    }
-    /// One type lookup per batch. Order can change when a component is removed.
-    pub fn query<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
-        self.components
-            .store::<T>()
-            .into_iter()
-            .flat_map(|s| s.dense.iter())
-            .map(|(id, v)| (*id, v))
-    }
-    pub fn query_mut<T: Component>(&mut self) -> impl Iterator<Item = (EntityId, &mut T)> {
-        self.components
-            .store_mut::<T>()
-            .into_iter()
-            .flat_map(|s| s.dense.iter_mut())
-            .map(|(id, v)| (*id, v))
-    }
-    /// Iterate the smaller column and probe the other by full generational ID.
-    pub fn query2<A: Component, B: Component>(&self) -> impl Iterator<Item = (EntityId, &A, &B)> {
-        let a = self.components.store::<A>();
-        let b = self.components.store::<B>();
-        let first = a.map_or(0, |s| s.dense.len()) <= b.map_or(0, |s| s.dense.len());
-        let left = a
-            .filter(|_| first)
-            .into_iter()
-            .flat_map(|s| s.dense.iter())
-            .filter_map(move |(id, v)| Some((*id, v, b?.get(*id)?)));
-        let right = b
-            .filter(|_| !first)
-            .into_iter()
-            .flat_map(|s| s.dense.iter())
-            .filter_map(move |(id, v)| Some((*id, a?.get(*id)?, v)));
-        left.chain(right)
-    }
-    /// Write column A while reading column B, without per-row type lookups.
-    ///
-    /// # Panics
-    /// A and B must be distinct. For a single column use `query_mut`.
-    pub fn for_each_mut_with<A: Component, B: Component>(
-        &mut self,
-        mut visit: impl FnMut(EntityId, &mut A, &B),
-    ) {
-        let [Some(a), Some(b)] = self
-            .components
-            .stores
-            .get_disjoint_mut([&TypeId::of::<A>(), &TypeId::of::<B>()])
-        else {
-            return;
-        };
-        let a: &mut dyn Any = a.as_mut();
-        let b: &dyn Any = b.as_ref();
-        let a = a.downcast_mut::<Store<A>>().unwrap();
-        let b = b.downcast_ref::<Store<B>>().unwrap();
-        if a.dense.len() <= b.dense.len() {
-            for (id, v) in &mut a.dense {
-                if let Some(other) = b.get(*id) {
-                    visit(*id, v, other);
-                }
-            }
-        } else {
-            for (id, v) in &b.dense {
-                if let Some(&i) = a.index.get(id) {
-                    visit(*id, &mut a.dense[i].1, v);
-                }
-            }
-        }
-    }
     /// Filter the built-in SoA columns without copying a full EntityRowData.
     pub fn for_each_tagged(&self, all: EntityTags, none: EntityTags, mut f: impl FnMut(EntityId)) {
         self.for_each_block(|bid, _, _, _| {
@@ -255,34 +95,98 @@ pub struct SystemContext {
     pub simulation_origin: DVec3,
 }
 
-type System = Box<dyn FnMut(&mut World, SystemContext, &mut Commands) + Send + Sync>;
-/// Runs after streaming commits and before actor control. Component writes
-/// are visible in order, deferred edits are committed once at the end.
-#[derive(Default)]
-pub struct Schedule {
-    systems: Vec<System>,
-    commands: Commands,
-}
-impl Schedule {
-    pub fn add(
-        &mut self,
-        system: impl FnMut(&mut World, SystemContext, &mut Commands) + Send + Sync + 'static,
-    ) {
-        self.systems.push(Box::new(system));
-    }
-    pub fn run(&mut self, world: &mut World, ctx: SystemContext) -> anyhow::Result<()> {
-        for system in &mut self.systems {
-            system(world, ctx, &mut self.commands);
-        }
-        self.commands.apply(world)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ChunkBlueprint, ChunkResidency, StreamSources};
     use glam::IVec3;
+
+    #[test]
+    fn archetypes_move_noncopy_rows_and_repair_indices() -> anyhow::Result<()> {
+        use std::sync::Arc;
+        let mut w = World::new(Default::default(), 2)?;
+        let ids = (0..96)
+            .map(|_| w.spawn(Default::default()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let shared = Arc::new(1u32);
+        for (i, &id) in ids.iter().enumerate() {
+            if i % 2 == 0 {
+                w.insert_component(id, shared.clone());
+            }
+            w.insert_component(id, format!("row{i}"));
+            if i % 2 != 0 {
+                w.insert_component(id, shared.clone());
+            }
+        }
+        assert_eq!(w.insert_batch(ids.iter().copied().zip(0_u32..)), 96);
+        assert_eq!(w.query_batches::<String>().count(), 1);
+        assert_eq!(w.query3::<u32, String, Arc<u32>>().count(), 96);
+        for (i, &id) in ids.iter().enumerate() {
+            if i % 3 == 0 {
+                w.despawn(id);
+            }
+            if i % 3 == 1 {
+                w.remove_component::<Arc<u32>>(id);
+            }
+        }
+        for (id, v, name) in w.query2::<u32, String>() {
+            assert_eq!(ids[*v as usize], id);
+            assert_eq!(name, &format!("row{v}"));
+        }
+        assert_eq!(w.query_batches::<u32>().count(), 2);
+        assert_eq!(Arc::strong_count(&shared), 33);
+        drop(w);
+        assert_eq!(Arc::strong_count(&shared), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_shared_readers_conflicts_and_ordered_commit() -> anyhow::Result<()> {
+        let pool = engine_jobs::WorkerPool::new("ecs-test", 2);
+        for parallel in [false, true] {
+            let mut w = World::new(Default::default(), 2)?;
+            for i in 0..256 {
+                let id = w.spawn(Default::default())?;
+                w.insert_component(id, 3i32);
+                w.insert_component(id, 1u32);
+                if i % 2 == 0 {
+                    w.insert_component(id, 2i64);
+                }
+            }
+            let mut schedule = Schedule::default();
+            schedule.add_with::<u32, i32>(|id, a, b, _, cmd| {
+                *a += *b as u32;
+                cmd.insert(id, 1u8);
+            });
+            schedule.add_with::<i64, i32>(|id, a, b, _, cmd| {
+                *a += i64::from(*b);
+                cmd.insert(id, 2u8);
+            });
+            schedule.add_read::<u32>(|_, a, _, _| assert_eq!(*a, 4));
+            schedule.add_write::<i32>(|_, a, _, _| *a = 8);
+            schedule.add_write::<i32>(|_, a, _, _| assert_eq!(*a, 8));
+            schedule.add(|w, _, _| assert_eq!(w.query::<u8>().count(), 0));
+            assert_eq!(schedule.stage_count(), 4);
+            let ctx = SystemContext {
+                frame: 1,
+                dt: 0.01,
+                simulation_origin: DVec3::ZERO,
+            };
+            if parallel {
+                schedule.run_parallel(&mut w, ctx, &pool)?;
+            } else {
+                schedule.run(&mut w, ctx)?;
+            }
+            assert_eq!(
+                w.query2::<u8, i64>()
+                    .filter(|(_, a, b)| **a == 2 && **b == 5)
+                    .count(),
+                128
+            );
+            assert_eq!(w.query::<u8>().filter(|(_, v)| **v == 1).count(), 128);
+        }
+        Ok(())
+    }
 
     #[test]
     fn packed_queries_survive_swap_remove_and_join_in_either_order() -> anyhow::Result<()> {
@@ -426,7 +330,10 @@ mod tests {
         assert!(cmd.apply(&mut w).is_err());
         cmd.apply(&mut w)?;
         assert_eq!(w.component::<i32>(ids[0]), Some(&10));
-        assert_eq!(w.locations.iter().filter(|loc| loc.alive).count(), 16);
+        assert_eq!(
+            w.registry.slots().iter().filter(|loc| loc.alive).count(),
+            16
+        );
         assert_eq!(w.chunks.len(), 16);
         w.despawn(ids[1]);
         let new = w.spawn(EntitySpawnDesc {
@@ -434,7 +341,7 @@ mod tests {
             ..Default::default()
         })?;
         assert!(w.is_alive(new));
-        assert_eq!(w.locations.len(), 17);
+        assert_eq!(w.registry.slots().len(), 17);
         Ok(())
     }
 
@@ -465,12 +372,19 @@ mod tests {
             StreamSources::camera(p(2e8, -2e8)),
             StreamSources::camera(p(-1., -1.)),
         ] {
+            let extra = [p(4100., -3500.), p(-2300., 1000.)];
+            let origins = if sources.view.x > 0. && sources.view.x < 5000. {
+                &extra[..]
+            } else {
+                &[]
+            };
+            w.set_simulation_origins(origins)?;
             let stats = w.stream_sync(sources)?;
             let mut unloaded = 0;
             for (coord, state) in &mut expected {
                 let center =
                     w.chunk_origin(*coord) + DVec3::splat(f64::from(w.config.chunk_size_m) * 0.5);
-                *state = sources.target(center, *state, &w.config).0;
+                *state = sources.target_with(center, *state, &w.config, origins).0;
                 unloaded += u32::from(*state == ChunkResidency::Unloaded);
                 assert_eq!(
                     w.chunks

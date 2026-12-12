@@ -1,6 +1,6 @@
 # New Rust Engine
 
-这是一个用 Rust 2024 和 Vulkan 1.3 实现的实时渲染引擎。工作区包含 24 个包，程序入口是 [Citadel Studio](apps/citadel-studio/src/main.rs)。引擎通过场景清单创建世界，既可以在 Windows 窗口中交互运行，也可以离屏测量 GPU、检查闪烁或录制视频。
+这是一个用 Rust 2024 和 Vulkan 1.3 实现的实时渲染引擎。工作区包含 22 个包，程序入口是 [Citadel Studio](apps/citadel-studio/src/main.rs)。引擎通过场景清单创建世界，既可以在 Windows 窗口中交互运行，也可以离屏测量 GPU、检查闪烁或录制视频。
 
 ## 在 Windows 上运行
 
@@ -12,10 +12,10 @@
 cargo build --release --locked -p citadel-studio
 $studio = '.\target\release\citadel-studio.exe'
 & $studio --list-scenes
-& $studio --scene kovir
+& $studio --scene highpass
 ```
 
-默认场景为 Kovir，默认内部渲染尺寸为 1280×720。第一次加载可能需要生成缓存。场景名、目录和 `scene.json` 文件路径都可以传给 `--scene`。使用 `--help` 查看完整参数。
+默认场景为 Highpass，默认内部渲染尺寸为 1280×720。第一次加载可能需要生成缓存。场景名、目录和 `scene.json` 文件路径都可以传给 `--scene`。使用 `--help` 查看完整参数。
 
 | 操作 | 输入 |
 | --- | --- |
@@ -24,13 +24,14 @@ $studio = '.\target\release\citadel-studio.exe'
 | 改变飞行速度 | 滚轮调速，Shift 临时加速 |
 | 切换巡游 | F 或 Tab |
 
-## 角色运动演示
+## Highpass 可靠性场景
 
-`mover-lab` 用侧面跟拍展示一个角色，`mover-crowd` 用同一跑道测试 36 个角色。两组都由 NPC 自行控制。按 F 切换巡游。详见[角色移动、物理与动画图](docs/mover.md)。
+镜头沿石路穿过三个障碍、林地与拱门，再返回起点。默认创建 36 名角色。F 切换巡游。查看[运行报告](docs/highpass.md)、[全部模块运行手册](docs/modules.md)和[角色移动](docs/mover.md)。
 
 ```powershell
-& $studio --scene mover-lab
-& $studio --scene mover-crowd --benchmark 600 --gpu-overlap
+& $studio --scene highpass --npcs 1
+& $studio --scene highpass --npcs 240 --benchmark 300 --gpu-overlap
+cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture
 ```
 
 ## 选择渲染模块
@@ -38,9 +39,9 @@ $studio = '.\target\release\citadel-studio.exe'
 默认启用按重要性采样的直接光和双反弹漫反射 GI。支持 NV 簇加速结构及 KHR Ray Query 的设备会自动使用实验性光追阴影。其他设备使用 VSM 和屏幕空间追踪。可以在同一场景中切换算法，详见[实现范围与替换接口](docs/rendering.md)。
 
 ```powershell
-& $studio --scene skybridge --shadows auto --direct mega --gi gi12 --particles fireflies --pcg scatter
-& $studio --scene skybridge --shadows vsm --direct clustered --gi ibl --particles off --pcg off
-& $studio --scene kovir --pcg grid --particles snow --benchmark 120 --gpu-profile target/snow.csv
+& $studio --scene highpass --shadows auto --direct mega --gi gi12 --particles fireflies --pcg scatter
+& $studio --scene highpass --shadows vsm --direct clustered --gi ibl --particles off --pcg off
+& $studio --scene highpass --pcg grid --particles snow --benchmark 120 --gpu-profile target/snow.csv
 ```
 
 ## 常用命令
@@ -49,20 +50,20 @@ $studio = '.\target\release\citadel-studio.exe'
 
 ```powershell
 New-Item -ItemType Directory -Force -Path target/measurements
-& $studio --scene skybridge --benchmark 120 --gpu-profile target/measurements/passes.csv
-& $studio --scene citadel --benchmark 120 --width 1920 --height 1080
-& $studio --scene kovir --flicker-audit target/measurements/flicker
-& $studio --scene kovir --record-video target/measurements/tour.mp4 --seconds 5 --fps 30
-& $studio --scene kovir --bake-dags
+& $studio --scene highpass --benchmark 120 --gpu-profile target/measurements/passes.csv
+& $studio --scene highpass --benchmark 120 --width 1920 --height 1080
+& $studio --scene highpass --flicker-audit target/measurements/flicker
+& $studio --scene highpass --record-video target/measurements/tour.mp4 --seconds 5 --fps 30
+& $studio --scene highpass --bake-dags
 ```
 
 `--assets` 指定资源根目录，`--npcs 0` 可关闭场景默认的人群。内部尺寸至少 16×16，MP4 的宽高还需为偶数。视频默认 30 秒、每秒 30 帧。省略场景运行 `--bake-dags` 会处理全部已发现场景。
 
 ## 开发导航
 
-- [模块职责与审查记录](docs/modules.md) 列出全部工作区包、依赖方向和本次接口变化。
+- [模块运行手册](docs/modules.md) 列出全部工作区包、依赖方向和源码入口。
 - [场景与模拟](docs/scenes.md) 说明场景包、分区流送、物理和动画如何协作。
-- [世界分区与 ECS](docs/world-ecs.md) 给出场景系统示例、实体生命周期、性能测量方法和大世界重构顺序。
+- [世界分区与 ECS](docs/world-ecs.md) 给出场景系统示例、实体生命周期、渲染快照与多中心模拟策略。
 - [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。
 - [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。
 - [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。

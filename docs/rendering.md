@@ -4,7 +4,7 @@
 
 ## 一帧如何到达 GPU
 
-1. [快照提取](../crates/engine-render-core/src/snapshot.rs) 从世界提取相机、实例、光源、蒙皮矩阵与选择状态。`ExtractionCache` 复用未变块的结果。检查实体变换、资源版本、块复用和相机相对坐标时，应同时检查缓存失效条件。
+1. [快照提取](../crates/engine-render-core/src/snapshot/extract.rs) 从世界提取相机、实例、光源、蒙皮矩阵与选择状态。`ExtractionCache` 复用未变块的结果。检查实体变换、资源版本、块复用和相机相对坐标时，应同时检查缓存失效条件。
 2. [渲染线程](../crates/engine-runtime/src/render_thread.rs) 等待即将复用的帧槽，处理已完成的反馈，更新 GPU 场景并构建渲染图。交互和基准允许上一帧异步返回，视频与闪烁检查等待当前帧像素。
 3. [模块管线](../crates/engine-render-core/src/modules.rs) 建立几何可见性、材质、阴影、光照、降噪、天空与后处理工作。主几何通道写入可见性缓冲，构建 Hi-Z 后再检查先前被遮挡的对象。恢复阶段保留先前深度，随后更新下一帧使用的 Hi-Z。
 4. [RDG](../crates/engine-render-core/src/rdg.rs) 根据图像、mip 和缓冲访问生成同步与队列依赖。可并行的光照预计算可以与阴影并发。实际队列受设备队列族和调度结果影响。
@@ -22,7 +22,7 @@
 | `--gi` | `gi12`、`ibl` | 在环境光基础上追加漫反射多次反弹，或只保留原有天空光、GTAO 与 IBL。 |
 | `--shadows` | `auto`、`mega`、`vsm` | 自动选路、强制 NV 簇光追或强制虚拟阴影页。运行中还可用控制台 `shadows off` 关闭。 |
 | `--particles` | `fireflies`、`snow`、`off` | 萤火虫、降雪或关闭。粒子参与 HDR 后处理。 |
-| `--pcg` | `scatter`、`grid`、`off` | GPU 世界空间点分布和 Kovir 建场时的生态散布。关闭后，仍开启的粒子使用一个邻近发射器。 |
+| `--pcg` | `scatter`、`grid`、`off` | GPU 世界空间点分布和 Highpass 建场时的生态散布。关闭后，仍开启的粒子使用一个邻近发射器。 |
 
 ### 光照估计
 
@@ -81,9 +81,9 @@
 ```powershell
 $studio = '.\target\release\citadel-studio.exe'
 New-Item -ItemType Directory -Force -Path target/measurements
-& $studio --scene kovir --benchmark 360 --gpu-profile target/measurements/isolated.csv
-& $studio --scene kovir --benchmark 360 --gpu-profile target/measurements/overlap.csv --gpu-overlap
-& $studio --scene kovir --benchmark 360
+& $studio --scene highpass --benchmark 360 --gpu-profile target/measurements/isolated.csv
+& $studio --scene highpass --benchmark 360 --gpu-profile target/measurements/overlap.csv --gpu-overlap
+& $studio --scene highpass --benchmark 360
 Import-Csv target/measurements/isolated.csv |
     Where-Object { $_.pass -eq 'ShadowCullClipmapsAndHorizon' } |
     Select-Object -First 5 frame,queue,family,queue_index,batch,wait_batches,gpu_ms

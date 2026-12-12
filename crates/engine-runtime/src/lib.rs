@@ -9,10 +9,13 @@
 //!   (`vkCmdExecuteCommands`) + `vkQueueSubmit2` + Swapchain Present / Offscreen RGBA8 readback.
 
 pub mod camera;
+mod physical;
+pub use physical::BoneCollider;
 pub mod render_thread;
 pub mod runtime;
 pub mod scene;
 mod simulation;
+pub use simulation::{AgentActivity, AgentPart, AgentPolicy};
 pub mod telemetry;
 
 pub use engine_rhi_vulkan::{

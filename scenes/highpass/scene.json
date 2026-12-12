@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "builder": "highpass",
+  "title": "Highpass | The Cedar Road",
+  "npcs": 36,
+  "streaming": {
+    "chunk_size_m": 32,
+    "active_radius_m": 85,
+    "prefetch_radius_m": 136,
+    "proxy_radius_m": 240,
+    "ring_hysteresis_m": 7,
+    "max_transitions_per_frame": 16,
+    "max_spawns_per_frame": 768
+  },
+  "camera": {
+    "tour_seconds": 32,
+    "fly_speed": 11,
+    "fov_y_degrees": 54,
+    "near": 0.08,
+    "keys": [
+      {
+        "t": 0,
+        "eye": [
+          -4.4,
+          2.8,
+          -16.5
+        ],
+        "target": [
+          0,
+          1.4,
+          -5
+        ]
+      },
+      {
+        "t": 0.11,
+        "eye": [
+          3.5,
+          3.75,
+          -8.6
+        ],
+        "target": [
+          0,
+          1.35,
+          -3.5
+        ]
+      },
+      {
+        "t": 0.23,
+        "eye": [
+          3.6,
+          4.2,
+          6
+        ],
+        "target": [
+          0,
+          1.25,
+          14
+        ]
+      },
+      {
+        "t": 0.37,
+        "eye": [
+          -2.2,
+          5.6,
+          27
+        ],
+        "target": [
+          0,
+          1,
+          36
+        ]
+      },
+      {
+        "t": 0.57,
+        "eye": [
+          1.8,
+          3,
+          97
+        ],
+        "target": [
+          0,
+          1.8,
+          115
+        ]
+      },
+      {
+        "t": 0.71,
+        "eye": [
+          1.0,
+          6.6,
+          181
+        ],
+        "target": [
+          -4.5,
+          2.8,
+          158
+        ]
+      },
+      {
+        "t": 0.88,
+        "eye": [
+          0.05,
+          6.8,
+          62
+        ],
+        "target": [
+          2,
+          2.8,
+          32
+        ]
+      },
+      {
+        "t": 1,
+        "eye": [
+          -4.4,
+          2.4,
+          -16.5
+        ],
+        "target": [
+          0,
+          1.4,
+          -5
+        ]
+      }
+    ]
+  }
+}

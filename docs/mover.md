@@ -2,20 +2,15 @@
 
 [首页](../README.md) · [场景](scenes.md) · [世界分区与 ECS](world-ecs.md)
 
-## 运行跑道
-
-在仓库根目录构建 Studio 后运行以下命令。单人路线约 8 秒，36 人路线分六组错峰起跑。跑到终点后角色转向并往返。
+## 运行 Highpass
 
 ```powershell
 cargo build --locked --release -p citadel-studio
-$studio = '.\target\release\citadel-studio.exe'
-& $studio --scene mover-lab
-& $studio --scene mover-crowd --benchmark 600 --width 1280 --height 720 --gpu-overlap
-& $studio --scene mover-lab --record-video captures/mover-lab.mp4 --width 1280 --height 720 --seconds 8.5 --fps 60
-& $studio --scene mover-crowd --record-video captures/mover-crowd.mp4 --width 1280 --height 720 --seconds 9.6 --fps 60
+.\target\release\citadel-studio.exe --scene highpass --npcs 1
+.\target\release\citadel-studio.exe --scene highpass --npcs 36 --benchmark 600 --gpu-overlap
 ```
 
-[场景](../scenes/mover-lab/src/lib.rs)创建独立的 21 关节训练人偶、三道横栏和一个自由运动的刚体球。球在起跑前从侧面撞向第一条跑道的角色。受击由实际接触产生。其余跑道没有额外的球。[路线逻辑](../scenes/mover-lab/src/course.rs)根据角色到障碍物的距离提交方向和按键，分道通过 0.46 米低栏、1.36 米高墙和 0.83 米翻越栏。使用 `--npcs` 可改变人数。镜头按清单人数取景。
+[交通规则](../scenes/highpass/src/traffic.rs) 按六列布置巡路角色。控制器按前进方向计算到三处障碍的距离。接近低墙触发单跳，接近高墙后在空中再次起跳，接近石栏时申请翻越。实际成功与否由移动系统和碰撞查询裁决。首名角色另有两个手臂碰撞体，物理结果按权重影响最终蒙皮矩阵。
 
 ## 状态由谁写入
 
@@ -63,12 +58,13 @@ flowchart LR
 - 速度、接地、起跳次数、垂直速度、落地事件、翻越相位和碰撞冲量通过 `PhysicsAnimFeedback` 传入。状态选择先于姿态降频。离地、落地、状态切换及受击期间强制及时更新姿态，远处稳定走跑可降到 30 或 15 Hz。
 - 走跑复用[现有 Kimodo 动作库](../assets/README.md)。`jump.bin` 和 `vault.bin` 使用[角色配置](../assets/motion/character-profile.json)中的起落帧。二段跳重采样起跳段并叠加左右腿不对称收腿。动画根平移不会再次累加到角色位移。
 - 翻越在原动作的掌撑窗口中按障碍顶面修正蒙皮位置。修正有上限，不影响碰撞体。受击层按冲量越过阈值触发，作用于胸部并按时间衰减。
-- 这是代码和 JSON 驱动的状态图。当前示例使用预设跑道，不含导航网格、自由人群避让、全身布娃娃或可视化节点编辑器。移动平台跟随、跨区预取和大范围传送仍需独立验证。
+- 这是代码和 JSON 驱动的状态图。当前示例使用预设路线，不含导航网格、自由人群避让、全身布娃娃或可视化节点编辑器。移动平台跟随、跨区预取和大范围传送仍需独立验证。
 
 ## 验证
 
 ```powershell
-cargo test --locked -p scene-mover-lab -p scene-kovir -p engine-mover -p engine-uaf -p engine-runtime
+cargo test --locked -p engine-mover -p engine-uaf -p engine-runtime
+cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored --nocapture
 ```
 
-单人测试以 30、60、144 FPS 驱动同一套 60 Hz 模拟，往返逐栏验证脚底高度、动作顺序和两端接地。多人 CPU 测试让 36 条路线分别读取同一份静态场景快照。完整的 Studio 基准同时运行所有角色和物理代理。`Animation actors` 统计进入过每个状态的不同角色数，单人和多人场景都应只有 1 人触发 `Hit`。控制器、动画和物理求解时间分列统计。离屏基准不含窗口显示和视频编码开销。
+第二条需要 Vulkan。验收读首名角色的移动事件、全场接触与迁移计数、关节数量和离屏像素。随后移动镜头、启停额外模拟中心、销毁角色，并核对附属实体的代次和数量。详见[验证报告](highpass.md)。

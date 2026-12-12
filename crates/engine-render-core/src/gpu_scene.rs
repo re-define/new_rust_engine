@@ -1723,7 +1723,17 @@ impl GpuSceneCache {
     /// Queue entries per cascade, in mesh workgroups (not individual bricks).
     pub const MAX_SHADOW_BRICK_JOBS: usize = 524_288;
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
-    pub const MAX_SHADOW_CLUSTERS: usize = 262_144;
+    // Mirrors packShadowTriangleJob in common.slang. Keep each queue at 4 MiB.
+    const SHADOW_CLUSTER_BYTES: usize = std::mem::size_of::<[u32; 2]>();
+    pub const MAX_SHADOW_CLUSTERS: usize = {
+        assert!(Self::MAX_INSTANCES <= 1 << 17);
+        assert!(Self::MAX_ASSEMBLY_PARTS < 1 << 15);
+        assert!(crate::layout::VSM_PAGE_WIDTHS.len() < 8);
+        let page_limit = 1 << (28 - engine_assets::CLUSTER_INDEX_BITS);
+        assert!(GeometryStreamingSystem::MAX_ROOT_PAGES <= page_limit);
+        assert!(GeometryStreamingSystem::MAX_STREAMING_PAGES <= page_limit);
+        (4 * 1024 * 1024) / Self::SHADOW_CLUSTER_BYTES
+    };
     pub const MAX_SHADED_PIXELS: usize = 4_194_304; // Supports up to 2560×1600 / 4K compacted per-pixel bins!
 
     pub fn new(
@@ -2061,14 +2071,14 @@ impl GpuSceneCache {
                 shadow_near_clusters_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ShadowNearClusters_{slot}"),
-                    (Self::MAX_SHADOW_CLUSTERS * 16) as u64,
+                    (Self::MAX_SHADOW_CLUSTERS * Self::SHADOW_CLUSTER_BYTES) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
                 shadow_far_clusters_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ShadowFarClusters_{slot}"),
-                    (Self::MAX_SHADOW_CLUSTERS * 16) as u64,
+                    (Self::MAX_SHADOW_CLUSTERS * Self::SHADOW_CLUSTER_BYTES) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
@@ -3088,7 +3098,7 @@ impl GpuSceneCache {
         }
 
         // 1. Persistent Dirty-Tracked Material Table: only resolve & queue NEW or DIRTY materials!
-        for item in &snapshot.items {
+        for item in &snapshot.scene.instances {
             if item.material.is_valid() {
                 let _ = self.ensure_material_slot(item.material, assets)?;
             }
@@ -3117,7 +3127,7 @@ impl GpuSceneCache {
             asm_offset: u32,
             asm_count: u32,
         }
-        let mut prepared: Vec<PreparedMeta> = Vec::with_capacity(snapshot.items.len());
+        let mut prepared: Vec<PreparedMeta> = Vec::with_capacity(snapshot.scene.instances.len());
         type BatchKey = (AssetId, bool, bool);
         type BatchData = (vk::Buffer, vk::IndexType, u32, Vec<usize>);
         let mut trad_groups = BTreeMap::<BatchKey, BatchData>::new();
@@ -3128,7 +3138,7 @@ impl GpuSceneCache {
         let mut max_bvh_depth = 1u32;
         let mut tri_sum = 0u64;
 
-        for (item_idx, item) in snapshot.items.iter().enumerate() {
+        for (item_idx, item) in snapshot.scene.instances.iter().enumerate() {
             let mut flags = 0u32;
             if item.tags.contains(EntityTags::VOXEL_FOLIAGE) {
                 flags |= INST_FLAG_FOLIAGE;
@@ -3247,12 +3257,16 @@ impl GpuSceneCache {
         // Static entities keep identical slots across chunk streaming -> zero cascade dirty re-uploads!
         self.frame_stamp = self.frame_stamp.wrapping_add(1).max(1);
         let stamp = self.frame_stamp;
-        let uploaded_skin_count = snapshot.skin_matrices.len().min(Self::MAX_SKIN_MATRICES);
+        let uploaded_skin_count = snapshot
+            .scene
+            .skin_matrices
+            .len()
+            .min(Self::MAX_SKIN_MATRICES);
         let mut dynamic_prev_models: Vec<GpuPrevModel> = Vec::with_capacity(256);
         let mut dirty_patches: Vec<GpuInstancePatch> = Vec::with_capacity(256);
 
         for (p_idx, meta) in prepared.iter().enumerate() {
-            let item = &snapshot.items[meta.item_idx];
+            let item = &snapshot.scene.instances[meta.item_idx];
             let slot_idx = if let Some(&existing) = self.entity_to_slot.get(&item.entity) {
                 existing
             } else if let Some(reused) = self.free_instance_slots.pop() {
@@ -3425,7 +3439,7 @@ impl GpuSceneCache {
         let shadow_vp = cam.shadow_view_proj();
         let shadow_vp_far = cam.shadow_view_proj_far();
         let frustum_planes = cam.frustum_planes();
-        let light_count = snapshot.lights.len().min(Self::MAX_LIGHTS) as u32;
+        let light_count = snapshot.scene.lights.len().min(Self::MAX_LIGHTS) as u32;
         self.active_light_count = light_count;
 
         let direction = (cam.target - cam.world_pos).as_vec3().normalize_or_zero();
@@ -3502,7 +3516,7 @@ impl GpuSceneCache {
             mesh_table_bda,
             prev_models_bda: self.frame_bufs[slot].prev_models_buf.device_address,
             svt_page_table_bda: self.vt.page_table_bda(),
-            primary_shadow_light_idx: snapshot.primary_shadow_light_idx,
+            primary_shadow_light_idx: snapshot.scene.primary_shadow_light_idx,
             camera_flags,
             geom_root_pool_bda: self.geom_streaming.root_pool_bda(),
             geom_stream_pool_bda: self.geom_streaming.stream_pool_bda(),
@@ -3587,13 +3601,17 @@ impl GpuSceneCache {
         if light_count > 0 {
             fb.lights_buf.write_mapped(
                 0,
-                bytemuck::cast_slice(&snapshot.lights[..light_count as usize]),
+                bytemuck::cast_slice(&snapshot.scene.lights[..light_count as usize]),
             )?;
         }
-        if !snapshot.skin_matrices.is_empty() {
-            let n = snapshot.skin_matrices.len().min(Self::MAX_SKIN_MATRICES);
+        if !snapshot.scene.skin_matrices.is_empty() {
+            let n = snapshot
+                .scene
+                .skin_matrices
+                .len()
+                .min(Self::MAX_SKIN_MATRICES);
             self.pending_skin_bytes =
-                Some(bytemuck::cast_slice(&snapshot.skin_matrices[..n]).to_vec());
+                Some(bytemuck::cast_slice(&snapshot.scene.skin_matrices[..n]).to_vec());
         }
 
         Ok(())

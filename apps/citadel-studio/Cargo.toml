@@ -16,8 +16,5 @@ image.workspace = true
 mp4.workspace = true
 openh264.workspace = true
 raw-window-handle.workspace = true
-scene-citadel = { path = "../../scenes/citadel" }
-scene-kovir = { path = "../../scenes/kovir" }
+scene-highpass = { path = "../../scenes/highpass" }
 scene-shared = { path = "../../scenes/shared" }
-scene-mover-lab = { path = "../../scenes/mover-lab" }
-scene-skybridge = { path = "../../scenes/skybridge" }

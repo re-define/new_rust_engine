@@ -89,6 +89,7 @@ struct ActorInput {
 
 #[derive(Default)]
 struct AnimationScratch {
+    physical: HashMap<EntityId, crate::physical::PhysicalPose>,
     contact_impulses: HashMap<EntityId, f32>,
     inputs: Vec<ActorInput>,
     warps: Vec<WarpTarget>,
@@ -373,7 +374,7 @@ impl EngineRuntime {
             npcs: Vec::new(),
             systems: {
                 let mut systems = Schedule::default();
-                systems.add(simulation::advance_motors);
+                systems.add_write(simulation::advance_motors);
                 systems
             },
             motion_bank: None,
@@ -483,6 +484,15 @@ impl EngineRuntime {
         }
     }
 
+    pub fn physics_output(&self) -> &PhysicsOutputBuffer {
+        &self.last_physics_output
+    }
+    pub fn agent(&self, id: EntityId) -> Option<&NpcAgent> {
+        let a = self
+            .npcs
+            .get(self.world.component::<AgentActivity>(id)?.slot)?;
+        (a.entity == id).then_some(a)
+    }
     /// Execute one full end-to-end engine tick across GT -> Physics -> Workers -> RT -> RHI!
     pub fn step_frame(
         &mut self,
@@ -512,8 +522,13 @@ impl EngineRuntime {
         let contact_impulses = &mut anim.contact_impulses;
         contact_impulses.clear();
         for c in &self.last_physics_output.contacts {
-            *contact_impulses.entry(c.entity_a).or_default() += c.impulse;
-            *contact_impulses.entry(c.entity_b).or_default() += c.impulse;
+            for id in [c.entity_a, c.entity_b] {
+                let owner = self
+                    .world
+                    .component::<crate::BoneCollider>(id)
+                    .map_or(id, |b| b.owner);
+                *contact_impulses.entry(owner).or_default() += c.impulse;
+            }
         }
         let mut phys_in = PhysicsInputBuffer {
             viewer_origin: Some(self.simulation_origin.unwrap_or(camera.world_pos)),
@@ -568,15 +583,17 @@ impl EngineRuntime {
         } else {
             self.world.stream_frame(sources)?
         };
-        self.systems.run(
+        self.systems.run_parallel(
             &mut self.world,
             SystemContext {
                 frame: self.frame_index,
                 dt,
                 simulation_origin: cam_pos,
             },
+            &self.workers,
         )?;
         simulation::update_agents(&mut self.world, &mut self.npcs, cam_pos);
+        crate::physical::reconcile(&mut self.world, &mut anim.physical);
         self.bodies.sync(
             &mut self.world,
             &self.assets,
@@ -786,7 +803,12 @@ impl EngineRuntime {
                 skeleton,
                 prediction,
                 targets: first..anim.warps.len(),
-                interval: pose_interval(projected, critical),
+                interval: self
+                    .world
+                    .component::<crate::AgentPolicy>(npc.entity)
+                    .copied()
+                    .unwrap_or_default()
+                    .interval(pose_interval(projected, critical), critical),
                 reset,
                 physics,
             });
@@ -841,7 +863,13 @@ impl EngineRuntime {
                 && npc.uaf.palette.len() == rig.skeleton.joint_names.len()
             {
                 let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
-                skin_matrices.extend_from_slice(&npc.uaf.palette);
+                let previous = anim
+                    .physical
+                    .get(&npc.entity)
+                    .map(|p| p.previous.as_slice())
+                    .filter(|p| p.len() == npc.uaf.palette.len())
+                    .unwrap_or(&npc.uaf.palette);
+                skin_matrices.extend_from_slice(previous);
                 entity_prev_skin_slices.insert(npc.entity, slice);
             }
             let stack = self
@@ -873,12 +901,21 @@ impl EngineRuntime {
         self.evaluated_poses = evaluate_pose_jobs(&self.workers, &mut jobs);
         let mut inputs = anim.inputs.iter().peekable();
         for (index, npc) in self.npcs.iter().enumerate() {
-            let dormant = inputs.next_if(|a| a.index == index).is_none();
+            let current = inputs.next_if(|a| a.index == index);
+            let dormant = current.is_none();
             if npc.uaf.palette.is_empty() || !self.world.is_alive(npc.entity) {
                 continue;
             }
             let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
             skin_matrices.extend_from_slice(&npc.uaf.palette);
+            if let Some(state) = anim.physical.get_mut(&npc.entity) {
+                let palette = &mut skin_matrices[slice.0 as usize..];
+                if let Some(rig) = current.and_then(|input| anim.rigs.get(&input.skeleton)) {
+                    state.apply(&self.world, &rig.skeleton, palette, &mut phys_in);
+                } else if state.previous.len() == palette.len() {
+                    palette.copy_from_slice(&state.previous);
+                }
+            }
             entity_skin_slices.insert(npc.entity, slice);
             // Dormant poses did not change. A first evaluation or a changed
             // skeleton, however, has no compatible history for any of its parts.
@@ -894,6 +931,13 @@ impl EngineRuntime {
             }
         }
 
+        if !anim.physical.is_empty() {
+            for &(id, pos, rot) in &phys_in.kinematic_targets {
+                if self.world.component::<crate::BoneCollider>(id).is_some() {
+                    self.world.set_world_transform(id, pos, rot, None);
+                }
+            }
+        }
         // 4B. Generic Bone-Socket Attachment Evaluation (`World.bone_attachments`):
         // Locks ANY attached entity (Nanite Assembly boughs, character equipment, props) cleanly
         // onto its parent entity's animated bone matrix (`child = parent_world * bone[idx] * local`).
@@ -990,7 +1034,7 @@ impl EngineRuntime {
         );
         self.prev_view_proj = cur_vp_unjittered;
         self.prev_camera_world_pos = camera.world_pos;
-        let active_lights = snapshot.lights.len() as u32;
+        let active_lights = snapshot.scene.lights.len() as u32;
         timings.extraction = start.elapsed().as_secs_f32() * 1000.0;
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;
 
@@ -1159,7 +1203,7 @@ impl EngineRuntime {
                 pos.x, pos.y, pos.z
             ));
         }
-        if let Some(loc) = self.world.locations.get(id.index as usize) {
+        if let Some(loc) = self.world.registry.location(id) {
             if loc.persistent {
                 lines.push(format!(
                     "Layer: Persistent | Block#{} Row#{}",

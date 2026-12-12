@@ -33,12 +33,12 @@ cargo test --locked -p engine-rhi-vulkan -- --nocapture
 cargo build --release --locked -p citadel-studio
 $studio = '.\target\release\citadel-studio.exe'
 New-Item -ItemType Directory -Force -Path target/measurements
-& $studio --scene skybridge --npcs 0 --width 16 --height 16 --benchmark 9 --gpu-profile target/measurements/tiny.csv
-& $studio --scene skybridge --npcs 0 --width 641 --height 359 --benchmark 9 --gpu-profile target/measurements/odd.csv
-& $studio --scene kovir --width 640 --height 360 --npcs 0 --benchmark 60 --shadow-job-limit 1024
+& $studio --scene highpass --npcs 0 --width 16 --height 16 --benchmark 9 --gpu-profile target/measurements/tiny.csv
+& $studio --scene highpass --npcs 0 --width 641 --height 359 --benchmark 9 --gpu-profile target/measurements/odd.csv
+& $studio --scene highpass --width 640 --height 360 --npcs 0 --benchmark 60 --shadows vsm --shadow-job-limit 1024
 ```
 
-小尺寸应只出现实际存在的 Bloom 层级。最后一条刻意压低阴影任务预算，用于验证重试、丢弃计数和队列边界。随后移除限制，回归三个默认场景。检查输出中的 VUID、设备错误、提交失败及溢出帧。退出临时会话即可结束该组环境设置。
+小尺寸应只出现实际存在的 Bloom 层级。最后一条刻意压低阴影任务预算，用于验证重试、丢弃计数和队列边界。随后移除限制，分别验证 Highpass 的默认阴影与 VSM 路径。检查输出中的 VUID、设备错误、提交失败及溢出帧。退出临时会话即可结束该组环境设置。
 
 ## 变更交付
 

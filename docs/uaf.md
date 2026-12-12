@@ -115,7 +115,7 @@ flowchart TD
 
 ### 可直接使用的分层图
 
-这个例子让上身播放 `walk_41`，同时让基础步态、地面修正继续控制下身。开启对应实例的 `upper_body_overlay` 后生效。这个小图有意只演示分层，替换整张默认图会移除跳跃和受击分支。保留跑道动作时，把默认图的 `upper` 节点改为下例的 `layer`，将其 `id` 保留为 `upper`，再把 `arms` 加到同一份节点列表。
+这个例子让上身播放 `walk_41`，同时让基础步态、地面修正继续控制下身。开启对应实例的 `upper_body_overlay` 后生效。这个小图有意只演示分层，替换整张默认图会移除跳跃和受击分支。保留巡路动作时，把默认图的 `upper` 节点改为下例的 `layer`，将其 `id` 保留为 `upper`，再把 `arms` 加到同一份节点列表。
 
 ```json
 {
@@ -150,13 +150,13 @@ fn bind_graph(
 
 默认优先级依次为翻越、着地、二段跳、起跳、下落、跑、走和待机。阈值与时长以 [locomotion.json](../assets/motion/pose-graphs/locomotion.json) 为准。在上升段按当前竖直速度与起跳速度之比确定起跳到顶点的采样位置，在下降段按下落速度确定顶点到着地的采样位置。翻越使用 Mover 的归一化进度。落地时根据前一状态选择翻越或跳跃片段的落地尾段。
 
-`MotionWarpingStackTrait` 使用动作库累计位移、片段时间和已解析的锚点生成 `RootMotionDelta`。运行时保留 `last_root_motion`，其中的 `ignore_obstacles` 参与更新频率决策。跑道示例仍由 Mover 驱动移动，求值器不会把根位移再次叠加到世界变换。上身独立序列只提供姿态，不替换根运动。
+`MotionWarpingStackTrait` 使用动作库累计位移、片段时间和已解析的锚点生成 `RootMotionDelta`。运行时保留 `last_root_motion`，其中的 `ignore_obstacles` 参与更新频率决策。巡路示例仍由 Mover 驱动移动，求值器不会把根位移再次叠加到世界变换。上身独立序列只提供姿态，不替换根运动。
 
 ## 在引擎中调用与扩展
 
 ### 调用约定
 
-场景通常通过 [install_locomotion](../scenes/shared/src/actors.rs) 将动作库、骨架和 `TraitStack` 注册给 `SceneBuilder`。为角色创建 `UafInstance` 时传入动作库的骨骼数量。绑定目标骨架的关节数可能不同，使用 `SkeletonBankBinding::build` 预先生成映射。
+场景通常通过 [set_locomotion 调用](../scenes/highpass/src/traffic.rs) 将动作库、骨架和 `TraitStack` 注册给 `SceneBuilder`。为角色创建 `UafInstance` 时传入动作库的骨骼数量。绑定目标骨架的关节数可能不同，使用 `SkeletonBankBinding::build` 预先生成映射。
 
 - **引擎批处理**。准备好每个角色的 `PoseJob` 后调用 `evaluate_pose_jobs`。它已经包含状态更新、调度、姿态求值、插值和蒙皮。调用方无需另行调用 `GraphPlayer::advance`。
 - **单独测试**。用同一角色和上下文先调用 `stack.update(&ctx, &mut instance)`，再调用 `stack.evaluate(&ctx, &mut instance)`。前者更新状态并返回是否需要即时采样。后者会推进播放游标和片段时间，所以对同一次采样只能调用一次。单独求值不会自动生成蒙皮矩阵。
@@ -189,26 +189,16 @@ fn bind_graph(
 在仓库根目录运行以下命令。基准需要支持当前渲染后端的 Vulkan 设备和场景资产。
 
 ```powershell
-cargo test --locked -p engine-uaf -p engine-runtime -p scene-mover-lab
+cargo test --locked -p engine-uaf -p engine-runtime -p scene-highpass
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --locked -p citadel-studio
 $exe = ".\target\release\citadel-studio.exe"
-& $exe --scene mover-lab --width 1280 --height 720 --benchmark 600 --gpu-profile target/solo.csv --gpu-overlap
-& $exe --scene mover-crowd --width 1280 --height 720 --benchmark 600 --gpu-profile target/crowd.csv --gpu-overlap
-& $exe --scene skybridge --npcs 240 --shadows vsm --width 1280 --height 720 --benchmark 300 --gpu-profile target/sky.csv --gpu-overlap
-& $exe --scene kovir --width 1280 --height 720 --benchmark 180 --gpu-profile target/kovir.csv --gpu-overlap
+& $exe --scene highpass --npcs 1 --benchmark 600 --gpu-profile target/solo.csv --gpu-overlap
+& $exe --scene highpass --npcs 36 --benchmark 600 --gpu-profile target/crowd.csv --gpu-overlap
+& $exe --scene highpass --npcs 240 --shadows vsm --benchmark 300 --gpu-profile target/dense.csv --gpu-overlap
 ```
 
-本次本地 Release 离屏测试使用 RTX 5070、1280×720 和 Vulkan 同步验证。表中的耗时取 Studio 的 `CPU Animation + skinning`，包括准备骨骼数据、批处理和蒙皮等工作。场景负载和角色活动范围不同，这组数字用于回归定位，不宜按 NPC 数量线性外推。
-
-| 场景 | NPC | 平均每帧求值角色数 | 任务数/姿态 | 动画与蒙皮均值 | P95 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| mover-lab | 1 | 1.0 | 2.22 | 0.016 ms | 0.024 ms |
-| mover-crowd | 36 | 29.5 | 2.23 | 0.043 ms | 0.062 ms |
-| skybridge，VSM | 240 | 142.0 | 2.44 | 0.535 ms | 0.649 ms |
-| kovir | 100 | 27.1 | 2.80 | 0.277 ms | 0.352 ms |
-
-跑道验收使用 `Animation actors` 查看进入过各状态的人数。单人和 36 人跑道在 600 帧内都覆盖了八个状态，各有一人触发受击。多人并行测试还构造 64 个低频角色，验证第二帧无需重复求值，之后只有 32 个受击和 16 个落地角色被立即唤醒。默认基准不会自动覆盖各类自定义图，需同时运行图编译、分层混合和共享缓存测试。
+使用 `Animation actors` 检查进入过各个状态的不同角色数。场景规模和镜头路径都会改变实际激活数。`AgentPolicy.max_pose_hz` 可单独限制非关键姿态的频率。骨骼物理读取未混合的源姿态，驱动约束后只修改显示矩阵，上一帧的显示姿态另行保存。详见[实机回归](highpass.md)。
 
 ### 常见问题
 

@@ -1,0 +1,37 @@
+# render-shadow · 方向光可见性、VSM 与簇光追
+
+[运行手册索引](../modules.md) · [包清单](../../crates/render-shadow/Cargo.toml) · [场景验证](../highpass.md)
+
+## 输入与输出
+
+`DirectionalShadowAlgorithm` 读取主投影光、相机、表面深度、法线和几何表。输出统一的方向光可见性掩码。实际后端受 `--shadows` 和设备能力共同决定。
+
+## 执行顺序
+
+1. 支持簇加速结构及 Ray Query 的路径会准备光追场景，使用已有模板和实例变换，然后通过 `MegaGeometryRayShadows` 写掩码。模板描述几何拓扑，蒙皮和实例变换仍需按当前帧处理。
+2. VSM 路径先清动态掩码，使受到移动物体影响的页失效。根据可见面标记需求，再由 `VsmAllocatePhysicalPagesPass` 选择物理槽和需要重画的层。
+3. 裁剪按剪贴层与远景组织工作，检查根切分和输出队列容量。必要时回退或重试。只清理、重画脏层，并将近景页和远景结果解析为可见性。
+4. 阴影与主视图共享几何资产，观察方向、覆盖范围和工作预算不同。一个网格能出现在主视图中，并不保证它对应的阴影页已完成栅格化。
+
+## 调用关系与源码
+
+| 方向 | 工作区包 |
+| --- | --- |
+| 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
+| 上层使用者 | [engine-runtime](engine-runtime.md) |
+
+[lib.rs](../../crates/render-shadow/src/lib.rs)
+
+## 排查和验证
+
+近景和远景三角形队列各占 4 MiB，每条任务 8 字节，可容纳 524288 条。[裁剪着色器](../../shaders/cluster_shadow_cull.slang) 与[网格着色器](../../shaders/cluster_shadow_mesh.slang) 使用[共享函数](../../shaders/common.slang) 读写两个 32 位整数。第一个的低 17 位是实例号，高 15 位是装配槽加一，零表示无装配。第二个保留最高位的根页标志，低 28 位存页与簇索引，中间 3 位存阴影层级。`GpuSceneCache` 在编译期核对上限。体素砖任务另有偏移字段，仍用 16 字节布局。
+
+排查先记录实际后端。光追模式下 VSM 计数为零可能正常。VSM 下检查 requests、dirty、pool、peaks、dropped 和 overflow_frames，区分页池压力与工作列表越界。
+
+运行 `--shadows vsm --npcs 240 --benchmark 300`，再用 `--shadows auto` 检查实际路径。小队列压力测试见[贡献指南](../../CONTRIBUTING.md)。
+
+```powershell
+cargo check --locked -p render-shadow
+cargo test --locked -p engine-render-core
+cargo run --release --locked -p citadel-studio -- --scene highpass --benchmark 120 --gpu-profile target/render-shadow.csv --gpu-overlap
+```

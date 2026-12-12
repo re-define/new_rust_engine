@@ -8,6 +8,7 @@ anyhow.workspace = true
 bytemuck.workspace = true
 crossbeam-channel.workspace = true
 engine-core.workspace = true
+engine-jobs.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true

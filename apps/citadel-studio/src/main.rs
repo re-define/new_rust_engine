@@ -45,7 +45,7 @@ fn main() -> Result<()> {
     }
     let scene = registry.open(packages::resolve_scene(
         &root,
-        args.scene.as_deref().unwrap_or("kovir"),
+        args.scene.as_deref().unwrap_or("highpass"),
     ))?;
     let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
     let run = packages::StudioRun {

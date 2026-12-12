@@ -7,7 +7,7 @@ struct ClusterShadowPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
-    uint64_t shadow_clusters_bda; // uint4[]: (inst_idx, meshlet_idx, 0, 0)
+    uint64_t shadow_clusters_bda; // uint2[] packed by packShadowTriangleJob
     uint64_t cluster_args_bda;    // uint[128]
     uint count_word_idx;
     uint capacity;
@@ -45,7 +45,7 @@ void ms_main(
     GpuMeshlet m;
 
     if (valid) {
-        job = ((uint4*)pc.shadow_clusters_bda)[slot];
+        job = unpackShadowTriangleJob(((uint2*)pc.shadow_clusters_bda)[slot]);
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
         fetchPagedCluster(cam, job.y, page_bda, hdr, m);
         vcnt = min(m.vertex_count, 64u);
@@ -60,7 +60,7 @@ void ms_main(
     float4x4 model;
     float4x4 lod_model;
     resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
-    uint level = job.z >> 16u;
+    uint level = job.z;
     float4x4 svp = cam.shadow_view_proj_far;
     if (pc.raster.frame != 0) svp = vsmProjection(cam, *(GpuVsmFrame*)pc.raster.frame, level);
     uint skin_cnt = instSkinCount(inst);

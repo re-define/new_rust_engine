@@ -12,7 +12,7 @@
 | [motion](motion/) | 动作检索、姿态图、角色骨骼配置和穿越轨迹。 |
 | `baked_dag/` 与 `baked_vtex/` | 运行或烘焙时生成的派生缓存。仓库忽略这两个目录。 |
 
-重新建立派生数据可运行 `citadel-studio.exe --bake-dags`，也可加 `--scene kovir` 限定场景。原始模型、动作数据和已有的场景归档不属于这两个缓存目录。
+重新建立派生数据可运行 `citadel-studio.exe --bake-dags`，也可加 `--scene highpass` 限定场景。原始模型、动作数据和已有的场景归档不属于这两个缓存目录。
 
 ## 模型和纹理署名
 

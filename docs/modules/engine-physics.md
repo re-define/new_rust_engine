@@ -1,0 +1,33 @@
+# engine-physics · 异步物理世界、碰撞与查询
+
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-physics/Cargo.toml) · [场景验证](../highpass.md)
+
+## 输入与输出
+
+游戏线程提交 `PhysicsInputBuffer`。物理线程独占 Rapier 世界、关节和查询加速结构，上一条结果被领取后才能再提交。游戏线程持有只读 `PhysicsOutputBuffer` 与查询 Arc。
+
+## 执行顺序
+
+1. `SimulationClock` 把本帧最多 50 ms 的时间累积成 60 Hz 子步。零子步仍同步结构修改、传送和新碰撞体。重定位按 128 米网格处理，世界查询以双精度坐标为输入。
+2. 先移除失活体，再建立新刚体、碰撞形状、骨骼归属与关节。`JointLink` 在子体上描述一个球关节，锚点为各自局部坐标。`JointDrive` 将相对旋转目标转换为三个角轴的驱动。
+3. 运动学目标在多个子步间分配。动态体交给 Rapier 处理重力、接触、睡眠和高速连续检测。输出包含最后子步前后的变换、线速度、角速度、接触冲量和触发事件，显示插值只供渲染。
+4. 查询无变化时复用已发布快照。旧缓冲独占、拓扑标记和原点相同时，比较可移动碰撞体的位置，只对变化的句柄更新查询树。还有读者、结构改变或原点切换时重建，旧 Arc 可继续用于查询。
+
+## 调用关系与源码
+
+| 方向 | 工作区包 |
+| --- | --- |
+| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md) |
+| 上层使用者 | [engine-mover](engine-mover.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md) |
+
+[backend.rs](../../crates/engine-physics/src/backend.rs) · [thread.rs](../../crates/engine-physics/src/thread.rs) · [rapier_backend.rs](../../crates/engine-physics/src/rapier_backend.rs)
+
+## 排查和验证
+
+`raycast` 的 toi 是米，`sweep_sphere` 和 `sweep_capsule` 是位移比例。`overlap_sphere` 清空输出并按实体 ID 排序。忽略角色时连同其骨骼碰撞体一起排除。运行时把碰撞组高两位用于骨骼和角色胶囊。
+
+`recycled_query_refits` 同时检查固定读者与回收缓冲。检查 `refitted_colliders` 时，Some(0) 表示走了增量路径且无位移，None 也可能是未发生求解的直接复用。关节生命周期由实机往返测试覆盖。
+
+```powershell
+cargo test --locked -p engine-physics
+```

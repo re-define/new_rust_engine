@@ -151,16 +151,24 @@ impl StreamSources {
         }
     }
 
-    pub(crate) fn target(
+    pub(crate) fn target_with(
         &self,
         center: DVec3,
         current: ChunkResidency,
         cfg: &StreamingConfig,
+        extra: &[DVec3],
     ) -> (ChunkResidency, f64) {
         use ChunkResidency::*;
         let distance = |p: DVec3| (p.x - center.x).powi(2) + (p.z - center.z).powi(2);
-        if cfg.simulation_active(center, self.simulation, current == ActiveSim) {
-            return (ActiveSim, distance(self.simulation));
+        let nearest = extra.iter().copied().fold(self.simulation, |best, p| {
+            if distance(p) < distance(best) {
+                p
+            } else {
+                best
+            }
+        });
+        if cfg.simulation_active(center, nearest, current == ActiveSim) {
+            return (ActiveSim, distance(nearest));
         }
         let view = distance(self.view).min(distance(self.predicted));
         let within = |level, r: f32, d: f64| {
@@ -254,7 +262,7 @@ struct Loader {
     results: Receiver<Completion>,
 }
 
-/// Sorted Z/X rows bound the work to the three source rectangles and
+/// Sorted Z/X rows bound the work to the source rectangles and
 /// already resident cells. A teleport must still visit the old working set.
 #[derive(Default)]
 pub(crate) struct StreamIndex {
@@ -293,6 +301,7 @@ impl StreamIndex {
         &mut self,
         cfg: &StreamingConfig,
         sources: StreamSources,
+        extra: &[DVec3],
         mut visit: impl FnMut(usize, IVec3, ChunkResidency),
     ) {
         if self.dirty {
@@ -326,10 +335,12 @@ impl StreamIndex {
             (predicted, r),
             (sim, radius(cfg.active_radius_m)),
         ];
-        for (n, &(c, rad)) in windows.iter().enumerate() {
-            if windows[..n].iter().any(|&(p, r)| p == c && r >= rad) {
-                continue;
-            }
+        for (c, rad) in windows.into_iter().chain(extra.iter().map(|&origin| {
+            (
+                chunk_coord(origin, cfg.chunk_size_m),
+                radius(cfg.active_radius_m),
+            )
+        })) {
             let left = c.x.saturating_sub(rad);
             let right = c.x.saturating_add(rad);
             for z in c.z.saturating_sub(rad)..=c.z.saturating_add(rad) {
