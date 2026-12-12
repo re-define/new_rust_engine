@@ -8,7 +8,9 @@ use std::marker::PhantomData;
 /// 64-bit generational entity handle. External systems (Mover, UAF, Physics,
 /// SceneGraph, UI, RenderSnapshot) store only `EntityId` and never raw pointers
 /// into chunk memory blocks, guaranteeing stability across cross-chunk migrations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Pod, Zeroable)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Pod, Zeroable,
+)]
 #[repr(C)]
 pub struct EntityId {
     pub index: u32,
@@ -47,7 +49,21 @@ impl EntityId {
 
 /// Stable 64-bit asset identifier (path/content hash or registry assigned).
 /// Entities only store asset locations/handles, never asset payloads.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Pod, Zeroable)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    Pod,
+    Zeroable,
+)]
 #[repr(transparent)]
 pub struct AssetId(pub u64);
 
@@ -86,7 +102,12 @@ impl<T: 'static> Clone for AssetHandle<T> {
 impl<T: 'static> Copy for AssetHandle<T> {}
 impl<T: 'static> std::fmt::Debug for AssetHandle<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "AssetHandle<{}>({:#018x})", std::any::type_name::<T>(), self.id.0)
+        write!(
+            f,
+            "AssetHandle<{}>({:#018x})",
+            std::any::type_name::<T>(),
+            self.id.0
+        )
     }
 }
 impl<T: 'static> PartialEq for AssetHandle<T> {

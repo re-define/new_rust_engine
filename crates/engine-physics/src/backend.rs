@@ -90,6 +90,8 @@ impl PhysicsInputBuffer {
 #[derive(Clone, Default)]
 pub struct PhysicsOutputBuffer {
     pub dynamic_transforms: Vec<(EntityId, DVec3, Quat, Vec3)>,
+    /// Poses immediately before the final solver step, aligned with dynamic_transforms.
+    pub previous_dynamic: Vec<(DVec3, Quat)>,
     pub contacts: Vec<ContactEvent>,
     pub trigger_events: Vec<TriggerEvent>,
     /// Double-buffered read-only spatial query snapshot (`ExternalStructuresQueue` pattern)
@@ -123,8 +125,22 @@ impl std::fmt::Debug for PhysicsOutputBuffer {
 }
 
 impl PhysicsOutputBuffer {
+    /// Presentation only. Gameplay and scene queries read the current simulation state.
+    pub fn display_pose(&self, index: usize) -> (DVec3, Quat) {
+        let (_, pos, rot, _) = self.dynamic_transforms[index];
+        let Some(&(previous, orientation)) = self.previous_dynamic.get(index) else {
+            return (pos, rot);
+        };
+        let alpha = self.interpolation_alpha.clamp(0., 1.);
+        (
+            previous.lerp(pos, alpha as f64),
+            orientation.slerp(rot, alpha),
+        )
+    }
+
     pub fn clear(&mut self) {
         self.dynamic_transforms.clear();
+        self.previous_dynamic.clear();
         self.contacts.clear();
         self.trigger_events.clear();
         self.query_snapshot = None;
@@ -133,7 +149,12 @@ impl PhysicsOutputBuffer {
 
 /// Read-only spatial query view consumed by Mover 2.0 & FootIK for deterministic Sweep & Slide adjudication.
 pub trait PhysicsSceneQuery: Send + Sync {
-    fn raycast_down(&self, origin: DVec3, max_dist: f32, ignore: Option<EntityId>) -> Option<SweepHit>;
+    fn raycast_down(
+        &self,
+        origin: DVec3,
+        max_dist: f32,
+        ignore: Option<EntityId>,
+    ) -> Option<SweepHit>;
     fn sweep_capsule(
         &self,
         origin: DVec3,
@@ -144,10 +165,38 @@ pub trait PhysicsSceneQuery: Send + Sync {
     ) -> Option<SweepHit>;
 }
 
+/// Both actor controllers and Rapier consume the same fixed-rate clock.
+/// Store the remainder in steps to keep fractional frames stable at high refresh rates.
+#[derive(Default)]
+pub struct SimulationClock {
+    remainder: f64,
+}
+
+impl SimulationClock {
+    pub const STEP: f32 = 1.0 / 60.0;
+
+    pub fn advance(&mut self, dt: f32) -> u32 {
+        self.remainder = (self.remainder + f64::from(dt.clamp(0., 0.05)) * 60.).min(4.);
+        let steps = (self.remainder + 1e-6).floor() as u32;
+        self.remainder = (self.remainder - f64::from(steps)).max(0.);
+        steps
+    }
+
+    pub fn alpha(&self) -> f32 {
+        self.remainder as f32
+    }
+}
+
 /// Pluggable physics backend interface (default: `RapierBackend`).
 pub trait PhysicsBackend: Send + 'static {
     fn sync_inputs(&mut self, inputs: &PhysicsInputBuffer);
     fn step(&mut self, fixed_dt: f32);
+    fn advance(&mut self, inputs: &PhysicsInputBuffer, fixed_dt: f32, steps: u32) {
+        self.sync_inputs(inputs);
+        for _ in 0..steps {
+            self.step(fixed_dt);
+        }
+    }
     fn write_outputs(&mut self, outputs: &mut PhysicsOutputBuffer);
     fn scene_query(&self) -> &dyn PhysicsSceneQuery;
 }

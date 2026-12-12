@@ -71,6 +71,16 @@ pub struct ProposedMove {
     pub preferred_mode: Option<ModeId>,
 }
 
+#[derive(Default)]
+struct MovementFrame {
+    clock: engine_physics::SimulationClock,
+    previous: Option<(DVec3, Quat)>,
+    prediction: TrajectoryPrediction,
+    last_buttons: u8,
+    pending_buttons: u8,
+    pending_root: Option<RootMotionDelta>,
+}
+
 /// Mover 2.0 controller instance bound to a movable entity.
 pub struct MoverComponent {
     pub entity: EntityId,
@@ -80,6 +90,7 @@ pub struct MoverComponent {
     pub max_walk_speed: f32,
     pub max_sprint_speed: f32,
     pub layered_moves: Vec<Box<dyn LayeredMove>>,
+    frame: MovementFrame,
     walking: WalkingMode,
     falling: FallingMode,
     vaulting: VaultingMode,
@@ -99,6 +110,7 @@ impl MoverComponent {
             max_walk_speed: 3.4,
             max_sprint_speed: 6.2,
             layered_moves: Vec::new(),
+            frame: MovementFrame::default(),
             walking: WalkingMode::default(),
             falling: FallingMode::default(),
             vaulting: VaultingMode::default(),
@@ -122,6 +134,56 @@ impl MoverComponent {
             ModeId::Falling => &self.falling,
             ModeId::Vaulting => &self.vaulting,
         }
+    }
+
+    /// Sample intent once per frame, consume press edges once, and conserve animation
+    /// displacement across zero or multiple simulation steps.
+    pub fn simulate_frame(
+        &mut self,
+        input: &MoverInputCmd,
+        query: Option<&dyn PhysicsSceneQuery>,
+        dt: f32,
+    ) -> TrajectoryPrediction {
+        let buttons = u8::from(input.jump_pressed) | (u8::from(input.vault_pressed) << 1);
+        self.frame.pending_buttons |= buttons & !self.frame.last_buttons;
+        self.frame.last_buttons = buttons;
+        if let Some(delta) = input.warped_root_motion {
+            let pending = self.frame.pending_root.get_or_insert_with(Default::default);
+            pending.translation += delta.translation;
+            pending.yaw_delta += delta.yaw_delta;
+            pending.ignore_obstacles |= delta.ignore_obstacles;
+        }
+        let steps = self.frame.clock.advance(dt);
+        if steps > 0 {
+            let mut cmd = *input;
+            cmd.warped_root_motion = self.frame.pending_root.take().map(|mut root| {
+                root.translation /= steps as f32;
+                root.yaw_delta /= steps as f32;
+                root
+            });
+            for _ in 0..steps {
+                cmd.jump_pressed = self.frame.pending_buttons & 1 != 0;
+                cmd.vault_pressed = self.frame.pending_buttons & 2 != 0;
+                self.frame.pending_buttons = 0;
+                self.frame.previous = Some((self.state.position, self.state.orientation));
+                self.frame.prediction =
+                    self.simulate_step(&cmd, query, engine_physics::SimulationClock::STEP);
+            }
+        }
+        self.frame.prediction
+    }
+
+    pub fn reset_frame(&mut self) {
+        self.frame = MovementFrame::default();
+    }
+
+    pub fn display_pose(&self) -> Option<(DVec3, Quat)> {
+        let (pos, rot) = self.frame.previous?;
+        let alpha = self.frame.clock.alpha();
+        Some((
+            pos.lerp(self.state.position, alpha as f64),
+            rot.slerp(self.state.orientation, alpha),
+        ))
     }
 
     /// Execute one deterministic Mover 2.0 adjudication step:
@@ -190,7 +252,11 @@ impl MoverComponent {
             && delta.length_squared() > 1e-8
         {
             let center = self.state.position
-                + DVec3::new(0.0, f64::from(self.capsule_half_height + self.capsule_radius), 0.0);
+                + DVec3::new(
+                    0.0,
+                    f64::from(self.capsule_half_height + self.capsule_radius),
+                    0.0,
+                );
             if let Some(hit) = q.sweep_capsule(
                 center,
                 self.capsule_half_height,
@@ -250,15 +316,17 @@ impl MoverComponent {
             if dir.length_squared() > 0.04 {
                 let target_yaw = dir.x.atan2(dir.z);
                 let target_q = Quat::from_rotation_y(target_yaw);
-                self.state.orientation = self.state.orientation.slerp(target_q, (dt * 10.0).min(1.0));
+                self.state.orientation =
+                    self.state.orientation.slerp(target_q, (dt * 10.0).min(1.0));
             }
         }
 
         // 4. Mode transitions
         self.state.mode_time += dt;
-        let next_mode = proposed
-            .preferred_mode
-            .or_else(|| self.active_mode_ref().evaluate_transition(input, &self.state));
+        let next_mode = proposed.preferred_mode.or_else(|| {
+            self.active_mode_ref()
+                .evaluate_transition(input, &self.state)
+        });
         if let Some(m) = next_mode
             && m != self.state.active_mode
         {
@@ -298,6 +366,36 @@ impl MoverComponent {
         TrajectoryPrediction {
             points: pts,
             desired_speed: desired_vel.length(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fixed_movement_preserves_short_press_and_frame_rate_independent_travel() {
+        let run = |fps: u32| {
+            let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::ZERO, Quat::IDENTITY);
+            for i in 0..fps {
+                mover.simulate_frame(
+                    &MoverInputCmd {
+                        move_intent: Vec3::X,
+                        jump_pressed: i == 0,
+                        ..Default::default()
+                    },
+                    None,
+                    1. / fps as f32,
+                );
+                if i == fps / 4 {
+                    assert!(mover.state.position.y > 0.5);
+                }
+            }
+            mover.state.position
+        };
+        let reference = run(60);
+        for fps in [30, 144] {
+            assert!(reference.distance(run(fps)) < 1e-5);
         }
     }
 }

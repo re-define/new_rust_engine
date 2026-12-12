@@ -7,18 +7,21 @@ use anyhow::Result;
 use engine_assets::{
     AssetRegistry, FOLIAGE_BONE_COUNT, SkeletonAsset, evaluate_foliage_wind_palettes_dual,
 };
-use engine_core::{AssetHandle, EntityId, EntityTags};
+use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_jobs::WorkerPool;
-use engine_mover::{MoverComponent, MoverInputCmd, TrajectoryPrediction};
+use engine_mover::{MoverComponent, TrajectoryPrediction};
 use engine_physics::{
     BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsThread,
     RapierBackend,
 };
-use engine_render_core::{CameraSnapshot, RenderConfig, extract_snapshot, snapshot::foliage_wind_variant};
+use engine_render_core::{
+    CameraSnapshot, RenderConfig,
+    snapshot::{ExtractionCache, extract_snapshot_cached, foliage_wind_variant},
+};
 use engine_rhi_vulkan::{VulkanDevice, VulkanSwapchain};
 use engine_uaf::{
-    MotionBank, MotionWarpingTrait, PhysicsAnimFeedback, SkeletonBankBinding, TraitStack,
-    UafInstance, WarpMode, WarpTarget, WarpWindow, evaluate_uaf_batch_bound,
+    MotionBank, MotionWarpingTrait, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, TraitStack,
+    UafEvalContext, UafInstance, WarpTarget, evaluate_pose_jobs,
 };
 use engine_world::{StreamingConfig, World};
 use glam::{DVec3, Mat4, Quat, Vec3};
@@ -61,21 +64,52 @@ pub struct NpcAgent {
     pub mover: MoverComponent,
     pub uaf: UafInstance,
     pub mesh_root_rot: Quat,
-    /// 0=Parkour Hurdler, 1=Gap Leaper, 2=Walk/Jog Promenade, 3=Tactical Strafe,
-    /// 4=Clockwork Gear Orbiter, 5=Ceremonial Stroller, 6=Dynamic Physics Daredevil
-    pub role_kind: u8,
-    pub lane_origin: DVec3,
-    pub lane_dir: Vec3,
-    pub reach: f32,
-    pub phase: f32,
+    pub behavior: Box<dyn AgentBehavior>,
+    /// Body center relative to the visual root in world space.
+    pub body_offset: DVec3,
     pub warp_targets: Vec<WarpTarget>,
-    /// When `true`, Rapier3D owns this NPC's dynamic capsule (`BodyKind::DynamicCharacter`):
-    /// real gravity, spring-catapult bounces, bowling-ball knockback & domino collisions!
     pub is_dynamic_physics: bool,
 }
 
-/// Kinematic rotating platform / gear / gyroscope record.
-pub struct TurntableRecord {
+struct RigBinding {
+    skeleton: Arc<SkeletonAsset>,
+    bank: Arc<MotionBank>,
+    binding: SkeletonBankBinding,
+}
+
+struct ActorInput {
+    index: usize,
+    skeleton: AssetId,
+    prediction: TrajectoryPrediction,
+    physics: PhysicsAnimFeedback,
+    targets: std::ops::Range<usize>,
+    interval: f32,
+    reset: bool,
+}
+
+#[derive(Default)]
+struct AnimationScratch {
+    inputs: Vec<ActorInput>,
+    warps: Vec<WarpTarget>,
+    children: Vec<EntityId>,
+    current: HashMap<EntityId, (u32, u32)>,
+    previous: HashMap<EntityId, (u32, u32)>,
+    rigs: HashMap<AssetId, RigBinding>,
+    revision: u64,
+}
+
+fn pose_interval(projected_height: f32, critical: bool) -> f32 {
+    if critical || projected_height > 48.0 {
+        0.0
+    } else if projected_height > 20.0 {
+        1.0 / 30.0
+    } else {
+        1.0 / 15.0
+    }
+}
+
+/// Constant angular velocity around a fixed axis.
+pub struct RotationMotor {
     pub entity: EntityId,
     pub center: DVec3,
     pub axis: Vec3,
@@ -85,16 +119,49 @@ pub struct TurntableRecord {
     pub is_kinematic_physics: bool,
 }
 
-/// Optional scene-configured arena bounds for recycling out-of-bounds dynamic physics props.
-#[derive(Clone, Copy, Debug)]
-pub struct PropRespawnBounds {
-    pub min_y: f64,
-    pub max_abs_x: f64,
-    pub max_abs_z: f64,
-    pub respawn_anchor: DVec3,
+/// The application supplies intent, clip choices and any custom movement.
+pub trait AgentBehavior: Send + Sync {
+    fn update(&mut self, agent: AgentUpdate<'_>) -> AgentMotion;
+}
+
+pub struct AgentUpdate<'a> {
+    pub mover: &'a mut MoverComponent,
+    pub uaf: &'a mut UafInstance,
+    pub bank: Option<&'a MotionBank>,
+    pub query: Option<&'a dyn engine_physics::PhysicsSceneQuery>,
+    pub body: Option<(DVec3, Vec3)>,
+    pub body_offset: DVec3,
+    pub is_dynamic_physics: bool,
+    pub elapsed_s: f32,
+    pub dt: f32,
+    pub impact: f32,
+}
+
+#[derive(Default)]
+pub struct AgentMotion {
+    pub prediction: TrajectoryPrediction,
+    pub drive: Option<Vec3>,
+    /// World-space position of the visual root after teleporting.
+    pub teleport: Option<DVec3>,
+}
+
+pub type RespawnPolicy = Box<dyn Fn(EntityId, DVec3) -> Option<DVec3> + Send + Sync>;
+
+/// CPU stages in milliseconds. The physics solve runs on a separate thread
+/// and belongs to the previous submission. It overlaps game and render work.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameTimings {
+    pub physics_receive: f32,
+    pub physics_solve: f32,
+    pub streaming: f32,
+    pub movement: f32,
+    pub animation: f32,
+    pub migration: f32,
+    pub extraction: f32,
 }
 
 pub struct FrameOutcome {
+    pub timings: FrameTimings,
     pub metrics: RenderThreadMetrics,
     pub gt_ms: f32,
     pub rgba8: Option<Vec<u8>>,
@@ -104,6 +171,10 @@ pub struct FrameOutcome {
 /// Top-level 3-Thread + Aux-Thread Engine Orchestrator.
 pub struct EngineRuntime {
     pub world: World,
+    /// Optional player/authority origin for simulation independent of the editor view.
+    pub simulation_origin: Option<DVec3>,
+    /// Bypass worker scheduling for deterministic offline sampling.
+    pub synchronous_streaming: bool,
     pub assets: Arc<AssetRegistry>,
     pub workers: Arc<WorkerPool>,
     pub render_workers: Arc<WorkerPool>,
@@ -111,25 +182,26 @@ pub struct EngineRuntime {
     pub render_thread: RenderThread,
     pub render_config: RenderConfig,
     /// Optional scene-authored dynamic prop respawn bounds (`None` = no automatic respawn).
-    pub prop_respawn_bounds: Option<PropRespawnBounds>,
+    pub respawn_policy: Option<RespawnPolicy>,
     pub frame_index: u64,
     pub elapsed_s: f32,
     pub npcs: Vec<NpcAgent>,
-    pub turntables: Vec<TurntableRecord>,
+    pub rotation_motors: Vec<RotationMotor>,
     pub motion_bank: Option<Arc<MotionBank>>,
     pub shared_skeleton: Option<AssetHandle<SkeletonAsset>>,
-    skeleton_binding: Option<SkeletonBankBinding>,
+    animation: AnimationScratch,
+    pub(crate) locomotion_sets: HashMap<AssetId, (Arc<MotionBank>, TraitStack)>,
+    pub evaluated_poses: usize,
     pub uaf_stack: TraitStack,
     pub pending_physics_spawns: Vec<PhysicsBodySpawn>,
     pub pending_trigger_zones: Vec<(EntityId, Vec3)>,
     registered_physics: HashSet<EntityId>,
     last_physics_output: PhysicsOutputBuffer,
+    pub extraction_cache: ExtractionCache,
     prev_world_models: HashMap<EntityId, (DVec3, Mat4)>,
     prev_view_proj: Mat4,
     prev_camera_world_pos: DVec3,
     npc_sim_active: HashMap<EntityId, bool>,
-    npc_cached_skins: HashMap<EntityId, Vec<Mat4>>,
-    npc_prev_skins: HashMap<EntityId, Vec<Mat4>>,
     prev_elapsed_s: f32,
     pub selected_entity: Option<EntityId>,
     /// Currently inspected chunk in the `gpui` World Partition Visualizer (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gz]))` = spatial chunk).
@@ -193,43 +265,39 @@ impl EngineRuntime {
             cfg.dag_cache_dir.clone(),
         )?;
 
-        let mut warper = MotionWarpingTrait::default();
-        warper.windows.push(WarpWindow::new(
-            "VaultApex",
-            0.28,
-            0.78,
-            WarpMode::SkewWarp,
-        ));
-        let uaf_stack = TraitStack::default_locomotion(warper);
+        let uaf_stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
 
         let gpu_name = render_thread.device_name.clone();
         Ok(Self {
             world,
+            simulation_origin: None,
+            synchronous_streaming: false,
             assets,
             workers,
             render_workers,
             physics_thread,
             render_thread,
             render_config: RenderConfig::default(),
-            prop_respawn_bounds: None,
+            respawn_policy: None,
             frame_index: 0,
             elapsed_s: 0.0,
             npcs: Vec::new(),
-            turntables: Vec::new(),
+            rotation_motors: Vec::new(),
             motion_bank: None,
             shared_skeleton: None,
-            skeleton_binding: None,
+            animation: AnimationScratch::default(),
+            locomotion_sets: HashMap::new(),
+            evaluated_poses: 0,
             uaf_stack,
             pending_physics_spawns: Vec::new(),
             pending_trigger_zones: Vec::new(),
             registered_physics: HashSet::new(),
             last_physics_output: PhysicsOutputBuffer::default(),
+            extraction_cache: ExtractionCache::default(),
             prev_world_models: HashMap::new(),
             prev_view_proj: Mat4::IDENTITY,
             prev_camera_world_pos: DVec3::ZERO,
             npc_sim_active: HashMap::new(),
-            npc_cached_skins: HashMap::new(),
-            npc_prev_skins: HashMap::new(),
             prev_elapsed_s: 0.0,
             selected_entity: None,
             inspected_chunk_target: None,
@@ -270,12 +338,14 @@ impl EngineRuntime {
                 UiCommand::InspectPersistentLayer => {
                     self.inspected_chunk_target = Some(None);
                 }
+                UiCommand::SetGpuProfile(n, mode) => {
+                    self.render_thread.gpu_profiler.configure(n, mode)
+                }
                 UiCommand::SetShadowsEnabled(v) => self.render_config.enable_shadows = v,
                 UiCommand::SetDenoiseMode(m) => self.render_config.denoise_mode = m,
                 UiCommand::SetTaaEnabled(v) => self.render_config.enable_taa = v,
                 UiCommand::SetDayCycleEnabled(v) => self.day_cycle_enabled = v,
                 UiCommand::SetHourOfDay(h) => self.hour_override = Some(h.rem_euclid(24.0)),
-                UiCommand::ToggleTour(v) => self.tour_enabled = v,
                 UiCommand::ExecuteConsole(line) => {
                     self.execute_console(&line);
                 }
@@ -343,6 +413,11 @@ impl EngineRuntime {
             let prev = std::mem::replace(&mut self.last_physics_output, out);
             self.physics_thread.recycle_output(prev);
         }
+        let mut timings = FrameTimings {
+            physics_receive: gt_start.elapsed().as_secs_f32() * 1000.0,
+            physics_solve: self.last_physics_output.step_ms,
+            ..Default::default()
+        };
         let mut contact_impulses: HashMap<EntityId, f32> = HashMap::new();
         for c in &self.last_physics_output.contacts {
             *contact_impulses.entry(c.entity_a).or_default() += c.impulse;
@@ -354,37 +429,71 @@ impl EngineRuntime {
             .filter(|n| n.is_dynamic_physics)
             .map(|n| n.entity)
             .collect();
-        let mut dynamic_npc_states: HashMap<EntityId, (DVec3, Vec3)> =
+        let mut dynamic_npc_states: HashMap<EntityId, (DVec3, Vec3, DVec3)> =
             HashMap::with_capacity(dynamic_npc_ids.len());
         let mut phys_in = PhysicsInputBuffer {
-            viewer_origin: Some(camera.world_pos),
+            viewer_origin: Some(self.simulation_origin.unwrap_or(camera.world_pos)),
             ..Default::default()
         };
-        phys_in.spawn_bodies.append(&mut self.pending_physics_spawns);
-        phys_in.trigger_zones.append(&mut self.pending_trigger_zones);
+        phys_in
+            .spawn_bodies
+            .append(&mut self.pending_physics_spawns);
+        phys_in
+            .trigger_zones
+            .append(&mut self.pending_trigger_zones);
 
-        for &(entity, pos, rot, vel) in &self.last_physics_output.dynamic_transforms {
+        self.extraction_cache.display.clear();
+        for (i, &(entity, pos, rot, vel)) in self
+            .last_physics_output
+            .dynamic_transforms
+            .iter()
+            .enumerate()
+        {
+            let pose = self.last_physics_output.display_pose(i);
             if dynamic_npc_ids.contains(&entity) {
-                dynamic_npc_states.insert(entity, (pos, vel));
+                dynamic_npc_states.insert(entity, (pos, vel, pose.0));
                 continue;
             }
-            if let Some(bounds) = self.prop_respawn_bounds
-                && (pos.y < bounds.min_y
-                    || pos.x.abs() > bounds.max_abs_x
-                    || pos.z.abs() > bounds.max_abs_z)
+            if let Some(reset_pos) = self
+                .respawn_policy
+                .as_ref()
+                .and_then(|policy| policy(entity, pos))
             {
-                let rx = ((entity.index % 9) as f64 - 4.0) * 1.6;
-                let reset_pos = bounds.respawn_anchor + DVec3::new(rx, 0.0, 0.0);
                 phys_in.teleports.push((entity, reset_pos));
                 self.world.set_world_transform(entity, reset_pos, rot, None);
             } else {
+                self.extraction_cache.display.insert(entity, pose);
                 self.world.set_world_transform(entity, pos, rot, None);
             }
         }
 
         // 2. Advance CPU 4-state Streaming Rings around current camera streaming source
         //    AND synchronize World Partition `ActiveSim` physics lifecycle -> PhysicsThread!
-        let stream_stats = self.world.update_streaming(camera.world_pos)?;
+        let start = Instant::now();
+        let cam_pos = self.simulation_origin.unwrap_or(camera.world_pos);
+        let cfg = self.world.config;
+        let view = camera.world_pos;
+        let delta = view - self.prev_camera_world_pos;
+        let lead = if self.frame_index > 1 && delta.length() < cfg.chunk_size_m as f64 {
+            (delta * f64::from(cfg.lookahead_s / dt.max(0.001)))
+                .clamp_length_max(cfg.chunk_size_m as f64)
+        } else {
+            DVec3::ZERO
+        };
+        let sources = engine_world::StreamSources {
+            simulation: cam_pos,
+            view,
+            predicted: if self.synchronous_streaming {
+                view
+            } else {
+                view + lead
+            },
+        };
+        let stream_stats = if self.synchronous_streaming {
+            self.world.stream_sync(sources)?
+        } else {
+            self.world.stream_frame(sources)?
+        };
         let (entered_phys, exited_phys) = self.world.take_streaming_physics_events();
         for eid in exited_phys {
             if self.registered_physics.remove(&eid) {
@@ -397,11 +506,11 @@ impl EngineRuntime {
             }
             if let Some(row) = self.world.get_row(eid)
                 && row.physics_proxy.is_valid()
-                && let Some(proxy) = self
-                    .assets
-                    .get(AssetHandle::<engine_assets::PhysicsProxyAsset>::new(
-                        row.physics_proxy,
-                    ))
+                && let Some(proxy) =
+                    self.assets
+                        .get(AssetHandle::<engine_assets::PhysicsProxyAsset>::new(
+                            row.physics_proxy,
+                        ))
                 && let Some(wpos) = self.world.world_position(eid)
             {
                 let kind = if row.tags.contains(EntityTags::DYNAMIC_BODY) {
@@ -427,8 +536,10 @@ impl EngineRuntime {
             }
         }
 
-        // 3. Advance rotating Citadel Astrolabe Turntable Carousels (kinematic physics targets)
-        for tt in &mut self.turntables {
+        timings.streaming = start.elapsed().as_secs_f32() * 1000.0;
+        let start = Instant::now();
+        // 3. Apply rotation motors to world transforms and physics targets.
+        for tt in &mut self.rotation_motors {
             tt.angle += tt.omega * dt;
             let axis = if tt.axis.length_squared() > 1e-4 {
                 tt.axis.normalize()
@@ -436,345 +547,187 @@ impl EngineRuntime {
                 Vec3::Y
             };
             let rot = tt.base_rot * Quat::from_axis_angle(axis, tt.angle);
-            self.world.set_world_transform(tt.entity, tt.center, rot, None);
+            self.world
+                .set_world_transform(tt.entity, tt.center, rot, None);
             if tt.is_kinematic_physics {
                 phys_in.kinematic_targets.push((tt.entity, tt.center, rot));
             }
         }
 
-        // 4. Parallel Mover 2.0 + UAF (Motion Matching + Inertialization + SkewWarp Motion Warping)
-        // Gated by the enlarged `world.config.active_radius_m` (320m + hysteresis): NPCs inside the active
-        // simulation ring run full physics + UAF; NPCs beyond it cleanly hold their cached pose at zero CPU cost.
+        // 4. Cull inactive agents, run their controllers, then batch pose evaluation.
         let active_r = self.world.config.active_radius_m;
         let active_h = self.world.config.ring_hysteresis_m;
-        let cam_pos = camera.world_pos;
 
-        let npc_count = self.npcs.len();
-        let mut active_npc_indices = Vec::with_capacity(npc_count);
-        let mut trajectories = Vec::with_capacity(npc_count);
-        let mut positions = Vec::with_capacity(npc_count);
-        let mut rotations = Vec::with_capacity(npc_count);
-        let mut phys_fb = Vec::with_capacity(npc_count);
-        let mut warp_lists = Vec::with_capacity(npc_count);
-
-        let bank_ref = self.motion_bank.as_deref();
+        let anim = &mut self.animation;
+        anim.inputs.clear();
+        anim.warps.clear();
+        anim.previous.clear();
+        anim.current.clear();
+        let revision = self.assets.revision();
+        if revision != anim.revision {
+            anim.rigs.clear();
+            anim.revision = revision;
+        }
+        let projected_scale = camera.height as f32 / (0.5 * camera.fov_y_rad).tan();
         let phys_query = self.last_physics_output.query_snapshot.as_deref();
         let t_now = self.elapsed_s;
         for (npc_idx, npc) in self.npcs.iter_mut().enumerate() {
-            let was_active = self.npc_sim_active.get(&npc.entity).copied().unwrap_or(true);
-            let has_cached_pose = self.npc_cached_skins.contains_key(&npc.entity);
+            let was_active = self
+                .npc_sim_active
+                .get(&npc.entity)
+                .copied()
+                .unwrap_or(true);
+            let Some(row) = self.world.get_row(npc.entity) else {
+                continue;
+            };
+            let has_cached_pose = !npc.uaf.palette.is_empty();
             let dx = npc.mover.state.position.x - cam_pos.x;
             let dz = npc.mover.state.position.z - cam_pos.z;
             let dist_xz = (dx * dx + dz * dz).sqrt() as f32;
-            let sim_lim = if was_active { active_r + active_h } else { active_r };
+            let sim_lim = if was_active {
+                active_r + active_h
+            } else {
+                active_r
+            };
             let in_sim_range = !has_cached_pose || dist_xz <= sim_lim;
             self.npc_sim_active.insert(npc.entity, in_sim_range);
-            self.world.set_entity_sim_active(npc.entity, in_sim_range);
+            if !has_cached_pose || in_sim_range != was_active {
+                self.world.set_entity_sim_active(npc.entity, in_sim_range);
+            }
             if !in_sim_range {
                 continue;
             }
-            active_npc_indices.push(npc_idx);
-            // 7-Role Foot-Locked Mover 2.0 + Rapier3D Physics + UAF Choreography:
-            //   0 = Parkour Hurdlers (Start -> Run 2.8m/s -> SkewWarp Vault -> Stop)
-            //   1 = Gap Leapers (Jog/Run 2.4m/s -> Jump across stepping stones)
-            //   2 = Sidewalk Walkers & Joggers (Natural Walk 1.30m/s & Sprint 2.85m/s)
-            //   3 = Tactical Strafe & Retreat Squad (Facing forward: Strafe-Left/Right/Backward/Idle at 1.0m/s)
-            //   4 = Circular Clockwork Gear Orbiters (1.95m/s jog matched to gear circumference!)
-            //   5 = Ceremonial Plaza Strollers (Calm 0.65m/s Slow-Walk / Idle + UpperBodyOverlay)
-            //   6 = Rapier3D Dynamic Physics Characters (Real dynamic capsules colliding with spheres,
-            //       dominoes, and bouncing off Sapphire Spring Catapult Pads!)
+            let skeleton = if row.skeleton.is_valid() {
+                row.skeleton
+            } else {
+                self.shared_skeleton.map_or(AssetId::INVALID, |h| h.id)
+            };
+            let bank = self
+                .locomotion_sets
+                .get(&skeleton)
+                .map(|s| &s.0)
+                .or(self.motion_bank.as_ref());
+            if let Some(bank) = bank
+                && skeleton.is_valid()
+                && anim
+                    .rigs
+                    .get(&skeleton)
+                    .is_none_or(|rig| !Arc::ptr_eq(&rig.bank, bank))
+                && let Some(asset) = self.assets.get(AssetHandle::<SkeletonAsset>::new(skeleton))
+            {
+                anim.rigs.insert(
+                    skeleton,
+                    RigBinding {
+                        binding: SkeletonBankBinding::build(&asset, bank),
+                        bank: Arc::clone(bank),
+                        skeleton: asset,
+                    },
+                );
+            }
+            if !was_active {
+                npc.mover.reset_frame();
+            }
+            let old_style = npc.uaf.desired_clip_range.clone();
             let impact_now = contact_impulses.get(&npc.entity).copied().unwrap_or(0.0);
-
-            if npc.is_dynamic_physics {
-                // Authoritative Rapier3D DynamicCharacter physics state -> drives NPC transform + UAF!
-                let (mut feet_pos, body_vel) = if let Some(&(bpos, bvel)) = dynamic_npc_states.get(&npc.entity) {
-                    (bpos - DVec3::new(0.0, 0.85, 0.0), bvel)
-                } else {
-                    (npc.mover.state.position, npc.mover.state.velocity)
-                };
-                // Safety respawn onto Kinetic Plaza if knocked off the bridge edge or blasted far away
-                if feet_pos.y < -6.0 || (feet_pos - npc.lane_origin).length() > 26.0 {
-                    feet_pos = npc.lane_origin + DVec3::new(0.0, 1.2, 0.0);
-                    phys_in
-                        .teleports
-                        .push((npc.entity, feet_pos + DVec3::new(0.0, 0.85, 0.0)));
-                }
-                let grounded = body_vel.y.abs() < 1.35 && feet_pos.y <= npc.lane_origin.y + 0.55;
-                npc.mover.state.position = feet_pos;
-                npc.mover.state.velocity = body_vel;
-                npc.mover.state.grounded = grounded;
-
-                // Patrol back & forth across the Kinetic Plaza, spring pads & domino lanes!
-                let patrol_t = t_now * 0.48 + npc.phase;
-                let target_pt = npc.lane_origin
-                    + DVec3::new(
-                        (patrol_t.cos() * npc.reach) as f64,
-                        0.0,
-                        (patrol_t.sin() * (npc.reach * 0.75)) as f64,
-                    );
-                let to_target = (target_pt - feet_pos).as_vec3();
-                let dir_xz = Vec3::new(to_target.x, 0.0, to_target.z).normalize_or_zero();
-                let desired_speed = if (npc.phase * 10.0) as i32 % 2 == 0 { 2.55 } else { 1.45 };
-                let desired_vel = dir_xz * desired_speed;
-                phys_in.character_drives.push((npc.entity, desired_vel));
-
-                let horiz_vel = Vec3::new(body_vel.x, 0.0, body_vel.z);
-                let actual_spd = horiz_vel.length();
-                let face_dir = if actual_spd > 0.35 {
-                    horiz_vel / actual_spd
-                } else {
-                    dir_xz
-                };
-                if face_dir.length_squared() > 0.01 {
-                    let target_q = Quat::from_rotation_y(face_dir.x.atan2(face_dir.z));
-                    npc.mover.state.orientation =
-                        npc.mover.state.orientation.slerp(target_q, (dt * 8.0).min(1.0));
-                }
-
-                // Choose UAF clip dynamically from real physical velocity & airborne/impact state!
-                let (style, clip_nat_spd) = if !grounded {
-                    ("run", 2.53f32)
-                } else if impact_now > 12.0 {
-                    ("backward", 0.76)
-                } else if actual_spd > 1.95 {
-                    ("run", 2.53)
-                } else if actual_spd > 0.25 {
-                    ("walk", 1.15)
-                } else {
-                    ("slow-walk", 0.56)
-                };
-                if let Some(bank) = bank_ref {
-                    npc.uaf.desired_clip_range = bank.sample_range_by_prefix(style);
-                }
-                npc.uaf.playback_speed = if !grounded {
-                    1.15
-                } else {
-                    (actual_spd / clip_nat_spd).clamp(0.70, 1.45)
-                };
-
-                let rot = npc.mover.state.orientation;
-                let visual_rot = rot * npc.mesh_root_rot;
-                self.world.set_world_transform(npc.entity, feet_pos, visual_rot, None);
-                let children: Vec<EntityId> = self.world.scene_graph.children(npc.entity).collect();
-                for child in children {
-                    self.world.set_world_transform(child, feet_pos, visual_rot, None);
-                }
-
-                let mut pred = TrajectoryPrediction {
-                    desired_speed: actual_spd,
-                    ..Default::default()
-                };
-                for (k, t_off) in [0.2f32, 0.4, 0.6].iter().enumerate() {
-                    pred.points[k] = engine_mover::TrajectoryPoint {
-                        time_offset_s: *t_off,
-                        local_offset: Vec3::new(0.0, 0.0, actual_spd * *t_off),
-                        facing_dir: Vec3::Z,
-                    };
-                }
-                trajectories.push(pred);
-                positions.push(feet_pos);
-                rotations.push(rot);
-                phys_fb.push(PhysicsAnimFeedback {
-                    grounded,
-                    ground_height_offset: 0.0,
-                    impact_impulse: impact_now,
-                    velocity: body_vel,
-                });
-                warp_lists.push(Vec::new());
-                continue;
+            let motion = npc.behavior.update(AgentUpdate {
+                mover: &mut npc.mover,
+                uaf: &mut npc.uaf,
+                bank: bank.map(Arc::as_ref),
+                query: phys_query,
+                body: dynamic_npc_states
+                    .get(&npc.entity)
+                    .map(|&(pos, vel, _)| (pos, vel)),
+                body_offset: npc.body_offset,
+                is_dynamic_physics: npc.is_dynamic_physics,
+                elapsed_s: t_now,
+                dt,
+                impact: impact_now,
+            });
+            if let Some(velocity) = motion.drive {
+                phys_in.character_drives.push((npc.entity, velocity));
             }
-
-            let (move_intent, look_dir, jump_trigger, vault_trigger, sprint_down, action_style, clip_nat_spd) =
-                match npc.role_kind {
-                    0 => {
-                        // Parkour Hurdlers: natural 2.75 m/s sprint matching `run_42/43` (2.53 m/s) + rhythmic jog recovery
-                        npc.mover.set_speeds(1.30, 2.75);
-                        let cycle = (t_now * 0.22 + npc.phase).sin();
-                        let dir_sign = if cycle >= 0.0 { 1.0 } else { -1.0 };
-                        let along = npc.lane_dir * dir_sign;
-                        let phase_mod = (t_now * 0.72 + npc.phase).rem_euclid(5.2);
-                        let vault = phase_mod > 2.4 && phase_mod < 2.48;
-                        let sprinting = phase_mod >= 0.65 && phase_mod < 4.55;
-                        let (style, nat) = if sprinting {
-                            ("run", 2.53f32)
-                        } else {
-                            ("walk", 1.15)
-                        };
-                        (along, along, false, vault, sprinting, Some(style), nat)
-                    }
-                    1 => {
-                        // Gap Leapers on Stepping Stones: crisp 2.35 m/s jog/run + rhythmic leaps
-                        npc.mover.set_speeds(1.35, 2.35);
-                        let cycle = (t_now * 0.24 + npc.phase).sin();
-                        let dir_sign = if cycle >= 0.0 { 1.0 } else { -1.0 };
-                        let along = npc.lane_dir * dir_sign;
-                        let jump = ((t_now * 0.58 + npc.phase) % 3.6) < 0.06;
-                        let (style, nat) = if dir_sign > 0.0 {
-                            ("run", 2.53f32)
-                        } else {
-                            ("jog-left", 2.02)
-                        };
-                        (along, along, jump, false, true, Some(style), nat)
-                    }
-                    3 => {
-                        // Tactical combat strafe & backward retreat facing the Central Spire (1.0 m/s foot-locked!)
-                        npc.mover.set_speeds(0.98, 2.40);
-                        let fwd = npc.lane_dir.normalize_or_zero();
-                        let right = Vec3::Y.cross(fwd).normalize_or_zero();
-                        let seg = ((t_now * 0.34 + npc.phase).rem_euclid(4.0)) as u32;
-                        match seg {
-                            0 => (right, fwd, false, false, false, Some("strafe-right"), 1.00f32),
-                            1 => (-right, fwd, false, false, false, Some("strafe-left"), 1.00),
-                            2 => (-fwd * 0.80, fwd, false, false, false, Some("backward"), 0.76),
-                            _ => (Vec3::ZERO, fwd, false, false, false, Some("idle"), 1.00),
-                        }
-                    }
-                    4 => {
-                        // Circular orbit around giant spinning Clockwork Gears at foot-locked 1.95 m/s!
-                        let radius = npc.reach.max(2.5);
-                        let omega = 1.95 / radius;
-                        let ang = t_now * omega + npc.phase;
-                        let tangent = Vec3::new(-ang.sin(), 0.0, ang.cos());
-                        let target_pos = npc.lane_origin
-                            + DVec3::new((ang.cos() * radius) as f64, 0.0, (ang.sin() * radius) as f64);
-                        npc.mover.state.position = target_pos;
-                        npc.mover.state.velocity = tangent * 1.95;
-                        npc.mover.state.grounded = true;
-                        let (style, nat) = if (npc.phase * 10.0) as i32 % 2 == 0 {
-                            ("jog-left", 2.02f32)
-                        } else {
-                            ("walk-left", 1.17)
-                        };
-                        (tangent, tangent, false, false, false, Some(style), nat)
-                    }
-                    5 => {
-                        // Ceremonial plaza strollers smoothly alternating Slow-Walk (0.65 m/s) & Walk (1.20 m/s)
-                        npc.mover.set_speeds(0.65, 1.20);
-                        let sgn = if (t_now * 0.16 + npc.phase).sin() >= 0.0 { 1.0 } else { -1.0 };
-                        let d = npc.lane_dir * sgn;
-                        let brisk = ((t_now * 0.20 + npc.phase).rem_euclid(4.0)) > 2.4;
-                        if brisk {
-                            (d, d, false, false, true, Some("walk"), 1.15f32)
-                        } else {
-                            (d, d, false, false, false, Some("slow-walk"), 0.56f32)
-                        }
-                    }
-                    _ => {
-                        // Role 2: Viaduct Sidewalk Walkers (1.28 m/s) & Runners (2.80 m/s) — zero foot slide!
-                        npc.mover.set_speeds(1.28, 2.80);
-                        let cycle = (t_now * 0.16 + npc.phase).sin();
-                        let dir_sign = if cycle >= 0.0 { 1.0 } else { -1.0 };
-                        let along = npc.lane_dir * dir_sign;
-                        let is_runner = ((npc.phase * 10.0) as i32) % 3 == 0;
-                        if is_runner && ((t_now * 0.35 + npc.phase) % 7.0) < 0.04 {
-                            npc.mover.queue_layered_move(Box::new(engine_mover::DashMove {
-                                direction: along,
-                                speed: 4.2,
-                                remaining_s: 0.30,
-                            }));
-                        }
-                        let (style, nat) = if is_runner { ("run", 2.53f32) } else { ("walk", 1.15) };
-                        (along, along, false, false, is_runner, Some(style), nat)
-                    }
-                };
-
-            if let (Some(bank), Some(prefix)) = (bank_ref, action_style) {
-                npc.uaf.desired_clip_range = bank.sample_range_by_prefix(prefix);
+            if let Some(feet) = motion.teleport {
+                npc.mover.reset_frame();
+                npc.mover.state.position = feet;
+                phys_in.teleports.push((npc.entity, feet + npc.body_offset));
             }
-
-            let warped_rm = if vault_trigger && npc.uaf.last_root_motion.ignore_obstacles {
-                Some(npc.uaf.last_root_motion)
-            } else {
-                None
-            };
-            let input = MoverInputCmd {
-                move_intent,
-                look_dir,
-                jump_pressed: jump_trigger,
-                vault_pressed: vault_trigger,
-                sprint_down,
-                warped_root_motion: warped_rm,
-            };
-            let pred: TrajectoryPrediction = if npc.role_kind == 4 {
-                // Orbiters keep exact circular radius on gear rim while updating facing orientation smoothly
-                let yaw = look_dir.x.atan2(look_dir.z);
-                npc.mover.state.orientation = Quat::from_rotation_y(yaw);
-                TrajectoryPrediction {
-                    desired_speed: 1.95,
-                    ..Default::default()
-                }
-            } else {
-                // Pass double-buffered read-only `PhysicsSceneQuery` for real Sweep & Slide adjudication!
-                npc.mover.simulate_step(&input, phys_query, dt)
-            };
-
-            let actual_planar = Vec3::new(npc.mover.state.velocity.x, 0.0, npc.mover.state.velocity.z).length();
-            npc.uaf.playback_speed = if action_style == Some("idle") {
-                1.0
-            } else {
-                (actual_planar / clip_nat_spd.max(0.4)).clamp(0.78, 1.38)
-            };
-
-            // Keep linear-lane NPCs smoothly patrolling within their assigned deck/lane corridor
-            if npc.role_kind != 4 {
-                let offset_from_lane = (npc.mover.state.position - npc.lane_origin).as_vec3();
-                let along = offset_from_lane.dot(npc.lane_dir);
-                if along.abs() > npc.reach {
-                    let clamped = along.clamp(-npc.reach, npc.reach);
-                    npc.mover.state.position = npc.lane_origin
-                        + (npc.lane_dir * clamped).as_dvec3()
-                        + DVec3::new(0.0, npc.mover.state.position.y - npc.lane_origin.y, 0.0);
-                }
-                if npc.mover.state.position.y < npc.lane_origin.y {
-                    npc.mover.state.position.y = npc.lane_origin.y;
-                    npc.mover.state.grounded = true;
-                }
-            }
-
             let pos = npc.mover.state.position;
             let rot = npc.mover.state.orientation;
             let visual_rot = rot * npc.mesh_root_rot;
-            self.world.set_world_transform(npc.entity, pos, visual_rot, None);
-            let children: Vec<EntityId> = self.world.scene_graph.children(npc.entity).collect();
-            for child in children {
+            self.world
+                .set_world_transform(npc.entity, pos, visual_rot, None);
+            let display = dynamic_npc_states
+                .get(&npc.entity)
+                .filter(|_| motion.teleport.is_none())
+                .map(|&(_, _, p)| (p - npc.body_offset, visual_rot))
+                .or_else(|| {
+                    npc.mover
+                        .display_pose()
+                        .map(|(p, q)| (p, q * npc.mesh_root_rot))
+                });
+            if let Some(pose) = display {
+                self.extraction_cache.display.insert(npc.entity, pose);
+            }
+            anim.children.clear();
+            anim.children
+                .extend(self.world.scene_graph.children(npc.entity));
+            for &child in &anim.children {
+                if let Some(pose) = display {
+                    self.extraction_cache.display.insert(child, pose);
+                }
                 self.world.set_world_transform(child, pos, visual_rot, None);
             }
-            phys_in.kinematic_targets.push((
-                npc.entity,
-                pos + DVec3::new(0.0, 0.85, 0.0),
-                rot,
-            ));
+            if !npc.is_dynamic_physics {
+                phys_in
+                    .kinematic_targets
+                    .push((npc.entity, pos + npc.body_offset, rot));
+            }
 
             // Ground height raycast via lock-free double-buffered `PhysicsSceneQuery` -> drives FootIK!
             let ground_offset = phys_query
+                .filter(|_| !npc.is_dynamic_physics)
                 .and_then(|q| {
                     q.raycast_down(pos + DVec3::new(0.0, 0.9, 0.0), 1.6, Some(npc.entity))
                         .map(|h| (h.point.y - pos.y).clamp(-0.35, 0.35) as f32)
                 })
                 .unwrap_or(0.0);
-            trajectories.push(pred);
-            positions.push(pos);
-            rotations.push(rot);
-            phys_fb.push(PhysicsAnimFeedback {
-                grounded: npc.mover.state.grounded,
-                ground_height_offset: ground_offset,
-                impact_impulse: impact_now,
-                velocity: npc.mover.state.velocity,
-            });
-            let mut resolved_warps = npc.warp_targets.clone();
-            for wt in &mut resolved_warps {
+            let first = anim.warps.len();
+            anim.warps.extend_from_slice(&npc.warp_targets);
+            for wt in &mut anim.warps[first..] {
                 if let Some(anchor) = wt.anchor_entity
                     && let Some(anchor_pos) = self.world.world_position(anchor)
                 {
                     wt.world_pos = anchor_pos;
                 }
             }
-            warp_lists.push(resolved_warps);
+            let reset =
+                !was_active || motion.teleport.is_some() || old_style != npc.uaf.desired_clip_range;
+            let critical = self.selected_entity == Some(npc.entity)
+                || !npc.warp_targets.is_empty()
+                || !npc.mover.state.grounded
+                || impact_now > 2.0
+                || npc.uaf.last_root_motion.ignore_obstacles;
+            let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;
+            anim.inputs.push(ActorInput {
+                index: npc_idx,
+                skeleton,
+                prediction: motion.prediction,
+                targets: first..anim.warps.len(),
+                interval: pose_interval(projected, critical),
+                reset,
+                physics: PhysicsAnimFeedback {
+                    grounded: npc.mover.state.grounded,
+                    ground_height_offset: ground_offset,
+                    impact_impulse: impact_now,
+                    velocity: npc.mover.state.velocity,
+                },
+            });
         }
 
-        // Zero-copy double-buffered swap: previous frame poses become `npc_prev_skins` in O(1)!
-        std::mem::swap(&mut self.npc_prev_skins, &mut self.npc_cached_skins);
-
+        timings.movement = start.elapsed().as_secs_f32() * 1000.0;
+        let start = Instant::now();
+        let active_npc_count = anim.inputs.len() as u32;
+        let palette_size = self.npcs.iter().map(|n| n.uaf.palette.len()).sum::<usize>() * 2;
         // Place Dual Current + Previous 32 × 12-Bone Hierarchical Nanite Foliage Wind Palettes
         // at FIXED offset `0..768` BEFORE variable-count NPC palettes ONLY when foliage exists in the World
         // (keeping static tree `skin_offset` bit-identical across frames & skipping work on foliage-free worlds!).
@@ -787,116 +740,73 @@ impl EngineRuntime {
                 );
                 let curr_len = curr_foliage_mats.len() as u32;
                 let mut mats = Vec::with_capacity(
-                    curr_foliage_mats.len() + prev_foliage_mats.len() + active_npc_indices.len() * 64,
+                    curr_foliage_mats.len() + prev_foliage_mats.len() + palette_size,
                 );
                 mats.extend(curr_foliage_mats);
                 mats.extend(prev_foliage_mats);
                 (Some(0u32), Some(curr_len), mats)
             } else {
-                (None, None, Vec::with_capacity(active_npc_indices.len() * 64))
+                (None, None, Vec::with_capacity(palette_size))
             };
-        let npc_skin_base = skin_matrices.len() as u32;
-
-        // Parallel IN-PLACE UAF evaluation on WorkerPool with precomputed `SkeletonBankBinding` (ZERO UafInstance clones & ZERO HashMap allocs!)
-        let active_npc_count = active_npc_indices.len() as u32;
-        let mut entity_skin_slices: HashMap<EntityId, (u32, u32)> = if let (Some(bank), Some(skel_h)) =
-            (&self.motion_bank, self.shared_skeleton)
-            && let Some(skel) = self.assets.get(skel_h)
-            && !active_npc_indices.is_empty()
-        {
-            if self.skeleton_binding.is_none() {
-                self.skeleton_binding = Some(SkeletonBankBinding::build(&skel, bank));
+        // Copy the last displayed palettes directly into the immutable frame before
+        // workers overwrite the actors' persistent palettes. Dormant actors need only one copy.
+        let entity_prev_skin_slices = &mut anim.previous;
+        let entity_skin_slices = &mut anim.current;
+        let mut jobs = Vec::with_capacity(anim.inputs.len());
+        let mut inputs = anim.inputs.iter().peekable();
+        for (index, npc) in self.npcs.iter_mut().enumerate() {
+            let Some(input) = inputs.next_if(|a| a.index == index) else {
+                continue;
+            };
+            let Some(rig) = anim.rigs.get(&input.skeleton) else {
+                continue;
+            };
+            if !npc.uaf.palette.is_empty() && !input.reset {
+                let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
+                skin_matrices.extend_from_slice(&npc.uaf.palette);
+                entity_prev_skin_slices.insert(npc.entity, slice);
             }
-            let binding = self.skeleton_binding.as_ref().unwrap();
-            let active_set: HashSet<usize> = active_npc_indices.iter().copied().collect();
-            let mut uaf_refs: Vec<&mut UafInstance> = Vec::with_capacity(active_npc_indices.len());
-            for (idx, npc) in self.npcs.iter_mut().enumerate() {
-                if active_set.contains(&idx) {
-                    uaf_refs.push(&mut npc.uaf);
-                }
-            }
-            let (npc_mats, mut npc_slices) = evaluate_uaf_batch_bound(
-                &self.workers,
-                &self.uaf_stack,
-                bank,
-                &skel,
-                binding,
-                dt,
-                &mut uaf_refs,
-                &positions,
-                &rotations,
-                &trajectories,
-                &phys_fb,
-                &warp_lists,
-            );
-            for &idx in &active_npc_indices {
-                let eid = self.npcs[idx].entity;
-                if let Some(&(off, cnt)) = npc_slices.get(&eid) {
-                    let s = off as usize;
-                    let e = s + cnt as usize;
-                    if e <= npc_mats.len() {
-                        let dst = self.npc_cached_skins.entry(eid).or_default();
-                        dst.clear();
-                        dst.extend_from_slice(&npc_mats[s..e]);
-                    }
-                }
-            }
-            skin_matrices.extend(npc_mats);
-            for (off, _) in npc_slices.values_mut() {
-                *off += npc_skin_base;
-            }
-            npc_slices
-        } else {
-            HashMap::new()
-        };
-
-        // Append cached poses for any dormant out-of-range NPCs so they never snap to T-pose
-        for npc in &self.npcs {
-            if !entity_skin_slices.contains_key(&npc.entity)
-                && let Some(prev_cached) = self.npc_prev_skins.get(&npc.entity)
-            {
-                let off = skin_matrices.len() as u32;
-                let cnt = prev_cached.len() as u32;
-                skin_matrices.extend_from_slice(prev_cached);
-                entity_skin_slices.insert(npc.entity, (off, cnt));
-                let dst = self.npc_cached_skins.entry(npc.entity).or_default();
-                dst.clear();
-                dst.extend_from_slice(prev_cached);
-            }
+            let stack = self
+                .locomotion_sets
+                .get(&input.skeleton)
+                .map_or(&self.uaf_stack, |s| &s.1);
+            jobs.push(PoseJob {
+                instance: &mut npc.uaf,
+                skeleton: &rig.skeleton,
+                binding: &rig.binding,
+                stack,
+                interval: input.interval,
+                reset: input.reset,
+                ctx: UafEvalContext {
+                    dt,
+                    world_pos: npc.mover.state.position,
+                    world_rot: npc.mover.state.orientation,
+                    trajectory: input.prediction,
+                    warp_targets: &anim.warps[input.targets.clone()],
+                    physics: input.physics,
+                    bank: &rig.bank,
+                    leg_bone_lengths: rig.binding.leg_bone_lengths,
+                },
+            });
         }
-
-        // Propagate parent NPC skinning palette slices to attached SceneGraph child submeshes
-        let child_skin_links: Vec<(EntityId, (u32, u32))> = self
-            .npcs
-            .iter()
-            .filter_map(|npc| {
-                let slice = *entity_skin_slices.get(&npc.entity)?;
-                Some(
-                    self.world
-                        .scene_graph
-                        .children(npc.entity)
-                        .map(move |child| (child, slice))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .flatten()
-            .collect();
-        for (child, slice) in child_skin_links {
-            entity_skin_slices.insert(child, slice);
+        if anim.rigs.len() > 1 {
+            jobs.sort_unstable_by_key(|job| job.skeleton as *const SkeletonAsset);
         }
-
-        // Append previous-frame NPC bone palettes so `material_resolve` computes exact skeletal motion vectors!
-        let mut entity_prev_skin_slices: HashMap<EntityId, (u32, u32)> =
-            HashMap::with_capacity(entity_skin_slices.len());
+        self.evaluated_poses = evaluate_pose_jobs(&self.workers, &mut jobs);
         for npc in &self.npcs {
-            if let Some(prev_pose) = self.npc_prev_skins.get(&npc.entity) {
-                let off = skin_matrices.len() as u32;
-                let cnt = prev_pose.len() as u32;
-                skin_matrices.extend_from_slice(prev_pose);
-                entity_prev_skin_slices.insert(npc.entity, (off, cnt));
-                for child in self.world.scene_graph.children(npc.entity) {
-                    entity_prev_skin_slices.insert(child, (off, cnt));
-                }
+            if npc.uaf.palette.is_empty() || !self.world.is_alive(npc.entity) {
+                continue;
+            }
+            let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
+            skin_matrices.extend_from_slice(&npc.uaf.palette);
+            entity_skin_slices.insert(npc.entity, slice);
+            let previous = entity_prev_skin_slices
+                .get(&npc.entity)
+                .copied()
+                .unwrap_or(slice);
+            for child in self.world.scene_graph.children(npc.entity) {
+                entity_skin_slices.insert(child, slice);
+                entity_prev_skin_slices.insert(child, previous);
             }
         }
 
@@ -940,6 +850,15 @@ impl EngineRuntime {
                 );
                 let combined = parent_rs * bone_mat * att.local_transform;
                 let (scl, rot, off_rel) = combined.to_scale_rotation_translation();
+                if let Some(&(display_pos, display_rot)) =
+                    self.extraction_cache.display.get(&att.parent)
+                {
+                    let delta = display_rot * parent_row.transform.rot().inverse();
+                    self.extraction_cache.display.insert(
+                        child,
+                        (display_pos + (delta * off_rel).as_dvec3(), delta * rot),
+                    );
+                }
                 socket_updates.push((child, parent_pos + off_rel.as_dvec3(), rot, scl));
             }
             for (child, wpos, rot, scl) in socket_updates {
@@ -947,15 +866,16 @@ impl EngineRuntime {
             }
         }
 
+        timings.animation = start.elapsed().as_secs_f32() * 1000.0;
+        let start = Instant::now();
         // 5. Cross-Chunk Entity Migration Sync Point (zero-fragmentation 64 KiB SoA relocation)
-        let mig_reqs = self.world.collect_migrations();
-        if !mig_reqs.is_empty() {
-            let _ = self.world.flush_migrations(&mig_reqs)?;
-        }
+        self.world.migrate_dirty()?;
 
+        timings.migration = start.elapsed().as_secs_f32() * 1000.0;
         // 6. Launch asynchronous Rapier3D physics step for Frame N+1 while RT + RHI render Frame N
         self.physics_thread.submit_step(phys_in, dt)?;
 
+        let start = Instant::now();
         // 7. Extract completely immutable RenderSnapshot (Camera-Relative + 64B GpuLight + Skin palettes)
         // Store UNJITTERED view_proj AND rebase previous frame's view_proj into CURRENT camera-relative
         // coordinates so TAA motion vectors are 100% exact during camera translation!
@@ -966,7 +886,7 @@ impl EngineRuntime {
             let cam_delta = (camera.world_pos - self.prev_camera_world_pos).as_vec3();
             self.prev_view_proj * Mat4::from_translation(cam_delta)
         };
-        let snapshot = extract_snapshot(
+        let snapshot = extract_snapshot_cached(
             self.frame_index,
             dt,
             &self.world,
@@ -974,27 +894,27 @@ impl EngineRuntime {
             camera.clone(),
             prev_vp,
             &mut self.prev_world_models,
-            &entity_skin_slices,
-            &entity_prev_skin_slices,
+            entity_skin_slices,
+            entity_prev_skin_slices,
             foliage_skin_base,
             prev_foliage_skin_base,
             skin_matrices,
             self.selected_entity,
+            &mut self.extraction_cache,
         );
         self.prev_view_proj = cur_vp_unjittered;
         self.prev_camera_world_pos = camera.world_pos;
         self.prev_elapsed_s = self.elapsed_s;
         let active_lights = snapshot.lights.len() as u32;
+        timings.extraction = start.elapsed().as_secs_f32() * 1000.0;
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;
 
         // 8. Dispatch immutable RenderSnapshot to dedicated Render Thread -> RHI Thread -> GPU
         //    In interactive / benchmark mode (`!readback_rgba`), this returns immediately after
         //    harvesting Frame N-1's RT reply, so GT(N+1) runs in parallel with RT(N) & GPU(N-1)!
-        let (metrics, rgba8) = self.render_thread.render_frame(
-            snapshot,
-            self.render_config,
-            readback_rgba,
-        )?;
+        let (metrics, rgba8) =
+            self.render_thread
+                .render_frame(snapshot, self.render_config, readback_rgba)?;
 
         let now = Instant::now();
         if let Some(prev) = self.last_frame_instant.replace(now) {
@@ -1006,7 +926,7 @@ impl EngineRuntime {
         if let Some(ref mut br) = bridge {
             // Refresh the full World Partition grid summary every 4 frames or on chunk transition
             if self.cached_chunk_summary.is_empty()
-                || self.frame_index % 4 == 0
+                || self.frame_index.is_multiple_of(4)
                 || stream_stats.chunks_loaded_this_frame > 0
                 || stream_stats.chunks_unloaded_this_frame > 0
             {
@@ -1032,6 +952,7 @@ impl EngineRuntime {
                 gt_ms,
                 rt_ms: metrics.rt_ms,
                 rhi_ms: metrics.rhi.last_submit_ms,
+                gpu_profile: self.render_thread.gpu_profiler.latest(),
                 phys_ms: self.last_physics_output.step_ms,
                 cpu_blocks_used: self.world.arena.used_blocks_count(),
                 cpu_blocks_total: self.world.arena.total_blocks(),
@@ -1068,6 +989,7 @@ impl EngineRuntime {
         }
 
         Ok(FrameOutcome {
+            timings,
             metrics,
             gt_ms,
             rgba8,
@@ -1147,7 +1069,10 @@ impl EngineRuntime {
             lines.push(format!("Entity: {name} (#{}:g{})", id.index, id.generation));
         }
         if let Some(pos) = self.world.world_position(id) {
-            lines.push(format!("WorldPos: ({:.2}, {:.2}, {:.2})", pos.x, pos.y, pos.z));
+            lines.push(format!(
+                "WorldPos: ({:.2}, {:.2}, {:.2})",
+                pos.x, pos.y, pos.z
+            ));
         }
         if let Some(loc) = self.world.locations.get(id.index as usize) {
             if loc.persistent {
@@ -1163,7 +1088,11 @@ impl EngineRuntime {
             }
         }
         if let Some(row) = self.world.get_row(id) {
-            lines.push(format!("Tags: {} ({:#x})", Self::format_tags_short(row.tags), row.tags.0));
+            lines.push(format!(
+                "Tags: {} ({:#x})",
+                Self::format_tags_short(row.tags),
+                row.tags.0
+            ));
             lines.push(format!(
                 "Scale: ({:.2}, {:.2}, {:.2}) | BoundsR: {:.1}m",
                 row.transform.scl().x,
@@ -1171,7 +1100,10 @@ impl EngineRuntime {
                 row.transform.scl().z,
                 row.bounds[3]
             ));
-            lines.push(format!("Mesh: {:#x} | Mat: {:#x}", row.mesh.0, row.material.0));
+            lines.push(format!(
+                "Mesh: {:#x} | Mat: {:#x}",
+                row.mesh.0, row.material.0
+            ));
         }
         lines
     }

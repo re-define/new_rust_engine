@@ -3,9 +3,7 @@ use engine_assets::{
     AssetRegistry, FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, MaterialAsset, MeshAsset,
     ShadingModel,
 };
-pub use engine_assets::{
-    GpuSkinVertex, GpuVertex, pack_oct_normal_snorm16x2, pack_skin_vertex,
-};
+pub use engine_assets::{GpuSkinVertex, GpuVertex, pack_oct_normal_snorm16x2, pack_skin_vertex};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_world::{ChunkResidency, LightKind, World};
 use glam::{DVec3, Mat4, Vec3, Vec4};
@@ -117,6 +115,20 @@ pub mod cluster_args {
     pub const STAT_BVH_HIZ_CULLED: usize = 116;
 
     pub const SHADOW_NEAR_BRICK: u32 = 128;
+    pub const SHADOW_RETRY: u32 = 140;
+    pub const WORD_COUNT: usize = SHADOW_RETRY as usize + 4;
+    pub const BYTE_COUNT: usize = WORD_COUNT * std::mem::size_of::<u32>();
+    pub const BVH_MAIN: [u32; 8] = [
+        BVH_PING_A,
+        BVH_PING_B,
+        BVH_PASS2_A,
+        BVH_PASS2_B,
+        104,
+        108,
+        132,
+        136,
+    ];
+    pub const BVH_RECOVERY: [u32; 3] = [BVH_DEFERRED, 120, 124];
 }
 
 /// 48-byte dynamic-only previous-frame affine transform (`GpuPrevModel`).
@@ -177,15 +189,16 @@ pub struct GpuCamera {
     /// P2 Real Paged Virtual Geometry Physical Pools (`GpuOnly` 64 KiB Root / 128 KiB Streaming) + Feedback!
     pub geom_root_pool_bda: u64,
     pub geom_stream_pool_bda: u64,
-    pub geom_feedback_hash_bda: u64,
-    pub geom_feedback_compact_bda: u64,
+    pub feedback_mask: u32,
+    pub shadow_streaming: u32,
+    pub geom_feedback_bda: u64,
     pub geom_page_used_bits_bda: u64,
     /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[]`) for zero-flattening Nanite Assemblies!
     pub assembly_transforms_bda: u64,
 }
 const _: () = assert!(std::mem::size_of::<GpuCamera>() == 752);
 
-/// Cache-line aligned 64-byte physical light matching Citadel's 7 light kinds.
+/// Cache-line aligned 64-byte physical light shared by all light kinds.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C, align(64))]
 pub struct GpuLight {
@@ -278,20 +291,22 @@ pub struct GpuInstancePatch {
 }
 const _: () = assert!(std::mem::size_of::<GpuInstancePatch>() == 128);
 
+use crate::layout::VSM_PAGE_WIDTHS;
+
 /// 192-byte GPU Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap Frame Descriptor
 /// matching `GpuVsmFrame` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVsmFrame {
     pub world_to_sun: [[f32; 4]; 4],
-    pub levels: [[i32; 4]; 5],
+    pub levels: [[i32; 4]; VSM_PAGE_WIDTHS.len()],
     pub limits: [u32; 4],
     pub view_center: [f32; 4],
     pub cascade_params: [f32; 4],
 }
 const _: () = assert!(std::mem::size_of::<GpuVsmFrame>() == 192);
 
-/// 200-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA table
+/// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA table
 /// matching `GpuVisFrameDesc` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -317,12 +332,11 @@ pub struct GpuVisFrameDesc {
     pub cluster_args_bda: u64,
     pub shading_mask_bda: u64,
     pub world_surface_bda: u64,
-    pub svt_feedback_hash_bda: u64,
-    pub svt_feedback_compact_bda: u64,
+    pub svt_feedback_bda: u64,
     pub soft_tri_p1_bda: u64,
     pub soft_tri_p2_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 200);
+const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 192);
 
 /// 128-byte GPU->CPU asynchronous telemetry & streaming demand feedback packet (`uint[32]`),
 /// read back on retired frame slot `N - 2` with zero pipeline stalls!
@@ -334,6 +348,16 @@ pub struct GpuFeedbackPacket {
 const _: () = assert!(std::mem::size_of::<GpuFeedbackPacket>() == 128);
 
 impl GpuFeedbackPacket {
+    pub fn shadow_jobs(&self) -> [u32; 4] {
+        [self.raw[10], self.raw[11], self.raw[12], self.raw[13]]
+    }
+
+    pub fn shadow_pressure(&self) -> f32 {
+        let [vb, fb, vt, ft] = self.shadow_jobs();
+        (vb.max(fb) as f32 / self.raw[15].max(1) as f32)
+            .max(vt.max(ft) as f32 / self.raw[16].max(1) as f32)
+    }
+
     pub fn frustum_visible(&self) -> u32 {
         self.raw[0]
     }
@@ -519,7 +543,9 @@ impl CameraSnapshot {
         );
 
         // Full f64 LWC projection into light-space clipmap page indices (zero precision loss at >10 km!)
-        let dir_to_target = (self.target - self.world_pos).as_vec3().clamp_length_max(32.0);
+        let dir_to_target = (self.target - self.world_pos)
+            .as_vec3()
+            .clamp_length_max(32.0);
         let vsm_center_w = self.world_pos + dir_to_target.as_dvec3();
         let r_d = r.as_dvec3();
         let u_d = u.as_dvec3();
@@ -528,9 +554,8 @@ impl CameraSnapshot {
         let center_ly = vsm_center_w.dot(u_d);
         let focus_sun_z = self.target.dot(l_d) as f32;
 
-        // Exact sub-texel sun-direction hash (matching UE5 VSM invariant: cached pages are reused at
-        // 90%+ hit rate whenever the directional sun is stationary, and cleanly refreshed without ANY
-        // angular drift or resetting snap whenever the sun rotates during a time-lapse cycle!).
+        // Camera motion can reuse absolute light pages. A change in quantized
+        // light direction invalidates all static depths in the old projection.
         let qx = (l.x * 4096.0).round() as i32;
         let qy = (l.y * 4096.0).round() as i32;
         let qz = (l.z * 4096.0).round() as i32;
@@ -539,9 +564,8 @@ impl CameraSnapshot {
             ^ qz.wrapping_mul(83_492_791))
             | 1;
 
-        const PAGE_WIDTHS: [f32; 5] = [8.0, 16.0, 32.0, 64.0, 128.0];
-        let mut levels = [[0i32; 4]; 5];
-        for (idx, &pw) in PAGE_WIDTHS.iter().enumerate() {
+        let mut levels = [[0i32; 4]; VSM_PAGE_WIDTHS.len()];
+        for (idx, &pw) in VSM_PAGE_WIDTHS.iter().enumerate() {
             let pw_d = pw as f64;
             let ox = (center_lx / pw_d).floor() as i32 - 4;
             let oy = (center_ly / pw_d).floor() as i32 - 4;
@@ -551,7 +575,7 @@ impl CameraSnapshot {
         GpuVsmFrame {
             world_to_sun: world_to_sun.to_cols_array_2d(),
             levels,
-            limits: [8, 128, 256, 160],
+            limits: [8, 128, 256, crate::PageBudgets::default().shadow_updates],
             view_center: [center_lx as f32, center_ly as f32, focus_sun_z, focus_sun_z],
             cascade_params: [380.0, 820.0, 460.0, 1250.0],
         }
@@ -603,6 +627,24 @@ pub fn foliage_wind_variant(world_pos: DVec3) -> usize {
     h % FOLIAGE_WIND_VARIANTS
 }
 
+#[derive(Default)]
+pub struct ExtractionCache {
+    blocks: HashMap<engine_core::BlockId, StaticBlock>,
+    asset_revision: u64,
+    foliage_offsets: (Option<u32>, Option<u32>),
+    pub reused_items: usize,
+    /// Interpolated visual poses never feed back into simulation or movement.
+    pub display: HashMap<EntityId, (DVec3, glam::Quat)>,
+}
+
+struct StaticBlock {
+    slot: u32,
+    version: u64,
+    residency: ChunkResidency,
+    used: bool,
+    items: Vec<ExtractedRenderItem>,
+}
+
 /// Extract an immutable `RenderSnapshot` from the chunked `World` at the end of a Game Thread tick.
 /// Converts all double-precision chunk positions to Camera-Relative float32 and packs Light Entities
 /// into 64B `GpuLight`s.
@@ -622,7 +664,52 @@ pub fn extract_snapshot(
     skin_matrices: Vec<Mat4>,
     selected_entity: Option<EntityId>,
 ) -> RenderSnapshot {
-    let mut items = Vec::with_capacity(28_000);
+    extract_snapshot_cached(
+        frame_index,
+        delta_time_s,
+        world,
+        assets,
+        camera,
+        prev_view_proj,
+        prev_world_models,
+        entity_skin_slices,
+        entity_prev_skin_slices,
+        foliage_skin_base,
+        prev_foliage_skin_base,
+        skin_matrices,
+        selected_entity,
+        &mut ExtractionCache::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_snapshot_cached(
+    frame_index: u64,
+    delta_time_s: f32,
+    world: &World,
+    assets: &AssetRegistry,
+    camera: CameraSnapshot,
+    prev_view_proj: Mat4,
+    prev_world_models: &mut HashMap<EntityId, (DVec3, Mat4)>,
+    entity_skin_slices: &HashMap<EntityId, (u32, u32)>,
+    entity_prev_skin_slices: &HashMap<EntityId, (u32, u32)>,
+    foliage_skin_base: Option<u32>,
+    prev_foliage_skin_base: Option<u32>,
+    skin_matrices: Vec<Mat4>,
+    selected_entity: Option<EntityId>,
+    cache: &mut ExtractionCache,
+) -> RenderSnapshot {
+    let revision = assets.revision();
+    let offsets = (foliage_skin_base, prev_foliage_skin_base);
+    if cache.asset_revision != revision || cache.foliage_offsets != offsets {
+        cache.blocks.clear();
+        cache.asset_revision = revision;
+        cache.foliage_offsets = offsets;
+    }
+    cache.reused_items = 0;
+    prev_world_models.retain(|id, _| world.is_alive(*id));
+    let mut items: Vec<ExtractedRenderItem> =
+        Vec::with_capacity(world.last_streaming_stats.total_entities as usize);
     let mut dir_lights: Vec<(GpuLight, bool)> = Vec::new();
     let mut local_lights = Vec::new();
     let mut mesh_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
@@ -630,221 +717,300 @@ pub fn extract_snapshot(
     let mut asm_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
         HashMap::with_capacity(16);
 
-    world.for_each_entity(|_coord, chunk_origin, residency, row| {
-        // 1. Light Entities -> 64B GpuLight
-        if row.tags.contains(EntityTags::LIGHT)
-            && let Some(light) = world.lights.get(&row.id)
+    world.for_each_block(|bid, chunk_origin, residency, authored| {
+        use engine_world::block_soa;
+        let header = world.arena.header(bid);
+        let start = items.len();
+        if authored
+            && let Some(block) = cache.blocks.get_mut(&bid)
+            && (block.slot, block.version, block.residency)
+                == (header.chunk_slot, header.version, residency)
         {
-            let world_pos = chunk_origin + row.transform.pos().as_dvec3();
-            let rel_pos = (world_pos - camera.world_pos).as_vec3();
-            let aim_dir = (row.transform.rot() * Vec3::NEG_Z).normalize_or_zero();
-            let (shape_params, range) = match light.kind {
-                LightKind::Directional {
-                    angular_radius_deg,
-                    sky_fraction,
-                } => ([angular_radius_deg, 0.0, sky_fraction, 0.0], 0.0),
-                LightKind::Point { range, radius } => ([radius, 0.0, 0.0, 0.0], range),
-                LightKind::Spot {
-                    range,
-                    inner_cone_deg,
-                    outer_cone_deg,
-                    radius,
-                } => (
-                    [
-                        radius,
-                        inner_cone_deg.to_radians().cos(),
-                        outer_cone_deg.to_radians().cos(),
-                        0.0,
-                    ],
-                    range,
-                ),
-                LightKind::RectArea {
-                    width,
-                    height,
-                    range,
-                    two_sided,
-                } => ([width, height, 0.0, if two_sided { 1.0 } else { 0.0 }], range),
-                LightKind::DiskArea {
-                    radius,
-                    range,
-                    two_sided,
-                } => ([radius, 0.0, 0.0, if two_sided { 1.0 } else { 0.0 }], range),
-                LightKind::TubeArea {
-                    length,
-                    radius,
-                    range,
-                } => ([radius, length, 0.0, 0.0], range),
-                LightKind::Hemisphere { ground_color } => {
-                    ([ground_color[0], ground_color[1], ground_color[2], 0.0], 0.0)
-                }
-            };
-            let gpu_l = GpuLight {
-                pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
-                dir_and_type: [aim_dir.x, aim_dir.y, aim_dir.z, light.kind.type_code() as f32],
-                color_and_power: [
-                    light.color[0],
-                    light.color[1],
-                    light.color[2],
-                    light.intensity,
-                ],
-                shape_params,
-            };
-            if matches!(light.kind, LightKind::Directional { .. }) {
-                dir_lights.push((gpu_l, light.casts_shadows));
-            } else {
-                local_lights.push(gpu_l);
-            }
-        }
-
-        // 2. Visible Renderable Entities -> ExtractedRenderItem (regular mesh OR GPU-native Nanite Assembly!)
-        if !row.tags.contains(EntityTags::VISIBLE) {
+            block.used = true;
+            cache.reused_items += block.items.len();
+            // Preserve world-space bounds and orientation. Both motion-vector matrices use
+            // the current view origin, even across a floating-origin shift.
+            items.extend(block.items.iter().map(|cached| {
+                let mut item = cached.clone();
+                item.model.w_axis = (item.world_pos - camera.world_pos).as_vec3().extend(1.0);
+                item.prev_model = item.model;
+                item.bounds_center_rel = (item.bounds_center_world - camera.world_pos)
+                    .as_vec3()
+                    .to_array();
+                item
+            }));
             return;
         }
-        let asm_id = world.assemblies.get(&row.id).copied().unwrap_or(AssetId::INVALID);
-        if !asm_id.is_valid() && !row.mesh.is_valid() {
-            return;
-        }
-        let mesh_h = AssetHandle::<MeshAsset>::new(row.mesh);
-        let mat_h = AssetHandle::<MaterialAsset>::new(if row.material.is_valid() {
-            row.material
-        } else {
-            AssetId::INVALID
-        });
-        let Some((bounds_center, bounds_radius, has_joints)) = (if asm_id.is_valid() {
-            *asm_meta_cache.entry(asm_id).or_insert_with(|| {
-                let asm = assets.get(AssetHandle::<engine_assets::NaniteAssemblyAsset>::new(asm_id))?;
-                let mut bmin = Vec3::splat(f32::INFINITY);
-                let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-                let mut any_joints = false;
-                let mut part_spheres: Vec<([f32; 3], f32, bool)> = Vec::with_capacity(asm.parts.len());
-                for part in &asm.parts {
-                    if let Some(pm) = assets.get(part.mesh) {
-                        if !pm.joints.is_empty() {
-                            any_joints = true;
-                        }
-                        part_spheres.push((pm.bounds_center, pm.bounds_radius, !pm.joints.is_empty()));
-                    } else {
-                        part_spheres.push(([0.0; 3], 1.0, false));
-                    }
-                }
-                for pl in &asm.placements {
-                    if let Some(&(pc, pr, _)) = part_spheres.get(pl.part_index as usize) {
-                        let c = pl.local_transform.transform_point3(Vec3::from_array(pc));
-                        let sx = pl.local_transform.x_axis.truncate().length();
-                        let sy = pl.local_transform.y_axis.truncate().length();
-                        let sz = pl.local_transform.z_axis.truncate().length();
-                        let r = pr * sx.max(sy).max(sz).max(0.01);
-                        bmin = bmin.min(c - Vec3::splat(r));
-                        bmax = bmax.max(c + Vec3::splat(r));
-                    }
-                }
-                let (bc, br) = if bmax.x >= bmin.x {
-                    let c = 0.5 * (bmin + bmax);
-                    let r = (0.5 * (bmax - bmin)).length().max(asm.bounds_radius);
-                    (c.to_array(), r)
+        let bytes = world.arena.block_bytes(bid);
+        let mut cacheable = authored;
+        for i in 0..block_soa::block_count(bytes) {
+            let row = block_soa::read_row(bytes, i);
+            let display = cache.display.get(&row.id);
+            let (world_pos, rotation) = display.copied().unwrap_or_else(|| {
+                let pos = if header.chunk_slot == engine_world::world::PERSISTENT_CHUNK_SLOT {
+                    world.world_position(row.id).unwrap()
                 } else {
-                    ([0.0, asm.bounds_radius * 0.5, 0.0], asm.bounds_radius.max(1.0))
+                    chunk_origin + row.transform.pos().as_dvec3()
                 };
-                Some((bc, br, any_joints))
-            })
-        } else {
-            *mesh_meta_cache.entry(row.mesh).or_insert_with(|| {
-                assets.get(mesh_h).map(|m| {
-                    (m.bounds_center, m.bounds_radius, !m.joints.is_empty())
-                })
-            })
-        }) else {
-            return;
-        };
-
-        let world_pos = chunk_origin + row.transform.pos().as_dvec3();
-        let model = row
-            .transform
-            .to_camera_relative_mat4(chunk_origin, camera.world_pos);
-        const DYNAMIC_MASK: EntityTags = EntityTags(
-            EntityTags::MOVABLE.0
-                | EntityTags::PHYSICS_ACTIVE.0
-                | EntityTags::DYNAMIC_BODY.0
-                | EntityTags::KINEMATIC.0,
-        );
-        let is_dynamic_transform = row.tags.intersects(DYNAMIC_MASK)
-            || entity_skin_slices.contains_key(&row.id)
-            || world.bone_attachments.contains_key(&row.id);
-        let prev_model = if is_dynamic_transform {
-            let pm = prev_world_models
-                .get(&row.id)
-                .map(|(prev_wp, prev_rot_scl)| {
-                    let rel = (*prev_wp - camera.world_pos).as_vec3();
-                    Mat4::from_translation(rel) * *prev_rot_scl
-                })
-                .unwrap_or(model);
-            let rot_scl = Mat4::from_scale_rotation_translation(
-                row.transform.scl(),
-                row.transform.rot(),
-                Vec3::ZERO,
-            );
-            prev_world_models.insert(row.id, (world_pos, rot_scl));
-            pm
-        } else {
-            // Static world transform: `prev_vp` is already rebased to current camera-relative space,
-            // so `prev_vp * model` equals `prev_vp_old * model_old` identically without 26k HashMap ops!
-            model
-        };
-
-        // Assign either Character UAF dual-frame skin slice OR 12-Bone Foliage Nanite Skin slice (zero WPO!)
-        let (skin_offset, prev_skin_offset, skin_count) =
-            if let Some(&(off, cnt)) = entity_skin_slices.get(&row.id) {
-                let prev_off = entity_prev_skin_slices
-                    .get(&row.id)
-                    .filter(|&&(_, pc)| pc == cnt)
-                    .map(|&(po, _)| po)
-                    .unwrap_or(off);
-                (off, prev_off, cnt)
-            } else if let Some(base) = foliage_skin_base
-                && has_joints
-                && (row.tags.contains(EntityTags::WIND_ANIMATED)
-                    || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
+                (pos, row.transform.rot())
+            });
+            cacheable &= !row
+                .tags
+                .intersects(EntityTags::LIGHT | EntityTags::MOVABLE | EntityTags::HAS_SKELETON);
+            // 1. Light Entities -> 64B GpuLight
+            if row.tags.contains(EntityTags::LIGHT)
+                && let Some(light) = world.lights.get(&row.id)
             {
-                let variant = foliage_wind_variant(world_pos);
-                let rel_off = (variant * FOLIAGE_BONE_COUNT) as u32;
-                let curr_off = base + rel_off;
-                let prev_off = prev_foliage_skin_base
-                    .map(|pb| pb + rel_off)
-                    .unwrap_or(curr_off);
-                (curr_off, prev_off, FOLIAGE_BONE_COUNT as u32)
+                let rel_pos = (world_pos - camera.world_pos).as_vec3();
+                let aim_dir = (rotation * Vec3::NEG_Z).normalize_or_zero();
+                let (shape_params, range) = match light.kind {
+                    LightKind::Directional {
+                        angular_radius_deg,
+                        sky_fraction,
+                    } => ([angular_radius_deg, 0.0, sky_fraction, 0.0], 0.0),
+                    LightKind::Point { range, radius } => ([radius, 0.0, 0.0, 0.0], range),
+                    LightKind::Spot {
+                        range,
+                        inner_cone_deg,
+                        outer_cone_deg,
+                        radius,
+                    } => (
+                        [
+                            radius,
+                            inner_cone_deg.to_radians().cos(),
+                            outer_cone_deg.to_radians().cos(),
+                            0.0,
+                        ],
+                        range,
+                    ),
+                    LightKind::RectArea {
+                        width,
+                        height,
+                        range,
+                        two_sided,
+                    } => (
+                        [width, height, 0.0, if two_sided { 1.0 } else { 0.0 }],
+                        range,
+                    ),
+                    LightKind::DiskArea {
+                        radius,
+                        range,
+                        two_sided,
+                    } => ([radius, 0.0, 0.0, if two_sided { 1.0 } else { 0.0 }], range),
+                    LightKind::TubeArea {
+                        length,
+                        radius,
+                        range,
+                    } => ([radius, length, 0.0, 0.0], range),
+                    LightKind::Hemisphere { ground_color } => (
+                        [ground_color[0], ground_color[1], ground_color[2], 0.0],
+                        0.0,
+                    ),
+                };
+                let gpu_l = GpuLight {
+                    pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
+                    dir_and_type: [
+                        aim_dir.x,
+                        aim_dir.y,
+                        aim_dir.z,
+                        light.kind.type_code() as f32,
+                    ],
+                    color_and_power: [
+                        light.color[0],
+                        light.color[1],
+                        light.color[2],
+                        light.intensity,
+                    ],
+                    shape_params,
+                };
+                if matches!(light.kind, LightKind::Directional { .. }) {
+                    dir_lights.push((gpu_l, light.casts_shadows));
+                } else {
+                    local_lights.push(gpu_l);
+                }
+            }
+
+            // 2. Visible Renderable Entities -> ExtractedRenderItem (regular mesh OR GPU-native Nanite Assembly!)
+            if !row.tags.contains(EntityTags::VISIBLE) {
+                continue;
+            }
+            let asm_id = world
+                .assemblies()
+                .get(&row.id)
+                .copied()
+                .unwrap_or(AssetId::INVALID);
+            if !asm_id.is_valid() && !row.mesh.is_valid() {
+                continue;
+            }
+            let mesh_h = AssetHandle::<MeshAsset>::new(row.mesh);
+            let mat_h = AssetHandle::<MaterialAsset>::new(if row.material.is_valid() {
+                row.material
             } else {
-                (u32::MAX, u32::MAX, 0)
+                AssetId::INVALID
+            });
+            let Some((bounds_center, bounds_radius, has_joints)) = (if asm_id.is_valid() {
+                *asm_meta_cache.entry(asm_id).or_insert_with(|| {
+                    let asm = assets.get(
+                        AssetHandle::<engine_assets::NaniteAssemblyAsset>::new(asm_id),
+                    )?;
+                    let mut bmin = Vec3::splat(f32::INFINITY);
+                    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+                    let mut any_joints = false;
+                    let mut part_spheres: Vec<([f32; 3], f32, bool)> =
+                        Vec::with_capacity(asm.parts.len());
+                    for part in &asm.parts {
+                        if let Some(pm) = assets.get(part.mesh) {
+                            if !pm.joints.is_empty() {
+                                any_joints = true;
+                            }
+                            part_spheres.push((
+                                pm.bounds_center,
+                                pm.bounds_radius,
+                                !pm.joints.is_empty(),
+                            ));
+                        } else {
+                            part_spheres.push(([0.0; 3], 1.0, false));
+                        }
+                    }
+                    for pl in &asm.placements {
+                        if let Some(&(pc, pr, _)) = part_spheres.get(pl.part_index as usize) {
+                            let c = pl.local_transform.transform_point3(Vec3::from_array(pc));
+                            let sx = pl.local_transform.x_axis.truncate().length();
+                            let sy = pl.local_transform.y_axis.truncate().length();
+                            let sz = pl.local_transform.z_axis.truncate().length();
+                            let r = pr * sx.max(sy).max(sz).max(0.01);
+                            bmin = bmin.min(c - Vec3::splat(r));
+                            bmax = bmax.max(c + Vec3::splat(r));
+                        }
+                    }
+                    let (bc, br) = if bmax.x >= bmin.x {
+                        let c = 0.5 * (bmin + bmax);
+                        let r = (0.5 * (bmax - bmin)).length().max(asm.bounds_radius);
+                        (c.to_array(), r)
+                    } else {
+                        (
+                            [0.0, asm.bounds_radius * 0.5, 0.0],
+                            asm.bounds_radius.max(1.0),
+                        )
+                    };
+                    Some((bc, br, any_joints))
+                })
+            } else {
+                *mesh_meta_cache.entry(row.mesh).or_insert_with(|| {
+                    assets
+                        .get(mesh_h)
+                        .map(|m| (m.bounds_center, m.bounds_radius, !m.joints.is_empty()))
+                })
+            }) else {
+                continue;
             };
 
-        // Exact world & camera-relative bounding sphere for GPU-driven culling + persistent GPUScene diffing!
-        let scl = row.transform.scl();
-        let max_scl = scl.x.abs().max(scl.y.abs()).max(scl.z.abs()).max(0.01);
-        let rot_scl_mat = Mat4::from_scale_rotation_translation(scl, row.transform.rot(), Vec3::ZERO);
-        let bounds_offset_w = rot_scl_mat.transform_point3(Vec3::from_array(bounds_center));
-        let bounds_center_world = world_pos + bounds_offset_w.as_dvec3();
-        let center_rel = (bounds_center_world - camera.world_pos).as_vec3();
-        let world_radius = (bounds_radius * max_scl).max(row.bounds[3]);
+            let model = Mat4::from_scale_rotation_translation(
+                row.transform.scl(),
+                rotation,
+                (world_pos - camera.world_pos).as_vec3(),
+            );
+            const DYNAMIC_MASK: EntityTags = EntityTags(
+                EntityTags::MOVABLE.0
+                    | EntityTags::PHYSICS_ACTIVE.0
+                    | EntityTags::DYNAMIC_BODY.0
+                    | EntityTags::KINEMATIC.0,
+            );
+            let is_dynamic_transform = display.is_some()
+                || row.tags.intersects(DYNAMIC_MASK)
+                || entity_skin_slices.contains_key(&row.id)
+                || world.bone_attachments.contains_key(&row.id);
+            let prev_model = if is_dynamic_transform {
+                let pm = prev_world_models
+                    .get(&row.id)
+                    .map(|(prev_wp, prev_rot_scl)| {
+                        let rel = (*prev_wp - camera.world_pos).as_vec3();
+                        Mat4::from_translation(rel) * *prev_rot_scl
+                    })
+                    .unwrap_or(model);
+                let rot_scl = Mat4::from_scale_rotation_translation(
+                    row.transform.scl(),
+                    rotation,
+                    Vec3::ZERO,
+                );
+                prev_world_models.insert(row.id, (world_pos, rot_scl));
+                pm
+            } else {
+                // Static world transform: `prev_vp` is already rebased to current camera-relative space,
+                // so `prev_vp * model` equals `prev_vp_old * model_old` identically without 26k HashMap ops!
+                model
+            };
 
-        items.push(ExtractedRenderItem {
-            entity: row.id,
-            mesh: mesh_h,
-            material: mat_h,
-            assembly: asm_id,
-            tags: row.tags,
-            model,
-            prev_model,
-            tint: row.tint,
-            skin_offset,
-            prev_skin_offset,
-            skin_count,
-            residency,
-            bounds_center_rel: center_rel.to_array(),
-            bounds_radius: world_radius,
-            world_pos,
-            bounds_center_world,
-            is_dynamic_transform,
-        });
+            // Assign either Character UAF dual-frame skin slice OR 12-Bone Foliage Nanite Skin slice (zero WPO!)
+            let (skin_offset, prev_skin_offset, skin_count) =
+                if let Some(&(off, cnt)) = entity_skin_slices.get(&row.id) {
+                    let prev_off = entity_prev_skin_slices
+                        .get(&row.id)
+                        .filter(|&&(_, pc)| pc == cnt)
+                        .map(|&(po, _)| po)
+                        .unwrap_or(off);
+                    (off, prev_off, cnt)
+                } else if let Some(base) = foliage_skin_base
+                    && has_joints
+                    && (row.tags.contains(EntityTags::WIND_ANIMATED)
+                        || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
+                {
+                    let variant = foliage_wind_variant(world_pos);
+                    let rel_off = (variant * FOLIAGE_BONE_COUNT) as u32;
+                    let curr_off = base + rel_off;
+                    let prev_off = prev_foliage_skin_base
+                        .map(|pb| pb + rel_off)
+                        .unwrap_or(curr_off);
+                    (curr_off, prev_off, FOLIAGE_BONE_COUNT as u32)
+                } else {
+                    (u32::MAX, u32::MAX, 0)
+                };
+
+            // Exact world & camera-relative bounding sphere for GPU-driven culling + persistent GPUScene diffing!
+            let scl = row.transform.scl();
+            let max_scl = scl.x.abs().max(scl.y.abs()).max(scl.z.abs()).max(0.01);
+            let rot_scl_mat = Mat4::from_scale_rotation_translation(scl, rotation, Vec3::ZERO);
+            let bounds_offset_w = rot_scl_mat.transform_point3(Vec3::from_array(bounds_center));
+            let bounds_center_world = world_pos + bounds_offset_w.as_dvec3();
+            let center_rel = (bounds_center_world - camera.world_pos).as_vec3();
+            let world_radius = (bounds_radius * max_scl).max(row.bounds[3]);
+
+            items.push(ExtractedRenderItem {
+                entity: row.id,
+                mesh: mesh_h,
+                material: mat_h,
+                assembly: asm_id,
+                tags: row.tags,
+                model,
+                prev_model,
+                tint: row.tint,
+                skin_offset,
+                prev_skin_offset,
+                skin_count,
+                residency,
+                bounds_center_rel: center_rel.to_array(),
+                bounds_radius: world_radius,
+                world_pos,
+                bounds_center_world,
+                is_dynamic_transform,
+            });
+        }
+        if cacheable && !items[start..].iter().any(|item| item.is_dynamic_transform) {
+            cache.blocks.insert(
+                bid,
+                StaticBlock {
+                    slot: header.chunk_slot,
+                    version: header.version,
+                    residency,
+                    used: true,
+                    items: items[start..].to_vec(),
+                },
+            );
+        }
     });
+    cache
+        .blocks
+        .retain(|_, block| std::mem::take(&mut block.used));
 
     // Explicit shadow-casting light index (zero `"sun"` string heuristics!)
     let mut primary_shadow_light_idx = u32::MAX;
@@ -945,6 +1111,118 @@ mod tests {
     use glam::Quat;
 
     #[test]
+    fn indirect_dispatches_use_distinct_argument_ranges() {
+        use cluster_args::*;
+        let mut occupied = [false; WORD_COUNT];
+        let raster = [
+            CAND_PASS1,
+            CAND_PASS2,
+            HW_TRI_PASS1,
+            HW_TRI_PASS2,
+            HW_BRICK_PASS1,
+            HW_BRICK_PASS2,
+            SW_TRI_PASS1,
+            SW_TRI_PASS2,
+            SW_BRICK_PASS1,
+            SW_BRICK_PASS2,
+            SHADOW_NEAR_TRI,
+            SHADOW_FAR_TRI,
+            SHADOW_NEAR_BRICK,
+            SHADOW_FAR_BRICK,
+            SHADOW_RETRY,
+            HW_BRICK_SCATTER_P1,
+            HW_BRICK_SCATTER_P2,
+        ];
+        for word in BVH_MAIN.into_iter().chain(BVH_RECOVERY).chain(raster) {
+            let start = word as usize;
+            for field in &mut occupied[start..start + 4] {
+                assert!(!*field, "overlapping group at word {word}");
+                *field = true;
+            }
+        }
+        assert!(!occupied[STAT_BVH_HIZ_CULLED]);
+        assert!(!occupied[STAT_BVH_NODES_VISITED]);
+    }
+
+    #[test]
+    fn cached_blocks_rebase_and_invalidate_on_transform_asset_and_slot_reuse() {
+        let assets = AssetRegistry::new();
+        let mesh = assets.insert_named("cached", primitives::unit_cube());
+        let mut w = World::new(StreamingConfig::default(), 1).unwrap();
+        w.register_chunk_blueprint(engine_world::ChunkBlueprint {
+            coord: glam::IVec3::ZERO,
+            detail_entities: vec![EntitySpawnDesc {
+                mesh: mesh.id,
+                world_position: DVec3::X * 12.,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        w.update_streaming(DVec3::ZERO).unwrap();
+        let cam = CameraSnapshot {
+            world_pos: DVec3::ZERO,
+            target: DVec3::new(0.0, 0.0, -10.0),
+            fov_y_rad: 1.0,
+            near: 0.1,
+            aspect: 16.0 / 9.0,
+            width: 1280,
+            height: 720,
+            time_s: 0.0,
+            hour_of_day: 12.0,
+            sun_toward_sky: Vec3::Y,
+            moon_toward_sky: Vec3::NEG_Y,
+            wind_strength: 0.5,
+            exposure_ev: 0.0,
+            jitter_ndc: [0.0, 0.0],
+        };
+        let extract = |w: &World, cache: &mut ExtractionCache, x: f64| {
+            let mut eye = cam.clone();
+            eye.world_pos.x = x;
+            extract_snapshot_cached(
+                1,
+                1. / 60.,
+                w,
+                &assets,
+                eye,
+                Mat4::IDENTITY,
+                &mut HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                None,
+                vec![],
+                None,
+                cache,
+            )
+            .items
+            .remove(0)
+        };
+        let mut cache = ExtractionCache::default();
+        let first = extract(&w, &mut cache, 0.);
+        assert_eq!(cache.reused_items, 0);
+        let next = extract(&w, &mut cache, 1000.);
+        assert_eq!(cache.reused_items, 1);
+        assert_eq!(next.model.w_axis.x, -988.);
+        assert_eq!(next.model, next.prev_model);
+        assert_eq!(
+            next.bounds_center_rel[0],
+            first.bounds_center_rel[0] - 1000.
+        );
+        w.set_world_transform(first.entity, DVec3::X * 15., Quat::IDENTITY, None);
+        assert_eq!(extract(&w, &mut cache, 10.).model.w_axis.x, 5.);
+        assert_eq!(cache.reused_items, 0);
+        let mut changed = primitives::unit_cube();
+        changed.bounds_radius = 35.;
+        assets.insert_with_id(mesh.id, changed);
+        assert_eq!(extract(&w, &mut cache, 0.).bounds_radius, 35.);
+        w.update_streaming(DVec3::splat(5000.)).unwrap();
+        w.update_streaming(DVec3::ZERO).unwrap();
+        let fresh = extract(&w, &mut cache, 0.);
+        assert_ne!(first.entity, fresh.entity);
+        assert_eq!(fresh.world_pos.x, 12.);
+    }
+
+    #[test]
     fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_bounds() {
         let assets = AssetRegistry::new();
         let mut trunk = primitives::unit_cube();
@@ -1035,7 +1313,7 @@ mod tests {
 
         // Zero flattened child entities, zero CPU bone_attachments!
         assert!(world.bone_attachments.is_empty());
-        assert_eq!(world.assemblies.len(), 2);
+        assert_eq!(world.assemblies().len(), 2);
 
         let cam = CameraSnapshot {
             world_pos: DVec3::ZERO,
@@ -1069,7 +1347,11 @@ mod tests {
             vec![Mat4::IDENTITY; 384],
             None,
         );
-        assert_eq!(snap.items.len(), 2, "2 assembly entities must emit 2 items (zero flattening!)");
+        assert_eq!(
+            snap.items.len(),
+            2,
+            "2 assembly entities must emit 2 items (zero flattening!)"
+        );
         for item in &snap.items {
             assert_eq!(item.assembly, asm_h.id);
             assert!(item.skin_offset != u32::MAX && item.skin_count == 12);
@@ -1079,6 +1361,6 @@ mod tests {
         // Despawn cleans up `world.assemblies` cleanly with zero leak!
         world.despawn(e0);
         world.despawn(e1);
-        assert!(world.assemblies.is_empty());
+        assert!(world.assemblies().is_empty());
     }
 }

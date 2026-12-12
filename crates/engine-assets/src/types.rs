@@ -276,10 +276,19 @@ impl Asset for TextureAsset {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ColliderShape {
-    Box { half_extents: [f32; 3] },
-    Sphere { radius: f32 },
-    CapsuleY { half_height: f32, radius: f32 },
-    ConvexHull { points: Vec<[f32; 3]> },
+    Box {
+        half_extents: [f32; 3],
+    },
+    Sphere {
+        radius: f32,
+    },
+    CapsuleY {
+        half_height: f32,
+        radius: f32,
+    },
+    ConvexHull {
+        points: Vec<[f32; 3]>,
+    },
     TriMesh {
         vertices: Vec<[f32; 3]>,
         indices: Vec<[u32; 3]>,

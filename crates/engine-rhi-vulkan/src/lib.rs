@@ -8,8 +8,10 @@
 //! - Dedicated Transfer Queue + persistent-mapped `StagingRingBuffer` + `PageLease`.
 //! - Dedicated `RhiThread` owning `vkQueueSubmit2`, `vkQueuePresentKHR`, and deferred deletion.
 
+mod batch_pool;
 pub mod commands;
 pub mod device;
+pub mod profiler;
 pub mod resources;
 pub mod rhi_thread;
 pub mod swapchain;
@@ -22,6 +24,9 @@ pub use commands::{
     StagingImageCopyCmd, StagingImageRegion, WorkerCommandPools,
 };
 pub use device::{MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice};
+pub use profiler::{
+    GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue,
+};
 pub use resources::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, PageLease, StagingAllocation,
     StagingRingBuffer, TransientMemoryHeap, align_up_u64,

@@ -20,6 +20,10 @@ members = [
     "crates/render-post",
     "crates/engine-runtime",
     "crates/engine-ui",
+    "scenes/shared",
+    "scenes/kovir",
+    "scenes/skybridge",
+    "scenes/citadel",
     "apps/citadel-studio",
 ]
 
@@ -33,27 +37,25 @@ anyhow = "1"
 ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
 crossbeam-channel = "0.5"
-crossbeam-deque = "0.8"
-crossbeam-queue = "0.3"
+crc32fast = "1"
+rayon = "1.12"
 glam = { version = "0.29", features = ["serde", "bytemuck"] }
 gltf = "1.4"
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 gpui = { version = "=0.2.2", default-features = false }
 half = "2.7"
-hound = "3.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
-lz4_flex = "0.14"
 mp4 = "0.14"
 openh264 = "0.9"
 rapier3d = { version = "0.22", features = ["simd-stable"] }
 raw-window-handle = "0.6"
-rodio = { version = "0.21", default-features = false, features = ["playback"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_System_LibraryLoader",
     "Win32_Graphics_Gdi",

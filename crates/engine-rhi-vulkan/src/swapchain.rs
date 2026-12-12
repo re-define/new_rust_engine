@@ -119,7 +119,10 @@ impl VulkanSwapchain {
 
         let present_modes = unsafe {
             self.surface_loader
-                .get_physical_device_surface_present_modes(self.device.physical_device, self.surface)
+                .get_physical_device_surface_present_modes(
+                    self.device.physical_device,
+                    self.surface,
+                )
         }?;
         let present_mode = if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
             vk::PresentModeKHR::MAILBOX
@@ -240,7 +243,12 @@ impl VulkanSwapchain {
         }
     }
 
-    pub fn present(&self, queue: vk::Queue, wait_sem: vk::Semaphore, image_index: u32) -> Result<bool> {
+    pub fn present(
+        &self,
+        queue: vk::Queue,
+        wait_sem: vk::Semaphore,
+        image_index: u32,
+    ) -> Result<bool> {
         let wait = [wait_sem];
         let swapchains = [self.swapchain];
         let indices = [image_index];
@@ -260,7 +268,10 @@ impl Drop for VulkanSwapchain {
             unsafe { self.device.device.destroy_image_view(view, None) };
         }
         if self.swapchain != vk::SwapchainKHR::null() {
-            unsafe { self.swapchain_loader.destroy_swapchain(self.swapchain, None) };
+            unsafe {
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None)
+            };
         }
         unsafe { self.surface_loader.destroy_surface(self.surface, None) };
     }

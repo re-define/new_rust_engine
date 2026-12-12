@@ -1,31 +1,32 @@
 //! Real Unified Compressed Streaming Virtual Texture (SVT) & Direct Bindless Subsystem.
 //!
-//! Architecture aligned with UE 5.7+ `FVirtualTextureSystem` (`02_texture_and_vt_system.md`):
+//! Physical tile pools, mip lookup and fallback rules.
 //! 1. **Format-Separated Compressed 2D Physical Tile Atlases** (`136×136` = `128² + 4px` wrap border,
 //!    block-aligned `34×34` BC 4×4 blocks = 18,496 B/tile):
 //!    - Pool 0 (`BC7_SRGB_BLOCK`): `24×24 = 576` tiles (`3264×3264`, 10.16 MiB VRAM)
 //!    - Pool 1 (`BC5_UNORM_BLOCK`): `16×16 = 256` tiles (`2176×2176`, 4.52 MiB VRAM)
 //!    - Pool 2 (`BC7_UNORM_BLOCK`): `16×16 = 256` tiles (`2176×2176`, 4.52 MiB VRAM)
+//!
 //!    (Automatically falls back to `RGBA8_UNORM` pools when hardware lacks `texture_compression_bc`.)
 //! 2. **Collision-Free Mip-Pyramid Page Table (`GpuOnly`) + Top-Down Ancestor Fallback**:
 //!    Each SVT texture owns a contiguous linear slice in `svt_page_table_buf` and permanently pins its
 //!    `1×1` Root Tile (`FTexturePageLocks` equivalent). Every map/evict runs a fast top-down DP over
 //!    the texture's slice so every single entry points to either the exact resident tile or its
 //!    nearest resident coarse ancestor -> guaranteed valid in 1 BDA load with zero shader loops!
-//! 3. **UE5 `O(log N)` Lazy Min-Heap LRU + Smooth `ResidencyMipMapBias`**:
-//!    Priority key `(last_used_timeline << 4) | (mip & 0xF)` evicts oldest frames first and, within
-//!    the same frame, finest mips before coarser ancestors.
+//! 3. Baked and runtime producers share a bounded, ordered LRU per pool and
+//!    pressure feedback based on recently used tiles, including pinned roots.
 //! 4. **Zero-Race `GpuOnly` Table Updates + `DeferredDeletionQueue` / `BindlessHeap` Reclamation**:
 //!    `vt_table_buf` and `svt_page_table_buf` live in `GpuOnly` VRAM updated via `StagingCopyCmd`
 //!    atomically with tile DMAs, and unloaded direct textures retire through `DeferredDeletionQueue`
 //!    and `BindlessHeap::retire_sampled_image`.
 
+use crate::paging::{PageBudgets, PageLru};
 use anyhow::Result;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_assets::{
-    AssetRegistry, CompressedFormat, CompressedTexture, SVT_TILE_STRIDE, SvtTiledData,
-    TextureAsset, TextureUsage, load_or_compress_texture,
+    AssetRegistry, CompressedFormat, CompressedTexture, SVT_TILE_INNER, SVT_TILE_STRIDE,
+    SvtMipDesc, SvtTiledData, TextureAsset, TextureUsage, load_or_compress_texture,
 };
 use engine_core::{AssetHandle, AssetId};
 use engine_rhi_vulkan::{
@@ -33,8 +34,8 @@ use engine_rhi_vulkan::{
     StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer, VulkanDevice,
 };
 use gpu_allocator::MemoryLocation;
-use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -98,6 +99,7 @@ pub struct SvtRuntimeStats {
     pub tiles_resident: u32,
     pub tiles_capacity: u32,
     pub tiles_uploaded_this_frame: u32,
+    pub runtime_tiles_uploaded: u32,
     pub cache_hits: u64,
     pub feedback_unique_requests: u32,
     pub residency_mip_bias: f32,
@@ -121,8 +123,9 @@ struct SvtPhysicalPool {
     resident: HashMap<u32, PageLease>,
     /// Locked Root Tiles (`FTexturePageLocks` equivalent) — never evicted.
     pinned: HashSet<u32>,
-    /// UE5 `O(log N)` lazy min-heap LRU: key = `(last_used_timeline << 4) | (mip & 0xF)`.
-    lru: BinaryHeap<Reverse<(u64, u32)>>,
+    /// Pinned tiles never enter the timeline queue.
+    lru: PageLru,
+    mip_bias: f32,
 }
 
 impl SvtPhysicalPool {
@@ -184,56 +187,116 @@ impl SvtPhysicalPool {
             free_tiles,
             resident: HashMap::new(),
             pinned: HashSet::new(),
-            lru: BinaryHeap::new(),
+            lru: PageLru::default(),
+            mip_bias: 0.0,
         })
     }
 
-    #[inline]
-    fn lru_priority(timeline: u64, mip: u32) -> u64 {
-        (timeline << 4) | ((mip & 0xF) as u64)
-    }
-
-    /// Allocate a free physical tile or evict the oldest unpinned tile via `O(log N)` lazy min-heap.
-    /// Returns `(phys_tile, Option<evicted_vt_id>)`.
-    fn alloc_or_evict(&mut self, completed_timeline: u64) -> Option<(u32, Option<u32>)> {
+    fn alloc_or_evict(&mut self, completed: u64) -> Option<(u32, Option<u32>)> {
         if let Some(t) = self.free_tiles.pop() {
             return Some((t, None));
         }
-        while let Some(Reverse((prio, key))) = self.lru.peek().copied() {
-            if self.pinned.contains(&key) {
-                self.lru.pop();
-                continue;
-            }
-            let Some((_, mip, _, _)) = unpack_svt_tile_key(key) else {
-                self.lru.pop();
-                continue;
-            };
-            match self.resident.get(&key) {
-                None => {
-                    self.lru.pop();
-                }
-                Some(lease) if Self::lru_priority(lease.last_used_timeline, mip) != prio => {
-                    self.lru.pop();
-                }
-                Some(lease) if !lease.is_evictable(completed_timeline) => {
-                    return None;
-                }
-                Some(_) => {
-                    self.lru.pop();
-                    let evicted = self.resident.remove(&key)?;
-                    let evicted_vt = unpack_svt_tile_key(key).map(|(v, _, _, _)| v);
-                    return Some((evicted.physical_page, evicted_vt));
-                }
-            }
-        }
-        None
+        let key = self.lru.take_oldest(completed, |_| true)?;
+        let evicted = self.resident.remove(&key)?;
+        Some((
+            evicted.physical_page,
+            unpack_svt_tile_key(key).map(|(v, _, _, _)| v),
+        ))
     }
 
-    fn unpinned_occupancy(&self) -> f32 {
-        let dyn_cap = self.capacity.saturating_sub(self.pinned.len() as u32).max(1);
-        let dyn_used = self.resident.len().saturating_sub(self.pinned.len()) as u32;
-        (dyn_used as f32) / (dyn_cap as f32)
+    fn update_residency(&mut self, frame: u64) -> f32 {
+        let recent = frame.saturating_sub(TILE_GRACE);
+        let visible = self
+            .resident
+            .iter()
+            .filter(|(key, lease)| lease.last_used_timeline >= recent || self.pinned.contains(*key))
+            .count();
+        self.mip_bias = next_bias(self.mip_bias, visible, self.pinned.len(), self.capacity);
+        self.mip_bias
     }
+}
+
+const TILE_GRACE: u64 = 15;
+
+fn next_bias(bias: f32, visible: usize, locked: usize, capacity: u32) -> f32 {
+    if capacity == 0 || locked as f32 > 0.65 * capacity as f32 {
+        return 0.0;
+    }
+    (bias + 0.2 * (visible as f32 / capacity as f32 - 0.95)).clamp(0.0, 4.0)
+}
+
+/// Render-thread request for one bordered 136x136 tile, in the target atlas format.
+/// A producer should return immediately. Returning None keeps the parent visible.
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeTileRequest {
+    pub mip: u32,
+    pub x: u32,
+    pub y: u32,
+    pub format: CompressedFormat,
+}
+
+pub type RuntimeTileProducer = Box<dyn Fn(RuntimeTileRequest) -> Option<Vec<u8>> + Send + Sync>;
+
+enum TileSource {
+    Baked(SvtTiledData),
+    Runtime {
+        mips: Vec<SvtMipDesc>,
+        format: CompressedFormat,
+        produce: RuntimeTileProducer,
+    },
+}
+
+impl TileSource {
+    fn mips(&self) -> &[SvtMipDesc] {
+        match self {
+            Self::Baked(t) => &t.mips,
+            Self::Runtime { mips, .. } => mips,
+        }
+    }
+
+    fn tile(&self, mip: u32, x: u32, y: u32) -> Option<Cow<'_, [u8]>> {
+        let m = self.mips().get(mip as usize)?;
+        if x >= m.tiles_x || y >= m.tiles_y {
+            return None;
+        }
+        match self {
+            Self::Baked(t) => t.tile_bytes(mip, x, y).map(Cow::Borrowed),
+            Self::Runtime {
+                format, produce, ..
+            } => {
+                let data = produce(RuntimeTileRequest {
+                    mip,
+                    x,
+                    y,
+                    format: *format,
+                })?;
+                (data.len() == format.svt_tile_bytes()).then_some(Cow::Owned(data))
+            }
+        }
+    }
+}
+
+fn runtime_mips(mut width: u32, mut height: u32) -> Vec<SvtMipDesc> {
+    let mut mips = Vec::new();
+    let mut first_tile_index = 0;
+    loop {
+        let tiles_x = width.div_ceil(SVT_TILE_INNER);
+        let tiles_y = height.div_ceil(SVT_TILE_INNER);
+        mips.push(SvtMipDesc {
+            width,
+            height,
+            tiles_x,
+            tiles_y,
+            first_tile_index,
+        });
+        if tiles_x == 1 && tiles_y == 1 {
+            break;
+        }
+        first_tile_index += tiles_x * tiles_y;
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+    mips
 }
 
 enum VtBacking {
@@ -241,9 +304,9 @@ enum VtBacking {
         image: GpuImage,
         target_slot: u32,
     },
-    TiledSvt {
+    Tiled {
         pool: PoolKind,
-        tiled: SvtTiledData,
+        source: TileSource,
         page_base: u32,
         page_count: u32,
     },
@@ -289,6 +352,7 @@ pub struct VirtualTextureSystem {
     pub svt_page_table_buf: GpuBuffer,
     svt_page_table_cpu: Vec<u32>,
     dirty_pt_vts: BTreeSet<u32>,
+    runtime_refresh: BTreeSet<u32>,
     next_page_table_offset: u32,
     pub stats: SvtRuntimeStats,
 }
@@ -367,10 +431,18 @@ impl VirtualTextureSystem {
         )?;
         let total_cap = pool_color.capacity + pool_normal.capacity + pool_linear.capacity;
 
-        let (placeholder_white, placeholder_white_slot) =
-            create_1x1_placeholder(&device, &bindless, "VtPlaceholderWhite", [255, 255, 255, 255])?;
-        let (placeholder_normal, placeholder_normal_slot) =
-            create_1x1_placeholder(&device, &bindless, "VtPlaceholderNormal", [128, 128, 255, 255])?;
+        let (placeholder_white, placeholder_white_slot) = create_1x1_placeholder(
+            &device,
+            &bindless,
+            "VtPlaceholderWhite",
+            [255, 255, 255, 255],
+        )?;
+        let (placeholder_normal, placeholder_normal_slot) = create_1x1_placeholder(
+            &device,
+            &bindless,
+            "VtPlaceholderNormal",
+            [128, 128, 255, 255],
+        )?;
         let (placeholder_orm, placeholder_orm_slot) =
             create_1x1_placeholder(&device, &bindless, "VtPlaceholderOrm", [255, 160, 0, 255])?;
 
@@ -396,6 +468,7 @@ impl VirtualTextureSystem {
             svt_page_table_buf,
             svt_page_table_cpu: vec![0u32; Self::SVT_PAGE_TABLE_CAPACITY],
             dirty_pt_vts: BTreeSet::new(),
+            runtime_refresh: BTreeSet::new(),
             next_page_table_offset: 0,
             stats: SvtRuntimeStats {
                 tiles_capacity: total_cap,
@@ -408,12 +481,143 @@ impl VirtualTextureSystem {
         self.asset_to_vt.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.asset_to_vt.is_empty()
+    }
+
     pub fn table_bda(&self) -> u64 {
         self.vt_table_buf.device_address
     }
 
     pub fn page_table_bda(&self) -> u64 {
         self.svt_page_table_buf.device_address
+    }
+
+    fn allocate_id(&mut self) -> Option<u32> {
+        if let Some(reused) = self.free_vt_ids.pop() {
+            Some(reused)
+        } else {
+            if self.entries.len() >= Self::MAX_VIRTUAL_TEXTURES {
+                return None;
+            }
+            let idx = self.entries.len() as u32;
+            self.entries.push(None);
+            Some(idx)
+        }
+    }
+
+    /// Register a generated tile source. It shares descriptors, root pinning,
+    /// feedback and ancestor fallback with baked textures, with a separate budget.
+    pub fn register_runtime_texture(
+        &mut self,
+        id: AssetId,
+        width: u32,
+        height: u32,
+        usage: TextureUsage,
+        srgb: bool,
+        produce: RuntimeTileProducer,
+    ) -> Result<u32> {
+        anyhow::ensure!(
+            (1..=4096).contains(&width) && (1..=4096).contains(&height),
+            "invalid runtime texture size"
+        );
+        anyhow::ensure!(
+            usage != TextureUsage::LutPalette,
+            "lookup tables require direct textures"
+        );
+        anyhow::ensure!(
+            !self.asset_to_vt.contains_key(&(id, usage)),
+            "texture already registered"
+        );
+        let mut flags = match usage {
+            TextureUsage::NormalMap => VT_FLAG_NORMAL_MAP,
+            TextureUsage::Color if srgb => VT_FLAG_SRGB,
+            _ => 0,
+        };
+        let format = if !self.device.supports_bc_compression {
+            CompressedFormat::Rgba8Unorm
+        } else if flags & VT_FLAG_NORMAL_MAP != 0 {
+            flags |= VT_FLAG_BC5;
+            CompressedFormat::Bc5Unorm
+        } else if flags & VT_FLAG_SRGB != 0 {
+            flags |= VT_FLAG_HW_SRGB;
+            CompressedFormat::Bc7Srgb
+        } else {
+            CompressedFormat::Bc7Unorm
+        };
+        let vt_id = self
+            .allocate_id()
+            .ok_or_else(|| anyhow::anyhow!("VT descriptor table full"))?;
+        let source = TileSource::Runtime {
+            mips: runtime_mips(width, height),
+            format,
+            produce,
+        };
+        self.register_tiles(id, vt_id, usage, flags, source)
+    }
+
+    fn register_tiles(
+        &mut self,
+        id: AssetId,
+        vt_id: u32,
+        usage: TextureUsage,
+        flags: u32,
+        source: TileSource,
+    ) -> Result<u32> {
+        let mips = source.mips();
+        let root_mip = mips.len() as u32 - 1;
+        let page_count = mips[root_mip as usize].first_tile_index + 1;
+        let page_base = self.next_page_table_offset;
+        if page_base as usize + page_count as usize > Self::SVT_PAGE_TABLE_CAPACITY {
+            self.free_vt_ids.push(vt_id);
+            anyhow::bail!("virtual texture page table exhausted");
+        }
+        self.next_page_table_offset += page_count;
+        self.dirty_pt_vts.insert(vt_id);
+        let pool_kind = match usage {
+            TextureUsage::NormalMap => PoolKind::NormalBc5,
+            TextureUsage::Color if flags & VT_FLAG_SRGB != 0 => PoolKind::ColorSrgb,
+            _ => PoolKind::LinearUnorm,
+        };
+        let pool = &self.pools[pool_kind as usize];
+        self.priority_svt_tiles
+            .push_front(pack_svt_tile_key(vt_id, root_mip, 0, 0));
+        if root_mip > 0 && pool.free_tiles.len() > pool.capacity as usize / 2 {
+            let m = mips[root_mip as usize - 1];
+            for y in 0..m.tiles_y {
+                for x in 0..m.tiles_x {
+                    self.priority_svt_tiles
+                        .push_back(pack_svt_tile_key(vt_id, root_mip - 1, x, y));
+                }
+            }
+        }
+        let desc = GpuVtDescriptor {
+            physical_slot: pool.atlas_slot,
+            width: mips[0].width,
+            height: mips[0].height,
+            mip_levels: root_mip + 1,
+            vt_page_base: page_base,
+            tile_grid_x: mips[0].tiles_x,
+            tile_grid_y: mips[0].tiles_y,
+            flags: pack_vt_flags(
+                flags | VT_FLAG_TILED_SVT | VT_FLAG_RESIDENT,
+                pool.tiles_per_row,
+                vt_id,
+            ),
+        };
+        self.entries[vt_id as usize] = Some(VirtualTextureEntry {
+            usage,
+            backing: VtBacking::Tiled {
+                pool: pool_kind,
+                source,
+                page_base,
+                page_count,
+            },
+            desc,
+        });
+        self.asset_to_vt.insert((id, usage), vt_id);
+        self.dirty_vt_descs.insert(vt_id);
+        Ok(vt_id)
     }
 
     /// Resolve a logical `(AssetId, TextureUsage)` into a `vt_id` (`0..MAX_VIRTUAL_TEXTURES`).
@@ -432,15 +636,8 @@ impl VirtualTextureSystem {
         let Some(tex) = assets.get(AssetHandle::<TextureAsset>::new(id)) else {
             return Ok(u32::MAX);
         };
-        let vt_id = if let Some(reused) = self.free_vt_ids.pop() {
-            reused
-        } else {
-            if self.entries.len() >= Self::MAX_VIRTUAL_TEXTURES {
-                return Ok(u32::MAX);
-            }
-            let idx = self.entries.len() as u32;
-            self.entries.push(None);
-            idx
+        let Some(vt_id) = self.allocate_id() else {
+            return Ok(u32::MAX);
         };
 
         let (mut compressed, cache_hit) = load_or_compress_texture(
@@ -472,73 +669,14 @@ impl VirtualTextureSystem {
             CompressedFormat::Bc5Unorm => VT_FLAG_BC5,
         };
 
-        if compressed
-            .tiled_svt
-            .as_ref()
-            .is_some_and(|svt| {
-                (self.next_page_table_offset as usize) + (svt.total_tiles as usize)
-                    <= Self::SVT_PAGE_TABLE_CAPACITY
-            })
-        {
-            let svt = compressed.tiled_svt.take().unwrap();
-            let page_count = svt.total_tiles;
-            let page_base = self.next_page_table_offset;
-            self.next_page_table_offset += page_count;
-
-            let pool_kind = match usage {
-                TextureUsage::NormalMap => PoolKind::NormalBc5,
-                TextureUsage::Color if tex.srgb => PoolKind::ColorSrgb,
-                _ => PoolKind::LinearUnorm,
-            };
-            let pool = &self.pools[pool_kind as usize];
-            let tiles_per_row = pool.tiles_per_row;
-            let atlas_slot = pool.atlas_slot;
-            let tile_grid_x = svt.mips[0].tiles_x;
-            let tile_grid_y = svt.mips[0].tiles_y;
-            let mip_levels = svt.mips.len() as u32;
-            let root_mip = svt.root_mip();
-
-            // Queue mandatory 1×1 Root Tile (+ prefetch 2×2 mip only while pool has > 50% headroom)
-            let root_key = pack_svt_tile_key(vt_id, root_mip, 0, 0);
-            self.priority_svt_tiles.push_back(root_key);
-            if root_mip > 0 && pool.free_tiles.len() > (pool.capacity as usize) / 2 {
-                let pm = root_mip - 1;
-                let mdesc = svt.mips[pm as usize];
-                for ty in 0..mdesc.tiles_y {
-                    for tx in 0..mdesc.tiles_x {
-                        self.priority_svt_tiles
-                            .push_back(pack_svt_tile_key(vt_id, pm, tx, ty));
-                    }
-                }
-            }
-
-            let desc = GpuVtDescriptor {
-                physical_slot: atlas_slot,
-                width: tex.width,
-                height: tex.height,
-                mip_levels,
-                vt_page_base: page_base,
-                tile_grid_x,
-                tile_grid_y,
-                flags: pack_vt_flags(
-                    base_flags | extra_fmt_flags | VT_FLAG_TILED_SVT | VT_FLAG_RESIDENT,
-                    tiles_per_row,
-                    vt_id,
-                ),
-            };
-            self.entries[vt_id as usize] = Some(VirtualTextureEntry {
+        if let Some(svt) = compressed.tiled_svt.take() {
+            return self.register_tiles(
+                id,
+                vt_id,
                 usage,
-                backing: VtBacking::TiledSvt {
-                    pool: pool_kind,
-                    tiled: svt,
-                    page_base,
-                    page_count,
-                },
-                desc,
-            });
-            self.asset_to_vt.insert((id, usage), vt_id);
-            self.dirty_vt_descs.insert(vt_id);
-            return Ok(vt_id);
+                base_flags | extra_fmt_flags,
+                TileSource::Baked(svt),
+            );
         }
 
         // Direct small texture (`<= 128×128` or `LutPalette`) uploaded via Transfer Queue DMA!
@@ -567,11 +705,7 @@ impl VirtualTextureSystem {
             TextureUsage::LinearData => self.placeholder_orm_slot,
             TextureUsage::Color | TextureUsage::LutPalette => self.placeholder_white_slot,
         };
-        let target_flags = pack_vt_flags(
-            base_flags | extra_fmt_flags | VT_FLAG_RESIDENT,
-            0,
-            vt_id,
-        );
+        let target_flags = pack_vt_flags(base_flags | extra_fmt_flags | VT_FLAG_RESIDENT, 0, vt_id);
         let desc = GpuVtDescriptor {
             physical_slot: placeholder_slot,
             width: tex.width,
@@ -603,6 +737,32 @@ impl VirtualTextureSystem {
         Ok(vt_id)
     }
 
+    /// Refresh resident runtime tiles in place as new data becomes available.
+    /// Offscreen pages need no work until they are requested again.
+    pub fn invalidate_runtime_texture(&mut self, id: AssetId, usage: TextureUsage) {
+        let Some(&vt_id) = self.asset_to_vt.get(&(id, usage)) else {
+            return;
+        };
+        let Some(entry) = &self.entries[vt_id as usize] else {
+            return;
+        };
+        let VtBacking::Tiled {
+            pool,
+            source: TileSource::Runtime { .. },
+            ..
+        } = &entry.backing
+        else {
+            return;
+        };
+        for &key in self.pools[*pool as usize].resident.keys() {
+            if unpack_svt_tile_key(key).is_some_and(|(v, _, _, _)| v == vt_id)
+                && self.runtime_refresh.insert(key)
+            {
+                self.priority_svt_tiles.push_back(key);
+            }
+        }
+    }
+
     /// Safely retire & unload a registered texture using timeline-gated `DeferredDeletionQueue`
     /// and `BindlessHeap::retire_sampled_image` (zero GPU use-after-free!).
     pub fn unload_texture(&mut self, id: AssetId, usage: TextureUsage, retire_timeline: u64) {
@@ -612,13 +772,19 @@ impl VirtualTextureSystem {
         let Some(entry) = self.entries.get_mut(vt_id as usize).and_then(Option::take) else {
             return;
         };
+        self.pending_direct.retain(|p| p.vt_id != vt_id);
+        let unrelated = |k: &u32| unpack_svt_tile_key(*k).is_none_or(|(v, _, _, _)| v != vt_id);
+        self.priority_svt_tiles.retain(unrelated);
+        self.runtime_refresh.retain(unrelated);
+        self.dirty_pt_vts.remove(&vt_id);
+        self.dirty_vt_descs.insert(vt_id);
         match entry.backing {
             VtBacking::Direct { image, target_slot } => {
                 self.bindless
                     .retire_sampled_image(target_slot, retire_timeline);
                 self.deletions.push(retire_timeline, image);
             }
-            VtBacking::TiledSvt {
+            VtBacking::Tiled {
                 pool,
                 page_base,
                 page_count,
@@ -634,12 +800,18 @@ impl VirtualTextureSystem {
                 for k in keys_to_free {
                     p.pinned.remove(&k);
                     if let Some(lease) = p.resident.remove(&k) {
+                        if let Some((_, mip, _, _)) = unpack_svt_tile_key(k) {
+                            p.lru.remove(k, mip, lease.last_used_timeline);
+                        }
                         p.free_tiles.push(lease.physical_page);
                     }
                 }
                 let start = page_base as usize;
                 let end = (start + page_count as usize).min(self.svt_page_table_cpu.len());
                 self.svt_page_table_cpu[start..end].fill(0);
+                if page_base + page_count == self.next_page_table_offset {
+                    self.next_page_table_offset = page_base;
+                }
             }
         }
         self.free_vt_ids.push(vt_id);
@@ -651,9 +823,9 @@ impl VirtualTextureSystem {
     /// or its nearest resident coarse ancestor (all the way up to the locked 1×1 Root Tile)!
     fn rebuild_vt_page_table_slice(&mut self, vt_id: u32) -> Option<(u32, u32)> {
         let entry = self.entries.get(vt_id as usize)?.as_ref()?;
-        let VtBacking::TiledSvt {
+        let VtBacking::Tiled {
             pool,
-            tiled,
+            source,
             page_base,
             page_count,
         } = &entry.backing
@@ -662,11 +834,11 @@ impl VirtualTextureSystem {
         };
         let p = &self.pools[*pool as usize];
         let base = *page_base as usize;
-        let mip_cnt = tiled.mips.len();
+        let mip_cnt = source.mips().len();
         for m in (0..mip_cnt).rev() {
-            let cur = tiled.mips[m];
+            let cur = source.mips()[m];
             let cur_off = base + cur.first_tile_index as usize;
-            let parent_desc = tiled.mips.get(m + 1);
+            let parent_desc = source.mips().get(m + 1);
             for ty in 0..cur.tiles_y {
                 for tx in 0..cur.tiles_x {
                     let key = pack_svt_tile_key(vt_id, m as u32, tx, ty);
@@ -677,8 +849,9 @@ impl VirtualTextureSystem {
                     } else if let Some(par) = parent_desc {
                         let ptx = (tx >> 1).min(par.tiles_x - 1);
                         let pty = (ty >> 1).min(par.tiles_y - 1);
-                        let par_idx =
-                            base + par.first_tile_index as usize + (pty * par.tiles_x + ptx) as usize;
+                        let par_idx = base
+                            + par.first_tile_index as usize
+                            + (pty * par.tiles_x + ptx) as usize;
                         self.svt_page_table_cpu[par_idx]
                     } else {
                         0
@@ -695,11 +868,11 @@ impl VirtualTextureSystem {
     /// into `StagingRingBuffer`!
     pub fn tick_svt_feedback_and_uploads(
         &mut self,
-        feedback_keys: &[u32],
+        feedback_keys: &[(u32, u32)],
         staging: &mut StagingRingBuffer,
         cur_tl: u64,
         completed_tl: u64,
-        max_tile_uploads: u32,
+        budgets: PageBudgets,
     ) -> Result<(Vec<StagingCopyCmd>, Vec<StagingImageCopyCmd>)> {
         let mut buf_copies: Vec<StagingCopyCmd> = Vec::new();
         let mut img_copies: Vec<StagingImageCopyCmd> = Vec::new();
@@ -746,6 +919,7 @@ impl VirtualTextureSystem {
         // 2. Process mandatory Root/Prefetch tiles + GPU-deduplicated feedback tile requests
         let mut pool_regions: [Vec<StagingImageRegion>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut uploaded_tiles = 0u32;
+        let mut runtime_tiles = 0u32;
 
         // Build unified request stream: priority root tiles first (pinned), then GPU feedback keys
         let mut candidate_keys: Vec<(u32, bool)> =
@@ -753,7 +927,7 @@ impl VirtualTextureSystem {
         while let Some(k) = self.priority_svt_tiles.pop_front() {
             candidate_keys.push((k, true));
         }
-        for &k in feedback_keys {
+        for &(k, _) in feedback_keys {
             if k != 0 {
                 candidate_keys.push((k, false));
             }
@@ -767,19 +941,20 @@ impl VirtualTextureSystem {
             let Some(Some(entry)) = self.entries.get(vt_id as usize) else {
                 continue;
             };
-            let VtBacking::TiledSvt { pool, tiled, .. } = &entry.backing else {
+            let VtBacking::Tiled { pool, source, .. } = &entry.backing else {
                 continue;
             };
             let pool_idx = *pool as usize;
-            let root_mip = tiled.root_mip();
+            let root_mip = source.mips().len() as u32 - 1;
             let pin_this = mip == root_mip;
 
-            if let Some(lease) = self.pools[pool_idx].resident.get_mut(&key) {
-                lease.last_used_timeline = cur_tl;
-                if !self.pools[pool_idx].pinned.contains(&key) {
+            let refresh = self.runtime_refresh.contains(&key);
+            if !refresh && let Some(lease) = self.pools[pool_idx].resident.get_mut(&key) {
+                let previous = std::mem::replace(&mut lease.last_used_timeline, cur_tl);
+                if !pin_this {
                     self.pools[pool_idx]
                         .lru
-                        .push(Reverse((SvtPhysicalPool::lru_priority(cur_tl, mip), key)));
+                        .touch(key, mip, Some(previous), cur_tl);
                 }
                 if !is_priority {
                     self.stats.cache_hits += 1;
@@ -787,17 +962,43 @@ impl VirtualTextureSystem {
                 continue;
             }
 
-            if !pin_this && uploaded_tiles >= max_tile_uploads {
+            let runtime = matches!(source, TileSource::Runtime { .. });
+            let full = if runtime {
+                runtime_tiles >= budgets.runtime_texture_uploads
+            } else {
+                uploaded_tiles - runtime_tiles >= budgets.texture_uploads
+            };
+            if (!pin_this || refresh) && full {
                 if is_priority {
                     defer_priority.push(key);
                 }
                 continue;
             }
 
-            let Some(tile_bytes) = tiled.tile_bytes(mip, tx, ty) else {
+            let Some(tile_bytes) = source.tile(mip, tx, ty) else {
+                if is_priority {
+                    defer_priority.push(key);
+                }
                 continue;
             };
-            let Some((phys_tile, evicted_vt)) = self.pools[pool_idx].alloc_or_evict(completed_tl)
+            // Leave room for all modified page tables, including alignment and one ring wrap.
+            let reserve =
+                (Self::SVT_PAGE_TABLE_CAPACITY * 8 + Self::MAX_VIRTUAL_TEXTURES * 64) as u64;
+            if staging.available_bytes() < reserve + 2 * tile_bytes.len() as u64 {
+                if is_priority {
+                    defer_priority.push(key);
+                }
+                continue;
+            }
+            let oldest = if pin_this {
+                completed_tl
+            } else {
+                completed_tl.min(cur_tl.saturating_sub(TILE_GRACE))
+            };
+            let existing = self.pools[pool_idx].resident.get(&key).copied();
+            let Some((phys_tile, evicted_vt)) = existing
+                .map(|p| (p.physical_page, None))
+                .or_else(|| self.pools[pool_idx].alloc_or_evict(oldest))
             else {
                 if is_priority {
                     defer_priority.push(key);
@@ -807,8 +1008,10 @@ impl VirtualTextureSystem {
             if let Some(ev) = evicted_vt {
                 self.dirty_pt_vts.insert(ev);
             }
-            let Some(alloc) = staging.allocate_and_write(tile_bytes, 16)? else {
-                self.pools[pool_idx].free_tiles.push(phys_tile);
+            let Some(alloc) = staging.allocate_and_write(&tile_bytes, 16)? else {
+                if existing.is_none() {
+                    self.pools[pool_idx].free_tiles.push(phys_tile);
+                }
                 if is_priority {
                     defer_priority.push(key);
                 }
@@ -830,6 +1033,7 @@ impl VirtualTextureSystem {
                 },
             });
 
+            self.runtime_refresh.remove(&key);
             self.pools[pool_idx].resident.insert(
                 key,
                 PageLease {
@@ -841,12 +1045,16 @@ impl VirtualTextureSystem {
             if pin_this {
                 self.pools[pool_idx].pinned.insert(key);
             } else {
-                self.pools[pool_idx]
-                    .lru
-                    .push(Reverse((SvtPhysicalPool::lru_priority(cur_tl, mip), key)));
+                self.pools[pool_idx].lru.touch(
+                    key,
+                    mip,
+                    existing.map(|p| p.last_used_timeline),
+                    cur_tl,
+                );
             }
             self.dirty_pt_vts.insert(vt_id);
             uploaded_tiles += 1;
+            runtime_tiles += u32::from(runtime);
         }
         for k in defer_priority.into_iter().rev() {
             self.priority_svt_tiles.push_front(k);
@@ -916,22 +1124,16 @@ impl VirtualTextureSystem {
             staging.mark_submitted(cur_tl);
         }
 
-        // 5. Smooth UE-style `ResidencyMipMapBias` driven ONLY by real unpinned pool pressure (> 90%)!
-        let max_occ = self
+        // Full but cold caches must not force permanently blurry mips.
+        self.stats.residency_mip_bias = self
             .pools
-            .iter()
-            .map(SvtPhysicalPool::unpinned_occupancy)
+            .iter_mut()
+            .map(|p| p.update_residency(cur_tl))
             .fold(0.0f32, f32::max);
-        let target_bias = if max_occ > 0.90 {
-            ((max_occ - 0.90) / 0.10).clamp(0.0, 1.0) * 2.0
-        } else {
-            0.0
-        };
-        self.stats.residency_mip_bias = self.stats.residency_mip_bias * 0.90 + target_bias * 0.10;
+        self.stats.runtime_tiles_uploaded = runtime_tiles;
         self.stats.tiles_resident = self.pools.iter().map(|p| p.resident.len() as u32).sum();
         self.stats.tiles_uploaded_this_frame = uploaded_tiles;
-        self.stats.feedback_unique_requests =
-            feedback_keys.iter().filter(|&&k| k != 0).count() as u32;
+        self.stats.feedback_unique_requests = feedback_keys.len() as u32;
 
         Ok((buf_copies, img_copies))
     }
@@ -1032,6 +1234,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_cache_recovers_detail_and_pinned_pages_do_not_add_bias() {
+        assert!(next_bias(0.0, 100, 4, 100) > 0.0);
+        assert!(next_bias(1.0, 30, 4, 100) < 1.0);
+        assert_eq!(next_bias(1.0, 100, 70, 100), 0.0);
+    }
+
+    #[test]
+    fn runtime_tiles_share_root_fallback_and_refresh_without_reallocating() -> Result<()> {
+        let device = VulkanDevice::new(false)?;
+        let heap = BindlessHeap::new(device.clone())?;
+        let mut staging = StagingRingBuffer::new(device.clone(), 4 << 20)?;
+        let mut vt = VirtualTextureSystem::new(device, heap, Default::default(), None)?;
+        let id = AssetId::from_path("test/runtime");
+        let usage = TextureUsage::LinearData;
+        let slot = vt.register_runtime_texture(
+            id,
+            256,
+            256,
+            usage,
+            false,
+            Box::new(|req| Some(vec![0; req.format.svt_tile_bytes()])),
+        )?;
+        let mut budgets = PageBudgets {
+            runtime_texture_uploads: 0,
+            ..Default::default()
+        };
+        let tick =
+            |vt: &mut VirtualTextureSystem, staging: &mut StagingRingBuffer, frame, budgets| {
+                vt.tick_svt_feedback_and_uploads(&[], staging, frame, frame - 1, budgets)
+            };
+        let (_, images) = tick(&mut vt, &mut staging, 1, budgets)?;
+        assert_eq!(images[0].regions.len(), 1);
+        let root = vt.svt_page_table_cpu[4];
+        assert_ne!(root, 0);
+        assert_eq!(&vt.svt_page_table_cpu[..4], &[root; 4]);
+        budgets.runtime_texture_uploads = 4;
+        tick(&mut vt, &mut staging, 2, budgets)?;
+        let pages = vt.svt_page_table_cpu[..5].to_vec();
+        assert!(pages[..4].iter().all(|&p| p != root));
+        vt.invalidate_runtime_texture(id, usage);
+        budgets.runtime_texture_uploads = 5;
+        let (_, images) = tick(&mut vt, &mut staging, 3, budgets)?;
+        assert_eq!(images[0].regions.len(), 5);
+        assert_eq!(&vt.svt_page_table_cpu[..5], &pages);
+        vt.unload_texture(id, usage, 3);
+        assert!(vt.entries[slot as usize].is_none());
+        assert_eq!(vt.next_page_table_offset, 0);
+        Ok(())
+    }
+
+    #[test]
     fn svt_26bit_tile_key_is_collision_free_including_zero() {
         for &(vt, mip, tx, ty) in &[
             (0u32, 0u32, 0u32, 0u32),
@@ -1040,7 +1293,10 @@ mod tests {
             (2047, 5, 31, 31),
         ] {
             let k = pack_svt_tile_key(vt, mip, tx, ty);
-            assert_ne!(k, 0, "tile key must never collide with empty hash sentinel 0");
+            assert_ne!(
+                k, 0,
+                "tile key must never collide with empty hash sentinel 0"
+            );
             assert_eq!(unpack_svt_tile_key(k), Some((vt, mip, tx, ty)));
         }
     }

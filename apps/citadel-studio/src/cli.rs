@@ -1,0 +1,179 @@
+use anyhow::{Context, Result, bail, ensure};
+use engine_runtime::GpuProfileMode;
+use std::{path::PathBuf, str::FromStr};
+
+pub(super) const HELP: &str =
+    "citadel-studio [--scene <name|folder|scene.json>] [--assets <dir>] [--npcs <count>]
+  [--width <pixels>] [--height <pixels>]    default 1280x720
+  --list-scenes
+  --bake-dags                              all scenes unless --scene is set
+  --benchmark <frames> [--gpu-profile <csv> [--gpu-overlap]] [--shadow-job-limit <count>]
+  --flicker-audit <dir>
+  --record-video <out.mp4> [--keyframes-dir <dir>] [--fps <rate>] [--seconds <duration>]
+Without a mode the interactive studio opens.";
+
+pub(super) enum Mode {
+    Interactive,
+    Help,
+    List,
+    Bake,
+    Benchmark(u32),
+    Audit(PathBuf),
+    Record(PathBuf),
+}
+pub(super) struct Timing {
+    pub fps: u32,
+    pub seconds: f32,
+}
+pub(super) struct Options {
+    pub mode: Mode,
+    pub scene: Option<String>,
+    pub assets: Option<PathBuf>,
+    pub npcs: Option<usize>,
+    pub size: [u32; 2],
+    pub profile: Option<PathBuf>,
+    pub profile_mode: GpuProfileMode,
+    pub shadow_limit: u32,
+    pub keyframes: Option<PathBuf>,
+    pub timing: Timing,
+}
+
+fn value<T: FromStr>(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<T> {
+    let raw = args
+        .next()
+        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+        .with_context(|| format!("missing value for {flag}"))?;
+    raw.parse()
+        .map_err(|_| anyhow::anyhow!("invalid value for {flag}: {raw}"))
+}
+
+impl Options {
+    pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let mut mode = None;
+        let mut opts = Self {
+            mode: Mode::Interactive,
+            scene: None,
+            assets: None,
+            npcs: None,
+            size: [1280, 720],
+            profile: None,
+            profile_mode: GpuProfileMode::Isolated,
+            shadow_limit: u32::MAX,
+            keyframes: None,
+            timing: Timing {
+                fps: 30,
+                seconds: 30.0,
+            },
+        };
+        let mut video_flags = false;
+        let mut benchmark_flags = false;
+        while let Some(flag) = args.next() {
+            let next = match flag.as_str() {
+                "--help" | "-h" => {
+                    opts.mode = Mode::Help;
+                    return Ok(opts);
+                }
+                "--list-scenes" => Mode::List,
+                "--bake-dags" => Mode::Bake,
+                "--benchmark" => Mode::Benchmark(value(&mut args, &flag)?),
+                "--flicker-audit" => Mode::Audit(value(&mut args, &flag)?),
+                "--record-video" => Mode::Record(value(&mut args, &flag)?),
+                _ => {
+                    match flag.as_str() {
+                        "--scene" => opts.scene = Some(value(&mut args, &flag)?),
+                        "--assets" => opts.assets = Some(value(&mut args, &flag)?),
+                        "--width" => opts.size[0] = value(&mut args, &flag)?,
+                        "--height" => opts.size[1] = value(&mut args, &flag)?,
+                        "--npcs" => opts.npcs = Some(value(&mut args, &flag)?),
+                        "--gpu-profile" => opts.profile = Some(value(&mut args, &flag)?),
+                        "--gpu-overlap" => opts.profile_mode = GpuProfileMode::Overlap,
+                        "--shadow-job-limit" => {
+                            benchmark_flags = true;
+                            opts.shadow_limit = value(&mut args, &flag)?;
+                        }
+                        "--keyframes-dir" => opts.keyframes = Some(value(&mut args, &flag)?),
+                        "--fps" => {
+                            video_flags = true;
+                            opts.timing.fps = value(&mut args, &flag)?;
+                        }
+                        "--seconds" => {
+                            video_flags = true;
+                            opts.timing.seconds = value(&mut args, &flag)?;
+                        }
+                        _ => bail!("unknown option {flag}, see --help"),
+                    }
+                    continue;
+                }
+            };
+            ensure!(mode.replace(next).is_none(), "choose one mode, see --help");
+        }
+        opts.mode = mode.unwrap_or(Mode::Interactive);
+        let [w, h] = opts.size;
+        ensure!(
+            w >= 16 && h >= 16 && w.checked_mul(h).and_then(|p| p.checked_mul(4)).is_some(),
+            "invalid viewport size {w}x{h} (minimum 16x16)"
+        );
+        ensure!(
+            !matches!(opts.mode, Mode::Benchmark(0)),
+            "benchmark frame count must be positive"
+        );
+        ensure!(
+            !(benchmark_flags || opts.profile.is_some()) || matches!(opts.mode, Mode::Benchmark(_)),
+            "--gpu-profile and --shadow-job-limit require --benchmark"
+        );
+        ensure!(
+            opts.profile_mode == GpuProfileMode::Isolated || opts.profile.is_some(),
+            "--gpu-overlap requires --gpu-profile"
+        );
+        ensure!(
+            !(video_flags || opts.keyframes.is_some()) || matches!(opts.mode, Mode::Record(_)),
+            "video options require --record-video"
+        );
+        if matches!(opts.mode, Mode::Record(_)) {
+            let Timing { fps, seconds } = opts.timing;
+            crate::video::validate_format(w, h, fps)?;
+            ensure!(
+                seconds > 0.0 && (seconds as f64 * fps as f64) <= u32::MAX as f64,
+                "invalid video duration"
+            );
+        }
+        Ok(opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(line: &str) -> Result<Options> {
+        Options::parse(line.split_whitespace().map(String::from))
+    }
+    #[test]
+    fn rejects_invalid_arguments_before_loading_a_scene() {
+        for line in [
+            "--scene",
+            "--benchmark --width 1",
+            "--benchmark 0",
+            "--height 0",
+            "--width 15",
+            "--width 4294967295",
+            "--unknown",
+            "--list-scenes --bake-dags",
+            "--gpu-overlap",
+            "--gpu-profile out.csv",
+            "--record-video a --fps 0",
+            "--record-video a --seconds NaN",
+            "--record-video a --width 319",
+            "--keyframes-dir test",
+        ] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+    }
+    #[test]
+    fn accepts_profile_options_in_any_order() -> Result<()> {
+        let opts = parse("--gpu-overlap --npcs 0 --benchmark 7 --gpu-profile out.csv")?;
+        assert!(matches!(opts.mode, Mode::Benchmark(7)));
+        assert_eq!(opts.npcs, Some(0));
+        assert_eq!(opts.profile_mode, GpuProfileMode::Overlap);
+        Ok(())
+    }
+}

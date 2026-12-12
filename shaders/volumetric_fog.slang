@@ -23,22 +23,9 @@ struct VolFogPush {
 
 [[vk::push_constant]] ConstantBuffer<VolFogPush> pc;
 
-static const uint VF_W = 160u;
-static const uint VF_H = 90u;
-static const uint VF_D = 64u;
-static const float VF_Z_NEAR = 1.0;
-static const float VF_Z_FAR  = 650.0;
-
-static const uint LG_DIM_X = 16u;
-static const uint LG_DIM_Y = 10u;
-static const uint LG_DIM_Z = 24u;
-static const uint LG_STRIDE = 32u;
-static const float LG_Z_NEAR = 0.25;
-static const float LG_Z_FAR  = 650.0;
-
 uint2 froxelToAtlasPx(uint3 coord) {
-    uint tx = coord.z & 7u;
-    uint ty = coord.z >> 3u;
+    uint tx = coord.z % VF_SIDE;
+    uint ty = coord.z / VF_SIDE;
     return uint2(tx * VF_W + coord.x, ty * VF_H + coord.y);
 }
 
@@ -190,11 +177,7 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
 
     // 3. Clustered LightGrid Local Point/Spot/Area Volumetric Glow (`O(k)` cluster lookup!)
     if (pc.light_grid_bda != 0 && pc.lights_bda != 0) {
-        uint gx = min(uint(uv.x * float(LG_DIM_X)), LG_DIM_X - 1u);
-        uint gy = min(uint(uv.y * float(LG_DIM_Y)), LG_DIM_Y - 1u);
-        float z_norm = log(max(view_z, LG_Z_NEAR) / LG_Z_NEAR) / log(LG_Z_FAR / LG_Z_NEAR);
-        uint gz = min(uint(max(z_norm, 0.0) * float(LG_DIM_Z)), LG_DIM_Z - 1u);
-        uint c_off = ((gz * LG_DIM_Y + gy) * LG_DIM_X + gx) * LG_STRIDE;
+        uint c_off = lightGridOffset(uv, view_z);
 
         uint* grid = (uint*)pc.light_grid_bda;
         GpuLight* lights = (GpuLight*)pc.lights_bda;

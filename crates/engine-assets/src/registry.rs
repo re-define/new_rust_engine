@@ -60,12 +60,17 @@ impl<T: Asset> ErasedStorage for TypedStorage<T> {
 /// Entities store only `AssetHandle<T>` / `AssetId`; payloads live here behind `Arc<T>`.
 #[derive(Default)]
 pub struct AssetRegistry {
+    revision: std::sync::atomic::AtomicU64,
     storages: RwLock<HashMap<TypeId, Box<dyn ErasedStorage>>>,
 }
 
 impl AssetRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn register_asset_type<T: Asset>(&self) {
@@ -75,7 +80,12 @@ impl AssetRegistry {
     }
 
     fn ensure_storage<T: Asset>(&self) {
-        if !self.storages.read().unwrap().contains_key(&TypeId::of::<T>()) {
+        if !self
+            .storages
+            .read()
+            .unwrap()
+            .contains_key(&TypeId::of::<T>())
+        {
             self.register_asset_type::<T>();
         }
     }
@@ -101,6 +111,8 @@ impl AssetRegistry {
             .write()
             .unwrap()
             .insert(id, AssetState::Resident);
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         AssetHandle::new(id)
     }
 

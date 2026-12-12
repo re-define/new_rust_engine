@@ -3,12 +3,15 @@
 import common;
 
 struct ClusterShadowPush {
+    VsmRaster raster;
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
     uint64_t shadow_clusters_bda; // uint4[]: (inst_idx, meshlet_idx, 0, 0)
     uint64_t cluster_args_bda;    // uint[128]
-    uint count_word_idx;          // 43 = near, 47 = far
+    uint count_word_idx;
+    uint capacity;
+    uint _pad;          // 43 = near, 47 = far
     uint cascade_idx;             // 0 = near, 1 = far
 };
 
@@ -16,6 +19,7 @@ struct ClusterShadowPush {
 
 struct ShadowVertOut {
     float4 position : SV_Position;
+    [[vk::location(0)]] nointerpolation uint view : LOC0;
 };
 
 [shader("mesh")]
@@ -28,7 +32,7 @@ void ms_main(
     out indices uint3 tris[124]
 ) {
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
-    uint total = ((uint*)pc.cluster_args_bda)[pc.count_word_idx];
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], pc.capacity);
     bool valid = slot < total;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
@@ -56,7 +60,9 @@ void ms_main(
     float4x4 model;
     float4x4 lod_model;
     resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
-    float4x4 svp = (pc.cascade_idx == 0u) ? cam.shadow_view_proj : cam.shadow_view_proj_far;
+    uint level = job.z >> 16u;
+    float4x4 svp = cam.shadow_view_proj_far;
+    if (pc.raster.frame != 0) svp = vsmProjection(cam, *(GpuVsmFrame*)pc.raster.frame, level);
     uint skin_cnt = instSkinCount(inst);
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
@@ -84,6 +90,7 @@ void ms_main(
         }
         float4 world4 = mul(model, float4(local_pos, 1.0));
         verts[i].position = mul(svp, world4);
+        verts[i].view = level | (vsmDynamic(inst) ? VSM_DYNAMIC : 0u);
     }
 
     for (uint t = gtid.x; t < tcnt; t += 32u) {

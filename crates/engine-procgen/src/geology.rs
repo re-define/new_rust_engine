@@ -95,7 +95,10 @@ impl Rng {
         Self(seed ^ 0xa076_1d64_78bd_642f)
     }
     fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32)
     }
     fn unit_dir(&mut self) -> Vec3 {
@@ -169,10 +172,26 @@ fn build_icosphere(subdiv: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
         Vec3::new(-t, 0.0, 1.0).normalize(),
     ];
     let mut tris: Vec<[u32; 3]> = vec![
-        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
-        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
-        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
-        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
     ];
     for _ in 0..subdiv.min(5) {
         let mut mid_cache: HashMap<(u32, u32), u32> = HashMap::new();
@@ -265,7 +284,10 @@ pub fn generate_high_precision_rock(recipe: &GeologyRecipe) -> GeneratedRockAsse
 
         let mut p = u * (r_vor + strata_step + crag + micro) * ext;
         // Shift cliff base down cleanly around y = 0 so rocks seat firmly on slopes
-        if matches!(recipe.kind, RockKind::CrimsonIronstoneCliff | RockKind::DarkBasaltCrag | RockKind::CoastalSeaStack) {
+        if matches!(
+            recipe.kind,
+            RockKind::CrimsonIronstoneCliff | RockKind::DarkBasaltCrag | RockKind::CoastalSeaStack
+        ) {
             p.y += ext.y * 0.65;
             if p.y < -ext.y * 0.22 {
                 p.y = -ext.y * 0.22;
@@ -296,7 +318,11 @@ pub fn generate_high_precision_rock(recipe: &GeologyRecipe) -> GeneratedRockAsse
         .iter()
         .map(|n| {
             let un = n.normalize_or_zero();
-            if un.length_squared() < 1e-6 { [0.0, 1.0, 0.0] } else { un.to_array() }
+            if un.length_squared() < 1e-6 {
+                [0.0, 1.0, 0.0]
+            } else {
+                un.to_array()
+            }
         })
         .collect();
 
@@ -348,8 +374,13 @@ pub fn generate_rock_pbr_textures(
             let u = x as f32 / s as f32;
             let v = y as f32 / s as f32;
             // Toroidal 4D-projected periodic noise so textures tile 100% seamlessly!
-            let p = Vec3::new((u * TAU).cos() * 2.2 + phase, (v * TAU).sin() * 2.2, (u * TAU).sin() * 2.2 + (v * TAU).cos() * 2.2);
-            let strata = ((v * 7.0 * TAU + (u * 2.0 * TAU + phase).sin() * 1.3).sin() * 0.5 + 0.5).powf(1.8);
+            let p = Vec3::new(
+                (u * TAU).cos() * 2.2 + phase,
+                (v * TAU).sin() * 2.2,
+                (u * TAU).sin() * 2.2 + (v * TAU).cos() * 2.2,
+            );
+            let strata =
+                ((v * 7.0 * TAU + (u * 2.0 * TAU + phase).sin() * 1.3).sin() * 0.5 + 0.5).powf(1.8);
             let crag = ridged_fbm3(p * 1.4, 4);
             let crack = (1.0 - ridged_fbm3(p * 3.1 + Vec3::splat(4.3), 3)).powf(3.0);
             let h = (crag * 0.62 + strata * 0.34 - crack * 0.25).clamp(0.0, 1.0);
@@ -359,7 +390,9 @@ pub fn generate_rock_pbr_textures(
     }
 
     let (base_lo, base_hi) = match kind {
-        RockKind::CrimsonIronstoneCliff => (Vec3::new(0.16, 0.05, 0.04), Vec3::new(0.58, 0.14, 0.09)),
+        RockKind::CrimsonIronstoneCliff => {
+            (Vec3::new(0.16, 0.05, 0.04), Vec3::new(0.58, 0.14, 0.09))
+        }
         RockKind::DarkBasaltCrag => (Vec3::new(0.08, 0.09, 0.11), Vec3::new(0.26, 0.28, 0.32)),
         RockKind::GraniteBoulder => (Vec3::new(0.18, 0.19, 0.20), Vec3::new(0.46, 0.45, 0.43)),
         RockKind::CoastalSeaStack => (Vec3::new(0.09, 0.11, 0.13), Vec3::new(0.30, 0.31, 0.33)),
@@ -396,15 +429,37 @@ pub fn generate_rock_pbr_textures(
             let rough = (0.88 - 0.22 * edge_wear).clamp(0.35, 0.96);
             orm[i] = (ao * 255.0) as u8;
             orm[i + 1] = (rough * 255.0) as u8;
-            orm[i + 2] = if kind == RockKind::CrimsonIronstoneCliff { 18 } else { 8 };
+            orm[i + 2] = if kind == RockKind::CrimsonIronstoneCliff {
+                18
+            } else {
+                8
+            };
             orm[i + 3] = 255;
         }
     }
 
     (
-        TextureAsset { name: format!("{prefix}_alb"), width: s as u32, height: s as u32, srgb: true, rgba8: alb },
-        TextureAsset { name: format!("{prefix}_nor"), width: s as u32, height: s as u32, srgb: false, rgba8: nrm },
-        TextureAsset { name: format!("{prefix}_orm"), width: s as u32, height: s as u32, srgb: false, rgba8: orm },
+        TextureAsset {
+            name: format!("{prefix}_alb"),
+            width: s as u32,
+            height: s as u32,
+            srgb: true,
+            rgba8: alb,
+        },
+        TextureAsset {
+            name: format!("{prefix}_nor"),
+            width: s as u32,
+            height: s as u32,
+            srgb: false,
+            rgba8: nrm,
+        },
+        TextureAsset {
+            name: format!("{prefix}_orm"),
+            width: s as u32,
+            height: s as u32,
+            srgb: false,
+            rgba8: orm,
+        },
         disp16,
     )
 }

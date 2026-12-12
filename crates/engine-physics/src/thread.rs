@@ -3,19 +3,16 @@ use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::thread::{self, JoinHandle};
 
-enum PhysCmd {
-    Step {
-        inputs: PhysicsInputBuffer,
-        dt: f32,
-        recycled_out: Option<PhysicsOutputBuffer>,
-    },
-    Shutdown,
+struct Step {
+    inputs: PhysicsInputBuffer,
+    dt: f32,
+    recycled_out: Option<PhysicsOutputBuffer>,
 }
 
 /// Dedicated asynchronous Physics Thread using strict deterministic fixed-step accumulation,
 /// recycled double-buffered Input/Output exchange, and lock-free `Arc<dyn PhysicsSceneQuery>` publishing.
 pub struct PhysicsThread {
-    tx: Sender<PhysCmd>,
+    tx: Option<Sender<Step>>,
     rx: Receiver<PhysicsOutputBuffer>,
     recycled_out: Option<PhysicsOutputBuffer>,
     in_flight: bool,
@@ -24,44 +21,34 @@ pub struct PhysicsThread {
 
 impl PhysicsThread {
     pub fn spawn<B: PhysicsBackend>(mut backend: B) -> Result<Self> {
-        let (tx, cmd_rx) = bounded::<PhysCmd>(2);
-        let (out_tx, rx) = bounded::<PhysicsOutputBuffer>(2);
+        let (tx, cmd_rx) = bounded::<Step>(1);
+        let (out_tx, rx) = bounded::<PhysicsOutputBuffer>(1);
 
         let join = thread::Builder::new()
             .name("engine-physics-thread".into())
             .spawn(move || {
-                let mut accumulator = 0.0f32;
-                const FIXED_DT: f32 = 1.0 / 60.0;
-                const MAX_SUBSTEPS: u32 = 4;
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        PhysCmd::Shutdown => break,
-                        PhysCmd::Step {
-                            inputs,
-                            dt,
-                            recycled_out,
-                        } => {
-                            backend.sync_inputs(&inputs);
-                            // Strict deterministic fixed-step accumulator (ZERO non-deterministic variable-dt fallback!)
-                            accumulator = (accumulator + dt.clamp(0.0, 0.05)).min(FIXED_DT * MAX_SUBSTEPS as f32);
-                            let mut substeps = 0u32;
-                            while accumulator + 1e-6 >= FIXED_DT && substeps < MAX_SUBSTEPS {
-                                backend.step(FIXED_DT);
-                                accumulator = (accumulator - FIXED_DT).max(0.0);
-                                substeps += 1;
-                            }
-                            let mut out = recycled_out.unwrap_or_default();
-                            backend.write_outputs(&mut out);
-                            out.substeps_executed = substeps;
-                            out.interpolation_alpha = (accumulator / FIXED_DT).clamp(0.0, 1.0);
-                            let _ = out_tx.send(out);
-                        }
+                use crate::SimulationClock;
+                let mut clock = SimulationClock::default();
+                while let Ok(Step {
+                    inputs,
+                    dt,
+                    recycled_out,
+                }) = cmd_rx.recv()
+                {
+                    let substeps = clock.advance(dt);
+                    backend.advance(&inputs, SimulationClock::STEP, substeps);
+                    let mut out = recycled_out.unwrap_or_default();
+                    backend.write_outputs(&mut out);
+                    out.substeps_executed = substeps;
+                    out.interpolation_alpha = clock.alpha();
+                    if out_tx.send(out).is_err() {
+                        break;
                     }
                 }
             })?;
 
         Ok(Self {
-            tx,
+            tx: Some(tx),
             rx,
             recycled_out: None,
             in_flight: false,
@@ -76,12 +63,19 @@ impl PhysicsThread {
     }
 
     pub fn submit_step(&mut self, inputs: PhysicsInputBuffer, dt: f32) -> Result<()> {
+        anyhow::ensure!(
+            !self.in_flight,
+            "collect the previous physics step before submitting another"
+        );
         let recycled_out = self.recycled_out.take();
-        self.tx.send(PhysCmd::Step {
-            inputs,
-            dt,
-            recycled_out,
-        })?;
+        self.tx
+            .as_ref()
+            .expect("active physics thread")
+            .send(Step {
+                inputs,
+                dt,
+                recycled_out,
+            })?;
         self.in_flight = true;
         Ok(())
     }
@@ -97,7 +91,7 @@ impl PhysicsThread {
 
 impl Drop for PhysicsThread {
     fn drop(&mut self) {
-        let _ = self.tx.send(PhysCmd::Shutdown);
+        drop(self.tx.take());
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -112,6 +106,51 @@ mod tests {
     use engine_assets::ColliderShape;
     use engine_core::EntityId;
     use glam::{DVec3, Quat, Vec3};
+
+    #[test]
+    fn interpolation_uses_final_substep_and_resets_on_teleport() {
+        let mut phys = PhysicsThread::spawn(RapierBackend::new()).unwrap();
+        let actor = EntityId::new(88, 1);
+        let mut input = PhysicsInputBuffer::default();
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: actor,
+            kind: BodyKind::Dynamic,
+            position: DVec3::ZERO,
+            rotation: Quat::IDENTITY,
+            shape: ColliderShape::Sphere { radius: 0.3 },
+            mass: 1.,
+            friction: 0.5,
+            restitution: 0.,
+            linear_velocity: Vec3::X * 6.,
+            angular_velocity: Vec3::Y,
+        });
+        phys.submit_step(input, 2.5 / 60.).unwrap();
+        assert!(phys.submit_step(PhysicsInputBuffer::default(), 0.).is_err());
+        let out = phys.collect_previous_output().unwrap();
+        assert_eq!(out.substeps_executed, 2);
+        let current = out.dynamic_transforms[0].1;
+        let previous = out.previous_dynamic[0].0;
+        assert!(previous.x > 0.09 && previous.x < 0.11);
+        assert!((out.display_pose(0).0 - previous.lerp(current, 0.5)).length() < 1e-5);
+        let mut input = PhysicsInputBuffer::default();
+        let reset = DVec3::X * 1024.;
+        input.viewer_origin = Some(reset);
+        input.teleports.push((actor, reset));
+        phys.submit_step(input, 0.).unwrap();
+        let new = phys.collect_previous_output().unwrap();
+        assert_eq!(new.display_pose(0).0, reset);
+        assert!(!std::sync::Arc::ptr_eq(
+            out.query_snapshot.as_ref().unwrap(),
+            new.query_snapshot.as_ref().unwrap()
+        ));
+        let hit = new
+            .query_snapshot
+            .as_ref()
+            .unwrap()
+            .raycast_down(reset + DVec3::Y, 2., None)
+            .unwrap();
+        assert_eq!(hit.hit_entity, Some(actor));
+    }
 
     #[test]
     fn rapier_double_buffered_fall_and_spring_bounce() {
@@ -134,9 +173,7 @@ mod tests {
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
         });
-        inputs
-            .trigger_zones
-            .push((floor, Vec3::new(0.0, 8.5, 0.0)));
+        inputs.trigger_zones.push((floor, Vec3::new(0.0, 8.5, 0.0)));
         inputs.spawn_bodies.push(PhysicsBodySpawn {
             entity: ball,
             kind: BodyKind::Dynamic,
@@ -170,7 +207,11 @@ mod tests {
                 && let Some(hit) = q.raycast_down(DVec3::new(0.0, 5.0, 0.0), 10.0, Some(ball))
             {
                 assert_eq!(hit.hit_entity, Some(floor));
-                assert!(hit.point.y.abs() < 0.15, "floor top should be near y=0, got {}", hit.point.y);
+                assert!(
+                    hit.point.y.abs() < 0.15,
+                    "floor top should be near y=0, got {}",
+                    hit.point.y
+                );
                 saw_query_hit = true;
             }
             for c in &out.contacts {
@@ -182,6 +223,17 @@ mod tests {
             }
             if !out.trigger_events.is_empty() {
                 saw_trigger_event = true;
+                // A fast render frame without a physics step must not replay contacts.
+                phys.submit_step(PhysicsInputBuffer::default(), 0.0)
+                    .unwrap();
+                let idle = phys.collect_previous_output().unwrap();
+                assert_eq!(idle.substeps_executed, 0);
+                assert!(idle.trigger_events.is_empty() && idle.contacts.is_empty());
+                assert_eq!(idle.step_ms, 0.0);
+                assert!(std::sync::Arc::ptr_eq(
+                    out.query_snapshot.as_ref().unwrap(),
+                    idle.query_snapshot.as_ref().unwrap()
+                ));
             }
             for &(e, _pos, _rot, vel) in &out.dynamic_transforms {
                 if e == ball && frame > 20 && vel.y > 4.0 {
@@ -190,9 +242,18 @@ mod tests {
             }
             phys.recycle_output(out);
         }
-        assert!(hit_spring, "dynamic body should fall onto spring pad and bounce upward");
-        assert!(saw_trigger_event, "generic trigger impulse event should fire");
-        assert!(saw_query_hit, "double-buffered SceneQuerySnapshot must hit static floor");
+        assert!(
+            hit_spring,
+            "dynamic body should fall onto spring pad and bounce upward"
+        );
+        assert!(
+            saw_trigger_event,
+            "generic trigger impulse event should fire"
+        );
+        assert!(
+            saw_query_hit,
+            "double-buffered SceneQuerySnapshot must hit static floor"
+        );
         assert!(
             saw_world_contact,
             "contact points must be transformed into world space (contacts_seen={contacts_seen}, last_pt={last_pt:?})"
@@ -270,8 +331,18 @@ mod tests {
             rotation: Quat::IDENTITY,
             shape: ColliderShape::Compound {
                 parts: vec![
-                    ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], Box::new(ColliderShape::Box { half_extents: [0.4, 0.4, 0.4] })),
-                    ([0.0, 0.6, 0.0], [0.0, 0.0, 0.0, 1.0], Box::new(ColliderShape::Sphere { radius: 0.3 })),
+                    (
+                        [0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        Box::new(ColliderShape::Box {
+                            half_extents: [0.4, 0.4, 0.4],
+                        }),
+                    ),
+                    (
+                        [0.0, 0.6, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        Box::new(ColliderShape::Sphere { radius: 0.3 }),
+                    ),
                 ],
             },
             mass: 2.0,

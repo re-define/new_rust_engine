@@ -15,11 +15,11 @@ unsafe impl<T: Send> Send for Inner<T> {}
 unsafe impl<T: Send> Sync for Inner<T> {}
 
 /// Wait-free single-producer / single-consumer triple buffer used for zero-blocking
-/// `TelemetrySnapshot` (GT -> gpui UI) and double/triple-buffered physics handoff.
+/// `TelemetrySnapshot` (GT -> gpui UI) and similar latest-value channels.
 pub struct TripleBuffer;
 
 impl TripleBuffer {
-    pub fn new<T: Clone + Send>(initial: T) -> (TripleWriter<T>, TripleReader<T>) {
+    pub fn split<T: Clone + Send>(initial: T) -> (TripleWriter<T>, TripleReader<T>) {
         let inner = Arc::new(Inner {
             slots: [
                 UnsafeCell::new(initial.clone()),
@@ -33,10 +33,7 @@ impl TripleBuffer {
                 inner: Arc::clone(&inner),
                 write_idx: 0,
             },
-            TripleReader {
-                inner,
-                read_idx: 2,
-            },
+            TripleReader { inner, read_idx: 2 },
         )
     }
 }
@@ -86,7 +83,7 @@ mod tests {
 
     #[test]
     fn triple_buffer_handoff() {
-        let (mut w, mut r) = TripleBuffer::new(0u64);
+        let (mut w, mut r) = TripleBuffer::split(0u64);
         assert_eq!(*r.latest(), 0);
         *w.write_slot_mut() = 10;
         w.publish();

@@ -1,0 +1,17 @@
+[package]
+name = "scene-skybridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+engine-assets.workspace = true
+engine-core.workspace = true
+engine-mover.workspace = true
+engine-physics.workspace = true
+engine-runtime.workspace = true
+engine-uaf.workspace = true
+engine-world.workspace = true
+glam.workspace = true
+scene-shared = { path = "../shared" }

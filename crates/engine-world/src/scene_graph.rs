@@ -18,8 +18,13 @@ pub struct SceneGraph {
 
 impl SceneGraph {
     pub fn attach(&mut self, child: EntityId, parent: EntityId) {
-        if child == parent {
-            return;
+        // Check before detaching so a rejected reparent preserves the old tree.
+        let mut ancestor = Some(parent);
+        while let Some(id) = ancestor {
+            if id == child {
+                return;
+            }
+            ancestor = self.parent(id);
         }
         self.detach(child);
         let old_first = self.links.entry(parent).or_default().first_child;
@@ -78,4 +83,17 @@ impl SceneGraph {
             Some(id)
         })
     }
+}
+
+#[test]
+fn rejects_cycles_without_detaching_the_old_parent() {
+    let [root, a, b, c] = [0, 1, 2, 3].map(|i| EntityId::new(i, 1));
+    let mut graph = SceneGraph::default();
+    graph.attach(a, root);
+    graph.attach(b, a);
+    graph.attach(c, b);
+    graph.attach(a, c);
+    assert_eq!(graph.parent(a), Some(root));
+    assert_eq!(graph.children(root).collect::<Vec<_>>(), [a]);
+    assert_eq!(graph.children(c).next(), None);
 }

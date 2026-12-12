@@ -15,11 +15,9 @@ pub mod foliage;
 pub mod geology;
 
 pub use baker::{BakedVirtualGeometry, bake_cluster_lod_and_voxels};
-pub use biome::{BiomeLayerRule, PcgPlacement, evaluate_pcg_chunk};
+pub use biome::{BiomeLayerRule, PcgChunk, PcgPlacement, evaluate_pcg_chunk};
 pub use foliage::{
     FoliageRecipe, GeneratedFoliageAssembly, GeneratedFoliageAsset, TreeSpecies,
     generate_conifer_assembly, generate_high_precision_tree,
 };
-pub use geology::{
-    GeneratedRockAsset, GeologyRecipe, RockKind, generate_high_precision_rock,
-};
+pub use geology::{GeneratedRockAsset, GeologyRecipe, RockKind, generate_high_precision_rock};

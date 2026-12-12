@@ -1,4 +1,4 @@
-//! Light as Entity: all 7 physical light kinds matching Citadel's lighting stack.
+//! Entity components for the supported light types.
 //! Finite lights live in spatial chunks (supporting streaming & cross-chunk movement when `MOVABLE`);
 //! infinite lights (`Directional`, `Hemisphere`) live in the persistent layer.
 
@@ -75,7 +75,7 @@ impl LightKind {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LightComponent {
     pub kind: LightKind,
     pub color: [f32; 3],
@@ -117,7 +117,7 @@ impl LightComponent {
         self
     }
 
-    /// Build a rotation whose `-Z` forward axis aims along `direction` (matching Citadel Light::aiming).
+    /// Build a rotation whose `-Z` forward axis aims along `direction`.
     pub fn aiming_rotation(direction: Vec3) -> Quat {
         let dir = direction.normalize_or_zero();
         if dir.length_squared() < 1e-6 {

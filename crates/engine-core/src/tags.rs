@@ -5,7 +5,9 @@ use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 /// 128-bit high-frequency entity tag bitmask.
 /// Determines how every subsystem (Streaming, Physics, Mover, UAF, Rendering)
 /// processes an entity in O(1) bitwise operations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Pod, Zeroable)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Pod, Zeroable,
+)]
 #[repr(transparent)]
 pub struct EntityTags(pub u128);
 
@@ -13,34 +15,34 @@ impl EntityTags {
     pub const NONE: Self = Self(0);
 
     // Spatial & Streaming (bits 0..7)
-    pub const MOVABLE: Self          = Self(1 << 0);
+    pub const MOVABLE: Self = Self(1 << 0);
     pub const SPATIALLY_LOADED: Self = Self(1 << 1);
-    pub const HLOD_PROXY: Self       = Self(1 << 2);
-    pub const PERSISTENT: Self       = Self(1 << 3);
+    pub const HLOD_PROXY: Self = Self(1 << 2);
+    pub const PERSISTENT: Self = Self(1 << 3);
 
     // Physics (bits 8..15)
-    pub const PHYSICS_CAPABLE: Self  = Self(1 << 8);
-    pub const PHYSICS_ACTIVE: Self   = Self(1 << 9);
-    pub const KINEMATIC: Self        = Self(1 << 10);
-    pub const DYNAMIC_BODY: Self     = Self(1 << 11);
-    pub const STATIC_COLLIDER: Self  = Self(1 << 12);
+    pub const PHYSICS_CAPABLE: Self = Self(1 << 8);
+    pub const PHYSICS_ACTIVE: Self = Self(1 << 9);
+    pub const KINEMATIC: Self = Self(1 << 10);
+    pub const DYNAMIC_BODY: Self = Self(1 << 11);
+    pub const STATIC_COLLIDER: Self = Self(1 << 12);
 
     // Animation & Mover (bits 16..23)
-    pub const HAS_SKELETON: Self     = Self(1 << 16);
-    pub const UAF_ACTIVE: Self       = Self(1 << 17);
-    pub const MOVER_ENABLED: Self    = Self(1 << 18);
-    pub const MOTION_MATCHING: Self  = Self(1 << 19);
-    pub const MOTION_WARPING: Self   = Self(1 << 20);
+    pub const HAS_SKELETON: Self = Self(1 << 16);
+    pub const UAF_ACTIVE: Self = Self(1 << 17);
+    pub const MOVER_ENABLED: Self = Self(1 << 18);
+    pub const MOTION_MATCHING: Self = Self(1 << 19);
+    pub const MOTION_WARPING: Self = Self(1 << 20);
 
     // Rendering & Lighting (bits 24..39)
-    pub const VISIBLE: Self          = Self(1 << 24);
-    pub const CAST_SHADOW: Self      = Self(1 << 25);
-    pub const CLUSTER_LOD: Self      = Self(1 << 27);
-    pub const VOXEL_FOLIAGE: Self    = Self(1 << 28);
-    pub const LIGHT: Self            = Self(1 << 29);
-    pub const LIGHT_INFINITE: Self   = Self(1 << 30);
-    pub const WATER_EFFECT: Self     = Self(1 << 33);
-    pub const WIND_ANIMATED: Self    = Self(1 << 35);
+    pub const VISIBLE: Self = Self(1 << 24);
+    pub const CAST_SHADOW: Self = Self(1 << 25);
+    pub const CLUSTER_LOD: Self = Self(1 << 27);
+    pub const VOXEL_FOLIAGE: Self = Self(1 << 28);
+    pub const LIGHT: Self = Self(1 << 29);
+    pub const LIGHT_INFINITE: Self = Self(1 << 30);
+    pub const WATER_EFFECT: Self = Self(1 << 33);
+    pub const WIND_ANIMATED: Self = Self(1 << 35);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

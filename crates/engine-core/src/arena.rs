@@ -56,15 +56,19 @@ unsafe impl Sync for WorldMemoryArena {}
 impl WorldMemoryArena {
     /// Allocate a contiguous `total_blocks * 64 KiB` region aligned to 64 bytes.
     pub fn new(total_blocks: u32) -> Result<Self> {
-        ensure!(total_blocks > 0, "WorldMemoryArena requires at least 1 block");
+        ensure!(
+            total_blocks > 0,
+            "WorldMemoryArena requires at least 1 block"
+        );
         let total_bytes = (total_blocks as usize)
             .checked_mul(CHUNK_BLOCK_BYTES)
             .ok_or_else(|| anyhow::anyhow!("WorldMemoryArena size overflow"))?;
         let layout = Layout::from_size_align(total_bytes, CHUNK_BLOCK_ALIGN)?;
         // SAFETY: `total_bytes > 0` and alignment is a power of two.
         let raw = unsafe { alloc_zeroed(layout) };
-        let base = NonNull::new(raw)
-            .ok_or_else(|| anyhow::anyhow!("Failed to pre-allocate {total_bytes} bytes for WorldMemoryArena"))?;
+        let base = NonNull::new(raw).ok_or_else(|| {
+            anyhow::anyhow!("Failed to pre-allocate {total_bytes} bytes for WorldMemoryArena")
+        })?;
 
         let mut free_list = Vec::with_capacity(total_blocks as usize);
         for i in (0..total_blocks).rev() {
@@ -100,7 +104,12 @@ impl WorldMemoryArena {
     }
 
     /// O(1) borrow a pre-allocated 64 KiB block with a zeroed header.
-    pub fn alloc_block(&mut self, chunk_slot: u32, archetype_id: u32, capacity: u16) -> Option<BlockId> {
+    pub fn alloc_block(
+        &mut self,
+        chunk_slot: u32,
+        archetype_id: u32,
+        capacity: u16,
+    ) -> Option<BlockId> {
         let id = self.free_list.pop()?;
         let header = self.header_mut(id);
         *header = BlockHeader {
@@ -111,7 +120,7 @@ impl WorldMemoryArena {
             capacity,
             next_block: u32::MAX,
             _pad0: 0,
-            version: 1,
+            version: header.version.wrapping_add(1),
             _reserved: [0; 4],
         };
         Some(id)
@@ -135,7 +144,12 @@ impl WorldMemoryArena {
 
     #[inline]
     fn block_ptr(&self, id: BlockId) -> *mut u8 {
-        assert!(id.0 < self.total_blocks, "BlockId {} out of bounds ({})", id.0, self.total_blocks);
+        assert!(
+            id.0 < self.total_blocks,
+            "BlockId {} out of bounds ({})",
+            id.0,
+            self.total_blocks
+        );
         // SAFETY: `id.0 < self.total_blocks`, offset fits within allocated region.
         unsafe { self.base.as_ptr().add((id.0 as usize) * CHUNK_BLOCK_BYTES) }
     }
@@ -160,6 +174,9 @@ impl WorldMemoryArena {
 
     #[inline]
     pub fn block_bytes_mut(&mut self, id: BlockId) -> &mut [u8; CHUNK_BLOCK_BYTES] {
+        // Any writer invalidates derived data, including transform/tag-only edits.
+        let header = self.header_mut(id);
+        header.version = header.version.wrapping_add(1);
         // SAFETY: Exclusive borrow of arena.
         unsafe { &mut *(self.block_ptr(id) as *mut [u8; CHUNK_BLOCK_BYTES]) }
     }
@@ -172,6 +189,10 @@ impl WorldMemoryArena {
         b: BlockId,
     ) -> (&mut [u8; CHUNK_BLOCK_BYTES], &mut [u8; CHUNK_BLOCK_BYTES]) {
         assert_ne!(a, b, "block_bytes_pair_mut requires distinct BlockIds");
+        for id in [a, b] {
+            let header = self.header_mut(id);
+            header.version = header.version.wrapping_add(1);
+        }
         let pa = self.block_ptr(a) as *mut [u8; CHUNK_BLOCK_BYTES];
         let pb = self.block_ptr(b) as *mut [u8; CHUNK_BLOCK_BYTES];
         // SAFETY: `a != b`, so the two 64 KiB regions are completely disjoint.
@@ -205,7 +226,10 @@ mod tests {
         let (s0, s1) = arena.block_bytes_pair_mut(b0, b1);
         s0[64..68].copy_from_slice(&42u32.to_le_bytes());
         s1[64..68].copy_from_slice(&s0[64..68]);
-        assert_eq!(u32::from_le_bytes(arena.block_bytes(b1)[64..68].try_into().unwrap()), 42);
+        assert_eq!(
+            u32::from_le_bytes(arena.block_bytes(b1)[64..68].try_into().unwrap()),
+            42
+        );
 
         arena.free_blocks(&[b0, b1]);
         assert_eq!(arena.free_blocks_count(), 8);

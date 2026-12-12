@@ -66,16 +66,16 @@ void emitSvtFeedbackKey(
     uint req_mip,
     uint tx,
     uint ty,
-    uint64_t hash_bda,
-    uint64_t compact_bda,
+    uint64_t feedback_bda,
+    uint mask,
     uint2 px,
     uint frame_idx,
     uint slot_salt
 ) {
-    if (hash_bda == 0 || compact_bda == 0) return;
+    if (feedback_bda == 0) return;
     // Temporal-jittered 8×8 subsampling with slot salt visits every pixel & texture slot smoothly!
     uint seed = frame_idx + slot_salt * 17u;
-    uint2 jitter = uint2((seed * 3u) & 7u, ((seed * 5u) >> 1u) & 7u);
+    uint2 jitter = uint2((seed * 3u) & 7u, ((seed * 5u) >> 3u) & 7u);
     if ((((px.x + jitter.x) | (px.y + jitter.y)) & 7u) != 0u) return;
 
     uint tile_key = (((vt_id & 0xFFFu) << 14u)
@@ -83,26 +83,7 @@ void emitSvtFeedbackKey(
                    | ((ty & 0x1Fu) << 5u)
                    | (tx & 0x1Fu)) + 1u;
 
-    uint* htab = (uint*)hash_bda;
-    uint* compact = (uint*)compact_bda;
-    uint h = (tile_key * 2654435761u) >> 23u; // 9-bit index into 512 slots
-    [unroll]
-    for (uint probe = 0u; probe < 8u; ++probe) {
-        uint slot = (h + probe) & 511u;
-        uint existing = 0u;
-        InterlockedCompareExchange(htab[slot], 0u, tile_key, existing);
-        if (existing == tile_key) {
-            break;
-        }
-        if (existing == 0u) {
-            uint out_idx = 0u;
-            InterlockedAdd(compact[0], 1u, out_idx);
-            if (out_idx < 256u) {
-                compact[1u + out_idx] = tile_key;
-            }
-            break;
-        }
-    }
+    requestPage(feedback_bda, mask, tile_key, 1u, true);
 }
 
 /// Core Virtual Texture sampler:
@@ -144,7 +125,9 @@ float4 vtSampleGradEx(
             float2(px) + float2(float(frame_idx & 63u), float((frame_idx * 7u) & 63u)),
             float2(0.06711056, 0.00583715)
         )));
-        float mip_f = max(log2(max(aniso_rho, 1.0)) + max(mip_bias, 0.0) + (ign - 0.5) * 0.5, 0.0);
+        // Keep normal-map LOD stable for shadow receiver offsets. Feedback still rotates.
+        float noise = ((out_desc.flags & VT_FLAG_NORMAL_MAP) != 0u) ? 0.0 : (ign - 0.5) * 0.5;
+        float mip_f = max(log2(max(aniso_rho, 1.0)) + max(mip_bias, 0.0) + noise, 0.0);
         uint max_vt_mip = max(out_desc.mip_levels, 1u) - 1u;
         uint req_mip = min(uint(floor(mip_f)), max_vt_mip);
 
@@ -160,7 +143,7 @@ float4 vtSampleGradEx(
         // 3. Emit GPU hash-table feedback for ALL texture slots (Albedo, Normal, ORM, Triplanar)
         emitSvtFeedbackKey(
             desc_vt_id, req_mip, tx, ty,
-            vf.svt_feedback_hash_bda, vf.svt_feedback_compact_bda,
+            vf.svt_feedback_bda, cam.feedback_mask,
             px, frame_idx, slot_salt
         );
 

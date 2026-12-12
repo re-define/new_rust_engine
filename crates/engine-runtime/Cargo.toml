@@ -25,3 +25,5 @@ render-lighting.workspace = true
 render-material.workspace = true
 render-post.workspace = true
 render-shadow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

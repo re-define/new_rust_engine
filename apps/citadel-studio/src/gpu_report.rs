@@ -1,0 +1,198 @@
+//! Benchmark-only export. Keep the RHI independent of scene and file formats.
+use anyhow::{Context, Result, ensure};
+use engine_runtime::{GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
+
+#[derive(Default)]
+struct Samples {
+    count: usize,
+    values: Vec<f64>,
+}
+
+impl Samples {
+    fn add(&mut self, ms: Option<f64>) {
+        self.count += 1;
+        if let Some(ms) = ms {
+            self.values.push(ms);
+        }
+    }
+
+    fn mean(&self) -> f64 {
+        self.values.iter().sum::<f64>() / self.values.len().max(1) as f64
+    }
+
+    fn summary(&mut self) -> String {
+        let n = self.values.len();
+        if n == 0 {
+            return format!("N/A (0/{})", self.count);
+        }
+        self.values.sort_unstable_by(f64::total_cmp);
+        format!(
+            "{:.4} / {:.4} / {:.4} ms ({n}/{})",
+            self.mean(),
+            self.values[(95 * n).div_ceil(100) - 1],
+            self.values[n - 1],
+            self.count
+        )
+    }
+}
+
+type PassKey = (
+    GpuQueue,
+    u32,
+    GpuPassKind,
+    std::borrow::Cow<'static, str>,
+    usize,
+);
+pub struct Report<'a> {
+    path: &'a Path,
+    writer: BufWriter<File>,
+    profiler: GpuProfiler,
+    mode: GpuProfileMode,
+    next: u64,
+    captured: u32,
+    queues: BTreeMap<(GpuQueue, u32), Samples>,
+    passes: BTreeMap<PassKey, Samples>,
+}
+
+fn ms(value: Option<f64>) -> String {
+    value.map(|v| format!("{v:.6}")).unwrap_or_default()
+}
+
+impl<'a> Report<'a> {
+    pub fn start(
+        path: &'a Path,
+        mode: GpuProfileMode,
+        profiler: GpuProfiler,
+        next: u64,
+    ) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut writer = BufWriter::with_capacity(
+            256 * 1024,
+            File::create(path).with_context(|| format!("create GPU report {}", path.display()))?,
+        );
+        writeln!(
+            writer,
+            "frame,queue,family,queue_index,batch,wait_batches,pass_index,kind,pass,occurrence,queue_start_ms,gpu_ms,timestamp_valid_bits,mode"
+        )?;
+        profiler.configure(1, mode);
+        Ok(Self {
+            path,
+            writer,
+            mode,
+            profiler,
+            next,
+            captured: 0,
+            queues: BTreeMap::new(),
+            passes: BTreeMap::new(),
+        })
+    }
+
+    pub fn collect(&mut self) -> Result<()> {
+        for frame in self.profiler.drain() {
+            ensure!(
+                frame.frame_index == self.next,
+                "GPU capture discontinuity, expected frame {}, got {}",
+                self.next,
+                frame.frame_index
+            );
+            self.next += 1;
+            self.captured += 1;
+            let mut occurrences = BTreeMap::new();
+            let mut totals = BTreeMap::new();
+            for batch in &frame.batches {
+                let q = (batch.queue, batch.family);
+                let total = totals.entry(q).or_insert(Some(0.0));
+                *total = total.zip(batch.duration_ms()).map(|(a, b)| a + b);
+                let id = batch.index.map_or_else(|| "DMA".into(), |i| i.to_string());
+                let waits = batch
+                    .waits
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join("|");
+                for (i, p) in batch.passes.iter().enumerate() {
+                    let occurrence = occurrences
+                        .entry((q, p.kind, p.name.as_ref()))
+                        .or_insert(0usize);
+                    *occurrence += 1;
+                    self.passes
+                        .entry((q.0, q.1, p.kind, p.name.clone(), *occurrence))
+                        .or_default()
+                        .add(p.gpu_ms);
+                    writeln!(
+                        self.writer,
+                        "{},{:?},{},0,{id},{waits},{i},{},\"{}\",{occurrence},{},{},{},{:?}",
+                        frame.frame_index,
+                        q.0,
+                        q.1,
+                        p.kind,
+                        p.name.replace('"', "\"\""),
+                        ms(p.start_ms),
+                        ms(p.gpu_ms),
+                        batch.valid_bits,
+                        frame.mode
+                    )?;
+                }
+            }
+            for (q, total) in totals {
+                self.queues.entry(q).or_default().add(total);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self, expected: u32) -> Result<()> {
+        self.collect()?;
+        self.profiler.set_interval(0);
+        self.writer.flush()?;
+        ensure!(
+            self.captured == expected,
+            "expected {expected} GPU frames, received {}",
+            self.captured
+        );
+        println!(
+            "\nGPU profile     : {} frames | {:?} | {} | mean / P95 / max (timed/seen)",
+            self.captured,
+            self.mode,
+            self.path.display()
+        );
+        for ((q, family), s) in &mut self.queues {
+            println!("  {q:?} [{family}:0] per active frame  {}", s.summary());
+        }
+        println!(
+            "GPU pass costs  : 15 highest mean completion intervals, grouped by queue and occurrence"
+        );
+        let mut rows = self.passes.into_iter().collect::<Vec<_>>();
+        rows.sort_by(|a, b| b.1.mean().total_cmp(&a.1.mean()));
+        for ((q, family, kind, name, occ), mut s) in rows.into_iter().take(15) {
+            println!("  {q:?} [{family}:0] {kind} {name} #{occ}  {}", s.summary());
+        }
+        println!(
+            "Intervals include barriers. Queue clocks are independent and queue totals can overlap."
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_queries_are_not_zero_and_percentiles_use_timed_frames() {
+        let mut s = Samples::default();
+        s.add(None);
+        assert_eq!(s.summary(), "N/A (0/1)");
+        for i in (1..=20).rev() {
+            s.add(Some(i as f64));
+        }
+        assert_eq!(s.summary(), "10.5000 / 19.0000 / 20.0000 ms (20/21)");
+    }
+}

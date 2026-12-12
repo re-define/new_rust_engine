@@ -11,7 +11,7 @@ fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Result<Vec<u8>, 
     if locations.is_empty() {
         return Ok(bytes.to_vec());
     }
-    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
         return Err("invalid SPIR-V byte length".into());
     }
     let words: Vec<u32> = bytes
@@ -140,6 +140,11 @@ fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Result<Vec<u8>, 
     Ok(patched)
 }
 
+#[path = "src/layout.rs"]
+mod layout;
+
+type Target<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, &'a [u32]);
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest_dir.join("../../shaders");
@@ -148,7 +153,26 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let compiler = env::var_os("SLANGC").unwrap_or_else(|| "slangc".into());
-    let targets: &[(&str, &str, &str, &str, &str, &[u32])] = &[
+    println!("cargo:rerun-if-changed=src/layout.rs");
+    println!("cargo:rerun-if-env-changed=SLANGC");
+    let constants = [
+        ("LG_DIM_X", layout::LIGHT_GRID[0]),
+        ("LG_DIM_Y", layout::LIGHT_GRID[1]),
+        ("LG_DIM_Z", layout::LIGHT_GRID[2]),
+        ("LG_STRIDE", layout::LIGHT_CELL_WORDS),
+        ("LG_GLOBAL_WORDS", layout::GLOBAL_LIGHT_WORDS),
+        ("VF_W", layout::FOG_TILE[0]),
+        ("VF_H", layout::FOG_TILE[1]),
+        ("VF_SIDE", layout::FOG_ATLAS_SIDE),
+        ("VSM_LEVELS", layout::VSM_PAGE_WIDTHS.len() as u32),
+    ];
+    let header: String = constants
+        .into_iter()
+        .map(|(name, value)| format!("static const uint {name} = {value}u;\n"))
+        .collect();
+    fs::write(out_dir.join("engine_layout.slang"), header).expect("write shared GPU layout");
+    #[rustfmt::skip]
+    let targets: &[Target<'_>] = &[
         ("GEOMETRY_VIS_VERT", "geometry_vis.slang", "vs_main", "vertex", "geometry_vis.vert.spv", &[]),
         ("GEOMETRY_VIS_FRAG", "geometry_vis.slang", "fs_main", "fragment", "geometry_vis.frag.spv", &[]),
         ("GPU_SCENE_SCATTER_COMP", "gpu_scene_scatter.slang", "cs_main", "compute", "gpu_scene_scatter.comp.spv", &[]),
@@ -177,6 +201,11 @@ fn main() {
         ("MATERIAL_RESOLVE_TERRAIN_COMP", "material_resolve.slang", "cs_terrain", "compute", "material_resolve_terrain.comp.spv", &[]),
         ("CULL_FRUSTUM_COMP", "cull_frustum.slang", "cs_main", "compute", "cull_frustum.comp.spv", &[]),
         ("HIZ_BUILD_COMP", "hiz_build.slang", "cs_main", "compute", "hiz_build.comp.spv", &[]),
+        ("VSM_CHECK_COMP", "cluster_shadow_cull.slang", "cs_check", "compute", "vsm_check.comp.spv", &[]),
+        ("VSM_CULL_COMP", "cluster_shadow_cull.slang", "cs_main", "compute", "vsm_cull.comp.spv", &[]),
+        ("VSM_CLEAR_COMP", "vsm_populate.slang", "cs_clear", "compute", "vsm_clear.comp.spv", &[]),
+        ("VSM_RASTER_FRAG", "vsm_raster.slang", "fs_main", "fragment", "vsm_raster.frag.spv", &[]),
+        ("VSM_BRICK_FRAG", "brick_shadow_frag.slang", "fs_vsm", "fragment", "vsm_brick.frag.spv", &[0, 1, 2, 3, 4, 5]),
         ("VSM_INVALIDATE_COMP", "vsm_invalidate.slang", "cs_main", "compute", "vsm_invalidate.comp.spv", &[]),
         ("VSM_MARK_COMP", "vsm_mark.slang", "cs_main", "compute", "vsm_mark.comp.spv", &[]),
         ("VSM_ALLOCATE_COMP", "vsm_allocate.slang", "cs_main", "compute", "vsm_allocate.comp.spv", &[]),
@@ -215,6 +244,8 @@ fn main() {
             .arg(&src)
             .arg("-I")
             .arg(&shader_dir)
+            .arg("-I")
+            .arg(&out_dir)
             .arg("-target")
             .arg("spirv")
             .arg("-profile")

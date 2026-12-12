@@ -7,20 +7,15 @@ edition.workspace = true
 anyhow.workspace = true
 crossbeam-channel.workspace = true
 engine-assets.workspace = true
-engine-core.workspace = true
-engine-mover.workspace = true
-engine-physics.workspace = true
-engine-procgen.workspace = true
 engine-render-core.workspace = true
-engine-rhi-vulkan.workspace = true
 engine-runtime.workspace = true
-engine-uaf.workspace = true
 engine-ui.workspace = true
-engine-world.workspace = true
 glam.workspace = true
 image.workspace = true
 mp4.workspace = true
 openh264.workspace = true
 raw-window-handle.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+scene-citadel = { path = "../../scenes/citadel" }
+scene-kovir = { path = "../../scenes/kovir" }
+scene-shared = { path = "../../scenes/shared" }
+scene-skybridge = { path = "../../scenes/skybridge" }

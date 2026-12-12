@@ -151,7 +151,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float self_px = projectErrorPixels(cam, lod_model, m.lod_sphere, m.cluster_error);
         if (self_px > cut_thresh) {
             if ((m.flags & MESHLET_FLAG_STREAMING_LEAF) != 0u) {
-                emitGeomPageRequest(cam, asset.runtime_asset_id, m.flags >> 16u, self_px);
+                emitGeomPageRequest(cam, asset.runtime_asset_id, m.flags >> 16u, self_px, false);
                 // Watertight fallback: draw this streaming-leaf cluster until child page installs!
             } else {
                 continue;

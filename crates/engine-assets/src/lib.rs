@@ -46,7 +46,7 @@ pub use foliage::{
     skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};
-pub use io_service::{DiskIoService, PageReadCompleted, PageReadRequest, PageTarget, PAGE_BYTES, crc32};
+pub use io_service::{DiskIoService, PageReadCompleted, PageReadRequest, PageTarget, crc32};
 pub use registry::{Asset, AssetRegistry, AssetState};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{

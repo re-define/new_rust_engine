@@ -19,10 +19,7 @@ use engine_render_core::{
     RdgPassKind, RdgQueue, RdgUsage, RenderBlackboard, RenderModule, RenderStage, cluster_args,
     gpu_scene::DrawIndexedIndirectCmd, modules::ModuleBuildEnv,
 };
-use engine_rhi_vulkan::{
-    DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT, SecondaryRecorder,
-};
-use std::sync::Mutex;
+use engine_rhi_vulkan::{DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -97,19 +94,13 @@ struct ClusterInstPush {
     skin_mats_bda: u64,
     bvh_nodes_0_bda: u64,
     out_candidates_bda: u64,
-    shadow_near_buf_bda: u64,
-    shadow_far_buf_bda: u64,
-    shadow_near_bricks_bda: u64,
-    shadow_far_bricks_bda: u64,
     cluster_args_bda: u64,
     instance_count: u32,
     max_bvh_nodes: u32,
     max_candidates: u32,
-    max_shadow_clusters: u32,
-    max_shadow_bricks: u32,
     error_threshold_px: f32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterInstPush>() == 104);
+const _: () = assert!(std::mem::size_of::<ClusterInstPush>() == 64);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -242,6 +233,63 @@ struct SoftTriPush {
 }
 const _: () = assert!(std::mem::size_of::<SoftTriPush>() == 56);
 
+/// A visibility phase determines all draw lists, offsets and the bit encoded into Vis64.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Main,
+    Recovery,
+}
+
+struct RasterLists<'a> {
+    visible: &'a engine_rhi_vulkan::GpuBuffer,
+    indirect: &'a engine_rhi_vulkan::GpuBuffer,
+    triangles: &'a engine_rhi_vulkan::GpuBuffer,
+    bricks: &'a engine_rhi_vulkan::GpuBuffer,
+    soft_triangles: &'a engine_rhi_vulkan::GpuBuffer,
+    soft_bricks: &'a engine_rhi_vulkan::GpuBuffer,
+    hw_words: [u32; 2],
+    sw_words: [u32; 2],
+    names: [&'static str; 3],
+}
+
+impl Phase {
+    fn lists(self, fb: &engine_render_core::gpu_scene::DynamicFrameBuffers) -> RasterLists<'_> {
+        use cluster_args::*;
+        match self {
+            Self::Main => RasterLists {
+                visible: &fb.visible_main_buf,
+                indirect: &fb.indirect_main_buf,
+                triangles: &fb.cluster_vis_pass1_buf,
+                bricks: &fb.brick_vis_pass1_buf,
+                soft_triangles: &fb.cluster_soft_tri_pass1_buf,
+                soft_bricks: &fb.brick_soft_pass1_buf,
+                hw_words: [HW_TRI_PASS1, HW_BRICK_PASS1],
+                sw_words: [SW_TRI_PASS1, SW_BRICK_PASS1],
+                names: [
+                    "VisibilityGeometryPass1",
+                    "ClusterSoftRastPass1",
+                    "BrickSoftRastPass1",
+                ],
+            },
+            Self::Recovery => RasterLists {
+                visible: &fb.visible_pass2_buf,
+                indirect: &fb.indirect_pass2_buf,
+                triangles: &fb.cluster_vis_pass2_buf,
+                bricks: &fb.brick_vis_pass2_buf,
+                soft_triangles: &fb.cluster_soft_tri_pass2_buf,
+                soft_bricks: &fb.brick_soft_pass2_buf,
+                hw_words: [HW_TRI_PASS2, HW_BRICK_PASS2],
+                sw_words: [SW_TRI_PASS2, SW_BRICK_PASS2],
+                names: [
+                    "VisibilityGeometryPass2_Recovered",
+                    "ClusterSoftRastPass2_Recovered",
+                    "BrickSoftRastPass2_Recovered",
+                ],
+            },
+        }
+    }
+}
+
 pub struct VisibilityGeometryModule;
 
 impl VisibilityGeometryModule {
@@ -332,74 +380,68 @@ impl VisibilityGeometryModule {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn record_geometry_pass(
         env: &ModuleBuildEnv,
         rdg: &mut RdgBuilder,
-        pass_name: &'static str,
         dep_id: RdgImageId,
-        slot: usize,
-        cam_bda: u64,
-        inst_bda: u64,
-        mat_bda: u64,
-        skin_bda: u64,
-        visible_bda: u64,
-        vis64_bda: u64,
-        vt_table_bda: u64,
-        indirect_buf: vk::Buffer,
-        clear_targets: bool,
-        pass_bit: u32,
+        phase: Phase,
         dag_active: bool,
-        cluster_vis_bda: u64,
-        brick_vis_bda: u64,
-        cluster_args_buf: vk::Buffer,
-        cluster_args_bda: u64,
-        tri_count_word: u32,
-        tri_indirect_offset: u64,
-        brick_count_word: u32,
-        brick_indirect_offset: u64,
-        buffer_accesses: Vec<(RdgBufferId, RdgBufferUsage)>,
-    ) {
+    ) -> Result<()> {
+        let scene = env.gpu_scene;
+        let fb = &scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+        let lists = phase.lists(fb);
+        let [pass_name, tri_pass_name, brick_pass_name] = lists.names;
+        let clear_targets = phase == Phase::Main;
+        let pass_bit = u32::from(!clear_targets);
+        let cam_bda = fb.camera_buf.device_address;
+        let inst_bda = scene.instances_gpu_buf.device_address;
+        let skin_bda = fb.skins_gpu_buf.device_address;
+        let mat_bda = scene.material_table_buf.device_address;
+        let vt_table_bda = scene.vt.table_bda();
+        let vis64_bda = scene.targets.vis64_buf.device_address;
+        let visible_bda = lists.visible.device_address;
+        let indirect_buf = lists.indirect.handle;
+        let cluster_args_buf = fb.cluster_args_buf.handle;
+        let cluster_args_bda = fb.cluster_args_buf.device_address;
+
+        let inst_buf_id = rdg.track_buffer(scene.instances_gpu_buf.handle);
+        let vis64_buf_id = rdg.track_buffer(scene.targets.vis64_buf.handle);
+        let cluster_args_buf_id = rdg.track_buffer(cluster_args_buf);
+        let mut buffer_accesses = vec![
+            (inst_buf_id, RdgBufferUsage::GraphicsStorageRead),
+            (vis64_buf_id, RdgBufferUsage::GraphicsStorageReadWrite),
+        ];
+        if !scene.draw_batches.is_empty() {
+            buffer_accesses.push((
+                rdg.track_buffer(indirect_buf),
+                RdgBufferUsage::IndirectArgsRead,
+            ));
+            buffer_accesses.push((
+                rdg.track_buffer(lists.visible.handle),
+                RdgBufferUsage::GraphicsStorageRead,
+            ));
+        }
+        if dag_active {
+            buffer_accesses.push((cluster_args_buf_id, RdgBufferUsage::IndirectAndGraphicsRead));
+            for buf in [lists.triangles, lists.bricks] {
+                buffer_accesses.push((
+                    rdg.track_buffer(buf.handle),
+                    RdgBufferUsage::GraphicsStorageRead,
+                ));
+            }
+        }
         let extent = vk::Extent2D {
             width: env.gpu_scene.targets.width,
             height: env.gpu_scene.targets.height,
         };
         let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
         let batches = &env.gpu_scene.draw_batches;
-        let worker_chunks = env.workers.total_slots().min(batches.len().max(1));
-        let per_chunk = batches.len().div_ceil(worker_chunks.max(1)).max(1);
-        let num_chunks = if batches.is_empty() {
-            0
-        } else {
-            batches.len().div_ceil(per_chunk)
-        };
-
-        let recorded: Mutex<Vec<(usize, vk::CommandBuffer)>> = Mutex::new(Vec::new());
-
-        // DEPTH-ONLY Dynamic Rendering (`color_formats = &[]` -> ZERO GBuffer bandwidth in Geometry Pass!)
-        env.workers.parallel_for(num_chunks, 1, |chunk_idx, ctx| {
-            let start = chunk_idx * per_chunk;
-            let end = (start + per_chunk).min(batches.len());
-            let Ok(cmd) = env.cmd_pools.acquire_secondary(ctx.worker_index, slot) else {
-                return;
-            };
-            let Ok(rec) = SecondaryRecorder::begin_dynamic_rendering(
-                &env.gpu_scene.device.device,
-                &env.gpu_scene.bindless,
-                cmd,
-                &[],
-                vk::Format::D32_SFLOAT,
-                extent,
-            ) else {
-                return;
-            };
-
-            let mut bound_vis = false;
-            for b in &batches[start..end] {
-                if !bound_vis {
-                    rec.bind_graphics_pipeline(env.gpu_scene.pipelines.geometry_vis);
-                    bound_vis = true;
-                }
+        let mut secondary_cmds = env.record_depth_batches(
+            batches,
+            vk::Format::D32_SFLOAT,
+            extent,
+            env.gpu_scene.pipelines.geometry_vis,
+            |rec, b| {
                 let pc = GeometryPush {
                     camera_bda: cam_bda,
                     instances_bda: inst_bda,
@@ -419,66 +461,58 @@ impl VisibilityGeometryModule {
                     1,
                     indirect_stride,
                 );
-            }
-
-            if let Ok(finished) = rec.finish() {
-                recorded.lock().unwrap().push((chunk_idx, finished));
-            }
-        });
-
-        let mut sec_list = recorded.into_inner().unwrap();
-        sec_list.sort_by_key(|(idx, _)| *idx);
-        let mut secondary_cmds: Vec<vk::CommandBuffer> =
-            sec_list.into_iter().map(|(_, c)| c).collect();
+            },
+        )?;
 
         // Append hardware `VK_EXT_mesh_shader` Cluster DAG Triangle Meshlets + Large HW `4×4×4` Voxel Bricks!
-        if dag_active
-            && let Some(mesh_fn) = env.gpu_scene.device.mesh_shader_fn.as_ref()
-            && let Ok(cmd) = env.cmd_pools.acquire_secondary(0, slot)
-            && let Ok(rec) = SecondaryRecorder::begin_dynamic_rendering(
-                &env.gpu_scene.device.device,
-                &env.gpu_scene.bindless,
-                cmd,
-                &[],
-                vk::Format::D32_SFLOAT,
-                extent,
-            )
-        {
+        if dag_active && let Some(mesh_fn) = env.gpu_scene.device.mesh_shader_fn.as_ref() {
+            let [tri_word, brick_word] = lists.hw_words;
+            let rec = env.begin_secondary(0, vk::Format::D32_SFLOAT, extent)?;
             // 1. Triangle Meshlet Clusters (`cluster_mesh.slang` -> `vis_tri_frag.slang` -> `vis64_buf`!)
             let tri_pc = ClusterMeshPush {
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
                 materials_bda: mat_bda,
                 skin_mats_bda: skin_bda,
-                visible_clusters_bda: cluster_vis_bda,
+                visible_clusters_bda: lists.triangles.device_address,
                 vis64_bda,
                 vt_table_bda,
                 cluster_args_bda,
-                count_word_idx: tri_count_word,
+                count_word_idx: tri_word + 3,
                 pass_bit,
             };
             rec.bind_graphics_pipeline(env.gpu_scene.pipelines.cluster_mesh);
             rec.push_constants(&tri_pc);
-            rec.draw_mesh_tasks_indirect_ext(mesh_fn, cluster_args_buf, tri_indirect_offset, 1, 16);
+            rec.draw_mesh_tasks_indirect_ext(
+                mesh_fn,
+                cluster_args_buf,
+                u64::from(tri_word) * 4,
+                1,
+                16,
+            );
 
             // 2. Large HW `4×4×4` Foliage Voxel Bricks (`brick_mesh.slang` -> `brick_frag.slang` -> `vis64_buf`!)
             let brk_pc = BrickMeshPush {
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
                 skin_mats_bda: skin_bda,
-                visible_bricks_bda: brick_vis_bda,
+                visible_bricks_bda: lists.bricks.device_address,
                 vis64_bda,
                 cluster_args_bda,
-                count_word_idx: brick_count_word,
+                count_word_idx: brick_word + 3,
                 pass_bit,
             };
             rec.bind_graphics_pipeline(env.gpu_scene.pipelines.brick_mesh);
             rec.push_constants(&brk_pc);
-            rec.draw_mesh_tasks_indirect_ext(mesh_fn, cluster_args_buf, brick_indirect_offset, 1, 16);
+            rec.draw_mesh_tasks_indirect_ext(
+                mesh_fn,
+                cluster_args_buf,
+                u64::from(brick_word) * 4,
+                1,
+                16,
+            );
 
-            if let Ok(finished) = rec.finish() {
-                secondary_cmds.push(finished);
-            }
+            secondary_cmds.push(rec.finish()?);
         }
 
         let load_op = if clear_targets {
@@ -519,43 +553,22 @@ impl VisibilityGeometryModule {
             },
             false,
         );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_soft_rast_passes(
-        env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
-        tri_pass_name: &'static str,
-        brick_pass_name: &'static str,
-        cam_bda: u64,
-        inst_bda: u64,
-        skin_bda: u64,
-        soft_tri_bda: u64,
-        soft_bricks_bda: u64,
-        vis64_bda: u64,
-        cluster_args_buf: vk::Buffer,
-        cluster_args_bda: u64,
-        tri_count_word: u32,
-        tri_indirect_offset: u64,
-        brick_count_word: u32,
-        brick_indirect_offset: u64,
-        pass_bit: u32,
-        inst_buf_id: RdgBufferId,
-        soft_tri_buf_id: RdgBufferId,
-        soft_bricks_buf_id: RdgBufferId,
-        vis64_buf_id: RdgBufferId,
-        cluster_args_buf_id: RdgBufferId,
-    ) {
+        if !dag_active || scene.active_instance_count == 0 {
+            return Ok(());
+        }
+        let soft_tri_buf_id = rdg.track_buffer(lists.soft_triangles.handle);
+        let soft_bricks_buf_id = rdg.track_buffer(lists.soft_bricks.handle);
+        let [tri_word, brick_word] = lists.sw_words;
         // 1. Compute SW Micro-Triangle Rasterizer (`<= 24 px` clusters, UE `SetupTriangle<256>`).
         // RDG automatically synchronizes HW Fragment `vis64_buf` writes -> SW Compute `InterlockedMax`!
         let tri_soft_pc = SoftTriPush {
             camera_bda: cam_bda,
             instances_bda: inst_bda,
             skin_mats_bda: skin_bda,
-            soft_tri_jobs_bda: soft_tri_bda,
+            soft_tri_jobs_bda: lists.soft_triangles.device_address,
             vis64_bda,
             cluster_args_bda,
-            count_word_idx: tri_count_word,
+            count_word_idx: tri_word + 3,
             pass_bit,
         };
         rdg.add_pass_full(
@@ -572,7 +585,7 @@ impl VisibilityGeometryModule {
                 pipeline: env.gpu_scene.pipelines.cluster_soft_rast,
                 push_constants: bytemuck::bytes_of(&tri_soft_pc).to_vec(),
                 args_buffer: cluster_args_buf,
-                args_offset: tri_indirect_offset,
+                args_offset: u64::from(tri_word) * 4,
             },
             false,
         );
@@ -582,10 +595,10 @@ impl VisibilityGeometryModule {
             camera_bda: cam_bda,
             instances_bda: inst_bda,
             skin_mats_bda: skin_bda,
-            soft_bricks_bda,
+            soft_bricks_bda: lists.soft_bricks.device_address,
             vis64_bda,
             cluster_args_bda,
-            count_word_idx: brick_count_word,
+            count_word_idx: brick_word + 3,
             pass_bit,
         };
         rdg.add_pass_full(
@@ -605,10 +618,11 @@ impl VisibilityGeometryModule {
                 pipeline: env.gpu_scene.pipelines.brick_soft_rast,
                 push_constants: bytemuck::bytes_of(&brick_soft_pc).to_vec(),
                 args_buffer: cluster_args_buf,
-                args_offset: brick_indirect_offset,
+                args_offset: u64::from(brick_word) * 4,
             },
             false,
         );
+        Ok(())
     }
 }
 
@@ -636,15 +650,18 @@ impl RenderModule for VisibilityGeometryModule {
         let mat_bda = env.gpu_scene.material_table_buf.device_address;
         let skin_bda = fb.skins_gpu_buf.device_address;
         let vis64_handle = env.gpu_scene.targets.vis64_buf.handle;
-        let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
-        let vt_table_bda = env.gpu_scene.vt.table_bda();
         let hiz_bda = env.gpu_scene.targets.hiz_pyramid_buf.device_address;
         let hiz_layout = &env.gpu_scene.targets.hiz_layout;
         let deferred_bda = fb.deferred_occ_buf.device_address;
         let feedback_bda = fb.feedback_buf.device_address;
         let inst_count = env.gpu_scene.active_instance_count;
         let dirty_patches = env.gpu_scene.dirty_patch_count;
-        let bvh_levels = env.gpu_scene.max_scene_bvh_depth.clamp(1, 8);
+        let bvh_levels = env.gpu_scene.max_scene_bvh_depth;
+        anyhow::ensure!(
+            (1..=cluster_args::BVH_MAIN.len() as u32).contains(&bvh_levels),
+            "unsupported scene BVH depth {bvh_levels}"
+        );
+        let num_recover = (bvh_levels as usize).min(cluster_args::BVH_RECOVERY.len());
         let dag_active = env.gpu_scene.device.supports_mesh_shader
             && env.gpu_scene.active_dag_instance_count > 0;
         let has_trad = !env.gpu_scene.draw_batches.is_empty();
@@ -683,12 +700,7 @@ impl RenderModule for VisibilityGeometryModule {
         let brk_vis_p2_buf = rdg.track_buffer(fb.brick_vis_pass2_buf.handle);
         let brk_soft_p1_buf = rdg.track_buffer(fb.brick_soft_pass1_buf.handle);
         let brk_soft_p2_buf = rdg.track_buffer(fb.brick_soft_pass2_buf.handle);
-        let sh_near_cl_buf = rdg.track_buffer(fb.shadow_near_clusters_buf.handle);
-        let sh_far_cl_buf = rdg.track_buffer(fb.shadow_far_clusters_buf.handle);
-        let sh_near_brk_buf = rdg.track_buffer(fb.shadow_near_bricks_buf.handle);
-        let sh_far_brk_buf = rdg.track_buffer(fb.shadow_far_bricks_buf.handle);
-        let geom_fb_hash_buf = rdg.track_buffer(fb.geom_feedback_hash_buf.handle);
-        let geom_fb_compact_buf = rdg.track_buffer(fb.geom_feedback_compact_buf.handle);
+        let geom_feedback_buf = rdg.track_buffer(fb.geom_feedback_buf.handle);
         let geom_used_bits_buf = rdg.track_buffer(fb.geom_page_used_bits_buf.handle);
 
         // 0A. Persistent `GpuOnly` GPUScene Dirty-Scatter (scatters ONLY changed 96B instances!)
@@ -772,23 +784,12 @@ impl RenderModule for VisibilityGeometryModule {
             false,
         );
         rdg.add_pass_full(
-            "ClearGeomFbHashBuf",
+            "ClearGeomFeedbackBuf",
             RdgQueue::Graphics,
             vec![],
-            vec![(geom_fb_hash_buf, RdgBufferUsage::TransferDst)],
+            vec![(geom_feedback_buf, RdgBufferUsage::TransferDst)],
             RdgPassKind::FillBuffer {
-                buffer: fb.geom_feedback_hash_buf.handle,
-                value: 0,
-            },
-            false,
-        );
-        rdg.add_pass_full(
-            "ClearGeomFbCompactBuf",
-            RdgQueue::Graphics,
-            vec![],
-            vec![(geom_fb_compact_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
-                buffer: fb.geom_feedback_compact_buf.handle,
+                buffer: fb.geom_feedback_buf.handle,
                 value: 0,
             },
             false,
@@ -852,26 +853,20 @@ impl RenderModule for VisibilityGeometryModule {
         }
 
         // 1B. Nanite Cluster DAG + 8-Way Level-by-Level Indirect BVH + Per-Cluster Hi-Z Pass 1!
-        const DAG_ERROR_THRESHOLD_PX: f32 = 1.65;
+        let dag_error_threshold_px = 1.65 * env.gpu_scene.geometry_error_scale;
         if inst_count > 0 && dag_active {
-            // Stage 0: Seed BVH root nodes + Universal O(1) Root-Cut Early-Term + Unified BVH8 Shadow Traversal
+            // Stage 0: Seed BVH root nodes + Universal O(1) Root-Cut Early-Term
             let seed_pc = ClusterInstPush {
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
                 skin_mats_bda: skin_bda,
                 bvh_nodes_0_bda: fb.bvh_nodes_a_buf.device_address,
                 out_candidates_bda: fb.cluster_candidates_buf.device_address,
-                shadow_near_buf_bda: fb.shadow_near_clusters_buf.device_address,
-                shadow_far_buf_bda: fb.shadow_far_clusters_buf.device_address,
-                shadow_near_bricks_bda: fb.shadow_near_bricks_buf.device_address,
-                shadow_far_bricks_bda: fb.shadow_far_bricks_buf.device_address,
                 cluster_args_bda: c_args_bda,
                 instance_count: inst_count,
                 max_bvh_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
                 max_candidates: GpuSceneCache::MAX_CLUSTERS as u32,
-                max_shadow_clusters: GpuSceneCache::MAX_SHADOW_CLUSTERS as u32,
-                max_shadow_bricks: GpuSceneCache::MAX_SHADOW_BRICKS as u32,
-                error_threshold_px: DAG_ERROR_THRESHOLD_PX,
+                error_threshold_px: dag_error_threshold_px,
             };
             rdg.add_pass_full(
                 "ClusterInstancesSeedPass",
@@ -881,11 +876,8 @@ impl RenderModule for VisibilityGeometryModule {
                     (inst_buf, RdgBufferUsage::ComputeStorageRead),
                     (bvh_a_buf, RdgBufferUsage::ComputeStorageWrite),
                     (cl_cand_buf, RdgBufferUsage::ComputeStorageWrite),
-                    (sh_near_cl_buf, RdgBufferUsage::ComputeStorageWrite),
-                    (sh_far_cl_buf, RdgBufferUsage::ComputeStorageWrite),
-                    (sh_near_brk_buf, RdgBufferUsage::ComputeStorageWrite),
-                    (sh_far_brk_buf, RdgBufferUsage::ComputeStorageWrite),
                     (c_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
+                    (geom_feedback_buf, RdgBufferUsage::ComputeAtomicOverlap),
                     (geom_used_bits_buf, RdgBufferUsage::ComputeAtomicOverlap),
                 ],
                 RdgPassKind::Compute {
@@ -897,17 +889,8 @@ impl RenderModule for VisibilityGeometryModule {
             );
 
             // Stage 1: Adaptive Multi-Level (`1..8`) 8-Way Indirect BVH Traversal + Node-Level Hi-Z Culling!
-            const BVH_ARG_WORDS: [u32; 8] = [
-                cluster_args::BVH_PING_A,
-                cluster_args::BVH_PING_B,
-                cluster_args::BVH_PASS2_A,
-                cluster_args::BVH_PASS2_B,
-                104,
-                108,
-                132,
-                136,
-            ];
-            const BVH_PASS_NAMES: [&str; 8] = [
+            use cluster_args::BVH_MAIN as BVH_ARG_WORDS;
+            const BVH_PASS_NAMES: [&str; BVH_ARG_WORDS.len()] = [
                 "ClusterBvhLevel0",
                 "ClusterBvhLevel1",
                 "ClusterBvhLevel2",
@@ -920,13 +903,22 @@ impl RenderModule for VisibilityGeometryModule {
             for lvl in 0..bvh_levels {
                 let is_last = lvl + 1 == bvh_levels;
                 let (in_buf, out_buf, in_buf_id, out_buf_id) = if lvl % 2 == 0 {
-                    (&fb.bvh_nodes_a_buf, &fb.bvh_nodes_b_buf, bvh_a_buf, bvh_b_buf)
+                    (
+                        &fb.bvh_nodes_a_buf,
+                        &fb.bvh_nodes_b_buf,
+                        bvh_a_buf,
+                        bvh_b_buf,
+                    )
                 } else {
-                    (&fb.bvh_nodes_b_buf, &fb.bvh_nodes_a_buf, bvh_b_buf, bvh_a_buf)
+                    (
+                        &fb.bvh_nodes_b_buf,
+                        &fb.bvh_nodes_a_buf,
+                        bvh_b_buf,
+                        bvh_a_buf,
+                    )
                 };
-                // Enable Node-Level Prev-Hi-Z Culling on bottom 3 levels so Pass-2 recovery (3 steps)
-                // is 100% guaranteed to expand every recovered subtree down to its leaves!
-                let allow_node_hiz = (bvh_levels - lvl) <= 3;
+                // Defer only subtrees that the recovery pass can fully traverse.
+                let allow_node_hiz = (bvh_levels - lvl) as usize <= num_recover;
                 let in_word = BVH_ARG_WORDS[lvl as usize];
                 let out_word = if !is_last {
                     BVH_ARG_WORDS[(lvl + 1) as usize]
@@ -951,7 +943,7 @@ impl RenderModule for VisibilityGeometryModule {
                     out_args_word: out_word,
                     max_out_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
                     max_candidates: GpuSceneCache::MAX_CLUSTERS as u32,
-                    error_threshold_px: DAG_ERROR_THRESHOLD_PX,
+                    error_threshold_px: dag_error_threshold_px,
                     hiz_width: hiz_layout.mip0_width,
                     hiz_height: hiz_layout.mip0_height,
                     hiz_footer_offset: hiz_layout.footer_offset,
@@ -963,8 +955,7 @@ impl RenderModule for VisibilityGeometryModule {
                     (in_buf_id, RdgBufferUsage::ComputeStorageRead),
                     (cl_cand_buf, RdgBufferUsage::ComputeStorageReadWrite),
                     (c_args_buf, RdgBufferUsage::IndirectAndComputeReadWrite),
-                    (geom_fb_hash_buf, RdgBufferUsage::ComputeAtomicOverlap),
-                    (geom_fb_compact_buf, RdgBufferUsage::ComputeAtomicOverlap),
+                    (geom_feedback_buf, RdgBufferUsage::ComputeAtomicOverlap),
                     (geom_used_bits_buf, RdgBufferUsage::ComputeAtomicOverlap),
                 ];
                 if !is_last {
@@ -1113,74 +1104,7 @@ impl RenderModule for VisibilityGeometryModule {
         }
 
         // 2. PASS 1 Depth-Only VisBuffer64 Rasterization (Traditional + MeshShader Clusters + Large HW Bricks!)
-        let mut p1_bufs = vec![
-            (inst_buf, RdgBufferUsage::GraphicsStorageRead),
-            (vis64_buf, RdgBufferUsage::GraphicsStorageReadWrite),
-        ];
-        if has_trad {
-            p1_bufs.push((ind_main_buf, RdgBufferUsage::IndirectArgsRead));
-            p1_bufs.push((vis_main_buf, RdgBufferUsage::GraphicsStorageRead));
-        }
-        if dag_active {
-            p1_bufs.push((c_args_buf, RdgBufferUsage::IndirectAndGraphicsRead));
-            p1_bufs.push((cl_vis_p1_buf, RdgBufferUsage::GraphicsStorageRead));
-            p1_bufs.push((brk_vis_p1_buf, RdgBufferUsage::GraphicsStorageRead));
-        }
-        Self::record_geometry_pass(
-            env,
-            rdg,
-            "VisibilityGeometryPass1",
-            dep_id,
-            slot,
-            cam_bda,
-            inst_bda,
-            mat_bda,
-            skin_bda,
-            fb.visible_main_buf.device_address,
-            vis64_bda,
-            vt_table_bda,
-            fb.indirect_main_buf.handle,
-            true,
-            0,
-            dag_active,
-            fb.cluster_vis_pass1_buf.device_address,
-            fb.brick_vis_pass1_buf.device_address,
-            c_args_handle,
-            c_args_bda,
-            cluster_args::HW_TRI_PASS1 + 3,
-            (cluster_args::HW_TRI_PASS1 as u64) * 4,
-            cluster_args::HW_BRICK_PASS1 + 3,
-            (cluster_args::HW_BRICK_PASS1 as u64) * 4,
-            p1_bufs,
-        );
-
-        // 2B. PASS 1 Compute SW Micro-Triangle + SW Voxel Brick Rasterizers!
-        if inst_count > 0 && dag_active {
-            Self::emit_soft_rast_passes(
-                env,
-                rdg,
-                "ClusterSoftRastPass1",
-                "BrickSoftRastPass1",
-                cam_bda,
-                inst_bda,
-                skin_bda,
-                fb.cluster_soft_tri_pass1_buf.device_address,
-                fb.brick_soft_pass1_buf.device_address,
-                vis64_bda,
-                c_args_handle,
-                c_args_bda,
-                cluster_args::SW_TRI_PASS1 + 3,
-                (cluster_args::SW_TRI_PASS1 as u64) * 4,
-                cluster_args::SW_BRICK_PASS1 + 3,
-                (cluster_args::SW_BRICK_PASS1 as u64) * 4,
-                0,
-                inst_buf,
-                cl_soft_p1_buf,
-                brk_soft_p1_buf,
-                vis64_buf,
-                c_args_buf,
-            );
-        }
+        Self::record_geometry_pass(env, rdg, dep_id, Phase::Main, dag_active)?;
 
         // 3. Mid-Frame Reverse-Z Hi-Z Pyramid Build directly from unified VisBuffer64 (HW + SW Occluders!)
         Self::emit_hiz_build(env, rdg, cam_bda, vis64_buf, hiz_buf, false);
@@ -1229,50 +1153,24 @@ impl RenderModule for VisibilityGeometryModule {
             }
 
             if dag_active {
-                // Stage 1-P2: Recover Pass-1 Hi-Z-occluded BVH8 subtrees against Mid-Frame Hi-Z (zero popping!)
-                let recover_steps: [(
-                    &'static str,
-                    &engine_rhi_vulkan::GpuBuffer,
-                    &engine_rhi_vulkan::GpuBuffer,
-                    RdgBufferId,
-                    RdgBufferId,
-                    u32,
-                    u32,
-                ); 3] = [
-                    (
-                        "ClusterBvhRecover0",
-                        &fb.bvh_deferred_buf,
-                        &fb.bvh_nodes_a_buf,
-                        bvh_def_buf,
-                        bvh_a_buf,
-                        112,
-                        120,
-                    ),
-                    (
-                        "ClusterBvhRecover1",
-                        &fb.bvh_nodes_a_buf,
-                        &fb.bvh_nodes_b_buf,
-                        bvh_a_buf,
-                        bvh_b_buf,
-                        120,
-                        124,
-                    ),
-                    (
-                        "ClusterBvhRecover2",
-                        &fb.bvh_nodes_b_buf,
-                        &fb.bvh_nodes_a_buf,
-                        bvh_b_buf,
-                        bvh_a_buf,
-                        124,
-                        u32::MAX,
-                    ),
+                const NAMES: [&str; cluster_args::BVH_RECOVERY.len()] = [
+                    "ClusterBvhRecover0",
+                    "ClusterBvhRecover1",
+                    "ClusterBvhRecover2",
                 ];
-                let num_recover = bvh_levels.min(3) as usize;
-                for step in 0..num_recover {
-                    let (pass_name, in_buf, out_buf, in_buf_id, out_buf_id, in_word, next_word) =
-                        recover_steps[step];
-                    let is_last_rec = step + 1 >= num_recover;
-                    let out_word = if !is_last_rec { next_word } else { u32::MAX };
+                let queues = [
+                    (&fb.bvh_nodes_a_buf, bvh_a_buf),
+                    (&fb.bvh_nodes_b_buf, bvh_b_buf),
+                ];
+                let mut input = (&fb.bvh_deferred_buf, bvh_def_buf);
+                let words = &cluster_args::BVH_RECOVERY[..num_recover];
+                for (step, &in_word) in words.iter().enumerate() {
+                    let pass_name = NAMES[step];
+                    let (in_buf, in_buf_id) = input;
+                    let (out_buf, out_buf_id) = queues[step % queues.len()];
+                    input = (out_buf, out_buf_id);
+                    let is_last_rec = step + 1 == words.len();
+                    let out_word = words.get(step + 1).copied().unwrap_or(u32::MAX);
                     let rec_pc = ClusterBvhPush {
                         camera_bda: cam_bda,
                         instances_bda: inst_bda,
@@ -1287,7 +1185,7 @@ impl RenderModule for VisibilityGeometryModule {
                         out_args_word: out_word,
                         max_out_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
                         max_candidates: GpuSceneCache::MAX_CLUSTERS as u32,
-                        error_threshold_px: DAG_ERROR_THRESHOLD_PX,
+                        error_threshold_px: dag_error_threshold_px,
                         hiz_width: hiz_layout.mip0_width,
                         hiz_height: hiz_layout.mip0_height,
                         hiz_footer_offset: hiz_layout.footer_offset,
@@ -1300,8 +1198,7 @@ impl RenderModule for VisibilityGeometryModule {
                         (in_buf_id, RdgBufferUsage::ComputeStorageRead),
                         (cl_def_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         (c_args_buf, RdgBufferUsage::IndirectAndComputeReadWrite),
-                        (geom_fb_hash_buf, RdgBufferUsage::ComputeAtomicOverlap),
-                        (geom_fb_compact_buf, RdgBufferUsage::ComputeAtomicOverlap),
+                        (geom_feedback_buf, RdgBufferUsage::ComputeAtomicOverlap),
                         (geom_used_bits_buf, RdgBufferUsage::ComputeAtomicOverlap),
                     ];
                     if !is_last_rec {
@@ -1443,74 +1340,7 @@ impl RenderModule for VisibilityGeometryModule {
             }
 
             // 5. PASS 2 Recovered Geometry Rasterization (Depth LOAD - zero popping!)
-            let mut p2_bufs = vec![
-                (inst_buf, RdgBufferUsage::GraphicsStorageRead),
-                (vis64_buf, RdgBufferUsage::GraphicsStorageReadWrite),
-            ];
-            if has_trad {
-                p2_bufs.push((ind_p2_buf, RdgBufferUsage::IndirectArgsRead));
-                p2_bufs.push((vis_p2_buf, RdgBufferUsage::GraphicsStorageRead));
-            }
-            if dag_active {
-                p2_bufs.push((c_args_buf, RdgBufferUsage::IndirectAndGraphicsRead));
-                p2_bufs.push((cl_vis_p2_buf, RdgBufferUsage::GraphicsStorageRead));
-                p2_bufs.push((brk_vis_p2_buf, RdgBufferUsage::GraphicsStorageRead));
-            }
-            Self::record_geometry_pass(
-                env,
-                rdg,
-                "VisibilityGeometryPass2_Recovered",
-                dep_id,
-                slot,
-                cam_bda,
-                inst_bda,
-                mat_bda,
-                skin_bda,
-                fb.visible_pass2_buf.device_address,
-                vis64_bda,
-                vt_table_bda,
-                fb.indirect_pass2_buf.handle,
-                false,
-                1,
-                dag_active,
-                fb.cluster_vis_pass2_buf.device_address,
-                fb.brick_vis_pass2_buf.device_address,
-                c_args_handle,
-                c_args_bda,
-                cluster_args::HW_TRI_PASS2 + 3,
-                (cluster_args::HW_TRI_PASS2 as u64) * 4,
-                cluster_args::HW_BRICK_PASS2 + 3,
-                (cluster_args::HW_BRICK_PASS2 as u64) * 4,
-                p2_bufs,
-            );
-
-            // 5B. PASS 2 Compute SW Micro-Triangle + SW Voxel Brick Recovery!
-            if dag_active {
-                Self::emit_soft_rast_passes(
-                    env,
-                    rdg,
-                    "ClusterSoftRastPass2_Recovered",
-                    "BrickSoftRastPass2_Recovered",
-                    cam_bda,
-                    inst_bda,
-                    skin_bda,
-                    fb.cluster_soft_tri_pass2_buf.device_address,
-                    fb.brick_soft_pass2_buf.device_address,
-                    vis64_bda,
-                    c_args_handle,
-                    c_args_bda,
-                    cluster_args::SW_TRI_PASS2 + 3,
-                    (cluster_args::SW_TRI_PASS2 as u64) * 4,
-                    cluster_args::SW_BRICK_PASS2 + 3,
-                    (cluster_args::SW_BRICK_PASS2 as u64) * 4,
-                    1,
-                    inst_buf,
-                    cl_soft_p2_buf,
-                    brk_soft_p2_buf,
-                    vis64_buf,
-                    c_args_buf,
-                );
-            }
+            Self::record_geometry_pass(env, rdg, dep_id, Phase::Recovery, dag_active)?;
 
             // 6. Final Hi-Z Refresh from complete unified VisBuffer64 (Pass 1 + Pass 2, HW + SW) for Frame `N + 1`!
             Self::emit_hiz_build(env, rdg, cam_bda, vis64_buf, hiz_buf, true);

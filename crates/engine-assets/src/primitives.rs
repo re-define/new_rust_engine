@@ -1,4 +1,4 @@
-//! Procedural primitive meshes and Citadel 8-material physical SurfacePalette texture.
+//! Procedural primitive meshes and swatch lookup textures.
 
 use crate::types::{MeshAsset, TextureAsset};
 use std::f32::consts::{PI, TAU};
@@ -99,6 +99,7 @@ pub fn uv_sphere(segments: u32, rings: u32) -> MeshAsset {
 /// Build a generic 2-row discrete surface lookup table texture (`MaterialFlags::UV_LUT`).
 /// - Row 0: sRGB-encoded linear albedo (`[r, g, b]`)
 /// - Row 1: `[255, roughness_u8, metallic_u8, 255]`
+///
 /// Sampled by integer swatch index encoded in `uv.x` (`0..swatches.len()`).
 pub fn build_uv_lut_texture(name: &str, swatches: &[([f32; 3], f32, f32)]) -> TextureAsset {
     let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -133,13 +134,17 @@ mod tests {
 
     #[test]
     fn load_real_citadel_clod_asset_if_present() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/citadel/astral_spire.clod");
+        let p =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/citadel/astral_spire.clod");
         if p.is_file() {
             let arc = load_clod_v2(&p).expect("decode Citadel astral_spire.clod");
             assert!(arc.mesh.positions.len() > 1000);
             assert!(arc.mesh.indices.len() > 3000);
-            assert!(arc.mesh.flags.contains(crate::types::MeshFlags::DAG_ELIGIBLE));
+            assert!(
+                arc.mesh
+                    .flags
+                    .contains(crate::types::MeshFlags::DAG_ELIGIBLE)
+            );
         }
     }
 }

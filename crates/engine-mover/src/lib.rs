@@ -12,6 +12,6 @@ pub mod mover;
 pub use layered::{DashMove, KnockbackMove, LayeredMove, MixMode, RootMotionWarpMove};
 pub use modes::{FallingMode, ModeId, MovementMode, VaultingMode, WalkingMode};
 pub use mover::{
-    MoverComponent, MoverInputCmd, MoverSyncState, ProposedMove, RootMotionDelta,
-    TrajectoryPoint, TrajectoryPrediction,
+    MoverComponent, MoverInputCmd, MoverSyncState, ProposedMove, RootMotionDelta, TrajectoryPoint,
+    TrajectoryPrediction,
 };

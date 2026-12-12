@@ -1,8 +1,7 @@
-use crate::commands::{
-    BarrierPlan, CompiledPassSubmit, MAX_SPLIT_BARRIER_EVENTS, RhiFramePacket, RhiQueueKind,
-    RhiSubmitBatch,
-};
+use crate::batch_pool::BatchPool;
+use crate::commands::{BarrierPlan, CompiledPassSubmit, RhiFramePacket, RhiQueueKind};
 use crate::device::{MAX_FRAMES_IN_FLIGHT, VulkanDevice};
+use crate::profiler::{GpuPassKind, GpuProfiler, GpuQueue, TimestampSlot};
 use crate::resources::{BindlessHeap, DeferredDeletionQueue};
 use crate::swapchain::{AcquireStatus, VulkanSwapchain};
 use anyhow::Result;
@@ -48,8 +47,11 @@ fn unpack_extent(packed: u64) -> [u32; 2] {
 /// Dedicated RHI Thread owning Vulkan Primary Command Buffers, Queue Submission (`vkQueueSubmit2`),
 /// Dedicated Transfer DMA submission, Swapchain Present, and Timeline-gated Deferred Deletion.
 pub struct RhiThread {
+    pub gpu_profiler: GpuProfiler,
+    failure: Arc<std::sync::OnceLock<String>>,
     device: Arc<VulkanDevice>,
     tx: Sender<RhiMsg>,
+    submit_order: std::sync::Mutex<()>,
     completed_frame: Arc<AtomicU64>,
     last_stats: Arc<std::sync::Mutex<RhiStats>>,
     /// Wait-free coalesced desired viewport extent `(width << 32) | height` (eliminates resize deadlock!).
@@ -76,7 +78,11 @@ impl RhiThread {
         let desired_extent = Arc::new(AtomicU64::new(init_ext));
         let extent_clone = Arc::clone(&desired_extent);
         let dev_clone = Arc::clone(&device);
+        let gpu_profiler = GpuProfiler::default();
+        let output = gpu_profiler.clone();
 
+        let failure = Arc::new(std::sync::OnceLock::new());
+        let fault = failure.clone();
         let join = thread::Builder::new()
             .name("engine-rhi-thread".into())
             .spawn(move || {
@@ -89,12 +95,18 @@ impl RhiThread {
                     completed_clone,
                     stats_clone,
                     extent_clone,
+                    output,
+                    &fault,
                 ) {
+                    let _ = fault.set(format!("{e:#}"));
                     eprintln!("[RHI Thread] fatal error: {e:#}");
                 }
             })?;
 
         Ok(Self {
+            gpu_profiler,
+            submit_order: std::sync::Mutex::new(()),
+            failure,
             device,
             tx,
             completed_frame,
@@ -104,11 +116,42 @@ impl RhiThread {
         })
     }
 
-    /// Submit a compiled `RhiFramePacket` asynchronously (true CPU/GPU pipelined mode).
-    /// Atomically allocates and returns the graphics timeline value that the GPU will signal
-    /// upon completing this frame, allowing RenderThread to track exact per-slot reuse safety
-    /// without stalling on the frame currently executing on the GPU!
-    pub fn submit_async(&self, packet: RhiFramePacket) -> Result<u64> {
+    fn check_health(&self) -> Result<()> {
+        if let Some(error) = self.failure.get() {
+            anyhow::bail!("RHI failed: {error}");
+        }
+        anyhow::ensure!(
+            !self.join.as_ref().is_some_and(JoinHandle::is_finished),
+            "RHI thread stopped"
+        );
+        Ok(())
+    }
+
+    /// A failed asynchronous submission will never signal its reserved timeline value.
+    pub fn wait_frame(&self, value: u64) -> Result<()> {
+        let sems = [self.device.graphics_timeline];
+        let vals = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&vals);
+        loop {
+            self.check_health()?;
+            match unsafe { self.device.device.wait_semaphores(&info, 100_000_000) } {
+                Err(vk::Result::TIMEOUT) => continue,
+                result => return Ok(result?),
+            }
+        }
+    }
+
+    fn enqueue(
+        &self,
+        mut packet: RhiFramePacket,
+        completion: Option<Sender<Result<RhiStats>>>,
+    ) -> Result<u64> {
+        packet.prepare_submission()?;
+        // Concurrent producers must enqueue timeline values in reservation order.
+        let _submission = self.submit_order.lock().unwrap();
+        self.check_health()?;
         let target_tl = self
             .device
             .graphics_timeline_value
@@ -117,29 +160,25 @@ impl RhiThread {
         self.tx.send(RhiMsg::SubmitFrame {
             packet,
             target_tl,
-            completion: None,
+            completion,
         })?;
         Ok(target_tl)
     }
 
-    /// Submit a compiled `RhiFramePacket` and wait for GPU completion (deterministic readback / tests).
+    /// Return the graphics timeline value protecting this frame slot.
+    pub fn submit_async(&self, packet: RhiFramePacket) -> Result<u64> {
+        self.enqueue(packet, None)
+    }
+
     pub fn submit_and_wait(&self, packet: RhiFramePacket) -> Result<RhiStats> {
-        let target_tl = self
-            .device
-            .graphics_timeline_value
-            .fetch_add(1, Ordering::AcqRel)
-            + 1;
-        let (done_tx, done_rx) = bounded(1);
-        self.tx.send(RhiMsg::SubmitFrame {
-            packet,
-            target_tl,
-            completion: Some(done_tx),
-        })?;
-        done_rx.recv()?
+        let (tx, rx) = bounded(1);
+        self.enqueue(packet, Some(tx))?;
+        rx.recv()?
     }
 
     /// Drain all queued async packets and wait until the GPU completes the latest submitted frame.
     pub fn flush(&self) -> Result<()> {
+        self.check_health()?;
         let (done_tx, done_rx) = bounded(1);
         self.tx.send(RhiMsg::Flush { done: done_tx })?;
         done_rx.recv()?
@@ -152,7 +191,8 @@ impl RhiThread {
 
     /// Lock-free, coalesced swapchain resize hint (never blocks UI or Game Thread during drag-resize).
     pub fn resize_swapchain(&self, extent: [u32; 2]) -> Result<()> {
-        self.desired_extent.store(pack_extent(extent), Ordering::Release);
+        self.desired_extent
+            .store(pack_extent(extent), Ordering::Release);
         Ok(())
     }
 
@@ -180,19 +220,12 @@ fn rhi_thread_loop(
     completed_frame: Arc<AtomicU64>,
     last_stats: Arc<std::sync::Mutex<RhiStats>>,
     desired_extent: Arc<AtomicU64>,
+    output: GpuProfiler,
+    fault: &std::sync::OnceLock<String>,
 ) -> Result<()> {
-    // Primary Command Pools per frame-in-flight for Graphics, Dedicated Async Compute & Dedicated Transfer queues
-    const MAX_BATCHES_PER_QUEUE: usize = 8;
-    let mut gfx_pools = [vk::CommandPool::null(); MAX_FRAMES_IN_FLIGHT];
-    let mut gfx_cmds = [[vk::CommandBuffer::null(); MAX_BATCHES_PER_QUEUE]; MAX_FRAMES_IN_FLIGHT];
-    let mut comp_pools = [vk::CommandPool::null(); MAX_FRAMES_IN_FLIGHT];
-    let mut comp_cmds = [[vk::CommandBuffer::null(); MAX_BATCHES_PER_QUEUE]; MAX_FRAMES_IN_FLIGHT];
-    let mut xfer_pools = [vk::CommandPool::null(); MAX_FRAMES_IN_FLIGHT];
-    let mut xfer_cmds = [vk::CommandBuffer::null(); MAX_FRAMES_IN_FLIGHT];
-    let mut gfx_split_events =
-        [[[vk::Event::null(); MAX_SPLIT_BARRIER_EVENTS]; MAX_BATCHES_PER_QUEUE]; MAX_FRAMES_IN_FLIGHT];
-    let mut comp_split_events =
-        [[[vk::Event::null(); MAX_SPLIT_BARRIER_EVENTS]; MAX_BATCHES_PER_QUEUE]; MAX_FRAMES_IN_FLIGHT];
+    let mut gfx_pools = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+    let mut comp_pools = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+    let mut xfer_pools = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
     let mut img_avail_sems = [vk::Semaphore::null(); MAX_FRAMES_IN_FLIGHT];
     // Per-swapchain-image render-finished semaphores (avoids reuse hazards under MAILBOX pipelining)
     let mut render_done_sems: Vec<vk::Semaphore> = Vec::new();
@@ -211,81 +244,19 @@ fn rhi_thread_loop(
     }?;
     let mut fork_tl_val: u64 = 0;
 
-    for i in 0..MAX_FRAMES_IN_FLIGHT {
-        img_avail_sems[i] = unsafe {
+    for sem in &mut img_avail_sems {
+        *sem = unsafe {
             device
                 .device
                 .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
         }?;
-        gfx_pools[i] = unsafe {
-            device.device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(device.queues.graphics)
-                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                None,
-            )
-        }?;
-        let g_alloc = unsafe {
-            device.device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(gfx_pools[i])
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(MAX_BATCHES_PER_QUEUE as u32),
-            )
-        }?;
-        for b in 0..MAX_BATCHES_PER_QUEUE {
-            gfx_cmds[i][b] = g_alloc[b];
-        }
-
-        comp_pools[i] = unsafe {
-            device.device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(device.queues.compute)
-                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                None,
-            )
-        }?;
-        let c_alloc = unsafe {
-            device.device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(comp_pools[i])
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(MAX_BATCHES_PER_QUEUE as u32),
-            )
-        }?;
-        for b in 0..MAX_BATCHES_PER_QUEUE {
-            comp_cmds[i][b] = c_alloc[b];
-        }
-
-        xfer_pools[i] = unsafe {
-            device.device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(device.queues.transfer)
-                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                None,
-            )
-        }?;
-        xfer_cmds[i] = unsafe {
-            device.device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(xfer_pools[i])
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-        }?[0];
-
-        // Vulkan 1.3 GPU-only Split Barrier Events (`VK_EVENT_CREATE_DEVICE_ONLY_BIT`),
-        // strictly separated per (frame_slot, queue, batch) and reset at command-buffer epilogue
-        // so there is ZERO `SYNC-vkCmdSetEvent2-reset-race` across batches or queues!
-        let ev_info = vk::EventCreateInfo::default().flags(vk::EventCreateFlags::DEVICE_ONLY);
-        for b in 0..MAX_BATCHES_PER_QUEUE {
-            for e in 0..MAX_SPLIT_BARRIER_EVENTS {
-                gfx_split_events[i][b][e] = unsafe { device.device.create_event(&ev_info, None) }?;
-                comp_split_events[i][b][e] = unsafe { device.device.create_event(&ev_info, None) }?;
-            }
-        }
+        gfx_pools.push(BatchPool::new(device.clone(), device.queues.graphics)?);
+        comp_pools.push(BatchPool::new(device.clone(), device.queues.compute)?);
+        xfer_pools.push(BatchPool::new(device.clone(), device.queues.transfer)?);
     }
 
+    let mut timings: [TimestampSlot; MAX_FRAMES_IN_FLIGHT] =
+        std::array::from_fn(|_| TimestampSlot::new(device.clone(), output.clone()));
     let mut total_submitted = 0u64;
     let mut last_submitted_tl = 0u64;
     let mut need_recreate = false;
@@ -294,11 +265,26 @@ fn rhi_thread_loop(
         match msg {
             RhiMsg::Shutdown => break,
             RhiMsg::Flush { done } => {
-                let res = if last_submitted_tl > 0 {
-                    device.wait_timeline(device.graphics_timeline, last_submitted_tl)
-                } else {
+                let res = (|| -> Result<()> {
+                    if last_submitted_tl > 0 {
+                        device.wait_timeline(device.graphics_timeline, last_submitted_tl)?;
+                    }
+                    // Flush also retires the last two frames which won't have a slot reuse.
+                    let mut order = std::array::from_fn::<_, MAX_FRAMES_IN_FLIGHT, _>(|i| i);
+                    order.sort_unstable_by_key(|&i| slot_timelines[i]);
+                    for i in order {
+                        if timings[i].enabled() {
+                            if slot_compute_timelines[i] > 0 {
+                                device.wait_timeline(
+                                    device.compute_timeline,
+                                    slot_compute_timelines[i],
+                                )?;
+                            }
+                            timings[i].resolve();
+                        }
+                    }
                     Ok(())
-                };
+                })();
                 if res.is_ok()
                     && let Ok(done_tl) = device.completed_graphics_timeline()
                 {
@@ -313,7 +299,8 @@ fn rhi_thread_loop(
                 completion,
             } => {
                 let t0 = Instant::now();
-                let slot = (packet.frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
+                let frame_index = packet.frame_index;
+                let slot = (frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
                 let res = (|| -> Result<RhiStats> {
                     // Wait ONLY for this frame slot's previous execution (Frame N - MAX_FRAMES_IN_FLIGHT),
                     // NEVER blocking on Frame N - 1 which is currently executing on the GPU!
@@ -321,8 +308,12 @@ fn rhi_thread_loop(
                         device.wait_timeline(device.graphics_timeline, slot_timelines[slot])?;
                     }
                     if slot_compute_timelines[slot] > 0 {
-                        device.wait_timeline(device.compute_timeline, slot_compute_timelines[slot])?;
+                        device
+                            .wait_timeline(device.compute_timeline, slot_compute_timelines[slot])?;
                     }
+                    let profile = &mut timings[slot];
+                    profile.resolve();
+                    profile.begin(&packet);
                     let completed_tl = device.completed_graphics_timeline()?;
                     deletion_queue.collect(completed_tl);
                     bindless.reclaim_completed(completed_tl);
@@ -336,7 +327,8 @@ fn rhi_thread_loop(
                     // - In-place tile patches (`old_layout != UNDEFINED`, e.g. SVT Physical Tile Atlases)
                     //   record directly at the prologue of `first_gfx_idx` (ordered cleanly after Frame N-1).
                     let mut wait_transfer_val = 0u64;
-                    let mut xfer_img_copies: Vec<&crate::commands::StagingImageCopyCmd> = Vec::new();
+                    let mut xfer_img_copies: Vec<&crate::commands::StagingImageCopyCmd> =
+                        Vec::new();
                     let mut gfx_img_copies: Vec<&crate::commands::StagingImageCopyCmd> = Vec::new();
                     for ic in &packet.image_copies {
                         if ic.old_layout == vk::ImageLayout::UNDEFINED {
@@ -348,16 +340,20 @@ fn rhi_thread_loop(
                     let transfer_copies =
                         (packet.transfer_copies.len() + packet.image_copies.len()) as u32;
                     if !packet.transfer_copies.is_empty() || !xfer_img_copies.is_empty() {
+                        xfer_pools[slot].reset()?;
+                        let (xfer_cmd, _) = xfer_pools[slot].next(0)?;
                         unsafe {
-                            device.device.reset_command_pool(
-                                xfer_pools[slot],
-                                vk::CommandPoolResetFlags::empty(),
-                            )?;
                             device.device.begin_command_buffer(
-                                xfer_cmds[slot],
+                                xfer_cmd,
                                 &vk::CommandBufferBeginInfo::default()
                                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                             )?;
+                            let dma_queue = if device.queues.has_dedicated_transfer {
+                                GpuQueue::Transfer
+                            } else {
+                                GpuQueue::Graphics
+                            };
+                            profile.begin_batch(xfer_cmd, None, dma_queue, &[]);
                             for cp in &packet.transfer_copies {
                                 let region = [vk::BufferCopy2::default()
                                     .src_offset(cp.src_offset)
@@ -367,7 +363,10 @@ fn rhi_thread_loop(
                                     .src_buffer(cp.src_buffer)
                                     .dst_buffer(cp.dst_buffer)
                                     .regions(&region);
-                                device.device.cmd_copy_buffer2(xfer_cmds[slot], &copy_info);
+                                device.device.cmd_copy_buffer2(xfer_cmd, &copy_info);
+                            }
+                            if !packet.transfer_copies.is_empty() {
+                                profile.mark(xfer_cmd, "UploadBuffers", GpuPassKind::Copy);
                             }
                             if !xfer_img_copies.is_empty() {
                                 let mut to_dst_barriers = Vec::with_capacity(xfer_img_copies.len());
@@ -392,7 +391,7 @@ fn rhi_thread_loop(
                                 }
                                 let dep_pre = vk::DependencyInfo::default()
                                     .image_memory_barriers(&to_dst_barriers);
-                                device.device.cmd_pipeline_barrier2(xfer_cmds[slot], &dep_pre);
+                                device.device.cmd_pipeline_barrier2(xfer_cmd, &dep_pre);
 
                                 for ic in &xfer_img_copies {
                                     let vk_regions: Vec<vk::BufferImageCopy> = ic
@@ -416,20 +415,23 @@ fn rhi_thread_loop(
                                         })
                                         .collect();
                                     device.device.cmd_copy_buffer_to_image(
-                                        xfer_cmds[slot],
+                                        xfer_cmd,
                                         ic.src_buffer,
                                         ic.dst_image,
                                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                                         &vk_regions,
                                     );
                                 }
+                                profile.mark(xfer_cmd, "UploadImages", GpuPassKind::Copy);
                             }
-                            device.device.end_command_buffer(xfer_cmds[slot])?;
+                            device.device.end_command_buffer(xfer_cmd)?;
                         }
-                        wait_transfer_val =
-                            device.transfer_timeline_value.fetch_add(1, Ordering::AcqRel) + 1;
+                        wait_transfer_val = device
+                            .transfer_timeline_value
+                            .fetch_add(1, Ordering::AcqRel)
+                            + 1;
                         let cb_info =
-                            [vk::CommandBufferSubmitInfo::default().command_buffer(xfer_cmds[slot])];
+                            [vk::CommandBufferSubmitInfo::default().command_buffer(xfer_cmd)];
                         let mut xfer_waits = Vec::new();
                         // Synchronize shared GPU-buffer overwrites (e.g. material/mesh tables) against Frame N-1!
                         if !packet.transfer_copies.is_empty() && last_submitted_tl > 0 {
@@ -443,7 +445,11 @@ fn rhi_thread_loop(
                         let sig_info = [vk::SemaphoreSubmitInfo::default()
                             .semaphore(device.transfer_timeline)
                             .value(wait_transfer_val)
-                            .stage_mask(vk::PipelineStageFlags2::COPY)];
+                            .stage_mask(if profile.enabled() {
+                                vk::PipelineStageFlags2::ALL_COMMANDS
+                            } else {
+                                vk::PipelineStageFlags2::COPY
+                            })];
                         let submit = [vk::SubmitInfo2::default()
                             .wait_semaphore_infos(&xfer_waits)
                             .command_buffer_infos(&cb_info)
@@ -465,7 +471,8 @@ fn rhi_thread_loop(
                         let want_valid = wanted[0] > 0 && wanted[1] > 0;
                         let ext_changed = want_valid
                             && (wanted[0] != sc.extent.width || wanted[1] != sc.extent.height);
-                        if need_recreate || ext_changed || sc.swapchain == vk::SwapchainKHR::null() {
+                        if need_recreate || ext_changed || sc.swapchain == vk::SwapchainKHR::null()
+                        {
                             let target = if want_valid {
                                 wanted
                             } else {
@@ -522,16 +529,7 @@ fn rhi_thread_loop(
                     }
 
                     // 2. Multi-Queue Primary Command Buffer Assembly + Async Compute Fork/Join Submission!
-                    let mut batches = packet.batches;
-                    if !batches.iter().any(|b| b.queue == RhiQueueKind::Graphics) {
-                        batches.push(RhiSubmitBatch {
-                            queue: RhiQueueKind::Graphics,
-                            passes: vec![],
-                            wait_batches: vec![],
-                            needs_signal: false,
-                            used_split_events: 0,
-                        });
-                    }
+                    let batches = packet.batches;
                     let first_gfx_idx = batches
                         .iter()
                         .position(|b| b.queue == RhiQueueKind::Graphics)
@@ -540,22 +538,14 @@ fn rhi_thread_loop(
                         .iter()
                         .rposition(|b| b.queue == RhiQueueKind::Graphics)
                         .unwrap();
-                    let has_async_batches = batches
-                        .iter()
-                        .any(|b| b.queue == RhiQueueKind::AsyncCompute);
-
-                    unsafe {
-                        device
-                            .device
-                            .reset_command_pool(gfx_pools[slot], vk::CommandPoolResetFlags::empty())?;
-                        if has_async_batches {
-                            device.device.reset_command_pool(
-                                comp_pools[slot],
-                                vk::CommandPoolResetFlags::empty(),
-                            )?;
-                        }
+                    gfx_pools[slot].reset()?;
+                    if device.queues.has_dedicated_compute
+                        && batches
+                            .iter()
+                            .any(|b| b.queue == RhiQueueKind::AsyncCompute)
+                    {
+                        comp_pools[slot].reset()?;
                     }
-
                     let present_sem = if let Some((img_idx, _, _)) = acquired_present {
                         let need = (img_idx as usize) + 1;
                         while render_done_sems.len() < need {
@@ -571,25 +561,19 @@ fn rhi_thread_loop(
                     };
 
                     let mut secondary_executed = 0u32;
-                    let mut gfx_cursor = 0usize;
-                    let mut comp_cursor = 0usize;
                     let mut batch_signals: Vec<Option<(vk::Semaphore, u64)>> =
                         vec![None; batches.len()];
                     let mut last_frame_compute_tl: u64 = 0;
 
                     for (b_idx, batch) in batches.iter().enumerate() {
-                        let is_async =
-                            batch.queue == RhiQueueKind::AsyncCompute && device.queues.has_dedicated_compute;
-                        let (cmd, batch_slot_idx) = if is_async {
-                            let idx = comp_cursor.min(MAX_BATCHES_PER_QUEUE - 1);
-                            comp_cursor += 1;
-                            (comp_cmds[slot][idx], idx)
+                        let is_async = batch.queue == RhiQueueKind::AsyncCompute
+                            && device.queues.has_dedicated_compute;
+                        let pool = if is_async {
+                            &mut comp_pools[slot]
                         } else {
-                            let idx = gfx_cursor.min(MAX_BATCHES_PER_QUEUE - 1);
-                            gfx_cursor += 1;
-                            (gfx_cmds[slot][idx], idx)
+                            &mut gfx_pools[slot]
                         };
-
+                        let (cmd, ev_bank) = pool.next(batch.used_split_events)?;
                         unsafe {
                             device.device.begin_command_buffer(
                                 cmd,
@@ -597,6 +581,12 @@ fn rhi_thread_loop(
                                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                             )?;
 
+                            let queue = if is_async {
+                                GpuQueue::AsyncCompute
+                            } else {
+                                GpuQueue::Graphics
+                            };
+                            profile.begin_batch(cmd, Some(b_idx), queue, &batch.wait_batches);
                             // Prologue on First Graphics Batch:
                             // (a) Complete Vulkan-spec-compliant `TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL`
                             //     layout transition for fresh images copied on the Dedicated Transfer Queue.
@@ -608,15 +598,21 @@ fn rhi_thread_loop(
                                         .iter()
                                         .map(|ic| {
                                             vk::ImageMemoryBarrier2::default()
-                                                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                                                .src_stage_mask(
+                                                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                                                )
                                                 .src_access_mask(vk::AccessFlags2::NONE)
                                                 .dst_stage_mask(
                                                     vk::PipelineStageFlags2::COMPUTE_SHADER
                                                         | vk::PipelineStageFlags2::FRAGMENT_SHADER,
                                                 )
-                                                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                                                .dst_access_mask(
+                                                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                                                )
                                                 .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                                                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                                .new_layout(
+                                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                                )
                                                 .image(ic.dst_image)
                                                 .subresource_range(vk::ImageSubresourceRange {
                                                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -627,8 +623,14 @@ fn rhi_thread_loop(
                                                 })
                                         })
                                         .collect();
-                                    let dep = vk::DependencyInfo::default().image_memory_barriers(&to_ro);
+                                    let dep =
+                                        vk::DependencyInfo::default().image_memory_barriers(&to_ro);
                                     device.device.cmd_pipeline_barrier2(cmd, &dep);
+                                    profile.mark(
+                                        cmd,
+                                        "TransitionUploadedImages",
+                                        GpuPassKind::Barrier,
+                                    );
                                 }
                                 if !gfx_img_copies.is_empty() {
                                     let pre: Vec<vk::ImageMemoryBarrier2> = gfx_img_copies
@@ -697,9 +699,13 @@ fn rhi_thread_loop(
                                                     vk::PipelineStageFlags2::COMPUTE_SHADER
                                                         | vk::PipelineStageFlags2::FRAGMENT_SHADER,
                                                 )
-                                                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                                                .dst_access_mask(
+                                                    vk::AccessFlags2::SHADER_SAMPLED_READ,
+                                                )
                                                 .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                                                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                                                .new_layout(
+                                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                                )
                                                 .image(ic.dst_image)
                                                 .subresource_range(vk::ImageSubresourceRange {
                                                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -714,18 +720,9 @@ fn rhi_thread_loop(
                                         cmd,
                                         &vk::DependencyInfo::default().image_memory_barriers(&post),
                                     );
+                                    profile.mark(cmd, "PatchResidentImages", GpuPassKind::Copy);
                                 }
                             }
-
-                            // Per-(slot, queue, batch) GPU-only Split Barrier Events (initially unsignaled,
-                            // reset cleanly at batch epilogue after all WaitSplitEvent consumers finish!)
-                            let ev_bank = if is_async {
-                                &comp_split_events[slot][batch_slot_idx]
-                            } else {
-                                &gfx_split_events[slot][batch_slot_idx]
-                            };
-                            let ev_count =
-                                (batch.used_split_events as usize).min(MAX_SPLIT_BARRIER_EVENTS);
 
                             for pass in &batch.passes {
                                 match pass {
@@ -737,8 +734,7 @@ fn rhi_thread_loop(
                                         barriers,
                                         ..
                                     } => {
-                                        let ev = ev_bank
-                                            [(*event_idx as usize) % MAX_SPLIT_BARRIER_EVENTS];
+                                        let ev = ev_bank[*event_idx as usize];
                                         record_set_event(&device.device, cmd, ev, barriers);
                                     }
                                     CompiledPassSubmit::WaitSplitEvent {
@@ -746,8 +742,7 @@ fn rhi_thread_loop(
                                         barriers,
                                         ..
                                     } => {
-                                        let ev = ev_bank
-                                            [(*event_idx as usize) % MAX_SPLIT_BARRIER_EVENTS];
+                                        let ev = ev_bank[*event_idx as usize];
                                         record_wait_event(&device.device, cmd, ev, barriers);
                                     }
                                     CompiledPassSubmit::ComputeDispatch {
@@ -923,6 +918,7 @@ fn rhi_thread_loop(
                                         device.device.cmd_copy_buffer(cmd, *src, *dst, &reg);
                                     }
                                 }
+                                profile.end_pass(cmd, pass);
                             }
 
                             // Optional Swapchain Blit on the final Graphics batch
@@ -1009,19 +1005,21 @@ fn rhi_thread_loop(
                                 let dep_pres = vk::DependencyInfo::default()
                                     .image_memory_barriers(&to_present);
                                 device.device.cmd_pipeline_barrier2(cmd, &dep_pres);
+                                profile.mark(cmd, "SwapchainBlit", GpuPassKind::Blit);
                             }
 
                             // Reset used Split Barrier Events at batch epilogue (after all WaitSplitEvent
                             // consumers finished — synchronized with next frame slot reuse via timeline wait!)
-                            if ev_count > 0 {
+                            if !ev_bank.is_empty() {
                                 let reset_stage = if is_async {
                                     vk::PipelineStageFlags2::COMPUTE_SHADER
                                 } else {
                                     vk::PipelineStageFlags2::ALL_COMMANDS
                                 };
-                                for e in 0..ev_count {
-                                    device.device.cmd_reset_event2(cmd, ev_bank[e], reset_stage);
+                                for &event in ev_bank {
+                                    device.device.cmd_reset_event2(cmd, event, reset_stage);
                                 }
+                                profile.mark(cmd, "ResetSplitEvents", GpuPassKind::ResetEvent);
                             }
 
                             device.device.end_command_buffer(cmd)?;
@@ -1029,8 +1027,8 @@ fn rhi_thread_loop(
 
                         // Build exact Vulkan 1.3 Timeline Semaphore wait/signal lists for this batch
                         let mut wait_infos = Vec::new();
-                        let starts_frame = b_idx == first_gfx_idx
-                            || (is_async && batch.wait_batches.is_empty());
+                        let starts_frame =
+                            b_idx == first_gfx_idx || (is_async && batch.wait_batches.is_empty());
                         if starts_frame {
                             let start_stage = if is_async {
                                 vk::PipelineStageFlags2::COMPUTE_SHADER
@@ -1055,7 +1053,8 @@ fn rhi_thread_loop(
                             }
                         }
                         for &(dep_idx, wait_stage) in &batch.wait_batches {
-                            if let Some((sem, val)) = batch_signals.get(dep_idx).copied().flatten() {
+                            if let Some((sem, val)) = batch_signals.get(dep_idx).copied().flatten()
+                            {
                                 wait_infos.push(
                                     vk::SemaphoreSubmitInfo::default()
                                         .semaphore(sem)
@@ -1077,15 +1076,17 @@ fn rhi_thread_loop(
 
                         let mut sig_infos = Vec::new();
                         if is_async {
-                            let c_val = device
-                                .compute_timeline_value
-                                .fetch_add(1, Ordering::AcqRel)
-                                + 1;
+                            let c_val =
+                                device.compute_timeline_value.fetch_add(1, Ordering::AcqRel) + 1;
                             sig_infos.push(
                                 vk::SemaphoreSubmitInfo::default()
                                     .semaphore(device.compute_timeline)
                                     .value(c_val)
-                                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER),
+                                    .stage_mask(if profile.enabled() {
+                                        vk::PipelineStageFlags2::ALL_COMMANDS
+                                    } else {
+                                        vk::PipelineStageFlags2::COMPUTE_SHADER
+                                    }),
                             );
                             batch_signals[b_idx] = Some((device.compute_timeline, c_val));
                             last_frame_compute_tl = c_val;
@@ -1164,6 +1165,10 @@ fn rhi_thread_loop(
 
                     if completion.is_some() {
                         device.wait_timeline(device.graphics_timeline, next_tl)?;
+                        if profile.enabled() && last_frame_compute_tl > 0 {
+                            device.wait_timeline(device.compute_timeline, last_frame_compute_tl)?;
+                        }
+                        profile.resolve();
                         completed_frame.store(packet.frame_index, Ordering::Release);
                     } else if let Ok(done_tl) = device.completed_graphics_timeline()
                         && done_tl > 0
@@ -1181,8 +1186,15 @@ fn rhi_thread_loop(
                     Ok(stats)
                 })();
 
+                if let Err(e) = &res {
+                    let _ = fault.set(format!("frame {frame_index}: {e:#}"));
+                    eprintln!("[RHI] frame submission failed: {e:#}");
+                }
                 if let Some(reply) = completion {
                     let _ = reply.send(res);
+                }
+                if fault.get().is_some() {
+                    break;
                 }
             }
         }
@@ -1190,19 +1202,8 @@ fn rhi_thread_loop(
 
     let _ = device.wait_idle();
     unsafe { device.device.destroy_semaphore(fork_timeline, None) };
-    for i in 0..MAX_FRAMES_IN_FLIGHT {
-        unsafe {
-            for b in 0..MAX_BATCHES_PER_QUEUE {
-                for e in 0..MAX_SPLIT_BARRIER_EVENTS {
-                    device.device.destroy_event(gfx_split_events[i][b][e], None);
-                    device.device.destroy_event(comp_split_events[i][b][e], None);
-                }
-            }
-            device.device.destroy_semaphore(img_avail_sems[i], None);
-            device.device.destroy_command_pool(gfx_pools[i], None);
-            device.device.destroy_command_pool(comp_pools[i], None);
-            device.device.destroy_command_pool(xfer_pools[i], None);
-        }
+    for sem in img_avail_sems {
+        unsafe { device.device.destroy_semaphore(sem, None) };
     }
     for sem in render_done_sems {
         unsafe { device.device.destroy_semaphore(sem, None) };
@@ -1319,6 +1320,7 @@ fn record_wait_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::RhiSubmitBatch;
     use crate::commands::{
         DynamicAttachmentDesc, DynamicRenderingPassDesc, ImageBarrierDesc, SecondaryRecorder,
         StagingCopyCmd, WorkerCommandPools,
@@ -1378,7 +1380,10 @@ mod tests {
             sec_cmd,
             &[vk::Format::R8G8B8A8_UNORM],
             vk::Format::UNDEFINED,
-            vk::Extent2D { width: 64, height: 64 },
+            vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
         )
         .unwrap();
         let finished_sec = rec.finish().unwrap();
@@ -1397,7 +1402,7 @@ mod tests {
                 queue: RhiQueueKind::Graphics,
                 passes: vec![
                     CompiledPassSubmit::GraphicsSecondary {
-                        name: "clear_and_secondary",
+                        name: "clear_and_secondary".into(),
                         barriers: BarrierPlan {
                             memory_barriers: vec![],
                             image_barriers: vec![ImageBarrierDesc::full_range(
@@ -1415,7 +1420,10 @@ mod tests {
                         rendering: DynamicRenderingPassDesc {
                             render_area: vk::Rect2D {
                                 offset: vk::Offset2D { x: 0, y: 0 },
-                                extent: vk::Extent2D { width: 64, height: 64 },
+                                extent: vk::Extent2D {
+                                    width: 64,
+                                    height: 64,
+                                },
                             },
                             color_attachments: vec![DynamicAttachmentDesc {
                                 view: img.view,
@@ -1465,7 +1473,24 @@ mod tests {
             present_blit_src: None,
         };
 
-        let stats = rhi.submit_and_wait(packet).expect("submit M1 frame on RTX 5070");
+        rhi.gpu_profiler.set_interval(1);
+        let stats = rhi.submit_and_wait(packet).expect("submit frame");
+        let frame = rhi.gpu_profiler.latest().expect("sync GPU profile");
+        let [dma, gfx] = &frame.batches[..] else {
+            panic!("expected DMA and graphics")
+        };
+        assert_eq!(dma.family, device.queues.transfer);
+        assert_eq!(dma.passes[0].name, "UploadBuffers");
+        assert_eq!(gfx.family, device.queues.graphics);
+        assert_eq!(gfx.passes.len(), 2);
+        assert_eq!(gfx.passes[0].name, "clear_and_secondary");
+        if gfx.valid_bits > 0 {
+            assert!(
+                gfx.passes
+                    .iter()
+                    .all(|p| p.gpu_ms.is_some_and(|ms| ms >= 0.0))
+            );
+        }
         assert_eq!(stats.secondary_cmdbufs_executed, 1);
         assert_eq!(stats.transfer_copies_executed, 1);
         let px = readback.read_mapped().unwrap();
@@ -1485,12 +1510,26 @@ mod tests {
             .expect("spawn RHI thread");
 
         let mut last_tl = 0u64;
+        rhi.gpu_profiler.set_interval(2);
         for f in 1..=10u64 {
             let pkt = RhiFramePacket {
                 frame_index: f,
                 transfer_copies: vec![],
                 image_copies: vec![],
-                batches: vec![],
+                batches: (0..12)
+                    .map(|_| RhiSubmitBatch {
+                        queue: RhiQueueKind::Graphics,
+                        passes: (0..f * 8)
+                            .map(|_| CompiledPassSubmit::BarrierOnly {
+                                name: "timed",
+                                barriers: BarrierPlan::default(),
+                            })
+                            .collect(),
+                        wait_batches: vec![],
+                        needs_signal: false,
+                        used_split_events: 0,
+                    })
+                    .collect(),
                 present_blit_src: None,
             };
             let tl = rhi.submit_async(pkt).expect("async submit pipelined frame");
@@ -1500,5 +1539,20 @@ mod tests {
         rhi.flush().expect("flush all pipelined frames");
         assert!(device.completed_graphics_timeline().unwrap() >= last_tl);
         assert_eq!(rhi.latest_stats().total_frames_submitted, 10);
+        let frames = rhi.gpu_profiler.drain();
+        assert_eq!(
+            frames.iter().map(|f| f.frame_index).collect::<Vec<_>>(),
+            [2, 4, 6, 8, 10]
+        );
+        for frame in frames {
+            assert_eq!(frame.batches.len(), 12);
+            let batch = &frame.batches[0];
+            assert_eq!(batch.passes.len(), frame.frame_index as usize * 8);
+            if batch.valid_bits > 0 {
+                assert!(batch.duration_ms().is_some());
+            }
+        }
+        rhi.flush().unwrap();
+        assert!(rhi.gpu_profiler.drain().is_empty());
     }
 }

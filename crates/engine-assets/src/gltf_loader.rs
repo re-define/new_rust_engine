@@ -1,5 +1,4 @@
-//! glTF 2.0 loader for rigged characters (`silver-wolf/scene.gltf`), high-poly statues
-//! (`dragon_core.gltf`), and environment assets.
+//! glTF mesh, skin, material and scene hierarchy import.
 
 use crate::registry::AssetRegistry;
 use crate::types::{
@@ -93,21 +92,25 @@ impl UvTransform2D {
             [su + self.offset[0], sv + self.offset[1]]
         } else {
             let (s, c) = self.rotation.sin_cos();
-            [su * c + sv * s + self.offset[0], -su * s + sv * c + self.offset[1]]
+            [
+                su * c + sv * s + self.offset[0],
+                -su * s + sv * c + self.offset[1],
+            ]
         }
     }
 }
 
-/// Import a glTF 2.0 / GLB scene while natively supporting `KHR_texture_transform` UV transforms
-/// (common in Poly Haven CC0 photogrammetry kits) without requiring extra crate feature flags.
-fn import_gltf_with_khr_uv(
-    path: &Path,
-) -> Result<(
+type ImportedGltf = (
     gltf::Document,
     Vec<gltf::buffer::Data>,
     Vec<gltf::image::Data>,
     Vec<UvTransform2D>,
-)> {
+);
+type MeshPrimitives = HashMap<usize, Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>>;
+
+/// Import a glTF 2.0 / GLB scene while natively supporting `KHR_texture_transform` UV transforms
+/// (common in Poly Haven CC0 photogrammetry kits) without requiring extra crate feature flags.
+fn import_gltf_with_khr_uv(path: &Path) -> Result<ImportedGltf> {
     let mut mat_uv_xforms: Vec<UvTransform2D> = Vec::new();
     let is_json_gltf = path
         .extension()
@@ -263,7 +266,9 @@ pub fn load_gltf_scene_with_options(
     let mut mat_handles = Vec::new();
     for (idx, mat) in doc.materials().enumerate() {
         let pbr = mat.pbr_metallic_roughness();
-        let base_tex_idx = pbr.base_color_texture().map(|info| info.texture().source().index());
+        let base_tex_idx = pbr
+            .base_color_texture()
+            .map(|info| info.texture().source().index());
         let albedo_tex = base_tex_idx.and_then(|i| tex_handles.get(i).copied());
         let base_has_alpha = base_tex_idx
             .and_then(|i| tex_has_alpha.get(i).copied())
@@ -282,7 +287,9 @@ pub fn load_gltf_scene_with_options(
         } else {
             match mat.alpha_mode() {
                 gltf::material::AlphaMode::Mask => mat.alpha_cutoff().unwrap_or(0.45),
-                gltf::material::AlphaMode::Blend if default_shading == ShadingModel::Foliage => 0.42,
+                gltf::material::AlphaMode::Blend if default_shading == ShadingModel::Foliage => {
+                    0.42
+                }
                 _ => mat.alpha_cutoff().unwrap_or(0.0),
             }
         };
@@ -375,12 +382,8 @@ pub fn load_gltf_scene_with_options(
         skeletons.push(skel);
     }
 
-    // 4. Register mesh primitives & walk scene graph to collect instances.
-    // If `skin_as_foliage`, compute per-mesh height/radius envelopes across each mesh's primitives
-    // so multi-variant foliage showcase glTFs (`fir_sapling_medium_a/b/c`, `pine_sapling_small_a/b/c`)
-    // bind exact 12-bone hierarchical Nanite Skinning for EVERY tree variant independently!
-    let mut mesh_prims: HashMap<usize, Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>> =
-        HashMap::new();
+    // Compute foliage bounds per mesh so variants in one file can use different bind poses.
+    let mut mesh_prims = MeshPrimitives::new();
     for mesh in doc.meshes() {
         let mut foliage_bounds = (f32::INFINITY, f32::NEG_INFINITY, 0.05f32);
         if skin_as_foliage {
@@ -460,7 +463,8 @@ pub fn load_gltf_scene_with_options(
                 );
             }
             asset.compute_bounds();
-            let mh = registry.insert_named(&format!("{prefix}::mesh::{}::{pidx}", mesh.index()), asset);
+            let mh =
+                registry.insert_named(&format!("{prefix}::mesh::{}::{pidx}", mesh.index()), asset);
             let mat_h = prim
                 .material()
                 .index()
@@ -472,18 +476,16 @@ pub fn load_gltf_scene_with_options(
     }
 
     let mut instances = Vec::new();
-    let mut bounds_min = Vec3::splat(f32::INFINITY);
-    let mut bounds_max = Vec3::splat(f32::NEG_INFINITY);
+    let mut bounds = [Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)];
 
     fn visit(
         node: gltf::Node,
         parent_xf: Mat4,
-        mesh_prims: &HashMap<usize, Vec<(AssetHandle<MeshAsset>, AssetHandle<MaterialAsset>)>>,
+        mesh_prims: &MeshPrimitives,
         skeletons: &[AssetHandle<SkeletonAsset>],
         registry: &AssetRegistry,
         instances: &mut Vec<GltfInstanceSpec>,
-        bounds_min: &mut Vec3,
-        bounds_max: &mut Vec3,
+        bounds: &mut [Vec3; 2],
     ) {
         let local = Mat4::from_cols_array_2d(&node.transform().matrix());
         let world = parent_xf * local;
@@ -495,8 +497,8 @@ pub fn load_gltf_scene_with_options(
                 if let Some(m) = registry.get(mh) {
                     for &p in &m.positions {
                         let wp = world.transform_point3(Vec3::from_array(p));
-                        *bounds_min = bounds_min.min(wp);
-                        *bounds_max = bounds_max.max(wp);
+                        bounds[0] = bounds[0].min(wp);
+                        bounds[1] = bounds[1].max(wp);
                     }
                 }
                 instances.push(GltfInstanceSpec {
@@ -510,14 +512,7 @@ pub fn load_gltf_scene_with_options(
         }
         for child in node.children() {
             visit(
-                child,
-                world,
-                mesh_prims,
-                skeletons,
-                registry,
-                instances,
-                bounds_min,
-                bounds_max,
+                child, world, mesh_prims, skeletons, registry, instances, bounds,
             );
         }
     }
@@ -531,11 +526,11 @@ pub fn load_gltf_scene_with_options(
                 &skeletons,
                 registry,
                 &mut instances,
-                &mut bounds_min,
-                &mut bounds_max,
+                &mut bounds,
             );
         }
     }
+    let [mut bounds_min, mut bounds_max] = bounds;
     if !bounds_min.is_finite() {
         bounds_min = Vec3::ZERO;
         bounds_max = Vec3::ZERO;

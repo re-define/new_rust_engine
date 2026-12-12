@@ -290,8 +290,8 @@ fn encode_bc4_channel(vals: &[u8; 16]) -> [u8; 8] {
     let mut palette = [0i32; 8];
     palette[0] = a0 as i32;
     palette[1] = a1 as i32;
-    for i in 2..8 {
-        palette[i] = ((8 - i) as i32 * (a0 as i32) + (i - 1) as i32 * (a1 as i32) + 3) / 7;
+    for (i, color) in palette.iter_mut().enumerate().take(8).skip(2) {
+        *color = ((8 - i) as i32 * (a0 as i32) + (i - 1) as i32 * (a1 as i32) + 3) / 7;
     }
 
     let mut bits: u64 = 0;
@@ -343,12 +343,8 @@ pub fn compress_rgba8_to_bc5(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
                 for px in 0..4u32 {
                     let sx = (bx * 4 + px).min(width - 1);
                     let off = ((sy * width + sx) * 4) as usize;
-                    block[(py * 4 + px) as usize] = [
-                        rgba[off],
-                        rgba[off + 1],
-                        rgba[off + 2],
-                        rgba[off + 3],
-                    ];
+                    block[(py * 4 + px) as usize] =
+                        [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
                 }
             }
             out.extend_from_slice(&encode_bc5_block(&block));
@@ -429,8 +425,8 @@ pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
             bmax[c] = bmax[c].max(v);
         }
     }
-    for c in 0..4 {
-        mean[c] *= 1.0 / 16.0;
+    for component in &mut mean {
+        *component *= 1.0 / 16.0;
     }
 
     // Fast path for flat constant block (lossless!)
@@ -458,9 +454,10 @@ pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
             }
         }
     }
-    for r in 0..4 {
-        for c in 0..r {
-            cov[r][c] = cov[c][r];
+    let upper = cov;
+    for (r, row) in cov.iter_mut().enumerate().skip(1) {
+        for (value, column) in row[..r].iter_mut().zip(&upper) {
+            *value = column[r];
         }
     }
     let mut axis = [
@@ -477,11 +474,8 @@ pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
                 + cov[r][2] * axis[2]
                 + cov[r][3] * axis[3];
         }
-        let len = (next[0] * next[0]
-            + next[1] * next[1]
-            + next[2] * next[2]
-            + next[3] * next[3])
-            .sqrt();
+        let len =
+            (next[0] * next[0] + next[1] * next[1] + next[2] * next[2] + next[3] * next[3]).sqrt();
         if len > 1e-6 {
             for c in 0..4 {
                 axis[c] = next[c] / len;
@@ -491,8 +485,8 @@ pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
     let alen = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] + axis[3] * axis[3])
         .sqrt()
         .max(1e-6);
-    for c in 0..4 {
-        axis[c] /= alen;
+    for component in &mut axis {
+        *component /= alen;
     }
 
     // 3. Project pixels onto principal axis to pick initial endpoints e0, e1
@@ -642,12 +636,8 @@ pub fn compress_rgba8_to_bc7(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
                 for px in 0..4u32 {
                     let sx = (bx * 4 + px).min(width - 1);
                     let off = ((sy * width + sx) * 4) as usize;
-                    block[(py * 4 + px) as usize] = [
-                        rgba[off],
-                        rgba[off + 1],
-                        rgba[off + 2],
-                        rgba[off + 3],
-                    ];
+                    block[(py * 4 + px) as usize] =
+                        [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
                 }
             }
             out.extend_from_slice(&encode_bc7_mode6_block(&block));
@@ -689,8 +679,9 @@ fn extract_bordered_mip_tile(
 /// Compress a `TextureAsset` into either:
 /// - **Direct compressed mip chain** (`<= 128×128` or `LutPalette`), or
 /// - **Real tiled SVT pyramid** (`> 128px`, pre-compressed `136×136` bordered BC7/BC5/RGBA8 tiles
-///   encoded in parallel across CPU cores),
-/// backed by content-addressed `.vtex` v2 disk caching when `cache_dir` is supplied.
+///   encoded in parallel across CPU cores).
+///
+/// Both use content-addressed `.vtex` v2 disk caching when `cache_dir` is supplied.
 pub fn load_or_compress_texture(
     tex: &TextureAsset,
     usage: TextureUsage,
@@ -728,12 +719,7 @@ pub fn load_or_compress_texture(
     }
 
     let rgba_mips = generate_rgba8_mip_chain(
-        &tex.rgba8,
-        tex.width,
-        tex.height,
-        is_srgb,
-        is_normal,
-        gen_mips,
+        &tex.rgba8, tex.width, tex.height, is_srgb, is_normal, gen_mips,
     );
 
     let compressed = if use_svt {
@@ -1062,7 +1048,7 @@ mod tests {
             ((c1[3] << 1) | p1) as i32,
         ];
         let mut out = [[0u8; 4]; 16];
-        for i in 0..16 {
+        for (i, pixel) in out.iter_mut().enumerate() {
             let idx = if i == 0 {
                 ((bits >> 65) & 0x7) as usize
             } else {
@@ -1071,7 +1057,7 @@ mod tests {
             let w = BC7_WEIGHTS4[idx];
             let iw = 64 - w;
             for ch in 0..4 {
-                out[i][ch] = ((iw * e0[ch] + w * e1[ch] + 32) >> 6).clamp(0, 255) as u8;
+                pixel[ch] = ((iw * e0[ch] + w * e1[ch] + 32) >> 6).clamp(0, 255) as u8;
             }
         }
         out
@@ -1085,12 +1071,12 @@ mod tests {
             pal[0] = a0;
             pal[1] = a1;
             if a0 > a1 {
-                for i in 2..8 {
-                    pal[i] = ((8 - i) as i32 * a0 + (i - 1) as i32 * a1 + 3) / 7;
+                for (i, color) in pal.iter_mut().enumerate().take(8).skip(2) {
+                    *color = ((8 - i) as i32 * a0 + (i - 1) as i32 * a1 + 3) / 7;
                 }
             } else {
-                for i in 2..6 {
-                    pal[i] = ((6 - i) as i32 * a0 + (i - 1) as i32 * a1 + 2) / 5;
+                for (i, color) in pal.iter_mut().enumerate().take(6).skip(2) {
+                    *color = ((6 - i) as i32 * a0 + (i - 1) as i32 * a1 + 2) / 5;
                 }
                 pal[6] = 0;
                 pal[7] = 255;
@@ -1119,9 +1105,9 @@ mod tests {
     fn bc7_mode6_roundtrip_high_psnr_and_anchor_swap() {
         // Test smooth RGBA gradient with reverse direction (forces anchor index >= 8 swap!)
         let mut block = [[0u8; 4]; 16];
-        for i in 0..16 {
+        for (i, pixel) in block.iter_mut().enumerate() {
             let t = (15 - i) as f32 / 15.0;
-            block[i] = [
+            *pixel = [
                 (20.0 + 215.0 * t) as u8,
                 (180.0 - 120.0 * t) as u8,
                 (40.0 + 160.0 * t) as u8,
@@ -1143,16 +1129,19 @@ mod tests {
         } else {
             10.0 * (255.0f64 * 255.0 / mse).log10()
         };
-        assert!(psnr > 42.0, "expected BC7 Mode-6 PSNR > 42 dB, got {psnr:.2} dB");
+        assert!(
+            psnr > 42.0,
+            "expected BC7 Mode-6 PSNR > 42 dB, got {psnr:.2} dB"
+        );
     }
 
     #[test]
     fn bc5_normal_roundtrip_accurate() {
         let mut block = [[0u8; 4]; 16];
-        for i in 0..16 {
+        for (i, pixel) in block.iter_mut().enumerate() {
             let fx = (i % 4) as f32 * 0.2 - 0.3;
             let fy = (i / 4) as f32 * 0.2 - 0.3;
-            block[i] = [
+            *pixel = [
                 ((fx * 0.5 + 0.5) * 255.0) as u8,
                 ((fy * 0.5 + 0.5) * 255.0) as u8,
                 255,
@@ -1209,7 +1198,10 @@ mod tests {
         let (comp, hit) = load_or_compress_texture(&tex, TextureUsage::Color, true, None);
         assert!(!hit);
         assert_eq!(comp.format, CompressedFormat::Bc7Srgb);
-        let svt = comp.tiled_svt.as_ref().expect("512x256 must build tiled SVT");
+        let svt = comp
+            .tiled_svt
+            .as_ref()
+            .expect("512x256 must build tiled SVT");
         // Mip0: 4x2=8, Mip1: 2x1=2, Mip2 (root): 1x1=1 -> 11 tiles total
         assert_eq!(svt.mips.len(), 3);
         assert_eq!(svt.total_tiles, 11);

@@ -1,22 +1,33 @@
-// Virtual Shadow Map (VSM) GPU Dynamic Instance Invalidation Pass (`vsm_invalidate.slang`).
-// Ported from UE5 `VSMStaticCaching`:
-// - Iterates active instances in `instances_gpu_buf`, immediately skipping static geometry!
-// - For moving or skinned shadow-casting instances (`prev_model_idx != 0xFFFFFFFF || skin_offset != 0xFFFFFFFF`),
-//   projects their world bounding sphere across all 5 VSM clipmap levels and atomically sets dirty bits in
-//   `vsm_dynamic_mask_buf` (`uint[10]`, 320 bits)!
-// - Static pages without overlapping dynamic entities remain 100% cached in Static Slice 0 (ZERO re-render!).
+// Static caster membership is recomputed per absolute light page. This catches
+// both sides of a move or removal, even when the old page was offscreen.
 import common;
 
 struct VsmInvalidPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t vsm_frame_bda;
-    uint64_t vsm_dynamic_mask_bda; // uint[10] = 320 bits
+    uint64_t vsm_dynamic_mask_bda; // 10 dynamic words followed by 320 uint2 signatures
     uint instance_count;
     uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<VsmInvalidPush> pc;
+
+uint mixCaster(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+
+uint meshRevision(GpuCamera cam, uint meshIndex) {
+    GpuMeshTableEntry mesh = ((GpuMeshTableEntry*)cam.mesh_table_bda)[meshIndex];
+    if (mesh.cluster_asset_bda == 0) return mixCaster(meshIndex);
+    uint aid = (*(GpuClusterAsset*)mesh.cluster_asset_bda).runtime_asset_id;
+    uint revision = ((uint*)(pc.vsm_frame_bda + uint64_t(sizeof(GpuVsmFrame))))[aid];
+    return mixCaster(meshIndex ^ mixCaster(revision));
+}
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -27,39 +38,49 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[i];
     if (instIsTombstone(inst)) return;
 
-    // Static geometry and rooted static-skin instances (`INST_FLAG_VSM_STATIC_SKIN`) stay on Static Slice 0;
-    // ONLY moving transforms and dynamic skinned characters invalidate Dynamic Slice 1!
-    uint flags = instFlags(inst);
-    bool casts_shadow = (flags & INST_FLAG_CAST_SHADOW_NEAR) != 0u;
-    bool vsm_static_skin = (flags & INST_FLAG_VSM_STATIC_SKIN) != 0u;
-    bool is_dynamic = (inst.prev_model_idx != 0xFFFFFFFFu)
-        || ((inst.skin_offset != 0xFFFFFFFFu) && !vsm_static_skin);
-    if (!casts_shadow || !is_dynamic) return;
-
+    if ((instFlags(inst) & INST_FLAG_CAST_SHADOW_NEAR) == 0u) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVsmFrame f = *(GpuVsmFrame*)pc.vsm_frame_bda;
-    uint* dyn_mask = (uint*)pc.vsm_dynamic_mask_bda;
-
-    float3 rel_c = instBoundsCenterRel(inst, cam);
-    float3 abs_c = rel_c + cam.camera_world_pos.xyz;
-    float r = max(inst.bounds_sphere.w, 0.5) + 0.75; // Conservative skinning/motion margin
-
-    float2 light_c = mul(f.world_to_sun, float4(abs_c, 1.0)).xy;
-    int n = int(f.limits.x);
-
-    [unroll]
+    uint* mask = (uint*)pc.vsm_dynamic_mask_bda;
+    float3 center = instBoundsCenterRel(inst, cam) + cam.camera_world_pos.xyz;
+    float2 xy = mul(f.world_to_sun, float4(center, 1.0)).xy;
+    float r = max(inst.bounds_sphere.w, 0.5) + 0.75;
+    bool dynamic = vsmDynamic(inst);
+    uint key = 0u;
+    if (!dynamic) {
+        key = mixCaster(i ^ inst.assembly_transform_offset);
+        if (inst.assembly_transform_count == 0u) {
+            key ^= meshRevision(cam, inst.mesh_idx);
+        } else {
+            for (uint p = 0u; p < inst.assembly_transform_count; ++p) {
+                GpuAssemblyPart part = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[inst.assembly_transform_offset + p];
+                key = mixCaster(key ^ meshRevision(cam, part.part_mesh_idx));
+            }
+        }
+        uint4 a = asuint(inst.model_row0);
+        uint4 b = asuint(inst.model_row1);
+        uint4 c = asuint(inst.model_row2);
+        [unroll] for (uint j = 0u; j < 4u; ++j) {
+            key = mixCaster(key ^ a[j]);
+            key = mixCaster(key ^ b[j]);
+            key = mixCaster(key ^ c[j]);
+        }
+    }
     for (uint l = 0u; l < VSM_LEVELS; ++l) {
-        float pw = max(vsmPageWidth(f, l), 1.0);
-        float2 p_min = (light_c - float2(r, r)) / pw - float2(f.levels[l].xy);
-        float2 p_max = (light_c + float2(r, r)) / pw - float2(f.levels[l].xy);
-        int2 lo = max(int2(floor(p_min)), int2(0, 0));
-        int2 hi = min(int2(floor(p_max)), int2(n - 1, n - 1));
-        if (lo.x > hi.x || lo.y > hi.y) continue;
-
-        for (int py = lo.y; py <= hi.y; ++py) {
-            for (int px = lo.x; px <= hi.x; ++px) {
-                uint vid = l * uint(n * n) + uint(py) * uint(n) + uint(px);
-                InterlockedOr(dyn_mask[vid / 32u], 1u << (vid % 32u));
+        uint64_t coverage = vsmCoverage(f, l, xy, r);
+        for (uint part = 0u; part < 2u; ++part) {
+            uint bits = uint(coverage >> (32u * part));
+            if (bits == 0u) continue;
+            uint word = 2u * l + part;
+            if (dynamic) {
+                InterlockedOr(mask[word], bits);
+            } else {
+                while (bits != 0u) {
+                    uint vid = word * 32u + firstbitlow(bits);
+                    InterlockedAdd(mask[10u + vid * 2u], key);
+                    InterlockedXor(mask[11u + vid * 2u], mixCaster(key));
+                    bits &= bits - 1u;
+                }
             }
         }
     }

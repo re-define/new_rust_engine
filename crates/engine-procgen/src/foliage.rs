@@ -119,7 +119,10 @@ pub struct GeneratedFoliageAssembly {
 
 impl GeneratedFoliageAssembly {
     pub fn unique_triangles(&self) -> u32 {
-        self.part_meshes.iter().map(|m| (m.indices.len() / 3) as u32).sum()
+        self.part_meshes
+            .iter()
+            .map(|m| (m.indices.len() / 3) as u32)
+            .sum()
     }
 
     pub fn effective_triangles(&self) -> u32 {
@@ -141,7 +144,10 @@ impl Rng {
         Self(seed ^ 0x9e37_79b9_7f4a_7c15)
     }
     fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32)
     }
     fn range(&mut self, lo: f32, hi: f32) -> f32 {
@@ -166,18 +172,37 @@ impl MeshAcc {
         }
     }
 
-    fn push_tri(&mut self, a: Vec3, b: Vec3, c: Vec3, uv_a: [f32; 2], uv_b: [f32; 2], uv_c: [f32; 2]) {
+    fn push_tri(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        c: Vec3,
+        uv_a: [f32; 2],
+        uv_b: [f32; 2],
+        uv_c: [f32; 2],
+    ) {
         let n = (b - a).cross(c - a).normalize_or_zero();
-        let n = if n.length_squared() < 1e-6 { Vec3::Y } else { n };
+        let n = if n.length_squared() < 1e-6 {
+            Vec3::Y
+        } else {
+            n
+        };
         let base = self.positions.len() as u32;
-        self.positions.extend_from_slice(&[a.to_array(), b.to_array(), c.to_array()]);
+        self.positions
+            .extend_from_slice(&[a.to_array(), b.to_array(), c.to_array()]);
         self.normals.extend_from_slice(&[n.to_array(); 3]);
         self.uvs.extend_from_slice(&[uv_a, uv_b, uv_c]);
         self.indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
 
     /// Extrude a smooth curved tapered tubular branch segment along a list of `(center, radius, tangent)` rings.
-    fn push_tube(&mut self, rings: &[(Vec3, f32, Vec3)], sides: usize, height_ref: f32, flute_amp: f32) {
+    fn push_tube(
+        &mut self,
+        rings: &[(Vec3, f32, Vec3)],
+        sides: usize,
+        height_ref: f32,
+        flute_amp: f32,
+    ) {
         if rings.len() < 2 {
             return;
         }
@@ -188,7 +213,13 @@ impl MeshAcc {
             let right = t.cross(up).normalize_or_zero();
             let fwd = right.cross(t).normalize_or_zero();
             let yn = (center.y / height_ref.max(1.0)).clamp(0.0, 1.0);
-            let root_flare = if ri == 0 { 1.48 } else if ri == 1 { 1.15 } else { 1.0 };
+            let root_flare = if ri == 0 {
+                1.48
+            } else if ri == 1 {
+                1.15
+            } else {
+                1.0
+            };
             for s in 0..sides {
                 let a = (s as f32 / sides as f32) * TAU;
                 let flute = 1.0 + flute_amp * (a * 5.0 + ri as f32 * 0.4).sin() * (1.0 - yn);
@@ -206,7 +237,14 @@ impl MeshAcc {
             let r1 = base_start + (ri as u32 + 1) * stride;
             for s in 0..sides as u32 {
                 let ns = (s + 1) % stride;
-                self.indices.extend_from_slice(&[r0 + s, r0 + ns, r1 + ns, r0 + s, r1 + ns, r1 + s]);
+                self.indices.extend_from_slice(&[
+                    r0 + s,
+                    r0 + ns,
+                    r1 + ns,
+                    r0 + s,
+                    r1 + ns,
+                    r1 + s,
+                ]);
             }
         }
     }
@@ -239,7 +277,11 @@ impl MeshAcc {
             let loft = (up * 0.42 + side * (ang.sin() * 0.25)) * (width * 0.65);
             let p_l = mid - lat + loft;
             let p_r = mid + lat + loft;
-            let uv_top = if up.y > 0.25 && fin == 0 { uv_tip } else { [(ao * 0.96).clamp(0.24, 1.0), 0.50] };
+            let uv_top = if up.y > 0.25 && fin == 0 {
+                uv_tip
+            } else {
+                [(ao * 0.96).clamp(0.24, 1.0), 0.50]
+            };
             self.push_tri(origin, p_r, tip, uv_root, uv_top, uv_tip);
             self.push_tri(origin, tip, p_l, uv_root, uv_tip, uv_top);
         }
@@ -325,10 +367,14 @@ pub fn generate_high_precision_tree(recipe: &FoliageRecipe) -> GeneratedFoliageA
         let profile = match recipe.species {
             TreeSpecies::AlpineSpruce => (1.0 - wf * 0.86).powf(0.85),
             TreeSpecies::SubalpineFir => (1.0 - wf * 0.90).powf(1.10),
-            TreeSpecies::ScotsPine => (0.45 + 0.55 * (wf * std::f32::consts::PI).sin()) * (1.0 - wf * 0.42),
+            TreeSpecies::ScotsPine => {
+                (0.45 + 0.55 * (wf * std::f32::consts::PI).sin()) * (1.0 - wf * 0.42)
+            }
             TreeSpecies::NordicBirch => 0.35 + 0.75 * (wf * std::f32::consts::PI).sin(),
         };
-        let b_count = ((recipe.branches_per_whorl as f32) * (1.0 - wf * 0.42)).round().max(3.0) as usize;
+        let b_count = ((recipe.branches_per_whorl as f32) * (1.0 - wf * 0.42))
+            .round()
+            .max(3.0) as usize;
         phi_acc += GOLDEN_ANGLE;
 
         for bi in 0..b_count {
@@ -354,7 +400,9 @@ pub fn generate_high_precision_tree(recipe: &FoliageRecipe) -> GeneratedFoliageA
             wood.push_tube(&b_rings, 5, h, 0.0);
 
             // Secondary lateral shoots + true 3D V-folded needle frond clusters along the primary bough!
-            let shoots = ((recipe.shoots_per_branch as f32) * (0.55 + 0.45 * profile)).round().max(2.0) as usize;
+            let shoots = ((recipe.shoots_per_branch as f32) * (0.55 + 0.45 * profile))
+                .round()
+                .max(2.0) as usize;
             let lateral = Vec3::new(-az.sin(), 0.0, az.cos());
             for sh in 0..shoots {
                 let sf = 0.28 + (sh as f32 / shoots.max(1) as f32) * 0.72;
@@ -367,7 +415,9 @@ pub fn generate_high_precision_tree(recipe: &FoliageRecipe) -> GeneratedFoliageA
                 // Volumetric AO: interior trunk joints shaded (~0.32), upper sunlit tips bright (~0.98)!
                 let ao = (0.30 + 0.36 * trunk_f + 0.34 * sf).clamp(0.26, 1.0);
                 let snow_cls = if recipe.snow_dusting > 0.02 && trunk_f > 0.35 {
-                    let s_amt = recipe.snow_dusting * ((trunk_f - 0.25) / 0.75).clamp(0.0, 1.0) * (0.4 + 0.6 * sf);
+                    let s_amt = recipe.snow_dusting
+                        * ((trunk_f - 0.25) / 0.75).clamp(0.0, 1.0)
+                        * (0.4 + 0.6 * sf);
                     0.50 + s_amt * 0.48
                 } else {
                     0.50
@@ -376,7 +426,10 @@ pub fn generate_high_precision_tree(recipe: &FoliageRecipe) -> GeneratedFoliageA
                 let frond_len = (b_len * 0.34 * (1.12 - sf * 0.35)).clamp(0.45, 2.2);
                 let frond_w = (frond_len * 0.38).clamp(0.18, 0.85);
                 for side_sign in [-1.0f32, 1.0] {
-                    let f_dir = (b_tan * 0.72 + lateral * (side_sign * 0.62) + Vec3::Y * rng.range(-0.18, 0.28)).normalize();
+                    let f_dir = (b_tan * 0.72
+                        + lateral * (side_sign * 0.62)
+                        + Vec3::Y * rng.range(-0.18, 0.28))
+                    .normalize();
                     canopy.push_needle_frond(b_pt, f_dir, frond_len, frond_w, ao, snow_cls);
                 }
             }
@@ -401,7 +454,14 @@ pub fn generate_high_precision_tree(recipe: &FoliageRecipe) -> GeneratedFoliageA
     for k in 0..4usize {
         let a = k as f32 * (TAU * 0.25) + 0.3;
         let dir = Vec3::new(a.cos() * 0.24, 1.0, a.sin() * 0.24).normalize();
-        canopy.push_needle_frond(apex, dir, (h * 0.11).clamp(0.6, 2.2), (h * 0.038).clamp(0.22, 0.75), 0.96, 0.50 + recipe.snow_dusting * 0.48);
+        canopy.push_needle_frond(
+            apex,
+            dir,
+            (h * 0.11).clamp(0.6, 2.2),
+            (h * 0.038).clamp(0.22, 0.75),
+            0.96,
+            0.50 + recipe.snow_dusting * 0.48,
+        );
     }
 
     // Merge wood + canopy into unified single-mesh skeletal asset while keeping separated meshes too!
@@ -417,7 +477,9 @@ pub fn generate_high_precision_tree(recipe: &FoliageRecipe) -> GeneratedFoliageA
     unified.positions.extend_from_slice(&canopy.positions);
     unified.normals.extend_from_slice(&canopy.normals);
     unified.uvs.extend_from_slice(&canopy.uvs);
-    unified.indices.extend(canopy.indices.iter().map(|&i| i + c_off));
+    unified
+        .indices
+        .extend(canopy.indices.iter().map(|&i| i + c_off));
 
     let mut wood_mesh = wood.finish(&format!("{}_wood", recipe.name));
     let mut canopy_mesh = canopy.finish(&format!("{}_canopy", recipe.name));
@@ -426,7 +488,8 @@ pub fn generate_high_precision_tree(recipe: &FoliageRecipe) -> GeneratedFoliageA
     skin_foliage_mesh(&mut wood_mesh);
     skin_foliage_mesh(&mut canopy_mesh);
 
-    let (bark_albedo, bark_normal, bark_orm) = generate_bark_pbr_textures(&recipe.name, 256, recipe.seed);
+    let (bark_albedo, bark_normal, bark_orm) =
+        generate_bark_pbr_textures(&recipe.name, 256, recipe.seed);
 
     GeneratedFoliageAsset {
         unified_mesh,
@@ -452,7 +515,8 @@ pub fn generate_bark_pbr_textures(
             let u = x as f32 / s as f32;
             let v = y as f32 / s as f32;
             // Periodic vertical bark ridges + horizontal scale plates
-            let ridge1 = ((u * 14.0 * TAU + (v * 3.0 * TAU + phase).sin() * 1.4).sin() * 0.5 + 0.5).powf(0.65);
+            let ridge1 = ((u * 14.0 * TAU + (v * 3.0 * TAU + phase).sin() * 1.4).sin() * 0.5 + 0.5)
+                .powf(0.65);
             let ridge2 = ((u * 29.0 * TAU - (v * 7.0 * TAU).cos() * 0.9).sin() * 0.5 + 0.5) * 0.35;
             let plate = ((v * 18.0 * TAU + (u * 9.0 * TAU).sin()).sin() * 0.5 + 0.5) * 0.25;
             hmap[y * s + x] = (ridge1 * 0.65 + ridge2 + plate * 0.4).clamp(0.0, 1.0);
@@ -492,9 +556,27 @@ pub fn generate_bark_pbr_textures(
         }
     }
     (
-        TextureAsset { name: format!("{prefix}_bark_alb"), width: s as u32, height: s as u32, srgb: true, rgba8: alb },
-        TextureAsset { name: format!("{prefix}_bark_nor"), width: s as u32, height: s as u32, srgb: false, rgba8: nrm },
-        TextureAsset { name: format!("{prefix}_bark_orm"), width: s as u32, height: s as u32, srgb: false, rgba8: orm },
+        TextureAsset {
+            name: format!("{prefix}_bark_alb"),
+            width: s as u32,
+            height: s as u32,
+            srgb: true,
+            rgba8: alb,
+        },
+        TextureAsset {
+            name: format!("{prefix}_bark_nor"),
+            width: s as u32,
+            height: s as u32,
+            srgb: false,
+            rgba8: nrm,
+        },
+        TextureAsset {
+            name: format!("{prefix}_bark_orm"),
+            width: s as u32,
+            height: s as u32,
+            srgb: false,
+            rgba8: orm,
+        },
     )
 }
 
@@ -537,8 +619,20 @@ pub fn generate_conifer_assembly(recipe: &FoliageRecipe) -> GeneratedFoliageAsse
     part_meshes.push(trunk_mesh);
     let variants = [
         ("bough_low", -recipe.droop, 0.38f32, 0.50f32, 6usize),
-        ("bough_mid", -recipe.droop * 0.45, 0.56f32, 0.50 + recipe.snow_dusting * 0.25, 5usize),
-        ("bough_top", 0.22f32, 0.78f32, 0.50 + recipe.snow_dusting * 0.48, 4usize),
+        (
+            "bough_mid",
+            -recipe.droop * 0.45,
+            0.56f32,
+            0.50 + recipe.snow_dusting * 0.25,
+            5usize,
+        ),
+        (
+            "bough_top",
+            0.22f32,
+            0.78f32,
+            0.50 + recipe.snow_dusting * 0.48,
+            4usize,
+        ),
     ];
     for (label, droop_y, base_ao, snow_cls, shoots) in variants {
         let mut acc = MeshAcc::with_capacity(512, 1536);
@@ -577,7 +671,11 @@ pub fn generate_conifer_assembly(recipe: &FoliageRecipe) -> GeneratedFoliageAsse
         // Bough base `(x == 0)` stays anchored to bone 0 (identity) so `BoneSocketAttachment` locks
         // it cleanly onto its parent trunk bone `pl.bone_index`, while outer needle tips blend smoothly
         // onto a secondary bough bone for gentle independent tip flutter!
-        let max_x = bm.positions.iter().map(|p| p[0].max(0.0)).fold(0.25f32, f32::max);
+        let max_x = bm
+            .positions
+            .iter()
+            .map(|p| p[0].max(0.0))
+            .fold(0.25f32, f32::max);
         bm.joints.reserve(bm.positions.len());
         bm.weights.reserve(bm.positions.len());
         let tip_bone: u16 = match label {

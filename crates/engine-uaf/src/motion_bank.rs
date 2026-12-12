@@ -15,6 +15,8 @@ use std::path::Path;
 pub struct SkeletonBankBinding {
     pub joint_to_bank_bone: Vec<Option<u16>>,
     pub hip_joint_idx: Option<usize>,
+    /// Scale and translation never change for rotation-only animation channels.
+    pub bind_trs: Vec<(Vec3, Vec3)>,
     /// Bind-pose leg segment lengths `[[r_upper, r_lower], [l_upper, l_lower]]` in meters.
     pub leg_bone_lengths: [[f32; 2]; 2],
 }
@@ -74,6 +76,14 @@ impl SkeletonBankBinding {
 
         Self {
             joint_to_bank_bone,
+            bind_trs: skeleton
+                .bind_local_transforms
+                .iter()
+                .map(|m| {
+                    let (scale, _, translation) = m.to_scale_rotation_translation();
+                    (scale, translation)
+                })
+                .collect(),
             hip_joint_idx,
             leg_bone_lengths,
         }
@@ -119,25 +129,26 @@ impl MirrorBoneTable {
         let mut is_swapped = vec![false; n];
         let lower_names: Vec<String> = bone_names.iter().map(|s| s.to_ascii_lowercase()).collect();
 
-        for i in 0..n {
-            let name = &lower_names[i];
+        let mut indices = HashMap::with_capacity(n);
+        for (idx, name) in lower_names.iter().enumerate() {
+            indices.entry(name.as_str()).or_insert(idx);
+        }
+        for (i, name) in lower_names.iter().enumerate() {
             let candidate = if name.contains("left") {
                 Some(name.replacen("left", "right", 1))
             } else if name.contains("right") {
                 Some(name.replacen("right", "left", 1))
-            } else if name.ends_with("_l") {
-                Some(format!("{}_r", &name[..name.len() - 2]))
-            } else if name.ends_with("_r") {
-                Some(format!("{}_l", &name[..name.len() - 2]))
-            } else if name.starts_with("l_") {
-                Some(format!("r_{}", &name[2..]))
-            } else if name.starts_with("r_") {
-                Some(format!("l_{}", &name[2..]))
+            } else if let Some(base) = name.strip_suffix("_l") {
+                Some(format!("{base}_r"))
+            } else if let Some(base) = name.strip_suffix("_r") {
+                Some(format!("{base}_l"))
+            } else if let Some(base) = name.strip_prefix("l_") {
+                Some(format!("r_{base}"))
             } else {
-                None
+                name.strip_prefix("r_").map(|base| format!("l_{base}"))
             };
             if let Some(cand) = candidate
-                && let Some(j) = lower_names.iter().position(|other| other == &cand)
+                && let Some(&j) = indices.get(cand.as_str())
                 && j != i
             {
                 paired_bone[i] = j;
@@ -190,8 +201,10 @@ impl KdNode {
     #[inline]
     fn lower_bound_sq(&self, p: &Point6) -> f32 {
         let mut s = 0.0f32;
-        for i in 0..6 {
-            let d = (self.low[i] - p[i]).max(p[i] - self.high[i]).max(0.0);
+        for (i, &component) in p.iter().enumerate() {
+            let d = (self.low[i] - component)
+                .max(component - self.high[i])
+                .max(0.0);
             s += d * d;
         }
         s
@@ -250,7 +263,8 @@ impl PcaKdTree {
         }
         let q6 = self.project(query);
         let mut best_idx = current_sample.min(samples.len() - 1);
-        let mut best_cost = (self.weighted_dist_sq(query, &samples[best_idx]) - continuing_bias).max(0.0);
+        let mut best_cost =
+            (self.weighted_dist_sq(query, &samples[best_idx]) - continuing_bias).max(0.0);
         let mut evaluated = 1usize;
 
         let mut stack = [0usize; 64];
@@ -484,7 +498,9 @@ pub struct CharacterProfile {
 pub struct MotionBank {
     pub fps: f32,
     pub bone_names: Vec<String>,
-    pub clips: Vec<(Range<usize>, String)>,
+    clips: Vec<(Range<usize>, String)>,
+    clip_by_sample: Vec<usize>,
+    style_ranges: HashMap<String, Range<usize>>,
     pub poses: Vec<MotionPose>,
     pub features: Vec<Feature24>,
     /// Precomputed per-sample cumulative local XZ root travel within each clip (for exact SkewWarp!).
@@ -630,7 +646,9 @@ impl MotionBank {
         let leg_ik_bones = [r_thigh, r_knee, l_thigh, l_knee];
         let leg_ankle_bones = [r_ankle, l_ankle];
 
-        Ok(Self {
+        let mut bank = Self {
+            clip_by_sample: vec![0; poses.len()],
+            style_ranges: HashMap::new(),
             fps,
             bone_names: manifest.bones,
             clips,
@@ -644,7 +662,30 @@ impl MotionBank {
             leg_ankle_bones,
             kd_tree,
             profile,
-        })
+        };
+        // Compile the same prefix policy once, including low-motion fallback.
+        let mut healthy = HashMap::new();
+        for (index, (range, name)) in bank.clips.iter().enumerate() {
+            bank.clip_by_sample[range.clone()].fill(index);
+            let valid = bank.clip_has_active_leg_motion(range.clone());
+            for end in name
+                .match_indices('_')
+                .map(|(i, _)| i)
+                .chain(std::iter::once(name.len()))
+            {
+                let key = &name[..end];
+                let append = |m: &mut HashMap<String, Range<usize>>| {
+                    let r = m.entry(key.to_owned()).or_insert_with(|| range.clone());
+                    r.end = range.end;
+                };
+                append(&mut bank.style_ranges);
+                if valid || key == "idle" {
+                    append(&mut healthy);
+                }
+            }
+        }
+        bank.style_ranges.extend(healthy);
+        Ok(bank)
     }
 
     /// Exact remaining authored root translation over `remaining_s` from `sample_idx` using
@@ -668,45 +709,24 @@ impl MotionBank {
 
     /// Find clip range owning `sample_idx`.
     pub fn clip_range_of(&self, sample_idx: usize) -> Range<usize> {
-        for (r, _) in &self.clips {
-            if r.contains(&sample_idx) {
-                return r.clone();
-            }
-        }
-        0..self.poses.len()
+        self.clip_by_sample
+            .get(sample_idx)
+            .map(|&i| self.clips[i].0.clone())
+            .unwrap_or(0..self.poses.len())
+    }
+
+    pub fn clips(&self) -> &[(Range<usize>, String)] {
+        &self.clips
     }
 
     /// Return the combined contiguous sample range of healthy clips matching `prefix`
     /// (e.g. `"run"`, `"strafe-left"`, `"jog-right"`, `"backward"`, `"idle"`, `"slow-walk"`, `"walk"`, `"start"`, `"stop"`).
     /// Automatically skips degenerate low-motion locomotion clips (such as `run_41`, whose knee swing is < 15 deg).
     pub fn sample_range_by_prefix(&self, prefix: &str) -> Option<Range<usize>> {
-        let is_idle = prefix == "idle";
-        let mut start = usize::MAX;
-        let mut end = 0usize;
-        for (r, name) in &self.clips {
-            if name.starts_with(prefix)
-                && (name.len() == prefix.len() || name.as_bytes()[prefix.len()] == b'_')
-            {
-                if !is_idle && !self.clip_has_active_leg_motion(r.clone()) {
-                    continue;
-                }
-                start = start.min(r.start);
-                end = end.max(r.end);
-            }
-        }
-        if start < end {
-            return Some(start..end);
-        }
-        // Fallback if all matching clips were low-motion
-        for (r, name) in &self.clips {
-            if name.starts_with(prefix)
-                && (name.len() == prefix.len() || name.as_bytes()[prefix.len()] == b'_')
-            {
-                start = start.min(r.start);
-                end = end.max(r.end);
-            }
-        }
-        (start < end).then_some(start..end)
+        self.style_ranges
+            .get(prefix)
+            .filter(|r| !r.is_empty())
+            .cloned()
     }
 
     /// Check that a locomotion clip actually bends its knees dynamically across the cycle

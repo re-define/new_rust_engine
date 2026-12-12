@@ -111,9 +111,7 @@ impl RdgUsage {
     pub fn is_write(self) -> bool {
         matches!(
             self,
-            Self::DepthAttachmentWrite
-                | Self::ComputeStorageWrite
-                | Self::ComputeStorageReadWrite
+            Self::DepthAttachmentWrite | Self::ComputeStorageWrite | Self::ComputeStorageReadWrite
         )
     }
 }
@@ -201,8 +199,7 @@ impl RdgBufferUsage {
             ),
             Self::IndirectAndGraphicsRead => (
                 if is_async {
-                    vk::PipelineStageFlags2::DRAW_INDIRECT
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                    vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER
                 } else {
                     vk::PipelineStageFlags2::DRAW_INDIRECT | gfx_stages
                 },
@@ -906,8 +903,8 @@ impl RdgBuilder {
             let (Some(reg_i), Some((a0, a1))) = (self.images[i].alias, img_lifetime[i]) else {
                 continue;
             };
-            for j in (i + 1)..self.images.len() {
-                let (Some(reg_j), Some((b0, b1))) = (self.images[j].alias, img_lifetime[j]) else {
+            for (j, &lifetime) in img_lifetime.iter().enumerate().skip(i + 1) {
+                let (Some(reg_j), Some((b0, b1))) = (self.images[j].alias, lifetime) else {
                     continue;
                 };
                 if reg_i.overlaps(reg_j) {
@@ -1056,24 +1053,22 @@ impl RdgBuilder {
                     epilogue_read_buffers: vec![],
                 });
             }
-            if gfx_cursor < gfx_indices.len() {
-                if let Some(last_gfx) = batch_plans
+            if gfx_cursor < gfx_indices.len()
+                && let Some(last_gfx) = batch_plans
                     .iter_mut()
                     .rev()
                     .find(|b| b.queue == RhiQueueKind::Graphics)
-                {
-                    last_gfx
-                        .pass_indices
-                        .extend_from_slice(&gfx_indices[gfx_cursor..]);
-                }
+            {
+                last_gfx
+                    .pass_indices
+                    .extend_from_slice(&gfx_indices[gfx_cursor..]);
             }
         }
 
         // -----------------------------------------------------------------------------------------
         // 5. Barrier Synthesis (Per-Mip + Buffers + Read->Read Elision + Aliasing + Split Events!)
         // -----------------------------------------------------------------------------------------
-        let mut surviving_opt: Vec<Option<RdgPassNode>> =
-            surviving.into_iter().map(Some).collect();
+        let mut surviving_opt: Vec<Option<RdgPassNode>> = surviving.into_iter().map(Some).collect();
         let mut generated_image_barriers = 0usize;
         let mut generated_buffer_barriers = 0usize;
         let mut generated_aliasing_barriers = 0usize;
@@ -1104,7 +1099,8 @@ impl RdgBuilder {
             let num_local = bplan.pass_indices.len();
             let mut local_compiled: Vec<CompiledPassSubmit> = Vec::with_capacity(num_local);
             let mut epilogue_split_sets: Vec<Vec<(u32, BarrierPlan)>> = vec![Vec::new(); num_local];
-            let mut prologue_split_waits: Vec<Vec<(u32, BarrierPlan)>> = vec![Vec::new(); num_local];
+            let mut prologue_split_waits: Vec<Vec<(u32, BarrierPlan)>> =
+                vec![Vec::new(); num_local];
             // Coalesce all Split Barrier resources sharing the same `(prod_pos, local_pos)` into 1 `VkEvent`!
             let mut split_pair_event: HashMap<(usize, usize), u32> = HashMap::new();
             let mut next_event_idx: u32 = 0;
@@ -1185,137 +1181,140 @@ impl RdgBuilder {
                             .iter()
                             .all(|s| *s == self.images[img_idx].mips[0]);
 
-                    let mut emit_img_transition = |sub: &mut SubresourceTrack,
-                                               base_mip: u32,
-                                               mip_count: u32,
-                                               img_handle: vk::Image,
-                                               aspect: vk::ImageAspectFlags,
-                                               barriers: &mut BarrierPlan,
-                                               epilogue_sets: &mut [Vec<(u32, BarrierPlan)>],
-                                               prologue_waits: &mut [Vec<(u32, BarrierPlan)>],
-                                               next_ev: &mut u32,
-                                               img_bar_cnt: &mut usize,
-                                               rr_saved: &mut usize,
-                                               split_cnt: &mut usize| {
-                        // Same-queue consecutive batches (e.g. Graphics Batch 0 -> Graphics Batch 2 across a Fork)
-                        // have NO semaphore between them, so barriers must still reference `sub.stage/access`!
-                        // Opposite-queue transitions have a Timeline Semaphore guaranteeing memory visibility.
-                        let same_batch = sub.last_batch_idx == Some(b_idx);
-                        let same_queue = sub.last_queue == queue;
-                        let already_visible = !sub.ever_written
-                            || !same_queue
-                            || (sub.visible_stages.contains(dst_stage)
-                                && sub.visible_accesses.contains(dst_access));
-                        if sub.layout == dst_layout
-                            && !sub.last_was_write
-                            && !a.usage.is_write()
-                            && already_visible
-                        {
-                            // Pure Read->Read in identical layout with already-visible cache scope: ZERO barrier!
-                            *rr_saved += 1;
-                            if same_queue && sub.last_batch_idx.is_some() {
-                                sub.stage |= dst_stage;
-                                sub.access |= dst_access;
+                    let mut emit_img_transition =
+                        |sub: &mut SubresourceTrack,
+                         base_mip: u32,
+                         mip_count: u32,
+                         img_handle: vk::Image,
+                         aspect: vk::ImageAspectFlags,
+                         barriers: &mut BarrierPlan,
+                         epilogue_sets: &mut [Vec<(u32, BarrierPlan)>],
+                         prologue_waits: &mut [Vec<(u32, BarrierPlan)>],
+                         next_ev: &mut u32,
+                         img_bar_cnt: &mut usize,
+                         rr_saved: &mut usize,
+                         split_cnt: &mut usize| {
+                            // Same-queue consecutive batches (e.g. Graphics Batch 0 -> Graphics Batch 2 across a Fork)
+                            // have NO semaphore between them, so barriers must still reference `sub.stage/access`!
+                            // Opposite-queue transitions have a Timeline Semaphore guaranteeing memory visibility.
+                            let same_batch = sub.last_batch_idx == Some(b_idx);
+                            let same_queue = sub.last_queue == queue;
+                            let already_visible = !sub.ever_written
+                                || !same_queue
+                                || (sub.visible_stages.contains(dst_stage)
+                                    && sub.visible_accesses.contains(dst_access));
+                            if sub.layout == dst_layout
+                                && !sub.last_was_write
+                                && !a.usage.is_write()
+                                && already_visible
+                            {
+                                // Pure Read->Read in identical layout with already-visible cache scope: ZERO barrier!
+                                *rr_saved += 1;
+                                if same_queue && sub.last_batch_idx.is_some() {
+                                    sub.stage |= dst_stage;
+                                    sub.access |= dst_access;
+                                } else {
+                                    sub.stage = dst_stage;
+                                    sub.access = dst_access;
+                                }
+                                sub.visible_stages |= dst_stage;
+                                sub.visible_accesses |= dst_access;
+                                sub.last_pass_in_batch = Some(local_pos);
+                                sub.last_batch_idx = Some(b_idx);
+                                sub.last_queue = queue;
+                                return;
+                            }
+
+                            let (src_stage, src_access) =
+                                if !same_queue && sub.last_batch_idx.is_some() {
+                                    // Cross-queue: Timeline Semaphore already made writes visible!
+                                    (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE)
+                                } else if sub.last_was_write {
+                                    (sub.stage, sub.access)
+                                } else {
+                                    // WAR or initial UNDEFINED transition: execution dependency only
+                                    (sub.stage, vk::AccessFlags2::NONE)
+                                };
+
+                            let desc = ImageBarrierDesc {
+                                image: img_handle,
+                                aspect,
+                                base_mip,
+                                mip_count,
+                                base_layer: 0,
+                                layer_count: vk::REMAINING_ARRAY_LAYERS,
+                                src_stage,
+                                src_access,
+                                dst_stage,
+                                dst_access,
+                                old_layout: sub.layout,
+                                new_layout: dst_layout,
+                            };
+
+                            // Promote distant same-batch RAW barriers (`local_pos >= prod + 2`) to coalesced Split Events!
+                            let can_split = self.enable_split_barriers
+                                && same_batch
+                                && sub.last_was_write
+                                && sub.layout != vk::ImageLayout::UNDEFINED
+                                && src_stage != vk::PipelineStageFlags2::TOP_OF_PIPE
+                                && matches!(sub.last_pass_in_batch, Some(p) if local_pos >= p + 2)
+                                && (split_pair_event
+                                    .contains_key(&(sub.last_pass_in_batch.unwrap(), local_pos))
+                                    || (*next_ev as usize) < MAX_SPLIT_BARRIER_EVENTS);
+
+                            if can_split {
+                                let prod_pos = sub.last_pass_in_batch.unwrap();
+                                if let Some(&ev) = split_pair_event.get(&(prod_pos, local_pos)) {
+                                    if let Some((_, plan)) =
+                                        epilogue_sets[prod_pos].iter_mut().find(|(e, _)| *e == ev)
+                                    {
+                                        plan.image_barriers.push(desc);
+                                    }
+                                    if let Some((_, plan)) =
+                                        prologue_waits[local_pos].iter_mut().find(|(e, _)| *e == ev)
+                                    {
+                                        plan.image_barriers.push(desc);
+                                    }
+                                } else {
+                                    let ev = *next_ev;
+                                    *next_ev += 1;
+                                    split_pair_event.insert((prod_pos, local_pos), ev);
+                                    let mut sp = BarrierPlan::default();
+                                    sp.image_barriers.push(desc);
+                                    epilogue_sets[prod_pos].push((ev, sp.clone()));
+                                    prologue_waits[local_pos].push((ev, sp));
+                                    *split_cnt += 1;
+                                }
+                                *img_bar_cnt += 1;
                             } else {
+                                barriers.image_barriers.push(desc);
+                                *img_bar_cnt += 1;
+                            }
+
+                            sub.layout = dst_layout;
+                            if a.usage.is_write() {
                                 sub.stage = dst_stage;
                                 sub.access = dst_access;
+                                sub.ever_written = true;
+                                sub.visible_stages = vk::PipelineStageFlags2::NONE;
+                                sub.visible_accesses = vk::AccessFlags2::NONE;
+                            } else {
+                                if !sub.last_was_write && same_queue && sub.last_batch_idx.is_some()
+                                {
+                                    sub.stage |= dst_stage;
+                                    sub.access |= dst_access;
+                                } else {
+                                    sub.stage = dst_stage;
+                                    sub.access = dst_access;
+                                }
+                                sub.visible_stages |= dst_stage;
+                                sub.visible_accesses |= dst_access;
                             }
-                            sub.visible_stages |= dst_stage;
-                            sub.visible_accesses |= dst_access;
+                            sub.last_was_write = a.usage.is_write();
                             sub.last_pass_in_batch = Some(local_pos);
                             sub.last_batch_idx = Some(b_idx);
                             sub.last_queue = queue;
-                            return;
-                        }
-
-                        let (src_stage, src_access) = if !same_queue && sub.last_batch_idx.is_some()
-                        {
-                            // Cross-queue: Timeline Semaphore already made writes visible!
-                            (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE)
-                        } else if sub.last_was_write {
-                            (sub.stage, sub.access)
-                        } else {
-                            // WAR or initial UNDEFINED transition: execution dependency only
-                            (sub.stage, vk::AccessFlags2::NONE)
                         };
-
-                        let desc = ImageBarrierDesc {
-                            image: img_handle,
-                            aspect,
-                            base_mip,
-                            mip_count,
-                            base_layer: 0,
-                            layer_count: vk::REMAINING_ARRAY_LAYERS,
-                            src_stage,
-                            src_access,
-                            dst_stage,
-                            dst_access,
-                            old_layout: sub.layout,
-                            new_layout: dst_layout,
-                        };
-
-                        // Promote distant same-batch RAW barriers (`local_pos >= prod + 2`) to coalesced Split Events!
-                        let can_split = self.enable_split_barriers
-                            && same_batch
-                            && sub.last_was_write
-                            && sub.layout != vk::ImageLayout::UNDEFINED
-                            && src_stage != vk::PipelineStageFlags2::TOP_OF_PIPE
-                            && matches!(sub.last_pass_in_batch, Some(p) if local_pos >= p + 2)
-                            && (split_pair_event.contains_key(&(sub.last_pass_in_batch.unwrap(), local_pos))
-                                || (*next_ev as usize) < MAX_SPLIT_BARRIER_EVENTS);
-
-                        if can_split {
-                            let prod_pos = sub.last_pass_in_batch.unwrap();
-                            if let Some(&ev) = split_pair_event.get(&(prod_pos, local_pos)) {
-                                if let Some((_, plan)) =
-                                    epilogue_sets[prod_pos].iter_mut().find(|(e, _)| *e == ev)
-                                {
-                                    plan.image_barriers.push(desc);
-                                }
-                                if let Some((_, plan)) =
-                                    prologue_waits[local_pos].iter_mut().find(|(e, _)| *e == ev)
-                                {
-                                    plan.image_barriers.push(desc);
-                                }
-                            } else {
-                                let ev = *next_ev;
-                                *next_ev += 1;
-                                split_pair_event.insert((prod_pos, local_pos), ev);
-                                let mut sp = BarrierPlan::default();
-                                sp.image_barriers.push(desc);
-                                epilogue_sets[prod_pos].push((ev, sp.clone()));
-                                prologue_waits[local_pos].push((ev, sp));
-                                *split_cnt += 1;
-                            }
-                            *img_bar_cnt += 1;
-                        } else {
-                            barriers.image_barriers.push(desc);
-                            *img_bar_cnt += 1;
-                        }
-
-                        sub.layout = dst_layout;
-                        if a.usage.is_write() {
-                            sub.stage = dst_stage;
-                            sub.access = dst_access;
-                            sub.ever_written = true;
-                            sub.visible_stages = vk::PipelineStageFlags2::NONE;
-                            sub.visible_accesses = vk::AccessFlags2::NONE;
-                        } else {
-                            if !sub.last_was_write && same_queue && sub.last_batch_idx.is_some() {
-                                sub.stage |= dst_stage;
-                                sub.access |= dst_access;
-                            } else {
-                                sub.stage = dst_stage;
-                                sub.access = dst_access;
-                            }
-                            sub.visible_stages |= dst_stage;
-                            sub.visible_accesses |= dst_access;
-                        }
-                        sub.last_was_write = a.usage.is_write();
-                        sub.last_pass_in_batch = Some(local_pos);
-                        sub.last_batch_idx = Some(b_idx);
-                        sub.last_queue = queue;
-                    };
 
                     let img_handle = self.images[img_idx].res.image;
                     let aspect = self.images[img_idx].res.aspect;
@@ -1456,7 +1455,7 @@ impl RdgBuilder {
                         rendering,
                         secondary_cmds,
                     } => CompiledPassSubmit::GraphicsSecondary {
-                        name: pass.name,
+                        name: pass.name.into(),
                         barriers,
                         rendering,
                         secondary_cmds,
@@ -1533,6 +1532,7 @@ impl RdgBuilder {
                 // passes when there are zero barriers between them and attachments match with `LOAD`!
                 let merged = if queue == RhiQueueKind::Graphics
                     && let CompiledPassSubmit::GraphicsSecondary {
+                        name: ref cur_name,
                         barriers: ref cur_bar,
                         rendering: ref cur_ren,
                         secondary_cmds: ref cur_cmds,
@@ -1540,6 +1540,7 @@ impl RdgBuilder {
                     } = pass_cmd
                     && cur_bar.is_empty()
                     && let Some(CompiledPassSubmit::GraphicsSecondary {
+                        name: prev_name,
                         rendering: prev_ren,
                         secondary_cmds: prev_cmds,
                         ..
@@ -1558,6 +1559,8 @@ impl RdgBuilder {
                     {
                         dst_dep.store_op = src_dep.store_op;
                     }
+                    prev_name.to_mut().push_str(" + ");
+                    prev_name.to_mut().push_str(cur_name);
                     prev_cmds.extend_from_slice(cur_cmds);
                     merged_render_passes += 1;
                     true
@@ -1841,10 +1844,7 @@ fn can_merge_dynamic_rendering(
         return false;
     }
     for (a, b) in prev.color_attachments.iter().zip(&next.color_attachments) {
-        if a.view != b.view
-            || a.layout != b.layout
-            || b.load_op != vk::AttachmentLoadOp::LOAD
-        {
+        if a.view != b.view || a.layout != b.layout || b.load_op != vk::AttachmentLoadOp::LOAD {
             return false;
         }
     }
@@ -2010,7 +2010,10 @@ mod tests {
         rdg.mark_external_output_with_usage(bloom, RdgUsage::TransferSrc);
 
         let (_pkt, rep) = rdg.compile(1, vec![]);
-        assert_eq!(rep.culled_dead_passes, 1, "dead buffer producer must be culled");
+        assert_eq!(
+            rep.culled_dead_passes, 1,
+            "dead buffer producer must be culled"
+        );
         assert_eq!(rep.executed_passes, 4);
         assert_eq!(
             rep.generated_buffer_barriers, 1,
@@ -2121,7 +2124,10 @@ mod tests {
 
         let (pkt, rep) = rdg.compile(1, vec![]);
         assert_eq!(rep.async_compute_passes, 1);
-        assert_eq!(rep.submit_batches, 4, "Fork Gfx + AsyncCompute + Overlap Shadow Gfx + Join Gfx");
+        assert_eq!(
+            rep.submit_batches, 4,
+            "Fork Gfx + AsyncCompute + Overlap Shadow Gfx + Join Gfx"
+        );
         assert_eq!(pkt.batches[1].queue, RhiQueueKind::AsyncCompute);
         assert_eq!(pkt.batches[1].wait_batches[0].0, 0);
         assert_eq!(pkt.batches[3].wait_batches[0].0, 1);
@@ -2129,6 +2135,32 @@ mod tests {
             rep.generated_aliasing_barriers, 1,
             "expected automatic MemoryBarrier2 aliasing handoff from gbuf -> hdr"
         );
+    }
+
+    #[test]
+    fn merged_gpu_scope_preserves_all_executed_names() {
+        let mut rdg = RdgBuilder::new();
+        for (name, pinned) in [("first", true), ("unused", false), ("second", true)] {
+            rdg.add_pass(
+                name,
+                vec![],
+                RdgPassKind::GraphicsSecondary {
+                    rendering: DynamicRenderingPassDesc {
+                        render_area: vk::Rect2D::default(),
+                        color_attachments: Vec::new(),
+                        depth_attachment: None,
+                    },
+                    secondary_cmds: Vec::new(),
+                },
+                pinned,
+            );
+        }
+        let (packet, report) = rdg.compile(1, vec![]);
+        assert_eq!(report.merged_render_passes, 1);
+        assert!(matches!(
+            &packet.batches[0].passes[..],
+            [CompiledPassSubmit::GraphicsSecondary { name, .. }] if name == "first + second"
+        ));
     }
 
     #[test]
@@ -2176,6 +2208,9 @@ mod tests {
         rdg.mark_external_output(out);
 
         let (_pkt, rep) = rdg.compile(1, vec![]);
-        assert_eq!(rep.split_barrier_events, 1, "a's P0->P2 RAW barrier should split across P1!");
+        assert_eq!(
+            rep.split_barrier_events, 1,
+            "a's P0->P2 RAW barrier should split across P1!"
+        );
     }
 }

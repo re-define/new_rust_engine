@@ -13,7 +13,6 @@ use engine_core::EntityId;
 use engine_jobs::WorkerPool;
 use engine_mover::{RootMotionDelta, TrajectoryPrediction};
 use glam::{DVec3, Mat4, Quat, Vec3};
-use std::collections::HashMap;
 
 /// Physics feedback injected into UAF via Data Interface on Frame N+1.
 #[derive(Clone, Copy, Debug, Default)]
@@ -87,10 +86,17 @@ pub struct UafInstance {
     pub last_root_motion: RootMotionDelta,
     pub last_search_cost: f32,
     pub last_kd_evaluated: usize,
+    pub palette: Vec<Mat4>,
+    cadence: PoseCadence,
 }
 
 impl UafInstance {
-    pub fn new(entity: EntityId, bone_count: usize, phase_offset: f32, upper_body_overlay: bool) -> Self {
+    pub fn new(
+        entity: EntityId,
+        bone_count: usize,
+        phase_offset: f32,
+        upper_body_overlay: bool,
+    ) -> Self {
         Self {
             entity,
             current_sample: 0,
@@ -119,6 +125,8 @@ impl UafInstance {
             last_root_motion: RootMotionDelta::default(),
             last_search_cost: 0.0,
             last_kd_evaluated: 0,
+            palette: Vec::new(),
+            cadence: PoseCadence::default(),
         }
     }
 
@@ -182,7 +190,7 @@ impl MotionMatchingTrait {
             return;
         }
         let target_pose = &bank.poses[target_idx];
-        let next_idx = (target_idx + 1).min(bank.poses.len() - 1);
+        let next_idx = (target_idx + 1).min(bank.clip_range_of(target_idx).end - 1);
         let target_next = &bank.poses[next_idx];
         let inv_dt = 1.0 / inst.prev_dt.max(1.0 / 120.0);
         let bank_fps = bank.fps.max(1.0);
@@ -198,11 +206,11 @@ impl MotionMatchingTrait {
             inst.hermite_rot_v0.resize(n, Vec3::ZERO);
         }
         for i in 0..n {
-            let x0 = quat_delta_axis_angle(inst.current_pose.rotations[i], target_pose.rotations[i]);
-            let src_vel = quat_delta_axis_angle(
-                inst.current_pose.rotations[i],
-                inst.prev_pose.rotations[i],
-            ) * inv_dt;
+            let x0 =
+                quat_delta_axis_angle(inst.current_pose.rotations[i], target_pose.rotations[i]);
+            let src_vel =
+                quat_delta_axis_angle(inst.current_pose.rotations[i], inst.prev_pose.rotations[i])
+                    * inv_dt;
             let dst_vel = quat_delta_axis_angle(target_next.rotations[i], target_pose.rotations[i])
                 * bank_fps;
             // Clamp relative velocity to guarantee zero Cubic Hermite overshoot (`|v0| * D <= 2.5 * |x0|`)
@@ -233,7 +241,7 @@ impl MotionMatchingTrait {
         let start = style_range.start.min(max_len.saturating_sub(1));
         let end = style_range.end.min(max_len);
         let mut safe_windows: Vec<std::ops::Range<usize>> = Vec::new();
-        for (cr, _) in &bank.clips {
+        for (cr, _) in bank.clips() {
             let cs = cr.start.max(start);
             let ce = cr.end.min(end);
             if ce <= cs {
@@ -261,11 +269,7 @@ impl MotionMatchingTrait {
         safe_windows[0].start
     }
 
-    fn build_query_feature(
-        bank: &MotionBank,
-        ctx: &UafEvalContext,
-        cur_idx: usize,
-    ) -> Feature24 {
+    fn build_query_feature(bank: &MotionBank, ctx: &UafEvalContext, cur_idx: usize) -> Feature24 {
         let cur_pose = &bank.poses[cur_idx.min(bank.poses.len() - 1)];
         let mut query: Feature24 = cur_pose.features;
         for (k, pt) in ctx.trajectory.points.iter().enumerate() {
@@ -326,17 +330,6 @@ impl AnimTrait for MotionMatchingTrait {
             return;
         }
         let first_tick = inst.clip_time_s == 0.0;
-        // Snapshot previous frame pose BEFORE updating `current_pose` so Cubic Hermite gets exact velocity!
-        inst.prev_pose.hip = inst.current_pose.hip;
-        if inst.prev_pose.rotations.len() != inst.current_pose.rotations.len() {
-            inst.prev_pose.rotations = inst.current_pose.rotations.clone();
-        } else {
-            inst.prev_pose
-                .rotations
-                .copy_from_slice(&inst.current_pose.rotations);
-        }
-        inst.prev_dt = ctx.dt.max(1.0 / 120.0);
-
         // 1. Advance playback continuously at 30 Hz * playback_speed along the active clip!
         let clip_range = bank.clip_range_of(inst.current_sample);
         let frame_adv = ctx.dt * bank.fps * inst.playback_speed.clamp(0.45, 1.85);
@@ -378,7 +371,9 @@ impl AnimTrait for MotionMatchingTrait {
                 inst.current_sample = target_idx;
                 inst.sample_fraction = (inst.phase_offset * 13.7).fract().abs();
                 inst.last_search_cost = 0.0;
-            } else if outside_style && inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s * 0.5 {
+            } else if outside_style
+                && inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s * 0.5
+            {
                 let target_idx = Self::query_in_range(bank, ctx, inst, &style_range, None);
                 Self::cut_with_hermite_inertialization(
                     bank,
@@ -391,7 +386,7 @@ impl AnimTrait for MotionMatchingTrait {
             && inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s
         {
             // 3. Free-form 24D->6D PCA KD-Tree Motion Matching with PoseReselectHistory
-            inst.search_cooldown_s = self.search_interval_s;
+            inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.0);
             let cur_idx = inst.current_sample.min(bank.poses.len() - 1);
             let query = Self::build_query_feature(bank, ctx, cur_idx);
             if let Some(tree) = bank.kd_tree.as_ref() {
@@ -432,20 +427,29 @@ impl AnimTrait for MotionMatchingTrait {
         let pb = &bank.poses[b];
         let t = inst.sample_fraction.clamp(0.0, 1.0);
 
+        // Preserve both historical poses until a possible inertialized cut has consumed
+        // their velocity. Swap the two buffers only when the new pose is ready to write.
+        std::mem::swap(&mut inst.current_pose, &mut inst.prev_pose);
+        inst.prev_dt = ctx.dt.max(1.0 / 120.0);
         inst.current_pose.hip = pa.hip.lerp(pb.hip, t);
-        let n = inst.current_pose.rotations.len().min(pa.rotations.len());
+        for (i, dst) in inst.current_pose.rotations.iter_mut().enumerate() {
+            let src = if inst.mirrored {
+                bank.mirror_table.paired_bone.get(i).copied().unwrap_or(i)
+            } else {
+                i
+            };
+            let (Some(a), Some(b)) = (pa.rotations.get(src), pb.rotations.get(src)) else {
+                continue;
+            };
+            let q = a.slerp(*b, t);
+            *dst = if inst.mirrored {
+                Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize()
+            } else {
+                q
+            };
+        }
         if inst.mirrored {
-            let mut tmp = vec![Quat::IDENTITY; n];
-            for i in 0..n {
-                tmp[i] = pa.rotations[i].slerp(pb.rotations[i], t);
-            }
-            bank.mirror_table
-                .mirror_rotations(&tmp, &mut inst.current_pose.rotations);
             inst.current_pose.hip.x = -inst.current_pose.hip.x;
-        } else {
-            for i in 0..n {
-                inst.current_pose.rotations[i] = pa.rotations[i].slerp(pb.rotations[i], t);
-            }
         }
 
         let vel_x = if inst.mirrored {
@@ -519,9 +523,9 @@ impl AnimTrait for InertializationTrait {
             let off = inst.hermite_rot_x0[i] * w0 + inst.hermite_rot_v0[i] * w1;
             let len = off.length();
             if len > 1e-4 {
-                inst.current_pose.rotations[i] =
-                    (Quat::from_axis_angle(off / len, len) * inst.current_pose.rotations[i])
-                        .normalize();
+                inst.current_pose.rotations[i] = (Quat::from_axis_angle(off / len, len)
+                    * inst.current_pose.rotations[i])
+                    .normalize();
             }
         }
     }
@@ -553,14 +557,13 @@ impl AnimTrait for MotionWarpingStackTrait {
             .find(|w| inst.clip_time_s >= w.start_s && inst.clip_time_s <= w.end_s)
             .map(|w| (w.end_s - inst.clip_time_s).max(ctx.dt))
             .unwrap_or(0.35);
-        let authored_remaining = ctx
-            .bank
-            .remaining_authored_travel(inst.current_sample, active_rem, ctx.world_rot);
+        let authored_remaining =
+            ctx.bank
+                .remaining_authored_travel(inst.current_sample, active_rem, ctx.world_rot);
         *out_root_motion = self.warper.warp_root_motion(
             inst.clip_time_s,
             ctx.dt,
-            ctx.world_pos,
-            ctx.world_rot,
+            (ctx.world_pos, ctx.world_rot),
             ctx.warp_targets,
             authored_remaining,
             *out_root_motion,
@@ -574,7 +577,11 @@ pub struct FootIkTrait;
 impl FootIkTrait {
     /// Law-of-cosines analytic 2-bone knee flexion delta for target leg extension `reach` vs `upper_len + lower_len`.
     #[inline]
-    pub fn solve_two_bone_knee_delta(upper_len: f32, lower_len: f32, height_adjust: f32) -> (f32, f32) {
+    pub fn solve_two_bone_knee_delta(
+        upper_len: f32,
+        lower_len: f32,
+        height_adjust: f32,
+    ) -> (f32, f32) {
         let rest_len = (upper_len + lower_len) * 0.96;
         let target_len = (rest_len - height_adjust).clamp(0.25, upper_len + lower_len - 0.01);
         let cos_knee = ((upper_len * upper_len + lower_len * lower_len - target_len * target_len)
@@ -607,17 +614,26 @@ impl AnimTrait for FootIkTrait {
         inst.current_pose.hip.y += ground_off - crouch;
 
         // Track `planted` foot locks `[right, left]` from MotionPose and apply analytic 2-Bone Leg IK!
-        let cur_idx = inst.current_sample.min(ctx.bank.poses.len().saturating_sub(1));
-        let planted = ctx.bank.poses.get(cur_idx).map(|p| p.planted).unwrap_or([false, false]);
+        let cur_idx = inst
+            .current_sample
+            .min(ctx.bank.poses.len().saturating_sub(1));
+        let planted = ctx
+            .bank
+            .poses
+            .get(cur_idx)
+            .map(|p| p.planted)
+            .unwrap_or([false, false]);
         let [r_thigh, r_knee, l_thigh, l_knee] = ctx.bank.leg_ik_bones;
         let leg_pairs = [(0usize, r_thigh, r_knee), (1usize, l_thigh, l_knee)];
 
         for (foot_i, thigh_opt, knee_opt) in leg_pairs {
             if planted[foot_i] && ctx.physics.grounded {
                 inst.foot_lock_world[foot_i].get_or_insert(ctx.world_pos);
-                inst.foot_lock_blend[foot_i] = (inst.foot_lock_blend[foot_i] + ctx.dt * 12.0).min(1.0);
+                inst.foot_lock_blend[foot_i] =
+                    (inst.foot_lock_blend[foot_i] + ctx.dt * 12.0).min(1.0);
             } else {
-                inst.foot_lock_blend[foot_i] = (inst.foot_lock_blend[foot_i] - ctx.dt * 10.0).max(0.0);
+                inst.foot_lock_blend[foot_i] =
+                    (inst.foot_lock_blend[foot_i] - ctx.dt * 10.0).max(0.0);
                 if inst.foot_lock_blend[foot_i] <= 0.01 {
                     inst.foot_lock_world[foot_i] = None;
                 }
@@ -627,7 +643,8 @@ impl AnimTrait for FootIkTrait {
             let lock_drift = inst.foot_lock_world[foot_i]
                 .map(|anchor| ((anchor - ctx.world_pos).length() as f32).min(0.22) * 0.35)
                 .unwrap_or(0.0);
-            let total_adjust = (crouch - ground_off * 0.65 + lock_drift * lock_w).clamp(-0.22, 0.28);
+            let total_adjust =
+                (crouch - ground_off * 0.65 + lock_drift * lock_w).clamp(-0.22, 0.28);
             if total_adjust.abs() > 0.005 {
                 let [upper_len, lower_len] = ctx.leg_bone_lengths[foot_i];
                 let (d_thigh, d_knee) =
@@ -635,16 +652,16 @@ impl AnimTrait for FootIkTrait {
                 if let Some(ti) = thigh_opt
                     && ti < inst.current_pose.rotations.len()
                 {
-                    inst.current_pose.rotations[ti] =
-                        (Quat::from_rotation_x(d_thigh) * inst.current_pose.rotations[ti])
-                            .normalize();
+                    inst.current_pose.rotations[ti] = (Quat::from_rotation_x(d_thigh)
+                        * inst.current_pose.rotations[ti])
+                        .normalize();
                 }
                 if let Some(ki) = knee_opt
                     && ki < inst.current_pose.rotations.len()
                 {
-                    inst.current_pose.rotations[ki] =
-                        (Quat::from_rotation_x(d_knee) * inst.current_pose.rotations[ki])
-                            .normalize();
+                    inst.current_pose.rotations[ki] = (Quat::from_rotation_x(d_knee)
+                        * inst.current_pose.rotations[ki])
+                        .normalize();
                 }
             }
         }
@@ -671,8 +688,7 @@ impl AnimTrait for UpperBodyOverlayTrait {
         let wave = (inst.clip_time_s * 3.0 + inst.phase_offset).sin() * 0.26;
         let mask = &ctx.bank.upper_body_mask.weights;
         let n = inst.current_pose.rotations.len().min(mask.len());
-        for i in 0..n {
-            let w = mask[i];
+        for (i, &w) in mask.iter().take(n).enumerate() {
             if w <= 1e-3 {
                 continue;
             }
@@ -733,7 +749,7 @@ pub fn bake_skin_matrices_bound(
         let local = if let Some(b_idx) = binding.joint_to_bank_bone.get(j).copied().flatten()
             && let Some(&anim_q) = pose.rotations.get(b_idx as usize)
         {
-            let (s, _bind_r, mut t) = bind_local.to_scale_rotation_translation();
+            let (s, mut t) = binding.bind_trs[j];
             if hip_j == Some(j) {
                 t += pose.hip.clamp(Vec3::splat(-0.25), Vec3::splat(0.35));
             }
@@ -749,69 +765,108 @@ pub fn bake_skin_matrices_bound(
     }
 }
 
-/// Evaluate all active near-chunk UAF characters IN PARALLEL across `WorkerPool` using a precomputed
-/// `SkeletonBankBinding` (ZERO per-character `HashMap` allocations!), outputting flat GPU skinning matrices.
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_uaf_batch_bound(
-    pool: &WorkerPool,
-    stack: &TraitStack,
-    bank: &MotionBank,
-    skeleton: &SkeletonAsset,
-    binding: &SkeletonBankBinding,
-    dt: f32,
-    instances: &mut [&mut UafInstance],
-    positions: &[DVec3],
-    rotations: &[Quat],
-    trajectories: &[TrajectoryPrediction],
-    physics: &[PhysicsAnimFeedback],
-    warp_targets: &[Vec<WarpTarget>],
-) -> (Vec<Mat4>, HashMap<EntityId, (u32, u32)>) {
-    let count = instances.len();
-    let joints = skeleton.joint_names.len().max(1);
-    let mut all_skins = vec![Mat4::IDENTITY; count * joints];
-    let mut slices = HashMap::with_capacity(count);
-    for (i, inst) in instances.iter().enumerate() {
-        slices.insert(inst.entity, ((i * joints) as u32, joints as u32));
-    }
-    if count == 0 {
-        return (all_skins, slices);
-    }
+/// Pose updates can run at a lower frequency than presentation. Keep the real
+/// elapsed time and distribute the first deadline across the crowd.
+#[derive(Default, Clone, Debug)]
+struct PoseCadence {
+    interval: f32,
+    elapsed: f32,
+    until_next: f32,
+    warm: bool,
+}
 
-    // Store raw pointers to each disjoint `&mut UafInstance` so workers mutate NPCs IN PLACE with zero cloning!
-    let inst_ptrs: Vec<usize> = instances
-        .iter_mut()
-        .map(|r| (*r as *mut UafInstance) as usize)
-        .collect();
-    let skin_ptr = all_skins.as_mut_ptr() as usize;
-
-    pool.parallel_for(count, 4, |i, _ctx| {
-        // SAFETY: `instances` holds mutually exclusive `&mut UafInstance` references, and each worker
-        // accesses disjoint index `i` and disjoint slice `all_skins[i*joints..(i+1)*joints]`.
-        let inst = unsafe { &mut *(inst_ptrs[i] as *mut UafInstance) };
-        let skin_slice = unsafe {
-            std::slice::from_raw_parts_mut((skin_ptr as *mut Mat4).add(i * joints), joints)
-        };
-        let ctx = UafEvalContext {
-            dt,
-            world_pos: positions[i],
-            world_rot: rotations[i],
-            trajectory: trajectories[i],
-            warp_targets: &warp_targets[i],
-            physics: physics[i],
-            bank,
-            leg_bone_lengths: binding.leg_bone_lengths,
-        };
-        stack.evaluate(&ctx, inst);
-        let mut scratch = [Mat4::IDENTITY; 128];
-        if joints <= scratch.len() {
-            bake_skin_matrices_bound(skeleton, binding, &inst.current_pose, &mut scratch[..joints], skin_slice);
+impl PoseCadence {
+    fn tick(&mut self, dt: f32, interval: f32, id: u32, force: bool) -> (Option<f32>, f32) {
+        self.elapsed += dt;
+        self.until_next -= dt;
+        let reset = force || interval != self.interval;
+        self.interval = interval;
+        if reset || interval <= dt || self.until_next <= 0.0 {
+            let delta = std::mem::take(&mut self.elapsed);
+            self.until_next = if reset {
+                interval * (0.5 + 0.5 * (id.wrapping_mul(2654435761) >> 16) as f32 / 65536.)
+            } else {
+                (self.until_next + interval).max(0.0)
+            };
+            self.warm = !reset && interval > dt;
+            (Some(delta), if self.warm { 0. } else { 1. })
         } else {
-            let mut heap_scratch = vec![Mat4::IDENTITY; joints];
-            bake_skin_matrices_bound(skeleton, binding, &inst.current_pose, &mut heap_scratch, skin_slice);
+            (
+                None,
+                if self.warm {
+                    (self.elapsed / interval).clamp(0., 1.)
+                } else {
+                    1.
+                },
+            )
         }
-    });
+    }
+}
 
-    (all_skins, slices)
+pub struct PoseJob<'a> {
+    pub ctx: UafEvalContext<'a>,
+    pub instance: &'a mut UafInstance,
+    pub skeleton: &'a SkeletonAsset,
+    pub binding: &'a SkeletonBankBinding,
+    pub stack: &'a TraitStack,
+    pub interval: f32,
+    pub reset: bool,
+}
+
+/// Run disjoint pose jobs with reusable scratch per worker. Pose interpolation is
+/// in joint space before forward kinematics so rotations remain orthonormal.
+pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize {
+    let grain = jobs.len().div_ceil(pool.total_slots() * 2).max(4);
+    pool.count_chunks_mut(jobs, grain, |batch| {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<Mat4>,CompactPose)> =
+                std::cell::RefCell::new((Vec::new(),CompactPose::identity(0)));
+        }
+        let mut ticks = 0;
+        SCRATCH.with(|local| {
+            let (global, blended) = &mut *local.borrow_mut();
+            for task in batch.iter_mut() {
+                let inst = &mut task.instance;
+                let count = task.skeleton.joint_names.len();
+                let (step, alpha) = inst.cadence.tick(
+                    task.ctx.dt,
+                    task.interval,
+                    inst.entity.index,
+                    task.reset || inst.palette.len() != count,
+                );
+                if let Some(delta) = step {
+                    let original = std::mem::replace(&mut task.ctx.dt, delta);
+                    task.stack.evaluate(&task.ctx, inst);
+                    task.ctx.dt = original;
+                    ticks += 1;
+                }
+                let pose = if alpha >= 1.0 {
+                    &inst.current_pose
+                } else {
+                    blended.hip = inst.prev_pose.hip.lerp(inst.current_pose.hip, alpha);
+                    blended.rotations.clear();
+                    blended.rotations.extend(
+                        inst.prev_pose
+                            .rotations
+                            .iter()
+                            .zip(&inst.current_pose.rotations)
+                            .map(|(from, to)| from.lerp(*to, alpha)),
+                    );
+                    &*blended
+                };
+                global.resize(count, Mat4::IDENTITY);
+                inst.palette.resize(count, Mat4::IDENTITY);
+                bake_skin_matrices_bound(
+                    task.skeleton,
+                    task.binding,
+                    pose,
+                    global,
+                    &mut inst.palette,
+                );
+            }
+        });
+        ticks
+    })
 }
 
 #[cfg(test)]
@@ -821,12 +876,40 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn cadence_preserves_elapsed_time_and_interrupts_without_lag() {
+        for fps in [30, 60, 144] {
+            let mut c = PoseCadence::default();
+            let (mut count, mut elapsed) = (0, 0.);
+            for i in 0..fps {
+                let (step, alpha) = c.tick(1. / fps as f32, 1. / 15., 5, i == 0);
+                assert!((0.0..=1.).contains(&alpha));
+                if let Some(delta) = step {
+                    elapsed += delta;
+                    count += 1;
+                }
+            }
+            assert!((14..=16).contains(&count));
+            let (step, alpha) = c.tick(0., 0., 5, true);
+            assert_eq!(alpha, 1.);
+            assert!((elapsed + step.unwrap() - 1.).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn uaf_motion_matching_cubic_hermite_skew_warp_and_ik_on_real_kimodo_bank() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion");
         if !dir.join("bank.json").is_file() {
             return;
         }
         let bank = MotionBank::load_from_dir(&dir).expect("load real Kimodo-SOMA motion bank");
+        for (range, name) in bank.clips() {
+            if !range.is_empty() {
+                assert_eq!(bank.clip_range_of(range.start), *range);
+                assert_eq!(bank.clip_range_of(range.end - 1), *range);
+                assert!(bank.sample_range_by_prefix(name).is_some());
+            }
+        }
+        assert!(bank.sample_range_by_prefix("missing-style").is_none());
         assert_eq!(bank.bone_names.len(), 21);
         assert!(bank.poses.len() >= 4000);
         assert!(bank.kd_tree.is_some());
@@ -845,7 +928,9 @@ mod tests {
         assert!(dk_crouch > 0.1 && dt_crouch < -0.05);
 
         let mut warper = MotionWarpingTrait::default();
-        warper.windows.push(WarpWindow::new("VaultApex", 0.0, 0.5, WarpMode::SkewWarp));
+        warper
+            .windows
+            .push(WarpWindow::new("VaultApex", 0.0, 0.5, WarpMode::SkewWarp));
         let stack = TraitStack::default_locomotion(warper);
         let mut inst = UafInstance::new(EntityId::new(1, 1), bank.bone_names.len(), 0.0, true);
         let target = WarpTarget::new("VaultApex", DVec3::new(0.0, 1.2, 2.0), Quat::IDENTITY);
@@ -879,13 +964,23 @@ mod tests {
         let bank = MotionBank::load_from_dir(&dir).expect("load real Kimodo-SOMA motion bank");
         let stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
 
-        for style in ["run", "walk", "jog-left", "walk-left", "strafe-left", "strafe-right", "backward", "slow-walk"] {
+        for style in [
+            "run",
+            "walk",
+            "jog-left",
+            "walk-left",
+            "strafe-left",
+            "strafe-right",
+            "backward",
+            "slow-walk",
+        ] {
             let range = bank
                 .sample_range_by_prefix(style)
                 .unwrap_or_else(|| panic!("missing {style} range"));
 
             for &phase in &[0.2f32, 1.9, 3.7, 5.4] {
-                let mut inst = UafInstance::new(EntityId::new(1, 1), bank.bone_names.len(), phase, false);
+                let mut inst =
+                    UafInstance::new(EntityId::new(1, 1), bank.bone_names.len(), phase, false);
                 inst.desired_clip_range = Some(range.clone());
 
                 let mut recent_window: Vec<usize> = Vec::with_capacity(240);
@@ -913,8 +1008,20 @@ mod tests {
                     if tick >= 120 {
                         let rk_idx = bank.leg_ik_bones[1].expect("right knee bone");
                         let lk_idx = bank.leg_ik_bones[3].expect("left knee bone");
-                        let rk = (2.0 * inst.current_pose.rotations[rk_idx].w.abs().clamp(0.0, 1.0).acos()).to_degrees();
-                        let lk = (2.0 * inst.current_pose.rotations[lk_idx].w.abs().clamp(0.0, 1.0).acos()).to_degrees();
+                        let rk = (2.0
+                            * inst.current_pose.rotations[rk_idx]
+                                .w
+                                .abs()
+                                .clamp(0.0, 1.0)
+                                .acos())
+                        .to_degrees();
+                        let lk = (2.0
+                            * inst.current_pose.rotations[lk_idx]
+                                .w
+                                .abs()
+                                .clamp(0.0, 1.0)
+                                .acos())
+                        .to_degrees();
                         rknee_min = rknee_min.min(rk);
                         rknee_max = rknee_max.max(rk);
                         lknee_min = lknee_min.min(lk);

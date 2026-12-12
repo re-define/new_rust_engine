@@ -19,8 +19,7 @@ int minAxis3(float3 v) {
     return (v.x <= v.y && v.x <= v.z) ? 0 : ((v.y <= v.z) ? 1 : 2);
 }
 
-[shader("fragment")]
-ShadowDepthOut fs_main(BrickShadowIn inp) {
+float traceBrick(BrickShadowIn inp) {
     uint2 texel = uint2(inp.fragCoord.xy);
     float3 origin = inp.orig_00 + float(texel.x) * inp.orig_x + float(texel.y) * inp.orig_y;
     float3 dir = inp.ray_dir;
@@ -87,7 +86,20 @@ ShadowDepthOut fs_main(BrickShadowIn inp) {
     float hit_depth = dot(inp.depth_row, hit_grid);
     if (!(hit_depth > 0.0 && hit_depth <= 1.0)) discard;
 
+    return min(inp.fragCoord.z, hit_depth);
+}
+
+[shader("fragment")]
+ShadowDepthOut fs_main(BrickShadowIn inp) {
     ShadowDepthOut o;
-    o.depth = min(inp.fragCoord.z, hit_depth);
+    o.depth = traceBrick(inp);
     return o;
+}
+
+[[vk::push_constant]] ConstantBuffer<VsmRaster> raster;
+
+[shader("fragment")]
+void fs_vsm(BrickShadowIn inp) {
+    float depth = traceBrick(inp);
+    writeVsmDepth(raster, inp.rev_occ_bounds.w, uint2(inp.fragCoord.xy), depth);
 }

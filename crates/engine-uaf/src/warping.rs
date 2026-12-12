@@ -78,8 +78,7 @@ impl MotionWarpingTrait {
         &self,
         clip_time_s: f32,
         dt: f32,
-        current_pos: DVec3,
-        current_rot: Quat,
+        (current_pos, current_rot): (DVec3, Quat),
         targets: &[WarpTarget],
         authored_remaining_travel: Vec3,
         authored_step: RootMotionDelta,
@@ -112,8 +111,8 @@ impl MotionWarpingTrait {
                         let target_perp = remaining_world - sync_axis * target_par;
 
                         let scale_par = (target_par / pred_len).clamp(0.25, 3.25);
-                        let shear_progress = (step_par.abs() / pred_len)
-                            .clamp(frac * 0.45, (frac * 1.65).min(1.0));
+                        let shear_progress =
+                            (step_par.abs() / pred_len).clamp(frac * 0.45, (frac * 1.65).min(1.0));
                         out.translation = sync_axis * (step_par * scale_par)
                             + step_perp
                             + target_perp * shear_progress;

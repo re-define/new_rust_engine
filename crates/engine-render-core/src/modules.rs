@@ -3,13 +3,13 @@
 //! live in completely separate crates and collaborate ONLY through `RenderBlackboard` + `RdgBuilder`.
 
 use crate::blackboard::RenderBlackboard;
-use crate::gpu_scene::GpuSceneCache;
+use crate::gpu_scene::{DrawBatch, GpuSceneCache};
 use crate::rdg::RdgBuilder;
 use crate::snapshot::{GpuAtmosphereParams, RenderSnapshot};
 use anyhow::Result;
 use engine_assets::GpuWorldSurfaceParams;
 use engine_jobs::WorkerPool;
-use engine_rhi_vulkan::WorkerCommandPools;
+use engine_rhi_vulkan::{SecondaryRecorder, WorkerCommandPools, vk};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RenderStage {
@@ -31,6 +31,7 @@ pub enum DenoiseMode {
 #[derive(Clone, Copy, Debug)]
 pub struct RenderConfig {
     pub enable_shadows: bool,
+    pub page_budgets: crate::PageBudgets,
     pub denoise_mode: DenoiseMode,
     pub enable_taa: bool,
     pub taa_blend: f32,
@@ -45,6 +46,7 @@ impl Default for RenderConfig {
     fn default() -> Self {
         Self {
             enable_shadows: true,
+            page_budgets: crate::PageBudgets::default(),
             denoise_mode: DenoiseMode::RelaxAtrous,
             enable_taa: true,
             taa_blend: 0.16,
@@ -62,6 +64,44 @@ pub struct ModuleBuildEnv<'a> {
     pub workers: &'a WorkerPool,
     pub cmd_pools: &'a WorkerCommandPools,
     pub frame_slot: usize,
+}
+
+impl ModuleBuildEnv<'_> {
+    pub fn begin_secondary(
+        &self,
+        worker: usize,
+        depth_format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Result<SecondaryRecorder<'_>> {
+        let cmd = self.cmd_pools.acquire_secondary(worker, self.frame_slot)?;
+        SecondaryRecorder::begin_dynamic_rendering(
+            &self.gpu_scene.device.device,
+            &self.gpu_scene.bindless,
+            cmd,
+            &[],
+            depth_format,
+            extent,
+        )
+    }
+
+    /// Preserve draw order across workers. A failed chunk invalidates the entire pass.
+    pub fn record_depth_batches(
+        &self,
+        batches: &[DrawBatch],
+        format: vk::Format,
+        extent: vk::Extent2D,
+        pipeline: vk::Pipeline,
+        draw: impl Fn(&SecondaryRecorder<'_>, &DrawBatch) + Sync,
+    ) -> Result<Vec<vk::CommandBuffer>> {
+        self.workers.try_map_chunks(batches, |chunk, ctx| {
+            let rec = self.begin_secondary(ctx.worker_index, format, extent)?;
+            rec.bind_graphics_pipeline(pipeline);
+            for batch in chunk {
+                draw(&rec, batch);
+            }
+            rec.finish()
+        })
+    }
 }
 
 /// Generic pluggable render module (Geometry / Material / Effects).

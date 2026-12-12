@@ -18,6 +18,7 @@ pub struct GpuStreamStats {
     pub svt_tiles_uploaded_this_frame: u32,
     pub svt_cache_hits: u64,
     pub svt_feedback_requests: u32,
+    pub svt_feedback_probe_failures: u32,
     pub svt_residency_mip_bias: f32,
     /// GPU Two-Pass Hi-Z Occlusion & Virtual Shadow Map (VSM) clipmap streaming telemetry
     pub frustum_visible: u32,
@@ -43,7 +44,12 @@ pub struct GpuStreamStats {
     pub gpu_scene_dirty_patches: u32,
     pub voxel_bricks_rendered: u32,
     pub soft_bricks_rendered: u32,
-    pub shadow_far_bricks: u32,
+    /// Voxel bricks for both the VSM and horizon draws.
+    pub shadow_bricks: u32,
+    /// Raw GPU workgroup demand and rejected jobs, [VSM bricks, far bricks, VSM triangles, far triangles].
+    pub shadow_jobs: [u32; 4],
+    pub shadow_jobs_dropped: [u32; 4],
+    pub shadow_retried: bool,
     pub voxel_clusters_visible: u32,
     pub root_early_term_clusters: u32,
     pub sw_bricks_early_z_rejected: u32,
@@ -67,6 +73,9 @@ pub struct GpuStreamStats {
     pub geom_total_pages_streamed: u64,
     pub geom_total_pages_evicted: u64,
     pub geom_feedback_requests: u32,
+    pub geom_shadow_requests: u32,
+    pub geom_shadow_installs: u32,
+    pub geom_feedback_probe_failures: u32,
     pub geom_active_used_pages: u32,
     pub geom_io_pending: u32,
     pub geom_total_streamable_bytes: u64,

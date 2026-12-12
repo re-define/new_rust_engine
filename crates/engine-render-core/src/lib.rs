@@ -11,8 +11,10 @@
 pub mod blackboard;
 pub mod geometry_streaming;
 pub mod gpu_scene;
+pub mod layout;
 pub mod lighting_luts;
 pub mod modules;
+pub mod paging;
 pub mod rdg;
 pub mod snapshot;
 pub mod streaming;
@@ -31,6 +33,7 @@ pub use modules::{
     DenoiseMode, DenoiserBackend, LightingAlgorithm, ModularRenderPipeline, PostProcessStage,
     RenderConfig, RenderModule, RenderStage, ShadowAlgorithm,
 };
+pub use paging::PageBudgets;
 pub use rdg::{
     RdgAliasRegion, RdgBufferId, RdgBufferUsage, RdgBuilder, RdgCompileReport, RdgImageAccess,
     RdgImageId, RdgPassKind, RdgQueue, RdgUsage,
@@ -46,6 +49,7 @@ pub use snapshot::{
 };
 pub use streaming::{GpuStreamStats, GpuTransferStaging};
 pub use virtual_texture::{
-    GpuVtDescriptor, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,
-    VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT, VirtualTextureSystem,
+    GpuVtDescriptor, RuntimeTileProducer, RuntimeTileRequest, SvtRuntimeStats, VT_FLAG_BC5,
+    VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT,
+    VT_FLAG_UV_LUT, VirtualTextureSystem,
 };

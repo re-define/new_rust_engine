@@ -1,47 +1,22 @@
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
 
-pub const PAGE_BYTES: usize = 64 * 1024;
+pub use crc32fast::hash as crc32;
 
-/// Compile-time IEEE 802.3 CRC32 table matching `render_lab`'s `.pages` integrity checksum.
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in bytes {
-        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize];
-    }
-    !crc
-}
-
-#[derive(Clone, Debug)]
-pub enum PageTarget {
-    CpuChunkStaging { chunk_coord: [i32; 3] },
-    GpuVirtualPage { unit_id: u32, page_in_unit: u16 },
+/// Keep full-width indices throughout asynchronous IO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageTarget {
+    pub unit_id: u32,
+    pub page_in_unit: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -76,8 +51,7 @@ pub struct PageReadCompleted {
     pub data: Result<Vec<u8>>,
 }
 
-/// Dedicated background IO & Streaming thread serving both CPU chunk loads and
-/// GPU 64 KiB `.pages` virtual geometry / texture page reads without stalling GT or RT.
+/// Prioritized reads of geometry page files. The worker exclusively owns its file cache.
 pub struct DiskIoService {
     req_tx: Sender<PageReadRequest>,
     done_rx: Receiver<PageReadCompleted>,
@@ -96,8 +70,7 @@ impl DiskIoService {
             .name("engine-io-streaming".into())
             .spawn(move || {
                 let mut pq = BinaryHeap::<PageReadRequest>::new();
-                let file_cache: Mutex<std::collections::HashMap<PathBuf, File>> =
-                    Mutex::new(std::collections::HashMap::new());
+                let mut file_cache = HashMap::new();
 
                 while !stop.load(Ordering::Acquire) {
                     // Drain any newly queued requests into priority heap
@@ -111,7 +84,7 @@ impl DiskIoService {
                         pq.push(r);
                     }
                     if let Some(req) = pq.pop() {
-                        let res = read_page(&file_cache, &req);
+                        let res = read_page(&mut file_cache, &req);
                         let _ = done_tx.send(PageReadCompleted {
                             target: req.target,
                             data: res,
@@ -153,17 +126,14 @@ impl Drop for DiskIoService {
     }
 }
 
-fn read_page(
-    cache: &Mutex<std::collections::HashMap<PathBuf, File>>,
-    req: &PageReadRequest,
-) -> Result<Vec<u8>> {
-    let mut guard = cache.lock().unwrap();
-    if !guard.contains_key(&req.path) {
-        let f = File::open(&req.path)
-            .with_context(|| format!("open streaming page file {}", req.path.display()))?;
-        guard.insert(req.path.clone(), f);
-    }
-    let file = guard.get_mut(&req.path).unwrap();
+fn read_page(cache: &mut HashMap<PathBuf, File>, req: &PageReadRequest) -> Result<Vec<u8>> {
+    let file = match cache.entry(req.path.clone()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+            File::open(&req.path)
+                .with_context(|| format!("open streaming page file {}", req.path.display()))?,
+        ),
+    };
     file.seek(SeekFrom::Start(req.offset))?;
     let mut buf = vec![0u8; req.len];
     file.read_exact(&mut buf)?;
@@ -177,4 +147,36 @@ fn read_page(
         );
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_completion_preserves_large_page_ids_and_checks_crc() -> Result<()> {
+        let io = DiskIoService::spawn()?;
+        let target = PageTarget {
+            unit_id: 100_000,
+            page_in_unit: 99_999,
+        };
+        let req = PageReadRequest {
+            priority: 1,
+            path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+            offset: 0,
+            len: 4,
+            expected_crc32: Some(crc32(&include_bytes!("../Cargo.toml")[..4])),
+            target,
+        };
+        for (expected_crc32, ok) in [(req.expected_crc32, true), (Some(0), false)] {
+            io.submit(PageReadRequest {
+                expected_crc32,
+                ..req.clone()
+            });
+            let done = io.done_rx.recv_timeout(std::time::Duration::from_secs(5))?;
+            assert_eq!(done.target, target);
+            assert_eq!(done.data.is_ok(), ok);
+        }
+        Ok(())
+    }
 }

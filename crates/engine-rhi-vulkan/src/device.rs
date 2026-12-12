@@ -45,6 +45,7 @@ pub struct VulkanDevice {
     pub supports_mesh_shader: bool,
     pub supports_int64_atomics: bool,
     pub supports_bc_compression: bool,
+    pub(crate) host_query_reset: bool,
 }
 
 impl VulkanDevice {
@@ -77,9 +78,12 @@ impl VulkanDevice {
 
         let physical_devices = unsafe { instance.enumerate_physical_devices() }
             .context("enumerate physical devices")?;
-        ensure!(!physical_devices.is_empty(), "No Vulkan physical devices found");
+        ensure!(
+            !physical_devices.is_empty(),
+            "No Vulkan physical devices found"
+        );
 
-        // Prefer discrete GPU (e.g., NVIDIA RTX 5070) supporting Vulkan 1.3.
+        // Prefer a discrete GPU supporting Vulkan 1.3.
         let (physical_device, device_name) = physical_devices
             .into_iter()
             .filter_map(|pd| {
@@ -105,7 +109,10 @@ impl VulkanDevice {
             unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
         let graphics = qf_props
             .iter()
-            .position(|p| p.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            .position(|p| {
+                p.queue_flags
+                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+            })
             .context("no graphics+compute queue family")? as u32;
 
         // Dedicated async compute queue if available
@@ -155,8 +162,9 @@ impl VulkanDevice {
             })
             .collect();
 
-        let available_exts = unsafe { instance.enumerate_device_extension_properties(physical_device) }
-            .unwrap_or_default();
+        let available_exts =
+            unsafe { instance.enumerate_device_extension_properties(physical_device) }
+                .unwrap_or_default();
         let has_mesh_shader_ext = available_exts.iter().any(|ext| {
             let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
             name == ash::ext::mesh_shader::NAME
@@ -173,6 +181,7 @@ impl VulkanDevice {
         unsafe { instance.get_physical_device_features2(physical_device, &mut feat12_query) };
         let supports_bc_compression = feat12_query.features.texture_compression_bc == vk::TRUE;
         let supports_geometry_shader = feat12_query.features.geometry_shader == vk::TRUE;
+        let host_query_reset = v12_query.host_query_reset == vk::TRUE;
         let supports_int64_atomics = v12_query.shader_buffer_int64_atomics == vk::TRUE;
 
         let mut device_exts: Vec<*const i8> = Vec::new();
@@ -199,6 +208,7 @@ impl VulkanDevice {
 
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
+            .host_query_reset(host_query_reset)
             .buffer_device_address(true)
             .descriptor_indexing(true)
             .runtime_descriptor_array(true)
@@ -294,15 +304,22 @@ impl VulkanDevice {
             supports_mesh_shader: mesh_shader_supported,
             supports_int64_atomics,
             supports_bc_compression,
+            host_query_reset,
         }))
     }
 
     pub fn completed_graphics_timeline(&self) -> Result<u64> {
-        Ok(unsafe { self.device.get_semaphore_counter_value(self.graphics_timeline) }?)
+        Ok(unsafe {
+            self.device
+                .get_semaphore_counter_value(self.graphics_timeline)
+        }?)
     }
 
     pub fn completed_transfer_timeline(&self) -> Result<u64> {
-        Ok(unsafe { self.device.get_semaphore_counter_value(self.transfer_timeline) }?)
+        Ok(unsafe {
+            self.device
+                .get_semaphore_counter_value(self.transfer_timeline)
+        }?)
     }
 
     pub fn wait_timeline(&self, semaphore: vk::Semaphore, value: u64) -> Result<()> {
@@ -330,7 +347,10 @@ impl VulkanDevice {
     /// Create a SPIR-V shader module from compiled u32 words.
     pub fn create_shader_module(&self, spv_bytes: &[u8]) -> Result<vk::ShaderModule> {
         if !spv_bytes.len().is_multiple_of(4) || spv_bytes.is_empty() {
-            bail!("SPIR-V byte length {} must be non-empty multiple of 4", spv_bytes.len());
+            bail!(
+                "SPIR-V byte length {} must be non-empty multiple of 4",
+                spv_bytes.len()
+            );
         }
         let mut words = vec![0u32; spv_bytes.len() / 4];
         bytemuck::cast_slice_mut(&mut words).copy_from_slice(spv_bytes);

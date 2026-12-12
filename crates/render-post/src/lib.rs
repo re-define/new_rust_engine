@@ -81,7 +81,13 @@ impl PostProcessStage for TaaAndAcesPostStage {
         let bloom_id = bb.bloom_pyramid.expect("bloom_pyramid registered");
         let bloom_mip_s = bb.bloom_mip_slots_s;
         let bloom_mip_u = bb.bloom_mip_slots_u;
-        let bloom_m0_ext = rdg.image_info(bloom_id).extent;
+        let bloom = rdg.image_info(bloom_id);
+        let levels = bloom.mip_levels as usize;
+        anyhow::ensure!(
+            (1..=bloom_mip_s.len()).contains(&levels),
+            "invalid bloom mip count {levels}"
+        );
+        let bloom_m0_ext = bloom.extent;
         let mip_extent = |lvl: usize| {
             (
                 (bloom_m0_ext.width >> lvl).max(1),
@@ -191,7 +197,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             false,
         );
 
-        // 3B. Downsample Chain: Mip 0 -> 1 -> 2 -> 3 -> 4 -> 5 (per-mip subresource transitions!)
+        // The number of valid levels depends on the allocated image extent.
         const DOWN_NAMES: [&str; 5] = [
             "BloomDownMip1",
             "BloomDownMip2",
@@ -199,7 +205,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             "BloomDownMip4",
             "BloomDownMip5",
         ];
-        for lvl in 1..6usize {
+        for lvl in 1..levels {
             let (dst_w, dst_h) = mip_extent(lvl);
             let down_pc = BloomPush {
                 src_slot: bloom_mip_s[lvl - 1],
@@ -227,7 +233,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             );
         }
 
-        // 3C. Dual-Kawase 9-Tap Additive Upsample Chain: Mip 5 -> 4 -> 3 -> 2 -> 1 -> 0
+        // Match the upsample weights to the destination mip on short pyramids.
         const UP_NAMES: [&str; 5] = [
             "BloomUpMip4",
             "BloomUpMip3",
@@ -236,9 +242,9 @@ impl PostProcessStage for TaaAndAcesPostStage {
             "BloomUpMip0",
         ];
         const UP_WEIGHTS: [f32; 5] = [0.85, 0.85, 0.80, 0.75, 0.70];
-        for step in 0..5usize {
-            let src_lvl = 5 - step;
-            let dst_lvl = 4 - step;
+        for src_lvl in (1..levels).rev() {
+            let dst_lvl = src_lvl - 1;
+            let step = UP_NAMES.len() - src_lvl;
             let (dst_w, dst_h) = mip_extent(dst_lvl);
             let up_pc = BloomPush {
                 src_slot: bloom_mip_s[src_lvl],
@@ -254,7 +260,11 @@ impl PostProcessStage for TaaAndAcesPostStage {
                 RdgQueue::Graphics,
                 vec![
                     RdgImageAccess::mip(bloom_id, src_lvl as u32, RdgUsage::ShaderSampledRead),
-                    RdgImageAccess::mip(bloom_id, dst_lvl as u32, RdgUsage::ComputeStorageReadWrite),
+                    RdgImageAccess::mip(
+                        bloom_id,
+                        dst_lvl as u32,
+                        RdgUsage::ComputeStorageReadWrite,
+                    ),
                 ],
                 vec![],
                 RdgPassKind::Compute {

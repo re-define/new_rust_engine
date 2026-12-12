@@ -1,4 +1,4 @@
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use engine_core::EntityId;
 use engine_jobs::{TripleBuffer, TripleReader, TripleWriter};
 use engine_render_core::DenoiseMode;
@@ -23,6 +23,9 @@ pub enum InputEvent {
     KeyState { code: u32, pressed: bool },
     MouseDelta { dx: f32, dy: f32 },
     Scroll { delta: f32 },
+    Pan { dx: f32, dy: f32 },
+    Reset,
+    ToggleTour,
 }
 
 /// Async commands sent from `gpui` Inspector / Console -> Game Thread (zero World lock!).
@@ -35,12 +38,12 @@ pub enum UiCommand {
     /// Inspect entities inside the global Persistent Layer (Sun/Moon/NPCs/etc.).
     InspectPersistentLayer,
     SetViewportExtent([u32; 2]),
+    SetGpuProfile(u32, crate::GpuProfileMode),
     SetShadowsEnabled(bool),
     SetDenoiseMode(DenoiseMode),
     SetTaaEnabled(bool),
     SetDayCycleEnabled(bool),
     SetHourOfDay(f32),
-    ToggleTour(bool),
     Shutdown,
 }
 
@@ -87,6 +90,7 @@ pub struct TelemetrySnapshot {
     pub gt_ms: f32,
     pub rt_ms: f32,
     pub rhi_ms: f32,
+    pub gpu_profile: Option<std::sync::Arc<crate::GpuFrame>>,
     pub phys_ms: f32,
     pub cpu_blocks_used: u32,
     pub cpu_blocks_total: u32,
@@ -134,9 +138,10 @@ pub struct EngineBridgeEnd {
 }
 
 pub fn create_ui_bridge() -> (UiBridge, EngineBridgeEnd) {
-    let (input_tx, input_rx) = bounded(512);
+    // Release and focus-loss events must survive a burst of pointer traffic.
+    let (input_tx, input_rx) = unbounded();
     let (cmd_tx, cmd_rx) = unbounded();
-    let (telemetry_tx, telemetry_rx) = TripleBuffer::new(TelemetrySnapshot::default());
+    let (telemetry_tx, telemetry_rx) = TripleBuffer::split(TelemetrySnapshot::default());
     (
         UiBridge {
             input_tx,

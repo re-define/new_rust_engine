@@ -3,18 +3,17 @@
 use crate::blackboard::RenderImageResource;
 use crate::geometry_streaming::GeometryStreamingSystem;
 use crate::rdg::RdgAliasRegion;
-use crate::shaders;
 use crate::snapshot::{
     CAMERA_FLAG_RESET_HISTORY, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuAtmosphereParams,
     GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial,
     GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc, GpuVsmFrame,
     INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD,
     INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE, INST_FLAG_VSM_STATIC_SKIN,
-    INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderSnapshot,
-    encode_material_gpu, mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex,
-    pack_unorm8x4,
+    INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderSnapshot, encode_material_gpu,
+    mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
+use crate::{cluster_args, shaders};
 use anyhow::Result;
 use ash::vk;
 use engine_assets::{
@@ -48,6 +47,23 @@ pub struct GpuMeshBuffers {
     pub has_voxel_bricks: bool,
 }
 
+pub type MeshDrawInfo = (u32, vk::Buffer, vk::IndexType, u32, bool, u32);
+
+impl GpuMeshBuffers {
+    fn draw_info(&self) -> MeshDrawInfo {
+        (
+            self.mesh_idx,
+            self.index_buf
+                .as_ref()
+                .map_or(vk::Buffer::null(), |b| b.handle),
+            self.index_type,
+            self.index_count,
+            self.dag_asset_id.is_some(),
+            self.bvh_depth,
+        )
+    }
+}
+
 pub struct RenderPipelines {
     device: Arc<VulkanDevice>,
     pub gpu_scene_scatter: vk::Pipeline,
@@ -74,6 +90,12 @@ pub struct RenderPipelines {
     pub material_bin_scatter: vk::Pipeline,
     /// 6× Compile-Time Specialized Per-Bin Material Resolve PSOs (`Pbr/Toon/Foliage/Water/Emitter/Terrain`)!
     pub material_resolve_bins: [vk::Pipeline; 6],
+    pub vsm_check: vk::Pipeline,
+    pub vsm_cull: vk::Pipeline,
+    pub vsm_clear: vk::Pipeline,
+    pub vsm_raster: vk::Pipeline,
+    pub vsm_tri: vk::Pipeline,
+    pub vsm_brick: vk::Pipeline,
     pub vsm_invalidate: vk::Pipeline,
     pub vsm_mark: vk::Pipeline,
     pub vsm_allocate: vk::Pipeline,
@@ -130,8 +152,11 @@ impl RenderPipelines {
             bindless.pipeline_layout,
             shaders::GPU_SCENE_SCATTER_COMP,
         )?;
-        let cull_frustum =
-            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::CULL_FRUSTUM_COMP)?;
+        let cull_frustum = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::CULL_FRUSTUM_COMP,
+        )?;
         let hiz_build =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::HIZ_BUILD_COMP)?;
         let cluster_instances = create_compute_pipeline(
@@ -265,6 +290,42 @@ impl RenderPipelines {
                 shaders::MATERIAL_RESOLVE_TERRAIN_COMP,
             )?,
         ];
+        let vsm_check =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_CHECK_COMP)?;
+        let vsm_cull =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_CULL_COMP)?;
+        let vsm_clear =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_CLEAR_COMP)?;
+        let vsm_raster = create_graphics_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::SHADOW_DEPTH_VERT,
+            Some(shaders::VSM_RASTER_FRAG),
+            &[],
+            vk::Format::UNDEFINED,
+            vk::CullModeFlags::NONE,
+            true,
+        )?;
+        let (vsm_tri, vsm_brick) = if device.supports_mesh_shader {
+            let mesh = |ms, fs| {
+                create_mesh_graphics_pipeline(
+                    &device,
+                    bindless.pipeline_layout,
+                    ms,
+                    Some(fs),
+                    &[],
+                    vk::Format::UNDEFINED,
+                    vk::CullModeFlags::NONE,
+                    true,
+                )
+            };
+            (
+                mesh(shaders::CLUSTER_SHADOW_MESH, shaders::VSM_RASTER_FRAG)?,
+                mesh(shaders::BRICK_SHADOW_MESH, shaders::VSM_BRICK_FRAG)?,
+            )
+        } else {
+            (vk::Pipeline::null(), vk::Pipeline::null())
+        };
         let vsm_invalidate = create_compute_pipeline(
             &device,
             bindless.pipeline_layout,
@@ -272,11 +333,18 @@ impl RenderPipelines {
         )?;
         let vsm_mark =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_MARK_COMP)?;
-        let vsm_allocate =
-            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_ALLOCATE_COMP)?;
-        let vsm_populate =
-            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::VSM_POPULATE_COMP)?;
-        let shadow_mask = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::SHADOW_MASK_COMP)?;
+        let vsm_allocate = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::VSM_ALLOCATE_COMP,
+        )?;
+        let vsm_populate = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::VSM_POPULATE_COMP,
+        )?;
+        let shadow_mask =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::SHADOW_MASK_COMP)?;
         let sky_transmittance = create_compute_pipeline(
             &device,
             bindless.pipeline_layout,
@@ -306,8 +374,16 @@ impl RenderPipelines {
             bindless.pipeline_layout,
             shaders::LIGHT_GRID_CULL_COMP,
         )?;
-        let lighting_direct = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::LIGHTING_DIRECT_COMP)?;
-        let denoise_atrous = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::DENOISE_ATROUS_COMP)?;
+        let lighting_direct = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::LIGHTING_DIRECT_COMP,
+        )?;
+        let denoise_atrous = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::DENOISE_ATROUS_COMP,
+        )?;
         let vol_fog_inject = create_compute_pipeline(
             &device,
             bindless.pipeline_layout,
@@ -318,7 +394,8 @@ impl RenderPipelines {
             bindless.pipeline_layout,
             shaders::VOL_FOG_INTEGRATE_COMP,
         )?;
-        let sky_effects = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::SKY_EFFECTS_COMP)?;
+        let sky_effects =
+            create_compute_pipeline(&device, bindless.pipeline_layout, shaders::SKY_EFFECTS_COMP)?;
         let auto_exposure_hist = create_compute_pipeline(
             &device,
             bindless.pipeline_layout,
@@ -338,8 +415,16 @@ impl RenderPipelines {
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::BLOOM_DOWN_COMP)?;
         let bloom_up =
             create_compute_pipeline(&device, bindless.pipeline_layout, shaders::BLOOM_UP_COMP)?;
-        let post_taa_aces = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::POST_TAA_ACES_COMP)?;
-        let post_tonemap = create_compute_pipeline(&device, bindless.pipeline_layout, shaders::POST_TONEMAP_COMP)?;
+        let post_taa_aces = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::POST_TAA_ACES_COMP,
+        )?;
+        let post_tonemap = create_compute_pipeline(
+            &device,
+            bindless.pipeline_layout,
+            shaders::POST_TONEMAP_COMP,
+        )?;
 
         Ok(Self {
             device,
@@ -363,6 +448,12 @@ impl RenderPipelines {
             material_bin_reserve,
             material_bin_scatter,
             material_resolve_bins,
+            vsm_check,
+            vsm_cull,
+            vsm_clear,
+            vsm_raster,
+            vsm_tri,
+            vsm_brick,
             vsm_invalidate,
             vsm_mark,
             vsm_allocate,
@@ -421,6 +512,12 @@ impl Drop for RenderPipelines {
             self.material_resolve_bins[3],
             self.material_resolve_bins[4],
             self.material_resolve_bins[5],
+            self.vsm_check,
+            self.vsm_cull,
+            self.vsm_clear,
+            self.vsm_raster,
+            self.vsm_tri,
+            self.vsm_brick,
             self.vsm_invalidate,
             self.vsm_mark,
             self.vsm_allocate,
@@ -469,8 +566,8 @@ pub struct HiZLayout {
 
 impl HiZLayout {
     pub fn for_extent(width: u32, height: u32) -> Self {
-        let mut w = (width.max(1) + 1) / 2;
-        let mut h = (height.max(1) + 1) / 2;
+        let mut w = width.max(1).div_ceil(2);
+        let mut h = height.max(1).div_ceil(2);
         let mip0_width = w.max(1);
         let mip0_height = h.max(1);
         let mut mips = Vec::with_capacity(14);
@@ -481,8 +578,8 @@ impl HiZLayout {
             if w == 1 && h == 1 {
                 break;
             }
-            w = ((w + 1) / 2).max(1);
-            h = ((h + 1) / 2).max(1);
+            w = w.div_ceil(2).max(1);
+            h = h.div_ceil(2).max(1);
         }
         let footer_offset = offset;
         let total_floats = footer_offset + 24;
@@ -525,7 +622,6 @@ pub struct FrameRenderTargets {
     pub gbuf_normal: GpuImage,
     pub depth: GpuImage,
     pub motion: GpuImage,
-    pub shadow_map: GpuImage,
     pub shadow_map_far: GpuImage,
     /// 2048×4096 R32F Dual-Slice VSM Physical Page Pool (`y=[0..2048)` Static Slice 0, `y=[2048..4096)` Dynamic Slice 1).
     pub vsm_pool: GpuImage,
@@ -548,8 +644,7 @@ pub struct FrameRenderTargets {
     pub hdr_color: GpuImage,
     /// Single 6-Mip Dual-Kawase HDR Bloom Pyramid (`w/2 .. w/64`, per-mip subresource tracked in RDG!)
     pub bloom_pyramid: GpuImage,
-    pub bloom_mip_views: [vk::ImageView; 6],
-    pub bloom_mip_count: u32,
+    pub bloom_mip_views: [vk::ImageView; crate::blackboard::MAX_BLOOM_MIPS],
     pub taa_history: [GpuImage; 2],
     pub ldr_output: GpuImage,
     pub readback_rgba8: GpuBuffer,
@@ -578,7 +673,6 @@ pub struct TargetBindlessSlots {
     pub gbuf_normal_u: u32,
     pub motion_s: u32,
     pub motion_u: u32,
-    pub shadow_map_s: u32,
     pub shadow_map_far_s: u32,
     pub vsm_pool_s: u32,
     pub vsm_pool_u: u32,
@@ -610,8 +704,8 @@ pub struct TargetBindlessSlots {
     pub vol_fog_integrated_u: u32,
     pub hdr_s: u32,
     pub hdr_u: u32,
-    pub bloom_s: [u32; 6],
-    pub bloom_u: [u32; 6],
+    pub bloom_s: [u32; crate::blackboard::MAX_BLOOM_MIPS],
+    pub bloom_u: [u32; crate::blackboard::MAX_BLOOM_MIPS],
     pub taa_s: [u32; 2],
     pub taa_u: [u32; 2],
     pub ldr_s: u32,
@@ -625,6 +719,8 @@ impl FrameRenderTargets {
         width: u32,
         height: u32,
     ) -> Result<Self> {
+        use crate::layout::{FOG_ATLAS_SIDE, FOG_TILE};
+        let [fog_w, fog_h] = FOG_TILE.map(|v| v * FOG_ATLAS_SIDE);
         let w = width.max(16);
         let h = height.max(16);
         let compute_s_u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
@@ -658,16 +754,6 @@ impl FrameRenderTargets {
             vk::Format::R16G16_SFLOAT,
             compute_s_u,
             vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
-        let shadow_map = GpuImage::new_2d(
-            Arc::clone(&device),
-            "ShadowMap_Near_2048",
-            2048,
-            2048,
-            vk::Format::D32_SFLOAT,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::DEPTH,
             1,
         )?;
         let shadow_map_far = GpuImage::new_2d(
@@ -748,9 +834,9 @@ impl FrameRenderTargets {
         // =========================================================================================
         let half_w = (w / 2).max(8);
         let half_h = (h / 2).max(8);
-        let bloom_w = (w >> 1).max(8);
-        let bloom_h = (h >> 1).max(8);
-        let bloom_mip_count = (bloom_w.max(bloom_h).ilog2() + 1).min(6);
+        let (bloom_w, bloom_h) = (half_w, half_h);
+        let bloom_mip_count =
+            (bloom_w.max(bloom_h).ilog2() + 1).min(crate::blackboard::MAX_BLOOM_MIPS as u32);
 
         // --- Transient Heap 0 (`RdgTransientHeap_A`): gbuf_albedo [Mat..Light] | hdr_color [Eff..TAA] | ldr_output [TM..Present]
         let (h_albedo, req_albedo) = GpuImage::create_unbacked_aliased_2d(
@@ -783,7 +869,11 @@ impl FrameRenderTargets {
         let heap_a = TransientMemoryHeap::allocate_and_bind_images(
             Arc::clone(&device),
             "RdgTransientHeap_A",
-            &[(h_albedo, req_albedo, 0), (h_hdr, req_hdr, 0), (h_ldr, req_ldr, 0)],
+            &[
+                (h_albedo, req_albedo, 0),
+                (h_hdr, req_hdr, 0),
+                (h_ldr, req_ldr, 0),
+            ],
         )?;
         let gbuf_albedo = GpuImage::from_bound_aliased_2d(
             Arc::clone(&device),
@@ -831,16 +921,16 @@ impl FrameRenderTargets {
         )?;
         let (h_vf_raw, req_vf_raw) = GpuImage::create_unbacked_aliased_2d(
             &device,
-            "VolFogRaw_1280x720",
-            1280,
-            720,
+            "VolFogRaw",
+            fog_w,
+            fog_h,
             vk::Format::R16G16B16A16_SFLOAT,
             compute_s_u,
             1,
         )?;
         let (h_bloom, req_bloom) = GpuImage::create_unbacked_aliased_2d(
             &device,
-            "BloomPyramid_6Mip",
+            "BloomPyramid",
             bloom_w,
             bloom_h,
             vk::Format::R16G16B16A16_SFLOAT,
@@ -850,7 +940,11 @@ impl FrameRenderTargets {
         let heap_b = TransientMemoryHeap::allocate_and_bind_images(
             Arc::clone(&device),
             "RdgTransientHeap_B",
-            &[(h_raw_dir, req_raw_dir, 0), (h_vf_raw, req_vf_raw, 0), (h_bloom, req_bloom, 0)],
+            &[
+                (h_raw_dir, req_raw_dir, 0),
+                (h_vf_raw, req_vf_raw, 0),
+                (h_bloom, req_bloom, 0),
+            ],
         )?;
         let raw_direct = GpuImage::from_bound_aliased_2d(
             Arc::clone(&device),
@@ -865,10 +959,10 @@ impl FrameRenderTargets {
         )?;
         let vol_fog_raw = GpuImage::from_bound_aliased_2d(
             Arc::clone(&device),
-            "VolFogRaw_1280x720",
+            "VolFogRaw",
             h_vf_raw,
-            1280,
-            720,
+            fog_w,
+            fog_h,
             vk::Format::R16G16B16A16_SFLOAT,
             vk::ImageAspectFlags::COLOR,
             1,
@@ -876,7 +970,7 @@ impl FrameRenderTargets {
         )?;
         let bloom_pyramid = GpuImage::from_bound_aliased_2d(
             Arc::clone(&device),
-            "BloomPyramid_6Mip",
+            "BloomPyramid",
             h_bloom,
             bloom_w,
             bloom_h,
@@ -885,10 +979,9 @@ impl FrameRenderTargets {
             bloom_mip_count,
             Arc::clone(&heap_b),
         )?;
-        let mut bloom_mip_views = [vk::ImageView::null(); 6];
-        for lvl in 0..6u32 {
-            let clamped = lvl.min(bloom_mip_count - 1);
-            bloom_mip_views[lvl as usize] = bloom_pyramid.create_mip_view(clamped)?;
+        let mut bloom_mip_views = [vk::ImageView::null(); crate::blackboard::MAX_BLOOM_MIPS];
+        for lvl in 0..bloom_mip_count {
+            bloom_mip_views[lvl as usize] = bloom_pyramid.create_mip_view(lvl)?;
         }
 
         // --- Transient Heap 2 (`RdgTransientHeap_C`):
@@ -1000,9 +1093,9 @@ impl FrameRenderTargets {
         )?;
         let (h_vf_int, req_vf_int) = GpuImage::create_unbacked_aliased_2d(
             &device,
-            "VolFogIntegrated_1280x720",
-            1280,
-            720,
+            "VolFogIntegrated",
+            fog_w,
+            fog_h,
             vk::Format::R16G16B16A16_SFLOAT,
             compute_s_u,
             1,
@@ -1025,10 +1118,10 @@ impl FrameRenderTargets {
         )?;
         let vol_fog_integrated = GpuImage::from_bound_aliased_2d(
             Arc::clone(&device),
-            "VolFogIntegrated_1280x720",
+            "VolFogIntegrated",
             h_vf_int,
-            1280,
-            720,
+            fog_w,
+            fog_h,
             vk::Format::R16G16B16A16_SFLOAT,
             vk::ImageAspectFlags::COLOR,
             1,
@@ -1045,18 +1138,66 @@ impl FrameRenderTargets {
             transient_vram_unaliased_bytes.saturating_sub(transient_vram_physical_bytes);
 
         let alias_regions = TargetAliasRegions {
-            gbuf_albedo: RdgAliasRegion { heap_id: 0, byte_start: 0, byte_end: req_albedo.size },
-            hdr_color: RdgAliasRegion { heap_id: 0, byte_start: 0, byte_end: req_hdr.size },
-            ldr_output: RdgAliasRegion { heap_id: 0, byte_start: 0, byte_end: req_ldr.size },
-            raw_direct: RdgAliasRegion { heap_id: 1, byte_start: 0, byte_end: req_raw_dir.size },
-            vol_fog_raw: RdgAliasRegion { heap_id: 1, byte_start: 0, byte_end: req_vf_raw.size },
-            bloom_pyramid: RdgAliasRegion { heap_id: 1, byte_start: 0, byte_end: req_bloom.size },
-            shadow_mask: RdgAliasRegion { heap_id: 2, byte_start: off_smask, byte_end: off_smask + req_smask.size },
-            gtao_raw: RdgAliasRegion { heap_id: 2, byte_start: off_gtao_raw, byte_end: off_gtao_raw + req_gtao_raw.size },
-            gtao_filtered: RdgAliasRegion { heap_id: 2, byte_start: off_gtao_filt, byte_end: off_gtao_filt + req_gtao_filt.size },
-            resolved_lighting: RdgAliasRegion { heap_id: 2, byte_start: 0, byte_end: req_resolved.size },
-            raw_indirect: RdgAliasRegion { heap_id: 3, byte_start: 0, byte_end: req_raw_ind.size },
-            vol_fog_integrated: RdgAliasRegion { heap_id: 3, byte_start: 0, byte_end: req_vf_int.size },
+            gbuf_albedo: RdgAliasRegion {
+                heap_id: 0,
+                byte_start: 0,
+                byte_end: req_albedo.size,
+            },
+            hdr_color: RdgAliasRegion {
+                heap_id: 0,
+                byte_start: 0,
+                byte_end: req_hdr.size,
+            },
+            ldr_output: RdgAliasRegion {
+                heap_id: 0,
+                byte_start: 0,
+                byte_end: req_ldr.size,
+            },
+            raw_direct: RdgAliasRegion {
+                heap_id: 1,
+                byte_start: 0,
+                byte_end: req_raw_dir.size,
+            },
+            vol_fog_raw: RdgAliasRegion {
+                heap_id: 1,
+                byte_start: 0,
+                byte_end: req_vf_raw.size,
+            },
+            bloom_pyramid: RdgAliasRegion {
+                heap_id: 1,
+                byte_start: 0,
+                byte_end: req_bloom.size,
+            },
+            shadow_mask: RdgAliasRegion {
+                heap_id: 2,
+                byte_start: off_smask,
+                byte_end: off_smask + req_smask.size,
+            },
+            gtao_raw: RdgAliasRegion {
+                heap_id: 2,
+                byte_start: off_gtao_raw,
+                byte_end: off_gtao_raw + req_gtao_raw.size,
+            },
+            gtao_filtered: RdgAliasRegion {
+                heap_id: 2,
+                byte_start: off_gtao_filt,
+                byte_end: off_gtao_filt + req_gtao_filt.size,
+            },
+            resolved_lighting: RdgAliasRegion {
+                heap_id: 2,
+                byte_start: 0,
+                byte_end: req_resolved.size,
+            },
+            raw_indirect: RdgAliasRegion {
+                heap_id: 3,
+                byte_start: 0,
+                byte_end: req_raw_ind.size,
+            },
+            vol_fog_integrated: RdgAliasRegion {
+                heap_id: 3,
+                byte_start: 0,
+                byte_end: req_vf_int.size,
+            },
         };
 
         let hiz_layout = HiZLayout::for_extent(w, h);
@@ -1118,8 +1259,6 @@ impl FrameRenderTargets {
             gbuf_normal_u: bindless.register_storage_image(gbuf_normal.view),
             motion_s: bindless.register_sampled_image(motion.view, ro),
             motion_u: bindless.register_storage_image(motion.view),
-            shadow_map_s: bindless
-                .register_sampled_image(shadow_map.view, vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL),
             shadow_map_far_s: bindless.register_sampled_image(
                 shadow_map_far.view,
                 vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
@@ -1154,22 +1293,20 @@ impl FrameRenderTargets {
             vol_fog_integrated_u: bindless.register_storage_image(vol_fog_integrated.view),
             hdr_s: bindless.register_sampled_image(hdr_color.view, ro),
             hdr_u: bindless.register_storage_image(hdr_color.view),
-            bloom_s: [
-                bindless.register_sampled_image(bloom_mip_views[0], ro),
-                bindless.register_sampled_image(bloom_mip_views[1], ro),
-                bindless.register_sampled_image(bloom_mip_views[2], ro),
-                bindless.register_sampled_image(bloom_mip_views[3], ro),
-                bindless.register_sampled_image(bloom_mip_views[4], ro),
-                bindless.register_sampled_image(bloom_mip_views[5], ro),
-            ],
-            bloom_u: [
-                bindless.register_storage_image(bloom_mip_views[0]),
-                bindless.register_storage_image(bloom_mip_views[1]),
-                bindless.register_storage_image(bloom_mip_views[2]),
-                bindless.register_storage_image(bloom_mip_views[3]),
-                bindless.register_storage_image(bloom_mip_views[4]),
-                bindless.register_storage_image(bloom_mip_views[5]),
-            ],
+            bloom_s: bloom_mip_views.map(|v| {
+                if v == vk::ImageView::null() {
+                    u32::MAX
+                } else {
+                    bindless.register_sampled_image(v, ro)
+                }
+            }),
+            bloom_u: bloom_mip_views.map(|v| {
+                if v == vk::ImageView::null() {
+                    u32::MAX
+                } else {
+                    bindless.register_storage_image(v)
+                }
+            }),
             taa_s: [
                 bindless.register_sampled_image(taa0.view, ro),
                 bindless.register_sampled_image(taa1.view, ro),
@@ -1184,7 +1321,13 @@ impl FrameRenderTargets {
 
         // Transition initial persistent targets (TAA histories, Dual-Slice VSM pool, Time-Sliced SkyPrefilter) cleanly!
         device.immediate_submit(|cmd| {
-            let barriers = [taa0.handle, taa1.handle, vsm_pool.handle, sky_prefilter.handle].map(|img| {
+            let barriers = [
+                taa0.handle,
+                taa1.handle,
+                vsm_pool.handle,
+                sky_prefilter.handle,
+            ]
+            .map(|img| {
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
                     .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -1219,7 +1362,6 @@ impl FrameRenderTargets {
             gbuf_normal,
             depth,
             motion,
-            shadow_map,
             shadow_map_far,
             vsm_pool,
             shadow_mask,
@@ -1238,7 +1380,6 @@ impl FrameRenderTargets {
             hdr_color,
             bloom_pyramid,
             bloom_mip_views,
-            bloom_mip_count,
             taa_history: [taa0, taa1],
             ldr_output,
             readback_rgba8,
@@ -1254,7 +1395,11 @@ impl FrameRenderTargets {
         })
     }
 
-    pub fn as_rdg_resource(img: &GpuImage, sampled_slot: u32, storage_slot: u32) -> RenderImageResource {
+    pub fn as_rdg_resource(
+        img: &GpuImage,
+        sampled_slot: u32,
+        storage_slot: u32,
+    ) -> RenderImageResource {
         RenderImageResource {
             image: img.handle,
             view: img.view,
@@ -1316,7 +1461,7 @@ pub struct DynamicFrameBuffers {
     pub vsm_frame_buf: GpuBuffer,
     /// 320-bit (`uint[10]`) screen-space VSM page request bitmask (GpuOnly VRAM, cleared via FillBuffer).
     pub vsm_wanted_buf: GpuBuffer,
-    /// 320-bit (`uint[10]`) GPU dynamic-instance VSM dirty invalidation bitmask (GpuOnly VRAM, cleared via FillBuffer).
+    /// Dynamic shadow masks and order-independent static caster signatures per virtual page.
     pub vsm_dynamic_mask_buf: GpuBuffer,
     /// 3D Froxel Clustered LightGrid (`16×10×24 = 3840` clusters × 32 uints + 16 global header = 491,584B `GpuOnly`)!
     pub light_grid_buf: GpuBuffer,
@@ -1347,28 +1492,25 @@ pub struct DynamicFrameBuffers {
     pub brick_depth_buckets_buf: GpuBuffer,
     pub shadow_near_clusters_buf: GpuBuffer,
     pub shadow_far_clusters_buf: GpuBuffer,
-    /// Dedicated Near & Far Shadow Cascade `4×4×4` Voxel Brick work queues (`brick_shadow_mesh.slang`)
+    /// Dedicated VSM and horizon cascade `4×4×4` Voxel Brick work queues (`brick_shadow_mesh.slang`)
     pub shadow_near_bricks_buf: GpuBuffer,
     pub shadow_far_bricks_buf: GpuBuffer,
     /// Official UE Per-Pixel Material Shading Binning (`uint[MAX_SHADED_PIXELS]` + `GpuShadingBinMeta[6]` + `VkDispatchIndirectCommand[6]`)
     pub mat_pixel_list_buf: GpuBuffer,
     pub mat_bin_meta_buf: GpuBuffer,
     pub mat_args_buf: GpuBuffer,
-    /// 200-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA descriptor table (`GpuVisFrameDesc`)
+    /// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA descriptor table (`GpuVisFrameDesc`)
     pub vis_frame_buf: GpuBuffer,
     /// Double-buffered 128-byte scene-agnostic `GpuWorldSurfaceParams` uniform buffer (zero Frame N-1 race!).
     pub world_surface_buf: GpuBuffer,
     /// Double-buffered 64-byte data-driven `GpuAtmosphereParams` uniform buffer.
     pub atmosphere_buf: GpuBuffer,
-    /// GPU open-addressing hash-table SVT feedback deduplication (`uint[512]` + compacted `uint[257]`)!
-    pub svt_feedback_hash_buf: GpuBuffer,
-    pub svt_feedback_compact_buf: GpuBuffer,
-    pub svt_feedback_compact_readback_buf: GpuBuffer,
-    /// GPU open-addressing hash-table Geometry Page Streaming feedback (`uint[1024]` + compacted `uint2[513]`
-    /// + 1024-bit resident streaming page active-use bitmask `uint[32]` + zero-stall `N - 2` readbacks)!
-    pub geom_feedback_hash_buf: GpuBuffer,
-    pub geom_feedback_compact_buf: GpuBuffer,
-    pub geom_feedback_compact_readback_buf: GpuBuffer,
+    /// Feedback table of tile keys and sample counts.
+    pub svt_feedback_buf: GpuBuffer,
+    pub svt_feedback_readback_buf: GpuBuffer,
+    /// GPU request hash table, read after this frame slot retires.
+    pub geom_feedback_buf: GpuBuffer,
+    pub geom_feedback_readback_buf: GpuBuffer,
     pub geom_page_used_bits_buf: GpuBuffer,
     pub geom_page_used_bits_readback_buf: GpuBuffer,
     /// 576-byte (`uint[144]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
@@ -1440,7 +1582,11 @@ pub struct GpuSceneCache {
     pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
     /// Persistent cross-frame VSM physical page cache tags (`int4[256]`), virtual->physical mapping (`uint[320]`),
     /// dirty page worklist (`uint2[256]`), and dispatch indirect args (`uint[4]`).
+    pub vsm_depth_buf: GpuBuffer,
     pub vsm_tags_buf: GpuBuffer,
+    shadow_quality: crate::paging::QualityScale,
+    geometry_quality: crate::paging::QualityScale,
+    pub geometry_error_scale: f32,
     pub vsm_mapping_buf: GpuBuffer,
     pub vsm_dirty_buf: GpuBuffer,
     pub vsm_args_buf: GpuBuffer,
@@ -1457,13 +1603,15 @@ pub struct GpuSceneCache {
     /// Latest zero-stall GPU->CPU feedback packet retired from frame `N - 2`.
     pub last_gpu_feedback: GpuFeedbackPacket,
     /// Latest zero-stall GPU-deduplicated SVT tile feedback keys retired from frame `N - 2` (up to 256/frame!).
-    pub last_svt_compact_keys: Vec<u32>,
+    pub last_svt_requests: Vec<(u32, u32)>,
+    pub svt_feedback_probe_failures: u32,
     /// Latest zero-stall GPU-deduplicated Geometry Page Streaming requests `(req_key, prio)` retired from `N - 2`.
+    pub geom_feedback_probe_failures: u32,
     pub last_geom_feedback_requests: Vec<(u32, u32)>,
     /// Latest zero-stall resident streaming geometry page active-use bitmask (1 bit / physical slot) retired from `N - 2`.
     pub last_geom_page_used_bits: [u32; GeometryStreamingSystem::USED_BITS_WORDS],
     /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + Depth-Bucket Brick + Per-Pixel Bin counters retired from frame `N - 2`.
-    pub last_cluster_args: [u32; 144],
+    pub last_cluster_args: [u32; cluster_args::WORD_COUNT],
     /// Optional offline `.ndag` disk cache directory (zero runtime re-baking when populated!).
     pub dag_cache_dir: Option<PathBuf>,
     pub dag_assets_baked: u32,
@@ -1491,7 +1639,8 @@ impl GpuSceneCache {
     pub const MAX_CLUSTERS: usize = 2_097_152;
     pub const MAX_VISIBLE_TRIS: usize = 524_288;
     pub const MAX_BRICK_JOBS: usize = 524_288;
-    pub const MAX_SHADOW_BRICKS: usize = 262_144;
+    /// Queue entries per cascade, in mesh workgroups (not individual bricks).
+    pub const MAX_SHADOW_BRICK_JOBS: usize = 524_288;
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
     pub const MAX_SHADOW_CLUSTERS: usize = 262_144;
     pub const MAX_SHADED_PIXELS: usize = 4_194_304; // Supports up to 2560×1600 / 4K compacted per-pixel bins!
@@ -1665,7 +1814,9 @@ impl GpuSceneCache {
                 vsm_frame_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("VsmFrame_{slot}"),
-                    std::mem::size_of::<GpuVsmFrame>() as u64,
+                    (std::mem::size_of::<GpuVsmFrame>()
+                        + GeometryStreamingSystem::MAX_REGISTERED_ASSETS * 4)
+                        as u64,
                     usage,
                     MemoryLocation::CpuToGpu,
                 )?,
@@ -1678,15 +1829,19 @@ impl GpuSceneCache {
                 )?,
                 vsm_dynamic_mask_buf: GpuBuffer::new(
                     Arc::clone(&device),
-                    &format!("VsmDynamicMask_{slot}"),
-                    40,
+                    &format!("VsmCasterState_{slot}"),
+                    40 + 320 * 8,
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                     MemoryLocation::GpuOnly,
                 )?,
                 light_grid_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ClusteredLightGrid_{slot}"),
-                    ((3840 * 32 + 16) * 4) as u64,
+                    u64::from(
+                        crate::layout::LIGHT_GRID.into_iter().product::<u32>()
+                            * crate::layout::LIGHT_CELL_WORDS
+                            + crate::layout::GLOBAL_LIGHT_WORDS,
+                    ) * 4,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
@@ -1839,14 +1994,14 @@ impl GpuSceneCache {
                 shadow_near_bricks_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ShadowNearBricks_{slot}"),
-                    (Self::MAX_SHADOW_BRICKS * 16) as u64,
+                    (Self::MAX_SHADOW_BRICK_JOBS * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
                 shadow_far_bricks_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ShadowFarBricks_{slot}"),
-                    (Self::MAX_SHADOW_BRICKS * 16) as u64,
+                    (Self::MAX_SHADOW_BRICK_JOBS * 16) as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                     MemoryLocation::GpuOnly,
                 )?,
@@ -1902,58 +2057,44 @@ impl GpuSceneCache {
                     b.write_mapped(0, bytemuck::bytes_of(&GpuAtmosphereParams::default()))?;
                     b
                 },
-                svt_feedback_hash_buf: GpuBuffer::new(
+                svt_feedback_buf: GpuBuffer::new(
                     Arc::clone(&device),
-                    &format!("SvtFbHash_{slot}"),
-                    512 * 4,
-                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-                    MemoryLocation::GpuOnly,
-                )?,
-                svt_feedback_compact_buf: GpuBuffer::new(
-                    Arc::clone(&device),
-                    &format!("SvtFbCompact_{slot}"),
-                    257 * 4,
+                    &format!("SvtFeedback_{slot}"),
+                    crate::paging::FEEDBACK_BYTES as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::TRANSFER_DST
                         | vk::BufferUsageFlags::TRANSFER_SRC,
                     MemoryLocation::GpuOnly,
                 )?,
-                svt_feedback_compact_readback_buf: {
+                svt_feedback_readback_buf: {
                     let mut b = GpuBuffer::new(
                         Arc::clone(&device),
-                        &format!("SvtFbCompactReadback_{slot}"),
-                        257 * 4,
+                        &format!("SvtFeedbackReadback_{slot}"),
+                        crate::paging::FEEDBACK_BYTES as u64,
                         vk::BufferUsageFlags::TRANSFER_DST,
                         MemoryLocation::GpuToCpu,
                     )?;
-                    b.write_mapped(0, &vec![0u8; 257 * 4])?;
+                    b.write_mapped(0, &vec![0u8; crate::paging::FEEDBACK_BYTES])?;
                     b
                 },
-                geom_feedback_hash_buf: GpuBuffer::new(
+                geom_feedback_buf: GpuBuffer::new(
                     Arc::clone(&device),
-                    &format!("GeomFbHash_{slot}"),
-                    1024 * 4,
-                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-                    MemoryLocation::GpuOnly,
-                )?,
-                geom_feedback_compact_buf: GpuBuffer::new(
-                    Arc::clone(&device),
-                    &format!("GeomFbCompact_{slot}"),
-                    513 * 8,
+                    &format!("GeomFeedback_{slot}"),
+                    crate::paging::FEEDBACK_BYTES as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::TRANSFER_DST
                         | vk::BufferUsageFlags::TRANSFER_SRC,
                     MemoryLocation::GpuOnly,
                 )?,
-                geom_feedback_compact_readback_buf: {
+                geom_feedback_readback_buf: {
                     let mut b = GpuBuffer::new(
                         Arc::clone(&device),
-                        &format!("GeomFbCompactReadback_{slot}"),
-                        513 * 8,
+                        &format!("GeomFeedbackReadback_{slot}"),
+                        crate::paging::FEEDBACK_BYTES as u64,
                         vk::BufferUsageFlags::TRANSFER_DST,
                         MemoryLocation::GpuToCpu,
                     )?;
-                    b.write_mapped(0, &vec![0u8; 513 * 8])?;
+                    b.write_mapped(0, &vec![0u8; crate::paging::FEEDBACK_BYTES])?;
                     b
                 },
                 geom_page_used_bits_buf: GpuBuffer::new(
@@ -1979,7 +2120,7 @@ impl GpuSceneCache {
                 cluster_args_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("ClusterArgs_{slot}"),
-                    576,
+                    cluster_args::BYTE_COUNT as u64,
                     vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::INDIRECT_BUFFER
                         | vk::BufferUsageFlags::TRANSFER_DST
@@ -1990,11 +2131,11 @@ impl GpuSceneCache {
                     let mut b = GpuBuffer::new(
                         Arc::clone(&device),
                         &format!("ClusterArgsReadback_{slot}"),
-                        576,
+                        cluster_args::BYTE_COUNT as u64,
                         vk::BufferUsageFlags::TRANSFER_DST,
                         MemoryLocation::GpuToCpu,
                     )?;
-                    b.write_mapped(0, &[0u8; 576])?;
+                    b.write_mapped(0, &[0u8; cluster_args::BYTE_COUNT])?;
                     b
                 },
             })
@@ -2002,17 +2143,24 @@ impl GpuSceneCache {
 
         let frame_bufs = [make_frame_bufs(0)?, make_frame_bufs(1)?];
 
+        let vsm_depth_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            "VsmStaticDynamicDepth",
+            2 * 256 * 128 * 128 * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
         let vsm_tags_buf = GpuBuffer::new(
             Arc::clone(&device),
             "VsmPersistentTags256",
-            256 * 16,
+            256 * (16 + 8),
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
         let vsm_mapping_buf = GpuBuffer::new(
             Arc::clone(&device),
             "VsmMapping320",
-            320 * 4,
+            (320 + 30) * 4,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
@@ -2228,6 +2376,10 @@ impl GpuSceneCache {
             pending_mat_uploads: vec![(0, default_mat)],
             material_slots_used: 1,
             frame_bufs,
+            vsm_depth_buf,
+            shadow_quality: Default::default(),
+            geometry_quality: Default::default(),
+            geometry_error_scale: 1.0,
             vsm_tags_buf,
             vsm_mapping_buf,
             vsm_dirty_buf,
@@ -2241,10 +2393,12 @@ impl GpuSceneCache {
             sky_sh_buf,
             exposure_buf,
             last_gpu_feedback: GpuFeedbackPacket::default(),
-            last_svt_compact_keys: Vec::with_capacity(256),
+            last_svt_requests: Vec::with_capacity(512),
+            svt_feedback_probe_failures: 0,
+            geom_feedback_probe_failures: 0,
             last_geom_feedback_requests: Vec::with_capacity(512),
             last_geom_page_used_bits: [0u32; GeometryStreamingSystem::USED_BITS_WORDS],
-            last_cluster_args: [0u32; 144],
+            last_cluster_args: [0u32; cluster_args::WORD_COUNT],
             dag_cache_dir,
             dag_assets_baked: 0,
             dag_cache_hits: 0,
@@ -2263,16 +2417,9 @@ impl GpuSceneCache {
         &mut self,
         id: AssetId,
         assets: &AssetRegistry,
-    ) -> Result<Option<(u32, vk::Buffer, vk::IndexType, u32, bool, u32)>> {
+    ) -> Result<Option<MeshDrawInfo>> {
         if let Some(m) = self.meshes.get(&id) {
-            return Ok(Some((
-                m.mesh_idx,
-                m.index_buf.as_ref().map(|b| b.handle).unwrap_or(vk::Buffer::null()),
-                m.index_type,
-                m.index_count,
-                m.dag_asset_id.is_some(),
-                m.bvh_depth,
-            )));
+            return Ok(Some(m.draw_info()));
         }
         let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
             return Ok(None);
@@ -2292,11 +2439,8 @@ impl GpuSceneCache {
         // Loads ONLY `.ndag` v10 metadata + pinned 64 KiB Root Pages (`ZERO` full-asset vertex/skin/index
         // VRAM allocation!). Fine 128 KiB Streaming Pages stream asynchronously via `DiskIoService` + Transfer DMA!
         if dag_eligible
-            && let Some((meta, cache_hit)) = load_or_bake_paged_dag_metadata(
-                &mesh,
-                allow_voxels,
-                self.dag_cache_dir.as_deref(),
-            )
+            && let Some((meta, cache_hit)) =
+                load_or_bake_paged_dag_metadata(&mesh, allow_voxels, self.dag_cache_dir.as_deref())
         {
             let bvh_depth = meta.bvh_depth.max(1);
             if let Some((runtime_aid, ca_bda, has_voxel_bricks)) =
@@ -2339,22 +2483,15 @@ impl GpuSceneCache {
                         has_voxel_bricks,
                     },
                 );
-                return Ok(Some((
-                    mesh_idx,
-                    vk::Buffer::null(),
-                    vk::IndexType::UINT32,
-                    count,
-                    true,
-                    bvh_depth,
-                )));
+                return Ok(Some(self.meshes[&id].draw_info()));
             }
         }
 
         // Traditional VS/FS Mesh Path (Terrain, Water, Proxies, small props < 144 indices, or fallback GPU):
         // Slim 24-byte Static Vertex + optional 8-byte Skinning Side-Stream + 16/32-bit Index Buffer!
         let mut verts = Vec::with_capacity(mesh.positions.len());
-        let has_skin = mesh.joints.len() == mesh.positions.len()
-            && mesh.weights.len() == mesh.positions.len();
+        let has_skin =
+            mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
         let mut skin_verts = if has_skin {
             Vec::with_capacity(mesh.positions.len())
         } else {
@@ -2376,7 +2513,7 @@ impl GpuSceneCache {
         let use_u16 = mesh.positions.len() <= 65_535;
         let idx_u16: Vec<u16> = if use_u16 {
             let mut v: Vec<u16> = mesh.indices.iter().map(|&i| i as u16).collect();
-            if v.len() % 2 != 0 {
+            if !v.len().is_multiple_of(2) {
                 v.push(0); // Pad to 4-byte multiple for BDA u32-word fetches in `loadMeshIndex`!
             }
             v
@@ -2487,7 +2624,6 @@ impl GpuSceneCache {
         let v_bda = vertex_buf.device_address;
         let s_bda = skin_buf.as_ref().map(|b| b.device_address).unwrap_or(0);
         let i_bda = index_buf.device_address;
-        let i_handle = index_buf.handle;
 
         let mesh_idx = self.next_mesh_idx;
         self.next_mesh_idx += 1;
@@ -2520,7 +2656,7 @@ impl GpuSceneCache {
                 has_voxel_bricks: false,
             },
         );
-        Ok(Some((mesh_idx, i_handle, index_type, count, false, 1)))
+        Ok(Some(self.meshes[&id].draw_info()))
     }
 
     #[inline]
@@ -2548,31 +2684,45 @@ impl GpuSceneCache {
             return Ok(existing_slot.unwrap_or(0));
         };
         let albedo_vt = match m.albedo_tex {
-            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
+            Some(th) => self
+                .vt
+                .resolve_or_upload(th.id, assets, TextureUsage::Color)?,
             None => u32::MAX,
         };
         let uv_lut_vt = match m.uv_lut_tex {
-            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::LutPalette)?,
+            Some(th) => self
+                .vt
+                .resolve_or_upload(th.id, assets, TextureUsage::LutPalette)?,
             None => u32::MAX,
         };
         let normal_vt = match m.normal_tex {
-            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::NormalMap)?,
+            Some(th) => self
+                .vt
+                .resolve_or_upload(th.id, assets, TextureUsage::NormalMap)?,
             None => u32::MAX,
         };
         let orm_vt = match m.orm_tex {
-            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::LinearData)?,
+            Some(th) => self
+                .vt
+                .resolve_or_upload(th.id, assets, TextureUsage::LinearData)?,
             None => u32::MAX,
         };
         let detail_a_vt = match m.detail_tex_a {
-            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
+            Some(th) => self
+                .vt
+                .resolve_or_upload(th.id, assets, TextureUsage::Color)?,
             None => u32::MAX,
         };
         let detail_b_vt = match m.detail_tex_b {
-            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
+            Some(th) => self
+                .vt
+                .resolve_or_upload(th.id, assets, TextureUsage::Color)?,
             None => u32::MAX,
         };
         let detail_c_vt = match m.detail_tex_c {
-            Some(th) => self.vt.resolve_or_upload(th.id, assets, TextureUsage::Color)?,
+            Some(th) => self
+                .vt
+                .resolve_or_upload(th.id, assets, TextureUsage::Color)?,
             None => u32::MAX,
         };
         let mat_slot = if let Some(s) = existing_slot {
@@ -2640,7 +2790,14 @@ impl GpuSceneCache {
             let mat_idx = self.ensure_material_slot(part.material, assets)?;
             let bounds_sphere = assets
                 .get(part.mesh)
-                .map(|m| [m.bounds_center[0], m.bounds_center[1], m.bounds_center[2], m.bounds_radius])
+                .map(|m| {
+                    [
+                        m.bounds_center[0],
+                        m.bounds_center[1],
+                        m.bounds_center[2],
+                        m.bounds_radius,
+                    ]
+                })
                 .unwrap_or([0.0, 0.0, 0.0, 1.0]);
             resolved_parts.push(Some(ResolvedPart {
                 mesh_idx,
@@ -2673,7 +2830,8 @@ impl GpuSceneCache {
                 tint_packed: pack_unorm8x4(pl.tint),
                 part_bounds_sphere: rp.bounds_sphere,
             };
-            self.pending_assembly_uploads.push((offset + count, gpu_part));
+            self.pending_assembly_uploads
+                .push((offset + count, gpu_part));
             count += 1;
             max_depth = max_depth.max(rp.bvh_depth);
             eff_tris += rp.tri_count;
@@ -2782,10 +2940,15 @@ impl GpuSceneCache {
         Ok(copies)
     }
 
-    /// Upload current frame's `RenderSnapshot` into persistent `GpuOnly` GPUScene via dirty-scatter
-    /// patches (99%+ PCIe upload savings for static scenes!), dynamic-only `prev_models_buf`,
-    /// persistent `material_table_buf` & `mesh_table_buf`, double-buffered `GpuWorldSurfaceParams`,
-    /// and 200-byte `GpuVisFrameDesc`.
+    /// Publish per-asset page revisions to the shadow cache for this frame.
+    pub fn publish_geometry_revisions(&mut self, frame_slot: usize) -> Result<()> {
+        // Only write the retired slot, after staging this frame's geometry fixups.
+        self.frame_bufs[frame_slot].vsm_frame_buf.write_mapped(
+            std::mem::size_of::<GpuVsmFrame>(),
+            bytemuck::cast_slice(&self.geom_streaming.revisions),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_frame(
         &mut self,
@@ -2796,6 +2959,8 @@ impl GpuSceneCache {
         denoise_mode: u32,
         atmosphere: GpuAtmosphereParams,
         world_surface: GpuWorldSurfaceParams,
+        budgets: crate::PageBudgets,
+        shadows_enabled: bool,
     ) -> Result<()> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
 
@@ -2809,34 +2974,23 @@ impl GpuSceneCache {
                 );
             }
             let args_bytes = std::mem::size_of_val(&self.last_cluster_args);
-            if let Ok(cbytes) = self.frame_bufs[slot].cluster_args_readback_buf.read_mapped()
+            if let Ok(cbytes) = self.frame_bufs[slot]
+                .cluster_args_readback_buf
+                .read_mapped()
                 && cbytes.len() >= args_bytes
             {
                 self.last_cluster_args
                     .copy_from_slice(bytemuck::cast_slice(&cbytes[..args_bytes]));
             }
-            self.last_svt_compact_keys.clear();
-            if let Ok(sbytes) = self.frame_bufs[slot]
-                .svt_feedback_compact_readback_buf
-                .read_mapped()
-                && sbytes.len() >= 257 * 4
-            {
-                let words: &[u32] = bytemuck::cast_slice(&sbytes[..257 * 4]);
-                let cnt = (words[0] as usize).min(256);
-                self.last_svt_compact_keys.extend_from_slice(&words[1..1 + cnt]);
-            }
-            self.last_geom_feedback_requests.clear();
-            if let Ok(gbytes) = self.frame_bufs[slot]
-                .geom_feedback_compact_readback_buf
-                .read_mapped()
-                && gbytes.len() >= 513 * 8
-            {
-                let pairs: &[[u32; 2]] = bytemuck::cast_slice(&gbytes[..513 * 8]);
-                let cnt = (pairs[0][0] as usize).min(512);
-                for &[k, prio] in &pairs[1..1 + cnt] {
-                    self.last_geom_feedback_requests.push((k, prio));
-                }
-            }
+            let fb = &self.frame_bufs[slot];
+            self.svt_feedback_probe_failures = crate::paging::read_feedback(
+                fb.svt_feedback_readback_buf.read_mapped()?,
+                &mut self.last_svt_requests,
+            );
+            self.geom_feedback_probe_failures = crate::paging::read_feedback(
+                fb.geom_feedback_readback_buf.read_mapped()?,
+                &mut self.last_geom_feedback_requests,
+            );
             self.last_geom_page_used_bits = [0u32; GeometryStreamingSystem::USED_BITS_WORDS];
             let used_bytes = GeometryStreamingSystem::USED_BITS_WORDS * 4;
             if let Ok(ubytes) = self.frame_bufs[slot]
@@ -2880,8 +3034,9 @@ impl GpuSceneCache {
             asm_count: u32,
         }
         let mut prepared: Vec<PreparedMeta> = Vec::with_capacity(snapshot.items.len());
-        let mut trad_groups: BTreeMap<(AssetId, bool, bool), (vk::Buffer, vk::IndexType, u32, Vec<usize>)> =
-            BTreeMap::new();
+        type BatchKey = (AssetId, bool, bool);
+        type BatchData = (vk::Buffer, vk::IndexType, u32, Vec<usize>);
+        let mut trad_groups = BTreeMap::<BatchKey, BatchData>::new();
         let mut skeletal_foliage_cnt = 0u32;
         let mut voxel_foliage_cnt = 0u32;
         let mut dag_inst_cnt = 0u32;
@@ -2948,7 +3103,11 @@ impl GpuSceneCache {
             else {
                 continue;
             };
-            let mat_idx = self.asset_to_mat_slot.get(&item.material.id).copied().unwrap_or(0);
+            let mat_idx = self
+                .asset_to_mat_slot
+                .get(&item.material.id)
+                .copied()
+                .unwrap_or(0);
 
             if use_dag {
                 dag_inst_cnt += 1;
@@ -3148,7 +3307,7 @@ impl GpuSceneCache {
         self.active_assembly_instance_count = asm_inst_cnt;
         self.active_skeletal_foliage_count = skeletal_foliage_cnt;
         self.active_voxel_foliage_count = voxel_foliage_cnt;
-        self.max_scene_bvh_depth = max_bvh_depth.clamp(1, 8);
+        self.max_scene_bvh_depth = max_bvh_depth.max(1);
         self.dirty_patch_count = dirty_patches.len() as u32;
 
         // Pre-seed indirect draw buffers (`instance_count = 0`; GPU compute culling atomically increments!)
@@ -3192,6 +3351,13 @@ impl GpuSceneCache {
         let mesh_table_bda = self.mesh_table_buf.device_address;
         let instances_gpu_bda = self.instances_gpu_buf.device_address;
         let skins_gpu_bda = self.frame_bufs[slot].skins_gpu_buf.device_address;
+        let stats = self.geom_streaming.stats;
+        let demand = stats.active_used_pages + stats.feedback_requests;
+        self.geometry_error_scale = self
+            .geometry_quality
+            .update(demand as f32 / GeometryStreamingSystem::MAX_STREAMING_PAGES as f32);
+        let pressure = self.last_gpu_feedback.shadow_pressure();
+        let shadow_scale = self.shadow_quality.update(pressure) * self.geometry_error_scale;
         let gpu_cam = GpuCamera {
             view: view.to_cols_array_2d(),
             proj: proj.to_cols_array_2d(),
@@ -3238,7 +3404,7 @@ impl GpuSceneCache {
                 scene_origin_delta.z,
                 self.max_scene_bvh_depth as f32,
             ],
-            shadow_cascade_params: [100.0, 720.0, 0.22, 1.80],
+            shadow_cascade_params: [100.0, 720.0, 0.16 * shadow_scale, 1.80 * shadow_scale],
             mesh_table_bda,
             prev_models_bda: self.frame_bufs[slot].prev_models_buf.device_address,
             svt_page_table_bda: self.vt.page_table_bda(),
@@ -3246,13 +3412,18 @@ impl GpuSceneCache {
             camera_flags,
             geom_root_pool_bda: self.geom_streaming.root_pool_bda(),
             geom_stream_pool_bda: self.geom_streaming.stream_pool_bda(),
-            geom_feedback_hash_bda: self.frame_bufs[slot].geom_feedback_hash_buf.device_address,
-            geom_feedback_compact_bda: self.frame_bufs[slot].geom_feedback_compact_buf.device_address,
+            feedback_mask: crate::paging::FEEDBACK_MASK,
+            shadow_streaming: u32::from(shadows_enabled && budgets.shadow_geometry_installs > 0),
+            geom_feedback_bda: self.frame_bufs[slot].geom_feedback_buf.device_address,
             geom_page_used_bits_bda: self.frame_bufs[slot].geom_page_used_bits_buf.device_address,
             assembly_transforms_bda: self.assembly_transforms_buf.device_address,
         };
 
-        let gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);
+        let mut gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);
+        for level in &mut gpu_vsm.levels {
+            level[3] ^= shadow_scale.to_bits() as i32;
+        }
+        gpu_vsm.limits[3] = budgets.shadow_updates.min(gpu_vsm.limits[2]);
         let vis64_bda = self.targets.vis64_buf.device_address;
         let shading_mask_bda = self.targets.shading_mask_buf.device_address;
         let vt_table_bda = self.vt.table_bda();
@@ -3288,14 +3459,14 @@ impl GpuSceneCache {
             cluster_args_bda: fb.cluster_args_buf.device_address,
             shading_mask_bda,
             world_surface_bda,
-            svt_feedback_hash_bda: fb.svt_feedback_hash_buf.device_address,
-            svt_feedback_compact_bda: fb.svt_feedback_compact_buf.device_address,
+            svt_feedback_bda: fb.svt_feedback_buf.device_address,
             soft_tri_p1_bda: fb.cluster_soft_tri_pass1_buf.device_address,
             soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
         };
         fb.vis_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vis_frame))?;
-        fb.camera_buf.write_mapped(0, bytemuck::bytes_of(&gpu_cam))?;
+        fb.camera_buf
+            .write_mapped(0, bytemuck::bytes_of(&gpu_cam))?;
         fb.vsm_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vsm))?;
         if !dirty_patches.is_empty() {
@@ -3373,8 +3544,8 @@ fn create_graphics_pipeline(
     let msaa = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(true)
+        .depth_test_enable(depth_format != vk::Format::UNDEFINED)
+        .depth_write_enable(depth_format != vk::Format::UNDEFINED)
         .depth_compare_op(if reverse_z {
             vk::CompareOp::GREATER_OR_EQUAL
         } else {
@@ -3392,8 +3563,7 @@ fn create_graphics_pipeline(
     let color_blend =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic_state =
-        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
     let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(color_formats)
@@ -3469,8 +3639,8 @@ fn create_mesh_graphics_pipeline(
     let msaa = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(true)
+        .depth_test_enable(depth_format != vk::Format::UNDEFINED)
+        .depth_write_enable(depth_format != vk::Format::UNDEFINED)
         .depth_compare_op(if reverse_z {
             vk::CompareOp::GREATER_OR_EQUAL
         } else {
@@ -3488,8 +3658,7 @@ fn create_mesh_graphics_pipeline(
     let color_blend =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic_state =
-        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
     let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(color_formats)

@@ -152,7 +152,11 @@ impl Sggx {
             }
         }
 
-        let vals = [a[0][0].max(0.0) as f32, a[1][1].max(0.0) as f32, a[2][2].max(0.0) as f32];
+        let vals = [
+            a[0][0].max(0.0) as f32,
+            a[1][1].max(0.0) as f32,
+            a[2][2].max(0.0) as f32,
+        ];
         let vecs = [
             Vec3::new(v[0][0] as f32, v[1][0] as f32, v[2][0] as f32).normalize_or_zero(),
             Vec3::new(v[0][1] as f32, v[1][1] as f32, v[2][1] as f32).normalize_or_zero(),
@@ -291,7 +295,10 @@ mod tests {
         let (c_flat, a_flat) = flat.fit_isotropic();
         assert!(c_flat.y.abs() > 0.999, "expected ±Y axis, got {c_flat:?}");
         let code_flat = Sggx::encode_ndf_alpha(a_flat);
-        assert!(code_flat < 0.05, "expected flat alpha near 0, got {code_flat}");
+        assert!(
+            code_flat < 0.05,
+            "expected flat alpha near 0, got {code_flat}"
+        );
         assert!((flat.projected_area(Vec3::Y) - 4.0).abs() < 1e-4);
         assert!(flat.projected_area(Vec3::X) < 1e-4);
 
@@ -314,9 +321,15 @@ mod tests {
             fib.add_normal(Vec3::new(ang.cos(), 0.0, ang.sin()), 1.0);
         }
         let (c_fib, a_fib) = fib.fit_isotropic();
-        assert!(c_fib.y.abs() > 0.99, "expected ±Y fiber axis, got {c_fib:?}");
+        assert!(
+            c_fib.y.abs() > 0.99,
+            "expected ±Y fiber axis, got {c_fib:?}"
+        );
         let code_fib = Sggx::encode_ndf_alpha(a_fib);
-        assert!(code_fib > 0.95, "expected fiber alpha near 1.0, got {code_fib}");
+        assert!(
+            code_fib > 0.95,
+            "expected fiber alpha near 1.0, got {code_fib}"
+        );
     }
 
     #[test]

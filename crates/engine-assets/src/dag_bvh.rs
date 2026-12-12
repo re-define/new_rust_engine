@@ -184,7 +184,9 @@ fn expand_bits_10(mut v: u32) -> u32 {
 #[inline]
 fn morton3d(p: Vec3, bmin: Vec3, inv_ext: Vec3) -> u32 {
     let q = ((p - bmin) * inv_ext).clamp(Vec3::ZERO, Vec3::ONE) * 1023.0;
-    expand_bits_10(q.x as u32) | (expand_bits_10(q.y as u32) << 1) | (expand_bits_10(q.z as u32) << 2)
+    expand_bits_10(q.x as u32)
+        | (expand_bits_10(q.y as u32) << 1)
+        | (expand_bits_10(q.z as u32) << 2)
 }
 
 #[inline]
@@ -222,7 +224,10 @@ fn merge_aabb(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> ([f32; 3], [f
     let b_max = Vec3::from_array(b.0) + Vec3::from_array(b.1);
     let lo = a_min.min(b_min);
     let hi = a_max.max(b_max);
-    (((lo + hi) * 0.5).to_array(), ((hi - lo) * 0.5).max(Vec3::splat(0.005)).to_array())
+    (
+        ((lo + hi) * 0.5).to_array(),
+        ((hi - lo) * 0.5).max(Vec3::splat(0.005)).to_array(),
+    )
 }
 
 fn bounds_of_points(pts: impl Iterator<Item = Vec3>) -> ([f32; 4], [f32; 3], [f32; 3]) {
@@ -243,13 +248,21 @@ fn bounds_of_points(pts: impl Iterator<Item = Vec3>) -> ([f32; 4], [f32; 3], [f3
     for p in all {
         r2 = r2.max(p.distance_squared(c));
     }
-    ([c.x, c.y, c.z, r2.sqrt().max(0.01)], c.to_array(), ext.to_array())
+    (
+        [c.x, c.y, c.z, r2.sqrt().max(0.01)],
+        c.to_array(),
+        ext.to_array(),
+    )
 }
 
 /// Pack fitted SGGX symmetry axis `n` (snorm8x3) + UE `ndf_alpha` (`Color.A` in `[0,1]` as unorm8).
 #[inline]
 fn pack_normal_and_sggx(n: Vec3, ndf_alpha: f32) -> u32 {
-    let nn = if n.length_squared() > 1e-6 { n.normalize() } else { Vec3::Y };
+    let nn = if n.length_squared() > 1e-6 {
+        n.normalize()
+    } else {
+        Vec3::Y
+    };
     let enc = |v: f32| -> u32 { ((v.clamp(-1.0, 1.0) * 127.0).round() as i8) as u8 as u32 };
     let alpha_u8 = (ndf_alpha.clamp(0.0, 1.0) * 255.0).round() as u32 & 0xFF;
     enc(nn.x) | (enc(nn.y) << 8) | (enc(nn.z) << 16) | (alpha_u8 << 24)
@@ -386,8 +399,8 @@ fn compute_tri_cluster_bone_influences(mesh: &MeshAsset, tris: &[[u32; 3]]) -> (
 fn compute_voxel_cluster_bone_influences(voxels: &[DagVoxel]) -> (Vec<u32>, u32) {
     let mut sums = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
     for v in voxels {
-        for b in 0..MAX_CLUSTER_BONE_INFLUENCES {
-            sums[b] += v.bone_votes[b];
+        for (sum, &vote) in sums.iter_mut().zip(&v.bone_votes) {
+            *sum += vote;
         }
     }
     let mut pairs: Vec<(u32, f32)> = sums
@@ -424,12 +437,11 @@ fn compute_voxel_cluster_bone_influences(voxels: &[DagVoxel]) -> (Vec<u32>, u32)
     (out, mask)
 }
 
+type BoundedTriangles = (Vec<[u32; 3]>, [f32; 4], [f32; 3], [f32; 3]);
+
 /// Partition an arbitrary triangle list into Morton-ordered Meshlets strictly respecting
 /// `<= 64` unique vertices and `<= 124` triangles per Meshlet!
-fn build_meshlets_from_tris(
-    positions: &[[f32; 3]],
-    tris: &[[u32; 3]],
-) -> Vec<(Vec<[u32; 3]>, [f32; 4], [f32; 3], [f32; 3])> {
+fn build_meshlets_from_tris(positions: &[[f32; 3]], tris: &[[u32; 3]]) -> Vec<BoundedTriangles> {
     if tris.is_empty() {
         return Vec::new();
     }
@@ -462,7 +474,7 @@ fn build_meshlets_from_tris(
 
     let flush = |cur_tris: &mut Vec<[u32; 3]>,
                  cur_verts: &mut HashSet<u32>,
-                 out: &mut Vec<(Vec<[u32; 3]>, [f32; 4], [f32; 3], [f32; 3])>| {
+                 out: &mut Vec<BoundedTriangles>| {
         if cur_tris.is_empty() {
             return;
         }
@@ -687,9 +699,7 @@ fn simplify_group_qem(
         }
         let (dst, src) = if locked[ru] {
             (ru, rv)
-        } else if locked[rv] {
-            (rv, ru)
-        } else if cand.keep_v {
+        } else if locked[rv] || cand.keep_v {
             (rv, ru)
         } else {
             (ru, rv)
@@ -712,8 +722,8 @@ fn simplify_group_qem(
                 continue;
             }
             let t = &mut local_tris[ti];
-            for k in 0..3 {
-                t[k] = find(&mut remap, t[k]);
+            for vertex in t.iter_mut() {
+                *vertex = find(&mut remap, *vertex);
             }
             if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
                 tri_alive[ti] = false;
@@ -791,21 +801,19 @@ fn group_spatial_clusters(clusters: &[TempCluster], ids: &[usize]) -> Vec<Vec<us
             clusters[ids[start]].bounds_sphere[2],
         ]);
         while grp.len() < 4 {
-            let best = (0..n)
-                .filter(|&i| !used[i])
-                .min_by(|&a, &b| {
-                    let ca = Vec3::from_array([
-                        clusters[ids[a]].bounds_sphere[0],
-                        clusters[ids[a]].bounds_sphere[1],
-                        clusters[ids[a]].bounds_sphere[2],
-                    ]);
-                    let cb = Vec3::from_array([
-                        clusters[ids[b]].bounds_sphere[0],
-                        clusters[ids[b]].bounds_sphere[1],
-                        clusters[ids[b]].bounds_sphere[2],
-                    ]);
-                    ca.distance_squared(c0).total_cmp(&cb.distance_squared(c0))
-                });
+            let best = (0..n).filter(|&i| !used[i]).min_by(|&a, &b| {
+                let ca = Vec3::from_array([
+                    clusters[ids[a]].bounds_sphere[0],
+                    clusters[ids[a]].bounds_sphere[1],
+                    clusters[ids[a]].bounds_sphere[2],
+                ]);
+                let cb = Vec3::from_array([
+                    clusters[ids[b]].bounds_sphere[0],
+                    clusters[ids[b]].bounds_sphere[1],
+                    clusters[ids[b]].bounds_sphere[2],
+                ]);
+                ca.distance_squared(c0).total_cmp(&cb.distance_squared(c0))
+            });
             if let Some(nb) = best {
                 used[nb] = true;
                 grp.push(ids[nb]);
@@ -912,7 +920,14 @@ fn group_tri_clusters(clusters: &[TempCluster], indices_slice: &[usize]) -> Vec<
 
 /// Exact Möller–Trumbore ray-triangle intersection (double-sided) returning hit distance `t` in `[t_min, t_max]`.
 #[inline]
-fn intersect_ray_tri(orig: Vec3, dir: Vec3, p0: Vec3, p1: Vec3, p2: Vec3, t_max: f32) -> Option<(f32, f32, f32)> {
+fn intersect_ray_tri(
+    orig: Vec3,
+    dir: Vec3,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    t_max: f32,
+) -> Option<(f32, f32, f32)> {
     let e1 = p1 - p0;
     let e2 = p2 - p0;
     let h = dir.cross(e2);
@@ -1166,14 +1181,20 @@ impl MeshRayGrid {
             let tmin = tri.p[0].min(tri.p[1]).min(tri.p[2]);
             let tmax = tri.p[0].max(tri.p[1]).max(tri.p[2]);
             let g0 = [
-                (((tmin.x - origin.x) * inv_cell_size).floor() as isize).clamp(0, dims[0] as isize - 1) as usize,
-                (((tmin.y - origin.y) * inv_cell_size).floor() as isize).clamp(0, dims[1] as isize - 1) as usize,
-                (((tmin.z - origin.z) * inv_cell_size).floor() as isize).clamp(0, dims[2] as isize - 1) as usize,
+                (((tmin.x - origin.x) * inv_cell_size).floor() as isize)
+                    .clamp(0, dims[0] as isize - 1) as usize,
+                (((tmin.y - origin.y) * inv_cell_size).floor() as isize)
+                    .clamp(0, dims[1] as isize - 1) as usize,
+                (((tmin.z - origin.z) * inv_cell_size).floor() as isize)
+                    .clamp(0, dims[2] as isize - 1) as usize,
             ];
             let g1 = [
-                (((tmax.x - origin.x) * inv_cell_size).floor() as isize).clamp(0, dims[0] as isize - 1) as usize,
-                (((tmax.y - origin.y) * inv_cell_size).floor() as isize).clamp(0, dims[1] as isize - 1) as usize,
-                (((tmax.z - origin.z) * inv_cell_size).floor() as isize).clamp(0, dims[2] as isize - 1) as usize,
+                (((tmax.x - origin.x) * inv_cell_size).floor() as isize)
+                    .clamp(0, dims[0] as isize - 1) as usize,
+                (((tmax.y - origin.y) * inv_cell_size).floor() as isize)
+                    .clamp(0, dims[1] as isize - 1) as usize,
+                (((tmax.z - origin.z) * inv_cell_size).floor() as isize)
+                    .clamp(0, dims[2] as isize - 1) as usize,
             ];
             let n_span = (g1[0] - g0[0] + 1) * (g1[1] - g0[1] + 1) * (g1[2] - g0[2] + 1);
             if n_span <= 512 {
@@ -1183,7 +1204,13 @@ impl MeshRayGrid {
                         let cy = origin.y + (gy as f32 + 0.5) * cell_size;
                         for gx in g0[0]..=g1[0] {
                             let cx = origin.x + (gx as f32 + 0.5) * cell_size;
-                            if tri_intersects_box(tri.p[0], tri.p[1], tri.p[2], Vec3::new(cx, cy, cz), half) {
+                            if tri_intersects_box(
+                                tri.p[0],
+                                tri.p[1],
+                                tri.p[2],
+                                Vec3::new(cx, cy, cz),
+                                half,
+                            ) {
                                 let ci = (gz * dims[1] + gy) * dims[0] + gx;
                                 counts[ci] += 1;
                                 pairs.push((ci as u32, ti as u32));
@@ -1234,10 +1261,26 @@ impl MeshRayGrid {
             return None;
         }
         let g_max = self.origin
-            + Vec3::new(self.dims[0] as f32, self.dims[1] as f32, self.dims[2] as f32) * self.cell_size;
-        let inv_x = if dir.x.abs() > 1e-7 { 1.0 / dir.x } else { 1e7_f32.copysign(dir.x) };
-        let inv_y = if dir.y.abs() > 1e-7 { 1.0 / dir.y } else { 1e7_f32.copysign(dir.y) };
-        let inv_z = if dir.z.abs() > 1e-7 { 1.0 / dir.z } else { 1e7_f32.copysign(dir.z) };
+            + Vec3::new(
+                self.dims[0] as f32,
+                self.dims[1] as f32,
+                self.dims[2] as f32,
+            ) * self.cell_size;
+        let inv_x = if dir.x.abs() > 1e-7 {
+            1.0 / dir.x
+        } else {
+            1e7_f32.copysign(dir.x)
+        };
+        let inv_y = if dir.y.abs() > 1e-7 {
+            1.0 / dir.y
+        } else {
+            1e7_f32.copysign(dir.y)
+        };
+        let inv_z = if dir.z.abs() > 1e-7 {
+            1.0 / dir.z
+        } else {
+            1e7_f32.copysign(dir.z)
+        };
         let inv_d = Vec3::new(inv_x, inv_y, inv_z);
 
         let t0v = (self.origin - orig) * inv_d;
@@ -1264,12 +1307,36 @@ impl MeshRayGrid {
         let next_by = self.origin.y + (gy + if step_y > 0 { 1 } else { 0 }) as f32 * self.cell_size;
         let next_bz = self.origin.z + (gz + if step_z > 0 { 1 } else { 0 }) as f32 * self.cell_size;
 
-        let mut tmax_x = if dir.x.abs() > 1e-7 { (next_bx - orig.x) * inv_x } else { f32::INFINITY };
-        let mut tmax_y = if dir.y.abs() > 1e-7 { (next_by - orig.y) * inv_y } else { f32::INFINITY };
-        let mut tmax_z = if dir.z.abs() > 1e-7 { (next_bz - orig.z) * inv_z } else { f32::INFINITY };
-        let tdelta_x = if dir.x.abs() > 1e-7 { self.cell_size * inv_x.abs() } else { f32::INFINITY };
-        let tdelta_y = if dir.y.abs() > 1e-7 { self.cell_size * inv_y.abs() } else { f32::INFINITY };
-        let tdelta_z = if dir.z.abs() > 1e-7 { self.cell_size * inv_z.abs() } else { f32::INFINITY };
+        let mut tmax_x = if dir.x.abs() > 1e-7 {
+            (next_bx - orig.x) * inv_x
+        } else {
+            f32::INFINITY
+        };
+        let mut tmax_y = if dir.y.abs() > 1e-7 {
+            (next_by - orig.y) * inv_y
+        } else {
+            f32::INFINITY
+        };
+        let mut tmax_z = if dir.z.abs() > 1e-7 {
+            (next_bz - orig.z) * inv_z
+        } else {
+            f32::INFINITY
+        };
+        let tdelta_x = if dir.x.abs() > 1e-7 {
+            self.cell_size * inv_x.abs()
+        } else {
+            f32::INFINITY
+        };
+        let tdelta_y = if dir.y.abs() > 1e-7 {
+            self.cell_size * inv_y.abs()
+        } else {
+            f32::INFINITY
+        };
+        let tdelta_z = if dir.z.abs() > 1e-7 {
+            self.cell_size * inv_z.abs()
+        } else {
+            f32::INFINITY
+        };
 
         let mut best_t = t_max;
         let mut best_hit: Option<(usize, f32, f32)> = None;
@@ -1281,7 +1348,9 @@ impl MeshRayGrid {
             for &ti_u32 in &self.cell_tris[s..e] {
                 let ti = ti_u32 as usize;
                 let tri = &self.tris[ti];
-                if let Some((t, bu, bv)) = intersect_ray_tri(orig, dir, tri.p[0], tri.p[1], tri.p[2], best_t) {
+                if let Some((t, bu, bv)) =
+                    intersect_ray_tri(orig, dir, tri.p[0], tri.p[1], tri.p[2], best_t)
+                {
                     best_t = t;
                     best_hit = Some((ti, bu, bv));
                 }
@@ -1349,7 +1418,8 @@ impl MeshRayGrid {
                     if nx < 0 || nx >= self.dims[0] as isize {
                         continue;
                     }
-                    let nci = (nz as usize * self.dims[1] + ny as usize) * self.dims[0] + nx as usize;
+                    let nci =
+                        (nz as usize * self.dims[1] + ny as usize) * self.dims[0] + nx as usize;
                     let ns = self.cell_offsets[nci] as usize;
                     let ne = self.cell_offsets[nci + 1] as usize;
                     if ns < ne {
@@ -1516,9 +1586,21 @@ fn voxelize_cells_sggx_ue57(
             let theta = std::f32::consts::TAU * u4;
             let offset = tan_x * (r_disk * theta.cos()) + tan_y * (r_disk * theta.sin());
 
-            let inv_x = if dir.x.abs() > 1e-7 { 1.0 / dir.x } else { 1e7_f32.copysign(dir.x) };
-            let inv_y = if dir.y.abs() > 1e-7 { 1.0 / dir.y } else { 1e7_f32.copysign(dir.y) };
-            let inv_z = if dir.z.abs() > 1e-7 { 1.0 / dir.z } else { 1e7_f32.copysign(dir.z) };
+            let inv_x = if dir.x.abs() > 1e-7 {
+                1.0 / dir.x
+            } else {
+                1e7_f32.copysign(dir.x)
+            };
+            let inv_y = if dir.y.abs() > 1e-7 {
+                1.0 / dir.y
+            } else {
+                1e7_f32.copysign(dir.y)
+            };
+            let inv_z = if dir.z.abs() > 1e-7 {
+                1.0 / dir.z
+            } else {
+                1e7_f32.copysign(dir.z)
+            };
             let inv_dir = Vec3::new(inv_x, inv_y, inv_z);
             let center_t = -offset * inv_dir;
             let ext_t = inv_dir.abs() * half_vs;
@@ -1539,8 +1621,8 @@ fn voxelize_cells_sggx_ue57(
                 avg_nrm += tri.nrm;
                 ao_sum += tri.ao;
                 cls_sum += tri.cls;
-                for bi in 0..MAX_CLUSTER_BONE_INFLUENCES {
-                    bone_votes[bi] += tri.bones[bi];
+                for (sum, &vote) in bone_votes.iter_mut().zip(&tri.bones) {
+                    *sum += vote;
                 }
                 // Exact UE `Cluster.cpp:1961-1968`: discrete exact barycentric UV from hit triangle!
                 let bw = (1.0 - bu - bv).max(0.0);
@@ -1569,8 +1651,8 @@ fn voxelize_cells_sggx_ue57(
         let inv_hits = 1.0 / hit_count as f32;
         ndf.scale(inv_rays);
         let coverage = (hit_count as f32 * inv_rays).clamp(0.0, 1.0);
-        for bi in 0..MAX_CLUSTER_BONE_INFLUENCES {
-            bone_votes[bi] *= inv_hits;
+        for vote in &mut bone_votes {
+            *vote *= inv_hits;
         }
 
         grid.insert(
@@ -1666,7 +1748,8 @@ fn voxelize_group_triangles_sggx(
             (tmax.y * inv_vs).floor() as i32,
             (tmax.z * inv_vs).floor() as i32,
         ];
-        let span = (g1[0] - g0[0] + 1) as i64 * (g1[1] - g0[1] + 1) as i64 * (g1[2] - g0[2] + 1) as i64;
+        let span =
+            (g1[0] - g0[0] + 1) as i64 * (g1[1] - g0[1] + 1) as i64 * (g1[2] - g0[2] + 1) as i64;
         if span <= 125 {
             for gz in g0[2]..=g1[2] {
                 let cz = (gz as f32 + 0.5) * vs;
@@ -1745,6 +1828,17 @@ fn voxelize_group_child_voxels_sggx(
     voxelize_cells_sggx_ue57(ray_grid, &candidates, vs, target_voxels, fallback_pt)
 }
 
+type PackedVoxelCluster = (
+    u32,
+    u32,
+    u32,
+    u32,
+    Vec<DagVoxel>,
+    [f32; 4],
+    [f32; 3],
+    [f32; 3],
+);
+
 /// Official UE `Cluster.cpp::VoxelsToBricks` + spatial splitting into compact Voxel Clusters
 /// (`<= MAX_BRICKS_PER_VOXEL_CLUSTER` bricks each) with `ReverseBrickBits` & fitted `TSGGX` NDF!
 fn pack_voxels_into_clusters(
@@ -1752,7 +1846,7 @@ fn pack_voxels_into_clusters(
     voxel_size: f32,
     out_bricks: &mut Vec<GpuVoxelBrick>,
     out_cells: &mut Vec<GpuVoxelCell>,
-) -> Vec<(u32, u32, u32, u32, Vec<DagVoxel>, [f32; 4], [f32; 3], [f32; 3])> {
+) -> Vec<PackedVoxelCluster> {
     if grid.is_empty() {
         return Vec::new();
     }
@@ -1800,8 +1894,8 @@ fn pack_voxels_into_clusters(
                 hi[2] = hi[2].max(lz);
                 if let Some(v) = grid.get(&g) {
                     let w = v.coverage.max(0.05);
-                    for b in 0..MAX_CLUSTER_BONE_INFLUENCES {
-                        brick_bone_votes[b] += v.bone_votes[b] * w;
+                    for (sum, &vote) in brick_bone_votes.iter_mut().zip(&v.bone_votes) {
+                        *sum += vote * w;
                     }
                 }
             }
@@ -1821,10 +1915,7 @@ fn pack_voxels_into_clusters(
         let mut brick_cells = Vec::with_capacity(occ.count_ones() as usize);
         let mut brick_voxels = Vec::with_capacity(occ.count_ones() as usize);
 
-        for bit in 0..64usize {
-            let Some(g) = bit_to_grid[bit] else {
-                continue;
-            };
+        for g in bit_to_grid.into_iter().flatten() {
             let v = &grid[&g];
             let mut exposed = 0u32;
             const DIRS6: [[i32; 3]; 6] = [
@@ -1883,8 +1974,8 @@ fn pack_voxels_into_clusters(
             base_g[2] as f32 * voxel_size,
         );
         let bmin = origin + Vec3::new(lo[0] as f32, lo[1] as f32, lo[2] as f32) * voxel_size;
-        let bmax =
-            origin + Vec3::new((hi[0] + 1) as f32, (hi[1] + 1) as f32, (hi[2] + 1) as f32) * voxel_size;
+        let bmax = origin
+            + Vec3::new((hi[0] + 1) as f32, (hi[1] + 1) as f32, (hi[2] + 1) as f32) * voxel_size;
         let rev_occ = occ.reverse_bits();
         let bounds_packed =
             lo[0] | (lo[1] << 2) | (lo[2] << 4) | (hi[0] << 6) | (hi[1] << 8) | (hi[2] << 10);
@@ -1944,7 +2035,16 @@ fn pack_voxels_into_clusters(
         let brick_cnt = out_bricks.len() as u32 - first_brick;
         let cell_cnt = out_cells.len() as u32 - first_cell;
         let (sph, bc, be) = bounds_of_points(pts.into_iter());
-        clusters_out.push((first_brick, brick_cnt, first_cell, cell_cnt, cl_voxels, sph, bc, be));
+        clusters_out.push((
+            first_brick,
+            brick_cnt,
+            first_cell,
+            cell_cnt,
+            cl_voxels,
+            sph,
+            bc,
+            be,
+        ));
     }
     clusters_out
 }
@@ -2069,7 +2169,8 @@ fn build_bvh8(
             2
         };
         ids.sort_unstable_by(|&a, &b| {
-            groups[a as usize].bounds_sphere[axis].total_cmp(&groups[b as usize].bounds_sphere[axis])
+            groups[a as usize].bounds_sphere[axis]
+                .total_cmp(&groups[b as usize].bounds_sphere[axis])
         });
 
         let chunk_sz = ids.len().div_ceil(MAX_BVH_FANOUT);
@@ -2090,7 +2191,12 @@ fn build_bvh8(
     let mut flat: Vec<GpuBvhNode> = Vec::new();
     let mut max_depth = 0u32;
 
-    fn emit_tree(node: &BuildNode, level: u32, flat: &mut Vec<GpuBvhNode>, max_depth: &mut u32) -> u32 {
+    fn emit_tree(
+        node: &BuildNode,
+        level: u32,
+        flat: &mut Vec<GpuBvhNode>,
+        max_depth: &mut u32,
+    ) -> u32 {
         *max_depth = (*max_depth).max(level);
         let my_idx = flat.len() as u32;
         flat.push(GpuBvhNode {
@@ -2213,7 +2319,9 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
     loop {
         let grouped = partition_clusters_into_groups(&all_clusters, &cur_level_cluster_ids);
         // For voxel-fallback meshes, keep reducing until the root itself is a compact Voxel Cluster!
-        let all_are_voxels = cur_level_cluster_ids.iter().all(|&cid| all_clusters[cid].is_voxel());
+        let all_are_voxels = cur_level_cluster_ids
+            .iter()
+            .all(|&cid| all_clusters[cid].is_voxel());
         let allow_root_now = !allow_voxels || tri_total < 48 || all_are_voxels;
         let is_root_level =
             (cur_level_cluster_ids.len() <= 2 && allow_root_now) || lod_level + 1 >= MAX_DAG_LEVELS;
@@ -2229,8 +2337,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                 let g_tag = gi as u32;
                 for &cid in g_cids {
                     for &t in &all_clusters[cid].tris {
-                        for k in 0..3 {
-                            let v = t[k];
+                        for v in t {
                             match vert_group_owner.get(&v) {
                                 None => {
                                     vert_group_owner.insert(v, g_tag);
@@ -2332,9 +2439,11 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                             .min(max_init_vs);
                         // Official UE competition: switch this cluster group to Voxels when QEM can't
                         // simplify cleanly, when QEM error exceeds `VoxelSize`, or once past LOD 1!
-                        let qem_new_err = (g_max_err + qem_step_err).max(g_max_err * 1.35 + mesh_ext_y * 0.001);
+                        let qem_new_err =
+                            (g_max_err + qem_step_err).max(g_max_err * 1.35 + mesh_ext_y * 0.001);
                         choose_voxelize = !qem_ok
-                            || (lod_level >= 1 && (cand_voxel_size < qem_new_err * 1.5 || lod_level >= 2))
+                            || (lod_level >= 1
+                                && (cand_voxel_size < qem_new_err * 1.5 || lod_level >= 2))
                             || cur_level_cluster_ids.len() <= 2;
                     }
 
@@ -2369,7 +2478,8 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                             }
                             let parent_start = all_clusters.len();
                             for (b_off, b_cnt, c_off, c_cnt, cl_vox, vsph, vbc, vbe) in v_parts {
-                                let (v_bones, v_bmask) = compute_voxel_cluster_bone_influences(&cl_vox);
+                                let (v_bones, v_bmask) =
+                                    compute_voxel_cluster_bone_influences(&cl_vox);
                                 let pcid = all_clusters.len();
                                 all_clusters.push(TempCluster {
                                     tris: Vec::new(),
@@ -2405,7 +2515,8 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                             parent_sphere = merge_spheres(parent_sphere, psph);
                         }
                         for (ptris, psph, pbc, pbe) in parent_parts {
-                            let (p_bones, p_bmask) = compute_tri_cluster_bone_influences(mesh, &ptris);
+                            let (p_bones, p_bmask) =
+                                compute_tri_cluster_bone_influences(mesh, &ptris);
                             let pcid = all_clusters.len();
                             all_clusters.push(TempCluster {
                                 tris: ptris,
@@ -2443,8 +2554,12 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                         .max(mesh_ext_y * 0.012)
                         .min(max_root_vs);
                     let target_vox = (combined_voxels.len() / 2).clamp(12, 96);
-                    let (vgrid, extra_vox) =
-                        voxelize_group_child_voxels_sggx(ray_grid, &combined_voxels, next_vs, target_vox);
+                    let (vgrid, extra_vox) = voxelize_group_child_voxels_sggx(
+                        ray_grid,
+                        &combined_voxels,
+                        next_vs,
+                        target_vox,
+                    );
                     let v_parts = pack_voxels_into_clusters(
                         &vgrid,
                         next_vs,
@@ -2675,7 +2790,9 @@ pub const DAG_BINARY_MAGIC: [u8; 4] = *b"NDAG";
 pub fn is_dag_eligible_mesh(mesh: &MeshAsset) -> bool {
     mesh.indices.len() >= 144
         && mesh.flags.contains(crate::types::MeshFlags::DAG_ELIGIBLE)
-        && !mesh.flags.contains(crate::types::MeshFlags::TERRAIN_TRADITIONAL)
+        && !mesh
+            .flags
+            .contains(crate::types::MeshFlags::TERRAIN_TRADITIONAL)
         && !mesh.flags.contains(crate::types::MeshFlags::WATER)
         && !mesh.flags.contains(crate::types::MeshFlags::PROXY_HLOD)
 }
@@ -2699,11 +2816,18 @@ mod tests {
         sphere.flags |= crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK;
         crate::foliage::skin_foliage_mesh(&mut sphere);
         let dag = bake_mesh_dag_bvh(&sphere, true).expect("bake unified DAG+BVH");
-        assert!(dag.lod_level_count >= 3, "expected multi-level unified DAG, got {}", dag.lod_level_count);
+        assert!(
+            dag.lod_level_count >= 3,
+            "expected multi-level unified DAG, got {}",
+            dag.lod_level_count
+        );
         assert!(dag.bvh_depth >= 2 && dag.bvh_depth <= 6);
         assert!(dag.has_voxel_bricks && dag.voxel_cluster_count >= 2);
         assert!(!dag.voxel_bricks.is_empty() && !dag.voxel_cells.is_empty());
-        assert!(!dag.cluster_bone_influences.is_empty(), "expected NaniteEncodeSkinning bone influences");
+        assert!(
+            !dag.cluster_bone_influences.is_empty(),
+            "expected NaniteEncodeSkinning bone influences"
+        );
         assert!(dag.root_group_count >= 1);
         assert_eq!(
             (dag.root_group_start + dag.root_group_count) as usize,
@@ -2725,24 +2849,35 @@ mod tests {
                 m.cluster_error,
                 m.parent_error
             );
-            assert!(m.bone_influence_count > 0, "skinned meshlet must carry bone influences");
+            assert!(
+                m.bone_influence_count > 0,
+                "skinned meshlet must carry bone influences"
+            );
             if (m.flags & MESHLET_FLAG_VOXEL_BRICKS) == 0 {
                 assert!(m.vertex_count <= MAX_MESHLET_VERTS as u32);
                 assert!(m.triangle_count <= MAX_MESHLET_TRIS as u32);
             } else {
-                assert!(m.vertex_count >= 1 && m.vertex_count <= MAX_BRICKS_PER_VOXEL_CLUSTER as u32);
+                assert!(
+                    m.vertex_count >= 1 && m.vertex_count <= MAX_BRICKS_PER_VOXEL_CLUSTER as u32
+                );
                 if m.parent_error.is_infinite() {
                     root_voxel_clusters += 1;
                 }
             }
         }
-        assert!(root_voxel_clusters >= 1, "voxel-fallback DAG root must reduce cleanly into Voxel Cluster(s)");
+        assert!(
+            root_voxel_clusters >= 1,
+            "voxel-fallback DAG root must reduce cleanly into Voxel Cluster(s)"
+        );
 
         for c in &dag.voxel_cells {
             let cov_u8 = (c.exposed_mask >> 6) & 0xFF;
             let ndf_alpha_u8 = (c.packed_normal >> 24) & 0xFF;
             assert!(cov_u8 >= 40, "expected ray-traced coverage in GpuVoxelCell");
-            assert!(ndf_alpha_u8 >= 2 && ndf_alpha_u8 <= 253, "expected valid SGGX ndf_alpha_u8, got {ndf_alpha_u8}");
+            assert!(
+                (2..=253).contains(&ndf_alpha_u8),
+                "expected valid SGGX ndf_alpha_u8, got {ndf_alpha_u8}"
+            );
         }
         for b in &dag.voxel_bricks {
             let rev64 = (b.rev_occ_lo as u64) | ((b.rev_occ_hi as u64) << 32);

@@ -12,12 +12,8 @@ pub enum ModeId {
 /// Mutually exclusive locomotion mode (only one active per Mover at any instant).
 pub trait MovementMode: Send + Sync + 'static {
     fn id(&self) -> ModeId;
-    fn generate_move(
-        &self,
-        input: &MoverInputCmd,
-        state: &MoverSyncState,
-        dt: f32,
-    ) -> ProposedMove;
+    fn generate_move(&self, input: &MoverInputCmd, state: &MoverSyncState, dt: f32)
+    -> ProposedMove;
     fn evaluate_transition(&self, input: &MoverInputCmd, state: &MoverSyncState) -> Option<ModeId>;
 }
 
@@ -43,7 +39,12 @@ impl MovementMode for WalkingMode {
         ModeId::Walking
     }
 
-    fn generate_move(&self, input: &MoverInputCmd, state: &MoverSyncState, dt: f32) -> ProposedMove {
+    fn generate_move(
+        &self,
+        input: &MoverInputCmd,
+        state: &MoverSyncState,
+        dt: f32,
+    ) -> ProposedMove {
         let max_spd = if input.sprint_down {
             self.sprint_speed
         } else {
@@ -96,7 +97,12 @@ impl MovementMode for FallingMode {
         ModeId::Falling
     }
 
-    fn generate_move(&self, input: &MoverInputCmd, state: &MoverSyncState, dt: f32) -> ProposedMove {
+    fn generate_move(
+        &self,
+        input: &MoverInputCmd,
+        state: &MoverSyncState,
+        dt: f32,
+    ) -> ProposedMove {
         let mut vel = state.velocity;
         vel.x += input.move_intent.x * self.air_control * dt;
         vel.z += input.move_intent.z * self.air_control * dt;
@@ -109,7 +115,11 @@ impl MovementMode for FallingMode {
         }
     }
 
-    fn evaluate_transition(&self, _input: &MoverInputCmd, state: &MoverSyncState) -> Option<ModeId> {
+    fn evaluate_transition(
+        &self,
+        _input: &MoverInputCmd,
+        state: &MoverSyncState,
+    ) -> Option<ModeId> {
         if state.grounded && state.velocity.y <= 0.05 {
             Some(ModeId::Walking)
         } else {
@@ -140,7 +150,12 @@ impl MovementMode for VaultingMode {
         ModeId::Vaulting
     }
 
-    fn generate_move(&self, _input: &MoverInputCmd, state: &MoverSyncState, _dt: f32) -> ProposedMove {
+    fn generate_move(
+        &self,
+        _input: &MoverInputCmd,
+        state: &MoverSyncState,
+        _dt: f32,
+    ) -> ProposedMove {
         let u = (state.mode_time / self.duration_s).clamp(0.0, 1.0);
         let fwd = state.orientation * Vec3::Z;
         // Parabolic vertical velocity derivative of sin(pi * u) * apex_height
@@ -154,7 +169,11 @@ impl MovementMode for VaultingMode {
         }
     }
 
-    fn evaluate_transition(&self, _input: &MoverInputCmd, state: &MoverSyncState) -> Option<ModeId> {
+    fn evaluate_transition(
+        &self,
+        _input: &MoverInputCmd,
+        state: &MoverSyncState,
+    ) -> Option<ModeId> {
         if state.mode_time >= self.duration_s {
             Some(ModeId::Walking)
         } else {

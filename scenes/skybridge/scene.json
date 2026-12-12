@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "builder": "skybridge",
+  "title": "Skybridge Grand Concourse",
+  "npcs": 180,
+  "streaming": {
+    "chunk_size_m": 128,
+    "active_radius_m": 320,
+    "prefetch_radius_m": 520,
+    "proxy_radius_m": 1800,
+    "ring_hysteresis_m": 28,
+    "migration_hysteresis_m": 1
+  },
+  "camera": {
+    "tour_seconds": 32,
+    "fly_speed": 24,
+    "fov_y_degrees": 54,
+    "near": 0.15,
+    "keys": [
+      {"t": 0.0, "eye": [34.0, 29.0, -206.0], "target": [0.0, 5.5, -90.0]},
+      {"t": 0.15, "eye": [2.5, 12.0, -104.0], "target": [0.0, 3.0, -60.0]},
+      {"t": 0.28, "eye": [24.0, 13.5, -68.0], "target": [1.5, 2.0, -56.0]},
+      {"t": 0.42, "eye": [-4.8, 7.8, -24.0], "target": [0.8, 2.0, 24.0]},
+      {"t": 0.56, "eye": [2.2, 4.8, 18.0], "target": [-0.8, 1.9, 58.0]},
+      {"t": 0.7, "eye": [-2.5, 8.2, 72.0], "target": [0.5, 6.2, 128.0]},
+      {"t": 0.84, "eye": [32.0, 14.0, 114.0], "target": [0.0, 9.5, 135.0]},
+      {"t": 1.0, "eye": [-40.0, 28.0, 198.0], "target": [0.0, 6.0, 74.0]}
+    ]
+  }
+}

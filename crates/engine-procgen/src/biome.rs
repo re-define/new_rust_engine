@@ -36,7 +36,10 @@ impl Rng {
         Self(seed ^ 0x517c_c1b7_2722_0a95)
     }
     fn next_f32(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32)
     }
     fn range(&mut self, lo: f32, hi: f32) -> f32 {
@@ -44,14 +47,18 @@ impl Rng {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PcgChunk {
+    pub origin: [f32; 2],
+    pub size: f32,
+    pub seed: u64,
+}
+
 /// Evaluate a stack of `BiomeLayerRule`s over one spatial chunk `[origin_x..origin_x+size] × [origin_z..origin_z+size]`.
 /// Earlier layers (e.g. tall canopy spruces) reserve competition footprints that suppress overlapping trunks!
 pub fn evaluate_pcg_chunk<H, N, S, E>(
-    origin_x: f32,
-    origin_z: f32,
-    chunk_size: f32,
+    chunk: PcgChunk,
     rules: &[BiomeLayerRule],
-    seed: u64,
     height_fn: H,
     normal_fn: N,
     shore_dist_fn: S,
@@ -63,6 +70,11 @@ where
     S: Fn(f32, f32) -> f32,
     E: Fn(f32, f32) -> bool,
 {
+    let PcgChunk {
+        origin: [origin_x, origin_z],
+        size: chunk_size,
+        seed,
+    } = chunk;
     let mut rng = Rng::new(seed);
     let mut out = Vec::new();
 
@@ -91,7 +103,11 @@ where
             if n.y < rule.min_normal_y || n.y > rule.max_normal_y {
                 continue;
             }
-            if r2 > 0.01 && layer_pts.iter().any(|&(px, pz)| (px - x) * (px - x) + (pz - z) * (pz - z) < r2) {
+            if r2 > 0.01
+                && layer_pts
+                    .iter()
+                    .any(|&(px, pz)| (px - x) * (px - x) + (pz - z) * (pz - z) < r2)
+            {
                 continue;
             }
             layer_pts.push((x, z));
@@ -118,18 +134,30 @@ mod tests {
     #[test]
     fn procgen_foliage_geology_baker_and_pcg_all_work() {
         // 1. High-precision 3D botanical conifer + 12-bone skinning + bark PBR
-        let tree = generate_high_precision_tree(&FoliageRecipe::alpine_spruce("test_spruce", 16.0, 42));
-        assert!(tree.unified_mesh.indices.len() >= 3000, "high-precision 3D branches & needle sprays");
-        assert_eq!(tree.unified_mesh.joints.len(), tree.unified_mesh.positions.len());
+        let tree =
+            generate_high_precision_tree(&FoliageRecipe::alpine_spruce("test_spruce", 16.0, 42));
+        assert!(
+            tree.unified_mesh.indices.len() >= 3000,
+            "high-precision 3D branches & needle sprays"
+        );
+        assert_eq!(
+            tree.unified_mesh.joints.len(),
+            tree.unified_mesh.positions.len()
+        );
         assert_eq!(tree.bark_albedo.width, 256);
 
         // 2. High-precision 3D Voronoi fractured crimson ironstone cliff + 16-bit displacement
-        let rock = generate_high_precision_rock(&GeologyRecipe::crimson_ironstone_cliff("test_cliff", [12.0, 18.0, 9.0], 77));
+        let rock = generate_high_precision_rock(&GeologyRecipe::crimson_ironstone_cliff(
+            "test_cliff",
+            [12.0, 18.0, 9.0],
+            77,
+        ));
         assert_eq!(rock.mesh.indices.len(), 5120 * 3);
         assert_eq!(rock.displacement_u16.len(), 256 * 256);
 
         // 3. Unified UE 5.7+ Mixed Tri+Voxel SGGX Paged DAG (NDAG v10) Baker roundtrip
-        let baked = bake_cluster_lod_and_voxels(&tree.unified_mesh, true, None).expect("unified DAG");
+        let baked =
+            bake_cluster_lod_and_voxels(&tree.unified_mesh, true, None).expect("unified DAG");
         assert!(baked.dag.total_meshlets > 0);
         assert!(baked.dag.has_voxel_bricks && baked.dag.voxel_cluster_count > 0);
         assert!(baked.dag.num_root_pages >= 1);
@@ -147,7 +175,18 @@ mod tests {
             scale_range: [0.85, 1.35],
             candidates_per_chunk: 144,
         }];
-        let placements = evaluate_pcg_chunk(0.0, 0.0, 128.0, &rules, 99, |_, _| 24.0, |_, _| Vec3::Y, |_, _| 50.0, |_, _| false);
+        let placements = evaluate_pcg_chunk(
+            PcgChunk {
+                origin: [0., 0.],
+                size: 128.,
+                seed: 99,
+            },
+            &rules,
+            |_, _| 24.0,
+            |_, _| Vec3::Y,
+            |_, _| 50.0,
+            |_, _| false,
+        );
         assert!(placements.len() >= 40);
 
         // 5. UE 5.7 Nanite Assembly modular conifer compression verification

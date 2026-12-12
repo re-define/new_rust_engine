@@ -77,10 +77,17 @@ pub fn skin_foliage_mesh_in_bounds(mesh: &mut MeshAsset, min_y: f32, max_y: f32,
         //    Lower crown (yn in 0.14..0.60) blends onto nearest radial LowerBough (5..=8);
         //    Upper crown (yn in 0.48..0.90) blends onto nearest radial UpperBough (9..=11).
         let az = p[2].atan2(p[0]).rem_euclid(TAU);
-        let out_branch = smoothstep(0.16, 0.58, rn) * smoothstep(0.10, 0.24, yn) * (1.0 - smoothstep(0.84, 0.96, yn));
+        let out_branch = smoothstep(0.16, 0.58, rn)
+            * smoothstep(0.10, 0.24, yn)
+            * (1.0 - smoothstep(0.84, 0.96, yn));
 
         let mut cand_j = [b_lo, b_hi, 0u16, 0u16];
-        let mut cand_w = [w_lo * (1.0 - out_branch * 0.72), w_hi * (1.0 - out_branch * 0.72), 0.0f32, 0.0f32];
+        let mut cand_w = [
+            w_lo * (1.0 - out_branch * 0.72),
+            w_hi * (1.0 - out_branch * 0.72),
+            0.0f32,
+            0.0f32,
+        ];
 
         if out_branch > 0.01 {
             let upper_mix = smoothstep(0.46, 0.62, yn);
@@ -221,7 +228,8 @@ pub fn evaluate_foliage_wind_palettes(time_s: f32, wind_strength: f32) -> Vec<Ma
             let tang = Vec3::new(-ba.sin(), 0.0, ba.cos());
             let pitch_ang = (0.010 * b_gust + 0.007 * b_flut) * wind;
             let yaw_ang = (0.014 * (time_s * gust_freq * 0.95 + bp).cos()) * wind;
-            let rb = Quat::from_axis_angle(Vec3::Y, yaw_ang) * Quat::from_axis_angle(tang, pitch_ang);
+            let rb =
+                Quat::from_axis_angle(Vec3::Y, yaw_ang) * Quat::from_axis_angle(tang, pitch_ang);
             out.push(m1 * Mat4::from_quat(rb));
         }
 
@@ -233,7 +241,8 @@ pub fn evaluate_foliage_wind_palettes(time_s: f32, wind_strength: f32) -> Vec<Ma
             let tang = Vec3::new(-ba.sin(), 0.0, ba.cos());
             let pitch_ang = (0.013 * b_gust + 0.009 * b_flut) * wind;
             let yaw_ang = (0.018 * (time_s * gust_freq * 1.08 + bp).cos()) * wind;
-            let rb = Quat::from_axis_angle(Vec3::Y, yaw_ang) * Quat::from_axis_angle(tang, pitch_ang);
+            let rb =
+                Quat::from_axis_angle(Vec3::Y, yaw_ang) * Quat::from_axis_angle(tang, pitch_ang);
             out.push(m2 * Mat4::from_quat(rb));
         }
     }
@@ -363,8 +372,14 @@ mod tests {
         }
 
         let unified = merge_foliage_wood_canopy("test_unified_pine", &[&trunk], &[&canopy], 0.65);
-        assert_eq!(unified.positions.len(), trunk.positions.len() + canopy.positions.len());
-        assert_eq!(unified.indices.len(), trunk.indices.len() + canopy.indices.len());
+        assert_eq!(
+            unified.positions.len(),
+            trunk.positions.len() + canopy.positions.len()
+        );
+        assert_eq!(
+            unified.indices.len(),
+            trunk.indices.len() + canopy.indices.len()
+        );
         assert_eq!(unified.joints.len(), unified.positions.len());
         assert_eq!(unified.weights.len(), unified.positions.len());
         assert!(unified.uvs.iter().all(|uv| uv[0] >= 0.29 && uv[0] <= 1.01));

@@ -27,11 +27,7 @@ pub struct Mp4VideoRecorder {
 
 impl Mp4VideoRecorder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {
-        ensure!(
-            width.is_multiple_of(2) && height.is_multiple_of(2),
-            "H.264 requires even dimensions ({width}x{height})"
-        );
-        ensure!(fps > 0, "FPS must be > 0");
+        validate_format(width, height, fps)?;
         let cfg = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate_bps.max(16_000_000)))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
@@ -59,10 +55,9 @@ impl Mp4VideoRecorder {
         );
         let rgb_slice = openh264::formats::RgbaSliceU8::new(rgba, (self.width, self.height));
         let yuv = YUVBuffer::from_rgb_source(rgb_slice);
-        let bitstream = self
-            .encoder
-            .encode(&yuv)
-            .map_err(|e| anyhow::anyhow!("OpenH264 encode frame {} failed: {e:?}", self.frames.len()))?;
+        let bitstream = self.encoder.encode(&yuv).map_err(|e| {
+            anyhow::anyhow!("OpenH264 encode frame {} failed: {e:?}", self.frames.len())
+        })?;
 
         let mut annex_b = Vec::new();
         bitstream.write_vec(&mut annex_b);
@@ -98,7 +93,10 @@ impl Mp4VideoRecorder {
         }
 
         if !avcc_bytes.is_empty() {
-            self.frames.push(EncodedFrame { avcc_bytes, is_sync });
+            self.frames.push(EncodedFrame {
+                avcc_bytes,
+                is_sync,
+            });
         }
         Ok(())
     }
@@ -129,8 +127,8 @@ impl Mp4VideoRecorder {
             ],
             timescale: 1000,
         };
-        let mut mp4_writer = Mp4Writer::write_start(writer, &mp4_cfg)
-            .context("mp4 write_start failed")?;
+        let mut mp4_writer =
+            Mp4Writer::write_start(writer, &mp4_cfg).context("mp4 write_start failed")?;
 
         let track_timescale = self.fps * 1000;
         let sample_dur = 1000u32;
@@ -201,4 +199,18 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
         }
     }
     out
+}
+
+pub(super) fn validate_format(width: u32, height: u32, fps: u32) -> Result<()> {
+    ensure!(
+        [width, height]
+            .into_iter()
+            .all(|v| v > 0 && v.is_multiple_of(2) && u16::try_from(v).is_ok()),
+        "MP4 requires positive even 16-bit dimensions ({width}x{height})"
+    );
+    ensure!(
+        fps > 0 && fps.checked_mul(1000).is_some(),
+        "invalid MP4 frame rate {fps}"
+    );
+    Ok(())
 }

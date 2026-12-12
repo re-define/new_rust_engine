@@ -552,8 +552,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
         // 1. Pack all Root Groups `[root_group_start..num_groups)` into pinned 64 KiB Root Page(s).
         let root_start = (dag.root_group_start as usize).min(num_groups);
         let mut cur_root = PageBuilderAcc::new();
-        for g_idx in root_start..num_groups {
-            let gm = &metrics[g_idx];
+        for (g_idx, gm) in metrics.iter().enumerate().take(num_groups).skip(root_start) {
             if !cur_root.groups.is_empty() && !cur_root.can_fit(gm, has_skin, ROOT_PAGE_BYTES) {
                 page_group_lists.push((true, std::mem::take(&mut cur_root.groups)));
                 cur_root = PageBuilderAcc::new();
@@ -690,7 +689,12 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
 
         for &g_idx in glist {
             let g = dag.groups[g_idx];
-            let g_lod = dag.group_lod_levels.get(g_idx).copied().unwrap_or(0).min(255) as u8;
+            let g_lod = dag
+                .group_lod_levels
+                .get(g_idx)
+                .copied()
+                .unwrap_or(0)
+                .min(255) as u8;
             min_lod = min_lod.min(g_lod);
             let first_local = p_meshlets.len() as u32;
 
@@ -707,7 +711,11 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
                 }
 
                 // Determine initial `MESHLET_FLAG_STREAMING_LEAF` + `child_page_idx`!
-                let child_g = dag.cluster_child_group.get(orig_cid).copied().unwrap_or(u32::MAX);
+                let child_g = dag
+                    .cluster_child_group
+                    .get(orig_cid)
+                    .copied()
+                    .unwrap_or(u32::MAX);
                 let mut base_flags = src.flags & 0xFFFF & !MESHLET_FLAG_STREAMING_LEAF;
                 let mut child_page_tag = CHILD_PAGE_NONE;
                 if child_g != u32::MAX && (child_g as usize) < num_groups {
@@ -1190,8 +1198,7 @@ impl PagedDagMetadata {
 
         // Decode ONLY pinned Root Pages `[0..num_root_pages)` from `meta_buf`
         let mut root_pages = Vec::with_capacity(hdr.num_root_pages as usize);
-        for rp in 0..(hdr.num_root_pages as usize) {
-            let st = page_states[rp];
+        for st in page_states.get(..hdr.num_root_pages as usize)? {
             let end = cur.checked_add(st.bulk_size as usize)?;
             if end > meta_buf.len() {
                 return None;
@@ -1275,7 +1282,9 @@ pub fn bake_and_write_paged_dag(
     let hash = compute_paged_dag_hash(mesh, allow_voxels);
     let path = cache_dir.join(paged_dag_cache_filename(hash));
     if let Some(meta) = PagedDagMetadata::load_from_file(&path) {
-        let fbytes = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+        let fbytes = std::fs::metadata(&path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
         return Some((
             true,
             fbytes,
@@ -1308,8 +1317,8 @@ mod tests {
     fn paged_ndag_v10_fixup_chunk_and_watertight_residency_invariants() {
         // High-density skinned voxel-fallback sphere guaranteed to span multiple 128 KiB streaming pages
         let mut sphere = primitives::uv_sphere(64, 48);
-        sphere.flags |= crate::types::MeshFlags::DAG_ELIGIBLE
-            | crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK;
+        sphere.flags |=
+            crate::types::MeshFlags::DAG_ELIGIBLE | crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK;
         crate::foliage::skin_foliage_mesh(&mut sphere);
 
         let dag = bake_mesh_dag_bvh(&sphere, true).expect("bake DAG");
@@ -1328,11 +1337,8 @@ mod tests {
         assert_eq!(paged.page_states.len(), total_pages);
 
         // 1. Verify strict size bounds & acyclic topological page dependencies (`dep < p`)
-        for (p_idx, (st, (_, payload))) in paged
-            .page_states
-            .iter()
-            .zip(paged.pages.iter())
-            .enumerate()
+        for (p_idx, (st, (_, payload))) in
+            paged.page_states.iter().zip(paged.pages.iter()).enumerate()
         {
             let limit = if st.is_root() {
                 ROOT_PAGE_BYTES
@@ -1403,8 +1409,9 @@ mod tests {
                 let m_sz = std::mem::size_of::<GpuMeshlet>();
                 (0..hdr.cluster_count as usize)
                     .map(|c| {
-                        let m: GpuMeshlet =
-                            *bytemuck::from_bytes(&payload[m_off + c * m_sz..m_off + (c + 1) * m_sz]);
+                        let m: GpuMeshlet = *bytemuck::from_bytes(
+                            &payload[m_off + c * m_sz..m_off + (c + 1) * m_sz],
+                        );
                         m.flags
                     })
                     .collect()
@@ -1415,8 +1422,12 @@ mod tests {
                                        grp_res: &[bool],
                                        p_flags: &[Vec<u32>]| {
             // Root groups must ALWAYS be resident
-            for g in (meta.root_group_start as usize)..meta.groups.len() {
-                assert!(grp_res[g], "root group {g} must always be resident");
+            for (g, &resident) in grp_res
+                .iter()
+                .enumerate()
+                .skip(meta.root_group_start as usize)
+            {
+                assert!(resident, "root group {g} must always be resident");
             }
             // For every installed page `p` and every cluster `c` on `p`,
             // if it has a child page `cp > p`, `STREAMING_LEAF` MUST equal `!page_res[cp]`!
@@ -1460,7 +1471,8 @@ mod tests {
                         "parent page {} must be resident during fixup of page {p}",
                         pf.parent_page_idx
                     );
-                    let f = &mut p_flags[pf.parent_page_idx as usize][pf.parent_local_cluster as usize];
+                    let f =
+                        &mut p_flags[pf.parent_page_idx as usize][pf.parent_local_cluster as usize];
                     if install {
                         *f &= !MESHLET_FLAG_STREAMING_LEAF;
                     } else {
@@ -1472,25 +1484,43 @@ mod tests {
 
         // Install Root Pages first
         for rp in 0..(meta.num_root_pages as usize) {
-            apply_page(rp, true, &mut page_resident, &mut group_resident, &mut page_cluster_flags);
+            apply_page(
+                rp,
+                true,
+                &mut page_resident,
+                &mut group_resident,
+                &mut page_cluster_flags,
+            );
         }
         assert_watertight_state(&page_resident, &group_resident, &page_cluster_flags);
 
         // Incrementally install EVERY Streaming Page coarse-to-fine, asserting watertightness at EVERY step!
         for sp in (meta.num_root_pages as usize)..total_pages {
-            apply_page(sp, true, &mut page_resident, &mut group_resident, &mut page_cluster_flags);
+            apply_page(
+                sp,
+                true,
+                &mut page_resident,
+                &mut group_resident,
+                &mut page_cluster_flags,
+            );
             assert_watertight_state(&page_resident, &group_resident, &page_cluster_flags);
         }
         // When all pages are installed, ZERO clusters have STREAMING_LEAF set!
-        for p in 0..total_pages {
-            for &fl in &page_cluster_flags[p] {
+        for flags in &page_cluster_flags {
+            for &fl in flags {
                 assert_eq!(fl & MESHLET_FLAG_STREAMING_LEAF, 0);
             }
         }
 
         // Incrementally evict EVERY Streaming Page fine-to-coarse, asserting watertightness at EVERY step!
         for sp in ((meta.num_root_pages as usize)..total_pages).rev() {
-            apply_page(sp, false, &mut page_resident, &mut group_resident, &mut page_cluster_flags);
+            apply_page(
+                sp,
+                false,
+                &mut page_resident,
+                &mut group_resident,
+                &mut page_cluster_flags,
+            );
             assert_watertight_state(&page_resident, &group_resident, &page_cluster_flags);
         }
     }

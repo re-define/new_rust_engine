@@ -22,10 +22,6 @@ struct EffectsPush {
 
 [[vk::push_constant]] ConstantBuffer<EffectsPush> pc;
 
-static const float VF_Z_NEAR = 1.0;
-static const float VF_Z_FAR  = 650.0;
-static const float VF_SLICES = 64.0;
-
 float3 sampleSkyViewPhysical(uint skyview_slot, float3 dir, float3 sun_dir, float3 moon_dir) {
     float3 d = normalize(dir);
     float az = atan2(d.z, d.x);
@@ -77,14 +73,15 @@ float4 sampleAerialLutTrilinear(uint aerial_slot, float2 uv, float dist_km) {
 
 float4 sampleVolFogTrilinear(uint vol_slot, float2 uv, float view_z) {
     float z_norm = log(max(view_z, VF_Z_NEAR) / VF_Z_NEAR) / log(VF_Z_FAR / VF_Z_NEAR);
-    float slice_f = clamp(z_norm * VF_SLICES - 0.5, 0.0, VF_SLICES - 1.0);
+    float slice_f = clamp(z_norm * float(VF_D) - 0.5, 0.0, float(VF_D) - 1.0);
     uint s0 = uint(floor(slice_f));
-    uint s1 = min(s0 + 1u, uint(VF_SLICES) - 1u);
+    uint s1 = min(s0 + 1u, VF_D - 1u);
     float f = slice_f - float(s0);
 
-    float2 cuv = clamp(uv, float2(0.004, 0.006), float2(0.996, 0.994));
-    float2 uv0 = (float2(float(s0 & 7u), float(s0 >> 3u)) + cuv) * 0.125;
-    float2 uv1 = (float2(float(s1 & 7u), float(s1 >> 3u)) + cuv) * 0.125;
+    float2 inset = 0.5 / float2(VF_W, VF_H);
+    float2 cuv = clamp(uv, inset, 1.0 - inset);
+    float2 uv0 = (float2(s0 % VF_SIDE, s0 / VF_SIDE) + cuv) / float(VF_SIDE);
+    float2 uv1 = (float2(s1 % VF_SIDE, s1 / VF_SIDE) + cuv) / float(VF_SIDE);
     float4 v0 = gTextures[vol_slot].SampleLevel(gSamplers[3], uv0, 0);
     float4 v1 = gTextures[vol_slot].SampleLevel(gSamplers[3], uv1, 0);
     return lerp(v0, v1, f);

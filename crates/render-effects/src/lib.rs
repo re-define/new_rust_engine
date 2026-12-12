@@ -65,7 +65,9 @@ impl RenderModule for AerialSkyEffectsModule {
         let aer_id = bb.sky_aerial.expect("sky_aerial registered");
         let vsm_pool_id = bb.vsm_pool.expect("vsm_pool registered");
         let vf_raw_id = bb.vol_fog_raw.expect("vol_fog_raw registered");
-        let vf_int_id = bb.vol_fog_integrated.expect("vol_fog_integrated registered");
+        let vf_int_id = bb
+            .vol_fog_integrated
+            .expect("vol_fog_integrated registered");
 
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let fb = &env.gpu_scene.frame_bufs[slot];
@@ -79,6 +81,8 @@ impl RenderModule for AerialSkyEffectsModule {
         let vsm_mapping_buf = rdg.track_buffer(env.gpu_scene.vsm_mapping_buf.handle);
         let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
 
+        use engine_render_core::layout::{FOG_ATLAS_SIDE, FOG_TILE};
+        let [gx, gy] = FOG_TILE.map(|d| d.div_ceil(8));
         // 1A. `160 × 90 × 64` Froxel Volumetric Fog Scattering & VSM God-Rays Injection!
         let vf_inj_pc = VolFogPush {
             camera_bda: cam_bda,
@@ -108,7 +112,7 @@ impl RenderModule for AerialSkyEffectsModule {
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.vol_fog_inject,
                 push_constants: bytemuck::bytes_of(&vf_inj_pc).to_vec(),
-                groups: [160 / 8, 90u32.div_ceil(8), 64],
+                groups: [gx, gy, FOG_ATLAS_SIDE * FOG_ATLAS_SIDE],
             },
             false,
         );
@@ -128,7 +132,7 @@ impl RenderModule for AerialSkyEffectsModule {
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.vol_fog_integrate,
                 push_constants: bytemuck::bytes_of(&vf_int_pc).to_vec(),
-                groups: [160 / 8, 90u32.div_ceil(8), 1],
+                groups: [gx, gy, 1],
             },
             false,
         );

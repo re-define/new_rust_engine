@@ -17,6 +17,10 @@ pub struct WorkerCommandPools {
 
 impl WorkerCommandPools {
     pub fn new(device: Arc<VulkanDevice>, worker_slots: usize, queue_family: u32) -> Result<Self> {
+        anyhow::ensure!(
+            worker_slots > 0,
+            "command pools require at least one worker"
+        );
         let mut pools = Vec::with_capacity(worker_slots);
         let mut secondary_buffers = Vec::with_capacity(worker_slots);
         let mut overflow_buffers = Vec::with_capacity(worker_slots);
@@ -37,12 +41,15 @@ impl WorkerCommandPools {
                     .command_pool(pool)
                     .level(vk::CommandBufferLevel::SECONDARY)
                     .command_buffer_count(8);
-                per_frame_bufs[slot] = unsafe { device.device.allocate_command_buffers(&alloc_info) }?;
+                per_frame_bufs[slot] =
+                    unsafe { device.device.allocate_command_buffers(&alloc_info) }?;
             }
             pools.push(per_frame_pools);
             secondary_buffers.push(per_frame_bufs);
             overflow_buffers.push(std::array::from_fn(|_| Mutex::new(Vec::new())));
-            cursors.push(std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)));
+            cursors.push(std::array::from_fn(|_| {
+                std::sync::atomic::AtomicUsize::new(0)
+            }));
         }
 
         Ok(Self {
@@ -70,9 +77,17 @@ impl WorkerCommandPools {
 
     /// Checkout a Secondary Command Buffer belonging exclusively to `worker_index`,
     /// caching any dynamically allocated overflow buffers for reuse on subsequent frames.
-    pub fn acquire_secondary(&self, worker_index: usize, frame_slot: usize) -> Result<vk::CommandBuffer> {
+    pub fn acquire_secondary(
+        &self,
+        worker_index: usize,
+        frame_slot: usize,
+    ) -> Result<vk::CommandBuffer> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
-        let w = worker_index % self.pools.len();
+        anyhow::ensure!(
+            worker_index < self.pools.len(),
+            "invalid command pool worker {worker_index}"
+        );
+        let w = worker_index;
         let idx = self.cursors[w][slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let prealloc_len = self.secondary_buffers[w][slot].len();
         if idx < prealloc_len {
@@ -188,10 +203,21 @@ impl<'a> SecondaryRecorder<'a> {
         }
     }
 
-    pub fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+    pub fn draw(
+        &self,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) {
         unsafe {
-            self.device
-                .cmd_draw(self.cmd, vertex_count, instance_count, first_vertex, first_instance);
+            self.device.cmd_draw(
+                self.cmd,
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            );
         }
     }
 
@@ -345,7 +371,7 @@ pub enum RhiQueueKind {
     AsyncCompute,
 }
 
-/// Maximum GPU-only `VkEvent` slots per frame-in-flight for Vulkan 1.3 Split Barriers (`SetEvent2`/`WaitEvents2`).
+/// RDG budget for GPU-only events per batch for Vulkan 1.3 Split Barriers (`SetEvent2`/`WaitEvents2`).
 pub const MAX_SPLIT_BARRIER_EVENTS: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -398,7 +424,8 @@ pub enum CompiledPassSubmit {
     /// Dynamic Rendering pass whose draws were recorded in parallel by Task Workers
     /// into Vulkan Secondary Command Buffers and stitched via `vkCmdExecuteCommands`.
     GraphicsSecondary {
-        name: &'static str,
+        // Preserve all logical names when RDG folds draws into one rendering scope.
+        name: std::borrow::Cow<'static, str>,
         barriers: BarrierPlan,
         rendering: DynamicRenderingPassDesc,
         secondary_cmds: Vec<vk::CommandBuffer>,
@@ -484,4 +511,126 @@ pub struct RhiFramePacket {
     pub batches: Vec<RhiSubmitBatch>,
     /// Optional LDR image (`TRANSFER_SRC_OPTIMAL`) to blit into the active `VulkanSwapchain` and present.
     pub present_blit_src: Option<(vk::Image, vk::Extent2D)>,
+}
+
+impl RhiFramePacket {
+    /// Check references before reserving a timeline value. Ensure the final graphics
+    /// signal covers the last compute submission even for a compute-only packet.
+    pub(crate) fn prepare_submission(&mut self) -> Result<()> {
+        let mut pending_compute = None;
+        let mut signaled = Vec::new();
+        for (i, batch) in self.batches.iter().enumerate() {
+            for &(source, _) in &batch.wait_batches {
+                anyhow::ensure!(
+                    source < i && self.batches[source].needs_signal,
+                    "batch {i} waits on invalid producer {source}"
+                );
+                if batch.queue == RhiQueueKind::Graphics && pending_compute == Some(source) {
+                    pending_compute = None;
+                }
+            }
+            if batch.queue == RhiQueueKind::AsyncCompute {
+                pending_compute = Some(i);
+            }
+            anyhow::ensure!(
+                batch.used_split_events as usize <= batch.passes.len(),
+                "invalid event count in batch {i}"
+            );
+            signaled.clear();
+            signaled.resize(batch.used_split_events as usize, false);
+            for pass in &batch.passes {
+                match pass {
+                    CompiledPassSubmit::SetSplitEvent { event_idx, .. } => {
+                        let slot = signaled.get_mut(*event_idx as usize).ok_or_else(|| {
+                            anyhow::anyhow!("invalid event {event_idx} in batch {i}")
+                        })?;
+                        anyhow::ensure!(!*slot, "event {event_idx} set twice in batch {i}");
+                        *slot = true;
+                    }
+                    CompiledPassSubmit::WaitSplitEvent { event_idx, .. } => {
+                        anyhow::ensure!(
+                            signaled.get(*event_idx as usize) == Some(&true),
+                            "wait before set on event {event_idx} in batch {i}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self
+            .batches
+            .last()
+            .is_none_or(|b| b.queue != RhiQueueKind::Graphics)
+        {
+            self.batches.push(RhiSubmitBatch {
+                queue: RhiQueueKind::Graphics,
+                passes: vec![],
+                wait_batches: vec![],
+                needs_signal: false,
+                used_split_events: 0,
+            });
+        }
+        if let Some(i) = pending_compute {
+            self.batches[i].needs_signal = true;
+            self.batches
+                .last_mut()
+                .unwrap()
+                .wait_batches
+                .push((i, vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compute_packet() -> RhiFramePacket {
+        RhiFramePacket {
+            frame_index: 1,
+            transfer_copies: vec![],
+            image_copies: vec![],
+            present_blit_src: None,
+            batches: vec![RhiSubmitBatch {
+                queue: RhiQueueKind::AsyncCompute,
+                passes: vec![],
+                wait_batches: vec![],
+                needs_signal: false,
+                used_split_events: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn compute_tail_is_joined_once() {
+        let mut packet = compute_packet();
+        packet.prepare_submission().unwrap();
+        packet.prepare_submission().unwrap();
+        assert_eq!(packet.batches.len(), 2);
+        assert!(packet.batches[0].needs_signal);
+        assert_eq!(
+            packet.batches[1].wait_batches,
+            [(0, vk::PipelineStageFlags2::ALL_COMMANDS)]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_dependencies_and_events() {
+        let mut packet = compute_packet();
+        let batch = &mut packet.batches[0];
+        batch
+            .wait_batches
+            .push((0, vk::PipelineStageFlags2::ALL_COMMANDS));
+        assert!(packet.prepare_submission().is_err());
+        let batch = &mut packet.batches[0];
+        batch.wait_batches.clear();
+        batch.used_split_events = 1;
+        batch.passes.push(CompiledPassSubmit::WaitSplitEvent {
+            name: "invalid",
+            event_idx: 0,
+            barriers: BarrierPlan::default(),
+        });
+        assert!(packet.prepare_submission().is_err());
+    }
 }

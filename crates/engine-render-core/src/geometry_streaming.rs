@@ -14,11 +14,12 @@
 //! 3. **Watertight `FFixupChunk` Install / Uninstall + Zero-WAW Transfer Coalescing**:
 //!    - Enforces topological dependency ordering (`AddParentRequests` + `child_resident_count` refcounts)
 //!      so parents ALWAYS install before children and children ALWAYS evict before parents.
-//!    - `O(log N)` lazy min-heap LRU `(last_used_timeline << 8) | lod_level` evicts oldest frames first
-//!      and finest LOD leaves before coarser ancestors, gated by `PageLease::is_evictable(completed_tl)`.
+//!    - Keep one ordered LRU entry per streaming slot. Check completion, resident children
+//!      and pending parent references before evicting the oldest eligible page.
 //!    - All page uploads and 4-byte `resident_page_cluster` / `MESHLET_FLAG_STREAMING_LEAF` fixups
 //!      coalesce strictly before emitting `StagingCopyCmd`s (zero overlapping Transfer WAW hazards!).
 
+use crate::paging::{PageBudgets, PageLru};
 use anyhow::{Context, Result};
 use ash::vk;
 use engine_assets::{
@@ -30,14 +31,15 @@ use engine_assets::{
 use engine_rhi_vulkan::{GpuBuffer, StagingCopyCmd, StagingRingBuffer, VulkanDevice};
 use gpu_allocator::MemoryLocation;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Byte offset of `GpuMeshlet.flags` inside the 96-byte `GpuMeshlet` struct!
 const MESHLET_FLAGS_BYTE_OFF: usize = std::mem::offset_of!(GpuMeshlet, flags);
 /// Byte offset of `GpuPagedClusterGroup.resident_page_cluster` inside the 32-byte group struct!
-const GROUP_RESIDENT_BYTE_OFF: usize = std::mem::offset_of!(GpuPagedClusterGroup, resident_page_cluster);
+const GROUP_RESIDENT_BYTE_OFF: usize =
+    std::mem::offset_of!(GpuPagedClusterGroup, resident_page_cluster);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GeomStreamStats {
@@ -50,6 +52,8 @@ pub struct GeomStreamStats {
     pub total_pages_streamed_in: u64,
     pub total_pages_evicted: u64,
     pub feedback_requests: u32,
+    pub shadow_requests: u32,
+    pub shadow_installs: u32,
     pub active_used_pages: u32,
     pub io_pending: u32,
     pub total_streamable_bytes: u64,
@@ -79,6 +83,7 @@ struct RegisteredDagAsset {
     /// Last streaming tick (`frame_counter`) at which GPU feedback (or a dependent child) requested each
     /// streaming page; ready-but-uninstalled pages that stop being requested are dropped (UE `PendingPages` aging).
     stream_last_request_frame: Vec<u64>,
+    stream_priority: Vec<u16>,
 }
 
 struct ResidentStreamingPage {
@@ -121,13 +126,15 @@ pub struct GeometryStreamingSystem {
     free_root_slots: Vec<u32>,
     free_stream_slots: Vec<u32>,
     resident_stream: Vec<Option<ResidentStreamingPage>>,
-    /// UE5 `O(log N)` lazy min-heap LRU: `(last_used_timeline << 8) | lod_level` -> `phys_slot`.
-    lru: BinaryHeap<Reverse<(u64, u32)>>,
+    /// Stable order by last-use timeline, LOD and physical slot.
+    lru: PageLru,
     assets: Vec<RegisteredDagAsset>,
     pending_root_uploads: VecDeque<PendingRootUpload>,
     ready_stream_pages: Vec<ReadyStreamingPage>,
-    /// Persisted coalesced 4-byte `StagingCopyCmd` patches surviving rare StagingRingBuffer pressure.
-    deferred_word_patches: BTreeMap<(vk::Buffer, u64), u32>,
+    /// Protect parents from the time their children enter I/O, including the install frame.
+    pending_parents: HashSet<u32>,
+    /// Indexed by runtime asset id. Consumers can detect changes even after a skipped frame.
+    pub(crate) revisions: Vec<u32>,
     io_in_flight: u32,
     /// Monotonic streaming tick counter (one per `tick_streaming_and_uploads`) used for pending-page aging.
     frame_counter: u64,
@@ -135,6 +142,7 @@ pub struct GeometryStreamingSystem {
 }
 
 impl GeometryStreamingSystem {
+    const MAIN_PRIORITY: u16 = 1 << 15;
     pub const MAX_ROOT_PAGES: u32 = 512;
     pub const MAX_STREAMING_PAGES: u32 = 2048;
     pub const MAX_REGISTERED_ASSETS: usize = 4_096;
@@ -148,7 +156,8 @@ impl GeometryStreamingSystem {
     pub const PENDING_PAGE_MAX_AGE_FRAMES: u64 = 6;
 
     pub fn new(device: Arc<VulkanDevice>) -> Result<Self> {
-        let io = DiskIoService::spawn().context("spawn DiskIoService for GeometryStreamingSystem")?;
+        let io =
+            DiskIoService::spawn().context("spawn DiskIoService for GeometryStreamingSystem")?;
         let root_bytes = (Self::MAX_ROOT_PAGES as u64) * (ROOT_PAGE_BYTES as u64);
         let stream_bytes = (Self::MAX_STREAMING_PAGES as u64) * (STREAMING_PAGE_BYTES as u64);
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
@@ -185,11 +194,12 @@ impl GeometryStreamingSystem {
             free_root_slots,
             free_stream_slots,
             resident_stream,
-            lru: BinaryHeap::new(),
+            lru: PageLru::default(),
             assets: Vec::with_capacity(128),
             pending_root_uploads: VecDeque::new(),
             ready_stream_pages: Vec::new(),
-            deferred_word_patches: BTreeMap::new(),
+            pending_parents: HashSet::new(),
+            revisions: vec![0; Self::MAX_REGISTERED_ASSETS],
             io_in_flight: 0,
             frame_counter: 0,
             stats: GeomStreamStats {
@@ -210,9 +220,11 @@ impl GeometryStreamingSystem {
         self.stream_pool_buf.device_address
     }
 
-    #[inline]
-    fn lru_priority(timeline: u64, lod_level: u8) -> u64 {
-        (timeline << 8) | (lod_level as u64)
+    fn stamp_asset_id(payload: &mut [u8], id: u32) {
+        let offset = std::mem::offset_of!(GpuGeomPageHeader, runtime_asset_id);
+        if let Some(word) = payload.get_mut(offset..offset + 4) {
+            word.copy_from_slice(&id.to_le_bytes());
+        }
     }
 
     fn extract_page_meshlet_flags(payload: &[u8]) -> (u32, Vec<u32>) {
@@ -227,7 +239,9 @@ impl GeometryStreamingSystem {
         for c in 0..(hdr.cluster_count as usize) {
             let off = m_off + c * m_sz + MESHLET_FLAGS_BYTE_OFF;
             if off + 4 <= payload.len() {
-                flags.push(u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()));
+                flags.push(u32::from_le_bytes(
+                    payload[off..off + 4].try_into().unwrap(),
+                ));
             }
         }
         (hdr.meshlets_off, flags)
@@ -238,6 +252,7 @@ impl GeometryStreamingSystem {
     ///   (brand-new buffers -> zero Frame N-1 hazard!).
     /// - Queues its pinned 64 KiB Root Page(s) onto the per-frame Transfer DMA batch (zero SyncVal hazard!)
     ///   and leaves ALL 128 KiB Streaming Pages on disk for on-demand `DiskIoService` streaming!
+    ///
     /// Returns `(runtime_asset_id, cluster_asset_bda, has_voxel_bricks)`.
     pub fn register_asset(
         &mut self,
@@ -359,13 +374,7 @@ impl GeometryStreamingSystem {
         let mut root_meshlet_flags = Vec::with_capacity(nr);
         for (rp_idx, (fixup, mut payload)) in meta.root_pages.into_iter().enumerate() {
             let phys_slot = self.free_root_slots.pop().unwrap();
-            // Stamp `runtime_asset_id` into page header
-            let hdr_sz = std::mem::size_of::<GpuGeomPageHeader>();
-            if payload.len() >= hdr_sz {
-                let mut hdr: GpuGeomPageHeader = *bytemuck::from_bytes(&payload[..hdr_sz]);
-                hdr.runtime_asset_id = runtime_asset_id;
-                payload[..hdr_sz].copy_from_slice(bytemuck::bytes_of(&hdr));
-            }
+            Self::stamp_asset_id(&mut payload, runtime_asset_id);
             let (m_off, m_flags) = Self::extract_page_meshlet_flags(&payload);
             root_phys_slots.push(phys_slot);
             root_fixups.push(fixup);
@@ -407,6 +416,7 @@ impl GeometryStreamingSystem {
             stream_to_phys: vec![None; ns],
             stream_pending_io: vec![false; ns],
             stream_last_request_frame: vec![0u64; ns],
+            stream_priority: vec![0; ns],
         });
 
         Ok(Some((runtime_asset_id, asset_bda, has_voxels)))
@@ -416,13 +426,20 @@ impl GeometryStreamingSystem {
     /// so LRU never ages a parent older than an actively rendered child page.
     fn touch_streaming_page_and_ancestors(&mut self, phys_slot: u32, cur_tl: u64) {
         let mut stack: Vec<(u32, u32)> = Vec::with_capacity(8);
-        if let Some(res) = self.resident_stream.get_mut(phys_slot as usize).and_then(|o| o.as_mut()) {
-            if res.last_used_timeline < cur_tl {
-                res.last_used_timeline = cur_tl;
-                self.lru
-                    .push(Reverse((Self::lru_priority(cur_tl, res.lod_level), phys_slot)));
-                stack.push((res.runtime_asset_id, res.resource_page_idx));
-            }
+        if let Some(res) = self
+            .resident_stream
+            .get_mut(phys_slot as usize)
+            .and_then(|o| o.as_mut())
+            && res.last_used_timeline < cur_tl
+        {
+            self.lru.touch(
+                phys_slot,
+                res.lod_level.into(),
+                Some(res.last_used_timeline),
+                cur_tl,
+            );
+            res.last_used_timeline = cur_tl;
+            stack.push((res.runtime_asset_id, res.resource_page_idx));
         }
         while let Some((aid, pidx)) = stack.pop() {
             let Some(asset) = self.assets.get(aid as usize) else {
@@ -449,11 +466,13 @@ impl GeometryStreamingSystem {
                         .and_then(|o| o.as_mut())
                     && dep_res.last_used_timeline < cur_tl
                 {
-                    dep_res.last_used_timeline = cur_tl;
-                    self.lru.push(Reverse((
-                        Self::lru_priority(cur_tl, dep_res.lod_level),
+                    self.lru.touch(
                         dep_slot,
-                    )));
+                        dep_res.lod_level.into(),
+                        Some(dep_res.last_used_timeline),
+                        cur_tl,
+                    );
+                    dep_res.last_used_timeline = cur_tl;
                     stack.push((aid, dep_p));
                 }
             }
@@ -465,7 +484,13 @@ impl GeometryStreamingSystem {
     /// A page stays `stream_pending_io` from submission until it is installed or dropped, so the same
     /// page is never read twice, and total outstanding pages are bounded by `MAX_PENDING_PAGES`
     /// (UE `MaxPendingPages`): requests beyond the budget are simply re-emitted by GPU feedback later.
-    fn request_streaming_page_with_parents(&mut self, aid: u32, req_page: u32, prio: u16, cur_tl: u64) {
+    fn request_streaming_page_with_parents(
+        &mut self,
+        aid: u32,
+        req_page: u32,
+        prio: u16,
+        cur_tl: u64,
+    ) {
         // `(page, prio, deps_expanded)`: parents are expanded and submitted before their children.
         let mut stack: Vec<(u32, u16, bool)> = vec![(req_page, prio, false)];
         let mut guard = 0u32;
@@ -484,6 +509,12 @@ impl GeometryStreamingSystem {
             if s_idx >= asset.num_streaming_pages as usize {
                 continue;
             }
+            let old = asset.stream_priority[s_idx];
+            let same_frame = asset.stream_last_request_frame[s_idx] == self.frame_counter;
+            if !expanded && same_frame && old >= p_prio {
+                continue;
+            }
+            asset.stream_priority[s_idx] = if same_frame { old.max(p_prio) } else { p_prio };
             asset.stream_last_request_frame[s_idx] = self.frame_counter;
             if let Some(phys_slot) = asset.stream_to_phys[s_idx] {
                 self.touch_streaming_page_and_ancestors(phys_slot, cur_tl);
@@ -493,11 +524,15 @@ impl GeometryStreamingSystem {
                 let st = asset.page_states[p_idx as usize];
                 let nr = asset.num_root_pages;
                 stack.push((p_idx, p_prio, true));
-                let parent_prio = p_prio.saturating_add(1);
+                let parent_prio = if p_prio < Self::MAIN_PRIORITY {
+                    (p_prio + 1).min(Self::MAIN_PRIORITY - 1)
+                } else {
+                    p_prio.saturating_add(1)
+                };
                 for &dp in &asset.page_dependencies
                     [st.deps_start as usize..(st.deps_start as usize + st.deps_count as usize)]
                 {
-                    if dp >= nr && asset.stream_to_phys[(dp - nr) as usize].is_none() {
+                    if dp >= nr {
                         stack.push((dp, parent_prio, false));
                     }
                 }
@@ -506,7 +541,13 @@ impl GeometryStreamingSystem {
             if asset.stream_pending_io[s_idx] {
                 continue;
             }
-            if self.io_in_flight + (self.ready_stream_pages.len() as u32) >= Self::MAX_PENDING_PAGES {
+            // Leave at least half the pending slots available to camera requests.
+            let pending_limit = if p_prio < Self::MAIN_PRIORITY {
+                Self::MAX_PENDING_PAGES / 2
+            } else {
+                Self::MAX_PENDING_PAGES
+            };
+            if self.io_in_flight + (self.ready_stream_pages.len() as u32) >= pending_limit {
                 continue;
             }
             let st = asset.page_states[p_idx as usize];
@@ -518,9 +559,9 @@ impl GeometryStreamingSystem {
                     offset: st.bulk_offset,
                     len: st.bulk_size as usize,
                     expected_crc32: Some(st.page_crc32),
-                    target: PageTarget::GpuVirtualPage {
+                    target: PageTarget {
                         unit_id: aid,
-                        page_in_unit: p_idx as u16,
+                        page_in_unit: p_idx,
                     },
                 });
                 self.io_in_flight += 1;
@@ -543,37 +584,21 @@ impl GeometryStreamingSystem {
 
     /// Allocate a free 128 KiB streaming physical slot or evict the oldest evictable leaf page
     /// (`child_resident_count == 0` AND `last_used_timeline <= completed_tl`) via `O(log N)` LRU.
-    fn alloc_or_evict_stream_slot(&mut self, completed_tl: u64) -> Option<(u32, Option<ResidentStreamingPage>)> {
+    fn alloc_or_evict_stream_slot(
+        &mut self,
+        completed_tl: u64,
+    ) -> Option<(u32, Option<ResidentStreamingPage>)> {
         if let Some(slot) = self.free_stream_slots.pop() {
             return Some((slot, None));
         }
-        let mut skipped_non_leaf: Vec<Reverse<(u64, u32)>> = Vec::new();
-        let mut found = None;
-        while let Some(entry @ Reverse((prio, slot))) = self.lru.pop() {
-            let Some(res) = self.resident_stream[slot as usize].as_ref() else {
-                continue;
-            };
-            if Self::lru_priority(res.last_used_timeline, res.lod_level) != prio {
-                continue; // Stale lazy-heap entry
-            }
-            if res.last_used_timeline > completed_tl {
-                // Still referenced by an in-flight GPU frame -> stop scanning newer entries!
-                skipped_non_leaf.push(entry);
-                break;
-            }
-            if res.child_resident_count > 0 {
-                // Parent page still has resident child page(s) -> keep in heap & scan next leaf!
-                skipped_non_leaf.push(entry);
-                continue;
-            }
-            let evicted = self.resident_stream[slot as usize].take().unwrap();
-            found = Some((slot, Some(evicted)));
-            break;
-        }
-        for e in skipped_non_leaf {
-            self.lru.push(e);
-        }
-        found
+        let slot = self.lru.take_oldest(completed_tl, |slot| {
+            self.resident_stream[slot as usize]
+                .as_ref()
+                .is_some_and(|res| {
+                    res.child_resident_count == 0 && !self.pending_parents.contains(&slot)
+                })
+        })?;
+        Some((slot, self.resident_stream[slot as usize].take()))
     }
 
     /// Coalesced 4-byte write helper: mutates `full_page_writes` in-place when targeting a page
@@ -634,7 +659,7 @@ impl GeometryStreamingSystem {
 
         for gf in &mut fixup.group_fixups {
             let was_installed = (gf.flags & FIXUP_FLAG_INSTALLED) != 0;
-            if uninstall == !was_installed {
+            if uninstall != was_installed {
                 continue;
             }
             if uninstall {
@@ -744,12 +769,14 @@ impl GeometryStreamingSystem {
         staging: &mut StagingRingBuffer,
         cur_tl: u64,
         completed_tl: u64,
-        max_stream_uploads: usize,
+        budgets: PageBudgets,
     ) -> Result<Vec<StagingCopyCmd>> {
         self.stats.pages_uploaded_this_frame = 0;
         self.stats.pages_evicted_this_frame = 0;
         self.frame_counter += 1;
         self.stats.feedback_requests = feedback_requests.len() as u32;
+        self.stats.shadow_requests = 0;
+        self.stats.shadow_installs = 0;
 
         // 1. Mark all resident streaming pages actively rendered by GPU frame `N - 2` hot in LRU!
         let mut active_used = 0u32;
@@ -770,28 +797,30 @@ impl GeometryStreamingSystem {
         // 2. Process GPU deduplicated streaming requests in descending priority so the bounded
         //    `MAX_PENDING_PAGES` I/O budget always serves the most visible pages first
         //    (with automatic parent dependency escalation!)
-        let mut sorted_requests: Vec<(u32, u32)> =
-            feedback_requests.iter().copied().filter(|&(k, _)| k != 0).collect();
-        sorted_requests.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        for (req_key, raw_prio) in sorted_requests {
+        for &(req_key, raw_prio) in feedback_requests {
+            if req_key == 0 {
+                continue;
+            }
             let raw = req_key - 1;
             let aid = (raw >> 16) & 0xFFF;
             let req_page = raw & 0xFFFF;
             let prio = raw_prio.min(u16::MAX as u32 - 16) as u16;
+            if prio < Self::MAIN_PRIORITY {
+                self.stats.shadow_requests += 1;
+                if budgets.shadow_geometry_installs == 0 {
+                    continue;
+                }
+            }
             self.request_streaming_page_with_parents(aid, req_page, prio, cur_tl);
         }
 
         // 3. Poll completed background `DiskIoService` streaming page reads!
         for comp in self.io.poll_completed(64) {
             self.io_in_flight = self.io_in_flight.saturating_sub(1);
-            let PageTarget::GpuVirtualPage {
+            let PageTarget {
                 unit_id: aid,
-                page_in_unit,
-            } = comp.target
-            else {
-                continue;
-            };
-            let p_idx = page_in_unit as u32;
+                page_in_unit: p_idx,
+            } = comp.target;
             let Some(asset) = self.assets.get_mut(aid as usize) else {
                 continue;
             };
@@ -808,15 +837,9 @@ impl GeometryStreamingSystem {
             }
             let st = asset.page_states[p_idx as usize];
             if let Ok(raw) = comp.data
-                && let Some((fixup, mut payload)) =
+                && let Some((fixup, payload)) =
                     decode_streaming_page_blob(&raw, st.fixup_size, st.page_size)
             {
-                let hsz = std::mem::size_of::<GpuGeomPageHeader>();
-                if payload.len() >= hsz {
-                    let mut hdr: GpuGeomPageHeader = *bytemuck::from_bytes(&payload[..hsz]);
-                    hdr.runtime_asset_id = aid;
-                    payload[..hsz].copy_from_slice(bytemuck::bytes_of(&hdr));
-                }
                 // Page stays `stream_pending_io` until installed (or aged out) -> zero duplicate reads!
                 self.ready_stream_pages.push(ReadyStreamingPage {
                     runtime_asset_id: aid,
@@ -829,25 +852,56 @@ impl GeometryStreamingSystem {
             }
         }
 
-        // Sort ready streaming pages strictly coarse-to-fine (`resource_page_idx ASC`) so parent pages
-        // install cleanly BEFORE child pages arriving in the same frame!
-        self.ready_stream_pages
-            .sort_unstable_by_key(|r| (r.runtime_asset_id, r.resource_page_idx));
+        // Include pending I/O as well as decoded pages. A parent installed in this
+        // tick is already protected by its timeline until the next tick.
+        self.pending_parents.clear();
+        for asset in &self.assets {
+            let nr = asset.num_root_pages as usize;
+            for (i, &pending) in asset.stream_pending_io.iter().enumerate() {
+                if !pending {
+                    continue;
+                }
+                let state = asset.page_states[nr + i];
+                let start = state.deps_start as usize;
+                for &page in &asset.page_dependencies[start..start + state.deps_count as usize] {
+                    if let Some(dep) = (page as usize).checked_sub(nr)
+                        && let Some(slot) = asset.stream_to_phys[dep]
+                    {
+                        self.pending_parents.insert(slot);
+                    }
+                }
+            }
+        }
+        self.ready_stream_pages.sort_unstable_by_key(|r| {
+            let asset = &self.assets[r.runtime_asset_id as usize];
+            let i = (r.resource_page_idx - asset.num_root_pages) as usize;
+            (
+                Reverse(asset.stream_priority[i]),
+                r.runtime_asset_id,
+                r.resource_page_idx,
+            )
+        });
 
         let root_handle = self.root_pool_buf.handle;
         let stream_handle = self.stream_pool_buf.handle;
         let mut full_page_writes: BTreeMap<(vk::Buffer, u64), Vec<u8>> = BTreeMap::new();
-        let mut word_patches: BTreeMap<(vk::Buffer, u64), u32> =
-            std::mem::take(&mut self.deferred_word_patches);
+        let mut word_patches = BTreeMap::new();
 
-        // Track remaining staging headroom conservatively so page + fixups install atomically
-        let mut avail_budget = staging.available_bytes();
-        let reserve_for_fixups = 512 * 1024u64;
+        // StagingRingBuffer aligns every copy to at least 16 bytes and can
+        // wrap at most once in this batch. Budget for the largest possible
+        // wrap and every patch before mutating residency or publishing a cut.
+        let mut avail_budget = staging
+            .available_bytes()
+            .saturating_sub(STREAMING_PAGE_BYTES as u64);
+        let patch_cost =
+            |fx: &FixupChunk| (fx.part_fixups.len() + fx.parent_fixups.len()) as u64 * 16;
 
         // 4A. Drain mandatory pinned 64 KiB Root Pages first!
         while let Some(front) = self.pending_root_uploads.front() {
-            let need = front.payload.len() as u64 + 4096;
-            if avail_budget < need + reserve_for_fixups {
+            let fx = &self.assets[front.runtime_asset_id as usize].root_fixups
+                [front.root_page_idx as usize];
+            let need = front.payload.len() as u64 + 16 + patch_cost(fx);
+            if avail_budget < need {
                 break;
             }
             let up = self.pending_root_uploads.pop_front().unwrap();
@@ -873,6 +927,7 @@ impl GeometryStreamingSystem {
                 false,
             );
             self.assets[aid].root_fixups[rp] = fx;
+            self.revisions[aid] = self.revisions[aid].wrapping_add(1);
             self.stats.pages_uploaded_this_frame += 1;
         }
 
@@ -900,18 +955,25 @@ impl GeometryStreamingSystem {
             }
             // Age out ready pages GPU feedback no longer asks for (camera moved on), freeing the
             // bounded pending budget for currently visible pages (UE `PendingPages` recycling).
-            if self.frame_counter.saturating_sub(asset.stream_last_request_frame[s_idx])
+            if self
+                .frame_counter
+                .saturating_sub(asset.stream_last_request_frame[s_idx])
                 > Self::PENDING_PAGE_MAX_AGE_FRAMES
             {
                 self.assets[aid as usize].stream_pending_io[s_idx] = false;
                 continue;
             }
-            if stream_uploaded >= max_stream_uploads {
+            let shadow_only = asset.stream_priority[s_idx] < Self::MAIN_PRIORITY;
+            if !self.pending_root_uploads.is_empty()
+                || stream_uploaded >= budgets.geometry_installs
+                || (shadow_only
+                    && self.stats.shadow_installs as usize >= budgets.shadow_geometry_installs)
+            {
                 deferred_ready.push(ready);
                 continue;
             }
-            let need = ready.payload.len() as u64 + 8192;
-            if avail_budget < need + reserve_for_fixups {
+            let mut need = ready.payload.len() as u64 + 16 + patch_cost(&ready.fixup);
+            if avail_budget < need {
                 deferred_ready.push(ready);
                 continue;
             }
@@ -919,7 +981,6 @@ impl GeometryStreamingSystem {
             // Verify all non-root parent dependency pages are ALREADY resident!
             let st = asset.page_states[p_idx as usize];
             let mut deps_ok = true;
-            let mut missing_parent: Option<u32> = None;
             let mut stream_deps: Vec<u32> = Vec::new();
             for &dp in &asset.page_dependencies
                 [st.deps_start as usize..(st.deps_start as usize + st.deps_count as usize)]
@@ -929,15 +990,12 @@ impl GeometryStreamingSystem {
                         stream_deps.push(dslot);
                     } else {
                         deps_ok = false;
-                        missing_parent = Some(dp);
                         break;
                     }
                 }
             }
             if !deps_ok {
-                if let Some(mp) = missing_parent {
-                    self.request_streaming_page_with_parents(aid, mp, u16::MAX - 32, cur_tl);
-                }
+                // Repeated feedback renews the complete dependency chain next tick.
                 deferred_ready.push(ready);
                 continue;
             }
@@ -950,7 +1008,20 @@ impl GeometryStreamingSystem {
 
             // Uninstall evicted page via `FFixupChunk` BEFORE installing the new page into `phys_slot`!
             if let Some(mut old) = evicted_opt {
+                need += patch_cost(&old.fixup);
+                if need > avail_budget {
+                    self.lru.touch(
+                        phys_slot,
+                        old.lod_level.into(),
+                        None,
+                        old.last_used_timeline,
+                    );
+                    self.resident_stream[phys_slot as usize] = Some(old);
+                    deferred_ready.push(ready);
+                    continue;
+                }
                 let old_aid = old.runtime_asset_id;
+                self.revisions[old_aid as usize] = self.revisions[old_aid as usize].wrapping_add(1);
                 let old_p = old.resource_page_idx;
                 Self::apply_page_fixups(
                     &mut self.assets,
@@ -991,8 +1062,11 @@ impl GeometryStreamingSystem {
             // Clear any stale 4-byte patches falling inside this reused physical page slot
             let dst_off = (phys_slot as u64) * (STREAMING_PAGE_BYTES as u64);
             let slot_end = dst_off + (STREAMING_PAGE_BYTES as u64);
-            word_patches.retain(|&(b, off), _| !(b == stream_handle && off >= dst_off && off < slot_end));
+            word_patches
+                .retain(|&(b, off), _| !(b == stream_handle && off >= dst_off && off < slot_end));
 
+            // Disk and in-memory pages must have the same runtime identity.
+            Self::stamp_asset_id(&mut ready.payload, aid);
             let (m_off, m_flags) = Self::extract_page_meshlet_flags(&ready.payload);
             full_page_writes.insert((stream_handle, dst_off), ready.payload);
             avail_budget = avail_budget.saturating_sub(need);
@@ -1030,10 +1104,9 @@ impl GeometryStreamingSystem {
                 meshlets_off: m_off,
                 meshlet_flags: m_flags,
             });
-            self.lru.push(Reverse((
-                Self::lru_priority(cur_tl, st.lod_level),
-                phys_slot,
-            )));
+            self.lru.touch(phys_slot, st.lod_level.into(), None, cur_tl);
+            self.revisions[aid as usize] = self.revisions[aid as usize].wrapping_add(1);
+            self.stats.shadow_installs += u32::from(shadow_only);
             stream_uploaded += 1;
             self.stats.pages_uploaded_this_frame += 1;
             self.stats.total_pages_streamed_in += 1;
@@ -1042,29 +1115,29 @@ impl GeometryStreamingSystem {
 
         // 5. Emit coalesced non-overlapping `StagingCopyCmd`s onto Dedicated Transfer Queue!
         let mut copies = Vec::with_capacity(full_page_writes.len() + word_patches.len());
-        for ((dst_buf, dst_off), payload) in full_page_writes {
-            if let Some(alloc) = staging.allocate_and_write(&payload, 16)? {
-                copies.push(StagingCopyCmd {
-                    src_buffer: alloc.buffer,
-                    src_offset: alloc.offset,
-                    dst_buffer: dst_buf,
-                    dst_offset: dst_off,
-                    size: alloc.size,
-                });
-            }
+        for ((dst_buffer, dst_offset), payload) in full_page_writes {
+            let alloc = staging
+                .allocate_and_write(&payload, 16)?
+                .context("geometry page exceeded reserved staging space")?;
+            copies.push(StagingCopyCmd {
+                src_buffer: alloc.buffer,
+                src_offset: alloc.offset,
+                dst_buffer,
+                dst_offset,
+                size: alloc.size,
+            });
         }
-        for ((dst_buf, dst_off), val) in word_patches {
-            if let Some(alloc) = staging.allocate_and_write(&val.to_le_bytes(), 4)? {
-                copies.push(StagingCopyCmd {
-                    src_buffer: alloc.buffer,
-                    src_offset: alloc.offset,
-                    dst_buffer: dst_buf,
-                    dst_offset: dst_off,
-                    size: 4,
-                });
-            } else {
-                self.deferred_word_patches.insert((dst_buf, dst_off), val);
-            }
+        for ((dst_buffer, dst_offset), val) in word_patches {
+            let alloc = staging
+                .allocate_and_write(&val.to_le_bytes(), 16)?
+                .context("geometry fixup exceeded reserved staging space")?;
+            copies.push(StagingCopyCmd {
+                src_buffer: alloc.buffer,
+                src_offset: alloc.offset,
+                dst_buffer,
+                dst_offset,
+                size: 4,
+            });
         }
         if !copies.is_empty() {
             staging.mark_submitted(cur_tl);
@@ -1079,5 +1152,71 @@ impl GeometryStreamingSystem {
             + (stream_res as u64) * (STREAMING_PAGE_BYTES as u64);
 
         Ok(copies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_assets::{
+        MeshFlags, bake_mesh_dag_bvh, pack_dag_into_pages, primitives, skin_foliage_mesh,
+    };
+
+    #[test]
+    fn deferred_child_cannot_evict_its_parent_or_publish_a_partial_cut() -> Result<()> {
+        let mut mesh = primitives::uv_sphere(64, 48);
+        mesh.flags |= MeshFlags::DAG_ELIGIBLE | MeshFlags::ALLOW_VOXEL_FALLBACK;
+        skin_foliage_mesh(&mut mesh);
+        let dag = bake_mesh_dag_bvh(&mesh, true).unwrap();
+        let mut meta = pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
+        assert!(meta.num_streaming_pages >= 2);
+        // Require the first two streaming pages together even if packing made them siblings.
+        let parent = meta.num_root_pages;
+        let child = parent + 1;
+        let state = &mut meta.page_states[child as usize];
+        state.deps_start = meta.page_dependencies.len() as _;
+        state.deps_count = 1;
+        meta.page_dependencies.push(parent);
+
+        let device = VulkanDevice::new(false)?;
+        let mut system = GeometryStreamingSystem::new(device.clone())?;
+        let (aid, _, _) = system.register_asset("test/sphere", meta)?.unwrap();
+        system.free_stream_slots = vec![0];
+        let request = [(((aid << 16) | child) + 1, 32768)];
+        let mut tiny = StagingRingBuffer::new(device.clone(), 128 << 10)?;
+        let budgets = PageBudgets::default();
+        let copies = system.tick_streaming_and_uploads(&request, &[], &mut tiny, 1, 0, budgets)?;
+        assert!(copies.is_empty());
+        assert_eq!(system.revisions[aid as usize], 0);
+        assert_eq!(system.stats.io_pending, 2);
+
+        let mut ring = StagingRingBuffer::new(device, 4 << 20)?;
+        system.tick_streaming_and_uploads(&request, &[], &mut ring, 2, 1, budgets)?;
+        assert_eq!(system.stats.io_pending, 1);
+        let revision = system.revisions[aid as usize];
+        // The parent has retired and has no resident children yet. The pending
+        // reference alone must stop it from being reused for its own child.
+        let copies = system.tick_streaming_and_uploads(&[], &[], &mut ring, 3, 2, budgets)?;
+        assert!(copies.is_empty());
+        assert_eq!(system.revisions[aid as usize], revision);
+        assert_eq!(
+            system.resident_stream[0]
+                .as_ref()
+                .unwrap()
+                .resource_page_idx,
+            parent
+        );
+        system.free_stream_slots.push(1);
+        system.tick_streaming_and_uploads(&[], &[], &mut ring, 4, 3, budgets)?;
+        assert_eq!(system.stats.io_pending, 0);
+        assert_eq!(
+            system.resident_stream[0]
+                .as_ref()
+                .unwrap()
+                .child_resident_count,
+            1
+        );
+        assert_eq!(system.revisions[aid as usize], revision + 1);
+        Ok(())
     }
 }

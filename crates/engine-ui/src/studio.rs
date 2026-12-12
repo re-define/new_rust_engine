@@ -1,3 +1,5 @@
+mod gpu;
+
 use crate::viewport::{ViewportSurface, create_viewport_surface};
 use engine_render_core::DenoiseMode;
 use engine_runtime::{
@@ -5,11 +7,9 @@ use engine_runtime::{
 };
 use gpui::{
     App, Application, Bounds, Context, DispatchPhase, FocusHandle, IntoElement, KeyDownEvent,
-    KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, WeakEntity, Window, WindowBounds,
-    WindowOptions, canvas, div, prelude::*, px, rgb, size,
+    KeyUpEvent, ModifiersChangedEvent, Render, ScrollDelta, ScrollWheelEvent, WeakEntity, Window,
+    WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
 };
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -17,6 +17,7 @@ use std::rc::Rc;
 enum SidebarTab {
     Chunks,
     Controls,
+    Gpu,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,12 +53,6 @@ fn residency_bg_dim(r: u8) -> u32 {
     }
 }
 
-#[derive(Default)]
-struct ViewportPointerState {
-    dragging: Cell<Option<MouseButton>>,
-    last_pos: Cell<Option<Point<Pixels>>>,
-}
-
 fn map_key_name(key: &str) -> Option<u32> {
     match key {
         "w" | "up" => Some(input_keys::KEY_W),
@@ -79,7 +74,6 @@ fn map_key_name(key: &str) -> Option<u32> {
 pub struct StudioView {
     bridge: UiBridge,
     viewport: Rc<dyn ViewportSurface>,
-    pointer: Rc<ViewportPointerState>,
     focus_handle: FocusHandle,
     shadows_on: bool,
     denoise_on: bool,
@@ -87,6 +81,7 @@ pub struct StudioView {
     day_cycle_on: bool,
     tour_on: bool,
     active_tab: SidebarTab,
+    gpu_panel: gpu::Panel,
     chunk_view_mode: ChunkViewMode,
     /// Optional residency filter (`None` = all, `Some(1..=3)` = specific level).
     residency_filter: Option<u8>,
@@ -96,19 +91,32 @@ pub struct StudioView {
 }
 
 impl StudioView {
-    pub fn new(bridge: UiBridge, window: &Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(bridge: UiBridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let viewport = create_viewport_surface(window).expect("create Vulkan ViewportSurface");
+        let tx = bridge.input_tx.clone();
+        viewport.bind_pointer(Box::new(move |input| {
+            let _ = tx.send(input);
+        }));
+        let focus_handle = cx.focus_handle();
+        cx.observe_window_activation(window, |this, window, _| {
+            if !window.is_window_active() {
+                this.reset_input();
+            }
+        })
+        .detach();
+        cx.on_blur(&focus_handle, window, |this, _, _| this.reset_input())
+            .detach();
         Self {
             bridge,
             viewport,
-            pointer: Rc::new(ViewportPointerState::default()),
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             shadows_on: true,
             denoise_on: true,
             taa_on: true,
             day_cycle_on: true,
             tour_on: true,
             active_tab: SidebarTab::Chunks,
+            gpu_panel: gpu::Panel::default(),
             chunk_view_mode: ChunkViewMode::Map,
             residency_filter: None,
             selected_chunk: None,
@@ -163,9 +171,14 @@ impl StudioView {
         cx.notify();
     }
 
+    fn reset_input(&self) {
+        self.viewport.cancel_drag();
+        let _ = self.bridge.input_tx.send(InputEvent::Reset);
+    }
+
     fn toggle_tour(&mut self, cx: &mut Context<Self>) {
         self.tour_on = !self.tour_on;
-        let _ = self.bridge.cmd_tx.send(UiCommand::ToggleTour(self.tour_on));
+        let _ = self.bridge.input_tx.send(InputEvent::ToggleTour);
         cx.notify();
     }
 
@@ -191,26 +204,34 @@ impl StudioView {
     }
 
     fn select_entity(&mut self, id: engine_runtime::ChunkEntityEntry, cx: &mut Context<Self>) {
-        let _ = self.bridge.cmd_tx.send(UiCommand::SelectEntity(Some(id.id)));
+        let _ = self
+            .bridge
+            .cmd_tx
+            .send(UiCommand::SelectEntity(Some(id.id)));
         cx.notify();
     }
 
-    fn render_chunk_visualizer(&self, t: &TelemetrySnapshot, cx: &mut Context<Self>) -> impl IntoElement {
-        let filter_btn = |id_str: &'static str, label: String, active: bool, accent: u32, target: Option<u8>| {
-            div()
-                .id(id_str)
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(3.0))
-                .text_size(px(11.0))
-                .bg(if active { rgb(accent) } else { rgb(0x1b2330) })
-                .text_color(if active { rgb(0x0b0f15) } else { rgb(0xc6d4e6) })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.residency_filter = target;
-                    cx.notify();
-                }))
-                .child(label)
-        };
+    fn render_chunk_visualizer(
+        &self,
+        t: &TelemetrySnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let filter_btn =
+            |id_str: &'static str, label: String, active: bool, accent: u32, target: Option<u8>| {
+                div()
+                    .id(id_str)
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .bg(if active { rgb(accent) } else { rgb(0x1b2330) })
+                    .text_color(if active { rgb(0x0b0f15) } else { rgb(0xc6d4e6) })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.residency_filter = target;
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
 
         let filter_row = div()
             .flex()
@@ -357,10 +378,7 @@ impl StudioView {
                         let coord = [gx, gz];
                         let item = lookup.get(&coord).copied();
                         let res = item.map(|i| i.residency).unwrap_or(0);
-                        let visible = self
-                            .residency_filter
-                            .map(|f| res == f)
-                            .unwrap_or(true);
+                        let visible = self.residency_filter.map(|f| res == f).unwrap_or(true);
                         let is_cam = t.camera_chunk == coord;
                         let is_sel = self.selected_chunk == Some(Some(coord));
                         let bg_hex = if !visible || item.is_none() {
@@ -391,10 +409,9 @@ impl StudioView {
                     map_box = map_box.child(row_el);
                 }
                 grid_or_list = grid_or_list.child(map_box).child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(rgb(0x8899ae))
-                        .child("Click any tile -> inspect entities | White=Camera · Yellow=Selected"),
+                    div().text_size(px(10.0)).text_color(rgb(0x8899ae)).child(
+                        "Click any tile -> inspect entities | White=Camera · Yellow=Selected",
+                    ),
                 );
             }
         } else {
@@ -504,7 +521,12 @@ impl StudioView {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(div().text_size(px(12.0)).text_color(rgb(0xe2e8f0)).child(title))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(0xe2e8f0))
+                                .child(title),
+                        )
                         .child(
                             div()
                                 .px(px(5.0))
@@ -569,7 +591,11 @@ impl StudioView {
                             .px(px(5.0))
                             .py(px(3.0))
                             .rounded(px(3.0))
-                            .bg(if is_ent_sel { rgb(0x1f3a5a) } else { rgb(0x141c27) })
+                            .bg(if is_ent_sel {
+                                rgb(0x1f3a5a)
+                            } else {
+                                rgb(0x141c27)
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_entity(ent_clone.clone(), cx);
                             }))
@@ -599,15 +625,12 @@ impl StudioView {
                                             .child(ent.tags_summary.clone()),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(0x8395ab))
-                                    .child(format!(
-                                        "pos ({:.1}, {:.1}, {:.1})",
-                                        ent.world_pos[0], ent.world_pos[1], ent.world_pos[2]
-                                    )),
-                            ),
+                            .child(div().text_size(px(10.0)).text_color(rgb(0x8395ab)).child(
+                                format!(
+                                    "pos ({:.1}, {:.1}, {:.1})",
+                                    ent.world_pos[0], ent.world_pos[1], ent.world_pos[2]
+                                ),
+                            )),
                     );
                 }
             }
@@ -660,6 +683,9 @@ impl StudioView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.is_held {
+            return;
+        }
         let key = event.keystroke.key.to_ascii_lowercase();
         let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
             code: input_keys::KEY_SHIFT,
@@ -670,14 +696,14 @@ impl StudioView {
             pressed: event.keystroke.modifiers.control,
         });
         if let Some(code) = map_key_name(&key) {
-            if code == input_keys::KEY_TOGGLE_TOUR && !event.is_held {
+            if code == input_keys::KEY_TOGGLE_TOUR {
                 self.toggle_tour(cx);
                 return;
             }
-            let _ = self
-                .bridge
-                .input_tx
-                .try_send(InputEvent::KeyState { code, pressed: true });
+            let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
+                code,
+                pressed: true,
+            });
         }
     }
 
@@ -694,10 +720,10 @@ impl StudioView {
         if let Some(code) = map_key_name(&key)
             && code != input_keys::KEY_TOGGLE_TOUR
         {
-            let _ = self
-                .bridge
-                .input_tx
-                .try_send(InputEvent::KeyState { code, pressed: false });
+            let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
+                code,
+                pressed: false,
+            });
         }
     }
 
@@ -772,7 +798,7 @@ impl Render for StudioView {
                 t.phys_ms
             ))
             .child(format!(
-                "Time {:05.2}h ({}) | {} ({:.0} m/s) | RDG {}p",
+                "Time {:05.2}h ({}) | {} ({:.2} m/s) | RDG {}p",
                 t.hour_of_day,
                 if t.celestial_phase.is_empty() { "Golden" } else { &t.celestial_phase },
                 if self.tour_on { "Auto-Tour" } else { "Free-Fly" },
@@ -780,49 +806,38 @@ impl Render for StudioView {
                 t.rdg_executed_passes,
             ));
 
-        let tab_bar = div()
-            .flex()
-            .gap(px(4.0))
-            .child(
+        let mut tab_bar = div().flex().gap(px(4.0));
+        for (tab, title) in [
+            (SidebarTab::Chunks, "World Chunks"),
+            (SidebarTab::Controls, "Controls"),
+            (SidebarTab::Gpu, "GPU Passes"),
+        ] {
+            tab_bar = tab_bar.child(
                 div()
-                    .id("tab-chunks")
+                    .id(title)
                     .flex_1()
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(4.0))
                     .text_size(px(12.0))
-                    .bg(if self.active_tab == SidebarTab::Chunks {
-                        rgb(0x234466)
+                    .cursor_pointer()
+                    .bg(rgb(if self.active_tab == tab {
+                        0x234466
                     } else {
-                        rgb(0x1b2330)
-                    })
-                    .text_color(rgb(0xe2e8f0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_tab = SidebarTab::Chunks;
-                        cx.notify();
+                        0x1b2330
                     }))
-                    .child("World Chunks"),
-            )
-            .child(
-                div()
-                    .id("tab-controls")
-                    .flex_1()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(4.0))
-                    .text_size(px(12.0))
-                    .bg(if self.active_tab == SidebarTab::Controls {
-                        rgb(0x234466)
-                    } else {
-                        rgb(0x1b2330)
-                    })
                     .text_color(rgb(0xe2e8f0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_tab = SidebarTab::Controls;
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.active_tab != tab {
+                            this.active_tab = tab;
+                            this.gpu_panel.frozen = None;
+                            this.update_gpu_sampling();
+                            cx.notify();
+                        }
                     }))
-                    .child("Render & Controls"),
+                    .child(title),
             );
+        }
 
         let stats_strip = div()
             .flex()
@@ -854,10 +869,14 @@ impl Render for StudioView {
             .p(px(10.0))
             .bg(rgb(0x141a24))
             .text_color(rgb(0xc6d4e6))
-            .child(tab_bar)
-            .child(stats_strip);
+            .child(tab_bar);
+        if self.active_tab != SidebarTab::Gpu {
+            sidebar = sidebar.child(stats_strip);
+        }
 
-        if self.active_tab == SidebarTab::Chunks {
+        if self.active_tab == SidebarTab::Gpu {
+            sidebar = sidebar.child(self.render_gpu_panel(cx));
+        } else if self.active_tab == SidebarTab::Chunks {
             sidebar = sidebar.child(self.render_chunk_visualizer(t, cx));
         } else {
             sidebar = sidebar
@@ -874,56 +893,114 @@ impl Render for StudioView {
                     "RDG: {} Exec / {} Culled · SecCmdBufs: {}",
                     t.rdg_executed_passes, t.rdg_culled_passes, t.secondary_cmdbufs
                 ))
-                .child(div().mt(px(6.0)).text_color(rgb(0x7cc4fa)).child("CAMERA & CONTROLS"))
+                .child(
+                    div()
+                        .mt(px(6.0))
+                        .text_color(rgb(0x7cc4fa))
+                        .child("CAMERA & CONTROLS"),
+                )
                 .child(
                     div()
                         .id("btn-tour")
                         .px(px(8.0))
                         .py(px(4.0))
-                        .bg(if self.tour_on { rgb(0x234466) } else { rgb(0x285a3a) })
+                        .bg(if self.tour_on {
+                            rgb(0x234466)
+                        } else {
+                            rgb(0x285a3a)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_tour(cx)))
                         .child(format!(
                             "Camera [F]: {}",
-                            if self.tour_on { "Auto-Tour" } else { "Free-Fly" }
+                            if self.tour_on {
+                                "Auto-Tour"
+                            } else {
+                                "Free-Fly"
+                            }
                         )),
                 )
-                .child(div().text_size(px(11.0)).text_color(rgb(0x9fb2c8)).child("Drag LMB/RMB: Look Around"))
-                .child(div().text_size(px(11.0)).text_color(rgb(0x9fb2c8)).child("WASD: Fly · E/Space: Up · Q/Ctrl: Down"))
-                .child(div().text_size(px(11.0)).text_color(rgb(0x9fb2c8)).child("Shift: 3x Boost · Wheel: Fly Speed"))
-                .child(div().mt(px(6.0)).text_color(rgb(0x7cc4fa)).child("MODULAR RENDERING"))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0x9fb2c8))
+                        .child("LMB/RMB: Look · MMB: Pan"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0x9fb2c8))
+                        .child("WASD: Fly · E/Space: Up · Q/Ctrl: Down"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0x9fb2c8))
+                        .child("Shift: 3x Boost · Wheel: Fly Speed"),
+                )
+                .child(
+                    div()
+                        .mt(px(6.0))
+                        .text_color(rgb(0x7cc4fa))
+                        .child("MODULAR RENDERING"),
+                )
                 .child(
                     div()
                         .id("btn-shadows")
                         .px(px(8.0))
                         .py(px(4.0))
-                        .bg(if self.shadows_on { rgb(0x234466) } else { rgb(0x222834) })
+                        .bg(if self.shadows_on {
+                            rgb(0x234466)
+                        } else {
+                            rgb(0x222834)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_shadows(cx)))
-                        .child(format!("Shadows: {}", if self.shadows_on { "ON" } else { "OFF" })),
+                        .child(format!(
+                            "Shadows: {}",
+                            if self.shadows_on { "ON" } else { "OFF" }
+                        )),
                 )
                 .child(
                     div()
                         .id("btn-denoise")
                         .px(px(8.0))
                         .py(px(4.0))
-                        .bg(if self.denoise_on { rgb(0x234466) } else { rgb(0x222834) })
+                        .bg(if self.denoise_on {
+                            rgb(0x234466)
+                        } else {
+                            rgb(0x222834)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_denoise(cx)))
-                        .child(format!("Denoiser (ReLAX): {}", if self.denoise_on { "ON" } else { "OFF" })),
+                        .child(format!(
+                            "Denoiser (ReLAX): {}",
+                            if self.denoise_on { "ON" } else { "OFF" }
+                        )),
                 )
                 .child(
                     div()
                         .id("btn-taa")
                         .px(px(8.0))
                         .py(px(4.0))
-                        .bg(if self.taa_on { rgb(0x234466) } else { rgb(0x222834) })
+                        .bg(if self.taa_on {
+                            rgb(0x234466)
+                        } else {
+                            rgb(0x222834)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_taa(cx)))
-                        .child(format!("Post TAA + ACES: {}", if self.taa_on { "ON" } else { "OFF" })),
+                        .child(format!(
+                            "Post TAA + ACES: {}",
+                            if self.taa_on { "ON" } else { "OFF" }
+                        )),
                 )
                 .child(
                     div()
                         .id("btn-day")
                         .px(px(8.0))
                         .py(px(4.0))
-                        .bg(if self.day_cycle_on { rgb(0x234466) } else { rgb(0x222834) })
+                        .bg(if self.day_cycle_on {
+                            rgb(0x234466)
+                        } else {
+                            rgb(0x222834)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_day_cycle(cx)))
                         .child(format!(
                             "24h Day-Night Cycle: {}",
@@ -932,54 +1009,11 @@ impl Render for StudioView {
                 );
         }
 
-        // Transparent input capture canvas overlaid in the viewport slot:
-        // captures LMB/RMB drag + scroll wheel cleanly and passes mouse deltas to Free-Fly Camera!
-        let ptr_state = Rc::clone(&self.pointer);
+        // Windows can route wheel input to the focused owner instead of the hovered popup.
         let input_tx = self.bridge.input_tx.clone();
-        let focus_h = self.focus_handle.clone();
         let input_overlay = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let p_down = Rc::clone(&ptr_state);
-                let fh_down = focus_h.clone();
-                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, _| {
-                    if phase == DispatchPhase::Capture
-                        && matches!(ev.button, MouseButton::Left | MouseButton::Right)
-                        && bounds.contains(&ev.position)
-                    {
-                        window.focus(&fh_down);
-                        p_down.dragging.set(Some(ev.button));
-                        p_down.last_pos.set(Some(ev.position));
-                    }
-                });
-                let p_move = Rc::clone(&ptr_state);
-                let tx_move = input_tx.clone();
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, _| {
-                    if phase != DispatchPhase::Capture {
-                        return;
-                    }
-                    let (Some(btn), Some(prev)) = (p_move.dragging.get(), p_move.last_pos.get()) else {
-                        return;
-                    };
-                    if ev.pressed_button != Some(btn) {
-                        p_move.dragging.set(None);
-                        p_move.last_pos.set(None);
-                        return;
-                    }
-                    p_move.last_pos.set(Some(ev.position));
-                    let dx = f32::from(ev.position.x - prev.x);
-                    let dy = f32::from(ev.position.y - prev.y);
-                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                        let _ = tx_move.try_send(InputEvent::MouseDelta { dx, dy });
-                    }
-                });
-                let p_up = Rc::clone(&ptr_state);
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, _| {
-                    if phase == DispatchPhase::Capture && p_up.dragging.get() == Some(ev.button) {
-                        p_up.dragging.set(None);
-                        p_up.last_pos.set(None);
-                    }
-                });
                 let tx_wheel = input_tx.clone();
                 window.on_mouse_event(move |ev: &ScrollWheelEvent, phase, _, _| {
                     if phase == DispatchPhase::Capture && bounds.contains(&ev.position) {
@@ -1028,7 +1062,10 @@ impl Render for StudioView {
 }
 
 /// Launch interactive `gpui` Studio window hosting the Vulkan ViewportSurface, Free-Fly Camera & HUD.
-pub fn launch_gpui_studio(bridge: UiBridge, on_viewport_ready: impl FnOnce(Rc<dyn ViewportSurface>) + 'static) {
+pub fn launch_gpui_studio(
+    bridge: UiBridge,
+    on_viewport_ready: impl FnOnce(Rc<dyn ViewportSurface>) + 'static,
+) {
     let mut on_ready = Some(on_viewport_ready);
     let mut bridge_opt = Some(bridge);
     Application::new().run(move |cx: &mut App| {
@@ -1042,7 +1079,8 @@ pub fn launch_gpui_studio(bridge: UiBridge, on_viewport_ready: impl FnOnce(Rc<dy
             },
             move |window, cx| {
                 let entity = cx.new(|cx| StudioView::new(br, window, cx));
-                let (vp, fh) = entity.read_with(cx, |v, _| (v.viewport_surface(), v.focus_handle()));
+                let (vp, fh) =
+                    entity.read_with(cx, |v, _| (v.viewport_surface(), v.focus_handle()));
                 window.focus(&fh);
                 if let Some(f) = cb {
                     f(vp);

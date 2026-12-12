@@ -1,19 +1,47 @@
-# 代码与文档规范
+# 开发与验证
 
-## 模块边界与代码约定
+先按 [README](README.md) 配置 Rust、Slang 和 Vulkan，以下命令在仓库根目录运行。修改前先阅读 [模块职责](docs/modules.md)，尤其是场景与运行时的接口。
 
-- **单向依赖。** 保持 workspace crate 边界清晰：`engine-core` / `engine-jobs` / `engine-assets` → `engine-world` / `engine-mover` / `engine-uaf` / `engine-physics` → `engine-rhi-vulkan` / `engine-render-core` → `render-*` 独立渲染模块 → `engine-runtime` / `engine-ui` → `apps/citadel-studio`。
-- **渲染解耦。** `render-geometry`、`render-shadow`、`render-material`、`render-lighting`、`render-denoise`、`render-effects`、`render-post` 仅通过 `RenderBlackboard` 与 `RdgBuilder` 通信，禁止跨渲染模块直接硬编码依赖。
-- **CPU / GPU ABI 一致性。** Rust `#[repr(C)]` `Pod` 结构与 `shaders/common.slang`（`-fvk-use-scalar-layout`）及各 Pass Push Constants 必须逐字节对齐，无隐式填充。
-- **空间流式与模拟。** 所有世界坐标与跨区迁移均以 `StreamingConfig` 为单一事实来源；实体仅持有强类型 `AssetId` 句柄，禁止直接持有重资产缓冲。
-- **资产署名。** 复用或新增资产须同步核对 [资产目录](assets/README.md) 与随附许可文件；`captures/` 仅提交轻量化关键帧或测量结果，不提交 `.mp4` 视频或临时日志。
-
-## 本地验证
-
-从仓库根目录运行：
+## 基本检查
 
 ```powershell
-cargo test --workspace
-cargo build --release --locked -p citadel-studio
-.\target\release\citadel-studio.exe --scene skybridge --width 1920 --height 1080 --benchmark 120
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+git diff --check
 ```
+
+完整测试会创建设备，部分测试还会读取仓库资源。只修改任务调度、分区或模拟时，可以先运行较小的集合。
+
+```powershell
+cargo test --locked -p engine-jobs -p engine-world -p engine-physics -p engine-mover -p engine-uaf
+```
+
+## 改变渲染行为时
+
+1. 将设备与着色器共同使用的布局放在 [layout.rs](crates/engine-render-core/src/layout.rs)。[构建脚本](crates/engine-render-core/build.rs) 生成 `OUT_DIR/engine_layout.slang`，并将该目录传给 Slang。新增入口点还需登记编译目标。
+2. 保持 Rust 和 Slang 的结构大小、对齐、数组长度、索引单位和间接参数偏移一致。新增 Pass 时在 RDG 中登记图像子资源、缓冲和访问类型。
+3. 构建 Release 后对比基线与改动。固定设备、分辨率、场景、人数、缓存状态和帧数。将带计时的样本与关闭计时的吞吐分别记录。见 [测量方法](docs/rendering.md)。
+
+安装 Khronos 验证层后，可以在一个临时 PowerShell 会话中启用同步验证。若加载器找不到验证层，设置 `VK_LAYER_PATH` 指向本机的层清单目录。
+
+```powershell
+$env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
+$env:VK_LAYER_VALIDATE_SYNC = '1'
+cargo test --locked -p engine-rhi-vulkan -- --nocapture
+cargo build --release --locked -p citadel-studio
+$studio = '.\target\release\citadel-studio.exe'
+New-Item -ItemType Directory -Force -Path target/measurements
+& $studio --scene skybridge --npcs 0 --width 16 --height 16 --benchmark 9 --gpu-profile target/measurements/tiny.csv
+& $studio --scene skybridge --npcs 0 --width 641 --height 359 --benchmark 9 --gpu-profile target/measurements/odd.csv
+& $studio --scene kovir --width 640 --height 360 --npcs 0 --benchmark 60 --shadow-job-limit 1024
+```
+
+小尺寸应只出现实际存在的 Bloom 层级。最后一条刻意压低阴影任务预算，用于验证重试、丢弃计数和队列边界。随后移除限制，回归三个默认场景。检查输出中的 VUID、设备错误、提交失败及溢出帧。退出临时会话即可结束该组环境设置。
+
+## 变更交付
+
+- 修复问题时，保留能触发原始故障的测试，并加入尺寸、顺序、容量或输入变化的对照。场景专用资源和逻辑留在各自目录。
+- 变更公共接口、缓存格式或默认预算时，同步修改相应文档。涉及第三方资产时，更新 [资源来源](assets/README.md) 并保留随附许可。
+- 生成的时间表、热图和视频放在 `target/` 下。缓存目录、机器本地路径和临时捕获文件不随代码提交。

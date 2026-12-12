@@ -1,3 +1,21 @@
+#include "engine_layout.slang"
+
+static const uint LG_TOTAL_CLUSTERS = LG_DIM_X * LG_DIM_Y * LG_DIM_Z;
+static const uint LG_GLOBAL_OFFSET = LG_TOTAL_CLUSTERS * LG_STRIDE;
+static const float LG_Z_NEAR = 0.25;
+static const float LG_Z_FAR = 650.0;
+static const uint VF_D = VF_SIDE * VF_SIDE;
+static const float VF_Z_NEAR = 1.0;
+static const float VF_Z_FAR = 650.0;
+
+uint lightGridOffset(float2 uv, float view_z) {
+    uint2 dims = uint2(LG_DIM_X, LG_DIM_Y);
+    uint2 xy = min(uint2(saturate(uv) * float2(dims)), dims - 1u);
+    float depth = log(max(view_z, LG_Z_NEAR) / LG_Z_NEAR) / log(LG_Z_FAR / LG_Z_NEAR);
+    uint z = min(uint(saturate(depth) * float(LG_DIM_Z)), LG_DIM_Z - 1u);
+    return ((z * LG_DIM_Y + xy.y) * LG_DIM_X + xy.x) * LG_STRIDE;
+}
+
 // Shared Bindless + BDA ABI across all modular render passes.
 // Official UE 5.7+ Nanite ABI:
 // - Dual Current + Previous Frame Nanite Skinning (`skin_offset` / `prev_skin_offset` + `SkinClusterBounds`)
@@ -70,8 +88,9 @@ struct GpuCamera {
     uint camera_flags;                // Camera control bits (`CAMERA_FLAG_*`)
     uint64_t geom_root_pool_bda;      // P2 `GpuOnly` 64 KiB pinned Root Geometry Page Pool
     uint64_t geom_stream_pool_bda;    // P2 `GpuOnly` 128 KiB on-demand Streaming Geometry Page Pool
-    uint64_t geom_feedback_hash_bda;  // `uint[1024]` GPU page request deduplication hash table
-    uint64_t geom_feedback_compact_bda; // `uint2[513]` (`[0].x` = count, `[1..]` = `(req_key, prio)`)
+    uint feedback_mask;
+    uint shadow_streaming;
+    uint64_t geom_feedback_bda; // header followed by (request key, maximum priority) pairs
     uint64_t geom_page_used_bits_bda; // `uint[GEOM_MAX_STREAM_PAGES / 32]` resident streaming page LRU keep-alive bitmask
     uint64_t assembly_transforms_bda; // Persistent `GpuOnly` `GpuAssemblyPart[]` SSBO (P2-3)
 };
@@ -593,7 +612,7 @@ bool reconstructWorldPosFromVis64(
     return true;
 }
 
-/// 200-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA descriptor table.
+/// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA descriptor table.
 struct GpuVisFrameDesc {
     uint64_t camera_bda;
     uint64_t vis64_bda;
@@ -616,8 +635,7 @@ struct GpuVisFrameDesc {
     uint64_t cluster_args_bda;
     uint64_t shading_mask_bda;         // Packed 4-bit/pixel 8×8-tile ShadingMask (`8 uints / tile = 0.5 B/px`)!
     uint64_t world_surface_bda;        // Double-buffered `GpuWorldSurfaceParams` (128B global surface uniforms)
-    uint64_t svt_feedback_hash_bda;    // `uint[512]` open-addressing GPU feedback deduplication hash table
-    uint64_t svt_feedback_compact_bda; // `uint[257]` (`[0]` = unique count, `[1..257]` = unique tile keys)
+    uint64_t svt_feedback_bda;
     uint64_t soft_tri_p1_bda;          // Compute SW micro-triangle cluster jobs (Pass 1)
     uint64_t soft_tri_p2_bda;          // Compute SW micro-triangle cluster jobs (Pass 2)
 };
@@ -639,6 +657,7 @@ static const uint PAGE_FLAG_IS_ROOT     = 1u << 2;
 // Mirrors `GeometryStreamingSystem::MAX_STREAMING_PAGES` (1 keep-alive bit per physical streaming slot).
 static const uint GEOM_MAX_STREAM_PAGES = 2048u;
 
+static const uint SHADOW_BRICKS_PER_JOB = 16u;
 static const uint MESH_ROW_GROUPS  = 32768u;
 static const uint BVH_FANOUT       = 8u;
 static const uint BVH_NODES_PER_WG = 8u; // 64 threads / 8 lanes per node
@@ -767,6 +786,47 @@ void fetchPagedCluster(
     out_m = ((GpuMeshlet*)(out_page_bda + uint64_t(out_hdr.meshlets_off)))[local_c];
 }
 
+// Only compare brick references from the same pass and rasterizer.
+// The order of the transient scatter queue can change even with a fixed camera.
+bool preferBrickHit(GpuCamera cam, uint4* jobs, uint candidate, uint incumbent) {
+    bool soft = (candidate & (1u << 28u)) != 0u;
+    uint ca = (candidate >> 6u) & 0x3FFFFFu;
+    uint cb = (incumbent >> 6u) & 0x3FFFFFu;
+    uint4 a = jobs[soft ? ca : (ca >> 3u)];
+    uint4 b = jobs[soft ? cb : (cb >> 3u)];
+    if (a.x != b.x) return a.x > b.x;
+    if (a.w != b.w) return a.w > b.w;
+    if (a.y != b.y) {
+        if ((a.y >> 9u) != (b.y >> 9u)) {
+            uint pageA = (*(GpuGeomPageHeader*)geomPageBda(cam, a.y)).resource_page_idx;
+            uint pageB = (*(GpuGeomPageHeader*)geomPageBda(cam, b.y)).resource_page_idx;
+            if (pageA != pageB) return pageA > pageB;
+        }
+        return geomPageLocalCluster(a.y) > geomPageLocalCluster(b.y);
+    }
+    uint brickA = a.z + (soft ? 0u : (ca & 7u));
+    uint brickB = b.z + (soft ? 0u : (cb & 7u));
+    if (brickA != brickB) return brickA > brickB;
+    return (candidate & 63u) > (incumbent & 63u);
+}
+
+void writeBrickHit(GpuCamera cam, uint64_t* vis64, uint px, uint4* jobs, float depth, uint id) {
+    uint64_t hit = packVis64(depth, id);
+    uint64_t old;
+    InterlockedOr(vis64[px], 0ull, old);
+    for (;;) {
+        if ((hit >> 28ull) == (old >> 28ull)) {
+            if (!preferBrickHit(cam, jobs, id, uint(old))) return;
+        } else if (hit <= old) {
+            return;
+        }
+        uint64_t observed;
+        InterlockedCompareExchange(vis64[px], old, hit, observed);
+        if (observed == old) return;
+        old = observed;
+    }
+}
+
 // Mark a resident 128 KiB streaming physical page hot in the GPU LRU keep-alive bitmask!
 void markGeomPageUsed(GpuCamera cam, uint packed) {
     if ((packed & PHYS_PAGE_ROOT_BIT) != 0u || packed == PHYS_PAGE_INVALID || cam.geom_page_used_bits_bda == 0) {
@@ -783,33 +843,30 @@ void markGeomPageUsed(GpuCamera cam, uint packed) {
     }
 }
 
-// Emit a GPU-deduplicated `(runtime_asset_id, req_page, priority)` streaming page request!
-void emitGeomPageRequest(GpuCamera cam, uint runtime_asset_id, uint req_page, float err_px) {
-    if (cam.geom_feedback_hash_bda == 0 || cam.geom_feedback_compact_bda == 0 || req_page == CHILD_PAGE_NONE) {
-        return;
-    }
-    uint key = (((runtime_asset_id & 0xFFFu) << 16u) | (req_page & 0xFFFFu)) + 1u;
-    uint* htab = (uint*)cam.geom_feedback_hash_bda;
-    uint slot = ((key * 2654435761u) >> 22u) & 1023u;
-    for (uint p = 0u; p < 8u; ++p) {
-        uint idx = (slot + p) & 1023u;
-        uint prev = 0u;
-        InterlockedCompareExchange(htab[idx], 0u, key, prev);
-        if (prev == key) {
-            return;
-        }
-        if (prev == 0u) {
-            uint* compact = (uint*)cam.geom_feedback_compact_bda;
-            uint out_i = 0u;
-            InterlockedAdd(compact[0], 1u, out_i);
-            if (out_i < 512u) {
-                uint prio = min(uint(clamp(err_px * 16.0, 1.0, 65500.0)), 65500u);
-                compact[(out_i + 1u) * 2u + 0u] = key;
-                compact[(out_i + 1u) * 2u + 1u] = prio;
-            }
+// Independent feedback tables share this format. Slot zero counts failed
+// probes. Both first and later writers update the weight atomically.
+void requestPage(uint64_t bda, uint mask, uint key, uint weight, bool accumulate) {
+    uint* table = (uint*)bda;
+    uint hash = key * 2654435761u;
+    hash ^= hash >> 16u;
+    for (uint p = 0u; p < 32u; ++p) {
+        uint offset = 2u + 2u * ((hash + p) & mask);
+        uint prev;
+        InterlockedCompareExchange(table[offset], 0u, key, prev);
+        if (prev == key || prev == 0u) {
+            if (accumulate) InterlockedAdd(table[offset + 1u], weight);
+            else InterlockedMax(table[offset + 1u], weight);
             return;
         }
     }
+    InterlockedAdd(table[0], 1u);
+}
+
+void emitGeomPageRequest(GpuCamera cam, uint asset, uint page, float error, bool shadow) {
+    if (cam.geom_feedback_bda == 0 || page == CHILD_PAGE_NONE || (shadow && cam.shadow_streaming == 0u)) return;
+    uint key = ((asset << 16u) | page) + 1u;
+    uint priority = uint(clamp(error * 64.0, 1.0, 32700.0)) + (shadow ? 0u : 32768u);
+    requestPage(cam.geom_feedback_bda, cam.feedback_mask, key, priority, false);
 }
 
 // Exact 3×3 inverse (matching UE `VoxelInverse` for brick ray-space & `ReconstructVoxel` velocity!)
@@ -1212,7 +1269,6 @@ void publishComputeIndirect(uint* args, uint slot, uint group_size) {
 // =============================================================================
 // Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap ABI (UE5 / render_lab)
 // =============================================================================
-static const uint VSM_LEVELS = 5u;
 static const uint VSM_GRID_SIDE = 8u;
 static const uint VSM_PAGE_TEXELS = 128u;
 static const uint VSM_TOTAL_PAGES = 320u;
@@ -1221,7 +1277,7 @@ static const uint VSM_POOL_TILES_X = 16u;
 
 struct GpuVsmFrame {
     float4x4 world_to_sun;
-    int4 levels[5];
+    int4 levels[VSM_LEVELS];
     uint4 limits;
     float4 view_center;
     float4 cascade_params;
@@ -1273,4 +1329,67 @@ float3 acesFilmic(float3 x) {
     const float d = 0.59;
     const float e = 0.14;
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+// Page-local virtual shadow rendering. A view covers one 8x8 clipmap and
+// fragments translate their virtual coordinates through the current table.
+struct VsmRaster {
+    uint64_t frame;
+    uint64_t mapping;
+    uint64_t depth;
+};
+
+static const uint VSM_LAYER_TEXELS = VSM_POOL_CAPACITY * VSM_PAGE_TEXELS * VSM_PAGE_TEXELS;
+static const uint VSM_DYNAMIC = 0x10000u;
+static const uint VSM_WRITE_STATIC = 0x20000u;
+static const uint VSM_WRITE_DYNAMIC = 0x40000u;
+static const uint VSM_LEVEL_RES = VSM_GRID_SIDE * VSM_PAGE_TEXELS;
+
+bool vsmDynamic(GpuDrawInstance inst) {
+    return inst.prev_model_idx != 0xFFFFFFFFu ||
+        (inst.skin_offset != 0xFFFFFFFFu && (instFlags(inst) & INST_FLAG_VSM_STATIC_SKIN) == 0u);
+}
+
+// Render relative to the camera. Reconstruct absolute light-space Z only
+// when writing a cache entry so camera movement does not change cached depth.
+float4x4 vsmProjection(GpuCamera cam, GpuVsmFrame f, uint level) {
+    float scale = 2.0 / (vsmPageWidth(f, level) * float(VSM_GRID_SIDE));
+    float3 eye = mul(f.world_to_sun, float4(cam.camera_world_pos.xyz, 1.0)).xyz;
+    float2 offset = eye.xy * scale - float2(f.levels[level].xy) * (2.0 / float(VSM_GRID_SIDE)) - 1.0;
+    return float4x4(
+        float4(f.world_to_sun[0].xyz * scale, offset.x),
+        float4(f.world_to_sun[1].xyz * scale, offset.y),
+        float4(f.world_to_sun[2].xyz / 4096.0, 0.5 + (eye.z - f.view_center.z) / 4096.0),
+        float4(0.0, 0.0, 0.0, 1.0));
+}
+
+uint vsmDepthIndex(uint slot, uint2 texel) {
+    return slot * VSM_PAGE_TEXELS * VSM_PAGE_TEXELS
+        + (texel.y % VSM_PAGE_TEXELS) * VSM_PAGE_TEXELS + texel.x % VSM_PAGE_TEXELS;
+}
+
+void writeVsmDepth(VsmRaster raster, uint view, uint2 pixel, float reverseZ) {
+    uint level = view & 0xffu;
+    bool dynamic = (view & VSM_DYNAMIC) != 0u;
+    uint2 page = pixel / VSM_PAGE_TEXELS;
+    uint id = level * 64u + page.y * VSM_GRID_SIDE + page.x;
+    uint entry = ((uint*)raster.mapping)[id];
+    if ((entry & (dynamic ? VSM_WRITE_DYNAMIC : VSM_WRITE_STATIC)) == 0u) return;
+    uint index = vsmDepthIndex((entry & 0xffffu) - 1u, pixel) + (dynamic ? VSM_LAYER_TEXELS : 0u);
+    float z = (reverseZ - 0.5) * 4096.0 + (*(GpuVsmFrame*)raster.frame).view_center.z;
+    // Monotone float -> uint (including negative heights). Zero is reserved for empty.
+    uint bits = asuint(z);
+    uint key = bits ^ ((bits & 0x80000000u) != 0u ? 0xffffffffu : 0x80000000u);
+    InterlockedMax(((uint*)raster.depth)[index], key);
+}
+
+// Compact 64-bit rectangle in the current clipmap. Both the culler and
+// cache invalidation use the same light-space axes and page origins.
+uint64_t vsmCoverage(GpuVsmFrame f, uint level, float2 xy, float radius) {
+    float pw = vsmPageWidth(f, level);
+    int2 lo = max(int2(floor((xy - radius) / pw)) - f.levels[level].xy, int2(0));
+    int2 hi = min(int2(floor((xy + radius) / pw)) - f.levels[level].xy, int2(7));
+    if (any(lo > hi)) return 0ull;
+    uint64_t columns = uint64_t((2u << uint(hi.x)) - (1u << uint(lo.x))) * 0x0101010101010101ull;
+    return columns & (0xffffffffffffffffull << (8 * lo.y)) & (0xffffffffffffffffull >> (8 * (7 - hi.y)));
 }

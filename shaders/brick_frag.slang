@@ -115,7 +115,8 @@ BrickDepthOut fs_main(BrickFragIn inp) {
     if (pixel.x < cam.screen_and_counts.x && pixel.y < cam.screen_and_counts.y) {
         uint vis_id = inp.vis_ids.z | (hit_bit & 63u);
         uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
-        InterlockedMax(vis64[pixel.y * cam.screen_and_counts.x + pixel.x], packVis64(hit_depth, vis_id));
+        writeBrickHit(cam, vis64, pixel.y * cam.screen_and_counts.x + pixel.x,
+                      (uint4*)pc.visible_bricks_bda, hit_depth, vis_id);
     }
 
     BrickDepthOut o;

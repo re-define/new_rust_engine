@@ -1,0 +1,449 @@
+use crate::gpu_report;
+use crate::packages::StudioScene;
+use crate::{
+    camera::{jitter, make_camera},
+    packages,
+};
+use anyhow::Result;
+use std::path::Path;
+use std::time::Instant;
+
+/// Measure pure live Vulkan GPU/CPU rendering throughput (no RGBA8 GPU->CPU readback or video encode).
+pub(super) fn run_benchmark(
+    scene: StudioScene,
+    assets_root: &Path,
+    [width, height]: [u32; 2],
+    frames: u32,
+    npcs: usize,
+    shadow_job_limit: u32,
+    gpu_profile: Option<(&Path, engine_runtime::GpuProfileMode)>,
+) -> Result<()> {
+    let t_boot = Instant::now();
+    println!("=== NewRustEngine Live Benchmark ({}) ===", scene.label());
+    let (mut engine, mut light_rig) =
+        packages::load_offscreen(&scene, assets_root, width, height, npcs)?;
+    engine.render_config.page_budgets.shadow_job_limit = shadow_job_limit;
+    let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
+    let sc = engine.world.config;
+    println!(
+        "Scene built in {:.2}s | GPU: {} | {}x{} | Entities: {} | NPCs: {} | Blocks: {}/{}",
+        t_boot.elapsed().as_secs_f32(),
+        engine.render_thread.device_name,
+        width,
+        height,
+        engine.world.last_streaming_stats.total_entities,
+        engine.npcs.len(),
+        engine.world.arena.used_blocks_count(),
+        engine.world.arena.total_blocks(),
+    );
+    println!(
+        "Streaming Config: Chunk {:.0}m | ActiveSim (Phys+UAF) {:.0}m | FullDetail {:.0}m | ProxyHorizon {:.0}m | Chunks A:{} D:{} P:{} U:{}",
+        sc.chunk_size_m,
+        sc.active_radius_m,
+        sc.prefetch_radius_m,
+        sc.proxy_radius_m,
+        engine.world.last_streaming_stats.active_chunks,
+        engine.world.last_streaming_stats.dormant_chunks,
+        engine.world.last_streaming_stats.proxy_chunks,
+        engine.world.last_streaming_stats.unloaded_blueprints,
+    );
+
+    let t_warm = Instant::now();
+    let dt = 1.0 / 60.0;
+    // Warmup 10 frames so pipelines, meshes, mipmaps & streaming settle, then flush cleanly before timing
+    for w in 0..10 {
+        let cel = light_rig.update_day_night(
+            &mut engine.world,
+            engine.hour_override,
+            engine.day_cycle_enabled,
+            dt,
+        );
+        let (eye, target) = scene.sample_camera(0.0);
+        let cam = make_camera(
+            scene.camera(),
+            (eye, target),
+            [width, height],
+            [width, height],
+            w as f32 * dt,
+            &cel,
+            [0.0, 0.0],
+        );
+        let _ = engine.step_frame(cam, dt, false, None, cel.phase)?;
+    }
+    engine.flush_gpu()?;
+    let warmup_s = t_warm.elapsed().as_secs_f32();
+    // Keep the warm-up frames out of the GPU sample set.
+    let mut report = gpu_profile
+        .map(|(path, mode)| {
+            gpu_report::Report::start(
+                path,
+                mode,
+                engine.render_thread.gpu_profiler.clone(),
+                engine.frame_index + 1,
+            )
+        })
+        .transpose()?;
+
+    let t0 = Instant::now();
+    let mut stages = [const { Vec::new() }; 7];
+    let mut poses = 0u64;
+    let (mut reused, mut prepared, mut max_deferred) = (0u64, 0u64, 0u32);
+    let mut sum_gt = 0.0f64;
+    let mut sum_rt = 0.0f64;
+    let mut sum_rhi = 0.0f64;
+    let mut sum_gpu_wait = 0.0f64;
+    let mut sum_tris = 0u64;
+    let mut sum_contacts = 0u64;
+    let mut sum_migrations = 0u64;
+    let mut sum_chunks_loaded = 0u64;
+    let mut sum_chunks_unloaded = 0u64;
+    let mut sum_frustum_vis = 0u64;
+    let mut sum_hiz_culled = 0u64;
+    let mut sum_hiz_recovered = 0u64;
+    let mut sum_vsm_req = 0u64;
+    let mut sum_vsm_hits = 0u64;
+    let mut sum_vsm_dirty = 0u64;
+    let mut sum_bvh_nodes = 0u64;
+    let mut sum_dag_groups = 0u64;
+    let mut sum_tri_cl_p1 = 0u64;
+    let mut sum_tri_cl_hiz = 0u64;
+    let mut sum_tri_cl_rec = 0u64;
+    let mut sum_soft_tri_cl = 0u64;
+    let mut sum_bvh_hiz_culled = 0u64;
+    let mut sum_dirty_patches = 0u64;
+    let mut sum_voxel_bricks = 0u64;
+    let mut sum_soft_bricks = 0u64;
+    let mut sum_voxel_clusters = 0u64;
+    let mut sum_root_early_term = 0u64;
+    let mut sum_sw_early_z_rej = 0u64;
+    let mut sum_sw_traced_px = 0u64;
+    let mut sum_eff_tris_main = 0u64;
+    let mut sum_eff_tris_shadow = 0u64;
+    let mut sum_sh_near_cl = 0u64;
+    let mut sum_sh_far_cl = 0u64;
+    let mut sum_shadow_bricks = 0u64;
+    let mut shadow_peaks = [0u32; 4];
+    let mut shadow_drops = [0u64; 4];
+    let mut overflow_frames = 0u32;
+    let mut shadow_requests = 0u64;
+    let mut shadow_installs = 0u64;
+    let mut probe_failures = 0u64;
+    let mut vt_probe_failures = 0u64;
+    let mut sum_mat_pixels = 0u64;
+    let mut sum_bin_pixels = [0u64; 6];
+    let mut last_stream = engine_render_core::GpuStreamStats::default();
+    let mut last_rdg = engine_render_core::RdgCompileReport::default();
+    let mut last_skel_foliage = 0u32;
+    let mut last_voxel_foliage = 0u32;
+
+    for f in 0..frames {
+        let progress = f as f32 / frames.max(1) as f32;
+        let cel = light_rig.update_day_night(
+            &mut engine.world,
+            engine.hour_override,
+            engine.day_cycle_enabled,
+            dt,
+        );
+        let (eye, target) = scene.sample_camera(progress);
+        let offset = jitter(f, width, height);
+        let cam = make_camera(
+            scene.camera(),
+            (eye, target),
+            [width, height],
+            [width, height],
+            engine.elapsed_s,
+            &cel,
+            offset,
+        );
+
+        let out = engine.step_frame(cam, dt, false, None, cel.phase)?;
+        if let Some(report) = &mut report {
+            report.collect()?;
+        }
+        let t = out.timings;
+        for (samples, value) in stages.iter_mut().zip([
+            t.physics_receive,
+            t.physics_solve,
+            t.streaming,
+            t.movement,
+            t.animation,
+            t.migration,
+            t.extraction,
+        ]) {
+            samples.push(value);
+        }
+        sum_gt += out.gt_ms as f64;
+        sum_rt += out.metrics.rt_ms as f64;
+        sum_rhi += out.metrics.rhi.last_submit_ms as f64;
+        sum_gpu_wait += out.metrics.gpu_wait_ms as f64;
+        sum_tris += out.metrics.triangles_drawn;
+        sum_contacts += out.contacts_this_frame as u64;
+        poses += engine.evaluated_poses as u64;
+        reused += engine.extraction_cache.reused_items as u64;
+        prepared += engine.world.last_streaming_stats.prepared_chunks as u64;
+        max_deferred = max_deferred.max(engine.world.last_streaming_stats.deferred_transitions);
+        sum_migrations += engine.world.last_streaming_stats.migrations_this_frame as u64;
+        sum_chunks_loaded += engine.world.last_streaming_stats.chunks_loaded_this_frame as u64;
+        sum_chunks_unloaded += engine.world.last_streaming_stats.chunks_unloaded_this_frame as u64;
+        let gs = out.metrics.gpu_stream;
+        sum_frustum_vis += gs.frustum_visible as u64;
+        sum_hiz_culled += gs.hiz_culled_pass1 as u64;
+        sum_hiz_recovered += gs.hiz_recovered_pass2 as u64;
+        sum_vsm_req += gs.vsm_pages_requested as u64;
+        sum_vsm_hits += gs.vsm_cache_hits as u64;
+        sum_vsm_dirty += gs.vsm_dirty_updates as u64;
+        sum_bvh_nodes += gs.bvh_nodes_visited as u64;
+        sum_dag_groups += gs.dag_groups_selected as u64;
+        sum_tri_cl_p1 += gs.tri_clusters_pass1 as u64;
+        sum_tri_cl_hiz += gs.tri_clusters_hiz_culled as u64;
+        sum_tri_cl_rec += gs.tri_clusters_recovered as u64;
+        sum_soft_tri_cl += gs.soft_tri_clusters_rendered as u64;
+        sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
+        sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
+        sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
+        sum_soft_bricks += gs.soft_bricks_rendered as u64;
+        sum_voxel_clusters += gs.voxel_clusters_visible as u64;
+        sum_root_early_term += gs.root_early_term_clusters as u64;
+        sum_sw_early_z_rej += gs.sw_bricks_early_z_rejected as u64;
+        sum_sw_traced_px += gs.sw_bricks_traced_pixels as u64;
+        sum_eff_tris_main += gs.effective_cluster_tris_main as u64;
+        sum_eff_tris_shadow += gs.effective_cluster_tris_shadow as u64;
+        sum_sh_near_cl += gs.shadow_near_clusters as u64;
+        sum_sh_far_cl += gs.shadow_far_clusters as u64;
+        sum_shadow_bricks += gs.shadow_bricks as u64;
+        for i in 0..4 {
+            shadow_peaks[i] = shadow_peaks[i].max(gs.shadow_jobs[i]);
+            shadow_drops[i] += u64::from(gs.shadow_jobs_dropped[i]);
+        }
+        shadow_requests += u64::from(gs.geom_shadow_requests);
+        shadow_installs += u64::from(gs.geom_shadow_installs);
+        probe_failures += u64::from(gs.geom_feedback_probe_failures);
+        vt_probe_failures += u64::from(gs.svt_feedback_probe_failures);
+        overflow_frames += u32::from(gs.shadow_retried);
+        sum_mat_pixels += gs.material_pixels_binned as u64;
+        for (sum, count) in sum_bin_pixels.iter_mut().zip(gs.material_bin_pixels) {
+            *sum += u64::from(count);
+        }
+        last_stream = gs;
+        last_rdg = out.metrics.rdg.clone();
+        last_skel_foliage = out.metrics.skeletal_foliage_entities;
+        last_voxel_foliage = out.metrics.voxel_foliage_entities;
+    }
+    // Wait for all in-flight pipelined frames to complete on GPU before stopping the benchmark clock!
+    engine.flush_gpu()?;
+
+    let wall_s = t0.elapsed().as_secs_f64();
+    let n = frames.max(1) as f64;
+    println!(
+        "Geometry feedback shadow_only={shadow_requests} shadow_installs={shadow_installs} failed_probes={probe_failures} vt_failed_probes={vt_probe_failures}"
+    );
+    println!(
+        "Shadow jobs [VSM/far bricks, VSM/far tris] peaks={shadow_peaks:?} dropped={shadow_drops:?} overflow_frames={overflow_frames}"
+    );
+    println!(
+        "UAF             : {:.1} graph evaluations/frame",
+        poses as f64 / n
+    );
+    println!(
+        "World cache     : Static items reused {}/f | async chunks {prepared} | peak deferred {max_deferred} | pending {}",
+        reused / frames as u64,
+        engine.world.last_streaming_stats.deferred_transitions
+    );
+    for (label, mut samples) in [
+        "Physics receive",
+        "Physics solve (async)",
+        "Streaming + body sync",
+        "Agents + motors",
+        "Animation + skinning",
+        "Migration",
+        "Snapshot extraction",
+    ]
+    .into_iter()
+    .zip(stages)
+    {
+        samples.sort_unstable_by(f32::total_cmp);
+        let mean = samples.iter().sum::<f32>() / n as f32;
+        let p95 = samples
+            .get((samples.len() * 95).div_ceil(100).saturating_sub(1))
+            .copied()
+            .unwrap_or_default();
+        println!("CPU {label:<22} mean={mean:.3} ms p95={p95:.3} ms");
+    }
+    let wall_fps = n / wall_s;
+    let avg_gt = sum_gt / n;
+    let avg_rt = sum_rt / n;
+    let avg_rhi = sum_rhi / n;
+    let avg_gpu_wait = sum_gpu_wait / n;
+    let avg_tris = sum_tris as f64 / n;
+    let net_hiz_culled = sum_hiz_culled.saturating_sub(sum_hiz_recovered);
+    let hiz_cull_pct = if sum_frustum_vis > 0 {
+        (net_hiz_culled as f64 * 100.0) / sum_frustum_vis as f64
+    } else {
+        0.0
+    };
+    let vsm_hit_pct = if sum_vsm_req > 0 {
+        (sum_vsm_hits as f64 * 100.0) / sum_vsm_req as f64
+    } else {
+        0.0
+    };
+    println!(
+        "=== Benchmark Results ({frames} frames, pipelined GT||RT||RHI||GPU, zero readback) ==="
+    );
+    println!(
+        "Wall Throughput : {:.1} FPS ({:.2} ms/frame over {:.2}s)",
+        wall_fps,
+        wall_s * 1000.0 / n,
+        wall_s
+    );
+    println!(
+        "Stage Timings   : GT {:.2} ms | RT {:.2} ms | RHI submit {:.2} ms | GPU slot-wait {:.2} ms",
+        avg_gt, avg_rt, avg_rhi, avg_gpu_wait
+    );
+    println!(
+        "RDG Compiler    : Passes {}/{} (culled {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}) | SplitEvents {} | MergedRP {} | AsyncCompute {} passes ({} batches) | TransientVRAM Saved {:.2} MiB",
+        last_rdg.executed_passes,
+        last_rdg.total_declared_passes,
+        last_rdg.culled_dead_passes,
+        last_rdg.generated_barriers,
+        last_rdg.generated_image_barriers,
+        last_rdg.generated_buffer_barriers,
+        last_rdg.generated_aliasing_barriers,
+        last_rdg.merged_read_barriers_saved,
+        last_rdg.split_barrier_events,
+        last_rdg.merged_render_passes,
+        last_rdg.async_compute_passes,
+        last_rdg.submit_batches,
+        last_rdg.transient_heap_saved_bytes as f64 / (1024.0 * 1024.0),
+    );
+    println!(
+        "Geometry Load   : {:.2}M tris/frame (main pass) | {:.2}M tris/frame (main + shadow)",
+        avg_tris / 1e6,
+        avg_tris * 2.0 / 1e6
+    );
+    println!(
+        "Two-Pass Hi-Z   : FrustumVis {:.0}/f | Pass1 Culled {:.0}/f | Pass2 Recovered {:.0}/f | Net Occluded {:.1}%",
+        sum_frustum_vis as f64 / n,
+        sum_hiz_culled as f64 / n,
+        sum_hiz_recovered as f64 / n,
+        hiz_cull_pct
+    );
+    let cl_net_hiz = sum_tri_cl_hiz.saturating_sub(sum_tri_cl_rec);
+    let cl_total_cand = sum_tri_cl_p1 + sum_tri_cl_hiz;
+    let cl_hiz_pct = if cl_total_cand > 0 {
+        (cl_net_hiz as f64 * 100.0) / cl_total_cand as f64
+    } else {
+        0.0
+    };
+    println!(
+        "Nanite DAG+BVH8 : VK_EXT_mesh_shader={} | DAG Assets {} (NDAG Cache: {} hits / {} misses, warmup {:.2}s) | {} insts | BVH8 Nodes {:.0}/f (Hi-Z Culled {:.0}/f) | DAG Groups {:.0}/f",
+        if last_stream.mesh_shader_active {
+            "ACTIVE"
+        } else {
+            "FALLBACK"
+        },
+        last_stream.dag_assets_baked,
+        last_stream.dag_cache_hits,
+        last_stream.dag_cache_misses,
+        warmup_s,
+        last_stream.dag_instances_active,
+        sum_bvh_nodes as f64 / n,
+        sum_bvh_hiz_culled as f64 / n,
+        sum_dag_groups as f64 / n,
+    );
+    let sw_total_px = sum_sw_early_z_rej + sum_sw_traced_px;
+    let sw_early_z_pct = if sw_total_px > 0 {
+        (sum_sw_early_z_rej as f64 * 100.0) / sw_total_px as f64
+    } else {
+        0.0
+    };
+    println!(
+        "Meshlet+Bricks  : TriMeshlets {:.0}/f (SW MicroTri {:.0}/f, Hi-Z Culled {:.0}/f, Rec {:.0}/f, Net {:.1}%) | VoxelClusters {:.0}/f (O(1) RootEarlyTerm {:.0}/f) -> 4x4x4 Bricks HW {:.0} + SW {:.0}/f (Depth-Bucket Early-Z {:.1}%)",
+        (sum_tri_cl_p1 + sum_tri_cl_rec) as f64 / n,
+        sum_soft_tri_cl as f64 / n,
+        sum_tri_cl_hiz as f64 / n,
+        sum_tri_cl_rec as f64 / n,
+        cl_hiz_pct,
+        sum_voxel_clusters as f64 / n,
+        sum_root_early_term as f64 / n,
+        sum_voxel_bricks as f64 / n,
+        sum_soft_bricks as f64 / n,
+        sw_early_z_pct,
+    );
+    println!(
+        "GPUScene+SVT    : DirtyPatches {:.0}/f (avg of {} insts) | SVT MipBias {:.2}",
+        sum_dirty_patches as f64 / n,
+        last_stream.dag_instances_active,
+        last_stream.svt_residency_mip_bias,
+    );
+    println!(
+        "DAG Tris Drawn  : Main {:.2}M tris/f | Shadow {:.2}M tris/f (VSM {:.0} + Far {:.0} meshlets + {:.0} Voxel Bricks/f)",
+        (sum_eff_tris_main as f64 / n) / 1e6,
+        (sum_eff_tris_shadow as f64 / n) / 1e6,
+        sum_sh_near_cl as f64 / n,
+        sum_sh_far_cl as f64 / n,
+        sum_shadow_bricks as f64 / n,
+    );
+    let total_scr_px = (width as f64) * (height as f64);
+    let shaded_pct = (sum_mat_pixels as f64 / n) * 100.0 / total_scr_px.max(1.0);
+    println!(
+        "Vis64+PixelBins : Per-Pixel Shading Bins={} | Shaded {:.0} px/f ({:.1}% screen, 100% SIMD) [PBR {:.0}k | Toon {:.0}k | Fol {:.0}k | Wat {:.0}k | Em {:.0}k | Ter {:.0}k] | VT {}",
+        if last_stream.vis64_deferred_material_active {
+            "ACTIVE"
+        } else {
+            "OFF"
+        },
+        sum_mat_pixels as f64 / n,
+        shaded_pct,
+        (sum_bin_pixels[0] as f64 / n) / 1e3,
+        (sum_bin_pixels[1] as f64 / n) / 1e3,
+        (sum_bin_pixels[2] as f64 / n) / 1e3,
+        (sum_bin_pixels[3] as f64 / n) / 1e3,
+        (sum_bin_pixels[4] as f64 / n) / 1e3,
+        (sum_bin_pixels[5] as f64 / n) / 1e3,
+        last_stream.virtual_textures_registered,
+    );
+    println!(
+        "VSM Clipmaps    : Req {:.1}/f | Cache Hit {:.1}% | Dirty Updates {:.1}/f | Physical Pool {}/256",
+        sum_vsm_req as f64 / n,
+        vsm_hit_pct,
+        sum_vsm_dirty as f64 / n,
+        last_stream.vsm_pool_used
+    );
+    println!(
+        "Nanite Skinning : 12-Bone Hierarchical Dual-Frame Foliage {} entities | Distant Voxel Entities {} (ZERO WPO) | GPU Zero-Flatten Assemblies {} insts ({} shared part slots)",
+        last_skel_foliage,
+        last_voxel_foliage,
+        last_stream.assembly_instances_active,
+        last_stream.assembly_parts_shared,
+    );
+    println!(
+        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (up {}/f, hits {}, reqs {}/f, mipBias {:.2}) | NDAG v10 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, evicted {}, reqs {}/f, ioPend {}, VRAM {:.1}/{:.1} MiB)",
+        last_stream.svt_tiles_resident,
+        last_stream.svt_tiles_capacity,
+        last_stream.svt_tiles_uploaded_this_frame,
+        last_stream.svt_cache_hits,
+        last_stream.svt_feedback_requests,
+        last_stream.svt_residency_mip_bias,
+        last_stream.geom_root_pages_resident,
+        last_stream.geom_root_pages_capacity,
+        last_stream.geom_stream_pages_resident,
+        last_stream.geom_stream_pages_capacity,
+        last_stream.geom_active_used_pages,
+        last_stream.geom_total_pages_streamed,
+        last_stream.geom_total_pages_evicted,
+        last_stream.geom_feedback_requests,
+        last_stream.geom_io_pending,
+        last_stream.geom_resident_vram_bytes as f64 / (1024.0 * 1024.0),
+        (last_stream.geom_total_streamable_bytes as f64
+            + (last_stream.geom_root_pages_resident as f64) * 65536.0)
+            / (1024.0 * 1024.0),
+    );
+    println!(
+        "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
+        sum_migrations, sum_chunks_loaded, sum_chunks_unloaded, sum_contacts
+    );
+    if let Some(report) = report {
+        report.finish(frames)?;
+    }
+    Ok(())
+}

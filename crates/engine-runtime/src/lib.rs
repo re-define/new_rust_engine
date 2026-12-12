@@ -8,12 +8,17 @@
 //! - **RHI Thread** (dedicated OS thread): Dedicated Transfer Queue DMA + Primary CmdBuf assembly
 //!   (`vkCmdExecuteCommands`) + `vkQueueSubmit2` + Swapchain Present / Offscreen RGBA8 readback.
 
+pub mod camera;
 pub mod render_thread;
 pub mod runtime;
+pub mod scene;
 pub mod telemetry;
 
+pub use engine_rhi_vulkan::{
+    GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue,
+};
 pub use render_thread::{RenderThread, RenderThreadMetrics};
-pub use runtime::{EngineConfig, EngineRuntime, FrameOutcome, NpcAgent, PropRespawnBounds};
+pub use runtime::{EngineConfig, EngineRuntime, FrameOutcome, NpcAgent};
 pub use telemetry::{
     ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, InputEvent, TelemetrySnapshot,
     UiBridge, UiCommand,

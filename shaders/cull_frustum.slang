@@ -108,9 +108,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // 2. Shadow Cascade 0 (Near)
+    // 2. All VSM clipmaps, conservatively bounded by the distant cascade
     if ((flags & INST_FLAG_CAST_SHADOW_NEAR) != 0u
-        && sphereInOrthoCascade(cam.shadow_view_proj, center, radius, cam.shadow_cascade_params.x)) {
+        && sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius, cam.shadow_cascade_params.y)) {
         IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_near_bda;
         uint* vis = (uint*)pc.visible_near_bda;
         uint slot = 0;

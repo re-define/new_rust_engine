@@ -7,7 +7,7 @@
 //!   so `MaterialBinScatterPass` runs in O(1) without re-chasing VisBuffer/Instance/Material pointers!
 //! - 6× Compile-Time Specialized Per-Bin SPIR-V PSOs (`material_resolve_bins[0..6]`) eliminating cross-bin
 //!   branch bloat & VGPR register pressure!
-//! - GPU Hash-Table Deduplicated SVT Feedback (`svt_feedback_hash_buf` -> `svt_feedback_compact_buf`)!
+//! - Weighted, GPU-deduplicated virtual texture page requests.
 
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -102,8 +102,7 @@ impl RenderModule for SurfaceMaterialModule {
         // First-class RDG buffer handles (eliminating ALL manual BufferBarrier passes!)
         let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
         let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
-        let svt_hash_buf = rdg.track_buffer(fb.svt_feedback_hash_buf.handle);
-        let svt_compact_buf = rdg.track_buffer(fb.svt_feedback_compact_buf.handle);
+        let svt_feedback_buf = rdg.track_buffer(fb.svt_feedback_buf.handle);
         let shading_mask_buf = rdg.track_buffer(env.gpu_scene.targets.shading_mask_buf.handle);
         let mat_bin_meta_buf = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
         let mat_args_buf = rdg.track_buffer(fb.mat_args_buf.handle);
@@ -134,23 +133,12 @@ impl RenderModule for SurfaceMaterialModule {
             false,
         );
         rdg.add_pass_full(
-            "ClearSvtFeedbackHash",
+            "ClearSvtFeedback",
             RdgQueue::Graphics,
             vec![],
-            vec![(svt_hash_buf, RdgBufferUsage::TransferDst)],
+            vec![(svt_feedback_buf, RdgBufferUsage::TransferDst)],
             RdgPassKind::FillBuffer {
-                buffer: fb.svt_feedback_hash_buf.handle,
-                value: 0,
-            },
-            false,
-        );
-        rdg.add_pass_full(
-            "ClearSvtFeedbackCompact",
-            RdgQueue::Graphics,
-            vec![],
-            vec![(svt_compact_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
-                buffer: fb.svt_feedback_compact_buf.handle,
+                buffer: fb.svt_feedback_buf.handle,
                 value: 0,
             },
             false,
@@ -292,8 +280,7 @@ impl RenderModule for SurfaceMaterialModule {
                     (brk_vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
                     (brk_soft_p1_buf, RdgBufferUsage::ComputeStorageRead),
                     (brk_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                    (svt_hash_buf, RdgBufferUsage::ComputeAtomicOverlap),
-                    (svt_compact_buf, RdgBufferUsage::ComputeAtomicOverlap),
+                    (svt_feedback_buf, RdgBufferUsage::ComputeAtomicOverlap),
                 ],
                 RdgPassKind::ComputeIndirect {
                     pipeline: env.gpu_scene.pipelines.material_resolve_bins[bin_idx],

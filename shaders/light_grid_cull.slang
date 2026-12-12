@@ -18,15 +18,6 @@ struct LightGridPush {
 
 [[vk::push_constant]] ConstantBuffer<LightGridPush> pc;
 
-static const uint LG_DIM_X = 16u;
-static const uint LG_DIM_Y = 10u;
-static const uint LG_DIM_Z = 24u;
-static const uint LG_TOTAL_CLUSTERS = 3840u;
-static const uint LG_STRIDE = 32u;      // word 0 = count (<= 31), words 1..31 = light indices
-static const uint LG_GLOBAL_OFFSET = 3840u * 32u; // 16-uint global directional/sky light header
-static const float LG_Z_NEAR = 0.25;
-static const float LG_Z_FAR  = 650.0;
-
 groupshared uint sCount;
 groupshared uint sGlobalCount;
 
@@ -85,7 +76,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
             if (cluster_idx == 0u) {
                 uint gs = 0u;
                 InterlockedAdd(sGlobalCount, 1u, gs);
-                if (gs < 15u) {
+                if (gs < (LG_GLOBAL_WORDS - 1u)) {
                     grid[LG_GLOBAL_OFFSET + 1u + gs] = i;
                 }
             }
@@ -109,7 +100,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     if (lane == 0u) {
         grid[base_off] = min(sCount, LG_STRIDE - 1u);
         if (cluster_idx == 0u) {
-            grid[LG_GLOBAL_OFFSET] = min(sGlobalCount, 15u);
+            grid[LG_GLOBAL_OFFSET] = min(sGlobalCount, (LG_GLOBAL_WORDS - 1u));
         }
     }
 }

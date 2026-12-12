@@ -732,23 +732,18 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
- "engine-procgen",
  "engine-render-core",
- "engine-rhi-vulkan",
  "engine-runtime",
- "engine-uaf",
  "engine-ui",
- "engine-world",
  "glam",
  "image",
  "mp4",
  "openh264",
  "raw-window-handle",
- "serde",
- "serde_json",
+ "scene-citadel",
+ "scene-kovir",
+ "scene-shared",
+ "scene-skybridge",
 ]
 
 [[package]]
@@ -1264,12 +1259,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "crc32fast",
  "crossbeam-channel",
  "engine-core",
  "glam",
  "gltf",
  "image",
- "lz4_flex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1289,17 +1284,13 @@ dependencies = [
 name = "engine-jobs"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "crossbeam-channel",
- "crossbeam-deque",
- "crossbeam-queue",
+ "rayon",
 ]
 
 [[package]]
 name = "engine-mover"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "engine-core",
  "engine-physics",
  "glam",
@@ -1322,13 +1313,9 @@ dependencies = [
 name = "engine-procgen"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "bytemuck",
  "engine-assets",
- "engine-core",
  "glam",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1355,7 +1342,6 @@ dependencies = [
  "ash",
  "bytemuck",
  "crossbeam-channel",
- "engine-core",
  "gpu-allocator",
  "raw-window-handle",
 ]
@@ -1385,6 +1371,8 @@ dependencies = [
  "render-material",
  "render-post",
  "render-shadow",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1419,10 +1407,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
- "engine-assets",
+ "crossbeam-channel",
  "engine-core",
  "glam",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2938,15 +2927,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lz4_flex"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
-dependencies = [
- "twox-hash",
-]
-
-[[package]]
 name = "mac"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4215,7 +4195,6 @@ name = "render-material"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ash",
  "bytemuck",
  "engine-render-core",
  "engine-rhi-vulkan",
@@ -4505,6 +4484,70 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "scene-citadel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-physics",
+ "engine-runtime",
+ "engine-uaf",
+ "engine-world",
+ "glam",
+ "scene-shared",
+]
+
+[[package]]
+name = "scene-kovir"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-physics",
+ "engine-procgen",
+ "engine-render-core",
+ "engine-runtime",
+ "engine-uaf",
+ "engine-world",
+ "glam",
+ "scene-shared",
+]
+
+[[package]]
+name = "scene-shared"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-runtime",
+ "engine-uaf",
+ "engine-world",
+ "glam",
+]
+
+[[package]]
+name = "scene-skybridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-physics",
+ "engine-runtime",
+ "engine-uaf",
+ "engine-world",
+ "glam",
+ "scene-shared",
 ]
 
 [[package]]
@@ -5493,12 +5536,6 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
 ]
-
-[[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typeid"

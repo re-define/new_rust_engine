@@ -29,14 +29,6 @@ struct LightingPush {
 
 [[vk::push_constant]] ConstantBuffer<LightingPush> pc;
 
-static const uint LG_DIM_X = 16u;
-static const uint LG_DIM_Y = 10u;
-static const uint LG_DIM_Z = 24u;
-static const uint LG_STRIDE = 32u;
-static const uint LG_GLOBAL_OFFSET = 3840u * 32u;
-static const float LG_Z_NEAR = 0.25;
-static const float LG_Z_FAR  = 650.0;
-
 float distributionGGX(float NdotH, float rough) {
     float a = rough * rough;
     float a2 = a * a;
@@ -409,7 +401,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 direct = float3(0.0);
 
     // 1. Global Lights (Directional Sun/Moon + SkyAmbient) from LightGrid global header!
-    uint global_cnt = min(grid[LG_GLOBAL_OFFSET], 15u);
+    uint global_cnt = min(grid[LG_GLOBAL_OFFSET], (LG_GLOBAL_WORDS - 1u));
     for (uint g = 0u; g < global_cnt; ++g) {
         uint li = grid[LG_GLOBAL_OFFSET + 1u + g];
         GpuLight l = lights[li];
@@ -431,11 +423,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     // 2. O(k) 3D Froxel Clustered LightGrid Local Lights Lookup!
     float2 uv = (float2(tid.xy) + 0.5) / float2(pc.width, pc.height);
     float view_z = max(-mul(cam.view, float4(P, 1.0)).z, LG_Z_NEAR);
-    uint gx = min(uint(uv.x * float(LG_DIM_X)), LG_DIM_X - 1u);
-    uint gy = min(uint(uv.y * float(LG_DIM_Y)), LG_DIM_Y - 1u);
-    float z_norm = log(view_z / LG_Z_NEAR) / log(LG_Z_FAR / LG_Z_NEAR);
-    uint gz = min(uint(clamp(z_norm, 0.0, 0.999) * float(LG_DIM_Z)), LG_DIM_Z - 1u);
-    uint c_off = ((gz * LG_DIM_Y + gy) * LG_DIM_X + gx) * LG_STRIDE;
+    uint c_off = lightGridOffset(uv, view_z);
 
     uint local_cnt = min(grid[c_off], LG_STRIDE - 1u);
     for (uint k = 0u; k < local_cnt; ++k) {

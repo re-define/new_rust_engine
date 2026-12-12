@@ -1,14 +1,16 @@
-// Stage 4B (UE 5.7+ VSM Nanite Voxels): Far-Cascade `4×4×4` Sparse Voxel Brick Shadow Mesh Shader!
-// (`brick_shadow_mesh.slang`) — Upgraded to `ReverseBrickBits` + 12-bone Foliage Skinning!
+// Rasterize up to 16 skinned voxel bricks for a VSM level or the far cascade.
 import common;
 
 struct BrickShadowPush {
+    VsmRaster raster;
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
     uint64_t shadow_bricks_bda;
     uint64_t cluster_args_bda;
     uint count_word_idx;
+    uint capacity;
+    uint _pad;
     uint shadow_res;
 };
 
@@ -34,12 +36,12 @@ struct BrickShadowPrim {
 void ms_main(
     uint3 groupID : SV_GroupID,
     uint3 gtid : SV_GroupThreadID,
-    out vertices BrickShadowVert verts[32],
-    out indices uint3 tris[16],
-    out primitives BrickShadowPrim prims[16]
+    out vertices BrickShadowVert verts[SHADOW_BRICKS_PER_JOB * 4],
+    out indices uint3 tris[SHADOW_BRICKS_PER_JOB * 2],
+    out primitives BrickShadowPrim prims[SHADOW_BRICKS_PER_JOB * 2]
 ) {
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
-    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], 262144u);
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], pc.capacity);
     bool valid = slot < total;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
@@ -54,18 +56,19 @@ void ms_main(
         job = ((uint4*)pc.shadow_bricks_bda)[slot];
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
         fetchPagedCluster(cam, job.y, page_bda, hdr, m);
-        uint rem = (m.vertex_count > job.z) ? (m.vertex_count - job.z) : 0u;
-        bricks = min(rem, 8u);
+        uint first = job.z & 0xffffu;
+        uint rem = (m.vertex_count > first) ? (m.vertex_count - first) : 0u;
+        bricks = min(rem, SHADOW_BRICKS_PER_JOB);
     }
 
     SetMeshOutputCounts(bricks * 4u, bricks * 2u);
     if (!valid || bricks == 0u) return;
 
-    uint b_idx = gtid.x / 4u;
-    uint lane = gtid.x % 4u;
+    uint b_idx = gtid.x / 2u;
+    uint lane = gtid.x % 2u;
     if (b_idx >= bricks) return;
 
-    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + job.z + b_idx];
+    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + (job.z & 0xffffu) + b_idx];
 
     GpuMeshTableEntry eff_mesh;
     uint eff_mat_idx;
@@ -86,9 +89,10 @@ void ms_main(
         0.0, 0.0, s, br.origin_size.z,
         0.0, 0.0, 0.0, 1.0
     );
-    uint cascade = pc.shadow_res >> 16u;
+    uint level = job.z >> 16u;
     uint res_u = pc.shadow_res & 0xFFFFu;
-    float4x4 svp = (cascade == 0u) ? cam.shadow_view_proj : cam.shadow_view_proj_far;
+    float4x4 svp = cam.shadow_view_proj_far;
+    if (pc.raster.frame != 0) svp = vsmProjection(cam, *(GpuVsmFrame*)pc.raster.frame, level);
     float4x4 clip = mul(svp, mul(model, grid_mat));
 
     uint3 lo = (uint3(br.bounds_packed) >> uint3(0u, 2u, 4u)) & 3u;
@@ -116,15 +120,13 @@ void ms_main(
     px_hi = clamp(ceil(px_hi) + 0.5, float2(0.0, 0.0), sz);
     bool visible_quad = (px_hi.x > px_lo.x) && (px_hi.y > px_lo.y) && (nearest_z > 0.0);
 
-    float2 corner_px = float2(
-        (lane & 1u) != 0u ? px_hi.x : px_lo.x,
-        (lane & 2u) != 0u ? px_hi.y : px_lo.y
-    );
-    float2 corner_ndc = (corner_px / sz) * 2.0 - 1.0;
+    // Two lanes per brick. Each emits one vertical edge and one triangle.
+    float x = ((lane == 0u ? px_lo.x : px_hi.x) / res) * 2.0 - 1.0;
     uint v_base = b_idx * 4u;
-    verts[v_base + lane].position = float4(corner_ndc, nearest_z, 1.0);
+    verts[v_base + lane].position = float4(x, px_lo.y / res * 2.0 - 1.0, nearest_z, 1.0);
+    verts[v_base + lane + 2u].position = float4(x, px_hi.y / res * 2.0 - 1.0, nearest_z, 1.0);
 
-    if (lane < 2u) {
+    {
         uint t_idx = b_idx * 2u + lane;
         tris[t_idx] = (lane == 0u)
             ? uint3(v_base + 0u, v_base + 1u, v_base + 3u)
@@ -149,7 +151,7 @@ void ms_main(
         po.orig_x  = mul(A_inv, float3(step_n, 0.0, 0.0));
         po.orig_y  = mul(A_inv, float3(0.0, step_n, 0.0));
         po.ray_dir = normalize(mul(A_inv, float3(0.0, 0.0, -1.0)));
-        po.rev_occ_bounds = uint4(br.rev_occ_lo, br.rev_occ_hi, br.bounds_packed, 0u);
+        po.rev_occ_bounds = uint4(br.rev_occ_lo, br.rev_occ_hi, br.bounds_packed, level | (vsmDynamic(inst) ? VSM_DYNAMIC : 0u));
         po.depth_row = clip[2];
         po.cull = false;
         prims[t_idx] = po;

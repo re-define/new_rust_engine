@@ -2,6 +2,8 @@ use crate::rdg::RdgImageId;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 
+pub const MAX_BLOOM_MIPS: usize = 6;
+
 /// Physical backing info registered into RDG for an imported/transient image resource.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderImageResource {
@@ -24,7 +26,6 @@ pub struct RenderBlackboard {
     pub gbuf_normal: Option<RdgImageId>,
     pub depth_reverse_z: Option<RdgImageId>,
     pub motion_vectors: Option<RdgImageId>,
-    pub shadow_map: Option<RdgImageId>,
     pub shadow_map_far: Option<RdgImageId>,
     pub vsm_pool: Option<RdgImageId>,
     pub shadow_mask: Option<RdgImageId>,
@@ -46,9 +47,8 @@ pub struct RenderBlackboard {
     pub hdr_color: Option<RdgImageId>,
     /// Single 6-Mip Dual-Kawase HDR Bloom Pyramid tracked per-mip by RDG Subresource Tracker!
     pub bloom_pyramid: Option<RdgImageId>,
-    pub bloom_mip_count: u32,
-    pub bloom_mip_slots_s: [u32; 6],
-    pub bloom_mip_slots_u: [u32; 6],
+    pub bloom_mip_slots_s: [u32; MAX_BLOOM_MIPS],
+    pub bloom_mip_slots_u: [u32; MAX_BLOOM_MIPS],
     pub taa_history_prev: Option<RdgImageId>,
     pub taa_history_next: Option<RdgImageId>,
     pub ldr_output: Option<RdgImageId>,

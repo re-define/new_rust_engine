@@ -19,6 +19,7 @@ struct BodyRecord {
     rb: RigidBodyHandle,
     col: ColliderHandle,
     kind: BodyKind,
+    previous: Option<(DVec3, Quat)>,
 }
 
 /// Lock-free double-buffered read-only spatial query snapshot handed from Physics Thread -> Game Thread
@@ -27,15 +28,23 @@ pub struct RapierQuerySnapshot {
     bodies: RigidBodySet,
     colliders: ColliderSet,
     query_pipeline: QueryPipeline,
-    entity_to_collider: HashMap<EntityId, ColliderHandle>,
-    collider_to_entity: HashMap<ColliderHandle, EntityId>,
+    entity_to_collider: Arc<HashMap<EntityId, ColliderHandle>>,
+    collider_to_entity: Arc<HashMap<ColliderHandle, EntityId>>,
     physics_origin: DVec3,
 }
 
 impl PhysicsSceneQuery for RapierQuerySnapshot {
-    fn raycast_down(&self, origin: DVec3, max_dist: f32, ignore: Option<EntityId>) -> Option<SweepHit> {
+    fn raycast_down(
+        &self,
+        origin: DVec3,
+        max_dist: f32,
+        ignore: Option<EntityId>,
+    ) -> Option<SweepHit> {
         let local_o = (origin - self.physics_origin).as_vec3();
-        let ray = Ray::new(point![local_o.x, local_o.y, local_o.z], vector![0.0, -1.0, 0.0]);
+        let ray = Ray::new(
+            point![local_o.x, local_o.y, local_o.z],
+            vector![0.0, -1.0, 0.0],
+        );
         let ignore_col = ignore.and_then(|e| self.entity_to_collider.get(&e).copied());
         let mut filter = QueryFilter::default();
         if let Some(c) = ignore_col {
@@ -130,9 +139,13 @@ pub struct RapierBackend {
     query_pipeline: QueryPipeline,
     physics_origin: DVec3,
     entity_map: HashMap<EntityId, BodyRecord>,
-    collider_to_entity: HashMap<ColliderHandle, EntityId>,
+    collider_to_entity: Arc<HashMap<ColliderHandle, EntityId>>,
     trigger_zones: HashMap<EntityId, Vec3>,
     awake_last_step: HashSet<EntityId>,
+    drives: Vec<(EntityId, Vec3)>,
+    queries_dirty: bool,
+    entity_to_collider: Arc<HashMap<EntityId, ColliderHandle>>,
+    published: Option<Arc<RapierQuerySnapshot>>,
     last_contacts: Vec<ContactEvent>,
     last_triggers: Vec<TriggerEvent>,
     last_step_ms: f32,
@@ -161,9 +174,13 @@ impl RapierBackend {
             query_pipeline: QueryPipeline::new(),
             physics_origin: DVec3::ZERO,
             entity_map: HashMap::new(),
-            collider_to_entity: HashMap::new(),
+            collider_to_entity: Arc::default(),
+            entity_to_collider: Arc::default(),
+            published: None,
             trigger_zones: HashMap::new(),
             awake_last_step: HashSet::new(),
+            drives: Vec::new(),
+            queries_dirty: false,
             last_contacts: Vec::new(),
             last_triggers: Vec::new(),
             last_step_ms: 0.0,
@@ -204,7 +221,7 @@ impl RapierBackend {
             body.set_translation(cur + shift_v, false);
         }
         self.physics_origin = new_origin;
-        self.query_pipeline.update(&self.colliders);
+        self.queries_dirty = true;
     }
 
     fn build_shape(shape: &ColliderShape) -> SharedShape {
@@ -215,22 +232,19 @@ impl RapierBackend {
                 half_extents[2].max(0.05),
             ),
             ColliderShape::Sphere { radius } => SharedShape::ball(radius.max(0.05)),
-            ColliderShape::CapsuleY { half_height, radius } => {
-                SharedShape::capsule_y(half_height.max(0.05), radius.max(0.05))
-            }
+            ColliderShape::CapsuleY {
+                half_height,
+                radius,
+            } => SharedShape::capsule_y(half_height.max(0.05), radius.max(0.05)),
             ColliderShape::ConvexHull { points } => {
-                let pts: Vec<Point<f32>> = points
-                    .iter()
-                    .map(|p| point![p[0], p[1], p[2]])
-                    .collect();
+                let pts: Vec<Point<f32>> =
+                    points.iter().map(|p| point![p[0], p[1], p[2]]).collect();
                 SharedShape::convex_hull(&pts).unwrap_or_else(|| SharedShape::ball(0.5))
             }
             ColliderShape::TriMesh { vertices, indices } => {
                 if vertices.len() >= 3 && !indices.is_empty() {
-                    let verts: Vec<Point<f32>> = vertices
-                        .iter()
-                        .map(|p| point![p[0], p[1], p[2]])
-                        .collect();
+                    let verts: Vec<Point<f32>> =
+                        vertices.iter().map(|p| point![p[0], p[1], p[2]]).collect();
                     SharedShape::trimesh(verts, indices.clone())
                 } else {
                     SharedShape::cuboid(0.5, 0.5, 0.5)
@@ -244,7 +258,10 @@ impl RapierBackend {
             } => {
                 if *nrows >= 2 && *ncols >= 2 && heights.len() == (*nrows) * (*ncols) {
                     let mat = DMatrix::from_row_slice(*nrows, *ncols, heights);
-                    SharedShape::heightfield(mat, vector![scale[0].max(0.1), scale[1].max(0.1), scale[2].max(0.1)])
+                    SharedShape::heightfield(
+                        mat,
+                        vector![scale[0].max(0.1), scale[1].max(0.1), scale[2].max(0.1)],
+                    )
                 } else {
                     SharedShape::cuboid(1.0, 0.1, 1.0)
                 }
@@ -272,23 +289,19 @@ impl RapierBackend {
             .friction(spawn.friction)
             .restitution(spawn.restitution)
             .user_data(spawn.entity.to_u64() as u128);
-        if matches!(spawn.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter) && spawn.mass > 0.0 {
+        if matches!(spawn.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter) && spawn.mass > 0.0
+        {
             builder = builder.mass(spawn.mass);
         }
         builder.build()
     }
 
     pub fn snapshot_query(&self) -> RapierQuerySnapshot {
-        let entity_to_collider = self
-            .entity_map
-            .iter()
-            .map(|(&e, r)| (e, r.col))
-            .collect();
         RapierQuerySnapshot {
             bodies: self.bodies.clone(),
             colliders: self.colliders.clone(),
             query_pipeline: self.query_pipeline.clone(),
-            entity_to_collider,
+            entity_to_collider: Arc::clone(&self.entity_to_collider),
             collider_to_entity: self.collider_to_entity.clone(),
             physics_origin: self.physics_origin,
         }
@@ -297,6 +310,14 @@ impl RapierBackend {
 
 impl PhysicsBackend for RapierBackend {
     fn sync_inputs(&mut self, inputs: &PhysicsInputBuffer) {
+        // Output covers exactly this submission, which may advance zero or several steps.
+        self.last_contacts.clear();
+        self.last_triggers.clear();
+        self.last_step_ms = 0.0;
+        self.queries_dirty |= !inputs.spawn_bodies.is_empty()
+            || !inputs.remove_bodies.is_empty()
+            || !inputs.teleports.is_empty()
+            || !inputs.collision_filters.is_empty();
         // 0. Chunk-quantized LWC Floating Origin rebase (keeps f32 solver precision crisp across multi-km worlds!)
         if let Some(viewer) = inputs.viewer_origin {
             self.maybe_rebase_origin(viewer);
@@ -305,7 +326,8 @@ impl PhysicsBackend for RapierBackend {
         // 1. Remove deactivated entities (e.g. chunk left ActiveSim ring or unloaded)
         for &entity in &inputs.remove_bodies {
             if let Some(rec) = self.entity_map.remove(&entity) {
-                self.collider_to_entity.remove(&rec.col);
+                Arc::make_mut(&mut self.collider_to_entity).remove(&rec.col);
+                Arc::make_mut(&mut self.entity_to_collider).remove(&entity);
                 self.trigger_zones.remove(&entity);
                 self.awake_last_step.remove(&entity);
                 self.bodies.remove(
@@ -365,17 +387,21 @@ impl PhysicsBackend for RapierBackend {
                 .position(iso)
                 .user_data(spawn.entity.to_u64() as u128);
             let rb = self.bodies.insert(rb_builder.build());
-            let col = self
-                .colliders
-                .insert_with_parent(Self::build_collider(spawn), rb, &mut self.bodies);
+            let col = self.colliders.insert_with_parent(
+                Self::build_collider(spawn),
+                rb,
+                &mut self.bodies,
+            );
 
-            self.collider_to_entity.insert(col, spawn.entity);
+            Arc::make_mut(&mut self.collider_to_entity).insert(col, spawn.entity);
+            Arc::make_mut(&mut self.entity_to_collider).insert(spawn.entity, col);
             self.entity_map.insert(
                 spawn.entity,
                 BodyRecord {
                     rb,
                     col,
                     kind: spawn.kind,
+                    previous: None,
                 },
             );
             if matches!(spawn.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter) {
@@ -398,7 +424,7 @@ impl PhysicsBackend for RapierBackend {
             self.trigger_zones.insert(entity, impulse);
         }
 
-        // 3. Apply kinematic targets (Mover characters & rotating Citadel turntables)
+        // 3. Apply kinematic targets (characters and rotation motors)
         for &(entity, pos, rot) in &inputs.kinematic_targets {
             let lp = self.world_to_local(pos);
             if let Some(rec) = self.entity_map.get(&entity)
@@ -423,8 +449,62 @@ impl PhysicsBackend for RapierBackend {
             }
         }
 
-        // 5. Apply proportional horizontal steering velocity onto DynamicCharacter bodies
-        for &(entity, desired_xz) in &inputs.character_drives {
+        // Steering is continuous. Consume it once per fixed step, not once per draw.
+        self.drives.clone_from(&inputs.character_drives);
+
+        // 6. Hard-reset teleports (respawn dynamic characters/bodies that got blasted off ledges)
+        for &(entity, pos) in &inputs.teleports {
+            let lp = self.world_to_local(pos);
+            if let Some(rec) = self.entity_map.get_mut(&entity)
+                && let Some(body) = self.bodies.get_mut(rec.rb)
+            {
+                rec.previous = None;
+                body.set_translation(lp, true);
+                body.set_linvel(vector![0.0, 0.0, 0.0], true);
+            }
+        }
+    }
+
+    fn advance(&mut self, inputs: &PhysicsInputBuffer, fixed_dt: f32, steps: u32) {
+        self.sync_inputs(inputs);
+        if steps <= 1 {
+            if steps == 1 {
+                self.step(fixed_dt);
+            }
+            return;
+        }
+        // Distribute the frame target over all fixed steps. A platform must not travel
+        // the entire frame distance during step one and stop for the remaining steps.
+        let targets: Vec<_> = inputs
+            .kinematic_targets
+            .iter()
+            .filter_map(|(id, _, _)| {
+                let handle = self.entity_map.get(id)?.rb;
+                let body = self.bodies.get(handle)?;
+                Some((handle, *body.position(), *body.next_position()))
+            })
+            .collect();
+        for i in 1..=steps {
+            for (handle, start, end) in &targets {
+                let target = if i == steps {
+                    *end
+                } else {
+                    start
+                        .try_lerp_slerp(end, i as f32 / steps as f32, 1e-6)
+                        .unwrap_or(*end)
+                };
+                self.bodies[*handle].set_next_kinematic_position(target);
+            }
+            self.step(fixed_dt);
+        }
+    }
+
+    fn step(&mut self, fixed_dt: f32) {
+        let t0 = Instant::now();
+        self.integration_parameters.dt = fixed_dt;
+
+        // Apply proportional horizontal steering velocity onto DynamicCharacter bodies
+        for &(entity, desired_xz) in &self.drives {
             if let Some(rec) = self.entity_map.get(&entity)
                 && rec.kind == BodyKind::DynamicCharacter
                 && let Some(body) = self.bodies.get_mut(rec.rb)
@@ -437,28 +517,19 @@ impl PhysicsBackend for RapierBackend {
             }
         }
 
-        // 6. Hard-reset teleports (respawn dynamic characters/bodies that got blasted off ledges)
-        for &(entity, pos) in &inputs.teleports {
-            let lp = self.world_to_local(pos);
-            if let Some(rec) = self.entity_map.get(&entity)
-                && let Some(body) = self.bodies.get_mut(rec.rb)
-            {
-                body.set_translation(lp, true);
-                body.set_linvel(vector![0.0, 0.0, 0.0], true);
-            }
-        }
-    }
-
-    fn step(&mut self, fixed_dt: f32) {
-        let t0 = Instant::now();
-        self.integration_parameters.dt = fixed_dt;
-
         // Velocity-threshold on-demand CCD: only engage swept CCD on fast-moving bodies (>8 m/s)!
-        for rec in self.entity_map.values() {
+        self.published = None;
+        for rec in self.entity_map.values_mut() {
             if !matches!(rec.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter) {
                 continue;
             }
             if let Some(body) = self.bodies.get_mut(rec.rb) {
+                let p = body.translation();
+                let q = body.rotation().quaternion();
+                rec.previous = Some((
+                    self.physics_origin + DVec3::new(p.x as f64, p.y as f64, p.z as f64),
+                    Quat::from_xyzw(q.i, q.j, q.k, q.w).normalize(),
+                ));
                 let spd_sq = body.linvel().norm_squared();
                 if !body.is_ccd_enabled() && spd_sq > CCD_ENABLE_SPEED_SQ {
                     body.enable_ccd(true);
@@ -486,8 +557,6 @@ impl PhysicsBackend for RapierBackend {
         );
 
         // Harvest active contacts (with exact world-space contact point!) & generic Trigger Impulse Zones
-        self.last_contacts.clear();
-        self.last_triggers.clear();
         let mut trigger_kicks: Vec<(EntityId, EntityId, RigidBodyHandle, Vec3)> = Vec::new();
         for pair in self.narrow_phase.contact_pairs() {
             if !pair.has_any_active_contact {
@@ -499,11 +568,7 @@ impl PhysicsBackend for RapierBackend {
             let Some(&eb) = self.collider_to_entity.get(&pair.collider2) else {
                 continue;
             };
-            let col1_iso = m_iso_helper(
-                &self.bodies,
-                &self.colliders,
-                pair.collider1,
-            );
+            let col1_iso = m_iso_helper(&self.bodies, &self.colliders, pair.collider1);
             let mut max_imp = pair.total_impulse_magnitude();
             let mut best_n = Vec3::Y;
             let mut best_pt = DVec3::ZERO;
@@ -540,8 +605,16 @@ impl PhysicsBackend for RapierBackend {
                 let a_dyn = matches!(ra.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter);
                 let b_dyn = matches!(rb.kind, BodyKind::Dynamic | BodyKind::DynamicCharacter);
                 if max_imp <= 0.25 && found_pt && (a_dyn || b_dyn) {
-                    let va = self.bodies.get(ra.rb).map(|b| *b.linvel()).unwrap_or_default();
-                    let vb = self.bodies.get(rb.rb).map(|b| *b.linvel()).unwrap_or_default();
+                    let va = self
+                        .bodies
+                        .get(ra.rb)
+                        .map(|b| *b.linvel())
+                        .unwrap_or_default();
+                    let vb = self
+                        .bodies
+                        .get(rb.rb)
+                        .map(|b| *b.linvel())
+                        .unwrap_or_default();
                     let rel_v = Vec3::new(vb.x - va.x, vb.y - va.y, vb.z - va.z);
                     let m_eff = if b_dyn {
                         self.bodies.get(rb.rb).map(|b| b.mass()).unwrap_or(1.0)
@@ -595,10 +668,19 @@ impl PhysicsBackend for RapierBackend {
             }
         }
 
-        self.last_step_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.queries_dirty = false;
+        self.last_step_ms += t0.elapsed().as_secs_f32() * 1000.0;
     }
 
     fn write_outputs(&mut self, outputs: &mut PhysicsOutputBuffer) {
+        if self.queries_dirty {
+            self.published = None;
+            // The solver may not have run since a spawn, teleport or origin shift.
+            self.bodies
+                .propagate_modified_body_positions_to_colliders(&mut self.colliders);
+            self.query_pipeline.update(&self.colliders);
+            self.queries_dirty = false;
+        }
         outputs.clear();
         outputs.active_body_count = self.entity_map.len() as u32;
         outputs.physics_origin = self.physics_origin;
@@ -623,18 +705,33 @@ impl PhysicsBackend for RapierBackend {
                 let iso = body.position();
                 let r = iso.rotation.quaternion();
                 let lv = body.linvel();
-                outputs.dynamic_transforms.push((
-                    entity,
+                let pose = (
                     self.local_to_world(iso.translation.vector),
                     Quat::from_xyzw(r.i, r.j, r.k, r.w).normalize(),
+                );
+                outputs.previous_dynamic.push(if is_sleep {
+                    pose
+                } else {
+                    rec.previous.unwrap_or(pose)
+                });
+                outputs.dynamic_transforms.push((
+                    entity,
+                    pose.0,
+                    pose.1,
                     Vec3::new(lv.x, lv.y, lv.z),
                 ));
             }
         }
         outputs.sleeping_body_count = sleeping;
         outputs.contacts.extend_from_slice(&self.last_contacts);
-        outputs.trigger_events.extend_from_slice(&self.last_triggers);
-        outputs.query_snapshot = Some(Arc::new(self.snapshot_query()));
+        outputs
+            .trigger_events
+            .extend_from_slice(&self.last_triggers);
+        // No integration and no structural edit means the immutable query is still current.
+        if self.published.is_none() {
+            self.published = Some(Arc::new(self.snapshot_query()));
+        }
+        outputs.query_snapshot = Some(self.published.as_ref().unwrap().clone());
     }
 
     fn scene_query(&self) -> &dyn PhysicsSceneQuery {
@@ -643,7 +740,12 @@ impl PhysicsBackend for RapierBackend {
 }
 
 impl PhysicsSceneQuery for RapierBackend {
-    fn raycast_down(&self, origin: DVec3, max_dist: f32, ignore: Option<EntityId>) -> Option<SweepHit> {
+    fn raycast_down(
+        &self,
+        origin: DVec3,
+        max_dist: f32,
+        ignore: Option<EntityId>,
+    ) -> Option<SweepHit> {
         let lo = self.world_to_local(origin);
         let ray = Ray::new(point![lo.x, lo.y, lo.z], vector![0.0, -1.0, 0.0]);
         let ignore_col = ignore.and_then(|e| self.entity_map.get(&e).map(|r| r.col));

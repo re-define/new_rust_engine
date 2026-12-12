@@ -41,9 +41,8 @@ impl GpuBuffer {
         }
         if device.queues.transfer != device.queues.graphics
             && device.queues.transfer != device.queues.compute
-            && usage.intersects(
-                vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
-            )
+            && usage
+                .intersects(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
         {
             qfams[qf_len] = device.queues.transfer;
             qf_len += 1;
@@ -148,7 +147,10 @@ impl TransientMemoryHeap {
         name: &str,
         bindings: &[(vk::Image, vk::MemoryRequirements, u64)],
     ) -> Result<Arc<Self>> {
-        ensure!(!bindings.is_empty(), "TransientMemoryHeap requires at least one image");
+        ensure!(
+            !bindings.is_empty(),
+            "TransientMemoryHeap requires at least one image"
+        );
         let mut total_size = 0u64;
         let mut unaliased = 0u64;
         let mut max_align = 1u64;
@@ -187,9 +189,11 @@ impl TransientMemoryHeap {
         for &(img, reqs, sub_off) in bindings {
             let aligned_off = align_up_u64(sub_off, reqs.alignment.max(1));
             unsafe {
-                device
-                    .device
-                    .bind_image_memory(img, allocation.memory(), allocation.offset() + aligned_off)?;
+                device.device.bind_image_memory(
+                    img,
+                    allocation.memory(),
+                    allocation.offset() + aligned_off,
+                )?;
             }
         }
 
@@ -235,10 +239,7 @@ pub struct GpuImage {
     pub device: Arc<VulkanDevice>,
 }
 
-fn image_queue_families(
-    device: &VulkanDevice,
-    usage: vk::ImageUsageFlags,
-) -> ([u32; 3], usize) {
+fn image_queue_families(device: &VulkanDevice, usage: vk::ImageUsageFlags) -> ([u32; 3], usize) {
     let mut qfams = [0u32; 3];
     let mut len = 0usize;
     qfams[len] = device.queues.graphics;
@@ -254,9 +255,7 @@ fn image_queue_families(
     }
     if device.queues.transfer != device.queues.graphics
         && device.queues.transfer != device.queues.compute
-        && usage.intersects(
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
-        )
+        && usage.intersects(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
     {
         qfams[len] = device.queues.transfer;
         len += 1;
@@ -493,6 +492,7 @@ impl Drop for GpuImage {
 /// - Binding 0: `SAMPLED_IMAGE[4096]`
 /// - Binding 1: `STORAGE_IMAGE[1024]`
 /// - Binding 2: `SAMPLER[64]`
+///
 /// All buffers are addressed directly via 64-bit Buffer Device Address (BDA) in push constants.
 pub struct BindlessHeap {
     pub device: Arc<VulkanDevice>,
@@ -556,7 +556,11 @@ impl BindlessHeap {
             .bindings(&bindings)
             .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
             .push_next(&mut ext_flags);
-        let set_layout = unsafe { device.device.create_descriptor_set_layout(&layout_info, None) }?;
+        let set_layout = unsafe {
+            device
+                .device
+                .create_descriptor_set_layout(&layout_info, None)
+        }?;
 
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -687,7 +691,10 @@ impl BindlessHeap {
         } else {
             self.next_sampled.fetch_add(1, Ordering::Relaxed)
         };
-        assert!(slot < Self::MAX_SAMPLED_IMAGES, "Bindless sampled image heap full");
+        assert!(
+            slot < Self::MAX_SAMPLED_IMAGES,
+            "Bindless sampled image heap full"
+        );
         self.write_sampled_image(slot, view, layout);
         slot
     }
@@ -721,7 +728,10 @@ impl BindlessHeap {
         } else {
             self.next_storage.fetch_add(1, Ordering::Relaxed)
         };
-        assert!(slot < Self::MAX_STORAGE_IMAGES, "Bindless storage image heap full");
+        assert!(
+            slot < Self::MAX_STORAGE_IMAGES,
+            "Bindless storage image heap full"
+        );
         self.write_storage_image(slot, view);
         slot
     }
@@ -799,15 +809,25 @@ impl BindlessHeap {
 impl Drop for BindlessHeap {
     fn drop(&mut self) {
         unsafe {
-            self.device.device.destroy_sampler(self.linear_sampler, None);
-            self.device.device.destroy_sampler(self.nearest_sampler, None);
+            self.device
+                .device
+                .destroy_sampler(self.linear_sampler, None);
+            self.device
+                .device
+                .destroy_sampler(self.nearest_sampler, None);
             self.device
                 .device
                 .destroy_sampler(self.linear_clamp_aniso_sampler, None);
-            self.device.device.destroy_sampler(self.linear_clamp_sampler, None);
-            self.device.device.destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device
+                .device
+                .destroy_sampler(self.linear_clamp_sampler, None);
+            self.device
+                .device
+                .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.device.destroy_descriptor_pool(self.pool, None);
-            self.device.device.destroy_descriptor_set_layout(self.set_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
 }
@@ -866,7 +886,11 @@ impl StagingRingBuffer {
         }
     }
 
-    pub fn allocate_and_write(&mut self, data: &[u8], align: u64) -> Result<Option<StagingAllocation>> {
+    pub fn allocate_and_write(
+        &mut self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<Option<StagingAllocation>> {
         let size = data.len() as u64;
         if size == 0 || size > self.capacity {
             return Ok(None);

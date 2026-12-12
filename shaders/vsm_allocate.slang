@@ -1,9 +1,6 @@
-// Virtual Shadow Map (VSM) Dual-Slice Static/Dynamic Physical Page Allocator (`vsm_allocate.slang`).
-// Ported from UE5 `VSMStaticCaching`:
-// - Static Slice 0 (`y in [0..2048)`): preserved across frames whenever `(abs_xy, level, sun_hash)` matches!
-// - Dynamic Slice 1 (`y in [2048..4096)`): ONLY populated for virtual pages marked dirty by `vsm_invalidate.slang`!
-// - Writes exact `VkDispatchIndirectCommand(16, 16, work)` into `vsm_args_bda` so `VsmPopulateDirtyPagesPass`
-//   dispatches ZERO wasted workgroups when static pages hit cache!
+// Remap cached light-space pages and generate indirect clear/resolve work.
+// Static depth survives while the projection and caster signature match.
+// Dynamic pages are composed with the static layer after rasterization.
 import common;
 
 struct VsmAllocPush {
@@ -30,6 +27,8 @@ void cs_main(uint lane : SV_GroupIndex) {
     uint* wanted = (uint*)pc.vsm_wanted_bda;
     uint* dyn_mask = (uint*)pc.vsm_dynamic_mask_bda;
     int4* tags = (int4*)pc.vsm_tags_bda;
+    uint2* cached = (uint2*)(pc.vsm_tags_bda + uint64_t(VSM_POOL_CAPACITY * 16u));
+    uint2* signatures = (uint2*)(pc.vsm_dynamic_mask_bda + 40ull);
     uint* mapping = (uint*)pc.vsm_mapping_bda;
     uint2* dirty = (uint2*)pc.vsm_dirty_bda;
     uint* args = (uint*)pc.vsm_args_bda;
@@ -63,6 +62,9 @@ void cs_main(uint lane : SV_GroupIndex) {
 
     if (lane != 0u) return;
 
+    // Follow the page table with requested, static-dirty and dynamic-dirty masks.
+    uint* footprints = mapping + VSM_TOTAL_PAGES;
+    for (uint i = 0u; i < 30u; ++i) footprints[i] = 0u;
     uint admitted = 0u;
     uint updates = 0u;
     uint hits = 0u;
@@ -78,7 +80,11 @@ void cs_main(uint lane : SV_GroupIndex) {
         requested++;
 
         uint old = sOldSlot[id];
-        bool static_valid = (old != 0u) && (tags[old - 1u].w == f.levels[level].w);
+        bool static_valid = false;
+        if (old != 0u) {
+            static_valid = tags[old - 1u].w == f.levels[level].w
+                && all(cached[old - 1u] == signatures[id]);
+        }
         bool has_dyn = (pc.vsm_dynamic_mask_bda != 0) && ((dyn_mask[word_idx] & bit_mask) != 0u);
 
         if (admitted >= cap) {
@@ -87,20 +93,18 @@ void cs_main(uint lane : SV_GroupIndex) {
 
         uint needed_slices = (static_valid ? 0u : 1u) | (has_dyn ? 2u : 0u);
         if (needed_slices != 0u && updates >= f.limits.w) {
-            // Never unmap an already-resident static page when update budget is saturated (zero holes!)
-            if (old != 0u) {
-                admitted++;
-                sUsed[old - 1u] = 1u;
-                mapping[id] = old; // Fall back safely to pristine Static Slice 0!
-                hits++;
-            }
+            // An old slot may contain a different sun or a previous cut.
+            // Leave it unmapped and let the receiver fall back to a coarser view.
             continue;
         }
 
+        footprints[word_idx] |= bit_mask;
+        if ((needed_slices & 1u) != 0u) footprints[10u + word_idx] |= bit_mask;
+        if ((needed_slices & 2u) != 0u) footprints[20u + word_idx] |= bit_mask;
         admitted++;
         if (old != 0u) sUsed[old - 1u] = 1u;
         if (needed_slices == 0u) {
-            // 100% STATIC CACHE HIT -> ZERO GPU work!
+            // Both layers can skip rasterization.
             mapping[id] = old;
             hits++;
         } else {
@@ -126,7 +130,8 @@ void cs_main(uint lane : SV_GroupIndex) {
             int2 abs_xy = f.levels[l].xy + int2(int(id % n), int((id / n) % n));
             tags[slot - 1u] = int4(abs_xy, int(l + 1u), f.levels[l].w);
             uint dyn_bit = ((sf & 2u) != 0u) ? 0x10000u : 0u;
-            mapping[id] = slot | dyn_bit;
+            if ((sf & 1u) != 0u) cached[slot - 1u] = signatures[id];
+            mapping[id] = slot | dyn_bit | (sf << 17u);
             dirty[work++] = uint2(id | (sf << 16u), slot - 1u);
         }
     }

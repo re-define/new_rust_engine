@@ -41,7 +41,11 @@ impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).context("truncated .clod stream")?;
         if end > self.buf.len() {
-            bail!("truncated .clod stream at {} (need {n}, len {})", self.pos, self.buf.len());
+            bail!(
+                "truncated .clod stream at {} (need {n}, len {})",
+                self.pos,
+                self.buf.len()
+            );
         }
         let s = &self.buf[self.pos..end];
         self.pos = end;
@@ -78,7 +82,11 @@ pub fn load_clod_v2(path: &Path) -> Result<ClodArchive> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     ensure!(bytes.len() >= 40, "file too small for .clod header");
-    ensure!(&bytes[..4] == MAGIC, "invalid .clod magic in {}", path.display());
+    ensure!(
+        &bytes[..4] == MAGIC,
+        "invalid .clod magic in {}",
+        path.display()
+    );
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     ensure!(version == VERSION, "unsupported .clod version {version}");
     let expected_hash: [u8; 32] = bytes[8..40].try_into().unwrap();
@@ -89,7 +97,10 @@ pub fn load_clod_v2(path: &Path) -> Result<ClodArchive> {
         path.display()
     );
 
-    let mut r = Reader { buf: payload, pos: 0 };
+    let mut r = Reader {
+        buf: payload,
+        pos: 0,
+    };
     let flags = r.u8()?;
     let voxel_replacements = r.u32()?;
     let _gpu_clusters = r.u32()?;

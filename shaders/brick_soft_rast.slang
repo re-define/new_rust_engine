@@ -160,7 +160,8 @@ void traceQueuedBatch32(
             if (hit_w > 0.05) {
                 float hit_depth = dot(bp.depth_row, hit_grid) / hit_w;
                 if (hit_depth > 0.0 && hit_depth <= 1.0) {
-                    InterlockedMax(vis64[flat_px], packVis64(hit_depth, bp.vis_base | (bit & 63u)));
+                    writeBrickHit(*(GpuCamera*)pc.camera_bda, vis64, flat_px, (uint4*)pc.soft_bricks_bda,
+                                  hit_depth, bp.vis_base | (bit & 63u));
                 }
             }
             break;

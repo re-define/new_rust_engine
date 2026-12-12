@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "builder": "kovir",
+  "title": "Kovir Alpine Fjord & Valdrest Port",
+  "npcs": 100,
+  "streaming": {
+    "chunk_size_m": 128,
+    "active_radius_m": 460,
+    "prefetch_radius_m": 660,
+    "proxy_radius_m": 2050,
+    "ring_hysteresis_m": 32,
+    "migration_hysteresis_m": 1
+  },
+  "camera": {
+    "tour_seconds": 34,
+    "fly_speed": 24,
+    "fov_y_degrees": 54,
+    "near": 0.15,
+    "keys": [
+      {"t": 0.0, "eye": [198.0, 128.0, 276.0], "target": [-32.0, 32.0, -135.0]},
+      {"t": 0.15, "eye": [164.0, 104.0, 224.0], "target": [-28.0, 22.0, -110.0]},
+      {"t": 0.3, "eye": [82.0, 52.0, 102.0], "target": [8.0, 12.0, -35.0]},
+      {"t": 0.48, "eye": [14.0, 19.0, 28.0], "target": [-52.0, 8.0, -82.0]},
+      {"t": 0.64, "eye": [-64.0, 22.0, -96.0], "target": [-215.0, 20.0, -245.0]},
+      {"t": 0.8, "eye": [-285.0, 48.0, -335.0], "target": [-455.0, 32.0, -490.0]},
+      {"t": 0.9, "eye": [-385.0, 74.0, -605.0], "target": [-455.0, 28.0, -490.0]},
+      {"t": 1.0, "eye": [-548.0, 74.0, -568.0], "target": [-42.0, 46.0, -110.0]}
+    ]
+  }
+}

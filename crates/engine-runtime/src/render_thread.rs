@@ -38,12 +38,16 @@ pub struct RenderThreadMetrics {
     pub voxel_foliage_entities: u32,
 }
 
+type FrameOutput = (RenderThreadMetrics, Option<Vec<u8>>);
+
+// The bounded queue owns its slots for the lifetime of the thread. Inline the
+// snapshot to avoid a per-frame Box allocation on the game thread.
+#[allow(clippy::large_enum_variant)]
 enum RtMsg {
     RenderFrame {
         snapshot: RenderSnapshot,
         config: RenderConfig,
         readback_rgba: bool,
-        reply: Sender<Result<(RenderThreadMetrics, Option<Vec<u8>>)>>,
     },
     Flush {
         done: Sender<Result<()>>,
@@ -55,9 +59,11 @@ enum RtMsg {
 /// `WorkerCommandPools`, and dispatching compiled `RhiFramePacket`s asynchronously to `RhiThread`
 /// so CPU (Game Thread + Render Thread) prepares Frame N+1 / N while the GPU executes Frame N-1!
 pub struct RenderThread {
+    pub gpu_profiler: engine_rhi_vulkan::GpuProfiler,
     tx: Sender<RtMsg>,
     /// 1-frame overlapped GT -> RT pipeline reply channel (bounded backpressure without GPU stall).
-    in_flight_reply: Option<Receiver<Result<(RenderThreadMetrics, Option<Vec<u8>>)>>>,
+    replies: Receiver<Result<FrameOutput>>,
+    in_flight: bool,
     last_metrics: RenderThreadMetrics,
     /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
     desired_extent: Arc<std::sync::atomic::AtomicU64>,
@@ -81,8 +87,9 @@ impl RenderThread {
             ((width as u64) << 32) | (height as u64),
         ));
         let ext_clone = Arc::clone(&desired_extent);
-        let (tx, rx) = bounded::<RtMsg>(MAX_FRAMES_IN_FLIGHT + 2);
-        let (init_tx, init_rx) = bounded::<Result<()>>(1);
+        let (tx, rx) = bounded::<RtMsg>(1);
+        let (reply, replies) = bounded::<Result<FrameOutput>>(1);
+        let (init_tx, init_rx) = bounded::<Result<engine_rhi_vulkan::GpuProfiler>>(1);
 
         let join = thread::Builder::new()
             .name("engine-render-thread".into())
@@ -116,7 +123,7 @@ impl RenderThread {
 
                 let (cmd_pools, mut gpu_scene, mut transfer, rhi, pipeline) = match init {
                     Ok(v) => {
-                        let _ = init_tx.send(Ok(()));
+                        let _ = init_tx.send(Ok(v.3.gpu_profiler.clone()));
                         v
                     }
                     Err(e) => {
@@ -139,7 +146,6 @@ impl RenderThread {
                             snapshot,
                             config,
                             readback_rgba,
-                            reply,
                         } => {
                             if has_swapchain {
                                 let packed = ext_clone.load(std::sync::atomic::Ordering::Acquire);
@@ -172,10 +178,12 @@ impl RenderThread {
                 let _ = device.wait_idle();
             })?;
 
-        init_rx.recv()??;
+        let gpu_profiler = init_rx.recv()??;
         Ok(Self {
+            gpu_profiler,
             tx,
-            in_flight_reply: None,
+            replies,
+            in_flight: false,
             last_metrics: RenderThreadMetrics::default(),
             desired_extent,
             device_name,
@@ -200,49 +208,33 @@ impl RenderThread {
         snapshot: RenderSnapshot,
         config: RenderConfig,
         readback_rgba: bool,
-    ) -> Result<(RenderThreadMetrics, Option<Vec<u8>>)> {
-        if !readback_rgba {
-            let prev_metrics = if let Some(rx) = self.in_flight_reply.take() {
-                let (m, _) = rx.recv()??;
-                self.last_metrics = m.clone();
-                m
-            } else {
-                self.last_metrics.clone()
-            };
-            let (reply_tx, reply_rx) = bounded(1);
-            self.tx.send(RtMsg::RenderFrame {
-                snapshot,
-                config,
-                readback_rgba: false,
-                reply: reply_tx,
-            })?;
-            self.in_flight_reply = Some(reply_rx);
-            return Ok((prev_metrics, None));
-        }
-
-        // Synchronous readback path (video capture): drain previous pipelined frame first
-        if let Some(rx) = self.in_flight_reply.take() {
-            let (m, _) = rx.recv()??;
-            self.last_metrics = m;
-        }
-        let (reply_tx, reply_rx) = bounded(1);
+    ) -> Result<FrameOutput> {
+        self.collect_pending()?;
         self.tx.send(RtMsg::RenderFrame {
             snapshot,
             config,
-            readback_rgba: true,
-            reply: reply_tx,
+            readback_rgba,
         })?;
-        let (m, rgba) = reply_rx.recv()??;
-        self.last_metrics = m.clone();
-        Ok((m, rgba))
+        self.in_flight = true;
+        let pixels = if readback_rgba {
+            self.collect_pending()?
+        } else {
+            None
+        };
+        Ok((self.last_metrics.clone(), pixels))
     }
 
-    /// Drain all in-flight RenderThread + RhiThread + GPU pipelined frames cleanly.
-    pub fn flush(&mut self) -> Result<()> {
-        if let Some(rx) = self.in_flight_reply.take() {
-            let (m, _) = rx.recv()??;
-            self.last_metrics = m;
+    fn collect_pending(&mut self) -> Result<Option<Vec<u8>>> {
+        if !std::mem::take(&mut self.in_flight) {
+            return Ok(None);
         }
+        let (metrics, pixels) = self.replies.recv()??;
+        self.last_metrics = metrics;
+        Ok(pixels)
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        self.collect_pending()?;
         let (done_tx, done_rx) = bounded(1);
         self.tx.send(RtMsg::Flush { done: done_tx })?;
         done_rx.recv()?
@@ -286,7 +278,7 @@ fn execute_render_frame(
     config: &RenderConfig,
     readback_rgba: bool,
     has_swapchain: bool,
-) -> Result<(RenderThreadMetrics, Option<Vec<u8>>)> {
+) -> Result<FrameOutput> {
     let frame_slot = (snapshot.frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
     workers.set_frame_index(snapshot.frame_index);
 
@@ -294,7 +286,7 @@ fn execute_render_frame(
     //    NEVER waiting for Frame N - 1 currently executing on the GPU!
     let t_wait = Instant::now();
     if slot_in_flight_tl[frame_slot] > 0 {
-        device.wait_timeline(device.graphics_timeline, slot_in_flight_tl[frame_slot])?;
+        rhi.wait_frame(slot_in_flight_tl[frame_slot])?;
     }
     let gpu_wait_ms = t_wait.elapsed().as_secs_f32() * 1000.0;
 
@@ -310,6 +302,8 @@ fn execute_render_frame(
         config.denoise_mode as u32,
         config.atmosphere,
         config.world_surface,
+        config.page_budgets,
+        config.enable_shadows,
     )?;
 
     // 2. Reclaim completed DMA staging + drain GPUScene tables, Skins & Real Compressed BC7/BC5 SVT!
@@ -322,11 +316,11 @@ fn execute_render_frame(
     let mut transfer_copies =
         gpu_scene.drain_gpu_scene_transfers(frame_slot, &mut transfer.staging, cur_tl)?;
     let (vt_buf_copies, image_copies) = gpu_scene.vt.tick_svt_feedback_and_uploads(
-        &gpu_scene.last_svt_compact_keys,
+        &gpu_scene.last_svt_requests,
         &mut transfer.staging,
         cur_tl,
         completed_tl,
-        64,
+        config.page_budgets,
     )?;
     transfer_copies.extend(vt_buf_copies);
     let geom_buf_copies = gpu_scene.geom_streaming.tick_streaming_and_uploads(
@@ -335,9 +329,10 @@ fn execute_render_frame(
         &mut transfer.staging,
         cur_tl,
         completed_tl,
-        24,
+        config.page_budgets,
     )?;
     transfer_copies.extend(geom_buf_copies);
+    gpu_scene.publish_geometry_revisions(frame_slot)?;
 
     let gpu_fb = gpu_scene.last_gpu_feedback;
     let ca = gpu_scene.last_cluster_args;
@@ -346,6 +341,7 @@ fn execute_render_frame(
     st.svt_tiles_capacity = gpu_scene.vt.stats.tiles_capacity;
     st.svt_tiles_uploaded_this_frame = gpu_scene.vt.stats.tiles_uploaded_this_frame;
     st.svt_cache_hits = gpu_scene.vt.stats.cache_hits;
+    st.svt_feedback_probe_failures = gpu_scene.svt_feedback_probe_failures;
     st.svt_feedback_requests = gpu_scene.vt.stats.feedback_unique_requests;
     st.svt_residency_mip_bias = gpu_scene.vt.stats.residency_mip_bias;
     st.frustum_visible = gpu_fb.frustum_visible();
@@ -378,11 +374,44 @@ fn execute_render_frame(
     st.effective_cluster_tris_shadow = ca[cluster_args::STAT_SHADOW_TRIS];
     st.shadow_near_clusters = ca[cluster_args::STAT_SHADOW_NEAR_CLUSTERS];
     st.shadow_far_clusters = ca[cluster_args::STAT_SHADOW_FAR_CLUSTERS];
-    st.shadow_far_bricks = ca[cluster_args::STAT_SHADOW_BRICKS];
+    st.shadow_bricks = ca[cluster_args::STAT_SHADOW_BRICKS];
+    st.shadow_jobs = gpu_fb.shadow_jobs();
+    if gpu_fb.raw[14] != 0 && !st.shadow_retried {
+        eprintln!(
+            "Shadow budget exceeded, retrying with root geometry. Demand {:?}",
+            st.shadow_jobs
+        );
+    }
+    st.shadow_retried = gpu_fb.raw[14] != 0;
+    let final_jobs = [
+        cluster_args::SHADOW_NEAR_BRICK,
+        cluster_args::SHADOW_FAR_BRICK,
+        cluster_args::SHADOW_NEAR_TRI,
+        cluster_args::SHADOW_FAR_TRI,
+    ]
+    .map(|base| ca[base as usize + 3]);
+    let dropped = std::array::from_fn(|i| {
+        if gpu_fb.raw[17] & (1 << (i % 2)) != 0 {
+            final_jobs[i]
+        } else {
+            0
+        }
+    });
+    if dropped != [0; 4] && st.shadow_jobs_dropped == [0; 4] {
+        eprintln!("Shadow root cut exceeded capacity, skipped incomplete views {dropped:?}");
+    }
+    st.shadow_jobs_dropped = dropped;
     st.vis64_deferred_material_active = true;
     st.material_pixels_binned = ca[cluster_args::STAT_SHADED_PIXELS];
     let mb = cluster_args::STAT_MAT_BIN_PIXELS_BASE;
-    st.material_bin_pixels = [ca[mb], ca[mb + 1], ca[mb + 2], ca[mb + 3], ca[mb + 4], ca[mb + 5]];
+    st.material_bin_pixels = [
+        ca[mb],
+        ca[mb + 1],
+        ca[mb + 2],
+        ca[mb + 3],
+        ca[mb + 4],
+        ca[mb + 5],
+    ];
     st.virtual_textures_registered = gpu_scene.vt.len() as u32;
     let gs = gpu_scene.geom_streaming.stats;
     st.geom_root_pages_resident = gs.root_pages_resident;
@@ -394,6 +423,9 @@ fn execute_render_frame(
     st.geom_total_pages_streamed = gs.total_pages_streamed_in;
     st.geom_total_pages_evicted = gs.total_pages_evicted;
     st.geom_feedback_requests = gs.feedback_requests;
+    st.geom_shadow_requests = gs.shadow_requests;
+    st.geom_shadow_installs = gs.shadow_installs;
+    st.geom_feedback_probe_failures = gpu_scene.geom_feedback_probe_failures;
     st.geom_active_used_pages = gs.active_used_pages;
     st.geom_io_pending = gs.io_pending;
     st.geom_total_streamable_bytes = gs.total_streamable_bytes;
@@ -431,10 +463,6 @@ fn execute_render_frame(
     ));
     bb.motion_vectors = Some(rdg.register_image(
         FrameRenderTargets::as_rdg_resource(&t.motion, s.motion_s, s.motion_u),
-        vk::ImageLayout::UNDEFINED,
-    ));
-    bb.shadow_map = Some(rdg.register_image(
-        FrameRenderTargets::as_rdg_resource(&t.shadow_map, s.shadow_map_s, 0),
         vk::ImageLayout::UNDEFINED,
     ));
     bb.shadow_map_far = Some(rdg.register_image(
@@ -531,7 +559,6 @@ fn execute_render_frame(
         vk::ImageLayout::UNDEFINED,
         ar.bloom_pyramid,
     ));
-    bb.bloom_mip_count = t.bloom_mip_count;
     bb.bloom_mip_slots_s = s.bloom_s;
     bb.bloom_mip_slots_u = s.bloom_u;
     bb.taa_history_prev = Some(rdg.register_image(
@@ -574,10 +601,10 @@ fn execute_render_frame(
         let fb_rb_buf = rdg.track_buffer(fb.feedback_readback_buf.handle);
         let ca_buf = rdg.track_buffer(fb.cluster_args_buf.handle);
         let ca_rb_buf = rdg.track_buffer(fb.cluster_args_readback_buf.handle);
-        let svt_buf = rdg.track_buffer(fb.svt_feedback_compact_buf.handle);
-        let svt_rb_buf = rdg.track_buffer(fb.svt_feedback_compact_readback_buf.handle);
-        let gfb_buf = rdg.track_buffer(fb.geom_feedback_compact_buf.handle);
-        let gfb_rb_buf = rdg.track_buffer(fb.geom_feedback_compact_readback_buf.handle);
+        let svt_buf = rdg.track_buffer(fb.svt_feedback_buf.handle);
+        let svt_rb_buf = rdg.track_buffer(fb.svt_feedback_readback_buf.handle);
+        let gfb_buf = rdg.track_buffer(fb.geom_feedback_buf.handle);
+        let gfb_rb_buf = rdg.track_buffer(fb.geom_feedback_readback_buf.handle);
         let gub_buf = rdg.track_buffer(fb.geom_page_used_bits_buf.handle);
         let gub_rb_buf = rdg.track_buffer(fb.geom_page_used_bits_readback_buf.handle);
 
@@ -607,12 +634,12 @@ fn execute_render_frame(
             RdgPassKind::CopyBuffer {
                 src: fb.cluster_args_buf.handle,
                 dst: fb.cluster_args_readback_buf.handle,
-                size: 576,
+                size: engine_render_core::cluster_args::BYTE_COUNT as u64,
             },
             false,
         );
         rdg.add_pass_full(
-            "CopySvtFeedbackCompactToHost",
+            "CopySvtFeedbackToHost",
             RdgQueue::Graphics,
             vec![],
             vec![
@@ -620,14 +647,14 @@ fn execute_render_frame(
                 (svt_rb_buf, RdgBufferUsage::TransferDst),
             ],
             RdgPassKind::CopyBuffer {
-                src: fb.svt_feedback_compact_buf.handle,
-                dst: fb.svt_feedback_compact_readback_buf.handle,
-                size: 257 * 4,
+                src: fb.svt_feedback_buf.handle,
+                dst: fb.svt_feedback_readback_buf.handle,
+                size: engine_render_core::paging::FEEDBACK_BYTES as u64,
             },
             false,
         );
         rdg.add_pass_full(
-            "CopyGeomFeedbackCompactToHost",
+            "CopyGeomFeedbackToHost",
             RdgQueue::Graphics,
             vec![],
             vec![
@@ -635,9 +662,9 @@ fn execute_render_frame(
                 (gfb_rb_buf, RdgBufferUsage::TransferDst),
             ],
             RdgPassKind::CopyBuffer {
-                src: fb.geom_feedback_compact_buf.handle,
-                dst: fb.geom_feedback_compact_readback_buf.handle,
-                size: 513 * 8,
+                src: fb.geom_feedback_buf.handle,
+                dst: fb.geom_feedback_readback_buf.handle,
+                size: engine_render_core::paging::FEEDBACK_BYTES as u64,
             },
             false,
         );

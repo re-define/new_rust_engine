@@ -114,21 +114,15 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
         let sky_sh_bda = env.gpu_scene.sky_sh_buf.device_address;
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
-        let half_w = (w / 2).max(8);
-        let half_h = (h / 2).max(8);
+        let ao_extent = rdg.image_info(gtao_raw_id).extent;
+        let (half_w, half_h) = (ao_extent.width, ao_extent.height);
 
         let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
         let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
         let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
 
         // -----------------------------------------------------------------------------------------
-        // Async Compute Wave (`RdgQueue::AsyncCompute`):
-        // All 9 Shadow-independent Lighting prepasses (SkyAtmosphere 4-LUTs, Real-Time SkyLight SH &
-        // GGX Prefilter, Half-Res HZB GTAO + Bilateral Blur, 16×10×24 Clustered LightGrid Cull) are
-        // automatically Forked right after `MaterialShading`, execute in 100% hardware overlap with
-        // Graphics Shadow Cascades & VSM on `device.compute_queue`, and Join cleanly before Direct Lighting!
-        // -----------------------------------------------------------------------------------------
-
+        // RDG may overlap these prepasses with shadow work on a dedicated queue.
         // 1A. Bruneton/Hillaire Transmittance LUT (256 × 64)
         let trans_pc = SkyLutPush {
             camera_bda: cam_bda,
@@ -138,8 +132,8 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             multiscatter_s: 0,
             skyview_s: 0,
             out_slot_u: rdg.image_info(trans_id).storage_slot,
-            width: 256,
-            height: 64,
+            width: rdg.image_info(trans_id).extent.width,
+            height: rdg.image_info(trans_id).extent.height,
         };
         rdg.add_pass_full(
             "SkyAtmosphereTransmittanceLut",
@@ -149,7 +143,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_transmittance,
                 push_constants: bytemuck::bytes_of(&trans_pc).to_vec(),
-                groups: [256 / 8, 64 / 8, 1],
+                groups: [trans_pc.width.div_ceil(8), trans_pc.height.div_ceil(8), 1],
             },
             false,
         );
@@ -163,8 +157,8 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             multiscatter_s: 0,
             skyview_s: 0,
             out_slot_u: rdg.image_info(ms_id).storage_slot,
-            width: 32,
-            height: 32,
+            width: rdg.image_info(ms_id).extent.width,
+            height: rdg.image_info(ms_id).extent.height,
         };
         rdg.add_pass_full(
             "SkyAtmosphereMultiScatterLut",
@@ -177,7 +171,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_multiscatter,
                 push_constants: bytemuck::bytes_of(&ms_pc).to_vec(),
-                groups: [32 / 8, 32 / 8, 1],
+                groups: [ms_pc.width.div_ceil(8), ms_pc.height.div_ceil(8), 1],
             },
             false,
         );
@@ -191,8 +185,8 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             multiscatter_s: rdg.image_info(ms_id).sampled_slot,
             skyview_s: 0,
             out_slot_u: rdg.image_info(sv_id).storage_slot,
-            width: 192,
-            height: 108,
+            width: rdg.image_info(sv_id).extent.width,
+            height: rdg.image_info(sv_id).extent.height,
         };
         rdg.add_pass_full(
             "SkyAtmosphereViewLut",
@@ -206,7 +200,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_view,
                 push_constants: bytemuck::bytes_of(&sv_pc).to_vec(),
-                groups: [192u32.div_ceil(8), 108u32.div_ceil(8), 1],
+                groups: [sv_pc.width.div_ceil(8), sv_pc.height.div_ceil(8), 1],
             },
             false,
         );
@@ -220,8 +214,8 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             multiscatter_s: rdg.image_info(ms_id).sampled_slot,
             skyview_s: 0,
             out_slot_u: rdg.image_info(aer_id).storage_slot,
-            width: 1024,
-            height: 32,
+            width: rdg.image_info(aer_id).extent.width,
+            height: rdg.image_info(aer_id).extent.height,
         };
         rdg.add_pass_full(
             "SkyAtmosphereAerialPerspectiveLut",
@@ -235,7 +229,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_aerial,
                 push_constants: bytemuck::bytes_of(&aer_pc).to_vec(),
-                groups: [1024 / 8, 32 / 8, 1],
+                groups: [aer_pc.width.div_ceil(8), aer_pc.height.div_ceil(8), 1],
             },
             false,
         );
@@ -277,8 +271,8 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             multiscatter_s: rdg.image_info(ms_id).sampled_slot,
             skyview_s: rdg.image_info(sv_id).sampled_slot,
             out_slot_u: rdg.image_info(pref_id).storage_slot,
-            width: 256,
-            height: 64,
+            width: rdg.image_info(pref_id).extent.width,
+            height: rdg.image_info(pref_id).extent.height,
         };
         rdg.add_pass_full(
             "RealTimeSkyLightPrefilterPass",
@@ -291,7 +285,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_ibl_prefilter,
                 push_constants: bytemuck::bytes_of(&pref_pc).to_vec(),
-                groups: [256 / 8, 64 / 8, 1],
+                groups: [pref_pc.width.div_ceil(8), pref_pc.height.div_ceil(8), 1],
             },
             false,
         );
@@ -364,7 +358,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             RdgPassKind::Compute {
                 pipeline: env.gpu_scene.pipelines.light_grid_cull,
                 push_constants: bytemuck::bytes_of(&lg_pc).to_vec(),
-                groups: [16, 10, 24],
+                groups: engine_render_core::layout::LIGHT_GRID,
             },
             false,
         );
