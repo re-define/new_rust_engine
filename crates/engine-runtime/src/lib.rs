@@ -15,7 +15,7 @@ pub mod render_thread;
 pub mod runtime;
 pub mod scene;
 mod simulation;
-pub use simulation::{AgentActivity, AgentPart, AgentPolicy};
+pub use simulation::{AgentActivity, AgentCounts, AgentPart, AgentPolicy};
 pub mod telemetry;
 
 pub use engine_rhi_vulkan::{

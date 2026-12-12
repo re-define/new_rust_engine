@@ -1,0 +1,255 @@
+//! Sparse work queues. Slot numbers are private to the controller pool and
+//! are rebuilt after compaction. Cross-frame identity always includes generation.
+use super::*;
+use engine_world::streaming::chunk_coord;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct AgentCounts {
+    pub active: usize,
+    pub reduced: usize,
+    pub background: usize,
+    pub dormant: usize,
+    pub checked: usize,
+    pub cold: usize,
+    pub background_ticks: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct AgentSets {
+    world_id: u64,
+    tick: u64,
+    size: usize,
+    origins: Vec<DVec3>,
+    // Only sleeping actors need a wakeup index. Moving actors are always candidates.
+    sleeping: BTreeMap<i32, BTreeMap<i32, BTreeSet<usize>>>,
+    cells: Vec<Option<(i32, i32)>>,
+    resting: Vec<(DVec3, bool)>,
+    awake: Vec<usize>,
+    background: BTreeSet<usize>,
+    cold: Vec<usize>,
+    candidates: Vec<usize>,
+    pub work: Vec<usize>,
+    pub counts: AgentCounts,
+    pub changed: Vec<EntityId>,
+    background_time: f32,
+}
+
+fn removed<T: engine_world::Component>(w: &World, tick: u64) -> bool {
+    w.removed_since::<T>(tick)
+        .is_none_or(|mut ids| ids.next().is_some())
+}
+
+impl AgentSets {
+    fn set_cell(&mut self, slot: usize, next: Option<(i32, i32)>) {
+        let prev = std::mem::replace(&mut self.cells[slot], next);
+        if prev == next {
+            return;
+        }
+        if let Some((x, z)) = prev {
+            let row = self.sleeping.get_mut(&z).unwrap();
+            let set = row.get_mut(&x).unwrap();
+            set.remove(&slot);
+            if set.is_empty() {
+                row.remove(&x);
+            }
+            if row.is_empty() {
+                self.sleeping.remove(&z);
+            }
+        }
+        if let Some((x, z)) = next {
+            self.sleeping
+                .entry(z)
+                .or_default()
+                .entry(x)
+                .or_default()
+                .insert(slot);
+        }
+    }
+    pub fn refresh(&mut self, w: &mut World, npcs: &mut Vec<NpcAgent>, origin: DVec3) {
+        let rebuild = self.world_id != w.world_id()
+            || self.size != npcs.len()
+            || removed::<AgentActivity>(w, self.tick)
+            || w.removed_since::<AgentPolicy>(self.tick).is_none();
+        let cfg = w.config();
+        self.candidates.clear();
+        self.changed.clear();
+        if rebuild || w.query_changed::<AgentPart>(self.tick).next().is_some() {
+            let retired: Vec<_> = w
+                .query::<AgentPart>()
+                .filter_map(|(id, p)| (!w.is_alive(p.0)).then_some(id))
+                .collect();
+            for id in retired {
+                w.despawn(id);
+            }
+        }
+        if rebuild {
+            npcs.retain(|npc| w.is_alive(npc.entity));
+            self.world_id = w.world_id();
+            self.size = npcs.len();
+            self.cells.clear();
+            self.cells.resize(self.size, None);
+            self.resting.resize(self.size, Default::default());
+            self.sleeping.clear();
+            self.background.clear();
+            self.awake.clear();
+            self.cold.clear();
+            self.candidates.extend(0..self.size);
+            self.cold
+                .extend((0..self.size).filter(|&i| npcs[i].uaf.palette.is_empty()));
+        } else {
+            self.candidates.append(&mut self.awake);
+            let changed = w
+                .query_changed::<AgentPolicy>(self.tick)
+                .map(|(id, _)| id)
+                .chain(w.removed_since::<AgentPolicy>(self.tick).unwrap())
+                .chain(w.simulation_changes());
+            for id in changed {
+                if let Some(a) = w.component::<AgentActivity>(id) {
+                    self.candidates.push(a.slot);
+                }
+            }
+        }
+        if self.origins.first() != Some(&origin) || self.origins[1..] != *w.simulation_origins() {
+            self.origins.clear();
+            self.origins.push(origin);
+            self.origins.extend_from_slice(w.simulation_origins());
+            // Include the old background ring even after a large teleport.
+            let active_sq = f64::from(cfg.active_radius_m).powi(2);
+            let outer_sq = f64::from(cfg.prefetch_radius_m).powi(2);
+            let distance = |p: DVec3, o: DVec3| {
+                let d = p - o;
+                d.x * d.x + d.z * d.z
+            };
+            let resting = &self.resting;
+            self.candidates
+                .extend(self.background.iter().copied().filter(|&i| {
+                    self.origins
+                        .iter()
+                        .all(|&o| distance(resting[i].0, o) > outer_sq)
+                }));
+            let radius = DVec3::splat(f64::from(cfg.prefetch_radius_m));
+            for &o in &self.origins {
+                let min = chunk_coord(o - radius, cfg.chunk_size_m);
+                let max = chunk_coord(o + radius, cfg.chunk_size_m);
+                for (_, row) in self.sleeping.range(min.z..=max.z) {
+                    for (_, slots) in row.range(min.x..=max.x) {
+                        // Only actors that crossed a ring need an ECS lookup.
+                        self.candidates.extend(slots.iter().copied().filter(|&i| {
+                            let (feet, background) = resting[i];
+                            distance(feet, o) <= if background { active_sq } else { outer_sq }
+                        }));
+                    }
+                }
+            }
+        }
+        self.candidates.sort_unstable();
+        self.candidates.dedup();
+        for i in 0..self.candidates.len() {
+            let slot = self.candidates[i];
+            let npc = &npcs[slot];
+            let id = npc.entity;
+            let prev = w.component::<AgentActivity>(id);
+            let was = prev.is_some_and(|a| a.active);
+            let feet = npc.mover.state.position;
+            let enabled = w.component::<AgentPolicy>(id).is_none_or(|p| p.enabled);
+            let active = enabled && w.simulation_active(feet, origin, was);
+            let ground = npc.mover.state.support;
+            if prev.is_none_or(|p| {
+                p.slot != slot || p.active != active || p.resumed || p.ground != ground
+            }) {
+                let support = match prev {
+                    Some(p) if p.ground == ground => p.support,
+                    _ => ground.and_then(|id| w.authored_cell(id)),
+                };
+                w.insert_component(
+                    id,
+                    AgentActivity {
+                        slot,
+                        active,
+                        resumed: active && !was,
+                        support,
+                        ground,
+                    },
+                );
+            }
+            if rebuild || active != was {
+                self.changed.push(id);
+            }
+            w.set_entity_sim_active(id, active);
+            if active {
+                self.awake.push(slot);
+                if self.cells[slot].is_some() {
+                    self.set_cell(slot, None);
+                    self.background.remove(&slot);
+                }
+            } else {
+                let cell = chunk_coord(feet, cfg.chunk_size_m);
+                self.set_cell(slot, enabled.then_some((cell.x, cell.z)));
+                let nearby = enabled
+                    && self.origins.iter().any(|o| {
+                        let d = feet - *o;
+                        d.x * d.x + d.z * d.z <= f64::from(cfg.prefetch_radius_m).powi(2)
+                    });
+                self.resting[slot] = (feet, nearby);
+                if nearby {
+                    self.background.insert(slot);
+                } else {
+                    self.background.remove(&slot);
+                }
+            }
+        }
+        self.cold.retain(|&i| npcs[i].uaf.palette.is_empty());
+        self.work.clear();
+        self.work.extend_from_slice(&self.awake);
+        if !self.cold.is_empty() {
+            self.work.extend_from_slice(&self.cold);
+            self.work.sort_unstable();
+            self.work.dedup();
+        }
+        self.counts = AgentCounts {
+            active: self.awake.len(),
+            reduced: 0,
+            background: self.background.len(),
+            dormant: self.size - self.awake.len() - self.background.len(),
+            checked: self.candidates.len(),
+            cold: self.cold.len(),
+            background_ticks: 0,
+        };
+        self.tick = w.change_tick();
+    }
+    pub fn tick_background(&mut self, npcs: &mut [NpcAgent], elapsed_s: f32, dt: f32) {
+        self.background_time += dt;
+        if self.background_time < 0.25 {
+            return;
+        }
+        let delta = std::mem::take(&mut self.background_time);
+        for &i in &self.background {
+            let npc = &mut npcs[i];
+            npc.behavior
+                .background(npc.mover.state.position, elapsed_s, delta);
+        }
+        self.counts.background_ticks = self.background.len();
+    }
+    pub fn reduced(&mut self) {
+        self.counts.active -= 1;
+        self.counts.reduced += 1;
+    }
+}
+
+// Sorted slots yield disjoint mutable references without visiting gaps or
+// changing the order of Mover output, warps and physics commands.
+pub(crate) fn selected_mut<'a: 's, 's, T>(
+    values: &'a mut [T],
+    slots: impl Iterator<Item = usize> + 's,
+) -> impl Iterator<Item = (usize, &'a mut T)> + 's {
+    let mut remaining = values.iter_mut();
+    let mut next = 0;
+    slots.map(move |slot| {
+        let value = remaining
+            .nth(slot.checked_sub(next).expect("agent slots must increase"))
+            .expect("invalid agent slot");
+        next = slot + 1;
+        (slot, value)
+    })
+}

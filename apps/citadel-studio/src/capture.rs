@@ -508,7 +508,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
         &cel,
         [0.; 2],
     );
-    let actor = engine.npcs[0].entity;
+    let actor = engine.npcs()[0].entity;
     let mut events = [0usize; 6];
     let mut max_joints = 0;
     let mut refits = 0;
@@ -550,7 +550,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
         engine.step_frame(cam.clone(), 1. / 30., false, None, cel.phase)?;
     }
     let blocked: Vec<_> = engine
-        .npcs
+        .npcs()
         .iter()
         .enumerate()
         .filter_map(|(index, npc)| {
@@ -585,7 +585,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
             if active { 3 } else { 2 }
         );
         assert_eq!(engine.world.query::<BoneCollider>().count(), 2);
-        assert_eq!(engine.npcs.len(), 36);
+        assert_eq!(engine.npcs().len(), 36);
         assert!(
             engine
                 .agent(actor)

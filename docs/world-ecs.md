@@ -75,7 +75,16 @@ fn install(scene: &mut SceneBuilder<'_>) {
 
 ## 人群更新与快照复用
 
-`AgentPolicy.enabled` 允许停用控制器。`max_pose_hz` 限制非关键姿态，跳跃、受击等关键状态优先。`parallel_safe` 仅供不依赖其他角色更新顺序的行为使用。可变的 Mover 和 UAF 实例仍位于运行时连续池，组件保存激活决策和可校验的池下标。
+[AgentSets](../crates/engine-runtime/src/simulation/agents.rs) 在模拟前维护角色池的有序工作列表。首次建立、池长度变化、角色退役或移除日志溢出时修复槽号和外观归属。平时只复查正在模拟的角色、改变策略的角色、收到物理活动通知的角色和跨越距离带的休眠角色。休眠索引使用 XZ 网格和冻结时的位置。模拟中心移动时先检查格子与距离，瞬移时还检查旧后台集合。`checked` 只统计进入 ECS 复查的数量。
+
+| 活动状态 | Mover 与物理 | 动画及行为 |
+| --- | --- | --- |
+| Active | 等待支撑碰撞快照就绪后正常移动，胶囊和骨骼体激活 | 逐帧姿态或等待可用的查询数据 |
+| Reduced | 与 Active 相同 | 投影高度和 `AgentPolicy.max_pose_hz` 限制姿态求值，过渡和关键动作可立即刷新。每帧仍执行图更新与插值。 |
+| Background | 保留位置和速度，撤销碰撞体 | 在预取范围内按模拟时间约 4 Hz 调用 `AgentBehavior::background`。默认空操作，游戏可在行为对象中更新计划。 |
+| Dormant | 撤销碰撞体 | 超出范围或 `enabled=false`，冻结姿态与行为 |
+
+`EngineRuntime::npcs()` 提供只读切片，`agent(id)` 校验代次和槽号。调度时按槽位有序借用互斥的控制器和 UAF 实例，首帧无姿态的远处角色单独补一次显示姿态。显示阶段还会为所有有姿态的角色打包蒙皮切片。骨骼绑定变化时重建归属，否则按角色活动变化与物理事件同步。`agent_counts()` 可读取各层数量，Highpass 的 `Agent sets` 行输出各层及复查、冷启动和后台更新的帧均值。
 
 [RenderWorld](../crates/engine-render-core/src/snapshot/extract.rs) 持有独立的 `RenderComponent` 游标和静态页。新增、修改和移除只使关联块重新提取。可见性、网格和材质变化会中断运动历史，已有覆盖的染色与投影变化保留历史。显式网格优先于组合体。灯光独立打包，隐藏外观不会自动关灯。
 

@@ -306,48 +306,9 @@ pub(crate) fn bind_agent(world: &mut World, id: EntityId, slot: usize) -> bool {
 /// Owned attachments are retired with the owner's generation. Ordinary scene graph
 /// children remain independent and may be reparented.
 pub struct AgentPart(pub EntityId);
-pub(crate) fn update_agents(world: &mut World, npcs: &mut Vec<NpcAgent>, origin: DVec3) {
-    let retired: Vec<_> = world
-        .query::<AgentPart>()
-        .filter_map(|(id, part)| (!world.is_alive(part.0)).then_some(id))
-        .collect();
-    for id in retired {
-        world.despawn(id);
-    }
-    npcs.retain(|npc| world.is_alive(npc.entity));
-    for (slot, npc) in npcs.iter().enumerate() {
-        let id = npc.entity;
-        let previous = world.component::<AgentActivity>(id);
-        let was_active = previous.is_some_and(|p| p.active);
-        let feet = npc.mover.state.position;
-        let active = world.component::<AgentPolicy>(id).is_none_or(|p| p.enabled)
-            && world.simulation_active(feet, origin, was_active);
-        let changed = previous.is_none() || active != was_active;
-        let resumed = active && !was_active;
-        let ground = npc.mover.state.support;
-        let update =
-            changed || previous.is_some_and(|p| p.slot != slot || p.resumed || p.ground != ground);
-        if update {
-            let support = match previous {
-                Some(p) if p.ground == ground => p.support,
-                _ => ground.and_then(|id| world.authored_cell(id)),
-            };
-            world.insert_component(
-                id,
-                AgentActivity {
-                    slot,
-                    active,
-                    resumed,
-                    support,
-                    ground,
-                },
-            );
-        }
-        // The authored cell may have toggled while this actor stayed in range.
-        // The setter skips unchanged tags and leaves the block version intact.
-        world.set_entity_sim_active(id, active);
-    }
-}
+mod agents;
+pub use agents::AgentCounts;
+pub(crate) use agents::{AgentSets, selected_mut};
 
 #[cfg(test)]
 mod tests {
@@ -365,6 +326,69 @@ mod tests {
         fn update(&mut self, _: AgentUpdate<'_>) -> AgentMotion {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 4)?;
+        let mut sets = AgentSets::default();
+        let mut agents = Vec::new();
+        for n in 0..2048 {
+            let feet = DVec3::X * (1000. * n as f64);
+            let id = w.spawn(EntitySpawnDesc {
+                world_position: feet,
+                tags: EntityTags::PERSISTENT,
+                ..Default::default()
+            })?;
+            bind_agent(&mut w, id, n);
+            let mut uaf = UafInstance::new(id, 1, 0., false);
+            uaf.palette.push(glam::Mat4::IDENTITY);
+            agents.push(NpcAgent {
+                entity: id,
+                mover: MoverComponent::new(id, feet, Quat::IDENTITY),
+                uaf,
+                mesh_root_rot: Quat::IDENTITY,
+                behavior: Box::new(Idle),
+                warp_targets: vec![],
+            });
+        }
+        let id = agents[0].entity;
+        let other = agents[2047].entity;
+        let child = w.spawn(Default::default())?;
+        w.insert_component(child, AgentPart(id));
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
+        assert_eq!(sets.work, [0]);
+        assert_eq!(sets.counts.checked, 1);
+        w.set_simulation_origins(&[agents[2047].mover.state.position])?;
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
+        assert_eq!(sets.work, [0, 2047]);
+        w.insert_component(
+            other,
+            AgentPolicy {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
+        assert_eq!(sets.work, [0]);
+        w.remove_component::<AgentPolicy>(other);
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
+        assert_eq!(sets.work, [0, 2047]);
+        let mid = (w.config().active_radius_m + w.config().prefetch_radius_m) * 0.5;
+        sets.refresh(&mut w, &mut agents, DVec3::X * mid as f64);
+        assert_eq!(sets.counts.background, 1);
+        sets.tick_background(&mut agents, 0.25, 0.25);
+        assert_eq!(sets.counts.background_ticks, 1);
+        w.despawn(id);
+        let replacement = w.spawn(Default::default())?;
+        assert_eq!(id.index, replacement.index);
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
+        assert!(!w.is_alive(child));
+        assert!(w.is_alive(replacement));
+        assert_eq!(sets.work, [2046]);
+        assert_eq!(w.component::<AgentActivity>(other).unwrap().slot, 2046);
+        Ok(())
     }
 
     #[test]
@@ -412,11 +436,12 @@ mod tests {
         };
         let flags = EntityTags::UAF_ACTIVE | EntityTags::PHYSICS_ACTIVE;
 
+        let mut sets = AgentSets::default();
         // A cold, distant actor must not enter the solver for one frame.
-        update_agents(&mut w, &mut agents, DVec3::Z * 500.);
+        sets.refresh(&mut w, &mut agents, DVec3::Z * 500.);
         assert!(!w.component::<AgentActivity>(id).unwrap().active);
         assert!(submit(&mut w, 0).spawn_bodies.is_empty());
-        update_agents(&mut w, &mut agents, DVec3::ZERO);
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert_eq!(submit(&mut w, 1).spawn_bodies.len(), 1);
         assert!(w.get_row(id).unwrap().tags.contains(flags));
         agents[0].uaf.palette.push(glam::Mat4::IDENTITY);
@@ -425,7 +450,7 @@ mod tests {
         agents[0].mover.state.position = feet;
         agents[0].mover.state.velocity = Vec3::X;
         w.set_world_transform(id, feet, Quat::IDENTITY, None);
-        update_agents(&mut w, &mut agents, DVec3::ZERO);
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert!(!w.get_row(id).unwrap().tags.intersects(flags));
         assert_eq!(submit(&mut w, 0).remove_bodies, vec![id]);
         assert_eq!(w.world_position(id), Some(feet));
@@ -437,23 +462,23 @@ mod tests {
                 max_pose_hz: 10.,
             },
         );
-        update_agents(&mut w, &mut agents, DVec3::ZERO);
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert!(!w.component::<AgentActivity>(id).unwrap().active);
         let policy = w.component_mut::<AgentPolicy>(id).unwrap();
         assert_eq!(policy.interval(0., false), 0.1);
         assert_eq!(policy.interval(0.1, true), 0.);
         policy.enabled = true;
-        update_agents(&mut w, &mut agents, DVec3::ZERO);
+        sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert!(w.component::<AgentActivity>(id).unwrap().resumed);
         let resumed = submit(&mut w, 1);
         assert_eq!(resumed.spawn_bodies[0].position, pos);
         assert_eq!(agents[0].mover.state.velocity, Vec3::X);
         assert_eq!(resumed.trigger_zones, vec![(id, Vec3::Y)]);
-        update_agents(&mut w, &mut agents, feet);
+        sets.refresh(&mut w, &mut agents, feet);
         assert!(!w.component::<AgentActivity>(id).unwrap().resumed);
         assert!(submit(&mut w, 1).spawn_bodies.is_empty());
         w.despawn(id);
-        update_agents(&mut w, &mut agents, feet);
+        sets.refresh(&mut w, &mut agents, feet);
         assert!(agents.is_empty());
         assert_eq!(submit(&mut w, 0).remove_bodies, vec![id]);
         Ok(())

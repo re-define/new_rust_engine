@@ -24,7 +24,53 @@ pub(crate) struct PhysicalPose {
     displayed: Vec<Mat4>,
     pub previous: Vec<Mat4>,
 }
-pub(crate) fn reconcile(world: &mut World, poses: &mut HashMap<EntityId, PhysicalPose>) {
+pub(crate) fn reconcile(
+    world: &mut World,
+    poses: &mut HashMap<EntityId, PhysicalPose>,
+    tick: &mut u64,
+    changed: &[EntityId],
+) {
+    let since = *tick;
+    *tick = world.change_tick();
+    // A membership change can affect joint ownership. Otherwise visit only
+    // bodies whose owner changed activity or received a residency event.
+    let rebuild = world.query_changed::<BoneCollider>(since).next().is_some()
+        || world
+            .removed_since::<BoneCollider>(since)
+            .is_none_or(|mut it| it.next().is_some())
+        || world
+            .removed_since::<AgentActivity>(since)
+            .is_none_or(|mut it| it.next().is_some());
+    if !rebuild {
+        if poses.is_empty() {
+            return;
+        }
+        let mut owners = std::collections::BTreeSet::new();
+        for &owner in changed {
+            if poses.contains_key(&owner) {
+                owners.insert(owner.to_u64());
+            }
+        }
+        for id in world.simulation_changes() {
+            if let Some(b) = world.component::<BoneCollider>(id) {
+                owners.insert(b.owner.to_u64());
+            }
+        }
+        if owners.is_empty() {
+            return;
+        }
+        for raw in owners {
+            let id = EntityId::from_u64(raw);
+            if let Some(pose) = poses.get(&id)
+                && let Some(active) = world.component::<AgentActivity>(id).map(|a| a.active)
+            {
+                for &(body, _) in &pose.bindings {
+                    world.set_entity_sim_active(body, active);
+                }
+            }
+        }
+        return;
+    }
     for state in poses.values_mut() {
         state.bindings.clear();
     }

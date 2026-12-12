@@ -51,7 +51,7 @@ pub(super) fn run_interactive_studio(
                 engine.render_thread.device_name,
                 scene.label(),
                 engine.world.last_streaming_stats.total_entities,
-                engine.npcs.len(),
+                engine.npcs().len(),
             );
             let mut controller = CameraController::new((init_eye, init_target), scene.camera().fly_speed);
             let mut frame_idx = 0u32;

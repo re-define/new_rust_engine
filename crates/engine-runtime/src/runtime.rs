@@ -90,12 +90,14 @@ struct ActorInput {
 #[derive(Default)]
 struct AnimationScratch {
     physical: HashMap<EntityId, crate::physical::PhysicalPose>,
+    binding_tick: u64,
     contact_impulses: HashMap<EntityId, f32>,
     inputs: Vec<ActorInput>,
     warps: Vec<WarpTarget>,
     children: Vec<EntityId>,
     current: HashMap<EntityId, (u32, u32)>,
     previous: HashMap<EntityId, (u32, u32)>,
+    palette_capacity: usize,
     rigs: HashMap<AssetId, RigBinding>,
     revision: u64,
 }
@@ -127,6 +129,9 @@ pub trait AgentBehavior: Send + Sync {
     fn parallel_safe(&self) -> bool {
         false
     }
+    /// Low-rate planning for actors outside simulation. This callback has no
+    /// mutable access to the Mover or to physics.
+    fn background(&mut self, _feet: DVec3, _elapsed_s: f32, _dt: f32) {}
     fn update(&mut self, agent: AgentUpdate<'_>) -> AgentMotion;
 }
 
@@ -275,7 +280,8 @@ pub struct EngineRuntime {
     pub respawn_policy: Option<RespawnPolicy>,
     pub frame_index: u64,
     pub elapsed_s: f32,
-    pub npcs: Vec<NpcAgent>,
+    pub(crate) npcs: Vec<NpcAgent>,
+    agents: simulation::AgentSets,
     pub systems: Schedule,
     fixed_clock: FixedClock,
     pub motion_bank: Option<Arc<MotionBank>>,
@@ -373,6 +379,7 @@ impl EngineRuntime {
             frame_index: 0,
             elapsed_s: 0.0,
             npcs: Vec::new(),
+            agents: Default::default(),
             fixed_clock: FixedClock::default(),
             systems: {
                 let mut systems = Schedule::default();
@@ -488,6 +495,12 @@ impl EngineRuntime {
 
     pub fn physics_output(&self) -> &PhysicsOutputBuffer {
         &self.last_physics_output
+    }
+    pub fn npcs(&self) -> &[NpcAgent] {
+        &self.npcs
+    }
+    pub fn agent_counts(&self) -> crate::AgentCounts {
+        self.agents.counts
     }
     pub fn agent(&self, id: EntityId) -> Option<&NpcAgent> {
         let a = self
@@ -611,8 +624,14 @@ impl EngineRuntime {
                 )?;
             }
         }
-        simulation::update_agents(&mut self.world, &mut self.npcs, cam_pos);
-        crate::physical::reconcile(&mut self.world, &mut anim.physical);
+        self.agents
+            .refresh(&mut self.world, &mut self.npcs, cam_pos);
+        crate::physical::reconcile(
+            &mut self.world,
+            &mut anim.physical,
+            &mut anim.binding_tick,
+            &self.agents.changed,
+        );
         self.bodies.sync(
             &mut self.world,
             &self.assets,
@@ -645,8 +664,11 @@ impl EngineRuntime {
         let phys_query = self.last_physics_output.query_snapshot.as_deref();
         let t_now = self.elapsed_s;
         let mut active_npc_count = 0_u32;
-        let mut controllers = Vec::with_capacity(self.npcs.len());
-        for (npc_idx, npc) in self.npcs.iter_mut().enumerate() {
+        self.agents.tick_background(&mut self.npcs, t_now, dt);
+        let mut controllers = Vec::with_capacity(self.agents.work.len());
+        for (npc_idx, npc) in
+            simulation::selected_mut(&mut self.npcs, self.agents.work.iter().copied())
+        {
             let Some(activity) = self.world.component::<AgentActivity>(npc.entity) else {
                 continue;
             };
@@ -816,17 +838,21 @@ impl EngineRuntime {
                 || impact_now > 2.0
                 || npc.uaf.last_root_motion.ignore_obstacles;
             let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;
+            let interval = self
+                .world
+                .component::<crate::AgentPolicy>(npc.entity)
+                .copied()
+                .unwrap_or_default()
+                .interval(pose_interval(projected, critical), critical);
+            if interval > 0. {
+                self.agents.reduced();
+            }
             anim.inputs.push(ActorInput {
                 index: npc_idx,
                 skeleton,
                 prediction,
                 targets: first..anim.warps.len(),
-                interval: self
-                    .world
-                    .component::<crate::AgentPolicy>(npc.entity)
-                    .copied()
-                    .unwrap_or_default()
-                    .interval(pose_interval(projected, critical), critical),
+                interval,
                 reset,
                 physics,
             });
@@ -836,7 +862,7 @@ impl EngineRuntime {
         let start = Instant::now();
         self.systems
             .run_phase(Phase::Animation, &mut self.world, ctx, &self.workers)?;
-        let palette_size = self.npcs.iter().map(|n| n.uaf.palette.len()).sum::<usize>() * 2;
+        let palette_size = anim.palette_capacity;
         // Keep both foliage palettes at fixed offsets before character data.
         // Keep the actual wind pose, including the previous wind strength.
         let foliage = self
@@ -869,11 +895,9 @@ impl EngineRuntime {
         let entity_prev_skin_slices = &mut anim.previous;
         let entity_skin_slices = &mut anim.current;
         let mut jobs = Vec::with_capacity(anim.inputs.len());
-        let mut inputs = anim.inputs.iter().peekable();
-        for (index, npc) in self.npcs.iter_mut().enumerate() {
-            let Some(input) = inputs.next_if(|a| a.index == index) else {
-                continue;
-            };
+        let selected =
+            simulation::selected_mut(&mut self.npcs, anim.inputs.iter().map(|a| a.index));
+        for (input, (_, npc)) in anim.inputs.iter().zip(selected) {
             let Some(rig) = anim.rigs.get(&input.skeleton) else {
                 continue;
             };
@@ -951,6 +975,7 @@ impl EngineRuntime {
             }
         }
 
+        anim.palette_capacity = skin_matrices.len() - foliage_size;
         if !anim.physical.is_empty() {
             for &(id, pos, rot) in &phys_in.kinematic_targets {
                 if self.world.component::<crate::BoneCollider>(id).is_some() {
@@ -1278,6 +1303,9 @@ mod controller_tests {
         fn parallel_safe(&self) -> bool {
             self.parallel
         }
+        /// Low-rate planning for actors outside simulation. This callback has no
+        /// mutable access to the Mover or to physics.
+        fn background(&mut self, _feet: DVec3, _elapsed_s: f32, _dt: f32) {}
         fn update(&mut self, agent: AgentUpdate<'_>) -> AgentMotion {
             assert_eq!(thread::current().id() != self.caller, self.expect_worker);
             AgentMotion {

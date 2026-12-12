@@ -242,6 +242,15 @@ impl World {
         self.activity.active_foliage_count > 0
     }
 
+    /// Non-consuming view for agent and bone scheduling before body reconciliation.
+    pub fn simulation_changes(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.activity
+            .entered_active_physics
+            .iter()
+            .chain(&self.activity.exited_active_physics)
+            .copied()
+    }
+
     /// Drain streaming physics lifecycle events (`entered_active_sim`, `exited_active_sim`) emitted
     /// by `update_streaming` / `unload_chunk` so `EngineRuntime` automatically synchronizes `PhysicsThread`!
     pub fn take_streaming_physics_events(&mut self) -> (Vec<EntityId>, Vec<EntityId>) {

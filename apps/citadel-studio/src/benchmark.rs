@@ -31,7 +31,7 @@ pub(super) fn run_benchmark(
         width,
         height,
         engine.world.last_streaming_stats.total_entities,
-        engine.npcs.len(),
+        engine.npcs().len(),
         engine.world.arena().used_blocks_count(),
         engine.world.arena().total_blocks(),
     );
@@ -86,6 +86,7 @@ pub(super) fn run_benchmark(
     let t0 = Instant::now();
     let mut stages = [const { Vec::new() }; 8];
     let mut poses = 0u64;
+    let mut agents = [0usize; 7];
     let mut pages = [0_usize; 4];
     let (mut reused, mut prepared, mut max_deferred) = (0u64, 0u64, 0u32);
     let mut sum_gt = 0.0f64;
@@ -137,9 +138,9 @@ pub(super) fn run_benchmark(
     let mut last_voxel_foliage = 0u32;
 
     // Track actors entering each graph state, independent of pose LOD/cadence.
-    let mut visited = vec![0u16; engine.npcs.len()];
+    let mut visited = vec![0u16; engine.npcs().len()];
     let mut revisions: Vec<_> = engine
-        .npcs
+        .npcs()
         .iter()
         .map(|a| a.uaf.last_evaluation.revision)
         .collect();
@@ -168,7 +169,7 @@ pub(super) fn run_benchmark(
         if let Some(report) = &mut report {
             report.collect()?;
         }
-        for ((mask, revision), actor) in visited.iter_mut().zip(&mut revisions).zip(&engine.npcs) {
+        for ((mask, revision), actor) in visited.iter_mut().zip(&mut revisions).zip(engine.npcs()) {
             let stats = actor.uaf.last_evaluation;
             if stats.revision != *revision {
                 *revision = stats.revision;
@@ -206,6 +207,18 @@ pub(super) fn run_benchmark(
         sum_contacts += out.contacts_this_frame as u64;
         poses += engine.evaluated_poses as u64;
         reused += engine.extraction_cache.reused_items as u64;
+        let a = engine.agent_counts();
+        for (sum, v) in agents.iter_mut().zip([
+            a.active,
+            a.reduced,
+            a.background,
+            a.dormant,
+            a.checked,
+            a.cold,
+            a.background_ticks,
+        ]) {
+            *sum += v;
+        }
         let stats = engine.extraction_cache.render_world.stats();
         for (sum, value) in
             pages
@@ -301,6 +314,10 @@ pub(super) fn run_benchmark(
             visited.len()
         );
     }
+    println!(
+        "Agent sets      : full/reduced/background/dormant, checked/cold/background ticks per frame {:.1?}",
+        agents.map(|v| v as f64 / frames as f64)
+    );
     println!(
         "World cache     : Static items reused {}/f | async chunks {prepared} | peak deferred {max_deferred} | pending {}",
         reused / frames as u64,
