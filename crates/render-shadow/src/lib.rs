@@ -40,8 +40,9 @@ struct ShadowCullPush {
     retry: u32,
     tags_bda: u64,
     stats_bda: u64,
+    wanted_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<ShadowCullPush>() == 112);
+const _: () = assert!(std::mem::size_of::<ShadowCullPush>() == 120);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -545,6 +546,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 retry: 0,
                 tags_bda: env.gpu_scene.vsm_tags_buf.device_address,
                 stats_bda: fb.feedback_buf.device_address,
+                wanted_bda: fb.vsm_wanted_buf.device_address,
             };
             let feedback = rdg.track_buffer(fb.geom_feedback_buf.handle);
             let used = rdg.track_buffer(fb.geom_page_used_bits_buf.handle);
@@ -581,11 +583,13 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                     vec![
                         (inst_buf, RdgBufferUsage::ComputeStorageRead),
                         (vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead),
+                        (vsm_wanted_buf, RdgBufferUsage::ComputeStorageRead),
                         (sh_near_cl_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         (sh_far_cl_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         (sh_near_brk_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         (sh_far_brk_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         (c_args_buf, usage),
+                        (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         (feedback, RdgBufferUsage::ComputeStorageReadWrite),
                         (used, RdgBufferUsage::ComputeStorageReadWrite),
                     ],

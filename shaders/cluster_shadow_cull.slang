@@ -18,6 +18,7 @@ struct ShadowCullPush {
     uint retry;
     uint64_t tags_bda;
     uint64_t stats_bda;
+    uint64_t wanted_bda;
 };
 [[vk::push_constant]] ConstantBuffer<ShadowCullPush> pc;
 
@@ -29,8 +30,6 @@ void emitShadowCluster(
     uint level,
     uint* args,
     inout uint local_shadow_tris,
-    inout uint local_near_cnt,
-    inout uint local_far_cnt,
     inout uint local_shadow_bricks
 ) {
     bool is_near = level < VSM_LEVELS;
@@ -64,10 +63,29 @@ void emitShadowCluster(
             ((uint2*)dst_bda)[s] = packShadowTriangleJob(inst_idx, mid, level, part_slot);
             publishMeshIndirect(args + args_base, s);
             local_shadow_tris += m.triangle_count;
-            if (is_near) local_near_cnt += 1u;
-            else local_far_cnt += 1u;
         }
     }
+}
+
+// Orthographic projection keeps the footprint of a caster on the same
+// light rays regardless of its depth. Inflate for receiver normal bias,
+// PCF and bilinear filtering, then intersect complete rows of tile bits.
+bool touchesFarReceiver(GpuCamera cam, float3 center, float radius) {
+    float2 uv = mul(cam.shadow_view_proj_far, float4(center, 1.0)).xy * 0.5 + 0.5;
+    float pad = (radius + FAR_BIAS_MAX) / (2.0 * cam.shadow_cascade_params.y)
+              + (FAR_PCF_RADIUS + 1.0) / float(FAR_SHADOW_RES);
+    if (any(uv + pad < 0.0) || any(uv - pad > 1.0)) return false;
+    uint2 lo = farReceiverTile(uv - pad);
+    uint2 hi = farReceiverTile(uv + pad);
+    uint* mask = ((uint*)pc.wanted_bda) + VSM_MASK_WORDS;
+    for (uint w = lo.x >> 5u; w <= (hi.x >> 5u); ++w) {
+        uint left = max(lo.x, w * 32u) - w * 32u;
+        uint right = min(hi.x - w * 32u, 31u);
+        uint columns = (0xffffffffu << left) & (0xffffffffu >> (31u - right));
+        for (uint y = lo.y; y <= hi.y; ++y)
+            if ((mask[y * (FAR_RECEIVER_SIDE / 32u) + w] & columns) != 0u) return true;
+    }
+    return false;
 }
 
 uint64_t coverage(GpuCamera cam, GpuVsmFrame f, uint level, float3 center, float radius) {
@@ -85,6 +103,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
     uint level = tid.y;
     if (idx >= pc.instance_count) return;
+    uint* args = (uint*)pc.cluster_args_bda;
+    // Remap a far-only retry to one workgroup row. A near-only retry
+    // dispatches only the clipmaps. The other queues remain untouched.
+    if (pc.retry != 0u && args[143] == 2u) level = VSM_LEVELS;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
     bool far = level == VSM_LEVELS;
     if (instIsTombstone(inst) || (instFlags(inst) & (far ? INST_FLAG_CAST_SHADOW_FAR : INST_FLAG_CAST_SHADOW_NEAR)) == 0u) return;
@@ -104,11 +126,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         threshold = 1e25;
     }
     float radius = max(inst.bounds_sphere.w, 0.5) + 0.75;
-    uint64_t objectPages = coverage(cam, f, level, instBoundsCenterRel(inst, cam), radius);
-    if ((objectPages & wanted) == 0ull) return;
+    float3 objectCenter = instBoundsCenterRel(inst, cam);
+    if (far) {
+        if (!touchesFarReceiver(cam, objectCenter, radius)) return;
+    } else if ((coverage(cam, f, level, objectCenter, radius) & wanted) == 0ull) return;
 
-    uint* args = (uint*)pc.cluster_args_bda;
-    uint tris = 0u, nearCount = 0u, farCount = 0u, bricks = 0u;
+    uint tris = 0u, bricks = 0u;
     for (uint part = 0u; part < max(1u, inst.assembly_transform_count); ++part) {
         uint partSlot = inst.assembly_transform_count == 0u ? ASSEMBLY_PART_NONE : inst.assembly_transform_offset + part;
         GpuMeshTableEntry mesh;
@@ -160,26 +183,25 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                     emitGeomPageRequest(cam, asset.runtime_asset_id, m.flags >> 16u, error / threshold, true);
                 // Cached pages still keep their geometry hot and can request a finer cut.
                 if ((clusterPages & dirty) != 0ull)
-                    emitShadowCluster(idx, packed, partSlot, m, level, args, tris, nearCount, farCount, bricks);
+                    emitShadowCluster(idx, packed, partSlot, m, level, args, tris, bricks);
             }
             if (used) markGeomPageUsed(cam, group.resident_page_cluster);
         }
     }
     tris = WaveActiveSum(tris);
-    nearCount = WaveActiveSum(nearCount);
-    farCount = WaveActiveSum(farCount);
     bricks = WaveActiveSum(bricks);
     if (WaveIsFirstLane()) {
-        InterlockedAdd(args[CARGS_STAT_SHADOW_TRIS], tris);
-        InterlockedAdd(args[CARGS_STAT_SHADOW_NEAR_CL], nearCount);
-        InterlockedAdd(args[CARGS_STAT_SHADOW_FAR_CL], farCount);
-        InterlockedAdd(args[CARGS_STAT_SHADOW_BRICKS], bricks);
+        // Per-view scratch in the cleared feedback packet. Do not charge
+        // retired work to a successfully retried frame.
+        uint* stats = (uint*)pc.stats_bda;
+        InterlockedAdd(stats[18u + uint(far)], tris);
+        InterlockedAdd(stats[20u + uint(far)], bricks);
     }
 }
 
 // A truncated queue must never be rendered or left in the static cache.
-// Retire the first cut as a unit. Retry indirectly with root geometry and
-// reject a whole view if even its root cut does not fit.
+// Retire the two queues of an affected view as a unit. Retry that view
+// with root geometry and reject it only if even its root cut does not fit.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_check(uint lane : SV_GroupIndex) {
@@ -203,7 +225,7 @@ void cs_check(uint lane : SV_GroupIndex) {
             stats[15] = pc.max_shadow_brick_jobs;
             stats[16] = pc.max_shadow_clusters;
             args[140] = overflow == 0u ? 0u : (pc.instance_count + 63u) / 64u;
-            args[141] = 6u;
+            args[141] = ((overflow & 1u) != 0u ? VSM_LEVELS : 0u) + (overflow >> 1u);
             args[142] = 1u;
             args[143] = overflow;
         } else {
@@ -211,7 +233,7 @@ void cs_check(uint lane : SV_GroupIndex) {
         }
         if (overflow != 0u) {
             [unroll] for (uint i = 0u; i < 4u; ++i) {
-                bool affected = pc.retry == 0u || (overflow & (1u << (i & 1u))) != 0u;
+                bool affected = (overflow & (1u << (i & 1u))) != 0u;
                 if (affected) {
                     args[bases[i]] = 0u;
                     args[bases[i] + 1u] = 0u;
@@ -219,22 +241,23 @@ void cs_check(uint lane : SV_GroupIndex) {
                     if (pc.retry == 0u) args[bases[i] + 3u] = 0u;
                 }
             }
-            if (pc.retry == 0u) {
-                args[CARGS_STAT_SHADOW_TRIS] = 0u;
-                args[CARGS_STAT_SHADOW_NEAR_CL] = 0u;
-                args[CARGS_STAT_SHADOW_FAR_CL] = 0u;
-                args[CARGS_STAT_SHADOW_BRICKS] = 0u;
-            }
+            if ((overflow & 1u) != 0u) { stats[18] = 0u; stats[20] = 0u; }
+            if ((overflow & 2u) != 0u) { stats[19] = 0u; stats[21] = 0u; }
         }
+        args[CARGS_STAT_SHADOW_TRIS] = stats[18] + stats[19];
+        args[CARGS_STAT_SHADOW_BRICKS] = stats[20] + stats[21];
+        args[CARGS_STAT_SHADOW_NEAR_CL] = (overflow & 1u) != 0u ? 0u : args[CARGS_SHADOW_NEAR_TRI + 3u];
+        args[CARGS_STAT_SHADOW_FAR_CL] = (overflow & 2u) != 0u ? 0u : args[CARGS_SHADOW_FAR_TRI + 3u];
     }
-    if (overflow == 0u) return;
+    // Only a near retry changes the projection cut of cached VSM pages.
+    if ((overflow & 1u) == 0u) return;
     uint* mapping = (uint*)pc.mapping_bda;
     int4* tags = (int4*)pc.tags_bda;
     for (uint id = lane; id < VSM_TOTAL_PAGES; id += 64u) {
         uint entry = mapping[id];
         if (pc.retry == 0u && (entry & VSM_WRITE_STATIC) != 0u)
             tags[(entry & 0xffffu) - 1u].z = 0;
-        if (pc.retry != 0u && (overflow & 1u) != 0u)
+        if (pc.retry != 0u)
             mapping[id] = 0u;
     }
 }

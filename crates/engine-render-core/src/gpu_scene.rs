@@ -835,9 +835,9 @@ impl FrameRenderTargets {
         )?;
         let shadow_map_far = GpuImage::new_2d(
             Arc::clone(&device),
-            "ShadowMap_Far_2048",
-            2048,
-            2048,
+            "ShadowMap_Far",
+            crate::layout::FAR_SHADOW_RES,
+            crate::layout::FAR_SHADOW_RES,
             vk::Format::D32_SFLOAT,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::DEPTH,
@@ -1914,7 +1914,9 @@ impl GpuSceneCache {
                 vsm_wanted_buf: GpuBuffer::new(
                     Arc::clone(&device),
                     &format!("VsmWanted_{slot}"),
-                    40,
+                    // 64 virtual pages per level followed by fallback receiver tiles.
+                    crate::layout::VSM_PAGE_WIDTHS.len() as u64 * 8
+                        + u64::from(crate::layout::FAR_RECEIVER_SIDE).pow(2) / 8,
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                     MemoryLocation::GpuOnly,
                 )?,

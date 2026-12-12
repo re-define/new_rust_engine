@@ -1283,7 +1283,16 @@ void publishComputeIndirect(uint* args, uint slot, uint group_size) {
 // =============================================================================
 static const uint VSM_GRID_SIDE = 8u;
 static const uint VSM_PAGE_TEXELS = 128u;
-static const uint VSM_TOTAL_PAGES = 320u;
+static const uint VSM_TOTAL_PAGES = VSM_GRID_SIDE * VSM_GRID_SIDE * VSM_LEVELS;
+static const uint VSM_MASK_WORDS = VSM_TOTAL_PAGES / 32u;
+static const float FAR_BIAS_MAX = 1.35;
+static const float FAR_PCF_RADIUS = 1.85;
+static const float VSM_BIAS_MAX = 0.30;
+static const float VSM_BLEND_WIDTH = 0.9;
+
+uint2 farReceiverTile(float2 uv) {
+    return min(uint2(saturate(uv) * float(FAR_RECEIVER_SIDE)), uint2(FAR_RECEIVER_SIDE - 1u));
+}
 static const uint VSM_POOL_CAPACITY = 256u;
 static const uint VSM_POOL_TILES_X = 16u;
 

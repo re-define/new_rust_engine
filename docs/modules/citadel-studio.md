@@ -26,7 +26,9 @@
 
 基准吞吐不含录制编码成本。比较测试时固定分辨率、驱动、阴影后端、缓存状态和采样长度。切换模式后检查实际选中的算法和设备特性。
 
-先运行 `--list-scenes` 确认只发现 Highpass，再执行清单测试及 `cargo test --locked -p citadel-studio -- --ignored --test-threads=1`。两项硬件测试分别覆盖 GI 与场景生命周期。
+先运行 `--list-scenes` 确认只发现 Highpass，再执行清单测试及 `cargo test --locked -p citadel-studio -- --ignored --test-threads=1`。三项硬件测试覆盖 GI、场景生命周期和 VSM 独立重试及恢复。
+
+`--flicker-audit <目录>` 先采集场景定义的镜头，再用首个机位运行两个对照组。两组都以零时间步运行，预热 32 帧、采集 16 帧。`held_no_jitter` 关闭投影抖动，`held_jitter` 使用 8 帧 Halton 序列。查看同一机位的热图和连续两帧截图，区分静止采样噪声、边缘抖动与模拟运动。该指标没有运动补偿。
 
 ```powershell
 cargo test --locked -p citadel-studio

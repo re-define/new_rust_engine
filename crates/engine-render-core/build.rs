@@ -165,6 +165,8 @@ fn main() {
         ("VF_H", layout::FOG_TILE[1]),
         ("VF_SIDE", layout::FOG_ATLAS_SIDE),
         ("VSM_LEVELS", layout::VSM_PAGE_WIDTHS.len() as u32),
+        ("FAR_RECEIVER_SIDE", layout::FAR_RECEIVER_SIDE),
+        ("FAR_SHADOW_RES", layout::FAR_SHADOW_RES),
     ];
     let header: String = constants
         .into_iter()

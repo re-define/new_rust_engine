@@ -21,11 +21,29 @@ pub(super) fn run_flicker_audit(
     light_rig.cycle_seconds = 323.0;
     let dt = 1.0 / 30.0;
 
-    for &(label, progress, moving_sun) in light_rig.audit_shots {
+    // Match the first shot without advancing the simulation. The first
+    // control measures sampling noise alone, the second adds camera jitter.
+    let controls = light_rig
+        .audit_shots
+        .first()
+        .into_iter()
+        .flat_map(|&(_, progress, _)| {
+            [
+                ("held_no_jitter", progress, false, true, false),
+                ("held_jitter", progress, false, true, true),
+            ]
+        });
+    for (label, progress, moving_sun, held, add_jitter) in light_rig
+        .audit_shots
+        .iter()
+        .map(|&(name, t, moving)| (name, t, moving, false, true))
+        .chain(controls)
+    {
+        let dt = if held { 0.0 } else { dt };
         engine.day_cycle_enabled = moving_sun;
         let (eye, target) = scene.sample_camera(progress);
         let _ = engine.world.update_streaming(eye)?;
-        for w in 0..8 {
+        for _ in 0..if held { 32 } else { 8 } {
             let cel = light_rig.update_day_night(
                 &mut engine.world,
                 engine.hour_override,
@@ -37,7 +55,7 @@ pub(super) fn run_flicker_audit(
                 (eye, target),
                 [width, height],
                 [width, height],
-                w as f32 * dt,
+                engine.elapsed_s,
                 &cel,
                 [0.0, 0.0],
             );
@@ -52,7 +70,11 @@ pub(super) fn run_flicker_audit(
                 engine.day_cycle_enabled,
                 if moving_sun { dt } else { 0.0 },
             );
-            let offset = jitter(f, width, height);
+            let offset = if add_jitter {
+                jitter(f, width, height)
+            } else {
+                [0.; 2]
+            };
             let cam = make_camera(
                 scene.camera(),
                 (eye, target),
@@ -584,5 +606,99 @@ fn highpass_streaming_round_trip() -> Result<()> {
     assert!(parts.iter().all(|id| !engine.world.is_alive(*id)));
     assert_eq!(engine.world.query::<BoneCollider>().count(), 0);
     assert_eq!(engine.physics_output().joint_count, 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Highpass assets"]
+fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
+    use engine_render_core::modules::{RenderOptions, ShadowMode};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
+    let run = packages::StudioRun {
+        size: [641, 359],
+        npcs: 36,
+        render: RenderOptions {
+            shadow: ShadowMode::Vsm,
+            ..Default::default()
+        },
+    };
+    let (mut engine, mut lights) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    engine.synchronous_streaming = true;
+    let cel = lights.update_day_night(&mut engine.world, engine.hour_override, false, 0.);
+    let cam = make_camera(
+        scene.camera(),
+        scene.sample_camera(0.32),
+        run.size,
+        run.size,
+        0.,
+        &cel,
+        [0.; 2],
+    );
+    let mut step = |limit| -> Result<_> {
+        engine.render_config.page_budgets.shadow_job_limit = limit;
+        Ok(engine
+            .step_frame(cam.clone(), 0., true, None, cel.phase)?
+            .metrics
+            .gpu_stream)
+    };
+    // Warm up the static depth cache. Measure the split instead of hardcoding
+    // asset-dependent cluster counts. Feedback arrives after frame retirement.
+    let mut stats = step(u32::MAX)?;
+    for _ in 0..32 {
+        stats = step(u32::MAX)?;
+    }
+    let [nb, fb, nt, ft] = stats.shadow_jobs;
+    let limit = nb.max(nt).midpoint(fb.max(ft));
+    let mut isolated = false;
+    for _ in 0..12 {
+        let s = step(limit)?;
+        if !s.shadow_retried {
+            continue;
+        }
+        let [nb, fb, nt, ft] = s.shadow_jobs;
+        if nb.max(nt) <= limit && fb.max(ft) > limit && nt > 0 {
+            assert_eq!(s.shadow_near_clusters, nt);
+            assert_eq!(s.shadow_jobs_dropped[2], 0);
+            isolated = true;
+        }
+        if fb.max(ft) <= limit && nb.max(nt) > limit && ft > 0 {
+            assert_eq!(s.shadow_far_clusters, ft);
+            assert_eq!(s.shadow_jobs_dropped[3], 0);
+            isolated = true;
+        }
+    }
+    assert!(
+        isolated,
+        "no isolated retry at limit {limit}, baseline {:?}",
+        stats.shadow_jobs
+    );
+    for _ in 0..8 {
+        stats = step(1)?;
+    }
+    assert!(stats.shadow_jobs_dropped[2] > 0 && stats.shadow_jobs_dropped[3] > 0);
+    assert_eq!(
+        (stats.shadow_near_clusters, stats.shadow_far_clusters),
+        (0, 0)
+    );
+    // A static receiver can have a zero-length near queue once the
+    // missing pages have been redrawn. Check the redraw and reuse separately.
+    let mut rebuilt = false;
+    for _ in 0..12 {
+        stats = step(u32::MAX)?;
+        if !stats.shadow_retried && stats.shadow_near_clusters > 0 && stats.shadow_far_clusters > 0
+        {
+            assert_eq!(stats.shadow_jobs[2], stats.shadow_near_clusters);
+            assert_eq!(stats.shadow_jobs[3], stats.shadow_far_clusters);
+            rebuilt = true;
+        }
+    }
+    assert!(
+        rebuilt,
+        "no complete redraw after restoring shadow capacity"
+    );
+    assert!(!stats.shadow_retried);
+    assert_eq!(stats.shadow_jobs_dropped, [0; 4]);
+    assert!(stats.vsm_cache_hits > 0 && stats.shadow_far_clusters > 0);
     Ok(())
 }

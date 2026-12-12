@@ -458,7 +458,7 @@ impl CameraSnapshot {
 
         // Snap shadow focus in light-space texel grid increments (2*half / 2048) in full f64 LWC
         // precision BEFORE subtracting `self.world_pos`, preventing shadow crawl far from world origin!
-        let texel_world = (2.0 * half as f64) / 2048.0;
+        let texel_world = (2.0 * half as f64) / f64::from(crate::layout::FAR_SHADOW_RES);
         let lr_d = light_right.as_dvec3();
         let lu_d = light_up.as_dvec3();
         let l_d = l.as_dvec3();

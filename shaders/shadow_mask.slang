@@ -197,14 +197,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     // 1. Far-Horizon Cascade 1 (±720m) fallback for outer VSM ring & distant alpine peaks
     float vis_far = 1.0;
-    float bias_far = lerp(0.32, 1.35, 1.0 - ndotl);
+    float bias_far = lerp(0.32, FAR_BIAS_MAX, 1.0 - ndotl);
     float4 sc1 = mul(cam.shadow_view_proj_far, float4(rel_pos + N * bias_far, 1.0));
     float3 ndc1 = sc1.xyz / max(abs(sc1.w), 1e-5);
     float2 uv1 = ndc1.xy * 0.5 + 0.5;
     bool in_far = (uv1.x > 0.004) && (uv1.x < 0.996) && (uv1.y > 0.004) && (uv1.y < 0.996)
                   && (ndc1.z > 0.001) && (ndc1.z < 0.999);
     if (in_far) {
-        vis_far = samplePcf12(pc.shadow_map_far_slot, uv1, ndc1.z - 0.00055, rot, 1.85 * pc.inv_shadow_far_res);
+        vis_far = samplePcf12(pc.shadow_map_far_slot, uv1, ndc1.z - 0.00055, rot, FAR_PCF_RADIUS * pc.inv_shadow_far_res);
     }
 
     // 2. Continuous 5-Level Dual-Slice Cross-Page VSM + SMRT Contact-Hardening Soft Shadows!
@@ -212,7 +212,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (pc.vsm_frame_bda != 0 && pc.vsm_mapping_bda != 0 && pc.vsm_pool_slot != 0xFFFFFFFFu) {
         GpuVsmFrame f = *(GpuVsmFrame*)pc.vsm_frame_bda;
         uint* mapping = (uint*)pc.vsm_mapping_bda;
-        float3 abs_wp = rel_pos + cam.camera_world_pos.xyz + N * lerp(0.08, 0.30, 1.0 - ndotl);
+        float3 abs_wp = rel_pos + cam.camera_world_pos.xyz + N * lerp(0.08, VSM_BIAS_MAX, 1.0 - ndotl);
         float3 q_sun = mul(f.world_to_sun, float4(abs_wp, 1.0)).xyz;
         float2 offset = abs(q_sun.xy - f.view_center.xy);
         float dist_eye = max(offset.x, offset.y);
@@ -226,7 +226,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             float lvl_vis;
             if (!sampleVsmLevelSmrt(f, mapping, q_sun, l, rot, ndotl, lvl_vis)) continue;
             vsm_hit = true;
-            float w = 1.0 - smoothstep(edge - 0.9, edge, dist_eye / max(vsmPageWidth(f, l), 1.0));
+            float w = 1.0 - smoothstep(edge - VSM_BLEND_WIDTH, edge, dist_eye / max(vsmPageWidth(f, l), 1.0));
             accum += rem * w * lvl_vis;
             rem *= (1.0 - w);
             if (rem <= 0.01) break;
