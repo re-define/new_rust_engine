@@ -17,4 +17,5 @@ mp4.workspace = true
 openh264.workspace = true
 raw-window-handle.workspace = true
 scene-highpass = { path = "../../scenes/highpass" }
+serde_json.workspace = true
 scene-shared = { path = "../../scenes/shared" }

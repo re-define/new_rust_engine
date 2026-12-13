@@ -20,8 +20,38 @@ pub struct QueueBatch {
     pub signal: bool,
 }
 
+pub(super) struct Capture {
+    pub systems: GraphSnapshot,
+    images: HashMap<RdgImageId, &'static str>,
+    buffers: HashMap<RdgBufferId, &'static str>,
+}
+impl Capture {
+    pub fn new(systems: GraphSnapshot) -> Self {
+        Self {
+            systems,
+            images: HashMap::new(),
+            buffers: HashMap::new(),
+        }
+    }
+}
+
+impl GpuSystemGraph {
+    pub fn name_buffer(&mut self, handle: vk::Buffer, label: &'static str) {
+        if let Some(capture) = &mut self.capture
+            && let Some(&id) = self.buffer_lookup.get(&handle)
+        {
+            capture.buffers.insert(id, label);
+        }
+    }
+    pub fn name_image(&mut self, id: RdgImageId, label: &'static str) {
+        if let Some(capture) = &mut self.capture {
+            capture.images.insert(id, label);
+        }
+    }
+}
+
 impl GpuSystem {
-    fn describe(&self, images: &[ImageStateTrack], skipped: bool) -> GraphNode {
+    fn describe(&self, images: &[ImageStateTrack], capture: &Capture, skipped: bool) -> GraphNode {
         let op = match self.kind {
             GpuCommand::Acceleration(_) => "Acceleration",
             GpuCommand::RayQuery { .. } => "RayQuery",
@@ -61,7 +91,10 @@ impl GpuSystem {
             let (lo, hi) = a.resolved_mip_range(images[a.id.0 as usize].res.mip_levels);
             for mip in lo..hi {
                 access(
-                    format!("Image {} mip {mip}", a.id.0),
+                    match capture.images.get(&a.id) {
+                        Some(name) => format!("{name} [I{}:{mip}]", a.id.0),
+                        None => format!("Image {} mip {mip}", a.id.0),
+                    },
                     a.usage.is_write(),
                     !a.usage.is_write() || a.usage == RdgUsage::ComputeStorageReadWrite,
                 );
@@ -73,7 +106,11 @@ impl GpuSystem {
                     usage,
                     RdgBufferUsage::ComputeStorageWrite | RdgBufferUsage::TransferDst
                 );
-            access(format!("Buffer {}", id.0), usage.is_write(), read);
+            let name = match capture.buffers.get(&id) {
+                Some(name) => format!("{name} [B{}]", id.0),
+                None => format!("Buffer {}", id.0),
+            };
+            access(name, usage.is_write(), read);
         }
         node
     }
@@ -83,14 +120,20 @@ impl GpuPlan {
     pub(super) fn describe(
         &self,
         frame_index: u64,
-        systems: GraphSnapshot,
+        capture: Capture,
         images: &[ImageStateTrack],
     ) -> RenderGraphCapture {
         let mut gpu = GraphSnapshot::default();
-        gpu.nodes
-            .extend(self.systems.iter().map(|s| s.describe(images, false)));
-        gpu.nodes
-            .extend(self.culled.iter().map(|s| s.describe(images, true)));
+        gpu.nodes.extend(
+            self.systems
+                .iter()
+                .map(|s| s.describe(images, &capture, false)),
+        );
+        gpu.nodes.extend(
+            self.culled
+                .iter()
+                .map(|s| s.describe(images, &capture, true)),
+        );
         for to in 0..self.systems.len() {
             for &from in self.dependencies.predecessors(to) {
                 let a = &gpu.nodes[from];
@@ -137,9 +180,131 @@ impl GpuPlan {
             .collect();
         RenderGraphCapture {
             frame_index,
-            systems,
+            systems: capture.systems,
             gpu,
             batches,
+        }
+    }
+}
+
+impl GpuSystemGraph {
+    /// Resolve diagnostic names only when capturing a frame.
+    pub(crate) fn label_resources(
+        &mut self,
+        board: &crate::RenderBlackboard,
+        scene: &crate::GpuSceneCache,
+        slot: usize,
+    ) {
+        let targets = &scene.targets;
+        let frame = &scene.frame_bufs[slot];
+        macro_rules! images { ($($name:ident),*) => {$(self.name_image(board.$name,stringify!($name));)*} }
+        macro_rules! buffers { ($obj:ident,$($name:ident),*) => {$(self.name_buffer($obj.$name.handle,stringify!($name));)*} }
+        images!(
+            gbuf_albedo,
+            gbuf_normal,
+            depth_reverse_z,
+            motion_vectors,
+            shadow_map_far,
+            vsm_pool,
+            shadow_mask,
+            sky_transmittance,
+            sky_multiscatter,
+            sky_view,
+            sky_aerial,
+            sky_prefilter,
+            gtao_raw,
+            gtao_filtered,
+            raw_direct,
+            raw_indirect,
+            resolved_lighting,
+            vol_fog_raw,
+            vol_fog_integrated,
+            hdr_color,
+            bloom_pyramid,
+            taa_history_prev,
+            taa_history_next,
+            ldr_output
+        );
+        buffers!(
+            targets,
+            readback_rgba8,
+            vis64_buf,
+            shading_mask_buf,
+            hiz_pyramid_buf
+        );
+        buffers!(
+            scene,
+            mesh_table_buf,
+            assembly_transforms_buf,
+            instances_gpu_buf,
+            material_table_buf,
+            vsm_depth_buf,
+            vsm_tags_buf,
+            vsm_mapping_buf,
+            vsm_dirty_buf,
+            vsm_args_buf,
+            sky_sh_buf,
+            exposure_buf
+        );
+        buffers!(
+            frame,
+            camera_buf,
+            dirty_patches_buf,
+            prev_models_buf,
+            skins_gpu_buf,
+            lights_buf,
+            indirect_main_buf,
+            indirect_pass2_buf,
+            indirect_near_buf,
+            indirect_far_buf,
+            visible_main_buf,
+            visible_pass2_buf,
+            visible_near_buf,
+            visible_far_buf,
+            deferred_occ_buf,
+            vsm_frame_buf,
+            vsm_wanted_buf,
+            vsm_dynamic_mask_buf,
+            light_grid_buf,
+            feedback_buf,
+            feedback_readback_buf,
+            bvh_nodes_a_buf,
+            bvh_nodes_b_buf,
+            bvh_deferred_buf,
+            cluster_candidates_buf,
+            cluster_deferred_buf,
+            cluster_vis_pass1_buf,
+            cluster_vis_pass2_buf,
+            cluster_soft_tri_pass1_buf,
+            cluster_soft_tri_pass2_buf,
+            brick_vis_unsorted_buf,
+            brick_vis_pass1_buf,
+            brick_vis_pass2_buf,
+            brick_soft_unsorted_buf,
+            brick_soft_pass1_buf,
+            brick_soft_pass2_buf,
+            brick_depth_buckets_buf,
+            shadow_near_clusters_buf,
+            shadow_far_clusters_buf,
+            shadow_near_bricks_buf,
+            shadow_far_bricks_buf,
+            mat_pixel_list_buf,
+            mat_bin_meta_buf,
+            mat_args_buf,
+            vis_frame_buf,
+            world_surface_buf,
+            atmosphere_buf,
+            svt_feedback_buf,
+            svt_feedback_readback_buf,
+            geom_feedback_buf,
+            geom_feedback_readback_buf,
+            geom_page_used_bits_buf,
+            geom_page_used_bits_readback_buf,
+            cluster_args_buf,
+            cluster_args_readback_buf
+        );
+        for (&name, b) in targets.compute_buffers.lock().unwrap().iter() {
+            self.name_buffer(b.handle, name);
         }
     }
 }

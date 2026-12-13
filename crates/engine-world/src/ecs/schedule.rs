@@ -4,7 +4,7 @@ use super::{
     archetype::{Column, values, values_mut},
     *,
 };
-use engine_core::system_graph::{Dependencies, GraphNode, GraphSnapshot};
+use engine_core::system_graph::{AccessHistory, Dependencies, GraphNode, GraphSnapshot};
 use engine_jobs::WorkerPool;
 use std::sync::{Arc, OnceLock};
 
@@ -58,12 +58,15 @@ struct Access {
     resource_mut: Option<TypeId>,
 }
 impl Access {
-    fn conflicts(self, b: Self) -> bool {
-        self.write.is_some() && (self.write == b.write || self.write == b.read)
-            || b.write.is_some() && b.write == self.read
-            || self.resource_mut.is_some()
-                && (self.resource_mut == b.resource || self.resource_mut == b.resource_mut)
-            || b.resource_mut.is_some() && b.resource_mut == self.resource
+    fn accesses(self) -> impl Iterator<Item = (TypeId, bool, bool)> {
+        [
+            (self.read, false, false),
+            (self.write, false, true),
+            (self.resource, true, false),
+            (self.resource_mut, true, true),
+        ]
+        .into_iter()
+        .filter_map(|(ty, shared, write)| ty.map(|key| (key, shared, write)))
     }
     fn tables(self, c: &Components) -> Arc<[usize]> {
         match (self.write, self.read) {
@@ -94,6 +97,14 @@ struct Node {
     callback: Callback,
     commands: Commands,
 }
+impl Node {
+    fn active_only(&self) -> bool {
+        self.active_only.unwrap_or(matches!(
+            self.phase,
+            Phase::PreSimulation | Phase::FixedSimulation | Phase::Animation
+        ))
+    }
+}
 type Waves = Vec<Vec<usize>>;
 struct Plan {
     phases: [Waves; Phase::ALL.len()],
@@ -103,11 +114,16 @@ struct Plan {
 #[derive(Default)]
 pub struct Schedule {
     nodes: Vec<Node>,
+    types: std::collections::HashMap<TypeId, &'static str>,
     plan: OnceLock<Result<Plan, String>>,
     commands: Commands,
 }
 
 impl Schedule {
+    fn remember<T: 'static>(&mut self) {
+        self.types
+            .insert(TypeId::of::<T>(), std::any::type_name::<T>());
+    }
     fn register(&mut self, callback: Callback) -> SystemId {
         self.plan.take();
         let id = SystemId(self.nodes.len());
@@ -144,6 +160,8 @@ impl Schedule {
     // independent nodes but cannot reverse a hazard or a phase boundary.
     fn compile(nodes: &[Node]) -> Result<Plan, String> {
         let mut deps = Dependencies::new(nodes.len());
+        let mut fences: [AccessHistory; Phase::ALL.len()] = Default::default();
+        let mut histories = std::collections::HashMap::<_, AccessHistory>::new();
         for (i, n) in nodes.iter().enumerate() {
             for &SystemId(j) in &n.after {
                 let Some(prev) = nodes.get(j) else {
@@ -159,14 +177,14 @@ impl Schedule {
                     deps.add(j, i);
                 }
             }
-            for (j, prev) in nodes[..i].iter().enumerate() {
-                if n.phase == prev.phase
-                    && match (&prev.callback, &n.callback) {
-                        (Callback::Typed(a, _), Callback::Typed(b, _)) => a.conflicts(*b),
-                        _ => true,
-                    }
-                {
-                    deps.add(j, i);
+            let phase = n.phase as usize;
+            fences[phase].access(&mut deps, i, matches!(n.callback, Callback::Exclusive(_)));
+            if let Callback::Typed(access, _) = &n.callback {
+                for (key, resource, write) in access.accesses() {
+                    histories
+                        .entry((phase, resource, key))
+                        .or_default()
+                        .access(&mut deps, i, write);
                 }
             }
         }
@@ -218,30 +236,63 @@ impl Schedule {
         let plan = Self::plan(&self.plan, &self.nodes)?;
         let mut graph = GraphSnapshot::default();
         for (i, n) in self.nodes.iter().enumerate() {
-            graph.nodes.push(GraphNode {
+            let mut node = GraphNode {
                 name: n
                     .name
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("ECS {i}")),
                 group: format!("{:?}", n.phase),
                 level: plan.levels[i],
-                detail: match n.callback {
-                    Callback::Exclusive(_) => "Exclusive",
-                    Callback::Typed(..) => "Typed",
-                }
-                .to_owned(),
                 ..Default::default()
-            });
-            for &j in plan.dependencies.predecessors(i) {
-                graph.link(
-                    j,
-                    i,
-                    if n.after.contains(&SystemId(j)) {
-                        "after"
+            };
+            match &n.callback {
+                Callback::Exclusive(_) => {
+                    node.detail = "Exclusive".into();
+                    node.queue = "GameThread".into();
+                    node.writes.push("World".into());
+                }
+                Callback::Typed(a, _) => {
+                    node.detail = if n.active_only() {
+                        "Active"
                     } else {
-                        "access"
-                    },
-                );
+                        "Resident"
+                    }
+                    .into();
+                    node.queue = "ComponentJobs".into();
+                    for (key, resource, write) in a.accesses() {
+                        let ty = self.types[&key];
+                        let target = if write {
+                            &mut node.writes
+                        } else {
+                            &mut node.reads
+                        };
+                        target.push(if resource {
+                            format!("Resource<{ty}>")
+                        } else {
+                            ty.to_owned()
+                        });
+                    }
+                }
+            }
+            graph.nodes.push(node);
+            for &j in plan.dependencies.predecessors(i) {
+                let source = &graph.nodes[j];
+                let current = &graph.nodes[i];
+                let keys = source
+                    .writes
+                    .iter()
+                    .filter(|k| current.writes.contains(k) || current.reads.contains(k))
+                    .chain(source.reads.iter().filter(|k| current.writes.contains(k)))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let why = if !keys.is_empty() {
+                    keys.join(", ")
+                } else if n.after.contains(&SystemId(j)) {
+                    "after".into()
+                } else {
+                    "exclusive".into()
+                };
+                graph.link(j, i, why);
             }
             for &SystemId(j) in &n.after {
                 if self.nodes[j].phase != n.phase {
@@ -272,6 +323,7 @@ impl Schedule {
         &mut self,
         f: impl Fn(EntityId, &mut A, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) -> SystemId {
+        self.remember::<A>();
         self.typed(
             Access {
                 write: Some(TypeId::of::<A>()),
@@ -287,6 +339,7 @@ impl Schedule {
         &mut self,
         f: impl Fn(EntityId, &A, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) -> SystemId {
+        self.remember::<A>();
         self.typed(
             Access {
                 read: Some(TypeId::of::<A>()),
@@ -303,6 +356,8 @@ impl Schedule {
         f: impl Fn(EntityId, &mut A, &B, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) -> SystemId {
         assert_ne!(TypeId::of::<A>(), TypeId::of::<B>());
+        self.remember::<A>();
+        self.remember::<B>();
         self.typed(
             Access {
                 write: Some(TypeId::of::<A>()),
@@ -322,6 +377,8 @@ impl Schedule {
         &mut self,
         f: impl Fn(EntityId, &mut A, &R, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) -> SystemId {
+        self.remember::<A>();
+        self.remember::<R>();
         self.typed(
             Access {
                 write: Some(TypeId::of::<A>()),
@@ -339,6 +396,7 @@ impl Schedule {
         &mut self,
         f: impl Fn(&mut R, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) -> SystemId {
+        self.remember::<R>();
         self.typed(
             Access {
                 resource_mut: Some(TypeId::of::<R>()),
@@ -431,14 +489,12 @@ fn run_wave(
                 "missing ECS resource for system {i}"
             );
         }
+        let active_only = n.active_only();
         jobs.push(Job {
             access: *access,
             kernel,
             commands: &mut n.commands,
-            active_only: n.active_only.unwrap_or(matches!(
-                n.phase,
-                Phase::PreSimulation | Phase::FixedSimulation | Phase::Animation
-            )),
+            active_only,
             tables: access.tables(&w.components),
             batches: vec![],
         });

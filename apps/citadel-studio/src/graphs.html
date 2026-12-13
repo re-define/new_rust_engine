@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>系统依赖图</title>
+<style>
+:root{color-scheme:dark;--text:#e4ecef;--ink:#0e1419;--panel:#131b22;--line:#2a3944;--muted:#9faeb9;--accent:#69dbc2;--blue:#8bc3ff;--amber:#f0bb77}
+*{box-sizing:border-box}body{margin:0;background:var(--ink);color:var(--text);font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+header,nav,.bar,.legend,.row{display:flex;gap:14px;align-items:center;flex-wrap:wrap}header,nav,.bar{padding:11px 22px;border-bottom:1px solid var(--line)}
+header{justify-content:space-between;background:#10191f;padding-block:16px}h1{font-size:20px;letter-spacing:.2px;margin:0;font-weight:600}header small{color:var(--accent);font-weight:600;text-transform:uppercase;letter-spacing:2px}
+h2,h3,p{margin:0}h2{font-size:18px;overflow-wrap:anywhere}h3{font-size:12px;font-weight:600;color:var(--muted);margin:20px 0 7px}p{color:var(--muted);margin-top:5px}
+nav{gap:5px;align-items:stretch;padding-block:0}button,input,select{font:inherit;color:inherit;border:1px solid var(--line);background:#16212a;border-radius:6px;padding:6px 11px}
+button,select,label{cursor:pointer}button:hover,button:focus-visible{border-color:var(--accent);color:white}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+nav button{border:0;background:none;border-bottom:2px solid transparent;padding:12px 18px;border-radius:0;color:var(--muted);font-weight:600}nav .active{border-color:var(--accent);color:var(--accent)}
+#summary,.hint,small,.legend{color:var(--muted);font-size:12px}.hint{max-width:520px;text-align:right}
+#summary{margin-left:auto;align-self:center}.bar{gap:10px;font-size:13px}.bar label{display:flex;gap:5px;align-items:center}.bar input[type=checkbox]{accent-color:var(--accent)}
+#search{width:205px}#group{max-width:170px}#zoom{margin-left:auto;display:flex;align-items:center;gap:6px}
+#zoom button{padding:4px 10px}.legend{gap:12px;align-items:center}.dot::before{content:"";display:inline-block;background:currentColor;width:7px;height:7px;border-radius:50%;margin-right:6px}
+#app{height:100dvh;display:flex;flex-direction:column}main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 324px}
+#view{position:relative;overflow:auto;background-image:radial-gradient(#23313b 1px,transparent 1px);background-size:20px 20px;scrollbar-color:#415464 transparent}
+aside{overflow:auto;padding:21px;border-left:1px solid var(--line);background:var(--panel);scrollbar-color:#415464 transparent}
+aside button{display:block;width:100%;text-align:left;font-size:13px;overflow-wrap:anywhere;padding:7px 10px;margin-top:6px}aside button small{display:block;white-space:normal}
+.tag{display:inline-block;font:12px/1.5 Consolas,monospace;padding:2px 7px;border-radius:4px;background:#25323d;margin:2px;overflow-wrap:anywhere}
+#surface{position:relative;margin:auto}#diagram{position:absolute;transform-origin:top left;left:0;top:0}
+svg{position:absolute;inset:0;pointer-events:none}path{fill:none;stroke-width:1.4}path.edge{stroke:#405564}path.time{stroke:var(--amber);stroke-dasharray:6 6}path.strong{stroke:var(--accent);stroke-width:2}path.faint{opacity:.2}
+.node{display:block;position:absolute;width:208px;height:62px;background:#17232c;border:1px solid #354955;border-left:3px solid var(--color);border-radius:8px;text-align:left;line-height:1.5;padding:8px 11px}
+.node span,.node small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.node span{font:600 13px/1.7 Consolas,"Segoe UI",monospace}
+.node small{color:var(--color);font-size:11px}.node.selected{border-color:var(--accent);box-shadow:0 0 0 2px #69dbc233;background:#1a3337}.node.dim{opacity:.38}.node.disabled{border-style:dashed;color:var(--muted);background:#151c23}
+.node.hit{border-color:var(--amber)}.level{position:absolute;color:#758997;font:12px Consolas,monospace}.batch{padding:20px 24px;margin:16px;background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.row{justify-content:space-between;gap:8px}.batch table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;text-align:left;font-variant-numeric:tabular-nums}
+th,td{font-weight:400;padding:6px 4px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}th{color:var(--muted)}.num{text-align:right;white-space:nowrap}td button{font:13px Consolas,monospace;padding:0;background:none;border:none;color:var(--blue);text-align:left;overflow-wrap:anywhere}
+.barline{width:20%}.barline div{height:5px;border-radius:6px}#message{padding:22px;color:var(--muted)}[hidden]{display:none!important}
+@media(max-width:940px){main{grid-template-columns:minmax(0,1fr) 272px}.hint{display:none}#summary{display:none}.legend{display:none}nav button{padding-inline:9px}header,nav,.bar{padding-inline:12px}}
+@media(max-width:700px){main{grid-template-columns:100%;grid-template-rows:minmax(0,1fr) 32%}aside{border-left:0;border-top:1px solid var(--line);padding:12px}header{padding-block:9px}h1{font-size:17px}#search{width:140px}#group{max-width:120px}.bar{gap:6px}nav{font-size:12px}}
+</style>
+</head>
+<body>
+<div id="app">
+<header><div><small>Engine · ECS</small><h1 id="title"></h1></div><div class="hint" id="device"></div></header>
+<nav id="tabs" aria-label="视图"><span id="summary"></span></nav>
+<div class="bar" id="tools">
+<input type="search" id="search" placeholder="查找系统或资源" aria-label="查找系统或资源">
+<select id="group" aria-label="系统组"></select>
+<label><input id="inactive" type="checkbox">显示未执行项</label>
+<label><input id="all" type="checkbox">全部连线</label>
+<div id="zoom"><button id="minus" aria-label="缩小">−</button><button id="fit">适应宽度</button><button id="plus" aria-label="放大">＋</button></div>
+</div>
+<main><section id="view" aria-label="依赖图"></section><aside id="panel" aria-label="系统详情"></aside></main>
+</div>
+<script type="application/json" id="frame">/*FRAME_DATA*/</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const {world,render} = JSON.parse($("frame").textContent);
+const m=world.metadata, views=[world,render.systems,render.gpu], names=["World ECS","渲染 ECS","GPU 系统","RHI 队列"];
+const view=$("view"), panel=$("panel"), search=$("search"), group=$("group"), tabs=$("tabs");
+const ms=x=>x==null?"—":x.toFixed(4)+" ms";
+const color=q=>q==="AsyncCompute"?"#f0bb77":q==="Graphics"?"#8bc3ff":q==="Transfer"?"#cca9f3":"#69dbc2";
+const add=(parent,tag,text,cls)=>{
+    const e=document.createElement(tag);
+    if(text!=null)e.textContent=text;
+    if(cls)e.className=cls;
+    parent.append(e);return e;
+};
+const button=(parent,title,click)=>{const b=add(parent,"button",title);b.onclick=click;return b};
+const info=(label,value)=>{add(panel,"h3",label);add(panel,"p",value)};
+const label=(node)=>node.name;
+$("title").textContent=m.scene+"   /   第 "+m.frame_index+" 帧";
+document.title=m.scene+" · 系统依赖图";
+$("device").textContent=m.device+"   ·   "+m.viewport.join(" × ")+"   ·   "+m.entities.toLocaleString()+" 个实体   ·   "+m.npcs+" 个 NPC";
+let tab=0, selected=null, zoom=1, fit=true, layout=null;
+const nav=names.map((title,i)=>{const b=button(tabs,title,()=>openTab(i));tabs.insertBefore(b,$("summary"));return b});
+const elapsed=new Map(), commandId=new Map();
+for(const batch of render.rhi) {
+    if(batch.index==null)continue;
+    const ids=render.batches[batch.index].members.slice();
+    for(const pass of batch.passes) {
+        for(const name of pass.name.split(" + ")) {
+            const i=ids.findIndex(id=>render.gpu.nodes[id].name===name);
+            if(i<0)continue;
+            const [id]=ids.splice(i,1);
+            elapsed.set(id,pass);
+            if(!commandId.has(pass))commandId.set(pass,id);
+        }
+    }
+}
+function openTab(index,id=null){
+    tab=index;selected=id;fit=true;search.value="";
+    group.replaceChildren(new Option("所有系统组",""));
+    nav.forEach((b,i)=>{b.classList.toggle("active",i===index);b.setAttribute("aria-pressed",i===index)});
+    $("tools").hidden=index===3;
+    view.scrollTo(0,0);
+    if(index===3){drawRhi();return}
+    for(const name of new Set(views[tab].nodes.map(n=>n.group)))group.add(new Option(name,name));
+    if(id!=null && views[tab].nodes[id].skipped)$("inactive").checked=true;
+    draw(true);
+}
+function describe(id){
+    const g=views[tab];
+    panel.replaceChildren();panel.scrollTop=0;
+    if(id==null){
+        add(panel,"h2",names[tab]);
+        add(panel,"p","依赖从上向下。每层可包含没有相互依赖的系统，实际并行程度取决于执行器与硬件。");
+        add(panel,"p","默认隐藏未执行项，跨过停用节点连接上下游，并简化间接连线。虚线表示跨帧反馈。点击系统查看直接依赖。");
+        if(tab===0){
+            info("World 组件页",m.component_pages.cells+" 个流送页 · "+m.component_pages.runtime+" 个运行时页");
+            info("模拟活跃行",m.component_pages.active_rows+" / "+m.component_pages.rows);
+            info("游戏线程",ms(m.gt_ms));
+            button(panel,"查看快照的使用方 →",()=>openTab(1));
+        } else {
+            if(tab===1)info("渲染线程",ms(m.rt_ms)+"，包含诊断开销");
+            info("GPU 图",m.async_systems+" 个异步系统 · "+m.barriers+" 个屏障");
+            const legend=add(panel,"div",null,"legend");
+            for(const q of ["Graphics","AsyncCompute"])add(legend,"span",q,"dot").style.color=color(q);
+            button(panel,"查看实际队列提交 →",()=>openTab(3));
+        }
+        return;
+    }
+    const n=g.nodes[id];
+    add(panel,"small",n.group+"  /  L"+n.level);
+    add(panel,"h2",n.name);
+    if(n.skipped)add(panel,"p",tab===2?"此工作已被裁剪":"本帧未启用或阶段为空");
+    if(n.detail)add(panel,"p",n.detail);
+    if(tab===2){
+        const pass=elapsed.get(id);
+        if(pass)info(pass.name===n.name?"GPU 区间":"合并后 GPU 区间",ms(pass.gpu_ms));
+        if(n.batch!=null)button(panel,n.queue+" · 批次 "+n.batch+" →",()=>{openTab(3);$("batch"+n.batch)?.scrollIntoView({block:"start"})});
+        const parent=render.systems.nodes.findIndex(v=>v.name===n.group);
+        if(parent>=0)button(panel,"回到 "+n.group,()=>openTab(1,parent));
+    }
+    if(tab===1){
+        const children=render.gpu.nodes.map((v,i)=>[v,i]).filter(([v])=>v.group===n.name);
+        if(children.length) {
+            add(panel,"h3","GPU 系统 · "+children.length);
+            for(const [v,i] of children)button(panel,v.name,()=>openTab(2,i));
+        }
+    }
+    if(tab===0 && n.name==="ExtractSnapshot")button(panel,"查看渲染 ECS →",()=>openTab(1));
+    for(const [key,title] of [["reads","读取"],["writes","写入"]]){
+        if(!n[key].length)continue;
+        add(panel,"h3",title);
+        for(const item of n[key])add(panel,"span",item,"tag");
+    }
+    for(const [key,other,title] of [["to","from","上游"],["from","to","下游"]]){
+        const edges=g.edges.filter(e=>e[key]===id);
+        if(!edges.length)continue;
+        add(panel,"h3",title+" · "+edges.length);
+        for(const e of edges){
+            const next=g.nodes[e[other]];
+            const b=button(panel,next.name,()=>openTab(tab,e[other]));
+            add(b,"small",(e.next_frame?"跨帧 · ":"")+e.label);
+        }
+    }
+    button(panel,"返回概览",()=>{selected=null;draw(false)});
+}
+// Project away inactive nodes while retaining reachability. The full direct
+// edges and their hazards remain accessible in the inspector and JSON files.
+function project(g,ids){
+    const live=new Set(ids),parents=g.nodes.map(()=>[]),edges=[];
+    for(const e of g.edges)if(!e.next_frame)parents[e.to].push(e.from);
+    const memo=new Map();
+    function ancestors(id){
+        if(!memo.has(id)){
+            const up=new Set();
+            for(const p of parents[id]){
+                if(live.has(p))up.add(p);
+                for(const q of ancestors(p))up.add(q);
+            }
+            memo.set(id,up);
+        }
+        return memo.get(id);
+    }
+    for(const to of ids){
+        const sources=new Set(),seen=new Set();
+        function visit(i){
+            if(seen.has(i))return;
+            seen.add(i);
+            if(live.has(i))sources.add(i);else parents[i].forEach(visit);
+        }
+        parents[to].forEach(visit);
+        for(const from of sources){
+            if(!$("all").checked && selected!==from && selected!==to &&
+                [...sources].some(q=>ancestors(q).has(from)))continue;
+            edges.push({from,to});
+        }
+    }
+    return edges.concat(g.edges.filter(e=>e.next_frame && live.has(e.from) && live.has(e.to)));
+}
+function resize(){
+    if(!layout)return;
+    if(fit)zoom=Math.min(1.08,Math.max(.32,(view.clientWidth-16)/layout.width));
+    $("surface").style.width=layout.width*zoom+"px";
+    $("surface").style.height=layout.height*zoom+"px";
+    $("diagram").style.transform="scale("+zoom+")";
+}
+function draw(scroll){
+    if(tab===3)return;
+    const oldTop=view.scrollTop,oldLeft=view.scrollLeft;
+    const g=views[tab],query=search.value.trim().toLowerCase();
+    const ids=g.nodes.map((_,i)=>i).filter(i=>{
+        const n=g.nodes[i];
+        return (!n.skipped || $("inactive").checked) && (!group.value || n.group===group.value)
+            && [n.name,n.queue,n.group,...n.reads,...n.writes].join(" ").toLowerCase().includes(query);
+    });
+    if(!ids.includes(selected))selected=null;
+    describe(selected);
+    $("summary").textContent=ids.length+" / "+g.nodes.length+" 个节点   ·   "+g.edges.length+" 条原始依赖";
+    view.replaceChildren();
+    if(!ids.length){layout=null;add(view,"p","没有符合条件的系统。可显示未执行项或清空筛选。").id="message";return}
+    const layers=new Map();
+    ids.sort((a,b)=>g.nodes[a].level-g.nodes[b].level);
+    for(const id of ids){
+        const level=g.nodes[id].level;
+        if(!layers.has(level))layers.set(level,[]);
+        layers.get(level).push(id);
+    }
+    const cols=Math.min(Math.max(...Array.from(layers.values(),l=>l.length)),view.clientWidth<700?2:4);
+    const width=cols*228+100,center=width/2, pos=new Map();
+    let y=24;
+    const surface=add(view,"div");surface.id="surface";
+    const canvas=add(surface,"div");canvas.id="diagram";
+    const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+    canvas.append(svg);
+    for(const [level,items] of layers){
+        const levelTag=add(canvas,"span","L"+level,"level");
+        levelTag.style.cssText="top:"+(y+23)+"px;left:14px";
+        for(let start=0;start<items.length;start+=cols){
+            const row=items.slice(start,start+cols);
+            row.forEach((id,i)=>pos.set(id,{x:center+(i-(row.length-1)/2)*228,y}));
+            y+=78;
+        }
+        y+=24;
+    }
+    layout={width,height:y};
+    svg.setAttribute("width",width);svg.setAttribute("height",y);
+    const connected=new Set();
+    const line=(d,cls)=>{
+        const p=document.createElementNS(svg.namespaceURI,"path");
+        p.setAttribute("d",d);p.setAttribute("class",cls);svg.append(p);
+    };
+    const edges=project(g,ids);
+    for(const e of edges){
+        const a=pos.get(e.from),b=pos.get(e.to),near=[e.from,e.to].includes(selected);
+        if(near){connected.add(e.from);connected.add(e.to)}
+        const cls="edge"+(e.next_frame?" time":"")+(near?" strong":selected!=null?" faint":"");
+        const top=a.y+62,bottom=b.y-4,mid=(top+bottom)/2;
+        let d="M "+a.x+" "+top;
+        if(bottom-top>85 || e.next_frame) {
+            const lane=(e.from+e.to)%5*5, x=e.next_frame?width-8:a.x<=center?39+lane:width-39-lane;
+            d+=" V "+(top+10)+" H "+x+" V "+(bottom-10)+" H "+b.x+" V "+bottom;
+        }else d+=" C "+a.x+" "+mid+" "+b.x+" "+mid+" "+b.x+" "+bottom;
+        line(d+" m -4 -4 l 4 5 4 -5",cls);
+    }
+    for(const [id,point] of pos){
+        const n=g.nodes[id],pass=elapsed.get(id);
+        const node=button(canvas,"",()=>{selected=id===selected?null:id;draw(false)});
+        node.className="node"+(id===selected?" selected":selected!=null&&!connected.has(id)?" dim":"")+(n.skipped?" disabled":"");
+        node.style.cssText="left:"+(point.x-104)+"px;top:"+point.y+"px;--color:"+(n.skipped?"#91a1ac":color(n.queue));
+        node.title=n.name+"  "+n.detail;
+        add(node,"span",label(n));
+        const text=tab===2?n.queue+" · B"+n.batch+(pass?" · "+ms(pass.gpu_ms):""):n.group+(n.detail?" · "+n.detail:"");
+        add(node,"small",n.skipped?"未执行":text);
+    }
+    resize();
+    if(scroll){
+        if(selected!=null){
+            const p=pos.get(selected);
+            view.scrollTo(p.x*zoom-view.clientWidth/2,(p.y+31)*zoom-view.clientHeight/2);
+        } else view.scrollTo(0,0);
+    } else view.scrollTo(oldLeft,oldTop);
+}
+function drawRhi(){
+    layout=null;
+    panel.replaceChildren();view.replaceChildren();
+    add(panel,"h2","实际提交");
+    add(panel,"p","计时包含前置屏障。异步重叠可能将耗时计到下游。每个队列的起点独立，批次时长不能直接相加作为帧耗时。");
+    $("summary").textContent=render.batches.length+" 个图内批次 · "+m.gpu_profile;
+    for(const b of render.rhi){
+        const title=b.queue+"  /  "+(b.index==null?"DMA":"B"+b.index);
+        const section=add(view,"section",null,"batch");section.id="batch"+b.index;
+        const row=add(section,"div",null,"row");
+        add(row,"h2",title,"dot").style.color=color(b.queue);
+        add(row,"span",ms(b.duration_ms));
+        const link=button(panel,title+"  ·  "+ms(b.duration_ms),()=>section.scrollIntoView({block:"start"}));
+        const waits=b.waits.length?"等待 "+b.waits.map(i=>"B"+i).join("、"):"无图内等待";
+        add(link,"small",waits);
+        add(section,"p","队列族 "+b.family+" · "+b.valid_bits+" 位时间戳 · "+waits);
+        const table=add(section,"table"), header=add(table,"tr");
+        ["命令","类型","起点 (ms)","区间 (ms)",""].forEach((x,i)=>add(header,"th",x,i>=2?"num":""));
+        const max=Math.max(.001,...b.passes.map(p=>p.gpu_ms||0));
+        for(const pass of b.passes){
+            const tr=add(table,"tr"),td=add(tr,"td");
+            if(commandId.has(pass))button(td,pass.name,()=>openTab(2,commandId.get(pass)));
+            else td.textContent=pass.name;
+            add(tr,"td",pass.kind);
+            for(const val of [pass.start_ms,pass.gpu_ms])add(tr,"td",val==null?"—":val.toFixed(4),"num");
+            const bar=add(add(tr,"td",null,"barline"),"div");
+            bar.style.background=color(b.queue);bar.style.width=(pass.gpu_ms||0)/max*100+"%";
+        }
+    }
+}
+for(const el of [group,$("inactive"),$("all"),search])el.oninput=()=>draw(true);
+$("fit").onclick=()=>{fit=true;resize()};
+$("plus").onclick=()=>{fit=false;zoom=Math.min(2,zoom*1.2);resize()};
+$("minus").onclick=()=>{fit=false;zoom=Math.max(.25,zoom/1.2);resize()};
+window.onresize=()=>draw(false);
+openTab(0);
+</script>
+</body>
+</html>

@@ -392,7 +392,7 @@ pub struct RdgCompileReport {
 
 pub struct GpuSystemGraph {
     group: &'static str,
-    capture: Option<GraphSnapshot>,
+    capture: Option<capture::Capture>,
     images: Vec<ImageStateTrack>,
     buffers: Vec<BufferStateTrack>,
     buffer_lookup: HashMap<vk::Buffer, RdgBufferId>,
@@ -435,7 +435,7 @@ impl GpuSystemGraph {
     }
 
     pub fn capture(&mut self, graph: GraphSnapshot) {
-        self.capture = Some(graph);
+        self.capture = Some(capture::Capture::new(graph));
     }
 
     pub fn set_async_compute_enabled(&mut self, enabled: bool) {

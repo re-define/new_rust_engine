@@ -743,6 +743,7 @@ dependencies = [
  "raw-window-handle",
  "scene-highpass",
  "scene-shared",
+ "serde_json",
 ]
 
 [[package]]

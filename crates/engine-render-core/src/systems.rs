@@ -350,6 +350,9 @@ impl RenderSystemGraph {
         }
         if let Some(g) = capture {
             gpu.capture(g);
+            if let Some(ref board) = targets {
+                gpu.label_resources(board, frame.gpu_scene, slot);
+            }
         }
         let (mut packet, report) = gpu.compile(snapshot.frame_index, copies);
         packet.image_copies = image_copies;

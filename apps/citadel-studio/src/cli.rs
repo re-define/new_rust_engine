@@ -14,6 +14,7 @@ pub(super) const HELP: &str =
   --cook-cells <new directory>             export a binary scene package
   --bake-dags                              all scenes unless --scene is set
   --benchmark <frames> [--gpu-profile <csv> [--gpu-overlap]] [--shadow-job-limit <count>]
+  --system-graphs <dir> [--graph-frame <n>]    World, render, GPU and RHI, default frame 12
   --flicker-audit <dir>
   --record-video <out.mp4> [--keyframes-dir <dir>] [--fps <rate>] [--seconds <duration>]
 Without a mode the interactive studio opens.";
@@ -26,6 +27,7 @@ pub(super) enum Mode {
     CookCells(PathBuf),
     Benchmark(u32),
     Audit(PathBuf),
+    Graphs(PathBuf),
     Record(PathBuf),
 }
 pub(super) struct Timing {
@@ -39,6 +41,7 @@ pub(super) struct Options {
     pub render: RenderOptions,
     pub npcs: Option<usize>,
     pub size: [u32; 2],
+    pub graph_frame: Option<u32>,
     pub profile: Option<PathBuf>,
     pub profile_mode: GpuProfileMode,
     pub shadow_limit: u32,
@@ -65,6 +68,7 @@ impl Options {
             render: Default::default(),
             npcs: None,
             size: [1280, 720],
+            graph_frame: None,
             profile: None,
             profile_mode: GpuProfileMode::Isolated,
             shadow_limit: u32::MAX,
@@ -86,6 +90,7 @@ impl Options {
                 "--bake-dags" => Mode::Bake,
                 "--cook-cells" => Mode::CookCells(value(&mut args, &flag)?),
                 "--benchmark" => Mode::Benchmark(value(&mut args, &flag)?),
+                "--system-graphs" => Mode::Graphs(value(&mut args, &flag)?),
                 "--flicker-audit" => Mode::Audit(value(&mut args, &flag)?),
                 "--record-video" => Mode::Record(value(&mut args, &flag)?),
                 _ => {
@@ -135,6 +140,7 @@ impl Options {
                         "--width" => opts.size[0] = value(&mut args, &flag)?,
                         "--height" => opts.size[1] = value(&mut args, &flag)?,
                         "--npcs" => opts.npcs = Some(value(&mut args, &flag)?),
+                        "--graph-frame" => opts.graph_frame = Some(value(&mut args, &flag)?),
                         "--gpu-profile" => opts.profile = Some(value(&mut args, &flag)?),
                         "--gpu-overlap" => opts.profile_mode = GpuProfileMode::Overlap,
                         "--shadow-job-limit" => {
@@ -167,6 +173,12 @@ impl Options {
             w >= 16 && h >= 16 && w.checked_mul(h).and_then(|p| p.checked_mul(4)).is_some(),
             "invalid viewport size {w}x{h} (minimum 16x16)"
         );
+        if let Some(n) = opts.graph_frame {
+            ensure!(
+                n > 0 && matches!(opts.mode, Mode::Graphs(_)),
+                "--graph-frame needs a positive frame number and --system-graphs"
+            );
+        }
         ensure!(
             !matches!(opts.mode, Mode::Benchmark(0)),
             "benchmark frame count must be positive"
@@ -207,6 +219,10 @@ mod tests {
             "--scene",
             "--benchmark --width 1",
             "--benchmark 0",
+            "--system-graphs",
+            "--system-graphs out --graph-frame 0",
+            "--system-graphs out --benchmark 3",
+            "--graph-frame 2",
             "--height 0",
             "--width 15",
             "--width 4294967295",

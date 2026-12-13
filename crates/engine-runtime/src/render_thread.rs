@@ -212,7 +212,9 @@ impl RenderThread {
             readback_rgba,
         })?;
         self.in_flight = true;
-        let pixels = if readback_rgba {
+        // A graph capture needs the matching CPU plan. Keep RHI execution
+        // asynchronous and avoid inserting an artificial colour readback.
+        let pixels = if readback_rgba || config.capture_graph {
             self.collect_pending()?
         } else {
             None

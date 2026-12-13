@@ -233,6 +233,7 @@ impl WorldSystemGraph {
         let base = g.nodes.len();
         for (i, (node, task)) in g.nodes.iter_mut().zip(self.graph.tasks()).enumerate() {
             node.detail = format!("{:.4} ms", task.elapsed);
+            node.queue = "GameThread".into();
             if let Task::Components(phase) = task.task {
                 node.group = "Commit".to_owned();
                 let phase_name = format!("{phase:?}");

@@ -1,0 +1,143 @@
+//! Freeze one selected CPU + GPU frame, including actual RHI queue records.
+//! Diagnostic allocations and timestamp queries stay off the normal frame path.
+use crate::{
+    camera::{jitter, make_camera},
+    packages::{self, StudioRun, StudioScene},
+};
+use anyhow::{Context, Result, ensure};
+use engine_runtime::GpuProfileMode;
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+
+pub(super) fn run(
+    scene: StudioScene,
+    assets: &Path,
+    dir: &Path,
+    run: StudioRun,
+    selected: u32,
+) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let (mut engine, mut lights) = packages::load_offscreen(&scene, assets, run)?;
+    let camera = scene.sample_camera(0.);
+    engine.world.update_streaming(camera.0)?;
+    let dt = 1. / 60.;
+    let profiler = engine.render_thread.gpu_profiler.clone();
+    let mut selected_frame = None;
+    for i in 1..=selected {
+        if i == selected {
+            engine.flush_gpu()?;
+            engine.render_config.capture_graph = true;
+            profiler.configure(1, GpuProfileMode::Overlap);
+        }
+        let sky = lights.update_day_night(
+            &mut engine.world,
+            engine.hour_override,
+            engine.day_cycle_enabled,
+            dt,
+        );
+        let cam = make_camera(
+            scene.camera(),
+            camera,
+            run.size,
+            run.size,
+            engine.elapsed_s,
+            &sky,
+            jitter(i - 1, run.size[0], run.size[1]),
+        );
+        let out = engine.step_frame(cam, dt, false, None, sky.phase)?;
+        if i == selected {
+            selected_frame = Some(out);
+        }
+    }
+    engine.flush_gpu()?;
+    let out = selected_frame.context("no frame selected")?;
+    let report = &out.metrics.rdg;
+    let render = report
+        .graph
+        .as_ref()
+        .context("missing render system capture")?;
+    ensure!(
+        render.frame_index == engine.frame_index,
+        "world and render captures differ"
+    );
+    let frame = profiler
+        .drain()
+        .into_iter()
+        .find(|f| f.frame_index == engine.frame_index)
+        .context("missing GPU profile for system graph capture")?;
+    profiler.set_interval(0);
+    let world = engine.world_system_graph()?;
+    let pages = engine.world.component_page_stats();
+    let metadata = json!({
+        "scene":scene.label(),"frame_index":frame.frame_index,
+        "device": engine.render_thread.device_name,"viewport":run.size,"npcs":engine.npcs().len(),
+        "entities":engine.world.last_streaming_stats.total_entities,
+        "component_pages":{"runtime":pages.runtime_pages,"cells":pages.cell_pages,
+            "cached":pages.cached_pages,"active_rows":pages.active,"rows":pages.rows},
+        "gt_ms":out.gt_ms,"rt_ms":out.metrics.rt_ms,
+        "gpu_profile":format!("{:?}",frame.mode),"barriers":report.generated_barriers,
+        "merged":report.merged_render_passes,"async_systems":report.async_compute_passes
+    });
+    let rhi: Vec<_> = frame.batches.iter().map(|batch| {
+        let passes: Vec<_> = batch.passes.iter().map(|p|json!({
+            "name":p.name,"kind":p.kind.to_string(),"start_ms":p.start_ms,"gpu_ms":p.gpu_ms
+        })).collect();
+        json!({"index":batch.index,"queue":format!("{:?}",batch.queue),"family":batch.family,
+            "waits":batch.waits,"valid_bits":batch.valid_bits,"duration_ms":batch.duration_ms(),"passes":passes})
+    }).collect();
+    // Batch ids refer to GPU plan indices. The transfer submission is separate.
+    for (i, b) in render.batches.iter().enumerate() {
+        let actual = frame
+            .batches
+            .iter()
+            .find(|a| a.index == Some(i))
+            .context("GPU batch missing from RHI")?;
+        ensure!(
+            b.queue == format!("{:?}", actual.queue),
+            "queue mismatch in batch {i}"
+        );
+        ensure!(
+            b.waits.iter().map(|w| w.0).eq(actual.waits.iter().copied()),
+            "wait mismatch in batch {i}"
+        );
+    }
+    let world_json = json!({"metadata":metadata,"nodes":world.nodes,"edges":world.edges});
+    let mut render_json = serde_json::to_value(render)?;
+    render_json["metadata"] = metadata;
+    render_json["rhi"] = Value::Array(rhi);
+    fs::write(
+        dir.join("world.json"),
+        serde_json::to_vec_pretty(&world_json)?,
+    )?;
+    fs::write(
+        dir.join("render.json"),
+        serde_json::to_vec_pretty(&render_json)?,
+    )?;
+    let page = html(&json!({"world":world_json,"render":render_json}));
+    fs::write(dir.join("systems.html"), page)?;
+    println!(
+        "Frame {} | {} world systems | {} render systems | {} live GPU systems | {} batches | {}",
+        engine.frame_index,
+        world.nodes.len(),
+        render.systems.nodes.len(),
+        report.executed_passes,
+        render.batches.len(),
+        dir.join("systems.html").display()
+    );
+    Ok(())
+}
+
+fn html(data: &Value) -> String {
+    // Names may be supplied by an untrusted scene package.
+    include_str!("graphs.html").replace("/*FRAME_DATA*/", &data.to_string().replace('<', r"\u003c"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn embedded_scene_label_cannot_end_the_json_element() {
+        let page = super::html(&serde_json::json!({"scene":"</script><i>label"}));
+        assert!(!page.contains("</script><i>label"));
+        assert!(page.contains(r"\u003c/script>"));
+    }
+}
