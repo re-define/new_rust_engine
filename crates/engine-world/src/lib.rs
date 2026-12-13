@@ -7,9 +7,10 @@ pub mod block_soa;
 pub mod ecs;
 pub use ecs::{
     AssemblyComponent, Bundle, ClusterGeometryComponent, Commands, Component, ComponentTicks,
-    GeometryMode, MaterialComponent, MaterialInstanceComponent, MeshComponent, PageStats, Phase,
-    PhysicsProxyComponent, Schedule, ShadowComponent, SkeletonComponent, SkinComponent,
-    SystemContext, SystemId, TextureOverrideComponent, TintComponent, VisibilityComponent,
+    GeometryMode, MaterialComponent, MaterialInstanceComponent, MeshComponent, NameComponent,
+    PageStats, Phase, PhysicsProxyComponent, Schedule, ShadowComponent, SkeletonComponent,
+    SkinComponent, SystemContext, SystemId, TextureOverrideComponent, TintComponent,
+    VisibilityComponent,
 };
 pub mod light;
 pub mod scene_graph;

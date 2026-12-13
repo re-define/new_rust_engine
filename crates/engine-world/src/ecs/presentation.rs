@@ -7,6 +7,9 @@ use super::{
 use crate::{LightComponent, world::EntityRegistry};
 use engine_core::AssetId;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameComponent(pub String);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshComponent(pub AssetId);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +78,7 @@ impl Components {
         &mut self,
         registry: &mut EntityRegistry,
         id: EntityId,
-        d: &EntitySpawnDesc,
+        d: &mut EntitySpawnDesc,
     ) {
         let assembly = d.assembly.is_valid();
         let mesh = d.mesh.is_valid() && !assembly;
@@ -84,12 +87,14 @@ impl Components {
         let skeleton = d.skeleton.is_valid();
         let proxy = d.physics_proxy.is_valid();
         let light = d.light.is_some();
+        let named = !d.name.is_empty();
         let key = usize::from(mesh)
             | usize::from(assembly) << 1
             | usize::from(material) << 2
             | usize::from(skeleton) << 3
             | usize::from(proxy) << 4
-            | usize::from(light) << 5;
+            | usize::from(light) << 5
+            | usize::from(named) << 6;
         if key == 0 {
             return;
         }
@@ -117,6 +122,9 @@ impl Components {
             }
             if proxy {
                 columns.push(spec::<PhysicsProxyComponent>());
+            }
+            if named {
+                columns.push(spec::<NameComponent>());
             }
             if light {
                 columns.push(spec::<LightComponent>());
@@ -170,6 +178,9 @@ impl Components {
         }
         if proxy {
             t.init(row, PhysicsProxyComponent(d.physics_proxy), tick);
+        }
+        if named {
+            t.init(row, NameComponent(std::mem::take(&mut d.name)), tick);
         }
         if let Some(light) = d.light {
             t.init(row, light, tick);

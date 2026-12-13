@@ -398,7 +398,7 @@ pub fn extract_snapshot_cached(
             let is_dynamic_transform = display.is_some()
                 || row.tags.intersects(DYNAMIC_MASK)
                 || skin.is_some()
-                || world.bone_attachments().contains_key(&row.id);
+                || binding.socket.is_some();
             let mut motion_valid = !render.discontinuities.contains(&row.id);
             let current = (world_pos, rotation_scale);
             let (previous_world_pos, previous_rotation_scale) = if is_dynamic_transform {

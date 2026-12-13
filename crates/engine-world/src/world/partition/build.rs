@@ -1,5 +1,5 @@
 //! Incremental assembly of an unpublished authored layer. Reserved rows have
-//! no live handles, ECS columns, hierarchy, physics events or render batches.
+//! no published handles, ECS columns, hierarchy, physics events or render batches.
 use super::*;
 
 pub(super) struct Build {
@@ -13,7 +13,6 @@ pub(super) struct Build {
     extra: Option<WorldMemoryArena>,
     extra_blocks: Vec<BlockId>,
     ids: Vec<(EntityId, u32)>,
-    names: Vec<(EntityId, String)>,
     components: crate::ecs::Components,
     physics: Vec<EntityId>,
     foliage: u32,
@@ -55,7 +54,6 @@ impl Build {
             extra,
             extra_blocks,
             ids: Vec::with_capacity(count),
-            names: vec![],
             components: Default::default(),
             physics: vec![],
             foliage: 0,
@@ -110,10 +108,8 @@ impl Build {
             loc.authored = true;
             loc.chunk_coord = self.coord;
             loc.sim_active = self.desired == ChunkResidency::ActiveSim;
-            self.components.spawn_columns(&mut w.registry, id, &desc);
-            if !desc.name.is_empty() {
-                self.names.push((id, desc.name));
-            }
+            self.components
+                .spawn_columns(&mut w.registry, id, &mut desc);
             if desc.tags.contains(EntityTags::PHYSICS_ACTIVE) {
                 self.physics.push(id);
             }
@@ -160,7 +156,6 @@ impl Build {
             .unwrap()
             .blocks
             .extend(self.blocks);
-        w.relations.names.extend(self.names);
         w.components
             .publish_columns(self.components, &mut w.registry);
         w.activity.entered_active_physics.extend(self.physics);

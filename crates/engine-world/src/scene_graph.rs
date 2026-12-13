@@ -62,13 +62,14 @@ impl SceneGraph {
         }
     }
 
-    pub fn remove_entity(&mut self, entity: EntityId) {
+    pub fn remove_entity(&mut self, entity: EntityId) -> Vec<EntityId> {
         let children: Vec<EntityId> = self.children(entity).collect();
-        for c in children {
+        for &c in &children {
             self.detach(c);
         }
         self.detach(entity);
         self.links.remove(&entity);
+        children
     }
 
     pub fn parent(&self, entity: EntityId) -> Option<EntityId> {

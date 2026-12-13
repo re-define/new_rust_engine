@@ -199,61 +199,61 @@ impl EngineRuntime {
     pub(super) fn attach_sockets(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let entity_skin_slices = &self.animation.current;
         let skin_matrices = &frame.skins;
-        if !self.world.bone_attachments().is_empty() {
-            let mut socket_updates: Vec<(EntityId, DVec3, Quat, Vec3)> =
-                Vec::with_capacity(self.world.bone_attachments().len());
-            for (&child, att) in self.world.bone_attachments() {
-                let (Some(parent_pos), Some(parent_row)) = (
-                    self.world.world_position(att.parent),
-                    self.world.get_row(att.parent),
-                ) else {
-                    continue;
-                };
-                let source = self
-                    .world
-                    .component::<engine_world::SkinComponent>(att.parent)
-                    .map_or(att.parent, |s| s.pose_source);
-                let bone_mat = if let Some(&(off, cnt)) = entity_skin_slices.get(&source)
-                    && cnt > 0
-                {
-                    let b = (att.bone_index as u32).min(cnt - 1);
-                    skin_matrices
-                        .get((off + b) as usize)
-                        .copied()
-                        .unwrap_or(Mat4::IDENTITY)
-                } else if parent_row.tags.contains(EntityTags::WIND_ANIMATED)
-                    || parent_row.tags.contains(EntityTags::VOXEL_FOLIAGE)
-                {
-                    let variant = foliage_wind_variant(parent_pos);
-                    let b = (att.bone_index as usize).min(FOLIAGE_BONE_COUNT - 1);
-                    skin_matrices
-                        .get(variant * FOLIAGE_BONE_COUNT + b)
-                        .copied()
-                        .unwrap_or(Mat4::IDENTITY)
-                } else {
-                    Mat4::IDENTITY
-                };
-                let parent_rs = Mat4::from_scale_rotation_translation(
-                    parent_row.transform.scl(),
-                    parent_row.transform.rot(),
-                    Vec3::ZERO,
+        let mut socket_updates = Vec::new();
+        for (child, att) in self
+            .world
+            .query_active::<engine_world::BoneSocketAttachment>()
+        {
+            let (Some(parent_pos), Some(parent_row)) = (
+                self.world.world_position(att.parent),
+                self.world.get_row(att.parent),
+            ) else {
+                continue;
+            };
+            let source = self
+                .world
+                .component::<engine_world::SkinComponent>(att.parent)
+                .map_or(att.parent, |s| s.pose_source);
+            let bone_mat = if let Some(&(off, cnt)) = entity_skin_slices.get(&source)
+                && cnt > 0
+            {
+                let b = (att.bone_index as u32).min(cnt - 1);
+                skin_matrices
+                    .get((off + b) as usize)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY)
+            } else if parent_row.tags.contains(EntityTags::WIND_ANIMATED)
+                || parent_row.tags.contains(EntityTags::VOXEL_FOLIAGE)
+            {
+                let variant = foliage_wind_variant(parent_pos);
+                let b = (att.bone_index as usize).min(FOLIAGE_BONE_COUNT - 1);
+                skin_matrices
+                    .get(variant * FOLIAGE_BONE_COUNT + b)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY)
+            } else {
+                Mat4::IDENTITY
+            };
+            let parent_rs = Mat4::from_scale_rotation_translation(
+                parent_row.transform.scl(),
+                parent_row.transform.rot(),
+                Vec3::ZERO,
+            );
+            let combined = parent_rs * bone_mat * att.local_transform;
+            let (scl, rot, off_rel) = combined.to_scale_rotation_translation();
+            if let Some(&(display_pos, display_rot)) =
+                self.extraction_cache.display.get(&att.parent)
+            {
+                let delta = display_rot * parent_row.transform.rot().inverse();
+                self.extraction_cache.display.insert(
+                    child,
+                    (display_pos + (delta * off_rel).as_dvec3(), delta * rot),
                 );
-                let combined = parent_rs * bone_mat * att.local_transform;
-                let (scl, rot, off_rel) = combined.to_scale_rotation_translation();
-                if let Some(&(display_pos, display_rot)) =
-                    self.extraction_cache.display.get(&att.parent)
-                {
-                    let delta = display_rot * parent_row.transform.rot().inverse();
-                    self.extraction_cache.display.insert(
-                        child,
-                        (display_pos + (delta * off_rel).as_dvec3(), delta * rot),
-                    );
-                }
-                socket_updates.push((child, parent_pos + off_rel.as_dvec3(), rot, scl));
             }
-            for (child, wpos, rot, scl) in socket_updates {
-                self.world.set_world_transform(child, wpos, rot, Some(scl));
-            }
+            socket_updates.push((child, parent_pos + off_rel.as_dvec3(), rot, scl));
+        }
+        for (child, wpos, rot, scl) in socket_updates {
+            self.world.set_world_transform(child, wpos, rot, Some(scl));
         }
 
         Ok(())

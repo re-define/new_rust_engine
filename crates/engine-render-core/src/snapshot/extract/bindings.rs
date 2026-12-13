@@ -1,6 +1,7 @@
 //! Dense, generational projection of World columns. Only changed bindings
 //! cross the ECS boundary. Static pages track the assets used for their bounds.
 use super::*;
+use engine_world::BoneSocketAttachment;
 
 #[derive(Clone, Copy)]
 pub(super) struct Binding {
@@ -13,6 +14,7 @@ pub(super) struct Binding {
     pub cast: bool,
     pub tint: [f32; 4],
     pub pose_source: Option<EntityId>,
+    pub socket: Option<(EntityId, u16)>,
     skeleton: AssetId,
 }
 impl Default for Binding {
@@ -27,6 +29,7 @@ impl Default for Binding {
             cast: false,
             tint: [1.; 4],
             pose_source: None,
+            socket: None,
             skeleton: AssetId::INVALID,
         }
     }
@@ -118,6 +121,7 @@ impl RenderWorld {
                 TintComponent,
                 ClusterGeometryComponent,
                 SkinComponent,
+                BoneSocketAttachment,
                 SkeletonComponent
             );
         if rebuild || changes.is_none() || self.foliage_offsets != offsets {
@@ -164,6 +168,10 @@ impl RenderWorld {
         field!(ClusterGeometryComponent, true, geometry, |x| x);
         field!(SkinComponent, true, pose_source, |x| Some(x.pose_source));
         field!(SkeletonComponent, true, skeleton, |x| x.0);
+        field!(BoneSocketAttachment, true, socket, |x| Some((
+            x.parent,
+            x.bone_index
+        )));
         self.tick = world.change_tick();
     }
 }

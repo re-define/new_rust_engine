@@ -111,16 +111,9 @@ pub struct World {
     spatial: spatial::SpatialStore,
     partition: WorldPartition,
     pub(crate) registry: EntityRegistry,
-    relations: Relations,
+    hierarchy: SceneGraph,
     activity: Activity,
     pub last_streaming_stats: StreamingStats,
-}
-
-#[derive(Default)]
-struct Relations {
-    scene_graph: SceneGraph,
-    names: HashMap<EntityId, String>,
-    bone_attachments: HashMap<EntityId, BoneSocketAttachment>,
 }
 
 #[derive(Default)]
@@ -160,7 +153,7 @@ impl World {
             spatial: spatial::SpatialStore::new(arena_mib)?,
             partition: WorldPartition::default(),
             registry: EntityRegistry::default(),
-            relations: Default::default(),
+            hierarchy: Default::default(),
             activity: Default::default(),
             last_streaming_stats: StreamingStats::default(),
         })
@@ -187,25 +180,24 @@ impl World {
         self.spatial.chunks.get(&coord)
     }
     pub fn name(&self, id: EntityId) -> Option<&str> {
-        self.relations.names.get(&id).map(String::as_str)
+        self.component::<crate::NameComponent>(id)
+            .map(|n| n.0.as_str())
     }
     pub fn children(&self, id: EntityId) -> impl Iterator<Item = EntityId> + '_ {
-        self.relations.scene_graph.children(id)
+        self.hierarchy.children(id)
     }
     pub fn parent(&self, id: EntityId) -> Option<EntityId> {
-        self.relations.scene_graph.parent(id)
+        self.hierarchy.parent(id)
     }
     pub fn attach(&mut self, child: EntityId, parent: EntityId) -> bool {
         if !self.is_alive(child) || !self.is_alive(parent) {
             return false;
         }
-        self.relations.scene_graph.attach(child, parent);
+        self.hierarchy.attach(child, parent);
         let attached = self.parent(child) == Some(parent);
         if attached
             && self
-                .relations
-                .bone_attachments
-                .get(&child)
+                .component::<BoneSocketAttachment>(child)
                 .is_some_and(|a| a.parent != parent)
         {
             self.set_bone_attachment(child, None);
@@ -213,33 +205,22 @@ impl World {
         attached
     }
     pub fn detach(&mut self, child: EntityId) {
-        self.relations.scene_graph.detach(child);
-        if self.relations.bone_attachments.contains_key(&child) {
-            self.set_bone_attachment(child, None);
-        }
+        self.hierarchy.detach(child);
+        self.remove_component::<BoneSocketAttachment>(child);
     }
-    pub fn bone_attachments(&self) -> &HashMap<EntityId, BoneSocketAttachment> {
-        &self.relations.bone_attachments
-    }
+    /// Attach a socket atomically with its hierarchy link. Clearing a socket
+    /// keeps an ordinary parent link, detach removes both.
     pub fn set_bone_attachment(
         &mut self,
         child: EntityId,
         attachment: Option<BoneSocketAttachment>,
     ) -> bool {
-        let Some(block) = self.location(child).map(|l| l.block_id) else {
-            return false;
-        };
         if let Some(a) = attachment {
-            if !self.attach(child, a.parent) {
-                return false;
-            }
-            self.relations.bone_attachments.insert(child, a);
+            self.attach(child, a.parent) && self.insert_component(child, a)
         } else {
-            self.relations.bone_attachments.remove(&child);
+            self.remove_component::<BoneSocketAttachment>(child);
+            self.is_alive(child)
         }
-        let h = self.spatial.arena.header_mut(block);
-        h.version = h.version.wrapping_add(1);
-        true
     }
     pub fn has_foliage_entities(&self) -> bool {
         self.activity.active_foliage_count > 0
@@ -336,7 +317,7 @@ impl World {
     fn allocate_row(
         &mut self,
         id: EntityId,
-        desc: EntitySpawnDesc,
+        mut desc: EntitySpawnDesc,
         authored: Option<IVec3>,
     ) -> Result<EntityId> {
         let is_persistent = desc.tags.contains(EntityTags::PERSISTENT)
@@ -378,10 +359,8 @@ impl World {
         loc.row_index = ridx;
         loc.source_row = 0;
 
-        self.components.spawn_columns(&mut self.registry, id, &desc);
-        if !desc.name.is_empty() {
-            self.relations.names.insert(id, desc.name);
-        }
+        self.components
+            .spawn_columns(&mut self.registry, id, &mut desc);
         if is_foliage_entity(desc.tags) {
             self.activity.active_foliage_count =
                 self.activity.active_foliage_count.saturating_add(1);
@@ -434,18 +413,9 @@ impl World {
         }
         self.spatial.persistent_positions.remove(&id);
         self.spatial.migration_dirty.remove(&id);
-        if !self.relations.bone_attachments.is_empty() {
-            for child in self
-                .children(id)
-                .filter(|c| self.relations.bone_attachments.contains_key(c))
-                .collect::<Vec<_>>()
-            {
-                self.set_bone_attachment(child, None);
-            }
+        for child in self.hierarchy.remove_entity(id) {
+            self.remove_component::<BoneSocketAttachment>(child);
         }
-        self.relations.scene_graph.remove_entity(id);
-        self.relations.names.remove(&id);
-        self.relations.bone_attachments.remove(&id);
     }
 
     pub fn world_position(&self, id: EntityId) -> Option<DVec3> {
@@ -671,10 +641,8 @@ impl World {
                         .copied()
                         .unwrap_or_else(|| origin + row.transform.pos().as_dvec3());
                     let name = self
-                        .relations
-                        .names
-                        .get(&row.id)
-                        .cloned()
+                        .name(row.id)
+                        .map(str::to_owned)
                         .unwrap_or_else(|| format!("Entity#{}", row.id.index));
                     rows.push((row, wpos, name));
                 }
@@ -712,12 +680,12 @@ mod tests {
         assert!(w.set_bone_attachment(child, Some(socket)));
         assert!(!w.attach(parent, child));
         assert!(w.attach(child, other));
-        assert!(!w.bone_attachments().contains_key(&child));
+        assert!(w.component::<BoneSocketAttachment>(child).is_none());
         assert!(w.set_bone_attachment(child, Some(socket)));
         w.despawn(parent);
         let new = w.spawn(Default::default())?;
         assert_eq!(new.index, parent.index);
-        assert!(w.bone_attachments().is_empty());
+        assert!(w.query::<BoneSocketAttachment>().next().is_none());
         assert!(w.parent(child).is_none());
         assert!(!w.attach(child, parent));
         Ok(())
@@ -751,7 +719,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        world.relations.scene_graph.attach(torch, hero);
+        world.hierarchy.attach(torch, hero);
 
         assert_eq!(
             world.registry.locations[hero.index as usize].chunk_coord,
@@ -797,7 +765,7 @@ mod tests {
             IVec3::new(1, 0, 0)
         );
         assert!((world.world_position(hero).unwrap().x - cross_x).abs() < 1e-4);
-        assert_eq!(world.relations.scene_graph.parent(torch), Some(hero));
+        assert_eq!(world.hierarchy.parent(torch), Some(hero));
 
         // Unloading both chunks returns ALL 64 KiB blocks back to arena free-list!
         world.unload_chunk(IVec3::new(0, 0, 0));
@@ -840,7 +808,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        w.relations.scene_graph.attach(live, parent);
+        w.hierarchy.attach(live, parent);
         w.register_chunk_blueprint(ChunkBlueprint {
             coord: IVec3::ZERO,
             detail_entities: vec![EntitySpawnDesc::default()],
@@ -850,7 +818,7 @@ mod tests {
             let stats = w.update_streaming(DVec3::X * distance).unwrap();
             assert_eq!(stats.total_entities, count);
             assert!(w.is_alive(live));
-            assert_eq!(w.relations.scene_graph.parent(live), Some(parent));
+            assert_eq!(w.hierarchy.parent(live), Some(parent));
             assert_eq!(w.world_position(parent), Some(remote));
         }
         w.set_world_transform(live, DVec3::X * 150., Quat::IDENTITY, None);

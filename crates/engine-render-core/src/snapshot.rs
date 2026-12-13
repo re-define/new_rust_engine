@@ -1375,7 +1375,12 @@ mod tests {
             .expect("spawn assembly 1");
 
         // Zero flattened child entities, zero CPU bone_attachments!
-        assert!(world.bone_attachments().is_empty());
+        assert!(
+            world
+                .query::<engine_world::BoneSocketAttachment>()
+                .next()
+                .is_none()
+        );
         assert_eq!(world.query::<engine_world::AssemblyComponent>().count(), 2);
 
         let cam = test_camera();
