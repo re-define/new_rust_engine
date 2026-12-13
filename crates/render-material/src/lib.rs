@@ -13,7 +13,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderSystem, modules::ModuleBuildEnv,
+    RenderBlackboard, RenderContext, RenderSystem,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
@@ -65,12 +65,12 @@ struct MaterialResolvePush {
 }
 const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 32);
 
-pub struct SurfaceMaterialModule;
+pub struct SurfaceMaterial;
 
-impl RenderSystem for SurfaceMaterialModule {
+impl RenderSystem for SurfaceMaterial {
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {

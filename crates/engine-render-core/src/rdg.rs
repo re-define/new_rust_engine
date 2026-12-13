@@ -536,6 +536,17 @@ impl GpuSystemGraph {
         self.images[id.0 as usize].res
     }
 
+    /// A declared logical output can disappear when its last writer is disabled
+    /// or replaced. Never present an imported image left over from another frame.
+    pub(crate) fn writes_image(&self, id: RdgImageId) -> bool {
+        self.passes.iter().rev().any(|system| {
+            system
+                .image_accesses
+                .iter()
+                .any(|a| a.id == id && a.usage.is_write())
+        })
+    }
+
     pub fn mark_external_output(&mut self, id: RdgImageId) {
         self.external_outputs.insert(id);
     }

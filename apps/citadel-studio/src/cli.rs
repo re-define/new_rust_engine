@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use engine_render_core::modules::{
+use engine_render_core::{
     DirectMode, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
 };
 use engine_runtime::GpuProfileMode;

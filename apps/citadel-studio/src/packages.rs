@@ -53,7 +53,7 @@ pub fn resolve_scene(root: &Path, arg: &str) -> PathBuf {
 pub struct StudioRun {
     pub size: [u32; 2],
     pub npcs: usize,
-    pub render: engine_render_core::modules::RenderOptions,
+    pub render: engine_render_core::RenderOptions,
 }
 pub fn config(
     assets: &Path,

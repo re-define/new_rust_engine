@@ -4,7 +4,7 @@ use engine_assets::{
     gltf_loader::{load_gltf_scene, load_image_texture},
     load_clod_v2, skin_foliage_mesh_in_bounds,
 };
-use engine_render_core::modules::PcgMode;
+use engine_render_core::PcgMode;
 use engine_world::ChunkBlueprint;
 use glam::{IVec3, Mat4};
 use std::collections::BTreeMap;

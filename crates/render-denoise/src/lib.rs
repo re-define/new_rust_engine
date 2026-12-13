@@ -6,7 +6,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderSystem, modules::ModuleBuildEnv,
+    RenderBlackboard, RenderContext, RenderSystem,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
@@ -31,7 +31,7 @@ pub struct RelaxAtrousDenoiser;
 impl RenderSystem for RelaxAtrousDenoiser {
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {

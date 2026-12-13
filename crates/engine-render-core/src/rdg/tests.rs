@@ -45,6 +45,8 @@ fn rdg_dead_pass_culling_and_barrier_synthesis() {
         },
         false,
     );
+    assert!(rdg.writes_image(a));
+    assert!(!rdg.writes_image(b));
     rdg.add_image_system(
         "consume_a_produce_b",
         vec![

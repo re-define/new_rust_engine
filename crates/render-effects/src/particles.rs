@@ -1,7 +1,7 @@
 //! Point producers and consumers communicate through a typed blackboard slot.
 //! A different producer can provide authored or procedurally generated points.
 use super::*;
-use engine_render_core::modules::{ComputeBuffer, ParticleMode, PcgMode};
+use engine_render_core::{ComputeBuffer, ParticleMode, PcgMode};
 
 /// World-space float3 position and a u32 seed per point (16 bytes).
 #[derive(Clone, Copy)]
@@ -26,12 +26,12 @@ struct Push {
     hdr: u32,
 }
 impl RenderSystem for WorldScatter {
-    fn is_enabled(&self, env: &ModuleBuildEnv) -> bool {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.pcg != PcgMode::Off
     }
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
@@ -70,12 +70,12 @@ impl RenderSystem for WorldScatter {
 }
 
 impl RenderSystem for ParticleSystem {
-    fn is_enabled(&self, env: &ModuleBuildEnv) -> bool {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.particles != ParticleMode::Off
     }
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {

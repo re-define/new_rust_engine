@@ -16,8 +16,8 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess,
-    RdgImageId, RdgQueue, RdgUsage, RenderBlackboard, RenderSystem, cluster_args,
-    gpu_scene::DrawIndexedIndirectCmd, modules::ModuleBuildEnv,
+    RdgImageId, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem, cluster_args,
+    gpu_scene::DrawIndexedIndirectCmd,
 };
 use engine_rhi_vulkan::{DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT};
 
@@ -290,11 +290,11 @@ impl Phase {
     }
 }
 
-pub struct VisibilityGeometryModule;
+pub struct VisibilityGeometry;
 
-impl VisibilityGeometryModule {
+impl VisibilityGeometry {
     fn emit_hiz_build(
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         cam_bda: u64,
         vis64_buf: RdgBufferId,
@@ -381,7 +381,7 @@ impl VisibilityGeometryModule {
     }
 
     fn record_geometry_pass(
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         dep_id: RdgImageId,
         phase: Phase,
@@ -623,10 +623,10 @@ impl VisibilityGeometryModule {
     }
 }
 
-impl RenderSystem for VisibilityGeometryModule {
+impl RenderSystem for VisibilityGeometry {
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {

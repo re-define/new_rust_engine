@@ -6,10 +6,10 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderSystem, modules::ModuleBuildEnv,
+    RenderBlackboard, RenderContext, RenderSystem,
 };
 
-pub use gi::Gi12;
+pub use gi::{Gi12, GiResources};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -92,7 +92,7 @@ pub enum SkyLut {
 impl RenderSystem for SkyLut {
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
@@ -191,7 +191,7 @@ pub enum Gtao {
 impl RenderSystem for Gtao {
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
@@ -258,7 +258,7 @@ pub struct LightGrid;
 impl RenderSystem for LightGrid {
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         _bb: &mut RenderBlackboard,
     ) -> Result<()> {
@@ -293,7 +293,7 @@ pub struct DirectLighting;
 impl RenderSystem for DirectLighting {
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
@@ -307,7 +307,7 @@ impl RenderSystem for DirectLighting {
         let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
         let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
 
-        let mega = env.config.options.direct == engine_render_core::modules::DirectMode::Mega;
+        let mega = env.config.options.direct == engine_render_core::DirectMode::Mega;
         let tlas = env.gpu_scene.rays.tlas;
         let mut images = vec![
             RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),

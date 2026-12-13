@@ -1,11 +1,10 @@
 //! Default render ECS composition. Applications may replace any feature by name.
 use engine_render_core::{RenderSystemGraph, SystemSpec as S};
 use render_denoise::RelaxAtrousDenoiser;
-use render_effects::AerialSkyEffectsModule;
-use render_geometry::VisibilityGeometryModule;
+use render_effects::Atmosphere;
+use render_geometry::VisibilityGeometry;
 use render_lighting::{DirectLighting, Gtao, LightGrid, SkyLut};
-use render_material::SurfaceMaterialModule;
-use render_post::TaaAndAcesPostStage;
+use render_material::SurfaceMaterial;
 use render_shadow::{RayShadows, Vsm};
 pub fn default_render_systems() -> RenderSystemGraph {
     let mut graph = RenderSystemGraph::default();
@@ -20,43 +19,59 @@ pub fn default_render_systems() -> RenderSystemGraph {
                 "GeometryPages",
             ])
             .writes(&["Visibility", "Depth"]),
-        VisibilityGeometryModule,
+        VisibilityGeometry,
     );
     graph.add(
         S::new("SurfaceMaterial")
             .after(&["VisibilityGeometry"])
             .reads(&["Visibility", "Materials", "TexturePages", "SkinBuffer"])
             .writes(&["GBuffer", "MotionVectors"]),
-        SurfaceMaterialModule,
+        SurfaceMaterial,
     );
     shadows(&mut graph);
     lighting(&mut graph);
-    graph.add(
-        S::new("Gi12")
-            .after(&["DirectLighting"])
-            .reads(&[
-                "GBuffer",
-                "MotionVectors",
-                "Direct",
-                "SkyView",
-                "Visibility",
-            ])
-            .writes(&["Indirect"]),
-        render_lighting::Gi12,
-    );
+    indirect(&mut graph);
     graph.add(
         S::new("RelaxAtrous")
-            .after(&["Gi12"])
+            .after(&["GiResolve"])
             .reads(&["Direct", "Indirect", "GBuffer", "Visibility"])
             .writes(&["ResolvedLighting"]),
         RelaxAtrousDenoiser,
     );
     graph.add(
+        S::new("FogInject")
+            .after(&["LightGrid", "VsmMerge", "SkyIrradiance"])
+            .reads(&[
+                "View",
+                "LightGrid",
+                "LightBuffer",
+                "SkySH",
+                "VsmPool",
+                "VsmMapping",
+                "TLAS",
+            ])
+            .writes(&["FogScattering"]),
+        Atmosphere::FogInject,
+    );
+    graph.add(
+        S::new("FogIntegrate")
+            .after(&["FogInject"])
+            .reads(&["FogScattering"])
+            .writes(&["VolumetricFog"]),
+        Atmosphere::FogIntegrate,
+    );
+    graph.add(
         S::new("Atmosphere")
-            .after(&["RelaxAtrous"])
-            .reads(&["ResolvedLighting", "SkyView", "SkyAerial", "Visibility"])
+            .after(&["RelaxAtrous", "FogIntegrate"])
+            .reads(&[
+                "ResolvedLighting",
+                "SkyView",
+                "SkyAerial",
+                "Visibility",
+                "VolumetricFog",
+            ])
             .writes(&["Hdr"]),
-        AerialSkyEffectsModule,
+        Atmosphere::Composite,
     );
     graph.add(
         S::new("WorldScatter")
@@ -71,14 +86,72 @@ pub fn default_render_systems() -> RenderSystemGraph {
             .writes(&["Hdr"]),
         render_effects::ParticleSystem,
     );
-    graph.add(
-        S::new("TaaAndAces")
-            .after(&["Particles"])
-            .reads(&["Hdr", "MotionVectors"])
-            .writes(&["TaaHistory", "Ldr"]),
-        TaaAndAcesPostStage,
-    );
+    render_post::add_post_systems(&mut graph);
     graph
+}
+
+fn indirect(g: &mut RenderSystemGraph) {
+    use render_lighting::Gi12;
+    g.add(
+        S::new("GiPrepare")
+            .after(&["DirectLighting"])
+            .reads(&["View", "TLAS", "LightBuffer"])
+            .writes(&["GiResources", "GiPrevious"]),
+        Gi12::Prepare,
+    );
+    g.add(
+        S::new("GiClear")
+            .after(&["GiPrepare"])
+            .reads(&["GiResources"])
+            .writes(&["GiHash"]),
+        Gi12::Clear,
+    );
+    g.add(
+        S::new("GiTrace")
+            .after(&["GiClear"])
+            .reads(&[
+                "GiResources",
+                "GiPrevious",
+                "TLAS",
+                "LightBuffer",
+                "GBuffer",
+                "MotionVectors",
+                "Direct",
+                "SkyView",
+                "Visibility",
+            ])
+            .writes(&["GiHash", "GiProbes"]),
+        Gi12::Trace,
+    );
+    g.add(
+        S::new("GiFilter1")
+            .after(&["GiTrace"])
+            .reads(&["GiProbes"])
+            .writes(&["GiScratch"]),
+        Gi12::Filter1,
+    );
+    g.add(
+        S::new("GiFilter2")
+            .after(&["GiFilter1"])
+            .reads(&["GiScratch"])
+            .writes(&["GiProbes"]),
+        Gi12::Filter2,
+    );
+    g.add(
+        S::new("GiResolve")
+            .after(&["GiFilter2"])
+            .reads(&[
+                "GiResources",
+                "GiPrevious",
+                "GiProbes",
+                "MotionVectors",
+                "GBuffer",
+                "Visibility",
+                "Indirect",
+            ])
+            .writes(&["Indirect", "GiPixels"]),
+        Gi12::Resolve,
+    );
 }
 
 fn shadows(g: &mut RenderSystemGraph) {
@@ -291,8 +364,17 @@ mod tests {
                 "VsmResolve",
                 "DirectLighting",
             ],
-            ["GtaoSample", "GtaoBilateral", "DirectLighting", "Gi12"],
-            ["DirectLighting", "Atmosphere", "TaaAndAces", "FrameOutput"],
+            ["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
+            ["DirectLighting", "Atmosphere", "TaaResolve", "FrameOutput"],
+            ["GiTrace", "GiFilter1", "GiFilter2", "GiResolve"],
+            ["FogInject", "FogIntegrate", "Atmosphere", "TaaResolve"],
+            [
+                "TaaResolve",
+                "ExposureHistogram",
+                "ExposureAdapt",
+                "Tonemap",
+            ],
+            ["BloomDownMip1", "BloomDownMip5", "BloomUpMip0", "Tonemap"],
         ] {
             for pair in chain.windows(2) {
                 assert!(level(pair[0]) < level(pair[1]));

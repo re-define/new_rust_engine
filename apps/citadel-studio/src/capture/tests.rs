@@ -3,10 +3,7 @@ use super::*;
 #[test]
 #[ignore = "requires Vulkan and the highpass scene assets"]
 fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
-    use engine_render_core::{
-        DenoiseMode,
-        modules::{ParticleMode, RenderOptions},
-    };
+    use engine_render_core::{DenoiseMode, ParticleMode, RenderOptions};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
@@ -196,7 +193,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
 #[test]
 #[ignore = "requires Vulkan and Highpass assets"]
 fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
-    use engine_render_core::modules::{RenderOptions, ShadowMode};
+    use engine_render_core::{RenderOptions, ShadowMode};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {

@@ -3,11 +3,11 @@
 
 pub mod blackboard;
 pub mod cluster_templates;
+mod context;
 pub mod geometry_streaming;
 pub mod gpu_scene;
 pub mod layout;
 pub mod lighting_luts;
-pub mod modules;
 pub mod paging;
 pub mod ray_scene;
 pub mod rdg;
@@ -21,12 +21,15 @@ pub mod shaders {
 }
 
 pub use blackboard::{RenderBlackboard, RenderImageResource};
+pub use context::{
+    ComputeBuffer, DenoiseMode, DirectMode, IndirectMode, ParticleMode, PcgMode, RenderConfig,
+    RenderContext, RenderOptions, RenderSystem, ShadowMode,
+};
 pub use engine_core::system_graph::SystemSpec;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
     FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout, RenderPipelines,
 };
-pub use modules::{DenoiseMode, RenderConfig, RenderSystem};
 pub use paging::PageBudgets;
 pub use rdg::{
     GpuCommand, GpuSystemGraph, QueueBatch, RdgAliasRegion, RdgBufferId, RdgBufferUsage,

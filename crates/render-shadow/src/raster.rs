@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn record(
-    env: &ModuleBuildEnv,
+    env: &RenderContext,
     rdg: &mut GpuSystemGraph,
     bb: &RenderBlackboard,
     virtual_pages: bool,

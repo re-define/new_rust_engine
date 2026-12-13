@@ -109,7 +109,7 @@ impl Default for RenderConfig {
 }
 
 /// Immutable render ECS access. Writes are declared on GPU systems.
-pub struct ModuleBuildEnv<'a> {
+pub struct RenderContext<'a> {
     pub snapshot: &'a RenderSnapshot,
     pub config: &'a RenderConfig,
     pub gpu_scene: &'a GpuSceneCache,
@@ -129,7 +129,7 @@ impl ComputeBuffer {
         rdg.fill_buffer(pass, self.id, 0);
     }
 }
-impl ModuleBuildEnv<'_> {
+impl RenderContext<'_> {
     /// Lazily allocated for this render extent. Use only in compute passes
     /// submitted on Graphics. All modules sharing a name share the same buffer.
     pub fn compute_buffer(
@@ -206,7 +206,7 @@ impl ModuleBuildEnv<'_> {
 /// One replaceable render feature. A feature may produce multiple dispatches,
 /// each with its own resource dependencies and queue preference.
 pub trait RenderSystem: Send + Sync + 'static {
-    fn is_enabled(&self, _env: &ModuleBuildEnv) -> bool {
+    fn is_enabled(&self, _env: &RenderContext) -> bool {
         true
     }
     fn uses_ray_scene(&self) -> bool {
@@ -214,7 +214,7 @@ pub trait RenderSystem: Send + Sync + 'static {
     }
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         graph: &mut GpuSystemGraph,
         blackboard: &mut RenderBlackboard,
     ) -> Result<()>;

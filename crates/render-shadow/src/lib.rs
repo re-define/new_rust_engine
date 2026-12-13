@@ -7,9 +7,8 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderSystem, cluster_args,
+    RenderBlackboard, RenderContext, RenderSystem, cluster_args,
     gpu_scene::{DrawIndexedIndirectCmd, GpuSceneCache},
-    modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT};
 
@@ -161,12 +160,12 @@ impl RenderSystem for RayShadows {
     fn uses_ray_scene(&self) -> bool {
         true
     }
-    fn is_enabled(&self, env: &ModuleBuildEnv) -> bool {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.enable_shadows && env.gpu_scene.rays.tlas != 0
     }
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
@@ -232,7 +231,7 @@ pub enum Vsm {
 }
 
 impl RenderSystem for Vsm {
-    fn is_enabled(&self, env: &ModuleBuildEnv) -> bool {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
         let scene = env.gpu_scene;
         env.config.enable_shadows
             && scene.rays.tlas == 0
@@ -248,7 +247,7 @@ impl RenderSystem for Vsm {
     }
     fn record(
         &self,
-        env: &ModuleBuildEnv,
+        env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {

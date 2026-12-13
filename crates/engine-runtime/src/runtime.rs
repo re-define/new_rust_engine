@@ -42,7 +42,7 @@ use std::time::Instant;
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub pipeline: fn() -> engine_render_core::RenderSystemGraph,
-    pub render: engine_render_core::modules::RenderOptions,
+    pub render: engine_render_core::RenderOptions,
     pub width: u32,
     pub height: u32,
     pub worker_threads: usize,

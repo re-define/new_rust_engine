@@ -5,7 +5,7 @@ mod stats;
 
 use crate::{
     GpuSceneCache, GpuSystemGraph, GpuTransferStaging, RdgCompileReport, RenderBlackboard,
-    RenderConfig, RenderSnapshot, RenderSystem, modules::ModuleBuildEnv,
+    RenderConfig, RenderContext, RenderSnapshot, RenderSystem,
 };
 use anyhow::{Context, Result, ensure};
 use ash::vk;
@@ -30,8 +30,8 @@ impl RenderFrame<'_> {
     fn slot(&self) -> usize {
         self.snapshot.frame_index as usize % MAX_FRAMES_IN_FLIGHT
     }
-    fn env(&self) -> ModuleBuildEnv<'_> {
-        ModuleBuildEnv {
+    fn env(&self) -> RenderContext<'_> {
+        RenderContext {
             snapshot: self.snapshot,
             config: self.config,
             gpu_scene: self.gpu_scene,
@@ -357,11 +357,14 @@ impl RenderSystemGraph {
                             .with_context(|| format!("render system {name}"))?;
                     }
                 }
-                FrameOutput => output::record(
-                    &frame,
-                    targets.as_ref().context("frame has no targets")?,
-                    &mut gpu,
-                ),
+                FrameOutput => {
+                    let board = targets.as_ref().context("frame has no targets")?;
+                    ensure!(
+                        gpu.writes_image(board.ldr_output),
+                        "no enabled GPU system wrote the Ldr output of this frame"
+                    );
+                    output::record(&frame, board, &mut gpu);
+                }
             }
             if let (Some(g), Some(t)) = (&mut capture, start) {
                 g.nodes[i].skipped = !enabled;
