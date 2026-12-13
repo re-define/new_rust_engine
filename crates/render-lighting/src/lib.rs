@@ -11,8 +11,8 @@ mod gi;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    LightingAlgorithm, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
-    RenderBlackboard, modules::ModuleBuildEnv,
+    GpuCommand, GpuSystemGraph, LightingAlgorithm, RdgBufferUsage, RdgImageAccess, RdgQueue,
+    RdgUsage, RenderBlackboard, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 pub use gi::Gi12;
@@ -96,7 +96,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
     fn build_lighting_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let alb_id = bb.gbuf_albedo.expect("gbuf_albedo registered");
@@ -141,12 +141,12 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             width: rdg.image_info(trans_id).extent.width,
             height: rdg.image_info(trans_id).extent.height,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "SkyAtmosphereTransmittanceLut",
             RdgQueue::AsyncCompute,
             vec![RdgImageAccess::all(trans_id, RdgUsage::ComputeStorageWrite)],
             vec![],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_transmittance,
                 push_constants: bytemuck::bytes_of(&trans_pc).to_vec(),
                 groups: [trans_pc.width.div_ceil(8), trans_pc.height.div_ceil(8), 1],
@@ -166,7 +166,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             width: rdg.image_info(ms_id).extent.width,
             height: rdg.image_info(ms_id).extent.height,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "SkyAtmosphereMultiScatterLut",
             RdgQueue::AsyncCompute,
             vec![
@@ -174,7 +174,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
                 RdgImageAccess::all(ms_id, RdgUsage::ComputeStorageWrite),
             ],
             vec![],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_multiscatter,
                 push_constants: bytemuck::bytes_of(&ms_pc).to_vec(),
                 groups: [ms_pc.width.div_ceil(8), ms_pc.height.div_ceil(8), 1],
@@ -194,7 +194,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             width: rdg.image_info(sv_id).extent.width,
             height: rdg.image_info(sv_id).extent.height,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "SkyAtmosphereViewLut",
             RdgQueue::AsyncCompute,
             vec![
@@ -203,7 +203,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
                 RdgImageAccess::all(sv_id, RdgUsage::ComputeStorageWrite),
             ],
             vec![],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_view,
                 push_constants: bytemuck::bytes_of(&sv_pc).to_vec(),
                 groups: [sv_pc.width.div_ceil(8), sv_pc.height.div_ceil(8), 1],
@@ -223,7 +223,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             width: rdg.image_info(aer_id).extent.width,
             height: rdg.image_info(aer_id).extent.height,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "SkyAtmosphereAerialPerspectiveLut",
             RdgQueue::AsyncCompute,
             vec![
@@ -232,7 +232,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
                 RdgImageAccess::all(aer_id, RdgUsage::ComputeStorageWrite),
             ],
             vec![],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_aerial,
                 push_constants: bytemuck::bytes_of(&aer_pc).to_vec(),
                 groups: [aer_pc.width.div_ceil(8), aer_pc.height.div_ceil(8), 1],
@@ -252,7 +252,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             width: 64,
             height: 1,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "RealTimeSkyLightSHPass",
             RdgQueue::AsyncCompute,
             vec![
@@ -260,7 +260,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
                 RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
             ],
             vec![(sky_sh_buf, RdgBufferUsage::ComputeStorageWrite)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_ibl_sh,
                 push_constants: bytemuck::bytes_of(&sh_pc).to_vec(),
                 groups: [1, 1, 1],
@@ -280,7 +280,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             width: rdg.image_info(pref_id).extent.width,
             height: rdg.image_info(pref_id).extent.height,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "RealTimeSkyLightPrefilterPass",
             RdgQueue::AsyncCompute,
             vec![
@@ -288,7 +288,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
                 RdgImageAccess::all(pref_id, RdgUsage::ComputeStorageReadWrite),
             ],
             vec![],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_ibl_prefilter,
                 push_constants: bytemuck::bytes_of(&pref_pc).to_vec(),
                 groups: [pref_pc.width.div_ceil(8), pref_pc.height.div_ceil(8), 1],
@@ -309,7 +309,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             full_h: h,
             _pad0: 0,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "HalfResHzbGtaoPass",
             RdgQueue::AsyncCompute,
             vec![
@@ -317,7 +317,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
                 RdgImageAccess::all(gtao_raw_id, RdgUsage::ComputeStorageWrite),
             ],
             vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.gtao,
                 push_constants: bytemuck::bytes_of(&gtao_pc).to_vec(),
                 groups: [half_w.div_ceil(8), half_h.div_ceil(8), 1],
@@ -331,7 +331,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             out_gtao_slot: rdg.image_info(gtao_filt_id).storage_slot,
             ..gtao_pc
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "HalfResGtaoBilateralBlurPass",
             RdgQueue::AsyncCompute,
             vec![
@@ -340,7 +340,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
                 RdgImageAccess::all(gtao_filt_id, RdgUsage::ComputeStorageWrite),
             ],
             vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.gtao_blur,
                 push_constants: bytemuck::bytes_of(&gtao_blur_pc).to_vec(),
                 groups: [half_w.div_ceil(8), half_h.div_ceil(8), 1],
@@ -356,12 +356,12 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             light_count: env.gpu_scene.active_light_count,
             _pad0: 0,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClusteredLightGridCullPass",
             RdgQueue::AsyncCompute,
             vec![],
             vec![(light_grid_buf, RdgBufferUsage::ComputeStorageWrite)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.light_grid_cull,
                 push_constants: bytemuck::bytes_of(&lg_pc).to_vec(),
                 groups: engine_render_core::layout::LIGHT_GRID,
@@ -427,7 +427,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             height: h,
         };
 
-        rdg.add_pass_full(
+        rdg.add_system(
             if mega {
                 "MegaLightsDirect"
             } else {
@@ -436,7 +436,7 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             RdgQueue::Graphics,
             images,
             buffers,
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: if tlas != 0 {
                     env.gpu_scene.pipelines.lighting_rt
                 } else {

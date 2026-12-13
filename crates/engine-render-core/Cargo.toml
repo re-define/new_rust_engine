@@ -14,3 +14,4 @@ engine-rhi-vulkan.workspace = true
 engine-world.workspace = true
 glam.workspace = true
 gpu-allocator.workspace = true
+serde.workspace = true

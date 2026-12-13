@@ -15,8 +15,8 @@ use anyhow::Result;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuSceneCache, RdgBufferId, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgImageId,
-    RdgPassKind, RdgQueue, RdgUsage, RenderBlackboard, RenderModule, RenderStage, cluster_args,
+    GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess,
+    RdgImageId, RdgQueue, RdgUsage, RenderBlackboard, RenderModule, RenderStage, cluster_args,
     gpu_scene::DrawIndexedIndirectCmd, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT};
@@ -295,7 +295,7 @@ pub struct VisibilityGeometryModule;
 impl VisibilityGeometryModule {
     fn emit_hiz_build(
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         cam_bda: u64,
         vis64_buf: RdgBufferId,
         hiz_buf: RdgBufferId,
@@ -322,7 +322,7 @@ impl VisibilityGeometryModule {
                 _pad0: 0,
                 _pad1: 0,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 if is_final {
                     "HiZBuildFinal_Mip0"
                 } else {
@@ -334,7 +334,7 @@ impl VisibilityGeometryModule {
                     (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                     (hiz_buf, RdgBufferUsage::ComputeStorageWrite),
                 ],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: hiz_pipe,
                     push_constants: bytemuck::bytes_of(&pc).to_vec(),
                     groups: [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
@@ -361,7 +361,7 @@ impl VisibilityGeometryModule {
                 _pad0: 0,
                 _pad1: 0,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 if is_final {
                     "HiZBuildFinal_Downsample"
                 } else {
@@ -370,7 +370,7 @@ impl VisibilityGeometryModule {
                 RdgQueue::Graphics,
                 vec![],
                 vec![(hiz_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: hiz_pipe,
                     push_constants: bytemuck::bytes_of(&pc).to_vec(),
                     groups: [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
@@ -382,7 +382,7 @@ impl VisibilityGeometryModule {
 
     fn record_geometry_pass(
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         dep_id: RdgImageId,
         phase: Phase,
         dag_active: bool,
@@ -542,12 +542,12 @@ impl VisibilityGeometryModule {
             }),
         };
 
-        rdg.add_pass_full(
+        rdg.add_system(
             pass_name,
             RdgQueue::Graphics,
             vec![RdgImageAccess::all(dep_id, RdgUsage::DepthAttachmentWrite)],
             buffer_accesses,
-            RdgPassKind::GraphicsSecondary {
+            GpuCommand::GraphicsSecondary {
                 rendering,
                 secondary_cmds,
             },
@@ -571,7 +571,7 @@ impl VisibilityGeometryModule {
             count_word_idx: tri_word + 3,
             pass_bit,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             tri_pass_name,
             RdgQueue::Graphics,
             vec![],
@@ -581,7 +581,7 @@ impl VisibilityGeometryModule {
                 (cluster_args_buf_id, RdgBufferUsage::IndirectAndComputeRead),
                 (vis64_buf_id, RdgBufferUsage::ComputeAtomicOverlap),
             ],
-            RdgPassKind::ComputeIndirect {
+            GpuCommand::ComputeIndirect {
                 pipeline: env.gpu_scene.pipelines.cluster_soft_rast,
                 push_constants: bytemuck::bytes_of(&tri_soft_pc).to_vec(),
                 args_buffer: cluster_args_buf,
@@ -601,7 +601,7 @@ impl VisibilityGeometryModule {
             count_word_idx: brick_word + 3,
             pass_bit,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             brick_pass_name,
             RdgQueue::Graphics,
             vec![],
@@ -614,7 +614,7 @@ impl VisibilityGeometryModule {
                 ),
                 (vis64_buf_id, RdgBufferUsage::ComputeAtomicOverlap),
             ],
-            RdgPassKind::ComputeIndirect {
+            GpuCommand::ComputeIndirect {
                 pipeline: env.gpu_scene.pipelines.brick_soft_rast,
                 push_constants: bytemuck::bytes_of(&brick_soft_pc).to_vec(),
                 args_buffer: cluster_args_buf,
@@ -638,7 +638,7 @@ impl RenderModule for VisibilityGeometryModule {
     fn build_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let dep_id = bb.depth_reverse_z.expect("depth_reverse_z registered");
@@ -711,12 +711,12 @@ impl RenderModule for VisibilityGeometryModule {
                 patch_count: dirty_patches,
                 max_instances: GpuSceneCache::MAX_INSTANCES as u32,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 "GpuSceneDirtyScatterPass",
                 RdgQueue::Graphics,
                 vec![],
                 vec![(inst_buf, RdgBufferUsage::ComputeStorageWrite)],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: env.gpu_scene.pipelines.gpu_scene_scatter,
                     push_constants: bytemuck::bytes_of(&sc_pc).to_vec(),
                     groups: [dirty_patches.div_ceil(64), 1, 1],
@@ -728,78 +728,78 @@ impl RenderModule for VisibilityGeometryModule {
 
         // 0. Fast GPU-side zero-clear (`vkCmdFillBuffer`) of `vis64_buf` + `GpuOnly` VRAM atomic/args buffers!
         // RDG automatically inserts exact TRANSFER -> consumer Synchronization2 barriers!
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearVisBuffer64",
             RdgQueue::Graphics,
             vec![],
             vec![(vis64_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: vis64_handle,
                 value: 0,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearBrickDepthBucketsBuf",
             RdgQueue::Graphics,
             vec![],
             vec![(depth_buckets_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: fb.brick_depth_buckets_buf.handle,
                 value: 0,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearGpuFeedbackBuf",
             RdgQueue::Graphics,
             vec![],
             vec![(feedback_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: fb.feedback_buf.handle,
                 value: 0,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearClusterArgsBuf",
             RdgQueue::Graphics,
             vec![],
             vec![(c_args_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: c_args_handle,
                 value: 0,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearVsmWantedBuf",
             RdgQueue::Graphics,
             vec![],
             vec![(vsm_wanted_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: fb.vsm_wanted_buf.handle,
                 value: 0,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearGeomFeedbackBuf",
             RdgQueue::Graphics,
             vec![],
             vec![(geom_feedback_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: fb.geom_feedback_buf.handle,
                 value: 0,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearGeomUsedBitsBuf",
             RdgQueue::Graphics,
             vec![],
             vec![(geom_used_bits_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: fb.geom_page_used_bits_buf.handle,
                 value: 0,
             },
@@ -827,7 +827,7 @@ impl RenderModule for VisibilityGeometryModule {
                 pass_mode: 0,
                 _pad0: 0,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 "GpuCullPass1_FrustumAndPrevHiZ",
                 RdgQueue::Graphics,
                 vec![],
@@ -843,7 +843,7 @@ impl RenderModule for VisibilityGeometryModule {
                     (deferred_occ_buf, RdgBufferUsage::ComputeStorageWrite),
                     (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
                 ],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: env.gpu_scene.pipelines.cull_frustum,
                     push_constants: bytemuck::bytes_of(&cull_p1).to_vec(),
                     groups: [inst_count.div_ceil(64), 1, 1],
@@ -868,7 +868,7 @@ impl RenderModule for VisibilityGeometryModule {
                 max_candidates: GpuSceneCache::MAX_CLUSTERS as u32,
                 error_threshold_px: dag_error_threshold_px,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 "ClusterInstancesSeedPass",
                 RdgQueue::Graphics,
                 vec![],
@@ -880,7 +880,7 @@ impl RenderModule for VisibilityGeometryModule {
                     (geom_feedback_buf, RdgBufferUsage::ComputeAtomicOverlap),
                     (geom_used_bits_buf, RdgBufferUsage::ComputeAtomicOverlap),
                 ],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: env.gpu_scene.pipelines.cluster_instances,
                     push_constants: bytemuck::bytes_of(&seed_pc).to_vec(),
                     groups: [inst_count.div_ceil(64), 1, 1],
@@ -965,12 +965,12 @@ impl RenderModule for VisibilityGeometryModule {
                     bvh_bufs.push((hiz_buf, RdgBufferUsage::ComputeStorageRead));
                     bvh_bufs.push((bvh_def_buf, RdgBufferUsage::ComputeStorageReadWrite));
                 }
-                rdg.add_pass_full(
+                rdg.add_system(
                     BVH_PASS_NAMES[lvl as usize],
                     RdgQueue::Graphics,
                     vec![],
                     bvh_bufs,
-                    RdgPassKind::ComputeIndirect {
+                    GpuCommand::ComputeIndirect {
                         pipeline: env.gpu_scene.pipelines.cluster_bvh,
                         push_constants: bytemuck::bytes_of(&bvh_pc).to_vec(),
                         args_buffer: c_args_handle,
@@ -1003,7 +1003,7 @@ impl RenderModule for VisibilityGeometryModule {
                 max_vis_brick: GpuSceneCache::MAX_BRICK_JOBS as u32,
                 pass_and_soft_cap: ((GpuSceneCache::MAX_SOFT_BRICKS as u32) << 1),
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 "ClusterOcclusionPass1",
                 RdgQueue::Graphics,
                 vec![],
@@ -1019,7 +1019,7 @@ impl RenderModule for VisibilityGeometryModule {
                     (depth_buckets_buf, RdgBufferUsage::ComputeStorageReadWrite),
                     (c_args_buf, RdgBufferUsage::IndirectAndComputeReadWrite),
                 ],
-                RdgPassKind::ComputeIndirect {
+                GpuCommand::ComputeIndirect {
                     pipeline: env.gpu_scene.pipelines.cluster_occlusion,
                     push_constants: bytemuck::bytes_of(&occ_p1).to_vec(),
                     args_buffer: c_args_handle,
@@ -1033,12 +1033,12 @@ impl RenderModule for VisibilityGeometryModule {
                 base_block: 0,
                 _pad0: 0,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 "BrickDepthPrefixPass1",
                 RdgQueue::Graphics,
                 vec![],
                 vec![(depth_buckets_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: env.gpu_scene.pipelines.brick_depth_prefix,
                     push_constants: bytemuck::bytes_of(&pref_p1).to_vec(),
                     groups: [2, 1, 1], // WG 0 = SW block 0, WG 1 = HW block 1
@@ -1055,7 +1055,7 @@ impl RenderModule for VisibilityGeometryModule {
                 max_items: GpuSceneCache::MAX_SOFT_BRICKS as u32,
                 _pad0: 0,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 "BrickDepthScatterSW_Pass1",
                 RdgQueue::Graphics,
                 vec![],
@@ -1065,7 +1065,7 @@ impl RenderModule for VisibilityGeometryModule {
                     (depth_buckets_buf, RdgBufferUsage::ComputeAtomicOverlap),
                     (c_args_buf, RdgBufferUsage::IndirectAndComputeRead),
                 ],
-                RdgPassKind::ComputeIndirect {
+                GpuCommand::ComputeIndirect {
                     pipeline: env.gpu_scene.pipelines.brick_depth_scatter,
                     push_constants: bytemuck::bytes_of(&scat_sw_p1).to_vec(),
                     args_buffer: c_args_handle,
@@ -1083,7 +1083,7 @@ impl RenderModule for VisibilityGeometryModule {
                 max_items: GpuSceneCache::MAX_BRICK_JOBS as u32,
                 _pad0: 0,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 "BrickDepthScatterHW_Pass1",
                 RdgQueue::Graphics,
                 vec![],
@@ -1093,7 +1093,7 @@ impl RenderModule for VisibilityGeometryModule {
                     (depth_buckets_buf, RdgBufferUsage::ComputeAtomicOverlap),
                     (c_args_buf, RdgBufferUsage::IndirectAndComputeRead),
                 ],
-                RdgPassKind::ComputeIndirect {
+                GpuCommand::ComputeIndirect {
                     pipeline: env.gpu_scene.pipelines.brick_depth_scatter,
                     push_constants: bytemuck::bytes_of(&scat_hw_p1).to_vec(),
                     args_buffer: c_args_handle,
@@ -1131,7 +1131,7 @@ impl RenderModule for VisibilityGeometryModule {
                     pass_mode: 1,
                     _pad0: 0,
                 };
-                rdg.add_pass_full(
+                rdg.add_system(
                     "GpuCullPass2_RecoverDisoccluded",
                     RdgQueue::Graphics,
                     vec![],
@@ -1143,7 +1143,7 @@ impl RenderModule for VisibilityGeometryModule {
                         (vis_p2_buf, RdgBufferUsage::ComputeStorageWrite),
                         (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
                     ],
-                    RdgPassKind::Compute {
+                    GpuCommand::Compute {
                         pipeline: env.gpu_scene.pipelines.cull_frustum,
                         push_constants: bytemuck::bytes_of(&cull_p2).to_vec(),
                         groups: [inst_count.div_ceil(64), 1, 1],
@@ -1204,12 +1204,12 @@ impl RenderModule for VisibilityGeometryModule {
                     if !is_last_rec {
                         rec_bufs.push((out_buf_id, RdgBufferUsage::ComputeStorageWrite));
                     }
-                    rdg.add_pass_full(
+                    rdg.add_system(
                         pass_name,
                         RdgQueue::Graphics,
                         vec![],
                         rec_bufs,
-                        RdgPassKind::ComputeIndirect {
+                        GpuCommand::ComputeIndirect {
                             pipeline: env.gpu_scene.pipelines.cluster_bvh,
                             push_constants: bytemuck::bytes_of(&rec_pc).to_vec(),
                             args_buffer: c_args_handle,
@@ -1241,7 +1241,7 @@ impl RenderModule for VisibilityGeometryModule {
                     max_vis_brick: GpuSceneCache::MAX_BRICK_JOBS as u32,
                     pass_and_soft_cap: ((GpuSceneCache::MAX_SOFT_BRICKS as u32) << 1) | 1,
                 };
-                rdg.add_pass_full(
+                rdg.add_system(
                     "ClusterOcclusionPass2_Recover",
                     RdgQueue::Graphics,
                     vec![],
@@ -1256,7 +1256,7 @@ impl RenderModule for VisibilityGeometryModule {
                         (depth_buckets_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         (c_args_buf, RdgBufferUsage::IndirectAndComputeReadWrite),
                     ],
-                    RdgPassKind::ComputeIndirect {
+                    GpuCommand::ComputeIndirect {
                         pipeline: env.gpu_scene.pipelines.cluster_occlusion,
                         push_constants: bytemuck::bytes_of(&occ_p2).to_vec(),
                         args_buffer: c_args_handle,
@@ -1269,12 +1269,12 @@ impl RenderModule for VisibilityGeometryModule {
                     base_block: 2,
                     _pad0: 0,
                 };
-                rdg.add_pass_full(
+                rdg.add_system(
                     "BrickDepthPrefixPass2",
                     RdgQueue::Graphics,
                     vec![],
                     vec![(depth_buckets_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                    RdgPassKind::Compute {
+                    GpuCommand::Compute {
                         pipeline: env.gpu_scene.pipelines.brick_depth_prefix,
                         push_constants: bytemuck::bytes_of(&pref_p2).to_vec(),
                         groups: [2, 1, 1], // WG 0 = SW block 2, WG 1 = HW block 3
@@ -1291,7 +1291,7 @@ impl RenderModule for VisibilityGeometryModule {
                     max_items: GpuSceneCache::MAX_SOFT_BRICKS as u32,
                     _pad0: 0,
                 };
-                rdg.add_pass_full(
+                rdg.add_system(
                     "BrickDepthScatterSW_Pass2",
                     RdgQueue::Graphics,
                     vec![],
@@ -1301,7 +1301,7 @@ impl RenderModule for VisibilityGeometryModule {
                         (depth_buckets_buf, RdgBufferUsage::ComputeAtomicOverlap),
                         (c_args_buf, RdgBufferUsage::IndirectAndComputeRead),
                     ],
-                    RdgPassKind::ComputeIndirect {
+                    GpuCommand::ComputeIndirect {
                         pipeline: env.gpu_scene.pipelines.brick_depth_scatter,
                         push_constants: bytemuck::bytes_of(&scat_sw_p2).to_vec(),
                         args_buffer: c_args_handle,
@@ -1319,7 +1319,7 @@ impl RenderModule for VisibilityGeometryModule {
                     max_items: GpuSceneCache::MAX_BRICK_JOBS as u32,
                     _pad0: 0,
                 };
-                rdg.add_pass_full(
+                rdg.add_system(
                     "BrickDepthScatterHW_Pass2",
                     RdgQueue::Graphics,
                     vec![],
@@ -1329,7 +1329,7 @@ impl RenderModule for VisibilityGeometryModule {
                         (depth_buckets_buf, RdgBufferUsage::ComputeAtomicOverlap),
                         (c_args_buf, RdgBufferUsage::IndirectAndComputeRead),
                     ],
-                    RdgPassKind::ComputeIndirect {
+                    GpuCommand::ComputeIndirect {
                         pipeline: env.gpu_scene.pipelines.brick_depth_scatter,
                         push_constants: bytemuck::bytes_of(&scat_hw_p2).to_vec(),
                         args_buffer: c_args_handle,

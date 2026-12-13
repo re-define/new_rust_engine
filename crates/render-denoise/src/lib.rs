@@ -5,8 +5,8 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DenoiserBackend, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
-    RenderBlackboard, modules::ModuleBuildEnv,
+    DenoiserBackend, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue,
+    RdgUsage, RenderBlackboard, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
@@ -36,7 +36,7 @@ impl DenoiserBackend for RelaxAtrousDenoiser {
     fn build_denoise_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let dir_id = bb.raw_direct.expect("raw_direct registered");
@@ -62,7 +62,7 @@ impl DenoiserBackend for RelaxAtrousDenoiser {
         };
 
         let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
-        rdg.add_pass_full(
+        rdg.add_system(
             "DenoiseAtrousPass",
             RdgQueue::Graphics,
             vec![
@@ -72,7 +72,7 @@ impl DenoiserBackend for RelaxAtrousDenoiser {
                 RdgImageAccess::all(out_id, RdgUsage::ComputeStorageWrite),
             ],
             vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.denoise_atrous,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],

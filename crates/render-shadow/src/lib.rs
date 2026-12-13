@@ -6,7 +6,7 @@ use anyhow::Result;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    RdgBufferId, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgImageId, RdgPassKind, RdgQueue,
+    GpuCommand, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess, RdgImageId, RdgQueue,
     RdgUsage, RenderBlackboard, ShadowAlgorithm, cluster_args,
     gpu_scene::{DrawBatch, DrawIndexedIndirectCmd, GpuSceneCache},
     modules::ModuleBuildEnv,
@@ -161,7 +161,7 @@ impl DirectionalShadowAlgorithm {
     #[allow(clippy::too_many_arguments)]
     fn record_shadow_cascade(
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         pass_name: &'static str,
         smap_id: Option<RdgImageId>,
         raster: VsmRaster,
@@ -294,7 +294,7 @@ impl DirectionalShadowAlgorithm {
             secondary_cmds.push(rec.finish()?);
         }
 
-        rdg.add_pass_full(
+        rdg.add_system(
             pass_name,
             RdgQueue::Graphics,
             smap_id
@@ -302,7 +302,7 @@ impl DirectionalShadowAlgorithm {
                 .into_iter()
                 .collect(),
             buffer_accesses,
-            RdgPassKind::GraphicsSecondary {
+            GpuCommand::GraphicsSecondary {
                 rendering: DynamicRenderingPassDesc {
                     render_area: vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
@@ -342,7 +342,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
     fn build_shadow_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         if env.gpu_scene.rays.tlas != 0 {
@@ -369,7 +369,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 normal: rdg.image_info(normal).sampled_slot,
                 mask: rdg.image_info(mask).storage_slot,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 "MegaGeometryRayShadows",
                 RdgQueue::Graphics,
                 vec![
@@ -377,7 +377,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                     RdgImageAccess::all(mask, RdgUsage::ComputeStorageWrite),
                 ],
                 vec![(vis, RdgBufferUsage::ComputeStorageRead)],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: env.gpu_scene.pipelines.ray_shadow,
                     push_constants: bytemuck::bytes_of(&pc).to_vec(),
                     groups: [targets.width.div_ceil(8), targets.height.div_ceil(8), 1],
@@ -427,12 +427,12 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
         let h = env.gpu_scene.targets.height;
 
         // 2A. VSM Stage A0: Clear & compute GPU Dynamic Instance VSM Invalidation Mask (`vsm_dynamic_mask_buf`)!
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearVsmDynamicMask",
             RdgQueue::Graphics,
             vec![],
             vec![(vsm_dyn_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: fb.vsm_dynamic_mask_buf.handle,
                 value: 0,
             },
@@ -448,7 +448,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 instance_count: inst_count,
                 _pad0: 0,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 "VsmInvalidateDynamicPass",
                 RdgQueue::Graphics,
                 vec![],
@@ -456,7 +456,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                     (inst_buf, RdgBufferUsage::ComputeStorageRead),
                     (vsm_dyn_buf, RdgBufferUsage::ComputeStorageReadWrite),
                 ],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: env.gpu_scene.pipelines.vsm_invalidate,
                     push_constants: bytemuck::bytes_of(&inv_pc).to_vec(),
                     groups: [inst_count.div_ceil(64), 1, 1],
@@ -474,7 +474,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             width: w,
             height: h,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "VsmMarkVisiblePagesPass",
             RdgQueue::Graphics,
             vec![],
@@ -482,7 +482,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                 (vsm_wanted_buf, RdgBufferUsage::ComputeStorageReadWrite),
             ],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.vsm_mark,
                 push_constants: bytemuck::bytes_of(&mark_pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],
@@ -501,7 +501,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             vsm_args_bda: env.gpu_scene.vsm_args_buf.device_address,
             stats_bda: fb.feedback_buf.device_address,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "VsmAllocatePhysicalPagesPass",
             RdgQueue::Graphics,
             vec![],
@@ -514,7 +514,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 (vsm_args_buf, RdgBufferUsage::ComputeStorageWrite),
                 (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
             ],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.vsm_allocate,
                 push_constants: bytemuck::bytes_of(&alloc_pc).to_vec(),
                 groups: [1, 1, 1],
@@ -558,7 +558,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                     (
                         "ShadowRetryRootCut",
                         RdgBufferUsage::IndirectAndComputeReadWrite,
-                        RdgPassKind::ComputeIndirect {
+                        GpuCommand::ComputeIndirect {
                             pipeline,
                             push_constants,
                             args_buffer: c_args_handle,
@@ -569,14 +569,14 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                     (
                         "ShadowCullClipmapsAndHorizon",
                         RdgBufferUsage::ComputeStorageReadWrite,
-                        RdgPassKind::Compute {
+                        GpuCommand::Compute {
                             pipeline,
                             push_constants,
                             groups: [inst_count.div_ceil(64), 6, 1],
                         },
                     )
                 };
-                rdg.add_pass_full(
+                rdg.add_system(
                     name,
                     RdgQueue::Graphics,
                     vec![],
@@ -596,7 +596,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                     pass,
                     false,
                 );
-                rdg.add_pass_full(
+                rdg.add_system(
                     if retry {
                         "ShadowCheckRootCut"
                     } else {
@@ -610,7 +610,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                         (c_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
                     ],
-                    RdgPassKind::Compute {
+                    GpuCommand::Compute {
                         pipeline: env.gpu_scene.pipelines.vsm_check,
                         push_constants: bytemuck::bytes_of(&cull).to_vec(),
                         groups: [1, 1, 1],
@@ -625,13 +625,13 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             pool_slot: rdg.image_info(vsm_pool_id).storage_slot,
             _pad: 0,
         };
-        let tile_dispatch = |pipeline| RdgPassKind::ComputeIndirect {
+        let tile_dispatch = |pipeline| GpuCommand::ComputeIndirect {
             pipeline,
             push_constants: bytemuck::bytes_of(&tiles).to_vec(),
             args_buffer: env.gpu_scene.vsm_args_buf.handle,
             args_offset: 0,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "VsmClearDirtyLayers",
             RdgQueue::Graphics,
             vec![],
@@ -732,7 +732,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             far_bufs,
         )?;
 
-        rdg.add_pass_full(
+        rdg.add_system(
             "VsmMergeDirtyPages",
             RdgQueue::Graphics,
             vec![RdgImageAccess::all(
@@ -765,7 +765,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
             height: h,
             _pad0: 0,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "ShadowMaskResolvePass",
             RdgQueue::Graphics,
             vec![
@@ -778,7 +778,7 @@ impl ShadowAlgorithm for DirectionalShadowAlgorithm {
                 (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                 (vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead),
             ],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.shadow_mask,
                 push_constants: bytemuck::bytes_of(&mask_pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],

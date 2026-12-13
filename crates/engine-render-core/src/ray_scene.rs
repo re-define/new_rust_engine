@@ -1,7 +1,7 @@
 //! Mesh-local cluster geometry is shared by all placements. A camera-relative
 //! TLAS is rebuilt into the retired frame slot; BLAS addresses remain stable.
 use crate::{
-    RdgBufferUsage, RdgBuilder, RdgPassKind, RdgQueue, RenderSnapshot,
+    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderSnapshot,
     cluster_templates::ClusterTemplate,
 };
 use anyhow::Result;
@@ -36,7 +36,7 @@ impl RayScene {
     pub fn prepare(
         &mut self,
         d: &Arc<VulkanDevice>,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         snapshot: &RenderSnapshot,
         assets: &AssetRegistry,
         dir: Option<&Path>,
@@ -132,7 +132,7 @@ impl RayScene {
                 .into_iter()
                 .zip(builds)
                 {
-                    rdg.add_pass(name, vec![], RdgPassKind::Acceleration(build), true);
+                    rdg.add_image_system(name, vec![], GpuCommand::Acceleration(build), true);
                 }
                 println!(
                     "[MegaGeometry] {} meshes, {} templates, {} triangles",
@@ -179,10 +179,10 @@ impl RayScene {
             }
         }
         let build = RayTopLevel::prepare(d, &mut slot.top, &instances)?;
-        rdg.add_pass(
+        rdg.add_image_system(
             "MegaGeometryBuildTLAS",
             vec![],
-            RdgPassKind::Acceleration(build),
+            GpuCommand::Acceleration(build),
             true,
         );
         self.tlas = slot.top.as_ref().unwrap().address;
@@ -276,7 +276,7 @@ impl SkinnedBatch {
 
     fn record(
         &mut self,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         items: &[Actor],
         (pipeline, matrices): (vk::Pipeline, u64),
         compile: bool,
@@ -295,12 +295,12 @@ impl SkinnedBatch {
             u64::from(self.vertex_count),
         ];
         let groups = self.vertex_count.div_ceil(128);
-        rdg.add_pass_full(
+        rdg.add_system(
             "MegaGeometrySkinVertices",
             RdgQueue::Graphics,
             vec![],
             vec![(out, RdgBufferUsage::ComputeStorageWrite)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline,
                 push_constants: bytemuck::cast_slice(&pc).to_vec(),
                 groups: [groups.min(65535), groups.div_ceil(65535), 1],
@@ -323,12 +323,12 @@ impl SkinnedBatch {
             } else {
                 vec![]
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 name,
                 RdgQueue::Graphics,
                 vec![],
                 inputs,
-                RdgPassKind::Acceleration(self.commands[i].clone()),
+                GpuCommand::Acceleration(self.commands[i].clone()),
                 true,
             );
         }

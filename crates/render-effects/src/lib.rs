@@ -4,8 +4,8 @@ mod particles;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage, RenderBlackboard,
-    RenderModule, RenderStage, modules::ModuleBuildEnv,
+    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderModule, RenderStage, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 pub use particles::{ParticleSystem, PcgPoints, WorldScatter};
@@ -58,7 +58,7 @@ impl RenderModule for AerialSkyEffectsModule {
     fn build_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let res_id = bb.resolved_lighting.expect("resolved_lighting registered");
@@ -120,12 +120,12 @@ impl RenderModule for AerialSkyEffectsModule {
             out_fog_slot: rdg.image_info(vf_raw_id).storage_slot,
             _pad0: 0,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "VolumetricFogInjectPass",
             RdgQueue::Graphics,
             images,
             buffers,
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: if tlas != 0 {
                     env.gpu_scene.pipelines.fog_rt
                 } else {
@@ -143,13 +143,13 @@ impl RenderModule for AerialSkyEffectsModule {
             out_fog_slot: rdg.image_info(vf_int_id).storage_slot,
             ..vf_inj_pc
         };
-        rdg.add_pass(
+        rdg.add_image_system(
             "VolumetricFogIntegratePass",
             vec![
                 (vf_raw_id, RdgUsage::ShaderSampledRead),
                 (vf_int_id, RdgUsage::ComputeStorageWrite),
             ],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.vol_fog_integrate,
                 push_constants: bytemuck::bytes_of(&vf_int_pc).to_vec(),
                 groups: [gx, gy, 1],
@@ -172,7 +172,7 @@ impl RenderModule for AerialSkyEffectsModule {
             _pad0: 0,
         };
 
-        rdg.add_pass_full(
+        rdg.add_system(
             "PhysicalSkyAndVolumetricFogPass",
             RdgQueue::Graphics,
             vec![
@@ -183,7 +183,7 @@ impl RenderModule for AerialSkyEffectsModule {
                 RdgImageAccess::all(hdr_id, RdgUsage::ComputeStorageWrite),
             ],
             vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.sky_effects,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],

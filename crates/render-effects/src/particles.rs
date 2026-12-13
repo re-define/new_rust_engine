@@ -38,7 +38,7 @@ impl RenderModule for WorldScatter {
     fn build_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         const SIDE: u32 = 13;
@@ -54,12 +54,12 @@ impl RenderModule for WorldScatter {
             ..Default::default()
         };
         let grid = env.config.options.pcg == PcgMode::Grid;
-        rdg.add_pass_full(
+        rdg.add_system(
             if grid { "PcgGrid" } else { "PcgScatter" },
             RdgQueue::Graphics,
             vec![],
             vec![(buffer.id, RdgBufferUsage::ComputeStorageWrite)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.pcg_points,
                 push_constants: bytemuck::bytes_of(&Push {
                     mode: u32::from(grid),
@@ -88,7 +88,7 @@ impl RenderModule for ParticleSystem {
     fn build_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let t = &env.gpu_scene.targets;
@@ -124,24 +124,24 @@ impl RenderModule for ParticleSystem {
             pc.point_count = points.count;
         }
         energy.clear(rdg, "ParticleClear");
-        rdg.add_pass_full(
+        rdg.add_system(
             "ParticleSimulateAndSplat",
             RdgQueue::Graphics,
             vec![],
             buffers,
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.particle_splat,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),
                 groups: [pc.point_count, 1, 1],
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "ParticleComposite",
             RdgQueue::Graphics,
             vec![RdgImageAccess::all(hdr, RdgUsage::ComputeStorageReadWrite)],
             vec![(energy.id, RdgBufferUsage::ComputeStorageRead)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.particle_resolve,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),
                 groups: [t.width.div_ceil(8), t.height.div_ceil(8), 1],

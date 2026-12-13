@@ -5,9 +5,10 @@ use engine_assets::AssetRegistry;
 use engine_jobs::WorkerPool;
 use engine_render_core::snapshot::SnapshotBuffers;
 use engine_render_core::{
-    FrameRenderTargets, GpuSceneCache, GpuStreamStats, GpuTransferStaging, ModularRenderPipeline,
-    RdgBufferUsage, RdgBuilder, RdgCompileReport, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderConfig, RenderSnapshot, cluster_args, modules::ModuleBuildEnv,
+    FrameRenderTargets, GpuCommand, GpuSceneCache, GpuStreamStats, GpuSystemGraph,
+    GpuTransferStaging, ModularRenderPipeline, RdgBufferUsage, RdgCompileReport, RdgImageAccess,
+    RdgQueue, RdgUsage, RenderBlackboard, RenderConfig, RenderSnapshot, cluster_args,
+    modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, RhiStats, RhiThread, VulkanDevice,
@@ -462,7 +463,7 @@ fn execute_render_frame(
     cmd_pools.reset_frame_slot(frame_slot)?;
 
     // 4. Register all RenderTargets onto UE 5.7-Grade RDG & RenderBlackboard
-    let mut rdg = RdgBuilder::new();
+    let mut rdg = GpuSystemGraph::new();
     gpu_scene.rays.tlas = 0;
     if ray_shadows {
         gpu_scene.rays.prepare(
@@ -649,7 +650,7 @@ fn execute_render_frame(
         let gub_buf = rdg.track_buffer(fb.geom_page_used_bits_buf.handle);
         let gub_rb_buf = rdg.track_buffer(fb.geom_page_used_bits_readback_buf.handle);
 
-        rdg.add_pass_full(
+        rdg.add_system(
             "CopyGpuFeedbackToHost",
             RdgQueue::Graphics,
             vec![],
@@ -657,14 +658,14 @@ fn execute_render_frame(
                 (fb_buf, RdgBufferUsage::TransferSrc),
                 (fb_rb_buf, RdgBufferUsage::TransferDst),
             ],
-            RdgPassKind::CopyBuffer {
+            GpuCommand::CopyBuffer {
                 src: fb.feedback_buf.handle,
                 dst: fb.feedback_readback_buf.handle,
                 size: 128,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "CopyClusterArgsToHost",
             RdgQueue::Graphics,
             vec![],
@@ -672,14 +673,14 @@ fn execute_render_frame(
                 (ca_buf, RdgBufferUsage::TransferSrc),
                 (ca_rb_buf, RdgBufferUsage::TransferDst),
             ],
-            RdgPassKind::CopyBuffer {
+            GpuCommand::CopyBuffer {
                 src: fb.cluster_args_buf.handle,
                 dst: fb.cluster_args_readback_buf.handle,
                 size: engine_render_core::cluster_args::BYTE_COUNT as u64,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "CopySvtFeedbackToHost",
             RdgQueue::Graphics,
             vec![],
@@ -687,14 +688,14 @@ fn execute_render_frame(
                 (svt_buf, RdgBufferUsage::TransferSrc),
                 (svt_rb_buf, RdgBufferUsage::TransferDst),
             ],
-            RdgPassKind::CopyBuffer {
+            GpuCommand::CopyBuffer {
                 src: fb.svt_feedback_buf.handle,
                 dst: fb.svt_feedback_readback_buf.handle,
                 size: engine_render_core::paging::FEEDBACK_BYTES as u64,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "CopyGeomFeedbackToHost",
             RdgQueue::Graphics,
             vec![],
@@ -702,14 +703,14 @@ fn execute_render_frame(
                 (gfb_buf, RdgBufferUsage::TransferSrc),
                 (gfb_rb_buf, RdgBufferUsage::TransferDst),
             ],
-            RdgPassKind::CopyBuffer {
+            GpuCommand::CopyBuffer {
                 src: fb.geom_feedback_buf.handle,
                 dst: fb.geom_feedback_readback_buf.handle,
                 size: engine_render_core::paging::FEEDBACK_BYTES as u64,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "CopyGeomPageUsedBitsToHost",
             RdgQueue::Graphics,
             vec![],
@@ -717,7 +718,7 @@ fn execute_render_frame(
                 (gub_buf, RdgBufferUsage::TransferSrc),
                 (gub_rb_buf, RdgBufferUsage::TransferDst),
             ],
-            RdgPassKind::CopyBuffer {
+            GpuCommand::CopyBuffer {
                 src: fb.geom_page_used_bits_buf.handle,
                 dst: fb.geom_page_used_bits_readback_buf.handle,
                 size: (engine_render_core::GeometryStreamingSystem::USED_BITS_WORDS * 4) as u64,
@@ -734,12 +735,12 @@ fn execute_render_frame(
     rdg.mark_external_output(ldr_id);
     if readback_rgba {
         let ldr_rb_buf = rdg.track_buffer(t.readback_rgba8.handle);
-        rdg.add_pass_full(
+        rdg.add_system(
             "ReadbackLdrToHost",
             RdgQueue::Graphics,
             vec![RdgImageAccess::all(ldr_id, RdgUsage::TransferSrc)],
             vec![(ldr_rb_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::CopyImageToBuffer {
+            GpuCommand::CopyImageToBuffer {
                 src_image: ldr_id,
                 dst_buffer: t.readback_rgba8.handle,
             },

@@ -675,7 +675,7 @@ impl HiZLayout {
 /// Slim 16 B/px Deferred GBuffer (`GBuf_Albedo` + `GBuf_Normal`, saving 24 B/px vs legacy 40 B/px
 /// by eliminating dead `Visibility_RG32UI` & `GBuf_WorldPos` and reconstructing world pos from `vis64_buf`!).
 /// Exact transient physical memory alias regions for every aliased target in `FrameRenderTargets`.
-/// Passed to `RdgBuilder::register_aliased_image` so RDG validates zero lifetime overlap (including
+/// Passed to `GpuSystemGraph::register_aliased_image` so RDG validates zero lifetime overlap (including
 /// across Async Compute Fork/Join windows) and synthesizes exact `VkMemoryBarrier2` handoffs!
 #[derive(Clone, Copy, Debug)]
 pub struct TargetAliasRegions {

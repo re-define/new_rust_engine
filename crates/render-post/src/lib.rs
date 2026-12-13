@@ -8,8 +8,8 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    PostProcessStage, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
-    RenderBlackboard, modules::ModuleBuildEnv,
+    GpuCommand, GpuSystemGraph, PostProcessStage, RdgBufferUsage, RdgImageAccess, RdgQueue,
+    RdgUsage, RenderBlackboard, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
@@ -70,7 +70,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
     fn build_post_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let hdr_id = bb.hdr_color.expect("hdr_color registered");
@@ -117,7 +117,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             enable_taa: if env.config.enable_taa { 1 } else { 0 },
             _pad0: 0,
         };
-        rdg.add_pass(
+        rdg.add_image_system(
             "TaaResolvePass",
             vec![
                 (hdr_id, RdgUsage::ShaderSampledRead),
@@ -125,7 +125,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
                 (mot_id, RdgUsage::ShaderSampledRead),
                 (hist_next, RdgUsage::ComputeStorageWrite),
             ],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.post_taa_aces,
                 push_constants: bytemuck::bytes_of(&taa_pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],
@@ -144,12 +144,12 @@ impl PostProcessStage for TaaAndAcesPostStage {
             height: h,
             delta_time: env.snapshot.delta_time_s.clamp(1.0e-4, 0.1),
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "AutoExposureHistogramPass",
             RdgQueue::Graphics,
             vec![RdgImageAccess::all(hist_next, RdgUsage::ShaderSampledRead)],
             vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.auto_exposure_hist,
                 push_constants: bytemuck::bytes_of(&exp_pc).to_vec(),
                 groups: [w.div_ceil(32), h.div_ceil(32), 1],
@@ -157,12 +157,12 @@ impl PostProcessStage for TaaAndAcesPostStage {
             false,
         );
         // 2B. Outlier-Trimmed Smooth Eye Adaptation (`cs_adapt`, 1 WG — kept live via `exp_buf` dependency!)
-        rdg.add_pass_full(
+        rdg.add_system(
             "AutoExposureAdaptPass",
             RdgQueue::Graphics,
             vec![],
             vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.auto_exposure_adapt,
                 push_constants: bytemuck::bytes_of(&exp_pc).to_vec(),
                 groups: [1, 1, 1],
@@ -181,7 +181,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             knee: 0.65,
             blend_weight: 1.0,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "BloomPrefilterDownMip0",
             RdgQueue::Graphics,
             vec![
@@ -189,7 +189,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
                 RdgImageAccess::mip(bloom_id, 0, RdgUsage::ComputeStorageWrite),
             ],
             vec![],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.bloom_prefilter,
                 push_constants: bytemuck::bytes_of(&pre_pc).to_vec(),
                 groups: [m0_w.div_ceil(8), m0_h.div_ceil(8), 1],
@@ -216,7 +216,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
                 knee: 0.0,
                 blend_weight: 1.0,
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 DOWN_NAMES[lvl - 1],
                 RdgQueue::Graphics,
                 vec![
@@ -224,7 +224,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
                     RdgImageAccess::mip(bloom_id, lvl as u32, RdgUsage::ComputeStorageWrite),
                 ],
                 vec![],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: env.gpu_scene.pipelines.bloom_down,
                     push_constants: bytemuck::bytes_of(&down_pc).to_vec(),
                     groups: [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
@@ -255,7 +255,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
                 knee: 0.0,
                 blend_weight: UP_WEIGHTS[step],
             };
-            rdg.add_pass_full(
+            rdg.add_system(
                 UP_NAMES[step],
                 RdgQueue::Graphics,
                 vec![
@@ -267,7 +267,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
                     ),
                 ],
                 vec![],
-                RdgPassKind::Compute {
+                GpuCommand::Compute {
                     pipeline: env.gpu_scene.pipelines.bloom_up,
                     push_constants: bytemuck::bytes_of(&up_pc).to_vec(),
                     groups: [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
@@ -291,7 +291,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
             enable_taa: if env.config.enable_taa { 1 } else { 0 },
             _pad0: 0,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "CasBloomAcesTonemapPass",
             RdgQueue::Graphics,
             vec![
@@ -300,7 +300,7 @@ impl PostProcessStage for TaaAndAcesPostStage {
                 RdgImageAccess::all(ldr_id, RdgUsage::ComputeStorageWrite),
             ],
             vec![(exp_buf, RdgBufferUsage::ComputeStorageRead)],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.post_tonemap,
                 push_constants: bytemuck::bytes_of(&tm_pc).to_vec(),
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],

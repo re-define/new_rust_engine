@@ -12,7 +12,7 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuSceneCache, RdgBufferUsage, RdgBuilder, RdgImageAccess, RdgPassKind, RdgQueue, RdgUsage,
+    GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderModule, RenderStage, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
@@ -79,7 +79,7 @@ impl RenderModule for SurfaceMaterialModule {
     fn build_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let alb_id = bb.gbuf_albedo.expect("gbuf_albedo registered");
@@ -121,23 +121,23 @@ impl RenderModule for SurfaceMaterialModule {
 
         // 0. Clear GPU SVT feedback & per-bin counters (owned cleanly by render-material;
         //    `mat_args_buf` is unconditionally overwritten by `MaterialBinReservePass` so needs no clear!)
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearMatBinMetaBuf",
             RdgQueue::Graphics,
             vec![],
             vec![(mat_bin_meta_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: fb.mat_bin_meta_buf.handle,
                 value: 0,
             },
             false,
         );
-        rdg.add_pass_full(
+        rdg.add_system(
             "ClearSvtFeedback",
             RdgQueue::Graphics,
             vec![],
             vec![(svt_feedback_buf, RdgBufferUsage::TransferDst)],
-            RdgPassKind::FillBuffer {
+            GpuCommand::FillBuffer {
                 buffer: fb.svt_feedback_buf.handle,
                 value: 0,
             },
@@ -157,7 +157,7 @@ impl RenderModule for SurfaceMaterialModule {
         };
 
         // 1. Official UE Pass 1: `SHADING_BIN_COUNT` (Morton Z-Order + 4-bit ShadingMask + Sky Clear)
-        rdg.add_pass_full(
+        rdg.add_system(
             "MaterialBinCountPass",
             RdgQueue::Graphics,
             vec![
@@ -181,7 +181,7 @@ impl RenderModule for SurfaceMaterialModule {
                 (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageReadWrite),
                 (shading_mask_buf, RdgBufferUsage::ComputeStorageWrite),
             ],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_count,
                 push_constants: bytemuck::bytes_of(&bin_pc).to_vec(),
                 groups: [tiles_x, tiles_y, 1],
@@ -195,7 +195,7 @@ impl RenderModule for SurfaceMaterialModule {
             max_shaded_pixels,
             _pad0: 0,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "MaterialBinReservePass",
             RdgQueue::Graphics,
             vec![],
@@ -204,7 +204,7 @@ impl RenderModule for SurfaceMaterialModule {
                 (mat_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
                 (cluster_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
             ],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_reserve,
                 push_constants: bytemuck::bytes_of(&resv_pc).to_vec(),
                 groups: [1, 1, 1],
@@ -220,7 +220,7 @@ impl RenderModule for SurfaceMaterialModule {
             max_shaded_pixels,
             tiles_x,
         };
-        rdg.add_pass_full(
+        rdg.add_system(
             "MaterialBinScatterPass",
             RdgQueue::Graphics,
             vec![],
@@ -229,7 +229,7 @@ impl RenderModule for SurfaceMaterialModule {
                 (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageReadWrite),
                 (mat_pixel_list_buf, RdgBufferUsage::ComputeStorageWrite),
             ],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.material_bin_scatter,
                 push_constants: bytemuck::bytes_of(&scatter_pc).to_vec(),
                 groups: [tiles_x, tiles_y, 1],
@@ -256,7 +256,7 @@ impl RenderModule for SurfaceMaterialModule {
             out_motion_u,
         };
         for (bin_idx, &pass_name) in BIN_NAMES.iter().enumerate() {
-            rdg.add_pass_full(
+            rdg.add_system(
                 pass_name,
                 RdgQueue::Graphics,
                 vec![
@@ -282,7 +282,7 @@ impl RenderModule for SurfaceMaterialModule {
                     (brk_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
                     (svt_feedback_buf, RdgBufferUsage::ComputeAtomicOverlap),
                 ],
-                RdgPassKind::ComputeIndirect {
+                GpuCommand::ComputeIndirect {
                     pipeline: env.gpu_scene.pipelines.material_resolve_bins[bin_idx],
                     push_constants: bytemuck::bytes_of(&res_pc).to_vec(),
                     args_buffer: fb.mat_args_buf.handle,

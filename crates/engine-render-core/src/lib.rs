@@ -1,6 +1,6 @@
 //! Modular rendering kernel:
 //! - Immutable `RenderSnapshot` extracted from chunked `World` (Camera-Relative + 64B `GpuLight`)
-//! - Declarative `RdgBuilder` & compiler (topological sort, dead-pass culling, automatic
+//! - Declarative `GpuSystemGraph` & compiler (topological sort, dead-pass culling, automatic
 //!   `vkCmdPipelineBarrier2` & `vk::ImageLayout` state tracking)
 //! - Strongly-typed `RenderBlackboard` for zero-coupling inter-module communication
 //! - Pluggable domain traits (`RenderModule`, `ShadowAlgorithm`, `LightingAlgorithm`,
@@ -37,8 +37,8 @@ pub use modules::{
 };
 pub use paging::PageBudgets;
 pub use rdg::{
-    RdgAliasRegion, RdgBufferId, RdgBufferUsage, RdgBuilder, RdgCompileReport, RdgImageAccess,
-    RdgImageId, RdgPassKind, RdgQueue, RdgUsage,
+    GpuCommand, GpuSystemGraph, QueueBatch, RdgAliasRegion, RdgBufferId, RdgBufferUsage,
+    RdgCompileReport, RdgImageAccess, RdgImageId, RdgQueue, RdgUsage, RenderGraphCapture,
 };
 pub use snapshot::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart,

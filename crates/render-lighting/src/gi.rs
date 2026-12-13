@@ -2,8 +2,8 @@
 //! Only the retired previous table is sampled, so collisions cannot tear RGB.
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    LightingAlgorithm, RdgBufferUsage as Buffer, RdgBuilder, RdgImageAccess as Image, RdgPassKind,
-    RdgQueue, RdgUsage as Usage, RenderBlackboard,
+    GpuCommand, GpuSystemGraph, LightingAlgorithm, RdgBufferUsage as Buffer,
+    RdgImageAccess as Image, RdgQueue, RdgUsage as Usage, RenderBlackboard,
     modules::{DenoiseMode, IndirectMode, ModuleBuildEnv},
 };
 
@@ -39,7 +39,7 @@ impl LightingAlgorithm for Gi12 {
     fn build_lighting_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> anyhow::Result<()> {
         if env.config.options.indirect != IndirectMode::Gi12 {
@@ -107,7 +107,7 @@ impl LightingAlgorithm for Gi12 {
         ];
         let mut trace = surface.clone();
         trace.push(Image::all(dir, Usage::ShaderSampledRead));
-        rdg.add_pass_full(
+        rdg.add_system(
             "Gi12TraceProbes",
             RdgQueue::Graphics,
             trace,
@@ -117,7 +117,7 @@ impl LightingAlgorithm for Gi12 {
                 (current.id, Buffer::ComputeStorageReadWrite),
                 (probes.id, Buffer::ComputeStorageWrite),
             ],
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: if pc.tlas != 0 {
                     pipes.gi_rt
                 } else {
@@ -144,7 +144,7 @@ impl LightingAlgorithm for Gi12 {
                     step_size,
                     ..pc
                 };
-                rdg.add_pass_full(
+                rdg.add_system(
                     name,
                     RdgQueue::Graphics,
                     vec![],
@@ -152,7 +152,7 @@ impl LightingAlgorithm for Gi12 {
                         (src.id, Buffer::ComputeStorageRead),
                         (out.id, Buffer::ComputeStorageWrite),
                     ],
-                    RdgPassKind::Compute {
+                    GpuCommand::Compute {
                         pipeline: pipes.gi_filter,
                         push_constants: bytemuck::bytes_of(&pass).to_vec(),
                         groups: [x.div_ceil(8), y.div_ceil(8), 1],
@@ -169,12 +169,12 @@ impl LightingAlgorithm for Gi12 {
         }
         let mut resolve = surface;
         resolve.push(Image::all(ind, Usage::ComputeStorageReadWrite));
-        rdg.add_pass_full(
+        rdg.add_system(
             "Gi12Resolve",
             RdgQueue::Graphics,
             resolve,
             inputs,
-            RdgPassKind::Compute {
+            GpuCommand::Compute {
                 pipeline: pipes.gi_resolve,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),
                 groups: [x, y, 1],

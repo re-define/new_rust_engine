@@ -1,10 +1,10 @@
 //! Pluggable Modular Rendering Framework traits.
 //! Geometry, Materials, Shadows, Lighting, Denoising, Effects, and Post-Processing
-//! live in completely separate crates and collaborate ONLY through `RenderBlackboard` + `RdgBuilder`.
+//! live in completely separate crates and collaborate ONLY through `RenderBlackboard` + `GpuSystemGraph`.
 
 use crate::blackboard::RenderBlackboard;
 use crate::gpu_scene::{DrawBatch, GpuSceneCache};
-use crate::rdg::RdgBuilder;
+use crate::rdg::GpuSystemGraph;
 use crate::snapshot::{GpuAtmosphereParams, RenderSnapshot};
 use anyhow::Result;
 use engine_assets::GpuWorldSurfaceParams;
@@ -136,13 +136,13 @@ pub struct ComputeBuffer {
     pub fresh: bool,
 }
 impl ComputeBuffer {
-    pub fn clear(&self, rdg: &mut RdgBuilder, pass: &'static str) {
-        rdg.add_pass_full(
+    pub fn clear(&self, rdg: &mut GpuSystemGraph, pass: &'static str) {
+        rdg.add_system(
             pass,
             crate::RdgQueue::Graphics,
             vec![],
             vec![(self.id, crate::RdgBufferUsage::TransferDst)],
-            crate::RdgPassKind::FillBuffer {
+            crate::GpuCommand::FillBuffer {
                 buffer: self.handle,
                 value: 0,
             },
@@ -155,7 +155,7 @@ impl ModuleBuildEnv<'_> {
     /// submitted on Graphics. All modules sharing a name share the same buffer.
     pub fn compute_buffer(
         &self,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         name: &'static str,
         bytes: u64,
     ) -> Result<ComputeBuffer> {
@@ -236,7 +236,7 @@ pub trait RenderModule: Send + Sync + 'static {
     fn build_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         blackboard: &mut RenderBlackboard,
     ) -> Result<()>;
 }
@@ -251,7 +251,7 @@ pub trait ShadowAlgorithm: Send + Sync + 'static {
     fn build_shadow_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         blackboard: &mut RenderBlackboard,
     ) -> Result<()>;
 }
@@ -262,7 +262,7 @@ pub trait LightingAlgorithm: Send + Sync + 'static {
     fn build_lighting_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         blackboard: &mut RenderBlackboard,
     ) -> Result<()>;
 }
@@ -273,7 +273,7 @@ pub trait DenoiserBackend: Send + Sync + 'static {
     fn build_denoise_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         blackboard: &mut RenderBlackboard,
     ) -> Result<()>;
 }
@@ -285,7 +285,7 @@ pub trait PostProcessStage: Send + Sync + 'static {
     fn build_post_passes(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         blackboard: &mut RenderBlackboard,
     ) -> Result<()>;
 }
@@ -305,7 +305,7 @@ impl ModularRenderPipeline {
     pub fn build_frame_graph(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut RdgBuilder,
+        rdg: &mut GpuSystemGraph,
         blackboard: &mut RenderBlackboard,
     ) -> Result<()> {
         for m in &self.geometry_modules {
