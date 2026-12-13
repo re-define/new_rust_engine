@@ -11,7 +11,8 @@
 | 调整走跑分界、起跳、落地和受击 | [状态规则](../assets/motion/pose-graphs/locomotion.json) 和 [GraphPlayer](../crates/engine-uaf/src/graph.rs) |
 | 修改姿态处理顺序或增加混合分支 | [默认求值图](../assets/motion/pose-graphs/evaluation.json) 和 [图编译、任务生成及执行](../crates/engine-uaf/src/program.rs) |
 | 换动作库、设置骨骼映射和分层权重 | [MotionBank 和 SkeletonBankBinding](../crates/engine-uaf/src/motion_bank.rs) |
-| 调整动作检索、惯性化、脚部约束或降频 | [TraitStack 与批量求值](../crates/engine-uaf/src/traits.rs) |
+| 修改 KD 树遍历、候选过滤或续播代价 | [动作检索](../crates/engine-uaf/src/motion_bank/search.rs) · [评分与后备规则](modules/engine-uaf.md#检索候选和续播) |
+| 调整惯性化、脚部约束或降频 | [TraitStack 与批量求值](../crates/engine-uaf/src/traits.rs) |
 | 检查控制器、碰撞、姿态、快照的先后关系 | [EngineRuntime](../crates/engine-runtime/src/runtime.rs)、[Mover](mover.md) 和 [运动向量](rendering.md) |
 | 验证自定义求值图 | [图测试](../crates/engine-uaf/src/program/tests.rs) 和 [Studio 基准](../apps/citadel-studio/src/benchmark.rs) |
 

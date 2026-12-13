@@ -32,6 +32,16 @@
 
 [计时器](../../crates/engine-rhi-vulkan/src/profiler.rs)按捕获会话归档。重复导出时用 `late_results_do_not_leak_into_new_captures` 检查迟到结果，用 `wraps_valid_bits_and_keeps_queue_origins_independent` 验证回绕。设备队列族编号、时间戳位数和可用扩展随驱动与硬件改变，应把本机条件和结果一起保存。
 
+## 资源所有权和命令录制
+
+[PipelinePool](../../crates/engine-rhi-vulkan/src/pipelines.rs) 持有设备引用和已经创建的管线。临时着色器模块在一次创建调用结束后释放。建到中途失败时，池也接管 Vulkan 随错误返回的有效管线。顶点管线提供顶点输入和图元装配状态，网格着色器直接输出图元。VSM 图集写入使用未指定深度附件的变体。
+
+[图像和瞬时堆](../../crates/engine-rhi-vulkan/src/resources/images.rs)将创建图像、查询内存要求、绑定和建立视图分开。`TransientImage` 在绑定前持有图像，`bind` 校验设备身份并为一组图像分配共享内存。可用内存类型取交集，堆大小取各个对齐区间末端的最大值，未复用时的大小按图像要求求和。`GpuImage` 析构时先销毁视图与图像，最后一个堆引用释放后才回收共享分配。
+
+[上传](../../crates/engine-rhi-vulkan/src/rhi_thread/uploads.rs)根据旧布局区分两条路径。新图像由传输队列写入，图形队列等待传输时间线后切到采样布局。已驻留图集在图形队列等待此前的采样阶段，完成复制后用 `COPY / TRANSFER_WRITE` 到着色器采样的屏障恢复读取。`fresh_and_resident_uploads_keep_distinct_queue_dependencies` 覆盖两条路径的阶段、访问位和 mip 范围。
+
+[命令录制](../../crates/engine-rhi-vulkan/src/rhi_thread/record.rs)处理一个编译后的 Pass，共用同一套屏障转换处理直接屏障、设置事件和等待事件。[RHI 线程](../../crates/engine-rhi-vulkan/src/rhi_thread.rs)负责批次、时间线与提交。排查跨队列等待时先看批次计划，排查单个 Pass 内的访问冲突时再看录制代码。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |

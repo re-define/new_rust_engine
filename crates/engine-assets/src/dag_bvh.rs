@@ -184,7 +184,7 @@ fn expand_bits_10(mut v: u32) -> u32 {
 }
 
 #[inline]
-fn morton3d(p: Vec3, bmin: Vec3, inv_ext: Vec3) -> u32 {
+pub(crate) fn morton3d(p: Vec3, bmin: Vec3, inv_ext: Vec3) -> u32 {
     let q = ((p - bmin) * inv_ext).clamp(Vec3::ZERO, Vec3::ONE) * 1023.0;
     expand_bits_10(q.x as u32)
         | (expand_bits_10(q.y as u32) << 1)
@@ -1145,6 +1145,17 @@ struct MeshRayGrid {
     cell_tris: Vec<u32>,
 }
 
+#[inline]
+fn inverse_direction(dir: Vec3) -> Vec3 {
+    dir.map(|d| {
+        if d.abs() > 1e-7 {
+            d.recip()
+        } else {
+            1e7_f32.copysign(d)
+        }
+    })
+}
+
 impl MeshRayGrid {
     fn build(mesh: &MeshAsset, lod0_tris: &[[u32; 3]]) -> Self {
         let has_skin =
@@ -1307,22 +1318,7 @@ impl MeshRayGrid {
                 self.dims[1] as f32,
                 self.dims[2] as f32,
             ) * self.cell_size;
-        let inv_x = if dir.x.abs() > 1e-7 {
-            1.0 / dir.x
-        } else {
-            1e7_f32.copysign(dir.x)
-        };
-        let inv_y = if dir.y.abs() > 1e-7 {
-            1.0 / dir.y
-        } else {
-            1e7_f32.copysign(dir.y)
-        };
-        let inv_z = if dir.z.abs() > 1e-7 {
-            1.0 / dir.z
-        } else {
-            1e7_f32.copysign(dir.z)
-        };
-        let inv_d = Vec3::new(inv_x, inv_y, inv_z);
+        let inv_d = inverse_direction(dir);
 
         let t0v = (self.origin - orig) * inv_d;
         let t1v = (g_max - orig) * inv_d;
@@ -1349,32 +1345,32 @@ impl MeshRayGrid {
         let next_bz = self.origin.z + (gz + if step_z > 0 { 1 } else { 0 }) as f32 * self.cell_size;
 
         let mut tmax_x = if dir.x.abs() > 1e-7 {
-            (next_bx - orig.x) * inv_x
+            (next_bx - orig.x) * inv_d.x
         } else {
             f32::INFINITY
         };
         let mut tmax_y = if dir.y.abs() > 1e-7 {
-            (next_by - orig.y) * inv_y
+            (next_by - orig.y) * inv_d.y
         } else {
             f32::INFINITY
         };
         let mut tmax_z = if dir.z.abs() > 1e-7 {
-            (next_bz - orig.z) * inv_z
+            (next_bz - orig.z) * inv_d.z
         } else {
             f32::INFINITY
         };
         let tdelta_x = if dir.x.abs() > 1e-7 {
-            self.cell_size * inv_x.abs()
+            self.cell_size * inv_d.x.abs()
         } else {
             f32::INFINITY
         };
         let tdelta_y = if dir.y.abs() > 1e-7 {
-            self.cell_size * inv_y.abs()
+            self.cell_size * inv_d.y.abs()
         } else {
             f32::INFINITY
         };
         let tdelta_z = if dir.z.abs() > 1e-7 {
-            self.cell_size * inv_z.abs()
+            self.cell_size * inv_d.z.abs()
         } else {
             f32::INFINITY
         };
@@ -1627,22 +1623,7 @@ fn voxelize_cells_sggx_ue57(
             let theta = std::f32::consts::TAU * u4;
             let offset = tan_x * (r_disk * theta.cos()) + tan_y * (r_disk * theta.sin());
 
-            let inv_x = if dir.x.abs() > 1e-7 {
-                1.0 / dir.x
-            } else {
-                1e7_f32.copysign(dir.x)
-            };
-            let inv_y = if dir.y.abs() > 1e-7 {
-                1.0 / dir.y
-            } else {
-                1e7_f32.copysign(dir.y)
-            };
-            let inv_z = if dir.z.abs() > 1e-7 {
-                1.0 / dir.z
-            } else {
-                1e7_f32.copysign(dir.z)
-            };
-            let inv_dir = Vec3::new(inv_x, inv_y, inv_z);
+            let inv_dir = inverse_direction(dir);
             let center_t = -offset * inv_dir;
             let ext_t = inv_dir.abs() * half_vs;
             let t_enter = (center_t - ext_t).max_element();
@@ -2445,6 +2426,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
             let mut parent_sphere = g_sphere;
 
             if !is_root_level {
+                let mut voxel_candidate = None;
                 if !group_is_voxel {
                     // =========================================================================
                     // UE `ClusterDAG.cpp::ReduceGroup` Path A: Triangle Group -> QEM vs Voxelize!
@@ -2468,7 +2450,6 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                     }
 
                     // Compare candidate cuts in the same local-space units.
-                    let mut voxel_candidate = None;
                     let mut qem_error = (g_max_err + qem_step_err.max(g_sphere[3] * 0.008))
                         .max(g_max_err * 1.35 + mesh_ext_y * 0.001);
                     if allow_voxels && tri_total >= 48 {
@@ -2517,50 +2498,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                         }
                     }
 
-                    if let Some((cand_voxel_size, vgrid, extra_vox, new_err)) = voxel_candidate {
-                        let v_parts = pack_voxels_into_clusters(
-                            &vgrid,
-                            cand_voxel_size,
-                            &mut voxel_bricks,
-                            &mut voxel_cells,
-                        );
-                        if !v_parts.is_empty() {
-                            made_progress = true;
-                            has_voxel_bricks = true;
-                            for &(_, _, _, _, _, vsph, _, _) in &v_parts {
-                                parent_sphere = merge_spheres(parent_sphere, vsph);
-                            }
-                            let parent_start = all_clusters.len();
-                            for (b_off, b_cnt, c_off, c_cnt, cl_vox, vsph, vbc, vbe) in v_parts {
-                                let (v_bones, v_bmask) =
-                                    compute_voxel_cluster_bone_influences(&cl_vox);
-                                let pcid = all_clusters.len();
-                                all_clusters.push(TempCluster {
-                                    tris: Vec::new(),
-                                    voxels: cl_vox,
-                                    extra_voxels: Vec::new(),
-                                    voxel_size: cand_voxel_size,
-                                    bounds_sphere: vsph,
-                                    lod_sphere: parent_sphere,
-                                    box_center: vbc,
-                                    box_extent: vbe,
-                                    cluster_error: new_err,
-                                    parent_error: f32::INFINITY,
-                                    group_idx: u32::MAX,
-                                    flags: MESHLET_FLAG_VOXEL_BRICKS,
-                                    voxel_bricks_range: Some((b_off, b_cnt, c_off, c_cnt)),
-                                    bone_influences: v_bones,
-                                    bone_mask: v_bmask,
-                                    child_group_idx: Some(group_idx),
-                                });
-                                next_level_cluster_ids.push(pcid);
-                                voxel_cluster_count += 1;
-                            }
-                            // Preserve `ExtraVoxels` on first parent cluster (exact UE `ClusterDAG.cpp:544`!)
-                            all_clusters[parent_start].extra_voxels = extra_vox;
-                            parent_err = new_err;
-                        }
-                    } else if qem_ok {
+                    if voxel_candidate.is_none() && qem_ok {
                         made_progress = true;
                         let new_err = qem_error;
                         let parent_parts = build_meshlets_from_tris(&mesh.positions, &qem_tris);
@@ -2613,21 +2551,26 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                         next_vs,
                         target_vox,
                     );
-                    let v_parts = pack_voxels_into_clusters(
-                        &vgrid,
-                        next_vs,
-                        &mut voxel_bricks,
-                        &mut voxel_cells,
-                    );
-                    if !v_parts.is_empty() {
-                        made_progress = true;
-                        has_voxel_bricks = true;
+                    if !vgrid.is_empty() {
                         let project = || Projection::new(g_aabb, next_vs);
                         let loss = project()
                             .cells(combined_voxels.iter())
                             .error(&project().cells(vgrid.values()), next_vs);
                         let new_err = (g_max_err * 1.22 + mesh_ext_y * 0.0012)
                             .max((next_vs * 0.90).hypot(loss));
+                        voxel_candidate = Some((next_vs, vgrid, extra_vox, new_err));
+                    }
+                }
+                if let Some((voxel_size, vgrid, extra_vox, new_err)) = voxel_candidate {
+                    let v_parts = pack_voxels_into_clusters(
+                        &vgrid,
+                        voxel_size,
+                        &mut voxel_bricks,
+                        &mut voxel_cells,
+                    );
+                    if !v_parts.is_empty() {
+                        made_progress = true;
+                        has_voxel_bricks = true;
                         for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                             parent_sphere = merge_spheres(parent_sphere, vsph);
                         }
@@ -2639,7 +2582,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                                 tris: Vec::new(),
                                 voxels: cl_vox,
                                 extra_voxels: Vec::new(),
-                                voxel_size: next_vs,
+                                voxel_size,
                                 bounds_sphere: vsph,
                                 lod_sphere: parent_sphere,
                                 box_center: vbc,
@@ -2656,6 +2599,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                             next_level_cluster_ids.push(pcid);
                             voxel_cluster_count += 1;
                         }
+                        // Retain discarded ray samples once per group for the next reduction.
                         all_clusters[parent_start].extra_voxels = extra_vox;
                         parent_err = new_err;
                     }

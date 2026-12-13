@@ -1,5 +1,6 @@
 // Rasterize up to 16 skinned voxel bricks for a VSM level or the far cascade.
 import common;
+import skinning;
 
 struct BrickShadowPush {
     VsmRaster raster;
@@ -70,30 +71,13 @@ void ms_main(
 
     GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + (job.z & 0xffffu) + b_idx];
 
-    GpuMeshTableEntry eff_mesh;
-    uint eff_mat_idx;
     float4x4 model;
-    float4x4 lod_model;
-    resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
-    uint skin_cnt = instSkinCount(inst);
-    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u) {
-        uint j = min(br.joint_idx, skin_cnt - 1u);
-        float4x4 bone = ((float4x4*)pc.skin_mats_bda)[inst.skin_offset + j];
-        model = mul(model, bone);
-    }
-
-    float s = br.origin_size.w;
-    float4x4 grid_mat = float4x4(
-        s, 0.0, 0.0, br.origin_size.x,
-        0.0, s, 0.0, br.origin_size.y,
-        0.0, 0.0, s, br.origin_size.z,
-        0.0, 0.0, 0.0, 1.0
-    );
+    float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
     uint level = job.z >> 16u;
     uint res_u = pc.shadow_res & 0xFFFFu;
     float4x4 svp = cam.shadow_view_proj_far;
     if (pc.raster.frame != 0) svp = vsmProjection(cam, *(GpuVsmFrame*)pc.raster.frame, level);
-    float4x4 clip = mul(svp, mul(model, grid_mat));
+    float4x4 clip = mul(svp, grid_to_world);
 
     uint3 lo = (uint3(br.bounds_packed) >> uint3(0u, 2u, 4u)) & 3u;
     uint3 hi = ((uint3(br.bounds_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;

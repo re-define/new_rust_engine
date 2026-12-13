@@ -9,6 +9,7 @@
 //   at 100% SIMD occupancy (eliminating big-brick vs small-brick warp tail divergence!).
 // - Exact UE `ReverseBrickBits` 1-shift sign test + `0.04` grazing inset bias + midpoint voxel depth!
 import common;
+import skinning;
 
 struct BrickSoftPush {
     uint64_t camera_bda;
@@ -224,26 +225,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             if (brick_local < m.vertex_count) {
                 GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + brick_local];
 
-                GpuMeshTableEntry eff_mesh;
-                uint eff_mat_idx;
                 float4x4 model;
-                float4x4 lod_model;
-                resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
-                uint skin_cnt = instSkinCount(inst);
-                if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u) {
-                    uint j = min(br.joint_idx, skin_cnt - 1u);
-                    float4x4 bone = ((float4x4*)pc.skin_mats_bda)[inst.skin_offset + j];
-                    model = mul(model, bone);
-                }
-
+                float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
                 float s = br.origin_size.w;
-                float4x4 grid_mat = float4x4(
-                    s, 0.0, 0.0, br.origin_size.x,
-                    0.0, s, 0.0, br.origin_size.y,
-                    0.0, 0.0, s, br.origin_size.z,
-                    0.0, 0.0, 0.0, 1.0
-                );
-                float4x4 clip = mul(cam.view_proj, mul(model, grid_mat));
+                float4x4 clip = mul(cam.view_proj, grid_to_world);
 
                 uint3 lo_u = (uint3(br.bounds_packed) >> uint3(0u, 2u, 4u)) & 3u;
                 uint3 hi_u = ((uint3(br.bounds_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;

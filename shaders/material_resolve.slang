@@ -10,6 +10,7 @@
 // 3. Scene-agnostic double-buffered `GpuWorldSurfaceParams` (`vf.world_surface_bda`) — zero hardcoded biome hacks!
 // 4. Hardware `BC7_SRGB` / `BC7_UNORM` / `BC5_UNORM` compressed SVT sampling + GPU-deduplicated feedback!
 import common;
+import skinning;
 import virtual_texture;
 
 struct MaterialResolvePush {
@@ -125,31 +126,15 @@ void skinVertexDual(
     float3 plp = v.pos;
     float3 ln = unpackVertexNormal(v.oct_normal);
     float3 prev_ln = ln;
-    uint skin_cnt = instSkinCount(inst);
-    if (inst.skin_offset != 0xFFFFFFFFu && vf.skin_mats_bda != 0 && skin_cnt > 0u && skin_verts_bda != 0) {
-        uint4 j;
-        float4 w;
-        unpackSkinVertex(skin_verts_bda, v_idx, j, w);
-        float wsum = w.x + w.y + w.z + w.w;
-        if (wsum > 1e-4) {
-            w /= wsum;
-            j = min(j, uint4(skin_cnt - 1u));
-            float4x4* skins = (float4x4*)vf.skin_mats_bda;
-            float4x4 sm = skins[inst.skin_offset + j.x] * w.x
-                        + skins[inst.skin_offset + j.y] * w.y
-                        + skins[inst.skin_offset + j.z] * w.z
-                        + skins[inst.skin_offset + j.w] * w.w;
-            lp = mul(sm, float4(v.pos, 1.0)).xyz;
-            ln = normalize(mul((float3x3)sm, ln));
-
-            uint p_off = (inst.prev_skin_offset != 0xFFFFFFFFu) ? inst.prev_skin_offset : inst.skin_offset;
-            float4x4 psm = skins[p_off + j.x] * w.x
-                         + skins[p_off + j.y] * w.y
-                         + skins[p_off + j.z] * w.z
-                         + skins[p_off + j.w] * w.w;
-            plp = mul(psm, float4(v.pos, 1.0)).xyz;
-            prev_ln = normalize(mul((float3x3)psm, prev_ln));
-        }
+    uint4 j;
+    float4 w;
+    if (loadSkinWeights(inst, vf.skin_mats_bda, skin_verts_bda, v_idx, j, w)) {
+        float4x4 sm = blendedSkinMatrix(vf.skin_mats_bda, inst.skin_offset, j, w);
+        float4x4 psm = blendedSkinMatrix(vf.skin_mats_bda, previousSkinOffset(inst), j, w);
+        lp = mul(sm, float4(v.pos, 1.0)).xyz;
+        plp = mul(psm, float4(v.pos, 1.0)).xyz;
+        ln = normalize(mul((float3x3)sm, ln));
+        prev_ln = normalize(mul((float3x3)psm, prev_ln));
     }
     // Generic data-driven UV-flow surface displacement (evaluates both `t` and `t - dt` for exact motion vectors!)
     if (uint(round(mat.pbr_params.w)) == SHADING_WATER && mat.custom_vec1.w > 0.0) {
@@ -277,7 +262,6 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         mesh, eff_mat_idx, inst_model, inst_prev_model, tint
     );
     GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[eff_mat_idx];
-    uint skin_cnt = instSkinCount(inst);
 
     float3 world_pos = float3(0.0);
     float3 wn = float3(0.0, 1.0, 0.0);
@@ -313,15 +297,8 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         uint rank = countbits(word & (flag - 1u)) + ((brick_cell_bit >= 32u) ? countbits(occ_lo) : 0u);
         GpuVoxelCell vc = ((GpuVoxelCell*)(page_bda + uint64_t(hdr.cells_off)))[br.cell_offset + rank];
 
-        float4x4 curr_model = inst_model;
-        float4x4 prev_model = inst_prev_model;
-        if (inst.skin_offset != 0xFFFFFFFFu && vf.skin_mats_bda != 0 && skin_cnt > 0u) {
-            float4x4* skins = (float4x4*)vf.skin_mats_bda;
-            uint j = min(br.joint_idx, skin_cnt - 1u);
-            uint p_off = (inst.prev_skin_offset != 0xFFFFFFFFu) ? inst.prev_skin_offset : inst.skin_offset;
-            curr_model = mul(curr_model, skins[inst.skin_offset + j]);
-            prev_model = mul(prev_model, skins[p_off + j]);
-        }
+        float4x4 curr_model = brickModel(inst, vf.skin_mats_bda, inst.skin_offset, br.joint_idx, inst_model);
+        float4x4 prev_model = brickModel(inst, vf.skin_mats_bda, previousSkinOffset(inst), br.joint_idx, inst_prev_model);
 
         float3 local_n;
         unpackNormalAndSggx(vc.packed_normal, local_n, vox_ndf_alpha);

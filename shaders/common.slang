@@ -228,6 +228,12 @@ static const uint CARGS_SHADOW_NEAR_BRICK       = 128u;
 
 uint instFlags(GpuDrawInstance inst)        { return inst.flags_and_skin & 0xFFFFu; }
 uint instSkinCount(GpuDrawInstance inst)    { return (inst.flags_and_skin >> 16u) & 0xFFu; }
+uint previousSkinOffset(GpuDrawInstance inst) {
+    return inst.prev_skin_offset != 0xFFFFFFFFu ? inst.prev_skin_offset : inst.skin_offset;
+}
+bool hasSkinPalette(GpuDrawInstance inst, uint64_t matrices) {
+    return inst.skin_offset != 0xFFFFFFFFu && matrices != 0 && instSkinCount(inst) > 0u;
+}
 bool instIsClusterLod(GpuDrawInstance inst) { return (inst.flags_and_skin & INST_FLAG_CLUSTER_LOD) != 0u; }
 uint instBatchIdx(GpuDrawInstance inst)     { return inst.batch_and_base & 0xFFFu; }
 
@@ -319,8 +325,7 @@ void resolveAssemblyEffective(
     out_lod_model = mul(base_model, part_local);
 
     uint skin_cnt = instSkinCount(inst);
-    if (ap.parent_bone_idx != 0xFFFFFFFFu && inst.skin_offset != 0xFFFFFFFFu
-        && skin_mats_bda != 0 && skin_cnt > 0u) {
+    if (ap.parent_bone_idx != 0xFFFFFFFFu && hasSkinPalette(inst, skin_mats_bda)) {
         uint b = min(ap.parent_bone_idx, skin_cnt - 1u);
         float4x4 cur_bone = ((float4x4*)skin_mats_bda)[inst.skin_offset + b];
         out_model = mul(base_model, orthogonalizeMat4(mul(cur_bone, part_local)));
@@ -359,12 +364,11 @@ void resolveAssemblyEffectiveDual(
     float4x4 part_local = assemblyPartMat4(ap);
 
     uint skin_cnt = instSkinCount(inst);
-    if (ap.parent_bone_idx != 0xFFFFFFFFu && inst.skin_offset != 0xFFFFFFFFu
-        && skin_mats_bda != 0 && skin_cnt > 0u) {
+    if (ap.parent_bone_idx != 0xFFFFFFFFu && hasSkinPalette(inst, skin_mats_bda)) {
         uint b = min(ap.parent_bone_idx, skin_cnt - 1u);
         float4x4* skins = (float4x4*)skin_mats_bda;
         float4x4 cur_bone = skins[inst.skin_offset + b];
-        uint p_off = (inst.prev_skin_offset != 0xFFFFFFFFu) ? inst.prev_skin_offset : inst.skin_offset;
+        uint p_off = previousSkinOffset(inst);
         float4x4 prev_bone = skins[p_off + b];
         out_model = mul(base_model, orthogonalizeMat4(mul(cur_bone, part_local)));
         out_prev_model = mul(base_prev, orthogonalizeMat4(mul(prev_bone, part_local)));
@@ -928,7 +932,7 @@ void skinBvhNodeBounds(
 ) {
     float sc = modelMaxScale(model);
     uint skin_cnt = instSkinCount(inst);
-    if (inst.skin_offset != 0xFFFFFFFFu && skin_mats_bda != 0 && skin_cnt > 0u && node.bone_mask != 0u) {
+    if (hasSkinPalette(inst, skin_mats_bda) && node.bone_mask != 0u) {
         float4x4* skins = (float4x4*)skin_mats_bda;
         float3 bmin = float3(1e20, 1e20, 1e20);
         float3 bmax = float3(-1e20, -1e20, -1e20);
@@ -971,7 +975,7 @@ void skinClusterBounds(
 ) {
     float sc = modelMaxScale(model);
     uint skin_cnt = instSkinCount(inst);
-    if (inst.skin_offset != 0xFFFFFFFFu && skin_mats_bda != 0 && skin_cnt > 0u
+    if (hasSkinPalette(inst, skin_mats_bda)
         && hdr.bone_inf_off != 0u && m.bone_influence_count > 0u) {
         float4x4* skins = (float4x4*)skin_mats_bda;
         uint* infs = (uint*)(page_bda + uint64_t(hdr.bone_inf_off));

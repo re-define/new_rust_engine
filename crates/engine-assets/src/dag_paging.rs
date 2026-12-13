@@ -27,7 +27,7 @@
 
 use crate::dag_bvh::{
     BakedClusterDag, DAG_BINARY_MAGIC, GpuBvhNode, GpuMeshlet, GpuVoxelBrick, GpuVoxelCell,
-    MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh,
+    MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh, morton3d,
 };
 use crate::io_service::crc32;
 use crate::types::{
@@ -390,24 +390,6 @@ pub struct PagedDagMetadata {
     pub in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,
 }
 
-#[inline]
-fn expand_bits_10(mut v: u32) -> u32 {
-    v &= 0x0000_03ff;
-    v = (v | (v << 16)) & 0x0300_00ff;
-    v = (v | (v << 8)) & 0x0300_f00f;
-    v = (v | (v << 4)) & 0x030c_30c3;
-    v = (v | (v << 2)) & 0x0924_9249;
-    v
-}
-
-#[inline]
-fn morton3d_pt(p: Vec3, bmin: Vec3, inv_ext: Vec3) -> u32 {
-    let q = ((p - bmin) * inv_ext).clamp(Vec3::ZERO, Vec3::ONE) * 1023.0;
-    expand_bits_10(q.x as u32)
-        | (expand_bits_10(q.y as u32) << 1)
-        | (expand_bits_10(q.z as u32) << 2)
-}
-
 struct GroupMetrics {
     cluster_count: u32,
     tri_verts: usize,
@@ -578,7 +560,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
             .map(|g_idx| {
                 let lod = dag.group_lod_levels.get(g_idx).copied().unwrap_or(0);
                 let bs = dag.groups[g_idx].bounds_sphere;
-                let mc = morton3d_pt(Vec3::new(bs[0], bs[1], bs[2]), bmin, inv_ext);
+                let mc = morton3d(Vec3::new(bs[0], bs[1], bs[2]), bmin, inv_ext);
                 (lod, mc, g_idx)
             })
             .collect();

@@ -12,6 +12,7 @@ mod batch_pool;
 pub mod commands;
 pub mod device;
 pub mod mega;
+pub mod pipelines;
 pub mod profiler;
 pub mod resources;
 pub mod rhi_thread;
@@ -30,7 +31,7 @@ pub use profiler::{
 };
 pub use resources::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, PageLease, StagingAllocation,
-    StagingRingBuffer, TransientMemoryHeap, align_up_u64,
+    StagingRingBuffer, TransientImage, TransientMemoryHeap, align_up_u64,
 };
 pub use rhi_thread::{RhiStats, RhiThread};
 pub use swapchain::VulkanSwapchain;

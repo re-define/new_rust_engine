@@ -7,6 +7,7 @@
 //   24.8 fixed-point subpixel top-left edge equations (zero cracks, zero 2×2 HW quad helper waste!)
 //   writing `InterlockedMax(vis64[flat_px], packVis64(depth, vis_id))` directly into `vis64_buf`!
 import common;
+import skinning;
 
 struct SoftTriPush {
     uint64_t camera_bda;
@@ -53,31 +54,13 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float4x4 model;
     float4x4 lod_model;
     resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
-    uint skin_cnt = instSkinCount(inst);
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
 
     // Phase A: Cooperative 64-thread vertex transform into shared memory (1 vert / lane!)
     if (gtid.x < vcnt) {
         uint pvi = m.vertex_offset + gtid.x;
         VertexData v = ((VertexData*)(page_bda + uint64_t(hdr.vertices_off)))[pvi];
-        float3 lp = v.pos;
-
-        if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u && skin_bda != 0) {
-            uint4 j;
-            float4 w;
-            unpackSkinVertex(skin_bda, pvi, j, w);
-            float wsum = w.x + w.y + w.z + w.w;
-            if (wsum > 1e-4) {
-                w /= wsum;
-                j = min(j, uint4(skin_cnt - 1u));
-                float4x4* skins = (float4x4*)pc.skin_mats_bda;
-                float4x4 sm = skins[inst.skin_offset + j.x] * w.x
-                            + skins[inst.skin_offset + j.y] * w.y
-                            + skins[inst.skin_offset + j.z] * w.z
-                            + skins[inst.skin_offset + j.w] * w.w;
-                lp = mul(sm, float4(v.pos, 1.0)).xyz;
-            }
-        }
+        float3 lp = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
 
         float4 clip = mul(cam.view_proj, mul(model, float4(lp, 1.0)));
         if (clip.w <= 0.05) {

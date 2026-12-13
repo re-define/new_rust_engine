@@ -1,5 +1,7 @@
 use crate::batch_pool::BatchPool;
-use crate::commands::{BarrierPlan, CompiledPassSubmit, RhiFramePacket, RhiQueueKind};
+use crate::commands::{RhiFramePacket, RhiQueueKind};
+mod record;
+mod uploads;
 use crate::device::{MAX_FRAMES_IN_FLIGHT, VulkanDevice};
 use crate::profiler::{GpuPassKind, GpuProfiler, GpuQueue, TimestampSlot};
 use crate::resources::{BindlessHeap, DeferredDeletionQueue};
@@ -327,16 +329,10 @@ fn rhi_thread_loop(
                     // - In-place tile patches (`old_layout != UNDEFINED`, e.g. SVT Physical Tile Atlases)
                     //   record directly at the prologue of `first_gfx_idx` (ordered cleanly after Frame N-1).
                     let mut wait_transfer_val = 0u64;
-                    let mut xfer_img_copies: Vec<&crate::commands::StagingImageCopyCmd> =
-                        Vec::new();
-                    let mut gfx_img_copies: Vec<&crate::commands::StagingImageCopyCmd> = Vec::new();
-                    for ic in &packet.image_copies {
-                        if ic.old_layout == vk::ImageLayout::UNDEFINED {
-                            xfer_img_copies.push(ic);
-                        } else {
-                            gfx_img_copies.push(ic);
-                        }
-                    }
+                    let (xfer_img_copies, gfx_img_copies): (Vec<_>, Vec<_>) = packet
+                        .image_copies
+                        .iter()
+                        .partition(|ic| ic.old_layout == vk::ImageLayout::UNDEFINED);
                     let transfer_copies =
                         (packet.transfer_copies.len() + packet.image_copies.len()) as u32;
                     if !packet.transfer_copies.is_empty() || !xfer_img_copies.is_empty() {
@@ -369,59 +365,7 @@ fn rhi_thread_loop(
                                 profile.mark(xfer_cmd, "UploadBuffers", GpuPassKind::Copy);
                             }
                             if !xfer_img_copies.is_empty() {
-                                let mut to_dst_barriers = Vec::with_capacity(xfer_img_copies.len());
-                                for ic in &xfer_img_copies {
-                                    to_dst_barriers.push(
-                                        vk::ImageMemoryBarrier2::default()
-                                            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                                            .src_access_mask(vk::AccessFlags2::NONE)
-                                            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                                            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                                            .old_layout(vk::ImageLayout::UNDEFINED)
-                                            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                                            .image(ic.dst_image)
-                                            .subresource_range(vk::ImageSubresourceRange {
-                                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                                base_mip_level: 0,
-                                                level_count: ic.mip_levels.max(1),
-                                                base_array_layer: 0,
-                                                layer_count: 1,
-                                            }),
-                                    );
-                                }
-                                let dep_pre = vk::DependencyInfo::default()
-                                    .image_memory_barriers(&to_dst_barriers);
-                                device.device.cmd_pipeline_barrier2(xfer_cmd, &dep_pre);
-
-                                for ic in &xfer_img_copies {
-                                    let vk_regions: Vec<vk::BufferImageCopy> = ic
-                                        .regions
-                                        .iter()
-                                        .map(|r| {
-                                            vk::BufferImageCopy::default()
-                                                .buffer_offset(r.buffer_offset)
-                                                .image_subresource(vk::ImageSubresourceLayers {
-                                                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                                                    mip_level: r.mip_level,
-                                                    base_array_layer: 0,
-                                                    layer_count: 1,
-                                                })
-                                                .image_offset(vk::Offset3D {
-                                                    x: r.dst_offset[0],
-                                                    y: r.dst_offset[1],
-                                                    z: r.dst_offset[2],
-                                                })
-                                                .image_extent(r.extent)
-                                        })
-                                        .collect();
-                                    device.device.cmd_copy_buffer_to_image(
-                                        xfer_cmd,
-                                        ic.src_buffer,
-                                        ic.dst_image,
-                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                        &vk_regions,
-                                    );
-                                }
+                                uploads::copy(&device.device, xfer_cmd, &xfer_img_copies);
                                 profile.mark(xfer_cmd, "UploadImages", GpuPassKind::Copy);
                             }
                             device.device.end_command_buffer(xfer_cmd)?;
@@ -587,45 +531,11 @@ fn rhi_thread_loop(
                                 GpuQueue::Graphics
                             };
                             profile.begin_batch(cmd, Some(b_idx), queue, &batch.wait_batches);
-                            // Prologue on First Graphics Batch:
-                            // (a) Complete Vulkan-spec-compliant `TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL`
-                            //     layout transition for fresh images copied on the Dedicated Transfer Queue.
-                            // (b) Execute in-place `SHADER_READ_ONLY_OPTIMAL` tile patches (SVT Physical Atlases)
-                            //     safely on `graphics_queue` after Frame N-1 completes.
+                            // Fresh image DMA has completed. Patch resident atlases on graphics
+                            // after the preceding frame's shader reads.
                             if b_idx == first_gfx_idx {
                                 if !xfer_img_copies.is_empty() {
-                                    let to_ro: Vec<vk::ImageMemoryBarrier2> = xfer_img_copies
-                                        .iter()
-                                        .map(|ic| {
-                                            vk::ImageMemoryBarrier2::default()
-                                                .src_stage_mask(
-                                                    vk::PipelineStageFlags2::TOP_OF_PIPE,
-                                                )
-                                                .src_access_mask(vk::AccessFlags2::NONE)
-                                                .dst_stage_mask(
-                                                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                                                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                                                )
-                                                .dst_access_mask(
-                                                    vk::AccessFlags2::SHADER_SAMPLED_READ,
-                                                )
-                                                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                                                .new_layout(
-                                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                                )
-                                                .image(ic.dst_image)
-                                                .subresource_range(vk::ImageSubresourceRange {
-                                                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                                                    base_mip_level: 0,
-                                                    level_count: ic.mip_levels.max(1),
-                                                    base_array_layer: 0,
-                                                    layer_count: 1,
-                                                })
-                                        })
-                                        .collect();
-                                    let dep =
-                                        vk::DependencyInfo::default().image_memory_barriers(&to_ro);
-                                    device.device.cmd_pipeline_barrier2(cmd, &dep);
+                                    uploads::make_sampled(&device.device, cmd, &xfer_img_copies);
                                     profile.mark(
                                         cmd,
                                         "TransitionUploadedImages",
@@ -633,297 +543,15 @@ fn rhi_thread_loop(
                                     );
                                 }
                                 if !gfx_img_copies.is_empty() {
-                                    let pre: Vec<vk::ImageMemoryBarrier2> = gfx_img_copies
-                                        .iter()
-                                        .map(|ic| {
-                                            vk::ImageMemoryBarrier2::default()
-                                                .src_stage_mask(
-                                                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                                                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                                                )
-                                                .src_access_mask(vk::AccessFlags2::NONE)
-                                                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                                                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                                                .old_layout(ic.old_layout)
-                                                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                                                .image(ic.dst_image)
-                                                .subresource_range(vk::ImageSubresourceRange {
-                                                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                                                    base_mip_level: 0,
-                                                    level_count: ic.mip_levels.max(1),
-                                                    base_array_layer: 0,
-                                                    layer_count: 1,
-                                                })
-                                        })
-                                        .collect();
-                                    device.device.cmd_pipeline_barrier2(
-                                        cmd,
-                                        &vk::DependencyInfo::default().image_memory_barriers(&pre),
-                                    );
-                                    for ic in &gfx_img_copies {
-                                        let vk_regions: Vec<vk::BufferImageCopy> = ic
-                                            .regions
-                                            .iter()
-                                            .map(|r| {
-                                                vk::BufferImageCopy::default()
-                                                    .buffer_offset(r.buffer_offset)
-                                                    .image_subresource(vk::ImageSubresourceLayers {
-                                                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                                                        mip_level: r.mip_level,
-                                                        base_array_layer: 0,
-                                                        layer_count: 1,
-                                                    })
-                                                    .image_offset(vk::Offset3D {
-                                                        x: r.dst_offset[0],
-                                                        y: r.dst_offset[1],
-                                                        z: r.dst_offset[2],
-                                                    })
-                                                    .image_extent(r.extent)
-                                            })
-                                            .collect();
-                                        device.device.cmd_copy_buffer_to_image(
-                                            cmd,
-                                            ic.src_buffer,
-                                            ic.dst_image,
-                                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                            &vk_regions,
-                                        );
-                                    }
-                                    let post: Vec<vk::ImageMemoryBarrier2> = gfx_img_copies
-                                        .iter()
-                                        .map(|ic| {
-                                            vk::ImageMemoryBarrier2::default()
-                                                .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                                                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                                                .dst_stage_mask(
-                                                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                                                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                                                )
-                                                .dst_access_mask(
-                                                    vk::AccessFlags2::SHADER_SAMPLED_READ,
-                                                )
-                                                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                                                .new_layout(
-                                                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                                                )
-                                                .image(ic.dst_image)
-                                                .subresource_range(vk::ImageSubresourceRange {
-                                                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                                                    base_mip_level: 0,
-                                                    level_count: ic.mip_levels.max(1),
-                                                    base_array_layer: 0,
-                                                    layer_count: 1,
-                                                })
-                                        })
-                                        .collect();
-                                    device.device.cmd_pipeline_barrier2(
-                                        cmd,
-                                        &vk::DependencyInfo::default().image_memory_barriers(&post),
-                                    );
+                                    uploads::copy(&device.device, cmd, &gfx_img_copies);
+                                    uploads::make_sampled(&device.device, cmd, &gfx_img_copies);
                                     profile.mark(cmd, "PatchResidentImages", GpuPassKind::Copy);
                                 }
                             }
 
                             for pass in &batch.passes {
-                                match pass {
-                                    CompiledPassSubmit::Acceleration {
-                                        barriers, build, ..
-                                    } => {
-                                        record_barriers(&device.device, cmd, barriers);
-                                        build.record(&device, cmd);
-                                    }
-                                    CompiledPassSubmit::BarrierOnly { barriers, .. } => {
-                                        record_barriers(&device.device, cmd, barriers);
-                                    }
-                                    CompiledPassSubmit::SetSplitEvent {
-                                        event_idx,
-                                        barriers,
-                                        ..
-                                    } => {
-                                        let ev = ev_bank[*event_idx as usize];
-                                        record_set_event(&device.device, cmd, ev, barriers);
-                                    }
-                                    CompiledPassSubmit::WaitSplitEvent {
-                                        event_idx,
-                                        barriers,
-                                        ..
-                                    } => {
-                                        let ev = ev_bank[*event_idx as usize];
-                                        record_wait_event(&device.device, cmd, ev, barriers);
-                                    }
-                                    CompiledPassSubmit::ComputeDispatch {
-                                        barriers,
-                                        pipeline,
-                                        push_constants,
-                                        groups,
-                                        ..
-                                    } => {
-                                        record_barriers(&device.device, cmd, barriers);
-                                        device.device.cmd_bind_pipeline(
-                                            cmd,
-                                            vk::PipelineBindPoint::COMPUTE,
-                                            *pipeline,
-                                        );
-                                        device.device.cmd_bind_descriptor_sets(
-                                            cmd,
-                                            vk::PipelineBindPoint::COMPUTE,
-                                            bindless.pipeline_layout,
-                                            0,
-                                            &[bindless.set],
-                                            &[],
-                                        );
-                                        if !push_constants.is_empty() {
-                                            device.device.cmd_push_constants(
-                                                cmd,
-                                                bindless.pipeline_layout,
-                                                vk::ShaderStageFlags::ALL,
-                                                0,
-                                                push_constants,
-                                            );
-                                        }
-                                        device
-                                            .device
-                                            .cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
-                                    }
-                                    CompiledPassSubmit::ComputeDispatchIndirect {
-                                        barriers,
-                                        pipeline,
-                                        push_constants,
-                                        args_buffer,
-                                        args_offset,
-                                        ..
-                                    } => {
-                                        record_barriers(&device.device, cmd, barriers);
-                                        device.device.cmd_bind_pipeline(
-                                            cmd,
-                                            vk::PipelineBindPoint::COMPUTE,
-                                            *pipeline,
-                                        );
-                                        device.device.cmd_bind_descriptor_sets(
-                                            cmd,
-                                            vk::PipelineBindPoint::COMPUTE,
-                                            bindless.pipeline_layout,
-                                            0,
-                                            &[bindless.set],
-                                            &[],
-                                        );
-                                        if !push_constants.is_empty() {
-                                            device.device.cmd_push_constants(
-                                                cmd,
-                                                bindless.pipeline_layout,
-                                                vk::ShaderStageFlags::ALL,
-                                                0,
-                                                push_constants,
-                                            );
-                                        }
-                                        device.device.cmd_dispatch_indirect(
-                                            cmd,
-                                            *args_buffer,
-                                            *args_offset,
-                                        );
-                                    }
-                                    CompiledPassSubmit::GraphicsSecondary {
-                                        barriers,
-                                        rendering,
-                                        secondary_cmds,
-                                        ..
-                                    } => {
-                                        record_barriers(&device.device, cmd, barriers);
-                                        let colors: Vec<vk::RenderingAttachmentInfo> = rendering
-                                            .color_attachments
-                                            .iter()
-                                            .map(|a| {
-                                                vk::RenderingAttachmentInfo::default()
-                                                    .image_view(a.view)
-                                                    .image_layout(a.layout)
-                                                    .load_op(a.load_op)
-                                                    .store_op(a.store_op)
-                                                    .clear_value(a.clear_value)
-                                            })
-                                            .collect();
-                                        let depth_info = rendering.depth_attachment.map(|d| {
-                                            vk::RenderingAttachmentInfo::default()
-                                                .image_view(d.view)
-                                                .image_layout(d.layout)
-                                                .load_op(d.load_op)
-                                                .store_op(d.store_op)
-                                                .clear_value(d.clear_value)
-                                        });
-                                        let mut render_info = vk::RenderingInfo::default()
-                                            .render_area(rendering.render_area)
-                                            .layer_count(1)
-                                            .color_attachments(&colors);
-                                        if !secondary_cmds.is_empty() {
-                                            render_info = render_info.flags(
-                                                vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS,
-                                            );
-                                        }
-                                        if let Some(ref di) = depth_info {
-                                            render_info = render_info.depth_attachment(di);
-                                        }
-                                        device.device.cmd_begin_rendering(cmd, &render_info);
-                                        if !secondary_cmds.is_empty() {
-                                            device.device.cmd_execute_commands(cmd, secondary_cmds);
-                                            secondary_executed += secondary_cmds.len() as u32;
-                                        }
-                                        device.device.cmd_end_rendering(cmd);
-                                    }
-                                    CompiledPassSubmit::CopyImageToBuffer {
-                                        barriers,
-                                        src_image,
-                                        src_layout,
-                                        dst_buffer,
-                                        extent,
-                                        ..
-                                    } => {
-                                        record_barriers(&device.device, cmd, barriers);
-                                        let region = [vk::BufferImageCopy::default()
-                                            .image_subresource(vk::ImageSubresourceLayers {
-                                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                                mip_level: 0,
-                                                base_array_layer: 0,
-                                                layer_count: 1,
-                                            })
-                                            .image_extent(*extent)];
-                                        device.device.cmd_copy_image_to_buffer(
-                                            cmd,
-                                            *src_image,
-                                            *src_layout,
-                                            *dst_buffer,
-                                            &region,
-                                        );
-                                    }
-                                    CompiledPassSubmit::FillBuffer {
-                                        barriers,
-                                        buffer,
-                                        value,
-                                        ..
-                                    } => {
-                                        record_barriers(&device.device, cmd, barriers);
-                                        device.device.cmd_fill_buffer(
-                                            cmd,
-                                            *buffer,
-                                            0,
-                                            vk::WHOLE_SIZE,
-                                            *value,
-                                        );
-                                    }
-                                    CompiledPassSubmit::CopyBuffer {
-                                        barriers,
-                                        src,
-                                        dst,
-                                        size,
-                                        ..
-                                    } => {
-                                        record_barriers(&device.device, cmd, barriers);
-                                        let reg = [vk::BufferCopy {
-                                            src_offset: 0,
-                                            dst_offset: 0,
-                                            size: *size,
-                                        }];
-                                        device.device.cmd_copy_buffer(cmd, *src, *dst, &reg);
-                                    }
-                                }
+                                secondary_executed +=
+                                    record::record_pass(&device, &bindless, cmd, ev_bank, pass);
                                 profile.end_pass(cmd, pass);
                             }
 
@@ -1217,116 +845,11 @@ fn rhi_thread_loop(
     Ok(())
 }
 
-fn build_vk_barriers(
-    plan: &BarrierPlan,
-) -> (
-    Vec<vk::MemoryBarrier2<'static>>,
-    Vec<vk::ImageMemoryBarrier2<'static>>,
-    Vec<vk::BufferMemoryBarrier2<'static>>,
-) {
-    let mem_barriers: Vec<vk::MemoryBarrier2<'static>> = plan
-        .memory_barriers
-        .iter()
-        .map(|b| {
-            vk::MemoryBarrier2::default()
-                .src_stage_mask(b.src_stage)
-                .src_access_mask(b.src_access)
-                .dst_stage_mask(b.dst_stage)
-                .dst_access_mask(b.dst_access)
-        })
-        .collect();
-
-    let img_barriers: Vec<vk::ImageMemoryBarrier2<'static>> = plan
-        .image_barriers
-        .iter()
-        .map(|b| {
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(b.src_stage)
-                .src_access_mask(b.src_access)
-                .dst_stage_mask(b.dst_stage)
-                .dst_access_mask(b.dst_access)
-                .old_layout(b.old_layout)
-                .new_layout(b.new_layout)
-                .image(b.image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: b.aspect,
-                    base_mip_level: b.base_mip,
-                    level_count: b.mip_count,
-                    base_array_layer: b.base_layer,
-                    layer_count: b.layer_count,
-                })
-        })
-        .collect();
-
-    let buf_barriers: Vec<vk::BufferMemoryBarrier2<'static>> = plan
-        .buffer_barriers
-        .iter()
-        .map(|b| {
-            vk::BufferMemoryBarrier2::default()
-                .src_stage_mask(b.src_stage)
-                .src_access_mask(b.src_access)
-                .dst_stage_mask(b.dst_stage)
-                .dst_access_mask(b.dst_access)
-                .buffer(b.buffer)
-                .offset(b.offset)
-                .size(b.size)
-        })
-        .collect();
-
-    (mem_barriers, img_barriers, buf_barriers)
-}
-
-fn record_barriers(device: &ash::Device, cmd: vk::CommandBuffer, plan: &BarrierPlan) {
-    if plan.is_empty() {
-        return;
-    }
-    let (mem_barriers, img_barriers, buf_barriers) = build_vk_barriers(plan);
-    let dep = vk::DependencyInfo::default()
-        .memory_barriers(&mem_barriers)
-        .image_memory_barriers(&img_barriers)
-        .buffer_memory_barriers(&buf_barriers);
-    unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
-}
-
-fn record_set_event(
-    device: &ash::Device,
-    cmd: vk::CommandBuffer,
-    event: vk::Event,
-    plan: &BarrierPlan,
-) {
-    if plan.is_empty() {
-        return;
-    }
-    let (mem_barriers, img_barriers, buf_barriers) = build_vk_barriers(plan);
-    let dep = vk::DependencyInfo::default()
-        .memory_barriers(&mem_barriers)
-        .image_memory_barriers(&img_barriers)
-        .buffer_memory_barriers(&buf_barriers);
-    unsafe { device.cmd_set_event2(cmd, event, &dep) };
-}
-
-fn record_wait_event(
-    device: &ash::Device,
-    cmd: vk::CommandBuffer,
-    event: vk::Event,
-    plan: &BarrierPlan,
-) {
-    if plan.is_empty() {
-        return;
-    }
-    let (mem_barriers, img_barriers, buf_barriers) = build_vk_barriers(plan);
-    let dep = [vk::DependencyInfo::default()
-        .memory_barriers(&mem_barriers)
-        .image_memory_barriers(&img_barriers)
-        .buffer_memory_barriers(&buf_barriers)];
-    let events = [event];
-    unsafe { device.cmd_wait_events2(cmd, &events, &dep) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::RhiSubmitBatch;
+    use crate::commands::{BarrierPlan, CompiledPassSubmit};
     use crate::commands::{
         DynamicAttachmentDesc, DynamicRenderingPassDesc, ImageBarrierDesc, SecondaryRecorder,
         StagingCopyCmd, WorkerCommandPools,

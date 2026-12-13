@@ -1,6 +1,7 @@
 // Stage 3A: Decoupled Hardware `VK_EXT_mesh_shader` Visibility-Buffer Triangle Rasterizer (`cluster_mesh.slang`).
 // Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` side-stream + 96-byte `GpuDrawInstance`!
 import common;
+import skinning;
 
 struct ClusterMeshPush {
     uint64_t camera_bda;          // offset 0
@@ -67,7 +68,6 @@ void ms_main(
     float4x4 model;
     float4x4 lod_model;
     resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
-    uint skin_cnt = instSkinCount(inst);
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
     uint* page_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
@@ -75,24 +75,7 @@ void ms_main(
     for (uint i = gtid.x; i < vcnt; i += 32u) {
         uint pvi = m.vertex_offset + i;
         VertexData v = page_verts[pvi];
-        float3 local_pos = v.pos;
-
-        if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u && skin_bda != 0) {
-            uint4 j;
-            float4 w;
-            unpackSkinVertex(skin_bda, pvi, j, w);
-            float wsum = w.x + w.y + w.z + w.w;
-            if (wsum > 1e-4) {
-                w /= wsum;
-                j = min(j, uint4(skin_cnt - 1u));
-                float4x4* skins = (float4x4*)pc.skin_mats_bda;
-                float4x4 sm = skins[inst.skin_offset + j.x] * w.x
-                            + skins[inst.skin_offset + j.y] * w.y
-                            + skins[inst.skin_offset + j.z] * w.z
-                            + skins[inst.skin_offset + j.w] * w.w;
-                local_pos = mul(sm, float4(v.pos, 1.0)).xyz;
-            }
-        }
+        float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
 
         float4 world4 = mul(model, float4(local_pos, 1.0));
         ClusterVertOut o;

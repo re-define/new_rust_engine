@@ -31,6 +31,12 @@
 
 例如 384 名角色在 Greenreach 的 1080p 巡游中平均只有 132.3 次图求值。不要用这个数推算可见实例数或硬件光追的蒙皮量。先比较 `Agent sets` 和 `UAF`，再读 `UAF VM` 的任务数、采样数、缓存命中和混合深度。对照 `cadence_preserves_elapsed_time_and_interrupts_without_lag` 检查降频后的时间推进，改图时用 `shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack` 验证共享分支。
 
+## 检索候选和续播
+
+[动作库](../../crates/engine-uaf/src/motion_bank.rs)管理片段、样本和骨架绑定。[PcaKdTree](../../crates/engine-uaf/src/motion_bank/search.rs) 的 `query` 和 `query_filtered` 共用一次树遍历。先用 6 维投影的包围盒下界剪枝，命中叶节点后用 24 维原始特征的加权平方距离评分。续播偏置从当前样本的代价中扣除，结果最低为 0。只有严格更低的代价才替换当前候选，因此相同代价下的遍历顺序会影响动作选择。
+
+带过滤的查询可以限定片段范围、要求片段剩余长度足够并排除给定索引前后 28 个样本。非续播候选落在最近选择记录前后 10 个样本内时加 1.5 分。当前样本不合格时，以允许范围起点或索引 0 为后备。非空树中所有候选都被排除时保留后备索引和 `f32::MAX` 代价。修改筛选策略时运行 `search_respects_bias_history_filters_and_tie_order`。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |

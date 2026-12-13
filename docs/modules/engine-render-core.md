@@ -64,6 +64,18 @@
 
 例如新增一个读取降噪颜色的特效，先在渲染系统图声明输入和结果，在 GPU 图登记对实际图像的读取和写入，再让下游消费新结果。关闭特效时也要提供可读的输出。用[两套系统图](../operations.md#核对系统图)检查前后差异。
 
+## GPU 资源的创建和复用
+
+[GPU 场景缓存](../../crates/engine-render-core/src/gpu_scene.rs)负责组合资源，按生命周期读下面三个入口。
+
+| 资源 | 修改入口 | 需要保持的条件 |
+| --- | --- | --- |
+| 着色器与管线 | [RenderPipelines](../../crates/engine-render-core/src/gpu_scene/pipelines.rs) | 按设备能力选择计算、顶点或网格着色器，管线交给 [PipelinePool](../../crates/engine-rhi-vulkan/src/pipelines.rs) 持有。录制时使用的句柄必须活到最后一次 GPU 使用完成 |
+| 跟随分辨率的图像、Hi-Z 和绑定槽 | [FrameRenderTargets](../../crates/engine-render-core/src/gpu_scene/targets.rs) | 调整尺寸时同时重建图像、别名范围和描述符。Bloom 每个有效 mip 单独注册视图 |
+| 每个在途帧独占的缓冲 | [DynamicFrameBuffers](../../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) | 当前槽位的 GPU 工作结束后才可复用。新建回读缓冲要有确定的初值，避免把未写入的计数当成反馈 |
+
+12 张临时图像分在 4 个堆上。每个堆从偏移 0 开始复用。C 堆里的阴影遮罩、原始 GTAO 和过滤后 GTAO 可以同时存活，后两张图通过 `after` 按各自的对齐要求顺序放置。等这些读写结束后，`ResolvedLighting` 再从 0 开始复用。`TargetHeaps::bind` 从同一组绑定信息生成 `RdgAliasRegion`，区间右端不包含在内。新增目标时检查 `rdg_async_compute_fork_join_and_transient_aliasing`，并在系统图中核对资源最后一次使用、队列汇合和别名屏障。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |

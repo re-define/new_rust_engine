@@ -3,6 +3,7 @@
 // Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` + 96-byte `GpuDrawInstance`
 // + 16-bit `prim_id` (65,536 triangles per traditional mesh without overflow!).
 import common;
+import skinning;
 import virtual_texture;
 
 struct GeometryPush {
@@ -39,24 +40,13 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
 
     float3 local_pos = v.pos;
     float3 local_nrm = unpackVertexNormal(v.oct_normal);
-    uint skin_cnt = instSkinCount(inst);
 
-    if (inst.skin_offset != 0xFFFFFFFFu && pc.skin_mats_bda != 0 && skin_cnt > 0u && mesh.skin_verts_bda != 0) {
-        uint4 j;
-        float4 w;
-        unpackSkinVertex(mesh.skin_verts_bda, vertex_id, j, w);
-        float wsum = w.x + w.y + w.z + w.w;
-        if (wsum > 1e-4) {
-            w /= wsum;
-            j = min(j, uint4(skin_cnt - 1u));
-            float4x4* skins = (float4x4*)pc.skin_mats_bda;
-            float4x4 sm = skins[inst.skin_offset + j.x] * w.x
-                        + skins[inst.skin_offset + j.y] * w.y
-                        + skins[inst.skin_offset + j.z] * w.z
-                        + skins[inst.skin_offset + j.w] * w.w;
-            local_pos = mul(sm, float4(v.pos, 1.0)).xyz;
-            local_nrm = normalize(mul((float3x3)sm, local_nrm));
-        }
+    uint4 j;
+    float4 w;
+    if (loadSkinWeights(inst, pc.skin_mats_bda, mesh.skin_verts_bda, vertex_id, j, w)) {
+        float4x4 sm = blendedSkinMatrix(pc.skin_mats_bda, inst.skin_offset, j, w);
+        local_pos = mul(sm, float4(v.pos, 1.0)).xyz;
+        local_nrm = normalize(mul((float3x3)sm, local_nrm));
     }
 
     // Generic data-driven UV-flow surface displacement (enabled solely by `SHADING_WATER` + `custom_vec1.w > 0`)
