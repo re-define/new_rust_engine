@@ -24,6 +24,9 @@ impl EntityLocation {
     pub fn archetype_row(&self) -> Option<(u32, u32, u16)> {
         (self.table != 0).then_some((self.table, self.page, self.table_row))
     }
+    pub fn is_authored(&self) -> bool {
+        self.authored
+    }
     pub fn simulation_active(&self) -> bool {
         self.sim_active
     }

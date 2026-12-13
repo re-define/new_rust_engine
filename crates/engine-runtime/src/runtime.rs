@@ -21,9 +21,7 @@ use engine_physics::{
 };
 use engine_render_core::{
     CameraSnapshot, RenderConfig,
-    snapshot::{
-        ExtractionCache, SkinLookup, SkinSlices, extract_snapshot_cached, foliage_wind_variant,
-    },
+    snapshot::{ExtractionCache, SkinSlices, SnapshotInput, foliage_wind_variant},
 };
 use engine_rhi_vulkan::{VulkanDevice, VulkanSwapchain};
 use engine_uaf::{
@@ -314,7 +312,6 @@ pub struct EngineRuntime {
     bodies: BodyBindings,
     last_physics_output: PhysicsOutputBuffer,
     pub extraction_cache: ExtractionCache,
-    prev_world_models: HashMap<EntityId, (DVec3, Mat4)>,
     prev_view_proj: Mat4,
     prev_camera_world_pos: DVec3,
     last_foliage_pose: Vec<Mat4>,
@@ -420,7 +417,6 @@ impl EngineRuntime {
             bodies: BodyBindings::default(),
             last_physics_output: PhysicsOutputBuffer::default(),
             extraction_cache: ExtractionCache::default(),
-            prev_world_models: HashMap::new(),
             prev_view_proj: Mat4::IDENTITY,
             prev_camera_world_pos: DVec3::ZERO,
             last_foliage_pose: Vec::new(),

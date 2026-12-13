@@ -86,21 +86,21 @@ impl EngineRuntime {
             let cam_delta = (camera.world_pos - self.prev_camera_world_pos).as_vec3();
             self.prev_view_proj * Mat4::from_translation(cam_delta)
         };
-        let snapshot = extract_snapshot_cached(
-            self.frame_index,
-            dt,
+        let snapshot = self.extraction_cache.extract(
             &self.world,
             &self.assets,
-            camera.clone(),
-            prev_vp,
-            &mut self.prev_world_models,
-            entity_skin_slices,
-            entity_prev_skin_slices,
-            foliage_skin_base,
-            prev_foliage_skin_base,
-            skin_matrices,
-            self.selected_entity,
-            &mut self.extraction_cache,
+            SnapshotInput {
+                frame_index: self.frame_index,
+                delta_time_s: dt,
+                camera: camera.clone(),
+                prev_view_proj: prev_vp,
+                entity_skin_slices,
+                entity_prev_skin_slices,
+                foliage_skin_base,
+                prev_foliage_skin_base,
+                skin_matrices,
+                selected_entity: self.selected_entity,
+            },
         );
         self.prev_view_proj = cur_vp_unjittered;
         self.prev_camera_world_pos = camera.world_pos;

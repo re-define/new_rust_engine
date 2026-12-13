@@ -138,9 +138,9 @@ impl EngineRuntime {
             active_npc_count += 1;
             if let Some(feet) = motion.teleport {
                 // A discontinuity invalidates reprojection on the entire character.
-                self.prev_world_models.remove(&id);
+                self.extraction_cache.invalidate_motion(id);
                 for child in self.world.children(id) {
-                    self.prev_world_models.remove(&child);
+                    self.extraction_cache.invalidate_motion(child);
                 }
                 phys_in.teleports.push((id, feet + mover.body_offset()));
             }

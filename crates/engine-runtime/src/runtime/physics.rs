@@ -71,7 +71,7 @@ impl EngineRuntime {
                 .as_ref()
                 .and_then(|policy| policy(entity, pos))
             {
-                self.prev_world_models.remove(&entity);
+                self.extraction_cache.invalidate_motion(entity);
                 phys_in.teleports.push((entity, reset_pos));
                 self.world.set_world_transform(entity, reset_pos, rot, None);
             } else {

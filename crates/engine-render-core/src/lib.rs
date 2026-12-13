@@ -33,14 +33,15 @@ pub use rdg::{
     RdgCompileReport, RdgImageAccess, RdgImageId, RdgQueue, RdgUsage, RenderGraphCapture,
 };
 pub use snapshot::{
-    CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart,
-    GpuAtmosphereParams, GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight,
-    GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuSkinVertex, GpuVertex, GpuVisFrameDesc,
-    GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD,
-    INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE, INST_FLAG_VSM_STATIC_SKIN,
-    INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderBounds, RenderGeometry,
-    RenderItem, RenderMotion, RenderPageStats, RenderScene, RenderSkin, RenderSnapshot,
-    RenderSurface, RenderTransform, RenderView, RenderWorld, cluster_args, extract_snapshot,
+    CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, ExtractionCache, FAR_SHADOW_MIN_RADIUS_M,
+    GpuAssemblyPart, GpuAtmosphereParams, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
+    GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuSkinVertex,
+    GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR,
+    INST_FLAG_CLUSTER_LOD, INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE,
+    INST_FLAG_VSM_STATIC_SKIN, INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG,
+    RenderBounds, RenderGeometry, RenderItem, RenderMotion, RenderPageStats, RenderScene,
+    RenderSkin, RenderSnapshot, RenderSurface, RenderTransform, RenderView, RenderWorld,
+    SkinSlices, SnapshotInput, cluster_args,
 };
 pub use streaming::{GpuStreamStats, GpuTransferStaging};
 pub use systems::{RenderFrame, RenderSystemGraph};

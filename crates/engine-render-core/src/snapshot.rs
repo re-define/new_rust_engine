@@ -669,12 +669,10 @@ impl RenderSnapshot {
     }
 }
 
-mod skin_slices;
-pub use skin_slices::{SkinLookup, SkinSlices};
+mod frame_column;
+pub use frame_column::{FrameColumn, SkinSlices};
 mod extract;
-pub use extract::{
-    ExtractionCache, RenderPageStats, RenderWorld, extract_snapshot, extract_snapshot_cached,
-};
+pub use extract::{ExtractionCache, RenderPageStats, RenderWorld, SnapshotInput};
 
 #[allow(clippy::too_many_arguments)]
 pub fn encode_material_gpu(
@@ -815,23 +813,22 @@ mod tests {
         };
         let id = w.spawn(desc.clone())?;
         let mut cache = ExtractionCache::default();
-        let mut prev = HashMap::new();
         let mut visible = |w: &World, n: u64| {
-            let snap = extract_snapshot_cached(
-                n,
-                0.016,
+            let snap = cache.extract(
                 w,
                 &assets,
-                test_camera(),
-                Mat4::IDENTITY,
-                &mut prev,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                None,
-                vec![],
-                None,
-                &mut cache,
+                SnapshotInput {
+                    frame_index: n,
+                    delta_time_s: 0.016,
+                    camera: test_camera(),
+                    prev_view_proj: Mat4::IDENTITY,
+                    entity_skin_slices: &SkinSlices::default(),
+                    entity_prev_skin_slices: &SkinSlices::default(),
+                    foliage_skin_base: None,
+                    prev_foliage_skin_base: None,
+                    skin_matrices: vec![],
+                    selected_entity: None,
+                },
             );
             snap.scene.instances().next().map(|i| i.motion_valid())
         };
@@ -867,39 +864,42 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let mut prev_models = HashMap::new();
-        let slices = HashMap::from([(id, (0, 1))]);
-        let mut extract = |world: &World, cam: CameraSnapshot, previous: &HashMap<_, _>| {
+        let mut history = ExtractionCache::default();
+        let mut tick = 0;
+        let slices = SkinSlices::from([(id, (0, 1))]);
+        let mut extract = |world: &World, cam: CameraSnapshot, previous: &SkinSlices| {
+            tick += 1;
             let vp = old.proj_matrix_unjittered()
                 * old.view_matrix()
                 * Mat4::from_translation((cam.world_pos - old.world_pos).as_vec3());
-            extract_snapshot(
-                2,
-                1. / 60.,
+            history.extract(
                 world,
                 &assets,
-                cam,
-                vp,
-                &mut prev_models,
-                &slices,
-                previous,
-                None,
-                None,
-                if previous.is_empty() {
-                    vec![Mat4::IDENTITY]
-                } else {
-                    vec![Mat4::from_translation(Vec3::Y * 0.1), Mat4::IDENTITY]
+                SnapshotInput {
+                    frame_index: tick,
+                    delta_time_s: 1. / 60.,
+                    camera: cam,
+                    prev_view_proj: vp,
+                    entity_skin_slices: &slices,
+                    entity_prev_skin_slices: previous,
+                    foliage_skin_base: None,
+                    prev_foliage_skin_base: None,
+                    skin_matrices: if previous.is_empty() {
+                        vec![Mat4::IDENTITY]
+                    } else {
+                        vec![Mat4::from_translation(Vec3::Y * 0.1), Mat4::IDENTITY]
+                    },
+                    selected_entity: None,
                 },
-                None,
             )
         };
-        let first = extract(&world, old.clone(), &HashMap::new());
+        let first = extract(&world, old.clone(), &SkinSlices::default());
         assert!(!first.scene.instances().next().unwrap().motion_valid());
         world.set_world_transform(id, pos + DVec3::X * 0.25, Quat::IDENTITY, None);
         let mut cam = old.clone();
         cam.world_pos.x += 0.125;
         cam.jitter_ndc = [0.0002, -0.0005];
-        let frame = extract(&world, cam.clone(), &HashMap::from([(id, (1, 1))]));
+        let frame = extract(&world, cam.clone(), &SkinSlices::from([(id, (1, 1))]));
         let item = frame.scene.instances().next().unwrap();
         assert!(item.motion_valid());
         let vertex = Vec3::new(0.15, 0.3, 0.).extend(1.);
@@ -928,7 +928,7 @@ mod tests {
             * vertex);
         assert!(reprojected.abs_diff_eq(expected, 1e-6));
         assert!(velocity.x > 0. && velocity.y < 0.);
-        let changed = extract(&world, cam, &HashMap::from([(id, (1, 2))]));
+        let changed = extract(&world, cam, &SkinSlices::from([(id, (1, 2))]));
         assert!(!changed.scene.instances().next().unwrap().motion_valid());
     }
 
@@ -948,23 +948,24 @@ mod tests {
         w.update_streaming(DVec3::ZERO).unwrap();
         let mut cache = ExtractionCache::default();
         let mut capture = |world: &World| {
-            extract_snapshot_cached(
-                1,
-                0.016,
-                world,
-                &assets,
-                test_camera(),
-                Mat4::IDENTITY,
-                &mut HashMap::new(),
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                None,
-                vec![],
-                None,
-                &mut cache,
-            )
-            .scene
+            cache
+                .extract(
+                    world,
+                    &assets,
+                    SnapshotInput {
+                        frame_index: 1,
+                        delta_time_s: 0.016,
+                        camera: test_camera(),
+                        prev_view_proj: Mat4::IDENTITY,
+                        entity_skin_slices: &SkinSlices::default(),
+                        entity_prev_skin_slices: &SkinSlices::default(),
+                        foliage_skin_base: None,
+                        prev_foliage_skin_base: None,
+                        skin_matrices: vec![],
+                        selected_entity: None,
+                    },
+                )
+                .scene
         };
         let original = capture(&w);
         let id = original.instances().next().unwrap().entity();
@@ -1049,21 +1050,21 @@ mod tests {
         let mut w = scene(1.)?;
         let mut cache = ExtractionCache::default();
         let frame = |w: &World, c: &mut ExtractionCache| {
-            extract_snapshot_cached(
-                1,
-                0.016,
+            c.extract(
                 w,
                 &assets,
-                test_camera(),
-                Mat4::IDENTITY,
-                &mut HashMap::new(),
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                None,
-                vec![],
-                None,
-                c,
+                SnapshotInput {
+                    frame_index: 1,
+                    delta_time_s: 0.016,
+                    camera: test_camera(),
+                    prev_view_proj: Mat4::IDENTITY,
+                    entity_skin_slices: &SkinSlices::default(),
+                    entity_prev_skin_slices: &SkinSlices::default(),
+                    foliage_skin_base: None,
+                    prev_foliage_skin_base: None,
+                    skin_matrices: vec![],
+                    selected_entity: None,
+                },
             )
             .scene
         };
@@ -1138,21 +1139,21 @@ mod tests {
         let extract = |w: &World, cache: &mut ExtractionCache, x: f64| {
             let mut eye = cam.clone();
             eye.world_pos.x = x;
-            let frame = extract_snapshot_cached(
-                1,
-                1. / 60.,
+            let frame = cache.extract(
                 w,
                 &assets,
-                eye,
-                Mat4::IDENTITY,
-                &mut HashMap::new(),
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                None,
-                vec![Mat4::IDENTITY],
-                None,
-                cache,
+                SnapshotInput {
+                    frame_index: 1,
+                    delta_time_s: 1. / 60.,
+                    camera: eye,
+                    prev_view_proj: Mat4::IDENTITY,
+                    entity_skin_slices: &SkinSlices::default(),
+                    entity_prev_skin_slices: &SkinSlices::default(),
+                    foliage_skin_base: None,
+                    prev_foliage_skin_base: None,
+                    skin_matrices: vec![Mat4::IDENTITY],
+                    selected_entity: None,
+                },
             );
             assert_eq!(frame.scene.instance_count(), 1);
             let first = frame.scene.instances().next().unwrap();
@@ -1234,20 +1235,21 @@ mod tests {
             ),
         );
         let capture = |world: &World| {
-            extract_snapshot(
-                1,
-                0.,
+            ExtractionCache::default().extract(
                 world,
                 &assets,
-                test_camera(),
-                Mat4::IDENTITY,
-                &mut HashMap::new(),
-                &HashMap::from([(root, (2, 2))]),
-                &HashMap::from([(root, (0, 2))]),
-                None,
-                None,
-                vec![Mat4::IDENTITY; 4],
-                None,
+                SnapshotInput {
+                    frame_index: 1,
+                    delta_time_s: 0.,
+                    camera: test_camera(),
+                    prev_view_proj: Mat4::IDENTITY,
+                    entity_skin_slices: &SkinSlices::from([(root, (2, 2))]),
+                    entity_prev_skin_slices: &SkinSlices::from([(root, (0, 2))]),
+                    foliage_skin_base: None,
+                    prev_foliage_skin_base: None,
+                    skin_matrices: vec![Mat4::IDENTITY; 4],
+                    selected_entity: None,
+                },
             )
         };
         let a = capture(&w);
@@ -1384,21 +1386,22 @@ mod tests {
         assert_eq!(world.query::<engine_world::AssemblyComponent>().count(), 2);
 
         let cam = test_camera();
-        let mut prev_models = HashMap::new();
-        let snap = extract_snapshot(
-            1,
-            1.0 / 60.0,
+        let mut history = ExtractionCache::default();
+        let snap = history.extract(
             &world,
             &assets,
-            cam,
-            Mat4::IDENTITY,
-            &mut prev_models,
-            &HashMap::new(),
-            &HashMap::new(),
-            Some(0),
-            Some((FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT) as u32),
-            vec![Mat4::IDENTITY; FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT * 2],
-            None,
+            SnapshotInput {
+                frame_index: 1,
+                delta_time_s: 1.0 / 60.0,
+                camera: cam,
+                prev_view_proj: Mat4::IDENTITY,
+                entity_skin_slices: &SkinSlices::default(),
+                entity_prev_skin_slices: &SkinSlices::default(),
+                foliage_skin_base: Some(0),
+                prev_foliage_skin_base: Some((FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT) as u32),
+                skin_matrices: vec![Mat4::IDENTITY; FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT * 2],
+                selected_entity: None,
+            },
         );
         assert_eq!(
             snap.scene.instance_count(),
@@ -1421,20 +1424,21 @@ mod tests {
         assets.insert_with_id(trunk_h.id, primitives::unit_cube());
         assets.insert_with_id(bough_h.id, primitives::unit_cube());
         let count = FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT;
-        let rigid = extract_snapshot(
-            2,
-            1. / 60.,
+        let rigid = history.extract(
             &world,
             &assets,
-            test_camera(),
-            Mat4::IDENTITY,
-            &mut prev_models,
-            &HashMap::new(),
-            &HashMap::new(),
-            Some(0),
-            Some(count as u32),
-            vec![Mat4::IDENTITY; count * 2],
-            None,
+            SnapshotInput {
+                frame_index: 2,
+                delta_time_s: 1. / 60.,
+                camera: test_camera(),
+                prev_view_proj: Mat4::IDENTITY,
+                entity_skin_slices: &SkinSlices::default(),
+                entity_prev_skin_slices: &SkinSlices::default(),
+                foliage_skin_base: Some(0),
+                prev_foliage_skin_base: Some(count as u32),
+                skin_matrices: vec![Mat4::IDENTITY; count * 2],
+                selected_entity: None,
+            },
         );
         assert_eq!(rigid.scene.instance_count(), 2);
         for item in rigid.scene.instances() {
