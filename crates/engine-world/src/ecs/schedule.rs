@@ -4,6 +4,7 @@ use super::{
     archetype::{Column, values, values_mut},
     *,
 };
+use engine_core::system_graph::{Dependencies, GraphNode, GraphSnapshot};
 use engine_jobs::WorkerPool;
 use std::sync::{Arc, OnceLock};
 
@@ -21,7 +22,7 @@ pub enum Phase {
     EndFrame,
 }
 impl Phase {
-    const ALL: [Self; 9] = [
+    pub const ALL: [Self; 9] = [
         Self::PostPhysics,
         Self::PreStreaming,
         Self::StreamingCommit,
@@ -85,13 +86,18 @@ enum Callback {
     Typed(Access, Kernel),
 }
 struct Node {
+    name: Option<&'static str>,
     phase: Phase,
     after: Vec<SystemId>,
     callback: Callback,
     commands: Commands,
 }
 type Waves = Vec<Vec<usize>>;
-type Plan = [Waves; Phase::ALL.len()];
+struct Plan {
+    phases: [Waves; Phase::ALL.len()],
+    dependencies: Dependencies,
+    levels: Vec<usize>,
+}
 #[derive(Default)]
 pub struct Schedule {
     nodes: Vec<Node>,
@@ -104,12 +110,16 @@ impl Schedule {
         self.plan.take();
         let id = SystemId(self.nodes.len());
         self.nodes.push(Node {
+            name: None,
             phase: Phase::default(),
             after: vec![],
             callback,
             commands: Commands::default(),
         });
         id
+    }
+    pub fn set_name(&mut self, system: SystemId, name: &'static str) {
+        self.nodes[system.0].name = Some(name);
     }
     pub fn set_phase(&mut self, system: SystemId, phase: Phase) {
         self.plan.take();
@@ -125,7 +135,7 @@ impl Schedule {
     // Orient conflicts in registration order. Additional dependencies may reorder
     // independent nodes but cannot reverse a hazard or a phase boundary.
     fn compile(nodes: &[Node]) -> Result<Plan, String> {
-        let mut deps = vec![vec![]; nodes.len()];
+        let mut deps = Dependencies::new(nodes.len());
         for (i, n) in nodes.iter().enumerate() {
             for &SystemId(j) in &n.after {
                 let Some(prev) = nodes.get(j) else {
@@ -138,7 +148,7 @@ impl Schedule {
                     ));
                 }
                 if prev.phase == n.phase {
-                    deps[i].push(j);
+                    deps.add(j, i);
                 }
             }
             for (j, prev) in nodes[..i].iter().enumerate() {
@@ -148,37 +158,40 @@ impl Schedule {
                         _ => true,
                     }
                 {
-                    deps[i].push(j);
+                    deps.add(j, i);
                 }
             }
         }
-        let mut done = vec![false; nodes.len()];
-        let mut plan: Plan = Default::default();
-        for phase in Phase::ALL {
-            let mut pending: Vec<_> = nodes
+        let order = deps.order().map_err(|cycle| {
+            let path = cycle
                 .iter()
-                .enumerate()
-                .filter_map(|(i, n)| (n.phase == phase).then_some(i))
-                .collect();
-            while !pending.is_empty() {
-                let wave: Vec<_> = pending
-                    .iter()
-                    .copied()
-                    .filter(|&i| deps[i].iter().all(|&j| done[j]))
-                    .collect();
-                if wave.is_empty() {
-                    return Err(format!(
-                        "ECS dependency cycle in {phase:?} involving {pending:?}"
-                    ));
-                }
-                for &i in &wave {
-                    done[i] = true;
-                }
-                pending.retain(|&i| !done[i]);
-                plan[phase as usize].push(wave);
+                .map(|&i| {
+                    nodes[i]
+                        .name
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("system {i}"))
+                })
+                .collect::<Vec<_>>();
+            format!(
+                "ECS dependency cycle in {:?} {}",
+                nodes[cycle[0]].phase,
+                path.join(" -> ")
+            )
+        })?;
+        let levels = deps.levels(&order);
+        let mut phases: [Waves; Phase::ALL.len()] = Default::default();
+        for (i, node) in nodes.iter().enumerate() {
+            let waves = &mut phases[node.phase as usize];
+            if levels[i] >= waves.len() {
+                waves.resize_with(levels[i] + 1, Vec::new);
             }
+            waves[levels[i]].push(i);
         }
-        Ok(plan)
+        Ok(Plan {
+            phases,
+            dependencies: deps,
+            levels,
+        })
     }
     fn plan<'a>(
         cache: &'a OnceLock<Result<Plan, String>>,
@@ -192,9 +205,48 @@ impl Schedule {
     pub fn validate(&self) -> anyhow::Result<()> {
         Self::plan(&self.plan, &self.nodes).map(|_| ())
     }
+    /// The same indices and waves used by execute(), including inferred hazards.
+    pub fn describe(&self) -> anyhow::Result<GraphSnapshot> {
+        let plan = Self::plan(&self.plan, &self.nodes)?;
+        let mut graph = GraphSnapshot::default();
+        for (i, n) in self.nodes.iter().enumerate() {
+            graph.nodes.push(GraphNode {
+                name: n
+                    .name
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("ECS {i}")),
+                group: format!("{:?}", n.phase),
+                level: plan.levels[i],
+                detail: match n.callback {
+                    Callback::Exclusive(_) => "Exclusive",
+                    Callback::Typed(..) => "Typed",
+                }
+                .to_owned(),
+                ..Default::default()
+            });
+            for &j in plan.dependencies.predecessors(i) {
+                graph.link(
+                    j,
+                    i,
+                    if n.after.contains(&SystemId(j)) {
+                        "after"
+                    } else {
+                        "access"
+                    },
+                );
+            }
+            for &SystemId(j) in &n.after {
+                if self.nodes[j].phase != n.phase {
+                    graph.link(j, i, "after");
+                }
+            }
+        }
+        Ok(graph)
+    }
     pub fn stage_count(&self) -> usize {
         Self::plan(&self.plan, &self.nodes)
             .expect("invalid ECS schedule")
+            .phases
             .iter()
             .map(Vec::len)
             .sum()
@@ -355,7 +407,7 @@ impl Schedule {
         ctx: SystemContext,
         pool: Option<&WorkerPool>,
     ) -> anyhow::Result<()> {
-        let waves = &Self::plan(&self.plan, &self.nodes)?[phase as usize];
+        let waves = &Self::plan(&self.plan, &self.nodes)?.phases[phase as usize];
         if waves.is_empty() {
             return Ok(());
         }

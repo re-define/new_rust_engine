@@ -1,0 +1,408 @@
+//! World execution graph. Only a completed, immutable snapshot crosses to the render graph.
+use super::*;
+use anyhow::Context;
+use engine_core::system_graph::{GraphEdge, GraphSnapshot, SystemGraph, SystemSpec};
+use engine_world::Commands;
+
+type Callback = dyn FnMut(&World, SystemContext, &mut Commands) + Send + Sync;
+type EngineTask = fn(&mut EngineRuntime, &mut Frame<'_>) -> Result<()>;
+enum Task {
+    Engine(EngineTask),
+    Components(Phase),
+    Scene(Box<Callback>),
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Receive,
+    Streaming,
+    Movement,
+    Animation,
+    Migration,
+    Extraction,
+    Other,
+}
+struct Node {
+    task: Task,
+    stage: Stage,
+    elapsed: f32,
+}
+impl Node {
+    fn new(stage: Stage, task: Task) -> Self {
+        Self {
+            stage,
+            task,
+            elapsed: 0.,
+        }
+    }
+}
+
+pub struct WorldSystemGraph {
+    graph: SystemGraph<Node>,
+    commands: Commands,
+}
+
+impl Default for WorldSystemGraph {
+    fn default() -> Self {
+        use Stage::*;
+        use SystemSpec as S;
+        use Task::*;
+        let mut graph = SystemGraph::default();
+        let mut add = |spec, stage, task| graph.add(spec, Node::new(stage, task));
+        add(
+            S::new("PhysicsReceive").writes(&["PhysicsOutput"]),
+            Receive,
+            Engine(EngineRuntime::receive_physics),
+        );
+        add(
+            S::new("SceneQuery")
+                .after(&["PhysicsReceive"])
+                .reads(&["PhysicsOutput"])
+                .writes(&["Queries", "Impacts"]),
+            Other,
+            Engine(EngineRuntime::publish_queries),
+        );
+        add(
+            S::new("PhysicsWriteback")
+                .after(&["PhysicsReceive"])
+                .reads(&["PhysicsOutput"])
+                .writes(&["Transforms", "Display", "PhysicsInput"]),
+            Other,
+            Engine(EngineRuntime::writeback_physics),
+        );
+        add(
+            S::new("PostPhysics").after(&["SceneQuery", "PhysicsWriteback"]),
+            Other,
+            Components(Phase::PostPhysics),
+        );
+        add(
+            S::new("PreStreaming").after(&["PostPhysics"]),
+            Streaming,
+            Components(Phase::PreStreaming),
+        );
+        add(
+            S::new("WorldStreaming")
+                .after(&["PreStreaming"])
+                .reads(&["Transforms"])
+                .writes(&["Residency"]),
+            Streaming,
+            Engine(EngineRuntime::stream_world),
+        );
+        add(
+            S::new("StreamingCommit").after(&["WorldStreaming"]),
+            Streaming,
+            Components(Phase::StreamingCommit),
+        );
+        add(
+            S::new("PreSimulation").after(&["StreamingCommit"]),
+            Streaming,
+            Components(Phase::PreSimulation),
+        );
+        add(
+            S::new("FixedSimulation").after(&["PreSimulation"]),
+            Streaming,
+            Components(Phase::FixedSimulation),
+        );
+        add(
+            S::new("AgentActivity")
+                .after(&["FixedSimulation"])
+                .reads(&["Residency"])
+                .writes(&["ActiveAgents"]),
+            Streaming,
+            Engine(EngineRuntime::refresh_agents),
+        );
+        add(
+            S::new("PhysicsBindings")
+                .after(&["AgentActivity"])
+                .reads(&["ActiveAgents", "PhysicsOutput"])
+                .writes(&["PhysicsInput", "BodyBindings"]),
+            Streaming,
+            Engine(EngineRuntime::bind_bodies),
+        );
+        add(
+            S::new("NpcMover")
+                .after(&["PhysicsBindings"])
+                .reads(&["BodyBindings", "ActiveAgents", "Queries", "Impacts"])
+                .writes(&["Transforms", "Display", "PhysicsInput", "Motion"]),
+            Movement,
+            Engine(EngineRuntime::move_agents),
+        );
+        add(
+            S::new("Animation").after(&["NpcMover"]),
+            Animation,
+            Components(Phase::Animation),
+        );
+        add(
+            S::new("EvaluateAnimation")
+                .after(&["Animation"])
+                .reads(&["Motion"])
+                .writes(&["Poses"]),
+            Animation,
+            Engine(EngineRuntime::evaluate_animation),
+        );
+        add(
+            S::new("PhysicalPose")
+                .after(&["EvaluateAnimation"])
+                .reads(&["Poses"])
+                .writes(&["Transforms", "PhysicsInput", "SkinPalette"]),
+            Animation,
+            Engine(EngineRuntime::publish_poses),
+        );
+        // After sealing the inputs, the solver may overlap sockets, migration and extraction.
+        add(
+            S::new("PhysicsSimulation")
+                .after(&["PhysicalPose"])
+                .reads(&["PhysicsInput"])
+                .writes(&["NextPhysicsOutput"]),
+            Other,
+            Engine(EngineRuntime::submit_physics),
+        );
+        add(
+            S::new("BoneSockets")
+                .after(&["PhysicalPose"])
+                .reads(&["SkinPalette"])
+                .writes(&["Transforms", "Display"]),
+            Animation,
+            Engine(EngineRuntime::attach_sockets),
+        );
+        add(
+            S::new("LateTransform").after(&["BoneSockets"]),
+            Migration,
+            Components(Phase::LateTransform),
+        );
+        add(
+            S::new("Migration")
+                .after(&["LateTransform"])
+                .reads(&["Transforms"])
+                .writes(&["SpatialIndex"]),
+            Migration,
+            Engine(EngineRuntime::migrate),
+        );
+        add(
+            S::new("RenderExtraction").after(&["Migration", "PhysicsSimulation"]),
+            Extraction,
+            Components(Phase::RenderExtraction),
+        );
+        add(
+            S::new("ExtractSnapshot")
+                .after(&["RenderExtraction"])
+                .reads(&["SkinPalette", "Display", "SpatialIndex"])
+                .writes(&["RenderSnapshot"]),
+            Extraction,
+            Engine(EngineRuntime::extract_render_snapshot),
+        );
+        add(
+            S::new("EndFrame").after(&["ExtractSnapshot"]),
+            Extraction,
+            Components(Phase::EndFrame),
+        );
+        Self {
+            graph,
+            commands: Commands::default(),
+        }
+    }
+}
+impl WorldSystemGraph {
+    /// A scene task reads the world and commits its command buffer before its successors.
+    /// Use the phase Schedule for concurrent typed component writes.
+    pub fn add(
+        &mut self,
+        spec: SystemSpec,
+        f: impl FnMut(&World, SystemContext, &mut Commands) + Send + Sync + 'static,
+    ) {
+        self.graph
+            .add(spec, Node::new(Stage::Other, Task::Scene(Box::new(f))));
+    }
+    pub fn validate(&self) -> Result<()> {
+        let plan = self.graph.plan()?;
+        let name = |i: usize| self.graph.specs()[i].name;
+        anyhow::ensure!(
+            plan.order.first().copied().map(name) == Some("PhysicsReceive")
+                && plan.order.last().copied().map(name) == Some("EndFrame"),
+            "world systems must run between PhysicsReceive and EndFrame, specify before/after"
+        );
+        Ok(())
+    }
+    pub fn describe(&self, systems: &Schedule) -> Result<GraphSnapshot> {
+        self.validate()?;
+        let mut g = self.graph.describe("World")?;
+        let ecs = systems.describe()?;
+        // Keep the phase as the command barrier, expand the actual ECS jobs before it.
+        let base = g.nodes.len();
+        for (i, (node, task)) in g.nodes.iter_mut().zip(self.graph.tasks()).enumerate() {
+            node.detail = format!("{:.4} ms", task.elapsed);
+            if let Task::Components(phase) = task.task {
+                node.group = "Commit".to_owned();
+                let phase_name = format!("{phase:?}");
+                let phase_tasks: Vec<_> = ecs
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, c)| (c.group == phase_name).then_some(j))
+                    .collect();
+                if phase_tasks.is_empty() {
+                    node.skipped = true;
+                    continue;
+                }
+                for &j in &phase_tasks {
+                    if !ecs
+                        .edges
+                        .iter()
+                        .any(|e| e.to == j && phase_tasks.contains(&e.from))
+                    {
+                        for &from in self.graph.plan()?.dependencies.predecessors(i) {
+                            g.edges.push(GraphEdge {
+                                from,
+                                to: base + j,
+                                label: "phase".into(),
+                                next_frame: false,
+                            });
+                        }
+                    }
+                    if !ecs
+                        .edges
+                        .iter()
+                        .any(|e| e.from == j && phase_tasks.contains(&e.to))
+                    {
+                        g.edges.push(GraphEdge {
+                            from: base + j,
+                            to: i,
+                            label: "commit".into(),
+                            next_frame: false,
+                        });
+                    }
+                }
+            } else if matches!(task.task, Task::Scene(_)) {
+                node.group = "Scene".to_owned();
+            }
+        }
+        g.nodes.extend(ecs.nodes);
+        for edge in ecs.edges {
+            g.link(base + edge.from, base + edge.to, edge.label);
+        }
+        let id = |name: &str| {
+            self.graph
+                .specs()
+                .iter()
+                .position(|s| s.name == name)
+                .unwrap()
+        };
+        g.edges.push(GraphEdge {
+            from: id("PhysicsSimulation"),
+            to: id("PhysicsReceive"),
+            label: "PhysicsOutput".to_owned(),
+            next_frame: true,
+        });
+        g.recompute_levels()?;
+        Ok(g)
+    }
+}
+
+impl EngineRuntime {
+    pub fn validate_systems(&self) -> Result<()> {
+        self.systems.validate()?;
+        self.world_graph.validate()
+    }
+    pub fn world_system_graph(&self) -> Result<GraphSnapshot> {
+        self.world_graph.describe(&self.systems)
+    }
+
+    pub(super) fn run_world(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let plan = self.world_graph.graph.plan()?.clone();
+        let mut start = Instant::now();
+        for &i in &plan.order {
+            let ctx = frame.ctx;
+            let name = self.world_graph.graph.specs()[i].name;
+            let node = self.world_graph.graph.task_mut(i);
+            let result = match &mut node.task {
+                Task::Engine(f) => {
+                    let run = *f;
+                    run(self, frame)
+                }
+                Task::Components(Phase::FixedSimulation) => {
+                    if self.systems.has_phase(Phase::FixedSimulation) {
+                        for _ in 0..self.fixed_clock.advance(ctx.dt) {
+                            self.systems.run_phase(
+                                Phase::FixedSimulation,
+                                &mut self.world,
+                                SystemContext {
+                                    dt: FixedClock::STEP,
+                                    ..ctx
+                                },
+                                &self.workers,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                }
+                Task::Components(phase) => {
+                    self.systems
+                        .run_phase(*phase, &mut self.world, ctx, &self.workers)
+                }
+                Task::Scene(f) => {
+                    f(&self.world, ctx, &mut self.world_graph.commands);
+                    self.world_graph.commands.apply(&mut self.world)
+                }
+            };
+            result.with_context(|| format!("World system {name}"))?;
+            let now = Instant::now();
+            let node = self.world_graph.graph.task_mut(i);
+            node.elapsed = (now - start).as_secs_f32() * 1000.;
+            start = now;
+            let t = &mut frame.timings;
+            match node.stage {
+                Stage::Receive => t.physics_receive += node.elapsed,
+                Stage::Streaming => t.streaming += node.elapsed,
+                Stage::Movement => t.movement += node.elapsed,
+                Stage::Animation => t.animation += node.elapsed,
+                Stage::Migration => t.migration += node.elapsed,
+                Stage::Extraction => t.extraction += node.elapsed,
+                Stage::Other => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn named_systems_have_hard_boundaries_and_one_feedback_edge() -> Result<()> {
+        let mut graph = WorldSystemGraph::default();
+        let mut schedule = Schedule::default();
+        let a = schedule.add_write::<u32>(|_, _, _, _| {});
+        let b = schedule.add_read::<u32>(|_, _, _, _| {});
+        schedule.set_name(a, "intent");
+        schedule.set_name(b, "read intent");
+        graph.add(
+            SystemSpec::new("sense")
+                .after(&["SceneQuery"])
+                .before(&["PreSimulation"])
+                .reads(&["Queries"]),
+            |_, _, _| {},
+        );
+        let view = graph.describe(&schedule)?;
+        let level = |name: &str| view.nodes.iter().find(|n| n.name == name).unwrap().level;
+        assert!(level("SceneQuery") < level("sense"));
+        assert!(level("sense") < level("intent"));
+        assert!(level("intent") < level("read intent"));
+        assert!(level("read intent") < level("NpcMover"));
+        assert!(level("EvaluateAnimation") < level("PhysicsSimulation"));
+        assert_eq!(view.edges.iter().filter(|e| e.next_frame).count(), 1);
+        graph.add(
+            SystemSpec::new("invalid")
+                .after(&["PhysicalPose"])
+                .before(&["NpcMover"]),
+            |_, _, _| {},
+        );
+        assert!(
+            graph
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("invalid")
+        );
+        Ok(())
+    }
+}

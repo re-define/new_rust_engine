@@ -64,6 +64,9 @@ impl SceneBuilder<'_> {
     ) {
         self.runtime.systems.add(system);
     }
+    pub fn world_graph(&mut self) -> &mut crate::WorldSystemGraph {
+        &mut self.runtime.world_graph
+    }
     pub fn systems(&mut self) -> &mut engine_world::Schedule {
         &mut self.runtime.systems
     }
@@ -347,6 +350,9 @@ impl<S> ScenePackage<S> {
                 .world
                 .register_chunk_file(glam::IVec3::new(x, 0, z), self.directory.join(&chunk.file));
         }
+        runtime
+            .validate_systems()
+            .with_context(|| format!("compiling scene {}", self.label()))?;
         Ok((runtime, state))
     }
 }

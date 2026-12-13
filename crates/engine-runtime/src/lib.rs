@@ -18,11 +18,15 @@ mod simulation;
 pub use simulation::{AgentActivity, AgentCounts, AgentPart, AgentPolicy};
 pub mod telemetry;
 
+pub use engine_core::system_graph::SystemSpec;
 pub use engine_rhi_vulkan::{
     GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue,
 };
 pub use render_thread::{RenderThread, RenderThreadMetrics};
-pub use runtime::{EngineConfig, EngineRuntime, FrameOutcome, NpcAgent, NpcMoverSystem};
+pub use runtime::{
+    EngineConfig, EngineRuntime, FrameOutcome, NpcAgent, NpcMoverSystem, SceneQueries,
+    WorldSystemGraph,
+};
 pub use telemetry::{
     ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, InputEvent, TelemetrySnapshot,
     UiBridge, UiCommand,

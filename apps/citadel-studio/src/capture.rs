@@ -508,12 +508,20 @@ fn highpass_streaming_round_trip() -> Result<()> {
         &cel,
         [0.; 2],
     );
+    let world_graph = engine.world_system_graph()?;
+    assert!(world_graph.nodes.iter().any(|n| n.name == "PendulumCables"));
     let actor = engine.npcs()[0].entity;
     let mut events = [0usize; 6];
     let mut max_joints = 0;
     let mut refits = 0;
     for i in 0..365 {
         let out = engine.step_frame(cam.clone(), 1. / 30., i == 364, None, cel.phase)?;
+        let q = engine
+            .world
+            .resource::<engine_runtime::SceneQueries>()
+            .unwrap();
+        assert_eq!(q.source_frame(), (i > 0).then_some(i as u64));
+        assert_eq!(q.spatial().is_some(), i > 0);
         let state = engine.agent(actor).unwrap();
         assert!(state.mover.state.position.is_finite());
         let e = &state.mover.events;

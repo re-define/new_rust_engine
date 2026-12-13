@@ -106,13 +106,15 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
     );
     ballast.linear_velocity = Vec3::X * 5.5;
     engine.register_physics_body(ballast);
-    engine
+    let phase = engine
         .systems()
         .add_write::<Beacon>(|_, phase, ctx, _| phase.0 += ctx.dt * 2.88);
+    engine.systems().set_name(phase, "BeaconPhase");
     let bar = reg.insert_named("Bronze strut", primitives::unit_cube()).id;
     let trim = paint(&reg, "Patinated frame", [0.13, 0.082, 0.045, 1.], 0.73);
     // Body IDs and visual cable IDs are separate so the cable never feeds the solver.
 
+    let mut cables = Vec::new();
     for side in [-1., 1.] {
         let position = DVec3::new(5.4 * side, 2.6, -3.);
         let pin = position + DVec3::Y * 1.6;
@@ -167,19 +169,7 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
             tags: T::PERSISTENT | T::VISIBLE | T::MOVABLE,
             ..Default::default()
         })?;
-        engine.add_system(move |world, _, cmd| {
-            if let Some(end) = world.world_position(id) {
-                let delta = (pin - end).as_vec3();
-                if delta.length_squared() > 1e-6 {
-                    cmd.transform(
-                        chain,
-                        pin.lerp(end, 0.5),
-                        Quat::from_rotation_arc(Vec3::Y, delta.normalize()),
-                        Some(Vec3::new(0.025, delta.length(), 0.025)),
-                    );
-                }
-            }
-        });
+        cables.push((pin, id, chain));
         lamp.linear_velocity = Vec3::Z * side as f32 * 1.6;
         engine.register_physics_body(lamp);
         engine.world().insert_bundle(
@@ -196,17 +186,41 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
             ),
         );
     }
-    engine
+    engine.world_graph().add(
+        engine_runtime::SystemSpec::new("PendulumCables")
+            .after(&["StreamingCommit"])
+            .before(&["PreSimulation"])
+            .reads(&["Transforms"])
+            .writes(&["CableTransforms"]),
+        move |world, _, cmd| {
+            for &(pin, id, chain) in &cables {
+                if let Some(end) = world.world_position(id) {
+                    let delta = (pin - end).as_vec3();
+                    if delta.length_squared() > 1e-6 {
+                        cmd.transform(
+                            chain,
+                            pin.lerp(end, 0.5),
+                            Quat::from_rotation_arc(Vec3::Y, delta.normalize()),
+                            Some(Vec3::new(0.025, delta.length(), 0.025)),
+                        );
+                    }
+                }
+            }
+        },
+    );
+    let intensity = engine
         .systems()
         .add_with::<LightComponent, Beacon>(|_, light, phase, _, _| {
             light.intensity = 11. + 2. * (phase.0).sin();
         });
-    engine
+    engine.systems().set_name(intensity, "BeaconLight");
+    let tint = engine
         .systems()
         .add_with::<RenderComponent, Beacon>(|_, render, phase, _, _| {
             let t = 0.82 + 0.18 * (phase.0).sin();
             render.tint = Some([1., t, 0.5 * t, 1.]);
         });
+    engine.systems().set_name(tint, "BeaconTint");
     Ok(SceneLightRig {
         sun_entity,
         sky_fill_entity,

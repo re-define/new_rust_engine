@@ -1,0 +1,110 @@
+use super::*;
+use engine_render_core::RenderSnapshot;
+use engine_world::StreamingStats;
+
+/// Only transient products live here. Large allocations are returned via the
+/// physics and render replies, or retained in the animation/extraction pools.
+pub(super) struct Frame<'a> {
+    pub(super) ctx: SystemContext,
+    pub(super) camera: &'a CameraSnapshot,
+    pub(super) timings: FrameTimings,
+    pub(super) stream: StreamingStats,
+    pub(super) physics: PhysicsInputBuffer,
+    pub(super) active: u32,
+    pub(super) skins: Vec<Mat4>,
+    pub(super) foliage: (Option<u32>, Option<u32>),
+    pub(super) snapshot: Option<RenderSnapshot>,
+    pub(super) query_source: Option<u64>,
+}
+impl<'a> Frame<'a> {
+    pub(super) fn new(ctx: SystemContext, camera: &'a CameraSnapshot) -> Self {
+        Self {
+            ctx,
+            camera,
+            timings: Default::default(),
+            stream: Default::default(),
+            physics: PhysicsInputBuffer {
+                viewer_origin: Some(ctx.simulation_origin),
+                ..Default::default()
+            },
+            active: 0,
+            skins: vec![],
+            foliage: (None, None),
+            snapshot: None,
+            query_source: None,
+        }
+    }
+}
+impl EngineRuntime {
+    pub(super) fn stream_world(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let ctx = frame.ctx;
+        let dt = ctx.dt;
+        let camera = frame.camera;
+        let cam_pos = ctx.simulation_origin;
+        let cfg = self.world.config();
+        let view = camera.world_pos;
+        let delta = view - self.prev_camera_world_pos;
+        let lead = if self.frame_index > 1 && delta.length() < cfg.chunk_size_m as f64 {
+            (delta * f64::from(cfg.lookahead_s / dt.max(0.001)))
+                .clamp_length_max(cfg.chunk_size_m as f64)
+        } else {
+            DVec3::ZERO
+        };
+        let sources = engine_world::StreamSources {
+            simulation: cam_pos,
+            view,
+            predicted: if self.synchronous_streaming {
+                view
+            } else {
+                view + lead
+            },
+        };
+        frame.stream = if self.synchronous_streaming {
+            self.world.stream_sync(sources)?
+        } else {
+            self.world.stream_frame(sources)?
+        };
+        Ok(())
+    }
+    pub(super) fn migrate(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let late = self.world.migrate_dirty()?;
+        frame.stream.migrations_this_frame += late;
+        self.world.last_streaming_stats.migrations_this_frame = frame.stream.migrations_this_frame;
+        Ok(())
+    }
+    pub(super) fn extract_render_snapshot(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let camera = frame.camera;
+        let dt = frame.ctx.dt;
+        let (foliage_skin_base, prev_foliage_skin_base) = frame.foliage;
+        let entity_skin_slices = &self.animation.current;
+        let entity_prev_skin_slices = &self.animation.previous;
+        let skin_matrices = std::mem::take(&mut frame.skins);
+        let cur_vp_unjittered = camera.proj_matrix_unjittered() * camera.view_matrix();
+        let prev_vp = if self.frame_index == 1 {
+            cur_vp_unjittered
+        } else {
+            let cam_delta = (camera.world_pos - self.prev_camera_world_pos).as_vec3();
+            self.prev_view_proj * Mat4::from_translation(cam_delta)
+        };
+        let snapshot = extract_snapshot_cached(
+            self.frame_index,
+            dt,
+            &self.world,
+            &self.assets,
+            camera.clone(),
+            prev_vp,
+            &mut self.prev_world_models,
+            entity_skin_slices,
+            entity_prev_skin_slices,
+            foliage_skin_base,
+            prev_foliage_skin_base,
+            skin_matrices,
+            self.selected_entity,
+            &mut self.extraction_cache,
+        );
+        self.prev_view_proj = cur_vp_unjittered;
+        self.prev_camera_world_pos = camera.world_pos;
+        frame.snapshot = Some(snapshot);
+        Ok(())
+    }
+}

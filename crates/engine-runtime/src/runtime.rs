@@ -1,3 +1,8 @@
+mod animation;
+mod frame;
+mod graph;
+mod movement;
+mod physics;
 use crate::render_thread::{RenderThread, RenderThreadMetrics};
 use crate::simulation::{self, AgentActivity, BodyBindings};
 use crate::telemetry::{
@@ -26,7 +31,10 @@ use engine_uaf::{
     UafEvalContext, UafInstance, WarpTarget, evaluate_pose_jobs,
 };
 use engine_world::{Phase, Schedule, StreamingConfig, SystemContext, World};
+use frame::Frame;
 use glam::{DVec3, Mat4, Quat, Vec3};
+pub use graph::WorldSystemGraph;
+pub use physics::SceneQueries;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -93,7 +101,6 @@ struct ActorInput {
 struct AnimationScratch {
     physical: HashMap<EntityId, crate::physical::PhysicalPose>,
     binding_tick: u64,
-    contact_impulses: HashMap<EntityId, f32>,
     inputs: Vec<ActorInput>,
     warps: Vec<WarpTarget>,
     children: Vec<EntityId>,
@@ -285,6 +292,9 @@ pub struct EngineRuntime {
     pub(crate) npcs: Vec<NpcAgent>,
     agents: simulation::AgentSets,
     pub systems: Schedule,
+    pub world_graph: WorldSystemGraph,
+    submitted_physics: Option<u64>,
+    contact_scratch: HashMap<EntityId, f32>,
     fixed_clock: FixedClock,
     pub motion_bank: Option<Arc<MotionBank>>,
     pub shared_skeleton: Option<AssetHandle<SkeletonAsset>>,
@@ -383,9 +393,13 @@ impl EngineRuntime {
             npcs: Vec::new(),
             agents: Default::default(),
             fixed_clock: FixedClock::default(),
+            world_graph: WorldSystemGraph::default(),
+            submitted_physics: None,
+            contact_scratch: Default::default(),
             systems: {
                 let mut systems = Schedule::default();
-                systems.add_write(simulation::advance_motors);
+                let motor = systems.add_write(simulation::advance_motors);
+                systems.set_name(motor, "RotationMotor");
                 systems
             },
             motion_bank: None,
@@ -520,575 +534,26 @@ impl EngineRuntime {
         celestial_phase: &str,
     ) -> Result<FrameOutcome> {
         let gt_start = Instant::now();
+        self.validate_systems()?;
         self.frame_index += 1;
         self.elapsed_s += dt;
-
-        // 1. Frame N start: harvest previous frame's asynchronous Rapier3D physics outputs
-        //    (recycles old output buffer cleanly + exposes lock-free `Arc<dyn PhysicsSceneQuery>`!)
-        if let Some(out) = self.physics_thread.collect_previous_output() {
-            let prev = std::mem::replace(&mut self.last_physics_output, out);
-            self.physics_thread.recycle_output(prev);
-        }
-        let mut timings = FrameTimings {
-            physics_receive: gt_start.elapsed().as_secs_f32() * 1000.0,
-            physics_solve: self.last_physics_output.step_ms,
-            physics_query_clone: self.last_physics_output.query_clone_ms,
-            ..Default::default()
-        };
-        let anim = &mut self.animation;
-        let contact_impulses = &mut anim.contact_impulses;
-        contact_impulses.clear();
-        for c in &self.last_physics_output.contacts {
-            for id in [c.entity_a, c.entity_b] {
-                let owner = self
-                    .world
-                    .component::<crate::BoneCollider>(id)
-                    .map_or(id, |b| b.owner);
-                *contact_impulses.entry(owner).or_default() += c.impulse;
-            }
-        }
-        let mut phys_in = PhysicsInputBuffer {
-            viewer_origin: Some(self.simulation_origin.unwrap_or(camera.world_pos)),
-            ..Default::default()
-        };
-        self.extraction_cache.display.clear();
-        for (i, &(entity, pos, rot, _)) in self
-            .last_physics_output
-            .dynamic_transforms
-            .iter()
-            .enumerate()
-        {
-            let pose = self.last_physics_output.display_pose(i);
-            if let Some(reset_pos) = self
-                .respawn_policy
-                .as_ref()
-                .and_then(|policy| policy(entity, pos))
-            {
-                self.prev_world_models.remove(&entity);
-                phys_in.teleports.push((entity, reset_pos));
-                self.world.set_world_transform(entity, reset_pos, rot, None);
-            } else {
-                self.extraction_cache.display.insert(entity, pose);
-                self.world.set_world_transform(entity, pos, rot, None);
-            }
-        }
-
         let ctx = SystemContext {
             frame: self.frame_index,
             dt,
             simulation_origin: self.simulation_origin.unwrap_or(camera.world_pos),
         };
-        self.systems
-            .run_phase(Phase::PostPhysics, &mut self.world, ctx, &self.workers)?;
-        // 2. Advance CPU 4-state Streaming Rings around current camera streaming source
-        //    AND synchronize World Partition `ActiveSim` physics lifecycle -> PhysicsThread!
-        let start = Instant::now();
-        self.systems
-            .run_phase(Phase::PreStreaming, &mut self.world, ctx, &self.workers)?;
-        let cam_pos = ctx.simulation_origin;
-        let cfg = self.world.config();
-        let view = camera.world_pos;
-        let delta = view - self.prev_camera_world_pos;
-        let lead = if self.frame_index > 1 && delta.length() < cfg.chunk_size_m as f64 {
-            (delta * f64::from(cfg.lookahead_s / dt.max(0.001)))
-                .clamp_length_max(cfg.chunk_size_m as f64)
-        } else {
-            DVec3::ZERO
-        };
-        let sources = engine_world::StreamSources {
-            simulation: cam_pos,
-            view,
-            predicted: if self.synchronous_streaming {
-                view
-            } else {
-                view + lead
-            },
-        };
-        let stream_stats = if self.synchronous_streaming {
-            self.world.stream_sync(sources)?
-        } else {
-            self.world.stream_frame(sources)?
-        };
-        self.systems
-            .run_phase(Phase::StreamingCommit, &mut self.world, ctx, &self.workers)?;
-        self.systems
-            .run_phase(Phase::PreSimulation, &mut self.world, ctx, &self.workers)?;
-        if self.systems.has_phase(Phase::FixedSimulation) {
-            for _ in 0..self.fixed_clock.advance(dt) {
-                self.systems.run_phase(
-                    Phase::FixedSimulation,
-                    &mut self.world,
-                    SystemContext {
-                        dt: FixedClock::STEP,
-                        ..ctx
-                    },
-                    &self.workers,
-                )?;
-            }
-        }
-        self.agents
-            .refresh(&mut self.world, &mut self.npcs, cam_pos);
-        crate::physical::reconcile(
-            &mut self.world,
-            &mut anim.physical,
-            &mut anim.binding_tick,
-            &self.agents.changed,
-        );
-        self.bodies.sync(
-            &mut self.world,
-            &self.assets,
-            &self.last_physics_output,
-            &mut phys_in,
-        );
-        for (entity, motor) in self.world.query::<RotationMotor>() {
-            if motor.is_kinematic_physics
-                && let Some(row) = self.world.get_row(entity)
-                && row.tags.contains(EntityTags::PHYSICS_ACTIVE)
-            {
-                phys_in
-                    .kinematic_targets
-                    .push((entity, motor.center, motor.rotation()));
-            }
-        }
-        timings.streaming = start.elapsed().as_secs_f32() * 1000.0;
-        let start = Instant::now();
-        // Controllers and pose jobs consume the same activity decision as physics.
-        anim.inputs.clear();
-        anim.warps.clear();
-        anim.previous.clear();
-        anim.current.clear();
-        let revision = self.assets.revision();
-        if revision != anim.revision {
-            anim.rigs.clear();
-            anim.revision = revision;
-        }
-        let projected_scale = camera.height as f32 / (0.5 * camera.fov_y_rad).tan();
-        let phys_query = self.last_physics_output.query_snapshot.as_deref();
-        let t_now = self.elapsed_s;
-        let mut active_npc_count = 0_u32;
-        self.agents.tick_background(&mut self.npcs, t_now, dt);
-        let mut controllers = Vec::with_capacity(self.agents.work.len());
-        for (npc_idx, npc) in
-            simulation::selected_mut(&mut self.npcs, self.agents.work.iter().copied())
-        {
-            let Some(activity) = self.world.component::<AgentActivity>(npc.entity) else {
-                continue;
-            };
-            let ready = activity.active
-                && phys_query.is_some()
-                && self
-                    .bodies
-                    .query_ready(&self.world, npc.mover.state.position, activity.support);
-            if !ready && !npc.uaf.palette.is_empty() {
-                continue;
-            }
-            let Some(row) = self.world.get_row(npc.entity) else {
-                continue;
-            };
-            let skeleton = if row.skeleton.is_valid() {
-                row.skeleton
-            } else {
-                self.shared_skeleton.map_or(AssetId::INVALID, |h| h.id)
-            };
-            let bank = self
-                .locomotion_sets
-                .get(&skeleton)
-                .map(|s| &s.0)
-                .or(self.motion_bank.as_ref());
-            if let Some(bank) = bank
-                && skeleton.is_valid()
-                && anim
-                    .rigs
-                    .get(&skeleton)
-                    .is_none_or(|rig| !Arc::ptr_eq(&rig.bank, bank))
-                && let Some(asset) = self.assets.get(AssetHandle::<SkeletonAsset>::new(skeleton))
-            {
-                anim.rigs.insert(
-                    skeleton,
-                    RigBinding {
-                        binding: SkeletonBankBinding::build(&asset, bank),
-                        bank: Arc::clone(bank),
-                        skeleton: asset,
-                    },
-                );
-            }
-            controllers.push(ControllerJob {
-                npc_idx,
-                skeleton,
-                active: ready,
-                reset: activity.resumed,
-                bank: bank.map(Arc::as_ref),
-                prediction: TrajectoryPrediction::default(),
-                impact_now: contact_impulses.get(&npc.entity).copied().unwrap_or(0.),
-                npc,
-                motion: AgentMotion::default(),
-                ground_offset: 0.,
-            });
-        }
-        NpcMoverSystem::run(&self.workers, &mut controllers, phys_query, t_now, dt);
-        // Apply outputs on the game thread in scene order, including warp anchors.
-        for ControllerJob {
-            npc_idx,
-            skeleton,
-            active,
-            reset,
-            npc,
-            motion,
-            prediction,
-            impact_now,
-            ground_offset,
+        let mut frame = Frame::new(ctx, &camera);
+        self.run_world(&mut frame)?;
+        let Frame {
+            timings,
+            stream: stream_stats,
+            active: active_npc_count,
+            snapshot,
             ..
-        } in controllers
-        {
-            if !active {
-                if let Some(rig) = anim.rigs.get(&skeleton) {
-                    // Cold display poses must start on a valid clip. A free KD
-                    // search here would blend from an uninitialized rest pose.
-                    if npc.uaf.desired_clip_range.is_none() {
-                        npc.uaf.desired_clip_range = rig.bank.sample_range_by_prefix("idle");
-                    }
-                    anim.inputs.push(ActorInput {
-                        index: npc_idx,
-                        skeleton,
-                        prediction: TrajectoryPrediction::default(),
-                        targets: 0..0,
-                        interval: 0.,
-                        reset: true,
-                        physics: PhysicsAnimFeedback {
-                            grounded: npc.mover.state.grounded,
-                            ..Default::default()
-                        },
-                    });
-                }
-                continue;
-            }
-            active_npc_count += 1;
-            if let Some(feet) = motion.teleport {
-                // A discontinuity invalidates reprojection on the entire character.
-                self.prev_world_models.remove(&npc.entity);
-                for child in self.world.children(npc.entity) {
-                    self.prev_world_models.remove(&child);
-                }
-                phys_in
-                    .teleports
-                    .push((npc.entity, feet + npc.mover.body_offset()));
-            }
-            let pos = npc.mover.state.position;
-            let rot = npc.mover.state.orientation;
-            let visual_rot = rot * npc.mesh_root_rot;
-            self.world
-                .set_world_transform(npc.entity, pos, visual_rot, None);
-            let display = npc
-                .mover
-                .display_pose()
-                .map(|(p, q)| (p, q * npc.mesh_root_rot));
-            if let Some(pose) = display {
-                self.extraction_cache.display.insert(npc.entity, pose);
-            }
-            anim.children.clear();
-            anim.children.extend(self.world.children(npc.entity));
-            for &child in &anim.children {
-                if let Some(pose) = display {
-                    self.extraction_cache.display.insert(child, pose);
-                }
-                self.world.set_world_transform(child, pos, visual_rot, None);
-            }
-            phys_in
-                .kinematic_targets
-                .push((npc.entity, pos + npc.mover.body_offset(), rot));
-
-            let first = anim.warps.len();
-            anim.warps.extend_from_slice(&npc.warp_targets);
-            for wt in &mut anim.warps[first..] {
-                if let Some(anchor) = wt.anchor_entity
-                    && let Some(anchor_pos) = self.world.world_position(anchor)
-                {
-                    wt.world_pos = anchor_pos;
-                }
-            }
-            let physics = PhysicsAnimFeedback {
-                grounded: npc.mover.state.grounded,
-                velocity: npc.mover.state.velocity,
-                landed: npc.mover.events.landed,
-                landing_speed: npc.mover.events.landing_speed,
-                jumps: npc.mover.state.jumps,
-                jump_speed: npc.mover.jump_speed,
-                vault_phase: npc
-                    .mover
-                    .state
-                    .vault
-                    .map(|_| (npc.mover.state.mode_time / npc.mover.vault_duration()).min(1.)),
-                vault_contact: npc.mover.state.vault.map(|path| {
-                    let inverse = visual_rot.inverse();
-                    engine_uaf::traits::VaultContact {
-                        point: inverse * (path.support - pos).as_vec3(),
-                        up: inverse * Vec3::Y,
-                        forward: inverse
-                            * (path.end - path.start)
-                                .as_vec3()
-                                .with_y(0.)
-                                .normalize_or_zero(),
-                    }
-                }),
-                ground_height_offset: ground_offset,
-                impact_impulse: impact_now,
-            };
-            // The animation worker handles transitions and hit/landing deadlines.
-            let critical = self.selected_entity == Some(npc.entity)
-                || !npc.warp_targets.is_empty()
-                || !npc.mover.state.grounded
-                || impact_now > 2.0
-                || npc.uaf.last_root_motion.ignore_obstacles;
-            let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;
-            let interval = self
-                .world
-                .component::<crate::AgentPolicy>(npc.entity)
-                .copied()
-                .unwrap_or_default()
-                .interval(pose_interval(projected, critical), critical);
-            if interval > 0. {
-                self.agents.reduced();
-            }
-            anim.inputs.push(ActorInput {
-                index: npc_idx,
-                skeleton,
-                prediction,
-                targets: first..anim.warps.len(),
-                interval,
-                reset,
-                physics,
-            });
-        }
-
-        timings.movement = start.elapsed().as_secs_f32() * 1000.0;
-        let start = Instant::now();
-        self.systems
-            .run_phase(Phase::Animation, &mut self.world, ctx, &self.workers)?;
-        let palette_size = anim.palette_capacity;
-        // Keep both foliage palettes at fixed offsets before character data.
-        // Keep the actual wind pose, including the previous wind strength.
-        let foliage = self
-            .world
-            .has_foliage_entities()
-            .then(|| evaluate_foliage_wind_palettes(self.elapsed_s, camera.wind_strength));
-        let foliage_size = foliage.as_ref().map_or(0, |m| m.len() * 2);
-        let mut skin_matrices = self.extraction_cache.begin_frame(
-            self.render_thread.take_buffers(),
-            palette_size + foliage_size,
-        );
-        let (foliage_skin_base, prev_foliage_skin_base) = if let Some(curr) = foliage {
-            let curr_len = curr.len() as u32;
-            skin_matrices.extend_from_slice(&curr);
-            let previous = if self.last_foliage_pose.len() == curr.len() {
-                &self.last_foliage_pose
-            } else {
-                &curr
-            };
-            skin_matrices.extend_from_slice(previous);
-            self.last_foliage_pose = curr;
-            (Some(0), Some(curr_len))
-        } else {
-            self.last_foliage_pose.clear();
-            (None, None)
-        };
-
-        // Copy the last displayed palettes directly into the immutable frame before
-        // workers overwrite the actors' persistent palettes. Dormant actors need only one copy.
-        let entity_prev_skin_slices = &mut anim.previous;
-        let entity_skin_slices = &mut anim.current;
-        let mut jobs = Vec::with_capacity(anim.inputs.len());
-        let selected =
-            simulation::selected_mut(&mut self.npcs, anim.inputs.iter().map(|a| a.index));
-        for (input, (_, npc)) in anim.inputs.iter().zip(selected) {
-            let Some(rig) = anim.rigs.get(&input.skeleton) else {
-                continue;
-            };
-            // Pose cadence resets on state/clip changes. The last displayed
-            // palette is still the source of vertex motion on those frames.
-            if !npc.uaf.palette.is_empty()
-                && npc.uaf.palette.len() == rig.skeleton.joint_names.len()
-            {
-                let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
-                let previous = anim
-                    .physical
-                    .get(&npc.entity)
-                    .map(|p| p.previous.as_slice())
-                    .filter(|p| p.len() == npc.uaf.palette.len())
-                    .unwrap_or(&npc.uaf.palette);
-                skin_matrices.extend_from_slice(previous);
-                entity_prev_skin_slices.insert(npc.entity, slice);
-            }
-            let stack = self
-                .locomotion_sets
-                .get(&input.skeleton)
-                .map_or(&self.uaf_stack, |s| &s.1);
-            jobs.push(PoseJob {
-                instance: &mut npc.uaf,
-                skeleton: &rig.skeleton,
-                binding: &rig.binding,
-                stack,
-                interval: input.interval,
-                reset: input.reset,
-                ctx: UafEvalContext {
-                    dt,
-                    world_pos: npc.mover.state.position,
-                    world_rot: npc.mover.state.orientation,
-                    trajectory: input.prediction,
-                    warp_targets: &anim.warps[input.targets.clone()],
-                    physics: input.physics,
-                    bank: &rig.bank,
-                    leg_bone_lengths: rig.binding.leg_bone_lengths,
-                },
-            });
-        }
-        if anim.rigs.len() > 1 {
-            jobs.sort_unstable_by_key(|job| job.skeleton as *const SkeletonAsset);
-        }
-        self.evaluated_poses = evaluate_pose_jobs(&self.workers, &mut jobs);
-        let mut inputs = anim.inputs.iter().peekable();
-        for (index, npc) in self.npcs.iter().enumerate() {
-            let current = inputs.next_if(|a| a.index == index);
-            let dormant = current.is_none();
-            if npc.uaf.palette.is_empty() || !self.world.is_alive(npc.entity) {
-                continue;
-            }
-            let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
-            skin_matrices.extend_from_slice(&npc.uaf.palette);
-            if let Some(state) = anim.physical.get_mut(&npc.entity) {
-                let palette = &mut skin_matrices[slice.0 as usize..];
-                if let Some(rig) = current.and_then(|input| anim.rigs.get(&input.skeleton)) {
-                    state.apply(&self.world, &rig.skeleton, palette, &mut phys_in);
-                } else if state.previous.len() == palette.len() {
-                    palette.copy_from_slice(&state.previous);
-                }
-            }
-            entity_skin_slices.insert(npc.entity, slice);
-            // Dormant poses did not change. A first evaluation or a changed
-            // skeleton, however, has no compatible history for any of its parts.
-            if dormant {
-                entity_prev_skin_slices.insert(npc.entity, slice);
-            }
-            let previous = entity_prev_skin_slices.get(&npc.entity).copied();
-            for child in self.world.children(npc.entity) {
-                entity_skin_slices.insert(child, slice);
-                if let Some(prev) = previous {
-                    entity_prev_skin_slices.insert(child, prev);
-                }
-            }
-        }
-
-        anim.palette_capacity = skin_matrices.len() - foliage_size;
-        if !anim.physical.is_empty() {
-            for &(id, pos, rot) in &phys_in.kinematic_targets {
-                if self.world.component::<crate::BoneCollider>(id).is_some() {
-                    self.world.set_world_transform(id, pos, rot, None);
-                }
-            }
-        }
-        // 4B. Generic Bone-Socket Attachment Evaluation (`World.bone_attachments`):
-        // Locks ANY attached entity (Nanite Assembly boughs, character equipment, props) cleanly
-        // onto its parent entity's animated bone matrix (`child = parent_world * bone[idx] * local`).
-        if !self.world.bone_attachments().is_empty() {
-            let mut socket_updates: Vec<(EntityId, DVec3, Quat, Vec3)> =
-                Vec::with_capacity(self.world.bone_attachments().len());
-            for (&child, att) in self.world.bone_attachments() {
-                let (Some(parent_pos), Some(parent_row)) = (
-                    self.world.world_position(att.parent),
-                    self.world.get_row(att.parent),
-                ) else {
-                    continue;
-                };
-                let bone_mat = if let Some(&(off, cnt)) = entity_skin_slices.get(&att.parent)
-                    && cnt > 0
-                {
-                    let b = (att.bone_index as u32).min(cnt - 1);
-                    skin_matrices
-                        .get((off + b) as usize)
-                        .copied()
-                        .unwrap_or(Mat4::IDENTITY)
-                } else if parent_row.tags.contains(EntityTags::WIND_ANIMATED)
-                    || parent_row.tags.contains(EntityTags::VOXEL_FOLIAGE)
-                {
-                    let variant = foliage_wind_variant(parent_pos);
-                    let b = (att.bone_index as usize).min(FOLIAGE_BONE_COUNT - 1);
-                    skin_matrices
-                        .get(variant * FOLIAGE_BONE_COUNT + b)
-                        .copied()
-                        .unwrap_or(Mat4::IDENTITY)
-                } else {
-                    Mat4::IDENTITY
-                };
-                let parent_rs = Mat4::from_scale_rotation_translation(
-                    parent_row.transform.scl(),
-                    parent_row.transform.rot(),
-                    Vec3::ZERO,
-                );
-                let combined = parent_rs * bone_mat * att.local_transform;
-                let (scl, rot, off_rel) = combined.to_scale_rotation_translation();
-                if let Some(&(display_pos, display_rot)) =
-                    self.extraction_cache.display.get(&att.parent)
-                {
-                    let delta = display_rot * parent_row.transform.rot().inverse();
-                    self.extraction_cache.display.insert(
-                        child,
-                        (display_pos + (delta * off_rel).as_dvec3(), delta * rot),
-                    );
-                }
-                socket_updates.push((child, parent_pos + off_rel.as_dvec3(), rot, scl));
-            }
-            for (child, wpos, rot, scl) in socket_updates {
-                self.world.set_world_transform(child, wpos, rot, Some(scl));
-            }
-        }
-
-        timings.animation = start.elapsed().as_secs_f32() * 1000.0;
-        let start = Instant::now();
-        self.systems
-            .run_phase(Phase::LateTransform, &mut self.world, ctx, &self.workers)?;
-        // 5. Cross-Chunk Entity Migration Sync Point (zero-fragmentation 64 KiB SoA relocation)
-        let late_migrations = self.world.migrate_dirty()?;
-        self.world.last_streaming_stats.migrations_this_frame =
-            stream_stats.migrations_this_frame + late_migrations;
-
-        timings.migration = start.elapsed().as_secs_f32() * 1000.0;
-        // 6. Launch asynchronous Rapier3D physics step for Frame N+1 while RT + RHI render Frame N
-        self.physics_thread.submit_step(phys_in, dt)?;
-
-        let start = Instant::now();
-        self.systems
-            .run_phase(Phase::RenderExtraction, &mut self.world, ctx, &self.workers)?;
-        // 7. Extract completely immutable RenderSnapshot (Camera-Relative + 64B GpuLight + Skin palettes)
-        // Store UNJITTERED view_proj AND rebase previous frame's view_proj into CURRENT camera-relative
-        // coordinates so TAA motion vectors are 100% exact during camera translation!
-        let cur_vp_unjittered = camera.proj_matrix_unjittered() * camera.view_matrix();
-        let prev_vp = if self.frame_index == 1 {
-            cur_vp_unjittered
-        } else {
-            let cam_delta = (camera.world_pos - self.prev_camera_world_pos).as_vec3();
-            self.prev_view_proj * Mat4::from_translation(cam_delta)
-        };
-        let snapshot = extract_snapshot_cached(
-            self.frame_index,
-            dt,
-            &self.world,
-            &self.assets,
-            camera.clone(),
-            prev_vp,
-            &mut self.prev_world_models,
-            entity_skin_slices,
-            entity_prev_skin_slices,
-            foliage_skin_base,
-            prev_foliage_skin_base,
-            skin_matrices,
-            self.selected_entity,
-            &mut self.extraction_cache,
-        );
-        self.systems
-            .run_phase(Phase::EndFrame, &mut self.world, ctx, &self.workers)?;
-        self.prev_view_proj = cur_vp_unjittered;
-        self.prev_camera_world_pos = camera.world_pos;
+        } = frame;
+        let snapshot =
+            snapshot.ok_or_else(|| anyhow::anyhow!("ExtractSnapshot did not publish a frame"))?;
         let active_lights = snapshot.scene.lights.len() as u32;
-        timings.extraction = start.elapsed().as_secs_f32() * 1000.0;
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;
 
         // 8. Dispatch immutable RenderSnapshot to dedicated Render Thread -> RHI Thread -> GPU
