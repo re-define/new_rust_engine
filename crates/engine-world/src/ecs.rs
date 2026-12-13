@@ -112,6 +112,10 @@ impl Commands {
             w.remove_component::<T>(id);
         })));
     }
+    /// Discard uncommitted work after another job in the batch failed.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
     /// On allocation failure earlier edits stand, remaining commands are discarded.
     pub fn apply(&mut self, world: &mut World) -> anyhow::Result<()> {
         for cmd in self.0.drain(..) {

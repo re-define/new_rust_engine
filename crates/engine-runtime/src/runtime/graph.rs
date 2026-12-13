@@ -10,7 +10,19 @@ type EngineTask = fn(&mut EngineRuntime, &mut Frame<'_>) -> Result<()>;
 enum Task {
     Engine(EngineTask),
     Components(Phase),
-    Scene(Box<Callback>),
+    Scene(SceneJob),
+}
+
+struct SceneJob {
+    run: Box<Callback>,
+    commands: Commands,
+}
+impl SceneJob {
+    fn record(&mut self, world: &World, ctx: SystemContext) {
+        // A previous frame may have aborted before reaching this commit.
+        self.commands.clear();
+        (self.run)(world, ctx, &mut self.commands);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -40,7 +52,6 @@ impl Node {
 
 pub struct WorldSystemGraph {
     graph: SystemGraph<Node>,
-    commands: Commands,
     batches: OnceLock<Arc<Vec<Vec<usize>>>>,
 }
 
@@ -207,7 +218,6 @@ impl Default for WorldSystemGraph {
         );
         Self {
             graph,
-            commands: Commands::default(),
             batches: OnceLock::new(),
         }
     }
@@ -225,38 +235,48 @@ impl WorldSystemGraph {
         self.batches.take();
         self.graph.constrain("PhysicsReceive", spec.name);
         self.graph.constrain(spec.name, "ExtractSnapshot");
-        self.graph
-            .add(spec, Node::new(Stage::Other, Task::Scene(Box::new(f))));
+        self.graph.add(
+            spec,
+            Node::new(
+                Stage::Other,
+                Task::Scene(SceneJob {
+                    run: Box::new(f),
+                    commands: Commands::default(),
+                }),
+            ),
+        );
     }
-    /// Engine tasks exclusively borrow their runtime subsystems. Group
-    /// adjacent scene jobs if they can all observe the same committed world.
+    /// Engine tasks and undeclared callbacks are fences. Within a run of
+    /// declared scene jobs, schedule every job in its earliest legal wave,
+    /// including jobs registered after one that depends on a previous wave.
     fn batches(&self) -> Result<&Arc<Vec<Vec<usize>>>> {
         let plan = self.graph.plan()?;
         Ok(self.batches.get_or_init(|| {
-            let mut runs = Vec::new();
-            let mut pending = Vec::new();
+            let mut runs: Vec<Vec<usize>> = Vec::new();
+            let mut wave = vec![0; plan.order.len()];
+            let mut first = 0;
             for &i in &plan.order {
                 let spec = &self.graph.specs()[i];
                 let shared = matches!(self.graph.tasks()[i].task, Task::Scene(_))
                     && !(spec.reads.is_empty() && spec.writes.is_empty());
-                if !pending.is_empty()
-                    && (!shared
-                        || plan
-                            .dependencies
-                            .predecessors(i)
-                            .iter()
-                            .any(|p| pending.contains(p)))
-                {
-                    runs.push(std::mem::take(&mut pending));
-                }
-                if shared {
-                    pending.push(i);
-                } else {
+                if !shared {
+                    wave[i] = runs.len();
                     runs.push(vec![i]);
+                    first = runs.len();
+                    continue;
                 }
+                wave[i] = plan
+                    .dependencies
+                    .predecessors(i)
+                    .iter()
+                    .fold(first, |level, &p| level.max(wave[p] + 1));
+                if wave[i] == runs.len() {
+                    runs.push(Vec::new());
+                }
+                runs[wave[i]].push(i);
             }
-            if !pending.is_empty() {
-                runs.push(pending);
+            for batch in &mut runs {
+                batch.sort_unstable();
             }
             Arc::new(runs)
         }))
@@ -269,34 +289,24 @@ impl WorldSystemGraph {
         ctx: SystemContext,
         workers: &WorkerPool,
     ) -> Result<()> {
-        let names: Vec<_> = batch.iter().map(|&i| self.graph.specs()[i].name).collect();
-        let mut jobs = self
-            .graph
-            .tasks_mut()
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(i, node)| {
-                let order = batch.iter().position(|&key| key == i)?;
-                let Task::Scene(run) = &mut node.task else {
-                    unreachable!()
-                };
-                Some((order, run, &mut node.elapsed, Commands::default()))
-            })
-            .collect::<Vec<_>>();
-        let read = &*world;
-        workers.count_chunks_mut(&mut jobs, 1, |tasks| {
-            for (_, run, elapsed, commands) in tasks.iter_mut() {
-                let start = Instant::now();
-                run(read, ctx, commands);
-                **elapsed = start.elapsed().as_secs_f32() * 1000.;
-            }
-            tasks.len()
+        workers.for_each_selected_mut(self.graph.tasks_mut(), batch, |node| {
+            let Task::Scene(job) = &mut node.task else {
+                unreachable!()
+            };
+            let start = Instant::now();
+            job.record(world, ctx);
+            node.elapsed = start.elapsed().as_secs_f32() * 1000.;
         });
-        jobs.sort_unstable_by_key(|job| job.0);
-        for (order, _, _, mut commands) in jobs {
-            commands
+        // Commit in declaration order within each wave regardless of which
+        // worker finished first. Component and command buffers stay in place.
+        for &i in batch {
+            let name = self.graph.specs()[i].name;
+            let Task::Scene(job) = &mut self.graph.task_mut(i).task else {
+                unreachable!()
+            };
+            job.commands
                 .apply(world)
-                .with_context(|| format!("World system {}", names[order]))?;
+                .with_context(|| format!("World system {name}"))?;
         }
         Ok(())
     }
@@ -442,9 +452,9 @@ impl EngineRuntime {
                     self.systems
                         .run_phase(*phase, &mut self.world, ctx, &self.workers)
                 }
-                Task::Scene(f) => {
-                    f(&self.world, ctx, &mut self.world_graph.commands);
-                    self.world_graph.commands.apply(&mut self.world)
+                Task::Scene(job) => {
+                    job.record(&self.world, ctx);
+                    job.commands.apply(&mut self.world)
                 }
             };
             result.with_context(|| format!("World system {name}"))?;
@@ -470,6 +480,39 @@ impl EngineRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ready_jobs_move_to_the_first_legal_wave_without_crossing_a_fence() -> Result<()> {
+        let mut graph = WorldSystemGraph::default();
+        let anchor = |name| {
+            SystemSpec::new(name)
+                .after(&["StreamingCommit"])
+                .before(&["PreSimulation"])
+        };
+        for spec in [
+            anchor("A").writes(&["Collision"]),
+            anchor("B").reads(&["Collision"]).writes(&["Locomotion"]),
+            anchor("C").reads(&["Locomotion"]),
+            anchor("D").reads(&["Wind"]),
+            anchor("E").reads(&["Collision"]),
+            anchor("Fence"),
+            anchor("F").reads(&["Wind"]),
+        ] {
+            graph.add(spec, |_, _, _| {});
+        }
+        let batches = graph.batches()?;
+        let batch = |name| {
+            batches
+                .iter()
+                .position(|ids| ids.iter().any(|&i| graph.graph.specs()[i].name == name))
+                .unwrap()
+        };
+        assert_eq!(batch("A"), batch("D"));
+        assert_eq!(batch("B"), batch("E"));
+        assert_eq!(batch("A") + 2, batch("C"));
+        assert!(batch("C") < batch("Fence") && batch("Fence") < batch("F"));
+        Ok(())
+    }
+
     #[test]
     fn named_systems_have_hard_boundaries_and_one_feedback_edge() -> Result<()> {
         let mut graph = WorldSystemGraph::default();

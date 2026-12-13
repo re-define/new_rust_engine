@@ -63,6 +63,35 @@ impl WorkerPool {
         });
     }
 
+    /// Run a compiled batch on disjoint slots without building a temporary
+    /// vector of references. Indices must be strictly increasing and in bounds.
+    pub fn for_each_selected_mut<T: Send>(
+        &self,
+        items: &mut [T],
+        indices: &[usize],
+        f: impl Fn(&mut T) + Sync,
+    ) {
+        fn split<T: Send>(
+            values: &mut [T],
+            base: usize,
+            ids: &[usize],
+            f: &(impl Fn(&mut T) + Sync),
+        ) {
+            if ids.len() == 1 {
+                return f(&mut values[ids[0] - base]);
+            }
+            let (left, right) = ids.split_at(ids.len() / 2);
+            let (lo, hi) = values.split_at_mut(right[0] - base);
+            rayon::join(
+                || split(lo, base, left, f),
+                || split(hi, right[0], right, f),
+            );
+        }
+        let Some(&last) = indices.last() else { return };
+        assert!(last < items.len() && indices.windows(2).all(|p| p[0] < p[1]));
+        self.pool.install(|| split(items, 0, indices, &f));
+    }
+
     /// Independent, non-overlapping borrows. Return the number of items processed.
     pub fn count_chunks_mut<T: Send>(
         &self,
@@ -102,6 +131,16 @@ impl WorkerPool {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn sparse_wave_visits_exactly_the_requested_slots() {
+        let pool = WorkerPool::new("sparse", 2);
+        let mut items = [0; 13];
+        for selection in [&[][..], &[3], &[0, 2, 6, 7, 12]] {
+            pool.for_each_selected_mut(&mut items, selection, |n| *n += 1);
+        }
+        assert_eq!(items, [1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1]);
+    }
 
     #[test]
     fn parallel_for_sums_correctly() {
