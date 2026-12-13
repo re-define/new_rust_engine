@@ -1,6 +1,6 @@
 # engine-assets · 模型、材质与分页资源
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-assets/Cargo.toml) · [场景验证](../highpass.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-assets/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
@@ -10,15 +10,21 @@
 
 1. `load_gltf_scene` 读取几何、材质、纹理与节点实例。应用端组合实例变换与场景基变换。Highpass 货箱保留每个部件的网格和材质绑定。`load_image_texture` 区分颜色纹理和线性数据纹理。
 2. `load_clod_v2` 解析已有簇归档。松树的木质和树冠使用同一套高度及半径范围生成骨骼权重，确保两部分共享风场。组合体可用 placements 多次引用同一 part。
-3. `AssetRegistry::insert_named` 或 `insert_with_id` 发布类型化资源。`get` 返回共享引用。注册表 revision 改变会让运行时重查待加载的碰撞代理，并使静态快照元数据失效。
+3. `AssetRegistry::insert_named` 或 `insert_with_id` 发布类型化资源。`get` 返回共享引用。物理、提取和 GPU 系统用独立修订游标判断哪些绑定需要更新。
 4. 几何层级与页表把常驻根数据和按需数据分开。`DiskIoService` 独占文件缓存，接收带优先级和页标识的读取请求，完成项由调用者轮询。纹理走独立的 BC 压缩及切片路径。
+
+## 资源修订与按需绑定
+
+`changes_since` 同时返回新的修订号和变更列表。记录包含资产 ID 和类型，最多保留 4,096 项。超出窗口时列表为 `None`，消费者必须重新核对全部相关项。渲染提取按网格和装配件的反向索引使相应静态块失效，物理按碰撞代理同步，表面池按材质键及纹理用途更新。
+
+[材质变体](../../crates/engine-assets/src/material.rs)以 `MaterialKey` 合并基础材质、参数覆盖和七个纹理槽。`MaterialParameters` 的空字段保留原值，`TextureBinding` 区分继承、清除和显式绑定。场景只需给目标实体分配变体 ID。几何读盘完成还要校验 `PageTarget` 的代次，防止结果落入复用的 GPU 资产槽。
 
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md) |
-| 上层使用者 | [engine-procgen](engine-procgen.md)、[engine-physics](engine-physics.md)、[engine-uaf](engine-uaf.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md)、[citadel-studio](citadel-studio.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[render-material](render-material.md)、[scene-highpass](scene-highpass.md) |
 
 [registry.rs](../../crates/engine-assets/src/registry.rs) · [types.rs](../../crates/engine-assets/src/types.rs) · [gltf_loader.rs](../../crates/engine-assets/src/gltf_loader.rs) · [clod.rs](../../crates/engine-assets/src/clod.rs) · [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) · [dag_paging.rs](../../crates/engine-assets/src/dag_paging.rs) · [bcn.rs](../../crates/engine-assets/src/bcn.rs) · [io_service.rs](../../crates/engine-assets/src/io_service.rs) · [assembly.rs](../../crates/engine-assets/src/assembly.rs) · [foliage.rs](../../crates/engine-assets/src/foliage.rs)
 

@@ -1,10 +1,10 @@
 # render-shadow · 方向光可见性、VSM 与簇光追
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-shadow/Cargo.toml) · [场景验证](../highpass.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/render-shadow/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
-`DirectionalShadowAlgorithm` 读取主投影光、相机、表面深度、法线和几何表。输出统一的方向光可见性掩码。实际后端受 `--shadows` 和设备能力共同决定。
+`RayShadows` 和 `Vsm` 两组系统读取主投影光、相机、表面深度、法线和几何表。输出统一的方向光可见性掩码。实际后端受 `--shadows` 和设备能力共同决定。
 
 ## 执行顺序
 
@@ -21,6 +21,12 @@
 
 四个队列按近景和远景分成两组，每组含三角形与体素砖任务。容量检查保留初始需求。超限时只清空对应组，按溢出位间接调度近景五层、远景一层或全部六层，改用完整根切分。仅近景重试需要使本次写入的静态缓存失效。根切分仍超限时跳过对应整组，统计只计入最终提交的工作。空近景队列也可能是静态页全部命中，需结合命中、重试与丢弃计数判断。
 
+## 用导出图定位问题
+
+`RayShadow` 和 VSM 节点发布相同的阴影结果。VSM 依次包括 `VsmClearMask`、`VsmInvalidate`、`VsmMark`、`VsmAllocate`、`ShadowCull`、`ShadowCheck`、`ShadowRetry`、`ShadowCheckRetry`、`VsmClearTiles`、`VsmRasterNear`、`VsmRasterFar`、`VsmMerge` 和 `VsmResolve`。重试由 GPU 参数控制，图中有该节点时仍可能有零个实际工作组。
+
+[失效计算](../../shaders/vsm_invalidate.slang)跟踪完整投影身份、几何版本和变换。移动其他实体导致稠密表换槽时，静止物体可以复用旧页。原 ID 的几何资源重载时必须重新绘制受影响的页。运行 `vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload` 可区分这两种行为。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
@@ -28,7 +34,7 @@
 | 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[lib.rs](../../crates/render-shadow/src/lib.rs)
+[lib.rs](../../crates/render-shadow/src/lib.rs) · [raster.rs](../../crates/render-shadow/src/raster.rs)
 
 ## 排查和验证
 

@@ -21,9 +21,11 @@ cargo build --locked --release -p citadel-studio
 | 刚体姿态和速度、场景查询和接触事件 | [Rapier 后端](../crates/engine-physics/src/rapier_backend.rs) | 运行时、Mover 和动画反馈 |
 | 动画状态、姿态与蒙皮矩阵 | [GraphPlayer](../crates/engine-uaf/src/graph.rs) 与 [TraitStack](../crates/engine-uaf/src/traits.rs) | 渲染快照 |
 
-`SceneBuilder::add_agent` 根据 Mover 的半高和半径自动创建运动学胶囊。场景只注册一次 NPC，箱子、球等物体单独按 `BodyKind::Dynamic` 注册。旧接口的 `DynamicCharacter`、`character_drives`、`is_dynamic_physics` 和手工胶囊偏移已移除。行为接口只读 Mover 和查询快照。场景需通过 `AgentMotion::teleport` 请求重置位置。
+`SceneBuilder::add_agent` 根据 Mover 的半高和半径自动创建运动学胶囊。场景只注册一次 NPC，箱子、球等物体单独按 `BodyKind::Dynamic` 注册。`NpcAgent` 是一次性装配参数。流入的角色可在 `StreamingCommit` 应用 `NpcAgent::install` 或将 `NpcAgent::enqueue` 交给命令缓冲。`AgentActivity` 对齐角色索引，`PhysicsBindings` 负责胶囊的注册、暂停和释放。行为接口只读 Mover 和查询快照。场景需通过 `AgentMotion::teleport` 请求重置位置。
 
-1. 游戏线程从上次物理输出读取动态刚体变换、接触冲量和不可变查询快照，完成流送和 ECS 系统更新。
+[World 系统图](system-graphs.md) 中，`NpcMover` 的[移动作业](../crates/engine-runtime/src/runtime/movement.rs)修改 `MoverComponent` 及控制器状态。[EvaluateAnimation](../crates/engine-runtime/src/runtime/animation.rs) 单独更新 `UafInstance`。查看当前角色可用 `engine.agent(id)` 或遍历 `engine.npcs()`。
+
+1. `PhysicsReceive` 取回上次物理输出，`SceneQuery` 发布接触冲量和不可变查询快照，`PhysicsWriteback` 交付动态刚体变换。运行时完成流送和当前模拟阶段的 ECS 更新。
 2. 角色先检查模拟范围、所在区和最近支撑体所属区的碰撞是否就绪。没有姿态的远处角色可先求一次待机姿态。新提交的静态碰撞要等下一份快照。
 3. Mover 按 60 Hz 积分，单帧输入最多累计 50 ms。短按会跨无子步帧保存，长按只消费一次。起跳后第二次按下可再起跳，走出边缘会占用地面起跳机会，着地清零。`max_jumps` 默认为 2。
 4. 胶囊扫掠与滑动处理墙角。地面查询筛选可支撑的法线，弹跳表面可返回起跳冲量。翻越探测前方立面、顶部、落点以及弧线的 12 段净空。移动期间每个固定步再次扫掠，遇到新的阻挡可退出翻越。

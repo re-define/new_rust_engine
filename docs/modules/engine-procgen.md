@@ -1,6 +1,6 @@
 # engine-procgen · 散布、地貌与离线几何生成
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-procgen/Cargo.toml) · [场景验证](../highpass.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-procgen/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
@@ -12,6 +12,10 @@
 2. 更完整的 `evaluate_pcg_chunk` 接受 `BiomeLayerRule`，针对分区生成候选、应用地形约束并进行层内竞争，输出 `PcgChunk`。启用它需由场景提供地形规则。
 3. 树木生成器根据 `FoliageRecipe` 生成可蒙皮树木或重复部件的组合体。地质生成器根据 `GeologyRecipe` 产生岩体。生成后要用实际边界进行空间裁剪。
 4. `bake_cluster_lod_and_voxels` 把几何准备成虚拟几何所需的数据。烘焙和资产缓存可以脱离逐帧渲染执行。屏幕上的 GPU 粒子使用渲染效果模块自己的点缓冲。
+
+## 与两套 ECS 的关系
+
+场景生成的点在进入 World 前就确定了分区及代理层。可以把位置、网格、材质和投影策略写入分区蓝图，由 World 在发布时解码为组件列。需要碰撞、层级和可查询身份的对象应采用这条路径。渲染图中的 `WorldScatter` 输出只在当帧黑板上共享，`ParticleSplat` 可以消费这些点，不会为每个点分配 World 实体。
 
 ## 调用关系与源码
 

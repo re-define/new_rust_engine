@@ -24,12 +24,14 @@
 
 ### 添加新构建器
 
-1. 在 `scenes/<name>/` 建立含 `Cargo.toml`、`scene.json` 和 `src/lib.rs` 的包。构建函数接收 `SceneBuilder`、资源路径及 NPC 数，返回场景状态。Studio 使用 `SceneLightRig` 作为公共状态。
+1. 在 `scenes/<name>/` 建立含 `Cargo.toml`、`scene.json` 和 `src/lib.rs` 的包。构建函数接收 `SceneBuilder`、资源路径及 NPC 数，返回场景状态。Studio 使用 `SceneClock` 作为公共状态。
 2. 在 [工作区清单](../Cargo.toml) 添加成员，在 [Studio 清单](../apps/citadel-studio/Cargo.toml) 添加路径依赖。
 3. 在 [catalog](../apps/citadel-studio/src/packages.rs) 调用新包的 `register`，把清单的 `builder` 对应到注册名，重新编译。新增 Rust 构建器需要编译链接。清单可在运行前独立修改。
 4. 先用 `--list-scenes` 核对识别结果，再用 `--scene <name> --npcs 0 --benchmark 30` 验证世界创建与离屏渲染，最后按默认人数运行。
 
-在场景包内定义可选组件，通过 `SceneBuilder::systems` 注册类型化系统，或用 `add_system` 注册需要独占 World 的回调。见[世界分区与 ECS](world-ecs.md) 的可编译示例与命令生效顺序。
+在场景包内定义可选组件。`SceneBuilder::systems` 提供类型化组件和资源任务，`SceneBuilder::world_graph` 提供命名系统、逻辑读写及前后置依赖。节点和字段的生命周期见[两张系统图](system-graphs.md)与[世界分区与 ECS](world-ecs.md)。
+
+Highpass 在 [SceneClock](../scenes/shared/src/lib.rs) 中计算当前天体状态，发布 `CelestialFrame` 供相机和系统读取。`Daylight` 更新灯光，`PendulumCables` 更新悬索。旋转、信标相位、信标灯和材质色调在对应组件列上更新。设备和队列都由渲染端管理。
 
 ## 按需读取分区
 
@@ -90,7 +92,7 @@ $studio = "target/release/citadel-studio.exe"
 
 ## 物理、移动与动画
 
-[运行时](../crates/engine-runtime/src/runtime.rs) 取回上一轮物理结果，迁移跨区对象并提交分区变化，按依赖分组运行 ECS 系统。随后统一角色和刚体的激活状态，更新移动和动画，再提交新的物理输入。场景行为可以[选择并行更新](world-ecs.md#人群更新与快照复用)。物理后端按 60 Hz 运行，单次输入时间最多计入 50 ms。显示插值、查询快照和碰撞事件有不同的用途。无物理子步且查询数据未变化时复用查询快照，避免重复消费上次接触事件。
+[运行时系统图](../crates/engine-runtime/src/runtime/graph.rs) 先收回上一次物理结果。`SceneQuery` 发布只读 `SceneQueries`，`PhysicsWriteback` 写回刚体。流送和固定步任务提交后，按顺序更新[角色激活、物理绑定、移动和动画](world-ecs.md#角色物理与动画)。随后提交新的物理输入，更新挂点，迁移跨区实体并提取渲染快照。物理后端按 60 Hz 运行，单次输入时间最多计入 50 ms。无物理子步且查询数据未变化时复用查询快照，避免重复消费上次接触事件。
 
 [Mover](../crates/engine-mover/src/mover.rs) 独立维护角色根变换、速度、跳跃次数和移动模式。`SceneBuilder::add_agent` 自动将角色注册为运动学胶囊。场景行为通过 `AgentMotion` 提交意图。[姿态任务](../crates/engine-uaf/src/traits.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。`AgentPolicy.max_pose_hz` 还能限制非关键状态的最高更新频率。
 

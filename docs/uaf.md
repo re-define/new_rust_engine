@@ -32,6 +32,14 @@
 
 关键区别在执行边界。旧实现总会先计算走跑姿态、惯性化、脚部 IK 和上身覆盖，随后可能被翻越片段整套覆盖。现在选中翻越后可以跳过这些姿态操作。动作匹配播放时钟、检索、根运动和运动扭曲仍按姿态求值节拍推进，保证退出动作时保留连续的播放状态。
 
+## 在双 ECS 中的位置
+
+世界的调度图决定什么时候准备、求值和提交角色姿态。每个角色内部的状态图及姿态图决定求哪一个动作和如何混合。两层可以分别替换和验证。
+
+- [角色装配](../crates/engine-runtime/src/simulation.rs)把 `NpcAgent` 拆成 `MoverComponent`、`AgentController`、`UafInstance` 和活动状态。角色随分区卸载时按实体代次移除，休眠时仍可保留已有姿态。
+- [移动作业](../crates/engine-runtime/src/runtime/movement.rs)使用上一轮场景查询，写根运动结果和动作请求。[动画作业](../crates/engine-runtime/src/runtime/animation.rs)负责片段选择、重置、降频与并行求值。系统之间仅以完整实体 ID 关联组件，批量可变选择拒绝重复 ID。
+- `PhysicalPose` 合并骨骼物理，`BoneSockets` 更新挂点。`ExtractSnapshot` 按实体记录本帧和上次显示的蒙皮范围。`SkinComponent::pose_source` 允许多件网格共用角色姿态。渲染 ECS 接收矩阵和切片，无需持有控制器或求值图。参见[World 图和渲染图](system-graphs.md)。
+
 ## 一帧如何执行
 
 ```mermaid

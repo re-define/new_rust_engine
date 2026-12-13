@@ -1,6 +1,6 @@
 # engine-runtime · 帧调度、场景加载与跨线程同步
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-runtime/Cargo.toml) · [场景验证](../highpass.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-runtime/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
@@ -8,14 +8,17 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 ## 执行顺序
 
-1. 帧首收取物理输出，把接触冲量按实体汇总，骨骼接触转交所属角色。模拟变换写入 World，显示插值暂存。摄像机和独立模拟中心共同驱动 CPU 分区提交，随后运行场景系统。
-2. `AgentSets::refresh` 回收失效的控制器及附属外观，刷新 `AgentActivity`。`BodyBindings` 对进入、离开、资产重试和关节变化求最终状态。支撑块仍在等待碰撞代理时，控制器保留上一姿态。
-3. `NpcMoverSystem` 分发行为与移动，按顺序写回角色和子网格。构造 UAF 输入并缓存旧蒙皮切片。`PhysicalPose` 从蒙皮矩阵和绑定矩阵还原骨骼空间，发出运动学目标或关节驱动，并在显示调色板混合物理姿态。
-4. 迁移当帧脏实体，发送下一步物理输入，提取不可变快照。渲染线程同步 GPU 场景、处理反馈、编译 RDG，交 RHI 提交。容量有限的请求与回复通道提供背压，等待回读时消费对应帧的结果。
+1. `EngineRuntime::step_frame` 执行 `WorldSystemGraph`。`PhysicsReceive` 接收上一份求解，`SceneQuery` 在资源中发布 `SceneQueries`，`PhysicsWriteback` 更新刚体和显示插值。用户可在 `PostPhysics` 读取落地和冲击信息所需的查询数据。
+2. `WorldStreaming` 执行驻留切换。流入的实体可在 `StreamingCommit` 装配游戏组件。`AgentActivity` 复查角色，`PhysicsBindings` 处理开启、停用、代理替换、资产重试与关节变化。
+3. `NpcMover` 运行行为和胶囊移动，`EvaluateAnimation` 单独消费动画请求和姿态历史。`PhysicalPose` 根据骨骼绑定建立运动学目标或关节驱动，混合物理姿态。
+4. `PhysicsSimulation` 提交异步求解。游戏线程继续更新挂点和晚期变换，迁移脏实体，在 `ExtractSnapshot` 提取不可变列。`EndFrame` 之后，有限容量的通道把快照交给渲染线程。
+5. `EngineConfig.pipeline` 创建渲染系统图。渲染线程按计划更新 GPU 场景、录制系统并编译 GPU 依赖，向 RHI 线程提交批次。需要回读或导出图时按请求帧号等待对应的回复。
 
-## 角色调度
+## 角色和自定义系统
 
-[角色集合](../../crates/engine-runtime/src/simulation/agents.rs) 通过休眠格子索引、策略变更游标和物理活动通知构建本帧工作列表。列表按角色槽位排序，控制器与姿态任务按相同顺序提交。有序槽位通过迭代器跳过休眠区间。低频行为不持有可写 Mover，恢复时清理上一段显示插值。骨骼体随所属角色启停。参见[四种活动状态](../world-ecs.md)。
+`NpcAgent` 用于装配。控制器、移动、动画与激活状态留在 World 组件页。`AgentSets` 根据休眠格子、策略游标和物理活动通知构造本帧工作表。活动角色按槽位排序后从相应的列借用组件，低频行为只读移动状态。恢复时清理上一段显示插值，骨骼体随所属角色启停。
+
+`SceneBuilder::world_graph` 可插入具有前后依赖的场景节点。声明了读写的共享节点按依赖最早可用批次运行，每批结束提交独立命令缓冲。`SceneBuilder::systems` 在以下阶段运行类型化任务。`validate_systems()` 检查图，`world_system_graph()` 导出名称、依赖和阶段展开结果。详见[案例与执行边界](../system-graphs.md)。
 
 ## 每帧 ECS 阶段
 
@@ -38,9 +41,9 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
-| 上层使用者 | [engine-ui](engine-ui.md)、[scene-highpass](scene-highpass.md)、[citadel-studio](citadel-studio.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-ui](engine-ui.md)、[scene-highpass](scene-highpass.md) |
 
-[scene.rs](../../crates/engine-runtime/src/scene.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [simulation.rs](../../crates/engine-runtime/src/simulation.rs) · [physical.rs](../../crates/engine-runtime/src/physical.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) · [camera.rs](../../crates/engine-runtime/src/camera.rs) · [telemetry.rs](../../crates/engine-runtime/src/telemetry.rs)
+[scene.rs](../../crates/engine-runtime/src/scene.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [runtime/graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) · [runtime/frame.rs](../../crates/engine-runtime/src/runtime/frame.rs) · [runtime/movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) · [runtime/animation.rs](../../crates/engine-runtime/src/runtime/animation.rs) · [runtime/physics.rs](../../crates/engine-runtime/src/runtime/physics.rs) · [simulation.rs](../../crates/engine-runtime/src/simulation.rs) · [simulation/agents.rs](../../crates/engine-runtime/src/simulation/agents.rs) · [simulation/bodies.rs](../../crates/engine-runtime/src/simulation/bodies.rs) · [physical.rs](../../crates/engine-runtime/src/physical.rs) · [render_systems.rs](../../crates/engine-runtime/src/render_systems.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) · [camera.rs](../../crates/engine-runtime/src/camera.rs) · [telemetry.rs](../../crates/engine-runtime/src/telemetry.rs)
 
 ## 排查和验证
 

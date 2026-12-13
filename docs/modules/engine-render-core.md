@@ -1,37 +1,38 @@
-# engine-render-core · 渲染快照、GPU 场景与渲染图
+# engine-render-core · 列式快照、渲染 ECS 与 GPU 图
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-render-core/Cargo.toml) · [场景验证](../highpass.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-render-core/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
-游戏线程输出 `RenderSnapshot`。渲染线程只借用该帧及共享资产。`RenderScene` 把实例、批次、灯光和骨骼数据从相机状态中分离。GPU 布局由布局常量、Rust 结构和 Slang 声明共同约束。
+`ExtractionCache::extract` 读取 World、资产表及 `SnapshotInput`，只发布本帧的 `RenderSnapshot`。渲染线程收到快照后通过 `RenderSystemGraph::record` 组织渲染数据，最终产出 `RhiFramePacket`。着色器可见的字段布局由 Rust、生成的布局文件与 Slang 共同约束。
 
 ## 执行顺序
 
-1. `ExtractionCache` 持有 `RenderWorld`，按独立游标读取渲染覆盖的移除与变更。灯光、物理显示姿态和角色蒙皮切片按当前帧采集。过滤可见性并计算组合体边界。
-2. `RenderScene::instance_batches()` 将静态共享页和临时切片按遍历顺序交给 GPU Scene 与光追场景。GPU Scene 元数据直接借用实例。按场景原点计算常驻实例位置，按当前相机原点计算动态上一帧矩阵和光追变换。
-3. 几何和虚拟纹理分别处理退役帧的请求、预算、物理槽位及上传。几何保留常驻根，纹理维护 mip 页表。阴影深度页在 GPU 分配，三个系统不共用物理页号。
-4. `build_frame_graph` 通过黑板连接阶段。`RdgBuilder::compile` 从外部输出反查存活 Pass，推导资源状态、子资源屏障、跨队列依赖及可合并的渲染段。线程完成读取后才能回收快照向量。
+1. `RenderWorld` 根据组件的写入和删除游标更新渲染绑定。`BoundsPool` 维护共享的局部包围体。替换网格或装配件时，通过资产到块的反向索引使对应静态页失效。受影响的实例在重载帧丢弃运动历史。`RenderScene::instance_batches` 按顺序提供静态页和临时列范围，`instances` 提供逐行视图。
+2. `FeedbackReceive` 读取已退役帧的反馈，`AssetChanges` 比较资产修订。`GeometryPool` 和 `SurfacePool` 维护共享资源，`SkinUpload`、`LightUpload` 和 `InstanceSync` 分别更新矩阵、灯和稠密实例表。`ViewUniforms` 构造相机常量。
+3. `SceneTransfer` 提交必需的表更新。`TextureStreaming` 与 `GeometryStreaming` 按各自预算调度页，`StreamingStats` 汇总状态。`RayScene` 按需准备加速结构。`BindTargets` 建立帧资源和黑板。
+4. [功能系统](../../crates/engine-runtime/src/render_systems.rs)消费只读 `RenderContext`，按依赖写入 `GpuSystemGraph`。`FrameOutput` 标记外部输出和回读。GPU 编译器校验资源，反向裁剪未使用工作，跟踪每个 mip 的访问，按队列生成批次，再降为 RHI 屏障、等待、渲染段和命令。
+5. 快照消费完成后可以回收临时列。GPU 实际使用的物理页、表范围、加速结构和上传内存分别遵守时间线与在飞帧限制。
 
-## 角色蒙皮切片
+## 身份、池和历史
 
-[SkinSlices](../../crates/engine-render-core/src/snapshot/skin_slices.rs) 分别索引当前与上次显示姿态。每 256 个实体索引共用一个页，只有出现角色或其部件时才分配。页表给出稠密行号，访问切片时再检查该行的完整实体 ID。清空帧内 ID 列即可使旧映射失效，代次复用不会继承旧骨骼偏移。主控实体和外观子网格共享一份调色板。提取器通过 `SkinLookup` 读取切片，离线调用仍可直接使用哈希表。
+- `RenderColumns` 保存实体、几何、表面、变换、包围体、蒙皮和可选历史。只读 `RenderView` 的行号在同一批次对齐。静态块共享 `Arc<RenderColumns>`，动态列逐帧更新。每帧目录完整，旧快照可在分区退役后继续读取。
+- `FrameColumn<T>` 将实体索引每 256 个分组，稀疏页定位稠密值，读取时再检查完整 ID。`SkinSlices` 特化为矩阵首项和数量。角色和外观可共用调色板。两帧相减先统一相机参考原点，漏帧、代次复用、几何和姿态来源改变会切断运动历史。
+- 实例槽优先保留本帧范围内仍存活的旧映射，再填空位。压紧表后根据目的槽的旧数据发送补丁。实体 ID 与 GPU 槽分离。追踪 GPU 页 IO 还要携带资产槽代次，迟到的请求不能写入已复用的槽。
+- 材质以基础 ID、参数集和纹理集为键。颜色覆盖属于实例列。几何键还包含簇和体素策略。同一网格可同时走传统与簇路径。见[材质池和历史](../rendering.md)与[系统图](../system-graphs.md)。
 
-## 页生命周期和运动历史
+## GPU 编译边界
 
-- 空间来源为蓝图且没有动态状态的块可以保留为 `Arc<[ExtractedRenderItem]>`。块号相同仍要比较世界编号、槽位、块版本和驻留层。资产修订号或风场调色板偏移改变时重建静态页。渲染覆盖变化会标记对应块，稳定后可以再次共享。
-- 每帧发布完整批次目录。未访问的页从 `RenderWorld` 退役。旧快照独立持有引用，卸载和跳过中间快照都无需重放增量。消费完成后 `into_buffers` 释放引用并返回临时向量。页只复用 CPU 提取结果，RT 仍遍历可见实例准备 GPU 数据。
-- `model_at`、`previous_model_at` 和 `bounds_center_at` 先以双精度减去目标原点。动态历史只取紧邻上一帧真正输出的完整实体 ID。漏帧、隐藏再显示、代次复用、资产覆盖切换或上帧骨骼数不符时拒绝不可靠历史。静态页的风场蒙皮仍引用当前和上一帧各自的调色板。
-- 用 `RenderWorld::stats()` 检查本帧新建、替换、回收与命中页数。`page_count()` 给出当前投影保留页数，旧快照延长的引用寿命另计。详见[Highpass 对照](../highpass-p03.md)。
+命名系统决定逻辑产物和注册关系。编译 GPU 指令时还须逐项声明图像、缓冲区和加速结构的真实访问，避免遗漏着色器设备地址访问。`GpuCommand` 中的复制、填充、间接参数自动补齐相关依赖。别名生命周期影响跨队列排序。异步工作若无法满足队列约束会回退到图形队列并重新计算批次。
 
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-world](engine-world.md) |
-| 上层使用者 | [render-geometry](render-geometry.md)、[render-material](render-material.md)、[render-shadow](render-shadow.md)、[render-lighting](render-lighting.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-post](render-post.md)、[engine-runtime](engine-runtime.md)、[engine-ui](engine-ui.md)、[scene-highpass](scene-highpass.md)、[citadel-studio](citadel-studio.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[engine-ui](engine-ui.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md)、[scene-highpass](scene-highpass.md) |
 
-[snapshot.rs](../../crates/engine-render-core/src/snapshot.rs) · [snapshot/extract.rs](../../crates/engine-render-core/src/snapshot/extract.rs) · [gpu_scene.rs](../../crates/engine-render-core/src/gpu_scene.rs) · [modules.rs](../../crates/engine-render-core/src/modules.rs) · [blackboard.rs](../../crates/engine-render-core/src/blackboard.rs) · [rdg.rs](../../crates/engine-render-core/src/rdg.rs) · [paging.rs](../../crates/engine-render-core/src/paging.rs) · [geometry_streaming.rs](../../crates/engine-render-core/src/geometry_streaming.rs) · [virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs) · [ray_scene.rs](../../crates/engine-render-core/src/ray_scene.rs) · [cluster_templates.rs](../../crates/engine-render-core/src/cluster_templates.rs) · [layout.rs](../../crates/engine-render-core/src/layout.rs)
+[snapshot.rs](../../crates/engine-render-core/src/snapshot.rs) · [snapshot/columns.rs](../../crates/engine-render-core/src/snapshot/columns.rs) · [snapshot/frame_column.rs](../../crates/engine-render-core/src/snapshot/frame_column.rs) · [snapshot/extract.rs](../../crates/engine-render-core/src/snapshot/extract.rs) · [snapshot/extract/bindings.rs](../../crates/engine-render-core/src/snapshot/extract/bindings.rs) · [snapshot/extract/geometry.rs](../../crates/engine-render-core/src/snapshot/extract/geometry.rs) · [systems.rs](../../crates/engine-render-core/src/systems.rs) · [context.rs](../../crates/engine-render-core/src/context.rs) · [blackboard.rs](../../crates/engine-render-core/src/blackboard.rs) · [gpu_scene/systems.rs](../../crates/engine-render-core/src/gpu_scene/systems.rs) · [gpu_scene/instances.rs](../../crates/engine-render-core/src/gpu_scene/instances.rs) · [gpu_scene/surfaces.rs](../../crates/engine-render-core/src/gpu_scene/surfaces.rs) · [rdg.rs](../../crates/engine-render-core/src/rdg.rs) · [rdg/plan.rs](../../crates/engine-render-core/src/rdg/plan.rs) · [rdg/batches.rs](../../crates/engine-render-core/src/rdg/batches.rs) · [rdg/lower.rs](../../crates/engine-render-core/src/rdg/lower.rs) · [rdg/capture.rs](../../crates/engine-render-core/src/rdg/capture.rs) · [paging.rs](../../crates/engine-render-core/src/paging.rs) · [geometry_streaming.rs](../../crates/engine-render-core/src/geometry_streaming.rs) · [virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs) · [ray_scene.rs](../../crates/engine-render-core/src/ray_scene.rs) · [cluster_templates.rs](../../crates/engine-render-core/src/cluster_templates.rs) · [layout.rs](../../crates/engine-render-core/src/layout.rs)
 
 ## 排查和验证
 

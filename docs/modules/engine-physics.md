@@ -1,6 +1,6 @@
 # engine-physics · 异步物理世界、碰撞与查询
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-physics/Cargo.toml) · [场景验证](../highpass.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-physics/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
@@ -14,6 +14,12 @@
 4. 查询无变化时复用已发布快照。旧缓冲独占、拓扑标记和原点相同时，比较可移动碰撞体的位置，只对变化的句柄更新查询树。还有读者、结构改变或原点切换时重建，旧 Arc 可继续用于查询。
 
 角色离开模拟范围时撤回胶囊及关联骨骼体。绑定拓扑变化时重建骨骼归属，平时使用角色活动变化和分区事件同步。尚在分批构建的分区仅在完整发布后发出物理事件。详见[角色活动集合](../world-ecs.md)。
+
+## 与 ECS 的同步点
+
+`PhysicsSimulation` 提交这一帧的输入，下一帧 `PhysicsReceive` 收回。`SceneQuery` 将可共享的查询结果与冲击强度发布为资源，`PhysicsWriteback` 校验实体代次并写回变换。`SceneQueries::source_frame` 可判断查询来自哪一帧，启动时查询可能尚未就绪。
+
+[PhysicsBindings](../../crates/engine-runtime/src/simulation/bodies.rs)合并进入和退出事件、`PhysicsProxyComponent` 的变更和移除、同一 ID 的资产修订以及延迟加载结果。暂停的刚体保留可恢复速度。重新绑定时同步依附的关节。角色等待支撑区的碰撞体出现在查询快照后再移动。排查掉落应同时核对分区驻留、物理提交帧和查询来源帧。
 
 ## 调用关系与源码
 

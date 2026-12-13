@@ -1,24 +1,24 @@
 # scene-shared · 日夜状态与场景灯光控制
 
-[运行手册索引](../modules.md) · [包清单](../../scenes/shared/Cargo.toml) · [场景验证](../highpass.md)
+[运行手册索引](../modules.md) · [包清单](../../scenes/shared/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
-`SceneLightRig` 是场景构建器交给 Studio 的日夜状态。它保存太阳、天空补光和可选局部灯的带代次句柄、时刻、周期和审计镜头。共享层不创建道路、角色或实体布局。
+`SceneClock` 是 Studio 与场景共用的时钟。它保存时刻、周期、录制时长换算与审计镜头，输出 `CelestialFrame`。太阳和补光实体由具体场景拥有。
 
 ## 执行顺序
 
-1. 调用 `update_day_night` 时优先使用指定小时。启用昼夜循环才按 dt 和周期推进时间，并回绕到一天。录像可先通过 `apply_video_duration` 单独设置周期。
-2. `sample_celestial` 从当前时刻得到太阳、月亮、主光方向、颜色和强度等 `CelestialFrame` 数据，供相机和灯光在同一帧使用。
-3. 根据方向更新主光世界旋转，再通过 `component_mut::<LightComponent>` 修改主光和补光。失效句柄不会取得可写灯光。局部灯按各自组别应用亮度系数。
-4. Studio 把天空结果传入摄像机和帧调度。快照按主投影光的标记选择方向光。点灯单独保留所属实体 ID，供检查器或渲染诊断使用。
+1. 清单构建器返回时钟。录像可调用 `apply_video_duration` 将周期设为录制秒数乘节奏系数，并按场景最短周期限制。
+2. 每帧调用 `publish_daylight`，指定时刻优先，否则在循环启用时根据 `dt` 和周期推进，按 24 小时回绕。
+3. `sample_celestial` 一次性求出太阳、月亮、主光方向、颜色、强度和相位。把结果插入或更新到 World 的 `CelestialFrame` 资源，同时返回同一份采样供相机使用。
+4. 场景系统按自己的标记查询灯光并提交变换和组件更新。Highpass 的 `Daylight` 在 `StreamingCommit` 与 `PreSimulation` 之间执行。之后的快照提取再选择主投影光。
 
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-core](engine-core.md)、[engine-world](engine-world.md) |
-| 上层使用者 | [scene-highpass](scene-highpass.md)、[citadel-studio](citadel-studio.md) |
+| 直接依赖 | [engine-world](engine-world.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[scene-highpass](scene-highpass.md) |
 
 [lib.rs](../../scenes/shared/src/lib.rs) · [day_night.rs](../../scenes/shared/src/day_night.rs)
 

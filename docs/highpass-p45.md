@@ -1,5 +1,7 @@
 # Highpass 与分区压力测试 · P4 和 P5
 
+> 本页保留双 ECS 重构前的验证记录。当前架构见[系统图](system-graphs.md)，最新测量及适用范围见[双 ECS 对照](dual-ecs-benchmark.md)。
+
 [世界与 ECS](world-ecs.md) · [场景包与二进制格式](scenes.md) · [Highpass 33 次记录](highpass-p45.csv) · [静态实体 12 次记录](partition-bench.csv)
 
 ## 测量方式

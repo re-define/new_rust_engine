@@ -1,10 +1,10 @@
 # render-denoise · 光照降噪与旁路
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-denoise/Cargo.toml) · [场景验证](../highpass.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/render-denoise/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
-`RelaxAtrousDenoiser` 实现 `DenoiserBackend`。它消费直接光、间接光、法线和可见性深度，向黑板登记的 `resolved_lighting` 写入供天空和雾合成读取的结果。
+`RelaxAtrousDenoiser` 以 `RelaxAtrous` 名称实现 `RenderSystem`，在间接光解析与大气合成之间运行。它消费直接光、间接光、法线和可见性深度，向黑板登记的 `resolved_lighting` 写入供天空和雾合成读取的结果。
 
 ## 执行顺序
 
@@ -12,6 +12,10 @@
 2. `DenoiseAtrousPass` 传入尺寸、模式与资源地址。空间滤波在邻域中检查深度和法线差异，降低跨前景与背景边界的错误混合，主要处理间接光。
 3. GI 探针历史和像素重投影由上游 GI 路径管理。这里的空间处理与后续 TAA 位于不同阶段。关掉 TAA 仍可单独测量光照阶段的帧间变化。
 4. 选择 `Off` 时需保持下游的输入契约。运行中切换 Off 和 RelaxAtrous 还要考虑历史的重新建立，尤其是相机切换或目标尺寸变化时。
+
+## 历史和依赖
+
+`GiFilter1`、`GiFilter2` 负责探针域，`RelaxAtrous` 负责屏幕域。旁路时仍需要一份可供 `Atmosphere` 读取的合成结果。替换 `RelaxAtrous` 时保留 `ResolvedLighting` 输出，并核对 GPU 图中的颜色、法线及可见性读写。定位运动残影应一起查看蒙皮切片、前一模型变换、GI 历史和 TAA 的拒绝条件。
 
 ## 调用关系与源码
 

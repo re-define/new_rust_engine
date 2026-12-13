@@ -1,6 +1,6 @@
 # engine-mover · 角色移动、扫掠与轨迹预测
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-mover/Cargo.toml) · [场景验证](../highpass.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-mover/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
@@ -15,12 +15,16 @@
 
 场景可通过 `AgentBehavior::background` 为后台角色实现低频计划。该回调接收冻结的脚底位置和模拟时间，不写入运动状态。恢复时用 `reset_frame` 重置插值并等待最新碰撞查询。详见[角色活动集合](../world-ecs.md)。
 
+## World 系统接入
+
+`NpcMover` 是[运行时节点](../../crates/engine-runtime/src/runtime/movement.rs)。它在 `AgentActivity`、`PhysicsBindings` 后执行，读取 `SceneQueries` 和本帧意图。每项作业只借用自己的 `MoverComponent` 与 `AgentController`，将结果交给统一写回。`Animation` 阶段可以读取本帧位置与移动状态，随后 `EvaluateAnimation` 消费片段请求和触发事件。物理世界仅接收角色的运动学目标，刚体积分留在后端。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-physics](engine-physics.md) |
-| 上层使用者 | [engine-uaf](engine-uaf.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[scene-highpass](scene-highpass.md) |
 
 [mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs)
 

@@ -15,13 +15,19 @@ git diff --check
 完整测试会创建设备，部分测试还会读取仓库资源。只修改任务调度、分区或模拟时，可以先运行较小的集合。
 
 ```powershell
-cargo test --locked -p engine-jobs -p engine-world -p engine-physics -p engine-mover -p engine-uaf
+cargo test --locked -p engine-core -p engine-jobs -p engine-world -p engine-physics -p engine-mover -p engine-uaf
 ```
+
+## 修改系统图或组件时
+
+- 先核对[系统边界](docs/system-graphs.md)。World 的只读任务显式声明结果和提交顺序，类型化组件任务遵守阶段可见性。新增跨帧输入必须标明所属帧，不能生成帧内反向依赖。
+- 改动组件存储时验证迁移、卸载、代次复用、过期游标和不可见构建。用 `cargo run --release --locked -p engine-world --example partition_bench -- 1000000 4 wcell mesh` 检查带渲染组件的整区生命周期。
+- 录制系统改动后导出默认和 VSM 两套 `--system-graphs`，对照 GPU 资源边、裁剪、实际队列与时间线。按[对照报告](docs/dual-ecs-benchmark.md)复测，分别报告 CPU 和端到端结果。
 
 ## 改变渲染行为时
 
 1. 将设备与着色器共同使用的布局放在 [layout.rs](crates/engine-render-core/src/layout.rs)。[构建脚本](crates/engine-render-core/build.rs) 生成 `OUT_DIR/engine_layout.slang`，并将该目录传给 Slang。新增入口点还需登记编译目标。
-2. 保持 Rust 和 Slang 的结构大小、对齐、数组长度、索引单位和间接参数偏移一致。新增 Pass 时在 RDG 中登记图像子资源、缓冲和访问类型。
+2. 保持 Rust 和 Slang 的结构大小、对齐、数组长度、索引单位和间接参数偏移一致。新增 GPU 系统时在 `GpuSystemGraph` 中登记图像子资源、缓冲、加速结构和访问类型。
 3. 构建 Release 后对比基线与改动。固定设备、分辨率、场景、人数、缓存状态和帧数。将带计时的样本与关闭计时的吞吐分别记录。见 [测量方法](docs/rendering.md)。
 
 安装 Khronos 验证层后，可以在一个临时 PowerShell 会话中启用同步验证。若加载器找不到验证层，设置 `VK_LAYER_PATH` 指向本机的层清单目录。
@@ -30,6 +36,7 @@ cargo test --locked -p engine-jobs -p engine-world -p engine-physics -p engine-m
 $env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
 $env:VK_LAYER_VALIDATE_SYNC = '1'
 cargo test --locked -p engine-rhi-vulkan -- --nocapture
+cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture
 cargo build --release --locked -p citadel-studio
 $studio = '.\target\release\citadel-studio.exe'
 New-Item -ItemType Directory -Force -Path target/measurements

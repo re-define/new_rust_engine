@@ -1,14 +1,48 @@
-# 渲染、流送与 GPU 分析
+# 渲染 ECS、资源池与 GPU 执行
 
 [首页](../README.md) · [模块索引](modules.md) · [验证命令](../CONTRIBUTING.md)
 
 ## 一帧如何到达 GPU
 
-1. [快照提取](../crates/engine-render-core/src/snapshot/extract.rs) 从世界提取相机、实例、光源、蒙皮矩阵与选择状态。`ExtractionCache` 的 `RenderWorld` 根据 ECS 变更游标和空间块版本维护静态页。快照持有只读页引用，渲染端按相机或场景原点换算坐标。可查阅[页生命周期](modules/engine-render-core.md)。检查实体变换、资源版本、块复用和相机相对坐标时，应同时检查缓存失效条件。
-2. [渲染线程](../crates/engine-runtime/src/render_thread.rs) 等待即将复用的帧槽，处理已完成的反馈，更新 GPU 场景并构建渲染图。交互和基准允许上一帧异步返回，视频与闪烁检查等待当前帧像素。
-3. [模块管线](../crates/engine-render-core/src/modules.rs) 建立几何可见性、材质、阴影、光照、降噪、天空与后处理工作。主几何通道写入可见性缓冲，构建 Hi-Z 后再检查先前被遮挡的对象。恢复阶段保留先前深度，随后更新下一帧使用的 Hi-Z。
-4. [RDG](../crates/engine-render-core/src/rdg.rs) 根据图像、mip 和缓冲访问生成同步与队列依赖。可并行的光照预计算可以与阴影并发。实际队列受设备队列族和调度结果影响。
-5. [RHI](../crates/engine-rhi-vulkan/src/rhi_thread.rs) 处理上传、主命令录制、队列提交与呈现。每个队列的每个帧槽按需分配独立批次资源，等待时间线后再复用。次级命令由独立工作线程录制，失败会传回整帧。
+[World](world-ecs.md) 只在 `ExtractSnapshot` 发布可见状态。渲染 ECS 具有独立的数据布局、生命周期和调度器。需要核对具体帧的读写、裁剪和队列时，先导出[两张系统图](system-graphs.md)。
+
+```mermaid
+flowchart TD
+    A[RenderSnapshot] --> B[几何与表面绑定]
+    A --> C[灯光和蒙皮上传]
+    B --> D[InstanceSync 与相机常量]
+    C --> D
+    D --> E[场景表与页上传]
+    D --> F[可选光追加速结构]
+    E --> G[可见性与材质分桶]
+    G --> H[虚拟阴影或光追阴影]
+    F --> H
+    G --> I[天空、GTAO 与光网格]
+    H --> J[直接光与间接光]
+    I --> J
+    J --> K[降噪、雾、粒子和后处理]
+    K --> L[输出和反馈拷贝]
+    L --> M[GPU 系统编译与 RHI 批次]
+```
+
+### 数据如何跨线程
+
+1. [`ExtractionCache`](../crates/engine-render-core/src/snapshot/extract.rs) 按世界身份、组件游标和资产修订刷新渲染投影。静态块持有 `Arc<RenderColumns>`，动态页指向可回收缓冲区中的范围。`FrameColumn` 的稀疏索引会检查完整代次，用于绑定显示变换和前后帧蒙皮切片。
+2. [`RenderScene::instance_batches`](../crates/engine-render-core/src/snapshot.rs) 返回 [`RenderView`](../crates/engine-render-core/src/snapshot/columns.rs)。每个批次的 `entities`、`geometry`、`surfaces`、`transforms`、`bounds` 和 `skins` 以相同行号对齐，静态页可省略 `history`。`instances()` 提供逐行借用视图。灯光有独立实体序列和 GPU 数据，骨骼矩阵按切片索引。
+3. [渲染线程](../crates/engine-runtime/src/render_thread.rs) 等待可复用槽位的时间线。[帧系统](../crates/engine-render-core/src/systems.rs) 先收反馈和资产变更，再更新几何池、材质池、蒙皮、灯光、实例、视图常量、上传和可选的 TLAS。必需场景表先于可延后的页上传占用暂存空间。
+4. `BindTargets` 注册这一帧的图像与黑板。由[默认工厂](../crates/engine-runtime/src/render_systems.rs)装配的功能系统按依赖记录 GPU 工作。`FrameOutput` 标出呈现或离屏输出、历史与反馈回读等外部使用。
+5. [`GpuSystemGraph`](../crates/engine-render-core/src/rdg.rs) 以单次绘制范围、计算调度、拷贝、清零或加速结构构建为节点。编译器按图像 mip 和缓冲区建立访问关系，反向裁去无消费者的工作，约束临时内存别名交接，再决定异步计算的批次、等待和屏障。批次可行性不足时回退到图形队列。
+6. [RHI](../crates/engine-rhi-vulkan/src/rhi_thread.rs) 执行上传和主命令缓冲的组装、队列提交、呈现或回读。每个队列的帧槽按需分配批次资源，等待时间线后复用。渲染工作池可以录制二级命令，失败会传回整帧。
+
+### 实例与可见性
+
+[实例分配器](../crates/engine-render-core/src/gpu_scene/instances.rs) 按本帧已解析的实体总数确定连续区间。先标记区间内的幸存者，再把新实体及超出新区间的旧实例填入空位。旧值按目标槽比较，只上传变化的记录。一次换区可以整批替换同等数量的实例。跨帧运动标识来自带代次的实体 ID。GPU 槽可以移动，插件不能把它存为持久身份。
+
+单帧最多 131,072 个有效实例、4,096 个传统绘制批次。超限、重复身份或同索引交叠代次会报错。蒙皮矩阵容量为 262,144，前一模型变换容量为 16,384。缺少可用的历史记录时拒绝相应的运动历史。`GPUScene+SVT` 中的更新数和总数都按全部有效实例逐帧统计。
+
+[几何系统](../crates/render-geometry/src/schedule.rs) 先处理实例补丁和计数清零。传统网格做视锥与上一帧遮挡测试，簇路径依次生成根、遍历 BVH、筛选几何簇并按深度排列体素砖。硬件和两类软件光栅写入同一 Vis64。`HiZMid` 用当前可见结果建金字塔，恢复阶段只复查此前被延后的候选，`HiZFinal` 留给下一帧。每一级对应独立 GPU 名称。无可绘制对象时仍清理必要目标并发布空历史。
+
+[材质系统](../crates/render-material/src/lib.rs) 清理元数据和虚拟纹理反馈，按像素统计分桶，前缀分配后散射到连续列表。PBR、Toon、Foliage、Water、Emitter 和 Terrain 各自记录一次间接调度。着色模型共享可见性索引，写入 GBuffer、运动向量及纹理反馈。
 
 当前间接参数表支持最多 8 层 BVH，节点级遮挡只在恢复队列能遍历到底的层级启用。若导入数据超出层数，构图会报错。扩容时需要同时更新 [间接参数布局](../crates/engine-render-core/src/snapshot.rs)、着色器中的字偏移和 Pass 名称，并验证各段不重叠。
 
@@ -52,15 +86,61 @@
 
 [光追场景](../crates/engine-render-core/src/ray_scene.rs) 从投影实体创建相机相对的 TLAS。静态实例共享网格 BLAS，组合件按零件及骨骼变换放置。蒙皮角色按帧槽保留模板、地址及工作区，网格序列不变时只更新姿态，重新实例化 CLAS 并构建 BLAS。主方向光和体积雾使用同一 TLAS。启用光追时，VSM 页生成与阴影几何反馈停用。`auto` 遇到不支持的设备或 `--shadow-job-limit` 压测时选择 VSM。强制 `mega` 要求 `VK_NV_cluster_acceleration_structure`、`VK_KHR_acceleration_structure` 和 `VK_KHR_ray_query`，缺失时返回错误。
 
-光追按原网格重新分簇，与光栅当前的 DAG 细节层级独立。静态 BLAS 随场景缓存驻留，尚无按页淘汰。风动画植被的非组合网格使用静态姿态，三角形按不透明处理，镂空叶片、风摆和体素代理周边可能与光栅轮廓不一致。比较两条路径时应同时记录显存和 GPU 时间。
+光追按原网格重新分簇，与光栅当前的 DAG 细节层级独立。静态 BLAS 跟随网格缓存生命周期，网格变更或淘汰时失效。光追数据仍按网格构建，未细分到流式几何页。风动画植被的非组合网格使用静态姿态，三角形按不透明处理，镂空叶片、风摆和体素代理周边可能与光栅轮廓不一致。比较两条路径时应同时记录显存和 GPU 时间。
 
-### 增加或替换模块
+### 增加或替换系统
 
-`EngineConfig.pipeline` 接收返回 `ModularRenderPipeline` 的工厂函数。可从 [默认工厂](../crates/engine-runtime/src/render_thread.rs) 取得管线，替换 `shadow_algorithms`、`lighting_algorithms` 或 `effect_modules` 中的实现。光照先写入直接光和环境光，随后 `Gi12` 叠加多次反弹，降噪完成后再合成天空、雾和粒子。自定义阴影模块需要光追场景时应让 `uses_ray_scene()` 返回 `true`。只使用传统几何时选择 `ShadowMode::Vsm`。
+`EngineConfig.pipeline` 接收返回 `RenderSystemGraph` 的工厂。用 `engine_runtime::default_render_systems()` 取得标准组合，然后 `replace` 一个具体功能节点，或 `add` 新的命名系统。工厂、访问声明和运行边界的示例见[系统图指南](system-graphs.md)。光追场景的主要消费者通过 `uses_ray_scene()` 声明需求，支持可选光追的节点按当前 TLAS 是否可用选路。
 
-[WorldScatter 和 ParticleSystem](../crates/render-effects/src/particles.rs) 通过 `RenderBlackboard` 的 `PcgPoints` 交换点集。每点为 12 字节世界坐标和 4 字节种子，默认覆盖相机附近 13³ 个边长 4 米的单元。点由单元坐标确定，移动相机时重叠单元保持稳定。替换点源时在粒子模块前写入同类型数据。粒子按时间解析求值，通过可见性缓冲做深度测试，定点原子累加后写回 HDR。没有消费者的点生成会由 RDG 裁剪。场景内地形散布可单独实现 [PointPattern](../crates/engine-procgen/src/biome.rs)，复用高度、坡度、海岸距离和间距筛选。
+| 功能 | 影响范围和典型替换点 |
+| --- | --- |
+| 直接光 | `LightGrid`、`DirectLighting` 各自独立。天空 LUT 和 GTAO 也有自己的节点。`MegaLightsDirect` 是具体 GPU 指令名 |
+| 间接光 | `GiPrepare`、`GiClear`、`GiTrace`、`GiFilter1`、`GiFilter2`、`GiResolve` 共享 `GiResources`。关闭降噪时跳过两级滤波 |
+| 阴影 | `RayShadow` 和 13 个 VSM 节点按能力和配置启用。近远光栅分开，正常裁剪、检查、重试和重试后检查各有自己的时间戳 |
+| 大气 | `FogInject`、`FogIntegrate`、`Atmosphere` 分别完成体积注入、积分与天空合成。注入只声明当前路径所用的阴影资源 |
+| 特效 | `WorldScatter` 发布点集，`ParticleClear`、`ParticleSplat`、`ParticleComposite` 经 `ParticleEnergy` 传递屏幕能量 |
+| 后处理 | `TaaResolve`、曝光直方图、曝光适应、Bloom 各级下采样和上采样、`Tonemap` 按实际目标尺寸运行 |
+
+[点生成与粒子](../crates/render-effects/src/particles.rs) 用 `PcgPoints` 交换世界坐标和种子，每点 16 字节。默认覆盖相机附近 13³ 个边长 4 米的单元。点由单元坐标确定，移动相机时重叠单元保持稳定。替换点源时在粒子系统前写同类型数据。粒子按时间解析求值，经可见性缓冲做深度测试，定点原子累加后写回 HDR。没有消费者的点生成会被裁剪。场景内地形散布可单独实现 [PointPattern](../crates/engine-procgen/src/biome.rs)。
 
 在 CSV 中查找 `MegaGeometryCompileTemplates`、`MegaGeometryInstantiateCLAS`、`MegaGeometryBuildBLAS`、`MegaGeometryBuildTLAS`、`MegaGeometryRayShadows`、`MegaLightsDirect`、`Gi12TraceProbes`、`Gi12Filter1`、`Gi12Filter2`、`Gi12Resolve` 和 `ParticleComposite`。基准预热期间完成的首次编译可能不在统计区间内。固定相机检查光照噪声时先指定 `--particles off`，避免粒子的实际运动影响像素差。
+
+## 几何包围体与运动连续性
+
+[包围体池](../crates/engine-render-core/src/snapshot/extract/geometry.rs)按网格或装配件的类型化资产 ID 共享局部包围球。发布绑定时获取槽号，移除最后一份绑定时归还。动态实例只按整数索引查找局部球并变换到世界坐标。装配件保存子网格依赖，任意子件重载时重新组合包围体。静态块只在相关键变化时失效。
+
+同一 ID 的几何重载会让本帧受影响的实例拒绝旧运动向量。旁边未变的网格可以继续使用历史。若世界发生切换或丢失了删除记录，整份投影会重建并拒绝一帧历史。首次切换时需要保留逐行的历史有效标记，因此这一帧暂用动态列，下一帧再转为可共享静态页。已经交付的快照独立拥有自己的值。
+
+## 共享材质和贴图
+
+实体的 `MaterialComponent` 指向基础材质。给同一组实体插入相同的 `MaterialInstanceComponent` 和 `TextureOverrideComponent` 就能共享一份变体。仅改变颜色使用 `TintComponent`，不会分配额外材质槽。下例假设实体已有基础材质，传入的纹理句柄来自当前资产表。
+
+```rust
+use engine_assets::{AssetRegistry, MaterialParameters, TextureAsset, TextureBinding, TextureSet};
+use engine_core::{AssetHandle, EntityId};
+use engine_world::{MaterialInstanceComponent, TextureOverrideComponent, World};
+
+fn wet_stone(world: &mut World, assets: &AssetRegistry, ids: &[EntityId],
+             albedo: AssetHandle<TextureAsset>) {
+    let wet = assets.insert_named("stone/wet", MaterialParameters {
+        roughness: Some(0.18), ..Default::default()
+    });
+    let set = assets.insert_named("stone/surface", TextureSet {
+        albedo: TextureBinding::Bind(albedo), ..Default::default()
+    });
+    for &id in ids {
+        world.insert_bundle(id, (
+            MaterialInstanceComponent(wet.id),
+            TextureOverrideComponent(set.id),
+        ));
+    }
+}
+```
+
+- [资产表](../crates/engine-assets/src/registry.rs)按类型记录修订。调用 `insert_with_id` 在原 ID 上替换参数、纹理集、材质或纹理，所有使用者都会看到更新。只想改动少数实例时应给它们另一组 ID。超出变更日志窗口的消费者会重新核对全部绑定。
+- [材质键](../crates/engine-assets/src/material.rs)由基础材质、参数和纹理集三个 ID 组成。先应用可选的标量和颜色，再对底色、法线、ORM、调色板和三个细节槽分别执行 `Inherit`、`Clear` 或 `Bind`。同一纹理被当作颜色和法线使用时会形成两个用途相关的缓存项。
+- [表面池](../crates/engine-render-core/src/gpu_scene/surfaces.rs)共 1,024 个槽，0 为默认值。装配件持有的材质会被保留。普通条目从最后一次使用起保温两个在飞帧，容量紧张时可提前复用未被本帧引用的槽。若同时使用的绑定耗尽表，返回错误。引用归零后按 GPU 时间线回收相应纹理页和表范围。
+- 几何绑定也参与修订。更换网格会更新受影响的实例、光追加速结构和投影缓存。VSM 比较实体代次、几何版本及变换等投影状态。仅因压紧数组而改变密集槽号时，静止投影物保留阴影缓存。
 
 ## 三类页分别跟踪什么
 
@@ -81,8 +161,8 @@
 ```powershell
 $studio = '.\target\release\citadel-studio.exe'
 New-Item -ItemType Directory -Force -Path target/measurements
-& $studio --scene highpass --benchmark 360 --gpu-profile target/measurements/isolated.csv
-& $studio --scene highpass --benchmark 360 --gpu-profile target/measurements/overlap.csv --gpu-overlap
+& $studio --scene highpass --benchmark 360 --shadows vsm --gpu-profile target/measurements/isolated.csv
+& $studio --scene highpass --benchmark 360 --shadows vsm --gpu-profile target/measurements/overlap.csv --gpu-overlap
 & $studio --scene highpass --benchmark 360
 Import-Csv target/measurements/isolated.csv |
     Where-Object { $_.pass -eq 'ShadowCullClipmapsAndHorizon' } |

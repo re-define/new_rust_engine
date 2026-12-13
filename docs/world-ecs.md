@@ -1,106 +1,102 @@
-# 世界分区与 ECS
+# World ECS、流式驻留与快照
 
-[首页](../README.md) · [模块索引](modules.md) · [Highpass 验收](highpass.md)
+[双系统图](system-graphs.md) · [场景包与分区格式](scenes.md) · [渲染 ECS](rendering.md) · [Highpass 实测](dual-ecs-benchmark.md)
 
-## 从一个角色理解存储边界
+## 从一次换区理解内存布局
 
-游戏线程持有 `World`，场景通过 `SceneBuilder::world()` 和 `systems()` 注册数据、资源和行为。模拟过程中只保留完整 `EntityId`。带代次的 ID 仅在所属 World 内有效。异步作业、变更游标和长期缓存还需保存 `world_id()`，切换世界时重建。
+当镜头穿过 Highpass 的拱门时，远侧的树木可能整批退出，角色仍在路上移动。空间索引按地理位置组织，常用系统按组件组合访问连续列，二者通过同一份带代次的实体句柄连接。角色跨越地理边界时，控制器和动画状态可以保持原位。
 
-| 模块 | 负责的数据与边界 |
+| 所有者 | 数据和职责 |
 | --- | --- |
-| [EntityRegistry](../crates/engine-world/src/world/registry.rs) | 一次代次检查定位空间块行和可选的原型表行。`location(id)` 返回只读定位，`archetype_row()` 对空签名返回 `None`。 |
-| [SpatialStore](../crates/engine-world/src/world/spatial.rs) | 管理 64 KiB SoA 块、常驻层双精度位置、脏迁移和块槽位。空间分区和 ECS 的分块任务使用各自的行序。 |
-| [WorldPartition](../crates/engine-world/src/world/partition.rs) | 管理分区来源、窗口索引、异步准备队列、额外模拟中心，以及已从原区迁出的对象。 |
-| [Components](../crates/engine-world/src/ecs/archetype.rs) | 可选类型集合对应原型表，包含密排的值列和变更时间。World 资源按类型独立保存，每种类型在本世界只有一个资源实例。 |
-| [Relations 与 Activity](../crates/engine-world/src/world.rs) | 前者管理层级、名称、骨骼挂接和组合体绑定，后者统计实体与植被并记录物理激活事件。 |
+| [EntityRegistry](../crates/engine-world/src/world/registry.rs) | 先验证 `EntityId.index + generation`。`World::location` 定位空间块行，`archetype_row()` 返回可选的原型、页和行。跨世界缓存还要核对 `world_id()` |
+| [SpatialStore](../crates/engine-world/src/world/spatial.rs) | 一个 64 KiB [空间块](../crates/engine-world/src/block_soa.rs) 包含 736 行 ID、空间和模拟标签、局部变换、包围球。常驻实体保留双精度位置，分区实体以单元原点还原世界位置 |
+| [Archetype](../crates/engine-world/src/ecs/pages.rs) | 同一组件签名共享布局，每个类型在页内单独连续排列。单元作者数据按坐标拥有页，运行时实体使用公共页池。无扩展组件的实体可以只占空间行 |
+| [WorldPartition](../crates/engine-world/src/world/partition.rs) | 管理来源、空间窗口、异步任务、正在构建的层、激活与退出，以及从作者层迁出并继续存活的实体 |
+| [World 资源](../crates/engine-world/src/ecs.rs) | 一个类型在当前 World 有一个值，如 `SceneQueries`。访问资源和访问同名实体组件属于不同的依赖 |
 
-通过 `config()`、`chunk()`、`arena()` 和 `name()` 读取配置与空间数据。写入经过 `set_world_transform`、`set_tags`、`attach`、`detach` 和 `set_bone_attachment`。重挂接时检查环，拒绝后保留旧层级。更换父级、解绑或退役父级时清除失效的骨骼挂接。
+每种签名按类型排序，同一签名的页共享一份只读目录。每页把各列元数据紧密排放，读取宽签名时可对目录二分查找。分区发布时将暂存目录换成世界内的共享目录。
 
-| 操作 | 必须变化的内容 | 保留的内容 |
-| --- | --- | --- |
-| 跨越空间边界及迟滞带 | 迁移块行、修正被交换行及注册表 | 完整 ID 和可选组件 |
-| 添加或删除一种组件 | 转移原型表中的共有列，回填换行索引 | 空间块、变换、实体代次 |
-| 替换已有值 | 直接写入列中的原位置 | 两种行索引 |
-| 暂停 NPC | 关闭模拟标记、撤销碰撞体 | 控制器、动画实例、最后显示姿态 |
-| 销毁实体 | 退役编号、清空组件、解除关系和发出退出事件 | 下次复用编号时用新代次 |
+每种签名用 `EntityId`、各列值和变更时间戳的大小估算行数。以 32 KiB 为目标，取不超过估算值的 2 的幂，范围 1 到 512 行。同一所有者的第一页按需增长，写满后追加的整页一次预留所有列，减少反复扩容。32 KiB 是逻辑预算，列容器、掩码及组件持有的堆内存另计。每个签名最多保留 8 个空页的列存储以供复用。`component_page_stats()` 返回行数、活跃行数、运行时页、单元页及缓存页。
 
-## 批量结构变更与查询
+- **进入**。视图、预测视点和模拟中心给出目标驻留状态。后台读取、校验和准备数据。大层按帧预算构建，预留的 ID 在发布前保持不可用，暂存组件也不会被查询命中。完成后同步发布空间位置、组件页和物理事件，取消时回收预留资源。
+- **切换**。`ProxyOnly` 使用代理，`LoadedDormant` 保留细节和显示姿态，`ActiveSim` 允许模拟。激活掩码允许同一页部分行休眠。改变活跃状态不会制造新原型。
+- **移动**。标为可移动的实体在变换更新时进入脏迁移集合。越过边界和迟滞带后迁移空间行并修复被交换的行。作者实体离开源单元后，其组件转入运行时页，来源记录防止回载时生成副本。普通运行时角色跨区时只更新空间归属。
+- **退出**。整层移除时先释放该层拥有的组件页，逐个退役实体代次和关系并发送退出事件。父子层级使用双向兄弟链，删除单个子节点时直接改写相邻链接，移除父节点只需走一遍其直接子节点。单独删除用页内末行补位。失效 ID 不会命中后续复用该索引的对象。`Unloaded` 仍然保留可重载的蓝图或文件来源。
 
-[Bundle](../crates/engine-world/src/ecs/bundle.rs) 支持 1 到 6 个不同组件类型的元组。`insert_bundle_batch` 先排除失效句柄，按源签名求目标并预留容量。每个实体直接迁往最终原型，保留共有列的时间戳，再写入元组。重复 ID 按输入顺序覆盖，返回值计有效条目。`insert_batch` 使用单元素元组。`spawn_batch` 遇到空间分配失败会销毁本批已创建的实体。已有实体的修改和已经产生的生命周期事件不会整体回滚。
+## 场景代码和组件
 
-`query_batches` 通过类型到表的索引取得对齐切片。`query2`、`query3` 与类型化系统缓存匹配表号。首次从最短类型索引筛选，创建新签名时清空计划，包括此前未命中的查询。缓存只存表号，迁移和交换删除后重新借用当前切片。行号只在没有结构变化的借用期间有效。
+`EntitySpawnDesc`、JSON 和 `.wcell` 是输入格式。[生成逻辑](../crates/engine-world/src/ecs/presentation.rs)按最终签名一次写入目标页。`VISIBLE`、`CAST_SHADOW`、`CLUSTER_LOD` 在创建时转换为渲染组件。运行中通过以下组件更改显示，`World::set_tags` 用于空间和模拟状态。
 
-### 增量消费者
+| 组件 | 作用 |
+| --- | --- |
+| `MeshComponent` 或 `AssemblyComponent` | 网格或组合体的资产 ID。创建时有效的组合体优先。运行中切换类型需移除旧的几何绑定 |
+| `ClusterGeometryComponent` | `GeometryMode::Auto`、`Traditional`、`ClusterLod` 和是否允许体素后备表示。网格资格及设备能力仍参与最终选择 |
+| `MaterialComponent`、`MaterialInstanceComponent`、`TextureOverrideComponent` | 分别保存基础材质、参数集和纹理集的 ID。单个实例的乘色放在 `TintComponent` |
+| `VisibilityComponent`、`ShadowComponent` | 显示与投影策略独立。缺省投影关闭，单独关闭显示时写 `VisibilityComponent(false)` |
+| `SkeletonComponent`、`SkinComponent` | 骨架资产和姿态来源可以不同。衣物、装备可共享另一实体的骨骼矩阵切片 |
+| `BoneSocketAttachment`、`AgentPart` | 挂点和生命周期关系。用 `set_bone_attachment` 同步更新层级。随角色退役的外观需要显式 `AgentPart(owner)` |
+| `LightComponent`、`NameComponent`、`PhysicsProxyComponent` | 独立灯光、名称和流式碰撞代理。给网格添加名字无需复制几何资产 |
 
-[变更追踪](../crates/engine-world/src/ecs/changes.rs) 使用世界内单调递增的 `u64` 时钟，独立于画面帧号。`component_ticks::<T>(id)` 给出首次添加与最后修改时刻。`query_added` 和 `query_changed` 只返回仍存在且时间严格晚于游标的行，先跳过没有更新的列。替换已有值只更新修改时刻。可变借用保守地记作写访问，按表借用时会标记所有被借用的行，初筛后仍可比较实际值。
+### 添加一个按页运行的场景系统
 
-每个消费者独立保存世界编号和最后一次成功处理的 `change_tick()`。先处理 `removed_since::<T>(tick)`，再处理 `query_changed::<T>(tick)`，最后推进自己的游标。这保证同一轮删除再添加能取到新值。每种类型保留最近 4096 条移除事件，包括退役实体。返回 `None` 时要丢弃旧投影并从当前全量恢复。切换世界也要重建。内存开销包括每个可选组件值 16 字节时间戳，以及类型索引和移除记录。
-
-## 在场景包中添加一个系统
+在 `scenes/<name>/src/` 定义自己的组件和行为。这里以脉冲标记驱动已有的实例颜色。调用者为需要更新的实体插入 `Pulse` 和 `TintComponent` 即可。
 
 ```rust
-use engine_render_core::RenderComponent;
 use engine_runtime::scene::SceneBuilder;
-struct Fade(f32);
+use engine_world::{Phase, TintComponent};
 
-fn install(scene: &mut SceneBuilder<'_>) {
-    scene.systems().add_write::<Fade>(|_, fade, ctx, _| {
-        fade.0 = (fade.0 + ctx.dt).min(1.0);
+struct Pulse { speed: f32 }
+
+fn register(scene: &mut SceneBuilder<'_>) {
+    let schedule = scene.systems();
+    let id = schedule.add_with::<TintComponent, Pulse>(|_, tint, pulse, ctx, _| {
+        let t = ctx.frame as f32 * pulse.speed;
+        tint.0[0] = 0.7 + 0.3 * t.sin();
     });
-    scene.systems().add_with::<RenderComponent, Fade>(|_, draw, fade, _, _| {
-        draw.tint = Some([fade.0, fade.0, fade.0, 1.0]);
-    });
+    schedule.set_name(id, "PulseTint");
+    schedule.set_phase(id, Phase::PreSimulation);
 }
 ```
 
-例如给灯笼调用 `scene.world().insert_bundle(id, (Fade(0.0), RenderComponent::default()))`。两个类型共存时才会进入第二个系统。Highpass 的实际例子见[吊灯构建](../scenes/highpass/src/lib.rs)。
+`Send + Sync + 'static` 的类型自动符合组件约束。`add_read` 和 `add_write` 操作一列，`add_with` 同时读另一列，`add_with_resource` 读取全局资源，`add_resource_mut` 更新资源。`add` 接收独占 World。跨引擎节点插入只读查询和延迟命令可用 `scene.world_graph().add`，示例见[系统图](system-graphs.md)。
 
-### 系统图与提交点
+[Schedule](../crates/engine-world/src/ecs/schedule.rs) 默认使用 `PreSimulation`。该阶段以及 `FixedSimulation` 和 `Animation` 默认只遍历活跃行，`set_active_only` 可以覆盖。一个执行批次有多个页任务且总行数达到 256 时可分配给工作池。不同系统和同一系统的不同页都能并行。无论实际执行顺序如何，列写入在后续批次可见，结构命令在阶段末按依赖批次、声明、页和行的顺序提交。若下游必须看到新组件，把它放在下一阶段。`after` 不会提前提交结构命令。
 
-[Schedule](../crates/engine-world/src/ecs/schedule.rs) 从 `add_read`、`add_write`、`add_with` 的回调类型推导列访问。`World::insert_resource` 放入世界资源，`add_with_resource::<A, R>` 写组件 A 并读资源 R，`add_resource_mut::<R>` 独占写资源 R 一次。资源与同类型组件分别检查，缺少必需资源时该组返回错误。需要任意世界访问的 `add` 或 `SceneBuilder::add_system` 单独执行。
+## 批量操作和变更游标
 
-注册返回 `SystemId`。`set_phase(id, Phase::Animation)` 选择阶段，默认 `PreSimulation`。`after(consumer, producer)` 添加显式前驱。同阶段的读写、写读、写写冲突按注册顺序连边，只读访问可共享。`validate()` 可在构建完成后检查循环和反向跨阶段依赖。执行前按拓扑分组并缓存，增改系统或依赖时重新编译。`stage_count()` 统计各阶段的执行组总数。
+按组件类型扫描全部行时使用 `query_batches`。若调用者已经有一批角色 ID，`let mut read = world.column_reader::<MoverComponent>()` 返回只读查询函数。连续的 `read(id)` 会复用上次命中的页切片。每次先检查实体代次，换签名或跨页时重新定位。函数持有 World 的共享借用，批量读完再写回。角色激活、移动和姿态发布都用这条路径。
 
-工作池可同时调度无冲突系统。每张匹配表按 256 行拆分，单个大系统也能利用多核。小批次走串行路径。每个任务拥有独立的 `Commands`，合并顺序固定为系统注册顺序、原型表顺序和分块内行序。直接写列在后续执行组可见。生成、销毁和通过命令发出的结构变更在当前阶段末可见。若下游必须看见命令效果，将它安排到后续阶段。`after` 仅约束执行，不提前提交。分配出错时已经执行的命令保留，剩余命令丢弃。
+- `insert_batch` 和 `insert_bundle_batch` 按目标签名迁移，保留未变组件的时间戳。元组支持 1 到 6 个不同类型。重复输入按顺序覆盖，失效 ID 跳过。`spawn_batch` 遇到空间分配失败会销毁本批已创建的实体。命令队列失败时已执行编辑保留，尚未执行的命令丢弃。
+- `query_batches` 借用对齐的数据切片。`query`、`query2`、`query3` 遍历匹配原型，`query_active` 过滤休眠行。缓存的是匹配表号，结构变更后重新借用当前页。请勿跨帧保存行号、指针或 GPU 槽号。
+- [`select_mut` 和 `select_pair_mut`](../crates/engine-world/src/ecs/select.rs) 适用于稀疏角色集合。先按原型、页、行排列，然后分离可变借用。结果恢复调用者顺序，缺失或已回收的行产生 `None`，重复可变访问同一个活实体会报错。
+- 每个消费者保存自己的 `(world_id, change_tick)`。[变更追踪](../crates/engine-world/src/ecs/changes.rs) 用类型及页上的时间上界和掩码跳过冷数据，再用行时间戳精确筛选。`query_added`、`query_changed` 只返回时间严格晚于游标且仍存在的行。借用可变列会保守地标记写入。
+- `removed_since::<T>` 每类最多保留 4,096 条删除记录。整页删除共享同一个时间戳，若这个时间戳自身就放不下，整组丢弃并记录失效边界。`Some` 可迭代，`None` 表示消费者已经错过删除，需要重建投影。只在成功处理完当前批次后推进游标。资产注册表有独立修订号。
 
-`Schedule::run` 和 `run_parallel` 各顺序经过所有阶段一次。实际引擎逐阶段调用 `run_phase`，固定步由运行时累积时间。物理线程、Mover 和 UAF 保留各自的工作池或任务接口。详见[帧阶段表](modules/engine-runtime.md)。
+## 角色、物理与动画
 
-## 一帧内谁写变换
+`NpcAgent` 提供角色初始化数据。`SceneBuilder::add_agent` 在构造时保留注册顺序，运行时可用 `EngineRuntime::add_agent`。在 `Commands::spawn` 的初始化回调中用 `agent.install(world)`，在只读任务中可用 `agent.enqueue(commands)` 绑定已发布的带代次实体。`.wcell` 保存场景数据，Rust 行为由场景系统在发布后装配。要让角色在本帧移动，最迟在 `AgentActivity` 前完成提交。
 
-1. [Runtime](../crates/engine-runtime/src/runtime.rs) 收取上一份物理输出。模拟位置写回 World，显示插值进入临时表。
-2. [分区](../crates/engine-world/src/world/partition.rs) 先处理脏迁移，再按最近模拟中心和当前、预测视点决定目标。已驻留集合也进入候选，确保大跳转能卸载旧区域。
-3. 提交场景系统后，`AgentSets` 按需修复池下标，`AgentActivity` 统一角色、物理和动画启停。`AgentPart` 标记随角色销毁的外观实体。普通父子链接只表示关系。
-4. `BodyBindings` 汇总进入、离开和资产重试。未到达查询快照的新碰撞层会阻止角色提前迈步。Mover 更新根位置，物理后端接收运动学目标。
-5. UAF 求值后，`BoneCollider` 根据源姿态更新运动学骨骼或驱动动力学关节。混合结果写显示矩阵。完成后再迁移当帧移动实体、发送物理包并提取快照。
+1. `PhysicsReceive` 收回上一帧输出。`SceneQuery` 发布只读空间查询和按实体归并的冲量，`PhysicsWriteback` 写回刚体及显示插值。
+2. `WorldStreaming` 更新驻留。`StreamingCommit` 可为新实体装配游戏组件。`FixedSimulation` 的场景逻辑以 60 Hz 累积，每帧最多补 4 步。
+3. `AgentActivity` 维护稳定 ID 工作表。优先复查活动角色、跨距离带的休眠角色、策略和驻留变化。`AgentPolicy` 控制启停及非关键姿态频率。后台行为以约 0.25 秒为间隔，休眠实体可初始化一次显示姿态。
+4. `PhysicsBindings` 汇合单元事件、碰撞代理变更、延迟资产和骨骼碰撞体。`NpcMover` 用查询结果控制根运动、跳跃、翻越及运动学胶囊。支撑层尚未进入查询快照时暂停移动。刚体求解独立进行。
+5. `EvaluateAnimation` 使用 `MoverComponent` 的运动结果、命中和过渡状态，在 `UafInstance` 列上运行[动画图](uaf.md)。关键状态和投影高度大于 48 像素的角色逐帧更新，其他角色按高度选择 30 或 15 Hz 的基础频率。
+6. `PhysicalPose` 处理骨骼物理和显示矩阵，`PhysicsSimulation` 提交本帧物理输入。骨骼挂点、晚期变换、迁移及快照提取可与求解重叠。`engine.agent(id)`、`engine.npcs()` 和 `engine.agent_ids()` 提供当前视图。
 
-## 人群更新与快照复用
+## 快照边界
 
-[AgentSets](../crates/engine-runtime/src/simulation/agents.rs) 在模拟前维护角色池的有序工作列表。首次建立、池长度变化、角色退役或移除日志溢出时修复槽号和外观归属。平时只复查正在模拟的角色、改变策略的角色、收到物理活动通知的角色和跨越距离带的休眠角色。休眠索引使用 XZ 网格和冻结时的位置。模拟中心移动时先检查格子与距离，瞬移时还检查旧后台集合。`checked` 只统计进入 ECS 复查的数量。
+[`ExtractionCache`](../crates/engine-render-core/src/snapshot.rs) 持有显示覆盖和增量投影。`RenderWorld` 根据变更游标更新绑定，网格和组合体通过资产到块的反向索引失效。静态块共享不可变页，动态行写入可回收列。交换世界、代次复用、几何或姿态来源变化要切断旧历史，单独修改颜色和投影开关保留运动历史。瞬移时可显式调用 `invalidate_motion(id)`。
 
-| 活动状态 | Mover 与物理 | 动画及行为 |
-| --- | --- | --- |
-| Active | 等待支撑碰撞快照就绪后正常移动，胶囊和骨骼体激活 | 逐帧姿态或等待可用的查询数据 |
-| Reduced | 与 Active 相同 | 投影高度和 `AgentPolicy.max_pose_hz` 限制姿态求值，过渡和关键动作可立即刷新。每帧仍执行图更新与插值。 |
-| Background | 保留位置和速度，撤销碰撞体 | 在预取范围内按模拟时间约 4 Hz 调用 `AgentBehavior::background`。默认空操作，游戏可在行为对象中更新计划。 |
-| Dormant | 撤销碰撞体 | 超出范围或 `enabled=false`，冻结姿态与行为 |
-
-`EngineRuntime::npcs()` 提供只读切片，`agent(id)` 校验代次和槽号。调度时按槽位有序借用互斥的控制器和 UAF 实例，首帧无姿态的远处角色单独补一次显示姿态。显示阶段还会为所有有姿态的角色打包蒙皮切片。`SkinSlices` 通过稀疏页定位当帧稠密行，核对代次后读取角色或部件的矩阵范围。骨骼绑定变化时重建归属，否则按角色活动变化与物理事件同步。`agent_counts()` 可读取各层数量，Highpass 的 `Agent sets` 行输出各层及复查、冷启动和后台更新的帧均值。
-
-[RenderWorld](../crates/engine-render-core/src/snapshot/extract.rs) 持有独立的 `RenderComponent` 游标和静态页。新增、修改和移除只使关联块重新提取。可见性、网格和材质变化会中断运动历史，已有覆盖的染色与投影变化保留历史。显式网格优先于组合体。灯光独立打包，隐藏外观不会自动关灯。
-
-每帧的 `RenderScene` 按原空间遍历顺序交错引用静态页和动态切片。`instances()` 顺序遍历，`instance_batches()` 取得连续切片，`instance_count()` 返回总数。渲染线程借用快照，静态数据可跨帧共享。当前和上一帧的位置都用双精度存储，消费时按目标原点换算。物理骨骼的历史来自上次显示姿态。详见[渲染快照](modules/engine-render-core.md)与[新旧版本对照](highpass-p03.md)。
-
-## 大世界的适用范围
-
-`set_simulation_origins` 替换所有额外中心，空切片清除它们。`EngineRuntime.simulation_origin` 是主模拟中心的可选覆盖，默认跟随镜头。所有中心都在同一世界中计算 XZ 距离并使用退出迟滞。多中心仍共用一套单精度 Rapier 求解器和一个浮动原点，不能保证相隔很远的模拟岛同时具有近原点精度。CPU 分区和 GPU 页缓存分别管理。Highpass 的蓝图在建场时生成，外部分区文件路径另见[场景加载](scenes.md)。
+系统图的 `RenderExtraction` 是场景最后一次提交渲染编辑的入口。`ExtractSnapshot` 完成后，`EndFrame` 发出的修改留给下一帧。渲染线程只拿到本次发布的快照及按句柄访问的资源。具体列、材质变体和指令生成见[渲染手册](rendering.md)。
 
 ## 验证
 
-[角色集合与分区实测](highpass-p45.md) 记录休眠索引、跨区、文件加载与大分区发布结果。
-
 ```powershell
 cargo test --locked -p engine-world -p engine-runtime -p engine-render-core
+cargo run --release --locked -p engine-world --example partition_bench -- 1000000 4 wcell
+cargo run --release --locked -p engine-world --example partition_bench -- 1000000 4 wcell mesh
+cargo run --release --locked -p engine-world --example partition_bench -- 8192 4 wcell linked
 cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored --nocapture
 ```
 
-第一组覆盖原型表换行、共享只读列、顺序提交、12,000 个分区的索引对照、缓存失效与蒙皮重投影。第二组需要 Vulkan 和场景资产。
+分区探针对 16 个单元检查行预算和完整发布。默认测试空间行，`mesh` 增加网格、材质、色调、可见性、阴影及簇策略，`linked` 再挂到同一个常驻父节点。后两者分别验证完整发布和卸载。这些测试只测 CPU，模型和材质使用共享的测试 ID。带真实资产的测量见[Highpass 对照](dual-ecs-benchmark.md)。

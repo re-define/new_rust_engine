@@ -24,6 +24,17 @@ $studio = '.\target\release\citadel-studio.exe'
 | 改变飞行速度 | 滚轮调速，Shift 临时加速 |
 | 切换巡游 | F 或 Tab |
 
+## 从场景到 GPU
+
+场景向 **World ECS** 注册实体、分区及系统。编译器根据顺序约束和资源读写计算依赖，批量推进物理查询、角色移动与动画，最后提取不可变快照。**渲染 ECS** 按列读取网格、材质、姿态和灯光，维护跨帧资源池，把可替换的渲染系统展开为 GPU 系统。RDG 编译资源访问，生成 Vulkan 批次、屏障和队列等待。
+
+```powershell
+& $studio --scene highpass --npcs 500 --system-graphs target/graphs --graph-frame 12
+Invoke-Item .\target\graphs\systems.html
+```
+
+打开本地页面可从 World 系统查看到渲染系统、存活的 GPU 工作和实际 RHI 队列。相同目录的 `world.json` 和 `render.json` 可供工具读取。见[系统图与扩展接口](docs/system-graphs.md)和[重构前后实测](docs/dual-ecs-benchmark.md)。
+
 ## Highpass 可靠性场景
 
 镜头沿石路穿过三个障碍、林地与拱门，再返回起点。默认创建 36 名角色。F 切换巡游。查看[运行报告](docs/highpass.md)、[全部模块运行手册](docs/modules.md)和[角色移动](docs/mover.md)。
@@ -34,7 +45,7 @@ $studio = '.\target\release\citadel-studio.exe'
 cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture
 ```
 
-## 选择渲染模块
+## 选择渲染系统
 
 默认启用按重要性采样的直接光和双反弹漫反射 GI。支持 NV 簇加速结构及 KHR Ray Query 的设备会自动使用实验性光追阴影。其他设备使用 VSM 和屏幕空间追踪。可以在同一场景中切换算法，详见[实现范围与替换接口](docs/rendering.md)。
 
@@ -63,7 +74,7 @@ New-Item -ItemType Directory -Force -Path target/measurements
 
 - [模块运行手册](docs/modules.md) 列出全部工作区包、依赖方向和源码入口。
 - [场景与模拟](docs/scenes.md) 说明场景包、分区流送、物理和动画如何协作。
-- [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。参见 [P0 到 P3 对照](docs/highpass-p03.md) 与 [P4、P5 角色和分区实测](docs/highpass-p45.md)。
+- [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。历史测量见 [P0 到 P3 对照](docs/highpass-p03.md) 与 [P4、P5 角色和分区实测](docs/highpass-p45.md)。
 - [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。
 - [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。
 - [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。
