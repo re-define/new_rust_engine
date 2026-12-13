@@ -94,7 +94,7 @@ impl GpuSceneCache {
         snapshot: &RenderSnapshot,
         assets: &AssetRegistry,
     ) -> Result<()> {
-        // 2. Chunk-quantized LWC Persistent Scene Origin (`1024m` snap -> static instances stay bit-identical!)
+        // Quantizing the origin preserves bit-identical transforms on static pages.
         let cam_wp = snapshot.camera.world_pos;
         if !self.scene_origin_initialized
             || (cam_wp - self.scene_origin).abs().max_element() > 1024.0
@@ -105,14 +105,13 @@ impl GpuSceneCache {
         }
         let scene_origin = self.scene_origin;
 
-        // 2A. Upload referenced meshes & group traditional (non-DAG) items deterministically via `BTreeMap`
-        // (eliminating per-frame O(N log N) sorting of all 28k+ snapshot items!).
+        // Keep snapshot order and group only traditional draws by mesh and shadow policy.
         struct PreparedMeta<'a> {
             item: crate::RenderItem<'a>,
             mesh_idx: u32,
             mat_idx: u32,
             flags: u32,
-            use_dag: bool,
+            batch_and_base: u32,
             asm_offset: u32,
             asm_count: u32,
         }
@@ -174,7 +173,7 @@ impl GpuSceneCache {
                     mesh_idx: 0,
                     mat_idx: 0,
                     flags,
-                    use_dag: true,
+                    batch_and_base: 0,
                     asm_offset,
                     asm_count,
                 });
@@ -210,7 +209,7 @@ impl GpuSceneCache {
                 mesh_idx,
                 mat_idx,
                 flags,
-                use_dag,
+                batch_and_base: 0,
                 asm_offset: 0,
                 asm_count: 0,
             });
@@ -218,17 +217,23 @@ impl GpuSceneCache {
 
         // Assign deterministic traditional draw batches & `visible_*` offsets
         self.draw_batches.clear();
-        let mut trad_batch_map: Vec<(u32, u32)> = vec![(0, 0); prepared.len()];
+        anyhow::ensure!(
+            trad_groups.len() <= Self::MAX_BATCHES,
+            "frame needs {} traditional batches, capacity is {}",
+            trad_groups.len(),
+            Self::MAX_BATCHES
+        );
+        self.instances.assign(
+            prepared.iter().map(|m| m.item.entity()),
+            Self::MAX_INSTANCES,
+        )?;
         let mut trad_slot_cursor = 0u32;
         for ((_, cast_shadow, far_shadow_caster), (ib, it, ic, members)) in trad_groups {
-            if self.draw_batches.len() >= Self::MAX_BATCHES {
-                break;
-            }
             let b_idx = self.draw_batches.len() as u32;
             let b_base = trad_slot_cursor;
             let count = members.len() as u32;
             for p_idx in members {
-                trad_batch_map[p_idx] = (b_idx, b_base);
+                prepared[p_idx].batch_and_base = b_idx | (b_base << 12);
             }
             self.draw_batches.push(DrawBatch {
                 batch_idx: b_idx,
@@ -243,45 +248,22 @@ impl GpuSceneCache {
             trad_slot_cursor += count;
         }
 
-        // 2B. Persistent `EntityId -> GPUScene slot` allocator with `INST_FLAG_TOMBSTONE` free-list!
-        // Static entities keep identical slots across chunk streaming -> zero cascade dirty re-uploads!
-        let stamp = self.frame_stamp;
         let uploaded_skin_count = snapshot
             .scene
             .skin_matrices
             .len()
             .min(Self::MAX_SKIN_MATRICES);
-        let mut dynamic_prev_models: Vec<GpuPrevModel> = Vec::with_capacity(256);
-        let mut dirty_patches: Vec<GpuInstancePatch> = Vec::with_capacity(256);
+        let cache = &mut self.instances;
+        let dynamic_prev_models = &mut cache.motion;
+        let dirty_patches = &mut cache.patches;
+        let old_len = cache.previous.len();
+        cache
+            .previous
+            .resize(prepared.len(), GpuDrawInstance::default());
 
-        for (p_idx, meta) in prepared.iter().enumerate() {
+        for (meta, &slot_idx) in prepared.iter().zip(&cache.slots) {
             let item = meta.item;
-            let slot_idx = if let Some(&existing) = self.entity_to_slot.get(&item.entity()) {
-                existing
-            } else if let Some(reused) = self.free_instance_slots.pop() {
-                self.entity_to_slot.insert(item.entity(), reused);
-                self.slot_to_entity[reused as usize] = Some(item.entity());
-                reused
-            } else if self.slot_to_entity.len() < Self::MAX_INSTANCES {
-                let s = self.slot_to_entity.len() as u32;
-                self.entity_to_slot.insert(item.entity(), s);
-                self.slot_to_entity.push(Some(item.entity()));
-                self.slot_seen_stamp.push(0);
-                self.prev_instances_cpu.push(GpuDrawInstance {
-                    flags_and_skin: INST_FLAG_TOMBSTONE,
-                    ..Default::default()
-                });
-                s
-            } else {
-                break;
-            };
             let s_usize = slot_idx as usize;
-            if self.slot_seen_stamp[s_usize] == stamp {
-                continue;
-            }
-            self.slot_seen_stamp[s_usize] = stamp;
-            self.high_water_slot = self.high_water_slot.max(slot_idx + 1);
-
             let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) = if item.skin().offset
                 != u32::MAX
                 && (item.skin().offset as usize).saturating_add(item.skin().count as usize)
@@ -321,12 +303,6 @@ impl GpuSceneCache {
             if item.geometry().tags.contains(EntityTags::CLUSTER_LOD) {
                 flags_and_skin |= INST_FLAG_CLUSTER_LOD;
             }
-            let (cur_batch_idx, cur_batch_base) = if meta.use_dag {
-                (0u32, 0u32)
-            } else {
-                trad_batch_map[p_idx]
-            };
-            let batch_and_base = (cur_batch_idx & 0xFFF) | ((cur_batch_base & 0xF_FFFF) << 12);
 
             let inst = GpuDrawInstance {
                 model_row0: rows[0],
@@ -340,7 +316,7 @@ impl GpuSceneCache {
                 skin_offset: safe_skin_off,
                 prev_skin_offset: safe_prev_skin_off,
                 flags_and_skin,
-                batch_and_base,
+                batch_and_base: meta.batch_and_base,
                 assembly_transform_offset: meta.asm_offset,
                 assembly_transform_count: meta.asm_count,
                 // Key follows the entity across GPU slot reuse, LOD and page changes.
@@ -353,8 +329,11 @@ impl GpuSceneCache {
                 ),
             };
 
-            if self.force_full_instance_sync || self.prev_instances_cpu[s_usize] != inst {
-                self.prev_instances_cpu[s_usize] = inst;
+            if self.force_full_instance_sync
+                || s_usize >= old_len
+                || cache.previous[s_usize] != inst
+            {
+                cache.previous[s_usize] = inst;
                 dirty_patches.push(GpuInstancePatch {
                     dst_slot: slot_idx,
                     _p0: 0,
@@ -365,36 +344,9 @@ impl GpuSceneCache {
             }
         }
 
-        // Tombstone any entity that despawned or streamed out this frame & return its slot to the free-list!
-        let tomb_inst = GpuDrawInstance {
-            flags_and_skin: INST_FLAG_TOMBSTONE,
-            ..Default::default()
-        };
-        for s_usize in 0..(self.high_water_slot as usize) {
-            if let Some(eid) = self.slot_to_entity[s_usize]
-                && self.slot_seen_stamp[s_usize] != stamp
-            {
-                self.entity_to_slot.remove(&eid);
-                self.slot_to_entity[s_usize] = None;
-                self.free_instance_slots.push(s_usize as u32);
-                self.prev_instances_cpu[s_usize] = tomb_inst;
-                dirty_patches.push(GpuInstancePatch {
-                    dst_slot: s_usize as u32,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    inst: tomb_inst,
-                });
-            }
-        }
-        while self.high_water_slot > 0
-            && self.slot_to_entity[(self.high_water_slot - 1) as usize].is_none()
-        {
-            self.high_water_slot -= 1;
-        }
         self.force_full_instance_sync = false;
 
-        self.active_instance_count = self.high_water_slot;
+        self.active_instance_count = prepared.len() as u32;
         self.active_dag_instance_count = dag_inst_cnt;
         self.active_assembly_instance_count = asm_inst_cnt;
         self.active_skeletal_foliage_count = skeletal_foliage_cnt;
@@ -402,32 +354,29 @@ impl GpuSceneCache {
         self.max_scene_bvh_depth = max_bvh_depth.max(1);
         self.dirty_patch_count = dirty_patches.len() as u32;
 
-        // Pre-seed indirect draw buffers (`instance_count = 0`; GPU compute culling atomically increments!)
-        let init_indirect: Vec<DrawIndexedIndirectCmd> = self
-            .draw_batches
-            .iter()
-            .map(|b| DrawIndexedIndirectCmd {
-                index_count: b.index_count,
-                instance_count: 0,
-                first_index: 0,
-                vertex_offset: 0,
-                first_instance: 0,
-            })
-            .collect();
+        // Culling atomically increments per-batch instance counts from zero.
+        let init_indirect = &mut cache.indirect;
+        init_indirect.extend(self.draw_batches.iter().map(|b| DrawIndexedIndirectCmd {
+            index_count: b.index_count,
+            instance_count: 0,
+            first_index: 0,
+            vertex_offset: 0,
+            first_instance: 0,
+        }));
 
         self.total_triangles_drawn = tri_sum;
 
         let fb = &mut self.frame_bufs[slot];
         if !dirty_patches.is_empty() {
             fb.dirty_patches_buf
-                .write_mapped(0, bytemuck::cast_slice(&dirty_patches))?;
+                .write_mapped(0, bytemuck::cast_slice(dirty_patches))?;
         }
         if !dynamic_prev_models.is_empty() {
             fb.prev_models_buf
-                .write_mapped(0, bytemuck::cast_slice(&dynamic_prev_models))?;
+                .write_mapped(0, bytemuck::cast_slice(dynamic_prev_models))?;
         }
         if !init_indirect.is_empty() {
-            let ind_bytes = bytemuck::cast_slice(&init_indirect);
+            let ind_bytes = bytemuck::cast_slice(init_indirect);
             fb.indirect_main_buf.write_mapped(0, ind_bytes)?;
             fb.indirect_pass2_buf.write_mapped(0, ind_bytes)?;
             fb.indirect_near_buf.write_mapped(0, ind_bytes)?;

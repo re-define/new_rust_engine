@@ -255,8 +255,6 @@ impl Drop for RenderThread {
     }
 }
 
-pub use crate::render_systems::default_render_systems;
-
 #[allow(clippy::too_many_arguments)]
 fn execute_render_frame(
     assets: &AssetRegistry,

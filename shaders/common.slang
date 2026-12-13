@@ -157,7 +157,7 @@ struct GpuDrawInstance {
     uint   prev_model_idx;   // index into `cam.prev_models_bda` (`0xFFFFFFFF` = static!)
     uint   skin_offset;      // Current-frame bone base in `skins_buf` (`0xFFFFFFFF` = unskinned)
     uint   prev_skin_offset; // Previous-frame bone base in `skins_buf`
-    uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count, bit 24: CLUSTER_LOD, bit 31: TOMBSTONE
+    uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count, bit 24: CLUSTER_LOD
     uint   batch_and_base;   // bits 0..11: batch_idx (0..4095), bits 12..31: batch_base_instance (0..1M)
     uint   assembly_transform_offset; // Start index in persistent `AssemblyTransforms` SSBO
     uint   assembly_transform_count;  // Number of `GpuAssemblyPart` records (`0` = regular mesh!)
@@ -181,7 +181,6 @@ static const uint INST_FLAG_CAST_SHADOW_NEAR = 1u << 4;
 static const uint INST_FLAG_CAST_SHADOW_FAR  = 1u << 5;
 static const uint INST_FLAG_VSM_STATIC_SKIN  = 1u << 6;
 static const uint INST_FLAG_CLUSTER_LOD      = 1u << 24;
-static const uint INST_FLAG_TOMBSTONE        = 1u << 31;
 static const uint MESH_FLAG_INDEX_U16        = 1u << 0;
 static const uint MESH_FLAG_VOXEL_DAG        = 1u << 1;
 
@@ -229,7 +228,6 @@ static const uint CARGS_SHADOW_NEAR_BRICK       = 128u;
 
 uint instFlags(GpuDrawInstance inst)        { return inst.flags_and_skin & 0xFFFFu; }
 uint instSkinCount(GpuDrawInstance inst)    { return (inst.flags_and_skin >> 16u) & 0xFFu; }
-bool instIsTombstone(GpuDrawInstance inst)  { return (inst.flags_and_skin & INST_FLAG_TOMBSTONE) != 0u; }
 bool instIsClusterLod(GpuDrawInstance inst) { return (inst.flags_and_skin & INST_FLAG_CLUSTER_LOD) != 0u; }
 uint instBatchIdx(GpuDrawInstance inst)     { return inst.batch_and_base & 0xFFFu; }
 

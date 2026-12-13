@@ -112,6 +112,7 @@ pub(super) fn run_benchmark(
     let mut sum_tri_cl_rec = 0u64;
     let mut sum_soft_tri_cl = 0u64;
     let mut sum_bvh_hiz_culled = 0u64;
+    let mut sum_instances = 0u64;
     let mut sum_dirty_patches = 0u64;
     let mut sum_voxel_bricks = 0u64;
     let mut sum_soft_bricks = 0u64;
@@ -138,12 +139,14 @@ pub(super) fn run_benchmark(
     let mut last_skel_foliage = 0u32;
     let mut last_voxel_foliage = 0u32;
 
-    // Track actors entering each graph state, independent of pose LOD/cadence.
-    let mut visited = vec![0u16; engine.agent_ids().len()];
-    let mut revisions: Vec<_> = engine
-        .npcs()
-        .map(|a| a.uaf.last_evaluation.revision)
-        .collect();
+    // A streamed actor can enter after the benchmark starts or reuse a
+    // departed actor's index. Keep historical counters by full generation.
+    let mut actor_rows = engine_render_core::snapshot::FrameColumn::default();
+    let mut visited = Vec::with_capacity(engine.agent_ids().len());
+    for actor in engine.npcs() {
+        actor_rows.insert(actor.entity, visited.len());
+        visited.push((0u16, actor.uaf.last_evaluation.revision));
+    }
     let (mut tasks, mut samples, mut cache_hits, mut max_depth) = (0u64, 0u64, 0u64, 0usize);
     for f in 0..frames {
         let progress = f as f32 / frames.max(1) as f32;
@@ -169,7 +172,16 @@ pub(super) fn run_benchmark(
         if let Some(report) = &mut report {
             report.collect()?;
         }
-        for ((mask, revision), actor) in visited.iter_mut().zip(&mut revisions).zip(engine.npcs()) {
+        for actor in engine.npcs() {
+            let row = if let Some(&row) = actor_rows.get(&actor.entity) {
+                row
+            } else {
+                let row = visited.len();
+                actor_rows.insert(actor.entity, row);
+                visited.push((0, 0));
+                row
+            };
+            let (mask, revision) = &mut visited[row];
             let stats = actor.uaf.last_evaluation;
             if stats.revision != *revision {
                 *revision = stats.revision;
@@ -251,6 +263,7 @@ pub(super) fn run_benchmark(
         sum_tri_cl_rec += gs.tri_clusters_recovered as u64;
         sum_soft_tri_cl += gs.soft_tri_clusters_rendered as u64;
         sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
+        sum_instances += u64::from(gs.gpu_scene_instances);
         sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
         sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
         sum_soft_bricks += gs.soft_bricks_rendered as u64;
@@ -308,11 +321,11 @@ pub(super) fn run_benchmark(
         let counts = [Idle, Walk, Run, Jump, DoubleJump, Fall, Vault, Land].map(|state| {
             let n = visited
                 .iter()
-                .filter(|&&v| v & (1 << state as u8) != 0)
+                .filter(|&&(v, _)| v & (1 << state as u8) != 0)
                 .count();
             format!("{state:?} {n}")
         });
-        let hits = visited.iter().filter(|&&v| v & (1 << 8) != 0).count();
+        let hits = visited.iter().filter(|&&(v, _)| v & (1 << 8) != 0).count();
         println!(
             "Animation actors: {} | Hit {hits} / {}",
             counts.join(" | "),
@@ -392,7 +405,7 @@ pub(super) fn run_benchmark(
         avg_gt, avg_rt, avg_rhi, avg_gpu_wait
     );
     println!(
-        "RDG Compiler    : Passes {}/{} (culled {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}) | SplitEvents {} | MergedRP {} | AsyncCompute {} passes ({} batches) | TransientVRAM Saved {:.2} MiB",
+        "GPU System Graph: Nodes {}/{} (culled {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}) | SplitEvents {} | MergedRP {} | AsyncCompute {} passes ({} batches) | TransientVRAM Saved {:.2} MiB",
         last_rdg.executed_passes,
         last_rdg.total_declared_passes,
         last_rdg.culled_dead_passes,
@@ -462,9 +475,9 @@ pub(super) fn run_benchmark(
         sw_early_z_pct,
     );
     println!(
-        "GPUScene+SVT    : DirtyPatches {:.0}/f (avg of {} insts) | SVT MipBias {:.2}",
+        "GPUScene+SVT    : DirtyPatches {:.0}/f of {:.0} live instances/f | SVT MipBias {:.2}",
         sum_dirty_patches as f64 / n,
-        last_stream.dag_instances_active,
+        sum_instances as f64 / n,
         last_stream.svt_residency_mip_bias,
     );
     println!(

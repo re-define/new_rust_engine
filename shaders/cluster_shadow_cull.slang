@@ -109,7 +109,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (pc.retry != 0u && args[143] == 2u) level = VSM_LEVELS;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
     bool far = level == VSM_LEVELS;
-    if (instIsTombstone(inst) || (instFlags(inst) & (far ? INST_FLAG_CAST_SHADOW_FAR : INST_FLAG_CAST_SHADOW_NEAR)) == 0u) return;
+    if ((instFlags(inst) & (far ? INST_FLAG_CAST_SHADOW_FAR : INST_FLAG_CAST_SHADOW_NEAR)) == 0u) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVsmFrame f = *(GpuVsmFrame*)pc.frame_bda;
     uint64_t wanted = 1ull;

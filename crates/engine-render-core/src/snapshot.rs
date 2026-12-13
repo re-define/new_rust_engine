@@ -33,7 +33,6 @@ pub const INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
 pub const INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
 pub const INST_FLAG_VSM_STATIC_SKIN: u32 = 1 << 6;
 pub const INST_FLAG_CLUSTER_LOD: u32 = 1 << 24;
-pub const INST_FLAG_TOMBSTONE: u32 = 1 << 31;
 
 /// `GpuCamera.camera_flags` bit definitions matching `shaders/common.slang`.
 pub const CAMERA_FLAG_RESET_HISTORY: u32 = 1 << 0;

@@ -55,7 +55,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            pipeline: crate::render_thread::default_render_systems,
+            pipeline: crate::default_render_systems,
             render: Default::default(),
             width: 1280,
             height: 720,

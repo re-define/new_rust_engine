@@ -1,7 +1,5 @@
-//! Chunk-partitioned, pre-allocated 64 KiB SoA `World`, UE6-style `SceneGraph` & `Prefab`,
-//! unified `LightComponent` (Light as Entity across 7 physical light kinds),
-//! 4-state CPU Streaming (`Unloaded -> ProxyOnly -> LoadedDormant -> ActiveSim`),
-//! and zero-fragmentation cross-chunk entity migration with hysteresis.
+//! World ECS with paged archetypes and a separate spatial index. Streaming
+//! publishes complete layers, and mobile actors can outlive their source cell.
 
 pub mod block_soa;
 pub mod ecs;

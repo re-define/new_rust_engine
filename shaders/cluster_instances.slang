@@ -84,7 +84,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (idx >= pc.instance_count) return;
 
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
-    if (instIsTombstone(inst)) return;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     uint* args = (uint*)pc.cluster_args_bda;

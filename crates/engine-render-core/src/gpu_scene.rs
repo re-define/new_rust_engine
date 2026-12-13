@@ -8,9 +8,9 @@ use crate::snapshot::{
     GpuCamera, GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial,
     GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc, GpuVsmFrame,
     INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD,
-    INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_TOMBSTONE, INST_FLAG_VSM_STATIC_SKIN,
-    INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderSnapshot, encode_material_gpu,
-    mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
+    INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY, INST_FLAG_VSM_STATIC_SKIN, INST_FLAG_WATER,
+    MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
+    pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
 use crate::{cluster_args, shaders};
@@ -21,7 +21,7 @@ use engine_assets::{
     AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, MeshAsset, NaniteAssemblyAsset,
     TextureUsage, is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
-use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
+use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, TransientMemoryHeap, VulkanDevice, align_up_u64,
@@ -1643,13 +1643,7 @@ pub struct GpuSceneCache {
     last_view_direction: glam::Vec3,
     last_frame_index: u64,
     last_render_time_s: f32,
-    /// Persistent `EntityId -> GPUScene slot` allocator with tombstone free-list (zero cascade shifting on chunk stream!).
-    entity_to_slot: HashMap<EntityId, u32>,
-    slot_to_entity: Vec<Option<EntityId>>,
-    slot_seen_stamp: Vec<u64>,
-    free_instance_slots: Vec<u32>,
-    prev_instances_cpu: Vec<GpuDrawInstance>,
-    high_water_slot: u32,
+    instances: instances::Instances,
     frame_stamp: u64,
     force_full_instance_sync: bool,
     pub dirty_patch_count: u32,
@@ -2456,12 +2450,7 @@ impl GpuSceneCache {
             last_view_direction: glam::Vec3::ZERO,
             last_frame_index: 0,
             last_render_time_s: 0.0,
-            entity_to_slot: HashMap::with_capacity(32_768),
-            slot_to_entity: Vec::with_capacity(32_768),
-            slot_seen_stamp: Vec::with_capacity(32_768),
-            free_instance_slots: Vec::with_capacity(4_096),
-            prev_instances_cpu: Vec::with_capacity(32_768),
-            high_water_slot: 0,
+            instances: instances::Instances::default(),
             frame_stamp: 0,
             force_full_instance_sync: false,
             dirty_patch_count: 0,
@@ -2779,6 +2768,7 @@ impl GpuSceneCache {
 }
 
 mod assemblies;
+mod instances;
 mod pools;
 mod surfaces;
 mod systems;

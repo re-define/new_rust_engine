@@ -40,7 +40,6 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint4 job = ((uint4*)pc.in_nodes_bda)[node_job_idx];
     uint part_slot = job.z;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
-    if (instIsTombstone(inst)) return;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMeshTableEntry mesh;

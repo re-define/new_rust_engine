@@ -1,17 +1,12 @@
-//! Complete Three-Thread Engine Runtime Orchestrator:
-//! - **Game Thread**: World (64 KiB pre-allocated chunks), Streaming, Cross-Chunk Migration,
-//!   Mover 2.0 (parallel), UAF Animation (parallel), Physics double-buffer handoff, Snapshot Extraction.
-//! - **Render Thread** (dedicated OS thread): Consumes immutable `RenderSnapshot`, drives
-//!   `GpuTransferStaging` + BC7/BC5 SVT, builds modular RDG (`render-geometry`, `render-material`,
-//!   `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`) with
-//!   parallel Worker Secondary Command Buffer recording, compiles Barriers, submits `RhiFramePacket`.
-//! - **RHI Thread** (dedicated OS thread): Dedicated Transfer Queue DMA + Primary CmdBuf assembly
-//!   (`vkCmdExecuteCommands`) + `vkQueueSubmit2` + Swapchain Present / Offscreen RGBA8 readback.
+//! Scene packages register systems on the World execution graph. A physics
+//! thread consumes sealed simulation inputs. The render thread projects each
+//! immutable snapshot into GPU systems and hands the compiled packet to RHI.
 
 pub mod camera;
 mod physical;
 pub use physical::BoneCollider;
 mod render_systems;
+pub use render_systems::default_render_systems;
 pub mod render_thread;
 pub mod runtime;
 pub mod scene;
