@@ -100,16 +100,48 @@ impl Packed {
     }
 }
 
+/// All pages of a signature share the same sorted directory. Metadata for
+/// each live column occupies one dense slot, independent of hash capacity.
+#[derive(Default)]
+pub(super) struct Columns {
+    pub keys: Arc<[TypeId]>,
+    pub data: Box<[Packed]>,
+}
+impl Columns {
+    #[inline]
+    fn position(&self, key: TypeId) -> Option<usize> {
+        if self.keys.len() <= 16 {
+            self.keys.iter().position(|&ty| ty == key)
+        } else {
+            self.keys.binary_search(&key).ok()
+        }
+    }
+    pub fn get(&self, key: TypeId) -> Option<&Packed> {
+        self.data.get(self.position(key)?)
+    }
+    pub fn get_mut(&mut self, key: TypeId) -> Option<&mut Packed> {
+        self.data.get_mut(self.position(key)?)
+    }
+    pub fn pair_mut<A: Component, B: Component>(&mut self) -> Option<[&mut Packed; 2]> {
+        let a = self.position(TypeId::of::<A>())?;
+        let b = self.position(TypeId::of::<B>())?;
+        self.data.get_disjoint_mut([a, b]).ok()
+    }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (TypeId, &mut Packed)> {
+        self.keys.iter().copied().zip(&mut self.data)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Table {
     pub owner: Option<IVec3>,
     pub active: RowMask,
     pub ids: Vec<EntityId>,
-    pub cols: HashMap<TypeId, Packed>,
+    pub cols: Columns,
 }
 impl Table {
     pub fn get<T: Component>(&self) -> Option<&Vec<T>> {
-        Some(values(&*self.cols.get(&TypeId::of::<T>())?.data))
+        Some(values(&*self.cols.get(TypeId::of::<T>())?.data))
     }
     pub(super) fn remove_id(&mut self, row: usize, registry: &mut EntityRegistry) {
         let id = self.ids.swap_remove(row);
@@ -247,7 +279,7 @@ impl Components {
         let (dst_page, new) = if to != 0 { b.allocate(&loc) } else { (0, 0) };
         if from != 0 {
             if to != 0 {
-                for (key, col) in &mut a.pages[page].cols {
+                for (key, col) in a.pages[page].cols.iter_mut() {
                     if let Some(dst) = b.pages[dst_page].cols.get_mut(key) {
                         col.data.transfer(row, &mut *dst.data);
                         let ticks = col.remove(row);
@@ -277,7 +309,7 @@ impl Components {
         let a = &mut self.tables[loc.table as usize];
         let row = loc.table_row as usize;
         let tick = self.changes.advance();
-        for (&ty, c) in &mut a.pages[loc.page as usize].cols {
+        for (ty, c) in a.pages[loc.page as usize].cols.iter_mut() {
             c.data.erase(row);
             c.remove(row);
             self.changes.remove(ty, id, tick);
@@ -340,7 +372,7 @@ impl World {
         if let Some(col) = c.tables[from]
             .pages
             .get_mut(loc.page as usize)
-            .and_then(|p| p.cols.get_mut(&ty))
+            .and_then(|p| p.cols.get_mut(ty))
         {
             c.changes.write(ty);
             col.put(loc.table_row as usize, value, tick);
@@ -349,7 +381,7 @@ impl World {
             let (page, row) = c.relocate(&mut self.registry, id, to);
             c.tables[to].pages[page]
                 .cols
-                .get_mut(&ty)
+                .get_mut(ty)
                 .unwrap()
                 .put(row, value, tick);
         }
@@ -364,7 +396,7 @@ impl World {
             .pages
             .get_mut(loc.page as usize)?
             .cols
-            .get_mut(&ty)?;
+            .get_mut(ty)?;
         let old = values_mut::<T>(&mut *col.data).swap_remove(row);
         col.remove(row);
         let tick = c.changes.advance();
@@ -388,7 +420,7 @@ impl World {
             .pages
             .get_mut(loc.page as usize)?
             .cols
-            .get_mut(&TypeId::of::<T>())?;
+            .get_mut(TypeId::of::<T>())?;
         col.mark(row, c.changes.advance());
         c.changes.write(TypeId::of::<T>());
         col.ticks[row].changed = col.last;
@@ -410,7 +442,7 @@ impl World {
             .iter_mut()
             .flat_map(Archetype::live_pages_mut)
             .filter_map(move |t| {
-                let col = t.cols.get_mut(&TypeId::of::<T>())?;
+                let col = t.cols.get_mut(TypeId::of::<T>())?;
                 col.write_all(tick);
                 Some(t.ids.iter().copied().zip(values_mut(&mut *col.data)))
             })
@@ -463,10 +495,7 @@ impl World {
             .iter_mut()
             .flat_map(Archetype::live_pages_mut)
         {
-            let [Some(a), Some(b)] = t
-                .cols
-                .get_disjoint_mut([&TypeId::of::<A>(), &TypeId::of::<B>()])
-            else {
+            let Some([a, b]) = t.cols.pair_mut::<A, B>() else {
                 continue;
             };
             a.write_all(tick);
@@ -480,4 +509,75 @@ impl World {
             }
         }
     }
+}
+
+#[test]
+fn wide_pages_share_one_directory_and_preserve_columns_across_transitions() -> anyhow::Result<()> {
+    #[derive(Debug, PartialEq)]
+    struct Field<const I: usize>(usize);
+
+    let mut world = World::new(Default::default(), 2)?;
+    let ids = world.spawn_batch((0..400).map(|i| {
+        (
+            EntitySpawnDesc::default(),
+            (
+                Field::<0>(i),
+                Field::<1>(i),
+                Field::<2>(i),
+                Field::<3>(i),
+                Field::<4>(i),
+                Field::<5>(i),
+            ),
+        )
+    }))?;
+    for (i, &id) in ids.iter().enumerate() {
+        world.insert_bundle(
+            id,
+            (
+                Field::<6>(i),
+                Field::<7>(i),
+                Field::<8>(i),
+                Field::<9>(i),
+                Field::<10>(i),
+                Field::<11>(i),
+            ),
+        );
+        world.insert_bundle(
+            id,
+            (
+                Field::<12>(i),
+                Field::<13>(i),
+                Field::<14>(i),
+                Field::<15>(i),
+                Field::<16>(i),
+                Field::<17>(i),
+            ),
+        );
+    }
+    {
+        let mut pages = world.matching_pages(TypeId::of::<Field<17>>());
+        let first = pages.next().unwrap();
+        assert_eq!(first.cols.keys.len(), 18);
+        assert!(
+            pages
+                .next()
+                .is_some_and(|page| Arc::ptr_eq(&page.cols.keys, &first.cols.keys))
+        );
+    }
+    let since = world.change_tick();
+    for (i, &id) in ids.iter().enumerate().step_by(3) {
+        assert_eq!(
+            world.remove_component::<Field<16>>(id),
+            Some(Field::<16>(i))
+        );
+        world.remove_component::<Field<10>>(id);
+    }
+    world.for_each_mut_with::<Field<17>, Field<0>>(|_, a, b| a.0 += b.0);
+    for (i, &id) in ids.iter().enumerate() {
+        assert_eq!(world.component::<Field<17>>(id), Some(&Field::<17>(2 * i)));
+        assert_eq!(world.component::<Field<16>>(id).is_some(), i % 3 != 0);
+    }
+    assert_eq!(world.query_changed::<Field<17>>(since).count(), ids.len());
+    assert_eq!(world.query_changed::<Field<0>>(since).count(), 0);
+    Ok(())
 }

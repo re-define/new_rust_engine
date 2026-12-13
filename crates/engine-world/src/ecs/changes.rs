@@ -76,7 +76,7 @@ impl World {
     }
     pub fn component_ticks<T: Component>(&self, id: EntityId) -> Option<ComponentTicks> {
         let loc = self.location(id)?;
-        let col = self.components.page(loc)?.cols.get(&TypeId::of::<T>())?;
+        let col = self.components.page(loc)?.cols.get(TypeId::of::<T>())?;
         Some(col.ticks[loc.table_row as usize])
     }
     fn changed_rows<T: Component>(
@@ -102,7 +102,7 @@ impl World {
             .filter(move |table| check_writes || table.entered > since)
             .flat_map(|table| table.live_pages())
             .filter_map(move |t| {
-                let col = &t.cols[&key];
+                let col = t.cols.get(key)?;
                 if col.last <= since {
                     return None;
                 }

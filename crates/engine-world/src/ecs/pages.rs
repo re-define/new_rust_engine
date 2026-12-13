@@ -7,6 +7,7 @@ use super::{
 };
 use crate::world::{EntityLocation, EntityRegistry};
 use glam::IVec3;
+use std::sync::Arc;
 
 const PAGE_BYTES: usize = 32 * 1024;
 const MAX_ROWS: usize = 512;
@@ -70,6 +71,7 @@ struct Owner {
 #[derive(Default)]
 pub(super) struct Archetype {
     pub layout: Vec<ColumnSpec>,
+    keys: Arc<[TypeId]>,
     pub pages: Vec<Table>,
     pub entered: u64,
     capacity: usize,
@@ -89,6 +91,7 @@ impl Archetype {
         let rows = (PAGE_BYTES / bytes).clamp(1, MAX_ROWS);
         let capacity = 1 << rows.ilog2();
         Self {
+            keys: layout.iter().map(|s| s.0).collect(),
             layout,
             capacity,
             ..Default::default()
@@ -118,7 +121,7 @@ impl Archetype {
                 index
             });
             let t = &mut self.pages[page];
-            if t.cols.is_empty() {
+            if t.cols.data.is_empty() {
                 // Keep the first page of a sparse cell lazy. Once the owner
                 // fills a page, size the following columns in one allocation.
                 let reserve = if owner.pages.is_empty() {
@@ -127,10 +130,11 @@ impl Archetype {
                     self.capacity
                 };
                 t.ids = Vec::with_capacity(reserve);
-                t.cols = self
+                t.cols.keys = self.keys.clone();
+                t.cols.data = self
                     .layout
                     .iter()
-                    .map(|&(key, create, _)| (key, Packed::new(create(reserve), reserve)))
+                    .map(|&(_, create, _)| Packed::new(create(reserve), reserve))
                     .collect();
             }
             t.owner = cell;
@@ -168,7 +172,9 @@ impl Archetype {
             loc.table = table as u32;
             loc.page = index as u32;
         }
-        for c in page.cols.values_mut() {
+        debug_assert_eq!(page.cols.keys, self.keys);
+        page.cols.keys = self.keys.clone();
+        for c in &mut page.cols.data {
             c.write_all(tick);
             for t in &mut c.ticks {
                 t.added = tick;
@@ -207,7 +213,7 @@ impl Archetype {
         } else {
             // Only retained pages need explicit clearing. Single-row
             // removals have already erased the last entry at this point.
-            for col in t.cols.values_mut() {
+            for col in &mut t.cols.data {
                 col.data.clear_rows();
                 col.ticks.clear();
                 col.last = 0;
@@ -224,7 +230,7 @@ impl Archetype {
         let tick = changes.advance();
         for index in owner.pages {
             let page = &mut self.pages[index];
-            for &key in page.cols.keys() {
+            for &key in page.cols.keys.iter() {
                 changes.remove_batch(key, &page.ids, tick);
             }
             for id in page.ids.drain(..) {
@@ -241,7 +247,7 @@ impl Archetype {
         out.runtime_pages += self.runtime.pages.len();
         out.cell_pages += self.cells.values().map(|o| o.pages.len()).sum::<usize>();
         for p in &self.pages {
-            out.cached_pages += usize::from(p.ids.is_empty() && !p.cols.is_empty());
+            out.cached_pages += usize::from(p.ids.is_empty() && !p.cols.data.is_empty());
             out.rows += p.ids.len();
             out.active += p.active.indices(p.ids.len(), false).count();
         }

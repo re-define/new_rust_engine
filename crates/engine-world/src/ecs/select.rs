@@ -86,7 +86,7 @@ impl World {
         let mut out = Vec::with_capacity(ids.len());
         out.resize_with(ids.len(), || None);
         self.visit_selected(ids, &[TypeId::of::<T>()], |page, rows, tick| {
-            let Some(col) = page.cols.get_mut(&TypeId::of::<T>()) else {
+            let Some(col) = page.cols.get_mut(TypeId::of::<T>()) else {
                 return;
             };
             let mut data = selected_column::<T>(col, rows, tick);
@@ -114,10 +114,7 @@ impl World {
             ids,
             &[TypeId::of::<A>(), TypeId::of::<B>()],
             |page, rows, tick| {
-                let [Some(a), Some(b)] = page
-                    .cols
-                    .get_disjoint_mut([&TypeId::of::<A>(), &TypeId::of::<B>()])
-                else {
+                let Some([a, b]) = page.cols.pair_mut::<A, B>() else {
                     return;
                 };
                 let mut a = selected_column::<A>(a, rows, tick);

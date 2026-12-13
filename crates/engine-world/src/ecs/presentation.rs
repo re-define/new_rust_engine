@@ -65,7 +65,7 @@ impl Default for ClusterGeometryComponent {
 impl Table {
     fn init<T: Component>(&mut self, row: usize, v: T, tick: u64) {
         self.cols
-            .get_mut(&TypeId::of::<T>())
+            .get_mut(TypeId::of::<T>())
             .unwrap()
             .put(row, v, tick);
     }

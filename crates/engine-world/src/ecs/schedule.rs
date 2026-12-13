@@ -523,7 +523,7 @@ fn run_wave(
             if !matching.contains(&true) {
                 continue;
             }
-            for (&ty, col) in &mut table.cols {
+            for (ty, col) in table.cols.iter_mut() {
                 if let Some(i) = jobs.iter().position(|j| j.access.write == Some(ty)) {
                     if matching[i] {
                         if jobs[i].active_only {

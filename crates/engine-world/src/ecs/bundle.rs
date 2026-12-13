@@ -11,7 +11,7 @@ macro_rules! bundle {
         impl<$($t:Component),+> Bundle for ($($t,)+) {
             fn insert(world:&mut World, entries:impl IntoIterator<Item=(EntityId,Self)>)->usize {
                 world.apply_bundles(entries,&[$(spec::<$t>()),+],|bundle,table,row,tick|{
-                    $(table.cols.get_mut(&TypeId::of::<$t>()).unwrap().put(row,bundle.$i,tick);)+
+                    $(table.cols.get_mut(TypeId::of::<$t>()).unwrap().put(row,bundle.$i,tick);)+
                 })
             }
         }
