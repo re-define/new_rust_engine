@@ -57,21 +57,21 @@ impl RayScene {
             placements.push((id, model));
         };
         for item in snapshot.scene.instances() {
-            if !item.tags.contains(EntityTags::CAST_SHADOW) {
+            if !item.geometry().tags.contains(EntityTags::CAST_SHADOW) {
                 continue;
             }
             let model = item.model_at(snapshot.camera.world_pos);
-            if item.assembly.is_valid() {
-                if let Some(assembly) =
-                    assets.get(AssetHandle::<NaniteAssemblyAsset>::new(item.assembly))
-                {
+            if item.geometry().assembly.is_valid() {
+                if let Some(assembly) = assets.get(AssetHandle::<NaniteAssemblyAsset>::new(
+                    item.geometry().assembly,
+                )) {
                     for p in &assembly.placements {
                         if let Some(part) = assembly.parts.get(p.part_index as usize) {
-                            let bone = if p.bone_index < item.skin_count {
+                            let bone = if p.bone_index < item.skin().count {
                                 snapshot
                                     .scene
                                     .skin_matrices
-                                    .get((item.skin_offset + p.bone_index) as usize)
+                                    .get((item.skin().offset + p.bone_index) as usize)
                                     .copied()
                                     .unwrap_or(Mat4::IDENTITY)
                             } else {
@@ -81,11 +81,12 @@ impl RayScene {
                         }
                     }
                 }
-            } else if item.skin_count > 0
+            } else if item.skin().count > 0
                 && !item
+                    .geometry()
                     .tags
                     .intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
-                && item.skin_offset as usize + item.skin_count as usize
+                && item.skin().offset as usize + item.skin().count as usize
                     <= snapshot
                         .scene
                         .skin_matrices
@@ -93,14 +94,14 @@ impl RayScene {
                         .min(crate::GpuSceneCache::MAX_SKIN_MATRICES)
                 && model.is_finite()
                 && model.determinant().abs() >= 1e-12
-                && let Some(mesh) = assets.get(item.mesh)
+                && let Some(mesh) = assets.get(item.geometry().mesh)
                 && !mesh.indices.is_empty()
                 && mesh.joints.len() == mesh.positions.len()
                 && mesh.weights.len() == mesh.positions.len()
             {
                 animated.push((item, mesh));
             } else {
-                place(item.mesh.id, model);
+                place(item.geometry().mesh.id, model);
             }
         }
         if !missing.is_empty() {
@@ -155,13 +156,13 @@ impl RayScene {
             .collect();
         if !animated.is_empty() {
             // Keep the batch ordering independent of entity iteration order.
-            animated.sort_by_key(|(item, _)| item.mesh.id);
+            animated.sort_by_key(|(item, _)| item.geometry().mesh.id);
             let changed = slot.skin.as_ref().is_none_or(|batch| {
                 batch
                     .meshes
                     .iter()
                     .copied()
-                    .ne(animated.iter().map(|(i, _)| i.mesh.id))
+                    .ne(animated.iter().map(|(i, _)| i.geometry().mesh.id))
             });
             if changed {
                 slot.skin = Some(SkinnedBatch::new(d, &animated, dir)?);
@@ -189,7 +190,7 @@ impl RayScene {
     }
 }
 
-type Actor<'a> = (&'a crate::ExtractedRenderItem, Arc<MeshAsset>);
+type Actor<'a> = (crate::RenderItem<'a>, Arc<MeshAsset>);
 
 /// One copy per frame slot. Only the pose table is uploaded each frame.
 /// As long as the mesh sequence is unchanged the NV templates, input
@@ -218,7 +219,7 @@ impl SkinnedBatch {
         let mut data = GeometryInput::default();
         let mut input = Vec::new();
         for (actor, (item, mesh)) in items.iter().enumerate() {
-            let t = match topology.entry(item.mesh.id) {
+            let t = match topology.entry(item.geometry().mesh.id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     e.insert(ClusterTemplate::load(mesh, dir)?)
@@ -262,7 +263,7 @@ impl SkinnedBatch {
         let mut resources = BuildResources::default();
         let (resident, commands) = resources.compile(d, &data, Some(&positions))?;
         Ok(Self {
-            meshes: items.iter().map(|(i, _)| i.mesh.id).collect(),
+            meshes: items.iter().map(|(i, _)| i.geometry().mesh.id).collect(),
             bind,
             actors,
             positions,
@@ -282,7 +283,7 @@ impl SkinnedBatch {
     ) -> Result<()> {
         let ranges: Vec<_> = items
             .iter()
-            .map(|(i, _)| [i.skin_offset, i.skin_count])
+            .map(|(i, _)| [i.skin().offset, i.skin().count])
             .collect();
         self.actors.write_mapped(0, bytemuck::cast_slice(&ranges))?;
         let out = rdg.track_buffer(self.positions.handle);

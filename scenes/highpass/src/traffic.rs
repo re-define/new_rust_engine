@@ -127,9 +127,15 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<(
             })?;
             if let Some(parent) = root {
                 engine.world().attach(id, parent);
-                engine
-                    .world()
-                    .insert_component(id, engine_runtime::AgentPart(parent));
+                engine.world().insert_bundle(
+                    id,
+                    (
+                        engine_runtime::AgentPart(parent),
+                        engine_world::SkinComponent {
+                            pose_source: parent,
+                        },
+                    ),
+                );
             } else {
                 root = Some(id);
             }

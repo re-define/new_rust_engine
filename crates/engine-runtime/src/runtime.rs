@@ -688,7 +688,14 @@ impl EngineRuntime {
                 name,
                 tags_summary: Self::format_tags_short(row.tags),
                 world_pos: wpos.to_array(),
-                has_mesh: row.mesh.is_valid(),
+                has_mesh: self
+                    .world
+                    .component::<engine_world::MeshComponent>(row.id)
+                    .is_some()
+                    || self
+                        .world
+                        .component::<engine_world::AssemblyComponent>(row.id)
+                        .is_some(),
                 has_physics: row.tags.contains(EntityTags::PHYSICS_ACTIVE)
                     || row.tags.contains(EntityTags::PHYSICS_CAPABLE),
                 has_skeleton: row.tags.contains(EntityTags::HAS_SKELETON)
@@ -749,7 +756,12 @@ impl EngineRuntime {
             ));
             lines.push(format!(
                 "Mesh: {:#x} | Mat: {:#x}",
-                row.mesh.0, row.material.0
+                self.world
+                    .component::<engine_world::MeshComponent>(id)
+                    .map_or(0, |v| v.0.0),
+                self.world
+                    .component::<engine_world::MaterialComponent>(id)
+                    .map_or(0, |v| v.0.0)
             ));
         }
         lines

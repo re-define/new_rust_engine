@@ -10,6 +10,8 @@ pub mod dag_paging;
 pub mod foliage;
 pub mod gltf_loader;
 pub mod io_service;
+mod material;
+pub use material::{MaterialKey, MaterialParameters, TextureBinding, TextureSet};
 pub mod primitives;
 pub mod registry;
 pub mod sggx;

@@ -120,13 +120,6 @@ impl EngineRuntime {
             if dormant {
                 entity_prev_skin_slices.insert(npc.entity, slice);
             }
-            let previous = entity_prev_skin_slices.get(&npc.entity).copied();
-            for child in self.world.children(npc.entity) {
-                entity_skin_slices.insert(child, slice);
-                if let Some(prev) = previous {
-                    entity_prev_skin_slices.insert(child, prev);
-                }
-            }
         }
 
         anim.palette_capacity += skin_matrices.len() - before;
@@ -152,7 +145,11 @@ impl EngineRuntime {
                 ) else {
                     continue;
                 };
-                let bone_mat = if let Some(&(off, cnt)) = entity_skin_slices.get(&att.parent)
+                let source = self
+                    .world
+                    .component::<engine_world::SkinComponent>(att.parent)
+                    .map_or(att.parent, |s| s.pose_source);
+                let bone_mat = if let Some(&(off, cnt)) = entity_skin_slices.get(&source)
                     && cnt > 0
                 {
                     let b = (att.bone_index as u32).min(cnt - 1);

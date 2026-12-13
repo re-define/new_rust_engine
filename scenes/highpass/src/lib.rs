@@ -8,8 +8,8 @@ use anyhow::Result;
 use engine_assets::{AssetRegistry, ColliderShape, MaterialAsset, primitives};
 use engine_core::{AssetId, EntityId, EntityTags as T};
 use engine_physics::{BodyKind, JointLink, PhysicsBodySpawn};
-use engine_render_core::RenderComponent;
 use engine_runtime::scene::{SceneBuilder, SceneRegistry};
+use engine_world::TintComponent;
 use engine_world::{EntitySpawnDesc, LightComponent};
 use glam::{DVec3, Quat, Vec3};
 use scene_shared::SceneLightRig;
@@ -182,7 +182,6 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
                     angular_limit: Some(1.1),
                 },
                 Beacon(side as f32),
-                RenderComponent::default(),
             ),
         );
     }
@@ -216,9 +215,9 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
     engine.systems().set_name(intensity, "BeaconLight");
     let tint = engine
         .systems()
-        .add_with::<RenderComponent, Beacon>(|_, render, phase, _, _| {
+        .add_with::<TintComponent, Beacon>(|_, render, phase, _, _| {
             let t = 0.82 + 0.18 * (phase.0).sin();
-            render.tint = Some([1., t, 0.5 * t, 1.]);
+            render.0 = [1., t, 0.5 * t, 1.];
         });
     engine.systems().set_name(tint, "BeaconTint");
     Ok(SceneLightRig {

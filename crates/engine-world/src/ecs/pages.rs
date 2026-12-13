@@ -136,6 +136,36 @@ impl Archetype {
         }
         (index, row)
     }
+    pub fn publish(
+        &mut self,
+        mut page: Table,
+        table: usize,
+        registry: &mut EntityRegistry,
+        tick: u64,
+    ) {
+        let coord = page.owner.expect("staged cells always own their pages");
+        let owner = self.cells.entry(coord).or_default();
+        let index = self.free.pop().unwrap_or_else(|| {
+            self.pages.push(Table::default());
+            self.pages.len() - 1
+        });
+        owner.pages.push(index);
+        if page.ids.len() < self.capacity {
+            owner.space.push(index);
+        }
+        for id in &page.ids {
+            let loc = &mut registry.locations[id.index as usize];
+            loc.table = table as u32;
+            loc.page = index as u32;
+        }
+        for c in page.cols.values_mut() {
+            c.write_all(tick);
+            for t in &mut c.ticks {
+                t.added = tick;
+            }
+        }
+        self.pages[index] = page;
+    }
     pub fn remove_id(&mut self, loc: &EntityLocation, registry: &mut EntityRegistry) {
         let id = loc.page as usize;
         let page = &mut self.pages[id];

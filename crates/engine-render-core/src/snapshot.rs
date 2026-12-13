@@ -582,44 +582,12 @@ impl CameraSnapshot {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ExtractedRenderItem {
-    pub entity: EntityId,
-    pub mesh: AssetHandle<MeshAsset>,
-    pub material: AssetHandle<MaterialAsset>,
-    /// Optional GPU-native zero-flattening `NaniteAssemblyAsset` handle (`AssetId::INVALID` for regular meshes).
-    pub assembly: AssetId,
-    pub tags: EntityTags,
-    rotation_scale: Mat4,
-    previous_rotation_scale: Mat4,
-    previous_world_pos: DVec3,
-    pub motion_valid: bool,
-    pub tint: [f32; 4],
-    pub skin_offset: u32,
-    pub prev_skin_offset: u32,
-    pub skin_count: u32,
-    pub residency: ChunkResidency,
-    pub bounds_radius: f32,
-    pub world_pos: DVec3,
-    pub bounds_center_world: DVec3,
-    pub is_dynamic_transform: bool,
-}
-
-impl ExtractedRenderItem {
-    pub fn model_at(&self, origin: DVec3) -> Mat4 {
-        let mut m = self.rotation_scale;
-        m.w_axis = (self.world_pos - origin).as_vec3().extend(1.);
-        m
-    }
-    pub fn previous_model_at(&self, origin: DVec3) -> Mat4 {
-        let mut m = self.previous_rotation_scale;
-        m.w_axis = (self.previous_world_pos - origin).as_vec3().extend(1.);
-        m
-    }
-    pub fn bounds_center_at(&self, origin: DVec3) -> Vec3 {
-        (self.bounds_center_world - origin).as_vec3()
-    }
-}
+mod columns;
+use columns::RenderColumns;
+pub use columns::{
+    RenderBounds, RenderGeometry, RenderItem, RenderMotion, RenderSkin, RenderSurface,
+    RenderTransform, RenderView,
+};
 
 /// Completely immutable, zero-entity-pointer RenderSnapshot handed from Game Thread -> Render Thread.
 #[derive(Clone)]
@@ -635,7 +603,7 @@ pub struct RenderSnapshot {
 /// Render-facing data only. No ECS row addresses, archetype IDs or World references.
 #[derive(Clone)]
 pub struct RenderScene {
-    transient: Vec<ExtractedRenderItem>,
+    transient: RenderColumns,
     batches: Vec<RenderBatch>,
     instance_count: usize,
     pub lights: Vec<GpuLight>,
@@ -645,34 +613,29 @@ pub struct RenderScene {
 }
 #[derive(Clone, Debug)]
 enum RenderBatch {
-    Shared(std::sync::Arc<[ExtractedRenderItem]>),
+    Shared(std::sync::Arc<RenderColumns>),
     Transient(std::ops::Range<usize>),
 }
 impl RenderScene {
     pub fn instance_count(&self) -> usize {
         self.instance_count
     }
-    pub fn instance_batches(&self) -> impl Iterator<Item = &[ExtractedRenderItem]> {
+    pub fn instance_batches(&self) -> impl Iterator<Item = RenderView<'_>> {
         self.batches.iter().map(|b| match b {
-            RenderBatch::Shared(page) => page.as_ref(),
-            RenderBatch::Transient(range) => &self.transient[range.clone()],
+            RenderBatch::Shared(p) => p.view(0..p.len()),
+            RenderBatch::Transient(r) => self.transient.view(r.clone()),
         })
     }
-    pub fn instances(&self) -> impl Iterator<Item = &ExtractedRenderItem> {
-        self.instance_batches().flatten()
+    pub fn instances(&self) -> impl Iterator<Item = RenderItem<'_>> {
+        self.batches.iter().flat_map(|b| {
+            let (columns, range) = match b {
+                RenderBatch::Shared(page) => (page.as_ref(), 0..page.len()),
+                RenderBatch::Transient(r) => (&self.transient, r.clone()),
+            };
+            range.map(move |i| columns.item(i))
+        })
     }
 }
-/// Optional typed ECS overrides, independent of gameplay tags and the spatial block.
-/// Setting mesh replaces an assembly for this entity only.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct RenderComponent {
-    pub visible: Option<bool>,
-    pub mesh: Option<AssetId>,
-    pub material: Option<AssetId>,
-    pub tint: Option<[f32; 4]>,
-    pub cast_shadow: Option<bool>,
-}
-
 /// Deterministic spatial foliage wind-variant index shared by GPU skinning & CPU bone sockets.
 #[inline]
 pub fn foliage_wind_variant(world_pos: DVec3) -> usize {
@@ -685,7 +648,7 @@ pub fn foliage_wind_variant(world_pos: DVec3) -> usize {
 /// the immutable snapshot. No GPU resource or simulation reference is retained.
 #[derive(Default)]
 pub struct SnapshotBuffers {
-    items: Vec<ExtractedRenderItem>,
+    items: RenderColumns,
     skin: Vec<Mat4>,
     batches: Vec<RenderBatch>,
     lights: Vec<GpuLight>,
@@ -870,14 +833,14 @@ mod tests {
                 None,
                 &mut cache,
             );
-            snap.scene.instances().next().map(|i| i.motion_valid)
+            snap.scene.instances().next().map(|i| i.motion_valid())
         };
         assert_eq!(visible(&w, 1), Some(false));
         assert_eq!(visible(&w, 2), Some(true));
         assert_eq!(visible(&w, 4), Some(false));
-        w.set_tags(id, EntityTags::MOVABLE);
+        w.insert_component(id, engine_world::VisibilityComponent(false));
         assert_eq!(visible(&w, 5), None);
-        w.set_tags(id, desc.tags);
+        w.insert_component(id, engine_world::VisibilityComponent(true));
         assert_eq!(visible(&w, 6), Some(false));
         assert_eq!(visible(&w, 7), Some(true));
         w.despawn(id);
@@ -931,25 +894,25 @@ mod tests {
             )
         };
         let first = extract(&world, old.clone(), &HashMap::new());
-        assert!(!first.scene.instances().next().unwrap().motion_valid);
+        assert!(!first.scene.instances().next().unwrap().motion_valid());
         world.set_world_transform(id, pos + DVec3::X * 0.25, Quat::IDENTITY, None);
         let mut cam = old.clone();
         cam.world_pos.x += 0.125;
         cam.jitter_ndc = [0.0002, -0.0005];
         let frame = extract(&world, cam.clone(), &HashMap::from([(id, (1, 1))]));
         let item = frame.scene.instances().next().unwrap();
-        assert!(item.motion_valid);
+        assert!(item.motion_valid());
         let vertex = Vec3::new(0.15, 0.3, 0.).extend(1.);
         let uv = |p: glam::Vec4| p.truncate().truncate() / p.w * 0.5 + 0.5;
         let jitter = |c: &CameraSnapshot| glam::Vec2::from_array(c.jitter_ndc) * 0.5;
         let current = uv(cam.proj_matrix_reverse_z()
             * cam.view_matrix()
             * item.model_at(cam.world_pos)
-            * frame.scene.skin_matrices[item.skin_offset as usize]
+            * frame.scene.skin_matrices[item.skin().offset as usize]
             * vertex);
         let previous = uv(frame.prev_view_proj
             * item.previous_model_at(cam.world_pos)
-            * frame.scene.skin_matrices[item.prev_skin_offset as usize]
+            * frame.scene.skin_matrices[item.skin().previous as usize]
             * vertex);
         let velocity = current + jitter(&cam) - previous;
         let reprojected = current - velocity + jitter(&cam) - jitter(&old);
@@ -966,7 +929,7 @@ mod tests {
         assert!(reprojected.abs_diff_eq(expected, 1e-6));
         assert!(velocity.x > 0. && velocity.y < 0.);
         let changed = extract(&world, cam, &HashMap::from([(id, (1, 2))]));
-        assert!(!changed.scene.instances().next().unwrap().motion_valid);
+        assert!(!changed.scene.instances().next().unwrap().motion_valid());
     }
 
     #[test]
@@ -1004,43 +967,66 @@ mod tests {
             .scene
         };
         let original = capture(&w);
-        let id = original.instances().next().unwrap().entity;
-        w.insert_component(
+        let id = original.instances().next().unwrap().entity();
+        w.insert_bundle(
             id,
-            RenderComponent {
-                mesh: Some(other.id),
-                cast_shadow: Some(true),
-                ..Default::default()
-            },
+            (
+                engine_world::MeshComponent(other.id),
+                engine_world::ShadowComponent { cast: true },
+            ),
         );
         w.insert_component(
             id,
             engine_world::LightComponent::point([1.; 3], 3., 20., 0.2),
         );
         let replaced = capture(&w);
-        assert_eq!(replaced.instance_batches().flatten().count(), 1);
-        assert_eq!(replaced.instances().next().unwrap().mesh.id, other.id);
+        assert_eq!(
+            replaced
+                .instance_batches()
+                .map(|b| b.entities.len())
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(
+            replaced.instances().next().unwrap().geometry().mesh.id,
+            other.id
+        );
         assert!(
             replaced
                 .instances()
                 .next()
                 .unwrap()
+                .geometry()
                 .tags
                 .contains(EntityTags::CAST_SHADOW)
         );
-        assert!(!replaced.instances().next().unwrap().motion_valid);
+        assert!(!replaced.instances().next().unwrap().motion_valid());
         assert_eq!(replaced.light_entities, [id]);
-        w.component_mut::<RenderComponent>(id).unwrap().visible = Some(false);
+        w.component_mut::<engine_world::VisibilityComponent>(id)
+            .unwrap()
+            .0 = false;
         assert!(capture(&w).instance_count() == 0);
         w.remove_component::<engine_world::LightComponent>(id);
-        w.remove_component::<RenderComponent>(id);
+        w.insert_bundle(
+            id,
+            (
+                engine_world::MeshComponent(mesh.id),
+                engine_world::VisibilityComponent(true),
+            ),
+        );
         let restored = capture(&w);
-        assert_eq!(restored.instances().next().unwrap().mesh.id, mesh.id);
+        assert_eq!(
+            restored.instances().next().unwrap().geometry().mesh.id,
+            mesh.id
+        );
         assert!(restored.lights.is_empty());
-        assert_eq!(original.instances().next().unwrap().mesh.id, mesh.id);
+        assert_eq!(
+            original.instances().next().unwrap().geometry().mesh.id,
+            mesh.id
+        );
         assert_eq!(replaced.lights[0].color_and_power[3], 3.);
-        assert!(!restored.instances().next().unwrap().motion_valid);
-        assert!(capture(&w).instances().next().unwrap().motion_valid);
+        assert!(!restored.instances().next().unwrap().motion_valid());
+        assert!(capture(&w).instances().next().unwrap().motion_valid());
     }
 
     #[test]
@@ -1082,44 +1068,54 @@ mod tests {
             .scene
         };
         let first = frame(&w, &mut cache);
-        let id = first.instances().next().unwrap().entity;
-        let ptr = |s: &RenderScene| s.instance_batches().next().unwrap().as_ptr();
+        let id = first.instances().next().unwrap().entity();
+        let ptr = |s: &RenderScene| s.instance_batches().next().unwrap().entities.as_ptr();
         let next = frame(&w, &mut cache);
         assert_eq!(ptr(&first), ptr(&next));
         assert_eq!(cache.render_world.stats().shared, 1);
         let tint = [0.1, 0.2, 0.3, 1.];
-        w.insert_component(
-            id,
-            RenderComponent {
-                tint: Some(tint),
-                ..Default::default()
-            },
-        );
+        w.insert_component(id, engine_world::TintComponent(tint));
         let changed = frame(&w, &mut cache);
         assert_ne!(ptr(&changed), ptr(&first));
-        assert!(!changed.instances().next().unwrap().motion_valid);
+        assert!(changed.instances().next().unwrap().motion_valid());
         let stable = frame(&w, &mut cache);
         assert_eq!(ptr(&stable), ptr(&frame(&w, &mut cache)));
-        assert_eq!(stable.instances().next().unwrap().tint, tint);
-        w.component_mut::<RenderComponent>(id).unwrap().tint = Some([0.; 4]);
+        assert_eq!(stable.instances().next().unwrap().surface().tint, tint);
+        w.component_mut::<engine_world::TintComponent>(id)
+            .unwrap()
+            .0 = [0.; 4];
         let updated = frame(&w, &mut cache);
-        assert!(updated.instances().next().unwrap().motion_valid);
+        assert!(updated.instances().next().unwrap().motion_valid());
         assert_eq!(cache.render_world.stats().updated, 1);
-        w.remove_component::<RenderComponent>(id);
+        w.remove_component::<engine_world::TintComponent>(id);
         assert_eq!(
-            frame(&w, &mut cache).instances().next().unwrap().tint,
-            first.instances().next().unwrap().tint
+            frame(&w, &mut cache)
+                .instances()
+                .next()
+                .unwrap()
+                .surface()
+                .tint,
+            first.instances().next().unwrap().surface().tint
         );
         let retained = frame(&w, &mut cache);
         let mut w2 = scene(2.)?;
         let replaced = frame(&w2, &mut cache);
-        assert_eq!(replaced.instances().next().unwrap().world_pos.x, 2.);
-        assert_eq!(retained.instances().next().unwrap().world_pos.x, 1.);
+        assert_eq!(
+            replaced.instances().next().unwrap().transform().position.x,
+            2.
+        );
+        assert_eq!(
+            retained.instances().next().unwrap().transform().position.x,
+            1.
+        );
         w2.update_streaming(DVec3::splat(5000.))?;
         assert_eq!(frame(&w2, &mut cache).instance_count(), 0);
         assert_eq!(cache.render_world.page_count(), 0);
         assert_eq!(cache.render_world.stats().retired, 1);
-        assert_eq!(replaced.instances().next().unwrap().world_pos.x, 2.);
+        assert_eq!(
+            replaced.instances().next().unwrap().transform().position.x,
+            2.
+        );
         Ok(())
     }
 
@@ -1159,45 +1155,134 @@ mod tests {
                 cache,
             );
             assert_eq!(frame.scene.instance_count(), 1);
-            let first = frame.scene.instances().next().unwrap().clone();
+            let first = frame.scene.instances().next().unwrap();
+            assert_eq!(
+                first.model_at(DVec3::X * x),
+                first.previous_model_at(DVec3::X * x)
+            );
+            let result = (first.entity(), *first.transform(), *first.bounds());
             let ptr = frame.scene.skin_matrices.as_ptr();
             let skin = cache.begin_frame(frame.into_buffers(), 1);
             assert!(skin.is_empty());
             assert_eq!(ptr, skin.as_ptr());
-            first
+            result
         };
         let mut cache = ExtractionCache::default();
         let first = extract(&w, &mut cache, 0.);
         assert_eq!(cache.reused_items, 0);
         let next = extract(&w, &mut cache, 1000.);
         assert_eq!(cache.reused_items, 1);
-        assert_eq!(next.model_at(DVec3::X * 1000.).w_axis.x, -988.);
+        assert_eq!(next.1.model_at(DVec3::X * 1000.).w_axis.x, -988.);
         assert_eq!(
-            next.model_at(DVec3::X * 1000.),
-            next.previous_model_at(DVec3::X * 1000.)
+            next.2.center_at(DVec3::X * 1000.).x,
+            first.2.center_at(DVec3::ZERO).x - 1000.
         );
-        assert_eq!(
-            next.bounds_center_at(DVec3::X * 1000.).x,
-            first.bounds_center_at(DVec3::ZERO).x - 1000.
-        );
-        w.set_world_transform(first.entity, DVec3::X * 15., Quat::IDENTITY, None);
+        w.set_world_transform(first.0, DVec3::X * 15., Quat::IDENTITY, None);
         assert_eq!(
             extract(&w, &mut cache, 10.)
+                .1
                 .model_at(DVec3::X * 10.)
                 .w_axis
                 .x,
             5.
         );
         assert_eq!(cache.reused_items, 0);
+        assets.insert_named("unrelated", primitives::unit_cube());
+        let _ = extract(&w, &mut cache, 0.);
+        assert_eq!(cache.reused_items, 1);
         let mut changed = primitives::unit_cube();
         changed.bounds_radius = 35.;
         assets.insert_with_id(mesh.id, changed);
-        assert_eq!(extract(&w, &mut cache, 0.).bounds_radius, 35.);
+        assert_eq!(extract(&w, &mut cache, 0.).2.radius, 35.);
         w.update_streaming(DVec3::splat(5000.)).unwrap();
         w.update_streaming(DVec3::ZERO).unwrap();
         let fresh = extract(&w, &mut cache, 0.);
-        assert_ne!(first.entity, fresh.entity);
-        assert_eq!(fresh.world_pos.x, 12.);
+        assert_ne!(first.0, fresh.0);
+        assert_eq!(fresh.1.position.x, 12.);
+    }
+
+    #[test]
+    fn typed_skin_and_surface_columns_are_independent_of_parent_and_history() -> anyhow::Result<()>
+    {
+        use engine_world::{
+            ClusterGeometryComponent, GeometryMode, MaterialComponent, MaterialInstanceComponent,
+            MeshComponent, SkinComponent, TextureOverrideComponent,
+        };
+        let assets = AssetRegistry::new();
+        let mesh = assets.insert_named("box", primitives::unit_cube());
+        let base = assets.insert_named("stone", MaterialAsset::default());
+        let mut w = World::new(Default::default(), 1)?;
+        let root = w.spawn(Default::default())?;
+        let part = w.spawn(Default::default())?;
+        let other = w.spawn(EntitySpawnDesc {
+            mesh: mesh.id,
+            ..Default::default()
+        })?;
+        w.attach(other, root);
+        w.insert_bundle(
+            part,
+            (
+                MeshComponent(mesh.id),
+                MaterialComponent(base.id),
+                MaterialInstanceComponent(AssetId(2)),
+                TextureOverrideComponent(AssetId(3)),
+                SkinComponent { pose_source: root },
+                ClusterGeometryComponent {
+                    mode: GeometryMode::Traditional,
+                    allow_voxel_fallback: false,
+                },
+            ),
+        );
+        let capture = |world: &World| {
+            extract_snapshot(
+                1,
+                0.,
+                world,
+                &assets,
+                test_camera(),
+                Mat4::IDENTITY,
+                &mut HashMap::new(),
+                &HashMap::from([(root, (2, 2))]),
+                &HashMap::from([(root, (0, 2))]),
+                None,
+                None,
+                vec![Mat4::IDENTITY; 4],
+                None,
+            )
+        };
+        let a = capture(&w);
+        let b = a.scene.instance_batches().next().unwrap();
+        assert_eq!(b.entities, [part, other]);
+        assert_eq!(b.geometry[0].policy.mode, GeometryMode::Traditional);
+        assert_eq!(
+            b.surfaces[0].material,
+            engine_assets::MaterialKey {
+                base: base.id,
+                parameters: AssetId(2),
+                textures: AssetId(3)
+            }
+        );
+        assert_eq!(
+            (b.skins[0].offset, b.skins[0].previous, b.skins[0].count),
+            (2, 0, 2)
+        );
+        assert_eq!(b.skins[1].count, 0);
+        w.despawn(root);
+        let recycled = w.spawn(Default::default())?;
+        assert_eq!(root.index, recycled.index);
+        let stale = capture(&w);
+        assert_eq!(
+            stale
+                .scene
+                .instances()
+                .find(|v| v.entity() == part)
+                .unwrap()
+                .skin()
+                .count,
+            0
+        );
+        assert_eq!(b.skins[0].count, 2);
+        Ok(())
     }
 
     #[test]
@@ -1291,7 +1376,7 @@ mod tests {
 
         // Zero flattened child entities, zero CPU bone_attachments!
         assert!(world.bone_attachments().is_empty());
-        assert_eq!(world.assemblies().len(), 2);
+        assert_eq!(world.query::<engine_world::AssemblyComponent>().count(), 2);
 
         let cam = test_camera();
         let mut prev_models = HashMap::new();
@@ -1316,15 +1401,15 @@ mod tests {
             "2 assembly entities must emit 2 items (zero flattening!)"
         );
         for item in snap.scene.instances() {
-            assert_eq!(item.assembly, asm_h.id);
-            assert_ne!(item.skin_offset, u32::MAX);
-            assert_eq!(item.skin_count as usize, FOLIAGE_BONE_COUNT);
+            assert_eq!(item.geometry().assembly, asm_h.id);
+            assert_ne!(item.skin().offset, u32::MAX);
+            assert_eq!(item.skin().count as usize, FOLIAGE_BONE_COUNT);
             assert_eq!(
-                (item.prev_skin_offset - item.skin_offset) as usize,
+                (item.skin().previous - item.skin().offset) as usize,
                 FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT
             );
-            assert!(item.motion_valid);
-            assert!(item.bounds_radius >= 4.5);
+            assert!(item.motion_valid());
+            assert!(item.bounds().radius >= 4.5);
         }
 
         // Rigid placements inherit their parent palette even without vertex weights.
@@ -1348,12 +1433,17 @@ mod tests {
         );
         assert_eq!(rigid.scene.instance_count(), 2);
         for item in rigid.scene.instances() {
-            assert_eq!(item.skin_count as usize, FOLIAGE_BONE_COUNT);
-            assert_eq!(item.prev_skin_offset, item.skin_offset + count as u32);
+            assert_eq!(item.skin().count as usize, FOLIAGE_BONE_COUNT);
+            assert_eq!(item.skin().previous, item.skin().offset + count as u32);
         }
 
         world.despawn(e0);
         world.despawn(e1);
-        assert!(world.assemblies().is_empty());
+        assert!(
+            world
+                .query::<engine_world::AssemblyComponent>()
+                .next()
+                .is_none()
+        );
     }
 }

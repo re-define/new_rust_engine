@@ -1,6 +1,6 @@
 //! Game thread projection of spatial blocks and ECS components.
 use super::*;
-fn reuse_vec<T>(mut buffer: Vec<T>, needed: usize) -> Vec<T> {
+pub(super) fn reuse_vec<T>(mut buffer: Vec<T>, needed: usize) -> Vec<T> {
     buffer.clear();
     // Release an outlier after a large population or residency drop.
     if buffer.capacity() > needed.saturating_mul(4)
@@ -12,7 +12,16 @@ fn reuse_vec<T>(mut buffer: Vec<T>, needed: usize) -> Vec<T> {
     buffer
 }
 
+use engine_assets::MaterialKey;
 use engine_core::BlockId;
+use engine_world::{
+    AssemblyComponent, ClusterGeometryComponent, GeometryMode, MaterialComponent,
+    MaterialInstanceComponent, MeshComponent, ShadowComponent, SkeletonComponent, SkinComponent,
+    TextureOverrideComponent, TintComponent, VisibilityComponent,
+};
+mod bindings;
+use bindings::Binding;
+
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Default, Debug, Copy, Clone)]
@@ -30,7 +39,8 @@ pub struct RenderWorld {
     source: u64,
     tick: u64,
     blocks: HashMap<BlockId, StaticBlock>,
-    overrides: HashMap<EntityId, RenderComponent>,
+    bindings: Vec<Binding>,
+    dependents: HashMap<AssetId, HashSet<BlockId>>,
     dirty: HashSet<BlockId>,
     discontinuities: HashSet<EntityId>,
     asset_revision: u64,
@@ -45,58 +55,15 @@ impl RenderWorld {
         self.blocks.len()
     }
 
-    fn invalidate(&mut self, world: &World, id: EntityId, discontinuous: bool) {
-        if let Some(loc) = world.location(id) {
-            self.dirty.insert(loc.block_id);
-            if discontinuous {
-                self.discontinuities.insert(id);
-            }
-        }
-    }
-    fn prepare(&mut self, world: &World, revision: u64, offsets: (Option<u32>, Option<u32>)) {
-        self.stats = Default::default();
-        self.dirty.clear();
-        self.discontinuities.clear();
-        let switched = self.source != world.world_id();
-        if switched || self.asset_revision != revision || self.foliage_offsets != offsets {
-            self.stats.retired = self.blocks.len();
-            self.blocks.clear();
-            self.asset_revision = revision;
-            self.foliage_offsets = offsets;
-        }
-        if switched {
-            self.source = world.world_id();
-            self.tick = 0;
-            self.overrides.clear();
-        }
-        if let Some(removed) = world.removed_since::<RenderComponent>(self.tick) {
-            for id in removed {
-                self.overrides.remove(&id);
-                self.invalidate(world, id, true);
-            }
-        } else {
-            // A slow consumer missed part of the removal log.
-            for (id, _) in std::mem::take(&mut self.overrides) {
-                self.invalidate(world, id, true);
-            }
-            self.tick = 0;
-        }
-        for (id, &next) in world.query_changed::<RenderComponent>(self.tick) {
-            let prev = self.overrides.insert(id, next);
-            if prev != Some(next) {
-                let discontinuous = prev.is_none_or(|v| {
-                    (v.visible, v.mesh, v.material) != (next.visible, next.mesh, next.material)
-                });
-                self.invalidate(world, id, discontinuous);
-            }
-        }
-        self.tick = world.change_tick();
-    }
-
     fn finish(&mut self) {
         let before = self.blocks.len();
-        self.blocks
-            .retain(|_, block| std::mem::take(&mut block.used));
+        self.blocks.retain(|bid, block| {
+            if std::mem::take(&mut block.used) {
+                return true;
+            }
+            Self::remove_links(&mut self.dependents, *bid, &block.assets);
+            false
+        });
         self.stats.retired += before - self.blocks.len();
     }
 }
@@ -125,7 +92,8 @@ struct StaticBlock {
     version: u64,
     residency: ChunkResidency,
     used: bool,
-    items: Arc<[ExtractedRenderItem]>,
+    items: Arc<RenderColumns>,
+    assets: Vec<AssetId>,
 }
 
 /// Extract an immutable `RenderSnapshot` from the chunked `World` at the end of a Game Thread tick.
@@ -190,11 +158,7 @@ pub fn extract_snapshot_cached(
     {
         prev_world_models.clear();
     }
-    render.prepare(
-        world,
-        assets.revision(),
-        (foliage_skin_base, prev_foliage_skin_base),
-    );
+    render.prepare(world, assets, (foliage_skin_base, prev_foliage_skin_base));
     cache.reused_items = 0;
     cache.affected.clear();
     let mut touch = |id| {
@@ -211,10 +175,8 @@ pub fn extract_snapshot_cached(
     let mut batches = reuse_vec(std::mem::take(&mut cache.spare.batches), 0);
     cache.last_frame = Some(frame_index);
     cache.current_models.clear();
-    let mut items = reuse_vec(
-        std::mem::take(&mut cache.spare.items),
-        entity_skin_slices.keys().len() + cache.display.len(),
-    );
+    let mut items = std::mem::take(&mut cache.spare.items)
+        .reuse(entity_skin_slices.keys().len() + cache.display.len());
     let mut dir_lights: Vec<(EntityId, GpuLight, bool)> = Vec::new();
     let mut local_lights = Vec::new();
     let mut mesh_meta_cache: HashMap<AssetId, Option<([f32; 3], f32, bool)>> =
@@ -244,30 +206,10 @@ pub fn extract_snapshot_cached(
         }
         let bytes = world.arena().block_bytes(bid);
         let mut cacheable = authored && !affected;
+        let mut dependencies = Vec::new();
         for i in 0..block_soa::block_count(bytes) {
             let mut row = block_soa::read_row(bytes, i);
-            let overrides = render.overrides.get(&row.id);
-            if let Some(o) = overrides {
-                if let Some(v) = o.mesh {
-                    row.mesh = v;
-                }
-                if let Some(v) = o.material {
-                    row.material = v;
-                }
-                if let Some(v) = o.tint {
-                    row.tint = v;
-                }
-                for (flag, value) in [
-                    (EntityTags::VISIBLE, o.visible),
-                    (EntityTags::CAST_SHADOW, o.cast_shadow),
-                ] {
-                    match value {
-                        Some(true) => row.tags.insert(flag),
-                        Some(false) => row.tags.remove(flag),
-                        None => {}
-                    }
-                }
-            }
+            let binding = render.binding(row.id);
             let display = cache.display.get(&row.id);
             let (world_pos, rotation) = display.copied().unwrap_or_else(|| {
                 let pos = if header.chunk_slot == engine_world::world::PERSISTENT_CHUNK_SLOT {
@@ -356,28 +298,32 @@ pub fn extract_snapshot_cached(
                 }
             }
 
-            // 2. Visible Renderable Entities -> ExtractedRenderItem (regular mesh OR GPU-native Nanite Assembly!)
-            if !row.tags.contains(EntityTags::VISIBLE) {
+            let Some(binding) = binding.filter(|b| b.visible) else {
                 continue;
-            }
-            let asm_id = if overrides.is_some_and(|o| o.mesh.is_some()) {
-                AssetId::INVALID
-            } else {
-                world
-                    .assemblies()
-                    .get(&row.id)
-                    .copied()
-                    .unwrap_or(AssetId::INVALID)
             };
-            if !asm_id.is_valid() && !row.mesh.is_valid() {
+            let mesh = binding.mesh;
+            let asm_id = if mesh.is_valid() {
+                AssetId::INVALID
+            } else {
+                binding.assembly
+            };
+            if !asm_id.is_valid() && !mesh.is_valid() {
                 continue;
             }
-            let mesh_h = AssetHandle::<MeshAsset>::new(row.mesh);
-            let mat_h = AssetHandle::<MaterialAsset>::new(if row.material.is_valid() {
-                row.material
-            } else {
-                AssetId::INVALID
-            });
+            row.tags.insert(EntityTags::VISIBLE);
+            if binding.cast {
+                row.tags.insert(EntityTags::CAST_SHADOW);
+            }
+            if binding.geometry.mode == GeometryMode::ClusterLod {
+                row.tags.insert(EntityTags::CLUSTER_LOD);
+            }
+            if cacheable {
+                let id = if asm_id.is_valid() { asm_id } else { mesh };
+                if !dependencies.contains(&id) {
+                    dependencies.push(id);
+                }
+            }
+            let mesh_h = AssetHandle::<MeshAsset>::new(mesh);
             let Some((bounds_center, bounds_radius, has_joints)) = (if asm_id.is_valid() {
                 *asm_meta_cache.entry(asm_id).or_insert_with(|| {
                     let asm = assets.get(
@@ -427,7 +373,7 @@ pub fn extract_snapshot_cached(
                     Some((bc, br, any_joints))
                 })
             } else {
-                *mesh_meta_cache.entry(row.mesh).or_insert_with(|| {
+                *mesh_meta_cache.entry(mesh).or_insert_with(|| {
                     assets
                         .get(mesh_h)
                         .map(|m| (m.bounds_center, m.bounds_radius, !m.joints.is_empty()))
@@ -444,7 +390,11 @@ pub fn extract_snapshot_cached(
                     | EntityTags::DYNAMIC_BODY.0
                     | EntityTags::KINEMATIC.0,
             );
-            let skin = entity_skin_slices.get(&row.id);
+            let source = binding.pose_source.unwrap_or(row.id);
+            let skin = (source == row.id || world.is_alive(source))
+                .then(|| entity_skin_slices.get(&source))
+                .flatten();
+            cacheable &= binding.pose_source.is_none();
             let is_dynamic_transform = display.is_some()
                 || row.tags.intersects(DYNAMIC_MASK)
                 || skin.is_some()
@@ -464,7 +414,7 @@ pub fn extract_snapshot_cached(
             // Assign either Character UAF dual-frame skin slice OR 12-Bone Foliage Nanite Skin slice (zero WPO!)
             let (skin_offset, prev_skin_offset, skin_count) = if let Some(&(off, cnt)) = skin {
                 let prev_off = entity_prev_skin_slices
-                    .get(&row.id)
+                    .get(&source)
                     .filter(|&&(_, pc)| pc == cnt)
                     .map(|&(po, _)| po)
                     .unwrap_or_else(|| {
@@ -498,36 +448,63 @@ pub fn extract_snapshot_cached(
             let bounds_center_world = world_pos + bounds_offset_w.as_dvec3();
             let world_radius = (bounds_radius * max_scl).max(row.bounds[3]);
 
-            items.push(ExtractedRenderItem {
-                entity: row.id,
+            cacheable &= !is_dynamic_transform && motion_valid;
+            items.entities.push(row.id);
+            items.geometry.push(RenderGeometry {
                 mesh: mesh_h,
-                material: mat_h,
                 assembly: asm_id,
+                policy: binding.geometry,
                 tags: row.tags,
-                rotation_scale,
-                previous_rotation_scale,
-                previous_world_pos,
-                motion_valid,
-                tint: row.tint,
-                skin_offset,
-                prev_skin_offset,
-                skin_count,
                 residency,
-                bounds_radius: world_radius,
-                world_pos,
-                bounds_center_world,
-                is_dynamic_transform,
+            });
+            items.surfaces.push(RenderSurface {
+                material: binding.material,
+                tint: binding.tint,
+            });
+            items.transforms.push(RenderTransform {
+                position: world_pos,
+                rotation_scale,
+            });
+            items.history.push(RenderMotion {
+                previous: RenderTransform {
+                    position: previous_world_pos,
+                    rotation_scale: previous_rotation_scale,
+                },
+                valid: motion_valid,
+                dynamic: is_dynamic_transform,
+            });
+            items.bounds.push(RenderBounds {
+                center: bounds_center_world,
+                radius: world_radius,
+            });
+            items.skins.push(RenderSkin {
+                offset: skin_offset,
+                previous: prev_skin_offset,
+                count: skin_count,
             });
         }
-        if cacheable
-            && !items[start..]
-                .iter()
-                .any(|item| item.is_dynamic_transform || !item.motion_valid)
-        {
-            let page: Arc<[_]> = Arc::from(&items[start..]);
-            items.truncate(start);
+        if cacheable {
+            let page = Arc::new(items.freeze_tail(start));
             if !page.is_empty() {
                 batches.push(RenderBatch::Shared(page.clone()));
+            }
+            if let Some(old) = render.blocks.get(&bid) {
+                RenderWorld::remove_links(&mut render.dependents, bid, &old.assets);
+            }
+            // An assembly's bound also depends on each part mesh.
+            for item in page.geometry.iter().filter(|p| p.assembly.is_valid()) {
+                if let Some(asm) = assets.get(
+                    AssetHandle::<engine_assets::NaniteAssemblyAsset>::new(item.assembly),
+                ) {
+                    for part in &asm.parts {
+                        if !dependencies.contains(&part.mesh.id) {
+                            dependencies.push(part.mesh.id);
+                        }
+                    }
+                }
+            }
+            for &id in &dependencies {
+                render.dependents.entry(id).or_default().insert(bid);
             }
             let old = render.blocks.insert(
                 bid,
@@ -537,6 +514,7 @@ pub fn extract_snapshot_cached(
                     residency,
                     used: true,
                     items: page,
+                    assets: dependencies,
                 },
             );
             if old.is_some() {

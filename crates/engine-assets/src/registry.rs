@@ -1,6 +1,7 @@
-use engine_core::{AssetHandle, AssetId};
+use engine_core::{AssetHandle, AssetId, UntypedAssetRef};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,8 @@ impl<T: Asset> ErasedStorage for TypedStorage<T> {
 #[derive(Default)]
 pub struct AssetRegistry {
     revision: std::sync::atomic::AtomicU64,
+    // Independent render, animation and physics readers never consume each other's updates.
+    journal: RwLock<VecDeque<UntypedAssetRef>>,
     storages: RwLock<HashMap<TypeId, Box<dyn ErasedStorage>>>,
 }
 
@@ -71,6 +74,31 @@ impl AssetRegistry {
 
     pub fn revision(&self) -> u64 {
         self.revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// None means that the reader must rebuild its projection. The returned
+    /// revision is captured under the same lock as the copied journal tail.
+    pub fn changes_since(&self, since: u64) -> (u64, Option<Vec<UntypedAssetRef>>) {
+        if self.revision() == since {
+            return (since, Some(Vec::new()));
+        }
+        let journal = self.journal.read().unwrap();
+        let current = self.revision();
+        let Some(distance) = current
+            .checked_sub(since)
+            .filter(|&n| n <= journal.len() as u64)
+        else {
+            return (current, None);
+        };
+        (
+            current,
+            Some(
+                journal
+                    .range(journal.len() - distance as usize..)
+                    .copied()
+                    .collect(),
+            ),
+        )
     }
 
     pub fn register_asset_type<T: Asset>(&self) {
@@ -111,6 +139,11 @@ impl AssetRegistry {
             .write()
             .unwrap()
             .insert(id, AssetState::Resident);
+        let mut journal = self.journal.write().unwrap();
+        if journal.len() == 4096 {
+            journal.pop_front();
+        }
+        journal.push_back(AssetHandle::<T>::new(id).untyped());
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         AssetHandle::new(id)
@@ -169,4 +202,28 @@ impl AssetRegistry {
             .map(|(&id, arc)| (AssetHandle::new(id), Arc::clone(arc)))
             .collect()
     }
+}
+
+#[test]
+fn asset_changes_are_typed_bounded_and_repeatable() {
+    struct A;
+    struct B;
+    impl Asset for A {
+        const TYPE_NAME: &'static str = "A";
+    }
+    impl Asset for B {
+        const TYPE_NAME: &'static str = "B";
+    }
+    let r = AssetRegistry::new();
+    let a = r.insert_named("same", A);
+    let first = r.revision();
+    let b = r.insert_named("same", B);
+    let (end, delta) = r.changes_since(first);
+    assert_eq!(delta, Some(vec![b.untyped()]));
+    assert_eq!(r.changes_since(0).1, Some(vec![a.untyped(), b.untyped()]));
+    for _ in 0..4096 {
+        r.insert_named("same", A);
+    }
+    assert!(r.changes_since(first).1.is_none());
+    assert_eq!(r.changes_since(end).1.unwrap().len(), 4096);
 }

@@ -18,9 +18,18 @@ impl EngineRuntime {
         anim.warps.clear();
         anim.previous.clear();
         anim.current.clear();
-        let revision = self.assets.revision();
-        if revision != anim.revision {
-            anim.rigs.clear();
+        if self.assets.revision() != anim.revision {
+            let (revision, delta) = self.assets.changes_since(anim.revision);
+            match delta {
+                Some(changes) => {
+                    for change in changes {
+                        if let Some(rig) = change.cast::<SkeletonAsset>() {
+                            anim.rigs.remove(&rig.id);
+                        }
+                    }
+                }
+                None => anim.rigs.clear(),
+            }
             anim.revision = revision;
         }
         let projected_scale = camera.height as f32 / (0.5 * camera.fov_y_rad).tan();
@@ -46,14 +55,13 @@ impl EngineRuntime {
             if !ready && !npc.uaf.palette.is_empty() {
                 continue;
             }
-            let Some(row) = self.world.get_row(npc.entity) else {
-                continue;
-            };
-            let skeleton = if row.skeleton.is_valid() {
-                row.skeleton
-            } else {
-                self.shared_skeleton.map_or(AssetId::INVALID, |h| h.id)
-            };
+            let skeleton = self
+                .world
+                .component::<engine_world::SkeletonComponent>(npc.entity)
+                .map(|s| s.0)
+                .filter(|id| id.is_valid())
+                .or_else(|| self.shared_skeleton.map(|s| s.id))
+                .unwrap_or(AssetId::INVALID);
             let bank = self
                 .locomotion_sets
                 .get(&skeleton)

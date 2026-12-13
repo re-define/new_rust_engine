@@ -138,6 +138,7 @@ type QueryPlans = RwLock<HashMap<Vec<TypeId>, Arc<[usize]>>>;
 pub(crate) struct Components {
     pub(super) tables: Vec<Archetype>,
     pub(super) changes: Changes,
+    pub(super) spawn_tables: [usize; 64],
     signatures: HashMap<Vec<TypeId>, usize>,
     edges: HashMap<(usize, TypeId), usize>,
     index: HashMap<TypeId, Vec<usize>>,
@@ -148,6 +149,7 @@ impl Default for Components {
         Self {
             tables: vec![Archetype::new(vec![])],
             changes: Changes::default(),
+            spawn_tables: [0; 64],
             signatures: HashMap::from([(vec![], 0)]),
             edges: HashMap::new(),
             index: HashMap::new(),

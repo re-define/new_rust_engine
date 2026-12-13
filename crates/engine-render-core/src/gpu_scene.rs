@@ -20,11 +20,13 @@ use engine_assets::{
     AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, MeshAsset, NaniteAssemblyAsset,
     TextureUsage, is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
+use engine_assets::{MaterialKey, MaterialParameters, TextureAsset, TextureSet};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, TransientMemoryHeap, VulkanDevice, align_up_u64,
 };
+use engine_world::{ClusterGeometryComponent, GeometryMode};
 use gpu_allocator::MemoryLocation;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
@@ -1617,7 +1619,7 @@ pub struct GpuSceneCache {
     pub bindless: Arc<BindlessHeap>,
     pub pipelines: RenderPipelines,
     pub targets: FrameRenderTargets,
-    pub meshes: HashMap<AssetId, GpuMeshBuffers>,
+    meshes: HashMap<(AssetId, bool, bool), GpuMeshBuffers>,
     /// Persistent `GpuOnly` Mesh Table (`GpuMeshTableEntry[MAX_MESHES]`) replacing 3×8B BDAs per instance!
     pub mesh_table_buf: GpuBuffer,
     next_mesh_idx: u32,
@@ -1656,8 +1658,9 @@ pub struct GpuSceneCache {
     pub geom_streaming: GeometryStreamingSystem,
     /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
     pub material_table_buf: GpuBuffer,
-    asset_to_mat_slot: HashMap<AssetId, u32>,
-    dirty_materials: HashSet<AssetId>,
+    asset_to_mat_slot: HashMap<MaterialKey, u32>,
+    material_textures: HashMap<MaterialKey, [AssetId; 7]>,
+    asset_revision: u64,
     pending_mat_uploads: Vec<(u32, GpuMaterial)>,
     material_slots_used: u32,
     pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
@@ -2467,7 +2470,8 @@ impl GpuSceneCache {
             geom_streaming,
             material_table_buf,
             asset_to_mat_slot: HashMap::new(),
-            dirty_materials: HashSet::new(),
+            material_textures: HashMap::new(),
+            asset_revision: 0,
             pending_mat_uploads: vec![(0, default_mat)],
             material_slots_used: 1,
             frame_bufs,
@@ -2509,12 +2513,15 @@ impl GpuSceneCache {
         })
     }
 
-    pub fn ensure_mesh_uploaded(
+    fn ensure_mesh_uploaded(
         &mut self,
         id: AssetId,
+        policy: ClusterGeometryComponent,
         assets: &AssetRegistry,
     ) -> Result<Option<MeshDrawInfo>> {
-        if let Some(m) = self.meshes.get(&id) {
+        let dag = self.device.supports_mesh_shader && policy.mode != GeometryMode::Traditional;
+        let key = (id, dag, dag && policy.allow_voxel_fallback);
+        if let Some(m) = self.meshes.get(&key) {
             return Ok(Some(m.draw_info()));
         }
         let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
@@ -2527,8 +2534,8 @@ impl GpuSceneCache {
             return Ok(None);
         }
 
-        let dag_eligible = self.device.supports_mesh_shader && is_dag_eligible_mesh(&mesh);
-        let allow_voxels = is_voxel_dag_mesh(&mesh);
+        let dag_eligible = dag && is_dag_eligible_mesh(&mesh);
+        let allow_voxels = policy.allow_voxel_fallback && is_voxel_dag_mesh(&mesh);
         let count = mesh.indices.len() as u32;
 
         // P2 Real Cluster-Page-Level Virtual Geometry Path:
@@ -2566,7 +2573,7 @@ impl GpuSceneCache {
                     },
                 ));
                 self.meshes.insert(
-                    id,
+                    key,
                     GpuMeshBuffers {
                         vertex_buf: None,
                         skin_buf: None,
@@ -2579,7 +2586,7 @@ impl GpuSceneCache {
                         has_voxel_bricks,
                     },
                 );
-                return Ok(Some(self.meshes[&id].draw_info()));
+                return Ok(Some(self.meshes[&key].draw_info()));
             }
         }
 
@@ -2739,7 +2746,7 @@ impl GpuSceneCache {
             },
         ));
         self.meshes.insert(
-            id,
+            key,
             GpuMeshBuffers {
                 vertex_buf: Some(vertex_buf),
                 skin_buf,
@@ -2752,7 +2759,7 @@ impl GpuSceneCache {
                 has_voxel_bricks: false,
             },
         );
-        Ok(Some(self.meshes[&id].draw_info()))
+        Ok(Some(self.meshes[&key].draw_info()))
     }
 
     #[inline]
@@ -2760,25 +2767,96 @@ impl GpuSceneCache {
         self.assembly_parts_used
     }
 
-    fn ensure_material_slot(
-        &mut self,
-        mat_h: AssetHandle<MaterialAsset>,
-        assets: &AssetRegistry,
-    ) -> Result<u32> {
-        if !mat_h.is_valid() {
+    /// Refresh a material slot in place for all instances, including assembly parts.
+    /// Texture backing resources are retired against the last submitted timeline.
+    fn refresh_material_pool(&mut self, assets: &AssetRegistry) -> Result<()> {
+        if self.asset_revision == assets.revision() {
+            return Ok(());
+        }
+        let (revision, updates) = assets.changes_since(self.asset_revision);
+        if self.asset_to_mat_slot.is_empty() {
+            self.asset_revision = revision;
+            return Ok(());
+        }
+        let mut materials = HashSet::new();
+        let mut textures = HashSet::new();
+        if let Some(updates) = &updates {
+            for change in updates {
+                if change.cast::<MaterialAsset>().is_some()
+                    || change.cast::<MaterialParameters>().is_some()
+                    || change.cast::<TextureSet>().is_some()
+                {
+                    materials.insert(change.id);
+                } else if change.cast::<TextureAsset>().is_some() {
+                    textures.insert(change.id);
+                }
+            }
+        } else {
+            textures.extend(
+                self.material_textures
+                    .values()
+                    .flatten()
+                    .filter(|id| id.is_valid())
+                    .copied(),
+            );
+        }
+        if !textures.is_empty() {
+            let retire = self
+                .device
+                .graphics_timeline_value
+                .load(std::sync::atomic::Ordering::Acquire);
+            for &id in &textures {
+                for usage in [
+                    TextureUsage::Color,
+                    TextureUsage::LutPalette,
+                    TextureUsage::LinearData,
+                    TextureUsage::NormalMap,
+                ] {
+                    self.vt.unload_texture(id, usage, retire);
+                }
+            }
+        }
+        if updates.is_none() || !materials.is_empty() || !textures.is_empty() {
+            let dirty = self
+                .asset_to_mat_slot
+                .iter()
+                .filter_map(|(&k, &slot)| {
+                    (updates.is_none()
+                        || [k.base, k.parameters, k.textures]
+                            .iter()
+                            .any(|id| materials.contains(id))
+                        || self.material_textures[&k]
+                            .iter()
+                            .any(|id| textures.contains(id)))
+                    .then_some((k, slot))
+                })
+                .collect::<Vec<_>>();
+            for (key, slot) in dirty {
+                self.upload_material(key, assets, Some(slot))?;
+            }
+        }
+        self.asset_revision = revision;
+        Ok(())
+    }
+    fn ensure_material_slot(&mut self, id: MaterialKey, assets: &AssetRegistry) -> Result<u32> {
+        if !id.base.is_valid() {
             return Ok(0);
         }
-        let id = mat_h.id;
-        let is_dirty = self.dirty_materials.remove(&id);
-        let existing_slot = self.asset_to_mat_slot.get(&id).copied();
-        if let Some(s) = existing_slot
-            && !is_dirty
-        {
-            return Ok(s);
+        if let Some(&slot) = self.asset_to_mat_slot.get(&id) {
+            return Ok(slot);
         }
-        let Some(m) = assets.get(mat_h) else {
+        self.upload_material(id, assets, None)
+    }
+    fn upload_material(
+        &mut self,
+        id: MaterialKey,
+        assets: &AssetRegistry,
+        existing_slot: Option<u32>,
+    ) -> Result<u32> {
+        let Some(m) = id.resolve(assets) else {
             return Ok(existing_slot.unwrap_or(0));
         };
+        self.material_textures.insert(id, m.texture_ids());
         let albedo_vt = match m.albedo_tex {
             Some(th) => self
                 .vt
@@ -2874,7 +2952,7 @@ impl GpuSceneCache {
         let mut resolved_parts: Vec<Option<ResolvedPart>> = Vec::with_capacity(asm.parts.len());
         for part in &asm.parts {
             let Some((mesh_idx, _, _, i_count, use_dag, bvh_depth)) =
-                self.ensure_mesh_uploaded(part.mesh.id, assets)?
+                self.ensure_mesh_uploaded(part.mesh.id, Default::default(), assets)?
             else {
                 resolved_parts.push(None);
                 continue;
@@ -2883,7 +2961,7 @@ impl GpuSceneCache {
                 resolved_parts.push(None);
                 continue;
             }
-            let mat_idx = self.ensure_material_slot(part.material, assets)?;
+            let mat_idx = self.ensure_material_slot(MaterialKey::new(part.material.id), assets)?;
             let bounds_sphere = assets
                 .get(part.mesh)
                 .map(|m| {
@@ -3099,10 +3177,13 @@ impl GpuSceneCache {
             }
         }
 
-        // 1. Persistent Dirty-Tracked Material Table: only resolve & queue NEW or DIRTY materials!
-        for item in snapshot.scene.instances() {
-            if item.material.is_valid() {
-                let _ = self.ensure_material_slot(item.material, assets)?;
+        self.refresh_material_pool(assets)?;
+        // Only resolve combinations that have never been used.
+        for view in snapshot.scene.instance_batches() {
+            for surface in view.surfaces {
+                if surface.material.base.is_valid() {
+                    self.ensure_material_slot(surface.material, assets)?;
+                }
             }
         }
 
@@ -3121,7 +3202,7 @@ impl GpuSceneCache {
         // 2A. Upload referenced meshes & group traditional (non-DAG) items deterministically via `BTreeMap`
         // (eliminating per-frame O(N log N) sorting of all 28k+ snapshot items!).
         struct PreparedMeta<'a> {
-            item: &'a crate::snapshot::ExtractedRenderItem,
+            item: crate::RenderItem<'a>,
             mesh_idx: u32,
             mat_idx: u32,
             flags: u32,
@@ -3142,39 +3223,39 @@ impl GpuSceneCache {
 
         for item in snapshot.scene.instances() {
             let mut flags = 0u32;
-            if item.tags.contains(EntityTags::VOXEL_FOLIAGE) {
+            if item.geometry().tags.contains(EntityTags::VOXEL_FOLIAGE) {
                 flags |= INST_FLAG_FOLIAGE;
-                if !item.is_dynamic_transform {
+                if !item.dynamic() {
                     flags |= INST_FLAG_VSM_STATIC_SKIN;
                 }
                 voxel_foliage_cnt += 1;
-            } else if item.tags.contains(EntityTags::WIND_ANIMATED) {
+            } else if item.geometry().tags.contains(EntityTags::WIND_ANIMATED) {
                 flags |= INST_FLAG_FOLIAGE;
-                if !item.is_dynamic_transform {
+                if !item.dynamic() {
                     flags |= INST_FLAG_VSM_STATIC_SKIN;
                 }
                 skeletal_foliage_cnt += 1;
             }
-            if item.tags.contains(EntityTags::WATER_EFFECT) {
+            if item.geometry().tags.contains(EntityTags::WATER_EFFECT) {
                 flags |= INST_FLAG_WATER;
             }
-            let is_proxy = item.tags.contains(EntityTags::HLOD_PROXY);
+            let is_proxy = item.geometry().tags.contains(EntityTags::HLOD_PROXY);
             if is_proxy {
                 flags |= INST_FLAG_HLOD_PROXY;
             }
-            let cast_shadow = item.tags.contains(EntityTags::CAST_SHADOW);
+            let cast_shadow = item.geometry().tags.contains(EntityTags::CAST_SHADOW);
             if cast_shadow {
                 flags |= INST_FLAG_CAST_SHADOW_NEAR;
             }
             let far_shadow_caster =
-                cast_shadow && (is_proxy || item.bounds_radius >= FAR_SHADOW_MIN_RADIUS_M);
+                cast_shadow && (is_proxy || item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M);
             if far_shadow_caster {
                 flags |= INST_FLAG_CAST_SHADOW_FAR;
             }
 
-            if item.assembly.is_valid() {
+            if item.geometry().assembly.is_valid() {
                 let Some((asm_offset, asm_count, asm_depth, asm_tris)) =
-                    self.ensure_assembly_uploaded(item.assembly, assets)?
+                    self.ensure_assembly_uploaded(item.geometry().assembly, assets)?
                 else {
                     continue;
                 };
@@ -3195,13 +3276,13 @@ impl GpuSceneCache {
             }
 
             let Some((mesh_idx, i_buf, i_type, i_count, use_dag, mesh_bvh_depth)) =
-                self.ensure_mesh_uploaded(item.mesh.id, assets)?
+                self.ensure_mesh_uploaded(item.geometry().mesh.id, item.geometry().policy, assets)?
             else {
                 continue;
             };
             let mat_idx = self
                 .asset_to_mat_slot
-                .get(&item.material.id)
+                .get(&item.surface().material)
                 .copied()
                 .unwrap_or(0);
 
@@ -3211,7 +3292,7 @@ impl GpuSceneCache {
             } else {
                 let p_idx = prepared.len();
                 trad_groups
-                    .entry((item.mesh.id, cast_shadow, far_shadow_caster))
+                    .entry((item.geometry().mesh.id, cast_shadow, far_shadow_caster))
                     .or_insert_with(|| (i_buf, i_type, i_count, Vec::new()))
                     .3
                     .push(p_idx);
@@ -3269,16 +3350,16 @@ impl GpuSceneCache {
 
         for (p_idx, meta) in prepared.iter().enumerate() {
             let item = meta.item;
-            let slot_idx = if let Some(&existing) = self.entity_to_slot.get(&item.entity) {
+            let slot_idx = if let Some(&existing) = self.entity_to_slot.get(&item.entity()) {
                 existing
             } else if let Some(reused) = self.free_instance_slots.pop() {
-                self.entity_to_slot.insert(item.entity, reused);
-                self.slot_to_entity[reused as usize] = Some(item.entity);
+                self.entity_to_slot.insert(item.entity(), reused);
+                self.slot_to_entity[reused as usize] = Some(item.entity());
                 reused
             } else if self.slot_to_entity.len() < Self::MAX_INSTANCES {
                 let s = self.slot_to_entity.len() as u32;
-                self.entity_to_slot.insert(item.entity, s);
-                self.slot_to_entity.push(Some(item.entity));
+                self.entity_to_slot.insert(item.entity(), s);
+                self.slot_to_entity.push(Some(item.entity()));
                 self.slot_seen_stamp.push(0);
                 self.prev_instances_cpu.push(GpuDrawInstance {
                     flags_and_skin: INST_FLAG_TOMBSTONE,
@@ -3295,43 +3376,43 @@ impl GpuSceneCache {
             self.slot_seen_stamp[s_usize] = stamp;
             self.high_water_slot = self.high_water_slot.max(slot_idx + 1);
 
-            let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) = if item.skin_offset != u32::MAX
-                && (item.skin_offset as usize).saturating_add(item.skin_count as usize)
+            let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) = if item.skin().offset
+                != u32::MAX
+                && (item.skin().offset as usize).saturating_add(item.skin().count as usize)
                     <= uploaded_skin_count
             {
-                let p_off = if item.prev_skin_offset != u32::MAX
-                    && (item.prev_skin_offset as usize).saturating_add(item.skin_count as usize)
+                let p_off = if item.skin().previous != u32::MAX
+                    && (item.skin().previous as usize).saturating_add(item.skin().count as usize)
                         <= uploaded_skin_count
                 {
-                    item.prev_skin_offset
+                    item.skin().previous
                 } else {
-                    item.skin_offset
+                    item.skin().offset
                 };
-                (item.skin_offset, p_off, item.skin_count)
+                (item.skin().offset, p_off, item.skin().count)
             } else {
                 (u32::MAX, u32::MAX, 0)
             };
 
-            let prev_model_idx = if item.is_dynamic_transform
-                && dynamic_prev_models.len() < Self::MAX_DYNAMIC_PREV_MODELS
-            {
-                let pm_idx = dynamic_prev_models.len() as u32;
-                let pr = mat4_to_rows3(item.previous_model_at(cam_wp));
-                dynamic_prev_models.push(GpuPrevModel {
-                    row0: pr[0],
-                    row1: pr[1],
-                    row2: pr[2],
-                });
-                pm_idx
-            } else {
-                u32::MAX
-            };
+            let prev_model_idx =
+                if item.dynamic() && dynamic_prev_models.len() < Self::MAX_DYNAMIC_PREV_MODELS {
+                    let pm_idx = dynamic_prev_models.len() as u32;
+                    let pr = mat4_to_rows3(item.previous_model_at(cam_wp));
+                    dynamic_prev_models.push(GpuPrevModel {
+                        row0: pr[0],
+                        row1: pr[1],
+                        row2: pr[2],
+                    });
+                    pm_idx
+                } else {
+                    u32::MAX
+                };
 
             let m_scene = item.model_at(scene_origin);
             let rows = mat4_to_rows3(m_scene);
             let bc_scene = item.bounds_center_at(scene_origin);
             let mut flags_and_skin = (meta.flags & 0xFFFF) | ((safe_skin_cnt.min(255)) << 16);
-            if item.tags.contains(EntityTags::CLUSTER_LOD) {
+            if item.geometry().tags.contains(EntityTags::CLUSTER_LOD) {
                 flags_and_skin |= INST_FLAG_CLUSTER_LOD;
             }
             let (cur_batch_idx, cur_batch_base) = if meta.use_dag {
@@ -3345,8 +3426,8 @@ impl GpuSceneCache {
                 model_row0: rows[0],
                 model_row1: rows[1],
                 model_row2: rows[2],
-                bounds_sphere: [bc_scene.x, bc_scene.y, bc_scene.z, item.bounds_radius],
-                tint_packed: pack_unorm8x4(item.tint),
+                bounds_sphere: [bc_scene.x, bc_scene.y, bc_scene.z, item.bounds().radius],
+                tint_packed: pack_unorm8x4(item.surface().tint),
                 mesh_idx: meta.mesh_idx,
                 material_idx: meta.mat_idx,
                 prev_model_idx,
@@ -3357,12 +3438,12 @@ impl GpuSceneCache {
                 assembly_transform_offset: meta.asm_offset,
                 assembly_transform_count: meta.asm_count,
                 // Key follows the entity across GPU slot reuse, LOD and page changes.
-                motion_key: item.entity.index ^ item.entity.generation.wrapping_mul(0x9e3779b9),
+                motion_key: item.entity().index ^ item.entity().generation.wrapping_mul(0x9e3779b9),
                 motion_invalid: u32::from(
-                    !item.motion_valid
-                        || (item.is_dynamic_transform && prev_model_idx == u32::MAX)
-                        || safe_skin_cnt.min(255) != item.skin_count
-                        || safe_prev_skin_off != item.prev_skin_offset,
+                    !item.motion_valid()
+                        || (item.dynamic() && prev_model_idx == u32::MAX)
+                        || safe_skin_cnt.min(255) != item.skin().count
+                        || safe_prev_skin_off != item.skin().previous,
                 ),
             };
 

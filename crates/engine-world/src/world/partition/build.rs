@@ -14,8 +14,7 @@ pub(super) struct Build {
     extra_blocks: Vec<BlockId>,
     ids: Vec<(EntityId, u32)>,
     names: Vec<(EntityId, String)>,
-    assemblies: Vec<(EntityId, AssetId)>,
-    lights: Vec<(EntityId, LightComponent)>,
+    components: crate::ecs::Components,
     physics: Vec<EntityId>,
     foliage: u32,
 }
@@ -57,14 +56,17 @@ impl Build {
             extra_blocks,
             ids: Vec::with_capacity(count),
             names: vec![],
-            assemblies: vec![],
-            lights: vec![],
+            components: Default::default(),
             physics: vec![],
             foliage: 0,
         })
     }
     pub fn cancel(self, w: &mut World) {
         for (id, _) in self.ids {
+            let loc = &mut w.registry.locations[id.index as usize];
+            loc.table = 0;
+            loc.page = 0;
+            loc.table_row = 0;
             w.registry.cancel_reserved(id);
         }
         w.spatial.arena.free_blocks(&self.blocks);
@@ -104,14 +106,13 @@ impl Build {
             };
             block_soa::push_row(bytes, World::make_row(id, &desc, origin)).expect("reserved row");
             self.ids.push((id, index as u32));
+            let loc = &mut w.registry.locations[id.index as usize];
+            loc.authored = true;
+            loc.chunk_coord = self.coord;
+            loc.sim_active = self.desired == ChunkResidency::ActiveSim;
+            self.components.spawn_columns(&mut w.registry, id, &desc);
             if !desc.name.is_empty() {
                 self.names.push((id, desc.name));
-            }
-            if desc.assembly.is_valid() {
-                self.assemblies.push((id, desc.assembly));
-            }
-            if let Some(light) = desc.light {
-                self.lights.push((id, light));
             }
             if desc.tags.contains(EntityTags::PHYSICS_ACTIVE) {
                 self.physics.push(id);
@@ -160,10 +161,8 @@ impl Build {
             .blocks
             .extend(self.blocks);
         w.relations.names.extend(self.names);
-        w.relations.assemblies.extend(self.assemblies);
-        if !self.lights.is_empty() {
-            w.insert_batch(self.lights);
-        }
+        w.components
+            .publish_columns(self.components, &mut w.registry);
         w.activity.entered_active_physics.extend(self.physics);
         w.activity.active_foliage_count += self.foliage;
         w.activity.entity_count += self.count as u32;
@@ -223,7 +222,7 @@ mod tests {
         assert!(w.is_alive(proxy));
         assert_eq!(w.query::<LightComponent>().count(), 0);
         assert_eq!(w.registry.slots().iter().filter(|l| l.alive).count(), 1);
-        assert!(w.assemblies().is_empty());
+        assert!(w.query::<crate::AssemblyComponent>().next().is_none());
         assert_eq!(w.simulation_changes().count(), 0);
         assert_eq!(w.stream_frame(far)?.pending_builds, 0);
         assert_eq!(w.arena().used_blocks_count(), 1);
@@ -232,7 +231,7 @@ mod tests {
         assert_eq!((stats.total_entities, stats.active_chunks), (10, 1));
         assert!(!w.is_alive(proxy));
         assert_eq!(w.query::<LightComponent>().count(), 10);
-        assert_eq!(w.assemblies().len(), 10);
+        assert_eq!(w.query::<crate::AssemblyComponent>().count(), 10);
         assert_eq!(w.take_streaming_physics_events().0.len(), 10);
         for (id, _) in w.query::<LightComponent>() {
             assert_eq!(w.name(id), Some("hidden"));

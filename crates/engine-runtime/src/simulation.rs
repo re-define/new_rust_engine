@@ -149,11 +149,11 @@ impl BodyBindings {
                 }
                 body
             } else {
-                if !row.physics_proxy.is_valid() {
+                let Some(&engine_world::PhysicsProxyComponent(proxy_id)) = world.component(id)
+                else {
                     continue;
-                }
-                let Some(proxy) =
-                    assets.get(AssetHandle::<PhysicsProxyAsset>::new(row.physics_proxy))
+                };
+                let Some(proxy) = assets.get(AssetHandle::<PhysicsProxyAsset>::new(proxy_id))
                 else {
                     self.waiting.insert(id);
                     continue;

@@ -121,7 +121,6 @@ struct Relations {
     scene_graph: SceneGraph,
     names: HashMap<EntityId, String>,
     bone_attachments: HashMap<EntityId, BoneSocketAttachment>,
-    assemblies: HashMap<EntityId, AssetId>,
 }
 
 #[derive(Default)]
@@ -322,14 +321,11 @@ impl World {
         let local_pos = (desc.world_position - origin).as_vec3();
         EntityRowData {
             id,
-            tags: desc.tags,
+            tags: desc
+                .tags
+                .without(EntityTags::VISIBLE | EntityTags::CAST_SHADOW | EntityTags::CLUSTER_LOD),
             transform: Transform::from_trs(local_pos, desc.rotation, desc.scale),
             bounds: [0.0, 0.0, 0.0, desc.bounds_radius],
-            mesh: desc.mesh,
-            material: desc.material,
-            skeleton: desc.skeleton,
-            physics_proxy: desc.physics_proxy,
-            tint: desc.tint,
         }
     }
 
@@ -378,14 +374,9 @@ impl World {
         loc.row_index = ridx;
         loc.source_row = 0;
 
+        self.components.spawn_columns(&mut self.registry, id, &desc);
         if !desc.name.is_empty() {
             self.relations.names.insert(id, desc.name);
-        }
-        if let Some(light) = desc.light {
-            self.insert_component(id, light);
-        }
-        if desc.assembly.is_valid() {
-            self.relations.assemblies.insert(id, desc.assembly);
         }
         if is_foliage_entity(desc.tags) {
             self.activity.active_foliage_count =
@@ -451,27 +442,6 @@ impl World {
         self.relations.scene_graph.remove_entity(id);
         self.relations.names.remove(&id);
         self.relations.bone_attachments.remove(&id);
-        self.relations.assemblies.remove(&id);
-    }
-
-    pub fn assemblies(&self) -> &HashMap<EntityId, AssetId> {
-        &self.relations.assemblies
-    }
-
-    pub fn set_assembly(&mut self, id: EntityId, assembly: AssetId) {
-        if !self.is_alive(id) {
-            return;
-        }
-        if assembly.is_valid() {
-            self.relations.assemblies.insert(id, assembly);
-        } else {
-            self.relations.assemblies.remove(&id);
-        }
-        let header = self
-            .spatial
-            .arena
-            .header_mut(self.registry.locations[id.index as usize].block_id);
-        header.version = header.version.wrapping_add(1);
     }
 
     pub fn world_position(&self, id: EntityId) -> Option<DVec3> {
@@ -543,7 +513,11 @@ impl World {
         xfs[loc.row_index as usize] = Transform::from_trs(local, rot, scl);
     }
 
+    /// Simulation and spatial bits. Render flags in scene descriptions become
+    /// VisibilityComponent, ShadowComponent and ClusterGeometryComponent at spawn.
     pub fn set_tags(&mut self, id: EntityId, tags: EntityTags) {
+        let tags =
+            tags.without(EntityTags::VISIBLE | EntityTags::CAST_SHADOW | EntityTags::CLUSTER_LOD);
         if !self.is_alive(id) {
             return;
         }
