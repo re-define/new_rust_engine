@@ -265,6 +265,8 @@ pub struct FrameTimings {
     pub physics_solve: f32,
     pub physics_query_clone: f32,
     pub streaming: f32,
+    /// Wall time of named scene waves including the ordered command commits.
+    pub scene_systems: f32,
     pub movement: f32,
     pub animation: f32,
     pub migration: f32,
@@ -534,7 +536,20 @@ impl EngineRuntime {
         &self.agent_ids
     }
     pub fn npcs(&self) -> impl Iterator<Item = AgentView<'_>> {
-        self.agent_ids.iter().filter_map(|&id| self.agent(id))
+        let mut activity = self.world.column_reader::<AgentActivity>();
+        let mut movers = self.world.column_reader::<MoverComponent>();
+        let mut poses = self.world.column_reader::<UafInstance>();
+        self.agent_ids
+            .iter()
+            .enumerate()
+            .filter_map(move |(slot, &id)| {
+                (activity(id)?.slot == slot).then_some(())?;
+                Some(AgentView {
+                    entity: id,
+                    mover: movers(id)?,
+                    uaf: poses(id)?,
+                })
+            })
     }
     pub fn agent_counts(&self) -> crate::AgentCounts {
         self.agents.counts

@@ -1,4 +1,4 @@
-//! Gather disjoint mutable references in caller order. A sparse mover or
+//! Gather typed columns in caller order. A sparse mover or
 //! pose work list must not scan inactive entities or borrow stale generations.
 use super::{
     archetype::{Packed, Table, values_mut},
@@ -26,6 +26,26 @@ fn selected_column<'a, T: Component>(
 }
 
 impl World {
+    /// Reuse a typed page slice for sparse, read-only work lists. Every lookup
+    /// still validates the entity generation. The borrow prevents relocation.
+    pub fn column_reader<'a, T: Component>(&'a self) -> impl FnMut(EntityId) -> Option<&'a T> {
+        let mut last = (0, 0);
+        let mut values: &[T] = &[];
+        move |id| {
+            let loc = self.registry.location(id)?;
+            let key = (loc.table, loc.page);
+            if key != last {
+                last = key;
+                values = self
+                    .components
+                    .page(loc)
+                    .and_then(|p| p.get::<T>())
+                    .map_or(&[], Vec::as_slice);
+            }
+            values.get(loc.table_row as usize)
+        }
+    }
+
     fn visit_selected<'a>(
         &'a mut self,
         ids: &[EntityId],
@@ -173,5 +193,34 @@ fn sparse_edits_preserve_input_order_across_pages_and_reject_aliases() -> anyhow
         *w.select_mut::<u32>(&[new_id])?[0].as_deref().unwrap(),
         9001
     );
+    Ok(())
+}
+
+#[test]
+fn sparse_reader_invalidates_on_page_signature_and_generation() -> anyhow::Result<()> {
+    let mut world = World::new(Default::default(), 2)?;
+    let ids = world.spawn_batch((0..700).map(|i| (EntitySpawnDesc::default(), (i,))))?;
+    let stale = ids[6];
+    world.despawn(stale);
+    let replacement = world.spawn(Default::default())?;
+    assert_eq!(replacement.index, stale.index);
+    world.insert_component(replacement, 99i32);
+    world.insert_component(ids[0], false);
+    world.remove_component::<i32>(ids[2]);
+    let mut read = world.column_reader::<i32>();
+    for id in [
+        ids[0],
+        ids[1],
+        ids[2],
+        replacement,
+        stale,
+        ids[642],
+        ids[15],
+        ids[16],
+        ids[0],
+        EntityId::INVALID,
+    ] {
+        assert_eq!(read(id), world.component::<i32>(id));
+    }
     Ok(())
 }

@@ -28,6 +28,7 @@ impl SceneJob {
 #[derive(Clone, Copy)]
 enum Stage {
     Receive,
+    SceneJobs,
     Streaming,
     Movement,
     Animation,
@@ -238,7 +239,7 @@ impl WorldSystemGraph {
         self.graph.add(
             spec,
             Node::new(
-                Stage::Other,
+                Stage::SceneJobs,
                 Task::Scene(SceneJob {
                     run: Box::new(f),
                     commands: Commands::default(),
@@ -421,7 +422,9 @@ impl EngineRuntime {
             if batch.len() > 1 {
                 self.world_graph
                     .run_shared(batch, &mut self.world, ctx, &self.workers)?;
-                start = Instant::now();
+                let now = Instant::now();
+                frame.timings.scene_systems += (now - start).as_secs_f32() * 1000.;
+                start = now;
                 continue;
             }
             let i = batch[0];
@@ -466,6 +469,7 @@ impl EngineRuntime {
             match node.stage {
                 Stage::Receive => t.physics_receive += node.elapsed,
                 Stage::Streaming => t.streaming += node.elapsed,
+                Stage::SceneJobs => t.scene_systems += node.elapsed,
                 Stage::Movement => t.movement += node.elapsed,
                 Stage::Animation => t.animation += node.elapsed,
                 Stage::Migration => t.migration += node.elapsed,

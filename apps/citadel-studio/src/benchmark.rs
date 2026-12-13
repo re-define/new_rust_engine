@@ -84,7 +84,7 @@ pub(super) fn run_benchmark(
         .transpose()?;
 
     let t0 = Instant::now();
-    let mut stages = [const { Vec::new() }; 8];
+    let mut stages = [const { Vec::new() }; 9];
     let mut poses = 0u64;
     let mut agents = [0usize; 7];
     let mut pages = [0_usize; 4];
@@ -204,6 +204,7 @@ pub(super) fn run_benchmark(
             t.physics_solve,
             t.physics_query_clone,
             t.streaming,
+            t.scene_systems,
             t.movement,
             t.animation,
             t.migration,
@@ -358,6 +359,7 @@ pub(super) fn run_benchmark(
         "Physics solve (async)",
         "Query clone (async)",
         "Streaming + ECS + bodies",
+        "Named scene systems",
         "Agent controllers",
         "Animation + skinning",
         "Migration",

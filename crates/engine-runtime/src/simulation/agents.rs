@@ -32,6 +32,8 @@ pub(crate) struct AgentSets {
     background: BTreeSet<usize>,
     cold: Vec<usize>,
     candidates: Vec<usize>,
+    activity_edits: Vec<(EntityId, AgentActivity)>,
+    simulation_edits: Vec<(EntityId, bool)>,
     pub work: Vec<usize>,
     pub counts: AgentCounts,
     pub changed: Vec<EntityId>,
@@ -171,61 +173,75 @@ impl AgentSets {
         }
         self.candidates.sort_unstable();
         self.candidates.dedup();
-        for i in 0..self.candidates.len() {
-            let slot = self.candidates[i];
-            let id = npcs[slot];
-            let prev = w.component::<AgentActivity>(id);
-            let was = prev.is_some_and(|a| a.active);
-            let mover = w.component::<MoverComponent>(id);
-            let feet = mover.map_or(DVec3::ZERO, |m| m.state.position);
-            let enabled = mover.is_some()
-                && w.component::<AgentController>(id).is_some()
-                && w.component::<AgentPolicy>(id).is_none_or(|p| p.enabled);
-            let active = enabled && w.simulation_active(feet, origin, was);
-            let ground = mover.and_then(|m| m.state.support);
-            if prev.is_none_or(|p| {
-                p.slot != slot || p.active != active || p.resumed || p.ground != ground
-            }) {
-                let support = match prev {
-                    Some(p) if p.ground == ground => p.support,
-                    _ => ground.and_then(|id| w.authored_cell(id)),
-                };
-                w.insert_component(
-                    id,
-                    AgentActivity {
-                        slot,
-                        active,
-                        resumed: active && !was,
-                        support,
-                        ground,
-                    },
-                );
-            }
-            if rebuild || active != was {
-                self.changed.push(id);
-            }
-            w.set_entity_sim_active(id, active);
-            if active {
-                self.awake.push(slot);
-                if self.cells[slot].is_some() {
-                    self.set_cell(slot, None);
-                    self.background.remove(&slot);
+        self.activity_edits.clear();
+        self.simulation_edits.clear();
+        {
+            let mut activity = w.column_reader::<AgentActivity>();
+            let mut movers = w.column_reader::<MoverComponent>();
+            let mut controllers = w.column_reader::<AgentController>();
+            let mut policies = w.column_reader::<AgentPolicy>();
+            for i in 0..self.candidates.len() {
+                let slot = self.candidates[i];
+                let id = npcs[slot];
+                let prev = activity(id);
+                let was = prev.is_some_and(|a| a.active);
+                let mover = movers(id);
+                let feet = mover.map_or(DVec3::ZERO, |m| m.state.position);
+                let enabled = mover.is_some()
+                    && controllers(id).is_some()
+                    && policies(id).is_none_or(|p| p.enabled);
+                let active = enabled && w.simulation_active(feet, origin, was);
+                let ground = mover.and_then(|m| m.state.support);
+                if prev.is_none_or(|p| {
+                    p.slot != slot || p.active != active || p.resumed || p.ground != ground
+                }) {
+                    let support = match prev {
+                        Some(p) if p.ground == ground => p.support,
+                        _ => ground.and_then(|id| w.authored_cell(id)),
+                    };
+                    self.activity_edits.push((
+                        id,
+                        AgentActivity {
+                            slot,
+                            active,
+                            resumed: active && !was,
+                            support,
+                            ground,
+                        },
+                    ));
                 }
-            } else {
-                let cell = chunk_coord(feet, cfg.chunk_size_m);
-                self.set_cell(slot, enabled.then_some((cell.x, cell.z)));
-                let nearby = enabled
-                    && self.origins.iter().any(|o| {
-                        let d = feet - *o;
-                        d.x * d.x + d.z * d.z <= f64::from(cfg.prefetch_radius_m).powi(2)
-                    });
-                self.resting[slot] = (feet, nearby);
-                if nearby {
-                    self.background.insert(slot);
+                if rebuild || active != was {
+                    self.changed.push(id);
+                }
+                self.simulation_edits.push((id, active));
+                if active {
+                    self.awake.push(slot);
+                    if self.cells[slot].is_some() {
+                        self.set_cell(slot, None);
+                        self.background.remove(&slot);
+                    }
                 } else {
-                    self.background.remove(&slot);
+                    let cell = chunk_coord(feet, cfg.chunk_size_m);
+                    self.set_cell(slot, enabled.then_some((cell.x, cell.z)));
+                    let nearby = enabled
+                        && self.origins.iter().any(|o| {
+                            let d = feet - *o;
+                            d.x * d.x + d.z * d.z <= f64::from(cfg.prefetch_radius_m).powi(2)
+                        });
+                    self.resting[slot] = (feet, nearby);
+                    if nearby {
+                        self.background.insert(slot);
+                    } else {
+                        self.background.remove(&slot);
+                    }
                 }
             }
+        }
+        for (id, activity) in self.activity_edits.drain(..) {
+            w.insert_component(id, activity);
+        }
+        for (id, active) in self.simulation_edits.drain(..) {
+            w.set_entity_sim_active(id, active);
         }
         self.cold.retain(|&i| {
             w.component::<UafInstance>(npcs[i])

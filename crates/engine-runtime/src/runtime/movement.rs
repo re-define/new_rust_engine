@@ -34,45 +34,46 @@ impl EngineRuntime {
         let mut active_npc_count = 0_u32;
         anim.movement.clear();
         anim.selection.clear();
-        for &npc_idx in &self.agents.work {
-            let id = self.agent_ids[npc_idx];
-            let Some(activity) = self.world.component::<AgentActivity>(id) else {
-                continue;
-            };
-            let Some(mover) = self.world.component::<MoverComponent>(id) else {
-                continue;
-            };
-            let ready = activity.active
-                && phys_query.is_some()
-                && self
-                    .bodies
-                    .query_ready(&self.world, mover.state.position, activity.support);
-            if !ready
-                && self
-                    .world
-                    .component::<UafInstance>(id)
-                    .is_none_or(|a| !a.palette.is_empty())
-            {
-                continue;
-            }
-            let skeleton = self
+        {
+            let mut activity = self.world.column_reader::<AgentActivity>();
+            let mut movers = self.world.column_reader::<MoverComponent>();
+            let mut skeletons = self
                 .world
-                .component::<engine_world::SkeletonComponent>(id)
-                .map(|s| s.0)
-                .filter(|id| id.is_valid())
-                .or_else(|| self.shared_skeleton.map(|s| s.id))
-                .unwrap_or(AssetId::INVALID);
-            anim.selection.push(id);
-            anim.movement.push(MovementResult {
-                npc_idx,
-                skeleton,
-                active: ready,
-                reset: activity.resumed,
-                prediction: TrajectoryPrediction::default(),
-                impact_now: queries.impact(id),
-                motion: AgentMotion::default(),
-                ground_offset: 0.,
-            });
+                .column_reader::<engine_world::SkeletonComponent>();
+            let mut poses = self.world.column_reader::<UafInstance>();
+            for &npc_idx in &self.agents.work {
+                let id = self.agent_ids[npc_idx];
+                let Some(activity) = activity(id) else {
+                    continue;
+                };
+                let Some(mover) = movers(id) else {
+                    continue;
+                };
+                let ready = activity.active
+                    && phys_query.is_some()
+                    && self
+                        .bodies
+                        .query_ready(&self.world, mover.state.position, activity.support);
+                if !ready && poses(id).is_none_or(|a| !a.palette.is_empty()) {
+                    continue;
+                }
+                let skeleton = skeletons(id)
+                    .map(|s| s.0)
+                    .filter(|id| id.is_valid())
+                    .or_else(|| self.shared_skeleton.map(|s| s.id))
+                    .unwrap_or(AssetId::INVALID);
+                anim.selection.push(id);
+                anim.movement.push(MovementResult {
+                    npc_idx,
+                    skeleton,
+                    active: ready,
+                    reset: activity.resumed,
+                    prediction: TrajectoryPrediction::default(),
+                    impact_now: queries.impact(id),
+                    motion: AgentMotion::default(),
+                    ground_offset: 0.,
+                });
+            }
         }
         let selected = self
             .world

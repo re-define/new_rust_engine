@@ -158,34 +158,36 @@ impl EngineRuntime {
         let entity_prev_skin_slices = &mut anim.previous;
         let entity_skin_slices = &mut anim.current;
         let before = skin_matrices.len();
-        let mut inputs = anim.inputs.iter().peekable();
-        for (index, &entity) in self.agent_ids.iter().enumerate() {
-            let current = inputs.next_if(|a| a.index == index);
-            let dormant = current.is_none();
-            let Some(uaf) = self.world.component::<UafInstance>(entity) else {
-                continue;
-            };
-            if uaf.palette.is_empty() {
-                continue;
-            }
-            let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
-            skin_matrices.extend_from_slice(&uaf.palette);
-            if let Some(state) = anim.physical.get_mut(&entity) {
-                let palette = &mut skin_matrices[slice.0 as usize..];
-                if let Some(rig) = current.and_then(|input| anim.rigs.get(&input.skeleton)) {
-                    state.apply(&self.world, &rig.skeleton, palette, phys_in);
-                } else if state.previous.len() == palette.len() {
-                    palette.copy_from_slice(&state.previous);
+        {
+            let mut poses = self.world.column_reader::<UafInstance>();
+            let mut inputs = anim.inputs.iter().peekable();
+            for (index, &entity) in self.agent_ids.iter().enumerate() {
+                let current = inputs.next_if(|a| a.index == index);
+                let dormant = current.is_none();
+                let Some(uaf) = poses(entity) else {
+                    continue;
+                };
+                if uaf.palette.is_empty() {
+                    continue;
+                }
+                let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
+                skin_matrices.extend_from_slice(&uaf.palette);
+                if let Some(state) = anim.physical.get_mut(&entity) {
+                    let palette = &mut skin_matrices[slice.0 as usize..];
+                    if let Some(rig) = current.and_then(|input| anim.rigs.get(&input.skeleton)) {
+                        state.apply(&self.world, &rig.skeleton, palette, phys_in);
+                    } else if state.previous.len() == palette.len() {
+                        palette.copy_from_slice(&state.previous);
+                    }
+                }
+                entity_skin_slices.insert(entity, slice);
+                // Dormant poses did not change. A first evaluation or a changed
+                // skeleton, however, has no compatible history for any of its parts.
+                if dormant {
+                    entity_prev_skin_slices.insert(entity, slice);
                 }
             }
-            entity_skin_slices.insert(entity, slice);
-            // Dormant poses did not change. A first evaluation or a changed
-            // skeleton, however, has no compatible history for any of its parts.
-            if dormant {
-                entity_prev_skin_slices.insert(entity, slice);
-            }
         }
-
         anim.palette_capacity += skin_matrices.len() - before;
         if !anim.physical.is_empty() {
             for &(id, pos, rot) in &phys_in.kinematic_targets {
