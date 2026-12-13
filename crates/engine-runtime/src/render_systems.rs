@@ -1,0 +1,305 @@
+//! Default render ECS composition. Applications may replace any feature by name.
+use engine_render_core::{RenderSystemGraph, SystemSpec as S};
+use render_denoise::RelaxAtrousDenoiser;
+use render_effects::AerialSkyEffectsModule;
+use render_geometry::VisibilityGeometryModule;
+use render_lighting::{DirectLighting, Gtao, LightGrid, SkyLut};
+use render_material::SurfaceMaterialModule;
+use render_post::TaaAndAcesPostStage;
+use render_shadow::{RayShadows, Vsm};
+pub fn default_render_systems() -> RenderSystemGraph {
+    let mut graph = RenderSystemGraph::default();
+    graph.add(
+        S::new("VisibilityGeometry")
+            .reads(&[
+                "View",
+                "SkinBuffer",
+                "Instances",
+                "SceneTables",
+                "DrawBatches",
+                "GeometryPages",
+            ])
+            .writes(&["Visibility", "Depth"]),
+        VisibilityGeometryModule,
+    );
+    graph.add(
+        S::new("SurfaceMaterial")
+            .after(&["VisibilityGeometry"])
+            .reads(&["Visibility", "Materials", "TexturePages", "SkinBuffer"])
+            .writes(&["GBuffer", "MotionVectors"]),
+        SurfaceMaterialModule,
+    );
+    shadows(&mut graph);
+    lighting(&mut graph);
+    graph.add(
+        S::new("Gi12")
+            .after(&["DirectLighting"])
+            .reads(&[
+                "GBuffer",
+                "MotionVectors",
+                "Direct",
+                "SkyView",
+                "Visibility",
+            ])
+            .writes(&["Indirect"]),
+        render_lighting::Gi12,
+    );
+    graph.add(
+        S::new("RelaxAtrous")
+            .after(&["Gi12"])
+            .reads(&["Direct", "Indirect", "GBuffer", "Visibility"])
+            .writes(&["ResolvedLighting"]),
+        RelaxAtrousDenoiser,
+    );
+    graph.add(
+        S::new("Atmosphere")
+            .after(&["RelaxAtrous"])
+            .reads(&["ResolvedLighting", "SkyView", "SkyAerial", "Visibility"])
+            .writes(&["Hdr"]),
+        AerialSkyEffectsModule,
+    );
+    graph.add(
+        S::new("WorldScatter")
+            .reads(&["View"])
+            .writes(&["PcgPoints"]),
+        render_effects::WorldScatter,
+    );
+    graph.add(
+        S::new("Particles")
+            .after(&["WorldScatter", "Atmosphere"])
+            .reads(&["PcgPoints", "Visibility"])
+            .writes(&["Hdr"]),
+        render_effects::ParticleSystem,
+    );
+    graph.add(
+        S::new("TaaAndAces")
+            .after(&["Particles"])
+            .reads(&["Hdr", "MotionVectors"])
+            .writes(&["TaaHistory", "Ldr"]),
+        TaaAndAcesPostStage,
+    );
+    graph
+}
+
+fn shadows(g: &mut RenderSystemGraph) {
+    g.add(
+        S::new("RayShadow")
+            .after(&["SurfaceMaterial"])
+            .reads(&["GBuffer", "Visibility", "TLAS", "LightBuffer"])
+            .writes(&["ShadowMask"]),
+        RayShadows,
+    );
+    g.add(
+        S::new("VsmClearMask").writes(&["DynamicMask"]),
+        Vsm::ClearMask,
+    );
+    g.add(
+        S::new("VsmInvalidate")
+            .after(&["VsmClearMask"])
+            .reads(&["Instances", "ShadowView"])
+            .writes(&["DynamicMask"]),
+        Vsm::Invalidate,
+    );
+    g.add(
+        S::new("VsmMark")
+            .after(&["VisibilityGeometry"])
+            .reads(&["Visibility", "ShadowView"])
+            .writes(&["WantedPages"]),
+        Vsm::Mark,
+    );
+    g.add(
+        S::new("VsmAllocate")
+            .after(&["VsmMark", "VsmInvalidate"])
+            .reads(&["WantedPages", "DynamicMask"])
+            .writes(&["VsmMapping", "DirtyPages"]),
+        Vsm::Allocate,
+    );
+    g.add(
+        S::new("ShadowCull")
+            .after(&["VsmAllocate"])
+            .reads(&["GeometryPages", "VsmMapping", "WantedPages", "Instances"])
+            .writes(&["ShadowJobs"]),
+        Vsm::Cull,
+    );
+    g.add(
+        S::new("ShadowCheck")
+            .after(&["ShadowCull"])
+            .writes(&["ShadowJobs", "VsmMapping"]),
+        Vsm::Check,
+    );
+    g.add(
+        S::new("ShadowRetry")
+            .after(&["ShadowCheck"])
+            .reads(&["GeometryPages", "VsmMapping", "WantedPages", "Instances"])
+            .writes(&["ShadowJobs"]),
+        Vsm::Retry,
+    );
+    g.add(
+        S::new("ShadowCheckRetry")
+            .after(&["ShadowRetry"])
+            .writes(&["ShadowJobs", "VsmMapping"]),
+        Vsm::CheckRetry,
+    );
+    g.add(
+        S::new("VsmClearTiles")
+            .after(&["VsmAllocate"])
+            .reads(&["DirtyPages"])
+            .writes(&["VsmDepth"]),
+        Vsm::ClearTiles,
+    );
+    g.add(
+        S::new("VsmRasterNear")
+            .after(&["VsmClearTiles", "ShadowCheckRetry"])
+            .reads(&["VsmMapping", "ShadowJobs", "DrawBatches", "SkinBuffer"])
+            .writes(&["VsmDepth"]),
+        Vsm::RasterNear,
+    );
+    g.add(
+        S::new("VsmRasterFar")
+            .after(&["ShadowCheckRetry"])
+            .reads(&["ShadowJobs", "DrawBatches", "SkinBuffer"])
+            .writes(&["FarDepth"]),
+        Vsm::RasterFar,
+    );
+    g.add(
+        S::new("VsmMerge")
+            .after(&["VsmRasterNear"])
+            .reads(&["VsmDepth", "DirtyPages"])
+            .writes(&["VsmPool"]),
+        Vsm::Merge,
+    );
+    g.add(
+        S::new("VsmResolve")
+            .after(&["VsmMerge", "VsmRasterFar", "SurfaceMaterial"])
+            .reads(&["FarDepth", "VsmPool", "GBuffer", "Visibility", "VsmMapping"])
+            .writes(&["ShadowMask"]),
+        Vsm::Resolve,
+    );
+}
+
+fn lighting(g: &mut RenderSystemGraph) {
+    g.add(
+        S::new("SkyTransmittance")
+            .reads(&["View"])
+            .writes(&["Transmittance"]),
+        SkyLut::Transmittance,
+    );
+    g.add(
+        S::new("SkyMultiScatter")
+            .after(&["SkyTransmittance"])
+            .reads(&["Transmittance"])
+            .writes(&["MultiScatter"]),
+        SkyLut::MultiScatter,
+    );
+    g.add(
+        S::new("SkyView")
+            .after(&["SkyMultiScatter"])
+            .reads(&["Transmittance", "MultiScatter"])
+            .writes(&["SkyView"]),
+        SkyLut::View,
+    );
+    g.add(
+        S::new("SkyAerial")
+            .after(&["SkyMultiScatter"])
+            .reads(&["Transmittance", "MultiScatter"])
+            .writes(&["SkyAerial"]),
+        SkyLut::Aerial,
+    );
+    g.add(
+        S::new("SkyIrradiance")
+            .after(&["SkyView"])
+            .reads(&["SkyView", "Transmittance"])
+            .writes(&["SkySH"]),
+        SkyLut::Irradiance,
+    );
+    g.add(
+        S::new("SkyPrefilter")
+            .after(&["SkyView"])
+            .reads(&["SkyView"])
+            .writes(&["SkyPrefilter"]),
+        SkyLut::Prefilter,
+    );
+    g.add(
+        S::new("GtaoSample")
+            .after(&["SurfaceMaterial"])
+            .reads(&["Visibility", "GBuffer"])
+            .writes(&["RawAO"]),
+        Gtao::Sample,
+    );
+    g.add(
+        S::new("GtaoBilateral")
+            .after(&["GtaoSample"])
+            .reads(&["RawAO", "Visibility", "GBuffer"])
+            .writes(&["AO"]),
+        Gtao::Bilateral,
+    );
+    g.add(
+        S::new("LightGrid")
+            .reads(&["LightBuffer", "View"])
+            .writes(&["LightGrid"]),
+        LightGrid,
+    );
+    g.add(
+        S::new("DirectLighting")
+            .after(&[
+                "RayShadow",
+                "VsmResolve",
+                "SkyIrradiance",
+                "SkyPrefilter",
+                "GtaoBilateral",
+                "LightGrid",
+            ])
+            .reads(&[
+                "GBuffer",
+                "Visibility",
+                "ShadowMask",
+                "LightBuffer",
+                "LightGrid",
+                "View",
+                "AO",
+                "SkyPrefilter",
+                "SkySH",
+                "TLAS",
+            ])
+            .writes(&["Direct", "Indirect"]),
+        DirectLighting,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Result<()> {
+        let mut g = default_render_systems();
+        g.validate()?;
+        g.replace("DirectLighting", DirectLighting)?;
+        assert!(g.replace("BindTargets", LightGrid).is_err());
+        assert!(g.replace("Unknown", LightGrid).is_err());
+        let view = g.describe()?;
+        let level = |name: &str| view.nodes.iter().find(|n| n.name == name).unwrap().level;
+        for chain in [
+            [
+                "BindTargets",
+                "SurfaceMaterial",
+                "RayShadow",
+                "DirectLighting",
+            ],
+            [
+                "VsmAllocate",
+                "ShadowCheckRetry",
+                "VsmResolve",
+                "DirectLighting",
+            ],
+            ["GtaoSample", "GtaoBilateral", "DirectLighting", "Gi12"],
+            ["DirectLighting", "Atmosphere", "TaaAndAces", "FrameOutput"],
+        ] {
+            for pair in chain.windows(2) {
+                assert!(level(pair[0]) < level(pair[1]));
+            }
+        }
+        g.add(S::new("Invalid").after(&["FrameOutput"]), LightGrid);
+        assert!(g.validate().is_err());
+        Ok(())
+    }
+}

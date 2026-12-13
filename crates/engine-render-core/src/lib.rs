@@ -1,12 +1,5 @@
-//! Modular rendering kernel:
-//! - Immutable `RenderSnapshot` extracted from chunked `World` (Camera-Relative + 64B `GpuLight`)
-//! - Declarative `GpuSystemGraph` & compiler (topological sort, dead-pass culling, automatic
-//!   `vkCmdPipelineBarrier2` & `vk::ImageLayout` state tracking)
-//! - Strongly-typed `RenderBlackboard` for zero-coupling inter-module communication
-//! - Pluggable domain traits (`RenderModule`, `ShadowAlgorithm`, `LightingAlgorithm`,
-//!   `DenoiserBackend`, `PostProcessStage`)
-//! - GPU `GpuTransferStaging` (`StagingRingBuffer` + Dedicated Async Transfer Queue telemetry)
-//! - `GpuSceneCache` & `FrameRenderTargets` backed by `ash` + `gpu-allocator` + `BindlessHeap`.
+//! Render ECS. Immutable snapshot columns feed frame systems, which emit
+//! resource-dependent GPU systems for the RHI.
 
 pub mod blackboard;
 pub mod cluster_templates;
@@ -20,6 +13,7 @@ pub mod ray_scene;
 pub mod rdg;
 pub mod snapshot;
 pub mod streaming;
+pub mod systems;
 pub mod virtual_texture;
 
 pub mod shaders {
@@ -27,14 +21,12 @@ pub mod shaders {
 }
 
 pub use blackboard::{RenderBlackboard, RenderImageResource};
+pub use engine_core::system_graph::SystemSpec;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
     FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout, RenderPipelines,
 };
-pub use modules::{
-    DenoiseMode, DenoiserBackend, LightingAlgorithm, ModularRenderPipeline, PostProcessStage,
-    RenderConfig, RenderModule, RenderStage, ShadowAlgorithm,
-};
+pub use modules::{DenoiseMode, RenderConfig, RenderSystem};
 pub use paging::PageBudgets;
 pub use rdg::{
     GpuCommand, GpuSystemGraph, QueueBatch, RdgAliasRegion, RdgBufferId, RdgBufferUsage,
@@ -51,6 +43,7 @@ pub use snapshot::{
     RenderSurface, RenderTransform, RenderView, RenderWorld, cluster_args, extract_snapshot,
 };
 pub use streaming::{GpuStreamStats, GpuTransferStaging};
+pub use systems::{RenderFrame, RenderSystemGraph};
 pub use virtual_texture::{
     GpuVtDescriptor, RuntimeTileProducer, RuntimeTileRequest, SvtRuntimeStats, VT_FLAG_BC5,
     VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT,

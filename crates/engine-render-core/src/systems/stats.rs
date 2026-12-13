@@ -1,0 +1,103 @@
+//! Read counters from the retired GPU slot and the current streaming tick.
+use crate::{GpuSceneCache, GpuStreamStats, cluster_args};
+
+pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
+    let gpu_fb = gpu_scene.last_gpu_feedback;
+    let ca = gpu_scene.last_cluster_args;
+
+    st.svt_tiles_resident = gpu_scene.vt.stats.tiles_resident;
+    st.svt_tiles_capacity = gpu_scene.vt.stats.tiles_capacity;
+    st.svt_tiles_uploaded_this_frame = gpu_scene.vt.stats.tiles_uploaded_this_frame;
+    st.svt_cache_hits = gpu_scene.vt.stats.cache_hits;
+    st.svt_feedback_probe_failures = gpu_scene.svt_feedback_probe_failures;
+    st.svt_feedback_requests = gpu_scene.vt.stats.feedback_unique_requests;
+    st.svt_residency_mip_bias = gpu_scene.vt.stats.residency_mip_bias;
+    st.frustum_visible = gpu_fb.frustum_visible();
+    st.hiz_culled_pass1 = gpu_fb.hiz_culled_pass1();
+    st.hiz_recovered_pass2 = gpu_fb.hiz_recovered_pass2();
+    st.vsm_pages_requested = gpu_fb.vsm_requested();
+    st.vsm_cache_hits = gpu_fb.vsm_cache_hits();
+    st.vsm_dirty_updates = gpu_fb.vsm_dirty_updates();
+    st.vsm_pool_used = gpu_fb.vsm_pool_used();
+    st.mesh_shader_active = gpu_scene.device.supports_mesh_shader;
+    st.dag_assets_baked = gpu_scene.dag_assets_baked;
+    st.dag_cache_hits = gpu_scene.dag_cache_hits;
+    st.dag_cache_misses = gpu_scene.dag_cache_misses;
+    st.dag_instances_active = gpu_scene.active_dag_instance_count;
+    st.bvh_nodes_visited = ca[cluster_args::STAT_BVH_NODES_VISITED];
+    st.dag_groups_selected = ca[cluster_args::STAT_GROUPS_SELECTED];
+    st.tri_clusters_pass1 = ca[cluster_args::STAT_TRI_CLUSTERS_P1];
+    st.tri_clusters_hiz_culled = ca[cluster_args::STAT_CLUSTERS_HIZ_CULLED];
+    st.tri_clusters_recovered = ca[cluster_args::STAT_CLUSTERS_RECOVERED];
+    st.soft_tri_clusters_rendered = ca[cluster_args::STAT_SW_TRI_CLUSTERS];
+    st.bvh_nodes_hiz_culled = ca[cluster_args::STAT_BVH_HIZ_CULLED];
+    st.gpu_scene_dirty_patches = gpu_scene.dirty_patch_count;
+    st.voxel_bricks_rendered = ca[cluster_args::STAT_HW_BRICKS];
+    st.soft_bricks_rendered = ca[cluster_args::STAT_SW_BRICKS];
+    st.voxel_clusters_visible = ca[cluster_args::STAT_VOXEL_CLUSTERS];
+    st.root_early_term_clusters = ca[cluster_args::STAT_ROOT_EARLY_TERM_CLUSTERS];
+    st.sw_bricks_early_z_rejected = ca[cluster_args::STAT_SW_BRICK_EARLY_Z_REJ];
+    st.sw_bricks_traced_pixels = ca[cluster_args::STAT_SW_BRICK_TRACED_PX];
+    st.effective_cluster_tris_main = ca[cluster_args::STAT_MAIN_TRIS];
+    st.effective_cluster_tris_shadow = ca[cluster_args::STAT_SHADOW_TRIS];
+    st.shadow_near_clusters = ca[cluster_args::STAT_SHADOW_NEAR_CLUSTERS];
+    st.shadow_far_clusters = ca[cluster_args::STAT_SHADOW_FAR_CLUSTERS];
+    st.shadow_bricks = ca[cluster_args::STAT_SHADOW_BRICKS];
+    st.shadow_jobs = gpu_fb.shadow_jobs();
+    if gpu_fb.raw[14] != 0 && !st.shadow_retried {
+        eprintln!(
+            "Shadow budget exceeded, retrying with root geometry. Demand {:?}",
+            st.shadow_jobs
+        );
+    }
+    st.shadow_retried = gpu_fb.raw[14] != 0;
+    let final_jobs = [
+        cluster_args::SHADOW_NEAR_BRICK,
+        cluster_args::SHADOW_FAR_BRICK,
+        cluster_args::SHADOW_NEAR_TRI,
+        cluster_args::SHADOW_FAR_TRI,
+    ]
+    .map(|base| ca[base as usize + 3]);
+    let dropped = std::array::from_fn(|i| {
+        if gpu_fb.raw[17] & (1 << (i % 2)) != 0 {
+            final_jobs[i]
+        } else {
+            0
+        }
+    });
+    if dropped != [0; 4] && st.shadow_jobs_dropped == [0; 4] {
+        eprintln!("Shadow root cut exceeded capacity, skipped incomplete views {dropped:?}");
+    }
+    st.shadow_jobs_dropped = dropped;
+    st.vis64_deferred_material_active = true;
+    st.material_pixels_binned = ca[cluster_args::STAT_SHADED_PIXELS];
+    let mb = cluster_args::STAT_MAT_BIN_PIXELS_BASE;
+    st.material_bin_pixels = [
+        ca[mb],
+        ca[mb + 1],
+        ca[mb + 2],
+        ca[mb + 3],
+        ca[mb + 4],
+        ca[mb + 5],
+    ];
+    st.virtual_textures_registered = gpu_scene.vt.len() as u32;
+    let gs = gpu_scene.geom_streaming.stats;
+    st.geom_root_pages_resident = gs.root_pages_resident;
+    st.geom_root_pages_capacity = gs.root_pages_capacity;
+    st.geom_stream_pages_resident = gs.stream_pages_resident;
+    st.geom_stream_pages_capacity = gs.stream_pages_capacity;
+    st.geom_pages_uploaded_this_frame = gs.pages_uploaded_this_frame;
+    st.geom_pages_evicted_this_frame = gs.pages_evicted_this_frame;
+    st.geom_total_pages_streamed = gs.total_pages_streamed_in;
+    st.geom_total_pages_evicted = gs.total_pages_evicted;
+    st.geom_feedback_requests = gs.feedback_requests;
+    st.geom_shadow_requests = gs.shadow_requests;
+    st.geom_shadow_installs = gs.shadow_installs;
+    st.geom_feedback_probe_failures = gpu_scene.geom_feedback_probe_failures;
+    st.geom_active_used_pages = gs.active_used_pages;
+    st.geom_io_pending = gs.io_pending;
+    st.geom_total_streamable_bytes = gs.total_streamable_bytes;
+    st.geom_resident_vram_bytes = gs.resident_vram_bytes;
+    st.assembly_instances_active = gpu_scene.active_assembly_instance_count;
+    st.assembly_parts_shared = gpu_scene.assembly_parts_used();
+}

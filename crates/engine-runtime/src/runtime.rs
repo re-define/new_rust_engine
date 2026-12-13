@@ -43,7 +43,7 @@ use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
-    pub pipeline: fn() -> engine_render_core::ModularRenderPipeline,
+    pub pipeline: fn() -> engine_render_core::RenderSystemGraph,
     pub render: engine_render_core::modules::RenderOptions,
     pub width: u32,
     pub height: u32,
@@ -57,7 +57,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            pipeline: crate::render_thread::build_default_modular_pipeline,
+            pipeline: crate::render_thread::default_render_systems,
             render: Default::default(),
             width: 1280,
             height: 720,

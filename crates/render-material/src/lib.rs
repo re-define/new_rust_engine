@@ -1,4 +1,4 @@
-//! Official UE 5.7+ Per-Pixel Material Shading Binning Module (`RenderModule`).
+//! Official UE 5.7+ Per-Pixel Material Shading Binning Module (`RenderSystem`).
 //!
 //! P0/P1 Upgrades:
 //! - Slim 16 B/px Deferred GBuffer (`GBuf_Albedo` + `GBuf_Normal` with Octahedral Normal & SGGX alpha,
@@ -13,7 +13,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderModule, RenderStage, modules::ModuleBuildEnv,
+    RenderBlackboard, RenderSystem, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
@@ -67,24 +67,16 @@ const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 32);
 
 pub struct SurfaceMaterialModule;
 
-impl RenderModule for SurfaceMaterialModule {
-    fn name(&self) -> &'static str {
-        "render-material::SurfaceMaterialModule"
-    }
-
-    fn stage(&self) -> RenderStage {
-        RenderStage::MaterialShading
-    }
-
-    fn build_passes(
+impl RenderSystem for SurfaceMaterialModule {
+    fn record(
         &self,
         env: &ModuleBuildEnv,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let alb_id = bb.gbuf_albedo.expect("gbuf_albedo registered");
-        let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
-        let mot_id = bb.motion_vectors.expect("motion_vectors registered");
+        let alb_id = bb.gbuf_albedo;
+        let nrm_id = bb.gbuf_normal;
+        let mot_id = bb.motion_vectors;
 
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let fb = &env.gpu_scene.frame_bufs[slot];

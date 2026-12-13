@@ -1,4 +1,4 @@
-//! Decoupled UE 5.7 Geometry-Only 64-Bit Visibility Buffer Module (`RenderModule`).
+//! Decoupled UE 5.7 Geometry-Only 64-Bit Visibility Buffer Module (`RenderSystem`).
 //!
 //! Strictly decouples **Geometry** from **Material** and **Texture**:
 //! - ZERO GBuffer attachments! ZERO material math! ZERO lighting!
@@ -16,7 +16,7 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferId, RdgBufferUsage, RdgImageAccess,
-    RdgImageId, RdgQueue, RdgUsage, RenderBlackboard, RenderModule, RenderStage, cluster_args,
+    RdgImageId, RdgQueue, RdgUsage, RenderBlackboard, RenderSystem, cluster_args,
     gpu_scene::DrawIndexedIndirectCmd, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::{DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT};
@@ -626,22 +626,14 @@ impl VisibilityGeometryModule {
     }
 }
 
-impl RenderModule for VisibilityGeometryModule {
-    fn name(&self) -> &'static str {
-        "render-geometry::VisibilityGeometryModule"
-    }
-
-    fn stage(&self) -> RenderStage {
-        RenderStage::VisibilityGeometry
-    }
-
-    fn build_passes(
+impl RenderSystem for VisibilityGeometryModule {
+    fn record(
         &self,
         env: &ModuleBuildEnv,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let dep_id = bb.depth_reverse_z.expect("depth_reverse_z registered");
+        let dep_id = bb.depth_reverse_z;
 
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let fb = &env.gpu_scene.frame_bufs[slot];

@@ -1,4 +1,4 @@
-//! Modular Post-Processing Stage (`PostProcessStage`, aligned to official UE 5.7 `PostProcessing.cpp` order):
+//! Modular Post-Processing Stage (`RenderSystem`, aligned to official UE 5.7 `PostProcessing.cpp` order):
 //! 1. **Ping-Pong Catmull-Rom TAA** in UE 5.7 Perceptual GCS (`c/(c+0.17)`) with **Analytic Sky Camera-Rotation Motion Vectors**
 //!    & **Thin-Geometry Stationary History Relaxation** -> writes temporally stable Post-TAA HDR (`taa_history_next`)!
 //! 2. **64-Bin Log-Luminance Histogram Auto-Exposure** (`auto_exposure.slang` on Post-TAA HDR -> zero micro-exposure flicker!)
@@ -8,8 +8,8 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, PostProcessStage, RdgBufferUsage, RdgImageAccess, RdgQueue,
-    RdgUsage, RenderBlackboard, modules::ModuleBuildEnv,
+    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderSystem, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
@@ -58,27 +58,19 @@ const _: () = assert!(std::mem::size_of::<PostPush>() == 56);
 
 pub struct TaaAndAcesPostStage;
 
-impl PostProcessStage for TaaAndAcesPostStage {
-    fn name(&self) -> &'static str {
-        "render-post::TaaAndAcesPostStage"
-    }
-
-    fn order(&self) -> u32 {
-        100
-    }
-
-    fn build_post_passes(
+impl RenderSystem for TaaAndAcesPostStage {
+    fn record(
         &self,
         env: &ModuleBuildEnv,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let hdr_id = bb.hdr_color.expect("hdr_color registered");
-        let hist_prev = bb.taa_history_prev.expect("taa_history_prev registered");
-        let hist_next = bb.taa_history_next.expect("taa_history_next registered");
-        let mot_id = bb.motion_vectors.expect("motion_vectors registered");
-        let ldr_id = bb.ldr_output.expect("ldr_output registered");
-        let bloom_id = bb.bloom_pyramid.expect("bloom_pyramid registered");
+        let hdr_id = bb.hdr_color;
+        let hist_prev = bb.taa_history_prev;
+        let hist_next = bb.taa_history_next;
+        let mot_id = bb.motion_vectors;
+        let ldr_id = bb.ldr_output;
+        let bloom_id = bb.bloom_pyramid;
         let bloom_mip_s = bb.bloom_mip_slots_s;
         let bloom_mip_u = bb.bloom_mip_slots_u;
         let bloom = rdg.image_info(bloom_id);

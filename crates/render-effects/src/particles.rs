@@ -25,17 +25,11 @@ struct Push {
     mode: u32,
     hdr: u32,
 }
-impl RenderModule for WorldScatter {
-    fn name(&self) -> &'static str {
-        "WorldScatter"
-    }
-    fn stage(&self) -> RenderStage {
-        RenderStage::EffectsAndSky
-    }
+impl RenderSystem for WorldScatter {
     fn is_enabled(&self, env: &ModuleBuildEnv) -> bool {
         env.config.options.pcg != PcgMode::Off
     }
-    fn build_passes(
+    fn record(
         &self,
         env: &ModuleBuildEnv,
         rdg: &mut GpuSystemGraph,
@@ -75,17 +69,11 @@ impl RenderModule for WorldScatter {
     }
 }
 
-impl RenderModule for ParticleSystem {
-    fn name(&self) -> &'static str {
-        "ParticleSystem"
-    }
-    fn stage(&self) -> RenderStage {
-        RenderStage::EffectsAndSky
-    }
+impl RenderSystem for ParticleSystem {
     fn is_enabled(&self, env: &ModuleBuildEnv) -> bool {
         env.config.options.particles != ParticleMode::Off
     }
-    fn build_passes(
+    fn record(
         &self,
         env: &ModuleBuildEnv,
         rdg: &mut GpuSystemGraph,
@@ -97,7 +85,7 @@ impl RenderModule for ParticleSystem {
             "ParticleEnergy",
             u64::from(t.width) * u64::from(t.height) * 4,
         )?;
-        let hdr = bb.hdr_color.unwrap();
+        let hdr = bb.hdr_color;
         let vis = rdg.track_buffer(t.vis64_buf.handle);
         let mut buffers = vec![
             (vis, RdgBufferUsage::ComputeStorageRead),

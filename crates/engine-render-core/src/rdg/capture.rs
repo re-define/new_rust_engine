@@ -24,6 +24,7 @@ impl GpuSystem {
     fn describe(&self, images: &[ImageStateTrack], skipped: bool) -> GraphNode {
         let op = match self.kind {
             GpuCommand::Acceleration(_) => "Acceleration",
+            GpuCommand::RayQuery { .. } => "RayQuery",
             GpuCommand::GraphicsSecondary { .. } => "Draw",
             GpuCommand::Compute { .. } => "Dispatch",
             GpuCommand::ComputeIndirect { .. } => "DispatchIndirect",
@@ -51,6 +52,11 @@ impl GpuSystem {
                 node.writes.push(key);
             }
         };
+        match self.kind {
+            GpuCommand::Acceleration(_) => access("Acceleration structures".into(), true, false),
+            GpuCommand::RayQuery { .. } => access("Acceleration structures".into(), false, true),
+            _ => {}
+        }
         for &a in &self.image_accesses {
             let (lo, hi) = a.resolved_mip_range(images[a.id.0 as usize].res.mip_levels);
             for mip in lo..hi {

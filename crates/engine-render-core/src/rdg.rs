@@ -291,6 +291,12 @@ impl RdgAliasRegion {
 
 pub enum GpuCommand {
     Acceleration(engine_rhi_vulkan::mega::AccelerationBuild),
+    /// A compute dispatch reading the acceleration structures built on graphics.
+    RayQuery {
+        pipeline: vk::Pipeline,
+        push_constants: Vec<u8>,
+        groups: [u32; 3],
+    },
     GraphicsSecondary {
         rendering: DynamicRenderingPassDesc,
         secondary_cmds: Vec<vk::CommandBuffer>,

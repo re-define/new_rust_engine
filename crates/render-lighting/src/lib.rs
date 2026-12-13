@@ -1,20 +1,14 @@
-//! Official UE5-Style Modular Physical Lighting Algorithm (`LightingAlgorithm`):
-//! 1. **Bruneton/Hillaire Physical SkyAtmosphere 4-LUTs** (`Transmittance`, `MultiScatter`, `SkyView`, `Aerial`)
-//!    + **Time-Sliced Real-Time SkyLight L2 SH & 4-Band Octahedral GGX Prefilter IBL**!
-//! 2. **Half-Res HZB Short-Range GTAO + Bent Normal + Bilateral Blur** (`gtao_pass.slang`)!
-//! 3. **`16×10×24` 3D Froxel Clustered LightGrid Culling** (`light_grid_cull.slang`)!
-//! 4. **Physical Direct & Indirect Lighting** (`lighting_direct.slang`):
-//!    `O(k)` Clustered LightGrid, Heitz 64×64 LTC Rect/Disk Area lights, Karis Sphere/Tube Area lights,
-//!    Multi-Bounce GTAO + Bent Normal + Real-Time SkyLight SH + Split-Sum GGX BRDF LUT!
+//! Lighting systems operate independently on render resources. Every lookup,
+//! filter, cull and shading kernel declares its own GPU read/write set.
 
 mod gi;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, LightingAlgorithm, RdgBufferUsage, RdgImageAccess, RdgQueue,
-    RdgUsage, RenderBlackboard, modules::ModuleBuildEnv,
+    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderSystem, modules::ModuleBuildEnv,
 };
-use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
+
 pub use gi::Gi12;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -86,269 +80,191 @@ struct LightingPush {
 }
 const _: () = assert!(std::mem::size_of::<LightingPush>() == 120);
 
-pub struct PhysicalLightingAlgorithm;
-
-impl LightingAlgorithm for PhysicalLightingAlgorithm {
-    fn name(&self) -> &'static str {
-        "render-lighting::PhysicalLightingAlgorithm"
-    }
-
-    fn build_lighting_passes(
+#[derive(Clone, Copy)]
+pub enum SkyLut {
+    Transmittance,
+    MultiScatter,
+    View,
+    Aerial,
+    Irradiance,
+    Prefilter,
+}
+impl RenderSystem for SkyLut {
+    fn record(
         &self,
         env: &ModuleBuildEnv,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let alb_id = bb.gbuf_albedo.expect("gbuf_albedo registered");
-        let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
-        let smask_id = bb.shadow_mask.expect("shadow_mask registered");
-        let dir_id = bb.raw_direct.expect("raw_direct registered");
-        let ind_id = bb.raw_indirect.expect("raw_indirect registered");
-        let trans_id = bb.sky_transmittance.expect("sky_transmittance registered");
-        let ms_id = bb.sky_multiscatter.expect("sky_multiscatter registered");
-        let sv_id = bb.sky_view.expect("sky_view registered");
-        let aer_id = bb.sky_aerial.expect("sky_aerial registered");
-        let pref_id = bb.sky_prefilter.expect("sky_prefilter registered");
-        let gtao_raw_id = bb.gtao_raw.expect("gtao_raw registered");
-        let gtao_filt_id = bb.gtao_filtered.expect("gtao_filtered registered");
-
-        let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-        let fb = &env.gpu_scene.frame_bufs[slot];
-        let cam_bda = fb.camera_buf.device_address;
-        let atmo_bda = fb.atmosphere_buf.device_address;
-        let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
-        let sky_sh_bda = env.gpu_scene.sky_sh_buf.device_address;
-        let w = env.gpu_scene.targets.width;
-        let h = env.gpu_scene.targets.height;
-        let ao_extent = rdg.image_info(gtao_raw_id).extent;
-        let (half_w, half_h) = (ao_extent.width, ao_extent.height);
-
-        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
-        let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
-        let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
-
-        // -----------------------------------------------------------------------------------------
-        // RDG may overlap these prepasses with shadow work on a dedicated queue.
-        // 1A. Bruneton/Hillaire Transmittance LUT (256 × 64)
-        let trans_pc = SkyLutPush {
-            camera_bda: cam_bda,
-            sky_sh_bda,
-            atmosphere_bda: atmo_bda,
-            transmittance_s: 0,
-            multiscatter_s: 0,
-            skyview_s: 0,
-            out_slot_u: rdg.image_info(trans_id).storage_slot,
-            width: rdg.image_info(trans_id).extent.width,
-            height: rdg.image_info(trans_id).extent.height,
+        use SkyLut::*;
+        let p = &env.gpu_scene.pipelines;
+        let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
+        let (name, pipeline, output) = match self {
+            Transmittance => (
+                "SkyAtmosphereTransmittanceLut",
+                p.sky_transmittance,
+                Some(bb.sky_transmittance),
+            ),
+            MultiScatter => (
+                "SkyAtmosphereMultiScatterLut",
+                p.sky_multiscatter,
+                Some(bb.sky_multiscatter),
+            ),
+            View => ("SkyAtmosphereViewLut", p.sky_view, Some(bb.sky_view)),
+            Aerial => (
+                "SkyAtmosphereAerialPerspectiveLut",
+                p.sky_aerial,
+                Some(bb.sky_aerial),
+            ),
+            Irradiance => ("RealTimeSkyLightSHPass", p.sky_ibl_sh, None),
+            Prefilter => (
+                "RealTimeSkyLightPrefilterPass",
+                p.sky_ibl_prefilter,
+                Some(bb.sky_prefilter),
+            ),
+        };
+        let mut images = Vec::with_capacity(3);
+        let mut buffers = Vec::new();
+        let mut input = |id, enabled| {
+            if enabled {
+                images.push(RdgImageAccess::all(id, RdgUsage::ShaderSampledRead));
+                rdg.image_info(id).sampled_slot
+            } else {
+                0
+            }
+        };
+        let transmittance_s = input(
+            bb.sky_transmittance,
+            matches!(self, MultiScatter | View | Aerial | Irradiance),
+        );
+        let multiscatter_s = input(bb.sky_multiscatter, matches!(self, View | Aerial));
+        let skyview_s = input(bb.sky_view, matches!(self, Irradiance | Prefilter));
+        let (out_slot_u, width, height, groups) = if let Some(id) = output {
+            let usage = if matches!(self, Prefilter) {
+                rdg.mark_external_output_with_usage(id, RdgUsage::ShaderSampledRead);
+                RdgUsage::ComputeStorageReadWrite
+            } else {
+                RdgUsage::ComputeStorageWrite
+            };
+            images.push(RdgImageAccess::all(id, usage));
+            let image = rdg.image_info(id);
+            let (w, h) = (image.extent.width, image.extent.height);
+            (image.storage_slot, w, h, [w.div_ceil(8), h.div_ceil(8), 1])
+        } else {
+            buffers.push((
+                rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle),
+                RdgBufferUsage::ComputeStorageWrite,
+            ));
+            (0, 64, 1, [1; 3])
+        };
+        let pc = SkyLutPush {
+            camera_bda: fb.camera_buf.device_address,
+            sky_sh_bda: env.gpu_scene.sky_sh_buf.device_address,
+            atmosphere_bda: fb.atmosphere_buf.device_address,
+            transmittance_s,
+            multiscatter_s,
+            skyview_s,
+            out_slot_u,
+            width,
+            height,
         };
         rdg.add_system(
-            "SkyAtmosphereTransmittanceLut",
+            name,
             RdgQueue::AsyncCompute,
-            vec![RdgImageAccess::all(trans_id, RdgUsage::ComputeStorageWrite)],
-            vec![],
+            images,
+            buffers,
             GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.sky_transmittance,
-                push_constants: bytemuck::bytes_of(&trans_pc).to_vec(),
-                groups: [trans_pc.width.div_ceil(8), trans_pc.height.div_ceil(8), 1],
+                pipeline,
+                push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                groups,
             },
             false,
         );
+        Ok(())
+    }
+}
 
-        // 1B. Hillaire Multi-Scattering LUT (32 × 32)
-        let ms_pc = SkyLutPush {
-            camera_bda: cam_bda,
-            sky_sh_bda,
-            atmosphere_bda: atmo_bda,
-            transmittance_s: rdg.image_info(trans_id).sampled_slot,
-            multiscatter_s: 0,
-            skyview_s: 0,
-            out_slot_u: rdg.image_info(ms_id).storage_slot,
-            width: rdg.image_info(ms_id).extent.width,
-            height: rdg.image_info(ms_id).extent.height,
+pub enum Gtao {
+    Sample,
+    Bilateral,
+}
+impl RenderSystem for Gtao {
+    fn record(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut GpuSystemGraph,
+        bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        let t = &env.gpu_scene.targets;
+        let mut images = vec![RdgImageAccess::all(
+            bb.gbuf_normal,
+            RdgUsage::ShaderSampledRead,
+        )];
+        let (name, pipeline, in_gtao_slot, out) = match self {
+            Self::Sample => (
+                "HalfResHzbGtaoPass",
+                env.gpu_scene.pipelines.gtao,
+                0,
+                bb.gtao_raw,
+            ),
+            Self::Bilateral => {
+                images.push(RdgImageAccess::all(
+                    bb.gtao_raw,
+                    RdgUsage::ShaderSampledRead,
+                ));
+                (
+                    "HalfResGtaoBilateralBlurPass",
+                    env.gpu_scene.pipelines.gtao_blur,
+                    rdg.image_info(bb.gtao_raw).sampled_slot,
+                    bb.gtao_filtered,
+                )
+            }
         };
-        rdg.add_system(
-            "SkyAtmosphereMultiScatterLut",
-            RdgQueue::AsyncCompute,
-            vec![
-                RdgImageAccess::all(trans_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(ms_id, RdgUsage::ComputeStorageWrite),
-            ],
-            vec![],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.sky_multiscatter,
-                push_constants: bytemuck::bytes_of(&ms_pc).to_vec(),
-                groups: [ms_pc.width.div_ceil(8), ms_pc.height.div_ceil(8), 1],
-            },
-            false,
-        );
-
-        // 1C. Physical SkyView LUT (192 × 108)
-        let sv_pc = SkyLutPush {
-            camera_bda: cam_bda,
-            sky_sh_bda,
-            atmosphere_bda: atmo_bda,
-            transmittance_s: rdg.image_info(trans_id).sampled_slot,
-            multiscatter_s: rdg.image_info(ms_id).sampled_slot,
-            skyview_s: 0,
-            out_slot_u: rdg.image_info(sv_id).storage_slot,
-            width: rdg.image_info(sv_id).extent.width,
-            height: rdg.image_info(sv_id).extent.height,
-        };
-        rdg.add_system(
-            "SkyAtmosphereViewLut",
-            RdgQueue::AsyncCompute,
-            vec![
-                RdgImageAccess::all(trans_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(ms_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(sv_id, RdgUsage::ComputeStorageWrite),
-            ],
-            vec![],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.sky_view,
-                push_constants: bytemuck::bytes_of(&sv_pc).to_vec(),
-                groups: [sv_pc.width.div_ceil(8), sv_pc.height.div_ceil(8), 1],
-            },
-            false,
-        );
-
-        // 1D. Camera-Frustum 3D Aerial Perspective LUT (`32×32×32` packed as `1024×32` atlas!)
-        let aer_pc = SkyLutPush {
-            camera_bda: cam_bda,
-            sky_sh_bda,
-            atmosphere_bda: atmo_bda,
-            transmittance_s: rdg.image_info(trans_id).sampled_slot,
-            multiscatter_s: rdg.image_info(ms_id).sampled_slot,
-            skyview_s: 0,
-            out_slot_u: rdg.image_info(aer_id).storage_slot,
-            width: rdg.image_info(aer_id).extent.width,
-            height: rdg.image_info(aer_id).extent.height,
-        };
-        rdg.add_system(
-            "SkyAtmosphereAerialPerspectiveLut",
-            RdgQueue::AsyncCompute,
-            vec![
-                RdgImageAccess::all(trans_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(ms_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(aer_id, RdgUsage::ComputeStorageWrite),
-            ],
-            vec![],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.sky_aerial,
-                push_constants: bytemuck::bytes_of(&aer_pc).to_vec(),
-                groups: [aer_pc.width.div_ceil(8), aer_pc.height.div_ceil(8), 1],
-            },
-            false,
-        );
-
-        // 1E. Real-Time SkyLight L2 SH Irradiance Integration (`sky_sh_buf`, 1 WG, tracked by RDG!)
-        let sh_pc = SkyLutPush {
-            camera_bda: cam_bda,
-            sky_sh_bda,
-            atmosphere_bda: atmo_bda,
-            transmittance_s: rdg.image_info(trans_id).sampled_slot,
-            multiscatter_s: rdg.image_info(ms_id).sampled_slot,
-            skyview_s: rdg.image_info(sv_id).sampled_slot,
-            out_slot_u: 0,
-            width: 64,
-            height: 1,
-        };
-        rdg.add_system(
-            "RealTimeSkyLightSHPass",
-            RdgQueue::AsyncCompute,
-            vec![
-                RdgImageAccess::all(trans_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
-            ],
-            vec![(sky_sh_buf, RdgBufferUsage::ComputeStorageWrite)],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.sky_ibl_sh,
-                push_constants: bytemuck::bytes_of(&sh_pc).to_vec(),
-                groups: [1, 1, 1],
-            },
-            false,
-        );
-
-        // 1F. Time-Sliced 4-Band Octahedral GGX Specular SkyLight Prefilter (`256×64`, 1 band / frame!)
-        let pref_pc = SkyLutPush {
-            camera_bda: cam_bda,
-            sky_sh_bda,
-            atmosphere_bda: atmo_bda,
-            transmittance_s: rdg.image_info(trans_id).sampled_slot,
-            multiscatter_s: rdg.image_info(ms_id).sampled_slot,
-            skyview_s: rdg.image_info(sv_id).sampled_slot,
-            out_slot_u: rdg.image_info(pref_id).storage_slot,
-            width: rdg.image_info(pref_id).extent.width,
-            height: rdg.image_info(pref_id).extent.height,
-        };
-        rdg.add_system(
-            "RealTimeSkyLightPrefilterPass",
-            RdgQueue::AsyncCompute,
-            vec![
-                RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(pref_id, RdgUsage::ComputeStorageReadWrite),
-            ],
-            vec![],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.sky_ibl_prefilter,
-                push_constants: bytemuck::bytes_of(&pref_pc).to_vec(),
-                groups: [pref_pc.width.div_ceil(8), pref_pc.height.div_ceil(8), 1],
-            },
-            false,
-        );
-
-        // 2A. Half-Res Short-Range GTAO + Bent Normal (`gtao_raw`, reads `vis64_buf` directly — zero HiZ barrier!)
-        let gtao_pc = GtaoPush {
-            camera_bda: cam_bda,
-            vis64_bda,
-            gbuf_normal_slot: rdg.image_info(nrm_id).sampled_slot,
-            in_gtao_slot: 0,
-            out_gtao_slot: rdg.image_info(gtao_raw_id).storage_slot,
+        images.push(RdgImageAccess::all(out, RdgUsage::ComputeStorageWrite));
+        let vis = rdg.track_buffer(t.vis64_buf.handle);
+        let target = rdg.image_info(out);
+        let (half_w, half_h) = (target.extent.width, target.extent.height);
+        let pc = GtaoPush {
+            camera_bda: env.gpu_scene.frame_bufs[env.frame_slot]
+                .camera_buf
+                .device_address,
+            vis64_bda: t.vis64_buf.device_address,
+            gbuf_normal_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,
+            in_gtao_slot,
+            out_gtao_slot: target.storage_slot,
             half_w,
             half_h,
-            full_w: w,
-            full_h: h,
+            full_w: t.width,
+            full_h: t.height,
             _pad0: 0,
         };
         rdg.add_system(
-            "HalfResHzbGtaoPass",
+            name,
             RdgQueue::AsyncCompute,
-            vec![
-                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(gtao_raw_id, RdgUsage::ComputeStorageWrite),
-            ],
-            vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
+            images,
+            vec![(vis, RdgBufferUsage::ComputeStorageRead)],
             GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.gtao,
-                push_constants: bytemuck::bytes_of(&gtao_pc).to_vec(),
+                pipeline,
+                push_constants: bytemuck::bytes_of(&pc).to_vec(),
                 groups: [half_w.div_ceil(8), half_h.div_ceil(8), 1],
             },
             false,
         );
+        Ok(())
+    }
+}
 
-        // 2B. Half-Res 3×3 Depth-Normal Bilateral GTAO Blur (`gtao_filtered`)
-        let gtao_blur_pc = GtaoPush {
-            in_gtao_slot: rdg.image_info(gtao_raw_id).sampled_slot,
-            out_gtao_slot: rdg.image_info(gtao_filt_id).storage_slot,
-            ..gtao_pc
-        };
-        rdg.add_system(
-            "HalfResGtaoBilateralBlurPass",
-            RdgQueue::AsyncCompute,
-            vec![
-                RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(gtao_raw_id, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(gtao_filt_id, RdgUsage::ComputeStorageWrite),
-            ],
-            vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.gtao_blur,
-                push_constants: bytemuck::bytes_of(&gtao_blur_pc).to_vec(),
-                groups: [half_w.div_ceil(8), half_h.div_ceil(8), 1],
-            },
-            false,
-        );
-
-        // 3. 3D Froxel Clustered LightGrid Culling (`16×10×24 = 3,840` clusters!)
+pub struct LightGrid;
+impl RenderSystem for LightGrid {
+    fn record(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut GpuSystemGraph,
+        _bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
+        let cam_bda = fb.camera_buf.device_address;
+        let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
         let lg_pc = LightGridPush {
             camera_bda: cam_bda,
             lights_bda: fb.lights_buf.device_address,
@@ -369,19 +285,43 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             false,
         );
 
-        // 4. Physical Direct & Indirect Lighting (Graphics Join — consumes ShadowMask + AsyncCompute outputs!)
+        Ok(())
+    }
+}
+
+pub struct DirectLighting;
+impl RenderSystem for DirectLighting {
+    fn record(
+        &self,
+        env: &ModuleBuildEnv,
+        rdg: &mut GpuSystemGraph,
+        bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
+        let cam_bda = fb.camera_buf.device_address;
+        let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
+        let sky_sh_bda = env.gpu_scene.sky_sh_buf.device_address;
+        let w = env.gpu_scene.targets.width;
+        let h = env.gpu_scene.targets.height;
+        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
+        let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
+
         let mega = env.config.options.direct == engine_render_core::modules::DirectMode::Mega;
         let tlas = env.gpu_scene.rays.tlas;
         let mut images = vec![
-            RdgImageAccess::all(alb_id, RdgUsage::ShaderSampledRead),
-            RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
-            RdgImageAccess::all(gtao_filt_id, RdgUsage::ShaderSampledRead),
-            RdgImageAccess::all(pref_id, RdgUsage::ShaderSampledRead),
-            RdgImageAccess::all(dir_id, RdgUsage::ComputeStorageWrite),
-            RdgImageAccess::all(ind_id, RdgUsage::ComputeStorageWrite),
+            RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(bb.gtao_filtered, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(bb.sky_prefilter, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(bb.raw_direct, RdgUsage::ComputeStorageWrite),
+            RdgImageAccess::all(bb.raw_indirect, RdgUsage::ComputeStorageWrite),
         ];
         if env.config.enable_shadows {
-            images.push(RdgImageAccess::all(smask_id, RdgUsage::ShaderSampledRead));
+            images.push(RdgImageAccess::all(
+                bb.shadow_mask,
+                RdgUsage::ShaderSampledRead,
+            ));
         }
         let mut buffers = vec![
             (vis64_buf, RdgBufferUsage::ComputeStorageRead),
@@ -413,20 +353,22 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             light_grid_bda: fb.light_grid_buf.device_address,
             vis64_bda,
             sky_sh_bda,
-            gbuf_albedo_slot: rdg.image_info(alb_id).sampled_slot,
-            gbuf_normal_slot: rdg.image_info(nrm_id).sampled_slot,
-            shadow_mask_slot: rdg.image_info(smask_id).sampled_slot,
-            gtao_slot: rdg.image_info(gtao_filt_id).sampled_slot,
-            sky_prefilter_slot: rdg.image_info(pref_id).sampled_slot,
+            gbuf_albedo_slot: rdg.image_info(bb.gbuf_albedo).sampled_slot,
+            gbuf_normal_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,
+            shadow_mask_slot: rdg.image_info(bb.shadow_mask).sampled_slot,
+            gtao_slot: rdg.image_info(bb.gtao_filtered).sampled_slot,
+            sky_prefilter_slot: rdg.image_info(bb.sky_prefilter).sampled_slot,
             brdf_lut_slot: env.gpu_scene.brdf_lut_slot,
             ltc_mat_slot: env.gpu_scene.ltc_mat_slot,
             ltc_amp_slot: env.gpu_scene.ltc_amp_slot,
-            out_direct_slot: rdg.image_info(dir_id).storage_slot,
-            out_indirect_slot: rdg.image_info(ind_id).storage_slot,
+            out_direct_slot: rdg.image_info(bb.raw_direct).storage_slot,
+            out_indirect_slot: rdg.image_info(bb.raw_indirect).storage_slot,
             width: w,
             height: h,
         };
 
+        let push_constants = bytemuck::bytes_of(&pc).to_vec();
+        let groups = [w.div_ceil(8), h.div_ceil(8), 1];
         rdg.add_system(
             if mega {
                 "MegaLightsDirect"
@@ -436,18 +378,21 @@ impl LightingAlgorithm for PhysicalLightingAlgorithm {
             RdgQueue::Graphics,
             images,
             buffers,
-            GpuCommand::Compute {
-                pipeline: if tlas != 0 {
-                    env.gpu_scene.pipelines.lighting_rt
-                } else {
-                    env.gpu_scene.pipelines.lighting_direct
-                },
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [w.div_ceil(8), h.div_ceil(8), 1],
+            if tlas != 0 {
+                GpuCommand::RayQuery {
+                    pipeline: env.gpu_scene.pipelines.lighting_rt,
+                    push_constants,
+                    groups,
+                }
+            } else {
+                GpuCommand::Compute {
+                    pipeline: env.gpu_scene.pipelines.lighting_direct,
+                    push_constants,
+                    groups,
+                }
             },
             false,
         );
-        rdg.mark_external_output_with_usage(pref_id, RdgUsage::ShaderSampledRead);
         Ok(())
     }
 }

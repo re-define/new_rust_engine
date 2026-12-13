@@ -1,12 +1,12 @@
-//! Modular Hot-Switchable Denoiser (`DenoiserBackend`).
+//! Modular Hot-Switchable Denoiser (`RenderSystem`).
 //! Supports edge-stopping 3×3 À-trous indirect filtering (`RelaxAtrous`) and zero-overhead
 //! `Off` pass-through, consuming slim 16 B/px Octahedral Normal + canonical `vis64_buf` depth!
 
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DenoiserBackend, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue,
-    RdgUsage, RenderBlackboard, modules::ModuleBuildEnv,
+    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderSystem, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
@@ -28,21 +28,17 @@ const _: () = assert!(std::mem::size_of::<DenoisePush>() == 48);
 
 pub struct RelaxAtrousDenoiser;
 
-impl DenoiserBackend for RelaxAtrousDenoiser {
-    fn name(&self) -> &'static str {
-        "render-denoise::RelaxAtrousDenoiser"
-    }
-
-    fn build_denoise_passes(
+impl RenderSystem for RelaxAtrousDenoiser {
+    fn record(
         &self,
         env: &ModuleBuildEnv,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let dir_id = bb.raw_direct.expect("raw_direct registered");
-        let ind_id = bb.raw_indirect.expect("raw_indirect registered");
-        let nrm_id = bb.gbuf_normal.expect("gbuf_normal registered");
-        let out_id = bb.resolved_lighting.expect("resolved_lighting registered");
+        let dir_id = bb.raw_direct;
+        let ind_id = bb.raw_indirect;
+        let nrm_id = bb.gbuf_normal;
+        let out_id = bb.resolved_lighting;
 
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let w = env.gpu_scene.targets.width;

@@ -210,6 +210,8 @@ impl WorldSystemGraph {
         spec: SystemSpec,
         f: impl FnMut(&World, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) {
+        self.graph.constrain("PhysicsReceive", spec.name);
+        self.graph.constrain(spec.name, "ExtractSnapshot");
         self.graph
             .add(spec, Node::new(Stage::Other, Task::Scene(Box::new(f))));
     }

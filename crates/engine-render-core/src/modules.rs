@@ -1,6 +1,4 @@
-//! Pluggable Modular Rendering Framework traits.
-//! Geometry, Materials, Shadows, Lighting, Denoising, Effects, and Post-Processing
-//! live in completely separate crates and collaborate ONLY through `RenderBlackboard` + `GpuSystemGraph`.
+//! Feature systems share a read-only frame and emit GPU systems into a single graph.
 
 use crate::blackboard::RenderBlackboard;
 use crate::gpu_scene::{DrawBatch, GpuSceneCache};
@@ -10,17 +8,6 @@ use anyhow::Result;
 use engine_assets::GpuWorldSurfaceParams;
 use engine_jobs::WorkerPool;
 use engine_rhi_vulkan::{SecondaryRecorder, WorkerCommandPools, vk};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RenderStage {
-    VisibilityGeometry,
-    Shadow,
-    MaterialShading,
-    Lighting,
-    Denoise,
-    EffectsAndSky,
-    PostProcess,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenoiseMode {
@@ -74,6 +61,8 @@ pub struct RenderOptions {
 pub struct RenderConfig {
     pub options: RenderOptions,
     pub enable_shadows: bool,
+    /// Build diagnostic nodes, edges and queue assignments only for selected frames.
+    pub capture_graph: bool,
     pub page_budgets: crate::PageBudgets,
     pub denoise_mode: DenoiseMode,
     pub enable_taa: bool,
@@ -107,6 +96,7 @@ impl Default for RenderConfig {
     fn default() -> Self {
         Self {
             enable_shadows: true,
+            capture_graph: false,
             options: Default::default(),
             page_budgets: crate::PageBudgets::default(),
             denoise_mode: DenoiseMode::RelaxAtrous,
@@ -118,7 +108,7 @@ impl Default for RenderConfig {
     }
 }
 
-/// Shared execution environment passed into every modular render plugin during Render Thread build.
+/// Immutable render ECS access. Writes are declared on GPU systems.
 pub struct ModuleBuildEnv<'a> {
     pub snapshot: &'a RenderSnapshot,
     pub config: &'a RenderConfig,
@@ -225,121 +215,21 @@ impl ModuleBuildEnv<'_> {
     }
 }
 
-/// Generic pluggable render module (Geometry / Material / Effects).
-pub trait RenderModule: Send + Sync + 'static {
-    fn name(&self) -> &'static str;
-    fn stage(&self) -> RenderStage;
-    fn is_enabled(&self, env: &ModuleBuildEnv) -> bool {
-        let _ = env;
+/// One replaceable render feature. A feature may produce multiple dispatches,
+/// each with its own resource dependencies and queue preference.
+pub trait RenderSystem: Send + Sync + 'static {
+    fn is_enabled(&self, _env: &ModuleBuildEnv) -> bool {
         true
     }
-    fn build_passes(
-        &self,
-        env: &ModuleBuildEnv,
-        rdg: &mut GpuSystemGraph,
-        blackboard: &mut RenderBlackboard,
-    ) -> Result<()>;
-}
-
-/// Dedicated pluggable Shadow Algorithm (Directional VSM / Skinned VSM / CSM).
-pub trait ShadowAlgorithm: Send + Sync + 'static {
-    /// Opt into building a ray scene when the device supports it.
     fn uses_ray_scene(&self) -> bool {
         false
     }
-    fn name(&self) -> &'static str;
-    fn build_shadow_passes(
+    fn record(
         &self,
         env: &ModuleBuildEnv,
-        rdg: &mut GpuSystemGraph,
+        graph: &mut GpuSystemGraph,
         blackboard: &mut RenderBlackboard,
     ) -> Result<()>;
-}
-
-/// Dedicated pluggable Lighting Algorithm (Direct Physical Lights / ReSTIR / GI / IBL).
-pub trait LightingAlgorithm: Send + Sync + 'static {
-    fn name(&self) -> &'static str;
-    fn build_lighting_passes(
-        &self,
-        env: &ModuleBuildEnv,
-        rdg: &mut GpuSystemGraph,
-        blackboard: &mut RenderBlackboard,
-    ) -> Result<()>;
-}
-
-/// Dedicated pluggable Denoiser Backend (NRD ReLAX / À-trous / PassThrough hot-switchable).
-pub trait DenoiserBackend: Send + Sync + 'static {
-    fn name(&self) -> &'static str;
-    fn build_denoise_passes(
-        &self,
-        env: &ModuleBuildEnv,
-        rdg: &mut GpuSystemGraph,
-        blackboard: &mut RenderBlackboard,
-    ) -> Result<()>;
-}
-
-/// Dedicated pluggable Post-Processing Stage (TAA / Bloom / ACES ToneMapping).
-pub trait PostProcessStage: Send + Sync + 'static {
-    fn name(&self) -> &'static str;
-    fn order(&self) -> u32;
-    fn build_post_passes(
-        &self,
-        env: &ModuleBuildEnv,
-        rdg: &mut GpuSystemGraph,
-        blackboard: &mut RenderBlackboard,
-    ) -> Result<()>;
-}
-
-/// Composable top-level modular pipeline assembling independent feature crates with zero hardwiring.
-pub struct ModularRenderPipeline {
-    pub geometry_modules: Vec<Box<dyn RenderModule>>,
-    pub shadow_algorithms: Vec<Box<dyn ShadowAlgorithm>>,
-    pub material_modules: Vec<Box<dyn RenderModule>>,
-    pub lighting_algorithms: Vec<Box<dyn LightingAlgorithm>>,
-    pub denoiser: Box<dyn DenoiserBackend>,
-    pub effect_modules: Vec<Box<dyn RenderModule>>,
-    pub post_stages: Vec<Box<dyn PostProcessStage>>,
-}
-
-impl ModularRenderPipeline {
-    pub fn build_frame_graph(
-        &self,
-        env: &ModuleBuildEnv,
-        rdg: &mut GpuSystemGraph,
-        blackboard: &mut RenderBlackboard,
-    ) -> Result<()> {
-        for m in &self.geometry_modules {
-            if m.is_enabled(env) {
-                m.build_passes(env, rdg, blackboard)?;
-            }
-        }
-        // UE 5.7 Visibility Buffer order: Geometry -> Tile-Classified Deferred Material Resolve -> Shadows -> Lighting!
-        for m in &self.material_modules {
-            if m.is_enabled(env) {
-                m.build_passes(env, rdg, blackboard)?;
-            }
-        }
-        if env.config.enable_shadows {
-            for s in &self.shadow_algorithms {
-                s.build_shadow_passes(env, rdg, blackboard)?;
-            }
-        }
-        for l in &self.lighting_algorithms {
-            l.build_lighting_passes(env, rdg, blackboard)?;
-        }
-        self.denoiser.build_denoise_passes(env, rdg, blackboard)?;
-        for e in &self.effect_modules {
-            if e.is_enabled(env) {
-                e.build_passes(env, rdg, blackboard)?;
-            }
-        }
-        let mut post_order: Vec<usize> = (0..self.post_stages.len()).collect();
-        post_order.sort_by_key(|&i| self.post_stages[i].order());
-        for i in post_order {
-            self.post_stages[i].build_post_passes(env, rdg, blackboard)?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

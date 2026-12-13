@@ -83,8 +83,16 @@ impl GpuSystemGraph {
         let mut dependencies = Dependencies::new(systems.len());
         let mut history: Vec<AccessHistory> =
             (0..count).map(|_| AccessHistory::default()).collect();
+        let mut acceleration = AccessHistory::default();
         let mut users = vec![Vec::new(); self.images.len()];
         for (i, system) in systems.iter().enumerate() {
+            // The Vulkan acceleration encoder performs the physical memory
+            // barriers for these opaque device addresses.
+            match system.kind {
+                GpuCommand::Acceleration(_) => acceleration.access(&mut dependencies, i, true),
+                GpuCommand::RayQuery { .. } => acceleration.access(&mut dependencies, i, false),
+                _ => {}
+            }
             for &a in &system.image_accesses {
                 for slot in &mut history[slots.mips(a)] {
                     slot.access(&mut dependencies, i, a.usage.is_write());

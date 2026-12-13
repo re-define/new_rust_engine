@@ -1,11 +1,11 @@
-//! Modular Physical SkyAtmosphere, 3D Aerial Perspective & 160×90×64 Froxel Volumetric Fog (`RenderModule`).
+//! Modular Physical SkyAtmosphere, 3D Aerial Perspective & 160×90×64 Froxel Volumetric Fog (`RenderSystem`).
 
 mod particles;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderModule, RenderStage, modules::ModuleBuildEnv,
+    RenderBlackboard, RenderSystem, modules::ModuleBuildEnv,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 pub use particles::{ParticleSystem, PcgPoints, WorldScatter};
@@ -46,30 +46,20 @@ const _: () = assert!(std::mem::size_of::<EffectsPush>() == 56);
 
 pub struct AerialSkyEffectsModule;
 
-impl RenderModule for AerialSkyEffectsModule {
-    fn name(&self) -> &'static str {
-        "render-effects::AerialSkyEffectsModule"
-    }
-
-    fn stage(&self) -> RenderStage {
-        RenderStage::EffectsAndSky
-    }
-
-    fn build_passes(
+impl RenderSystem for AerialSkyEffectsModule {
+    fn record(
         &self,
         env: &ModuleBuildEnv,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let res_id = bb.resolved_lighting.expect("resolved_lighting registered");
-        let hdr_id = bb.hdr_color.expect("hdr_color registered");
-        let sv_id = bb.sky_view.expect("sky_view registered");
-        let aer_id = bb.sky_aerial.expect("sky_aerial registered");
-        let vsm_pool_id = bb.vsm_pool.expect("vsm_pool registered");
-        let vf_raw_id = bb.vol_fog_raw.expect("vol_fog_raw registered");
-        let vf_int_id = bb
-            .vol_fog_integrated
-            .expect("vol_fog_integrated registered");
+        let res_id = bb.resolved_lighting;
+        let hdr_id = bb.hdr_color;
+        let sv_id = bb.sky_view;
+        let aer_id = bb.sky_aerial;
+        let vsm_pool_id = bb.vsm_pool;
+        let vf_raw_id = bb.vol_fog_raw;
+        let vf_int_id = bb.vol_fog_integrated;
 
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let fb = &env.gpu_scene.frame_bufs[slot];

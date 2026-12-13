@@ -2,8 +2,8 @@
 //! Only the retired previous table is sampled, so collisions cannot tear RGB.
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, LightingAlgorithm, RdgBufferUsage as Buffer,
-    RdgImageAccess as Image, RdgQueue, RdgUsage as Usage, RenderBlackboard,
+    GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
+    RdgUsage as Usage, RenderBlackboard, RenderSystem,
     modules::{DenoiseMode, IndirectMode, ModuleBuildEnv},
 };
 
@@ -32,19 +32,17 @@ struct GiPush {
 const _: () = assert!(std::mem::size_of::<GiPush>() == 112);
 
 pub struct Gi12;
-impl LightingAlgorithm for Gi12 {
-    fn name(&self) -> &'static str {
-        "Gi12"
+impl RenderSystem for Gi12 {
+    fn is_enabled(&self, env: &ModuleBuildEnv) -> bool {
+        env.config.options.indirect == IndirectMode::Gi12
     }
-    fn build_lighting_passes(
+
+    fn record(
         &self,
         env: &ModuleBuildEnv,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> anyhow::Result<()> {
-        if env.config.options.indirect != IndirectMode::Gi12 {
-            return Ok(());
-        }
         const CELLS: u32 = 1 << 17;
         let t = &env.gpu_scene.targets;
         let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
@@ -73,9 +71,9 @@ impl LightingAlgorithm for Gi12 {
         }
         current.clear(rdg, "GiClearHash");
         let vis = rdg.track_buffer(t.vis64_buf.handle);
-        let (normal, albedo) = (bb.gbuf_normal.unwrap(), bb.gbuf_albedo.unwrap());
-        let (dir, ind) = (bb.raw_direct.unwrap(), bb.raw_indirect.unwrap());
-        let motion = bb.motion_vectors.expect("motion_vectors registered");
+        let (normal, albedo) = (bb.gbuf_normal, bb.gbuf_albedo);
+        let (dir, ind) = (bb.raw_direct, bb.raw_indirect);
+        let motion = bb.motion_vectors;
         let pc = GiPush {
             camera: fb.camera_buf.device_address,
             vis: t.vis64_buf.device_address,

@@ -416,7 +416,12 @@ impl GpuSystemGraph {
                         rendering,
                         secondary_cmds,
                     },
-                    GpuCommand::Compute {
+                    GpuCommand::RayQuery {
+                        pipeline,
+                        push_constants,
+                        groups,
+                    }
+                    | GpuCommand::Compute {
                         pipeline,
                         push_constants,
                         groups,

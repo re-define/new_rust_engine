@@ -1,0 +1,368 @@
+//! Render-thread ECS. Keep the compiled logical systems across frames. GPU
+//! systems use the concrete image versions, buffers and outputs of this frame.
+mod output;
+mod stats;
+
+use crate::{
+    GpuSceneCache, GpuSystemGraph, GpuTransferStaging, RdgCompileReport, RenderBlackboard,
+    RenderConfig, RenderSnapshot, RenderSystem, modules::ModuleBuildEnv,
+};
+use anyhow::{Context, Result, ensure};
+use ash::vk;
+use engine_assets::AssetRegistry;
+use engine_core::system_graph::{GraphEdge, GraphSnapshot, SystemGraph, SystemSpec};
+use engine_jobs::WorkerPool;
+use engine_rhi_vulkan::{MAX_FRAMES_IN_FLIGHT, RhiFramePacket, WorkerCommandPools};
+use std::time::Instant;
+
+pub struct RenderFrame<'a> {
+    pub snapshot: &'a RenderSnapshot,
+    pub config: &'a RenderConfig,
+    pub workers: &'a WorkerPool,
+    pub cmd_pools: &'a WorkerCommandPools,
+    pub gpu_scene: &'a mut GpuSceneCache,
+    pub assets: &'a AssetRegistry,
+    pub transfer: &'a mut GpuTransferStaging,
+    pub readback_rgba: bool,
+    pub has_swapchain: bool,
+}
+impl RenderFrame<'_> {
+    fn slot(&self) -> usize {
+        self.snapshot.frame_index as usize % MAX_FRAMES_IN_FLIGHT
+    }
+    fn env(&self) -> ModuleBuildEnv<'_> {
+        ModuleBuildEnv {
+            snapshot: self.snapshot,
+            config: self.config,
+            gpu_scene: self.gpu_scene,
+            workers: self.workers,
+            cmd_pools: self.cmd_pools,
+            frame_slot: self.slot(),
+        }
+    }
+}
+
+enum Step {
+    FeedbackReceive,
+    SurfacePool,
+    SkinUpload,
+    LightUpload,
+    InstanceSync,
+    ViewUniforms,
+    SceneTransfer,
+    TextureStreaming,
+    GeometryStreaming,
+    StreamingStats,
+    RayScene,
+    BindTargets,
+    Feature(Box<dyn RenderSystem>),
+    FrameOutput,
+}
+
+pub struct RenderSystemGraph {
+    graph: SystemGraph<Step>,
+}
+
+impl Default for RenderSystemGraph {
+    fn default() -> Self {
+        use Step::*;
+        use SystemSpec as S;
+        let mut graph = SystemGraph::default();
+        graph.add(
+            S::new("FeedbackReceive")
+                .reads(&["RetiredSlot"])
+                .writes(&["PageRequests", "Counters"]),
+            FeedbackReceive,
+        );
+        graph.add(
+            S::new("SurfacePool")
+                .reads(&["Assets"])
+                .writes(&["Materials", "Textures"]),
+            SurfacePool,
+        );
+        graph.add(
+            S::new("SkinUpload")
+                .reads(&["SkinPalette"])
+                .writes(&["SkinBuffer", "Staging"]),
+            SkinUpload,
+        );
+        graph.add(
+            S::new("LightUpload")
+                .reads(&["Lights"])
+                .writes(&["LightBuffer"]),
+            LightUpload,
+        );
+        graph.add(
+            S::new("InstanceSync")
+                .after(&["SurfacePool"])
+                .reads(&[
+                    "Geometry",
+                    "Transforms",
+                    "Surfaces",
+                    "Motion",
+                    "SkinPalette",
+                    "Assets",
+                ])
+                .writes(&[
+                    "MeshTable",
+                    "Materials",
+                    "Textures",
+                    "Instances",
+                    "DrawBatches",
+                ]),
+            InstanceSync,
+        );
+        graph.add(
+            S::new("ViewUniforms")
+                .after(&["InstanceSync", "LightUpload", "FeedbackReceive"])
+                .reads(&["Camera", "Instances", "LightBuffer", "Counters", "Textures"])
+                .writes(&["View", "ShadowView"]),
+            ViewUniforms,
+        );
+        graph.add(
+            S::new("SceneTransfer")
+                .after(&["InstanceSync", "SkinUpload"])
+                .reads(&["MeshTable", "Materials"])
+                .writes(&["SceneTables", "Staging"]),
+            SceneTransfer,
+        );
+        graph.add(
+            S::new("TextureStreaming")
+                .after(&["SceneTransfer", "FeedbackReceive"])
+                .reads(&["PageRequests", "Textures"])
+                .writes(&["TexturePages", "Staging"]),
+            TextureStreaming,
+        );
+        graph.add(
+            S::new("GeometryStreaming")
+                .after(&["SceneTransfer", "FeedbackReceive", "ViewUniforms"])
+                .reads(&["PageRequests", "MeshTable"])
+                .writes(&["GeometryPages", "ShadowView", "Staging"]),
+            GeometryStreaming,
+        );
+        graph.add(
+            S::new("StreamingStats")
+                .after(&["GeometryStreaming", "TextureStreaming"])
+                .reads(&["Counters", "TexturePages", "GeometryPages"])
+                .writes(&["StreamStats"]),
+            StreamingStats,
+        );
+        graph.add(
+            S::new("RayScene")
+                .after(&["SkinUpload", "InstanceSync"])
+                .reads(&["Geometry", "Transforms", "SkinBuffer", "Assets"])
+                .writes(&["TLAS"]),
+            RayScene,
+        );
+        graph.add(
+            S::new("BindTargets")
+                .after(&[
+                    "ViewUniforms",
+                    "GeometryStreaming",
+                    "TextureStreaming",
+                    "RayScene",
+                ])
+                .writes(&["Targets"]),
+            BindTargets,
+        );
+        graph.add(
+            S::new("FrameOutput")
+                .after(&["BindTargets", "StreamingStats"])
+                .reads(&["Ldr", "TaaHistory"])
+                .writes(&["Readback", "Feedback"]),
+            FrameOutput,
+        );
+        Self { graph }
+    }
+}
+
+impl RenderSystemGraph {
+    /// Add a feature before or after other features. Target lifetime and the
+    /// end-of-frame readbacks are hard boundaries even for a custom renderer.
+    pub fn add(&mut self, spec: SystemSpec, system: impl RenderSystem) {
+        self.graph.constrain("BindTargets", spec.name);
+        self.graph.constrain(spec.name, "FrameOutput");
+        self.graph.add(spec, Step::Feature(Box::new(system)));
+    }
+    pub fn replace(&mut self, name: &str, system: impl RenderSystem) -> Result<()> {
+        let i = self
+            .graph
+            .specs()
+            .iter()
+            .position(|s| s.name == name)
+            .with_context(|| format!("missing render system {name}"))?;
+        ensure!(
+            matches!(self.graph.tasks()[i], Step::Feature(_)),
+            "{name} is a frame boundary or upload system"
+        );
+        *self.graph.task_mut(i) = Step::Feature(Box::new(system));
+        Ok(())
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.graph.plan()?;
+        ensure!(
+            self.graph.specs().iter().any(|s| s.writes.contains(&"Ldr")),
+            "render graph has no Ldr producer"
+        );
+        Ok(())
+    }
+    pub fn describe(&self) -> Result<GraphSnapshot> {
+        let mut g = self.graph.describe("Render")?;
+        for (node, step) in g.nodes.iter_mut().zip(self.graph.tasks()) {
+            node.queue = "RenderThread".into();
+            if !matches!(step, Step::Feature(_)) {
+                node.group = "Frame".into();
+            }
+        }
+        let id = |name: &str| {
+            self.graph
+                .specs()
+                .iter()
+                .position(|s| s.name == name)
+                .unwrap()
+        };
+        g.edges.push(GraphEdge {
+            from: id("FrameOutput"),
+            to: id("FeedbackReceive"),
+            label: format!("feedback N+{MAX_FRAMES_IN_FLIGHT}"),
+            next_frame: true,
+        });
+        Ok(g)
+    }
+
+    /// The caller owns the frame slot fence. This consumes CPU components and
+    /// produces a self-contained packet which the RHI thread can execute later.
+    pub fn record(&self, frame: RenderFrame<'_>) -> Result<(RhiFramePacket, RdgCompileReport)> {
+        let plan = self.graph.plan()?;
+        let snapshot = frame.snapshot;
+        let config = frame.config;
+        let assets = frame.assets;
+        let slot = frame.slot();
+        let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;
+        let requested = self
+            .graph
+            .tasks()
+            .iter()
+            .any(|s| matches!(s,Step::Feature(f) if f.uses_ray_scene()));
+        let device = &frame.gpu_scene.device;
+        let rays = config.use_ray_scene(device.mega.is_some(), requested)?;
+        let completed = device.completed_graphics_timeline()?;
+        let current = device
+            .graphics_timeline_value
+            .load(std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        frame.transfer.reclaim(completed);
+        let mut copies = Vec::new();
+        let mut image_copies = Vec::new();
+        let mut gpu = GpuSystemGraph::new();
+        gpu.set_async_compute_enabled(device.queues.has_dedicated_compute);
+        gpu.set_transient_saved_bytes(frame.gpu_scene.targets.transient_vram_saved_bytes);
+        let mut targets = None;
+        for &i in &plan.order {
+            let name = self.graph.specs()[i].name;
+            let start = capture.as_ref().map(|_| Instant::now());
+            gpu.set_group(name);
+            let mut enabled = true;
+            let scene = &mut *frame.gpu_scene;
+            let staging = &mut frame.transfer.staging;
+            use Step::*;
+            match &self.graph.tasks()[i] {
+                FeedbackReceive => scene.receive_feedback(slot, snapshot)?,
+                SurfacePool => scene.refresh_material_pool(assets)?,
+                SkinUpload => scene.stage_skins(slot, snapshot, staging, current, &mut copies)?,
+                LightUpload => scene.write_lights(slot, snapshot)?,
+                InstanceSync => scene.sync_instances(slot, snapshot, assets)?,
+                ViewUniforms => {
+                    scene.write_view(slot, snapshot, config, config.enable_shadows && !rays)?
+                }
+                SceneTransfer => copies.extend(scene.drain_gpu_scene_transfers(staging, current)?),
+                TextureStreaming => {
+                    let (buffers, images) = scene.vt.tick_svt_feedback_and_uploads(
+                        &scene.last_svt_requests,
+                        staging,
+                        current,
+                        completed,
+                        config.page_budgets,
+                    )?;
+                    copies.extend(buffers);
+                    image_copies = images;
+                }
+                GeometryStreaming => {
+                    copies.extend(scene.geom_streaming.tick_streaming_and_uploads(
+                        &scene.last_geom_feedback_requests,
+                        &scene.last_geom_page_used_bits,
+                        staging,
+                        current,
+                        completed,
+                        config.page_budgets,
+                    )?);
+                    scene.publish_geometry_revisions(slot)?;
+                }
+                StreamingStats => stats::collect(scene, &mut frame.transfer.stats),
+                RayScene => {
+                    scene.rays.tlas = 0;
+                    enabled = rays;
+                    if rays {
+                        scene.rays.prepare(
+                            &scene.device,
+                            &mut gpu,
+                            snapshot,
+                            assets,
+                            scene.dag_cache_dir.as_deref(),
+                            (
+                                scene.pipelines.ray_skin,
+                                scene.frame_bufs[slot].skins_gpu_buf.device_address,
+                            ),
+                        )?;
+                    }
+                }
+                BindTargets => {
+                    frame.cmd_pools.reset_frame_slot(slot)?;
+                    targets = Some(RenderBlackboard::register(
+                        &scene.targets,
+                        snapshot.frame_index,
+                        &mut gpu,
+                    ));
+                }
+                Feature(system) => {
+                    let env = frame.env();
+                    enabled = system.is_enabled(&env);
+                    if enabled {
+                        system
+                            .record(
+                                &env,
+                                &mut gpu,
+                                targets.as_mut().context("targets not bound")?,
+                            )
+                            .with_context(|| format!("render system {name}"))?;
+                    }
+                }
+                FrameOutput => output::record(
+                    &frame,
+                    targets.as_ref().context("frame has no targets")?,
+                    &mut gpu,
+                ),
+            }
+            if let (Some(g), Some(t)) = (&mut capture, start) {
+                g.nodes[i].skipped = !enabled;
+                g.nodes[i].detail = format!("{:.4} ms", t.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        if let Some(g) = capture {
+            gpu.capture(g);
+        }
+        let (mut packet, report) = gpu.compile(snapshot.frame_index, copies);
+        packet.image_copies = image_copies;
+        if frame.has_swapchain {
+            let t = &frame.gpu_scene.targets;
+            packet.present_blit_src = Some((
+                t.ldr_output.handle,
+                vk::Extent2D {
+                    width: t.width,
+                    height: t.height,
+                },
+            ));
+        }
+        Ok((packet, report))
+    }
+}

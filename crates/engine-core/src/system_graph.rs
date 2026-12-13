@@ -155,6 +155,9 @@ pub struct SystemPlan {
 }
 impl SystemPlan {
     pub fn compile(specs: &[SystemSpec]) -> Result<Self> {
+        Self::compile_with_edges(specs, &[])
+    }
+    fn compile_with_edges(specs: &[SystemSpec], edges: &[(&str, &str)]) -> Result<Self> {
         let mut names = HashMap::with_capacity(specs.len());
         let mut deps = Dependencies::new(specs.len());
         for (i, spec) in specs.iter().enumerate() {
@@ -177,6 +180,15 @@ impl SystemPlan {
             for &name in spec.before {
                 deps.add(i, lookup(name)?);
             }
+        }
+        for &(from, to) in edges {
+            let id = |key: &str| {
+                names
+                    .get(key)
+                    .copied()
+                    .ok_or_else(|| anyhow::anyhow!("missing system {key}"))
+            };
+            deps.add(id(from)?, id(to)?);
         }
         let order = match deps.order() {
             Ok(order) => order,
@@ -251,6 +263,7 @@ impl SystemPlan {
 pub struct SystemGraph<T> {
     specs: Vec<SystemSpec>,
     tasks: Vec<T>,
+    edges: Vec<(&'static str, &'static str)>,
     compiled: OnceLock<Result<Arc<SystemPlan>, String>>,
 }
 impl<T> Default for SystemGraph<T> {
@@ -258,6 +271,7 @@ impl<T> Default for SystemGraph<T> {
         Self {
             specs: vec![],
             tasks: vec![],
+            edges: vec![],
             compiled: OnceLock::new(),
         }
     }
@@ -267,6 +281,11 @@ impl<T> SystemGraph<T> {
         self.compiled.take();
         self.specs.push(spec);
         self.tasks.push(task);
+    }
+    /// Infrastructure can enforce frame boundaries independently of plugin metadata.
+    pub fn constrain(&mut self, from: &'static str, to: &'static str) {
+        self.compiled.take();
+        self.edges.push((from, to));
     }
     pub fn specs(&self) -> &[SystemSpec] {
         &self.specs
@@ -280,7 +299,7 @@ impl<T> SystemGraph<T> {
     pub fn plan(&self) -> Result<&Arc<SystemPlan>> {
         self.compiled
             .get_or_init(|| {
-                SystemPlan::compile(&self.specs)
+                SystemPlan::compile_with_edges(&self.specs, &self.edges)
                     .map(Arc::new)
                     .map_err(|e| e.to_string())
             })
