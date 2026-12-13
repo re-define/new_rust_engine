@@ -51,8 +51,60 @@ impl Node {
     }
 }
 
+/// Admission control applies only inside an already independent wave.
+/// The minimum parallel span is the longest task or total work per worker,
+/// whichever is larger. Measure the remaining cost of dispatch and imbalance.
+#[derive(Clone, Copy, Default)]
+struct WaveCost {
+    samples: u64,
+    saving_ms: f32,
+    overhead_ms: f32,
+    workers: bool,
+}
+impl WaveCost {
+    fn dispatch(&self, slots: usize) -> bool {
+        if slots < 2 {
+            return false;
+        }
+        // Measure startup and periodically re-sample after going inline.
+        if self.samples < 3 || self.samples.is_multiple_of(64) {
+            return true;
+        }
+        let margin = if self.workers { 0.8 } else { 1.2 };
+        self.saving_ms > self.overhead_ms * margin
+    }
+    fn observe(
+        &mut self,
+        slots: usize,
+        workers: bool,
+        wall_ms: f32,
+        times: impl Iterator<Item = f32>,
+    ) {
+        let (total, longest) = times.fold((0., 0f32), |(sum, m), t| (sum + t, m.max(t)));
+        let span = longest.max(total / slots.max(1) as f32);
+        let gain = (total - span).max(0.);
+        self.saving_ms = if self.samples == 0 {
+            gain
+        } else {
+            0.75 * self.saving_ms + 0.25 * gain
+        };
+        if workers {
+            let overhead = (wall_ms - span).max(0.);
+            // Recover quickly from initial worker wakeup or a scheduling spike.
+            self.overhead_ms = if self.samples == 0 || overhead < self.overhead_ms {
+                overhead
+            } else {
+                0.75 * self.overhead_ms + 0.25 * overhead
+            };
+        }
+        self.samples += 1;
+        self.workers = workers;
+    }
+}
+
 pub struct WorldSystemGraph {
     graph: SystemGraph<Node>,
+    costs: Vec<WaveCost>,
     batches: OnceLock<Arc<Vec<Vec<usize>>>>,
 }
 
@@ -219,6 +271,7 @@ impl Default for WorldSystemGraph {
         );
         Self {
             graph,
+            costs: Vec::new(),
             batches: OnceLock::new(),
         }
     }
@@ -234,6 +287,7 @@ impl WorldSystemGraph {
         f: impl FnMut(&World, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) {
         self.batches.take();
+        self.costs.clear();
         self.graph.constrain("PhysicsReceive", spec.name);
         self.graph.constrain(spec.name, "ExtractSnapshot");
         self.graph.add(
@@ -290,14 +344,33 @@ impl WorldSystemGraph {
         ctx: SystemContext,
         workers: &WorkerPool,
     ) -> Result<()> {
-        workers.for_each_selected_mut(self.graph.tasks_mut(), batch, |node| {
+        self.costs
+            .resize(self.graph.tasks().len(), WaveCost::default());
+        let cost = &mut self.costs[batch[0]];
+        let slots = workers.total_slots();
+        let parallel = cost.dispatch(slots);
+        let start = Instant::now();
+        let record = |node: &mut Node| {
             let Task::Scene(job) = &mut node.task else {
                 unreachable!()
             };
             let start = Instant::now();
             job.record(world, ctx);
             node.elapsed = start.elapsed().as_secs_f32() * 1000.;
-        });
+        };
+        if parallel {
+            workers.for_each_selected_mut(self.graph.tasks_mut(), batch, record);
+        } else {
+            for &i in batch {
+                record(self.graph.task_mut(i));
+            }
+        }
+        cost.observe(
+            slots,
+            parallel,
+            start.elapsed().as_secs_f32() * 1000.,
+            batch.iter().map(|&i| self.graph.tasks()[i].elapsed),
+        );
         // Commit in declaration order within each wave regardless of which
         // worker finished first. Component and command buffers stay in place.
         for &i in batch {
@@ -378,7 +451,12 @@ impl WorldSystemGraph {
         for (batch_id, jobs) in self.batches()?.iter().enumerate() {
             for &i in jobs {
                 g.nodes[i].batch = Some(batch_id);
-                if jobs.len() > 1 {
+                if jobs.len() > 1
+                    && self
+                        .costs
+                        .get(jobs[0])
+                        .is_none_or(|c| c.samples == 0 || c.workers)
+                {
                     g.nodes[i].queue = "WorkerPool".into();
                 }
             }
@@ -556,6 +634,23 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn dispatch_is_based_on_savable_work_and_measured_overhead() {
+        let mut cost = WaveCost::default();
+        assert!(!cost.dispatch(1));
+        for _ in 0..3 {
+            assert!(cost.dispatch(4));
+            cost.observe(4, true, 0.040, [0.002, 0.003].into_iter());
+        }
+        assert!(!cost.dispatch(4));
+        // A long task with a tiny companion still saves almost nothing.
+        cost.observe(4, false, 2.001, [2., 0.001].into_iter());
+        assert!(!cost.dispatch(4));
+        // Two substantial independent tasks justify a worker round trip.
+        cost.observe(4, false, 4., [2., 2.].into_iter());
+        assert!(cost.dispatch(4));
+    }
+
+    #[test]
     fn independent_scene_jobs_share_the_read_view_and_commit_in_plan_order() -> Result<()> {
         let mut graph = WorldSystemGraph::default();
         let mut world = World::new(Default::default(), 2)?;
@@ -572,8 +667,8 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            graph.add(spec, move |w, _, commands| {
-                assert_ne!(std::thread::current().id(), caller);
+            graph.add(spec, move |w, ctx, commands| {
+                assert_eq!(std::thread::current().id() == caller, ctx.frame == 2);
                 assert_eq!(w.query::<usize>().count(), 0);
                 commands.spawn(Default::default(), move |w, id| {
                     w.insert_component(id, index);
@@ -600,6 +695,19 @@ mod tests {
             simulation_origin: DVec3::ZERO,
         };
         graph.run_shared(pair, &mut world, ctx, &WorkerPool::new("scene-test", 2))?;
+        let mut local = World::new(Default::default(), 2)?;
+        graph.run_shared(
+            pair,
+            &mut local,
+            SystemContext { frame: 2, ..ctx },
+            &WorkerPool::new("inline", 1),
+        )?;
+        let desc = graph.describe(&Schedule::default())?;
+        assert!(pair.iter().all(|&i| desc.nodes[i].queue == "GameThread"));
+        assert_eq!(
+            local.query::<usize>().collect::<Vec<_>>(),
+            world.query::<usize>().collect::<Vec<_>>()
+        );
         let mut result: Vec<_> = world
             .query::<usize>()
             .map(|(id, &n)| (id.index, n))
