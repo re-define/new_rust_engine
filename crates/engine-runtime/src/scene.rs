@@ -54,16 +54,7 @@ impl SceneBuilder<'_> {
     pub fn set_respawn_policy(&mut self, policy: RespawnPolicy) {
         self.runtime.respawn_policy = Some(policy);
     }
-    /// Systems run after cell commits and before physics bindings and actor control.
-    pub fn add_system(
-        &mut self,
-        system: impl FnMut(&mut World, engine_world::SystemContext, &mut engine_world::Commands)
-        + Send
-        + Sync
-        + 'static,
-    ) {
-        self.runtime.systems.add(system);
-    }
+    /// Register named world tasks with dependencies on engine systems.
     pub fn world_graph(&mut self) -> &mut crate::WorldSystemGraph {
         &mut self.runtime.world_graph
     }
@@ -88,7 +79,12 @@ impl SceneBuilder<'_> {
                 .world
                 .insert_component(id, crate::AgentPolicy::default());
         }
-        if !crate::simulation::bind_agent(&mut self.runtime.world, id, self.runtime.npcs.len()) {
+        let half_height = npc.mover.capsule_half_height;
+        let radius = npc.mover.capsule_radius;
+        let position = npc.mover.state.position + npc.mover.body_offset();
+        let rotation = npc.mover.state.orientation;
+        if !crate::simulation::bind_agent(&mut self.runtime.world, npc, &mut self.runtime.agent_ids)
+        {
             return;
         }
         let mut tags = row.tags
@@ -99,13 +95,11 @@ impl SceneBuilder<'_> {
             | engine_core::EntityTags::PHYSICS_ACTIVE;
         tags.remove(engine_core::EntityTags::DYNAMIC_BODY);
         self.runtime.world.set_tags(id, tags);
-        let half_height = npc.mover.capsule_half_height;
-        let radius = npc.mover.capsule_radius;
         self.runtime.register_physics_body(PhysicsBodySpawn {
             entity: id,
             kind: engine_physics::BodyKind::Kinematic,
-            position: npc.mover.state.position + npc.mover.body_offset(),
-            rotation: npc.mover.state.orientation,
+            position,
+            rotation,
             shape: engine_assets::ColliderShape::CapsuleY {
                 half_height,
                 radius,
@@ -116,7 +110,6 @@ impl SceneBuilder<'_> {
             linear_velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
         });
-        self.runtime.npcs.push(npc);
     }
     /// Optional skeleton-specific bank and graph. Other rigs keep using the scene default.
     pub fn set_locomotion_for_skeleton(

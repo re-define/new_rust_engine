@@ -106,7 +106,7 @@ impl Default for WorldSystemGraph {
         add(
             S::new("AgentActivity")
                 .after(&["FixedSimulation"])
-                .reads(&["Residency"])
+                .reads(&["Residency", "MoverComponent", "AgentPolicy"])
                 .writes(&["ActiveAgents"]),
             Streaming,
             Engine(EngineRuntime::refresh_agents),
@@ -123,7 +123,14 @@ impl Default for WorldSystemGraph {
             S::new("NpcMover")
                 .after(&["PhysicsBindings"])
                 .reads(&["BodyBindings", "ActiveAgents", "Queries", "Impacts"])
-                .writes(&["Transforms", "Display", "PhysicsInput", "Motion"]),
+                .writes(&[
+                    "MoverComponent",
+                    "AgentController",
+                    "Transforms",
+                    "Display",
+                    "PhysicsInput",
+                    "Motion",
+                ]),
             Movement,
             Engine(EngineRuntime::move_agents),
         );
@@ -135,8 +142,8 @@ impl Default for WorldSystemGraph {
         add(
             S::new("EvaluateAnimation")
                 .after(&["Animation"])
-                .reads(&["Motion"])
-                .writes(&["Poses"]),
+                .reads(&["Motion", "SkeletonComponent"])
+                .writes(&["Poses", "UafInstance"]),
             Animation,
             Engine(EngineRuntime::evaluate_animation),
         );

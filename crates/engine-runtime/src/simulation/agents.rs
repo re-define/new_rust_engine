@@ -1,6 +1,9 @@
-//! Sparse work queues. Slot numbers are private to the controller pool and
+//! Sparse work queues. Slot numbers are private to the handle list and
 //! are rebuilt after compaction. Cross-frame identity always includes generation.
 use super::*;
+use crate::AgentController;
+use engine_mover::MoverComponent;
+use engine_uaf::UafInstance;
 use engine_world::streaming::chunk_coord;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,10 +69,15 @@ impl AgentSets {
                 .insert(slot);
         }
     }
-    pub fn refresh(&mut self, w: &mut World, npcs: &mut Vec<NpcAgent>, origin: DVec3) {
+    pub fn refresh(&mut self, w: &mut World, npcs: &mut Vec<EntityId>, origin: DVec3) {
         let rebuild = self.world_id != w.world_id()
             || self.size != npcs.len()
             || removed::<AgentActivity>(w, self.tick)
+            || removed::<MoverComponent>(w, self.tick)
+            || removed::<AgentController>(w, self.tick)
+            || w.query_added::<MoverComponent>(self.tick).next().is_some()
+            || w.query_added::<AgentController>(self.tick).next().is_some()
+            || w.query_added::<UafInstance>(self.tick).next().is_some()
             || w.removed_since::<AgentPolicy>(self.tick).is_none();
         let cfg = w.config();
         self.candidates.clear();
@@ -84,7 +92,7 @@ impl AgentSets {
             }
         }
         if rebuild {
-            npcs.retain(|npc| w.is_alive(npc.entity));
+            npcs.retain(|&id| w.component::<AgentActivity>(id).is_some());
             self.world_id = w.world_id();
             self.size = npcs.len();
             self.cells.clear();
@@ -95,8 +103,10 @@ impl AgentSets {
             self.awake.clear();
             self.cold.clear();
             self.candidates.extend(0..self.size);
-            self.cold
-                .extend((0..self.size).filter(|&i| npcs[i].uaf.palette.is_empty()));
+            self.cold.extend((0..self.size).filter(|&i| {
+                w.component::<UafInstance>(npcs[i])
+                    .is_some_and(|a| a.palette.is_empty())
+            }));
         } else {
             self.candidates.append(&mut self.awake);
             let changed = w
@@ -147,14 +157,16 @@ impl AgentSets {
         self.candidates.dedup();
         for i in 0..self.candidates.len() {
             let slot = self.candidates[i];
-            let npc = &npcs[slot];
-            let id = npc.entity;
+            let id = npcs[slot];
             let prev = w.component::<AgentActivity>(id);
             let was = prev.is_some_and(|a| a.active);
-            let feet = npc.mover.state.position;
-            let enabled = w.component::<AgentPolicy>(id).is_none_or(|p| p.enabled);
+            let mover = w.component::<MoverComponent>(id);
+            let feet = mover.map_or(DVec3::ZERO, |m| m.state.position);
+            let enabled = mover.is_some()
+                && w.component::<AgentController>(id).is_some()
+                && w.component::<AgentPolicy>(id).is_none_or(|p| p.enabled);
             let active = enabled && w.simulation_active(feet, origin, was);
-            let ground = npc.mover.state.support;
+            let ground = mover.and_then(|m| m.state.support);
             if prev.is_none_or(|p| {
                 p.slot != slot || p.active != active || p.resumed || p.ground != ground
             }) {
@@ -199,7 +211,10 @@ impl AgentSets {
                 }
             }
         }
-        self.cold.retain(|&i| npcs[i].uaf.palette.is_empty());
+        self.cold.retain(|&i| {
+            w.component::<UafInstance>(npcs[i])
+                .is_some_and(|a| a.palette.is_empty())
+        });
         self.work.clear();
         self.work.extend_from_slice(&self.awake);
         if !self.cold.is_empty() {
@@ -218,16 +233,19 @@ impl AgentSets {
         };
         self.tick = w.change_tick();
     }
-    pub fn tick_background(&mut self, npcs: &mut [NpcAgent], elapsed_s: f32, dt: f32) {
+    pub fn tick_background(&mut self, w: &mut World, npcs: &[EntityId], elapsed_s: f32, dt: f32) {
         self.background_time += dt;
         if self.background_time < 0.25 {
             return;
         }
         let delta = std::mem::take(&mut self.background_time);
         for &i in &self.background {
-            let npc = &mut npcs[i];
-            npc.behavior
-                .background(npc.mover.state.position, elapsed_s, delta);
+            let id = npcs[i];
+            if let Some(position) = w.component::<MoverComponent>(id).map(|m| m.state.position)
+                && let Some(controller) = w.component_mut::<AgentController>(id)
+            {
+                controller.behavior.background(position, elapsed_s, delta);
+            }
         }
         self.counts.background_ticks = self.background.len();
     }
@@ -235,21 +253,4 @@ impl AgentSets {
         self.counts.active -= 1;
         self.counts.reduced += 1;
     }
-}
-
-// Sorted slots yield disjoint mutable references without visiting gaps or
-// changing the order of Mover output, warps and physics commands.
-pub(crate) fn selected_mut<'a: 's, 's, T>(
-    values: &'a mut [T],
-    slots: impl Iterator<Item = usize> + 's,
-) -> impl Iterator<Item = (usize, &'a mut T)> + 's {
-    let mut remaining = values.iter_mut();
-    let mut next = 0;
-    slots.map(move |slot| {
-        let value = remaining
-            .nth(slot.checked_sub(next).expect("agent slots must increase"))
-            .expect("invalid agent slot");
-        next = slot + 1;
-        (slot, value)
-    })
 }

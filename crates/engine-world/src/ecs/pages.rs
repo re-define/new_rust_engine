@@ -71,6 +71,7 @@ struct Owner {
 pub(super) struct Archetype {
     pub layout: Vec<ColumnSpec>,
     pub pages: Vec<Table>,
+    pub entered: u64,
     capacity: usize,
     cells: HashMap<IVec3, Owner>,
     runtime: Owner,
@@ -143,6 +144,7 @@ impl Archetype {
         registry: &mut EntityRegistry,
         tick: u64,
     ) {
+        self.entered = tick;
         let coord = page.owner.expect("staged cells always own their pages");
         let owner = self.cells.entry(coord).or_default();
         let index = self.free.pop().unwrap_or_else(|| {

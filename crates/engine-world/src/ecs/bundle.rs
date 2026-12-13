@@ -55,6 +55,9 @@ impl World {
         let c = &mut self.components;
         let mut count = 0;
         let tick = c.changes.advance();
+        for column in spec {
+            c.changes.write(column.0);
+        }
         for (id, bundle) in entries {
             let Some(loc) = self.registry.location(id) else {
                 continue;

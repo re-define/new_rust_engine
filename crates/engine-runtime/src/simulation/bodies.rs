@@ -1,0 +1,321 @@
+//! Reconcile the desired ECS state once before sending the physics packet.
+//! Scene-authored bodies and streamed asset proxies share the same exit path.
+
+use engine_assets::{AssetRegistry, PhysicsProxyAsset};
+use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
+use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer};
+use engine_world::{PhysicsProxyComponent, World};
+use glam::{DVec3, Quat, Vec3};
+use std::collections::{HashMap, HashSet};
+
+struct BodyRecipe {
+    body: PhysicsBodySpawn,
+    offset: DVec3,
+    relative_rotation: Quat,
+    first_submission: bool,
+}
+struct Trigger(Vec3);
+#[derive(Clone, Copy)]
+struct SuspendedVelocity(Vec3, Vec3);
+
+/// Only build an index when a solver body has to leave or change shape.
+/// Sorting or scanning every previous transform for each dirty body is quadratic.
+struct Motion<'a> {
+    previous: &'a PhysicsOutputBuffer,
+    indices: std::cell::OnceCell<HashMap<EntityId, usize>>,
+}
+impl Motion<'_> {
+    fn get(&self, id: EntityId) -> Option<SuspendedVelocity> {
+        let rows = &self.previous.dynamic_transforms;
+        let indices = self
+            .indices
+            .get_or_init(|| rows.iter().enumerate().map(|(i, t)| (t.0, i)).collect());
+        let &i = indices.get(&id)?;
+        Some(SuspendedVelocity(
+            rows[i].3,
+            self.previous
+                .angular_velocities
+                .get(i)
+                .copied()
+                .unwrap_or_default(),
+        ))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BodyBindings {
+    // None means a scene-authored body recipe currently owns this entity.
+    live: HashMap<EntityId, Option<AssetId>>,
+    tick: u64,
+    replaced: HashSet<EntityId>,
+    links: HashMap<EntityId, engine_physics::JointLink>,
+    dirty: Vec<EntityId>,
+    seen: HashSet<EntityId>,
+    pub(super) waiting: HashSet<EntityId>,
+    revision: u64,
+    // The current input becomes queryable only on the next physics reply.
+    pending_cells: HashSet<glam::IVec3>,
+}
+impl BodyBindings {
+    pub fn register(&mut self, world: &mut World, body: PhysicsBodySpawn) {
+        let id = body.entity;
+        let Some(row) = world.get_row(id) else { return };
+        let offset = body.position - world.world_position(id).unwrap();
+        let relative_rotation = row.transform.rot().inverse() * body.rotation;
+        world.insert_component(
+            id,
+            BodyRecipe {
+                body,
+                offset,
+                relative_rotation,
+                first_submission: true,
+            },
+        );
+        world.set_tags(
+            id,
+            row.tags | EntityTags::PHYSICS_CAPABLE | EntityTags::PHYSICS_ACTIVE,
+        );
+        self.dirty.push(id);
+    }
+
+    pub fn trigger(&mut self, world: &mut World, id: EntityId, impulse: Vec3) {
+        if world.insert_component(id, Trigger(impulse)) {
+            self.dirty.push(id);
+        }
+    }
+
+    pub fn query_ready(&self, world: &World, feet: DVec3, support: Option<glam::IVec3>) -> bool {
+        let cell = world.chunk_coord_for_pos(feet);
+        self.cell_ready(world, cell)
+            && support.is_none_or(|c| c == cell || self.cell_ready(world, c))
+    }
+    fn cell_ready(&self, world: &World, cell: glam::IVec3) -> bool {
+        !self.pending_cells.contains(&cell)
+            && (!world.blueprints().contains_key(&cell)
+                || world
+                    .chunk(cell)
+                    .is_some_and(|c| c.residency == engine_world::ChunkResidency::ActiveSim))
+    }
+    /// A journal gap means all bound proxies need to be checked.
+    fn collect_changes(
+        &mut self,
+        world: &mut World,
+        assets: &AssetRegistry,
+    ) -> Option<HashSet<AssetId>> {
+        let (entered, exited) = world.take_streaming_physics_events();
+        self.dirty.extend(entered);
+        self.dirty.extend(exited);
+        let start = self.dirty.len();
+        self.dirty.extend(
+            world
+                .query_changed::<PhysicsProxyComponent>(self.tick)
+                .map(|(id, _)| id),
+        );
+        if let Some(removed) = world.removed_since::<PhysicsProxyComponent>(self.tick) {
+            self.dirty.extend(removed);
+        } else {
+            self.dirty.extend(
+                self.live
+                    .iter()
+                    .filter_map(|(&id, key)| key.is_some().then_some(id)),
+            );
+            self.dirty.extend(self.waiting.iter().copied());
+        }
+        self.tick = world.change_tick();
+        let (revision, delta) = assets.changes_since(self.revision);
+        let changed = delta.map(|keys| {
+            keys.into_iter()
+                .filter_map(|key| key.cast::<PhysicsProxyAsset>().map(|k| k.id))
+                .collect::<HashSet<_>>()
+        });
+        let reload = |key: AssetId| changed.as_ref().is_none_or(|set| set.contains(&key));
+        if revision != self.revision && changed.as_ref().is_none_or(|keys| !keys.is_empty()) {
+            self.dirty.extend(self.waiting.iter().copied());
+            self.dirty.extend(
+                self.live
+                    .iter()
+                    .filter_map(|(&id, key)| key.is_some_and(reload).then_some(id)),
+            );
+        }
+        self.revision = revision;
+        self.dirty[start..].sort_unstable_by_key(|id| id.to_u64());
+        changed
+    }
+
+    pub fn sync(
+        &mut self,
+        world: &mut World,
+        assets: &AssetRegistry,
+        previous: &PhysicsOutputBuffer,
+        input: &mut PhysicsInputBuffer,
+    ) {
+        self.pending_cells.clear();
+        let changed = self.collect_changes(world, assets);
+        let reload = |key: AssetId| changed.as_ref().is_none_or(|set| set.contains(&key));
+        self.replaced.clear();
+        let motion = Motion {
+            previous,
+            indices: Default::default(),
+        };
+        // A cell can enter and leave before the solver gets another step.
+        // Resolve only the final state and preserve the full handle generation.
+        // Preserve scene registration order. Reordering collider insertion
+        // changes solver contact ordering even when the entity set is identical.
+        self.seen.clear();
+        for id in self.dirty.drain(..) {
+            if !self.seen.insert(id) {
+                continue;
+            }
+            let first = world
+                .component_mut::<BodyRecipe>(id)
+                .is_some_and(|recipe| std::mem::take(&mut recipe.first_submission));
+            let proxy = world
+                .component::<PhysicsProxyComponent>(id)
+                .map(|p| p.0)
+                .filter(|id| id.is_valid());
+            if proxy.is_some()
+                && let Some(row) = world.get_row(id)
+                && !row.tags.contains(EntityTags::PHYSICS_CAPABLE)
+            {
+                let mut tags = row.tags | EntityTags::PHYSICS_CAPABLE;
+                if world.is_sim_active(id) {
+                    tags.insert(EntityTags::PHYSICS_ACTIVE);
+                }
+                world.set_tags(id, tags);
+            }
+            let row = world
+                .get_row(id)
+                .filter(|row| row.tags.contains(EntityTags::PHYSICS_ACTIVE));
+            let recipe = world.component::<BodyRecipe>(id);
+            let source = if recipe.is_some() { None } else { proxy };
+            if row.is_none() || (recipe.is_none() && source.is_none()) {
+                self.waiting.remove(&id);
+                if self.live.remove(&id).is_some() {
+                    if row.is_none()
+                        && world.is_alive(id)
+                        && let Some(v) = motion.get(id)
+                    {
+                        world.insert_component(id, v);
+                    }
+                    input.remove_bodies.push(id);
+                }
+                continue;
+            }
+            let row = row.unwrap();
+            let trigger = world.component::<Trigger>(id);
+            if let Some(&current) = self.live.get(&id) {
+                if !first && current == source && !source.is_some_and(reload) {
+                    if let Some(t) = trigger {
+                        input.trigger_zones.push((id, t.0));
+                    }
+                    continue;
+                }
+                self.live.remove(&id);
+                input.remove_bodies.push(id);
+                self.replaced.insert(id);
+            }
+            let position = world.world_position(id).unwrap();
+            let mut body = if let Some(recipe) = recipe {
+                let mut body = recipe.body.clone();
+                // Use the exact initial pose, especially for kinematic motors.
+                // Their target for this same tick is submitted separately.
+                if !first {
+                    body.position = position + recipe.offset;
+                    body.rotation = row.transform.rot() * recipe.relative_rotation;
+                }
+                body
+            } else {
+                let Some(proxy) =
+                    assets.get(AssetHandle::<PhysicsProxyAsset>::new(source.unwrap()))
+                else {
+                    if self.replaced.contains(&id)
+                        && let Some(v) = motion.get(id)
+                    {
+                        world.insert_component(id, v);
+                    }
+                    self.waiting.insert(id);
+                    continue;
+                };
+                let kind = if row.tags.contains(EntityTags::DYNAMIC_BODY) {
+                    BodyKind::Dynamic
+                } else if row.tags.contains(EntityTags::KINEMATIC) {
+                    BodyKind::Kinematic
+                } else {
+                    BodyKind::Static
+                };
+                PhysicsBodySpawn {
+                    entity: id,
+                    kind,
+                    position,
+                    rotation: row.transform.rot(),
+                    shape: proxy.shape.clone(),
+                    mass: proxy.mass,
+                    friction: proxy.friction,
+                    restitution: proxy.restitution,
+                    linear_velocity: Vec3::ZERO,
+                    angular_velocity: Vec3::ZERO,
+                }
+            };
+            if let Some(t) = trigger {
+                input.trigger_zones.push((id, t.0));
+            }
+            let suspended = world.remove_component::<SuspendedVelocity>(id);
+            if !first
+                && let Some(v) = suspended.or_else(|| {
+                    self.replaced
+                        .contains(&id)
+                        .then(|| motion.get(id))
+                        .flatten()
+                })
+            {
+                body.linear_velocity = v.0;
+                body.angular_velocity = v.1;
+            }
+            self.waiting.remove(&id);
+            if body.kind == BodyKind::Static {
+                self.pending_cells
+                    .insert(world.chunk_coord_for_pos(position));
+            }
+            const BONE: u32 = 1 << 31;
+            const CAPSULE: u32 = 1 << 30;
+            if let Some(bone) = world.component::<crate::BoneCollider>(id) {
+                input.bone_owners.push((id, bone.owner));
+                input.collision_filters.push((id, BONE, !CAPSULE));
+            } else if row.tags.contains(EntityTags::MOVER_ENABLED) {
+                input.collision_filters.push((id, CAPSULE, !BONE));
+            }
+            self.live.insert(id, source);
+            input.spawn_bodies.push(body);
+        }
+        self.sync_links(world, input);
+        for id in &self.waiting {
+            if let Some(pos) = world.world_position(*id) {
+                self.pending_cells.insert(world.chunk_coord_for_pos(pos));
+            }
+        }
+    }
+
+    fn sync_links(&mut self, world: &World, input: &mut PhysicsInputBuffer) {
+        self.links.retain(|child, link| {
+            // Removing a body also destroys its constraints in the solver.
+            let keep = !self.replaced.contains(child)
+                && !self.replaced.contains(&link.parent)
+                && self.live.contains_key(child)
+                && self.live.contains_key(&link.parent)
+                && world.component::<engine_physics::JointLink>(*child) == Some(link);
+            if !keep {
+                input.remove_joints.push(*child);
+            }
+            keep
+        });
+        for (child, link) in world.query::<engine_physics::JointLink>() {
+            if child != link.parent
+                && self.live.contains_key(&child)
+                && self.live.contains_key(&link.parent)
+                && self.links.insert(child, *link).is_none()
+            {
+                input.joints.push((child, *link));
+            }
+        }
+    }
+}

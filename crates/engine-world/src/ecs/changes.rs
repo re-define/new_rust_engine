@@ -17,7 +17,8 @@ struct Removed {
 }
 pub(super) struct Changes {
     pub id: u64,
-    tick: u64,
+    pub(super) tick: u64,
+    written: HashMap<TypeId, u64>,
     removed: HashMap<TypeId, Removed>,
 }
 impl Default for Changes {
@@ -26,6 +27,7 @@ impl Default for Changes {
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             tick: 0,
+            written: HashMap::new(),
             removed: Default::default(),
         }
     }
@@ -34,6 +36,9 @@ impl Changes {
     pub fn advance(&mut self) -> u64 {
         self.tick += 1;
         self.tick
+    }
+    pub fn write(&mut self, ty: TypeId) {
+        self.written.insert(ty, self.tick);
     }
     pub fn remove(&mut self, ty: TypeId, id: EntityId, tick: u64) {
         let log = self.removed.entry(ty).or_default();
@@ -62,7 +67,22 @@ impl World {
         added: bool,
     ) -> impl Iterator<Item = (EntityId, &T)> {
         let key = TypeId::of::<T>();
-        self.matching_pages(key)
+        // A structural entry may introduce any column in that signature.
+        // Ordinary writes affect only their own component type. Keep exact
+        // row stamps as the authority after these cheap rejection tests.
+        let check_writes = !added
+            && self
+                .components
+                .changes
+                .written
+                .get(&key)
+                .is_some_and(|&t| t > since);
+        self.components
+            .matching(key)
+            .iter()
+            .map(|&i| &self.components.tables[i])
+            .filter(move |table| check_writes || table.entered > since)
+            .flat_map(|table| table.live_pages())
             .filter_map(move |t| {
                 let col = &t.cols[&key];
                 if col.last <= since {

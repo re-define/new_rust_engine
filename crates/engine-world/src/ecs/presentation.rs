@@ -124,9 +124,9 @@ impl Components {
             to = self.target(0, &columns, None);
             self.spawn_tables[key] = to;
         }
+        let tick = self.changes.advance();
         let (page, row) = self.relocate(registry, id, to);
         let t = &mut self.tables[to].pages[page];
-        let tick = self.changes.advance();
         if mesh {
             t.init(row, MeshComponent(d.mesh), tick);
         }

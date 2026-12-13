@@ -1,5 +1,5 @@
-//! Optional per-entity data lives in packed, typed stores. Core render and
-//! spatial columns stay in their arena blocks. No raw pointers cross a move.
+//! Packed, typed components and sparse work selection. Spatial columns stay
+//! in arena blocks. No raw pointers cross a move.
 use crate::{EntitySpawnDesc, World};
 use engine_core::{EntityId, EntityTags};
 use glam::{DVec3, Quat, Vec3};
@@ -22,6 +22,7 @@ pub use changes::ComponentTicks;
 pub use pages::PageStats;
 pub use presentation::*;
 mod schedule;
+mod select;
 pub use schedule::{Phase, Schedule, SystemId};
 pub(crate) type Resources = HashMap<TypeId, Box<dyn Any + Send + Sync>>;
 impl World {

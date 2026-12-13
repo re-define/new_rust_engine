@@ -510,7 +510,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
     );
     let world_graph = engine.world_system_graph()?;
     assert!(world_graph.nodes.iter().any(|n| n.name == "PendulumCables"));
-    let actor = engine.npcs()[0].entity;
+    let actor = engine.agent_ids()[0];
     let mut events = [0usize; 6];
     let mut max_joints = 0;
     let mut refits = 0;
@@ -559,7 +559,6 @@ fn highpass_streaming_round_trip() -> Result<()> {
     }
     let blocked: Vec<_> = engine
         .npcs()
-        .iter()
         .enumerate()
         .filter_map(|(index, npc)| {
             let p = npc.mover.state.position;
@@ -593,7 +592,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
             if active { 3 } else { 2 }
         );
         assert_eq!(engine.world.query::<BoneCollider>().count(), 2);
-        assert_eq!(engine.npcs().len(), 36);
+        assert_eq!(engine.agent_ids().len(), 36);
         assert!(
             engine
                 .agent(actor)

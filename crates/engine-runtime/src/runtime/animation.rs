@@ -5,6 +5,48 @@ impl EngineRuntime {
         let camera = frame.camera;
         let dt = frame.ctx.dt;
         let anim = &mut self.animation;
+        if self.assets.revision() != anim.revision {
+            let (revision, delta) = self.assets.changes_since(anim.revision);
+            match delta {
+                Some(changes) => {
+                    for change in changes {
+                        if let Some(rig) = change.cast::<SkeletonAsset>() {
+                            anim.rigs.remove(&rig.id);
+                        }
+                    }
+                }
+                None => anim.rigs.clear(),
+            }
+            anim.revision = revision;
+        }
+
+        anim.selection.clear();
+        for input in &anim.inputs {
+            let skeleton = input.skeleton;
+            anim.selection.push(self.agent_ids[input.index]);
+            let bank = self
+                .locomotion_sets
+                .get(&skeleton)
+                .map(|s| &s.0)
+                .or(self.motion_bank.as_ref());
+            if let Some(bank) = bank
+                && skeleton.is_valid()
+                && anim
+                    .rigs
+                    .get(&skeleton)
+                    .is_none_or(|rig| !Arc::ptr_eq(&rig.bank, bank))
+                && let Some(asset) = self.assets.get(AssetHandle::<SkeletonAsset>::new(skeleton))
+            {
+                anim.rigs.insert(
+                    skeleton,
+                    RigBinding {
+                        binding: SkeletonBankBinding::build(&asset, bank),
+                        bank: Arc::clone(bank),
+                        skeleton: asset,
+                    },
+                );
+            }
+        }
         let palette_size = anim.palette_capacity;
         // Keep both foliage palettes at fixed offsets before character data.
         // Keep the actual wind pose, including the previous wind strength.
@@ -37,42 +79,61 @@ impl EngineRuntime {
         // workers overwrite the actors' persistent palettes. Dormant actors need only one copy.
         let entity_prev_skin_slices = &mut anim.previous;
         let mut jobs = Vec::with_capacity(anim.inputs.len());
-        let selected =
-            simulation::selected_mut(&mut self.npcs, anim.inputs.iter().map(|a| a.index));
-        for (input, (_, npc)) in anim.inputs.iter().zip(selected) {
+        let selected = self.world.select_mut::<UafInstance>(&anim.selection)?;
+        for (input, instance) in anim.inputs.iter().zip(selected) {
+            let Some(uaf) = instance else { continue };
+            let entity = self.agent_ids[input.index];
             let Some(rig) = anim.rigs.get(&input.skeleton) else {
                 continue;
             };
+            let mut reset = input.reset;
+            if input.cold {
+                if uaf.desired_clip_range.is_none() {
+                    uaf.desired_clip_range = rig.bank.sample_range_by_prefix("idle");
+                }
+            } else {
+                let v = input.physics.velocity;
+                let speed = Vec3::new(v.x, 0., v.z).length();
+                let (style, natural) = input
+                    .clip
+                    .unwrap_or_else(|| rig.bank.graph.locomotion(speed));
+                let clip = rig.bank.sample_range_by_prefix(style);
+                reset |= uaf.desired_clip_range != clip;
+                uaf.desired_clip_range = clip;
+                uaf.playback_speed = if style == "idle" {
+                    1.
+                } else {
+                    (speed / natural.max(0.4)).clamp(0.70, 1.65)
+                };
+            }
             // Pose cadence resets on state/clip changes. The last displayed
             // palette is still the source of vertex motion on those frames.
-            if !npc.uaf.palette.is_empty()
-                && npc.uaf.palette.len() == rig.skeleton.joint_names.len()
-            {
-                let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
+            if !uaf.palette.is_empty() && uaf.palette.len() == rig.skeleton.joint_names.len() {
+                let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
                 let previous = anim
                     .physical
-                    .get(&npc.entity)
+                    .get(&entity)
                     .map(|p| p.previous.as_slice())
-                    .filter(|p| p.len() == npc.uaf.palette.len())
-                    .unwrap_or(&npc.uaf.palette);
+                    .filter(|p| p.len() == uaf.palette.len())
+                    .unwrap_or(&uaf.palette);
                 skin_matrices.extend_from_slice(previous);
-                entity_prev_skin_slices.insert(npc.entity, slice);
+                entity_prev_skin_slices.insert(entity, slice);
             }
             let stack = self
                 .locomotion_sets
                 .get(&input.skeleton)
                 .map_or(&self.uaf_stack, |s| &s.1);
             jobs.push(PoseJob {
-                instance: &mut npc.uaf,
+                instance: uaf,
                 skeleton: &rig.skeleton,
                 binding: &rig.binding,
                 stack,
                 interval: input.interval,
-                reset: input.reset,
+                reset,
                 ctx: UafEvalContext {
                     dt,
-                    world_pos: npc.mover.state.position,
-                    world_rot: npc.mover.state.orientation,
+                    world_pos: input.position,
+                    world_rot: input.rotation,
                     trajectory: input.prediction,
                     warp_targets: &anim.warps[input.targets.clone()],
                     physics: input.physics,
@@ -98,15 +159,18 @@ impl EngineRuntime {
         let entity_skin_slices = &mut anim.current;
         let before = skin_matrices.len();
         let mut inputs = anim.inputs.iter().peekable();
-        for (index, npc) in self.npcs.iter().enumerate() {
+        for (index, &entity) in self.agent_ids.iter().enumerate() {
             let current = inputs.next_if(|a| a.index == index);
             let dormant = current.is_none();
-            if npc.uaf.palette.is_empty() || !self.world.is_alive(npc.entity) {
+            let Some(uaf) = self.world.component::<UafInstance>(entity) else {
+                continue;
+            };
+            if uaf.palette.is_empty() {
                 continue;
             }
-            let slice = (skin_matrices.len() as u32, npc.uaf.palette.len() as u32);
-            skin_matrices.extend_from_slice(&npc.uaf.palette);
-            if let Some(state) = anim.physical.get_mut(&npc.entity) {
+            let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
+            skin_matrices.extend_from_slice(&uaf.palette);
+            if let Some(state) = anim.physical.get_mut(&entity) {
                 let palette = &mut skin_matrices[slice.0 as usize..];
                 if let Some(rig) = current.and_then(|input| anim.rigs.get(&input.skeleton)) {
                     state.apply(&self.world, &rig.skeleton, palette, phys_in);
@@ -114,11 +178,11 @@ impl EngineRuntime {
                     palette.copy_from_slice(&state.previous);
                 }
             }
-            entity_skin_slices.insert(npc.entity, slice);
+            entity_skin_slices.insert(entity, slice);
             // Dormant poses did not change. A first evaluation or a changed
             // skeleton, however, has no compatible history for any of its parts.
             if dormant {
-                entity_prev_skin_slices.insert(npc.entity, slice);
+                entity_prev_skin_slices.insert(entity, slice);
             }
         }
 

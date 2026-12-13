@@ -1,231 +1,10 @@
-//! Reconcile the desired ECS state once before sending the physics packet.
-//! Scene-authored bodies and streamed asset proxies share the same exit path.
+//! Activity, controller registration and simulation lifetimes.
 use crate::{NpcAgent, runtime::RotationMotor};
-use engine_assets::{AssetRegistry, PhysicsProxyAsset};
-use engine_core::{AssetHandle, EntityId, EntityTags};
-use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer};
+use engine_core::EntityId;
 use engine_world::{Commands, SystemContext, World};
 use glam::{DVec3, Quat, Vec3};
-use std::collections::HashSet;
-
-struct BodyRecipe {
-    body: PhysicsBodySpawn,
-    offset: DVec3,
-    relative_rotation: Quat,
-    first_submission: bool,
-}
-struct Trigger(Vec3);
-struct SuspendedVelocity(Vec3, Vec3);
-
-#[derive(Default)]
-pub(crate) struct BodyBindings {
-    live: HashSet<EntityId>,
-    links: std::collections::HashMap<EntityId, engine_physics::JointLink>,
-    dirty: Vec<EntityId>,
-    seen: HashSet<EntityId>,
-    waiting: HashSet<EntityId>,
-    revision: u64,
-    // The current input becomes queryable only on the next physics reply.
-    pending_cells: HashSet<glam::IVec3>,
-}
-impl BodyBindings {
-    pub fn register(&mut self, world: &mut World, body: PhysicsBodySpawn) {
-        let id = body.entity;
-        let Some(row) = world.get_row(id) else { return };
-        let offset = body.position - world.world_position(id).unwrap();
-        let relative_rotation = row.transform.rot().inverse() * body.rotation;
-        world.insert_component(
-            id,
-            BodyRecipe {
-                body,
-                offset,
-                relative_rotation,
-                first_submission: true,
-            },
-        );
-        world.set_tags(
-            id,
-            row.tags | EntityTags::PHYSICS_CAPABLE | EntityTags::PHYSICS_ACTIVE,
-        );
-        self.dirty.push(id);
-    }
-
-    pub fn trigger(&mut self, world: &mut World, id: EntityId, impulse: Vec3) {
-        if world.insert_component(id, Trigger(impulse)) {
-            self.dirty.push(id);
-        }
-    }
-
-    pub fn query_ready(&self, world: &World, feet: DVec3, support: Option<glam::IVec3>) -> bool {
-        let cell = world.chunk_coord_for_pos(feet);
-        self.cell_ready(world, cell)
-            && support.is_none_or(|c| c == cell || self.cell_ready(world, c))
-    }
-    fn cell_ready(&self, world: &World, cell: glam::IVec3) -> bool {
-        !self.pending_cells.contains(&cell)
-            && (!world.blueprints().contains_key(&cell)
-                || world
-                    .chunk(cell)
-                    .is_some_and(|c| c.residency == engine_world::ChunkResidency::ActiveSim))
-    }
-    pub fn sync(
-        &mut self,
-        world: &mut World,
-        assets: &AssetRegistry,
-        previous: &PhysicsOutputBuffer,
-        input: &mut PhysicsInputBuffer,
-    ) {
-        self.pending_cells.clear();
-        let (entered, exited) = world.take_streaming_physics_events();
-        // A suspended entity survives in the world. Preserve its linear and
-        // angular velocities without allocating per-frame storage for all dynamic bodies.
-        if !exited.is_empty() {
-            for (i, &(id, _, _, velocity)) in previous.dynamic_transforms.iter().enumerate() {
-                if self.live.contains(&id)
-                    && world
-                        .get_row(id)
-                        .is_some_and(|row| !row.tags.contains(EntityTags::PHYSICS_ACTIVE))
-                {
-                    world.insert_component(
-                        id,
-                        SuspendedVelocity(
-                            velocity,
-                            previous
-                                .angular_velocities
-                                .get(i)
-                                .copied()
-                                .unwrap_or_default(),
-                        ),
-                    );
-                }
-            }
-        }
-        self.dirty.extend(entered);
-        self.dirty.extend(exited);
-        let revision = assets.revision();
-        if self.revision != revision {
-            self.revision = revision;
-            let start = self.dirty.len();
-            self.dirty.extend(self.waiting.drain());
-            self.dirty[start..].sort_unstable_by_key(|id| id.to_u64());
-        }
-        // A cell can enter and leave before the solver gets another step.
-        // Resolve only the final state and preserve the full handle generation.
-        // Preserve scene registration order. Reordering collider insertion
-        // changes solver contact ordering even when the entity set is identical.
-        self.seen.clear();
-        for id in self.dirty.drain(..) {
-            if !self.seen.insert(id) {
-                continue;
-            }
-            let first = world
-                .component_mut::<BodyRecipe>(id)
-                .is_some_and(|recipe| std::mem::take(&mut recipe.first_submission));
-            let Some(row) = world
-                .get_row(id)
-                .filter(|row| row.tags.contains(EntityTags::PHYSICS_ACTIVE))
-            else {
-                self.waiting.remove(&id);
-                if self.live.remove(&id) {
-                    input.remove_bodies.push(id);
-                }
-                continue;
-            };
-            let trigger = world.component::<Trigger>(id);
-            if self.live.contains(&id) {
-                if let Some(t) = trigger {
-                    input.trigger_zones.push((id, t.0));
-                }
-                continue;
-            }
-            let position = world.world_position(id).unwrap();
-            let mut body = if let Some(recipe) = world.component::<BodyRecipe>(id) {
-                let mut body = recipe.body.clone();
-                // Use the exact initial pose, especially for kinematic motors.
-                // Their target for this same tick is submitted separately.
-                if !first {
-                    body.position = position + recipe.offset;
-                    body.rotation = row.transform.rot() * recipe.relative_rotation;
-                }
-                body
-            } else {
-                let Some(&engine_world::PhysicsProxyComponent(proxy_id)) = world.component(id)
-                else {
-                    continue;
-                };
-                let Some(proxy) = assets.get(AssetHandle::<PhysicsProxyAsset>::new(proxy_id))
-                else {
-                    self.waiting.insert(id);
-                    continue;
-                };
-                let kind = if row.tags.contains(EntityTags::DYNAMIC_BODY) {
-                    BodyKind::Dynamic
-                } else if row.tags.contains(EntityTags::KINEMATIC) {
-                    BodyKind::Kinematic
-                } else {
-                    BodyKind::Static
-                };
-                PhysicsBodySpawn {
-                    entity: id,
-                    kind,
-                    position,
-                    rotation: row.transform.rot(),
-                    shape: proxy.shape.clone(),
-                    mass: proxy.mass,
-                    friction: proxy.friction,
-                    restitution: proxy.restitution,
-                    linear_velocity: Vec3::ZERO,
-                    angular_velocity: Vec3::ZERO,
-                }
-            };
-            if let Some(t) = trigger {
-                input.trigger_zones.push((id, t.0));
-            }
-            if let Some(velocity) = world.remove_component::<SuspendedVelocity>(id) {
-                body.linear_velocity = velocity.0;
-                body.angular_velocity = velocity.1;
-            }
-            self.waiting.remove(&id);
-            if body.kind == BodyKind::Static {
-                self.pending_cells
-                    .insert(world.chunk_coord_for_pos(position));
-            }
-            const BONE: u32 = 1 << 31;
-            const CAPSULE: u32 = 1 << 30;
-            if let Some(bone) = world.component::<crate::BoneCollider>(id) {
-                input.bone_owners.push((id, bone.owner));
-                input.collision_filters.push((id, BONE, !CAPSULE));
-            } else if row.tags.contains(EntityTags::MOVER_ENABLED) {
-                input.collision_filters.push((id, CAPSULE, !BONE));
-            }
-            self.live.insert(id);
-            input.spawn_bodies.push(body);
-        }
-        self.links.retain(|child, link| {
-            let keep = self.live.contains(child)
-                && self.live.contains(&link.parent)
-                && world.component::<engine_physics::JointLink>(*child) == Some(link);
-            if !keep {
-                input.remove_joints.push(*child);
-            }
-            keep
-        });
-        for (child, link) in world.query::<engine_physics::JointLink>() {
-            if child != link.parent
-                && self.live.contains(&child)
-                && self.live.contains(&link.parent)
-                && self.links.insert(child, *link).is_none()
-            {
-                input.joints.push((child, *link));
-            }
-        }
-        for id in &self.waiting {
-            if let Some(pos) = world.world_position(*id) {
-                self.pending_cells.insert(world.chunk_coord_for_pos(pos));
-            }
-        }
-    }
-}
+mod bodies;
+pub(crate) use bodies::BodyBindings;
 
 impl RotationMotor {
     /// Feed both consumers from the simulated angle. Reading back the visual
@@ -278,7 +57,7 @@ impl AgentPolicy {
     }
 }
 
-/// Index into the runtime controller pool, valid after lifecycle reconciliation.
+/// Slot in the dense handle list, valid after lifecycle reconciliation.
 pub struct AgentActivity {
     pub(crate) slot: usize,
     pub active: bool,
@@ -288,38 +67,53 @@ pub struct AgentActivity {
     pub support: Option<glam::IVec3>,
     ground: Option<EntityId>,
 }
-pub(crate) fn bind_agent(world: &mut World, id: EntityId, slot: usize) -> bool {
-    if world.component::<AgentActivity>(id).is_some() {
+pub(crate) fn bind_agent(world: &mut World, npc: NpcAgent, roster: &mut Vec<EntityId>) -> bool {
+    let id = npc.entity;
+    if world.component::<AgentActivity>(id).is_some()
+        || npc.mover.entity != id
+        || npc.uaf.entity != id
+    {
         return false;
     }
-    world.insert_component(
-        id,
-        AgentActivity {
-            slot,
-            active: false,
-            resumed: false,
-            support: None,
-            ground: None,
-        },
-    )
+    let controller = crate::AgentController {
+        behavior: npc.behavior,
+        mesh_root_rot: npc.mesh_root_rot,
+        warp_targets: npc.warp_targets,
+    };
+    let activity = AgentActivity {
+        slot: roster.len(),
+        active: false,
+        resumed: false,
+        support: None,
+        ground: None,
+    };
+    if !world.insert_bundle(id, (activity, npc.mover, npc.uaf, controller)) {
+        return false;
+    }
+    roster.push(id);
+    true
 }
 /// Owned attachments are retired with the owner's generation. Ordinary scene graph
 /// children remain independent and may be reparented.
 pub struct AgentPart(pub EntityId);
 mod agents;
 pub use agents::AgentCounts;
-pub(crate) use agents::{AgentSets, selected_mut};
+pub(crate) use agents::AgentSets;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::{AgentBehavior, AgentMotion, AgentUpdate};
-    use engine_assets::ColliderShape;
+    use engine_assets::{AssetRegistry, ColliderShape, PhysicsProxyAsset};
     use engine_core::AssetId;
+    use engine_core::EntityTags;
     use engine_mover::MoverComponent;
+    use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer};
     use engine_physics::{PhysicsBackend, PhysicsOutputBuffer, RapierBackend};
     use engine_uaf::UafInstance;
     use engine_world::EntitySpawnDesc;
+    use engine_world::PhysicsProxyComponent;
+    use std::collections::HashSet;
 
     struct Idle;
     impl AgentBehavior for Idle {
@@ -340,27 +134,30 @@ mod tests {
                 tags: EntityTags::PERSISTENT,
                 ..Default::default()
             })?;
-            bind_agent(&mut w, id, n);
             let mut uaf = UafInstance::new(id, 1, 0., false);
             uaf.palette.push(glam::Mat4::IDENTITY);
-            agents.push(NpcAgent {
-                entity: id,
-                mover: MoverComponent::new(id, feet, Quat::IDENTITY),
-                uaf,
-                mesh_root_rot: Quat::IDENTITY,
-                behavior: Box::new(Idle),
-                warp_targets: vec![],
-            });
+            assert!(bind_agent(
+                &mut w,
+                NpcAgent {
+                    entity: id,
+                    mover: MoverComponent::new(id, feet, Quat::IDENTITY),
+                    uaf,
+                    mesh_root_rot: Quat::IDENTITY,
+                    behavior: Box::new(Idle),
+                    warp_targets: vec![],
+                },
+                &mut agents
+            ));
         }
-        let id = agents[0].entity;
-        let other = agents[2047].entity;
+        let id = agents[0];
+        let other = agents[2047];
         let child = w.spawn(Default::default())?;
         w.insert_component(child, AgentPart(id));
         sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert_eq!(sets.work, [0]);
         assert_eq!(sets.counts.checked, 1);
-        w.set_simulation_origins(&[agents[2047].mover.state.position])?;
+        w.set_simulation_origins(&[w.component::<MoverComponent>(other).unwrap().state.position])?;
         sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert_eq!(sets.work, [0, 2047]);
         w.insert_component(
@@ -378,7 +175,7 @@ mod tests {
         let mid = (w.config().active_radius_m + w.config().prefetch_radius_m) * 0.5;
         sets.refresh(&mut w, &mut agents, DVec3::X * mid as f64);
         assert_eq!(sets.counts.background, 1);
-        sets.tick_background(&mut agents, 0.25, 0.25);
+        sets.tick_background(&mut w, &agents, 0.25, 0.25);
         assert_eq!(sets.counts.background_ticks, 1);
         w.despawn(id);
         let replacement = w.spawn(Default::default())?;
@@ -398,14 +195,19 @@ mod tests {
             tags: EntityTags::HAS_SKELETON | EntityTags::MOVABLE | EntityTags::SPATIALLY_LOADED,
             ..Default::default()
         })?;
-        let mut agents = vec![NpcAgent {
-            entity: id,
-            mover: MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY),
-            uaf: UafInstance::new(id, 1, 0., false),
-            mesh_root_rot: Quat::IDENTITY,
-            behavior: Box::new(Idle),
-            warp_targets: vec![],
-        }];
+        let mut agents = Vec::new();
+        assert!(bind_agent(
+            &mut w,
+            NpcAgent {
+                entity: id,
+                mover: MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY),
+                uaf: UafInstance::new(id, 1, 0., false),
+                mesh_root_rot: Quat::IDENTITY,
+                behavior: Box::new(Idle),
+                warp_targets: vec![],
+            },
+            &mut agents
+        ));
         let mut bindings = BodyBindings::default();
         let assets = AssetRegistry::new();
         bindings.register(
@@ -444,11 +246,20 @@ mod tests {
         sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert_eq!(submit(&mut w, 1).spawn_bodies.len(), 1);
         assert!(w.get_row(id).unwrap().tags.contains(flags));
-        agents[0].uaf.palette.push(glam::Mat4::IDENTITY);
+        w.component_mut::<UafInstance>(id)
+            .unwrap()
+            .palette
+            .push(glam::Mat4::IDENTITY);
         let feet = DVec3::X * 400.;
         let pos = feet + DVec3::Y;
-        agents[0].mover.state.position = feet;
-        agents[0].mover.state.velocity = Vec3::X;
+        w.component_mut::<MoverComponent>(id)
+            .unwrap()
+            .state
+            .position = feet;
+        w.component_mut::<MoverComponent>(id)
+            .unwrap()
+            .state
+            .velocity = Vec3::X;
         w.set_world_transform(id, feet, Quat::IDENTITY, None);
         sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert!(!w.get_row(id).unwrap().tags.intersects(flags));
@@ -472,7 +283,13 @@ mod tests {
         assert!(w.component::<AgentActivity>(id).unwrap().resumed);
         let resumed = submit(&mut w, 1);
         assert_eq!(resumed.spawn_bodies[0].position, pos);
-        assert_eq!(agents[0].mover.state.velocity, Vec3::X);
+        assert_eq!(
+            w.component_mut::<MoverComponent>(id)
+                .unwrap()
+                .state
+                .velocity,
+            Vec3::X
+        );
         assert_eq!(resumed.trigger_zones, vec![(id, Vec3::Y)]);
         sets.refresh(&mut w, &mut agents, feet);
         assert!(!w.component::<AgentActivity>(id).unwrap().resumed);
@@ -481,6 +298,80 @@ mod tests {
         sets.refresh(&mut w, &mut agents, feet);
         assert!(agents.is_empty());
         assert_eq!(submit(&mut w, 0).remove_bodies, vec![id]);
+        Ok(())
+    }
+
+    #[test]
+    fn swapping_a_live_proxy_rebinds_its_joint_and_preserves_motion() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 2)?;
+        let mut bindings = BodyBindings::default();
+        let assets = AssetRegistry::new();
+        let proxy = |mass| PhysicsProxyAsset {
+            name: "ball".into(),
+            shape: ColliderShape::Sphere { radius: 1. },
+            mass,
+            friction: 0.5,
+            restitution: 0.,
+        };
+        let fixed = assets.insert_named("anchor", proxy(1.)).id;
+        let ball = assets.insert_named("ball", proxy(2.)).id;
+        let delayed = AssetId::from_path("delayed");
+        let parent = w.spawn(EntitySpawnDesc {
+            physics_proxy: fixed,
+            ..Default::default()
+        })?;
+        let child = w.spawn(EntitySpawnDesc {
+            tags: EntityTags::DYNAMIC_BODY,
+            ..Default::default()
+        })?;
+        let link = engine_physics::JointLink {
+            parent,
+            parent_anchor: Vec3::ZERO,
+            child_anchor: Vec3::Y,
+            angular_limit: None,
+        };
+        w.insert_bundle(child, (PhysicsProxyComponent(ball), link));
+        let mut step = |world: &mut World, prev: &PhysicsOutputBuffer| {
+            let mut input = PhysicsInputBuffer::default();
+            bindings.sync(world, &assets, prev, &mut input);
+            input
+        };
+        let mut previous = PhysicsOutputBuffer::default();
+        let initial = step(&mut w, &previous);
+        assert_eq!(initial.spawn_bodies.len(), 2);
+        assert_eq!(initial.joints, [(child, link)]);
+        previous
+            .dynamic_transforms
+            .push((child, DVec3::Y, Quat::IDENTITY, Vec3::X));
+        previous.angular_velocities.push(Vec3::Z);
+        w.insert_component(child, PhysicsProxyComponent(ball));
+        let unchanged = step(&mut w, &previous);
+        assert!(unchanged.spawn_bodies.is_empty() && unchanged.remove_bodies.is_empty());
+        assets.insert_with_id(ball, proxy(3.));
+        let reloaded = step(&mut w, &previous);
+        assert_eq!(reloaded.remove_joints, [child]);
+        assert_eq!(reloaded.remove_bodies, [child]);
+        assert_eq!(reloaded.spawn_bodies.len(), 1);
+        assert_eq!(reloaded.spawn_bodies[0].mass, 3.);
+        assert_eq!(reloaded.spawn_bodies[0].linear_velocity, Vec3::X);
+        assert_eq!(reloaded.joints, [(child, link)]);
+        w.insert_component(child, PhysicsProxyComponent(delayed));
+        let waiting = step(&mut w, &previous);
+        assert_eq!(waiting.remove_bodies, [child]);
+        assert_eq!(waiting.remove_joints, [child]);
+        assert!(waiting.spawn_bodies.is_empty());
+        assets.insert_with_id(delayed, proxy(4.));
+        let empty = PhysicsOutputBuffer::default();
+        let resumed = step(&mut w, &empty);
+        assert_eq!(resumed.spawn_bodies[0].mass, 4.);
+        assert_eq!(resumed.spawn_bodies[0].linear_velocity, Vec3::X);
+        assert_eq!(resumed.spawn_bodies[0].angular_velocity, Vec3::Z);
+        assert_eq!(resumed.joints, [(child, link)]);
+        w.remove_component::<PhysicsProxyComponent>(child);
+        let removed = step(&mut w, &empty);
+        assert_eq!(removed.remove_bodies, [child]);
+        assert_eq!(removed.remove_joints, [child]);
+        assert!(removed.spawn_bodies.is_empty());
         Ok(())
     }
 

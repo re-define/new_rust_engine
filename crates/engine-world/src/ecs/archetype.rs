@@ -143,6 +143,7 @@ pub(crate) struct Components {
     edges: HashMap<(usize, TypeId), usize>,
     index: HashMap<TypeId, Vec<usize>>,
     plans: QueryPlans,
+    pub(super) selection: Vec<super::select::Row>,
 }
 impl Default for Components {
     fn default() -> Self {
@@ -154,6 +155,7 @@ impl Default for Components {
             edges: HashMap::new(),
             index: HashMap::new(),
             plans: RwLock::default(),
+            selection: Vec::new(),
         }
     }
 }
@@ -241,6 +243,7 @@ impl Components {
             return (page, row);
         }
         let [a, b] = self.tables.get_disjoint_mut([from, to]).unwrap();
+        b.entered = self.changes.tick;
         let (dst_page, new) = if to != 0 { b.allocate(&loc) } else { (0, 0) };
         if from != 0 {
             if to != 0 {
@@ -339,6 +342,7 @@ impl World {
             .get_mut(loc.page as usize)
             .and_then(|p| p.cols.get_mut(&ty))
         {
+            c.changes.write(ty);
             col.put(loc.table_row as usize, value, tick);
         } else {
             let to = c.toggle::<T>(from, true);
@@ -386,6 +390,7 @@ impl World {
             .cols
             .get_mut(&TypeId::of::<T>())?;
         col.mark(row, c.changes.advance());
+        c.changes.write(TypeId::of::<T>());
         col.ticks[row].changed = col.last;
         values_mut::<T>(&mut *col.data).get_mut(row)
     }
@@ -399,6 +404,7 @@ impl World {
     }
     pub fn query_mut<T: Component>(&mut self) -> impl Iterator<Item = (EntityId, &mut T)> {
         let tick = self.components.changes.advance();
+        self.components.changes.write(TypeId::of::<T>());
         self.components
             .tables
             .iter_mut()
@@ -450,6 +456,7 @@ impl World {
     ) {
         assert_ne!(TypeId::of::<A>(), TypeId::of::<B>());
         let tick = self.components.changes.advance();
+        self.components.changes.write(TypeId::of::<A>());
         for t in self
             .components
             .tables

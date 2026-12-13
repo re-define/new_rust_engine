@@ -500,6 +500,9 @@ fn run_wave(
         });
     }
     let tick = w.components.changes.advance();
+    for key in jobs.iter().filter_map(|j| j.access.write) {
+        w.components.changes.write(key);
+    }
     let mut matching = vec![false; jobs.len()];
     for (i, archetype) in w.components.tables.iter_mut().enumerate() {
         if !jobs.iter().any(|job| job.tables.binary_search(&i).is_ok()) {

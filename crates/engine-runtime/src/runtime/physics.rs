@@ -5,7 +5,7 @@ use engine_physics::PhysicsSceneQuery;
 #[derive(Default)]
 pub struct SceneQueries {
     source: Option<u64>,
-    snapshot: Option<Arc<dyn PhysicsSceneQuery>>,
+    pub(super) snapshot: Option<Arc<dyn PhysicsSceneQuery>>,
     impulses: HashMap<EntityId, f32>,
 }
 impl SceneQueries {

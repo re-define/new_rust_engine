@@ -70,7 +70,7 @@ pub(super) fn run(
     let pages = engine.world.component_page_stats();
     let metadata = json!({
         "scene":scene.label(),"frame_index":frame.frame_index,
-        "device": engine.render_thread.device_name,"viewport":run.size,"npcs":engine.npcs().len(),
+        "device": engine.render_thread.device_name,"viewport":run.size,"npcs":engine.agent_ids().len(),
         "entities":engine.world.last_streaming_stats.total_entities,
         "component_pages":{"runtime":pages.runtime_pages,"cells":pages.cell_pages,
             "cached":pages.cached_pages,"active_rows":pages.active,"rows":pages.rows},

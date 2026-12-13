@@ -31,7 +31,7 @@ pub(super) fn run_benchmark(
         width,
         height,
         engine.world.last_streaming_stats.total_entities,
-        engine.npcs().len(),
+        engine.agent_ids().len(),
         engine.world.arena().used_blocks_count(),
         engine.world.arena().total_blocks(),
     );
@@ -139,10 +139,9 @@ pub(super) fn run_benchmark(
     let mut last_voxel_foliage = 0u32;
 
     // Track actors entering each graph state, independent of pose LOD/cadence.
-    let mut visited = vec![0u16; engine.npcs().len()];
+    let mut visited = vec![0u16; engine.agent_ids().len()];
     let mut revisions: Vec<_> = engine
         .npcs()
-        .iter()
         .map(|a| a.uaf.last_evaluation.revision)
         .collect();
     let (mut tasks, mut samples, mut cache_hits, mut max_depth) = (0u64, 0u64, 0u64, 0usize);

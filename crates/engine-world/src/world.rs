@@ -170,6 +170,10 @@ impl World {
     pub fn location(&self, id: EntityId) -> Option<&EntityLocation> {
         self.registry.location(id)
     }
+    /// Activity bit shared by typed simulation queries and streamed body bindings.
+    pub fn is_sim_active(&self, id: EntityId) -> bool {
+        self.location(id).is_some_and(|loc| loc.sim_active)
+    }
     pub fn config(&self) -> StreamingConfig {
         self.config
     }

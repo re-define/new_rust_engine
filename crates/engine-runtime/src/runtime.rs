@@ -71,7 +71,7 @@ impl Default for EngineConfig {
     }
 }
 
-/// The Mover owns the root. Physics receives only a kinematic collision proxy.
+/// Scene construction bundle. The runtime stores each component in the World.
 pub struct NpcAgent {
     pub entity: EntityId,
     pub mover: MoverComponent,
@@ -79,6 +79,20 @@ pub struct NpcAgent {
     pub mesh_root_rot: Quat,
     pub behavior: Box<dyn AgentBehavior>,
     pub warp_targets: Vec<WarpTarget>,
+}
+
+/// Scene intent and visual attachment configuration. Mover and UAF state
+/// live in their own typed World columns and have independent change ticks.
+pub struct AgentController {
+    pub behavior: Box<dyn AgentBehavior>,
+    pub mesh_root_rot: Quat,
+    pub warp_targets: Vec<WarpTarget>,
+}
+
+pub struct AgentView<'a> {
+    pub entity: EntityId,
+    pub mover: &'a MoverComponent,
+    pub uaf: &'a UafInstance,
 }
 
 struct RigBinding {
@@ -89,6 +103,10 @@ struct RigBinding {
 
 struct ActorInput {
     index: usize,
+    position: DVec3,
+    rotation: Quat,
+    clip: Option<(&'static str, f32)>,
+    cold: bool,
     skeleton: AssetId,
     prediction: TrajectoryPrediction,
     physics: PhysicsAnimFeedback,
@@ -102,6 +120,8 @@ struct AnimationScratch {
     physical: HashMap<EntityId, crate::physical::PhysicalPose>,
     binding_tick: u64,
     inputs: Vec<ActorInput>,
+    selection: Vec<EntityId>,
+    movement: Vec<MovementResult>,
     warps: Vec<WarpTarget>,
     children: Vec<EntityId>,
     current: SkinSlices,
@@ -163,10 +183,14 @@ pub struct AgentMotion {
 }
 
 struct ControllerJob<'a> {
+    mover: &'a mut MoverComponent,
+    behavior: &'a mut dyn AgentBehavior,
+    output: &'a mut MovementResult,
+}
+
+struct MovementResult {
     npc_idx: usize,
-    npc: &'a mut NpcAgent,
     skeleton: AssetId,
-    bank: Option<&'a MotionBank>,
     prediction: TrajectoryPrediction,
     impact_now: f32,
     active: bool,
@@ -187,49 +211,34 @@ impl NpcMoverSystem {
     ) {
         // Only disjoint character state is mutable. Every job reads the same query snapshot.
         let run = |batch: &mut [ControllerJob<'_>]| {
-            for job in batch.iter_mut().filter(|job| job.active) {
-                let npc = &mut job.npc;
+            for controller in batch.iter_mut().filter(|job| job.output.active) {
+                let job = &mut *controller.output;
+                let mover = &mut *controller.mover;
                 if job.reset {
-                    npc.mover.reset_frame();
+                    mover.reset_frame();
                 }
-                let old_style = npc.uaf.desired_clip_range.clone();
-                job.motion = npc.behavior.update(AgentUpdate {
-                    mover: &npc.mover,
+                job.motion = controller.behavior.update(AgentUpdate {
+                    mover,
                     query,
                     elapsed_s,
                     dt,
                     impact: job.impact_now,
                 });
                 if let Some(feet) = job.motion.teleport {
-                    npc.mover.teleport(feet);
+                    mover.teleport(feet);
                 }
                 if let Some((walk, run)) = job.motion.speeds {
-                    npc.mover.set_speeds(walk, run);
+                    mover.set_speeds(walk, run);
                 }
                 if let Some(dash) = job.motion.dash.take() {
-                    npc.mover.queue_layered_move(Box::new(dash));
+                    mover.queue_layered_move(Box::new(dash));
                 }
-                job.prediction = npc.mover.simulate_frame(&job.motion.input, query, dt);
-                let velocity = npc.mover.state.velocity;
-                let speed = Vec3::new(velocity.x, 0., velocity.z).length();
-                if let Some(bank) = job.bank {
-                    let (style, natural) = job
-                        .motion
-                        .clip
-                        .unwrap_or_else(|| bank.graph.locomotion(speed));
-                    npc.uaf.desired_clip_range = bank.sample_range_by_prefix(style);
-                    npc.uaf.playback_speed = if style == "idle" {
-                        1.
-                    } else {
-                        (speed / natural.max(0.4)).clamp(0.70, 1.65)
-                    };
-                }
-                job.reset |=
-                    job.motion.teleport.is_some() || old_style != npc.uaf.desired_clip_range;
-                let pos = npc.mover.state.position;
+                job.prediction = mover.simulate_frame(&job.motion.input, query, dt);
+                job.reset |= job.motion.teleport.is_some();
+                let pos = mover.state.position;
                 job.ground_offset = query
-                    .filter(|_| npc.mover.state.grounded)
-                    .and_then(|q| q.support(pos, 0.28, 0.35, npc.entity))
+                    .filter(|_| mover.state.grounded)
+                    .and_then(|q| q.support(pos, 0.28, 0.35, mover.entity))
                     .map_or(0., |h| (h.point.y - pos.y).clamp(-0.35, 0.35) as f32);
             }
             batch.len()
@@ -239,7 +248,7 @@ impl NpcMoverSystem {
             && workers.total_slots() > 1
             && jobs
                 .iter()
-                .all(|j| !j.active || j.npc.behavior.parallel_safe())
+                .all(|j| !j.output.active || j.behavior.parallel_safe())
         {
             workers.count_chunks_mut(jobs, grain, run);
         } else {
@@ -289,7 +298,7 @@ pub struct EngineRuntime {
     pub respawn_policy: Option<RespawnPolicy>,
     pub frame_index: u64,
     pub elapsed_s: f32,
-    pub(crate) npcs: Vec<NpcAgent>,
+    pub(crate) agent_ids: Vec<EntityId>,
     agents: simulation::AgentSets,
     pub systems: Schedule,
     pub world_graph: WorldSystemGraph,
@@ -390,7 +399,7 @@ impl EngineRuntime {
             respawn_policy: None,
             frame_index: 0,
             elapsed_s: 0.0,
-            npcs: Vec::new(),
+            agent_ids: Vec::new(),
             agents: Default::default(),
             fixed_clock: FixedClock::default(),
             world_graph: WorldSystemGraph::default(),
@@ -512,17 +521,25 @@ impl EngineRuntime {
     pub fn physics_output(&self) -> &PhysicsOutputBuffer {
         &self.last_physics_output
     }
-    pub fn npcs(&self) -> &[NpcAgent] {
-        &self.npcs
+    /// Stable registration order for deterministic outputs. Each id still
+    /// requires a generation check when the world is edited between ticks.
+    pub fn agent_ids(&self) -> &[EntityId] {
+        &self.agent_ids
+    }
+    pub fn npcs(&self) -> impl Iterator<Item = AgentView<'_>> {
+        self.agent_ids.iter().filter_map(|&id| self.agent(id))
     }
     pub fn agent_counts(&self) -> crate::AgentCounts {
         self.agents.counts
     }
-    pub fn agent(&self, id: EntityId) -> Option<&NpcAgent> {
-        let a = self
-            .npcs
-            .get(self.world.component::<AgentActivity>(id)?.slot)?;
-        (a.entity == id).then_some(a)
+    pub fn agent(&self, id: EntityId) -> Option<AgentView<'_>> {
+        let slot = self.world.component::<AgentActivity>(id)?.slot;
+        (self.agent_ids.get(slot) == Some(&id)).then_some(())?;
+        Some(AgentView {
+            entity: id,
+            mover: self.world.component(id)?,
+            uaf: self.world.component(id)?,
+        })
     }
     /// Execute one full end-to-end engine tick across GT -> Physics -> Workers -> RT -> RHI!
     pub fn step_frame(
@@ -644,7 +661,7 @@ impl EngineRuntime {
         })
     }
 
-    fn format_tags_short(tags: EntityTags) -> String {
+    fn format_tags_short(&self, id: EntityId, tags: EntityTags) -> String {
         let mut parts: Vec<&'static str> = Vec::with_capacity(6);
         if tags.contains(EntityTags::HLOD_PROXY) {
             parts.push("PROXY");
@@ -654,7 +671,12 @@ impl EngineRuntime {
         } else if tags.contains(EntityTags::WIND_ANIMATED) {
             parts.push("SKEL-FOL");
         }
-        if tags.contains(EntityTags::UAF_ACTIVE) || tags.contains(EntityTags::HAS_SKELETON) {
+        if tags.contains(EntityTags::UAF_ACTIVE)
+            || self
+                .world
+                .component::<engine_world::SkeletonComponent>(id)
+                .is_some()
+        {
             parts.push("UAF");
         }
         if tags.contains(EntityTags::PHYSICS_ACTIVE) || tags.contains(EntityTags::DYNAMIC_BODY) {
@@ -663,7 +685,11 @@ impl EngineRuntime {
         if tags.contains(EntityTags::LIGHT) {
             parts.push("LIGHT");
         }
-        if tags.contains(EntityTags::CLUSTER_LOD) {
+        if self
+            .world
+            .component::<engine_world::ClusterGeometryComponent>(id)
+            .is_some_and(|c| c.mode == engine_world::GeometryMode::ClusterLod)
+        {
             parts.push("DAG");
         }
         if parts.is_empty() {
@@ -686,7 +712,7 @@ impl EngineRuntime {
             .map(|(row, wpos, name)| ChunkEntityEntry {
                 id: row.id,
                 name,
-                tags_summary: Self::format_tags_short(row.tags),
+                tags_summary: self.format_tags_short(row.id, row.tags),
                 world_pos: wpos.to_array(),
                 has_mesh: self
                     .world
@@ -698,7 +724,10 @@ impl EngineRuntime {
                         .is_some(),
                 has_physics: row.tags.contains(EntityTags::PHYSICS_ACTIVE)
                     || row.tags.contains(EntityTags::PHYSICS_CAPABLE),
-                has_skeleton: row.tags.contains(EntityTags::HAS_SKELETON)
+                has_skeleton: self
+                    .world
+                    .component::<engine_world::SkeletonComponent>(row.id)
+                    .is_some()
                     || row.tags.contains(EntityTags::WIND_ANIMATED),
                 is_light: row.tags.contains(EntityTags::LIGHT),
                 is_proxy: row.tags.contains(EntityTags::HLOD_PROXY),
@@ -744,7 +773,7 @@ impl EngineRuntime {
         if let Some(row) = self.world.get_row(id) {
             lines.push(format!(
                 "Tags: {} ({:#x})",
-                Self::format_tags_short(row.tags),
+                self.format_tags_short(row.id, row.tags),
                 row.tags.0
             ));
             lines.push(format!(
@@ -815,14 +844,10 @@ mod controller_tests {
                     }
                 })
                 .collect();
-            let mut jobs: Vec<_> = actors
-                .iter_mut()
-                .enumerate()
-                .map(|(npc_idx, npc)| ControllerJob {
+            let mut outputs: Vec<_> = (0..actors.len())
+                .map(|npc_idx| MovementResult {
                     npc_idx,
-                    npc,
                     skeleton: AssetId::INVALID,
-                    bank: None,
                     prediction: TrajectoryPrediction::default(),
                     impact_now: npc_idx as f32,
                     active: npc_idx % 5 != 0,
@@ -831,11 +856,24 @@ mod controller_tests {
                     ground_offset: 0.,
                 })
                 .collect();
+            let mut jobs: Vec<_> = actors
+                .iter_mut()
+                .zip(&mut outputs)
+                .map(|(a, output)| ControllerJob {
+                    mover: &mut a.mover,
+                    behavior: a.behavior.as_mut(),
+                    output,
+                })
+                .collect();
             NpcMoverSystem::run(&pool, &mut jobs, None, 1., 1. / 60.);
             jobs.into_iter()
                 .map(|j| {
-                    assert_eq!(j.reset, j.active);
-                    (j.npc.entity, j.npc.mover.state.position, j.motion.teleport)
+                    assert_eq!(j.output.reset, j.output.active);
+                    (
+                        j.mover.entity,
+                        j.mover.state.position,
+                        j.output.motion.teleport,
+                    )
                 })
                 .collect::<Vec<_>>()
         };
