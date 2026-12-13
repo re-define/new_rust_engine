@@ -8,6 +8,7 @@
     "active_radius_m": 85,
     "prefetch_radius_m": 136,
     "proxy_radius_m": 240,
+    "elevated_horizon": { "start_y_m": 10, "extra_radius_per_m": 2.5, "max_radius_m": 480 },
     "ring_hysteresis_m": 7,
     "max_transitions_per_frame": 16,
     "max_spawns_per_frame": 768

@@ -97,6 +97,7 @@ pub struct TelemetrySnapshot {
     pub active_chunks: u32,
     pub dormant_chunks: u32,
     pub proxy_chunks: u32,
+    pub proxy_horizon_m: f32,
     pub unloaded_chunks: u32,
     pub chunk_size_m: f32,
     pub camera_chunk: [i32; 2],

@@ -62,7 +62,8 @@ impl EngineRuntime {
         frame.stream = if self.synchronous_streaming {
             self.world.stream_sync(sources)?
         } else {
-            self.world.stream_frame(sources)?
+            self.world
+                .stream_frame_facing(sources, camera.target - view)?
         };
         Ok(())
     }

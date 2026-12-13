@@ -848,8 +848,12 @@ impl Render for StudioView {
             .bg(rgb(0x0f151f))
             .text_size(px(11.0))
             .child(format!(
-                "Chunks: {} Act · {} Dorm · {} Prx · {} Unl",
-                t.active_chunks, t.dormant_chunks, t.proxy_chunks, t.unloaded_chunks
+                "Chunks: {} Act · {} Dorm · {} Prx ({:.0} m) · {} Unl",
+                t.active_chunks,
+                t.dormant_chunks,
+                t.proxy_chunks,
+                t.proxy_horizon_m,
+                t.unloaded_chunks
             ))
             .child(format!(
                 "Entities: {} (Persist {}) · Blocks: {}/{} · Mig/f: {}",

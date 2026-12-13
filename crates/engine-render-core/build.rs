@@ -156,6 +156,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/layout.rs");
     println!("cargo:rerun-if-env-changed=SLANGC");
     let constants = [
+        ("VIS_DIRECT_PRIM_BITS", layout::VIS_DIRECT_PRIM_BITS),
+        ("VIS_INDEXED_PRIM_BITS", layout::VIS_INDEXED_PRIM_BITS),
         ("LG_DIM_X", layout::LIGHT_GRID[0]),
         ("LG_DIM_Y", layout::LIGHT_GRID[1]),
         ("LG_DIM_Z", layout::LIGHT_GRID[2]),

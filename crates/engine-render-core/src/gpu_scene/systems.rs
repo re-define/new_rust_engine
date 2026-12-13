@@ -1,5 +1,40 @@
 //! CPU systems consuming a frame's immutable render component columns.
 use super::*;
+use crate::layout::{VIS_DIRECT_PRIM_BITS, VIS_INDEXED_PRIM_BITS};
+
+const _: () = assert!(GpuSceneCache::MAX_INSTANCES <= 1 << (30 - VIS_DIRECT_PRIM_BITS));
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum VisEncoding {
+    // Reserve low slots for meshes that need 16-bit primitive IDs.
+    Indexed,
+    Direct,
+}
+
+impl VisEncoding {
+    fn for_indices(indices: u32) -> Self {
+        if indices > 3 << VIS_DIRECT_PRIM_BITS {
+            Self::Indexed
+        } else {
+            Self::Direct
+        }
+    }
+
+    fn validate(self, indices: u32, end_slot: u32) -> Result<()> {
+        if self == Self::Indexed {
+            let max_slots = 1 << (29 - VIS_INDEXED_PRIM_BITS);
+            anyhow::ensure!(
+                indices <= 3 << VIS_INDEXED_PRIM_BITS,
+                "traditional mesh with {indices} indices exceeds Vis64 primitive capacity, split the mesh or use cluster LOD"
+            );
+            anyhow::ensure!(
+                end_slot <= max_slots,
+                "Vis64 needs {end_slot} wide traditional mesh slots, capacity is {max_slots}"
+            );
+        }
+        Ok(())
+    }
+}
 
 impl GpuSceneCache {
     /// The render thread already waited for the retired slot's timeline value.
@@ -104,6 +139,11 @@ impl GpuSceneCache {
             self.force_full_instance_sync = true;
         }
         let scene_origin = self.scene_origin;
+        let forward = (snapshot.camera.target - cam_wp)
+            .normalize_or_zero()
+            .as_vec3();
+        let focal_px =
+            0.5 * snapshot.camera.height as f32 / (0.5 * snapshot.camera.fov_y_rad).tan();
 
         // Keep snapshot order and group only traditional draws by mesh and shadow policy.
         struct PreparedMeta<'a> {
@@ -117,7 +157,7 @@ impl GpuSceneCache {
             asm_count: u32,
         }
         let mut prepared: Vec<PreparedMeta> = Vec::with_capacity(snapshot.scene.instance_count());
-        type BatchKey = (AssetId, bool, bool);
+        type BatchKey = (VisEncoding, AssetId, bool, bool);
         type BatchData = (vk::Buffer, vk::IndexType, u32, Vec<usize>);
         let mut trad_groups = BTreeMap::<BatchKey, BatchData>::new();
         let mut skeletal_foliage_cnt = 0u32;
@@ -194,13 +234,33 @@ impl GpuSceneCache {
                 0
             };
 
-            if mesh.dag {
+            if let Some(dag) = mesh.dag {
+                // Aggregate the closest projected footprint for a shared DAG. This
+                // also runs on the first snapshot containing a newly published cell.
+                let delta = item.bounds_center_at(cam_wp);
+                let radius = item.bounds().radius;
+                if delta.dot(forward) + radius > 0.0 {
+                    let m = item.transform().rotation_scale;
+                    let scale = m
+                        .x_axis
+                        .length_squared()
+                        .max(m.y_axis.length_squared())
+                        .max(m.z_axis.length_squared())
+                        .sqrt();
+                    self.geom_streaming
+                        .hint_view(dag, focal_px * scale / (delta.length() - radius).max(0.25));
+                }
                 dag_inst_cnt += 1;
                 max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
             } else {
                 let p_idx = prepared.len();
                 trad_groups
-                    .entry((item.geometry().mesh.id, cast_shadow, far_shadow_caster))
+                    .entry((
+                        VisEncoding::for_indices(mesh.index_count),
+                        item.geometry().mesh.id,
+                        cast_shadow,
+                        far_shadow_caster,
+                    ))
                     .or_insert_with(|| {
                         (
                             mesh.index_buffer,
@@ -238,10 +298,11 @@ impl GpuSceneCache {
             Self::MAX_INSTANCES,
         )?;
         let mut trad_slot_cursor = 0u32;
-        for ((_, cast_shadow, far_shadow_caster), (ib, it, ic, members)) in trad_groups {
+        for ((encoding, _, cast_shadow, far_shadow_caster), (ib, it, ic, members)) in trad_groups {
             let b_idx = self.draw_batches.len() as u32;
             let b_base = trad_slot_cursor;
             let count = members.len() as u32;
+            encoding.validate(ic, b_base + count)?;
             for p_idx in members {
                 prepared[p_idx].batch_and_base = b_idx | (b_base << 12);
             }
@@ -557,5 +618,25 @@ impl GpuSceneCache {
         fb.vsm_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vsm))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_meshes_reserve_the_low_slots_even_in_a_large_forest() {
+        let small = VisEncoding::for_indices(8192 * 3);
+        let wide = VisEncoding::for_indices(8193 * 3);
+        assert!(wide < small);
+        assert!(
+            small
+                .validate(8192 * 3, GpuSceneCache::MAX_INSTANCES as u32)
+                .is_ok()
+        );
+        assert!(wide.validate(65536 * 3, 8192).is_ok());
+        assert!(wide.validate(65536 * 3, 8193).is_err());
+        assert!(wide.validate(65537 * 3, 1).is_err());
     }
 }

@@ -1,127 +1,32 @@
 //! A mountain road with resident couriers and streamed waystations.
 mod landscape;
-mod mannequin;
-mod random;
 mod traffic;
 
 use anyhow::Result;
-use engine_assets::{AssetRegistry, ColliderShape, MaterialAsset, primitives};
-use engine_core::{AssetId, EntityId, EntityTags as T};
-use engine_physics::{BodyKind, JointLink, PhysicsBodySpawn};
+use engine_assets::{ColliderShape, MaterialAsset, primitives};
+use engine_core::{EntityId, EntityTags as T};
+use engine_physics::{BodyKind, JointLink};
 use engine_runtime::scene::{SceneBuilder, SceneRegistry};
 use engine_world::TintComponent;
 use engine_world::{EntitySpawnDesc, LightComponent};
 use glam::{DVec3, Quat, Vec3};
-use scene_shared::SceneClock;
+use scene_shared::{SceneClock, body, paint};
 use std::path::Path;
 
 pub fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
     registry.register("highpass", build, |eye| eye)
 }
 
-fn paint(reg: &AssetRegistry, name: &str, base_color: [f32; 4], metallic: f32) -> AssetId {
-    reg.insert_named(
-        name,
-        MaterialAsset {
-            name: name.into(),
-            base_color,
-            roughness: 0.55,
-            metallic,
-            ..Default::default()
-        },
-    )
-    .id
-}
-fn body(
-    entity: EntityId,
-    kind: BodyKind,
-    position: DVec3,
-    shape: ColliderShape,
-) -> PhysicsBodySpawn {
-    PhysicsBodySpawn {
-        entity,
-        kind,
-        position,
-        shape,
-        rotation: Quat::IDENTITY,
-        mass: if kind == BodyKind::Dynamic { 2. } else { 0. },
-        friction: 0.62,
-        restitution: 0.14,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    }
-}
 struct Beacon(f32);
 struct Cable {
     pin: DVec3,
     lamp: EntityId,
 }
-enum Daylight {
-    Sun,
-    SkyFill,
-}
-
 fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<SceneClock> {
     let reg = engine.assets();
     landscape::build(engine, assets)?;
     traffic::build(engine, assets, count)?;
-    let tags = T::LIGHT | T::LIGHT_INFINITE | T::PERSISTENT;
-    let sun_entity = engine.world().spawn(EntitySpawnDesc {
-        tags,
-        light: Some(
-            LightComponent::directional([1., 0.9, 0.8], 2., 0.4, 0.).with_casts_shadows(true),
-        ),
-        ..Default::default()
-    })?;
-    let sky_fill_entity = engine.world().spawn(EntitySpawnDesc {
-        tags,
-        rotation: LightComponent::aiming_rotation(Vec3::new(0.4, -0.85, -0.32).normalize()),
-        light: Some(LightComponent::directional(
-            [0.55, 0.72, 0.95],
-            0.45,
-            1.,
-            0.8,
-        )),
-        ..Default::default()
-    })?;
-    engine.world().insert_component(sun_entity, Daylight::Sun);
-    engine
-        .world()
-        .insert_component(sky_fill_entity, Daylight::SkyFill);
-    engine.world_graph().add(
-        engine_runtime::SystemSpec::new("Daylight")
-            .after(&["StreamingCommit"])
-            .before(&["PreSimulation"])
-            .reads(&["CelestialFrame", "Daylight"])
-            .writes(&["LightComponent", "SunTransform"]),
-        |world, _, cmd| {
-            let Some(cel) = world.resource::<scene_shared::day_night::CelestialFrame>() else {
-                return;
-            };
-            for (id, kind) in world.query::<Daylight>() {
-                let Some(mut light) = world.component::<LightComponent>(id).copied() else {
-                    continue;
-                };
-                match kind {
-                    Daylight::Sun => {
-                        cmd.transform(
-                            id,
-                            DVec3::ZERO,
-                            LightComponent::aiming_rotation(-cel.key_toward_sky),
-                            None,
-                        );
-                        light.color = cel.key_color;
-                        light.intensity = 2.15 * cel.key_intensity_scale;
-                    }
-                    Daylight::SkyFill => {
-                        light.color = cel.sky_fill_color;
-                        light.intensity = 0.44 * cel.sky_fill_intensity_scale;
-                    }
-                }
-                cmd.insert(id, light);
-            }
-        },
-    );
+    scene_shared::daylight(engine)?;
     let orb = reg
         .insert_named("signal globe", primitives::uv_sphere(24, 16))
         .id;

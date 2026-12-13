@@ -454,11 +454,13 @@ struct GpuShadingBinMeta {
 // Low  32 bits: vis_id:
 //   kind 0b00: DAG Cluster Meshlet Triangle (pass:1, slot:22 [bit21 = SW micro-tri!], tri:7)
 //   kind 0b01: 4×4×4 Voxel Brick Cell HW/SW (pass:1, soft:1, job:19, b:3, bit:6)
-//   kind 0b10: Traditional Mesh Triangle    (pass:1, trad_slot:13 [8,192 draws], prim:16 [65,536 tris!])
+//   kind 0b10: Traditional wide primitive  (pass:1, visible slot:13, prim:16)
+//   kind 0b11: Traditional direct hit      (GPUScene instance:17, prim:13)
 // =============================================================================
 static const uint VIS_KIND_DAG_TRI  = 0u;
 static const uint VIS_KIND_BRICK    = 1u;
 static const uint VIS_KIND_TRAD_TRI = 2u;
+static const uint VIS_KIND_DIRECT_TRI = 3u;
 static const uint VIS_DAG_SOFT_BIT  = 0x200000u;
 
 uint64_t packVis64(float reverse_z_depth, uint vis_id) {
@@ -481,11 +483,14 @@ uint packVisBrick(uint pass_bit, uint is_soft, uint job_slot, uint b_idx, uint c
          | (cell_bit & 63u);
 }
 
-uint packVisTradTri(uint pass_bit, uint trad_vis_slot, uint prim_id) {
-    return (VIS_KIND_TRAD_TRI << 30u)
-         | ((pass_bit & 1u) << 29u)
-         | ((trad_vis_slot & 0x1FFFu) << 16u)
-         | (prim_id & 0xFFFFu);
+uint packVisTradTri(uint pass_bit, uint trad_vis_slot, uint inst_idx, uint prim_id) {
+    // Small primitives bypass the per-pass visible list even in very large crowds.
+    if (prim_id < (1u << VIS_DIRECT_PRIM_BITS)) {
+        return (VIS_KIND_DIRECT_TRI << 30u) | (inst_idx << VIS_DIRECT_PRIM_BITS) | prim_id;
+    }
+    // CPU batches meshes with wide primitive IDs first and checks both ranges.
+    return (VIS_KIND_TRAD_TRI << 30u) | (pass_bit << 29u)
+         | (trad_vis_slot << VIS_INDEXED_PRIM_BITS) | prim_id;
 }
 
 float unpackVoxelOpacity(uint meta) {
@@ -748,7 +753,7 @@ struct GpuVoxelBrick {
 
 // 16-byte Voxel Cell with `TSGGX` Normal Distribution (`AvgNormal` + `ndf_alpha`)
 struct GpuVoxelCell {
-    float2 uv_ao_cls;          // x: 26-neighbor volumetric AO, y: class (0=bark, 0.5=needle, 1.0=frost)
+    float2 uv_ao_cls;          // x: palette AO (1 for ordinary UVs), y: class (0=bark, 0.5=needle, 1.0=frost)
     uint packed_normal;        // bits 0..23: snorm8x3 SGGX axis, bits 24..31: unorm8 SGGX `ndf_alpha`
     uint exposed_mask;         // bits 0..5: exposed6, 6..13: coverage_u8, 14..22: uv.x q9, 23..31: uv.y q9
 };
@@ -1205,6 +1210,19 @@ bool sphereOccludedByHiZ(
     return (nearest_z + 0.000012) < farthest;
 }
 
+void decodeTradTri(GpuVisFrameDesc vf, uint id, out uint inst_idx, out uint prim_id) {
+    if ((id >> 30u) == VIS_KIND_DIRECT_TRI) {
+        inst_idx = (id & 0x3FFFFFFFu) >> VIS_DIRECT_PRIM_BITS;
+        prim_id = id & ((1u << VIS_DIRECT_PRIM_BITS) - 1u);
+    } else {
+        uint slot = (id & 0x1FFFFFFFu) >> VIS_INDEXED_PRIM_BITS;
+        inst_idx = ((id >> 29u) & 1u) == 0u
+            ? ((uint*)vf.trad_vis_p1_bda)[slot]
+            : ((uint*)vf.trad_vis_p2_bda)[slot];
+        prim_id = id & ((1u << VIS_INDEXED_PRIM_BITS) - 1u);
+    }
+}
+
 // Decode `(instance_idx, assembly_part_slot)` from canonical 64-bit Visibility Buffer `vis_id` across ALL 4 geometry kinds!
 void decodeVisInstanceAndPart(
     GpuVisFrameDesc vf,
@@ -1248,10 +1266,8 @@ void decodeVisInstanceAndPart(
             out_part_slot = job.w;
         }
     } else {
-        uint trad_slot = (vis_id >> 16u) & 0x1FFFu;
-        out_inst_idx = (pass_bit == 0u)
-            ? ((uint*)vf.trad_vis_p1_bda)[trad_slot]
-            : ((uint*)vf.trad_vis_p2_bda)[trad_slot];
+        uint prim_id;
+        decodeTradTri(vf, vis_id, out_inst_idx, prim_id);
         out_part_slot = ASSEMBLY_PART_NONE;
     }
 }

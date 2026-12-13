@@ -87,7 +87,7 @@ void fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
 
     uint2 px = uint2(inp.clip_pos.xy);
     if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
-        uint vis_id = packVisTradTri(pc.pass_bit, inp.vis_meta.x, prim_id);
+        uint vis_id = packVisTradTri(pc.pass_bit, inp.vis_meta.x, inp.vis_meta.y, prim_id);
         uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
         InterlockedMax(vis64[px.y * cam.screen_and_counts.x + px.x], packVis64(inp.clip_pos.z, vis_id));
     }

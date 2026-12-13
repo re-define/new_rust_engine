@@ -140,7 +140,8 @@ fn vnoise3(p: Vec3) -> f32 {
     y0 + (y1 - y0) * u.z
 }
 
-fn ridged_fbm3(mut p: Vec3, octaves: usize) -> f32 {
+/// Ridged fractal noise in [0, 1] for rock faces and terrain relief.
+pub fn ridged_fbm3(mut p: Vec3, octaves: usize) -> f32 {
     let mut sum = 0.0f32;
     let mut amp = 0.55f32;
     let mut norm = 0.0f32;

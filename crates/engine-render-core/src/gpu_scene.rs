@@ -56,7 +56,7 @@ struct MeshDrawInfo {
     index_buffer: vk::Buffer,
     index_type: vk::IndexType,
     index_count: u32,
-    dag: bool,
+    dag: Option<u32>,
     bvh_depth: u32,
     revision: u32,
 }
@@ -70,7 +70,7 @@ impl GpuMeshBuffers {
                 .map_or(vk::Buffer::null(), |b| b.handle),
             index_type: self.index_type,
             index_count: self.index_count,
-            dag: self.dag_asset_id.is_some(),
+            dag: self.dag_asset_id,
             bvh_depth: self.bvh_depth,
             revision: self.revision,
         }

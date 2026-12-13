@@ -27,6 +27,15 @@ pub enum ChunkResidency {
     ActiveSim = 3,
 }
 
+/// Optional, in the same world-space height datum as the scene. Only HLOD expands.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElevatedHorizon {
+    pub start_y_m: f64,
+    pub extra_radius_per_m: f32,
+    pub max_radius_m: f32,
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StreamingConfig {
@@ -34,6 +43,8 @@ pub struct StreamingConfig {
     pub active_radius_m: f32,
     pub prefetch_radius_m: f32,
     pub proxy_radius_m: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevated_horizon: Option<ElevatedHorizon>,
     pub ring_hysteresis_m: f32,
     pub migration_hysteresis_m: f32,
     /// Concurrent file reads and layer decoders per world.
@@ -56,6 +67,7 @@ impl Default for StreamingConfig {
             prefetch_radius_m: 520.0,
             // Horizon-covering 1.8 km HLOD proxy ring so distant landmasses are always resident & lit
             proxy_radius_m: 1800.0,
+            elevated_horizon: None,
             ring_hysteresis_m: 28.0,
             migration_hysteresis_m: 1.0,
             io_workers: 4,
@@ -68,6 +80,18 @@ impl Default for StreamingConfig {
 }
 
 impl StreamingConfig {
+    /// Evaluate once per frame, before both candidate selection and hysteresis.
+    /// A rising camera prefetches the next ring. Descending uses the current height.
+    pub fn proxy_horizon(&self, sources: StreamSources) -> f32 {
+        let Some(h) = self.elevated_horizon else {
+            return self.proxy_radius_m;
+        };
+        let height = sources.view.y.max(sources.predicted.y);
+        let rise = (height - h.start_y_m).max(0.);
+        (f64::from(self.proxy_radius_m) + rise * f64::from(h.extra_radius_per_m))
+            .min(f64::from(h.max_radius_m)) as f32
+    }
+
     /// The same horizontal activation band applies to cell centers and mobile actors.
     pub fn simulation_active(&self, position: DVec3, origin: DVec3, was_active: bool) -> bool {
         let radius = self.active_radius_m
@@ -81,6 +105,16 @@ impl StreamingConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(h) = self.elevated_horizon {
+            anyhow::ensure!(
+                h.start_y_m.is_finite()
+                    && h.extra_radius_per_m.is_finite()
+                    && h.extra_radius_per_m > 0.
+                    && h.max_radius_m.is_finite()
+                    && h.max_radius_m >= self.proxy_radius_m,
+                "invalid elevated proxy horizon"
+            );
+        }
         let radii = [
             self.active_radius_m,
             self.prefetch_radius_m,
@@ -126,6 +160,7 @@ pub struct ChunkBlueprint {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StreamingStats {
+    pub proxy_horizon_m: f32,
     pub active_chunks: u32,
     pub dormant_chunks: u32,
     pub proxy_chunks: u32,
@@ -440,7 +475,20 @@ impl StreamQueue {
             self.cancel(coord);
         }
         if self.pending.len() >= MAX_PENDING {
-            return Ok(());
+            // Sorted demand visits detail first. Don't let an old horizon backlog
+            // stall a newly needed collider or detail layer after fast travel.
+            if detail
+                && let Some(&victim) = self
+                    .pending
+                    .iter()
+                    .filter(|(_, p)| !p.detail && !p.requested)
+                    .max_by_key(|(_, p)| p.ticket)
+                    .map(|(coord, _)| coord)
+            {
+                self.cancel(victim);
+            } else {
+                return Ok(());
+            }
         }
         if self.loader.is_none() {
             self.loader = Some(Loader::start(workers)?);
@@ -499,6 +547,89 @@ impl StreamQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detail_can_preempt_a_full_low_priority_horizon() -> Result<()> {
+        let (jobs, rx) = bounded(MAX_PENDING);
+        let (_tx, results) = bounded(MAX_PENDING);
+        let mut q = StreamQueue {
+            loader: Some(Loader { jobs, results }),
+            ..Default::default()
+        };
+        let src = ChunkSource::Memory(Arc::new(Default::default()));
+        for i in 0..MAX_PENDING {
+            q.request(IVec3::X * i as i32, false, &src, 1)?;
+        }
+        let old: Vec<_> = rx.try_iter().collect();
+        q.discard_unrequested();
+        q.request(IVec3::Z, true, &src, 1)?;
+        assert!(rx.try_recv()?.detail);
+        assert_eq!(q.waiting(), MAX_PENDING);
+        assert!(
+            old.last()
+                .unwrap()
+                .cancelled
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn altitude_expands_only_proxy_demand_and_preserves_hysteresis() -> Result<()> {
+        let mut cfg = StreamingConfig {
+            chunk_size_m: 32.,
+            active_radius_m: 50.,
+            prefetch_radius_m: 110.,
+            proxy_radius_m: 160.,
+            ring_hysteresis_m: 5.,
+            elevated_horizon: Some(ElevatedHorizon {
+                start_y_m: 510.,
+                extra_radius_per_m: 2.,
+                max_radius_m: 280.,
+            }),
+            ..Default::default()
+        };
+        cfg.validate()?;
+        let ground = StreamSources::camera(DVec3::Y * 500.);
+        let climbing = StreamSources {
+            predicted: DVec3::Y * 540.,
+            ..ground
+        };
+        assert_eq!(cfg.proxy_horizon(ground), 160.);
+        assert_eq!(cfg.proxy_horizon(climbing), 220.);
+        assert_eq!(
+            cfg.proxy_horizon(StreamSources::camera(DVec3::Y * 99999.)),
+            280.
+        );
+        let mut world = crate::World::new(cfg, 2)?;
+        // More than 4096 sparse cells forces the indexed visit path.
+        for i in 0..4200 {
+            world.register_chunk_blueprint(ChunkBlueprint {
+                coord: IVec3::X * i,
+                ..Default::default()
+            });
+        }
+        let a = world.stream_sync(ground)?;
+        let b = world.stream_sync(climbing)?;
+        assert_eq!(b.proxy_chunks, a.proxy_chunks + 2);
+        assert_eq!(
+            (b.active_chunks, b.dormant_chunks),
+            (a.active_chunks, a.dormant_chunks)
+        );
+        let descend = |y| StreamSources::camera(DVec3::Y * y);
+        assert_eq!(
+            world.stream_sync(descend(533.))?.proxy_chunks,
+            b.proxy_chunks
+        );
+        assert_eq!(
+            world.stream_sync(descend(531.))?.proxy_chunks,
+            b.proxy_chunks - 1
+        );
+        assert_eq!(world.stream_sync(ground)?.proxy_chunks, a.proxy_chunks);
+        cfg.elevated_horizon.as_mut().unwrap().max_radius_m = 90.;
+        assert!(cfg.validate().is_err());
+        Ok(())
+    }
+
     #[test]
     fn late_results_cannot_replace_a_new_request() -> Result<()> {
         let (jobs, rx) = bounded(4);

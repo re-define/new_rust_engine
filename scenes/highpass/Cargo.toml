@@ -11,7 +11,6 @@ engine-core.workspace = true
 engine-mover.workspace = true
 engine-physics.workspace = true
 engine-runtime.workspace = true
-engine-uaf.workspace = true
 engine-world.workspace = true
 glam.workspace = true
 scene-shared = { path = "../shared" }

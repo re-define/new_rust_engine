@@ -237,7 +237,7 @@ float3 evalSggxFoliageBrdf(
 float3 evalBrdfAreaNorm(
     float3 N, float3 V, float3 L_diff, float3 L_spec,
     float3 albedo, float metallic, float roughness, uint shading,
-    bool is_sggx, float ndf_alpha,
+    float ndf_alpha,
     float3 lightCol, float shadowVis,
     float source_radius, float light_dist
 ) {
@@ -251,21 +251,8 @@ float3 evalBrdfAreaNorm(
         return (albedo * (band * 0.52) + float3(spec + rim)) * lightCol;
     }
     if (shading == SHADING_FOLIAGE) {
-        if (is_sggx) {
-            return evalSggxFoliageBrdf(N, V, L_diff, albedo, roughness, ndf_alpha, lightCol, shadowVis);
-        }
-        float NdotL = max(rawNdotL, 0.0);
-        float back = saturate(-rawNdotL) * 0.45;
-        float3 diff = albedo / 3.14159265;
-        float3 H = normalize(V + L_spec);
-        float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.10 * NdotL;
-        // Identical UE 5.7 `TwoSidedBxDF` forward-scatter subsurface transmission derived from surface albedo!
-        float VoL = dot(V, L_diff);
-        float wrap_back = saturate((-rawNdotL + 0.5) / 2.25);
-        float scatter = distributionGGXAlpha2(saturate(-VoL), 0.36) * 0.20;
-        float3 trans_tint = saturate(albedo * 1.4 + float3(0.10));
-        float3 trans = albedo * trans_tint * (wrap_back * scatter);
-        return (diff * (NdotL + back) + spec + trans) * lightCol * shadowVis;
+        // Triangles are the narrow-distribution limit of the same leaf BRDF.
+        return evalSggxFoliageBrdf(N, V, L_diff, albedo, roughness, ndf_alpha, lightCol, shadowVis);
     }
 
     float NdotL = max(rawNdotL, 0.0);
@@ -294,7 +281,7 @@ float3 evalBrdfAreaNorm(
 float3 evalLocalLight(
     GpuLight l, float3 P, float3 N, float3 V, float3 R,
     float3 albedo, float metallic, float roughness, uint shading,
-    bool is_sggx, float ndf_alpha
+    float ndf_alpha
 ) {
     uint ltype = (uint)(l.dir_and_type.w + 0.5);
     float3 col = l.color_and_power.rgb * l.color_and_power.w;
@@ -366,7 +353,7 @@ float3 evalLocalLight(
 
     return evalBrdfAreaNorm(
         N, V, L_diff, L_spec, albedo, metallic, roughness, shading,
-        is_sggx, ndf_alpha, col * atten, 1.0, src_radius, dist
+        ndf_alpha, col * atten, 1.0, src_radius, dist
     );
 }
 
@@ -433,7 +420,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     unpackGbufAlbedo(alb_sh, albedo, shading, metallic);
     float3 V = normalize(-P);
     float3 R = reflect(-V, N);
-    bool is_sggx = (shading == SHADING_FOLIAGE) && is_sggx_raw;
+    // Disable geometric broadening for non-leaf materials, including bark.
+    if (shading != SHADING_FOLIAGE || !is_sggx_raw) ndf_alpha = 0.0;
 
     if (shading == SHADING_EMITTER) {
         gStorageImages[pc.out_direct_slot][tid.xy] = float4(albedo, 1.0);
@@ -459,7 +447,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             float vis = (li == cam.primary_shadow_light_idx) ? shadowVis : 1.0;
             direct += evalBrdfAreaNorm(
                 N, V, L, L, albedo, metallic, roughness, shading,
-                is_sggx, ndf_alpha, col, vis, 0.0, 1000.0
+                ndf_alpha, col, vis, 0.0, 1000.0
             );
         } else if (ltype == 6u) {
             float hemi = N.y * 0.5 + 0.5;
@@ -504,7 +492,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             }
         }
         GpuLight l = lights[grid[c_off+1+selected]];
-        float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, is_sggx, ndf_alpha);
+        float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha);
         if (any(value > 0) && pc.samples != 0)
             value *= localVisibility(cam, l, P, N, seed + 0x9e3779b9u * (k+1));
         // The brightest visible sample at one representative pixel guides
@@ -523,14 +511,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 bent_n = normalize(lerp(N, gtao_sample.gba, 0.65));
 
     float3 env_diff = evalSkyLightSH(pc.sky_sh_bda, bent_n);
-    if (is_sggx) {
+    if (ndf_alpha > 0.0) {
         // Exact analytical spherical average of L2 SH irradiance is DC band `sh[0] * Y_00`!
         float3 iso_sh = max(((float4*)pc.sky_sh_bda)[0].rgb * 0.282095, float3(0.008, 0.010, 0.016));
         env_diff = lerp(env_diff, iso_sh, saturate(ndf_alpha * 0.35));
     }
 
     float NdotV = max(dot(N, V), 0.004);
-    float eff_rough = is_sggx ? sqrt(saturate(roughness * roughness + ndf_alpha * 0.35)) : roughness;
+    float eff_rough = ndf_alpha > 0.0 ? sqrt(saturate(roughness * roughness + ndf_alpha * 0.35)) : roughness;
     float3 env_spec = sampleSkyPrefilter(pc.sky_prefilter_slot, R, eff_rough);
     float2 brdf = gTextures[pc.brdf_lut_slot].SampleLevel(gSamplers[3], float2(NdotV, eff_rough), 0).rg;
 

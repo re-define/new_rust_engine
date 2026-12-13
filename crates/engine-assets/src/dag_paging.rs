@@ -968,6 +968,10 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     const SIMPLIFICATION_REVISION: u32 = 3;
     mix(&SIMPLIFICATION_REVISION.to_le_bytes());
     mix(&[allow_voxels as u8]);
+    if allow_voxels {
+        // Projected cut fitting and authored AO. Binary layout is unchanged.
+        mix(b"voxel-projection-v2");
+    }
     mix(&mesh.flags.0.to_le_bytes());
     mix(&(mesh.positions.len() as u64).to_le_bytes());
     mix(&(mesh.normals.len() as u64).to_le_bytes());

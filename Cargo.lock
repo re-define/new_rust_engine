@@ -742,6 +742,7 @@ dependencies = [
  "mp4",
  "openh264",
  "raw-window-handle",
+ "scene-greenreach",
  "scene-highpass",
  "scene-shared",
  "serde_json",
@@ -4526,6 +4527,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "scene-greenreach"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-procgen",
+ "engine-render-core",
+ "engine-runtime",
+ "engine-world",
+ "glam",
+ "scene-shared",
+]
+
+[[package]]
 name = "scene-highpass"
 version = "0.1.0"
 dependencies = [
@@ -4537,7 +4554,6 @@ dependencies = [
  "engine-procgen",
  "engine-render-core",
  "engine-runtime",
- "engine-uaf",
  "engine-world",
  "glam",
  "scene-shared",
@@ -4547,6 +4563,13 @@ dependencies = [
 name = "scene-shared"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-physics",
+ "engine-runtime",
+ "engine-uaf",
  "engine-world",
  "glam",
 ]

@@ -22,6 +22,7 @@ members = [
     "crates/engine-ui",
     "scenes/shared",
     "scenes/highpass",
+    "scenes/greenreach",
     "apps/citadel-studio",
 ]
 

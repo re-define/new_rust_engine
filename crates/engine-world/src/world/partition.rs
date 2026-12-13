@@ -94,11 +94,20 @@ impl World {
     }
 
     pub fn stream_sync(&mut self, sources: StreamSources) -> Result<StreamingStats> {
-        self.stream(sources, false)
+        self.stream(sources, false, DVec3::ZERO)
     }
 
     pub fn stream_frame(&mut self, sources: StreamSources) -> Result<StreamingStats> {
-        self.stream(sources, true)
+        self.stream(sources, true, DVec3::ZERO)
+    }
+
+    /// Prefer the front of the proxy ring without evicting content on camera turns.
+    pub fn stream_frame_facing(
+        &mut self,
+        sources: StreamSources,
+        direction: DVec3,
+    ) -> Result<StreamingStats> {
+        self.stream(sources, true, direction.normalize_or_zero())
     }
 
     fn toggle_simulation(&mut self, coord: IVec3, desired: ChunkResidency) {
@@ -302,7 +311,12 @@ impl World {
         Ok(())
     }
 
-    fn stream(&mut self, sources: StreamSources, budgeted: bool) -> Result<StreamingStats> {
+    fn stream(
+        &mut self,
+        sources: StreamSources,
+        budgeted: bool,
+        forward: DVec3,
+    ) -> Result<StreamingStats> {
         use ChunkResidency::*;
         // A physics result can move an authored row in the same frame that
         // streaming retires its source cell. Transfer ownership first.
@@ -312,7 +326,9 @@ impl World {
         };
         self.update_promoted(sources.simulation);
         self.partition.stream_queue.drain();
-        let cfg = self.config;
+        let mut cfg = self.config;
+        cfg.proxy_radius_m = cfg.proxy_horizon(sources);
+        stats.proxy_horizon_m = cfg.proxy_radius_m;
         let size = f64::from(cfg.chunk_size_m);
         let mut changes = Vec::new();
         stats.unloaded_blueprints = self.partition.stream_index.unloaded();
@@ -330,7 +346,17 @@ impl World {
                     sources.target_with(center, current, &cfg, &self.partition.other_origins);
                 let toggle = current >= LoadedDormant && desired >= LoadedDormant;
                 if current != desired {
-                    changes.push((coord, current, desired, distance, toggle, index));
+                    let priority = if desired == ProxyOnly && current == Unloaded {
+                        // Downward views naturally reduce the horizontal bias to zero.
+                        let delta = center - sources.view;
+                        let alignment = DVec3::new(delta.x, 0., delta.z)
+                            .normalize_or_zero()
+                            .dot(forward);
+                        distance * (1. - 0.65 * alignment)
+                    } else {
+                        distance
+                    };
+                    changes.push((coord, current, desired, priority, toggle, index));
                 }
             },
         );

@@ -49,6 +49,8 @@ pub struct GpuStreamStats {
     pub shadow_bricks: u32,
     /// Raw GPU workgroup demand and rejected jobs, [VSM bricks, far bricks, VSM triangles, far triangles].
     pub shadow_jobs: [u32; 4],
+    /// Brick and triangle caps that actually applied to the retired frame.
+    pub shadow_job_limits: [u32; 2],
     pub shadow_jobs_dropped: [u32; 4],
     pub shadow_retried: bool,
     pub voxel_clusters_visible: u32,
@@ -76,6 +78,7 @@ pub struct GpuStreamStats {
     pub geom_total_pages_streamed: u64,
     pub geom_total_pages_evicted: u64,
     pub geom_feedback_requests: u32,
+    pub geom_prefetched_pages: u32,
     pub geom_shadow_requests: u32,
     pub geom_shadow_installs: u32,
     pub geom_feedback_probe_failures: u32,

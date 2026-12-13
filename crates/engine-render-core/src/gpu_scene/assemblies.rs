@@ -83,7 +83,7 @@ impl GpuSceneCache {
                 resolved_parts.push(None);
                 continue;
             };
-            if !mesh.dag {
+            if mesh.dag.is_none() {
                 resolved_parts.push(None);
                 continue;
             }

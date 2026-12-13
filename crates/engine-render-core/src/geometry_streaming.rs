@@ -55,6 +55,7 @@ pub struct GeomStreamStats {
     pub total_pages_streamed_in: u64,
     pub total_pages_evicted: u64,
     pub feedback_requests: u32,
+    pub prefetched_pages: u32,
     pub shadow_requests: u32,
     pub shadow_installs: u32,
     pub active_used_pages: u32,
@@ -63,7 +64,71 @@ pub struct GeomStreamStats {
     pub resident_vram_bytes: u64,
 }
 
+/// Parent cut error per logical page, reduced once at registration. The
+/// renderer only needs a single maximum projected scale across instances.
+struct ViewHints {
+    pages: Vec<(u32, f32)>,
+    pixels_per_unit: f32,
+    previous: f32,
+}
+
+impl ViewHints {
+    fn new(groups: &[GpuPagedClusterGroup], roots: u32, streams: usize) -> Self {
+        let mut errors = vec![0.0_f32; streams];
+        for g in groups {
+            let page = g.count_and_page >> 16;
+            if let Some(i) = page.checked_sub(roots)
+                && let Some(error) = errors.get_mut(i as usize)
+                && g.parent_error.is_finite()
+            {
+                *error = error.max(g.parent_error);
+            }
+        }
+        // Logical page numbers are topological, coarse to fine.
+        let pages = errors
+            .into_iter()
+            .enumerate()
+            .filter(|(_, error)| *error > 0.)
+            .map(|(i, error)| (roots + i as u32, error))
+            .collect();
+        Self {
+            pages,
+            pixels_per_unit: 0.,
+            previous: 0.,
+        }
+    }
+
+    fn collect(
+        &mut self,
+        aid: u32,
+        resident: &[Option<u32>],
+        pending: &[bool],
+        roots: u32,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        let current = std::mem::take(&mut self.pixels_per_unit);
+        let previous = std::mem::replace(&mut self.previous, current);
+        // Lead the GPU cut by 20%. Only crossing into a finer band creates
+        // demand. Never refresh LRU for speculative, already resident pages.
+        if current <= previous {
+            return;
+        }
+        let threshold = GeometryStreamingSystem::BASE_ERROR_PX / 1.2;
+        for &(page, error) in &self.pages {
+            let i = (page - roots) as usize;
+            if error * previous < threshold
+                && error * current >= threshold
+                && resident[i].is_none()
+                && !pending[i]
+            {
+                out.push((page - roots, aid));
+            }
+        }
+    }
+}
+
 struct RegisteredDagAsset {
+    hints: ViewHints,
     generation: u64,
     accept_requests_at: u64,
     _bvh_buf: GpuBuffer,
@@ -143,12 +208,13 @@ pub struct GeometryStreamingSystem {
     /// Indexed by runtime asset id. Consumers can detect changes even after a skipped frame.
     pub(crate) revisions: Vec<u32>,
     io_in_flight: u32,
-    /// Monotonic streaming tick counter (one per `tick_streaming_and_uploads`) used for pending-page aging.
+    /// Monotonic streaming tick counter (one per view) used for pending-page aging.
     frame_counter: u64,
     pub stats: GeomStreamStats,
 }
 
 impl GeometryStreamingSystem {
+    pub const BASE_ERROR_PX: f32 = 1.65;
     const MAIN_PRIORITY: u16 = 1 << 15;
     pub const MAX_ROOT_PAGES: u32 = 512;
     pub const MAX_STREAMING_PAGES: u32 = 2048;
@@ -421,6 +487,7 @@ impl GeometryStreamingSystem {
             _bvh_buf: bvh_buf,
             groups_buf,
             _asset_desc_buf: asset_desc_buf,
+            hints: ViewHints::new(&meta.groups, meta.num_root_pages, ns),
             groups_cpu: meta.groups,
             page_states: meta.page_states,
             page_dependencies: meta.page_dependencies,
@@ -589,6 +656,7 @@ impl GeometryStreamingSystem {
         req_page: u32,
         prio: u16,
         cur_tl: u64,
+        limit: u32,
     ) {
         // `(page, prio, deps_expanded)`: parents are expanded and submitted before their children.
         let mut stack: Vec<(u32, u16, bool)> = vec![(req_page, prio, false)];
@@ -623,7 +691,11 @@ impl GeometryStreamingSystem {
                 let st = asset.page_states[p_idx as usize];
                 let nr = asset.num_root_pages;
                 stack.push((p_idx, p_prio, true));
-                let parent_prio = if p_prio < Self::MAIN_PRIORITY {
+                let parent_prio = if p_prio == Self::MAIN_PRIORITY {
+                    // Predicted reads keep the lowest main-view priority even
+                    // for deep chains. Logical page order installs parents first.
+                    p_prio
+                } else if p_prio < Self::MAIN_PRIORITY {
                     (p_prio + 1).min(Self::MAIN_PRIORITY - 1)
                 } else {
                     p_prio.saturating_add(1)
@@ -646,7 +718,9 @@ impl GeometryStreamingSystem {
             } else {
                 Self::MAX_PENDING_PAGES
             };
-            if self.io_in_flight + (self.ready_stream_pages.len() as u32) >= pending_limit {
+            if self.io_in_flight + (self.ready_stream_pages.len() as u32)
+                >= pending_limit.min(limit)
+            {
                 continue;
             }
             let st = asset.page_states[p_idx as usize];
@@ -855,6 +929,46 @@ impl GeometryStreamingSystem {
         }
     }
 
+    pub(crate) fn hint_view(&mut self, aid: u32, pixels_per_unit: f32) {
+        if let Some(Some(asset)) = self.assets.get_mut(aid as usize) {
+            asset.hints.pixels_per_unit = asset.hints.pixels_per_unit.max(pixels_per_unit);
+        }
+    }
+
+    fn prefetch_view(&mut self, cur_tl: u64, installs: usize) {
+        self.stats.prefetched_pages = 0;
+        let mut requested = Vec::new();
+        for (aid, slot) in self.assets.iter_mut().enumerate() {
+            if let Some(a) = slot {
+                a.hints.collect(
+                    aid as u32,
+                    &a.stream_to_phys,
+                    &a.stream_pending_io,
+                    a.num_root_pages,
+                    &mut requested,
+                );
+            }
+        }
+        if installs == 0 || requested.is_empty() {
+            return;
+        }
+        // Interleave coarse pages across assets. GPU requests already entered
+        // the queue and retain higher priority. Leave half the IO slots free.
+        requested.sort_unstable();
+        let before = self.io_in_flight + self.ready_stream_pages.len() as u32;
+        let limit =
+            (Self::MAX_PENDING_PAGES / 2).min(before.saturating_add(installs.min(32) as u32));
+        for (index, aid) in requested {
+            if self.io_in_flight + self.ready_stream_pages.len() as u32 >= limit {
+                break;
+            }
+            let page = self.assets[aid as usize].as_ref().unwrap().num_root_pages + index;
+            self.request_streaming_page_with_parents(aid, page, Self::MAIN_PRIORITY, cur_tl, limit);
+        }
+        self.stats.prefetched_pages =
+            self.io_in_flight + self.ready_stream_pages.len() as u32 - before;
+    }
+
     /// Process retired `N - 2` GPU page requests + LRU active-use bitmask, poll `DiskIoService`,
     /// run `FFixupChunk` install/eviction, and emit coalesced Dedicated Transfer Queue `StagingCopyCmd`s!
     pub fn tick_streaming_and_uploads(
@@ -866,6 +980,18 @@ impl GeometryStreamingSystem {
         completed_tl: u64,
         budgets: PageBudgets,
     ) -> Result<Vec<StagingCopyCmd>> {
+        self.request_view_pages(feedback_requests, used_bits, cur_tl, budgets);
+        self.install_ready_pages(staging, cur_tl, completed_tl, budgets)
+    }
+
+    /// Start asynchronous reads before view, table and texture uploads.
+    pub(crate) fn request_view_pages(
+        &mut self,
+        feedback_requests: &[(u32, u32)],
+        used_bits: &[u32],
+        cur_tl: u64,
+        budgets: PageBudgets,
+    ) {
         self.stats.pages_uploaded_this_frame = 0;
         self.stats.pages_evicted_this_frame = 0;
         self.frame_counter += 1;
@@ -914,9 +1040,29 @@ impl GeometryStreamingSystem {
                     continue;
                 }
             }
-            self.request_streaming_page_with_parents(aid, req_page, prio, cur_tl);
+            self.request_streaming_page_with_parents(
+                aid,
+                req_page,
+                prio,
+                cur_tl,
+                Self::MAX_PENDING_PAGES,
+            );
         }
 
+        // Limit speculation to unclaimed pool space. Never displace a visible
+        // page just to look ahead while the pool is under pressure.
+        let reserved = self.io_in_flight as usize + self.ready_stream_pages.len();
+        let spare = self.free_stream_slots.len().saturating_sub(reserved);
+        self.prefetch_view(cur_tl, budgets.geometry_installs.min(spare));
+    }
+
+    pub(crate) fn install_ready_pages(
+        &mut self,
+        staging: &mut StagingRingBuffer,
+        cur_tl: u64,
+        completed_tl: u64,
+        budgets: PageBudgets,
+    ) -> Result<Vec<StagingCopyCmd>> {
         // 3. Poll completed background `DiskIoService` streaming page reads!
         for comp in self.io.poll_completed(64) {
             self.io_in_flight = self.io_in_flight.saturating_sub(1);
@@ -1247,6 +1393,61 @@ mod tests {
     use engine_assets::{
         MeshFlags, bake_mesh_dag_bvh, pack_dag_into_pages, primitives, skin_foliage_mesh,
     };
+
+    #[test]
+    fn hints_are_page_scoped_and_do_not_pin_resident_pages() {
+        let group = |page: u32, error| GpuPagedClusterGroup {
+            count_and_page: (page << 16) | 1,
+            parent_error: error,
+            ..Default::default()
+        };
+        let mut hints = ViewHints::new(
+            &[
+                group(0, f32::INFINITY),
+                group(1, 0.5),
+                group(1, 1.0),
+                group(2, 0.25),
+            ],
+            1,
+            2,
+        );
+        let mut requests = Vec::new();
+        for scale in [1., 1.5, 1.6, 1.8] {
+            hints.pixels_per_unit = scale;
+            hints.collect(7, &[None, None], &[false; 2], 1, &mut requests);
+        }
+        assert_eq!(requests, [(0, 7)]);
+        hints.pixels_per_unit = 9.;
+        hints.collect(7, &[None, None], &[false; 2], 1, &mut requests);
+        assert_eq!(requests, [(0, 7), (1, 7)]);
+        hints.collect(7, &[None, None], &[false; 2], 1, &mut requests);
+        hints.pixels_per_unit = 9.;
+        hints.collect(7, &[Some(0), None], &[false, true], 1, &mut requests);
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn prefetch_uses_dependency_budget_without_gpu_feedback() -> Result<()> {
+        let mesh = primitives::uv_sphere(64, 48);
+        let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
+        let meta = pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
+        assert!(meta.num_streaming_pages >= 2);
+        let device = VulkanDevice::new(false)?;
+        let mut system = GeometryStreamingSystem::new(device.clone())?;
+        let (aid, _, _) = system.register_asset("projection", meta)?.unwrap();
+        let mut ring = StagingRingBuffer::new(device, 4 << 20)?;
+        system.hint_view(aid, 1e6);
+        let budgets = PageBudgets {
+            geometry_installs: 1,
+            ..Default::default()
+        };
+        system.tick_streaming_and_uploads(&[], &[], &mut ring, 1, 0, budgets)?;
+        assert_eq!(system.stats.prefetched_pages, 1);
+        assert_eq!(system.stats.feedback_requests, 0);
+        assert_eq!(system.stats.stream_pages_resident, 1);
+        assert_eq!(system.stats.shadow_installs, 0);
+        Ok(())
+    }
 
     #[test]
     fn deferred_child_cannot_evict_its_parent_or_publish_a_partial_cut() -> Result<()> {

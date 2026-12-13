@@ -40,7 +40,7 @@ pub(super) fn run_benchmark(
         sc.chunk_size_m,
         sc.active_radius_m,
         sc.prefetch_radius_m,
-        sc.proxy_radius_m,
+        engine.world.last_streaming_stats.proxy_horizon_m,
         engine.world.last_streaming_stats.active_chunks,
         engine.world.last_streaming_stats.dormant_chunks,
         engine.world.last_streaming_stats.proxy_chunks,
@@ -90,6 +90,9 @@ pub(super) fn run_benchmark(
     let mut pages = [0_usize; 4];
     let (mut peak_rows, mut staged, mut peak_reads, mut building_frames) = (0u32, 0u64, 0u32, 0u32);
     let (mut reused, mut prepared, mut max_deferred) = (0u64, 0u64, 0u32);
+    let mut horizon = (f32::MAX, 0.0_f32);
+    let mut proxies = (u32::MAX, 0_u32);
+    let mut peak_blocks = 0;
     let mut sum_gt = 0.0f64;
     let mut sum_rt = 0.0f64;
     let mut sum_rhi = 0.0f64;
@@ -113,6 +116,7 @@ pub(super) fn run_benchmark(
     let mut sum_soft_tri_cl = 0u64;
     let mut sum_bvh_hiz_culled = 0u64;
     let mut sum_instances = 0u64;
+    let mut peak_traditional = 0;
     let mut sum_dirty_patches = 0u64;
     let mut sum_voxel_bricks = 0u64;
     let mut sum_soft_bricks = 0u64;
@@ -129,6 +133,7 @@ pub(super) fn run_benchmark(
     let mut shadow_drops = [0u64; 4];
     let mut overflow_frames = 0u32;
     let mut shadow_requests = 0u64;
+    let mut prefetched = 0u64;
     let mut shadow_installs = 0u64;
     let mut probe_failures = 0u64;
     let mut vt_probe_failures = 0u64;
@@ -241,6 +246,15 @@ pub(super) fn run_benchmark(
             *sum += value;
         }
         let stream = engine.world.last_streaming_stats;
+        horizon = (
+            horizon.0.min(stream.proxy_horizon_m),
+            horizon.1.max(stream.proxy_horizon_m),
+        );
+        proxies = (
+            proxies.0.min(stream.proxy_chunks),
+            proxies.1.max(stream.proxy_chunks),
+        );
+        peak_blocks = peak_blocks.max(engine.world.arena().used_blocks_count());
         peak_rows = peak_rows.max(stream.committed_entities);
         staged += u64::from(stream.staged_entities);
         peak_reads = peak_reads.max(stream.pending_reads);
@@ -265,6 +279,7 @@ pub(super) fn run_benchmark(
         sum_soft_tri_cl += gs.soft_tri_clusters_rendered as u64;
         sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
         sum_instances += u64::from(gs.gpu_scene_instances);
+        peak_traditional = peak_traditional.max(gs.gpu_scene_instances - gs.dag_instances_active);
         sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
         sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
         sum_soft_bricks += gs.soft_bricks_rendered as u64;
@@ -282,6 +297,7 @@ pub(super) fn run_benchmark(
             shadow_drops[i] += u64::from(gs.shadow_jobs_dropped[i]);
         }
         shadow_requests += u64::from(gs.geom_shadow_requests);
+        prefetched += u64::from(gs.geom_prefetched_pages);
         shadow_installs += u64::from(gs.geom_shadow_installs);
         probe_failures += u64::from(gs.geom_feedback_probe_failures);
         vt_probe_failures += u64::from(gs.svt_feedback_probe_failures);
@@ -301,7 +317,7 @@ pub(super) fn run_benchmark(
     let wall_s = t0.elapsed().as_secs_f64();
     let n = frames.max(1) as f64;
     println!(
-        "Geometry feedback shadow_only={shadow_requests} shadow_installs={shadow_installs} failed_probes={probe_failures} vt_failed_probes={vt_probe_failures}"
+        "Geometry feedback shadow_only={shadow_requests} shadow_installs={shadow_installs} prefetched={prefetched} failed_probes={probe_failures} vt_failed_probes={vt_probe_failures}"
     );
     println!(
         "Shadow jobs [VSM/far bricks, VSM/far tris] peaks={shadow_peaks:?} dropped={shadow_drops:?} overflow_frames={overflow_frames}"
@@ -336,6 +352,15 @@ pub(super) fn run_benchmark(
     println!(
         "Agent sets      : full/reduced/background/dormant, checked/cold/background ticks per frame {:.1?}",
         agents.map(|v| v as f64 / frames as f64)
+    );
+    println!(
+        "World proxies   : horizon {:.1}..{:.1} m | resident {}..{} cells | peak blocks {}/{}",
+        horizon.0,
+        horizon.1,
+        proxies.0,
+        proxies.1,
+        peak_blocks,
+        engine.world.arena().total_blocks()
     );
     println!(
         "World streaming : workers {} | peak reads {peak_reads} | peak rows {peak_rows}/{} | staged {staged} | unfinished build frames {building_frames}",
@@ -477,7 +502,7 @@ pub(super) fn run_benchmark(
         sw_early_z_pct,
     );
     println!(
-        "GPUScene+SVT    : DirtyPatches {:.0}/f of {:.0} live instances/f | SVT MipBias {:.2}",
+        "GPUScene+SVT    : DirtyPatches {:.0}/f of {:.0} live instances/f | peak traditional {peak_traditional} | SVT MipBias {:.2}",
         sum_dirty_patches as f64 / n,
         sum_instances as f64 / n,
         last_stream.svt_residency_mip_bias,
@@ -519,7 +544,7 @@ pub(super) fn run_benchmark(
         last_stream.vsm_pool_used
     );
     println!(
-        "Nanite Skinning : 12-Bone Hierarchical Dual-Frame Foliage {} entities | Distant Voxel Entities {} (ZERO WPO) | GPU Zero-Flatten Assemblies {} insts ({} shared part slots)",
+        "Nanite Skinning : 12-Bone Hierarchical Dual-Frame Foliage {} entities | Distant Foliage Parts {} (shared wind) | GPU Zero-Flatten Assemblies {} insts ({} shared part slots)",
         last_skel_foliage,
         last_voxel_foliage,
         last_stream.assembly_instances_active,

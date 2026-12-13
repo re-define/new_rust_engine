@@ -1,46 +1,12 @@
 use super::*;
 use engine_assets::{
-    MeshAsset, PhysicsProxyAsset, ShadingModel,
+    MeshAsset, ShadingModel,
     gltf_loader::{load_gltf_scene, load_image_texture},
-    load_clod_v2, skin_foliage_mesh_in_bounds,
+    load_clod_v2,
 };
 use engine_render_core::PcgMode;
-use engine_world::ChunkBlueprint;
-use glam::{IVec3, Mat4};
-use std::collections::BTreeMap;
-
-fn tiled(reg: &AssetRegistry, label: &str, uv: [f32; 2]) -> AssetId {
-    let mut m = primitives::unit_cube();
-    for p in &mut m.uvs {
-        p[0] *= uv[0];
-        p[1] *= uv[1];
-    }
-    reg.insert_named(label, m).id
-}
-fn solid(reg: &AssetRegistry, label: &str, size: Vec3) -> AssetId {
-    reg.insert_named(
-        label,
-        PhysicsProxyAsset {
-            name: label.into(),
-            shape: ColliderShape::Box {
-                half_extents: (size * 0.5).to_array(),
-            },
-            mass: 0.,
-            friction: 0.7,
-            restitution: 0.,
-        },
-    )
-    .id
-}
-fn bounds(m: &MeshAsset) -> (Vec3, Vec3) {
-    m.positions.iter().fold(
-        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-        |(lo, hi), &v| {
-            let p = Vec3::from_array(v);
-            (lo.min(p), hi.max(p))
-        },
-    )
-}
+use glam::Mat4;
+use scene_shared::landscape::{Cells, Tree, bounds, solid, tiled};
 pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
     let reg = engine.assets();
     let texture = |name: &str, normal: bool| {
@@ -75,32 +41,19 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
         )
         .id;
     let brass = paint(&reg, "Sunlit sandstone", [0.63, 0.49, 0.30, 1.], 0.13);
-    let bark = paint(&reg, "Cedar bark", [0.16, 0.072, 0.037, 1.], 0.);
-    let needles = paint(&reg, "Pine needles", [0.042, 0.142, 0.086, 1.], 0.);
+    let pine = Tree::load(&reg, assets, "imperial_pine", [0.042, 0.142, 0.086, 1.])?;
     let road = tiled(&reg, "Paving", [5., 12.]);
     let ground = tiled(&reg, "Valley floor", [8., 8.]);
     let cube = tiled(&reg, "Trim", [1., 1.]);
     let load = |name: &str| -> Result<MeshAsset> { Ok(load_clod_v2(&assets.join(name))?.mesh) };
-    let mut wood = load("citadel/imperial_pine_wood.clod")?;
-    let mut canopy = load("citadel/imperial_pine_canopy.clod")?;
-    let (a, b) = bounds(&wood);
-    let (c, d) = bounds(&canopy);
-    let lo = a.min(c);
-    let hi = b.max(d);
-    let radius = lo.abs().max(hi.abs());
-    let r = radius.x.hypot(radius.z);
-    for m in [&mut wood, &mut canopy] {
-        skin_foliage_mesh_in_bounds(m, lo.y, hi.y, r);
-    }
-    let pine = [
-        (reg.insert_named("Pine trunk", wood).id, bark),
-        (reg.insert_named("Pine crown", canopy).id, needles),
-    ];
     let arch = load("citadel/corinthian_arch.clod")?;
     let (amin, amax) = bounds(&arch);
     let arch = reg.insert_named("Gatehouse", arch).id;
     let rock = load("environments/boulder_01/boulder_01.clod")?;
     let (rmin, rmax) = bounds(&rock);
+    let rock_proxy = reg
+        .insert_named("Granite HLOD", scene_shared::landscape::rock_shell(&rock))
+        .id;
     let rock = reg.insert_named("Granite", rock).id;
     let crates = load_gltf_scene(
         &reg,
@@ -109,29 +62,15 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
         ShadingModel::Pbr,
     )?;
     let tags = T::VISIBLE | T::SPATIALLY_LOADED | T::CAST_SHADOW;
-    let mut cells = BTreeMap::<(i32, i32), ChunkBlueprint>::new();
     let size = engine.world().config().chunk_size_m;
-    let mut add = |row: EntitySpawnDesc, far: bool| {
-        let c = engine_world::streaming::chunk_coord(row.world_position, size);
-        let bp = cells.entry((c.z, c.x)).or_insert_with(|| ChunkBlueprint {
-            coord: IVec3::new(c.x, 0, c.z),
-            ..Default::default()
-        });
-        if far {
-            let mut proxy = row.clone();
-            proxy.tags = T::VISIBLE | T::HLOD_PROXY | T::SPATIALLY_LOADED | T::CAST_SHADOW;
-            proxy.physics_proxy = AssetId::INVALID;
-            bp.proxy_entities.push(proxy);
-        }
-        bp.detail_entities.push(row);
-    };
+    let mut cells = Cells::new(size);
     let pattern: Option<&dyn engine_procgen::PointPattern> =
         match engine.render_config().options.pcg {
             PcgMode::Scatter => Some(&engine_procgen::Scatter),
             PcgMode::Grid => Some(&engine_procgen::Grid),
             PcgMode::Off => None,
         };
-    let mut rng = super::random::Lcg::new(711);
+    let mut rng = scene_shared::Lcg::new(711);
     let road_size = Vec3::new(12., 0.32, size);
     let deck = solid(&reg, "Deck collision", road_size);
     let piece = |p: Vec3, scale: Vec3, mesh, material| EntitySpawnDesc {
@@ -144,7 +83,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
     };
     for z in -8..16 {
         let cz = (z as f32 + 0.5) * size;
-        add(
+        cells.add(
             EntitySpawnDesc {
                 tags: tags | T::PHYSICS_CAPABLE | T::STATIC_COLLIDER,
                 physics_proxy: deck,
@@ -153,7 +92,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
             true,
         );
         for k in [-1., 1.] {
-            add(
+            cells.add(
                 piece(
                     Vec3::new(k * 5.8, 0.048, cz),
                     Vec3::new(0.32, 0.1, size),
@@ -165,7 +104,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
         }
         if z % 2 == 0 {
             let s = 16. / (amax.x - amin.x).max(0.01);
-            add(
+            cells.add(
                 EntitySpawnDesc {
                     tags: tags | T::CLUSTER_LOD,
                     ..piece(
@@ -180,7 +119,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
         }
         for x in -5..5 {
             let cx = (x as f32 + 0.5) * size;
-            add(
+            cells.add(
                 piece(
                     Vec3::new(cx, -0.52, cz),
                     Vec3::new(size, 0.8, size),
@@ -203,7 +142,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
                     if i % 5 == 1 {
                         let s =
                             (rng.range(1.2, 3.3) + px.abs() * 0.07) / (rmax.y - rmin.y).max(0.05);
-                        add(
+                        cells.add_with_proxy(
                             EntitySpawnDesc {
                                 rotation: rot,
                                 tags: tags | T::CLUSTER_LOD,
@@ -214,25 +153,15 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
                                     stone,
                                 )
                             },
-                            true,
+                            Some(rock_proxy),
                         );
                     } else {
-                        let s = rng.range(5., 14.) / (hi.y - lo.y).max(0.05);
-                        for (mesh, mat) in pine {
-                            add(
-                                EntitySpawnDesc {
-                                    rotation: rot,
-                                    tags: tags | T::WIND_ANIMATED | T::CLUSTER_LOD,
-                                    ..piece(
-                                        Vec3::new(px, -lo.y * s - 0.22, pz),
-                                        Vec3::splat(s),
-                                        mesh,
-                                        mat,
-                                    )
-                                },
-                                false,
-                            );
-                        }
+                        pine.plant(
+                            &mut cells,
+                            Vec3::new(px, -0.22, pz),
+                            rng.range(5., 14.),
+                            rot,
+                        );
                     }
                 }
             }
@@ -246,7 +175,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
                 )) * Mat4::from_rotation_y(rng.range(-0.48, 0.48));
                 for part in &crates.instances {
                     let (s, q, t) = (base * part.transform).to_scale_rotation_translation();
-                    add(
+                    cells.add(
                         EntitySpawnDesc {
                             rotation: q,
                             ..piece(t, s, part.mesh.id, part.material.id)
@@ -260,7 +189,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
     for (z, h, d) in super::traffic::GATES {
         let scale = Vec3::new(10., h, d);
         let proxy = solid(&reg, &format!("Parapet {z}"), scale);
-        add(
+        cells.add(
             EntitySpawnDesc {
                 physics_proxy: proxy,
                 tags: T::SPATIALLY_LOADED | T::PHYSICS_CAPABLE | T::STATIC_COLLIDER,
@@ -272,7 +201,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
         // Keep the collision volume intact. Stone and trim have distinct exterior surfaces.
         let trim = 0.07;
         let wall = h - trim;
-        add(
+        cells.add(
             piece(
                 Vec3::new(0., wall * 0.5, z),
                 Vec3::new(10., wall, d),
@@ -281,7 +210,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
             ),
             false,
         );
-        add(
+        cells.add(
             piece(
                 Vec3::new(0., h - trim * 0.5, z),
                 Vec3::new(10.04, trim, d + 0.08),
@@ -291,8 +220,6 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
             false,
         );
     }
-    for bp in cells.into_values() {
-        engine.world().register_chunk_blueprint(bp);
-    }
+    cells.publish(engine.world());
     Ok(())
 }

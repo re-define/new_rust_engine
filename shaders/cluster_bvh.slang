@@ -1,7 +1,6 @@
 // Stage 1: Universal Multi-Level 8-Way Indirect BVH Traversal + Node-Level Two-Pass Hi-Z Occlusion
 // + Crack-Free Watertight Unified Tri+Voxel DAG Cut (`cluster_bvh.slang`)!
-// - Zero per-category error fudge factors (accurate voxel error `1.15 * voxel_size` baked in NDAG v9!)
-// - Zero fake `.pages` residency checks!
+// The same screen-space cut evaluates triangle and voxel errors baked into each group.
 import common;
 
 struct ClusterBvhPush {

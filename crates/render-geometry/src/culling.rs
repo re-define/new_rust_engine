@@ -102,7 +102,7 @@ impl Geometry<'_> {
         );
     }
     fn error_threshold(&self) -> f32 {
-        1.65 * self.scene.geometry_error_scale
+        engine_render_core::GeometryStreamingSystem::BASE_ERROR_PX * self.scene.geometry_error_scale
     }
 
     pub(super) fn traverse(&mut self, phase: Phase) -> Result<()> {

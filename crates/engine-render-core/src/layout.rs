@@ -1,4 +1,8 @@
 //! Constants consumed by both device allocations and the Slang build.
+// Traditional visibility has 30 payload bits. Direct entries carry the
+// GPUScene index. Wide entries use one pass bit and a compacted draw slot.
+pub const VIS_DIRECT_PRIM_BITS: u32 = 13;
+pub const VIS_INDEXED_PRIM_BITS: u32 = 16;
 pub const LIGHT_GRID: [u32; 3] = [16, 10, 24];
 pub const MAX_LIGHTS: u32 = 512;
 pub const LIGHT_CELL_WORDS: u32 = MAX_LIGHTS + 1;

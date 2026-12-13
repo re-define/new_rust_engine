@@ -216,7 +216,17 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
         &cel,
         [0.; 2],
     );
-    let mut step = |limit| -> Result<_> {
+    let next = make_camera(
+        scene.camera(),
+        scene.sample_camera(0.57),
+        run.size,
+        run.size,
+        0.,
+        &cel,
+        [0.; 2],
+    );
+    let mut step = |limit, away| -> Result<_> {
+        let cam = if away { &next } else { &cam };
         engine.render_config.page_budgets.shadow_job_limit = limit;
         Ok(engine
             .step_frame(cam.clone(), 0., true, None, cel.phase)?
@@ -225,16 +235,25 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
     };
     // Warm up the static depth cache. Measure the split instead of hardcoding
     // asset-dependent cluster counts. Feedback arrives after frame retirement.
-    let mut stats = step(u32::MAX)?;
+    let mut stats = step(u32::MAX, false)?;
     for _ in 0..32 {
-        stats = step(u32::MAX)?;
+        stats = step(u32::MAX, false)?;
+    }
+    assert!(!stats.shadow_retried && stats.vsm_cache_hits > 0);
+    // A fully cached stationary view can have no near work. Force a cold
+    // redraw of both views before measuring the split, so the other queue
+    // actually has a nonempty draw to protect during the isolated retry.
+    for _ in 0..8 {
+        stats = step(1, true)?;
     }
     let [nb, fb, nt, ft] = stats.shadow_jobs;
+    assert!(nt > 0 && ft > 0 && stats.shadow_retried);
     let limit = nb.max(nt).midpoint(fb.max(ft));
     let mut isolated = false;
     for _ in 0..12 {
-        let s = step(limit)?;
-        if !s.shadow_retried {
+        let s = step(limit, true)?;
+        // Reject feedback belonging to the previous forced-overload frames.
+        if s.shadow_job_limits != [limit; 2] || !s.shadow_retried {
             continue;
         }
         let [nb, fb, nt, ft] = s.shadow_jobs;
@@ -255,8 +274,9 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
         stats.shadow_jobs
     );
     for _ in 0..8 {
-        stats = step(1)?;
+        stats = step(1, false)?;
     }
+    assert_eq!(stats.shadow_job_limits, [1; 2]);
     assert!(stats.shadow_jobs_dropped[2] > 0 && stats.shadow_jobs_dropped[3] > 0);
     assert_eq!(
         (stats.shadow_near_clusters, stats.shadow_far_clusters),
@@ -266,7 +286,7 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
     // missing pages have been redrawn. Check the redraw and reuse separately.
     let mut rebuilt = false;
     for _ in 0..12 {
-        stats = step(u32::MAX)?;
+        stats = step(u32::MAX, false)?;
         if !stats.shadow_retried && stats.shadow_near_clusters > 0 && stats.shadow_far_clusters > 0
         {
             assert_eq!(stats.shadow_jobs[2], stats.shadow_near_clusters);
@@ -568,5 +588,141 @@ fn vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload() -> Resu
         "VSM warm hits {} | compacted 3 to 2 slots, no dirty pages | replacement updated {updates}",
         before.vsm_cache_hits
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Greenreach assets"]
+fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Result<()> {
+    use engine_render_core::{RenderOptions, ShadowMode};
+    use engine_runtime::AgentActivity;
+    use engine_world::ChunkResidency;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let package = packages::catalog()?.open(root.join("scenes/greenreach"))?;
+    let run = packages::StudioRun {
+        size: [640, 360],
+        npcs: package.default_npcs(),
+        render: RenderOptions {
+            shadow: ShadowMode::Vsm,
+            ..Default::default()
+        },
+    };
+    let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), run)?;
+    let (base, focus) = package.sample_camera(0.);
+    let cel = clock.publish_daylight(&mut engine.world, None, false, 0.);
+    let low = engine.world.update_streaming(base)?;
+    let cfg = engine.world.config();
+    let mut proxy_counts = vec![];
+    let mut proxy_layers = Vec::new();
+    let mut peak = 0;
+    let mut start = None;
+    let mut end = None;
+    for eye in [base, base + glam::DVec3::Y * 152., base] {
+        let cam = make_camera(
+            package.camera(),
+            (eye, focus),
+            run.size,
+            run.size,
+            0.,
+            &cel,
+            [0.; 2],
+        );
+        for _ in 0..48 {
+            let out = engine.step_frame(cam.clone(), 1. / 60., false, None, cel.phase)?;
+            let stats = engine.world.last_streaming_stats;
+            assert!(stats.committed_entities as usize <= cfg.max_spawns_per_frame);
+            assert_eq!(stats.active_chunks, low.active_chunks);
+            assert_eq!(stats.dormant_chunks, low.dormant_chunks);
+            peak = peak.max(stats.deferred_transitions);
+            assert_eq!(out.metrics.gpu_stream.shadow_jobs_dropped, [0; 4]);
+            assert!(engine.npcs().all(|a| a.mover.state.position.y.abs() < 0.2));
+            let pos = engine.npcs().next().unwrap().mover.state.position;
+            start.get_or_insert(pos);
+            end = Some(pos);
+        }
+        let stats = engine.world.last_streaming_stats;
+        assert_eq!(stats.deferred_transitions, 0);
+        assert_eq!(
+            engine
+                .world
+                .query::<AgentActivity>()
+                .filter(|(_, a)| a.active)
+                .count(),
+            run.npcs
+        );
+        let summary = engine.world.chunk_grid_summary();
+        let layer: Vec<_> = summary
+            .into_iter()
+            .filter(|(_, state, _, _)| *state == ChunkResidency::ProxyOnly)
+            .map(|(coord, _, rows, _)| (coord, rows))
+            .collect();
+        let proxy_rows: u32 = layer.iter().map(|e| e.1).sum();
+        proxy_counts.push((stats.proxy_chunks, proxy_rows));
+        proxy_layers.push(layer);
+    }
+    assert!(peak > 0);
+    assert!(proxy_counts[1].0 > proxy_counts[0].0 * 2);
+    assert!(proxy_counts[2].0 < proxy_counts[1].0 / 2);
+    // Density varies across a forest. Check every retained cell and its row
+    // count against the high view, including the exit hysteresis on descent.
+    for (idx, extra) in [(0, 0.), (2, cfg.ring_hysteresis_m)] {
+        let expected: Vec<_> = proxy_layers[1]
+            .iter()
+            .copied()
+            .filter(|(c, _)| {
+                let x = (f64::from(c.x) + 0.5) * f64::from(cfg.chunk_size_m) - base.x;
+                let z = (f64::from(c.z) + 0.5) * f64::from(cfg.chunk_size_m) - base.z;
+                x.hypot(z) <= f64::from(cfg.proxy_radius_m + extra)
+            })
+            .collect();
+        assert_eq!(proxy_layers[idx], expected);
+    }
+    assert!(start.unwrap().distance(end.unwrap()) > 2.);
+    println!(
+        "Greenreach proxy (cells,rows) {proxy_counts:?} active={} dormant={} agents={} peak backlog={peak}",
+        low.active_chunks, low.dormant_chunks, run.npcs
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Greenreach assets"]
+fn greenreach_dense_forest_and_crowd_exceed_legacy_visibility_slots() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let package = packages::catalog()?.open(root.join("scenes/greenreach"))?;
+    let run = packages::StudioRun {
+        size: [960, 540],
+        // The shared forest DAG no longer contributes traditional slots.
+        // Keep the wide visibility test above 8192 with actor meshes.
+        npcs: 1800,
+        render: Default::default(),
+    };
+    let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), run)?;
+    let cel = clock.publish_daylight(&mut engine.world, None, false, 0.);
+    let mut peak = 0;
+    // Fly over the bridge as the proxy horizon fills. Slots include culled
+    // members of earlier batches, even when the view contains few actors.
+    for i in 0..72 {
+        let cam = make_camera(
+            package.camera(),
+            package.sample_camera(0.51 + i as f32 / 600.),
+            run.size,
+            run.size,
+            0.,
+            &cel,
+            [0.; 2],
+        );
+        let out = engine.step_frame(cam, 1. / 60., i == 71, None, cel.phase)?;
+        let gs = out.metrics.gpu_stream;
+        peak = peak.max(gs.gpu_scene_instances - gs.dag_instances_active);
+        if i == 71 {
+            assert_eq!(
+                out.rgba8.unwrap().len(),
+                (run.size[0] * run.size[1] * 4) as usize
+            );
+        }
+    }
+    assert!(peak > 8192, "only {peak} traditional instances");
+    println!("Greenreach peak traditional instances {peak}");
     Ok(())
 }

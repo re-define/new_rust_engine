@@ -45,6 +45,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.shadow_far_clusters = ca[cluster_args::STAT_SHADOW_FAR_CLUSTERS];
     st.shadow_bricks = ca[cluster_args::STAT_SHADOW_BRICKS];
     st.shadow_jobs = gpu_fb.shadow_jobs();
+    st.shadow_job_limits = [gpu_fb.raw[15], gpu_fb.raw[16]];
     if gpu_fb.raw[14] != 0 && !st.shadow_retried {
         eprintln!(
             "Shadow budget exceeded, retrying with root geometry. Demand {:?}",
@@ -94,6 +95,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.geom_total_pages_streamed = gs.total_pages_streamed_in;
     st.geom_total_pages_evicted = gs.total_pages_evicted;
     st.geom_feedback_requests = gs.feedback_requests;
+    st.geom_prefetched_pages = gs.prefetched_pages;
     st.geom_shadow_requests = gs.shadow_requests;
     st.geom_shadow_installs = gs.shadow_installs;
     st.geom_feedback_probe_failures = gpu_scene.geom_feedback_probe_failures;

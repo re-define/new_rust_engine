@@ -12,6 +12,7 @@ pub type StudioScene = ScenePackage<SceneClock>;
 pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
     let mut registry = SceneRegistry::default();
     scene_highpass::register(&mut registry)?;
+    scene_greenreach::register(&mut registry)?;
     Ok(registry)
 }
 
@@ -91,15 +92,16 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes");
         let registry = catalog()?;
         let discovered = registry.discover(&root)?;
-        let name = "highpass";
-        let directory = root.join(name);
-        assert!(discovered.iter().any(|p| p.directory() == directory));
-        let package = registry.open(resolve_scene(&root, name))?;
-        let direct = registry.open(directory.join("scene.json"))?;
-        assert_eq!(direct.label(), package.label());
-        for i in 0..=100 {
-            let (eye, target) = package.sample_camera(i as f32 / 100.0);
-            assert!(eye.is_finite() && target.is_finite() && eye.distance(target) > 0.001);
+        for name in ["highpass", "greenreach"] {
+            let directory = root.join(name);
+            assert!(discovered.iter().any(|p| p.directory() == directory));
+            let package = registry.open(resolve_scene(&root, name))?;
+            let direct = registry.open(directory.join("scene.json"))?;
+            assert_eq!(direct.label(), package.label());
+            for i in 0..=100 {
+                let (eye, target) = package.sample_camera(i as f32 / 100.0);
+                assert!(eye.is_finite() && target.is_finite() && eye.distance(target) > 0.001);
+            }
         }
         assert!(
             registry

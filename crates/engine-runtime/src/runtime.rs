@@ -645,6 +645,7 @@ impl EngineRuntime {
                 active_chunks: stream_stats.active_chunks,
                 dormant_chunks: stream_stats.dormant_chunks,
                 proxy_chunks: stream_stats.proxy_chunks,
+                proxy_horizon_m: stream_stats.proxy_horizon_m,
                 unloaded_chunks: stream_stats.unloaded_blueprints,
                 chunk_size_m: self.world.config().chunk_size_m,
                 camera_chunk: [cam_cc.x, cam_cc.z],

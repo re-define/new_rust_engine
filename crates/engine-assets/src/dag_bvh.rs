@@ -26,10 +26,12 @@
 //!      `quantize_weights_u8`), per-brick dominant `bone_index` (across all 12 foliage bones), AND
 //!      exact local AABB `(box_center, box_extent)` + BVH subtree `bone_mask` for GPU `SkinClusterBounds`!
 
+mod projection;
 use crate::sggx::{Sggx, quantize_weights_u8};
 use crate::types::MeshAsset;
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
+use projection::Projection;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
@@ -131,11 +133,11 @@ const _: () = assert!(std::mem::size_of::<GpuVoxelBrick>() == 48);
 
 /// 16-byte compact occupied cell record inside a `GpuVoxelBrick` (`shaders/common.slang::GpuVoxelCell`).
 /// Carries the FULL fitted `TSGGX` Normal Distribution (`AvgNormal` + `ndf_alpha` in `packed_normal`)
-/// plus `CoverageHeap` ray coverage, volumetric AO, material class, and quantized UV!
+/// plus ray coverage, material AO, class and quantized UV.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVoxelCell {
-    /// `x`: 26-neighbor volumetric AO `[0.24..1.0]`, `y`: material class (`0`=bark, `0.5`=needle, `1.0`=frost).
+    /// `x`: authored palette AO (neutral `1.0` for regular UVs), `y`: material class (`0`=bark, `0.5`=needle, `1.0`=frost).
     pub uv_ao_cls: [f32; 2],
     /// Bits `0..23`: `snorm8x3` fitted SGGX axis `AvgNormal`, Bits `24..31`: `unorm8` SGGX `ndf_alpha` (`Color.A`)!
     pub packed_normal: u32,
@@ -1111,17 +1113,29 @@ fn hash_to_unit_f32(h: u32) -> f32 {
 
 struct MeshTriRecord {
     p: [Vec3; 3],
-    nrm: Vec3,
+    normals: [Vec3; 3],
     uvs: [Vec2; 3],
-    ao: f32,
-    cls: f32,
     bones: [f32; MAX_CLUSTER_BONE_INFLUENCES],
+}
+
+impl MeshTriRecord {
+    // Evaluate the same smooth vertex normals and UVs as the triangle path.
+    // The sign of a leaf normal affects two-sided transmission, including
+    // downward facing leaves. Never orient all faces towards world up.
+    fn sample(&self, u: f32, v: f32) -> (Vec3, Vec2) {
+        let w = (1. - u - v).max(0.);
+        let [a, b, c] = self.normals;
+        let n = (a * w + b * u + c * v).normalize_or(a);
+        let [a, b, c] = self.uvs;
+        (n, a * w + b * u + c * v)
+    }
 }
 
 /// Fast 3D CSR Spatial Acceleration Grid over the original LOD-0 mesh triangles, mirroring UE 5.7
 /// `DAG.RayTracingScene` (`Cluster.cpp:1767, 1857`): EVERY voxel DAG level (including coarse parent
 /// levels!) traces box-clipped rays directly against the exact original leaves/needles (ZERO bloat!).
 struct MeshRayGrid {
+    vertex_palette: bool,
     tris: Vec<MeshTriRecord>,
     origin: Vec3,
     cell_size: f32,
@@ -1132,7 +1146,7 @@ struct MeshRayGrid {
 }
 
 impl MeshRayGrid {
-    fn build(mesh: &MeshAsset, lod0_tris: &[[u32; 3]], mesh_min_y: f32, mesh_ext_y: f32) -> Self {
+    fn build(mesh: &MeshAsset, lod0_tris: &[[u32; 3]]) -> Self {
         let has_skin =
             mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
         let is_uv_encoded_ao = mesh
@@ -1156,17 +1170,18 @@ impl MeshRayGrid {
             let cross = (p[1] - p[0]).cross(p[2] - p[0]);
             let len = cross.length();
             let raw_n = if len > 1e-6 { cross / len } else { Vec3::Y };
-            let nrm = if raw_n.y < -0.25 { -raw_n } else { raw_n };
-
+            let normals = t.map(|i| {
+                mesh.normals
+                    .get(i as usize)
+                    .map_or(raw_n, |&n| Vec3::from(n).normalize_or(raw_n))
+            });
             let mut tri_uvs = [Vec2::ZERO; 3];
-            let mut uv_avg = Vec2::ZERO;
             let mut bones = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
             for k in 0..3 {
                 let vi = t[k] as usize;
                 if let Some(&uv) = mesh.uvs.get(vi) {
                     let v2 = Vec2::from_array(uv);
                     tri_uvs[k] = v2;
-                    uv_avg += v2 * (1.0 / 3.0);
                 }
                 if has_skin {
                     let jj = mesh.joints[vi];
@@ -1177,27 +1192,10 @@ impl MeshRayGrid {
                     }
                 }
             }
-            let centroid = (p[0] + p[1] + p[2]) * (1.0 / 3.0);
-            let h_frac = ((centroid.y - mesh_min_y) / mesh_ext_y.max(0.25)).clamp(0.0, 1.0);
-            let cls = if is_uv_encoded_ao && uv_avg.y > 0.01 && uv_avg.y <= 1.05 {
-                uv_avg.y.clamp(0.0, 1.0)
-            } else if h_frac < 0.16 {
-                0.0
-            } else {
-                0.5 + 0.35 * h_frac * h_frac
-            };
-            let ao = if is_uv_encoded_ao && uv_avg.x >= 0.22 && uv_avg.x <= 1.0 {
-                uv_avg.x
-            } else {
-                0.60 + 0.40 * h_frac
-            };
-
             tris.push(MeshTriRecord {
                 p,
-                nrm,
+                normals,
                 uvs: tri_uvs,
-                ao,
-                cls,
                 bones,
             });
         }
@@ -1287,6 +1285,7 @@ impl MeshRayGrid {
         }
 
         Self {
+            vertex_palette: is_uv_encoded_ao,
             tris,
             origin,
             cell_size,
@@ -1659,16 +1658,17 @@ fn voxelize_cells_sggx_ue57(
             if let Some((ti, bu, bv)) = ray_grid.trace_ray(ray_orig, dir, ray_len) {
                 let tri = &ray_grid.tris[ti];
                 hit_count += 1;
-                ndf.add_normal(tri.nrm, 1.0);
-                avg_nrm += tri.nrm;
-                ao_sum += tri.ao;
-                cls_sum += tri.cls;
+                let (normal, uv) = tri.sample(bu, bv);
+                ndf.add_normal(normal, 1.0);
+                avg_nrm += normal;
+                rep_uv = uv;
+                if ray_grid.vertex_palette {
+                    ao_sum += uv.x.clamp(0.22, 1.);
+                    cls_sum += uv.y.clamp(0., 1.);
+                }
                 for (sum, &vote) in bone_votes.iter_mut().zip(&tri.bones) {
                     *sum += vote;
                 }
-                // Exact UE `Cluster.cpp:1961-1968`: discrete exact barycentric UV from hit triangle!
-                let bw = (1.0 - bu - bv).max(0.0);
-                rep_uv = tri.uvs[0] * bw + tri.uvs[1] * bu + tri.uvs[2] * bv;
             }
         }
 
@@ -1710,8 +1710,16 @@ fn voxelize_cells_sggx_ue57(
                 },
                 coverage,
                 uv: rep_uv,
-                ao: (ao_sum * inv_hits).clamp(0.24, 1.0),
-                cls: (cls_sum * inv_hits).clamp(0.0, 1.0),
+                ao: if ray_grid.vertex_palette {
+                    ao_sum * inv_hits
+                } else {
+                    1.
+                },
+                cls: if ray_grid.vertex_palette {
+                    cls_sum * inv_hits
+                } else {
+                    0.5
+                },
                 bone_votes,
             },
         );
@@ -1727,7 +1735,8 @@ fn voxelize_cells_sggx_ue57(
         let ti = ray_grid.nearest_tri_in_cell(fallback_pt);
         let tri = &ray_grid.tris[ti];
         let mut ndf = Sggx::ZERO;
-        ndf.add_normal(tri.nrm, 1.0);
+        let (normal, uv) = tri.sample(1. / 3., 1. / 3.);
+        ndf.add_normal(normal, 1.0);
         grid.insert(
             fg,
             DagVoxel {
@@ -1738,11 +1747,19 @@ fn voxelize_cells_sggx_ue57(
                 ),
                 size: vs,
                 ndf,
-                avg_nrm_dir: tri.nrm,
+                avg_nrm_dir: normal,
                 coverage: 0.25,
-                uv: (tri.uvs[0] + tri.uvs[1] + tri.uvs[2]) * (1.0 / 3.0),
-                ao: tri.ao.clamp(0.24, 1.0),
-                cls: tri.cls.clamp(0.0, 1.0),
+                uv,
+                ao: if ray_grid.vertex_palette {
+                    uv.x.clamp(0.22, 1.)
+                } else {
+                    1.
+                },
+                cls: if ray_grid.vertex_palette {
+                    uv.y.clamp(0., 1.)
+                } else {
+                    0.5
+                },
                 bone_votes: tri.bones,
             },
         );
@@ -1973,21 +1990,8 @@ fn pack_voxels_into_clusters(
                     exposed |= 1u32 << f;
                 }
             }
-            let mut occ26 = 0u32;
-            for dz in -1..=1 {
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if dx == 0 && dy == 0 && dz == 0 {
-                            continue;
-                        }
-                        if grid.contains_key(&[g[0] + dx, g[1] + dy, g[2] + dz]) {
-                            occ26 += 1;
-                        }
-                    }
-                }
-            }
-            let vol_ao = (1.0 - (occ26 as f32 / 26.0) * 0.58).clamp(0.26, 1.0);
-            let final_ao = (vol_ao * 0.55 + v.ao * 0.45).clamp(0.24, 1.0);
+            // Preserve authored AO. Neighbour occupancy changes with LOD
+            // and must not independently darken the voxel representation.
 
             // Fit official UE isotropic SGGX NDF (`Cluster.cpp:1998`)!
             let (mut sggx_axis, sggx_alpha) = v.ndf.fit_isotropic();
@@ -2003,7 +2007,7 @@ fn pack_voxels_into_clusters(
             let packed_meta = exp6 | (cov_u8 << 6) | (uv_u9 << 14) | (uv_v9 << 23);
 
             brick_cells.push(GpuVoxelCell {
-                uv_ao_cls: [final_ao, v.cls],
+                uv_ao_cls: [v.ao, v.cls],
                 packed_normal: pack_normal_and_sggx(sggx_axis, ndf_code),
                 exposed_mask: packed_meta,
             });
@@ -2312,7 +2316,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
     // Build per-mesh LOD-0 CSR Ray-Tracing Grid once for voxel-fallback meshes (exact UE `DAG.RayTracingScene`!)
     // so BOTH fine and coarse voxel DAG levels measure true micro-geometry coverage directly against LOD-0 triangles!
     let foliage_ray_grid = if allow_voxels && tri_total >= 48 {
-        Some(MeshRayGrid::build(mesh, &lod0_tris, mesh_min_y, mesh_ext_y))
+        Some(MeshRayGrid::build(mesh, &lod0_tris))
     } else {
         None
     };
@@ -2456,17 +2460,17 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                             &boundary_verts,
                             target,
                         );
-                        if st.len() * 5 <= combined_tris.len() * 4 {
+                        if !st.is_empty() && st.len() * 5 <= combined_tris.len() * 4 {
                             qem_tris = st;
                             qem_step_err = se;
                             qem_ok = true;
                         }
                     }
 
-                    // Compute UE `ClusterDAG.cpp:475` candidate `VoxelSize` for foliage groups!
-                    let mut choose_voxelize = false;
-                    let mut cand_voxel_size = 0.16f32;
-                    let mut target_voxels = 48usize;
+                    // Compare candidate cuts in the same local-space units.
+                    let mut voxel_candidate = None;
+                    let mut qem_error = (g_max_err + qem_step_err.max(g_sphere[3] * 0.008))
+                        .max(g_max_err * 1.35 + mesh_ext_y * 0.001);
                     if allow_voxels && tri_total >= 48 {
                         let mut group_area = 0.0f32;
                         for &t in &combined_tris {
@@ -2475,29 +2479,15 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                             let p2 = Vec3::from_array(mesh.positions[t[2] as usize]);
                             group_area += (p1 - p0).cross(p2 - p0).length() * 0.5;
                         }
-                        target_voxels = ((combined_tris.len() * 2) / 5).clamp(24, 128);
+                        let target_voxels = ((combined_tris.len() * 2) / 5).clamp(24, 128);
                         // Scale-invariant UE 5.7 `ClusterDAG.cpp:1498` voxel size relative to mesh height (`mesh_ext_y`):
                         let min_vs = (mesh_ext_y * 0.008).max(0.006);
                         let max_init_vs = (mesh_ext_y * 0.055).max(0.028);
-                        cand_voxel_size = (0.75 * (group_area / target_voxels as f32).sqrt())
+                        let cand_voxel_size = (0.75 * (group_area / target_voxels as f32).sqrt())
                             .max(g_max_err * 0.92)
                             .max((g_sphere[3] * 0.032).max(min_vs))
                             .min(max_init_vs);
-                        // Official UE competition: switch this cluster group to Voxels when QEM can't
-                        // simplify cleanly, when QEM error exceeds `VoxelSize`, or once past LOD 1!
-                        let qem_new_err =
-                            (g_max_err + qem_step_err).max(g_max_err * 1.35 + mesh_ext_y * 0.001);
-                        choose_voxelize = !qem_ok
-                            || (lod_level >= 1
-                                && (cand_voxel_size < qem_new_err * 1.5 || lod_level >= 2))
-                            || cur_level_cluster_ids.len() <= 2;
-                    }
-
-                    if choose_voxelize {
-                        // Convert this cluster group directly into SGGX Voxel Cluster(s) INSIDE the DAG!
-                        let ray_grid = foliage_ray_grid
-                            .as_ref()
-                            .expect("foliage_ray_grid built for foliage meshes");
+                        let ray_grid = foliage_ray_grid.as_ref().expect("voxel ray grid");
                         let (vgrid, extra_vox) = voxelize_group_triangles_sggx(
                             mesh,
                             ray_grid,
@@ -2505,6 +2495,29 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                             cand_voxel_size,
                             target_voxels,
                         );
+                        let project = || Projection::new(g_aabb, cand_voxel_size);
+                        let source = project().triangles(mesh, &combined_tris);
+                        let loss = source.error(&project().cells(vgrid.values()), cand_voxel_size);
+                        let voxel_error = (g_max_err * 1.22 + mesh_ext_y * 0.0012)
+                            .max((0.90 * cand_voxel_size).hypot(loss))
+                            .max(g_sphere[3] * 0.012);
+                        if qem_ok {
+                            qem_error += source
+                                .error(&project().triangles(mesh, &qem_tris), cand_voxel_size);
+                        }
+                        // Retain the lower-error cut. Terminal groups must still
+                        // produce a finite voxel root for a voxel-enabled DAG.
+                        if !vgrid.is_empty()
+                            && (!qem_ok
+                                || voxel_error <= qem_error
+                                || cur_level_cluster_ids.len() <= 2)
+                        {
+                            voxel_candidate =
+                                Some((cand_voxel_size, vgrid, extra_vox, voxel_error));
+                        }
+                    }
+
+                    if let Some((cand_voxel_size, vgrid, extra_vox, new_err)) = voxel_candidate {
                         let v_parts = pack_voxels_into_clusters(
                             &vgrid,
                             cand_voxel_size,
@@ -2514,11 +2527,6 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                         if !v_parts.is_empty() {
                             made_progress = true;
                             has_voxel_bricks = true;
-                            // Bake physically tight voxel quantization error (`~sqrt(3)/2 * voxel_size`)
-                            // directly into the DAG so `cluster_bvh.slang` uses ONE universal threshold!
-                            let new_err = (g_max_err * 1.22 + mesh_ext_y * 0.0012)
-                                .max(cand_voxel_size * 0.90)
-                                .max(g_sphere[3] * 0.012);
                             for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                                 parent_sphere = merge_spheres(parent_sphere, vsph);
                             }
@@ -2554,8 +2562,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                         }
                     } else if qem_ok {
                         made_progress = true;
-                        let new_err = (g_max_err + qem_step_err.max(g_sphere[3] * 0.008))
-                            .max(g_max_err * 1.35 + mesh_ext_y * 0.001);
+                        let new_err = qem_error;
                         let parent_parts = build_meshlets_from_tris(&mesh.positions, &qem_tris);
                         for &(_, psph, _, _) in &parent_parts {
                             parent_sphere = merge_spheres(parent_sphere, psph);
@@ -2615,7 +2622,12 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                     if !v_parts.is_empty() {
                         made_progress = true;
                         has_voxel_bricks = true;
-                        let new_err = (g_max_err * 1.22 + mesh_ext_y * 0.0012).max(next_vs * 0.90);
+                        let project = || Projection::new(g_aabb, next_vs);
+                        let loss = project()
+                            .cells(combined_voxels.iter())
+                            .error(&project().cells(vgrid.values()), next_vs);
+                        let new_err = (g_max_err * 1.22 + mesh_ext_y * 0.0012)
+                            .max((next_vs * 0.90).hypot(loss));
                         for &(_, _, _, _, _, vsph, _, _) in &v_parts {
                             parent_sphere = merge_spheres(parent_sphere, vsph);
                         }
@@ -2977,6 +2989,10 @@ mod tests {
         );
 
         for c in &dag.voxel_cells {
+            assert!(
+                (c.uv_ao_cls[0] - 1.0).abs() < 1e-5,
+                "ordinary UVs must preserve neutral AO at every voxel level"
+            );
             let cov_u8 = (c.exposed_mask >> 6) & 0xFF;
             let ndf_alpha_u8 = (c.packed_normal >> 24) & 0xFF;
             assert!(cov_u8 >= 40, "expected ray-traced coverage in GpuVoxelCell");

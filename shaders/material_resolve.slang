@@ -263,11 +263,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             part_slot = job.w;
         }
     } else {
-        uint trad_slot = (vis_id >> 16u) & 0x1FFFu;
-        tri_idx = vis_id & 0xFFFFu;
-        inst_idx = (pass_bit == 0u)
-            ? ((uint*)vf.trad_vis_p1_bda)[trad_slot]
-            : ((uint*)vf.trad_vis_p2_bda)[trad_slot];
+        decodeTradTri(vf, vis_id, inst_idx, tri_idx);
     }
 
     GpuDrawInstance inst = ((GpuDrawInstance*)vf.instances_bda)[inst_idx];
@@ -332,7 +328,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         // Preserve world-space SGGX symmetry axis without view-flipping `wn.y` upside-down
         // (keeps altitude frost dusting & SkyLight SH irradiance seamless with Triangle meshlets!).
         wn = normalize(mul((float3x3)curr_model, local_n));
-        vox_ao = clamp(vc.uv_ao_cls.x, 0.24, 1.0);
+        vox_ao = clamp(vc.uv_ao_cls.x, 0.22, 1.0);
         vox_cls = saturate(vc.uv_ao_cls.y);
         uv = unpackVoxelUv(vc.exposed_mask);
 
@@ -620,9 +616,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             if (mat.tex_slots.x != 0xFFFFFFFFu) {
                 albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
             }
-            if (is_voxel_brick && mat.tex_slots.x == 0xFFFFFFFFu) {
-                albedo *= vox_ao;
-            }
+            // AO comes from the same authored material on either side of the cut.
             if (mat.tex_slots.w != 0xFFFFFFFFu) {
                 float4 orm = vtSampleLinearGrad(vf, cam, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
                 albedo *= lerp(1.0, orm.r, 0.65);

@@ -50,6 +50,7 @@ enum Step {
     SkinUpload,
     LightUpload,
     InstanceSync,
+    GeometryPrefetch,
     ViewUniforms,
     SceneTransfer,
     TextureStreaming,
@@ -112,6 +113,7 @@ impl Default for RenderSystemGraph {
             S::new("InstanceSync")
                 .after(&["SurfacePool"])
                 .reads(&[
+                    "Camera",
                     "Geometry",
                     "Transforms",
                     "Surfaces",
@@ -125,19 +127,27 @@ impl Default for RenderSystemGraph {
                     "Textures",
                     "Instances",
                     "DrawBatches",
+                    "GeometryHints",
                 ]),
             InstanceSync,
         );
         graph.add(
+            S::new("GeometryPrefetch")
+                .after(&["InstanceSync", "FeedbackReceive"])
+                .reads(&["PageRequests", "MeshTable", "GeometryHints"])
+                .writes(&["GeometryReads"]),
+            GeometryPrefetch,
+        );
+        graph.add(
             S::new("ViewUniforms")
-                .after(&["InstanceSync", "LightUpload", "FeedbackReceive"])
+                .after(&["GeometryPrefetch", "LightUpload"])
                 .reads(&["Camera", "Instances", "LightBuffer", "Counters", "Textures"])
                 .writes(&["View", "ShadowView"]),
             ViewUniforms,
         );
         graph.add(
             S::new("SceneTransfer")
-                .after(&["InstanceSync", "SkinUpload"])
+                .after(&["GeometryPrefetch", "SkinUpload"])
                 .reads(&["MeshTable", "Materials"])
                 .writes(&["SceneTables", "Staging"]),
             SceneTransfer,
@@ -152,7 +162,7 @@ impl Default for RenderSystemGraph {
         graph.add(
             S::new("GeometryStreaming")
                 .after(&["SceneTransfer", "FeedbackReceive", "ViewUniforms"])
-                .reads(&["PageRequests", "MeshTable"])
+                .reads(&["GeometryReads", "MeshTable"])
                 .writes(&["GeometryPages", "ShadowView", "Staging"]),
             GeometryStreaming,
         );
@@ -292,6 +302,12 @@ impl RenderSystemGraph {
                 SkinUpload => scene.stage_skins(slot, snapshot, staging, current, &mut copies)?,
                 LightUpload => scene.write_lights(slot, snapshot)?,
                 InstanceSync => scene.sync_instances(slot, snapshot, assets)?,
+                GeometryPrefetch => scene.geom_streaming.request_view_pages(
+                    &scene.last_geom_feedback_requests,
+                    &scene.last_geom_page_used_bits,
+                    current,
+                    config.page_budgets,
+                ),
                 ViewUniforms => {
                     scene.write_view(slot, snapshot, config, config.enable_shadows && !rays)?
                 }
@@ -308,9 +324,7 @@ impl RenderSystemGraph {
                     image_copies = images;
                 }
                 GeometryStreaming => {
-                    copies.extend(scene.geom_streaming.tick_streaming_and_uploads(
-                        &scene.last_geom_feedback_requests,
-                        &scene.last_geom_page_used_bits,
+                    copies.extend(scene.geom_streaming.install_ready_pages(
                         staging,
                         current,
                         completed,
