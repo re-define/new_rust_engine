@@ -1,5 +1,7 @@
 //! Shared policies for CPU-managed page pools. Shadow depth pages stay GPU-managed.
 use std::collections::BTreeSet;
+mod ranges;
+pub(crate) use ranges::TableRanges;
 
 pub const FEEDBACK_SLOTS: usize = 4096;
 pub const FEEDBACK_BYTES: usize = (FEEDBACK_SLOTS + 1) * 8;

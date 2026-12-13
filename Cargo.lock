@@ -736,6 +736,7 @@ dependencies = [
  "engine-runtime",
  "engine-uaf",
  "engine-ui",
+ "engine-world",
  "glam",
  "image",
  "mp4",

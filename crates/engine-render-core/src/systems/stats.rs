@@ -80,6 +80,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
         ca[mb + 4],
         ca[mb + 5],
     ];
+    st.pooled_materials = gpu_scene.pooled_material_count() as u32;
     st.virtual_textures_registered = gpu_scene.vt.len() as u32;
     let gs = gpu_scene.geom_streaming.stats;
     st.geom_root_pages_resident = gs.root_pages_resident;

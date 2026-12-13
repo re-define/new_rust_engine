@@ -19,3 +19,6 @@ raw-window-handle.workspace = true
 scene-highpass = { path = "../../scenes/highpass" }
 serde_json.workspace = true
 scene-shared = { path = "../../scenes/shared" }
+
+[dev-dependencies]
+engine-world.workspace = true

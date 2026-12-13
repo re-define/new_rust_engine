@@ -16,11 +16,11 @@ use crate::virtual_texture::VirtualTextureSystem;
 use crate::{cluster_args, shaders};
 use anyhow::Result;
 use ash::vk;
+use engine_assets::MaterialKey;
 use engine_assets::{
     AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, MeshAsset, NaniteAssemblyAsset,
     TextureUsage, is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
-use engine_assets::{MaterialKey, MaterialParameters, TextureAsset, TextureSet};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
@@ -1623,13 +1623,13 @@ pub struct GpuSceneCache {
     /// Persistent `GpuOnly` Mesh Table (`GpuMeshTableEntry[MAX_MESHES]`) replacing 3×8B BDAs per instance!
     pub mesh_table_buf: GpuBuffer,
     next_mesh_idx: u32,
-    pending_mesh_uploads: Vec<(u32, GpuMeshTableEntry)>,
+    pending_mesh_uploads: BTreeMap<u32, GpuMeshTableEntry>,
     /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 80B each)
     /// for 100% zero-flattening GPU-native Nanite Assemblies!
     pub assembly_transforms_buf: GpuBuffer,
-    asset_to_assembly_slice: HashMap<AssetId, (u32, u32, u32, u64)>,
-    assembly_parts_used: u32,
-    pending_assembly_uploads: Vec<(u32, GpuAssemblyPart)>,
+    asset_to_assembly_slice: HashMap<AssetId, assemblies::AssemblyEntry>,
+    assembly_ranges: crate::paging::TableRanges,
+    pending_assembly_uploads: BTreeMap<u32, GpuAssemblyPart>,
     pub active_assembly_instance_count: u32,
     /// Persistent `GpuOnly` GPUScene Instance Buffer (`GpuDrawInstance[MAX_INSTANCES]`, 112B each) updated via dirty-scatter!
     pub instances_gpu_buf: GpuBuffer,
@@ -1657,11 +1657,8 @@ pub struct GpuSceneCache {
     pub geom_streaming: GeometryStreamingSystem,
     /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
     pub material_table_buf: GpuBuffer,
-    asset_to_mat_slot: HashMap<MaterialKey, u32>,
-    material_textures: HashMap<MaterialKey, [AssetId; 7]>,
-    asset_revision: u64,
-    pending_mat_uploads: Vec<(u32, GpuMaterial)>,
-    material_slots_used: u32,
+    surfaces: surfaces::SurfacePool,
+    pending_mat_uploads: BTreeMap<u32, GpuMaterial>,
     pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
     /// Persistent cross-frame VSM physical page cache tags (`int4[256]`), virtual->physical mapping (`uint[320]`),
     /// dirty page worklist (`uint2[256]`), and dispatch indirect args (`uint[4]`).
@@ -2441,11 +2438,11 @@ impl GpuSceneCache {
             meshes: HashMap::new(),
             mesh_table_buf,
             next_mesh_idx: 0,
-            pending_mesh_uploads: Vec::new(),
+            pending_mesh_uploads: BTreeMap::new(),
             assembly_transforms_buf,
             asset_to_assembly_slice: HashMap::new(),
-            assembly_parts_used: 0,
-            pending_assembly_uploads: Vec::new(),
+            assembly_ranges: crate::paging::TableRanges::new(Self::MAX_ASSEMBLY_PARTS as u32),
+            pending_assembly_uploads: BTreeMap::new(),
             active_assembly_instance_count: 0,
             instances_gpu_buf,
             scene_origin: glam::DVec3::ZERO,
@@ -2467,11 +2464,8 @@ impl GpuSceneCache {
             vt,
             geom_streaming,
             material_table_buf,
-            asset_to_mat_slot: HashMap::new(),
-            material_textures: HashMap::new(),
-            asset_revision: 0,
-            pending_mat_uploads: vec![(0, default_mat)],
-            material_slots_used: 1,
+            surfaces: surfaces::SurfacePool::default(),
+            pending_mat_uploads: BTreeMap::from([(0, default_mat)]),
             frame_bufs,
             vsm_depth_buf,
             shadow_quality: Default::default(),
@@ -2559,7 +2553,7 @@ impl GpuSceneCache {
                 if allow_voxels {
                     mesh_flags |= MESH_FLAG_VOXEL_DAG;
                 }
-                self.pending_mesh_uploads.push((
+                self.pending_mesh_uploads.insert(
                     mesh_idx,
                     GpuMeshTableEntry {
                         vertex_bda: 0,
@@ -2569,7 +2563,7 @@ impl GpuSceneCache {
                         mesh_flags,
                         index_count: count,
                     },
-                ));
+                );
                 self.meshes.insert(
                     key,
                     GpuMeshBuffers {
@@ -2732,7 +2726,7 @@ impl GpuSceneCache {
         if use_u16 {
             mesh_flags |= MESH_FLAG_INDEX_U16;
         }
-        self.pending_mesh_uploads.push((
+        self.pending_mesh_uploads.insert(
             mesh_idx,
             GpuMeshTableEntry {
                 vertex_bda: v_bda,
@@ -2742,7 +2736,7 @@ impl GpuSceneCache {
                 mesh_flags,
                 index_count: count,
             },
-        ));
+        );
         self.meshes.insert(
             key,
             GpuMeshBuffers {
@@ -2760,343 +2754,6 @@ impl GpuSceneCache {
         Ok(Some(self.meshes[&key].draw_info()))
     }
 
-    #[inline]
-    pub fn assembly_parts_used(&self) -> u32 {
-        self.assembly_parts_used
-    }
-
-    /// Refresh a material slot in place for all instances, including assembly parts.
-    /// Texture backing resources are retired against the last submitted timeline.
-    pub(crate) fn refresh_material_pool(&mut self, assets: &AssetRegistry) -> Result<()> {
-        if self.asset_revision == assets.revision() {
-            return Ok(());
-        }
-        let (revision, updates) = assets.changes_since(self.asset_revision);
-        if self.asset_to_mat_slot.is_empty() {
-            self.asset_revision = revision;
-            return Ok(());
-        }
-        let mut materials = HashSet::new();
-        let mut textures = HashSet::new();
-        if let Some(updates) = &updates {
-            for change in updates {
-                if change.cast::<MaterialAsset>().is_some()
-                    || change.cast::<MaterialParameters>().is_some()
-                    || change.cast::<TextureSet>().is_some()
-                {
-                    materials.insert(change.id);
-                } else if change.cast::<TextureAsset>().is_some() {
-                    textures.insert(change.id);
-                }
-            }
-        } else {
-            textures.extend(
-                self.material_textures
-                    .values()
-                    .flatten()
-                    .filter(|id| id.is_valid())
-                    .copied(),
-            );
-        }
-        if !textures.is_empty() {
-            let retire = self
-                .device
-                .graphics_timeline_value
-                .load(std::sync::atomic::Ordering::Acquire);
-            for &id in &textures {
-                for usage in [
-                    TextureUsage::Color,
-                    TextureUsage::LutPalette,
-                    TextureUsage::LinearData,
-                    TextureUsage::NormalMap,
-                ] {
-                    self.vt.unload_texture(id, usage, retire);
-                }
-            }
-        }
-        if updates.is_none() || !materials.is_empty() || !textures.is_empty() {
-            let dirty = self
-                .asset_to_mat_slot
-                .iter()
-                .filter_map(|(&k, &slot)| {
-                    (updates.is_none()
-                        || [k.base, k.parameters, k.textures]
-                            .iter()
-                            .any(|id| materials.contains(id))
-                        || self.material_textures[&k]
-                            .iter()
-                            .any(|id| textures.contains(id)))
-                    .then_some((k, slot))
-                })
-                .collect::<Vec<_>>();
-            for (key, slot) in dirty {
-                self.upload_material(key, assets, Some(slot))?;
-            }
-        }
-        self.asset_revision = revision;
-        Ok(())
-    }
-    fn ensure_material_slot(&mut self, id: MaterialKey, assets: &AssetRegistry) -> Result<u32> {
-        if !id.base.is_valid() {
-            return Ok(0);
-        }
-        if let Some(&slot) = self.asset_to_mat_slot.get(&id) {
-            return Ok(slot);
-        }
-        self.upload_material(id, assets, None)
-    }
-    fn upload_material(
-        &mut self,
-        id: MaterialKey,
-        assets: &AssetRegistry,
-        existing_slot: Option<u32>,
-    ) -> Result<u32> {
-        let Some(m) = id.resolve(assets) else {
-            return Ok(existing_slot.unwrap_or(0));
-        };
-        self.material_textures.insert(id, m.texture_ids());
-        let albedo_vt = match m.albedo_tex {
-            Some(th) => self
-                .vt
-                .resolve_or_upload(th.id, assets, TextureUsage::Color)?,
-            None => u32::MAX,
-        };
-        let uv_lut_vt = match m.uv_lut_tex {
-            Some(th) => self
-                .vt
-                .resolve_or_upload(th.id, assets, TextureUsage::LutPalette)?,
-            None => u32::MAX,
-        };
-        let normal_vt = match m.normal_tex {
-            Some(th) => self
-                .vt
-                .resolve_or_upload(th.id, assets, TextureUsage::NormalMap)?,
-            None => u32::MAX,
-        };
-        let orm_vt = match m.orm_tex {
-            Some(th) => self
-                .vt
-                .resolve_or_upload(th.id, assets, TextureUsage::LinearData)?,
-            None => u32::MAX,
-        };
-        let detail_a_vt = match m.detail_tex_a {
-            Some(th) => self
-                .vt
-                .resolve_or_upload(th.id, assets, TextureUsage::Color)?,
-            None => u32::MAX,
-        };
-        let detail_b_vt = match m.detail_tex_b {
-            Some(th) => self
-                .vt
-                .resolve_or_upload(th.id, assets, TextureUsage::Color)?,
-            None => u32::MAX,
-        };
-        let detail_c_vt = match m.detail_tex_c {
-            Some(th) => self
-                .vt
-                .resolve_or_upload(th.id, assets, TextureUsage::Color)?,
-            None => u32::MAX,
-        };
-        let mat_slot = if let Some(s) = existing_slot {
-            s
-        } else if (self.material_slots_used as usize) < Self::MAX_MATERIALS {
-            let s = self.material_slots_used;
-            self.material_slots_used += 1;
-            self.asset_to_mat_slot.insert(id, s);
-            s
-        } else {
-            return Ok(0);
-        };
-        let encoded = encode_material_gpu(
-            &m,
-            albedo_vt,
-            uv_lut_vt,
-            normal_vt,
-            orm_vt,
-            detail_a_vt,
-            detail_b_vt,
-            detail_c_vt,
-        );
-        self.pending_mat_uploads.push((mat_slot, encoded));
-        Ok(mat_slot)
-    }
-
-    /// Upload a `NaniteAssemblyAsset` ONCE into the persistent `GpuOnly` `AssemblyTransforms` SSBO!
-    /// All instances of the same assembly share the exact same `(offset, count)` slice on GPU
-    /// (zero CPU flattening, zero duplicated part transforms or DAGs!).
-    pub fn ensure_assembly_uploaded(
-        &mut self,
-        asm_id: AssetId,
-        assets: &AssetRegistry,
-    ) -> Result<Option<(u32, u32, u32, u64)>> {
-        if let Some(&cached) = self.asset_to_assembly_slice.get(&asm_id) {
-            return Ok(Some(cached));
-        }
-        let Some(asm) = assets.get(AssetHandle::<NaniteAssemblyAsset>::new(asm_id)) else {
-            return Ok(None);
-        };
-        if asm.placements.is_empty() {
-            return Ok(None);
-        }
-
-        // Resolve every unique part mesh & material ONCE!
-        struct ResolvedPart {
-            mesh_idx: u32,
-            mat_idx: u32,
-            bounds_sphere: [f32; 4],
-            bvh_depth: u32,
-            tri_count: u64,
-        }
-        let mut resolved_parts: Vec<Option<ResolvedPart>> = Vec::with_capacity(asm.parts.len());
-        for part in &asm.parts {
-            let Some((mesh_idx, _, _, i_count, use_dag, bvh_depth)) =
-                self.ensure_mesh_uploaded(part.mesh.id, Default::default(), assets)?
-            else {
-                resolved_parts.push(None);
-                continue;
-            };
-            if !use_dag {
-                resolved_parts.push(None);
-                continue;
-            }
-            let mat_idx = self.ensure_material_slot(MaterialKey::new(part.material.id), assets)?;
-            let bounds_sphere = assets
-                .get(part.mesh)
-                .map(|m| {
-                    [
-                        m.bounds_center[0],
-                        m.bounds_center[1],
-                        m.bounds_center[2],
-                        m.bounds_radius,
-                    ]
-                })
-                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-            resolved_parts.push(Some(ResolvedPart {
-                mesh_idx,
-                mat_idx,
-                bounds_sphere,
-                bvh_depth,
-                tri_count: (i_count as u64) / 3,
-            }));
-        }
-
-        let offset = self.assembly_parts_used;
-        let mut count = 0u32;
-        let mut max_depth = 1u32;
-        let mut eff_tris = 0u64;
-        for pl in &asm.placements {
-            let Some(Some(rp)) = resolved_parts.get(pl.part_index as usize) else {
-                continue;
-            };
-            if (offset + count) as usize >= Self::MAX_ASSEMBLY_PARTS {
-                break;
-            }
-            let rows = mat4_to_rows3(pl.local_transform);
-            let gpu_part = GpuAssemblyPart {
-                local_row0: rows[0],
-                local_row1: rows[1],
-                local_row2: rows[2],
-                part_mesh_idx: rp.mesh_idx,
-                part_material_idx: rp.mat_idx,
-                parent_bone_idx: pl.bone_index,
-                tint_packed: pack_unorm8x4(pl.tint),
-                part_bounds_sphere: rp.bounds_sphere,
-            };
-            self.pending_assembly_uploads
-                .push((offset + count, gpu_part));
-            count += 1;
-            max_depth = max_depth.max(rp.bvh_depth);
-            eff_tris += rp.tri_count;
-        }
-        if count == 0 {
-            return Ok(None);
-        }
-        self.assembly_parts_used = offset + count;
-        let entry = (offset, count, max_depth, eff_tris);
-        self.asset_to_assembly_slice.insert(asm_id, entry);
-        Ok(Some(entry))
-    }
-
-    /// Stage dirty material, mesh and assembly slots for transfer.
-    pub fn drain_gpu_scene_transfers(
-        &mut self,
-        staging: &mut StagingRingBuffer,
-        cur_tl: u64,
-    ) -> Result<Vec<StagingCopyCmd>> {
-        let mut copies = Vec::new();
-        if !self.pending_mat_uploads.is_empty() {
-            // Coalesce duplicate slot writes in the same frame to prevent Transfer WAW hazards!
-            let mut latest: BTreeMap<u32, GpuMaterial> = BTreeMap::new();
-            for (slot_idx, gpu_mat) in self.pending_mat_uploads.drain(..) {
-                latest.insert(slot_idx, gpu_mat);
-            }
-            let mat_size = std::mem::size_of::<GpuMaterial>() as u64;
-            let mut remaining = Vec::new();
-            for (slot_idx, gpu_mat) in latest {
-                if let Some(alloc) = staging.allocate_and_write(bytemuck::bytes_of(&gpu_mat), 16)? {
-                    copies.push(StagingCopyCmd {
-                        src_buffer: alloc.buffer,
-                        src_offset: alloc.offset,
-                        dst_buffer: self.material_table_buf.handle,
-                        dst_offset: (slot_idx as u64) * mat_size,
-                        size: mat_size,
-                    });
-                } else {
-                    remaining.push((slot_idx, gpu_mat));
-                }
-            }
-            self.pending_mat_uploads = remaining;
-        }
-        if !self.pending_mesh_uploads.is_empty() {
-            let mut latest: BTreeMap<u32, GpuMeshTableEntry> = BTreeMap::new();
-            for (mesh_idx, entry) in self.pending_mesh_uploads.drain(..) {
-                latest.insert(mesh_idx, entry);
-            }
-            let entry_size = std::mem::size_of::<GpuMeshTableEntry>() as u64;
-            let mut remaining = Vec::new();
-            for (mesh_idx, entry) in latest {
-                if let Some(alloc) = staging.allocate_and_write(bytemuck::bytes_of(&entry), 16)? {
-                    copies.push(StagingCopyCmd {
-                        src_buffer: alloc.buffer,
-                        src_offset: alloc.offset,
-                        dst_buffer: self.mesh_table_buf.handle,
-                        dst_offset: (mesh_idx as u64) * entry_size,
-                        size: entry_size,
-                    });
-                } else {
-                    remaining.push((mesh_idx, entry));
-                }
-            }
-            self.pending_mesh_uploads = remaining;
-        }
-        if !self.pending_assembly_uploads.is_empty() {
-            let mut latest: BTreeMap<u32, GpuAssemblyPart> = BTreeMap::new();
-            for (part_slot, part) in self.pending_assembly_uploads.drain(..) {
-                latest.insert(part_slot, part);
-            }
-            let part_size = std::mem::size_of::<GpuAssemblyPart>() as u64;
-            let mut remaining = Vec::new();
-            for (part_slot, part) in latest {
-                if let Some(alloc) = staging.allocate_and_write(bytemuck::bytes_of(&part), 16)? {
-                    copies.push(StagingCopyCmd {
-                        src_buffer: alloc.buffer,
-                        src_offset: alloc.offset,
-                        dst_buffer: self.assembly_transforms_buf.handle,
-                        dst_offset: (part_slot as u64) * part_size,
-                        size: part_size,
-                    });
-                } else {
-                    remaining.push((part_slot, part));
-                }
-            }
-            self.pending_assembly_uploads = remaining;
-        }
-        if !copies.is_empty() {
-            staging.mark_submitted(cur_tl);
-        }
-        Ok(copies)
-    }
-
     /// Publish per-asset page revisions to the shadow cache for this frame.
     pub fn publish_geometry_revisions(&mut self, frame_slot: usize) -> Result<()> {
         // Only write the retired slot, after staging this frame's geometry fixups.
@@ -3107,7 +2764,10 @@ impl GpuSceneCache {
     }
 }
 
+mod assemblies;
+mod surfaces;
 mod systems;
+mod tables;
 
 #[allow(clippy::too_many_arguments)]
 fn create_graphics_pipeline(

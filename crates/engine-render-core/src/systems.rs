@@ -275,7 +275,7 @@ impl RenderSystemGraph {
                 ViewUniforms => {
                     scene.write_view(slot, snapshot, config, config.enable_shadows && !rays)?
                 }
-                SceneTransfer => copies.extend(scene.drain_gpu_scene_transfers(staging, current)?),
+                SceneTransfer => scene.stage_scene_tables(staging, current, &mut copies)?,
                 TextureStreaming => {
                     let (buffers, images) = scene.vt.tick_svt_feedback_and_uploads(
                         &scene.last_svt_requests,

@@ -353,7 +353,7 @@ pub struct VirtualTextureSystem {
     svt_page_table_cpu: Vec<u32>,
     dirty_pt_vts: BTreeSet<u32>,
     runtime_refresh: BTreeSet<u32>,
-    next_page_table_offset: u32,
+    page_ranges: crate::paging::TableRanges,
     pub stats: SvtRuntimeStats,
 }
 
@@ -469,7 +469,7 @@ impl VirtualTextureSystem {
             svt_page_table_cpu: vec![0u32; Self::SVT_PAGE_TABLE_CAPACITY],
             dirty_pt_vts: BTreeSet::new(),
             runtime_refresh: BTreeSet::new(),
-            next_page_table_offset: 0,
+            page_ranges: crate::paging::TableRanges::new(Self::SVT_PAGE_TABLE_CAPACITY as u32),
             stats: SvtRuntimeStats {
                 tiles_capacity: total_cap,
                 ..Default::default()
@@ -567,12 +567,14 @@ impl VirtualTextureSystem {
         let mips = source.mips();
         let root_mip = mips.len() as u32 - 1;
         let page_count = mips[root_mip as usize].first_tile_index + 1;
-        let page_base = self.next_page_table_offset;
-        if page_base as usize + page_count as usize > Self::SVT_PAGE_TABLE_CAPACITY {
+        let Some(page_base) = self.page_ranges.reserve(page_count) else {
             self.free_vt_ids.push(vt_id);
-            anyhow::bail!("virtual texture page table exhausted");
-        }
-        self.next_page_table_offset += page_count;
+            anyhow::bail!(
+                "no contiguous slice of {page_count} VT pages ({} of {} entries in use)",
+                self.page_ranges.used(),
+                Self::SVT_PAGE_TABLE_CAPACITY
+            );
+        };
         self.dirty_pt_vts.insert(vt_id);
         let pool_kind = match usage {
             TextureUsage::NormalMap => PoolKind::NormalBc5,
@@ -763,6 +765,22 @@ impl VirtualTextureSystem {
         }
     }
 
+    /// Runtime producers have independent owners and may share a material binding.
+    pub(crate) fn release_asset(&mut self, id: AssetId, usage: TextureUsage, timeline: u64) {
+        if let Some(&vt) = self.asset_to_vt.get(&(id, usage))
+            && let Some(entry) = &self.entries[vt as usize]
+            && !matches!(
+                entry.backing,
+                VtBacking::Tiled {
+                    source: TileSource::Runtime { .. },
+                    ..
+                }
+            )
+        {
+            self.unload_texture(id, usage, timeline);
+        }
+    }
+
     /// Safely retire & unload a registered texture using timeline-gated `DeferredDeletionQueue`
     /// and `BindlessHeap::retire_sampled_image` (zero GPU use-after-free!).
     pub fn unload_texture(&mut self, id: AssetId, usage: TextureUsage, retire_timeline: u64) {
@@ -809,9 +827,7 @@ impl VirtualTextureSystem {
                 let start = page_base as usize;
                 let end = (start + page_count as usize).min(self.svt_page_table_cpu.len());
                 self.svt_page_table_cpu[start..end].fill(0);
-                if page_base + page_count == self.next_page_table_offset {
-                    self.next_page_table_offset = page_base;
-                }
+                self.page_ranges.release(page_base, page_count);
             }
         }
         self.free_vt_ids.push(vt_id);
@@ -1280,7 +1296,7 @@ mod tests {
         assert_eq!(&vt.svt_page_table_cpu[..5], &pages);
         vt.unload_texture(id, usage, 3);
         assert!(vt.entries[slot as usize].is_none());
-        assert_eq!(vt.next_page_table_offset, 0);
+        assert_eq!(vt.page_ranges.used(), 0);
         Ok(())
     }
 

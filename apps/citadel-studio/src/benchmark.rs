@@ -478,7 +478,7 @@ pub(super) fn run_benchmark(
     let total_scr_px = (width as f64) * (height as f64);
     let shaded_pct = (sum_mat_pixels as f64 / n) * 100.0 / total_scr_px.max(1.0);
     println!(
-        "Vis64+PixelBins : Per-Pixel Shading Bins={} | Shaded {:.0} px/f ({:.1}% screen, 100% SIMD) [PBR {:.0}k | Toon {:.0}k | Fol {:.0}k | Wat {:.0}k | Em {:.0}k | Ter {:.0}k] | VT {}",
+        "Vis64+PixelBins : Per-Pixel Shading Bins={} | Shaded {:.0} px/f ({:.1}% screen, 100% SIMD) [PBR {:.0}k | Toon {:.0}k | Fol {:.0}k | Wat {:.0}k | Em {:.0}k | Ter {:.0}k] | Materials {} | VT {}",
         if last_stream.vis64_deferred_material_active {
             "ACTIVE"
         } else {
@@ -492,6 +492,7 @@ pub(super) fn run_benchmark(
         (sum_bin_pixels[3] as f64 / n) / 1e3,
         (sum_bin_pixels[4] as f64 / n) / 1e3,
         (sum_bin_pixels[5] as f64 / n) / 1e3,
+        last_stream.pooled_materials,
         last_stream.virtual_textures_registered,
     );
     println!(
