@@ -73,6 +73,7 @@ impl AgentSets {
         let rebuild = self.world_id != w.world_id()
             || self.size != npcs.len()
             || removed::<AgentActivity>(w, self.tick)
+            || w.query_added::<AgentActivity>(self.tick).next().is_some()
             || removed::<MoverComponent>(w, self.tick)
             || removed::<AgentController>(w, self.tick)
             || w.query_added::<MoverComponent>(self.tick).next().is_some()
@@ -92,7 +93,22 @@ impl AgentSets {
             }
         }
         if rebuild {
-            npcs.retain(|&id| w.component::<AgentActivity>(id).is_some());
+            // Keep the registration order of the survivors. Pending actors
+            // arrive from cell pages in arbitrary order and have no slot yet.
+            let mut previous_slot = 0;
+            npcs.retain(|&id| {
+                let keep = w
+                    .component::<AgentActivity>(id)
+                    .is_some_and(|a| a.slot == previous_slot);
+                previous_slot += 1;
+                keep
+            });
+            let base = npcs.len();
+            npcs.extend(
+                w.query::<AgentActivity>()
+                    .filter_map(|(id, a)| (a.slot == usize::MAX).then_some(id)),
+            );
+            npcs[base..].sort_unstable_by_key(|id| id.to_u64());
             self.world_id = w.world_id();
             self.size = npcs.len();
             self.cells.clear();

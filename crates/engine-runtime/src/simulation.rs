@@ -67,27 +67,88 @@ pub struct AgentActivity {
     pub support: Option<glam::IVec3>,
     ground: Option<EntityId>,
 }
+impl NpcAgent {
+    /// Install during a spawn or a streaming commit. AgentActivity indexes
+    /// newly installed components before movement and physics are submitted.
+    pub fn install(self, world: &mut World) -> bool {
+        self.install_at(world, usize::MAX)
+    }
+    /// Defer installation from a read system. A cancelled cell or a second
+    /// request for the same live actor cannot bind a replacement generation.
+    pub fn enqueue(self, commands: &mut Commands) {
+        commands.edit_entity(self.entity, move |world, _| {
+            self.install(world);
+        });
+    }
+    fn install_at(self, world: &mut World, slot: usize) -> bool {
+        use engine_core::EntityTags;
+        let id = self.entity;
+        let Some(row) = world.get_row(id) else {
+            return false;
+        };
+        if world.component::<AgentActivity>(id).is_some()
+            || self.mover.entity != id
+            || self.uaf.entity != id
+        {
+            return false;
+        }
+        let Some(recipe) = bodies::BodyRecipe::new(
+            world,
+            engine_physics::PhysicsBodySpawn {
+                entity: id,
+                kind: engine_physics::BodyKind::Kinematic,
+                position: self.mover.state.position + self.mover.body_offset(),
+                rotation: self.mover.state.orientation,
+                shape: engine_assets::ColliderShape::CapsuleY {
+                    half_height: self.mover.capsule_half_height,
+                    radius: self.mover.capsule_radius,
+                },
+                mass: 0.,
+                friction: 0.3,
+                restitution: 0.,
+                linear_velocity: Vec3::ZERO,
+                angular_velocity: Vec3::ZERO,
+            },
+        ) else {
+            return false;
+        };
+        let controller = crate::AgentController {
+            behavior: self.behavior,
+            mesh_root_rot: self.mesh_root_rot,
+            warp_targets: self.warp_targets,
+        };
+        let activity = AgentActivity {
+            slot,
+            active: false,
+            resumed: false,
+            support: None,
+            ground: None,
+        };
+        let policy = world
+            .component::<AgentPolicy>(id)
+            .copied()
+            .unwrap_or_default();
+        if !world.insert_bundle(
+            id,
+            (activity, self.mover, self.uaf, controller, policy, recipe),
+        ) {
+            return false;
+        }
+        let mut tags = row.tags
+            | EntityTags::KINEMATIC
+            | EntityTags::MOVABLE
+            | EntityTags::MOVER_ENABLED
+            | EntityTags::PHYSICS_CAPABLE;
+        // Activation is the job of AgentActivity. A late command or an actor
+        // outside the simulation radius must not enter the solver for one tick.
+        tags.remove(EntityTags::DYNAMIC_BODY | EntityTags::PHYSICS_ACTIVE);
+        world.set_tags(id, tags);
+        true
+    }
+}
 pub(crate) fn bind_agent(world: &mut World, npc: NpcAgent, roster: &mut Vec<EntityId>) -> bool {
     let id = npc.entity;
-    if world.component::<AgentActivity>(id).is_some()
-        || npc.mover.entity != id
-        || npc.uaf.entity != id
-    {
-        return false;
-    }
-    let controller = crate::AgentController {
-        behavior: npc.behavior,
-        mesh_root_rot: npc.mesh_root_rot,
-        warp_targets: npc.warp_targets,
-    };
-    let activity = AgentActivity {
-        slot: roster.len(),
-        active: false,
-        resumed: false,
-        support: None,
-        ground: None,
-    };
-    if !world.insert_bundle(id, (activity, npc.mover, npc.uaf, controller)) {
+    if !npc.install_at(world, roster.len()) {
         return false;
     }
     roster.push(id);
@@ -154,6 +215,7 @@ mod tests {
         let child = w.spawn(Default::default())?;
         w.insert_component(child, AgentPart(id));
         sets.refresh(&mut w, &mut agents, DVec3::ZERO);
+        assert_eq!(w.take_streaming_physics_events().0, [id]);
         sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert_eq!(sets.work, [0]);
         assert_eq!(sets.counts.checked, 1);
@@ -185,6 +247,78 @@ mod tests {
         assert!(w.is_alive(replacement));
         assert_eq!(sets.work, [2046]);
         assert_eq!(w.component::<AgentActivity>(other).unwrap().slot, 2046);
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_agent_joins_at_commit_and_leaves_with_its_generation() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 4)?;
+        let mut sets = AgentSets::default();
+        let mut ids = Vec::new();
+        let mut bodies = BodyBindings::default();
+        let assets = AssetRegistry::new();
+        let mut submit = |w: &mut World| {
+            let mut input = PhysicsInputBuffer::default();
+            bodies.sync(w, &assets, &PhysicsOutputBuffer::default(), &mut input);
+            input
+        };
+        let actor = |id| NpcAgent {
+            entity: id,
+            mover: MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY),
+            uaf: UafInstance::new(id, 1, 0., false),
+            mesh_root_rot: Quat::IDENTITY,
+            behavior: Box::new(Idle),
+            warp_targets: vec![],
+        };
+        w.register_chunk_blueprint(engine_world::ChunkBlueprint {
+            detail_entities: vec![EntitySpawnDesc {
+                tags: EntityTags::PHYSICS_CAPABLE | EntityTags::HAS_SKELETON,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut edits = Commands::default();
+        sets.refresh(&mut w, &mut ids, DVec3::ZERO);
+        let mut retired = None;
+        for _ in 0..3 {
+            w.update_streaming(DVec3::ZERO)?;
+            let id = w.take_streaming_physics_events().0[0];
+            assert_ne!(retired, Some(id));
+            edits.apply(&mut w)?;
+            assert!(w.component::<AgentActivity>(id).is_none());
+            actor(id).enqueue(&mut edits);
+            edits.apply(&mut w)?;
+            assert!(!actor(id).install(&mut w));
+            assert!(submit(&mut w).spawn_bodies.is_empty());
+            sets.refresh(&mut w, &mut ids, DVec3::ZERO);
+            assert_eq!(ids, [id]);
+            assert_eq!(sets.work, [0]);
+            let input = submit(&mut w);
+            assert_eq!(input.spawn_bodies.len(), 1);
+            assert_eq!(input.spawn_bodies[0].entity, id);
+            assert!(matches!(
+                input.spawn_bodies[0].shape,
+                ColliderShape::CapsuleY { .. }
+            ));
+            assert_eq!(input.spawn_bodies[0].kind, BodyKind::Kinematic);
+            // Rebinding before the old slot is compacted must still produce one job.
+            w.remove_component::<AgentActivity>(id);
+            assert!(bind_agent(&mut w, actor(id), &mut ids));
+            sets.refresh(&mut w, &mut ids, DVec3::ZERO);
+            assert_eq!(ids, [id]);
+            assert_eq!(sets.work, [0]);
+            let rebound = submit(&mut w);
+            assert_eq!(rebound.remove_bodies, [id]);
+            assert_eq!(rebound.spawn_bodies.len(), 1);
+            actor(id).enqueue(&mut edits);
+            w.update_streaming(DVec3::Z * 4000.)?;
+            sets.refresh(&mut w, &mut ids, DVec3::ZERO);
+            assert!(!w.is_alive(id));
+            assert!(ids.is_empty());
+            assert!(sets.work.is_empty());
+            assert_eq!(submit(&mut w).remove_bodies, [id]);
+            retired = Some(id);
+        }
         Ok(())
     }
 

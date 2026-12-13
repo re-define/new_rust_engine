@@ -8,11 +8,24 @@ use engine_world::{PhysicsProxyComponent, World};
 use glam::{DVec3, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
-struct BodyRecipe {
+pub(super) struct BodyRecipe {
     body: PhysicsBodySpawn,
     offset: DVec3,
     relative_rotation: Quat,
     first_submission: bool,
+}
+impl BodyRecipe {
+    pub(super) fn new(world: &World, body: PhysicsBodySpawn) -> Option<Self> {
+        let row = world.get_row(body.entity)?;
+        let offset = body.position - world.world_position(body.entity)?;
+        let relative_rotation = row.transform.rot().inverse() * body.rotation;
+        Some(Self {
+            body,
+            offset,
+            relative_rotation,
+            first_submission: true,
+        })
+    }
 }
 struct Trigger(Vec3);
 #[derive(Clone, Copy)]
@@ -60,21 +73,18 @@ impl BodyBindings {
     pub fn register(&mut self, world: &mut World, body: PhysicsBodySpawn) {
         let id = body.entity;
         let Some(row) = world.get_row(id) else { return };
-        let offset = body.position - world.world_position(id).unwrap();
-        let relative_rotation = row.transform.rot().inverse() * body.rotation;
-        world.insert_component(
-            id,
-            BodyRecipe {
-                body,
-                offset,
-                relative_rotation,
-                first_submission: true,
-            },
-        );
+        let Some(recipe) = BodyRecipe::new(world, body) else {
+            return;
+        };
+        world.insert_component(id, recipe);
         world.set_tags(
             id,
             row.tags | EntityTags::PHYSICS_CAPABLE | EntityTags::PHYSICS_ACTIVE,
         );
+        self.dirty.push(id);
+    }
+
+    pub fn queue_spawn(&mut self, id: EntityId) {
         self.dirty.push(id);
     }
 

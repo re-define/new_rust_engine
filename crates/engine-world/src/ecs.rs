@@ -89,6 +89,19 @@ impl Commands {
     pub fn despawn(&mut self, id: EntityId) {
         self.0.push(Command::Despawn(id));
     }
+    /// Commit a multi-component edit on an existing generation. Useful for
+    /// binding a controller to a newly published cell entity at a barrier.
+    pub fn edit_entity(
+        &mut self,
+        id: EntityId,
+        edit: impl FnOnce(&mut World, EntityId) + Send + Sync + 'static,
+    ) {
+        self.0.push(Command::Edit(Box::new(move |world| {
+            if world.is_alive(id) {
+                edit(world, id);
+            }
+        })));
+    }
     pub fn insert<T: Component>(&mut self, id: EntityId, value: T) {
         self.0.push(Command::Edit(Box::new(move |w| {
             w.insert_component(id, value);

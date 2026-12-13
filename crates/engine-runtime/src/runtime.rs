@@ -296,7 +296,7 @@ pub struct EngineRuntime {
     pub respawn_policy: Option<RespawnPolicy>,
     pub frame_index: u64,
     pub elapsed_s: f32,
-    pub(crate) agent_ids: Vec<EntityId>,
+    agent_ids: Vec<EntityId>,
     agents: simulation::AgentSets,
     pub systems: Schedule,
     pub world_graph: WorldSystemGraph,
@@ -437,6 +437,17 @@ impl EngineRuntime {
     /// Wait until all pipelined RenderThread + RhiThread + GPU frames have completed.
     pub fn flush_gpu(&mut self) -> Result<()> {
         self.render_thread.flush()
+    }
+
+    /// Register immediately in authored order, including relative ordering
+    /// with other bodies. Deferred scene edits use NpcAgent::enqueue.
+    pub fn add_agent(&mut self, npc: NpcAgent) -> bool {
+        let id = npc.entity;
+        if !simulation::bind_agent(&mut self.world, npc, &mut self.agent_ids) {
+            return false;
+        }
+        self.bodies.queue_spawn(id);
+        true
     }
 
     pub fn register_physics_body(&mut self, spawn: PhysicsBodySpawn) {

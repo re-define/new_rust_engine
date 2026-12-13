@@ -65,51 +65,7 @@ impl SceneBuilder<'_> {
         self.runtime.world.set_simulation_origins(origins)
     }
     pub fn add_agent(&mut self, npc: NpcAgent) {
-        let id = npc.entity;
-        let Some(row) = self.runtime.world.get_row(id) else {
-            return;
-        };
-        if self
-            .runtime
-            .world
-            .component::<crate::AgentPolicy>(id)
-            .is_none()
-        {
-            self.runtime
-                .world
-                .insert_component(id, crate::AgentPolicy::default());
-        }
-        let half_height = npc.mover.capsule_half_height;
-        let radius = npc.mover.capsule_radius;
-        let position = npc.mover.state.position + npc.mover.body_offset();
-        let rotation = npc.mover.state.orientation;
-        if !crate::simulation::bind_agent(&mut self.runtime.world, npc, &mut self.runtime.agent_ids)
-        {
-            return;
-        }
-        let mut tags = row.tags
-            | engine_core::EntityTags::KINEMATIC
-            | engine_core::EntityTags::MOVABLE
-            | engine_core::EntityTags::MOVER_ENABLED
-            | engine_core::EntityTags::PHYSICS_CAPABLE
-            | engine_core::EntityTags::PHYSICS_ACTIVE;
-        tags.remove(engine_core::EntityTags::DYNAMIC_BODY);
-        self.runtime.world.set_tags(id, tags);
-        self.runtime.register_physics_body(PhysicsBodySpawn {
-            entity: id,
-            kind: engine_physics::BodyKind::Kinematic,
-            position,
-            rotation,
-            shape: engine_assets::ColliderShape::CapsuleY {
-                half_height,
-                radius,
-            },
-            mass: 0.,
-            friction: 0.3,
-            restitution: 0.,
-            linear_velocity: Vec3::ZERO,
-            angular_velocity: Vec3::ZERO,
-        });
+        self.runtime.add_agent(npc);
     }
     /// Optional skeleton-specific bank and graph. Other rigs keep using the scene default.
     pub fn set_locomotion_for_skeleton(
