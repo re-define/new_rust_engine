@@ -6,8 +6,9 @@ use engine_world::BoneSocketAttachment;
 #[derive(Clone, Copy)]
 pub(super) struct Binding {
     generation: u32,
-    pub mesh: AssetId,
-    pub assembly: AssetId,
+    mesh: AssetId,
+    assembly: AssetId,
+    pub bounds: Option<geometry::BoundsSlot>,
     pub material: MaterialKey,
     pub geometry: ClusterGeometryComponent,
     pub visible: bool,
@@ -21,6 +22,7 @@ impl Default for Binding {
     fn default() -> Self {
         Self {
             generation: 0,
+            bounds: None,
             mesh: AssetId::INVALID,
             assembly: AssetId::INVALID,
             material: Default::default(),
@@ -41,9 +43,9 @@ impl RenderWorld {
             .filter(|b| b.generation == id.generation)
     }
     pub(super) fn remove_links(
-        index: &mut HashMap<AssetId, HashSet<BlockId>>,
+        index: &mut HashMap<Source, HashSet<BlockId>>,
         bid: BlockId,
-        assets: &[AssetId],
+        assets: &[Source],
     ) {
         for id in assets {
             if let Some(blocks) = index.get_mut(id) {
@@ -57,6 +59,7 @@ impl RenderWorld {
     fn project<T: engine_world::Component + Copy>(
         &mut self,
         world: &World,
+        assets: &AssetRegistry,
         cut: bool,
         set: impl Fn(&mut Binding, Option<T>) -> bool,
     ) {
@@ -69,14 +72,21 @@ impl RenderWorld {
                 this.bindings.resize(i + 1, Binding::default());
             }
             let b = &mut this.bindings[i];
+            let old = Source::new(b.mesh, b.assembly);
             let fresh = b.generation != id.generation;
             if fresh {
                 *b = Binding {
                     generation: id.generation,
+                    bounds: b.bounds,
                     ..Default::default()
                 };
             }
-            if set(b, next)
+            let changed = set(b, next);
+            let source = Source::new(b.mesh, b.assembly);
+            if source != old {
+                b.bounds = this.bounds.rebind(b.bounds, source, assets);
+            }
+            if changed
                 && this.tick != 0
                 && let Some(loc) = world.location(id)
             {
@@ -128,16 +138,20 @@ impl RenderWorld {
             self.stats.retired = self.blocks.len();
             self.blocks.clear();
             self.dependents.clear();
-        } else if let Some(updates) = changes {
-            for asset in updates {
-                if (asset.cast::<MeshAsset>().is_some()
-                    || asset.cast::<engine_assets::NaniteAssemblyAsset>().is_some())
-                    && let Some(blocks) = self.dependents.get(&asset.id)
-                {
+        }
+        if rebuild {
+            self.bounds = BoundsPool::default();
+        }
+        self.bounds.begin_frame(
+            assets,
+            changes.as_deref(),
+            rebuild && self.source != 0,
+            |source| {
+                if let Some(blocks) = self.dependents.get(&source) {
                     self.dirty.extend(blocks);
                 }
-            }
-        }
+            },
+        );
         self.asset_revision = revision;
         self.foliage_offsets = offsets;
         if rebuild {
@@ -150,7 +164,7 @@ impl RenderWorld {
         }
         macro_rules! field {
             ($ty:ty,$cut:expr,$($field:ident).+,$value:expr) => {
-                self.project::<$ty>(world,$cut,|b,next|{
+                self.project::<$ty>(world,assets,$cut,|b,next|{
                     let value=next.map($value).unwrap_or_else(|| Binding::default().$($field).+);
                     std::mem::replace(&mut b.$($field).+,value)!=value
                 });

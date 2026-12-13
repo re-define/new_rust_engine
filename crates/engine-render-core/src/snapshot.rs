@@ -1030,6 +1030,119 @@ mod tests {
     }
 
     #[test]
+    fn bound_revisions_cut_only_affected_meshes_and_assembly_parts() -> anyhow::Result<()> {
+        let assets = AssetRegistry::new();
+        let mesh = assets.insert_named("part", primitives::unit_cube());
+        let neighbor = assets.insert_named("neighbor", primitives::unit_cube());
+        let assembly = assets.insert_named(
+            "arch",
+            NaniteAssemblyAsset {
+                name: "arch".into(),
+                parts: vec![NaniteAssemblyPart {
+                    name: "part".into(),
+                    mesh,
+                    material: assets.insert_named("part-mat", MaterialAsset::default()),
+                    is_foliage: false,
+                    triangle_count: 12,
+                }],
+                placements: vec![AssemblyPartPlacement {
+                    part_index: 0,
+                    local_transform: Mat4::IDENTITY,
+                    bone_index: u32::MAX,
+                    tint: [1.; 4],
+                }],
+                bounds_radius: 1.,
+            },
+        );
+        let mut world = World::new(Default::default(), 1)?;
+        world.register_chunk_blueprint(engine_world::ChunkBlueprint {
+            detail_entities: vec![EntitySpawnDesc {
+                assembly: assembly.id,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        world.update_streaming(DVec3::ZERO)?;
+        let tree = world
+            .query::<engine_world::AssemblyComponent>()
+            .next()
+            .unwrap()
+            .0;
+        let mut moving = |mesh| {
+            world.spawn(EntitySpawnDesc {
+                mesh,
+                tags: EntityTags::VISIBLE | EntityTags::MOVABLE | EntityTags::PERSISTENT,
+                ..Default::default()
+            })
+        };
+        let a = moving(mesh.id)?;
+        let b = moving(mesh.id)?;
+        let c = moving(neighbor.id)?;
+        let mut cache = ExtractionCache::default();
+        let mut i = 0;
+        let mut frame = |w: &World| {
+            i += 1;
+            cache
+                .extract(
+                    w,
+                    &assets,
+                    SnapshotInput {
+                        frame_index: i,
+                        delta_time_s: 1. / 60.,
+                        camera: test_camera(),
+                        prev_view_proj: Mat4::IDENTITY,
+                        entity_skin_slices: &SkinSlices::default(),
+                        entity_prev_skin_slices: &SkinSlices::default(),
+                        foliage_skin_base: None,
+                        prev_foliage_skin_base: None,
+                        skin_matrices: vec![],
+                        selected_entity: None,
+                    },
+                )
+                .scene
+        };
+        let inspect = |scene: &RenderScene, id| {
+            let item = scene.instances().find(|p| p.entity() == id).unwrap();
+            (item.motion_valid(), item.bounds().radius)
+        };
+        let _ = frame(&world);
+        let warm = frame(&world);
+        for id in [tree, a, b, c] {
+            assert!(inspect(&warm, id).0);
+        }
+        let mut updated = primitives::unit_cube();
+        updated.bounds_radius = 33.;
+        assets.insert_with_id(mesh.id, updated);
+        let changed = frame(&world);
+        for id in [tree, a, b] {
+            assert!(!inspect(&changed, id).0);
+            assert!(inspect(&changed, id).1 >= 33.);
+            assert!(inspect(&warm, id).1 < 33.);
+        }
+        assert_eq!(inspect(&warm, c), inspect(&changed, c));
+        let steady = frame(&world);
+        for id in [tree, a, b, c] {
+            assert!(inspect(&steady, id).0);
+        }
+        world.despawn(a);
+        assert!(inspect(&frame(&world), b).0);
+        let never_loaded = AssetId(7821);
+        world.insert_component(b, engine_world::MeshComponent(never_loaded));
+        assert_eq!(frame(&world).instance_count(), 2);
+        assets.insert_with_id(never_loaded, primitives::unit_cube());
+        assert!(!inspect(&frame(&world), b).0);
+        assert!(inspect(&frame(&world), b).0);
+        // Skipping an entire journal cannot leave stale valid motion.
+        for _ in 0..4097 {
+            world.remove_component::<engine_world::ShadowComponent>(b);
+            world.insert_component(b, engine_world::ShadowComponent { cast: true });
+        }
+        assert!(!inspect(&frame(&world), b).0);
+        assert!(inspect(&frame(&world), b).0);
+        Ok(())
+    }
+
+    #[test]
     fn static_pages_outlive_unload_and_track_overrides_per_world() -> anyhow::Result<()> {
         let assets = AssetRegistry::new();
         let mesh = assets.insert_named("page", primitives::unit_cube());
@@ -1108,6 +1221,13 @@ mod tests {
             retained.instances().next().unwrap().transform().position.x,
             1.
         );
+        // The first frame of another world cannot inherit history even if
+        // its entity generation matches. Only the subsequent stable page is shared.
+        assert!(!replaced.instances().next().unwrap().motion_valid());
+        let steady = frame(&w2, &mut cache);
+        assert!(steady.instances().next().unwrap().motion_valid());
+        assert_eq!(ptr(&steady), ptr(&frame(&w2, &mut cache)));
+        assert_eq!(cache.render_world.page_count(), 1);
         w2.update_streaming(DVec3::splat(5000.))?;
         assert_eq!(frame(&w2, &mut cache).instance_count(), 0);
         assert_eq!(cache.render_world.page_count(), 0);
