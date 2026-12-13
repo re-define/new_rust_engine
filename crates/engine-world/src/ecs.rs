@@ -265,6 +265,25 @@ mod tests {
     }
 
     #[test]
+    fn explicit_dependency_orders_deferred_edits_at_the_phase_barrier() -> anyhow::Result<()> {
+        let mut w = World::new(Default::default(), 2)?;
+        let id = w.spawn(Default::default())?;
+        w.insert_component(id, 0u16);
+        let mut schedule = Schedule::default();
+        let last = schedule.add_read::<u16>(|id, _, _, edits| edits.insert(id, 2u8));
+        let first = schedule.add_read::<u16>(|id, _, _, edits| edits.insert(id, 1u8));
+        schedule.after(last, first);
+        let ctx = SystemContext {
+            frame: 1,
+            dt: 0.,
+            simulation_origin: DVec3::ZERO,
+        };
+        schedule.run(&mut w, ctx)?;
+        assert_eq!(w.component::<u8>(id), Some(&2));
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_shared_readers_conflicts_and_ordered_commit() -> anyhow::Result<()> {
         let pool = engine_jobs::WorkerPool::new("ecs-test", 2);
         for parallel in [false, true] {

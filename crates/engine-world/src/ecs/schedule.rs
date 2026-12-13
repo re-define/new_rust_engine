@@ -459,10 +459,10 @@ impl Schedule {
                 return Err(e);
             }
         }
-        for n in &mut self.nodes {
-            if n.phase == phase {
-                self.commands.0.append(&mut n.commands.0);
-            }
+        // Respect explicit ordering even if the dependency was registered
+        // later. Each wave already uses stable system and page order.
+        for &index in waves.iter().flatten() {
+            self.commands.0.append(&mut self.nodes[index].commands.0);
         }
         self.commands.apply(w)
     }
