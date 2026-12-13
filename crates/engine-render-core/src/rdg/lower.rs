@@ -442,7 +442,7 @@ impl GpuSystemGraph {
                         barriers,
                         pipeline,
                         push_constants,
-                        args_buffer,
+                        args_buffer: self.buffers[args_buffer.0 as usize].handle,
                         args_offset,
                     },
                     GpuCommand::CopyImageToBuffer {
@@ -455,21 +455,21 @@ impl GpuSystemGraph {
                             barriers,
                             src_image: info.image,
                             src_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            dst_buffer,
+                            dst_buffer: self.buffers[dst_buffer.0 as usize].handle,
                             extent: info.extent,
                         }
                     }
                     GpuCommand::FillBuffer { buffer, value } => CompiledPassSubmit::FillBuffer {
                         name: pass.name,
                         barriers,
-                        buffer,
+                        buffer: self.buffers[buffer.0 as usize].handle,
                         value,
                     },
                     GpuCommand::CopyBuffer { src, dst, size } => CompiledPassSubmit::CopyBuffer {
                         name: pass.name,
                         barriers,
-                        src,
-                        dst,
+                        src: self.buffers[src.0 as usize].handle,
+                        dst: self.buffers[dst.0 as usize].handle,
                         size,
                     },
                 };

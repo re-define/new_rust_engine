@@ -1,8 +1,5 @@
 use super::RenderFrame;
-use crate::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard,
-};
+use crate::{GpuSystemGraph, RdgUsage, RenderBlackboard};
 
 pub(super) fn record(frame: &RenderFrame<'_>, bb: &RenderBlackboard, rdg: &mut GpuSystemGraph) {
     let fb = &frame.gpu_scene.frame_bufs[frame.slot()];
@@ -40,37 +37,13 @@ pub(super) fn record(frame: &RenderFrame<'_>, bb: &RenderBlackboard, rdg: &mut G
     ] {
         let from = rdg.track_buffer(src.handle);
         let to = rdg.track_buffer(dst.handle);
-        rdg.add_system(
-            name,
-            RdgQueue::Graphics,
-            vec![],
-            vec![
-                (from, RdgBufferUsage::TransferSrc),
-                (to, RdgBufferUsage::TransferDst),
-            ],
-            GpuCommand::CopyBuffer {
-                src: src.handle,
-                dst: dst.handle,
-                size: dst.size.min(src.size),
-            },
-            false,
-        );
+        rdg.copy_buffer(name, from, to, dst.size.min(src.size));
         rdg.mark_external_buffer_output(to);
     }
     rdg.mark_external_output(ldr_id);
     if readback_rgba {
         let ldr_rb_buf = rdg.track_buffer(t.readback_rgba8.handle);
-        rdg.add_system(
-            "ReadbackLdrToHost",
-            RdgQueue::Graphics,
-            vec![RdgImageAccess::all(ldr_id, RdgUsage::TransferSrc)],
-            vec![(ldr_rb_buf, RdgBufferUsage::TransferDst)],
-            GpuCommand::CopyImageToBuffer {
-                src_image: ldr_id,
-                dst_buffer: t.readback_rgba8.handle,
-            },
-            false,
-        );
+        rdg.copy_image_to_buffer("ReadbackLdrToHost", ldr_id, ldr_rb_buf);
         rdg.mark_external_buffer_output(ldr_rb_buf);
     } else if has_swapchain {
         rdg.mark_external_output_with_usage(ldr_id, RdgUsage::TransferSrc);

@@ -113,28 +113,8 @@ impl RenderSystem for SurfaceMaterialModule {
 
         // 0. Clear GPU SVT feedback & per-bin counters (owned cleanly by render-material;
         //    `mat_args_buf` is unconditionally overwritten by `MaterialBinReservePass` so needs no clear!)
-        rdg.add_system(
-            "ClearMatBinMetaBuf",
-            RdgQueue::Graphics,
-            vec![],
-            vec![(mat_bin_meta_buf, RdgBufferUsage::TransferDst)],
-            GpuCommand::FillBuffer {
-                buffer: fb.mat_bin_meta_buf.handle,
-                value: 0,
-            },
-            false,
-        );
-        rdg.add_system(
-            "ClearSvtFeedback",
-            RdgQueue::Graphics,
-            vec![],
-            vec![(svt_feedback_buf, RdgBufferUsage::TransferDst)],
-            GpuCommand::FillBuffer {
-                buffer: fb.svt_feedback_buf.handle,
-                value: 0,
-            },
-            false,
-        );
+        rdg.fill_buffer("ClearMatBinMetaBuf", mat_bin_meta_buf, 0);
+        rdg.fill_buffer("ClearSvtFeedback", svt_feedback_buf, 0);
 
         let bin_pc = MaterialBinPush {
             vis_frame_bda,
@@ -259,7 +239,7 @@ impl RenderSystem for SurfaceMaterialModule {
                 vec![
                     (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                     (inst_buf, RdgBufferUsage::ComputeStorageRead),
-                    (mat_args_buf, RdgBufferUsage::IndirectAndComputeRead),
+                    (mat_args_buf, RdgBufferUsage::ComputeStorageRead),
                     (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageRead),
                     (mat_pixel_list_buf, RdgBufferUsage::ComputeStorageRead),
                     (vis_main_buf, RdgBufferUsage::ComputeStorageRead),
@@ -277,7 +257,7 @@ impl RenderSystem for SurfaceMaterialModule {
                 GpuCommand::ComputeIndirect {
                     pipeline: env.gpu_scene.pipelines.material_resolve_bins[bin_idx],
                     push_constants: bytemuck::bytes_of(&res_pc).to_vec(),
-                    args_buffer: fb.mat_args_buf.handle,
+                    args_buffer: mat_args_buf,
                     args_offset: (bin_idx as u64) * 16,
                 },
                 false,

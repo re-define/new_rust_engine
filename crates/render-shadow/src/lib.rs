@@ -258,17 +258,7 @@ impl RenderSystem for Vsm {
                 let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
                 let fb = &env.gpu_scene.frame_bufs[slot];
                 let vsm_dyn_buf = rdg.track_buffer(fb.vsm_dynamic_mask_buf.handle);
-                rdg.add_system(
-                    "ClearVsmDynamicMask",
-                    RdgQueue::Graphics,
-                    vec![],
-                    vec![(vsm_dyn_buf, RdgBufferUsage::TransferDst)],
-                    GpuCommand::FillBuffer {
-                        buffer: fb.vsm_dynamic_mask_buf.handle,
-                        value: 0,
-                    },
-                    false,
-                );
+                rdg.fill_buffer("ClearVsmDynamicMask", vsm_dyn_buf, 0);
             }
             Invalidate => {
                 let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
@@ -452,11 +442,11 @@ impl RenderSystem for Vsm {
                     let (name, usage, pass) = if retry {
                         (
                             "ShadowRetryRootCut",
-                            RdgBufferUsage::IndirectAndComputeReadWrite,
+                            RdgBufferUsage::ComputeStorageReadWrite,
                             GpuCommand::ComputeIndirect {
                                 pipeline,
                                 push_constants,
-                                args_buffer: c_args_handle,
+                                args_buffer: c_args_buf,
                                 args_offset: u64::from(cluster_args::SHADOW_RETRY) * 4,
                             },
                         )
@@ -514,7 +504,7 @@ impl RenderSystem for Vsm {
                 let tile_dispatch = |pipeline| GpuCommand::ComputeIndirect {
                     pipeline,
                     push_constants: bytemuck::bytes_of(&tiles).to_vec(),
-                    args_buffer: env.gpu_scene.vsm_args_buf.handle,
+                    args_buffer: vsm_args_buf,
                     args_offset: 0,
                 };
                 if matches!(self, ClearTiles) {
@@ -524,7 +514,6 @@ impl RenderSystem for Vsm {
                         vec![],
                         vec![
                             (vsm_dirty_buf, RdgBufferUsage::ComputeStorageRead),
-                            (vsm_args_buf, RdgBufferUsage::IndirectArgsRead),
                             (vsm_depth_buf, RdgBufferUsage::ComputeStorageReadWrite),
                         ],
                         tile_dispatch(env.gpu_scene.pipelines.vsm_clear),
@@ -540,7 +529,6 @@ impl RenderSystem for Vsm {
                         )],
                         vec![
                             (vsm_dirty_buf, RdgBufferUsage::ComputeStorageRead),
-                            (vsm_args_buf, RdgBufferUsage::IndirectArgsRead),
                             (vsm_depth_buf, RdgBufferUsage::ComputeStorageRead),
                         ],
                         tile_dispatch(env.gpu_scene.pipelines.vsm_populate),

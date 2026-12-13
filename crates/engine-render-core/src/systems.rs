@@ -374,7 +374,7 @@ impl RenderSystemGraph {
                 gpu.label_resources(board, frame.gpu_scene, slot);
             }
         }
-        let (mut packet, report) = gpu.compile(snapshot.frame_index, copies);
+        let (mut packet, report) = gpu.compile(snapshot.frame_index, copies)?;
         packet.image_copies = image_copies;
         if frame.has_swapchain {
             let t = &frame.gpu_scene.targets;

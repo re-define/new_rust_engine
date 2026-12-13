@@ -20,10 +20,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RdgImageId(pub u32);
+pub struct RdgImageId(u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RdgBufferId(pub u32);
+pub struct RdgBufferId(u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RdgQueue {
@@ -258,9 +258,8 @@ impl RdgImageAccess {
         if self.mip_count == 0 {
             (0, mips)
         } else {
-            let b = self.base_mip.min(mips - 1);
-            let e = (b + self.mip_count).min(mips);
-            (b, e)
+            // schedule() validates the declared range before addressing any slot.
+            (self.base_mip, self.base_mip + self.mip_count)
         }
     }
 }
@@ -309,20 +308,20 @@ pub enum GpuCommand {
     ComputeIndirect {
         pipeline: vk::Pipeline,
         push_constants: Vec<u8>,
-        args_buffer: vk::Buffer,
+        args_buffer: RdgBufferId,
         args_offset: vk::DeviceSize,
     },
     CopyImageToBuffer {
         src_image: RdgImageId,
-        dst_buffer: vk::Buffer,
+        dst_buffer: RdgBufferId,
     },
     FillBuffer {
-        buffer: vk::Buffer,
+        buffer: RdgBufferId,
         value: u32,
     },
     CopyBuffer {
-        src: vk::Buffer,
-        dst: vk::Buffer,
+        src: RdgBufferId,
+        dst: RdgBufferId,
         size: vk::DeviceSize,
     },
 }
@@ -572,6 +571,46 @@ impl GpuSystemGraph {
         );
     }
 
+    /// Transfer systems infer all accesses from the typed operands.
+    pub fn fill_buffer(&mut self, name: &'static str, buffer: RdgBufferId, value: u32) {
+        self.add_image_system(
+            name,
+            vec![],
+            GpuCommand::FillBuffer { buffer, value },
+            false,
+        );
+    }
+    pub fn copy_buffer(
+        &mut self,
+        name: &'static str,
+        src: RdgBufferId,
+        dst: RdgBufferId,
+        size: u64,
+    ) {
+        self.add_image_system(
+            name,
+            vec![],
+            GpuCommand::CopyBuffer { src, dst, size },
+            false,
+        );
+    }
+    pub fn copy_image_to_buffer(
+        &mut self,
+        name: &'static str,
+        src_image: RdgImageId,
+        dst_buffer: RdgBufferId,
+    ) {
+        self.add_image_system(
+            name,
+            vec![],
+            GpuCommand::CopyImageToBuffer {
+                src_image,
+                dst_buffer,
+            },
+            false,
+        );
+    }
+
     /// Declare one schedulable GPU operation with
     /// - Target hardware queue (`Graphics` or `AsyncCompute`)
     /// - Per-mip subresource image accesses (`RdgImageAccess`)
@@ -580,11 +619,43 @@ impl GpuSystemGraph {
         &mut self,
         name: &'static str,
         queue: RdgQueue,
-        image_accesses: Vec<RdgImageAccess>,
-        buffer_accesses: Vec<(RdgBufferId, RdgBufferUsage)>,
+        mut image_accesses: Vec<RdgImageAccess>,
+        mut buffer_accesses: Vec<(RdgBufferId, RdgBufferUsage)>,
         kind: GpuCommand,
         pinned: bool,
     ) {
+        use RdgBufferUsage::*;
+        // Commands and the dependency compiler use the same operand IDs.
+        match kind {
+            GpuCommand::FillBuffer { buffer, .. } => buffer_accesses.push((buffer, TransferDst)),
+            GpuCommand::CopyBuffer { src, dst, .. } => {
+                buffer_accesses.extend([(src, TransferSrc), (dst, TransferDst)]);
+            }
+            GpuCommand::CopyImageToBuffer {
+                src_image,
+                dst_buffer,
+            } => {
+                image_accesses.push(RdgImageAccess::all(src_image, RdgUsage::TransferSrc));
+                buffer_accesses.push((dst_buffer, TransferDst));
+            }
+            GpuCommand::ComputeIndirect { args_buffer, .. } => {
+                if let Some((_, usage)) = buffer_accesses
+                    .iter_mut()
+                    .find(|(id, _)| *id == args_buffer)
+                {
+                    *usage = match *usage {
+                        ComputeStorageRead | AllShaderStorageRead => IndirectAndComputeRead,
+                        ComputeStorageWrite | ComputeStorageReadWrite | ComputeAtomicOverlap => {
+                            IndirectAndComputeReadWrite
+                        }
+                        other => other,
+                    };
+                } else {
+                    buffer_accesses.push((args_buffer, IndirectArgsRead));
+                }
+            }
+            _ => {}
+        }
         self.passes.push(GpuSystem {
             group: self.group,
             name,
@@ -602,13 +673,13 @@ impl GpuSystemGraph {
         mut self,
         frame_index: u64,
         transfer_copies: Vec<StagingCopyCmd>,
-    ) -> (RhiFramePacket, RdgCompileReport) {
-        let plan = self.schedule();
+    ) -> anyhow::Result<(RhiFramePacket, RdgCompileReport)> {
+        let plan = self.schedule()?;
         let graph = self
             .capture
             .take()
             .map(|systems| Arc::new(plan.describe(frame_index, systems, &self.images)));
-        self.lower(frame_index, transfer_copies, plan, graph)
+        Ok(self.lower(frame_index, transfer_copies, plan, graph))
     }
 }
 

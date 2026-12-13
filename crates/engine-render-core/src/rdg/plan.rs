@@ -39,7 +39,92 @@ impl Slots {
 }
 
 impl GpuSystemGraph {
-    pub(super) fn schedule(&mut self) -> GpuPlan {
+    fn validate_accesses(&self) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        for id in &self.external_outputs {
+            ensure!(
+                (id.0 as usize) < self.images.len(),
+                "unknown external image {id:?}"
+            );
+        }
+        for id in &self.external_buffer_outputs {
+            ensure!(
+                (id.0 as usize) < self.buffers.len(),
+                "unknown external buffer {id:?}"
+            );
+        }
+        for (i, image) in self.images.iter().enumerate() {
+            if let Some(region) = image.alias {
+                ensure!(
+                    region.byte_start < region.byte_end,
+                    "invalid alias for image {i} on heap {}",
+                    region.heap_id
+                );
+            }
+        }
+        for system in &self.passes {
+            let name = system.name;
+            for access in &system.image_accesses {
+                let Some(image) = self.images.get(access.id.0 as usize) else {
+                    anyhow::bail!("{name} uses unknown image {:?}", access.id);
+                };
+                let mips = image.mips.len() as u32;
+                ensure!(
+                    if access.mip_count == 0 {
+                        access.base_mip == 0
+                    } else {
+                        access.base_mip < mips && access.mip_count <= mips - access.base_mip
+                    },
+                    "{name} uses invalid mip range {} + {} of {mips} on image {}",
+                    access.base_mip,
+                    access.mip_count,
+                    access.id.0
+                );
+            }
+            for &(id, _) in &system.buffer_accesses {
+                ensure!(
+                    (id.0 as usize) < self.buffers.len(),
+                    "{name} uses unknown buffer {id:?}"
+                );
+            }
+            match system.kind {
+                GpuCommand::ComputeIndirect {
+                    args_buffer,
+                    args_offset,
+                    ..
+                } => {
+                    ensure!(
+                        args_offset.is_multiple_of(4),
+                        "{name} indirect offset is not word aligned"
+                    );
+                    ensure!(
+                        system
+                            .buffer_accesses
+                            .iter()
+                            .any(|(id, usage)| *id == args_buffer
+                                && matches!(
+                                    usage,
+                                    RdgBufferUsage::IndirectArgsRead
+                                        | RdgBufferUsage::IndirectAndComputeRead
+                                        | RdgBufferUsage::IndirectAndComputeReadWrite
+                                )),
+                        "{name} uses conflicting indirect arguments on {args_buffer:?}"
+                    );
+                }
+                GpuCommand::CopyBuffer { src, dst, size } => {
+                    ensure!(
+                        src != dst && size != 0,
+                        "{name} needs distinct buffers and a non-empty copy"
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn schedule(&mut self) -> anyhow::Result<GpuPlan> {
+        self.validate_accesses()?;
         let total = self.passes.len();
         let slots = Slots::new(&self.images);
         let count = slots.0.last().unwrap() + self.buffers.len();
@@ -121,10 +206,14 @@ impl GpuSystemGraph {
                 }
                 let (first, second) = if a[0] < b[0] { (a, b) } else { (b, a) };
                 let end = *first.last().unwrap();
-                assert!(
-                    end < second[0],
-                    "overlapping live images {i} and {j} in transient heap {}",
-                    region.heap_id
+                let first_id = if a[0] < b[0] { i } else { j };
+                anyhow::ensure!(
+                    end < second[0]
+                        && !self.external_outputs.contains(&RdgImageId(first_id as u32)),
+                    "overlapping live images {i} and {j} in transient heap {} between {} and {}",
+                    region.heap_id,
+                    systems[end].name,
+                    systems[second[0]].name
                 );
                 dependencies.add(end, second[0]);
                 // Two readers of the same image are unordered. Include all
@@ -144,13 +233,13 @@ impl GpuSystemGraph {
         }
         let (batches, async_count) =
             schedule_batches(&systems, &dependencies, self.enable_async_compute);
-        GpuPlan {
+        Ok(GpuPlan {
             total,
             systems,
             culled,
             dependencies,
             batches,
             async_count,
-        }
+        })
     }
 }

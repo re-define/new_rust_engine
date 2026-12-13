@@ -122,22 +122,11 @@ pub struct ModuleBuildEnv<'a> {
 pub struct ComputeBuffer {
     pub id: crate::RdgBufferId,
     pub address: u64,
-    pub handle: vk::Buffer,
     pub fresh: bool,
 }
 impl ComputeBuffer {
     pub fn clear(&self, rdg: &mut GpuSystemGraph, pass: &'static str) {
-        rdg.add_system(
-            pass,
-            crate::RdgQueue::Graphics,
-            vec![],
-            vec![(self.id, crate::RdgBufferUsage::TransferDst)],
-            crate::GpuCommand::FillBuffer {
-                buffer: self.handle,
-                value: 0,
-            },
-            false,
-        );
+        rdg.fill_buffer(pass, self.id, 0);
     }
 }
 impl ModuleBuildEnv<'_> {
@@ -173,7 +162,6 @@ impl ModuleBuildEnv<'_> {
         Ok(ComputeBuffer {
             id,
             address: buf.device_address,
-            handle: buf.handle,
             fresh,
         })
     }

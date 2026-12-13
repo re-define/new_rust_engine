@@ -60,7 +60,7 @@ fn rdg_dead_pass_culling_and_barrier_synthesis() {
     );
     rdg.mark_external_output(b);
 
-    let (packet, report) = rdg.compile(1, vec![]);
+    let (packet, report) = rdg.compile(1, vec![]).unwrap();
     assert_eq!(report.total_declared_passes, 3);
     assert_eq!(report.executed_passes, 2);
     assert_eq!(report.culled_dead_passes, 1);
@@ -148,7 +148,7 @@ fn rdg_buffer_culling_read_read_elision_and_per_mip_bloom() {
     );
     rdg.mark_external_output_with_usage(bloom, RdgUsage::TransferSrc);
 
-    let (_pkt, rep) = rdg.compile(1, vec![]);
+    let (_pkt, rep) = rdg.compile(1, vec![]).unwrap();
     assert_eq!(
         rep.culled_dead_passes, 1,
         "dead buffer producer must be culled"
@@ -261,7 +261,7 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
     );
     rdg.mark_external_output(hdr);
 
-    let (pkt, rep) = rdg.compile(1, vec![]);
+    let (pkt, rep) = rdg.compile(1, vec![]).unwrap();
     assert_eq!(rep.async_compute_passes, 1);
     assert_eq!(
         rep.submit_batches, 4,
@@ -294,7 +294,7 @@ fn merged_gpu_scope_preserves_all_executed_names() {
             pinned,
         );
     }
-    let (packet, report) = rdg.compile(1, vec![]);
+    let (packet, report) = rdg.compile(1, vec![]).unwrap();
     assert_eq!(report.merged_render_passes, 1);
     assert!(matches!(
         &packet.batches[0].passes[..],
@@ -346,7 +346,7 @@ fn rdg_split_barriers_and_renderpass_merging() {
     );
     rdg.mark_external_output(out);
 
-    let (_pkt, rep) = rdg.compile(1, vec![]);
+    let (_pkt, rep) = rdg.compile(1, vec![]).unwrap();
     assert_eq!(
         rep.split_barrier_events, 1,
         "a's P0->P2 RAW barrier should split across P1!"
@@ -392,7 +392,7 @@ fn capture_tracks_live_mips_and_disabled_compute_without_phantom_edges() {
         dispatch(),
         true,
     );
-    let (_, report) = graph.compile(55, vec![]);
+    let (_, report) = graph.compile(55, vec![]).unwrap();
     assert_eq!((report.executed_passes, report.culled_dead_passes), (3, 1));
     let snapshot = report.graph.unwrap();
     assert_eq!(snapshot.frame_index, 55);
@@ -481,4 +481,73 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
         assert_eq!(queues[0], (1u64 << n) - 1);
     }
     assert!(multi > 100, "expected multiple waves to be exercised");
+}
+
+#[test]
+fn transfer_and_indirect_operands_create_their_own_dependencies() {
+    let mut g = GpuSystemGraph::new();
+    g.capture(GraphSnapshot::default());
+    let a = g.track_buffer(vk::Buffer::from_raw(1));
+    let b = g.track_buffer(vk::Buffer::from_raw(2));
+    g.fill_buffer("Zero", a, 0);
+    g.copy_buffer("Copy", a, b, 12);
+    g.add_system(
+        "Draw",
+        RdgQueue::AsyncCompute,
+        vec![],
+        vec![],
+        GpuCommand::ComputeIndirect {
+            pipeline: vk::Pipeline::null(),
+            push_constants: vec![],
+            args_buffer: b,
+            args_offset: 0,
+        },
+        true,
+    );
+    let (_, report) = g.compile(0, vec![]).unwrap();
+    assert_eq!(report.executed_passes, 3);
+    let graph = report.graph.unwrap();
+    assert_eq!(graph.gpu.edges.len(), 2);
+    assert_eq!(report.generated_buffer_barriers, 2);
+}
+
+#[test]
+fn invalid_resources_mips_and_alias_lifetimes_report_the_system() {
+    let fail = |g: GpuSystemGraph| g.compile(0, vec![]).err().unwrap().to_string();
+    let mut g = GpuSystemGraph::new();
+    g.fill_buffer("UnknownBuffer", RdgBufferId(100), 0);
+    assert!(fail(g).contains("UnknownBuffer"));
+    let mut g = GpuSystemGraph::new();
+    let img = g.register_image(dummy_img(1, 3), vk::ImageLayout::UNDEFINED);
+    g.add_system(
+        "OutOfRange",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::mip(
+            img,
+            u32::MAX,
+            RdgUsage::ComputeStorageWrite,
+        )],
+        vec![],
+        dispatch(),
+        false,
+    );
+    assert!(fail(g).contains("OutOfRange"));
+    let mut g = GpuSystemGraph::new();
+    let heap = RdgAliasRegion {
+        heap_id: 2,
+        byte_start: 0,
+        byte_end: 8,
+    };
+    let a = g.register_aliased_image(dummy_img(1, 1), vk::ImageLayout::UNDEFINED, heap);
+    let b = g.register_aliased_image(dummy_img(2, 1), vk::ImageLayout::UNDEFINED, heap);
+    for (name, id) in [("First", a), ("Conflict", b), ("Last", a)] {
+        g.add_image_system(
+            name,
+            vec![(id, RdgUsage::ComputeStorageWrite)],
+            dispatch(),
+            true,
+        );
+    }
+    let msg = fail(g);
+    assert!(msg.contains("Last") && msg.contains("Conflict"));
 }
