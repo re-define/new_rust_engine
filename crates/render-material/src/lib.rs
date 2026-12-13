@@ -1,20 +1,13 @@
-//! Official UE 5.7+ Per-Pixel Material Shading Binning Module (`RenderSystem`).
-//!
-//! P0/P1 Upgrades:
-//! - Slim 16 B/px Deferred GBuffer (`GBuf_Albedo` + `GBuf_Normal` with Octahedral Normal & SGGX alpha,
-//!   zero `GBuf_WorldPos` -> 60% bandwidth reduction!).
-//! - Cached 4-bit/pixel `ShadingMask` (`0.5 B/px`, 8 uints / 8×8 tile) written in `MaterialBinCountPass`
-//!   so `MaterialBinScatterPass` runs in O(1) without re-chasing VisBuffer/Instance/Material pointers!
-//! - 6× Compile-Time Specialized Per-Bin SPIR-V PSOs (`material_resolve_bins[0..6]`) eliminating cross-bin
-//!   branch bloat & VGPR register pressure!
-//! - Weighted, GPU-deduplicated virtual texture page requests.
-
+//! Classify visible pixels, reserve per-model ranges, then dispatch each
+//! shading model independently. The material table stays pooled across views.
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
+use engine_assets::ShadingModel;
 use engine_render_core::{
     GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
+use engine_render_core::{RdgBufferId, RenderSystemGraph, SystemSpec as S};
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -65,205 +58,248 @@ struct MaterialResolvePush {
 }
 const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 32);
 
-pub struct SurfaceMaterial;
+#[derive(Clone, Copy)]
+pub enum MaterialStage {
+    Clear,
+    Count,
+    Reserve,
+    Scatter,
+    Shade(ShadingModel),
+}
+use MaterialStage::*;
 
-impl RenderSystem for SurfaceMaterial {
+const MODELS: [ShadingModel; 6] = [
+    ShadingModel::Pbr,
+    ShadingModel::Toon,
+    ShadingModel::Foliage,
+    ShadingModel::Water,
+    ShadingModel::Emitter,
+    ShadingModel::Terrain,
+];
+fn name(model: ShadingModel) -> &'static str {
+    match model {
+        ShadingModel::Pbr => "MaterialShadeBin_Pbr",
+        ShadingModel::Toon => "MaterialShadeBin_Toon",
+        ShadingModel::Foliage => "MaterialShadeBin_Foliage",
+        ShadingModel::Water => "MaterialShadeBin_Water",
+        ShadingModel::Emitter => "MaterialShadeBin_Emitter",
+        ShadingModel::Terrain => "MaterialShadeBin_Terrain",
+    }
+}
+pub fn add_material_systems(g: &mut RenderSystemGraph) {
+    g.add(
+        S::new("MaterialClear").writes(&["BinMetadata", "SvtFeedback"]),
+        Clear,
+    );
+    g.add(
+        S::new("MaterialCount")
+            .after(&["HiZFinal"])
+            .reads(&["Visibility", "Instances", "Materials"])
+            .writes(&["ShadingMask", "BinMetadata", "GBuffer", "MotionVectors"]),
+        Count,
+    );
+    g.add(
+        S::new("MaterialReserve").writes(&["BinMetadata", "BinArgs", "ClusterArgs"]),
+        Reserve,
+    );
+    g.add(
+        S::new("MaterialScatter")
+            .reads(&["ShadingMask"])
+            .writes(&["BinMetadata", "PixelList"]),
+        Scatter,
+    );
+    for model in MODELS {
+        g.add(
+            S::new(name(model))
+                .reads(&[
+                    "Visibility",
+                    "Instances",
+                    "Materials",
+                    "TexturePages",
+                    "SkinBuffer",
+                    "BinArgs",
+                    "PixelList",
+                    "BinMetadata",
+                ])
+                .writes(&["GBuffer", "MotionVectors", "SvtFeedback"]),
+            Shade(model),
+        );
+    }
+}
+
+struct VisibilityInputs([RdgBufferId; 12]);
+impl RenderSystem for MaterialStage {
     fn record(
         &self,
         env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let alb_id = bb.gbuf_albedo;
-        let nrm_id = bb.gbuf_normal;
-        let mot_id = bb.motion_vectors;
-
-        let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-        let fb = &env.gpu_scene.frame_bufs[slot];
-        let w = env.gpu_scene.targets.width;
-        let h = env.gpu_scene.targets.height;
-        let tiles_x = w.div_ceil(8);
-        let tiles_y = h.div_ceil(8);
-
-        let out_albedo_u = rdg.image_info(alb_id).storage_slot;
-        let out_normal_u = rdg.image_info(nrm_id).storage_slot;
-        let out_motion_u = rdg.image_info(mot_id).storage_slot;
+        use RdgBufferUsage::*;
+        let scene = env.gpu_scene;
+        let fb = &scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+        let t = &scene.targets;
+        let p = &scene.pipelines;
+        let (width, height) = (t.width, t.height);
+        let tiles_x = width.div_ceil(8);
+        let tiles = [tiles_x, height.div_ceil(8), 1];
         let vis_frame_bda = fb.vis_frame_buf.device_address;
         let max_shaded_pixels = GpuSceneCache::MAX_SHADED_PIXELS as u32;
-
-        // First-class RDG buffer handles (eliminating ALL manual BufferBarrier passes!)
-        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
-        let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
-        let svt_feedback_buf = rdg.track_buffer(fb.svt_feedback_buf.handle);
-        let shading_mask_buf = rdg.track_buffer(env.gpu_scene.targets.shading_mask_buf.handle);
-        let mat_bin_meta_buf = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
-        let mat_args_buf = rdg.track_buffer(fb.mat_args_buf.handle);
-        let mat_pixel_list_buf = rdg.track_buffer(fb.mat_pixel_list_buf.handle);
-        let cluster_args_buf = rdg.track_buffer(fb.cluster_args_buf.handle);
-        let vis_main_buf = rdg.track_buffer(fb.visible_main_buf.handle);
-        let vis_p2_buf = rdg.track_buffer(fb.visible_pass2_buf.handle);
-        let cl_vis_p1_buf = rdg.track_buffer(fb.cluster_vis_pass1_buf.handle);
-        let cl_vis_p2_buf = rdg.track_buffer(fb.cluster_vis_pass2_buf.handle);
-        let cl_soft_p1_buf = rdg.track_buffer(fb.cluster_soft_tri_pass1_buf.handle);
-        let cl_soft_p2_buf = rdg.track_buffer(fb.cluster_soft_tri_pass2_buf.handle);
-        let brk_vis_p1_buf = rdg.track_buffer(fb.brick_vis_pass1_buf.handle);
-        let brk_vis_p2_buf = rdg.track_buffer(fb.brick_vis_pass2_buf.handle);
-        let brk_soft_p1_buf = rdg.track_buffer(fb.brick_soft_pass1_buf.handle);
-        let brk_soft_p2_buf = rdg.track_buffer(fb.brick_soft_pass2_buf.handle);
-
-        // 0. Clear GPU SVT feedback & per-bin counters (owned cleanly by render-material;
-        //    `mat_args_buf` is unconditionally overwritten by `MaterialBinReservePass` so needs no clear!)
-        rdg.fill_buffer("ClearMatBinMetaBuf", mat_bin_meta_buf, 0);
-        rdg.fill_buffer("ClearSvtFeedback", svt_feedback_buf, 0);
-
-        let bin_pc = MaterialBinPush {
-            vis_frame_bda,
-            width: w,
-            height: h,
-            max_shaded_pixels,
-            out_albedo_u,
-            out_normal_u,
-            out_motion_u,
-            tiles_x,
-            _pad0: 0,
-        };
-
-        // 1. Official UE Pass 1: `SHADING_BIN_COUNT` (Morton Z-Order + 4-bit ShadingMask + Sky Clear)
-        rdg.add_system(
-            "MaterialBinCountPass",
-            RdgQueue::Graphics,
-            vec![
-                RdgImageAccess::all(alb_id, RdgUsage::ComputeStorageWrite),
-                RdgImageAccess::all(nrm_id, RdgUsage::ComputeStorageWrite),
-                RdgImageAccess::all(mot_id, RdgUsage::ComputeStorageWrite),
-            ],
-            vec![
-                (vis64_buf, RdgBufferUsage::ComputeStorageRead),
-                (inst_buf, RdgBufferUsage::ComputeStorageRead),
-                (vis_main_buf, RdgBufferUsage::ComputeStorageRead),
-                (vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                (cl_vis_p1_buf, RdgBufferUsage::ComputeStorageRead),
-                (cl_vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                (cl_soft_p1_buf, RdgBufferUsage::ComputeStorageRead),
-                (cl_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                (brk_vis_p1_buf, RdgBufferUsage::ComputeStorageRead),
-                (brk_vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                (brk_soft_p1_buf, RdgBufferUsage::ComputeStorageRead),
-                (brk_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                (shading_mask_buf, RdgBufferUsage::ComputeStorageWrite),
-            ],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.material_bin_count,
-                push_constants: bytemuck::bytes_of(&bin_pc).to_vec(),
-                groups: [tiles_x, tiles_y, 1],
-            },
-            false,
-        );
-
-        // 2. Official UE Pass 2: `SHADING_BIN_RESERVE` (1 WG prefix sum -> contiguous pixel slices & indirect args)
-        let resv_pc = MaterialReservePush {
-            vis_frame_bda,
-            max_shaded_pixels,
-            _pad0: 0,
-        };
-        rdg.add_system(
-            "MaterialBinReservePass",
-            RdgQueue::Graphics,
-            vec![],
-            vec![
-                (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                (mat_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                (cluster_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
-            ],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.material_bin_reserve,
-                push_constants: bytemuck::bytes_of(&resv_pc).to_vec(),
-                groups: [1, 1, 1],
-            },
-            false,
-        );
-
-        // 3. Official UE Pass 3: `SHADING_BIN_SCATTER` (O(1) cached 4-bit ShadingMask read + Wave Scalarization!)
-        let scatter_pc = MaterialBinScatterPush {
-            vis_frame_bda,
-            width: w,
-            height: h,
-            max_shaded_pixels,
-            tiles_x,
-        };
-        rdg.add_system(
-            "MaterialBinScatterPass",
-            RdgQueue::Graphics,
-            vec![],
-            vec![
-                (shading_mask_buf, RdgBufferUsage::ComputeStorageRead),
-                (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                (mat_pixel_list_buf, RdgBufferUsage::ComputeStorageWrite),
-            ],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.material_bin_scatter,
-                push_constants: bytemuck::bytes_of(&scatter_pc).to_vec(),
-                groups: [tiles_x, tiles_y, 1],
-            },
-            false,
-        );
-
-        // 4. 6× Compile-Time Specialized Per-Bin Indirect Material Shading Dispatches!
-        const BIN_NAMES: [&str; 6] = [
-            "MaterialShadeBin_Pbr",
-            "MaterialShadeBin_Toon",
-            "MaterialShadeBin_Foliage",
-            "MaterialShadeBin_Water",
-            "MaterialShadeBin_Emitter",
-            "MaterialShadeBin_Terrain",
-        ];
-        let res_pc = MaterialResolvePush {
-            vis_frame_bda,
-            width: w,
-            height: h,
-            max_shaded_pixels,
-            out_albedo_u,
-            out_normal_u,
-            out_motion_u,
-        };
-        for (bin_idx, &pass_name) in BIN_NAMES.iter().enumerate() {
-            rdg.add_system(
-                pass_name,
-                RdgQueue::Graphics,
-                vec![
-                    RdgImageAccess::all(alb_id, RdgUsage::ComputeStorageWrite),
-                    RdgImageAccess::all(nrm_id, RdgUsage::ComputeStorageWrite),
-                    RdgImageAccess::all(mot_id, RdgUsage::ComputeStorageWrite),
-                ],
-                vec![
-                    (vis64_buf, RdgBufferUsage::ComputeStorageRead),
-                    (inst_buf, RdgBufferUsage::ComputeStorageRead),
-                    (mat_args_buf, RdgBufferUsage::ComputeStorageRead),
-                    (mat_bin_meta_buf, RdgBufferUsage::ComputeStorageRead),
-                    (mat_pixel_list_buf, RdgBufferUsage::ComputeStorageRead),
-                    (vis_main_buf, RdgBufferUsage::ComputeStorageRead),
-                    (vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                    (cl_vis_p1_buf, RdgBufferUsage::ComputeStorageRead),
-                    (cl_vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                    (cl_soft_p1_buf, RdgBufferUsage::ComputeStorageRead),
-                    (cl_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                    (brk_vis_p1_buf, RdgBufferUsage::ComputeStorageRead),
-                    (brk_vis_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                    (brk_soft_p1_buf, RdgBufferUsage::ComputeStorageRead),
-                    (brk_soft_p2_buf, RdgBufferUsage::ComputeStorageRead),
-                    (svt_feedback_buf, RdgBufferUsage::ComputeAtomicOverlap),
-                ],
-                GpuCommand::ComputeIndirect {
-                    pipeline: env.gpu_scene.pipelines.material_resolve_bins[bin_idx],
-                    push_constants: bytemuck::bytes_of(&res_pc).to_vec(),
-                    args_buffer: mat_args_buf,
-                    args_offset: (bin_idx as u64) * 16,
-                },
-                false,
+        let meta = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
+        let mut images = Vec::new();
+        let mut buffers = Vec::new();
+        if matches!(self, Count | Shade(_)) {
+            buffers.reserve_exact(16);
+            images.extend(
+                [bb.gbuf_albedo, bb.gbuf_normal, bb.motion_vectors]
+                    .map(|id| RdgImageAccess::all(id, RdgUsage::ComputeStorageWrite)),
             );
+            // All bins consume the same visibility lists from both phases.
+            let inputs = bb.get_or_insert_custom(|| {
+                VisibilityInputs(
+                    [
+                        &t.vis64_buf,
+                        &scene.instances_gpu_buf,
+                        &fb.visible_main_buf,
+                        &fb.visible_pass2_buf,
+                        &fb.cluster_vis_pass1_buf,
+                        &fb.cluster_vis_pass2_buf,
+                        &fb.cluster_soft_tri_pass1_buf,
+                        &fb.cluster_soft_tri_pass2_buf,
+                        &fb.brick_vis_pass1_buf,
+                        &fb.brick_vis_pass2_buf,
+                        &fb.brick_soft_pass1_buf,
+                        &fb.brick_soft_pass2_buf,
+                    ]
+                    .map(|b| rdg.track_buffer(b.handle)),
+                )
+            });
+            buffers.extend(inputs.0.map(|id| (id, ComputeStorageRead)));
         }
-
+        let (label, command) = match *self {
+            Clear => {
+                rdg.fill_buffer("ClearMatBinMetaBuf", meta, 0);
+                let feedback = rdg.track_buffer(fb.svt_feedback_buf.handle);
+                rdg.fill_buffer("ClearSvtFeedback", feedback, 0);
+                return Ok(());
+            }
+            Count => {
+                let pc = MaterialBinPush {
+                    vis_frame_bda,
+                    width,
+                    height,
+                    max_shaded_pixels,
+                    out_albedo_u: rdg.image_info(bb.gbuf_albedo).storage_slot,
+                    out_normal_u: rdg.image_info(bb.gbuf_normal).storage_slot,
+                    out_motion_u: rdg.image_info(bb.motion_vectors).storage_slot,
+                    tiles_x,
+                    _pad0: 0,
+                };
+                buffers.extend([
+                    (meta, ComputeStorageReadWrite),
+                    (
+                        rdg.track_buffer(t.shading_mask_buf.handle),
+                        ComputeStorageWrite,
+                    ),
+                ]);
+                (
+                    "MaterialBinCountPass",
+                    GpuCommand::Compute {
+                        pipeline: p.material_bin_count,
+                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                        groups: tiles,
+                    },
+                )
+            }
+            Reserve => {
+                let pc = MaterialReservePush {
+                    vis_frame_bda,
+                    max_shaded_pixels,
+                    _pad0: 0,
+                };
+                buffers.extend([
+                    (meta, ComputeStorageReadWrite),
+                    (
+                        rdg.track_buffer(fb.mat_args_buf.handle),
+                        ComputeStorageReadWrite,
+                    ),
+                    (
+                        rdg.track_buffer(fb.cluster_args_buf.handle),
+                        ComputeStorageReadWrite,
+                    ),
+                ]);
+                (
+                    "MaterialBinReservePass",
+                    GpuCommand::Compute {
+                        pipeline: p.material_bin_reserve,
+                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                        groups: [1, 1, 1],
+                    },
+                )
+            }
+            Scatter => {
+                let pc = MaterialBinScatterPush {
+                    vis_frame_bda,
+                    width,
+                    height,
+                    max_shaded_pixels,
+                    tiles_x,
+                };
+                buffers.extend([
+                    (
+                        rdg.track_buffer(t.shading_mask_buf.handle),
+                        ComputeStorageRead,
+                    ),
+                    (meta, ComputeStorageReadWrite),
+                    (
+                        rdg.track_buffer(fb.mat_pixel_list_buf.handle),
+                        ComputeStorageWrite,
+                    ),
+                ]);
+                (
+                    "MaterialBinScatterPass",
+                    GpuCommand::Compute {
+                        pipeline: p.material_bin_scatter,
+                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                        groups: tiles,
+                    },
+                )
+            }
+            Shade(model) => {
+                let pc = MaterialResolvePush {
+                    vis_frame_bda,
+                    width,
+                    height,
+                    max_shaded_pixels,
+                    out_albedo_u: rdg.image_info(bb.gbuf_albedo).storage_slot,
+                    out_normal_u: rdg.image_info(bb.gbuf_normal).storage_slot,
+                    out_motion_u: rdg.image_info(bb.motion_vectors).storage_slot,
+                };
+                let args_buffer = rdg.track_buffer(fb.mat_args_buf.handle);
+                buffers.extend([
+                    (args_buffer, ComputeStorageRead),
+                    (meta, ComputeStorageRead),
+                    (
+                        rdg.track_buffer(fb.mat_pixel_list_buf.handle),
+                        ComputeStorageRead,
+                    ),
+                    (
+                        rdg.track_buffer(fb.svt_feedback_buf.handle),
+                        ComputeAtomicOverlap,
+                    ),
+                ]);
+                (
+                    name(model),
+                    GpuCommand::ComputeIndirect {
+                        pipeline: p.material_resolve_bins[model as usize],
+                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                        args_buffer,
+                        args_offset: (model as u64) * 16,
+                    },
+                )
+            }
+        };
+        rdg.add_system(label, RdgQueue::Graphics, images, buffers, command, false);
         Ok(())
     }
 }

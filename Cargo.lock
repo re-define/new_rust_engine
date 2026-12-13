@@ -4234,6 +4234,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "engine-assets",
  "engine-render-core",
  "engine-rhi-vulkan",
 ]

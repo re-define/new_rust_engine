@@ -241,6 +241,17 @@ impl RenderBlackboard {
         self.custom.insert(TypeId::of::<T>(), Box::new(val));
     }
 
+    pub fn get_or_insert_custom<T: Send + Sync + 'static>(
+        &mut self,
+        build: impl FnOnce() -> T,
+    ) -> &T {
+        self.custom
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::new(build()))
+            .downcast_ref::<T>()
+            .expect("blackboard type and key agree")
+    }
+
     pub fn get_custom<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.custom
             .get(&TypeId::of::<T>())

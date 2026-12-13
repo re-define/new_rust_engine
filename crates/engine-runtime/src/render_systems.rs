@@ -3,18 +3,11 @@ use engine_render_core::{RenderSystemGraph, SystemSpec as S};
 use render_denoise::RelaxAtrousDenoiser;
 use render_effects::Atmosphere;
 use render_lighting::{DirectLighting, Gtao, LightGrid, SkyLut};
-use render_material::SurfaceMaterial;
 use render_shadow::{RayShadows, Vsm};
 pub fn default_render_systems() -> RenderSystemGraph {
     let mut graph = RenderSystemGraph::default();
     render_geometry::add_visibility_systems(&mut graph);
-    graph.add(
-        S::new("SurfaceMaterial")
-            .after(&["HiZFinal"])
-            .reads(&["Visibility", "Materials", "TexturePages", "SkinBuffer"])
-            .writes(&["GBuffer", "MotionVectors"]),
-        SurfaceMaterial,
-    );
+    render_material::add_material_systems(&mut graph);
     shadows(&mut graph);
     lighting(&mut graph);
     indirect(&mut graph);
@@ -66,12 +59,24 @@ pub fn default_render_systems() -> RenderSystemGraph {
             .writes(&["PcgPoints"]),
         render_effects::WorldScatter,
     );
+    use render_effects::ParticleStage;
     graph.add(
-        S::new("Particles")
-            .after(&["WorldScatter", "Atmosphere"])
-            .reads(&["PcgPoints", "Visibility"])
+        S::new("ParticleClear")
+            .reads(&["PcgPoints"])
+            .writes(&["ParticleEnergy"]),
+        ParticleStage::Clear,
+    );
+    graph.add(
+        S::new("ParticleSplat")
+            .reads(&["View", "PcgPoints", "Visibility"])
+            .writes(&["ParticleEnergy"]),
+        ParticleStage::Splat,
+    );
+    graph.add(
+        S::new("ParticleComposite")
+            .reads(&["ParticleEnergy"])
             .writes(&["Hdr"]),
-        render_effects::ParticleSystem,
+        ParticleStage::Composite,
     );
     render_post::add_post_systems(&mut graph);
     graph
@@ -144,7 +149,6 @@ fn indirect(g: &mut RenderSystemGraph) {
 fn shadows(g: &mut RenderSystemGraph) {
     g.add(
         S::new("RayShadow")
-            .after(&["SurfaceMaterial"])
             .reads(&["GBuffer", "Visibility", "TLAS", "LightBuffer"])
             .writes(&["ShadowMask"]),
         RayShadows,
@@ -230,7 +234,7 @@ fn shadows(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("VsmResolve")
-            .after(&["VsmMerge", "VsmRasterFar", "SurfaceMaterial"])
+            .after(&["VsmMerge", "VsmRasterFar"])
             .reads(&["FarDepth", "VsmPool", "GBuffer", "Visibility", "VsmMapping"])
             .writes(&["ShadowMask"]),
         Vsm::Resolve,
@@ -281,7 +285,6 @@ fn lighting(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("GtaoSample")
-            .after(&["SurfaceMaterial"])
             .reads(&["Visibility", "GBuffer"])
             .writes(&["RawAO"]),
         Gtao::Sample,
@@ -341,7 +344,7 @@ mod tests {
         for chain in [
             [
                 "BindTargets",
-                "SurfaceMaterial",
+                "MaterialShadeBin_Terrain",
                 "RayShadow",
                 "DirectLighting",
             ],
@@ -362,11 +365,29 @@ mod tests {
                 "ClusterRetest",
                 "RecoverySoftBricks",
                 "HiZFinal",
-                "SurfaceMaterial",
+                "MaterialCount",
+            ],
+            [
+                "MaterialCount",
+                "MaterialReserve",
+                "MaterialScatter",
+                "MaterialShadeBin_Pbr",
+            ],
+            [
+                "MaterialScatter",
+                "MaterialShadeBin_Foliage",
+                "GtaoSample",
+                "DirectLighting",
             ],
             ["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
             ["DirectLighting", "Atmosphere", "TaaResolve", "FrameOutput"],
             ["GiTrace", "GiFilter1", "GiFilter2", "GiResolve"],
+            [
+                "WorldScatter",
+                "ParticleSplat",
+                "ParticleComposite",
+                "TaaResolve",
+            ],
             ["FogInject", "FogIntegrate", "Atmosphere", "TaaResolve"],
             [
                 "TaaResolve",

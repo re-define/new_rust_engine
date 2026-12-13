@@ -11,7 +11,14 @@ pub struct PcgPoints {
 }
 
 pub struct WorldScatter;
-pub struct ParticleSystem;
+/// Packed energy accumulation, one u32 per render pixel.
+#[derive(Clone, Copy)]
+pub struct ParticleEnergy(pub ComputeBuffer);
+pub enum ParticleStage {
+    Clear,
+    Splat,
+    Composite,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -69,7 +76,7 @@ impl RenderSystem for WorldScatter {
     }
 }
 
-impl RenderSystem for ParticleSystem {
+impl RenderSystem for ParticleStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.particles != ParticleMode::Off
     }
@@ -80,62 +87,75 @@ impl RenderSystem for ParticleSystem {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let t = &env.gpu_scene.targets;
-        let energy = env.compute_buffer(
-            rdg,
-            "ParticleEnergy",
-            u64::from(t.width) * u64::from(t.height) * 4,
-        )?;
+        let points = bb.get_custom::<PcgPoints>().copied();
+        if points.is_some_and(|p| p.count == 0) {
+            return Ok(());
+        }
+        if matches!(self, Self::Clear) {
+            let energy = env.compute_buffer(
+                rdg,
+                "ParticleEnergy",
+                u64::from(t.width) * u64::from(t.height) * 4,
+            )?;
+            energy.clear(rdg, "ParticleClear");
+            bb.insert_custom(ParticleEnergy(energy));
+            return Ok(());
+        }
+        let energy = bb
+            .get_custom::<ParticleEnergy>()
+            .ok_or_else(|| anyhow::anyhow!("particle systems require ParticleEnergy"))?
+            .0;
         let hdr = bb.hdr_color;
-        let vis = rdg.track_buffer(t.vis64_buf.handle);
-        let mut buffers = vec![
-            (vis, RdgBufferUsage::ComputeStorageRead),
-            (energy.id, RdgBufferUsage::ComputeStorageReadWrite),
-        ];
-        let mut pc = Push {
+        let pc = Push {
             camera: env.gpu_scene.frame_bufs[env.frame_slot]
                 .camera_buf
                 .device_address,
             vis: t.vis64_buf.device_address,
-            points: 0,
+            points: points.map_or(0, |p| p.buffer.address),
             energy: energy.address,
-            point_count: 1,
+            point_count: points.map_or(1, |p| p.count),
             grid_side: 0,
             mode: u32::from(env.config.options.particles == ParticleMode::Snow),
             hdr: rdg.image_info(hdr).storage_slot,
         };
-        if let Some(points) = bb.get_custom::<PcgPoints>() {
-            if points.count == 0 {
-                return Ok(());
+        let push_constants = bytemuck::bytes_of(&pc).to_vec();
+        if matches!(self, Self::Splat) {
+            let mut buffers = vec![
+                (
+                    rdg.track_buffer(t.vis64_buf.handle),
+                    RdgBufferUsage::ComputeStorageRead,
+                ),
+                (energy.id, RdgBufferUsage::ComputeStorageReadWrite),
+            ];
+            if let Some(points) = points {
+                buffers.push((points.buffer.id, RdgBufferUsage::ComputeStorageRead));
             }
-            buffers.push((points.buffer.id, RdgBufferUsage::ComputeStorageRead));
-            pc.points = points.buffer.address;
-            pc.point_count = points.count;
+            rdg.add_system(
+                "ParticleSimulateAndSplat",
+                RdgQueue::Graphics,
+                vec![],
+                buffers,
+                GpuCommand::Compute {
+                    pipeline: env.gpu_scene.pipelines.particle_splat,
+                    push_constants,
+                    groups: [pc.point_count, 1, 1],
+                },
+                false,
+            );
+        } else {
+            rdg.add_system(
+                "ParticleComposite",
+                RdgQueue::Graphics,
+                vec![RdgImageAccess::all(hdr, RdgUsage::ComputeStorageReadWrite)],
+                vec![(energy.id, RdgBufferUsage::ComputeStorageRead)],
+                GpuCommand::Compute {
+                    pipeline: env.gpu_scene.pipelines.particle_resolve,
+                    push_constants,
+                    groups: [t.width.div_ceil(8), t.height.div_ceil(8), 1],
+                },
+                false,
+            );
         }
-        energy.clear(rdg, "ParticleClear");
-        rdg.add_system(
-            "ParticleSimulateAndSplat",
-            RdgQueue::Graphics,
-            vec![],
-            buffers,
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.particle_splat,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [pc.point_count, 1, 1],
-            },
-            false,
-        );
-        rdg.add_system(
-            "ParticleComposite",
-            RdgQueue::Graphics,
-            vec![RdgImageAccess::all(hdr, RdgUsage::ComputeStorageReadWrite)],
-            vec![(energy.id, RdgBufferUsage::ComputeStorageRead)],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.particle_resolve,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [t.width.div_ceil(8), t.height.div_ceil(8), 1],
-            },
-            false,
-        );
         Ok(())
     }
 }
