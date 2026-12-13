@@ -53,9 +53,7 @@ impl World {
     }
     pub fn component_ticks<T: Component>(&self, id: EntityId) -> Option<ComponentTicks> {
         let loc = self.location(id)?;
-        let col = self.components.tables[loc.table as usize]
-            .cols
-            .get(&TypeId::of::<T>())?;
+        let col = self.components.page(loc)?.cols.get(&TypeId::of::<T>())?;
         Some(col.ticks[loc.table_row as usize])
     }
     fn changed_rows<T: Component>(
@@ -64,25 +62,18 @@ impl World {
         added: bool,
     ) -> impl Iterator<Item = (EntityId, &T)> {
         let key = TypeId::of::<T>();
-        self.components
-            .matching(key)
-            .iter()
-            .filter_map(move |&i| {
-                let t = &self.components.tables[i];
+        self.matching_pages(key)
+            .filter_map(move |t| {
                 let col = &t.cols[&key];
                 if col.last <= since {
                     return None;
                 }
-                Some(
-                    t.ids
-                        .iter()
-                        .copied()
-                        .zip(t.get::<T>().unwrap())
-                        .zip(&col.ticks)
-                        .filter_map(move |(item, t)| {
-                            ((if added { t.added } else { t.changed }) > since).then_some(item)
-                        }),
-                )
+                let vs = t.get::<T>().unwrap();
+                Some(col.changed(since).filter_map(move |i| {
+                    let stamp = col.ticks[i];
+                    ((if added { stamp.added } else { stamp.changed }) > since)
+                        .then_some((t.ids[i], &vs[i]))
+                }))
             })
             .flatten()
     }

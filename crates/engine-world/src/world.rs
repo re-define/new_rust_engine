@@ -369,6 +369,9 @@ impl World {
 
         let loc = &mut self.registry.locations[id.index as usize];
         loc.alive = true;
+        loc.authored = authored.is_some() && !is_persistent;
+        loc.sim_active = !loc.authored
+            || self.spatial.chunks[&chunk_coord].residency == ChunkResidency::ActiveSim;
         loc.persistent = is_persistent;
         loc.chunk_coord = chunk_coord;
         loc.block_id = bid;
@@ -503,6 +506,8 @@ impl World {
         let loc = self.registry.locations[id.index as usize];
         let prev =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
+        self.components
+            .set_active(&mut self.registry.locations[id.index as usize], active);
         let mut tags = prev;
         apply_residency_tags(&mut tags, active);
         if tags != prev {

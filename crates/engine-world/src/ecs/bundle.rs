@@ -1,5 +1,5 @@
 //! A tuple moves an entity directly to the union signature. Plan one
-//! transition per source archetype and reserve each destination in advance.
+//! transition per source archetype and stream directly into the target pages.
 use super::archetype::{ColumnSpec, Table, spec};
 use super::*;
 
@@ -52,9 +52,9 @@ impl World {
             "duplicate component type in bundle"
         );
         let mut plans = HashMap::new();
-        let mut capacity = HashMap::<usize, usize>::new();
         let c = &mut self.components;
-        let mut moves = Vec::new();
+        let mut count = 0;
+        let tick = c.changes.advance();
         for (id, bundle) in entries {
             let Some(loc) = self.registry.location(id) else {
                 continue;
@@ -63,19 +63,9 @@ impl World {
             let to = *plans
                 .entry(from)
                 .or_insert_with(|| c.target(from, spec, None));
-            if from != to {
-                *capacity.entry(to).or_default() += 1;
-            }
-            moves.push((id, to, bundle));
-        }
-        for (to, n) in capacity {
-            c.tables[to].reserve(n);
-        }
-        let count = moves.len();
-        let tick = c.changes.advance();
-        for (id, to, bundle) in moves {
-            let row = c.relocate(&mut self.registry, id, to);
-            store(bundle, &mut c.tables[to], row, tick);
+            let (page, row) = c.relocate(&mut self.registry, id, to);
+            store(bundle, &mut c.tables[to].pages[page], row, tick);
+            count += 1;
         }
         count
     }

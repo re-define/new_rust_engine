@@ -191,6 +191,9 @@ impl World {
                     .entry(req.from_chunk)
                     .or_default()
                     .insert(slot, req.entity);
+                // The one promotion transition also moves the optional columns
+                // out of the source cell. Later migrations touch only the spatial index.
+                self.registry.locations[req.entity.index as usize].authored = false;
                 self.insert_component(
                     req.entity,
                     PromotedActor {

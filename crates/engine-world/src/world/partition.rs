@@ -44,6 +44,7 @@ impl World {
         let Some(mut chunk) = self.spatial.chunks.remove(&coord) else {
             return;
         };
+        self.components.retire_cell(coord, &mut self.registry);
         chunk.blocks.retain(|&bid| {
             if authored_only && self.spatial.arena.header(bid).archetype_id != AUTHORED {
                 return true;
@@ -114,6 +115,8 @@ impl World {
             }
             let bytes = self.spatial.arena.block_bytes_mut(bid);
             for (&id, &tags) in block_soa::ids(bytes).iter().zip(block_soa::tags(bytes)) {
+                self.components
+                    .set_active(&mut self.registry.locations[id.index as usize], active);
                 if tags.contains(EntityTags::PHYSICS_CAPABLE)
                     && tags.contains(EntityTags::PHYSICS_ACTIVE) != active
                 {
@@ -139,17 +142,19 @@ impl World {
             let bytes = self.spatial.arena.block_bytes(loc.block_id);
             let i = loc.row_index as usize;
             let tags = block_soa::tags(bytes)[i];
-            let was_active = tags.intersects(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
+            let was_active = loc.sim_active;
             let pos = self.chunk_origin(loc.chunk_coord)
                 + block_soa::transforms(bytes)[i].pos().as_dvec3();
             let active = self.simulation_active(pos, origin, was_active);
             let mut next = tags;
             apply_residency_tags(&mut next, active);
-            if tags != next {
-                changed.push((id, next));
+            if tags != next || loc.sim_active != active {
+                changed.push((id, next, active));
             }
         }
-        for (id, tags) in changed {
+        for (id, tags, active) in changed {
+            self.components
+                .set_active(&mut self.registry.locations[id.index as usize], active);
             self.set_tags(id, tags);
         }
     }

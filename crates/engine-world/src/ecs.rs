@@ -14,9 +14,11 @@ impl<T: Send + Sync + 'static> Component for T {}
 mod archetype;
 mod bundle;
 mod changes;
+mod pages;
 pub(crate) use archetype::Components;
 pub use bundle::Bundle;
 pub use changes::ComponentTicks;
+pub use pages::PageStats;
 mod schedule;
 pub use schedule::{Phase, Schedule, SystemId};
 pub(crate) type Resources = HashMap<TypeId, Box<dyn Any + Send + Sync>>;
@@ -135,7 +137,7 @@ mod tests {
         let a = ids[0];
         let b = ids[7];
         w.insert_component(a, true);
-        assert_eq!(w.location(b).unwrap().archetype_row().unwrap().1, 0);
+        assert_eq!(w.location(b).unwrap().archetype_row().unwrap().2, 0);
         assert_eq!(w.query_changed::<i32>(tick).count(), 0);
         w.insert_bundle_batch([(b, (7i32, 4u16)), (b, (12i32, 8u16))]);
         assert_eq!(w.query_added::<i32>(tick).count(), 0);
@@ -497,6 +499,118 @@ mod tests {
             }
             assert_eq!(stats.unloaded_blueprints, unloaded);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn paged_changes_active_bits_and_independent_cursors() -> anyhow::Result<()> {
+        let mut world = World::new(Default::default(), 4)?;
+        let ids = world.spawn_batch((0..1563).map(|i| (EntitySpawnDesc::default(), (i,))))?;
+        let since = world.change_tick();
+        assert_eq!(world.component_page_stats().runtime_pages, 4);
+        for (i, &id) in ids.iter().enumerate() {
+            world.set_entity_sim_active(id, i % 5 == 0 && i >= 512);
+        }
+        let active = world
+            .query_active::<i32>()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(active.len(), world.component_page_stats().active);
+        assert!(active.iter().all(|id| id.index >= 512 && id.index % 5 == 0));
+        let mut schedule = Schedule::default();
+        schedule.add_write::<i32>(|_, v, _, _| *v += 10);
+        let pool = engine_jobs::WorkerPool::new("paged", 3);
+        let ctx = SystemContext {
+            dt: 0.,
+            simulation_origin: DVec3::ZERO,
+            frame: 0,
+        };
+        schedule.run_parallel(&mut world, ctx, &pool)?;
+        assert_eq!(
+            world
+                .query_changed::<i32>(since)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            active
+        );
+        let after = world.change_tick();
+        for _ in 0..1025 {
+            world.insert_component(ids[0], 2u16);
+        }
+        let tail = ids[1023];
+        *world.component_mut::<i32>(tail).unwrap() = 77;
+        world.despawn(ids[512]);
+        assert_eq!(
+            world
+                .query_changed::<i32>(after)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            [tail]
+        );
+        assert_eq!(world.query_changed::<i32>(since).count(), active.len() + 1);
+        assert_eq!(world.query_active::<i32>().count(), active.len());
+        assert_eq!(world.query_added::<i32>(since).count(), 0);
+        assert_eq!(world.query_changed::<i32>(0).count(), ids.len() - 1);
+        let run = schedule.add_write::<i32>(|_, v, _, _| *v += 1);
+        schedule.set_active_only(run, false);
+        schedule.run(&mut world, ctx)?;
+        assert_eq!(world.component::<i32>(ids[1]), Some(&2));
+        Ok(())
+    }
+    #[test]
+    fn unloading_pages_drops_values_and_preserves_neighbors_and_dynamic_addresses()
+    -> anyhow::Result<()> {
+        use std::sync::Arc;
+        let mut world = World::new(Default::default(), 4)?;
+        for x in 0..2 {
+            world.register_chunk_blueprint(ChunkBlueprint {
+                coord: IVec3::X * x,
+                detail_entities: vec![
+                    EntitySpawnDesc {
+                        tags: EntityTags::PHYSICS_CAPABLE,
+                        ..Default::default()
+                    };
+                    600
+                ],
+                ..Default::default()
+            });
+        }
+        world.update_streaming(DVec3::ZERO)?;
+        let ids = world.take_streaming_physics_events().0;
+        assert_eq!(ids.len(), 1200);
+        let shared = Arc::new(7);
+        world.insert_batch(ids.iter().map(|&id| (id, shared.clone())));
+        let mobile = world.spawn(EntitySpawnDesc {
+            tags: EntityTags::SPATIALLY_LOADED | EntityTags::MOVABLE,
+            ..Default::default()
+        })?;
+        world.insert_component(mobile, shared.clone());
+        let addr = world.location(mobile).unwrap().archetype_row();
+        let saved = ids
+            .iter()
+            .filter(|&&id| world.authored_cell(id) == Some(IVec3::X))
+            .map(|&id| (id, world.location(id).unwrap().archetype_row()))
+            .collect::<Vec<_>>();
+        let tick = world.change_tick();
+        world.set_world_transform(mobile, DVec3::X * 150., Quat::IDENTITY, None);
+        assert_eq!(world.migrate_dirty()?, 1);
+        assert_eq!(world.component_page_stats().cell_pages, 4);
+        assert_eq!(world.component_page_stats().runtime_pages, 1);
+        world.unload_chunk(IVec3::ZERO);
+        assert_eq!(world.component_page_stats().cell_pages, 2);
+        assert_eq!(world.component_page_stats().cached_pages, 2);
+        assert_eq!(Arc::strong_count(&shared), 602);
+        assert_eq!(world.location(mobile).unwrap().archetype_row(), addr);
+        for (id, address) in saved {
+            assert_eq!(world.location(id).unwrap().archetype_row(), address);
+        }
+        assert_eq!(world.removed_since::<Arc<i32>>(tick).unwrap().count(), 600);
+        world.update_streaming(DVec3::ZERO)?;
+        assert_eq!(world.component_page_stats().cell_pages, 2);
+        let fresh = world.take_streaming_physics_events().0;
+        world.insert_batch(fresh.into_iter().map(|id| (id, shared.clone())));
+        assert_eq!(world.component_page_stats().cached_pages, 0);
+        assert_eq!(world.query_added::<Arc<i32>>(tick).count(), 600);
         Ok(())
     }
 }

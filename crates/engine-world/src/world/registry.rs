@@ -13,13 +13,19 @@ pub struct EntityLocation {
     pub(super) source_row: u32,
     // Optional ECS columns use their own swap-remove order, independent of spatial rows.
     pub(crate) table: u32,
-    pub(crate) table_row: u32,
+    pub(crate) page: u32,
+    pub(crate) table_row: u16,
+    pub(crate) authored: bool,
+    pub(crate) sim_active: bool,
 }
 
 impl EntityLocation {
-    /// Zero means the entity only owns spatial columns.
-    pub fn archetype_row(&self) -> Option<(u32, u32)> {
-        (self.table != 0).then_some((self.table, self.table_row))
+    /// Signature, page and row are stable during runtime spatial migration.
+    pub fn archetype_row(&self) -> Option<(u32, u32, u16)> {
+        (self.table != 0).then_some((self.table, self.page, self.table_row))
+    }
+    pub fn simulation_active(&self) -> bool {
+        self.sim_active
     }
 }
 
@@ -34,7 +40,10 @@ impl Default for EntityLocation {
             row_index: 0,
             source_row: 0,
             table: 0,
+            page: 0,
             table_row: 0,
+            authored: false,
+            sim_active: true,
         }
     }
 }

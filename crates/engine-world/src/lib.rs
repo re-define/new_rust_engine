@@ -6,7 +6,8 @@
 pub mod block_soa;
 pub mod ecs;
 pub use ecs::{
-    Bundle, Commands, Component, ComponentTicks, Phase, Schedule, SystemContext, SystemId,
+    Bundle, Commands, Component, ComponentTicks, PageStats, Phase, Schedule, SystemContext,
+    SystemId,
 };
 pub mod light;
 pub mod scene_graph;

@@ -145,6 +145,8 @@ impl Build {
             let loc = &mut w.registry.locations[id.index as usize];
             debug_assert!(!loc.alive && loc.generation == id.generation);
             loc.alive = true;
+            loc.authored = true;
+            loc.sim_active = self.desired == ChunkResidency::ActiveSim;
             loc.persistent = false;
             loc.chunk_coord = self.coord;
             loc.block_id = self.blocks[i / BLOCK_ENTITY_CAPACITY];

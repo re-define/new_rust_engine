@@ -1,13 +1,14 @@
-//! One dense Vec per optional component type in a signature. Table zero is
-//! virtual: entities that only have spatial columns never allocate a row.
+//! Signatures are stable query-plan keys. Each signature owns independent
+//! typed pages. Static cells own complete pages, mobile actors share a pool.
 use super::changes::{Changes, ComponentTicks};
+use super::pages::{Archetype, PageStats, RowMask};
 use super::*;
-use crate::world::EntityRegistry;
+use crate::world::{EntityLocation, EntityRegistry};
+use glam::IVec3;
 use std::sync::{Arc, RwLock};
 
 pub(super) trait Column: Any + Send + Sync {
-    fn empty(&self) -> Box<dyn Column>;
-    fn reserve_rows(&mut self, n: usize);
+    fn clear_rows(&mut self);
     fn transfer(&mut self, row: usize, to: &mut dyn Column);
     fn erase(&mut self, row: usize);
 }
@@ -18,11 +19,8 @@ pub(super) fn values_mut<T: Component>(col: &mut dyn Column) -> &mut Vec<T> {
     (col as &mut dyn Any).downcast_mut().unwrap()
 }
 impl<T: Component> Column for Vec<T> {
-    fn empty(&self) -> Box<dyn Column> {
-        Box::new(Vec::<T>::new())
-    }
-    fn reserve_rows(&mut self, n: usize) {
-        self.reserve(n);
+    fn clear_rows(&mut self) {
+        self.clear();
     }
     fn transfer(&mut self, row: usize, to: &mut dyn Column) {
         values_mut::<T>(to).push(self.swap_remove(row));
@@ -36,17 +34,52 @@ pub(super) struct Packed {
     pub data: Box<dyn Column>,
     pub ticks: Vec<ComponentTicks>,
     pub last: u64,
+    // Row mask is a fast path for recent readers. Older readers fall back to stamps.
+    dirty: RowMask,
+    since: u64,
 }
 impl Packed {
-    fn new(data: Box<dyn Column>) -> Self {
+    pub(super) fn new(data: Box<dyn Column>) -> Self {
         Self {
             data,
             ticks: Vec::new(),
             last: 0,
+            since: 0,
+            dirty: RowMask::default(),
+        }
+    }
+    pub(super) fn mark(&mut self, row: usize, tick: u64) {
+        if tick.saturating_sub(self.since) > 512 {
+            self.dirty = RowMask::default();
+            self.since = tick - 1;
+        }
+        self.dirty.set(row, true);
+        self.last = self.last.max(tick);
+    }
+    pub(super) fn remove(&mut self, row: usize) -> ComponentTicks {
+        let old = self.ticks.swap_remove(row);
+        if let Some(t) = self.ticks.get(row) {
+            self.dirty.set(row, t.changed > self.since);
+        }
+        old
+    }
+    pub(super) fn changed(&self, since: u64) -> impl Iterator<Item = usize> {
+        self.dirty.indices(self.ticks.len(), since < self.since)
+    }
+    pub fn write_active(&mut self, tick: u64, active: &RowMask) {
+        if active.full(self.ticks.len()) {
+            self.write_all(tick);
+            return;
+        }
+        for row in active.indices(self.ticks.len(), false) {
+            self.ticks[row].changed = tick;
+            self.mark(row, tick);
         }
     }
     pub fn write_all(&mut self, tick: u64) {
         self.last = tick;
+        self.since = tick - 1;
+        self.dirty = RowMask::all();
         for t in &mut self.ticks {
             t.changed = tick;
         }
@@ -63,12 +96,14 @@ impl Packed {
             v[row] = value;
             self.ticks[row].changed = tick;
         }
-        self.last = tick;
+        self.mark(row, tick);
     }
 }
 
 #[derive(Default)]
 pub(super) struct Table {
+    pub owner: Option<IVec3>,
+    pub active: RowMask,
     pub ids: Vec<EntityId>,
     pub cols: HashMap<TypeId, Packed>,
 }
@@ -76,31 +111,32 @@ impl Table {
     pub fn get<T: Component>(&self) -> Option<&Vec<T>> {
         Some(values(&*self.cols.get(&TypeId::of::<T>())?.data))
     }
-    pub fn reserve(&mut self, n: usize) {
-        self.ids.reserve(n);
-        for c in self.cols.values_mut() {
-            c.data.reserve_rows(n);
-            c.ticks.reserve(n);
-        }
-    }
-    fn remove_id(&mut self, row: usize, registry: &mut EntityRegistry) {
+    pub(super) fn remove_id(&mut self, row: usize, registry: &mut EntityRegistry) {
         let id = self.ids.swap_remove(row);
+        let last = self.ids.len();
+        self.active.set(row, self.active.has(last));
+        self.active.set(last, false);
         let loc = &mut registry.locations[id.index as usize];
         loc.table = 0;
+        loc.page = 0;
         loc.table_row = 0;
         if let Some(last) = self.ids.get(row) {
-            registry.locations[last.index as usize].table_row = row as u32;
+            registry.locations[last.index as usize].table_row = row as u16;
         }
     }
 }
 
-pub(super) type ColumnSpec = (TypeId, fn() -> Box<dyn Column>);
+pub(super) type ColumnSpec = (TypeId, fn() -> Box<dyn Column>, usize);
 pub(super) fn spec<T: Component>() -> ColumnSpec {
-    (TypeId::of::<T>(), || Box::new(Vec::<T>::new()))
+    (
+        TypeId::of::<T>(),
+        || Box::new(Vec::<T>::new()),
+        std::mem::size_of::<T>(),
+    )
 }
 type QueryPlans = RwLock<HashMap<Vec<TypeId>, Arc<[usize]>>>;
 pub(crate) struct Components {
-    pub(super) tables: Vec<Table>,
+    pub(super) tables: Vec<Archetype>,
     pub(super) changes: Changes,
     signatures: HashMap<Vec<TypeId>, usize>,
     edges: HashMap<(usize, TypeId), usize>,
@@ -110,7 +146,7 @@ pub(crate) struct Components {
 impl Default for Components {
     fn default() -> Self {
         Self {
-            tables: vec![Table::default()],
+            tables: vec![Archetype::new(vec![])],
             changes: Changes::default(),
             signatures: HashMap::from([(vec![], 0)]),
             edges: HashMap::new(),
@@ -135,7 +171,7 @@ impl Components {
         let matches: Arc<[_]> = smallest
             .iter()
             .copied()
-            .filter(|&i| keys.iter().all(|k| self.tables[i].cols.contains_key(k)))
+            .filter(|&i| keys.iter().all(|k| self.tables[i].has(*k)))
             .collect();
         self.plans
             .write()
@@ -149,29 +185,24 @@ impl Components {
         add: &[ColumnSpec],
         remove: Option<TypeId>,
     ) -> usize {
-        let mut sig: Vec<_> = self.tables[from]
-            .cols
-            .keys()
+        let mut layout: Vec<_> = self.tables[from]
+            .layout
+            .iter()
             .copied()
-            .filter(|t| Some(*t) != remove)
-            .chain(add.iter().map(|x| x.0))
+            .filter(|s| Some(s.0) != remove)
+            .chain(add.iter().copied())
             .collect();
-        sig.sort_unstable();
-        sig.dedup();
+        layout.sort_unstable_by_key(|s| s.0);
+        layout.dedup_by_key(|s| s.0);
+        let sig: Vec<_> = layout.iter().map(|s| s.0).collect();
         if let Some(&to) = self.signatures.get(&sig) {
             return to;
         }
         let to = self.tables.len();
-        let mut cols = HashMap::with_capacity(sig.len());
         for &ty in &sig {
-            let data = match self.tables[from].cols.get(&ty) {
-                Some(c) => c.data.empty(),
-                None => add.iter().find(|s| s.0 == ty).unwrap().1(),
-            };
-            cols.insert(ty, Packed::new(data));
             self.index.entry(ty).or_default().push(to);
         }
-        self.tables.push(Table { ids: vec![], cols });
+        self.tables.push(Archetype::new(layout));
         self.signatures.insert(sig, to);
         self.plans.get_mut().unwrap().clear();
         to
@@ -192,48 +223,103 @@ impl Components {
     }
     // Transfer common columns and their original change stamps together.
     // The caller consumes removed values first and fills newly added columns next.
-    pub fn relocate(&mut self, registry: &mut EntityRegistry, id: EntityId, to: usize) -> usize {
-        let loc = &registry.locations[id.index as usize];
-        let from = loc.table as usize;
-        let row = loc.table_row as usize;
+    pub fn relocate(
+        &mut self,
+        registry: &mut EntityRegistry,
+        id: EntityId,
+        to: usize,
+    ) -> (usize, usize) {
+        let loc = registry.locations[id.index as usize];
+        let (from, page, row) = (
+            loc.table as usize,
+            loc.page as usize,
+            loc.table_row as usize,
+        );
         if from == to {
-            return row;
+            return (page, row);
         }
         let [a, b] = self.tables.get_disjoint_mut([from, to]).unwrap();
+        let (dst_page, new) = if to != 0 { b.allocate(&loc) } else { (0, 0) };
         if from != 0 {
-            for (key, col) in &mut a.cols {
-                if let Some(dst) = b.cols.get_mut(key) {
-                    col.data.transfer(row, &mut *dst.data);
-                    let ticks = col.ticks.swap_remove(row);
-                    dst.last = dst.last.max(ticks.changed);
-                    dst.ticks.push(ticks);
+            if to != 0 {
+                for (key, col) in &mut a.pages[page].cols {
+                    if let Some(dst) = b.pages[dst_page].cols.get_mut(key) {
+                        col.data.transfer(row, &mut *dst.data);
+                        let ticks = col.remove(row);
+                        dst.mark(new, ticks.changed);
+                        dst.ticks.push(ticks);
+                    }
                 }
             }
-            a.remove_id(row, registry);
+            a.remove_id(&loc, registry);
         }
-        let new = b.ids.len();
         if to != 0 {
-            let loc = &mut registry.locations[id.index as usize];
-            loc.table = to as u32;
-            loc.table_row = new as u32;
-            b.ids.push(id);
+            let target = &mut registry.locations[id.index as usize];
+            target.table = to as u32;
+            target.page = dst_page as u32;
+            target.table_row = new as u16;
+            let page = &mut b.pages[dst_page];
+            page.ids.push(id);
+            page.active.set(new, loc.sim_active);
         }
-        new
+        (dst_page, new)
     }
     pub(crate) fn clear_entity(&mut self, id: EntityId, registry: &mut EntityRegistry) {
-        let loc = &registry.locations[id.index as usize];
+        let loc = registry.locations[id.index as usize];
         if loc.table == 0 {
             return;
         }
-        let t = &mut self.tables[loc.table as usize];
+        let a = &mut self.tables[loc.table as usize];
         let row = loc.table_row as usize;
         let tick = self.changes.advance();
-        for (&ty, c) in &mut t.cols {
+        for (&ty, c) in &mut a.pages[loc.page as usize].cols {
             c.data.erase(row);
-            c.ticks.swap_remove(row);
+            c.remove(row);
             self.changes.remove(ty, id, tick);
         }
-        t.remove_id(row, registry);
+        a.remove_id(&loc, registry);
+    }
+    pub(super) fn page(&self, loc: &EntityLocation) -> Option<&Table> {
+        self.tables[loc.table as usize].pages.get(loc.page as usize)
+    }
+    pub(crate) fn set_active(&mut self, loc: &mut EntityLocation, active: bool) {
+        if loc.sim_active == active {
+            return;
+        }
+        loc.sim_active = active;
+        if loc.table != 0 {
+            self.tables[loc.table as usize].pages[loc.page as usize]
+                .active
+                .set(loc.table_row as usize, active);
+        }
+    }
+    pub(crate) fn retire_cell(&mut self, cell: IVec3, registry: &mut EntityRegistry) {
+        for table in &mut self.tables {
+            table.retire(cell, registry, &mut self.changes);
+        }
+    }
+}
+impl World {
+    pub fn component_page_stats(&self) -> PageStats {
+        let mut stats = PageStats::default();
+        for table in &self.components.tables {
+            table.add_stats(&mut stats);
+        }
+        stats
+    }
+    pub fn query_active<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
+        self.matching_pages(TypeId::of::<T>()).flat_map(|page| {
+            let values = page.get::<T>().unwrap();
+            page.active
+                .indices(page.ids.len(), false)
+                .map(move |i| (page.ids[i], &values[i]))
+        })
+    }
+    pub(super) fn matching_pages(&self, key: TypeId) -> impl Iterator<Item = &Table> {
+        self.components
+            .matching(key)
+            .iter()
+            .flat_map(|&i| self.components.tables[i].live_pages())
     }
 }
 
@@ -246,12 +332,16 @@ impl World {
         let from = loc.table as usize;
         let ty = TypeId::of::<T>();
         let tick = c.changes.advance();
-        if let Some(col) = c.tables[from].cols.get_mut(&ty) {
+        if let Some(col) = c.tables[from]
+            .pages
+            .get_mut(loc.page as usize)
+            .and_then(|p| p.cols.get_mut(&ty))
+        {
             col.put(loc.table_row as usize, value, tick);
         } else {
             let to = c.toggle::<T>(from, true);
-            let row = c.relocate(&mut self.registry, id, to);
-            c.tables[to]
+            let (page, row) = c.relocate(&mut self.registry, id, to);
+            c.tables[to].pages[page]
                 .cols
                 .get_mut(&ty)
                 .unwrap()
@@ -264,9 +354,13 @@ impl World {
         let (from, row) = (loc.table as usize, loc.table_row as usize);
         let c = &mut self.components;
         let ty = TypeId::of::<T>();
-        let col = c.tables[from].cols.get_mut(&ty)?;
+        let col = c.tables[from]
+            .pages
+            .get_mut(loc.page as usize)?
+            .cols
+            .get_mut(&ty)?;
         let old = values_mut::<T>(&mut *col.data).swap_remove(row);
-        col.ticks.swap_remove(row);
+        col.remove(row);
         let tick = c.changes.advance();
         c.changes.remove(ty, id, tick);
         let to = c.toggle::<T>(from, false);
@@ -275,7 +369,8 @@ impl World {
     }
     pub fn component<T: Component>(&self, id: EntityId) -> Option<&T> {
         let loc = self.registry.location(id)?;
-        self.components.tables[loc.table as usize]
+        self.components
+            .page(loc)?
             .get::<T>()?
             .get(loc.table_row as usize)
     }
@@ -284,18 +379,16 @@ impl World {
         let row = loc.table_row as usize;
         let c = &mut self.components;
         let col = c.tables[loc.table as usize]
+            .pages
+            .get_mut(loc.page as usize)?
             .cols
             .get_mut(&TypeId::of::<T>())?;
-        col.last = c.changes.advance();
+        col.mark(row, c.changes.advance());
         col.ticks[row].changed = col.last;
         values_mut::<T>(&mut *col.data).get_mut(row)
     }
     pub fn query_batches<T: Component>(&self) -> impl Iterator<Item = (&[EntityId], &[T])> {
-        self.components
-            .matching(TypeId::of::<T>())
-            .iter()
-            .map(|&i| &self.components.tables[i])
-            .filter(|t| !t.ids.is_empty())
+        self.matching_pages(TypeId::of::<T>())
             .map(|t| (t.ids.as_slice(), t.get::<T>().unwrap().as_slice()))
     }
     pub fn query<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
@@ -307,6 +400,7 @@ impl World {
         self.components
             .tables
             .iter_mut()
+            .flat_map(Archetype::live_pages_mut)
             .filter_map(move |t| {
                 let col = t.cols.get_mut(&TypeId::of::<T>())?;
                 col.write_all(tick);
@@ -316,7 +410,7 @@ impl World {
     }
     fn match_tables<'a>(&'a self, keys: &[TypeId]) -> impl Iterator<Item = &'a Table> + use<'a> {
         let plan = self.components.plan(keys);
-        (0..plan.len()).map(move |i| &self.components.tables[plan[i]])
+        (0..plan.len()).flat_map(move |i| self.components.tables[plan[i]].live_pages())
     }
     pub fn query2<A: Component, B: Component>(&self) -> impl Iterator<Item = (EntityId, &A, &B)> {
         self.match_tables(&[TypeId::of::<A>(), TypeId::of::<B>()])
@@ -354,7 +448,12 @@ impl World {
     ) {
         assert_ne!(TypeId::of::<A>(), TypeId::of::<B>());
         let tick = self.components.changes.advance();
-        for t in &mut self.components.tables {
+        for t in self
+            .components
+            .tables
+            .iter_mut()
+            .flat_map(Archetype::live_pages_mut)
+        {
             let [Some(a), Some(b)] = t
                 .cols
                 .get_disjoint_mut([&TypeId::of::<A>(), &TypeId::of::<B>()])

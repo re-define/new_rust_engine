@@ -39,12 +39,12 @@ impl Phase {
 pub struct SystemId(usize);
 
 type Exclusive = Box<dyn FnMut(&mut World, SystemContext, &mut Commands) + Send + Sync>;
-type Kernel =
-    Box<dyn Fn(Batch<'_>, SystemContext, &mut Commands, Option<&WorkerPool>) + Send + Sync>;
+type Kernel = Box<dyn Fn(Batch<'_>, SystemContext, &mut Commands) + Send + Sync>;
 type Resource = dyn Any + Send + Sync;
 #[derive(Default)]
 struct Batch<'a> {
     ids: &'a [EntityId],
+    active: Option<&'a pages::RowMask>,
     read: Option<&'a dyn Column>,
     write: Option<&'a mut dyn Column>,
     resource: Option<&'a Resource>,
@@ -78,6 +78,7 @@ struct Job<'a> {
     access: Access,
     kernel: &'a Kernel,
     tables: Arc<[usize]>,
+    active_only: bool,
     batches: Vec<Batch<'a>>,
     commands: &'a mut Commands,
 }
@@ -87,6 +88,7 @@ enum Callback {
 }
 struct Node {
     name: Option<&'static str>,
+    active_only: Option<bool>,
     phase: Phase,
     after: Vec<SystemId>,
     callback: Callback,
@@ -111,12 +113,18 @@ impl Schedule {
         let id = SystemId(self.nodes.len());
         self.nodes.push(Node {
             name: None,
+            active_only: None,
             phase: Phase::default(),
             after: vec![],
             callback,
             commands: Commands::default(),
         });
         id
+    }
+    /// Simulation phases default to active rows. Residency and rendering
+    /// phases see all rows. Structural queries on World are always unfiltered.
+    pub fn set_active_only(&mut self, system: SystemId, active: bool) {
+        self.nodes[system.0].active_only = Some(active);
     }
     pub fn set_name(&mut self, system: SystemId, name: &'static str) {
         self.nodes[system.0].name = Some(name);
@@ -269,14 +277,9 @@ impl Schedule {
                 write: Some(TypeId::of::<A>()),
                 ..Default::default()
             },
-            Box::new(move |b, ctx, cmd, pool| {
-                write_rows(
-                    b.ids,
-                    values_mut(b.write.unwrap()),
-                    cmd,
-                    pool,
-                    |id, a, cmd| f(id, a, ctx, cmd),
-                );
+            Box::new(move |b, ctx, cmd| {
+                let a = values_mut::<A>(b.write.unwrap());
+                for_rows(b.ids, b.active, |i, id| f(id, &mut a[i], ctx, cmd));
             }),
         )
     }
@@ -289,18 +292,9 @@ impl Schedule {
                 read: Some(TypeId::of::<A>()),
                 ..Default::default()
             },
-            Box::new(move |b, ctx, cmd, pool| {
-                let rows = values::<A>(b.read.unwrap());
-                chunks(
-                    b.ids.chunks(GRAIN).zip(rows.chunks(GRAIN)),
-                    cmd,
-                    pool,
-                    |(ids, vs), cmd| {
-                        for (&id, v) in ids.iter().zip(vs) {
-                            f(id, v, ctx, cmd);
-                        }
-                    },
-                );
+            Box::new(move |b, ctx, cmd| {
+                let a = values::<A>(b.read.unwrap());
+                for_rows(b.ids, b.active, |i, id| f(id, &a[i], ctx, cmd));
             }),
         )
     }
@@ -315,22 +309,12 @@ impl Schedule {
                 read: Some(TypeId::of::<B>()),
                 ..Default::default()
             },
-            Box::new(move |b, ctx, cmd, pool| {
+            Box::new(move |b, ctx, cmd| {
                 let a = values_mut::<A>(b.write.unwrap());
-                let vs = values::<B>(b.read.unwrap());
-                chunks(
-                    b.ids
-                        .chunks(GRAIN)
-                        .zip(a.chunks_mut(GRAIN))
-                        .zip(vs.chunks(GRAIN)),
-                    cmd,
-                    pool,
-                    |((ids, a), vs), cmd| {
-                        for ((&id, x), v) in ids.iter().zip(a).zip(vs) {
-                            f(id, x, v, ctx, cmd);
-                        }
-                    },
-                );
+                let read = values::<B>(b.read.unwrap());
+                for_rows(b.ids, b.active, |i, id| {
+                    f(id, &mut a[i], &read[i], ctx, cmd)
+                });
             }),
         )
     }
@@ -344,15 +328,10 @@ impl Schedule {
                 resource: Some(TypeId::of::<R>()),
                 ..Default::default()
             },
-            Box::new(move |b, ctx, cmd, pool| {
+            Box::new(move |b, ctx, cmd| {
+                let a = values_mut::<A>(b.write.unwrap());
                 let r = b.resource.unwrap().downcast_ref::<R>().unwrap();
-                write_rows(
-                    b.ids,
-                    values_mut(b.write.unwrap()),
-                    cmd,
-                    pool,
-                    |id, a, cmd| f(id, a, r, ctx, cmd),
-                );
+                for_rows(b.ids, b.active, |i, id| f(id, &mut a[i], r, ctx, cmd));
             }),
         )
     }
@@ -365,7 +344,7 @@ impl Schedule {
                 resource_mut: Some(TypeId::of::<R>()),
                 ..Default::default()
             },
-            Box::new(move |b, ctx, cmd, _| {
+            Box::new(move |b, ctx, cmd| {
                 f(
                     b.resource_mut.unwrap().downcast_mut::<R>().unwrap(),
                     ctx,
@@ -456,38 +435,50 @@ fn run_wave(
             access: *access,
             kernel,
             commands: &mut n.commands,
+            active_only: n.active_only.unwrap_or(matches!(
+                n.phase,
+                Phase::PreSimulation | Phase::FixedSimulation | Phase::Animation
+            )),
             tables: access.tables(&w.components),
             batches: vec![],
         });
     }
     let tick = w.components.changes.advance();
     let mut matching = vec![false; jobs.len()];
-    for (i, table) in w.components.tables.iter_mut().enumerate() {
-        if table.ids.is_empty() {
+    for (i, archetype) in w.components.tables.iter_mut().enumerate() {
+        if !jobs.iter().any(|job| job.tables.binary_search(&i).is_ok()) {
             continue;
         }
-        for (job, hit) in jobs.iter_mut().zip(&mut matching) {
-            *hit = job.tables.binary_search(&i).is_ok();
-            if *hit {
-                job.batches.push(Batch {
-                    ids: &table.ids,
-                    ..Default::default()
-                });
-            }
-        }
-        if !matching.contains(&true) {
-            continue;
-        }
-        for (&ty, col) in &mut table.cols {
-            if let Some(i) = jobs.iter().position(|j| j.access.write == Some(ty)) {
-                if matching[i] {
-                    col.write_all(tick);
-                    jobs[i].batches.last_mut().unwrap().write = Some(&mut *col.data);
+        for table in archetype.live_pages_mut() {
+            for (job, hit) in jobs.iter_mut().zip(&mut matching) {
+                *hit = job.tables.binary_search(&i).is_ok()
+                    && (!job.active_only || table.active.any());
+                if *hit {
+                    job.batches.push(Batch {
+                        ids: &table.ids,
+                        active: job.active_only.then_some(&table.active),
+                        ..Default::default()
+                    });
                 }
-            } else {
-                for (job, &hit) in jobs.iter_mut().zip(&matching) {
-                    if hit && job.access.read == Some(ty) {
-                        job.batches.last_mut().unwrap().read = Some(&*col.data);
+            }
+            if !matching.contains(&true) {
+                continue;
+            }
+            for (&ty, col) in &mut table.cols {
+                if let Some(i) = jobs.iter().position(|j| j.access.write == Some(ty)) {
+                    if matching[i] {
+                        if jobs[i].active_only {
+                            col.write_active(tick, &table.active);
+                        } else {
+                            col.write_all(tick);
+                        }
+                        jobs[i].batches.last_mut().unwrap().write = Some(&mut *col.data);
+                    }
+                } else {
+                    for (job, &hit) in jobs.iter_mut().zip(&matching) {
+                        if hit && job.access.read == Some(ty) {
+                            job.batches.last_mut().unwrap().read = Some(&*col.data);
+                        }
                     }
                 }
             }
@@ -507,73 +498,54 @@ fn run_wave(
             }
         }
     }
-    let run = |slice: &mut [Job<'_>]| {
-        for job in slice {
-            for batch in job.batches.drain(..) {
-                (job.kernel)(batch, ctx, job.commands, pool);
-            }
-        }
-        0
-    };
+    // Every page is a disjoint borrow, including pages of one large system.
+    // Merge command buffers in original system/page order regardless of work stealing.
+    let count: usize = jobs.iter().map(|j| j.batches.len()).sum();
     if let Some(pool) = pool
-        && jobs.iter().filter(|j| !j.batches.is_empty()).count() > 1
+        && count > 1
         && jobs
             .iter()
             .flat_map(|j| &j.batches)
             .map(|b| b.ids.len())
             .sum::<usize>()
-            >= GRAIN
+            >= 256
     {
-        pool.count_chunks_mut(&mut jobs, 1, run);
+        let mut work = Vec::with_capacity(count);
+        for (i, job) in jobs.iter_mut().enumerate() {
+            for batch in job.batches.drain(..) {
+                work.push((i, job.kernel, batch, Commands::default()));
+            }
+        }
+        let grain = count.div_ceil(pool.total_slots() * 4).max(1);
+        pool.count_chunks_mut(&mut work, grain, |tasks| {
+            for (_, kernel, batch, commands) in tasks {
+                kernel(std::mem::take(batch), ctx, commands);
+            }
+            0
+        });
+        for (i, _, _, mut cmd) in work {
+            jobs[i].commands.0.append(&mut cmd.0);
+        }
     } else {
-        run(&mut jobs);
+        for job in jobs {
+            for batch in job.batches {
+                (job.kernel)(batch, ctx, job.commands);
+            }
+        }
     }
     Ok(())
 }
 
-const GRAIN: usize = 256;
-fn write_rows<A: Component>(
-    ids: &[EntityId],
-    rows: &mut [A],
-    cmd: &mut Commands,
-    pool: Option<&WorkerPool>,
-    f: impl Fn(EntityId, &mut A, &mut Commands) + Sync,
-) {
-    chunks(
-        ids.chunks(GRAIN).zip(rows.chunks_mut(GRAIN)),
-        cmd,
-        pool,
-        |(ids, rows), cmd| {
-            for (&id, a) in ids.iter().zip(rows) {
-                f(id, a, cmd);
-            }
-        },
-    )
-}
-fn chunks<T: Send>(
-    parts: impl ExactSizeIterator<Item = T>,
-    cmd: &mut Commands,
-    pool: Option<&WorkerPool>,
-    f: impl Fn(T, &mut Commands) + Sync,
-) {
-    if let Some(pool) = pool
-        && parts.len() > 1
+fn for_rows(ids: &[EntityId], active: Option<&pages::RowMask>, mut f: impl FnMut(usize, EntityId)) {
+    if let Some(active) = active
+        && !active.full(ids.len())
     {
-        let mut jobs: Vec<_> = parts
-            .map(|part| (Some(part), Commands::default()))
-            .collect();
-        pool.count_chunks_mut(&mut jobs, 1, |jobs| {
-            for (part, cmd) in jobs {
-                f(part.take().unwrap(), cmd);
-            }
-            0
-        });
-        for (_, mut local) in jobs {
-            cmd.0.append(&mut local.0);
+        for i in active.indices(ids.len(), false) {
+            f(i, ids[i]);
         }
     } else {
-        for part in parts {
-            f(part, cmd);
+        for (i, &id) in ids.iter().enumerate() {
+            f(i, id);
         }
     }
 }
