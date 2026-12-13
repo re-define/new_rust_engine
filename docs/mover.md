@@ -2,6 +2,8 @@
 
 [首页](../README.md) · [场景](scenes.md) · [世界分区与 ECS](world-ecs.md)
 
+先从[单人场景](scenes.md#从一份新清单追踪角色)建立可复现的输入。跨帧交接见[三个时钟](architecture.md#三个时钟)，状态正确但显示不连续时参阅[运动与历史排查](operations.md#角色与刚体)。
+
 ## 运行 Highpass
 
 ```powershell

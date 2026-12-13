@@ -4,11 +4,11 @@
 
 ## 输入与输出
 
-[清单](../../scenes/highpass/scene.json) 定义 32 秒相机路径、默认 36 名角色和 32 米分区。构建器接收资源目录和人数，向 World 注册 240 个分区源，返回日夜控制器。所有玩法代码都在本场景包内。
+[清单](../../scenes/highpass/scene.json) 定义 32 秒相机路径、默认 36 名角色和 32 米分区。构建器接收资源目录和人数，向 World 注册 240 个分区源，返回日夜控制器。巡逻路线、翻越逻辑和吊灯属于本场景，树木及角色装配复用 [scene-shared](scene-shared.md)。
 
 ## 执行顺序
 
-1. `landscape::build` 从现有簇归档读取松树、拱门、岩石，加载 glTF 货箱及石块和林地贴图。每段路面注册独立箱体代理。远景保留路基、岩石和拱门等对象，树木等细节仅进入细节层。
+1. `landscape::build` 从现有簇归档读取松树、拱门、岩石，加载 glTF 货箱及石块和林地贴图。每段路面注册独立箱体代理。远景保留路基与拱门，岩石使用简化网格，树干和树冠沿用精细层的网格、材质与风场。箱子与障碍细节只在近处加载。站在 96 米高度时，代理目标半径从地面 240 米扩大到 455 米。
 2. `traffic::build` 绑定 Kimodo 动作库和 21 关节骨架。六列角色各自保存前进方向和下次起跳意图。根实体挂运动学胶囊，其余三件外观通过 `AgentPart` 与根共享生命周期，并用 `SkinComponent::pose_source` 明确读取根实体的蒙皮切片。
 3. 三道障碍位于 Z 等于 −3、6 和 17 米处，分别触发单跳、二段跳和翻越请求。首名角色绑定一对手臂碰撞体，其中一个由动画跟随，另一个通过关节驱动并按 0.32 权重混入姿态。
 4. 两盏吊灯由固定锚点与动态球关节连接。用 `insert_bundle` 一次挂载 `JointLink` 和 `Beacon`。默认 `PreSimulation` 阶段中 `BeaconPhase` 写相位，`BeaconLight` 和 `BeaconTint` 共享读取相位，分别写 `LightComponent` 和 `TintComponent`。自由滚动的球提供真实接触，碰撞冲量进入动画反馈。
@@ -19,16 +19,29 @@
 
 ## 文件流送验证
 
-用 `--scene highpass --cook-cells target/highpass-cooked` 导出 240 个来源。加载生成的目录时，清单中的分区替换构建器生成的同坐标内存蓝图，路线、骨架和灯光仍由 Highpass 负责。用 `--scene target/highpass-cooked --npcs 500 --benchmark 600` 观察 `Agent sets` 和 `World streaming`。当前结果见[双 ECS 对照](../dual-ecs-benchmark.md)，早期数据见[压力测试](../highpass-p45.md)。
+用 `--scene highpass --cook-cells target/highpass-cooked` 导出 240 个来源。加载生成的目录时，清单中的分区替换构建器生成的同坐标内存蓝图，路线、骨架和灯光仍由 Highpass 负责。用 `--scene target/highpass-cooked --npcs 500 --benchmark 600` 观察 `Agent sets` 和 `World streaming`。当前样本见[引擎实测](../engineering-review.md)，历史版本见[双 ECS 对照](../dual-ecs-benchmark.md)和[压力测试](../highpass-p45.md)。
+
+## 按系统拆解回归
+
+建议先用 `--npcs 1` 观察动作，再用 `--npcs 240` 验证压力。改变人群规模会同时增加行为、蒙皮部件和光追加速结构工作，不能把帧率差都归给 UAF。
+
+| 位置 | 场景负责的输入 | 需要核对的引擎输出 |
+| --- | --- | --- |
+| 障碍前 | [traffic.rs](../../scenes/highpass/src/traffic.rs)给出起跳或翻越意图 | `NpcMover` 的模式、起跳次数、支撑状态，随后检查 UAF 的片段与相位 |
+| 吊灯和手臂 | 局部关节锚、驱动参数、混合权重 | 物理关节数、显示姿态与骨骼切片。吊索由 `PendulumCables` 更新 |
+| 信标 | `BeaconPhase` 推进相位，`BeaconLight` 与 `BeaconTint` 消费结果 | 导出图中两个消费者应位于相位写入之后。观察灯光与表面是否同步 |
+| 拱门 | 独立网格和碰撞代理 | 先核对源几何、简化边和驻留，再判断是否只在某个阴影路径缺失 |
+
+[highpass_streaming_round_trip](../../apps/citadel-studio/src/capture/tests.rs) 覆盖往返过程的移动、接触、关节与跨区。当前本机样本记录到 3 个关节、144 次迁移。场景脚本或路线发生变化后，先复核测试断言代表的行为，再比较计数。
 
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[scene-shared](scene-shared.md) |
+| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-world](engine-world.md)、[scene-shared](scene-shared.md) |
 | 上层使用者 | [citadel-studio](citadel-studio.md) |
 
-[lib.rs](../../scenes/highpass/src/lib.rs) · [landscape.rs](../../scenes/highpass/src/landscape.rs) · [traffic.rs](../../scenes/highpass/src/traffic.rs) · [mannequin.rs](../../scenes/highpass/src/mannequin.rs) · [random.rs](../../scenes/highpass/src/random.rs)
+[lib.rs](../../scenes/highpass/src/lib.rs) · [landscape.rs](../../scenes/highpass/src/landscape.rs) · [traffic.rs](../../scenes/highpass/src/traffic.rs) · [mannequin.rs](../../scenes/shared/src/mannequin.rs) · [random.rs](../../scenes/shared/src/random.rs)
 
 ## 排查和验证
 

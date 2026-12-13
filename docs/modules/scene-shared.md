@@ -1,4 +1,4 @@
-# scene-shared · 日夜状态与场景灯光控制
+# scene-shared · 日夜、分区景物及角色装配
 
 [运行手册索引](../modules.md) · [包清单](../../scenes/shared/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
@@ -11,14 +11,30 @@
 1. 清单构建器返回时钟。录像可调用 `apply_video_duration` 将周期设为录制秒数乘节奏系数，并按场景最短周期限制。
 2. 每帧调用 `publish_daylight`，指定时刻优先，否则在循环启用时根据 `dt` 和周期推进，按 24 小时回绕。
 3. `sample_celestial` 一次性求出太阳、月亮、主光方向、颜色、强度和相位。把结果插入或更新到 World 的 `CelestialFrame` 资源，同时返回同一份采样供相机使用。
-4. 场景系统按自己的标记查询灯光并提交变换和组件更新。Highpass 的 `Daylight` 在 `StreamingCommit` 与 `PreSimulation` 之间执行。之后的快照提取再选择主投影光。
+4. 场景系统按自己的标记查询灯光并提交变换和组件更新。两个内置场景共用的 `Daylight` 在 `StreamingCommit` 与 `PreSimulation` 之间执行。之后的快照提取再选择主投影光。
+
+## 分区景物与角色
+
+- [landscape.rs](../../scenes/shared/src/landscape.rs) 按世界位置确定区块。`Cells::add` 可复用网格，`add_with_proxy` 接受独立的代理网格。`rock_shell` 按包围盒三轴各 12 段聚合顶点，过滤重叠和退化面。每组从实际顶点选取接近质心的 UV，适用于远处岩面。
+- `Tree::load` 为树干和树冠按共同包围盒生成风蒙皮。`plant` 把相同的两件网格、变换、材质和投影标记写入分区的两层。细节层带 `WIND_ANIMATED`，代理层带 `HLOD_PROXY | VOXEL_FOLIAGE`。两层共享位置决定的 12 骨风场和同一个簇层级，树干用 PBR，树冠用 Foliage。代理不会为单棵树运行 UAF 或物理。远景细化程度由屏幕误差和驻留页决定，见[几何页预取](engine-render-core.md#几何页预取)。
+- [couriers.rs](../../scenes/shared/src/couriers.rs) 组装 [21 关节角色](../../scenes/shared/src/mannequin.rs)、Kimodo 动作库、运动学胶囊和首名角色的手臂约束。调用方提供出生点、服装和 `AgentBehavior`。具体路线在各场景中。`Lcg` 提供可复现的随机序列。
+
+## 一名 Courier 对应多少对象
+
+[生成函数](../../scenes/shared/src/couriers.rs)先准备共享骨架、动作库和网格，再向场景回调获取每名角色的初始位置、配色和行为。四个外观网格分别对应四个可见实体。第一件是根，持有 Mover、行为和 `UafInstance`。另外三件建立挂接关系，并通过 `AgentPart` 和 `SkinComponent::pose_source` 引用根。四个可见部件共享一次姿态求值，渲染时仍可能产生四份实例工作。
+
+第一名角色额外创建两个骨骼碰撞体用于物理姿态验证。序号从零开始，`i >= 24` 的角色附加 `max_pose_hz = 30`。该策略限制普通姿态的最高更新频率，关键事件可提前求值，移动控制器仍单独工作。为单个场景增加路线时只需修改提供 `Courier` 的回调。改变所有角色的外观装配或骨架契约才需要改共享包。
+
+## 复用场景系统
+
+场景在构建时调用 `daylight` 注册规则，帧开始前由 `SceneClock` 发布本次天体数据。修改昼夜速度时分别检查交互、视频和审计路径的时钟参数。排查树木层切换时运行 `tree_layers_share_dags_materials_and_wind_without_proxy_physics`，它检查两层实体描述及共享资产，不代替实际像素对比。
 
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-world](engine-world.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[scene-highpass](scene-highpass.md) |
+| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md) |
 
 [lib.rs](../../scenes/shared/src/lib.rs) · [day_night.rs](../../scenes/shared/src/day_night.rs)
 

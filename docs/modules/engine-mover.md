@@ -19,12 +19,25 @@
 
 `NpcMover` 是[运行时节点](../../crates/engine-runtime/src/runtime/movement.rs)。它在 `AgentActivity`、`PhysicsBindings` 后执行，读取 `SceneQueries` 和本帧意图。每项作业只借用自己的 `MoverComponent` 与 `AgentController`，将结果交给统一写回。`Animation` 阶段可以读取本帧位置与移动状态，随后 `EvaluateAnimation` 消费片段请求和触发事件。物理世界仅接收角色的运动学目标，刚体积分留在后端。
 
+## 一次输入如何穿过多个时间步
+
+假设连续两帧各用 1/120 秒。第一帧按下跳跃，第二帧松开。第一帧可能没有模拟步，[simulate_frame](../../crates/engine-mover/src/mover.rs) 保留按下边沿直到下一次积分。连续按住只产生一次边沿，二段跳需要再次触发。若一帧推进两个子步，按键只在第一个子步消费，累计根位移和偏航均分给两个子步。`display_pose` 从上一固定步和当前状态插值，脚底支撑仍按模拟位置判断。
+
+| 故障 | 检查顺序 |
+| --- | --- |
+| 角色悬在坡面上 | 确认看到的是显示姿态还是模拟位置，核对脚底、`body_offset`、胶囊半径和支撑命中法线 |
+| 翻越意图触发但不移动 | 先查 `probe_vault` 的路径与落点，再看模式是否切换，最后查动画相位和扭曲目标 |
+| 换区后原地踏步 | 检查活动状态，脚下格和支撑格的就绪位，以及查询的来源帧 |
+| 人数增加后 CPU 突变 | [批量控制器](../../crates/engine-runtime/src/runtime.rs)要求至少 64 个作业、多个工作槽和全部活跃行为允许并行。一个不安全的活跃行为会使整批走串行路径 |
+
+扩展移动模式时先定义速度、接地、退出条件和下一段轨迹，再接入动画。写回碰撞体时区分传送与连续运动目标。验证至少覆盖短按、长按、二次按下、零子步、连续子步和落地后的重新起跳，已有 `fixed_movement_preserves_short_press_and_frame_rate_independent_travel` 等测试可作为起点。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-physics](engine-physics.md) |
-| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
 
 [mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs)
 

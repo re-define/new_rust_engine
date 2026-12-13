@@ -1,6 +1,16 @@
 # New Rust Engine
 
-这是一个用 Rust 2024 和 Vulkan 1.3 实现的实时渲染引擎。工作区包含 22 个包，程序入口是 [Citadel Studio](apps/citadel-studio/src/main.rs)。引擎通过场景清单创建世界，既可以在 Windows 窗口中交互运行，也可以离屏测量 GPU、检查闪烁或录制视频。
+这是一个用 Rust 2024 和 Vulkan 1.3 实现的实时渲染引擎。工作区包含 23 个包，程序入口是 [Citadel Studio](apps/citadel-studio/src/main.rs)。引擎通过场景清单创建世界，既可以在 Windows 窗口中交互运行，也可以离屏测量 GPU、检查闪烁或录制视频。
+
+## 从哪里读起
+
+| 目标 | 入口 |
+| --- | --- |
+| 搞清场景、World ECS、渲染 ECS 和 RHI 如何协作 | [架构与一帧的生命周期](docs/architecture.md) |
+| 创建单人场景并追踪运行结果 | [从一份新清单追踪角色](docs/scenes.md#从一份新清单追踪角色) |
+| 找到某个模块的职责、接口、源码和测试 | [23 个包的运行手册](docs/modules.md) |
+| 排查角色、分区、画面问题或队列耗时 | [开发与故障排查](docs/operations.md) |
+| 看当前瓶颈、测量条件和下一步验证方案 | [引擎实测与改进顺序](docs/engineering-review.md) |
 
 ## 在 Windows 上运行
 
@@ -34,6 +44,17 @@ Invoke-Item .\target\graphs\systems.html
 ```
 
 打开本地页面可从 World 系统查看到渲染系统、存活的 GPU 工作和实际 RHI 队列。相同目录的 `world.json` 和 `render.json` 可供工具读取。见[系统图与扩展接口](docs/system-graphs.md)和[重构前后实测](docs/dual-ecs-benchmark.md)。
+
+## Greenreach 河谷巡游
+
+[Greenreach](docs/modules/scene-greenreach.md) 用 384 名持续移动的角色、两类树冠、蕨类、河谷和石桥展示流送。按 F 可以随镜头从桥面升至 156 米。World 面板的 `Prx` 同时显示代理区块数和当前目标半径。基准中的 `World proxies` 报告半径范围、实际驻留区块数范围以及峰值块数。
+
+```powershell
+& $studio --scene greenreach
+& $studio --scene greenreach --benchmark 600
+& $studio --scene greenreach --shadows vsm --benchmark 600
+& $studio --scene greenreach --npcs 1000 --width 1920 --height 1080 --benchmark 600
+```
 
 ## Highpass 可靠性场景
 

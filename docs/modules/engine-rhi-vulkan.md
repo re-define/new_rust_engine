@@ -19,6 +19,19 @@
 
 导出[系统图](../system-graphs.md)后，`render.json` 的 `gpu` 表示裁剪后的执行状态，`batches` 表示计划，`rhi` 提供实际队列、族号、批次等待和计时。比较同一帧的记录。独立的 GPU 区间可重叠，批次时间之和不能作为总帧时长。
 
+## 检查一次 GPU 交接
+
+以 Greenreach 的天空查表和直接光为例。天空节点在这台设备的异步计算队列上更新资源，直接光在图形队列读取。先在 `render.json` 中查生产者和消费者所属批次，再核对消费者的 `waits`，最后看 RHI 记录中的队列族和时间。命令是 Dispatch 并不能说明它运行在异步计算队列上。
+
+| 观察 | 解释和下一步 |
+| --- | --- |
+| 当前批次没有 `waits` | 先看同一队列的前序工作，再查是否确实跨队列消费。没有显式跨队列等待也可能受同队列顺序约束 |
+| 帧结束时异步计算仍有任务 | 复用帧槽前必须覆盖尾批。检查 `compute_tail_is_joined_once` 和 [RHI 提交](../../crates/engine-rhi-vulkan/src/rhi_thread.rs) |
+| CSV 少了样本 | 检查队列是否支持有效时间戳、本次捕获帧范围和最后是否排空。无读数不能填成 0 |
+| 单帧耗时异常大 | 先看 `timestamp_valid_bits` 和回绕，再比较隔离与重叠模式，排查等待是否落到后续工作区间 |
+
+[计时器](../../crates/engine-rhi-vulkan/src/profiler.rs)按捕获会话归档。重复导出时用 `late_results_do_not_leak_into_new_captures` 检查迟到结果，用 `wraps_valid_bits_and_keeps_queue_origins_independent` 验证回绕。设备队列族编号、时间戳位数和可用扩展随驱动与硬件改变，应把本机条件和结果一起保存。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |

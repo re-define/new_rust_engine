@@ -17,6 +17,18 @@
 
 `FogInject` 读取灯光表和阴影资源，光追路径还声明 TLAS 访问。`FogIntegrate` 只消费散射结果，`Atmosphere` 等待积分结果和 `RelaxAtrous` 输出。`WorldScatter` 发布类型化点集。`ParticleClear` 建立 `ParticleEnergy`，`ParticleSplat` 写能量，`ParticleComposite` 累加到 HDR。关闭粒子后，无消费者的 GPU 点生成可被裁剪。
 
+## 拆分雾、天空和粒子的贡献
+
+[雾注入](../../shaders/volumetric_fog.slang)处理体积格点的局部量，积分阶段积累视线上的光和透射。若雾在运动中出现水平条纹，先比较同一深度附近相邻切片和纹理边界，再检查阴影可见性。若只在远景和天空交界处出现，优先检查大气合成使用的可见深度。
+
+| 配置 | 希望隔离的工作 | 需要保留的控制量 |
+| --- | --- | --- |
+| `--particles off` | 停止粒子清理、散布与合成路径 | 保留相同 PCG、天空、时刻和相机 |
+| `--particles fireflies` 或 `snow` | [模拟与写入能量](../../shaders/particles.slang)的模式差异 | 固定 PCG 点、输出分辨率和直接光 |
+| `--pcg off` | 去掉 GPU 点缓冲输入，允许粒子使用备用发射方式 | 它还会影响内置场景的植被生成。比较整帧时记录可见物体数量 |
+
+`ParticleClear` 初始化本帧中间缓冲，`ParticleSplat` 累加贡献，`ParticleComposite` 与 HDR 合成。新增粒子模式要检查关闭再开启、无点输入和非整工作组尺寸，避免读取上次启用时留下的能量。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |

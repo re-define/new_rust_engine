@@ -9,7 +9,7 @@ World 在游戏线程管理空间块、注册表、挂接关系和可选组件�
 ## 执行顺序
 
 1. `register_chunk_blueprint` 或 `register_chunk_file` 登记来源。`StreamIndex` 在大地图上按 Z 和 X 排序，查询视点、预测点和各模拟中心附近的窗口，同时保留旧驻留分区用于降级。
-2. `stream_frame` 调度异步读取，按票号剔除过期结果，根据预算提交完整分区。`stream_sync` 用于要求本次完成的调用。投放实体时先申请带代次身份，再写空间行和反向定位。
+2. [高度与预测](../scenes.md#驻留与更新)决定本帧代理范围。`stream_frame_facing` 传入相机方向以排序新代理。`stream_frame` 调度异步读取，按票号剔除过期结果，根据预算提交完整分区。`stream_sync` 用于要求本次完成的调用。投放实体时先申请带代次身份，再写空间行和反向定位。
 3. `EntityRegistry` 统一记录空间行以及原型、页和组件行。`insert_bundle_batch` 按源表规划迁移，`Components` 缓存匹配表。变更追踪随列迁移，`Schedule` 按阶段与读写依赖分发任务，在阶段末提交命令。
 4. `migrate_dirty` 只处理进入脏集合的可移动实体。蓝图对象移出来源后保留来源行身份，原区重载跳过已提升的对象。最终销毁清除可选组件、挂接和物理活动记录。
 
@@ -33,12 +33,31 @@ World 在游戏线程管理空间块、注册表、挂接关系和可选组件�
 
 类型化系统按组件与资源的类型、读写模式、显式依赖及独占边界分批。作业内对已有列的写入在下一波可见，创建或删除等命令到阶段末才生效。大范围退役按页记录删除，消费者发现游标失效时重建。父子关系独立于物理页，拆除子节点会同时修正左右兄弟，父节点退役只解除直接子节点的挂接。
 
+## 两种行位置与三种修改
+
+| 操作 | 空间块 | 原型页 | 读者注意事项 |
+| --- | --- | --- | --- |
+| 角色从 A 区走到 B 区 | `migrate_dirty` 更新空间位置 | 运行时角色的组件组合不变时可以留在原页 | 下一批通过实体 ID 重新定位 |
+| 增加一个组件 | 位置可保持 | 移至新组合对应的原型，原页可能用尾行补洞 | 先结束页借用再提交结构变更 |
+| 一整个分区退役 | 释放对应块 | 分区独占页可以整页回收 | 删除游标和快照失效仍需处理 |
+
+[空间块](../../crates/engine-world/src/block_soa.rs)的容量为 736 行。[原型页](../../crates/engine-world/src/ecs/pages.rs)按实体 ID、各列元素及变更标记的估算大小，把 32 KiB 目标换算为 1 至 512 行，再向下取二的幂。它是列容量估算，堆外数据及向量自身开销另计。高频系统遍历所需列，大型共享资源用句柄间接引用。少量可选组件的组合过多时，先看实际页占用再决定是否合并。
+
+## 建立一个增量读者
+
+1. 首次读取时记住 `world_id()`，构建全量索引，保存 `change_tick()`。两个消费者应各自保存游标。
+2. 下一轮从相同游标读取 `query_changed` 与 `removed_since`。同一个 ID 在窗口内可能经历移除和重新添加，最终以当前组件是否存在为准。
+3. [删除记录](../../crates/engine-world/src/ecs/changes.rs)按组件类型保存，容量上限是 4,096 项，溢出按整批处理。`None` 表示已漏掉记录，空迭代器才表示没有删除。世界身份变化或记录丢失时重建索引，成功后再推进游标。
+4. 退役、外部读取失败、取消后迟到的结果和实体槽复用应分别测试。大型分区可在 [build.rs](../../crates/engine-world/src/world/partition/build.rs) 追踪尚未发布的构建，检查正式发布前查询和物理绑定是否仍指向旧层。
+
+实操见[流送排查](../operations.md#流送和资源)与[批量组件示例](../world-ecs.md#批量操作和变更游标)。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-jobs](engine-jobs.md) |
-| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)（仅测试）、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
 
 [world.rs](../../crates/engine-world/src/world.rs) · [world/registry.rs](../../crates/engine-world/src/world/registry.rs) · [world/partition.rs](../../crates/engine-world/src/world/partition.rs) · [world/partition/build.rs](../../crates/engine-world/src/world/partition/build.rs) · [streaming.rs](../../crates/engine-world/src/streaming.rs) · [block_soa.rs](../../crates/engine-world/src/block_soa.rs) · [ecs.rs](../../crates/engine-world/src/ecs.rs) · [ecs/archetype.rs](../../crates/engine-world/src/ecs/archetype.rs) · [ecs/pages.rs](../../crates/engine-world/src/ecs/pages.rs) · [ecs/presentation.rs](../../crates/engine-world/src/ecs/presentation.rs) · [ecs/schedule.rs](../../crates/engine-world/src/ecs/schedule.rs) · [ecs/select.rs](../../crates/engine-world/src/ecs/select.rs) · [world/spatial.rs](../../crates/engine-world/src/world/spatial.rs) · [ecs/bundle.rs](../../crates/engine-world/src/ecs/bundle.rs) · [ecs/changes.rs](../../crates/engine-world/src/ecs/changes.rs) · [scene_graph.rs](../../crates/engine-world/src/scene_graph.rs) · [light.rs](../../crates/engine-world/src/light.rs)
 

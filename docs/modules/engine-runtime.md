@@ -16,7 +16,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 ## 角色和自定义系统
 
-`NpcAgent` 用于装配。控制器、移动、动画与激活状态留在 World 组件页。`AgentSets` 根据休眠格子、策略游标和物理活动通知构造本帧工作表。活动角色按槽位排序后从相应的列借用组件，低频行为只读移动状态。恢复时清理上一段显示插值，骨骼体随所属角色启停。
+`NpcAgent` 用于装配。控制器、移动和动画实例留在 World 组件页，运行时另行维护角色活动集合。`AgentSets` 根据休眠格子、策略游标和物理活动通知构造本帧工作表。活动角色按槽位排序后从相应的列借用组件，低频行为只读移动状态。恢复时清理上一段显示插值，骨骼体随所属角色启停。
 
 `SceneBuilder::world_graph` 可插入具有前后依赖的场景节点。声明了读写的共享节点按依赖最早可用批次运行，每批结束提交独立命令缓冲。`SceneBuilder::systems` 在以下阶段运行类型化任务。`validate_systems()` 检查图，`world_system_graph()` 导出名称、依赖和阶段展开结果。详见[案例与执行边界](../system-graphs.md)。
 
@@ -36,12 +36,25 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 `FixedClock` 仅对已注册的固定步玩法系统累积，保留不足一步的时间，长帧超过四步的整步积压丢弃。同一帧的多步共享帧号。Rapier 仍按原异步输入和求解节奏工作。阶段之间的直接写入及已提交命令可见，晚于物理绑定的增删在下一轮绑定时生效。调度图注册后可先调用 `validate()`。跨阶段反向依赖与环会返回错误。
 
+## 把一次慢帧拆开看
+
+[step_frame](../../crates/engine-runtime/src/runtime.rs) 的 GT 计时从验证系统计划开始，直到取出快照，随后才调用 `render_frame`。所以 GT 数值很小、整帧却很慢时，需要继续看等待上轮回复、帧槽、GPU 和呈现。物理求解与查询耗时属于收回的上轮结果。`Named scene systems` 覆盖整批派发及命令提交，不能把同批各节点耗时再加一遍。
+
+| 现象 | 先核对的代码和字段 |
+| --- | --- |
+| 角色已出现但没有起步 | [movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) 中的活动位、`SceneQueries::source_frame`、支撑区 `query_ready` |
+| 组件修改晚一帧 | [graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) 中的阶段边界、命令提交批次和 `ExtractSnapshot` 位置 |
+| 同样人数忽然全变串行 | `NpcMoverSystem::run` 的作业数量和每个活跃行为的 `parallel_safe`，再查场景任务波次的调度成本 |
+| 画面已更新但统计还是旧帧 | [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) 的 `in_flight`、回复帧和当前采样方式 |
+
+`FixedSimulation`、每个角色的积分和物理线程分别持有时间余数。低帧率时不要用渲染帧序号代替实际物理步数。详见[三个时钟](../architecture.md#三个时钟)。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-ui](engine-ui.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-ui](engine-ui.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
 
 [scene.rs](../../crates/engine-runtime/src/scene.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [runtime/graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) · [runtime/frame.rs](../../crates/engine-runtime/src/runtime/frame.rs) · [runtime/movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) · [runtime/animation.rs](../../crates/engine-runtime/src/runtime/animation.rs) · [runtime/physics.rs](../../crates/engine-runtime/src/runtime/physics.rs) · [simulation.rs](../../crates/engine-runtime/src/simulation.rs) · [simulation/agents.rs](../../crates/engine-runtime/src/simulation/agents.rs) · [simulation/bodies.rs](../../crates/engine-runtime/src/simulation/bodies.rs) · [physical.rs](../../crates/engine-runtime/src/physical.rs) · [render_systems.rs](../../crates/engine-runtime/src/render_systems.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) · [camera.rs](../../crates/engine-runtime/src/camera.rs) · [telemetry.rs](../../crates/engine-runtime/src/telemetry.rs)
 

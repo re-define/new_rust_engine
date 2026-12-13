@@ -27,6 +27,17 @@
 
 [失效计算](../../shaders/vsm_invalidate.slang)跟踪完整投影身份、几何版本和变换。移动其他实体导致稠密表换槽时，静止物体可以复用旧页。原 ID 的几何资源重载时必须重新绘制受影响的页。运行 `vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload` 可区分这两种行为。
 
+## 先判断成本来自哪里
+
+| 现象 | 首先比对 | 下一次实验 |
+| --- | --- | --- |
+| 阴影跳变并伴随 `overflow_frames` | `Shadow jobs` 分别统计近砖、远砖、近三角形、远三角形。检查最终 `dropped` | 降低任务上限复现重试，然后移除限制，核对相同镜头能否恢复 |
+| 没有丢任务，但 VSM 很慢 | `VSM Clipmaps` 请求量、命中率、脏页和 `VsmRasterDirtyPages` | 固定光向与相机，分别移动投射体和接收面，分辨页失效与投射体遍历成本 |
+| 光追路径随人数变慢 | `MegaGeometrySkinVertices`、`MegaGeometryInstantiateSkinCLAS`、`MegaGeometryBuildSkinBLAS` 和 `MegaGeometryRayShadows` | 同一路径改变人数。把加速结构更新和最终射线查询分开计时 |
+| 树叶轮廓和光追阴影对不上 | [光追场景](../../crates/engine-render-core/src/ray_scene.rs)中的原始几何、风姿态和不透明假设 | 在同一机位对比 VSM 与光追，确认差异是否只跟风摆、细枝或体素级别有关 |
+
+[几何模板](../../crates/engine-render-core/src/cluster_templates.rs)允许复用拓扑。模板可复用并不保证本帧无需更新变形后的加速结构。硬件能力和路径限制见[渲染手册](../rendering.md)。本机对照见[性能与改进计划](../engineering-review.md)。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |

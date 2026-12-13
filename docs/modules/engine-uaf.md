@@ -19,12 +19,24 @@
 
 `UafInstance` 属于 World 原型页，`AgentActivity` 决定本轮需要处理哪些实体。`NpcMover` 写入运动结果后，[EvaluateAnimation](../../crates/engine-runtime/src/runtime/animation.rs)按稳定工作表借用实例，处理冷启动、动作切换、扭曲目标及缓存。`PhysicalPose` 再按权重叠加刚体结果。显示蒙皮切片由 `SkinComponent` 指定的姿态源共享。运行时系统图控制先后依赖，单个角色的姿态程序仍根据图节点决定本次实际工作量。
 
+## 同一个角色的三种更新频率
+
+| 工作 | 负责模块 | 可以省掉的工作 |
+| --- | --- | --- |
+| 移动和事件 | [控制器执行](../../crates/engine-runtime/src/runtime/movement.rs) | 活动和支撑状态决定是否前进。降低姿态求值频率不会自动减少扫掠次数 |
+| 动画图求值 | `UafInstance` 与 [姿态作业](../../crates/engine-runtime/src/runtime/animation.rs) | 根据角色重要性、片段和状态决定本次是否采样和混合 |
+| 显示与运动历史 | `PhysicalPose`、快照与 GPU 蒙皮 | 可复用已有姿态或共用骨骼切片。渲染仍要处理可见几何和上一显示姿态 |
+
+[基础频率](../../crates/engine-runtime/src/runtime.rs)按 `屏高 / tan(垂直视场角 / 2) / 距离` 估算重要性。大于 48 时允许每帧求值，大于 20 且不超过 48 时取 30 Hz，否则取 15 Hz。场景策略还可限制最高频率。选中、存在扭曲目标、离地、冲量大于 2 或上一根运动要求忽略障碍时会触发关键路径。切换片段和命中事件还可能打断原定间隔。
+
+例如 384 名角色在 Greenreach 的 1080p 巡游中平均只有 132.3 次图求值。不要用这个数推算可见实例数或硬件光追的蒙皮量。先比较 `Agent sets` 和 `UAF`，再读 `UAF VM` 的任务数、采样数、缓存命中和混合深度。对照 `cadence_preserves_elapsed_time_and_interrupts_without_lag` 检查降频后的时间推进，改图时用 `shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack` 验证共享分支。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[scene-shared](scene-shared.md) |
 
 [graph.rs](../../crates/engine-uaf/src/graph.rs) · [program.rs](../../crates/engine-uaf/src/program.rs) · [motion_bank.rs](../../crates/engine-uaf/src/motion_bank.rs) · [traits.rs](../../crates/engine-uaf/src/traits.rs) · [warping.rs](../../crates/engine-uaf/src/warping.rs)
 

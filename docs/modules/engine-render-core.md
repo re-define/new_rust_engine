@@ -9,8 +9,8 @@
 ## 执行顺序
 
 1. `RenderWorld` 根据组件的写入和删除游标更新渲染绑定。`BoundsPool` 维护共享的局部包围体。替换网格或装配件时，通过资产到块的反向索引使对应静态页失效。受影响的实例在重载帧丢弃运动历史。`RenderScene::instance_batches` 按顺序提供静态页和临时列范围，`instances` 提供逐行视图。
-2. `FeedbackReceive` 读取已退役帧的反馈，`AssetChanges` 比较资产修订。`GeometryPool` 和 `SurfacePool` 维护共享资源，`SkinUpload`、`LightUpload` 和 `InstanceSync` 分别更新矩阵、灯和稠密实例表。`ViewUniforms` 构造相机常量。
-3. `SceneTransfer` 提交必需的表更新。`TextureStreaming` 与 `GeometryStreaming` 按各自预算调度页，`StreamingStats` 汇总状态。`RayScene` 按需准备加速结构。`BindTargets` 建立帧资源和黑板。
+2. `FeedbackReceive` 读取已退役帧的反馈，`AssetChanges` 比较资产修订。`GeometryPool` 和 `SurfacePool` 维护共享资源，`SkinUpload`、`LightUpload` 和 `InstanceSync` 分别更新矩阵、灯和稠密实例表。`GeometryPrefetch` 汇合 GPU 反馈和本帧实例的投影信息，先发出读请求。随后 `ViewUniforms` 构造相机常量。
+3. `SceneTransfer` 提交必需的表更新。`TextureStreaming` 处理虚拟贴图，`GeometryStreaming` 按安装预算接收几何页、修补父子依赖并记录上传，`StreamingStats` 汇总状态。`RayScene` 按需准备加速结构。`BindTargets` 建立帧资源和黑板。
 4. [功能系统](../../crates/engine-runtime/src/render_systems.rs)消费只读 `RenderContext`，按依赖写入 `GpuSystemGraph`。`FrameOutput` 标记外部输出和回读。GPU 编译器校验资源，反向裁剪未使用工作，跟踪每个 mip 的访问，按队列生成批次，再降为 RHI 屏障、等待、渲染段和命令。
 5. 快照消费完成后可以回收临时列。GPU 实际使用的物理页、表范围、加速结构和上传内存分别遵守时间线与在飞帧限制。
 
@@ -21,16 +21,55 @@
 - 实例槽优先保留本帧范围内仍存活的旧映射，再填空位。压紧表后根据目的槽的旧数据发送补丁。实体 ID 与 GPU 槽分离。追踪 GPU 页 IO 还要携带资产槽代次，迟到的请求不能写入已复用的槽。
 - 材质以基础 ID、参数集和纹理集为键。颜色覆盖属于实例列。几何键还包含簇和体素策略。同一网格可同时走传统与簇路径。见[材质池和历史](../rendering.md)与[系统图](../system-graphs.md)。
 
+## 几何页预取
+
+1. [注册几何资产](../../crates/engine-render-core/src/geometry_streaming.rs)时，`ViewHints` 按流式页汇总簇组的最大有限父级误差，跳过常驻根页。每帧 [InstanceSync](../../crates/engine-render-core/src/gpu_scene/systems.rs) 用焦距、最大轴缩放和包围球最近距离求每个 DAG 在相机前方的最大投影比例。新分区进入第一份快照时就可参与估算。
+2. `GeometryPrefetch` 先提交已到达的 GPU 反馈，再按粗到细交错处理各资产。父级误差的投影首次越过 `1.65 / 1.2` 像素时才建议读取。常驻或正在读取的目标页不重复请求。预取使用基础误差，实际 GPU 切分还受运行时压力调节。
+3. 预读数量受剩余物理页、当帧安装预算（默认 24）和 32 页上限限制。队列达到总容量一半即停止追加预测请求。预读使用主视图最低优先级，沿用几何流送的父页依赖、代次和校验。基准输出 `Geometry feedback` 的 `prefetched` 统计新增预读请求。
+4. 首帧不阻塞等盘。预算不足、预读未命中或尚未完成时，继续显示已驻留的父级并通过 GPU 反馈细化。预读不会自行改变屏幕误差或放宽可见性和阴影队列。
+
+## 三类页预算如何相互影响
+
+[PageBudgets](../../crates/engine-render-core/src/paging.rs) 默认每帧允许安装 24 个几何页，其中仅由阴影请求的页最多 6 个。纹理上传预算是 64，运行时纹理另受 8 个的限制。VSM 深度更新上限为 160。几何页和纹理各自处理反馈，VSM 另有物理页池和投影任务容量。各项的计量单位与瓶颈不同。
+
+例如阴影投射体只显示粗级时，先看 `shadow_only`、`shadow_installs` 和在途读取，再查 VSM 脏页与队列重试。如果主视图和阴影都稳定，只有纹理模糊，检查纹理反馈冲突和 mip 偏置。调大几何预算前也要看暂存上传可用空间、依赖页是否就绪及是否被在飞帧占用。
+
+## 大批量传统网格的可见性
+
+旧的 Vis64 只保留传统可见槽的低 13 位。每个批次先按最大成员数预留空间，因此即使只有少量实体通过剔除，后续批次的槽也可能超过 8,191。槽位回绕会令材质分箱和三角形解析读错网格，甚至访问超出范围的索引。高处增加树木代理和大规模 NPC 时尤其容易触发。
+
+- [编排批次](../../crates/engine-render-core/src/gpu_scene/systems.rs) 优先排布单个网格超过 8,192 个三角形的批次。大网格共用前 8,192 个槽，单个最多 65,536 个三角形。超限时在 CPU 返回错误，拆分网格或切换到簇路径后可以重新加载。
+- [Vis64 编码与解码](../../shaders/common.slang) 使用 `11` 存放 17 位 GPUScene 实例号和 13 位三角形号，覆盖全部 131,072 个实例槽。三角形号从 8,192 开始改用 `10`，保留可见性阶段、13 位可见槽和 16 位三角形号。位数由 [layout.rs](../../crates/engine-render-core/src/layout.rs) 传给着色器。分箱和材质解析共享 `decodeTradTri`，原有簇和体素编码保持不变。
+- 基准输出 `peak traditional` 统计整段巡游中的传统实例峰值。`cargo test -p citadel-studio greenreach_dense -- --ignored --nocapture` 用 1,800 名 NPC 和高空森林跨过旧上限，并等待图像回读。
+
 ## GPU 编译边界
 
 命名系统决定逻辑产物和注册关系。编译 GPU 指令时还须逐项声明图像、缓冲区和加速结构的真实访问，避免遗漏着色器设备地址访问。`GpuCommand` 中的复制、填充、间接参数自动补齐相关依赖。别名生命周期影响跨队列排序。异步工作若无法满足队列约束会回退到图形队列并重新计算批次。
+
+## 从快照追到 GPU 工作
+
+| 问题 | 查哪个阶段 | 如何缩小范围 |
+| --- | --- | --- |
+| World 看得到，画面完全没有 | `ExtractSnapshot`、`InstanceSync` | 用完整实体 ID 查提取列、几何及表面键和可见标记，再查实例槽与包围体 |
+| 新材质出现后旧实例也变色 | `SurfacePool`、`SceneTransfer` | 核对基础资源与实例覆盖、引用计数、旧表槽退役和上传目标 |
+| 运动中出现拖尾 | `SkinUpload`、`ViewUniforms` | 比较显示姿态来源、前一视图原点、失效历史和当前蒙皮切片 |
+| 系统存在但 GPU 样本为空 | `is_enabled`、输出依赖、间接计数 | 分别查渲染节点是否跳过、GPU 节点是否被裁掉、间接执行是否有实际工作 |
+
+## GPU 图编译的四个观察点
+
+1. [访问声明](../../crates/engine-render-core/src/rdg.rs)记录图像、mip、缓冲和读写方式。只读一个 mip 时可用 `RdgImageAccess::mip`，整图使用才声明 `all`。设备地址间接访问的数据也要显式描述。
+2. [依赖计划](../../crates/engine-render-core/src/rdg/plan.rs)分析资源生产和消费。中间结果没有通往输出的路径时，先查是否漏报读取或外部副作用。
+3. [队列批次](../../crates/engine-render-core/src/rdg/batches.rs)把可并行工作分组并确定跨队列交接。动态开关改变图后要同时查看 `gpu.nodes` 与 `batches`。
+4. [命令生成](../../crates/engine-render-core/src/rdg/lower.rs)跟踪资源状态和别名占用，产生屏障与提交内容。临时内存省了多少、屏障是否增加、是否真的重叠，需要分开衡量。
+
+例如新增一个读取降噪颜色的特效，先在渲染系统图声明输入和结果，在 GPU 图登记对实际图像的读取和写入，再让下游消费新结果。关闭特效时也要提供可读的输出。用[两套系统图](../operations.md#核对系统图)检查前后差异。
 
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-world](engine-world.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[engine-ui](engine-ui.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[engine-ui](engine-ui.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md) |
 
 [snapshot.rs](../../crates/engine-render-core/src/snapshot.rs) · [snapshot/columns.rs](../../crates/engine-render-core/src/snapshot/columns.rs) · [snapshot/frame_column.rs](../../crates/engine-render-core/src/snapshot/frame_column.rs) · [snapshot/extract.rs](../../crates/engine-render-core/src/snapshot/extract.rs) · [snapshot/extract/bindings.rs](../../crates/engine-render-core/src/snapshot/extract/bindings.rs) · [snapshot/extract/geometry.rs](../../crates/engine-render-core/src/snapshot/extract/geometry.rs) · [systems.rs](../../crates/engine-render-core/src/systems.rs) · [context.rs](../../crates/engine-render-core/src/context.rs) · [blackboard.rs](../../crates/engine-render-core/src/blackboard.rs) · [gpu_scene/systems.rs](../../crates/engine-render-core/src/gpu_scene/systems.rs) · [gpu_scene/instances.rs](../../crates/engine-render-core/src/gpu_scene/instances.rs) · [gpu_scene/surfaces.rs](../../crates/engine-render-core/src/gpu_scene/surfaces.rs) · [rdg.rs](../../crates/engine-render-core/src/rdg.rs) · [rdg/plan.rs](../../crates/engine-render-core/src/rdg/plan.rs) · [rdg/batches.rs](../../crates/engine-render-core/src/rdg/batches.rs) · [rdg/lower.rs](../../crates/engine-render-core/src/rdg/lower.rs) · [rdg/capture.rs](../../crates/engine-render-core/src/rdg/capture.rs) · [paging.rs](../../crates/engine-render-core/src/paging.rs) · [geometry_streaming.rs](../../crates/engine-render-core/src/geometry_streaming.rs) · [virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs) · [ray_scene.rs](../../crates/engine-render-core/src/ray_scene.rs) · [cluster_templates.rs](../../crates/engine-render-core/src/cluster_templates.rs) · [layout.rs](../../crates/engine-render-core/src/layout.rs)
 

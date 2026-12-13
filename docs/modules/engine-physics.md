@@ -21,12 +21,29 @@
 
 [PhysicsBindings](../../crates/engine-runtime/src/simulation/bodies.rs)合并进入和退出事件、`PhysicsProxyComponent` 的变更和移除、同一 ID 的资产修订以及延迟加载结果。暂停的刚体保留可恢复速度。重新绑定时同步依附的关节。角色等待支撑区的碰撞体出现在查询快照后再移动。排查掉落应同时核对分区驻留、物理提交帧和查询来源帧。
 
+## 输入、输出与空间查询
+
+[PhysicsInputBuffer](../../crates/engine-physics/src/backend.rs) 分开保存结构变更、运动学目标、传送、冲量、骨骼所有者、过滤规则和关节驱动。控制器在游戏线程提交意图后，物理线程独占后端。`PhysicsOutputBuffer` 保存动态体姿态、接触、触发、查询快照和性能统计。[线程循环](../../crates/engine-physics/src/thread.rs)的请求与回复通道容量各为 1，收回上一轮才能持续推进。
+
+| 需求 | 查询与坐标 | 常见误读 |
+| --- | --- | --- |
+| 找脚下支撑 | `support` 或 `raycast_down`，传世界坐标与探测距离 | 拿到上一轮的地面后仍要确认脚下分区未被替换 |
+| 检查路径是否被挡 | `sweep_sphere`、`sweep_capsule`，传位移和应忽略的实体 | 胶囊扫掠的 `toi` 是本次位移比例。移动 2 米时命中 0.25 表示沿路径 0.5 米处接触 |
+| 范围检查 | `overlap_sphere` | 范围相交不代表已经发生有冲量的接触 |
+| 判断受击 | 读 `SceneQueries::impact` | [发布查询](../../crates/engine-runtime/src/runtime/physics.rs)把骨骼碰撞体映射到拥有者，累计接触冲量。运动状态仍由 Mover 解释 |
+
+[身体绑定](../../crates/engine-runtime/src/simulation/bodies.rs)检查脚下格和另一个可能不同的支撑格。已注册蓝图的格子需要达到 `ActiveSim`，处在 `pending_cells` 中的格子还要等查询更新。由此可以区分模型已显示、物理已注册和查询可用三个时点。
+
+## 诊断查询开销
+
+读取 `substeps_executed`、`step_ms`、`query_clone_ms`、`refitted_colliders` 和 `physics_origin`。查询发布开销升高时，先查拓扑或原点是否频繁变化，再查调用者是否长期保留旧查询。旧读者保证其视图稳定，也可能阻止缓冲区独占复用。用 `recycled_query_refits_exclusive_buffers_and_preserves_pinned_readers` 覆盖这两种情况，再用 `interpolation_uses_final_substep_and_resets_on_teleport` 验证显示历史。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md) |
-| 上层使用者 | [engine-mover](engine-mover.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [engine-mover](engine-mover.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
 
 [backend.rs](../../crates/engine-physics/src/backend.rs) · [thread.rs](../../crates/engine-physics/src/thread.rs) · [rapier_backend.rs](../../crates/engine-physics/src/rapier_backend.rs)
 

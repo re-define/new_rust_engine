@@ -19,12 +19,27 @@
 
 [材质变体](../../crates/engine-assets/src/material.rs)以 `MaterialKey` 合并基础材质、参数覆盖和七个纹理槽。`MaterialParameters` 的空字段保留原值，`TextureBinding` 区分继承、清除和显式绑定。场景只需给目标实体分配变体 ID。几何读盘完成还要校验 `PageTarget` 的代次，防止结果落入复用的 GPU 资产槽。
 
+## 从资源键到第一帧可见
+
+| 观察点 | 已经具备 | 还需要检查 |
+| --- | --- | --- |
+| 有类型句柄 | 资源类型和逻辑 ID | [注册表](../../crates/engine-assets/src/registry.rs)的 `state` 和 `get`。`mark_loading` 只标记状态，调用者仍需安排加载 |
+| `get` 返回 `Arc<T>` | 可安全共享的 CPU 数据 | 渲染几何策略、GPU 表项、根页和上传是否完成 |
+| 根页可用 | 可显示粗级 | 更细页的依赖、在途请求以及安装预算 |
+| 同一 ID 收到新数据 | 注册表修订改变 | 旧的 `Arc` 可能仍由前帧持有，派生缓存、碰撞代理和运动历史要分别更新 |
+
+替换材质时先决定作用范围。复用原键插入新资源会让同一基础资源的使用者看到修订。只改变一个实例时优先替换其参数、纹理绑定或颜色覆盖。验证时创建两个引用同一基础材质的实例，只改变其中一个，再检查另一个的输出和旧帧仍在使用的表槽。
+
+## 分清导出文件的用途
+
+`.clod` 是场景引用的簇资源，`.ndag` 是[分页派生数据](../../crates/engine-assets/src/dag_paging.rs)，`.wcell` 记录一个坐标处两层实体描述。改简化算法应使对应派生键失效。改代理装配或资源键需重新导出外部分区。只重烘焙几何不会修改已有的外部分区记录。部署时仍要提供构建器依赖的源资源，见[资源清单](../../assets/README.md)。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[render-material](render-material.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[render-material](render-material.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
 
 [registry.rs](../../crates/engine-assets/src/registry.rs) · [types.rs](../../crates/engine-assets/src/types.rs) · [gltf_loader.rs](../../crates/engine-assets/src/gltf_loader.rs) · [clod.rs](../../crates/engine-assets/src/clod.rs) · [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) · [dag_paging.rs](../../crates/engine-assets/src/dag_paging.rs) · [bcn.rs](../../crates/engine-assets/src/bcn.rs) · [io_service.rs](../../crates/engine-assets/src/io_service.rs) · [assembly.rs](../../crates/engine-assets/src/assembly.rs) · [foliage.rs](../../crates/engine-assets/src/foliage.rs)
 
@@ -37,6 +52,14 @@
 `simplify_group_qem` 先统计簇组内无向边的三角形使用次数。被两个三角形共享的普通内边可以作为折叠候选。只被一个三角形使用的开边和被三个以上三角形共享的非流形边，都锁住两端。顶点如果还出现在别的簇组，也需要锁定。这样可以保留因硬法线、材质或 UV 断开而产生的轮廓。
 
 点到平面的二次误差无法度量共面内的轮廓损失。沿平面删除整条窄片时，误差仍可能接近零，单纯放大代价不能解决。保守锁边会降低某些资产的压缩率。若组内无法安全减面，需保留原切分或按网格允许的路径处理体素替代。
+
+## 三角形与体素的切换误差
+
+允许体素后备的网格在[簇组简化](../../crates/engine-assets/src/dag_bvh.rs)时，给可用的 QEM 和体素候选增加投影测试。[Projection](../../crates/engine-assets/src/dag_bvh/projection.rs) 在共同包围盒下沿三轴各画一张 32×32 的二值掩码。以异或像素数除以并集像素数衡量覆盖变化，按各行左右端点的平均偏移衡量轮廓位移。前者乘以候选体素边长，后者最多计一个体素，取两者平均得到局部空间误差。
+
+QEM 将投影误差加入几何误差。体素把投影误差和 0.9 倍边长按平方和开根号合成，并保留层级单调约束。两个候选都可用时优先选择误差较小者。末端收敛或开边锁定无法有效减面时，仍允许直接进入体素。体素继续合并时也比较覆盖和轮廓变化，剔除仅供射线采样的零覆盖记录。三轴采样不能完全表示所有观察方向。
+
+体素样本用重心坐标插值网格顶点法线。标明色板编码的网格保留原 AO 和分类，普通 UV 的 AO 为 1。邻居密度不再改变材质颜色。仅允许体素的烘焙路径在哈希中增加 `voxel-projection-v2`，NDAG v10 的二进制布局不变。
 
 `compute_paged_dag_hash` 在文件结构版本以外混入简化策略版本。这样重建受策略影响的派生数据时无需更换原始 .clod 文件。更新策略后首次访问会重新烘焙，旧缓存留在本地但不会命中新键。用 `cargo test --locked -p engine-assets qem_keeps` 检查分裂面片和连续网格。
 

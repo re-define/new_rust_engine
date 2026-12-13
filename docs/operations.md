@@ -1,0 +1,128 @@
+# 引擎开发与故障排查
+
+[启动与操作](../README.md) · [架构与数据归属](architecture.md) · [按包查接口](modules.md) · [性能样本与优先级](engineering-review.md)
+
+遇到问题先保存复现条件，再缩小到最早出现错误的阶段。下面的 PowerShell 命令在仓库根目录执行，离屏路径也需要可用的 Vulkan 设备。`$out` 每次指向新目录，便于保留上次捕获和避免复用旧分区。
+
+```powershell
+cargo build --release --locked -p citadel-studio
+$studio = '.\target\release\citadel-studio.exe'
+$out = Join-Path 'target' ('review-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $out | Out-Null
+git rev-parse HEAD
+& $studio --list-scenes
+& $studio --scene highpass --npcs 1 --benchmark 120
+```
+
+先保留 Git 版本和本地改动、显卡与驱动、分辨率、场景或外部分区目录、人数、阴影模式、渲染开关、缓存冷热、镜头和测量帧数。`--shadows auto` 在不同设备上可以走不同路径。对比算法时记录实际路径。
+
+## 快速分流
+
+| 问题 | 首次检查 | 下一步 |
+| --- | --- | --- |
+| 程序找不到场景 | `--list-scenes`、`scene.json` 的 `builder`、工作目录 | [清单与构建器](scenes.md)，再检查源资源目录与缓存权限 |
+| 游戏状态正常，画面缺件 | 实体 ID、可见标记、GPU 实例槽、分区层 | [流送和资源](#流送和资源) |
+| 角色不动、掉落或抖动 | 活动集合、支撑格、查询来源、脚底位置 | [角色与刚体](#角色与刚体) |
+| 改了组件却延迟生效 | 系统阶段、命令提交、提取时间 | [核对系统图](#核对系统图) |
+| 材质发白、闪点、残影 | 固定机位对照、直接光与 GI 分离 | [图像质量](#图像质量) |
+| FPS 下降 | 先比较未采样吞吐，再检查 CPU 分项和 GPU 区间 | [性能与回归](#性能与回归) |
+
+## 核对系统图
+
+```powershell
+& $studio --scene greenreach --npcs 384 --width 1920 --height 1080 --shadows auto --system-graphs "$out/auto" --graph-frame 12
+& $studio --scene greenreach --npcs 384 --width 1920 --height 1080 --shadows vsm --system-graphs "$out/vsm" --graph-frame 12
+$world = Get-Content "$out/auto/world.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$render = Get-Content "$out/auto/render.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$world.metadata.frame_index -eq $render.frame_index
+$world.nodes | Sort-Object level | Format-Table name,level,batch,queue,detail
+$render.systems.nodes | Where-Object { $_.skipped } | Select-Object name,group
+$render.gpu.nodes | Where-Object { $_.name -match 'Shadow|Direct|Gi12' } |
+    Format-Table name,queue,batch,skipped
+$render.rhi | Select-Object index,queue,family,valid_bits,duration_ms
+```
+
+1. 确认帧号一致。`world.nodes` 的数组顺序保留注册信息，顺序约束要看 `edges`、`level` 和 `batch`。`next_frame` 表示跨帧结果，不能当成本帧环。
+2. 在 `systems.html` 搜索目标节点。若它没有运行，先看选择的后端和 `skipped`。若它已执行，继续查 `gpu.nodes` 是否产生了工作、是否被裁剪，以及目标间接列表是否为空。
+3. 查看 `batches` 的成员和等待边，再比 `rhi` 的实际提交。`VisibilityGeometryPass1` 是 GPU 工作名，`HardwareRaster` 是注册的渲染系统名。不能假设二者一一同名。
+4. 要插入一个系统，先选能读到正确版本输入的最早阶段，声明读写及必要顺序，重新导图确认消费者的边。参考 [World 与渲染扩展示例](system-graphs.md)。
+
+## 流送和资源
+
+```powershell
+& $studio --scene greenreach --cook-cells "$out/cells"
+& $studio --scene "$out/cells" --width 641 --height 359 --shadows vsm --benchmark 300
+& $studio --scene greenreach --bake-dags
+cargo test --locked -p engine-world
+cargo test --locked -p citadel-studio greenreach -- --ignored --test-threads=1 --nocapture
+```
+
+| 第一个异常信号 | 数据属于谁 | 调查方向 |
+| --- | --- | --- |
+| `World proxies` 范围不增 | World 策略 | 清单是否配置海拔扩展，预测位置和当前 Y、上限及退出缓冲 |
+| 半径已够，但某种道具始终消失 | 场景内容 | 检查该坐标的 `proxy_entities`，再确认外部 `.wcell` 文件没有覆盖新的蓝图 |
+| `peak reads`、`pending` 或未完成构建帧数上升 | 世界分区 | 分开看排队、读盘、解析、每帧行预算和整区发布。`pending` 是末帧读数，不表示中途没有等待 |
+| 树或岩石可见但粗级保留很久 | 几何流送 | `prefetched` 是预测读取数。查 `GeomPages` 驻留、`ioPend`、淘汰和父子依赖。预读发出不代表已安装 |
+| 轮廓正确但贴图模糊 | 虚拟贴图 | 查物理图集、`MipBias`、`vt_failed_probes` 和父级回退。检查压缩格式及颜色空间 |
+| 只缺阴影 | VSM 或光追 | VSM 查请求、脏页、重试、丢弃。光追查资产是否进入 TLAS、蒙皮和几何假设 |
+
+[World 分区](modules/engine-world.md)、[几何与纹理驻留](modules/engine-render-core.md)和[阴影深度页](modules/render-shadow.md)有不同的所有者。不要只因为它们都叫“页”就同时调大预算。一次只改一个限制，保留触发前后的峰值、末帧值和同机位图像。
+
+## 角色与刚体
+
+从 `highpass --npcs 1` 开始。这个场景可以在同一轮检查起跳、空中再次起跳、翻越、骨骼物理与移区。增加到 240 人检查批量路径。Greenreach 更适合评估持续运动的人群负载。
+
+1. **确认身份和就绪**。沿完整 `EntityId` 查控制器、`AgentPolicy`、活动集合、脚下和支撑区。首帧没查询或刚换区时不要直接关闭就绪检查。
+2. **确认轨迹**。核对行为意图、`MoverSyncState`、当前模式与移动事件。把脚底转换为胶囊中心后再比较物理目标。刚体由物理积分，Mover 负责角色脚底。
+3. **确认反馈方向**。记录 `SceneQueries::source_frame` 和本轮提交帧号。接触冲量按骨骼归属汇总，碰撞体与角色根 ID 可以不同。只读查询对应已完成求解。
+4. **确认动画**。查看 `UAF`、`UAF VM`、动作状态、期望片段、骨架绑定和显示调色板。角色移动正常但动画停住时，先查图求值与姿态来源，再查实例和蒙皮上传。
+5. **确认历史**。传送后检查前后显示姿态是否断开，正常换动作后检查是否仍有连续的历史。镜头移动导致整幅画面漂移时，优先检查相机参考原点。
+
+```powershell
+cargo test --locked -p engine-runtime -p engine-physics -p engine-mover -p engine-uaf
+cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored --nocapture
+```
+
+## 图像质量
+
+```powershell
+& $studio --scene greenreach --npcs 384 --flicker-audit "$out/forest"
+& $studio --scene highpass --npcs 1 --particles off --shadows vsm --flicker-audit "$out/pass"
+cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
+```
+
+先比较同一次捕获的 `held_no_jitter` 和 `held_jitter`，然后看运动镜头。冻结样本仍会改变随机采样。热图按最终颜色统计，运动、风、日夜、曝光和时间滤波都会影响结果。
+
+| 对照实验 | 观察结果 | 继续排查 |
+| --- | --- | --- |
+| 固定相机和时间，只改变抖动 | 轮廓出现周期性亮边 | 可见性、细几何覆盖、运动向量、历史抖动修正 |
+| `--direct mega` 和 `--direct clustered` | 局部光附近闪点变化 | 光网格、光源采样和可见性。空间 GI 滤波不直接处理直接高光 |
+| `--gi gi12` 和 `--gi ibl` | 新显露区域残影变化 | GI 追踪、历史拒绝、深度和法线。两条路径的稳态亮度允许不同 |
+| 自动阴影和 VSM | 树冠影子或动态物体影子不同 | 确认自动模式选中的后端，检查光追姿态或 VSM 缓存失效 |
+| 固定一棵树，只切换 World 层 | 整个剪影改变 | 先核对两层引用的网格、风和材质，再区分簇级误差。定量方法见[单树对照](modules/scene-greenreach.md#树木切换对照) |
+
+## 性能与回归
+
+先跑一次预热，再在相同尺寸和帧数下收集三轮关闭采样的吞吐。单独采集 GPU 隔离和重叠模式。把 `$caseArgs` 换成[当前样本表](engineering-review.md)中的一组配置即可复测其他场景。
+
+```powershell
+$caseArgs = @('--scene','greenreach','--width','1920','--height','1080','--npcs','384','--shadows','auto','--benchmark','600')
+& $studio @caseArgs | Out-Null
+foreach ($round in 1..3) {
+    & $studio @caseArgs *> "$out/run-$round.log"
+    if ($LASTEXITCODE -ne 0) { throw "benchmark failed in run $round" }
+}
+Select-String -Path "$out/run-*.log" -Pattern 'Wall Throughput|Stage Timings|CPU |Shadow jobs'
+& $studio @caseArgs --gpu-profile "$out/isolated.csv"
+& $studio @caseArgs --gpu-profile "$out/overlap.csv" --gpu-overlap
+Import-Csv "$out/isolated.csv" | Where-Object { $_.pass -eq 'VisibilityGeometryPass1' } |
+    Select-Object -First 5 frame,queue,batch,wait_batches,occurrence,gpu_ms
+```
+
+基准内置 10 帧预热，额外一次运行可以提前生成磁盘缓存。使用 `Wall Throughput` 判断整段吞吐，`Stage Timings` 分出 GT、RT、RHI 和槽等待。各阶段会重叠。用 `Isolated` 查单项完成区间，用 `Overlap` 查调度下的表现。CSV 的队列时间原点独立，不能把三个队列的时长相加来估算帧时。详见[时间戳口径](rendering.md#查看某个-pass-跑在哪个队列)。
+
+## 测试边界
+
+- [开发检查](../CONTRIBUTING.md)覆盖格式、构建、Clippy、默认测试和 Vulkan 验证层。默认测试也有设备依赖。
+- `cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture` 显式运行 7 个 [Studio 集成测试](../apps/citadel-studio/src/capture/tests.rs)，包括降噪、高空升降、大实例数、Highpass 往返、热替换、VSM 缓存身份和限额重试。
+- 限额重试专门触发超限，日志中允许出现根级重试。正常巡游应独立检查 `overflow_frames`、`dropped`、验证层错误与未清空请求。少数稳定镜头不能替代运动序列、低显存和其他厂商设备验证。

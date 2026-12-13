@@ -21,12 +21,22 @@ World 创建时按容量预留块。实体编号、资源编号和块编号分�
 
 导出时 `GraphSnapshot` 保存节点名、读写、依赖标签、层级、批次和跳过状态。`next_frame` 反馈不参与帧内排序。各执行器提供队列及时间信息，公共层不拥有线程、物理对象或 Vulkan 资源。见[系统图说明](../system-graphs.md)。
 
+## 追踪一次过期写入
+
+设物理线程正在求解角色 A，World 已经卸载 A 并把同一索引分给 B。此时用索引查到的行确实存在，但只有完整的 `EntityId` 才能说明归属。先在 [handles.rs](../../crates/engine-core/src/handles.rs) 核对传递前后的身份，再查 [World 注册表](../../crates/engine-world/src/world/registry.rs) 是否仍指向同一代。空间块号、页内行号和渲染槽只能在各自有效区间内使用。
+
+在大世界中记录问题时同时保存世界坐标和参考原点。例如相机移动后静止物体出现速度，先检查上帧位置是否也换算到本帧参考系。直接把两个很大的单精度位置相减，已经丢失的低位无法靠后续插值恢复。
+
+## 给系统加一条依赖
+
+假设 A 写 `Pose`，B 和 C 分别读 `Pose`，D 再写 `Pose`。在同一合法顺序内，B 与 C 都依赖 A，D 需等两个读者结束。若 B 还要消费 C 生成的另一项结果，应声明那项实际资源或显式顺序。漏掉访问的任务可能被提前执行，资源名写成两个不同字符串也会漏边。用 `insert_between_declared_systems_and_find_hazards` 检查插入节点，用 `diagnose_only_the_cycle` 检查环的诊断。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | 无工作区内直接依赖 |
-| 上层使用者 | [engine-assets](engine-assets.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [engine-assets](engine-assets.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
 
 [system_graph.rs](../../crates/engine-core/src/system_graph.rs) · [handles.rs](../../crates/engine-core/src/handles.rs) · [arena.rs](../../crates/engine-core/src/arena.rs) · [tags.rs](../../crates/engine-core/src/tags.rs)
 

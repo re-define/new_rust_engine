@@ -17,6 +17,13 @@
 
 交互入口把相机及日夜控制作为帧输入交给场景，World 系统生成灯光与角色状态。UI 读出的实体编号随代次校验，分区卸载后不能继续使用上次检查器缓存的行号。实时遥测适合观察帧负载。要逐项核对前后置、空阶段和 GPU 跨队列等待，使用 [Studio 的离线系统图](../system-graphs.md)。
 
+## 从一次拖动追踪输入
+
+1. [原生子窗口](../../crates/engine-ui/src/viewport.rs)在按下时取得指针捕获。`WM_MOUSEMOVE` 根据上个位置计算增量。中键产生平移，其余两个按钮产生转向。释放、`WM_CANCELMODE` 或 `WM_CAPTURECHANGED` 会结束对应拖动。
+2. 如果指针移出视口后视角跳动，先验证捕获丢失以后没有消费上次按下的位置。`SetCapture` 与 `ReleaseCapture` 可能同步重入窗口过程，修改事件转发时要注意借用范围。
+3. [交互循环](../../apps/citadel-studio/src/interactive.rs) 每轮消费命令，切换自动镜头与自由镜头，再调用 `step_frame`。交互时间步限制到 0.0001 至 0.05 秒。拖动测试使用 `captured_drag_reaches_camera_and_stops_on_capture_loss`，巡游接管检查 `handoff_keeps_focus_and_can_interrupt_blend`。
+4. 性能面板显示的是最新收到的反馈。冻结 GPU 样本只固定查看的数据，游戏和 GPU 仍可继续前进。需要把具体实体、系统和批次对应起来时，另存一份固定帧的系统图。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |

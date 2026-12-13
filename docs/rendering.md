@@ -2,6 +2,8 @@
 
 [首页](../README.md) · [模块索引](modules.md) · [验证命令](../CONTRIBUTING.md)
 
+需要先确认帧号和数据归属时，参阅[跨线程生命周期](architecture.md#从渲染系统到硬件队列)。性能结果与改进建议见[实测报告](engineering-review.md)，排查步骤见[图像质量](operations.md#图像质量)。
+
 ## 一帧如何到达 GPU
 
 [World](world-ecs.md) 只在 `ExtractSnapshot` 发布可见状态。渲染 ECS 具有独立的数据布局、生命周期和调度器。需要核对具体帧的读写、裁剪和队列时，先导出[两张系统图](system-graphs.md)。
@@ -10,7 +12,10 @@
 flowchart TD
     A[RenderSnapshot] --> B[几何与表面绑定]
     A --> C[灯光和蒙皮上传]
-    B --> D[InstanceSync 与相机常量]
+    B --> N[InstanceSync]
+    N --> P[GeometryPrefetch]
+    O[已退役帧的页反馈] --> P
+    P --> D[相机常量]
     C --> D
     D --> E[场景表与页上传]
     D --> F[可选光追加速结构]

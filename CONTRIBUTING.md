@@ -1,6 +1,6 @@
 # 开发与验证
 
-先按 [README](README.md) 配置 Rust、Slang 和 Vulkan，以下命令在仓库根目录运行。修改前先阅读 [模块职责](docs/modules.md)，尤其是场景与运行时的接口。
+先按 [README](README.md) 配置 Rust、Slang 和 Vulkan，以下命令在仓库根目录运行。修改前先阅读 [模块职责](docs/modules.md)，尤其是场景与运行时的接口。跨模块修改可以沿[完整帧生命周期](docs/architecture.md)核对数据归属，用[排查手册](docs/operations.md)记录对照。当前工作负载和后续方向见[引擎实测](docs/engineering-review.md)。
 
 ## 基本检查
 

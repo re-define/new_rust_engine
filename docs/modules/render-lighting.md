@@ -19,6 +19,15 @@
 
 `GiPrepare` 在黑板发布 `GiResources`，`GiClear` 清理哈希索引，`GiTrace` 根据设备能力选择追踪方式。支持光追时使用 `GpuCommand::RayQuery` 声明加速结构读取。`GiFilter1`、`GiFilter2` 可在关闭降噪时跳过，`GiResolve` 仍要读取正确的探针结果。IBL 模式跳过这组 GI12 工作。
 
+## 定位一个亮斑
+
+1. 固定机位和时间，关闭粒子。保留同一组可见几何与光源，只把 `--direct mega` 切换到 `--direct clustered`。若变化随局部光源数量或采样分布改变，检查[直接光](../../shaders/lighting_direct.slang)的候选、重要性权重和可见性。
+2. 保持直接光选择不变，比较 `--gi gi12` 与 `--gi ibl`。两种间接光模型本身的亮度可以不同，重点观察闪烁位置是否跟随遮挡边缘或运动物体。
+3. [GI 调度](../../crates/render-lighting/src/gi.rs)对历史区分 0（旁路）、1（初始化）和 2（可重投影）。[像素重投影](../../shaders/gi.slang)恢复前次抖动，检查四个相邻采样的范围、历史长度、标签、深度与法线。当前实现拒绝法线点积低于 0.80 的样本。无历史或切镜后要等重新积累。
+4. 亮度在整幅图上同步改变时，继续看日夜和自动曝光。局部残留才进一步检查[降噪和历史](render-denoise.md)。`--gi ibl`、关闭降噪和关闭 TAA 分别改变不同阶段。
+
+在[第 12 帧实例](../architecture.md#一次真实导出的读法)中，光网格与天空使用 AsyncCompute，`MegaLightsDirect` 在 Graphics 执行。看各阶段的实际批次才能判断能否与阴影工作重叠。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |

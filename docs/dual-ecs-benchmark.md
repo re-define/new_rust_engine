@@ -1,6 +1,6 @@
 # 双 ECS 重构的运行对照
 
-[系统图与扩展接口](system-graphs.md) · [World ECS](world-ecs.md) · [渲染 ECS](rendering.md) · [各轮 Highpass 数据](dual-ecs-benchmark.csv) · [各轮分区数据](dual-ecs-streaming.csv)
+[当前版本与新增场景的实测](engineering-review.md) · [系统图与扩展接口](system-graphs.md) · [World ECS](world-ecs.md) · [渲染 ECS](rendering.md) · [各轮 Highpass 数据](dual-ecs-benchmark.csv) · [各轮分区数据](dual-ecs-streaming.csv)
 
 2026-12-13 在同一台 Windows 主机上测试。Highpass 使用重构前 `e472986` 和双 ECS 代码 `a3bc2e7`，均以锁定依赖构建 Release。配置为 Ryzen 7 9700X、GeForce RTX 5070、驱动 621.47。`auto` 在该设备上实际选择 MegaGeometry 光追阴影。结果只代表这台机器上的这些路径。
 

@@ -1,0 +1,135 @@
+# 引擎架构与一帧的生命周期
+
+[首页](../README.md) · [23 个包的运行手册](modules.md) · [按问题排查](operations.md) · [性能与改进计划](engineering-review.md)
+
+一名 NPC 走过桥面时，位置由 Mover 计算，碰撞来自上次物理求解的查询快照，动画根据这次移动选择姿态。World 把显示变换和前后两份骨骼数据交给渲染线程。渲染线程从这些数据准备可见性、阴影和运动向量，最后由 RHI 提交给 GPU。要定位角色抖动，第一步是确认从哪一次交接开始，数据偏离了预期。
+
+## 按任务阅读
+
+| 要解决的问题 | 先看 | 再看 |
+| --- | --- | --- |
+| 我想从零跑一帧 | [构建与操作](../README.md) | [启动与退出](#启动与退出) |
+| 我要加入游戏规则或一种新实体 | [场景约定](scenes.md) | [组件与批处理](world-ecs.md)、[系统注册](system-graphs.md) |
+| 地形和人群要按距离加载 | [驻留与更新](scenes.md#驻留与更新) | [World 页与迁移](modules/engine-world.md)、[流送排查](operations.md#流送和资源) |
+| 改行为、碰撞或姿态 | [角色移动](mover.md) | [物理](modules/engine-physics.md)、[UAF](uaf.md)、[三个时钟](#三个时钟) |
+| 改画面、换算法或查队列 | [渲染流程](rendering.md) | [GPU 图与 RHI](#从渲染系统到硬件队列)、[实测瓶颈](engineering-review.md) |
+| 我要做性能回归 | [统一测量方法](operations.md#性能与回归) | [当前样本](engineering-review.md)、[历史对照](dual-ecs-benchmark.md) |
+
+## 代码边界
+
+`Cargo.toml` 中的依赖说明谁可以调用谁。运行时的系统图另外规定本帧谁先读写。两者要分开查。例如 `engine-runtime` 依赖各渲染算法包来装配默认管线，算法包通过 `engine-render-core` 提供的接口工作，无需引用具体的场景构建器。
+
+| 层 | 负责的数据与决策 | 修改入口 |
+| --- | --- | --- |
+| 应用和窗口 | 解析命令行、注册可用场景、窗口输入、导出和基准 | [Studio](modules/citadel-studio.md)、[UI](modules/engine-ui.md) |
+| 内容 | 相机路径、日夜、NPC 路线、资产选择、分区蓝图及场景系统 | [共享装配](modules/scene-shared.md)、[Highpass](modules/scene-highpass.md)、[Greenreach](modules/scene-greenreach.md) |
+| 基础服务 | 身份、坐标、内存、依赖分析、工作池、资源句柄、程序化生成 | [Core](modules/engine-core.md)、[Jobs](modules/engine-jobs.md)、[Assets](modules/engine-assets.md)、[Procgen](modules/engine-procgen.md) |
+| 仿真 | 组件、空间索引、活动集合、角色移动、碰撞、动画状态 | [World](modules/engine-world.md)、[Mover](modules/engine-mover.md)、[Physics](modules/engine-physics.md)、[UAF](modules/engine-uaf.md) |
+| 编排 | 装配依赖，推进帧，安排查询发布、线程交接、快照提取 | [Runtime](modules/engine-runtime.md) |
+| 渲染基础设施 | 渲染列、资源池、驻留、系统录制、GPU 图编译、提交与回收 | [Render Core](modules/engine-render-core.md)、[Vulkan RHI](modules/engine-rhi-vulkan.md) |
+| 画面算法 | 可见性、表面、光照和屏幕输出 | [几何](modules/render-geometry.md)、[材质](modules/render-material.md)、[阴影](modules/render-shadow.md)、[光照](modules/render-lighting.md)、[降噪](modules/render-denoise.md)、[特效](modules/render-effects.md)、[后处理](modules/render-post.md) |
+
+例如新增可推动的木箱，场景决定摆在哪里、显示什么网格、使用哪种碰撞代理。物理模块提供通用刚体能力。运行时把实体与刚体绑定，渲染端只需要读显示变换、表面和几何。若新增一套材质参数，先检查能否复用表面池，无需为每个箱子复制纹理。
+
+## 启动与退出
+
+1. [应用入口](../apps/citadel-studio/src/main.rs)选择窗口或离屏模式。[packages.rs](../apps/citadel-studio/src/packages.rs) 的 `catalog` 注册两个内置构建器。简单名字在场景目录解析，显式传入的目录或清单可以在工作区之外。`--list-scenes` 可先验证清单发现。
+2. [SceneRegistry](../crates/engine-runtime/src/scene.rs) 按 `builder` 关联已编译的构建函数，检查清单版本、镜头、流送配置与外部分区。新 JSON 可复用已有构建器。增加新的 Rust 构建器需要链接并注册场景包。
+3. `ScenePackage::load` 把清单中的流送策略写入配置，用传入的创建函数构造运行时。交互模式需要表面和交换链，离屏模式仍需 Vulkan 设备。`EngineConfig.pipeline` 提供渲染系统图工厂，渲染线程初始化时验证系统图。
+4. 构建器借用 `SceneBuilder`，创建资源、实体、分区来源、活动中心、动画映射和场景系统。外部 `.wcell` 在构建后按坐标注册，可替换该位置的内存蓝图。包里保存的是可重新读取的初始描述。运行中的速度、接触和动画相位不会被 `--cook-cells` 保存。
+5. 每轮应用传入相机和时间步，调用 [step_frame](../crates/engine-runtime/src/runtime.rs)。离屏基准走流水线，视频和图像审计等待像素，系统图导出会等对应帧的记录。三种负载的耗时不能直接比较。
+6. 需要精确收尾时调用 `flush_gpu` 收回在途渲染回复并排空 RHI。在 [RenderThread](../crates/engine-runtime/src/render_thread.rs) 析构中会发送退出消息并等待线程结束。销毁 GPU 资源仍须满足时间线条件。World 已经删除实体只代表后续快照不再包含它。
+
+## 一帧的读写顺序
+
+下图以逻辑帧 N 为准。实线指同帧数据依赖，虚线指稍后消费的结果。节点内还可拆出工作池任务。完整依赖和本机队列用 [系统图导出命令](system-graphs.md)查看。
+
+```mermaid
+flowchart TD
+    A[上次物理输出] --> B[SceneQuery 与 PhysicsWriteback]
+    B --> C[PostPhysics 和 PreStreaming]
+    C --> D[WorldStreaming 和 StreamingCommit]
+    D --> E[PreSimulation 和 FixedSimulation]
+    E --> F[AgentActivity 与 PhysicsBindings]
+    F --> G[NpcMover]
+    G --> H[Animation 和 EvaluateAnimation]
+    H --> I[PhysicalPose]
+    I --> J[PhysicsSimulation 提交]
+    J -. 下一帧收取 .-> A
+    I --> K[BoneSockets 和 LateTransform]
+    K --> L[Migration]
+    L --> M[RenderExtraction]
+    J --> M
+    M --> N[ExtractSnapshot 和 EndFrame]
+    N --> O[渲染 ECS 与资源池]
+    O --> P[GPU 图与 RHI 提交]
+    P -. 帧槽退役 .-> O
+```
+
+[WorldSystemGraph](../crates/engine-runtime/src/runtime/graph.rs) 把引擎独占任务、类型化 ECS 阶段和命名场景任务装到一张图。`SceneQuery` 发布只读查询和冲量，`PhysicsWriteback` 回写动态刚体。两者都需要上一轮求解输出。图中允许并行的边界还要服从执行器的借用与提交规则。
+
+| 时点 | 此时可靠的输入 | 此时写入会影响什么 |
+| --- | --- | --- |
+| `PostPhysics` | 最新已完成求解，首次可能没有查询 | 本帧流送前的游戏状态 |
+| `PreStreaming` | 当前相机与已有分区 | 本次驻留选择，例如额外模拟中心 |
+| `StreamingCommit` | 已完成发布的区块 | 给新实体装配本帧需要的组件。新碰撞体仍需等物理查询更新 |
+| `PreSimulation` 和 `FixedSimulation` | 已发布的组件 | 本帧活动集合、刚体绑定及移动输入 |
+| `Animation` | Mover 的模拟状态和事件 | 随后的图求值和物理姿态 |
+| `LateTransform` | 当前蒙皮和骨骼挂点 | 本次迁移与提取。已经交给物理的输入不会追溯修改 |
+| `RenderExtraction` | 空间索引已迁移 | 本次快照可见的表现数据 |
+| `EndFrame` | 不可变快照已形成 | 后续帧状态。已经提取的列保持不变 |
+
+`PhysicsSimulation` 节点计时覆盖提交动作。后台求解可以同挂点、迁移、提取重叠。若求解太慢，游戏线程下一次在 `PhysicsReceive` 才出现等待。分析时同时读 `Physics solve (async)`、`Query clone (async)` 和 `Physics receive`。
+
+## 三个时钟
+
+| 所在位置 | 如何推进 | 实际影响 |
+| --- | --- | --- |
+| [游戏固定阶段](../crates/engine-runtime/src/runtime.rs) | `FixedClock` 以 60 Hz 累计，保留不足一步的余数，每帧最多执行四次，超出的整步舍弃 | `FixedSimulation` 可能零次或多次，之后才统一绑定角色 |
+| [每个 Mover](../crates/engine-mover/src/mover.rs) | 独立 `SimulationClock`，按帧收集意图，按步执行碰撞扫掠 | 按键边沿在首个有效步消费。根位移累积后分摊到本帧各步，显示使用插值 |
+| [物理工作线程](../crates/engine-physics/src/thread.rs) | 后台持有自己的 [SimulationClock](../crates/engine-physics/src/backend.rs)，同步输入后按 1/60 秒推进 | 输出包含求解姿态、显示插值信息和查询。后续帧才可读取 |
+
+Mover 和物理的 `SimulationClock` 把一次输入时间限制到 0 至 50 毫秒，累计上限为四步。游戏固定阶段另有追赶上限。例如初始余数为零时传入 100 毫秒，游戏阶段会执行四步，连续激活的 Mover 和物理时钟按 50 毫秒执行三步。真实调用点还可能预先限制时间步。编写回放或联机逻辑时应记录输入时间、实际步数和查询来源帧。
+
+## 身份、存储与生命周期
+
+以一个带骨骼和多个外观部件的角色为例。控制器要跨区保持连续，外观可以更换，GPU 可以压紧实例槽。因此需要分别跟踪下列身份。
+
+| 身份 | 负责定位 | 失效与复用条件 |
+| --- | --- | --- |
+| `EntityId` | World 内的逻辑对象 | 删除后旧代次失效。分区切层重建的树可能拿到新 ID |
+| 空间块及行 | 变换、空间位置和迁移 | 换区或紧凑删除会改变行号。不要向异步任务传长期行号 |
+| 原型页及行 | 同类组件的连续列 | 增删组件会换原型。运行时实体跨区可以保留组件位置 |
+| `AssetHandle<T>` 和修订 | 共享网格、骨架、材质、纹理和碰撞资源 | 同一 ID 的数据也可能替换。使用者需消费修订或重新核对 |
+| `RenderSnapshot` 中的行与蒙皮切片 | 某一帧显示状态 | 外观部件可共享姿态源。旧帧仍持有自己的列和历史 |
+| GPU 实例槽、物理页和帧槽 | 当前表项、驻留及上传内存 | 实例表可压紧，资源会淘汰，帧槽复用要等对应提交完成 |
+
+[World 的组件和分区](world-ecs.md)与[快照提取](../crates/engine-render-core/src/snapshot/extract.rs)由实体身份连接。静态列可以跨帧共享，动态变换和骨骼按帧发布。物理输入使用模拟姿态，屏幕运动向量使用前后两次显示姿态。传送、姿态来源变化或者实体代次变化时应断开无效历史。
+
+## 从渲染系统到硬件队列
+
+1. [渲染线程](../crates/engine-runtime/src/render_thread.rs) 收到快照。游戏到渲染的请求和回复通道容量各为 1。普通帧先收上一份回复再发送当前快照，因此 UI 里的 RT 数据可以落后于 GT。`readback_rgba` 还需要等当前像素，`capture_graph` 等当前渲染回复。
+2. 帧槽按 `frame_index % MAX_FRAMES_IN_FLIGHT` 选择，当前有两个。渲染线程先等该槽上次提交的时间线，再使用它的反馈、命令池和上传资源。`GPU slot-wait` 高时检查 GPU 工作和队列等待，不能直接归因给 CPU 录制。
+3. [RenderSystemGraph](../crates/engine-render-core/src/systems.rs) 先处理资产修订、表面与几何绑定、灯光、实例、蒙皮和页请求。[默认算法装配](../crates/engine-runtime/src/render_systems.rs)根据配置和能力选择工作，再把访问声明和执行内容交给 GPU 图。
+4. GPU 图按最终输出反向保留工作，分析图像子资源、缓冲和加速结构的使用顺序，安排屏障、可复用的临时资源以及跨队列信号。渲染系统可能跳过，也可能展开到多个 GPU 工作，例如每级 Hi-Z。系统数、GPU 工作数和提交数应分别统计。
+5. [RHI](modules/engine-rhi-vulkan.md) 接收 `RhiFramePacket` 并提交。上传还可在独立传输队列上出现。图中的队列分配、实际设备队列族和 CSV 中的时间戳共同说明执行情况。下一次使用相同帧槽时才能安全回收对应的临时资源。
+
+### 一次真实导出的读法
+
+Greenreach、384 人、1920×1080、RTX 5070 的第 12 帧，World 导出 24 个节点，渲染图有 102 个节点。自动阴影跳过 13 个渲染节点，GPU 保留 113 项工作。强制 VSM 时跳过 2 个渲染节点，GPU 保留 122 项。以下四批来自这次导出。其他设备、配置、输入或帧可能产生不同的批次。
+
+| 批次 | 本机队列 | 前置条件与内容 |
+| --- | --- | --- |
+| 0 | Graphics | 准备场景、主视图可见性和材质。光追路径还构建加速结构 |
+| 1 | AsyncCompute | 等批次 0，更新天空、GTAO 和光网格 |
+| 2 | Graphics | 同队列接在批次 0 后。执行光追阴影或 VSM，此处可以与批次 1 重叠 |
+| 3 | Graphics | 同队列接在批次 2 后，另等批次 1。消费光网格和阴影，做光照、降噪和后处理 |
+
+`render.json` 的 `systems` 描述渲染节点，`gpu` 描述展开后的工作，`batches` 是依赖计划，`rhi` 是采样记录。上传记录可能出现 `index = null`。没有显式跨队列等待也要考虑同队列的先后关系。具体复现办法见[排查手册](operations.md#核对系统图)。
+
+## 扩展一个功能时的检查顺序
+
+1. 先找权威写入者。想给角色加冰面滑行，地表属性放在场景或组件，意图由行为提供，速度变化交给 Mover，动画读取状态。避免物理、动画和控制器同时改脚底坐标。
+2. 选择可见时间。若下一个系统必须本帧读到新增组件，确认中间有提交边界。若运行在后台，保存来源帧和带代次身份，安排过期结果处理。
+3. 选择如何显示。仅改颜色先用实例覆盖或共享表面。新增可见列要覆盖提取、资产修订、静态页失效和历史连续性。新增 GPU 写入还要登记资源范围与输出依赖。
+4. 准备最小样例和压力样例。先验证创建、卸载、重建、迁移与空输入，再验证人群、低帧率和高速镜头。记录一组关闭采样的吞吐和一组开启采样的归因，保留相同的场景和参数。

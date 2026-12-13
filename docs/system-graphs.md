@@ -1,6 +1,6 @@
 # 双 ECS 的执行与调试
 
-[引擎入口](../README.md) · [World 的存储与流送](world-ecs.md) · [渲染与资源池](rendering.md) · [Highpass 对照](dual-ecs-benchmark.md)
+[帧生命周期](architecture.md) · [导出图的逐项检查](operations.md#核对系统图) · [World 的存储与流送](world-ecs.md) · [渲染与资源池](rendering.md) · [Highpass 对照](dual-ecs-benchmark.md)
 
 一个场景有两张可执行的系统图。World ECS 决定本帧的世界状态，渲染 ECS 接收有帧号的只读 `RenderSnapshot`，将其中的组件列、资源池和当前视图编译成 `RhiFramePacket`。可以单独运行 World 测试，也可以替换一个光照节点而保留场景和物理代码。
 
