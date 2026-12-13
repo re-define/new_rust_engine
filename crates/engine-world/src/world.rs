@@ -392,7 +392,12 @@ impl World {
             self.activity.active_foliage_count =
                 self.activity.active_foliage_count.saturating_sub(1);
         }
-        if !self.partition.promoted.is_empty()
+        let location = &self.registry.locations[id.index as usize];
+        if location.persistent {
+            self.spatial.persistent_positions.remove(&id);
+        }
+        if !location.authored
+            && !self.partition.promoted.is_empty()
             && let Some(actor) = self.component::<PromotedActor>(id)
         {
             let (source, slot) = (actor.source, actor.slot);
@@ -411,7 +416,6 @@ impl World {
         if tags.contains(EntityTags::PHYSICS_ACTIVE) {
             self.activity.exited_active_physics.push(id);
         }
-        self.spatial.persistent_positions.remove(&id);
         self.spatial.migration_dirty.remove(&id);
         for child in self.hierarchy.remove_entity(id) {
             self.remove_component::<BoneSocketAttachment>(child);

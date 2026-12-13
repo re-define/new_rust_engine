@@ -39,10 +39,10 @@ pub(super) struct Packed {
     since: u64,
 }
 impl Packed {
-    pub(super) fn new(data: Box<dyn Column>) -> Self {
+    pub(super) fn new(data: Box<dyn Column>, capacity: usize) -> Self {
         Self {
             data,
-            ticks: Vec::new(),
+            ticks: Vec::with_capacity(capacity),
             last: 0,
             since: 0,
             dirty: RowMask::default(),
@@ -126,11 +126,11 @@ impl Table {
     }
 }
 
-pub(super) type ColumnSpec = (TypeId, fn() -> Box<dyn Column>, usize);
+pub(super) type ColumnSpec = (TypeId, fn(usize) -> Box<dyn Column>, usize);
 pub(super) fn spec<T: Component>() -> ColumnSpec {
     (
         TypeId::of::<T>(),
-        || Box::new(Vec::<T>::new()),
+        |capacity| Box::new(Vec::<T>::with_capacity(capacity)),
         std::mem::size_of::<T>(),
     )
 }

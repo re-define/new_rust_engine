@@ -1,6 +1,7 @@
 //! CPU-only streaming probe. Timing starts after writing the fixtures. The OS
 //! page cache may be warm. Every measured call must respect the row cap.
 use anyhow::{Result, ensure};
+use engine_core::{AssetId, EntityTags};
 use engine_world::{
     BLOCK_ENTITY_CAPACITY, ChunkBlueprint, EntitySpawnDesc, StreamSources, StreamingConfig, World,
 };
@@ -25,6 +26,11 @@ fn main() -> Result<()> {
         matches!(format.as_str(), "json" | "wcell"),
         "use json or wcell"
     );
+    let profile = args.next().unwrap_or_else(|| "spatial".into());
+    ensure!(
+        matches!(profile.as_str(), "spatial" | "mesh" | "linked") && args.next().is_none(),
+        "usage: partition_bench [rows] [workers] [json|wcell] [spatial|mesh|linked]"
+    );
     let cfg = StreamingConfig {
         io_workers: workers,
         chunk_size_m: 32.,
@@ -40,10 +46,16 @@ fn main() -> Result<()> {
     for i in 0..N {
         let coord = IVec3::new((i % 4) as i32, 0, (i / 4) as i32);
         let path = dir.join(format!("{i}.{format}"));
-        let row = EntitySpawnDesc {
+        let mut row = EntitySpawnDesc {
             world_position: w.chunk_origin(coord) + DVec3::ONE,
             ..Default::default()
         };
+        if profile != "spatial" {
+            row.mesh = AssetId(11);
+            row.material = AssetId(12);
+            row.tags
+                .insert(EntityTags::CAST_SHADOW | EntityTags::CLUSTER_LOD);
+        }
         let bp = ChunkBlueprint {
             coord,
             detail_entities: vec![row; count / N],
@@ -102,6 +114,70 @@ fn main() -> Result<()> {
         samples[(samples.len() * 95).div_ceil(100) - 1],
         samples.last().unwrap()
     );
+    if profile != "spatial" {
+        use engine_world::{MaterialComponent, MeshComponent, ShadowComponent};
+        let pages = w.component_page_stats();
+        ensure!(pages.rows == count && pages.active == count && pages.runtime_pages == 0);
+        ensure!(
+            w.query3::<MeshComponent, MaterialComponent, ShadowComponent>()
+                .filter(|(_, mesh, material, shadow)| mesh.0 == AssetId(11)
+                    && material.0 == AssetId(12)
+                    && shadow.cast)
+                .count()
+                == count
+        );
+        let tick = w.change_tick();
+        ensure!(w.query_added::<MeshComponent>(0).count() == count);
+        // Exercise unloading independently of hierarchy insertion order.
+        let parent = if profile == "linked" {
+            let root = w.spawn(EntitySpawnDesc {
+                tags: EntityTags::PERSISTENT,
+                ..Default::default()
+            })?;
+            let mut ids = w
+                .query::<MeshComponent>()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            for id in ids {
+                ensure!(w.attach(id, root));
+            }
+            ensure!(w.children(root).count() == count);
+            Some(root)
+        } else {
+            None
+        };
+        let mut times = Vec::new();
+        for i in 0..N {
+            let coord = IVec3::new((i % 4) as i32, 0, (i / 4) as i32);
+            let start = Instant::now();
+            w.unload_chunk(coord);
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+        if let Some(root) = parent {
+            ensure!(w.children(root).next().is_none());
+            w.despawn(root);
+        }
+        let remaining = w.component_page_stats();
+        ensure!(
+            remaining.rows == 0
+                && remaining.cell_pages == 0
+                && w.query::<MeshComponent>().count() == 0,
+            "retired cell still visible"
+        );
+        if let Some(ids) = w.removed_since::<MeshComponent>(tick) {
+            ensure!(ids.count() == count);
+        } else {
+            ensure!(count > 4096);
+        }
+        println!(
+            "{profile} pages={} cached_after={} retirement_ms={:.3} slowest_cell_ms={:.3}",
+            pages.cell_pages,
+            remaining.cached_pages,
+            times.iter().sum::<f64>(),
+            times.iter().copied().fold(0., f64::max)
+        );
+    }
     for path in files {
         fs::remove_file(path)?;
     }

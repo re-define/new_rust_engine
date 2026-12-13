@@ -41,11 +41,29 @@ impl Changes {
         self.written.insert(ty, self.tick);
     }
     pub fn remove(&mut self, ty: TypeId, id: EntityId, tick: u64) {
+        self.remove_batch(ty, std::slice::from_ref(&id), tick);
+    }
+
+    /// A cell retires whole pages at a single tick. Once that tick overflows
+    /// the journal no consumer can use a partial list from it. Skip the rest
+    /// of this tick, then resume exact deltas at the next one.
+    pub fn remove_batch(&mut self, ty: TypeId, ids: &[EntityId], tick: u64) {
+        const LIMIT: usize = 4096;
         let log = self.removed.entry(ty).or_default();
-        if log.entries.len() == 4096 {
-            log.lost_through = log.entries.pop_front().unwrap().0;
+        if tick <= log.lost_through {
+            return;
         }
-        log.entries.push_back((tick, id));
+        let overflow = (log.entries.len() + ids.len()).saturating_sub(LIMIT);
+        if overflow > 0 {
+            if ids.len() > LIMIT || log.entries[overflow - 1].0 == tick {
+                log.entries.clear();
+                log.lost_through = tick;
+                return;
+            }
+            log.lost_through = log.entries[overflow - 1].0;
+            log.entries.drain(..overflow);
+        }
+        log.entries.extend(ids.iter().map(|&id| (tick, id)));
     }
 }
 impl World {
@@ -116,5 +134,46 @@ impl World {
             let start = r.entries.partition_point(|&(t, _)| t <= since);
             r.entries.range(start..).map(|&(_, id)| id)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removal_pages_keep_whole_deltas_after_overflow() -> anyhow::Result<()> {
+        let mut world = World::new(Default::default(), 1)?;
+        let key = TypeId::of::<u32>();
+        let rows: Vec<_> = (0..5000).map(|i| EntityId::new(i, 1)).collect();
+        let a = world.components.changes.advance();
+        world.components.changes.remove_batch(key, &rows[..128], a);
+        let b = world.components.changes.advance();
+        for page in rows[..4096].chunks(256) {
+            world.components.changes.remove_batch(key, page, b);
+        }
+        assert!(world.removed_since::<u32>(0).is_none());
+        assert_eq!(
+            world.removed_since::<u32>(a).unwrap().collect::<Vec<_>>(),
+            rows[..4096]
+        );
+        world
+            .components
+            .changes
+            .remove_batch(key, &rows[4096..4097], b);
+        world.components.changes.remove_batch(key, &rows[4097..], b);
+        assert!(world.removed_since::<u32>(a).is_none());
+        assert_eq!(world.removed_since::<u32>(b).unwrap().count(), 0);
+        let c = world.components.changes.advance();
+        world.components.changes.remove(key, rows[9], c);
+        assert_eq!(
+            world.removed_since::<u32>(b).unwrap().collect::<Vec<_>>(),
+            [rows[9]]
+        );
+        let d = world.components.changes.advance();
+        world.components.changes.remove_batch(key, &rows, d);
+        assert!(world.removed_since::<u32>(c).is_none());
+        assert_eq!(world.removed_since::<u32>(d).unwrap().count(), 0);
+        Ok(())
     }
 }

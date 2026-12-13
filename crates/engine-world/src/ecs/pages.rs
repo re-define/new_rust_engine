@@ -119,10 +119,18 @@ impl Archetype {
             });
             let t = &mut self.pages[page];
             if t.cols.is_empty() {
+                // Keep the first page of a sparse cell lazy. Once the owner
+                // fills a page, size the following columns in one allocation.
+                let reserve = if owner.pages.is_empty() {
+                    0
+                } else {
+                    self.capacity
+                };
+                t.ids = Vec::with_capacity(reserve);
                 t.cols = self
                     .layout
                     .iter()
-                    .map(|&(key, create, _)| (key, Packed::new(create())))
+                    .map(|&(key, create, _)| (key, Packed::new(create(reserve), reserve)))
                     .collect();
             }
             t.owner = cell;
@@ -197,6 +205,13 @@ impl Archetype {
         if self.free.len() >= KEEP_EMPTY {
             *t = Table::default();
         } else {
+            // Only retained pages need explicit clearing. Single-row
+            // removals have already erased the last entry at this point.
+            for col in t.cols.values_mut() {
+                col.data.clear_rows();
+                col.ticks.clear();
+                col.last = 0;
+            }
             t.active = RowMask::default();
             t.owner = None;
         }
@@ -209,13 +224,8 @@ impl Archetype {
         let tick = changes.advance();
         for index in owner.pages {
             let page = &mut self.pages[index];
-            for (&key, col) in &mut page.cols {
-                for &id in &page.ids {
-                    changes.remove(key, id, tick);
-                }
-                col.data.clear_rows();
-                col.ticks.clear();
-                col.last = 0;
+            for &key in page.cols.keys() {
+                changes.remove_batch(key, &page.ids, tick);
             }
             for id in page.ids.drain(..) {
                 let loc = &mut registry.locations[id.index as usize];

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 struct GraphLinks {
     parent: Option<EntityId>,
     first_child: Option<EntityId>,
+    prev_sibling: Option<EntityId>,
     next_sibling: Option<EntityId>,
 }
 
@@ -27,48 +28,60 @@ impl SceneGraph {
             ancestor = self.parent(id);
         }
         self.detach(child);
-        let old_first = self.links.entry(parent).or_default().first_child;
-        self.links.entry(parent).or_default().first_child = Some(child);
+        let old_first = self
+            .links
+            .entry(parent)
+            .or_default()
+            .first_child
+            .replace(child);
+        if let Some(first) = old_first {
+            self.links.get_mut(&first).unwrap().prev_sibling = Some(child);
+        }
         let child_links = self.links.entry(child).or_default();
         child_links.parent = Some(parent);
+        child_links.prev_sibling = None;
         child_links.next_sibling = old_first;
     }
 
-    pub fn detach(&mut self, child: EntityId) {
-        let Some(old_parent) = self.links.get(&child).and_then(|l| l.parent) else {
-            return;
-        };
-        let next_sib = self.links.get(&child).and_then(|l| l.next_sibling);
-        if let Some(p) = self.links.get_mut(&old_parent) {
-            if p.first_child == Some(child) {
-                p.first_child = next_sib;
-            } else {
-                let mut cur = p.first_child;
-                while let Some(id) = cur {
-                    let next = self.links.get(&id).and_then(|l| l.next_sibling);
-                    if next == Some(child) {
-                        if let Some(node) = self.links.get_mut(&id) {
-                            node.next_sibling = next_sib;
-                        }
-                        break;
-                    }
-                    cur = next;
-                }
-            }
+    // A streamed cell can contain thousands of siblings in any retirement
+    // order. Unlink in O(1) without rescanning the parent's child list.
+    fn unlink(&mut self, links: GraphLinks) {
+        let Some(parent) = links.parent else { return };
+        if let Some(prev) = links.prev_sibling {
+            self.links.get_mut(&prev).unwrap().next_sibling = links.next_sibling;
+        } else {
+            self.links.get_mut(&parent).unwrap().first_child = links.next_sibling;
         }
-        if let Some(c) = self.links.get_mut(&child) {
-            c.parent = None;
-            c.next_sibling = None;
+        if let Some(next) = links.next_sibling {
+            self.links.get_mut(&next).unwrap().prev_sibling = links.prev_sibling;
         }
     }
 
+    pub fn detach(&mut self, child: EntityId) {
+        let Some(node) = self.links.get_mut(&child) else {
+            return;
+        };
+        let old = *node;
+        node.parent = None;
+        node.prev_sibling = None;
+        node.next_sibling = None;
+        self.unlink(old);
+    }
+
     pub fn remove_entity(&mut self, entity: EntityId) -> Vec<EntityId> {
-        let children: Vec<EntityId> = self.children(entity).collect();
-        for &c in &children {
-            self.detach(c);
+        let Some(links) = self.links.remove(&entity) else {
+            return Vec::new();
+        };
+        self.unlink(links);
+        let mut next = links.first_child;
+        let mut children = Vec::new();
+        while let Some(child) = next {
+            let node = self.links.get_mut(&child).unwrap();
+            children.push(child);
+            node.parent = None;
+            node.prev_sibling = None;
+            next = node.next_sibling.take();
         }
-        self.detach(entity);
-        self.links.remove(&entity);
         children
     }
 
@@ -97,4 +110,29 @@ fn rejects_cycles_without_detaching_the_old_parent() {
     assert_eq!(graph.parent(a), Some(root));
     assert_eq!(graph.children(root).collect::<Vec<_>>(), [a]);
     assert_eq!(graph.children(c).next(), None);
+}
+
+#[test]
+fn unlink_middle_head_tail_and_parent_preserves_descendants() {
+    let [root, a, b, c, d, leaf] = [0, 1, 2, 3, 4, 5].map(|i| EntityId::new(i, 1));
+    let mut g = SceneGraph::default();
+    for id in [a, b, c, d] {
+        g.attach(id, root);
+    }
+    g.attach(leaf, b);
+    g.detach(c);
+    g.attach(a, c);
+    assert_eq!(g.children(root).collect::<Vec<_>>(), [d, b]);
+    g.remove_entity(d);
+    assert_eq!(g.children(root).collect::<Vec<_>>(), [b]);
+    g.attach(c, root);
+    assert_eq!(g.remove_entity(root), [c, b]);
+    assert_eq!(g.parent(c), None);
+    assert_eq!(g.parent(b), None);
+    assert_eq!(g.parent(a), Some(c));
+    assert_eq!(g.parent(leaf), Some(b));
+    g.attach(b, c);
+    assert_eq!(g.children(c).collect::<Vec<_>>(), [b, a]);
+    assert_eq!(g.remove_entity(b), [leaf]);
+    assert_eq!(g.children(c).collect::<Vec<_>>(), [a]);
 }
