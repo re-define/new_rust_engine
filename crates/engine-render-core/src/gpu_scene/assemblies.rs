@@ -1,8 +1,16 @@
 //! Per-assembly placements point into the same surface and mesh tables as single instances.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct AssemblySlice {
+    pub offset: u32,
+    pub count: u32,
+    pub depth: u32,
+    pub triangles: u64,
+    pub revision: u32,
+}
 pub(super) struct AssemblyEntry {
-    slice: (u32, u32, u32, u64),
+    slice: AssemblySlice,
     materials: Vec<MaterialKey>,
     meshes: Vec<AssetId>,
     touched: u64,
@@ -21,7 +29,8 @@ impl GpuSceneCache {
                 for &key in &entry.materials {
                     self.surfaces.unpin(key);
                 }
-                self.assembly_ranges.release(entry.slice.0, entry.slice.1);
+                self.assembly_ranges
+                    .release(entry.slice.offset, entry.slice.count);
                 false
             } else {
                 let dag = self.device.supports_mesh_shader;
@@ -42,11 +51,11 @@ impl GpuSceneCache {
     /// Upload a `NaniteAssemblyAsset` ONCE into the persistent `GpuOnly` `AssemblyTransforms` SSBO!
     /// All instances of the same assembly share the exact same `(offset, count)` slice on GPU
     /// (zero CPU flattening, zero duplicated part transforms or DAGs!).
-    pub fn ensure_assembly_uploaded(
+    pub(super) fn ensure_assembly_uploaded(
         &mut self,
         asm_id: AssetId,
         assets: &AssetRegistry,
-    ) -> Result<Option<(u32, u32, u32, u64)>> {
+    ) -> Result<Option<AssemblySlice>> {
         let epoch = self.frame_stamp;
         if let Some(cached) = self.asset_to_assembly_slice.get_mut(&asm_id) {
             cached.touched = epoch;
@@ -69,13 +78,12 @@ impl GpuSceneCache {
         }
         let mut resolved_parts: Vec<Option<ResolvedPart>> = Vec::with_capacity(asm.parts.len());
         for part in &asm.parts {
-            let Some((mesh_idx, _, _, i_count, use_dag, bvh_depth)) =
-                self.ensure_mesh_uploaded(part.mesh.id, Default::default(), assets)?
+            let Some(mesh) = self.ensure_mesh_uploaded(part.mesh.id, Default::default(), assets)?
             else {
                 resolved_parts.push(None);
                 continue;
             };
-            if !use_dag {
+            if !mesh.dag {
                 resolved_parts.push(None);
                 continue;
             }
@@ -92,11 +100,11 @@ impl GpuSceneCache {
                 })
                 .unwrap_or([0.0, 0.0, 0.0, 1.0]);
             resolved_parts.push(Some(ResolvedPart {
-                mesh_idx,
+                mesh_idx: mesh.mesh_idx,
                 mat_idx,
                 bounds_sphere,
-                bvh_depth,
-                tri_count: (i_count as u64) / 3,
+                bvh_depth: mesh.bvh_depth,
+                tri_count: (mesh.index_count as u64) / 3,
             }));
         }
 
@@ -146,7 +154,13 @@ impl GpuSceneCache {
             max_depth = max_depth.max(rp.bvh_depth);
             eff_tris += rp.tri_count;
         }
-        let entry = (offset, count, max_depth, eff_tris);
+        let entry = AssemblySlice {
+            offset,
+            count,
+            depth: max_depth,
+            triangles: eff_tris,
+            revision: self.next_geometry_revision(),
+        };
         let materials = asm
             .parts
             .iter()

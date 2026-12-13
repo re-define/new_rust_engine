@@ -47,7 +47,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     bool dynamic = vsmDynamic(inst);
     uint key = 0u;
     if (!dynamic) {
-        key = mixCaster(i ^ inst.assembly_transform_offset);
+        // Physical slots and assembly offsets can move when an unrelated
+        // cell retires. The key follows the entity generation and geometry.
+        key = mixCaster(inst.motion_key);
         if (inst.assembly_transform_count == 0u) {
             key ^= meshRevision(cam, inst.mesh_idx);
         } else {

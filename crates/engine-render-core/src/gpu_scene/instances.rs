@@ -5,6 +5,13 @@ use crate::snapshot::FrameColumn;
 use anyhow::{Result, ensure};
 use engine_core::EntityId;
 
+/// Neither a physical GPU slot nor an assembly table offset identifies a
+/// surface. Include the geometry upload revision so replacing a mesh at an
+/// unchanged AssetId invalidates visibility history and the shadow cache.
+pub(super) fn history_key(id: EntityId, revision: u32) -> u32 {
+    id.index ^ id.generation.wrapping_mul(0x9e37_79b9) ^ revision.wrapping_mul(0x85eb_ca6b)
+}
+
 #[derive(Default)]
 pub(super) struct Instances {
     current: FrameColumn<u32>,
@@ -81,6 +88,21 @@ mod tests {
     fn id(index: u32) -> EntityId {
         EntityId::new(index, 1)
     }
+    #[test]
+    fn caster_identity_survives_compaction_but_not_rebinding() -> Result<()> {
+        let mut cache = Instances::default();
+        let caster = id(12);
+        let key = history_key(caster, 7);
+        cache.assign([id(7), caster].into_iter(), 2)?;
+        assert_eq!(cache.current.get(&caster), Some(&1));
+        cache.assign([caster].into_iter(), 2)?;
+        assert_eq!(cache.current.get(&caster), Some(&0));
+        assert_eq!(history_key(caster, 7), key);
+        assert_ne!(history_key(caster, 8), key);
+        assert_ne!(history_key(EntityId::new(12, 2), 7), key);
+        Ok(())
+    }
+
     #[test]
     fn full_cell_swap_keeps_survivors_without_temporary_slots() -> Result<()> {
         let mut cache = Instances::default();

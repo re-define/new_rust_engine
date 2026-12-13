@@ -110,6 +110,7 @@ impl GpuSceneCache {
             item: crate::RenderItem<'a>,
             mesh_idx: u32,
             mat_idx: u32,
+            revision: u32,
             flags: u32,
             batch_and_base: u32,
             asm_offset: u32,
@@ -159,28 +160,29 @@ impl GpuSceneCache {
             }
 
             if item.geometry().assembly.is_valid() {
-                let Some((asm_offset, asm_count, asm_depth, asm_tris)) =
+                let Some(assembly) =
                     self.ensure_assembly_uploaded(item.geometry().assembly, assets)?
                 else {
                     continue;
                 };
                 dag_inst_cnt += 1;
                 asm_inst_cnt += 1;
-                max_bvh_depth = max_bvh_depth.max(asm_depth);
-                tri_sum += asm_tris;
+                max_bvh_depth = max_bvh_depth.max(assembly.depth);
+                tri_sum += assembly.triangles;
                 prepared.push(PreparedMeta {
                     item,
                     mesh_idx: 0,
                     mat_idx: 0,
                     flags,
                     batch_and_base: 0,
-                    asm_offset,
-                    asm_count,
+                    asm_offset: assembly.offset,
+                    asm_count: assembly.count,
+                    revision: assembly.revision,
                 });
                 continue;
             }
 
-            let Some((mesh_idx, i_buf, i_type, i_count, use_dag, mesh_bvh_depth)) =
+            let Some(mesh) =
                 self.ensure_mesh_uploaded(item.geometry().mesh.id, item.geometry().policy, assets)?
             else {
                 continue;
@@ -192,21 +194,29 @@ impl GpuSceneCache {
                 0
             };
 
-            if use_dag {
+            if mesh.dag {
                 dag_inst_cnt += 1;
-                max_bvh_depth = max_bvh_depth.max(mesh_bvh_depth);
+                max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
             } else {
                 let p_idx = prepared.len();
                 trad_groups
                     .entry((item.geometry().mesh.id, cast_shadow, far_shadow_caster))
-                    .or_insert_with(|| (i_buf, i_type, i_count, Vec::new()))
+                    .or_insert_with(|| {
+                        (
+                            mesh.index_buffer,
+                            mesh.index_type,
+                            mesh.index_count,
+                            Vec::new(),
+                        )
+                    })
                     .3
                     .push(p_idx);
             }
-            tri_sum += (i_count as u64) / 3;
+            tri_sum += (mesh.index_count as u64) / 3;
             prepared.push(PreparedMeta {
                 item,
-                mesh_idx,
+                mesh_idx: mesh.mesh_idx,
+                revision: mesh.revision,
                 mat_idx,
                 flags,
                 batch_and_base: 0,
@@ -319,8 +329,8 @@ impl GpuSceneCache {
                 batch_and_base: meta.batch_and_base,
                 assembly_transform_offset: meta.asm_offset,
                 assembly_transform_count: meta.asm_count,
-                // Key follows the entity across GPU slot reuse, LOD and page changes.
-                motion_key: item.entity().index ^ item.entity().generation.wrapping_mul(0x9e3779b9),
+                // Shared by motion history and the static shadow caster signature.
+                motion_key: instances::history_key(item.entity(), meta.revision),
                 motion_invalid: u32::from(
                     !item.motion_valid()
                         || (item.dynamic() && prev_model_idx == u32::MAX)

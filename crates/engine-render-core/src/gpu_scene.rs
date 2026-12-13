@@ -39,6 +39,7 @@ use std::sync::Arc;
 ///   buffers — all cluster payloads stream on demand through `GeometryStreamingSystem` (64/128 KiB pools)!
 pub struct GpuMeshBuffers {
     touched: u64,
+    revision: u32,
     pub vertex_buf: Option<GpuBuffer>,
     pub skin_buf: Option<GpuBuffer>,
     pub index_buf: Option<GpuBuffer>,
@@ -50,20 +51,29 @@ pub struct GpuMeshBuffers {
     pub has_voxel_bricks: bool,
 }
 
-pub type MeshDrawInfo = (u32, vk::Buffer, vk::IndexType, u32, bool, u32);
-
+struct MeshDrawInfo {
+    mesh_idx: u32,
+    index_buffer: vk::Buffer,
+    index_type: vk::IndexType,
+    index_count: u32,
+    dag: bool,
+    bvh_depth: u32,
+    revision: u32,
+}
 impl GpuMeshBuffers {
     fn draw_info(&self) -> MeshDrawInfo {
-        (
-            self.mesh_idx,
-            self.index_buf
+        MeshDrawInfo {
+            mesh_idx: self.mesh_idx,
+            index_buffer: self
+                .index_buf
                 .as_ref()
                 .map_or(vk::Buffer::null(), |b| b.handle),
-            self.index_type,
-            self.index_count,
-            self.dag_asset_id.is_some(),
-            self.bvh_depth,
-        )
+            index_type: self.index_type,
+            index_count: self.index_count,
+            dag: self.dag_asset_id.is_some(),
+            bvh_depth: self.bvh_depth,
+            revision: self.revision,
+        }
     }
 }
 
@@ -1645,6 +1655,7 @@ pub struct GpuSceneCache {
     last_render_time_s: f32,
     instances: instances::Instances,
     frame_stamp: u64,
+    geometry_revision: u32,
     force_full_instance_sync: bool,
     pub dirty_patch_count: u32,
     pub max_scene_bvh_depth: u32,
@@ -2452,6 +2463,7 @@ impl GpuSceneCache {
             last_render_time_s: 0.0,
             instances: instances::Instances::default(),
             frame_stamp: 0,
+            geometry_revision: 0,
             force_full_instance_sync: false,
             dirty_patch_count: 0,
             max_scene_bvh_depth: 1,
@@ -2499,6 +2511,13 @@ impl GpuSceneCache {
         })
     }
 
+    /// Identifies the content bound to an instance independently of table
+    /// indices, which can be recycled on the same frame as a hot reload.
+    fn next_geometry_revision(&mut self) -> u32 {
+        self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        self.geometry_revision
+    }
+
     fn ensure_mesh_uploaded(
         &mut self,
         id: AssetId,
@@ -2523,6 +2542,7 @@ impl GpuSceneCache {
             Self::MAX_MESHES
         );
 
+        let revision = self.next_geometry_revision();
         let dag_eligible = dag && is_dag_eligible_mesh(&mesh);
         let allow_voxels = policy.allow_voxel_fallback && is_voxel_dag_mesh(&mesh);
         let count = mesh.indices.len() as u32;
@@ -2567,6 +2587,7 @@ impl GpuSceneCache {
                     key,
                     GpuMeshBuffers {
                         touched: self.frame_stamp,
+                        revision,
                         vertex_buf: None,
                         skin_buf: None,
                         index_buf: None,
@@ -2743,6 +2764,7 @@ impl GpuSceneCache {
             key,
             GpuMeshBuffers {
                 touched: self.frame_stamp,
+                revision,
                 vertex_buf: Some(vertex_buf),
                 skin_buf,
                 index_buf: Some(index_buf),

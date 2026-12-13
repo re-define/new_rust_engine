@@ -440,3 +440,133 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload() -> Result<()> {
+    use engine_assets::primitives;
+    use engine_render_core::{
+        CameraSnapshot, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
+    };
+    use engine_runtime::{EngineConfig, EngineRuntime};
+    use engine_world::{
+        ClusterGeometryComponent, EntitySpawnDesc, GeometryMode, LightComponent, ShadowComponent,
+    };
+    use glam::{DVec3, Quat, Vec3};
+
+    let mut engine = EngineRuntime::new(
+        EngineConfig {
+            width: 320,
+            height: 180,
+            render: RenderOptions {
+                shadow: ShadowMode::Vsm,
+                particles: ParticleMode::Off,
+                pcg: PcgMode::Off,
+                indirect: IndirectMode::Ibl,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    )?;
+    let sun = Vec3::new(0.3, 0.8, 0.5).normalize();
+    let cam = CameraSnapshot {
+        world_pos: DVec3::new(5., 4., 12.),
+        target: DVec3::new(5., 1., 5.),
+        fov_y_rad: 1.,
+        near: 0.1,
+        aspect: 320. / 180.,
+        width: 320,
+        height: 180,
+        time_s: 0.,
+        hour_of_day: 12.,
+        sun_toward_sky: sun,
+        moon_toward_sky: -sun,
+        wind_strength: 0.,
+        exposure_ev: 0.,
+        jitter_ndc: [0.; 2],
+    };
+    let mut light = LightComponent::directional([1.; 3], 5., 0.25, 0.);
+    light.casts_shadows = true;
+    engine.world.spawn(EntitySpawnDesc {
+        light: Some(light),
+        rotation: Quat::from_rotation_arc(Vec3::NEG_Z, -sun),
+        ..Default::default()
+    })?;
+    let cube = engine
+        .assets
+        .insert_named("occluder", primitives::unit_cube());
+    let receiver = engine
+        .assets
+        .insert_named("receiver", primitives::unit_cube());
+    // The first row contributes no pixels and casts no shadow. Retiring it
+    // will move the last (visible) caster from slot two to slot zero.
+    let spare = engine.world.spawn(EntitySpawnDesc {
+        world_position: DVec3::new(24., 1., 5.),
+        mesh: receiver.id,
+        ..Default::default()
+    })?;
+    engine.world.spawn(EntitySpawnDesc {
+        world_position: DVec3::new(5., 0., 5.),
+        mesh: receiver.id,
+        scale: Vec3::new(15., 0.1, 15.),
+        ..Default::default()
+    })?;
+    let caster = engine.world.spawn(EntitySpawnDesc {
+        world_position: DVec3::new(5., 1., 5.),
+        mesh: cube.id,
+        scale: Vec3::splat(2.),
+        ..Default::default()
+    })?;
+    engine.world.insert_bundle(
+        caster,
+        (
+            ShadowComponent { cast: true },
+            ClusterGeometryComponent {
+                mode: GeometryMode::Traditional,
+                ..Default::default()
+            },
+        ),
+    );
+    let step = |engine: &mut EngineRuntime| -> Result<_> {
+        Ok(engine
+            .step_frame(cam.clone(), 0., true, None, "Noon")?
+            .metrics
+            .gpu_stream)
+    };
+    for _ in 0..16 {
+        step(&mut engine)?;
+    }
+    let before = step(&mut engine)?;
+    assert_eq!(before.gpu_scene_instances, 3);
+    assert!(before.vsm_cache_hits > 0);
+    assert_eq!(before.vsm_dirty_updates, 0);
+    engine.world.despawn(spare);
+    for _ in 0..8 {
+        let s = step(&mut engine)?;
+        assert_eq!(s.gpu_scene_instances, 2);
+        assert_eq!(
+            s.vsm_dirty_updates, 0,
+            "moving a GPU slot changed static caster membership"
+        );
+    }
+    // A shape replacement reuses the asset ID, table position, and entity.
+    // Feedback lags the recording by the number of frames in flight.
+    engine
+        .assets
+        .insert_with_id(cube.id, primitives::uv_sphere(16, 8));
+    let mut updates = 0;
+    for _ in 0..8 {
+        updates += step(&mut engine)?.vsm_dirty_updates;
+    }
+    assert!(
+        updates > 0,
+        "replacing a caster left the old shadow in the cache"
+    );
+    assert_eq!(step(&mut engine)?.vsm_dirty_updates, 0);
+    println!(
+        "VSM warm hits {} | compacted 3 to 2 slots, no dirty pages | replacement updated {updates}",
+        before.vsm_cache_hits
+    );
+    Ok(())
+}
