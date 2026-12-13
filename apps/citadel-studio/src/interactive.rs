@@ -31,7 +31,7 @@ pub(super) fn run_interactive_studio(
             let Ok(handles) = surf_rx.recv() else {
                 return;
             };
-            let (mut engine, mut light_rig) = match scene.load(
+            let (mut engine, mut clock) = match scene.load(
                 packages::config(&assets_root,run), &assets_root, npcs,
                 |cfg| EngineRuntime::new_with_surface(cfg, handles.window, handles.display),
             ) {
@@ -68,7 +68,7 @@ pub(super) fn run_interactive_studio(
                 engine.tour_enabled = controller.touring();
                 engine.camera_fly_speed = controller.speed();
 
-                let cel = light_rig.update_day_night(&mut engine.world, engine.hour_override, engine.day_cycle_enabled, dt);
+                let cel = clock.publish_daylight(&mut engine.world, engine.hour_override, engine.day_cycle_enabled, dt);
                 let offset = jitter(frame_idx,width,height);
                 frame_idx = frame_idx.wrapping_add(1);
                 let cam = make_camera(scene.camera(),(eye,target),[width,height],engine.viewport_extent,

@@ -16,14 +16,14 @@ pub(super) fn run_flicker_audit(
 ) -> Result<()> {
     let [width, height] = run.size;
     std::fs::create_dir_all(out_dir)?;
-    let (mut engine, mut light_rig) = packages::load_offscreen(&scene, assets_root, run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
     engine.synchronous_streaming = true;
-    light_rig.cycle_seconds = 323.0;
+    clock.cycle_seconds = 323.0;
     let dt = 1.0 / 30.0;
 
     // Match the first shot without advancing the simulation. The first
     // control measures sampling noise alone, the second adds camera jitter.
-    let controls = light_rig
+    let controls = clock
         .audit_shots
         .first()
         .into_iter()
@@ -33,7 +33,7 @@ pub(super) fn run_flicker_audit(
                 ("held_jitter", progress, false, true, true),
             ]
         });
-    for (label, progress, moving_sun, held, add_jitter) in light_rig
+    for (label, progress, moving_sun, held, add_jitter) in clock
         .audit_shots
         .iter()
         .map(|&(name, t, moving)| (name, t, moving, false, true))
@@ -44,7 +44,7 @@ pub(super) fn run_flicker_audit(
         let (eye, target) = scene.sample_camera(progress);
         let _ = engine.world.update_streaming(eye)?;
         for _ in 0..if held { 32 } else { 8 } {
-            let cel = light_rig.update_day_night(
+            let cel = clock.publish_daylight(
                 &mut engine.world,
                 engine.hour_override,
                 engine.day_cycle_enabled,
@@ -64,7 +64,7 @@ pub(super) fn run_flicker_audit(
 
         let mut frames: Vec<Vec<u8>> = Vec::new();
         for f in 0..16u32 {
-            let cel = light_rig.update_day_night(
+            let cel = clock.publish_daylight(
                 &mut engine.world,
                 engine.hour_override,
                 engine.day_cycle_enabled,
@@ -191,10 +191,10 @@ pub(super) fn run_video_capture(
         out_mp4.display()
     );
 
-    let (mut engine, mut light_rig) = packages::load_offscreen(&scene, assets_root, run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
     engine.synchronous_streaming = true;
-    light_rig.apply_video_duration(seconds);
+    clock.apply_video_duration(seconds);
     println!(
         "Built {} in {:.2}s | GPU: {} | Entities: {} | 64KiB Blocks: {}/{}",
         scene.label(),
@@ -224,7 +224,7 @@ pub(super) fn run_video_capture(
     let mut quiescent = 0u32;
     let mut warm_frames = 0u32;
     while warm_frames < MAX_WARMUP_FRAMES {
-        let cel = light_rig.update_day_night(
+        let cel = clock.publish_daylight(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,
@@ -283,7 +283,7 @@ pub(super) fn run_video_capture(
 
     for f in 0..total_frames {
         let progress = f as f32 / (total_frames.saturating_sub(1).max(1) as f32);
-        let cel = light_rig.update_day_night(
+        let cel = clock.publish_daylight(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,

@@ -20,7 +20,7 @@ pub(super) fn run_benchmark(
     let [width, height] = run.size;
     let t_boot = Instant::now();
     println!("=== NewRustEngine Live Benchmark ({}) ===", scene.label());
-    let (mut engine, mut light_rig) = packages::load_offscreen(&scene, assets_root, run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
     engine.render_config.page_budgets.shadow_job_limit = shadow_job_limit;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
     let sc = engine.world.config();
@@ -51,7 +51,7 @@ pub(super) fn run_benchmark(
     let dt = 1.0 / 60.0;
     // Warmup 10 frames so pipelines, meshes, mipmaps & streaming settle, then flush cleanly before timing
     for w in 0..10 {
-        let cel = light_rig.update_day_night(
+        let cel = clock.publish_daylight(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,
@@ -147,7 +147,7 @@ pub(super) fn run_benchmark(
     let (mut tasks, mut samples, mut cache_hits, mut max_depth) = (0u64, 0u64, 0u64, 0usize);
     for f in 0..frames {
         let progress = f as f32 / frames.max(1) as f32;
-        let cel = light_rig.update_day_night(
+        let cel = clock.publish_daylight(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,

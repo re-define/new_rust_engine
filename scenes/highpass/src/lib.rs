@@ -12,10 +12,10 @@ use engine_runtime::scene::{SceneBuilder, SceneRegistry};
 use engine_world::TintComponent;
 use engine_world::{EntitySpawnDesc, LightComponent};
 use glam::{DVec3, Quat, Vec3};
-use scene_shared::SceneLightRig;
+use scene_shared::SceneClock;
 use std::path::Path;
 
-pub fn register(registry: &mut SceneRegistry<SceneLightRig>) -> Result<()> {
+pub fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
     registry.register("highpass", build, |eye| eye)
 }
 
@@ -52,7 +52,16 @@ fn body(
     }
 }
 struct Beacon(f32);
-fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<SceneLightRig> {
+struct Cable {
+    pin: DVec3,
+    lamp: EntityId,
+}
+enum Daylight {
+    Sun,
+    SkyFill,
+}
+
+fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<SceneClock> {
     let reg = engine.assets();
     landscape::build(engine, assets)?;
     traffic::build(engine, assets, count)?;
@@ -75,6 +84,44 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
         )),
         ..Default::default()
     })?;
+    engine.world().insert_component(sun_entity, Daylight::Sun);
+    engine
+        .world()
+        .insert_component(sky_fill_entity, Daylight::SkyFill);
+    engine.world_graph().add(
+        engine_runtime::SystemSpec::new("Daylight")
+            .after(&["StreamingCommit"])
+            .before(&["PreSimulation"])
+            .reads(&["CelestialFrame", "Daylight"])
+            .writes(&["LightComponent", "SunTransform"]),
+        |world, _, cmd| {
+            let Some(cel) = world.resource::<scene_shared::day_night::CelestialFrame>() else {
+                return;
+            };
+            for (id, kind) in world.query::<Daylight>() {
+                let Some(mut light) = world.component::<LightComponent>(id).copied() else {
+                    continue;
+                };
+                match kind {
+                    Daylight::Sun => {
+                        cmd.transform(
+                            id,
+                            DVec3::ZERO,
+                            LightComponent::aiming_rotation(-cel.key_toward_sky),
+                            None,
+                        );
+                        light.color = cel.key_color;
+                        light.intensity = 2.15 * cel.key_intensity_scale;
+                    }
+                    Daylight::SkyFill => {
+                        light.color = cel.sky_fill_color;
+                        light.intensity = 0.44 * cel.sky_fill_intensity_scale;
+                    }
+                }
+                cmd.insert(id, light);
+            }
+        },
+    );
     let orb = reg
         .insert_named("signal globe", primitives::uv_sphere(24, 16))
         .id;
@@ -114,7 +161,6 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
     let trim = paint(&reg, "Patinated frame", [0.13, 0.082, 0.045, 1.], 0.73);
     // Body IDs and visual cable IDs are separate so the cable never feeds the solver.
 
-    let mut cables = Vec::new();
     for side in [-1., 1.] {
         let position = DVec3::new(5.4 * side, 2.6, -3.);
         let pin = position + DVec3::Y * 1.6;
@@ -169,7 +215,9 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
             tags: T::PERSISTENT | T::VISIBLE | T::MOVABLE,
             ..Default::default()
         })?;
-        cables.push((pin, id, chain));
+        engine
+            .world()
+            .insert_component(chain, Cable { pin, lamp: id });
         lamp.linear_velocity = Vec3::Z * side as f32 * 1.6;
         engine.register_physics_body(lamp);
         engine.world().insert_bundle(
@@ -189,11 +237,11 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
         engine_runtime::SystemSpec::new("PendulumCables")
             .after(&["StreamingCommit"])
             .before(&["PreSimulation"])
-            .reads(&["Transforms"])
+            .reads(&["Transforms", "Cable"])
             .writes(&["CableTransforms"]),
-        move |world, _, cmd| {
-            for &(pin, id, chain) in &cables {
-                if let Some(end) = world.world_position(id) {
+        |world, _, cmd| {
+            for (chain, &Cable { pin, lamp }) in world.query_active::<Cable>() {
+                if let Some(end) = world.world_position(lamp) {
                     let delta = (pin - end).as_vec3();
                     if delta.length_squared() > 1e-6 {
                         cmd.transform(
@@ -220,11 +268,7 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
             render.0 = [1., t, 0.5 * t, 1.];
         });
     engine.systems().set_name(tint, "BeaconTint");
-    Ok(SceneLightRig {
-        sun_entity,
-        sky_fill_entity,
-        uplight_entities: vec![],
-        beacon_entities: vec![],
+    Ok(SceneClock {
         audit_shots: scene_shared::DEFAULT_AUDIT_SHOTS,
         hour: 15.8,
         cycle_seconds: 720.,

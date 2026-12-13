@@ -3,6 +3,7 @@ use super::*;
 use anyhow::Context;
 use engine_core::system_graph::{GraphEdge, GraphSnapshot, SystemGraph, SystemSpec};
 use engine_world::Commands;
+use std::sync::OnceLock;
 
 type Callback = dyn FnMut(&World, SystemContext, &mut Commands) + Send + Sync;
 type EngineTask = fn(&mut EngineRuntime, &mut Frame<'_>) -> Result<()>;
@@ -40,6 +41,7 @@ impl Node {
 pub struct WorldSystemGraph {
     graph: SystemGraph<Node>,
     commands: Commands,
+    batches: OnceLock<Arc<Vec<Vec<usize>>>>,
 }
 
 impl Default for WorldSystemGraph {
@@ -206,21 +208,97 @@ impl Default for WorldSystemGraph {
         Self {
             graph,
             commands: Commands::default(),
+            batches: OnceLock::new(),
         }
     }
 }
 impl WorldSystemGraph {
-    /// A scene task reads the world and commits its command buffer before its successors.
+    /// Scene systems read a shared world. Declare every logical input and
+    /// command destination. Independent jobs commit in deterministic plan order.
+    /// No access declaration makes this a serial callback.
     /// Use the phase Schedule for concurrent typed component writes.
     pub fn add(
         &mut self,
         spec: SystemSpec,
         f: impl FnMut(&World, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) {
+        self.batches.take();
         self.graph.constrain("PhysicsReceive", spec.name);
         self.graph.constrain(spec.name, "ExtractSnapshot");
         self.graph
             .add(spec, Node::new(Stage::Other, Task::Scene(Box::new(f))));
+    }
+    /// Engine tasks exclusively borrow their runtime subsystems. Group
+    /// adjacent scene jobs if they can all observe the same committed world.
+    fn batches(&self) -> Result<&Arc<Vec<Vec<usize>>>> {
+        let plan = self.graph.plan()?;
+        Ok(self.batches.get_or_init(|| {
+            let mut runs = Vec::new();
+            let mut pending = Vec::new();
+            for &i in &plan.order {
+                let spec = &self.graph.specs()[i];
+                let shared = matches!(self.graph.tasks()[i].task, Task::Scene(_))
+                    && !(spec.reads.is_empty() && spec.writes.is_empty());
+                if !pending.is_empty()
+                    && (!shared
+                        || plan
+                            .dependencies
+                            .predecessors(i)
+                            .iter()
+                            .any(|p| pending.contains(p)))
+                {
+                    runs.push(std::mem::take(&mut pending));
+                }
+                if shared {
+                    pending.push(i);
+                } else {
+                    runs.push(vec![i]);
+                }
+            }
+            if !pending.is_empty() {
+                runs.push(pending);
+            }
+            Arc::new(runs)
+        }))
+    }
+
+    fn run_shared(
+        &mut self,
+        batch: &[usize],
+        world: &mut World,
+        ctx: SystemContext,
+        workers: &WorkerPool,
+    ) -> Result<()> {
+        let names: Vec<_> = batch.iter().map(|&i| self.graph.specs()[i].name).collect();
+        let mut jobs = self
+            .graph
+            .tasks_mut()
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, node)| {
+                let order = batch.iter().position(|&key| key == i)?;
+                let Task::Scene(run) = &mut node.task else {
+                    unreachable!()
+                };
+                Some((order, run, &mut node.elapsed, Commands::default()))
+            })
+            .collect::<Vec<_>>();
+        let read = &*world;
+        workers.count_chunks_mut(&mut jobs, 1, |tasks| {
+            for (_, run, elapsed, commands) in tasks.iter_mut() {
+                let start = Instant::now();
+                run(read, ctx, commands);
+                **elapsed = start.elapsed().as_secs_f32() * 1000.;
+            }
+            tasks.len()
+        });
+        jobs.sort_unstable_by_key(|job| job.0);
+        for (order, _, _, mut commands) in jobs {
+            commands
+                .apply(world)
+                .with_context(|| format!("World system {}", names[order]))?;
+        }
+        Ok(())
     }
     pub fn validate(&self) -> Result<()> {
         let plan = self.graph.plan()?;
@@ -286,6 +364,14 @@ impl WorldSystemGraph {
                 node.group = "Scene".to_owned();
             }
         }
+        for (batch_id, jobs) in self.batches()?.iter().enumerate() {
+            for &i in jobs {
+                g.nodes[i].batch = Some(batch_id);
+                if jobs.len() > 1 {
+                    g.nodes[i].queue = "WorkerPool".into();
+                }
+            }
+        }
         g.nodes.extend(ecs.nodes);
         for edge in ecs.edges {
             g.link(base + edge.from, base + edge.to, edge.label);
@@ -318,10 +404,17 @@ impl EngineRuntime {
     }
 
     pub(super) fn run_world(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let plan = self.world_graph.graph.plan()?.clone();
+        let batches = self.world_graph.batches()?.clone();
         let mut start = Instant::now();
-        for &i in &plan.order {
+        for batch in batches.iter() {
             let ctx = frame.ctx;
+            if batch.len() > 1 {
+                self.world_graph
+                    .run_shared(batch, &mut self.world, ctx, &self.workers)?;
+                start = Instant::now();
+                continue;
+            }
+            let i = batch[0];
             let name = self.world_graph.graph.specs()[i].name;
             let node = self.world_graph.graph.task_mut(i);
             let result = match &mut node.task {
@@ -412,6 +505,62 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("invalid")
+        );
+        Ok(())
+    }
+    #[test]
+    fn independent_scene_jobs_share_the_read_view_and_commit_in_plan_order() -> Result<()> {
+        let mut graph = WorldSystemGraph::default();
+        let mut world = World::new(Default::default(), 2)?;
+        let anchor = |name| {
+            SystemSpec::new(name)
+                .after(&["StreamingCommit"])
+                .before(&["PreSimulation"])
+        };
+        let caller = std::thread::current().id();
+        for (index, spec) in [
+            anchor("A").writes(&["AResult"]),
+            anchor("B").writes(&["BResult"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            graph.add(spec, move |w, _, commands| {
+                assert_ne!(std::thread::current().id(), caller);
+                assert_eq!(w.query::<usize>().count(), 0);
+                commands.spawn(Default::default(), move |w, id| {
+                    w.insert_component(id, index);
+                });
+            });
+        }
+        let initial = graph.batches()?.clone();
+        graph.add(anchor("consume A").reads(&["AResult"]), |_, _, _| {});
+        let runs = graph.batches()?.clone();
+        assert!(!Arc::ptr_eq(&initial, &runs));
+        let pair = runs.iter().find(|r| r.len() > 1).unwrap();
+        let name = |i: usize| graph.graph.specs()[i].name;
+        assert_eq!(
+            pair.iter().copied().map(name).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        let desc = graph.describe(&Schedule::default())?;
+        let node = |n| desc.nodes.iter().find(|node| node.name == n).unwrap();
+        assert_eq!(node("A").queue, "WorkerPool");
+        assert_ne!(node("B").batch, node("consume A").batch);
+        let ctx = SystemContext {
+            frame: 1,
+            dt: 0.,
+            simulation_origin: DVec3::ZERO,
+        };
+        graph.run_shared(pair, &mut world, ctx, &WorkerPool::new("scene-test", 2))?;
+        let mut result: Vec<_> = world
+            .query::<usize>()
+            .map(|(id, &n)| (id.index, n))
+            .collect();
+        result.sort_unstable();
+        assert_eq!(
+            result.into_iter().map(|(_, n)| n).collect::<Vec<_>>(),
+            [0, 1]
         );
         Ok(())
     }

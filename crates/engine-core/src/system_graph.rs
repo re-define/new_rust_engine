@@ -293,6 +293,10 @@ impl<T> SystemGraph<T> {
     pub fn tasks(&self) -> &[T] {
         &self.tasks
     }
+    /// Mutable payloads cannot change specifications or graph topology.
+    pub fn tasks_mut(&mut self) -> &mut [T] {
+        &mut self.tasks
+    }
     pub fn task_mut(&mut self, i: usize) -> &mut T {
         &mut self.tasks[i]
     }

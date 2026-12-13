@@ -4546,8 +4546,6 @@ dependencies = [
 name = "scene-shared"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "engine-core",
  "engine-world",
  "glam",
 ]

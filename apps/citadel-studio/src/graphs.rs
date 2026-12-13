@@ -17,7 +17,7 @@ pub(super) fn run(
     selected: u32,
 ) -> Result<()> {
     fs::create_dir_all(dir)?;
-    let (mut engine, mut lights) = packages::load_offscreen(&scene, assets, run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets, run)?;
     let camera = scene.sample_camera(0.);
     engine.world.update_streaming(camera.0)?;
     let dt = 1. / 60.;
@@ -29,7 +29,7 @@ pub(super) fn run(
             engine.render_config.capture_graph = true;
             profiler.configure(1, GpuProfileMode::Overlap);
         }
-        let sky = lights.update_day_night(
+        let sky = clock.publish_daylight(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,

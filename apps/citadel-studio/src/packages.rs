@@ -4,12 +4,12 @@ use engine_runtime::{
     EngineConfig, EngineRuntime,
     scene::{ScenePackage, SceneRegistry},
 };
-use scene_shared::SceneLightRig;
+use scene_shared::SceneClock;
 use std::path::{Path, PathBuf};
 
-pub type StudioScene = ScenePackage<SceneLightRig>;
+pub type StudioScene = ScenePackage<SceneClock>;
 
-pub fn catalog() -> Result<SceneRegistry<SceneLightRig>> {
+pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
     let mut registry = SceneRegistry::default();
     scene_highpass::register(&mut registry)?;
     Ok(registry)
@@ -76,7 +76,7 @@ pub fn load_offscreen(
     scene: &StudioScene,
     assets: &Path,
     run: StudioRun,
-) -> Result<(EngineRuntime, SceneLightRig)> {
+) -> Result<(EngineRuntime, SceneClock)> {
     scene.load(config(assets, run), assets, run.npcs, |cfg| {
         EngineRuntime::new(cfg, None)
     })
