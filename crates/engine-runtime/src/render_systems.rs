@@ -2,28 +2,15 @@
 use engine_render_core::{RenderSystemGraph, SystemSpec as S};
 use render_denoise::RelaxAtrousDenoiser;
 use render_effects::Atmosphere;
-use render_geometry::VisibilityGeometry;
 use render_lighting::{DirectLighting, Gtao, LightGrid, SkyLut};
 use render_material::SurfaceMaterial;
 use render_shadow::{RayShadows, Vsm};
 pub fn default_render_systems() -> RenderSystemGraph {
     let mut graph = RenderSystemGraph::default();
-    graph.add(
-        S::new("VisibilityGeometry")
-            .reads(&[
-                "View",
-                "SkinBuffer",
-                "Instances",
-                "SceneTables",
-                "DrawBatches",
-                "GeometryPages",
-            ])
-            .writes(&["Visibility", "Depth"]),
-        VisibilityGeometry,
-    );
+    render_geometry::add_visibility_systems(&mut graph);
     graph.add(
         S::new("SurfaceMaterial")
-            .after(&["VisibilityGeometry"])
+            .after(&["HiZFinal"])
             .reads(&["Visibility", "Materials", "TexturePages", "SkinBuffer"])
             .writes(&["GBuffer", "MotionVectors"]),
         SurfaceMaterial,
@@ -175,7 +162,7 @@ fn shadows(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("VsmMark")
-            .after(&["VisibilityGeometry"])
+            .after(&["HiZFinal"])
             .reads(&["Visibility", "ShadowView"])
             .writes(&["WantedPages"]),
         Vsm::Mark,
@@ -363,6 +350,19 @@ mod tests {
                 "ShadowCheckRetry",
                 "VsmResolve",
                 "DirectLighting",
+            ],
+            [
+                "ClusterSeed",
+                "ClusterTraversal",
+                "ClusterOcclusion",
+                "HardwareRaster",
+            ],
+            ["SoftBricks", "HiZMid", "ClusterRecovery", "ClusterRetest"],
+            [
+                "ClusterRetest",
+                "RecoverySoftBricks",
+                "HiZFinal",
+                "SurfaceMaterial",
             ],
             ["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
             ["DirectLighting", "Atmosphere", "TaaResolve", "FrameOutput"],
