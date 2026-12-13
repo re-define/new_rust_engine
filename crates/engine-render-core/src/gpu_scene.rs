@@ -38,6 +38,7 @@ use std::sync::Arc;
 /// - Paged Virtual Geometry DAG meshes (`dag_asset_id == Some(id)`) own **ZERO** full-asset vertex/skin/index
 ///   buffers — all cluster payloads stream on demand through `GeometryStreamingSystem` (64/128 KiB pools)!
 pub struct GpuMeshBuffers {
+    touched: u64,
     pub vertex_buf: Option<GpuBuffer>,
     pub skin_buf: Option<GpuBuffer>,
     pub index_buf: Option<GpuBuffer>,
@@ -1622,7 +1623,9 @@ pub struct GpuSceneCache {
     meshes: HashMap<(AssetId, bool, bool), GpuMeshBuffers>,
     /// Persistent `GpuOnly` Mesh Table (`GpuMeshTableEntry[MAX_MESHES]`) replacing 3×8B BDAs per instance!
     pub mesh_table_buf: GpuBuffer,
-    next_mesh_idx: u32,
+    free_mesh_indices: Vec<u32>,
+    deletions: Arc<DeferredDeletionQueue>,
+    asset_changes: pools::AssetChanges,
     pending_mesh_uploads: BTreeMap<u32, GpuMeshTableEntry>,
     /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 80B each)
     /// for 100% zero-flattening GPU-native Nanite Assemblies!
@@ -1751,7 +1754,7 @@ impl GpuSceneCache {
         let vt = VirtualTextureSystem::new(
             Arc::clone(&device),
             Arc::clone(&bindless),
-            deletions,
+            Arc::clone(&deletions),
             vtex_cache_dir,
         )?;
         let geom_streaming = GeometryStreamingSystem::new(Arc::clone(&device))?;
@@ -2437,7 +2440,9 @@ impl GpuSceneCache {
             targets,
             meshes: HashMap::new(),
             mesh_table_buf,
-            next_mesh_idx: 0,
+            free_mesh_indices: Vec::new(),
+            deletions,
+            asset_changes: pools::AssetChanges::default(),
             pending_mesh_uploads: BTreeMap::new(),
             assembly_transforms_buf,
             asset_to_assembly_slice: HashMap::new(),
@@ -2513,7 +2518,8 @@ impl GpuSceneCache {
     ) -> Result<Option<MeshDrawInfo>> {
         let dag = self.device.supports_mesh_shader && policy.mode != GeometryMode::Traditional;
         let key = (id, dag, dag && policy.allow_voxel_fallback);
-        if let Some(m) = self.meshes.get(&key) {
+        if let Some(m) = self.meshes.get_mut(&key) {
+            m.touched = self.frame_stamp;
             return Ok(Some(m.draw_info()));
         }
         let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
@@ -2522,9 +2528,11 @@ impl GpuSceneCache {
         if mesh.positions.is_empty() || mesh.indices.is_empty() {
             return Ok(None);
         }
-        if (self.next_mesh_idx as usize) >= Self::MAX_MESHES {
-            return Ok(None);
-        }
+        anyhow::ensure!(
+            self.meshes.len() < Self::MAX_MESHES,
+            "mesh table exhausted ({} variants)",
+            Self::MAX_MESHES
+        );
 
         let dag_eligible = dag && is_dag_eligible_mesh(&mesh);
         let allow_voxels = policy.allow_voxel_fallback && is_voxel_dag_mesh(&mesh);
@@ -2547,8 +2555,10 @@ impl GpuSceneCache {
                     self.dag_cache_misses += 1;
                 }
                 self.dag_assets_baked += 1;
-                let mesh_idx = self.next_mesh_idx;
-                self.next_mesh_idx += 1;
+                let mesh_idx = self
+                    .free_mesh_indices
+                    .pop()
+                    .unwrap_or(self.meshes.len() as u32);
                 let mut mesh_flags = 0u32;
                 if allow_voxels {
                     mesh_flags |= MESH_FLAG_VOXEL_DAG;
@@ -2567,6 +2577,7 @@ impl GpuSceneCache {
                 self.meshes.insert(
                     key,
                     GpuMeshBuffers {
+                        touched: self.frame_stamp,
                         vertex_buf: None,
                         skin_buf: None,
                         index_buf: None,
@@ -2720,8 +2731,10 @@ impl GpuSceneCache {
         let s_bda = skin_buf.as_ref().map(|b| b.device_address).unwrap_or(0);
         let i_bda = index_buf.device_address;
 
-        let mesh_idx = self.next_mesh_idx;
-        self.next_mesh_idx += 1;
+        let mesh_idx = self
+            .free_mesh_indices
+            .pop()
+            .unwrap_or(self.meshes.len() as u32);
         let mut mesh_flags = 0u32;
         if use_u16 {
             mesh_flags |= MESH_FLAG_INDEX_U16;
@@ -2740,6 +2753,7 @@ impl GpuSceneCache {
         self.meshes.insert(
             key,
             GpuMeshBuffers {
+                touched: self.frame_stamp,
                 vertex_buf: Some(vertex_buf),
                 skin_buf,
                 index_buf: Some(index_buf),
@@ -2765,6 +2779,7 @@ impl GpuSceneCache {
 }
 
 mod assemblies;
+mod pools;
 mod surfaces;
 mod systems;
 mod tables;

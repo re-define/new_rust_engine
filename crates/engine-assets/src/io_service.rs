@@ -16,6 +16,8 @@ pub use crc32fast::hash as crc32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageTarget {
     pub unit_id: u32,
+    /// Immutable identity of a registration, even when its numeric slot is reused.
+    pub generation: u64,
     pub page_in_unit: u32,
 }
 
@@ -158,6 +160,7 @@ mod tests {
         let io = DiskIoService::spawn()?;
         let target = PageTarget {
             unit_id: 100_000,
+            generation: 9,
             page_in_unit: 99_999,
         };
         let req = PageReadRequest {

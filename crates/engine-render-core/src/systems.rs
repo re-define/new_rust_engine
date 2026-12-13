@@ -44,6 +44,8 @@ impl RenderFrame<'_> {
 
 enum Step {
     FeedbackReceive,
+    AssetChanges,
+    GeometryPool,
     SurfacePool,
     SkinUpload,
     LightUpload,
@@ -75,8 +77,22 @@ impl Default for RenderSystemGraph {
             FeedbackReceive,
         );
         graph.add(
-            S::new("SurfacePool")
+            S::new("AssetChanges")
                 .reads(&["Assets"])
+                .writes(&["AssetDelta"]),
+            AssetChanges,
+        );
+        graph.add(
+            S::new("GeometryPool")
+                .after(&["AssetChanges", "FeedbackReceive"])
+                .reads(&["AssetDelta"])
+                .writes(&["MeshTable", "GeometryPages", "AssemblyRefs", "RayMeshes"]),
+            GeometryPool,
+        );
+        graph.add(
+            S::new("SurfacePool")
+                .after(&["GeometryPool"])
+                .reads(&["Assets", "AssetDelta", "AssemblyRefs"])
                 .writes(&["Materials", "Textures"]),
             SurfacePool,
         );
@@ -151,7 +167,7 @@ impl Default for RenderSystemGraph {
             S::new("RayScene")
                 .after(&["SkinUpload", "InstanceSync"])
                 .reads(&["Geometry", "Transforms", "SkinBuffer", "Assets"])
-                .writes(&["TLAS"]),
+                .writes(&["TLAS", "RayMeshes"]),
             RayScene,
         );
         graph.add(
@@ -268,6 +284,10 @@ impl RenderSystemGraph {
             use Step::*;
             match &self.graph.tasks()[i] {
                 FeedbackReceive => scene.receive_feedback(slot, snapshot)?,
+                AssetChanges => scene.poll_asset_changes(assets),
+                GeometryPool => {
+                    scene.refresh_geometry_pool(config.page_budgets.geometry_idle_frames)
+                }
                 SurfacePool => scene.refresh_material_pool(assets)?,
                 SkinUpload => scene.stage_skins(slot, snapshot, staging, current, &mut copies)?,
                 LightUpload => scene.write_lights(slot, snapshot)?,

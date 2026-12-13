@@ -1,8 +1,6 @@
 //! Shared material slots and typed texture references, owned by the render thread.
 //! GPU transfers wait on the previous frame before overwriting tables.
 use super::*;
-use engine_assets::{MaterialParameters, TextureAsset, TextureSet};
-use std::collections::HashSet;
 
 const USAGES: [TextureUsage; 7] = [
     TextureUsage::Color,
@@ -31,7 +29,6 @@ pub(super) struct SurfacePool {
     references: HashMap<TextureKey, usize>,
     free: Vec<u32>,
     pub(super) epoch: u64,
-    revision: u64,
 }
 
 impl SurfacePool {
@@ -97,7 +94,7 @@ impl SurfacePool {
     }
 }
 impl GpuSceneCache {
-    fn retire_value(&self) -> u64 {
+    pub(super) fn retire_value(&self) -> u64 {
         self.device
             .graphics_timeline_value
             .load(std::sync::atomic::Ordering::Acquire)
@@ -111,30 +108,8 @@ impl GpuSceneCache {
             .remove(key, |(id, usage)| self.vt.release_asset(id, usage, retire));
     }
     pub(crate) fn refresh_material_pool(&mut self, assets: &AssetRegistry) -> Result<()> {
-        self.surfaces.epoch += 1;
-        let epoch = self.surfaces.epoch;
-        let (revision, updates) = assets.changes_since(self.surfaces.revision);
-        let mut materials = HashSet::new();
-        let mut textures = HashSet::new();
-        let mut assemblies = HashSet::new();
-        let mut meshes = HashSet::new();
-        if let Some(updates) = &updates {
-            for change in updates {
-                if change.cast::<MaterialAsset>().is_some()
-                    || change.cast::<MaterialParameters>().is_some()
-                    || change.cast::<TextureSet>().is_some()
-                {
-                    materials.insert(change.id);
-                } else if change.cast::<TextureAsset>().is_some() {
-                    textures.insert(change.id);
-                } else if change.cast::<NaniteAssemblyAsset>().is_some() {
-                    assemblies.insert(change.id);
-                } else if change.cast::<MeshAsset>().is_some() {
-                    meshes.insert(change.id);
-                }
-            }
-        }
-        self.retire_assemblies(epoch, updates.is_none(), &assemblies, &meshes);
+        let epoch = self.frame_stamp;
+        self.surfaces.epoch = epoch;
         // Keep a short warm cache for transient visibility and cell changes.
         let expired = self
             .surfaces
@@ -148,10 +123,13 @@ impl GpuSceneCache {
         for key in expired {
             self.recycle_material(key);
         }
-        if updates.is_none() || !materials.is_empty() || !textures.is_empty() {
+        let materials = &self.asset_changes.materials;
+        let textures = &self.asset_changes.textures;
+        let all = self.asset_changes.all;
+        if all || !materials.is_empty() || !textures.is_empty() {
             let retire = self.retire_value();
             for &(id, usage) in self.surfaces.references.keys() {
-                if updates.is_none() || textures.contains(&id) {
+                if all || textures.contains(&id) {
                     self.vt.release_asset(id, usage, retire);
                 }
             }
@@ -160,10 +138,9 @@ impl GpuSceneCache {
                 .entries
                 .iter()
                 .filter_map(|(&k, e)| {
-                    (updates.is_none()
-                        || [k.base, k.parameters, k.textures]
-                            .iter()
-                            .any(|id| materials.contains(id))
+                    (all || [k.base, k.parameters, k.textures]
+                        .iter()
+                        .any(|id| materials.contains(id))
                         || e.textures.iter().any(|id| textures.contains(id)))
                     .then_some((e.slot, k))
                 })
@@ -173,7 +150,6 @@ impl GpuSceneCache {
                 self.upload_material(key, assets, slot)?;
             }
         }
-        self.surfaces.revision = revision;
         Ok(())
     }
     pub(super) fn ensure_material_slot(

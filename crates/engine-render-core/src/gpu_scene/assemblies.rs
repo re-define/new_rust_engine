@@ -8,18 +8,15 @@ pub(super) struct AssemblyEntry {
     touched: u64,
 }
 impl GpuSceneCache {
-    pub(super) fn retire_assemblies(
-        &mut self,
-        epoch: u64,
-        all: bool,
-        assemblies: &HashSet<AssetId>,
-        meshes: &HashSet<AssetId>,
-    ) {
+    pub(super) fn retire_assemblies(&mut self) {
+        let epoch = self.frame_stamp;
+        let changes = &self.asset_changes;
         self.asset_to_assembly_slice.retain(|id, entry| {
-            if all
+            if changes.all
                 || entry.touched + (MAX_FRAMES_IN_FLIGHT as u64) < epoch
-                || assemblies.contains(id)
-                || (!meshes.is_empty() && entry.meshes.iter().any(|m| meshes.contains(m)))
+                || changes.assemblies.contains(id)
+                || (!changes.meshes.is_empty()
+                    && entry.meshes.iter().any(|m| changes.meshes.contains(m)))
             {
                 for &key in &entry.materials {
                     self.surfaces.unpin(key);
@@ -27,6 +24,12 @@ impl GpuSceneCache {
                 self.assembly_ranges.release(entry.slice.0, entry.slice.1);
                 false
             } else {
+                let dag = self.device.supports_mesh_shader;
+                for &mesh in &entry.meshes {
+                    if let Some(m) = self.meshes.get_mut(&(mesh, dag, dag)) {
+                        m.touched = epoch;
+                    }
+                }
                 true
             }
         });
@@ -44,7 +47,7 @@ impl GpuSceneCache {
         asm_id: AssetId,
         assets: &AssetRegistry,
     ) -> Result<Option<(u32, u32, u32, u64)>> {
-        let epoch = self.surfaces.epoch;
+        let epoch = self.frame_stamp;
         if let Some(cached) = self.asset_to_assembly_slice.get_mut(&asm_id) {
             cached.touched = epoch;
             return Ok(Some(cached.slice));

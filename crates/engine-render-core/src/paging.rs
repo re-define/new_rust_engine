@@ -26,6 +26,8 @@ pub(crate) fn read_feedback(bytes: &[u8], requests: &mut Vec<(u32, u32)>) -> u32
 /// Per-frame limits. Pinned roots take precedence over optional detail.
 #[derive(Clone, Copy, Debug)]
 pub struct PageBudgets {
+    /// Frames a mesh and its pinned geometry pages may remain unused before retirement.
+    pub geometry_idle_frames: u32,
     pub geometry_installs: usize,
     /// Subset of geometry installs available for requests from shadow views only.
     pub shadow_geometry_installs: usize,
@@ -39,6 +41,7 @@ pub struct PageBudgets {
 impl Default for PageBudgets {
     fn default() -> Self {
         Self {
+            geometry_idle_frames: 120,
             geometry_installs: 24,
             shadow_geometry_installs: 6,
             texture_uploads: 64,

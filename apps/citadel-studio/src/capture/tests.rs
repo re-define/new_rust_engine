@@ -331,6 +331,7 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
         ))
     };
     capture(&mut engine)?;
+    engine.render_config.page_budgets.geometry_idle_frames = 3;
     let (before, _) = capture(&mut engine)?;
     let assets = engine.assets.clone();
     let mesh = assets.insert_named("swap_test/sphere", primitives::uv_sphere(32, 16));
@@ -370,6 +371,7 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     engine.world.insert_bundle(
         id,
         (
+            engine_world::ShadowComponent { cast: true },
             MaterialInstanceComponent(param.id),
             TextureOverrideComponent(set.id),
             ClusterGeometryComponent {
@@ -408,6 +410,10 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     if blue.mesh_shader_active {
         assert_eq!(blue.dag_instances_active, red.dag_instances_active + 1);
     }
+    assets.insert_with_id(mesh.id, primitives::unit_cube());
+    let (cube, _) = capture(&mut engine)?;
+    assert_eq!(cube.dag_instances_active, red.dag_instances_active);
+    assert_eq!(cube.pooled_meshes, before.pooled_meshes + 1);
     for i in 0..24 {
         let variant = assets.insert_named(&format!("swap_test/{i}"), params([0., 6., 0.]));
         engine
@@ -426,6 +432,11 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     engine.world.despawn(id);
     let (after, _) = capture(&mut engine)?;
     assert_eq!(before.pooled_materials, after.pooled_materials);
+    assert_eq!(before.pooled_meshes, after.pooled_meshes);
+    assert_eq!(
+        before.geom_root_pages_resident,
+        after.geom_root_pages_resident
+    );
     assert_eq!(
         before.virtual_textures_registered,
         after.virtual_textures_registered

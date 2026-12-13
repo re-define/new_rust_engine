@@ -245,7 +245,6 @@ impl GpuSceneCache {
 
         // 2B. Persistent `EntityId -> GPUScene slot` allocator with `INST_FLAG_TOMBSTONE` free-list!
         // Static entities keep identical slots across chunk streaming -> zero cascade dirty re-uploads!
-        self.frame_stamp = self.frame_stamp.wrapping_add(1).max(1);
         let stamp = self.frame_stamp;
         let uploaded_skin_count = snapshot
             .scene

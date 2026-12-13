@@ -10,7 +10,7 @@ use engine_core::{AssetHandle, AssetId, EntityTags};
 use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*, vk};
 use glam::Mat4;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -24,7 +24,7 @@ struct Slot {
 #[derive(Default)]
 pub struct RayScene {
     slots: [Slot; MAX_FRAMES_IN_FLIGHT],
-    resident: Vec<ResidentClusters>,
+    resident: Vec<(Vec<AssetId>, ResidentClusters)>,
     bottom: HashMap<AssetId, u64>,
     pub tlas: u64,
 }
@@ -33,6 +33,32 @@ fn transform(model: Mat4) -> [f32; 12] {
     cols[..12].try_into().unwrap()
 }
 impl RayScene {
+    /// A static cluster allocation may contain several meshes. Retire that
+    /// allocation as a unit and compile the still-visible subset on demand.
+    pub(crate) fn retire_meshes(
+        &mut self,
+        all: bool,
+        ids: &HashSet<AssetId>,
+        retire: u64,
+        deferred: &engine_rhi_vulkan::DeferredDeletionQueue,
+    ) {
+        if !all && ids.is_empty() {
+            return;
+        }
+        let dirty = |keys: &[AssetId]| all || keys.iter().any(|id| ids.contains(id));
+        for (meshes, resident) in self.resident.extract_if(.., |(meshes, _)| dirty(meshes)) {
+            for id in meshes {
+                self.bottom.remove(&id);
+            }
+            deferred.push(retire, resident);
+        }
+        for slot in &mut self.slots {
+            if let Some(batch) = slot.skin.take_if(|batch| dirty(&batch.meshes)) {
+                deferred.push(retire, batch);
+            }
+        }
+    }
+
     pub fn prepare(
         &mut self,
         d: &Arc<VulkanDevice>,
@@ -140,7 +166,7 @@ impl RayScene {
                     input.clusters.len(),
                     input.clusters.iter().map(|c| c.triangles).sum::<u32>()
                 );
-                self.resident.push(resident);
+                self.resident.push((ids, resident));
             }
         }
         let mut instances: Vec<_> = placements

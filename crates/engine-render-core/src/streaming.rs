@@ -62,6 +62,7 @@ pub struct GpuStreamStats {
     pub vis64_deferred_material_active: bool,
     pub material_pixels_binned: u32,
     pub material_bin_pixels: [u32; 6],
+    pub pooled_meshes: u32,
     pub pooled_materials: u32,
     pub virtual_textures_registered: u32,
     /// Real P2 Cluster-Page-Level On-Demand Virtual Geometry Streaming telemetry (`GeometryStreamingSystem`)
