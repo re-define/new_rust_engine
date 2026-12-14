@@ -105,6 +105,7 @@ struct ActorInput {
     index: usize,
     position: DVec3,
     rotation: Quat,
+    mesh_rotation: Quat,
     clip: Option<(&'static str, f32)>,
     cold: bool,
     skeleton: AssetId,
@@ -296,6 +297,8 @@ pub struct FrameTimings {
 }
 
 pub struct FrameOutcome {
+    /// Final eye and target after the scene's late camera update.
+    pub rendered_view: (DVec3, DVec3),
     pub time: FrameTime,
     pub query_stamp: Option<QueryStamp>,
     pub simulation_stamp: Option<engine_physics::PhysicsStamp>,
@@ -338,6 +341,7 @@ pub struct EngineRuntime {
     pub extraction_cache: ExtractionCache,
     prev_view_proj: Mat4,
     prev_camera_world_pos: DVec3,
+    prev_stream_view: DVec3,
     last_foliage_pose: Vec<Mat4>,
     pub selected_entity: Option<EntityId>,
     /// Currently inspected chunk in the `gpui` World Partition Visualizer (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gz]))` = spatial chunk).
@@ -345,6 +349,9 @@ pub struct EngineRuntime {
     cached_chunk_summary: Vec<ChunkSummaryItem>,
     pub day_cycle_enabled: bool,
     pub tour_enabled: bool,
+    /// Use the scene's current follow view for extraction. External shots keep
+    /// the supplied camera by default, including while blending back to follow.
+    pub use_scene_camera: bool,
     pub hour_override: Option<f32>,
     pub viewport_extent: [u32; 2],
     pub camera_fly_speed: f32,
@@ -442,12 +449,14 @@ impl EngineRuntime {
             extraction_cache: ExtractionCache::default(),
             prev_view_proj: Mat4::IDENTITY,
             prev_camera_world_pos: DVec3::ZERO,
+            prev_stream_view: DVec3::ZERO,
             last_foliage_pose: Vec::new(),
             selected_entity: None,
             inspected_chunk_target: None,
             cached_chunk_summary: Vec::new(),
             day_cycle_enabled: true,
             tour_enabled: true,
+            use_scene_camera: false,
             hour_override: None,
             viewport_extent: [cfg.width, cfg.height],
             camera_fly_speed: 24.0,
@@ -630,6 +639,7 @@ impl EngineRuntime {
         } = frame;
         let snapshot =
             snapshot.ok_or_else(|| anyhow::anyhow!("ExtractSnapshot did not publish a frame"))?;
+        let rendered_view = (snapshot.camera.world_pos, snapshot.camera.target);
         let active_lights = snapshot.scene.lights.len() as u32;
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;
 
@@ -666,7 +676,7 @@ impl EngineRuntime {
                     })
                     .collect();
             }
-            let cam_cc = self.world.chunk_coord_for_pos(camera.world_pos);
+            let cam_cc = self.world.chunk_coord_for_pos(rendered_view.0);
             let inspected_chunk = self.build_inspected_chunk_snapshot();
             let slot = br.telemetry_tx.write_slot_mut();
             let frame_ms = self.smoothed_wall_ms.max(0.1);
@@ -689,7 +699,7 @@ impl EngineRuntime {
                 unloaded_chunks: stream_stats.unloaded_blueprints,
                 chunk_size_m: self.world.config().chunk_size_m,
                 camera_chunk: [cam_cc.x, cam_cc.z],
-                camera_world_pos: camera.world_pos.to_array(),
+                camera_world_pos: rendered_view.0.to_array(),
                 persistent_entities: self.world.persistent_entity_count(),
                 total_entities: stream_stats.total_entities,
                 migrations_this_frame: self.world.last_streaming_stats.migrations_this_frame,
@@ -724,6 +734,7 @@ impl EngineRuntime {
         }
 
         Ok(FrameOutcome {
+            rendered_view,
             time,
             query_stamp,
             simulation_stamp,

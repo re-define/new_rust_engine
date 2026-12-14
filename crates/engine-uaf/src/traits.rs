@@ -33,7 +33,10 @@ pub struct PhysicsAnimFeedback {
 pub struct UafEvalContext<'a> {
     pub dt: f32,
     pub world_pos: DVec3,
+    /// Mover orientation used for root motion and warping.
     pub world_rot: Quat,
+    /// Display orientation including the authored skeleton mount.
+    pub mesh_to_world: Quat,
     pub trajectory: TrajectoryPrediction,
     pub warp_targets: &'a [WarpTarget],
     pub physics: PhysicsAnimFeedback,
@@ -679,9 +682,12 @@ impl AnimTrait for FootIkTrait {
             inst.foot_lock_blend = [0.; 2];
             return;
         }
-        let crouch = (ctx.physics.impact_impulse * 0.04).clamp(0.0, 0.18);
+        // The graph drives both chest recoil and knee compression with the
+        // same envelope, including render frames with no physics sample.
+        let crouch = inst.graph.hit_weight * 0.18;
         let ground_off = ctx.physics.ground_height_offset.clamp(-0.30, 0.30);
-        inst.current_pose.hip.y += ground_off - crouch;
+        let up = ctx.mesh_to_world.inverse() * Vec3::Y;
+        inst.current_pose.hip += up * (ground_off - crouch);
 
         // Track `planted` foot locks `[right, left]` from MotionPose and apply analytic 2-Bone Leg IK!
         let cur_idx = inst
@@ -932,10 +938,12 @@ pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize 
             for task in batch.iter_mut() {
                 let inst = &mut task.instance;
                 let count = task.skeleton.joint_names.len();
+                let was_hit = inst.graph.hit_weight > 0.;
                 let changed = task.stack.update(&task.ctx, inst);
                 // A one-shot refresh must not change the configured interval:
                 // otherwise returning to it would force a second refresh next tick.
                 let active_blend = inst.graph.transition_weight(task.ctx.bank) < 1.
+                    || was_hit // Publish the final neutral pose even on a throttled actor.
                     || inst.graph.hit_weight > 0.
                     || inst.graph.state == crate::AnimState::Land;
                 let (step, alpha) = inst.cadence.tick(
@@ -1050,6 +1058,7 @@ mod tests {
             dt: 1.0 / 30.0,
             world_pos: DVec3::ZERO,
             world_rot: Quat::IDENTITY,
+            mesh_to_world: Quat::IDENTITY,
             trajectory: TrajectoryPrediction::default(),
             warp_targets: &[target],
             physics: PhysicsAnimFeedback {
@@ -1104,6 +1113,7 @@ mod tests {
                         dt: 1.0 / 30.0,
                         world_pos: DVec3::ZERO,
                         world_rot: Quat::IDENTITY,
+                        mesh_to_world: Quat::IDENTITY,
                         trajectory: TrajectoryPrediction::default(),
                         warp_targets: &[],
                         physics: PhysicsAnimFeedback {

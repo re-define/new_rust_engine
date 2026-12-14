@@ -23,6 +23,7 @@ pub(super) fn run_benchmark(
     println!("=== NewRustEngine Live Benchmark ({}) ===", scene.label());
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
     engine.render_config.page_budgets.shadow_job_limit = shadow_job_limit;
+    engine.use_scene_camera = true;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
     let sc = engine.world.config();
     println!(

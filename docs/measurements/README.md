@@ -157,7 +157,7 @@ Import-Csv "$lab/contact-feedback.csv" | Group-Object -Property fps,mass_kg | Fo
 }
 ```
 
-每组只有一个静止运动学盒子和一个动态球。球半径 0.4 m，球心初始高度 0.4 m，初速、恢复系数为 0。探针断言每个真实物理步报告一次接触，球心离初始高度不足 1 cm。把盒子收到的接触强度按[逐步归并规则](../../crates/engine-physics/src/backend.rs)送入一个固定在 `Idle` 的 `GraphPlayer`，省去角色移动、骨骼归属和场景选择。它验证求解批次与动画阈值的关系。
+每组只有一个静止运动学盒子和一个动态球。球半径 0.4 m，球心初始高度 0.4 m，初速、恢复系数为 0。探针断言每个真实物理步报告一次接触，球心离初始高度不足 1 cm。把盒子收到的接触强度按[逐步归并规则](../../crates/engine-physics/src/backend.rs)送入一个固定在 `Idle` 的 `GraphPlayer`，省去角色移动、骨骼归属和来向筛选。它验证求解批次与动画阈值的关系。要验证场景里的普通支撑不会触发受击，运行 `cargo test --locked -p engine-runtime only_incoming_hits`。
 
 - `anim_frame` 是消费输入的帧，`source_frame`、`source_steps`、`source_end` 是交付给它的上一批物理提交帧号、步数和末步。第 1 帧预热，动画从第 2 帧开始记录。
 - `contacts` 是此批的接触记录数，`impact` 是各物理步强度之和的峰值。`hit_weight` 是图推进后的受击权重。浮点列保留三位小数，判定用原始值。跨工具链比较时先看命中次数和步号。

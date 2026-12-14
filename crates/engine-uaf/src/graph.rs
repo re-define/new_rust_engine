@@ -175,6 +175,7 @@ pub struct GraphPlayer {
     pub time: f32,
     pub hit_weight: f32,
     hit_remaining: f32,
+    hit_start: f32,
     hit_peak: f32,
     previous: Option<CompactPose>,
     clip_id: Option<u64>,
@@ -362,12 +363,24 @@ impl GraphPlayer {
             // Direct one-shot feedback supplied outside the solver.
             self.previous_impact = true;
         }
-        self.hit_remaining = (self.hit_remaining - dt).max(0.);
         if hit {
             self.hit_remaining = rules.hit_s;
-            self.hit_peak = (signals.impact_impulse / (rules.hit_threshold * 4.)).clamp(0.35, 1.);
+            self.hit_start = self.hit_weight;
+            self.hit_peak = (signals.impact_impulse / (rules.hit_threshold * 4.))
+                .clamp(0.35, 1.)
+                .max(self.hit_start);
         }
-        self.hit_weight = self.hit_peak * (self.hit_remaining / rules.hit_s).powi(2);
+        self.hit_remaining = (self.hit_remaining - dt).max(0.);
+        // Smooth attack and release in game seconds. Re-hits start at the
+        // visible weight so they cannot snap the body back to neutral.
+        let phase = 1. - self.hit_remaining / rules.hit_s;
+        const ATTACK: f32 = 0.2;
+        let smooth = |t: f32| t * t * (3. - 2. * t);
+        self.hit_weight = if phase < ATTACK {
+            self.hit_start + (self.hit_peak - self.hit_start) * smooth(phase / ATTACK)
+        } else {
+            self.hit_peak * smooth((1. - phase) / (1. - ATTACK))
+        };
         changed || hit
     }
 

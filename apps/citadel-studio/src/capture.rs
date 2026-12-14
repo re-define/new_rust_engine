@@ -201,6 +201,7 @@ pub(super) fn run_video_capture(
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
     engine.synchronous_streaming = true;
+    engine.use_scene_camera = true;
     clock.apply_video_duration(seconds);
     println!(
         "Built {} in {:.2}s | GPU: {} | Entities: {} | 64KiB Blocks: {}/{}",

@@ -43,12 +43,99 @@ impl PhysicsFeedback {
     pub fn stamp(&self) -> Option<PhysicsStamp> {
         self.source
     }
+    /// Peak incoming hit. Ordinary support and self-driven limb contacts remain
+    /// available on PhysicsOutputBuffer without becoming animation signals.
     pub fn impact(&self, id: EntityId) -> f32 {
         self.samples(id).peak()
     }
     pub(super) fn samples(&self, id: EntityId) -> engine_physics::StepImpulses {
         self.impulses.get(&id).copied().unwrap_or_default()
     }
+}
+
+fn collect_impacts(
+    world: &World,
+    contacts: &[engine_physics::ContactEvent],
+    impacts: &mut HashMap<EntityId, engine_physics::StepImpulses>,
+) {
+    // A heavy resting body can exceed the impulse threshold from gravity alone.
+    // Require both closing motion and an incoming source at the contact point.
+    const MIN_APPROACH_MPS: f32 = 1.;
+    impacts.clear();
+    for c in contacts {
+        let [va, vb] = c.normal_speeds;
+        if c.impulse <= 0. || va + vb < MIN_APPROACH_MPS {
+            continue;
+        }
+        let [a, b] = [c.entity_a, c.entity_b].map(|id| {
+            world
+                .component::<crate::BoneCollider>(id)
+                .map_or(id, |bone| bone.owner)
+        });
+        if a == b {
+            continue;
+        }
+        for (owner, source, incoming) in [(a, b, vb), (b, a, va)] {
+            if incoming < MIN_APPROACH_MPS
+                || world
+                    .component::<MoverComponent>(owner)
+                    .is_some_and(|m| m.state.support == Some(source))
+            {
+                continue;
+            }
+            impacts.entry(owner).or_default().record(c);
+        }
+    }
+}
+
+#[test]
+fn only_incoming_hits_reach_the_actor_through_bone_contacts() -> Result<()> {
+    let mut world = World::new(Default::default(), 2)?;
+    let actor = world.spawn(Default::default())?;
+    let arm = world.spawn(Default::default())?;
+    let floor = world.spawn(Default::default())?;
+    let other = world.spawn(Default::default())?;
+    world.insert_component(
+        arm,
+        crate::BoneCollider {
+            owner: actor,
+            joint: 1,
+            weight: 1.,
+            stiffness: 0.,
+            damping: 0.,
+        },
+    );
+    let mut mover = MoverComponent::new(actor, DVec3::ZERO, Quat::IDENTITY);
+    mover.state.support = Some(floor);
+    world.insert_component(actor, mover);
+    let contact = |a, b, speeds| engine_physics::ContactEvent {
+        substep: 1,
+        entity_a: a,
+        entity_b: b,
+        point: DVec3::ZERO,
+        normal: Vec3::Y,
+        normal_speeds: speeds,
+        impulse: 8.,
+    };
+    let mut impacts = HashMap::new();
+    collect_impacts(
+        &world,
+        &[
+            contact(arm, actor, [3., 3.]),   // same owner
+            contact(arm, other, [6., 0.]),   // arm hits a static rail
+            contact(floor, actor, [4., 2.]), // landing on a rising platform
+            contact(other, arm, [0., 0.]),   // sustained load
+            contact(arm, other, [-3., 3.]),  // co-moving
+        ],
+        &mut impacts,
+    );
+    assert!(!impacts.contains_key(&actor));
+    for hit in [contact(other, arm, [4., 0.]), contact(arm, other, [0., 4.])] {
+        collect_impacts(&world, &[hit], &mut impacts);
+        assert_eq!(impacts[&actor].peak(), 8.);
+        assert_eq!(impacts.len(), 1);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -81,19 +168,7 @@ impl EngineRuntime {
         let stamp = output.stamp;
         frame.simulation_stamp = (stamp.submission_frame != 0).then_some(stamp);
         let contact_impulses = &mut self.contact_scratch;
-        contact_impulses.clear();
-        for c in &output.contacts {
-            let [a, b] = [c.entity_a, c.entity_b].map(|id| {
-                self.world
-                    .component::<crate::BoneCollider>(id)
-                    .map_or(id, |bone| bone.owner)
-            });
-            if a != b {
-                for owner in [a, b] {
-                    contact_impulses.entry(owner).or_default().record(c);
-                }
-            }
-        }
+        collect_impacts(&self.world, &output.contacts, contact_impulses);
         let feedback = self.world.resource_mut::<PhysicsFeedback>().unwrap();
         feedback.source = frame.simulation_stamp;
         std::mem::swap(&mut feedback.impulses, contact_impulses);

@@ -49,7 +49,9 @@ impl EngineRuntime {
         let cam_pos = ctx.simulation_origin;
         let cfg = self.world.config();
         let view = camera.world_pos;
-        let delta = view - self.prev_camera_world_pos;
+        // Both samples must come from the early view, before LateTransform.
+        let delta = view - self.prev_stream_view;
+        self.prev_stream_view = view;
         let lead =
             if !ctx.time.resets_history() && dt > 0. && delta.length() < cfg.chunk_size_m as f64 {
                 (delta * f64::from(cfg.lookahead_s / dt.max(0.001)))
@@ -81,7 +83,12 @@ impl EngineRuntime {
         Ok(())
     }
     pub(super) fn extract_render_snapshot(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let camera = frame.camera;
+        let mut camera = frame.camera.clone();
+        if self.use_scene_camera
+            && let Some(controls) = self.world.resource::<crate::SceneControls>()
+        {
+            (camera.world_pos, camera.target) = controls.view;
+        }
         let (foliage_skin_base, prev_foliage_skin_base) = frame.foliage;
         let entity_skin_slices = &self.animation.current;
         let entity_prev_skin_slices = &self.animation.previous;
@@ -98,7 +105,7 @@ impl EngineRuntime {
             &self.assets,
             SnapshotInput {
                 time: frame.ctx.time,
-                camera: camera.clone(),
+                camera,
                 prev_view_proj: prev_vp,
                 entity_skin_slices,
                 entity_prev_skin_slices,
@@ -109,7 +116,7 @@ impl EngineRuntime {
             },
         );
         self.prev_view_proj = cur_vp_unjittered;
-        self.prev_camera_world_pos = camera.world_pos;
+        self.prev_camera_world_pos = snapshot.camera.world_pos;
         frame.snapshot = Some(snapshot);
         Ok(())
     }

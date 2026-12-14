@@ -29,7 +29,9 @@ pub(super) fn install(engine: &mut SceneBuilder, id: EntityId) {
         let Some(mover) = world.component::<MoverComponent>(id) else {
             return;
         };
-        let pos = mover.state.position;
+        let pos = mover
+            .display_pose(ctx.time.steps.alpha)
+            .map_or(mover.state.position, |(feet, _)| feet);
         let anim = world
             .component::<UafInstance>(id)
             .map_or(AnimState::Idle, |a| a.graph.state);

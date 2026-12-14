@@ -137,6 +137,7 @@ impl EngineRuntime {
                     dt,
                     world_pos: input.position,
                     world_rot: input.rotation,
+                    mesh_to_world: input.mesh_rotation,
                     trajectory: input.prediction,
                     warp_targets: &anim.warps[input.targets.clone()],
                     physics: input.physics,

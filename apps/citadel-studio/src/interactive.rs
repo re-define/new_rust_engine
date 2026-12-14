@@ -87,6 +87,7 @@ pub(super) fn run_interactive_studio(
                     packages::scene_view(&scene, &engine, t)
                 });
                 engine.tour_enabled = controller.touring();
+                engine.use_scene_camera = controller.following_scene();
                 engine.camera_fly_speed = controller.speed();
 
                 let cel = clock.publish_daylight(

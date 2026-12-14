@@ -32,6 +32,8 @@ $studio = ".\target\release\citadel-studio.exe"
 
 如果用自由相机把镜头拉远，仍由受控角色决定训练场的流送中心。先切回跟拍再操控角色。其他场景未注册 `SceneControls` 时保留原有的自由相机和巡游方式。
 
+跟拍时，[TraversalCamera](../scenes/traversal/src/view.rs) 在 `LateTransform` 用 `MoverComponent::display_pose(alpha)` 取得和渲染角色相同的脚底位置。Studio 打开 `use_scene_camera` 后，[快照提取](../crates/engine-runtime/src/runtime/frame.rs) 会在计算视图矩阵和运动向量历史前读回本帧镜头。自由相机、切回跟拍的过渡以及外部指定镜头保留调用者给定的视角。流送预测单独比较连续两帧的早期输入，避免用不同阶段的镜头估算速度。
+
 ## 如何走完全程
 
 中心线沿世界 +Z，Y 向上。以下为场景布置值，障碍的 Z 是中心，门架标出整个覆盖范围。进障碍的时刻会随速度和输入变化。
@@ -80,10 +82,11 @@ cargo test --locked -p engine-physics -p engine-mover -p engine-uaf -p engine-ru
 cargo test --locked -p citadel-studio traversal_ -- --ignored --test-threads=1 --nocapture
 ```
 
-第二条需 Vulkan。[测试源码](../apps/citadel-studio/src/capture/tests.rs) 包含两条独立回归。
+第二条需 Vulkan。[测试源码](../apps/citadel-studio/src/capture/tests.rs) 包含三条独立回归。
 
 1. `traversal_course_uses_current_collision_and_distinct_actions` 按 30 Hz 跑完室内动作，检查 11 个状态、平台高度、不能穿过停止墙、每帧脚底和头部探针、手动跳跃与滑铲冲刺输入。设置 `CITADEL_TRAVERSAL_FRAMES` 为绝对目录可每四帧保存一张图片。
 2. `traversal_streams_binary_cells_and_restores_the_start_on_return` 先导出 43 个 `.wcell`，再从临时场景目录重开，开启异步流送。以 24 Hz 提交并交替跑 2、3 个固定步，每帧验证移动末步、旁侧地板、角色高度、查询代理、根运动和相机距离。到远端后要求起点碰撞已卸载，返回后必须是新代次。再用 10 Hz、每帧六个固定步跑到远端，在起点卸载时按 R，检查重载后能站稳并继续前进。
+3. `traversal_run_has_continuous_hips_and_same_frame_follow` 以 60、120、144 FPS 重放全程，检查跑动髋部位移、接触与受击、落地、当前帧跟拍视角和屏幕位移。物理固定为 60 Hz，后两组会出现没有物理步的显示帧。
 
 也可导出自己的文件分区包。`--cook-cells` 的目标应为新目录。
 
@@ -95,6 +98,20 @@ cargo test --locked -p citadel-studio traversal_ -- --ignored --test-threads=1 -
 ```
 
 ## 本机测量
+
+### 角色连续性
+
+以前在约 20.25 s 的高台上，Mover 还在匀速跑，手肘却会撞地，髋部在相邻帧前后跳 18 cm。修复前的 60 FPS 重放中，状态为 `Run` 且相邻帧髋部前后偏移变化超过 14 cm 的情况有 146 次。同步[运动学质心](physics.md)后，三组均为零。下表的最大位移进一步计入了所有方向的正常跑动起伏。
+
+| 输出 FPS | 总帧数 | 跑动帧最大髋部位移 | 接触记录 / 受击帧 / 落地次数 | 跑动 / 冲刺最大水平帧差 |
+| ---: | ---: | ---: | ---: | ---: |
+| 60 | 2376 | 8.96 cm | 9 / 0 / 7 | 1.116 / 0.654 px |
+| 120 | 4752 | 4.28 cm | 7 / 0 / 7 | 0.573 / 0.429 px |
+| 144 | 5702 | 3.54 cm | 8 / 0 / 7 | 0.471 / 0.276 px |
+
+离屏测试用 640×360 渲染。水平帧差取 0.92～1.67 s 匀速跑、9.85～9.95 s 冲刺两个窗口，用本帧最终镜头将显示脚点投影到 1080p，去除 TAA 抖动后统计相邻帧横坐标变化的最大值。该指标包含跟拍镜头本身的运镜。全程动作里没有外物主动撞击角色。[反弹测试](../crates/engine-physics/src/rapier_backend.rs)和[来向测试](../crates/engine-runtime/src/runtime/physics.rs)另行验证真实撞击能传到角色。
+
+### 分区与接触
 
 在 RTX 5070 上另用 Release 对导出的分区包跑了一次 2376 帧基准。1280×720、无像素回读，四个流送工作线程，异步准备 159 个块次，结束时等待队列为零。单人场景游戏线程均值 0.08 ms，查询维护均值 0.005 ms，P95 为 0.007 ms。该跑道几何简单，较重场景的成本见 [Highpass 与 Greenreach 对照](measurements/README.md#实验七同步查询的游戏线程开销)。
 
@@ -111,11 +128,11 @@ cargo test --locked -p citadel-studio traversal_ -- --ignored --test-threads=1 -
 
 | 参考点 | 完全锁定帧数 | IK 前 | IK 后 |
 | --- | ---: | ---: | ---: |
-| 右掌 | 21 | 419.02 | 0.18 |
-| 左掌 | 16 | 218.83 | 0.07 |
+| 右掌 | 21 | 378.45 | 0.15 |
+| 左掌 | 16 | 277.44 | 0.13 |
 | 右脚 | 7 | 55.92 | < 0.01 |
 | 左脚 | 4 | 175.38 | 0.06 |
 
-测试要求四个参考点都曾进入完全锁定，最大误差小于 5 mm。数值只衡量骨架上的掌底和鞋底参考点，不能代表所有网格顶点，也不覆盖接触淡入、淡出时的距离。另按同一次求解的肩部目标对齐异步返回的肘部位置，0.28 m 物理骨段的最大长度误差约 0.003 mm。
+测试要求四个参考点都曾进入完全锁定，最大误差小于 5 mm。数值只衡量骨架上的掌底和鞋底参考点，不能代表所有网格顶点，也不覆盖接触淡入、淡出时的距离。另按同一次求解的肩部目标对齐异步返回的肘部位置，0.28 m 物理骨段的最大长度误差约 0.056 mm。
 
 导出第 12 帧的系统图可见 `query_frame = 12`、`query_step = 12`，`simulation_frame = 11`、`simulation_step = 11`。新碰撞、运动学平台和形变后的角色胶囊按本帧阶段同步，普通动态刚体用最近一次完成的求解位置。参见[平台移开实验](animation-physics-sync.md#实验平台从脚下移开)。

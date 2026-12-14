@@ -10,7 +10,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 ## 执行顺序
 
-1. `EngineRuntime::step_frame` 运行 `WorldSystemGraph`。`PhysicsReceive` 收取已完成批次，`PhysicsFeedback` 导入动态位姿并汇总接触，`PhysicsWriteback` 写回 World。`PostPhysics` 可读这些结果。
+1. `EngineRuntime::step_frame` 运行 `WorldSystemGraph`。`PhysicsReceive` 收取已完成批次，`PhysicsFeedback` 导入动态位姿并按角色汇总外来撞击，`PhysicsWriteback` 写回 World。`PostPhysics` 可读这些结果。原始接触保留在 `physics_output().contacts`。
 2. `WorldStreaming` 执行驻留切换。流入的实体可在 `StreamingCommit` 装配游戏组件。`AgentActivity` 复查角色，`PhysicsBindings` 处理开启、停用、代理替换、资产重试与关节变化。
 3. `SceneQuery` 同步本帧环境和运动学目标。`PreMovement` 后，`NpcMover` 处理角色移动并由 `CharacterQueries` 发布新胶囊。`EvaluateAnimation` 求姿态和全身 IK，`PhysicalPose` 混合模拟骨骼，`BoneQueries` 同步骨骼代理。
 4. `PhysicsSimulation` 提交异步求解。游戏线程继续更新挂点和晚期变换，迁移脏实体，在 `ExtractSnapshot` 提取不可变列。`EndFrame` 之后，有限容量的通道把快照交给渲染线程。
@@ -46,6 +46,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | 现象 | 先核对的代码和字段 |
 | --- | --- |
 | 角色已出现但没有起步 | [movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) 中的活动位、`SceneQueries::source_frame`、支撑区 `query_ready` |
+| 跟拍时角色隔帧跳动 | 对照 `MoverComponent::display_pose(alpha)` 和 `FrameOutcome::rendered_view`。启用 `use_scene_camera` 时，[提取阶段](../../crates/engine-runtime/src/runtime/frame.rs) 读取场景在 `LateTransform` 更新的镜头。流送预测仍只比较帧首输入 |
 | 组件修改晚一帧 | [graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) 中的阶段边界、命令提交批次和 `ExtractSnapshot` 位置 |
 | 同样人数忽然全变串行 | `NpcMoverSystem::run` 的作业数量和每个活跃行为的 `parallel_safe`，再查场景任务波次的调度成本 |
 | 画面已更新但统计还是旧帧 | [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) 的 `in_flight`、回复帧和当前采样方式 |

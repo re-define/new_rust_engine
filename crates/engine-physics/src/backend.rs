@@ -31,6 +31,10 @@ pub struct ContactEvent {
     pub entity_b: EntityId,
     pub normal: Vec3,
     pub point: DVec3,
+    /// Signed approach speed (m/s) of A and B at the contact point, each
+    /// positive towards the other body. Their sum is the closing speed.
+    pub normal_speeds: [f32; 2],
+    /// Solver normal impulse (N s), excluding tangential motion and warm starts.
     pub impulse: f32,
 }
 
@@ -278,6 +282,7 @@ fn impact_is_peak_of_step_sums_and_a_zero_step_is_not_a_release() {
         substep: 1,
         normal: Vec3::Y,
         point: DVec3::ZERO,
+        normal_speeds: [0., 1.],
         impulse: 1.25,
     };
     assert_eq!(samples.last(0), None);

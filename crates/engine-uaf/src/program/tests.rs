@@ -25,6 +25,7 @@ fn context(bank: &MotionBank) -> UafEvalContext<'_> {
         dt: 1. / 60.,
         world_pos: DVec3::ZERO,
         world_rot: Quat::IDENTITY,
+        mesh_to_world: Quat::IDENTITY,
         trajectory: Default::default(),
         warp_targets: &[],
         physics: PhysicsAnimFeedback {
@@ -182,6 +183,42 @@ fn sequence_clocks_are_per_actor_and_restart_on_reactivation_or_rebind() {
     assert!(stack.update(&context(&bank), &mut a));
     stack.evaluate(&context(&bank), &mut a);
     assert_eq!(a.sequence_frames[0], 0.);
+}
+
+#[test]
+fn hit_compression_follows_world_up_and_recovers_across_empty_solver_frames() {
+    use crate::{AnimTrait, FootIkTrait};
+    use glam::Vec3;
+    let bank = bank();
+    for mount in [
+        Quat::IDENTITY,
+        Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+    ] {
+        let mut ctx = context(&bank);
+        ctx.world_rot = Quat::from_rotation_y(1.2);
+        ctx.mesh_to_world = ctx.world_rot * mount;
+        ctx.dt = 1. / 120.;
+        let mut inst = actor(&bank, 0);
+        let mut previous = 0.;
+        let mut peak = 0_f32;
+        for i in 0..50 {
+            ctx.physics.impact_impulse = if i == 0 { 8. } else { 0. };
+            ctx.physics.impact_end = (i % 2 == 0).then_some(ctx.physics.impact_impulse);
+            inst.graph
+                .advance(&bank, &ctx.physics, ctx.dt, &inst.current_pose);
+            inst.current_pose.hip = Vec3::ZERO;
+            FootIkTrait.evaluate(&ctx, &mut inst, &mut Default::default());
+            let delta = ctx.mesh_to_world * inst.current_pose.hip;
+            assert!(delta.x.abs() + delta.z.abs() < 1e-6);
+            assert!((delta.y - previous).abs() < 0.045);
+            previous = delta.y;
+            peak = peak.max(-delta.y);
+        }
+        assert!(peak > 0.17 && previous == 0.);
+        ctx.physics.ground_height_offset = 0.12;
+        FootIkTrait.evaluate(&ctx, &mut inst, &mut Default::default());
+        assert!((ctx.mesh_to_world * inst.current_pose.hip).abs_diff_eq(0.12 * Vec3::Y, 1e-6));
+    }
 }
 
 #[test]

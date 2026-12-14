@@ -989,6 +989,118 @@ fn traversal_course_uses_current_collision_and_distinct_actions() -> Result<()> 
 
 #[test]
 #[ignore = "requires Vulkan and the Traversal course"]
+fn traversal_run_has_continuous_hips_and_same_frame_follow() -> Result<()> {
+    use engine_runtime::{PhysicsFeedback, SceneControls};
+    use engine_uaf::AnimState;
+    use glam::DVec3;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/traversal"))?;
+    let run = packages::StudioRun {
+        size: [640, 360],
+        npcs: 1,
+        render: Default::default(),
+    };
+    for fps in [60, 120, 144] {
+        let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+        engine.use_scene_camera = true;
+        engine.synchronous_streaming = true;
+        engine.world.update_streaming(scene.sample_camera(0.).0)?;
+        let id = engine.agent_ids()[0];
+        let mut previous_hip = None::<glam::Vec3>;
+        let mut previous_x = None::<f64>;
+        let mut max_hip = 0_f32;
+        let mut max_screen = [0_f64; 2];
+        let mut samples = [0; 2];
+        let mut contacts = 0;
+        let mut hits = 0;
+        let mut runs = 0;
+        let mut landings = 0;
+        let frames = (39.6_f32 * fps as f32).round() as u32;
+        for i in 0..frames + 4 {
+            let time = if i < 4 {
+                FrameInput::WARMUP
+            } else {
+                FrameInput::offline(fps)?
+            };
+            let cel = sky.publish_daylight(&mut engine.world, None, false, time);
+            let cam = make_camera(
+                scene.camera(),
+                packages::scene_view(&scene, &engine, 0.),
+                run.size,
+                run.size,
+                &cel,
+                jitter(i, run.size[0], run.size[1]),
+            );
+            let out = engine.step_frame(cam, time, false, None, cel.phase)?;
+            if i < 4 {
+                continue;
+            }
+            let frame = i - 4;
+            let agent = engine.agent(id).unwrap();
+            let hip = agent.uaf.current_pose.hip;
+            assert!(hip.is_finite());
+            if agent.uaf.graph.state == AnimState::Run {
+                runs += 1;
+                if let Some(last) = previous_hip {
+                    max_hip = max_hip.max(hip.distance(last));
+                }
+            }
+            previous_hip = Some(hip);
+            contacts += out.contacts_this_frame;
+            hits += usize::from(
+                engine
+                    .world
+                    .resource::<PhysicsFeedback>()
+                    .unwrap()
+                    .impact(id)
+                    > 0.,
+            );
+            landings += usize::from(agent.mover.events.landed);
+            let (eye, target) = out.rendered_view;
+            assert_eq!(
+                out.rendered_view,
+                engine.world.resource::<SceneControls>().unwrap().view
+            );
+            let feet = engine
+                .extraction_cache
+                .display
+                .get(&id)
+                .map_or(agent.mover.state.position, |p| p.0);
+            // Before the turn the authored camera aims 80 cm ahead of the displayed feet.
+            let t = frame as f64 / fps as f64;
+            if t < 10. {
+                assert!(
+                    (target.z - feet.z - 0.8).abs() < 1e-5,
+                    "{fps} fps frame {frame}"
+                );
+            }
+            // Unjittered horizontal projection in 1080p pixels during steady run and dash.
+            let forward = (target - eye).normalize();
+            let relative = feet - eye;
+            let focal = 540. / (0.5 * f64::from(scene.camera().fov_y_degrees).to_radians()).tan();
+            let x =
+                focal * relative.dot(forward.cross(DVec3::Y).normalize()) / relative.dot(forward);
+            for (slot, window) in [(0, 0.92..1.67), (1, 9.85..9.95)] {
+                if window.contains(&t) {
+                    max_screen[slot] = max_screen[slot].max((x - previous_x.unwrap()).abs());
+                    samples[slot] += 1;
+                }
+            }
+            previous_x = Some(x);
+        }
+        engine.flush_gpu()?;
+        println!(
+            "{fps} fps, {frames} frames, {runs} run samples, max hip delta {max_hip:.5} m, run/dash {max_screen:.3?} px, {contacts} contacts, {hits} hits, {landings} landings"
+        );
+        assert!(runs > fps && landings > 0 && contacts > 0 && hits == 0);
+        assert!(max_hip < 0.14);
+        assert!(samples.iter().all(|&n| n > 0) && max_screen.iter().all(|&d| d < 2.));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the Traversal course"]
 fn traversal_streams_binary_cells_and_restores_the_start_on_return() -> Result<()> {
     use engine_physics::PhysicsSceneQuery;
     use engine_runtime::{InputEvent, SceneControls, SceneQueries, telemetry::input_keys::*};

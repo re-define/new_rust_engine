@@ -7,6 +7,7 @@ use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use rapier3d::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Instant;
 
 const CCD_ENABLE_SPEED_SQ: f32 = 64.0; // Enable CCD on dynamic bodies moving > 8 m/s
@@ -16,7 +17,92 @@ struct BodyRecord {
     rb: RigidBodyHandle,
     col: ColliderHandle,
     kind: BodyKind,
-    previous: Option<(DVec3, Quat)>,
+    previous: Option<DynamicSample>,
+}
+
+#[derive(Clone, Copy)]
+struct DynamicSample {
+    pose: (DVec3, Quat),
+    center: Point<f32>,
+    velocity: RigidBodyVelocity,
+}
+
+impl BodyRecord {
+    fn incoming_velocity(&self, bodies: &RigidBodySet, point: &Point<f32>) -> Vector<f32> {
+        // Dynamic velocities already include restitution after the solve. The
+        // prescribed velocity of a kinematic is computed during this very step.
+        match self.previous {
+            Some(s) => s.velocity.velocity_at_point(point, &s.center),
+            None => bodies[self.rb].velocity_at_point(point),
+        }
+    }
+}
+
+/// Read impulses while the solved manifolds still exist. A bounce can separate
+/// the colliders before the end-of-step narrow phase runs.
+struct Contacts<'a> {
+    records: &'a HashMap<EntityId, BodyRecord>,
+    origin: DVec3,
+    substep: u32,
+    events: Mutex<&'a mut Vec<ContactEvent>>,
+}
+
+impl Contacts<'_> {
+    fn record(
+        &self,
+        bodies: &RigidBodySet,
+        colliders: &ColliderSet,
+        pair: &ContactPair,
+        impulse: f32,
+    ) {
+        let [a, b] = [pair.collider1, pair.collider2]
+            .map(|h| EntityId::from_u64(colliders[h].user_data as u64));
+        // Select the normal and point together, including compound subshapes.
+        let Some((m, p)) = pair
+            .manifolds
+            .iter()
+            .flat_map(|m| m.points.iter().map(move |p| (m, p)))
+            .max_by(|(_, a), (_, b)| a.data.impulse.total_cmp(&b.data.impulse))
+        else {
+            return;
+        };
+        let normal = m.data.normal;
+        let shape = colliders[pair.collider1].position() * m.subshape_pos1.unwrap_or_default();
+        let point = shape * p.local_p1 + normal * (0.5 * p.dist);
+        let va = self.records[&a].incoming_velocity(bodies, &point);
+        let vb = self.records[&b].incoming_velocity(bodies, &point);
+        self.events.lock().unwrap().push(ContactEvent {
+            substep: self.substep,
+            entity_a: a,
+            entity_b: b,
+            normal: Vec3::new(normal.x, normal.y, normal.z),
+            point: self.origin + DVec3::new(point.x as f64, point.y as f64, point.z as f64),
+            normal_speeds: [va.dot(&normal), -vb.dot(&normal)],
+            impulse,
+        });
+    }
+}
+
+impl EventHandler for Contacts<'_> {
+    fn handle_collision_event(
+        &self,
+        _: &RigidBodySet,
+        _: &ColliderSet,
+        _: CollisionEvent,
+        _: Option<&ContactPair>,
+    ) {
+    }
+
+    fn handle_contact_force_event(
+        &self,
+        dt: f32,
+        bodies: &RigidBodySet,
+        colliders: &ColliderSet,
+        pair: &ContactPair,
+        force: f32,
+    ) {
+        self.record(bodies, colliders, pair, force * dt);
+    }
 }
 
 /// Pure-Rust deterministic physics engine backend powered by `rapier3d`:
@@ -39,7 +125,6 @@ pub struct RapierBackend {
     ccd_solver: CCDSolver,
     physics_origin: DVec3,
     entity_map: HashMap<EntityId, BodyRecord>,
-    collider_to_entity: HashMap<ColliderHandle, EntityId>,
     trigger_zones: HashMap<EntityId, Vec3>,
     awake_last_step: HashSet<EntityId>,
     substep: u32,
@@ -71,7 +156,6 @@ impl RapierBackend {
             ccd_solver: CCDSolver::new(),
             physics_origin: DVec3::ZERO,
             entity_map: HashMap::new(),
-            collider_to_entity: HashMap::new(),
             trigger_zones: HashMap::new(),
             awake_last_step: HashSet::new(),
             substep: 0,
@@ -110,6 +194,7 @@ impl RapierBackend {
 
     fn build_collider(spawn: &PhysicsBodySpawn) -> Collider {
         let mut builder = ColliderBuilder::new(spawn.shape.0.clone())
+            .active_events(ActiveEvents::CONTACT_FORCE_EVENTS)
             .friction(spawn.friction)
             .restitution(spawn.restitution)
             .user_data(spawn.entity.to_u64() as u128);
@@ -232,7 +317,6 @@ impl PhysicsBackend for RapierBackend {
         // 1. Remove deactivated entities (e.g. chunk left ActiveSim ring or unloaded)
         for &entity in &inputs.remove_bodies {
             if let Some(rec) = self.entity_map.remove(&entity) {
-                self.collider_to_entity.remove(&rec.col);
                 self.trigger_zones.remove(&entity);
                 self.awake_last_step.remove(&entity);
                 self.bodies.remove(
@@ -282,7 +366,6 @@ impl PhysicsBackend for RapierBackend {
                 &mut self.bodies,
             );
 
-            self.collider_to_entity.insert(col, spawn.entity);
             self.entity_map.insert(
                 spawn.entity,
                 BodyRecord {
@@ -410,10 +493,14 @@ impl PhysicsBackend for RapierBackend {
             if let Some(body) = self.bodies.get_mut(rec.rb) {
                 let p = body.translation();
                 let q = body.rotation().quaternion();
-                rec.previous = Some((
-                    self.physics_origin + DVec3::new(p.x as f64, p.y as f64, p.z as f64),
-                    Quat::from_xyzw(q.i, q.j, q.k, q.w).normalize(),
-                ));
+                rec.previous = Some(DynamicSample {
+                    pose: (
+                        self.physics_origin + DVec3::new(p.x as f64, p.y as f64, p.z as f64),
+                        Quat::from_xyzw(q.i, q.j, q.k, q.w).normalize(),
+                    ),
+                    center: *body.center_of_mass(),
+                    velocity: RigidBodyVelocity::new(*body.linvel(), *body.angvel()),
+                });
                 let spd_sq = body.linvel().norm_squared();
                 if !body.is_ccd_enabled() && spd_sq > CCD_ENABLE_SPEED_SQ {
                     body.enable_ccd(true);
@@ -423,6 +510,12 @@ impl PhysicsBackend for RapierBackend {
             }
         }
 
+        let contacts = Contacts {
+            records: &self.entity_map,
+            origin: self.physics_origin,
+            substep: self.substep,
+            events: Mutex::new(&mut self.last_contacts),
+        };
         self.pipeline.step(
             &self.gravity,
             &self.integration_parameters,
@@ -436,95 +529,44 @@ impl PhysicsBackend for RapierBackend {
             &mut self.ccd_solver,
             None,
             &(),
-            &(),
+            &contacts,
         );
 
-        // Harvest active contacts (with exact world-space contact point!) & generic Trigger Impulse Zones
-        let mut trigger_kicks: Vec<(EntityId, EntityId, RigidBodyHandle, Vec3)> = Vec::new();
+        // Rapier 0.22 advances position-based kinematics but only refreshes dynamic
+        // world mass properties at the end of a step. A stale COM turns distance
+        // travelled into a lever arm, both here and in the next substep's solver.
+        for &handle in self.islands.active_kinematic_bodies() {
+            let body = &self.bodies[handle];
+            let com = body.position() * body.mass_properties().local_mprops.local_com;
+            if com != *body.center_of_mass() {
+                self.bodies[handle].recompute_mass_properties_from_colliders(&self.colliders);
+            }
+        }
+
+        // Newly overlapping pairs may be separated by a trigger before any
+        // impulse is solved. Report the contact with zero physical impulse.
+        let mut trigger_kicks = Vec::new();
         for pair in self.narrow_phase.contact_pairs() {
             if !pair.has_any_active_contact {
                 continue;
             }
-            let Some(&ea) = self.collider_to_entity.get(&pair.collider1) else {
-                continue;
-            };
-            let Some(&eb) = self.collider_to_entity.get(&pair.collider2) else {
-                continue;
-            };
-            let col1_iso = *self.colliders[pair.collider1].position();
-            let mut max_imp = pair.total_impulse_magnitude();
-            let mut best_n = Vec3::Y;
-            let mut best_pt = DVec3::ZERO;
-            let mut found_pt = false;
-            for m in &pair.manifolds {
-                best_n = Vec3::new(m.data.normal.x, m.data.normal.y, m.data.normal.z);
-                for sc in &m.data.solver_contacts {
-                    let s_imp = sc.warmstart_impulse.abs();
-                    if s_imp >= max_imp || !found_pt {
-                        max_imp = max_imp.max(s_imp);
-                        best_pt = self.local_to_world(sc.point.coords);
-                        found_pt = true;
-                    }
-                }
-                let iso1 = m
-                    .data
-                    .rigid_body1
-                    .and_then(|rb| self.bodies.get(rb))
-                    .map(|b| *b.position())
-                    .unwrap_or(col1_iso);
-                for pt in &m.points {
-                    let imp = pt.data.impulse.abs().max(pt.data.warmstart_impulse.abs());
-                    if imp > max_imp {
-                        max_imp = imp;
-                    }
-                    if !found_pt && pt.dist <= 0.05 {
-                        let wp_local = iso1.transform_point(&pt.local_p1);
-                        best_pt = self.local_to_world(wp_local.coords);
-                        found_pt = true;
-                    }
-                }
+            if pair.total_impulse_magnitude() == 0. {
+                contacts.record(&self.bodies, &self.colliders, pair, 0.);
             }
-            if let (Some(ra), Some(rb)) = (self.entity_map.get(&ea), self.entity_map.get(&eb)) {
-                let a_dyn = matches!(ra.kind, BodyKind::Dynamic);
-                let b_dyn = matches!(rb.kind, BodyKind::Dynamic);
-                if max_imp <= 0.25 && found_pt && (a_dyn || b_dyn) {
-                    let va = self
-                        .bodies
-                        .get(ra.rb)
-                        .map(|b| *b.linvel())
-                        .unwrap_or_default();
-                    let vb = self
-                        .bodies
-                        .get(rb.rb)
-                        .map(|b| *b.linvel())
-                        .unwrap_or_default();
-                    let rel_v = Vec3::new(vb.x - va.x, vb.y - va.y, vb.z - va.z);
-                    let m_eff = if b_dyn {
-                        self.bodies.get(rb.rb).map(|b| b.mass()).unwrap_or(1.0)
-                    } else {
-                        self.bodies.get(ra.rb).map(|b| b.mass()).unwrap_or(1.0)
-                    };
-                    max_imp = max_imp.max(rel_v.length() * m_eff.max(0.5));
-                }
-                if let Some(&imp) = self.trigger_zones.get(&ea)
-                    && b_dyn
-                {
-                    trigger_kicks.push((ea, eb, rb.rb, imp));
-                } else if let Some(&imp) = self.trigger_zones.get(&eb)
-                    && a_dyn
-                {
-                    trigger_kicks.push((eb, ea, ra.rb, imp));
-                }
+            if self.trigger_zones.is_empty() {
+                continue;
             }
-            if max_imp > 0.25 {
-                self.last_contacts.push(ContactEvent {
-                    substep: self.substep,
-                    entity_a: ea,
-                    entity_b: eb,
-                    normal: best_n,
-                    point: best_pt,
-                    impulse: max_imp,
-                });
+            let [ea, eb] = [pair.collider1, pair.collider2]
+                .map(|h| EntityId::from_u64(self.colliders[h].user_data as u64));
+            let (ra, rb) = (&self.entity_map[&ea], &self.entity_map[&eb]);
+            if let Some(&imp) = self.trigger_zones.get(&ea)
+                && rb.kind == BodyKind::Dynamic
+            {
+                trigger_kicks.push((ea, eb, rb.rb, imp));
+            } else if let Some(&imp) = self.trigger_zones.get(&eb)
+                && ra.kind == BodyKind::Dynamic
+            {
+                trigger_kicks.push((eb, ea, ra.rb, imp));
             }
         }
         for (trig_e, other_e, rb_handle, impulse) in trigger_kicks {
@@ -591,7 +633,7 @@ impl PhysicsBackend for RapierBackend {
                 outputs.previous_dynamic.push(if is_sleep {
                     pose
                 } else {
-                    rec.previous.unwrap_or(pose)
+                    rec.previous.map_or(pose, |s| s.pose)
                 });
                 outputs.dynamic_transforms.push((
                     entity,
@@ -606,5 +648,89 @@ impl PhysicsBackend for RapierBackend {
         outputs
             .trigger_events
             .extend_from_slice(&self.last_triggers);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JointLink;
+    use engine_assets::ColliderShape;
+    use engine_core::time::FIXED_DT;
+
+    fn sphere(id: u32, kind: BodyKind, position: DVec3) -> PhysicsBodySpawn {
+        PhysicsBodySpawn {
+            entity: EntityId::new(id, 1),
+            kind,
+            position,
+            rotation: Quat::IDENTITY,
+            shape: ColliderShape::Sphere { radius: 0.08 }.into(),
+            mass: 1.,
+            friction: 0.,
+            restitution: 0.8,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        }
+    }
+
+    #[test]
+    fn moving_joint_velocity_is_independent_of_distance_and_rebasing() {
+        let mut backend = RapierBackend::new();
+        let mut input = PhysicsInputBuffer::default();
+        let start = DVec3::new(0., 1., 200.);
+        let parent = sphere(1, BodyKind::Kinematic, start);
+        let child = sphere(2, BodyKind::Dynamic, start - 0.28 * DVec3::Y);
+        let (a, b) = (parent.entity, child.entity);
+        input.spawn_bodies.extend([parent, child]);
+        input.joints.push((
+            b,
+            JointLink {
+                parent: a,
+                parent_anchor: -0.28 * Vec3::Y,
+                child_anchor: Vec3::ZERO,
+                angular_limit: None,
+            },
+        ));
+        backend.advance(&input, FIXED_DT, 1);
+        for frame in 1..=480 {
+            input.clear();
+            let t = frame as f32 * 2. * FIXED_DT;
+            let target = start + DVec3::Z * (5.2 * t as f64);
+            input.viewer_origin = Some(target);
+            input
+                .pose_targets
+                .push((a, target, Quat::from_rotation_x(0.6 * (7. * t).sin())));
+            backend.advance(&input, FIXED_DT, 2);
+            let parent = &backend.bodies[backend.entity_map[&a].rb];
+            let child = &backend.bodies[backend.entity_map[&b].rb];
+            let anchor = parent.position() * point![0., -0.28, 0.];
+            let speed = parent.velocity_at_point(&anchor).norm();
+            // 5.2 m/s translation + at most 0.28 m * 4.2 rad/s of swing.
+            assert!(speed < 6.5, "frame {frame}: {speed} m/s");
+            assert!(child.linvel().norm() < 7.);
+            assert!((anchor.coords - child.translation()).norm() < 0.001);
+        }
+        assert_ne!(backend.physics_origin(), DVec3::ZERO);
+    }
+
+    #[test]
+    fn rebound_reports_incoming_speed_and_solved_impulse() {
+        let mut backend = RapierBackend::new();
+        let wall = sphere(1, BodyKind::Kinematic, DVec3::ZERO);
+        let mut ball = sphere(2, BodyKind::Dynamic, DVec3::X * 0.20);
+        ball.linear_velocity = -Vec3::X * 3.;
+        let id = ball.entity;
+        let mut input = PhysicsInputBuffer::default();
+        input.spawn_bodies.extend([wall, ball]);
+        backend.advance(&input, FIXED_DT, 3);
+        let hit = backend
+            .last_contacts
+            .iter()
+            .find(|c| c.impulse > 2.)
+            .unwrap();
+        let source = usize::from(hit.entity_b == id);
+        assert!((hit.normal_speeds[source] - 3.).abs() < 0.05);
+        assert_eq!(hit.normal_speeds[1 - source], 0.);
+        assert!(backend.bodies[backend.entity_map[&id].rb].linvel().x > 0.);
     }
 }

@@ -156,6 +156,10 @@ impl CameraController {
     pub fn touring(&self) -> bool {
         self.touring
     }
+    /// The controller owns the view until the return blend has finished.
+    pub fn following_scene(&self) -> bool {
+        self.touring && self.transition.is_none()
+    }
     pub fn speed(&self) -> f32 {
         self.speed
     }
@@ -304,16 +308,21 @@ mod tests {
         camera.route_input(press(KEY_W), Some(&mut scene));
         camera.route_input(drag, Some(&mut scene));
         assert!(camera.touring() && scene.input.held(KEY_W));
+        assert!(camera.following_scene());
         assert_eq!(scene.input.drag.x, 14.);
         assert_eq!(camera.held, 0);
         camera.route_input(InputEvent::ToggleTour, Some(&mut scene));
         camera.route_input(press(KEY_W), Some(&mut scene));
         camera.route_input(drag, Some(&mut scene));
         assert!(!camera.touring() && !scene.input.held(KEY_W));
+        assert!(!camera.following_scene());
         assert_eq!(scene.input.drag.x, 0.);
         assert_ne!(camera.held, 0);
         camera.route_input(InputEvent::ToggleTour, Some(&mut scene));
         assert!(camera.touring() && !scene.input.pressed(KEY_W));
+        assert!(!camera.following_scene());
+        camera.step(0.7, 30., path);
+        assert!(camera.following_scene());
         assert_eq!(camera.held, 0);
         camera.route_input(drag, None);
         assert!(!camera.touring());

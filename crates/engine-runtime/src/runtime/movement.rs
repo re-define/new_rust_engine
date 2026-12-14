@@ -130,6 +130,7 @@ impl EngineRuntime {
             };
             let pos = mover.state.position;
             let rot = mover.state.orientation;
+            let visual_rot = rot * controller.mesh_root_rot;
             if active {
                 active_npc_count += 1;
                 anim.children.clear();
@@ -157,6 +158,7 @@ impl EngineRuntime {
                     skeleton,
                     position: pos,
                     rotation: rot,
+                    mesh_rotation: visual_rot,
                     cold: true,
                     clip: None,
                     prediction: TrajectoryPrediction::default(),
@@ -178,7 +180,6 @@ impl EngineRuntime {
                 }
                 phys_in.teleports.push((id, feet + mover.body_offset()));
             }
-            let visual_rot = rot * controller.mesh_root_rot;
             let body_offset = mover.body_offset();
             if mover.events.slide_started || mover.events.slide_ended || motion.teleport.is_some() {
                 phys_in.shape_changes.push((
@@ -199,6 +200,12 @@ impl EngineRuntime {
                     wt.world_pos = anchor_pos;
                 }
             }
+            let (display_pos, display_rot) = self
+                .extraction_cache
+                .display
+                .get(&id)
+                .copied()
+                .unwrap_or((pos, visual_rot));
             let physics = PhysicsAnimFeedback {
                 grounded: mover.state.grounded,
                 velocity: mover.state.velocity,
@@ -209,12 +216,6 @@ impl EngineRuntime {
                 slide_phase: mover.slide_phase(),
                 dashing: mover.state.dashing,
                 traversal: mover.state.traversal.as_ref().map(|path| {
-                    let (display_pos, display_rot) = self
-                        .extraction_cache
-                        .display
-                        .get(&id)
-                        .copied()
-                        .unwrap_or((pos, visual_rot));
                     engine_uaf::TraversalPose::new(
                         path,
                         mover.state.mode_time,
@@ -253,6 +254,7 @@ impl EngineRuntime {
                 index: npc_idx,
                 position: pos,
                 rotation: rot,
+                mesh_rotation: display_rot,
                 clip: motion.clip,
                 cold: false,
                 skeleton,
