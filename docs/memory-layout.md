@@ -1,0 +1,126 @@
+# 内存分布，从 64 KiB 空间块到 GPU 帧槽
+
+[架构评审](ecs-review.md) · [流送](streaming.md) · [类型尺寸原始表](measurements/type-sizes.csv) · [进程采样](measurements/memory-samples.csv) · [场景计数和耗时](measurements/frame-costs.csv)
+
+本文区分四个量。**类型大小**是一个值内联占几字节。**容量**是池最多容纳多少条目。**使用量**是现在有多少有效条目。**系统采样**是操作系统在某个时刻报告的进程或 GPU 计数。四者回答不同问题。1 KiB = 1024 B，1 MiB = 1,048,576 B。
+
+## 先看运行时测量
+
+基准为引擎 `98c6028`、Windows x86_64 MSVC、Rust 1.92.0、Release、RTX 5070，1280×720，10 帧预热和 1,200 帧巡游。两组分别启用 VSM 和自动选择的 MegaGeometry。每个场景各启动一个进程，观察启动、构建、巡游和退出。以下数值是每列独立的采样最大值。
+
+| 场景 | 样本数 | 工作集 MiB | 私有字节 MiB | GPU 专用 MiB | GPU 共享 MiB | 空间块使用峰值 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Highpass，36 人，VSM | 48 | 461.30 | 2296.18 | 1748.85 | 109.86 | 151 / 2048，9.44 MiB |
+| Greenreach，384 人，自动 | 37 | 440.82 | 2969.41 | 2456.86 | 107.86 | 437 / 2048，27.31 MiB |
+
+采样间隔为每轮等待 150 ms 再加查询耗时。工作集取 `WorkingSet64`，私有字节取 `PrivateMemorySize64`。GPU 用 `Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory` 中匹配 PID 的 `DedicatedUsage` 和 `SharedUsage`，按实例相加。CSV 空值表示当次没有匹配值。计数器有刷新延迟，短峰值可能漏掉。不要把四列相加，也不要把两场景的差额全归因于 NPC。资产、可见范围、光追结构、驱动和内存分配器都可能改变结果。
+
+**可以确认的结论**是两个样例在本次路径中都没有用尽空间块池。只靠扩大 World Arena 无法解决显存占用。最大的一些固定分配来自 GPU 队列和几何池。具体到哪个 Vulkan 分配耗用多少常驻显存，还需要分配器或驱动层逐项统计。
+
+## 空间块中的字节位置
+
+[WorldMemoryArena](../crates/engine-core/src/arena.rs)一次申请连续区域，64 字节对齐，按 64 KiB 切块，空闲块 ID 存在自由列表。样例 2048 块对应 128 MiB 的区域大小。释放一个块会交还给该 Arena 复用，不能据此推断进程工作集立刻降低。
+
+[block_soa.rs](../crates/engine-world/src/block_soa.rs)定义了如下布局。每块最多 736 行，偏移是相对块首地址的字节数。右端不包含在区间内。
+
+| 区间 | 数据 | 计算 |
+| --- | --- | --- |
+| [0, 64) | `BlockHeader` | 块号、空间槽、类型、行数、容量、版本等 |
+| [64, 5952) | `EntityId` | 736 × 8 |
+| [5952, 17728) | `EntityTags` | 736 × 16 |
+| [17728, 53056) | `Transform` | 736 × 48 |
+| [53056, 64832) | 局部包围球 | 736 × 16 |
+| [64832, 65536) | 尾部未用 | 704 |
+
+从 0 开始编号，读取行号 10 的变换时从 `17728 + 10 × 48 = 18208` 开始。只扫标签时连续访问 16 B 的值。四列负载合计 88 B/行。行读写临时值 `EntityRowData` 实测 96 B，含类型对齐。拿 96 乘行数将高估块内负载。每个块可能只装少量实体，块数乘 64 KiB 得到已借出的块容量。
+
+[位置表](../crates/engine-world/src/world/registry.rs)中本机 `EntityLocation` 是 40 B。`EntityId` 的索引定位登记槽，再检查存活和代次。位置表把空间块行与组件表行连在一起。尾行回填、跨格移动和签名变化都可能改变行号，不能把行号当成长期句柄。
+
+## 组件页按签名估算行数
+
+[Archetype](../crates/engine-world/src/ecs/pages.rs)按组件集合保存签名。编排实体按格拥有页，运行时实体共用该签名的运行时页。每个页有实体 ID 列，每种组件有独立 `Vec<T>` 和 `Vec<ComponentTicks>`。这是多段连续数组，32 KiB 是估算行数的目标。页可以有多次分配，空间块和组件页不会一一对应。
+
+```text
+每行估算 = 8 + Σ(组件内联字节数 + 16 字节变更信息)
+候选行数 = clamp(floor(32768 / 每行估算), 1, 512)
+页容量   = 不大于候选行数的最大 2 的幂
+```
+
+- 一个只有网格、材质和染色的签名，三个组件分别为 8、8、16 B。加实体 ID 和三个 tick 对后共 88 B，候选行数 372，容量 256。若再加一个 1 B 的开关，也要考虑它附带的 16 B 变更信息。
+- 只取 Mover、UAF、控制器、活动状态和策略构造教学签名，实测分别为 464、600、64、40、8 B。估算每行 1264 B，候选 25 行，容量 16。真实角色还带刚体创建参数及其他组件，应按实际签名重算。
+- 这些容量描述可容纳的行数。每个所有者的首个新页可以从零容量增长，后续满页按目标预留。回收时每个签名最多保留 8 份带列容量的空页，再多的空表可以只保留槽号。`World::component_page_stats()` 分开报告行数、活动行、运行时页、分区页与缓存页。
+
+[列实现](../crates/engine-world/src/ecs/archetype.rs)将列按类型目录定位，活动掩码最多 512 位。[变更日志](../crates/engine-world/src/ecs/changes.rs)按组件类型保留最多 4096 条移除记录。消费游标落后到无法拿齐变更时要重建相关投影，不能将 `None` 当成没有删除。
+
+## 角色和物理还占哪些内存
+
+| 对象 | 本机内联大小 | 还需另计 |
+| --- | ---: | --- |
+| `NpcAgent` | 1136 B | 安装时拆成多个组件，不应再把该装配对象乘人数叠加到常驻组件 |
+| `MoverComponent` / `AgentController` | 464 / 64 B | 行为对象、分层动作、扭曲目标等堆分配 |
+| `UafInstance` / `CompactPose` | 600 / 40 B | 当前与历史旋转、调色板、惯性化偏差、节点时钟等动态数组 |
+| `PhysicsBodySpawn` | 144 B | 碰撞网格顶点、凸包和组合形状可另占空间 |
+| `PhysicsInputBuffer` / `PhysicsOutputBuffer` | 296 / 208 B | 列表容量、查询引用、Rapier 刚体与碰撞体、加速结构 |
+| `RenderSnapshot` | 496 B | 共享页、动态列、灯光、调色板和回收缓冲 |
+
+以 384 个角色每人 64 根骨为容量示例。每个 `Mat4` 64 B，单套调色板是 `384 × 64 × 64 = 1.5 MiB`。若帧快照为所有人各写当前和历史两段，合计 3 MiB。骨数是例子，实际还要区分休眠共用切片、角色多部件、植物风动以及物理混合缓冲。`Vec` 的外部分配按 `capacity × 元素大小` 估算，`Arc` 按唯一所有对象统计一次，不能按引用个数重复计算。
+
+## 快照到 GPU 的两种布局
+
+[快照列](../crates/engine-render-core/src/snapshot/columns.rs)每个可绘制项的列元素为实体 8、几何 48、表面 40、变换 96、包围体 32、蒙皮切片 12 B，合计 236 B。若有 `RenderMotion` 再加 112 B，为 348 B。这里按各列元素求和，不含列容量富余、批次元数据和实际骨骼矩阵。
+
+[提取器](../crates/engine-render-core/src/snapshot/extract.rs)对可缓存的编排块检查槽号、版本、驻留层级和脏标记。复用时克隆共享页引用。动态行写入可回收列，历史与当前按实体关联。旧快照仍被渲染线程持有时，World 可以卸载原格，旧页在最后一个读者释放后才回收。
+
+[GpuSceneCache](../crates/engine-render-core/src/gpu_scene.rs)中的持久实例条目为 112 B，最多 131,072 条，逻辑容量 14 MiB。变化项用 128 B 的 `GpuInstancePatch`。材质表 1024 × 112 B = 112 KiB。主存快照、上传补丁和 GPU 实例三种格式用途不同，数量也可能因组合件和可见性不同。
+
+## GPU 大块预算
+
+以下按[帧槽缓冲](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs)的创建尺寸计算。所列缓冲都请求 `GpuOnly`，本工程有[两个在途帧槽](../crates/engine-rhi-vulkan/src/device.rs)。只统计表中列出的部分，不含显存分配对齐、其他缓冲和图像。
+
+| 每槽用途 | 每槽计算 | 每槽 MiB |
+| --- | --- | ---: |
+| BVH 两个遍历队列及延迟队列 | 3 × 524288 × 16 | 24 |
+| 簇候选和延迟队列 | 2 × 2097152 × 16 | 64 |
+| 两遍可见三角形和软件三角形 | 4 × 524288 × 16 | 32 |
+| 体素砖可见任务 | 3 × 524288 × 16 | 24 |
+| 软件体素砖未排序及两遍任务 | 3 × 3932160 × 16 | 180 |
+| 近远阴影三角形和体素砖 | 2 × 524288 × (8 + 16) | 24 |
+| 材质像素列表 | 4194304 × 4 | 16 |
+| 蒙皮矩阵 | 262144 × 64 | 16 |
+| **列出项合计** | **两个帧槽共 760 MiB** | **380** |
+
+此外，每槽有 16 MiB 的 `CpuToGpu` 实例补丁缓冲。`CpuToGpu` 是请求的内存用途，落在哪个物理堆取决于硬件和分配器。跨帧池还包括以下项目。
+
+- [几何](../crates/engine-render-core/src/geometry_streaming.rs)根页 512 × 64 KiB，流送页 2048 × 128 KiB，合计 288 MiB。Greenreach 采样结束时根 45 页、流送 166 页，按槽大小为 23.56 MiB。Highpass 结束时 27 和 71 页，合计 10.56 MiB。空槽仍属于缓冲容量。
+- [SVT](../crates/engine-render-core/src/virtual_texture.rs)的三个图集分别为 24²、16²、16² 个物理瓦片，合计 1088。128 像素内区加两侧各 4 像素边框。BC7 或 BC5 每 4×4 块 16 B，三个图集有效图像数据约 19.19 MiB。未压缩回退要另算。
+- [传输](../crates/engine-render-core/src/streaming.rs)的环形暂存区为 64 MiB。[渲染目标](../crates/engine-render-core/src/gpu_scene/targets.rs)的 VSM 双区图像为 2048×4096 的 R32，像素负载 32 MiB。12 张瞬时图像复用 4 个堆，两个场景在 720p 报告相对独立分配节省 34.59 MiB，这项节省已发生，不能再从计数器读数中扣一次。
+- 当前未做逐项常驻归因的部分包括网格、光追 BLAS/TLAS、簇模板、临时工作区、驱动开销和按分辨率变化的其他目标。若先做显存优化，优先给三个软件砖队列加容量高水位和溢出恢复测试，测到多个场景的需求后再调整上限。
+
+## 复测类型尺寸
+
+探针仅使用本次 Release 的公开类型，不修改引擎。Rust 默认布局可能随目标和工具链变化。脚本从 Cargo 构建消息中取当前依赖产物，避免误选旧 rlib。仓库根目录执行，生成的结果写在 `target/ecs-notes`。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$lab = 'target/ecs-notes'
+New-Item -ItemType Directory -Path $lab -Force | Out-Null
+$artifacts = cargo build --release --locked -p citadel-studio --message-format=json
+if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+$libs = 'engine_core','engine_world','engine_runtime','engine_mover','engine_uaf','engine_physics','engine_render_core'
+$deps = foreach ($line in $artifacts) {
+    $a = $line | ConvertFrom-Json
+    if ($a.reason -eq 'compiler-artifact' -and $libs -contains $a.target.name) {
+        foreach ($path in $a.filenames) {
+            if ($path.EndsWith('.rlib')) {
+                '--extern'
+                "$($a.target.name)=$path"
+            }
+        }
+    }
+}
+rustc --edition 2024 -L dependency=target/release/deps @deps docs/measurements/type-sizes.rs -o "$lab/sizes.exe"
+if ($LASTEXITCODE -ne 0) { throw 'Type probe build failed' }
+& "$lab/sizes.exe" | Set-Content -Encoding ascii "$lab/sizes.csv"
+```
+
+[探针源码](measurements/type-sizes.rs) · [测量协议和复跑步骤](measurements/README.md)

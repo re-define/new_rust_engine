@@ -2,6 +2,8 @@
 
 [架构总览](architecture.md) · [复测命令](operations.md#性能与回归) · [逐轮 CPU 与吞吐数据](engine-benchmark.csv) · [历史双 ECS 对照](dual-ecs-benchmark.md)
 
+另一组 [Greenreach 36 人与 384 人实测](ecs-review.md#当前的证据)专门考察角色增量。[内存采样](memory-layout.md)将进程读数、池容量和已用空间分开报告。
+
 这轮最值得先做的是控制千人场景的蒙皮加速结构更新量，以及降低 VSM 投射体裁剪和脏页绘制成本。CPU 端先查角色控制器与查询，保留现有 World 分区和原型页分工。同步补齐跨帧计量，才能判断局部加速有没有改善最终吞吐。以下区分已经测到的结果、可能原因和待验证的方案。
 
 ## 测量条件

@@ -2,6 +2,8 @@
 
 [运行手册索引](../modules.md) · [包清单](../../crates/engine-world/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
+[分区流送与迁移](../streaming.md) · [空间行与组件页布局](../memory-layout.md) · [调度评审](../ecs-review.md)
+
 ## 输入与输出
 
 World 在游戏线程管理空间块、注册表、挂接关系和可选组件。分区准备可在后台执行，所有结构变化在明确的游戏线程阶段提交。详细示例见[世界分区与 ECS](../world-ecs.md)。

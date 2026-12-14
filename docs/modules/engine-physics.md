@@ -2,6 +2,8 @@
 
 [运行手册索引](../modules.md) · [包清单](../../crates/engine-physics/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
+[从刚体开始](../physics-basics.md) · [本引擎的求解与查询](../physics.md) · [虚幻 Chaos 源码](../unreal-physics.md)
+
 ## 输入与输出
 
 游戏线程提交 `PhysicsInputBuffer`。物理线程独占 Rapier 世界、关节和查询加速结构，上一条结果被领取后才能再提交。游戏线程持有只读 `PhysicsOutputBuffer` 与查询 Arc。

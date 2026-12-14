@@ -2,6 +2,8 @@
 
 [双系统图](system-graphs.md) · [场景包与分区格式](scenes.md) · [渲染 ECS](rendering.md) · [Highpass 实测](dual-ecs-benchmark.md)
 
+[架构评审](ecs-review.md)对照两种作业调度和命令提交时机。驻留和布局可分别查看[流式加载](streaming.md)与[内存分布](memory-layout.md)。
+
 [架构总览](architecture.md)给出 World、物理和渲染的完整交接顺序。[流送排查](operations.md#流送和资源)说明如何区分分区、组件页、几何页和阴影页。
 
 ## 从一次换区理解内存布局

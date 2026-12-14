@@ -2,6 +2,8 @@
 
 [运行手册索引](../modules.md) · [包清单](../../crates/engine-render-core/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
+[快照与 GPU 内存](../memory-layout.md#快照到-gpu-的两种布局) · [页面流送](../streaming.md)
+
 ## 输入与输出
 
 `ExtractionCache::extract` 读取 World、资产表及 `SnapshotInput`，只发布本帧的 `RenderSnapshot`。渲染线程收到快照后通过 `RenderSystemGraph::record` 组织渲染数据，最终产出 `RhiFramePacket`。着色器可见的字段布局由 Rust、生成的布局文件与 Slang 共同约束。

@@ -2,6 +2,8 @@
 
 [运行手册索引](../modules.md) · [包清单](../../crates/engine-runtime/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
+[系统依赖与性能评审](../ecs-review.md) · [帧时间、步号与时钟方案](../engine-time.md)
+
 ## 输入与输出
 
 Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全新运行时，再调用构建器并登记外部块。场景只在构建期借用 `SceneBuilder`，每帧主入口为 `EngineRuntime::step_frame`。

@@ -2,6 +2,8 @@
 
 [首页](../README.md) · [模块索引](modules.md) · [验证命令](../CONTRIBUTING.md)
 
+帧槽队列的字节预算、GPU 内存采样和共享页寿命见[内存布局](memory-layout.md)。各类页面的请求和回收见[流式加载](streaming.md)。
+
 需要先确认帧号和数据归属时，参阅[跨线程生命周期](architecture.md#从渲染系统到硬件队列)。性能结果与改进建议见[实测报告](engineering-review.md)，排查步骤见[图像质量](operations.md#图像质量)。
 
 ## 一帧如何到达 GPU

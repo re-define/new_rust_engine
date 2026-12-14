@@ -9,6 +9,8 @@
 | 要解决的问题 | 先看 | 再看 |
 | --- | --- | --- |
 | 我想从零跑一帧 | [构建与操作](../README.md) | [启动与退出](#启动与退出) |
+| 理解 ECS 分层与缓存局部性 | [ECS 评审](ecs-review.md) | [流送和驻留](streaming.md)、[内存分布](memory-layout.md) |
+| 从零理解角色动画和碰撞 | [动画基础](animation-basics.md)、[物理基础](physics-basics.md) | [角色的每一帧](animation-runtime.md)、[查询与求解](physics.md) |
 | 我要加入游戏规则或一种新实体 | [场景约定](scenes.md) | [组件与批处理](world-ecs.md)、[系统注册](system-graphs.md) |
 | 地形和人群要按距离加载 | [驻留与更新](scenes.md#驻留与更新) | [World 页与迁移](modules/engine-world.md)、[流送排查](operations.md#流送和资源) |
 | 改行为、碰撞或姿态 | [角色移动](mover.md) | [物理](modules/engine-physics.md)、[UAF](uaf.md)、[三个时钟](#三个时钟) |
@@ -82,6 +84,8 @@ flowchart TD
 `PhysicsSimulation` 节点计时覆盖提交动作。后台求解可以同挂点、迁移、提取重叠。若求解太慢，游戏线程下一次在 `PhysicsReceive` 才出现等待。分析时同时读 `Physics solve (async)`、`Query clone (async)` 和 `Physics receive`。
 
 ## 三个时钟
+
+下表列出当前三处固定步累计器。交互、录像、昼夜和渲染采样的时间来源，以及如何共享步号，见[引擎时钟现状与统一方案](engine-time.md)。
 
 | 所在位置 | 如何推进 | 实际影响 |
 | --- | --- | --- |

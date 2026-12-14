@@ -2,6 +2,8 @@
 
 [运行手册索引](../modules.md) · [包清单](../../crates/engine-uaf/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
+[动画入门](../animation-basics.md) · [角色作业与姿态发布](../animation-runtime.md) · [虚幻动画源码](../unreal-animation.md)
+
 ## 输入与输出
 
 输入为共享 `MotionBank`、骨架绑定、每个角色的 `UafInstance` 和本帧移动与物理反馈。输出为当前姿态、蒙皮矩阵、根运动结果与求值统计。图结构和节点示例见[UAF 手册](../uaf.md)。
