@@ -45,6 +45,12 @@ pub(super) fn record(frame: &RenderFrame<'_>, bb: &RenderBlackboard, rdg: &mut G
         let ldr_rb_buf = rdg.track_buffer(t.readback_rgba8.handle);
         rdg.copy_image_to_buffer("ReadbackLdrToHost", ldr_id, ldr_rb_buf);
         rdg.mark_external_buffer_output(ldr_rb_buf);
+        if let Some(capture) = &t.readback_visibility {
+            let from = rdg.track_buffer(t.vis64_buf.handle);
+            let to = rdg.track_buffer(capture.handle);
+            rdg.copy_buffer("ReadbackVisibilityToHost", from, to, t.vis64_buf.size);
+            rdg.mark_external_buffer_output(to);
+        }
     } else if has_swapchain {
         rdg.mark_external_output_with_usage(ldr_id, RdgUsage::TransferSrc);
     }

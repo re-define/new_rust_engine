@@ -195,8 +195,8 @@ impl GpuSceneCache {
     pub const MAX_SKIN_MATRICES: usize = 262_144;
     pub const MAX_BVH_QUEUE: usize = 524_288;
     pub const MAX_CLUSTERS: usize = 2_097_152;
-    pub const MAX_VISIBLE_TRIS: usize = 524_288;
-    pub const MAX_BRICK_JOBS: usize = 524_288;
+    pub const MAX_VISIBLE_TRIS: usize = crate::layout::DAG_TRI_LIMIT as usize;
+    pub const MAX_BRICK_JOBS: usize = crate::layout::DAG_BRICK_LIMIT as usize;
     /// Queue entries per cascade, in mesh workgroups (not individual bricks).
     pub const MAX_SHADOW_BRICK_JOBS: usize = 524_288;
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!

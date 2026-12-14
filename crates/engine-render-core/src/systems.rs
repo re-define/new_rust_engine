@@ -262,6 +262,10 @@ impl RenderSystemGraph {
         let plan = self.graph.plan()?;
         let snapshot = frame.snapshot;
         let config = frame.config;
+        frame.gpu_scene.targets.visibility_capture(
+            &frame.gpu_scene.device,
+            frame.readback_rgba && config.capture_visibility,
+        )?;
         let assets = frame.assets;
         let slot = frame.slot();
         let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;

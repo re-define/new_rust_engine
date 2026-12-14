@@ -17,13 +17,15 @@
 
 [页标记](../../shaders/vsm_mark.slang) 从可见像素重建世界坐标，按接收点选择第一层。只有落在混合区或距混合区不足法线偏移上限的接收点还请求下一层。远景投影另外记录一张 128×128 位图，每格对应 16×16 个阴影纹素。已有请求缓冲每帧额外清零 2048 字节。全部接收点都标记远景，近景页未分配时仍可回退。
 
-[裁剪](../../shaders/cluster_shadow_cull.slang) 把远景投影中的投射体包围球扩大到覆盖法线偏移、PCF 和双线性过滤范围，只有与已标记区域相交的实例才遍历几何簇层级。沿光线方向的深度不参与该测试，屏幕外物体仍可向屏内投影。
+[各视图的接收区检测](../../shaders/shadow_views.slang)把远景投影中的投射体包围球扩大到覆盖法线偏移、PCF 和双线性过滤范围，只有与已标记区域相交的实例才遍历几何簇层级。沿光线方向的深度不参与该测试，屏幕外物体仍可向屏内投影。
 
-四个队列按近景和远景分成两组，每组含三角形与体素砖任务。容量检查保留初始需求。超限时只清空对应组，按溢出位间接调度近景五层、远景一层或全部六层，改用完整根切分。仅近景重试需要使本次写入的静态缓存失效。根切分仍超限时跳过对应整组，统计只计入最终提交的工作。空近景队列也可能是静态页全部命中，需结合命中、重试与丢弃计数判断。
+[ShadowTraversal](../../crates/render-shadow/src/culling.rs) 在近景需求页分配后复用主视图用完的节点和范围缓冲。每条 [BVH 工作记录](../../shaders/shadow_nodes.slang) 带五级近景和一级远景掩码。[ShadowCull](../../shaders/cluster_shadow_cull.slang) 逐视图检查误差和脏页，对同一候选合并几何页反馈。合计 `ShadowInstanceSeed`、`ShadowBvhLevel*` 和 `ShadowCullClipmapsAndHorizon` 才能和改造前的剔除时间对照。见[多视图遍历](../ndag-culling.md#阴影如何共享遍历)。
+
+四个队列按近景和远景分成两组，每组含三角形与体素砖任务。容量检查保留初始需求。若共享节点或范围不足，`shadow_spill` 增加并对两组重试。若仅最终输出超限，则只清空对应组，按溢出位间接调度近景五层、远景一层或全部六层，改用完整根切分。仅近景重试需要使本次写入的静态缓存失效。根切分仍超限时跳过对应整组，统计只计入最终提交的工作。空近景队列也可能是静态页全部命中，需结合命中、重试与丢弃计数判断。
 
 ## 用导出图定位问题
 
-`RayShadow` 和 VSM 节点发布相同的阴影结果。VSM 依次包括 `VsmClearMask`、`VsmInvalidate`、`VsmMark`、`VsmAllocate`、`ShadowCull`、`ShadowCheck`、`ShadowRetry`、`ShadowCheckRetry`、`VsmClearTiles`、`VsmRasterNear`、`VsmRasterFar`、`VsmMerge` 和 `VsmResolve`。重试由 GPU 参数控制，图中有该节点时仍可能有零个实际工作组。
+`RayShadow` 和 VSM 节点发布相同的阴影结果。VSM 依次包括 `VsmClearMask`、`VsmInvalidate`、`VsmMark`、`VsmAllocate`、`ShadowTraversal`、`ShadowCull`、`ShadowCheck`、`ShadowRetry`、`ShadowCheckRetry`、`VsmClearTiles`、`VsmRasterNear`、`VsmRasterFar`、`VsmMerge` 和 `VsmResolve`。重试由 GPU 参数控制，图中有该节点时仍可能有零个实际工作组。
 
 [失效计算](../../shaders/vsm_invalidate.slang)跟踪完整投影身份、几何版本和变换。移动其他实体导致稠密表换槽时，静止物体可以复用旧页。原 ID 的几何资源重载时必须重新绘制受影响的页。运行 `vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload` 可区分这两种行为。
 

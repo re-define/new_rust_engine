@@ -1,7 +1,7 @@
 {
   "root": "output",
   "nodes": [
-    { "id": "stride", "op": "motion_match" },
+    { "id": "stride", "op": "motion_match", "footsteps": ["foot_r", "foot_l"] },
     { "id": "smooth", "op": "inertialize", "input": "stride" },
     { "id": "ground", "op": "foot_ik", "input": "smooth" },
     { "id": "upper", "op": "upper_body", "input": "ground" },

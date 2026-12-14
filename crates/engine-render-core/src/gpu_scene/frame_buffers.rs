@@ -62,6 +62,7 @@ pub struct DynamicFrameBuffers {
     /// Host-visible 128-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
     pub feedback_readback_buf: GpuBuffer,
     /// GPU Cluster DAG + 8-Way Indirect BVH Traversal & `VK_EXT_mesh_shader` + SW Micro-Triangle work queues
+    pub dag_indices_buf: GpuBuffer,
     pub bvh_nodes_a_buf: GpuBuffer,
     pub bvh_nodes_b_buf: GpuBuffer,
     /// Pass-1 Hi-Z deferred occluded internal BVH8 nodes recovered in Pass 2!
@@ -105,9 +106,9 @@ pub struct DynamicFrameBuffers {
     pub geom_feedback_readback_buf: GpuBuffer,
     pub geom_page_used_bits_buf: GpuBuffer,
     pub geom_page_used_bits_readback_buf: GpuBuffer,
-    /// 576-byte (`uint[144]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
+    /// 848-byte (`uint[212]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
     pub cluster_args_buf: GpuBuffer,
-    /// Host-visible 512-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
+    /// Host-visible DMA readback mirror copied once per frame & read on retired slot `N - 2`.
     pub cluster_args_readback_buf: GpuBuffer,
 }
 
@@ -259,6 +260,12 @@ impl DynamicFrameBuffers {
             feedback_readback_buf: readback(
                 "GpuFeedbackReadback",
                 std::mem::size_of::<GpuFeedbackPacket>() as u64,
+            )?,
+            dag_indices_buf: buffer(
+                "DagInstanceOrder",
+                vis_bytes,
+                Usage::STORAGE_BUFFER,
+                MemoryLocation::CpuToGpu,
             )?,
             bvh_nodes_a_buf: buffer(
                 "BvhNodesA",

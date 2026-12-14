@@ -148,6 +148,7 @@ impl GpuSceneCache {
         // Keep snapshot order and group only traditional draws by mesh and shadow policy.
         struct PreparedMeta<'a> {
             item: crate::RenderItem<'a>,
+            dag: bool,
             mesh_idx: u32,
             mat_idx: u32,
             revision: u32,
@@ -211,6 +212,7 @@ impl GpuSceneCache {
                 tri_sum += assembly.triangles;
                 prepared.push(PreparedMeta {
                     item,
+                    dag: true,
                     mesh_idx: 0,
                     mat_idx: 0,
                     flags,
@@ -275,6 +277,7 @@ impl GpuSceneCache {
             tri_sum += (mesh.index_count as u64) / 3;
             prepared.push(PreparedMeta {
                 item,
+                dag: mesh.dag.is_some(),
                 mesh_idx: mesh.mesh_idx,
                 revision: mesh.revision,
                 mat_idx,
@@ -400,6 +403,9 @@ impl GpuSceneCache {
                 ),
             };
 
+            if meta.dag {
+                cache.dag.add(slot_idx, &inst);
+            }
             if self.force_full_instance_sync
                 || s_usize >= old_len
                 || cache.previous[s_usize] != inst
@@ -438,6 +444,12 @@ impl GpuSceneCache {
         self.total_triangles_drawn = tri_sum;
 
         let fb = &mut self.frame_bufs[slot];
+        let slots = cache.dag.finish();
+        debug_assert_eq!(slots.len(), dag_inst_cnt as usize);
+        if !slots.is_empty() {
+            fb.dag_indices_buf
+                .write_mapped(0, bytemuck::cast_slice(slots))?;
+        }
         if !dirty_patches.is_empty() {
             fb.dirty_patches_buf
                 .write_mapped(0, bytemuck::cast_slice(dirty_patches))?;
@@ -560,6 +572,15 @@ impl GpuSceneCache {
             geom_feedback_bda: self.frame_bufs[slot].geom_feedback_buf.device_address,
             geom_page_used_bits_bda: self.frame_bufs[slot].geom_page_used_bits_buf.device_address,
             assembly_transforms_bda: self.assembly_transforms_buf.device_address,
+            cull_materials_bda: self.material_table_buf.device_address,
+            expansion_groups: config.geometry.expansion_groups.min(32768),
+            culling_flags: config.geometry.bits(),
+            cull_limits: [
+                crate::GeometryStreamingSystem::BASE_ERROR_PX * self.geometry_error_scale,
+                config.geometry.software_triangle_px.clamp(0., 28.),
+                config.geometry.software_brick_px.clamp(0., 14.),
+                cam.near.max(0.05),
+            ],
         };
 
         let mut gpu_vsm = cam.build_vsm_frame(snapshot.time.frame_id);

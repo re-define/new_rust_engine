@@ -101,10 +101,10 @@ impl GpuBuffer {
             .mapped_slice_mut()
             .context("buffer is not host-mapped")?;
         ensure!(
-            offset + bytes.len() <= slice.len(),
+            offset <= self.size as usize && bytes.len() <= self.size as usize - offset,
             "write_mapped out of range ({offset} + {} > {})",
             bytes.len(),
-            slice.len()
+            self.size
         );
         slice[offset..offset + bytes.len()].copy_from_slice(bytes);
         Ok(())
@@ -112,7 +112,13 @@ impl GpuBuffer {
 
     pub fn read_mapped(&self) -> Result<&[u8]> {
         let alloc = self.allocation.as_ref().context("missing allocation")?;
-        alloc.mapped_slice().context("buffer is not host-mapped")
+        // Vulkan memory requirements may pad the allocation past VkBuffer::size,
+        // e.g. visibility readback at an odd viewport width and height.
+        alloc
+            .mapped_slice()
+            .context("buffer is not host-mapped")?
+            .get(..self.size as usize)
+            .context("allocation smaller than buffer")
     }
 }
 

@@ -92,7 +92,11 @@ struct GpuCamera {
     uint shadow_streaming;
     uint64_t geom_feedback_bda; // header followed by (request key, maximum priority) pairs
     uint64_t geom_page_used_bits_bda; // `uint[GEOM_MAX_STREAM_PAGES / 32]` resident streaming page LRU keep-alive bitmask
-    uint64_t assembly_transforms_bda; // Persistent `GpuOnly` `GpuAssemblyPart[]` SSBO (P2-3)
+    uint64_t assembly_transforms_bda;
+    uint64_t cull_materials_bda;
+    uint expansion_groups;
+    uint culling_flags;
+    float4 cull_limits; // Persistent `GpuOnly` `GpuAssemblyPart[]` SSBO (P2-3)
 };
 
 static const uint CAMERA_FLAG_RESET_HISTORY = 1u << 0;
@@ -118,7 +122,7 @@ static const uint MAT_FLAG_VERTEX_PALETTE   = 1u << 2;
 static const uint MAT_FLAG_TRIPLANAR_LAYERS = 1u << 3;
 static const uint MAT_FLAG_UV_LUT           = 1u << 4;
 
-// 112-byte scene-agnostic GPU Material record matching `GpuMaterial` in `snapshot.rs`.
+// 128-byte scene-agnostic GPU Material record matching `GpuMaterial` in `snapshot.rs`.
 struct GpuMaterial {
     float4 base_color;         // rgba
     float4 pbr_params;         // x: metallic, y: roughness, z: alpha_cutoff, w: shading_model
@@ -127,6 +131,7 @@ struct GpuMaterial {
     uint4 extra_slots;         // x: detail_a, y: detail_b, z: detail_c, w: MAT_FLAG_* bitmask
     float4 custom_vec0;        // Foliage(VERTEX_PALETTE): rgb=secondary_color, w=tip_blend | Water: rgb=foam_color, w=foam_strength
     float4 custom_vec1;        // Foliage(VERTEX_PALETTE): rgb=tip_color, w=variation       | Water: x=wave_speed, y=world_wave_amp, z=uv_flow_speed, w=uv_disp_amp
+    float4 displacement; // world offset and local displacement radii
 };
 
 // 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),
@@ -184,7 +189,7 @@ static const uint INST_FLAG_CLUSTER_LOD      = 1u << 24;
 static const uint MESH_FLAG_INDEX_U16        = 1u << 0;
 static const uint MESH_FLAG_VOXEL_DAG        = 1u << 1;
 
-// Shared `cluster_args_buf` (`uint[144]`, 576B) word offsets matching `snapshot.rs::cluster_args`!
+// Shared `cluster_args_buf` (`uint[176]`, 704B) word offsets matching `snapshot.rs::cluster_args`!
 static const uint CARGS_BVH_PING_A              = 0u;
 static const uint CARGS_BVH_PING_B              = 4u;
 static const uint CARGS_BVH_PASS2_A             = 8u;
@@ -677,9 +682,9 @@ uint4 unpackShadowTriangleJob(uint2 job) {
 }
 
 static const uint SHADOW_BRICKS_PER_JOB = 16u;
-static const uint MESH_ROW_GROUPS  = 32768u;
-static const uint BVH_FANOUT       = 8u;
-static const uint BVH_NODES_PER_WG = 8u; // 64 threads / 8 lanes per node
+static const uint MESH_ROW_GROUPS  = DAG_ROW_GROUPS;
+static const uint BVH_FANOUT       = DAG_FANOUT;
+static const uint BVH_NODES_PER_WG = 64u / BVH_FANOUT; // 64 threads / 8 lanes per node
 
 // 80-byte GPU BVH Node with local AABB + 32-bit `bone_mask` for `SkinClusterBounds`
 struct GpuBvhNode {
@@ -920,110 +925,6 @@ float3 transformAabbExtent(float4x4 m, float3 ext) {
     );
 }
 
-/// Official UE `SkinNodeBounds`: conservative union of `(box_center, box_extent)` across all
-/// bones present in `bone_mask` so swaying foliage branches NEVER falsely frustum-cull!
-void skinBvhNodeBounds(
-    uint64_t skin_mats_bda,
-    GpuDrawInstance inst,
-    float4x4 model,
-    GpuBvhNode node,
-    out float3 out_world_c,
-    out float out_world_r
-) {
-    float sc = modelMaxScale(model);
-    uint skin_cnt = instSkinCount(inst);
-    if (hasSkinPalette(inst, skin_mats_bda) && node.bone_mask != 0u) {
-        float4x4* skins = (float4x4*)skin_mats_bda;
-        float3 bmin = float3(1e20, 1e20, 1e20);
-        float3 bmax = float3(-1e20, -1e20, -1e20);
-        uint mask = node.bone_mask;
-        while (mask != 0u) {
-            uint bit = firstbitlow(mask);
-            mask &= (mask - 1u);
-            if (bit < skin_cnt) {
-                float4x4 bm = skins[inst.skin_offset + bit];
-                float3 c = mul(bm, float4(node.box_center, 1.0)).xyz;
-                float3 d = transformAabbExtent(bm, node.box_extent);
-                bmin = min(bmin, c - d);
-                bmax = max(bmax, c + d);
-            }
-        }
-        if (bmax.x >= bmin.x) {
-            float3 lc = 0.5 * (bmin + bmax);
-            float3 le = 0.5 * (bmax - bmin);
-            out_world_c = mul(model, float4(lc, 1.0)).xyz;
-            out_world_r = length(le) * sc + 0.35;
-            return;
-        }
-    }
-    out_world_c = mul(model, float4(node.bounds_sphere.xyz, 1.0)).xyz;
-    out_world_r = node.bounds_sphere.w * sc + 0.35;
-}
-
-/// Official UE `SkinClusterBounds` (`NaniteClusterCulling.usf:164-184` & `NaniteVertexDeformation.ush`):
-/// - For Voxel Clusters: evaluates `SampleVoxelPerClusterSkinningTransform` (weighted blend of `VoxelBoneInfluences`).
-/// - For Triangle Clusters: evaluates conservative union AABB over every `ClusterBoneInfluence`!
-void skinClusterBounds(
-    uint64_t skin_mats_bda,
-    GpuDrawInstance inst,
-    float4x4 model,
-    uint64_t page_bda,
-    GpuGeomPageHeader hdr,
-    GpuMeshlet m,
-    out float3 out_world_c,
-    out float out_world_r
-) {
-    float sc = modelMaxScale(model);
-    uint skin_cnt = instSkinCount(inst);
-    if (hasSkinPalette(inst, skin_mats_bda)
-        && hdr.bone_inf_off != 0u && m.bone_influence_count > 0u) {
-        float4x4* skins = (float4x4*)skin_mats_bda;
-        uint* infs = (uint*)(page_bda + uint64_t(hdr.bone_inf_off));
-        uint cnt = min(m.bone_influence_count, 12u);
-
-        if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) != 0u) {
-            float4x4 blend = float4x4(0.0);
-            float wsum = 0.0;
-            for (uint i = 0u; i < cnt; ++i) {
-                uint packed = infs[m.bone_influence_offset + i];
-                uint bidx = min(packed >> 8u, skin_cnt - 1u);
-                float w = float(packed & 0xFFu) / 255.0;
-                blend += skins[inst.skin_offset + bidx] * w;
-                wsum += w;
-            }
-            if (wsum > 1e-4) {
-                blend *= (1.0 / wsum);
-                float3 lc = mul(blend, float4(m.box_center, 1.0)).xyz;
-                float3 le = transformAabbExtent(blend, m.box_extent);
-                out_world_c = mul(model, float4(lc, 1.0)).xyz;
-                out_world_r = length(le) * sc + 0.30;
-                return;
-            }
-        } else {
-            float3 bmin = float3(1e20, 1e20, 1e20);
-            float3 bmax = float3(-1e20, -1e20, -1e20);
-            for (uint i = 0u; i < cnt; ++i) {
-                uint packed = infs[m.bone_influence_offset + i];
-                uint bidx = min(packed >> 8u, skin_cnt - 1u);
-                float4x4 bm = skins[inst.skin_offset + bidx];
-                float3 c = mul(bm, float4(m.box_center, 1.0)).xyz;
-                float3 d = transformAabbExtent(bm, m.box_extent);
-                bmin = min(bmin, c - d);
-                bmax = max(bmax, c + d);
-            }
-            if (bmax.x >= bmin.x) {
-                float3 lc = 0.5 * (bmin + bmax);
-                float3 le = 0.5 * (bmax - bmin);
-                out_world_c = mul(model, float4(lc, 1.0)).xyz;
-                out_world_r = length(le) * sc + 0.25;
-                return;
-            }
-        }
-    }
-    out_world_c = mul(model, float4(m.bounds_sphere.xyz, 1.0)).xyz;
-    out_world_r = m.bounds_sphere.w * sc + 0.25;
-}
-
 // =============================================================================
 // Official UE Logarithmic Depth Bucket Mapping (`NaniteClusterCulling.usf:299-312`)
 // Maps view-space forward depth `Z` into `[0..63]` (`0` = closest, `63` = farthest)
@@ -1074,17 +975,6 @@ float3x3 buildTangentBasis(float3 N) {
     return float3x3(T, B, N);
 }
 
-// Project local-space geometric error (meters) onto screen pixels for Nanite DAG LOD Cut!
-float projectErrorPixels(GpuCamera cam, float4x4 model, float4 lod_sphere, float error_m) {
-    if (error_m >= 1e30) return 1e30;
-    if (error_m <= 0.0) return 0.0;
-    float sc = modelMaxScale(model);
-    float3 center = mul(model, float4(lod_sphere.xyz, 1.0)).xyz;
-    float dist = max(length(center) - lod_sphere.w * sc, 0.25);
-    float focal_px = 0.5 * float(cam.screen_and_counts.y) * abs(cam.proj[1][1]);
-    return (error_m * sc * focal_px) / dist;
-}
-
 // 5-plane Reverse-Z camera frustum sphere test
 bool sphereVisibleFrustum(GpuCamera cam, float3 center_rel, float radius) {
     [unroll]
@@ -1095,44 +985,33 @@ bool sphereVisibleFrustum(GpuCamera cam, float3 center_rel, float radius) {
     return true;
 }
 
-// Conservative clip-space screen extent of an AABB enclosing `(center_rel, radius)`.
-// Returns `false` if any corner crosses/sits behind the near clip plane (`clip.w <= 0.1`),
-// guaranteeing that SW rasterizers NEVER receive near-plane-straddling or oversized primitives!
-bool projectSphereScreenExtent(
-    GpuCamera cam,
-    float3 center_rel,
-    float radius,
-    out float out_max_px,
-    out float out_min_w
-) {
-    float2 ndc_lo = float2(1e10, 1e10);
-    float2 ndc_hi = float2(-1e10, -1e10);
-    float min_w = 1e30;
-    [unroll]
-    for (uint k = 0u; k < 8u; ++k) {
-        float3 sgn = float3(
-            (k & 1u) != 0u ? 1.0 : -1.0,
-            (k & 2u) != 0u ? 1.0 : -1.0,
-            (k & 4u) != 0u ? 1.0 : -1.0
-        );
-        float4 clip = mul(cam.view_proj, float4(center_rel + sgn * radius, 1.0));
-        if (clip.w <= 0.1) {
-            out_max_px = 1e10;
-            out_min_w = 0.0;
-            return false;
-        }
-        min_w = min(min_w, clip.w);
-        float2 ndc = clip.xy / clip.w;
-        ndc_lo = min(ndc_lo, ndc);
-        ndc_hi = max(ndc_hi, ndc);
+// Project a sphere without projecting eight corners. For p = clip.xy / w,
+// a displacement v changes p_i by dot(row_i - p_i * row_w, v) / (w + dw).
+// The minimum denominator bounds the whole sphere. Multiplying once more
+// by w/minW bounds the derivative at *any* point of the sphere, including
+// off-axis sub-primitives. Works for perspective, jitter and ortho.
+bool projectSphereScreenExtent(GpuCamera cam, float3 center, float radius,
+                               out float extentPx, out float pixelsPerUnit) {
+    float4 clip = mul(cam.view_proj,float4(center,1.0));
+    float3 rw = cam.view_proj[3].xyz;
+    float minW = clip.w - radius * length(rw);
+    if (minW <= cam.cull_limits.w ||
+        clip.w - clip.z <= radius * length(rw-cam.view_proj[2].xyz)) {
+        extentPx = pixelsPerUnit = 1e30;
+        return false;
     }
-    float2 ext_px = (ndc_hi - ndc_lo) * 0.5 * float2(cam.screen_and_counts.xy);
-    out_max_px = max(ext_px.x, ext_px.y);
-    out_min_w = min_w;
+    float2 ndc = clip.xy / clip.w;
+    float2 gradient = float2(length(cam.view_proj[0].xyz - ndc.x * rw),
+                             length(cam.view_proj[1].xyz - ndc.y * rw));
+    float2 bound = gradient * (0.5 * float2(cam.screen_and_counts.xy)) / minW;
+    float scale = max(bound.x,bound.y);
+    extentPx = 2.0 * radius * scale;
+    pixelsPerUnit = scale * (clip.w / minW);
     return true;
 }
 
-// Shared Reverse-Z Hi-Z Occlusion test usable by BVH8 node culling AND per-cluster culling!
+// The first pass reprojects the previous-pose bounds, the second
+// compares the current bounds with the intermediate reverse-Z pyramid.
 bool sphereOccludedByHiZ(
     GpuCamera cam,
     uint64_t hiz_bda,
@@ -1144,6 +1023,7 @@ bool sphereOccludedByHiZ(
     bool use_prev_rebase
 ) {
     if (hiz_bda == 0 || hiz_width == 0u || hiz_height == 0u) return false;
+    if (use_prev_rebase && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0u) return false;
     if (radius > 92.0 || length(center_rel) < (radius + 4.5)) return false;
 
     float* hiz = (float*)hiz_bda;
@@ -1193,8 +1073,12 @@ bool sphereOccludedByHiZ(
     }
 
     uint2 sz = uint2(hiz_width, hiz_height);
-    uint2 a = min(uint2(floor((ndc_lo * 0.5 + 0.5) * float2(sz))), sz - 1u);
-    uint2 b = min(uint2(ceil((ndc_hi * 0.5 + 0.5) * float2(sz))), sz - 1u);
+    // Mip zero covers pairs of full-resolution pixels. For an odd viewport
+    // the last texel is partial, so scaling UV by ceil(width/2) can skip a
+    // covered texel at the low edge and create a false occlusion.
+    float2 halfViewport = 0.5 * float2(cam.screen_and_counts.xy);
+    uint2 a = min(uint2(floor((ndc_lo * 0.5 + 0.5) * halfViewport)), sz - 1u);
+    uint2 b = min(uint2(ceil((ndc_hi * 0.5 + 0.5) * halfViewport)), sz - 1u);
 
     uint offset = 0u;
     while ((b.x - a.x) > 1u || (b.y - a.y) > 1u) {
@@ -1276,15 +1160,15 @@ void decodeVisInstanceAndPart(
     }
 }
 
-// Publish indirect mesh-task dispatch dimensions with 2D row wrapping (`ROW_GROUPS = 32768`)!
-void publishMeshIndirect(uint* args, uint slot) {
+// Mesh and compute consumers map padded 2D groups back to the same linear queue.
+void publishGridIndirect(uint* args, uint slot) {
     uint total = slot + 1u;
     uint gx = min(total, MESH_ROW_GROUPS);
     uint gy = (total + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
     uint dummy;
     InterlockedMax(args[0], gx, dummy);
     InterlockedMax(args[1], gy, dummy);
-    args[2] = 1u;
+    InterlockedMax(args[2], 1u, dummy);
 }
 
 // Publish indirect compute dispatch X dimension (`ceil((slot + 1) / group_size)`)
@@ -1292,8 +1176,8 @@ void publishComputeIndirect(uint* args, uint slot, uint group_size) {
     uint groups = (slot + 1u + group_size - 1u) / group_size;
     uint dummy;
     InterlockedMax(args[0], groups, dummy);
-    args[1] = 1u;
-    args[2] = 1u;
+    InterlockedMax(args[1], 1u, dummy);
+    InterlockedMax(args[2], 1u, dummy);
 }
 
 // =============================================================================

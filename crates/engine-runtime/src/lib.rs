@@ -23,8 +23,8 @@ pub use engine_rhi_vulkan::{
 };
 pub use render_thread::{RenderThread, RenderThreadMetrics};
 pub use runtime::{
-    AgentController, AgentView, EngineConfig, EngineRuntime, FrameOutcome, NpcAgent,
-    NpcMoverSystem, PhysicsFeedback, QueryStamp, SceneQueries, WorldSystemGraph,
+    AgentController, AgentView, AnimationEvents, EngineConfig, EngineRuntime, FrameOutcome,
+    NpcAgent, NpcMoverSystem, PhysicsFeedback, QueryStamp, SceneQueries, WorldSystemGraph,
 };
 pub use telemetry::{
     ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, InputEvent, TelemetrySnapshot,

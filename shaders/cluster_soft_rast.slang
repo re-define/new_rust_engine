@@ -29,8 +29,8 @@ groupshared uint   sBehind[64];
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    uint slot = groupID.x;
-    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], 524288u);
+    uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], DAG_TRI_LIMIT);
     if (slot >= total) return;
 
     uint4 job = ((uint4*)pc.soft_tri_jobs_bda)[slot];

@@ -16,6 +16,7 @@ pub(super) fn run_benchmark(
     run: packages::StudioRun,
     frames: u32,
     shadow_job_limit: u32,
+    geometry: engine_render_core::GeometryTuning,
     gpu_profile: Option<(&Path, engine_runtime::GpuProfileMode)>,
 ) -> Result<()> {
     let [width, height] = run.size;
@@ -23,6 +24,8 @@ pub(super) fn run_benchmark(
     println!("=== NewRustEngine Live Benchmark ({}) ===", scene.label());
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
     engine.render_config.page_budgets.shadow_job_limit = shadow_job_limit;
+    engine.render_config.geometry = geometry;
+    println!("NDAG settings {geometry:?}");
     engine.use_scene_camera = true;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
     let sc = engine.world.config();
@@ -130,6 +133,7 @@ pub(super) fn run_benchmark(
     let mut sum_sh_near_cl = 0u64;
     let mut sum_sh_far_cl = 0u64;
     let mut sum_shadow_bricks = 0u64;
+    let mut traversal = std::collections::BTreeMap::<_, u64>::new();
     let mut shadow_peaks = [0u32; 4];
     let mut shadow_drops = [0u64; 4];
     let mut overflow_frames = 0u32;
@@ -153,6 +157,7 @@ pub(super) fn run_benchmark(
         actor_rows.insert(actor.entity, visited.len());
         visited.push((0u16, actor.uaf.last_evaluation.revision));
     }
+    let mut animation_events = 0usize;
     let (mut tasks, mut samples, mut cache_hits, mut max_depth) = (0u64, 0u64, 0u64, 0usize);
     for f in 0..frames {
         let progress = f as f32 / frames.max(1) as f32;
@@ -174,6 +179,12 @@ pub(super) fn run_benchmark(
         );
 
         let out = engine.step_frame(cam, input, false, None, cel.phase)?;
+        let events = engine
+            .world
+            .resource::<engine_runtime::AnimationEvents>()
+            .unwrap();
+        debug_assert_eq!(events.frame_id, out.time.frame_id);
+        animation_events += events.entries.len();
         if let Some(report) = &mut report {
             report.collect()?;
         }
@@ -271,6 +282,25 @@ pub(super) fn run_benchmark(
         sum_vsm_req += gs.vsm_pages_requested as u64;
         sum_vsm_hits += gs.vsm_cache_hits as u64;
         sum_vsm_dirty += gs.vsm_dirty_updates as u64;
+        let dag = gs.traversal;
+        for (name, value) in [
+            ("cell_frustum", dag.cell_frustum),
+            ("deferred", dag.deferred),
+            ("recovered", dag.recovered),
+            ("simple", dag.simple),
+            ("complex", dag.complex),
+            ("fused_groups", dag.fused_groups),
+            ("range_clusters", dag.range_clusters),
+            ("overflow", dag.overflow),
+            ("requests", dag.requests),
+            ("shadow_shared", dag.shadow_shared),
+            ("cell_hiz", dag.cell_hiz),
+            ("shadow_spill", dag.shadow_spill),
+            ("ranges", dag.ranges),
+            ("shadow_ranges", dag.shadow_ranges),
+        ] {
+            *traversal.entry(name).or_default() += u64::from(value);
+        }
         sum_bvh_nodes += gs.bvh_nodes_visited as u64;
         sum_dag_groups += gs.dag_groups_selected as u64;
         sum_tri_cl_p1 += gs.tri_clusters_pass1 as u64;
@@ -323,9 +353,14 @@ pub(super) fn run_benchmark(
         "Shadow jobs [VSM/far bricks, VSM/far tris] peaks={shadow_peaks:?} dropped={shadow_drops:?} overflow_frames={overflow_frames}"
     );
     println!(
-        "UAF             : {:.1} graph evaluations/frame",
+        "UAF             : {:.1} graph evaluations/frame | {animation_events} notifies",
         poses as f64 / n
     );
+    print!("NDAG totals    ");
+    for (name, counter) in traversal {
+        print!(" {name}={counter}");
+    }
+    println!();
     if poses != 0 {
         println!(
             "UAF VM          : {:.2} tasks/pose | {:.2} samples/pose | {cache_hits} cache hits | peak blend depth {max_depth}",

@@ -58,21 +58,29 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         if phase == Phase::Main {
             g.add(
                 S::new("ClusterSeed")
-                    .reads(&["Instances", "View", "GeometryPages", "SkinBuffer"])
-                    .writes(&["NodeQueue", "Candidates", "ClusterArgs", "GeometryFeedback"]),
+                    .reads(&[
+                        "Instances",
+                        "View",
+                        "GeometryPages",
+                        "SkinBuffer",
+                        "Materials",
+                        "HiZ",
+                    ])
+                    .writes(&["NodeQueue", "Candidates", "ClusterArgs", "DeferredNodes"]),
                 Seed,
             );
         }
         g.add(
             S::new(traverse)
-                .reads(&["Instances", "View", "GeometryPages", "SkinBuffer", "HiZ"])
-                .writes(&[
-                    "NodeQueue",
-                    "Candidates",
-                    "DeferredNodes",
-                    "ClusterArgs",
-                    "GeometryFeedback",
-                ]),
+                .reads(&[
+                    "Instances",
+                    "View",
+                    "GeometryPages",
+                    "SkinBuffer",
+                    "HiZ",
+                    "Materials",
+                ])
+                .writes(&["NodeQueue", "Candidates", "DeferredNodes", "ClusterArgs"]),
             Traverse(phase),
         );
         g.add(
@@ -85,7 +93,13 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
                     "HiZ",
                     "Materials",
                 ])
-                .writes(&["Triangles", "Bricks", "DepthBuckets", "ClusterArgs"]),
+                .writes(&[
+                    "Triangles",
+                    "Bricks",
+                    "DepthBuckets",
+                    "ClusterArgs",
+                    "GeometryFeedback",
+                ]),
             Occlusion(phase),
         );
         g.add(S::new(prefix).writes(&["DepthBuckets"]), Prefix(phase));

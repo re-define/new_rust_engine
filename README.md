@@ -116,6 +116,7 @@ New-Item -ItemType Directory -Force -Path target/measurements
 - [场景与模拟](docs/scenes.md) 说明场景包、分区流送、物理和动画如何协作。
 - [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。历史测量见 [P0 到 P3 对照](docs/highpass-p03.md) 与 [P4、P5 角色和分区实测](docs/highpass-p45.md)。
 - [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。
+- [NDAG 剔除与阴影](docs/ndag-culling.md) 说明实例层级、两阶段遮挡、蒙皮包围体、多视图队列和实机对照。
 - [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。
 - [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。
 - [开发与验证](CONTRIBUTING.md) 提供测试、验证层和压力测试命令。

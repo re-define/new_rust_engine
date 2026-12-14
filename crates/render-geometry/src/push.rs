@@ -75,12 +75,17 @@ pub(super) struct ClusterInstPush {
     pub(super) bvh_nodes_0_bda: u64,
     pub(super) out_candidates_bda: u64,
     pub(super) cluster_args_bda: u64,
+    pub(super) dag_indices_bda: u64,
+    pub(super) deferred_bda: u64,
+    pub(super) hiz_bda: u64,
     pub(super) instance_count: u32,
     pub(super) max_bvh_nodes: u32,
     pub(super) max_candidates: u32,
-    pub(super) error_threshold_px: f32,
+    pub(super) hiz_width: u32,
+    pub(super) hiz_height: u32,
+    pub(super) hiz_footer_offset: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterInstPush>() == 64);
+const _: () = assert!(std::mem::size_of::<ClusterInstPush>() == 96);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -98,14 +103,12 @@ pub(super) struct ClusterBvhPush {
     pub(super) out_args_word: u32,
     pub(super) max_out_nodes: u32,
     pub(super) max_candidates: u32,
-    pub(super) error_threshold_px: f32,
     pub(super) hiz_width: u32,
     pub(super) hiz_height: u32,
     pub(super) hiz_footer_offset: u32,
     pub(super) pass_mode: u32,
-    pub(super) _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterBvhPush>() == 112);
+const _: () = assert!(std::mem::size_of::<ClusterBvhPush>() == 104);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -126,7 +129,7 @@ pub(super) struct ClusterOccPush {
     pub(super) hiz_width: u32,
     pub(super) hiz_height: u32,
     pub(super) hiz_footer_offset: u32,
-    pub(super) max_vis_tri: u32,
+    pub(super) max_ranges: u32,
     pub(super) max_vis_brick: u32,
     pub(super) pass_and_soft_cap: u32,
 }

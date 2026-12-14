@@ -233,7 +233,7 @@ impl Default for WorldSystemGraph {
             S::new("EvaluateAnimation")
                 .after(&["Animation"])
                 .reads(&["Motion", "SkeletonComponent"])
-                .writes(&["Poses", "UafInstance"]),
+                .writes(&["Poses", "UafInstance", "AnimationEvents"]),
             Animation,
             Engine(EngineRuntime::evaluate_animation),
         );
@@ -241,7 +241,7 @@ impl Default for WorldSystemGraph {
             S::new("PhysicalPose")
                 .after(&["EvaluateAnimation"])
                 .reads(&["Poses"])
-                .writes(&["Transforms", "PhysicsInput", "SkinPalette"]),
+                .writes(&["Transforms", "PhysicsInput", "SkinPalette", "UafInstance"]),
             Animation,
             Engine(EngineRuntime::publish_poses),
         );

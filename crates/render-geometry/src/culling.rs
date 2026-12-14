@@ -1,5 +1,5 @@
 //! Traditional instance candidates, BVH queues and the cluster cut.
-//! The main traversal appends only subtrees the recovery traversal can finish.
+//! The recovery traversal has the same depth budget as the primary traversal.
 use super::*;
 use cluster_args::{BVH_MAIN, BVH_RECOVERY};
 
@@ -17,6 +17,11 @@ const RECOVERY: [&str; BVH_RECOVERY.len()] = [
     "ClusterBvhRecover0",
     "ClusterBvhRecover1",
     "ClusterBvhRecover2",
+    "ClusterBvhRecover3",
+    "ClusterBvhRecover4",
+    "ClusterBvhRecover5",
+    "ClusterBvhRecover6",
+    "ClusterBvhRecover7",
 ];
 
 impl Geometry<'_> {
@@ -74,6 +79,8 @@ impl Geometry<'_> {
     }
     pub(super) fn seed(&mut self) {
         let (fb, scene) = (self.fb, self.scene);
+        let t = &scene.targets;
+        let layout = &t.hiz_layout;
         let pc = ClusterInstPush {
             camera_bda: fb.camera_buf.device_address,
             instances_bda: scene.instances_gpu_buf.device_address,
@@ -81,28 +88,39 @@ impl Geometry<'_> {
             bvh_nodes_0_bda: fb.bvh_nodes_a_buf.device_address,
             out_candidates_bda: fb.cluster_candidates_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
-            instance_count: scene.active_instance_count,
+            dag_indices_bda: fb.dag_indices_buf.device_address,
+            deferred_bda: fb.bvh_deferred_buf.device_address,
+            hiz_bda: t.hiz_pyramid_buf.device_address,
+            instance_count: scene.active_dag_instance_count,
             max_bvh_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
             max_candidates: GpuSceneCache::MAX_CLUSTERS as u32,
-            error_threshold_px: self.error_threshold(),
+            hiz_width: layout.mip0_width,
+            hiz_height: layout.mip0_height,
+            hiz_footer_offset: layout.footer_offset,
         };
         self.emit(
             "ClusterInstancesSeedPass",
             scene.pipelines.cluster_instances,
             pc,
-            Direct([pc.instance_count.div_ceil(64), 1, 1]),
+            Direct([
+                pc.instance_count
+                    .div_ceil(engine_render_core::layout::DAG_CELL_WIDTH),
+                1,
+                1,
+            ]),
             [
                 (&scene.instances_gpu_buf, ComputeStorageRead),
+                (&scene.material_table_buf, ComputeStorageRead),
+                (&fb.dag_indices_buf, ComputeStorageRead),
+                (&fb.skins_gpu_buf, ComputeStorageRead),
+                (&fb.prev_models_buf, ComputeStorageRead),
+                (&t.hiz_pyramid_buf, ComputeStorageRead),
                 (&fb.bvh_nodes_a_buf, ComputeStorageWrite),
+                (&fb.bvh_deferred_buf, ComputeStorageWrite),
                 (&fb.cluster_candidates_buf, ComputeStorageWrite),
                 (&fb.cluster_args_buf, ComputeStorageReadWrite),
-                (&fb.geom_feedback_buf, ComputeAtomicOverlap),
-                (&fb.geom_page_used_bits_buf, ComputeAtomicOverlap),
             ],
         );
-    }
-    fn error_threshold(&self) -> f32 {
-        engine_render_core::GeometryStreamingSystem::BASE_ERROR_PX * self.scene.geometry_error_scale
     }
 
     pub(super) fn traverse(&mut self, phase: Phase) -> Result<()> {
@@ -114,19 +132,18 @@ impl Geometry<'_> {
             (1..=BVH_MAIN.len()).contains(&depth),
             "unsupported scene BVH depth {depth}"
         );
-        let recovery_depth = depth.min(BVH_RECOVERY.len());
+
         let queues = [&fb.bvh_nodes_a_buf, &fb.bvh_nodes_b_buf];
         let mut input = phase.choose(queues[0], &fb.bvh_deferred_buf);
         let candidates = phase.choose(&fb.cluster_candidates_buf, &fb.cluster_deferred_buf);
         let (words, names) = match phase {
             Phase::Main => (&BVH_MAIN[..depth], &MAIN[..depth]),
-            Phase::Recovery => (&BVH_RECOVERY[..recovery_depth], &RECOVERY[..recovery_depth]),
+            Phase::Recovery => (&BVH_RECOVERY[..depth], &RECOVERY[..depth]),
         };
         for (level, &word) in words.iter().enumerate() {
             let output = queues[(level + phase.choose(1, 0)) % 2];
             let next = words.get(level + 1);
-            let deferred = phase == Phase::Main && depth - level <= recovery_depth;
-            let test_hiz = deferred || phase == Phase::Recovery;
+            let deferred = phase == Phase::Main;
             let pc = ClusterBvhPush {
                 camera_bda: fb.camera_buf.device_address,
                 instances_bda: scene.instances_gpu_buf.device_address,
@@ -135,11 +152,7 @@ impl Geometry<'_> {
                 out_nodes_bda: output.device_address,
                 out_candidates_bda: candidates.device_address,
                 cluster_args_bda: fb.cluster_args_buf.device_address,
-                hiz_bda: if test_hiz {
-                    t.hiz_pyramid_buf.device_address
-                } else {
-                    0
-                },
+                hiz_bda: t.hiz_pyramid_buf.device_address,
                 deferred_nodes_bda: if deferred {
                     fb.bvh_deferred_buf.device_address
                 } else {
@@ -149,12 +162,10 @@ impl Geometry<'_> {
                 out_args_word: next.copied().unwrap_or(u32::MAX),
                 max_out_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
                 max_candidates: GpuSceneCache::MAX_CLUSTERS as u32,
-                error_threshold_px: self.error_threshold(),
                 hiz_width: layout.mip0_width,
                 hiz_height: layout.mip0_height,
                 hiz_footer_offset: layout.footer_offset,
                 pass_mode: phase.bit(),
-                _pad0: 0,
             };
             self.emit(
                 names[level],
@@ -166,12 +177,13 @@ impl Geometry<'_> {
                     (input, ComputeStorageRead),
                     (candidates, ComputeStorageReadWrite),
                     (&fb.cluster_args_buf, ComputeStorageReadWrite),
-                    (&fb.geom_feedback_buf, ComputeAtomicOverlap),
-                    (&fb.geom_page_used_bits_buf, ComputeAtomicOverlap),
+                    (&t.hiz_pyramid_buf, ComputeStorageRead),
+                    (&fb.skins_gpu_buf, ComputeStorageRead),
+                    (&fb.prev_models_buf, ComputeStorageRead),
+                    (&scene.material_table_buf, ComputeStorageRead),
                 ]
                 .into_iter()
                 .chain(next.map(|_| (output, ComputeStorageWrite)))
-                .chain(test_hiz.then_some((&t.hiz_pyramid_buf, ComputeStorageRead)))
                 .chain(deferred.then_some((&fb.bvh_deferred_buf, ComputeStorageReadWrite))),
             );
             input = output;
@@ -201,7 +213,7 @@ impl Geometry<'_> {
             hiz_width: layout.mip0_width,
             hiz_height: layout.mip0_height,
             hiz_footer_offset: layout.footer_offset,
-            max_vis_tri: GpuSceneCache::MAX_CLUSTERS as u32,
+            max_ranges: GpuSceneCache::MAX_CLUSTERS as u32,
             max_vis_brick: GpuSceneCache::MAX_BRICK_JOBS as u32,
             pass_and_soft_cap: ((GpuSceneCache::MAX_SOFT_BRICKS as u32) << 1) | phase.bit(),
         };
@@ -213,6 +225,11 @@ impl Geometry<'_> {
             [
                 (&scene.instances_gpu_buf, ComputeStorageRead),
                 (candidates, ComputeStorageRead),
+                (&fb.geom_feedback_buf, ComputeAtomicOverlap),
+                (&fb.geom_page_used_bits_buf, ComputeAtomicOverlap),
+                (&fb.skins_gpu_buf, ComputeStorageRead),
+                (&fb.prev_models_buf, ComputeStorageRead),
+                (&scene.material_table_buf, ComputeStorageRead),
                 (&t.hiz_pyramid_buf, ComputeStorageRead),
                 (lists.triangles, ComputeStorageWrite),
                 (lists.soft_triangles, ComputeStorageWrite),

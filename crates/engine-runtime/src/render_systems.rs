@@ -160,7 +160,13 @@ fn shadows(g: &mut RenderSystemGraph) {
     g.add(
         S::new("VsmInvalidate")
             .after(&["VsmClearMask"])
-            .reads(&["Instances", "ShadowView"])
+            .reads(&[
+                "Instances",
+                "ShadowView",
+                "SkinBuffer",
+                "Materials",
+                "GeometryPages",
+            ])
             .writes(&["DynamicMask"]),
         Vsm::Invalidate,
     );
@@ -179,29 +185,61 @@ fn shadows(g: &mut RenderSystemGraph) {
         Vsm::Allocate,
     );
     g.add(
-        S::new("ShadowCull")
+        S::new("ShadowTraversal")
             .after(&["VsmAllocate"])
-            .reads(&["GeometryPages", "VsmMapping", "WantedPages", "Instances"])
-            .writes(&["ShadowJobs"]),
+            .reads(&[
+                "GeometryPages",
+                "VsmMapping",
+                "WantedPages",
+                "Instances",
+                "Materials",
+                "SkinBuffer",
+            ])
+            .writes(&["NodeQueue", "Candidates", "ClusterArgs"]),
+        Vsm::Traverse,
+    );
+    g.add(
+        S::new("ShadowCull")
+            .after(&["ShadowTraversal"])
+            .reads(&[
+                "GeometryPages",
+                "VsmMapping",
+                "Candidates",
+                "Instances",
+                "Materials",
+                "SkinBuffer",
+            ])
+            .writes(&["ShadowJobs", "ClusterArgs", "GeometryFeedback"]),
         Vsm::Cull,
     );
     g.add(
-        S::new("ShadowCheck")
-            .after(&["ShadowCull"])
-            .writes(&["ShadowJobs", "VsmMapping"]),
+        S::new("ShadowCheck").after(&["ShadowCull"]).writes(&[
+            "ShadowJobs",
+            "VsmMapping",
+            "ClusterArgs",
+        ]),
         Vsm::Check,
     );
     g.add(
         S::new("ShadowRetry")
             .after(&["ShadowCheck"])
-            .reads(&["GeometryPages", "VsmMapping", "WantedPages", "Instances"])
-            .writes(&["ShadowJobs"]),
+            .reads(&[
+                "GeometryPages",
+                "VsmMapping",
+                "WantedPages",
+                "Instances",
+                "Materials",
+                "SkinBuffer",
+            ])
+            .writes(&["ShadowJobs", "ClusterArgs", "GeometryFeedback"]),
         Vsm::Retry,
     );
     g.add(
-        S::new("ShadowCheckRetry")
-            .after(&["ShadowRetry"])
-            .writes(&["ShadowJobs", "VsmMapping"]),
+        S::new("ShadowCheckRetry").after(&["ShadowRetry"]).writes(&[
+            "ShadowJobs",
+            "VsmMapping",
+            "ClusterArgs",
+        ]),
         Vsm::CheckRetry,
     );
     g.add(

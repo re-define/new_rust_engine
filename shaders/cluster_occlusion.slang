@@ -1,7 +1,7 @@
-// Stage 2: Per-Cluster Two-Pass Hi-Z Occlusion Culling + Official UE `SkinClusterBounds`
-// + Conservative Clip-Space Extent Routing (HW MeshShader vs Compute SW Micro-Triangles & Voxel Bricks)
-// + Logarithmic Depth-Bucket Histogram Counting for Front-to-Back Voxel Rasterization!
+// One lane per cluster within a compact candidate range. Streaming requests
+// are emitted only after this view accepts the resident replacement.
 import common;
+import ndag;
 
 struct ClusterOccPush {
     uint64_t camera_bda;            // 0
@@ -14,13 +14,13 @@ struct ClusterOccPush {
     uint64_t out_vis_brick_bda;     // 56 (unsorted HW brick jobs, tagged with depth_bucket << 24)
     uint64_t out_soft_brick_bda;    // 64 (unsorted SW brick jobs, tagged with depth_bucket << 24)
     uint64_t hiz_bda;               // 72
-    uint64_t cluster_args_bda;      // 80 (uint[144])
+    uint64_t cluster_args_bda;      // 80 (uint[212])
     uint64_t depth_buckets_bda;     // 88 (uint[256]: 4 blocks × 64 buckets!)
     uint64_t materials_bda;         // 96 (check alpha_cutoff before SW micro-tri routing!)
     uint hiz_width;                 // 104
     uint hiz_height;                // 108
     uint hiz_footer_offset;         // 112
-    uint max_vis_tri;               // 116
+    uint max_ranges;               // 116
     uint max_vis_brick;             // 120
     uint pass_and_soft_cap;         // 124 (bit 0: pass_mode, bits 1..31: max_soft_brick) -> exact 128B!
 };
@@ -28,101 +28,90 @@ struct ClusterOccPush {
 [[vk::push_constant]] ConstantBuffer<ClusterOccPush> pc;
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
-void cs_main(uint3 tid : SV_DispatchThreadID) {
+[numthreads(64,1,1)]
+void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint pass_mode = pc.pass_and_soft_cap & 1u;
     uint max_soft_brick = pc.pass_and_soft_cap >> 1u;
+    bool main = pass_mode == 0u;
     uint* args = (uint*)pc.cluster_args_bda;
-    uint in_count = min(
-        (pass_mode == 0u) ? args[CARGS_CAND_PASS1 + 3u] : args[CARGS_CAND_PASS2 + 3u],
-        pc.max_vis_tri
-    );
-    uint idx = tid.x;
-    if (idx >= in_count) return;
-
-    uint4 job = ((uint4*)pc.in_candidates_bda)[idx];
-    uint inst_idx = job.x;
-    uint meshlet_idx = job.y;
-    uint part_slot = job.w;
-
+    uint count = min(args[(main ? CARGS_CAND_PASS1 : CARGS_CAND_PASS2)+3u],pc.max_ranges);
+    uint4 record;
+    if (!openRange(groupID,ordinal,pc.in_candidates_bda,count,record)) return;
+    uint inst_idx = record.x;
+    uint meshlet_idx = record.y;
+    uint part_slot = record.w;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
-    GpuMeshTableEntry eff_mesh;
-    uint eff_mat_idx;
-    float4x4 model;
-    float4x4 lod_model;
-    resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, part_slot, eff_mesh, eff_mat_idx, model, lod_model);
-
+    DagPart d;
+    if (!openPart(cam,inst,pc.skin_mats_bda,part_slot,(record.z & DAG_PART_SIMPLE)!=0u,d)) return;
     uint64_t page_bda;
     GpuGeomPageHeader hdr;
     GpuMeshlet m;
-    fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
+    fetchPagedCluster(cam,meshlet_idx,page_bda,hdr,m);
+    float error = (record.z & DAG_RANGE_ROOT)!=0u ? 0.0 :
+        cameraError(cam,d,m.lod_sphere,m.cluster_error);
+    bool finer = error>cam.cull_limits.x;
+    if (!selectCluster(m,finer)) return;
+    float brickDiameter;
+    float4 bounds = clusterBounds(d,inst,pc.skin_mats_bda,page_bda,hdr,m,brickDiameter);
+    if (!sphereInView(cam,bounds)) return;
 
-    // Official UE `SkinClusterBounds` (conservative union for tris, weighted blend for voxels!)
-    float3 world_c;
-    float world_r;
-    skinClusterBounds(pc.skin_mats_bda, inst, model, page_bda, hdr, m, world_c, world_r);
-    float sc = modelMaxScale(model);
-
-    bool frustum_ok = sphereVisibleFrustum(cam, world_c, world_r);
-    bool occluded = frustum_ok && sphereOccludedByHiZ(
-        cam, pc.hiz_bda, pc.hiz_width, pc.hiz_height, pc.hiz_footer_offset,
-        world_c, world_r, pass_mode == 0u
-    );
-    bool defer_p1 = occluded && (pass_mode == 0u);
-    bool vis_ok = frustum_ok && !occluded;
-    bool is_brick = vis_ok && ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) != 0u);
-    bool is_tri   = vis_ok && !is_brick;
-
-    // Coalesce Pass-1 deferred candidates across subgroup
-    uint d_cnt = WaveActiveCountBits(defer_p1);
-    uint d_off = WavePrefixCountBits(defer_p1);
-    uint d_base = 0u;
-    if (WaveIsFirstLane() && d_cnt > 0u) {
-        InterlockedAdd(args[CARGS_CAND_PASS2 + 3u], d_cnt, d_base);
-        if (d_base < pc.max_vis_tri) {
-            uint last_d = min(d_base + d_cnt - 1u, pc.max_vis_tri - 1u);
-            publishComputeIndirect(args + CARGS_CAND_PASS2, last_d, 64u);
+    if ((cam.culling_flags & 8u)!=0u && (!main || historyValid(cam,inst))) {
+        float4 tested = bounds;
+        if (main && !d.simple) {
+            DagPart old = d;
+            GpuDrawInstance prior = inst;
+            previousPart(cam,prior,pc.skin_mats_bda,part_slot,old);
+            tested = clusterBounds(old,prior,pc.skin_mats_bda,page_bda,hdr,m);
         }
-        uint dummy;
-        InterlockedAdd(args[CARGS_STAT_CLUSTERS_HIZ_CULLED], d_cnt, dummy);
-    }
-    d_base = WaveReadLaneFirst(d_base);
-    if (defer_p1) {
-        uint dslot = d_base + d_off;
-        if (dslot < pc.max_vis_tri) {
-            ((uint4*)pc.out_deferred_bda)[dslot] = job;
+        DagHiZ hiz = {pc.hiz_bda,pc.hiz_width,pc.hiz_height,pc.hiz_footer_offset};
+        if (dagOccluded(cam,hiz,tested,main)) {
+            if (main) {
+                uint slot = reserveDag(args,CARGS_CAND_PASS2,1u,pc.max_ranges,0u,false);
+                if (slot < pc.max_ranges) {
+                    ((uint4*)pc.out_deferred_bda)[slot] =
+                       uint4(inst_idx,meshlet_idx,(record.z & ~255u) | 1u,part_slot);
+                }
+                uint n = WaveActiveCountBits(true);
+                if (WaveIsFirstLane()) {
+                    InterlockedAdd(args[CARGS_STAT_CLUSTERS_HIZ_CULLED],n);
+                    InterlockedAdd(args[STAT_RANGE_CLUSTERS],n);
+                }
+            }
+            return;
         }
     }
-
-    if (pass_mode == 1u) {
-        uint r_cnt = WaveActiveCountBits(vis_ok);
-        if (WaveIsFirstLane() && r_cnt > 0u) {
-            uint dummy;
-            InterlockedAdd(args[CARGS_STAT_CLUSTERS_RECOVERED], r_cnt, dummy);
-        }
+    if (!main) {
+        uint n = WaveActiveCountBits(true);
+        if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_CLUSTERS_RECOVERED],n);
     }
+    visibleClusterPage(cam,d.asset.runtime_asset_id,meshlet_idx,m,finer,error,false);
+    uint requested = WaveActiveCountBits(finer);
+    if (WaveIsFirstLane() && requested > 0u) InterlockedAdd(args[STAT_STREAM_REQUESTS],requested);
+    uint4 job = uint4(inst_idx,meshlet_idx,0u,part_slot);
+    float3 world_c = bounds.xyz;
+    float world_r = bounds.w;
+    uint eff_mat_idx = d.material;
+    bool is_brick = (m.flags & MESHLET_FLAG_VOXEL_BRICKS)!=0u;
+    bool is_tri = !is_brick;
 
-    // Conservative clip-space screen extent: guarantees SW micro-tri (`<= 28 px`) & SW brick (`<= 14 px`)
-    // rasterizers NEVER receive near-plane-straddling or oversized primitives!
+    // Screen-space budgets choose the fast path within its hard bounds.
     float cluster_max_px = 1e10;
-    float cluster_min_w = 0.0;
-    bool all_in_front = vis_ok && projectSphereScreenExtent(cam, world_c, world_r, cluster_max_px, cluster_min_w);
+    float pixelsPerUnit = 0.0;
+    bool all_in_front = projectSphereScreenExtent(cam, world_c, world_r, cluster_max_px, pixelsPerUnit);
 
-    // 3A. Route Triangle Meshlet Clusters:
-    //     - Compute SW Micro-Triangle Rasterizer (`cluster_soft_rast`, conservative screen AABB <= 28 px)
-    //     - Hardware `VK_EXT_mesh_shader` (`cluster_mesh`, > 28 px, near-straddling, or alpha-cutout)
+    // Near-plane intersections and masked materials always use hardware.
     bool has_alpha_cutout = false;
     if (is_tri && pc.materials_bda != 0) {
         GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
         has_alpha_cutout = (mat.pbr_params.z > 0.0);
     }
     bool is_soft_tri = is_tri && all_in_front && (pc.out_soft_tri_bda != 0)
-        && !has_alpha_cutout && (cluster_max_px <= 28.0);
+        && !has_alpha_cutout && cam.cull_limits.y > 0.0 && cluster_max_px <= cam.cull_limits.y;
     bool is_hw_tri = is_tri && !is_soft_tri;
 
     // 3A-i. HW MeshShader Triangle Clusters (`MAX_VISIBLE_TRIS = 524,288`)
-    uint max_tri_out = min(pc.max_vis_tri, 524288u);
+    uint max_tri_out = DAG_TRI_LIMIT;
     uint tri_args_base = (pass_mode == 0u) ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2;
     uint t_cnt = WaveActiveCountBits(is_hw_tri);
     uint t_off = WavePrefixCountBits(is_hw_tri);
@@ -132,7 +121,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         InterlockedAdd(args[tri_args_base + 3u], t_cnt, t_base);
         if (t_base < max_tri_out) {
             uint last_t = min(t_base + t_cnt - 1u, max_tri_out - 1u);
-            publishMeshIndirect(args + tri_args_base, last_t);
+            publishGridIndirect(args + tri_args_base, last_t);
             uint dummy;
             if (pass_mode == 0u) {
                 InterlockedAdd(args[CARGS_STAT_TRI_CLUSTERS_P1], t_cnt, dummy);
@@ -146,6 +135,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     t_base = WaveReadLaneFirst(t_base);
     if (is_hw_tri) {
         uint tslot = t_base + t_off;
+        if (tslot >= max_tri_out) InterlockedAdd(args[STAT_QUEUE_OVERFLOW],1u);
         if (tslot < max_tri_out) {
             ((uint4*)pc.out_vis_tri_bda)[tslot] = job;
         }
@@ -160,7 +150,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         InterlockedAdd(args[sw_tri_base + 3u], st_cnt, st_base);
         if (st_base < max_tri_out) {
             uint last_st = min(st_base + st_cnt - 1u, max_tri_out - 1u);
-            publishComputeIndirect(args + sw_tri_base, last_st, 1u);
+            publishGridIndirect(args + sw_tri_base, last_st);
             uint dummy;
             InterlockedAdd(args[CARGS_STAT_SW_TRI_CLUSTERS], st_cnt, dummy);
             if (pass_mode == 0u) {
@@ -171,12 +161,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     st_base = WaveReadLaneFirst(st_base);
     if (is_soft_tri) {
         uint stslot = st_base + st_off;
+        if (stslot >= max_tri_out) InterlockedAdd(args[STAT_QUEUE_OVERFLOW],1u);
         if (stslot < max_tri_out) {
             ((uint4*)pc.out_soft_tri_bda)[stslot] = job;
         }
     }
 
-    // 3B. Unified DAG Voxel Brick Clusters -> Logarithmic Depth-Bucketed Front-to-Back Rasterization!
+    // Bucket voxel jobs by depth before front-to-back rasterization.
     uint vc_cnt = WaveActiveCountBits(is_brick);
     if (WaveIsFirstLane() && vc_cnt > 0u) {
         uint dummy;
@@ -185,16 +176,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     if (is_brick) {
         uint brick_count = m.vertex_count;
-        GpuVoxelBrick sample_br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset];
-        float brick_diag_world = sample_br.origin_size.w * (4.0 * 1.7320508) * sc;
-        float focal_max = 0.5 * max(
-            float(cam.screen_and_counts.x) * abs(cam.proj[0][0]),
-            float(cam.screen_and_counts.y) * abs(cam.proj[1][1])
-        );
-        float max_brick_px = all_in_front
-            ? ((brick_diag_world * focal_max) / max(cluster_min_w, 0.1))
-            : 1e10;
-
+        float max_brick_px = min(cluster_max_px,brickDiameter * pixelsPerUnit);
         float view_z = max(-mul(cam.view, float4(world_c, 1.0)).z, 0.5);
         uint depth_bucket = depthToBucket(view_z);
 
@@ -204,7 +186,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
         // Conservative bound: `max_brick_px <= 14.0` guarantees EVERY brick fits strictly inside
         // `brick_soft_rast.slang`'s 31×31 approximate-divide window with ZERO pixel clipping!
-        if (all_in_front && max_brick_px <= 14.0 && pc.out_soft_brick_bda != 0) {
+        if (all_in_front && cam.cull_limits.z > 0.0 && max_brick_px <= cam.cull_limits.z && pc.out_soft_brick_bda != 0) {
             uint sw_args_base = (pass_mode == 0u) ? CARGS_SW_BRICK_PASS1 : CARGS_SW_BRICK_PASS2;
             uint sbase = 0u;
             InterlockedAdd(args[sw_args_base + 3u], brick_count, sbase);
@@ -217,6 +199,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                     emitted += 1u;
                 }
             }
+            if (emitted < brick_count) InterlockedAdd(args[STAT_QUEUE_OVERFLOW],brick_count-emitted);
             if (emitted > 0u) {
                 uint last_s = min(sbase + emitted - 1u, max_soft_brick - 1u);
                 publishComputeIndirect(args + sw_args_base, last_s, 64u);
@@ -239,9 +222,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                     emitted_wg += 1u;
                 }
             }
+            if (emitted_wg < wg_count) InterlockedAdd(args[STAT_QUEUE_OVERFLOW],wg_count-emitted_wg);
             if (emitted_wg > 0u) {
                 uint last_b = min(bslot + emitted_wg - 1u, pc.max_vis_brick - 1u);
-                publishMeshIndirect(args + brick_args_base, last_b);
+                publishGridIndirect(args + brick_args_base, last_b);
                 uint dummy;
                 InterlockedAdd(args[hw_scat_args + 3u], emitted_wg, dummy);
                 publishComputeIndirect(args + hw_scat_args, last_b, 64u);

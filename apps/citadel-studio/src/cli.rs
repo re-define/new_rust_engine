@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
-    DirectMode, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
+    DirectMode, GeometryTuning, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -14,6 +14,8 @@ pub(super) const HELP: &str =
   --cook-cells <new directory>             export a binary scene package
   --bake-dags                              all scenes unless --scene is set
   --benchmark <frames> [--gpu-profile <csv> [--gpu-overlap]] [--shadow-job-limit <count>]
+    [--dag-hiz all|none|instance|node|cluster] [--dag-flat] [--dag-expand <0..32768>]
+    [--sw-triangle-px <0..28>] [--sw-brick-px <0..14>]
   --system-graphs <dir> [--graph-frame <n>]    World, render, GPU and RHI, default frame 12
   --flicker-audit <dir>
   --record-video <out.mp4> [--keyframes-dir <dir>] [--fps <rate>] [--seconds <duration>]
@@ -45,6 +47,7 @@ pub(super) struct Options {
     pub profile: Option<PathBuf>,
     pub profile_mode: GpuProfileMode,
     pub shadow_limit: u32,
+    pub geometry: GeometryTuning,
     pub keyframes: Option<PathBuf>,
     pub timing: Timing,
 }
@@ -72,6 +75,7 @@ impl Options {
             profile: None,
             profile_mode: GpuProfileMode::Isolated,
             shadow_limit: u32::MAX,
+            geometry: GeometryTuning::default(),
             keyframes: None,
             timing: Timing {
                 fps: 30,
@@ -79,6 +83,7 @@ impl Options {
             },
         };
         let mut video_flags = false;
+        let mut shadow_limit_set = false;
         let mut benchmark_flags = false;
         while let Some(flag) = args.next() {
             let next = match flag.as_str() {
@@ -145,7 +150,43 @@ impl Options {
                         "--gpu-overlap" => opts.profile_mode = GpuProfileMode::Overlap,
                         "--shadow-job-limit" => {
                             benchmark_flags = true;
+                            shadow_limit_set = true;
                             opts.shadow_limit = value(&mut args, &flag)?;
+                        }
+                        "--dag-hiz" => {
+                            benchmark_flags = true;
+                            let g = &mut opts.geometry;
+                            (g.instance_hiz, g.node_hiz, g.cluster_hiz) =
+                                match value::<String>(&mut args, &flag)?.as_str() {
+                                    "all" => (true, true, true),
+                                    "none" => (false, false, false),
+                                    "instance" => (true, false, false),
+                                    "node" => (false, true, false),
+                                    "cluster" => (false, false, true),
+                                    _ => bail!("--dag-hiz expects all|none|instance|node|cluster"),
+                                };
+                        }
+                        "--dag-flat" => {
+                            benchmark_flags = true;
+                            opts.geometry.instance_hierarchy = false;
+                        }
+                        "--dag-expand" => {
+                            benchmark_flags = true;
+                            opts.geometry.expansion_groups = value(&mut args, &flag)?;
+                            ensure!(
+                                opts.geometry.expansion_groups <= 32768,
+                                "--dag-expand expects 0..32768"
+                            );
+                        }
+                        "--sw-triangle-px" | "--sw-brick-px" => {
+                            benchmark_flags = true;
+                            let (limit, dst) = if flag == "--sw-triangle-px" {
+                                (28., &mut opts.geometry.software_triangle_px)
+                            } else {
+                                (14., &mut opts.geometry.software_brick_px)
+                            };
+                            *dst = value(&mut args, &flag)?;
+                            ensure!((0.0..=limit).contains(dst), "{flag} expects 0..{limit}");
                         }
                         "--keyframes-dir" => opts.keyframes = Some(value(&mut args, &flag)?),
                         "--fps" => {
@@ -165,7 +206,7 @@ impl Options {
         }
         opts.mode = mode.unwrap_or(Mode::Interactive);
         ensure!(
-            !(benchmark_flags && opts.render.shadow == ShadowMode::Mega),
+            !(shadow_limit_set && opts.render.shadow == ShadowMode::Mega),
             "--shadow-job-limit only applies to VSM"
         );
         let [w, h] = opts.size;
@@ -185,7 +226,7 @@ impl Options {
         );
         ensure!(
             !(benchmark_flags || opts.profile.is_some()) || matches!(opts.mode, Mode::Benchmark(_)),
-            "--gpu-profile and --shadow-job-limit require --benchmark"
+            "profiling, queue limits and geometry tuning require --benchmark"
         );
         ensure!(
             opts.profile_mode == GpuProfileMode::Isolated || opts.profile.is_some(),
@@ -219,6 +260,11 @@ mod tests {
             "--scene",
             "--benchmark --width 1",
             "--benchmark 0",
+            "--dag-flat",
+            "--benchmark 3 --sw-triangle-px 29",
+            "--benchmark 3 --sw-brick-px NaN",
+            "--benchmark 3 --dag-expand 32769",
+            "--benchmark 3 --dag-hiz maybe",
             "--system-graphs",
             "--system-graphs out --graph-frame 0",
             "--system-graphs out --benchmark 3",
@@ -258,6 +304,23 @@ mod tests {
                 pcg: PcgMode::Off,
                 particles: ParticleMode::Snow
             }
+        );
+        Ok(())
+    }
+    #[test]
+    fn geometry_controls_are_independent_of_the_shadow_provider() -> Result<()> {
+        let opt = parse(
+            "--shadows mega --benchmark 2 --dag-hiz cluster --dag-flat --dag-expand 0 --sw-triangle-px 0 --sw-brick-px 9",
+        )?;
+        let g = opt.geometry;
+        assert!(g.cluster_hiz && !g.node_hiz && !g.instance_hiz && !g.instance_hierarchy);
+        assert_eq!(
+            (
+                g.expansion_groups,
+                g.software_triangle_px,
+                g.software_brick_px
+            ),
+            (0, 0., 9.)
         );
         Ok(())
     }

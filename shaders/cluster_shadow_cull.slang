@@ -1,5 +1,8 @@
-// Independent DAG cut per clipmap. Dispatch Y=5 is the distant cascade fallback.
+// The receiver mask narrows as we descend. Each bit keeps an independent
+// cut, including the horizon and retries of just one of the two queues.
 import common;
+import ndag;
+import shadow_views;
 
 struct ShadowCullPush {
     uint64_t camera_bda;
@@ -12,13 +15,14 @@ struct ShadowCullPush {
     uint64_t cluster_args_bda;
     uint64_t frame_bda;
     uint64_t mapping_bda;
-    uint instance_count;
+    uint work_count;
     uint max_shadow_clusters;
     uint max_shadow_brick_jobs;
     uint retry;
     uint64_t tags_bda;
     uint64_t stats_bda;
     uint64_t wanted_bda;
+    uint64_t work_bda;
 };
 [[vk::push_constant]] ConstantBuffer<ShadowCullPush> pc;
 
@@ -51,7 +55,7 @@ void emitShadowCluster(
         }
         if (bslot < pc.max_shadow_brick_jobs) {
             uint last_b = min(bslot + wg_count - 1u, pc.max_shadow_brick_jobs - 1u);
-            publishMeshIndirect(args + args_base, last_b);
+            publishGridIndirect(args + args_base, last_b);
             local_shadow_bricks += min(brick_count, (last_b + 1u - bslot) * SHADOW_BRICKS_PER_JOB);
         }
     } else {
@@ -61,142 +65,102 @@ void emitShadowCluster(
         InterlockedAdd(args[args_base + 3u], 1u, s);
         if (s < pc.max_shadow_clusters) {
             ((uint2*)dst_bda)[s] = packShadowTriangleJob(inst_idx, mid, level, part_slot);
-            publishMeshIndirect(args + args_base, s);
+            publishGridIndirect(args + args_base, s);
             local_shadow_tris += m.triangle_count;
         }
     }
 }
 
-// Orthographic projection keeps the footprint of a caster on the same
-// light rays regardless of its depth. Inflate for receiver normal bias,
-// PCF and bilinear filtering, then intersect complete rows of tile bits.
-bool touchesFarReceiver(GpuCamera cam, float3 center, float radius) {
-    float2 uv = mul(cam.shadow_view_proj_far, float4(center, 1.0)).xy * 0.5 + 0.5;
-    float pad = (radius + FAR_BIAS_MAX) / (2.0 * cam.shadow_cascade_params.y)
-              + (FAR_PCF_RADIUS + 1.0) / float(FAR_SHADOW_RES);
-    if (any(uv + pad < 0.0) || any(uv - pad > 1.0)) return false;
-    uint2 lo = farReceiverTile(uv - pad);
-    uint2 hi = farReceiverTile(uv + pad);
-    uint* mask = ((uint*)pc.wanted_bda) + VSM_MASK_WORDS;
-    for (uint w = lo.x >> 5u; w <= (hi.x >> 5u); ++w) {
-        uint left = max(lo.x, w * 32u) - w * 32u;
-        uint right = min(hi.x - w * 32u, 31u);
-        uint columns = (0xffffffffu << left) & (0xffffffffu >> (31u - right));
-        for (uint y = lo.y; y <= hi.y; ++y)
-            if ((mask[y * (FAR_RECEIVER_SIDE / 32u) + w] & columns) != 0u) return true;
+void emitVisible(uint idx, uint slot, uint packed, uint active, DagPart d, GpuDrawInstance inst,
+                 GpuCamera cam, GpuVsmFrame f, uint64_t* masks, inout uint4 totals) {
+    uint64_t page;
+    GpuGeomPageHeader hdr;
+    GpuMeshlet m;
+    fetchPagedCluster(cam,packed,page,hdr,m);
+    float error = m.cluster_error*d.lodScale;
+    uint dirtyOffset = (vsmDynamic(inst) ? 2u : 1u) * VSM_LEVELS;
+    uint* args = (uint*)pc.cluster_args_bda;
+    float4 sphere = clusterBounds(d,inst,pc.skin_mats_bda,page,hdr,m);
+    float priority = 0.0;
+    bool used = false;
+    for (uint bits=active; bits!=0u; bits&=bits-1u) {
+        uint level = firstbitlow(bits);
+        float threshold = pc.retry != 0u ? 1e25 : shadowThreshold(cam,f,level);
+        if (!selectCluster(m,error>threshold)) continue;
+        uint64_t pages = coverage(cam,f,level,sphere.xyz,sphere.w);
+        if ((pages & viewPages(masks,level,0u)) == 0ull) continue;
+        used = true;
+        if (error>threshold) priority = max(priority,error/max(threshold,1e-12));
+        if ((pages & viewPages(masks,level,dirtyOffset)) == 0ull) continue;
+        if (level == VSM_LEVELS)
+            emitShadowCluster(idx,packed,slot,m,level,args,totals.y,totals.w);
+        else
+            emitShadowCluster(idx,packed,slot,m,level,args,totals.x,totals.z);
     }
-    return false;
+    // Cached pages keep geometry resident, including across view boundaries.
+    if (used) visibleClusterPage(cam,d.asset.runtime_asset_id,packed,m,priority>0.0,priority,true);
 }
 
-uint64_t coverage(GpuCamera cam, GpuVsmFrame f, uint level, float3 center, float radius) {
-    if (level == VSM_LEVELS) {
-        float2 uv = mul(cam.shadow_view_proj_far, float4(center, 1.0)).xy;
-        return all(abs(uv) <= 1.0 + radius / cam.shadow_cascade_params.y) ? 1ull : 0ull;
+void publishStats(uint4 totals) {
+    totals = WaveActiveSum(totals);
+    if (WaveIsFirstLane()) {
+        uint* stats = (uint*)pc.stats_bda;
+        InterlockedAdd(stats[18],totals.x);
+        InterlockedAdd(stats[19],totals.y);
+        InterlockedAdd(stats[20],totals.z);
+        InterlockedAdd(stats[21],totals.w);
     }
-    float2 xy = mul(f.world_to_sun, float4(center + cam.camera_world_pos.xyz, 1.0)).xy;
-    return vsmCoverage(f, level, xy, radius);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void cs_main(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
-    uint level = tid.y;
-    if (idx >= pc.instance_count) return;
+void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint* args = (uint*)pc.cluster_args_bda;
-    // Remap a far-only retry to one workgroup row. A near-only retry
-    // dispatches only the clipmaps. The other queues remain untouched.
-    if (pc.retry != 0u && args[143] == 2u) level = VSM_LEVELS;
-    GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
-    bool far = level == VSM_LEVELS;
-    if ((instFlags(inst) & (far ? INST_FLAG_CAST_SHADOW_FAR : INST_FLAG_CAST_SHADOW_NEAR)) == 0u) return;
+    uint count = min(args[DAG_SHADOW_RANGES+3u],pc.work_count);
+    uint4 record;
+    if (!openRange(groupID,ordinal,pc.work_bda,count,record)) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVsmFrame f = *(GpuVsmFrame*)pc.frame_bda;
-    uint64_t wanted = 1ull;
-    uint64_t dirty = 1ull;
-    float threshold = cam.shadow_cascade_params.w;
-    if (!far) {
-        uint64_t* masks = (uint64_t*)(pc.mapping_bda + uint64_t(VSM_TOTAL_PAGES * 4u));
-        wanted = masks[level];
-        dirty = masks[level + (vsmDynamic(inst) ? 10u : 5u)];
-        threshold = cam.shadow_cascade_params.z * vsmPageWidth(f, level) / vsmPageWidth(f, 0u);
-    }
-    if (pc.retry != 0u) {
-        // A complete root cut, independent of the order of atomic reservations.
-        threshold = 1e25;
-    }
-    float radius = max(inst.bounds_sphere.w, 0.5) + 0.75;
-    float3 objectCenter = instBoundsCenterRel(inst, cam);
-    if (far) {
-        if (!touchesFarReceiver(cam, objectCenter, radius)) return;
-    } else if ((coverage(cam, f, level, objectCenter, radius) & wanted) == 0ull) return;
+    GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[record.x];
+    uint64_t* masks = (uint64_t*)(pc.mapping_bda + uint64_t(VSM_TOTAL_PAGES * 4u));
+    DagPart d;
+    if (!openPart(cam,inst,pc.skin_mats_bda,record.w,(record.z & DAG_PART_SIMPLE)!=0u,d)) return;
+    uint4 totals = 0u;
+    emitVisible(record.x,record.w,record.y,record.z>>16u,d,inst,cam,f,masks,totals);
+    publishStats(totals);
+}
 
-    uint tris = 0u, bricks = 0u;
-    for (uint part = 0u; part < max(1u, inst.assembly_transform_count); ++part) {
-        uint partSlot = inst.assembly_transform_count == 0u ? ASSEMBLY_PART_NONE : inst.assembly_transform_offset + part;
-        GpuMeshTableEntry mesh;
-        uint material;
-        float4x4 model, lodModel;
-        resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, partSlot, mesh, material, model, lodModel);
-        if (mesh.cluster_asset_bda == 0) continue;
-        GpuClusterAsset asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
-        if (asset.bvh_node_count == 0u) continue;
-        float scale = modelMaxScale(lodModel);
-        GpuBvhNode* nodes = (GpuBvhNode*)asset.bvh_bda;
-        GpuClusterGroup* groups = (GpuClusterGroup*)asset.groups_bda;
-        // Eight-way tree, at most eight levels, at most 1+7*7 stack entries.
-        uint stack[64];
-        uint sp = 1u;
-        stack[0] = 0u;
-        while (sp > 0u) {
-            GpuBvhNode node = nodes[stack[--sp]];
-            if (node.max_error * scale <= threshold) continue;
-            float3 center;
-            float r;
-            skinBvhNodeBounds(pc.skin_mats_bda, inst, model, node, center, r);
-            uint64_t pages = coverage(cam, f, level, center, r);
-            if ((pages & wanted) == 0ull) continue;
-            if (node.child_count > 0u) {
-                for (uint j = 0u; j < node.child_count && sp < 64u; ++j)
-                    stack[sp++] = node.first_child_or_group + j;
-                continue;
-            }
-            if (node.first_child_or_group >= asset.group_count) continue;
-            GpuClusterGroup group = groups[node.first_child_or_group];
-            if (group.resident_page_cluster == PHYS_PAGE_INVALID || group.parent_error * scale <= threshold) continue;
-            bool used = false;
-            for (uint j = 0u; j < (group.count_and_page & 0xffffu); ++j) {
-                uint packed = group.resident_page_cluster + j;
-                uint64_t addr;
-                GpuGeomPageHeader hdr;
-                GpuMeshlet m;
-                fetchPagedCluster(cam, packed, addr, hdr, m);
-                float error = m.cluster_error * scale;
-                if (error > threshold && (m.flags & MESHLET_FLAG_STREAMING_LEAF) == 0u) continue;
-                float3 cc;
-                float cr;
-                skinClusterBounds(pc.skin_mats_bda, inst, model, addr, hdr, m, cc, cr);
-                uint64_t clusterPages = coverage(cam, f, level, cc, cr);
-                if ((clusterPages & wanted) == 0ull) continue;
-                used = true;
-                if (error > threshold)
-                    emitGeomPageRequest(cam, asset.runtime_asset_id, m.flags >> 16u, error / threshold, true);
-                // Cached pages still keep their geometry hot and can request a finer cut.
-                if ((clusterPages & dirty) != 0ull)
-                    emitShadowCluster(idx, packed, partSlot, m, level, args, tris, bricks);
-            }
-            if (used) markGeomPageUsed(cam, group.resident_page_cluster);
+// Retries never depend on the intermediate queues. Even an exhausted node
+// or range buffer can recover a complete root cut for both shadow views.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_retry(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= pc.work_count) return;
+    uint idx = ((uint*)pc.work_bda)[tid.x];
+    uint* args = (uint*)pc.cluster_args_bda;
+    GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
+    uint64_t* masks = (uint64_t*)(pc.mapping_bda + uint64_t(VSM_TOTAL_PAGES * 4u));
+    uint views = casterViews(masks,inst,args[143]);
+    if (views == 0u) return;
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+    GpuVsmFrame f = *(GpuVsmFrame*)pc.frame_bda;
+    uint4 totals = 0u;
+    for (uint part=0u; part<max(1u,inst.assembly_transform_count); ++part) {
+        uint slot = inst.assembly_transform_count==0u ? ASSEMBLY_PART_NONE : inst.assembly_transform_offset+part;
+        DagPart d;
+        if (!openPart(cam,inst,pc.skin_mats_bda,slot,simpleInstance(inst,slot),d)) continue;
+        float4 b = nodeBounds(d,inst,pc.skin_mats_bda,dagNode(d,0u));
+        uint active = visibleViews(cam,f,masks,pc.wanted_bda,b,views,1e30,true);
+        if (active==0u) continue;
+        uint end = min(d.asset.root_group_start+d.asset.root_group_count,d.asset.group_count);
+        for (uint i=d.asset.root_group_start; i<end; ++i) {
+            GpuClusterGroup group;
+            if (!residentGroup(d,i,group)) continue;
+            for (uint j=0u; j<(group.count_and_page & 0xffffu); ++j)
+                emitVisible(idx,slot,group.resident_page_cluster+j,active,d,inst,cam,f,masks,totals);
         }
     }
-    tris = WaveActiveSum(tris);
-    bricks = WaveActiveSum(bricks);
-    if (WaveIsFirstLane()) {
-        // Per-view scratch in the cleared feedback packet. Do not charge
-        // retired work to a successfully retried frame.
-        uint* stats = (uint*)pc.stats_bda;
-        InterlockedAdd(stats[18u + uint(far)], tris);
-        InterlockedAdd(stats[20u + uint(far)], bricks);
-    }
+    publishStats(totals);
 }
 
 // A truncated queue must never be rendered or left in the static cache.
@@ -210,7 +174,7 @@ void cs_check(uint lane : SV_GroupIndex) {
     if (pc.retry != 0u && args[143] == 0u) return;
     const uint bases[4] = {CARGS_SHADOW_NEAR_BRICK, CARGS_SHADOW_FAR_BRICK,
                            CARGS_SHADOW_NEAR_TRI, CARGS_SHADOW_FAR_TRI};
-    uint overflow = 0u;
+    uint overflow = pc.retry==0u && args[STAT_SHADOW_SPILL]!=0u ? 3u : 0u;
     [unroll] for (uint i = 0u; i < 4u; ++i) {
         uint jobs = args[bases[i] + 3u];
         uint cap = i < 2u ? pc.max_shadow_brick_jobs : pc.max_shadow_clusters;
@@ -224,8 +188,8 @@ void cs_check(uint lane : SV_GroupIndex) {
             stats[14] = overflow;
             stats[15] = pc.max_shadow_brick_jobs;
             stats[16] = pc.max_shadow_clusters;
-            args[140] = overflow == 0u ? 0u : (pc.instance_count + 63u) / 64u;
-            args[141] = ((overflow & 1u) != 0u ? VSM_LEVELS : 0u) + (overflow >> 1u);
+            args[140] = overflow == 0u ? 0u : (pc.work_count + 63u) / 64u;
+            args[141] = 1u;
             args[142] = 1u;
             args[143] = overflow;
         } else {

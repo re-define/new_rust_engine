@@ -22,8 +22,8 @@ pub mod shaders {
 
 pub use blackboard::{RenderBlackboard, RenderImageResource};
 pub use context::{
-    ComputeBuffer, DenoiseMode, DirectMode, IndirectMode, ParticleMode, PcgMode, RenderConfig,
-    RenderContext, RenderOptions, RenderSystem, ShadowMode,
+    ComputeBuffer, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, ParticleMode, PcgMode,
+    RenderConfig, RenderContext, RenderOptions, RenderSystem, ShadowMode,
 };
 pub use engine_core::system_graph::SystemSpec;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
@@ -46,7 +46,7 @@ pub use snapshot::{
     RenderSurface, RenderTransform, RenderView, RenderWorld, SkinSlices, SnapshotInput,
     cluster_args,
 };
-pub use streaming::{GpuStreamStats, GpuTransferStaging};
+pub use streaming::{DagTraversalStats, GpuStreamStats, GpuTransferStaging};
 pub use systems::{RenderFrame, RenderSystemGraph};
 pub use virtual_texture::{
     GpuVtDescriptor, RuntimeTileProducer, RuntimeTileRequest, SvtRuntimeStats, VT_FLAG_BC5,

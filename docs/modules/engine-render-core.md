@@ -23,6 +23,10 @@
 - 实例槽优先保留本帧范围内仍存活的旧映射，再填空位。压紧表后根据目的槽的旧数据发送补丁。实体 ID 与 GPU 槽分离。追踪 GPU 页 IO 还要携带资产槽代次，迟到的请求不能写入已复用的槽。
 - 材质以基础 ID、参数集和纹理集为键。颜色覆盖属于实例列。几何键还包含簇和体素策略。同一网格可同时走传统与簇路径。见[材质池和历史](../rendering.md)与[系统图](../system-graphs.md)。
 
+## 渲染剔除状态
+
+[GeometryTuning](../../crates/engine-render-core/src/context.rs) 提供分层遮挡、BVH 展开目标和软件光栅阈值。[GPU Scene](../../crates/engine-render-core/src/gpu_scene/systems.rs) 按物理槽写实例补丁和前一帧变换，另传一份按类别与空间排序的 NDAG 索引。材质表给出世界偏移和本地位移上界。[DagTraversalStats](../../crates/engine-render-core/src/streaming.rs) 在帧槽复用时读取常规统计。需要当前帧原始可见性时，打开 `RenderConfig.capture_visibility` 并请求同步图像读回，结果在 `RenderThreadMetrics.visibility`。见[队列与回归](../ndag-culling.md)。
+
 ## 几何页预取
 
 1. [注册几何资产](../../crates/engine-render-core/src/geometry_streaming.rs)时，`ViewHints` 按流式页汇总簇组的最大有限父级误差，跳过常驻根页。每帧 [InstanceSync](../../crates/engine-render-core/src/gpu_scene/systems.rs) 用焦距、最大轴缩放和包围球最近距离求每个 DAG 在相机前方的最大投影比例。新分区进入第一份快照时就可参与估算。

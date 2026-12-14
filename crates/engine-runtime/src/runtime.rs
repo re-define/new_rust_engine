@@ -116,8 +116,16 @@ struct ActorInput {
     reset: bool,
 }
 
+/// Stable per-frame output, grouped by entity then ordered by sub-frame crossing time.
+#[derive(Default)]
+pub struct AnimationEvents {
+    pub frame_id: u64,
+    pub entries: Vec<(EntityId, engine_uaf::AnimationNotify)>,
+}
+
 #[derive(Default)]
 struct AnimationScratch {
+    events: Vec<(EntityId, engine_uaf::AnimationNotify)>,
     physical: HashMap<EntityId, crate::physical::PhysicalPose>,
     binding_tick: u64,
     inputs: Vec<ActorInput>,
@@ -398,6 +406,7 @@ impl EngineRuntime {
         ));
         let mut world = World::new(cfg.streaming, cfg.world_arena_mib)?;
         world.insert_resource(SceneQueries::default());
+        world.insert_resource(AnimationEvents::default());
         world.insert_resource(PhysicsFeedback::default());
         let physics_thread = PhysicsThread::spawn(RapierBackend::new())?;
         let render_thread = RenderThread::spawn(

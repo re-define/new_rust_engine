@@ -3,6 +3,7 @@
   "walk_threshold": 0.12,
   "run_threshold": 1.95,
   "blend_s": 0.09,
+  "max_blend_hip_speed_mps": 6.0,
   "landing_s": 0.24,
   "hit_threshold": 2.0,
   "hit_s": 0.28

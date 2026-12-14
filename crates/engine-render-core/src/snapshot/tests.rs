@@ -26,10 +26,16 @@ fn indirect_dispatches_use_distinct_argument_ranges() {
         SHADOW_NEAR_BRICK,
         SHADOW_FAR_BRICK,
         SHADOW_RETRY,
+        DAG_SHADOW_RANGES,
         HW_BRICK_SCATTER_P1,
         HW_BRICK_SCATTER_P2,
     ];
-    for word in BVH_MAIN.into_iter().chain(BVH_RECOVERY).chain(raster) {
+    for word in BVH_MAIN
+        .into_iter()
+        .chain(BVH_RECOVERY)
+        .chain((DAG_SHADOW_NODES..DAG_SHADOW_RANGES).step_by(4))
+        .chain(raster)
+    {
         let start = word as usize;
         for field in &mut occupied[start..start + 4] {
             assert!(!*field, "overlapping group at word {word}");
@@ -38,6 +44,59 @@ fn indirect_dispatches_use_distinct_argument_ranges() {
     }
     assert!(!occupied[STAT_BVH_HIZ_CULLED]);
     assert!(!occupied[STAT_BVH_NODES_VISITED]);
+    assert!(
+        occupied[STAT_CELL_REJECT..=STAT_SHADOW_SPILL]
+            .iter()
+            .all(|used| !used)
+    );
+}
+
+#[test]
+fn adaptive_dispatch_covers_each_node_once_across_two_dimensional_rows() {
+    use crate::{GpuSceneCache, layout::*};
+    let fanout = DAG_FANOUT;
+    let max = GpuSceneCache::MAX_BVH_QUEUE as u32;
+    for budget in [0, 1, 31, 256, 2048, DAG_ROW_GROUPS] {
+        let mut previous = 0;
+        for count in (1..=4096).chain([max / 2 - 1, max / 2, max / 2 + 1, max - 1, max]) {
+            // The producer can only increase indirect dimensions with atomics.
+            let groups = budget.clamp(count.div_ceil(fanout), count);
+            assert!(groups >= previous);
+            previous = groups;
+            let fused = (fanout * budget.min(count)).saturating_sub(count) / (fanout - 1);
+            assert!(fused <= count);
+            assert_eq!(fused + (count - fused).div_ceil(fanout), groups);
+            let x = groups.min(DAG_ROW_GROUPS);
+            let y = groups.div_ceil(DAG_ROW_GROUPS);
+            assert!(x <= 65535 && y <= 65535 && x * y >= groups);
+            let padded_start = fused + (groups - fused) * fanout;
+            assert!((count..count + fanout).contains(&padded_start));
+        }
+    }
+    for count in [
+        DAG_TRI_LIMIT,
+        GpuSceneCache::MAX_CLUSTERS as u32 / (64 / DAG_RANGE_WIDTH),
+    ] {
+        assert!(count > 65535);
+        let x = (count - 1) % DAG_ROW_GROUPS;
+        let y = (count - 1) / DAG_ROW_GROUPS;
+        assert_eq!(x + y * DAG_ROW_GROUPS, count - 1);
+        assert!(x < 65535 && y < 65535);
+    }
+}
+
+#[test]
+fn material_culling_envelope_keeps_world_and_local_units_separate() {
+    let mut mat = MaterialAsset {
+        shading: ShadingModel::Water,
+        max_world_offset: -0.09,
+        max_local_displacement: -0.35,
+        ..Default::default()
+    };
+    mat.water_wave_params[1] = 0.18;
+    let pack = |m| encode_material_gpu(m, 0, 0, 0, 0, 0, 0, 0).displacement;
+    assert_eq!(pack(&mat), [0.18, 0.35, 0., 0.]);
+    assert_eq!(pack(&MaterialAsset::default()), [0.; 4]);
 }
 
 fn test_time(frame_id: u64) -> engine_core::time::FrameTime {

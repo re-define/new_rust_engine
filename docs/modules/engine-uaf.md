@@ -11,9 +11,9 @@
 ## 执行顺序
 
 1. 加载动作库时读取骨骼名称、动作片段、姿态样本和检索索引。`SkeletonBankBinding` 预计算目标骨架映射和绑定姿态。资源版本变化时重新建立绑定。
-2. `AnimationGraph` 和 `GraphPlayer` 根据速度、移动模式、起跳次数、翻越相位、落地和冲击推进状态。编译后的 `EvaluationGraph` 只运行所需分支，共享子图可恢复缓存姿态。
-3. 在姿态任务中执行检索或序列采样、分层和过渡混合、动作扭曲及末端修正。由父到子合成模型空间骨矩阵，乘逆绑定矩阵得到蒙皮矩阵。根位移的最终消费由控制器决定。
-4. `evaluate_pose_jobs` 批量调度。非关键状态按屏幕高度和场景频率限制降频，切换、冲击和着地等条件可提前求值。显示骨骼物理在运行时的后处理阶段叠加，保留源姿态。
+2. [图编译](../../crates/engine-uaf/src/program/compiler.rs)绑定拓扑、遮罩、序列、[扩展 Trait](../../crates/engine-uaf/src/program/registry.rs) 和状态区间。[Update](../../crates/engine-uaf/src/program/update.rs) 先选状态，再按根到叶顺序合并贡献。走跑被完全遮盖时不检索。有贡献的序列在[时间线](../../crates/engine-uaf/src/program/timeline.rs)上同步相位并发事件。
+3. [Evaluate](../../crates/engine-uaf/src/program.rs) 只在到期或强制刷新时采样、分层、混合和修正。共享子图只算一次。单独重复调用 Evaluate 保留上次结果，所有时钟和根运动都在 Update 推进。
+4. `evaluate_pose_jobs` 对所有已提交的角色做显示插值、FK、接触 IK 和蒙皮。切换、冲击和着地等条件可提前求值。运行时按实体顺序归并 `AnimationEvents`，再叠加骨骼物理。详见[同步和通知示例](../uaf.md#步态同步分层和通知)。
 
 活动与降频角色按槽号进入姿态任务。低频图求值间的帧仍更新状态和插值。当前和上一帧的蒙皮切片通过[分页索引](engine-render-core.md)查找，同一角色的各外观部件引用相同切片。未拿到首次有效姿态的远处角色可以补一次显示姿态，之后复用最后的调色板。详见[角色活动集合](../world-ecs.md)。
 
@@ -41,6 +41,8 @@
 例如 384 名角色在 Greenreach 的 1080p 巡游中平均只有 132.3 次图求值。不要用这个数推算可见实例数或硬件光追的蒙皮量。先比较 `Agent sets` 和 `UAF`，再读 `UAF VM` 的任务数、采样数、缓存命中和混合深度。对照 `cadence_preserves_elapsed_time_and_interrupts_without_lag` 检查降频后的时间推进，改图时用 `shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack` 验证共享分支。
 
 ## 检索候选和续播
+
+[PoseHistory](../../crates/engine-uaf/src/history.rs) 保存四个时刻的关节矩阵和安装旋转。检索发生时才从最近两次有效姿态提取左右脚的髋部相对位置和速度。相隔超过 0.25 秒、关节缺失或历史不足时复用库内样本特征。阶段可选 `evaluated`、`post_ik` 和 `published`。实际关节历史和避免近期重复选片的 `reselect_history` 用途不同。
 
 [动作库](../../crates/engine-uaf/src/motion_bank.rs)管理片段、样本和骨架绑定。[PcaKdTree](../../crates/engine-uaf/src/motion_bank/search.rs) 的 `query` 和 `query_filtered` 共用一次树遍历。先用 6 维投影的包围盒下界剪枝，命中叶节点后用 24 维原始特征的加权平方距离评分。续播偏置从当前样本的代价中扣除，结果最低为 0。只有严格更低的代价才替换当前候选，因此相同代价下的遍历顺序会影响动作选择。
 

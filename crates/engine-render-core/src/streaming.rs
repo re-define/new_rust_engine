@@ -10,6 +10,26 @@ use anyhow::Result;
 use engine_rhi_vulkan::{StagingRingBuffer, VulkanDevice};
 use std::sync::Arc;
 
+/// Retired GPU counters. Instance counts include assembly parts. Range counts
+/// include retests. Shadow spills force a root retry outside the shared queues.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DagTraversalStats {
+    pub cell_frustum: u32,
+    pub deferred: u32,
+    pub recovered: u32,
+    pub simple: u32,
+    pub complex: u32,
+    pub fused_groups: u32,
+    pub range_clusters: u32,
+    pub overflow: u32,
+    pub requests: u32,
+    pub shadow_shared: u32,
+    pub cell_hiz: u32,
+    pub shadow_spill: u32,
+    pub ranges: u32,
+    pub shadow_ranges: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuStreamStats {
     /// Real compressed BC7/BC5 Streaming Virtual Texture (SVT) telemetry from `VirtualTextureSystem`
@@ -35,6 +55,7 @@ pub struct GpuStreamStats {
     pub dag_cache_misses: u32,
     pub dag_instances_active: u32,
     pub bvh_nodes_visited: u32,
+    pub traversal: DagTraversalStats,
     pub dag_groups_selected: u32,
     pub tri_clusters_pass1: u32,
     pub tri_clusters_hiz_culled: u32,

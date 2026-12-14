@@ -38,7 +38,7 @@
 
 基础重要性为 `屏幕高度 / tan(垂直视场角 / 2) / max(相机到脚底距离, 0.1)`。大于 48 时每帧求值，超过 20 且不超过 48 时目标 30 Hz，其余目标 15 Hz。正的有限 `max_pose_hz` 会限制非关键角色的最高频率。选中、有扭曲目标、未接地、滑铲、冲刺或冲量大于 2 时走关键路径。这里的 2 是运行时的调度阈值，受击层另外读取动作图的 `hit_threshold`。
 
-[节拍实现](../crates/engine-uaf/src/traits.rs)累计实际 `dt`。间隔改变、恢复、动作状态或图变化、过渡尚未结束、受击层生效、落地、骨骼数不匹配都会触发刷新。重置后按实体索引错开下一次截止时间，避免大群角色同帧集中采样。正常降频时用累计时间求值，髋部位置和关节旋转在 FK 前插值。间隔小于等于帧间隔时每帧都会求值。
+[节拍实现](../crates/engine-uaf/src/traits.rs)累计实际 `dt`。间隔改变、恢复、动作状态或图变化、过渡尚未结束、受击层生效、落地、骨骼数不匹配都会触发刷新。重置后按实体索引错开下一次截止时间，避免大群角色同帧集中采样。正常降频时播放时钟逐作业推进，累计时间用于两次采样间的速度估计，髋部位置和关节旋转在 FK 前插值。间隔小于等于帧间隔时每帧都会求值。
 
 例如以 60 Hz 推进、某角色稳定在 15 Hz 且没有事件时，每四帧约执行一次姿态图。四帧仍都可能创建作业、检查状态、计算 FK、写调色板、复制矩阵。第二帧若发生着地，立即用已积累的时间求值，不等到第四帧。
 
@@ -52,13 +52,15 @@
 
 [GraphPlayer](../crates/engine-uaf/src/graph.rs)按资产的优先级列表选择首个满足条件的状态。翻越或攀上看动作类型和相位，滑铲和冲刺看 Mover 状态，落地看接地边沿和停留时间，二段跳看跳跃次数与竖向速度，空中下降进入 Fall，地面移动用水平速度阈值。状态改变时可冻结旧姿态用于过渡。受击使用越过门限的边沿触发，能和移动状态同时存在。
 
-[EvaluationGraph 与 VM](../crates/engine-uaf/src/program.rs)编译节点引用、片段、权重和时钟位置，检查环、不可达节点、脚部 IK 的共享约束等。运行时先推进动作匹配、扭曲和惯性化计时，再从根节点遍历有效分支，生成采样、混合、缓存或修正任务。共享子图在一次求值内可复用。各角色保存图状态和播放时钟，每个工作线程复用全局矩阵、插值姿态与 VM 临时空间，分块下限 4 个作业。详见[节点速查](uaf.md#节点速查)与[检索评分](modules/engine-uaf.md#检索候选和续播)。
+[编译器](../crates/engine-uaf/src/program/compiler.rs)绑定节点、片段、遮罩和扩展，校验边与共享脚锁。[Update](../crates/engine-uaf/src/program/update.rs) 先按有效权重确定活跃节点，再更新匹配、扭曲、同步相位、通知和惯性化。被动作完全覆盖的走跑只推进游标，避免在看不到的分支做检索。[Evaluate](../crates/engine-uaf/src/program.rs) 在采样到期时生成姿态任务，共享子图只算一次。工作线程复用全局矩阵、插值姿态和 VM 临时空间，分块下限 4 个作业。详见[节点速查](uaf.md#节点速查)和[检索评分](modules/engine-uaf.md#检索候选和续播)。
 
-翻越和攀上由 [Mover](mover.md) 在固定步内读取片段根轨迹，扭曲、扫掠后把接受的平移和偏航传给 `PhysicsAnimFeedback.traversal_root`。VM 把这份结果写入 `last_root_motion`，不能再次叠加进世界根。其他动作可通过 `MoverInputCmd.warped_root_motion` 提交外部增量，同样需要通过胶囊检测。
+每个有作业的角色在显示 FK 或 IK 后记录[姿态历史](uaf.md#姿态历史如何进入检索)。默认图依据触地边沿发出脚步通知。序列图可配置同步标记、瞬时事件和持续窗口。World 在 `EvaluateAnimation` 归并 `AnimationEvents`，同一角色内按子帧时间排列。游戏系统可在这一步后读取事件。没有作业的休眠角色保持冻结。
+
+翻越和攀上由 [Mover](mover.md) 在固定步内读取片段根轨迹，扭曲、扫掠后把接受的平移和偏航传给 `PhysicsAnimFeedback.traversal_root`。Update 把这份结果写入 `last_root_motion`，不能再次叠加进世界根。其他动作可通过 `MoverInputCmd.warped_root_motion` 提交外部增量，同样需要通过胶囊检测。
 
 ### 按实际资产推演一次落地
 
-打开[移动规则](../assets/motion/pose-graphs/locomotion.json)和[姿态图](../assets/motion/pose-graphs/evaluation.json)。前者决定状态优先级和持续时间，后者描述求一套姿态需要的运算。以下使用默认动作库，假设跳跃片段已加载。读 [GraphPlayer::advance 和 traversal_sample](../crates/engine-uaf/src/graph.rs) 时逐行对照。
+打开[移动规则](../assets/motion/pose-graphs/locomotion.json)和[姿态图](../assets/motion/pose-graphs/evaluation.json)。前者决定状态优先级和持续时间，后者描述求一套姿态需要的运算。以下使用默认动作库，假设跳跃片段已加载且过渡两端的髋部差不超过 0.36 m，因此使用最短 90 ms。位移更大时按[髋部速度预算](uaf.md#播放规则和运动边界)延长过渡。读 [GraphPlayer::advance 和 traversal_sample](../crates/engine-uaf/src/graph.rs) 时逐行对照。
 
 | 时刻 | 输入 | 选择和采样 |
 | --- | --- | --- |

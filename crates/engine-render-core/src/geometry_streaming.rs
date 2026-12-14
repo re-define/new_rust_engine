@@ -19,14 +19,16 @@
 //!    - All page uploads and 4-byte `resident_page_cluster` / `MESHLET_FLAG_STREAMING_LEAF` fixups
 //!      coalesce strictly before emitting `StagingCopyCmd`s (zero overlapping Transfer WAW hazards!).
 
+use crate::layout::DAG_BRICK_JOINT_SHIFT;
 use crate::paging::{PageBudgets, PageLru};
 use anyhow::{Context, Result};
 use ash::vk;
 use engine_assets::{
     DiskIoService, FIXUP_FLAG_INSTALLED, FixupChunk, GpuClusterAsset, GpuGeomPageHeader,
-    GpuMeshlet, GpuPagedClusterGroup, MESHLET_FLAG_STREAMING_LEAF, PHYS_PAGE_INVALID,
-    PageReadRequest, PageStreamingState, PageTarget, PagedDagMetadata, ROOT_PAGE_BYTES,
-    STREAMING_PAGE_BYTES, decode_streaming_page_blob, pack_page_cluster,
+    GpuMeshlet, GpuPagedClusterGroup, GpuVoxelBrick, MESHLET_FLAG_STREAMING_LEAF,
+    MESHLET_FLAG_VOXEL_BRICKS, PHYS_PAGE_INVALID, PageReadRequest, PageStreamingState, PageTarget,
+    PagedDagMetadata, ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES, decode_streaming_page_blob,
+    pack_page_cluster,
 };
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd, StagingRingBuffer,
@@ -295,29 +297,54 @@ impl GeometryStreamingSystem {
         self.stream_pool_buf.device_address
     }
 
-    fn stamp_asset_id(payload: &mut [u8], id: u32) {
-        let offset = std::mem::offset_of!(GpuGeomPageHeader, runtime_asset_id);
-        if let Some(word) = payload.get_mut(offset..offset + 4) {
-            word.copy_from_slice(&id.to_le_bytes());
+    /// Voxel vote weights in the archive are truncated to four influences.
+    /// Culling needs the union of the joints actually used by the rasterizer.
+    /// Zero denotes a heterogeneous or unrepresentable range, walked per brick.
+    fn brick_joint_bits(payload: &[u8], hdr: &GpuGeomPageHeader, m: &GpuMeshlet) -> u32 {
+        let stride = size_of::<GpuVoxelBrick>();
+        let start = hdr.bricks_off as usize + m.vertex_offset as usize * stride;
+        let Some(bytes) = payload.get(start..start + m.vertex_count as usize * stride) else {
+            return 0;
+        };
+        let mut bits = 0;
+        let mut side = 0.;
+        for raw in bytes.chunks_exact(stride) {
+            let brick = bytemuck::pod_read_unaligned::<GpuVoxelBrick>(raw);
+            if brick.joint_idx >= 16 - DAG_BRICK_JOINT_SHIFT
+                || (bits != 0 && brick.origin_size[3] != side)
+            {
+                return 0;
+            }
+            side = brick.origin_size[3];
+            bits |= 1 << (DAG_BRICK_JOINT_SHIFT + brick.joint_idx);
         }
+        bits
     }
 
-    fn extract_page_meshlet_flags(payload: &[u8]) -> (u32, Vec<u32>) {
-        let hsz = std::mem::size_of::<GpuGeomPageHeader>();
-        if payload.len() < hsz {
+    /// Patch the runtime copy only. Retain identical flags in the install and
+    /// eviction cache so toggling the leaf bit cannot lose the brick joint mask.
+    fn prepare_page(payload: &mut [u8], id: u32) -> (u32, Vec<u32>) {
+        let Some(header) = payload.get_mut(..size_of::<GpuGeomPageHeader>()) else {
             return (0, Vec::new());
-        }
-        let hdr: GpuGeomPageHeader = *bytemuck::from_bytes(&payload[..hsz]);
-        let m_off = hdr.meshlets_off as usize;
-        let m_sz = std::mem::size_of::<GpuMeshlet>();
-        let mut flags = Vec::with_capacity(hdr.cluster_count as usize);
-        for c in 0..(hdr.cluster_count as usize) {
-            let off = m_off + c * m_sz + MESHLET_FLAGS_BYTE_OFF;
-            if off + 4 <= payload.len() {
-                flags.push(u32::from_le_bytes(
-                    payload[off..off + 4].try_into().unwrap(),
-                ));
+        };
+        let mut hdr = bytemuck::pod_read_unaligned::<GpuGeomPageHeader>(header);
+        hdr.runtime_asset_id = id;
+        header.copy_from_slice(bytemuck::bytes_of(&hdr));
+        let start = hdr.meshlets_off as usize;
+        let stride = size_of::<GpuMeshlet>();
+        let count = (hdr.cluster_count as usize).min(payload.len().saturating_sub(start) / stride);
+        let mut flags = Vec::with_capacity(count);
+        for c in 0..count {
+            let off = start + c * stride;
+            let m = bytemuck::pod_read_unaligned::<GpuMeshlet>(&payload[off..off + stride]);
+            let mut word = m.flags;
+            if word & MESHLET_FLAG_VOXEL_BRICKS != 0 {
+                const JOINT_BITS: u32 = 0xffff & (u32::MAX << DAG_BRICK_JOINT_SHIFT);
+                word = (word & !JOINT_BITS) | Self::brick_joint_bits(payload, &hdr, &m);
+                let dst = off + MESHLET_FLAGS_BYTE_OFF;
+                payload[dst..dst + 4].copy_from_slice(&word.to_le_bytes());
             }
+            flags.push(word);
         }
         (hdr.meshlets_off, flags)
     }
@@ -450,8 +477,7 @@ impl GeometryStreamingSystem {
         let mut root_meshlet_flags = Vec::with_capacity(nr);
         for (rp_idx, (fixup, mut payload)) in meta.root_pages.into_iter().enumerate() {
             let phys_slot = self.free_root_slots.pop().unwrap();
-            Self::stamp_asset_id(&mut payload, runtime_asset_id);
-            let (m_off, m_flags) = Self::extract_page_meshlet_flags(&payload);
+            let (m_off, m_flags) = Self::prepare_page(&mut payload, runtime_asset_id);
             root_phys_slots.push(phys_slot);
             root_fixups.push(fixup);
             root_meshlets_off.push(m_off);
@@ -1295,8 +1321,7 @@ impl GeometryStreamingSystem {
                 .retain(|&(b, off), _| !(b == stream_handle && off >= dst_off && off < slot_end));
 
             // Disk and in-memory pages must have the same runtime identity.
-            Self::stamp_asset_id(&mut ready.payload, aid);
-            let (m_off, m_flags) = Self::extract_page_meshlet_flags(&ready.payload);
+            let (m_off, m_flags) = Self::prepare_page(&mut ready.payload, aid);
             full_page_writes.insert((stream_handle, dst_off), ready.payload);
             avail_budget = avail_budget.saturating_sub(need);
 
@@ -1393,6 +1418,62 @@ mod tests {
     use engine_assets::{
         MeshFlags, bake_mesh_dag_bvh, pack_dag_into_pages, primitives, skin_foliage_mesh,
     };
+
+    #[test]
+    fn runtime_brick_mask_keeps_child_links_and_only_encodes_complete_ranges() {
+        let side = 0.0625;
+        let brick = |joint_idx, s| GpuVoxelBrick {
+            joint_idx,
+            origin_size: [0., 0., 0., s],
+            ..Default::default()
+        };
+        let bricks = [
+            brick(0, side),
+            brick(11, side),
+            brick(0, side),
+            brick(8, side),
+            brick(12, side),
+            brick(7, 2. * side),
+            brick(7, side),
+        ];
+        let original = (0xf73a << 16) | MESHLET_FLAG_VOXEL_BRICKS | MESHLET_FLAG_STREAMING_LEAF;
+        let mesh = |vertex_offset, vertex_count| GpuMeshlet {
+            vertex_offset,
+            vertex_count,
+            flags: original,
+            ..Default::default()
+        };
+        let meshes = [
+            mesh(0, 4),
+            mesh(2, 3),
+            mesh(5, 2),
+            mesh(6, 2),
+            GpuMeshlet {
+                flags: 0xffff_0000,
+                ..Default::default()
+            },
+        ];
+        let header = GpuGeomPageHeader {
+            cluster_count: meshes.len() as u32,
+            meshlets_off: size_of::<GpuGeomPageHeader>() as u32,
+            bricks_off: (size_of::<GpuGeomPageHeader>() + std::mem::size_of_val(&meshes)) as u32,
+            ..Default::default()
+        };
+        let mut data = bytemuck::bytes_of(&header).to_vec();
+        data.extend_from_slice(bytemuck::cast_slice(&meshes));
+        data.extend_from_slice(bytemuck::cast_slice(&bricks));
+        let (offset, flags) = GeometryStreamingSystem::prepare_page(&mut data, 91);
+        let expected = original | (((1 << 11) | (1 << 8) | 1) << DAG_BRICK_JOINT_SHIFT);
+        assert_eq!(flags, [expected, original, original, original, 0xffff_0000]);
+        let hdr: GpuGeomPageHeader = bytemuck::pod_read_unaligned(&data[..offset as usize]);
+        assert_eq!(hdr.runtime_asset_id, 91);
+        let first = offset as usize + MESHLET_FLAGS_BYTE_OFF;
+        assert_eq!(&data[first..first + 4], &expected.to_le_bytes());
+        assert_eq!(
+            GeometryStreamingSystem::prepare_page(&mut data, 19).1,
+            flags
+        );
+    }
 
     #[test]
     fn hints_are_page_scoped_and_do_not_pin_resident_pages() {

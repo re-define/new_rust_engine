@@ -40,7 +40,7 @@ void ms_main(
     out primitives ClusterPrimOut prims[124]
 ) {
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
-    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], 524288u);
+    uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], DAG_TRI_LIMIT);
     bool valid = slot < total;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;

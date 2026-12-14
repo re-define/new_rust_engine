@@ -48,6 +48,7 @@ struct Rules {
     walk_threshold: f32,
     run_threshold: f32,
     blend_s: f32,
+    max_blend_hip_speed_mps: Option<f32>,
     landing_s: f32,
     hit_threshold: f32,
     hit_s: f32,
@@ -178,6 +179,7 @@ pub struct GraphPlayer {
     hit_start: f32,
     hit_peak: f32,
     previous: Option<CompactPose>,
+    blend_duration: f32,
     clip_id: Option<u64>,
     previous_impact: bool,
     initialized: bool,
@@ -193,6 +195,7 @@ impl AnimationGraph {
         profile: Option<&crate::CharacterProfile>,
         clips: &[(std::ops::Range<usize>, String)],
         fps: f32,
+        registry: &crate::TraitRegistry,
     ) -> Result<Self> {
         let path = dir.join("pose-graphs/locomotion.json");
         let rules: Rules = if path.exists() {
@@ -209,6 +212,9 @@ impl AnimationGraph {
                     .iter()
                     .enumerate()
                     .all(|(i, n)| !rules.priority[..i].contains(n))
+                && rules
+                    .max_blend_hip_speed_mps
+                    .is_none_or(|v| v.is_finite() && v > 0.)
                 && rules.walk_threshold >= 0.
                 && rules.walk_threshold < rules.run_threshold
                 && [
@@ -229,7 +235,7 @@ impl AnimationGraph {
             }
             Err(e) => return Err(e.into()),
         };
-        let evaluation = crate::EvaluationGraph::compile(&json, clips)
+        let evaluation = crate::EvaluationGraph::compile(&json, clips, bones, registry)
             .with_context(|| format!("compile {}", program_path.display()))?;
         let mut variants = Vec::new();
         if let Some(profile) = profile {
@@ -346,6 +352,7 @@ impl GraphPlayer {
                 self.clip_id = signals.traversal.map(|p| p.clip_id);
             }
             self.state = next;
+            self.blend_duration = rules.blend_s;
             self.time = 0.;
             if self.initialized {
                 let source = self
@@ -388,11 +395,45 @@ impl GraphPlayer {
         self.previous.as_ref()
     }
 
+    /// Choose once at the transition edge. Smoothstep peaks at 1.5 times
+    /// the mean speed. This limits the contribution of the crossfade itself
+    /// without slowing either animation clock, the mover or authored contacts.
+    pub(crate) fn fit_transition(
+        &mut self,
+        bank: &MotionBank,
+        sample: Option<TraversalSample>,
+        locomotion: Option<Vec3>,
+    ) {
+        let (Some(previous), Some(speed)) = (
+            self.previous.as_ref(),
+            bank.graph.rules.max_blend_hip_speed_mps,
+        ) else {
+            return;
+        };
+        let target = sample
+            .and_then(|s| {
+                let clip = bank.graph.action(s.action, s.clip_id)?;
+                let index = s.frame.floor() as usize;
+                let next = (index + 1).min(clip.frames.len() - 1);
+                Some(
+                    clip.frames[index]
+                        .hip
+                        .lerp(clip.frames[next].hip, s.frame.fract()),
+                )
+            })
+            .or(locomotion);
+        if let Some(hip) = target {
+            self.blend_duration = self
+                .blend_duration
+                .max(1.5 * previous.hip.distance(hip) / speed);
+        }
+    }
+
     pub(crate) fn transition_weight(&self, bank: &MotionBank) -> f32 {
         if self.previous.is_none() {
             return 1.;
         }
-        let u = (self.time / bank.graph.rules.blend_s).clamp(0., 1.);
+        let u = (self.time / self.blend_duration.max(bank.graph.rules.blend_s)).clamp(0., 1.);
         u * u * (3. - 2. * u)
     }
 
@@ -457,6 +498,43 @@ impl GraphPlayer {
 mod tests {
     use super::*;
     use AnimState::*;
+
+    #[test]
+    fn transition_duration_is_frozen_at_entry_and_scales_with_pose_distance() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion");
+        let bank = MotionBank::load_from_dir(&dir).unwrap();
+        let mut player = GraphPlayer::default();
+        let mut pose = CompactPose::identity(1);
+        let idle = PhysicsAnimFeedback {
+            grounded: true,
+            ..Default::default()
+        };
+        let run = PhysicsAnimFeedback {
+            velocity: Vec3::Z * 4.,
+            ..idle
+        };
+        player.advance(&bank, &idle, 0., &pose);
+        pose.hip = Vec3::Y * -0.65;
+        assert!(player.advance(&bank, &run, 0., &pose));
+        player.fit_transition(&bank, None, Some(Vec3::Y * -0.05));
+        assert_eq!(player.transition_weight(&bank), 0.);
+        let speed = bank.graph.rules.max_blend_hip_speed_mps.unwrap();
+        let duration = player.blend_duration;
+        assert!(duration > bank.graph.rules.blend_s);
+        for fps in [30., 60., 120., 144.] {
+            let mut last = 0.;
+            for i in 0..=(fps * duration).ceil() as u32 {
+                player.time = i as f32 / fps;
+                let w = player.transition_weight(&bank);
+                assert!(w >= last && (w - last) * 0.6 * fps <= speed + 1e-4);
+                last = w;
+            }
+            assert_eq!(last, 1.);
+        }
+        assert!(player.advance(&bank, &idle, 0., &pose));
+        player.fit_transition(&bank, None, Some(pose.hip + Vec3::X * 0.01));
+        assert_eq!(player.blend_duration, bank.graph.rules.blend_s);
+    }
 
     #[test]
     fn invalid_traversal_tracks_fail_before_movement() {

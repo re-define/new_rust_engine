@@ -51,7 +51,11 @@ fn main() {
         engine_uaf::GraphPlayer,
         engine_uaf::MotionPose,
         engine_uaf::PhysicsAnimFeedback,
-        engine_uaf::EvaluationStats
+        engine_uaf::EvaluationStats,
+        engine_uaf::UpdateStats,
+        engine_uaf::PoseHistory,
+        engine_uaf::AnimationNotify,
+        engine_runtime::AnimationEvents
     );
     show!(
         engine_physics::PhysicsBodySpawn,
@@ -74,6 +78,8 @@ fn main() {
         engine_render_core::GpuPrevModel,
         engine_render_core::GpuLight,
         engine_render_core::GpuMaterial,
+        engine_render_core::GpuCamera,
+        engine_render_core::DagTraversalStats,
         engine_render_core::GpuVertex,
         engine_render_core::GpuSkinVertex,
         engine_render_core::GpuMeshTableEntry,

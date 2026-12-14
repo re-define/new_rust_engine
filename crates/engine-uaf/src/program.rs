@@ -1,90 +1,25 @@
-//! A shared, validated graph and a worker-local pose program. Names and clip
-//! references are resolved only at load time. Each instance owns its clocks.
+//! Shared graph, actor-local update state and worker-local, read-only-in-time pose VM.
+mod compiler;
+mod registry;
+mod timeline;
+mod update;
 use crate::{
-    AnimState, AnimTrait, CompactPose, FootIkTrait, TraitStack, UafEvalContext, UafInstance,
-    UpperBodyOverlayTrait, graph::TraversalSample, traits::sample_pose,
+    AnimState, AnimTrait, CompactPose, FootIkTrait, PoseStage, TraitStack, UafEvalContext,
+    UafInstance, UpperBodyOverlayTrait, graph::TraversalSample, traits::sample_pose,
 };
-use anyhow::{Context, Result, ensure};
 use engine_mover::RootMotionDelta;
+pub use registry::{PoseTrait, TraitRegistry, TraitUpdate};
 use serde::Deserialize;
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{ops::Range, sync::Arc};
+pub use timeline::{AnimationNotify, NotifyKind};
 
 const MAX_NODES: usize = u64::BITS as usize;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Description {
-    root: String,
-    nodes: Vec<NamedNode>,
-}
-
-#[derive(Deserialize)]
-struct NamedNode {
-    id: String,
-    #[serde(flatten)]
-    op: Definition,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Definition {
-    MotionMatch,
-    Previous,
-    Sequence {
-        clip: String,
-        #[serde(default = "unit_rate")]
-        rate: f32,
-    },
-    Inertialize {
-        input: String,
-    },
-    FootIk {
-        input: String,
-    },
-    UpperBody {
-        input: String,
-    },
-    Traversal {
-        input: String,
-    },
-    DoubleJump {
-        input: String,
-    },
-    Hit {
-        input: String,
-    },
-    Blend {
-        a: String,
-        b: String,
-        weight: Weight,
-        #[serde(default)]
-        mask: Mask,
-    },
-}
-
-#[derive(Clone, Copy, Default, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum Mask {
-    #[default]
-    FullBody,
-    UpperBody,
-}
-
-fn unit_rate() -> f32 {
-    1.
-}
-
 #[derive(Clone, Copy, Deserialize)]
 #[serde(untagged)]
 enum Weight {
     Fixed(f32),
     Bound(Signal),
 }
-
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Signal {
@@ -92,168 +27,85 @@ enum Signal {
     Hit,
     Overlay,
 }
-
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mask {
+    FullBody,
+    UpperBody,
+    Named(usize),
+}
+struct CompiledMask {
+    hip: f32,
+    weights: Vec<f32>,
+}
+struct Layer {
+    input: usize,
+    weight: Weight,
+    mask: Mask,
+}
 #[derive(Clone, Copy)]
 enum Op {
     MotionMatch,
     Previous,
-    Sequence {
-        clock: usize,
-        start: usize,
-        len: usize,
-        rate: f32,
-    },
+    Reference,
+    Sequence(usize),
     Inertialize(usize),
     FootIk(usize),
     UpperBody(usize),
     Traversal(usize),
     DoubleJump(usize),
     Hit(usize),
-    Blend(usize, usize, Weight, Mask),
+    Decorate(usize),
+    Blend {
+        base: usize,
+        start: usize,
+        end: usize,
+    },
 }
-
 struct Node {
-    name: String,
+    name: Arc<str>,
     op: Op,
     cache: Option<usize>,
+    decorators: Range<usize>,
 }
 
-/// Shared by all instances of one motion bank. Handles index the declaration
-/// order, so a debugger can decode the relevance bitset without hashing names.
+/// Shared by every actor using this bank. The topological order is parent first.
 pub struct EvaluationGraph {
     id: u64,
     nodes: Vec<Node>,
     root: usize,
-    clocks: usize,
+    order: Vec<usize>,
+    layers: Vec<Layer>,
+    masks: Vec<CompiledMask>,
+    sequences: Vec<timeline::Sequence>,
+    groups: Vec<timeline::Group>,
+    bindings: Arc<[registry::Binding]>,
+    state_size: usize,
+    matching: u64,
+    feet: u64,
+    inertial: u64,
+    footsteps: Option<(usize, [Arc<str>; 2])>,
+    pub history: PoseStage,
 }
-
 impl EvaluationGraph {
-    pub(crate) fn changed_since(&self, stats: &EvaluationStats) -> bool {
-        self.id != stats.graph_id
-    }
-
-    pub(crate) fn compile(json: &[u8], clips: &[(Range<usize>, String)]) -> Result<Self> {
-        let description: Description = serde_json::from_slice(json)?;
-        let n = description.nodes.len();
-        ensure!(
-            (1..=MAX_NODES).contains(&n),
-            "pose graph needs 1..={MAX_NODES} nodes"
-        );
-        let mut handles = HashMap::with_capacity(n);
-        for (index, node) in description.nodes.iter().enumerate() {
-            ensure!(
-                !node.id.trim().is_empty() && handles.insert(node.id.as_str(), index).is_none(),
-                "empty or duplicate pose node '{}'",
-                node.id
-            );
-        }
-        let root = *handles
-            .get(description.root.as_str())
-            .context("unknown pose graph root")?;
-        let mut nodes = Vec::with_capacity(n);
-        let mut edges = vec![Vec::new(); n];
-        let mut parents = vec![0usize; n];
-        let mut clocks = 0;
-        for (index, node) in description.nodes.iter().enumerate() {
-            let mut child = |name: &str| -> Result<usize> {
-                let id = *handles
-                    .get(name)
-                    .with_context(|| format!("{} references missing input {name}", node.id))?;
-                edges[index].push(id);
-                parents[id] += 1;
-                Ok(id)
-            };
-            use Definition::*;
-            let op = match &node.op {
-                MotionMatch => Op::MotionMatch,
-                Previous => Op::Previous,
-                Sequence { clip, rate } => {
-                    ensure!(
-                        rate.is_finite() && *rate > 0.,
-                        "invalid playback rate for {}",
-                        node.id
-                    );
-                    let (range, _) = clips
-                        .iter()
-                        .find(|(r, name)| name == clip && !r.is_empty())
-                        .with_context(|| format!("{} references unknown clip {clip}", node.id))?;
-                    let clock = clocks;
-                    clocks += 1;
-                    Op::Sequence {
-                        clock,
-                        start: range.start,
-                        len: range.len(),
-                        rate: *rate,
-                    }
-                }
-                Inertialize { input } => Op::Inertialize(child(input)?),
-                FootIk { input } => Op::FootIk(child(input)?),
-                UpperBody { input } => Op::UpperBody(child(input)?),
-                Traversal { input } => Op::Traversal(child(input)?),
-                DoubleJump { input } => Op::DoubleJump(child(input)?),
-                Hit { input } => Op::Hit(child(input)?),
-                Blend { a, b, weight, mask } => {
-                    if let Weight::Fixed(w) = weight {
-                        ensure!((0.0..=1.0).contains(w), "invalid weight for {}", node.id);
-                    }
-                    Op::Blend(child(a)?, child(b)?, *weight, *mask)
-                }
-            };
-            nodes.push(Node {
-                name: node.id.clone(),
-                op,
-                cache: None,
-            });
-        }
-        fn visit(i: usize, nodes: &[Node], edges: &[Vec<usize>], state: &mut [u8]) -> Result<()> {
-            ensure!(state[i] != 1, "pose cycle at {}", nodes[i].name);
-            if state[i] == 0 {
-                state[i] = 1;
-                for &next in &edges[i] {
-                    visit(next, nodes, edges, state)?;
-                }
-                state[i] = 2;
-            }
-            Ok(())
-        }
-        let mut state = vec![0; n];
-        visit(root, &nodes, &edges, &mut state)?;
-        let mut next_cache = 0;
-        let mut feet = false;
-        for (i, node) in nodes.iter_mut().enumerate() {
-            ensure!(state[i] == 2, "unreachable pose node {}", node.name);
-            // Locks are actor state, and must have a single writer even with fan-out.
-            if matches!(node.op, Op::FootIk(_)) {
-                ensure!(!feet, "use one shared foot_ik node per actor");
-                feet = true;
-            }
-            if parents[i] > 1 {
-                node.cache = Some(next_cache);
-                next_cache += 1;
-            }
-        }
-        static NEXT_GRAPH: AtomicU64 = AtomicU64::new(1);
-        Ok(Self {
-            id: NEXT_GRAPH.fetch_add(1, Ordering::Relaxed),
-            nodes,
-            root,
-            clocks,
-        })
-    }
-
     pub fn active_nodes(&self, mask: u64) -> impl Iterator<Item = &str> {
         self.nodes
             .iter()
             .enumerate()
-            .filter_map(move |(i, n)| (mask & (1 << i) != 0).then_some(n.name.as_str()))
+            .filter_map(move |(i, n)| (mask & (1 << i) != 0).then_some(n.name.as_ref()))
     }
 }
 
-/// Counters for the most recent pose evaluation, including the active branch
-/// and rising edges since the previous evaluation of this actor.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateStats {
+    pub revision: u64,
+    pub active: u64,
+    pub newly_relevant: u64,
+    pub deactivated: u64,
+    pub locomotion_background: bool,
+    pub notifies: usize,
+}
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvaluationStats {
-    graph_id: u64,
     pub revision: u64,
     pub active: u64,
     pub newly_relevant: u64,
@@ -263,10 +115,70 @@ pub struct EvaluationStats {
     pub blend_depth: usize,
 }
 
+#[derive(Clone, Copy, Default, Debug)]
+struct Signals {
+    transition: f32,
+    hit: f32,
+    overlay: bool,
+    grounded: bool,
+    traversal: Option<TraversalSample>,
+    inertializing: bool,
+}
+impl Signals {
+    fn weight(&self, w: Weight) -> f32 {
+        match w {
+            Weight::Fixed(w) => w,
+            Weight::Bound(Signal::Transition) => self.transition,
+            Weight::Bound(Signal::Hit) => self.hit,
+            Weight::Bound(Signal::Overlay) => {
+                if self.overlay {
+                    1.
+                } else {
+                    0.
+                }
+            }
+        }
+    }
+    /// Every full-strength full-body layer hides everything below it.
+    fn visible_layers<'a>(&self, base: usize, layers: &'a [Layer]) -> (usize, &'a [Layer]) {
+        if let Some(i) = layers
+            .iter()
+            .rposition(|l| l.mask == Mask::FullBody && self.weight(l.weight) >= 1.)
+        {
+            (layers[i].input, &layers[i + 1..])
+        } else {
+            (base, layers)
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub(crate) struct ProgramState {
+    graph_id: u64,
+    evaluated: u64,
+    signals: Signals,
+    clocks: timeline::Clocks,
+    memory: registry::TraitMemory,
+}
+
+impl UafInstance {
+    /// Events belong to the last Update, including updates without pose evaluation.
+    pub fn notifies(&self) -> &[AnimationNotify] {
+        &self.program.clocks.events
+    }
+    pub fn dropped_notifies(&self) -> u64 {
+        self.program.clocks.dropped
+    }
+    pub fn sequence_frame(&self, clock: usize) -> Option<f64> {
+        self.program.clocks.frames.get(clock).copied()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Task {
     MotionMatch,
     Previous,
+    Reference,
     Sequence(usize, usize, f32),
     Traversal(TraversalSample),
     Inertialize,
@@ -276,30 +188,23 @@ enum Task {
     Hit,
     Push,
     Blend(f32, Mask),
+    Decorator(usize),
     Cache(usize),
     Restore(usize),
 }
-
 #[derive(Default)]
 pub(crate) struct EvaluationVm {
     tasks: Vec<Task>,
     stack: Vec<CompactPose>,
     cache: Vec<CompactPose>,
 }
-
-struct Traversal<'a, 'b> {
+struct Traversal<'a> {
     graph: &'a EvaluationGraph,
-    ctx: &'a UafEvalContext<'b>,
-    instance: &'a mut UafInstance,
+    instance: &'a UafInstance,
     tasks: &'a mut Vec<Task>,
     stats: EvaluationStats,
-    inertializing: bool,
-    foot_ik: bool,
 }
-
-impl Traversal<'_, '_> {
-    // Depth is bounded by the validated graph. A shared child is emitted once
-    // even if several active branches consume the result.
+impl Traversal<'_> {
     fn emit(&mut self, id: usize, depth: usize) {
         let node = &self.graph.nodes[id];
         let bit = 1u64 << id;
@@ -311,86 +216,64 @@ impl Traversal<'_, '_> {
             return;
         }
         self.stats.active |= bit;
-        let entering = self.instance.last_evaluation.active & bit == 0;
-        if entering {
-            self.stats.newly_relevant |= bit;
-        }
+        let signals = self.instance.program.signals;
         match node.op {
             Op::MotionMatch => self.tasks.push(Task::MotionMatch),
             Op::Previous => self.tasks.push(Task::Previous),
-            Op::Sequence {
-                clock,
-                start,
-                len,
-                rate,
-            } => {
-                let t = &mut self.instance.sequence_frames[clock];
-                *t = if entering {
-                    0.
-                } else {
-                    (*t + self.ctx.dt * self.ctx.bank.fps * rate).rem_euclid(len as f32)
-                };
-                let a = (t.floor() as usize).min(len - 1);
-                self.tasks
-                    .push(Task::Sequence(start + a, start + (a + 1) % len, t.fract()));
+            Op::Reference => self.tasks.push(Task::Reference),
+            Op::Sequence(clock) => {
+                let seq = &self.graph.sequences[clock];
+                let t = self.instance.program.clocks.frames[clock];
+                let a = (t.floor() as usize).min(seq.len - 1);
+                self.tasks.push(Task::Sequence(
+                    seq.start + a,
+                    seq.start + (a + 1) % seq.len,
+                    t.fract() as f32,
+                ));
             }
             Op::Traversal(input) => {
-                if let Some(sample) = self
-                    .instance
-                    .graph
-                    .traversal_sample(self.ctx.bank, &self.ctx.physics)
-                {
+                if let Some(sample) = signals.traversal {
                     self.tasks.push(Task::Traversal(sample));
                 } else {
                     self.emit(input, depth);
                 }
             }
-            Op::Blend(a, b, weight, mask) => {
-                let w = match weight {
-                    Weight::Fixed(v) => v,
-                    Weight::Bound(Signal::Transition) => {
-                        self.instance.graph.transition_weight(self.ctx.bank)
+            Op::Blend { base, start, end } => {
+                let (input, layers) = signals.visible_layers(base, &self.graph.layers[start..end]);
+                self.emit(input, depth);
+                for layer in layers {
+                    let weight = signals.weight(layer.weight);
+                    if weight <= 0. {
+                        continue;
                     }
-                    Weight::Bound(Signal::Hit) => self.instance.graph.hit_weight,
-                    Weight::Bound(Signal::Overlay) => {
-                        if self.instance.upper_body_overlay {
-                            1.
-                        } else {
-                            0.
-                        }
-                    }
-                };
-                if a == b || w <= 0. {
-                    self.emit(a, depth);
-                } else if w >= 1. && mask == Mask::FullBody {
-                    self.emit(b, depth);
-                } else {
-                    self.emit(a, depth);
                     self.tasks.push(Task::Push);
                     self.stats.blend_depth = self.stats.blend_depth.max(depth + 1);
-                    self.emit(b, depth + 1);
-                    self.tasks.push(Task::Blend(w, mask));
+                    self.emit(layer.input, depth + 1);
+                    self.tasks.push(Task::Blend(weight, layer.mask));
                 }
             }
+            Op::Decorate(input) => self.emit(input, depth),
             op => {
                 let (input, task, enabled) = match op {
-                    Op::Inertialize(i) => (i, Task::Inertialize, self.inertializing),
-                    Op::FootIk(i) => (i, Task::FootIk, self.ctx.physics.grounded),
-                    Op::UpperBody(i) => (i, Task::UpperBody, self.instance.upper_body_overlay),
+                    Op::Inertialize(i) => (i, Task::Inertialize, signals.inertializing),
+                    Op::FootIk(i) => (i, Task::FootIk, signals.grounded),
+                    Op::UpperBody(i) => (i, Task::UpperBody, signals.overlay),
                     Op::DoubleJump(i) => (
                         i,
                         Task::DoubleJump,
                         self.instance.graph.state == AnimState::DoubleJump,
                     ),
-                    Op::Hit(i) => (i, Task::Hit, self.instance.graph.hit_weight > 0.),
+                    Op::Hit(i) => (i, Task::Hit, signals.hit > 0.),
                     _ => unreachable!(),
                 };
                 self.emit(input, depth);
                 if enabled {
-                    self.foot_ik |= matches!(task, Task::FootIk);
                     self.tasks.push(task);
                 }
             }
+        }
+        for i in node.decorators.clone() {
+            self.tasks.push(Task::Decorator(i));
         }
         if let Some(slot) = node.cache {
             self.tasks.push(Task::Cache(slot));
@@ -414,41 +297,23 @@ impl EvaluationVm {
         ctx: &UafEvalContext,
         inst: &mut UafInstance,
     ) -> RootMotionDelta {
-        let mut root = RootMotionDelta::default();
-        // Keep the locomotion clock warm for the exit blend. Traversal root
-        // motion was already extracted, warped and resolved by the fixed steps.
-        stack.matching.advance(ctx, inst, &mut root);
-        if ctx.physics.traversal.is_some()
-            || ctx.physics.traversal_root.translation != glam::Vec3::ZERO
-        {
-            root = ctx.physics.traversal_root;
-        } else {
-            stack.warping.evaluate(ctx, inst, &mut root);
-        }
-        let inertializing = stack.inertialization.advance(ctx.dt, inst);
         let graph = &ctx.bank.graph.evaluation;
-        if graph.changed_since(&inst.last_evaluation) {
-            inst.last_evaluation.active = 0;
-            inst.sequence_frames.clear();
+        if inst.program.graph_id != graph.id || inst.program.evaluated == inst.last_update.revision
+        {
+            return inst.last_root_motion;
         }
-        inst.sequence_frames.resize(graph.clocks, 0.);
+        let mut root = inst.last_root_motion;
         self.tasks.clear();
         let mut traversal = Traversal {
             graph,
-            ctx,
             instance: inst,
             tasks: &mut self.tasks,
             stats: EvaluationStats::default(),
-            inertializing,
-            foot_ik: false,
         };
         traversal.emit(graph.root, 0);
-        if !traversal.foot_ik {
-            traversal.instance.foot_lock_world = [None; 2];
-            traversal.instance.foot_lock_blend = [0.; 2];
-        }
         let mut stats = traversal.stats;
-        stats.graph_id = graph.id;
+        debug_assert_eq!(stats.active, inst.last_update.active);
+        stats.newly_relevant = inst.last_update.newly_relevant;
         stats.revision = inst.last_evaluation.revision.wrapping_add(1);
         stats.task_count = self.tasks.len();
         inst.begin_pose(ctx.dt);
@@ -460,9 +325,12 @@ impl EvaluationVm {
                     inst.sample_current(ctx.bank);
                     stats.samples += 1;
                 }
-                Task::Previous => {
-                    inst.current_pose
-                        .copy_from(inst.graph.frozen_pose().unwrap_or(&inst.prev_pose));
+                Task::Previous => inst
+                    .current_pose
+                    .copy_from(inst.graph.frozen_pose().unwrap_or(&inst.prev_pose)),
+                Task::Reference => {
+                    inst.current_pose.hip = glam::Vec3::ZERO;
+                    inst.current_pose.rotations.fill(glam::Quat::IDENTITY);
                 }
                 Task::Traversal(sample) => {
                     ctx.bank.graph.sample_action(sample, &mut inst.current_pose);
@@ -477,6 +345,14 @@ impl EvaluationVm {
                 Task::UpperBody => UpperBodyOverlayTrait.evaluate(ctx, inst, &mut root),
                 Task::DoubleJump => inst.graph.double_jump(ctx.bank, &mut inst.current_pose),
                 Task::Hit => inst.graph.apply_hit(ctx.bank, &mut inst.current_pose),
+                Task::Decorator(i) => {
+                    let binding = &graph.bindings[i];
+                    binding.implementation.evaluate(
+                        ctx,
+                        &inst.program.memory.values[binding.state.clone()],
+                        &mut inst.current_pose,
+                    );
+                }
                 Task::Push => {
                     let slot = pose_slot(&mut self.stack, depth, bones);
                     std::mem::swap(slot, &mut inst.current_pose);
@@ -486,20 +362,14 @@ impl EvaluationVm {
                     depth -= 1;
                     let a = &self.stack[depth];
                     let b = &mut inst.current_pose;
-                    let weights = match mask {
-                        Mask::FullBody => {
-                            b.hip = a.hip.lerp(b.hip, w);
-                            None
-                        }
-                        Mask::UpperBody => {
-                            // Even at full overlay strength the base owns the hips and legs.
-                            b.hip = a.hip;
-                            Some(&ctx.bank.upper_body_mask.weights)
-                        }
+                    let (hip, weights) = match mask {
+                        Mask::FullBody => (1., None),
+                        Mask::UpperBody => (0., Some(&ctx.bank.upper_body_mask.weights)),
+                        Mask::Named(i) => (graph.masks[i].hip, Some(&graph.masks[i].weights)),
                     };
+                    b.hip = a.hip.lerp(b.hip, w * hip);
                     for (i, (from, to)) in a.rotations.iter().zip(&mut b.rotations).enumerate() {
-                        let alpha = weights
-                            .map_or(w, |m| w * m.get(i).copied().unwrap_or(0.).clamp(0., 1.));
+                        let alpha = weights.map_or(w, |m| w * m[i]);
                         *to = if alpha <= 0. {
                             *from
                         } else {
@@ -515,7 +385,7 @@ impl EvaluationVm {
         }
         debug_assert_eq!(depth, 0);
         inst.last_evaluation = stats;
-        inst.last_root_motion = root;
+        inst.program.evaluated = inst.last_update.revision;
         root
     }
 }

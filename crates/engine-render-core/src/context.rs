@@ -57,12 +57,49 @@ pub struct RenderOptions {
     pub particles: ParticleMode,
     pub pcg: PcgMode,
 }
+/// Runtime controls for testing culling and routing on the same scene and device.
+/// Zero thresholds route that primitive type through the hardware path.
+#[derive(Clone, Copy, Debug)]
+pub struct GeometryTuning {
+    pub instance_hierarchy: bool,
+    pub instance_hiz: bool,
+    pub node_hiz: bool,
+    pub cluster_hiz: bool,
+    /// Number of workgroups targeted before switching from two levels to one.
+    pub expansion_groups: u32,
+    pub software_triangle_px: f32,
+    pub software_brick_px: f32,
+}
+impl Default for GeometryTuning {
+    fn default() -> Self {
+        Self {
+            instance_hierarchy: true,
+            instance_hiz: true,
+            node_hiz: true,
+            cluster_hiz: true,
+            expansion_groups: 256,
+            software_triangle_px: 16.,
+            software_brick_px: 14.,
+        }
+    }
+}
+impl GeometryTuning {
+    pub(crate) fn bits(self) -> u32 {
+        u32::from(self.instance_hierarchy)
+            | u32::from(self.instance_hiz) << 1
+            | u32::from(self.node_hiz) << 2
+            | u32::from(self.cluster_hiz) << 3
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct RenderConfig {
+    pub geometry: GeometryTuning,
     pub options: RenderOptions,
     pub enable_shadows: bool,
     /// Build diagnostic nodes, edges and queue assignments only for selected frames.
     pub capture_graph: bool,
+    /// Include raw visibility words in synchronous frame readback for culling audits.
+    pub capture_visibility: bool,
     pub page_budgets: crate::PageBudgets,
     pub denoise_mode: DenoiseMode,
     pub enable_taa: bool,
@@ -96,7 +133,9 @@ impl Default for RenderConfig {
     fn default() -> Self {
         Self {
             enable_shadows: true,
+            geometry: Default::default(),
             capture_graph: false,
+            capture_visibility: false,
             options: Default::default(),
             page_budgets: crate::PageBudgets::default(),
             denoise_mode: DenoiseMode::RelaxAtrous,

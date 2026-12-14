@@ -104,7 +104,9 @@ pub struct UafInstance {
     pub last_kd_evaluated: usize,
     pub palette: Vec<Mat4>,
     pub last_evaluation: EvaluationStats,
-    pub(crate) sequence_frames: Vec<f32>,
+    pub last_update: crate::UpdateStats,
+    pub history: crate::PoseHistory,
+    pub(crate) program: crate::program::ProgramState,
     cadence: PoseCadence,
 }
 
@@ -147,7 +149,9 @@ impl UafInstance {
             last_kd_evaluated: 0,
             palette: Vec::new(),
             last_evaluation: EvaluationStats::default(),
-            sequence_frames: Vec::new(),
+            last_update: Default::default(),
+            history: Default::default(),
+            program: Default::default(),
             cadence: PoseCadence::default(),
         }
     }
@@ -291,9 +295,17 @@ impl MotionMatchingTrait {
         safe_windows[0].start
     }
 
-    fn build_query_feature(bank: &MotionBank, ctx: &UafEvalContext, cur_idx: usize) -> Feature24 {
+    fn build_query_feature(
+        bank: &MotionBank,
+        ctx: &UafEvalContext,
+        cur_idx: usize,
+        inst: &UafInstance,
+    ) -> Feature24 {
         let cur_pose = &bank.poses[cur_idx.min(bank.poses.len() - 1)];
         let mut query: Feature24 = cur_pose.features;
+        if let Some(feet) = inst.history.foot_features(inst.mirrored) {
+            query[12..].copy_from_slice(&feet);
+        }
         for (k, pt) in ctx.trajectory.points.iter().enumerate() {
             query[k * 4] = pt.local_offset.x;
             query[k * 4 + 1] = pt.local_offset.z;
@@ -313,7 +325,7 @@ impl MotionMatchingTrait {
         exclude_near: Option<usize>,
     ) -> usize {
         let cur_idx = inst.current_sample.min(bank.poses.len().saturating_sub(1));
-        let query = Self::build_query_feature(bank, ctx, cur_idx);
+        let query = Self::build_query_feature(bank, ctx, cur_idx, inst);
         if let Some(tree) = bank.kd_tree.as_ref() {
             let hit = tree.query_filtered(
                 &query,
@@ -349,6 +361,20 @@ impl AnimTrait for MotionMatchingTrait {
 }
 
 impl MotionMatchingTrait {
+    pub(crate) fn background(&self, ctx: &UafEvalContext, inst: &mut UafInstance) {
+        inst.clip_time_s += ctx.dt;
+        inst.time_since_last_jump_s += ctx.dt;
+        inst.search_cooldown_s -= ctx.dt;
+        if ctx.bank.poses.is_empty() {
+            return;
+        }
+        let clip = ctx.bank.clip_range_of(inst.current_sample);
+        let time = (inst.current_sample - clip.start) as f32
+            + inst.sample_fraction
+            + ctx.dt * ctx.bank.fps * inst.playback_speed.clamp(0.45, 1.85);
+        inst.current_sample = clip.start + (time.floor() as usize % clip.len());
+        inst.sample_fraction = time.fract();
+    }
     pub(crate) fn advance(
         &self,
         ctx: &UafEvalContext,
@@ -418,7 +444,7 @@ impl MotionMatchingTrait {
             // 3. Free-form 24D->6D PCA KD-Tree Motion Matching with PoseReselectHistory
             inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.0);
             let cur_idx = inst.current_sample.min(bank.poses.len() - 1);
-            let query = Self::build_query_feature(bank, ctx, cur_idx);
+            let query = Self::build_query_feature(bank, ctx, cur_idx, inst);
             if let Some(tree) = bank.kd_tree.as_ref() {
                 let hit = tree.query_filtered(
                     &query,
@@ -643,6 +669,21 @@ impl AnimTrait for MotionWarpingStackTrait {
 pub struct FootIkTrait;
 
 impl FootIkTrait {
+    pub(crate) fn update_locks(ctx: &UafEvalContext, inst: &mut UafInstance, planted: [bool; 2]) {
+        for (foot_i, is_planted) in planted.into_iter().enumerate() {
+            if is_planted {
+                inst.foot_lock_world[foot_i].get_or_insert(ctx.world_pos);
+                inst.foot_lock_blend[foot_i] =
+                    (inst.foot_lock_blend[foot_i] + ctx.dt * 12.0).min(1.0);
+            } else {
+                inst.foot_lock_blend[foot_i] =
+                    (inst.foot_lock_blend[foot_i] - ctx.dt * 10.0).max(0.0);
+                if inst.foot_lock_blend[foot_i] <= 0.01 {
+                    inst.foot_lock_world[foot_i] = None;
+                }
+            }
+        }
+    }
     /// Law-of-cosines analytic 2-bone knee flexion delta for target leg extension `reach` vs `upper_len + lower_len`.
     #[inline]
     pub fn solve_two_bone_knee_delta(
@@ -678,8 +719,6 @@ impl AnimTrait for FootIkTrait {
         _out_root_motion: &mut RootMotionDelta,
     ) {
         if !ctx.physics.grounded {
-            inst.foot_lock_world = [None; 2];
-            inst.foot_lock_blend = [0.; 2];
             return;
         }
         // The graph drives both chest recoil and knee compression with the
@@ -689,32 +728,10 @@ impl AnimTrait for FootIkTrait {
         let up = ctx.mesh_to_world.inverse() * Vec3::Y;
         inst.current_pose.hip += up * (ground_off - crouch);
 
-        // Track `planted` foot locks `[right, left]` from MotionPose and apply analytic 2-Bone Leg IK!
-        let cur_idx = inst
-            .current_sample
-            .min(ctx.bank.poses.len().saturating_sub(1));
-        let planted = ctx
-            .bank
-            .poses
-            .get(cur_idx)
-            .map(|p| p.planted)
-            .unwrap_or([false, false]);
         let [r_thigh, r_knee, l_thigh, l_knee] = ctx.bank.leg_ik_bones;
         let leg_pairs = [(0usize, r_thigh, r_knee), (1usize, l_thigh, l_knee)];
 
         for (foot_i, thigh_opt, knee_opt) in leg_pairs {
-            if planted[foot_i] && ctx.physics.grounded {
-                inst.foot_lock_world[foot_i].get_or_insert(ctx.world_pos);
-                inst.foot_lock_blend[foot_i] =
-                    (inst.foot_lock_blend[foot_i] + ctx.dt * 12.0).min(1.0);
-            } else {
-                inst.foot_lock_blend[foot_i] =
-                    (inst.foot_lock_blend[foot_i] - ctx.dt * 10.0).max(0.0);
-                if inst.foot_lock_blend[foot_i] <= 0.01 {
-                    inst.foot_lock_world[foot_i] = None;
-                }
-            }
-
             let lock_w = inst.foot_lock_blend[foot_i];
             let lock_drift = inst.foot_lock_world[foot_i]
                 .map(|anchor| ((anchor - ctx.world_pos).length() as f32).min(0.22) * 0.35)
@@ -797,15 +814,12 @@ impl TraitStack {
 
     /// Advance state and events once per simulation frame, even at reduced pose rates.
     pub fn update(&self, ctx: &UafEvalContext, inst: &mut UafInstance) -> bool {
-        let transition = inst
-            .graph
-            .advance(ctx.bank, &ctx.physics, ctx.dt, &inst.current_pose);
-        transition
-            || ctx
-                .bank
-                .graph
-                .evaluation()
-                .changed_since(&inst.last_evaluation)
+        ctx.bank.graph.evaluation().update(self, ctx, inst)
+    }
+
+    pub fn tick(&self, ctx: &UafEvalContext, inst: &mut UafInstance) -> RootMotionDelta {
+        self.update(ctx, inst);
+        self.evaluate(ctx, inst)
     }
 
     /// Evaluate an updated instance. Repeated calls do not re-run graph transitions.
@@ -938,6 +952,9 @@ pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize 
             for task in batch.iter_mut() {
                 let inst = &mut task.instance;
                 let count = task.skeleton.joint_names.len();
+                if inst.palette.len() != count {
+                    inst.history.clear();
+                }
                 let was_hit = inst.graph.hit_weight > 0.;
                 let changed = task.stack.update(&task.ctx, inst);
                 // A one-shot refresh must not change the configured interval:
@@ -974,6 +991,11 @@ pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize 
                 global.resize(count, Mat4::IDENTITY);
                 inst.palette.resize(count, Mat4::IDENTITY);
                 forward_kinematics(task.skeleton, task.binding, pose, global);
+                let stage = task.ctx.bank.graph.evaluation().history;
+                let mount = task.ctx.world_rot.inverse() * task.ctx.mesh_to_world;
+                if stage == crate::PoseStage::Evaluated {
+                    inst.history.record(stage, task.ctx.dt, mount, task.binding, global);
+                }
                 inst.contacts = match (&task.ctx.physics.traversal, &task.binding.full_body) {
                     (Some(action), Some(rig)) => {
                         let weights = task.ctx.bank.graph.contact_weights(action);
@@ -981,6 +1003,9 @@ pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize 
                     }
                     _ => Default::default(),
                 };
+                if stage != crate::PoseStage::Evaluated {
+                    inst.history.record(stage, task.ctx.dt, mount, task.binding, global);
+                }
                 skin_palette(task.skeleton, global, &mut inst.palette);
             }
         });
@@ -1069,7 +1094,7 @@ mod tests {
             bank: &bank,
             leg_bone_lengths: [[0.42, 0.42]; 2],
         };
-        let rm = stack.evaluate(&ctx, &mut inst);
+        let rm = stack.tick(&ctx, &mut inst);
         assert!(rm.translation.y > 0.0);
         assert!(rm.translation.z > 0.0);
     }
@@ -1123,7 +1148,7 @@ mod tests {
                         bank: &bank,
                         leg_bone_lengths: [[0.42, 0.42]; 2],
                     };
-                    stack.evaluate(&ctx, &mut inst);
+                    stack.tick(&ctx, &mut inst);
                     recent_window.push(inst.current_sample);
                     if tick >= 120 {
                         let rk_idx = bank.leg_ik_bones[1].expect("right knee bone");

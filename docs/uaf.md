@@ -28,12 +28,12 @@
 | `AG/Factory/AnimNextSimpleAnimGraphBuilder.cpp` 第 102–187 行，`AG/TraitCore/TraitWriter.cpp` | 先构造模板、注册节点句柄，再写节点数据和链接 | 读取 JSON 后一次性绑定名称、输入索引和片段范围。执行过程中不按字符串寻找节点 |
 | `AG/Graph/AnimNextGraphInstance.cpp`，`AllocateGraphInternal`、`Release` | 共享图定义与实例变量有各自的生命周期 | `MotionBank` 共享图，`UafInstance` 持有独立状态。重新绑定图会重新建立片段时钟 |
 | `AG/Graph/RigUnit_AnimNextRunAnimationGraph_v2.cpp` 第 156–160 行 | 先调用 `UpdateGraph` 再调用 `EvaluateGraph` | 每个活动角色先更新状态和事件，再由频率策略决定是否生成姿态任务 |
-| `AG/TraitInterfaces/IUpdate.cpp`，`UpdateGraph` 第 504 行起 | 激活、前置更新、子节点排队、后置更新及事件清理 | 状态更新和姿态频率分开。节点激活依据相邻两次实际求值的访问掩码。当前未实现通用接口继承或事件冒泡 |
+| `AG/TraitInterfaces/IUpdate.cpp`，`UpdateGraph` 第 504 行起 | 激活、前置更新、子节点排队、后置更新及事件清理 | `Update` 自根向叶累积权重，先分发激活和前置更新，子节点结束后回到父节点做后置更新。按相邻两次 Update 判断离开或进入 |
 | `AG/TraitInterfaces/IEvaluate.cpp`，`EvaluateGraph` 第 113、238 行起 | 遍历层级，在子节点前后生成任务，再交给 VM 处理姿态、曲线和属性 | `Traversal::emit` 生成后序任务，`EvaluationVm` 按序执行。当前栈值只含姿态，根运动另行输出 |
-| `AG/Traits/SequencePlayer.cpp`，`OnBecomeRelevant`、`PreUpdate`、`PreEvaluate` | 播放时间由实例保存，采样任务引用选定时间 | `sequence` 使用独立的循环帧时钟，重新激活从第零帧开始。暂未接入同步组、标记或片段通知 |
-| `AG/Traits/BlendTwoWay.cpp` 和 `AG/Traits/BlendLayer.cpp` | 根据权重决定子节点是否需要参与，按需生成双姿态或按骨骼混合任务 | `blend` 支持全身和上半身局部旋转。当前没有网格空间旋转混合和常驻更新选项 |
+| `AG/Traits/SequencePlayer.cpp`，`OnBecomeRelevant`、`PreUpdate`、`PreEvaluate` | 播放时间由实例保存，采样任务引用选定时间 | 独立序列有自己的时钟。同步组由一个领导节点推进，共享标记区间内的相位，只有领导节点派发时间线通知 |
+| `AG/Traits/BlendTwoWay.cpp` 和 `AG/Traits/BlendLayer.cpp` | 根据权重决定子节点是否需要参与，按需生成双姿态或按骨骼混合任务 | `blend` 和 `blend_stack` 支持全身、上身、具名骨骼权重，采用局部旋转。没有网格空间旋转混合 |
 | `AG/EvaluationVM/EvaluationProgram.cpp` 第 20 行起，`AG/EvaluationVM/EvaluationVM.cpp` | 任务顺序执行，VM 用类型化栈传递结果 | Rust 使用枚举任务、当前姿态、临时姿态栈和共享节点缓存，逐工作线程复用 |
-| `UAFPoseSearch/Source/UAFPoseSearch/Private/MotionMatchingTrait.cpp`，`PreUpdate` | 动作匹配通过混合栈、姿态历史与时间线接口协作 | 沿用现有特征库、KD 树和 Hermite 惯性化。尚未实现 UE PoseSearch 数据库和全部查询接口 |
+| `UAFPoseSearch/Source/UAFPoseSearch/Private/MotionMatchingTrait.cpp`，`PreUpdate` | 动作匹配通过混合栈、姿态历史与时间线接口协作 | 用实际关节历史更新 24 维查询的后 12 维，沿用 KD 树和 Hermite 惯性化。分层栈有静态输入拓扑，尚无 UE 数据库和动态压入多个检索片段的接口 |
 
 运行时分开处理移动所需的轻量轨迹和完整骨骼姿态。选中翻越后可以跳过走跑姿态、普通脚部 IK 和上身覆盖。动作匹配时钟继续推进，保证退出时有可衔接的步态。碰撞前需要的根运动在固定步内读取，完整姿态在确认移动结果后求值。
 
@@ -52,25 +52,25 @@ flowchart TD
     A[本帧空间查询和最近的动态反馈] --> B[场景意图、障碍测量、根运动与 Mover]
     B --> C[确定胶囊位置和朝向]
     C --> D[只读上下文与本帧任务]
-    D --> E[每个角色更新状态和受击事件]
+    D --> E[Update 选择状态和分支，推进播放、惯性化和通知]
     E --> F{需要新姿态}
-    F -->|是| G[累计时间推进检索和根运动]
+    F -->|是| G[Evaluate 读取本次更新的采样位置]
     G --> H[按权重遍历图并生成任务]
     H --> I[执行任务并更新当前姿态]
     F -->|否| J[保留已有采样姿态]
     I --> K[关节空间插值]
     J --> K
-    K --> L[前向运动学与蒙皮矩阵]
-    L --> M[全身 IK 与最终蒙皮]
+    K --> L[前向运动学与求值阶段的历史]
+    L --> M[全身 IK、物理覆盖与选定阶段的历史]
     M --> N[当前与上次显示的骨骼矩阵进入渲染快照]
 ```
 
 1. `AgentBehavior` 提交移动意图和可选动作请求。Mover 通过 `TraversalMotion` 向只读动画图选择片段，逐步取适配后的根位移并处理碰撞。物理线程独立计算刚体。
 2. `PhysicsAnimFeedback` 包含接地、速度、跳跃、着地、滑铲、冲刺、翻越目标、根运动、地面高度差以及上次完成的冲击反馈。动画工作线程只读 `UafEvalContext`，不访问可变世界或实时物理场景。
 3. 在覆盖角色的矩阵前，将上次实际显示的矩阵复制到帧缓冲。按角色准备 `PoseJob`。多种骨架并存时先按骨架分组。工作线程操作互不重叠的 `UafInstance`，复用任务数组、暂存姿态、共享子图缓存、插值姿态和全局矩阵。
-4. `TraitStack::update` 对每个已提交的任务推进 `GraphPlayer`。状态改变、受击触发和求值图更换会打断降频。即使本帧不采样，也能处理提交给角色的瞬时事件。完全休眠且没有任务的角色不会自行推进。
-5. 到达求值时刻后，把距离上次采样的累计时间交给播放、惯性化和片段时钟。任务生成后才交换历史姿态缓冲，保证动作切换能读取前两次采样的姿态。此次求值的输出写入 `current_pose` 和 `last_root_motion`。
-6. 在关节空间插值后做 FK，按动作接触窗运行[全身 IK](../crates/engine-uaf/src/full_body_ik.rs)，再由模型变换与逆绑定生成调色板。降频帧仍可能发生插值和蒙皮。
+4. [Update](../crates/engine-uaf/src/program/update.rs) 先确定状态和分支贡献，再更新每个活跃节点。激活的动作匹配分支可以检索，隐藏时只维持走跑时钟。脚锁、片段相位、通知、惯性化计时和 `last_root_motion` 都在这里更新。角色没有作业时冻结。
+5. `PoseCadence` 决定本帧是否进入 [Evaluate](../crates/engine-uaf/src/program.rs)。进入时才交换前后两次采样姿态。VM 只读已选好的片段帧、权重和 Trait 状态，生成 `current_pose`。相邻两次实际采样的间隔用于速度估计，不能再给播放时钟累加一次。
+6. 每个作业都执行显示插值、FK、[全身 IK](../crates/engine-uaf/src/full_body_ik.rs) 和蒙皮。按图指定的阶段采集关节历史。[动画作业](../crates/engine-runtime/src/runtime/animation.rs) 按实体顺序归并通知，物理姿态合并后发布挂点和骨骼矩阵。
 
 ### 频率与生命周期
 
@@ -107,8 +107,8 @@ flowchart TD
 
 | 节点 | 输入或参数 | 行为 |
 | --- | --- | --- |
-| `motion_match` | 无 | 采样动作匹配当前选中的帧对，支持左右镜像。动作检索和根运动只推进一次 |
-| `sequence` | `clip`、可选 `rate` | 按清单中的完整片段名绑定。默认速率 1，按动作库帧率循环。首次访问或重新激活从第一帧开始 |
+| `motion_match` | 可选 `footsteps` | 采样选定帧对，支持镜像。多个引用共享角色的一次检索和根运动，只有一个节点能声明右、左脚事件名 |
+| `sequence` | `clip`、可选 `rate` 和 `timeline` | 使用清单完整片段名，速率默认 1。独立序列首次激活从零开始，加入活跃组的序列按组相位采样 |
 | `previous` | 无 | 使用最近一次状态切换冻结的姿态。没有冻结姿态时读取上一次求值姿态 |
 | `inertialize` | `input` | 在残差有效期内应用三次 Hermite 位置和角速度衰减。放在动作匹配之后 |
 | `foot_ik` | `input` | 沿世界竖直方向修正髋部，结合地面高度差、受击权重、脚底着地标记和腿长调整屈膝。离地或分支失活时清空锁定 |
@@ -117,10 +117,13 @@ flowchart TD
 | `double_jump` | `input` | 仅在二段跳时按状态经过时间增加腿部弯曲 |
 | `blend` | `a`、`b`、`weight`、可选 `mask` | 从 A 插值到 B。全身混合使用髋部线性插值和局部四元数球面插值。上身混合保留 A 的髋部 |
 | `hit` | `input` | 在当前姿态上施加随冲量衰减的胸部旋转。可与移动和翻越同时生效 |
+| `reference` | 无 | 髋部偏移为零，所有动画通道旋转为单位四元数 |
+| `trait_stack` | `input`、`traits` | 在输入姿态上依次执行已注册的自定义处理。其他节点也能附加 `traits` |
+| `blend_stack` | `base`、`layers` | 按声明顺序从底到顶叠加。每层有 `input`、`weight` 和可选 `mask` |
 
 `weight` 支持 0 至 1 的常量或以下信号。
 
-- `transition` 取状态切换进度。若有冻结姿态，先把状态时间除以 `blend_s` 并限制到 0 至 1，再按 `u²(3−2u)` 平滑。初始状态直接取 1。
+- `transition` 取状态切换进度。若有冻结姿态，先把状态时间除以本次过渡的实际时长 并限制到 0 至 1，再按 `u²(3−2u)` 平滑。初始状态直接取 1。
 - `hit` 读取受击权重。外来冲量越过阈值时触发，持续接触不会每帧重启。峰值按冲量缩放，前 20% 时间平滑进入，后 80% 恢复。详见[动画运行时](animation-runtime.md)。
 - `overlay` 将角色的上身覆盖开关转成 0 或 1。
 
@@ -161,7 +164,9 @@ fn bind_graph(
 
 ### 播放规则和运动边界
 
-默认优先级依次为翻越、着地、二段跳、起跳、下落、跑、走和待机。阈值与时长以 [locomotion.json](../assets/motion/pose-graphs/locomotion.json) 为准。在上升段按当前竖直速度与起跳速度之比确定起跳到顶点的采样位置，在下降段按下落速度确定顶点到着地的采样位置。翻越使用 Mover 的归一化进度。落地时根据前一状态选择翻越或跳跃片段的落地尾段。
+默认优先级依次为翻过、攀上、滑铲、冲刺、着地、二段跳、起跳、下落、跑、走和待机。阈值与时长以 [locomotion.json](../assets/motion/pose-graphs/locomotion.json) 为准。在上升段按当前竖直速度与起跳速度之比确定起跳到顶点的采样位置，在下降段按下落速度确定顶点到着地的采样位置。翻越使用 Mover 的归一化进度。落地时根据前一状态选择翻越或跳跃片段的落地尾段。
+
+默认的 `blend_s = 0.09` 是最短过渡时长。状态切换那一刻冻结起始姿态，按目标动作或当前走跑样本估算髋部位移 `d`。三次平滑曲线在中点的斜率是平均值的 1.5 倍，因而过渡时间取 `max(blend_s, 1.5 × d / max_blend_hip_speed_mps)`。例如从滑铲低姿抬高 0.55 m，配置 6 m/s 时用约 138 ms。两段动作自身的运动仍会叠加。省略该配置项时使用固定时长。
 
 具名锚点的 `MotionWarpingStackTrait` 提供普通序列适配。翻越使用 [AnimationGraph 的 TraversalMotion 实现](../crates/engine-uaf/src/traversal.rs)，在固定步内按接近、越沿和落地三个窗口读取同一个片段的根轨迹。各窗口按原始前进进度匹配距离，抬升按原始曲线修正终点。Mover 扫掠后将实际接受的位移放入 `traversal_root`。姿态 VM 保留这份 `last_root_motion` 供诊断，避免再叠加到角色根。参阅[逐步示例](mover.md)。
 
@@ -172,28 +177,101 @@ fn bind_graph(
 场景通常通过 [set_locomotion 调用](../scenes/highpass/src/traffic.rs) 将动作库、骨架和 `TraitStack` 注册给 `SceneBuilder`。为角色创建 `UafInstance` 时传入动作库的骨骼数量。绑定目标骨架的关节数可能不同，使用 `SkeletonBankBinding::build` 预先生成映射。
 
 - **引擎批处理**。准备好每个角色的 `PoseJob` 后调用 `evaluate_pose_jobs`。它已经包含状态更新、调度、姿态求值、插值和蒙皮。调用方无需另行调用 `GraphPlayer::advance`。
-- **单独测试**。用同一角色和上下文先调用 `stack.update(&ctx, &mut instance)`，再调用 `stack.evaluate(&ctx, &mut instance)`。前者更新状态并返回是否需要即时采样。后者会推进播放游标和片段时间，所以对同一次采样只能调用一次。单独求值不会自动生成蒙皮矩阵。
+- 单独运行时用 `stack.tick(&ctx, &mut instance)`。拆分调用时，每个动画更新只调用一次 `stack.update`，按需调用 `stack.evaluate`。没有新 Update 时再次 Evaluate 不推进时钟、交换姿态或重复发通知。单独调用不会自动生成蒙皮矩阵。
 - **输入所有权**。角色可写状态只属于该角色。共享节点配置不应写入本帧临时数据。要增加新输入时，先在运行时收集只读快照，避免在动画工作线程中查询世界或修改物理对象。
 
-### 添加一个新姿态节点
+### 从场景注册姿态处理
 
-以增加局部空间的瞄准修正为例。可以沿 [program.rs](../crates/engine-uaf/src/program.rs) 的 `UpperBody` 节点检查以下步骤。
+[PoseTrait 与 TraitRegistry](../crates/engine-uaf/src/program/registry.rs) 允许场景扩展已有的姿态节点。下面的处理给模型髋部增加固定偏移。若参数涉及骨骼名，在注册的工厂里通过第二个参数解析骨骼索引，避免在采样时做字符串查找。
 
-1. 在 `Definition` 中声明序列化字段和输入，在 `Op` 中保存已解析的输入索引。编译阶段检查参数范围，骨骼名应在加载时解析。
-2. 在 `EvaluationGraph::compile` 中通过现有的 `child` 解析器登记输入边。遗漏这一步会绕开环路检查和共享节点计数。
-3. 在 `Traversal::emit` 中先处理输入，再按瞄准权重决定是否追加修正任务。节点有播放时间等私有状态时，用实例数据保存。若多个节点需要各自的计时器，可以参考 `sequence` 的时钟索引。
-4. 增加 `Task` 和执行分支。单输入修正只修改当前姿态。两个输入同时有效时要保证压栈和弹栈匹配。不要把栈里的临时引用存入实例。
-5. 测试权重 0、1 和中间值、重复激活、节点被两个父节点共享、两名角色在不同相位运行，以及降频期间出现一次性事件的情形。
+```rust
+use engine_uaf::{CompactPose, MotionBank, PoseTrait, TraitRegistry, UafEvalContext};
 
-当前扩展方式为增加 Rust 枚举分支并重新编译引擎。已有节点的组合和连线可直接改 JSON。
+struct HipOffset(f32);
+
+impl PoseTrait for HipOffset {
+    fn evaluate(&self, _: &UafEvalContext<'_>, _: &[f32], pose: &mut CompactPose) {
+        pose.hip.x += self.0;
+    }
+}
+
+fn attach(bank: &mut MotionBank) -> anyhow::Result<()> {
+    let mut registry = TraitRegistry::default();
+    registry.register("hip_offset", |x: f32, _| Ok(HipOffset(x)))?;
+    bank.set_graph_with_registry(br#"{"root":"out","nodes":[
+        {"id":"base","op":"motion_match"},
+        {"id":"out","op":"trait_stack","input":"base",
+         "traits":[{"name":"hip_offset","params":0.02}]}
+    ]}"#, &registry)
+}
+```
+
+如果默认图本身就引用了扩展，使用 `MotionBank::load_with_registry`。`params` 反序列化为工厂声明的类型，省略时传入 JSON 的 `null`。同一名称可以出现在多个节点或同一节点的多个位置。每个声明对应一份只读实现，所有角色共享。
+
+1. 编译器为每个声明分配 `state_size()` 个 `f32` 的独立区间。每个角色最多 65,536 个标量。重新激活时先清零这一段，再调用 `on_enter`。
+2. 按根到叶的拓扑顺序更新。同一节点的 `traits` 从后往前执行 `pre_update`，再按叶到根、声明正序执行 `post_update`。共享节点只更新一次。`TraitUpdate` 提供上下文、上一份历史、贡献权重及是否刚激活。
+3. `evaluate` 按声明顺序读状态、修改输入姿态。降频帧可以完全跳过这一步，计时、事件和其他需要持续推进的逻辑应放在 Update。
+4. 节点失活或下次更新检测到图已替换时，旧的活跃处理收到 `on_exit`。实例直接销毁时按 Rust 的正常所有权规则回收资源。`on_exit` 不能代替析构。
+
+要增加新的输入边类型或改变姿态栈的值类型，还需要扩展[编译器](../crates/engine-uaf/src/program/compiler.rs)、[权重传播](../crates/engine-uaf/src/program/update.rs)和 [VM](../crates/engine-uaf/src/program.rs)。
+
+### 步态同步、分层和通知
+
+例子中的走和跑有不同时长，右脚落地分别在周期的 50% 和 40%。用 `stride` 同步组让它们在同一时刻落脚。最后一层以 0.5 的权重向参考姿态混合，`neck` 遮罩只给颈部 0.6，因此这一层对颈部的实际插值系数是 0.3。示例标记是演示值，制作正式动作时按原始片段的触地帧校准。
+
+```json
+{
+  "root": "mix",
+  "history": "post_ik",
+  "masks": {"neck": {"default": 0.0, "hip": 0.0, "bones": {"Neck_07": 0.6}}},
+  "nodes": [
+    {"id":"walk","op":"sequence","clip":"walk_41","timeline":{
+      "group":"stride","priority":1,
+      "markers":[{"name":"L","phase":0.0},{"name":"R","phase":0.5}],
+      "notifies":[{"name":"left","phase":0.0},{"name":"support","phase":0.5,"end":0.8}]
+    }},
+    {"id":"run","op":"sequence","clip":"run_41","timeline":{
+      "group":"stride",
+      "markers":[{"name":"L","phase":0.0},{"name":"R","phase":0.4}]
+    }},
+    {"id":"neutral","op":"reference"},
+    {"id":"mix","op":"blend_stack","base":"walk","layers":[
+      {"input":"run","weight":0.35},
+      {"input":"neutral","weight":0.5,"mask":"neck"}
+    ]}
+  ]
+}
+```
+
+[时间线实现](../crates/engine-uaf/src/program/timeline.rs) 在加载时解析每组的公共标记。标记名称在单个片段内唯一，相位严格递增并在 `[0,1)` 内。组内共同标记的循环次序须一致。没有公共标记就按归一化相位映射。以示例为例，走到 0.25 时，跑的游标在 0.20，即各自两个标记之间的一半。
+
+- 只从有贡献的成员里选主播放节点。优先级高的优先，再比较贡献权重、上次是否为主节点，最后按声明顺序。第一帧从相位 0 开始。更换主节点时先映射旧相位，再按新节点的速率推进。整组失活后重启从 0 开始。
+- 组内只有主节点发通知。未指定 `group` 的序列独立播放。跨过 `(旧相位, 新相位]` 的事件逐个发出，支持跨循环。整组首次激活时相位零的瞬时事件立即通知。换主节点时沿用已消费的区间端点，避免重复发出刚触发的脚步。指定 `end` 会产生 `Begin` 和 `End`，结束相位小于起始相位时窗口跨周期。进入时已在窗口内会补发 `Begin`，失活、换主节点和替换图时关闭旧窗口。
+- 默认图的 `motion_match.footsteps` 按右、左脚顺序命名。连续激活且在地面时，把本次走过的旧片段内的触地边沿转换为事件，镜像播放会交换左右脚。与序列事件一起按 `fraction` 排序，0 和 1 分别表示本次更新的开始和结束。
+- 单条序列最多声明 256 条通知。每个角色每次 Update 最多保留 1,024 个事件。`instance.notifies()` 返回本次结果，`dropped_notifies()` 为累计截断数。World 将其归并到 `AnimationEvents`，用 `frame_id` 和 `entries` 中的实体句柄消费。下一次发布会替换旧结果，需要跨帧保存时由接收系统复制。
+- 混合层按顺序叠加，权重为零或具名遮罩全部为零的层不参与。权重为 1 的完整全身层遮住其下方所有层时可跳过下层。具名遮罩由 `default`、`hip` 和精确骨骼名指定，不会沿骨骼树向下传播。拼错的骨骼名在编译时报告。
+
+### 姿态历史如何进入检索
+
+[PoseHistory](../crates/engine-uaf/src/history.rs) 保留最近四次显示姿态的模型空间关节矩阵、时刻和对应的安装旋转。它和用于显示插值的两份采样姿态、用于运动向量的上一帧蒙皮矩阵分别维护。图根级别的 `history` 选择采集位置。
+
+| 配置 | 采集点 | 适用场景 |
+| --- | --- | --- |
+| `evaluated` | 显示插值、FK 之后，全身接触 IK 之前 | 避免接触修正反过来影响检索 |
+| `post_ik`（默认） | 全身 IK 之后 | 用实际着地脚的位置匹配下一步 |
+| `published` | 先记 IK 结果，物理覆盖骨骼后原位更新同一条记录 | 希望受击等物理姿态参与下一次匹配 |
+
+查询使用之前已完成的记录。前 12 维继续由运动轨迹提供。历史可用时，后 12 维取左右脚相对髋部的位置和差分速度，每个样本使用当时的安装旋转变换到移动坐标系。镜像时交换脚并翻转横向分量。历史不足时使用动作样本的特征。`frame(0)` 取最近一条，`joint_position` 可按距今的秒数插值。单独调用 `stack.tick` 没有骨骼求解阶段，须通过完整的姿态作业管线才能自动记录。
 
 ## 诊断与回归
 
 `instance.last_evaluation` 记录最近一次完成的姿态求值，降频跳过的帧保留上一份统计。比较 `revision` 可以判断结果是否更新。用 `bank.graph.evaluation().active_nodes(stats.active)` 将访问掩码转换成节点名。该迭代器按声明顺序返回名称。
 
+`last_update.revision` 统计更新，`last_evaluation.revision` 统计姿态求值。降频时前者仍会增加。`last_update.deactivated` 是离开集合，`locomotion_background` 表示只推进隐藏走跑时钟，`notifies` 是当前实例本次交付的事件数。Studio 基准中的 `notifies` 是全程总数。
+
 | 字段 | 含义 |
 | --- | --- |
-| `active`、`newly_relevant` | 本次遍历访问的节点，以及相对上次求值新增的节点。仅透传输入的修正节点也属于已访问节点 |
+| `active`、`newly_relevant` | 本次求值访问的节点与对应 Update 首次激活的节点。两次求值之间的进出情况看 `last_update` |
 | `task_count` | 实际执行的任务数，包含混合、压栈、缓存和恢复操作 |
 | `samples` | 动作匹配姿态、序列和翻越类片段的实际取样次数。读取冻结姿态不计入，平均值可能低于 1 |
 | `cache_hits` | 本次求值中从共享子图缓存恢复姿态的次数。默认图没有扇出，因此为零 |
@@ -213,6 +291,10 @@ $exe = ".\target\release\citadel-studio.exe"
 
 使用 `Animation actors` 检查进入过各个状态的不同角色数。场景规模和镜头路径都会改变实际激活数。`AgentPolicy.max_pose_hz` 可单独限制非关键姿态的频率。骨骼物理读取未混合的源姿态，驱动约束后只修改显示矩阵，上一帧的显示姿态另行保存。详见[实机回归](highpass.md)。
 
+### 实机检查
+
+[Highpass 测试](../apps/citadel-studio/src/capture/tests.rs)用 36 名角色在 30 Hz 下推进 365 帧。本机这次共收到 485 次右脚、601 次左脚通知，测试检查事件帧号、角色存活、实体顺序、子帧时间、两侧均有触地及历史可用于检索。具体次数会受选片和运动路径影响。跨分区后的显示连续性见[训练场](traversal.md#角色连续性)，多角色耗时见[分轮数据](measurements/uaf-ndag.csv)。`Animation + skinning` 包含更新、采样、IK、蒙皮与发布，不能单独归因于某种 Trait。
+
 ### 常见问题
 
 | 现象 | 优先检查 |
@@ -224,11 +306,6 @@ $exe = ".\target\release\citadel-studio.exe"
 | 曲线或附件无法随动作变化 | 当前姿态值只有髋部和局部旋转。附件由运行时骨骼挂点系统更新，通用曲线和属性通道尚未接入 |
 | 远处角色出现卡顿或拖影 | 对照检查 `revision`、更新档位、`current_pose`、插值后的矩阵和前帧矩阵。先确认是采样、蒙皮还是渲染历史问题 |
 
-## 后续对齐顺序
+## 仍有差异的部分
 
-1. **时间线与同步**。为序列增加循环模式、步态标记和同步组。验收时在走跑之间反复切换，测量接地脚的漂移。
-2. **事件与曲线**。按本次跨越的时间区间派发通知，跨循环和低频步进时保证事件既不漏发也不重复，再把曲线与属性加入姿态混合。
-3. **动作检索与混合栈**。按实例记录姿态历史、候选代价和自然续播代价，为动作中断、重新匹配和多层叠加建立独立测试。
-4. **骨架 LOD 与工具链**。建立关节子集、父骨骼闭包和挂点保留规则，在大规模角色场景评估实际蒙皮成本。随后再扩充节点注册、图调试和可视化编辑。
-
-本阶段没有实现 UE 的通用 Trait 接口查询、RigVM 编译器、同步组、完整通知系统、通用曲线属性栈或编辑器。以上项目是后续路线，现有场景只依赖本文已列出的运行时功能。
+图的拓扑和装饰器在加载时确定。新增带独立输入边或新栈值类型的节点还需要扩展编译器和 VM。UE 的通用接口查询、RigVM、编辑器、曲线属性栈、运行时任意更换子图、动态 Pose Search 混合栈和骨架 LOD 尚未实现。这里的动画图处理使用本项目的骨架、动作库和时间线数据。

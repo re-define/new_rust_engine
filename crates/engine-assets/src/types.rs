@@ -184,6 +184,9 @@ pub struct MaterialAsset {
     /// Generic water wave & flow parameters (`ShadingModel::Water`):
     /// `[wave_speed, world_wave_amp, uv_flow_speed, uv_disp_amp]`.
     pub water_wave_params: [f32; 4],
+    /// Conservative NDAG displacement bounds, in world meters and mesh units respectively.
+    pub max_world_offset: f32,
+    pub max_local_displacement: f32,
 }
 
 impl Default for MaterialAsset {
@@ -212,6 +215,8 @@ impl Default for MaterialAsset {
             water_foam_color: [0.75, 0.85, 0.90],
             water_foam_strength: 0.35,
             water_wave_params: [1.0, 0.0, 0.0, 0.0],
+            max_world_offset: 0.,
+            max_local_displacement: 0.,
         }
     }
 }

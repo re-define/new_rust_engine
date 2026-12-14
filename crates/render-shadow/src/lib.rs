@@ -20,28 +20,7 @@ struct VsmRaster {
     depth: u64,
 }
 
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct ShadowCullPush {
-    camera_bda: u64,
-    instances_bda: u64,
-    skin_mats_bda: u64,
-    shadow_near_buf_bda: u64,
-    shadow_far_buf_bda: u64,
-    shadow_near_bricks_bda: u64,
-    shadow_far_bricks_bda: u64,
-    cluster_args_bda: u64,
-    frame_bda: u64,
-    mapping_bda: u64,
-    instance_count: u32,
-    max_shadow_clusters: u32,
-    max_shadow_brick_jobs: u32,
-    retry: u32,
-    tags_bda: u64,
-    stats_bda: u64,
-    wanted_bda: u64,
-}
-const _: () = assert!(std::mem::size_of::<ShadowCullPush>() == 120);
+mod culling;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -94,10 +73,11 @@ struct VsmInvalidPush {
     instances_bda: u64,
     vsm_frame_bda: u64,
     vsm_dynamic_mask_bda: u64,
+    skin_mats_bda: u64,
     instance_count: u32,
     _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<VsmInvalidPush>() == 40);
+const _: () = assert!(std::mem::size_of::<VsmInvalidPush>() == 48);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -219,6 +199,7 @@ pub enum Vsm {
     Invalidate,
     Mark,
     Allocate,
+    Traverse,
     Cull,
     Check,
     Retry,
@@ -237,7 +218,7 @@ impl RenderSystem for Vsm {
             && scene.rays.tlas == 0
             && match self {
                 Self::Invalidate => scene.active_instance_count > 0,
-                Self::Cull | Self::Check | Self::Retry | Self::CheckRetry => {
+                Self::Traverse | Self::Cull | Self::Check | Self::Retry | Self::CheckRetry => {
                     scene.device.supports_mesh_shader
                         && scene.active_dag_instance_count > 0
                         && scene.active_instance_count > 0
@@ -267,7 +248,10 @@ impl RenderSystem for Vsm {
                 let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
                 let vsm_dyn_buf = rdg.track_buffer(fb.vsm_dynamic_mask_buf.handle);
                 let inst_count = env.gpu_scene.active_instance_count;
+                let skins = rdg.track_buffer(fb.skins_gpu_buf.handle);
+                let materials = rdg.track_buffer(env.gpu_scene.material_table_buf.handle);
                 let inv_pc = VsmInvalidPush {
+                    skin_mats_bda: fb.skins_gpu_buf.device_address,
                     camera_bda: cam_bda,
                     instances_bda: inst_bda,
                     vsm_frame_bda: fb.vsm_frame_buf.device_address,
@@ -281,6 +265,8 @@ impl RenderSystem for Vsm {
                     vec![],
                     vec![
                         (inst_buf, RdgBufferUsage::ComputeStorageRead),
+                        (skins, RdgBufferUsage::ComputeStorageRead),
+                        (materials, RdgBufferUsage::ComputeStorageRead),
                         (vsm_dyn_buf, RdgBufferUsage::ComputeStorageReadWrite),
                     ],
                     GpuCommand::Compute {
@@ -365,123 +351,8 @@ impl RenderSystem for Vsm {
                     false,
                 );
             }
-            Cull | Check | Retry | CheckRetry => {
-                let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-                let fb = &env.gpu_scene.frame_bufs[slot];
-                let cam_bda = fb.camera_buf.device_address;
-                let inst_bda = env.gpu_scene.instances_gpu_buf.device_address;
-                let skin_bda = fb.skins_gpu_buf.device_address;
-                let c_args_handle = fb.cluster_args_buf.handle;
-                let c_args_bda = fb.cluster_args_buf.device_address;
-                let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
-                let c_args_buf = rdg.track_buffer(c_args_handle);
-                let sh_near_cl_buf = rdg.track_buffer(fb.shadow_near_clusters_buf.handle);
-                let sh_far_cl_buf = rdg.track_buffer(fb.shadow_far_clusters_buf.handle);
-                let sh_near_brk_buf = rdg.track_buffer(fb.shadow_near_bricks_buf.handle);
-                let sh_far_brk_buf = rdg.track_buffer(fb.shadow_far_bricks_buf.handle);
-                let vsm_wanted_buf = rdg.track_buffer(fb.vsm_wanted_buf.handle);
-                let vsm_tags_buf = rdg.track_buffer(env.gpu_scene.vsm_tags_buf.handle);
-                let vsm_mapping_buf = rdg.track_buffer(env.gpu_scene.vsm_mapping_buf.handle);
-                let feedback_buf = rdg.track_buffer(fb.feedback_buf.handle);
-                let inst_count = env.gpu_scene.active_instance_count;
-                let raster = VsmRaster {
-                    frame: fb.vsm_frame_buf.device_address,
-                    mapping: env.gpu_scene.vsm_mapping_buf.device_address,
-                    depth: env.gpu_scene.vsm_depth_buf.device_address,
-                };
-                let retry = matches!(self, Retry | CheckRetry);
-                let limit = env.config.page_budgets.shadow_job_limit;
-                let cull = ShadowCullPush {
-                    camera_bda: cam_bda,
-                    instances_bda: inst_bda,
-                    skin_mats_bda: skin_bda,
-                    shadow_near_buf_bda: fb.shadow_near_clusters_buf.device_address,
-                    shadow_far_buf_bda: fb.shadow_far_clusters_buf.device_address,
-                    shadow_near_bricks_bda: fb.shadow_near_bricks_buf.device_address,
-                    shadow_far_bricks_bda: fb.shadow_far_bricks_buf.device_address,
-                    cluster_args_bda: c_args_bda,
-                    frame_bda: raster.frame,
-                    mapping_bda: raster.mapping,
-                    instance_count: inst_count,
-                    max_shadow_clusters: limit.min(GpuSceneCache::MAX_SHADOW_CLUSTERS as u32),
-                    max_shadow_brick_jobs: limit.min(GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u32),
-                    retry: u32::from(retry),
-                    tags_bda: env.gpu_scene.vsm_tags_buf.device_address,
-                    stats_bda: fb.feedback_buf.device_address,
-                    wanted_bda: fb.vsm_wanted_buf.device_address,
-                };
-
-                if matches!(self, Check | CheckRetry) {
-                    rdg.add_system(
-                        if retry {
-                            "ShadowCheckRootCut"
-                        } else {
-                            "ShadowCheckQueues"
-                        },
-                        RdgQueue::Graphics,
-                        vec![],
-                        vec![
-                            (vsm_mapping_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                            (vsm_tags_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                            (c_args_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                            (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                        ],
-                        GpuCommand::Compute {
-                            pipeline: env.gpu_scene.pipelines.vsm_check,
-                            push_constants: bytemuck::bytes_of(&cull).to_vec(),
-                            groups: [1, 1, 1],
-                        },
-                        false,
-                    );
-                } else {
-                    let feedback = rdg.track_buffer(fb.geom_feedback_buf.handle);
-                    let used = rdg.track_buffer(fb.geom_page_used_bits_buf.handle);
-                    let pipeline = env.gpu_scene.pipelines.vsm_cull;
-                    let push_constants = bytemuck::bytes_of(&cull).to_vec();
-                    let (name, usage, pass) = if retry {
-                        (
-                            "ShadowRetryRootCut",
-                            RdgBufferUsage::ComputeStorageReadWrite,
-                            GpuCommand::ComputeIndirect {
-                                pipeline,
-                                push_constants,
-                                args_buffer: c_args_buf,
-                                args_offset: u64::from(cluster_args::SHADOW_RETRY) * 4,
-                            },
-                        )
-                    } else {
-                        (
-                            "ShadowCullClipmapsAndHorizon",
-                            RdgBufferUsage::ComputeStorageReadWrite,
-                            GpuCommand::Compute {
-                                pipeline,
-                                push_constants,
-                                groups: [inst_count.div_ceil(64), 6, 1],
-                            },
-                        )
-                    };
-                    rdg.add_system(
-                        name,
-                        RdgQueue::Graphics,
-                        vec![],
-                        vec![
-                            (inst_buf, RdgBufferUsage::ComputeStorageRead),
-                            (vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead),
-                            (vsm_wanted_buf, RdgBufferUsage::ComputeStorageRead),
-                            (sh_near_cl_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                            (sh_far_cl_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                            (sh_near_brk_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                            (sh_far_brk_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                            (c_args_buf, usage),
-                            (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
-                            (feedback, RdgBufferUsage::ComputeStorageReadWrite),
-                            (used, RdgBufferUsage::ComputeStorageReadWrite),
-                        ],
-                        pass,
-                        false,
-                    );
-                }
-            }
+            Traverse => culling::walk(env, rdg)?,
+            Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg),
             ClearTiles | Merge => {
                 let vsm_pool_id = bb.vsm_pool;
                 let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;

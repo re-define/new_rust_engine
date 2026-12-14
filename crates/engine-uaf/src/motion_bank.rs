@@ -15,6 +15,8 @@ use std::path::Path;
 pub struct SkeletonBankBinding {
     pub joint_to_bank_bone: Vec<Option<u16>>,
     pub hip_joint_idx: Option<usize>,
+    pub(crate) ankles_left_right: [Option<usize>; 2],
+    pub(crate) bind_model: Vec<Mat4>,
     pub full_body: Option<crate::FullBodyRig>,
     /// Scale and translation never change for rotation-only animation channels.
     pub bind_trs: Vec<(Vec3, Vec3)>,
@@ -80,7 +82,14 @@ impl SkeletonBankBinding {
             hip_joint_idx,
             [bank_to_joint(r_ankle), bank_to_joint(l_ankle)],
         );
+        let ankles_left_right = [bank_to_joint(l_ankle), bank_to_joint(r_ankle)];
         Self {
+            ankles_left_right,
+            bind_model: skeleton
+                .inverse_bind_matrices
+                .iter()
+                .map(|m| m.inverse())
+                .collect(),
             joint_to_bank_bone,
             bind_trs: skeleton
                 .bind_local_transforms
@@ -267,11 +276,24 @@ impl MotionBank {
     /// Validate an authored evaluation graph against this bank before replacing
     /// the current one. On failure all existing playback state remains usable.
     pub fn set_evaluation_graph(&mut self, json: &[u8]) -> Result<()> {
-        self.graph.evaluation = crate::EvaluationGraph::compile(json, &self.clips)?;
+        self.set_graph_with_registry(json, &crate::TraitRegistry::default())
+    }
+
+    pub fn set_graph_with_registry(
+        &mut self,
+        json: &[u8],
+        registry: &crate::TraitRegistry,
+    ) -> Result<()> {
+        self.graph.evaluation =
+            crate::EvaluationGraph::compile(json, &self.clips, &self.bone_names, registry)?;
         Ok(())
     }
 
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
+        Self::load_with_registry(dir, &crate::TraitRegistry::default())
+    }
+
+    pub fn load_with_registry(dir: &Path, registry: &crate::TraitRegistry) -> Result<Self> {
         let bank_str = fs::read_to_string(dir.join("bank.json"))
             .with_context(|| format!("read {}/bank.json", dir.display()))?;
         let manifest: BankManifest = serde_json::from_str(&bank_str)?;
@@ -399,8 +421,14 @@ impl MotionBank {
         let leg_ik_bones = [r_thigh, r_knee, l_thigh, l_knee];
         let leg_ankle_bones = [r_ankle, l_ankle];
 
-        let graph =
-            crate::AnimationGraph::load(dir, &manifest.bones, profile.as_ref(), &clips, fps)?;
+        let graph = crate::AnimationGraph::load(
+            dir,
+            &manifest.bones,
+            profile.as_ref(),
+            &clips,
+            fps,
+            registry,
+        )?;
         let mut bank = Self {
             graph,
             clip_by_sample: vec![0; poses.len()],

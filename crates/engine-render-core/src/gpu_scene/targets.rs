@@ -99,6 +99,7 @@ pub struct FrameRenderTargets {
     pub taa_history: [GpuImage; 2],
     pub ldr_output: GpuImage,
     pub readback_rgba8: GpuBuffer,
+    pub readback_visibility: Option<GpuBuffer>,
     /// Canonical UE 5.7 64-bit Visibility Buffer (`uint64_t[W*H]`: high 32b = Reverse-Z depth, low 32b = vis_id).
     /// Written atomically via `InterlockedMax` by BOTH Hardware Mesh/Vertex AND Compute Software Rasterizers!
     pub vis64_buf: GpuBuffer,
@@ -195,6 +196,27 @@ impl TargetHeaps {
 }
 
 impl FrameRenderTargets {
+    /// The diagnostic buffer is only used by submit-and-wait frames. No live
+    /// packet can still reference the previous allocation when disabling it.
+    pub(crate) fn visibility_capture(
+        &mut self,
+        device: &Arc<VulkanDevice>,
+        enabled: bool,
+    ) -> Result<()> {
+        if !enabled {
+            self.readback_visibility = None;
+        } else if self.readback_visibility.is_none() {
+            self.readback_visibility = Some(GpuBuffer::new(
+                Arc::clone(device),
+                "VisibilityReadback",
+                self.vis64_buf.size,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuToCpu,
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn new(
         device: Arc<VulkanDevice>,
         bindless: &BindlessHeap,
@@ -338,7 +360,9 @@ impl FrameRenderTargets {
             Arc::clone(&device),
             "VisBuffer64",
             (w as u64) * (h as u64) * 8,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryLocation::GpuOnly,
         )?;
         let shading_mask_bytes = (w.div_ceil(8) as u64) * (h.div_ceil(8) as u64) * 32;
@@ -508,6 +532,7 @@ impl FrameRenderTargets {
             taa_history: [taa0, taa1],
             ldr_output,
             readback_rgba8,
+            readback_visibility: None,
             vis64_buf,
             shading_mask_buf,
             hiz_pyramid_buf,

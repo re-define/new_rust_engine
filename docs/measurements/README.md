@@ -92,7 +92,7 @@ foreach ($case in @(@('highpass','vsm',36),@('greenreach','auto',384))) {
 
 ## 实验四，核对类型尺寸
 
-[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测 58 个公开类型。类型表已按同步查询与根运动版本更新，前三组实验保留原始基准。命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节。探针没有追踪堆分配。若版本发生变化，应同时保留工具链、目标平台和代码提交，再按对象数及容量重算。
+[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测 64 个公开类型。类型表已按 UAF 与 NDAG 更新后的 Release 版本复测，前三组实验保留原始基准。命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节。探针没有追踪堆分配。若版本发生变化，应同时保留工具链、目标平台和代码提交，再按对象数及容量重算。
 
 ## 实验五，平台移开后角色何时发现失去支撑
 
@@ -188,3 +188,12 @@ $studio = '.\target\release\citadel-studio.exe'
 & $studio --scene highpass   --npcs 36  --width 1280 --height 720 --benchmark 600
 & $studio --scene greenreach --npcs 384 --width 1280 --height 720 --benchmark 600
 ```
+
+## UAF 和 NDAG 联合对照
+
+[uaf-ndag.csv](uaf-ndag.csv) 每行代表一次 Highpass 或 Greenreach 的 Release 运行。命令、算法、基线提交和各组中位数见[剔除实测](../ndag-culling.md#与改动前的实测对照)。每个场景有四对普通运行和三对独立 GPU 计时运行，新旧版按轮次交替先后，避免所有旧版都在冷启动阶段。NPC 数和分辨率在组内固定。
+
+- `profile=off` 时读取 `wall_fps`、`wall_ms`、`animation_mean_ms` 和 `animation_p95_ms`。表中 p95 是各轮 p95 的中位数。`poses_per_frame` 是实际 VM 求值次数除以帧数，`notifications` 为累计事件数。
+- `profile=isolated` 时，先按帧将同类 `gpu_ms` 相加，再对全部 300 帧求均值。`seed_ms` 匹配 `ClusterInstances`，`bvh_ms` 匹配 `ClusterBvh`，`cluster_ms` 匹配 `ClusterOcclusion`，`main_cull_ms` 为前三者之和。`shadow_cull_ms` 匹配 `ShadowInstance`、`ShadowBvh`、`ShadowCull`。`visibility_raster_ms` 匹配 `VisibilityGeometry`、`BrickSoftRast`、`ClusterSoftRast`。
+- `shadow_overflow_frames` 为触发阴影回退的帧数。`main_queue_overflow` 和 `shadow_spill` 记录超出容量的工作数量。空字段表示该轮没有启用该项计时，或基线尚未提供对应计数。
+- `main_mtris_per_frame` 和 `shadow_mtris_per_frame` 为每帧提交的 NDAG 三角形数量，单位为百万，基准输出保留两位小数。后者仅统计 VSM 和远景光栅阴影。`range_clusters`、`ranges`、`cell_frustum`、`cell_hiz`、`deferred`、`recovered` 和 `shadow_shared` 是整轮累计计数。簇和范围均包含恢复，遮挡恢复按实例或独立部件计数，统计含义见[剔除流程](../ndag-culling.md#从实例到候选范围)。

@@ -24,6 +24,23 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.dag_cache_hits = gpu_scene.dag_cache_hits;
     st.dag_cache_misses = gpu_scene.dag_cache_misses;
     st.dag_instances_active = gpu_scene.active_dag_instance_count;
+    st.traversal = crate::DagTraversalStats {
+        cell_frustum: ca[cluster_args::STAT_CELL_REJECT],
+        deferred: ca[cluster_args::STAT_INSTANCE_DEFER],
+        recovered: ca[cluster_args::STAT_INSTANCE_RECOVER],
+        simple: ca[cluster_args::STAT_SIMPLE_NODES],
+        complex: ca[cluster_args::STAT_COMPLEX_NODES],
+        fused_groups: ca[cluster_args::STAT_DOUBLE_GROUPS],
+        range_clusters: ca[cluster_args::STAT_RANGE_CLUSTERS],
+        overflow: ca[cluster_args::STAT_QUEUE_OVERFLOW],
+        requests: ca[cluster_args::STAT_STREAM_REQUESTS],
+        shadow_shared: ca[cluster_args::STAT_SHADOW_SHARED],
+        cell_hiz: ca[cluster_args::STAT_CELL_HIZ],
+        shadow_spill: ca[cluster_args::STAT_SHADOW_SPILL],
+        ranges: ca[cluster_args::CAND_PASS1 as usize + 3]
+            .saturating_add(ca[cluster_args::CAND_PASS2 as usize + 3]),
+        shadow_ranges: ca[cluster_args::DAG_SHADOW_RANGES as usize + 3],
+    };
     st.bvh_nodes_visited = ca[cluster_args::STAT_BVH_NODES_VISITED];
     st.dag_groups_selected = ca[cluster_args::STAT_GROUPS_SELECTED];
     st.tri_clusters_pass1 = ca[cluster_args::STAT_TRI_CLUSTERS_P1];

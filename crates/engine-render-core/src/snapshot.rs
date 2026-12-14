@@ -66,7 +66,7 @@ impl Default for GpuAtmosphereParams {
 /// Minimum world bounding radius for Far Shadow Cascade casters (consistent across CPU & GPU!).
 pub const FAR_SHADOW_MIN_RADIUS_M: f32 = 5.0;
 
-/// Shared `cluster_args_buf` (`uint[144]`, 576B) word offsets matching `shaders/common.slang`.
+/// Shared `cluster_args_buf` (`uint[212]`, 848B) word offsets matching `shaders/common.slang`.
 pub mod cluster_args {
     pub const BVH_PING_A: u32 = 0;
     pub const BVH_PING_B: u32 = 4;
@@ -115,7 +115,13 @@ pub mod cluster_args {
 
     pub const SHADOW_NEAR_BRICK: u32 = 128;
     pub const SHADOW_RETRY: u32 = 140;
-    pub const WORD_COUNT: usize = SHADOW_RETRY as usize + 4;
+    pub use crate::layout::{DAG_SHADOW_NODES, DAG_SHADOW_RANGES, STAT_SHADOW_SPILL};
+    pub use crate::layout::{
+        STAT_CELL_HIZ, STAT_CELL_REJECT, STAT_COMPLEX_NODES, STAT_DOUBLE_GROUPS,
+        STAT_INSTANCE_DEFER, STAT_INSTANCE_RECOVER, STAT_QUEUE_OVERFLOW, STAT_RANGE_CLUSTERS,
+        STAT_SHADOW_SHARED, STAT_SIMPLE_NODES, STAT_STREAM_REQUESTS,
+    };
+    pub const WORD_COUNT: usize = DAG_SHADOW_RANGES as usize + 4;
     pub const BYTE_COUNT: usize = WORD_COUNT * std::mem::size_of::<u32>();
     pub const BVH_MAIN: [u32; 8] = [
         BVH_PING_A,
@@ -127,7 +133,7 @@ pub mod cluster_args {
         132,
         136,
     ];
-    pub const BVH_RECOVERY: [u32; 3] = [BVH_DEFERRED, 120, 124];
+    pub const BVH_RECOVERY: [u32; 8] = [BVH_DEFERRED, 120, 124, 144, 148, 152, 156, 160];
 }
 
 /// 48-byte dynamic-only previous-frame affine transform (`GpuPrevModel`).
@@ -194,8 +200,13 @@ pub struct GpuCamera {
     pub geom_page_used_bits_bda: u64,
     /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[]`) for zero-flattening Nanite Assemblies!
     pub assembly_transforms_bda: u64,
+    pub cull_materials_bda: u64,
+    pub expansion_groups: u32,
+    pub culling_flags: u32,
+    /// X = DAG error tolerance, Y/Z = software size limits, W = near plane.
+    pub cull_limits: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuCamera>() == 752);
+const _: () = assert!(std::mem::size_of::<GpuCamera>() == 784);
 
 /// Cache-line aligned 64-byte physical light shared by all light kinds.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -208,7 +219,7 @@ pub struct GpuLight {
 }
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 64);
 
-/// 112-byte scene-agnostic GPU material record pointing to Bindless/SVT texture slots + generic custom params.
+/// 128-byte scene-agnostic GPU material record pointing to Bindless/SVT texture slots + generic custom params.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuMaterial {
@@ -228,8 +239,9 @@ pub struct GpuMaterial {
     /// - Foliage (`VERTEX_PALETTE`): rgb = tip_color, w = spatial_variation
     /// - Water: x = wave_speed, y = world_wave_amp, z = uv_flow_speed, w = uv_disp_amp
     pub custom_vec1: [f32; 4],
+    pub displacement: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 112);
+const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 128);
 
 /// 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),
 /// shared ONCE per unique `NaniteAssemblyAsset` across all GPU instances referencing it!
@@ -725,6 +737,18 @@ pub fn encode_material_gpu(
         extra_slots: [detail_a_slot, detail_b_slot, detail_c_slot, mat_flags],
         custom_vec0,
         custom_vec1,
+        displacement: [
+            mat.max_world_offset
+                .abs()
+                .max(if matches!(mat.shading, ShadingModel::Water) {
+                    mat.water_wave_params[1].abs()
+                } else {
+                    0.
+                }),
+            mat.max_local_displacement.abs(),
+            0.,
+            0.,
+        ],
     }
 }
 

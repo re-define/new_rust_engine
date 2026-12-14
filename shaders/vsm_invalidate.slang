@@ -1,12 +1,14 @@
 // Static caster membership is recomputed per absolute light page. This catches
 // both sides of a move or removal, even when the old page was offscreen.
 import common;
+import ndag;
 
 struct VsmInvalidPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t vsm_frame_bda;
     uint64_t vsm_dynamic_mask_bda; // 10 dynamic words followed by 320 uint2 signatures
+    uint64_t skin_mats_bda;
     uint instance_count;
     uint _pad0;
 };
@@ -41,10 +43,24 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVsmFrame f = *(GpuVsmFrame*)pc.vsm_frame_bda;
     uint* mask = (uint*)pc.vsm_dynamic_mask_bda;
-    float3 center = instBoundsCenterRel(inst, cam) + cam.camera_world_pos.xyz;
-    float2 xy = mul(f.world_to_sun, float4(center, 1.0)).xy;
-    float r = max(inst.bounds_sphere.w, 0.5) + 0.75;
+    float3 center = instBoundsCenterRel(inst, cam);
+    float2 xy = mul(f.world_to_sun, float4(center+cam.camera_world_pos.xyz, 1.0)).xy;
     bool dynamic = vsmDynamic(inst);
+    // The invalidation footprint must cover every page the traversal can draw.
+    // Preserve stable membership for cached wind, include each attachment's
+    // actual skin transforms and displacement for a moving caster.
+    float r = max(inst.bounds_sphere.w,0.5)+0.75;
+    if (inst.assembly_transform_count==0u)
+        r += materialEnvelope(cam,inst.material_idx,extentScale(instModelRel(inst,cam)));
+    if (dynamic || inst.assembly_transform_count>0u) {
+        for (uint p=0u; p<max(1u,inst.assembly_transform_count); ++p) {
+            uint slot = inst.assembly_transform_count==0u ? ASSEMBLY_PART_NONE : inst.assembly_transform_offset+p;
+            DagPart d;
+            if (!openPart(cam,inst,pc.skin_mats_bda,slot,false,d)) continue;
+            float4 b = nodeBounds(d,inst,pc.skin_mats_bda,dagNode(d,0u));
+            r = max(r,distance(center,b.xyz)+b.w);
+        }
+    }
     uint key = 0u;
     if (!dynamic) {
         // Physical slots and assembly offsets can move when an unrelated

@@ -68,6 +68,7 @@ fn main() -> Result<()> {
             run,
             frames,
             args.shadow_limit,
+            args.geometry,
             args.profile.as_deref().map(|p| (p, args.profile_mode)),
         ),
         Mode::Graphs(dir) => graphs::run(scene, &assets, &dir, run, args.graph_frame.unwrap_or(12)),

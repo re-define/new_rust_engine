@@ -87,6 +87,9 @@ impl EngineRuntime {
                 continue;
             };
             let mut reset = input.reset;
+            if input.reset || frame.ctx.time.resets_history() {
+                uaf.history.clear();
+            }
             if input.cold {
                 if uaf.desired_clip_range.is_none() {
                     uaf.desired_clip_range = rig.bank.sample_range_by_prefix("idle");
@@ -150,6 +153,22 @@ impl EngineRuntime {
             jobs.sort_unstable_by_key(|job| job.skeleton as *const SkeletonAsset);
         }
         self.evaluated_poses = evaluate_pose_jobs(&self.workers, &mut jobs);
+        // Worker order is by rig for locality. Make the public event order independent
+        // of allocation addresses, worker count, and ECS row migration.
+        anim.events.clear();
+        for job in jobs {
+            let actor = job.instance;
+            anim.events
+                .extend(actor.notifies().iter().cloned().map(|e| (actor.entity, e)));
+        }
+        anim.events
+            .sort_by_key(|(actor, _)| (actor.index, actor.generation));
+        let events = self
+            .world
+            .resource_mut::<AnimationEvents>()
+            .expect("animation events resource");
+        events.frame_id = frame.ctx.time.frame_id;
+        std::mem::swap(&mut events.entries, &mut anim.events);
         frame.foliage = (foliage_skin_base, prev_foliage_skin_base);
         anim.palette_capacity = skin_matrices.len() - foliage_size;
         frame.skins = skin_matrices;
@@ -204,6 +223,21 @@ impl EngineRuntime {
         }
         anim.palette_capacity += skin_matrices.len() - before;
         if !anim.physical.is_empty() {
+            // Only physical overrides can differ from the already recorded post-IK pose.
+            for input in &anim.inputs {
+                let entity = self.agent_ids[input.index];
+                if anim.physical.contains_key(&entity)
+                    && let Some(rig) = anim.rigs.get(&input.skeleton)
+                    && rig.bank.graph.evaluation().history == engine_uaf::PoseStage::Published
+                    && let Some(&(first, len)) = entity_skin_slices.get(&entity)
+                    && let Some(inst) = self.world.component_mut::<UafInstance>(entity)
+                {
+                    inst.history.publish(
+                        &rig.binding,
+                        &skin_matrices[first as usize..(first + len) as usize],
+                    );
+                }
+            }
             for &(id, pos, rot) in &phys_in.pose_targets {
                 if self.world.component::<crate::BoneCollider>(id).is_some() {
                     self.world.set_world_transform(id, pos, rot, None);

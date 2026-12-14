@@ -268,6 +268,7 @@ impl GpuSystemGraph {
             light_grid_buf,
             feedback_buf,
             feedback_readback_buf,
+            dag_indices_buf,
             bvh_nodes_a_buf,
             bvh_nodes_b_buf,
             bvh_deferred_buf,

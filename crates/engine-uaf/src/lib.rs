@@ -3,7 +3,12 @@
 //! update/evaluation boundaries and the supported subset of UAF concepts.
 
 pub mod program;
-pub use program::{EvaluationGraph, EvaluationStats};
+pub use program::{
+    AnimationNotify, EvaluationGraph, EvaluationStats, NotifyKind, PoseTrait, TraitRegistry,
+    TraitUpdate, UpdateStats,
+};
+mod history;
+pub use history::{PoseHistory, PoseStage};
 pub mod graph;
 pub use graph::{AnimState, AnimationGraph, GraphPlayer};
 mod full_body_ik;

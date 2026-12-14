@@ -51,7 +51,7 @@ flowchart TD
 
 [材质系统](../crates/render-material/src/lib.rs) 清理元数据和虚拟纹理反馈，按像素统计分桶，前缀分配后散射到连续列表。PBR、Toon、Foliage、Water、Emitter 和 Terrain 各自记录一次间接调度。着色模型共享可见性索引，写入 GBuffer、运动向量及纹理反馈。
 
-当前间接参数表支持最多 8 层 BVH，节点级遮挡只在恢复队列能遍历到底的层级启用。若导入数据超出层数，构图会报错。扩容时需要同时更新 [间接参数布局](../crates/engine-render-core/src/snapshot.rs)、着色器中的字偏移和 Pass 名称，并验证各段不重叠。
+主视图、恢复和阴影各有最多 8 层 BVH 的间接参数。实例、子树和单簇都可因上帧遮挡被延后，在本帧中间深度就绪后复查。带运动历史的实例使用对应帧的模型矩阵和蒙皮。详见 [NDAG 遍历与对照实验](ndag-culling.md)。若导入数据超出层数，构图会报错。扩容时需要同时更新 [间接参数布局](../crates/engine-render-core/src/snapshot.rs)、着色器中的字偏移和 Pass 名称，并验证各段不重叠。
 
 ## 切换光照、阴影、粒子和 PCG
 

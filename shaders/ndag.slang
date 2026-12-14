@@ -1,0 +1,391 @@
+// Shared geometry traversal. Camera and light views have different projections,
+// but must agree on the resident cut, material envelope and deformed geometry.
+import common;
+
+static const uint DAG_SIMPLE = 1u;
+static const uint DAG_RETEST_INSTANCE = 2u;
+static const uint DAG_RANGE_ROOT = 1u << 8u;
+static const uint DAG_PART_SIMPLE = 1u << 10u;
+
+struct DagPart {
+    GpuClusterAsset asset;
+    float4x4 model;      // render transform, including any assembly attachment
+    float4x4 lod;        // shared by both sides of the same cut
+    float scale;
+    float lodScale;
+    float inflate;
+    uint material;
+    bool simple;
+};
+
+bool simpleInstance(GpuDrawInstance inst, uint part) {
+    return part == ASSEMBLY_PART_NONE && inst.skin_offset == 0xffffffffu &&
+           inst.prev_model_idx == 0xffffffffu;
+}
+
+// For a scaled rotation this is just the largest column length. Off-diagonal
+// terms also bound shear in hierarchical transforms (row sums of the Gram matrix).
+float extentScale(float4x4 m) {
+    float3 a = float3(m[0][0],m[1][0],m[2][0]);
+    float3 b = float3(m[0][1],m[1][1],m[2][1]);
+    float3 c = float3(m[0][2],m[1][2],m[2][2]);
+    float ab = abs(dot(a,b)), bc = abs(dot(b,c)), ac = abs(dot(a,c));
+    return sqrt(max(1e-12,max(dot(a,a)+ab+ac,max(dot(b,b)+ab+bc,dot(c,c)+ac+bc))));
+}
+
+float materialEnvelope(GpuCamera cam, uint material, float scale) {
+    float2 offset = ((GpuMaterial*)cam.cull_materials_bda)[material].displacement.xy;
+    return offset.x + scale * offset.y;
+}
+
+bool openPart(GpuCamera cam, GpuDrawInstance inst, uint64_t skins, uint part,
+              bool simple, out DagPart d) {
+    GpuMeshTableEntry mesh;
+    d.simple = simple;
+    if (simple) {
+        d.model = instModelRel(inst,cam);
+        d.lod = d.model;
+        d.material = inst.material_idx;
+        mesh = instMesh(inst,cam);
+    } else {
+        resolveAssemblyEffective(cam,inst,skins,part,mesh,d.material,d.model,d.lod);
+    }
+    if (mesh.cluster_asset_bda == 0) return false;
+    d.asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
+    d.scale = extentScale(d.model);
+    d.lodScale = part == ASSEMBLY_PART_NONE ? d.scale : extentScale(d.lod);
+    d.inflate = materialEnvelope(cam,d.material,d.scale);
+    return d.asset.bvh_node_count > 0u;
+}
+
+void previousPart(GpuCamera cam, inout GpuDrawInstance inst, uint64_t skins,
+                  uint part, inout DagPart d) {
+    if (d.simple) return;
+    if (part == ASSEMBLY_PART_NONE) d.model = instPrevModelRel(inst,cam);
+    else {
+        GpuMeshTableEntry mesh;
+        uint material;
+        float4x4 unused;
+        float4 tint;
+        resolveAssemblyEffectiveDual(cam,inst,skins,part,mesh,material,unused,d.model,tint);
+    }
+    inst.skin_offset = previousSkinOffset(inst);
+    d.scale = extentScale(d.model);
+    d.inflate = materialEnvelope(cam,d.material,d.scale);
+}
+
+bool historyValid(GpuCamera cam, GpuDrawInstance inst) {
+    return (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) == 0u && inst.motion_invalid == 0u;
+}
+
+// Min/max effective distance of the projected footprint. In the radial
+// section of the view cone, the silhouette rays are tangent to the sphere.
+// Clamp each ray to the section at the near plane if its contact is behind it.
+float2 projectedEdgeScales(GpuCamera cam, float3 center, float radius) {
+    if (cam.proj[3][3] >= 1.0) return 1.0.xx;
+    float nearZ = cam.cull_limits.w;
+    float z = -mul(cam.view,float4(center,1.0)).z;
+    float r2 = radius*radius;
+    float d2 = dot(center,center);
+    float lateral = sqrt(max(0.0,d2-z*z));
+    if (z + radius <= nearZ) return 0.0.xx;
+    float tangent = sqrt(max(d2-r2,0.0));
+    float2 cosines = (z*tangent + lateral*radius*float2(-1.0,1.0)) / max(d2,1e-12);
+    float dz = nearZ - z;
+    if (cosines.x*tangent < nearZ) {
+        float width = sqrt(max(0.0,r2-dz*dz));
+        float2 u = max(lateral + float2(width,-width),0.0);
+        float2 clipped = nearZ*rsqrt(u*u + nearZ*nearZ);
+        cosines.x = clipped.x;
+        if (cosines.y*tangent < nearZ) cosines.y = clipped.y;
+    }
+    if (lateral*lateral + max(dz,0.0)*max(dz,0.0) <= r2) cosines.y = 1.0;
+    return saturate(cosines)*max(float2(z-radius,z+radius),nearZ);
+}
+
+// Projected pixels per local unit at the nearest and farthest extent. Both
+// adjacent cuts use the very same LOD transform, including attached parts.
+float2 cameraScale(GpuCamera cam, DagPart d, float4 sphere) {
+    float3 center = mul(d.lod,float4(sphere.xyz,1.0)).xyz;
+    float2 distances = projectedEdgeScales(cam,center,sphere.w*d.lodScale);
+    float focal = 0.5 * max(float(cam.screen_and_counts.y)*abs(cam.proj[1][1]),
+                            float(cam.screen_and_counts.x)*abs(cam.proj[0][0]));
+    return d.lodScale*focal / max(distances,1e-6);
+}
+
+float cameraError(GpuCamera cam, DagPart d, float4 sphere, float error) {
+    if (error >= 1e30) return 1e30;
+    if (error <= 0.0) return 0.0;
+    return error*cameraScale(cam,d,sphere).x;
+}
+
+GpuBvhNode dagNode(DagPart d, uint index) {
+    return ((GpuBvhNode*)d.asset.bvh_bda)[index];
+}
+uint dagChild(GpuBvhNode parent, uint index, uint lane) {
+    return parent.child_count == 0u ? index : parent.first_child_or_group + lane;
+}
+uint dagNodeSlot(uint count, uint expansion, uint3 groupID, uint ordinal, out bool deep) {
+    // A fused group consumes one root instead of eight. Spending seven spare
+    // slots on each upgrade keeps the indirect group count monotonic.
+    uint budget = min(count,expansion);
+    uint capacity = budget*BVH_NODES_PER_WG;
+    uint fused = (capacity-min(count,capacity))/(BVH_NODES_PER_WG-1u);
+    uint group = groupID.x+MESH_ROW_GROUPS*groupID.y;
+    deep = group < fused;
+    return  deep ? group : fused+(group-fused)*BVH_NODES_PER_WG+ordinal/BVH_FANOUT;
+}
+
+// A leaf encountered at either level is consumed exactly once. Fanout is
+// bounded by BVH_FANOUT, including unbalanced trees and one-node assets.
+bool dagFrontier(DagPart d, uint parentIndex, GpuBvhNode parent, bool deep,
+                 uint ordinal, out uint index, out GpuBvhNode node) {
+    index = parentIndex;
+    node = parent;
+    uint sub = ordinal % BVH_FANOUT;
+    uint lane = deep ? ordinal / BVH_FANOUT : sub;
+    if (lane>=max(parent.child_count,1u)) return false;
+    index = dagChild(parent,parentIndex,lane);
+    node = dagNode(d,index);
+    if (deep) {
+        if (sub>=max(node.child_count,1u)) return false;
+        if (node.child_count!=0u) {
+            index = dagChild(node,index,sub);
+            node = dagNode(d,index);
+        }
+    }
+    return true;
+}
+
+bool openRange(uint3 groupID, uint ordinal, uint64_t buffer, uint count, out uint4 record) {
+    uint index = (groupID.x+MESH_ROW_GROUPS*groupID.y)*(64u/DAG_RANGE_WIDTH)+ordinal/DAG_RANGE_WIDTH;
+    record = 0u;
+    if (index >= count) return false;
+    record = ((uint4*)buffer)[index];
+    uint lane = ordinal % DAG_RANGE_WIDTH;
+    record.y += lane;
+    return lane < (record.z & 255u);
+}
+
+bool residentGroup(DagPart d, uint index, out GpuClusterGroup group) {
+    if (index >= d.asset.group_count) { group = (GpuClusterGroup)0; return false; }
+    group = ((GpuClusterGroup*)d.asset.groups_bda)[index];
+    return group.resident_page_cluster != PHYS_PAGE_INVALID;
+}
+// A whole leaf may be too coarse even at its far end. Reject it only if
+// every replacement is resident. The flag is patched on both install and
+// eviction, so reading it here also handles a partially resident group.
+bool hasStreamingFallback(GpuCamera cam, GpuClusterGroup group) {
+    uint packed = group.resident_page_cluster;
+    uint64_t address = geomPageBda(cam,packed);
+    GpuGeomPageHeader h = *(GpuGeomPageHeader*)address;
+    GpuMeshlet* clusters = (GpuMeshlet*)(address + uint64_t(h.meshlets_off));
+    uint start = geomPageLocalCluster(packed);
+    for (uint i=0u; i<(group.count_and_page & 0xffffu); ++i)
+        if ((clusters[start+i].flags & MESHLET_FLAG_STREAMING_LEAF)!=0u) return true;
+    return false;
+}
+bool selectCluster(GpuMeshlet m, bool finer) {
+    return !finer || (m.flags & MESHLET_FLAG_STREAMING_LEAF) != 0u;
+}
+void visibleClusterPage(GpuCamera cam, uint asset, uint packed, GpuMeshlet m,
+                        bool finer, float priority, bool shadow) {
+    markGeomPageUsed(cam,packed);
+    if (finer) emitGeomPageRequest(cam,asset,m.flags>>16u,priority,shadow);
+}
+
+void unionBone(float4x4 skin, float3 center, float3 extent,
+               inout float3 lo, inout float3 hi) {
+    float3 c = mul(skin,float4(center,1.0)).xyz;
+    float3 e = transformAabbExtent(skin,extent);
+    lo = min(lo,c-e);
+    hi = max(hi,c+e);
+}
+float4 transformBounds(DagPart d, float3 lo, float3 hi) {
+    return float4(mul(d.model,float4((lo+hi)*0.5,1.0)).xyz,
+                  length((hi-lo)*0.5)*d.scale + d.inflate);
+}
+float4 rigidBounds(DagPart d, float4 sphere) {
+    return float4(mul(d.model,float4(sphere.xyz,1.0)).xyz,sphere.w*d.scale + d.inflate);
+}
+
+float4 nodeBounds(DagPart d, GpuDrawInstance inst, uint64_t matrices, GpuBvhNode n) {
+    if (d.simple || !hasSkinPalette(inst,matrices)) return rigidBounds(d,n.bounds_sphere);
+    float4x4* bones = ((float4x4*)matrices) + inst.skin_offset;
+    uint count = instSkinCount(inst);
+    // v10 masks say which joints move vertices, not whether *all* vertices
+    // have weights. Skinning leaves zero-weight vertices in their bind pose.
+    float3 lo = n.box_center-n.box_extent, hi = n.box_center+n.box_extent;
+    // A larger rig can have missing influences even with a non-zero mask.
+    if (count > 12u || n.bone_mask == 0u) {
+        for (uint i=0u; i<count; ++i)
+            unionBone(bones[i],n.box_center,n.box_extent,lo,hi);
+    } else {
+        uint mask = n.bone_mask;
+        while (mask != 0u) {
+            uint index = min(firstbitlow(mask),count-1u);
+            mask &= mask-1u;
+            unionBone(bones[index],n.box_center,n.box_extent,lo,hi);
+        }
+    }
+    return transformBounds(d,lo,hi);
+}
+
+float4 clusterBounds(DagPart d, GpuDrawInstance inst, uint64_t matrices,
+                     uint64_t page, GpuGeomPageHeader hdr, GpuMeshlet m, out float brickDiameter) {
+    bool voxel = (m.flags & MESHLET_FLAG_VOXEL_BRICKS) != 0u;
+    uint mask = (m.flags & 0xffffu) >> DAG_BRICK_JOINT_SHIFT;
+    GpuVoxelBrick* bricks = (GpuVoxelBrick*)(page + uint64_t(hdr.bricks_off));
+    brickDiameter = 1e30;
+    if (d.simple || !hasSkinPalette(inst,matrices)) {
+        if (voxel && mask!=0u)
+            brickDiameter = d.scale * (4.0 * 1.73205081) * bricks[m.vertex_offset].origin_size.w;
+        return rigidBounds(d,m.bounds_sphere);
+    }
+    float4x4* bones = ((float4x4*)matrices) + inst.skin_offset;
+    uint count = instSkinCount(inst);
+    float3 lo = 1e25, hi = -1e25;
+    if (voxel) {
+        // The runtime page carries all dominant joints, not the top four
+        // aggregate weights. Bounding the complete occupied box for each
+        // joint encloses every brick, even when different joints diverge.
+        if (mask!=0u) {
+            float diagonal2 = 0.0;
+            while (mask!=0u) {
+                float4x4 skin = bones[min(firstbitlow(mask),count-1u)];
+                mask &= mask-1u;
+                unionBone(skin,m.box_center,m.box_extent,lo,hi);
+                float3 axes = transformAabbExtent(skin,1.0.xxx);
+                diagonal2 = max(diagonal2,dot(axes,axes));
+            }
+            brickDiameter = d.scale * 4.0 * bricks[m.vertex_offset].origin_size.w * sqrt(diagonal2);
+        } else {
+            // Heterogeneous bricks or a wider rig: bound each brick. Only the
+            // complete projected cluster can qualify this range for software.
+            for (uint k=0u; k<m.vertex_count; ++k) {
+                GpuVoxelBrick b = bricks[m.vertex_offset+k];
+                float3 radius = 2.0*b.origin_size.w;
+                unionBone(bones[min(b.joint_idx,count-1u)],b.origin_size.xyz+radius,radius,lo,hi);
+            }
+        }
+    } else if (hdr.skin_verts_off == 0u) {
+        // A rigid assembly part already contains the parent joint in d.model.
+        return rigidBounds(d,m.bounds_sphere);
+    } else {
+        // The joint list omits the identity contribution of rigid vertices.
+        lo = m.box_center-m.box_extent;
+        hi = m.box_center+m.box_extent;
+        if (hdr.bone_inf_off == 0u || m.bone_influence_count == 0u ||
+            (count > 12u && m.bone_influence_count >= 12u)) {
+            for (uint i=0u; i<count; ++i) unionBone(bones[i],m.box_center,m.box_extent,lo,hi);
+        } else {
+            uint* influences = (uint*)(page+uint64_t(hdr.bone_inf_off));
+            for (uint i=0u; i<m.bone_influence_count; ++i) {
+                uint bone = influences[m.bone_influence_offset+i] >> 8u;
+                unionBone(bones[min(bone,count-1u)],m.box_center,m.box_extent,lo,hi);
+            }
+        }
+    }
+    return transformBounds(d,lo,hi);
+}
+
+// Historical and shadow bounds have no raster-routing decision.
+float4 clusterBounds(DagPart d, GpuDrawInstance inst, uint64_t matrices,
+                     uint64_t page, GpuGeomPageHeader hdr, GpuMeshlet m) {
+    float unused;
+    return clusterBounds(d,inst,matrices,page,hdr,m,unused);
+}
+
+// Wave-coalesced queue publication. All active lanes at a call site target
+// one record type and counter. An extra Y row covers a full 524288-node queue.
+uint reserveDag(uint* args, uint word, uint count, uint limit, uint expansion, bool nodes) {
+    uint total = WaveActiveSum(count);
+    uint prefix = WavePrefixSum(count);
+    uint base = 0u;
+    if (WaveIsFirstLane() && total > 0u) {
+        InterlockedAdd(args[word+3u],total,base);
+        uint accepted = min(limit,base+total);
+        if (base < accepted) {
+            uint groups;
+            if (nodes) {
+                uint wide = (accepted+BVH_NODES_PER_WG-1u)/BVH_NODES_PER_WG;
+                groups = clamp(expansion,wide,accepted);
+            } else {
+                const uint records = 64u / DAG_RANGE_WIDTH;
+                groups = (accepted+records-1u)/records;
+            }
+            publishGridIndirect(args+word,groups-1u);
+        }
+        if (base+total > limit) {
+            uint stat = word >= DAG_SHADOW_NODES ? STAT_SHADOW_SPILL : STAT_QUEUE_OVERFLOW;
+            InterlockedAdd(args[stat],base+total-max(base,limit));
+        }
+    }
+    return WaveReadLaneFirst(base)+prefix;
+}
+
+void queueNode(uint* args, uint word, uint64_t dst, uint4 job, uint limit, uint expansion) {
+    uint slot = reserveDag(args,word,1u,limit,expansion,true);
+    if (slot < limit) ((uint4*)dst)[slot] = job;
+}
+
+void queueRange(uint* args, uint word, uint64_t dst, uint limit,
+                uint instance, uint part, uint packed, uint count, uint flags) {
+    uint slots = (count+DAG_RANGE_WIDTH-1u)/DAG_RANGE_WIDTH;
+    uint base = reserveDag(args,word,slots,limit,0u,false);
+    for (uint i=0u; i<slots && base+i<limit; ++i) {
+        uint start = i*DAG_RANGE_WIDTH;
+        ((uint4*)dst)[base+i] = uint4(instance,packed+start,flags | min(count-start,DAG_RANGE_WIDTH),part);
+    }
+    if (word == DAG_SHADOW_RANGES) return;
+    uint clusters = WaveActiveSum(count);
+    uint groups = WaveActiveCountBits(true);
+    if (WaveIsFirstLane()) {
+        InterlockedAdd(args[STAT_RANGE_CLUSTERS],clusters);
+        InterlockedAdd(args[CARGS_STAT_GROUPS_SELECTED],groups);
+    }
+}
+
+void queueRoot(uint* args, uint word, uint64_t dst, uint limit,
+               uint instance, uint part, DagPart d) {
+    uint end = min(d.asset.root_group_start+d.asset.root_group_count,d.asset.group_count);
+    uint total = 0u;
+    for (uint i=d.asset.root_group_start; i<end; ++i) {
+        GpuClusterGroup group;
+        if (!residentGroup(d,i,group)) continue;
+        uint count = group.count_and_page & 0xffffu;
+        queueRange(args,word,dst,limit,instance,part,group.resident_page_cluster,count,
+                   DAG_RANGE_ROOT | (d.simple ? DAG_PART_SIMPLE : 0u));
+        total += count;
+    }
+    uint n = WaveActiveSum(total);
+    if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_ROOT_EARLY_TERM_CL],n);
+}
+
+// Reduce actual deformed root bounds. Cells are rebuilt with the current slots
+// and transforms, so neither a streamed replacement nor a rebase needs a refit.
+float4 waveBounds(float4 sphere) {
+    float3 lo = WaveActiveMin(sphere.xyz-sphere.w);
+    float3 hi = WaveActiveMax(sphere.xyz+sphere.w);
+    return float4((lo+hi)*0.5,length(hi-lo)*0.5);
+}
+
+bool rootCut(GpuCamera cam, DagPart d, GpuBvhNode root) {
+    return d.asset.root_group_count > 0u &&
+        cameraError(cam,d,root.lod_sphere,d.asset.root_max_error) <= cam.cull_limits.x;
+}
+
+bool sphereInView(GpuCamera cam, float4 sphere) {
+    return sphereVisibleFrustum(cam,sphere.xyz,sphere.w);
+}
+
+struct DagHiZ {
+    uint64_t address;
+    uint width;
+    uint height;
+    uint footer;
+};
+bool dagOccluded(GpuCamera cam, DagHiZ hiz, float4 sphere, bool history) {
+    return sphereOccludedByHiZ(cam,hiz.address,hiz.width,hiz.height,hiz.footer,
+                               sphere.xyz,sphere.w,history);
+}

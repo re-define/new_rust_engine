@@ -1,5 +1,7 @@
 use super::*;
 
+mod ndag;
+
 #[test]
 #[ignore = "requires Vulkan and the highpass scene assets"]
 fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
@@ -101,6 +103,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
     let actor = engine.agent_ids()[0];
     let mut events = [0usize; 6];
     let mut max_joints = 0;
+    let mut contacts = [0u32; 2];
     for i in 0..365 {
         let out = engine.step_frame(
             cam.clone(),
@@ -115,6 +118,28 @@ fn highpass_streaming_round_trip() -> Result<()> {
             .unwrap();
         assert_eq!(q.source_frame(), Some(i as u64 + 1));
         assert!(q.collider_count() > 0);
+        let batch = engine
+            .world
+            .resource::<engine_runtime::AnimationEvents>()
+            .unwrap();
+        assert_eq!(batch.frame_id, i as u64 + 1);
+        assert!(batch.entries.windows(2).all(|pair| {
+            let ((a, x), (b, y)) = (&pair[0], &pair[1]);
+            if a == b {
+                x.fraction <= y.fraction
+            } else {
+                (a.index, a.generation) < (b.index, b.generation)
+            }
+        }));
+        for (id, notify) in &batch.entries {
+            assert!((0.0..=1.0).contains(&notify.fraction));
+            assert!(engine.agent(*id).is_some());
+            match notify.name.as_ref() {
+                "foot_r" => contacts[0] += 1,
+                "foot_l" => contacts[1] += 1,
+                _ => {}
+            }
+        }
         assert_eq!(
             out.simulation_stamp.map(|s| s.submission_frame),
             (i > 0).then_some(i as u64)
@@ -141,6 +166,11 @@ fn highpass_streaming_round_trip() -> Result<()> {
         engine.agent(actor).unwrap().mover.state.position
     );
     assert!(events.iter().all(|n| *n > 0));
+    println!("Highpass right/left foot events {contacts:?}");
+    assert!(contacts.iter().all(|n| *n > 0));
+    let history = &engine.agent(actor).unwrap().uaf.history;
+    assert_eq!(history.len(), engine_uaf::PoseHistory::CAPACITY);
+    assert!(history.foot_features(false).is_some());
     let position = engine.agent(actor).unwrap().mover.state.position;
     assert!(
         position.z > 20. && position.y.abs() < 0.2,

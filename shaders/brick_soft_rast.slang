@@ -17,7 +17,7 @@ struct BrickSoftPush {
     uint64_t skin_mats_bda;
     uint64_t soft_bricks_bda;    // Front-to-Back sorted uint4[]: (inst_idx, meshlet_idx, brick_local, packed_fade)
     uint64_t vis64_bda;          // uint64_t[width * height] canonical VisBuffer64!
-    uint64_t cluster_args_bda;   // uint[144]
+    uint64_t cluster_args_bda;   // uint[176]
     uint count_word_idx;         // 67 = pass1, 71 = pass2
     uint pass_bit;               // 0 = pass1, 1 = pass2
 };

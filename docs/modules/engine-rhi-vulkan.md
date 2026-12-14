@@ -34,6 +34,8 @@
 
 ## 资源所有权和命令录制
 
+[GpuBuffer::read_mapped](../../crates/engine-rhi-vulkan/src/resources.rs) 只返回 Vulkan 缓冲区声明的范围，分配器给出的尾部对齐字节不能当作有效数据。以 641×359 的 Vis64 为例，恰好应读到 230,119 个 `u64`。验证命令见 [NDAG 测试](../ndag-culling.md)。
+
 [PipelinePool](../../crates/engine-rhi-vulkan/src/pipelines.rs) 持有设备引用和已经创建的管线。临时着色器模块在一次创建调用结束后释放。建到中途失败时，池也接管 Vulkan 随错误返回的有效管线。顶点管线提供顶点输入和图元装配状态，网格着色器直接输出图元。VSM 图集写入使用未指定深度附件的变体。
 
 [图像和瞬时堆](../../crates/engine-rhi-vulkan/src/resources/images.rs)将创建图像、查询内存要求、绑定和建立视图分开。`TransientImage` 在绑定前持有图像，`bind` 校验设备身份并为一组图像分配共享内存。可用内存类型取交集，堆大小取各个对齐区间末端的最大值，未复用时的大小按图像要求求和。`GpuImage` 析构时先销毁视图与图像，最后一个堆引用释放后才回收共享分配。

@@ -23,6 +23,8 @@ pub struct RenderThreadMetrics {
     pub rhi: RhiStats,
     pub rdg: RdgCompileReport,
     pub gpu_stream: GpuStreamStats,
+    /// Optional, per-pixel reverse-Z depth bits (high 32) and visibility ID (low 32).
+    pub visibility: Option<Arc<[u64]>>,
     pub width: u32,
     pub height: u32,
     pub triangles_drawn: u64,
@@ -310,8 +312,20 @@ fn execute_render_frame(
         (rhi.latest_stats(), None)
     };
 
+    let visibility = if readback_rgba && let Some(buffer) = &gpu_scene.targets.readback_visibility {
+        Some(
+            buffer
+                .read_mapped()?
+                .chunks_exact(8)
+                .map(|b| u64::from_ne_bytes(b.try_into().unwrap()))
+                .collect(),
+        )
+    } else {
+        None
+    };
     Ok((
         RenderThreadMetrics {
+            visibility,
             rt_ms,
             gpu_wait_ms,
             rhi: rhi_stats,

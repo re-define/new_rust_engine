@@ -1,0 +1,335 @@
+use super::*;
+use engine_assets::{MaterialAsset, primitives};
+use engine_render_core::{
+    CameraSnapshot, DenoiseMode, DirectMode, GeometryTuning, GpuStreamStats, IndirectMode,
+    ParticleMode, PcgMode, RenderOptions, ShadowMode,
+};
+use engine_runtime::EngineRuntime;
+use engine_world::{ClusterGeometryComponent, EntitySpawnDesc, GeometryMode};
+use glam::{DVec3, Vec3};
+use scene_shared::day_night::CelestialFrame;
+use std::sync::Arc;
+
+const SIZE: [u32; 2] = [641, 359];
+const CENTER: DVec3 = DVec3::new(4., 96., 4.);
+const DIRECTION: DVec3 = DVec3::new(0., 0.8, 0.6);
+
+fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
+    let run = packages::StudioRun {
+        size: SIZE,
+        npcs: 36,
+        render: RenderOptions {
+            shadow: ShadowMode::Vsm,
+            direct: DirectMode::Clustered,
+            indirect: IndirectMode::Ibl,
+            particles: ParticleMode::Off,
+            pcg: PcgMode::Scatter,
+        },
+    };
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    engine.synchronous_streaming = true;
+    engine.use_scene_camera = true;
+    engine.world.update_streaming(scene.sample_camera(0.).0)?;
+    engine.render_config.enable_taa = false;
+    engine.render_config.capture_visibility = true;
+    engine.render_config.denoise_mode = DenoiseMode::Off;
+    let cel = clock.publish_daylight(
+        &mut engine.world,
+        engine.hour_override,
+        false,
+        FrameInput::WARMUP,
+    );
+    Ok((engine, scene, cel))
+}
+
+fn single_level() -> GeometryTuning {
+    GeometryTuning {
+        instance_hierarchy: false,
+        instance_hiz: false,
+        node_hiz: false,
+        cluster_hiz: false,
+        expansion_groups: 0,
+        ..Default::default()
+    }
+}
+
+fn capture(
+    engine: &mut EngineRuntime,
+    view: &CameraSnapshot,
+    phase: &str,
+    setting: GeometryTuning,
+    count: usize,
+) -> Result<(Arc<[u64]>, GpuStreamStats)> {
+    engine.render_config.geometry = setting;
+    let mut out = engine.step_frame(view.clone(), FrameInput::WARMUP, true, None, phase)?;
+    for _ in 1..count {
+        out = engine.step_frame(view.clone(), FrameInput::WARMUP, true, None, phase)?;
+    }
+    let stats = out.metrics.gpu_stream;
+    assert_eq!(
+        (stats.traversal.overflow, stats.traversal.shadow_spill),
+        (0, 0)
+    );
+    assert!(!stats.shadow_retried);
+    Ok((out.metrics.visibility.unwrap(), stats))
+}
+
+// Look into an empty region. Only the test objects can write depth here.
+fn sky_view(scene: &StudioScene, cel: &CelestialFrame) -> CameraSnapshot {
+    make_camera(
+        scene.camera(),
+        (CENTER - 12. * DIRECTION, CENTER),
+        SIZE,
+        SIZE,
+        cel,
+        [0.; 2],
+    )
+}
+
+fn compare(a: &[u64], b: &[u64]) {
+    assert_eq!(a.len(), (SIZE[0] * SIZE[1]) as usize);
+    assert_eq!(a.len(), b.len());
+    let mut changed = 0usize;
+    let mut missing = 0usize;
+    let mut worst = 0f32;
+    for (&x, &y) in a.iter().zip(b) {
+        let z = |v: u64| f32::from_bits((v >> 32) as u32);
+        let (before, after) = (z(x), z(y));
+        changed += usize::from(before != after);
+        missing += usize::from((before == 0.) != (after == 0.));
+        worst = worst.max((before - after).abs());
+    }
+    println!(
+        "NDAG raw depth differences {changed}, coverage differences {missing}, max delta {worst}"
+    );
+    assert_eq!(missing, 0);
+    assert_eq!(changed, 0);
+}
+
+#[test]
+#[ignore = "requires Vulkan and Highpass assets"]
+fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()> {
+    let (mut engine, scene, cel) = fixture()?;
+    let reference = single_level();
+    let mut frame = |at, setting, count| {
+        let view = make_camera(
+            scene.camera(),
+            scene.sample_camera(at),
+            SIZE,
+            SIZE,
+            &cel,
+            [0.; 2],
+        );
+        capture(&mut engine, &view, cel.phase, setting, count)
+    };
+    let mut seen = [false; 4];
+    for at in [0., 0.32, 0.57] {
+        let (depth, base) = frame(at, reference, 28)?;
+        assert_eq!(base.traversal.fused_groups, 0);
+        assert_eq!(base.traversal.deferred, 0);
+        seen[0] |= base.traversal.simple > 0;
+        seen[1] |= base.traversal.complex > 0;
+        assert!(base.traversal.ranges > 0 && base.traversal.ranges < base.traversal.range_clusters);
+        let (fused, wide) = frame(
+            at,
+            GeometryTuning {
+                expansion_groups: 32768,
+                ..reference
+            },
+            10,
+        )?;
+        assert!(wide.traversal.fused_groups > 0 && wide.traversal.shadow_ranges > 0);
+        assert!(wide.traversal.shadow_shared > 0);
+        // Fusing can conservatively visit children whose parent would have
+        // been rejected. The winning depth must nevertheless be bit-identical.
+        assert_eq!(base.shadow_far_clusters, wide.shadow_far_clusters);
+        compare(&depth, &fused);
+        let (temporal, culled) = frame(at, GeometryTuning::default(), 12)?;
+        seen[2] |= culled.traversal.deferred > 0;
+        assert!(culled.traversal.recovered <= culled.traversal.deferred);
+        seen[3] |= culled.traversal.cell_frustum > 0;
+        compare(&depth, &temporal);
+    }
+    assert_eq!(seen, [true; 4]);
+    // Alternate reference and temporal frames. A newly revealed surface must
+    // recover on the first moving frame, before the history has settled.
+    let mut recovered = 0;
+    for step in 1..=20 {
+        let at = 0.57 + step as f32 * 0.001;
+        let (moving, a) = frame(at, GeometryTuning::default(), 1)?;
+        let (reference, b) = frame(at, reference, 1)?;
+        compare(&reference, &moving);
+        recovered += a.traversal.recovered + b.traversal.recovered;
+    }
+    assert!(
+        recovered > 0,
+        "moving camera did not exercise instance recovery"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Highpass assets"]
+fn ndag_recovers_complete_cells_as_soon_as_the_occluder_leaves() -> Result<()> {
+    let (mut engine, scene, cel) = fixture()?;
+    let reference = single_level();
+    let view = sky_view(&scene, &cel);
+    let frame =
+        |e: &mut EngineRuntime, setting, count| capture(e, &view, cel.phase, setting, count);
+    // Pack enough objects into one Morton tile to guarantee at least two
+    // complete cells irrespective of the surrounding scene's slot order.
+    // Removing the only occluder must reveal the whole set in this frame.
+    let material = engine
+        .assets
+        .insert_named("occlusion/material", MaterialAsset::default());
+    let sphere = engine
+        .assets
+        .insert_named("occlusion/sphere", primitives::uv_sphere(32, 16));
+    let cube = engine
+        .assets
+        .insert_named("occlusion/wall", primitives::unit_cube());
+    let spawn = |e: &mut EngineRuntime, mesh, position, scale: Vec3, mode| -> Result<_> {
+        let object = EntitySpawnDesc {
+            mesh,
+            material: material.id,
+            world_position: position,
+            scale,
+            bounds_radius: scale.length(),
+            ..Default::default()
+        };
+        let id = e.world.spawn(object)?;
+        e.world.insert_component(
+            id,
+            ClusterGeometryComponent {
+                mode,
+                ..Default::default()
+            },
+        );
+        Ok(id)
+    };
+    for i in 0..96 {
+        let offset = DVec3::X * (f64::from(i % 12) - 5.5)
+            + DVec3::new(0., 0.6, -0.8) * (f64::from(i / 12) - 3.5);
+        spawn(
+            &mut engine,
+            sphere.id,
+            CENTER + offset * 0.16,
+            Vec3::splat(0.07),
+            GeometryMode::ClusterLod,
+        )?;
+    }
+    let wall = spawn(
+        &mut engine,
+        cube.id,
+        CENTER - 6. * DIRECTION,
+        Vec3::splat(4.5),
+        GeometryMode::Traditional,
+    )?;
+    let (hidden, stats) = frame(&mut engine, GeometryTuning::default(), 11)?;
+    let stats = stats.traversal;
+    println!("Occluded Morton cells {stats:?}");
+    assert!(stats.cell_hiz >= 32 && stats.deferred >= 96);
+    assert_eq!(stats.recovered, 0);
+    engine.world.despawn(wall);
+    let (exposed, _) = frame(&mut engine, GeometryTuning::default(), 1)?;
+    // Vis64 is read synchronously. Ordinary traversal counters complete on
+    // reuse of the frame slot. Compare the very first exposed image, then
+    // drain the counter readback while the reference has all Hi-Z disabled.
+    let (depth, _) = frame(&mut engine, reference, 1)?;
+    assert!(
+        hidden
+            .iter()
+            .zip(exposed.iter())
+            .any(|(x, y)| x >> 32 != y >> 32)
+    );
+    assert!(depth.iter().filter(|x| *x >> 32 != 0).count() > 100);
+    compare(&depth, &exposed);
+    let (_, stats) = frame(&mut engine, reference, 1)?;
+    println!("Revealed Morton cells {:?}", stats.traversal);
+    assert!(stats.traversal.recovered >= 96);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Highpass assets"]
+fn ndag_skin_bounds_include_the_unweighted_vertices_in_a_mixed_mesh() -> Result<()> {
+    let (mut engine, scene, cel) = fixture()?;
+    let reference = single_level();
+    let view = sky_view(&scene, &cel);
+    let frame =
+        |e: &mut EngineRuntime, setting, count| capture(e, &view, cel.phase, setting, count);
+    let pixels = |depth: &[u64]| depth.iter().filter(|x| *x >> 32 != 0).count();
+    let (empty, _) = frame(&mut engine, reference, 4)?;
+    assert_eq!(pixels(&empty), 0);
+
+    // Use a dormant actor's one-joint palette. Weighted vertices are
+    // translated beyond the right plane. Zero-weight vertices must remain
+    // in their bind position, even when the parent mask contains that joint.
+    let source = *engine.agent_ids().last().unwrap();
+    engine.world.insert_component(
+        source,
+        engine_runtime::AgentPolicy {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    let far = glam::Mat4::from_translation(Vec3::X * 64.);
+    engine
+        .world
+        .component_mut::<engine_uaf::UafInstance>(source)
+        .unwrap()
+        .palette = vec![far];
+    let mut model = primitives::uv_sphere(32, 16);
+    model.joints = vec![[0; 4]; model.positions.len()];
+    model.weights = vec![[1., 0., 0., 0.]; model.positions.len()];
+    let handle = engine
+        .assets
+        .insert_named("occlusion/skinned", model.clone());
+    let material = engine
+        .assets
+        .insert_named("occlusion/material", MaterialAsset::default());
+    let actor_mesh = engine.world.spawn(EntitySpawnDesc {
+        mesh: handle.id,
+        material: material.id,
+        world_position: CENTER,
+        ..Default::default()
+    })?;
+    engine.world.insert_bundle(
+        actor_mesh,
+        (
+            engine_world::SkinComponent {
+                pose_source: source,
+            },
+            ClusterGeometryComponent {
+                mode: GeometryMode::ClusterLod,
+                ..Default::default()
+            },
+        ),
+    );
+    let (moved, _) = frame(&mut engine, reference, 6)?;
+    assert_eq!(engine.agent(source).unwrap().uaf.palette, [far]);
+    assert_eq!(
+        pixels(&moved),
+        0,
+        "fully weighted sphere must move out of view"
+    );
+    for (vertex, weights) in model.positions.iter().zip(&mut model.weights) {
+        if vertex[0] <= 0. {
+            *weights = [0.; 4];
+        }
+    }
+    engine.assets.insert_with_id(handle.id, model);
+    let (mixed, stats) = frame(&mut engine, GeometryTuning::default(), 6)?;
+    let stats = stats.traversal;
+    println!(
+        "Mixed-weight skin visible: {} pixels, {} complex nodes",
+        pixels(&mixed),
+        stats.complex
+    );
+    assert!(stats.complex > 0 && pixels(&mixed) > 100);
+    let (unoccluded, _) = frame(&mut engine, reference, 1)?;
+    compare(&unoccluded, &mixed);
+    Ok(())
+}

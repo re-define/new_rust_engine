@@ -18,6 +18,7 @@ pub(super) struct Instances {
     next: FrameColumn<u32>,
     occupied: Vec<bool>,
     pub slots: Vec<u32>,
+    pub dag: DagOrder,
     pub previous: Vec<GpuDrawInstance>,
     pub patches: Vec<GpuInstancePatch>,
     pub motion: Vec<GpuPrevModel>,
@@ -78,7 +79,99 @@ impl Instances {
         self.patches.clear();
         self.motion.clear();
         self.indirect.clear();
+        self.dag.begin();
         Ok(())
+    }
+}
+
+/// The persistent GPU table keeps its stable destinations. A much smaller list
+/// groups resolved NDAG slots by class and Morton tile for wave-sized cull cells.
+/// Only crossings of an 8 m tile, slot changes or class changes require a sort.
+#[derive(Default)]
+pub(super) struct DagOrder {
+    keys: Vec<u64>,
+    status: Vec<SlotStatus>,
+    updates: Vec<u32>,
+    slots: Vec<u32>,
+    merged: Vec<u32>,
+    count: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SlotStatus {
+    Retired,
+    Stable,
+    Moved,
+}
+
+impl DagOrder {
+    fn begin(&mut self) {
+        self.count = 0;
+        self.updates.clear();
+        self.status.fill(SlotStatus::Retired);
+    }
+    fn spread(v: f32) -> u32 {
+        let mut x = ((v * 0.125).floor() + 32768.).clamp(0., 65535.) as u32;
+        x = (x | (x << 8)) & 0x00ff00ff;
+        x = (x | (x << 4)) & 0x0f0f0f0f;
+        x = (x | (x << 2)) & 0x33333333;
+        (x | (x << 1)) & 0x55555555
+    }
+    pub fn add(&mut self, slot: u32, inst: &GpuDrawInstance) {
+        let [x, _, z, _] = inst.bounds_sphere;
+        let class = if inst.assembly_transform_count > 0 {
+            2u64
+        } else {
+            u64::from(inst.skin_offset != u32::MAX || inst.prev_model_idx != u32::MAX)
+        };
+        let key = (class << 32) | u64::from(Self::spread(x) | (Self::spread(z) << 1));
+        let i = slot as usize;
+        if i >= self.keys.len() {
+            self.keys.resize(i + 1, u64::MAX);
+            self.status.resize(i + 1, SlotStatus::Retired);
+        }
+        self.status[i] = if self.keys[i] == key {
+            SlotStatus::Stable
+        } else {
+            self.keys[i] = key;
+            self.updates.push(slot);
+            SlotStatus::Moved
+        };
+        self.count += 1;
+    }
+    pub fn finish(&mut self) -> &[u32] {
+        if self.updates.is_empty() && self.count == self.slots.len() {
+            return &self.slots;
+        }
+        // A moving character should not cause the entire forest to be sorted.
+        // Stable destinations form an already ordered run, even if ECS rows
+        // changed order or one resident cell replaced another at capacity.
+        let key = |slot: u32| (self.keys[slot as usize], slot);
+        self.updates.sort_unstable_by_key(|&slot| key(slot));
+        let mut incoming = self.updates.iter().copied().peekable();
+        self.merged.clear();
+        self.merged.reserve(self.count);
+        for &slot in &self.slots {
+            match self.status[slot as usize] {
+                SlotStatus::Retired => self.keys[slot as usize] = u64::MAX,
+                SlotStatus::Moved => {}
+                SlotStatus::Stable => {
+                    let current = (self.keys[slot as usize], slot);
+                    while let Some(&next) = incoming.peek() {
+                        if (self.keys[next as usize], next) >= current {
+                            break;
+                        }
+                        self.merged.push(next);
+                        incoming.next();
+                    }
+                    self.merged.push(slot);
+                }
+            }
+        }
+        self.merged.extend(incoming);
+        debug_assert_eq!(self.merged.len(), self.count);
+        std::mem::swap(&mut self.merged, &mut self.slots);
+        &self.slots
     }
 }
 
@@ -88,6 +181,97 @@ mod tests {
     fn id(index: u32) -> EntityId {
         EntityId::new(index, 1)
     }
+    #[test]
+    fn spatial_order_tracks_streaming_slots_motion_and_draw_class() {
+        let mut order = DagOrder::default();
+        let rigid = |x: f32| GpuDrawInstance {
+            skin_offset: u32::MAX,
+            prev_model_idx: u32::MAX,
+            bounds_sphere: [x, 0., 0., 1.],
+            ..Default::default()
+        };
+        let skinned = GpuDrawInstance {
+            skin_offset: 0,
+            ..rigid(-35.)
+        };
+        let assembly = GpuDrawInstance {
+            assembly_transform_count: 3,
+            ..rigid(-43.)
+        };
+        order.begin();
+        for (slot, row) in [(8, rigid(9.)), (2, rigid(-1.)), (7, assembly), (4, skinned)] {
+            order.add(slot, &row);
+        }
+        assert_eq!(order.finish(), &[2, 8, 4, 7]);
+        order.begin();
+        for (slot, row) in [
+            (8, rigid(11.)),
+            (2, rigid(-3.)),
+            (7, assembly),
+            (4, skinned),
+        ] {
+            order.add(slot, &row);
+        }
+        assert!(
+            order.updates.is_empty(),
+            "movement inside one tile should preserve the cached order"
+        );
+        assert_eq!(order.finish(), &[2, 8, 4, 7]);
+        order.begin();
+        for (slot, row) in [
+            (8, rigid(-12.)),
+            (2, rigid(-3.)),
+            (1, skinned),
+            (4, rigid(9.)),
+        ] {
+            order.add(slot, &row);
+        }
+        assert_eq!(order.finish(), &[8, 2, 4, 1]);
+        order.begin();
+        order.add(8, &rigid(-12.));
+        assert_eq!(order.finish(), &[8]);
+        order.begin();
+        assert!(order.finish().is_empty());
+    }
+
+    #[test]
+    fn spatial_merge_matches_full_sort_during_reorder_and_slot_reuse() {
+        let mut order = DagOrder::default();
+        for frame in 0..128 {
+            order.begin();
+            let mut expected = Vec::new();
+            for i in 0..127 {
+                let slot = (i * 13 + frame) % 127;
+                if (slot ^ frame) % 5 == 1 || frame % 20 == 19 {
+                    continue;
+                }
+                let x = ((slot * 17 + frame / 8) % 61) as f32 - 30.;
+                let z = (slot % 17) as f32;
+                let moving = (slot + frame / 13) % 7 == 0;
+                let inst = GpuDrawInstance {
+                    skin_offset: u32::MAX,
+                    prev_model_idx: if moving { 0 } else { u32::MAX },
+                    bounds_sphere: [x, 0., z, 1.],
+                    ..Default::default()
+                };
+                order.add(slot, &inst);
+                expected.push((
+                    moving,
+                    DagOrder::spread(x) | (DagOrder::spread(z) << 1),
+                    slot,
+                ));
+            }
+            expected.sort_unstable();
+            assert!(
+                order
+                    .finish()
+                    .iter()
+                    .copied()
+                    .eq(expected.iter().map(|x| x.2))
+            );
+        }
+    }
+
     #[test]
     fn caster_identity_survives_compaction_but_not_rebinding() -> Result<()> {
         let mut cache = Instances::default();
