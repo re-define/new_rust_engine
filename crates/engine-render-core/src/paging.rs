@@ -58,6 +58,10 @@ impl Default for PageBudgets {
 pub(crate) struct PageLru(BTreeSet<(u64, u32, u32)>);
 
 impl PageLru {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn touch(&mut self, key: u32, detail: u32, previous: Option<u64>, frame: u64) {
         if let Some(old) = previous {
             if old == frame {

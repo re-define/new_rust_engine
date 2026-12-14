@@ -9,6 +9,25 @@ use engine_runtime::FrameInput;
 use std::path::Path;
 use std::time::Instant;
 
+fn traversal_counters(dag: engine_render_core::DagTraversalStats) -> [(&'static str, u32); 14] {
+    [
+        ("cell_frustum", dag.cell_frustum),
+        ("cell_hiz", dag.cell_hiz),
+        ("complex", dag.complex),
+        ("deferred", dag.deferred),
+        ("fused_groups", dag.fused_groups),
+        ("overflow", dag.overflow),
+        ("range_clusters", dag.range_clusters),
+        ("ranges", dag.ranges),
+        ("recovered", dag.recovered),
+        ("requests", dag.requests),
+        ("shadow_ranges", dag.shadow_ranges),
+        ("shadow_shared", dag.shadow_shared),
+        ("shadow_spill", dag.shadow_spill),
+        ("simple", dag.simple),
+    ]
+}
+
 /// Measure pure live Vulkan GPU/CPU rendering throughput (no RGBA8 GPU->CPU readback or video encode).
 pub(super) fn run_benchmark(
     scene: StudioScene,
@@ -133,7 +152,7 @@ pub(super) fn run_benchmark(
     let mut sum_sh_near_cl = 0u64;
     let mut sum_sh_far_cl = 0u64;
     let mut sum_shadow_bricks = 0u64;
-    let mut traversal = std::collections::BTreeMap::<_, u64>::new();
+    let mut traversal = traversal_counters(Default::default()).map(|(name, _)| (name, 0u64));
     let mut shadow_peaks = [0u32; 4];
     let mut shadow_drops = [0u64; 4];
     let mut overflow_frames = 0u32;
@@ -282,24 +301,8 @@ pub(super) fn run_benchmark(
         sum_vsm_req += gs.vsm_pages_requested as u64;
         sum_vsm_hits += gs.vsm_cache_hits as u64;
         sum_vsm_dirty += gs.vsm_dirty_updates as u64;
-        let dag = gs.traversal;
-        for (name, value) in [
-            ("cell_frustum", dag.cell_frustum),
-            ("deferred", dag.deferred),
-            ("recovered", dag.recovered),
-            ("simple", dag.simple),
-            ("complex", dag.complex),
-            ("fused_groups", dag.fused_groups),
-            ("range_clusters", dag.range_clusters),
-            ("overflow", dag.overflow),
-            ("requests", dag.requests),
-            ("shadow_shared", dag.shadow_shared),
-            ("cell_hiz", dag.cell_hiz),
-            ("shadow_spill", dag.shadow_spill),
-            ("ranges", dag.ranges),
-            ("shadow_ranges", dag.shadow_ranges),
-        ] {
-            *traversal.entry(name).or_default() += u64::from(value);
+        for ((_, total), (_, value)) in traversal.iter_mut().zip(traversal_counters(gs.traversal)) {
+            *total += u64::from(value);
         }
         sum_bvh_nodes += gs.bvh_nodes_visited as u64;
         sum_dag_groups += gs.dag_groups_selected as u64;

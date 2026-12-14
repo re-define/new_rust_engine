@@ -15,21 +15,6 @@ pub const FAR_SHADOW_RES: u32 = 2048;
 const _: () = assert!(FAR_RECEIVER_SIDE > 0 && FAR_RECEIVER_SIDE.is_multiple_of(32));
 pub const VSM_PAGE_WIDTHS: [f32; 5] = [8.0, 16.0, 32.0, 64.0, 128.0];
 
-// GPU traversal counter offsets, following the eight recovery levels.
-pub const STAT_CELL_REJECT: usize = 164;
-pub const STAT_INSTANCE_DEFER: usize = 165;
-pub const STAT_INSTANCE_RECOVER: usize = 166;
-pub const STAT_SIMPLE_NODES: usize = 167;
-pub const STAT_COMPLEX_NODES: usize = 168;
-pub const STAT_DOUBLE_GROUPS: usize = 169;
-pub const STAT_RANGE_CLUSTERS: usize = 170;
-pub const STAT_QUEUE_OVERFLOW: usize = 171;
-pub const STAT_STREAM_REQUESTS: usize = 172;
-pub const STAT_SHADOW_SHARED: usize = 173;
-pub const STAT_CELL_HIZ: usize = 174;
-pub const STAT_SHADOW_SPILL: usize = 175;
-pub const DAG_SHADOW_NODES: u32 = 176;
-pub const DAG_SHADOW_RANGES: u32 = 208;
 // The disk layout reserves bits 4..15 in flags. Rebuilt at page install,
 // below the child page index and independent of the streaming-leaf bit.
 pub const DAG_BRICK_JOINT_SHIFT: u32 = 4;
@@ -40,3 +25,142 @@ pub const DAG_TRI_LIMIT: u32 = 524_288;
 pub const DAG_BRICK_LIMIT: u32 = 524_288;
 pub const DAG_FANOUT: u32 = 8;
 const _: () = assert!(DAG_FANOUT * DAG_FANOUT == 64 && 64u32.is_multiple_of(DAG_RANGE_WIDTH));
+
+pub const GEOM_MAX_STREAM_PAGES: u32 = 2048;
+const _: () = assert!(GEOM_MAX_STREAM_PAGES.is_multiple_of(32));
+pub const MATERIAL_BIN_COUNT: usize = 6;
+
+// Keep Rust index types (usize) and GPU fields (u32) while generating one Slang header.
+macro_rules! shared_constants {
+    ($prefix:literal; $($name:ident: $ty:ty = $value:expr;)+) => {
+        $(pub const $name: $ty = $value;)+
+        pub const SLANG: &[(&str, u32)] = &[
+            $((concat!($prefix, stringify!($name)), $name as u32),)+
+        ];
+    };
+}
+
+/// GPU flags only. Scene tags determine routing on the CPU and do not need
+/// another copy in every draw. Keep the shadow bits in their original slots.
+pub mod draw_flags {
+    shared_constants! {
+        "";
+        CAMERA_FLAG_RESET_HISTORY: u32 = 1;
+        MESH_FLAG_INDEX_U16: u32 = 1;
+        INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
+        INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
+        INST_FLAG_VSM_STATIC_SKIN: u32 = 1 << 6;
+    }
+}
+
+pub mod culling {
+    shared_constants! {
+        "DAG_CULL_";
+        HIERARCHY: u32 = 1;
+        INSTANCE_HIZ: u32 = 1 << 1;
+        NODE_HIZ: u32 = 1 << 2;
+        CLUSTER_HIZ: u32 = 1 << 3;
+    }
+}
+
+/// Indirect records contain three dispatch dimensions followed by the work count.
+/// Retain each level until readback, independently of the two node buffers.
+pub mod cluster_args {
+    pub const BVH_LEVELS: usize = 8;
+    pub const BVH_MAIN: [u32; BVH_LEVELS] = [0, 4, 8, 12, 104, 108, 132, 136];
+    pub const BVH_RECOVERY: [u32; BVH_LEVELS] = [112, 120, 124, 144, 148, 152, 156, 160];
+
+    shared_constants! {
+        "CARGS_";
+        BVH_MAIN_BASE: u32 = BVH_MAIN[0];
+        BVH_RECOVERY_BASE: u32 = BVH_RECOVERY[0];
+        CAND_PASS1: u32 = 16;
+        CAND_PASS2: u32 = 20;
+        HW_TRI_PASS1: u32 = 24;
+        HW_TRI_PASS2: u32 = 28;
+        HW_BRICK_PASS1: u32 = 32;
+        HW_BRICK_PASS2: u32 = 36;
+        SHADOW_NEAR_TRI: u32 = 40;
+        SHADOW_FAR_TRI: u32 = 44;
+
+        STAT_BVH_NODES_VISITED: usize = 48;
+        STAT_GROUPS_SELECTED: usize = 49;
+        STAT_TRI_CLUSTERS_P1: usize = 50;
+        STAT_CLUSTERS_HIZ_CULLED: usize = 51;
+        STAT_CLUSTERS_RECOVERED: usize = 52;
+        STAT_HW_BRICKS: usize = 53;
+        STAT_MAIN_TRIS: usize = 54;
+        STAT_SHADOW_TRIS: usize = 55;
+        STAT_SHADOW_NEAR_CLUSTERS: usize = 56;
+        STAT_SHADOW_FAR_CLUSTERS: usize = 57;
+        STAT_SW_BRICKS: usize = 58;
+        STAT_SHADOW_BRICKS: usize = 59;
+        STAT_SHADED_PIXELS: usize = 60;
+        STAT_SW_BRICK_EARLY_Z_REJ: usize = 61;
+        STAT_SW_BRICK_TRACED_PX: usize = 62;
+        STAT_VOXEL_CLUSTERS: usize = 63;
+
+        SW_BRICK_PASS1: u32 = 64;
+        SW_BRICK_PASS2: u32 = 68;
+        SHADOW_FAR_BRICK: u32 = 72;
+        STAT_MAT_BIN_PIXELS_BASE: usize = 76;
+        HW_BRICK_SCATTER_P1: u32 = 82;
+        HW_BRICK_SCATTER_P2: u32 = 86;
+        STAT_ROOT_EARLY_TERM_CLUSTERS: usize = 90;
+
+        SW_TRI_PASS1: u32 = 92;
+        SW_TRI_PASS2: u32 = 96;
+        STAT_SW_TRI_CLUSTERS: usize = 100;
+
+        STAT_BVH_HIZ_CULLED: usize = 116;
+
+        SHADOW_NEAR_BRICK: u32 = 128;
+        SHADOW_RETRY: u32 = 140;
+
+        STAT_CELL_REJECT: usize = 164;
+        STAT_INSTANCE_DEFER: usize = 165;
+        STAT_INSTANCE_RECOVER: usize = 166;
+        STAT_SIMPLE_NODES: usize = 167;
+        STAT_COMPLEX_NODES: usize = 168;
+        STAT_DOUBLE_GROUPS: usize = 169;
+        STAT_RANGE_CLUSTERS: usize = 170;
+        STAT_QUEUE_OVERFLOW: usize = 171;
+        STAT_STREAM_REQUESTS: usize = 172;
+        STAT_SHADOW_SHARED: usize = 173;
+        STAT_CELL_HIZ: usize = 174;
+        STAT_SHADOW_SPILL: usize = 175;
+        DAG_SHADOW_NODES: u32 = STAT_SHADOW_SPILL as u32 + 1;
+        DAG_SHADOW_RANGES: u32 = DAG_SHADOW_NODES + 4 * BVH_LEVELS as u32;
+    }
+
+    pub const WORD_COUNT: usize = DAG_SHADOW_RANGES as usize + 4;
+    pub const BYTE_COUNT: usize = WORD_COUNT * size_of::<u32>();
+    const _: () = assert!(BYTE_COUNT == 848);
+    const _: () = assert!(
+        STAT_MAT_BIN_PIXELS_BASE + super::MATERIAL_BIN_COUNT <= HW_BRICK_SCATTER_P1 as usize
+    );
+}
+
+/// Feedback stays in a separate buffer from indirect commands. The first
+/// shadow demand is retained even when the final dispatch needs a retry.
+pub mod feedback {
+    shared_constants! {
+        "FB_";
+        FRUSTUM_VISIBLE: usize = 0;
+        HIZ_DEFERRED: usize = 1;
+        HIZ_RECOVERED: usize = 2;
+        VSM_REQUESTED: usize = 6;
+        VSM_CACHE_HITS: usize = 7;
+        VSM_DIRTY: usize = 8;
+        VSM_ADMITTED: usize = 9;
+        SHADOW_DEMAND: usize = 10;
+        SHADOW_RETRY: usize = 14;
+        SHADOW_BRICK_LIMIT: usize = 15;
+        SHADOW_TRI_LIMIT: usize = 16;
+        SHADOW_DROPPED: usize = 17;
+        NEAR_TRIS: usize = 18;
+        FAR_TRIS: usize = 19;
+        NEAR_BRICKS: usize = 20;
+        FAR_BRICKS: usize = 21;
+    }
+}

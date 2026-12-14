@@ -1,5 +1,6 @@
 //! CPU systems consuming a frame's immutable render component columns.
 use super::*;
+use crate::GeometryTuning;
 use crate::layout::{VIS_DIRECT_PRIM_BITS, VIS_INDEXED_PRIM_BITS};
 
 const _: () = assert!(GpuSceneCache::MAX_INSTANCES <= 1 << (30 - VIS_DIRECT_PRIM_BITS));
@@ -169,28 +170,20 @@ impl GpuSceneCache {
         let mut tri_sum = 0u64;
 
         for item in snapshot.scene.instances() {
+            let tags = item.geometry().tags;
             let mut flags = 0u32;
-            if item.geometry().tags.contains(EntityTags::VOXEL_FOLIAGE) {
-                flags |= INST_FLAG_FOLIAGE;
+            if tags.intersects(EntityTags::VOXEL_FOLIAGE | EntityTags::WIND_ANIMATED) {
+                if tags.contains(EntityTags::VOXEL_FOLIAGE) {
+                    voxel_foliage_cnt += 1;
+                } else {
+                    skeletal_foliage_cnt += 1;
+                }
                 if !item.dynamic() {
                     flags |= INST_FLAG_VSM_STATIC_SKIN;
                 }
-                voxel_foliage_cnt += 1;
-            } else if item.geometry().tags.contains(EntityTags::WIND_ANIMATED) {
-                flags |= INST_FLAG_FOLIAGE;
-                if !item.dynamic() {
-                    flags |= INST_FLAG_VSM_STATIC_SKIN;
-                }
-                skeletal_foliage_cnt += 1;
             }
-            if item.geometry().tags.contains(EntityTags::WATER_EFFECT) {
-                flags |= INST_FLAG_WATER;
-            }
-            let is_proxy = item.geometry().tags.contains(EntityTags::HLOD_PROXY);
-            if is_proxy {
-                flags |= INST_FLAG_HLOD_PROXY;
-            }
-            let cast_shadow = item.geometry().tags.contains(EntityTags::CAST_SHADOW);
+            let is_proxy = tags.contains(EntityTags::HLOD_PROXY);
+            let cast_shadow = tags.contains(EntityTags::CAST_SHADOW);
             if cast_shadow {
                 flags |= INST_FLAG_CAST_SHADOW_NEAR;
             }
@@ -373,11 +366,6 @@ impl GpuSceneCache {
             let m_scene = item.model_at(scene_origin);
             let rows = mat4_to_rows3(m_scene);
             let bc_scene = item.bounds_center_at(scene_origin);
-            let mut flags_and_skin = (meta.flags & 0xFFFF) | ((safe_skin_cnt.min(255)) << 16);
-            if item.geometry().tags.contains(EntityTags::CLUSTER_LOD) {
-                flags_and_skin |= INST_FLAG_CLUSTER_LOD;
-            }
-
             let inst = GpuDrawInstance {
                 model_row0: rows[0],
                 model_row1: rows[1],
@@ -389,7 +377,7 @@ impl GpuSceneCache {
                 prev_model_idx,
                 skin_offset: safe_skin_off,
                 prev_skin_offset: safe_prev_skin_off,
-                flags_and_skin,
+                flags_and_skin: meta.flags | (safe_skin_cnt.min(255) << 16),
                 batch_and_base: meta.batch_and_base,
                 assembly_transform_offset: meta.asm_offset,
                 assembly_transform_count: meta.asm_count,
@@ -573,12 +561,21 @@ impl GpuSceneCache {
             geom_page_used_bits_bda: self.frame_bufs[slot].geom_page_used_bits_buf.device_address,
             assembly_transforms_bda: self.assembly_transforms_buf.device_address,
             cull_materials_bda: self.material_table_buf.device_address,
-            expansion_groups: config.geometry.expansion_groups.min(32768),
+            expansion_groups: config
+                .geometry
+                .expansion_groups
+                .min(GeometryTuning::MAX_EXPANSION_GROUPS),
             culling_flags: config.geometry.bits(),
             cull_limits: [
                 crate::GeometryStreamingSystem::BASE_ERROR_PX * self.geometry_error_scale,
-                config.geometry.software_triangle_px.clamp(0., 28.),
-                config.geometry.software_brick_px.clamp(0., 14.),
+                config
+                    .geometry
+                    .software_triangle_px
+                    .clamp(0., GeometryTuning::MAX_TRIANGLE_PX),
+                config
+                    .geometry
+                    .software_brick_px
+                    .clamp(0., GeometryTuning::MAX_BRICK_PX),
                 cam.near.max(0.05),
             ],
         };

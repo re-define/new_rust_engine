@@ -27,8 +27,8 @@ use engine_render_core::{
 };
 use engine_rhi_vulkan::{VulkanDevice, VulkanSwapchain};
 use engine_uaf::{
-    MotionBank, MotionWarpingTrait, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, TraitStack,
-    UafEvalContext, UafInstance, WarpTarget, evaluate_pose_jobs,
+    MotionBank, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, TraitStack, UafEvalContext,
+    UafInstance, WarpTarget, evaluate_pose_jobs,
 };
 use engine_world::{Phase, Schedule, StreamingConfig, SystemContext, World};
 use frame::Frame;
@@ -419,7 +419,7 @@ impl EngineRuntime {
             cfg.dag_cache_dir.clone(),
         )?;
 
-        let uaf_stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
+        let uaf_stack = TraitStack::default();
 
         let gpu_name = render_thread.device_name.clone();
         Ok(Self {

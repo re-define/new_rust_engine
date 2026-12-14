@@ -168,23 +168,8 @@ fn main() {
         ("VF_SIDE", layout::FOG_ATLAS_SIDE),
         ("VSM_LEVELS", layout::VSM_PAGE_WIDTHS.len() as u32),
         ("FAR_RECEIVER_SIDE", layout::FAR_RECEIVER_SIDE),
-        ("STAT_CELL_REJECT", layout::STAT_CELL_REJECT as u32),
-        ("STAT_INSTANCE_DEFER", layout::STAT_INSTANCE_DEFER as u32),
-        (
-            "STAT_INSTANCE_RECOVER",
-            layout::STAT_INSTANCE_RECOVER as u32,
-        ),
-        ("STAT_SIMPLE_NODES", layout::STAT_SIMPLE_NODES as u32),
-        ("STAT_COMPLEX_NODES", layout::STAT_COMPLEX_NODES as u32),
-        ("STAT_DOUBLE_GROUPS", layout::STAT_DOUBLE_GROUPS as u32),
-        ("STAT_RANGE_CLUSTERS", layout::STAT_RANGE_CLUSTERS as u32),
-        ("STAT_QUEUE_OVERFLOW", layout::STAT_QUEUE_OVERFLOW as u32),
-        ("STAT_STREAM_REQUESTS", layout::STAT_STREAM_REQUESTS as u32),
-        ("STAT_SHADOW_SHARED", layout::STAT_SHADOW_SHARED as u32),
-        ("STAT_CELL_HIZ", layout::STAT_CELL_HIZ as u32),
-        ("STAT_SHADOW_SPILL", layout::STAT_SHADOW_SPILL as u32),
-        ("DAG_SHADOW_NODES", layout::DAG_SHADOW_NODES),
-        ("DAG_SHADOW_RANGES", layout::DAG_SHADOW_RANGES),
+        ("MATERIAL_BIN_COUNT", layout::MATERIAL_BIN_COUNT as u32),
+        ("GEOM_MAX_STREAM_PAGES", layout::GEOM_MAX_STREAM_PAGES),
         ("DAG_CELL_WIDTH", layout::DAG_CELL_WIDTH),
         ("DAG_ROW_GROUPS", layout::DAG_ROW_GROUPS),
         ("DAG_TRI_LIMIT", layout::DAG_TRI_LIMIT),
@@ -196,6 +181,10 @@ fn main() {
     ];
     let header: String = constants
         .into_iter()
+        .chain(layout::cluster_args::SLANG.iter().copied())
+        .chain(layout::feedback::SLANG.iter().copied())
+        .chain(layout::culling::SLANG.iter().copied())
+        .chain(layout::draw_flags::SLANG.iter().copied())
         .map(|(name, value)| format!("static const uint {name} = {value}u;\n"))
         .collect();
     fs::write(out_dir.join("engine_layout.slang"), header).expect("write shared GPU layout");

@@ -11,10 +11,11 @@
 | 目标 | 入口 |
 | --- | --- |
 | 调整走跑分界、起跳、落地和受击 | [状态规则](../assets/motion/pose-graphs/locomotion.json) 和 [GraphPlayer](../crates/engine-uaf/src/graph.rs) |
-| 修改姿态处理顺序或增加混合分支 | [默认求值图](../assets/motion/pose-graphs/evaluation.json) 和 [图编译、任务生成及执行](../crates/engine-uaf/src/program.rs) |
+| 修改姿态处理顺序或增加混合分支 | [默认求值图](../assets/motion/pose-graphs/evaluation.json) 和 [图编译](../crates/engine-uaf/src/program/compiler.rs)、[任务生成及执行](../crates/engine-uaf/src/program/vm.rs) |
 | 换动作库、设置骨骼映射和分层权重 | [MotionBank 和 SkeletonBankBinding](../crates/engine-uaf/src/motion_bank.rs) |
 | 修改 KD 树遍历、候选过滤或续播代价 | [动作检索](../crates/engine-uaf/src/motion_bank/search.rs) · [评分与后备规则](modules/engine-uaf.md#检索候选和续播) |
-| 调整惯性化、脚部约束或降频 | [TraitStack 与批量求值](../crates/engine-uaf/src/traits.rs) |
+| 调整动作切换与约束 | [匹配和惯性化](../crates/engine-uaf/src/traits/matching.rs)、[脚部约束和上身叠加](../crates/engine-uaf/src/traits/modifiers.rs) |
+| 调整采样频率或定位蒙皮抖动 | [批量求值、插值和骨骼矩阵](../crates/engine-uaf/src/traits/presentation.rs) |
 | 检查控制器、碰撞、姿态、快照的先后关系 | [EngineRuntime](../crates/engine-runtime/src/runtime.rs)、[Mover](mover.md) 和 [运动向量](rendering.md) |
 | 验证自定义求值图 | [图测试](../crates/engine-uaf/src/program/tests.rs) 和 [Studio 基准](../apps/citadel-studio/src/benchmark.rs) |
 
@@ -69,7 +70,7 @@ flowchart TD
 2. `PhysicsAnimFeedback` 包含接地、速度、跳跃、着地、滑铲、冲刺、翻越目标、根运动、地面高度差以及上次完成的冲击反馈。动画工作线程只读 `UafEvalContext`，不访问可变世界或实时物理场景。
 3. 在覆盖角色的矩阵前，将上次实际显示的矩阵复制到帧缓冲。按角色准备 `PoseJob`。多种骨架并存时先按骨架分组。工作线程操作互不重叠的 `UafInstance`，复用任务数组、暂存姿态、共享子图缓存、插值姿态和全局矩阵。
 4. [Update](../crates/engine-uaf/src/program/update.rs) 先确定状态和分支贡献，再更新每个活跃节点。激活的动作匹配分支可以检索，隐藏时只维持走跑时钟。脚锁、片段相位、通知、惯性化计时和 `last_root_motion` 都在这里更新。角色没有作业时冻结。
-5. `PoseCadence` 决定本帧是否进入 [Evaluate](../crates/engine-uaf/src/program.rs)。进入时才交换前后两次采样姿态。VM 只读已选好的片段帧、权重和 Trait 状态，生成 `current_pose`。相邻两次实际采样的间隔用于速度估计，不能再给播放时钟累加一次。
+5. `PoseCadence` 决定本帧是否进入 [Evaluate](../crates/engine-uaf/src/program/vm.rs)。进入时才交换前后两次采样姿态。VM 只读已选好的片段帧、权重和 Trait 状态，生成 `current_pose`。相邻两次实际采样的间隔用于速度估计，不能再给播放时钟累加一次。
 6. 每个作业都执行显示插值、FK、[全身 IK](../crates/engine-uaf/src/full_body_ik.rs) 和蒙皮。按图指定的阶段采集关节历史。[动画作业](../crates/engine-runtime/src/runtime/animation.rs) 按实体顺序归并通知，物理姿态合并后发布挂点和骨骼矩阵。
 
 ### 频率与生命周期
@@ -168,7 +169,9 @@ fn bind_graph(
 
 默认的 `blend_s = 0.09` 是最短过渡时长。状态切换那一刻冻结起始姿态，按目标动作或当前走跑样本估算髋部位移 `d`。三次平滑曲线在中点的斜率是平均值的 1.5 倍，因而过渡时间取 `max(blend_s, 1.5 × d / max_blend_hip_speed_mps)`。例如从滑铲低姿抬高 0.55 m，配置 6 m/s 时用约 138 ms。两段动作自身的运动仍会叠加。省略该配置项时使用固定时长。
 
-具名锚点的 `MotionWarpingStackTrait` 提供普通序列适配。翻越使用 [AnimationGraph 的 TraversalMotion 实现](../crates/engine-uaf/src/traversal.rs)，在固定步内按接近、越沿和落地三个窗口读取同一个片段的根轨迹。各窗口按原始前进进度匹配距离，抬升按原始曲线修正终点。Mover 扫掠后将实际接受的位移放入 `traversal_root`。姿态 VM 保留这份 `last_root_motion` 供诊断，避免再叠加到角色根。参阅[逐步示例](mover.md)。
+普通序列的 [MotionWarpingTrait::warp_root_motion](../crates/engine-uaf/src/warping.rs) 在 Update 阶段接收本步根位移。两个窗口重叠时，按配置顺序选择第一个处于活动期且有同名目标的窗口，再按该窗口的结束时间提取剩余轨迹。这样，缺失目标的窗口不会改变后一个窗口的速度。暂停或找不到目标时原样返回输入位移。
+
+翻越使用 [AnimationGraph 的 TraversalMotion 实现](../crates/engine-uaf/src/traversal.rs)，在固定步内按接近、越沿和落地三个窗口读取同一个片段的根轨迹。各窗口按原始前进进度匹配距离，抬升按原始曲线修正终点。Mover 扫掠后将实际接受的位移放入 `traversal_root`。姿态 VM 保留这份 `last_root_motion` 供诊断，避免再叠加到角色根。参阅[逐步示例](mover.md)。
 
 ## 在引擎中调用与扩展
 
@@ -179,6 +182,13 @@ fn bind_graph(
 - **引擎批处理**。准备好每个角色的 `PoseJob` 后调用 `evaluate_pose_jobs`。它已经包含状态更新、调度、姿态求值、插值和蒙皮。调用方无需另行调用 `GraphPlayer::advance`。
 - 单独运行时用 `stack.tick(&ctx, &mut instance)`。拆分调用时，每个动画更新只调用一次 `stack.update`，按需调用 `stack.evaluate`。没有新 Update 时再次 Evaluate 不推进时钟、交换姿态或重复发通知。单独调用不会自动生成蒙皮矩阵。
 - **输入所有权**。角色可写状态只属于该角色。共享节点配置不应写入本帧临时数据。要增加新输入时，先在运行时收集只读快照，避免在动画工作线程中查询世界或修改物理对象。
+
+### Rust 调用方迁移
+
+- 用 [TraitStack::default()](../crates/engine-uaf/src/traits.rs) 创建默认栈。配置了具名窗口时调用 `TraitStack::default_locomotion(warper)`。图扩展实现 `PoseTrait`，原 `AnimTrait` 和 `MotionWarpingStackTrait` 的独立执行入口已移除。
+- 切换时长统一由 `stack.inertialization.default_duration_s` 控制，替代 `matching.inertialize_duration_s`。开始切换时将时长写入实例。修改配置只影响下一次切换。
+- 直接做根运动扭曲时用 `warper.warp_root_motion(&ctx, &instance, authored_step)`。`FootIkTrait::apply` 与 `UpperBodyOverlayTrait::apply` 仅接收上下文和可写实例。使用图调用这些节点时，外部无需再次调用。
+- 镜像采样使用 `MirrorBoneTable.paired_bone`。检查配对关系用 `paired_bone[i] != i`，原 `is_swapped` 数组与 `mirror_rotations` 整姿态复制接口已移除。启用 `UafInstance.mirrored` 时，在[两帧插值](../crates/engine-uaf/src/traits/matching.rs)中读取对侧关节，再对髋部 X 和旋转四元数的 Y、Z 分量取反。[镜像测试](../crates/engine-uaf/src/traits/tests.rs)同时核对左右配对和居中骨骼。
 
 ### 从场景注册姿态处理
 
@@ -213,7 +223,7 @@ fn attach(bank: &mut MotionBank) -> anyhow::Result<()> {
 3. `evaluate` 按声明顺序读状态、修改输入姿态。降频帧可以完全跳过这一步，计时、事件和其他需要持续推进的逻辑应放在 Update。
 4. 节点失活或下次更新检测到图已替换时，旧的活跃处理收到 `on_exit`。实例直接销毁时按 Rust 的正常所有权规则回收资源。`on_exit` 不能代替析构。
 
-要增加新的输入边类型或改变姿态栈的值类型，还需要扩展[编译器](../crates/engine-uaf/src/program/compiler.rs)、[权重传播](../crates/engine-uaf/src/program/update.rs)和 [VM](../crates/engine-uaf/src/program.rs)。
+要增加新的输入边类型或改变姿态栈的值类型，还需要扩展[编译器](../crates/engine-uaf/src/program/compiler.rs)、[权重传播](../crates/engine-uaf/src/program/update.rs)和 [VM](../crates/engine-uaf/src/program/vm.rs)。
 
 ### 步态同步、分层和通知
 

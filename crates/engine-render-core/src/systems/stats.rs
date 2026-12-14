@@ -1,9 +1,9 @@
 //! Read counters from the retired GPU slot and the current streaming tick.
-use crate::{GpuSceneCache, GpuStreamStats, cluster_args};
+use crate::{GpuSceneCache, GpuStreamStats, cluster_args, layout::feedback};
 
 pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
-    let gpu_fb = gpu_scene.last_gpu_feedback;
-    let ca = gpu_scene.last_cluster_args;
+    let gpu_fb = &gpu_scene.last_gpu_feedback;
+    let ca = &gpu_scene.last_cluster_args;
 
     st.svt_tiles_resident = gpu_scene.vt.stats.tiles_resident;
     st.svt_tiles_capacity = gpu_scene.vt.stats.tiles_capacity;
@@ -12,13 +12,13 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.svt_feedback_probe_failures = gpu_scene.svt_feedback_probe_failures;
     st.svt_feedback_requests = gpu_scene.vt.stats.feedback_unique_requests;
     st.svt_residency_mip_bias = gpu_scene.vt.stats.residency_mip_bias;
-    st.frustum_visible = gpu_fb.frustum_visible();
-    st.hiz_culled_pass1 = gpu_fb.hiz_culled_pass1();
-    st.hiz_recovered_pass2 = gpu_fb.hiz_recovered_pass2();
-    st.vsm_pages_requested = gpu_fb.vsm_requested();
-    st.vsm_cache_hits = gpu_fb.vsm_cache_hits();
-    st.vsm_dirty_updates = gpu_fb.vsm_dirty_updates();
-    st.vsm_pool_used = gpu_fb.vsm_pool_used();
+    st.frustum_visible = gpu_fb.raw[feedback::FRUSTUM_VISIBLE];
+    st.hiz_culled_pass1 = gpu_fb.raw[feedback::HIZ_DEFERRED];
+    st.hiz_recovered_pass2 = gpu_fb.raw[feedback::HIZ_RECOVERED];
+    st.vsm_pages_requested = gpu_fb.raw[feedback::VSM_REQUESTED];
+    st.vsm_cache_hits = gpu_fb.raw[feedback::VSM_CACHE_HITS];
+    st.vsm_dirty_updates = gpu_fb.raw[feedback::VSM_DIRTY];
+    st.vsm_pool_used = gpu_fb.raw[feedback::VSM_ADMITTED];
     st.mesh_shader_active = gpu_scene.device.supports_mesh_shader;
     st.dag_assets_baked = gpu_scene.dag_assets_baked;
     st.dag_cache_hits = gpu_scene.dag_cache_hits;
@@ -62,14 +62,15 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.shadow_far_clusters = ca[cluster_args::STAT_SHADOW_FAR_CLUSTERS];
     st.shadow_bricks = ca[cluster_args::STAT_SHADOW_BRICKS];
     st.shadow_jobs = gpu_fb.shadow_jobs();
-    st.shadow_job_limits = [gpu_fb.raw[15], gpu_fb.raw[16]];
-    if gpu_fb.raw[14] != 0 && !st.shadow_retried {
+    st.shadow_job_limits = gpu_fb.shadow_job_limits();
+    let retried = gpu_fb.raw[feedback::SHADOW_RETRY] != 0;
+    if retried && !st.shadow_retried {
         eprintln!(
             "Shadow budget exceeded, retrying with root geometry. Demand {:?}",
             st.shadow_jobs
         );
     }
-    st.shadow_retried = gpu_fb.raw[14] != 0;
+    st.shadow_retried = retried;
     let final_jobs = [
         cluster_args::SHADOW_NEAR_BRICK,
         cluster_args::SHADOW_FAR_BRICK,
@@ -78,7 +79,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     ]
     .map(|base| ca[base as usize + 3]);
     let dropped = std::array::from_fn(|i| {
-        if gpu_fb.raw[17] & (1 << (i % 2)) != 0 {
+        if gpu_fb.raw[feedback::SHADOW_DROPPED] & (1 << (i % 2)) != 0 {
             final_jobs[i]
         } else {
             0
@@ -90,15 +91,8 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.shadow_jobs_dropped = dropped;
     st.vis64_deferred_material_active = true;
     st.material_pixels_binned = ca[cluster_args::STAT_SHADED_PIXELS];
-    let mb = cluster_args::STAT_MAT_BIN_PIXELS_BASE;
-    st.material_bin_pixels = [
-        ca[mb],
-        ca[mb + 1],
-        ca[mb + 2],
-        ca[mb + 3],
-        ca[mb + 4],
-        ca[mb + 5],
-    ];
+    st.material_bin_pixels =
+        std::array::from_fn(|i| ca[cluster_args::STAT_MAT_BIN_PIXELS_BASE + i]);
     st.pooled_meshes = gpu_scene.pooled_mesh_count() as u32;
     st.pooled_materials = gpu_scene.pooled_material_count() as u32;
     st.virtual_textures_registered = gpu_scene.vt.len() as u32;

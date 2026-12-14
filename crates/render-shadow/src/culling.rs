@@ -4,6 +4,7 @@ use super::*;
 use RdgBufferUsage::{
     ComputeStorageRead as Read, ComputeStorageReadWrite as Update, ComputeStorageWrite as Write,
 };
+use engine_render_core::gpu_scene::BvhPass;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -26,28 +27,11 @@ struct ShadowWalkPush {
     padding: u32,
 }
 const _: () = assert!(std::mem::size_of::<ShadowWalkPush>() == 104);
-const LEVELS: [&str; cluster_args::BVH_MAIN.len()] = [
-    "ShadowBvhLevel0",
-    "ShadowBvhLevel1",
-    "ShadowBvhLevel2",
-    "ShadowBvhLevel3",
-    "ShadowBvhLevel4",
-    "ShadowBvhLevel5",
-    "ShadowBvhLevel6",
-    "ShadowBvhLevel7",
-];
-const _: () = assert!(
-    cluster_args::DAG_SHADOW_NODES + 4 * LEVELS.len() as u32 == cluster_args::DAG_SHADOW_RANGES
-);
 
 pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<()> {
     let scene = env.gpu_scene;
     let fb = &scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
-    let depth = scene.max_scene_bvh_depth as usize;
-    anyhow::ensure!(
-        (1..=LEVELS.len()).contains(&depth),
-        "unsupported shadow BVH depth {depth}"
-    );
+    let levels = BvhPass::Shadow.levels(fb, scene.max_scene_bvh_depth)?;
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
     let common = [
         (rdg.track_buffer(scene.instances_gpu_buf.handle), Read),
@@ -56,7 +40,6 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<()> 
         (rdg.track_buffer(scene.vsm_mapping_buf.handle), Read),
         (args, Update),
     ];
-    let queues = [&fb.bvh_nodes_a_buf, &fb.bvh_nodes_b_buf];
     let mut pc = ShadowWalkPush {
         camera_bda: fb.camera_buf.device_address,
         instances_bda: scene.instances_gpu_buf.device_address,
@@ -66,7 +49,7 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<()> 
         wanted_bda: fb.vsm_wanted_buf.device_address,
         args_bda: fb.cluster_args_buf.device_address,
         input_bda: fb.dag_indices_buf.device_address,
-        output_bda: queues[0].device_address,
+        output_bda: fb.bvh_nodes_a_buf.device_address,
         ranges_bda: fb.cluster_candidates_buf.device_address,
         instance_count: scene.active_dag_instance_count,
         max_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
@@ -79,7 +62,7 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<()> 
     seed.extend([
         (rdg.track_buffer(fb.vsm_wanted_buf.handle), Read),
         (rdg.track_buffer(fb.dag_indices_buf.handle), Read),
-        (rdg.track_buffer(queues[0].handle), Write),
+        (rdg.track_buffer(fb.bvh_nodes_a_buf.handle), Write),
     ]);
     rdg.add_system(
         "ShadowInstanceSeed",
@@ -93,25 +76,19 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<()> 
         },
         false,
     );
-    for (level, &name) in LEVELS[..depth].iter().enumerate() {
-        let input = queues[level % 2];
-        let output = queues[(level + 1) % 2];
-        pc.input_bda = input.device_address;
-        pc.output_bda = output.device_address;
-        pc.in_word = pc.out_word;
-        pc.out_word = if level + 1 < depth {
-            pc.in_word + 4
-        } else {
-            u32::MAX
-        };
+    for level in levels {
+        pc.input_bda = level.input.device_address;
+        pc.output_bda = level.output.map_or(0, |out| out.device_address);
+        pc.in_word = level.in_word;
+        pc.out_word = level.out_word;
         let mut access = common.to_vec();
-        access.push((rdg.track_buffer(input.handle), Read));
+        access.push((rdg.track_buffer(level.input.handle), Read));
         access.push((rdg.track_buffer(fb.cluster_candidates_buf.handle), Update));
-        if level + 1 < depth {
+        if let Some(output) = level.output {
             access.push((rdg.track_buffer(output.handle), Write));
         }
         rdg.add_system(
-            name,
+            level.name,
             RdgQueue::Graphics,
             vec![],
             access,

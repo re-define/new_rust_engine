@@ -1,0 +1,261 @@
+use super::*;
+use engine_assets::{
+    MeshFlags, bake_mesh_dag_bvh, pack_dag_into_pages, primitives, skin_foliage_mesh,
+};
+
+impl GeometryStreamingSystem {
+    fn tick_streaming_and_uploads(
+        &mut self,
+        feedback_requests: &[(u32, u32)],
+        used_bits: &[u32],
+        staging: &mut StagingRingBuffer,
+        cur_tl: u64,
+        completed_tl: u64,
+        budgets: PageBudgets,
+    ) -> Result<Vec<StagingCopyCmd>> {
+        self.request_view_pages(feedback_requests, used_bits, cur_tl, budgets);
+        self.install_ready_pages(staging, cur_tl, completed_tl, budgets)
+    }
+}
+
+#[test]
+fn hints_are_page_scoped_and_do_not_pin_resident_pages() {
+    let group = |page: u32, error| GpuPagedClusterGroup {
+        count_and_page: (page << 16) | 1,
+        parent_error: error,
+        ..Default::default()
+    };
+    let mut hints = ViewHints::new(
+        &[
+            group(0, f32::INFINITY),
+            group(1, 0.5),
+            group(1, 1.0),
+            group(2, 0.25),
+        ],
+        1,
+        2,
+    );
+    let mut requests = Vec::new();
+    for scale in [1., 1.5, 1.6, 1.8] {
+        hints.pixels_per_unit = scale;
+        hints.collect(7, &[None, None], &[false; 2], 1, &mut requests);
+    }
+    assert_eq!(requests, [(0, 7)]);
+    hints.pixels_per_unit = 9.;
+    hints.collect(7, &[None, None], &[false; 2], 1, &mut requests);
+    assert_eq!(requests, [(0, 7), (1, 7)]);
+    hints.collect(7, &[None, None], &[false; 2], 1, &mut requests);
+    hints.pixels_per_unit = 9.;
+    hints.collect(7, &[Some(0), None], &[false, true], 1, &mut requests);
+    assert_eq!(requests.len(), 2);
+}
+
+#[test]
+fn prefetch_uses_dependency_budget_without_gpu_feedback() -> Result<()> {
+    let mesh = primitives::uv_sphere(64, 48);
+    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
+    let meta = pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
+    assert!(meta.num_streaming_pages >= 2);
+    let device = VulkanDevice::new(false)?;
+    let mut system = GeometryStreamingSystem::new(device.clone())?;
+    let (aid, _, _) = system.register_asset("projection", meta)?.unwrap();
+    let mut ring = StagingRingBuffer::new(device, 4 << 20)?;
+    system.hint_view(aid, 1e6);
+    let budgets = PageBudgets {
+        geometry_installs: 1,
+        ..Default::default()
+    };
+    system.tick_streaming_and_uploads(&[], &[], &mut ring, 1, 0, budgets)?;
+    assert_eq!(system.stats.prefetched_pages, 1);
+    assert_eq!(system.stats.feedback_requests, 0);
+    assert_eq!(system.stats.stream_pages_resident, 1);
+    assert_eq!(system.stats.shadow_installs, 0);
+    Ok(())
+}
+
+#[test]
+fn deferred_child_cannot_evict_its_parent_or_publish_a_partial_cut() -> Result<()> {
+    let mut mesh = primitives::uv_sphere(64, 48);
+    mesh.flags |= MeshFlags::DAG_ELIGIBLE | MeshFlags::ALLOW_VOXEL_FALLBACK;
+    skin_foliage_mesh(&mut mesh);
+    let dag = bake_mesh_dag_bvh(&mesh, true).unwrap();
+    let mut meta = pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
+    assert!(meta.num_streaming_pages >= 2);
+    // Require the first two streaming pages together even if packing made them siblings.
+    let parent = meta.num_root_pages;
+    let child = parent + 1;
+    let state = &mut meta.page_states[child as usize];
+    state.deps_start = meta.page_dependencies.len() as _;
+    state.deps_count = 1;
+    meta.page_dependencies.push(parent);
+
+    let device = VulkanDevice::new(false)?;
+    let mut system = GeometryStreamingSystem::new(device.clone())?;
+    let (aid, _, _) = system.register_asset("test/sphere", meta)?.unwrap();
+    system.free_stream_slots = vec![0];
+    let request = [(((aid << 16) | child) + 1, 32768)];
+    let mut tiny = StagingRingBuffer::new(device.clone(), 128 << 10)?;
+    let budgets = PageBudgets::default();
+    let copies = system.tick_streaming_and_uploads(&request, &[], &mut tiny, 1, 0, budgets)?;
+    assert!(copies.is_empty());
+    assert_eq!(system.revisions[aid as usize], 0);
+    assert_eq!(system.stats.io_pending, 2);
+
+    let mut ring = StagingRingBuffer::new(device, 4 << 20)?;
+    system.tick_streaming_and_uploads(&request, &[], &mut ring, 2, 1, budgets)?;
+    assert_eq!(system.stats.io_pending, 1);
+    let revision = system.revisions[aid as usize];
+    // The parent has retired and has no resident children yet. The pending
+    // reference alone must stop it from being reused for its own child.
+    let copies = system.tick_streaming_and_uploads(&[], &[], &mut ring, 3, 2, budgets)?;
+    assert!(copies.is_empty());
+    assert_eq!(system.revisions[aid as usize], revision);
+    assert_eq!(
+        system.resident_stream[0]
+            .as_ref()
+            .unwrap()
+            .resource_page_idx,
+        parent
+    );
+    system.free_stream_slots.push(1);
+    system.tick_streaming_and_uploads(&[], &[], &mut ring, 4, 3, budgets)?;
+    assert_eq!(system.stats.io_pending, 0);
+    assert_eq!(
+        system.resident_stream[0]
+            .as_ref()
+            .unwrap()
+            .child_resident_count,
+        1
+    );
+    assert_eq!(system.revisions[aid as usize], revision + 1);
+    Ok(())
+}
+
+#[test]
+fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
+    let mut mesh = primitives::uv_sphere(64, 48);
+    mesh.flags |= MeshFlags::DAG_ELIGIBLE | MeshFlags::ALLOW_VOXEL_FALLBACK;
+    skin_foliage_mesh(&mut mesh);
+    let dag = bake_mesh_dag_bvh(&mesh, true).unwrap();
+    let pack = || pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
+    let device = VulkanDevice::new(false)?;
+    let mut system = GeometryStreamingSystem::new(device.clone())?;
+    let deletion = DeferredDeletionQueue::default();
+    let budgets = PageBudgets::default();
+    let mut staging = StagingRingBuffer::new(device, 4 << 20)?;
+    let (id, _, _) = system.register_asset("old", pack())?.unwrap();
+    let old = system.assets[id as usize].as_ref().unwrap();
+    let first = old.num_root_pages;
+    let stale = PageTarget {
+        unit_id: id,
+        generation: old.generation,
+        page_in_unit: first,
+    };
+    let requests = [(((id << 16) | first) + 1, 32768)];
+    system.tick_streaming_and_uploads(&requests, &[], &mut staging, 1, 0, budgets)?;
+    assert!(system.stats.stream_pages_resident > 0);
+    system.unregister_asset(id, 1, &deletion);
+    assert_eq!(system.stats.total_streamable_bytes, 0);
+    assert_eq!(
+        system.free_root_slots.len(),
+        GeometryStreamingSystem::MAX_ROOT_PAGES as usize
+    );
+    assert_eq!(
+        system.free_stream_slots.len(),
+        GeometryStreamingSystem::MAX_STREAMING_PAGES as usize
+    );
+    assert!(system.resident_stream.iter().all(Option::is_none));
+    assert_eq!(deletion.collect(0), 0);
+    assert_eq!(deletion.collect(1), 1);
+    let (again, ..) = system.register_asset("new", pack())?.unwrap();
+    assert_eq!(again, id);
+    let active = system.assets[id as usize].as_mut().unwrap();
+    assert_ne!(active.generation, stale.generation);
+    active.stream_pending_io[0] = true;
+    system.accept_page_read(stale, Err(anyhow::anyhow!("late cancellation")));
+    let active = system.assets[id as usize].as_mut().unwrap();
+    assert!(active.stream_pending_io[0]);
+    active.stream_pending_io[0] = false;
+    for frame in 2..(MAX_FRAMES_IN_FLIGHT as u64 + 2) {
+        system.tick_streaming_and_uploads(
+            &requests,
+            &[],
+            &mut staging,
+            frame,
+            frame - 1,
+            budgets,
+        )?;
+        assert_eq!(system.stats.stream_pages_resident, 0);
+    }
+    let frame = MAX_FRAMES_IN_FLIGHT as u64 + 2;
+    system.tick_streaming_and_uploads(&requests, &[], &mut staging, frame, frame - 1, budgets)?;
+    assert_eq!(system.stats.stream_pages_resident, 1);
+    Ok(())
+}
+
+#[test]
+fn insufficient_budget_for_eviction_does_not_publish_or_lose_the_old_slot() -> Result<()> {
+    let mesh = primitives::uv_sphere(64, 48);
+    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
+    let pack = || pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
+    let device = VulkanDevice::new(false)?;
+    let mut system = GeometryStreamingSystem::new(device.clone())?;
+    let (a, _, _) = system.register_asset("first", pack())?.unwrap();
+    let (b, _, _) = system.register_asset("second", pack())?.unwrap();
+    system.free_stream_slots = vec![0];
+    let first_stream = system.assets[a as usize].as_ref().unwrap().num_root_pages;
+    let request = |id: u32| {
+        [(
+            ((id << 16) | first_stream) + 1,
+            u32::from(GeometryStreamingSystem::MAIN_PRIORITY),
+        )]
+    };
+    let budgets = PageBudgets::default();
+    let mut ring = StagingRingBuffer::new(device.clone(), 4 << 20)?;
+    system.tick_streaming_and_uploads(&request(a), &[], &mut ring, 1, 0, budgets)?;
+    let before = system.revisions.clone();
+    system.request_view_pages(&request(b), &[], 2, budgets);
+    let ready = &system.ready_stream_pages[0];
+    let words = ready.fixup.part_fixups.len() + ready.fixup.parent_fixups.len();
+    assert!(words > 0);
+    // Space for the incoming page but none of the old asset's unlink writes.
+    let size = STREAMING_PAGE_BYTES as u64 + ready.payload.len() as u64 + (1 + words as u64) * 16;
+    let mut small = StagingRingBuffer::new(device, size)?;
+    assert!(
+        system
+            .install_ready_pages(&mut small, 2, 1, budgets)?
+            .is_empty()
+    );
+    assert_eq!(system.revisions, before);
+    assert_eq!(system.stats.io_pending, 1);
+    assert_eq!(
+        system.resident_stream[0].as_ref().unwrap().runtime_asset_id,
+        a
+    );
+    let copies = system.tick_streaming_and_uploads(&request(b), &[], &mut ring, 3, 2, budgets)?;
+    assert_eq!(system.stats.pages_evicted_this_frame, 1);
+    assert_eq!(system.stats.stream_pages_resident, 1);
+    assert_eq!(system.stats.io_pending, 0);
+    for (id, expected) in [(a, None), (b, Some(0))] {
+        assert_eq!(system.revisions[id as usize], before[id as usize] + 1);
+        assert_eq!(
+            system.assets[id as usize]
+                .as_ref()
+                .unwrap()
+                .stream_slot(first_stream),
+            expected
+        );
+    }
+    let mut spans: Vec<_> = copies
+        .iter()
+        .map(|c| (c.dst_buffer, c.dst_offset, c.dst_offset + c.size))
+        .collect();
+    spans.sort_unstable();
+    for pair in spans.windows(2) {
+        assert!(
+            pair[0].0 != pair[1].0 || pair[0].2 <= pair[1].1,
+            "overlapping transfers: {pair:?}"
+        );
+    }
+    Ok(())
+}

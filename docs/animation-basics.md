@@ -160,7 +160,7 @@ cargo test --locked -p engine-uaf cadence_preserves_elapsed_time_and_interrupts_
 
 1. [移动测试](../crates/engine-mover/src/mover.rs)使用无查询时的 Y=0 平面，断言按住不会自动消耗二段跳，落地后能再跳。要观察场景支撑，继续读[球、胶囊与支撑查询](physics-basics.md#第四课角色移动为什么要查询)。
 2. [动作图测试](../crates/engine-uaf/src/graph.rs)手工给定运动信号，检查跳跃、下落和两次连续的 `Land` 输出。还会在翻越时叠加受击，胸部旋转变化、根骨旋转保持。它可以单独重放状态选择。
-3. [节拍测试](../crates/engine-uaf/src/traits.rs)把一秒拆成 30、60、144 帧，各自以 15 Hz 为目标。观察有效采样次数和最后强制刷新后累计的时间。降低求值频率仍应保留完整的一秒。
+3. [节拍测试](../crates/engine-uaf/src/traits/tests.rs)把一秒拆成 30、60、144 帧，各自以 15 Hz 为目标。观察有效采样次数和最后强制刷新后累计的时间。降低求值频率仍应保留完整的一秒。
 
 这三个测试分别隔离了输入、状态选择和时间累计。要看真实连接，在 [movement.rs](../crates/engine-runtime/src/runtime/movement.rs) 建立 `PhysicsAnimFeedback` 的位置打断点，对齐同一实体的 `mover.events.landed`、`mover.state.grounded` 和接下来 [GraphPlayer](../crates/engine-uaf/src/graph.rs) 的 `state`。
 

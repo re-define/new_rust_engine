@@ -1,11 +1,4 @@
-// Official UE 5.7+ Per-Pixel Material Shading Binning — Pass 2: `SHADING_BIN_RESERVE`
-// (`material_bin_reserve.slang`, ported from `NaniteShadeBinning.usf::ShadingBinReserveCS`).
-// Dispatched as 1 workgroup (`[numthreads(64, 1, 1)]`):
-// - Computes exclusive prefix sum over `meta[0..5].pixel_count` -> allocates contiguous slice
-//   `[range_start, range_start + pixel_count)` inside flat `mat_pixel_list[]` (`uint[W*H]`)!
-// - Resets `scatter_cursor = 0` for `material_bin_scatter`.
-// - Writes exact `VkDispatchIndirectCommand(ceil(pixel_count / 64), 1, 1)` into `mat_args[bin]`!
-// - Exports total shaded pixels (`args[60]`) and per-bin pixel counts (`args[76..81]`) for telemetry!
+// Reserve a contiguous pixel range per material and publish its indirect dispatch.
 import common;
 
 struct MaterialReservePush {
@@ -36,19 +29,18 @@ void cs_main(uint3 gtid : SV_GroupThreadID) {
         meta[b].scatter_cursor = 0u;
         meta[b]._pad0 = 0u;
 
-        // Exact 1D compute indirect dispatch: 64 active pixels per workgroup (100% SIMD occupancy!)
         mat_args[b * 4u + 0u] = (clamped_cnt + 63u) / 64u;
         mat_args[b * 4u + 1u] = (clamped_cnt > 0u) ? 1u : 0u;
         mat_args[b * 4u + 2u] = (clamped_cnt > 0u) ? 1u : 0u;
         mat_args[b * 4u + 3u] = clamped_cnt;
 
         if (vf.cluster_args_bda != 0) {
-            c_args[76u + b] = clamped_cnt;
+            c_args[CARGS_STAT_MAT_BIN_PIXELS_BASE + b] = clamped_cnt;
         }
         cursor += clamped_cnt;
     }
 
     if (vf.cluster_args_bda != 0) {
-        c_args[60] = cursor; // Total exact shaded pixels across all 6 bins!
+        c_args[CARGS_STAT_SHADED_PIXELS] = cursor;
     }
 }

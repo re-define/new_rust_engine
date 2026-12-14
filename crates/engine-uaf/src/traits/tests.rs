@@ -1,0 +1,199 @@
+use super::*;
+use crate::warping::{WarpMode, WarpWindow};
+use std::path::Path;
+
+fn motion_bank() -> MotionBank {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion");
+    MotionBank::load_from_dir(&dir).expect("load real Kimodo-SOMA motion bank")
+}
+
+#[test]
+fn mirrored_sampling_swaps_pairs_and_reflects_the_interpolated_pose_once() {
+    let mut bank = motion_bank();
+    let names = ["arm_l", "arm_r", "spine"].map(String::from);
+    bank.mirror_table = crate::MirrorBoneTable::from_bone_names(&names);
+    bank.poses[0].hip = Vec3::ZERO;
+    bank.poses[1].hip = Vec3::new(2., 4., 6.);
+    bank.poses[0].rotations = vec![Quat::IDENTITY; 3];
+    bank.poses[1].rotations = vec![
+        Quat::from_rotation_x(0.4),
+        Quat::from_rotation_y(0.8),
+        Quat::from_rotation_z(1.2),
+    ];
+    let mut pose = CompactPose::identity(3);
+    sample_pose(&bank, 0, 1, 0.5, true, &mut pose);
+    assert_eq!(pose.hip, Vec3::new(-1., 2., 3.));
+    let expected = [
+        Quat::from_rotation_y(-0.4),
+        Quat::from_rotation_x(0.2),
+        Quat::from_rotation_z(-0.6),
+    ];
+    for (q, want) in pose.rotations.iter().zip(expected) {
+        assert!(q.abs_diff_eq(want, 1e-6));
+    }
+}
+
+#[test]
+fn cadence_preserves_elapsed_time_and_interrupts_without_lag() {
+    for fps in [30, 60, 144] {
+        let mut c = PoseCadence::default();
+        let (mut count, mut elapsed) = (0, 0.);
+        for i in 0..fps {
+            let (step, alpha) = c.tick(1. / fps as f32, 1. / 15., 5, i == 0);
+            assert!((0.0..=1.).contains(&alpha));
+            if let Some(delta) = step {
+                elapsed += delta;
+                count += 1;
+            }
+        }
+        assert!((14..=16).contains(&count));
+        let (step, alpha) = c.tick(0., 0., 5, true);
+        assert_eq!(alpha, 1.);
+        assert!((elapsed + step.unwrap() - 1.).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn uaf_motion_matching_cubic_hermite_skew_warp_and_ik_on_real_kimodo_bank() {
+    let bank = motion_bank();
+    for (range, name) in bank.clips() {
+        if !range.is_empty() {
+            assert_eq!(bank.clip_range_of(range.start), *range);
+            assert_eq!(bank.clip_range_of(range.end - 1), *range);
+            assert!(bank.sample_range_by_prefix(name).is_some());
+        }
+    }
+    assert!(bank.sample_range_by_prefix("missing-style").is_none());
+    assert_eq!(bank.bone_names.len(), 21);
+    assert!(bank.poses.len() >= 4000);
+    assert!(bank.kd_tree.is_some());
+    assert_eq!(bank.cumulative_root_xz.len(), bank.poses.len());
+    assert_eq!(bank.mirror_table.paired_bone.len(), bank.bone_names.len());
+    assert_eq!(bank.upper_body_mask.weights.len(), bank.bone_names.len());
+
+    // Verify Cubic Hermite boundary conditions: W0(0)=1, W1(0)=0, W0(D)=0, W1(D)=0
+    let (w0_start, w1_start) = InertializationTrait::hermite_weights(0.0, 0.22);
+    let (w0_end, w1_end) = InertializationTrait::hermite_weights(0.22, 0.22);
+    assert!((w0_start - 1.0).abs() < 1e-6 && w1_start.abs() < 1e-6);
+    assert!(w0_end.abs() < 1e-6 && w1_end.abs() < 1e-6);
+
+    // Verify analytic 2-Bone Leg IK bends knee proportionally when crouching / uneven terrain
+    let (dt_crouch, dk_crouch) = FootIkTrait::solve_two_bone_knee_delta(0.42, 0.42, 0.14);
+    assert!(dk_crouch > 0.1 && dt_crouch < -0.05);
+
+    let mut warper = MotionWarpingTrait::default();
+    warper
+        .windows
+        .push(WarpWindow::new("VaultApex", 0.0, 0.5, WarpMode::SkewWarp));
+    let stack = TraitStack::default_locomotion(warper);
+    let mut inst = UafInstance::new(EntityId::new(1, 1), bank.bone_names.len(), 0.0, true);
+    let target = WarpTarget::new("VaultApex", DVec3::new(0.0, 1.2, 2.0), Quat::IDENTITY);
+
+    let ctx = UafEvalContext {
+        dt: 1.0 / 30.0,
+        world_pos: DVec3::ZERO,
+        world_rot: Quat::IDENTITY,
+        mesh_to_world: Quat::IDENTITY,
+        trajectory: TrajectoryPrediction::default(),
+        warp_targets: &[target],
+        physics: PhysicsAnimFeedback {
+            grounded: true,
+            ground_height_offset: 0.05,
+            ..Default::default()
+        },
+        bank: &bank,
+        leg_bone_lengths: [[0.42, 0.42]; 2],
+    };
+    let rm = stack.tick(&ctx, &mut inst);
+    assert!(rm.translation.y > 0.0);
+    assert!(rm.translation.z > 0.0);
+}
+
+#[test]
+fn uaf_walk_and_run_cycles_advance_continuously_with_real_leg_motion() {
+    let bank = motion_bank();
+    let stack = TraitStack::default();
+
+    for style in [
+        "run",
+        "walk",
+        "jog-left",
+        "walk-left",
+        "strafe-left",
+        "strafe-right",
+        "backward",
+        "slow-walk",
+    ] {
+        let range = bank
+            .sample_range_by_prefix(style)
+            .unwrap_or_else(|| panic!("missing {style} range"));
+
+        for &phase in &[0.2f32, 1.9, 3.7, 5.4] {
+            let mut inst =
+                UafInstance::new(EntityId::new(1, 1), bank.bone_names.len(), phase, false);
+            inst.desired_clip_range = Some(range.clone());
+
+            let mut recent_window: Vec<usize> = Vec::with_capacity(240);
+            let mut rknee_min = f32::MAX;
+            let mut rknee_max = 0.0f32;
+            let mut lknee_min = f32::MAX;
+            let mut lknee_max = 0.0f32;
+
+            for tick in 0..240 {
+                let ctx = UafEvalContext {
+                    dt: 1.0 / 30.0,
+                    world_pos: DVec3::ZERO,
+                    world_rot: Quat::IDENTITY,
+                    mesh_to_world: Quat::IDENTITY,
+                    trajectory: TrajectoryPrediction::default(),
+                    warp_targets: &[],
+                    physics: PhysicsAnimFeedback {
+                        grounded: true,
+                        ..Default::default()
+                    },
+                    bank: &bank,
+                    leg_bone_lengths: [[0.42, 0.42]; 2],
+                };
+                stack.tick(&ctx, &mut inst);
+                recent_window.push(inst.current_sample);
+                if tick >= 120 {
+                    let rk_idx = bank.leg_ik_bones[1].expect("right knee bone");
+                    let lk_idx = bank.leg_ik_bones[3].expect("left knee bone");
+                    let rk = (2.0
+                        * inst.current_pose.rotations[rk_idx]
+                            .w
+                            .abs()
+                            .clamp(0.0, 1.0)
+                            .acos())
+                    .to_degrees();
+                    let lk = (2.0
+                        * inst.current_pose.rotations[lk_idx]
+                            .w
+                            .abs()
+                            .clamp(0.0, 1.0)
+                            .acos())
+                    .to_degrees();
+                    rknee_min = rknee_min.min(rk);
+                    rknee_max = rknee_max.max(rk);
+                    lknee_min = lknee_min.min(lk);
+                    lknee_max = lknee_max.max(lk);
+                }
+            }
+            let tail_unique: std::collections::HashSet<usize> =
+                recent_window[120..].iter().copied().collect();
+            assert!(
+                tail_unique.len() >= 45,
+                "{style} (phase={phase}) froze after clip boundary! Only {} distinct frames in ticks 120..240",
+                tail_unique.len()
+            );
+            assert!(
+                (rknee_max - rknee_min) >= 22.0 && (lknee_max - lknee_min) >= 22.0,
+                "{style} (phase={phase}) knee swing stalled in ticks 120..240: R={:.1}..{:.1}, L={:.1}..{:.1}",
+                rknee_min,
+                rknee_max,
+                lknee_min,
+                lknee_max
+            );
+        }
+    }
+}

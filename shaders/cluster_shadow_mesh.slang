@@ -9,7 +9,7 @@ struct ClusterShadowPush {
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
     uint64_t shadow_clusters_bda; // uint2[] packed by packShadowTriangleJob
-    uint64_t cluster_args_bda;    // uint[128]
+    uint64_t cluster_args_bda;
     uint count_word_idx;
     uint capacity;
     uint _pad;          // 43 = near, 47 = far

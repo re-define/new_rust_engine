@@ -17,7 +17,7 @@ struct BrickSoftPush {
     uint64_t skin_mats_bda;
     uint64_t soft_bricks_bda;    // Front-to-Back sorted uint4[]: (inst_idx, meshlet_idx, brick_local, packed_fade)
     uint64_t vis64_bda;          // uint64_t[width * height] canonical VisBuffer64!
-    uint64_t cluster_args_bda;   // uint[176]
+    uint64_t cluster_args_bda;
     uint count_word_idx;         // 67 = pass1, 71 = pass2
     uint pass_bit;               // 0 = pass1, 1 = pass2
 };
@@ -417,7 +417,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint wave_trc = WaveActiveSum(local_traced);
     if (WaveIsFirstLane()) {
         uint dummy;
-        if (wave_rej > 0u) InterlockedAdd(args[CARGS_STAT_SW_BRICK_EARLY_Z], wave_rej, dummy);
+        if (wave_rej > 0u) InterlockedAdd(args[CARGS_STAT_SW_BRICK_EARLY_Z_REJ], wave_rej, dummy);
         if (wave_trc > 0u) InterlockedAdd(args[CARGS_STAT_SW_BRICK_TRACED_PX], wave_trc, dummy);
     }
 }

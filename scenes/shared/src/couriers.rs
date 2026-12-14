@@ -1,7 +1,7 @@
 use super::*;
 use engine_mover::MoverComponent;
 use engine_runtime::{AgentPolicy, NpcAgent, runtime::AgentBehavior};
-use engine_uaf::{MotionBank, MotionWarpingTrait, TraitStack, UafInstance};
+use engine_uaf::{MotionBank, TraitStack, UafInstance};
 use std::sync::Arc;
 
 use engine_physics::JointLink;
@@ -29,11 +29,7 @@ pub fn spawn(
         .map(|m| m.inverse())
         .collect();
     let rig = reg.insert_named("Courier skeleton", skeleton);
-    engine.set_locomotion(
-        bank.clone(),
-        Some(rig),
-        TraitStack::default_locomotion(MotionWarpingTrait::default()),
-    );
+    engine.set_locomotion(bank.clone(), Some(rig), TraitStack::default());
     let shell: Vec<_> = shells
         .into_iter()
         .enumerate()

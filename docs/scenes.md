@@ -142,7 +142,7 @@ $studio = "target/release/citadel-studio.exe"
 
 [运行时系统图](../crates/engine-runtime/src/runtime/graph.rs) 先领取上一次求解，`PhysicsFeedback` 发布动态位姿和接触。流送、固定步任务和 `PhysicsBindings` 完成后，`SceneQuery` 发布本帧可读视图。`PreMovement` 可用它生成控制意图。`NpcMover` 的结果随后更新角色胶囊，动画与骨骼求值完成后才提交异步模拟。
 
-[Mover](../crates/engine-mover/src/mover.rs) 独立维护角色根变换、速度、跳跃次数和移动模式。`SceneBuilder::add_agent` 自动将角色注册为运动学胶囊。场景行为通过 `AgentMotion` 提交意图。[姿态任务](../crates/engine-uaf/src/traits.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。`AgentPolicy.max_pose_hz` 还能限制非关键状态的最高更新频率。
+[Mover](../crates/engine-mover/src/mover.rs) 独立维护角色根变换、速度、跳跃次数和移动模式。`SceneBuilder::add_agent` 自动将角色注册为运动学胶囊。场景行为通过 `AgentMotion` 提交意图。[姿态任务](../crates/engine-uaf/src/traits/presentation.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。`AgentPolicy.max_pose_hz` 还能限制非关键状态的最高更新频率。
 
 | 条件 | 姿态更新目标 |
 | --- | --- |

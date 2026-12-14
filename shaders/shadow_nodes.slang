@@ -71,12 +71,12 @@ void cs_nodes(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint active = visibleViews(cam,f,masks,pc.wanted_bda,b,job.w>>16u,node.max_error*d.lodScale,false);
     if (active==0u) return;
     uint sharedCount = WaveActiveCountBits(countbits(active)>1u);
-    if (WaveIsFirstLane() && sharedCount!=0u) InterlockedAdd(args[STAT_SHADOW_SHARED],sharedCount);
+    if (WaveIsFirstLane() && sharedCount!=0u) InterlockedAdd(args[CARGS_STAT_SHADOW_SHARED],sharedCount);
     uint flags = (active<<16u) | (job.w & DAG_PART_SIMPLE);
     if (node.child_count!=0u) {
         if (pc.out_word!=0xffffffffu) {
             queueNode(args,pc.out_word,pc.output_bda,uint4(job.x,index,job.z,flags),pc.max_nodes,cam.expansion_groups);
-        } else InterlockedAdd(args[STAT_SHADOW_SPILL],1u);
+        } else InterlockedAdd(args[CARGS_STAT_SHADOW_SPILL],1u);
         return;
     }
     GpuClusterGroup group;
@@ -94,6 +94,6 @@ void cs_nodes(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
             flags = (active<<16u) | (job.w & DAG_PART_SIMPLE);
         }
     }
-    queueRange(args,DAG_SHADOW_RANGES,pc.ranges_bda,pc.max_ranges,job.x,job.z,
+    queueRange(args,CARGS_DAG_SHADOW_RANGES,pc.ranges_bda,pc.max_ranges,job.x,job.z,
                group.resident_page_cluster,group.count_and_page & 0xffffu,flags);
 }

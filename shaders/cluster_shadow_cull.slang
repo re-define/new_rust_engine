@@ -105,10 +105,10 @@ void publishStats(uint4 totals) {
     totals = WaveActiveSum(totals);
     if (WaveIsFirstLane()) {
         uint* stats = (uint*)pc.stats_bda;
-        InterlockedAdd(stats[18],totals.x);
-        InterlockedAdd(stats[19],totals.y);
-        InterlockedAdd(stats[20],totals.z);
-        InterlockedAdd(stats[21],totals.w);
+        InterlockedAdd(stats[FB_NEAR_TRIS],totals.x);
+        InterlockedAdd(stats[FB_FAR_TRIS],totals.y);
+        InterlockedAdd(stats[FB_NEAR_BRICKS],totals.z);
+        InterlockedAdd(stats[FB_FAR_BRICKS],totals.w);
     }
 }
 
@@ -116,7 +116,7 @@ void publishStats(uint4 totals) {
 [numthreads(64, 1, 1)]
 void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint* args = (uint*)pc.cluster_args_bda;
-    uint count = min(args[DAG_SHADOW_RANGES+3u],pc.work_count);
+    uint count = min(args[CARGS_DAG_SHADOW_RANGES+3u],pc.work_count);
     uint4 record;
     if (!openRange(groupID,ordinal,pc.work_bda,count,record)) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
@@ -140,7 +140,7 @@ void cs_retry(uint3 tid : SV_DispatchThreadID) {
     uint* args = (uint*)pc.cluster_args_bda;
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
     uint64_t* masks = (uint64_t*)(pc.mapping_bda + uint64_t(VSM_TOTAL_PAGES * 4u));
-    uint views = casterViews(masks,inst,args[143]);
+    uint views = casterViews(masks,inst,args[CARGS_SHADOW_RETRY + 3u]);
     if (views == 0u) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVsmFrame f = *(GpuVsmFrame*)pc.frame_bda;
@@ -171,29 +171,29 @@ void cs_retry(uint3 tid : SV_DispatchThreadID) {
 void cs_check(uint lane : SV_GroupIndex) {
     uint* args = (uint*)pc.cluster_args_bda;
     uint* stats = (uint*)pc.stats_bda;
-    if (pc.retry != 0u && args[143] == 0u) return;
+    if (pc.retry != 0u && args[CARGS_SHADOW_RETRY + 3u] == 0u) return;
     const uint bases[4] = {CARGS_SHADOW_NEAR_BRICK, CARGS_SHADOW_FAR_BRICK,
                            CARGS_SHADOW_NEAR_TRI, CARGS_SHADOW_FAR_TRI};
-    uint overflow = pc.retry==0u && args[STAT_SHADOW_SPILL]!=0u ? 3u : 0u;
+    uint overflow = pc.retry==0u && args[CARGS_STAT_SHADOW_SPILL]!=0u ? 3u : 0u;
     [unroll] for (uint i = 0u; i < 4u; ++i) {
         uint jobs = args[bases[i] + 3u];
         uint cap = i < 2u ? pc.max_shadow_brick_jobs : pc.max_shadow_clusters;
         if (jobs > cap) overflow |= 1u << (i & 1u);
-        if (lane == 0u && pc.retry == 0u) stats[10u + i] = jobs;
+        if (lane == 0u && pc.retry == 0u) stats[FB_SHADOW_DEMAND + i] = jobs;
     }
     // Everyone has inspected the counts before lane zero clears them.
     DeviceMemoryBarrierWithGroupSync();
     if (lane == 0u) {
         if (pc.retry == 0u) {
-            stats[14] = overflow;
-            stats[15] = pc.max_shadow_brick_jobs;
-            stats[16] = pc.max_shadow_clusters;
-            args[140] = overflow == 0u ? 0u : (pc.work_count + 63u) / 64u;
-            args[141] = 1u;
-            args[142] = 1u;
-            args[143] = overflow;
+            stats[FB_SHADOW_RETRY] = overflow;
+            stats[FB_SHADOW_BRICK_LIMIT] = pc.max_shadow_brick_jobs;
+            stats[FB_SHADOW_TRI_LIMIT] = pc.max_shadow_clusters;
+            args[CARGS_SHADOW_RETRY] = overflow == 0u ? 0u : (pc.work_count + 63u) / 64u;
+            args[CARGS_SHADOW_RETRY + 1u] = 1u;
+            args[CARGS_SHADOW_RETRY + 2u] = 1u;
+            args[CARGS_SHADOW_RETRY + 3u] = overflow;
         } else {
-            stats[17] = overflow;
+            stats[FB_SHADOW_DROPPED] = overflow;
         }
         if (overflow != 0u) {
             [unroll] for (uint i = 0u; i < 4u; ++i) {
@@ -205,13 +205,13 @@ void cs_check(uint lane : SV_GroupIndex) {
                     if (pc.retry == 0u) args[bases[i] + 3u] = 0u;
                 }
             }
-            if ((overflow & 1u) != 0u) { stats[18] = 0u; stats[20] = 0u; }
-            if ((overflow & 2u) != 0u) { stats[19] = 0u; stats[21] = 0u; }
+            if ((overflow & 1u) != 0u) { stats[FB_NEAR_TRIS] = 0u; stats[FB_NEAR_BRICKS] = 0u; }
+            if ((overflow & 2u) != 0u) { stats[FB_FAR_TRIS] = 0u; stats[FB_FAR_BRICKS] = 0u; }
         }
-        args[CARGS_STAT_SHADOW_TRIS] = stats[18] + stats[19];
-        args[CARGS_STAT_SHADOW_BRICKS] = stats[20] + stats[21];
-        args[CARGS_STAT_SHADOW_NEAR_CL] = (overflow & 1u) != 0u ? 0u : args[CARGS_SHADOW_NEAR_TRI + 3u];
-        args[CARGS_STAT_SHADOW_FAR_CL] = (overflow & 2u) != 0u ? 0u : args[CARGS_SHADOW_FAR_TRI + 3u];
+        args[CARGS_STAT_SHADOW_TRIS] = stats[FB_NEAR_TRIS] + stats[FB_FAR_TRIS];
+        args[CARGS_STAT_SHADOW_BRICKS] = stats[FB_NEAR_BRICKS] + stats[FB_FAR_BRICKS];
+        args[CARGS_STAT_SHADOW_NEAR_CLUSTERS] = (overflow & 1u) != 0u ? 0u : args[CARGS_SHADOW_NEAR_TRI + 3u];
+        args[CARGS_STAT_SHADOW_FAR_CLUSTERS] = (overflow & 2u) != 0u ? 0u : args[CARGS_SHADOW_FAR_TRI + 3u];
     }
     // Only a near retry changes the projection cut of cached VSM pages.
     if ((overflow & 1u) == 0u) return;

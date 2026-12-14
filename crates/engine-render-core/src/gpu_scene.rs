@@ -6,10 +6,8 @@ use crate::snapshot::{
     CAMERA_FLAG_RESET_HISTORY, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuCamera,
     GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuMaterial, GpuMeshTableEntry,
     GpuPrevModel, GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR,
-    INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_CLUSTER_LOD, INST_FLAG_FOLIAGE, INST_FLAG_HLOD_PROXY,
-    INST_FLAG_VSM_STATIC_SKIN, INST_FLAG_WATER, MESH_FLAG_INDEX_U16, MESH_FLAG_VOXEL_DAG,
-    RenderSnapshot, encode_material_gpu, mat4_to_rows3, pack_oct_normal_snorm16x2,
-    pack_skin_vertex, pack_unorm8x4,
+    INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_INDEX_U16, RenderSnapshot,
+    encode_material_gpu, mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
@@ -77,9 +75,11 @@ impl GpuMeshBuffers {
 mod frame_buffers;
 mod pipelines;
 mod targets;
+mod traversal;
 pub use frame_buffers::{DrawIndexedIndirectCmd, DynamicFrameBuffers};
 pub use pipelines::RenderPipelines;
 pub use targets::{FrameRenderTargets, HiZLayout, TargetAliasRegions, TargetBindlessSlots};
+pub use traversal::{BvhLevel, BvhPass};
 
 #[derive(Clone, Copy, Debug)]
 pub struct DrawBatch {
@@ -581,9 +581,8 @@ impl GpuSceneCache {
         let allow_voxels = policy.allow_voxel_fallback && is_voxel_dag_mesh(&mesh);
         let count = mesh.indices.len() as u32;
 
-        // P2 Real Cluster-Page-Level Virtual Geometry Path:
-        // Loads ONLY `.ndag` v10 metadata + pinned 64 KiB Root Pages (`ZERO` full-asset vertex/skin/index
-        // VRAM allocation!). Fine 128 KiB Streaming Pages stream asynchronously via `DiskIoService` + Transfer DMA!
+        // Paged meshes upload the hierarchy and pinned roots. Finer pages
+        // arrive on demand without duplicating the source vertex/index buffers.
         if dag_eligible
             && let Some((meta, cache_hit)) =
                 load_or_bake_paged_dag_metadata(&mesh, allow_voxels, self.dag_cache_dir.as_deref())
@@ -602,10 +601,6 @@ impl GpuSceneCache {
                     .free_mesh_indices
                     .pop()
                     .unwrap_or(self.meshes.len() as u32);
-                let mut mesh_flags = 0u32;
-                if allow_voxels {
-                    mesh_flags |= MESH_FLAG_VOXEL_DAG;
-                }
                 self.pending_mesh_uploads.insert(
                     mesh_idx,
                     GpuMeshTableEntry {
@@ -613,7 +608,7 @@ impl GpuSceneCache {
                         skin_verts_bda: 0,
                         index_bda: 0,
                         cluster_asset_bda: ca_bda,
-                        mesh_flags,
+                        mesh_flags: 0,
                         index_count: count,
                     },
                 );
@@ -779,10 +774,6 @@ impl GpuSceneCache {
             .free_mesh_indices
             .pop()
             .unwrap_or(self.meshes.len() as u32);
-        let mut mesh_flags = 0u32;
-        if use_u16 {
-            mesh_flags |= MESH_FLAG_INDEX_U16;
-        }
         self.pending_mesh_uploads.insert(
             mesh_idx,
             GpuMeshTableEntry {
@@ -790,7 +781,7 @@ impl GpuSceneCache {
                 skin_verts_bda: s_bda,
                 index_bda: i_bda,
                 cluster_asset_bda: 0,
-                mesh_flags,
+                mesh_flags: if use_u16 { MESH_FLAG_INDEX_U16 } else { 0 },
                 index_count: count,
             },
         );

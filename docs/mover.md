@@ -12,7 +12,7 @@
 | 形状、运动学目标和已完成的刚体位姿 | [同步查询系统](../crates/engine-runtime/src/runtime/physics.rs) | 区域行为、Mover、镜头 |
 | 障碍测量、移动模式、脚底位置、姿态方向和移动事件 | [MoverComponent](../crates/engine-mover/src/mover.rs) | 碰撞胶囊、动画反馈、显示插值 |
 | 候选片段和根轨迹 | [AnimationGraph](../crates/engine-uaf/src/traversal.rs)，加载后只读 | Mover 的固定步作业 |
-| 采样相位、混合姿态、接触误差和骨骼矩阵 | [UAF 姿态作业](../crates/engine-uaf/src/traits.rs) | 骨骼物理、挂点、蒙皮 |
+| 采样相位、混合姿态、接触误差和骨骼矩阵 | [UAF 姿态作业](../crates/engine-uaf/src/traits/presentation.rs) | 骨骼物理、挂点、蒙皮 |
 | 箱子等动态刚体、关节和接触 | [Rapier 后端](../crates/engine-physics/src/rapier_backend.rs) | 下一轮物理反馈及查询导入 |
 
 `SceneBuilder::add_agent` 用胶囊注册角色。Mover 的世界位置是脚底，物理代理的位置是脚底加 `body_offset()`。普通站姿半段长 0.55 m、半径 0.30 m，总高 1.70 m。把胶囊中心直接当作脚底会产生 0.85 m 偏移。

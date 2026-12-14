@@ -1,3 +1,4 @@
+use crate::layout::feedback;
 use bytemuck::{Pod, Zeroable};
 use engine_assets::{
     AssetRegistry, FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, MaterialAsset, MeshAsset,
@@ -22,20 +23,10 @@ pub struct GpuMeshTableEntry {
 }
 const _: () = assert!(std::mem::size_of::<GpuMeshTableEntry>() == 40);
 
-pub const MESH_FLAG_INDEX_U16: u32 = 1 << 0;
-pub const MESH_FLAG_VOXEL_DAG: u32 = 1 << 1;
-
-/// Shared `GpuDrawInstance.flags_and_skin` bit definitions matching `shaders/common.slang`.
-pub const INST_FLAG_FOLIAGE: u32 = 1 << 0;
-pub const INST_FLAG_WATER: u32 = 1 << 1;
-pub const INST_FLAG_HLOD_PROXY: u32 = 1 << 3;
-pub const INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
-pub const INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
-pub const INST_FLAG_VSM_STATIC_SKIN: u32 = 1 << 6;
-pub const INST_FLAG_CLUSTER_LOD: u32 = 1 << 24;
-
-/// `GpuCamera.camera_flags` bit definitions matching `shaders/common.slang`.
-pub const CAMERA_FLAG_RESET_HISTORY: u32 = 1 << 0;
+pub use crate::layout::draw_flags::{
+    CAMERA_FLAG_RESET_HISTORY, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR,
+    INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_INDEX_U16,
+};
 
 /// 64-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -65,76 +56,6 @@ impl Default for GpuAtmosphereParams {
 
 /// Minimum world bounding radius for Far Shadow Cascade casters (consistent across CPU & GPU!).
 pub const FAR_SHADOW_MIN_RADIUS_M: f32 = 5.0;
-
-/// Shared `cluster_args_buf` (`uint[212]`, 848B) word offsets matching `shaders/common.slang`.
-pub mod cluster_args {
-    pub const BVH_PING_A: u32 = 0;
-    pub const BVH_PING_B: u32 = 4;
-    pub const BVH_PASS2_A: u32 = 8;
-    pub const BVH_PASS2_B: u32 = 12;
-    pub const CAND_PASS1: u32 = 16;
-    pub const CAND_PASS2: u32 = 20;
-    pub const HW_TRI_PASS1: u32 = 24;
-    pub const HW_TRI_PASS2: u32 = 28;
-    pub const HW_BRICK_PASS1: u32 = 32;
-    pub const HW_BRICK_PASS2: u32 = 36;
-    pub const SHADOW_NEAR_TRI: u32 = 40;
-    pub const SHADOW_FAR_TRI: u32 = 44;
-
-    pub const STAT_BVH_NODES_VISITED: usize = 48;
-    pub const STAT_GROUPS_SELECTED: usize = 49;
-    pub const STAT_TRI_CLUSTERS_P1: usize = 50;
-    pub const STAT_CLUSTERS_HIZ_CULLED: usize = 51;
-    pub const STAT_CLUSTERS_RECOVERED: usize = 52;
-    pub const STAT_HW_BRICKS: usize = 53;
-    pub const STAT_MAIN_TRIS: usize = 54;
-    pub const STAT_SHADOW_TRIS: usize = 55;
-    pub const STAT_SHADOW_NEAR_CLUSTERS: usize = 56;
-    pub const STAT_SHADOW_FAR_CLUSTERS: usize = 57;
-    pub const STAT_SW_BRICKS: usize = 58;
-    pub const STAT_SHADOW_BRICKS: usize = 59;
-    pub const STAT_SHADED_PIXELS: usize = 60;
-    pub const STAT_SW_BRICK_EARLY_Z_REJ: usize = 61;
-    pub const STAT_SW_BRICK_TRACED_PX: usize = 62;
-    pub const STAT_VOXEL_CLUSTERS: usize = 63;
-
-    pub const SW_BRICK_PASS1: u32 = 64;
-    pub const SW_BRICK_PASS2: u32 = 68;
-    pub const SHADOW_FAR_BRICK: u32 = 72;
-    pub const STAT_MAT_BIN_PIXELS_BASE: usize = 76;
-    pub const HW_BRICK_SCATTER_P1: u32 = 82;
-    pub const HW_BRICK_SCATTER_P2: u32 = 86;
-    pub const STAT_ROOT_EARLY_TERM_CLUSTERS: usize = 90;
-
-    pub const SW_TRI_PASS1: u32 = 92;
-    pub const SW_TRI_PASS2: u32 = 96;
-    pub const STAT_SW_TRI_CLUSTERS: usize = 100;
-
-    pub const BVH_DEFERRED: u32 = 112;
-    pub const STAT_BVH_HIZ_CULLED: usize = 116;
-
-    pub const SHADOW_NEAR_BRICK: u32 = 128;
-    pub const SHADOW_RETRY: u32 = 140;
-    pub use crate::layout::{DAG_SHADOW_NODES, DAG_SHADOW_RANGES, STAT_SHADOW_SPILL};
-    pub use crate::layout::{
-        STAT_CELL_HIZ, STAT_CELL_REJECT, STAT_COMPLEX_NODES, STAT_DOUBLE_GROUPS,
-        STAT_INSTANCE_DEFER, STAT_INSTANCE_RECOVER, STAT_QUEUE_OVERFLOW, STAT_RANGE_CLUSTERS,
-        STAT_SHADOW_SHARED, STAT_SIMPLE_NODES, STAT_STREAM_REQUESTS,
-    };
-    pub const WORD_COUNT: usize = DAG_SHADOW_RANGES as usize + 4;
-    pub const BYTE_COUNT: usize = WORD_COUNT * std::mem::size_of::<u32>();
-    pub const BVH_MAIN: [u32; 8] = [
-        BVH_PING_A,
-        BVH_PING_B,
-        BVH_PASS2_A,
-        BVH_PASS2_B,
-        104,
-        108,
-        132,
-        136,
-    ];
-    pub const BVH_RECOVERY: [u32; 8] = [BVH_DEFERRED, 120, 124, 144, 148, 152, 156, 160];
-}
 
 /// 48-byte dynamic-only previous-frame affine transform (`GpuPrevModel`).
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -349,8 +270,7 @@ pub struct GpuVisFrameDesc {
 }
 const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 192);
 
-/// 128-byte GPU->CPU asynchronous telemetry & streaming demand feedback packet (`uint[32]`),
-/// read back on retired frame slot `N - 2` with zero pipeline stalls!
+/// The feedback slot is read after its GPU submission retires.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuFeedbackPacket {
@@ -360,41 +280,20 @@ const _: () = assert!(std::mem::size_of::<GpuFeedbackPacket>() == 128);
 
 impl GpuFeedbackPacket {
     pub fn shadow_jobs(&self) -> [u32; 4] {
-        [self.raw[10], self.raw[11], self.raw[12], self.raw[13]]
+        std::array::from_fn(|i| self.raw[feedback::SHADOW_DEMAND + i])
+    }
+
+    pub fn shadow_job_limits(&self) -> [u32; 2] {
+        [
+            self.raw[feedback::SHADOW_BRICK_LIMIT],
+            self.raw[feedback::SHADOW_TRI_LIMIT],
+        ]
     }
 
     pub fn shadow_pressure(&self) -> f32 {
         let [vb, fb, vt, ft] = self.shadow_jobs();
-        (vb.max(fb) as f32 / self.raw[15].max(1) as f32)
-            .max(vt.max(ft) as f32 / self.raw[16].max(1) as f32)
-    }
-
-    pub fn frustum_visible(&self) -> u32 {
-        self.raw[0]
-    }
-    pub fn hiz_culled_pass1(&self) -> u32 {
-        self.raw[1]
-    }
-    pub fn hiz_recovered_pass2(&self) -> u32 {
-        self.raw[2]
-    }
-    pub fn shadow_near_visible(&self) -> u32 {
-        self.raw[3]
-    }
-    pub fn shadow_far_visible(&self) -> u32 {
-        self.raw[4]
-    }
-    pub fn vsm_requested(&self) -> u32 {
-        self.raw[6]
-    }
-    pub fn vsm_cache_hits(&self) -> u32 {
-        self.raw[7]
-    }
-    pub fn vsm_dirty_updates(&self) -> u32 {
-        self.raw[8]
-    }
-    pub fn vsm_pool_used(&self) -> u32 {
-        self.raw[9]
+        let [bricks, tris] = self.shadow_job_limits();
+        (vb.max(fb) as f32 / bricks.max(1) as f32).max(vt.max(ft) as f32 / tris.max(1) as f32)
     }
 }
 

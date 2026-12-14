@@ -33,7 +33,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     bool deep;
     uint slot = dagNodeSlot(count,cam.expansion_groups,groupID,ordinal,deep);
     if (slot>=count) return;
-    if (deep && ordinal==0u) InterlockedAdd(args[STAT_DOUBLE_GROUPS],1u);
+    if (deep && ordinal==0u) InterlockedAdd(args[CARGS_STAT_DOUBLE_GROUPS],1u);
 
     uint4 job = ((uint4*)pc.in_nodes_bda)[slot];
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
@@ -48,7 +48,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     if ((job.w & DAG_RETEST_INSTANCE)!=0u) {
         float4 bounds = nodeBounds(d,inst,pc.skin_mats_bda,parent);
         if (dagOccluded(cam,hiz,bounds,false)) return;
-        if (first) InterlockedAdd(args[STAT_INSTANCE_RECOVER],1u);
+        if (first) InterlockedAdd(args[CARGS_STAT_INSTANCE_RECOVER],1u);
         if (rootCut(cam,d,parent)) {
             if (first) queueRoot(args,outWord,pc.out_candidates_bda,pc.max_candidates,job.x,job.z,d);
             return;
@@ -61,15 +61,15 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint complex = WaveActiveCountBits(!d.simple);
     if (WaveIsFirstLane()) {
         InterlockedAdd(args[CARGS_STAT_BVH_NODES_VISITED],simple+complex);
-        if (simple>0u) InterlockedAdd(args[STAT_SIMPLE_NODES],simple);
-        if (complex>0u) InterlockedAdd(args[STAT_COMPLEX_NODES],complex);
+        if (simple>0u) InterlockedAdd(args[CARGS_STAT_SIMPLE_NODES],simple);
+        if (complex>0u) InterlockedAdd(args[CARGS_STAT_COMPLEX_NODES],complex);
     }
     // Leaf max_error/bounds are exactly its group parent error/LOD sphere.
     float2 scale = cameraScale(cam,d,node.lod_sphere);
     if (node.max_error*scale.x<=cam.cull_limits.x) return;
     float4 bounds = nodeBounds(d,inst,pc.skin_mats_bda,node);
     if (!sphereInView(cam,bounds)) return;
-    if ((cam.culling_flags & 4u)!=0u && (!main || historyValid(cam,inst))) {
+    if ((cam.culling_flags & DAG_CULL_NODE_HIZ)!=0u && (!main || historyValid(cam,inst))) {
         if (main && !d.simple) {
             DagPart old = d;
             GpuDrawInstance prior = inst;
@@ -80,7 +80,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
             if (main) {
                 // Queue the tested slice, never all of its siblings. A leaf is
                 // represented as a one-child self visit by dagChild.
-                queueNode(args,CARGS_BVH_DEFERRED,pc.deferred_nodes_bda,
+                queueNode(args,CARGS_BVH_RECOVERY_BASE,pc.deferred_nodes_bda,
                           uint4(job.x,index,job.z,job.w & DAG_SIMPLE),pc.max_out_nodes,cam.expansion_groups);
                 uint n = WaveActiveCountBits(true);
                 if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_BVH_HIZ_CULLED],n);
@@ -92,7 +92,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
         if (pc.out_args_word!=0xffffffffu) {
             queueNode(args,pc.out_args_word,pc.out_nodes_bda,uint4(job.x,index,job.z,job.w & DAG_SIMPLE),
                       pc.max_out_nodes,cam.expansion_groups);
-        } else { InterlockedAdd(args[STAT_QUEUE_OVERFLOW],1u); }
+        } else { InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],1u); }
         return;
     }
     GpuClusterGroup leaf;

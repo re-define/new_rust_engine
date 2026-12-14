@@ -99,7 +99,7 @@ flowchart LR
 
 ## 带回 Rust 引擎的三个实验
 
-1. **观察分支成本**。给 [VM](../crates/engine-uaf/src/program.rs) 的双分支图输入 0、0.4、1 三组权重，比较活动掩码、采样次数、任务数和栈深。再让两路引用同一子图，观察共享缓存。
+1. **观察分支成本**。给 [VM](../crates/engine-uaf/src/program/vm.rs) 的双分支图输入 0、0.4、1 三组权重，比较活动掩码、采样次数、任务数和栈深。再让两路引用同一子图，观察共享缓存。
 2. **观察相机与动画频率**。保持角色行为不变，逐步拉远摄像机，比较控制器、姿态求值、FK 和矩阵发布成本。UE 的[动画预算分配器](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-budget-allocator-in-unreal-engine)按重要性协调预算。本引擎目前以屏幕尺寸和关键事件为主，可先增加分项成本，再试总预算控制。
 3. **观察物理交接**。让前臂带动态刚体，比较动画目标、模拟输出和最终显示矩阵。UE 的物理混合可能推迟最终定稿。本引擎主要消费前一轮结果，随后才提交新目标。下一篇跟踪[Chaos 与骨骼物理](unreal-physics.md)。
 

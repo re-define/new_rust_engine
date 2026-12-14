@@ -16,8 +16,7 @@ uint lightGridOffset(float2 uv, float view_z) {
     return ((z * LG_DIM_Y + xy.y) * LG_DIM_X + xy.x) * LG_STRIDE;
 }
 
-// Shared Bindless + BDA ABI across all modular render passes.
-// Official UE 5.7+ Nanite ABI:
+// Shared bindless and device-address layouts used by the render passes.
 // - Dual Current + Previous Frame Nanite Skinning (`skin_offset` / `prev_skin_offset` + `SkinClusterBounds`)
 // - Unified Mixed Triangle + Voxel Cluster DAG (`GpuBvhNode`, `GpuClusterGroup`, `GpuMeshlet`, `GpuVoxelBrick`)
 // - `ReverseBrickBits` 64-bit DDA + `TSGGX` Normal Distribution (`AvgNormal` + `ndf_alpha`)
@@ -53,7 +52,7 @@ struct GpuMeshTableEntry {
     uint64_t skin_verts_bda;    // 0 if static / unskinned
     uint64_t index_bda;
     uint64_t cluster_asset_bda; // 0 if traditional VS/FS mesh
-    uint     mesh_flags;        // bit 0: MESH_FLAG_INDEX_U16, bit 1: MESH_FLAG_VOXEL_DAG
+    uint     mesh_flags;        // bit 0: MESH_FLAG_INDEX_U16
     uint     index_count;
 };
 
@@ -96,10 +95,8 @@ struct GpuCamera {
     uint64_t cull_materials_bda;
     uint expansion_groups;
     uint culling_flags;
-    float4 cull_limits; // Persistent `GpuOnly` `GpuAssemblyPart[]` SSBO (P2-3)
+    float4 cull_limits; // LOD error, software triangle and brick bounds in pixels
 };
-
-static const uint CAMERA_FLAG_RESET_HISTORY = 1u << 0;
 
 // 64-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
 struct GpuAtmosphereParams {
@@ -162,7 +159,7 @@ struct GpuDrawInstance {
     uint   prev_model_idx;   // index into `cam.prev_models_bda` (`0xFFFFFFFF` = static!)
     uint   skin_offset;      // Current-frame bone base in `skins_buf` (`0xFFFFFFFF` = unskinned)
     uint   prev_skin_offset; // Previous-frame bone base in `skins_buf`
-    uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count, bit 24: CLUSTER_LOD
+    uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count
     uint   batch_and_base;   // bits 0..11: batch_idx (0..4095), bits 12..31: batch_base_instance (0..1M)
     uint   assembly_transform_offset; // Start index in persistent `AssemblyTransforms` SSBO
     uint   assembly_transform_count;  // Number of `GpuAssemblyPart` records (`0` = regular mesh!)
@@ -179,58 +176,6 @@ struct GpuInstancePatch {
     GpuDrawInstance inst;
 };
 
-static const uint INST_FLAG_FOLIAGE          = 1u << 0;
-static const uint INST_FLAG_WATER            = 1u << 1;
-static const uint INST_FLAG_HLOD_PROXY       = 1u << 3;
-static const uint INST_FLAG_CAST_SHADOW_NEAR = 1u << 4;
-static const uint INST_FLAG_CAST_SHADOW_FAR  = 1u << 5;
-static const uint INST_FLAG_VSM_STATIC_SKIN  = 1u << 6;
-static const uint INST_FLAG_CLUSTER_LOD      = 1u << 24;
-static const uint MESH_FLAG_INDEX_U16        = 1u << 0;
-static const uint MESH_FLAG_VOXEL_DAG        = 1u << 1;
-
-// Shared `cluster_args_buf` (`uint[176]`, 704B) word offsets matching `snapshot.rs::cluster_args`!
-static const uint CARGS_BVH_PING_A              = 0u;
-static const uint CARGS_BVH_PING_B              = 4u;
-static const uint CARGS_BVH_PASS2_A             = 8u;
-static const uint CARGS_BVH_PASS2_B             = 12u;
-static const uint CARGS_CAND_PASS1              = 16u;
-static const uint CARGS_CAND_PASS2              = 20u;
-static const uint CARGS_HW_TRI_PASS1            = 24u;
-static const uint CARGS_HW_TRI_PASS2            = 28u;
-static const uint CARGS_HW_BRICK_PASS1          = 32u;
-static const uint CARGS_HW_BRICK_PASS2          = 36u;
-static const uint CARGS_SHADOW_NEAR_TRI         = 40u;
-static const uint CARGS_SHADOW_FAR_TRI          = 44u;
-static const uint CARGS_STAT_BVH_NODES_VISITED  = 48u;
-static const uint CARGS_STAT_GROUPS_SELECTED    = 49u;
-static const uint CARGS_STAT_TRI_CLUSTERS_P1    = 50u;
-static const uint CARGS_STAT_CLUSTERS_HIZ_CULLED= 51u;
-static const uint CARGS_STAT_CLUSTERS_RECOVERED = 52u;
-static const uint CARGS_STAT_HW_BRICKS          = 53u;
-static const uint CARGS_STAT_MAIN_TRIS          = 54u;
-static const uint CARGS_STAT_SHADOW_TRIS        = 55u;
-static const uint CARGS_STAT_SHADOW_NEAR_CL     = 56u;
-static const uint CARGS_STAT_SHADOW_FAR_CL      = 57u;
-static const uint CARGS_STAT_SW_BRICKS          = 58u;
-static const uint CARGS_STAT_SHADOW_BRICKS      = 59u;
-static const uint CARGS_STAT_SHADED_PIXELS      = 60u;
-static const uint CARGS_STAT_SW_BRICK_EARLY_Z   = 61u;
-static const uint CARGS_STAT_SW_BRICK_TRACED_PX = 62u;
-static const uint CARGS_STAT_VOXEL_CLUSTERS     = 63u;
-static const uint CARGS_SW_BRICK_PASS1          = 64u;
-static const uint CARGS_SW_BRICK_PASS2          = 68u;
-static const uint CARGS_SHADOW_FAR_BRICK        = 72u;
-static const uint CARGS_HW_BRICK_SCATTER_P1     = 82u;
-static const uint CARGS_HW_BRICK_SCATTER_P2     = 86u;
-static const uint CARGS_STAT_ROOT_EARLY_TERM_CL = 90u;
-static const uint CARGS_SW_TRI_PASS1            = 92u;
-static const uint CARGS_SW_TRI_PASS2            = 96u;
-static const uint CARGS_STAT_SW_TRI_CLUSTERS    = 100u;
-static const uint CARGS_BVH_DEFERRED            = 112u;
-static const uint CARGS_STAT_BVH_HIZ_CULLED     = 116u;
-static const uint CARGS_SHADOW_NEAR_BRICK       = 128u;
-
 uint instFlags(GpuDrawInstance inst)        { return inst.flags_and_skin & 0xFFFFu; }
 uint instSkinCount(GpuDrawInstance inst)    { return (inst.flags_and_skin >> 16u) & 0xFFu; }
 uint previousSkinOffset(GpuDrawInstance inst) {
@@ -239,7 +184,6 @@ uint previousSkinOffset(GpuDrawInstance inst) {
 bool hasSkinPalette(GpuDrawInstance inst, uint64_t matrices) {
     return inst.skin_offset != 0xFFFFFFFFu && matrices != 0 && instSkinCount(inst) > 0u;
 }
-bool instIsClusterLod(GpuDrawInstance inst) { return (inst.flags_and_skin & INST_FLAG_CLUSTER_LOD) != 0u; }
 uint instBatchIdx(GpuDrawInstance inst)     { return inst.batch_and_base & 0xFFFu; }
 
 // Streaming-invariant per-instance seed derived from scene-relative world position (1cm grid) + mesh_idx:
@@ -443,7 +387,6 @@ static const uint SHADING_FOLIAGE = 2u;
 static const uint SHADING_WATER   = 3u;
 static const uint SHADING_EMITTER = 4u;
 static const uint SHADING_TERRAIN = 5u;
-static const uint MATERIAL_BIN_COUNT = 6u;
 
 static const uint DEPTH_BUCKET_COUNT = 64u;
 
@@ -500,10 +443,6 @@ uint packVisTradTri(uint pass_bit, uint trad_vis_slot, uint inst_idx, uint prim_
     // CPU batches meshes with wide primitive IDs first and checks both ranges.
     return (VIS_KIND_TRAD_TRI << 30u) | (pass_bit << 29u)
          | (trad_vis_slot << VIS_INDEXED_PRIM_BITS) | prim_id;
-}
-
-float unpackVoxelOpacity(uint meta) {
-    return float((meta >> 6u) & 0xFFu) / 255.0;
 }
 
 float2 unpackVoxelUv(uint meta) {
@@ -663,11 +602,6 @@ static const uint STREAMING_PAGE_BYTES  = 131072u;
 static const uint PHYS_PAGE_ROOT_BIT    = 0x80000000u;
 static const uint PHYS_PAGE_INVALID     = 0xFFFFFFFFu;
 static const uint CHILD_PAGE_NONE       = 0xFFFFu;
-static const uint PAGE_FLAG_HAS_SKIN    = 1u << 0;
-static const uint PAGE_FLAG_HAS_VOXELS  = 1u << 1;
-static const uint PAGE_FLAG_IS_ROOT     = 1u << 2;
-// Mirrors `GeometryStreamingSystem::MAX_STREAMING_PAGES` (1 keep-alive bit per physical streaming slot).
-static const uint GEOM_MAX_STREAM_PAGES = 2048u;
 
 // Triangle shadow jobs only. The Rust capacity assertions in GpuSceneCache
 // reserve 17 bits for instances and 15 for part+1 (0 = ASSEMBLY_PART_NONE).
@@ -904,14 +838,6 @@ float3x3 invert3x3(float3x3 m) {
     float det = dot(c0, r0);
     float inv_det = (abs(det) > 1e-10) ? (1.0 / det) : 0.0;
     return float3x3(r0 * inv_det, r1 * inv_det, r2 * inv_det);
-}
-
-// Maximum uniform scale factor of a camera-relative model matrix
-float modelMaxScale(float4x4 m) {
-    float sx = length(float3(m[0][0], m[1][0], m[2][0]));
-    float sy = length(float3(m[0][1], m[1][1], m[2][1]));
-    float sz = length(float3(m[0][2], m[1][2], m[2][2]));
-    return max(max(sx, sy), max(sz, 0.001));
 }
 
 // =============================================================================
@@ -1266,7 +1192,6 @@ static const uint VSM_LAYER_TEXELS = VSM_POOL_CAPACITY * VSM_PAGE_TEXELS * VSM_P
 static const uint VSM_DYNAMIC = 0x10000u;
 static const uint VSM_WRITE_STATIC = 0x20000u;
 static const uint VSM_WRITE_DYNAMIC = 0x40000u;
-static const uint VSM_LEVEL_RES = VSM_GRID_SIDE * VSM_PAGE_TEXELS;
 
 bool vsmDynamic(GpuDrawInstance inst) {
     return inst.prev_model_idx != 0xFFFFFFFFu ||

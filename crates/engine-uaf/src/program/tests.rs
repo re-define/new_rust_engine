@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    MotionBank, MotionWarpingTrait, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding,
-    evaluate_pose_jobs,
-};
+use crate::{MotionBank, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, evaluate_pose_jobs};
 use engine_assets::SkeletonAsset;
 use engine_core::EntityId;
 use engine_jobs::WorkerPool;
@@ -37,11 +34,6 @@ fn context(bank: &MotionBank) -> UafEvalContext<'_> {
     }
 }
 
-fn tick(stack: &TraitStack, ctx: &UafEvalContext, inst: &mut UafInstance) {
-    stack.update(ctx, inst);
-    stack.evaluate(ctx, inst);
-}
-
 #[test]
 fn rejects_bad_links_cycles_unknown_fields_and_unreachable_nodes() {
     for nodes in [
@@ -65,10 +57,10 @@ fn rejects_bad_links_cycles_unknown_fields_and_unreachable_nodes() {
 #[test]
 fn traversal_skips_locomotion_but_keeps_root_clock_and_transition_endpoints() {
     let bank = bank();
-    let stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
+    let stack = TraitStack::default();
     let mut ctx = context(&bank);
     let mut inst = actor(&bank, 2);
-    tick(&stack, &ctx, &mut inst);
+    stack.tick(&ctx, &mut inst);
     assert_eq!(inst.last_evaluation.samples, 1);
     let old = inst.current_pose.clone();
     ctx.physics = PhysicsAnimFeedback {
@@ -76,16 +68,16 @@ fn traversal_skips_locomotion_but_keeps_root_clock_and_transition_endpoints() {
         ..Default::default()
     };
     inst.foot_lock_world = [Some(DVec3::ONE); 2];
-    tick(&stack, &ctx, &mut inst);
+    stack.tick(&ctx, &mut inst);
     assert_eq!(inst.current_pose.rotations, old.rotations);
     assert_eq!(inst.last_evaluation.samples, 0);
     assert_eq!(inst.foot_lock_world, [None; 2]);
     ctx.dt = 0.04;
-    tick(&stack, &ctx, &mut inst);
+    stack.tick(&ctx, &mut inst);
     assert_eq!(inst.last_evaluation.blend_depth, 1);
     let time = inst.clip_time_s;
     ctx.dt = 0.1;
-    tick(&stack, &ctx, &mut inst);
+    stack.tick(&ctx, &mut inst);
     assert!(inst.clip_time_s > time);
     let stats = inst.last_evaluation;
     let nodes: Vec<_> = bank.graph.evaluation().active_nodes(stats.active).collect();
@@ -101,9 +93,25 @@ fn traversal_skips_locomotion_but_keeps_root_clock_and_transition_endpoints() {
 }
 
 #[test]
+fn identical_blend_inputs_compile_to_a_single_sample_without_a_cache_write() {
+    let mut bank = bank();
+    bank.set_evaluation_graph(
+        br#"{"root":"out","nodes":[
+        {"id":"out","op":"blend","a":"pose","b":"pose","weight":0.5},
+        {"id":"pose","op":"motion_match"}
+    ]}"#,
+    )
+    .unwrap();
+    let mut inst = actor(&bank, 1);
+    TraitStack::default().tick(&context(&bank), &mut inst);
+    assert_eq!(inst.last_evaluation.task_count, 1);
+    assert_eq!(inst.last_evaluation.samples, 1);
+}
+
+#[test]
 fn shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack() {
     let mut bank = bank();
-    let stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
+    let stack = TraitStack::default();
     let mut a = actor(&bank, 1);
     let mut b = a.clone();
     a.upper_body_overlay = true;
@@ -116,17 +124,16 @@ fn shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack() {
     )
     .unwrap();
     let ctx = context(&bank);
-    tick(&stack, &ctx, &mut a);
+    stack.tick(&ctx, &mut a);
     let stats = a.last_evaluation;
     assert_eq!(
         (stats.cache_hits, stats.samples, stats.blend_depth),
         (1, 1, 1)
     );
-    stack
-        .matching
-        .evaluate(&ctx, &mut b, &mut RootMotionDelta::default());
+    stack.update(&ctx, &mut b);
+    b.sample_current(&bank);
     let base = b.current_pose.clone();
-    UpperBodyOverlayTrait.evaluate(&ctx, &mut b, &mut RootMotionDelta::default());
+    UpperBodyOverlayTrait::apply(&ctx, &mut b);
     assert!(base.rotations != b.current_pose.rotations);
     for ((x, y), out) in base
         .rotations
@@ -141,7 +148,7 @@ fn shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack() {
 #[test]
 fn sequence_clocks_are_per_actor_and_restart_on_reactivation_or_rebind() {
     let mut bank = bank();
-    let stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
+    let stack = TraitStack::default();
     let (range, clip) = bank.clips().iter().find(|(r, _)| r.len() > 10).unwrap();
     let start = range.start;
     let json = serde_json::json!({"root":"choose","nodes":[
@@ -157,17 +164,17 @@ fn sequence_clocks_are_per_actor_and_restart_on_reactivation_or_rebind() {
     b.upper_body_overlay = true;
     let mut ctx = context(&bank);
     ctx.dt = 1. / bank.fps;
-    tick(&stack, &ctx, &mut a);
-    tick(&stack, &ctx, &mut a);
-    tick(&stack, &ctx, &mut b);
+    stack.tick(&ctx, &mut a);
+    stack.tick(&ctx, &mut a);
+    stack.tick(&ctx, &mut b);
     assert_eq!(a.last_evaluation.newly_relevant, 0);
     assert!(a.sequence_frame(0).unwrap() > 0.99);
     assert_eq!(b.sequence_frame(0).unwrap(), 0.);
     assert_eq!(b.current_pose.hip, bank.poses[start].hip);
     a.upper_body_overlay = false;
-    tick(&stack, &ctx, &mut a);
+    stack.tick(&ctx, &mut a);
     a.upper_body_overlay = true;
-    tick(&stack, &ctx, &mut a);
+    stack.tick(&ctx, &mut a);
     assert_eq!(a.sequence_frame(0).unwrap(), 0.);
     assert_eq!(
         bank.graph
@@ -177,7 +184,7 @@ fn sequence_clocks_are_per_actor_and_restart_on_reactivation_or_rebind() {
         ["cycle"]
     );
     assert!(bank.set_evaluation_graph(b"{}").is_err());
-    tick(&stack, &context(&bank), &mut a);
+    stack.tick(&context(&bank), &mut a);
     assert!(a.sequence_frame(0).unwrap() > 0.);
     bank.set_evaluation_graph(json.as_bytes()).unwrap();
     assert!(stack.update(&context(&bank), &mut a));
@@ -187,7 +194,6 @@ fn sequence_clocks_are_per_actor_and_restart_on_reactivation_or_rebind() {
 
 #[test]
 fn hit_compression_follows_world_up_and_recovers_across_empty_solver_frames() {
-    use crate::{AnimTrait, FootIkTrait};
     use glam::Vec3;
     let bank = bank();
     for mount in [
@@ -207,7 +213,7 @@ fn hit_compression_follows_world_up_and_recovers_across_empty_solver_frames() {
             inst.graph
                 .advance(&bank, &ctx.physics, ctx.dt, &inst.current_pose);
             inst.current_pose.hip = Vec3::ZERO;
-            FootIkTrait.evaluate(&ctx, &mut inst, &mut Default::default());
+            FootIkTrait::apply(&ctx, &mut inst);
             let delta = ctx.mesh_to_world * inst.current_pose.hip;
             assert!(delta.x.abs() + delta.z.abs() < 1e-6);
             assert!((delta.y - previous).abs() < 0.045);
@@ -216,7 +222,7 @@ fn hit_compression_follows_world_up_and_recovers_across_empty_solver_frames() {
         }
         assert!(peak > 0.17 && previous == 0.);
         ctx.physics.ground_height_offset = 0.12;
-        FootIkTrait.evaluate(&ctx, &mut inst, &mut Default::default());
+        FootIkTrait::apply(&ctx, &mut inst);
         assert!((ctx.mesh_to_world * inst.current_pose.hip).abs_diff_eq(0.12 * Vec3::Y, 1e-6));
     }
 }
@@ -224,7 +230,7 @@ fn hit_compression_follows_world_up_and_recovers_across_empty_solver_frames() {
 #[test]
 fn workers_update_every_actor_before_throttling_pose_and_wake_on_impact() {
     let bank = bank();
-    let stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
+    let stack = TraitStack::default();
     let pool = WorkerPool::new("pose-test", 3);
     let skeleton = SkeletonAsset {
         name: "test".into(),
@@ -270,7 +276,7 @@ fn workers_update_every_actor_before_throttling_pose_and_wake_on_impact() {
 #[test]
 fn full_weight_mask_keeps_lower_body_and_blends_upper_bones() {
     let mut bank = bank();
-    let stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
+    let stack = TraitStack::default();
     let (range, clip) = bank.clips().iter().find(|(r, _)| r.len() > 10).unwrap();
     let other = bank.poses[range.start].clone();
     let json = serde_json::json!({"root":"layer","nodes":[
@@ -283,10 +289,9 @@ fn full_weight_mask_keeps_lower_body_and_blends_upper_bones() {
     let mut inst = actor(&bank, 5);
     let mut base = inst.clone();
     let ctx = context(&bank);
-    tick(&stack, &ctx, &mut inst);
-    stack
-        .matching
-        .evaluate(&ctx, &mut base, &mut RootMotionDelta::default());
+    stack.tick(&ctx, &mut inst);
+    stack.update(&ctx, &mut base);
+    base.sample_current(&bank);
     assert_eq!(inst.last_evaluation.samples, 2);
     assert_eq!(inst.current_pose.hip, base.current_pose.hip);
     let mut changed = false;
@@ -315,12 +320,12 @@ fn documented_layer_graph_loads_and_prunes_the_overlay() {
         .0;
     bank.set_evaluation_graph(example.as_bytes()).unwrap();
     let mut inst = actor(&bank, 1);
-    let stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
+    let stack = TraitStack::default();
     let ctx = context(&bank);
-    tick(&stack, &ctx, &mut inst);
+    stack.tick(&ctx, &mut inst);
     assert_eq!(inst.last_evaluation.samples, 1);
     inst.upper_body_overlay = true;
-    tick(&stack, &ctx, &mut inst);
+    stack.tick(&ctx, &mut inst);
     assert_eq!(inst.last_evaluation.samples, 2);
     assert_eq!(inst.last_evaluation.blend_depth, 1);
     assert!(
@@ -352,10 +357,10 @@ fn documented_stride_graph_follows_the_same_fraction_of_the_marker_interval() {
     };
     let (walk, run) = (frames("walk_41"), frames("run_41"));
     let mut a = actor(&bank, 0);
-    let stack = TraitStack::default_locomotion(Default::default());
+    let stack = TraitStack::default();
     let mut ctx = context(&bank);
     ctx.dt = walk as f32 / (4. * bank.fps);
-    tick(&stack, &ctx, &mut a);
+    stack.tick(&ctx, &mut a);
     assert_eq!(a.notifies().len(), 1);
     assert_eq!(&*a.notifies()[0].name, "left");
     assert_eq!(a.notifies()[0].kind, NotifyKind::Instant);
@@ -389,7 +394,7 @@ fn marker_sync_switches_leader_without_seeking_or_double_delivery() {
     ]});
     bank.set_evaluation_graph(json.to_string().as_bytes())
         .unwrap();
-    let stack = TraitStack::default_locomotion(Default::default());
+    let stack = TraitStack::default();
     let mut a = actor(&bank, 0);
     let mut ctx = context(&bank);
     ctx.dt = range.len() as f32 / bank.fps * 0.25;
@@ -445,7 +450,7 @@ fn update_delivers_wrapping_windows_and_closes_them_on_rebind() {
         .unwrap();
     let mut a = actor(&bank, 0);
     let mut ctx = context(&bank);
-    let stack = TraitStack::default_locomotion(Default::default());
+    let stack = TraitStack::default();
     let events = |a: &UafInstance| {
         a.notifies()
             .iter()
@@ -521,7 +526,7 @@ fn external_traits_share_compilation_but_own_state_and_follow_relevance() {
     ]}"#;
     assert!(bank.set_evaluation_graph(json).is_err());
     bank.set_graph_with_registry(json, &registry).unwrap();
-    let stack = TraitStack::default_locomotion(Default::default());
+    let stack = TraitStack::default();
     let mut a = actor(&bank, 0);
     let mut b = actor(&bank, 1);
     a.upper_body_overlay = true;
@@ -559,7 +564,7 @@ fn stack_prunes_covered_layers_and_resolves_named_masks_before_playback() {
     bank.set_evaluation_graph(json.to_string().as_bytes())
         .unwrap();
     let mut a = actor(&bank, 1);
-    let stack = TraitStack::default_locomotion(Default::default());
+    let stack = TraitStack::default();
     a.desired_clip_range = None;
     a.search_cooldown_s = -1.;
     stack.tick(&context(&bank), &mut a);
@@ -588,7 +593,7 @@ fn stack_prunes_covered_layers_and_resolves_named_masks_before_playback() {
 fn uniform_masks_cull_only_fully_hidden_inputs_and_preserve_fractional_weight() {
     let mut bank = bank();
     let (clip, name) = bank.clips()[0].clone();
-    let stack = TraitStack::default_locomotion(Default::default());
+    let stack = TraitStack::default();
     for level in [0., 0.25, 1.] {
         let graph = serde_json::json!({"root":"out",
         "masks":{"uniform":{"hip":level,"default":level}},
@@ -601,7 +606,7 @@ fn uniform_masks_cull_only_fully_hidden_inputs_and_preserve_fractional_weight() 
         bank.set_evaluation_graph(graph.to_string().as_bytes())
             .unwrap();
         let mut a = actor(&bank, 0);
-        tick(&stack, &context(&bank), &mut a);
+        stack.tick(&context(&bank), &mut a);
         assert_eq!(a.notifies().len(), usize::from(level > 0.));
         assert_eq!(a.last_update.active & 1 != 0, level < 1.);
         assert_eq!(a.last_update.active & 2 != 0, level > 0.);
@@ -616,7 +621,7 @@ fn uniform_masks_cull_only_fully_hidden_inputs_and_preserve_fractional_weight() 
 #[test]
 fn contacts_crossed_during_a_skipped_pose_keep_subframe_order_and_mirror() {
     let mut bank = bank();
-    let stack = TraitStack::default_locomotion(MotionWarpingTrait::default());
+    let stack = TraitStack::default();
     let (clip, name) = bank.clips()[0].clone();
     let json = serde_json::json!({"root":"layers","nodes":[
         {"id":"walk","op":"motion_match","footsteps":["right","left"]},
@@ -659,4 +664,68 @@ fn contacts_crossed_during_a_skipped_pose_keep_subframe_order_and_mirror() {
         stack.update(&UafEvalContext { dt: 0., ..ctx }, &mut a);
         assert!(a.notifies().is_empty());
     }
+}
+
+#[test]
+fn warping_uses_the_matched_target_window_and_stops_at_zero_delta() {
+    use crate::{MotionWarpingTrait, WarpMode, WarpTarget, WarpWindow};
+    use glam::{Vec2, Vec3};
+    let mut bank = bank();
+    let clip = bank
+        .clips()
+        .iter()
+        .find(|(r, _)| r.len() > 40)
+        .unwrap()
+        .0
+        .clone();
+    for (i, travel) in bank.cumulative_root_xz[clip.clone()].iter_mut().enumerate() {
+        *travel = Vec2::Y * i as f32 / bank.fps;
+    }
+    let mut actor = actor(&bank, 1);
+    actor.current_sample = clip.start;
+    let step = RootMotionDelta {
+        translation: Vec3::Z * 0.1,
+        yaw_delta: 0.,
+    };
+    let target = WarpTarget::new("land", DVec3::Z * 2., Quat::IDENTITY);
+    let mut ctx = context(&bank);
+    ctx.dt = 0.1;
+    ctx.warp_targets = std::slice::from_ref(&target);
+    let mut warper = MotionWarpingTrait {
+        windows: vec![
+            WarpWindow::new("missing", 0., 0.2, WarpMode::SkewWarp),
+            WarpWindow::new("land", 0., 1.0, WarpMode::SkewWarp),
+        ],
+    };
+    let delta = warper.warp_root_motion(&ctx, &actor, step);
+    assert!(delta.translation.abs_diff_eq(Vec3::Z * 0.2, 1e-6));
+    warper.windows.remove(0);
+    assert_eq!(
+        warper.warp_root_motion(&ctx, &actor, step).translation,
+        delta.translation
+    );
+    ctx.dt = 0.;
+    actor.clip_time_s = 1.;
+    let paused = warper.warp_root_motion(&ctx, &actor, Default::default());
+    assert_eq!(paused.translation, Vec3::ZERO);
+    assert_eq!(paused.yaw_delta, 0.);
+}
+
+#[test]
+fn a_cut_captures_the_stack_duration_and_evaluate_does_not_advance_it() {
+    let bank = bank();
+    let mut stack = TraitStack::default();
+    let mut inst = actor(&bank, 1);
+    let ctx = context(&bank);
+    stack.tick(&ctx, &mut inst);
+    stack.inertialization.default_duration_s = 0.31;
+    inst.desired_clip_range = Some(bank.sample_range_by_prefix("run").unwrap());
+    stack.update(&ctx, &mut inst);
+    assert_eq!(inst.hermite_duration_s, 0.31);
+    let elapsed = inst.hermite_elapsed_s;
+    stack.inertialization.default_duration_s = 0.19;
+    stack.evaluate(&ctx, &mut inst);
+    stack.evaluate(&ctx, &mut inst);
+    assert_eq!(inst.hermite_elapsed_s, elapsed);
+    assert_eq!(inst.hermite_duration_s, 0.31);
 }

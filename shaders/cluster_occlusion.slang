@@ -14,7 +14,7 @@ struct ClusterOccPush {
     uint64_t out_vis_brick_bda;     // 56 (unsorted HW brick jobs, tagged with depth_bucket << 24)
     uint64_t out_soft_brick_bda;    // 64 (unsorted SW brick jobs, tagged with depth_bucket << 24)
     uint64_t hiz_bda;               // 72
-    uint64_t cluster_args_bda;      // 80 (uint[212])
+    uint64_t cluster_args_bda;
     uint64_t depth_buckets_bda;     // 88 (uint[256]: 4 blocks × 64 buckets!)
     uint64_t materials_bda;         // 96 (check alpha_cutoff before SW micro-tri routing!)
     uint hiz_width;                 // 104
@@ -56,7 +56,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     float4 bounds = clusterBounds(d,inst,pc.skin_mats_bda,page_bda,hdr,m,brickDiameter);
     if (!sphereInView(cam,bounds)) return;
 
-    if ((cam.culling_flags & 8u)!=0u && (!main || historyValid(cam,inst))) {
+    if ((cam.culling_flags & DAG_CULL_CLUSTER_HIZ)!=0u && (!main || historyValid(cam,inst))) {
         float4 tested = bounds;
         if (main && !d.simple) {
             DagPart old = d;
@@ -75,7 +75,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
                 uint n = WaveActiveCountBits(true);
                 if (WaveIsFirstLane()) {
                     InterlockedAdd(args[CARGS_STAT_CLUSTERS_HIZ_CULLED],n);
-                    InterlockedAdd(args[STAT_RANGE_CLUSTERS],n);
+                    InterlockedAdd(args[CARGS_STAT_RANGE_CLUSTERS],n);
                 }
             }
             return;
@@ -87,7 +87,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     }
     visibleClusterPage(cam,d.asset.runtime_asset_id,meshlet_idx,m,finer,error,false);
     uint requested = WaveActiveCountBits(finer);
-    if (WaveIsFirstLane() && requested > 0u) InterlockedAdd(args[STAT_STREAM_REQUESTS],requested);
+    if (WaveIsFirstLane() && requested > 0u) InterlockedAdd(args[CARGS_STAT_STREAM_REQUESTS],requested);
     uint4 job = uint4(inst_idx,meshlet_idx,0u,part_slot);
     float3 world_c = bounds.xyz;
     float world_r = bounds.w;
@@ -135,7 +135,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     t_base = WaveReadLaneFirst(t_base);
     if (is_hw_tri) {
         uint tslot = t_base + t_off;
-        if (tslot >= max_tri_out) InterlockedAdd(args[STAT_QUEUE_OVERFLOW],1u);
+        if (tslot >= max_tri_out) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],1u);
         if (tslot < max_tri_out) {
             ((uint4*)pc.out_vis_tri_bda)[tslot] = job;
         }
@@ -161,7 +161,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     st_base = WaveReadLaneFirst(st_base);
     if (is_soft_tri) {
         uint stslot = st_base + st_off;
-        if (stslot >= max_tri_out) InterlockedAdd(args[STAT_QUEUE_OVERFLOW],1u);
+        if (stslot >= max_tri_out) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],1u);
         if (stslot < max_tri_out) {
             ((uint4*)pc.out_soft_tri_bda)[stslot] = job;
         }
@@ -199,7 +199,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
                     emitted += 1u;
                 }
             }
-            if (emitted < brick_count) InterlockedAdd(args[STAT_QUEUE_OVERFLOW],brick_count-emitted);
+            if (emitted < brick_count) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],brick_count-emitted);
             if (emitted > 0u) {
                 uint last_s = min(sbase + emitted - 1u, max_soft_brick - 1u);
                 publishComputeIndirect(args + sw_args_base, last_s, 64u);
@@ -222,7 +222,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
                     emitted_wg += 1u;
                 }
             }
-            if (emitted_wg < wg_count) InterlockedAdd(args[STAT_QUEUE_OVERFLOW],wg_count-emitted_wg);
+            if (emitted_wg < wg_count) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],wg_count-emitted_wg);
             if (emitted_wg > 0u) {
                 uint last_b = min(bslot + emitted_wg - 1u, pc.max_vis_brick - 1u);
                 publishGridIndirect(args + brick_args_base, last_b);

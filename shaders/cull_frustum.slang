@@ -1,5 +1,4 @@
-// GPU-Driven Two-Pass Hi-Z Occlusion + Frustum + Dual-Cascade Shadow Culling + Cluster-LOD Demand Feedback!
-// Consumes slim 96-byte persistent `GpuOnly` `GpuDrawInstance` + `GpuMeshTableEntry`!
+// Frustum, two-phase Hi-Z and shadow lists for traditional indexed draws.
 import common;
 
 struct IndirectDrawCmd {
@@ -38,6 +37,13 @@ bool sphereInOrthoCascade(float4x4 svp, float3 center, float radius, float half_
     return abs(c.x) <= (1.0 + margin) && abs(c.y) <= (1.0 + margin);
 }
 
+void appendDraw(uint64_t draws, uint64_t visible, GpuDrawInstance inst, uint idx) {
+    IndirectDrawCmd* cmds = (IndirectDrawCmd*)draws;
+    uint slot;
+    InterlockedAdd(cmds[instBatchIdx(inst)].instance_count, 1u, slot);
+    ((uint*)visible)[instBatchBase(inst) + slot] = idx;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
@@ -46,7 +52,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint* deferred = (uint*)pc.deferred_occ_bda;
 
     if (pc.pass_mode == 1u) {
-        uint def_count = stats[5];
+        uint def_count = stats[FB_HIZ_DEFERRED];
         if (tid.x >= def_count) return;
         uint idx = deferred[tid.x];
         GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
@@ -57,13 +63,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             cam, pc.hiz_bda, pc.hiz_width, pc.hiz_height, pc.hiz_footer_offset,
             center, hiz_radius, false
         )) {
-            IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_main_bda;
-            uint* vis = (uint*)pc.visible_main_bda;
-            uint slot = 0;
-            InterlockedAdd(cmds[instBatchIdx(inst)].instance_count, 1u, slot);
-            vis[instBatchBase(inst) + slot] = idx;
+            appendDraw(pc.indirect_main_bda, pc.visible_main_bda, inst, idx);
             uint dummy;
-            InterlockedAdd(stats[2], 1u, dummy);
+            InterlockedAdd(stats[FB_HIZ_RECOVERED], 1u, dummy);
         }
         return;
     }
@@ -79,13 +81,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     float3 center = instBoundsCenterRel(inst, cam);
     float radius = max(inst.bounds_sphere.w, 1.5) + 1.25;
-    uint b = instBatchIdx(inst);
-    uint base_off = instBatchBase(inst);
 
     // 1. Main Camera Frustum + Pass-1 Hi-Z Occlusion Culling
     if (sphereVisibleFrustum(cam, center, radius)) {
         uint dummy;
-        InterlockedAdd(stats[0], 1u, dummy);
+        InterlockedAdd(stats[FB_FRUSTUM_VISIBLE], 1u, dummy);
 
         float hiz_radius = max(inst.bounds_sphere.w, 1.0);
         if (sphereOccludedByHiZ(
@@ -93,41 +93,21 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             center, hiz_radius, true
         )) {
             uint dslot = 0;
-            InterlockedAdd(stats[5], 1u, dslot);
+            InterlockedAdd(stats[FB_HIZ_DEFERRED], 1u, dslot);
             if (dslot < pc.instance_count) {
                 deferred[dslot] = idx;
             }
-            InterlockedAdd(stats[1], 1u, dummy);
         } else {
-            IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_main_bda;
-            uint* vis = (uint*)pc.visible_main_bda;
-            uint slot = 0;
-            InterlockedAdd(cmds[b].instance_count, 1u, slot);
-            vis[base_off + slot] = idx;
+            appendDraw(pc.indirect_main_bda, pc.visible_main_bda, inst, idx);
         }
     }
 
-    // 2. All VSM clipmaps, conservatively bounded by the distant cascade
-    if ((flags & INST_FLAG_CAST_SHADOW_NEAR) != 0u
-        && sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius, cam.shadow_cascade_params.y)) {
-        IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_near_bda;
-        uint* vis = (uint*)pc.visible_near_bda;
-        uint slot = 0;
-        InterlockedAdd(cmds[b].instance_count, 1u, slot);
-        vis[base_off + slot] = idx;
-        uint dummy;
-        InterlockedAdd(stats[3], 1u, dummy);
-    }
-
-    // 3. Shadow Cascade 1 (Far)
-    if ((flags & INST_FLAG_CAST_SHADOW_FAR) != 0u
-        && sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius, cam.shadow_cascade_params.y)) {
-        IndirectDrawCmd* cmds = (IndirectDrawCmd*)pc.indirect_far_bda;
-        uint* vis = (uint*)pc.visible_far_bda;
-        uint slot = 0;
-        InterlockedAdd(cmds[b].instance_count, 1u, slot);
-        vis[base_off + slot] = idx;
-        uint dummy;
-        InterlockedAdd(stats[4], 1u, dummy);
-    }
+    // Both shadow lists use the same conservative far-cascade extent.
+    uint casts = flags & (INST_FLAG_CAST_SHADOW_NEAR | INST_FLAG_CAST_SHADOW_FAR);
+    if (casts == 0u || !sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius,
+                                            cam.shadow_cascade_params.y)) return;
+    if ((casts & INST_FLAG_CAST_SHADOW_NEAR) != 0u)
+        appendDraw(pc.indirect_near_bda, pc.visible_near_bda, inst, idx);
+    if ((casts & INST_FLAG_CAST_SHADOW_FAR) != 0u)
+        appendDraw(pc.indirect_far_bda, pc.visible_far_bda, inst, idx);
 }

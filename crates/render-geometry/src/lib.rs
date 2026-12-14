@@ -71,9 +71,7 @@ impl Phase {
             },
         }
     }
-}
 
-impl Phase {
     fn bit(self) -> u32 {
         u32::from(self == Self::Recovery)
     }

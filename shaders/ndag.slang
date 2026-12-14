@@ -317,7 +317,7 @@ uint reserveDag(uint* args, uint word, uint count, uint limit, uint expansion, b
             publishGridIndirect(args+word,groups-1u);
         }
         if (base+total > limit) {
-            uint stat = word >= DAG_SHADOW_NODES ? STAT_SHADOW_SPILL : STAT_QUEUE_OVERFLOW;
+            uint stat = word >= CARGS_DAG_SHADOW_NODES ? CARGS_STAT_SHADOW_SPILL : CARGS_STAT_QUEUE_OVERFLOW;
             InterlockedAdd(args[stat],base+total-max(base,limit));
         }
     }
@@ -337,11 +337,11 @@ void queueRange(uint* args, uint word, uint64_t dst, uint limit,
         uint start = i*DAG_RANGE_WIDTH;
         ((uint4*)dst)[base+i] = uint4(instance,packed+start,flags | min(count-start,DAG_RANGE_WIDTH),part);
     }
-    if (word == DAG_SHADOW_RANGES) return;
+    if (word == CARGS_DAG_SHADOW_RANGES) return;
     uint clusters = WaveActiveSum(count);
     uint groups = WaveActiveCountBits(true);
     if (WaveIsFirstLane()) {
-        InterlockedAdd(args[STAT_RANGE_CLUSTERS],clusters);
+        InterlockedAdd(args[CARGS_STAT_RANGE_CLUSTERS],clusters);
         InterlockedAdd(args[CARGS_STAT_GROUPS_SELECTED],groups);
     }
 }
@@ -359,7 +359,7 @@ void queueRoot(uint* args, uint word, uint64_t dst, uint limit,
         total += count;
     }
     uint n = WaveActiveSum(total);
-    if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_ROOT_EARLY_TERM_CL],n);
+    if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_ROOT_EARLY_TERM_CLUSTERS],n);
 }
 
 // Reduce actual deformed root bounds. Cells are rebuilt with the current slots

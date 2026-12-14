@@ -24,8 +24,8 @@ pub use motion_bank::{
     SkeletonBankBinding,
 };
 pub use traits::{
-    AnimTrait, CompactPose, FootIkTrait, InertializationTrait, MotionMatchingTrait,
-    PhysicsAnimFeedback, PoseJob, TraitStack, UafEvalContext, UafInstance, UpperBodyOverlayTrait,
+    CompactPose, FootIkTrait, InertializationTrait, MotionMatchingTrait, PhysicsAnimFeedback,
+    PoseJob, TraitStack, UafEvalContext, UafInstance, UpperBodyOverlayTrait,
     bake_skin_matrices_bound, evaluate_pose_jobs,
 };
 pub use warping::{MotionWarpingTrait, WarpMode, WarpTarget, WarpWindow};

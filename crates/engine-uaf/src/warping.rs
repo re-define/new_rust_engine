@@ -1,6 +1,7 @@
 //! Root motion warping produces a delta for the caller. The Mover remains
 //! responsible for capsule travel, collision tests and traversal.
 
+use crate::{UafEvalContext, UafInstance};
 use engine_core::EntityId;
 use engine_mover::RootMotionDelta;
 use glam::{DVec3, Quat, Vec3};
@@ -73,30 +74,38 @@ pub struct MotionWarpingTrait {
 impl MotionWarpingTrait {
     pub fn warp_root_motion(
         &self,
-        clip_time_s: f32,
-        dt: f32,
-        (current_pos, current_rot): (DVec3, Quat),
-        targets: &[WarpTarget],
-        authored_remaining_travel: Vec3,
+        ctx: &UafEvalContext,
+        inst: &UafInstance,
         authored_step: RootMotionDelta,
     ) -> RootMotionDelta {
+        if ctx.dt <= 0. || ctx.warp_targets.is_empty() {
+            return authored_step;
+        }
         let mut out = authored_step;
+        let dt = ctx.dt;
         for w in &self.windows {
-            if clip_time_s < w.start_s || clip_time_s > w.end_s {
+            if !(w.start_s..=w.end_s).contains(&inst.clip_time_s) {
                 continue;
             }
-            let Some(target) = targets.iter().find(|t| t.name_hash == w.target_name_hash) else {
+            let Some(target) = ctx
+                .warp_targets
+                .iter()
+                .find(|t| t.name_hash == w.target_name_hash)
+            else {
                 continue;
             };
-            let rem_time = (w.end_s - clip_time_s).max(dt);
+            // Resolve travel against this target's window, even if an earlier
+            // overlapping window has no corresponding target this frame.
+            let rem_time = (w.end_s - inst.clip_time_s).max(dt);
+            let authored_remaining_travel =
+                ctx.bank
+                    .remaining_authored_travel(inst.current_sample, rem_time, ctx.world_rot);
             let frac = (dt / rem_time).clamp(0.0, 1.0);
-            let remaining_world = (target.world_pos - current_pos).as_vec3();
+            let remaining_world = (target.world_pos - ctx.world_pos).as_vec3();
 
             match w.mode {
                 WarpMode::SkewWarp => {
-                    // UE5 `URootMotionModifier_SkewWarp`: transform into RootSyncSpace aligned with
-                    // the authored remaining travel direction -> scale along authored axis + smooth
-                    // orthogonal shear so original clip acceleration/deceleration cadence is preserved!
+                    // Preserve authored progress along the travel axis, then shear toward the target.
                     let predicted_end = authored_remaining_travel;
                     let pred_len = predicted_end.length();
                     if pred_len > 0.05 {
@@ -132,7 +141,7 @@ impl MotionWarpingTrait {
             }
 
             // Smooth yaw alignment toward WarpTarget
-            let cur_fwd = current_rot * Vec3::Z;
+            let cur_fwd = ctx.world_rot * Vec3::Z;
             let tgt_fwd = target.world_rot * Vec3::Z;
             let cur_yaw = cur_fwd.x.atan2(cur_fwd.z);
             let tgt_yaw = tgt_fwd.x.atan2(tgt_fwd.z);

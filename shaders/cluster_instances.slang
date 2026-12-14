@@ -30,7 +30,7 @@ void seed(GpuCamera cam, GpuDrawInstance inst, uint idx, uint part, bool hierarc
     DagHiZ hiz = {pc.hiz_bda,pc.hiz_width,pc.hiz_height,pc.hiz_footer_offset};
     uint flags = d.simple ? DAG_SIMPLE : 0u;
     bool cellHidden = false;
-    bool prev = historyValid(cam,inst) && (cam.culling_flags & 2u) != 0u;
+    bool prev = historyValid(cam,inst) && (cam.culling_flags & DAG_CULL_INSTANCE_HIZ) != 0u;
     float4 historical = current;
     if (prev && !d.simple) {
         DagPart old = d;
@@ -38,34 +38,34 @@ void seed(GpuCamera cam, GpuDrawInstance inst, uint idx, uint part, bool hierarc
         previousPart(cam,prior,pc.skin_mats_bda,part,old);
         historical = nodeBounds(old,prior,pc.skin_mats_bda,root);
     }
-    if (hierarchy && (cam.culling_flags & 1u) != 0u) {
+    if (hierarchy && (cam.culling_flags & DAG_CULL_HIERARCHY) != 0u) {
         float4 cell = waveBounds(current);
         uint count = WaveActiveCountBits(true);
         bool rejected = false;
         if (WaveIsFirstLane()) rejected = !sphereInView(cam,cell);
         if (WaveReadLaneFirst(rejected)) {
-            if (WaveIsFirstLane()) InterlockedAdd(args[STAT_CELL_REJECT],count);
+            if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_CELL_REJECT],count);
             return;
         }
         if (WaveActiveAllTrue(prev)) {
             float4 oldCell = waveBounds(historical);
             if (WaveIsFirstLane()) cellHidden = dagOccluded(cam,hiz,oldCell,true);
             cellHidden = WaveReadLaneFirst(cellHidden);
-            if (cellHidden && WaveIsFirstLane()) InterlockedAdd(args[STAT_CELL_HIZ],count);
+            if (cellHidden && WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_CELL_HIZ],count);
         }
     }
     if (!sphereInView(cam,current)) return;
     if (cellHidden || (prev && dagOccluded(cam,hiz,historical,true))) {
-        queueNode(args,CARGS_BVH_DEFERRED,pc.deferred_bda,uint4(idx,0u,part,flags|DAG_RETEST_INSTANCE),
+        queueNode(args,CARGS_BVH_RECOVERY_BASE,pc.deferred_bda,uint4(idx,0u,part,flags|DAG_RETEST_INSTANCE),
                   pc.max_bvh_nodes,cam.expansion_groups);
         uint n = WaveActiveCountBits(true);
-        if (WaveIsFirstLane()) InterlockedAdd(args[STAT_INSTANCE_DEFER],n);
+        if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_INSTANCE_DEFER],n);
         return;
     }
     if (rootCut(cam,d,root)) {
         queueRoot(args,CARGS_CAND_PASS1,pc.out_candidates_bda,pc.max_candidates,idx,part,d);
     } else {
-        queueNode(args,CARGS_BVH_PING_A,pc.bvh_nodes_0_bda,uint4(idx,0u,part,flags),
+        queueNode(args,CARGS_BVH_MAIN_BASE,pc.bvh_nodes_0_bda,uint4(idx,0u,part,flags),
                   pc.max_bvh_nodes,cam.expansion_groups);
     }
 }

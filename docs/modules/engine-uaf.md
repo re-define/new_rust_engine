@@ -12,8 +12,8 @@
 
 1. 加载动作库时读取骨骼名称、动作片段、姿态样本和检索索引。`SkeletonBankBinding` 预计算目标骨架映射和绑定姿态。资源版本变化时重新建立绑定。
 2. [图编译](../../crates/engine-uaf/src/program/compiler.rs)绑定拓扑、遮罩、序列、[扩展 Trait](../../crates/engine-uaf/src/program/registry.rs) 和状态区间。[Update](../../crates/engine-uaf/src/program/update.rs) 先选状态，再按根到叶顺序合并贡献。走跑被完全遮盖时不检索。有贡献的序列在[时间线](../../crates/engine-uaf/src/program/timeline.rs)上同步相位并发事件。
-3. [Evaluate](../../crates/engine-uaf/src/program.rs) 只在到期或强制刷新时采样、分层、混合和修正。共享子图只算一次。单独重复调用 Evaluate 保留上次结果，所有时钟和根运动都在 Update 推进。
-4. `evaluate_pose_jobs` 对所有已提交的角色做显示插值、FK、接触 IK 和蒙皮。切换、冲击和着地等条件可提前求值。运行时按实体顺序归并 `AnimationEvents`，再叠加骨骼物理。详见[同步和通知示例](../uaf.md#步态同步分层和通知)。
+3. [Evaluate](../../crates/engine-uaf/src/program/vm.rs) 只在到期或强制刷新时采样、分层、混合和修正。共享子图只算一次。单独重复调用 Evaluate 保留上次结果，所有时钟和根运动都在 Update 推进。
+4. [evaluate_pose_jobs](../../crates/engine-uaf/src/traits/presentation.rs) 对所有已提交的角色做显示插值、FK、接触 IK 和蒙皮。切换、冲击和着地等条件可提前求值。运行时按实体顺序归并 `AnimationEvents`，再叠加骨骼物理。详见[同步和通知示例](../uaf.md#步态同步分层和通知)。
 
 活动与降频角色按槽号进入姿态任务。低频图求值间的帧仍更新状态和插值。当前和上一帧的蒙皮切片通过[分页索引](engine-render-core.md)查找，同一角色的各外观部件引用相同切片。未拿到首次有效姿态的远处角色可以补一次显示姿态，之后复用最后的调色板。详见[角色活动集合](../world-ecs.md)。
 
@@ -56,6 +56,8 @@
 | 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
 
 [graph.rs](../../crates/engine-uaf/src/graph.rs) · [program.rs](../../crates/engine-uaf/src/program.rs) · [motion_bank.rs](../../crates/engine-uaf/src/motion_bank.rs) · [traits.rs](../../crates/engine-uaf/src/traits.rs) · [warping.rs](../../crates/engine-uaf/src/warping.rs)
+
+[TraitStack](../../crates/engine-uaf/src/traits.rs) 保存匹配、惯性化和根运动配置。播放时钟、转场时间和脚锁分属各自的实例。[匹配器](../../crates/engine-uaf/src/traits/matching.rs)与触地通知使用同一个帧步长，转场在切换时锁定时长。[姿态修正](../../crates/engine-uaf/src/traits/modifiers.rs)只改变当前姿态。单个角色和批量作业共用线程本地的临时姿态与虚拟机。旧接口迁移见 [UAF 调用约定](../uaf.md#rust-调用方迁移)。
 
 ## 排查和验证
 

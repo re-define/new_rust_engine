@@ -142,8 +142,8 @@ void cs_main(uint lane : SV_GroupIndex) {
     args[2] = work;
     args[3] = 0u;
 
-    stats[6] = requested;
-    stats[7] = hits;
-    stats[8] = work;
-    stats[9] = admitted;
+    stats[FB_VSM_REQUESTED] = requested;
+    stats[FB_VSM_CACHE_HITS] = hits;
+    stats[FB_VSM_DIRTY] = work;
+    stats[FB_VSM_ADMITTED] = admitted;
 }

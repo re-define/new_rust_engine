@@ -1,0 +1,241 @@
+//! GPU demand, view prediction, parent-first requests and LRU touches.
+use super::*;
+
+impl GeometryStreamingSystem {
+    /// Stamp each streaming ancestor once per submission, sharing traversal scratch
+    /// across both explicit page requests and the active-page bitmask.
+    fn touch_streaming_page_and_ancestors(&mut self, slot: u32, timeline: u64) {
+        self.ancestors.push(slot);
+        while let Some(slot) = self.ancestors.pop() {
+            let Some(page) = self
+                .resident_stream
+                .get_mut(slot as usize)
+                .and_then(Option::as_mut)
+            else {
+                continue;
+            };
+            if page.last_used_timeline >= timeline {
+                continue;
+            }
+            self.lru.touch(
+                slot,
+                page.lod_level.into(),
+                Some(page.last_used_timeline),
+                timeline,
+            );
+            page.last_used_timeline = timeline;
+            if let Some(asset) = self.assets[page.runtime_asset_id as usize].as_ref() {
+                self.ancestors
+                    .extend(asset.parent_slots(page.resource_page_idx).flatten());
+            }
+        }
+    }
+
+    /// Expand parents before submitting a page. Pending pages retain their
+    /// priority until installed or aged out without requesting duplicate reads.
+    fn request_streaming_page_with_parents(
+        &mut self,
+        aid: u32,
+        req_page: u32,
+        prio: u16,
+        cur_tl: u64,
+        limit: u32,
+    ) {
+        self.requests.clear();
+        self.requests.push((req_page, prio, false));
+        let mut guard = 0u32;
+        while let Some((p_idx, p_prio, expanded)) = self.requests.pop() {
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            let Some(asset) = self.assets.get_mut(aid as usize).and_then(Option::as_mut) else {
+                continue;
+            };
+            if p_idx < asset.num_root_pages {
+                continue;
+            }
+            let s_idx = (p_idx - asset.num_root_pages) as usize;
+            if s_idx >= asset.num_streaming_pages as usize {
+                continue;
+            }
+            let old = asset.stream_priority[s_idx];
+            let same_frame = asset.stream_last_request_frame[s_idx] == self.frame_counter;
+            if !expanded && same_frame && old >= p_prio {
+                continue;
+            }
+            asset.stream_priority[s_idx] = if same_frame { old.max(p_prio) } else { p_prio };
+            asset.stream_last_request_frame[s_idx] = self.frame_counter;
+            if let Some(phys_slot) = asset.stream_to_phys[s_idx] {
+                self.touch_streaming_page_and_ancestors(phys_slot, cur_tl);
+                continue;
+            }
+            if !expanded {
+                self.requests.push((p_idx, p_prio, true));
+                let parent_prio = if p_prio == Self::MAIN_PRIORITY {
+                    // Predicted reads keep the lowest main-view priority even
+                    // for deep chains. Logical page order installs parents first.
+                    p_prio
+                } else if p_prio < Self::MAIN_PRIORITY {
+                    (p_prio + 1).min(Self::MAIN_PRIORITY - 1)
+                } else {
+                    p_prio.saturating_add(1)
+                };
+                self.requests.extend(
+                    asset
+                        .streaming_parents(p_idx)
+                        .map(|page| (page, parent_prio, false)),
+                );
+                continue;
+            }
+            if asset.stream_pending_io[s_idx] {
+                continue;
+            }
+            // Leave at least half the pending slots available to camera requests.
+            let pending_limit = if p_prio < Self::MAIN_PRIORITY {
+                Self::MAX_PENDING_PAGES / 2
+            } else {
+                Self::MAX_PENDING_PAGES
+            };
+            if self.io_in_flight + (self.ready_stream_pages.len() as u32)
+                >= pending_limit.min(limit)
+            {
+                continue;
+            }
+            let st = asset.page_states[p_idx as usize];
+            asset.stream_pending_io[s_idx] = true;
+            if let Some(path) = asset.file_path.clone() {
+                self.io.submit(PageReadRequest {
+                    priority: p_prio,
+                    path,
+                    offset: st.bulk_offset,
+                    len: st.bulk_size as usize,
+                    expected_crc32: Some(st.page_crc32),
+                    target: PageTarget {
+                        unit_id: aid,
+                        generation: asset.generation,
+                        page_in_unit: p_idx,
+                    },
+                });
+                self.io_in_flight += 1;
+            } else if let Some(blobs) = asset.in_memory_streaming_blobs.as_ref()
+                && let Some(raw) = blobs.get(s_idx)
+                && let Some(ready) = ReadyStreamingPage::decode(aid, p_idx, st, raw)
+            {
+                self.ready_stream_pages.push(ready);
+            } else {
+                asset.stream_pending_io[s_idx] = false;
+            }
+        }
+    }
+
+    pub(crate) fn hint_view(&mut self, aid: u32, pixels_per_unit: f32) {
+        if let Some(Some(asset)) = self.assets.get_mut(aid as usize) {
+            asset.hints.pixels_per_unit = asset.hints.pixels_per_unit.max(pixels_per_unit);
+        }
+    }
+
+    fn prefetch_view(&mut self, cur_tl: u64, installs: usize) {
+        self.stats.prefetched_pages = 0;
+        let mut requested = Vec::new();
+        for (aid, slot) in self.assets.iter_mut().enumerate() {
+            if let Some(a) = slot {
+                a.hints.collect(
+                    aid as u32,
+                    &a.stream_to_phys,
+                    &a.stream_pending_io,
+                    a.num_root_pages,
+                    &mut requested,
+                );
+            }
+        }
+        if installs == 0 || requested.is_empty() {
+            return;
+        }
+        // Interleave coarse pages across assets. GPU requests already entered
+        // the queue and retain higher priority. Leave half the IO slots free.
+        requested.sort_unstable();
+        let before = self.io_in_flight + self.ready_stream_pages.len() as u32;
+        let limit =
+            (Self::MAX_PENDING_PAGES / 2).min(before.saturating_add(installs.min(32) as u32));
+        for (index, aid) in requested {
+            if self.io_in_flight + self.ready_stream_pages.len() as u32 >= limit {
+                break;
+            }
+            let page = self.assets[aid as usize].as_ref().unwrap().num_root_pages + index;
+            self.request_streaming_page_with_parents(aid, page, Self::MAIN_PRIORITY, cur_tl, limit);
+        }
+        self.stats.prefetched_pages =
+            self.io_in_flight + self.ready_stream_pages.len() as u32 - before;
+    }
+
+    /// Start asynchronous reads before view, table and texture uploads.
+    pub(crate) fn request_view_pages(
+        &mut self,
+        feedback_requests: &[(u32, u32)],
+        used_bits: &[u32],
+        cur_tl: u64,
+        budgets: PageBudgets,
+    ) {
+        self.stats.pages_uploaded_this_frame = 0;
+        self.stats.pages_evicted_this_frame = 0;
+        self.frame_counter += 1;
+        self.stats.feedback_requests = feedback_requests.len() as u32;
+        self.stats.shadow_requests = 0;
+        self.stats.shadow_installs = 0;
+
+        // Mark all resident streaming pages actively rendered by GPU frame `N - 2` hot in LRU!
+        let mut active_used = 0u32;
+        for (wi, &word) in used_bits.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros();
+                w &= w - 1;
+                let slot = (wi as u32) * 32 + bit;
+                if slot < Self::MAX_STREAMING_PAGES {
+                    active_used += 1;
+                    self.touch_streaming_page_and_ancestors(slot, cur_tl);
+                }
+            }
+        }
+        self.stats.active_used_pages = active_used;
+
+        // Feedback arrives in descending order so visible pages have first claim on the I/O budget.
+        for &(req_key, raw_prio) in feedback_requests {
+            if req_key == 0 {
+                continue;
+            }
+            let raw = req_key - 1;
+            let aid = (raw >> 16) & 0xFFF;
+            if self
+                .assets
+                .get(aid as usize)
+                .and_then(Option::as_ref)
+                .is_none_or(|a| self.frame_counter < a.accept_requests_at)
+            {
+                continue;
+            }
+            let req_page = raw & 0xFFFF;
+            let prio = raw_prio.min(u16::MAX as u32 - 16) as u16;
+            if prio < Self::MAIN_PRIORITY {
+                self.stats.shadow_requests += 1;
+                if budgets.shadow_geometry_installs == 0 {
+                    continue;
+                }
+            }
+            self.request_streaming_page_with_parents(
+                aid,
+                req_page,
+                prio,
+                cur_tl,
+                Self::MAX_PENDING_PAGES,
+            );
+        }
+
+        // Limit speculation to unclaimed pool space. Never displace a visible
+        // page just to look ahead while the pool is under pressure.
+        let reserved = self.io_in_flight as usize + self.ready_stream_pages.len();
+        let spare = self.free_stream_slots.len().saturating_sub(reserved);
+        self.prefetch_view(cur_tl, budgets.geometry_installs.min(spare));
+    }
+}

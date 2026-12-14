@@ -9,7 +9,7 @@ struct DepthScatterPush {
     uint64_t in_unsorted_bda;   // uint4[]
     uint64_t out_sorted_bda;    // uint4[]
     uint64_t depth_buckets_bda; // uint[256] (exclusive prefix-summed offsets!)
-    uint64_t cluster_args_bda;  // uint[128]
+    uint64_t cluster_args_bda;
     uint count_word_idx;        // 67/71 = SW Pass1/2, 85/89 = HW Pass1/2
     uint bucket_block;          // 0 = SW P1, 1 = HW P1, 2 = SW P2, 3 = HW P2
     uint max_items;

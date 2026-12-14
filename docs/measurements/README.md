@@ -191,7 +191,9 @@ $studio = '.\target\release\citadel-studio.exe'
 
 ## UAF 和 NDAG 联合对照
 
-[uaf-ndag.csv](uaf-ndag.csv) 每行代表一次 Highpass 或 Greenreach 的 Release 运行。命令、算法、基线提交和各组中位数见[剔除实测](../ndag-culling.md#与改动前的实测对照)。每个场景有四对普通运行和三对独立 GPU 计时运行，新旧版按轮次交替先后，避免所有旧版都在冷启动阶段。NPC 数和分辨率在组内固定。
+[uaf-ndag.csv](uaf-ndag.csv) 每行代表一次 Highpass 或 Greenreach 的 Release 运行。命令、算法、基线提交和各组中位数见[剔除实测](../ndag-culling.md#与改动前的实测对照)。每个场景和阴影组合下有四轮普通运行和三轮独立 GPU 计时运行。每轮执行三个版本，NPC 数和分辨率在组内固定。`variant` 列的 `before` 是原始基线 [388c7d9](https://github.com/re-define/new_rust_engine/commit/388c7d96557d880c4d65e20db4db0bd77cb0bf02)，`features` 是完成 UAF 和 NDAG 功能的 [30f5e39](https://github.com/re-define/new_rust_engine/commit/30f5e397437e90ace6f955305ba05994aafed8c3)，`after` 是本次结构清理提交。基线使用自己的动作图，后两版共用更新后的配置。
+
+按上述顺序将三个版本编号为 1、2、3。普通运行按 123、321、213、312 的顺序运行，让每对版本各自先跑两次。独立 GPU 计时按 123、231、312 轮转。每次都是独立进程，共 63 次、29,700 个计入统计的帧。
 
 - `profile=off` 时读取 `wall_fps`、`wall_ms`、`animation_mean_ms` 和 `animation_p95_ms`。表中 p95 是各轮 p95 的中位数。`poses_per_frame` 是实际 VM 求值次数除以帧数，`notifications` 为累计事件数。
 - `profile=isolated` 时，先按帧将同类 `gpu_ms` 相加，再对全部 300 帧求均值。`seed_ms` 匹配 `ClusterInstances`，`bvh_ms` 匹配 `ClusterBvh`，`cluster_ms` 匹配 `ClusterOcclusion`，`main_cull_ms` 为前三者之和。`shadow_cull_ms` 匹配 `ShadowInstance`、`ShadowBvh`、`ShadowCull`。`visibility_raster_ms` 匹配 `VisibilityGeometry`、`BrickSoftRast`、`ClusterSoftRast`。

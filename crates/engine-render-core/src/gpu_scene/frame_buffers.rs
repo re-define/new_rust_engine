@@ -106,7 +106,7 @@ pub struct DynamicFrameBuffers {
     pub geom_feedback_readback_buf: GpuBuffer,
     pub geom_page_used_bits_buf: GpuBuffer,
     pub geom_page_used_bits_readback_buf: GpuBuffer,
-    /// 848-byte (`uint[212]`) unified GPU indirect dispatch/mesh-task args + telemetry (GpuOnly VRAM!)
+    /// Indirect dispatches and traversal counters, indexed by `cluster_args`.
     pub cluster_args_buf: GpuBuffer,
     /// Host-visible DMA readback mirror copied once per frame & read on retired slot `N - 2`.
     pub cluster_args_readback_buf: GpuBuffer,
@@ -395,13 +395,13 @@ impl DynamicFrameBuffers {
             )?,
             mat_bin_meta_buf: buffer(
                 "MatBinMeta",
-                96, // 6 Shading Bins × 16-byte GpuShadingBinMeta
+                (crate::layout::MATERIAL_BIN_COUNT * 16) as u64, // GpuShadingBinMeta
                 Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?,
             mat_args_buf: buffer(
                 "MatArgs",
-                96, // 6 Material Shading Bins × 16-byte VkDispatchIndirectCommand
+                (crate::layout::MATERIAL_BIN_COUNT * 16) as u64, // padded VkDispatchIndirectCommand
                 Usage::STORAGE_BUFFER | Usage::INDIRECT_BUFFER | Usage::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?,

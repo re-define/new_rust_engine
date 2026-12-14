@@ -1,28 +1,7 @@
 //! Traditional instance candidates, BVH queues and the cluster cut.
 //! The recovery traversal has the same depth budget as the primary traversal.
 use super::*;
-use cluster_args::{BVH_MAIN, BVH_RECOVERY};
-
-const MAIN: [&str; BVH_MAIN.len()] = [
-    "ClusterBvhLevel0",
-    "ClusterBvhLevel1",
-    "ClusterBvhLevel2",
-    "ClusterBvhLevel3",
-    "ClusterBvhLevel4",
-    "ClusterBvhLevel5",
-    "ClusterBvhLevel6",
-    "ClusterBvhLevel7",
-];
-const RECOVERY: [&str; BVH_RECOVERY.len()] = [
-    "ClusterBvhRecover0",
-    "ClusterBvhRecover1",
-    "ClusterBvhRecover2",
-    "ClusterBvhRecover3",
-    "ClusterBvhRecover4",
-    "ClusterBvhRecover5",
-    "ClusterBvhRecover6",
-    "ClusterBvhRecover7",
-];
+use engine_render_core::gpu_scene::BvhPass;
 
 impl Geometry<'_> {
     pub(super) fn instances(&mut self, phase: Phase) {
@@ -127,29 +106,16 @@ impl Geometry<'_> {
         let (fb, scene) = (self.fb, self.scene);
         let t = &scene.targets;
         let layout = &t.hiz_layout;
-        let depth = scene.max_scene_bvh_depth as usize;
-        anyhow::ensure!(
-            (1..=BVH_MAIN.len()).contains(&depth),
-            "unsupported scene BVH depth {depth}"
-        );
-
-        let queues = [&fb.bvh_nodes_a_buf, &fb.bvh_nodes_b_buf];
-        let mut input = phase.choose(queues[0], &fb.bvh_deferred_buf);
+        let pass = phase.choose(BvhPass::Main, BvhPass::Recovery);
         let candidates = phase.choose(&fb.cluster_candidates_buf, &fb.cluster_deferred_buf);
-        let (words, names) = match phase {
-            Phase::Main => (&BVH_MAIN[..depth], &MAIN[..depth]),
-            Phase::Recovery => (&BVH_RECOVERY[..depth], &RECOVERY[..depth]),
-        };
-        for (level, &word) in words.iter().enumerate() {
-            let output = queues[(level + phase.choose(1, 0)) % 2];
-            let next = words.get(level + 1);
-            let deferred = phase == Phase::Main;
+        let deferred = phase == Phase::Main;
+        for level in pass.levels(fb, scene.max_scene_bvh_depth)? {
             let pc = ClusterBvhPush {
                 camera_bda: fb.camera_buf.device_address,
                 instances_bda: scene.instances_gpu_buf.device_address,
                 skin_mats_bda: fb.skins_gpu_buf.device_address,
-                in_nodes_bda: input.device_address,
-                out_nodes_bda: output.device_address,
+                in_nodes_bda: level.input.device_address,
+                out_nodes_bda: level.output.map_or(0, |out| out.device_address),
                 out_candidates_bda: candidates.device_address,
                 cluster_args_bda: fb.cluster_args_buf.device_address,
                 hiz_bda: t.hiz_pyramid_buf.device_address,
@@ -158,8 +124,8 @@ impl Geometry<'_> {
                 } else {
                     0
                 },
-                in_args_word: word,
-                out_args_word: next.copied().unwrap_or(u32::MAX),
+                in_args_word: level.in_word,
+                out_args_word: level.out_word,
                 max_out_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
                 max_candidates: GpuSceneCache::MAX_CLUSTERS as u32,
                 hiz_width: layout.mip0_width,
@@ -168,13 +134,13 @@ impl Geometry<'_> {
                 pass_mode: phase.bit(),
             };
             self.emit(
-                names[level],
+                level.name,
                 scene.pipelines.cluster_bvh,
                 pc,
-                Indirect(word),
+                Indirect(level.in_word),
                 [
                     (&scene.instances_gpu_buf, ComputeStorageRead),
-                    (input, ComputeStorageRead),
+                    (level.input, ComputeStorageRead),
                     (candidates, ComputeStorageReadWrite),
                     (&fb.cluster_args_buf, ComputeStorageReadWrite),
                     (&t.hiz_pyramid_buf, ComputeStorageRead),
@@ -183,10 +149,9 @@ impl Geometry<'_> {
                     (&scene.material_table_buf, ComputeStorageRead),
                 ]
                 .into_iter()
-                .chain(next.map(|_| (output, ComputeStorageWrite)))
+                .chain(level.output.map(|out| (out, ComputeStorageWrite)))
                 .chain(deferred.then_some((&fb.bvh_deferred_buf, ComputeStorageReadWrite))),
             );
-            input = output;
         }
         Ok(())
     }

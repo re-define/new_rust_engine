@@ -135,14 +135,12 @@ impl BoneMask {
 #[derive(Clone, Debug)]
 pub struct MirrorBoneTable {
     pub paired_bone: Vec<usize>,
-    pub is_swapped: Vec<bool>,
 }
 
 impl MirrorBoneTable {
     pub fn from_bone_names(bone_names: &[String]) -> Self {
         let n = bone_names.len();
         let mut paired_bone: Vec<usize> = (0..n).collect();
-        let mut is_swapped = vec![false; n];
         let lower_names: Vec<String> = bone_names.iter().map(|s| s.to_ascii_lowercase()).collect();
 
         let mut indices = HashMap::with_capacity(n);
@@ -168,23 +166,9 @@ impl MirrorBoneTable {
                 && j != i
             {
                 paired_bone[i] = j;
-                is_swapped[i] = true;
             }
         }
-        Self {
-            paired_bone,
-            is_swapped,
-        }
-    }
-
-    /// Mirror a pose across the YZ plane (flipping X translation & Y/Z quaternion twist while swapping L/R bones).
-    pub fn mirror_rotations(&self, src: &[Quat], dst: &mut [Quat]) {
-        let n = src.len().min(dst.len()).min(self.paired_bone.len());
-        for i in 0..n {
-            let q = src[self.paired_bone[i]];
-            // Reflection across X=0 plane negates y and z imaginary components
-            dst[i] = Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize();
-        }
+        Self { paired_bone }
     }
 }
 

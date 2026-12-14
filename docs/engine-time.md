@@ -72,7 +72,7 @@ game_end_s   = (last_step + 新余量) / 60
 1. [World 图](../crates/engine-runtime/src/runtime/graph.rs) 仅在有固定系统时调用 `FixedSimulation`，时钟本身每帧都推进。固定回调中的 `ctx.step_id` 为本步，`ctx.dt()` 为 1/60。其他阶段步号为 `None`，`ctx.dt()` 为整帧游戏间隔。`ctx.time.steps.last_step` 是整批末尾，不能拿来替代正在运行的步号。
 2. [控制器](../crates/engine-runtime/src/runtime/movement.rs) 每个可运行角色每帧采样一次意图。[Mover](../crates/engine-mover/src/mover.rs) 在零步短帧保留按键边沿，在第一个有效步消费，根位移按本批步数均分。`last_step_id()` 给出实际推进到的步号。休眠或等支撑时可以落后，恢复只接当前计划。零游戏时间帧保留已显示姿态并跳过常规行为。
 3. [物理线程](../crates/engine-physics/src/thread.rs) 在零步也接受结构和姿态编辑。`PhysicsStamp` 随结果返回，包含 `submission_frame` 和 `steps`。`QueryStamp` 在游戏线程产生，记录本帧 `frame_id` 和 `steps`。
-4. [UAF](../crates/engine-uaf/src/traits.rs) 以接纳时间推进每个实例的状态和采样截止时间。远处角色可能隔几帧才重采。动画节点的局部时间和混合进度仍属于实例。风动和 [GPU 视图](../crates/engine-render-core/src/gpu_scene/systems.rs) 取 `game_end_s`，着色器所需的浮点秒数在消费侧转换。运动时间差直接取快照间隔，避免相减两个长期累计的单精度大数。
+4. [UAF](../crates/engine-uaf/src/traits/presentation.rs) 以接纳时间推进每个实例的状态和采样截止时间。远处角色可能隔几帧才重采。动画节点的局部时间和混合进度仍属于实例。风动和 [GPU 视图](../crates/engine-render-core/src/gpu_scene/systems.rs) 取 `game_end_s`，着色器所需的浮点秒数在消费侧转换。运动时间差直接取快照间隔，避免相减两个长期累计的单精度大数。
 5. [提取](../crates/engine-render-core/src/snapshot/extract.rs) 把同一个 `FrameTime` 交给渲染。`with_camera_cut()` 标记一次不连续，`history_epoch` 变为该帧号。首帧和显式切镜重置前帧矩阵、骨骼与风动历史，GPU 也保留方向突变、远距离跳跃和漏帧检测。切镜不会倒退模拟。单个角色传送仍只使该实体及相关子件的运动历史失效。
 6. 交互相机和流送预测读 `view_dt()`。资源回收按 Vulkan 时间线，性能预算按墙钟，ECS 变更游标按写入次序。暂停不会冻结这些计数。时域采样和相机抖动也可能继续，游戏暂停不保证相邻图像逐像素相同。
 

@@ -19,13 +19,7 @@ impl EvaluationGraph {
             match self.nodes[id].op {
                 Op::MotionMatch | Op::Previous | Op::Reference | Op::Sequence(_) => {}
                 Op::Traversal(_) if signals.traversal.is_some() => {}
-                Op::Inertialize(i)
-                | Op::FootIk(i)
-                | Op::UpperBody(i)
-                | Op::Traversal(i)
-                | Op::DoubleJump(i)
-                | Op::Hit(i)
-                | Op::Decorate(i) => add(i, weight),
+                Op::Modify(i, _) | Op::Traversal(i) | Op::Decorate(i) => add(i, weight),
                 Op::Blend { base, start, end } => {
                     let (input, layers) = signals.visible_layers(base, &self.layers[start..end]);
                     let mut remaining = weight;
@@ -156,15 +150,15 @@ impl EvaluationGraph {
             notifies: 0,
         };
         self.lifecycle(ctx, inst, &weights, false);
-        let mut root = RootMotionDelta::default();
         let playing = active & self.matching != 0;
         let (from, fraction) = (inst.current_sample, inst.sample_fraction);
-        if playing {
-            stack.matching.advance(ctx, inst, &mut root);
-        } else if self.matching != 0 {
-            // No search, warping, or cut on a hidden locomotion branch.
-            stack.matching.background(ctx, inst);
-        }
+        let mut root = if self.matching != 0 {
+            stack
+                .matching
+                .advance(ctx, inst, &stack.inertialization, playing)
+        } else {
+            RootMotionDelta::default()
+        };
         // Fixed-step Mover has already warped and resolved traversal motion.
         if ctx.physics.traversal.is_some()
             || ctx.physics.traversal_root.translation != glam::Vec3::ZERO
@@ -172,10 +166,11 @@ impl EvaluationGraph {
         {
             root = ctx.physics.traversal_root;
         } else if playing {
-            stack.warping.evaluate(ctx, inst, &mut root);
+            root = stack.warping.warp_root_motion(ctx, inst, root);
         }
         inst.last_root_motion = root;
-        signals.inertializing = self.inertial != 0 && stack.inertialization.advance(ctx.dt, inst);
+        signals.inertializing =
+            self.has_inertialization && stack.inertialization.advance(ctx.dt, inst);
         inst.program.signals = signals;
         inst.program
             .clocks
@@ -193,7 +188,7 @@ impl EvaluationGraph {
             && signals.grounded
             && !ctx.bank.poses.is_empty()
         {
-            let advance = ctx.dt.max(0.) * ctx.bank.fps * inst.playback_speed.clamp(0.45, 1.85);
+            let advance = inst.playback_frames(ctx);
             let crossed = (fraction + advance).floor() as usize;
             if crossed > 0 {
                 let end = ctx.bank.clip_range_of(from).end;

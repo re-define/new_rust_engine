@@ -9,7 +9,7 @@ struct BrickMeshPush {
     uint64_t skin_mats_bda;
     uint64_t visible_bricks_bda; // Front-to-Back sorted uint4[]: (inst_idx, meshlet_idx, brick_base, packed_fade)
     uint64_t vis64_bda;          // uint64_t[width * height] canonical VisBuffer64!
-    uint64_t cluster_args_bda;   // uint[128]
+    uint64_t cluster_args_bda;
     uint count_word_idx;         // 35 = pass1, 39 = pass2
     uint pass_bit;               // 0 = pass1, 1 = pass2
 };

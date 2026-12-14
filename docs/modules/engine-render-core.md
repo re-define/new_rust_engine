@@ -27,12 +27,22 @@
 
 [GeometryTuning](../../crates/engine-render-core/src/context.rs) 提供分层遮挡、BVH 展开目标和软件光栅阈值。[GPU Scene](../../crates/engine-render-core/src/gpu_scene/systems.rs) 按物理槽写实例补丁和前一帧变换，另传一份按类别与空间排序的 NDAG 索引。材质表给出世界偏移和本地位移上界。[DagTraversalStats](../../crates/engine-render-core/src/streaming.rs) 在帧槽复用时读取常规统计。需要当前帧原始可见性时，打开 `RenderConfig.capture_visibility` 并请求同步图像读回，结果在 `RenderThreadMetrics.visibility`。见[队列与回归](../ndag-culling.md)。
 
+[遍历调度](../../crates/engine-render-core/src/gpu_scene/traversal.rs) 统一选择主视图、恢复及阴影各层的名称、输入输出缓冲和间接参数。每个视图仍独立判断可见性。[布局定义](../../crates/engine-render-core/src/layout.rs) 同时服务于 CPU 分配、读回和 Slang 编译。增删计数器时运行 `cargo test -p engine-render-core gpu_scene::traversal` 验证字段范围。
+
+### 使用 GPU 数据的调用方
+
+- `GpuDrawInstance.flags_and_skin` 的低 16 位仅保留近阴影、远阴影和静态蒙皮投影标志，16 至 23 位保存蒙皮关节数。代理、植被和水面判断从快照的场景标签或材质读取。`INST_FLAG_HLOD_PROXY`、`INST_FLAG_FOLIAGE`、`INST_FLAG_WATER`、`INST_FLAG_CLUSTER_LOD` 与 `MESH_FLAG_VOXEL_DAG` 已移除。模型是否走 NDAG 看装配部件数量与 `cluster_asset_bda`，实际体素类型看簇标志。
+- 业务侧读 [GpuStreamStats](../../crates/engine-render-core/src/streaming.rs)。直接分析退役帧时，用 `layout::feedback` 的字段偏移访问 `GpuFeedbackPacket.raw`。阴影任务需求、限额和压力仍可通过相应方法读取。`engine_render_core::cluster_args` 保留根模块导出，定义移至 [layout.rs](../../crates/engine-render-core/src/layout.rs)。
+- 渲染器内部先请求页，再安装已完成的页。合并两步的 `tick_streaming_and_uploads` 只在几何流送测试中使用。
+
 ## 几何页预取
 
 1. [注册几何资产](../../crates/engine-render-core/src/geometry_streaming.rs)时，`ViewHints` 按流式页汇总簇组的最大有限父级误差，跳过常驻根页。每帧 [InstanceSync](../../crates/engine-render-core/src/gpu_scene/systems.rs) 用焦距、最大轴缩放和包围球最近距离求每个 DAG 在相机前方的最大投影比例。新分区进入第一份快照时就可参与估算。
-2. `GeometryPrefetch` 先提交已到达的 GPU 反馈，再按粗到细交错处理各资产。父级误差的投影首次越过 `1.65 / 1.2` 像素时才建议读取。常驻或正在读取的目标页不重复请求。预取使用基础误差，实际 GPU 切分还受运行时压力调节。
+2. [GeometryPrefetch](../../crates/engine-render-core/src/geometry_streaming/requests.rs) 先提交已到达的 GPU 反馈，再按粗到细交错处理各资产。父级误差的投影首次越过 `1.65 / 1.2` 像素时才建议读取。常驻或正在读取的目标页不重复请求。预取使用基础误差，实际 GPU 切分还受运行时压力调节。
 3. 预读数量受剩余物理页、当帧安装预算（默认 24）和 32 页上限限制。队列达到总容量一半即停止追加预测请求。预读使用主视图最低优先级，沿用几何流送的父页依赖、代次和校验。基准输出 `Geometry feedback` 的 `prefetched` 统计新增预读请求。
 4. 首帧不阻塞等盘。预算不足、预读未命中或尚未完成时，继续显示已驻留的父级并通过 GPU 反馈细化。预读不会自行改变屏幕误差或放宽可见性和阴影队列。
+
+预取和反馈到达后，由[安装阶段](../../crates/engine-render-core/src/geometry_streaming/install.rs)检查依赖、GPU 时间线和上传空间。[修补阶段](../../crates/engine-render-core/src/geometry_streaming/fixups.rs)合并簇组地址与父级标志。单槽复用的换入顺序见[几何换页流程](../streaming.md#几何页如何安全换入)。
 
 ## 三类页预算如何相互影响
 

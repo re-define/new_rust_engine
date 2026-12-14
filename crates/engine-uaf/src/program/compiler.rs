@@ -17,21 +17,12 @@ struct Description {
     #[serde(default)]
     history: PoseStage,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct MaskSpec {
     default: f32,
     hip: f32,
     bones: BTreeMap<String, f32>,
-}
-impl Default for MaskSpec {
-    fn default() -> Self {
-        Self {
-            default: 0.,
-            hip: 0.,
-            bones: BTreeMap::new(),
-        }
-    }
 }
 #[derive(Deserialize)]
 struct NamedNode {
@@ -168,7 +159,7 @@ impl EvaluationGraph {
         let mut state_size = 0;
         let mut matching = 0u64;
         let mut feet = 0u64;
-        let mut inertial = 0u64;
+        let mut has_inertialization = false;
         let mut footsteps = None;
         for (index, node) in description.nodes.into_iter().enumerate() {
             let mut child = |name: &str| -> Result<usize> {
@@ -245,25 +236,25 @@ impl EvaluationGraph {
                     Op::Sequence(clock)
                 }
                 Inertialize { input } => {
-                    inertial |= bit;
-                    Op::Inertialize(child(&input)?)
+                    has_inertialization = true;
+                    Op::Modify(child(&input)?, Modifier::Inertialize)
                 }
                 FootIk { input } => {
                     ensure!(feet == 0, "use one shared foot_ik node per actor");
                     feet = bit;
-                    Op::FootIk(child(&input)?)
+                    Op::Modify(child(&input)?, Modifier::FootIk)
                 }
-                UpperBody { input } => Op::UpperBody(child(&input)?),
+                UpperBody { input } => Op::Modify(child(&input)?, Modifier::UpperBody),
                 Traversal { input } => Op::Traversal(child(&input)?),
-                DoubleJump { input } => Op::DoubleJump(child(&input)?),
-                Hit { input } => Op::Hit(child(&input)?),
+                DoubleJump { input } => Op::Modify(child(&input)?, Modifier::DoubleJump),
+                Hit { input } => Op::Modify(child(&input)?, Modifier::Hit),
                 TraitStack { input } => {
                     ensure!(!node.traits.is_empty(), "empty trait stack on {}", node.id);
                     Op::Decorate(child(&input)?)
                 }
                 Blend { a, b, weight, mask } => {
                     let base = child(&a)?;
-                    let input = child(&b)?;
+                    let input = if a == b { base } else { child(&b)? };
                     let item = layer(input, weight, mask)?;
                     if base == input {
                         Op::Decorate(base)
@@ -347,7 +338,7 @@ impl EvaluationGraph {
             state_size,
             matching,
             feet,
-            inertial,
+            has_inertialization,
             footsteps,
             history: description.history,
         })

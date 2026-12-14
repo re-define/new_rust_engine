@@ -79,16 +79,21 @@ impl Default for GeometryTuning {
             cluster_hiz: true,
             expansion_groups: 256,
             software_triangle_px: 16.,
-            software_brick_px: 14.,
+            software_brick_px: Self::MAX_BRICK_PX,
         }
     }
 }
 impl GeometryTuning {
+    pub const MAX_EXPANSION_GROUPS: u32 = crate::layout::DAG_ROW_GROUPS;
+    pub const MAX_TRIANGLE_PX: f32 = 28.;
+    pub const MAX_BRICK_PX: f32 = 14.;
+
     pub(crate) fn bits(self) -> u32 {
-        u32::from(self.instance_hierarchy)
-            | u32::from(self.instance_hiz) << 1
-            | u32::from(self.node_hiz) << 2
-            | u32::from(self.cluster_hiz) << 3
+        use crate::layout::culling::*;
+        (u32::from(self.instance_hierarchy) * HIERARCHY)
+            | (u32::from(self.instance_hiz) * INSTANCE_HIZ)
+            | (u32::from(self.node_hiz) * NODE_HIZ)
+            | (u32::from(self.cluster_hiz) * CLUSTER_HIZ)
     }
 }
 #[derive(Clone, Copy, Debug)]

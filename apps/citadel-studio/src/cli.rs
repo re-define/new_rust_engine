@@ -174,16 +174,24 @@ impl Options {
                             benchmark_flags = true;
                             opts.geometry.expansion_groups = value(&mut args, &flag)?;
                             ensure!(
-                                opts.geometry.expansion_groups <= 32768,
-                                "--dag-expand expects 0..32768"
+                                opts.geometry.expansion_groups
+                                    <= GeometryTuning::MAX_EXPANSION_GROUPS,
+                                "--dag-expand expects 0..{}",
+                                GeometryTuning::MAX_EXPANSION_GROUPS
                             );
                         }
                         "--sw-triangle-px" | "--sw-brick-px" => {
                             benchmark_flags = true;
                             let (limit, dst) = if flag == "--sw-triangle-px" {
-                                (28., &mut opts.geometry.software_triangle_px)
+                                (
+                                    GeometryTuning::MAX_TRIANGLE_PX,
+                                    &mut opts.geometry.software_triangle_px,
+                                )
                             } else {
-                                (14., &mut opts.geometry.software_brick_px)
+                                (
+                                    GeometryTuning::MAX_BRICK_PX,
+                                    &mut opts.geometry.software_brick_px,
+                                )
                             };
                             *dst = value(&mut args, &flag)?;
                             ensure!((0.0..=limit).contains(dst), "{flag} expects 0..{limit}");

@@ -65,6 +65,16 @@
 
 [NDAG 主视图](ndag-culling.md)把可见性检测放到反馈前。被上一帧挡住的实例可以在本帧恢复后发请求。阴影依据各层接收区和需求页判断，不依赖玩家相机是否看得见投射体。两个来源共用已安装的页，视图选择和优先级分别计算。安装时会对内存中的体素砖补充实际关节掩码，保留原来的子页索引。`NDAG totals.requests` 是主视图去重前的请求次数，还需对照 `GPU Streaming`、`Geometry feedback` 和 CPU 预取。
 
+### 几何页如何安全换入
+
+1. [请求处理](../crates/engine-render-core/src/geometry_streaming/requests.rs) 合并反馈和预取。按优先级排队，缺少的祖先先申请。I/O 返回时检查资产代次，已被替换的资产不能借旧回调重新发布页面。
+2. [安装与淘汰](../crates/engine-render-core/src/geometry_streaming/install.rs) 先处理根页，再按优先级检查已解码的细节页。父页、空槽或上传预算暂时不可用时，保留仍有效的请求。物理槽满时，除了新页及其关联修改，还要为解除旧页引用预留空间。待安装页依赖的父页也受到保护。
+3. [PageWrites](../crates/engine-render-core/src/geometry_streaming/fixups.rs) 合并整页内容和零散的字段修改。同批上传的父页直接改上传副本，已驻留的父页只改对应标志字。复用物理槽会清掉指向旧内容的待写字段，避免两次传输写到同一范围。
+
+[单槽回归](../crates/engine-render-core/src/geometry_streaming/tests.rs) 把物理池限制为一个可用槽。只给新页的预算时，旧映射和版本保持不变。补足解除引用的空间后，下一次安装才淘汰旧页并发布新映射。
+
+### 纹理和阴影各自的预算
+
 [虚拟纹理](../crates/engine-render-core/src/virtual_texture.rs)对小图及 LUT 有直接绑定路径。分瓦片资产使用颜色、法线和线性数据三个图集，根瓦片固定，缺页时页表回退。运行时生产的内容还要处理更新和失效。观察请求、已上传、命中、失败探测和 mip 偏置，不能只看图集总容量。
 
 [虚拟阴影](../crates/render-shadow/src/lib.rs)还需要决定物理深度页是否有效、哪些页要重画和投影队列是否有容量。过载时检查 `Shadow jobs` 的四类峰值、丢弃和重试。[阴影模式](../crates/engine-render-core/src/context.rs)选择 MegaGeometry 时，VSM 队列为零是预期结果。对照实验显式选 `--shadows vsm`。

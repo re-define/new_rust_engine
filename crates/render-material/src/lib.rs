@@ -68,7 +68,7 @@ pub enum MaterialStage {
 }
 use MaterialStage::*;
 
-const MODELS: [ShadingModel; 6] = [
+const MODELS: [ShadingModel; engine_render_core::layout::MATERIAL_BIN_COUNT] = [
     ShadingModel::Pbr,
     ShadingModel::Toon,
     ShadingModel::Foliage,
