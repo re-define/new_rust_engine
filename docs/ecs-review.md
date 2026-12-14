@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [架构总览](architecture.md) · [系统图导出](system-graphs.md) · [测量数据](measurements/README.md)
 
-**建议保留空间块和组件页分离的 World，保留不可变渲染快照。** 当前更值得投入的是统一步号与输入消费规则，降低角色集合到作业的组织成本，并为大容量 GPU 队列补齐使用峰值。多 NPC 对照显示，控制器阶段的增量比动画阶段大，采样和快照发布也需要分别计量。现有数据不足以把整帧瓶颈归到 ECS。
+**建议保留空间块和组件页分离的 World，保留不可变渲染快照。** 当前更值得投入的是核对固定步事件的消费时机，降低角色集合到作业的组织成本，并为大容量 GPU 队列补齐使用峰值。多 NPC 对照显示，控制器阶段的增量比动画阶段大，采样和快照发布也需要分别计量。现有数据不足以把整帧瓶颈归到 ECS。
 
 ## 按学习目的阅读
 
@@ -11,7 +11,7 @@
 | 一个角色如何做出动作 | [动画基础与手算](animation-basics.md) → [Rust 角色作业和调色板](animation-runtime.md) → [UAF 图与节点](uaf.md) → [虚幻 AnimBP、UAF 和 Pose Search](unreal-animation.md) |
 | 箱子为什么会落地，角色如何越障 | [刚体和碰撞基础](physics-basics.md) → [物理线程和查询](physics.md) → [Mover 示例](mover.md) → [UE Chaos 与骨骼物理](unreal-physics.md) |
 | 为什么高处看得更远，跨格会不会搬动动画 | [分区、驻留和 GPU 页](streaming.md) → [空间块、组件页和显存](memory-layout.md) → [World ECS 编程](world-ecs.md) |
-| 为什么游戏、物理、动画和渲染看到的时间不同 | [统一时钟设计](engine-time.md) → [场景系统和渲染图](system-graphs.md) |
+| 为什么游戏、物理、动画和渲染看到的时间不同 | [统一时钟](engine-time.md) → [场景系统和渲染图](system-graphs.md) |
 | 想复测本次结论 | [复现步骤](measurements/README.md) → [逐轮成本](measurements/frame-costs.csv) → [系统图计数](measurements/graphs.csv) |
 
 第一次学这两个系统时，可以先读两篇基础课，再做[二段跳与落地的联合练习](animation-basics.md#联合练习二段跳之后为什么只落地一次)。带着“谁改变速度、谁决定落地、谁让动画继续播放”这三个问题追到代码里。
@@ -108,7 +108,7 @@ flowchart TD
 
 | 顺序 | 观察到的风险 | 最小改动与验收 |
 | --- | --- | --- |
-| P0 | World 固定步、物理、Mover 的余量和截断策略分散 | 先加 `step_id`、提交和查询时间戳，记录旧实现分歧。按[时钟方案](engine-time.md)做零步、多步、暂停恢复和低帧率录像测试 |
+| 已落地 | World、物理、Mover 共享固定步，快照携带帧时间 | [联合回归](engine-time.md#回归与复测)覆盖零步、多步、单步与录制。后续观察低帧率批次内的快速交互 |
 | P0 | 控制器阶段最大增量仍是组合计时 | 给选择与借用、行为、查询、写回分别计时。记录串行回退原因、实际工作槽数和每人扫掠次数。若查询占主导，先优化查询批次，再评估改页布局 |
 | P1 | [动作发布](../crates/engine-runtime/src/runtime/animation.rs)即使休眠也沿整个角色列表走，姿态降频仍有 FK 和发布成本 | 增加大量休眠者的对照，分别统计已检查、已求值、重建矩阵及上传字节。若复制是主因，试验只读姿态页复用，保证恢复、换骨架与瞬移历史正确 |
 | P1 | [组件调度](../crates/engine-world/src/ecs/schedule.rs)对可写列按整页或活动掩码标记，业务没有真正改值也可能扩大变更集 | 测量标脏行、实际变化行与静态页重建比。先在高误报列试验按值提交。高密度写入若变慢，保留现有批量路径 |

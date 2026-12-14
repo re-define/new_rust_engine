@@ -65,6 +65,8 @@ fn map_key_name(key: &str) -> Option<u32> {
         "shift" => Some(input_keys::KEY_SHIFT),
         "control" | "ctrl" => Some(input_keys::KEY_CTRL),
         "f" | "tab" => Some(input_keys::KEY_TOGGLE_TOUR),
+        "p" => Some(input_keys::KEY_PAUSE),
+        "n" => Some(input_keys::KEY_STEP),
         _ => None,
     }
 }
@@ -748,7 +750,7 @@ impl StudioView {
             if let Some(view) = entity.upgrade() {
                 view.update(cx, |this, cx| {
                     this.last_telemetry = this.bridge.telemetry_rx.latest().clone();
-                    if this.last_telemetry.frame_index > 0 {
+                    if this.last_telemetry.time.frame_id > 0 {
                         this.tour_on = this.last_telemetry.tour_enabled;
                     }
                     if let Some(ext) = this.viewport.extent()
@@ -798,7 +800,10 @@ impl Render for StudioView {
                 t.phys_ms
             ))
             .child(format!(
-                "Time {:05.2}h ({}) | {} ({:.2} m/s) | RDG {}p",
+                "{}Time {:05.2}h ({}) | {} ({:.2} m/s) | RDG {}p",
+                if matches!(t.time.input.mode(),engine_runtime::TimeMode::Paused | engine_runtime::TimeMode::SingleStep) {
+                    format!("Paused · Step {} | ", t.time.steps.last_step)
+                } else {String::new()},
                 t.hour_of_day,
                 if t.celestial_phase.is_empty() { "Golden" } else { &t.celestial_phase },
                 if self.tour_on { "Auto-Tour" } else { "Free-Fly" },

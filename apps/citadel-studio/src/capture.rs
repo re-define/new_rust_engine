@@ -5,6 +5,7 @@ use crate::{
     packages,
 };
 use anyhow::Result;
+use engine_runtime::FrameInput;
 use std::path::Path;
 use std::time::Instant;
 
@@ -19,7 +20,6 @@ pub(super) fn run_flicker_audit(
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
     engine.synchronous_streaming = true;
     clock.cycle_seconds = 323.0;
-    let dt = 1.0 / 30.0;
 
     // Match the first shot without advancing the simulation. The first
     // control measures sampling noise alone, the second adds camera jitter.
@@ -39,27 +39,35 @@ pub(super) fn run_flicker_audit(
         .map(|&(name, t, moving)| (name, t, moving, false, true))
         .chain(controls)
     {
-        let dt = if held { 0.0 } else { dt };
+        let input = if held {
+            FrameInput::WARMUP
+        } else {
+            FrameInput::offline(30)?
+        };
         engine.day_cycle_enabled = moving_sun;
         let (eye, target) = scene.sample_camera(progress);
         let _ = engine.world.update_streaming(eye)?;
-        for _ in 0..if held { 32 } else { 8 } {
+        for warm in 0..if held { 32 } else { 8 } {
+            let input = if warm == 0 {
+                input.with_camera_cut()
+            } else {
+                input
+            };
             let cel = clock.publish_daylight(
                 &mut engine.world,
                 engine.hour_override,
                 engine.day_cycle_enabled,
-                if moving_sun { dt } else { 0.0 },
+                input,
             );
             let cam = make_camera(
                 scene.camera(),
                 (eye, target),
                 [width, height],
                 [width, height],
-                engine.elapsed_s,
                 &cel,
                 [0.0, 0.0],
             );
-            let _ = engine.step_frame(cam, dt, false, None, cel.phase)?;
+            let _ = engine.step_frame(cam, input, false, None, cel.phase)?;
         }
 
         let mut frames: Vec<Vec<u8>> = Vec::new();
@@ -68,7 +76,7 @@ pub(super) fn run_flicker_audit(
                 &mut engine.world,
                 engine.hour_override,
                 engine.day_cycle_enabled,
-                if moving_sun { dt } else { 0.0 },
+                input,
             );
             let offset = if add_jitter {
                 jitter(f, width, height)
@@ -80,11 +88,10 @@ pub(super) fn run_flicker_audit(
                 (eye, target),
                 [width, height],
                 [width, height],
-                engine.elapsed_s,
                 &cel,
                 offset,
             );
-            let out = engine.step_frame(cam, dt, true, None, cel.phase)?;
+            let out = engine.step_frame(cam, input, true, None, cel.phase)?;
             let gs = out.metrics.gpu_stream;
             if f == 5 || f == 10 || f == 15 {
                 let cands_est =
@@ -210,7 +217,7 @@ pub(super) fn run_video_capture(
     }
 
     let total_frames = ((seconds * fps as f32).round() as u32).max(1);
-    let dt = 1.0 / (fps as f32);
+    let input = FrameInput::offline(fps)?;
     let mut recorder = video::Mp4VideoRecorder::new(width, height, fps, 22_000_000)?;
 
     // Streaming-convergence warm-up (UE Movie Render Queue "warm-up frames + flush streaming"):
@@ -228,7 +235,7 @@ pub(super) fn run_video_capture(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,
-            0.0,
+            FrameInput::WARMUP,
         );
         let (eye, target) = scene.sample_camera(0.0);
         let cam = make_camera(
@@ -236,12 +243,11 @@ pub(super) fn run_video_capture(
             (eye, target),
             [width, height],
             [width, height],
-            warm_frames as f32 * dt,
             &cel,
             [0.0, 0.0],
         );
         // Let uploads converge without consuming the first seconds of simulation.
-        let outcome = engine.step_frame(cam, 0.0, false, None, cel.phase)?;
+        let outcome = engine.step_frame(cam, FrameInput::WARMUP, false, None, cel.phase)?;
         warm_frames += 1;
         let gs = outcome.metrics.gpu_stream;
         let streaming_idle = gs.geom_pages_uploaded_this_frame == 0
@@ -287,7 +293,7 @@ pub(super) fn run_video_capture(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,
-            dt,
+            input,
         );
         let (eye, target) = scene.sample_camera(progress);
         let offset = jitter(f, width, height);
@@ -297,11 +303,10 @@ pub(super) fn run_video_capture(
             (eye, target),
             [width, height],
             [width, height],
-            engine.elapsed_s,
             &cel,
             offset,
         );
-        let outcome = engine.step_frame(cam, dt, true, None, cel.phase)?;
+        let outcome = engine.step_frame(cam, input, true, None, cel.phase)?;
 
         total_gt += outcome.gt_ms;
         total_rt += outcome.metrics.rt_ms;
@@ -392,6 +397,11 @@ pub(super) fn run_video_capture(
     let wall_s = t_rec.elapsed().as_secs_f32();
     let n = total_frames as f32;
     println!("=== Capture Complete ===");
+    let time = engine.frame_time();
+    println!(
+        "Simulation clock: {:.6} s, {} fixed steps, {} warmup frames",
+        time.game_end_s, time.steps.last_step, warm_frames
+    );
     println!(
         "Saved {} ({:.2} MiB, {} frames @ {} fps) in {:.2}s",
         out_mp4.display(),

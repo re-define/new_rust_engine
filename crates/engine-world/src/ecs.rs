@@ -133,11 +133,21 @@ impl Commands {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct SystemContext {
-    pub frame: u64,
-    pub dt: f32,
+    pub time: engine_core::time::FrameTime,
+    /// Only the fixed phase is invoked once per scheduled tick.
+    pub step_id: Option<u64>,
     pub simulation_origin: DVec3,
+}
+impl SystemContext {
+    pub fn dt(self) -> f32 {
+        if self.step_id.is_some() {
+            engine_core::time::FIXED_DT
+        } else {
+            self.time.input.dt()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -201,11 +211,7 @@ mod tests {
         });
         let third = s.add_read::<u32>(|_, v, _, _| assert_eq!(*v, 2052));
         s.set_phase(third, Phase::LateTransform);
-        let ctx = SystemContext {
-            frame: 1,
-            dt: 0.1,
-            simulation_origin: DVec3::ZERO,
-        };
+        let ctx = SystemContext::default();
         assert!(s.run_parallel(&mut w, ctx, &pool).is_err());
         w.insert_resource(1i64);
         assert_eq!(s.stage_count(), 3);
@@ -273,11 +279,7 @@ mod tests {
         let last = schedule.add_read::<u16>(|id, _, _, edits| edits.insert(id, 2u8));
         let first = schedule.add_read::<u16>(|id, _, _, edits| edits.insert(id, 1u8));
         schedule.after(last, first);
-        let ctx = SystemContext {
-            frame: 1,
-            dt: 0.,
-            simulation_origin: DVec3::ZERO,
-        };
+        let ctx = SystemContext::default();
         schedule.run(&mut w, ctx)?;
         assert_eq!(w.component::<u8>(id), Some(&2));
         Ok(())
@@ -310,11 +312,7 @@ mod tests {
             schedule.add_write::<i32>(|_, a, _, _| assert_eq!(*a, 8));
             schedule.add(|w, _, _| assert_eq!(w.query::<u8>().count(), 0));
             assert_eq!(schedule.stage_count(), 4);
-            let ctx = SystemContext {
-                frame: 1,
-                dt: 0.01,
-                simulation_origin: DVec3::ZERO,
-            };
+            let ctx = SystemContext::default();
             if parallel {
                 schedule.run_parallel(&mut w, ctx, &pool)?;
             } else {
@@ -379,14 +377,7 @@ mod tests {
             }
         });
         schedule.add(move |world, _, _| assert_eq!(world.component::<i32>(old), Some(&3)));
-        schedule.run(
-            &mut w,
-            SystemContext {
-                frame: 1,
-                dt: 0.01,
-                simulation_origin: DVec3::ZERO,
-            },
-        )?;
+        schedule.run(&mut w, SystemContext::default())?;
         let (new, v) = w.query::<i32>().next().unwrap();
         assert_eq!(*v, 9);
         assert_eq!(old.index, new.index);
@@ -559,11 +550,7 @@ mod tests {
         let mut schedule = Schedule::default();
         schedule.add_write::<i32>(|_, v, _, _| *v += 10);
         let pool = engine_jobs::WorkerPool::new("paged", 3);
-        let ctx = SystemContext {
-            dt: 0.,
-            simulation_origin: DVec3::ZERO,
-            frame: 0,
-        };
+        let ctx = SystemContext::default();
         schedule.run_parallel(&mut world, ctx, &pool)?;
         assert_eq!(
             world

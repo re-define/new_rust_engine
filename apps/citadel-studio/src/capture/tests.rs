@@ -17,13 +17,17 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
     engine.synchronous_streaming = true;
     engine.render_config.enable_taa = false;
-    let cel = clock.publish_daylight(&mut engine.world, engine.hour_override, false, 0.);
+    let cel = clock.publish_daylight(
+        &mut engine.world,
+        engine.hour_override,
+        false,
+        FrameInput::WARMUP,
+    );
     let cam = make_camera(
         scene.camera(),
         scene.sample_camera(0.),
         run.size,
         run.size,
-        0.,
         &cel,
         [0.; 2],
     );
@@ -35,7 +39,13 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
         let mut previous = Vec::<u8>::new();
         let mut delta = 0u64;
         for frame in 0..32 {
-            let out = engine.step_frame(cam.clone(), 0., frame >= 16, None, cel.phase)?;
+            let out = engine.step_frame(
+                cam.clone(),
+                FrameInput::WARMUP,
+                frame >= 16,
+                None,
+                cel.phase,
+            )?;
             if let Some(pixels) = out.rgba8 {
                 delta += pixels
                     .chunks_exact(4)
@@ -72,13 +82,17 @@ fn highpass_streaming_round_trip() -> Result<()> {
         render: Default::default(),
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
-    let cel = clock.publish_daylight(&mut engine.world, engine.hour_override, false, 0.);
+    let cel = clock.publish_daylight(
+        &mut engine.world,
+        engine.hour_override,
+        false,
+        FrameInput::WARMUP,
+    );
     let cam = make_camera(
         scene.camera(),
         scene.sample_camera(0.),
         run.size,
         run.size,
-        0.,
         &cel,
         [0.; 2],
     );
@@ -89,7 +103,13 @@ fn highpass_streaming_round_trip() -> Result<()> {
     let mut max_joints = 0;
     let mut refits = 0;
     for i in 0..365 {
-        let out = engine.step_frame(cam.clone(), 1. / 30., i == 364, None, cel.phase)?;
+        let out = engine.step_frame(
+            cam.clone(),
+            FrameInput::offline(30)?,
+            i == 364,
+            None,
+            cel.phase,
+        )?;
         let q = engine
             .world
             .resource::<engine_runtime::SceneQueries>()
@@ -129,7 +149,13 @@ fn highpass_streaming_round_trip() -> Result<()> {
     // Every courier that started before the three obstacles must get through,
     // even if a predecessor or a rolling body prevented a vault.
     for _ in 0..175 {
-        engine.step_frame(cam.clone(), 1. / 30., false, None, cel.phase)?;
+        engine.step_frame(
+            cam.clone(),
+            FrameInput::offline(30)?,
+            false,
+            None,
+            cel.phase,
+        )?;
     }
     let blocked: Vec<_> = engine
         .npcs()
@@ -151,7 +177,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
         let centers = if extra { vec![DVec3::ZERO] } else { vec![] };
         engine.world.set_simulation_origins(&centers)?;
         for _ in 0..20 {
-            engine.step_frame(view.clone(), 1. / 60., false, None, cel.phase)?;
+            engine.step_frame(view.clone(), FrameInput::BENCHMARK, false, None, cel.phase)?;
         }
         assert_eq!(
             engine
@@ -181,7 +207,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
     assert_eq!(parts.len(), 3);
     engine.world.despawn(actor);
     for _ in 0..3 {
-        engine.step_frame(cam.clone(), 1. / 60., false, None, cel.phase)?;
+        engine.step_frame(cam.clone(), FrameInput::BENCHMARK, false, None, cel.phase)?;
     }
     assert!(engine.agent(actor).is_none());
     assert!(parts.iter().all(|id| !engine.world.is_alive(*id)));
@@ -206,13 +232,17 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
     engine.synchronous_streaming = true;
-    let cel = clock.publish_daylight(&mut engine.world, engine.hour_override, false, 0.);
+    let cel = clock.publish_daylight(
+        &mut engine.world,
+        engine.hour_override,
+        false,
+        FrameInput::WARMUP,
+    );
     let cam = make_camera(
         scene.camera(),
         scene.sample_camera(0.32),
         run.size,
         run.size,
-        0.,
         &cel,
         [0.; 2],
     );
@@ -221,7 +251,6 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
         scene.sample_camera(0.57),
         run.size,
         run.size,
-        0.,
         &cel,
         [0.; 2],
     );
@@ -229,7 +258,7 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
         let cam = if away { &next } else { &cam };
         engine.render_config.page_budgets.shadow_job_limit = limit;
         Ok(engine
-            .step_frame(cam.clone(), 0., true, None, cel.phase)?
+            .step_frame(cam.clone(), FrameInput::WARMUP, true, None, cel.phase)?
             .metrics
             .gpu_stream)
     };
@@ -325,21 +354,25 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
     engine.synchronous_streaming = true;
     engine.render_config.enable_taa = false;
-    let cel = clock.publish_daylight(&mut engine.world, engine.hour_override, false, 0.);
+    let cel = clock.publish_daylight(
+        &mut engine.world,
+        engine.hour_override,
+        false,
+        FrameInput::WARMUP,
+    );
     let cam = make_camera(
         scene.camera(),
         scene.sample_camera(0.),
         run.size,
         run.size,
-        0.,
         &cel,
         [0.; 2],
     );
     let capture = |e: &mut EngineRuntime| -> Result<_> {
         for _ in 0..4 {
-            e.step_frame(cam.clone(), 0., false, None, cel.phase)?;
+            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, cel.phase)?;
         }
-        let out = e.step_frame(cam.clone(), 0., true, None, cel.phase)?;
+        let out = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, cel.phase)?;
         let rgba = out.rgba8.unwrap();
         let center = (run.size[0] * (run.size[1] / 2) + run.size[0] / 2) as usize * 4;
         Ok((
@@ -437,7 +470,7 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
             .world
             .insert_component(id, MaterialInstanceComponent(variant.id));
         assets.insert_with_id(tex.id, image(i + 10, 4));
-        engine.step_frame(cam.clone(), 0., false, None, cel.phase)?;
+        engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, cel.phase)?;
     }
     let (green, third) = capture(&mut engine)?;
     assert_eq!(green.pooled_materials, red.pooled_materials);
@@ -498,7 +531,6 @@ fn vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload() -> Resu
         aspect: 320. / 180.,
         width: 320,
         height: 180,
-        time_s: 0.,
         hour_of_day: 12.,
         sun_toward_sky: sun,
         moon_toward_sky: -sun,
@@ -550,7 +582,7 @@ fn vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload() -> Resu
     );
     let step = |engine: &mut EngineRuntime| -> Result<_> {
         Ok(engine
-            .step_frame(cam.clone(), 0., true, None, "Noon")?
+            .step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?
             .metrics
             .gpu_stream)
     };
@@ -609,7 +641,7 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
     };
     let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), run)?;
     let (base, focus) = package.sample_camera(0.);
-    let cel = clock.publish_daylight(&mut engine.world, None, false, 0.);
+    let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
     let low = engine.world.update_streaming(base)?;
     let cfg = engine.world.config();
     let mut proxy_counts = vec![];
@@ -623,12 +655,12 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
             (eye, focus),
             run.size,
             run.size,
-            0.,
             &cel,
             [0.; 2],
         );
         for _ in 0..48 {
-            let out = engine.step_frame(cam.clone(), 1. / 60., false, None, cel.phase)?;
+            let out =
+                engine.step_frame(cam.clone(), FrameInput::BENCHMARK, false, None, cel.phase)?;
             let stats = engine.world.last_streaming_stats;
             assert!(stats.committed_entities as usize <= cfg.max_spawns_per_frame);
             assert_eq!(stats.active_chunks, low.active_chunks);
@@ -698,7 +730,7 @@ fn greenreach_dense_forest_and_crowd_exceed_legacy_visibility_slots() -> Result<
         render: Default::default(),
     };
     let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), run)?;
-    let cel = clock.publish_daylight(&mut engine.world, None, false, 0.);
+    let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
     let mut peak = 0;
     // Fly over the bridge as the proxy horizon fills. Slots include culled
     // members of earlier batches, even when the view contains few actors.
@@ -708,11 +740,10 @@ fn greenreach_dense_forest_and_crowd_exceed_legacy_visibility_slots() -> Result<
             package.sample_camera(0.51 + i as f32 / 600.),
             run.size,
             run.size,
-            0.,
             &cel,
             [0.; 2],
         );
-        let out = engine.step_frame(cam, 1. / 60., i == 71, None, cel.phase)?;
+        let out = engine.step_frame(cam, FrameInput::BENCHMARK, i == 71, None, cel.phase)?;
         let gs = out.metrics.gpu_stream;
         peak = peak.max(gs.gpu_scene_instances - gs.dag_instances_active);
         if i == 71 {
@@ -724,5 +755,85 @@ fn greenreach_dense_forest_and_crowd_exceed_legacy_visibility_slots() -> Result<
     }
     assert!(peak > 8192, "only {peak} traditional instances");
     println!("Greenreach peak traditional instances {peak}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Highpass assets"]
+fn highpass_shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
+    use engine_world::Phase;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
+    let run = packages::StudioRun {
+        size: [320, 180],
+        npcs: 1,
+        render: Default::default(),
+    };
+    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    engine.synchronous_streaming = true;
+    let actor = engine.agent_ids()[0];
+    let eye = scene.sample_camera(0.);
+    engine.world.update_streaming(eye.0)?;
+    engine.world.insert_resource(Vec::<u64>::new());
+    let probe = engine.systems.add_resource_mut::<Vec<u64>>(|ids, ctx, _| {
+        assert_eq!(ctx.dt(), 1. / 60.);
+        let id = ctx.step_id.unwrap();
+        assert!(ctx.time.steps.ids().contains(&id));
+        ids.push(id);
+    });
+    engine.systems.set_phase(probe, Phase::FixedSimulation);
+    let mut expected = 0;
+    let mut previous = None;
+    let inputs = [
+        (FrameInput::WARMUP, 0),
+        (FrameInput::BENCHMARK, 1),
+        (FrameInput::offline(120)?, 0),
+        (FrameInput::interactive(0.1, 1.), 3),
+        (FrameInput::offline(10)?, 6),
+        (FrameInput::interactive(1., 0.), 0),
+        (FrameInput::SINGLE_STEP, 1),
+        (FrameInput::interactive(1., 0.), 0),
+        (FrameInput::offline(120)?.with_camera_cut(), 1),
+        (FrameInput::offline(24)?, 2),
+        (FrameInput::offline(24)?, 3),
+        (FrameInput::WARMUP, 0),
+    ];
+    for (index, (input, steps)) in inputs.into_iter().enumerate() {
+        let before = engine.agent(actor).unwrap().mover.state.position;
+        let old_hour = sky.hour;
+        let cel = sky.publish_daylight(&mut engine.world, None, true, input);
+        let camera = make_camera(scene.camera(), eye, run.size, run.size, &cel, [0.; 2]);
+        let out = engine.step_frame(camera, input, false, None, cel.phase)?;
+        let time = out.time;
+        expected += steps;
+        assert_eq!(time.frame_id, index as u64 + 1);
+        assert_eq!(time.steps.count, u32::try_from(steps)?);
+        assert_eq!(time.steps.last_step, expected);
+        if expected > 0 {
+            assert_eq!(
+                engine.agent(actor).unwrap().mover.last_step_id(),
+                Some(expected)
+            );
+        }
+        assert_eq!(time.resets_history(), index == 0 || index == 8);
+        assert_eq!(
+            engine.world.resource::<Vec<u64>>().unwrap().as_slice(),
+            (1..=expected).collect::<Vec<_>>()
+        );
+        let stamp = out.query_stamp.map(|s| (s.submission_frame, s.steps));
+        let current = Some((time.frame_id, time.steps));
+        let single = input.mode() == engine_runtime::TimeMode::SingleStep;
+        assert_eq!(stamp, if single { current } else { previous });
+        previous = current;
+        if input.dt() == 0. {
+            assert_eq!(old_hour, sky.hour);
+            assert_eq!(before, engine.agent(actor).unwrap().mover.state.position);
+            if index > 0 {
+                assert_eq!(engine.evaluated_poses, 0);
+            }
+        }
+    }
+    engine.flush_gpu()?;
     Ok(())
 }

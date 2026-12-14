@@ -13,7 +13,7 @@
 | 从零理解角色动画和碰撞 | [动画基础](animation-basics.md)、[物理基础](physics-basics.md) | [角色的每一帧](animation-runtime.md)、[查询与求解](physics.md) |
 | 我要加入游戏规则或一种新实体 | [场景约定](scenes.md) | [组件与批处理](world-ecs.md)、[系统注册](system-graphs.md) |
 | 地形和人群要按距离加载 | [驻留与更新](scenes.md#驻留与更新) | [World 页与迁移](modules/engine-world.md)、[流送排查](operations.md#流送和资源) |
-| 改行为、碰撞或姿态 | [角色移动](mover.md) | [物理](modules/engine-physics.md)、[UAF](uaf.md)、[三个时钟](#三个时钟) |
+| 改行为、碰撞或姿态 | [角色移动](mover.md) | [物理](modules/engine-physics.md)、[UAF](uaf.md)、[帧时间与模拟步](#帧时间与模拟步) |
 | 改画面、换算法或查队列 | [渲染流程](rendering.md) | [GPU 图与 RHI](#从渲染系统到硬件队列)、[实测瓶颈](engineering-review.md) |
 | 我要做性能回归 | [统一测量方法](operations.md#性能与回归) | [当前样本](engineering-review.md)、[历史对照](dual-ecs-benchmark.md) |
 
@@ -83,17 +83,18 @@ flowchart TD
 
 `PhysicsSimulation` 节点计时覆盖提交动作。后台求解可以同挂点、迁移、提取重叠。若求解太慢，游戏线程下一次在 `PhysicsReceive` 才出现等待。分析时同时读 `Physics solve (async)`、`Query clone (async)` 和 `Physics receive`。
 
-## 三个时钟
+## 帧时间与模拟步
 
-下表列出当前三处固定步累计器。交互、录像、昼夜和渲染采样的时间来源，以及如何共享步号，见[引擎时钟现状与统一方案](engine-time.md)。
+[统一引擎时钟](engine-time.md)由运行时持有。每帧提交一份 `FrameInput`，帧号、逻辑时间和 60 Hz 固定步计划一起进入 `FrameTime`。每帧都规划步号，包括没有注册固定玩法系统的场景。
 
-| 所在位置 | 如何推进 | 实际影响 |
+| 使用者 | 执行方式 | 读数 |
 | --- | --- | --- |
-| [游戏固定阶段](../crates/engine-runtime/src/runtime.rs) | `FixedClock` 以 60 Hz 累计，保留不足一步的余数，每帧最多执行四次，超出的整步舍弃 | `FixedSimulation` 可能零次或多次，之后才统一绑定角色 |
-| [每个 Mover](../crates/engine-mover/src/mover.rs) | 独立 `SimulationClock`，按帧收集意图，按步执行碰撞扫掠 | 按键边沿在首个有效步消费。根位移累积后分摊到本帧各步，显示使用插值 |
-| [物理工作线程](../crates/engine-physics/src/thread.rs) | 后台持有自己的 [SimulationClock](../crates/engine-physics/src/backend.rs)，同步输入后按 1/60 秒推进 | 输出包含求解姿态、显示插值信息和查询。后续帧才可读取 |
+| [固定阶段](../crates/engine-runtime/src/runtime/graph.rs) | 沿 `steps.ids()` 逐步运行已注册系统 | `ctx.time.frame_id` 相同，`ctx.step_id` 逐次增加，`ctx.dt()` 为 1/60 |
+| [Mover](../crates/engine-mover/src/mover.rs) | 已就绪的角色消费当前步区间，未激活的角色不补历史 | `last_step_id()` 反映角色实际积分进度 |
+| [物理线程](../crates/engine-physics/src/thread.rs) | 同步输入后按本批步数调用后端，零步也能更新查询 | `SceneQueries::stamp()` 返回实际发布的提交帧和步计划 |
+| [渲染](../crates/engine-render-core/src/snapshot.rs) | 从 `RenderSnapshot.time` 取得同一份帧时间 | `history_epoch` 标记切镜，帧号仍连续 |
 
-Mover 和物理的 `SimulationClock` 把一次输入时间限制到 0 至 50 毫秒，累计上限为四步。游戏固定阶段另有追赶上限。例如初始余数为零时传入 100 毫秒，游戏阶段会执行四步，连续激活的 Mover 和物理时钟按 50 毫秒执行三步。真实调用点还可能预先限制时间步。编写回放或联机逻辑时应记录输入时间、实际步数和查询来源帧。
+交互帧接纳最多 50 ms 的游戏时间。录像按输出帧率推进全部到期步。普通模式下一轮领取物理，调试单步会等待当前提交。UI、性能计时和资源回收仍独立工作。
 
 ## 身份、存储与生命周期
 
@@ -113,7 +114,7 @@ Mover 和物理的 `SimulationClock` 把一次输入时间限制到 0 至 50 毫
 ## 从渲染系统到硬件队列
 
 1. [渲染线程](../crates/engine-runtime/src/render_thread.rs) 收到快照。游戏到渲染的请求和回复通道容量各为 1。普通帧先收上一份回复再发送当前快照，因此 UI 里的 RT 数据可以落后于 GT。`readback_rgba` 还需要等当前像素，`capture_graph` 等当前渲染回复。
-2. 帧槽按 `frame_index % MAX_FRAMES_IN_FLIGHT` 选择，当前有两个。渲染线程先等该槽上次提交的时间线，再使用它的反馈、命令池和上传资源。`GPU slot-wait` 高时检查 GPU 工作和队列等待，不能直接归因给 CPU 录制。
+2. 帧槽按 `time.frame_id % MAX_FRAMES_IN_FLIGHT` 选择，当前有两个。渲染线程先等该槽上次提交的时间线，再使用它的反馈、命令池和上传资源。`GPU slot-wait` 高时检查 GPU 工作和队列等待，不能直接归因给 CPU 录制。
 3. [RenderSystemGraph](../crates/engine-render-core/src/systems.rs) 先处理资产修订、表面与几何绑定、灯光、实例、蒙皮和页请求。[默认算法装配](../crates/engine-runtime/src/render_systems.rs)根据配置和能力选择工作，再把访问声明和执行内容交给 GPU 图。
 4. GPU 图按最终输出反向保留工作，分析图像子资源、缓冲和加速结构的使用顺序，安排屏障、可复用的临时资源以及跨队列信号。渲染系统可能跳过，也可能展开到多个 GPU 工作，例如每级 Hi-Z。系统数、GPU 工作数和提交数应分别统计。
 5. [RHI](modules/engine-rhi-vulkan.md) 接收 `RhiFramePacket` 并提交。上传还可在独立传输队列上出现。图中的队列分配、实际设备队列族和 CSV 中的时间戳共同说明执行情况。下一次使用相同帧槽时才能安全回收对应的临时资源。

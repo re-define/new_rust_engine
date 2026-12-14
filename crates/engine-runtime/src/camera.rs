@@ -223,7 +223,7 @@ impl CameraController {
         seconds: f32,
         sample: impl FnOnce(f32) -> (DVec3, DVec3),
     ) -> (DVec3, DVec3) {
-        let dt = dt.clamp(0.0, 0.05) as f64;
+        let dt = f64::from(dt.max(0.));
         if self.touring {
             // Unconnected endpoints reverse direction instead of teleporting across the world.
             self.phase = (self.phase + dt / seconds.max(0.001) as f64).rem_euclid(2.0);

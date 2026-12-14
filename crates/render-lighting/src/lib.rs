@@ -331,7 +331,7 @@ impl RenderSystem for DirectLighting {
         let mut guide = [0; 2];
         if mega {
             let names = ["VisibleLightsA", "VisibleLightsB"];
-            let ping = env.snapshot.frame_index as usize & 1;
+            let ping = env.snapshot.time.frame_id as usize & 1;
             let bytes = u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8)) * 8;
             let old = env.compute_buffer(rdg, names[ping ^ 1], bytes)?;
             let new = env.compute_buffer(rdg, names[ping], bytes)?;

@@ -68,7 +68,7 @@ impl RayScene {
         dir: Option<&Path>,
         skin: (vk::Pipeline, u64),
     ) -> Result<()> {
-        let slot = &mut self.slots[snapshot.frame_index as usize % MAX_FRAMES_IN_FLIGHT];
+        let slot = &mut self.slots[snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT];
         slot.resources = BuildResources::default();
         let mut missing = BTreeSet::new();
         let mut animated = Vec::new();

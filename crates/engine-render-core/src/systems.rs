@@ -28,7 +28,7 @@ pub struct RenderFrame<'a> {
 }
 impl RenderFrame<'_> {
     fn slot(&self) -> usize {
-        self.snapshot.frame_index as usize % MAX_FRAMES_IN_FLIGHT
+        self.snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT
     }
     fn env(&self) -> RenderContext<'_> {
         RenderContext {
@@ -354,7 +354,7 @@ impl RenderSystemGraph {
                     frame.cmd_pools.reset_frame_slot(slot)?;
                     targets = Some(RenderBlackboard::register(
                         &scene.targets,
-                        snapshot.frame_index,
+                        snapshot.time.frame_id,
                         &mut gpu,
                     ));
                 }
@@ -391,7 +391,7 @@ impl RenderSystemGraph {
                 gpu.label_resources(board, frame.gpu_scene, slot);
             }
         }
-        let (mut packet, report) = gpu.compile(snapshot.frame_index, copies)?;
+        let (mut packet, report) = gpu.compile(snapshot.time.frame_id, copies)?;
         packet.image_copies = image_copies;
         if frame.has_swapchain {
             let t = &frame.gpu_scene.targets;

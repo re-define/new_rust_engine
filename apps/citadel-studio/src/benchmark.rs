@@ -5,6 +5,7 @@ use crate::{
     packages,
 };
 use anyhow::Result;
+use engine_runtime::FrameInput;
 use std::path::Path;
 use std::time::Instant;
 
@@ -48,14 +49,14 @@ pub(super) fn run_benchmark(
     );
 
     let t_warm = Instant::now();
-    let dt = 1.0 / 60.0;
+    let input = FrameInput::BENCHMARK;
     // Warmup 10 frames so pipelines, meshes, mipmaps & streaming settle, then flush cleanly before timing
-    for w in 0..10 {
+    for _ in 0..10 {
         let cel = clock.publish_daylight(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,
-            dt,
+            input,
         );
         let (eye, target) = scene.sample_camera(0.0);
         let cam = make_camera(
@@ -63,11 +64,10 @@ pub(super) fn run_benchmark(
             (eye, target),
             [width, height],
             [width, height],
-            w as f32 * dt,
             &cel,
             [0.0, 0.0],
         );
-        let _ = engine.step_frame(cam, dt, false, None, cel.phase)?;
+        let _ = engine.step_frame(cam, input, false, None, cel.phase)?;
     }
     engine.flush_gpu()?;
     let warmup_s = t_warm.elapsed().as_secs_f32();
@@ -78,7 +78,7 @@ pub(super) fn run_benchmark(
                 path,
                 mode,
                 engine.render_thread.gpu_profiler.clone(),
-                engine.frame_index + 1,
+                engine.frame_time().frame_id + 1,
             )
         })
         .transpose()?;
@@ -159,7 +159,7 @@ pub(super) fn run_benchmark(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,
-            dt,
+            input,
         );
         let (eye, target) = scene.sample_camera(progress);
         let offset = jitter(f, width, height);
@@ -168,12 +168,11 @@ pub(super) fn run_benchmark(
             (eye, target),
             [width, height],
             [width, height],
-            engine.elapsed_s,
             &cel,
             offset,
         );
 
-        let out = engine.step_frame(cam, dt, false, None, cel.phase)?;
+        let out = engine.step_frame(cam, input, false, None, cel.phase)?;
         if let Some(report) = &mut report {
             report.collect()?;
         }

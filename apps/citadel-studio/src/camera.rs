@@ -27,7 +27,6 @@ pub(super) fn make_camera(
     (world_pos, target): (DVec3, DVec3),
     [width, height]: [u32; 2],
     viewport: [u32; 2],
-    time_s: f32,
     cel: &day_night::CelestialFrame,
     jitter_ndc: [f32; 2],
 ) -> CameraSnapshot {
@@ -40,7 +39,6 @@ pub(super) fn make_camera(
         aspect: aspect.clamp(0.25, 4.0),
         width,
         height,
-        time_s,
         hour_of_day: cel.hour,
         sun_toward_sky: cel.true_sun_dir,
         moon_toward_sky: cel.true_moon_dir,

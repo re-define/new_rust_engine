@@ -25,7 +25,7 @@ pub const DEFAULT_AUDIT_SHOTS: &[AuditShot] = &[
 /// Studio input. Cameras and scene systems sample the same frame of the clock.
 pub struct SceneClock {
     pub audit_shots: &'static [AuditShot],
-    pub hour: f32,
+    pub hour: f64,
     pub cycle_seconds: f32,
     /// Per-scene pacing factor used by `--record-video` (`cycle_seconds = (seconds * mult).max(min)`).
     pub video_cycle_multiplier: f32,
@@ -43,14 +43,15 @@ impl SceneClock {
         world: &mut World,
         hour_override: Option<f32>,
         day_cycle_enabled: bool,
-        dt: f32,
+        input: engine_runtime::FrameInput,
     ) -> CelestialFrame {
         if let Some(ov) = hour_override {
-            self.hour = ov;
+            self.hour = f64::from(ov);
         } else if day_cycle_enabled {
-            self.hour = (self.hour + 24.0 * dt / self.cycle_seconds).rem_euclid(24.0);
+            self.hour = (self.hour + 24.0 * input.game_s() / f64::from(self.cycle_seconds))
+                .rem_euclid(24.0);
         }
-        let cel = sample_celestial(self.hour);
+        let cel = sample_celestial(self.hour as f32);
 
         if let Some(sample) = world.resource_mut::<CelestialFrame>() {
             *sample = cel;

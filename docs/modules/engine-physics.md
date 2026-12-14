@@ -10,7 +10,7 @@
 
 ## 执行顺序
 
-1. `SimulationClock` 把本帧最多 50 ms 的时间累积成 60 Hz 子步。零子步仍同步结构修改、传送和新碰撞体。重定位按 128 米网格处理，世界查询以双精度坐标为输入。
+1. 物理线程直接使用 [`FrameTime.steps`](../engine-time.md) 中的步数，固定间隔 1/60 s。零子步仍同步结构修改、传送和新碰撞体。重定位按 128 米网格处理，世界查询以双精度坐标为输入。
 2. 先移除失活体，再建立新刚体、碰撞形状、骨骼归属与关节。`JointLink` 在子体上描述一个球关节，锚点为各自局部坐标。`JointDrive` 将相对旋转目标转换为三个角轴的驱动。
 3. 运动学目标在多个子步间分配。动态体交给 Rapier 处理重力、接触、睡眠和高速连续检测。输出包含最后子步前后的变换、线速度、角速度、接触冲量和触发事件，显示插值只供渲染。
 4. 查询无变化时复用已发布快照。旧缓冲独占、拓扑标记和原点相同时，比较可移动碰撞体的位置，只对变化的句柄更新查询树。还有读者、结构改变或原点切换时重建，旧 Arc 可继续用于查询。
@@ -38,7 +38,7 @@
 
 ## 诊断查询开销
 
-读取 `substeps_executed`、`step_ms`、`query_clone_ms`、`refitted_colliders` 和 `physics_origin`。查询发布开销升高时，先查拓扑或原点是否频繁变化，再查调用者是否长期保留旧查询。旧读者保证其视图稳定，也可能阻止缓冲区独占复用。用 `recycled_query_refits_exclusive_buffers_and_preserves_pinned_readers` 覆盖这两种情况，再用 `interpolation_uses_final_substep_and_resets_on_teleport` 验证显示历史。
+读取 `stamp.submission_frame`、`stamp.steps.count`、`stamp.steps.last_step`、`step_ms`、`query_clone_ms`、`refitted_colliders` 和 `physics_origin`。查询发布开销升高时，先查拓扑或原点是否频繁变化，再查调用者是否长期保留旧查询。旧读者保证其视图稳定，也可能阻止缓冲区独占复用。用 `recycled_query_refits_exclusive_buffers_and_preserves_pinned_readers` 覆盖这两种情况，再用 `interpolation_uses_final_substep_and_resets_on_teleport` 验证显示历史。
 
 ## 调用关系与源码
 

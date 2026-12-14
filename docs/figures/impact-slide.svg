@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 396" role="img" aria-labelledby="title desc">
+  <title id="title">垂直反弹与角色沿墙滑动</title>
+  <desc id="desc">左图为二千克小球正碰地面，速度箭头按比例绘制。右图是 XZ 平面俯视，虚线为期望路径，实线为被墙阻挡后沿切线的路径。</desc>
+  <style>
+    text { fill:#17324b; font:20px "Segoe UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif }
+    .heading { font-size:23px; font-weight:600 }
+    .hint { fill:#496278; font-size:18px }
+    .rule { fill:none; stroke:#ccdae3; stroke-width:2 }
+    .guide { fill:none; stroke:#8398aa; stroke-width:2; stroke-dasharray:6 6 }
+    .teal { fill:#08786d }
+    .rust { fill:#ae441f }
+    .blue { fill:#2558a2 }
+    .a { fill:none; stroke:#08786d; stroke-width:4 }
+    .b { fill:none; stroke:#b64e26; stroke-width:4 }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="3.5" markerHeight="3.5" orient="auto"><path fill="#08786d" d="M0 0 10 5 0 10Z"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="3.5" markerHeight="3.5" orient="auto"><path fill="#b64e26" d="M0 0 10 5 0 10Z"/></marker>
+  </defs>
+  <rect width="960" height="396" fill="#f7fafc" rx="12"/>
+  <path class="rule" d="M455 22V375"/>
+  <text x="27" y="41" class="heading">球撞地面 · 侧视</text>
+  <text x="483" y="41" class="heading">角色推向墙 · 俯视</text>
+  <text x="28" y="77" class="hint">同一接触瞬间，左右错开画</text>
+  <text x="483" y="77" class="hint">圆代表胶囊截面，虚线是期望位移</text>
+  <path d="M30 298H425" stroke="#496278" stroke-width="3"/>
+  <rect x="30" y="300" width="395" height="14" fill="#dde6ed"/>
+  <g stroke="#27568c" fill="#e0ecfa" stroke-width="2">
+    <circle cx="122" cy="260" r="37"/><circle cx="326" cy="260" r="37"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="122" y="267">2 kg</text><text x="326" y="267">2 kg</text>
+    <text x="122" y="118" class="rust">−3 m/s</text>
+    <text x="326" y="161" class="teal">+1.5 m/s</text>
+    <text x="122" y="345">撞击前</text><text x="326" y="345">撞击后</text>
+  </g>
+  <path class="b" marker-end="url(#b)" d="M122 130V216"/>
+  <path class="a" marker-end="url(#a)" d="M326 216V173"/>
+  <text x="228" y="378" text-anchor="middle" class="hint">恢复系数 0.5，向上冲量 9 N·s</text>
+  <path d="M643 101V330H676V101Z" fill="#ccdae3"/>
+  <path d="M643 101V330" stroke="#496278" stroke-width="2"/>
+  <path class="guide" d="M540 290L860 130"/>
+  <circle cx="860" cy="130" r="23" class="guide"/>
+  <circle cx="540" cy="290" r="23" fill="#e0ecfa" stroke="#27568c" stroke-width="2"/>
+  <circle cx="620" cy="250" r="23" fill="#fff" stroke="#08786d" stroke-width="2"/>
+  <circle cx="620" cy="130" r="23" fill="#d6ece7" stroke="#08786d" stroke-width="2"/>
+  <path class="a" d="M540 290L620 250V130" marker-end="url(#a)"/>
+  <path class="b" marker-end="url(#b)" d="M620 250H520"/>
+  <path class="guide" d="M646 250H860V157"/>
+  <text x="521" y="235" class="rust">法线</text>
+  <text x="510" y="137" class="teal">实际终点</text>
+  <text x="710" y="125" class="hint">期望终点</text>
+  <text x="694" y="239" class="rust">去掉向墙内的分量</text>
+  <text x="697" y="280">首次命中 25%</text>
+  <text x="699" y="313" class="hint">墙面</text>
+  <text x="520" y="339">起点</text>
+  <text x="708" y="378" text-anchor="middle" class="hint">中心位移从 (2, 1) 变成 (0.5, 1) m</text>
+</svg>

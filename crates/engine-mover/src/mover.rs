@@ -98,7 +98,7 @@ pub struct ProposedMove {
 
 #[derive(Default)]
 struct MovementFrame {
-    clock: engine_physics::SimulationClock,
+    last_step: u64,
     previous: Option<(DVec3, Quat)>,
     prediction: TrajectoryPrediction,
     last_buttons: u8,
@@ -174,7 +174,7 @@ impl MoverComponent {
         &mut self,
         input: &MoverInputCmd,
         query: Option<&dyn PhysicsSceneQuery>,
-        dt: f32,
+        plan: engine_core::time::StepPlan,
     ) -> TrajectoryPrediction {
         self.events = MovementEvents::default();
         let buttons = u8::from(input.jump_pressed) | (u8::from(input.vault_pressed) << 1);
@@ -186,7 +186,7 @@ impl MoverComponent {
             pending.yaw_delta += delta.yaw_delta;
             pending.ignore_obstacles |= delta.ignore_obstacles;
         }
-        let steps = self.frame.clock.advance(dt);
+        let steps = plan.count;
         if steps > 0 {
             let mut cmd = *input;
             cmd.warped_root_motion = self.frame.pending_root.take().map(|mut root| {
@@ -194,45 +194,34 @@ impl MoverComponent {
                 root.yaw_delta /= steps as f32;
                 root
             });
-            for _ in 0..steps {
+            for step_id in plan.ids() {
+                self.frame.last_step = step_id;
                 cmd.jump_pressed = self.frame.pending_buttons & 1 != 0;
                 cmd.vault_pressed = self.frame.pending_buttons & 2 != 0;
                 self.frame.pending_buttons = 0;
                 self.frame.previous = Some((self.state.position, self.state.orientation));
-                self.frame.prediction =
-                    self.integrate(&cmd, query, engine_physics::SimulationClock::STEP);
+                self.frame.prediction = self.integrate(&cmd, query, engine_core::time::FIXED_DT);
             }
         }
         self.frame.prediction
     }
 
+    /// A sleeping controller can miss ticks. Never integrate the gap on wake.
+    pub fn last_step_id(&self) -> Option<u64> {
+        (self.frame.last_step != 0).then_some(self.frame.last_step)
+    }
+
     pub fn reset_frame(&mut self) {
+        self.events = MovementEvents::default();
         self.frame = MovementFrame::default();
     }
 
-    pub fn display_pose(&self) -> Option<(DVec3, Quat)> {
+    pub fn display_pose(&self, alpha: f32) -> Option<(DVec3, Quat)> {
         let (pos, rot) = self.frame.previous?;
-        let alpha = self.frame.clock.alpha();
         Some((
             pos.lerp(self.state.position, alpha as f64),
             rot.slerp(self.state.orientation, alpha),
         ))
-    }
-
-    /// Execute one deterministic Mover 2.0 adjudication step:
-    /// 1) Active `MovementMode` generates base `ProposedMove`.
-    /// 2) All active `LayeredMoves` mix in (`Additive` / `Override` / `Blend`) and expire cleanly.
-    /// 3) Sweep & Slide against `PhysicsSceneQuery` (when provided) resolves collisions.
-    /// 4) Evaluates `MovementMode` transition rules & updates `MoverSyncState`.
-    /// 5) Produces 3-point future `TrajectoryPrediction` for UAF Motion Matching.
-    pub fn simulate_step(
-        &mut self,
-        input: &MoverInputCmd,
-        query: Option<&dyn PhysicsSceneQuery>,
-        dt: f32,
-    ) -> TrajectoryPrediction {
-        self.events = MovementEvents::default();
-        self.integrate(input, query, dt)
     }
 
     pub fn teleport(&mut self, feet: DVec3) {
@@ -537,10 +526,12 @@ impl MoverComponent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_core::time::{EngineClock, FrameInput};
     #[test]
     fn fixed_movement_preserves_short_press_and_frame_rate_independent_travel() {
         let run = |fps: u32| {
             let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::ZERO, Quat::IDENTITY);
+            let mut clock = EngineClock::default();
             for i in 0..fps {
                 mover.simulate_frame(
                     &MoverInputCmd {
@@ -549,7 +540,7 @@ mod tests {
                         ..Default::default()
                     },
                     None,
-                    1. / fps as f32,
+                    clock.advance(FrameInput::offline(fps).unwrap()).steps,
                 );
                 if i == fps / 4 {
                     assert!(mover.state.position.y > 0.5);
@@ -564,8 +555,31 @@ mod tests {
     }
 
     #[test]
+    fn edge_survives_a_zero_step_and_is_consumed_once_across_six_steps() {
+        let mut clock = EngineClock::default();
+        let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::ZERO, Quat::IDENTITY);
+        let press = MoverInputCmd {
+            jump_pressed: true,
+            ..Default::default()
+        };
+        mover.simulate_frame(
+            &press,
+            None,
+            clock.advance(FrameInput::offline(120).unwrap()).steps,
+        );
+        assert_eq!(mover.state.jumps, 0);
+        let plan = clock.advance(FrameInput::offline(10).unwrap()).steps;
+        assert_eq!(plan.count, 6);
+        mover.simulate_frame(&MoverInputCmd::default(), None, plan);
+        assert_eq!((mover.events.jump, mover.state.jumps), (1, 1));
+        assert!(mover.display_pose(plan.alpha).unwrap().0.y < mover.state.position.y);
+        mover.reset_frame();
+        assert!(mover.display_pose(plan.alpha).is_none());
+    }
+    #[test]
     fn a_hold_cannot_consume_the_second_jump_and_landing_rearms_both() {
         let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::ZERO, Quat::IDENTITY);
+        let mut clock = EngineClock::default();
         let mut step = |down| {
             mover.simulate_frame(
                 &MoverInputCmd {
@@ -573,7 +587,7 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                1. / 60.,
+                clock.advance(FrameInput::BENCHMARK).steps,
             );
             (mover.events, mover.state.jumps)
         };

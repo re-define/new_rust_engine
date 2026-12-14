@@ -136,7 +136,7 @@ $studio = "target/release/citadel-studio.exe"
 
 ## 物理、移动与动画
 
-[运行时系统图](../crates/engine-runtime/src/runtime/graph.rs) 先收回上一次物理结果。`SceneQuery` 发布只读 `SceneQueries`，`PhysicsWriteback` 写回刚体。流送和固定步任务提交后，按顺序更新[角色激活、物理绑定、移动和动画](world-ecs.md#角色物理与动画)。随后提交新的物理输入，更新挂点，迁移跨区实体并提取渲染快照。物理后端按 60 Hz 运行，单次输入时间最多计入 50 ms。无物理子步且查询数据未变化时复用查询快照，避免重复消费上次接触事件。
+[运行时系统图](../crates/engine-runtime/src/runtime/graph.rs) 先收回上一次物理结果。`SceneQuery` 发布只读 `SceneQueries`，`PhysicsWriteback` 写回刚体。流送和固定步任务提交后，按顺序更新[角色激活、物理绑定、移动和动画](world-ecs.md#角色物理与动画)。随后提交新的物理输入，更新挂点，迁移跨区实体并提取渲染快照。物理后端使用[统一的 60 Hz 步计划](engine-time.md)，只有交互模式限制每帧最多接纳 50 ms。无物理子步且查询数据未变化时复用查询快照，避免重复消费上次接触事件。
 
 [Mover](../crates/engine-mover/src/mover.rs) 独立维护角色根变换、速度、跳跃次数和移动模式。`SceneBuilder::add_agent` 自动将角色注册为运动学胶囊。场景行为通过 `AgentMotion` 提交意图。[姿态任务](../crates/engine-uaf/src/traits.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。`AgentPolicy.max_pose_hz` 还能限制非关键状态的最高更新频率。
 

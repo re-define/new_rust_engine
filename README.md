@@ -10,7 +10,7 @@
 | 从零学习角色动作和碰撞 | [动画基础与手算](docs/animation-basics.md) · [物理基础与实验](docs/physics-basics.md) |
 | 跟着虚幻源码理解角色如何跑动、落地和受击 | [AnimBP、UAF 和动作匹配](docs/unreal-animation.md) · [Chaos 与骨骼物理](docs/unreal-physics.md) |
 | 追踪本引擎的角色和世界数据 | [动画运行时](docs/animation-runtime.md) · [物理与查询](docs/physics.md) · [流式加载](docs/streaming.md) · [内存分布](docs/memory-layout.md) |
-| 评估 ECS 架构和时间管理 | [学习路线与 ECS 评审](docs/ecs-review.md) · [时钟现状与统一方案](docs/engine-time.md) · [复测与数据](docs/measurements/README.md) |
+| 评估 ECS 架构和时间管理 | [学习路线与 ECS 评审](docs/ecs-review.md) · [统一引擎时钟](docs/engine-time.md) · [复测与数据](docs/measurements/README.md) |
 | 创建单人场景并追踪运行结果 | [从一份新清单追踪角色](docs/scenes.md#从一份新清单追踪角色) |
 | 找到某个模块的职责、接口、源码和测试 | [23 个包的运行手册](docs/modules.md) |
 | 排查角色、分区、画面问题或队列耗时 | [开发与故障排查](docs/operations.md) |
@@ -37,6 +37,8 @@ $studio = '.\target\release\citadel-studio.exe'
 | 水平移动、升降 | W A S D、E 或空格上升、Q 或 Ctrl 下降 |
 | 改变飞行速度 | 滚轮调速，Shift 临时加速 |
 | 切换巡游 | F 或 Tab |
+| 暂停或恢复模拟，自由镜头仍可移动 | P |
+| 推进一个 60 Hz 模拟步并保持暂停 | N |
 
 ## 从场景到 GPU
 

@@ -40,6 +40,14 @@ fn indirect_dispatches_use_distinct_argument_ranges() {
     assert!(!occupied[STAT_BVH_NODES_VISITED]);
 }
 
+fn test_time(frame_id: u64) -> engine_core::time::FrameTime {
+    engine_core::time::FrameTime {
+        frame_id,
+        history_epoch: 1,
+        ..Default::default()
+    }
+}
+
 fn test_camera() -> CameraSnapshot {
     CameraSnapshot {
         world_pos: DVec3::ZERO,
@@ -49,7 +57,6 @@ fn test_camera() -> CameraSnapshot {
         aspect: 16.0 / 9.0,
         width: 1280,
         height: 720,
-        time_s: 0.0,
         hour_of_day: 12.0,
         sun_toward_sky: Vec3::Y,
         moon_toward_sky: Vec3::NEG_Y,
@@ -76,8 +83,11 @@ fn dynamic_history_requires_consecutive_visible_frames() -> anyhow::Result<()> {
             w,
             &assets,
             SnapshotInput {
-                frame_index: n,
-                delta_time_s: 0.016,
+                time: engine_core::time::FrameTime {
+                    frame_id: n,
+                    history_epoch: if n >= 9 { 9 } else { 1 },
+                    ..Default::default()
+                },
                 camera: test_camera(),
                 prev_view_proj: Mat4::IDENTITY,
                 entity_skin_slices: &SkinSlices::default(),
@@ -101,6 +111,8 @@ fn dynamic_history_requires_consecutive_visible_frames() -> anyhow::Result<()> {
     w.despawn(id);
     assert_eq!(w.spawn(desc)?.index, id.index);
     assert_eq!(visible(&w, 8), Some(false));
+    assert_eq!(visible(&w, 9), Some(false)); // explicit cut on consecutive frames
+    assert_eq!(visible(&w, 10), Some(true));
     Ok(())
 }
 
@@ -134,8 +146,7 @@ fn skin_motion_reprojects_into_previous_jittered_frame_after_rebase() {
             world,
             &assets,
             SnapshotInput {
-                frame_index: tick,
-                delta_time_s: 1. / 60.,
+                time: test_time(tick),
                 camera: cam,
                 prev_view_proj: vp,
                 entity_skin_slices: &slices,
@@ -211,8 +222,7 @@ fn ecs_projection_replaces_cached_geometry_and_lights_without_aliasing() {
                 world,
                 &assets,
                 SnapshotInput {
-                    frame_index: 1,
-                    delta_time_s: 0.016,
+                    time: test_time(1),
                     camera: test_camera(),
                     prev_view_proj: Mat4::IDENTITY,
                     entity_skin_slices: &SkinSlices::default(),
@@ -346,8 +356,7 @@ fn bound_revisions_cut_only_affected_meshes_and_assembly_parts() -> anyhow::Resu
                 w,
                 &assets,
                 SnapshotInput {
-                    frame_index: i,
-                    delta_time_s: 1. / 60.,
+                    time: test_time(i),
                     camera: test_camera(),
                     prev_view_proj: Mat4::IDENTITY,
                     entity_skin_slices: &SkinSlices::default(),
@@ -425,8 +434,7 @@ fn static_pages_outlive_unload_and_track_overrides_per_world() -> anyhow::Result
             w,
             &assets,
             SnapshotInput {
-                frame_index: 1,
-                delta_time_s: 0.016,
+                time: test_time(1),
                 camera: test_camera(),
                 prev_view_proj: Mat4::IDENTITY,
                 entity_skin_slices: &SkinSlices::default(),
@@ -521,8 +529,7 @@ fn cached_blocks_rebase_and_invalidate_on_transform_asset_and_slot_reuse() {
             w,
             &assets,
             SnapshotInput {
-                frame_index: 1,
-                delta_time_s: 1. / 60.,
+                time: test_time(1),
                 camera: eye,
                 prev_view_proj: Mat4::IDENTITY,
                 entity_skin_slices: &SkinSlices::default(),
@@ -616,8 +623,7 @@ fn typed_skin_and_surface_columns_are_independent_of_parent_and_history() -> any
             world,
             &assets,
             SnapshotInput {
-                frame_index: 1,
-                delta_time_s: 0.,
+                time: test_time(1),
                 camera: test_camera(),
                 prev_view_proj: Mat4::IDENTITY,
                 entity_skin_slices: &SkinSlices::from([(root, (2, 2))]),
@@ -768,8 +774,7 @@ fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_
         &world,
         &assets,
         SnapshotInput {
-            frame_index: 1,
-            delta_time_s: 1.0 / 60.0,
+            time: test_time(1),
             camera: cam,
             prev_view_proj: Mat4::IDENTITY,
             entity_skin_slices: &SkinSlices::default(),
@@ -805,8 +810,7 @@ fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_
         &world,
         &assets,
         SnapshotInput {
-            frame_index: 2,
-            delta_time_s: 1. / 60.,
+            time: test_time(2),
             camera: test_camera(),
             prev_view_proj: Mat4::IDENTITY,
             entity_skin_slices: &SkinSlices::default(),

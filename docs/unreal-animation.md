@@ -44,6 +44,32 @@ rg -n 'UpdateGraph\(|EvaluateGraph\(' "$a\Graph\RigUnit_AnimNextRunAnimationGrap
 3. `CompleteParallelAnimationEvaluation` 4984 释放任务引用，检查动画实例、网格以及缓冲条件是否仍然匹配，再交换结果、做后处理并清上下文。若调试中突然换网格，尤其要看这道检查。
 4. `HandleExistingParallelEvaluationTask` 4999 是观察等待的入口。即便工作在线程池运行，游戏线程过早读取结果也可能把并行收益抵消。
 
+### 动手读一次跑步挥手
+
+假设角色一直在跑。收到打招呼指令后，上身抬手，脚步仍按原节奏下落。先想象把同一份跑步姿态复制两份。一份保留完整步态，另一份送进插槽，让 Montage 在此叠加或替换动作。最后对照每根骨骼的权重表，在两份姿态之间选择。这个例子是阅读传统动画蓝图的入门练习。
+
+```mermaid
+flowchart LR
+    A[跑步状态机] --> B[缓存跑步姿态]
+    B -->|基础姿态| D[Layered Blend per Bone]
+    B --> C[Slot 上身插槽]
+    M[挥手 Montage] --> C
+    C -->|混合层| D
+    D --> E[输出姿态]
+```
+
+先在动画蓝图和 Montage 里对照插槽名，参阅 [Epic 的动画插槽说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/animation-slots-in-unreal-engine)。在这个示例中，把混合层的分支根放在合适的脊柱骨上，脚和骨盆保留基础层。插槽名只决定把播放接到哪里。上身范围来自后面的逐骨混合。若手抬起时腿停住，先看插槽输出是否直接覆盖了整条基础路径。
+
+本地 `Engine/Source/Runtime/AnimGraphRuntime/Private/AnimNodes` 下有两份关键文件。
+
+1. `AnimNode_Slot.cpp` 第 50～86 行。记录 `SlotName`、`SlotNodeWeight` 和 `SourceWeight`。检查 `bAlwaysUpdateSourcePose`，即使当前不显示源姿态，也可能需要继续推进它的时钟，以便挥手结束后接上正确的步态。
+2. 同文件第 98～120 行。插槽权重极小时直接求源姿态。存在插槽贡献时，检查是否还要求源姿态，再进入 `SlotEvaluatePose`。这里能看到“本帧更新了该分支”和“本帧采样了该分支”的区别。
+3. `AnimNode_LayeredBoneBlend.cpp` 第 153～232 行跟踪子图权重、`CurrentBoneBlendWeights` 和根运动权重。第 247～331 行查看基础姿态、有效子姿态、旋转空间标记与 `BlendPosesPerBoneFilter`。分别选择脚踝、肩、手腕三个骨骼索引，观察它们实际选中的源和权重。
+
+练习时可先取一根手臂骨，基础层和挥手层的局部角度分别为 10° 和 70°。假设插槽已完全输出挥手、两侧绕同一轴、采用局部空间短弧混合且该骨最终权重为 0.5，预期约 40°。脚踝权重为零，仍取跑步姿态。如果局部结果正确但世界手腕点错了，沿胸、肩、肘往下核对父级旋转。开启网格空间旋转混合后要在对应空间比较。
+
+对应 Rust 时可以先看[一次共享子图的测试](../crates/engine-uaf/src/program/tests.rs)。同一走跑姿态一边直接使用，一边叠加上身动作，最后按 0.4 混合。断言只有一次采样和一次缓存命中。测试覆盖姿态复用，Montage 的插槽、组和通知仍是 UE 侧需单独研究的机制。
+
 ## 第二遍，用 UAF 跟踪两段动作的混合
 
 假设有两个 Sequence Player，A 站立、B 跑步，根为 Blend Two Way。先把 B 的权重设成 0，再调到 0.4，最后调到 1。以下是读源码时可以验证的预期，具体分支受节点设置和相关性阈值影响。

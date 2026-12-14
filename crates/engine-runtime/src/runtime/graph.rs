@@ -226,7 +226,15 @@ impl Default for WorldSystemGraph {
             S::new("PhysicsSimulation")
                 .after(&["PhysicalPose"])
                 .reads(&["PhysicsInput"])
-                .writes(&["NextPhysicsOutput"]),
+                // A debugger single step also joins the solver and publishes its state.
+                .writes(&[
+                    "NextPhysicsOutput",
+                    "PhysicsOutput",
+                    "Queries",
+                    "Impacts",
+                    "Transforms",
+                    "Display",
+                ]),
             Other,
             Engine(EngineRuntime::submit_physics),
         );
@@ -515,12 +523,12 @@ impl EngineRuntime {
                 }
                 Task::Components(Phase::FixedSimulation) => {
                     if self.systems.has_phase(Phase::FixedSimulation) {
-                        for _ in 0..self.fixed_clock.advance(ctx.dt) {
+                        for step_id in ctx.time.steps.ids() {
                             self.systems.run_phase(
                                 Phase::FixedSimulation,
                                 &mut self.world,
                                 SystemContext {
-                                    dt: FixedClock::STEP,
+                                    step_id: Some(step_id),
                                     ..ctx
                                 },
                                 &self.workers,
@@ -668,7 +676,10 @@ mod tests {
         .enumerate()
         {
             graph.add(spec, move |w, ctx, commands| {
-                assert_eq!(std::thread::current().id() == caller, ctx.frame == 2);
+                assert_eq!(
+                    std::thread::current().id() == caller,
+                    ctx.time.frame_id == 2
+                );
                 assert_eq!(w.query::<usize>().count(), 0);
                 commands.spawn(Default::default(), move |w, id| {
                     w.insert_component(id, index);
@@ -689,9 +700,10 @@ mod tests {
         let node = |n| desc.nodes.iter().find(|node| node.name == n).unwrap();
         assert_eq!(node("A").queue, "WorkerPool");
         assert_ne!(node("B").batch, node("consume A").batch);
+        let mut clock = EngineClock::default();
         let ctx = SystemContext {
-            frame: 1,
-            dt: 0.,
+            time: clock.advance(FrameInput::WARMUP),
+            step_id: None,
             simulation_origin: DVec3::ZERO,
         };
         graph.run_shared(pair, &mut world, ctx, &WorkerPool::new("scene-test", 2))?;
@@ -699,7 +711,10 @@ mod tests {
         graph.run_shared(
             pair,
             &mut local,
-            SystemContext { frame: 2, ..ctx },
+            SystemContext {
+                time: clock.advance(FrameInput::WARMUP),
+                ..ctx
+            },
             &WorkerPool::new("inline", 1),
         )?;
         let desc = graph.describe(&Schedule::default())?;

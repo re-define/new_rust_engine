@@ -15,6 +15,8 @@ pub mod input_keys {
     pub const KEY_SHIFT: u32 = 8;
     pub const KEY_CTRL: u32 = 9;
     pub const KEY_TOGGLE_TOUR: u32 = 10;
+    pub const KEY_PAUSE: u32 = 11;
+    pub const KEY_STEP: u32 = 12;
 }
 
 /// Lock-free input sample captured by `gpui` UI / OS thread and consumed by Game Thread.
@@ -85,7 +87,8 @@ pub struct ChunkInspectorSnapshot {
 /// Wait-free Triple-Buffered read-only telemetry snapshot consumed by `gpui` HUD & Inspector.
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
-    pub frame_index: u64,
+    pub time: crate::FrameTime,
+    pub query_stamp: Option<engine_physics::PhysicsStamp>,
     pub fps: f32,
     pub gt_ms: f32,
     pub rt_ms: f32,

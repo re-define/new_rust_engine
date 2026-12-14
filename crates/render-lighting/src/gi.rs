@@ -62,7 +62,7 @@ fn prepare(
     let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
     let (x, y) = (t.width.div_ceil(8), t.height.div_ceil(8));
     let names = ["GiHashA", "GiHashB"];
-    let ping = env.snapshot.frame_index as usize & 1;
+    let ping = env.snapshot.time.frame_id as usize & 1;
     let probe_bytes = u64::from(x) * u64::from(y) * 48;
     let probes = env.compute_buffer(rdg, "GiProbes", probe_bytes)?;
     let filter = if env.config.denoise_mode != DenoiseMode::Off {

@@ -118,9 +118,8 @@ pub struct PhysicsOutputBuffer {
     /// Double-buffered read-only spatial query snapshot (`ExternalStructuresQueue` pattern)
     /// consumed safely by Game Thread `MoverComponent` & `FootIkTrait` with zero locks!
     pub query_snapshot: Option<Arc<dyn PhysicsSceneQuery>>,
-    /// Exact fixed-step render interpolation factor `accumulator / fixed_dt` in `[0, 1)`.
-    pub interpolation_alpha: f32,
-    pub substeps_executed: u32,
+    /// Timestamp and interpolation pair belong to this result, even if the game is ahead.
+    pub stamp: PhysicsStamp,
     pub joint_count: u32,
     pub active_body_count: u32,
     pub sleeping_body_count: u32,
@@ -140,8 +139,7 @@ impl std::fmt::Debug for PhysicsOutputBuffer {
             .field("contacts", &self.contacts.len())
             .field("trigger_events", &self.trigger_events.len())
             .field("has_query_snapshot", &self.query_snapshot.is_some())
-            .field("interpolation_alpha", &self.interpolation_alpha)
-            .field("substeps_executed", &self.substeps_executed)
+            .field("stamp", &self.stamp)
             .field("active_body_count", &self.active_body_count)
             .field("sleeping_body_count", &self.sleeping_body_count)
             .field("physics_origin", &self.physics_origin)
@@ -151,6 +149,12 @@ impl std::fmt::Debug for PhysicsOutputBuffer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhysicsStamp {
+    pub submission_frame: u64,
+    pub steps: engine_core::time::StepPlan,
+}
+
 impl PhysicsOutputBuffer {
     /// Presentation only. Gameplay and scene queries read the current simulation state.
     pub fn display_pose(&self, index: usize) -> (DVec3, Quat) {
@@ -158,7 +162,7 @@ impl PhysicsOutputBuffer {
         let Some(&(previous, orientation)) = self.previous_dynamic.get(index) else {
             return (pos, rot);
         };
-        let alpha = self.interpolation_alpha.clamp(0., 1.);
+        let alpha = self.stamp.steps.alpha.clamp(0., 1.);
         (
             previous.lerp(pos, alpha as f64),
             orientation.slerp(rot, alpha),
@@ -166,6 +170,7 @@ impl PhysicsOutputBuffer {
     }
 
     pub fn clear(&mut self) {
+        self.stamp = PhysicsStamp::default();
         self.dynamic_transforms.clear();
         self.previous_dynamic.clear();
         self.angular_velocities.clear();
@@ -238,28 +243,6 @@ pub trait PhysicsSceneQuery: std::any::Any + Send + Sync {
         delta: Vec3,
         ignore: Option<EntityId>,
     ) -> Option<SweepHit>;
-}
-
-/// Both actor controllers and Rapier consume the same fixed-rate clock.
-/// Store the remainder in steps to keep fractional frames stable at high refresh rates.
-#[derive(Default)]
-pub struct SimulationClock {
-    remainder: f64,
-}
-
-impl SimulationClock {
-    pub const STEP: f32 = 1.0 / 60.0;
-
-    pub fn advance(&mut self, dt: f32) -> u32 {
-        self.remainder = (self.remainder + f64::from(dt.clamp(0., 0.05)) * 60.).min(4.);
-        let steps = (self.remainder + 1e-6).floor() as u32;
-        self.remainder = (self.remainder - f64::from(steps)).max(0.);
-        steps
-    }
-
-    pub fn alpha(&self) -> f32 {
-        self.remainder as f32
-    }
 }
 
 /// Pluggable physics backend interface (default: `RapierBackend`).

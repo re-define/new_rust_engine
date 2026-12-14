@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 383" role="img" aria-labelledby="title desc">
+  <title id="title">弯肘时，同一顶点的两个候选位置</title>
+  <desc id="desc">左图肩膀到肘 0.6 米，肘到手 0.4 米。右图肘旋转九十度，衣袖顶点从上臂和前臂分别得到 A 与 B，权重四分之一和四分之三的结果位于线段 AB 上。</desc>
+  <style>
+    text { fill:#17324b; font:20px "Segoe UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif }
+    .heading { font-size:23px; font-weight:600 }
+    .hint { fill:#496278; font-size:18px }
+    .rule { fill:none; stroke:#ccdae3; stroke-width:2 }
+    .guide { fill:none; stroke:#8398aa; stroke-width:2; stroke-dasharray:6 6 }
+    .teal { fill:#08786d }
+    .rust { fill:#ae441f }
+    .blue { fill:#2558a2 }
+    .a { fill:none; stroke:#08786d; stroke-width:4 }
+    .b { fill:none; stroke:#b64e26; stroke-width:4 }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="3.5" markerHeight="3.5" orient="auto"><path fill="#08786d" d="M0 0 10 5 0 10Z"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="3.5" markerHeight="3.5" orient="auto"><path fill="#b64e26" d="M0 0 10 5 0 10Z"/></marker>
+  </defs>
+  <rect width="960" height="383" fill="#f7fafc" rx="12"/>
+  <path class="rule" d="M458 20V360"/>
+  <text x="26" y="41" class="heading">绑定姿态</text>
+  <text x="483" y="41" class="heading">前臂绕肘弯曲 90°</text>
+  <g stroke="#ccdae3" stroke-width="52" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M66 228H406"/>
+    <path d="M526 228H730V92"/>
+  </g>
+  <g fill="none" stroke-width="10" stroke-linecap="round">
+    <path stroke="#08786d" d="M66 228H270M526 228H730"/>
+    <path stroke="#2558a2" d="M270 228H406M730 228V92"/>
+  </g>
+  <g fill="#fff" stroke="#17324b" stroke-width="3">
+    <circle cx="66" cy="228" r="10"/><circle cx="270" cy="228" r="10"/><circle cx="406" cy="228" r="10"/>
+    <circle cx="526" cy="228" r="10"/><circle cx="730" cy="228" r="10"/><circle cx="730" cy="92" r="10"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="66" y="279">肩</text><text x="270" y="279">肘</text><text x="406" y="279">手</text>
+    <text x="168" y="190" class="teal">上臂 0.6 m</text>
+    <text x="349" y="279" class="blue">0.4 m</text>
+    <text x="526" y="279">肩</text><text x="730" y="279">肘</text>
+  </g>
+  <circle cx="338" cy="228" r="7" fill="#b64e26" stroke="#fff" stroke-width="2"/>
+  <path class="guide" d="M338 217V119H215"/>
+  <text x="32" y="126">袖子顶点 P (0.8, 0)</text>
+  <text x="32" y="155" class="hint">距离肘部 0.2 m</text>
+  <path class="guide" d="M740 228H866M866 228A136 136 0 0 0 856 177M829 135A136 136 0 0 0 758 95"/>
+  <text x="693" y="98" text-anchor="end">手</text>
+  <path d="M798 228L730 160" stroke="#17324b" stroke-width="2.5"/>
+  <circle cx="798" cy="228" r="6" fill="#08786d"/><circle cx="730" cy="160" r="6" fill="#2558a2" stroke="#fff" stroke-width="2"/>
+  <circle cx="747" cy="177" r="7" fill="#b64e26" stroke="#fff" stroke-width="2"/>
+  <text x="797" y="262" class="teal">A (0.8, 0)</text>
+  <text x="687" y="165" text-anchor="end" class="blue">B (0.6, 0.2)</text>
+  <path class="b" d="M758 177H797" style="stroke-width:2"/>
+  <text x="805" y="168" class="rust">混合点</text>
+  <text x="29" y="340" class="hint">绑定时两根骨骼都把 P 放回原处</text>
+  <text x="483" y="340" class="rust">0.25 A + 0.75 B = (0.65, 0.15)</text>
+</svg>

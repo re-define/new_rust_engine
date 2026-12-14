@@ -3,7 +3,7 @@ use super::*;
 impl EngineRuntime {
     pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let camera = frame.camera;
-        let dt = frame.ctx.dt;
+        let dt = frame.ctx.dt();
         let anim = &mut self.animation;
         if self.assets.revision() != anim.revision {
             let (revision, delta) = self.assets.changes_since(anim.revision);
@@ -50,10 +50,9 @@ impl EngineRuntime {
         let palette_size = anim.palette_capacity;
         // Keep both foliage palettes at fixed offsets before character data.
         // Keep the actual wind pose, including the previous wind strength.
-        let foliage = self
-            .world
-            .has_foliage_entities()
-            .then(|| evaluate_foliage_wind_palettes(self.elapsed_s, camera.wind_strength));
+        let foliage = self.world.has_foliage_entities().then(|| {
+            evaluate_foliage_wind_palettes(frame.ctx.time.game_end_s as f32, camera.wind_strength)
+        });
         let foliage_size = foliage.as_ref().map_or(0, |m| m.len() * 2);
         let mut skin_matrices = self.extraction_cache.begin_frame(
             self.render_thread.take_buffers(),
@@ -62,11 +61,12 @@ impl EngineRuntime {
         let (foliage_skin_base, prev_foliage_skin_base) = if let Some(curr) = foliage {
             let curr_len = curr.len() as u32;
             skin_matrices.extend_from_slice(&curr);
-            let previous = if self.last_foliage_pose.len() == curr.len() {
-                &self.last_foliage_pose
-            } else {
-                &curr
-            };
+            let previous =
+                if !frame.ctx.time.resets_history() && self.last_foliage_pose.len() == curr.len() {
+                    &self.last_foliage_pose
+                } else {
+                    &curr
+                };
             skin_matrices.extend_from_slice(previous);
             self.last_foliage_pose = curr;
             (Some(0), Some(curr_len))
@@ -108,7 +108,10 @@ impl EngineRuntime {
             }
             // Pose cadence resets on state/clip changes. The last displayed
             // palette is still the source of vertex motion on those frames.
-            if !uaf.palette.is_empty() && uaf.palette.len() == rig.skeleton.joint_names.len() {
+            if !frame.ctx.time.resets_history()
+                && !uaf.palette.is_empty()
+                && uaf.palette.len() == rig.skeleton.joint_names.len()
+            {
                 let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
                 let previous = anim
                     .physical
@@ -183,7 +186,7 @@ impl EngineRuntime {
                 entity_skin_slices.insert(entity, slice);
                 // Dormant poses did not change. A first evaluation or a changed
                 // skeleton, however, has no compatible history for any of its parts.
-                if dormant {
+                if dormant || frame.ctx.time.resets_history() {
                     entity_prev_skin_slices.insert(entity, slice);
                 }
             }

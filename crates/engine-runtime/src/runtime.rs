@@ -13,6 +13,7 @@ use anyhow::Result;
 use engine_assets::{
     AssetRegistry, FOLIAGE_BONE_COUNT, SkeletonAsset, evaluate_foliage_wind_palettes,
 };
+use engine_core::time::{EngineClock, FrameInput, FrameTime, TimeMode};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_jobs::WorkerPool;
 use engine_mover::{MoverComponent, TrajectoryPrediction};
@@ -165,8 +166,7 @@ pub trait AgentBehavior: Send + Sync {
 pub struct AgentUpdate<'a> {
     pub mover: &'a MoverComponent,
     pub query: Option<&'a dyn engine_physics::PhysicsSceneQuery>,
-    pub elapsed_s: f32,
-    pub dt: f32,
+    pub time: FrameTime,
     pub impact: f32,
 }
 
@@ -204,8 +204,7 @@ impl NpcMoverSystem {
         workers: &WorkerPool,
         jobs: &mut [ControllerJob<'_>],
         query: Option<&dyn engine_physics::PhysicsSceneQuery>,
-        elapsed_s: f32,
-        dt: f32,
+        time: FrameTime,
     ) {
         // Only disjoint character state is mutable. Every job reads the same query snapshot.
         let run = |batch: &mut [ControllerJob<'_>]| {
@@ -215,11 +214,14 @@ impl NpcMoverSystem {
                 if job.reset {
                     mover.reset_frame();
                 }
+                if time.input.dt() == 0. {
+                    mover.events = Default::default();
+                    continue;
+                }
                 job.motion = controller.behavior.update(AgentUpdate {
                     mover,
                     query,
-                    elapsed_s,
-                    dt,
+                    time,
                     impact: job.impact_now,
                 });
                 if let Some(feet) = job.motion.teleport {
@@ -231,7 +233,7 @@ impl NpcMoverSystem {
                 if let Some(dash) = job.motion.dash.take() {
                     mover.queue_layered_move(Box::new(dash));
                 }
-                job.prediction = mover.simulate_frame(&job.motion.input, query, dt);
+                job.prediction = mover.simulate_frame(&job.motion.input, query, time.steps);
                 job.reset |= job.motion.teleport.is_some();
                 let pos = mover.state.position;
                 job.ground_offset = query
@@ -274,6 +276,8 @@ pub struct FrameTimings {
 }
 
 pub struct FrameOutcome {
+    pub time: FrameTime,
+    pub query_stamp: Option<engine_physics::PhysicsStamp>,
     pub timings: FrameTimings,
     pub metrics: RenderThreadMetrics,
     pub gt_ms: f32,
@@ -296,15 +300,12 @@ pub struct EngineRuntime {
     pub render_config: RenderConfig,
     /// Optional scene-authored dynamic prop respawn bounds (`None` = no automatic respawn).
     pub respawn_policy: Option<RespawnPolicy>,
-    pub frame_index: u64,
-    pub elapsed_s: f32,
+    clock: EngineClock,
     agent_ids: Vec<EntityId>,
     agents: simulation::AgentSets,
     pub systems: Schedule,
     pub world_graph: WorldSystemGraph,
-    submitted_physics: Option<u64>,
     contact_scratch: HashMap<EntityId, f32>,
-    fixed_clock: FixedClock,
     pub motion_bank: Option<Arc<MotionBank>>,
     pub shared_skeleton: Option<AssetHandle<SkeletonAsset>>,
     animation: AnimationScratch,
@@ -396,13 +397,10 @@ impl EngineRuntime {
                 ..Default::default()
             },
             respawn_policy: None,
-            frame_index: 0,
-            elapsed_s: 0.0,
+            clock: EngineClock::default(),
             agent_ids: Vec::new(),
             agents: Default::default(),
-            fixed_clock: FixedClock::default(),
             world_graph: WorldSystemGraph::default(),
-            submitted_physics: None,
             contact_scratch: Default::default(),
             systems: {
                 let mut systems = Schedule::default();
@@ -563,22 +561,25 @@ impl EngineRuntime {
             uaf: self.world.component(id)?,
         })
     }
+    pub fn frame_time(&self) -> FrameTime {
+        self.clock.current()
+    }
+
     /// Execute one full end-to-end engine tick across GT -> Physics -> Workers -> RT -> RHI!
     pub fn step_frame(
         &mut self,
         camera: CameraSnapshot,
-        dt: f32,
+        input: FrameInput,
         readback_rgba: bool,
         mut bridge: Option<&mut EngineBridgeEnd>,
         celestial_phase: &str,
     ) -> Result<FrameOutcome> {
         let gt_start = Instant::now();
         self.validate_systems()?;
-        self.frame_index += 1;
-        self.elapsed_s += dt;
+        let time = self.clock.advance(input);
         let ctx = SystemContext {
-            frame: self.frame_index,
-            dt,
+            time,
+            step_id: None,
             simulation_origin: self.simulation_origin.unwrap_or(camera.world_pos),
         };
         let mut frame = Frame::new(ctx, &camera);
@@ -587,6 +588,8 @@ impl EngineRuntime {
             timings,
             stream: stream_stats,
             active: active_npc_count,
+            contacts,
+            query_stamp,
             snapshot,
             ..
         } = frame;
@@ -612,7 +615,7 @@ impl EngineRuntime {
         if let Some(ref mut br) = bridge {
             // Refresh the full World Partition grid summary every 4 frames or on chunk transition
             if self.cached_chunk_summary.is_empty()
-                || self.frame_index.is_multiple_of(4)
+                || time.frame_id.is_multiple_of(4)
                 || stream_stats.chunks_loaded_this_frame > 0
                 || stream_stats.chunks_unloaded_this_frame > 0
             {
@@ -633,7 +636,8 @@ impl EngineRuntime {
             let slot = br.telemetry_tx.write_slot_mut();
             let frame_ms = self.smoothed_wall_ms.max(0.1);
             *slot = TelemetrySnapshot {
-                frame_index: self.frame_index,
+                time,
+                query_stamp,
                 fps: 1000.0 / frame_ms,
                 gt_ms,
                 rt_ms: metrics.rt_ms,
@@ -676,11 +680,13 @@ impl EngineRuntime {
         }
 
         Ok(FrameOutcome {
+            time,
+            query_stamp,
             timings,
             metrics,
             gt_ms,
             rgba8,
-            contacts_this_frame: self.last_physics_output.contacts.len(),
+            contacts_this_frame: contacts,
         })
     }
 
@@ -888,7 +894,12 @@ mod controller_tests {
                     output,
                 })
                 .collect();
-            NpcMoverSystem::run(&pool, &mut jobs, None, 1., 1. / 60.);
+            NpcMoverSystem::run(
+                &pool,
+                &mut jobs,
+                None,
+                EngineClock::default().advance(FrameInput::BENCHMARK),
+            );
             jobs.into_iter()
                 .map(|j| {
                     assert_eq!(j.output.reset, j.output.active);
@@ -905,32 +916,4 @@ mod controller_tests {
         assert_eq!(serial[5].2, None);
         assert_eq!(serial, simulate(true));
     }
-}
-
-// Gameplay fixed updates are independent of the asynchronous physics solver.
-#[derive(Default)]
-struct FixedClock {
-    remainder: f64,
-}
-impl FixedClock {
-    const STEP: f32 = 1. / 60.;
-    fn advance(&mut self, dt: f32) -> usize {
-        if !dt.is_finite() || dt <= 0. {
-            return 0;
-        }
-        self.remainder += f64::from(dt) * 60.;
-        let steps = self.remainder.floor();
-        self.remainder -= steps;
-        (steps as usize).min(4)
-    }
-}
-#[test]
-fn fixed_clock_preserves_fraction_and_limits_catchup() {
-    let mut c = FixedClock::default();
-    assert_eq!(c.advance(1. / 120.), 0);
-    assert_eq!(c.advance(1. / 120.), 1);
-    assert_eq!(c.advance(1. / 30.), 2);
-    assert_eq!(c.advance(2.), 4);
-    assert_eq!(c.advance(1. / 120.), 0);
-    assert_eq!(c.advance(f32::NAN), 0);
 }

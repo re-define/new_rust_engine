@@ -10,14 +10,13 @@ impl EngineRuntime {
         self.agents.tick_background(
             &mut self.world,
             &self.agent_ids,
-            self.elapsed_s,
-            frame.ctx.dt,
+            frame.ctx.time.game_end_s as f32,
+            frame.ctx.dt(),
         );
         Ok(())
     }
     pub(super) fn move_agents(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let camera = frame.camera;
-        let dt = frame.ctx.dt;
         let phys_in = &mut frame.physics;
         let anim = &mut self.animation;
         // Controllers and pose jobs consume the same activity decision as physics.
@@ -92,8 +91,7 @@ impl EngineRuntime {
             &self.workers,
             &mut jobs,
             phys_query.as_deref(),
-            self.elapsed_s,
-            dt,
+            frame.ctx.time,
         );
         // Release mutable column borrows before applying transforms in scene order.
         drop(jobs);
@@ -117,7 +115,28 @@ impl EngineRuntime {
             };
             let pos = mover.state.position;
             let rot = mover.state.orientation;
-            if !active {
+            if active {
+                active_npc_count += 1;
+                anim.children.clear();
+                anim.children.extend(self.world.children(id));
+                // Rebuild display overrides even when paused. The cache is transient.
+                if let Some((p, q)) = mover.display_pose(frame.ctx.time.steps.alpha) {
+                    let pose = (p, q * controller.mesh_root_rot);
+                    self.extraction_cache.display.insert(id, pose);
+                    for &child in &anim.children {
+                        self.extraction_cache.display.insert(child, pose);
+                    }
+                }
+            }
+            if !active || frame.ctx.dt() == 0. {
+                if frame.ctx.dt() == 0.
+                    && self
+                        .world
+                        .component::<UafInstance>(id)
+                        .is_some_and(|a| !a.palette.is_empty())
+                {
+                    continue;
+                }
                 anim.inputs.push(ActorInput {
                     index: npc_idx,
                     skeleton,
@@ -136,19 +155,15 @@ impl EngineRuntime {
                 });
                 continue;
             }
-            active_npc_count += 1;
             if let Some(feet) = motion.teleport {
                 // A discontinuity invalidates reprojection on the entire character.
                 self.extraction_cache.invalidate_motion(id);
-                for child in self.world.children(id) {
+                for &child in &anim.children {
                     self.extraction_cache.invalidate_motion(child);
                 }
                 phys_in.teleports.push((id, feet + mover.body_offset()));
             }
             let visual_rot = rot * controller.mesh_root_rot;
-            let display = mover
-                .display_pose()
-                .map(|(p, q)| (p, q * controller.mesh_root_rot));
             let body_offset = mover.body_offset();
 
             let first = anim.warps.len();
@@ -206,15 +221,7 @@ impl EngineRuntime {
                 self.agents.reduced();
             }
             self.world.set_world_transform(id, pos, visual_rot, None);
-            if let Some(pose) = display {
-                self.extraction_cache.display.insert(id, pose);
-            }
-            anim.children.clear();
-            anim.children.extend(self.world.children(id));
             for &child in &anim.children {
-                if let Some(pose) = display {
-                    self.extraction_cache.display.insert(child, pose);
-                }
                 self.world.set_world_transform(child, pos, visual_rot, None);
             }
             phys_in.kinematic_targets.push((id, pos + body_offset, rot));

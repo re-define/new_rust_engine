@@ -25,7 +25,7 @@ pub(crate) fn advance_motors(
     ctx: SystemContext,
     cmd: &mut Commands,
 ) {
-    motor.angle += motor.omega * ctx.dt;
+    motor.angle += motor.omega * ctx.dt();
     cmd.transform(id, motor.center, motor.rotation(), None);
 }
 

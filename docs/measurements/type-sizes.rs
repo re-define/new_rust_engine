@@ -14,6 +14,9 @@ fn main() {
         engine_core::EntityId,
         engine_core::EntityTags,
         engine_core::Transform,
+        engine_core::time::FrameInput,
+        engine_core::time::FrameTime,
+        engine_core::time::StepPlan,
         engine_core::BlockHeader
     );
     show!(
@@ -54,6 +57,7 @@ fn main() {
         engine_physics::PhysicsBodySpawn,
         engine_physics::PhysicsInputBuffer,
         engine_physics::PhysicsOutputBuffer,
+        engine_physics::PhysicsStamp,
         engine_physics::ContactEvent,
         engine_physics::JointLink,
         engine_physics::JointDrive

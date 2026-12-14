@@ -5,6 +5,7 @@ use crate::{
     packages::{self, StudioRun, StudioScene},
 };
 use anyhow::{Context, Result, ensure};
+use engine_runtime::FrameInput;
 use engine_runtime::GpuProfileMode;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -20,7 +21,7 @@ pub(super) fn run(
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets, run)?;
     let camera = scene.sample_camera(0.);
     engine.world.update_streaming(camera.0)?;
-    let dt = 1. / 60.;
+    let input = FrameInput::BENCHMARK;
     let profiler = engine.render_thread.gpu_profiler.clone();
     let mut selected_frame = None;
     for i in 1..=selected {
@@ -33,18 +34,17 @@ pub(super) fn run(
             &mut engine.world,
             engine.hour_override,
             engine.day_cycle_enabled,
-            dt,
+            input,
         );
         let cam = make_camera(
             scene.camera(),
             camera,
             run.size,
             run.size,
-            engine.elapsed_s,
             &sky,
             jitter(i - 1, run.size[0], run.size[1]),
         );
-        let out = engine.step_frame(cam, dt, false, None, sky.phase)?;
+        let out = engine.step_frame(cam, input, false, None, sky.phase)?;
         if i == selected {
             selected_frame = Some(out);
         }
@@ -57,13 +57,13 @@ pub(super) fn run(
         .as_ref()
         .context("missing render system capture")?;
     ensure!(
-        render.frame_index == engine.frame_index,
+        render.frame_index == engine.frame_time().frame_id,
         "world and render captures differ"
     );
     let frame = profiler
         .drain()
         .into_iter()
-        .find(|f| f.frame_index == engine.frame_index)
+        .find(|f| f.frame_index == engine.frame_time().frame_id)
         .context("missing GPU profile for system graph capture")?;
     profiler.set_interval(0);
     let world = engine.world_system_graph()?;
@@ -72,6 +72,11 @@ pub(super) fn run(
         "scene":scene.label(),"frame_index":frame.frame_index,
         "device": engine.render_thread.device_name,"viewport":run.size,"npcs":engine.agent_ids().len(),
         "entities":engine.world.last_streaming_stats.total_entities,
+        "time":{"game_end_s":out.time.game_end_s, "steps":out.time.steps.count,
+            "last_step":out.time.steps.last_step,"alpha":out.time.steps.alpha,
+            "dropped_s":out.time.input.dropped_s(),
+            "query_frame":out.query_stamp.map(|s|s.submission_frame),
+            "query_step":out.query_stamp.map(|s|s.steps.last_step)},
         "component_pages":{"runtime":pages.runtime_pages,"cells":pages.cell_pages,
             "cached":pages.cached_pages,"active_rows":pages.active,"rows":pages.rows},
         "gt_ms":out.gt_ms,"rt_ms":out.metrics.rt_ms,
@@ -117,7 +122,7 @@ pub(super) fn run(
     fs::write(dir.join("systems.html"), page)?;
     println!(
         "Frame {} | {} world systems | {} render systems | {} live GPU systems | {} batches | {}",
-        engine.frame_index,
+        engine.frame_time().frame_id,
         world.nodes.len(),
         render.systems.nodes.len(),
         report.executed_passes,

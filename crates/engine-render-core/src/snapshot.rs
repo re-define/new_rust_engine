@@ -395,7 +395,6 @@ pub struct CameraSnapshot {
     pub aspect: f32,
     pub width: u32,
     pub height: u32,
-    pub time_s: f32,
     pub hour_of_day: f32,
     pub sun_toward_sky: Vec3,
     pub moon_toward_sky: Vec3,
@@ -584,8 +583,7 @@ pub use columns::{
 /// Completely immutable, zero-entity-pointer RenderSnapshot handed from Game Thread -> Render Thread.
 #[derive(Clone)]
 pub struct RenderSnapshot {
-    pub frame_index: u64,
-    pub delta_time_s: f32,
+    pub time: engine_core::time::FrameTime,
     pub camera: CameraSnapshot,
     pub prev_view_proj: Mat4,
     pub selected_entity: Option<EntityId>,

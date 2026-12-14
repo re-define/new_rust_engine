@@ -2,6 +2,9 @@ type,bytes,alignment
 engine_core::EntityId,8,4
 engine_core::EntityTags,16,16
 engine_core::Transform,48,4
+engine_core::time::FrameInput,32,8
+engine_core::time::FrameTime,72,8
+engine_core::time::StepPlan,16,8
 engine_core::BlockHeader,64,64
 engine_world::EntityLocation,40,4
 engine_world::EntityRowData,96,16
@@ -33,7 +36,8 @@ engine_uaf::PhysicsAnimFeedback,80,4
 engine_uaf::EvaluationStats,64,8
 engine_physics::PhysicsBodySpawn,144,16
 engine_physics::PhysicsInputBuffer,296,8
-engine_physics::PhysicsOutputBuffer,208,8
+engine_physics::PhysicsOutputBuffer,224,8
+engine_physics::PhysicsStamp,24,8
 engine_physics::ContactEvent,56,8
 engine_physics::JointLink,40,4
 engine_physics::JointDrive,32,16
@@ -52,4 +56,4 @@ engine_render_core::GpuVertex,24,4
 engine_render_core::GpuSkinVertex,8,4
 engine_render_core::GpuMeshTableEntry,40,8
 engine_render_core::GpuFeedbackPacket,128,4
-engine_render_core::RenderSnapshot,496,16
+engine_render_core::RenderSnapshot,544,16

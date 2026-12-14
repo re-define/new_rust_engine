@@ -43,7 +43,7 @@ impl GpuSceneCache {
         slot: usize,
         snapshot: &RenderSnapshot,
     ) -> Result<()> {
-        if snapshot.frame_index >= MAX_FRAMES_IN_FLIGHT as u64 {
+        if snapshot.time.frame_id >= MAX_FRAMES_IN_FLIGHT as u64 {
             if let Ok(bytes) = self.frame_bufs[slot].feedback_readback_buf.read_mapped()
                 && bytes.len() >= std::mem::size_of::<GpuFeedbackPacket>()
             {
@@ -477,13 +477,14 @@ impl GpuSceneCache {
         let light_count = self.active_light_count;
 
         let direction = (cam.target - cam.world_pos).as_vec3().normalize_or_zero();
-        let camera_cut = snapshot.frame_index <= 1
+        let camera_cut = snapshot.time.resets_history()
+            || snapshot.time.frame_id <= 1
             || direction.dot(self.last_view_direction) < 0.7
-            || snapshot.frame_index != self.last_frame_index.wrapping_add(1)
+            || snapshot.time.frame_id != self.last_frame_index.wrapping_add(1)
             || (cam_wp - self.last_cam_world_pos).length() > 25.0;
         self.last_view_direction = direction;
         self.last_cam_world_pos = cam_wp;
-        self.last_frame_index = snapshot.frame_index;
+        self.last_frame_index = snapshot.time.frame_id;
         let camera_flags = if camera_cut {
             CAMERA_FLAG_RESET_HISTORY
         } else {
@@ -513,7 +514,7 @@ impl GpuSceneCache {
                 cam.world_pos.x as f32,
                 cam.world_pos.y as f32,
                 cam.world_pos.z as f32,
-                cam.time_s,
+                snapshot.time.game_end_s as f32,
             ],
             sun_dir_and_hour: [
                 cam.sun_toward_sky.x,
@@ -532,7 +533,7 @@ impl GpuSceneCache {
                 self.targets.width,
                 self.targets.height,
                 light_count,
-                snapshot.frame_index as u32,
+                snapshot.time.frame_id as u32,
             ],
             jitter_and_flags: [
                 cam.jitter_ndc[0],
@@ -561,7 +562,7 @@ impl GpuSceneCache {
             assembly_transforms_bda: self.assembly_transforms_buf.device_address,
         };
 
-        let mut gpu_vsm = cam.build_vsm_frame(snapshot.frame_index);
+        let mut gpu_vsm = cam.build_vsm_frame(snapshot.time.frame_id);
         for level in &mut gpu_vsm.levels {
             level[3] ^= shadow_scale.to_bits() as i32;
         }
@@ -576,9 +577,8 @@ impl GpuSceneCache {
         ws.weather_and_globals[3] = if camera_cut {
             0.0
         } else {
-            cam.time_s - self.last_render_time_s
+            snapshot.time.input.dt()
         };
-        self.last_render_time_s = cam.time_s;
         let fb = &mut self.frame_bufs[slot];
         fb.world_surface_buf
             .write_mapped(0, bytemuck::bytes_of(&ws))?;

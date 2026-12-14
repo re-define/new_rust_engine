@@ -4,7 +4,7 @@
 
 ## 输入与输出
 
-`SceneClock` 是 Studio 与场景共用的时钟。它保存时刻、周期、录制时长换算与审计镜头，输出 `CelestialFrame`。太阳和补光实体由具体场景拥有。
+`SceneClock` 读取引擎的 `FrameInput` 并用双精度累计场景小时数。它保存时刻、周期、录制时长换算与审计镜头，输出 `CelestialFrame`。太阳和补光实体由具体场景拥有。
 
 ## 执行顺序
 

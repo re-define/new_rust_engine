@@ -92,4 +92,4 @@ foreach ($case in @(@('highpass','vsm',36),@('greenreach','auto',384))) {
 
 ## 实验四，核对类型尺寸
 
-[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测 54 个公开类型，命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节。探针没有追踪堆分配。若版本发生变化，应同时保留工具链、目标平台和代码提交，再按对象数及容量重算。
+[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测 58 个公开类型。类型表已按统一时钟版本更新，前三组实验保留原始基准。命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节。探针没有追踪堆分配。若版本发生变化，应同时保留工具链、目标平台和代码提交，再按对象数及容量重算。

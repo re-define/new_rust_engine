@@ -11,10 +11,11 @@ pub(super) struct Frame<'a> {
     pub(super) stream: StreamingStats,
     pub(super) physics: PhysicsInputBuffer,
     pub(super) active: u32,
+    pub(super) contacts: usize,
+    pub(super) query_stamp: Option<engine_physics::PhysicsStamp>,
     pub(super) skins: Vec<Mat4>,
     pub(super) foliage: (Option<u32>, Option<u32>),
     pub(super) snapshot: Option<RenderSnapshot>,
-    pub(super) query_source: Option<u64>,
 }
 impl<'a> Frame<'a> {
     pub(super) fn new(ctx: SystemContext, camera: &'a CameraSnapshot) -> Self {
@@ -28,28 +29,30 @@ impl<'a> Frame<'a> {
                 ..Default::default()
             },
             active: 0,
+            contacts: 0,
+            query_stamp: None,
             skins: vec![],
             foliage: (None, None),
             snapshot: None,
-            query_source: None,
         }
     }
 }
 impl EngineRuntime {
     pub(super) fn stream_world(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let ctx = frame.ctx;
-        let dt = ctx.dt;
+        let dt = ctx.time.input.view_dt();
         let camera = frame.camera;
         let cam_pos = ctx.simulation_origin;
         let cfg = self.world.config();
         let view = camera.world_pos;
         let delta = view - self.prev_camera_world_pos;
-        let lead = if self.frame_index > 1 && delta.length() < cfg.chunk_size_m as f64 {
-            (delta * f64::from(cfg.lookahead_s / dt.max(0.001)))
-                .clamp_length_max(cfg.chunk_size_m as f64)
-        } else {
-            DVec3::ZERO
-        };
+        let lead =
+            if !ctx.time.resets_history() && dt > 0. && delta.length() < cfg.chunk_size_m as f64 {
+                (delta * f64::from(cfg.lookahead_s / dt.max(0.001)))
+                    .clamp_length_max(cfg.chunk_size_m as f64)
+            } else {
+                DVec3::ZERO
+            };
         let sources = engine_world::StreamSources {
             simulation: cam_pos,
             view,
@@ -75,13 +78,12 @@ impl EngineRuntime {
     }
     pub(super) fn extract_render_snapshot(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let camera = frame.camera;
-        let dt = frame.ctx.dt;
         let (foliage_skin_base, prev_foliage_skin_base) = frame.foliage;
         let entity_skin_slices = &self.animation.current;
         let entity_prev_skin_slices = &self.animation.previous;
         let skin_matrices = std::mem::take(&mut frame.skins);
         let cur_vp_unjittered = camera.proj_matrix_unjittered() * camera.view_matrix();
-        let prev_vp = if self.frame_index == 1 {
+        let prev_vp = if frame.ctx.time.resets_history() {
             cur_vp_unjittered
         } else {
             let cam_delta = (camera.world_pos - self.prev_camera_world_pos).as_vec3();
@@ -91,8 +93,7 @@ impl EngineRuntime {
             &self.world,
             &self.assets,
             SnapshotInput {
-                frame_index: self.frame_index,
-                delta_time_s: dt,
+                time: frame.ctx.time,
                 camera: camera.clone(),
                 prev_view_proj: prev_vp,
                 entity_skin_slices,

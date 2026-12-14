@@ -106,8 +106,7 @@ struct StaticBlock {
 
 /// Only the frame-specific inputs. The cache owns projection and previous transforms.
 pub struct SnapshotInput<'a> {
-    pub frame_index: u64,
-    pub delta_time_s: f32,
+    pub time: engine_core::time::FrameTime,
     pub camera: CameraSnapshot,
     pub prev_view_proj: Mat4,
     pub entity_skin_slices: &'a SkinSlices,
@@ -126,8 +125,7 @@ impl ExtractionCache {
         input: SnapshotInput<'_>,
     ) -> RenderSnapshot {
         let SnapshotInput {
-            frame_index,
-            delta_time_s,
+            time,
             camera,
             prev_view_proj,
             entity_skin_slices,
@@ -137,8 +135,10 @@ impl ExtractionCache {
             skin_matrices,
             selected_entity,
         } = input;
+        let frame_index = time.frame_id;
         let render = &mut self.render_world;
-        if (render.source != 0 && render.source != world.world_id())
+        if time.resets_history()
+            || (render.source != 0 && render.source != world.world_id())
             || self
                 .last_frame
                 .is_some_and(|prev| frame_index != prev.wrapping_add(1))
@@ -373,8 +373,7 @@ impl ExtractionCache {
         let (lights, light_entities, primary_shadow_light_idx) =
             self.project_lights(world, &camera);
         RenderSnapshot {
-            frame_index,
-            delta_time_s,
+            time,
             camera,
             prev_view_proj,
             scene: RenderScene {

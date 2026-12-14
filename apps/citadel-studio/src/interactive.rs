@@ -3,7 +3,11 @@ use crate::{
     packages::{self, StudioScene},
 };
 use anyhow::Result;
-use engine_runtime::{EngineRuntime, camera::CameraController, telemetry::create_ui_bridge};
+use engine_runtime::{
+    EngineRuntime, FrameInput, InputEvent,
+    camera::CameraController,
+    telemetry::{create_ui_bridge, input_keys},
+};
 use std::{path::PathBuf, time::Instant};
 
 struct SendSurfaceHandles {
@@ -32,7 +36,7 @@ pub(super) fn run_interactive_studio(
                 return;
             };
             let (mut engine, mut clock) = match scene.load(
-                packages::config(&assets_root,run), &assets_root, npcs,
+                packages::config(&assets_root, run), &assets_root, npcs,
                 |cfg| EngineRuntime::new_with_surface(cfg, handles.window, handles.display),
             ) {
                 Ok(result) => result,
@@ -47,36 +51,47 @@ pub(super) fn run_interactive_studio(
                 return;
             }
             println!(
-                "[Studio] Interactive Vulkan 1.3 Swapchain active | GPU: {} | Scene: {} | Entities: {} | NPCs: {} (WASD+Drag Free-Fly | F: Toggle Tour)",
+                "[Studio] Interactive Vulkan 1.3 Swapchain active | GPU: {} | Scene: {} | Entities: {} | NPCs: {} (WASD+Drag Free-Fly | F: Tour | P: Pause | N: Step)",
                 engine.render_thread.device_name,
                 scene.label(),
                 engine.world.last_streaming_stats.total_entities,
                 engine.agent_ids().len(),
             );
             let mut controller = CameraController::new((init_eye, init_target), scene.camera().fly_speed);
-            let mut frame_idx = 0u32;
+            let mut paused = false;
             let mut previous = None;
             while engine.drain_ui_commands(&mut engine_bridge) {
                 let now = Instant::now();
-                let dt = previous.replace(now).map_or(1.0 / 60.0, |last| {
-                    now.duration_since(last).as_secs_f32().clamp(0.0001, 0.05)
-                });
+                let elapsed = previous.replace(now)
+                    .map_or(FrameInput::BENCHMARK.game_s(), |last| now.duration_since(last).as_secs_f64());
+                let mut single_step = false;
                 for event in engine_bridge.input_rx.try_iter() {
-                    controller.input(event);
+                    match event {
+                        InputEvent::KeyState {code: input_keys::KEY_PAUSE, pressed: true} => paused = !paused,
+                        InputEvent::KeyState {code: input_keys::KEY_STEP, pressed: true} => {
+                            paused = true;
+                            single_step = true;
+                        }
+                        other => controller.input(other),
+                    }
                 }
-                let (eye, target) = controller.step(dt, scene.camera().tour_seconds, |t| scene.sample_camera(t));
+                let input = if single_step {
+                    FrameInput::SINGLE_STEP
+                } else {
+                    FrameInput::interactive(elapsed, if paused { 0. } else { 1. })
+                };
+                let view = controller.step(input.view_dt(), scene.camera().tour_seconds, |t| scene.sample_camera(t));
                 engine.tour_enabled = controller.touring();
                 engine.camera_fly_speed = controller.speed();
 
-                let cel = clock.publish_daylight(&mut engine.world, engine.hour_override, engine.day_cycle_enabled, dt);
-                let offset = jitter(frame_idx,width,height);
-                frame_idx = frame_idx.wrapping_add(1);
-                let cam = make_camera(scene.camera(),(eye,target),[width,height],engine.viewport_extent,
-                    engine.elapsed_s,
-                    &cel,
-                    offset,
+                let cel = clock.publish_daylight(
+                    &mut engine.world, engine.hour_override, engine.day_cycle_enabled, input,
                 );
-                if let Err(e) = engine.step_frame(cam, dt, false, Some(&mut engine_bridge), cel.phase) {
+                let offset = jitter(engine.frame_time().frame_id as u32, width, height);
+                let cam = make_camera(
+                    scene.camera(), view, run.size, engine.viewport_extent, &cel, offset,
+                );
+                if let Err(e) = engine.step_frame(cam, input, false, Some(&mut engine_bridge), cel.phase) {
                     eprintln!("step_frame error: {e:#}");
                     break;
                 }

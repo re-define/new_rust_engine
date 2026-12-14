@@ -1,15 +1,16 @@
 use crate::backend::{PhysicsBackend, PhysicsInputBuffer, PhysicsOutputBuffer};
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, bounded};
+use engine_core::time::{FIXED_DT, FrameTime};
 use std::thread::{self, JoinHandle};
 
 struct Step {
     inputs: PhysicsInputBuffer,
-    dt: f32,
+    time: FrameTime,
     recycled_out: Option<PhysicsOutputBuffer>,
 }
 
-/// Dedicated asynchronous Physics Thread using strict deterministic fixed-step accumulation,
+/// Dedicated asynchronous Physics Thread using the runtime’s sealed step plan,
 /// recycled double-buffered Input/Output exchange, and lock-free `Arc<dyn PhysicsSceneQuery>` publishing.
 pub struct PhysicsThread {
     tx: Option<Sender<Step>>,
@@ -27,20 +28,19 @@ impl PhysicsThread {
         let join = thread::Builder::new()
             .name("engine-physics-thread".into())
             .spawn(move || {
-                use crate::SimulationClock;
-                let mut clock = SimulationClock::default();
                 while let Ok(Step {
                     inputs,
-                    dt,
+                    time,
                     recycled_out,
                 }) = cmd_rx.recv()
                 {
-                    let substeps = clock.advance(dt);
-                    backend.advance(&inputs, SimulationClock::STEP, substeps);
+                    backend.advance(&inputs, FIXED_DT, time.steps.count);
                     let mut out = recycled_out.unwrap_or_default();
                     backend.write_outputs(&mut out);
-                    out.substeps_executed = substeps;
-                    out.interpolation_alpha = clock.alpha();
+                    out.stamp = crate::PhysicsStamp {
+                        submission_frame: time.frame_id,
+                        steps: time.steps,
+                    };
                     if out_tx.send(out).is_err() {
                         break;
                     }
@@ -64,7 +64,7 @@ impl PhysicsThread {
         self.recycled_out = Some(buf);
     }
 
-    pub fn submit_step(&mut self, inputs: PhysicsInputBuffer, dt: f32) -> Result<()> {
+    pub fn submit_step(&mut self, inputs: PhysicsInputBuffer, time: FrameTime) -> Result<()> {
         anyhow::ensure!(
             !self.in_flight,
             "collect the previous physics step before submitting another"
@@ -75,19 +75,19 @@ impl PhysicsThread {
             .expect("active physics thread")
             .send(Step {
                 inputs,
-                dt,
+                time,
                 recycled_out,
             })?;
         self.in_flight = true;
         Ok(())
     }
 
-    pub fn collect_previous_output(&mut self) -> Option<PhysicsOutputBuffer> {
+    pub fn collect_previous_output(&mut self) -> Result<Option<PhysicsOutputBuffer>> {
         if !self.in_flight {
-            return None;
+            return Ok(None);
         }
         self.in_flight = false;
-        self.rx.recv().ok()
+        Ok(Some(self.rx.recv()?))
     }
 }
 
@@ -106,11 +106,15 @@ mod tests {
     use crate::backend::{BodyKind, PhysicsBodySpawn};
     use crate::rapier_backend::RapierBackend;
     use engine_assets::ColliderShape;
-    use engine_core::EntityId;
+    use engine_core::{
+        EntityId,
+        time::{EngineClock, FrameInput},
+    };
     use glam::{DVec3, Quat, Vec3};
 
     #[test]
     fn recycled_query_refits_exclusive_buffers_and_preserves_pinned_readers() {
+        let mut clock = EngineClock::default();
         let mut physics = PhysicsThread::spawn(RapierBackend::new()).unwrap();
         let mut input = PhysicsInputBuffer::default();
         let actor = EntityId::new(3, 4);
@@ -126,16 +130,22 @@ mod tests {
             linear_velocity: Vec3::X * 6.,
             angular_velocity: Vec3::Y,
         });
-        physics.submit_step(input, 0.).unwrap();
-        let first = physics.collect_previous_output().unwrap();
+        physics
+            .submit_step(input, clock.advance(FrameInput::WARMUP))
+            .unwrap();
+        let first = physics.collect_previous_output().unwrap().unwrap();
         let pinned = first.query_snapshot.clone().unwrap();
         physics.recycle_output(first);
-        physics.submit_step(Default::default(), 1. / 60.).unwrap();
-        let second = physics.collect_previous_output().unwrap();
+        physics
+            .submit_step(Default::default(), clock.advance(FrameInput::BENCHMARK))
+            .unwrap();
+        let second = physics.collect_previous_output().unwrap().unwrap();
         assert_eq!(second.refitted_colliders, None);
         physics.recycle_output(second);
-        physics.submit_step(Default::default(), 1. / 60.).unwrap();
-        let third = physics.collect_previous_output().unwrap();
+        physics
+            .submit_step(Default::default(), clock.advance(FrameInput::BENCHMARK))
+            .unwrap();
+        let third = physics.collect_previous_output().unwrap().unwrap();
         assert_eq!(third.refitted_colliders, Some(1));
         let q = third.query_snapshot.unwrap();
         let start = -DVec3::X;
@@ -155,6 +165,7 @@ mod tests {
 
     #[test]
     fn interpolation_uses_final_substep_and_resets_on_teleport() {
+        let mut clock = EngineClock::default();
         let mut phys = PhysicsThread::spawn(RapierBackend::new()).unwrap();
         let actor = EntityId::new(88, 1);
         let mut input = PhysicsInputBuffer::default();
@@ -170,10 +181,16 @@ mod tests {
             linear_velocity: Vec3::X * 6.,
             angular_velocity: Vec3::Y,
         });
-        phys.submit_step(input, 2.5 / 60.).unwrap();
-        assert!(phys.submit_step(PhysicsInputBuffer::default(), 0.).is_err());
-        let out = phys.collect_previous_output().unwrap();
-        assert_eq!(out.substeps_executed, 2);
+        phys.submit_step(input, clock.advance(FrameInput::offline(24).unwrap()))
+            .unwrap();
+        assert!(
+            phys.submit_step(PhysicsInputBuffer::default(), clock.current())
+                .is_err()
+        );
+        let out = phys.collect_previous_output().unwrap().unwrap();
+        assert_eq!(out.stamp.steps, clock.current().steps);
+        assert_eq!(out.stamp.submission_frame, 1);
+        assert_eq!(out.stamp.steps.count, 2);
         let current = out.dynamic_transforms[0].1;
         let previous = out.previous_dynamic[0].0;
         assert!(previous.x > 0.09 && previous.x < 0.11);
@@ -182,8 +199,11 @@ mod tests {
         let reset = DVec3::X * 1024.;
         input.viewer_origin = Some(reset);
         input.teleports.push((actor, reset));
-        phys.submit_step(input, 0.).unwrap();
-        let new = phys.collect_previous_output().unwrap();
+        phys.submit_step(input, clock.advance(FrameInput::WARMUP))
+            .unwrap();
+        let new = phys.collect_previous_output().unwrap().unwrap();
+        assert_eq!(new.stamp.submission_frame, 2);
+        assert_eq!(new.stamp.steps.last_step, 2);
         assert_eq!(new.display_pose(0).0, reset);
         assert!(!std::sync::Arc::ptr_eq(
             out.query_snapshot.as_ref().unwrap(),
@@ -200,6 +220,7 @@ mod tests {
 
     #[test]
     fn rapier_double_buffered_fall_and_spring_bounce() {
+        let mut clock = EngineClock::default();
         let mut phys = PhysicsThread::spawn(RapierBackend::new()).unwrap();
         let floor = EntityId::new(1, 1);
         let ball = EntityId::new(2, 1);
@@ -246,8 +267,9 @@ mod tests {
             } else {
                 PhysicsInputBuffer::default()
             };
-            phys.submit_step(step_in, 1.0 / 60.0).unwrap();
-            let out = phys.collect_previous_output().unwrap();
+            phys.submit_step(step_in, clock.advance(FrameInput::BENCHMARK))
+                .unwrap();
+            let out = phys.collect_previous_output().unwrap().unwrap();
             if frame == 1
                 && let Some(ref q) = out.query_snapshot
                 && let Some(hit) = q.raycast_down(DVec3::new(0.0, 5.0, 0.0), 10.0, Some(ball))
@@ -270,10 +292,13 @@ mod tests {
             if !out.trigger_events.is_empty() {
                 saw_trigger_event = true;
                 // A fast render frame without a physics step must not replay contacts.
-                phys.submit_step(PhysicsInputBuffer::default(), 0.0)
-                    .unwrap();
-                let idle = phys.collect_previous_output().unwrap();
-                assert_eq!(idle.substeps_executed, 0);
+                phys.submit_step(
+                    PhysicsInputBuffer::default(),
+                    clock.advance(FrameInput::WARMUP),
+                )
+                .unwrap();
+                let idle = phys.collect_previous_output().unwrap().unwrap();
+                assert_eq!(idle.stamp.steps.count, 0);
                 assert!(idle.trigger_events.is_empty() && idle.contacts.is_empty());
                 assert_eq!(idle.step_ms, 0.0);
                 assert_eq!(idle.query_clone_ms, 0.0);

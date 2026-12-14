@@ -60,7 +60,7 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
     engine.register_physics_body(ballast);
     let phase = engine
         .systems()
-        .add_write::<Beacon>(|_, phase, ctx, _| phase.0 += ctx.dt * 2.88);
+        .add_write::<Beacon>(|_, phase, ctx, _| phase.0 += ctx.dt() * 2.88);
     engine.systems().set_name(phase, "BeaconPhase");
     let bar = reg.insert_named("Bronze strut", primitives::unit_cube()).id;
     let trim = paint(&reg, "Patinated frame", [0.13, 0.082, 0.045, 1.], 0.73);

@@ -15,6 +15,7 @@ pub use simulation::{AgentActivity, AgentCounts, AgentPart, AgentPolicy};
 pub mod telemetry;
 
 pub use engine_core::system_graph::SystemSpec;
+pub use engine_core::time::{FrameInput, FrameTime, TimeMode};
 pub use engine_rhi_vulkan::{
     GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue,
 };

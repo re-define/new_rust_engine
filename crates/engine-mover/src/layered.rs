@@ -112,7 +112,9 @@ mod tests {
             sprint_down: true,
             ..Default::default()
         };
-        let pred = mover.simulate_step(&input, None, 1.0 / 60.0);
+        use engine_core::time::{EngineClock, FrameInput};
+        let mut clock = EngineClock::default();
+        let pred = mover.simulate_frame(&input, None, clock.advance(FrameInput::BENCHMARK).steps);
         assert!(pred.desired_speed > 5.0);
         assert!(mover.state.position.z > 0.0);
 
@@ -121,7 +123,11 @@ mod tests {
             speed: 12.0,
             remaining_s: 0.1,
         }));
-        mover.simulate_step(&MoverInputCmd::default(), None, 1.0 / 60.0);
+        mover.simulate_frame(
+            &MoverInputCmd::default(),
+            None,
+            clock.advance(FrameInput::BENCHMARK).steps,
+        );
         assert!(mover.state.position.x > 0.15);
     }
 }

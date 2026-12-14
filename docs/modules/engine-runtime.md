@@ -2,7 +2,7 @@
 
 [运行手册索引](../modules.md) · [包清单](../../crates/engine-runtime/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
-[系统依赖与性能评审](../ecs-review.md) · [帧时间、步号与时钟方案](../engine-time.md)
+[系统依赖与性能评审](../ecs-review.md) · [帧时间与固定步号](../engine-time.md)
 
 ## 输入与输出
 
@@ -30,17 +30,17 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | `PreStreaming` | 计算预测视点和分区目标前，可增改额外模拟中心。 |
 | `StreamingCommit` | 本次分区提交完成后，新加载的实体已经可见。 |
 | `PreSimulation` | 场景系统的默认阶段。旋转电机和 Highpass 信标在这里运行。 |
-| `FixedSimulation` | 每帧按累积时间执行 0 至 4 次，每步 1/60 秒并各自提交。随后统一更新角色活动和物理绑定，再运行 Mover。 |
+| `FixedSimulation` | 遍历 `ctx.time.steps.ids()`，每步 1/60 秒并各自提交。随后统一更新角色活动和物理绑定，再运行 Mover。 |
 | `Animation` | Mover 写回后、构建蒙皮调色板和求值 UAF 前。此时本帧物理绑定已完成。 |
 | `LateTransform` | 骨骼、物理姿态和挂点写回后，处理当帧脏迁移前。 |
 | `RenderExtraction` | 已发出物理输入，尚未提取快照。适合写渲染覆盖。 |
 | `EndFrame` | 快照已封装，交给渲染线程前。这里的世界修改最早影响下一帧画面。 |
 
-`FixedClock` 仅对已注册的固定步玩法系统累积，保留不足一步的时间，长帧超过四步的整步积压丢弃。同一帧的多步共享帧号。Rapier 仍按原异步输入和求解节奏工作。阶段之间的直接写入及已提交命令可见，晚于物理绑定的增删在下一轮绑定时生效。调度图注册后可先调用 `validate()`。跨阶段反向依赖与环会返回错误。
+`EngineClock` 每帧生成一次固定步计划。`FixedSimulation` 按 `ctx.step_id` 逐步调用，`ctx.time.frame_id` 保持不变。Rapier 异步消费相同的步数，调试单步等待它返回。阶段之间的直接写入及已提交命令可见，晚于物理绑定的增删在下一轮绑定时生效。调度图注册后可先调用 `validate()`。跨阶段反向依赖与环会返回错误。
 
 ## 把一次慢帧拆开看
 
-[step_frame](../../crates/engine-runtime/src/runtime.rs) 的 GT 计时从验证系统计划开始，直到取出快照，随后才调用 `render_frame`。所以 GT 数值很小、整帧却很慢时，需要继续看等待上轮回复、帧槽、GPU 和呈现。物理求解与查询耗时属于收回的上轮结果。`Named scene systems` 覆盖整批派发及命令提交，不能把同批各节点耗时再加一遍。
+[step_frame](../../crates/engine-runtime/src/runtime.rs) 的 GT 计时从验证系统计划开始，直到取出快照，随后才调用 `render_frame`。所以 GT 数值很小、整帧却很慢时，需要继续看等待上轮回复、帧槽、GPU 和呈现。物理求解与查询耗时归入领取结果的帧。单步调试还会在本轮提交后领取新结果。`Named scene systems` 覆盖整批派发及命令提交，不能把同批各节点耗时再加一遍。
 
 | 现象 | 先核对的代码和字段 |
 | --- | --- |
@@ -49,7 +49,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | 同样人数忽然全变串行 | `NpcMoverSystem::run` 的作业数量和每个活跃行为的 `parallel_safe`，再查场景任务波次的调度成本 |
 | 画面已更新但统计还是旧帧 | [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) 的 `in_flight`、回复帧和当前采样方式 |
 
-`FixedSimulation`、每个角色的积分和物理线程分别持有时间余数。低帧率时不要用渲染帧序号代替实际物理步数。详见[三个时钟](../architecture.md#三个时钟)。
+`EngineRuntime::frame_time()` 记录本帧计划。`SceneQueries::stamp()` 记录已领取结果。低帧率时不要用渲染帧序号代替实际物理步数。详见[帧时间与模拟步](../architecture.md#帧时间与模拟步)。
 
 ## 调用关系与源码
 
@@ -62,7 +62,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 ## 排查和验证
 
-多线程时间不可直接相加。`physics_receive` 是收取等待，`physics_solve`、`physics_query_clone` 是上一份异步结果的内部时间。后者也包含增量重整。`AgentPart` 只用于生命周期绑定，层级关系仍需显式 attach。
+多线程时间不可直接相加。`physics_receive` 是收取等待，`physics_solve`、`physics_query_clone` 累加本帧实际领取的物理结果内部时间。后者也包含增量重整。`AgentPart` 只用于生命周期绑定，层级关系仍需显式 attach。
 
 运行 `highpass_streaming_round_trip`，检查碰撞层就绪、关节计数和角色销毁。对比控制器、姿态、迁移、快照四段耗时，确认负载出现在哪一个阶段。
 

@@ -270,8 +270,8 @@ fn execute_render_frame(
     readback_rgba: bool,
     has_swapchain: bool,
 ) -> Result<FrameOutput> {
-    let frame_slot = (snapshot.frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
-    workers.set_frame_index(snapshot.frame_index);
+    let frame_slot = (snapshot.time.frame_id as usize) % MAX_FRAMES_IN_FLIGHT;
+    workers.set_frame_index(snapshot.time.frame_id);
 
     // 0. Wait ONLY for THIS frame slot's previous GPU execution (Frame N - MAX_FRAMES_IN_FLIGHT),
     //    NEVER waiting for Frame N - 1 currently executing on the GPU!

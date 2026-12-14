@@ -9,7 +9,7 @@ pub mod thread;
 
 pub use backend::{
     BodyKind, ContactEvent, JointDrive, JointLink, PhysicsBackend, PhysicsBodySpawn,
-    PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, SimulationClock, SweepHit,
+    PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsStamp, SweepHit,
     TriggerEvent,
 };
 pub use rapier_backend::{RapierBackend, RapierQuerySnapshot};

@@ -1,6 +1,6 @@
 # 虚幻物理源码导读，从组件到 Chaos 再回到骨骼
 
-[物理基础](physics-basics.md) · [虚幻动画](unreal-animation.md) · [Rust 物理](physics.md) · [时钟方案](engine-time.md)
+[物理基础](physics-basics.md) · [虚幻动画](unreal-animation.md) · [Rust 物理](physics.md) · [统一时钟](engine-time.md)
 
 本篇使用本地开发树 `e9e1a53c0`，`Build.version` 为 5.10.0、Changelist 0。Epic 5.9 的[物理概览](https://dev.epicgames.com/documentation/en-us/unreal-engine/physics-in-unreal-engine)用于理解公开功能。行号对应本地源码，实验是建议的调试过程，未运行 UE 编辑器。
 
@@ -97,6 +97,27 @@ sequenceDiagram
 4. **物理写回显示**。`E/SkeletalMeshComponentPhysics.cpp` 的 `EndPhysicsTickComponent` 3420 检查刚体同步和混合条件。`E/PhysicsEngine/PhysAnim.cpp` 的 `BlendInPhysicsInternal` 422 可安排并行混合。`PerformBlendPhysicsBones` 147 将物理变换转换到适合骨骼层级混合的空间，根据权重混合，再重建组件空间。`FinalizeAnimationUpdate` 470 完成后续更新。参阅 [Epic 物理驱动动画示例](https://dev.epicgames.com/documentation/en-us/unreal-engine/physics-driven-animation-in-unreal-engine)。
 
 实验时先固定动画，逐步改变前臂的显示混合权重，再固定权重改变驱动刚度。第一轮看最终显示和刚体位置的差，第二轮看实际刚体追目标的滞后与振荡。若把两种权重一起改，难以判断是显示混合还是求解器响应造成的变化。
+
+### 手肘为什么会被多转一次
+
+画一条仅绕 Z 旋转的父子链。上臂世界角为 30°，动画给前臂的局部角为 20°，所以动画预测前臂世界角为 50°。此时物理解算出前臂世界角为 80°。为便于手算，假设关节与刚体轴对齐，父级保持不动，没有非均匀缩放。
+
+| 要算的量 | 运算 | 结果 |
+| --- | --- | --- |
+| 物理结果相对父级的角度 | 80° − 30° | 50° |
+| 权重 0.5 时前臂的局部角度 | 20° 与 50° 取中点 | 35° |
+| 恢复到世界的显示角度 | 30° + 35° | 65° |
+
+如果把世界 80° 和局部 20° 直接混合，再叠加上臂 30°，显示就会得到 80°。看起来像“混合权重没有效果”。换一个父级角度再试，误差就暴露了。三维情况下要用相对变换，不能直接减欧拉角。
+
+在本地 `E/PhysicsEngine/PhysAnim.cpp` 第 304～316 行先确认实际 `PhysicsBlendWeight`。`bBlendPhysics` 会影响权重，物理已禁用的实例还会把它归零。第 324～347 行依次观察父级世界变换、`PhysTM.GetRelativeTransform(ParentWorldTM)` 和写回骨空间的混合。随后检查显示网格使用的是哪次定稿结果。
+
+### 只改一个开关的对照实验
+
+1. **先固定目标**。让前臂在静止姿态下受重力，打开碰撞体与骨骼显示。比较刚体轴、骨骼轴和关节锚点。若绑定时就有常量偏移，先核对 Physics Asset 和参考姿态。
+2. **只变显示混合**。在允许分体权重生效的配置下，保持同一物理记录，分别以 0、0.5、1 做一次显示混合。分别记录目标、模拟、显示三组角度。用同一份模拟记录可以排除下一步物理反馈的影响。
+3. **只变驱动**。固定显示权重，改动一个驱动参数，记录达到目标的时间、越过目标的最大角度和稳定后的差。可以对照[单轴弹簧的手算](physics-basics.md#用一根弹簧理解驱动和混合)理解刚度与阻尼。
+4. **换成运动平台**。在 PrePhysics 记录目标，在 PostPhysics 记录已同步位姿，再在骨骼定稿后记录显示结果。三个记录要带帧号和可取得的求解时间。若目标与模拟总差一段近似恒定距离，先用速度乘时间差估计。例如以 3 m/s 移动时，一次 60 Hz 步就对应 5 cm。
 
 ## 如何用这些知识审查 Rust 引擎
 

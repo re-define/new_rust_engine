@@ -227,7 +227,7 @@ impl RenderSystem for PostStage {
                     hdr_slot: post_taa_hdr_slot,
                     width: w,
                     height: h,
-                    delta_time: env.snapshot.delta_time_s.clamp(1.0e-4, 0.1),
+                    delta_time: env.snapshot.time.input.dt(),
                 };
 
                 if matches!(self, Histogram) {
