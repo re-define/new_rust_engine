@@ -1,7 +1,7 @@
 use super::*;
 use engine_mover::MoverComponent;
 use engine_runtime::{AgentPolicy, NpcAgent, runtime::AgentBehavior};
-use engine_uaf::{MotionBank, MotionWarpingTrait, TraitStack, UafInstance, WarpMode, WarpWindow};
+use engine_uaf::{MotionBank, MotionWarpingTrait, TraitStack, UafInstance};
 use std::sync::Arc;
 
 use engine_physics::JointLink;
@@ -29,14 +29,10 @@ pub fn spawn(
         .map(|m| m.inverse())
         .collect();
     let rig = reg.insert_named("Courier skeleton", skeleton);
-    let mut warper = MotionWarpingTrait::default();
-    warper
-        .windows
-        .push(WarpWindow::new("VaultApex", 0.28, 0.78, WarpMode::SkewWarp));
     engine.set_locomotion(
         bank.clone(),
         Some(rig),
-        TraitStack::default_locomotion(warper),
+        TraitStack::default_locomotion(MotionWarpingTrait::default()),
     );
     let shell: Vec<_> = shells
         .into_iter()

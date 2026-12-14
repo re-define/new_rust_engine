@@ -122,6 +122,7 @@ struct Activity {
     active_foliage_count: u32,
     entered_active_physics: Vec<EntityId>,
     exited_active_physics: Vec<EntityId>,
+    physics_poses: Vec<EntityId>,
 }
 
 #[inline]
@@ -233,6 +234,15 @@ impl World {
             .iter()
             .chain(&self.activity.exited_active_physics)
             .copied()
+    }
+
+    /// Authored poses changed since the last collision sync. Keep the latest
+    /// transform per entity and retain the buffer across fixed-step batches.
+    pub fn drain_physics_poses(&mut self, out: &mut Vec<EntityId>) {
+        out.clear();
+        std::mem::swap(out, &mut self.activity.physics_poses);
+        out.sort_unstable_by_key(|id| id.to_u64());
+        out.dedup();
     }
 
     /// Drain streaming physics lifecycle events (`entered_active_sim`, `exited_active_sim`) emitted
@@ -474,13 +484,18 @@ impl World {
             return;
         }
         let loc = self.registry.locations[id.index as usize];
+        let tags =
+            block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
+        if tags.contains(EntityTags::PHYSICS_ACTIVE)
+            && !tags.intersects(EntityTags::DYNAMIC_BODY | EntityTags::MOVER_ENABLED)
+        {
+            self.activity.physics_poses.push(id);
+        }
         let origin = if loc.persistent {
             self.spatial.persistent_positions.insert(id, world_pos);
             DVec3::ZERO
         } else {
-            if block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize]
-                .contains(EntityTags::MOVABLE)
-            {
+            if tags.contains(EntityTags::MOVABLE) {
                 self.spatial.migration_dirty.insert(id);
             }
             self.chunk_origin(loc.chunk_coord)

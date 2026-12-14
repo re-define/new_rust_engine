@@ -10,9 +10,9 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 ## 执行顺序
 
-1. `EngineRuntime::step_frame` 执行 `WorldSystemGraph`。`PhysicsReceive` 接收上一份求解，`SceneQuery` 在资源中发布 `SceneQueries`，`PhysicsWriteback` 更新刚体和显示插值。用户可在 `PostPhysics` 读取落地和冲击信息所需的查询数据。
+1. `EngineRuntime::step_frame` 运行 `WorldSystemGraph`。`PhysicsReceive` 收取已完成批次，`PhysicsFeedback` 导入动态位姿并汇总接触，`PhysicsWriteback` 写回 World。`PostPhysics` 可读这些结果。
 2. `WorldStreaming` 执行驻留切换。流入的实体可在 `StreamingCommit` 装配游戏组件。`AgentActivity` 复查角色，`PhysicsBindings` 处理开启、停用、代理替换、资产重试与关节变化。
-3. `NpcMover` 运行行为和胶囊移动，`EvaluateAnimation` 单独消费动画请求和姿态历史。`PhysicalPose` 根据骨骼绑定建立运动学目标或关节驱动，混合物理姿态。
+3. `SceneQuery` 同步本帧环境和运动学目标。`PreMovement` 后，`NpcMover` 处理角色移动并由 `CharacterQueries` 发布新胶囊。`EvaluateAnimation` 求姿态和全身 IK，`PhysicalPose` 混合模拟骨骼，`BoneQueries` 同步骨骼代理。
 4. `PhysicsSimulation` 提交异步求解。游戏线程继续更新挂点和晚期变换，迁移脏实体，在 `ExtractSnapshot` 提取不可变列。`EndFrame` 之后，有限容量的通道把快照交给渲染线程。
 5. `EngineConfig.pipeline` 创建渲染系统图。渲染线程按计划更新 GPU 场景、录制系统并编译 GPU 依赖，向 RHI 线程提交批次。需要回读或导出图时按请求帧号等待对应的回复。
 
@@ -31,7 +31,8 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | `StreamingCommit` | 本次分区提交完成后，新加载的实体已经可见。 |
 | `PreSimulation` | 场景系统的默认阶段。旋转电机和 Highpass 信标在这里运行。 |
 | `FixedSimulation` | 遍历 `ctx.time.steps.ids()`，每步 1/60 秒并各自提交。随后统一更新角色活动和物理绑定，再运行 Mover。 |
-| `Animation` | Mover 写回后、构建蒙皮调色板和求值 UAF 前。此时本帧物理绑定已完成。 |
+| `PreMovement` | 在 `SceneQuery` 之后查询当前环境，随后再运行角色控制器。 |
+| `Animation` | Mover 和角色胶囊已提交，尚未求完整姿态图。 |
 | `LateTransform` | 骨骼、物理姿态和挂点写回后，处理当帧脏迁移前。 |
 | `RenderExtraction` | 已发出物理输入，尚未提取快照。适合写渲染覆盖。 |
 | `EndFrame` | 快照已封装，交给渲染线程前。这里的世界修改最早影响下一帧画面。 |
@@ -40,7 +41,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 ## 把一次慢帧拆开看
 
-[step_frame](../../crates/engine-runtime/src/runtime.rs) 的 GT 计时从验证系统计划开始，直到取出快照，随后才调用 `render_frame`。所以 GT 数值很小、整帧却很慢时，需要继续看等待上轮回复、帧槽、GPU 和呈现。物理求解与查询耗时归入领取结果的帧。单步调试还会在本轮提交后领取新结果。`Named scene systems` 覆盖整批派发及命令提交，不能把同批各节点耗时再加一遍。
+[step_frame](../../crates/engine-runtime/src/runtime.rs) 的 GT 计时从验证系统计划开始，直到取出快照，随后才调用 `render_frame`。所以 GT 数值很小、整帧却很慢时，需要继续看等待上轮回复、帧槽、GPU 和呈现。物理求解耗时归入领取结果的帧，查询同步在实际执行它的游戏帧统计。单步调试还会在本轮提交后领取新结果。`Named scene systems` 覆盖整批派发及命令提交，不能把同批各节点耗时再加一遍。
 
 | 现象 | 先核对的代码和字段 |
 | --- | --- |
@@ -49,20 +50,20 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | 同样人数忽然全变串行 | `NpcMoverSystem::run` 的作业数量和每个活跃行为的 `parallel_safe`，再查场景任务波次的调度成本 |
 | 画面已更新但统计还是旧帧 | [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) 的 `in_flight`、回复帧和当前采样方式 |
 
-`EngineRuntime::frame_time()` 记录本帧计划。`SceneQueries::stamp()` 记录已领取结果。低帧率时不要用渲染帧序号代替实际物理步数。详见[帧时间与模拟步](../architecture.md#帧时间与模拟步)。
+`EngineRuntime::frame_time()` 记录本帧计划。`SceneQueries::stamp()` 记录本帧查询步计划，`PhysicsFeedback::stamp()` 记录已领取的模拟结果。低帧率时不要用渲染帧序号代替实际物理步数。详见[帧时间与模拟步](../architecture.md#帧时间与模拟步)。
 
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-ui](engine-ui.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-ui](engine-ui.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
 
 [scene.rs](../../crates/engine-runtime/src/scene.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [runtime/graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) · [runtime/frame.rs](../../crates/engine-runtime/src/runtime/frame.rs) · [runtime/movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) · [runtime/animation.rs](../../crates/engine-runtime/src/runtime/animation.rs) · [runtime/physics.rs](../../crates/engine-runtime/src/runtime/physics.rs) · [simulation.rs](../../crates/engine-runtime/src/simulation.rs) · [simulation/agents.rs](../../crates/engine-runtime/src/simulation/agents.rs) · [simulation/bodies.rs](../../crates/engine-runtime/src/simulation/bodies.rs) · [physical.rs](../../crates/engine-runtime/src/physical.rs) · [render_systems.rs](../../crates/engine-runtime/src/render_systems.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) · [camera.rs](../../crates/engine-runtime/src/camera.rs) · [telemetry.rs](../../crates/engine-runtime/src/telemetry.rs)
 
 ## 排查和验证
 
-多线程时间不可直接相加。`physics_receive` 是收取等待，`physics_solve`、`physics_query_clone` 累加本帧实际领取的物理结果内部时间。后者也包含增量重整。`AgentPart` 只用于生命周期绑定，层级关系仍需显式 attach。
+多线程时间不可直接相加。`physics_receive` 是收取等待，`physics_solve` 累加本帧实际领取的求解时间。`physics_query_sync` 统计游戏线程导入动态位姿和同步环境、胶囊、骨骼查询的时间。`AgentPart` 只用于生命周期绑定，层级关系仍需显式 attach。
 
 运行 `highpass_streaming_round_trip`，检查碰撞层就绪、关节计数和角色销毁。对比控制器、姿态、迁移、快照四段耗时，确认负载出现在哪一个阶段。
 

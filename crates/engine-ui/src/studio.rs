@@ -67,6 +67,10 @@ fn map_key_name(key: &str) -> Option<u32> {
         "f" | "tab" => Some(input_keys::KEY_TOGGLE_TOUR),
         "p" => Some(input_keys::KEY_PAUSE),
         "n" => Some(input_keys::KEY_STEP),
+        "c" => Some(input_keys::KEY_C),
+        "x" => Some(input_keys::KEY_X),
+        "r" => Some(input_keys::KEY_R),
+        "t" => Some(input_keys::KEY_T),
         _ => None,
     }
 }
@@ -806,7 +810,7 @@ impl Render for StudioView {
                 } else {String::new()},
                 t.hour_of_day,
                 if t.celestial_phase.is_empty() { "Golden" } else { &t.celestial_phase },
-                if self.tour_on { "Auto-Tour" } else { "Free-Fly" },
+                if self.tour_on { t.scene_status.unwrap_or("Auto-Tour") } else { "Free-Fly" },
                 fly_speed,
                 t.rdg_executed_passes,
             ));
@@ -922,29 +926,32 @@ impl Render for StudioView {
                         .child(format!(
                             "Camera [F]: {}",
                             if self.tour_on {
-                                "Auto-Tour"
+                                t.scene_status.unwrap_or("Auto-Tour")
                             } else {
                                 "Free-Fly"
                             }
                         )),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(0x9fb2c8))
-                        .child("LMB/RMB: Look · MMB: Pan"),
+                    div().text_size(px(11.0)).text_color(rgb(0x9fb2c8)).child(
+                        t.scene_hints
+                            .filter(|_| self.tour_on)
+                            .map_or("LMB/RMB: Look · MMB: Pan", |lines| lines[0]),
+                    ),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(0x9fb2c8))
-                        .child("WASD: Fly · E/Space: Up · Q/Ctrl: Down"),
+                    div().text_size(px(11.0)).text_color(rgb(0x9fb2c8)).child(
+                        t.scene_hints
+                            .filter(|_| self.tour_on)
+                            .map_or("WASD: Fly · E/Space: Up · Q/Ctrl: Down", |lines| lines[1]),
+                    ),
                 )
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(0x9fb2c8))
-                        .child("Shift: 3x Boost · Wheel: Fly Speed"),
+                    div().text_size(px(11.0)).text_color(rgb(0x9fb2c8)).child(
+                        t.scene_hints
+                            .filter(|_| self.tour_on)
+                            .map_or("Shift: 3x Boost · Wheel: Fly Speed", |lines| lines[2]),
+                    ),
                 )
                 .child(
                     div()

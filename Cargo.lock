@@ -732,6 +732,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "engine-assets",
+ "engine-physics",
  "engine-render-core",
  "engine-runtime",
  "engine-uaf",
@@ -745,7 +746,9 @@ dependencies = [
  "scene-greenreach",
  "scene-highpass",
  "scene-shared",
+ "scene-traversal",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1408,6 +1411,7 @@ dependencies = [
  "engine-core",
  "engine-jobs",
  "engine-mover",
+ "engine-physics",
  "glam",
  "serde",
  "serde_json",
@@ -4572,6 +4576,22 @@ dependencies = [
  "engine-uaf",
  "engine-world",
  "glam",
+]
+
+[[package]]
+name = "scene-traversal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-physics",
+ "engine-runtime",
+ "engine-uaf",
+ "engine-world",
+ "glam",
+ "scene-shared",
 ]
 
 [[package]]

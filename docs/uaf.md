@@ -35,21 +35,21 @@
 | `AG/EvaluationVM/EvaluationProgram.cpp` 第 20 行起，`AG/EvaluationVM/EvaluationVM.cpp` | 任务顺序执行，VM 用类型化栈传递结果 | Rust 使用枚举任务、当前姿态、临时姿态栈和共享节点缓存，逐工作线程复用 |
 | `UAFPoseSearch/Source/UAFPoseSearch/Private/MotionMatchingTrait.cpp`，`PreUpdate` | 动作匹配通过混合栈、姿态历史与时间线接口协作 | 沿用现有特征库、KD 树和 Hermite 惯性化。尚未实现 UE PoseSearch 数据库和全部查询接口 |
 
-关键区别在执行边界。旧实现总会先计算走跑姿态、惯性化、脚部 IK 和上身覆盖，随后可能被翻越片段整套覆盖。现在选中翻越后可以跳过这些姿态操作。动作匹配播放时钟、检索、根运动和运动扭曲仍按姿态求值节拍推进，保证退出动作时保留连续的播放状态。
+运行时分开处理移动所需的轻量轨迹和完整骨骼姿态。选中翻越后可以跳过走跑姿态、普通脚部 IK 和上身覆盖。动作匹配时钟继续推进，保证退出时有可衔接的步态。碰撞前需要的根运动在固定步内读取，完整姿态在确认移动结果后求值。
 
 ## 在双 ECS 中的位置
 
 世界的调度图决定什么时候准备、求值和提交角色姿态。每个角色内部的状态图及姿态图决定求哪一个动作和如何混合。两层可以分别替换和验证。
 
 - [角色装配](../crates/engine-runtime/src/simulation.rs)把 `NpcAgent` 拆成 `MoverComponent`、`AgentController`、`UafInstance` 和活动状态。角色随分区卸载时按实体代次移除，休眠时仍可保留已有姿态。
-- [移动作业](../crates/engine-runtime/src/runtime/movement.rs)使用上一轮场景查询，写根运动结果和动作请求。[动画作业](../crates/engine-runtime/src/runtime/animation.rs)负责片段选择、重置、降频与并行求值。系统之间仅以完整实体 ID 关联组件，批量可变选择拒绝重复 ID。
+- [移动作业](../crates/engine-runtime/src/runtime/movement.rs) 借用同步查询和当前骨架的只读动画图，先处理根运动和碰撞。[动画作业](../crates/engine-runtime/src/runtime/animation.rs) 接收同一个动作标识和相位。角色作业结束才统一写回 ECS。
 - `PhysicalPose` 合并骨骼物理，`BoneSockets` 更新挂点。`ExtractSnapshot` 按实体记录本帧和上次显示的蒙皮范围。`SkinComponent::pose_source` 允许多件网格共用角色姿态。渲染 ECS 接收矩阵和切片，无需持有控制器或求值图。参见[World 图和渲染图](system-graphs.md)。
 
 ## 一帧如何执行
 
 ```mermaid
 flowchart TD
-    A[已完成的物理查询与接触] --> B[NPC Mover 和场景意图]
+    A[本帧空间查询和最近的动态反馈] --> B[场景意图、障碍测量、根运动与 Mover]
     B --> C[确定胶囊位置和朝向]
     C --> D[只读上下文与本帧任务]
     D --> E[每个角色更新状态和受击事件]
@@ -61,16 +61,16 @@ flowchart TD
     I --> K[关节空间插值]
     J --> K
     K --> L[前向运动学与蒙皮矩阵]
-    L --> M[翻越掌撑窗口修正]
+    L --> M[全身 IK 与最终蒙皮]
     M --> N[当前与上次显示的骨骼矩阵进入渲染快照]
 ```
 
-1. 场景行为实现 `AgentBehavior`，向 Mover 提交意图、动作风格和扭曲目标。Mover 处理速度、胶囊碰撞、跳跃、二段跳和翻越。物理线程负责刚体、场景查询和接触。角色的世界位移由 Mover 写入。
-2. 运行时准备 `PhysicsAnimFeedback`，包括是否接地、落地边沿、落地速度、跳跃次数、起跳速度、当前速度、翻越相位、掌撑点、地面高度差和冲量。动画工作线程只读 `UafEvalContext`，不访问可变世界或实时物理场景。
+1. `AgentBehavior` 提交移动意图和可选动作请求。Mover 通过 `TraversalMotion` 向只读动画图选择片段，逐步取适配后的根位移并处理碰撞。物理线程独立计算刚体。
+2. `PhysicsAnimFeedback` 包含接地、速度、跳跃、着地、滑铲、冲刺、翻越目标、根运动、地面高度差以及上次完成的冲击反馈。动画工作线程只读 `UafEvalContext`，不访问可变世界或实时物理场景。
 3. 在覆盖角色的矩阵前，将上次实际显示的矩阵复制到帧缓冲。按角色准备 `PoseJob`。多种骨架并存时先按骨架分组。工作线程操作互不重叠的 `UafInstance`，复用任务数组、暂存姿态、共享子图缓存、插值姿态和全局矩阵。
 4. `TraitStack::update` 对每个已提交的任务推进 `GraphPlayer`。状态改变、受击触发和求值图更换会打断降频。即使本帧不采样，也能处理提交给角色的瞬时事件。完全休眠且没有任务的角色不会自行推进。
 5. 到达求值时刻后，把距离上次采样的累计时间交给播放、惯性化和片段时钟。任务生成后才交换历史姿态缓冲，保证动作切换能读取前两次采样的姿态。此次求值的输出写入 `current_pose` 和 `last_root_motion`。
-6. 显示层在关节空间插值，再按父子顺序求全局变换，乘以逆绑定矩阵，必要时修正掌撑位置。即使某帧省略任务生成，也可能执行插值和蒙皮。因此基准中的姿态求值次数不等于蒙皮次数。
+6. 在关节空间插值后做 FK，按动作接触窗运行[全身 IK](../crates/engine-uaf/src/full_body_ik.rs)，再由模型变换与逆绑定生成调色板。降频帧仍可能发生插值和蒙皮。
 
 ### 频率与生命周期
 
@@ -92,8 +92,8 @@ flowchart TD
 | --- | --- |
 | `bank.json`、`poses.bin` | 动作片段名称、帧范围、特征、朝向、髋部位置和局部四元数。解析后按样本索引直接访问 |
 | `search.json` | 动作匹配的 PCA 和 KD 树搜索数据。指定风格后先从对应样本范围选取候选 |
-| `character-profile.json`、`traversal/jump.bin`、`traversal/vault.bin` | 起跳、着地和掌撑帧窗口及独立动作采样。缺少某个可选动作文件时，`traversal` 继续执行输入分支。若文件存在但布局或窗口非法则加载失败 |
-| `pose-graphs/locomotion.json` | 有序状态规则、速度阈值和过渡参数。八个状态各出现一次，最后一个必须是 `idle` |
+| `character-profile.json`、`traversal/*.bin` | 帧窗口、根轨迹、障碍匹配参数和四肢接触窗。声明了 `motion` 的动作必须有同名片段。选片和运行时数据布局见[训练场](traversal.md) |
+| `pose-graphs/locomotion.json` | 11 个状态各出现一次，最后一个为 `idle`。阈值和持续时间在加载时校验 |
 | `pose-graphs/evaluation.json` | 姿态节点和有向链接。缺少此文件时用编译进引擎的默认图。存在但解析失败时报告错误 |
 | `pose-graphs/default.json`、`pose-graphs/upper-body.json` | 历史格式示例。当前 VM 读取 `evaluation.json`，不会自动导入旧文件 |
 
@@ -113,7 +113,7 @@ flowchart TD
 | `inertialize` | `input` | 在残差有效期内应用三次 Hermite 位置和角速度衰减。放在动作匹配之后 |
 | `foot_ik` | `input` | 结合地面高度差、冲量、脚底着地标记和腿长修正髋部与腿。离地或分支失活时清空锁定 |
 | `upper_body` | `input` | 兼容原有上身摆动。由实例的 `upper_body_overlay` 开关控制。独立的上身动作片段使用下述遮罩混合 |
-| `traversal` | `input` | 适用的跳跃、下落、落地或翻越片段可用时直接采样，省略输入分支。其他情况下执行输入 |
+| `traversal` | `input` | 采样跳跃、下落、着地、翻越、攀上、滑铲或冲刺片段。没有动作时才展开普通输入分支 |
 | `double_jump` | `input` | 仅在二段跳时按状态经过时间增加腿部弯曲 |
 | `blend` | `a`、`b`、`weight`、可选 `mask` | 从 A 插值到 B。全身混合使用髋部线性插值和局部四元数球面插值。上身混合保留 A 的髋部 |
 | `hit` | `input` | 在当前姿态上施加随冲量衰减的胸部旋转。可与移动和翻越同时生效 |
@@ -163,7 +163,7 @@ fn bind_graph(
 
 默认优先级依次为翻越、着地、二段跳、起跳、下落、跑、走和待机。阈值与时长以 [locomotion.json](../assets/motion/pose-graphs/locomotion.json) 为准。在上升段按当前竖直速度与起跳速度之比确定起跳到顶点的采样位置，在下降段按下落速度确定顶点到着地的采样位置。翻越使用 Mover 的归一化进度。落地时根据前一状态选择翻越或跳跃片段的落地尾段。
 
-`MotionWarpingStackTrait` 使用动作库累计位移、片段时间和已解析的锚点生成 `RootMotionDelta`。运行时保留 `last_root_motion`，其中的 `ignore_obstacles` 参与更新频率决策。巡路示例仍由 Mover 驱动移动，求值器不会把根位移再次叠加到世界变换。上身独立序列只提供姿态，不替换根运动。
+具名锚点的 `MotionWarpingStackTrait` 提供普通序列适配。翻越使用 [AnimationGraph 的 TraversalMotion 实现](../crates/engine-uaf/src/traversal.rs)，在固定步内按接近、越沿和落地三个窗口读取同一个片段的根轨迹。各窗口按原始前进进度匹配距离，抬升按原始曲线修正终点。Mover 扫掠后将实际接受的位移放入 `traversal_root`。姿态 VM 保留这份 `last_root_motion` 供诊断，避免再叠加到角色根。参阅[逐步示例](mover.md)。
 
 ## 在引擎中调用与扩展
 
@@ -217,7 +217,7 @@ $exe = ".\target\release\citadel-studio.exe"
 
 | 现象 | 优先检查 |
 | --- | --- |
-| 一直播放走跑，跳跃或翻越没有姿态 | 检查 Mover 状态、`vault_phase`、片段文件、飞行窗口及根节点能否到达 `traversal` |
+| 一直播放走跑，翻越没有姿态 | 查 `TraversalProbe`、片段标识、`TraversalPose.phase`、动作库中的 `motion` 数据，以及根节点能否到达 `traversal` |
 | 角色连续受击但动作只触发一次 | 检查冲量是否回落到阈值以下。当前使用上升沿，持续压力只产生一次触发 |
 | 切换图后上身动作没有出现 | 检查 `upper_body_overlay`、`clip` 完整名称、骨骼名称映射和实际权重。查看 `newly_relevant` 判断独立序列是否启动 |
 | 自定义图每帧执行了两次相同采样 | 检查是否声明了两个独立节点。同一个节点 ID 被多个父节点引用才会复用结果 |

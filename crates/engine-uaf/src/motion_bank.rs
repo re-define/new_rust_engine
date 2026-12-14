@@ -15,7 +15,7 @@ use std::path::Path;
 pub struct SkeletonBankBinding {
     pub joint_to_bank_bone: Vec<Option<u16>>,
     pub hip_joint_idx: Option<usize>,
-    pub wrist_joints: Vec<usize>,
+    pub full_body: Option<crate::FullBodyRig>,
     /// Scale and translation never change for rotation-only animation channels.
     pub bind_trs: Vec<(Vec3, Vec3)>,
     /// Bind-pose leg segment lengths `[[r_upper, r_lower], [l_upper, l_lower]]` in meters.
@@ -75,6 +75,11 @@ impl SkeletonBankBinding {
             [seg_len(l_thigh, l_knee), seg_len(l_knee, l_ankle)],
         ];
 
+        let full_body = crate::FullBodyRig::bind(
+            skeleton,
+            hip_joint_idx,
+            [bank_to_joint(r_ankle), bank_to_joint(l_ankle)],
+        );
         Self {
             joint_to_bank_bone,
             bind_trs: skeleton
@@ -86,15 +91,7 @@ impl SkeletonBankBinding {
                 })
                 .collect(),
             hip_joint_idx,
-            wrist_joints: skeleton
-                .joint_names
-                .iter()
-                .enumerate()
-                .filter_map(|(i, name)| {
-                    let name = name.to_ascii_lowercase();
-                    (name.contains("wrist") || name == "hand_l" || name == "hand_r").then_some(i)
-                })
-                .collect(),
+            full_body,
             leg_bone_lengths,
         }
     }
@@ -222,13 +219,12 @@ pub struct MotionPose {
 pub struct FlightActionWindow {
     pub takeoff: f32,
     pub landing: f32,
-    pub impulse_scale: f32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct ActionSpec {
     pub flight: Option<FlightActionWindow>,
-    pub palm: Option<[f32; 4]>,
+    pub motion: Option<crate::traversal::MotionSpec>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -339,9 +335,15 @@ impl MotionBank {
             .and_then(|s| serde_json::from_str::<SearchJsonFile>(&s).ok())
             .map(|sf| sf.tree);
 
-        let profile = fs::read_to_string(dir.join("character-profile.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<CharacterProfile>(&s).ok());
+        let profile_path = dir.join("character-profile.json");
+        let profile = match fs::read(&profile_path) {
+            Ok(bytes) => Some(
+                serde_json::from_slice::<CharacterProfile>(&bytes)
+                    .with_context(|| format!("parse {}", profile_path.display()))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("read {}", profile_path.display())),
+        };
 
         let fps = manifest.fps as f32;
         let inv_fps = 1.0 / fps.max(1.0);
@@ -397,7 +399,8 @@ impl MotionBank {
         let leg_ik_bones = [r_thigh, r_knee, l_thigh, l_knee];
         let leg_ankle_bones = [r_ankle, l_ankle];
 
-        let graph = crate::AnimationGraph::load(dir, &manifest.bones, profile.as_ref(), &clips)?;
+        let graph =
+            crate::AnimationGraph::load(dir, &manifest.bones, profile.as_ref(), &clips, fps)?;
         let mut bank = Self {
             graph,
             clip_by_sample: vec![0; poses.len()],

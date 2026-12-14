@@ -1,8 +1,8 @@
-# ECS 与内存测量的复现方法
+# ECS、内存与动画物理同步的复测方法
 
 [架构评审与结果](../ecs-review.md) · [内存布局](../memory-layout.md) · [如何读系统图](../system-graphs.md)
 
-测量日期为 2026-12-14，基于 [98c6028](https://github.com/re-define/new_rust_engine/commit/98c6028f945167be3584de9edcef9f6c86bec6eb)。环境为 Windows、`x86_64-pc-windows-msvc`、Rust 1.92.0、RTX 5070（12227 MiB）。使用本机已有的场景资源与缓存。复现前按[运行说明](../../README.md#在-windows-上运行)准备编译器、着色器和资产。以下各段依次在仓库根目录的同一个 PowerShell 会话中执行。
+[平台查询](#实验五平台移开后角色何时发现失去支撑)和[接触反馈](#实验六持续接触会触发几次受击)共用一组命令，可以单独运行，不需要 GPU。前三组实验于 2026-12-14 完成，基于 [98c6028](https://github.com/re-define/new_rust_engine/commit/98c6028f945167be3584de9edcef9f6c86bec6eb)。环境为 Windows、`x86_64-pc-windows-msvc`、Rust 1.92.0、RTX 5070（12227 MiB）。使用本机已有的场景资源与缓存。复现前按[运行说明](../../README.md#在-windows-上运行)准备编译器、着色器和资产。前三组实验依次在仓库根目录的同一个 PowerShell 会话中执行。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -36,7 +36,7 @@ foreach ($idx in 1..3) {
 | `peak_blocks`、`max_proxy_cells`、`peak_rows`、`peak_deferred` | 空间块使用峰值、代理驻留格数峰值、流送单帧行数峰值、延后工作计数峰值 |
 | `migrations`、`contacts`、`shadow_overflow_frames` | 迁移、物理接触和阴影队列溢出帧的累计计数 |
 | `static_reuse_per_frame`、`shared_pages_per_frame` | World 每帧复用静态项与 RenderWorld 每帧共享页 |
-| `*_mean_ms`、`*_p95_ms` | 终端的九行 CPU 计时。依次是领取物理、异步求解、异步发布查询、流送与绑定、命名场景系统、控制器、动画与蒙皮、迁移、提取快照 |
+| `*_mean_ms`、`*_p95_ms` | 该历史版本的九行 CPU 计时。依次是领取物理、异步求解、异步发布查询、流送与绑定、命名场景系统、控制器、动画与蒙皮、迁移、提取快照。同步查询改造后的第三项见[实验七](#实验七同步查询的游戏线程开销) |
 
 对每个 NPC 数、每个指标单独取三个报告值的中位数。P95 也是取三次 P95 的中位数，无法用汇总数据还原全部 3,600 帧的分布。用下列命令核对控制器一列。
 
@@ -92,4 +92,99 @@ foreach ($case in @(@('highpass','vsm',36),@('greenreach','auto',384))) {
 
 ## 实验四，核对类型尺寸
 
-[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测 58 个公开类型。类型表已按统一时钟版本更新，前三组实验保留原始基准。命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节。探针没有追踪堆分配。若版本发生变化，应同时保留工具链、目标平台和代码提交，再按对象数及容量重算。
+[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测 58 个公开类型。类型表已按同步查询与根运动版本更新，前三组实验保留原始基准。命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节。探针没有追踪堆分配。若版本发生变化，应同时保留工具链、目标平台和代码提交，再按对象数及容量重算。
+
+## 实验五，平台移开后角色何时发现失去支撑
+
+[结果解读](../animation-physics-sync.md#实验平台从脚下移开) · [探针源码](platform-query.rs) · [逐帧 CSV](platform-query.csv)
+
+2026-12-14 在 Windows、Rust 1.92.0 下使用同步查询与独立刚体线程版本复测。独立使用引擎的 `EngineClock`、`MoverComponent`、`PhysicsThread`、`RapierBackend` 和 `GraphPlayer`。本段命令同时复跑实验五和实验六，需要仓库里的 `assets/motion`。从仓库根目录执行以下 PowerShell 命令。使用 dev 配置，直接链接 Cargo 这次构建选出的库，避开 Release 的 ThinLTO 中间产物。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$lab = 'target/ecs-notes'
+New-Item -ItemType Directory -Path $lab -Force | Out-Null
+$artifacts = cargo build --locked -p engine-uaf --message-format=json
+if ($LASTEXITCODE) { throw 'Build failed' }
+$libs = 'engine_core','engine_assets','engine_mover','engine_physics','engine_uaf','glam','anyhow'
+$deps = foreach ($line in $artifacts) {
+    $a = $line | ConvertFrom-Json
+    if ($a.reason -eq 'compiler-artifact' -and $libs -contains $a.target.name) {
+        foreach ($path in $a.filenames) {
+            if ($path.EndsWith('.rlib')) {
+                '--extern'
+                "$($a.target.name)=$path"
+            }
+        }
+    }
+}
+foreach ($case in 'platform-query','contact-feedback') {
+    rustc --edition 2024 -L dependency=target/debug/deps @deps "docs/measurements/$case.rs" -o "$lab/$case.exe"
+    if ($LASTEXITCODE) { throw "Probe build failed for $case" }
+    & "$lab/$case.exe" | Set-Content -Encoding ascii "$lab/$case.csv"
+    if ($LASTEXITCODE) { throw "Probe failed for $case" }
+    Compare-Object (Get-Content "docs/measurements/$case.csv") (Get-Content "$lab/$case.csv") -SyncWindow 0
+}
+$rows = Import-Csv "$lab/platform-query.csv"
+$rows | Where-Object { $_.old_hit -ne $_.new_hit -or ($_.fps -eq '120' -and [int]$_.frame -le 5) } | Format-Table
+```
+
+共 6 组、61 行数据，每组重置时钟、角色和物理世界。第 1 帧只注册两份查询世界中的运动学平台并收取初始求解结果，计入帧号但不写入 CSV。第 2 帧开始按输出频率推进，到第 12 个固定步结束为止。24 FPS 组最后一帧保留半步余量。`Compare-Object` 无输出表示逐行相同。
+
+| 列 | 读法 |
+| --- | --- |
+| `fps`、`speed_mps` | 每秒提交次数和平台水平速度。速度为零的组仍使用运动学盒子 |
+| `frame` | 包含预热的引擎帧号，每组重新计数 |
+| `previous_step`、`end_step` | 上一次求解末步与当前末步。差值为本批的固定步数 |
+| `old_hit`、`new_hit` | 在同一固定脚点用上一批平台位置和同步后的平台位置分别调用 `support` |
+| `old_land`、`new_land` | 两个控制器本批有没有触发着地事件 |
+| `old_state`、`new_state` | 由两份真实反馈独立推进的动作图状态 |
+
+两个 `QueryWorld` 共用同一份平台输入。对照组在 Mover 运行后才写入本批目标，实验组在运行前写入并提供子步视图。两个控制器都以向下 0.6 m/s、脚底离平台 2 cm 的状态开始。物理线程只用来交叉检查提交帧和固定步，没有参与伪造旧位置。除静止组外，每组只在对照路径上触发一次落地。实验覆盖查询、控制器、状态图，不做姿态采样或图像测量。完整 World 的交接另见[集成测试](../../apps/citadel-studio/src/capture/tests.rs)。
+
+## 实验六，持续接触会触发几次受击
+
+[分析与原因](../animation-physics-sync.md#实验持续接触会不会重复触发受击) · [探针源码](contact-feedback.rs) · [逐次交付 CSV](contact-feedback.csv)
+
+与[实验五](#实验五平台移开后角色何时发现失去支撑)使用同一版本、构建命令和动作库。运行上面的 PowerShell 后，用下面的命令按组统计。每组都收到第 6 个固定步的结果才停止，最后一行消费最后一批，不再提交。
+
+```powershell
+Import-Csv "$lab/contact-feedback.csv" | Group-Object -Property fps,mass_kg | ForEach-Object {
+    [PSCustomObject]@{
+        Case = $_.Name
+        Hits = @($_.Group | Where-Object triggered -eq 'true').Count
+    }
+}
+```
+
+每组只有一个静止运动学盒子和一个动态球。球半径 0.4 m，球心初始高度 0.4 m，初速、恢复系数为 0。探针断言每个真实物理步报告一次接触，球心离初始高度不足 1 cm。把盒子收到的接触强度按[逐步归并规则](../../crates/engine-physics/src/backend.rs)送入一个固定在 `Idle` 的 `GraphPlayer`，省去角色移动、骨骼归属和场景选择。它验证求解批次与动画阈值的关系。
+
+- `anim_frame` 是消费输入的帧，`source_frame`、`source_steps`、`source_end` 是交付给它的上一批物理提交帧号、步数和末步。第 1 帧预热，动画从第 2 帧开始记录。
+- `contacts` 是此批的接触记录数，`impact` 是各物理步强度之和的峰值。`hit_weight` 是图推进后的受击权重。浮点列保留三位小数，判定用原始值。跨工具链比较时先看命中次数和步号。
+- `GraphPlayer::advance` 返回“状态变化或新受击”。探针先初始化为待机，随后每次都断言仍为 `Idle`，因此 `triggered` 在本实验中只表示新的受击边沿。
+
+## 实验七，同步查询的游戏线程开销
+
+[逐轮 CSV](query-timing.csv) · [查询索引与时间](../modules/engine-physics.md#查询索引与时间) · [文件分区回归](../traversal.md#文件分区测试看生命周期)
+
+2026-12-14，Windows，RTX 5070。基线为 [a1eb1cf](https://github.com/re-define/new_rust_engine/commit/a1eb1cf9d4eb6551a9c90d4d4b7560c5f9553c37)，`sync-query` 为引入同步查询和训练场的本次改版。两版各自构建 Release，使用各自版本的动作资产、同一套场景和镜头。缓存预热后，每个场景各测四轮，奇数轮先基线，偶数轮先新版。每轮 600 帧，1280×720，默认渲染，关闭 GPU 时间戳和像素回读。共 16 次运行，以下取各轮均值的中位数。耗时单位为 ms/帧，原始 GT 输出精度为 0.01 ms。
+
+| 场景 | 版本 | FPS | GT | 控制器 | 查询维护 | 异步求解 | GPU 槽等待 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Highpass 36 人 | 基线 | 365.55 | 0.170 | 0.039 | 0.0065 后台 | 0.0390 | 2.040 |
+| Highpass 36 人 | 本次 | 366.35 | 0.190 | 0.057 | 0.0090 GT | 0.0335 | 2.040 |
+| Greenreach 384 人 | 基线 | 213.90 | 0.740 | 0.332 | 0.0645 后台 | 0.1555 | 3.020 |
+| Greenreach 384 人 | 本次 | 213.95 | 0.875 | 0.3855 | 0.0770 GT | 0.1130 | 3.015 |
+
+- **同步有成本。** 控制器读取本批几何，维护查询的工作也进入游戏线程。Highpass 的 GT 增加约 0.02 ms，Greenreach 增加约 0.14 ms。两组整帧吞吐差异都小于 0.3%，测量中 GPU 槽等待基本一致。当前结果没有证明吞吐提高，CPU 受限的场景也可能有更大影响。
+- **统计口径变了。** 基线的 `Query clone (async)` 计入物理后台，包含旧查询副本的发布或增量维护。本次的 `Query sync (GT)` 包含动态导入、场景编辑和两次后续查询更新。控制器发起查询和选片耗时在 `Agent controllers` 内。空白 CSV 字段表示该版本没有这项计时。不同线程的时间有重叠，不能直接求和。
+- **适用范围。** 本次改动还涉及移动、接触和骨骼混合。整帧差值包括所有改动，无法把 GT 增量全部归因于维护空间索引。四轮中位数用于检查回归，不能视为大规模人群或任意显卡的性能保证。
+
+在两份源码各自的根目录构建和执行以下命令。对照时保持两边参数、显卡、驱动和电源设置一致，按上述顺序交替运行。
+
+```powershell
+cargo build --release --locked -p citadel-studio
+$studio = '.\target\release\citadel-studio.exe'
+& $studio --scene highpass   --npcs 36  --width 1280 --height 720 --benchmark 600
+& $studio --scene greenreach --npcs 384 --width 1280 --height 720 --benchmark 600
+```

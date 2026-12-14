@@ -16,18 +16,21 @@ pub enum Phase {
     #[default]
     PreSimulation,
     FixedSimulation,
+    /// Current collision edits are visible. Write character intent here.
+    PreMovement,
     Animation,
     LateTransform,
     RenderExtraction,
     EndFrame,
 }
 impl Phase {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::PostPhysics,
         Self::PreStreaming,
         Self::StreamingCommit,
         Self::PreSimulation,
         Self::FixedSimulation,
+        Self::PreMovement,
         Self::Animation,
         Self::LateTransform,
         Self::RenderExtraction,
@@ -101,7 +104,7 @@ impl Node {
     fn active_only(&self) -> bool {
         self.active_only.unwrap_or(matches!(
             self.phase,
-            Phase::PreSimulation | Phase::FixedSimulation | Phase::Animation
+            Phase::PreSimulation | Phase::FixedSimulation | Phase::PreMovement | Phase::Animation
         ))
     }
 }

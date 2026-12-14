@@ -10,14 +10,6 @@ use engine_jobs::WorkerPool;
 use engine_mover::{RootMotionDelta, TrajectoryPrediction};
 use glam::{DVec3, Mat4, Quat, Vec3};
 
-/// Support point and axes relative to the render root in skeleton coordinates.
-#[derive(Clone, Copy, Debug)]
-pub struct VaultContact {
-    pub point: Vec3,
-    pub up: Vec3,
-    pub forward: Vec3,
-}
-
 /// Current Mover state plus contacts from the last completed physics step.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PhysicsAnimFeedback {
@@ -25,11 +17,15 @@ pub struct PhysicsAnimFeedback {
     pub landed: bool,
     pub jumps: u8,
     pub jump_speed: f32,
-    pub vault_phase: Option<f32>,
-    pub vault_contact: Option<VaultContact>,
+    pub traversal: Option<crate::TraversalPose>,
+    pub traversal_root: RootMotionDelta,
+    pub slide_phase: Option<f32>,
+    pub dashing: bool,
     pub landing_speed: f32,
     pub ground_height_offset: f32,
+    /// Peak of the per-step sums. None at the end means no solver tick was observed.
     pub impact_impulse: f32,
+    pub impact_end: Option<f32>,
     pub velocity: Vec3,
 }
 
@@ -100,6 +96,7 @@ pub struct UafInstance {
     pub foot_lock_world: [Option<DVec3>; 2],
     pub foot_lock_blend: [f32; 2],
     pub last_root_motion: RootMotionDelta,
+    pub contacts: crate::ContactReport,
     pub last_search_cost: f32,
     pub last_kd_evaluated: usize,
     pub palette: Vec<Mat4>,
@@ -142,6 +139,7 @@ impl UafInstance {
             foot_lock_world: [None; 2],
             foot_lock_blend: [0.0; 2],
             last_root_motion: RootMotionDelta::default(),
+            contacts: Default::default(),
             last_search_cost: 0.0,
             last_kd_evaluated: 0,
             palette: Vec::new(),
@@ -814,7 +812,7 @@ impl TraitStack {
     }
 }
 
-/// Zero-allocation skinning matrix baker using precomputed `SkeletonBankBinding` + caller scratch buffer!
+/// Bake a pose without contact constraints, reusing the caller's model-space scratch.
 pub fn bake_skin_matrices_bound(
     skeleton: &SkeletonAsset,
     binding: &SkeletonBankBinding,
@@ -827,15 +825,28 @@ pub fn bake_skin_matrices_bound(
         .len()
         .min(out.len())
         .min(global_scratch.len());
+    let model = &mut global_scratch[..n];
+    forward_kinematics(skeleton, binding, pose, model);
+    skin_palette(skeleton, model, out);
+}
+
+fn forward_kinematics(
+    skeleton: &SkeletonAsset,
+    binding: &SkeletonBankBinding,
+    pose: &CompactPose,
+    global_scratch: &mut [Mat4],
+) {
     let hip_j = binding.hip_joint_idx;
-    for j in 0..n {
+    for j in 0..global_scratch.len() {
         let bind_local = skeleton.bind_local_transforms[j];
         let local = if let Some(b_idx) = binding.joint_to_bank_bone.get(j).copied().flatten()
             && let Some(&anim_q) = pose.rotations.get(b_idx as usize)
         {
             let (s, mut t) = binding.bind_trs[j];
             if hip_j == Some(j) {
-                t += pose.hip.clamp(Vec3::splat(-0.25), Vec3::splat(0.35));
+                // Use the rig's own hip height for long vertical offsets (slides and climbs).
+                // A constant 25 cm limit left low poses visibly floating above the ground.
+                t += pose.hip.clamp_length_max(t.length().max(0.35));
             }
             Mat4::from_scale_rotation_translation(s, anim_q, t)
         } else {
@@ -845,7 +856,16 @@ pub fn bake_skin_matrices_bound(
             Some(p) if (p as usize) < j => global_scratch[p as usize] * local,
             _ => local,
         };
-        out[j] = global_scratch[j] * skeleton.inverse_bind_matrices[j];
+    }
+}
+
+fn skin_palette(skeleton: &SkeletonAsset, model: &[Mat4], out: &mut [Mat4]) {
+    for ((matrix, global), inverse) in out
+        .iter_mut()
+        .zip(model)
+        .zip(&skeleton.inverse_bind_matrices)
+    {
+        *matrix = *global * *inverse;
     }
 }
 
@@ -945,22 +965,15 @@ pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize 
                 };
                 global.resize(count, Mat4::IDENTITY);
                 inst.palette.resize(count, Mat4::IDENTITY);
-                bake_skin_matrices_bound(
-                    task.skeleton,
-                    task.binding,
-                    pose,
-                    global,
-                    &mut inst.palette,
-                );
-                if let Some(contact) = task.ctx.physics.vault_contact {
-                    task.ctx.bank.graph.align_palm(
-                        task.ctx.physics.vault_phase.unwrap_or(0.),
-                        contact,
-                        &task.binding.wrist_joints,
-                        global,
-                        &mut inst.palette,
-                    );
-                }
+                forward_kinematics(task.skeleton, task.binding, pose, global);
+                inst.contacts = match (&task.ctx.physics.traversal, &task.binding.full_body) {
+                    (Some(action), Some(rig)) => {
+                        let weights = task.ctx.bank.graph.contact_weights(action);
+                        rig.solve(global, action, weights)
+                    }
+                    _ => Default::default(),
+                };
+                skin_palette(task.skeleton, global, &mut inst.palette);
             }
         });
         ticks
@@ -1050,7 +1063,6 @@ mod tests {
         let rm = stack.evaluate(&ctx, &mut inst);
         assert!(rm.translation.y > 0.0);
         assert!(rm.translation.z > 0.0);
-        assert!(rm.ignore_obstacles);
     }
 
     #[test]

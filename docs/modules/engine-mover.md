@@ -4,16 +4,16 @@
 
 ## 输入与输出
 
-每名 NPC 持有一个 `MoverComponent`。场景提供 `MoverInputCmd`、速度配置和可选分层移动。控制器使用上一份不可变查询快照计算脚底位置，物理世界接收胶囊中心的运动学目标。
+每名 NPC 持有一个 `MoverComponent`。场景提供 `MoverInputCmd`、速度配置和可选分层移动。控制器使用本固定步的只读查询视图计算脚底位置，物理世界接收胶囊中心的运动学目标。
 
 ## 执行顺序
 
 1. 运行时先判断模拟范围和支撑分区是否就绪。行为根据上一帧位置、速度和接触给出意图，移动系统按 [`StepPlan`](../engine-time.md) 的步号推进，可从 `last_step_id()` 查看最近一次实际积分。瞬移重置不连续的移动和显示历史。
-2. `WalkingMode`、`FallingMode`、`VaultingMode` 选择运动规则。离地后计数保留，允许的再次起跳更新竖直速度和跳跃次数。翻越需要障碍与落点条件满足，场景发出的请求可能失败。
-3. 分层移动通过混合模式贡献冲刺、击退或根运动。胶囊沿提议位移扫掠，消除指向障碍的速度成分，再沿可通行方向处理剩余位移。支撑查询决定接地和着地事件。
+2. 按 `ModeId` 选择行走、空中、滑铲、翻过或攀上的运动规则。离地后计数保留，允许的再次起跳更新竖直速度和跳跃次数。翻越需要障碍与落点条件满足，场景发出的请求可能失败。
+3. 分层移动可贡献冲刺、击退。翻越从候选片段提取并扭曲根轨迹。胶囊沿提议位移扫掠，消除指向障碍的速度成分，再沿可通行方向处理剩余位移。支撑查询决定接地和着地事件。
 4. 将同步状态、动作事件和预测轨迹传给 UAF。`body_offset` 将脚底转换为胶囊中心。显示插值用于绘制角色，下一步仍从模拟状态开始。
 
-场景可通过 `AgentBehavior::background` 为后台角色实现低频计划。该回调接收冻结的脚底位置和模拟时间，不写入运动状态。恢复时用 `reset_frame` 重置插值并等待最新碰撞查询。详见[角色活动集合](../world-ecs.md)。
+场景可通过 `AgentBehavior::background` 为后台角色实现低频计划。该回调接收冻结的脚底位置和模拟时间，不写入运动状态。恢复时用 `reset_frame` 重置插值。在支撑区碰撞就绪的同一帧就可以开始移动。详见[角色活动集合](../world-ecs.md)。
 
 ## World 系统接入
 
@@ -21,12 +21,12 @@
 
 ## 一次输入如何穿过多个时间步
 
-假设连续两帧各用 1/120 秒。第一帧按下跳跃，第二帧松开。第一帧可能没有模拟步，[simulate_frame](../../crates/engine-mover/src/mover.rs) 保留按下边沿直到下一次积分。连续按住只产生一次边沿，二段跳需要再次触发。若一帧推进两个子步，按键只在第一个子步消费，累计根位移和偏航均分给两个子步。`display_pose` 从上一固定步和当前状态插值，脚底支撑仍按模拟位置判断。
+假设连续两帧各用 1/120 秒。第一帧按下跳跃，第二帧松开。第一帧可能没有模拟步，[simulate_frame](../../crates/engine-mover/src/mover.rs) 保留按下边沿直到下一次积分。连续按住只产生一次边沿，二段跳需要再次触发。若一帧推进两个子步，按键只在第一个子步消费，外部输入累计的根位移和偏航均分给两个子步。翻越走 `simulate_with_motion`，每步独立取样和校验轨迹，保持片段速度的变化。`display_pose` 从上一固定步和当前状态插值，脚底支撑仍按模拟位置判断。
 
 | 故障 | 检查顺序 |
 | --- | --- |
 | 角色悬在坡面上 | 确认看到的是显示姿态还是模拟位置，核对脚底、`body_offset`、胶囊半径和支撑命中法线 |
-| 翻越意图触发但不移动 | 先查 `probe_vault` 的路径与落点，再看模式是否切换，最后查动画相位和扭曲目标 |
+| 翻越意图触发但不移动 | 先查 [probe_traversal](../../crates/engine-mover/src/traversal.rs) 的厚度、接触点与落点，再查 [动画候选和路径预检](../mover.md)，再看模式是否切换，最后查动画相位和扭曲目标 |
 | 换区后原地踏步 | 检查活动状态，脚下格和支撑格的就绪位，以及查询的来源帧 |
 | 人数增加后 CPU 突变 | [批量控制器](../../crates/engine-runtime/src/runtime.rs)要求至少 64 个作业、多个工作槽和全部活跃行为允许并行。一个不安全的活跃行为会使整批走串行路径 |
 
@@ -37,13 +37,13 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-physics](engine-physics.md) |
-| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
+| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
 
 [mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs)
 
 ## 排查和验证
 
-检查穿透时先确认碰撞体在快照中可见、忽略句柄为自身、脚底与胶囊偏移一致。自定义行为只有在各实例独立时才应返回 `parallel_safe`。引擎没有自动路径规划。
+检查穿透时先确认碰撞体在查询树中可见、忽略句柄为自身、脚底与胶囊偏移一致。自定义行为只有在各实例独立时才应返回 `parallel_safe`。引擎没有自动路径规划。
 
 运行移动模式、扫掠、分层移动测试，再运行 Highpass 的固定步往返测试。分别看跳跃事件、落地次数和到达位置，单看动画片段无法判定翻越是否成功。
 

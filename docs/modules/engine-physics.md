@@ -1,60 +1,59 @@
-# engine-physics · 异步物理世界、碰撞与查询
+# engine-physics · 同步场景查询与异步刚体世界
 
 [运行手册索引](../modules.md) · [包清单](../../crates/engine-physics/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 [从刚体开始](../physics-basics.md) · [本引擎的求解与查询](../physics.md) · [虚幻 Chaos 源码](../unreal-physics.md)
 
-## 输入与输出
+## 两个世界分别保存什么
 
-游戏线程提交 `PhysicsInputBuffer`。物理线程独占 Rapier 世界、关节和查询加速结构，上一条结果被领取后才能再提交。游戏线程持有只读 `PhysicsOutputBuffer` 与查询 Arc。
+[PhysicsShape](../../crates/engine-physics/src/geometry.rs) 持有不可变的碰撞几何。场景在生成 `PhysicsBodySpawn` 时从 `ColliderShape` 构造一次。游戏线程和求解器各自保存位姿、空间索引和生命周期，几何可以共享。移除查询代理不会使在途求解失去形状。
 
-## 执行顺序
-
-1. 物理线程直接使用 [`FrameTime.steps`](../engine-time.md) 中的步数，固定间隔 1/60 s。零子步仍同步结构修改、传送和新碰撞体。重定位按 128 米网格处理，世界查询以双精度坐标为输入。
-2. 先移除失活体，再建立新刚体、碰撞形状、骨骼归属与关节。`JointLink` 在子体上描述一个球关节，锚点为各自局部坐标。`JointDrive` 将相对旋转目标转换为三个角轴的驱动。
-3. 运动学目标在多个子步间分配。动态体交给 Rapier 处理重力、接触、睡眠和高速连续检测。输出包含最后子步前后的变换、线速度、角速度、接触冲量和触发事件，显示插值只供渲染。
-4. 查询无变化时复用已发布快照。旧缓冲独占、拓扑标记和原点相同时，比较可移动碰撞体的位置，只对变化的句柄更新查询树。还有读者、结构改变或原点切换时重建，旧 Arc 可继续用于查询。
-
-角色离开模拟范围时撤回胶囊及关联骨骼体。绑定拓扑变化时重建骨骼归属，平时使用角色活动变化和分区事件同步。尚在分批构建的分区仅在完整发布后发出物理事件。详见[角色活动集合](../world-ecs.md)。
-
-## 与 ECS 的同步点
-
-`PhysicsSimulation` 提交这一帧的输入，下一帧 `PhysicsReceive` 收回。`SceneQuery` 将可共享的查询结果与冲击强度发布为资源，`PhysicsWriteback` 校验实体代次并写回变换。`SceneQueries::source_frame` 可判断查询来自哪一帧，启动时查询可能尚未就绪。
-
-[PhysicsBindings](../../crates/engine-runtime/src/simulation/bodies.rs)合并进入和退出事件、`PhysicsProxyComponent` 的变更和移除、同一 ID 的资产修订以及延迟加载结果。暂停的刚体保留可恢复速度。重新绑定时同步依附的关节。角色等待支撑区的碰撞体出现在查询快照后再移动。排查掉落应同时核对分区驻留、物理提交帧和查询来源帧。
-
-## 输入、输出与空间查询
-
-[PhysicsInputBuffer](../../crates/engine-physics/src/backend.rs) 分开保存结构变更、运动学目标、传送、冲量、骨骼所有者、过滤规则和关节驱动。控制器在游戏线程提交意图后，物理线程独占后端。`PhysicsOutputBuffer` 保存动态体姿态、接触、触发、查询快照和性能统计。[线程循环](../../crates/engine-physics/src/thread.rs)的请求与回复通道容量各为 1，收回上一轮才能持续推进。
-
-| 需求 | 查询与坐标 | 常见误读 |
+| 所有者 | 输入 | 产物 |
 | --- | --- | --- |
-| 找脚下支撑 | `support` 或 `raycast_down`，传世界坐标与探测距离 | 拿到上一轮的地面后仍要确认脚下分区未被替换 |
-| 检查路径是否被挡 | `sweep_sphere`、`sweep_capsule`，传位移和应忽略的实体 | 胶囊扫掠的 `toi` 是本次位移比例。移动 2 米时命中 0.25 表示沿路径 0.5 米处接触 |
-| 范围检查 | `overlap_sphere` | 范围相交不代表已经发生有冲量的接触 |
-| 判断受击 | 读 `SceneQueries::impact` | [发布查询](../../crates/engine-runtime/src/runtime/physics.rs)把骨骼碰撞体映射到拥有者，累计接触冲量。运动状态仍由 Mover 解释 |
+| 游戏线程 [QueryWorld](../../crates/engine-physics/src/query.rs) | 结构编辑、静态体位置、运动学目标、胶囊变形、最近交付的动态体位姿 | 可在作用域内并行读取的 `QueryView`。射线、重叠、支撑和形状扫掠立即返回 |
+| 物理线程 [PhysicsBackend](../../crates/engine-physics/src/backend.rs) | 同一份输入，再加物理材料、关节、冲量和固定步计划 | `PhysicsOutputBuffer` 内的动态变换、插值端点、速度、接触、触发以及求解时间 |
 
-[身体绑定](../../crates/engine-runtime/src/simulation/bodies.rs)检查脚下格和另一个可能不同的支撑格。已注册蓝图的格子需要达到 `ActiveSim`，处在 `pending_cells` 中的格子还要等查询更新。由此可以区分模型已显示、物理已注册和查询可用三个时点。
+## 每帧怎样更新
 
-## 诊断查询开销
+1. `PhysicsReceive` 取回上一批结果。`PhysicsFeedback` 用 `sync_dynamics` 导入动态体模拟位姿并按拥有者归并接触。`PhysicsWriteback` 写回 World。`PostPhysics` 可在这里消费冲击。新的区块和平台目标要等后面的查询同步。
+2. [PhysicsBindings](../../crates/engine-runtime/src/simulation/bodies.rs) 合并分区、角色活动、代理编辑、资产重载和关节绑定。[SceneQuery](../../crates/engine-runtime/src/runtime/physics.rs) 调用 `sync_inputs`。先删除，再按需重定位，接着添加代理、设置骨骼和触发归属，最后应用形状、目标和传送。零步帧也执行这一轮。
+3. `PreMovement` 可以读到本帧环境。`NpcMover` 对每个固定步调用 `at_substep`，所有角色共享这一轮的只读视图。作业收齐才在 `CharacterQueries` 发布新的胶囊。`PhysicalPose` 后的 `BoneQueries` 更新骨骼代理。两次都按 `QueryCursor` 只消费自上一次写入后追加的编辑。
+4. `PhysicsSimulation` 把输入交给 [PhysicsThread](../../crates/engine-physics/src/thread.rs)，最多一批在途。常规帧在下一轮收取，求解滞后时可能在收取点等待。调试单步在提交后收回并重新发布动态位姿。已经执行的 Mover 和姿态作业不会重算。
 
-读取 `stamp.submission_frame`、`stamp.steps.count`、`stamp.steps.last_step`、`step_ms`、`query_clone_ms`、`refitted_colliders` 和 `physics_origin`。查询发布开销升高时，先查拓扑或原点是否频繁变化，再查调用者是否长期保留旧查询。旧读者保证其视图稳定，也可能阻止缓冲区独占复用。用 `recycled_query_refits_exclusive_buffers_and_preserves_pinned_readers` 覆盖这两种情况，再用 `interpolation_uses_final_substep_and_resets_on_teleport` 验证显示历史。
+## 查询索引与时间
+
+`Vec<Proxy>` 保存稠密代理，实体完整句柄映射到槽号。删除采用 `swap_remove`，同时退休树中原尾槽并刷新发生交换的叶。修改的叶加入 Qbvh 更新集，`refit` 和 `rebalance` 复用工作区。只读系统从 `SceneQueries::spatial()` 借用视图，作用域结束才可编辑。查询不会克隆求解器世界。
+
+一个运动学平台在多步批次中有若干中间位置，叶包围盒覆盖所有这些位置和末端。精查使用第 i 步的插值姿态。`spatial()` 默认使用末端。传送直接换位置，普通动态刚体仅提供已完成的模拟位姿。世界空间使用双精度位置，局部原点重定位后更新所有叶。参见[平台对照实验](../animation-physics-sync.md#实验平台从脚下移开)。
+
+| API | 约定 |
+| --- | --- |
+| `raycast`、`raycast_down` | 输入世界坐标和最大距离，`toi` 单位为米 |
+| `support` | 从脚底上方发向下的射线，法线 Y 至少为 0.65 |
+| `sweep_capsule`、`sweep_sphere` | 传入本次位移，返回 `toi` 为可走比例。忽略自身同时排除所属骨骼 |
+| `overlap_sphere` | 清空调用者的缓冲，再按实体句柄排序 |
+| `body_kind`、`surface_impulse` | 为落点检查和弹跳面提供辅助数据 |
+
+## 求解与动画
+
+[RapierBackend](../../crates/engine-physics/src/rapier_backend.rs) 按引擎提供的 1/60 秒步长处理重力、接触、摩擦、关节和睡眠。运动学目标在批内逐步插值。球关节以双方局部锚点连接。对运动学父体带动的动态子体，求解后再校正锚点和线速度，保留子体旋转。显示插值只用于绘制。
+
+`ContactEvent.substep` 从 1 开始。`StepImpulses` 先累加同一子步内属于同一角色的强度，再给出整批峰值和最后一步的值。零步没有新的结束信号。命中持续多步时这一处理可以避免把多个正常支撑冲量误算成一次重击。详见[受击实验](../animation-physics-sync.md#实验持续接触会不会重复触发受击)。
+
+## 排查和验证
+
+系统图的 `query_frame/query_step` 对应本帧输入，`simulation_frame/simulation_step` 对应已交付结果。性能看 `Query sync (GT)`、`Physics solve (async)` 和 `Physics receive`。第一项包含动态导入和查询树维护，控制器实际发射线和扫掠的时间归 `Agent controllers`。
+
+```powershell
+cargo test --locked -p engine-physics
+cargo test --locked -p citadel-studio traversal_streams -- --ignored --nocapture
+```
+
+[查询单测](../../crates/engine-physics/src/query/tests.rs) 会让后端停在一次求解内，验证查询和编辑仍可进行。第二条需要 Vulkan，覆盖[训练场](../traversal.md)中的碰撞驻留、骨骼锚点、区块卸载与重新激活。
 
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md) |
-| 上层使用者 | [engine-mover](engine-mover.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
-
-[backend.rs](../../crates/engine-physics/src/backend.rs) · [thread.rs](../../crates/engine-physics/src/thread.rs) · [rapier_backend.rs](../../crates/engine-physics/src/rapier_backend.rs)
-
-## 排查和验证
-
-`raycast` 的 toi 是米，`sweep_sphere` 和 `sweep_capsule` 是位移比例。`overlap_sphere` 清空输出并按实体 ID 排序。忽略角色时连同其骨骼碰撞体一起排除。运行时把碰撞组高两位用于骨骼和角色胶囊。
-
-`recycled_query_refits` 同时检查固定读者与回收缓冲。检查 `refitted_colliders` 时，Some(0) 表示走了增量路径且无位移，None 也可能是未发生求解的直接复用。关节生命周期由实机往返测试覆盖。
-
-```powershell
-cargo test --locked -p engine-physics
-```
+| 上层使用者 | [engine-mover](engine-mover.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md)、[engine-uaf](engine-uaf.md)（仅测试）、[citadel-studio](citadel-studio.md)（仅测试） |

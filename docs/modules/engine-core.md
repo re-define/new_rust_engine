@@ -40,7 +40,7 @@ World 创建时按容量预留块。实体编号、资源编号和块编号分�
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | 无工作区内直接依赖 |
-| 上层使用者 | [engine-assets](engine-assets.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
+| 上层使用者 | [engine-assets](engine-assets.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
 
 [system_graph.rs](../../crates/engine-core/src/system_graph.rs) · [handles.rs](../../crates/engine-core/src/handles.rs) · [arena.rs](../../crates/engine-core/src/arena.rs) · [tags.rs](../../crates/engine-core/src/tags.rs)
 

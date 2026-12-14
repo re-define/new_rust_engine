@@ -10,9 +10,10 @@
 | 从零学习角色动作和碰撞 | [动画基础与手算](docs/animation-basics.md) · [物理基础与实验](docs/physics-basics.md) |
 | 跟着虚幻源码理解角色如何跑动、落地和受击 | [AnimBP、UAF 和动作匹配](docs/unreal-animation.md) · [Chaos 与骨骼物理](docs/unreal-physics.md) |
 | 追踪本引擎的角色和世界数据 | [动画运行时](docs/animation-runtime.md) · [物理与查询](docs/physics.md) · [流式加载](docs/streaming.md) · [内存分布](docs/memory-layout.md) |
+| 角色落地和受击何时进入动画，查询延迟多大 | [动画和物理同步](docs/animation-physics-sync.md) · [平台](docs/animation-physics-sync.md#实验平台从脚下移开)和[受击](docs/animation-physics-sync.md#实验持续接触会不会重复触发受击)实验 · [虚幻源码对照](docs/animation-physics-sync.md#虚幻引擎如何处理同一个问题) |
 | 评估 ECS 架构和时间管理 | [学习路线与 ECS 评审](docs/ecs-review.md) · [统一引擎时钟](docs/engine-time.md) · [复测与数据](docs/measurements/README.md) |
 | 创建单人场景并追踪运行结果 | [从一份新清单追踪角色](docs/scenes.md#从一份新清单追踪角色) |
-| 找到某个模块的职责、接口、源码和测试 | [23 个包的运行手册](docs/modules.md) |
+| 找到某个模块的职责、接口、源码和测试 | [24 个包的运行手册](docs/modules.md) |
 | 排查角色、分区、画面问题或队列耗时 | [开发与故障排查](docs/operations.md) |
 | 看当前瓶颈、测量条件和下一步验证方案 | [引擎实测与改进顺序](docs/engineering-review.md) |
 
@@ -50,6 +51,18 @@ Invoke-Item .\target\graphs\systems.html
 ```
 
 打开本地页面可从 World 系统查看到渲染系统、存活的 GPU 工作和实际 RHI 队列。相同目录的 `world.json` 和 `render.json` 可供工具读取。见[系统图与扩展接口](docs/system-graphs.md)和[重构前后实测](docs/dual-ecs-benchmark.md)。
+
+## Traversal 动作与流送训练场
+
+[操作与测量](docs/traversal.md) · [播放往返录像](docs/media/switchyard.mp4) · [查询与刚体交接](docs/animation-physics-sync.md)
+
+```powershell
+cargo run --locked --release -p citadel-studio -- --scene traversal
+```
+
+启动后自动跑完全程。按 R 回到起点手动控制，T 重新演示。WASD 移动，Shift 加速，X 冲刺，C 或 Ctrl 滑铲，空格起跳，空中再按一次二段跳。对准橙色栏杆或青色平台持续向前，角色会自行选择翻过或攀上。拖动鼠标旋转，滚轮调距，P 暂停，N 单步。
+
+沿跑道向前约 98 米后从侧道返回。路面和碰撞跟随分区加载。两段不同尺寸的障碍共用一套物理探测、选片、根运动、Motion Warping、胶囊扫掠与全身 IK 流程。
 
 ## Greenreach 河谷巡游
 

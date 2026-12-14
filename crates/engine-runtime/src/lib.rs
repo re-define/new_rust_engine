@@ -3,6 +3,8 @@
 //! immutable snapshot into GPU systems and hands the compiled packet to RHI.
 
 pub mod camera;
+mod controls;
+pub use controls::{PlayerInput, SceneControls};
 mod physical;
 pub use physical::BoneCollider;
 mod render_systems;
@@ -22,7 +24,7 @@ pub use engine_rhi_vulkan::{
 pub use render_thread::{RenderThread, RenderThreadMetrics};
 pub use runtime::{
     AgentController, AgentView, EngineConfig, EngineRuntime, FrameOutcome, NpcAgent,
-    NpcMoverSystem, SceneQueries, WorldSystemGraph,
+    NpcMoverSystem, PhysicsFeedback, QueryStamp, SceneQueries, WorldSystemGraph,
 };
 pub use telemetry::{
     ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, InputEvent, TelemetrySnapshot,

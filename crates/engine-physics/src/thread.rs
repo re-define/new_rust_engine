@@ -11,7 +11,7 @@ struct Step {
 }
 
 /// Dedicated asynchronous Physics Thread using the runtime’s sealed step plan,
-/// recycled double-buffered Input/Output exchange, and lock-free `Arc<dyn PhysicsSceneQuery>` publishing.
+/// with one submission in flight and recyclable output storage.
 pub struct PhysicsThread {
     tx: Option<Sender<Step>>,
     rx: Receiver<PhysicsOutputBuffer>,
@@ -58,9 +58,7 @@ impl PhysicsThread {
 
     /// Return a previously consumed `PhysicsOutputBuffer` so its `Vec` allocations are recycled cleanly.
     pub fn recycle_output(&mut self, mut buf: PhysicsOutputBuffer) {
-        let old = buf.query_snapshot.take();
         buf.clear();
-        buf.query_snapshot = old;
         self.recycled_out = Some(buf);
     }
 
@@ -113,57 +111,6 @@ mod tests {
     use glam::{DVec3, Quat, Vec3};
 
     #[test]
-    fn recycled_query_refits_exclusive_buffers_and_preserves_pinned_readers() {
-        let mut clock = EngineClock::default();
-        let mut physics = PhysicsThread::spawn(RapierBackend::new()).unwrap();
-        let mut input = PhysicsInputBuffer::default();
-        let actor = EntityId::new(3, 4);
-        input.spawn_bodies.push(PhysicsBodySpawn {
-            entity: actor,
-            kind: BodyKind::Dynamic,
-            position: DVec3::ZERO,
-            rotation: Quat::IDENTITY,
-            shape: ColliderShape::Sphere { radius: 0.25 },
-            mass: 1.,
-            friction: 0.,
-            restitution: 0.,
-            linear_velocity: Vec3::X * 6.,
-            angular_velocity: Vec3::Y,
-        });
-        physics
-            .submit_step(input, clock.advance(FrameInput::WARMUP))
-            .unwrap();
-        let first = physics.collect_previous_output().unwrap().unwrap();
-        let pinned = first.query_snapshot.clone().unwrap();
-        physics.recycle_output(first);
-        physics
-            .submit_step(Default::default(), clock.advance(FrameInput::BENCHMARK))
-            .unwrap();
-        let second = physics.collect_previous_output().unwrap().unwrap();
-        assert_eq!(second.refitted_colliders, None);
-        physics.recycle_output(second);
-        physics
-            .submit_step(Default::default(), clock.advance(FrameInput::BENCHMARK))
-            .unwrap();
-        let third = physics.collect_previous_output().unwrap().unwrap();
-        assert_eq!(third.refitted_colliders, Some(1));
-        let q = third.query_snapshot.unwrap();
-        let start = -DVec3::X;
-        let old = pinned.raycast(start, Vec3::X * 2., 2., None).unwrap();
-        let new = q.raycast(start, Vec3::X, 2., None).unwrap();
-        assert!((old.toi - 0.75).abs() < 0.001 && new.toi > 0.94);
-        assert!(q.raycast(start, Vec3::X, 2., Some(actor)).is_none());
-        assert!(q.raycast(start, Vec3::ZERO, 2., None).is_none());
-        let mut hits = vec![];
-        q.overlap_sphere(DVec3::X * 0.4, 0.01, None, &mut hits);
-        assert_eq!(hits, [actor]);
-        q.overlap_sphere(DVec3::X * 0.4, 0.01, Some(actor), &mut hits);
-        assert!(hits.is_empty());
-        assert!(q.sweep_sphere(start, 0.1, Vec3::X * 2., None).unwrap().toi < 0.45);
-        assert!(third.angular_velocities[0].y > 0.);
-    }
-
-    #[test]
     fn interpolation_uses_final_substep_and_resets_on_teleport() {
         let mut clock = EngineClock::default();
         let mut phys = PhysicsThread::spawn(RapierBackend::new()).unwrap();
@@ -174,7 +121,7 @@ mod tests {
             kind: BodyKind::Dynamic,
             position: DVec3::ZERO,
             rotation: Quat::IDENTITY,
-            shape: ColliderShape::Sphere { radius: 0.3 },
+            shape: ColliderShape::Sphere { radius: 0.3 }.into(),
             mass: 1.,
             friction: 0.5,
             restitution: 0.,
@@ -205,17 +152,6 @@ mod tests {
         assert_eq!(new.stamp.submission_frame, 2);
         assert_eq!(new.stamp.steps.last_step, 2);
         assert_eq!(new.display_pose(0).0, reset);
-        assert!(!std::sync::Arc::ptr_eq(
-            out.query_snapshot.as_ref().unwrap(),
-            new.query_snapshot.as_ref().unwrap()
-        ));
-        let hit = new
-            .query_snapshot
-            .as_ref()
-            .unwrap()
-            .raycast_down(reset + DVec3::Y, 2., None)
-            .unwrap();
-        assert_eq!(hit.hit_entity, Some(actor));
     }
 
     #[test]
@@ -233,7 +169,8 @@ mod tests {
             rotation: Quat::IDENTITY,
             shape: ColliderShape::Box {
                 half_extents: [20.0, 0.5, 20.0],
-            },
+            }
+            .into(),
             mass: 0.0,
             friction: 0.5,
             restitution: 0.6,
@@ -246,7 +183,7 @@ mod tests {
             kind: BodyKind::Dynamic,
             position: DVec3::new(0.0, 2.5, 0.0),
             rotation: Quat::IDENTITY,
-            shape: ColliderShape::Sphere { radius: 0.4 },
+            shape: ColliderShape::Sphere { radius: 0.4 }.into(),
             mass: 2.0,
             friction: 0.4,
             restitution: 0.5,
@@ -257,7 +194,6 @@ mod tests {
         let mut hit_spring = false;
         let mut saw_trigger_event = false;
         let mut saw_world_contact = false;
-        let mut saw_query_hit = false;
         let mut contacts_seen = 0usize;
         let mut last_pt = DVec3::ZERO;
 
@@ -270,18 +206,6 @@ mod tests {
             phys.submit_step(step_in, clock.advance(FrameInput::BENCHMARK))
                 .unwrap();
             let out = phys.collect_previous_output().unwrap().unwrap();
-            if frame == 1
-                && let Some(ref q) = out.query_snapshot
-                && let Some(hit) = q.raycast_down(DVec3::new(0.0, 5.0, 0.0), 10.0, Some(ball))
-            {
-                assert_eq!(hit.hit_entity, Some(floor));
-                assert!(
-                    hit.point.y.abs() < 0.15,
-                    "floor top should be near y=0, got {}",
-                    hit.point.y
-                );
-                saw_query_hit = true;
-            }
             for c in &out.contacts {
                 contacts_seen += 1;
                 last_pt = c.point;
@@ -301,11 +225,6 @@ mod tests {
                 assert_eq!(idle.stamp.steps.count, 0);
                 assert!(idle.trigger_events.is_empty() && idle.contacts.is_empty());
                 assert_eq!(idle.step_ms, 0.0);
-                assert_eq!(idle.query_clone_ms, 0.0);
-                assert!(std::sync::Arc::ptr_eq(
-                    out.query_snapshot.as_ref().unwrap(),
-                    idle.query_snapshot.as_ref().unwrap()
-                ));
             }
             for &(e, _pos, _rot, vel) in &out.dynamic_transforms {
                 if e == ball && frame > 20 && vel.y > 4.0 {
@@ -321,10 +240,6 @@ mod tests {
         assert!(
             saw_trigger_event,
             "generic trigger impulse event should fire"
-        );
-        assert!(
-            saw_query_hit,
-            "double-buffered SceneQuerySnapshot must hit static floor"
         );
         assert!(
             saw_world_contact,
@@ -355,7 +270,8 @@ mod tests {
                 ncols: 3,
                 heights: vec![0.0; 9],
                 scale: [40.0, 1.0, 40.0],
-            },
+            }
+            .into(),
             mass: 0.0,
             friction: 0.6,
             restitution: 0.1,
@@ -374,7 +290,8 @@ mod tests {
                     [0.0, -0.5, 0.5],
                     [0.0, 0.5, 0.0],
                 ],
-            },
+            }
+            .into(),
             mass: 3.0,
             friction: 0.5,
             restitution: 0.2,
@@ -389,7 +306,8 @@ mod tests {
             shape: ColliderShape::TriMesh {
                 vertices: vec![[-2.0, 0.0, -2.0], [2.0, 0.0, -2.0], [0.0, 0.0, 2.0]],
                 indices: vec![[0, 1, 2]],
-            },
+            }
+            .into(),
             mass: 0.0,
             friction: 0.5,
             restitution: 0.1,
@@ -416,7 +334,8 @@ mod tests {
                         Box::new(ColliderShape::Sphere { radius: 0.3 }),
                     ),
                 ],
-            },
+            }
+            .into(),
             mass: 2.0,
             friction: 0.5,
             restitution: 0.2,
@@ -432,7 +351,11 @@ mod tests {
         let mut out = PhysicsOutputBuffer::default();
         backend.write_outputs(&mut out);
         assert_eq!(out.physics_origin, far_base);
-        let q = out.query_snapshot.as_ref().expect("query snapshot");
+        use crate::{PhysicsSceneQuery, QueryWorld};
+        let mut queries = QueryWorld::default();
+        queries.sync_inputs(&inputs, 0);
+        queries.sync_dynamics(&out);
+        let q = queries.view();
         let hit = q
             .raycast_down(far_base + DVec3::new(1.0, 5.0, 1.0), 10.0, None)
             .expect("heightfield hit at LWC coordinates");

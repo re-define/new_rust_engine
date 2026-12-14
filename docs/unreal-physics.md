@@ -123,7 +123,7 @@ sequenceDiagram
 
 | UE 中的观察点 | Rust 当前实现 | 可以验证的改进 |
 | --- | --- | --- |
-| 外部时间戳和内部步号 | [查询来源帧](../crates/engine-runtime/src/runtime/physics.rs)与本轮子步数 | 增加累计步号、结果覆盖时间和查询年龄，支持暂停与单步诊断 |
+| 外部时间戳和内部步号 | [PhysicsStamp](../crates/engine-physics/src/backend.rs)记录来源帧、累计步号、步数和插值权重，已有暂停与单步 | 分开记录移动开始及帧末的查询步号，参阅[异步等待与采样时间](animation-physics-sync.md#异步-chaos-到底等哪一步) |
 | 刚体兼有查询和模拟设置 | [碰撞代理与过滤](../crates/engine-runtime/src/simulation/bodies.rs)以刚体和组为主 | 若玩法需要，先写只查询、只模拟、两者兼有的行为测试，再扩展组件 |
 | 运动学目标与物理姿态回写 | [PhysicalPose](../crates/engine-runtime/src/physical.rs)用上一轮刚体位姿和本轮动画目标 | 将目标生成、驱动参数、最终显示权重各自计时和可视化 |
 | 求解器独立约束岛 | [Rapier 后端](../crates/engine-physics/src/rapier_backend.rs)内部管理岛和接触 | 先记录活动体、接触对、关节和查询重建原因，避免将每个接触都变成一个 World 系统 |

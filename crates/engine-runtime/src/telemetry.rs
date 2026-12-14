@@ -17,6 +17,10 @@ pub mod input_keys {
     pub const KEY_TOGGLE_TOUR: u32 = 10;
     pub const KEY_PAUSE: u32 = 11;
     pub const KEY_STEP: u32 = 12;
+    pub const KEY_C: u32 = 13;
+    pub const KEY_X: u32 = 14;
+    pub const KEY_R: u32 = 15;
+    pub const KEY_T: u32 = 16;
 }
 
 /// Lock-free input sample captured by `gpui` UI / OS thread and consumed by Game Thread.
@@ -88,7 +92,8 @@ pub struct ChunkInspectorSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
     pub time: crate::FrameTime,
-    pub query_stamp: Option<engine_physics::PhysicsStamp>,
+    pub query_stamp: Option<crate::QueryStamp>,
+    pub simulation_stamp: Option<engine_physics::PhysicsStamp>,
     pub fps: f32,
     pub gt_ms: f32,
     pub rt_ms: f32,
@@ -120,6 +125,8 @@ pub struct TelemetrySnapshot {
     pub celestial_phase: String,
     pub gpu_name: String,
     pub tour_enabled: bool,
+    pub scene_hints: Option<[&'static str; 3]>,
+    pub scene_status: Option<&'static str>,
     pub camera_fly_speed: f32,
     pub chunks: Vec<ChunkSummaryItem>,
     pub inspected_chunk: Option<ChunkInspectorSnapshot>,

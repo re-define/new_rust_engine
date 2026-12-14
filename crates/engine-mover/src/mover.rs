@@ -1,5 +1,6 @@
+use crate::TraversalPath;
 use crate::layered::{LayeredMove, MixMode};
-use crate::modes::{FallingMode, ModeId, MovementMode, VaultingMode, WalkingMode};
+use crate::modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
 use engine_core::EntityId;
 use engine_physics::PhysicsSceneQuery;
 use glam::{DVec3, Quat, Vec3};
@@ -10,7 +11,6 @@ use serde::{Deserialize, Serialize};
 pub struct RootMotionDelta {
     pub translation: Vec3,
     pub yaw_delta: f32,
-    pub ignore_obstacles: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -27,20 +27,17 @@ pub struct TrajectoryPrediction {
     pub desired_speed: f32,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct VaultPath {
-    pub start: DVec3,
-    pub end: DVec3,
-    pub lift: f32,
-    pub support: DVec3,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MovementEvents {
     pub jump: u8,
     pub landed: bool,
     pub landing_speed: f32,
     pub vault_started: bool,
+    pub mantle_started: bool,
+    pub slide_started: bool,
+    pub slide_ended: bool,
+    /// Root displacement actually accepted by collision over this frame.
+    pub traversal_root: RootMotionDelta,
 }
 
 /// Authoritative Mover 2.0 state (pure data; safe to snapshot, network, or rollback).
@@ -58,7 +55,9 @@ pub struct MoverSyncState {
     #[serde(default)]
     pub jumps: u8,
     #[serde(default)]
-    pub vault: Option<VaultPath>,
+    pub traversal: Option<TraversalPath>,
+    #[serde(default)]
+    pub dashing: bool,
 }
 
 impl Default for MoverSyncState {
@@ -73,7 +72,8 @@ impl Default for MoverSyncState {
             support: None,
             mode_time: 0.0,
             jumps: 0,
-            vault: None,
+            traversal: None,
+            dashing: false,
         }
     }
 }
@@ -84,6 +84,9 @@ pub struct MoverInputCmd {
     pub look_dir: Vec3,
     pub jump_pressed: bool,
     pub vault_pressed: bool,
+    /// Continuously test approach geometry while walking towards an obstacle.
+    pub auto_traverse: bool,
+    pub slide_pressed: bool,
     pub sprint_down: bool,
     pub warped_root_motion: Option<RootMotionDelta>,
 }
@@ -92,8 +95,6 @@ pub struct MoverInputCmd {
 pub struct ProposedMove {
     pub linear_velocity: Vec3,
     pub delta_yaw: f32,
-    pub ignore_obstacles: bool,
-    pub preferred_mode: Option<ModeId>,
 }
 
 #[derive(Default)]
@@ -119,7 +120,7 @@ pub struct MoverComponent {
     frame: MovementFrame,
     walking: WalkingMode,
     falling: FallingMode,
-    vaulting: VaultingMode,
+    pub(crate) sliding: SlidingMode,
 }
 
 impl MoverComponent {
@@ -140,13 +141,13 @@ impl MoverComponent {
             frame: MovementFrame::default(),
             walking: WalkingMode::default(),
             falling: FallingMode::default(),
-            vaulting: VaultingMode::default(),
+            sliding: SlidingMode::default(),
         }
     }
 
     /// Physics uses the capsule center, animation and movement use the feet.
     pub fn body_offset(&self) -> DVec3 {
-        DVec3::Y * f64::from(self.capsule_half_height + self.capsule_radius)
+        DVec3::Y * f64::from(self.current_half_height() + self.capsule_radius)
     }
 
     pub fn set_speeds(&mut self, walk_speed: f32, sprint_speed: f32) {
@@ -164,7 +165,8 @@ impl MoverComponent {
         match self.state.active_mode {
             ModeId::Walking => &self.walking,
             ModeId::Falling => &self.falling,
-            ModeId::Vaulting => &self.vaulting,
+            ModeId::Vaulting | ModeId::Mantling => &TraversalMode,
+            ModeId::Sliding => &self.sliding,
         }
     }
 
@@ -173,18 +175,31 @@ impl MoverComponent {
     pub fn simulate_frame(
         &mut self,
         input: &MoverInputCmd,
-        query: Option<&dyn PhysicsSceneQuery>,
+        query: Option<engine_physics::QueryView<'_>>,
         plan: engine_core::time::StepPlan,
     ) -> TrajectoryPrediction {
+        self.simulate_with_motion(input, query, plan, None)
+    }
+
+    /// The animation source is shared and immutable. It is consulted only for
+    /// a probe or a live traversal, never for ordinary walking.
+    pub fn simulate_with_motion(
+        &mut self,
+        input: &MoverInputCmd,
+        query: Option<engine_physics::QueryView<'_>>,
+        plan: engine_core::time::StepPlan,
+        motion: Option<&dyn crate::TraversalMotion>,
+    ) -> TrajectoryPrediction {
         self.events = MovementEvents::default();
-        let buttons = u8::from(input.jump_pressed) | (u8::from(input.vault_pressed) << 1);
+        let buttons = u8::from(input.jump_pressed)
+            | (u8::from(input.vault_pressed) << 1)
+            | (u8::from(input.slide_pressed) << 2);
         self.frame.pending_buttons |= buttons & !self.frame.last_buttons;
         self.frame.last_buttons = buttons;
         if let Some(delta) = input.warped_root_motion {
             let pending = self.frame.pending_root.get_or_insert_with(Default::default);
             pending.translation += delta.translation;
             pending.yaw_delta += delta.yaw_delta;
-            pending.ignore_obstacles |= delta.ignore_obstacles;
         }
         let steps = plan.count;
         if steps > 0 {
@@ -194,13 +209,20 @@ impl MoverComponent {
                 root.yaw_delta /= steps as f32;
                 root
             });
-            for step_id in plan.ids() {
+            for (index, step_id) in plan.ids().enumerate() {
                 self.frame.last_step = step_id;
                 cmd.jump_pressed = self.frame.pending_buttons & 1 != 0;
                 cmd.vault_pressed = self.frame.pending_buttons & 2 != 0;
+                cmd.slide_pressed = self.frame.pending_buttons & 4 != 0;
                 self.frame.pending_buttons = 0;
                 self.frame.previous = Some((self.state.position, self.state.orientation));
-                self.frame.prediction = self.integrate(&cmd, query, engine_core::time::FIXED_DT);
+                let substep = query.map(|q| q.at_substep(index as u32));
+                self.frame.prediction = self.integrate(
+                    &cmd,
+                    substep.as_ref().map(|q| q as &dyn PhysicsSceneQuery),
+                    motion,
+                    engine_core::time::FIXED_DT,
+                );
             }
         }
         self.frame.prediction
@@ -234,83 +256,26 @@ impl MoverComponent {
         };
     }
 
-    pub fn vault_duration(&self) -> f32 {
-        self.vaulting.duration_s
-    }
-
-    /// Probe the near face, top, landing support and clearance along the full
-    /// capsule path. Every actual step is swept again against the latest snapshot.
-    pub fn probe_vault(&self, dir: Vec3, q: &dyn PhysicsSceneQuery) -> Option<VaultPath> {
-        let fwd = Vec3::new(dir.x, 0., dir.z).try_normalize()?;
-        let start = self.state.position;
-        let center =
-            start + DVec3::Y * f64::from(self.capsule_half_height + self.capsule_radius + 0.03);
-        let reach = 1.55;
-        let cast = |pos, delta| {
-            q.sweep_capsule(
-                pos,
-                self.capsule_half_height,
-                self.capsule_radius,
-                delta,
-                Some(self.entity),
-            )
-        };
-        let hit = cast(center, fwd * reach)?;
-        if hit.normal.dot(fwd) > -0.45 {
-            return None;
-        }
-        let face = hit.toi * reach + self.capsule_radius;
-        let peak = start + (fwd * (face + 0.08)).as_dvec3();
-        let top = q.support(peak, 1.6, 0., self.entity)?;
-        let height = (top.point.y - start.y) as f32;
-        if !(0.25..=1.25).contains(&height) || top.hit_entity != hit.hit_entity {
-            return None;
-        }
-        let travel = self.vaulting.forward_speed * self.vaulting.duration_s;
-        let exit = start + (fwd * travel).as_dvec3();
-        let floor = q.support(exit, 0.35, 0.45, self.entity)?;
-        if floor.hit_entity == hit.hit_entity {
-            return None;
-        }
-        let end = floor.point;
-        let lift = self.vaulting.apex_height.max(height + 0.26);
-        let mut last = center;
-        for i in 1..=12 {
-            let u = i as f64 / 12.;
-            let p = center + (end - start) * u + DVec3::Y * (4. * u * (1. - u) * f64::from(lift));
-            if cast(last, (p - last).as_vec3()).is_some() {
-                return None;
-            }
-            last = p;
-        }
-        Some(VaultPath {
-            start,
-            end,
-            lift,
-            support: top.point,
-        })
-    }
-
     fn integrate(
         &mut self,
         input: &MoverInputCmd,
         query: Option<&dyn PhysicsSceneQuery>,
+        motion: Option<&dyn crate::TraversalMotion>,
         dt: f32,
     ) -> TrajectoryPrediction {
         let dt = dt.clamp(1e-4, 0.05);
         let was_grounded = self.state.grounded;
-        if input.vault_pressed
-            && was_grounded
-            && self.state.active_mode == ModeId::Walking
-            && let Some(q) = query
-            && let Some(path) = self.probe_vault(input.move_intent, q)
+        self.update_traversal(input, query, motion);
+        let mut cmd = *input;
+        if self.state.traversal.is_some() {
+            cmd.warped_root_motion = motion.and_then(|m| self.traversal_step(m, dt));
+            if cmd.warped_root_motion.is_none() {
+                self.cancel_traversal();
+            }
+        }
+        let input = &cmd;
+        if input.jump_pressed && matches!(self.state.active_mode, ModeId::Walking | ModeId::Falling)
         {
-            self.state.vault = Some(path);
-            self.state.active_mode = ModeId::Vaulting;
-            self.state.grounded = false;
-            self.state.mode_time = 0.;
-            self.events.vault_started = true;
-        } else if input.jump_pressed && self.state.active_mode != ModeId::Vaulting {
             // Walking off a ledge consumes the ground jump.
             let used = if was_grounded {
                 0
@@ -326,13 +291,15 @@ impl MoverComponent {
                 self.events.jump = self.state.jumps;
             }
         }
-        let vaulting = self.state.active_mode == ModeId::Vaulting;
+        let traversing = self.state.traversal.is_some();
+        self.state.dashing = false;
         // 1. Base mode proposed move
         let mut proposed = self.active_mode_ref().generate_move(input, &self.state, dt);
 
-        // 2. Mix active Layered Moves (Dash / Knockback / RootMotionWarpMove)
+        // 2. Mix active Layered Moves (Dash / Knockback)
         let mut i = 0;
-        while i < self.layered_moves.len() {
+        while !traversing && i < self.layered_moves.len() {
+            self.state.dashing |= self.layered_moves[i].is_dash();
             let mix = self.layered_moves[i].mix_mode();
             let (lm_move, finished) = self.layered_moves[i].generate_move(&self.state, dt);
             match mix {
@@ -351,9 +318,6 @@ impl MoverComponent {
                     proposed.delta_yaw = proposed.delta_yaw * (1.0 - w) + lm_move.delta_yaw * w;
                 }
             }
-            if lm_move.ignore_obstacles {
-                proposed.ignore_obstacles = true;
-            }
             if finished {
                 self.layered_moves.swap_remove(i);
             } else {
@@ -362,24 +326,19 @@ impl MoverComponent {
         }
 
         // Apply optional warped root motion directly from UAF when present
-        if let Some(rm) = input.warped_root_motion {
+        if !traversing && let Some(rm) = input.warped_root_motion {
             if rm.translation.length_squared() > 1e-8 {
                 proposed.linear_velocity = rm.translation / dt;
             }
             proposed.delta_yaw += rm.yaw_delta;
-            if rm.ignore_obstacles {
-                proposed.ignore_obstacles = true;
-            }
         }
 
         // 3. Resolve only inward velocity. A second sweep prevents sliding
         // through a corner. Keep a small gap above the supporting surface.
         let mut delta = proposed.linear_velocity * dt;
-        if let Some(q) = query
-            && (!proposed.ignore_obstacles || vaulting)
-        {
+        if let Some(q) = query {
             let mut origin = self.state.position
-                + DVec3::Y * f64::from(self.capsule_half_height + self.capsule_radius + 0.01);
+                + DVec3::Y * f64::from(self.current_half_height() + self.capsule_radius + 0.01);
             let mut remaining = delta;
             delta = Vec3::ZERO;
             for _ in 0..3 {
@@ -388,7 +347,7 @@ impl MoverComponent {
                 }
                 let Some(hit) = q.sweep_capsule(
                     origin,
-                    self.capsule_half_height,
+                    self.current_half_height(),
                     self.capsule_radius,
                     remaining,
                     Some(self.entity),
@@ -406,20 +365,22 @@ impl MoverComponent {
                     break;
                 }
                 remaining -= hit.normal * inward;
-                if vaulting && hit.normal.y < 0.65 {
-                    self.state.vault = None;
+                if traversing && hit.normal.y < 0.65 {
+                    self.state.traversal = None;
                     break;
                 }
             }
         }
+        let step_start = self.state.position;
         self.state.position += delta.as_dvec3();
         self.state.velocity = delta / dt;
         self.state.grounded = false;
         self.state.support = None;
         let can_snap = proposed.linear_velocity.y <= 0.01
-            && (!vaulting
-                || self.state.vault.is_none()
-                || self.state.mode_time + dt >= self.vaulting.duration_s);
+            && self
+                .state
+                .traversal
+                .is_none_or(|path| self.state.mode_time + dt >= path.duration_s);
         if let Some(q) = query {
             let down = if was_grounded { 0.22 } else { 0.04 };
             if can_snap && let Some(hit) = q.support(self.state.position, 0.20, down, self.entity) {
@@ -436,7 +397,7 @@ impl MoverComponent {
                     self.state.grounded = false;
                     self.state.active_mode = ModeId::Falling;
                     self.state.mode_time = 0.;
-                    self.state.vault = None;
+                    self.state.traversal = None;
                     self.state.jumps = 1;
                     self.events.jump = 1;
                 }
@@ -455,8 +416,14 @@ impl MoverComponent {
             self.state.jumps = 0;
         }
 
+        if traversing {
+            // Include any support correction in the final accepted root delta.
+            self.events.traversal_root.translation += (self.state.position - step_start).as_vec3();
+            self.events.traversal_root.yaw_delta += proposed.delta_yaw;
+        }
+
         // Smooth orientation toward explicit look_dir (preserves strafing & backward retreat) or movement velocity
-        if proposed.delta_yaw.abs() > 1e-5 {
+        if traversing || proposed.delta_yaw.abs() > 1e-5 {
             self.state.orientation =
                 (Quat::from_rotation_y(proposed.delta_yaw) * self.state.orientation).normalize();
         } else {
@@ -477,17 +444,16 @@ impl MoverComponent {
 
         // 4. Mode transitions
         self.state.mode_time += dt;
-        let next_mode = proposed.preferred_mode.or_else(|| {
-            self.active_mode_ref()
-                .evaluate_transition(input, &self.state)
-        });
+        let next_mode = self
+            .active_mode_ref()
+            .evaluate_transition(input, &self.state);
         if let Some(m) = next_mode
             && m != self.state.active_mode
         {
             self.state.active_mode = m;
             self.state.mode_time = 0.0;
-            if m != ModeId::Vaulting {
-                self.state.vault = None;
+            if !matches!(m, ModeId::Vaulting | ModeId::Mantling) {
+                self.state.traversal = None;
             }
         }
 

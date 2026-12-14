@@ -1,5 +1,5 @@
 {
-  "priority": ["vault", "land", "double_jump", "jump", "fall", "run", "walk", "idle"],
+  "priority": ["vault", "mantle", "slide", "dash", "land", "double_jump", "jump", "fall", "run", "walk", "idle"],
   "walk_threshold": 0.12,
   "run_threshold": 1.95,
   "blend_s": 0.09,

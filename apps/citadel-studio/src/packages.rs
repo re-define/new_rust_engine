@@ -9,10 +9,23 @@ use std::path::{Path, PathBuf};
 
 pub type StudioScene = ScenePackage<SceneClock>;
 
+/// Interactive, recorded and benchmark frames share the scene's active camera.
+pub fn scene_view(
+    scene: &StudioScene,
+    engine: &EngineRuntime,
+    progress: f32,
+) -> (glam::DVec3, glam::DVec3) {
+    engine
+        .world
+        .resource::<engine_runtime::SceneControls>()
+        .map_or_else(|| scene.sample_camera(progress), |c| c.view)
+}
+
 pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
     let mut registry = SceneRegistry::default();
     scene_highpass::register(&mut registry)?;
     scene_greenreach::register(&mut registry)?;
+    scene_traversal::register(&mut registry)?;
     Ok(registry)
 }
 
@@ -92,7 +105,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes");
         let registry = catalog()?;
         let discovered = registry.discover(&root)?;
-        for name in ["highpass", "greenreach"] {
+        for name in ["highpass", "greenreach", "traversal"] {
             let directory = root.join(name);
             assert!(discovered.iter().any(|p| p.directory() == directory));
             let package = registry.open(resolve_scene(&root, name))?;

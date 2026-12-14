@@ -237,7 +237,7 @@ pub(super) fn run_video_capture(
             engine.day_cycle_enabled,
             FrameInput::WARMUP,
         );
-        let (eye, target) = scene.sample_camera(0.0);
+        let (eye, target) = crate::packages::scene_view(&scene, &engine, 0.);
         let cam = make_camera(
             scene.camera(),
             (eye, target),
@@ -295,7 +295,7 @@ pub(super) fn run_video_capture(
             engine.day_cycle_enabled,
             input,
         );
-        let (eye, target) = scene.sample_camera(progress);
+        let (eye, target) = crate::packages::scene_view(&scene, &engine, progress);
         let offset = jitter(f, width, height);
 
         let cam = make_camera(

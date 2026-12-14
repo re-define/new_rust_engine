@@ -1,4 +1,4 @@
-use crate::mover::{MoverSyncState, ProposedMove, RootMotionDelta};
+use crate::mover::{MoverSyncState, ProposedMove};
 use glam::Vec3;
 
 #[derive(Clone, Copy, Debug)]
@@ -9,8 +9,11 @@ pub enum MixMode {
 }
 
 /// Independent temporary movement effect layered over the active `MovementMode`
-/// (Dash, Knockback, RootMotionWarpMove). Multiple layered moves can overlap & expire automatically.
+/// (Dash, Knockback). Multiple layered moves can overlap & expire automatically.
 pub trait LayeredMove: Send + Sync + 'static {
+    fn is_dash(&self) -> bool {
+        false
+    }
     fn mix_mode(&self) -> MixMode;
     fn generate_move(&mut self, state: &MoverSyncState, dt: f32) -> (ProposedMove, bool);
 }
@@ -23,6 +26,9 @@ pub struct DashMove {
 }
 
 impl LayeredMove for DashMove {
+    fn is_dash(&self) -> bool {
+        true
+    }
     fn mix_mode(&self) -> MixMode {
         MixMode::Override
     }
@@ -35,8 +41,6 @@ impl LayeredMove for DashMove {
             ProposedMove {
                 linear_velocity: dir * self.speed,
                 delta_yaw: 0.0,
-                ignore_obstacles: false,
-                preferred_mode: None,
             },
             finished,
         )
@@ -63,36 +67,8 @@ impl LayeredMove for KnockbackMove {
             ProposedMove {
                 linear_velocity: cur,
                 delta_yaw: 0.0,
-                ignore_obstacles: false,
-                preferred_mode: None,
             },
             self.remaining_s <= 0.0,
-        )
-    }
-}
-
-/// Carries skewed/warped root motion emitted by UAF `MotionWarpingTrait` into Mover 2.0 adjudication.
-#[derive(Clone, Copy, Debug)]
-pub struct RootMotionWarpMove {
-    pub delta: RootMotionDelta,
-    pub blend_weight: f32,
-}
-
-impl LayeredMove for RootMotionWarpMove {
-    fn mix_mode(&self) -> MixMode {
-        MixMode::Blend(self.blend_weight)
-    }
-
-    fn generate_move(&mut self, _state: &MoverSyncState, dt: f32) -> (ProposedMove, bool) {
-        let inv_dt = 1.0 / dt.max(1e-4);
-        (
-            ProposedMove {
-                linear_velocity: self.delta.translation * inv_dt,
-                delta_yaw: self.delta.yaw_delta,
-                ignore_obstacles: self.delta.ignore_obstacles,
-                preferred_mode: None,
-            },
-            true, // single-frame root motion consumption
         )
     }
 }

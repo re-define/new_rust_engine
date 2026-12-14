@@ -1,8 +1,8 @@
 # 引擎架构与一帧的生命周期
 
-[首页](../README.md) · [23 个包的运行手册](modules.md) · [按问题排查](operations.md) · [性能与改进计划](engineering-review.md)
+[首页](../README.md) · [24 个包的运行手册](modules.md) · [按问题排查](operations.md) · [性能与改进计划](engineering-review.md)
 
-一名 NPC 走过桥面时，位置由 Mover 计算，碰撞来自上次物理求解的查询快照，动画根据这次移动选择姿态。World 把显示变换和前后两份骨骼数据交给渲染线程。渲染线程从这些数据准备可见性、阴影和运动向量，最后由 RHI 提交给 GPU。要定位角色抖动，第一步是确认从哪一次交接开始，数据偏离了预期。
+一名 NPC 走过桥面时，位置由 Mover 计算，碰撞来自当前查询树和最近一次交付的动态位姿，动画根据这次移动选择姿态。World 把显示变换和前后两份骨骼数据交给渲染线程。渲染线程从这些数据准备可见性、阴影和运动向量，最后由 RHI 提交给 GPU。要定位角色抖动，第一步是确认从哪一次交接开始，数据偏离了预期。
 
 ## 按任务阅读
 
@@ -24,7 +24,7 @@
 | 层 | 负责的数据与决策 | 修改入口 |
 | --- | --- | --- |
 | 应用和窗口 | 解析命令行、注册可用场景、窗口输入、导出和基准 | [Studio](modules/citadel-studio.md)、[UI](modules/engine-ui.md) |
-| 内容 | 相机路径、日夜、NPC 路线、资产选择、分区蓝图及场景系统 | [共享装配](modules/scene-shared.md)、[Highpass](modules/scene-highpass.md)、[Greenreach](modules/scene-greenreach.md) |
+| 内容 | 相机路径、日夜、NPC 路线、资产选择、分区蓝图及场景系统 | [共享装配](modules/scene-shared.md)、[Highpass](modules/scene-highpass.md)、[Greenreach](modules/scene-greenreach.md)、[Traversal](traversal.md) |
 | 基础服务 | 身份、坐标、内存、依赖分析、工作池、资源句柄、程序化生成 | [Core](modules/engine-core.md)、[Jobs](modules/engine-jobs.md)、[Assets](modules/engine-assets.md)、[Procgen](modules/engine-procgen.md) |
 | 仿真 | 组件、空间索引、活动集合、角色移动、碰撞、动画状态 | [World](modules/engine-world.md)、[Mover](modules/engine-mover.md)、[Physics](modules/engine-physics.md)、[UAF](modules/engine-uaf.md) |
 | 编排 | 装配依赖，推进帧，安排查询发布、线程交接、快照提取 | [Runtime](modules/engine-runtime.md) |
@@ -35,7 +35,7 @@
 
 ## 启动与退出
 
-1. [应用入口](../apps/citadel-studio/src/main.rs)选择窗口或离屏模式。[packages.rs](../apps/citadel-studio/src/packages.rs) 的 `catalog` 注册两个内置构建器。简单名字在场景目录解析，显式传入的目录或清单可以在工作区之外。`--list-scenes` 可先验证清单发现。
+1. [应用入口](../apps/citadel-studio/src/main.rs)选择窗口或离屏模式。[packages.rs](../apps/citadel-studio/src/packages.rs) 的 `catalog` 注册三个内置构建器。简单名字在场景目录解析，显式传入的目录或清单可以在工作区之外。`--list-scenes` 可先验证清单发现。
 2. [SceneRegistry](../crates/engine-runtime/src/scene.rs) 按 `builder` 关联已编译的构建函数，检查清单版本、镜头、流送配置与外部分区。新 JSON 可复用已有构建器。增加新的 Rust 构建器需要链接并注册场景包。
 3. `ScenePackage::load` 把清单中的流送策略写入配置，用传入的创建函数构造运行时。交互模式需要表面和交换链，离屏模式仍需 Vulkan 设备。`EngineConfig.pipeline` 提供渲染系统图工厂，渲染线程初始化时验证系统图。
 4. 构建器借用 `SceneBuilder`，创建资源、实体、分区来源、活动中心、动画映射和场景系统。外部 `.wcell` 在构建后按坐标注册，可替换该位置的内存蓝图。包里保存的是可重新读取的初始描述。运行中的速度、接触和动画相位不会被 `--cook-cells` 保存。
@@ -48,15 +48,18 @@
 
 ```mermaid
 flowchart TD
-    A[上次物理输出] --> B[SceneQuery 与 PhysicsWriteback]
+    A[上次物理输出] --> B[PhysicsFeedback 与 PhysicsWriteback]
     B --> C[PostPhysics 和 PreStreaming]
     C --> D[WorldStreaming 和 StreamingCommit]
     D --> E[PreSimulation 和 FixedSimulation]
     E --> F[AgentActivity 与 PhysicsBindings]
-    F --> G[NpcMover]
-    G --> H[Animation 和 EvaluateAnimation]
+    F --> Q[SceneQuery 和 PreMovement]
+    Q --> G[NpcMover]
+    G --> R[CharacterQueries]
+    R --> H[Animation 和 EvaluateAnimation]
     H --> I[PhysicalPose]
-    I --> J[PhysicsSimulation 提交]
+    I --> S[BoneQueries]
+    S --> J[PhysicsSimulation 提交]
     J -. 下一帧收取 .-> A
     I --> K[BoneSockets 和 LateTransform]
     K --> L[Migration]
@@ -68,20 +71,21 @@ flowchart TD
     P -. 帧槽退役 .-> O
 ```
 
-[WorldSystemGraph](../crates/engine-runtime/src/runtime/graph.rs) 把引擎独占任务、类型化 ECS 阶段和命名场景任务装到一张图。`SceneQuery` 发布只读查询和冲量，`PhysicsWriteback` 回写动态刚体。两者都需要上一轮求解输出。图中允许并行的边界还要服从执行器的借用与提交规则。
+[WorldSystemGraph](../crates/engine-runtime/src/runtime/graph.rs) 编排引擎任务、类型化 ECS 阶段和命名场景任务。`PhysicsFeedback` 导入最近求解的动态位姿和冲量，`PhysicsWriteback` 写回 World。`SceneQuery` 在流送与绑定后更新当前碰撞世界。可并行执行的任务还要满足借用和提交规则。
 
 | 时点 | 此时可靠的输入 | 此时写入会影响什么 |
 | --- | --- | --- |
-| `PostPhysics` | 最新已完成求解，首次可能没有查询 | 本帧流送前的游戏状态 |
+| `PostPhysics` | 最新已完成求解，首次可能没有结果 | 本帧流送前的游戏状态 |
 | `PreStreaming` | 当前相机与已有分区 | 本次驻留选择，例如额外模拟中心 |
-| `StreamingCommit` | 已完成发布的区块 | 给新实体装配本帧需要的组件。新碰撞体仍需等物理查询更新 |
+| `StreamingCommit` | 已完成发布的区块 | 组装本帧组件，碰撞资产就绪后可在本帧进入查询 |
 | `PreSimulation` 和 `FixedSimulation` | 已发布的组件 | 本帧活动集合、刚体绑定及移动输入 |
-| `Animation` | Mover 的模拟状态和事件 | 随后的图求值和物理姿态 |
+| `PreMovement` | 已完成本帧绑定的同步查询 | 角色行为与运动意图 |
+| `Animation` | Mover 的模拟状态、事件和新胶囊 | 随后的图求值和物理姿态 |
 | `LateTransform` | 当前蒙皮和骨骼挂点 | 本次迁移与提取。已经交给物理的输入不会追溯修改 |
 | `RenderExtraction` | 空间索引已迁移 | 本次快照可见的表现数据 |
 | `EndFrame` | 不可变快照已形成 | 后续帧状态。已经提取的列保持不变 |
 
-`PhysicsSimulation` 节点计时覆盖提交动作。后台求解可以同挂点、迁移、提取重叠。若求解太慢，游戏线程下一次在 `PhysicsReceive` 才出现等待。分析时同时读 `Physics solve (async)`、`Query clone (async)` 和 `Physics receive`。
+常规模式下 `PhysicsSimulation` 节点计时覆盖提交动作。后台求解可以同挂点、迁移、提取重叠。若求解太慢，游戏线程下一次在 `PhysicsReceive` 才出现等待。调试单步在提交节点内等待并重新发布结果。详见[移动时读取的查询与帧末结果](animation-physics-sync.md#用同一个实体逐项对照)。分析时同时读 `Physics solve (async)`、`Query sync (GT)` 和 `Physics receive`。
 
 ## 帧时间与模拟步
 
@@ -91,7 +95,8 @@ flowchart TD
 | --- | --- | --- |
 | [固定阶段](../crates/engine-runtime/src/runtime/graph.rs) | 沿 `steps.ids()` 逐步运行已注册系统 | `ctx.time.frame_id` 相同，`ctx.step_id` 逐次增加，`ctx.dt()` 为 1/60 |
 | [Mover](../crates/engine-mover/src/mover.rs) | 已就绪的角色消费当前步区间，未激活的角色不补历史 | `last_step_id()` 反映角色实际积分进度 |
-| [物理线程](../crates/engine-physics/src/thread.rs) | 同步输入后按本批步数调用后端，零步也能更新查询 | `SceneQueries::stamp()` 返回实际发布的提交帧和步计划 |
+| [查询树](../crates/engine-physics/src/query.rs) | 游戏线程同步编辑，控制器按步读取 | `SceneQueries::stamp()` 提供查询帧和步计划 |
+| [物理线程](../crates/engine-physics/src/thread.rs) | 同步输入并按本批步数求解，零步也接收结构变更 | `PhysicsFeedback::stamp()` 标识最近完成的提交 |
 | [渲染](../crates/engine-render-core/src/snapshot.rs) | 从 `RenderSnapshot.time` 取得同一份帧时间 | `history_epoch` 标记切镜，帧号仍连续 |
 
 交互帧接纳最多 50 ms 的游戏时间。录像按输出帧率推进全部到期步。普通模式下一轮领取物理，调试单步会等待当前提交。UI、性能计时和资源回收仍独立工作。

@@ -1,5 +1,5 @@
 use crate::mover::{MoverInputCmd, MoverSyncState, ProposedMove};
-use glam::{DVec3, Vec3};
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -7,11 +7,12 @@ pub enum ModeId {
     Walking,
     Falling,
     Vaulting,
+    Mantling,
+    Sliding,
 }
 
 /// Mutually exclusive locomotion mode (only one active per Mover at any instant).
 pub trait MovementMode: Send + Sync + 'static {
-    fn id(&self) -> ModeId;
     fn generate_move(&self, input: &MoverInputCmd, state: &MoverSyncState, dt: f32)
     -> ProposedMove;
     fn evaluate_transition(&self, _input: &MoverInputCmd, state: &MoverSyncState)
@@ -36,10 +37,6 @@ impl Default for WalkingMode {
 }
 
 impl MovementMode for WalkingMode {
-    fn id(&self) -> ModeId {
-        ModeId::Walking
-    }
-
     fn generate_move(
         &self,
         input: &MoverInputCmd,
@@ -62,8 +59,6 @@ impl MovementMode for WalkingMode {
         ProposedMove {
             linear_velocity: Vec3::new(blended.x, 0.0, blended.z),
             delta_yaw: 0.0,
-            ignore_obstacles: false,
-            preferred_mode: None,
         }
     }
 
@@ -99,10 +94,6 @@ impl Default for FallingMode {
 }
 
 impl MovementMode for FallingMode {
-    fn id(&self) -> ModeId {
-        ModeId::Falling
-    }
-
     fn generate_move(
         &self,
         input: &MoverInputCmd,
@@ -126,8 +117,6 @@ impl MovementMode for FallingMode {
         ProposedMove {
             linear_velocity: vel,
             delta_yaw: 0.0,
-            ignore_obstacles: false,
-            preferred_mode: None,
         }
     }
 
@@ -145,42 +134,14 @@ impl MovementMode for FallingMode {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct VaultingMode {
-    pub duration_s: f32,
-    pub forward_speed: f32,
-    pub apex_height: f32,
-}
+pub struct TraversalMode;
 
-impl Default for VaultingMode {
-    fn default() -> Self {
-        Self {
-            duration_s: 0.72,
-            forward_speed: 4.5,
-            apex_height: 1.1,
-        }
-    }
-}
-
-impl MovementMode for VaultingMode {
-    fn id(&self) -> ModeId {
-        ModeId::Vaulting
-    }
-
-    fn generate_move(
-        &self,
-        _input: &MoverInputCmd,
-        state: &MoverSyncState,
-        dt: f32,
-    ) -> ProposedMove {
-        let Some(path) = state.vault else {
-            return ProposedMove::default();
-        };
-        let u = ((state.mode_time + dt) / self.duration_s).min(1.);
-        let target = path.start.lerp(path.end, f64::from(u))
-            + DVec3::Y * f64::from(path.lift * 4. * u * (1. - u));
+impl MovementMode for TraversalMode {
+    fn generate_move(&self, input: &MoverInputCmd, _: &MoverSyncState, dt: f32) -> ProposedMove {
+        let root = input.warped_root_motion.unwrap_or_default();
         ProposedMove {
-            linear_velocity: (target - state.position).as_vec3() / dt,
-            ..Default::default()
+            linear_velocity: root.translation / dt,
+            delta_yaw: root.yaw_delta,
         }
     }
 
@@ -189,7 +150,10 @@ impl MovementMode for VaultingMode {
         _input: &MoverInputCmd,
         state: &MoverSyncState,
     ) -> Option<ModeId> {
-        if state.mode_time >= self.duration_s || state.vault.is_none() {
+        if state
+            .traversal
+            .is_none_or(|path| state.mode_time >= path.duration_s)
+        {
             Some(if state.grounded {
                 ModeId::Walking
             } else {
@@ -198,5 +162,56 @@ impl MovementMode for VaultingMode {
         } else {
             None
         }
+    }
+}
+
+/// A planted slide loses speed. Under a low ceiling it becomes a steerable
+/// crouch until a standing capsule fits again.
+#[derive(Clone, Copy, Debug)]
+pub struct SlidingMode {
+    pub duration_s: f32,
+    pub entry_speed: f32,
+    pub drag: f32,
+    pub crawl_speed: f32,
+    pub capsule_half_height: f32,
+}
+
+impl Default for SlidingMode {
+    fn default() -> Self {
+        Self {
+            duration_s: 0.75,
+            entry_speed: 7.2,
+            drag: 5.8,
+            crawl_speed: 1.65,
+            capsule_half_height: 0.20,
+        }
+    }
+}
+
+impl MovementMode for SlidingMode {
+    fn generate_move(
+        &self,
+        input: &MoverInputCmd,
+        state: &MoverSyncState,
+        dt: f32,
+    ) -> ProposedMove {
+        let motion = state.velocity.with_y(0.);
+        let mut velocity = if state.mode_time < self.duration_s {
+            motion.normalize_or_zero() * (motion.length() - self.drag * dt).max(0.)
+        } else {
+            let intent = input.move_intent.with_y(0.).clamp_length_max(1.);
+            motion.lerp(intent * self.crawl_speed, (18. * dt).min(1.))
+        };
+        if !state.grounded {
+            velocity.y = state.velocity.y + FallingMode::default().gravity * dt;
+        }
+        ProposedMove {
+            linear_velocity: velocity,
+            ..Default::default()
+        }
+    }
+    fn evaluate_transition(&self, _: &MoverInputCmd, _: &MoverSyncState) -> Option<ModeId> {
+        // The Mover checks overhead clearance before it can raise the capsule.
+        None
     }
 }

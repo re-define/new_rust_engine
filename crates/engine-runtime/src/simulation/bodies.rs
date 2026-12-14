@@ -66,8 +66,9 @@ pub(crate) struct BodyBindings {
     seen: HashSet<EntityId>,
     pub(super) waiting: HashSet<EntityId>,
     revision: u64,
-    // The current input becomes queryable only on the next physics reply.
+    // Only unresolved asset dependencies can block an active cell.
     pending_cells: HashSet<glam::IVec3>,
+    pose_changes: Vec<EntityId>,
 }
 impl BodyBindings {
     pub fn register(&mut self, world: &mut World, body: PhysicsBodySpawn) {
@@ -258,7 +259,7 @@ impl BodyBindings {
                     kind,
                     position,
                     rotation: row.transform.rot(),
-                    shape: proxy.shape.clone(),
+                    shape: (&proxy.shape).into(),
                     mass: proxy.mass,
                     friction: proxy.friction,
                     restitution: proxy.restitution,
@@ -266,6 +267,17 @@ impl BodyBindings {
                     angular_velocity: Vec3::ZERO,
                 }
             };
+            // An actor may have gone dormant mid-slide. Rebind at its actual stance.
+            if let Some(mover) = world.component::<engine_mover::MoverComponent>(id)
+                && mover.sliding()
+            {
+                body.position = mover.state.position + mover.body_offset();
+                body.rotation = mover.state.orientation;
+                body.shape = engine_physics::PhysicsShape::capsule_y(
+                    mover.current_half_height(),
+                    mover.capsule_radius,
+                );
+            }
             if let Some(t) = trigger {
                 input.trigger_zones.push((id, t.0));
             }
@@ -282,10 +294,6 @@ impl BodyBindings {
                 body.angular_velocity = v.1;
             }
             self.waiting.remove(&id);
-            if body.kind == BodyKind::Static {
-                self.pending_cells
-                    .insert(world.chunk_coord_for_pos(position));
-            }
             const BONE: u32 = 1 << 31;
             const CAPSULE: u32 = 1 << 30;
             if let Some(bone) = world.component::<crate::BoneCollider>(id) {
@@ -296,6 +304,38 @@ impl BodyBindings {
             }
             self.live.insert(id, source);
             input.spawn_bodies.push(body);
+        }
+        // Controller capsules, motors and animated bones have dedicated target producers.
+        // All other authored colliders follow world transform edits before any character sweeps.
+        world.drain_physics_poses(&mut self.pose_changes);
+        for &id in &self.pose_changes {
+            if !self.live.contains_key(&id)
+                || world.component::<crate::BoneCollider>(id).is_some()
+                || world
+                    .component::<crate::runtime::RotationMotor>(id)
+                    .is_some()
+            {
+                continue;
+            }
+            let Some(row) = world.get_row(id) else {
+                continue;
+            };
+            if row
+                .tags
+                .intersects(EntityTags::DYNAMIC_BODY | EntityTags::MOVER_ENABLED)
+            {
+                continue;
+            }
+            let mut pos = world.world_position(id).unwrap();
+            let mut rot = row.transform.rot();
+            if let Some(recipe) = world.component::<BodyRecipe>(id) {
+                if recipe.body.kind == BodyKind::Dynamic {
+                    continue;
+                }
+                pos += recipe.offset;
+                rot *= recipe.relative_rotation;
+            }
+            input.pose_targets.push((id, pos, rot));
         }
         self.sync_links(world, input);
         for id in &self.waiting {

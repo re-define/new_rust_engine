@@ -1,0 +1,129 @@
+//! Geometry is built once per recipe. Queries and the solver share immutable shape data.
+use engine_assets::ColliderShape;
+use glam::{DVec3, Quat};
+use rapier3d::prelude::*;
+
+const LWC_ORIGIN_QUANT_M: f64 = 128.0;
+const LWC_REBASE_THRESHOLD_M: f64 = 256.0;
+
+#[derive(Clone, Debug)]
+pub struct PhysicsShape(pub(crate) SharedShape);
+
+impl From<&ColliderShape> for PhysicsShape {
+    fn from(shape: &ColliderShape) -> Self {
+        Self(build_shape(shape))
+    }
+}
+
+impl From<ColliderShape> for PhysicsShape {
+    fn from(shape: ColliderShape) -> Self {
+        Self::from(&shape)
+    }
+}
+
+impl PhysicsShape {
+    pub fn capsule_y(half_height: f32, radius: f32) -> Self {
+        Self::from(ColliderShape::CapsuleY {
+            half_height,
+            radius,
+        })
+    }
+    pub fn capsule_dimensions(&self) -> Option<(f32, f32)> {
+        let c = self.0.as_capsule()?;
+        Some((c.half_height(), c.radius))
+    }
+}
+
+pub(crate) fn next_origin(origin: DVec3, viewer: DVec3) -> DVec3 {
+    let offset = viewer - origin;
+    if !viewer.is_finite() || offset.x.hypot(offset.z) <= LWC_REBASE_THRESHOLD_M {
+        return origin;
+    }
+    let quantize = |x: f64| (x / LWC_ORIGIN_QUANT_M).round() * LWC_ORIGIN_QUANT_M;
+    DVec3::new(quantize(viewer.x), 0., quantize(viewer.z))
+}
+
+pub(crate) fn local_pose(origin: DVec3, position: DVec3, rotation: Quat) -> Isometry<f32> {
+    let d = (position - origin).as_vec3();
+    Isometry::from_parts(
+        Translation::new(d.x, d.y, d.z),
+        nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
+            rotation.w, rotation.x, rotation.y, rotation.z,
+        )),
+    )
+}
+
+/// One-based step index. Both the solver and the synchronous sweep use this pose.
+pub(crate) fn substep_pose(
+    start: &Isometry<f32>,
+    end: &Isometry<f32>,
+    i: u32,
+    count: u32,
+) -> Isometry<f32> {
+    if i >= count {
+        *end
+    } else {
+        start
+            .try_lerp_slerp(end, i as f32 / count as f32, 1e-6)
+            .unwrap_or(*end)
+    }
+}
+
+fn build_shape(shape: &ColliderShape) -> SharedShape {
+    match shape {
+        ColliderShape::Box { half_extents } => SharedShape::cuboid(
+            half_extents[0].max(0.05),
+            half_extents[1].max(0.05),
+            half_extents[2].max(0.05),
+        ),
+        ColliderShape::Sphere { radius } => SharedShape::ball(radius.max(0.05)),
+        ColliderShape::CapsuleY {
+            half_height,
+            radius,
+        } => SharedShape::capsule_y(half_height.max(0.05), radius.max(0.05)),
+        ColliderShape::ConvexHull { points } => {
+            let pts: Vec<Point<f32>> = points.iter().map(|p| point![p[0], p[1], p[2]]).collect();
+            SharedShape::convex_hull(&pts).unwrap_or_else(|| SharedShape::ball(0.5))
+        }
+        ColliderShape::TriMesh { vertices, indices } => {
+            if vertices.len() >= 3 && !indices.is_empty() {
+                let verts: Vec<Point<f32>> =
+                    vertices.iter().map(|p| point![p[0], p[1], p[2]]).collect();
+                SharedShape::trimesh(verts, indices.clone())
+            } else {
+                SharedShape::cuboid(0.5, 0.5, 0.5)
+            }
+        }
+        ColliderShape::HeightField {
+            nrows,
+            ncols,
+            heights,
+            scale,
+        } => {
+            if *nrows >= 2 && *ncols >= 2 && heights.len() == (*nrows) * (*ncols) {
+                let mat = DMatrix::from_row_slice(*nrows, *ncols, heights);
+                SharedShape::heightfield(
+                    mat,
+                    vector![scale[0].max(0.1), scale[1].max(0.1), scale[2].max(0.1)],
+                )
+            } else {
+                SharedShape::cuboid(1.0, 0.1, 1.0)
+            }
+        }
+        ColliderShape::Compound { parts } => {
+            let mut sub = Vec::with_capacity(parts.len());
+            for (pos, rot, sub_shape) in parts {
+                let q = nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
+                    rot[3], rot[0], rot[1], rot[2],
+                ));
+                let iso = Isometry::from_parts(Translation::new(pos[0], pos[1], pos[2]), q);
+                sub.push((iso, build_shape(sub_shape)));
+            }
+            if sub.is_empty() {
+                SharedShape::ball(0.5)
+            } else {
+                SharedShape::compound(sub)
+            }
+        }
+    }
+}

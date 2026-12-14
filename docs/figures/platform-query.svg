@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 344" role="img" aria-labelledby="title desc">
+  <title id="title">同一束支撑射线，平台向右移了五厘米</title>
+  <desc id="desc">侧视平台左缘附近，两个局部图使用相同水平比例。射线固定在负零点四八米。步零时它在边缘内两厘米，第一步结束时在边缘外三厘米。</desc>
+  <style>
+    text { font:19px "Segoe UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif; fill:#17324b }
+    .title { font-size:22px; font-weight:600 }
+    .small { font-size:17px; fill:#496278 }
+    .ray { fill:none; stroke:#2558a2; stroke-width:3; stroke-dasharray:7 5 }
+    .edge { fill:#d9e7ee; stroke:#8199aa; stroke-width:1.5 }
+    .dim { fill:none; stroke:currentColor; stroke-width:2 }
+    .hit { color:#08786d; fill:#08786d }
+    .miss { color:#ae441f; fill:#ae441f }
+  </style>
+  <rect width="920" height="344" rx="14" fill="#f6fafc"/>
+  <path d="M460 18V326" stroke="#ccdae3" stroke-width="2"/>
+  <g>
+    <text x="24" y="36" class="title">移动前 · 第 0 步</text>
+    <text x="200" y="80" text-anchor="middle" class="small">脚底中心 X = −0.48 m</text>
+    <path d="M200 92V190" class="ray"/>
+    <path d="M152 190H433V244H152Z" class="edge"/>
+    <path d="M152 190H433" stroke="#08786d" stroke-width="4"/>
+    <path class="dim hit" d="M152 132V156M152 144H200M200 132V156"/>
+    <text x="138" y="150" text-anchor="end" class="hit">2 cm</text>
+    <circle cx="200" cy="190" r="7" class="hit"/>
+    <text x="292" y="225" text-anchor="middle">平台</text>
+    <text x="152" y="271" text-anchor="middle" class="small">左缘 −0.50 m</text>
+    <text x="230" y="317" text-anchor="middle" class="title hit">命中 · 在边缘内</text>
+  </g>
+  <g transform="translate(460 0)">
+    <text x="24" y="36" class="title">右移 5 cm · 第 1 步结束</text>
+    <text x="200" y="80" text-anchor="middle" class="small">脚底中心 X = −0.48 m</text>
+    <path d="M152 244V190H272" fill="none" stroke="#8199aa" stroke-width="1.5" stroke-dasharray="5 5"/>
+    <path d="M272 190H433V244H272Z" class="edge"/>
+    <path d="M272 190H433" stroke="#08786d" stroke-width="4"/>
+    <path d="M200 92V235" class="ray"/>
+    <path class="dim miss" d="M200 132V156M200 144H272M272 132V156"/>
+    <text x="286" y="150" class="miss">3 cm</text>
+    <path d="M193 183L207 197M207 183L193 197" stroke="#ae441f" stroke-width="4"/>
+    <text x="352" y="225" text-anchor="middle">平台</text>
+    <text x="136" y="221" text-anchor="end" class="small">原左缘</text>
+    <text x="272" y="271" text-anchor="middle" class="small">左缘 −0.45 m</text>
+    <text x="230" y="317" text-anchor="middle" class="title miss">落空 · 在边缘外</text>
+  </g>
+</svg>

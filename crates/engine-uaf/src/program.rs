@@ -415,10 +415,16 @@ impl EvaluationVm {
         inst: &mut UafInstance,
     ) -> RootMotionDelta {
         let mut root = RootMotionDelta::default();
-        // Root motion and warp output remain available to controllers even
-        // when an authored traversal replaces the locomotion pose.
+        // Keep the locomotion clock warm for the exit blend. Traversal root
+        // motion was already extracted, warped and resolved by the fixed steps.
         stack.matching.advance(ctx, inst, &mut root);
-        stack.warping.evaluate(ctx, inst, &mut root);
+        if ctx.physics.traversal.is_some()
+            || ctx.physics.traversal_root.translation != glam::Vec3::ZERO
+        {
+            root = ctx.physics.traversal_root;
+        } else {
+            stack.warping.evaluate(ctx, inst, &mut root);
+        }
         let inertializing = stack.inertialization.advance(ctx.dt, inst);
         let graph = &ctx.bank.graph.evaluation;
         if graph.changed_since(&inst.last_evaluation) {

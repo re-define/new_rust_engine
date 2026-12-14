@@ -39,7 +39,7 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[render-material](render-material.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[render-material](render-material.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
 
 [registry.rs](../../crates/engine-assets/src/registry.rs) · [types.rs](../../crates/engine-assets/src/types.rs) · [gltf_loader.rs](../../crates/engine-assets/src/gltf_loader.rs) · [clod.rs](../../crates/engine-assets/src/clod.rs) · [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) · [dag_paging.rs](../../crates/engine-assets/src/dag_paging.rs) · [bcn.rs](../../crates/engine-assets/src/bcn.rs) · [io_service.rs](../../crates/engine-assets/src/io_service.rs) · [assembly.rs](../../crates/engine-assets/src/assembly.rs) · [foliage.rs](../../crates/engine-assets/src/foliage.rs)
 

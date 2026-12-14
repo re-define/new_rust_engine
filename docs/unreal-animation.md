@@ -95,6 +95,8 @@ flowchart LR
 - 回到 PoseSearch 的 `PoseSearchLibrary.cpp` 837～883。中断策略和能否续播决定是否为旧姿态评分，再在候选数据库中搜索并取结果。`PoseSearchDatabase.cpp` 的 `SearchContinuingPose` 1857、`SearchPCAKDTree` 2093、`SearchVPTree` 2463、`SearchBruteForce` 2590 是比较入口。数据库配置决定搜索路径。
 - 调试时固定一段输入，分别记录预期轨迹、当前脚相位、续播代价、新候选代价、选择时刻和混合时间。若检索本身稳定但画面脚滑，下一步查根位移与实际 Mover 速度。参阅 [Motion Matching 调试工具](https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-matching-debugging-in-unreal-engine)。
 
+想知道动画事件可以放在物理前还是物理后、哪些动画逻辑能跟着移动步执行，可继续看 [UAF 模块事件、ChaosMover 和 MoverAnimNext 的源码对照](animation-physics-sync.md#mover-和-uaf-还有哪些接法)。
+
 ## 带回 Rust 引擎的三个实验
 
 1. **观察分支成本**。给 [VM](../crates/engine-uaf/src/program.rs) 的双分支图输入 0、0.4、1 三组权重，比较活动掩码、采样次数、任务数和栈深。再让两路引用同一子图，观察共享缓存。

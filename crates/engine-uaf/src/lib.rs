@@ -6,9 +6,13 @@ pub mod program;
 pub use program::{EvaluationGraph, EvaluationStats};
 pub mod graph;
 pub use graph::{AnimState, AnimationGraph, GraphPlayer};
+mod full_body_ik;
 pub mod motion_bank;
 pub mod traits;
+pub use full_body_ik::{ContactReport, FullBodyRig};
+mod traversal;
 pub mod warping;
+pub use traversal::TraversalPose;
 
 pub use motion_bank::{
     BoneMask, CharacterProfile, MirrorBoneTable, MotionBank, MotionPose, PcaKdTree, SearchHit,

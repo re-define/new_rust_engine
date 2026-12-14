@@ -1,78 +1,57 @@
-# 物理世界、角色移动与查询快照
+# 物理世界、同步查询与异步模拟
 
-[架构](architecture.md) · [动画执行](animation-runtime.md) · [流送](streaming.md) · [物理包接口](modules/engine-physics.md) · [ECS 评审](ecs-review.md)
+[首页](../README.md) · [物理基础](physics-basics.md) · [引擎时钟](engine-time.md) · [测量与 UE 对照](animation-physics-sync.md) · [训练场](traversal.md)
 
-角色脚底、胶囊、刚体和屏幕上的模型有各自的更新时间。排查位置错位时，第一步是确认读的是谁的坐标和哪次提交的结果。
+`engine-physics` 负责碰撞几何、空间查询和刚体模拟。`engine-mover` 对角色有最终位移决定权。`engine-uaf` 提供可供移动使用的根轨迹和用于显示的姿态。World 将它们接成一张有顺序的系统图。
 
-| 对象 | 负责更新的系统 | 其他系统读到什么 |
+| 数据 | 写入方 | 哪个状态可读 |
 | --- | --- | --- |
-| NPC 脚底和朝向 | [Mover](../crates/engine-mover/src/mover.rs) 根据行为意图、固定步和只读查询积分 | 游戏线程回写世界变换，同时给胶囊发运动学目标 |
-| 静态支撑、运动平台 | `PhysicsBindings` 系统通过 [BodyBindings](../crates/engine-runtime/src/simulation/bodies.rs) 建立代理，旋转马达等系统提交目标 | 查询看到上次完成的碰撞体位置。运动平台可通过求解影响动态体 |
-| 动态道具和动态骨骼 | [RapierBackend](../crates/engine-physics/src/rapier_backend.rs) 独占求解 | World 收到最新模拟变换。显示缓存另外保存最后两个子步的插值结果 |
-| 角色关节 | UAF 给源姿态，[PhysicalPose](../crates/engine-runtime/src/physical.rs) 合成显示姿态 | 运动学骨骼跟随动画，动态骨骼可由关节驱动并按权重反向影响画面。根位置仍由 Mover 写入 |
+| 静态环境、门、运动平台 | 游戏线程把流送和场景目标写入 `QueryWorld` | 这一帧已知的位姿，运动学碰撞体还提供按步采样 |
+| 角色 | `NpcMover` 按固定步扫掠胶囊并提交脚点 | `CharacterQueries` 后可读新的胶囊位置和半高 |
+| 骨骼 | `PhysicalPose` 发布运动学目标及关节驱动 | `BoneQueries` 同步已知目标。动态骨骼下次求解才得到新结果 |
+| 刚体、接触、触发事件 | Rapier 工作线程 | 最近已完成的求解批次，使用独立的 `PhysicsStamp` |
 
 ## 一次提交跨两帧
 
-窗口入口和离屏入口都通过 [`EngineRuntime::new_with_device`](../crates/engine-runtime/src/runtime.rs) 构造 Rapier 后端，`PhysicsThread::spawn<B: PhysicsBackend>` 接受实现了接口的后端。替换求解器时要改运行时的创建点。场景只需注册刚体、碰撞资产、关节和意图。物理线程不借用可变 World。
+1. `PhysicsReceive` 领取上一批输出。`PhysicsFeedback` 归并接触，`QueryWorld::sync_dynamics` 导入动态变换。`PhysicsWriteback` 写回 World。常规模式至多一批在途，如果工作线程没完成，领取会等待。
+2. 完成世界流送、固定逻辑和绑定后，`SceneQuery` 在游戏线程登记本帧的结构和目标。场景可在 `Phase::PreMovement` 调用 `SceneQueries::spatial()`，此时射线和扫掠都同步返回。
+3. `NpcMover` 并行借用同一只读视图，读者退出后依次同步角色与骨骼变更。`QueryCursor` 只处理自上次同步之后追加的目标、传送和形状。最后把输入整体交给物理线程，避免多个消费者各自从 ECS 重建一遍。
+4. [PhysicsThread](../crates/engine-physics/src/thread.rs) 持有后端，按 `StepPlan` 求解并发送 `PhysicsOutputBuffer`。输出带动态姿态、速度、接触和时间戳。输出中的向量容量可回收。按 N 单步时本次提交也收口，再返回画面。
 
-```mermaid
-sequenceDiagram
-    participant W as World 游戏线程
-    participant Q as 只读查询和角色作业
-    participant P as 物理线程
-    P-->>W: PhysicsReceive 领取 N−1 结果
-    W->>Q: SceneQuery 发布查询和冲量
-    W->>W: PhysicsWriteback 写回动态体
-    W->>W: 流送提交、活动集合、刚体绑定
-    Q->>Q: NpcMover 和姿态求值
-    Q-->>W: 角色目标和骨骼驱动
-    W->>P: PhysicsSimulation 提交 N
-    par 后台求解
-        P->>P: 同步输入、固定步、发布查询
-    and 本帧其余工作
-        W->>W: 挂点、迁移、提取显示快照
-    end
-    P-->>W: N+1 的 PhysicsReceive 领取 N
-```
-
-[执行图](../crates/engine-runtime/src/runtime/graph.rs)中的 `SceneQuery` 和 `PhysicsWriteback` 都依赖 `PhysicsReceive`。上图按一次读取顺序展开。`PhysicsSimulation` 记录的是提交操作，实际求解在[工作线程](../crates/engine-physics/src/thread.rs)。请求和结果通道容量各为 1，`in_flight` 禁止在领取前再提交。若求解迟到，下一次接收会等待。首次启动没有上一帧，`SceneQueries::source_frame()` 和 `spatial()` 都可能为空。
-
-[接收与写回](../crates/engine-runtime/src/runtime/physics.rs)将上一份输出归还给线程，保留查询引用及各向量的容量供下次复用。`PhysicsInputBuffer` 每帧从 `Frame` 移交，包含进出、碰撞过滤、归属、关节、运动学目标、冲量、传送和模拟原点。`PhysicsOutputBuffer` 装有动态变换、速度、接触、触发事件、查询和时钟信息。两者的容器大小不能代表求解器内存，见[内存分布](memory-layout.md)。
+[系统顺序](../crates/engine-runtime/src/runtime/graph.rs) · [帧内收发](../crates/engine-runtime/src/runtime/physics.rs) · [查询接口](../crates/engine-physics/src/backend.rs)
 
 ## 刚体如何进入和离开
 
 1. 代码注册的 `PhysicsBodySpawn` 保存生成配方，组件路径使用 `PhysicsProxyComponent` 引用碰撞资产。绑定系统合并驻留变化、组件增删、等待资产和修订变化。实体关联使用完整 `EntityId`。
 2. 有效的活动代理才进入求解器。对资产代理，`DYNAMIC_BODY` 优先，其次 `KINEMATIC`，否则为静态。渲染网格和碰撞形状各自加载，换材质不会改变碰撞。
 3. 失活或替换先移除旧刚体。仍存在的实体可以通过 `SuspendedVelocity` 或刚收回的速度恢复线速度和角速度。卸载并销毁实体后，不能依靠旧代次找回状态。子体上的 `JointLink` 只有在两端都存在时才建立，一端替换会清理旧约束。
-4. 新建静态体所在格和仍在等待代理的格进入 `pending_cells`。Mover 分别检查脚下格与可选支撑格。注册了蓝图的格必须处于 `ActiveSim`，还要通过待处理检查并有可读查询。首帧允许给空调色板准备冷启动姿态，此时不推进移动。
+4. `pending_cells` 只拦截确实仍缺少代理资产的格。脚下格和支撑格还需处于活动层。刚登记的静态碰撞在本帧即可用。远端重置会先清除移动历史，目的地未就绪时冻结移动，避免角色在未加载的地面上做自由落体。
 
-举例来说，第 N 帧刚发布一座桥的详细模型和碰撞代理。当前查询仍可能来自 N−1。角色会等待新支撑进入求解器，下一次收回结果后再按条件移动。若持续不走，依次记录脚底格、支撑格、`pending_cells`、代理资产修订和查询来源帧。只检查桥有没有绘制会遗漏后三项。
+[BodyBindings](../crates/engine-runtime/src/simulation/bodies.rs) 还消费 World 的碰撞变换变更。角色胶囊、旋转马达和骨骼由各自的系统写目标，每个代理只保留一条驱动路径。对大型场景，重点检查开始驻留、离开驻留、原地替换和代次复用四种情况。
 
 ## 时间、空间和求解步骤
 
-[EngineClock](../crates/engine-core/src/time.rs)在游戏线程规划本帧的整步。物理收到 `FrameTime` 后直接使用 `steps.count` 和固定步长。活动且支撑已就绪的 Mover 使用同一串步号。交互 100 ms 卡顿在正常倍率下只接纳 50 ms，输出 3 步。离线 10 FPS 则每帧完整处理 6 步。冷启动和休眠不会给每个角色积压待补时间。
+[EngineClock](../crates/engine-core/src/time.rs) 给出共享的 60 Hz 固定步计划。交互模式正常倍率下的 100 ms 卡顿只接纳 50 ms，最多推进 3 步。离线 10 FPS 每帧完整处理 6 步。暂停仍同步结构与变换，既不会积累补步债务，也不会把编辑时的移动速度带入恢复帧。
 
-**看一个平台**。假定本轮时间覆盖 3 步，一个运动学平台的 X 从 1.0 m 移向 1.3 m。`RapierBackend::advance` 取起始变换和目标，按 1/3、2/3、3/3 分配，三个目标依次是 1.1、1.2、1.3 m。这样平台每步对应约 6 m/s。如果第一步就送到 1.3 m，表观速度会先冲到 18 m/s，后两步又变成零。接触平台的箱子会感到一次突变。
+例子中一个平台在三步内从 X=1.0 移到 1.3 m。查询和后端都通过 [substep_pose](../crates/engine-physics/src/geometry.rs) 取 1.1、1.2、1.3 m。旋转用球面插值。角色逐步读取 `QueryView::at_substep` 的第 0、1、2 个样本。主视图使用批次目标，动态体取最近交付的求解位置。详细对照见[平台实验](animation-physics-sync.md#实验平台从脚下移开)。
 
-**查询能看到哪一步**。假设上次已完成第 40 步，本轮计划 41～43。游戏线程的三次 Mover 积分都使用已发布的那份查询。平台的三个中间目标在物理线程内依次生效。正常模式下，下一轮领取后查询才会报告第 43 步。调试单步会在提交后等待，再发布新查询和动态体变换。该帧提交前做过的移动与骨骼混合不会自动重跑。
-
-| 阶段 | 运行逻辑 | 影响 |
-| --- | --- | --- |
-| 变换坐标 | `viewer_origin` 来自模拟中心。水平距离超过 256 m 时，X、Z 四舍五入到 128 m 网格，Y 原点固定为 0。移动所有刚体并更新查询 | 世界位置为 `DVec3`，Rapier 内用相对原点的 `f32`。高空观察时还要区分摄像机和模拟中心 |
-| 同步 | 先清上一轮事件，再移除、创建、登记骨骼归属、关节和过滤，最后应用运动学目标、冲量和传送 | 零子步也处理结构、传送和查询刷新。运动学目标要等求解步才推进 |
-| 积分 | 重力 Y 为 −9.81，动态体线性和角阻尼分别为 0.08、0.15。多子步时从起点插到本轮运动学目标 | 速度大于 8 m/s 开 CCD，小于 5 m/s 关 CCD，区间内维持原状态 |
-| 碰撞 | Rapier 宽相筛选候选，窄相建立接触，再由约束求解处理刚体、关节和 CCD。每个子步后采集活动接触 | 接触和触发累积到本次输出，不能当作一个去重后的进入事件集合 |
-| 发布 | 记录最后一步前后的动态姿态。刚入睡时发一次最终姿态，持续睡眠时省去重复输出 | 显示用位置线插、旋转球插。游戏逻辑和查询使用模拟状态。重生路径还会切断渲染运动历史 |
-
-碰撞资产支持盒、球、Y 轴胶囊、凸包、三角网格、高度场和组合形状。盒半尺寸、球半径及胶囊参数有 0.05 的下限。凸包生成失败会退到半径 0.5 的球，顶点数不足或索引为空的三角网格会退到半尺寸 0.5 的盒。若碰撞轮廓和模型明显不符，先检查导入形状和单位。
+- **坐标**。World 位置使用 `DVec3`。水平距离大于 256 m 后将查询和求解的局部原点对齐到 128 m 网格。查询命中点转回世界空间，关节锚点始终在刚体局部空间。
+- **后端**。先移除、创建和同步关节，设置碰撞组、触发区、形状和姿态目标，处理冲量与传送。动态体速度超过 8 m/s 时开启 CCD，降到 5 m/s 以下时关闭。每步保留上一步动态位姿以便显示插值，刚入睡时再写一次结果。
+- **关节**。`JointLink` 在子体上定义球关节，`JointDrive` 提供相对旋转目标、刚度和阻尼。运动学父体沿指定动画轨迹移动，无法承担另一半位置纠偏。求解后将动态子体的球铰锚点投回父锚点，修正锚点相对线速度，保留自由转动。两端都参与动态求解的关节继续由迭代求解器处理。
+- **显示**。父子骨骼有约束时，连接处使用当前父级和骨长，动态模拟贡献旋转。手脚锁定期间按接触权重抑制物理覆盖。独立刚体仍使用模拟结果与其自身的 `alpha`。
 
 ## 查询和接触有不同语义
 
-[查询实现](../crates/engine-physics/src/rapier_backend.rs)在发布后只读。射线内部归一化方向，命中 `toi` 以米计。球体或胶囊扫掠输入整段位移，`toi` 为比例，例如移动 2 m 且命中值为 0.25 时行进了 0.5 m。`overlap_sphere` 清空输出并按实体值排序。忽略角色 ID 时还会按所有者排除其骨骼体。骨骼和角色胶囊分别占碰撞组第 31 和 30 位，默认两类互相过滤。
+[QueryWorld](../crates/engine-physics/src/query.rs) 维护稠密代理表、完整 `EntityId` 到下标的映射和 Parry 四叉包围盒树。碰撞几何由 `PhysicsShape` 共享，移动和求解分别保留自己的位姿。删除时用末尾代理补洞，同时修复索引和树节点。新增、更新或原点变更标记受影响节点，再执行 `refit` 和 `rebalance`。多步运动学目标的包围盒覆盖所有离散样本，窄相使用指定子步。读取期结束前禁止写入。
 
-- `ContactEvent` 在活动接触的估计强度超过 0.25 时写入。计算会参考求解冲量、热启动信息及相对速度估计。`SceneQuery` 将每一方的强度累加到实体，骨骼体先归到所属角色。`impact(id)` 适合驱动反馈，不能直接当作精确受力或一次性伤害。
-- 触发区对接触的动态体做速度调整。Y 方向有速度门限，水平分量可累加，实际调整后才记录 `TriggerEvent`。角色跳跃、二段跳、翻越与着地边沿仍由 Mover 判断。
-- 骨骼球关节可设角度限制并关闭相连两体间接触。`JointDrive` 用相对旋转、刚度和阻尼驱动角轴。`BoneCollider.weight` 单独决定显示混合比例。调高显示权重不会自动增强驱动。
+| 查询 | 使用方式 |
+| --- | --- |
+| `raycast`、`raycast_down` | 方向归一，命中 `toi` 表示米数 |
+| `sweep_capsule`、`sweep_sphere` | 传位移向量，`toi` 表示位移比例。翻越预检与实际扫掠使用相同几何和自身过滤 |
+| `overlap_sphere` | 返回区域内实体，可用来确认滑铲胶囊是否已经缩短 |
+| `support` | 从脚底上方发射向下射线，再按表面法线筛可走支撑 |
+
+`ContactEvent` 记录超过 0.25 的接触强度估计以及从 1 开始的批内步号。估计使用接触求解、热启动及相对速度信息。骨骼先归属到角色，内部同主接触不计受击。`StepImpulses` 汇总每步强度，动画使用一批的峰值和末步状态。零步不会伪造接触结束。触发区还可以给动态体施加速度变化，实际发生后产生 `TriggerEvent`。Mover 对弹跳面使用当前查询里的表面信息。
 
 ### 从脚底向下画一条线
 
@@ -98,23 +77,15 @@ sequenceDiagram
 - 地面中心 Y=−0.5 m，盒半高 0.5 m，顶面在 0。球半径 0.4 m、球心初始高度 2.5 m。理想首次接触时球心离地仍有 0.4 m，自由下落距离为 2.1 m。
 - 忽略阻尼和离散误差，首次接触时间约 `√(2 × 2.1 / 9.81) = 0.654 s`。在第 39～40 步附近开始观察比从第一步逐帧等更有效。真实接触帧由求解器决定。
 - 在 `RapierBackend::step` 中分别观察求解结束和应用 `trigger_kicks` 后的速度。测试地面另外注册了向上的 8.5。若触发条件满足，代码直接将竖向速度设为 8.5 m/s。这个值没有按质量折算成物理冲量，不能拿它和[基础课的 9 N·s](physics-basics.md#怎样看懂求解器的一次修正)直接相加。
-- 测试在触发后又发一次零步提交。接触和触发列表清空，空间查询仍能共用原对象。**事件描述刚发生的变化，查询描述当前可以读取的世界**。两者的有效期不同。
-
-## 查询快照的三条路径
-
-| 观察 | 后端操作 | 排查重点 |
-| --- | --- | --- |
-| 已发布查询仍有效 | 直接共享原 `Arc` | 零步且无结构变化时允许复用 |
-| 有可独占回收的同类缓冲，拓扑标识和原点相同 | 遍历非静态体，比较位置，对变化的碰撞体增量更新查询树 | `refitted_colliders = Some(0)` 也走过检查。更新数量少不代表没有扫描 |
-| 旧缓冲仍有读者，或拓扑、原点不同 | 复制刚体集、碰撞体集和查询结构，部分映射共享 | 长期保存旧查询、密集换区、频繁传送都会影响这条路径 |
-
-`query_clone_ms` 包含重建或更新发布视图的时间，`None` 的更新计数无法单独区分完整复制和直接复用。对照 `step_ms`、`stamp.steps.count`、接收等待及结构变化。不要把异步求解耗时直接加到游戏线程墙钟时间上。
+- 零步也接受编辑。此时不应重新发送上一批接触事件。查询用 `QueryWorld` 单独执行，即使工作线程正在求解，读取也不会等它返回。
 
 ## 验证
 
+[36 人与 384 人的查询成本对照](measurements/README.md#实验七同步查询的游戏线程开销) · [完整训练场测试](traversal.md#两种验证方式)
+
 ```powershell
-cargo test --locked -p engine-physics -p engine-mover -p engine-runtime
-cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored --test-threads=1 --nocapture
+cargo test --locked -p engine-physics -p engine-mover -p engine-uaf -p engine-runtime
+cargo test --locked -p citadel-studio traversal_ -- --ignored --test-threads=1 --nocapture
 ```
 
-第一组覆盖固定步、碰撞、查询复用和插值。第二组需要 Vulkan 与 Highpass 资产，覆盖移动、接触、迁移、关节与查询更新。跨区问题优先核对 `recycled_query_refits_exclusive_buffers_and_preserves_pinned_readers` 和 `interpolation_uses_final_substep_and_resets_on_teleport`。
+第一组覆盖查询生命周期、子步位置、接触聚合、运动轨迹和关节绑定。第二组需要 Vulkan，覆盖场景移动、胶囊切换、姿态锁定、球铰误差和文件分区重载。要分析耗时，分别看 `Query sync (GT)`、`Physics receive` 和异步求解时间。三者的计时区间可以重叠。

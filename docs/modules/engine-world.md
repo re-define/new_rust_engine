@@ -59,7 +59,7 @@ World 在游戏线程管理空间块、注册表、挂接关系和可选组件�
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-jobs](engine-jobs.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)（仅测试）、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)（仅测试）、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
 
 [world.rs](../../crates/engine-world/src/world.rs) · [world/registry.rs](../../crates/engine-world/src/world/registry.rs) · [world/partition.rs](../../crates/engine-world/src/world/partition.rs) · [world/partition/build.rs](../../crates/engine-world/src/world/partition/build.rs) · [streaming.rs](../../crates/engine-world/src/streaming.rs) · [block_soa.rs](../../crates/engine-world/src/block_soa.rs) · [ecs.rs](../../crates/engine-world/src/ecs.rs) · [ecs/archetype.rs](../../crates/engine-world/src/ecs/archetype.rs) · [ecs/pages.rs](../../crates/engine-world/src/ecs/pages.rs) · [ecs/presentation.rs](../../crates/engine-world/src/ecs/presentation.rs) · [ecs/schedule.rs](../../crates/engine-world/src/ecs/schedule.rs) · [ecs/select.rs](../../crates/engine-world/src/ecs/select.rs) · [world/spatial.rs](../../crates/engine-world/src/world/spatial.rs) · [ecs/bundle.rs](../../crates/engine-world/src/ecs/bundle.rs) · [ecs/changes.rs](../../crates/engine-world/src/ecs/changes.rs) · [scene_graph.rs](../../crates/engine-world/src/scene_graph.rs) · [light.rs](../../crates/engine-world/src/light.rs)
 

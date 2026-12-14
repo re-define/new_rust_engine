@@ -56,11 +56,11 @@
 
 | 对象 | 本机内联大小 | 还需另计 |
 | --- | ---: | --- |
-| `NpcAgent` | 1136 B | 安装时拆成多个组件，不应再把该装配对象乘人数叠加到常驻组件 |
-| `MoverComponent` / `AgentController` | 464 / 64 B | 行为对象、分层动作、扭曲目标等堆分配 |
-| `UafInstance` / `CompactPose` | 600 / 40 B | 当前与历史旋转、调色板、惯性化偏差、节点时钟等动态数组 |
-| `PhysicsBodySpawn` | 144 B | 碰撞网格顶点、凸包和组合形状可另占空间 |
-| `PhysicsInputBuffer` / `PhysicsOutputBuffer` | 296 / 224 B | 列表容量、查询引用、Rapier 刚体与碰撞体、加速结构 |
+| `NpcAgent` | 1344 B | 安装时拆成多个组件，不应再把该装配对象乘人数叠加到常驻组件 |
+| `MoverComponent` / `AgentController` | 608 / 64 B | 行为对象、分层动作、扭曲目标等堆分配 |
+| `UafInstance` / `CompactPose` | 664 / 40 B | 当前与历史旋转、调色板、惯性化偏差、节点时钟等动态数组 |
+| `PhysicsBodySpawn` | 112 B | 碰撞网格顶点、凸包和组合形状可另占空间 |
+| `PhysicsInputBuffer` / `PhysicsOutputBuffer` | 320 / 184 B | 列表容量、独立查询树、共享形状和 Rapier 刚体集合 |
 | `PhysicsStamp` / `StepPlan` | 24 / 16 B | 随物理结果按值回传，计划已在时间戳内部 |
 | `FrameInput` / `FrameTime` | 32 / 72 B | 按值随上下文和快照传递，输入已含在帧时间内 |
 | `RenderSnapshot` | 544 B | 共享页、动态列、灯光、调色板和回收缓冲 |
@@ -100,7 +100,7 @@
 
 ## 复测类型尺寸
 
-上方进程采样与性能数据保留测量时的版本，类型表已按统一时钟后的 Release 重新测量。探针仅使用本次 Release 的公开类型，不修改引擎。Rust 默认布局可能随目标和工具链变化。脚本从 Cargo 构建消息中取当前依赖产物，避免误选旧 rlib。仓库根目录执行，生成的结果写在 `target/ecs-notes`。
+上方进程采样与性能数据保留测量时的版本，类型表已按同步查询和根运动版本的 Release 重新测量。探针仅使用本次 Release 的公开类型，不修改引擎。Rust 默认布局可能随目标和工具链变化。脚本从 Cargo 构建消息中取当前依赖产物，避免误选旧 rlib。仓库根目录执行，生成的结果写在 `target/ecs-notes`。
 
 ```powershell
 $ErrorActionPreference = 'Stop'

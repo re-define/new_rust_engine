@@ -51,7 +51,7 @@ pub(super) fn run_interactive_studio(
                 return;
             }
             println!(
-                "[Studio] Interactive Vulkan 1.3 Swapchain active | GPU: {} | Scene: {} | Entities: {} | NPCs: {} (WASD+Drag Free-Fly | F: Tour | P: Pause | N: Step)",
+                "[Studio] Interactive Vulkan 1.3 Swapchain active | GPU: {} | Scene: {} | Entities: {} | NPCs: {} (F: Switch camera | P: Pause | N: Step)",
                 engine.render_thread.device_name,
                 scene.label(),
                 engine.world.last_streaming_stats.total_entities,
@@ -67,12 +67,15 @@ pub(super) fn run_interactive_studio(
                 let mut single_step = false;
                 for event in engine_bridge.input_rx.try_iter() {
                     match event {
-                        InputEvent::KeyState {code: input_keys::KEY_PAUSE, pressed: true} => paused = !paused,
-                        InputEvent::KeyState {code: input_keys::KEY_STEP, pressed: true} => {
+                        InputEvent::KeyState { code: input_keys::KEY_PAUSE, pressed: true } => paused = !paused,
+                        InputEvent::KeyState { code: input_keys::KEY_STEP, pressed: true } => {
                             paused = true;
                             single_step = true;
                         }
-                        other => controller.input(other),
+                        other => controller.route_input(
+                            other,
+                            engine.world.resource_mut::<engine_runtime::SceneControls>(),
+                        ),
                     }
                 }
                 let input = if single_step {
@@ -80,7 +83,9 @@ pub(super) fn run_interactive_studio(
                 } else {
                     FrameInput::interactive(elapsed, if paused { 0. } else { 1. })
                 };
-                let view = controller.step(input.view_dt(), scene.camera().tour_seconds, |t| scene.sample_camera(t));
+                let view = controller.step(input.view_dt(), scene.camera().tour_seconds, |t| {
+                    packages::scene_view(&scene, &engine, t)
+                });
                 engine.tour_enabled = controller.touring();
                 engine.camera_fly_speed = controller.speed();
 

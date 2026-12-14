@@ -161,7 +161,7 @@ pub(super) fn run_benchmark(
             engine.day_cycle_enabled,
             input,
         );
-        let (eye, target) = scene.sample_camera(progress);
+        let (eye, target) = crate::packages::scene_view(&scene, &engine, progress);
         let offset = jitter(f, width, height);
         let cam = make_camera(
             scene.camera(),
@@ -199,14 +199,14 @@ pub(super) fn run_benchmark(
             }
             *mask |= 1 << actor.uaf.graph.state as u8;
             if actor.uaf.graph.hit_weight > 0. {
-                *mask |= 1 << 8;
+                *mask |= 1 << 15;
             }
         }
         let t = out.timings;
         for (samples, value) in stages.iter_mut().zip([
             t.physics_receive,
             t.physics_solve,
-            t.physics_query_clone,
+            t.physics_query_sync,
             t.streaming,
             t.scene_systems,
             t.movement,
@@ -333,15 +333,14 @@ pub(super) fn run_benchmark(
         );
     }
     if !visited.is_empty() {
-        use engine_uaf::AnimState::*;
-        let counts = [Idle, Walk, Run, Jump, DoubleJump, Fall, Vault, Land].map(|state| {
+        let counts = engine_uaf::AnimState::ALL.map(|state| {
             let n = visited
                 .iter()
                 .filter(|&&(v, _)| v & (1 << state as u8) != 0)
                 .count();
             format!("{state:?} {n}")
         });
-        let hits = visited.iter().filter(|&&(v, _)| v & (1 << 8) != 0).count();
+        let hits = visited.iter().filter(|&&(v, _)| v & (1 << 15) != 0).count();
         println!(
             "Animation actors: {} | Hit {hits} / {}",
             counts.join(" | "),
@@ -381,7 +380,7 @@ pub(super) fn run_benchmark(
     for (label, mut samples) in [
         "Physics receive",
         "Physics solve (async)",
-        "Query clone (async)",
+        "Query sync (GT)",
         "Streaming + ECS + bodies",
         "Named scene systems",
         "Agent controllers",

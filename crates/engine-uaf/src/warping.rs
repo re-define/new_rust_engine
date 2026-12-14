@@ -41,7 +41,6 @@ pub struct WarpWindow {
     pub start_s: f32,
     pub end_s: f32,
     pub mode: WarpMode,
-    pub ignore_obstacles: bool,
 }
 
 impl WarpWindow {
@@ -51,7 +50,6 @@ impl WarpWindow {
             start_s,
             end_s,
             mode,
-            ignore_obstacles: true,
         }
     }
 }
@@ -146,7 +144,6 @@ impl MotionWarpingTrait {
                 dyaw += std::f32::consts::TAU;
             }
             out.yaw_delta = dyaw * frac;
-            out.ignore_obstacles = w.ignore_obstacles;
             break;
         }
         out

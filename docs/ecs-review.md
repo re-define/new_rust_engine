@@ -71,6 +71,8 @@ flowchart TD
 
 ## 当前的证据
 
+本节保留早期 ECS 测量，其中查询发布在物理线程。同步查询和训练场加入后的重新测量见[Highpass 与 Greenreach 交替对照](measurements/README.md#实验七同步查询的游戏线程开销)。
+
 引擎 `98c6028`，Windows，RTX 5070，Release，1280×720。Greenreach 使用自动阴影，本机实际进入 MegaGeometry。保持同一场景和 1,200 帧路径，每组启动三个独立进程交替跑 36 与 384 NPC。耗时单位为 ms，下面是三次运行各自均值的中位数。P95 行取每次 P95 的中位数。独立的内存采样运行没有并入本表。
 
 | 指标 | 36 NPC | 384 NPC | 差值 |

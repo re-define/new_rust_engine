@@ -1,7 +1,6 @@
-use engine_assets::ColliderShape;
+use crate::PhysicsShape;
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyKind {
@@ -16,7 +15,7 @@ pub struct PhysicsBodySpawn {
     pub kind: BodyKind,
     pub position: DVec3,
     pub rotation: Quat,
-    pub shape: ColliderShape,
+    pub shape: PhysicsShape,
     pub mass: f32,
     pub friction: f32,
     pub restitution: f32,
@@ -26,11 +25,45 @@ pub struct PhysicsBodySpawn {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ContactEvent {
+    /// One-based index in this simulation submission. Contacts arrive in step order.
+    pub substep: u32,
     pub entity_a: EntityId,
     pub entity_b: EntityId,
     pub normal: Vec3,
     pub point: DVec3,
     pub impulse: f32,
+}
+
+/// Sum contacts belonging to the same owner within a single fixed step.
+/// Across steps report the peak and the final sample separately. In particular
+/// two steps at 30 Hz must not double the strength of a persistent contact.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepImpulses {
+    substep: u32,
+    current: f32,
+    peak: f32,
+}
+impl StepImpulses {
+    pub fn record(&mut self, event: &ContactEvent) {
+        debug_assert!(event.substep >= self.substep && event.substep > 0);
+        if self.substep != event.substep {
+            self.substep = event.substep;
+            self.current = 0.;
+        }
+        self.current += event.impulse;
+        self.peak = self.peak.max(self.current);
+    }
+    pub fn peak(self) -> f32 {
+        self.peak
+    }
+    /// An empty batch carries no observation. A step without a contact is a release.
+    pub fn last(self, steps: u32) -> Option<f32> {
+        (steps != 0).then_some(if self.substep == steps {
+            self.current
+        } else {
+            0.
+        })
+    }
 }
 
 /// Generic trigger volume / impulse zone activation event emitted on overlap/contact
@@ -66,15 +99,17 @@ pub struct JointDrive {
     pub damping: f32,
 }
 
-/// Written by Game Thread at end of Frame N -> consumed by Physics Thread for Frame N+1 step.
+/// Frame edits applied synchronously to scene queries, then moved into the solver queue.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicsInputBuffer {
     pub joints: Vec<(EntityId, JointLink)>,
     pub remove_joints: Vec<EntityId>,
     pub drives: Vec<JointDrive>,
     pub spawn_bodies: Vec<PhysicsBodySpawn>,
+    pub shape_changes: Vec<(EntityId, PhysicsShape)>,
     pub remove_bodies: Vec<EntityId>,
-    pub kinematic_targets: Vec<(EntityId, DVec3, Quat)>,
+    /// Authored statics move immediately. Kinematic targets interpolate across fixed steps.
+    pub pose_targets: Vec<(EntityId, DVec3, Quat)>,
     pub impulses: Vec<(EntityId, Vec3)>,
     /// Hard-reset teleports `(entity, world_pos)` when a dynamic body/character falls into an abyss.
     pub teleports: Vec<(EntityId, DVec3)>,
@@ -94,8 +129,9 @@ impl PhysicsInputBuffer {
         self.remove_joints.clear();
         self.drives.clear();
         self.spawn_bodies.clear();
+        self.shape_changes.clear();
         self.remove_bodies.clear();
-        self.kinematic_targets.clear();
+        self.pose_targets.clear();
         self.impulses.clear();
         self.teleports.clear();
         self.bone_owners.clear();
@@ -105,9 +141,8 @@ impl PhysicsInputBuffer {
     }
 }
 
-/// Written by Physics Thread after stepping -> consumed by Game Thread at start of Frame N+1
-/// to drive dynamic transforms, Mover collision adjudication, UAF feedback, and impact audio.
-#[derive(Clone, Default)]
+/// Only completed dynamics and events cross the simulation boundary.
+#[derive(Clone, Debug, Default)]
 pub struct PhysicsOutputBuffer {
     pub dynamic_transforms: Vec<(EntityId, DVec3, Quat, Vec3)>,
     pub angular_velocities: Vec<Vec3>,
@@ -115,9 +150,6 @@ pub struct PhysicsOutputBuffer {
     pub previous_dynamic: Vec<(DVec3, Quat)>,
     pub contacts: Vec<ContactEvent>,
     pub trigger_events: Vec<TriggerEvent>,
-    /// Double-buffered read-only spatial query snapshot (`ExternalStructuresQueue` pattern)
-    /// consumed safely by Game Thread `MoverComponent` & `FootIkTrait` with zero locks!
-    pub query_snapshot: Option<Arc<dyn PhysicsSceneQuery>>,
     /// Timestamp and interpolation pair belong to this result, even if the game is ahead.
     pub stamp: PhysicsStamp,
     pub joint_count: u32,
@@ -126,27 +158,6 @@ pub struct PhysicsOutputBuffer {
     /// Current chunk-quantized LWC floating origin used by the physics solver.
     pub physics_origin: DVec3,
     pub step_ms: f32,
-    /// CPU time spent building or refitting an immutable query snapshot. Zero on reuse.
-    pub query_clone_ms: f32,
-    /// None on a full rebuild or an unchanged snapshot, otherwise the refit count.
-    pub refitted_colliders: Option<usize>,
-}
-
-impl std::fmt::Debug for PhysicsOutputBuffer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PhysicsOutputBuffer")
-            .field("dynamic_transforms", &self.dynamic_transforms.len())
-            .field("contacts", &self.contacts.len())
-            .field("trigger_events", &self.trigger_events.len())
-            .field("has_query_snapshot", &self.query_snapshot.is_some())
-            .field("stamp", &self.stamp)
-            .field("active_body_count", &self.active_body_count)
-            .field("sleeping_body_count", &self.sleeping_body_count)
-            .field("physics_origin", &self.physics_origin)
-            .field("step_ms", &self.step_ms)
-            .field("query_clone_ms", &self.query_clone_ms)
-            .finish()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -174,16 +185,13 @@ impl PhysicsOutputBuffer {
         self.dynamic_transforms.clear();
         self.previous_dynamic.clear();
         self.angular_velocities.clear();
-        self.refitted_colliders = None;
         self.contacts.clear();
         self.trigger_events.clear();
-        self.query_snapshot = None;
-        self.query_clone_ms = 0.;
     }
 }
 
 /// Read-only spatial query view consumed by Mover 2.0 & FootIK for deterministic Sweep & Slide adjudication.
-pub trait PhysicsSceneQuery: std::any::Any + Send + Sync {
+pub trait PhysicsSceneQuery: Send + Sync {
     /// Direction is normalized here. TOI is distance in meters.
     fn raycast(
         &self,
@@ -207,6 +215,9 @@ pub trait PhysicsSceneQuery: std::any::Any + Send + Sync {
         ignore: Option<EntityId>,
     ) -> Option<SweepHit> {
         self.sweep_capsule(origin, 0., radius, delta, ignore)
+    }
+    fn body_kind(&self, _entity: EntityId) -> Option<BodyKind> {
+        None
     }
     /// Support and spring surfaces are queried by character controllers.
     fn surface_impulse(&self, _entity: EntityId) -> Option<Vec3> {
@@ -256,5 +267,26 @@ pub trait PhysicsBackend: Send + 'static {
         }
     }
     fn write_outputs(&mut self, outputs: &mut PhysicsOutputBuffer);
-    fn scene_query(&self) -> &dyn PhysicsSceneQuery;
+}
+
+#[test]
+fn impact_is_peak_of_step_sums_and_a_zero_step_is_not_a_release() {
+    let mut samples = StepImpulses::default();
+    let mut contact = ContactEvent {
+        entity_a: EntityId::new(1, 1),
+        entity_b: EntityId::new(2, 1),
+        substep: 1,
+        normal: Vec3::Y,
+        point: DVec3::ZERO,
+        impulse: 1.25,
+    };
+    assert_eq!(samples.last(0), None);
+    samples.record(&contact);
+    contact.entity_b = EntityId::new(3, 1);
+    samples.record(&contact);
+    contact.substep = 2;
+    samples.record(&contact);
+    assert_eq!(samples.peak(), 2.50);
+    assert_eq!(samples.last(2), Some(1.25));
+    assert_eq!(samples.last(3), Some(0.));
 }

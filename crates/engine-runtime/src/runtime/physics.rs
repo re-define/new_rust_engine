@@ -1,59 +1,139 @@
 use super::*;
-use engine_physics::{PhysicsSceneQuery, PhysicsStamp};
+use engine_physics::{PhysicsStamp, QueryView, QueryWorld};
 
-/// Stable per-frame view. No live solver or write access escapes the physics thread.
+/// The frame whose authored collision edits are visible to gameplay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueryStamp {
+    pub frame_id: u64,
+    pub steps: engine_core::time::StepPlan,
+}
+
+/// Game-side collision data. Views are borrowed, so a system cannot retain an old
+/// tree across a write boundary. Only the scoped controller jobs hold an Arc.
 #[derive(Default)]
 pub struct SceneQueries {
-    source: Option<PhysicsStamp>,
-    pub(super) snapshot: Option<Arc<dyn PhysicsSceneQuery>>,
-    impulses: HashMap<EntityId, f32>,
+    source: Option<QueryStamp>,
+    pub(super) spatial: Arc<QueryWorld>,
 }
 impl SceneQueries {
     pub fn source_frame(&self) -> Option<u64> {
-        self.source.map(|s| s.submission_frame)
+        self.source.map(|s| s.frame_id)
     }
+    pub fn stamp(&self) -> Option<QueryStamp> {
+        self.source
+    }
+    pub fn spatial(&self) -> QueryView<'_> {
+        self.spatial.view()
+    }
+    pub fn collider_count(&self) -> usize {
+        self.spatial.len()
+    }
+    fn writer(&mut self) -> &mut QueryWorld {
+        Arc::get_mut(&mut self.spatial).expect("controller jobs must join before query edits")
+    }
+}
+
+/// Events belong to the last *completed* solve, independently of scene query freshness.
+#[derive(Default)]
+pub struct PhysicsFeedback {
+    source: Option<PhysicsStamp>,
+    impulses: HashMap<EntityId, engine_physics::StepImpulses>,
+}
+impl PhysicsFeedback {
     pub fn stamp(&self) -> Option<PhysicsStamp> {
         self.source
     }
-    pub fn spatial(&self) -> Option<&dyn PhysicsSceneQuery> {
-        self.snapshot.as_deref()
-    }
     pub fn impact(&self, id: EntityId) -> f32 {
+        self.samples(id).peak()
+    }
+    pub(super) fn samples(&self, id: EntityId) -> engine_physics::StepImpulses {
         self.impulses.get(&id).copied().unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct QueryCursor {
+    targets: usize,
+    teleports: usize,
+    shapes: usize,
+}
+impl QueryCursor {
+    fn end(input: &PhysicsInputBuffer) -> Self {
+        Self {
+            targets: input.pose_targets.len(),
+            teleports: input.teleports.len(),
+            shapes: input.shape_changes.len(),
+        }
     }
 }
 impl EngineRuntime {
     pub(super) fn receive_physics(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         if let Some(out) = self.physics_thread.collect_previous_output()? {
             frame.timings.physics_solve += out.step_ms;
-            frame.timings.physics_query_clone += out.query_clone_ms;
             frame.contacts += out.contacts.len();
             let prev = std::mem::replace(&mut self.last_physics_output, out);
             self.physics_thread.recycle_output(prev);
         }
         Ok(())
     }
-    pub(super) fn publish_queries(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+    pub(super) fn publish_feedback(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let output = &self.last_physics_output;
+        let stamp = output.stamp;
+        frame.simulation_stamp = (stamp.submission_frame != 0).then_some(stamp);
         let contact_impulses = &mut self.contact_scratch;
         contact_impulses.clear();
-        for c in &self.last_physics_output.contacts {
-            for id in [c.entity_a, c.entity_b] {
-                let owner = self
-                    .world
+        for c in &output.contacts {
+            let [a, b] = [c.entity_a, c.entity_b].map(|id| {
+                self.world
                     .component::<crate::BoneCollider>(id)
-                    .map_or(id, |b| b.owner);
-                *contact_impulses.entry(owner).or_default() += c.impulse;
+                    .map_or(id, |bone| bone.owner)
+            });
+            if a != b {
+                for owner in [a, b] {
+                    contact_impulses.entry(owner).or_default().record(c);
+                }
             }
         }
-        if self.world.resource::<SceneQueries>().is_none() {
-            self.world.insert_resource(SceneQueries::default());
-        }
+        let feedback = self.world.resource_mut::<PhysicsFeedback>().unwrap();
+        feedback.source = frame.simulation_stamp;
+        std::mem::swap(&mut feedback.impulses, contact_impulses);
+        let start = Instant::now();
+        self.world
+            .resource_mut::<SceneQueries>()
+            .unwrap()
+            .writer()
+            .sync_dynamics(output);
+        frame.timings.physics_query_sync += start.elapsed().as_secs_f32() * 1000.;
+        Ok(())
+    }
+
+    pub(super) fn sync_queries(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let queries = self.world.resource_mut::<SceneQueries>().unwrap();
-        let stamp = self.last_physics_output.stamp;
-        queries.source = (stamp.submission_frame != 0).then_some(stamp);
+        let time = frame.ctx.time;
+        queries
+            .writer()
+            .sync_inputs(&frame.physics, time.steps.count);
+        frame.query_cursor = QueryCursor::end(&frame.physics);
+        queries.source = Some(QueryStamp {
+            frame_id: time.frame_id,
+            steps: time.steps,
+        });
         frame.query_stamp = queries.source;
-        queries.snapshot = self.last_physics_output.query_snapshot.clone();
-        std::mem::swap(&mut queries.impulses, contact_impulses);
+        Ok(())
+    }
+
+    pub(super) fn sync_query_edits(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let input = &frame.physics;
+        let cursor = std::mem::replace(&mut frame.query_cursor, QueryCursor::end(input));
+        self.world
+            .resource_mut::<SceneQueries>()
+            .unwrap()
+            .writer()
+            .sync_edits(
+                &input.pose_targets[cursor.targets..],
+                &input.teleports[cursor.teleports..],
+                &input.shape_changes[cursor.shapes..],
+            );
         Ok(())
     }
     pub(super) fn writeback_physics(&mut self, frame: &mut Frame<'_>) -> Result<()> {
@@ -103,7 +183,7 @@ impl EngineRuntime {
                 && row.tags.contains(EntityTags::PHYSICS_ACTIVE)
             {
                 phys_in
-                    .kinematic_targets
+                    .pose_targets
                     .push((entity, motor.center, motor.rotation()));
             }
         }
@@ -116,7 +196,7 @@ impl EngineRuntime {
             // A debugger step is a fence. Publish the new read view before returning.
             // Respawns and gameplay reactions still run at the next input boundary.
             self.receive_physics(frame)?;
-            self.publish_queries(frame)?;
+            self.publish_feedback(frame)?;
             for &(entity, pos, rot, _) in &self.last_physics_output.dynamic_transforms {
                 self.world.set_world_transform(entity, pos, rot, None);
                 self.extraction_cache.display.insert(entity, (pos, rot));

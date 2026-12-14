@@ -1,8 +1,10 @@
 //! Ordered state selection, phase-sampled traversal and a separate hit layer.
-//! The Mover owns displacement. Clip root travel never moves the capsule.
+//! Mover consumes the root track. The same clip ID selects the in-place pose.
+use crate::traversal::Variant;
 use crate::{CompactPose, MotionBank, PhysicsAnimFeedback};
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Quat, Vec3};
+use engine_mover::TraversalKind;
+use glam::{Quat, Vec3, Vec4};
 use serde::Deserialize;
 use std::{fs, path::Path};
 
@@ -18,12 +20,31 @@ pub enum AnimState {
     Fall,
     Vault,
     Land,
+    Mantle,
+    Slide,
+    Dash,
+}
+
+impl AnimState {
+    pub const ALL: [Self; 11] = [
+        Self::Idle,
+        Self::Walk,
+        Self::Run,
+        Self::Jump,
+        Self::DoubleJump,
+        Self::Fall,
+        Self::Vault,
+        Self::Land,
+        Self::Mantle,
+        Self::Slide,
+        Self::Dash,
+    ];
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rules {
-    priority: [AnimState; 8],
+    priority: [AnimState; AnimState::ALL.len()],
     walk_threshold: f32,
     run_threshold: f32,
     blend_s: f32,
@@ -32,11 +53,11 @@ struct Rules {
     hit_s: f32,
 }
 
-struct Clip {
+pub(crate) struct Clip {
     frames: Vec<CompactPose>,
-    takeoff: f32,
-    landing: f32,
-    palm: Option<[f32; 4]>,
+    pub takeoff: f32,
+    pub landing: f32,
+    root: Vec<Vec4>,
 }
 impl Clip {
     fn load(
@@ -50,14 +71,28 @@ impl Clip {
             return Ok(None);
         }
         let data = fs::read(&path)?;
-        let stride = (count + 1) * 16;
+        let has_root = profile
+            .and_then(|p| p.actions.get(name))
+            .is_some_and(|a| a.motion.is_some());
+        let stride = (count + 1 + usize::from(has_root)) * 16;
         ensure!(
             data.len() >= 2 * stride && data.len().is_multiple_of(stride),
             "bad traversal clip {}",
             path.display()
         );
         let mut frames = Vec::with_capacity(data.len() / stride);
+        let mut root = Vec::new();
         for frame in data.chunks_exact(stride) {
+            let frame = if has_root {
+                let v = Vec4::from_array(std::array::from_fn(|i| {
+                    f32::from_le_bytes(frame[i * 4..i * 4 + 4].try_into().unwrap())
+                }));
+                ensure!(v.is_finite(), "nonfinite root track in {name}");
+                root.push(v);
+                &frame[16..]
+            } else {
+                frame
+            };
             let f = |i: usize| f32::from_le_bytes(frame[4 * i..4 * i + 4].try_into().unwrap());
             let hip = Vec3::new(f(1), f(2), f(3));
             ensure!(hip.is_finite() && f(0).is_finite(), "invalid clip root");
@@ -83,22 +118,23 @@ impl Clip {
             takeoff >= 0. && takeoff < landing && landing <= last,
             "invalid {name} flight window"
         );
-        let palm = profile
-            .and_then(|p| p.actions.get(name))
-            .and_then(|a| a.palm);
-        if let Some([a, b, c, d]) = palm {
-            ensure!(
-                0. <= a && a < b && b <= c && c < d && d <= last,
-                "invalid {name} palm window"
-            );
-        }
         Ok(Some(Self {
-            palm,
+            root,
             frames,
             takeoff,
             landing,
         }))
     }
+
+    pub fn root_at(&self, phase: f32) -> Vec4 {
+        let frame = self.takeoff + (self.landing - self.takeoff) * phase;
+        let index = frame.floor() as usize;
+        self.root[index].lerp(
+            self.root[(index + 1).min(self.root.len() - 1)],
+            frame.fract(),
+        )
+    }
+
     fn sample(&self, pose: &mut CompactPose, f: f32) {
         let i = f.floor() as usize;
         let a = &self.frames[i];
@@ -118,7 +154,8 @@ impl Clip {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TraversalSample {
-    vault: bool,
+    action: AnimState,
+    clip_id: Option<u64>,
     frame: f32,
 }
 
@@ -126,7 +163,9 @@ pub struct AnimationGraph {
     pub(crate) evaluation: crate::EvaluationGraph,
     rules: Rules,
     jump: Option<Clip>,
-    vault: Option<Clip>,
+    pub(crate) variants: Vec<Variant>,
+    slide: Option<Clip>,
+    dash: Option<Clip>,
     chest: Option<usize>,
 }
 
@@ -138,7 +177,7 @@ pub struct GraphPlayer {
     hit_remaining: f32,
     hit_peak: f32,
     previous: Option<CompactPose>,
-    landed_from_vault: bool,
+    clip_id: Option<u64>,
     previous_impact: bool,
     initialized: bool,
 }
@@ -152,6 +191,7 @@ impl AnimationGraph {
         bones: &[String],
         profile: Option<&crate::CharacterProfile>,
         clips: &[(std::ops::Range<usize>, String)],
+        fps: f32,
     ) -> Result<Self> {
         let path = dir.join("pose-graphs/locomotion.json");
         let rules: Rules = if path.exists() {
@@ -190,64 +230,59 @@ impl AnimationGraph {
         };
         let evaluation = crate::EvaluationGraph::compile(&json, clips)
             .with_context(|| format!("compile {}", program_path.display()))?;
+        let mut variants = Vec::new();
+        if let Some(profile) = profile {
+            let mut names = profile.actions.keys().collect::<Vec<_>>();
+            names.sort_unstable();
+            for name in names {
+                let Some(spec) = profile.actions[name].motion.clone() else {
+                    continue;
+                };
+                ensure!(
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+                    "invalid action name"
+                );
+                let clip = Clip::load(dir, name, bones.len(), Some(profile))?
+                    .with_context(|| format!("missing traversal track {name}"))?;
+                let variant = Variant::new(name, clip, spec, fps)?;
+                ensure!(
+                    !variants.iter().any(|v: &Variant| v.id == variant.id),
+                    "duplicate traversal id"
+                );
+                variants.push(variant);
+            }
+        }
         Ok(Self {
             evaluation,
             rules,
             jump: Clip::load(dir, "jump", bones.len(), profile)?,
-            vault: Clip::load(dir, "vault", bones.len(), profile)?,
+            variants,
+            slide: Clip::load(dir, "slide", bones.len(), profile)?,
+            dash: Clip::load(dir, "dash", bones.len(), profile)?,
             chest: bones
                 .iter()
                 .position(|b| b.to_lowercase().contains("chest")),
         })
     }
 
-    pub(crate) fn sample_action(&self, sample: TraversalSample, pose: &mut CompactPose) {
-        let clip = if sample.vault {
-            &self.vault
-        } else {
-            &self.jump
-        };
-        clip.as_ref()
-            .expect("selected traversal clip")
-            .sample(pose, sample.frame);
+    fn action(&self, state: AnimState, id: Option<u64>) -> Option<&Clip> {
+        use AnimState::*;
+        match state {
+            Vault | Mantle => self.variant(id?).map(|v| &v.clip),
+            Slide => self.slide.as_ref(),
+            Dash => self.dash.as_ref(),
+            Jump | DoubleJump | Fall | Land => self.jump.as_ref(),
+            _ => None,
+        }
     }
 
-    /// Align the supporting wrist during the authored palm window. Preserve
-    /// lateral motion and leave collision and root travel with the Mover.
-    pub(crate) fn align_palm(
-        &self,
-        phase: f32,
-        contact: crate::traits::VaultContact,
-        wrists: &[usize],
-        global: &[Mat4],
-        palette: &mut [Mat4],
-    ) {
-        let Some(clip) = &self.vault else { return };
-        let Some([start, planted, release, end]) = clip.palm else {
-            return;
-        };
-        let frame = clip.takeoff + phase * (clip.landing - clip.takeoff);
-        if frame <= start || frame >= end {
-            return;
-        }
-        let Some(wrist) = wrists
-            .iter()
-            .filter_map(|&j| global.get(j))
-            .map(|m| m.w_axis.truncate())
-            .min_by(|a, b| a.dot(contact.up).total_cmp(&b.dot(contact.up)))
-        else {
-            return;
-        };
-        let weight = ((frame - start) / (planted - start))
-            .min((end - frame) / (end - release))
-            .clamp(0., 1.);
-        let error = contact.point - wrist;
-        let offset = contact.up * (error.dot(contact.up) + 0.1).clamp(-0.7, 0.15)
-            + contact.forward * error.dot(contact.forward).clamp(-0.32, 0.32);
-        let delta = (offset * (weight * weight * (3. - 2. * weight))).extend(0.);
-        for m in palette {
-            m.w_axis += delta;
-        }
+    pub(crate) fn sample_action(&self, sample: TraversalSample, pose: &mut CompactPose) {
+        self.action(sample.action, sample.clip_id)
+            .expect("selected traversal clip")
+            .sample(pose, sample.frame);
     }
 
     pub fn locomotion(&self, speed: f32) -> (&'static str, f32) {
@@ -283,10 +318,18 @@ impl GraphPlayer {
             .iter()
             .copied()
             .find(|s| match s {
-                Vault => signals.vault_phase.is_some(),
+                Vault => signals
+                    .traversal
+                    .is_some_and(|p| p.kind == TraversalKind::Vault),
+                Mantle => signals
+                    .traversal
+                    .is_some_and(|p| p.kind == TraversalKind::Mantle),
+                Slide => signals.slide_phase.is_some(),
+                Dash => signals.dashing,
                 Land => {
                     signals.grounded
-                        && (signals.landed || self.state == Land && self.time < rules.landing_s)
+                        && ((signals.landed && self.state != Mantle)
+                            || self.state == Land && self.time < rules.landing_s)
                 }
                 DoubleJump => !signals.grounded && signals.jumps >= 2 && signals.velocity.y >= 0.,
                 Jump => !signals.grounded && signals.jumps > 0 && signals.velocity.y >= 0.,
@@ -298,7 +341,9 @@ impl GraphPlayer {
             .unwrap_or(Idle);
         let changed = next != self.state;
         if changed {
-            self.landed_from_vault = next == Land && self.state == Vault;
+            if next != Land || self.state != Vault {
+                self.clip_id = signals.traversal.map(|p| p.clip_id);
+            }
             self.state = next;
             self.time = 0.;
             if self.initialized {
@@ -311,7 +356,12 @@ impl GraphPlayer {
         self.initialized = true;
         let impact = signals.impact_impulse >= rules.hit_threshold;
         let hit = impact && !self.previous_impact;
-        self.previous_impact = impact;
+        if let Some(last) = signals.impact_end {
+            self.previous_impact = last >= rules.hit_threshold;
+        } else if impact {
+            // Direct one-shot feedback supplied outside the solver.
+            self.previous_impact = true;
+        }
         self.hit_remaining = (self.hit_remaining - dt).max(0.);
         if hit {
             self.hit_remaining = rules.hit_s;
@@ -339,18 +389,20 @@ impl GraphPlayer {
         feedback: &PhysicsAnimFeedback,
     ) -> Option<TraversalSample> {
         use AnimState::*;
-        let vault = self.state == Vault || (self.state == Land && self.landed_from_vault);
-        let c = if vault {
-            bank.graph.vault.as_ref()
+        let action = if self.state == Land && self.clip_id.is_some() {
+            Vault
         } else {
-            bank.graph.jump.as_ref()
-        }?;
+            self.state
+        };
+        let c = bank.graph.action(action, self.clip_id)?;
         let apex = (c.takeoff + c.landing) * 0.5;
         let speed = feedback.velocity.y / feedback.jump_speed.max(0.01);
         let (start, end, u) = match self.state {
             Jump | DoubleJump => (c.takeoff, apex, 1. - speed),
             Fall => (apex, c.landing, -speed),
-            Vault => (c.takeoff, c.landing, feedback.vault_phase.unwrap_or(0.)),
+            Vault | Mantle => (c.takeoff, c.landing, feedback.traversal?.phase),
+            Slide => (c.takeoff, c.landing, feedback.slide_phase?),
+            Dash => (0., c.landing, self.time * bank.fps / c.landing),
             Land => (
                 c.landing,
                 (c.frames.len() - 1) as f32,
@@ -359,7 +411,8 @@ impl GraphPlayer {
             _ => return None,
         };
         Some(TraversalSample {
-            vault,
+            action,
+            clip_id: self.clip_id,
             frame: start + (end - start) * u.clamp(0., 1.),
         })
     }
@@ -393,12 +446,85 @@ mod tests {
     use AnimState::*;
 
     #[test]
+    fn invalid_traversal_tracks_fail_before_movement() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion");
+        let bank = MotionBank::load_from_dir(&dir).unwrap();
+        let profile = bank.profile.as_ref().unwrap();
+        let valid = serde_json::to_value(&profile.actions["vault"].motion).unwrap();
+        let load = || {
+            Clip::load(&dir, "vault", bank.bone_names.len(), Some(profile))
+                .unwrap()
+                .unwrap()
+        };
+        for (field, value) in [
+            ("markers", serde_json::json!([0.7, 0.2])),
+            (
+                "contacts",
+                serde_json::json!([[0.3, 0.2, 0.4, 0.5], null, null, null]),
+            ),
+            ("rate", serde_json::json!(0.0)),
+        ] {
+            let mut spec = valid.clone();
+            spec[field] = value;
+            assert!(
+                Variant::new(
+                    "vault",
+                    load(),
+                    serde_json::from_value(spec).unwrap(),
+                    bank.fps
+                )
+                .is_err()
+            );
+        }
+        let mut clip = load();
+        clip.root.fill(Vec4::ZERO);
+        assert!(
+            Variant::new(
+                "vault",
+                clip,
+                serde_json::from_value(valid).unwrap(),
+                bank.fps
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn no_solver_step_preserves_contact_but_a_measured_gap_rearms_it() {
+        let bank = MotionBank::load_from_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion"),
+        )
+        .unwrap();
+        let mut player = GraphPlayer::default();
+        let last = CompactPose::identity(bank.bone_names.len());
+        let mut update = |peak, end| {
+            player.advance(
+                &bank,
+                &PhysicsAnimFeedback {
+                    grounded: true,
+                    impact_impulse: peak,
+                    impact_end: end,
+                    ..Default::default()
+                },
+                1. / 120.,
+                &last,
+            )
+        };
+        assert!(update(3., Some(3.)));
+        assert!(!update(0., None));
+        assert!(!update(3., Some(3.)));
+        assert!(!update(0., Some(0.)));
+        assert!(update(3., Some(0.)));
+        assert!(update(3., Some(3.)));
+    }
+
+    #[test]
     fn movement_selects_traversal_then_landing_with_independent_hit_layer() {
         let bank = MotionBank::load_from_dir(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion"),
         )
         .unwrap();
-        assert!(bank.graph.jump.is_some() && bank.graph.vault.is_some());
+        assert!(bank.graph.jump.is_some() && bank.graph.variants.len() == 4);
         let mut player = GraphPlayer::default();
         let mut pose = bank.poses[0].clone();
         let mut last = CompactPose {
@@ -406,7 +532,7 @@ mod tests {
             hip: pose.hip,
         };
         let mut feedback = PhysicsAnimFeedback {
-            vault_phase: Some(0.5),
+            traversal: Some(crate::TraversalPose::test_vault(0.5)),
             ..Default::default()
         };
         for (expected, grounded, velocity, jumps, phase, landed) in [
@@ -424,7 +550,7 @@ mod tests {
                 grounded,
                 velocity,
                 jumps,
-                vault_phase: phase,
+                traversal: phase.map(crate::TraversalPose::test_vault),
                 landed,
                 ..Default::default()
             };

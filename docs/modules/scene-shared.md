@@ -11,7 +11,7 @@
 1. 清单构建器返回时钟。录像可调用 `apply_video_duration` 将周期设为录制秒数乘节奏系数，并按场景最短周期限制。
 2. 每帧调用 `publish_daylight`，指定时刻优先，否则在循环启用时根据 `dt` 和周期推进，按 24 小时回绕。
 3. `sample_celestial` 一次性求出太阳、月亮、主光方向、颜色、强度和相位。把结果插入或更新到 World 的 `CelestialFrame` 资源，同时返回同一份采样供相机使用。
-4. 场景系统按自己的标记查询灯光并提交变换和组件更新。两个内置场景共用的 `Daylight` 在 `StreamingCommit` 与 `PreSimulation` 之间执行。之后的快照提取再选择主投影光。
+4. 场景系统按自己的标记查询灯光并提交变换和组件更新。三个内置场景共用的 `Daylight` 在 `StreamingCommit` 与 `PreSimulation` 之间执行。之后的快照提取再选择主投影光。
 
 ## 分区景物与角色
 
@@ -34,7 +34,7 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-traversal](../traversal.md) |
 
 [lib.rs](../../scenes/shared/src/lib.rs) · [day_night.rs](../../scenes/shared/src/day_night.rs)
 

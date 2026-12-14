@@ -18,7 +18,8 @@ use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_jobs::WorkerPool;
 use engine_mover::{MoverComponent, TrajectoryPrediction};
 use engine_physics::{
-    PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsThread, RapierBackend,
+    PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsThread,
+    QueryView, RapierBackend,
 };
 use engine_render_core::{
     CameraSnapshot, RenderConfig,
@@ -33,7 +34,7 @@ use engine_world::{Phase, Schedule, StreamingConfig, SystemContext, World};
 use frame::Frame;
 use glam::{DVec3, Mat4, Quat, Vec3};
 pub use graph::WorldSystemGraph;
-pub use physics::SceneQueries;
+pub use physics::{PhysicsFeedback, QueryStamp, SceneQueries};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -168,6 +169,7 @@ pub struct AgentUpdate<'a> {
     pub query: Option<&'a dyn engine_physics::PhysicsSceneQuery>,
     pub time: FrameTime,
     pub impact: f32,
+    pub player: Option<crate::PlayerInput>,
 }
 
 /// Scene decisions contain intent only. The fixed-step Mover resolves the motion.
@@ -184,6 +186,7 @@ struct ControllerJob<'a> {
     mover: &'a mut MoverComponent,
     behavior: &'a mut dyn AgentBehavior,
     output: &'a mut MovementResult,
+    motion_graph: Option<&'a engine_uaf::AnimationGraph>,
 }
 
 struct MovementResult {
@@ -191,6 +194,7 @@ struct MovementResult {
     skeleton: AssetId,
     prediction: TrajectoryPrediction,
     impact_now: f32,
+    impact_end: Option<f32>,
     active: bool,
     reset: bool,
     motion: AgentMotion,
@@ -203,10 +207,11 @@ impl NpcMoverSystem {
     fn run(
         workers: &WorkerPool,
         jobs: &mut [ControllerJob<'_>],
-        query: Option<&dyn engine_physics::PhysicsSceneQuery>,
+        query: QueryView<'_>,
         time: FrameTime,
+        player: Option<(EntityId, crate::PlayerInput)>,
     ) {
-        // Only disjoint character state is mutable. Every job reads the same query snapshot.
+        // Only disjoint character state is mutable. Every job borrows the same query tree.
         let run = |batch: &mut [ControllerJob<'_>]| {
             for controller in batch.iter_mut().filter(|job| job.output.active) {
                 let job = &mut *controller.output;
@@ -220,12 +225,19 @@ impl NpcMoverSystem {
                 }
                 job.motion = controller.behavior.update(AgentUpdate {
                     mover,
-                    query,
+                    query: Some(&query),
                     time,
                     impact: job.impact_now,
+                    player: player
+                        .filter(|(actor, _)| *actor == mover.entity)
+                        .map(|(_, p)| p),
                 });
                 if let Some(feet) = job.motion.teleport {
                     mover.teleport(feet);
+                    // The new cell may not be resident until the next streaming
+                    // commit. Never integrate gravity against the old query area.
+                    job.reset = true;
+                    continue;
                 }
                 if let Some((walk, run)) = job.motion.speeds {
                     mover.set_speeds(walk, run);
@@ -233,12 +245,20 @@ impl NpcMoverSystem {
                 if let Some(dash) = job.motion.dash.take() {
                     mover.queue_layered_move(Box::new(dash));
                 }
-                job.prediction = mover.simulate_frame(&job.motion.input, query, time.steps);
-                job.reset |= job.motion.teleport.is_some();
+                job.prediction = mover.simulate_with_motion(
+                    &job.motion.input,
+                    Some(query),
+                    time.steps,
+                    controller
+                        .motion_graph
+                        .map(|g| g as &dyn engine_mover::TraversalMotion),
+                );
                 let pos = mover.state.position;
-                job.ground_offset = query
-                    .filter(|_| mover.state.grounded)
-                    .and_then(|q| q.support(pos, 0.28, 0.35, mover.entity))
+                job.ground_offset = mover
+                    .state
+                    .grounded
+                    .then(|| query.support(pos, 0.28, 0.35, mover.entity))
+                    .flatten()
                     .map_or(0., |h| (h.point.y - pos.y).clamp(-0.35, 0.35) as f32);
             }
             batch.len()
@@ -265,7 +285,7 @@ pub type RespawnPolicy = Box<dyn Fn(EntityId, DVec3) -> Option<DVec3> + Send + S
 pub struct FrameTimings {
     pub physics_receive: f32,
     pub physics_solve: f32,
-    pub physics_query_clone: f32,
+    pub physics_query_sync: f32,
     pub streaming: f32,
     /// Wall time of named scene waves including the ordered command commits.
     pub scene_systems: f32,
@@ -277,7 +297,8 @@ pub struct FrameTimings {
 
 pub struct FrameOutcome {
     pub time: FrameTime,
-    pub query_stamp: Option<engine_physics::PhysicsStamp>,
+    pub query_stamp: Option<QueryStamp>,
+    pub simulation_stamp: Option<engine_physics::PhysicsStamp>,
     pub timings: FrameTimings,
     pub metrics: RenderThreadMetrics,
     pub gt_ms: f32,
@@ -305,7 +326,7 @@ pub struct EngineRuntime {
     agents: simulation::AgentSets,
     pub systems: Schedule,
     pub world_graph: WorldSystemGraph,
-    contact_scratch: HashMap<EntityId, f32>,
+    contact_scratch: HashMap<EntityId, engine_physics::StepImpulses>,
     pub motion_bank: Option<Arc<MotionBank>>,
     pub shared_skeleton: Option<AssetHandle<SkeletonAsset>>,
     animation: AnimationScratch,
@@ -368,7 +389,9 @@ impl EngineRuntime {
             "engine-render-worker",
             cfg.worker_threads.clamp(2, 6),
         ));
-        let world = World::new(cfg.streaming, cfg.world_arena_mib)?;
+        let mut world = World::new(cfg.streaming, cfg.world_arena_mib)?;
+        world.insert_resource(SceneQueries::default());
+        world.insert_resource(PhysicsFeedback::default());
         let physics_thread = PhysicsThread::spawn(RapierBackend::new())?;
         let render_thread = RenderThread::spawn(
             Arc::clone(&device),
@@ -580,16 +603,28 @@ impl EngineRuntime {
         let ctx = SystemContext {
             time,
             step_id: None,
-            simulation_origin: self.simulation_origin.unwrap_or(camera.world_pos),
+            simulation_origin: self
+                .simulation_origin
+                .or_else(|| {
+                    let actor = self.world.resource::<crate::SceneControls>()?.actor;
+                    self.world
+                        .component::<MoverComponent>(actor)
+                        .map(|m| m.state.position)
+                })
+                .unwrap_or(camera.world_pos),
         };
         let mut frame = Frame::new(ctx, &camera);
         self.run_world(&mut frame)?;
+        if let Some(controls) = self.world.resource_mut::<crate::SceneControls>() {
+            controls.finish_frame(time.input.dt() > 0.);
+        }
         let Frame {
             timings,
             stream: stream_stats,
             active: active_npc_count,
             contacts,
             query_stamp,
+            simulation_stamp,
             snapshot,
             ..
         } = frame;
@@ -638,6 +673,7 @@ impl EngineRuntime {
             *slot = TelemetrySnapshot {
                 time,
                 query_stamp,
+                simulation_stamp,
                 fps: 1000.0 / frame_ms,
                 gt_ms,
                 rt_ms: metrics.rt_ms,
@@ -669,6 +705,14 @@ impl EngineRuntime {
                 celestial_phase: celestial_phase.to_owned(),
                 gpu_name: self.render_thread.device_name.clone(),
                 tour_enabled: self.tour_enabled,
+                scene_hints: self
+                    .world
+                    .resource::<crate::SceneControls>()
+                    .map(|c| c.hints),
+                scene_status: self
+                    .world
+                    .resource::<crate::SceneControls>()
+                    .map(|c| c.status),
                 camera_fly_speed: self.camera_fly_speed,
                 chunks: self.cached_chunk_summary.clone(),
                 inspected_chunk,
@@ -682,6 +726,7 @@ impl EngineRuntime {
         Ok(FrameOutcome {
             time,
             query_stamp,
+            simulation_stamp,
             timings,
             metrics,
             gt_ms,
@@ -879,6 +924,7 @@ mod controller_tests {
                     skeleton: AssetId::INVALID,
                     prediction: TrajectoryPrediction::default(),
                     impact_now: npc_idx as f32,
+                    impact_end: None,
                     active: npc_idx % 5 != 0,
                     reset: false,
                     motion: AgentMotion::default(),
@@ -891,14 +937,16 @@ mod controller_tests {
                 .map(|(a, output)| ControllerJob {
                     mover: &mut a.mover,
                     behavior: a.behavior.as_mut(),
+                    motion_graph: None,
                     output,
                 })
                 .collect();
             NpcMoverSystem::run(
                 &pool,
                 &mut jobs,
-                None,
+                engine_physics::QueryWorld::default().view(),
                 EngineClock::default().advance(FrameInput::BENCHMARK),
+                None,
             );
             jobs.into_iter()
                 .map(|j| {

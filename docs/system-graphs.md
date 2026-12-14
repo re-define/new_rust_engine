@@ -8,7 +8,7 @@
 flowchart LR
     Package[场景包与运行时输入] --> World[World 系统图]
     Cells[分区 IO 与暂存页] -->|完整发布| World
-    Solver[物理线程] -->|上一帧查询与写回| World
+    Solver[物理线程] -->|最近完成的动态位姿与事件| World
     World -->|本帧物理输入| Solver
     World -->|RenderSnapshot| Render[渲染系统图]
     Assets[资源注册表] --> World
@@ -44,7 +44,7 @@ Invoke-Item target/graphs/auto/systems.html
 
 `skipped` 可表示空 World 阶段、关闭的逻辑系统或被裁剪的 GPU 工作。`level` 是依赖深度。`batch` 是实际编排的执行组。只看层级无法推断并发。`next_frame` 标记跨帧反馈，它不参加帧内拓扑排序。GPU 区间允许重叠，不能把各项直接相加当作整帧耗时。
 
-两个 JSON 文件的 `metadata.time` 都给出帧末游戏秒数、整步数、末步编号、插值权重、丢弃时间以及查询来源的帧和步号。首帧查询可为空。用[时间表](engine-time.md)区分一帧内的多步与跨帧物理结果。
+两个 JSON 的 `metadata.time` 包含帧末游戏时间、整步数、末步、插值权重、丢弃时间和两对来源。`query_frame/query_step` 对应本帧同步查询，`simulation_frame/simulation_step` 对应已完成的动态求解，后者首次可能为空。参阅[引擎时钟](engine-time.md)。
 
 ## 依赖如何形成
 
@@ -69,10 +69,10 @@ Invoke-Item target/graphs/auto/systems.html
 
 ## 扩展 World 图
 
-在场景包中注册逻辑。这个例子让受击标记在物理查询发布后更新，并在镜头流送前提交。
+场景可在收到碰撞事件后更新受击标记，并在本帧流送前提交。要主动检查环境，可在 `Phase::PreMovement` 从 `SceneQueries::spatial()` 借用本帧只读查询。
 
 ```rust
-use engine_runtime::{SceneQueries, SystemSpec, scene::SceneBuilder};
+use engine_runtime::{PhysicsFeedback, SystemSpec, scene::SceneBuilder};
 
 struct ImpactMeter(f32);
 
@@ -84,9 +84,9 @@ fn register(scene: &mut SceneBuilder<'_>) {
             .reads(&["Impacts"])
             .writes(&["ImpactMeter"]),
         |world, _, commands| {
-            let Some(queries) = world.resource::<SceneQueries>() else { return };
+            let Some(feedback) = world.resource::<PhysicsFeedback>() else { return };
             for (id, meter) in world.query_active::<ImpactMeter>() {
-                let next = queries.impact(id);
+                let next = feedback.impact(id);
                 if next != meter.0 {
                     commands.insert(id, ImpactMeter(next));
                 }
@@ -96,7 +96,7 @@ fn register(scene: &mut SceneBuilder<'_>) {
 }
 ```
 
-给关注的实体插入 `ImpactMeter(0.)`。首次查询可能尚无上一帧求解结果，`SceneQueries::source_frame` 和 `spatial` 均返回 `Option`。常规组件更新、命令可见性和流入角色的接入见 [World ECS](world-ecs.md)。Highpass 的实际用法见 [日照](../scenes/shared/src/lib.rs)与[场景构造](../scenes/highpass/src/lib.rs)。
+给关注的实体插入 `ImpactMeter(0.)`。首次可能还没有完成的求解，`PhysicsFeedback::stamp()` 返回 `None`，`impact` 返回零。若需要区分未推进和接触结束，还要检查 `steps.count`。常规组件更新和流入角色的接入见 [World ECS](world-ecs.md)。
 
 ## 扩展渲染图
 

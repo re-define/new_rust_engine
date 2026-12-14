@@ -170,6 +170,20 @@ impl CameraController {
         self.transition = None;
     }
 
+    /// In follow mode the scene owns movement and look. Switching cameras or
+    /// losing focus clears both consumers, including keys held during the switch.
+    pub fn route_input(&mut self, event: InputEvent, scene: Option<&mut crate::SceneControls>) {
+        if let Some(scene) = scene {
+            if matches!(event, InputEvent::ToggleTour | InputEvent::Reset) {
+                scene.event(event);
+            } else if self.touring {
+                scene.event(event);
+                return;
+            }
+        }
+        self.input(event);
+    }
+
     pub fn input(&mut self, event: InputEvent) {
         match event {
             InputEvent::Reset => self.reset_input(),
@@ -279,6 +293,30 @@ mod tests {
             code,
             pressed: true,
         }
+    }
+
+    #[test]
+    fn scene_and_free_camera_never_consume_the_same_movement() {
+        let mut camera = CameraController::new(path(0.), 7.);
+        let mut scene =
+            crate::SceneControls::new(engine_core::EntityId::new(1, 1), path(0.), [""; 3]);
+        let drag = InputEvent::MouseDelta { dx: 14., dy: 3. };
+        camera.route_input(press(KEY_W), Some(&mut scene));
+        camera.route_input(drag, Some(&mut scene));
+        assert!(camera.touring() && scene.input.held(KEY_W));
+        assert_eq!(scene.input.drag.x, 14.);
+        assert_eq!(camera.held, 0);
+        camera.route_input(InputEvent::ToggleTour, Some(&mut scene));
+        camera.route_input(press(KEY_W), Some(&mut scene));
+        camera.route_input(drag, Some(&mut scene));
+        assert!(!camera.touring() && !scene.input.held(KEY_W));
+        assert_eq!(scene.input.drag.x, 0.);
+        assert_ne!(camera.held, 0);
+        camera.route_input(InputEvent::ToggleTour, Some(&mut scene));
+        assert!(camera.touring() && !scene.input.pressed(KEY_W));
+        assert_eq!(camera.held, 0);
+        camera.route_input(drag, None);
+        assert!(!camera.touring());
     }
 
     #[test]

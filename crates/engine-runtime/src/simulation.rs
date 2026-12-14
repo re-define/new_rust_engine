@@ -102,7 +102,8 @@ impl NpcAgent {
                 shape: engine_assets::ColliderShape::CapsuleY {
                     half_height: self.mover.capsule_half_height,
                     radius: self.mover.capsule_radius,
-                },
+                }
+                .into(),
                 mass: 0.,
                 friction: 0.3,
                 restitution: 0.,
@@ -296,10 +297,7 @@ mod tests {
             let input = submit(&mut w);
             assert_eq!(input.spawn_bodies.len(), 1);
             assert_eq!(input.spawn_bodies[0].entity, id);
-            assert!(matches!(
-                input.spawn_bodies[0].shape,
-                ColliderShape::CapsuleY { .. }
-            ));
+            assert!(input.spawn_bodies[0].shape.capsule_dimensions().is_some());
             assert_eq!(input.spawn_bodies[0].kind, BodyKind::Kinematic);
             // Rebinding before the old slot is compacted must still produce one job.
             w.remove_component::<AgentActivity>(id);
@@ -351,7 +349,7 @@ mod tests {
                 kind: BodyKind::Kinematic,
                 position: DVec3::Y,
                 rotation: Quat::IDENTITY,
-                shape: ColliderShape::Sphere { radius: 0.5 },
+                shape: ColliderShape::Sphere { radius: 0.5 }.into(),
                 mass: 1.,
                 friction: 0.5,
                 restitution: 0.,
@@ -548,19 +546,17 @@ mod tests {
         assert_eq!(input.spawn_bodies.len(), 1);
         assert_eq!(input.spawn_bodies[0].entity, live);
         assert!(input.remove_bodies.is_empty() && bindings.waiting.is_empty());
-        assert!(!bindings.query_ready(&w, DVec3::ZERO, None));
-        let mut backend = RapierBackend::new();
-        backend.advance(&input, 1. / 60., 0);
-        let mut reply = PhysicsOutputBuffer::default();
-        backend.write_outputs(&mut reply);
-        bindings.sync(&mut w, &assets, &reply, &mut PhysicsInputBuffer::default());
+        use engine_physics::{PhysicsSceneQuery, QueryWorld};
+        let mut queries = QueryWorld::default();
+        queries.sync_inputs(&input, 0);
         assert!(bindings.query_ready(&w, DVec3::ZERO, None));
-        assert!(
-            reply
-                .query_snapshot
-                .unwrap()
+        assert_eq!(
+            queries
+                .view()
                 .raycast_down(DVec3::Y * 2., 3., None)
-                .is_some()
+                .unwrap()
+                .hit_entity,
+            Some(live)
         );
         Ok(())
     }

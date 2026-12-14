@@ -85,7 +85,7 @@ pub fn body(
         entity,
         kind,
         position,
-        shape,
+        shape: shape.into(),
         rotation: Quat::IDENTITY,
         mass: if kind == BodyKind::Dynamic { 2. } else { 0. },
         friction: 0.62,

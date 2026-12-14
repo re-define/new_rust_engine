@@ -6,7 +6,7 @@
 
 ## 先用一个例子理解三种数字
 
-游戏帧像提交单，步号像完成的计算次数。显示器刷新 120 次，60 Hz 模拟只需推进 60 步。第 1 帧可以提交一次新碰撞体，物理在零步内就能刷新查询。第 2 帧把两帧积攒的时间合成一个整步。查询的**提交帧**变了两次，**模拟步号**只变了一次，GPU 还有自己的**完成时间线**。
+游戏帧记录一次输入，固定步记录一次模拟推进。120 FPS 下，每两帧平均推进一次 60 Hz 模拟。第一帧即使没有整步，`SceneQuery` 也可以登记新碰撞体。第二帧把积累的时间合成一步。`query_frame` 变化两次，`query_step` 只变化一次。
 
 在 Studio 里按 `P` 暂停或恢复，按 `N` 运行一个 1/60 秒的模拟步并保持暂停。顶部显示暂停状态和最后步号。暂停时可继续移动自由相机。观察同一个 NPC，记录角色脚底、平台与查询的步号。按 N 后应有一个新步，随后再等几十帧也不会继续下落。
 
@@ -21,10 +21,11 @@ flowchart TD
     C --> F[FrameTime 帧号、逻辑时间、历史起点]
     F --> P[StepPlan 步号范围与显示权重]
     P --> W[FixedSimulation 每步调用]
-    P --> M[Mover 逐步积分]
+    P --> V[QueryStamp 与当前运动学目标]
+    V --> M[Mover 逐步查询与积分]
     P --> S[物理线程按批推进]
-    S --> Q[PhysicsStamp 与只读查询]
-    Q -->|常规路径下一轮读取| M
+    S --> Q[PhysicsStamp 与动态位姿及接触]
+    Q -->|正常模式下一次领取| V
     M --> U[动画状态和按需求值]
     F --> U
     F --> R[RenderSnapshot 与风动]
@@ -70,16 +71,18 @@ game_end_s   = (last_step + 新余量) / 60
 
 1. [World 图](../crates/engine-runtime/src/runtime/graph.rs) 仅在有固定系统时调用 `FixedSimulation`，时钟本身每帧都推进。固定回调中的 `ctx.step_id` 为本步，`ctx.dt()` 为 1/60。其他阶段步号为 `None`，`ctx.dt()` 为整帧游戏间隔。`ctx.time.steps.last_step` 是整批末尾，不能拿来替代正在运行的步号。
 2. [控制器](../crates/engine-runtime/src/runtime/movement.rs) 每个可运行角色每帧采样一次意图。[Mover](../crates/engine-mover/src/mover.rs) 在零步短帧保留按键边沿，在第一个有效步消费，根位移按本批步数均分。`last_step_id()` 给出实际推进到的步号。休眠或等支撑时可以落后，恢复只接当前计划。零游戏时间帧保留已显示姿态并跳过常规行为。
-3. [物理线程](../crates/engine-physics/src/thread.rs) 在零步也同步输入。`PhysicsStamp` 随结果一起返回，包含 `submission_frame` 和 `steps`。查询使用 `SceneQueries::stamp()`，已完成时间用 `steps.sim_time_s()`，浮动原点从对应输出的 `physics_origin` 读。动态体显示只用这份结果的插值权重。见[运动平台的三个中间目标](physics.md#时间空间和求解步骤)。
+3. [物理线程](../crates/engine-physics/src/thread.rs) 在零步也接受结构和姿态编辑。`PhysicsStamp` 随结果返回，包含 `submission_frame` 和 `steps`。`QueryStamp` 在游戏线程产生，记录本帧 `frame_id` 和 `steps`。
 4. [UAF](../crates/engine-uaf/src/traits.rs) 以接纳时间推进每个实例的状态和采样截止时间。远处角色可能隔几帧才重采。动画节点的局部时间和混合进度仍属于实例。风动和 [GPU 视图](../crates/engine-render-core/src/gpu_scene/systems.rs) 取 `game_end_s`，着色器所需的浮点秒数在消费侧转换。运动时间差直接取快照间隔，避免相减两个长期累计的单精度大数。
 5. [提取](../crates/engine-render-core/src/snapshot/extract.rs) 把同一个 `FrameTime` 交给渲染。`with_camera_cut()` 标记一次不连续，`history_epoch` 变为该帧号。首帧和显式切镜重置前帧矩阵、骨骼与风动历史，GPU 也保留方向突变、远距离跳跃和漏帧检测。切镜不会倒退模拟。单个角色传送仍只使该实体及相关子件的运动历史失效。
 6. 交互相机和流送预测读 `view_dt()`。资源回收按 Vulkan 时间线，性能预算按墙钟，ECS 变更游标按写入次序。暂停不会冻结这些计数。时域采样和相机抖动也可能继续，游戏暂停不保证相邻图像逐像素相同。
 
 ## 统一时间之后仍有哪些边界
 
-同一帧 6 个 Mover 步使用同一份已发布查询，随后才交给物理线程本批目标。统一步号没有在每个子步后等待刚体。行为决策和动画状态每帧仍只更新一次。高速交互或多次接触需要逐步反馈时，应评估同步局部求解、事件序列或预测校正。相同模拟秒数不保证不同输出帧率下的角色路线、碰撞和像素完全一致。
+[动画和物理怎样同步](animation-physics-sync.md)追踪同一个角色的落地、受击和骨骼回写。[平台实验](animation-physics-sync.md#实验平台从脚下移开)对比了零步帧、一步帧及多步帧实际读到的支撑状态。
 
-单步模式在 `PhysicsSimulation` 提交后等待，更新查询和动态体变换。早先的控制器和物理骨骼混合不会回头重算。常规模式继续异步，`FrameOutcome.query_stamp` 表示帧结束时已发布的最新视图。历史切断也不提供保存和回滚整个 World 的能力。
+离线 10 FPS 时每帧 6 步，Mover 按 `QueryView::at_substep` 读取运动学平台的中间状态，翻越根位移也按 6 步分别取样。动态体使用上次交付的模拟结果，批内不会因每个胶囊扫掠等待求解器。场景行为和完整动画图仍按帧推进。跨帧输入时机不同可能引起路线和姿态差异。
+
+单步模式在 `PhysicsSimulation` 提交后收回本次动态体结果并更新查询。控制器和骨骼混合不会重跑。正常模式使用 `FrameOutcome.query_stamp` 和 `simulation_stamp` 分别查看同步查询帧和最近完成的求解提交。
 
 ## 从 UE 借鉴什么
 
@@ -100,6 +103,6 @@ foreach ($fps in 10,24) {
 }
 ```
 
-本次 Highpass 第 12 帧的 `world.json` 和 `render.json` 都报告逻辑时间 0.2 s、末步 12、查询帧 11、查询步 11。两次实录分别写出 10 帧与 24 帧，均为 1.000000 s、60 个固定步，各有 12 帧预热。预热帧数随资源就绪情况变化。
+在 Highpass 第 12 帧导出的 `world.json` 和 `render.json` 中，检查逻辑时间 0.2 s、末步 12、查询帧与查询步 12、求解提交帧与求解步 11。离线 10 和 24 FPS 各录制一秒时都应推进 60 个固定步。预热帧数随资产就绪情况变化。
 
-[联合测试](../apps/citadel-studio/src/capture/tests.rs)给 Highpass 注册一个真正的固定系统，检查逐步回调、角色步号、异步查询来源、暂停时的姿态与昼夜、单步等待和显式切镜。另有 300 帧暂停、非有限输入、1～240 FPS 多种输出频率以及[零步后六步只起跳一次](../crates/engine-mover/src/mover.rs)的回归测试。
+[联合测试](../apps/citadel-studio/src/capture/tests.rs)给 Highpass 注册一个真正的固定系统，检查逐步回调、角色步号、查询和求解的独立时间戳、暂停时的姿态与昼夜、单步等待和显式切镜。另有 300 帧暂停、非有限输入、1～240 FPS 多种输出频率以及[零步后六步只起跳一次](../crates/engine-mover/src/mover.rs)的回归测试。

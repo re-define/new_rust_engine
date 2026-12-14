@@ -2,6 +2,10 @@
 
 [首页](../README.md) · [模块索引](modules.md) · [渲染](rendering.md)
 
+## 直接测试角色和流式加载
+
+`--scene traversal` 加载 [Switchyard](traversal.md)。[清单](../scenes/traversal/scene.json) 规定 12 m 分区，受控角色驱动模拟中心。`course.rs` 创建设施和碰撞，`pilot.rs` 生成手动或演示输入，`view.rs` 在 `LateTransform` 更新跟拍镜头。场景无需自己写动作轨迹。`R` 手动重置，`T` 恢复演示，长按 W 迎向障碍即可触发探测。
+
 ## 选择扩展位置
 
 | 需求 | 修改位置 |
@@ -136,7 +140,7 @@ $studio = "target/release/citadel-studio.exe"
 
 ## 物理、移动与动画
 
-[运行时系统图](../crates/engine-runtime/src/runtime/graph.rs) 先收回上一次物理结果。`SceneQuery` 发布只读 `SceneQueries`，`PhysicsWriteback` 写回刚体。流送和固定步任务提交后，按顺序更新[角色激活、物理绑定、移动和动画](world-ecs.md#角色物理与动画)。随后提交新的物理输入，更新挂点，迁移跨区实体并提取渲染快照。物理后端使用[统一的 60 Hz 步计划](engine-time.md)，只有交互模式限制每帧最多接纳 50 ms。无物理子步且查询数据未变化时复用查询快照，避免重复消费上次接触事件。
+[运行时系统图](../crates/engine-runtime/src/runtime/graph.rs) 先领取上一次求解，`PhysicsFeedback` 发布动态位姿和接触。流送、固定步任务和 `PhysicsBindings` 完成后，`SceneQuery` 发布本帧可读视图。`PreMovement` 可用它生成控制意图。`NpcMover` 的结果随后更新角色胶囊，动画与骨骼求值完成后才提交异步模拟。
 
 [Mover](../crates/engine-mover/src/mover.rs) 独立维护角色根变换、速度、跳跃次数和移动模式。`SceneBuilder::add_agent` 自动将角色注册为运动学胶囊。场景行为通过 `AgentMotion` 提交意图。[姿态任务](../crates/engine-uaf/src/traits.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。`AgentPolicy.max_pose_hz` 还能限制非关键状态的最高更新频率。
 

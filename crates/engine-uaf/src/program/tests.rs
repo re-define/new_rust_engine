@@ -71,7 +71,7 @@ fn traversal_skips_locomotion_but_keeps_root_clock_and_transition_endpoints() {
     assert_eq!(inst.last_evaluation.samples, 1);
     let old = inst.current_pose.clone();
     ctx.physics = PhysicsAnimFeedback {
-        vault_phase: Some(0.5),
+        traversal: Some(crate::TraversalPose::test_vault(0.5)),
         ..Default::default()
     };
     inst.foot_lock_world = [Some(DVec3::ONE); 2];

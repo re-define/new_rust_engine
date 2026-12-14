@@ -101,7 +101,6 @@ fn highpass_streaming_round_trip() -> Result<()> {
     let actor = engine.agent_ids()[0];
     let mut events = [0usize; 6];
     let mut max_joints = 0;
-    let mut refits = 0;
     for i in 0..365 {
         let out = engine.step_frame(
             cam.clone(),
@@ -114,8 +113,12 @@ fn highpass_streaming_round_trip() -> Result<()> {
             .world
             .resource::<engine_runtime::SceneQueries>()
             .unwrap();
-        assert_eq!(q.source_frame(), (i > 0).then_some(i as u64));
-        assert_eq!(q.spatial().is_some(), i > 0);
+        assert_eq!(q.source_frame(), Some(i as u64 + 1));
+        assert!(q.collider_count() > 0);
+        assert_eq!(
+            out.simulation_stamp.map(|s| s.submission_frame),
+            (i > 0).then_some(i as u64)
+        );
         let state = engine.agent(actor).unwrap();
         assert!(state.mover.state.position.is_finite());
         let e = &state.mover.events;
@@ -128,14 +131,13 @@ fn highpass_streaming_round_trip() -> Result<()> {
         events[4] += out.contacts_this_frame;
         events[5] += engine.world.last_streaming_stats.migrations_this_frame as usize;
         max_joints = max_joints.max(engine.physics_output().joint_count);
-        refits += usize::from(engine.physics_output().refitted_colliders.is_some());
         if i == 364 {
             let image = out.rgba8.unwrap();
             assert!(image.chunks_exact(4).any(|px| px[0] > 40));
         }
     }
     println!(
-        "Highpass movement, contacts and migrations {events:?} joints {max_joints} refits {refits} position {:?}",
+        "Highpass movement, contacts and migrations {events:?} joints {max_joints} position {:?}",
         engine.agent(actor).unwrap().mover.state.position
     );
     assert!(events.iter().all(|n| *n > 0));
@@ -145,7 +147,6 @@ fn highpass_streaming_round_trip() -> Result<()> {
         "agent failed to clear the final obstacle: {position:?}"
     );
     assert_eq!(max_joints, 3);
-    assert!(refits > 0);
     // Every courier that started before the three obstacles must get through,
     // even if a predecessor or a rolling body prevented a vault.
     for _ in 0..175 {
@@ -821,7 +822,11 @@ fn highpass_shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
             engine.world.resource::<Vec<u64>>().unwrap().as_slice(),
             (1..=expected).collect::<Vec<_>>()
         );
-        let stamp = out.query_stamp.map(|s| (s.submission_frame, s.steps));
+        let stamp = out.simulation_stamp.map(|s| (s.submission_frame, s.steps));
+        assert_eq!(
+            out.query_stamp.map(|s| (s.frame_id, s.steps)),
+            Some((time.frame_id, time.steps))
+        );
         let current = Some((time.frame_id, time.steps));
         let single = input.mode() == engine_runtime::TimeMode::SingleStep;
         assert_eq!(stamp, if single { current } else { previous });
@@ -834,6 +839,431 @@ fn highpass_shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
             }
         }
     }
+    engine.flush_gpu()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the Traversal course"]
+fn traversal_course_uses_current_collision_and_distinct_actions() -> Result<()> {
+    use engine_physics::PhysicsSceneQuery;
+    use engine_runtime::{InputEvent, SceneControls, SceneQueries, telemetry::input_keys::*};
+    use engine_uaf::AnimState::{self, *};
+    use glam::DVec3;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/traversal"))?;
+    let shots = std::env::var_os("CITADEL_TRAVERSAL_FRAMES").map(std::path::PathBuf::from);
+    if let Some(dir) = &shots {
+        std::fs::create_dir_all(dir)?;
+    }
+    let size = if shots.is_some() {
+        [960, 540]
+    } else {
+        [480, 270]
+    };
+    let run = packages::StudioRun {
+        size,
+        npcs: 1,
+        render: Default::default(),
+    };
+    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    engine.world.update_streaming(glam::DVec3::ZERO)?;
+    let actor = engine.agent_ids()[0];
+    let time = FrameInput::offline(30)?;
+    let mut seen = Vec::new();
+    let mut previous = None;
+    let mut peak = 0_f64;
+    let mut step = |engine: &mut engine_runtime::EngineRuntime,
+                    i: u32,
+                    capture: bool|
+     -> Result<_> {
+        let cel = sky.publish_daylight(&mut engine.world, None, false, time);
+        let cam = make_camera(
+            scene.camera(),
+            packages::scene_view(&scene, engine, 0.),
+            size,
+            size,
+            &cel,
+            jitter(i, size[0], size[1]),
+        );
+        let out = engine.step_frame(cam, time, capture, None, cel.phase)?;
+        let queries = engine.world.resource::<SceneQueries>().unwrap();
+        assert_eq!(queries.source_frame(), Some(out.time.frame_id));
+        let agent = engine.agent(actor).unwrap();
+        let pos = agent.mover.state.position;
+        let mode = agent.uaf.graph.state;
+        // Gameplay and the newly published capsule agree, including the short slide shape.
+        let mut hits = vec![];
+        let probe = |h: f64| pos + DVec3::Y * h;
+        queries
+            .spatial()
+            .overlap_sphere(probe(0.49), 0.01, None, &mut hits);
+        assert!(
+            hits.contains(&actor),
+            "missing character at {pos:?} in {mode:?}"
+        );
+        queries
+            .spatial()
+            .overlap_sphere(probe(1.38), 0.01, None, &mut hits);
+        assert_eq!(
+            hits.contains(&actor),
+            !agent.mover.sliding(),
+            "stale stance at {pos:?}"
+        );
+        assert!(!agent.uaf.palette.is_empty() && agent.uaf.palette.iter().all(|v| v.is_finite()));
+        if let (Some(dir), Some(pixels)) = (&shots, out.rgba8) {
+            image::RgbaImage::from_raw(size[0], size[1], pixels)
+                .unwrap()
+                .save(dir.join(format!("{i:03}-{mode:?}.png")))?;
+        }
+        Ok((mode, pos))
+    };
+    for i in 0..430 {
+        let (anim, pos) = step(&mut engine, i, shots.is_some() && i % 4 == 0)?;
+        if previous != Some(anim) {
+            println!("frame {i:3} {anim:?} y={:.2} z={:.2}", pos.y, pos.z);
+            previous = Some(anim);
+        }
+        if !seen.contains(&anim) {
+            seen.push(anim);
+        }
+        if (11.25..13.9).contains(&pos.z) && engine.agent(actor).unwrap().mover.state.grounded {
+            assert!((pos.y - 1.17).abs() < 0.02, "failed to stand on the deck");
+        }
+        if (20.1..22.3).contains(&pos.z) {
+            assert_eq!(anim, Slide);
+        }
+        peak = peak.max(pos.z);
+        assert!(pos.z < 38.8, "crossed the stop wall");
+        if peak > 38.4 {
+            break;
+        }
+    }
+    println!("course actions {seen:?}, furthest z={peak:.3}");
+    for required in [
+        Idle, Walk, Run, Vault, Mantle, Slide, Jump, DoubleJump, Fall, Land, Dash,
+    ] {
+        assert!(
+            seen.contains(&required),
+            "missing {required:?} from {seen:?}"
+        );
+    }
+    assert!(peak > 38.4);
+    let key = |engine: &mut engine_runtime::EngineRuntime, code, pressed| {
+        engine
+            .world
+            .resource_mut::<SceneControls>()
+            .unwrap()
+            .event(InputEvent::KeyState { code, pressed });
+    };
+    let tap = |engine: &mut engine_runtime::EngineRuntime, code| {
+        key(engine, code, true);
+        key(engine, code, false);
+    };
+    tap(&mut engine, KEY_R);
+    step(&mut engine, 440, false)?;
+    key(&mut engine, KEY_W, true);
+    key(&mut engine, KEY_SHIFT, true);
+    for i in 441..452 {
+        step(&mut engine, i, false)?;
+    }
+    assert!(engine.agent(actor).unwrap().mover.state.velocity.length() > 4.);
+    tap(&mut engine, KEY_SPACE);
+    assert_eq!(step(&mut engine, 452, false)?.0, Jump);
+    for i in 453..461 {
+        step(&mut engine, i, false)?;
+    }
+    tap(&mut engine, KEY_SPACE);
+    assert_eq!(step(&mut engine, 461, false)?.0, DoubleJump);
+    tap(&mut engine, KEY_R);
+    step(&mut engine, 462, false)?;
+    tap(&mut engine, KEY_C);
+    assert_eq!(step(&mut engine, 463, false)?.0, Slide);
+    tap(&mut engine, KEY_R);
+    step(&mut engine, 464, false)?;
+    tap(&mut engine, KEY_X);
+    assert_eq!(step(&mut engine, 465, false)?.0, AnimState::Dash);
+    engine.flush_gpu()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the Traversal course"]
+fn traversal_streams_binary_cells_and_restores_the_start_on_return() -> Result<()> {
+    use engine_physics::PhysicsSceneQuery;
+    use engine_runtime::{InputEvent, SceneControls, SceneQueries, telemetry::input_keys::*};
+    use engine_world::ChunkResidency;
+    use glam::{DVec3, IVec3};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let assets = root.join("assets");
+    let registry = packages::catalog()?;
+    let source = registry.open(root.join("scenes/traversal"))?;
+    let tmp = tempfile::tempdir()?;
+    let folder = tmp.path().join("course");
+    let run = packages::StudioRun {
+        size: [480, 270],
+        npcs: 1,
+        render: Default::default(),
+    };
+    let cells = {
+        let (engine, _) = packages::load_offscreen(&source, &assets, run)?;
+        source.cook_cells(&engine.world, &folder, 1)?
+    };
+    assert!(cells >= 20);
+    let scene = registry.open(&folder)?;
+    let (mut engine, mut sky) = packages::load_offscreen(&scene, &assets, run)?;
+    let id = engine.agent_ids()[0];
+    engine.world.update_streaming(DVec3::ZERO)?;
+    assert!(!engine.synchronous_streaming);
+    let mut first = None;
+    let mut released = false;
+    let mut returned = false;
+    let mut peak = 0.0_f64;
+    let mut previous = DVec3::ZERO;
+    let mut actions = [0_u32; 2];
+    let mut migrations = 0;
+    let mut totals = [0; 3];
+    let mut peak_layers = [0; 4];
+    let mut start_history = vec![];
+    let mut clips = vec![];
+    let mut arm = engine
+        .world
+        .query::<engine_runtime::BoneCollider>()
+        .filter(|(_, b)| b.owner == id)
+        .map(|(id, b)| (b.joint, id))
+        .collect::<Vec<_>>();
+    arm.sort_by_key(|p| p.0);
+    assert_eq!(arm.len(), 2);
+    let mut max_arm_error = 0_f64;
+    let mut min_camera = f64::INFINITY;
+    let mut last_shoulder: Option<DVec3> = None;
+    let mut locked = [0_u32; 4];
+    let mut errors = [0_f32; 4];
+    let mut original = [0_f32; 4];
+    let time = FrameInput::offline(24)?;
+    for frame in 0..(24 * 52) {
+        let cel = sky.publish_daylight(&mut engine.world, None, false, time);
+        let cam = make_camera(
+            scene.camera(),
+            packages::scene_view(&scene, &engine, 0.),
+            run.size,
+            run.size,
+            &cel,
+            [0.; 2],
+        );
+        let out = engine.step_frame(cam, time, false, None, cel.phase)?;
+        let agent = engine.agent(id).unwrap();
+        let pos = agent.mover.state.position;
+        assert_eq!(
+            agent.mover.last_step_id(),
+            Some(out.time.steps.last_step),
+            "movement stalled at {pos:?}"
+        );
+        assert!(
+            pos.y > -0.02 && pos.distance(previous) < 0.8,
+            "gap or teleport at {frame} {previous:?} -> {pos:?}"
+        );
+        previous = pos;
+        peak = peak.max(pos.z);
+        let a = engine.world.world_position(arm[0].1).unwrap();
+        let b = engine.world.world_position(arm[1].1).unwrap();
+        // Match the new dynamic elbow to the shoulder submitted with
+        // that packet, rather than comparing two different input times.
+        if let Some(parent) = last_shoulder {
+            let error = (parent.distance(b) - 0.28).abs();
+            max_arm_error = max_arm_error.max(error);
+        }
+        last_shoulder = Some(a);
+        let (eye, look) = engine.world.resource::<SceneControls>().unwrap().view;
+        min_camera = min_camera.min(eye.distance(look));
+        assert!(
+            eye.distance(look) > 1.4,
+            "camera obstructed at frame {frame} {pos:?} {eye:?}"
+        );
+        actions[0] += u32::from(agent.mover.events.vault_started);
+        actions[1] += u32::from(agent.mover.events.mantle_started);
+        if let Some(path) = agent.mover.state.traversal {
+            let accepted = agent.mover.events.traversal_root;
+            let published = agent.uaf.last_root_motion;
+            assert!(
+                published
+                    .translation
+                    .abs_diff_eq(accepted.translation, 1e-5)
+            );
+            assert!((published.yaw_delta - accepted.yaw_delta).abs() < 1e-5);
+            let graph = &engine.motion_bank.as_ref().unwrap().graph;
+            let name = graph.traversal_name(path.clip_id).unwrap();
+            if agent.mover.events.vault_started || agent.mover.events.mantle_started {
+                println!(
+                    "chose {name} for h={:.3}m depth={:.3}m speed={:.2}",
+                    path.probe.height, path.probe.thickness, path.probe.entry_speed
+                );
+                clips.push(name.to_owned());
+            }
+            let report = agent.uaf.contacts;
+            for i in 0..4 {
+                if report.weights[i] >= 0.999 {
+                    locked[i] += 1;
+                    errors[i] = errors[i].max(report.after[i]);
+                    original[i] = original[i].max(report.before[i]);
+                    if report.after[i] > 0.015 {
+                        println!(
+                            "{name} {:.3} effector={i} residual {:.3}m",
+                            agent.mover.state.mode_time / path.duration_s,
+                            report.after[i]
+                        );
+                    }
+                }
+            }
+        }
+        let queries = engine.world.resource::<SceneQueries>().unwrap();
+        let q = queries.spatial();
+        // The empty strip runs along every slab. It must never be missing,
+        // even when the controlled character is airborne over a cell seam.
+        let floor = q
+            .raycast_down(DVec3::new(-3.5, 1.9, pos.z), 3., Some(id))
+            .unwrap_or_else(|| panic!("no streamed collision under player at {frame} {pos:?}"));
+        assert!(floor.point.y.abs() < 0.01);
+        let start = q
+            .raycast_down(DVec3::new(-3.5, 1.9, 2.), 3., Some(id))
+            .and_then(|h| h.hit_entity);
+        let res = engine
+            .world
+            .chunk(IVec3::ZERO)
+            .map_or(ChunkResidency::Unloaded, |c| c.residency);
+        assert_eq!(start.is_some(), res == ChunkResidency::ActiveSim);
+        if start_history.last() != Some(&res) {
+            start_history.push(res);
+        }
+        if frame == 0 {
+            first = start;
+            assert!(first.is_some());
+        }
+        if res == ChunkResidency::Unloaded {
+            assert!(!engine.world.is_alive(first.unwrap()));
+            released = true;
+        }
+        let stats = engine.world.last_streaming_stats;
+        migrations += stats.migrations_this_frame;
+        totals[0] += stats.chunks_loaded_this_frame;
+        totals[1] += stats.chunks_unloaded_this_frame;
+        totals[2] += stats.prepared_chunks;
+        for (peak, value) in peak_layers.iter_mut().zip([
+            stats.active_chunks,
+            stats.dormant_chunks,
+            stats.proxy_chunks,
+            stats.unloaded_blueprints,
+        ]) {
+            *peak = (*peak).max(value);
+        }
+        if frame % 120 == 0 {
+            println!("frame {frame} at {pos:.2?} peak={peak:.2} layers {peak_layers:?}");
+        }
+        if released && peak > 97. && pos.z < 1. && pos.x.abs() < 0.55 {
+            assert!(
+                start.is_some() && start != first,
+                "stale generation on return"
+            );
+            returned = true;
+            break;
+        }
+    }
+    println!(
+        "{cells} binary cells, start {start_history:?}, phases {peak_layers:?}, loaded/unloaded/prepared {totals:?}, migrations {migrations}, vault/mantle {actions:?} peak z={peak:.2}, end {previous:.3?}"
+    );
+    println!(
+        "contacts {locked:?} max deviation in metres before {original:.5?}, after {errors:.5?}"
+    );
+    println!(
+        "peak physical arm length error {max_arm_error:.6}m, min camera range {min_camera:.3}m"
+    );
+    assert!(max_arm_error < 0.001);
+    assert_eq!(clips, ["vault", "mantle", "vault_fast", "mantle_high"]);
+    assert!(locked.iter().all(|n| *n > 0));
+    assert!(errors.iter().all(|e| e.is_finite() && *e < 0.005));
+    assert!(returned && released && peak > 97.);
+    assert_eq!(actions, [2, 2]);
+    assert!(peak_layers.iter().all(|n| *n > 0) && totals.iter().all(|n| *n > 0));
+    assert!(migrations >= 12 && start_history.first() == start_history.last());
+    assert!(start_history.contains(&ChunkResidency::LoadedDormant));
+    assert!(start_history.contains(&ChunkResidency::ProxyOnly));
+
+    // Six fixed ticks in one frame must still play both sets of clips.
+    // Then restart manually while the start has no simulation or proxy.
+    let key = |engine: &mut engine_runtime::EngineRuntime, code, pressed| {
+        engine
+            .world
+            .resource_mut::<SceneControls>()
+            .unwrap()
+            .event(InputEvent::KeyState { code, pressed });
+    };
+    let mut step = |engine: &mut engine_runtime::EngineRuntime| -> Result<DVec3> {
+        let time = FrameInput::offline(10)?;
+        let cel = sky.publish_daylight(&mut engine.world, None, false, time);
+        let cam = make_camera(
+            scene.camera(),
+            packages::scene_view(&scene, engine, 0.),
+            run.size,
+            run.size,
+            &cel,
+            [0.; 2],
+        );
+        let out = engine.step_frame(cam, time, false, None, cel.phase)?;
+        assert_eq!(out.time.steps.count, 6);
+        let agent = engine.agent(id).unwrap();
+        let pos = agent.mover.state.position;
+        assert!(pos.y > -0.02, "fell through streamed track at {pos:?}");
+        assert!(
+            agent
+                .uaf
+                .palette
+                .iter()
+                .all(|m| m.is_finite() && m.w_axis.truncate().length() < 5.)
+        );
+        Ok(pos)
+    };
+    key(&mut engine, KEY_T, true);
+    key(&mut engine, KEY_T, false);
+    let mut actions = [0; 2];
+    let mut far = 0.;
+    for _ in 0..290 {
+        let pos = step(&mut engine)?;
+        let m = engine.agent(id).unwrap().mover;
+        actions[0] += u32::from(m.events.vault_started);
+        actions[1] += u32::from(m.events.mantle_started);
+        far = pos.z;
+        if far > 90. {
+            break;
+        }
+    }
+    println!("10 Hz replay reached {far:.3}m, actions {actions:?}");
+    assert!(far > 90.);
+    assert_eq!(actions, [2, 2]);
+    assert!(
+        engine
+            .world
+            .chunk(IVec3::ZERO)
+            .is_none_or(|c| c.residency == ChunkResidency::Unloaded)
+    );
+    key(&mut engine, KEY_R, true);
+    key(&mut engine, KEY_R, false);
+    assert!(step(&mut engine)?.length() < 0.001);
+    key(&mut engine, KEY_W, true);
+    let mut recovered = false;
+    for i in 1..=32 {
+        let pos = step(&mut engine)?;
+        let m = engine.agent(id).unwrap().mover;
+        if pos.z > 0.5 && m.state.grounded && m.state.support.is_some() {
+            assert!(pos.x.abs() < 0.01);
+            println!(
+                "grounded after distant restart, z={:.3} at frame {i}",
+                pos.z
+            );
+            recovered = true;
+            break;
+        }
+    }
+    assert!(recovered, "distant restart stalled");
     engine.flush_gpu()?;
     Ok(())
 }

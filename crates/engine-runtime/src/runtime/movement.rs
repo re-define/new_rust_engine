@@ -29,7 +29,9 @@ impl EngineRuntime {
             .world
             .resource::<SceneQueries>()
             .ok_or_else(|| anyhow::anyhow!("missing SceneQueries"))?;
-        let phys_query = queries.snapshot.clone();
+        let phys_query = Arc::clone(&queries.spatial);
+        let feedback = self.world.resource::<PhysicsFeedback>().unwrap();
+        let feedback_steps = feedback.stamp().map_or(0, |s| s.steps.count);
         let mut active_npc_count = 0_u32;
         anim.movement.clear();
         anim.selection.clear();
@@ -49,7 +51,6 @@ impl EngineRuntime {
                     continue;
                 };
                 let ready = activity.active
-                    && phys_query.is_some()
                     && self
                         .bodies
                         .query_ready(&self.world, mover.state.position, activity.support);
@@ -61,6 +62,7 @@ impl EngineRuntime {
                     .filter(|id| id.is_valid())
                     .or_else(|| self.shared_skeleton.map(|s| s.id))
                     .unwrap_or(AssetId::INVALID);
+                let impacts = feedback.samples(id);
                 anim.selection.push(id);
                 anim.movement.push(MovementResult {
                     npc_idx,
@@ -68,12 +70,17 @@ impl EngineRuntime {
                     active: ready,
                     reset: activity.resumed,
                     prediction: TrajectoryPrediction::default(),
-                    impact_now: queries.impact(id),
+                    impact_now: impacts.peak(),
+                    impact_end: impacts.last(feedback_steps),
                     motion: AgentMotion::default(),
                     ground_offset: 0.,
                 });
             }
         }
+        let player = self
+            .world
+            .resource::<crate::SceneControls>()
+            .map(|c| (c.actor, c.sample()));
         let selected = self
             .world
             .select_pair_mut::<MoverComponent, AgentController>(&anim.selection)?;
@@ -83,6 +90,12 @@ impl EngineRuntime {
                 jobs.push(ControllerJob {
                     mover,
                     behavior: controller.behavior.as_mut(),
+                    motion_graph: self
+                        .locomotion_sets
+                        .get(&output.skeleton)
+                        .map(|s| &s.0)
+                        .or(self.motion_bank.as_ref())
+                        .map(|bank| &bank.graph),
                     output,
                 });
             }
@@ -90,8 +103,9 @@ impl EngineRuntime {
         NpcMoverSystem::run(
             &self.workers,
             &mut jobs,
-            phys_query.as_deref(),
+            phys_query.view(),
             frame.ctx.time,
+            player,
         );
         // Release mutable column borrows before applying transforms in scene order.
         drop(jobs);
@@ -103,6 +117,7 @@ impl EngineRuntime {
             motion,
             prediction,
             impact_now,
+            impact_end,
             ground_offset,
         } in anim.movement.drain(..)
         {
@@ -165,6 +180,15 @@ impl EngineRuntime {
             }
             let visual_rot = rot * controller.mesh_root_rot;
             let body_offset = mover.body_offset();
+            if mover.events.slide_started || mover.events.slide_ended || motion.teleport.is_some() {
+                phys_in.shape_changes.push((
+                    id,
+                    engine_physics::PhysicsShape::capsule_y(
+                        mover.current_half_height(),
+                        mover.capsule_radius,
+                    ),
+                ));
+            }
 
             let first = anim.warps.len();
             anim.warps.extend_from_slice(&controller.warp_targets);
@@ -182,34 +206,34 @@ impl EngineRuntime {
                 landing_speed: mover.events.landing_speed,
                 jumps: mover.state.jumps,
                 jump_speed: mover.jump_speed,
-                vault_phase: mover
-                    .state
-                    .vault
-                    .map(|_| (mover.state.mode_time / mover.vault_duration()).min(1.)),
-                vault_contact: mover.state.vault.map(|path| {
-                    let inverse = visual_rot.inverse();
-                    engine_uaf::traits::VaultContact {
-                        point: inverse * (path.support - pos).as_vec3(),
-                        up: inverse * Vec3::Y,
-                        forward: inverse
-                            * (path.end - path.start)
-                                .as_vec3()
-                                .with_y(0.)
-                                .normalize_or_zero(),
-                    }
+                slide_phase: mover.slide_phase(),
+                dashing: mover.state.dashing,
+                traversal: mover.state.traversal.as_ref().map(|path| {
+                    let (display_pos, display_rot) = self
+                        .extraction_cache
+                        .display
+                        .get(&id)
+                        .copied()
+                        .unwrap_or((pos, visual_rot));
+                    engine_uaf::TraversalPose::new(
+                        path,
+                        mover.state.mode_time,
+                        display_pos,
+                        display_rot,
+                    )
                 }),
                 ground_height_offset: ground_offset,
+                traversal_root: mover.events.traversal_root,
                 impact_impulse: impact_now,
+                impact_end,
             };
             // The animation worker handles transitions and hit/landing deadlines.
             let critical = self.selected_entity == Some(id)
                 || !controller.warp_targets.is_empty()
                 || !mover.state.grounded
-                || impact_now > 2.0
-                || self
-                    .world
-                    .component::<UafInstance>(id)
-                    .is_some_and(|a| a.last_root_motion.ignore_obstacles);
+                || mover.sliding()
+                || mover.state.dashing
+                || impact_now > 2.0;
             let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;
             let interval = self
                 .world
@@ -224,7 +248,7 @@ impl EngineRuntime {
             for &child in &anim.children {
                 self.world.set_world_transform(child, pos, visual_rot, None);
             }
-            phys_in.kinematic_targets.push((id, pos + body_offset, rot));
+            phys_in.pose_targets.push((id, pos + body_offset, rot));
             anim.inputs.push(ActorInput {
                 index: npc_idx,
                 position: pos,

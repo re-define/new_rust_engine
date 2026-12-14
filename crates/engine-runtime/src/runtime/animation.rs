@@ -178,7 +178,17 @@ impl EngineRuntime {
                 if let Some(state) = anim.physical.get_mut(&entity) {
                     let palette = &mut skin_matrices[slice.0 as usize..];
                     if let Some(rig) = current.and_then(|input| anim.rigs.get(&input.skeleton)) {
-                        state.apply(&self.world, &rig.skeleton, palette, phys_in);
+                        state.apply(
+                            &self.world,
+                            &rig.skeleton,
+                            palette,
+                            phys_in,
+                            crate::physical::PoseConstraints {
+                                rig: rig.binding.full_body.as_ref(),
+                                contacts: &uaf.contacts,
+                                reset: current.is_some_and(|a| a.reset),
+                            },
+                        );
                     } else if state.previous.len() == palette.len() {
                         palette.copy_from_slice(&state.previous);
                     }
@@ -193,7 +203,7 @@ impl EngineRuntime {
         }
         anim.palette_capacity += skin_matrices.len() - before;
         if !anim.physical.is_empty() {
-            for &(id, pos, rot) in &phys_in.kinematic_targets {
+            for &(id, pos, rot) in &phys_in.pose_targets {
                 if self.world.component::<crate::BoneCollider>(id).is_some() {
                     self.world.set_world_transform(id, pos, rot, None);
                 }

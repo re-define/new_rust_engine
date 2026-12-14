@@ -28,6 +28,7 @@ impl SceneJob {
 #[derive(Clone, Copy)]
 enum Stage {
     Receive,
+    Query,
     SceneJobs,
     Streaming,
     Movement,
@@ -121,12 +122,12 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::receive_physics),
         );
         add(
-            S::new("SceneQuery")
+            S::new("PhysicsFeedback")
                 .after(&["PhysicsReceive"])
                 .reads(&["PhysicsOutput"])
                 .writes(&["Queries", "Impacts"]),
             Other,
-            Engine(EngineRuntime::publish_queries),
+            Engine(EngineRuntime::publish_feedback),
         );
         add(
             S::new("PhysicsWriteback")
@@ -137,7 +138,7 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::writeback_physics),
         );
         add(
-            S::new("PostPhysics").after(&["SceneQuery", "PhysicsWriteback"]),
+            S::new("PostPhysics").after(&["PhysicsFeedback", "PhysicsWriteback"]),
             Other,
             Components(Phase::PostPhysics),
         );
@@ -186,8 +187,23 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::bind_bodies),
         );
         add(
-            S::new("NpcMover")
+            S::new("SceneQuery")
                 .after(&["PhysicsBindings"])
+                .reads(&["PhysicsInput"])
+                .writes(&["Queries"]),
+            Query,
+            Engine(EngineRuntime::sync_queries),
+        );
+        add(
+            S::new("PreMovement")
+                .after(&["SceneQuery"])
+                .reads(&["Queries"]),
+            SceneJobs,
+            Components(Phase::PreMovement),
+        );
+        add(
+            S::new("NpcMover")
+                .after(&["PreMovement"])
                 .reads(&["BodyBindings", "ActiveAgents", "Queries", "Impacts"])
                 .writes(&[
                     "MoverComponent",
@@ -201,7 +217,15 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::move_agents),
         );
         add(
-            S::new("Animation").after(&["NpcMover"]),
+            S::new("CharacterQueries")
+                .after(&["NpcMover"])
+                .reads(&["PhysicsInput"])
+                .writes(&["Queries"]),
+            Query,
+            Engine(EngineRuntime::sync_query_edits),
+        );
+        add(
+            S::new("Animation").after(&["CharacterQueries"]),
             Animation,
             Components(Phase::Animation),
         );
@@ -223,8 +247,16 @@ impl Default for WorldSystemGraph {
         );
         // After sealing the inputs, the solver may overlap sockets, migration and extraction.
         add(
-            S::new("PhysicsSimulation")
+            S::new("BoneQueries")
                 .after(&["PhysicalPose"])
+                .reads(&["PhysicsInput"])
+                .writes(&["Queries"]),
+            Query,
+            Engine(EngineRuntime::sync_query_edits),
+        );
+        add(
+            S::new("PhysicsSimulation")
+                .after(&["BoneQueries"])
                 .reads(&["PhysicsInput"])
                 // A debugger single step also joins the solver and publishes its state.
                 .writes(&[
@@ -554,6 +586,7 @@ impl EngineRuntime {
             let t = &mut frame.timings;
             match node.stage {
                 Stage::Receive => t.physics_receive += node.elapsed,
+                Stage::Query => t.physics_query_sync += node.elapsed,
                 Stage::Streaming => t.streaming += node.elapsed,
                 Stage::SceneJobs => t.scene_systems += node.elapsed,
                 Stage::Movement => t.movement += node.elapsed,
@@ -614,14 +647,17 @@ mod tests {
         graph.add(
             SystemSpec::new("sense")
                 .after(&["SceneQuery"])
-                .before(&["PreSimulation"])
+                .before(&["PreMovement"])
                 .reads(&["Queries"]),
             |_, _, _| {},
         );
         let view = graph.describe(&schedule)?;
         let level = |name: &str| view.nodes.iter().find(|n| n.name == name).unwrap().level;
         assert!(level("SceneQuery") < level("sense"));
-        assert!(level("sense") < level("intent"));
+        assert!(level("read intent") < level("SceneQuery"));
+        assert!(level("sense") < level("NpcMover"));
+        assert!(level("CharacterQueries") < level("Animation"));
+        assert!(level("BoneQueries") < level("PhysicsSimulation"));
         assert!(level("intent") < level("read intent"));
         assert!(level("read intent") < level("NpcMover"));
         assert!(level("EvaluateAnimation") < level("PhysicsSimulation"));

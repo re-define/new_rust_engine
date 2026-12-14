@@ -3,6 +3,7 @@ use crate::AgentActivity;
 use engine_assets::SkeletonAsset;
 use engine_core::{EntityId, EntityTags};
 use engine_physics::{JointDrive, JointLink, PhysicsInputBuffer};
+use engine_uaf::{ContactReport, FullBodyRig};
 use engine_world::World;
 use glam::Mat4;
 use std::collections::HashMap;
@@ -106,6 +107,12 @@ pub(crate) fn reconcile(
     }
     poses.retain(|_, p| !p.bindings.is_empty());
 }
+pub(crate) struct PoseConstraints<'a> {
+    pub rig: Option<&'a FullBodyRig>,
+    pub contacts: &'a ContactReport,
+    pub reset: bool,
+}
+
 impl PhysicalPose {
     pub fn apply(
         &mut self,
@@ -113,6 +120,7 @@ impl PhysicalPose {
         skeleton: &SkeletonAsset,
         palette: &mut [Mat4],
         input: &mut PhysicsInputBuffer,
+        constraints: PoseConstraints<'_>,
     ) {
         let owner = self.bindings[0].1.owner;
         if !world
@@ -154,14 +162,19 @@ impl PhysicalPose {
                 && let Some(body) = world.get_row(id)
             {
                 let (_, q, t) = pose.to_scale_rotation_translation();
+                if constraints.reset {
+                    input
+                        .teleports
+                        .push((id, origin + (root * (scale * t)).as_dvec3()));
+                }
                 if body.tags.contains(EntityTags::KINEMATIC) {
-                    input.kinematic_targets.push((
+                    input.pose_targets.push((
                         id,
                         origin + (root * (scale * t)).as_dvec3(),
                         (root * q).normalize(),
                     ));
                 } else if body.tags.contains(EntityTags::DYNAMIC_BODY) {
-                    if let Some(link) = world.component::<JointLink>(id)
+                    let linked = if let Some(link) = world.component::<JointLink>(id)
                         && let Some(parent) = world.component::<BoneCollider>(link.parent)
                         && parent.owner == owner
                         && parent.joint < self.source.len()
@@ -173,17 +186,30 @@ impl PhysicalPose {
                             stiffness: binding.stiffness,
                             damping: binding.damping,
                         });
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     let (s, r, p) = output.to_scale_rotation_translation();
                     let local_p = (root.inverse()
                         * (world.world_position(id).unwrap() - origin).as_vec3())
                         / scale;
                     let local_q = root.inverse() * body.transform.rot();
-                    let weight = binding.weight.clamp(0., 1.);
+                    let locked = constraints
+                        .rig
+                        .map_or(0., |rig| rig.lock_weight(i, constraints.contacts));
+                    let weight = if constraints.reset {
+                        0.
+                    } else {
+                        binding.weight.clamp(0., 1.) * (1. - locked)
+                    };
                     output = Mat4::from_scale_rotation_translation(
                         s,
                         r.normalize().slerp(local_q, weight),
-                        p.lerp(local_p, weight),
+                        // Never blend last submission's world translation into
+                        // this frame's connected limb. The current parent and
+                        // bind offset define its pivot, even on a fast turn.
+                        if linked { p } else { p.lerp(local_p, weight) },
                     );
                 }
             }

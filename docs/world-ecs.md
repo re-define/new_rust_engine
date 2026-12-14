@@ -84,12 +84,12 @@ fn register(scene: &mut SceneBuilder<'_>) {
 
 `NpcAgent` 提供角色初始化数据。`SceneBuilder::add_agent` 在构造时保留注册顺序，运行时可用 `EngineRuntime::add_agent`。在 `Commands::spawn` 的初始化回调中用 `agent.install(world)`，在只读任务中可用 `agent.enqueue(commands)` 绑定已发布的带代次实体。`.wcell` 保存场景数据，Rust 行为由场景系统在发布后装配。要让角色在本帧移动，最迟在 `AgentActivity` 前完成提交。
 
-1. `PhysicsReceive` 收回上一帧输出。`SceneQuery` 发布只读空间查询和按实体归并的冲量，`PhysicsWriteback` 写回刚体及显示插值。
+1. `PhysicsReceive` 领取上次提交。`PhysicsFeedback` 导入动态位姿和接触，`PhysicsWriteback` 写回刚体，`PostPhysics` 可读取这些反馈。
 2. `WorldStreaming` 更新驻留。`StreamingCommit` 可为新实体装配游戏组件。`FixedSimulation` 按[统一的 60 Hz 步号](engine-time.md)执行。每个固定回调从 `ctx.step_id` 取步号。
 3. `AgentActivity` 维护稳定 ID 工作表。优先复查活动角色、跨距离带的休眠角色、策略和驻留变化。`AgentPolicy` 控制启停及非关键姿态频率。后台行为以约 0.25 秒为间隔，休眠实体可初始化一次显示姿态。
-4. `PhysicsBindings` 汇合单元事件、碰撞代理变更、延迟资产和骨骼碰撞体。`NpcMover` 用查询结果控制根运动、跳跃、翻越及运动学胶囊。支撑层尚未进入查询快照时暂停移动。刚体求解独立进行。
+4. `PhysicsBindings` 收集驻留事件、碰撞代理变更、变换写入、延迟资产和骨骼绑定。`SceneQuery` 更新同步查询树。场景在 `PreMovement` 可主动查询，然后 `NpcMover` 按步探测、选片、适配轨迹并扫掠移动。`CharacterQueries` 统一发布角色新位姿和胶囊高度。
 5. `EvaluateAnimation` 使用 `MoverComponent` 的运动结果、命中和过渡状态，在 `UafInstance` 列上运行[动画图](uaf.md)。关键状态和投影高度大于 48 像素的角色逐帧更新，其他角色按高度选择 30 或 15 Hz 的基础频率。
-6. `PhysicalPose` 处理骨骼物理和显示矩阵，`PhysicsSimulation` 提交本帧物理输入。骨骼挂点、晚期变换、迁移及快照提取可与求解重叠。`engine.agent(id)`、`engine.npcs()` 和 `engine.agent_ids()` 提供当前视图。
+6. `PhysicalPose` 处理骨骼物理和显示矩阵，`BoneQueries` 同步代理，`PhysicsSimulation` 提交本帧物理输入。骨骼挂点、晚期变换、迁移及快照提取可与求解重叠。`engine.agent(id)`、`engine.npcs()` 和 `engine.agent_ids()` 提供当前视图。
 
 ## 快照边界
 

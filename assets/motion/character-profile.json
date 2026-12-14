@@ -87,23 +87,42 @@
     "jump": {
       "flight": {
         "takeoff": 10.5,
-        "landing": 28,
-        "impulse_scale": 1
+        "landing": 28
       }
     },
     "vault": {
-      "flight": {
-        "takeoff": 9.5,
-        "landing": 31,
-        "impulse_scale": 1.16
-      },
-      "palm": [
-        9,
-        13.5,
-        17.5,
-        22
-      ]
+      "flight": {"takeoff": 9.5, "landing": 31},
+      "motion": {
+        "kind": "vault", "height": 0.83, "thickness": 0.42, "speed": 3.2, "rate": 1.0,
+        "markers": [0.31, 0.65],
+        "contacts": [[0.11, 0.25, 0.415, 0.57], null, [0.855, 0.975, 1.0, 1.05], null]
+      }
     },
-    "duck": {}
+    "vault_fast": {
+      "flight": {"takeoff": 9.5, "landing": 31},
+      "motion": {
+        "kind": "vault", "height": 0.99, "thickness": 0.53, "speed": 5.2, "rate": 1.08,
+        "markers": [0.31, 0.65],
+        "contacts": [[0.10, 0.245, 0.40, 0.555], null, [0.855, 0.975, 1.0, 1.05], null]
+      }
+    },
+    "mantle": {
+      "motion": {
+        "kind": "mantle", "height": 1.13, "thickness": 2.0, "speed": 3.0, "rate": 1.0,
+        "markers": [0.27, 0.61],
+        "contacts": [[0.115, 0.25, 0.52, 0.66], [0.14, 0.275, 0.53, 0.67],
+                     [0.56, 0.71, 0.855, 0.97], [0.78, 0.94, 1.0, 1.05]]
+      }
+    },
+    "mantle_high": {
+      "motion": {
+        "kind": "mantle", "height": 1.36, "thickness": 2.5, "speed": 4.6, "rate": 0.90,
+        "markers": [0.27, 0.61],
+        "contacts": [[0.105, 0.24, 0.53, 0.68], [0.12, 0.255, 0.54, 0.69],
+                     [0.56, 0.71, 0.855, 0.97], [0.78, 0.94, 1.0, 1.05]]
+      }
+    },
+    "slide": {},
+    "dash": {}
   }
 }
