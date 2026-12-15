@@ -87,6 +87,28 @@ impl ViewHints {
             previous: 0.,
         }
     }
+    /// A page may contain fixups for a finer cut even if its own screen
+    /// error is small. Propagate projected demand up the topological order
+    /// once, so all prefetch parents survive the same upload backlog.
+    fn propagate(&mut self, roots: u32, pages: &[PageStreamingState], deps: &[u32]) -> Result<()> {
+        let start = roots as usize;
+        debug_assert_eq!(pages.len(), start + self.errors.len());
+        for (i, state) in pages[start..].iter().enumerate().rev() {
+            let first = state.deps_start as usize;
+            let parents = deps
+                .get(first..first + usize::from(state.deps_count))
+                .ok_or_else(|| anyhow::anyhow!("invalid page dependency range"))?;
+            for &page in parents {
+                if let Some(parent) = page.checked_sub(roots) {
+                    let parent = parent as usize;
+                    anyhow::ensure!(parent < i, "unordered geometry page dependency");
+                    self.errors[parent] = self.errors[parent].max(self.errors[i]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn pause(&mut self) {
         // Do not acknowledge a finer cut until the dispatcher has room.
         self.previous = self.previous.min(std::mem::take(&mut self.pixels_per_unit));
@@ -165,6 +187,13 @@ impl RegisteredDagAsset {
     fn stream_slot(&self, page: u32) -> Option<u32> {
         let index = page.checked_sub(self.num_root_pages)? as usize;
         self.stream_to_phys.get(index).copied().flatten()
+    }
+
+    fn orphaned(&self, page: u32) -> bool {
+        self.streaming_parents(page).any(|parent| {
+            let i = (parent - self.num_root_pages) as usize;
+            self.stream_to_phys[i].is_none() && !self.stream_pending_io[i]
+        })
     }
 
     fn parent_slots(&self, page: u32) -> impl Iterator<Item = Option<u32>> + '_ {
@@ -387,6 +416,17 @@ impl GeometryStreamingSystem {
             meta.root_pages.len() == nr && meta.page_states.len() >= nr,
             "Invalid root metadata for {mesh_name}"
         );
+        let ns = meta.num_streaming_pages as usize;
+        anyhow::ensure!(
+            nr + ns == meta.page_states.len(),
+            "Invalid page count for {mesh_name}"
+        );
+        let mut hints = ViewHints::new(&meta.groups, meta.num_root_pages, ns);
+        hints.propagate(
+            meta.num_root_pages,
+            &meta.page_states,
+            &meta.page_dependencies,
+        )?;
         if nr == 0 || !self.reserve_roots(nr)? {
             return Ok(None);
         }
@@ -491,7 +531,6 @@ impl GeometryStreamingSystem {
 
         let asset_bda = asset_desc_buf.device_address;
         let has_voxels = meta.has_voxel_bricks;
-        let ns = meta.num_streaming_pages as usize;
         self.generation += 1;
         let asset = RegisteredDagAsset {
             generation: self.generation,
@@ -505,7 +544,7 @@ impl GeometryStreamingSystem {
             bvh_buf,
             groups_buf,
             asset_desc_buf,
-            hints: ViewHints::new(&meta.groups, meta.num_root_pages, ns),
+            hints,
             group_count: meta.groups.len(),
             page_states: meta.page_states,
             page_dependencies: meta.page_dependencies,

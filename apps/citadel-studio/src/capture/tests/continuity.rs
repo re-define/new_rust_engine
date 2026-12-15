@@ -55,6 +55,8 @@ fn afterlight_hlod_fixed_view_round_trip() -> Result<()> {
         ..near
     };
     let mut transitions = 0;
+    let mut largest_endpoint = 0;
+    let mut largest_step = 0;
     for position in [0., 0.395, 0.565, 0.657, 0.716, 0.951] {
         let view = scene.sample_camera(position);
         install_cut(&mut engine.world, near)?;
@@ -101,6 +103,8 @@ fn afterlight_hlod_fixed_view_round_trip() -> Result<()> {
                     assert_eq!(block.transition_rows, 0);
                     if step != 0 && overlap != 0 {
                         transitions += 1;
+                        largest_endpoint = largest_endpoint.max(ab[0]);
+                        largest_step = largest_step.max(peak[0]);
                     }
                     reference.clone_from(&rgba);
                 }
@@ -109,5 +113,9 @@ fn afterlight_hlod_fixed_view_round_trip() -> Result<()> {
         }
     }
     assert!(transitions > 0, "the probe must exercise a real handoff");
+    assert!(
+        largest_step < largest_endpoint,
+        "a handoff frame changed {largest_step} pixels, endpoint difference was {largest_endpoint}"
+    );
     engine.flush_gpu()
 }

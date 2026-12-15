@@ -252,9 +252,15 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
     // Warm up the static depth cache. Measure the split instead of hardcoding
     // asset-dependent cluster counts. Feedback arrives after frame retirement.
     let mut stats = step(u32::MAX, false)?;
-    for _ in 0..32 {
+    let mut quiet = 0;
+    for n in 2..=MAX_WARMUP {
         stats = step(u32::MAX, false)?;
+        quiet = if settled(&stats) { quiet + 1 } else { 0 };
+        if n >= 33 && quiet >= QUIET {
+            break;
+        }
     }
+    assert!(quiet >= QUIET, "VSM geometry did not converge");
     assert!(!stats.shadow_retried && stats.vsm_cache_hits > 0);
     let capacity = stats.shadow_job_limits;
     // A fully cached stationary view can have no near work. Force a cold

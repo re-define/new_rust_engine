@@ -189,7 +189,7 @@ pub fn cook(world: &World, assets: &AssetRegistry, path: &Path) -> Result<bool> 
     let directory = Directory {
         leaf_m: scene.leaf_m,
         nodes: index.nodes().to_vec(),
-        pages: scene.pages.clone(),
+        pages: scene.pages.to_vec(),
         signatures: scene
             .dependencies
             .iter()
@@ -264,7 +264,7 @@ pub fn install(
         dependencies,
         revision: assets.revision(),
         has_wind: dir.pages.iter().any(|p| p.wind),
-        pages: dir.pages,
+        pages: dir.pages.into(),
         archive: Some(Archive {
             path: Arc::new(path),
             generation: u64::from(crc),

@@ -69,8 +69,27 @@ fn capture(
 ) -> Result<(Arc<[u64]>, GpuStreamStats)> {
     engine.render_config.geometry = setting;
     let mut out = engine.step_frame(view.clone(), input, true, None, phase)?;
-    for _ in 1..count {
-        out = engine.step_frame(view.clone(), input, true, None, phase)?;
+    if count > 1 {
+        // A cold high-density view can require more uploads than the fixed
+        // warmup allows. Only compare cuts of the same resident geometry.
+        // Preserve single-frame tests of moving and newly unoccluded views.
+        let mut quiet = u32::from(settled(&out.metrics.gpu_stream));
+        let mut n = 1;
+        while (n < count || quiet < QUIET) && n < MAX_WARMUP as usize {
+            out = engine.step_frame(view.clone(), input, true, None, phase)?;
+            n += 1;
+            quiet = if settled(&out.metrics.gpu_stream) {
+                quiet + 1
+            } else {
+                0
+            };
+        }
+        let s = &out.metrics.gpu_stream;
+        println!(
+            "NDAG view settled in {n} frames, {} stream pages, {} far clusters",
+            s.geom_stream_pages_resident, s.shadow_far_clusters
+        );
+        assert!(quiet >= QUIET, "streaming did not converge");
     }
     let stats = out.metrics.gpu_stream;
     assert_eq!(
@@ -125,7 +144,7 @@ fn compare(a: &[u64], b: &[u64]) {
 fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()> {
     let (mut engine, scene, cel) = fixture()?;
     let reference = single_level();
-    let mut frame = |at, setting, count, input| {
+    let mut frame = |at, setting: GeometryTuning, count, input| {
         let view = make_camera(
             scene.camera(),
             scene.sample_camera(at),
@@ -134,7 +153,16 @@ fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()>
             &cel,
             [0.; 2],
         );
-        capture(&mut engine, &view, cel.phase, setting, count, input)
+        // Freeze stream installations on the reference draw. A disk read
+        // completing between the two submissions must not refine its cut.
+        let limits = engine.render_config.page_budgets;
+        if count == 1 && !setting.instance_hierarchy {
+            engine.render_config.page_budgets.geometry_installs = 0;
+            engine.render_config.page_budgets.texture_uploads = 0;
+        }
+        let result = capture(&mut engine, &view, cel.phase, setting, count, input);
+        engine.render_config.page_budgets = limits;
+        result
     };
     let mut seen = [false; 4];
     for at in [0., 0.32, 0.57] {
@@ -179,6 +207,9 @@ fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()>
             a.static_blocks.transition_rows,
             b.static_blocks.transition_rows
         );
+        assert_eq!(b.geom_pages_uploaded_this_frame, 0);
+        assert_eq!(b.svt_tiles_uploaded_this_frame, 0);
+        assert_eq!(a.geom_stream_pages_resident, b.geom_stream_pages_resident);
         compare(&reference, &moving);
         recovered += a.traversal.recovered + b.traversal.recovered;
     }

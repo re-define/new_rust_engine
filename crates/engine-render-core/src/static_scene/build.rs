@@ -155,9 +155,13 @@ impl Sources {
         let mut out = Catalog::default();
         let mut dependencies = HashSet::new();
         let mut templates = aggregate::Templates::default();
+        let mut disabled = ReductionCache::default();
+        let cache = world
+            .resource_mut::<ReductionCache>()
+            .unwrap_or(&mut disabled);
         for (family, tiles) in self.families {
             dependencies.extend([family.mesh, family.material]);
-            let template = templates.get(family, assets)?;
+            let template = templates.get(family, assets, cache)?;
             let mut layer = BTreeMap::new();
             for (coord, rows) in tiles {
                 let pos = origin(coord, cfg.leaf_m);
@@ -218,7 +222,7 @@ impl Sources {
         world.install_representations(index);
         world.insert_resource(StaticScene {
             has_wind: out.pages.iter().any(|p| p.wind),
-            pages: out.pages,
+            pages: out.pages.into(),
             dependencies,
             revision: assets.revision(),
             leaf_m: cfg.leaf_m,

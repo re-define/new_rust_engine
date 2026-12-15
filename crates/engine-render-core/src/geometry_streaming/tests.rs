@@ -51,6 +51,65 @@ fn hints_are_page_scoped_and_do_not_pin_resident_pages() {
 }
 
 #[test]
+fn prefetch_error_reaches_all_ancestors_and_rejects_invalid_chains() -> Result<()> {
+    // Index zero is the pinned root. Page 4 depends on two branches sharing 1.
+    let mut hints = ViewHints::new(&[], 1, 5);
+    hints.errors = vec![0.1, 0.2, 0.3, 2.5, 0.4];
+    let mut pages = [PageStreamingState::default(); 6];
+    let deps = [0, 1, 1, 2, 3];
+    for (page, base, count) in [(1, 0, 1), (2, 1, 1), (3, 2, 1), (4, 3, 2)] {
+        pages[page].deps_start = base;
+        pages[page].deps_count = count;
+    }
+    hints.propagate(1, &pages, &deps)?;
+    assert_eq!(hints.errors, [2.5, 2.5, 2.5, 2.5, 0.4]);
+    assert!(hints.propagate(1, &pages, &deps[..4]).is_err());
+    assert!(hints.propagate(1, &pages, &[0, 1, 1, 4, 3]).is_err());
+    Ok(())
+}
+
+#[test]
+fn stalled_prefetch_keeps_the_low_error_parent_until_its_child_installs() -> Result<()> {
+    let mesh = primitives::uv_sphere(64, 48);
+    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
+    let mut meta = pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
+    assert!(meta.num_streaming_pages >= 2);
+    let parent = meta.num_root_pages;
+    let child = parent + 1;
+    for g in &mut meta.groups {
+        g.parent_error = if g.count_and_page >> 16 == child {
+            2.
+        } else {
+            0.
+        };
+    }
+    let state = &mut meta.page_states[child as usize];
+    state.deps_start = meta.page_dependencies.len() as u32;
+    state.deps_count = 1;
+    meta.page_dependencies.push(parent);
+    let device = VulkanDevice::new(false)?;
+    let mut system =
+        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
+    let (aid, _, _) = system.register_asset("projection/stalled", meta)?.unwrap();
+    let mut tiny = StagingRingBuffer::new(device.clone(), 128 << 10)?;
+    let budgets = PageBudgets::default();
+    let frame = GeometryStreamingSystem::PENDING_PAGE_MAX_AGE_FRAMES + 3;
+    for tick in 1..frame {
+        system.hint_view(aid, 1e3);
+        system.tick_streaming_and_uploads(&[], &[], &mut tiny, tick, tick - 1, budgets)?;
+        assert_eq!(system.stats.io_pending, 2);
+        assert_eq!(system.stats.pages_uploaded_this_frame, 0);
+    }
+    let mut ring = StagingRingBuffer::new(device, 4 << 20)?;
+    system.hint_view(aid, 1e3);
+    system.tick_streaming_and_uploads(&[], &[], &mut ring, frame, frame - 1, budgets)?;
+    assert_eq!(system.stats.io_pending, 0);
+    assert_eq!(system.stats.stream_pages_resident, 2);
+    assert_eq!(system.stats.prefetched_pages, 0);
+    Ok(())
+}
+
+#[test]
 fn prefetch_uses_dependency_budget_without_gpu_feedback() -> Result<()> {
     let mesh = primitives::uv_sphere(64, 48);
     let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();

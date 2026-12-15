@@ -341,7 +341,13 @@ impl<S> ScenePackage<S> {
         create: impl FnOnce(EngineConfig) -> Result<EngineRuntime>,
     ) -> Result<(EngineRuntime, S)> {
         config.streaming = self.manifest.streaming;
-        let mut runtime = create(config)?;
+        let trace = config.trace.clone();
+        let startup = trace.startup();
+        let _total = startup.span("Startup", "LoadScene");
+        let mut runtime = {
+            let _scope = startup.span("Startup", "CreateRuntime");
+            create(config)?
+        };
         let mut builder = SceneBuilder {
             runtime: &mut runtime,
             directory: &self.directory,
@@ -351,14 +357,19 @@ impl<S> ScenePackage<S> {
                 .is_none()
                 .then(CellBatch::default),
         };
-        let state = (self.build)(&mut builder, assets, npcs)
-            .with_context(|| format!("building scene {}", self.label()))?;
+        let state = {
+            let _scope = startup.span("Startup", "SceneBuilder");
+            (self.build)(&mut builder, assets, npcs)
+                .with_context(|| format!("building scene {}", self.label()))?
+        };
         if let Some(cells) = builder.cells {
+            let _scope = startup.span("Startup", "BuildRenderCatalog");
             cells
                 .install(&mut runtime.world, &runtime.assets, &self.manifest.chunks)
                 .with_context(|| format!("publishing cells for {}", self.label()))?;
         }
         if let Some(file) = &self.manifest.render_blocks {
+            let _scope = startup.span("Startup", "ReadRenderCatalog");
             engine_render_core::static_scene::archive::install(
                 &mut runtime.world,
                 &runtime.assets,
@@ -366,6 +377,7 @@ impl<S> ScenePackage<S> {
                 self.directory.join(file),
             )?;
         }
+        let _scope = startup.span("Startup", "RegisterCellsAndSystems");
         for chunk in &self.manifest.chunks {
             let [x, z] = chunk.coord;
             runtime

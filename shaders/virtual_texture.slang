@@ -5,7 +5,7 @@
 // - Large textures (`> 128px`) sample format-separated compressed `BC7_SRGB` / `BC5_UNORM` / `BC7_UNORM`
 //   2D Physical Tile Atlases (`136×136` = `128² + 4px` seamless wrap border) via a collision-free
 //   mip-pyramid Page Table (`cam.svt_page_table_bda`, guaranteed 1-load ancestor fallback to locked Root Tile)
-//   with IGN stochastic trilinear mip selection, border-clamped 8× hardware anisotropy (`gSamplers[2]`),
+//   with a continuous mip transition, border-clamped 8× hardware anisotropy (`gSamplers[2]`),
 //   and 26-bit collision-free GPU open-addressing hash-table feedback across ALL texture slots!
 import common;
 
@@ -86,6 +86,61 @@ void emitSvtFeedbackKey(
     requestPage(feedback_bda, mask, tile_key, 1u, true);
 }
 
+float4 vtReadTile(GpuVtDescriptor out_desc, uint entry, uint req_mip, uint2 tile, float2 uv_wrap,
+                  float2 ddx_uv, float2 ddy_uv, float inv_atlas) {
+    uint phys_tx = entry & 0xFFu;
+    uint phys_ty = (entry >> 8u) & 0xFFu;
+    uint res_mip = (entry >> 16u) & 0xFu;
+
+    // 5. Exact physical tile UV from looked-up resident tile + 4px border-clamped 8× aniso (`gSamplers[2]`)!
+    float res_mw = float(max(out_desc.width >> res_mip, 1u));
+    float res_mh = float(max(out_desc.height >> res_mip, 1u));
+    uint res_gx = vtTilesDim(out_desc.width, res_mip);
+    uint res_gy = vtTilesDim(out_desc.height, res_mip);
+    uint mip_shift = (res_mip >= req_mip) ? (res_mip - req_mip) : 0u;
+    uint res_tx = min(tile.x >> mip_shift, res_gx - 1u);
+    uint res_ty = min(tile.y >> mip_shift, res_gy - 1u);
+    float2 res_texel = uv_wrap * float2(res_mw, res_mh);
+    float2 in_tile = clamp(
+        res_texel - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
+        float2(-SVT_TILE_BORDER_F + 0.5),
+        float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
+    );
+    float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
+                    + SVT_TILE_BORDER_F + in_tile) * inv_atlas;
+    float2 phys_ddx = ddx_uv * float2(res_mw, res_mh) * inv_atlas;
+    float2 phys_ddy = ddy_uv * float2(res_mw, res_mh) * inv_atlas;
+    float max_grad = 3.5 * inv_atlas;
+    float lx = length(phys_ddx);
+    if (lx > max_grad) phys_ddx *= (max_grad / lx);
+    float ly = length(phys_ddy);
+    if (ly > max_grad) phys_ddy *= (max_grad / ly);
+
+    return gTextures[NonUniformResourceIndex(out_desc.physical_slot)].SampleGrad(
+        gSamplers[2], phys_uv, phys_ddx, phys_ddy
+    );
+}
+
+// The CPU encodes the pre-upload fallback mip in bits 21..24 and the
+// remaining eighths in bits 25..27. Consult the current ancestor, never an
+// atlas coordinate cached before an eviction. Missing children inherit the
+// same fade, including alpha cutouts sampled by the visibility passes.
+float4 vtReadPage(uint64_t table, GpuVtDescriptor d, uint entry, uint mip, uint2 tile,
+                  float2 uv, float2 dx, float2 dy, float invAtlas) {
+    float4 current = vtReadTile(d, entry, mip, tile, uv, dx, dy, invAtlas);
+    uint steps = entry >> 25u;
+    if (steps == 0u) return current;
+    uint oldMip = (entry >> 21u) & 15u;
+    uint2 dim = uint2(vtTilesDim(d.width,oldMip),vtTilesDim(d.height,oldMip));
+    uint2 parent = min(tile >> (oldMip - mip), dim-1u);
+    uint idx = d.vt_page_base + vtMipTableOffset(d.width,d.height,oldMip)
+             + parent.y*dim.x + parent.x;
+    uint ancestor = ((uint*)table)[idx];
+    if ((ancestor & (1u<<20u)) == 0u) return current;
+    float4 prior = vtReadTile(d, ancestor, oldMip, parent, uv, dx, dy, invAtlas);
+    return lerp(current,prior,smoothstep(0.0,1.0,float(steps)*0.125));
+}
+
 /// Core Virtual Texture sampler:
 /// - `VT_FLAG_TILED_SVT`: real compressed 2D Physical Tile Atlas sampling + 1-load Page Table + Feedback.
 /// - Direct (`<= 128×128`): standard hardware bindless `SampleGrad`.
@@ -114,22 +169,24 @@ float4 vtSampleGradEx(
         float atlas_dim = float(max(atlas_tpr, 1u)) * SVT_TILE_STRIDE_F;
         float inv_atlas = 1.0 / atlas_dim;
 
-        // 1. True 8× anisotropic mip + ResidencyMipMapBias + IGN stochastic trilinear!
+        // 1. Choose an anisotropic footprint and apply the shared residency bias.
         float2 tex_sz = float2(max(out_desc.width, 1u), max(out_desc.height, 1u));
         float len_x = length(ddx_uv * tex_sz);
         float len_y = length(ddy_uv * tex_sz);
         float major_axis = max(len_x, len_y);
         float minor_axis = min(len_x, len_y);
         float aniso_rho = max(minor_axis, major_axis * 0.125);
-        float ign = frac(52.9829189 * frac(dot(
-            float2(px) + float2(float(frame_idx & 63u), float((frame_idx * 7u) & 63u)),
-            float2(0.06711056, 0.00583715)
-        )));
-        // Keep normal-map LOD stable for shadow receiver offsets. Feedback still rotates.
-        float noise = ((out_desc.flags & VT_FLAG_NORMAL_MAP) != 0u) ? 0.0 : (ign - 0.5) * 0.5;
-        float mip_f = max(log2(max(aniso_rho, 1.0)) + max(mip_bias, 0.0) + noise, 0.0);
+        // The transition covers half a mip centered on the integral LOD.
+        // This is the expectation of the old +/- 0.25 stochastic threshold,
+        // without changing the material or its normal every frame.
+        float lod = max(log2(max(aniso_rho, 1.0)) + max(mip_bias, 0.0) - 0.75, 0.0);
         uint max_vt_mip = max(out_desc.mip_levels, 1u) - 1u;
-        uint req_mip = min(uint(floor(mip_f)), max_vt_mip);
+        uint req_mip = min(uint(floor(lod)), max_vt_mip);
+        float blend = req_mip < max_vt_mip ? saturate(frac(lod)*2.0) : 0.0;
+        if (blend >= 1.0) {
+            ++req_mip;
+            blend = 0.0;
+        }
 
         // 2. Virtual tile coordinate at `req_mip` (general up to 32×32 tiles = 4096×4096)
         uint gx = vtTilesDim(out_desc.width, req_mip);
@@ -155,37 +212,26 @@ float4 vtSampleGradEx(
                 ? float4(0.5, 0.5, 1.0, 1.0)
                 : float4(0.5, 0.5, 0.5, 1.0);
         }
-        uint phys_tx = entry & 0xFFu;
-        uint phys_ty = (entry >> 8u) & 0xFFu;
-        uint res_mip = (entry >> 16u) & 0xFu;
-
-        // 5. Exact physical tile UV from looked-up resident tile + 4px border-clamped 8× aniso (`gSamplers[2]`)!
-        float res_mw = float(max(out_desc.width >> res_mip, 1u));
-        float res_mh = float(max(out_desc.height >> res_mip, 1u));
-        uint res_gx = vtTilesDim(out_desc.width, res_mip);
-        uint res_gy = vtTilesDim(out_desc.height, res_mip);
-        uint mip_shift = (res_mip >= req_mip) ? (res_mip - req_mip) : 0u;
-        uint res_tx = min(tx >> mip_shift, res_gx - 1u);
-        uint res_ty = min(ty >> mip_shift, res_gy - 1u);
-        float2 res_texel = uv_wrap * float2(res_mw, res_mh);
-        float2 in_tile = clamp(
-            res_texel - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
-            float2(-SVT_TILE_BORDER_F + 0.5),
-            float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
-        );
-        float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
-                        + SVT_TILE_BORDER_F + in_tile) * inv_atlas;
-        float2 phys_ddx = ddx_uv * float2(res_mw, res_mh) * inv_atlas;
-        float2 phys_ddy = ddy_uv * float2(res_mw, res_mh) * inv_atlas;
-        float max_grad = 3.5 * inv_atlas;
-        float lx = length(phys_ddx);
-        if (lx > max_grad) phys_ddx *= (max_grad / lx);
-        float ly = length(phys_ddy);
-        if (ly > max_grad) phys_ddy *= (max_grad / ly);
-
-        return gTextures[NonUniformResourceIndex(out_desc.physical_slot)].SampleGrad(
-            gSamplers[2], phys_uv, phys_ddx, phys_ddy
-        );
+        float4 result = vtReadPage(cam.svt_page_table_bda, out_desc, entry, req_mip, uint2(tx,ty), uv_wrap,
+                                   ddx_uv, ddy_uv, inv_atlas);
+        if (blend > 0.0) {
+            uint parent = req_mip+1u;
+            uint2 dims = uint2(vtTilesDim(out_desc.width,parent), vtTilesDim(out_desc.height,parent));
+            uint2 par = min(uint2(tx,ty)>>1u,dims-1u);
+            emitSvtFeedbackKey(desc_vt_id, parent, par.x, par.y,
+                vf.svt_feedback_bda, cam.feedback_mask, px, frame_idx, slot_salt);
+            // The CPU resolves all missing children to this exact entry.
+            if (((entry >> 16u) & 15u) == req_mip) {
+                uint next = pt_idx - ty*gx - tx + gx*gy + par.y*dims.x + par.x;
+                uint coarse = ((uint*)cam.svt_page_table_bda)[next];
+                if ((coarse & (1u << 20u)) != 0u) {
+                    float4 color = vtReadPage(cam.svt_page_table_bda, out_desc, coarse, parent, par, uv_wrap,
+                                              ddx_uv, ddy_uv, inv_atlas);
+                    result = lerp(result,color,blend);
+                }
+            }
+        }
+        return result;
     }
 
     // Direct small texture (`<= 128×128`): standard hardware anisotropic sampling
@@ -256,24 +302,8 @@ float vtSampleAlpha(GpuCamera cam, uint64_t vt_table_bda, uint vt_id, float2 uv)
         uint ty = min(uint(floor(uv_wrap.y * float(d.height) * (1.0 / SVT_TILE_INNER_F))), gy - 1u);
         uint entry = ((uint*)cam.svt_page_table_bda)[d.vt_page_base + ty * gx + tx];
         if ((entry & (1u << 20u)) == 0u) return 1.0;
-        uint phys_tx = entry & 0xFFu;
-        uint phys_ty = (entry >> 8u) & 0xFFu;
-        uint res_mip = (entry >> 16u) & 0xFu;
-        float res_mw = float(max(d.width >> res_mip, 1u));
-        float res_mh = float(max(d.height >> res_mip, 1u));
-        uint res_gx = vtTilesDim(d.width, res_mip);
-        uint res_gy = vtTilesDim(d.height, res_mip);
-        uint res_tx = min(tx >> res_mip, res_gx - 1u);
-        uint res_ty = min(ty >> res_mip, res_gy - 1u);
-        float2 res_texel = uv_wrap * float2(res_mw, res_mh);
-        float2 in_tile = clamp(
-            res_texel - float2(float(res_tx), float(res_ty)) * SVT_TILE_INNER_F,
-            float2(-SVT_TILE_BORDER_F + 0.5),
-            float2(SVT_TILE_INNER_F + SVT_TILE_BORDER_F - 0.5)
-        );
-        float2 phys_uv = (float2(float(phys_tx), float(phys_ty)) * SVT_TILE_STRIDE_F
-                        + SVT_TILE_BORDER_F + in_tile) * inv_atlas;
-        return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[2], phys_uv, 0.0).a;
+        return vtReadPage(cam.svt_page_table_bda, d, entry, 0u, uint2(tx,ty), uv_wrap,
+                          float2(0.0), float2(0.0), inv_atlas).a;
     }
     return gTextures[NonUniformResourceIndex(d.physical_slot)].SampleLevel(gSamplers[0], uv, 0.0).a;
 }

@@ -133,6 +133,23 @@ fn a_real_indexed_parent_replaces_the_entire_subtree_but_not_its_caster_policy()
     assert_eq!(far.row_count, 1);
     let p = &far.pages[0];
     assert_eq!(p.sources.len(), 2);
+    let ray_cut = |frame: &StaticFrame| {
+        frame
+            .pages
+            .iter()
+            .flat_map(|p| frame.sources(p))
+            .map(|source| (source.id, source.mesh, source.rows.len()))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let expected = ray_cut(&near);
+    assert_eq!(expected.iter().map(|(_, _, n)| n).sum::<usize>(), 6);
+    for frame in [&warm, &mid, &far] {
+        assert_eq!(
+            ray_cut(frame),
+            expected,
+            "raster cuts must share the same caster templates"
+        );
+    }
     assert!(p.cast_shadow && !p.far_shadow && p.radius > FAR_SHADOW_MIN_RADIUS_M);
     let mesh = assets.get(AssetHandle::<MeshAsset>::new(p.mesh)).unwrap();
     assert!(mesh.flags.contains(MeshFlags::PROXY_HLOD));

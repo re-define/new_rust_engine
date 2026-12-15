@@ -9,6 +9,57 @@ use engine_runtime::FrameInput;
 use std::path::Path;
 use std::time::Instant;
 
+const QUIET: u32 = 8;
+const MAX_WARMUP: u32 = 304;
+
+fn settled(stream: &engine_render_core::GpuStreamStats) -> bool {
+    stream.geom_pages_uploaded_this_frame == 0
+        && stream.geom_io_pending == 0
+        && stream.svt_tiles_uploaded_this_frame == 0
+        && stream.static_blocks.transition_rows == 0
+}
+
+/// Complete the jitter cycle and let the last page promotion finish without
+/// advancing gameplay. A continuously oversubscribed pool must still produce
+/// an image. Read back only candidate frames, and recheck their own uploads.
+fn settle_view(
+    engine: &mut engine_runtime::EngineRuntime,
+    sky: &mut engine_runtime::scene::SceneClock,
+    scene: &StudioScene,
+    view: (glam::DVec3, glam::DVec3),
+    size: [u32; 2],
+    readback: bool,
+) -> Result<(u32, bool, engine_runtime::FrameOutcome)> {
+    const MIN: u32 = 40;
+    crate::camera::prime_view(&mut engine.world, scene.camera(), view, size)?;
+    let mut quiet = 0;
+    for frame in 1..=MAX_WARMUP {
+        let input = if frame == 1 {
+            FrameInput::WARMUP.with_camera_cut()
+        } else {
+            FrameInput::WARMUP
+        };
+        let cel = sky.publish_daylight(&mut engine.world, engine.hour_override, false, input);
+        let camera = make_camera(
+            scene.camera(),
+            view,
+            size,
+            size,
+            &cel,
+            jitter(frame - 1, size[0], size[1]),
+        );
+        let candidate =
+            frame == MAX_WARMUP || (frame >= MIN && frame % 8 == 0 && quiet + 1 >= QUIET);
+        let out = engine.step_frame(camera, input, readback && candidate, None, cel.phase)?;
+        let idle = settled(&out.metrics.gpu_stream);
+        quiet = if idle { quiet + 1 } else { 0 };
+        if frame == MAX_WARMUP || (candidate && quiet >= QUIET) {
+            return Ok((frame, quiet >= QUIET, out));
+        }
+    }
+    unreachable!("bounded capture always selects its last frame")
+}
+
 /// Independent viewpoints, fixed simulation, the production temporal and post passes.
 pub(super) fn shots(
     scene: StudioScene,
@@ -27,38 +78,21 @@ pub(super) fn shots(
     }
     for (i, t) in positions.into_iter().enumerate() {
         let view = scene.sample_camera(t);
-        crate::camera::prime_view(&mut engine.world, scene.camera(), view, run.size)?;
-        for f in 0..40 {
-            let input = if f == 0 {
-                FrameInput::WARMUP.with_camera_cut()
-            } else {
-                FrameInput::WARMUP
-            };
-            let sky = clock.publish_daylight(&mut engine.world, engine.hour_override, false, input);
-            let camera = make_camera(
-                scene.camera(),
-                view,
-                run.size,
-                run.size,
-                &sky,
-                jitter(f, w, h),
-            );
-            let out = engine.step_frame(camera, input, f == 39, None, sky.phase)?;
-            if f == 39 {
-                let path = dir.join(format!("shot_{i:02}.png"));
-                let rgba = out
-                    .rgba8
-                    .ok_or_else(|| anyhow::anyhow!("missing still readback"))?;
-                image::save_buffer(&path, &rgba, w, h, image::ColorType::Rgba8)?;
-                let stream = out.metrics.gpu_stream;
-                println!(
-                    "{}  t={t:.4}  {} instances, {} HLOD pages",
-                    path.display(),
-                    stream.gpu_scene_instances,
-                    stream.static_blocks.aggregated_pages
-                );
-            }
-        }
+        let (frames, settled, out) =
+            settle_view(&mut engine, &mut clock, &scene, view, run.size, true)?;
+        let path = dir.join(format!("shot_{i:02}.png"));
+        let rgba = out
+            .rgba8
+            .ok_or_else(|| anyhow::anyhow!("missing still readback"))?;
+        image::save_buffer(&path, &rgba, w, h, image::ColorType::Rgba8)?;
+        let stream = out.metrics.gpu_stream;
+        println!(
+            "{}  t={t:.4}  {} instances, {} HLOD pages, {frames} warmup frames ({})",
+            path.display(),
+            stream.gpu_scene_instances,
+            stream.static_blocks.aggregated_pages,
+            if settled { "converged" } else { "capped" }
+        );
     }
     engine.flush_gpu()
 }
@@ -254,7 +288,6 @@ pub(super) fn run_video_capture(
 
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, &run)?;
     let start = packages::scene_view(&scene, &engine, 0.);
-    crate::camera::prime_view(&mut engine.world, scene.camera(), start, run.size)?;
     engine.synchronous_streaming = true;
     engine.use_scene_camera = true;
     clock.apply_video_duration(seconds);
@@ -276,49 +309,14 @@ pub(super) fn run_video_capture(
     let input = FrameInput::offline(fps)?;
     let mut recorder = video::Mp4VideoRecorder::new(width, height, fps, 22_000_000)?;
 
-    // Streaming-convergence warm-up (UE Movie Render Queue "warm-up frames + flush streaming"):
-    // hold the first shot until TAA history settles AND both on-demand pipelines (NDAG v10 geometry
-    // pages + BC7/BC5 SVT tiles) stop making progress, so recorded frame 0 never shows cold-cache
-    // coarse root clusters. Bounded by `MAX_WARMUP_FRAMES` for working sets larger than the pools.
-    const MIN_WARMUP_FRAMES: u32 = 4;
-    const MAX_WARMUP_FRAMES: u32 = 300;
-    const QUIESCENT_FRAMES: u32 = 3;
     let t_warm = Instant::now();
-    let mut quiescent = 0u32;
-    let mut warm_frames = 0u32;
-    while warm_frames < MAX_WARMUP_FRAMES {
-        let cel = clock.publish_daylight(
-            &mut engine.world,
-            engine.hour_override,
-            engine.day_cycle_enabled,
-            FrameInput::WARMUP,
-        );
-        let (eye, target) = crate::packages::scene_view(&scene, &engine, 0.);
-        let cam = make_camera(
-            scene.camera(),
-            (eye, target),
-            [width, height],
-            [width, height],
-            &cel,
-            [0.0, 0.0],
-        );
-        // Let uploads converge without consuming the first seconds of simulation.
-        let outcome = engine.step_frame(cam, FrameInput::WARMUP, false, None, cel.phase)?;
-        warm_frames += 1;
-        let gs = outcome.metrics.gpu_stream;
-        let streaming_idle = gs.geom_pages_uploaded_this_frame == 0
-            && gs.geom_io_pending == 0
-            && gs.svt_tiles_uploaded_this_frame == 0;
-        quiescent = if streaming_idle { quiescent + 1 } else { 0 };
-        if warm_frames >= MIN_WARMUP_FRAMES && quiescent >= QUIESCENT_FRAMES {
-            break;
-        }
-    }
+    let (warm_frames, settled, _) =
+        settle_view(&mut engine, &mut clock, &scene, start, run.size, false)?;
     println!(
         "Streaming warm-up: {} frames in {:.2}s ({})",
         warm_frames,
         t_warm.elapsed().as_secs_f32(),
-        if quiescent >= QUIESCENT_FRAMES {
+        if settled {
             "converged"
         } else {
             "pool-bound, capped"

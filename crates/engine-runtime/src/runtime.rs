@@ -381,11 +381,14 @@ pub struct EngineRuntime {
 impl EngineRuntime {
     pub fn new(cfg: EngineConfig, swapchain: Option<VulkanSwapchain>) -> Result<Self> {
         let enable_surface = swapchain.is_some();
-        let device = VulkanDevice::with_diagnostics(
-            enable_surface,
-            cfg.trace.clone(),
-            cfg.validation.clone(),
-        )?;
+        let device = {
+            let _scope = cfg.trace.startup().span("Startup", "VulkanDevice");
+            VulkanDevice::with_diagnostics(
+                enable_surface,
+                cfg.trace.clone(),
+                cfg.validation.clone(),
+            )?
+        };
         Self::new_with_device(cfg, device, swapchain)
     }
 
@@ -427,6 +430,9 @@ impl EngineRuntime {
         let io = engine_jobs::io::IoPool::new(cfg.streaming.io_workers, cfg.trace.clone())?;
         let mut world = World::new(cfg.streaming, cfg.world_arena_mib)?;
         world.set_io_pool(&io);
+        if let Some(dir) = &cfg.dag_cache_dir {
+            world.insert_resource(engine_render_core::static_scene::ReductionCache::new(dir));
+        }
         world.insert_resource(SceneQueries::default());
         world.insert_resource(AnimationEvents::default());
         world.insert_resource(PhysicsFeedback::default());

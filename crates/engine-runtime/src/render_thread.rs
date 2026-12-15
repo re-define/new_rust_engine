@@ -95,6 +95,8 @@ impl RenderThread {
             .name("engine-render-thread".into())
             .spawn(move || {
                 let init = (|| -> Result<_> {
+                    let trace = device.trace.clone();
+                    let _scope = trace.startup().span("Startup", "RenderThread");
                     let pipeline = make_pipeline();
                     pipeline.validate()?;
                     let bindless = BindlessHeap::new(Arc::clone(&device))?;

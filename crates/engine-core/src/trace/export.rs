@@ -125,6 +125,24 @@ impl Trace {
 mod tests {
     use super::*;
     #[test]
+    fn startup_survives_benchmark_warmup_without_tracing_frame_zero() -> anyhow::Result<()> {
+        let t = Trace::capture(11, 4, 4);
+        assert!(!Trace::default().startup().enabled());
+        drop(t.startup().span("Startup", "CreateRuntime"));
+        assert!(!t.frame(0).enabled());
+        let mut buf = Vec::new();
+        assert_eq!(t.export(&mut buf)?.events, 1);
+        let data: Value = serde_json::from_slice(&buf)?;
+        let events = data["traceEvents"].as_array().unwrap();
+        let event = events
+            .iter()
+            .find(|e| e["name"] == "CreateRuntime")
+            .unwrap();
+        assert_eq!(event["args"]["frame"], 0);
+        Ok(())
+    }
+
+    #[test]
     fn sampling_limits_and_independent_sessions() -> anyhow::Result<()> {
         let t = Trace::capture(11, 3, 2);
         let other = Trace::capture(1, 1, 3);

@@ -26,6 +26,8 @@ pub struct RayScene {
     slots: [Slot; MAX_FRAMES_IN_FLIGHT],
     resident: Vec<(Vec<AssetId>, ResidentClusters)>,
     bottom: HashMap<AssetId, u64>,
+    epoch: u64,
+    touched: HashMap<AssetId, u64>,
     pub tlas: u64,
 }
 fn transform(model: Mat4) -> [f32; 12] {
@@ -55,13 +57,19 @@ impl RayScene {
         &mut self,
         all: bool,
         ids: &HashSet<AssetId>,
+        idle_frames: u64,
         retire: u64,
         deferred: &engine_rhi_vulkan::DeferredDeletionQueue,
     ) {
-        if !all && ids.is_empty() {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        let before = self.touched.len();
+        self.touched.retain(|id, when| {
+            !all && !ids.contains(id) && self.epoch.saturating_sub(*when) <= idle_frames
+        });
+        if before == self.touched.len() && !all && ids.is_empty() {
             return;
         }
-        let dirty = |id| all || ids.contains(&id);
+        let dirty = |id| !self.touched.contains_key(&id);
         for (_, resident) in self
             .resident
             .extract_if(.., |(meshes, _)| detach(&mut self.bottom, meshes, dirty))
@@ -97,6 +105,7 @@ impl RayScene {
             if !id.is_valid() || !model.is_finite() || model.determinant().abs() < 1e-12 {
                 return;
             }
+            self.touched.insert(id, self.epoch);
             if !self.bottom.contains_key(&id) {
                 missing.insert(id);
             }
@@ -147,11 +156,24 @@ impl RayScene {
                 place(item.geometry().mesh.id, model);
             }
         }
-        // Resolve a mesh once per block. Prewarm the immutable BLAS but never
-        // expose hidden placements to the shadow, lighting or GI queries.
+        for (item, _) in &animated {
+            self.touched.insert(item.geometry().mesh.id, self.epoch);
+        }
+        // A raster aggregate merges and sometimes simplifies triangles across
+        // placements. Its generated mesh is not a new optical surface. Reuse
+        // the original BLAS for indexed and clustered sources across all cuts.
         let blocks = &snapshot.scene.static_frame;
-        for page in blocks.pages.iter().chain(&blocks.prewarm) {
-            if page.cast_shadow && !self.bottom.contains_key(&page.mesh) {
+        for page in blocks
+            .pages
+            .iter()
+            .chain(&blocks.prewarm)
+            .flat_map(|p| blocks.sources(p))
+        {
+            if !page.cast_shadow {
+                continue;
+            }
+            self.touched.insert(page.mesh, self.epoch);
+            if !self.bottom.contains_key(&page.mesh) {
                 missing.insert(page.mesh);
             }
         }
@@ -194,7 +216,13 @@ impl RayScene {
                 self.resident.push((ids, resident));
             }
         }
-        let mut instances = Vec::with_capacity(snapshot.scene.instance_count());
+        let static_rows = blocks
+            .pages
+            .iter()
+            .filter(|p| p.cast_shadow)
+            .map(|p| p.original_rows as usize)
+            .sum::<usize>();
+        let mut instances = Vec::with_capacity(placements.len() + animated.len() + static_rows);
         let mut emit = |model: Mat4, blas| {
             instances.push(RayInstance {
                 transform: transform(model),
@@ -209,7 +237,7 @@ impl RayScene {
             }
         }
         // Wind uses the same rigid shadow template as entity-backed foliage.
-        for page in &blocks.pages {
+        for page in blocks.pages.iter().flat_map(|p| blocks.sources(p)) {
             if page.cast_shadow
                 && let Some(&blas) = self.bottom.get(&page.mesh)
             {

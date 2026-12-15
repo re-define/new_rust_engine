@@ -46,10 +46,24 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
                 ..Default::default()
             },
             assets_root,
-            8,
+            scene.default_npcs(),
             |cfg| EngineRuntime::new(cfg, None),
         )?;
 
+        if let Some(cache) = engine
+            .world
+            .resource::<engine_render_core::static_scene::ReductionCache>()
+        {
+            println!(
+                "HLOD templates  hits={} misses={} rejected={}",
+                cache.hits, cache.misses, cache.rejected
+            );
+            anyhow::ensure!(
+                cache.write_errors == 0,
+                "failed to persist {} HLOD decisions",
+                cache.write_errors
+            );
+        }
         let mut work: Vec<(std::sync::Arc<MeshAsset>, bool)> = Vec::new();
         for (_, mesh) in engine.assets.iter::<MeshAsset>() {
             if !mesh.indices.is_empty() {

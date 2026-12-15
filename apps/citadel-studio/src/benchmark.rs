@@ -49,7 +49,19 @@ pub(super) fn run_benchmark(
     println!("NDAG settings {geometry:?}");
     engine.use_scene_camera = true;
     let start = packages::scene_view(&scene, &engine, 0.);
-    crate::camera::prime_view(&mut engine.world, scene.camera(), start, run.size)?;
+    {
+        let _scope = run.trace.startup().span("Startup", "PrimeView");
+        crate::camera::prime_view(&mut engine.world, scene.camera(), start, run.size)?;
+    }
+    if let Some(cache) = engine
+        .world
+        .resource::<engine_render_core::static_scene::ReductionCache>()
+    {
+        println!(
+            "HLOD templates  hits={} misses={} rejected={} write_errors={}",
+            cache.hits, cache.misses, cache.rejected, cache.write_errors
+        );
+    }
     let sc = engine.world.config();
     println!(
         "Scene built in {:.2}s | GPU: {} | {}x{} | Entities: {} | NPCs: {} | Blocks: {}/{}",

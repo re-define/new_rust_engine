@@ -79,6 +79,17 @@ impl Trace {
             dropped: AtomicU64::new(0),
         })))
     }
+    /// Scene startup happens once, before numbered simulation frames. Keep it
+    /// separate from warmup and the stride filter so short runs also show it.
+    pub fn startup(&self) -> TraceFrame<'_> {
+        TraceFrame {
+            session: self.0.as_deref(),
+            frame: 0,
+            step: None,
+            request: None,
+        }
+    }
+
     #[inline]
     pub fn frame(&self, frame: u64) -> TraceFrame<'_> {
         TraceFrame {

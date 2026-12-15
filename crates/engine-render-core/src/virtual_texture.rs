@@ -3,7 +3,7 @@
 //! Physical tile pools, mip lookup and fallback rules.
 //! 1. **Format-Separated Compressed 2D Physical Tile Atlases** (`136×136` = `128² + 4px` wrap border,
 //!    block-aligned `34×34` BC 4×4 blocks = 18,496 B/tile):
-//!    Color BC7 sRGB, normal BC5 and linear BC7 each hold 24×24 tiles.
+//!    Color BC7 sRGB, normal BC5 and linear BC7 each hold 28×28 tiles.
 //!    Equal residency prevents a companion map in a smaller pool from forcing
 //!    coarser mip levels on every other layer in the material stack.
 //!
@@ -12,7 +12,8 @@
 //!    Each SVT texture owns a contiguous linear slice in `svt_page_table_buf` and permanently pins its
 //!    `1×1` Root Tile (`FTexturePageLocks` equivalent). Every map/evict runs a fast top-down DP over
 //!    the texture's slice so every single entry points to either the exact resident tile or its
-//!    nearest resident coarse ancestor -> guaranteed valid in 1 BDA load with zero shader loops!
+//!    nearest resident coarse ancestor. During refinement the shader resolves
+//!    the previous mip in the current table for up to seven intervening frames.
 //! 3. Baked and runtime producers share a bounded, ordered LRU per pool and
 //!    pressure feedback based on recently used tiles, including pinned roots.
 //! 4. **Zero-Race `GpuOnly` Table Updates + `DeferredDeletionQueue` / `BindlessHeap` Reclamation**:
@@ -73,6 +74,39 @@ pub const fn unpack_svt_tile_key(key: u32) -> Option<(u32, u32, u32, u32)> {
 #[inline]
 pub const fn pack_svt_page_entry(phys_tx: u32, phys_ty: u32, resident_mip: u32) -> u32 {
     (phys_tx & 0xFF) | ((phys_ty & 0xFF) << 8) | ((resident_mip & 0xF) << 16) | (1 << 20)
+}
+
+// Keep the physical binding in bits 0..20. The rest is transient, never
+// serialized. A refinement records the previous *virtual mip*, not a stale
+// atlas address. Slang follows that ancestor in the current page table.
+const PRIOR_MIP_SHIFT: u32 = 21;
+const FADE_SHIFT: u32 = 25;
+const FADE_STEPS: u32 = 8;
+const _: () = assert!(FADE_STEPS <= TILE_GRACE as u32 && FADE_STEPS <= 16);
+
+fn advance_refinement(previous: u32, current: u32) -> u32 {
+    if previous & (1 << 20) == 0 {
+        return current;
+    }
+    let prev_mip = (previous >> 16) & 15;
+    let mip = (current >> 16) & 15;
+    let remaining = previous >> FADE_SHIFT;
+    let prior = (previous >> PRIOR_MIP_SHIFT) & 15;
+    let (from, left) = if mip < prev_mip {
+        // Two levels can arrive in quick succession. Start at whichever
+        // ancestor was contributing most before this upload.
+        let from = if remaining > FADE_STEPS / 2 {
+            prior
+        } else {
+            prev_mip
+        };
+        (from, FADE_STEPS - 1)
+    } else if mip == prev_mip && remaining > 1 {
+        (prior, remaining - 1)
+    } else {
+        return current;
+    };
+    current | (from << PRIOR_MIP_SHIFT) | (left << FADE_SHIFT)
 }
 
 /// 32-byte GPU Virtual Texture Descriptor matching `GpuVtDescriptor` in `shaders/virtual_texture.slang`.
@@ -406,7 +440,7 @@ impl VirtualTextureSystem {
                 &device,
                 &bindless,
                 name,
-                24,
+                28,
                 if bc {
                     format
                 } else {
@@ -857,6 +891,7 @@ impl VirtualTextureSystem {
         let p = &self.pools[*pool as usize];
         let base = *page_base as usize;
         let mip_cnt = source.mips().len();
+        let mut blending = false;
         for m in (0..mip_cnt).rev() {
             let cur = source.mips()[m];
             let cur_off = base + cur.first_tile_index as usize;
@@ -864,10 +899,20 @@ impl VirtualTextureSystem {
             for ty in 0..cur.tiles_y {
                 for tx in 0..cur.tiles_x {
                     let key = pack_svt_tile_key(vt_id, m as u32, tx, ty);
+                    let dst = cur_off + (ty * cur.tiles_x + tx) as usize;
                     let val = if let Some(lease) = p.resident.get(&key) {
                         let ptx = lease.physical_page % p.tiles_per_row;
                         let pty = lease.physical_page / p.tiles_per_row;
-                        pack_svt_page_entry(ptx, pty, m as u32)
+                        let page = pack_svt_page_entry(ptx, pty, m as u32);
+                        if matches!(source, TileSource::Baked(_)) {
+                            let entry = advance_refinement(self.svt_page_table_cpu[dst], page);
+                            blending |= (entry >> FADE_SHIFT) != 0;
+                            entry
+                        } else {
+                            // Runtime producers replace content in place and
+                            // have their own update semantics.
+                            page
+                        }
                     } else if let Some(par) = parent_desc {
                         let ptx = (tx >> 1).min(par.tiles_x - 1);
                         let pty = (ty >> 1).min(par.tiles_y - 1);
@@ -878,9 +923,12 @@ impl VirtualTextureSystem {
                     } else {
                         0
                     };
-                    self.svt_page_table_cpu[cur_off + (ty * cur.tiles_x + tx) as usize] = val;
+                    self.svt_page_table_cpu[dst] = val;
                 }
             }
+        }
+        if blending {
+            self.dirty_pt_vts.insert(vt_id);
         }
         Some((*page_base, *page_count))
     }
@@ -1260,6 +1308,30 @@ fn create_1x1_placeholder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refinement_follows_mips_and_finishes_without_retaining_a_physical_slot() {
+        let coarse = pack_svt_page_entry(15, 23, 4);
+        let fine = pack_svt_page_entry(22, 1, 0);
+        assert_eq!(advance_refinement(0, fine), fine);
+        assert_eq!(advance_refinement(fine, coarse), coarse);
+        let mut entry = coarse;
+        for remaining in (0..FADE_STEPS).rev() {
+            entry = advance_refinement(entry, fine);
+            assert_eq!(entry & ((1 << PRIOR_MIP_SHIFT) - 1), fine);
+            assert_eq!(entry >> FADE_SHIFT, remaining);
+            if remaining > 0 {
+                assert_eq!((entry >> PRIOR_MIP_SHIFT) & 15, 4);
+            }
+        }
+        assert_eq!(entry, fine);
+        let halfway = advance_refinement(coarse, pack_svt_page_entry(3, 4, 2));
+        assert_eq!(
+            advance_refinement(halfway, fine),
+            advance_refinement(coarse, fine)
+        );
+        assert_eq!(advance_refinement(halfway, coarse), coarse);
+    }
 
     #[test]
     fn cold_cache_recovers_detail_and_pinned_pages_do_not_add_bias() {

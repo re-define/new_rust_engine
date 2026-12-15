@@ -48,7 +48,6 @@ impl GpuSceneCache {
         let all = self.asset_changes.all;
         let changed = &self.asset_changes.meshes;
         let gap = u64::from(idle_frames.max(MAX_FRAMES_IN_FLIGHT as u32));
-        let mut inactive = HashSet::new();
         let mut expired = self
             .meshes
             .iter()
@@ -67,16 +66,10 @@ impl GpuSceneCache {
                 self.deletions.push(retire, m);
             }
             self.free_mesh_indices.push(slot);
-            inactive.insert(key.0);
         }
-        // Ray templates are shared by all raster variants of a mesh.
-        if !inactive.is_empty() {
-            for &(id, ..) in self.meshes.keys() {
-                inactive.remove(&id);
-            }
-        }
-        inactive.extend(changed);
+        // A template can still shadow an aggregate even after the original
+        // raster mesh expires. Share asset invalidation, keep independent ages.
         self.rays
-            .retire_meshes(all, &inactive, retire, &self.deletions);
+            .retire_meshes(all, changed, gap, retire, &self.deletions);
     }
 }

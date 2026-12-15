@@ -1,5 +1,6 @@
 //! Build real indexed HLOD meshes. A compatible instanced proxy can reuse one
 //! simplified source when a merged mesh would cost more than the draw it saves.
+pub(super) mod cache;
 use super::{build::Family, *};
 use engine_assets::{
     MaterialFlags, ShadingModel,
@@ -35,7 +36,12 @@ pub(super) struct Proxy {
 }
 
 impl Templates {
-    pub fn get(&mut self, f: Family, assets: &AssetRegistry) -> Result<Option<&Template>> {
+    pub fn get(
+        &mut self,
+        f: Family,
+        assets: &AssetRegistry,
+        cache: &mut ReductionCache,
+    ) -> Result<Option<&Template>> {
         if f.wind {
             return Ok(None);
         }
@@ -93,7 +99,7 @@ impl Templates {
             // single indexed draw would still process all their triangles.
             None
         } else {
-            reduce(&mesh, world_uv).map(|(mut reduced, error)| {
+            reduce(&mesh, world_uv, cache).map(|(mut reduced, error)| {
                 let name = format!("hlod/rigid/{:016x}/{}", f.mesh.0, world_uv);
                 reduced.name = name.clone();
                 let handle = assets.insert_named(&name, reduced);
@@ -122,14 +128,12 @@ fn empty(flags: MeshFlags) -> MeshAsset {
         flags: MeshFlags::PROXY_HLOD | MeshFlags(flags.0 & MeshFlags::UV_BAKED_VERTEX_ATTRS.0),
     }
 }
-fn reduce(source: &MeshAsset, world_uv: bool) -> Option<(MeshAsset, f32)> {
-    let (result, error) = simplify_static_mesh(
-        source,
-        world_uv,
-        1400,
-        MAX_MERGED_TRIANGLES.min(source.indices.len() / 6),
-        source.bounds_radius * 0.08,
-    )?;
+fn reduce(
+    source: &MeshAsset,
+    world_uv: bool,
+    cache: &mut ReductionCache,
+) -> Option<(MeshAsset, f32)> {
+    let (result, error) = cache.reduce(source, world_uv)?;
     let mut reduced = empty(source.flags);
     let mut slots = vec![u32::MAX; source.positions.len()];
     for id in result.into_iter().flatten() {

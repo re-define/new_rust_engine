@@ -43,12 +43,9 @@ impl GeometryStreamingSystem {
     ) -> Result<()> {
         self.requests.clear();
         self.requests.push((req_page, prio, false));
-        let mut guard = 0u32;
+        // Registration validates a strictly decreasing parent index. The
+        // per-frame priority stamp folds repeated visits to a shared parent.
         while let Some((p_idx, p_prio, expanded)) = self.requests.pop() {
-            guard += 1;
-            if guard > 4096 {
-                break;
-            }
             let Some(asset) = self.assets.get_mut(aid as usize).and_then(Option::as_mut) else {
                 continue;
             };
@@ -116,6 +113,11 @@ impl GeometryStreamingSystem {
             if self.reads.len() as u32 + (self.ready_stream_pages.len() as u32)
                 >= pending_limit.min(limit)
             {
+                continue;
+            }
+            // A parent can hit backpressure even while its smaller child
+            // would fit. Leave the child eligible for the next retry.
+            if asset.orphaned(p_idx) {
                 continue;
             }
             let st = asset.page_states[p_idx as usize];

@@ -236,7 +236,10 @@ impl GpuSceneCache {
         dag_cache_dir: Option<PathBuf>,
         io: &engine_jobs::io::IoPool,
     ) -> Result<Self> {
-        let pipelines = RenderPipelines::new(Arc::clone(&device), &bindless)?;
+        let pipelines = {
+            let _scope = device.trace.startup().span("Startup", "RenderPipelines");
+            RenderPipelines::new(Arc::clone(&device), &bindless)?
+        };
         let targets = FrameRenderTargets::new(Arc::clone(&device), &bindless, width, height)?;
         let vtex_cache_dir = dag_cache_dir
             .as_ref()

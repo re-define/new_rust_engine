@@ -112,16 +112,21 @@ impl GeometryStreamingSystem {
             let asset = self.assets[aid].as_mut().unwrap();
             let i = (page - asset.num_root_pages) as usize;
             let priority = asset.stream_priority[i];
-            let speculative = priority == Self::PREFETCH_PRIORITY;
             let expired = self
                 .frame_counter
                 .saturating_sub(asset.stream_last_request_frame[i])
                 > Self::PENDING_PAGE_MAX_AGE_FRAMES;
+            // If a previously visible parent is now useful only to a
+            // prefetch, downgrade it together with the rest of that chain.
+            let speculative = priority == Self::PREFETCH_PRIORITY || expired;
             // A visible request can take the last slot while speculative IO
             // is running. Check again before reaching the eviction path.
             if asset.stream_to_phys[i].is_some()
                 || (speculative && self.free_stream_slots.is_empty())
-                || (expired && !(speculative && asset.hints.still_needed(i)))
+                || (expired && !asset.hints.still_needed(i))
+                // A failed or cancelled read must not pin already decoded
+                // descendants forever. Real feedback can reissue the chain.
+                || asset.orphaned(page)
             {
                 if let Some(receipt) = &ready.receipt {
                     receipt.finish("PageDiscard", self.frame_id)

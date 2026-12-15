@@ -1,6 +1,7 @@
 //! The render partition owns immutable blocks, independently of the ECS cells.
 //! Only the selected block handles cross the game/render thread boundary.
 mod aggregate;
+pub use aggregate::cache::ReductionCache;
 pub mod archive;
 mod build;
 pub(crate) mod handoff;
@@ -91,7 +92,7 @@ impl StaticPage {
 }
 
 pub struct StaticScene {
-    pages: Vec<Arc<StaticPage>>,
+    pages: Arc<[Arc<StaticPage>]>,
     pub has_wind: bool,
     dependencies: HashSet<AssetId>,
     revision: u64,
@@ -119,6 +120,10 @@ impl StaticScene {
 }
 #[derive(Default, Clone)]
 pub struct StaticFrame {
+    /// Keep this frame's immutable page directory alive across edits. A ray
+    /// pass can resolve an aggregate to its original placements without a
+    /// second per-frame copy of the instance stream.
+    directory: Arc<[Arc<StaticPage>]>,
     pub pages: Vec<Arc<StaticPage>>,
     pub prewarm: Vec<Arc<StaticPage>>,
     pub(crate) overlap: Option<Box<handoff::Overlap>>,
@@ -129,6 +134,20 @@ pub struct StaticFrame {
     pub wind: Option<(u32, u32)>,
 }
 impl StaticFrame {
+    /// Iterate just one side of each cut. Prewarm pages only prepare mesh
+    /// templates and the optional screen-door overlap never enters the TLAS.
+    pub(crate) fn sources<'a>(
+        &'a self,
+        page: &'a StaticPage,
+    ) -> impl Iterator<Item = &'a StaticPage> {
+        let ids = if page.is_aggregate() {
+            page.sources.as_ref()
+        } else {
+            std::slice::from_ref(&page.id)
+        };
+        ids.iter().map(|&id| self.directory[id as usize].as_ref())
+    }
+
     pub(crate) fn snapshot(world: &World, base: Option<u32>, prev: Option<u32>) -> Self {
         let (Some(scene), Some(selection)) = (
             world.resource::<StaticScene>(),
@@ -160,6 +179,7 @@ impl StaticFrame {
             })
             .collect();
         Self {
+            directory: Arc::clone(&scene.pages),
             row_count: pages.iter().map(|p| p.rows.len()).sum(),
             pages,
             prewarm,
