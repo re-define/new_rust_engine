@@ -1,5 +1,5 @@
 // Stage 3A: Decoupled Hardware `VK_EXT_mesh_shader` Visibility-Buffer Triangle Rasterizer (`cluster_mesh.slang`).
-// Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` side-stream + 96-byte `GpuDrawInstance`!
+// Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` side-stream + 112-byte `GpuDrawInstance`!
 import common;
 import skinning;
 
@@ -26,7 +26,7 @@ struct ClusterVertOut {
 struct ClusterPrimOut {
     // Slang offsets `out primitives` locations by the vertex-output location count (1),
     // so `vk::location(0)` here emits SPIR-V `Location 1`, matching `vis_tri_frag.slang`!
-    [[vk::location(0)]] nointerpolation uint4 vis_meta : TEXCOORD0;
+    [[vk::location(0)]] nointerpolation uint2 vis_meta : TEXCOORD0;
 };
 
 [shader("mesh")]
@@ -84,12 +84,11 @@ void ms_main(
         verts[i] = o;
     }
 
-    uint stable_seed = instStableSeed(inst);
     for (uint t = gtid.x; t < tcnt; t += 32u) {
         uint packed = page_tris[m.triangle_offset + t];
         tris[t] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
         ClusterPrimOut po;
-        po.vis_meta = uint4(packVisDagTri(pc.pass_bit, slot, t), stable_seed, eff_mat_idx, 0u);
+        po.vis_meta = uint2(packVisDagTri(pc.pass_bit, slot, t), eff_mat_idx);
         prims[t] = po;
     }
 }

@@ -7,7 +7,7 @@ struct BrickMeshPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
-    uint64_t visible_bricks_bda; // Front-to-Back sorted uint4[]: (inst_idx, meshlet_idx, brick_base, packed_fade)
+    uint64_t visible_bricks_bda; // Front-to-Back sorted uint4[]: (inst_idx, meshlet_idx, brick_base, assembly_slot)
     uint64_t vis64_bda;          // uint64_t[width * height] canonical VisBuffer64!
     uint64_t cluster_args_bda;
     uint count_word_idx;         // 35 = pass1, 39 = pass2
@@ -26,7 +26,7 @@ struct BrickPrimOut {
     [[vk::location(2)]] nointerpolation float3 ray_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_center : LOC3;
     [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds_off : LOC4; // x: rev_occ_lo, y: rev_occ_hi, z: bounds, w: cell_off
-    [[vk::location(5)]] nointerpolation uint4 vis_ids : LOC5;
+    [[vk::location(5)]] nointerpolation uint vis_id : LOC5;
     [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
     [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
     bool cull : SV_CullPrimitive;
@@ -155,7 +155,7 @@ void ms_main(
         po.ray_y = ray_y;
         po.ray_center = ray_center;
         po.rev_occ_bounds_off = uint4(br.rev_occ_lo, br.rev_occ_hi, br.bounds_packed, br.cell_offset);
-        po.vis_ids = uint4(instStableSeed(inst), 0u, packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u), 0u);
+        po.vis_id = packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u);
         po.depth_row = clip[2];
         po.w_row = clip[3];
         po.cull = false;

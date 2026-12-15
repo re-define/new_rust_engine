@@ -304,7 +304,9 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         unpackNormalAndSggx(vc.packed_normal, local_n, vox_ndf_alpha);
         // Preserve world-space SGGX symmetry axis without view-flipping `wn.y` upside-down
         // (keeps altitude frost dusting & SkyLight SH irradiance seamless with Triangle meshlets!).
-        wn = normalize(mul((float3x3)curr_model, local_n));
+        float3x3 world_to_local = invert3x3((float3x3)curr_model);
+        float3 transformed_n = mul(local_n, world_to_local);
+        wn = dot(transformed_n, transformed_n) > 0.0 ? normalize(transformed_n) : local_n;
         vox_ao = clamp(vc.uv_ao_cls.x, 0.22, 1.0);
         vox_cls = saturate(vc.uv_ao_cls.y);
         uv = unpackVoxelUv(vc.exposed_mask);
@@ -316,13 +318,8 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         ddx_uv = float2(g_step, 0.0);
         ddy_uv = float2(0.0, g_step);
 
-        float3x3 cm3 = float3x3(
-            curr_model[0][0], curr_model[0][1], curr_model[0][2],
-            curr_model[1][0], curr_model[1][1], curr_model[1][2],
-            curr_model[2][0], curr_model[2][1], curr_model[2][2]
-        );
         float3 c_trans = float3(curr_model[0][3], curr_model[1][3], curr_model[2][3]);
-        float3 unskinned_local = mul(invert3x3(cm3), world_pos - c_trans);
+        float3 unskinned_local = mul(world_to_local, world_pos - c_trans);
         previous_position = mul(prev_model, float4(unskinned_local, 1.0)).xyz;
     } else {
         VertexData* raw_verts;
@@ -359,9 +356,12 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         float3 wp0 = mul(inst_model, float4(lp0, 1.0)).xyz;
         float3 wp1 = mul(inst_model, float4(lp1, 1.0)).xyz;
         float3 wp2 = mul(inst_model, float4(lp2, 1.0)).xyz;
-        float3 wn0 = normalize(mul((float3x3)inst_model, ln0));
-        float3 wn1 = normalize(mul((float3x3)inst_model, ln1));
-        float3 wn2 = normalize(mul((float3x3)inst_model, ln2));
+        // The static HLOD baker transforms each authored normal by M^-T.
+        // Both indexed and DAG triangles must agree before interpolation.
+        float3x3 normal_matrix = normalMatrix((float3x3)inst_model);
+        float3 wn0 = normalize(mul(normal_matrix, ln0));
+        float3 wn1 = normalize(mul(normal_matrix, ln1));
+        float3 wn2 = normalize(mul(normal_matrix, ln2));
 
         float4 c0 = mul(cam.view_proj, float4(wp0, 1.0));
         float4 c1 = mul(cam.view_proj, float4(wp1, 1.0));

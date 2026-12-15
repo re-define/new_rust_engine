@@ -1,0 +1,249 @@
+//! Real indirect draws, visibility decoding and original/aggregate agreement.
+use super::*;
+use engine_assets::{MaterialAsset, MeshFlags, primitives};
+use engine_core::EntityTags as T;
+use engine_render_core::{
+    CameraSnapshot, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode, static_scene,
+};
+use engine_runtime::{EngineConfig, EngineRuntime};
+use engine_world::{ChunkBlueprint, EntitySpawnDesc, RepresentationConfig, StreamingConfig};
+use glam::{DVec3, Vec3};
+
+fn fixture() -> Result<(
+    EngineRuntime,
+    CameraSnapshot,
+    engine_runtime::ResourceValidation,
+)> {
+    let validation = engine_runtime::ResourceValidation::capture();
+    let mut engine = EngineRuntime::new(
+        EngineConfig {
+            validation: validation.clone(),
+            width: 320,
+            height: 180,
+            streaming: StreamingConfig {
+                representation: Some(RepresentationConfig {
+                    leaf_m: 32.,
+                    levels: 2,
+                    aggregate_m: 80.,
+                    hysteresis_m: 12.,
+                    prewarm_m: 32.,
+                    max_error_px: 1.5,
+                }),
+                ..Default::default()
+            },
+            render: RenderOptions {
+                shadow: ShadowMode::Vsm,
+                particles: ParticleMode::Off,
+                pcg: PcgMode::Off,
+                indirect: IndirectMode::Ibl,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    )?;
+    engine.render_config.capture_visibility = true;
+    engine.render_config.enable_taa = false;
+    let sun = Vec3::new(0.3, 0.8, 0.5).normalize();
+    let cam = CameraSnapshot {
+        world_pos: DVec3::Z * 5.,
+        target: DVec3::ZERO,
+        fov_y_rad: 1.,
+        near: 0.1,
+        aspect: 320. / 180.,
+        width: 320,
+        height: 180,
+        hour_of_day: 12.,
+        sun_toward_sky: sun,
+        moon_toward_sky: -sun,
+        wind_strength: 0.,
+        exposure_ev: 0.,
+        jitter_ndc: [0.; 2],
+    };
+    Ok((engine, cam, validation))
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn indexed_render_blocks_recover_primitives_beyond_the_first_16_bit_segment() -> Result<()> {
+    let (mut engine, cam, validation) = fixture()?;
+    let assets = engine.assets.clone();
+    let mut cube = primitives::unit_cube();
+    cube.flags = MeshFlags::DAG_ELIGIBLE;
+    let source = assets.insert_named("wide/indexed", cube.clone());
+    let mut rows = Vec::new();
+    for (label, x, emissive) in [("red", -1., [5., 0., 0.]), ("blue", 1., [0., 0., 5.])] {
+        let mat = assets.insert_named(
+            label,
+            MaterialAsset {
+                emissive,
+                ..Default::default()
+            },
+        );
+        rows.push(EntitySpawnDesc {
+            world_position: DVec3::X * x,
+            scale: Vec3::splat(1.5),
+            mesh: source.id,
+            material: mat.id,
+            tags: T::VISIBLE | T::SPATIALLY_LOADED | T::TRADITIONAL_MESH | T::CAST_SHADOW,
+            ..Default::default()
+        });
+    }
+    // A shared indexed draw with two transforms and different material slots.
+    static_scene::install_cells(
+        &mut engine.world,
+        &assets,
+        [ChunkBlueprint {
+            shared_entities: rows,
+            ..Default::default()
+        }],
+    )?;
+    let capture = |engine: &mut EngineRuntime| -> Result<_> {
+        for _ in 0..5 {
+            engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, "Noon")?;
+        }
+        let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
+        assert_eq!(out.metrics.gpu_stream.static_blocks.indexed_rows, 2);
+        assert_eq!(out.metrics.gpu_stream.dag_instances_active, 0);
+        let vis = out.metrics.visibility.unwrap();
+        let rgba = out.rgba8.unwrap();
+        Ok([121, 199].map(|x| {
+            let px = 90 * 320 + x;
+            (
+                vis[px] as u32,
+                [rgba[4 * px], rgba[4 * px + 1], rgba[4 * px + 2]],
+            )
+        }))
+    };
+    let reference = capture(&mut engine)?;
+    assert!(reference.iter().all(|(id, _)| id >> 30 == 3));
+    assert!(
+        reference[0].1[0] > reference[0].1[2] && reference[1].1[2] > reference[1].1[0],
+        "{reference:?}"
+    );
+    for segments in [1, 2] {
+        let mut wide = cube.clone();
+        // The first N segments are degenerate. Only the final segment has area.
+        wide.indices = vec![0; segments * 65536 * 3];
+        wide.indices.extend_from_slice(&cube.indices);
+        assets.insert_with_id(source.id, wide);
+        let samples = capture(&mut engine)?;
+        let mut slots = samples.map(|(id, _)| ((id >> 16) & 8191) as usize);
+        slots.sort_unstable();
+        assert_eq!(slots, [segments, 2 * segments + 1], "{samples:?}");
+        for ((idx, color), (_, expected)) in samples.iter().zip(reference) {
+            assert_eq!(idx >> 30, 2);
+            assert!(
+                color.iter().zip(expected).all(|(&c, e)| c.abs_diff(e) < 12),
+                "{samples:?} vs {reference:?}"
+            );
+        }
+    }
+    engine.flush_gpu()?;
+    drop(engine);
+    validation.finish()
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
+    let (mut engine, mut cam, validation) = fixture()?;
+    engine.render_config.enable_shadows = false;
+    cam.world_pos = DVec3::new(4., 0., 8.);
+    cam.target = DVec3::new(4., 0., 2.);
+    let sun = Vec3::Z;
+    cam.sun_toward_sky = sun;
+    cam.moon_toward_sky = -sun;
+    engine.world.spawn(EntitySpawnDesc {
+        light: Some(engine_world::LightComponent::directional(
+            [1.; 3], 4., 0.25, 0.,
+        )),
+        rotation: glam::Quat::from_rotation_arc(Vec3::NEG_Z, -sun),
+        ..Default::default()
+    })?;
+    let mut surface = primitives::unit_cube();
+    // An oblique authored normal distinguishes M*n from inverse-transpose(M)*n.
+    surface
+        .normals
+        .fill(Vec3::new(1., 0.5, 1.).normalize().to_array());
+    let mesh = engine.assets.insert_named("normal/test", surface).id;
+    let material = engine
+        .assets
+        .insert_named(
+            "normal/pbr",
+            MaterialAsset {
+                roughness: 0.85,
+                ..Default::default()
+            },
+        )
+        .id;
+    static_scene::install_cells(
+        &mut engine.world,
+        &engine.assets,
+        [ChunkBlueprint {
+            shared_entities: [(2., 1.5, 0.), (4., 1.5, 0.47), (6., -1.5, -0.2)]
+                .map(|(x, scale_x, yaw)| EntitySpawnDesc {
+                    mesh,
+                    material,
+                    world_position: DVec3::new(x, 0., 2.),
+                    scale: Vec3::new(scale_x, 2., 0.35),
+                    rotation: glam::Quat::from_rotation_y(yaw),
+                    tags: T::VISIBLE | T::SPATIALLY_LOADED | T::TRADITIONAL_MESH,
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        }],
+    )?;
+    let mut grid = engine.world.config().representation.unwrap();
+    grid.hysteresis_m = 0.;
+    let nodes = engine
+        .world
+        .representation_index()
+        .unwrap()
+        .nodes()
+        .to_vec();
+    let pages = engine
+        .world
+        .resource::<static_scene::StaticScene>()
+        .unwrap()
+        .pages()
+        .len();
+    let mut sample = |threshold: f32, count: u32| -> Result<Vec<u8>> {
+        grid.aggregate_m = threshold;
+        engine
+            .world
+            .install_representations(engine_world::RepresentationIndex::new(
+                grid,
+                nodes.clone(),
+                pages as u32,
+            )?);
+        for _ in 0..8 {
+            engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, "Noon")?;
+        }
+        let frame = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
+        assert_eq!(frame.metrics.gpu_stream.static_blocks.indexed_rows, count);
+        let rgba = frame.rgba8.unwrap();
+        let vis = frame.metrics.visibility.unwrap();
+        let mut samples = vec![];
+        for x in [105, 160, 215] {
+            let i = 90 * 320 + x;
+            assert_eq!((vis[i] as u32) >> 30, 3);
+            samples.extend_from_slice(&rgba[4 * i..4 * i + 3]);
+        }
+        Ok(samples)
+    };
+    let before = sample(80., 3)?;
+    let merged = sample(1., 1)?;
+    let again = sample(80., 3)?;
+    println!("Scaled indexed surface {before:?} -> {merged:?} -> {again:?}");
+    for other in [merged, again] {
+        assert!(
+            before.iter().zip(&other).all(|(a, b)| a.abs_diff(*b) <= 3),
+            "{before:?} -> {other:?}"
+        );
+    }
+    engine.flush_gpu()?;
+    drop(engine);
+    validation.finish()
+}

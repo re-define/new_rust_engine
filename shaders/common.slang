@@ -197,16 +197,6 @@ uint2 indexedDraw(uint64_t groups, GpuDrawInstance inst) {
     return uint2(word & 0xfffu, word >> 12u);
 }
 
-// Streaming-invariant per-instance seed derived from scene-relative world position (1cm grid) + mesh_idx:
-// immune to `inst_idx` shifts when distant World Partition chunks stream in or out!
-uint instStableSeed(GpuDrawInstance inst) {
-    int3 q = int3(round(float3(inst.model_row0.w, inst.model_row1.w, inst.model_row2.w) * 100.0));
-    uint h = uint(q.x) * 73856093u ^ uint(q.y) * 19349663u ^ uint(q.z) * 83492791u ^ (inst.mesh_idx * 2654435761u);
-    h ^= h >> 16u;
-    h *= 0x7feb352du;
-    return h ^ (h >> 15u);
-}
-
 float4 unpackColorU8x4(uint packed) {
     return float4(
         float(packed & 0xFFu),
@@ -838,7 +828,16 @@ void emitGeomPageRequest(GpuCamera cam, uint asset, uint page, float error, bool
     requestPage(cam.geom_feedback_bda, cam.feedback_mask, key, priority, false);
 }
 
-// Exact 3×3 inverse (matching UE `VoxelInverse` for brick ray-space & `ReconstructVoxel` velocity!)
+// Each row of the cofactor matrix is a cross product of the other rows.
+// The three normals are normalized after transformation, so only the sign
+// of the determinant is needed. Preserve orientation for mirrored meshes.
+float3x3 normalMatrix(float3x3 m) {
+    float3 r0 = cross(m[1], m[2]);
+    float det = dot(m[0], r0);
+    if (abs(det) < 1e-20) return m;
+    return float3x3(r0, cross(m[2], m[0]), cross(m[0], m[1])) * (det < 0.0 ? -1.0 : 1.0);
+}
+
 float3x3 invert3x3(float3x3 m) {
     float3 c0 = float3(m[0][0], m[1][0], m[2][0]);
     float3 c1 = float3(m[0][1], m[1][1], m[2][1]);

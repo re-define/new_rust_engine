@@ -22,7 +22,7 @@ struct BrickFragIn {
     [[vk::location(2)]] nointerpolation float3 ray_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_center : LOC3;
     [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds_off : LOC4;
-    [[vk::location(5)]] nointerpolation uint4 vis_ids : LOC5;
+    [[vk::location(5)]] nointerpolation uint vis_id : LOC5;
     [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
     [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
 };
@@ -113,7 +113,7 @@ BrickDepthOut fs_main(BrickFragIn inp) {
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     if (pixel.x < cam.screen_and_counts.x && pixel.y < cam.screen_and_counts.y) {
-        uint vis_id = inp.vis_ids.z | (hit_bit & 63u);
+        uint vis_id = inp.vis_id | (hit_bit & 63u);
         uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
         writeBrickHit(cam, vis64, pixel.y * cam.screen_and_counts.x + pixel.x,
                       (uint4*)pc.visible_bricks_bda, hit_depth, vis_id);

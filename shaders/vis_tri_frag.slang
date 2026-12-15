@@ -1,8 +1,5 @@
-// Decoupled UE 5.7 Geometry-Only 64-Bit Visibility Buffer Fragment Writer (`vis_tri_frag.slang`).
-// Paired with `cluster_mesh.slang` (`VK_EXT_mesh_shader`)!
-// - ZERO GBuffer attachments! ZERO material math! ZERO lighting!
-// - Performs optional stochastic LOD cross-fade dither + alpha-cutout only when `alpha_cutoff > 0`,
-//   then atomically writes `(asuint(reverse_z_depth) << 32) | vis_id` into `vis64_buf`!
+// Cluster triangle visibility and material alpha test.
+
 import common;
 import virtual_texture;
 
@@ -24,14 +21,14 @@ struct ClusterMeshPush {
 struct ClusterVisFragIn {
     float4 clip_pos : SV_Position;
     [[vk::location(0)]] float2 uv : TEXCOORD0;
-    [[vk::location(1)]] nointerpolation uint4 vis_meta : TEXCOORD1; // x: vis_id, y: stable_seed, z: mat_idx, w: reserved
+    [[vk::location(1)]] nointerpolation uint2 vis_meta : TEXCOORD1; // visibility ID, material slot
 };
 
 [shader("fragment")]
 void fs_main(ClusterVisFragIn inp) {
     uint2 px = uint2(inp.clip_pos.xy);
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.z];
+    GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.y];
     if (mat.pbr_params.z > 0.0 && mat.tex_slots.x != 0xFFFFFFFFu) {
         if (vtSampleAlpha(cam, pc.vt_table_bda, mat.tex_slots.x, inp.uv) < mat.pbr_params.z) {
             discard;
