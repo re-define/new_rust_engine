@@ -9,6 +9,7 @@ struct CullPush {
     uint64_t hiz_bda;
     uint64_t deferred_occ_bda;
     uint64_t stats_bda;
+    uint64_t draw_groups_bda;
     uint instance_count;
     uint hiz_width;
     uint hiz_height;
@@ -22,8 +23,12 @@ struct CullPush {
 void appendDraw(uint64_t draws, uint64_t visible, GpuDrawInstance inst, uint idx) {
     IndirectDrawCmd* cmds = (IndirectDrawCmd*)draws;
     uint slot;
-    InterlockedAdd(cmds[instBatchIdx(inst)].instance_count, 1u, slot);
-    ((uint*)visible)[instBatchBase(inst) + slot] = idx;
+    uint2 draw = indexedDraw(pc.draw_groups_bda, inst);
+    InterlockedAdd(cmds[draw.x].instance_count, 1u, slot);
+    uint segments = 1u + (cmds[draw.x].index_count - 1u) / (3u << VIS_INDEXED_PRIM_BITS);
+    uint first = draw.y + slot * segments;
+    for (uint s=0u; s<segments; ++s)
+        ((uint*)visible)[first+s] = idx | (s << (30u - VIS_DIRECT_PRIM_BITS));
 }
 
 [shader("compute")]

@@ -200,7 +200,8 @@ pub struct GpuDrawInstance {
     pub skin_offset: u32,
     pub prev_skin_offset: u32,
     pub flags_and_skin: u32,
-    pub batch_and_base: u32,
+    /// Stable (uploaded mesh variant, caster policy) index in the per-frame draw table.
+    pub draw_group: u32,
     /// Start index into persistent `AssemblyTransforms` SSBO (`0` when non-assembly).
     pub assembly_transform_offset: u32,
     /// Number of `GpuAssemblyPart` micro-instances (`0` = regular single-mesh instance!).

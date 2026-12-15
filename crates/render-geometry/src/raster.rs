@@ -75,6 +75,8 @@ pub(super) fn hardware(
                 vt_table_bda,
                 base_instance: b.base_instance,
                 pass_bit,
+                visible_stride: b.visible_stride(),
+                pad: 0,
             };
             rec.push_constants(&pc);
             rec.bind_index_buffer(b.index_buffer, 0, b.index_type);

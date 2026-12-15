@@ -13,6 +13,7 @@ struct IndexedShadowPush {
     uint64_t indirect_far_bda;
     uint64_t visible_near_bda;
     uint64_t visible_far_bda;
+    uint64_t draw_groups_bda;
     uint instance_count;
     uint padding;
 };
@@ -31,8 +32,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (instMesh(inst,cam).cluster_asset_bda != 0) return;
     float3 center = instBoundsCenterRel(inst,cam);
     // Match the conservative deformation padding of the two raster paths.
-    uint batch = instBatchIdx(inst);
-    uint base = instBatchBase(inst);
+    uint2 draw = indexedDraw(pc.draw_groups_bda,inst);
+    uint batch = draw.x;
+    uint base = draw.y;
     if ((flags & INST_FLAG_CAST_SHADOW_FAR) != 0u &&
         touchesFarReceiver(pc.wanted_bda,cam,center,max(inst.bounds_sphere.w,1.5)+1.25)) {
         uint dst;

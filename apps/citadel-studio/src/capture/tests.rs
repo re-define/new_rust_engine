@@ -649,6 +649,141 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
 
 #[test]
 #[ignore = "requires a Vulkan device"]
+fn indexed_render_blocks_recover_primitives_beyond_the_first_16_bit_segment() -> Result<()> {
+    use engine_assets::{MaterialAsset, MeshFlags, primitives};
+    use engine_core::EntityTags as T;
+    use engine_render_core::{
+        CameraSnapshot, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
+        static_scene,
+    };
+    use engine_runtime::{EngineConfig, EngineRuntime};
+    use engine_world::{ChunkBlueprint, EntitySpawnDesc, RepresentationConfig, StreamingConfig};
+    use glam::{DVec3, Vec3};
+    let validation = engine_runtime::ResourceValidation::capture();
+    let mut engine = EngineRuntime::new(
+        EngineConfig {
+            validation: validation.clone(),
+            width: 320,
+            height: 180,
+            streaming: StreamingConfig {
+                representation: Some(RepresentationConfig {
+                    leaf_m: 32.,
+                    levels: 2,
+                    aggregate_m: 80.,
+                    hysteresis_m: 12.,
+                    prewarm_m: 32.,
+                    max_error_px: 1.5,
+                }),
+                ..Default::default()
+            },
+            render: RenderOptions {
+                shadow: ShadowMode::Vsm,
+                particles: ParticleMode::Off,
+                pcg: PcgMode::Off,
+                indirect: IndirectMode::Ibl,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+    )?;
+    engine.render_config.capture_visibility = true;
+    engine.render_config.enable_taa = false;
+    let sun = Vec3::new(0.3, 0.8, 0.5).normalize();
+    let cam = CameraSnapshot {
+        world_pos: DVec3::Z * 5.,
+        target: DVec3::ZERO,
+        fov_y_rad: 1.,
+        near: 0.1,
+        aspect: 320. / 180.,
+        width: 320,
+        height: 180,
+        hour_of_day: 12.,
+        sun_toward_sky: sun,
+        moon_toward_sky: -sun,
+        wind_strength: 0.,
+        exposure_ev: 0.,
+        jitter_ndc: [0.; 2],
+    };
+    let assets = engine.assets.clone();
+    let mut cube = primitives::unit_cube();
+    cube.flags = MeshFlags::DAG_ELIGIBLE;
+    let source = assets.insert_named("wide/indexed", cube.clone());
+    let mut rows = Vec::new();
+    for (label, x, emissive) in [("red", -1., [5., 0., 0.]), ("blue", 1., [0., 0., 5.])] {
+        let mat = assets.insert_named(
+            label,
+            MaterialAsset {
+                emissive,
+                ..Default::default()
+            },
+        );
+        rows.push(EntitySpawnDesc {
+            world_position: DVec3::X * x,
+            scale: Vec3::splat(1.5),
+            mesh: source.id,
+            material: mat.id,
+            tags: T::VISIBLE | T::SPATIALLY_LOADED | T::TRADITIONAL_MESH | T::CAST_SHADOW,
+            ..Default::default()
+        });
+    }
+    // A shared indexed draw with two transforms and different material slots.
+    static_scene::install_cells(
+        &mut engine.world,
+        &assets,
+        [ChunkBlueprint {
+            shared_entities: rows,
+            ..Default::default()
+        }],
+    )?;
+    let capture = |engine: &mut EngineRuntime| -> Result<_> {
+        for _ in 0..5 {
+            engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, "Noon")?;
+        }
+        let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
+        assert_eq!(out.metrics.gpu_stream.static_blocks.indexed_rows, 2);
+        assert_eq!(out.metrics.gpu_stream.dag_instances_active, 0);
+        let vis = out.metrics.visibility.unwrap();
+        let rgba = out.rgba8.unwrap();
+        Ok([121, 199].map(|x| {
+            let px = 90 * 320 + x;
+            (
+                vis[px] as u32,
+                [rgba[4 * px], rgba[4 * px + 1], rgba[4 * px + 2]],
+            )
+        }))
+    };
+    let reference = capture(&mut engine)?;
+    assert!(reference.iter().all(|(id, _)| id >> 30 == 3));
+    assert!(
+        reference[0].1[0] > reference[0].1[2] && reference[1].1[2] > reference[1].1[0],
+        "{reference:?}"
+    );
+    for segments in [1, 2] {
+        let mut wide = cube.clone();
+        // The first N segments are degenerate. Only the final segment has area.
+        wide.indices = vec![0; segments * 65536 * 3];
+        wide.indices.extend_from_slice(&cube.indices);
+        assets.insert_with_id(source.id, wide);
+        let samples = capture(&mut engine)?;
+        let mut slots = samples.map(|(id, _)| ((id >> 16) & 8191) as usize);
+        slots.sort_unstable();
+        assert_eq!(slots, [segments, 2 * segments + 1], "{samples:?}");
+        for ((idx, color), (_, expected)) in samples.iter().zip(reference) {
+            assert_eq!(idx >> 30, 2);
+            assert!(
+                color.iter().zip(expected).all(|(&c, e)| c.abs_diff(e) < 12),
+                "{samples:?} vs {reference:?}"
+            );
+        }
+    }
+    engine.flush_gpu()?;
+    drop(engine);
+    validation.finish()
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
 fn vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload() -> Result<()> {
     use engine_assets::primitives;
     use engine_render_core::{

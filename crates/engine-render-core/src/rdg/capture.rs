@@ -253,6 +253,7 @@ impl GpuSystemGraph {
             prev_models_buf,
             skins_gpu_buf,
             lights_buf,
+            draw_groups_buf,
             indirect_main_buf,
             indirect_pass2_buf,
             indirect_near_buf,

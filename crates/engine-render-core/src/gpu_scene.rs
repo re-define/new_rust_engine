@@ -861,6 +861,7 @@ impl GpuSceneCache {
 }
 
 mod assemblies;
+mod batches;
 mod blocks;
 mod instances;
 mod pools;

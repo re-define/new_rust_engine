@@ -40,6 +40,7 @@ pub struct DynamicFrameBuffers {
     pub skins_gpu_buf: GpuBuffer,
     pub lights_buf: GpuBuffer,
     /// GPU-driven indirect draw commands populated atomically by Two-Pass `cull_frustum.slang`.
+    pub draw_groups_buf: GpuBuffer,
     pub indirect_main_buf: GpuBuffer,
     pub indirect_pass2_buf: GpuBuffer,
     pub indirect_near_buf: GpuBuffer,
@@ -141,6 +142,8 @@ impl DynamicFrameBuffers {
         let usage = Usage::STORAGE_BUFFER | Usage::UNIFORM_BUFFER;
         let indirect_usage = Usage::STORAGE_BUFFER | Usage::INDIRECT_BUFFER;
         let vis_bytes = (GpuSceneCache::MAX_INSTANCES * std::mem::size_of::<u32>()) as u64;
+        let draw_bytes =
+            vis_bytes + (super::batches::WIDE_SLOTS * std::mem::size_of::<u32>()) as u64;
         let ind_bytes =
             (GpuSceneCache::MAX_BATCHES * std::mem::size_of::<DrawIndexedIndirectCmd>()) as u64;
         Ok(Self {
@@ -181,6 +184,13 @@ impl DynamicFrameBuffers {
                 usage,
                 MemoryLocation::CpuToGpu,
             )?,
+            draw_groups_buf: buffer(
+                MemoryClass::Visibility,
+                "IndexedDrawGroups",
+                (super::batches::GROUP_COUNT * std::mem::size_of::<u32>()) as u64,
+                Usage::STORAGE_BUFFER,
+                MemoryLocation::CpuToGpu,
+            )?,
             indirect_main_buf: buffer(
                 MemoryClass::Visibility,
                 "IndirectMain",
@@ -212,28 +222,28 @@ impl DynamicFrameBuffers {
             visible_main_buf: buffer(
                 MemoryClass::Visibility,
                 "VisibleMain",
-                vis_bytes,
+                draw_bytes,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             visible_pass2_buf: buffer(
                 MemoryClass::Visibility,
                 "VisiblePass2",
-                vis_bytes,
+                draw_bytes,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             visible_near_buf: buffer(
                 MemoryClass::Shadow,
                 "VisibleNear",
-                vis_bytes * crate::layout::VSM_PAGE_WIDTHS.len() as u64,
+                draw_bytes * crate::layout::VSM_PAGE_WIDTHS.len() as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             visible_far_buf: buffer(
                 MemoryClass::Shadow,
                 "VisibleFar",
-                vis_bytes,
+                draw_bytes,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,

@@ -24,10 +24,11 @@ struct IndexedShadowPush {
     far_args: u64,
     near_visible: u64,
     far_visible: u64,
+    draw_groups: u64,
     count: u32,
     padding: u32,
 }
-const _: () = assert!(std::mem::size_of::<IndexedShadowPush>() == 80);
+const _: () = assert!(std::mem::size_of::<IndexedShadowPush>() == 88);
 
 pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph) {
     let s = env.gpu_scene;
@@ -42,6 +43,7 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph) {
         far_args: fb.indirect_far_buf.device_address,
         near_visible: fb.visible_near_buf.device_address,
         far_visible: fb.visible_far_buf.device_address,
+        draw_groups: fb.draw_groups_buf.device_address,
         count: s.active_instance_count,
         padding: 0,
     };
@@ -53,6 +55,7 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph) {
         (&fb.indirect_far_buf, Update),
         (&fb.visible_near_buf, Write),
         (&fb.visible_far_buf, Write),
+        (&fb.draw_groups_buf, Read),
     ]
     .into_iter()
     .map(|(b, usage)| (rdg.track_buffer(b.handle), usage))

@@ -732,6 +732,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "engine-assets",
+ "engine-core",
  "engine-physics",
  "engine-render-core",
  "engine-runtime",

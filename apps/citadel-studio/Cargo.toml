@@ -24,5 +24,6 @@ serde_json.workspace = true
 scene-shared = { path = "../../scenes/shared" }
 
 [dev-dependencies]
+engine-core.workspace = true
 tempfile = "3"
 engine-physics.workspace = true

@@ -12,6 +12,7 @@ impl Geometry<'_> {
             camera_bda: fb.camera_buf.device_address,
             instances_bda: scene.instances_gpu_buf.device_address,
             indirect_main_bda: lists.indirect.device_address,
+            draw_groups_bda: fb.draw_groups_buf.device_address,
             visible_main_bda: lists.visible.device_address,
             hiz_bda: t.hiz_pyramid_buf.device_address,
             deferred_occ_bda: fb.deferred_occ_buf.device_address,
@@ -34,6 +35,7 @@ impl Geometry<'_> {
             [
                 (&scene.instances_gpu_buf, ComputeStorageRead),
                 (&t.hiz_pyramid_buf, ComputeStorageRead),
+                (&fb.draw_groups_buf, ComputeStorageRead),
                 (lists.indirect, ComputeStorageReadWrite),
                 (lists.visible, ComputeStorageWrite),
                 (

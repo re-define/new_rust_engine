@@ -160,7 +160,7 @@ struct GpuDrawInstance {
     uint   skin_offset;      // Current-frame bone base in `skins_buf` (`0xFFFFFFFF` = unskinned)
     uint   prev_skin_offset; // Previous-frame bone base in `skins_buf`
     uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count
-    uint   batch_and_base;   // bits 0..11: batch_idx (0..4095), bits 12..31: batch_base_instance (0..1M)
+    uint   draw_group;       // stable mesh variant and shadow policy key
     uint   assembly_transform_offset; // Start index in persistent `AssemblyTransforms` SSBO
     uint   assembly_transform_count;  // Number of `GpuAssemblyPart` records (`0` = regular mesh!)
     uint   motion_key;
@@ -192,7 +192,10 @@ struct IndirectDrawCmd {
     uint first_instance;
 };
 
-uint instBatchIdx(GpuDrawInstance inst)     { return inst.batch_and_base & 0xFFFu; }
+uint2 indexedDraw(uint64_t groups, GpuDrawInstance inst) {
+    uint word = ((uint*)groups)[inst.draw_group];
+    return uint2(word & 0xfffu, word >> 12u);
+}
 
 // Streaming-invariant per-instance seed derived from scene-relative world position (1cm grid) + mesh_idx:
 // immune to `inst_idx` shifts when distant World Partition chunks stream in or out!
@@ -203,7 +206,6 @@ uint instStableSeed(GpuDrawInstance inst) {
     h *= 0x7feb352du;
     return h ^ (h >> 15u);
 }
-uint instBatchBase(GpuDrawInstance inst)    { return (inst.batch_and_base >> 12u) & 0xFFFFFu; }
 
 float4 unpackColorU8x4(uint packed) {
     return float4(
@@ -448,9 +450,10 @@ uint packVisTradTri(uint pass_bit, uint trad_vis_slot, uint inst_idx, uint prim_
     if (prim_id < (1u << VIS_DIRECT_PRIM_BITS)) {
         return (VIS_KIND_DIRECT_TRI << 30u) | (inst_idx << VIS_DIRECT_PRIM_BITS) | prim_id;
     }
-    // CPU batches meshes with wide primitive IDs first and checks both ranges.
+    // Carry the upper primitive bits into the segment slot. The draw list
+    // stores those bits alongside the instance so material resolve can recover them.
     return (VIS_KIND_TRAD_TRI << 30u) | (pass_bit << 29u)
-         | (trad_vis_slot << VIS_INDEXED_PRIM_BITS) | prim_id;
+         | ((trad_vis_slot << VIS_INDEXED_PRIM_BITS) + prim_id);
 }
 
 float2 unpackVoxelUv(uint meta) {
@@ -1038,10 +1041,12 @@ void decodeTradTri(GpuVisFrameDesc vf, uint id, out uint inst_idx, out uint prim
         prim_id = id & ((1u << VIS_DIRECT_PRIM_BITS) - 1u);
     } else {
         uint slot = (id & 0x1FFFFFFFu) >> VIS_INDEXED_PRIM_BITS;
-        inst_idx = ((id >> 29u) & 1u) == 0u
+        uint entry = ((id >> 29u) & 1u) == 0u
             ? ((uint*)vf.trad_vis_p1_bda)[slot]
             : ((uint*)vf.trad_vis_p2_bda)[slot];
-        prim_id = id & ((1u << VIS_INDEXED_PRIM_BITS) - 1u);
+        inst_idx = entry & ((1u << (30u - VIS_DIRECT_PRIM_BITS)) - 1u);
+        prim_id = ((entry >> (30u - VIS_DIRECT_PRIM_BITS)) << VIS_INDEXED_PRIM_BITS)
+                | (id & ((1u << VIS_INDEXED_PRIM_BITS) - 1u));
     }
 }
 

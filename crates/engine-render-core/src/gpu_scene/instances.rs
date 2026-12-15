@@ -20,6 +20,7 @@ pub(super) struct Instances {
     pub slots: Vec<u32>,
     pub dag: DagOrder,
     pub previous: Vec<GpuDrawInstance>,
+    pub groups: Vec<u32>,
     pub blocks: super::blocks::Blocks,
     pub patches: Vec<GpuInstancePatch>,
     pub motion: Vec<GpuPrevModel>,

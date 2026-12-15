@@ -1,9 +1,7 @@
 //! CPU systems consuming a frame's immutable render component columns.
+use super::batches::IndexedBatches;
 use super::*;
 use crate::GeometryTuning;
-use crate::layout::{VIS_DIRECT_PRIM_BITS, VIS_INDEXED_PRIM_BITS};
-
-const _: () = assert!(GpuSceneCache::MAX_INSTANCES <= 1 << (30 - VIS_DIRECT_PRIM_BITS));
 
 /// Both mesh paths use the same caster policy, independent of CPU activity.
 fn draw_flags(cast: bool, far: bool, static_wind: bool) -> u32 {
@@ -19,38 +17,6 @@ fn draw_flags(cast: bool, far: bool, static_wind: bool) -> u32 {
         }
     }
     flags
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum VisEncoding {
-    // Reserve low slots for meshes that need 16-bit primitive IDs.
-    Indexed,
-    Direct,
-}
-
-impl VisEncoding {
-    fn for_indices(indices: u32) -> Self {
-        if indices > 3 << VIS_DIRECT_PRIM_BITS {
-            Self::Indexed
-        } else {
-            Self::Direct
-        }
-    }
-
-    fn validate(self, indices: u32, end_slot: u32) -> Result<()> {
-        if self == Self::Indexed {
-            let max_slots = 1 << (29 - VIS_INDEXED_PRIM_BITS);
-            anyhow::ensure!(
-                indices <= 3 << VIS_INDEXED_PRIM_BITS,
-                "traditional mesh with {indices} indices exceeds Vis64 primitive capacity, split the mesh or use cluster LOD"
-            );
-            anyhow::ensure!(
-                end_slot <= max_slots,
-                "Vis64 needs {end_slot} wide traditional mesh slots, capacity is {max_slots}"
-            );
-        }
-        Ok(())
-    }
 }
 
 impl GpuSceneCache {
@@ -166,19 +132,13 @@ impl GpuSceneCache {
             mat_idx: u32,
             revision: u32,
             flags: u32,
-            batch_and_base: u32,
+            group: u32,
             asm_offset: u32,
             asm_count: u32,
         }
         let mut prepared: Vec<PreparedMeta> =
             Vec::with_capacity(snapshot.scene.entity_instance_count());
-        enum Member {
-            Entity(usize),
-            Block(usize),
-        }
-        type BatchKey = (VisEncoding, AssetId, bool, bool);
-        type BatchData = (vk::Buffer, vk::IndexType, u32, Vec<Member>);
-        let mut trad_groups = BTreeMap::<BatchKey, BatchData>::new();
+        let mut indexed = IndexedBatches::default();
         let mut skeletal_foliage_cnt = 0u32;
         let mut dag_inst_cnt = 0u32;
         let mut asm_inst_cnt = 0u32;
@@ -210,7 +170,7 @@ impl GpuSceneCache {
                     mesh_idx: 0,
                     mat_idx: 0,
                     flags,
-                    batch_and_base: 0,
+                    group: 0,
                     asm_offset: assembly.offset,
                     asm_count: assembly.count,
                     revision: assembly.revision,
@@ -248,26 +208,8 @@ impl GpuSceneCache {
                 }
                 dag_inst_cnt += 1;
                 max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
-            } else {
-                let p_idx = prepared.len();
-                trad_groups
-                    .entry((
-                        VisEncoding::for_indices(mesh.index_count),
-                        item.geometry().mesh.id,
-                        geometry.cast_shadow,
-                        flags & INST_FLAG_CAST_SHADOW_FAR != 0,
-                    ))
-                    .or_insert_with(|| {
-                        (
-                            mesh.index_buffer,
-                            mesh.index_type,
-                            mesh.index_count,
-                            Vec::new(),
-                        )
-                    })
-                    .3
-                    .push(Member::Entity(p_idx));
             }
+            let group = indexed.add(&mesh, flags, 1);
             tri_sum += (mesh.index_count as u64) / 3;
             prepared.push(PreparedMeta {
                 item,
@@ -276,7 +218,7 @@ impl GpuSceneCache {
                 revision: mesh.revision,
                 mat_idx,
                 flags,
-                batch_and_base: 0,
+                group,
                 asm_offset: 0,
                 asm_count: 0,
             });
@@ -343,23 +285,6 @@ impl GpuSceneCache {
                 max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
             } else {
                 stats.indexed_rows += n;
-                trad_groups
-                    .entry((
-                        VisEncoding::for_indices(mesh.index_count),
-                        page.mesh,
-                        page.cast_shadow,
-                        page.far_shadow,
-                    ))
-                    .or_insert_with(|| {
-                        (
-                            mesh.index_buffer,
-                            mesh.index_type,
-                            mesh.index_count,
-                            Vec::new(),
-                        )
-                    })
-                    .3
-                    .push(Member::Block(blocks.len()));
             }
             if page.wind {
                 skeletal_foliage_cnt += n;
@@ -369,7 +294,7 @@ impl GpuSceneCache {
                 mesh: mesh.mesh_idx,
                 material,
                 revision: mesh.revision,
-                batch: 0,
+                group: indexed.add(&mesh, flags, n),
                 flags,
                 dag: mesh.dag.is_some(),
                 wind: if page.wind { wind } else { None },
@@ -382,50 +307,11 @@ impl GpuSceneCache {
             "frame needs {total} GPU instances, capacity is {}",
             Self::MAX_INSTANCES
         );
-        // Assign deterministic traditional draw batches & `visible_*` offsets
-        self.draw_batches.clear();
-        anyhow::ensure!(
-            trad_groups.len() <= Self::MAX_BATCHES,
-            "frame needs {} traditional batches, capacity is {}",
-            trad_groups.len(),
-            Self::MAX_BATCHES
-        );
         self.instances.assign(
             prepared.iter().map(|m| m.item.entity()),
             Self::MAX_INSTANCES,
         )?;
-        let mut trad_slot_cursor = 0u32;
-        for ((encoding, _, cast_shadow, far_shadow_caster), (ib, it, ic, members)) in trad_groups {
-            let b_idx = self.draw_batches.len() as u32;
-            let b_base = trad_slot_cursor;
-            let mut count = 0;
-            let encoded = b_idx | (b_base << 12);
-            for member in members {
-                match member {
-                    Member::Entity(i) => {
-                        prepared[i].batch_and_base = encoded;
-                        count += 1;
-                    }
-                    Member::Block(i) => {
-                        blocks[i].binding.batch = encoded;
-                        count += blocks[i].page.rows.len() as u32;
-                    }
-                }
-            }
-            encoding.validate(ic, b_base + count)?;
-            self.draw_batches.push(DrawBatch {
-                batch_idx: b_idx,
-                index_buffer: ib,
-                index_type: it,
-                index_count: ic,
-                base_instance: b_base,
-                instance_count: count,
-                cast_shadow,
-                far_shadow_caster,
-            });
-            trad_slot_cursor += count;
-        }
-
+        indexed.finish(&mut self.draw_batches, &mut self.instances.groups)?;
         let uploaded_skin_count = snapshot
             .scene
             .skin_matrices
@@ -487,7 +373,7 @@ impl GpuSceneCache {
                 skin_offset: safe_skin_off,
                 prev_skin_offset: safe_prev_skin_off,
                 flags_and_skin: meta.flags | (safe_skin_cnt.min(255) << 16),
-                batch_and_base: meta.batch_and_base,
+                draw_group: meta.group,
                 assembly_transform_offset: meta.asm_offset,
                 assembly_transform_count: meta.asm_count,
                 // Shared by motion history and the static shadow caster signature.
@@ -565,6 +451,8 @@ impl GpuSceneCache {
                 .write_mapped(0, bytemuck::cast_slice(dynamic_prev_models))?;
         }
         if !init_indirect.is_empty() {
+            fb.draw_groups_buf
+                .write_mapped(0, bytemuck::cast_slice(&cache.groups))?;
             let ind_bytes = bytemuck::cast_slice(init_indirect);
             fb.indirect_main_buf.write_mapped(0, ind_bytes)?;
             fb.indirect_pass2_buf.write_mapped(0, ind_bytes)?;
@@ -754,25 +642,5 @@ impl GpuSceneCache {
         fb.vsm_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vsm))?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wide_meshes_reserve_the_low_slots_even_in_a_large_forest() {
-        let small = VisEncoding::for_indices(8192 * 3);
-        let wide = VisEncoding::for_indices(8193 * 3);
-        assert!(wide < small);
-        assert!(
-            small
-                .validate(8192 * 3, GpuSceneCache::MAX_INSTANCES as u32)
-                .is_ok()
-        );
-        assert!(wide.validate(65536 * 3, 8192).is_ok());
-        assert!(wide.validate(65536 * 3, 8193).is_err());
-        assert!(wide.validate(65537 * 3, 1).is_err());
     }
 }

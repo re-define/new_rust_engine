@@ -1,7 +1,5 @@
-// Decoupled Geometry-Only Visibility Buffer Pass for Traditional Meshes (`geometry_vis.slang`:
-// Streaming Terrain, Animated Water, and Pre-baked Horizon Proxies).
-// Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` + 96-byte `GpuDrawInstance`
-// + 16-bit `prim_id` (65,536 triangles per traditional mesh without overflow!).
+// Indexed meshes use one visible-list slot per 16-bit primitive segment.
+// The low segment also supplies the instance to the vertex shader.
 import common;
 import skinning;
 import virtual_texture;
@@ -16,6 +14,8 @@ struct GeometryPush {
     uint64_t vt_table_bda;        // offset 48
     uint base_instance;           // offset 56
     uint pass_bit;                // offset 60
+    uint visible_stride;
+    uint pad;
 };
 
 [[vk::push_constant]] ConstantBuffer<GeometryPush> pc;
@@ -29,10 +29,8 @@ struct VsOut {
 [shader("vertex")]
 VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    uint trad_slot = pc.base_instance + inst_offset;
-    uint inst_idx = (pc.visible_indices_bda != 0)
-        ? ((uint*)pc.visible_indices_bda)[trad_slot]
-        : trad_slot;
+    uint trad_slot = pc.base_instance + inst_offset * pc.visible_stride;
+    uint inst_idx = ((uint*)pc.visible_indices_bda)[trad_slot];
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
     GpuMeshTableEntry mesh = instMesh(inst, cam);
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inst.material_idx];

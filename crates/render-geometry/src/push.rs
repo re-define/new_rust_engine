@@ -21,6 +21,7 @@ pub(super) struct CullPush {
     pub(super) hiz_bda: u64,
     pub(super) deferred_occ_bda: u64,
     pub(super) stats_bda: u64,
+    pub(super) draw_groups_bda: u64,
     pub(super) instance_count: u32,
     pub(super) hiz_width: u32,
     pub(super) hiz_height: u32,
@@ -28,7 +29,7 @@ pub(super) struct CullPush {
     pub(super) pass_mode: u32,
     pub(super) _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<CullPush>() == 80);
+const _: () = assert!(std::mem::size_of::<CullPush>() == 88);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -59,8 +60,10 @@ pub(super) struct GeometryPush {
     pub(super) vt_table_bda: u64,
     pub(super) base_instance: u32,
     pub(super) pass_bit: u32,
+    pub(super) visible_stride: u32,
+    pub(super) pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<GeometryPush>() == 64);
+const _: () = assert!(std::mem::size_of::<GeometryPush>() == 72);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

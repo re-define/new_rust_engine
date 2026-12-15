@@ -75,7 +75,7 @@ fn prepare(
             );
             assert_eq!(v.bounds_sphere[0], v.model_row0[3]);
             assert_eq!(v.tint_packed, b.page.id);
-            assert_eq!(v.batch_and_base, b.binding.batch);
+            assert_eq!(v.draw_group, b.binding.group);
             if b.binding.dag {
                 dag.push(slot as u32);
             }
@@ -105,7 +105,7 @@ fn block_slots_survive_rollback_reorder_prefix_growth_and_mixed_mesh_rebinding()
                 let binding = Binding {
                     revision: 1 + frame / 30,
                     dag,
-                    batch: if dag { 0 } else { frame / 5 },
+                    group: if dag { 0 } else { frame / 5 },
                     ..Default::default()
                 };
                 blocks.push(Block { page: p, binding });
