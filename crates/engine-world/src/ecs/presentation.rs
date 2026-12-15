@@ -38,6 +38,36 @@ impl Default for TintComponent {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisibilityComponent(pub bool);
+
+/// Optional camera-distance falloff for ECS mesh and assembly instances.
+/// World residency, simulation and skin ownership do not change at this edge.
+/// Distance is measured from the placement pivot, so separate materials
+/// sharing a transform enter and leave together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawDistance {
+    start_m: f32,
+    end_m: f32,
+}
+
+impl DrawDistance {
+    pub fn new(start_m: f32, end_m: f32) -> Option<Self> {
+        (start_m >= 0. && start_m < end_m && end_m.is_finite()).then_some(Self { start_m, end_m })
+    }
+
+    /// Linear coverage phase. Only the transition band needs a square root.
+    pub fn phase(self, distance_squared: f64) -> f32 {
+        let start = f64::from(self.start_m);
+        let end = f64::from(self.end_m);
+        if distance_squared <= start * start {
+            1.
+        } else if distance_squared >= end * end {
+            0.
+        } else {
+            ((end - distance_squared.sqrt()) / (end - start)) as f32
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShadowComponent {
     pub cast: bool,

@@ -12,6 +12,7 @@ pub(super) struct Binding {
     pub material: MaterialKey,
     pub geometry: ClusterGeometryComponent,
     pub visible: bool,
+    pub distance: Option<DrawDistance>,
     pub cast: bool,
     pub tint: [f32; 4],
     pub pose_source: Option<EntityId>,
@@ -28,6 +29,7 @@ impl Default for Binding {
             material: Default::default(),
             geometry: Default::default(),
             visible: true,
+            distance: None,
             cast: false,
             tint: [1.; 4],
             pose_source: None,
@@ -127,6 +129,7 @@ impl RenderWorld {
                 MaterialInstanceComponent,
                 TextureOverrideComponent,
                 VisibilityComponent,
+                DrawDistance,
                 ShadowComponent,
                 TintComponent,
                 ClusterGeometryComponent,
@@ -177,6 +180,7 @@ impl RenderWorld {
             .0);
         field!(TextureOverrideComponent, true, material.textures, |x| x.0);
         field!(VisibilityComponent, true, visible, |x| x.0);
+        field!(DrawDistance, false, distance, Some);
         field!(ShadowComponent, false, cast, |x| x.cast);
         field!(TintComponent, false, tint, |x| x.0);
         field!(ClusterGeometryComponent, true, geometry, |x| x);

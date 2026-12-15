@@ -15,9 +15,9 @@ pub(super) fn reuse_vec<T>(mut buffer: Vec<T>, needed: usize) -> Vec<T> {
 use engine_assets::MaterialKey;
 use engine_core::BlockId;
 use engine_world::{
-    AssemblyComponent, ClusterGeometryComponent, MaterialComponent, MaterialInstanceComponent,
-    MeshComponent, ShadowComponent, SkeletonComponent, SkinComponent, TextureOverrideComponent,
-    TintComponent, VisibilityComponent,
+    AssemblyComponent, ClusterGeometryComponent, DrawDistance, MaterialComponent,
+    MaterialInstanceComponent, MeshComponent, ShadowComponent, SkeletonComponent, SkinComponent,
+    TextureOverrideComponent, TintComponent, VisibilityComponent,
 };
 mod bindings;
 mod geometry;
@@ -244,6 +244,20 @@ impl ExtractionCache {
                     };
                     (pos, row.transform.rot())
                 });
+                // Opt-in ranges are evaluated against the current camera,
+                // including otherwise shared, authored pages. Reject before
+                // building the motion row, so a return starts fresh history.
+                let mut coverage = 0;
+                if let Some(range) = binding.distance {
+                    cacheable = false;
+                    let phase = range.phase(world_pos.distance_squared(camera.world_pos));
+                    if phase <= 1e-6 {
+                        continue;
+                    }
+                    if let Some(code) = crate::static_scene::handoff::threshold(phase) {
+                        coverage = code | 128;
+                    }
+                }
                 let rotation_scale = Mat4::from_scale_rotation_translation(
                     row.transform.scl(),
                     rotation,
@@ -320,6 +334,7 @@ impl ExtractionCache {
                     assembly: asm_id,
                     policy: binding.geometry,
                     cast_shadow: binding.cast,
+                    coverage,
                     wind,
                 });
                 items.surfaces.push(RenderSurface {

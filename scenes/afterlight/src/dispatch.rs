@@ -12,7 +12,7 @@ use engine_runtime::{
     scene::SceneBuilder,
 };
 use engine_uaf::{MotionBank, TraitStack, UafInstance};
-use engine_world::{EntitySpawnDesc, SkinComponent};
+use engine_world::{DrawDistance, EntitySpawnDesc, SkinComponent};
 use glam::{DVec3, Quat, Vec3};
 use serde::Deserialize;
 use std::{path::Path, sync::Arc};
@@ -102,6 +102,10 @@ pub(super) fn install(
         "requested {count} couriers but the district has {} routes",
         paths.len()
     );
+    // Keep the entire shell through the approach. At 1080p, an upright
+    // courier is about five pixels high when this fade starts. The body
+    // and its simulation can stay alive beyond the last visible sidewalk.
+    let draw = DrawDistance::new(260., 360.).unwrap();
     let model = library.get("Pico").context("missing dispatch model")?;
     let rig = model.rig.context("missing Pico armature")?;
     let skeleton = builder.assets().get(rig).context("missing Pico skeleton")?;
@@ -143,6 +147,7 @@ pub(super) fn install(
             info.record(&row, part.triangles);
             let world = builder.world();
             let id = world.spawn(row)?;
+            world.insert_component(id, draw);
             if let Some(parent) = owner {
                 world.attach(id, parent);
                 world.insert_bundle(

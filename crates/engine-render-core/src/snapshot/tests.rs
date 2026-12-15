@@ -97,6 +97,62 @@ fn dynamic_history_requires_consecutive_visible_frames() -> anyhow::Result<()> {
 }
 
 #[test]
+fn mesh_draw_distance_fades_before_omission_and_resets_motion_on_return() -> anyhow::Result<()> {
+    use engine_world::DrawDistance;
+    assert!(DrawDistance::new(-1., 50.).is_none());
+    assert!(DrawDistance::new(21., 21.).is_none());
+    assert!(DrawDistance::new(0., f32::NAN).is_none());
+    let assets = AssetRegistry::new();
+    let mesh = assets.insert_named("shell", primitives::unit_cube());
+    let mut world = World::new(Default::default(), 1)?;
+    let origin = DVec3::new(8_000_000., 0., -1_000_000.);
+    let id = world.spawn(EntitySpawnDesc {
+        mesh: mesh.id,
+        tags: EntityTags::VISIBLE | EntityTags::MOVABLE | EntityTags::PERSISTENT,
+        world_position: origin,
+        ..Default::default()
+    })?;
+    world.insert_component(id, DrawDistance::new(50., 100.).unwrap());
+    let mut cache = ExtractionCache::default();
+    let mut frame = 0;
+    let mut sample = |world: &World, distance: f64| {
+        frame += 1;
+        let mut camera = test_camera();
+        camera.world_pos = origin + DVec3::Z * distance;
+        camera.target = origin;
+        let snapshot = cache.extract(
+            world,
+            &assets,
+            SnapshotInput {
+                time: test_time(frame),
+                camera,
+                prev_view_proj: Mat4::IDENTITY,
+                entity_skin_slices: &SkinSlices::default(),
+                entity_prev_skin_slices: &SkinSlices::default(),
+                foliage_skin_base: None,
+                prev_foliage_skin_base: None,
+                skin_matrices: vec![],
+                selected_entity: None,
+            },
+        );
+        snapshot
+            .scene
+            .instances()
+            .next()
+            .map(|i| (i.geometry().coverage, i.motion_valid()))
+    };
+    assert_eq!(sample(&world, 50.), Some((0, false)));
+    assert_eq!(sample(&world, 75.), Some((192, true)));
+    assert_eq!(sample(&world, 99.95), Some((129, true)));
+    assert_eq!(sample(&world, 100.), None);
+    assert_eq!(sample(&world, 75.), Some((192, false)));
+    assert_eq!(sample(&world, 10.), Some((0, true)));
+    world.remove_component::<DrawDistance>(id);
+    assert_eq!(sample(&world, 800.), Some((0, true)));
+    Ok(())
+}
+
+#[test]
 fn skin_motion_reprojects_into_previous_jittered_frame_after_rebase() {
     let assets = AssetRegistry::new();
     let mesh = assets.insert_named("moving", primitives::unit_cube());

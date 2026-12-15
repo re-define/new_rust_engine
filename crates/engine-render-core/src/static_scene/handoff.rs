@@ -250,7 +250,7 @@ impl Handoffs {
 
 // Ease both endpoints without losing the phase on reversal. At 240 Hz
 // the first eased step is smaller than half a quantization level.
-fn threshold(x: f32) -> Option<u8> {
+pub(crate) fn threshold(x: f32) -> Option<u8> {
     (x > 1e-6 && x < 1. - 1e-6)
         .then(|| (x * x * (3. - 2. * x) * 128.).round().clamp(1., 127.) as u8)
 }

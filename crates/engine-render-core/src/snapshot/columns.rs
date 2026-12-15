@@ -12,6 +12,8 @@ pub struct RenderGeometry {
     pub policy: ClusterGeometryComponent,
     pub cast_shadow: bool,
     pub wind: bool,
+    /// Zero is opaque. Other values use the GPU scene's shared coverage mask.
+    pub coverage: u8,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct RenderSurface {

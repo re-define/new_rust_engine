@@ -176,7 +176,7 @@ impl GpuSceneCache {
                 geometry.cast_shadow,
                 item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M,
                 geometry.wind && !item.dynamic(),
-            );
+            ) | (u32::from(geometry.coverage) << 24);
 
             if item.geometry().assembly.is_valid() {
                 let Some(assembly) =
