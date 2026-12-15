@@ -26,6 +26,8 @@ pub struct RayScene {
     slots: [Slot; MAX_FRAMES_IN_FLIGHT],
     resident: Vec<(Vec<AssetId>, ResidentClusters)>,
     bottom: HashMap<AssetId, u64>,
+    // Empty lists memoize meshes that require per-vertex skinning.
+    articulated: HashMap<AssetId, Vec<(u32, u64)>>,
     epoch: u64,
     touched: HashMap<AssetId, u64>,
     pub tlas: u64,
@@ -70,6 +72,7 @@ impl RayScene {
             return;
         }
         let dirty = |id| !self.touched.contains_key(&id);
+        self.articulated.retain(|&id, _| !dirty(id));
         for (_, resident) in self
             .resident
             .extract_if(.., |(meshes, _)| detach(&mut self.bottom, meshes, dirty))
@@ -156,8 +159,13 @@ impl RayScene {
                 place(item.geometry().mesh.id, model);
             }
         }
+        let mut classify = BTreeSet::new();
         for (item, _) in &animated {
-            self.touched.insert(item.geometry().mesh.id, self.epoch);
+            let id = item.geometry().mesh.id;
+            self.touched.insert(id, self.epoch);
+            if !self.articulated.contains_key(&id) {
+                classify.insert(id);
+            }
         }
         // A raster aggregate merges and sometimes simplifies triangles across
         // placements. Its generated mesh is not a new optical surface. Reuse
@@ -177,7 +185,7 @@ impl RayScene {
                 missing.insert(page.mesh);
             }
         }
-        if !missing.is_empty() {
+        if !missing.is_empty() || !classify.is_empty() {
             let mut input = GeometryInput::default();
             let mut ids = Vec::new();
             for id in missing {
@@ -190,13 +198,32 @@ impl RayScene {
                 ClusterTemplate::load(&mesh, dir)?.append(&mesh, &mut input);
                 ids.push(id);
             }
-            if !ids.is_empty() {
+            let mut pending = Vec::new();
+            for id in classify {
+                let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
+                    continue;
+                };
+                let Some(parts) = ClusterTemplate::rigid_parts(&mesh, dir)? else {
+                    self.articulated.insert(id, Vec::new());
+                    continue;
+                };
+                let mut bones = Vec::with_capacity(parts.len());
+                for (joint, template) in parts {
+                    template.append(&mesh, &mut input);
+                    bones.push(joint);
+                }
+                pending.push((id, bones));
+            }
+            if !input.mesh_counts.is_empty() {
                 let (resident, builds) = slot.resources.compile(d, &input, None)?;
-                self.bottom.extend(
-                    ids.iter()
-                        .copied()
-                        .zip(resident.bottom_addresses.iter().copied()),
-                );
+                let mut addresses = resident.bottom_addresses.iter().copied();
+                self.bottom.extend(ids.iter().copied().zip(&mut addresses));
+                for (id, bones) in pending {
+                    self.articulated
+                        .insert(id, bones.into_iter().zip(&mut addresses).collect());
+                    ids.push(id);
+                }
+                debug_assert_eq!(addresses.len(), 0);
                 for (name, build) in [
                     "MegaGeometryCompileTemplates",
                     "MegaGeometryInstantiateCLAS",
@@ -208,8 +235,9 @@ impl RayScene {
                     rdg.add_image_system(name, vec![], GpuCommand::Acceleration(build), true);
                 }
                 println!(
-                    "[MegaGeometry] {} meshes, {} templates, {} triangles",
+                    "[MegaGeometry] {} meshes, {} BLAS, {} templates, {} triangles",
                     ids.len(),
+                    input.mesh_counts.len(),
                     input.clusters.len(),
                     input.clusters.iter().map(|c| c.triangles).sum::<u32>()
                 );
@@ -250,6 +278,22 @@ impl RayScene {
                 }
             }
         }
+        // Rigid shells share one immutable geometry allocation across actors
+        // and frames. The TLAS uses exactly the palette uploaded for raster.
+        animated.retain(|(item, _)| {
+            let Some(parts) = self.articulated.get(&item.geometry().mesh.id) else {
+                return true;
+            };
+            let skin = item.skin();
+            let start = skin.offset as usize;
+            let palette = &snapshot.scene.skin_matrices[start..start + skin.count as usize];
+            !instance_parts(
+                parts,
+                item.model_at(snapshot.camera.world_pos),
+                palette,
+                &mut emit,
+            )
+        });
         if !animated.is_empty() {
             // Keep the batch ordering independent of entity iteration order.
             animated.sort_by_key(|(item, _)| item.geometry().mesh.id);
@@ -302,6 +346,30 @@ impl RayScene {
         self.tlas = slot.top.as_ref().unwrap().address;
         Ok(())
     }
+}
+
+/// Validate the complete palette before emitting the first part. An
+/// invalid joint or a collapsed transform needs the skinned BLAS fallback.
+fn instance_parts(
+    parts: &[(u32, u64)],
+    model: Mat4,
+    palette: &[Mat4],
+    mut emit: impl FnMut(Mat4, u64),
+) -> bool {
+    if parts.is_empty()
+        || parts.iter().any(|&(index, _)| {
+            palette.get(index as usize).is_none_or(|bone| {
+                let joint = model * *bone;
+                !joint.is_finite() || joint.determinant().abs() < 1e-12
+            })
+        })
+    {
+        return false;
+    }
+    for &(index, blas) in parts {
+        emit(model * palette[index as usize], blas);
+    }
+    true
 }
 
 type Actor<'a> = (crate::RenderItem<'a>, Arc<MeshAsset>);
@@ -456,6 +524,28 @@ impl SkinnedBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn articulated_instances_are_all_or_nothing_and_match_palette_skinning() {
+        use glam::Vec3;
+        let model = Mat4::from_rotation_y(0.75) * Mat4::from_translation(Vec3::Z * 11.);
+        let parts = [(0, 15), (2, 21)];
+        let mut pose = [
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::X),
+        ];
+        let mut output = Vec::new();
+        let mut emit = |m: Mat4, b| output.push((m, b));
+        assert!(!instance_parts(&[], model, &pose, &mut emit));
+        assert!(!instance_parts(&parts, model, &pose[..2], &mut emit));
+        let wrist = pose[2];
+        pose[2] = Mat4::ZERO;
+        assert!(!instance_parts(&parts, model, &pose, &mut emit));
+        pose[2] = wrist;
+        assert!(instance_parts(&parts, model, &pose, &mut emit));
+        assert_eq!(output, vec![(model, 15), (model * wrist, 21)]);
+    }
 
     #[test]
     fn removing_a_sibling_cannot_invalidate_a_reloaded_blas() {

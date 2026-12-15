@@ -5,6 +5,7 @@ use engine_assets::{
     is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
     load_or_compress_texture, unpack_group_count_and_page,
 };
+use engine_render_core::cluster_templates::ClusterTemplate;
 use engine_runtime::{EngineConfig, EngineRuntime};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -64,13 +65,14 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
                 cache.write_errors
             );
         }
+        let mut joint_parts = 0;
         let mut work: Vec<(std::sync::Arc<MeshAsset>, bool)> = Vec::new();
         for (_, mesh) in engine.assets.iter::<MeshAsset>() {
             if !mesh.indices.is_empty() {
-                engine_render_core::cluster_templates::ClusterTemplate::load(
-                    &mesh,
-                    Some(&baked_dir),
-                )?;
+                ClusterTemplate::load(&mesh, Some(&baked_dir))?;
+                if let Some(parts) = ClusterTemplate::rigid_parts(&mesh, Some(&baked_dir))? {
+                    joint_parts += parts.len();
+                }
             }
 
             if !is_dag_eligible_mesh(&mesh) {
@@ -83,6 +85,9 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
             }
         }
 
+        if joint_parts != 0 {
+            println!("MegaGeometry  {joint_parts} joint-local templates");
+        }
         let results: Vec<_> = (0..work.len()).map(|_| OnceLock::new()).collect();
         engine.workers.parallel_for(work.len(), 1, |idx, _| {
             let (ref mesh, allow_vox) = work[idx];

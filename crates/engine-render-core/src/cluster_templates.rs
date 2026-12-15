@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use engine_assets::MeshAsset;
 use engine_assets::crc32;
 use engine_rhi_vulkan::mega::{ClusterRange, GeometryInput};
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
@@ -16,9 +17,9 @@ pub struct ClusterTemplate {
 }
 
 impl ClusterTemplate {
-    fn partition(mesh: &MeshAsset) -> Result<Self> {
+    fn partition(mesh: &MeshAsset, source: &[u32]) -> Result<Self> {
         ensure!(
-            !mesh.indices.is_empty() && mesh.indices.len().is_multiple_of(3),
+            !source.is_empty() && source.len().is_multiple_of(3),
             "invalid triangles in {}",
             mesh.name
         );
@@ -29,7 +30,7 @@ impl ClusterTemplate {
         };
         // A stamp avoids clearing a mesh-sized map between clusters.
         let mut lookup = vec![(0usize, 0u8); mesh.positions.len()];
-        let mut triangles = mesh.indices.chunks_exact(3).peekable();
+        let mut triangles = source.chunks_exact(3).peekable();
         while triangles.peek().is_some() {
             let stamp = result.ranges.len() + 1;
             let first_vertex = result.vertices.len();
@@ -62,7 +63,7 @@ impl ClusterTemplate {
         Ok(result)
     }
 
-    fn decode(bytes: &[u8], mesh: &MeshAsset) -> Option<Self> {
+    fn decode(bytes: &[u8], mesh: &MeshAsset, source: &[u32]) -> Option<Self> {
         let header = bytemuck::pod_read_unaligned::<[u32; 4]>(bytes.get(..16)?);
         let payload = &bytes[16..];
         if header[0] != MAGIC || header[1] != crc32(payload) {
@@ -112,7 +113,7 @@ impl ClusterTemplate {
         }
         if vertex_total != vertices.len()
             || index_cursor != indices.len()
-            || total != mesh.indices.len()
+            || total != source.len()
             || vertices.iter().any(|&v| v as usize >= mesh.positions.len())
         {
             return None;
@@ -138,20 +139,67 @@ impl ClusterTemplate {
         bytes
     }
     pub fn load(mesh: &MeshAsset, dir: Option<&Path>) -> Result<Self> {
+        Self::from_triangles(mesh, &mesh.indices, dir)
+    }
+
+    /// An articulated shell can instance bind-space BLASes if and only if
+    /// *every* triangle moves as a unit. A single seam joining two joints
+    /// sends the whole primitive down the ordinary deformation path.
+    pub fn rigid_parts(mesh: &MeshAsset, dir: Option<&Path>) -> Result<Option<Vec<(u32, Self)>>> {
+        if mesh.joints.len() != mesh.positions.len()
+            || mesh.weights.len() != mesh.positions.len()
+            || mesh.indices.is_empty()
+            || !mesh.indices.len().is_multiple_of(3)
+        {
+            return Ok(None);
+        }
+        let mut bones = Vec::with_capacity(mesh.positions.len());
+        for (&joints, &weights) in mesh.joints.iter().zip(&mesh.weights) {
+            let packed = engine_assets::pack_skin_vertex(joints, weights);
+            let lanes = packed.weights_u8x4.to_le_bytes();
+            let Some(i) = lanes.iter().position(|&w| w == 255) else {
+                return Ok(None);
+            };
+            if lanes.iter().filter(|&&w| w != 0).count() != 1 || joints[i] > 255 {
+                return Ok(None);
+            }
+            bones.push(u32::from(joints[i]));
+        }
+        let mut parts: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for tri in mesh.indices.chunks_exact(3) {
+            let Some(&bone) = bones.get(tri[0] as usize) else {
+                return Ok(None);
+            };
+            if tri[1..]
+                .iter()
+                .any(|&v| bones.get(v as usize) != Some(&bone))
+            {
+                return Ok(None);
+            }
+            parts.entry(bone).or_default().extend_from_slice(tri);
+        }
+        let mut templates = Vec::with_capacity(parts.len());
+        for (bone, indices) in parts {
+            templates.push((bone, Self::from_triangles(mesh, &indices, dir)?));
+        }
+        Ok(Some(templates))
+    }
+
+    fn from_triangles(mesh: &MeshAsset, source: &[u32], dir: Option<&Path>) -> Result<Self> {
         let Some(root) = dir else {
-            return Self::partition(mesh);
+            return Self::partition(mesh, source);
         };
         let mut hash = DefaultHasher::new();
         MAGIC.hash(&mut hash);
         mesh.positions.len().hash(&mut hash);
-        mesh.indices.hash(&mut hash);
+        source.hash(&mut hash);
         let path = root.join(format!("{:016x}.rtpl", hash.finish()));
         if let Ok(bytes) = std::fs::read(&path)
-            && let Some(cache) = Self::decode(&bytes, mesh)
+            && let Some(cache) = Self::decode(&bytes, mesh, source)
         {
             return Ok(cache);
         }
-        let data = Self::partition(mesh)?;
+        let data = Self::partition(mesh, source)?;
         std::fs::create_dir_all(root)?;
         std::fs::write(&path, data.encode())?;
         Ok(data)
@@ -179,20 +227,58 @@ mod tests {
     fn single_triangle_keeps_index_padding_separate_from_topology() -> Result<()> {
         let mut mesh = engine_assets::primitives::uv_sphere(4, 4);
         mesh.indices.truncate(3);
-        let encoded = ClusterTemplate::partition(&mesh)?.encode();
-        let template = ClusterTemplate::decode(&encoded, &mesh).unwrap();
+        let encoded = ClusterTemplate::partition(&mesh, &mesh.indices)?.encode();
+        let template = ClusterTemplate::decode(&encoded, &mesh, &mesh.indices).unwrap();
         assert_eq!(template.indices.len(), 4);
         assert_eq!(template.ranges[0].triangles, 1);
         let mut forged = template;
         forged.ranges[0].first_index = 1;
-        assert!(ClusterTemplate::decode(&forged.encode(), &mesh).is_none());
+        assert!(ClusterTemplate::decode(&forged.encode(), &mesh, &mesh.indices).is_none());
         Ok(())
     }
     #[test]
+    fn joint_parts_preserve_triangle_indices_and_reject_deforming_seams() -> Result<()> {
+        let mut mesh = engine_assets::primitives::uv_sphere(4, 4);
+        assert!(ClusterTemplate::rigid_parts(&mesh, None)?.is_none());
+        mesh.indices = vec![3, 1, 0, 4, 5, 6, 0, 1, 2];
+        mesh.joints = vec![[0, 0, 7, 0]; mesh.positions.len()];
+        mesh.joints[4..].fill([0, 0, 3, 0]);
+        mesh.weights = vec![[0., 0., 1., 0.]; mesh.positions.len()];
+        let parts = ClusterTemplate::rigid_parts(&mesh, None)?.unwrap();
+        assert_eq!(parts.len(), 2);
+        for ((joint, t), (expected, triangles)) in parts
+            .iter()
+            .zip([(3, vec![4, 5, 6]), (7, vec![3, 1, 0, 0, 1, 2])])
+        {
+            assert_eq!(*joint, expected);
+            assert_eq!(t.ranges.len(), 1);
+            assert_eq!(t.ranges[0].triangles as usize * 3, triangles.len());
+            assert!(
+                t.indices
+                    .iter()
+                    .map(|&i| t.vertices[i as usize])
+                    .take(triangles.len())
+                    .eq(triangles)
+            );
+        }
+        mesh.joints[0][2] = 3;
+        assert!(ClusterTemplate::rigid_parts(&mesh, None)?.is_none());
+        mesh.joints[0][2] = 7;
+        for weights in [[0.1, 0., 0.9, 0.], [0.; 4]] {
+            mesh.weights[0] = weights;
+            assert!(ClusterTemplate::rigid_parts(&mesh, None)?.is_none());
+        }
+        mesh.weights[0] = [0., 0., 1., 0.];
+        mesh.indices[1] = u32::MAX;
+        assert!(ClusterTemplate::rigid_parts(&mesh, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn topology_roundtrip_and_corruption() -> Result<()> {
         let mesh = engine_assets::primitives::uv_sphere(45, 33);
-        let mut bytes = ClusterTemplate::partition(&mesh)?.encode();
-        let t = ClusterTemplate::decode(&bytes, &mesh).unwrap();
+        let mut bytes = ClusterTemplate::partition(&mesh, &mesh.indices)?.encode();
+        let t = ClusterTemplate::decode(&bytes, &mesh, &mesh.indices).unwrap();
         assert!(t.ranges.len() > 1);
         let mut restored = vec![];
         for r in t.ranges {
@@ -205,7 +291,7 @@ mod tests {
         }
         assert_eq!(restored, mesh.indices);
         bytes[21] ^= 7;
-        assert!(ClusterTemplate::decode(&bytes, &mesh).is_none());
+        assert!(ClusterTemplate::decode(&bytes, &mesh, &mesh.indices).is_none());
         Ok(())
     }
 }
