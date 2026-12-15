@@ -1,7 +1,7 @@
 //! Build real indexed HLOD meshes. A compatible instanced proxy can reuse one
 //! simplified source when a merged mesh would cost more than the draw it saves.
 use super::{build::Family, *};
-use engine_assets::{MaterialFlags, ShadingModel, dag_bvh::simplify_static_triangles};
+use engine_assets::{MaterialFlags, ShadingModel, dag_bvh::simplify_static_mesh};
 use std::collections::HashMap;
 
 const MAX_MERGED_TRIANGLES: usize = 1 << crate::layout::VIS_DIRECT_PRIM_BITS;
@@ -105,35 +105,13 @@ fn empty(flags: MeshFlags) -> MeshAsset {
     }
 }
 fn reduce(source: &MeshAsset, world_uv: bool) -> Option<(MeshAsset, f32)> {
-    // UV-driven surfaces keep all seams and their original vertex attributes.
-    // World-space triplanar surfaces may weld coincident geometric endpoints.
-    let mut triangles = source
-        .indices
-        .chunks_exact(3)
-        .map(|v| [v[0], v[1], v[2]])
-        .collect::<Vec<_>>();
-    if world_uv && !source.flags.contains(MeshFlags::UV_BAKED_VERTEX_ATTRS) {
-        let mut weld = HashMap::new();
-        for tri in &mut triangles {
-            for i in tri {
-                let p =
-                    source.positions[*i as usize].map(|x| if x == 0. { 0 } else { x.to_bits() });
-                *i = *weld.entry(p).or_insert(*i);
-            }
-        }
-    }
-    let (result, error) = simplify_static_triangles(
-        &source.positions,
-        &triangles,
+    let (result, error) = simplify_static_mesh(
+        source,
+        world_uv && !source.flags.contains(MeshFlags::UV_BAKED_VERTEX_ATTRS),
         1400,
+        MAX_MERGED_TRIANGLES.min(source.indices.len() / 6),
         source.bounds_radius * 0.08,
-    );
-    if result.len() > MAX_MERGED_TRIANGLES
-        || result.len() * 2 > triangles.len()
-        || result.is_empty()
-    {
-        return None;
-    }
+    )?;
     let mut reduced = empty(source.flags);
     let mut slots = vec![u32::MAX; source.positions.len()];
     for id in result.into_iter().flatten() {

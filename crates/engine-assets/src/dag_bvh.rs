@@ -507,7 +507,7 @@ fn build_meshlets_from_tris(positions: &[[f32; 3]], tris: &[[u32; 3]]) -> Vec<Bo
 
 mod qem;
 mod surface;
-pub use qem::simplify_static_triangles;
+pub use qem::simplify_static_mesh;
 use qem::{simplification_vertices, simplify_group_qem};
 
 /// Group clusters at one DAG level (separate passes for Triangle Clusters via edge-adjacency and

@@ -121,21 +121,53 @@ pub(super) fn simplify_group_qem(
 /// A representation switch needs a world-space displacement bound. Track the
 /// radius of the accumulated source vertices around every live endpoint. The
 /// cluster baker keeps its existing quadric error metric and pays no extra storage.
-pub fn simplify_static_triangles(
-    positions: &[[f32; 3]],
-    triangles: &[[u32; 3]],
+pub fn simplify_static_mesh(
+    mesh: &MeshAsset,
+    world_uv: bool,
     target: usize,
+    max_triangles: usize,
     max_displacement: f32,
-) -> (Vec<[u32; 3]>, f32) {
+) -> Option<(Vec<[u32; 3]>, f32)> {
+    if !mesh.joints.is_empty() || !mesh.weights.is_empty() || !mesh.indices.len().is_multiple_of(3)
+    {
+        return None;
+    }
+    // Reuse the DAG's chart-aware mapping for UV-driven surfaces. Only
+    // world-projected materials allow welding across UV discontinuities.
+    let map = if world_uv {
+        let mut first = HashMap::new();
+        mesh.positions
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let key = p.map(|x| if x == 0. { 0 } else { x.to_bits() });
+                *first.entry(key).or_insert(i as u32)
+            })
+            .collect()
+    } else {
+        simplification_vertices(mesh)
+    };
+    let mut triangles = Vec::with_capacity(mesh.indices.len() / 3);
+    for ids in mesh.indices.chunks_exact(3) {
+        triangles.push([
+            *map.get(ids[0] as usize)?,
+            *map.get(ids[1] as usize)?,
+            *map.get(ids[2] as usize)?,
+        ]);
+    }
     let (after, limit) = simplify(
-        positions,
-        triangles,
+        &mesh.positions,
+        &triangles,
         &HashSet::new(),
         target,
         Some(max_displacement),
     );
-    let bound = super::surface::bound(positions, triangles, &after, limit);
-    (after, bound)
+    // Do not build two surface trees for a template that cannot be used.
+    if after.is_empty() || after.len() > max_triangles {
+        return None;
+    }
+    let bound = super::surface::bound(&mesh.positions, &triangles, &after, limit);
+    Some((after, bound))
 }
 fn simplify(
     positions: &[[f32; 3]],
