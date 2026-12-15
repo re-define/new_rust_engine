@@ -59,7 +59,8 @@ impl Archive {
                         io.read_range(&path, request.generation, chunk.offset, chunk.len as usize)?;
                     let _decode = io.trace().span("IO", "DecodeHlod");
                     chunk.decode(id, &bytes)
-                }) else {
+                })?
+                else {
                     return Ok(());
                 };
                 self.pending.insert(id, ticket);

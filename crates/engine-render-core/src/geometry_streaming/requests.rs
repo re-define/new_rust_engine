@@ -40,7 +40,7 @@ impl GeometryStreamingSystem {
         prio: u16,
         cur_tl: u64,
         limit: u32,
-    ) {
+    ) -> Result<()> {
         self.requests.clear();
         self.requests.push((req_page, prio, false));
         let mut guard = 0u32;
@@ -113,7 +113,6 @@ impl GeometryStreamingSystem {
                 continue;
             }
             let st = asset.page_states[p_idx as usize];
-            asset.stream_pending_io[s_idx] = true;
             if let Some(path) = asset.file_path.clone() {
                 let spec = IoRequest {
                     frame: self.frame_id,
@@ -123,21 +122,20 @@ impl GeometryStreamingSystem {
                 };
                 if let Some(ticket) = self
                     .io
-                    .try_submit(spec, move |ctx| target.read(ctx, path, st))
+                    .try_submit(spec, move |ctx| target.read(ctx, path, st))?
                 {
                     self.reads.insert(target, ticket);
-                } else {
-                    asset.stream_pending_io[s_idx] = false;
+                    asset.stream_pending_io[s_idx] = true;
                 }
             } else if let Some(blobs) = asset.in_memory_streaming_blobs.as_ref()
                 && let Some(raw) = blobs.get(s_idx)
                 && let Some(ready) = ReadyStreamingPage::decode(aid, p_idx, st, raw)
             {
                 self.ready_stream_pages.push(ready);
-            } else {
-                asset.stream_pending_io[s_idx] = false;
+                asset.stream_pending_io[s_idx] = true;
             }
         }
+        Ok(())
     }
 
     pub(crate) fn hint_view(&mut self, aid: u32, pixels_per_unit: f32) {
@@ -146,7 +144,7 @@ impl GeometryStreamingSystem {
         }
     }
 
-    fn prefetch_view(&mut self, cur_tl: u64, installs: usize) {
+    fn prefetch_view(&mut self, cur_tl: u64, installs: usize) -> Result<()> {
         self.stats.prefetched_pages = 0;
         let mut requested = Vec::new();
         for (aid, slot) in self.assets.iter_mut().enumerate() {
@@ -161,7 +159,7 @@ impl GeometryStreamingSystem {
             }
         }
         if installs == 0 || requested.is_empty() {
-            return;
+            return Ok(());
         }
         // Interleave coarse pages across assets. GPU requests already entered
         // the queue and retain higher priority. Leave half the IO slots free.
@@ -174,10 +172,17 @@ impl GeometryStreamingSystem {
                 break;
             }
             let page = self.assets[aid as usize].as_ref().unwrap().num_root_pages + index;
-            self.request_streaming_page_with_parents(aid, page, Self::MAIN_PRIORITY, cur_tl, limit);
+            self.request_streaming_page_with_parents(
+                aid,
+                page,
+                Self::MAIN_PRIORITY,
+                cur_tl,
+                limit,
+            )?;
         }
         self.stats.prefetched_pages =
             self.reads.len() as u32 + self.ready_stream_pages.len() as u32 - before;
+        Ok(())
     }
 
     /// Start asynchronous reads before view, table and texture uploads.
@@ -188,7 +193,7 @@ impl GeometryStreamingSystem {
         cur_tl: u64,
         budgets: PageBudgets,
         frame_id: u64,
-    ) {
+    ) -> Result<()> {
         self.frame_id = frame_id;
         self.stats.pages_uploaded_this_frame = 0;
         self.stats.pages_evicted_this_frame = 0;
@@ -242,13 +247,13 @@ impl GeometryStreamingSystem {
                 prio,
                 cur_tl,
                 Self::MAX_PENDING_PAGES,
-            );
+            )?;
         }
 
         // Limit speculation to unclaimed pool space. Never displace a visible
         // page just to look ahead while the pool is under pressure.
         let reserved = self.reads.len() + self.ready_stream_pages.len();
         let spare = self.free_stream_slots.len().saturating_sub(reserved);
-        self.prefetch_view(cur_tl, budgets.geometry_installs.min(spare));
+        self.prefetch_view(cur_tl, budgets.geometry_installs.min(spare))
     }
 }

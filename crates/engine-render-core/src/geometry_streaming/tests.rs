@@ -13,7 +13,7 @@ impl GeometryStreamingSystem {
         completed_tl: u64,
         budgets: PageBudgets,
     ) -> Result<Vec<StagingCopyCmd>> {
-        self.request_view_pages(feedback_requests, used_bits, cur_tl, budgets, cur_tl);
+        self.request_view_pages(feedback_requests, used_bits, cur_tl, budgets, cur_tl)?;
         self.install_ready_pages(staging, cur_tl, completed_tl, budgets)
     }
 }
@@ -218,7 +218,7 @@ fn insufficient_budget_for_eviction_does_not_publish_or_lose_the_old_slot() -> R
     let mut ring = StagingRingBuffer::new(device.clone(), 4 << 20)?;
     system.tick_streaming_and_uploads(&request(a), &[], &mut ring, 1, 0, budgets)?;
     let before = system.revisions.clone();
-    system.request_view_pages(&request(b), &[], 2, budgets, 2);
+    system.request_view_pages(&request(b), &[], 2, budgets, 2)?;
     let ready = &system.ready_stream_pages[0];
     let words = ready.fixup.part_fixups.len() + ready.fixup.parent_fixups.len();
     assert!(words > 0);
@@ -290,7 +290,7 @@ fn disk_page_crc_failure_retains_full_width_target_and_releases_capacity() -> Re
             priority: 1,
         };
         let mut read = lane
-            .try_submit(request, move |ctx| target.read(ctx, clone, state))
+            .try_submit(request, move |ctx| target.read(ctx, clone, state))?
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

@@ -31,7 +31,7 @@ fn bounds_promotion_cancellation_and_lane_isolation() -> Result<()> {
             begin.send(())?;
             gate.recv_timeout(Duration::from_secs(3))?;
             Ok(())
-        })
+        })?
         .unwrap();
     entered.recv_timeout(Duration::from_secs(3))?;
     let (record, order) = bounded(4);
@@ -42,22 +42,22 @@ fn bounds_promotion_cancellation_and_lane_isolation() -> Result<()> {
             Ok(v)
         }
     };
-    let cancel = pages.try_submit(request(7000), task(9)).unwrap();
-    let slow = pages.try_submit(request(2), task(2)).unwrap();
-    assert!(pages.try_submit(request(3), task(3)).is_none());
+    let cancel = pages.try_submit(request(7000), task(9))?.unwrap();
+    let slow = pages.try_submit(request(2), task(2))?.unwrap();
+    assert!(pages.try_submit(request(3), task(3))?.is_none());
     assert_eq!(pages.stats().reserved_bytes, 12);
     drop(cancel);
-    let raised = pages.try_submit(request(1), task(1)).unwrap();
+    let raised = pages.try_submit(request(1), task(1))?.unwrap();
     raised.promote(9);
-    let cell = cells.try_submit(request(3), task(3)).unwrap();
-    assert!(cells.try_submit(request(2), task(4)).is_none());
+    let cell = cells.try_submit(request(3), task(3))?.unwrap();
+    assert!(cells.try_submit(request(2), task(4))?.is_none());
     release.send(())?;
     take(block)?;
     assert_eq!((take(slow)?, take(cell)?, take(raised)?), (2, 3, 1));
     assert_eq!(order.try_iter().collect::<Vec<_>>(), [1, 3, 2]);
     assert_eq!(pages.stats().cancelled, 1);
     assert_eq!(pages.stats().rejected, 1);
-    assert_eq!(pages.stats().outstanding, 0);
+    wait_for(|| pages.stats().outstanding == 0);
     Ok(())
 }
 
@@ -70,11 +70,12 @@ fn failure_and_worker_panic_are_delivered_without_losing_the_worker() -> Result<
         let path = path.clone();
         lane.try_submit(request(1), move |ctx| ctx.read_range(&path, 1, offset, 4))
             .unwrap()
+            .unwrap()
     };
     assert!(take(read(1 << 24)).is_err());
     assert!(
         take(
-            lane.try_submit::<()>(request(1), |_| panic!("decode failed"))
+            lane.try_submit::<()>(request(1), |_| panic!("decode failed"))?
                 .unwrap()
         )
         .is_err()
@@ -100,7 +101,7 @@ fn age_eventually_beats_a_continuous_urgent_stream() -> Result<()> {
     let permit = Arc::new(Permit {
         quota,
         bytes: 0,
-        cancelled: AtomicBool::new(false),
+        settled: AtomicBool::new(false),
     });
     let make = |id, queued_at, priority| Job {
         receipt: IoReceipt {
@@ -121,4 +122,72 @@ fn age_eventually_beats_a_continuous_urgent_stream() -> Result<()> {
         }
     }
     anyhow::bail!("old work starved")
+}
+
+fn wait_for(mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < until, "IO worker timed out");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn impossible_request_fails_without_reserving_or_retrying() -> Result<()> {
+    let pool = IoPool::new(1, Trace::default())?;
+    for lane in [pool.lane("tiny", 4, 3), pool.lane("off", 0, 32)] {
+        assert!(lane.try_submit(request(1), |_| Ok(())).is_err());
+        assert_eq!(lane.stats(), IoStats::default());
+    }
+    Ok(())
+}
+
+#[test]
+fn discarding_an_unread_result_is_not_a_second_terminal_outcome() -> Result<()> {
+    let pool = IoPool::new(1, Trace::default())?;
+    let lane = pool.lane("test", 2, 8);
+    let ok = lane.try_submit(request(1), |_| Ok(()))?.unwrap();
+    let bad = lane
+        .try_submit::<()>(request(1), |_| anyhow::bail!("bad"))?
+        .unwrap();
+    wait_for(|| lane.stats().failed == 1);
+    assert_eq!(lane.stats().outstanding, 2);
+    drop((ok, bad));
+    wait_for(|| lane.stats().outstanding == 0);
+    let stats = lane.stats();
+    assert_eq!((stats.completed, stats.failed, stats.cancelled), (1, 1, 0));
+    Ok(())
+}
+
+#[test]
+fn cancellation_after_dispatch_holds_quota_until_the_reader_leaves() -> Result<()> {
+    let pool = IoPool::new(1, Trace::default())?;
+    let lane = pool.lane("test", 1, 4);
+    let (started, enter) = bounded(1);
+    let (exit, done) = bounded(1);
+    let read = lane
+        .try_submit(request(1), move |ctx| {
+            started.send(())?;
+            done.recv_timeout(Duration::from_secs(3))?;
+            assert!(ctx.cancelled());
+            ctx.account_read(2);
+            Ok(())
+        })?
+        .unwrap();
+    enter.recv_timeout(Duration::from_secs(3))?;
+    drop(read);
+    assert!(lane.try_submit(request(1), |_| Ok(()))?.is_none());
+    exit.send(())?;
+    wait_for(|| lane.stats().outstanding == 0);
+    let stats = lane.stats();
+    assert_eq!(
+        (
+            stats.completed,
+            stats.failed,
+            stats.cancelled,
+            stats.bytes_read
+        ),
+        (0, 0, 1, 2)
+    );
+    Ok(())
 }

@@ -48,7 +48,8 @@ impl<'a> IoContext<'a> {
         self.receipt.trace()
     }
     pub fn cancelled(&self) -> bool {
-        self.permit.cancelled.load(Ordering::Acquire)
+        // During the read only the consumer can have settled this permit.
+        self.permit.settled.load(Ordering::Acquire)
     }
     pub fn account_read(&mut self, bytes: u64) {
         self.bytes = self.bytes.saturating_add(bytes)
@@ -92,8 +93,8 @@ impl<'a> IoContext<'a> {
         Ok(data)
     }
 
-    pub(super) fn record_result<T>(&self, value: &Result<T>) {
-        let cancelled = self.cancelled();
+    pub(super) fn record_result<T>(&self, value: &Result<T>) -> bool {
+        let cancelled = !self.permit.settle();
         let trace = self.trace();
         let mut stats = self.permit.quota.stats.lock().unwrap();
         stats.bytes_read += self.bytes;
@@ -115,5 +116,6 @@ impl<'a> IoContext<'a> {
                 trace.mark("IOError", format!("{error:#}"), &[]);
             }
         }
+        !cancelled
     }
 }

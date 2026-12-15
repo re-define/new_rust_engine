@@ -120,7 +120,12 @@ impl Drop for Owner {
             std::mem::take(&mut q.jobs)
         };
         self.shared.wake.notify_all();
-        drop(abandoned);
+        for job in abandoned {
+            if job.permit.settle() {
+                job.permit.quota.stats.lock().unwrap().failed += 1;
+                job.receipt.trace().mark("IO", "Shutdown", &[]);
+            }
+        }
         for w in self.workers.drain(..) {
             // It is legal for an operation to own the last pool reference.
             if w.thread().id() != thread::current().id() {
@@ -150,7 +155,14 @@ struct Quota {
 struct Permit {
     quota: Arc<Quota>,
     bytes: u64,
-    cancelled: AtomicBool,
+    settled: AtomicBool,
+}
+impl Permit {
+    // Worker completion, shutdown and ticket drop race for exactly one
+    // terminal outcome. A finished result can still be discarded unread.
+    fn settle(&self) -> bool {
+        !self.settled.swap(true, Ordering::AcqRel)
+    }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -233,7 +245,10 @@ impl<T> Drop for IoTicket<T> {
         if self.consumed {
             return;
         }
-        self.permit.cancelled.store(true, Ordering::Release);
+        if !self.permit.settle() {
+            self.receipt.trace().mark("IO", "Discard", &[]);
+            return;
+        }
         self.permit.quota.stats.lock().unwrap().cancelled += 1;
         self.receipt.trace().mark("IO", "Cancel", &[]);
         if let Some(shared) = self.shared.upgrade() {
@@ -251,12 +266,21 @@ impl IoLane {
     pub fn stats(&self) -> IoStats {
         *self.quota.stats.lock().unwrap()
     }
-    /// None is backpressure. The caller retains demand and retries next tick.
+    /// Ok(None) is temporary backpressure. The caller retains demand and
+    /// retries next tick. Requests that can never fit fail synchronously.
     pub fn try_submit<T: Send + 'static>(
         &self,
         req: IoRequest,
         read: impl FnOnce(&mut IoContext<'_>) -> Result<T> + Send + 'static,
-    ) -> Option<IoTicket<T>> {
+    ) -> Result<Option<IoTicket<T>>> {
+        ensure!(
+            self.quota.max_requests > 0 && req.estimated_bytes <= self.quota.max_bytes,
+            "{} IO request ({} bytes) cannot fit lane limits ({} requests, {} bytes)",
+            self.quota.name,
+            req.estimated_bytes,
+            self.quota.max_requests,
+            self.quota.max_bytes
+        );
         let shared = &self.pool.0.shared;
         let mut q = shared.queue.lock().unwrap();
         {
@@ -266,7 +290,7 @@ impl IoLane {
                 || req.estimated_bytes > self.quota.max_bytes - stats.reserved_bytes
             {
                 stats.rejected += 1;
-                return None;
+                return Ok(None);
             }
             stats.outstanding += 1;
             stats.reserved_bytes += req.estimated_bytes;
@@ -275,7 +299,7 @@ impl IoLane {
         let permit = Arc::new(Permit {
             quota: self.quota.clone(),
             bytes: req.estimated_bytes,
-            cancelled: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
         });
         q.issued += 1;
         let receipt = IoReceipt {
@@ -288,8 +312,7 @@ impl IoLane {
         let operation = Box::new(move |ctx: &mut IoContext<'_>| {
             let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(ctx)))
                 .unwrap_or_else(|_| Err(anyhow!("IO operation panicked")));
-            ctx.record_result(&value);
-            if !ctx.cancelled() {
+            if ctx.record_result(&value) {
                 let _ = tx.try_send(value);
             }
         });
@@ -315,12 +338,12 @@ impl IoLane {
         });
         drop(q);
         shared.wake.notify_one();
-        Some(IoTicket {
+        Ok(Some(IoTicket {
             shared: Arc::downgrade(shared),
             permit,
             receipt,
             result,
             consumed: false,
-        })
+        }))
     }
 }

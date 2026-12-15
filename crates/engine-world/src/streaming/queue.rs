@@ -121,7 +121,7 @@ impl StreamQueue {
                 );
             }
             source.read_on(coord, detail, cold, Some(ctx))
-        });
+        })?;
         if let Some(ticket) = ticket {
             self.pending.insert(
                 coord,
