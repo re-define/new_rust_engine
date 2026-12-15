@@ -240,15 +240,7 @@ fn ecs_projection_replaces_cached_geometry_and_lights_without_aliasing() {
         replaced.instances().next().unwrap().geometry().mesh.id,
         other.id
     );
-    assert!(
-        replaced
-            .instances()
-            .next()
-            .unwrap()
-            .geometry()
-            .tags
-            .contains(EntityTags::CAST_SHADOW)
-    );
+    assert!(replaced.instances().next().unwrap().geometry().cast_shadow);
     assert!(!replaced.instances().next().unwrap().motion_valid());
     assert_eq!(replaced.light_entities, [id]);
     w.component_mut::<engine_world::VisibilityComponent>(id)
@@ -815,4 +807,87 @@ fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_
             .next()
             .is_none()
     );
+}
+
+#[test]
+fn static_mesh_and_cluster_handles_share_their_page_through_physics_activation()
+-> anyhow::Result<()> {
+    use engine_world::{ChunkBlueprint, ClusterGeometryComponent, GeometryMode};
+    let assets = AssetRegistry::new();
+    let mesh = assets.insert_named("static", primitives::unit_cube());
+    let mut w = World::new(Default::default(), 1)?;
+    let desc = EntitySpawnDesc {
+        tags: EntityTags::VISIBLE
+            | EntityTags::CAST_SHADOW
+            | EntityTags::STATIC_COLLIDER
+            | EntityTags::PHYSICS_CAPABLE,
+        physics_proxy: AssetId(84),
+        mesh: mesh.id,
+        ..Default::default()
+    };
+    w.register_chunk_blueprint(ChunkBlueprint {
+        shared_entities: vec![
+            desc.clone(),
+            EntitySpawnDesc {
+                tags: desc.tags | EntityTags::CLUSTER_LOD,
+                world_position: DVec3::X,
+                ..desc
+            },
+        ],
+        ..Default::default()
+    });
+    let mut cache = ExtractionCache::default();
+    w.update_streaming(DVec3::X * 1000.)?;
+    let first = w
+        .query::<engine_world::MeshComponent>()
+        .map(|(id, _)| id)
+        .find(|id| w.world_position(*id) == Some(DVec3::ZERO))
+        .unwrap();
+    w.insert_component(
+        first,
+        ClusterGeometryComponent {
+            mode: GeometryMode::Traditional,
+            ..Default::default()
+        },
+    );
+    let mut old = None;
+    for (f, x) in [1000., 1000., 400., 0., 1000.].into_iter().enumerate() {
+        w.update_streaming(DVec3::X * x)?;
+        let frame = cache.extract(
+            &w,
+            &assets,
+            SnapshotInput {
+                time: test_time(f as u64 + 1),
+                camera: test_camera(),
+                prev_view_proj: Mat4::IDENTITY,
+                entity_skin_slices: &SkinSlices::default(),
+                entity_prev_skin_slices: &SkinSlices::default(),
+                foliage_skin_base: None,
+                prev_foliage_skin_base: None,
+                skin_matrices: vec![],
+                selected_entity: None,
+            },
+        );
+        let scene = frame.scene;
+        assert_eq!(scene.instance_count(), 2);
+        for item in scene.instances() {
+            assert!(item.geometry().cast_shadow && !item.dynamic());
+            assert_eq!(item.geometry().mesh.id, mesh.id);
+            assert_eq!(
+                item.geometry().policy.mode,
+                if item.entity() == first {
+                    GeometryMode::Traditional
+                } else {
+                    GeometryMode::ClusterLod
+                }
+            );
+        }
+        if f >= 2 {
+            assert_eq!(cache.render_world.stats().shared, 1);
+            let page = |s: &RenderScene| s.instance_batches().next().unwrap().geometry.as_ptr();
+            assert_eq!(page(old.as_ref().unwrap()), page(&scene));
+        }
+        old = Some(scene);
+    }
+    Ok(())
 }

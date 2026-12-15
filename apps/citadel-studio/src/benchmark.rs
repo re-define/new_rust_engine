@@ -376,7 +376,6 @@ pub(super) fn run_benchmark(
     let last_stream = &last.gpu_stream;
     let last_rdg = &last.rdg;
     let last_skel_foliage = last.skeletal_foliage_entities;
-    let last_voxel_foliage = last.voxel_foliage_entities;
     if let Some(report) = memory {
         report.finish(first_frame + u64::from(frames))?;
         // The full walk happens once, after timing and GPU retirement.
@@ -637,11 +636,8 @@ pub(super) fn run_benchmark(
         last_stream.vsm_pool_used
     );
     println!(
-        "Nanite Skinning : 12-Bone Hierarchical Dual-Frame Foliage {} entities | Distant Foliage Parts {} (shared wind) | GPU Zero-Flatten Assemblies {} insts ({} shared part slots)",
-        last_skel_foliage,
-        last_voxel_foliage,
-        last_stream.assembly_instances_active,
-        last_stream.assembly_parts_shared,
+        "Nanite Skinning : 12-Bone Hierarchical Dual-Frame Foliage {} instances | GPU Zero-Flatten Assemblies {} insts ({} shared part slots)",
+        last_skel_foliage, last_stream.assembly_instances_active, last_stream.assembly_parts_shared,
     );
     println!(
         "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (up {}/f, hits {}, reqs {}/f, mipBias {:.2}) | NDAG v10 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, evicted {}, reqs {}/f, ioPend {}, VRAM {:.1}/{:.1} MiB)",

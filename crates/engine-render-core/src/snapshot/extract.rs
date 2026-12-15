@@ -15,9 +15,9 @@ pub(super) fn reuse_vec<T>(mut buffer: Vec<T>, needed: usize) -> Vec<T> {
 use engine_assets::MaterialKey;
 use engine_core::BlockId;
 use engine_world::{
-    AssemblyComponent, ClusterGeometryComponent, GeometryMode, MaterialComponent,
-    MaterialInstanceComponent, MeshComponent, ShadowComponent, SkeletonComponent, SkinComponent,
-    TextureOverrideComponent, TintComponent, VisibilityComponent,
+    AssemblyComponent, ClusterGeometryComponent, MaterialComponent, MaterialInstanceComponent,
+    MeshComponent, ShadowComponent, SkeletonComponent, SkinComponent, TextureOverrideComponent,
+    TintComponent, VisibilityComponent,
 };
 mod bindings;
 mod geometry;
@@ -98,7 +98,6 @@ impl ExtractionCache {
 struct StaticBlock {
     slot: u32,
     version: u64,
-    residency: ChunkResidency,
     used: bool,
     items: Arc<RenderColumns>,
     assets: Vec<Source>,
@@ -163,7 +162,7 @@ impl ExtractionCache {
         self.current_models.clear();
         let mut items = std::mem::take(&mut self.spare.items)
             .reuse(entity_skin_slices.keys().len() + self.display.len());
-        world.for_each_block(|bid, chunk_origin, residency, authored| {
+        world.for_each_block(|bid, chunk_origin, _, authored| {
             use engine_world::block_soa;
             let header = world.arena().header(bid);
             let start = items.len();
@@ -172,8 +171,7 @@ impl ExtractionCache {
                 && !affected
                 && !render.dirty.contains(&bid)
                 && let Some(block) = render.blocks.get_mut(&bid)
-                && (block.slot, block.version, block.residency)
-                    == (header.chunk_slot, header.version, residency)
+                && (block.slot, block.version) == (header.chunk_slot, header.version)
             {
                 block.used = true;
                 render.stats.shared += 1;
@@ -187,7 +185,7 @@ impl ExtractionCache {
             let mut cacheable = authored && !affected;
             let mut dependencies = Vec::new();
             for i in 0..block_soa::block_count(bytes) {
-                let mut row = block_soa::read_row(bytes, i);
+                let row = block_soa::read_row(bytes, i);
                 let binding = render.binding(row.id);
                 cacheable &= !row
                     .tags
@@ -205,13 +203,9 @@ impl ExtractionCache {
                     Source::Mesh(id) => (id, AssetId::INVALID),
                     Source::Assembly(id) => (AssetId::INVALID, id),
                 };
-                row.tags.insert(EntityTags::VISIBLE);
-                if binding.cast {
-                    row.tags.insert(EntityTags::CAST_SHADOW);
-                }
-                if binding.geometry.mode == GeometryMode::ClusterLod {
-                    row.tags.insert(EntityTags::CLUSTER_LOD);
-                }
+                let wind = row
+                    .tags
+                    .intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE);
                 let display = self.display.get(&row.id);
                 let (world_pos, rotation) = display.copied().unwrap_or_else(|| {
                     let pos = if header.chunk_slot == engine_world::world::PERSISTENT_CHUNK_SLOT {
@@ -227,10 +221,7 @@ impl ExtractionCache {
                     Vec3::ZERO,
                 );
                 const DYNAMIC_MASK: EntityTags = EntityTags(
-                    EntityTags::MOVABLE.0
-                        | EntityTags::PHYSICS_ACTIVE.0
-                        | EntityTags::DYNAMIC_BODY.0
-                        | EntityTags::KINEMATIC.0,
+                    EntityTags::MOVABLE.0 | EntityTags::DYNAMIC_BODY.0 | EntityTags::KINEMATIC.0,
                 );
                 let source = binding.pose_source.unwrap_or(row.id);
                 let skin = (source == row.id || world.is_alive(source))
@@ -269,8 +260,7 @@ impl ExtractionCache {
                     (off, prev_off, cnt)
                 } else if let Some(base) = foliage_skin_base
                     && local.has_joints
-                    && (row.tags.contains(EntityTags::WIND_ANIMATED)
-                        || row.tags.contains(EntityTags::VOXEL_FOLIAGE))
+                    && wind
                 {
                     let variant = foliage_wind_variant(world_pos);
                     let rel_off = (variant * FOLIAGE_BONE_COUNT) as u32;
@@ -300,8 +290,8 @@ impl ExtractionCache {
                     mesh: AssetHandle::new(mesh),
                     assembly: asm_id,
                     policy: binding.geometry,
-                    tags: row.tags,
-                    residency,
+                    cast_shadow: binding.cast,
+                    wind,
                 });
                 items.surfaces.push(RenderSurface {
                     material: binding.material,
@@ -345,7 +335,6 @@ impl ExtractionCache {
                     StaticBlock {
                         slot: header.chunk_slot,
                         version: header.version,
-                        residency,
                         used: true,
                         items: page,
                         assets: dependencies,

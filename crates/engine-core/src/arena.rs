@@ -177,6 +177,13 @@ impl WorldMemoryArena {
         // Any writer invalidates derived data, including transform/tag-only edits.
         let header = self.header_mut(id);
         header.version = header.version.wrapping_add(1);
+        self.block_metadata_mut(id)
+    }
+
+    /// Only for non-renderable simulation metadata. All edits to row identity,
+    /// transforms, visibility, motion or material state must use `block_bytes_mut`.
+    #[inline]
+    pub fn block_metadata_mut(&mut self, id: BlockId) -> &mut [u8; CHUNK_BLOCK_BYTES] {
         // SAFETY: Exclusive borrow of arena.
         unsafe { &mut *(self.block_ptr(id) as *mut [u8; CHUNK_BLOCK_BYTES]) }
     }

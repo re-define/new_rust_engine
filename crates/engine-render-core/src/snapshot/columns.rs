@@ -10,8 +10,8 @@ pub struct RenderGeometry {
     pub mesh: AssetHandle<MeshAsset>,
     pub assembly: AssetId,
     pub policy: ClusterGeometryComponent,
-    pub tags: EntityTags,
-    pub residency: ChunkResidency,
+    pub cast_shadow: bool,
+    pub wind: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct RenderSurface {

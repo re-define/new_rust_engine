@@ -5,6 +5,22 @@ use crate::layout::{VIS_DIRECT_PRIM_BITS, VIS_INDEXED_PRIM_BITS};
 
 const _: () = assert!(GpuSceneCache::MAX_INSTANCES <= 1 << (30 - VIS_DIRECT_PRIM_BITS));
 
+/// Both mesh paths use the same caster policy, independent of CPU activity.
+fn draw_flags(cast: bool, radius: f32, static_wind: bool) -> u32 {
+    let mut flags = if static_wind {
+        INST_FLAG_VSM_STATIC_SKIN
+    } else {
+        0
+    };
+    if cast {
+        flags |= INST_FLAG_CAST_SHADOW_NEAR;
+        if radius >= FAR_SHADOW_MIN_RADIUS_M {
+            flags |= INST_FLAG_CAST_SHADOW_FAR;
+        }
+    }
+    flags
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum VisEncoding {
     // Reserve low slots for meshes that need 16-bit primitive IDs.
@@ -159,35 +175,19 @@ impl GpuSceneCache {
         type BatchData = (vk::Buffer, vk::IndexType, u32, Vec<usize>);
         let mut trad_groups = BTreeMap::<BatchKey, BatchData>::new();
         let mut skeletal_foliage_cnt = 0u32;
-        let mut voxel_foliage_cnt = 0u32;
         let mut dag_inst_cnt = 0u32;
         let mut asm_inst_cnt = 0u32;
         let mut max_bvh_depth = 1u32;
         let mut tri_sum = 0u64;
 
         for item in snapshot.scene.instances() {
-            let tags = item.geometry().tags;
-            let mut flags = 0u32;
-            if tags.intersects(EntityTags::VOXEL_FOLIAGE | EntityTags::WIND_ANIMATED) {
-                if tags.intersects(EntityTags::VOXEL_FOLIAGE | EntityTags::HLOD_PROXY) {
-                    voxel_foliage_cnt += 1;
-                } else {
-                    skeletal_foliage_cnt += 1;
-                }
-                if !item.dynamic() {
-                    flags |= INST_FLAG_VSM_STATIC_SKIN;
-                }
-            }
-            let is_proxy = tags.contains(EntityTags::HLOD_PROXY);
-            let cast_shadow = tags.contains(EntityTags::CAST_SHADOW);
-            if cast_shadow {
-                flags |= INST_FLAG_CAST_SHADOW_NEAR;
-            }
-            let far_shadow_caster =
-                cast_shadow && (is_proxy || item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M);
-            if far_shadow_caster {
-                flags |= INST_FLAG_CAST_SHADOW_FAR;
-            }
+            let geometry = item.geometry();
+            skeletal_foliage_cnt += u32::from(geometry.wind);
+            let flags = draw_flags(
+                geometry.cast_shadow,
+                item.bounds().radius,
+                geometry.wind && !item.dynamic(),
+            );
 
             if item.geometry().assembly.is_valid() {
                 let Some(assembly) =
@@ -249,8 +249,8 @@ impl GpuSceneCache {
                     .entry((
                         VisEncoding::for_indices(mesh.index_count),
                         item.geometry().mesh.id,
-                        cast_shadow,
-                        far_shadow_caster,
+                        geometry.cast_shadow,
+                        flags & INST_FLAG_CAST_SHADOW_FAR != 0,
                     ))
                     .or_insert_with(|| {
                         (
@@ -411,7 +411,6 @@ impl GpuSceneCache {
         self.active_dag_instance_count = dag_inst_cnt;
         self.active_assembly_instance_count = asm_inst_cnt;
         self.active_skeletal_foliage_count = skeletal_foliage_cnt;
-        self.active_voxel_foliage_count = voxel_foliage_cnt;
         self.max_scene_bvh_depth = max_bvh_depth.max(1);
         self.dirty_patch_count = dirty_patches.len() as u32;
 

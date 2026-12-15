@@ -374,7 +374,7 @@ pub(super) fn run_video_capture(
         if f % 45 == 0 || f + 1 == total_frames {
             let st = engine.world.last_streaming_stats;
             println!(
-                "Frame {:4}/{:4} ({:5.1}%) | {:05.2}h ({:<12}) | GT {:4.1} RT {:4.1} RHI {:4.1}ms | {:.2}M tris | Chunks A:{} D:{} P:{} U:{} | Ent {} (Skel:{} Vox:{})",
+                "Frame {:4}/{:4} ({:5.1}%) | {:05.2}h ({:<12}) | GT {:4.1} RT {:4.1} RHI {:4.1}ms | {:.2}M tris | Chunks A:{} D:{} P:{} U:{} | Ent {} (Wind:{})",
                 f + 1,
                 total_frames,
                 progress * 100.0,
@@ -390,7 +390,6 @@ pub(super) fn run_video_capture(
                 st.unloaded_blueprints,
                 st.total_entities,
                 outcome.metrics.skeletal_foliage_entities,
-                outcome.metrics.voxel_foliage_entities,
             );
         }
     }

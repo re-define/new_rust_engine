@@ -31,7 +31,6 @@ pub struct RenderThreadMetrics {
     pub height: u32,
     pub triangles_drawn: u64,
     pub skeletal_foliage_entities: u32,
-    pub voxel_foliage_entities: u32,
 }
 
 type FrameOutput = (RenderThreadMetrics, Option<Vec<u8>>);
@@ -380,7 +379,6 @@ fn execute_render_frame(
             height: gpu_scene.targets.height,
             triangles_drawn: gpu_scene.total_triangles_drawn,
             skeletal_foliage_entities: gpu_scene.active_skeletal_foliage_count,
-            voxel_foliage_entities: gpu_scene.active_voxel_foliage_count,
         },
         rgba,
     ))

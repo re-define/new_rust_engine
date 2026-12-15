@@ -17,7 +17,7 @@ use engine_assets::{
     AssetRegistry, MaterialAsset, MeshAsset, NaniteAssemblyAsset, TextureUsage,
     is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
-use engine_core::{AssetHandle, AssetId, EntityTags};
+use engine_core::{AssetHandle, AssetId};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, VulkanDevice,
@@ -182,7 +182,6 @@ pub struct GpuSceneCache {
     pub draw_batches: Vec<DrawBatch>,
     pub active_instance_count: u32,
     pub active_skeletal_foliage_count: u32,
-    pub active_voxel_foliage_count: u32,
     pub active_light_count: u32,
     pub total_triangles_drawn: u64,
 }
@@ -559,7 +558,6 @@ impl GpuSceneCache {
             draw_batches: Vec::new(),
             active_instance_count: 0,
             active_skeletal_foliage_count: 0,
-            active_voxel_foliage_count: 0,
             active_light_count: 0,
             total_triangles_drawn: 0,
         })

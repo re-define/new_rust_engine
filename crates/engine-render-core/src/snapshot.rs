@@ -6,7 +6,7 @@ use engine_assets::{
 };
 pub use engine_assets::{GpuSkinVertex, GpuVertex, pack_oct_normal_snorm16x2, pack_skin_vertex};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
-use engine_world::{ChunkResidency, LightKind, World};
+use engine_world::{LightKind, World};
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 

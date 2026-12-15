@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::Result;
 use engine_assets::{AssetRegistry, MeshAsset, NaniteAssemblyAsset};
-use engine_core::{AssetHandle, AssetId, EntityTags};
+use engine_core::{AssetHandle, AssetId};
 use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*, vk};
 use glam::Mat4;
 use std::{
@@ -83,7 +83,7 @@ impl RayScene {
             placements.push((id, model));
         };
         for item in snapshot.scene.instances() {
-            if !item.geometry().tags.contains(EntityTags::CAST_SHADOW) {
+            if !item.geometry().cast_shadow {
                 continue;
             }
             let model = item.model_at(snapshot.camera.world_pos);
@@ -108,10 +108,7 @@ impl RayScene {
                     }
                 }
             } else if item.skin().count > 0
-                && !item
-                    .geometry()
-                    .tags
-                    .intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
+                && !item.geometry().wind
                 && item.skin().offset as usize + item.skin().count as usize
                     <= snapshot
                         .scene

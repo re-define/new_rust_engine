@@ -186,7 +186,7 @@ impl World {
             if !matches!(owner, AUTHORED | SHARED) {
                 continue;
             }
-            let bytes = self.spatial.arena.block_bytes_mut(bid);
+            let bytes = self.spatial.arena.block_metadata_mut(bid);
             for (&id, &tags) in block_soa::ids(bytes).iter().zip(block_soa::tags(bytes)) {
                 self.components
                     .set_active(&mut self.registry.locations[id.index as usize], active);
@@ -201,13 +201,6 @@ impl World {
                 }
             }
             for tags in block_soa::tags_mut(bytes) {
-                if owner == SHARED {
-                    if desired == ChunkResidency::ProxyOnly {
-                        tags.insert(EntityTags::HLOD_PROXY);
-                    } else {
-                        tags.remove(EntityTags::HLOD_PROXY);
-                    }
-                }
                 apply_residency_tags(tags, active);
             }
         }
@@ -295,7 +288,7 @@ impl World {
             return false;
         }
         d.tags.insert(EntityTags::SPATIALLY_LOADED);
-        if desired == ChunkResidency::ProxyOnly {
+        if slot.0 == Layer::Proxy {
             d.tags.insert(EntityTags::HLOD_PROXY);
         }
         apply_residency_tags(&mut d.tags, desired == ChunkResidency::ActiveSim);
