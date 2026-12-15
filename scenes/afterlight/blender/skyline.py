@@ -3,9 +3,10 @@
 from math import cos, pi, sin, tau
 from random import Random
 
+from mathutils import Vector
+
 from architecture import rooftop
 from geometry import Mesh, frame
-from mathutils import Vector
 
 UP = Vector((0, 0, 1))
 

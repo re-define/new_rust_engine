@@ -3,9 +3,10 @@
 from math import cos, pi, sin, sqrt, tau
 from random import Random
 
+from mathutils import Vector
+
 from garden import Z, polar
 from geometry import Mesh
-from mathutils import Vector
 
 FRONT = Vector((0, -1, 0))
 

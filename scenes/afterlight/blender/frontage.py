@@ -2,8 +2,9 @@
 
 from math import cos, pi, sin, tau
 
-from geometry import Mesh, frame
 from mathutils import Vector
+
+from geometry import Mesh, frame
 
 
 def extractor(lib):

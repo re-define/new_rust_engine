@@ -22,8 +22,8 @@
 //!      `ndf_alpha` (`Color.A`) + `coverage` + AO + UV into 16B `GpuVoxelCell` and `ReverseBrickBits`
 //!      into 48B `GpuVoxelBrick`!
 //! 4. **UE `NaniteEncodeSkinning`**:
-//!    - Computes per-cluster `ClusterBoneInfluences` / `VoxelBoneInfluences` (exact-sum quantized via
-//!      `quantize_weights_u8`), per-brick dominant `bone_index` (across all 12 foliage bones), AND
+//!    - Computes per-cluster `ClusterBoneInfluences` / `VoxelBoneInfluences` (exact-sum top four
+//!      for voxels), per-brick dominant `bone_index` (across all 12 foliage bones), AND
 //!      exact local AABB `(box_center, box_extent)` + BVH subtree `bone_mask` for GPU `SkinClusterBounds`!
 
 mod projection;
@@ -356,9 +356,13 @@ impl TempCluster {
     }
 }
 
-/// Exact UE `NaniteEncodeSkinning.cpp::CalculateInfluences` for a triangle cluster:
-/// collects all distinct bones influencing vertices in `tris`, computes total bone weights,
-/// quantizes top weights via `quantize_weights_u8`, and builds both `bone_influences` and `bone_mask`.
+/// Assign equal votes a stable order before truncation, quantization and page checksums.
+fn rank_influences(pairs: &mut [(u32, f32)]) {
+    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+}
+
+/// Keep nonzero influence entries for the cluster bounds pass. Each triangle weight
+/// is rounded independently, unlike the four normalized weights for voxel skinning.
 fn compute_tri_cluster_bone_influences(mesh: &MeshAsset, tris: &[[u32; 3]]) -> (Vec<u32>, u32) {
     if mesh.joints.len() != mesh.positions.len() || mesh.weights.len() != mesh.positions.len() {
         return (Vec::new(), 0);
@@ -380,7 +384,7 @@ fn compute_tri_cluster_bone_influences(mesh: &MeshAsset, tris: &[[u32; 3]]) -> (
         return (Vec::new(), 0);
     }
     let mut pairs: Vec<(u32, f32)> = bone_totals.into_iter().collect();
-    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    rank_influences(&mut pairs);
     pairs.truncate(MAX_CLUSTER_BONE_INFLUENCES);
 
     let mut mask = 0u32;
@@ -414,7 +418,7 @@ fn compute_voxel_cluster_bone_influences(voxels: &[DagVoxel]) -> (Vec<u32>, u32)
     if pairs.is_empty() {
         return (Vec::new(), 0);
     }
-    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    rank_influences(&mut pairs);
     let mut mask = 0u32;
     for &(b, _) in &pairs {
         if b < 32 {
@@ -2530,6 +2534,27 @@ mod tests {
     use super::*;
     use crate::foliage::FOLIAGE_BONE_COUNT;
     use crate::primitives;
+
+    #[test]
+    fn tied_influences_have_a_stable_cut_and_page_order() {
+        let mut mesh = primitives::unit_cube();
+        mesh.joints = vec![[0; 4]; mesh.positions.len()];
+        mesh.weights = vec![[0.; 4]; mesh.positions.len()];
+        // All 18 joints contribute equally. Encounter the highest IDs first.
+        for vertex in 0..6 {
+            let top = 17 - vertex as u16 * 3;
+            mesh.joints[vertex] = [top, top - 1, top - 2, 0];
+            mesh.weights[vertex] = [1. / 3., 1. / 3., 1. / 3., 0.];
+        }
+        for triangles in [[[0, 1, 2], [3, 4, 5]], [[5, 4, 3], [2, 1, 0]]] {
+            let (packed, mask) = compute_tri_cluster_bone_influences(&mesh, &triangles);
+            assert_eq!(mask, 0xfff);
+            assert_eq!(
+                packed,
+                (0..12u32).map(|bone| (bone << 8) | 21).collect::<Vec<_>>()
+            );
+        }
+    }
 
     #[test]
     fn qem_reconnects_static_export_noise_without_welding_discontinuities() {

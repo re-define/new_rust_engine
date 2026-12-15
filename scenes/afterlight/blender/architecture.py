@@ -3,8 +3,9 @@
 from math import cos, pi, sin, tau
 from random import Random
 
-from geometry import Mesh, frame
 from mathutils import Vector
+
+from geometry import Mesh, frame
 
 Z = (0, 0, 1)
 

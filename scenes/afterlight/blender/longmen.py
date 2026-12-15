@@ -3,8 +3,9 @@
 from functools import lru_cache
 from math import cos, pi, sin, sqrt, tau
 
-from geometry import Mesh, frame
 from mathutils import Vector
+
+from geometry import Mesh, frame
 
 Z = Vector((0, 0, 1))
 ROOF = 115.0

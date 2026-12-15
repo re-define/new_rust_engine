@@ -3,9 +3,10 @@
 from math import cos, pi, sin
 from random import Random
 
+from mathutils import Vector
+
 import countertop
 from geometry import Mesh, frame
-from mathutils import Vector
 
 Z = (0, 0, 1)
 

@@ -67,7 +67,11 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         }
         let mut joint_parts = 0;
         let mut work: Vec<(std::sync::Arc<MeshAsset>, bool)> = Vec::new();
-        for (_, mesh) in engine.assets.iter::<MeshAsset>() {
+        // Identical geometry may have several material/mesh names. Choose the
+        // same representative for the inventory regardless of hash table order.
+        let mut meshes = engine.assets.iter::<MeshAsset>();
+        meshes.sort_unstable_by(|(_, a), (_, b)| a.name.cmp(&b.name));
+        for (_, mesh) in meshes {
             if !mesh.indices.is_empty() {
                 ClusterTemplate::load(&mesh, Some(&baked_dir))?;
                 if let Some(parts) = ClusterTemplate::rigid_parts(&mesh, Some(&baked_dir))? {

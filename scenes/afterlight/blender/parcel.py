@@ -11,9 +11,10 @@ from contextlib import contextmanager
 from math import acos, atan2, cos, pi, sin, tau
 
 import bpy
+from mathutils import Quaternion, Vector
+
 from district import PARKS
 from geometry import Mesh
-from mathutils import Quaternion, Vector
 
 # X, depth and height in the mechanical rest pose. Both shin and thigh
 # lengths are 292 mm. The ankle is 66 mm above the sole.
@@ -338,7 +339,7 @@ def animate(lib, armature, names):
                     f.extend((q.x, q.y, q.z, q.w))
                 data.write(struct.pack("<" + "f" * len(f), *f))
     for file, doc in [("bank.json", manifest), ("character-profile.json", profile)]:
-        (root / file).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf8")
+        (root / file).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf8", newline="\n")
     for i in range(PERIOD + 1):
         hip, angles = sample(i / PERIOD, SPAN)
         for name in names:

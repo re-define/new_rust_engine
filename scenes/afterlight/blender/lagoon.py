@@ -3,9 +3,10 @@
 from math import atan, cos, pi, sin, tau
 from random import Random
 
+from mathutils import Vector
+
 from garden import Z, blade, bough, polar
 from geometry import Mesh, frame
-from mathutils import Vector
 
 
 def willow(lib):
@@ -36,9 +37,7 @@ def willow(lib):
         )
         origin = trunk(0.344 + 0.0577 * k)
         center = origin + axis * (2.1 - 0.073 * k) + Z * rng.uniform(1.029, 2.17)
-        path = [
-            origin.lerp(center, t / 11) + Z * sin(pi * t / 11) * 0.62 for t in range(12)
-        ]
+        path = [origin.lerp(center, t / 11) + Z * sin(pi * t / 11) * 0.62 for t in range(12)]
         bough(m, path, [0.163 - i * 0.01 for i in range(12)], 24)
         for b in range(4):
             a = k * 2.4 + (b - 1.5) * 0.627
@@ -46,16 +45,13 @@ def willow(lib):
             lateral = Z.cross(side)
             start = path[6 + b]
             end = center + side * (1.85 - 0.067 * k) + Z * rng.uniform(0.61, 1.13)
-            twig = [
-                start.lerp(end, t / 13) + Z * sin(pi * t / 13) * 0.546
-                for t in range(14)
-            ]
+            twig = [start.lerp(end, t / 13) + Z * sin(pi * t / 13) * 0.546 for t in range(14)]
             m.tube("Bark", twig, [0.072 - i * 0.0046 for i in range(14)], 9)
             for j in range(7):
                 stem = twig[6 + j]
-                lean = lateral * (
-                    0.52 * (j % 2 - 0.5) + rng.uniform(-0.14, 0.14)
-                ) + side * rng.uniform(0.17, 0.82)
+                lean = lateral * (0.52 * (j % 2 - 0.5) + rng.uniform(-0.14, 0.14)) + side * rng.uniform(
+                    0.17, 0.82
+                )
                 length = rng.uniform(1.1, min(stem.z - 0.4, 4.11))
 
                 def strand(t, stem=stem, lean=lean, length=length, side=side):
@@ -77,9 +73,7 @@ def willow(lib):
                     d = polar(a + (-1 if i % 2 else 1) * rng.uniform(0.6, 1.85))
                     span = Z.cross(d) * rng.uniform(0.021, 0.047)
                     delta = d * rng.uniform(0.129, 0.237) - Z * rng.uniform(0.112, 0.28)
-                    color = rng.choices(
-                        ["Moss", "GoldLeaf", "Willow"], [0.29, 0.16 * t, 0.71]
-                    )[0]
+                    color = rng.choices(["Moss", "GoldLeaf", "Willow"], [0.29, 0.16 * t, 0.71])[0]
                     blade(m, color, strand(t), delta, span, 0.06, 0.035, 5, 0.51)
     lib.model("lagoon", m)
 
@@ -98,9 +92,7 @@ def lotus(lib):
             v = polar(a)
             m.push(
                 [
-                    p
-                    + v * (r * f)
-                    + Z * ((0.024 + 0.009 * cos(7 * a)) * f**2 + 0.007 * (j % 2))
+                    p + v * (r * f) + Z * ((0.024 + 0.009 * cos(7 * a)) * f**2 + 0.007 * (j % 2))
                     for f in [0.4, 0.85, 1]
                 ]
             )
@@ -129,10 +121,7 @@ def lotus(lib):
                 t = a / 12
                 curve = sin(pi * t)
                 along = (0.265 - 0.216 * f) * opening * t + (0.025 + 0.05 * f) * curve
-                rise = (
-                    height * (0.83 * t + 0.17 * t * t)
-                    - 0.095 * opening * (1 - f) * t**4
-                )
+                rise = height * (0.83 * t + 0.17 * t * t) - 0.095 * opening * (1 - f) * t**4
                 for b in range(9):
                     w = (b - 4) * 0.25
                     arch = curve * (0.031 * w**2 + 0.003 * cos(3 * pi * w))
@@ -147,16 +136,10 @@ def lotus(lib):
                         mat = "LotusGlow"
                     m.face(mat, (q, q + 9, q + 10, q + 1), True)
         heart = o + Z * 0.119
-        m.profile(
-            "Apricot", heart, Z, [(-0.11, 0.023), (-0.014, 0.051), (0.026, 0.054)], 24
-        )
+        m.profile("Apricot", heart, Z, [(-0.11, 0.023), (-0.014, 0.051), (0.026, 0.054)], 24)
         for k in range(36):
             d = polar(k * 2.4)
-            anther = (
-                heart
-                + d * (0.066 + 0.011 * sin(k))
-                + Z * (0.026 + 0.019 * sin(4.27 * k))
-            )
+            anther = heart + d * (0.066 + 0.011 * sin(k)) + Z * (0.026 + 0.019 * sin(4.27 * k))
             m.rod(
                 "Apricot",
                 heart - Z * 0.076 + d * 0.028,
@@ -171,9 +154,7 @@ def lotus(lib):
             v = polar(2.4 * k) * (0.012 * k**0.5) + Z * 0.027
             m.ball("GoldLeaf", heart + v, 0.0053, 6, 4)
     lib.model("lagoon", m)
-    lib.group("FloatingLotus").add("LotusShoal").lamp(
-        (0, 0, 0.532), "ffa790", 1.85, 2.46, 0.211
-    )
+    lib.group("FloatingLotus").add("LotusShoal").lamp((0, 0, 0.532), "ffa790", 1.85, 2.46, 0.211)
 
 
 def basin(lib):
@@ -353,9 +334,7 @@ def pavilion(lib):
                 (
                     span,
                     span * 0.41421356 * u,
-                    height
-                    + depth * (0.51 * t + 0.49 * t * t)
-                    + 0.698 * u * u * (1 - t) ** 2,
+                    height + depth * (0.51 * t + 0.49 * t * t) + 0.698 * u * u * (1 - t) ** 2,
                 )
             )
 
@@ -434,12 +413,7 @@ def pavilion(lib):
 
 def plant(lib):
     rng = Random(8040)
-    g = (
-        lib.group("TidePark")
-        .add("ReflectionPool")
-        .add("Tide")
-        .add("LanternCourt", (0, 0, 0.865))
-    )
+    g = lib.group("TidePark").add("ReflectionPool").add("Tide").add("LanternCourt", (0, 0, 0.865))
     for i in range(4):
         g.add("MoonBridge", (0, 0, 0), 90 * i)
         vec = polar(i * pi / 2 - pi / 2)

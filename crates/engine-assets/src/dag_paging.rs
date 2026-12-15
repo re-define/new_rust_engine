@@ -954,6 +954,13 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
         // Projected cut fitting and authored AO. Binary layout is unchanged.
         mix(b"voxel-projection-v2");
     }
+    if !mesh.joints.is_empty()
+        && mesh.joints.len() == mesh.positions.len()
+        && mesh.weights.len() == mesh.positions.len()
+    {
+        // Old skin pages could order tied influences differently on each cold bake.
+        mix(b"skin-influence-order-v1");
+    }
     mix(&mesh.flags.0.to_le_bytes());
     mix(&(mesh.positions.len() as u64).to_le_bytes());
     mix(&(mesh.normals.len() as u64).to_le_bytes());

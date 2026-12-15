@@ -4,8 +4,9 @@ from itertools import pairwise
 from math import cos, pi, sin, tau
 from random import Random
 
-from geometry import Mesh, frame
 from mathutils import Vector
+
+from geometry import Mesh, frame
 
 Z = Vector((0, 0, 1))
 
@@ -61,9 +62,7 @@ def palm(lib):
         for k in range(12):
             side = polar(tau * (k + j * 0.5) / 12)
             p = trunk(0.91 + j * 0.018)
-            m.rod(
-                "Bark", p + side * 0.146, p + side * 0.255 + Z * 0.17, 0.078, 10, 0.036
-            )
+            m.rod("Bark", p + side * 0.146, p + side * 0.255 + Z * 0.17, 0.078, 10, 0.036)
     for b in range(25):
         t = b / 25
         angle = tau * b * 0.381966 + rng.uniform(-0.13, 0.13)
@@ -88,11 +87,7 @@ def palm(lib):
             spread = (0.25 + 0.36 * sin(pi * s) ** 0.45) * (1 - s**4)
             for sign in [-1, 1]:
                 start = frond(s + rng.uniform(-0.006, 0.006))
-                d = (
-                    (side * sign + along * (0.29 + 0.54 * s))
-                    * spread
-                    * rng.uniform(0.86, 1.14)
-                )
+                d = (side * sign + along * (0.29 + 0.54 * s)) * spread * rng.uniform(0.86, 1.14)
                 d += Z * rng.uniform(-0.12, 0.24)
                 v = (along - side * sign * 0.42) * rng.uniform(0.028, 0.046)
                 blade(
@@ -168,9 +163,7 @@ def maple(lib):
             p = center + axis * 0.056 * size
             dir0 = axis + Z * rng.uniform(-0.9, 0.42)
             across = Z.cross(axis)
-            col = rng.choices(
-                ["Vermilion", "Maple", "Tip"], weights=[0.47, 0.40, 0.13]
-            )[0]
+            col = rng.choices(["Vermilion", "Maple", "Tip"], weights=[0.47, 0.40, 0.13])[0]
             r = rng.uniform(0.105, 0.164) * size
             m.rod(col, center, p, size * 0.0021, 4, size * 0.00113, False)
             palmate(m, col, p, dir0.normalized(), across, r, sin(i * 2.4 + a))
@@ -213,17 +206,11 @@ def maple(lib):
         limb = branch(start, end, 0.115 - 0.04 * h, 0.045)
         for j in range(6):
             a1 = a + (j - 2.5) * 0.62
-            end2 = (
-                end + polar(a1) * rng.uniform(0.43, 1.42) + Z * rng.uniform(0.15, 0.97)
-            )
+            end2 = end + polar(a1) * rng.uniform(0.43, 1.42) + Z * rng.uniform(0.15, 0.97)
             branch(limb[14 + 2 * j], end2, 0.042, 0.015)
             for k in range(5):
                 a2 = a1 + rng.uniform(-1.65, 1.65)
-                end3 = (
-                    end2
-                    + polar(a2) * rng.uniform(0.22, 0.64)
-                    + Z * rng.uniform(-0.17, 0.49)
-                )
+                end3 = end2 + polar(a2) * rng.uniform(0.22, 0.64) + Z * rng.uniform(-0.17, 0.49)
                 twigs = branch(end2, end3, 0.017, 0.005)
                 for q in range(4):
                     spray(
@@ -242,11 +229,7 @@ def garden(lib):
         d = polar(a)
         root = d * rng.uniform(0.015, 0.29)
         upper = i / 32
-        tip = (
-            root
-            + d * rng.uniform(0.22, 0.72) * (1 - 0.6 * upper)
-            + Z * (0.15 + upper * 0.89)
-        )
+        tip = root + d * rng.uniform(0.22, 0.72) * (1 - 0.6 * upper) + Z * (0.15 + upper * 0.89)
         m.rod("Moss", root, tip, 0.012, 9, 0.008)
         delta = d * rng.uniform(0.38, 0.74) + Z * (0.1 + 0.62 * upper)
         blade(

@@ -6,9 +6,10 @@ from math import radians
 from pathlib import Path
 
 import bpy
+from mathutils import Vector
+
 import surfaces
 import tour
-from mathutils import Vector
 
 
 def vec(values):

@@ -3,9 +3,10 @@
 from math import cos, pi, sin, sqrt, tau
 from random import Random
 
+from mathutils import Vector
+
 from garden import Z
 from geometry import Mesh, frame
-from mathutils import Vector
 
 
 def radial(a, r, z):
