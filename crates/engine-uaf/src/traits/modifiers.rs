@@ -9,7 +9,8 @@ impl FootIkTrait {
     pub(crate) fn update_locks(ctx: &UafEvalContext, inst: &mut UafInstance, planted: [bool; 2]) {
         for (foot_i, is_planted) in planted.into_iter().enumerate() {
             if is_planted {
-                inst.foot_lock_world[foot_i].get_or_insert(ctx.world_pos);
+                // Capture the ankle position after FK, once the displayed pose
+                // is known. The actor origin continues to move during stance.
                 inst.foot_lock_blend[foot_i] =
                     (inst.foot_lock_blend[foot_i] + ctx.dt * 12.0).min(1.0);
             } else {
@@ -58,13 +59,8 @@ impl FootIkTrait {
         let [r_thigh, r_knee, l_thigh, l_knee] = ctx.bank.leg_ik_bones;
         let leg_pairs = [(0usize, r_thigh, r_knee), (1usize, l_thigh, l_knee)];
 
+        let total_adjust = (crouch - ground_off * 0.65).clamp(-0.22, 0.28);
         for (foot_i, thigh_opt, knee_opt) in leg_pairs {
-            let lock_w = inst.foot_lock_blend[foot_i];
-            let lock_drift = inst.foot_lock_world[foot_i]
-                .map(|anchor| ((anchor - ctx.world_pos).length() as f32).min(0.22) * 0.35)
-                .unwrap_or(0.0);
-            let total_adjust =
-                (crouch - ground_off * 0.65 + lock_drift * lock_w).clamp(-0.22, 0.28);
             if total_adjust.abs() > 0.005 {
                 let [upper_len, lower_len] = ctx.leg_bone_lengths[foot_i];
                 let (d_thigh, d_knee) =

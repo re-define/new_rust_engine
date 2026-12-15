@@ -163,6 +163,10 @@ impl PoseWorker {
         if resized {
             inst.history.clear();
         }
+        if resized || task.reset {
+            inst.foot_lock_world = [None; 2];
+            inst.foot_lock_blend = [0.; 2];
+        }
         let was_hit = inst.graph.hit_weight > 0.;
         let changed = task.stack.update(&task.ctx, inst);
         // A one-shot refresh must not change the configured interval:
@@ -214,6 +218,17 @@ impl PoseWorker {
             (Some(action), Some(rig)) => {
                 let weights = task.ctx.bank.graph.contact_weights(action);
                 rig.solve(global, action, weights)
+            }
+            (None, Some(rig)) if inst.foot_lock_blend != [0.; 2] => {
+                rig.plant_feet(
+                    global,
+                    task.ctx.world_pos,
+                    task.ctx.mesh_to_world,
+                    task.ctx.world_rot * glam::Vec3::Z,
+                    &mut inst.foot_lock_world,
+                    inst.foot_lock_blend,
+                );
+                Default::default()
             }
             _ => Default::default(),
         };

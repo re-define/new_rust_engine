@@ -614,6 +614,55 @@ fn uniform_masks_cull_only_fully_hidden_inputs_and_preserve_fractional_weight() 
 }
 
 #[test]
+fn authored_cycles_wrap_footsteps_and_skew_travel_without_a_pose_cut() {
+    let dir = crate::test_motion::directory();
+    let path = dir.path().join("bank.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["clips"][0]["looped"] = true.into();
+    std::fs::write(path, doc.to_string()).unwrap();
+    let mut bank = MotionBank::load_from_dir(dir.path()).unwrap();
+    let stack = TraitStack::default();
+    let clip = bank.clips()[0].0.clone();
+    let last = clip.end - 1;
+    bank.set_evaluation_graph(
+        br#"{"root":"walk","nodes":[
+            {"id":"walk","op":"motion_match","footsteps":["right","left"]}
+        ]}"#,
+    )
+    .unwrap();
+    bank.poses[last].planted = [false, false];
+    bank.poses[clip.start].planted = [true, false];
+    bank.poses[clip.start + 1].planted = [false, true];
+    bank.poses[clip.start + 2].planted = [false, false];
+    let mut ctx = context(&bank);
+    ctx.dt = 2.5 / bank.fps;
+    let mut a = actor(&bank, 1);
+    a.desired_clip_range = Some(clip.clone());
+    stack.update(&ctx, &mut a);
+    a.current_sample = last;
+    a.sample_fraction = 0.25;
+    stack.update(&ctx, &mut a);
+    assert_eq!(a.current_sample, clip.start + 1);
+    assert!((a.sample_fraction - 0.75).abs() < 1e-5);
+    assert_eq!(a.notifies().len(), 2);
+    for (e, (name, t)) in a.notifies().iter().zip([("right", 0.3), ("left", 0.7)]) {
+        assert_eq!(e.name.as_ref(), name);
+        assert!((e.fraction - t).abs() < 1e-5);
+    }
+    let steps = clip.len() * 2 + 5;
+    let expected = bank.poses[clip]
+        .iter()
+        .cycle()
+        .skip(last)
+        .take(steps)
+        .map(|p| p.ground_velocity / bank.fps)
+        .sum::<glam::Vec2>();
+    let travel = bank.remaining_authored_travel(last, steps as f32 / bank.fps, Quat::IDENTITY);
+    assert!(glam::Vec2::new(travel.x, travel.z).abs_diff_eq(expected, 0.0001));
+}
+
+#[test]
 fn contacts_crossed_during_a_skipped_pose_keep_subframe_order_and_mirror() {
     let mut bank = bank();
     let stack = TraitStack::default();

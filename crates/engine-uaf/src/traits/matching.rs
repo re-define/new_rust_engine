@@ -30,7 +30,13 @@ impl MotionMatchingTrait {
         let windows = bank.clips().iter().filter_map(|(clip, _)| {
             let lo = clip.start.max(start);
             let hi = clip.end.min(end);
-            (hi > lo).then(|| lo..hi.saturating_sub(36).max(lo + 1))
+            (hi > lo).then(|| {
+                if bank.is_looped(lo) {
+                    lo..hi
+                } else {
+                    lo..hi.saturating_sub(36).max(lo + 1)
+                }
+            })
         });
         let seed = (phase.abs() * 53.).round() as usize;
         let total = windows.clone().map(|window| window.len()).sum::<usize>();
@@ -116,6 +122,10 @@ impl MotionMatchingTrait {
             let next = inst.current_sample.saturating_add(whole);
             if next < clip.end {
                 inst.current_sample = next;
+            } else if bank.is_looped(inst.current_sample) {
+                // Keep sub-frame phase. A search cut at the end of every gait
+                // cycle can reverse a knee or place both feet below the floor.
+                inst.current_sample = clip.start + (next - clip.start) % clip.len();
             } else {
                 let target = style.as_ref().map_or(clip.start, |range| {
                     self.search(ctx, inst, Some(range), Some(inst.current_sample))

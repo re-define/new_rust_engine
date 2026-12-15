@@ -191,12 +191,22 @@ impl EvaluationGraph {
             let advance = inst.playback_frames(ctx);
             let crossed = (fraction + advance).floor() as usize;
             if crossed > 0 {
-                let end = ctx.bank.clip_range_of(from).end;
-                let last = from.saturating_add(crossed).min(end - 1);
+                let clip = ctx.bank.clip_range_of(from);
+                let to_end = clip.end - from;
+                let count = crossed.saturating_add(1);
+                let wrap = if ctx.bank.is_looped(from) {
+                    count.saturating_sub(to_end)
+                } else {
+                    0
+                };
+                let samples = ctx.bank.poses[from..clip.end]
+                    .iter()
+                    .take(count)
+                    .chain(ctx.bank.poses[clip].iter().cycle().take(wrap));
                 inst.program.clocks.footsteps(
                     &self.nodes[*i].name,
                     names,
-                    &ctx.bank.poses[from..=last],
+                    samples,
                     inst.mirrored,
                     fraction,
                     advance,
@@ -204,7 +214,14 @@ impl EvaluationGraph {
             }
         }
         inst.program.clocks.finish();
-        if signals.grounded && self.feet & active != 0 {
+        if signals.grounded
+            && playing
+            && self.feet & active != 0
+            && matches!(
+                inst.graph.state,
+                crate::AnimState::Idle | crate::AnimState::Walk | crate::AnimState::Run
+            )
+        {
             FootIkTrait::update_locks(ctx, inst, planted);
         } else {
             inst.foot_lock_world = [None; 2];

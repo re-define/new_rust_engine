@@ -226,25 +226,30 @@ impl Clocks {
         self.frames.clear();
         self.groups.clear();
     }
-    pub fn footsteps(
+    pub fn footsteps<'a>(
         &mut self,
         node: &Arc<str>,
         names: &[Arc<str>; 2],
-        poses: &[crate::motion_bank::MotionPose],
+        poses: impl Iterator<Item = &'a crate::motion_bank::MotionPose>,
         mirrored: bool,
         subframe: f32,
         advance: f32,
     ) {
         // The first pose is the previous sample. Never walk the skipped
         // portion between a search cut and its destination.
-        for (i, pair) in poses.windows(2).enumerate() {
+        let mut poses = poses;
+        let Some(mut prev) = poses.next() else {
+            return;
+        };
+        for (i, next) in poses.enumerate() {
             let t = ((i as f32 + 1. - subframe) / advance).clamp(0., 1.);
             for (foot, name) in names.iter().enumerate() {
                 let source = foot ^ usize::from(mirrored);
-                if !pair[0].planted[source] && pair[1].planted[source] {
+                if !prev.planted[source] && next.planted[source] {
                     self.emit(node, name, NotifyKind::Instant, t);
                 }
             }
+            prev = next;
         }
     }
     pub fn finish(&mut self) {

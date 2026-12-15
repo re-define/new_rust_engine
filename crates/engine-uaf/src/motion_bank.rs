@@ -179,6 +179,9 @@ type Point6 = [f32; 6];
 struct BankClipEntry {
     name: String,
     frames: usize,
+    /// Authored periodic locomotion, sampled on [start, end) without a duplicate endpoint.
+    #[serde(default)]
+    looped: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -233,6 +236,8 @@ pub struct MotionBank {
     pub bone_names: Vec<String>,
     clips: Vec<(Range<usize>, String)>,
     clip_by_sample: Vec<usize>,
+    /// Full-cycle root displacement, including the final sample's interval.
+    cycle_travel: Vec<Option<Vec2>>,
     style_ranges: HashMap<String, Range<usize>>,
     pub poses: Vec<MotionPose>,
     pub features: Vec<Feature24>,
@@ -282,7 +287,7 @@ impl MotionBank {
             .with_context(|| format!("read {}/bank.json", dir.display()))?;
         let manifest: BankManifest = serde_json::from_str(&bank_str)?;
         ensure!(
-            manifest.version == 1 && !manifest.bones.is_empty(),
+            manifest.version == 1 && !manifest.bones.is_empty() && manifest.fps > 0,
             "unsupported motion bank version {}",
             manifest.version
         );
@@ -293,12 +298,15 @@ impl MotionBank {
         let mut clips = Vec::with_capacity(manifest.clips.len());
         let mut offset = 0usize;
         for c in &manifest.clips {
-            let end = offset + c.frames;
+            ensure!(c.frames > 0, "empty motion clip {}", c.name);
+            let end = offset
+                .checked_add(c.frames)
+                .context("bank length overflow")?;
             clips.push((offset..end, c.name.clone()));
             offset = end;
         }
         ensure!(
-            data.len() == offset * width * 4,
+            offset.checked_mul(width * 4) == Some(data.len()),
             "poses.bin size mismatch: got {}, expected {}",
             data.len(),
             offset * width * 4
@@ -355,14 +363,16 @@ impl MotionBank {
         let inv_fps = 1.0 / fps.max(1.0);
         let mut cumulative_root_xz = vec![Vec2::ZERO; poses.len()];
         let mut valid_runway = vec![false; poses.len()];
-        for (r, _) in &clips {
+        let mut cycle_travel = Vec::with_capacity(clips.len());
+        for ((r, _), clip) in clips.iter().zip(&manifest.clips) {
             let mut acc = Vec2::ZERO;
             let safe_end = r.end.saturating_sub(36).max(r.start + 1);
             for idx in r.clone() {
                 cumulative_root_xz[idx] = acc;
                 acc += poses[idx].ground_velocity * inv_fps;
-                valid_runway[idx] = idx < safe_end;
+                valid_runway[idx] = clip.looped || idx < safe_end;
             }
+            cycle_travel.push(clip.looped.then_some(acc));
         }
         let mirror_table = MirrorBoneTable::from_bone_names(&manifest.bones);
         let upper_body_mask = BoneMask::from_substrings(
@@ -416,6 +426,7 @@ impl MotionBank {
         let mut bank = Self {
             graph,
             clip_by_sample: vec![0; poses.len()],
+            cycle_travel,
             style_ranges: HashMap::new(),
             fps,
             bone_names: manifest.bones,
@@ -470,9 +481,21 @@ impl MotionBank {
         let range = self.clip_range_of(sample_idx);
         let s = sample_idx.clamp(range.start, range.end.saturating_sub(1));
         let steps = (remaining_s.max(0.0) * self.fps).round() as usize;
-        let e = (s + steps).min(range.end.saturating_sub(1));
-        let delta_xz = self.cumulative_root_xz[e] - self.cumulative_root_xz[s];
+        let destination = (s - range.start).saturating_add(steps);
+        let end = if let Some(cycle) = self.cycle_travel[self.clip_by_sample[s]] {
+            let target = range.start + destination % range.len();
+            self.cumulative_root_xz[target] + cycle * (destination / range.len()) as f32
+        } else {
+            self.cumulative_root_xz[range.start + destination.min(range.len() - 1)]
+        };
+        let delta_xz = end - self.cumulative_root_xz[s];
         world_rot * Vec3::new(delta_xz.x, 0.0, delta_xz.y)
+    }
+
+    pub(crate) fn is_looped(&self, sample: usize) -> bool {
+        self.clip_by_sample
+            .get(sample)
+            .is_some_and(|&i| self.cycle_travel[i].is_some())
     }
 
     /// Find clip range owning `sample_idx`.

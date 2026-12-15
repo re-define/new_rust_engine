@@ -74,7 +74,7 @@ impl Limb {
         })
     }
 
-    fn solve(&self, global: &mut [Mat4], goal: &Goal) {
+    fn solve(&self, global: &mut [Mat4], target: Vec3, rotation: Quat, pole: Vec3) {
         let base = self.upper.point(global);
         let mid = self.lower.point(global);
         let end = self.tip.point(global);
@@ -83,7 +83,7 @@ impl Limb {
         if upper.min(lower) < 1e-4 {
             return;
         }
-        let delta = goal.target - base;
+        let delta = target - base;
         let Some(axis) = delta.try_normalize() else {
             return;
         };
@@ -92,8 +92,7 @@ impl Limb {
             .clamp((upper - lower).abs() + 0.0001, upper + lower - 0.0001);
         // Keep the authored bending plane. Use a pole for a straight arm or
         // knee, where projecting the middle joint alone is ill-conditioned.
-        let pole = goal
-            .pole
+        let pole = pole
             .reject_from_normalized(axis)
             .try_normalize()
             .unwrap_or_else(|| axis.any_orthonormal_vector());
@@ -117,7 +116,7 @@ impl Limb {
             .to_scale_rotation_translation()
             .1
             .normalize();
-        self.tip.rotate(global, goal.rotation * current.inverse());
+        self.tip.rotate(global, rotation * current.inverse());
     }
 }
 
@@ -176,6 +175,59 @@ impl FullBodyRig {
             spine,
             limbs,
         })
+    }
+
+    /// The anchor is the world-space FK ankle, not the Mover pivot. Preserve
+    /// the lift and sole angle from the authored pose. Only horizontal drift
+    /// is corrected here; terrain and recoil already adjust vertical reach.
+    pub(crate) fn plant_feet(
+        &self,
+        global: &mut [Mat4],
+        root: glam::DVec3,
+        mesh_to_world: Quat,
+        forward: Vec3,
+        anchors: &mut [Option<glam::DVec3>; 2],
+        weights: [f32; 2],
+    ) {
+        let inverse = mesh_to_world.inverse();
+        for (i, anchor) in anchors.iter_mut().enumerate() {
+            let Some(leg) = &self.limbs[2 + i] else {
+                continue;
+            };
+            let w = weights[i];
+            if w <= 0. {
+                *anchor = None;
+                continue;
+            }
+            let ankle = leg.tip.point(global);
+            let world = root + (mesh_to_world * ankle).as_dvec3();
+            let mut drift = (*anchor.get_or_insert(world) - world).as_vec3();
+            drift.y = 0.;
+            let distance = drift.length();
+            if distance < 0.0001 {
+                continue;
+            }
+            let knee = leg.lower.point(global);
+            let reach = knee.distance(ankle) + knee.distance(leg.upper.point(global));
+            // A cut, teleport or pivot can move the anchor outside the
+            // support region. Release progressively before rebasing it.
+            let ratio = distance / reach.max(0.001);
+            let weight = w * (2. - ratio * 8.).clamp(0., 1.);
+            if weight <= 0. {
+                *anchor = None;
+                continue;
+            }
+            let rotation = global[leg.tip.joint]
+                .to_scale_rotation_translation()
+                .1
+                .normalize();
+            leg.solve(
+                global,
+                ankle + inverse * drift * weight,
+                rotation,
+                inverse * forward,
+            );
+        }
     }
 
     /// Physical pose blending must respect high-priority hand and foot locks.
@@ -295,7 +347,7 @@ impl FullBodyRig {
         }
         for (i, (limb, goal)) in self.limbs.iter().zip(goals).enumerate() {
             if let (Some(limb), Some(g)) = (limb, goal) {
-                limb.solve(global, &g);
+                limb.solve(global, g.target, g.rotation, g.pole);
                 let surface = global[limb.tip.joint].transform_point3(g.offset) - g.padding;
                 report.after[i] = surface.distance(pose.targets[i]);
             }
@@ -307,6 +359,48 @@ impl FullBodyRig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foot_anchor_tracks_the_ankle_in_large_coordinates_and_releases_on_teleport() {
+        let skeleton = SkeletonAsset {
+            name: "leg".into(),
+            joint_names: ["hips", "thigh_r", "calf_r", "foot_r"]
+                .map(String::from)
+                .to_vec(),
+            parents: vec![None, Some(0), Some(1), Some(2)],
+            bind_local_transforms: vec![Mat4::IDENTITY; 4],
+            inverse_bind_matrices: vec![Mat4::IDENTITY; 4],
+        };
+        let rig = FullBodyRig::bind(&skeleton, Some(0), [Some(3), None]).unwrap();
+        let rest = [
+            Vec3::new(0., 0.8, 0.),
+            Vec3::new(0.1, 0.8, 0.),
+            Vec3::new(0.1, 0.5, 0.14),
+            Vec3::new(0.1, 0.2, 0.02),
+        ]
+        .map(Mat4::from_translation);
+        let root = glam::DVec3::new(50_000_000., 8., -1_000_000.);
+        let yaw = Quat::from_rotation_y(1.05);
+        let mut model = rest;
+        let mut anchors = [None; 2];
+        let solve = |m: &mut [Mat4], p, anchors: &mut _| {
+            rig.plant_feet(m, p, yaw, yaw * Vec3::Z, anchors, [1.; 2])
+        };
+        solve(&mut model, root, &mut anchors);
+        let initial = anchors[0].unwrap();
+        assert_ne!(initial, root);
+        assert!(anchors[1].is_none());
+        let forward = root + glam::DVec3::new(0.035, 0., -0.011);
+        solve(&mut model, forward, &mut anchors);
+        assert!((forward + (yaw * position(&model[3])).as_dvec3()).distance(initial) < 0.0001);
+        assert!(model[3].x_axis.abs_diff_eq(rest[3].x_axis, 0.00001));
+        model = rest;
+        solve(&mut model, root + glam::DVec3::Y * 0.25, &mut anchors);
+        assert_eq!(rest, model);
+        solve(&mut model, root + glam::DVec3::X * 2., &mut anchors);
+        assert_eq!(rest, model);
+        assert!(anchors[0].is_none());
+    }
 
     #[test]
     fn missing_chains_are_inactive_and_unreachable_contacts_do_not_stretch_bones() {
