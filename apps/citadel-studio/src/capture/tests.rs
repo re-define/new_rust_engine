@@ -2,6 +2,7 @@ use super::*;
 
 mod blocks;
 mod continuity;
+mod dispatch;
 mod ndag;
 
 /// Keep simulation and skinning probes independent of the active art package.

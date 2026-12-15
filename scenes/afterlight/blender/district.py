@@ -2,6 +2,8 @@
 
 from random import Random
 
+PARKS = {(0, -2), (-3, 1), (2, 2), (-4, -3), (-7, 5), (6, -7), (7, 4)}
+
 
 def boulevard(lib):
     g = lib.group("Boulevard")
@@ -51,6 +53,7 @@ def boulevard(lib):
                 )
             for i in range(5):
                 g.add("GuidePost", (side * 5.62, y - 3 + i * 1.72, 0.16))
+                g.lamp((side * 5.66, y - 3 + i * 1.72, 0.95), "afeaff", 1.85, 3.5, 0.163, shadows=False)
     g.add("NightCab", (-3.418, -1.847, 0.011), -3)
     g.add("NightCab", (3.483, 15.6, 0.011), 179)
     lib.root.add("Boulevard")
@@ -96,7 +99,7 @@ def skyline(lib, size=12):
                     continue
                 neighborhood = choices[(mode + rng.choice([0, 0, 0, 1, -1])) % 4]
                 lib.root.add(neighborhood + "Walk", (x, y, 0), side * 90)
-            if (i, j) in {(0, -2), (-3, 1), (2, 2), (-4, -3), (-7, 5), (6, -7), (7, 4)}:
+            if (i, j) in PARKS:
                 lib.root.add("TidePark", (x, y, 0.16), rng.choice([0, 90, 180, 270]))
                 continue
             # Alternating low freight platforms and tall residential blocks give

@@ -2,7 +2,7 @@
   "version": 1,
   "builder": "afterlight",
   "title": "Afterlight | Port Meridian",
-  "npcs": 0,
+  "npcs": 48,
   "streaming": {
     "chunk_size_m": 48,
     "active_radius_m": 80,

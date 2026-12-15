@@ -2,7 +2,7 @@
 //! mesh, wind data, material and set of virtual textures.
 use anyhow::{Context, Result, ensure};
 use engine_assets::{
-    AssetRegistry, MaterialFlags, MeshAsset, MeshFlags, ShadingModel, TextureAsset,
+    AssetRegistry, MaterialFlags, MeshAsset, MeshFlags, ShadingModel, SkeletonAsset, TextureAsset,
     gltf_loader::load_image_texture, load_gltf_scene, skin_foliage_mesh_in_bounds,
 };
 use engine_core::{AssetHandle, AssetId, EntityTags as T};
@@ -37,6 +37,7 @@ pub struct Part {
 }
 pub struct Model {
     pub horizon: bool,
+    pub rig: Option<AssetHandle<SkeletonAsset>>,
     pub parts: Vec<Part>,
 }
 
@@ -85,6 +86,20 @@ pub fn load(
         let path = root.join(format!("{file}.glb"));
         let data = load_gltf_scene(&staged, file, &path, ShadingModel::Pbr)
             .with_context(|| format!("importing {}", path.display()))?;
+        let mut rigs = BTreeMap::new();
+        for &handle in &data.skeletons {
+            let skeleton = staged.get(handle).context("missing armature")?;
+            ensure!(
+                skeleton
+                    .parents
+                    .iter()
+                    .enumerate()
+                    .all(|(i, p)| p.is_none_or(|parent| (parent as usize) < i)),
+                "armature {file} requires parent-first joints"
+            );
+            let key = format!("afterlight/{file}/{}", skeleton.name);
+            rigs.insert(handle.id, assets.insert_named(&key, (*skeleton).clone()));
+        }
         let mut bounds = BTreeMap::new();
         for inst in &data.instances {
             let source = models
@@ -111,10 +126,17 @@ pub fn load(
         }
         for inst in &data.instances {
             let source = &models[&inst.name];
+            let rig = inst.skeleton.map(|s| rigs[&s.id]);
             let model = library.entry(inst.name.clone()).or_insert_with(|| Model {
                 horizon: source.horizon,
+                rig,
                 parts: Vec::new(),
             });
+            ensure!(
+                model.rig.map(|s| s.id) == rig.map(|s| s.id) && !(source.wind && rig.is_some()),
+                "conflicting rigs on {}",
+                inst.name
+            );
             let mat = staged.get(inst.material).context("missing material")?;
             let surface = surfaces.get(&mat.name);
             let emitter = mat.shading == ShadingModel::Emitter
@@ -169,7 +191,16 @@ pub fn load(
             if source.wind || source.voxel_surfaces.contains(&mat.name) {
                 mesh.flags |= MeshFlags::ALLOW_VOXEL_FALLBACK;
             }
-            if source.indexed || triangles < 256 || emitter && triangles <= 8192 {
+            if rig.is_some() {
+                ensure!(
+                    mesh.joints.len() == mesh.positions.len()
+                        && mesh.weights.len() == mesh.positions.len(),
+                    "missing skin on {}",
+                    mesh.name
+                );
+                tags |= T::HAS_SKELETON;
+            }
+            if source.indexed || triangles < 256 || emitter && triangles <= 8192 && rig.is_none() {
                 tags |= T::TRADITIONAL_MESH;
                 mesh.flags = MeshFlags::default();
             } else {

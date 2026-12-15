@@ -19,6 +19,7 @@ import lagoon
 import longmen
 import market
 import motors
+import parcel
 import signage
 import skyline
 import streets
@@ -53,6 +54,7 @@ def main():
     market.build(lib)
     longmen.build(lib)
     district.build(lib)
+    parcel.build(lib)
     lib.export()
     if args.blend:
         lib.save_source(args.blend.resolve())

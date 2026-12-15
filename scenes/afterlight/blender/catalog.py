@@ -57,6 +57,7 @@ class Catalog:
         self.libraries = defaultdict(dict)
         self.root = Assembly()
         self.shuttles = []
+        self.walks = []
         self.source = bpy.data.collections.new("01   MODEL LIBRARY")
         bpy.context.scene.collection.children.link(self.source)
         self.counts = []
@@ -85,14 +86,19 @@ class Catalog:
     def export(self):
         for lib, models in self.libraries.items():
             bpy.ops.object.select_all(action="DESELECT")
+            skinned = False
             for name in models:
-                self.objects[name].select_set(True)
+                obj = self.objects[name]
+                obj.select_set(True)
+                if obj.parent and obj.parent.type == "ARMATURE":
+                    obj.parent.select_set(True)
+                    skinned = True
             path = self.folder / (lib + ".glb")
             result = bpy.ops.export_scene.gltf(
                 filepath=str(path),
                 export_format="GLB",
                 use_selection=True,
-                export_apply=True,
+                export_apply=not skinned,
                 export_yup=True,
                 export_materials="EXPORT",
                 export_texcoords=True,
@@ -100,7 +106,7 @@ class Catalog:
                 export_cameras=False,
                 export_lights=False,
                 export_animations=False,
-                export_skins=False,
+                export_skins=skinned,
                 export_morph=False,
                 export_extras=False,
             )
@@ -116,6 +122,7 @@ class Catalog:
             "assemblies": {k: vars(v) for k, v in self.groups.items()},
             "world": vars(self.root),
             "shuttles": self.shuttles,
+            "walks": self.walks,
         }
         for obj in [*self.groups.values(), self.root]:
             for key, _, _, _ in obj.parts:
@@ -130,6 +137,8 @@ class Catalog:
         for key in ("version", "libraries", "materials"):
             lines.append(f'  "{key}": ' + json.dumps(doc[key], indent=2, ensure_ascii=False) + ",")
         lines.append('  "shuttles": ' + encode(doc["shuttles"]) + ",")
+
+        lines.append('  "walks": [\n' + ",\n".join("    " + encode(w) for w in doc["walks"]) + "\n  ],")
 
         def block(group):
             return (
@@ -234,6 +243,7 @@ class Catalog:
         # Start frame matches game time 0. Vehicles are collections, so every
         # running train and its headlamps can be repositioned as one object.
         scene.render.fps = 24
+        city["delivery_routes"] = json.dumps(self.walks, separators=(",", ":"))
         for run in self.shuttles:
             obj = bpy.data.objects.new(run["assembly"] + ".run", None)
             obj.instance_type = "COLLECTION"

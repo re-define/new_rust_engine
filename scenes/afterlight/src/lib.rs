@@ -1,5 +1,6 @@
 //! Afterlight. Blender owns prototypes, assemblies, district placement and lamps.
 //! This scene owns the conversion into World cells and the sky simulation.
+mod dispatch;
 mod library;
 mod sky;
 
@@ -20,6 +21,7 @@ struct District {
     assemblies: BTreeMap<String, Group>,
     world: Group,
     shuttles: Vec<Shuttle>,
+    walks: Vec<dispatch::Route>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,6 +168,7 @@ fn expand(
         let model = library
             .get(key)
             .with_context(|| format!("missing model {key}"))?;
+        ensure!(model.rig.is_none(), "skinned model {key} needs an actor");
         for part in &model.parts {
             emit(
                 EntitySpawnDesc {
@@ -280,7 +283,7 @@ pub fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
     registry.register("afterlight", build, |p| p)
 }
 
-fn build(builder: &mut SceneBuilder, assets: &Path, _count: usize) -> Result<SceneClock> {
+fn build(builder: &mut SceneBuilder, assets: &Path, count: usize) -> Result<SceneClock> {
     let root = assets.join("afterlight");
     let path = root.join("district.json");
     let doc: District = serde_json::from_slice(
@@ -288,7 +291,8 @@ fn build(builder: &mut SceneBuilder, assets: &Path, _count: usize) -> Result<Sce
     )?;
     ensure!(doc.version == 1, "unsupported district version");
     let library = library::load(&root, &builder.assets(), &doc.libraries, &doc.materials)?;
-    let vehicles = run_transit(builder, &doc, &library)?;
+    let mut vehicles = run_transit(builder, &doc, &library)?;
+    dispatch::install(builder, &root, &library, &doc.walks, count, &mut vehicles)?;
     if builder.needs_source_cells() {
         let mut cells = Cells {
             edge: builder.world().config().chunk_size_m as f64,

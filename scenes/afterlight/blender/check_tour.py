@@ -1,5 +1,6 @@
 """Run with blender -b Afterlight.blend -P check_tour.py to check the moving lens."""
 
+import json
 from functools import cache
 
 import bmesh
@@ -25,6 +26,27 @@ def placements(collection, parent):
             yield from placements(obj.instance_collection, pose)
         elif obj.type == "MESH":
             yield obj, pose
+
+
+def courier_clearance(routes, track, padding, seconds):
+    # Sweep an envelope along the full route, irrespective of animation phase
+    # and current simulation residency. Coordinates are Blender Z-up.
+    starts = np.array([row["a"] for row in routes])
+    ends = np.array([row["b"] for row in routes])
+    reach = padding.max() + 3.0
+    lo, hi = track.min(axis=0) - reach, track.max(axis=0) + reach
+    best = (float("inf"), 0.0, 0)
+    for i, (a, b) in enumerate(zip(starts, ends)):
+        if (np.maximum(a, b) < lo).any() or (np.minimum(a, b) > hi).any():
+            continue
+        axis = b - a
+        t = np.clip((track - a) @ axis / (axis @ axis), 0, 1)
+        delta = track - a - np.outer(t, axis)
+        delta[:, 2] -= np.clip(delta[:, 2], 0.0, 1.65)
+        gap = np.linalg.norm(delta, axis=1) - padding - 0.47
+        k = int(gap.argmin())
+        best = min(best, (gap[k], seconds[k], i))
+    return best
 
 
 def main():
@@ -66,7 +88,13 @@ def main():
                 d = local * min_scale - padding[k]
                 nearest[obj.name] = min(nearest.get(obj.name, (1.0, 0.0)), (d, seconds[k]))
 
-    for model, pose in placements(bpy.data.collections["03   AFTERLIGHT"], Matrix.Identity(4)):
+    city = bpy.data.collections["03   AFTERLIGHT"]
+    routes = json.loads(city["delivery_routes"])
+    if routes:
+        dist, t, index = courier_clearance(routes, track, padding, seconds)
+        print(f"Camera against {len(routes)} swept courier routes: {dist:.3f} m at {t:.3f}s (#{index})")
+        nearest[f"Pico route {index}"] = (dist, t)
+    for model, pose in placements(city, Matrix.Identity(4)):
         inspect(model, pose, track)
     for train in bpy.data.collections["04   IN SERVICE"].objects:
         path = track.copy()
