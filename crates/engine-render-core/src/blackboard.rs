@@ -88,7 +88,7 @@ impl RenderBlackboard {
                 vk::ImageLayout::UNDEFINED,
             ),
             depth_reverse_z: rdg.register_image(
-                FrameRenderTargets::as_rdg_resource(&t.depth, u32::MAX, 0),
+                FrameRenderTargets::as_rdg_resource(&t.depth, u32::MAX, u32::MAX),
                 vk::ImageLayout::UNDEFINED,
             ),
             motion_vectors: rdg.register_image(
@@ -96,7 +96,11 @@ impl RenderBlackboard {
                 vk::ImageLayout::UNDEFINED,
             ),
             shadow_map_far: rdg.register_image(
-                FrameRenderTargets::as_rdg_resource(&t.shadow_map_far, s.shadow_map_far_s, 0),
+                FrameRenderTargets::as_rdg_resource(
+                    &t.shadow_map_far,
+                    s.shadow_map_far_s,
+                    u32::MAX,
+                ),
                 vk::ImageLayout::UNDEFINED,
             ),
             vsm_pool: rdg.register_image(

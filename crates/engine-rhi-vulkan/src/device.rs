@@ -17,6 +17,7 @@ pub struct QueueFamilyIndices {
 
 pub struct VulkanDevice {
     pub trace: engine_core::trace::Trace,
+    pub validation: crate::ResourceValidation,
     pub mega: Option<crate::mega::MegaDevice>,
     pub entry: ash::Entry,
     pub instance: ash::Instance,
@@ -49,9 +50,13 @@ pub struct VulkanDevice {
 
 impl VulkanDevice {
     pub fn new(enable_surface: bool) -> Result<Arc<Self>> {
-        Self::with_trace(enable_surface, Default::default())
+        Self::with_diagnostics(enable_surface, Default::default(), Default::default())
     }
-    pub fn with_trace(enable_surface: bool, trace: engine_core::trace::Trace) -> Result<Arc<Self>> {
+    pub fn with_diagnostics(
+        enable_surface: bool,
+        trace: engine_core::trace::Trace,
+        validation: crate::ResourceValidation,
+    ) -> Result<Arc<Self>> {
         // SAFETY: Dynamically loads system Vulkan loader (`vulkan-1.dll` / `libvulkan.so`).
         let entry = unsafe { ash::Entry::load() }.context("load Vulkan loader via ash")?;
 
@@ -294,6 +299,7 @@ impl VulkanDevice {
             .transpose()?;
         Ok(Arc::new(Self {
             trace,
+            validation,
             mega,
             entry,
             instance,

@@ -332,6 +332,30 @@ enum Build {
     Scene(TopBuild),
 }
 impl AccelerationBuild {
+    pub(crate) fn validate(
+        &self,
+        frame: &mut crate::ResourceFrame,
+        site: crate::ResourceSite,
+    ) -> Result<()> {
+        match &self.0 {
+            Build::Clusters(b) => {
+                let n = u64::from(b.limits.count);
+                frame.device_address(b.src, b.stride * n, site, false)?;
+                frame.device_address(b.dst, 8 * n, site, true)?;
+                frame.device_address(b.scratch, 1, site, true)
+            }
+            Build::Scene(b) => {
+                frame.device_address(
+                    b.instances,
+                    u64::from(b.count.max(1)) * size_of::<RayInstance>() as u64,
+                    site,
+                    false,
+                )?;
+                frame.acceleration(b.dst, site)?;
+                frame.device_address(b.scratch, 1, site, true)
+            }
+        }
+    }
     pub(crate) fn record(&self, d: &VulkanDevice, cmd: vk::CommandBuffer) {
         let ext = d.mega.as_ref().expect("enabled cluster acceleration");
         let region = |addr, stride, count: u32| vk::StridedDeviceAddressRegionKHR {
@@ -413,13 +437,33 @@ pub struct GeometryInput {
 
 /// Retained for as long as any TLAS references these clusters.
 pub struct ResidentClusters {
-    _storage: GpuBuffer,
+    storage: GpuBuffer,
     pub bottom_addresses: Vec<u64>,
 }
 /// Temporary host inputs, NV templates and build scratch retire with the frame slot.
 #[derive(Default)]
 pub struct BuildResources(Vec<GpuBuffer>);
+impl ResidentClusters {
+    pub fn declare(
+        &self,
+        frame: &mut crate::ResourceFrame,
+        site: crate::ResourceSite,
+    ) -> Result<()> {
+        frame.buffer(self.storage.handle, site, false)
+    }
+}
 impl BuildResources {
+    /// Addresses nested inside the NV build input records are opaque to RDG.
+    pub fn declare(
+        &self,
+        frame: &mut crate::ResourceFrame,
+        site: crate::ResourceSite,
+    ) -> Result<()> {
+        for buffer in &self.0 {
+            frame.buffer(buffer.handle, site, false)?;
+        }
+        Ok(())
+    }
     fn keep(&mut self, b: GpuBuffer) -> u64 {
         let address = b.device_address;
         self.0.push(b);
@@ -611,7 +655,7 @@ impl BuildResources {
         ];
         Ok((
             ResidentClusters {
-                _storage: storage,
+                storage,
                 bottom_addresses,
             },
             ops,
@@ -703,6 +747,7 @@ impl RayTopLevel {
                         .acceleration_structure(handle),
                 )
             };
+            d.validation.acceleration(handle, storage.handle);
             *slot = Some(Self {
                 input,
                 scratch,
@@ -724,6 +769,7 @@ impl RayTopLevel {
 }
 impl Drop for RayTopLevel {
     fn drop(&mut self) {
+        self.storage.device.release_acceleration(self.handle);
         unsafe {
             self.storage
                 .device

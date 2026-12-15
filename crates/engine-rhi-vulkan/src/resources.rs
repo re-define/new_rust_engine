@@ -81,6 +81,10 @@ impl GpuBuffer {
             let addr = vk::BufferDeviceAddressInfo::default().buffer(handle);
             buffer.device_address = buffer.device.device.get_buffer_device_address(&addr);
         }
+        buffer
+            .device
+            .validation
+            .bind_buffer(&buffer, name, buffer.allocation.as_ref().unwrap().id);
         Ok(buffer)
     }
 
@@ -118,6 +122,9 @@ impl GpuBuffer {
 
 impl Drop for GpuBuffer {
     fn drop(&mut self) {
+        if self.device_address != 0 {
+            self.device.release_buffer(self.handle);
+        }
         unsafe {
             self.device.device.destroy_buffer(self.handle, None);
         }
@@ -334,13 +341,19 @@ impl BindlessHeap {
             slot < Self::MAX_SAMPLED_IMAGES,
             "Bindless sampled image heap full"
         );
+        self.device.validation.binding(self.set, 0, slot, view);
         self.write_sampled_image(slot, view, layout);
         slot
     }
 
     /// Schedule a sampled bindless slot for reuse once the GPU reaches `retire_timeline`.
     pub fn retire_sampled_image(&self, slot: u32, retire_timeline: u64) {
-        if slot < Self::MAX_SAMPLED_IMAGES {
+        if slot < Self::MAX_SAMPLED_IMAGES
+            && self
+                .device
+                .validation
+                .retire(self.set, 0, slot, retire_timeline)
+        {
             self.retired_sampled
                 .lock()
                 .unwrap()
@@ -348,7 +361,7 @@ impl BindlessHeap {
         }
     }
 
-    pub fn write_sampled_image(&self, slot: u32, view: vk::ImageView, layout: vk::ImageLayout) {
+    fn write_sampled_image(&self, slot: u32, view: vk::ImageView, layout: vk::ImageLayout) {
         let img = [vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(layout)];
@@ -371,13 +384,19 @@ impl BindlessHeap {
             slot < Self::MAX_STORAGE_IMAGES,
             "Bindless storage image heap full"
         );
+        self.device.validation.binding(self.set, 1, slot, view);
         self.write_storage_image(slot, view);
         slot
     }
 
     /// Schedule a storage bindless slot for reuse once the GPU reaches `retire_timeline`.
     pub fn retire_storage_image(&self, slot: u32, retire_timeline: u64) {
-        if slot < Self::MAX_STORAGE_IMAGES {
+        if slot < Self::MAX_STORAGE_IMAGES
+            && self
+                .device
+                .validation
+                .retire(self.set, 1, slot, retire_timeline)
+        {
             self.retired_storage
                 .lock()
                 .unwrap()
@@ -393,6 +412,9 @@ impl BindlessHeap {
             let mut free = self.free_sampled.lock().unwrap();
             retired.retain(|&(tl, slot)| {
                 if tl <= completed_timeline {
+                    self.device
+                        .validation
+                        .reclaim(self.set, 0, slot, completed_timeline);
                     free.push(slot);
                     reclaimed += 1;
                     false
@@ -406,6 +428,9 @@ impl BindlessHeap {
             let mut free = self.free_storage.lock().unwrap();
             retired.retain(|&(tl, slot)| {
                 if tl <= completed_timeline {
+                    self.device
+                        .validation
+                        .reclaim(self.set, 1, slot, completed_timeline);
                     free.push(slot);
                     reclaimed += 1;
                     false
@@ -417,7 +442,7 @@ impl BindlessHeap {
         reclaimed
     }
 
-    pub fn write_storage_image(&self, slot: u32, view: vk::ImageView) {
+    fn write_storage_image(&self, slot: u32, view: vk::ImageView) {
         let img = [vk::DescriptorImageInfo::default()
             .image_view(view)
             .image_layout(vk::ImageLayout::GENERAL)];
@@ -447,6 +472,7 @@ impl BindlessHeap {
 
 impl Drop for BindlessHeap {
     fn drop(&mut self) {
+        self.device.release_heap(self.set);
         unsafe {
             self.device
                 .device

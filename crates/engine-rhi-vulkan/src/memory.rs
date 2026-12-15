@@ -269,6 +269,7 @@ impl VulkanDevice {
         })?;
         state.stats.charge(class, raw.size(), is_local(&raw));
         Ok(DeviceAllocation {
+            id: self.validation.allocation(name, raw.offset(), raw.size()),
             device: self.clone(),
             raw: Some(raw),
             class,
@@ -285,6 +286,7 @@ fn is_local(allocation: &Allocation) -> bool {
 /// The owning buffer/image destroys its Vulkan handle before this field drops.
 /// A failed bind or view creation follows the same path as a successful resource.
 pub(crate) struct DeviceAllocation {
+    pub(crate) id: u64,
     device: Arc<VulkanDevice>,
     raw: Option<Allocation>,
     class: MemoryClass,
@@ -305,6 +307,7 @@ impl DeviceAllocation {
 
 impl Drop for DeviceAllocation {
     fn drop(&mut self) {
+        self.device.release_allocation(self.id);
         let raw = self.raw.take().unwrap();
         let (size, local) = (raw.size(), is_local(&raw));
         let mut guard = self.device.memory.state.lock().unwrap();

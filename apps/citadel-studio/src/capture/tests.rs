@@ -11,6 +11,7 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: [641, 359],
         npcs: 4,
         render: RenderOptions {
@@ -106,6 +107,7 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: [642, 362], // include partially covered probe tiles
         npcs: 1,
         render: RenderOptions {
@@ -177,6 +179,7 @@ fn highpass_streaming_round_trip() -> Result<()> {
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: [480, 270],
         npcs: 36,
         render: Default::default(),
@@ -353,6 +356,7 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: [641, 359],
         npcs: 36,
         render: RenderOptions {
@@ -478,6 +482,7 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: engine_runtime::ResourceValidation::capture(),
         size: [480, 270],
         npcs: 4,
         render: Default::default(),
@@ -622,7 +627,10 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
         before.virtual_textures_registered,
         after.virtual_textures_registered
     );
-    Ok(())
+    engine.flush_gpu()?;
+    drop(engine);
+    assert!(run.validation.stats().checked_references > 0);
+    run.validation.finish()
 }
 
 #[test]
@@ -638,8 +646,10 @@ fn vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload() -> Resu
     };
     use glam::{DVec3, Quat, Vec3};
 
+    let validation = engine_runtime::ResourceValidation::capture();
     let mut engine = EngineRuntime::new(
         EngineConfig {
+            validation: validation.clone(),
             width: 320,
             height: 180,
             render: RenderOptions {
@@ -751,7 +761,9 @@ fn vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload() -> Resu
         "VSM warm hits {} | compacted 3 to 2 slots, no dirty pages | replacement updated {updates}",
         before.vsm_cache_hits
     );
-    Ok(())
+    engine.flush_gpu()?;
+    drop(engine);
+    validation.finish()
 }
 
 #[test]
@@ -764,6 +776,7 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
     let package = packages::catalog()?.open(root.join("scenes/greenreach"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: [640, 360],
         npcs: package.default_npcs(),
         render: RenderOptions {
@@ -856,6 +869,7 @@ fn greenreach_dense_forest_and_crowd_exceed_legacy_visibility_slots() -> Result<
     let package = packages::catalog()?.open(root.join("scenes/greenreach"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: [960, 540],
         // The shared forest DAG no longer contributes traditional slots.
         // Keep the wide visibility test above 8192 with actor meshes.
@@ -900,6 +914,7 @@ fn highpass_shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: [320, 180],
         npcs: 1,
         render: Default::default(),
@@ -996,6 +1011,7 @@ fn traversal_course_uses_current_collision_and_distinct_actions() -> Result<()> 
     };
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size,
         npcs: 1,
         render: Default::default(),
@@ -1131,6 +1147,7 @@ fn traversal_run_has_continuous_hips_and_same_frame_follow() -> Result<()> {
     let scene = packages::catalog()?.open(root.join("scenes/traversal"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: [640, 360],
         npcs: 1,
         render: Default::default(),
@@ -1249,6 +1266,7 @@ fn traversal_streams_binary_cells_and_restores_the_start_on_return() -> Result<(
     let folder = tmp.path().join("course");
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: [480, 270],
         npcs: 1,
         render: Default::default(),

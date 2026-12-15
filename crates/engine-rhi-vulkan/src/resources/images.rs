@@ -204,8 +204,9 @@ impl GpuImage {
         Ok((handle, reqs))
     }
 
-    fn bind(&mut self, name: &str, backing: ImageMemory, sub_offset: u64) -> Result<()> {
+    fn bind(&mut self, name: &str, backing: ImageMemory, sub_offset: u64, size: u64) -> Result<()> {
         // Keep the allocation alive even when a later bind or view creation fails.
+        let allocation_id = backing.allocation().id;
         let raw = self.backing.insert(backing).allocation().raw();
         unsafe {
             self.device
@@ -222,6 +223,9 @@ impl GpuImage {
             self.mip_levels,
         )
         .with_context(|| format!("create VkImageView '{name}'"))?;
+        self.device
+            .validation
+            .bind_image(self, name, allocation_id, sub_offset, size);
         Ok(())
     }
 
@@ -247,7 +251,7 @@ impl GpuImage {
             "mip_level {mip_level} out of bounds ({})",
             self.mip_levels
         );
-        create_view(
+        let view = create_view(
             &self.device,
             self.handle,
             self.format,
@@ -255,7 +259,16 @@ impl GpuImage {
             mip_level,
             1,
         )
-        .with_context(|| format!("create single-mip VkImageView (mip {mip_level})"))
+        .with_context(|| format!("create single-mip VkImageView (mip {mip_level})"))?;
+        self.device.validation.view(self.handle, view);
+        Ok(view)
+    }
+
+    /// # Safety
+    /// `view` must be a live, unused view returned by this image's `create_mip_view`.
+    pub unsafe fn destroy_mip_view(&self, view: vk::ImageView) {
+        self.device.release_view(view);
+        unsafe { self.device.device.destroy_image_view(view, None) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -289,13 +302,16 @@ impl GpuImage {
             mip_levels,
         );
         let allocation = device.allocate(class, name, reqs, MemoryLocation::GpuOnly, false)?;
-        image.bind(name, ImageMemory::Owned(allocation), 0)?;
+        image.bind(name, ImageMemory::Owned(allocation), 0, reqs.size)?;
         Ok(image)
     }
 }
 
 impl Drop for GpuImage {
     fn drop(&mut self) {
+        if self.view != vk::ImageView::null() {
+            self.device.release_image(self.handle, self.view);
+        }
         unsafe {
             self.device.device.destroy_image_view(self.view, None);
             self.device.device.destroy_image(self.handle, None);
@@ -371,9 +387,12 @@ impl<'a> TransientImage<'a> {
         let heap = TransientMemoryHeap::allocate(device, name, &targets)?;
         for target in &mut targets {
             let offset = target.range().start;
-            target
-                .image
-                .bind(target.name, ImageMemory::Shared(Arc::clone(&heap)), offset)?;
+            target.image.bind(
+                target.name,
+                ImageMemory::Shared(Arc::clone(&heap)),
+                offset,
+                target.requirements.size,
+            )?;
         }
         Ok((heap, targets.map(|t| t.image)))
     }

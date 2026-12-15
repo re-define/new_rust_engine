@@ -567,6 +567,26 @@ impl GpuSceneCache {
 
     /// Identifies the content bound to an instance independently of table
     /// indices, which can be recycled on the same frame as a hot reload.
+    /// Mesh and texture tables contain indirect addresses not present as
+    /// individual RDG resource handles. Conservatively protect their targets.
+    pub(crate) fn declare_resources(
+        &self,
+        frame: &mut engine_rhi_vulkan::ResourceFrame,
+    ) -> Result<()> {
+        let site = engine_rhi_vulkan::ResourceSite::new("InstanceSync", "Mesh table", "Graphics");
+        frame.buffer(self.mesh_table_buf.handle, site, false)?;
+        frame.buffer(self.material_table_buf.handle, site, false)?;
+        for mesh in self.meshes.values() {
+            for buf in [&mesh.vertex_buf, &mesh.skin_buf, &mesh.index_buf]
+                .into_iter()
+                .flatten()
+            {
+                frame.buffer(buf.handle, site, false)?;
+            }
+        }
+        self.geom_streaming.declare_resources(frame)?;
+        self.vt.declare_resources(frame)
+    }
     fn next_geometry_revision(&mut self) -> u32 {
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         self.geometry_revision

@@ -509,6 +509,7 @@ pub struct RhiSubmitBatch {
 
 /// Complete frame execution packet sent from Render Thread to RHI Thread.
 pub struct RhiFramePacket {
+    pub resources: Option<Box<crate::ResourceFrame>>,
     pub frame_index: u64,
     pub transfer_copies: Vec<StagingCopyCmd>,
     pub image_copies: Vec<StagingImageCopyCmd>,
@@ -593,6 +594,7 @@ mod tests {
 
     fn compute_packet() -> RhiFramePacket {
         RhiFramePacket {
+            resources: None,
             frame_index: 1,
             transfer_copies: vec![],
             image_copies: vec![],

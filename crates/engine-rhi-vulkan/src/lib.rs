@@ -18,6 +18,8 @@ pub mod profiler;
 pub mod resources;
 pub mod rhi_thread;
 pub mod swapchain;
+mod validation;
+pub use validation::{ResourceFrame, ResourceSite, ResourceValidation, ValidationStats};
 
 pub use ash::vk;
 pub use commands::{

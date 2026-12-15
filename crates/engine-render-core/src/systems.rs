@@ -285,6 +285,11 @@ impl RenderSystemGraph {
         let mut copies = Vec::new();
         let mut image_copies = Vec::new();
         let mut gpu = GpuSystemGraph::new();
+        gpu.validate_resources(
+            device
+                .validation
+                .frame(snapshot.time.frame_id, frame.gpu_scene.bindless.set),
+        );
         gpu.set_async_compute_enabled(device.queues.has_dedicated_compute);
         gpu.set_transient_saved_bytes(frame.gpu_scene.targets.transient_vram_saved_bytes);
         let trace = frame.workers.trace.frame(snapshot.time.frame_id);
@@ -401,6 +406,14 @@ impl RenderSystemGraph {
             if let Some(ref board) = targets {
                 gpu.label_resources(board, frame.gpu_scene, slot);
             }
+        }
+        if let Some(resources) = gpu.resources_mut() {
+            let targets = &frame.gpu_scene.targets;
+            for mip in 1..targets.bloom_pyramid.mip_levels as usize {
+                resources.image_slot(targets.bloom_pyramid.handle, 0, targets.slots.bloom_s[mip]);
+                resources.image_slot(targets.bloom_pyramid.handle, 1, targets.slots.bloom_u[mip]);
+            }
+            frame.gpu_scene.declare_resources(resources)?;
         }
         let _compile = trace.span("Render", "CompileGPU");
         let (mut packet, report) = gpu.compile(snapshot.time.frame_id, copies)?;

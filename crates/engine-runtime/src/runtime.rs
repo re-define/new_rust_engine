@@ -44,6 +44,7 @@ use std::time::Instant;
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub trace: crate::Trace,
+    pub validation: crate::ResourceValidation,
     pub pipeline: fn() -> engine_render_core::RenderSystemGraph,
     pub render: engine_render_core::RenderOptions,
     pub width: u32,
@@ -59,6 +60,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             trace: Default::default(),
+            validation: Default::default(),
             pipeline: crate::default_render_systems,
             render: Default::default(),
             width: 1280,
@@ -374,7 +376,11 @@ pub struct EngineRuntime {
 impl EngineRuntime {
     pub fn new(cfg: EngineConfig, swapchain: Option<VulkanSwapchain>) -> Result<Self> {
         let enable_surface = swapchain.is_some();
-        let device = VulkanDevice::with_trace(enable_surface, cfg.trace.clone())?;
+        let device = VulkanDevice::with_diagnostics(
+            enable_surface,
+            cfg.trace.clone(),
+            cfg.validation.clone(),
+        )?;
         Self::new_with_device(cfg, device, swapchain)
     }
 
@@ -384,7 +390,8 @@ impl EngineRuntime {
         window_handle: RawWindowHandle,
         display_handle: RawDisplayHandle,
     ) -> Result<Self> {
-        let device = VulkanDevice::with_trace(true, cfg.trace.clone())?;
+        let device =
+            VulkanDevice::with_diagnostics(true, cfg.trace.clone(), cfg.validation.clone())?;
         let swapchain = VulkanSwapchain::new(
             Arc::clone(&device),
             window_handle,

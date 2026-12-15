@@ -69,12 +69,14 @@ pub struct StudioRun {
     pub npcs: usize,
     pub render: engine_render_core::RenderOptions,
     pub trace: engine_runtime::Trace,
+    pub validation: engine_runtime::ResourceValidation,
 }
 pub fn config(assets: &Path, run: &StudioRun) -> EngineConfig {
     let [width, height] = run.size;
     EngineConfig {
         render: run.render,
         trace: run.trace.clone(),
+        validation: run.validation.clone(),
         width,
         height,
         dag_cache_dir: Some(assets.join("baked_dag")),

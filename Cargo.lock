@@ -1375,6 +1375,8 @@ dependencies = [
  "engine-core",
  "gpu-allocator",
  "raw-window-handle",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

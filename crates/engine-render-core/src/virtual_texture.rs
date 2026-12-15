@@ -488,6 +488,23 @@ impl VirtualTextureSystem {
         self.asset_to_vt.is_empty()
     }
 
+    /// Shader indirection through the VT descriptor table bypasses RDG images.
+    pub(crate) fn declare_resources(
+        &self,
+        frame: &mut engine_rhi_vulkan::ResourceFrame,
+    ) -> Result<()> {
+        let site = engine_rhi_vulkan::ResourceSite::new(
+            "TextureStreaming",
+            "VT descriptor table",
+            "Graphics",
+        );
+        for entry in self.entries.iter().flatten() {
+            frame.sampled_slot(entry.desc.physical_slot, site)?;
+        }
+        frame.buffer(self.vt_table_buf.handle, site, false)?;
+        frame.buffer(self.svt_page_table_buf.handle, site, false)?;
+        Ok(())
+    }
     pub fn table_bda(&self) -> u64 {
         self.vt_table_buf.device_address
     }

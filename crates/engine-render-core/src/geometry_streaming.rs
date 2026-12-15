@@ -114,9 +114,9 @@ struct RegisteredDagAsset {
     hints: ViewHints,
     generation: u64,
     accept_requests_at: u64,
-    _bvh_buf: GpuBuffer,
+    bvh_buf: GpuBuffer,
     groups_buf: GpuBuffer,
-    _asset_desc_buf: GpuBuffer,
+    asset_desc_buf: GpuBuffer,
     group_count: usize,
     page_states: Vec<PageStreamingState>,
     page_dependencies: Vec<u32>,
@@ -239,6 +239,24 @@ pub struct GeometryStreamingSystem {
 }
 
 impl GeometryStreamingSystem {
+    pub(crate) fn declare_resources(
+        &self,
+        frame: &mut engine_rhi_vulkan::ResourceFrame,
+    ) -> Result<()> {
+        let site = engine_rhi_vulkan::ResourceSite::new(
+            "GeometryStreaming",
+            "NDAG descriptor table",
+            "Graphics",
+        );
+        for asset in self.assets.iter().flatten() {
+            for buf in [&asset.asset_desc_buf, &asset.bvh_buf, &asset.groups_buf] {
+                frame.buffer(buf.handle, site, false)?;
+            }
+        }
+        frame.buffer(self.root_pool_buf.handle, site, false)?;
+        frame.buffer(self.stream_pool_buf.handle, site, false)
+    }
+
     pub const BASE_ERROR_PX: f32 = 1.65;
     const MAIN_PRIORITY: u16 = 1 << 15;
     pub const MAX_ROOT_PAGES: u32 = 512;
@@ -449,9 +467,9 @@ impl GeometryStreamingSystem {
             } else {
                 0
             },
-            _bvh_buf: bvh_buf,
+            bvh_buf,
             groups_buf,
-            _asset_desc_buf: asset_desc_buf,
+            asset_desc_buf,
             hints: ViewHints::new(&meta.groups, meta.num_root_pages, ns),
             group_count: meta.groups.len(),
             page_states: meta.page_states,
@@ -519,7 +537,7 @@ impl GeometryStreamingSystem {
         self.revisions[id as usize] = self.revisions[id as usize].wrapping_add(1);
         deferred.push(
             retire,
-            (asset._bvh_buf, asset.groups_buf, asset._asset_desc_buf),
+            (asset.bvh_buf, asset.groups_buf, asset.asset_desc_buf),
         );
     }
 }

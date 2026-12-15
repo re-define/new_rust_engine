@@ -195,6 +195,16 @@ impl RayScene {
             }
             let batch = slot.skin.as_mut().unwrap();
             batch.record(rdg, &animated, skin, changed)?;
+            if let Some(frame) = rdg.resources_mut() {
+                let site =
+                    engine_rhi_vulkan::ResourceSite::new("RayScene", "SkinnedClusters", "Graphics");
+                frame.device_address(skin.1, 1, site, false)?;
+                frame.buffer(batch.bind.handle, site, false)?;
+                frame.buffer(batch.actors.handle, site, false)?;
+                frame.buffer(batch.positions.handle, site, true)?;
+                batch.resources.declare(frame, site)?;
+                batch.resident.declare(frame, site)?;
+            }
             for ((item, _), &blas) in animated.iter().zip(&batch.resident.bottom_addresses) {
                 instances.push(RayInstance {
                     transform: transform(item.model_at(snapshot.camera.world_pos)),
@@ -202,6 +212,14 @@ impl RayScene {
                     flags: 0,
                     blas,
                 });
+            }
+        }
+        if let Some(frame) = rdg.resources_mut() {
+            let site =
+                engine_rhi_vulkan::ResourceSite::new("RayScene", "ClusterAddresses", "Graphics");
+            slot.resources.declare(frame, site)?;
+            for (_, resident) in &self.resident {
+                resident.declare(frame, site)?;
             }
         }
         let build = RayTopLevel::prepare(d, &mut slot.top, &instances)?;
@@ -227,7 +245,7 @@ struct SkinnedBatch {
     actors: GpuBuffer,
     positions: GpuBuffer,
     vertex_count: u32,
-    _resources: BuildResources,
+    resources: BuildResources,
     resident: ResidentClusters,
     commands: [AccelerationBuild; 3],
 }
@@ -297,7 +315,7 @@ impl SkinnedBatch {
             actors,
             positions,
             vertex_count,
-            _resources: resources,
+            resources,
             resident,
             commands,
         })

@@ -20,6 +20,7 @@ pub use engine_core::system_graph::SystemSpec;
 pub use engine_core::time::{FrameInput, FrameTime, TimeMode};
 pub use engine_core::trace::Trace;
 pub use engine_render_core::{MemoryPressure, RenderMemoryStats};
+pub use engine_rhi_vulkan::ResourceValidation;
 pub use engine_rhi_vulkan::{
     GpuAllocationReport, GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler,
     GpuQueue, MemoryClass,

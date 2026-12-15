@@ -6,6 +6,7 @@ mod batches;
 mod capture;
 mod lower;
 mod plan;
+mod validation;
 
 use crate::blackboard::RenderImageResource;
 use ash::vk;
@@ -390,6 +391,7 @@ pub struct RdgCompileReport {
 }
 
 pub struct GpuSystemGraph {
+    resources: Option<Box<engine_rhi_vulkan::ResourceFrame>>,
     group: &'static str,
     capture: Option<capture::Capture>,
     images: Vec<ImageStateTrack>,
@@ -413,6 +415,7 @@ impl Default for GpuSystemGraph {
 impl GpuSystemGraph {
     pub fn new() -> Self {
         Self {
+            resources: None,
             group: "Unassigned",
             capture: None,
             images: Vec::new(),
@@ -474,6 +477,15 @@ impl GpuSystemGraph {
         initial_layout: vk::ImageLayout,
         alias: Option<RdgAliasRegion>,
     ) -> RdgImageId {
+        if let Some(frame) = &mut self.resources {
+            frame.import_image(
+                res.image,
+                res.view,
+                alias.map(|a| (a.heap_id, a.byte_start..a.byte_end)),
+            );
+            frame.image_slot(res.image, 0, res.sampled_slot);
+            frame.image_slot(res.image, 1, res.storage_slot);
+        }
         let id = RdgImageId(self.images.len() as u32);
         let mips = res.mip_levels.max(1) as usize;
         let init_sub = SubresourceTrack {
@@ -501,6 +513,9 @@ impl GpuSystemGraph {
     pub fn track_buffer(&mut self, handle: vk::Buffer) -> RdgBufferId {
         if let Some(&id) = self.buffer_lookup.get(&handle) {
             return id;
+        }
+        if let Some(frame) = &mut self.resources {
+            frame.import_buffer(handle);
         }
         let id = RdgBufferId(self.buffers.len() as u32);
         self.buffers.push(BufferStateTrack {
@@ -686,6 +701,7 @@ impl GpuSystemGraph {
         transfer_copies: Vec<StagingCopyCmd>,
     ) -> anyhow::Result<(RhiFramePacket, RdgCompileReport)> {
         let plan = self.schedule()?;
+        self.manifest(&plan)?;
         let graph = self
             .capture
             .take()

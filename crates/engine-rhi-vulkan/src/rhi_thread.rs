@@ -160,10 +160,21 @@ impl RhiThread {
         self.check_health()?;
         let target_tl = self
             .device
-            .graphics_timeline_value
-            .fetch_add(1, Ordering::AcqRel)
-            + 1;
+            .validation
+            .reserve(&mut packet, &self.device.graphics_timeline_value)?;
         tr.mark("RHI", "Reserve", &[("timeline", target_tl)]);
+        if tr.enabled() && self.device.validation.enabled() {
+            let stats = self.device.validation.stats();
+            tr.mark(
+                "Resources",
+                "Validate",
+                &[
+                    ("live", stats.live as u64),
+                    ("checked_total", stats.checked_references),
+                    ("timeline", target_tl),
+                ],
+            );
+        }
         self.tx.send(RhiMsg::SubmitFrame {
             packet,
             target_tl,
@@ -312,6 +323,9 @@ fn rhi_thread_loop(
                 tr.mark("RHI", "Packet", &[("timeline", target_tl)]);
                 let slot = (frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
                 let res = (|| -> Result<RhiStats> {
+                    if let Some(resources) = &packet.resources {
+                        resources.before_execute(target_tl)?;
+                    }
                     // Wait ONLY for this frame slot's previous execution (Frame N - MAX_FRAMES_IN_FLIGHT),
                     // NEVER blocking on Frame N - 1 which is currently executing on the GPU!
                     let wait = tr.span("RHI", "WaitSlot");
@@ -949,6 +963,7 @@ mod tests {
         let finished_sec = rec.finish().unwrap();
 
         let packet = RhiFramePacket {
+            resources: None,
             frame_index: 1,
             transfer_copies: vec![StagingCopyCmd {
                 src_buffer: alloc.buffer,
@@ -1073,6 +1088,7 @@ mod tests {
         rhi.gpu_profiler.set_interval(2);
         for f in 1..=10u64 {
             let pkt = RhiFramePacket {
+                resources: None,
                 frame_index: f,
                 transfer_copies: vec![],
                 image_copies: vec![],

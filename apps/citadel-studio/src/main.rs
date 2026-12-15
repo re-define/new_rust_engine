@@ -60,7 +60,13 @@ fn main() -> Result<()> {
         .as_ref()
         .map(|_| engine_runtime::Trace::capture(first, args.trace_stride.unwrap_or(1), 262_144))
         .unwrap_or_default();
+    let validation = if args.validation {
+        engine_runtime::ResourceValidation::capture()
+    } else {
+        Default::default()
+    };
     let run = packages::StudioRun {
+        validation: validation.clone(),
         trace: trace.clone(),
         size: args.size,
         npcs,
@@ -102,6 +108,18 @@ fn main() -> Result<()> {
             stats.gpu_passes,
             stats.dropped
         );
+    }
+    if validation.enabled() {
+        if let Some(path) = args.resource_report {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            validation.report(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
+        }
+        println!("Resource validation {:?}", validation.stats());
+        if result.is_ok() {
+            validation.finish()?;
+        }
     }
     result
 }

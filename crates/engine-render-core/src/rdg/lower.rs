@@ -786,6 +786,7 @@ impl GpuSystemGraph {
             transient_heap_saved_bytes: self.transient_saved_bytes,
         };
         let packet = RhiFramePacket {
+            resources: self.resources,
             frame_index,
             transfer_copies,
             image_copies: Vec::new(),

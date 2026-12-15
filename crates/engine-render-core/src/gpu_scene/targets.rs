@@ -595,7 +595,7 @@ impl FrameRenderTargets {
 fn destroy_mip_views(image: &GpuImage, views: &[vk::ImageView]) {
     for &view in views {
         if view != vk::ImageView::null() {
-            unsafe { image.device.device.destroy_image_view(view, None) };
+            unsafe { image.destroy_mip_view(view) };
         }
     }
 }

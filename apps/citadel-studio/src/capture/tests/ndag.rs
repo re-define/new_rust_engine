@@ -19,6 +19,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
         trace: Default::default(),
+        validation: Default::default(),
         size: SIZE,
         npcs: 36,
         render: RenderOptions {
