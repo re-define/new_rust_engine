@@ -87,6 +87,9 @@ void emitVisible(uint idx, uint slot, uint packed, uint active, DagPart d, GpuDr
         uint level = firstbitlow(bits);
         float threshold = pc.retry != 0u ? 1e25 : shadowThreshold(cam,f,level);
         if (!selectCluster(m,error>threshold)) continue;
+        // A large root can straddle many empty tiles. Filter the selected
+        // cluster as well, using the same bias and filter guard as the root.
+        if (level == VSM_LEVELS && !touchesFarReceiver(pc.wanted_bda,cam,sphere.xyz,sphere.w)) continue;
         uint64_t pages = coverage(cam,f,level,sphere.xyz,sphere.w);
         if ((pages & viewPages(masks,level,0u)) == 0ull) continue;
         used = true;

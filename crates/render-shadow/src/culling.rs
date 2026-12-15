@@ -263,6 +263,7 @@ pub(super) fn resolve(stage: &Vsm, env: &RenderContext, rdg: &mut GpuSystemGraph
     buffers.extend([
         (rdg.track_buffer(scene.instances_gpu_buf.handle), Read),
         (rdg.track_buffer(work.handle), Read),
+        (rdg.track_buffer(fb.vsm_wanted_buf.handle), Read),
         (rdg.track_buffer(fb.skins_gpu_buf.handle), Read),
         (rdg.track_buffer(scene.material_table_buf.handle), Read),
         (mapping, Read),
@@ -280,7 +281,6 @@ pub(super) fn resolve(stage: &Vsm, env: &RenderContext, rdg: &mut GpuSystemGraph
         (rdg.track_buffer(fb.geom_page_used_bits_buf.handle), Update),
     ]);
     let (name, pipeline, word) = if retry {
-        buffers.push((rdg.track_buffer(fb.vsm_wanted_buf.handle), Read));
         (
             "ShadowRetryRootCut",
             scene.pipelines.vsm_retry,
