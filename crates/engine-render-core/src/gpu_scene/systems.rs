@@ -286,6 +286,7 @@ impl GpuSceneCache {
         let mut blocks = Vec::with_capacity(frame.pages.len());
         let mut stats = crate::StaticBlockStats {
             switches: frame.stats.switches,
+            fallback_pages: frame.fallback_pages,
             ..Default::default()
         };
         let palette =

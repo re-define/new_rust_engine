@@ -33,7 +33,7 @@ impl RepresentationConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RepresentationNode {
     pub level: u8,
     pub min: DVec3,
@@ -83,6 +83,10 @@ pub struct RepresentationIndex {
     pub(crate) selection: RepresentationSelection,
 }
 impl RepresentationIndex {
+    pub fn nodes(&self) -> &[RepresentationNode] {
+        &self.nodes
+    }
+
     pub fn new(
         config: RepresentationConfig,
         nodes: Vec<RepresentationNode>,

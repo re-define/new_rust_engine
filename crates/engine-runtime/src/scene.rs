@@ -24,6 +24,7 @@ use std::{
 pub struct SceneBuilder<'a> {
     runtime: &'a mut EngineRuntime,
     directory: &'a Path,
+    cooked_blocks: bool,
 }
 
 impl SceneBuilder<'_> {
@@ -41,6 +42,11 @@ impl SceneBuilder<'_> {
         &mut self,
         cells: impl IntoIterator<Item = engine_world::ChunkBlueprint>,
     ) -> Result<()> {
+        // Scene builders still register their source assets and runtime actors.
+        // The package supplies both static blocks and the remaining cell payloads.
+        if self.cooked_blocks {
+            return Ok(());
+        }
         engine_render_core::static_scene::install_cells(
             &mut self.runtime.world,
             &self.runtime.assets,
@@ -120,6 +126,8 @@ struct Manifest {
     streaming: StreamingConfig,
     #[serde(default)]
     chunks: Vec<ExternalChunk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render_blocks: Option<PathBuf>,
     camera: CameraPath,
 }
 
@@ -141,6 +149,16 @@ impl Manifest {
             ensure!(
                 !chunk.file.as_os_str().is_empty() && chunk.file.is_relative(),
                 "expected a scene-relative chunk file"
+            );
+        }
+        if let Some(file) = &self.render_blocks {
+            ensure!(
+                self.streaming.representation.is_some()
+                    && !file.as_os_str().is_empty()
+                    && file
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "expected a relative render catalog and representation grid"
             );
         }
         self.streaming.validate()?;
@@ -254,13 +272,21 @@ impl<S> ScenePackage<S> {
 
     /// Export the current registered sources, never the simulated live rows.
     /// Publish the manifest last so an incomplete cook cannot be discovered.
-    pub fn cook_cells(mut self, world: &World, out: &Path, npcs: usize) -> Result<usize> {
+    pub fn cook_cells(mut self, runtime: &EngineRuntime, out: &Path, npcs: usize) -> Result<usize> {
+        let world = &runtime.world;
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::create_dir(out)
             .with_context(|| format!("create new package {}", out.display()))?;
         self.manifest.chunks.clear();
+        let catalog = PathBuf::from("static.rpack");
+        self.manifest.render_blocks = engine_render_core::static_scene::archive::cook(
+            world,
+            &runtime.assets,
+            &out.join(&catalog),
+        )?
+        .then_some(catalog);
         self.manifest.npcs = npcs;
         let mut cells: Vec<_> = world.blueprints().iter().collect();
         cells.sort_unstable_by_key(|(c, _)| (c.z, c.x));
@@ -295,11 +321,20 @@ impl<S> ScenePackage<S> {
             &mut SceneBuilder {
                 runtime: &mut runtime,
                 directory: &self.directory,
+                cooked_blocks: self.manifest.render_blocks.is_some(),
             },
             assets,
             npcs,
         )
         .with_context(|| format!("building scene {}", self.label()))?;
+        if let Some(file) = &self.manifest.render_blocks {
+            engine_render_core::static_scene::archive::install(
+                &mut runtime.world,
+                &runtime.assets,
+                &runtime.io,
+                self.directory.join(file),
+            )?;
+        }
         for chunk in &self.manifest.chunks {
             let [x, z] = chunk.coord;
             runtime

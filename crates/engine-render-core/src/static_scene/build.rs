@@ -207,6 +207,7 @@ impl Sources {
             dependencies,
             revision: assets.revision(),
             leaf_m: cfg.leaf_m,
+            archive: None,
         });
         Ok(())
     }

@@ -347,6 +347,7 @@ fn execute_render_frame(
             "StaticBlocks",
             &[
                 ("pages", b.pages.into()),
+                ("fallback", b.fallback_pages.into()),
                 ("rows", b.rows.into()),
                 ("indexed", b.indexed_rows.into()),
                 ("aggregate", b.aggregated_pages.into()),

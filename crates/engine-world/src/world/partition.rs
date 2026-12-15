@@ -51,6 +51,9 @@ impl World {
     pub fn install_representations(&mut self, index: crate::RepresentationIndex) {
         self.partition.representations = Some(index);
     }
+    pub fn representation_index(&self) -> Option<&crate::RepresentationIndex> {
+        self.partition.representations.as_ref()
+    }
     pub fn representation_selection(&self) -> Option<&crate::RepresentationSelection> {
         self.partition
             .representations

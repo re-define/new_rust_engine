@@ -1,6 +1,7 @@
 //! The render partition owns immutable blocks, independently of the ECS cells.
 //! Only the selected block handles cross the game/render thread boundary.
 mod aggregate;
+pub mod archive;
 mod build;
 #[cfg(test)]
 mod tests;
@@ -23,7 +24,7 @@ use std::{
 
 /// Transform and sphere relative to the block origin. Assets, draw flags,
 /// shadow policy, and spatial ownership are stored once on the block.
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable, serde::Serialize, serde::Deserialize)]
 #[repr(C)]
 pub struct StaticRow {
     pub model: [[f32; 4]; 3],
@@ -62,7 +63,7 @@ fn max_scale(m: Mat4) -> f32 {
         .max(0.01)
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct StaticPage {
     pub id: u32,
     pub origin: DVec3,
@@ -94,6 +95,7 @@ pub struct StaticScene {
     dependencies: HashSet<AssetId>,
     revision: u64,
     leaf_m: f32,
+    archive: Option<archive::Archive>,
 }
 impl StaticScene {
     pub fn pages(&self) -> &[Arc<StaticPage>] {
@@ -116,6 +118,7 @@ pub struct StaticFrame {
     pub prewarm: Vec<Arc<StaticPage>>,
     pub row_count: usize,
     pub stats: RepresentationStats,
+    pub fallback_pages: u32,
     pub wind: Option<(u32, u32)>,
 }
 impl StaticFrame {
@@ -126,16 +129,35 @@ impl StaticFrame {
         ) else {
             return Self::default();
         };
-        let collect = |ids: &[u32]| {
-            ids.iter()
-                .map(|&id| Arc::clone(&scene.pages[id as usize]))
-                .collect::<Vec<_>>()
-        };
-        let pages = collect(&selection.visible);
+        let ready = |p: &StaticPage| !scene.archive.as_ref().is_some_and(|a| a.cold(p));
+        let mut pages = Vec::with_capacity(selection.visible.len());
+        let mut fallback = HashSet::new();
+        let mut fallback_pages = 0;
+        for &id in &selection.visible {
+            let page = &scene.pages[id as usize];
+            if ready(page) {
+                pages.push(Arc::clone(page));
+            } else {
+                fallback_pages += 1;
+                for &i in &page.sources {
+                    fallback.insert(i);
+                    pages.push(Arc::clone(&scene.pages[i as usize]));
+                }
+            }
+        }
+        let prewarm = selection
+            .prewarm
+            .iter()
+            .filter_map(|&id| {
+                let p = &scene.pages[id as usize];
+                (ready(p) && !fallback.contains(&id)).then(|| Arc::clone(p))
+            })
+            .collect();
         Self {
             row_count: pages.iter().map(|p| p.rows.len()).sum(),
             pages,
-            prewarm: collect(&selection.prewarm),
+            prewarm,
+            fallback_pages,
             stats: selection.stats,
             wind: base.map(|b| (b, prev.unwrap_or(b))),
         }

@@ -1360,6 +1360,7 @@ dependencies = [
  "engine-rhi-vulkan",
  "engine-world",
  "glam",
+ "postcard",
  "serde",
  "tempfile",
 ]

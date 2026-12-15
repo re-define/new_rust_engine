@@ -86,6 +86,12 @@ impl EngineRuntime {
                 continuous.then_some(dt),
             )?
         };
+        engine_render_core::static_scene::archive::prepare(
+            &mut self.world,
+            &self.assets,
+            ctx.time.frame_id,
+            self.synchronous_streaming,
+        )?;
         Ok(())
     }
     pub(super) fn migrate(&mut self, frame: &mut Frame<'_>) -> Result<()> {

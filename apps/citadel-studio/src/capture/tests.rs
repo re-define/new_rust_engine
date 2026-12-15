@@ -1319,7 +1319,7 @@ fn traversal_streams_binary_cells_and_restores_the_start_on_return() -> Result<(
     };
     let cells = {
         let (engine, _) = packages::load_offscreen(&source, &assets, &run)?;
-        source.cook_cells(&engine.world, &folder, 1)?
+        source.cook_cells(&engine, &folder, 1)?
     };
     assert!(cells >= 20);
     let scene = registry.open(&folder)?;
