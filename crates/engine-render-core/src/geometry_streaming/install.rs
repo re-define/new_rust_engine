@@ -111,11 +111,17 @@ impl GeometryStreamingSystem {
             let page = ready.resource_page_idx;
             let asset = self.assets[aid].as_mut().unwrap();
             let i = (page - asset.num_root_pages) as usize;
+            let priority = asset.stream_priority[i];
+            let speculative = priority == Self::PREFETCH_PRIORITY;
+            let expired = self
+                .frame_counter
+                .saturating_sub(asset.stream_last_request_frame[i])
+                > Self::PENDING_PAGE_MAX_AGE_FRAMES;
+            // A visible request can take the last slot while speculative IO
+            // is running. Check again before reaching the eviction path.
             if asset.stream_to_phys[i].is_some()
-                || self
-                    .frame_counter
-                    .saturating_sub(asset.stream_last_request_frame[i])
-                    > Self::PENDING_PAGE_MAX_AGE_FRAMES
+                || (speculative && self.free_stream_slots.is_empty())
+                || (expired && !(speculative && asset.hints.still_needed(i)))
             {
                 if let Some(receipt) = &ready.receipt {
                     receipt.finish("PageDiscard", self.frame_id)
@@ -123,7 +129,7 @@ impl GeometryStreamingSystem {
                 asset.stream_pending_io[i] = false;
                 return false;
             }
-            let shadow_only = asset.stream_priority[i] < Self::MAIN_PRIORITY;
+            let shadow_only = !speculative && priority < Self::MAIN_PRIORITY;
             let cost = upload_cost(&ready.payload, &ready.fixup);
             if !self.pending_root_uploads.is_empty()
                 || installed >= budgets.geometry_installs

@@ -38,15 +38,15 @@ fn hints_are_page_scoped_and_do_not_pin_resident_pages() {
     let mut requests = Vec::new();
     for scale in [1., 1.5, 1.6, 1.8] {
         hints.pixels_per_unit = scale;
-        hints.collect(7, &[None, None], &[false; 2], 1, &mut requests);
+        hints.collect(7, &[None, None], &[false; 2], &mut requests);
     }
     assert_eq!(requests, [(0, 7)]);
     hints.pixels_per_unit = 9.;
-    hints.collect(7, &[None, None], &[false; 2], 1, &mut requests);
+    hints.collect(7, &[None, None], &[false; 2], &mut requests);
     assert_eq!(requests, [(0, 7), (1, 7)]);
-    hints.collect(7, &[None, None], &[false; 2], 1, &mut requests);
+    hints.collect(7, &[None, None], &[false; 2], &mut requests);
     hints.pixels_per_unit = 9.;
-    hints.collect(7, &[Some(0), None], &[false, true], 1, &mut requests);
+    hints.collect(7, &[Some(0), None], &[false, true], &mut requests);
     assert_eq!(requests.len(), 2);
 }
 
@@ -71,6 +71,77 @@ fn prefetch_uses_dependency_budget_without_gpu_feedback() -> Result<()> {
     assert_eq!(system.stats.feedback_requests, 0);
     assert_eq!(system.stats.stream_pages_resident, 1);
     assert_eq!(system.stats.shadow_installs, 0);
+    // A stationary view must continue the initial burst even across a
+    // zero-budget frame. The GPU has not issued any feedback requests.
+    system.hint_view(aid, 1e6);
+    let paused = PageBudgets {
+        geometry_installs: 0,
+        ..budgets
+    };
+    system.tick_streaming_and_uploads(&[], &[], &mut ring, 2, 1, paused)?;
+    assert_eq!(system.stats.prefetched_pages, 0);
+    system.hint_view(aid, 1e6);
+    system.tick_streaming_and_uploads(&[], &[], &mut ring, 3, 2, budgets)?;
+    assert_eq!(system.stats.prefetched_pages, 1);
+    assert_eq!(system.stats.stream_pages_resident, 2);
+    Ok(())
+}
+
+#[test]
+fn a_deferred_hint_cools_on_retreat_and_a_paused_hint_resumes() {
+    let mut hints = ViewHints {
+        errors: vec![1., 0.5],
+        deferred: vec![0, 1],
+        pixels_per_unit: 1.5,
+        previous: 4.,
+    };
+    let mut requests = Vec::new();
+    hints.collect(7, &[None; 2], &[false; 2], &mut requests);
+    assert_eq!(requests, [(0, 7)]);
+    assert!(hints.deferred.is_empty());
+    hints.pixels_per_unit = 4.;
+    hints.pause();
+    hints.pixels_per_unit = 4.;
+    hints.collect(7, &[None; 2], &[true, false], &mut requests);
+    assert_eq!(requests, [(0, 7), (1, 7)]);
+}
+
+#[test]
+fn speculative_geometry_does_not_replace_a_visible_page_that_took_the_last_slot() -> Result<()> {
+    let mesh = primitives::uv_sphere(64, 48);
+    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
+    let pack = || pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
+    let device = VulkanDevice::new(false)?;
+    let mut system =
+        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
+    let (a, _, _) = system.register_asset("prediction", pack())?.unwrap();
+    let (b, _, _) = system.register_asset("visible", pack())?.unwrap();
+    system.free_stream_slots = vec![0];
+    let first = system.assets[b as usize].as_ref().unwrap().num_root_pages;
+    let budgets = PageBudgets::default();
+    system.hint_view(a, 1e6);
+    system.request_view_pages(&[], &[], 1, budgets, 1)?;
+    assert_eq!(system.stats.prefetched_pages, 1);
+    let mut staging = StagingRingBuffer::new(device, 4 << 20)?;
+    system.tick_streaming_and_uploads(
+        &[(((b << 16) | first) + 1, 32769)],
+        &[],
+        &mut staging,
+        2,
+        1,
+        budgets,
+    )?;
+    assert_eq!(
+        system.resident_stream[0].as_ref().unwrap().runtime_asset_id,
+        b
+    );
+    assert!(system.ready_stream_pages.is_empty());
+    system.tick_streaming_and_uploads(&[], &[], &mut staging, 3, 2, budgets)?;
+    assert_eq!(
+        system.resident_stream[0].as_ref().unwrap().runtime_asset_id,
+        b
+    );
+    assert_eq!(system.stats.total_pages_evicted, 0);
     Ok(())
 }
 

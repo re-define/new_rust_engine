@@ -59,6 +59,13 @@ impl GeometryStreamingSystem {
             if s_idx >= asset.num_streaming_pages as usize {
                 continue;
             }
+            if p_prio == Self::PREFETCH_PRIORITY
+                && (asset.stream_pending_io[s_idx] || asset.stream_to_phys[s_idx].is_some())
+            {
+                // A speculative descendant cannot demote an in-flight
+                // parent or keep an already resident parent hot.
+                continue;
+            }
             let old = asset.stream_priority[s_idx];
             let same_frame = asset.stream_last_request_frame[s_idx] == self.frame_counter;
             if !expanded && same_frame && old >= p_prio {
@@ -72,9 +79,8 @@ impl GeometryStreamingSystem {
             }
             if !expanded {
                 self.requests.push((p_idx, p_prio, true));
-                let parent_prio = if p_prio == Self::MAIN_PRIORITY {
-                    // Predicted reads keep the lowest main-view priority even
-                    // for deep chains. Logical page order installs parents first.
+                let parent_prio = if p_prio == Self::PREFETCH_PRIORITY {
+                    // Logical page order installs speculative parents first.
                     p_prio
                 } else if p_prio < Self::MAIN_PRIORITY {
                     (p_prio + 1).min(Self::MAIN_PRIORITY - 1)
@@ -146,6 +152,15 @@ impl GeometryStreamingSystem {
 
     fn prefetch_view(&mut self, cur_tl: u64, installs: usize) -> Result<()> {
         self.stats.prefetched_pages = 0;
+        let before = self.reads.len() as u32 + self.ready_stream_pages.len() as u32;
+        let limit =
+            (Self::MAX_PENDING_PAGES / 2).min(before.saturating_add(installs.min(32) as u32));
+        if before >= limit {
+            for asset in self.assets.iter_mut().flatten() {
+                asset.hints.pause();
+            }
+            return Ok(());
+        }
         let mut requested = Vec::new();
         for (aid, slot) in self.assets.iter_mut().enumerate() {
             if let Some(a) = slot {
@@ -153,32 +168,30 @@ impl GeometryStreamingSystem {
                     aid as u32,
                     &a.stream_to_phys,
                     &a.stream_pending_io,
-                    a.num_root_pages,
                     &mut requested,
                 );
             }
         }
-        if installs == 0 || requested.is_empty() {
-            return Ok(());
-        }
         // Interleave coarse pages across assets. GPU requests already entered
         // the queue and retain higher priority. Leave half the IO slots free.
         requested.sort_unstable();
-        let before = self.reads.len() as u32 + self.ready_stream_pages.len() as u32;
-        let limit =
-            (Self::MAX_PENDING_PAGES / 2).min(before.saturating_add(installs.min(32) as u32));
         for (index, aid) in requested {
-            if self.reads.len() as u32 + self.ready_stream_pages.len() as u32 >= limit {
-                break;
+            if self.reads.len() + self.ready_stream_pages.len() < limit as usize {
+                let page = self.assets[aid as usize].as_ref().unwrap().num_root_pages + index;
+                self.request_streaming_page_with_parents(
+                    aid,
+                    page,
+                    Self::PREFETCH_PRIORITY,
+                    cur_tl,
+                    limit,
+                )?;
             }
-            let page = self.assets[aid as usize].as_ref().unwrap().num_root_pages + index;
-            self.request_streaming_page_with_parents(
-                aid,
-                page,
-                Self::MAIN_PRIORITY,
-                cur_tl,
-                limit,
-            )?;
+            // A parent alone can exhaust the remaining budget. Test the
+            // requested page itself, including lane backpressure.
+            let a = self.assets[aid as usize].as_mut().unwrap();
+            if !a.stream_pending_io[index as usize] && a.stream_to_phys[index as usize].is_none() {
+                a.hints.deferred.push(index);
+            }
         }
         self.stats.prefetched_pages =
             self.reads.len() as u32 + self.ready_stream_pages.len() as u32 - before;
@@ -234,7 +247,7 @@ impl GeometryStreamingSystem {
                 continue;
             }
             let req_page = raw & 0xFFFF;
-            let prio = raw_prio.min(u16::MAX as u32 - 16) as u16;
+            let prio = raw_prio.clamp(1, u16::MAX as u32 - 16) as u16;
             if prio < Self::MAIN_PRIORITY {
                 self.stats.shadow_requests += 1;
                 if budgets.shadow_geometry_installs == 0 {

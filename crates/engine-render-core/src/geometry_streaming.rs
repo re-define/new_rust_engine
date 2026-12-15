@@ -50,12 +50,19 @@ pub struct GeomStreamStats {
 /// Parent cut error per logical page, reduced once at registration. The
 /// renderer only needs a single maximum projected scale across instances.
 struct ViewHints {
-    pages: Vec<(u32, f32)>,
+    errors: Vec<f32>,
+    // Streaming-page offsets that crossed a threshold but did not fit
+    // the admission budget. Resident pages never enter this list.
+    deferred: Vec<u32>,
     pixels_per_unit: f32,
     previous: f32,
 }
 
 impl ViewHints {
+    const THRESHOLD: f32 = GeometryStreamingSystem::BASE_ERROR_PX / 1.2;
+    fn still_needed(&self, index: usize) -> bool {
+        self.errors[index] * self.previous >= Self::THRESHOLD
+    }
     fn new(groups: &[GpuPagedClusterGroup], roots: u32, streams: usize) -> Self {
         let mut errors = vec![0.0_f32; streams];
         for g in groups {
@@ -67,44 +74,48 @@ impl ViewHints {
                 *error = error.max(g.parent_error);
             }
         }
-        // Logical page numbers are topological, coarse to fine.
-        let pages = errors
-            .into_iter()
-            .enumerate()
-            .filter(|(_, error)| *error > 0.)
-            .map(|(i, error)| (roots + i as u32, error))
-            .collect();
         Self {
-            pages,
+            errors,
+            deferred: Vec::new(),
             pixels_per_unit: 0.,
             previous: 0.,
         }
     }
-
+    fn pause(&mut self) {
+        // Do not acknowledge a finer cut until the dispatcher has room.
+        self.previous = self.previous.min(std::mem::take(&mut self.pixels_per_unit));
+        if self.previous == 0. {
+            self.deferred.clear();
+        }
+    }
     fn collect(
         &mut self,
         aid: u32,
         resident: &[Option<u32>],
         pending: &[bool],
-        roots: u32,
         out: &mut Vec<(u32, u32)>,
     ) {
         let current = std::mem::take(&mut self.pixels_per_unit);
         let previous = std::mem::replace(&mut self.previous, current);
-        // Lead the GPU cut by 20%. Only crossing into a finer band creates
-        // demand. Never refresh LRU for speculative, already resident pages.
-        if current <= previous {
-            return;
+        let threshold = Self::THRESHOLD;
+        let wanted = |i: usize, error: f32| {
+            error * current >= threshold && resident[i].is_none() && !pending[i]
+        };
+        // Retry unmet work while the view still needs it. Any page that
+        // crossed the threshold again is handled by the main scan below.
+        for index in self.deferred.drain(..) {
+            let i = index as usize;
+            let error = self.errors[i];
+            if error * previous >= threshold && wanted(i, error) {
+                out.push((index, aid));
+            }
         }
-        let threshold = GeometryStreamingSystem::BASE_ERROR_PX / 1.2;
-        for &(page, error) in &self.pages {
-            let i = (page - roots) as usize;
-            if error * previous < threshold
-                && error * current >= threshold
-                && resident[i].is_none()
-                && !pending[i]
-            {
-                out.push((page - roots, aid));
+        // Lead the GPU cut by 20%. Never pin or refresh resident pages.
+        if current > previous {
+            for (i, &error) in self.errors.iter().enumerate() {
+                if error * previous < threshold && wanted(i, error) {
+                    out.push((i as u32, aid));
+                }
             }
         }
     }
@@ -258,6 +269,9 @@ impl GeometryStreamingSystem {
     }
 
     pub const BASE_ERROR_PX: f32 = 1.65;
+    // GPU requests always carry at least one unit of error priority.
+    // CPU hints may fill free slots but must yield to either GPU view.
+    const PREFETCH_PRIORITY: u16 = 0;
     const MAIN_PRIORITY: u16 = 1 << 15;
     pub const MAX_ROOT_PAGES: u32 = 512;
     pub const MAX_STREAMING_PAGES: u32 = crate::layout::GEOM_MAX_STREAM_PAGES;
