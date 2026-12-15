@@ -219,6 +219,7 @@ fn main() {
         ("CULL_FRUSTUM_COMP", "cull_frustum.slang", "cs_main", "compute", "cull_frustum.comp.spv", &[]),
         ("HIZ_BUILD_COMP", "hiz_build.slang", "cs_main", "compute", "hiz_build.comp.spv", &[]),
         ("VSM_CHECK_COMP", "cluster_shadow_cull.slang", "cs_check", "compute", "vsm_check.comp.spv", &[]),
+        ("VSM_INDEXED_COMP", "shadow_indexed.slang", "cs_main", "compute", "vsm_indexed.comp.spv", &[]),
         ("VSM_SEED_COMP", "shadow_nodes.slang", "cs_seed", "compute", "vsm_seed.comp.spv", &[]),
         ("VSM_NODES_COMP", "shadow_nodes.slang", "cs_nodes", "compute", "vsm_nodes.comp.spv", &[]),
         ("VSM_RETRY_COMP", "cluster_shadow_cull.slang", "cs_retry", "compute", "vsm_retry.comp.spv", &[]),

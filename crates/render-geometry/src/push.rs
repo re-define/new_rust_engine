@@ -17,11 +17,7 @@ pub(super) struct CullPush {
     pub(super) camera_bda: u64,
     pub(super) instances_bda: u64,
     pub(super) indirect_main_bda: u64,
-    pub(super) indirect_near_bda: u64,
-    pub(super) indirect_far_bda: u64,
     pub(super) visible_main_bda: u64,
-    pub(super) visible_near_bda: u64,
-    pub(super) visible_far_bda: u64,
     pub(super) hiz_bda: u64,
     pub(super) deferred_occ_bda: u64,
     pub(super) stats_bda: u64,
@@ -32,7 +28,7 @@ pub(super) struct CullPush {
     pub(super) pass_mode: u32,
     pub(super) _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<CullPush>() == 112);
+const _: () = assert!(std::mem::size_of::<CullPush>() == 80);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

@@ -1,23 +1,11 @@
-// Frustum, two-phase Hi-Z and shadow lists for traditional indexed draws.
+// Frustum and two-phase Hi-Z for traditional indexed draws.
 import common;
-
-struct IndirectDrawCmd {
-    uint index_count;
-    uint instance_count;
-    uint first_index;
-    int  vertex_offset;
-    uint first_instance;
-};
 
 struct CullPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t indirect_main_bda;
-    uint64_t indirect_near_bda;
-    uint64_t indirect_far_bda;
     uint64_t visible_main_bda;
-    uint64_t visible_near_bda;
-    uint64_t visible_far_bda;
     uint64_t hiz_bda;
     uint64_t deferred_occ_bda;
     uint64_t stats_bda;
@@ -30,12 +18,6 @@ struct CullPush {
 };
 
 [[vk::push_constant]] ConstantBuffer<CullPush> pc;
-
-bool sphereInOrthoCascade(float4x4 svp, float3 center, float radius, float half_extent) {
-    float4 c = mul(svp, float4(center, 1.0));
-    float margin = (radius / max(half_extent, 1.0)) + 0.04;
-    return abs(c.x) <= (1.0 + margin) && abs(c.y) <= (1.0 + margin);
-}
 
 void appendDraw(uint64_t draws, uint64_t visible, GpuDrawInstance inst, uint idx) {
     IndirectDrawCmd* cmds = (IndirectDrawCmd*)draws;
@@ -75,7 +57,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
     GpuMeshTableEntry mesh = instMesh(inst, cam);
-    uint flags = instFlags(inst);
 
     if (inst.assembly_transform_count > 0u || mesh.cluster_asset_bda != 0) return;
 
@@ -101,13 +82,4 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             appendDraw(pc.indirect_main_bda, pc.visible_main_bda, inst, idx);
         }
     }
-
-    // Both shadow lists use the same conservative far-cascade extent.
-    uint casts = flags & (INST_FLAG_CAST_SHADOW_NEAR | INST_FLAG_CAST_SHADOW_FAR);
-    if (casts == 0u || !sphereInOrthoCascade(cam.shadow_view_proj_far, center, radius,
-                                            cam.shadow_cascade_params.y)) return;
-    if ((casts & INST_FLAG_CAST_SHADOW_NEAR) != 0u)
-        appendDraw(pc.indirect_near_bda, pc.visible_near_bda, inst, idx);
-    if ((casts & INST_FLAG_CAST_SHADOW_FAR) != 0u)
-        appendDraw(pc.indirect_far_bda, pc.visible_far_bda, inst, idx);
 }

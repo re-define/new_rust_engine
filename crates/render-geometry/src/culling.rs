@@ -12,11 +12,7 @@ impl Geometry<'_> {
             camera_bda: fb.camera_buf.device_address,
             instances_bda: scene.instances_gpu_buf.device_address,
             indirect_main_bda: lists.indirect.device_address,
-            indirect_near_bda: fb.indirect_near_buf.device_address,
-            indirect_far_bda: fb.indirect_far_buf.device_address,
             visible_main_bda: lists.visible.device_address,
-            visible_near_bda: fb.visible_near_buf.device_address,
-            visible_far_bda: fb.visible_far_buf.device_address,
             hiz_bda: t.hiz_pyramid_buf.device_address,
             deferred_occ_bda: fb.deferred_occ_buf.device_address,
             stats_bda: fb.feedback_buf.device_address,
@@ -27,12 +23,6 @@ impl Geometry<'_> {
             pass_mode: phase.bit(),
             _pad0: 0,
         };
-        let shadow_lists = [
-            (&fb.indirect_near_buf, ComputeStorageReadWrite),
-            (&fb.indirect_far_buf, ComputeStorageReadWrite),
-            (&fb.visible_near_buf, ComputeStorageWrite),
-            (&fb.visible_far_buf, ComputeStorageWrite),
-        ];
         self.emit(
             phase.choose(
                 "GpuCullPass1_FrustumAndPrevHiZ",
@@ -51,9 +41,7 @@ impl Geometry<'_> {
                     phase.choose(ComputeStorageWrite, ComputeStorageRead),
                 ),
                 (&fb.feedback_buf, ComputeStorageReadWrite),
-            ]
-            .into_iter()
-            .chain(shadow_lists.into_iter().take(phase.choose(4, 0))),
+            ],
         );
     }
     pub(super) fn seed(&mut self) {

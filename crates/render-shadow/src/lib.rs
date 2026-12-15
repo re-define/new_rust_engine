@@ -31,7 +31,7 @@ struct ShadowDepthPush {
     skin_mats_bda: u64,
     visible_indices_bda: u64,
     base_instance: u32,
-    cascade_idx: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -199,6 +199,7 @@ pub enum Vsm {
     Invalidate,
     Mark,
     Allocate,
+    Indexed,
     Traverse,
     Cull,
     Check,
@@ -217,6 +218,7 @@ impl RenderSystem for Vsm {
         env.config.enable_shadows
             && scene.rays.tlas == 0
             && match self {
+                Self::Indexed => scene.draw_batches.iter().any(|b| b.cast_shadow),
                 Self::Invalidate => scene.active_instance_count > 0,
                 Self::Traverse | Self::Cull | Self::Check | Self::Retry | Self::CheckRetry => {
                     scene.device.supports_mesh_shader
@@ -351,6 +353,7 @@ impl RenderSystem for Vsm {
                     false,
                 );
             }
+            Indexed => culling::indexed(env, rdg),
             Traverse => culling::walk(env, rdg)?,
             Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg),
             ClearTiles | Merge => {

@@ -243,6 +243,13 @@ fn shadows(g: &mut RenderSystemGraph) {
         Vsm::CheckRetry,
     );
     g.add(
+        S::new("IndexedShadowCull")
+            .after(&["VsmAllocate", "ShadowCheckRetry"])
+            .reads(&["Instances", "VsmMapping", "WantedPages", "DrawBatches"])
+            .writes(&["IndexedShadowLists"]),
+        Vsm::Indexed,
+    );
+    g.add(
         S::new("VsmClearTiles")
             .after(&["VsmAllocate"])
             .reads(&["DirtyPages"])
@@ -251,15 +258,20 @@ fn shadows(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("VsmRasterNear")
-            .after(&["VsmClearTiles", "ShadowCheckRetry"])
-            .reads(&["VsmMapping", "ShadowJobs", "DrawBatches", "SkinBuffer"])
+            .after(&["VsmClearTiles", "ShadowCheckRetry", "IndexedShadowCull"])
+            .reads(&[
+                "VsmMapping",
+                "ShadowJobs",
+                "IndexedShadowLists",
+                "SkinBuffer",
+            ])
             .writes(&["VsmDepth"]),
         Vsm::RasterNear,
     );
     g.add(
         S::new("VsmRasterFar")
-            .after(&["ShadowCheckRetry"])
-            .reads(&["ShadowJobs", "DrawBatches", "SkinBuffer"])
+            .after(&["ShadowCheckRetry", "IndexedShadowCull"])
+            .reads(&["ShadowJobs", "IndexedShadowLists", "SkinBuffer"])
             .writes(&["FarDepth"]),
         Vsm::RasterFar,
     );

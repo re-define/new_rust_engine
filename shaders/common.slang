@@ -184,6 +184,14 @@ uint previousSkinOffset(GpuDrawInstance inst) {
 bool hasSkinPalette(GpuDrawInstance inst, uint64_t matrices) {
     return inst.skin_offset != 0xFFFFFFFFu && matrices != 0 && instSkinCount(inst) > 0u;
 }
+struct IndirectDrawCmd {
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    int  vertex_offset;
+    uint first_instance;
+};
+
 uint instBatchIdx(GpuDrawInstance inst)     { return inst.batch_and_base & 0xFFFu; }
 
 // Streaming-invariant per-instance seed derived from scene-relative world position (1cm grid) + mesh_idx:

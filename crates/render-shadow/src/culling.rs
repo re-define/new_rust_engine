@@ -6,6 +6,71 @@ use RdgBufferUsage::{
 };
 use engine_render_core::gpu_scene::BvhPass;
 
+// Pack the clipmap in the low three bits. Each batch owns VSM_LEVELS
+// entries per instance in the near list and one in the far list.
+const _: () = assert!(
+    engine_render_core::layout::VSM_PAGE_WIDTHS.len() <= 8
+        && GpuSceneCache::MAX_INSTANCES <= 1 << 29
+);
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct IndexedShadowPush {
+    camera: u64,
+    instances: u64,
+    frame: u64,
+    mapping: u64,
+    wanted: u64,
+    near_args: u64,
+    far_args: u64,
+    near_visible: u64,
+    far_visible: u64,
+    count: u32,
+    padding: u32,
+}
+const _: () = assert!(std::mem::size_of::<IndexedShadowPush>() == 80);
+
+pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph) {
+    let s = env.gpu_scene;
+    let fb = &s.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+    let pc = IndexedShadowPush {
+        camera: fb.camera_buf.device_address,
+        instances: s.instances_gpu_buf.device_address,
+        frame: fb.vsm_frame_buf.device_address,
+        mapping: s.vsm_mapping_buf.device_address,
+        wanted: fb.vsm_wanted_buf.device_address,
+        near_args: fb.indirect_near_buf.device_address,
+        far_args: fb.indirect_far_buf.device_address,
+        near_visible: fb.visible_near_buf.device_address,
+        far_visible: fb.visible_far_buf.device_address,
+        count: s.active_instance_count,
+        padding: 0,
+    };
+    let buffers = [
+        (&s.instances_gpu_buf, Read),
+        (&s.vsm_mapping_buf, Read),
+        (&fb.vsm_wanted_buf, Read),
+        (&fb.indirect_near_buf, Update),
+        (&fb.indirect_far_buf, Update),
+        (&fb.visible_near_buf, Write),
+        (&fb.visible_far_buf, Write),
+    ]
+    .into_iter()
+    .map(|(b, usage)| (rdg.track_buffer(b.handle), usage))
+    .collect();
+    rdg.add_system(
+        "IndexedShadowCull",
+        RdgQueue::Graphics,
+        vec![],
+        buffers,
+        GpuCommand::Compute {
+            pipeline: s.pipelines.vsm_indexed,
+            push_constants: bytemuck::bytes_of(&pc).to_vec(),
+            groups: [pc.count.div_ceil(64), 1, 1],
+        },
+        false,
+    );
+}
+
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct ShadowWalkPush {

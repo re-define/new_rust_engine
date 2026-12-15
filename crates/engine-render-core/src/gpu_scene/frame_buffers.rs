@@ -226,7 +226,7 @@ impl DynamicFrameBuffers {
             visible_near_buf: buffer(
                 MemoryClass::Shadow,
                 "VisibleNear",
-                vis_bytes,
+                vis_bytes * crate::layout::VSM_PAGE_WIDTHS.len() as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,

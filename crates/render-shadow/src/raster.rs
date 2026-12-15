@@ -105,30 +105,27 @@ pub(super) fn record(
     };
     let mut secondary_cmds =
         env.record_depth_batches(&casters, depth_format, sm_ext, pipeline, |rec, b| {
-            let mut pc = ShadowDepthPush {
+            let pc = ShadowDepthPush {
                 raster,
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
                 skin_mats_bda: skin_bda,
                 visible_indices_bda: visible.device_address,
-                base_instance: b.base_instance,
-                cascade_idx: 0,
+                base_instance: if virtual_pages {
+                    b.base_instance * engine_render_core::layout::VSM_PAGE_WIDTHS.len() as u32
+                } else {
+                    b.base_instance
+                },
+                _pad: 0,
             };
             rec.bind_index_buffer(b.index_buffer, 0, b.index_type);
-            for level in 0..if virtual_pages {
-                engine_render_core::layout::VSM_PAGE_WIDTHS.len() as u32
-            } else {
-                1
-            } {
-                pc.cascade_idx = level;
-                rec.push_constants(&pc);
-                rec.draw_indexed_indirect(
-                    indirect.handle,
-                    (b.batch_idx as u64) * (indirect_stride as u64),
-                    1,
-                    indirect_stride,
-                );
-            }
+            rec.push_constants(&pc);
+            rec.draw_indexed_indirect(
+                indirect.handle,
+                u64::from(b.batch_idx) * u64::from(indirect_stride),
+                1,
+                indirect_stride,
+            );
         })?;
 
     // Append Coarse-LOD `VK_EXT_mesh_shader` Cluster DAG Shadow Casters!
