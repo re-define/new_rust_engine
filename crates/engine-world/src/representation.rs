@@ -234,6 +234,10 @@ impl Visitor<'_> {
         }
     }
     fn visit(&mut self, id: u32) {
+        self.descend(id, 0.);
+    }
+
+    fn descend(&mut self, id: u32, inherited: f32) {
         self.output.stats.visited += 1;
         let n = &self.nodes[id as usize];
         let history = &self.history[id as usize];
@@ -246,9 +250,9 @@ impl Visitor<'_> {
         history.remaining = if visible {
             self.plan.retention()
         } else if was {
-            (history.remaining - self.dt.unwrap_or(0.)).max(0.)
+            (history.remaining - self.dt.unwrap_or(0.)).max(inherited)
         } else {
-            0.
+            inherited
         };
         history.active = visible || history.remaining > 0.;
         if !history.active {
@@ -263,7 +267,7 @@ impl Visitor<'_> {
             return;
         }
         if n.aggregate.is_empty() {
-            self.original(n);
+            self.original(n, inherited);
             return;
         }
         let (dist, cutoff) = self.distance_and_cutoff(n);
@@ -273,42 +277,57 @@ impl Visitor<'_> {
         } else {
             cutoff + f64::from(cfg.hysteresis_m)
         };
-        // While retiring a subtree, keep the previous cut. Switching to a
-        // newly distant mesh would issue IO solely for a view we just left.
+        // Retention can outlast the predicting source or a camera turn.
+        // Don't order a new coarse mesh on exit, but still enforce the
+        // current lens' screen-error limit for every retained page.
+        let was_merged = was && history.aggregate;
         let merged = if visible {
             dist >= threshold
         } else {
-            history.aggregate
+            was_merged && dist >= f64::from(n.error_m) * self.projection
         };
         if was && merged != history.aggregate {
             self.output.stats.switches += 1;
         }
         history.aggregate = merged;
+        // An original child retained after a parent split may enter the
+        // guard band from outside. Keep requesting its next cut in that band,
+        // just as we would for an inactive node approaching the same edge.
+        let guard = f64::from(cfg.prewarm_m);
+        let warm = reach >= -guard;
         if merged {
             self.output.visible.extend(n.aggregate.clone());
             self.output.stats.aggregates += n.aggregate.len() as u32;
-            if visible && dist < cutoff + f64::from(cfg.prewarm_m) {
+            if warm && dist < cutoff + guard {
                 self.output.prewarm.extend(n.original.clone());
                 for &child in &n.children {
                     self.warm(child);
                 }
             }
         } else {
-            if visible && dist + f64::from(cfg.prewarm_m) >= cutoff {
+            if warm && dist + guard >= cutoff {
                 self.output.prewarm.extend(n.aggregate.clone());
             }
-            self.original(n);
+            // A merged parent also drew children beyond the current sector.
+            // Give its full replacement the unexpired coverage once, so it
+            // can crossfade together without refreshing its lease each tick.
+            let remaining = if was_merged {
+                history.remaining
+            } else {
+                inherited
+            };
+            self.original(n, remaining);
         }
     }
 
-    fn original(&mut self, n: &RepresentationNode) {
+    fn original(&mut self, n: &RepresentationNode, inherited: f32) {
         if !n.original.is_empty() {
             self.output.stats.originals += n.original.len() as u32;
             self.output.stats.visible_leaves += 1;
             self.output.visible.extend(n.original.clone());
         }
         for &child in &n.children {
-            self.visit(child);
+            self.descend(child, inherited);
         }
     }
 }
@@ -424,6 +443,87 @@ mod tests {
         index.resolve(&start, None);
         assert_eq!(index.selection.visible, [count]);
         assert!(index.selection.stats.visited <= 32);
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_prewarm_band_includes_the_retained_outer_child() -> Result<()> {
+        let mut outer = leaf(2);
+        outer.min.x = -70.;
+        outer.max.x = -70.;
+        let mut parent = leaf(4);
+        parent.min.x = -70.;
+        parent.level = 1;
+        parent.original = 0..0;
+        parent.aggregate = 4..5;
+        parent.children = vec![0, 1];
+        let mut index = RepresentationIndex::new(config(), vec![leaf(0), outer, parent], 5)?;
+        let cfg = StreamingConfig {
+            active_radius_m: 10.,
+            prefetch_radius_m: 32.,
+            proxy_radius_m: 120.,
+            ring_hysteresis_m: 2.,
+            view_coverage: Some(crate::ViewCoverage {
+                detail_ahead_m: 0.,
+                proxy_ahead_m: 0.,
+                prediction_limit_m: 50.,
+                retention_s: 0.5,
+            }),
+            ..Default::default()
+        };
+        let plan = |x| cfg.plan(StreamSources::camera(DVec3::X * x), StreamView::default());
+        index.resolve(&plan(110.), None);
+        assert_eq!(index.selection.visible, [4]);
+        // The parent splits at 80 m. Its second child is still 140 m away,
+        // outside demand but just inside the 20 m prewarm band.
+        index.resolve(&plan(70.), Some(0.016));
+        assert_eq!(index.selection.visible, [1, 2]);
+        assert_eq!(index.selection.prewarm, [4, 3]);
+        index.resolve(&plan(50.), Some(0.016));
+        assert_eq!(index.selection.visible, [1, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retiring_subtree_obeys_the_new_lens_without_dropping_its_leaves() -> Result<()> {
+        let mut parent = leaf(4);
+        parent.level = 1;
+        parent.error_m = 0.25;
+        parent.original = 0..0;
+        parent.aggregate = 4..5;
+        parent.children = vec![0, 1];
+        let mut index = RepresentationIndex::new(config(), vec![leaf(0), leaf(2), parent], 5)?;
+        let cfg = StreamingConfig {
+            active_radius_m: 10.,
+            prefetch_radius_m: 32.,
+            proxy_radius_m: 82.,
+            ring_hysteresis_m: 2.,
+            view_coverage: Some(crate::ViewCoverage {
+                detail_ahead_m: 0.,
+                proxy_ahead_m: 120.,
+                prediction_limit_m: 50.,
+                retention_s: 0.5,
+            }),
+            ..Default::default()
+        };
+        let plan = |dir, height| {
+            cfg.plan(
+                StreamSources::camera(DVec3::X * 110.),
+                StreamView::new(dir, std::f32::consts::FRAC_PI_2, 1.).with_height(height),
+            )
+        };
+        index.resolve(&plan(-DVec3::X, 720), None);
+        assert_eq!(index.selection.visible, [4]);
+        index.resolve(&plan(DVec3::X, 720), Some(0.125));
+        assert_eq!(index.selection.visible, [4]);
+        // At 2160p the same parent would project 2.45 pixels (>2).
+        index.resolve(&plan(DVec3::X, 2160), Some(0.125));
+        assert_eq!(index.selection.visible, [0, 2]);
+        assert_eq!(index.selection.stats.switches, 1);
+        for remaining in [true, false] {
+            index.resolve(&plan(DVec3::X, 720), Some(0.125));
+            assert_eq!(index.selection.visible.len(), if remaining { 2 } else { 0 });
+        }
         Ok(())
     }
 
