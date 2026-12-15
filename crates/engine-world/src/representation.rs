@@ -1,0 +1,360 @@
+//! Spatial selection of render representations. Keys below refer to immutable
+//! Render ECS pages. No entity, mesh handle, material or GPU object lives here.
+use crate::streaming::StreamPlan;
+use anyhow::{Result, ensure};
+use glam::{DVec2, DVec3};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepresentationConfig {
+    /// Independent of the world cell grid. Level n doubles this extent n times.
+    pub leaf_m: f32,
+    pub levels: u8,
+    pub aggregate_m: f32,
+    pub hysteresis_m: f32,
+    pub prewarm_m: f32,
+    pub max_error_px: f32,
+}
+impl RepresentationConfig {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            (1..=12).contains(&self.levels)
+                && [self.leaf_m, self.aggregate_m, self.max_error_px]
+                    .into_iter()
+                    .all(|n| n.is_finite() && n > 0.)
+                && self.hysteresis_m.is_finite()
+                && self.hysteresis_m >= 0.
+                && self.prewarm_m.is_finite()
+                && self.prewarm_m >= self.hysteresis_m,
+            "invalid representation grid, transition or warmup distance"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RepresentationNode {
+    pub level: u8,
+    pub min: DVec3,
+    pub max: DVec3,
+    /// Landmarks and large silhouettes use the extended horizon.
+    pub horizon: bool,
+    /// Conservative geometric error for the complete merged representation.
+    pub error_m: f32,
+    pub original: Range<u32>,
+    pub aggregate: Range<u32>,
+    pub children: Vec<u32>,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct RepresentationStats {
+    pub visited: u32,
+    pub visible_leaves: u32,
+    pub aggregates: u32,
+    pub originals: u32,
+    pub prewarm: u32,
+    pub switches: u32,
+}
+
+#[derive(Default)]
+struct History {
+    frame: u64,
+    active: bool,
+    aggregate: bool,
+    remaining: f32,
+}
+
+#[derive(Default)]
+pub struct RepresentationSelection {
+    pub visible: Vec<u32>,
+    pub prewarm: Vec<u32>,
+    pub stats: RepresentationStats,
+}
+
+/// Nodes are built in post-order. A subtree contributes either its entire
+/// merged range or its children, never both, including on a camera cut.
+pub struct RepresentationIndex {
+    config: RepresentationConfig,
+    nodes: Vec<RepresentationNode>,
+    roots: Vec<u32>,
+    history: Vec<History>,
+    frame: u64,
+    pub(crate) selection: RepresentationSelection,
+}
+impl RepresentationIndex {
+    pub fn new(
+        config: RepresentationConfig,
+        nodes: Vec<RepresentationNode>,
+        pages: u32,
+    ) -> Result<Self> {
+        config.validate()?;
+        let mut parented = vec![false; nodes.len()];
+        let mut assigned = vec![false; pages as usize];
+        for (i, n) in nodes.iter().enumerate() {
+            ensure!(
+                n.min.is_finite()
+                    && n.max.is_finite()
+                    && n.min.cmple(n.max).all()
+                    && n.error_m.is_finite()
+                    && n.error_m >= 0.
+                    && n.level < config.levels,
+                "invalid representation bounds or error"
+            );
+            ensure!(
+                n.original.is_empty() != n.children.is_empty(),
+                "expected original pages or children"
+            );
+            for range in [&n.original, &n.aggregate] {
+                ensure!(
+                    range.start <= range.end && range.end <= pages,
+                    "invalid render page range"
+                );
+                for page in range.clone() {
+                    ensure!(
+                        !std::mem::replace(&mut assigned[page as usize], true),
+                        "render page has multiple owners"
+                    );
+                }
+            }
+            for &child in &n.children {
+                let c = child as usize;
+                ensure!(
+                    c < i
+                        && nodes[c].level < n.level
+                        && !parented[c]
+                        && n.horizon == nodes[c].horizon
+                        && n.min.cmple(nodes[c].min).all()
+                        && n.max.cmpge(nodes[c].max).all(),
+                    "invalid representation subtree"
+                );
+                parented[c] = true;
+            }
+        }
+        ensure!(
+            assigned.into_iter().all(|v| v),
+            "unreachable representation pages"
+        );
+        let roots = parented
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (!v).then_some(i as u32))
+            .collect();
+        let history = std::iter::repeat_with(History::default)
+            .take(nodes.len())
+            .collect();
+        Ok(Self {
+            config,
+            nodes,
+            roots,
+            history,
+            frame: 0,
+            selection: Default::default(),
+        })
+    }
+    pub(crate) fn resolve(&mut self, plan: &StreamPlan, dt: Option<f32>) {
+        self.frame += 1;
+        self.selection.visible.clear();
+        self.selection.prewarm.clear();
+        self.selection.stats = RepresentationStats::default();
+        let mut visitor = Visitor {
+            config: self.config,
+            nodes: &self.nodes,
+            history: &mut self.history,
+            output: &mut self.selection,
+            frame: self.frame,
+            plan,
+            dt,
+        };
+        for &root in &self.roots {
+            visitor.visit(root);
+        }
+        self.selection.stats.prewarm = self.selection.prewarm.len() as u32;
+    }
+}
+
+struct Visitor<'a> {
+    config: RepresentationConfig,
+    nodes: &'a [RepresentationNode],
+    history: &'a mut [History],
+    output: &'a mut RepresentationSelection,
+    frame: u64,
+    plan: &'a StreamPlan,
+    dt: Option<f32>,
+}
+impl Visitor<'_> {
+    fn reach(&self, n: &RepresentationNode, was: bool) -> f64 {
+        let xz = |p: DVec3| DVec2::new(p.x, p.z);
+        self.plan.representation_reach(
+            xz((n.min + n.max) * 0.5),
+            xz((n.max - n.min) * 0.5),
+            n.horizon,
+            was,
+        )
+    }
+    fn distance_and_cutoff(&self, n: &RepresentationNode) -> (f64, f64) {
+        let eye = self.plan.eye();
+        let dist = eye.distance(eye.clamp(n.min, n.max));
+        let cfg = self.config;
+        let cutoff = (f64::from(cfg.aggregate_m) * f64::from(1u32 << n.level))
+            .max(f64::from(n.error_m) * self.plan.focal_px() / f64::from(cfg.max_error_px));
+        (dist, cutoff)
+    }
+    // Only warm the part of the next cut within the guard band. A sparse
+    // parent can be much wider than that band, especially above a valley.
+    fn warm(&mut self, id: u32) {
+        let n = &self.nodes[id as usize];
+        if self.reach(n, false) < -f64::from(self.config.prewarm_m) {
+            return;
+        }
+        let (dist, cutoff) = self.distance_and_cutoff(n);
+        if !n.aggregate.is_empty() && dist >= cutoff + f64::from(self.config.hysteresis_m) {
+            self.output.prewarm.extend(n.aggregate.clone());
+        } else if !n.original.is_empty() {
+            self.output.prewarm.extend(n.original.clone());
+        } else {
+            for &child in &n.children {
+                self.warm(child);
+            }
+        }
+    }
+    fn visit(&mut self, id: u32) {
+        self.output.stats.visited += 1;
+        let n = &self.nodes[id as usize];
+        let history = &self.history[id as usize];
+        let was = history.active && self.dt.is_some() && history.frame + 1 == self.frame;
+        let cfg = self.config;
+        let reach = self.reach(n, was);
+        let (dist, cutoff) = self.distance_and_cutoff(n);
+        let history = &mut self.history[id as usize];
+        history.frame = self.frame;
+        let visible = reach >= 0.;
+        history.remaining = if visible {
+            self.plan.retention()
+        } else if was {
+            (history.remaining - self.dt.unwrap_or(0.)).max(0.)
+        } else {
+            0.
+        };
+        history.active = visible || history.remaining > 0.;
+        if !history.active {
+            if reach >= -f64::from(cfg.prewarm_m) {
+                self.warm(id);
+            }
+            return;
+        }
+        let threshold = if was && history.aggregate {
+            cutoff
+        } else {
+            cutoff + f64::from(cfg.hysteresis_m)
+        };
+        let merged = !n.aggregate.is_empty() && dist >= threshold;
+        if was && merged != history.aggregate {
+            self.output.stats.switches += 1;
+        }
+        history.aggregate = merged;
+        if merged {
+            self.output.visible.extend(n.aggregate.clone());
+            self.output.stats.aggregates += n.aggregate.len() as u32;
+            if dist < cutoff + f64::from(cfg.prewarm_m) {
+                self.output.prewarm.extend(n.original.clone());
+                for &child in &n.children {
+                    self.warm(child);
+                }
+            }
+        } else {
+            if dist + f64::from(cfg.prewarm_m) >= cutoff {
+                self.output.prewarm.extend(n.aggregate.clone());
+            }
+            if !n.original.is_empty() {
+                self.output.stats.originals += n.original.len() as u32;
+                self.output.stats.visible_leaves += 1;
+                self.output.visible.extend(n.original.clone());
+            }
+            for &child in &n.children {
+                self.visit(child);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{StreamSources, StreamView, StreamingConfig};
+    fn config() -> RepresentationConfig {
+        RepresentationConfig {
+            leaf_m: 35.,
+            levels: 3,
+            aggregate_m: 40.,
+            hysteresis_m: 8.,
+            prewarm_m: 20.,
+            max_error_px: 2.,
+        }
+    }
+    fn leaf(i: u32) -> RepresentationNode {
+        RepresentationNode {
+            min: DVec3::ZERO,
+            max: DVec3::Y,
+            level: 0,
+            horizon: true,
+            error_m: 0.,
+            original: i..i + 1,
+            aggregate: i + 1..i + 2,
+            children: Vec::new(),
+        }
+    }
+    fn select(index: &mut RepresentationIndex, x: f64, height: u32) -> &RepresentationSelection {
+        let view = StreamView::new(-DVec3::X, std::f32::consts::FRAC_PI_2, 1.).with_height(height);
+        let cfg = StreamingConfig {
+            proxy_radius_m: 400.,
+            ..Default::default()
+        };
+        index.resolve(
+            &cfg.plan(StreamSources::camera(DVec3::X * x), view),
+            Some(0.016),
+        );
+        &index.selection
+    }
+
+    #[test]
+    fn exclusive_cut_warms_next_level_and_holds_the_previous_side_in_the_band() -> Result<()> {
+        let mut parent = leaf(4);
+        parent.original = 0..0;
+        parent.aggregate = 4..5;
+        parent.level = 1;
+        parent.children = vec![0, 1];
+        let mut index = RepresentationIndex::new(config(), vec![leaf(0), leaf(2), parent], 5)?;
+        let near = select(&mut index, 37., 720);
+        assert_eq!(near.visible, [0, 2]);
+        assert_eq!(near.prewarm, [1, 3]);
+        assert_eq!(select(&mut index, 46., 720).visible, [0, 2]);
+        assert_eq!(select(&mut index, 49., 720).visible, [1, 3]);
+        assert_eq!(select(&mut index, 41., 720).visible, [1, 3]);
+        let mid = select(&mut index, 74., 720);
+        assert_eq!(mid.visible, [1, 3]);
+        assert_eq!(mid.prewarm, [4]);
+        let far = select(&mut index, 90., 720);
+        assert_eq!(far.visible, [4]);
+        assert_eq!(far.prewarm, [1, 3]);
+        assert_eq!(far.stats.switches, 1);
+        assert_eq!(select(&mut index, 84., 720).visible, [4]);
+        assert_eq!(select(&mut index, 39., 720).visible, [0, 2]);
+        let outside = select(&mut index, 500., 720);
+        assert!(outside.visible.is_empty() && outside.prewarm.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn screen_error_can_override_distance_and_an_invalid_tree_cannot_publish() -> Result<()> {
+        let mut l = leaf(0);
+        l.error_m = 0.25;
+        let mut index = RepresentationIndex::new(config(), vec![l.clone()], 2)?;
+        assert_eq!(select(&mut index, 96., 720).visible, [1]);
+        assert_eq!(select(&mut index, 96., 2160).visible, [0]);
+        assert!(RepresentationIndex::new(config(), vec![l.clone(), l.clone()], 2).is_err());
+        l.children = vec![0];
+        l.original = 0..0;
+        assert!(RepresentationIndex::new(config(), vec![l], 2).is_err());
+        Ok(())
+    }
+}

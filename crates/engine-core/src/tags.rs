@@ -37,6 +37,8 @@ impl EntityTags {
     // Rendering & Lighting (bits 24..39)
     pub const VISIBLE: Self = Self(1 << 24);
     pub const CAST_SHADOW: Self = Self(1 << 25);
+    /// Explicit indexed draw, even when the mesh also has a cluster hierarchy.
+    pub const TRADITIONAL_MESH: Self = Self(1 << 26);
     pub const CLUSTER_LOD: Self = Self(1 << 27);
     pub const VOXEL_FOLIAGE: Self = Self(1 << 28);
     pub const LIGHT: Self = Self(1 << 29);

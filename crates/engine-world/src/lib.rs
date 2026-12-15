@@ -11,8 +11,13 @@ pub use ecs::{
     VisibilityComponent,
 };
 pub mod light;
+pub mod representation;
 pub mod scene_graph;
 pub mod streaming;
+pub use representation::{
+    RepresentationConfig, RepresentationIndex, RepresentationNode, RepresentationSelection,
+    RepresentationStats,
+};
 pub mod world;
 
 pub use block_soa::{BLOCK_ENTITY_CAPACITY, EntityRowData};

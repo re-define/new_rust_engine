@@ -43,10 +43,21 @@ pub(super) struct WorldPartition {
     stream_index: crate::streaming::StreamIndex,
     stream_queue: StreamQueue,
     changes: Vec<Transition>,
+    representations: Option<crate::RepresentationIndex>,
     building: Option<build::Build>,
     other_origins: Vec<DVec3>,
 }
 impl World {
+    pub fn install_representations(&mut self, index: crate::RepresentationIndex) {
+        self.partition.representations = Some(index);
+    }
+    pub fn representation_selection(&self) -> Option<&crate::RepresentationSelection> {
+        self.partition
+            .representations
+            .as_ref()
+            .map(|r| &r.selection)
+    }
+
     pub fn set_io_pool(&mut self, pool: &engine_jobs::io::IoPool) {
         self.partition.stream_queue.use_pool(pool);
     }
@@ -406,6 +417,9 @@ impl World {
         let cfg = self.config;
         let plan = cfg.plan(sources, view);
         stats.proxy_horizon_m = plan.proxy_horizon();
+        if let Some(index) = &mut self.partition.representations {
+            index.resolve(&plan, dt);
+        }
         let mut changes = std::mem::take(&mut self.partition.changes);
         changes.clear();
         stats.unloaded_blueprints = self.partition.stream_index.unloaded();

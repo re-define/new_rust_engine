@@ -53,7 +53,8 @@ impl EngineRuntime {
         let delta = view - self.prev_stream_view;
         self.prev_stream_view = view;
         let lens =
-            engine_world::StreamView::new(camera.target - view, camera.fov_y_rad, camera.aspect);
+            engine_world::StreamView::new(camera.target - view, camera.fov_y_rad, camera.aspect)
+                .with_height(camera.height);
         let continuous = !ctx.time.resets_history()
             && dt > 0.
             && delta.length_squared() < f64::from(cfg.chunk_size_m).powi(2);

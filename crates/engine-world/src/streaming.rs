@@ -1,6 +1,5 @@
-//! 4-state CPU World Partition streaming (`Unloaded -> ProxyOnly -> LoadedDormant -> ActiveSim`).
-//! Distant chunks only instantiate lightweight HLOD/CLOD root proxies (zero physics/animation cost);
-//! near chunks activate full Mover, UAF animation, and Rapier3D physics.
+//! World Partition uses the same sources for entity layers, independent
+//! simulation masks and the spatial render index. Only the first owns ECS rows.
 
 mod activation;
 pub use activation::{ActivationBand, SimulationDomain, SimulationRanges, SystemActivity};
@@ -28,11 +27,11 @@ pub fn chunk_coord(position: DVec3, chunk_size_m: f32) -> IVec3 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChunkResidency {
     Unloaded = 0,
-    /// Far streaming ring: only HLOD / CLOD root proxies loaded; zero physics/animation.
+    /// Shared and optional far-only ECS rows, no simulation.
     ProxyOnly = 1,
     /// Mid prefetch ring: full entities staged in pre-allocated 64 KiB blocks, dormant.
     LoadedDormant = 2,
-    /// Near active ring: full simulation (`PHYSICS_ACTIVE | UAF_ACTIVE | MOVER_ENABLED`).
+    /// At least one simulation domain needs this cell. Consult its activity mask.
     ActiveSim = 3,
 }
 
@@ -59,6 +58,8 @@ pub struct StreamingConfig {
     pub elevated_horizon: Option<ElevatedHorizon>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view_coverage: Option<ViewCoverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub representation: Option<crate::RepresentationConfig>,
     pub ring_hysteresis_m: f32,
     pub migration_hysteresis_m: f32,
     /// Concurrent file reads and layer decoders per world.
@@ -84,6 +85,7 @@ impl Default for StreamingConfig {
             proxy_radius_m: 1800.0,
             elevated_horizon: None,
             view_coverage: None,
+            representation: None,
             ring_hysteresis_m: 28.0,
             migration_hysteresis_m: 1.0,
             io_workers: 4,
@@ -123,6 +125,9 @@ impl StreamingConfig {
             coverage.validate(self)?;
         }
         self.ranges().validate()?;
+        if let Some(c) = self.representation {
+            c.validate()?;
+        }
         let radii = [
             self.active_radius_m,
             self.prefetch_radius_m,

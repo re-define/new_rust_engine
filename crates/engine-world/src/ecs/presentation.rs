@@ -42,17 +42,32 @@ pub struct VisibilityComponent(pub bool);
 pub struct ShadowComponent {
     pub cast: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum GeometryMode {
     #[default]
     Auto,
     Traditional,
     ClusterLod,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClusterGeometryComponent {
     pub mode: GeometryMode,
     pub allow_voxel_fallback: bool,
+}
+impl ClusterGeometryComponent {
+    pub fn from_tags(tags: EntityTags) -> Self {
+        let mode = if tags.contains(EntityTags::TRADITIONAL_MESH) {
+            GeometryMode::Traditional
+        } else if tags.contains(EntityTags::CLUSTER_LOD) {
+            GeometryMode::ClusterLod
+        } else {
+            GeometryMode::Auto
+        };
+        Self {
+            mode,
+            ..Default::default()
+        }
+    }
 }
 impl Default for ClusterGeometryComponent {
     fn default() -> Self {
@@ -154,19 +169,7 @@ impl Components {
                 },
                 tick,
             );
-            let mode = if d.tags.contains(EntityTags::CLUSTER_LOD) {
-                GeometryMode::ClusterLod
-            } else {
-                GeometryMode::Auto
-            };
-            t.init(
-                row,
-                ClusterGeometryComponent {
-                    mode,
-                    ..Default::default()
-                },
-                tick,
-            );
+            t.init(row, ClusterGeometryComponent::from_tags(d.tags), tick);
         }
         if material {
             t.init(row, MaterialComponent(d.material), tick);

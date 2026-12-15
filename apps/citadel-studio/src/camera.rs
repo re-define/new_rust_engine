@@ -18,7 +18,8 @@ pub(super) fn prime_view(
         target - eye,
         lens.fov_y_degrees.to_radians(),
         aspect(viewport),
-    );
+    )
+    .with_height(viewport[1]);
     world.stream_sync_view(engine_world::StreamSources::camera(eye), view)
 }
 

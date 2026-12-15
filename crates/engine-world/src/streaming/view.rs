@@ -44,6 +44,8 @@ pub struct StreamView {
     forward: DVec2,
     outer_cos: f64,
     inv_width: f64,
+    focal_factor: f64,
+    height: u32,
 }
 
 fn ground(p: DVec3) -> DVec2 {
@@ -61,9 +63,15 @@ impl StreamView {
             forward: ground(direction).normalize_or_zero(),
             outer_cos,
             inv_width: (inner_cos - outer_cos).recip(),
+            focal_factor: 0.5 / (f64::from(fov_y_rad) * 0.5).tan(),
+            height: 1080,
         }
     }
 
+    pub fn with_height(mut self, height: u32) -> Self {
+        self.height = height.max(1);
+        self
+    }
     fn gain(self, delta: DVec2) -> f64 {
         if self.forward == DVec2::ZERO {
             return 0.;
@@ -105,6 +113,55 @@ impl StreamingConfig {
 }
 
 impl StreamPlan {
+    pub(crate) fn focal_px(&self) -> f64 {
+        // A position-only query has no lens. Stay conservative for explicit teleports.
+        let px = self.view.focal_factor * f64::from(self.view.height);
+        if px.is_finite() && px > 0. { px } else { 1080. }
+    }
+    pub(crate) fn eye(&self) -> DVec3 {
+        self.sources.view
+    }
+    pub(crate) fn retention(&self) -> f32 {
+        self.cfg.view_coverage.map_or(0., |v| v.retention_s)
+    }
+    /// Signed horizontal overlap with the independent representation layer.
+    pub(crate) fn representation_reach(
+        &self,
+        center: DVec2,
+        half: DVec2,
+        horizon: bool,
+        was: bool,
+    ) -> f64 {
+        let c = self.cfg;
+        let base = if horizon {
+            c.proxy_radius_m
+        } else {
+            c.prefetch_radius_m
+        };
+        let extra = c.view_coverage.map_or(0., |v| {
+            if horizon {
+                v.proxy_ahead_m
+            } else {
+                v.detail_ahead_m
+            }
+        });
+        let reach = |eye| {
+            let d = center - ground(eye);
+            let radius = (f64::from(base) + f64::from(extra) * self.view.gain(d))
+                .min(f64::from(self.max_proxy));
+            radius - (d.abs() - half).max(DVec2::ZERO).length()
+        };
+        let mut overlap = reach(self.sources.view);
+        if self.sources.view != self.sources.predicted {
+            overlap = overlap.max(reach(self.sources.predicted));
+        }
+        overlap
+            + if was {
+                f64::from(c.ring_hysteresis_m)
+            } else {
+                0.
+            }
+    }
     pub fn proxy_horizon(&self) -> f32 {
         self.cfg.proxy_radius_m
     }
