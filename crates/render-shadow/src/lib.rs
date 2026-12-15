@@ -158,6 +158,8 @@ impl RenderSystem for RayShadows {
             tlas: u64,
             normal: u32,
             mask: u32,
+            albedo: u32,
+            _pad: u32,
         }
         let targets = &env.gpu_scene.targets;
         let fb = &env.gpu_scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
@@ -171,12 +173,15 @@ impl RenderSystem for RayShadows {
             tlas: env.gpu_scene.rays.tlas,
             normal: rdg.image_info(normal).sampled_slot,
             mask: rdg.image_info(mask).storage_slot,
+            albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
+            _pad: 0,
         };
         rdg.add_system(
             "MegaGeometryRayShadows",
             RdgQueue::Graphics,
             vec![
                 RdgImageAccess::all(normal, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(mask, RdgUsage::ComputeStorageWrite),
             ],
             vec![(vis, RdgBufferUsage::ComputeStorageRead)],
