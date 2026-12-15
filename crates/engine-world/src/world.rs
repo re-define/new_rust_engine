@@ -2,7 +2,7 @@ use crate::block_soa::{self, BLOCK_ENTITY_CAPACITY, EntityRowData};
 use crate::light::LightComponent;
 use crate::scene_graph::SceneGraph;
 use crate::streaming::{ChunkBlueprint, ChunkResidency, StreamingConfig, StreamingStats};
-use crate::streaming::{ChunkSource, StreamQueue, StreamSources};
+use crate::streaming::{ChunkSource, StreamQueue, StreamSources, SystemActivity};
 use anyhow::Result;
 use engine_core::{AssetId, BlockId, EntityId, EntityTags, Transform, WorldMemoryArena};
 use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
@@ -54,6 +54,7 @@ pub struct SpatialChunk {
     pub coord: IVec3,
     pub slot_id: u32,
     pub residency: ChunkResidency,
+    pub activity: SystemActivity,
     pub blocks: Vec<BlockId>,
 }
 
@@ -63,6 +64,11 @@ impl SpatialChunk {
             coord,
             slot_id,
             residency,
+            activity: if residency == ChunkResidency::ActiveSim {
+                SystemActivity::ALL
+            } else {
+                SystemActivity::NONE
+            },
             blocks: Vec::new(),
         }
     }
@@ -153,20 +159,6 @@ fn is_foliage_entity(tags: EntityTags) -> bool {
     tags.intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
 }
 
-#[inline]
-fn apply_residency_tags(tags: &mut EntityTags, active: bool) {
-    if active {
-        if tags.contains(EntityTags::PHYSICS_CAPABLE) {
-            tags.insert(EntityTags::PHYSICS_ACTIVE);
-        }
-        if tags.contains(EntityTags::HAS_SKELETON) {
-            tags.insert(EntityTags::UAF_ACTIVE);
-        }
-    } else {
-        tags.remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
-    }
-}
-
 impl World {
     pub fn new(config: StreamingConfig, arena_mib: u32) -> Result<Self> {
         config.validate()?;
@@ -189,7 +181,7 @@ impl World {
     }
     /// Activity bit shared by typed simulation queries and streamed body bindings.
     pub fn is_sim_active(&self, id: EntityId) -> bool {
-        self.location(id).is_some_and(|loc| loc.sim_active)
+        self.location(id).is_some_and(|loc| loc.activity.any())
     }
     pub fn config(&self) -> StreamingConfig {
         self.config
@@ -384,8 +376,11 @@ impl World {
         let loc = &mut self.registry.locations[id.index as usize];
         loc.alive = true;
         loc.authored = authored.is_some() && !is_persistent;
-        loc.sim_active = !loc.authored
-            || self.spatial.chunks[&chunk_coord].residency == ChunkResidency::ActiveSim;
+        loc.activity = if loc.authored {
+            self.spatial.chunks[&chunk_coord].activity
+        } else {
+            SystemActivity::ALL
+        };
         loc.persistent = is_persistent;
         loc.chunk_coord = chunk_coord;
         loc.block_id = bid;
@@ -481,6 +476,16 @@ impl World {
 
     /// Toggle `PHYSICS_ACTIVE` and `UAF_ACTIVE` flags on an entity according to active simulation range.
     pub fn set_entity_sim_active(&mut self, id: EntityId, active: bool) {
+        self.set_entity_activity(
+            id,
+            if active {
+                SystemActivity::ALL
+            } else {
+                SystemActivity::NONE
+            },
+        )
+    }
+    pub fn set_entity_activity(&mut self, id: EntityId, activity: SystemActivity) {
         if !self.is_alive(id) {
             return;
         }
@@ -488,9 +493,9 @@ impl World {
         let prev =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
         self.components
-            .set_active(&mut self.registry.locations[id.index as usize], active);
+            .set_active(&mut self.registry.locations[id.index as usize], activity);
         let mut tags = prev;
-        apply_residency_tags(&mut tags, active);
+        activity.apply(&mut tags);
         if tags != prev {
             self.set_tags(id, tags);
         }

@@ -1,18 +1,29 @@
 use super::{view::Retention, *};
 
+struct Cell {
+    coord: IVec3,
+    state: ChunkResidency,
+    activity: SystemActivity,
+    hold: Retention,
+}
+
 /// Sorted Z/X rows bound the work to the source rectangles and
 /// already resident cells. A teleport must still visit the old working set.
 #[derive(Default)]
 pub(crate) struct StreamIndex {
-    cells: Vec<(IVec3, ChunkResidency, Retention)>,
+    cells: Vec<Cell>,
     dirty: bool,
     resident: std::collections::BTreeSet<usize>,
     candidates: Vec<usize>,
 }
 impl StreamIndex {
     pub fn add(&mut self, coord: IVec3) {
-        self.cells
-            .push((coord, ChunkResidency::Unloaded, Retention::default()));
+        self.cells.push(Cell {
+            coord,
+            state: ChunkResidency::Unloaded,
+            activity: Default::default(),
+            hold: Default::default(),
+        });
         self.dirty = true;
     }
     pub fn reset(&mut self, coord: IVec3) {
@@ -20,15 +31,16 @@ impl StreamIndex {
             .resident
             .iter()
             .copied()
-            .find(|&i| self.cells[i].0 == coord)
+            .find(|&i| self.cells[i].coord == coord)
         {
-            self.set(i, ChunkResidency::Unloaded);
+            self.set(i, ChunkResidency::Unloaded, SystemActivity::NONE);
         }
     }
-    pub fn set(&mut self, i: usize, state: ChunkResidency) {
-        self.cells[i].1 = state;
+    pub fn set(&mut self, i: usize, state: ChunkResidency, activity: SystemActivity) {
+        self.cells[i].state = state;
+        self.cells[i].activity = activity;
         if state == ChunkResidency::Unloaded {
-            self.cells[i].2 = Retention::default();
+            self.cells[i].hold = Retention::default();
             self.resident.remove(&i);
         } else {
             self.resident.insert(i);
@@ -46,27 +58,31 @@ impl StreamIndex {
     ) {
         let cfg = &plan.cfg;
         let sources = plan.sources;
-        let mut consider = |i, (p, current, hold): &mut (IVec3, ChunkResidency, Retention)| {
-            let mut demand = plan.demand(*p, *current, extra);
-            hold.apply(*current, &mut demand, cfg, dt);
-            if *current != demand.state {
-                visit(Transition::new(i, *p, *current, demand));
+        let mut consider = |i, c: &mut Cell| {
+            let mut demand = plan.demand(c.coord, c.state, c.activity, extra);
+            c.hold.apply(c.state, &mut demand, cfg, dt);
+            if c.state != demand.state || c.activity != demand.activity {
+                visit(Transition::new(i, c.coord, c.state, demand));
             }
         };
         if self.dirty {
-            self.cells.sort_unstable_by_key(|(p, _, _)| (p.z, p.x, p.y));
+            self.cells
+                .sort_unstable_by_key(|c| (c.coord.z, c.coord.x, c.coord.y));
             self.resident = self
                 .cells
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (_, s, _))| (*s != ChunkResidency::Unloaded).then_some(i))
+                .filter_map(|(i, c)| (c.state != ChunkResidency::Unloaded).then_some(i))
                 .collect();
             self.dirty = false;
         }
         let size = f64::from(cfg.chunk_size_m);
         let radius = |r: f32| (f64::from(r) / size).ceil() as i32;
         let r = radius(plan.search_radius());
-        let width = (r as usize).saturating_mul(2).saturating_add(1);
+        let sim_radius = radius(cfg.ranges().max_enter() + cfg.chunk_size_m);
+        let width = (r.max(sim_radius) as usize)
+            .saturating_mul(2)
+            .saturating_add(1);
         // Dense traversal is faster on a small map and caps pathological radii.
         if self.cells.len() <= width.saturating_mul(width).saturating_mul(4).max(4096) {
             for (i, cell) in self.cells.iter_mut().enumerate() {
@@ -79,25 +95,20 @@ impl StreamIndex {
         let view = chunk_coord(sources.view, cfg.chunk_size_m);
         let predicted = chunk_coord(sources.predicted, cfg.chunk_size_m);
         let sim = chunk_coord(sources.simulation, cfg.chunk_size_m);
-        let windows = [
-            (view, r),
-            (predicted, r),
-            (sim, radius(cfg.active_radius_m)),
-        ];
-        for (c, rad) in windows.into_iter().chain(extra.iter().map(|&origin| {
-            (
-                chunk_coord(origin, cfg.chunk_size_m),
-                radius(cfg.active_radius_m),
-            )
-        })) {
+        let windows = [(view, r), (predicted, r), (sim, sim_radius)];
+        for (c, rad) in windows.into_iter().chain(
+            extra
+                .iter()
+                .map(|&origin| (chunk_coord(origin, cfg.chunk_size_m), sim_radius)),
+        ) {
             let left = c.x.saturating_sub(rad);
             let right = c.x.saturating_add(rad);
             for z in c.z.saturating_sub(rad)..=c.z.saturating_add(rad) {
                 let start = self
                     .cells
-                    .partition_point(|(p, _, _)| (p.z, p.x) < (z, left));
+                    .partition_point(|c| (c.coord.z, c.coord.x) < (z, left));
                 let count =
-                    self.cells[start..].partition_point(|(p, _, _)| (p.z, p.x) <= (z, right));
+                    self.cells[start..].partition_point(|c| (c.coord.z, c.coord.x) <= (z, right));
                 self.candidates.extend(start..start + count);
             }
         }
@@ -115,6 +126,7 @@ pub(crate) struct Transition {
     pub coord: IVec3,
     pub current: ChunkResidency,
     pub desired: ChunkResidency,
+    pub activity: SystemActivity,
     pub priority: u16,
     pub distance: f64,
 }
@@ -139,6 +151,7 @@ impl Transition {
             coord,
             current,
             desired,
+            activity: demand.activity,
             priority,
             distance: demand.distance_sq * (1. - 0.65 * demand.gain),
         }

@@ -1,7 +1,7 @@
 //! Activity, controller registration and simulation lifetimes.
 use crate::{NpcAgent, runtime::RotationMotor};
 use engine_core::EntityId;
-use engine_world::{Commands, SystemContext, World};
+use engine_world::{Commands, SystemActivity, SystemContext, World};
 use glam::{DVec3, Quat, Vec3};
 mod bodies;
 pub(crate) use bodies::BodyBindings;
@@ -60,8 +60,9 @@ impl AgentPolicy {
 /// Slot in the dense handle list, valid after lifecycle reconciliation.
 pub struct AgentActivity {
     pub(crate) slot: usize,
-    pub active: bool,
+    pub systems: SystemActivity,
     pub resumed: bool,
+    pub pose_resumed: bool,
     // A bridge can support actors across multiple cells. Retain the owner
     // when the collider becomes dormant or its handle is retired.
     pub support: Option<glam::IVec3>,
@@ -120,8 +121,9 @@ impl NpcAgent {
         };
         let activity = AgentActivity {
             slot,
-            active: false,
+            systems: SystemActivity::NONE,
             resumed: false,
+            pose_resumed: false,
             support: None,
             ground: None,
         };
@@ -182,6 +184,110 @@ mod tests {
         fn update(&mut self, _: AgentUpdate<'_>) -> AgentMotion {
             unreachable!()
         }
+    }
+
+    fn split_ranges() -> engine_world::StreamingConfig {
+        use engine_world::{ActivationBand, SimulationRanges};
+        let band = |r: f32| ActivationBand {
+            enter_m: r,
+            exit_m: r + 2.,
+        };
+        engine_world::StreamingConfig {
+            simulation: Some(SimulationRanges {
+                physics: band(7.),
+                ai: band(10.),
+                mover: band(20.),
+                animation: band(30.),
+                background_ai_m: 40.,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn agent_domains_wake_independently_including_outside_the_physics_ring() -> anyhow::Result<()> {
+        let mut w = World::new(split_ranges(), 2)?;
+        let mut sets = AgentSets::default();
+        let mut roster = Vec::new();
+        let id = w.spawn(EntitySpawnDesc {
+            tags: EntityTags::HAS_SKELETON | EntityTags::PERSISTENT,
+            ..Default::default()
+        })?;
+        let mut uaf = UafInstance::new(id, 1, 0., false);
+        uaf.palette.push(glam::Mat4::IDENTITY);
+        assert!(bind_agent(
+            &mut w,
+            NpcAgent {
+                entity: id,
+                mover: MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY),
+                uaf,
+                mesh_root_rot: Quat::IDENTITY,
+                behavior: Box::new(Idle),
+                warp_targets: vec![]
+            },
+            &mut roster
+        ));
+        for (x, active) in [
+            (90., [0, 0, 0, 0]),
+            (28., [0, 1, 0, 0]),
+            (18., [0, 1, 1, 0]),
+            (9., [0, 1, 1, 1]),
+            (6., [1, 1, 1, 1]),
+            (8., [1, 1, 1, 1]),
+            (12., [0, 1, 1, 1]),
+            (34., [0, 0, 0, 0]),
+        ] {
+            sets.refresh(&mut w, &mut roster, DVec3::X * x);
+            let a = sets.counts;
+            assert_eq!([a.physics, a.animation, a.mover, a.ai], active);
+            let tags = w.get_row(id).unwrap().tags;
+            assert_eq!(tags.contains(EntityTags::PHYSICS_ACTIVE), active[0] != 0);
+            assert_eq!(tags.contains(EntityTags::UAF_ACTIVE), active[1] != 0);
+        }
+        assert_eq!(sets.counts.background, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn independent_rigid_body_resumes_with_both_velocities() -> anyhow::Result<()> {
+        let mut w = World::new(split_ranges(), 2)?;
+        let mut bindings = BodyBindings::default();
+        let assets = AssetRegistry::new();
+        let id = w.spawn(EntitySpawnDesc {
+            tags: EntityTags::DYNAMIC_BODY | EntityTags::MOVABLE,
+            ..Default::default()
+        })?;
+        bindings.register(
+            &mut w,
+            PhysicsBodySpawn {
+                entity: id,
+                kind: BodyKind::Dynamic,
+                position: DVec3::ZERO,
+                rotation: Quat::IDENTITY,
+                shape: ColliderShape::Sphere { radius: 0.5 }.into(),
+                mass: 2.,
+                friction: 0.5,
+                restitution: 0.,
+                linear_velocity: Vec3::ZERO,
+                angular_velocity: Vec3::ZERO,
+            },
+        );
+        let mut step = |x, prev: &PhysicsOutputBuffer| {
+            let mut packet = PhysicsInputBuffer::default();
+            bindings.refresh_activity(&mut w, DVec3::X * x);
+            bindings.sync(&mut w, &assets, prev, &mut packet);
+            packet
+        };
+        let mut prev = PhysicsOutputBuffer::default();
+        assert_eq!(step(0., &prev).spawn_bodies.len(), 1);
+        prev.dynamic_transforms
+            .push((id, DVec3::ZERO, Quat::IDENTITY, Vec3::Z * 2.));
+        prev.angular_velocities.push(Vec3::X);
+        assert_eq!(step(15., &prev).remove_bodies, [id]);
+        let resumed = step(0., &Default::default());
+        assert_eq!(resumed.spawn_bodies[0].linear_velocity, Vec3::Z * 2.);
+        assert_eq!(resumed.spawn_bodies[0].angular_velocity, Vec3::X);
+        Ok(())
     }
 
     #[test]
@@ -373,7 +479,7 @@ mod tests {
         let mut sets = AgentSets::default();
         // A cold, distant actor must not enter the solver for one frame.
         sets.refresh(&mut w, &mut agents, DVec3::Z * 500.);
-        assert!(!w.component::<AgentActivity>(id).unwrap().active);
+        assert!(!w.component::<AgentActivity>(id).unwrap().systems.mover);
         assert!(submit(&mut w, 0).spawn_bodies.is_empty());
         sets.refresh(&mut w, &mut agents, DVec3::ZERO);
         assert_eq!(submit(&mut w, 1).spawn_bodies.len(), 1);
@@ -406,7 +512,7 @@ mod tests {
             },
         );
         sets.refresh(&mut w, &mut agents, DVec3::ZERO);
-        assert!(!w.component::<AgentActivity>(id).unwrap().active);
+        assert!(!w.component::<AgentActivity>(id).unwrap().systems.mover);
         let policy = w.component_mut::<AgentPolicy>(id).unwrap();
         assert_eq!(policy.interval(0., false), 0.1);
         assert_eq!(policy.interval(0.1, true), 0.);

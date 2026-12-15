@@ -2,6 +2,8 @@
 //! Distant chunks only instantiate lightweight HLOD/CLOD root proxies (zero physics/animation cost);
 //! near chunks activate full Mover, UAF animation, and Rapier3D physics.
 
+mod activation;
+pub use activation::{ActivationBand, SimulationDomain, SimulationRanges, SystemActivity};
 mod cell;
 mod index;
 mod queue;
@@ -47,7 +49,10 @@ pub struct ElevatedHorizon {
 #[serde(default, deny_unknown_fields)]
 pub struct StreamingConfig {
     pub chunk_size_m: f32,
+    /// Default activation band for scenes without explicit simulation ranges.
     pub active_radius_m: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<SimulationRanges>,
     pub prefetch_radius_m: f32,
     pub proxy_radius_m: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,6 +77,7 @@ impl Default for StreamingConfig {
             chunk_size_m: 128.0,
             // Enlarged active simulation ring: full Rapier3D physics + UAF animation + Mover within 320m
             active_radius_m: 320.0,
+            simulation: None,
             // Full high-precision `.clod` detail retained out to 520m; downgrades to HLOD Proxy only beyond 520m
             prefetch_radius_m: 520.0,
             // Horizon-covering 1.8 km HLOD proxy ring so distant landmasses are always resident & lit
@@ -102,22 +108,6 @@ impl StreamingConfig {
             .min(f64::from(h.max_radius_m)) as f32
     }
 
-    /// The same horizontal activation band applies to cell centers and mobile actors.
-    pub fn simulation_active(&self, position: DVec3, origin: DVec3, was_active: bool) -> bool {
-        let d = position - origin;
-        d.x * d.x + d.z * d.z <= self.simulation_radius_sq(was_active)
-    }
-
-    fn simulation_radius_sq(&self, was_active: bool) -> f64 {
-        let radius = self.active_radius_m
-            + if was_active {
-                self.ring_hysteresis_m
-            } else {
-                0.
-            };
-        f64::from(radius).powi(2)
-    }
-
     pub fn validate(&self) -> anyhow::Result<()> {
         if let Some(h) = self.elevated_horizon {
             anyhow::ensure!(
@@ -132,6 +122,7 @@ impl StreamingConfig {
         if let Some(coverage) = self.view_coverage {
             coverage.validate(self)?;
         }
+        self.ranges().validate()?;
         let radii = [
             self.active_radius_m,
             self.prefetch_radius_m,
@@ -143,8 +134,9 @@ impl StreamingConfig {
         );
         anyhow::ensure!(
             radii.iter().all(|r| r.is_finite() && *r >= 0.0)
-                && radii.windows(2).all(|w| w[0] <= w[1]),
-            "expected 0 <= active <= prefetch <= proxy"
+                && self.prefetch_radius_m <= self.proxy_radius_m
+                && (self.simulation.is_some() || self.active_radius_m <= self.prefetch_radius_m),
+            "expected nonnegative radii, prefetch <= proxy and default active <= prefetch"
         );
         anyhow::ensure!(
             [self.ring_hysteresis_m, self.migration_hysteresis_m]
@@ -182,6 +174,10 @@ pub struct ChunkBlueprint {
 pub struct StreamingStats {
     pub proxy_horizon_m: f32,
     pub active_chunks: u32,
+    pub physics_chunks: u32,
+    pub animation_chunks: u32,
+    pub mover_chunks: u32,
+    pub ai_chunks: u32,
     pub dormant_chunks: u32,
     pub proxy_chunks: u32,
     pub unloaded_blueprints: u32,

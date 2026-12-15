@@ -19,8 +19,9 @@ pub use block_soa::{BLOCK_ENTITY_CAPACITY, EntityRowData};
 pub use light::{LightComponent, LightKind};
 pub use scene_graph::SceneGraph;
 pub use streaming::{
-    ChunkBlueprint, ChunkResidency, ChunkSource, ElevatedHorizon, StreamSources, StreamView,
-    StreamingConfig, StreamingStats, ViewCoverage,
+    ActivationBand, ChunkBlueprint, ChunkResidency, ChunkSource, ElevatedHorizon, SimulationDomain,
+    SimulationRanges, StreamSources, StreamView, StreamingConfig, StreamingStats, SystemActivity,
+    ViewCoverage,
 };
 pub use world::{
     BoneSocketAttachment, EntityLocation, EntitySpawnDesc, MigrationRequest, SpatialChunk, World,

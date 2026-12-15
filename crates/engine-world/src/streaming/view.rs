@@ -1,6 +1,6 @@
 //! One immutable demand calculation for broad phase, scheduling and tools.
 //! Visibility affects render residency. Simulation uses its own source set.
-use super::{ChunkResidency, StreamSources, StreamingConfig};
+use super::{ChunkResidency, StreamSources, StreamingConfig, SystemActivity};
 use glam::{DVec2, DVec3, IVec3};
 
 /// Additional visual coverage in the forward sector, in world metres.
@@ -83,6 +83,7 @@ pub struct StreamPlan {
 
 pub(crate) struct Demand {
     pub state: ChunkResidency,
+    pub activity: SystemActivity,
     pub distance_sq: f64,
     pub gain: f64,
 }
@@ -121,10 +122,21 @@ impl StreamPlan {
 
     /// Exact requested state before temporal retention and per-frame budgets.
     pub fn target(&self, coord: IVec3, current: ChunkResidency, extra: &[DVec3]) -> ChunkResidency {
-        self.demand(coord, current, extra).state
+        let was = if current == ChunkResidency::ActiveSim {
+            SystemActivity::ALL
+        } else {
+            SystemActivity::NONE
+        };
+        self.demand(coord, current, was, extra).state
     }
 
-    pub(crate) fn demand(&self, coord: IVec3, current: ChunkResidency, extra: &[DVec3]) -> Demand {
+    pub(crate) fn demand(
+        &self,
+        coord: IVec3,
+        current: ChunkResidency,
+        previous: SystemActivity,
+        extra: &[DVec3],
+    ) -> Demand {
         use ChunkResidency::*;
         let cfg = &self.cfg;
         let size = f64::from(cfg.chunk_size_m);
@@ -145,9 +157,27 @@ impl StreamPlan {
                 },
             )
         };
-        if sim <= cfg.simulation_radius_sq(current == ActiveSim) {
+        let ranges = cfg.ranges();
+        let mut activity = ranges.at(sim, previous);
+        if cfg.simulation.is_some() {
+            // Keep query geometry for a Mover at the edge of an adjacent
+            // cell. The separate body range is still tested at the center.
+            let distance_to_cell = |p| {
+                ((center - ground(p)).abs() - DVec2::splat(0.5 * size))
+                    .max(DVec2::ZERO)
+                    .length_squared()
+            };
+            let edge = extra
+                .iter()
+                .copied()
+                .map(distance_to_cell)
+                .fold(distance_to_cell(self.sources.simulation), f64::min);
+            activity.mover = ranges.at(edge, previous).mover;
+        }
+        if activity.any() {
             return Demand {
                 state: ActiveSim,
+                activity,
                 distance_sq: sim,
                 gain: 0.,
             };
@@ -178,6 +208,7 @@ impl StreamPlan {
             };
             Demand {
                 state,
+                activity,
                 distance_sq,
                 gain,
             }

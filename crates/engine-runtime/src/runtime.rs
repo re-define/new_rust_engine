@@ -209,6 +209,8 @@ struct MovementResult {
     impact_now: f32,
     impact_end: Option<f32>,
     active: bool,
+    systems: engine_world::SystemActivity,
+    pose_reset: bool,
     reset: bool,
     motion: AgentMotion,
     ground_offset: f32,
@@ -236,15 +238,18 @@ impl NpcMoverSystem {
                     mover.events = Default::default();
                     continue;
                 }
-                job.motion = controller.behavior.update(AgentUpdate {
-                    mover,
-                    query: Some(&query),
-                    time,
-                    impact: job.impact_now,
-                    player: player
-                        .filter(|(actor, _)| *actor == mover.entity)
-                        .map(|(_, p)| p),
-                });
+                let player_input = player
+                    .filter(|(actor, _)| *actor == mover.entity)
+                    .map(|(_, p)| p);
+                if job.systems.ai || player_input.is_some() {
+                    job.motion = controller.behavior.update(AgentUpdate {
+                        mover,
+                        query: Some(&query),
+                        time,
+                        impact: job.impact_now,
+                        player: player_input,
+                    });
+                }
                 if let Some(feet) = job.motion.teleport {
                     mover.teleport(feet);
                     // The new cell may not be resident until the next streaming
@@ -462,6 +467,7 @@ impl EngineRuntime {
                 let mut systems = Schedule::default();
                 let motor = systems.add_write(simulation::advance_motors);
                 systems.set_name(motor, "RotationMotor");
+                systems.set_domain(motor, engine_world::SimulationDomain::Physics);
                 systems
             },
             motion_bank: None,
@@ -694,6 +700,10 @@ impl EngineRuntime {
                 "Streaming",
                 &[
                     ("active", stream_stats.active_chunks.into()),
+                    ("physics", stream_stats.physics_chunks.into()),
+                    ("animation", stream_stats.animation_chunks.into()),
+                    ("mover", stream_stats.mover_chunks.into()),
+                    ("ai", stream_stats.ai_chunks.into()),
                     ("dormant", stream_stats.dormant_chunks.into()),
                     ("proxy", stream_stats.proxy_chunks.into()),
                     ("deferred", stream_stats.deferred_transitions.into()),
@@ -999,6 +1009,8 @@ mod controller_tests {
                     impact_now: npc_idx as f32,
                     impact_end: None,
                     active: npc_idx % 5 != 0,
+                    systems: engine_world::SystemActivity::ALL,
+                    pose_reset: false,
                     reset: false,
                     motion: AgentMotion::default(),
                     ground_offset: 0.,

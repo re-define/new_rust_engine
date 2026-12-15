@@ -32,7 +32,7 @@ impl CellCounts {
 enum Retire {
     All,
     Authored,
-    Overlay(ChunkResidency),
+    Overlay,
 }
 
 #[derive(Default)]
@@ -63,10 +63,10 @@ impl World {
     pub fn simulation_origins(&self) -> &[DVec3] {
         &self.partition.other_origins
     }
-    pub fn simulation_active(&self, pos: DVec3, primary: DVec3, was_active: bool) -> bool {
-        std::iter::once(primary)
-            .chain(self.simulation_origins().iter().copied())
-            .any(|origin| self.config.simulation_active(pos, origin, was_active))
+    pub fn activity_at(&self, pos: DVec3, primary: DVec3, was: SystemActivity) -> SystemActivity {
+        self.config
+            .ranges()
+            .at_position(pos, primary, self.simulation_origins(), was)
     }
     /// Recycle the entities in this spatial chunk and return all
     /// its 64 KiB `BlockId`s directly back to `WorldMemoryArena`'s free-list with zero heap fragmentation.
@@ -81,7 +81,7 @@ impl World {
         let Some(mut chunk) = self.spatial.chunks.remove(&coord) else {
             return;
         };
-        let retain_shared = matches!(scope, Retire::Overlay(_))
+        let retain_shared = matches!(scope, Retire::Overlay)
             && chunk
                 .blocks
                 .iter()
@@ -91,7 +91,7 @@ impl World {
         }
         chunk.blocks.retain(|&bid| {
             let header = self.spatial.arena.header(bid);
-            if matches!(scope, Retire::Overlay(_)) && header.archetype_id == SHARED {
+            if matches!(scope, Retire::Overlay) && header.archetype_id == SHARED {
                 return true;
             }
             if !matches!(scope, Retire::All) && !matches!(header.archetype_id, AUTHORED | SHARED) {
@@ -108,11 +108,8 @@ impl World {
         });
         if !chunk.blocks.is_empty() {
             chunk.residency = ChunkResidency::Unloaded;
+            chunk.activity = SystemActivity::NONE;
             self.spatial.chunks.insert(coord, chunk);
-            if let Retire::Overlay(desired) = scope {
-                // Only shared visuals and runtime blocks can remain here.
-                self.set_residency(coord, desired);
-            }
         }
     }
 
@@ -177,10 +174,12 @@ impl World {
         self.stream(sources, true, view, dt)
     }
 
-    fn set_residency(&mut self, coord: IVec3, desired: ChunkResidency) {
-        let chunk = self.spatial.chunks.get_mut(&coord).expect("resident layer");
-        chunk.residency = desired;
-        let active = desired == ChunkResidency::ActiveSim;
+    fn set_residency(&mut self, change: Transition) {
+        let chunk = self.ensure_chunk(change.coord, change.desired);
+        chunk.residency = change.desired;
+        chunk.activity = change.activity;
+        let activity = change.activity;
+        let chunk = &self.spatial.chunks[&change.coord];
         for &bid in &chunk.blocks {
             let owner = self.spatial.arena.header(bid).archetype_id;
             if !matches!(owner, AUTHORED | SHARED) {
@@ -189,11 +188,13 @@ impl World {
             let bytes = self.spatial.arena.block_metadata_mut(bid);
             for (&id, &tags) in block_soa::ids(bytes).iter().zip(block_soa::tags(bytes)) {
                 self.components
-                    .set_active(&mut self.registry.locations[id.index as usize], active);
-                if tags.contains(EntityTags::PHYSICS_CAPABLE)
-                    && tags.contains(EntityTags::PHYSICS_ACTIVE) != active
+                    .set_active(&mut self.registry.locations[id.index as usize], activity);
+                let mut next = tags;
+                activity.apply(&mut next);
+                if tags.contains(EntityTags::PHYSICS_ACTIVE)
+                    != next.contains(EntityTags::PHYSICS_ACTIVE)
                 {
-                    if active {
+                    if next.contains(EntityTags::PHYSICS_ACTIVE) {
                         self.activity.entered_active_physics.push(id)
                     } else {
                         self.activity.exited_active_physics.push(id)
@@ -201,9 +202,14 @@ impl World {
                 }
             }
             for tags in block_soa::tags_mut(bytes) {
-                apply_residency_tags(tags, active);
+                activity.apply(tags);
             }
         }
+    }
+
+    fn replace_overlay(&mut self, change: Transition) {
+        self.retire_blocks(change.coord, Retire::Overlay);
+        self.set_residency(change);
     }
 
     // After migration the source cell can no longer drive physics or animation.
@@ -215,20 +221,17 @@ impl World {
             let bytes = self.spatial.arena.block_bytes(loc.block_id);
             let i = loc.row_index as usize;
             let tags = block_soa::tags(bytes)[i];
-            let was_active = loc.sim_active;
             let pos = self.chunk_origin(loc.chunk_coord)
                 + block_soa::transforms(bytes)[i].pos().as_dvec3();
-            let active = self.simulation_active(pos, origin, was_active);
+            let activity = self.activity_at(pos, origin, loc.activity);
             let mut next = tags;
-            apply_residency_tags(&mut next, active);
-            if tags != next || loc.sim_active != active {
-                changed.push((id, next, active));
+            activity.apply(&mut next);
+            if tags != next || loc.activity != activity {
+                changed.push((id, activity));
             }
         }
-        for (id, tags, active) in changed {
-            self.components
-                .set_active(&mut self.registry.locations[id.index as usize], active);
-            self.set_tags(id, tags);
+        for (id, activity) in changed {
+            self.set_entity_activity(id, activity);
         }
     }
 
@@ -265,7 +268,7 @@ impl World {
             .partition
             .building
             .as_ref()
-            .is_some_and(|b| b.coord == coord)
+            .is_some_and(|b| b.change.coord == coord)
         {
             self.partition.building.take().unwrap().cancel(self);
         }
@@ -274,7 +277,7 @@ impl World {
     fn prepare_row(
         &self,
         coord: IVec3,
-        desired: ChunkResidency,
+        activity: SystemActivity,
         slot: (Layer, usize),
         d: &mut EntitySpawnDesc,
     ) -> bool {
@@ -291,7 +294,7 @@ impl World {
         if slot.0 == Layer::Proxy {
             d.tags.insert(EntityTags::HLOD_PROXY);
         }
-        apply_residency_tags(&mut d.tags, desired == ChunkResidency::ActiveSim);
+        activity.apply(&mut d.tags);
         true
     }
 
@@ -299,19 +302,18 @@ impl World {
     // A synchronous load deliberately bypasses frame budgets.
     fn commit_layer(
         &mut self,
-        coord: IVec3,
-        desired: ChunkResidency,
-        cold: bool,
+        change: Transition,
         stats: &mut StreamingStats,
         budget: Option<std::time::Instant>,
     ) -> Result<bool> {
+        let Transition { coord, desired, .. } = change;
         let detail = desired >= ChunkResidency::LoadedDormant;
         let rows = if let Some(start) = budget {
             let staging = self
                 .partition
                 .building
                 .as_ref()
-                .is_some_and(|b| b.coord == coord);
+                .is_some_and(|b| b.change.coord == coord);
             if !staging {
                 let Some(total) = self.partition.stream_queue.ready(coord) else {
                     return Ok(false);
@@ -331,11 +333,10 @@ impl World {
                 }
                 let (rows, receipt) = self.partition.stream_queue.take(coord)?;
                 if large {
-                    self.partition.building = Some(build::Build::new(
-                        self, coord, desired, rows, count, receipt,
-                    )?);
+                    self.partition.building =
+                        Some(build::Build::new(self, change, rows, count, receipt)?);
                 } else {
-                    self.publish_rows(coord, desired, rows, stats)?;
+                    self.publish_rows(change, rows, stats)?;
                     receipt.finish("CellPublished", self.partition.stream_queue.frame);
                     return Ok(true);
                 }
@@ -348,7 +349,7 @@ impl World {
             building.publish(self);
             return Ok(true);
         } else {
-            self.partition.blueprints[&coord].read_on(coord, detail, cold, None)?
+            self.partition.blueprints[&coord].read_on(coord, detail, change.cold(), None)?
         };
         anyhow::ensure!(
             self.has_room(
@@ -357,23 +358,22 @@ impl World {
             ),
             "no space for chunk {coord:?}"
         );
-        self.publish_rows(coord, desired, rows, stats)?;
+        self.publish_rows(change, rows, stats)?;
         Ok(true)
     }
 
     fn publish_rows(
         &mut self,
-        coord: IVec3,
-        desired: ChunkResidency,
+        change: Transition,
         rows: CellRows,
         stats: &mut StreamingStats,
     ) -> Result<()> {
-        self.retire_blocks(coord, Retire::Overlay(desired));
-        self.ensure_chunk(coord, desired).residency = desired;
+        let Transition { coord, desired, .. } = change;
+        self.replace_overlay(change);
         let total = rows.counts();
         for (index, mut d) in rows.into_rows().into_iter().enumerate() {
             let slot = total.slot(desired, index);
-            if !self.prepare_row(coord, desired, slot, &mut d) {
+            if !self.prepare_row(coord, change.activity, slot, &mut d) {
                 continue;
             }
             let phys = d.tags.contains(EntityTags::PHYSICS_ACTIVE);
@@ -416,12 +416,14 @@ impl World {
             });
         if let Some(b) = &self.partition.building
             && (!budgeted
-                || !changes
-                    .iter()
-                    .any(|c| c.coord == b.coord && c.desired == b.desired)
-                || self.spawn_count(b.coord, b.desired, b.total) != b.count)
+                || !changes.iter().any(|c| {
+                    c.coord == b.change.coord
+                        && c.desired == b.change.desired
+                        && c.activity == b.change.activity
+                })
+                || self.spawn_count(b.change.coord, b.change.desired, b.total) != b.count)
         {
-            self.cancel_build(b.coord);
+            self.cancel_build(b.change.coord);
         }
         if budgeted {
             let pressure =
@@ -444,7 +446,7 @@ impl World {
                         .partition
                         .building
                         .as_ref()
-                        .is_none_or(|b| b.coord != change.coord)
+                        .is_none_or(|b| b.change.coord != change.coord)
                 {
                     self.partition
                         .stream_queue
@@ -478,18 +480,12 @@ impl World {
                 self.retire_blocks(coord, Retire::Authored);
                 stats.chunks_unloaded_this_frame += 1;
             } else if change.toggle() {
-                self.set_residency(coord, desired);
+                self.set_residency(change);
             } else {
                 if !change.needs_rows(&self.partition.blueprints[&coord]) {
-                    self.publish_rows(coord, desired, CellRows::default(), &mut stats)?;
+                    self.publish_rows(change, CellRows::default(), &mut stats)?;
                 } else {
-                    if !self.commit_layer(
-                        coord,
-                        desired,
-                        change.cold(),
-                        &mut stats,
-                        budgeted.then_some(start),
-                    )? {
+                    if !self.commit_layer(change, &mut stats, budgeted.then_some(start))? {
                         continue;
                     }
                     stats.prepared_chunks += u32::from(budgeted);
@@ -500,7 +496,9 @@ impl World {
                     stats.chunks_unloaded_this_frame += 1;
                 }
             }
-            self.partition.stream_index.set(index, desired);
+            self.partition
+                .stream_index
+                .set(index, desired, change.activity);
             stats.unloaded_blueprints += u32::from(desired == Unloaded);
             stats.unloaded_blueprints -= u32::from(current == Unloaded);
             stats.deferred_transitions -= 1;
@@ -510,6 +508,10 @@ impl World {
         self.partition.changes = changes;
         // Gather stats
         for chunk in self.spatial.chunks.values() {
+            stats.physics_chunks += u32::from(chunk.activity.physics);
+            stats.animation_chunks += u32::from(chunk.activity.animation);
+            stats.mover_chunks += u32::from(chunk.activity.mover);
+            stats.ai_chunks += u32::from(chunk.activity.ai);
             match chunk.residency {
                 ChunkResidency::ActiveSim => stats.active_chunks += 1,
                 ChunkResidency::LoadedDormant => stats.dormant_chunks += 1,

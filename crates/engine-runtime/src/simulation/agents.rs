@@ -9,7 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct AgentCounts {
+    /// Full-rate agents with at least one enabled domain, excluding reduced poses.
     pub active: usize,
+    pub physics: usize,
+    pub animation: usize,
+    pub mover: usize,
+    pub ai: usize,
     pub reduced: usize,
     pub background: usize,
     pub dormant: usize,
@@ -33,7 +38,8 @@ pub(crate) struct AgentSets {
     cold: Vec<usize>,
     candidates: Vec<usize>,
     activity_edits: Vec<(EntityId, AgentActivity)>,
-    simulation_edits: Vec<(EntityId, bool)>,
+    simulation_edits: Vec<(EntityId, SystemActivity)>,
+    thinking: Vec<usize>,
     pub work: Vec<usize>,
     pub counts: AgentCounts,
     pub changed: Vec<EntityId>,
@@ -83,6 +89,9 @@ impl AgentSets {
             || w.query_added::<UafInstance>(self.tick).next().is_some()
             || w.removed_since::<AgentPolicy>(self.tick).is_none();
         let cfg = w.config();
+        let ranges = cfg.ranges();
+        let mut counts = AgentCounts::default();
+        self.thinking.clear();
         self.candidates.clear();
         self.changed.clear();
         if rebuild || w.query_changed::<AgentPart>(self.tick).next().is_some() {
@@ -143,8 +152,8 @@ impl AgentSets {
             self.origins.push(origin);
             self.origins.extend_from_slice(w.simulation_origins());
             // Include the old background ring even after a large teleport.
-            let active_sq = f64::from(cfg.active_radius_m).powi(2);
-            let outer_sq = f64::from(cfg.prefetch_radius_m).powi(2);
+            let active_sq = f64::from(ranges.max_enter()).powi(2);
+            let outer_sq = f64::from(ranges.background_ai_m).powi(2);
             let distance = |p: DVec3, o: DVec3| {
                 let d = p - o;
                 d.x * d.x + d.z * d.z
@@ -156,7 +165,7 @@ impl AgentSets {
                         .iter()
                         .all(|&o| distance(resting[i].0, o) > outer_sq)
                 }));
-            let radius = DVec3::splat(f64::from(cfg.prefetch_radius_m));
+            let radius = DVec3::splat(f64::from(ranges.background_ai_m.max(ranges.max_enter())));
             for &o in &self.origins {
                 let min = chunk_coord(o - radius, cfg.chunk_size_m);
                 let max = chunk_coord(o + radius, cfg.chunk_size_m);
@@ -165,7 +174,12 @@ impl AgentSets {
                         // Only actors that crossed a ring need an ECS lookup.
                         self.candidates.extend(slots.iter().copied().filter(|&i| {
                             let (feet, background) = resting[i];
-                            distance(feet, o) <= if background { active_sq } else { outer_sq }
+                            distance(feet, o)
+                                <= if background {
+                                    active_sq
+                                } else {
+                                    outer_sq.max(active_sq)
+                                }
                         }));
                     }
                 }
@@ -184,16 +198,31 @@ impl AgentSets {
                 let slot = self.candidates[i];
                 let id = npcs[slot];
                 let prev = activity(id);
-                let was = prev.is_some_and(|a| a.active);
+                let was = prev.map_or(SystemActivity::NONE, |a| a.systems);
                 let mover = movers(id);
                 let feet = mover.map_or(DVec3::ZERO, |m| m.state.position);
                 let enabled = mover.is_some()
                     && controllers(id).is_some()
                     && policies(id).is_none_or(|p| p.enabled);
-                let active = enabled && w.simulation_active(feet, origin, was);
+                let systems = if enabled {
+                    w.activity_at(feet, origin, was)
+                } else {
+                    SystemActivity::NONE
+                };
+                counts.physics += usize::from(systems.physics);
+                counts.animation += usize::from(systems.animation);
+                counts.mover += usize::from(systems.mover);
+                counts.ai += usize::from(systems.ai);
+                if systems.ai && !systems.mover {
+                    self.thinking.push(slot);
+                }
                 let ground = mover.and_then(|m| m.state.support);
                 if prev.is_none_or(|p| {
-                    p.slot != slot || p.active != active || p.resumed || p.ground != ground
+                    p.slot != slot
+                        || p.systems != systems
+                        || p.resumed
+                        || p.pose_resumed
+                        || p.ground != ground
                 }) {
                     let support = match prev {
                         Some(p) if p.ground == ground => p.support,
@@ -203,18 +232,19 @@ impl AgentSets {
                         id,
                         AgentActivity {
                             slot,
-                            active,
-                            resumed: active && !was,
+                            systems,
+                            resumed: systems.mover && !was.mover,
+                            pose_resumed: systems.animation && !was.animation,
                             support,
                             ground,
                         },
                     ));
                 }
-                if rebuild || active != was {
+                if rebuild || systems.physics != was.physics {
                     self.changed.push(id);
                 }
-                self.simulation_edits.push((id, active));
-                if active {
+                self.simulation_edits.push((id, systems));
+                if systems.any() {
                     self.awake.push(slot);
                     if self.cells[slot].is_some() {
                         self.set_cell(slot, None);
@@ -226,7 +256,7 @@ impl AgentSets {
                     let nearby = enabled
                         && self.origins.iter().any(|o| {
                             let d = feet - *o;
-                            d.x * d.x + d.z * d.z <= f64::from(cfg.prefetch_radius_m).powi(2)
+                            d.x * d.x + d.z * d.z <= f64::from(ranges.background_ai_m).powi(2)
                         });
                     self.resting[slot] = (feet, nearby);
                     if nearby {
@@ -241,7 +271,7 @@ impl AgentSets {
             w.insert_component(id, activity);
         }
         for (id, active) in self.simulation_edits.drain(..) {
-            w.set_entity_sim_active(id, active);
+            w.set_entity_activity(id, active);
         }
         self.cold.retain(|&i| {
             w.component::<UafInstance>(npcs[i])
@@ -261,11 +291,23 @@ impl AgentSets {
             dormant: self.size - self.awake.len() - self.background.len(),
             checked: self.candidates.len(),
             cold: self.cold.len(),
-            background_ticks: 0,
+            ..counts
         };
         self.tick = w.change_tick();
     }
     pub fn tick_background(&mut self, w: &mut World, npcs: &[EntityId], elapsed_s: f32, dt: f32) {
+        // Full-rate AI without locomotion may update internal decisions but
+        // cannot integrate transforms or enqueue physics actions.
+        if dt > 0. {
+            for &i in &self.thinking {
+                let id = npcs[i];
+                if let Some(pos) = w.component::<MoverComponent>(id).map(|m| m.state.position)
+                    && let Some(controller) = w.component_mut::<AgentController>(id)
+                {
+                    controller.behavior.background(pos, elapsed_s, dt);
+                }
+            }
+        }
         self.background_time += dt;
         if self.background_time < 0.25 {
             return;

@@ -57,6 +57,9 @@ impl Motion<'_> {
 
 #[derive(Default)]
 pub(crate) struct BodyBindings {
+    // A small, stable list of non-streamed rigid bodies. Authored shapes,
+    // character capsules and bone bodies have their own activation source.
+    managed: Vec<EntityId>,
     // None means a scene-authored body recipe currently owns this entity.
     live: HashMap<EntityId, Option<AssetId>>,
     tick: u64,
@@ -77,12 +80,53 @@ impl BodyBindings {
         let Some(recipe) = BodyRecipe::new(world, body) else {
             return;
         };
+        let fixed = recipe.body.kind == BodyKind::Static;
         world.insert_component(id, recipe);
-        world.set_tags(
-            id,
-            row.tags | EntityTags::PHYSICS_CAPABLE | EntityTags::PHYSICS_ACTIVE,
-        );
+        let mut tags = row.tags | EntityTags::PHYSICS_CAPABLE;
+        if fixed {
+            tags.insert(EntityTags::STATIC_COLLIDER);
+        }
+        if world.config().simulation.is_some()
+            && world.authored_cell(id).is_none()
+            && world.component::<super::AgentActivity>(id).is_none()
+            && world.component::<crate::BoneCollider>(id).is_none()
+        {
+            if !self.managed.contains(&id) {
+                self.managed.push(id);
+            }
+            world.set_tags(id, tags);
+            world.set_entity_activity(id, engine_world::SystemActivity::NONE);
+        } else {
+            if world
+                .location(id)
+                .is_some_and(|l| l.activity.physics || (fixed && l.activity.mover))
+            {
+                tags.insert(EntityTags::PHYSICS_ACTIVE);
+            }
+            world.set_tags(id, tags);
+        }
         self.dirty.push(id);
+    }
+
+    pub fn refresh_activity(&mut self, world: &mut World, origin: DVec3) {
+        self.managed.retain(|&id| {
+            let Some(loc) = world.location(id) else {
+                return false;
+            };
+            if world.component::<super::AgentActivity>(id).is_some()
+                || world.component::<crate::BoneCollider>(id).is_some()
+            {
+                return false;
+            }
+            let Some(pos) = world.world_position(id) else {
+                return false;
+            };
+            let next = world.activity_at(pos, origin, loc.activity);
+            if loc.activity != next {
+                world.set_entity_activity(id, next);
+            }
+            true
+        });
     }
 
     pub fn queue_spawn(&mut self, id: EntityId) {
@@ -105,7 +149,7 @@ impl BodyBindings {
             && (!world.blueprints().contains_key(&cell)
                 || world
                     .chunk(cell)
-                    .is_some_and(|c| c.residency == engine_world::ChunkResidency::ActiveSim))
+                    .is_some_and(|c| c.activity.mover || c.activity.physics))
     }
     /// A journal gap means all bound proxies need to be checked.
     fn collect_changes(
@@ -189,7 +233,10 @@ impl BodyBindings {
                 && !row.tags.contains(EntityTags::PHYSICS_CAPABLE)
             {
                 let mut tags = row.tags | EntityTags::PHYSICS_CAPABLE;
-                if world.is_sim_active(id) {
+                if world.location(id).is_some_and(|loc| {
+                    loc.activity.physics
+                        || (loc.activity.mover && tags.contains(EntityTags::STATIC_COLLIDER))
+                }) {
                     tags.insert(EntityTags::PHYSICS_ACTIVE);
                 }
                 world.set_tags(id, tags);

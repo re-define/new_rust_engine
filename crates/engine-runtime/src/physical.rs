@@ -63,7 +63,9 @@ pub(crate) fn reconcile(
         for raw in owners {
             let id = EntityId::from_u64(raw);
             if let Some(pose) = poses.get(&id)
-                && let Some(active) = world.component::<AgentActivity>(id).map(|a| a.active)
+                && let Some(active) = world
+                    .component::<AgentActivity>(id)
+                    .map(|a| a.systems.physics)
             {
                 for &(body, _) in &pose.bindings {
                     world.set_entity_sim_active(body, active);
@@ -82,7 +84,7 @@ pub(crate) fn reconcile(
         }
         let active = world
             .component::<AgentActivity>(binding.owner)
-            .map(|a| a.active);
+            .map(|a| a.systems.physics);
         if let Some(enabled) = active {
             poses
                 .entry(binding.owner)
@@ -123,12 +125,14 @@ impl PhysicalPose {
         constraints: PoseConstraints<'_>,
     ) {
         let owner = self.bindings[0].1.owner;
-        if !world
-            .component::<AgentActivity>(owner)
-            .is_some_and(|a| a.active)
-        {
-            if self.previous.len() == palette.len() {
+        let Some(activity) = world.component::<AgentActivity>(owner) else {
+            return;
+        };
+        if !activity.systems.physics {
+            if !activity.systems.animation && self.previous.len() == palette.len() {
                 palette.copy_from_slice(&self.previous);
+            } else {
+                self.previous.clear();
             }
             return;
         }

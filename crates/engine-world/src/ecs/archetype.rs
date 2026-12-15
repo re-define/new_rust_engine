@@ -135,7 +135,7 @@ impl Columns {
 #[derive(Default)]
 pub(super) struct Table {
     pub owner: Option<IVec3>,
-    pub active: RowMask,
+    pub active: super::pages::ActivityMasks,
     pub ids: Vec<EntityId>,
     pub cols: Columns,
 }
@@ -146,8 +146,7 @@ impl Table {
     pub(super) fn remove_id(&mut self, row: usize, registry: &mut EntityRegistry) {
         let id = self.ids.swap_remove(row);
         let last = self.ids.len();
-        self.active.set(row, self.active.has(last));
-        self.active.set(last, false);
+        self.active.swap_remove(row, last);
         let loc = &mut registry.locations[id.index as usize];
         loc.table = 0;
         loc.page = 0;
@@ -297,7 +296,7 @@ impl Components {
             target.table_row = new as u16;
             let page = &mut b.pages[dst_page];
             page.ids.push(id);
-            page.active.set(new, loc.sim_active);
+            page.active.set(new, loc.activity);
         }
         (dst_page, new)
     }
@@ -319,15 +318,16 @@ impl Components {
     pub(super) fn page(&self, loc: &EntityLocation) -> Option<&Table> {
         self.tables[loc.table as usize].pages.get(loc.page as usize)
     }
-    pub(crate) fn set_active(&mut self, loc: &mut EntityLocation, active: bool) {
-        if loc.sim_active == active {
+    pub(crate) fn set_active(&mut self, loc: &mut EntityLocation, activity: crate::SystemActivity) {
+        let changed = loc.activity != activity;
+        loc.activity = activity;
+        if !changed {
             return;
         }
-        loc.sim_active = active;
         if loc.table != 0 {
             self.tables[loc.table as usize].pages[loc.page as usize]
                 .active
-                .set(loc.table_row as usize, active);
+                .set(loc.table_row as usize, activity);
         }
     }
     pub(crate) fn retire_cell(&mut self, cell: IVec3, registry: &mut EntityRegistry) {
@@ -345,12 +345,20 @@ impl World {
         stats
     }
     pub fn query_active<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
-        self.matching_pages(TypeId::of::<T>()).flat_map(|page| {
-            let values = page.get::<T>().unwrap();
-            page.active
-                .indices(page.ids.len(), false)
-                .map(move |i| (page.ids[i], &values[i]))
-        })
+        self.query_domain(crate::SimulationDomain::Any)
+    }
+    pub fn query_domain<T: Component>(
+        &self,
+        domain: crate::SimulationDomain,
+    ) -> impl Iterator<Item = (EntityId, &T)> {
+        self.matching_pages(TypeId::of::<T>())
+            .flat_map(move |page| {
+                let values = page.get::<T>().unwrap();
+                page.active
+                    .get(domain)
+                    .indices(page.ids.len(), false)
+                    .map(move |i| (page.ids[i], &values[i]))
+            })
     }
     pub(super) fn matching_pages(&self, key: TypeId) -> impl Iterator<Item = &Table> {
         self.components

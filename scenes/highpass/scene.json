@@ -6,6 +6,13 @@
   "streaming": {
     "chunk_size_m": 32,
     "active_radius_m": 85,
+    "simulation": {
+      "physics": { "enter_m": 85, "exit_m": 92 },
+      "animation": { "enter_m": 116, "exit_m": 123 },
+      "mover": { "enter_m": 85, "exit_m": 92 },
+      "ai": { "enter_m": 82, "exit_m": 89 },
+      "background_ai_m": 136
+    },
     "prefetch_radius_m": 164,
     "proxy_radius_m": 244,
     "elevated_horizon": { "start_y_m": 10, "extra_radius_per_m": 2.5, "max_radius_m": 480 },

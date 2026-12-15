@@ -84,7 +84,7 @@ struct Job<'a> {
     access: Access,
     kernel: &'a Kernel,
     tables: Arc<[usize]>,
-    active_only: bool,
+    domain: Option<crate::SimulationDomain>,
     batches: Vec<Batch<'a>>,
     commands: &'a mut Commands,
 }
@@ -94,18 +94,31 @@ enum Callback {
 }
 struct Node {
     name: Option<&'static str>,
-    active_only: Option<bool>,
+    filter: RowFilter,
     phase: Phase,
     after: Vec<SystemId>,
     callback: Callback,
     commands: Commands,
 }
+#[derive(Clone, Copy)]
+enum RowFilter {
+    PhaseDefault,
+    Resident,
+    Domain(crate::SimulationDomain),
+}
 impl Node {
-    fn active_only(&self) -> bool {
-        self.active_only.unwrap_or(matches!(
-            self.phase,
-            Phase::PreSimulation | Phase::FixedSimulation | Phase::PreMovement | Phase::Animation
-        ))
+    fn domain(&self) -> Option<crate::SimulationDomain> {
+        use crate::SimulationDomain as D;
+        match self.filter {
+            RowFilter::Resident => None,
+            RowFilter::Domain(d) => Some(d),
+            RowFilter::PhaseDefault => match self.phase {
+                Phase::PreMovement => Some(D::Mover),
+                Phase::Animation => Some(D::Animation),
+                Phase::PreSimulation | Phase::FixedSimulation => Some(D::Any),
+                _ => None,
+            },
+        }
     }
 }
 type Waves = Vec<Vec<usize>>;
@@ -132,7 +145,7 @@ impl Schedule {
         let id = SystemId(self.nodes.len());
         self.nodes.push(Node {
             name: None,
-            active_only: None,
+            filter: RowFilter::PhaseDefault,
             phase: Phase::default(),
             after: vec![],
             callback,
@@ -143,7 +156,14 @@ impl Schedule {
     /// Simulation phases default to active rows. Residency and rendering
     /// phases see all rows. Structural queries on World are always unfiltered.
     pub fn set_active_only(&mut self, system: SystemId, active: bool) {
-        self.nodes[system.0].active_only = Some(active);
+        self.nodes[system.0].filter = if active {
+            RowFilter::Domain(crate::SimulationDomain::Any)
+        } else {
+            RowFilter::Resident
+        };
+    }
+    pub fn set_domain(&mut self, system: SystemId, domain: crate::SimulationDomain) {
+        self.nodes[system.0].filter = RowFilter::Domain(domain);
     }
     pub fn set_name(&mut self, system: SystemId, name: &'static str) {
         self.nodes[system.0].name = Some(name);
@@ -255,12 +275,11 @@ impl Schedule {
                     node.writes.push("World".into());
                 }
                 Callback::Typed(a, _) => {
-                    node.detail = if n.active_only() {
-                        "Active"
-                    } else {
-                        "Resident"
-                    }
-                    .into();
+                    node.detail = match n.domain() {
+                        None => "Resident".into(),
+                        Some(crate::SimulationDomain::Any) => "Active".into(),
+                        Some(domain) => format!("Active {domain:?}"),
+                    };
                     node.queue = "ComponentJobs".into();
                     for (key, resource, write) in a.accesses() {
                         let ty = self.types[&key];
@@ -492,12 +511,12 @@ fn run_wave(
                 "missing ECS resource for system {i}"
             );
         }
-        let active_only = n.active_only();
+        let domain = n.domain();
         jobs.push(Job {
             access: *access,
             kernel,
             commands: &mut n.commands,
-            active_only,
+            domain,
             tables: access.tables(&w.components),
             batches: vec![],
         });
@@ -514,11 +533,11 @@ fn run_wave(
         for table in archetype.live_pages_mut() {
             for (job, hit) in jobs.iter_mut().zip(&mut matching) {
                 *hit = job.tables.binary_search(&i).is_ok()
-                    && (!job.active_only || table.active.any());
+                    && job.domain.is_none_or(|d| table.active.get(d).any());
                 if *hit {
                     job.batches.push(Batch {
                         ids: &table.ids,
-                        active: job.active_only.then_some(&table.active),
+                        active: job.domain.map(|d| table.active.get(d)),
                         ..Default::default()
                     });
                 }
@@ -529,8 +548,8 @@ fn run_wave(
             for (ty, col) in table.cols.iter_mut() {
                 if let Some(i) = jobs.iter().position(|j| j.access.write == Some(ty)) {
                     if matching[i] {
-                        if jobs[i].active_only {
-                            col.write_active(tick, &table.active);
+                        if let Some(domain) = jobs[i].domain {
+                            col.write_active(tick, table.active.get(domain));
                         } else {
                             col.write_all(tick);
                         }

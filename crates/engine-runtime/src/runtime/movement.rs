@@ -2,6 +2,8 @@ use super::*;
 
 impl EngineRuntime {
     pub(super) fn refresh_agents(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        self.bodies
+            .refresh_activity(&mut self.world, frame.ctx.simulation_origin);
         self.agents.refresh(
             &mut self.world,
             &mut self.agent_ids,
@@ -19,7 +21,7 @@ impl EngineRuntime {
         let camera = frame.camera;
         let phys_in = &mut frame.physics;
         let anim = &mut self.animation;
-        // Controllers and pose jobs consume the same activity decision as physics.
+        // Movement, AI and pose evaluation share the input frame but use separate activation bands.
         anim.inputs.clear();
         anim.warps.clear();
         anim.previous.clear();
@@ -50,11 +52,14 @@ impl EngineRuntime {
                 let Some(mover) = movers(id) else {
                     continue;
                 };
-                let ready = activity.active
+                let ready = activity.systems.mover
                     && self
                         .bodies
                         .query_ready(&self.world, mover.state.position, activity.support);
-                if !ready && poses(id).is_none_or(|a| !a.palette.is_empty()) {
+                if !ready
+                    && !activity.systems.animation
+                    && poses(id).is_none_or(|a| !a.palette.is_empty())
+                {
                     continue;
                 }
                 let skeleton = skeletons(id)
@@ -68,6 +73,8 @@ impl EngineRuntime {
                     npc_idx,
                     skeleton,
                     active: ready,
+                    systems: activity.systems,
+                    pose_reset: activity.pose_resumed,
                     reset: activity.resumed,
                     prediction: TrajectoryPrediction::default(),
                     impact_now: impacts.peak(),
@@ -113,6 +120,8 @@ impl EngineRuntime {
             npc_idx,
             skeleton,
             active,
+            systems,
+            pose_reset,
             reset,
             motion,
             prediction,
@@ -144,13 +153,12 @@ impl EngineRuntime {
                     }
                 }
             }
-            if !active || frame.ctx.dt() == 0. {
-                if frame.ctx.dt() == 0.
-                    && self
-                        .world
-                        .component::<UafInstance>(id)
-                        .is_some_and(|a| !a.palette.is_empty())
-                {
+            let cold = self
+                .world
+                .component::<UafInstance>(id)
+                .is_some_and(|a| a.palette.is_empty());
+            if !active && (!systems.animation || cold) || frame.ctx.dt() == 0. {
+                if !cold {
                     continue;
                 }
                 anim.inputs.push(ActorInput {
@@ -178,10 +186,17 @@ impl EngineRuntime {
                 for &child in &anim.children {
                     self.extraction_cache.invalidate_motion(child);
                 }
-                phys_in.teleports.push((id, feet + mover.body_offset()));
+                if systems.physics {
+                    phys_in.teleports.push((id, feet + mover.body_offset()));
+                }
             }
             let body_offset = mover.body_offset();
-            if mover.events.slide_started || mover.events.slide_ended || motion.teleport.is_some() {
+            if systems.physics
+                && active
+                && (mover.events.slide_started
+                    || mover.events.slide_ended
+                    || motion.teleport.is_some())
+            {
                 phys_in.shape_changes.push((
                     id,
                     engine_physics::PhysicsShape::capsule_y(
@@ -191,79 +206,93 @@ impl EngineRuntime {
                 ));
             }
 
-            let first = anim.warps.len();
-            anim.warps.extend_from_slice(&controller.warp_targets);
-            for wt in &mut anim.warps[first..] {
-                if let Some(anchor) = wt.anchor_entity
-                    && let Some(anchor_pos) = self.world.world_position(anchor)
-                {
-                    wt.world_pos = anchor_pos;
+            if systems.animation || cold {
+                let first = anim.warps.len();
+                anim.warps.extend_from_slice(&controller.warp_targets);
+                for wt in &mut anim.warps[first..] {
+                    if let Some(anchor) = wt.anchor_entity
+                        && let Some(anchor_pos) = self.world.world_position(anchor)
+                    {
+                        wt.world_pos = anchor_pos;
+                    }
+                }
+                let (display_pos, display_rot) = self
+                    .extraction_cache
+                    .display
+                    .get(&id)
+                    .copied()
+                    .unwrap_or((pos, visual_rot));
+                let physics = PhysicsAnimFeedback {
+                    grounded: mover.state.grounded,
+                    velocity: if active {
+                        mover.state.velocity
+                    } else {
+                        Vec3::ZERO
+                    },
+                    landed: active && mover.events.landed,
+                    landing_speed: mover.events.landing_speed,
+                    jumps: mover.state.jumps,
+                    jump_speed: mover.jump_speed,
+                    slide_phase: mover.slide_phase(),
+                    dashing: mover.state.dashing,
+                    traversal: mover.state.traversal.as_ref().map(|path| {
+                        engine_uaf::TraversalPose::new(
+                            path,
+                            mover.state.mode_time,
+                            display_pos,
+                            display_rot,
+                        )
+                    }),
+                    ground_height_offset: ground_offset,
+                    traversal_root: if active {
+                        mover.events.traversal_root
+                    } else {
+                        Default::default()
+                    },
+                    impact_impulse: impact_now,
+                    impact_end,
+                };
+                // The animation worker handles transitions and hit/landing deadlines.
+                let critical = self.selected_entity == Some(id)
+                    || !controller.warp_targets.is_empty()
+                    || !mover.state.grounded
+                    || mover.sliding()
+                    || mover.state.dashing
+                    || impact_now > 2.0;
+                let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;
+                let interval = self
+                    .world
+                    .component::<crate::AgentPolicy>(id)
+                    .copied()
+                    .unwrap_or_default()
+                    .interval(pose_interval(projected, critical), critical);
+                if interval > 0. {
+                    self.agents.reduced();
+                }
+                anim.inputs.push(ActorInput {
+                    index: npc_idx,
+                    position: pos,
+                    rotation: rot,
+                    mesh_rotation: display_rot,
+                    clip: motion.clip,
+                    cold: !systems.animation,
+                    skeleton,
+                    prediction,
+                    targets: first..anim.warps.len(),
+                    interval,
+                    reset: reset || pose_reset,
+                    physics,
+                });
+            }
+            if active {
+                self.world.set_world_transform(id, pos, visual_rot, None);
+                for &child in &anim.children {
+                    self.world.set_world_transform(child, pos, visual_rot, None);
+                }
+                if systems.physics {
+                    phys_in.pose_targets.push((id, pos + body_offset, rot));
                 }
             }
-            let (display_pos, display_rot) = self
-                .extraction_cache
-                .display
-                .get(&id)
-                .copied()
-                .unwrap_or((pos, visual_rot));
-            let physics = PhysicsAnimFeedback {
-                grounded: mover.state.grounded,
-                velocity: mover.state.velocity,
-                landed: mover.events.landed,
-                landing_speed: mover.events.landing_speed,
-                jumps: mover.state.jumps,
-                jump_speed: mover.jump_speed,
-                slide_phase: mover.slide_phase(),
-                dashing: mover.state.dashing,
-                traversal: mover.state.traversal.as_ref().map(|path| {
-                    engine_uaf::TraversalPose::new(
-                        path,
-                        mover.state.mode_time,
-                        display_pos,
-                        display_rot,
-                    )
-                }),
-                ground_height_offset: ground_offset,
-                traversal_root: mover.events.traversal_root,
-                impact_impulse: impact_now,
-                impact_end,
-            };
-            // The animation worker handles transitions and hit/landing deadlines.
-            let critical = self.selected_entity == Some(id)
-                || !controller.warp_targets.is_empty()
-                || !mover.state.grounded
-                || mover.sliding()
-                || mover.state.dashing
-                || impact_now > 2.0;
-            let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;
-            let interval = self
-                .world
-                .component::<crate::AgentPolicy>(id)
-                .copied()
-                .unwrap_or_default()
-                .interval(pose_interval(projected, critical), critical);
-            if interval > 0. {
-                self.agents.reduced();
-            }
-            self.world.set_world_transform(id, pos, visual_rot, None);
-            for &child in &anim.children {
-                self.world.set_world_transform(child, pos, visual_rot, None);
-            }
-            phys_in.pose_targets.push((id, pos + body_offset, rot));
-            anim.inputs.push(ActorInput {
-                index: npc_idx,
-                position: pos,
-                rotation: rot,
-                mesh_rotation: display_rot,
-                clip: motion.clip,
-                cold: false,
-                skeleton,
-                prediction,
-                targets: first..anim.warps.len(),
-                interval,
-                reset,
-                physics,
-            });
         }
 
         frame.active = active_npc_count;

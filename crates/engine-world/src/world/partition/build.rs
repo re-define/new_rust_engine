@@ -4,8 +4,7 @@ use super::*;
 
 pub(super) struct Build {
     receipt: engine_jobs::io::IoReceipt,
-    pub coord: IVec3,
-    pub desired: ChunkResidency,
+    pub change: Transition,
     pub total: CellCounts,
     pub count: CellCounts,
     rows: std::iter::Enumerate<std::vec::IntoIter<EntitySpawnDesc>>,
@@ -26,8 +25,7 @@ fn allocate(arena: &mut WorldMemoryArena) -> BlockId {
 impl Build {
     pub fn new(
         w: &mut World,
-        coord: IVec3,
-        desired: ChunkResidency,
+        change: Transition,
         rows: CellRows,
         count: CellCounts,
         receipt: engine_jobs::io::IoReceipt,
@@ -48,8 +46,7 @@ impl Build {
             .collect();
         Ok(Self {
             receipt,
-            coord,
-            desired,
+            change,
             total: rows.counts(),
             count,
             rows: rows.into_rows().into_iter().enumerate(),
@@ -80,7 +77,7 @@ impl Build {
         stats: &mut StreamingStats,
         start: std::time::Instant,
     ) -> bool {
-        let origin = w.chunk_origin(self.coord);
+        let origin = w.chunk_origin(self.change.coord);
         let cfg = w.config;
         while self.rows.len() > 0 {
             if stats.committed_entities as usize >= cfg.max_spawns_per_frame
@@ -91,8 +88,8 @@ impl Build {
                 return false;
             }
             let (index, mut desc) = self.rows.next().unwrap();
-            let slot = self.total.slot(self.desired, index);
-            if !w.prepare_row(self.coord, self.desired, slot, &mut desc) {
+            let slot = self.total.slot(self.change.desired, index);
+            if !w.prepare_row(self.change.coord, self.change.activity, slot, &mut desc) {
                 continue;
             }
             if desc.light.is_some() {
@@ -112,8 +109,8 @@ impl Build {
             self.ids.push((id, slot.1 as u32));
             let loc = &mut w.registry.locations[id.index as usize];
             loc.authored = true;
-            loc.chunk_coord = self.coord;
-            loc.sim_active = self.desired == ChunkResidency::ActiveSim;
+            loc.chunk_coord = self.change.coord;
+            loc.activity = self.change.activity;
             self.components
                 .spawn_columns(&mut w.registry, id, &mut desc);
             if desc.tags.contains(EntityTags::PHYSICS_ACTIVE) {
@@ -124,12 +121,11 @@ impl Build {
             stats.staged_entities += 1;
         }
         debug_assert_eq!(self.count.total(), self.ids.len());
-        w.has_room(self.coord, self.extra_blocks.len())
+        w.has_room(self.change.coord, self.extra_blocks.len())
     }
     pub fn publish(mut self, w: &mut World) {
-        w.retire_blocks(self.coord, Retire::Overlay(self.desired));
-        let chunk = w.ensure_chunk(self.coord, self.desired);
-        chunk.residency = self.desired;
+        w.replace_overlay(self.change);
+        let chunk = &w.spatial.chunks[&self.change.coord];
         let slot = chunk.slot_id;
         let arena = &mut w.spatial.arena;
         if let Some(extra) = self.extra {
@@ -153,9 +149,9 @@ impl Build {
             debug_assert!(!loc.alive && loc.generation == id.generation);
             loc.alive = true;
             loc.authored = true;
-            loc.sim_active = self.desired == ChunkResidency::ActiveSim;
+            loc.activity = self.change.activity;
             loc.persistent = false;
-            loc.chunk_coord = self.coord;
+            loc.chunk_coord = self.change.coord;
             let (page, row) = self.count.location(i);
             loc.block_id = self.blocks[page];
             loc.row_index = row as u16;
@@ -163,7 +159,7 @@ impl Build {
         }
         w.spatial
             .chunks
-            .get_mut(&self.coord)
+            .get_mut(&self.change.coord)
             .unwrap()
             .blocks
             .extend(self.blocks);

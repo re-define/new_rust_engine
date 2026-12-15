@@ -171,6 +171,7 @@ mod tests {
             coord,
             ChunkResidency::Unloaded,
             super::super::Demand {
+                activity: Default::default(),
                 state,
                 distance_sq: 0.,
                 gain: 0.,

@@ -120,7 +120,7 @@ pub(super) fn run_benchmark(
     let t0 = Instant::now();
     let mut stages = [const { Vec::new() }; 9];
     let mut poses = 0u64;
-    let mut agents = [0usize; 7];
+    let mut agents = [0usize; 11];
     let mut pages = [0_usize; 4];
     let (mut peak_rows, mut staged, mut peak_reads, mut building_frames) = (0u32, 0u64, 0u32, 0u32);
     let (mut reused, mut prepared, mut max_deferred) = (0u64, 0u64, 0u32);
@@ -336,6 +336,10 @@ pub(super) fn run_benchmark(
             a.checked,
             a.cold,
             a.background_ticks,
+            a.physics,
+            a.animation,
+            a.mover,
+            a.ai,
         ]) {
             *sum += v;
         }
@@ -442,7 +446,7 @@ pub(super) fn run_benchmark(
         );
     }
     println!(
-        "Agent sets      : full/reduced/background/dormant, checked/cold/background ticks per frame {:.1?}",
+        "Agent sets      : full/reduced/background/dormant, checked/cold/background ticks, physics/animation/mover/AI per frame {:.1?}",
         agents.map(|v| v as f64 / frames as f64)
     );
     println!(

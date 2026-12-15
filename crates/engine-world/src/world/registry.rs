@@ -16,7 +16,7 @@ pub struct EntityLocation {
     pub(crate) page: u32,
     pub(crate) table_row: u16,
     pub(crate) authored: bool,
-    pub(crate) sim_active: bool,
+    pub activity: crate::SystemActivity,
 }
 
 impl EntityLocation {
@@ -28,7 +28,7 @@ impl EntityLocation {
         self.authored
     }
     pub fn simulation_active(&self) -> bool {
-        self.sim_active
+        self.activity.any()
     }
 }
 
@@ -46,7 +46,7 @@ impl Default for EntityLocation {
             page: 0,
             table_row: 0,
             authored: false,
-            sim_active: true,
+            activity: crate::SystemActivity::ALL,
         }
     }
 }

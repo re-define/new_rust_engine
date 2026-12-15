@@ -9,6 +9,29 @@ use crate::world::{EntityLocation, EntityRegistry};
 use glam::IVec3;
 use std::sync::Arc;
 
+#[derive(Default)]
+pub(super) struct ActivityMasks([RowMask; 5]);
+impl ActivityMasks {
+    pub fn get(&self, domain: crate::SimulationDomain) -> &RowMask {
+        &self.0[domain as usize]
+    }
+    pub fn set(&mut self, i: usize, a: crate::SystemActivity) {
+        for (mask, on) in self
+            .0
+            .iter_mut()
+            .zip([a.any(), a.physics, a.animation, a.mover, a.ai])
+        {
+            mask.set(i, on);
+        }
+    }
+    pub fn swap_remove(&mut self, i: usize, last: usize) {
+        for mask in &mut self.0 {
+            mask.set(i, mask.has(last));
+            mask.set(last, false);
+        }
+    }
+}
+
 const PAGE_BYTES: usize = 32 * 1024;
 const MAX_ROWS: usize = 512;
 const KEEP_EMPTY: usize = 8;
@@ -218,7 +241,7 @@ impl Archetype {
                 col.ticks.clear();
                 col.last = 0;
             }
-            t.active = RowMask::default();
+            t.active = ActivityMasks::default();
             t.owner = None;
         }
         self.free.push(index);
@@ -249,7 +272,11 @@ impl Archetype {
         for p in &self.pages {
             out.cached_pages += usize::from(p.ids.is_empty() && !p.cols.data.is_empty());
             out.rows += p.ids.len();
-            out.active += p.active.indices(p.ids.len(), false).count();
+            out.active += p
+                .active
+                .get(crate::SimulationDomain::Any)
+                .indices(p.ids.len(), false)
+                .count();
         }
     }
 }

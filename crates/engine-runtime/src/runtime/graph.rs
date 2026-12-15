@@ -162,7 +162,15 @@ impl Default for WorldSystemGraph {
             Components(Phase::StreamingCommit),
         );
         add(
-            S::new("PreSimulation").after(&["StreamingCommit"]),
+            S::new("AgentActivity")
+                .after(&["StreamingCommit"])
+                .reads(&["Residency", "MoverComponent", "AgentPolicy"])
+                .writes(&["ActiveAgents"]),
+            Streaming,
+            Engine(EngineRuntime::refresh_agents),
+        );
+        add(
+            S::new("PreSimulation").after(&["AgentActivity"]),
             Streaming,
             Components(Phase::PreSimulation),
         );
@@ -172,16 +180,8 @@ impl Default for WorldSystemGraph {
             Components(Phase::FixedSimulation),
         );
         add(
-            S::new("AgentActivity")
-                .after(&["FixedSimulation"])
-                .reads(&["Residency", "MoverComponent", "AgentPolicy"])
-                .writes(&["ActiveAgents"]),
-            Streaming,
-            Engine(EngineRuntime::refresh_agents),
-        );
-        add(
             S::new("PhysicsBindings")
-                .after(&["AgentActivity"])
+                .after(&["FixedSimulation"])
                 .reads(&["ActiveAgents", "PhysicsOutput"])
                 .writes(&["PhysicsInput", "BodyBindings"]),
             Streaming,

@@ -316,12 +316,26 @@ fn highpass_streaming_round_trip() -> Result<()> {
                 .world
                 .component::<AgentActivity>(actor)
                 .unwrap()
-                .active,
+                .systems
+                .physics,
             active
         );
+        // The two lamps stay in the ECS even when their rigid bodies and
+        // joints are outside every physics source. A return restores all links.
+        let mut lamps = 0;
+        engine.world.for_each_entity(|_, _, _, row| {
+            if engine.world.name(row.id) == Some("Pendulum") {
+                lamps += 1;
+                assert_eq!(
+                    engine.world.location(row.id).unwrap().activity.physics,
+                    active
+                );
+            }
+        });
+        assert_eq!(lamps, 2);
         assert_eq!(
             engine.physics_output().joint_count,
-            if active { 3 } else { 2 }
+            if active { 3 } else { 0 }
         );
         assert_eq!(engine.world.query::<BoneCollider>().count(), 2);
         assert_eq!(engine.agent_ids().len(), 36);
@@ -824,7 +838,7 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
             engine
                 .world
                 .query::<AgentActivity>()
-                .filter(|(_, a)| a.active)
+                .filter(|(_, a)| a.systems.mover)
                 .count(),
             run.npcs
         );
