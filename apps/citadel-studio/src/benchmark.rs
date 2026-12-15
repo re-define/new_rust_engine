@@ -48,7 +48,8 @@ pub(super) fn run_benchmark(
     engine.render_config.geometry = geometry;
     println!("NDAG settings {geometry:?}");
     engine.use_scene_camera = true;
-    let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
+    let start = packages::scene_view(&scene, &engine, 0.);
+    crate::camera::prime_view(&mut engine.world, scene.camera(), start, run.size)?;
     let sc = engine.world.config();
     println!(
         "Scene built in {:.2}s | GPU: {} | {}x{} | Entities: {} | NPCs: {} | Blocks: {}/{}",

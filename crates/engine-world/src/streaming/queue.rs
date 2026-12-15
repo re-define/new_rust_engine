@@ -47,20 +47,14 @@ impl StreamQueue {
     }
     pub fn request(
         &mut self,
-        coord: IVec3,
-        desired: ChunkResidency,
-        cold: bool,
+        change: super::Transition,
         source: &ChunkSource,
         workers: usize,
     ) -> Result<()> {
-        use ChunkResidency::*;
-        let detail = desired >= LoadedDormant;
-        let priority = match desired {
-            ActiveSim => u16::MAX,
-            LoadedDormant => 48_000,
-            ProxyOnly => 8_000,
-            Unloaded => unreachable!(),
-        };
+        let coord = change.coord;
+        let cold = change.cold();
+        let detail = change.desired >= ChunkResidency::LoadedDormant;
+        let priority = change.priority;
         if let Some(p) = self.pending.get_mut(&coord) {
             if p.detail == detail {
                 if priority > p.priority {
@@ -171,21 +165,31 @@ mod tests {
         sync::Arc,
         time::{Duration, Instant},
     };
+    fn cold(coord: IVec3, state: ChunkResidency) -> super::super::Transition {
+        super::super::Transition::new(
+            0,
+            coord,
+            ChunkResidency::Unloaded,
+            super::super::Demand {
+                state,
+                distance_sq: 0.,
+                gain: 0.,
+            },
+        )
+    }
     #[test]
     fn detail_preempts_a_full_low_priority_horizon() -> Result<()> {
         let mut q = StreamQueue::default();
         let src = ChunkSource::Memory(Arc::new(Default::default()));
         for i in 0..MAX_PENDING {
             q.request(
-                IVec3::X * i as i32,
-                ChunkResidency::ProxyOnly,
-                true,
+                cold(IVec3::X * i as i32, ChunkResidency::ProxyOnly),
                 &src,
                 1,
             )?;
         }
         q.discard_unrequested();
-        q.request(IVec3::Z, ChunkResidency::ActiveSim, true, &src, 1)?;
+        q.request(cold(IVec3::Z, ChunkResidency::ActiveSim), &src, 1)?;
         assert!(q.pending[&IVec3::Z].detail);
         assert_eq!(q.waiting(), MAX_PENDING);
         assert!(
@@ -205,10 +209,10 @@ mod tests {
                 ..Default::default()
             }))
         };
-        q.request(coord, ChunkResidency::ActiveSim, true, &src(50), 2)?;
+        q.request(cold(coord, ChunkResidency::ActiveSim), &src(50), 2)?;
         let old = q.pending[&coord].ticket.receipt().id;
         q.cancel(coord);
-        q.request(coord, ChunkResidency::ActiveSim, true, &src(1), 2)?;
+        q.request(cold(coord, ChunkResidency::ActiveSim), &src(1), 2)?;
         let until = Instant::now() + Duration::from_secs(3);
         while q.ready(coord).is_none() {
             q.drain();

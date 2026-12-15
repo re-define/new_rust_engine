@@ -20,7 +20,7 @@ pub(super) fn run(
     fs::create_dir_all(dir)?;
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets, &run)?;
     let camera = scene.sample_camera(0.);
-    engine.world.update_streaming(camera.0)?;
+    crate::camera::prime_view(&mut engine.world, scene.camera(), camera, run.size)?;
     let input = FrameInput::BENCHMARK;
     let profiler = engine.render_thread.gpu_profiler.clone();
     let mut selected_frame = None;

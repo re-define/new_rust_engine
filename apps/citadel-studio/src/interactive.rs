@@ -48,7 +48,7 @@ pub(super) fn run_interactive_studio(
                 }
             };
             let (init_eye, init_target) = scene.sample_camera(0.0);
-            if let Err(e) = engine.world.update_streaming(init_eye) {
+            if let Err(e) = crate::camera::prime_view(&mut engine.world, scene.camera(), (init_eye, init_target), run.size) {
                 eprintln!("Initial world streaming failed: {e:#}");
                 return;
             }

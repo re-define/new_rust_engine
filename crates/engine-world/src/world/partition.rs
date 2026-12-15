@@ -1,7 +1,7 @@
 //! Streaming ownership and commit barriers. Spatial blocks remain accessible to render extraction.
 use super::*;
 mod build;
-use crate::streaming::{CellCounts, CellRows};
+use crate::streaming::{CellCounts, CellRows, StreamView, Transition};
 
 impl CellCounts {
     fn blocks(self) -> usize {
@@ -42,6 +42,7 @@ pub(super) struct WorldPartition {
     pub(super) promoted: HashMap<IVec3, HashMap<(Layer, usize), EntityId>>,
     stream_index: crate::streaming::StreamIndex,
     stream_queue: StreamQueue,
+    changes: Vec<Transition>,
     building: Option<build::Build>,
     other_origins: Vec<DVec3>,
 }
@@ -145,22 +146,35 @@ impl World {
     }
 
     pub fn stream_sync(&mut self, sources: StreamSources) -> Result<StreamingStats> {
-        self.stream(sources, false, DVec3::ZERO)
+        self.stream_sync_view(sources, StreamView::default())
+    }
+
+    pub fn stream_sync_view(
+        &mut self,
+        sources: StreamSources,
+        view: StreamView,
+    ) -> Result<StreamingStats> {
+        self.stream(sources, false, view, None)
     }
 
     pub fn stream_frame(&mut self, sources: StreamSources) -> Result<StreamingStats> {
-        self.stream(sources, true, DVec3::ZERO)
+        self.stream(sources, true, StreamView::default(), None)
     }
 
-    /// Prefer the front of the proxy ring without evicting content on camera turns.
-    pub fn stream_frame_facing(
+    /// dt is elapsed view time in seconds. A cut clears retention immediately.
+    pub fn stream_frame_view(
         &mut self,
         sources: StreamSources,
-        direction: DVec3,
+        view: StreamView,
         frame_id: u64,
+        dt: Option<f32>,
     ) -> Result<StreamingStats> {
+        anyhow::ensure!(
+            dt.is_none_or(|s| s.is_finite() && s >= 0.),
+            "invalid view delta"
+        );
         self.partition.stream_queue.frame = frame_id;
-        self.stream(sources, true, direction.normalize_or_zero())
+        self.stream(sources, true, view, dt)
     }
 
     fn set_residency(&mut self, coord: IVec3, desired: ChunkResidency) {
@@ -384,7 +398,8 @@ impl World {
         &mut self,
         sources: StreamSources,
         budgeted: bool,
-        forward: DVec3,
+        view: StreamView,
+        dt: Option<f32>,
     ) -> Result<StreamingStats> {
         use ChunkResidency::*;
         // A physics result can move an authored row in the same frame that
@@ -395,86 +410,70 @@ impl World {
         };
         self.update_promoted(sources.simulation);
         self.partition.stream_queue.drain();
-        let mut cfg = self.config;
-        cfg.proxy_radius_m = cfg.proxy_horizon(sources);
-        stats.proxy_horizon_m = cfg.proxy_radius_m;
-        let size = f64::from(cfg.chunk_size_m);
-        let mut changes = Vec::new();
+        let cfg = self.config;
+        let plan = cfg.plan(sources, view);
+        stats.proxy_horizon_m = plan.proxy_horizon();
+        let mut changes = std::mem::take(&mut self.partition.changes);
+        changes.clear();
         stats.unloaded_blueprints = self.partition.stream_index.unloaded();
-        self.partition.stream_index.visit(
-            &cfg,
-            sources,
-            &self.partition.other_origins,
-            |index, coord, current| {
-                let center = DVec3::new(
-                    (coord.x as f64 + 0.5) * size,
-                    0.,
-                    (coord.z as f64 + 0.5) * size,
-                );
-                let (desired, distance) =
-                    sources.target_with(center, current, &cfg, &self.partition.other_origins);
-                let toggle = current >= LoadedDormant && desired >= LoadedDormant;
-                if current != desired {
-                    let priority = if desired == ProxyOnly && current == Unloaded {
-                        // Downward views naturally reduce the horizontal bias to zero.
-                        let delta = center - sources.view;
-                        let alignment = DVec3::new(delta.x, 0., delta.z)
-                            .normalize_or_zero()
-                            .dot(forward);
-                        distance * (1. - 0.65 * alignment)
-                    } else {
-                        distance
-                    };
-                    changes.push((coord, current, desired, priority, toggle, index));
-                }
-            },
-        );
+        self.partition
+            .stream_index
+            .visit(&plan, dt, &self.partition.other_origins, |change| {
+                changes.push(change)
+            });
         if let Some(b) = &self.partition.building
             && (!budgeted
-                || !changes.iter().any(|c| c.0 == b.coord && c.2 == b.desired)
+                || !changes
+                    .iter()
+                    .any(|c| c.coord == b.coord && c.desired == b.desired)
                 || self.spawn_count(b.coord, b.desired, b.total) != b.count)
         {
             self.cancel_build(b.coord);
         }
         if budgeted {
-            // Make space, then prioritize active simulation and near full-detail cells.
-            changes.sort_by(|a, b| {
-                let rank = |state| match state {
-                    Unloaded => 0,
-                    ActiveSim => 1,
-                    LoadedDormant => 2,
-                    ProxyOnly => 3,
-                };
-                rank(a.2).cmp(&rank(b.2)).then_with(|| a.3.total_cmp(&b.3))
+            let pressure =
+                (self.spatial.arena.free_blocks_count() as usize) < cfg.max_transitions_per_frame;
+            changes.sort_unstable_by(|a, b| {
+                let release = |c: &Transition| pressure && c.desired == Unloaded;
+                release(b)
+                    .cmp(&release(a))
+                    .then_with(|| b.priority.cmp(&a.priority))
+                    .then_with(|| a.distance.total_cmp(&b.distance))
+                    .then_with(|| a.index.cmp(&b.index))
             });
-            for &(coord, current, desired, _, toggle, _) in &changes {
-                if !toggle
-                    && desired != Unloaded
+            for &change in &changes {
+                if change.desired == Unloaded || change.toggle() {
+                    continue;
+                }
+                let source = &self.partition.blueprints[&change.coord];
+                if change.needs_rows(source)
                     && self
                         .partition
                         .building
                         .as_ref()
-                        .is_none_or(|b| b.coord != coord)
+                        .is_none_or(|b| b.coord != change.coord)
                 {
-                    self.partition.stream_queue.request(
-                        coord,
-                        desired,
-                        current == Unloaded,
-                        &self.partition.blueprints[&coord],
-                        cfg.io_workers,
-                    )?;
+                    self.partition
+                        .stream_queue
+                        .request(change, source, cfg.io_workers)?;
                 }
             }
-        } else if changes.iter().any(|c| c.2 == Unloaded) {
+        } else if changes.iter().any(|c| c.desired == Unloaded) {
             // A synchronous teleport may need every block from the previous area.
-            changes.sort_by_key(|c| c.2 != Unloaded);
+            changes.sort_by_key(|c| c.desired != Unloaded);
         }
-
         self.partition.stream_queue.discard_unrequested();
         let start = std::time::Instant::now();
         let mut committed = 0;
         stats.deferred_transitions = changes.len() as u32;
-        for (coord, current, desired, _, toggle, index) in changes {
+        for &change in &changes {
+            let Transition {
+                coord,
+                current,
+                desired,
+                index,
+                ..
+            } = change;
             if budgeted
                 && (committed > 0 || stats.committed_entities > 0)
                 && (committed >= cfg.max_transitions_per_frame
@@ -485,19 +484,23 @@ impl World {
             if desired == Unloaded {
                 self.retire_blocks(coord, Retire::Authored);
                 stats.chunks_unloaded_this_frame += 1;
-            } else if toggle {
+            } else if change.toggle() {
                 self.set_residency(coord, desired);
             } else {
-                if !self.commit_layer(
-                    coord,
-                    desired,
-                    current == Unloaded,
-                    &mut stats,
-                    budgeted.then_some(start),
-                )? {
-                    continue;
+                if !change.needs_rows(&self.partition.blueprints[&coord]) {
+                    self.publish_rows(coord, desired, CellRows::default(), &mut stats)?;
+                } else {
+                    if !self.commit_layer(
+                        coord,
+                        desired,
+                        change.cold(),
+                        &mut stats,
+                        budgeted.then_some(start),
+                    )? {
+                        continue;
+                    }
+                    stats.prepared_chunks += u32::from(budgeted);
                 }
-                stats.prepared_chunks += u32::from(budgeted);
                 if desired > current {
                     stats.chunks_loaded_this_frame += 1;
                 } else {
@@ -511,6 +514,7 @@ impl World {
             committed += 1;
         }
 
+        self.partition.changes = changes;
         // Gather stats
         for chunk in self.spatial.chunks.values() {
             match chunk.residency {

@@ -516,9 +516,10 @@ mod tests {
             let stats = w.stream_sync(sources)?;
             let mut unloaded = 0;
             for (coord, state) in &mut expected {
-                let center =
-                    w.chunk_origin(*coord) + DVec3::splat(f64::from(w.config.chunk_size_m) * 0.5);
-                *state = sources.target_with(center, *state, &w.config, origins).0;
+                *state = w
+                    .config
+                    .plan(sources, Default::default())
+                    .target(*coord, *state, origins);
                 unloaded += u32::from(*state == ChunkResidency::Unloaded);
                 assert_eq!(
                     w.chunk(*coord)

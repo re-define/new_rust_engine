@@ -46,7 +46,7 @@ pub(super) fn run_flicker_audit(
         };
         engine.day_cycle_enabled = moving_sun;
         let (eye, target) = scene.sample_camera(progress);
-        let _ = engine.world.update_streaming(eye)?;
+        crate::camera::prime_view(&mut engine.world, scene.camera(), (eye, target), run.size)?;
         for warm in 0..if held { 32 } else { 8 } {
             let input = if warm == 0 {
                 input.with_camera_cut()
@@ -199,7 +199,8 @@ pub(super) fn run_video_capture(
     );
 
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, &run)?;
-    let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
+    let start = packages::scene_view(&scene, &engine, 0.);
+    crate::camera::prime_view(&mut engine.world, scene.camera(), start, run.size)?;
     engine.synchronous_streaming = true;
     engine.use_scene_camera = true;
     clock.apply_video_duration(seconds);

@@ -52,13 +52,19 @@ impl EngineRuntime {
         // Both samples must come from the early view, before LateTransform.
         let delta = view - self.prev_stream_view;
         self.prev_stream_view = view;
-        let lead =
-            if !ctx.time.resets_history() && dt > 0. && delta.length() < cfg.chunk_size_m as f64 {
-                (delta * f64::from(cfg.lookahead_s / dt.max(0.001)))
-                    .clamp_length_max(cfg.chunk_size_m as f64)
-            } else {
-                DVec3::ZERO
-            };
+        let lens =
+            engine_world::StreamView::new(camera.target - view, camera.fov_y_rad, camera.aspect);
+        let continuous = !ctx.time.resets_history()
+            && dt > 0.
+            && delta.length_squared() < f64::from(cfg.chunk_size_m).powi(2);
+        let limit = cfg
+            .view_coverage
+            .map_or(cfg.chunk_size_m, |c| c.prediction_limit_m);
+        let lead = if continuous {
+            (delta * f64::from(cfg.lookahead_s / dt.max(0.001))).clamp_length_max(f64::from(limit))
+        } else {
+            DVec3::ZERO
+        };
         let sources = engine_world::StreamSources {
             simulation: cam_pos,
             view,
@@ -69,10 +75,14 @@ impl EngineRuntime {
             },
         };
         frame.stream = if self.synchronous_streaming {
-            self.world.stream_sync(sources)?
+            self.world.stream_sync_view(sources, lens)?
         } else {
-            self.world
-                .stream_frame_facing(sources, camera.target - view, ctx.time.frame_id)?
+            self.world.stream_frame_view(
+                sources,
+                lens,
+                ctx.time.frame_id,
+                continuous.then_some(dt),
+            )?
         };
         Ok(())
     }

@@ -787,7 +787,8 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
     let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), &run)?;
     let (base, focus) = package.sample_camera(0.);
     let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
-    let low = engine.world.update_streaming(base)?;
+    let low =
+        crate::camera::prime_view(&mut engine.world, package.camera(), (base, focus), run.size)?;
     let cfg = engine.world.config();
     let mut proxy_counts = vec![];
     let mut proxy_layers = Vec::new();
@@ -842,15 +843,20 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
     assert!(proxy_counts[2].0 < proxy_counts[1].0 / 2);
     // Density varies across a forest. Check every retained cell and its row
     // count against the high view, including the exit hysteresis on descent.
-    for (idx, extra) in [(0, 0.), (2, cfg.ring_hysteresis_m)] {
+    let view = engine_world::StreamView::new(
+        focus - base,
+        package.camera().fov_y_degrees.to_radians(),
+        run.size[0] as f32 / run.size[1] as f32,
+    );
+    let plan = cfg.plan(engine_world::StreamSources::camera(base), view);
+    for (idx, previous) in [
+        (0, ChunkResidency::Unloaded),
+        (2, ChunkResidency::ProxyOnly),
+    ] {
         let expected: Vec<_> = proxy_layers[1]
             .iter()
             .copied()
-            .filter(|(c, _)| {
-                let x = (f64::from(c.x) + 0.5) * f64::from(cfg.chunk_size_m) - base.x;
-                let z = (f64::from(c.z) + 0.5) * f64::from(cfg.chunk_size_m) - base.z;
-                x.hypot(z) <= f64::from(cfg.proxy_radius_m + extra)
-            })
+            .filter(|(coord, _)| plan.target(*coord, previous, &[]) == ChunkResidency::ProxyOnly)
             .collect();
         assert_eq!(proxy_layers[idx], expected);
     }

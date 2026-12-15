@@ -6,9 +6,16 @@
   "streaming": {
     "chunk_size_m": 32,
     "active_radius_m": 85,
-    "prefetch_radius_m": 136,
-    "proxy_radius_m": 240,
+    "prefetch_radius_m": 164,
+    "proxy_radius_m": 244,
     "elevated_horizon": { "start_y_m": 10, "extra_radius_per_m": 2.5, "max_radius_m": 480 },
+    "view_coverage": {
+      "detail_ahead_m": 168,
+      "proxy_ahead_m": 156,
+      "prediction_limit_m": 64,
+      "retention_s": 0.48
+    },
+    "lookahead_s": 0.45,
     "ring_hysteresis_m": 7,
     "max_transitions_per_frame": 16,
     "max_spawns_per_frame": 768

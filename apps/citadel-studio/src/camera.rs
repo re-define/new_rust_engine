@@ -3,6 +3,25 @@ use engine_runtime::camera::CameraPath;
 use glam::DVec3;
 use scene_shared::day_night;
 
+fn aspect([width, height]: [u32; 2]) -> f32 {
+    (width.max(1) as f32 / height.max(1) as f32).clamp(0.25, 4.)
+}
+
+/// Start with the same coverage the first frame will request.
+pub(super) fn prime_view(
+    world: &mut engine_world::World,
+    lens: &CameraPath,
+    (eye, target): (DVec3, DVec3),
+    viewport: [u32; 2],
+) -> anyhow::Result<engine_world::StreamingStats> {
+    let view = engine_world::StreamView::new(
+        target - eye,
+        lens.fov_y_degrees.to_radians(),
+        aspect(viewport),
+    );
+    world.stream_sync_view(engine_world::StreamSources::camera(eye), view)
+}
+
 fn halton(mut index: u32, base: u32) -> f32 {
     let mut f = 1.0f32;
     let mut r = 0.0f32;
@@ -30,13 +49,12 @@ pub(super) fn make_camera(
     cel: &day_night::CelestialFrame,
     jitter_ndc: [f32; 2],
 ) -> CameraSnapshot {
-    let aspect = viewport[0].max(1) as f32 / viewport[1].max(1) as f32;
     CameraSnapshot {
         world_pos,
         target,
         fov_y_rad: lens.fov_y_degrees.to_radians(),
         near: lens.near,
-        aspect: aspect.clamp(0.25, 4.0),
+        aspect: aspect(viewport),
         width,
         height,
         hour_of_day: cel.hour,

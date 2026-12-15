@@ -1,0 +1,378 @@
+//! One immutable demand calculation for broad phase, scheduling and tools.
+//! Visibility affects render residency. Simulation uses its own source set.
+use super::{ChunkResidency, StreamSources, StreamingConfig};
+use glam::{DVec2, DVec3, IVec3};
+
+/// Additional visual coverage in the forward sector, in world metres.
+/// The back and sides always keep the base radii.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewCoverage {
+    pub detail_ahead_m: f32,
+    pub proxy_ahead_m: f32,
+    pub prediction_limit_m: f32,
+    pub retention_s: f32,
+}
+
+impl ViewCoverage {
+    pub(super) fn validate(self, cfg: &StreamingConfig) -> anyhow::Result<()> {
+        let detail = cfg.prefetch_radius_m + self.detail_ahead_m;
+        let proxy = cfg.proxy_radius_m + self.proxy_ahead_m;
+        anyhow::ensure!(
+            [
+                self.detail_ahead_m,
+                self.proxy_ahead_m,
+                self.prediction_limit_m,
+                self.retention_s,
+                detail,
+                proxy
+            ]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.)
+                && detail <= proxy
+                && cfg
+                    .elevated_horizon
+                    .is_none_or(|h| detail <= h.max_radius_m),
+            "invalid visual coverage or detail extends beyond proxy coverage"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamView {
+    forward: DVec2,
+    outer_cos: f64,
+    inv_width: f64,
+}
+
+fn ground(p: DVec3) -> DVec2 {
+    DVec2::new(p.x, p.z)
+}
+
+impl StreamView {
+    pub fn new(direction: DVec3, fov_y_rad: f32, aspect: f32) -> Self {
+        // Pad the horizontal FOV for cell corners and camera turns, then
+        // smoothly taper coverage. Pitch is handled by the altitude horizon.
+        let half = ((f64::from(fov_y_rad) * 0.5).tan() * f64::from(aspect)).atan();
+        let inner_cos = (half + 12_f64.to_radians()).cos();
+        let outer_cos = (half + 45_f64.to_radians()).cos();
+        Self {
+            forward: ground(direction).normalize_or_zero(),
+            outer_cos,
+            inv_width: (inner_cos - outer_cos).recip(),
+        }
+    }
+
+    fn gain(self, delta: DVec2) -> f64 {
+        if self.forward == DVec2::ZERO {
+            return 0.;
+        }
+        let align = self.forward.dot(delta.normalize_or_zero());
+        let t = ((align - self.outer_cos) * self.inv_width).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+}
+
+pub struct StreamPlan {
+    pub(super) cfg: StreamingConfig,
+    pub(super) sources: StreamSources,
+    view: StreamView,
+    max_proxy: f32,
+}
+
+pub(crate) struct Demand {
+    pub state: ChunkResidency,
+    pub distance_sq: f64,
+    pub gain: f64,
+}
+
+impl StreamingConfig {
+    pub fn plan(self, sources: StreamSources, view: StreamView) -> StreamPlan {
+        let mut cfg = self;
+        cfg.proxy_radius_m = self.proxy_horizon(sources);
+        let extra = self.view_coverage.map_or(0., |c| c.proxy_ahead_m);
+        let cap = self.elevated_horizon.map_or(f32::MAX, |h| h.max_radius_m);
+        let max_proxy = (cfg.proxy_radius_m + extra).min(cap);
+        StreamPlan {
+            cfg,
+            sources,
+            view,
+            max_proxy,
+        }
+    }
+}
+
+impl StreamPlan {
+    pub fn proxy_horizon(&self) -> f32 {
+        self.cfg.proxy_radius_m
+    }
+
+    pub(super) fn search_radius(&self) -> f32 {
+        // The sparse index searches by cell coordinate. Include both ends of
+        // a cell touching the boundary exactly, even at negative coordinates.
+        self.max_proxy
+            + if self.cfg.view_coverage.is_some() {
+                self.cfg.chunk_size_m
+            } else {
+                0.
+            }
+    }
+
+    /// Exact requested state before temporal retention and per-frame budgets.
+    pub fn target(&self, coord: IVec3, current: ChunkResidency, extra: &[DVec3]) -> ChunkResidency {
+        self.demand(coord, current, extra).state
+    }
+
+    pub(crate) fn demand(&self, coord: IVec3, current: ChunkResidency, extra: &[DVec3]) -> Demand {
+        use ChunkResidency::*;
+        let cfg = &self.cfg;
+        let size = f64::from(cfg.chunk_size_m);
+        let center =
+            (DVec2::new(f64::from(coord.x), f64::from(coord.z)) + DVec2::splat(0.5)) * size;
+        let sim_distance = |p| center.distance_squared(ground(p));
+        let sim = extra
+            .iter()
+            .copied()
+            .map(sim_distance)
+            .fold(sim_distance(self.sources.simulation), f64::min);
+        let radius = |level, base: f32| {
+            f64::from(
+                base + if current >= level {
+                    cfg.ring_hysteresis_m
+                } else {
+                    0.
+                },
+            )
+        };
+        if sim <= cfg.simulation_radius_sq(current == ActiveSim) {
+            return Demand {
+                state: ActiveSim,
+                distance_sq: sim,
+                gain: 0.,
+            };
+        }
+
+        let visual = |eye| {
+            let delta = center - ground(eye);
+            let gain = self.view.gain(delta);
+            let (distance_sq, detail_extra, proxy_extra) = if let Some(c) = cfg.view_coverage {
+                let edge = (delta.abs() - DVec2::splat(0.5 * size)).max(DVec2::ZERO);
+                (
+                    edge.length_squared(),
+                    f64::from(c.detail_ahead_m) * gain,
+                    f64::from(c.proxy_ahead_m) * gain,
+                )
+            } else {
+                (delta.length_squared(), 0., 0.)
+            };
+            let detail = radius(LoadedDormant, cfg.prefetch_radius_m) + detail_extra;
+            let proxy = (radius(ProxyOnly, cfg.proxy_radius_m) + proxy_extra)
+                .min(radius(ProxyOnly, self.max_proxy));
+            let state = if distance_sq <= detail * detail {
+                LoadedDormant
+            } else if distance_sq <= proxy * proxy {
+                ProxyOnly
+            } else {
+                Unloaded
+            };
+            Demand {
+                state,
+                distance_sq,
+                gain,
+            }
+        };
+        let mut request = visual(self.sources.view);
+        if self.sources.predicted != self.sources.view {
+            let ahead = visual(self.sources.predicted);
+            request.state = request.state.max(ahead.state);
+            request.distance_sq = request.distance_sq.min(ahead.distance_sq);
+        }
+        request
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Retention {
+    detail: f32,
+    proxy: f32,
+}
+
+impl Retention {
+    pub(super) fn apply(
+        &mut self,
+        current: ChunkResidency,
+        demand: &mut Demand,
+        cfg: &StreamingConfig,
+        dt: Option<f32>,
+    ) {
+        use ChunkResidency::*;
+        let Some(coverage) = cfg.view_coverage else {
+            return;
+        };
+        // A synchronous placement or cut discards prior view history.
+        let elapsed = dt.unwrap_or(coverage.retention_s);
+        let requested = demand.state;
+        for (level, timer) in [
+            (LoadedDormant, &mut self.detail),
+            (ProxyOnly, &mut self.proxy),
+        ] {
+            if requested >= level {
+                *timer = coverage.retention_s;
+            } else {
+                *timer = (*timer - elapsed).max(0.);
+                if current >= level && *timer > 0. {
+                    demand.state = demand.state.max(level);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChunkBlueprint, EntitySpawnDesc, World};
+    use ChunkResidency::*;
+
+    fn config() -> StreamingConfig {
+        StreamingConfig {
+            chunk_size_m: 16.,
+            active_radius_m: 8.,
+            prefetch_radius_m: 32.,
+            proxy_radius_m: 64.,
+            ring_hysteresis_m: 2.,
+            view_coverage: Some(ViewCoverage {
+                detail_ahead_m: 48.,
+                proxy_ahead_m: 64.,
+                prediction_limit_m: 32.,
+                retention_s: 0.4,
+            }),
+            ..Default::default()
+        }
+    }
+    fn lens(direction: DVec3) -> StreamView {
+        StreamView::new(direction, 54_f32.to_radians(), 16. / 9.)
+    }
+
+    #[test]
+    fn coverage_uses_cell_edges_predicted_view_and_independent_simulation() -> anyhow::Result<()> {
+        let mut cfg = config();
+        let src = StreamSources::camera(DVec3::Z * 8.);
+        let plan = cfg.plan(src, lens(DVec3::X));
+        let state = |x| plan.target(IVec3::X * x, Unloaded, &[]);
+        assert_eq!(state(0), ActiveSim);
+        assert_eq!(state(5), LoadedDormant); // near edge at 80 m
+        assert_eq!(state(6), ProxyOnly);
+        assert_eq!(state(8), ProxyOnly);
+        assert_eq!(state(9), Unloaded);
+        assert_eq!(state(-3), LoadedDormant);
+        assert_eq!(state(-4), ProxyOnly);
+        assert_eq!(state(-6), Unloaded);
+        let ahead = StreamSources {
+            predicted: src.view + DVec3::X * 32.,
+            ..src
+        };
+        let plan = cfg.plan(ahead, lens(DVec3::X));
+        assert_eq!(plan.target(IVec3::X * 10, Unloaded, &[]), ProxyOnly);
+        assert_eq!(plan.target(IVec3::X * 7, Unloaded, &[]), LoadedDormant);
+        assert_eq!(plan.target(IVec3::X * 2, Unloaded, &[]), LoadedDormant);
+        let origin = src.view + DVec3::X * 184.;
+        assert_eq!(plan.target(IVec3::X * 11, Unloaded, &[origin]), ActiveSim);
+        cfg.elevated_horizon = Some(crate::ElevatedHorizon {
+            start_y_m: 0.,
+            extra_radius_per_m: 2.,
+            max_radius_m: 96.,
+        });
+        cfg.validate()?;
+        let cap = cfg.plan(src, lens(DVec3::X));
+        assert_eq!(cap.target(IVec3::X * 7, Unloaded, &[]), Unloaded);
+        cfg.view_coverage.as_mut().unwrap().detail_ahead_m = 100.;
+        assert!(cfg.validate().is_err());
+        cfg.view_coverage.as_mut().unwrap().retention_s = f32::NAN;
+        assert!(cfg.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_turn_keeps_detail_but_never_keeps_simulation_or_survives_a_cut() -> anyhow::Result<()>
+    {
+        let mut w = World::new(config(), 1)?;
+        let src = StreamSources::camera(DVec3::Z * 8.);
+        for x in [0, 4, 7] {
+            let coord = IVec3::X * x;
+            let pos = w.chunk_origin(coord) + DVec3::splat(8.);
+            w.register_chunk_blueprint(ChunkBlueprint {
+                coord,
+                shared_entities: vec![EntitySpawnDesc {
+                    world_position: pos,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        let front = lens(DVec3::X);
+        let back = lens(-DVec3::X);
+        let before = w.stream_sync_view(src, front)?;
+        assert_eq!(
+            (
+                before.active_chunks,
+                before.dormant_chunks,
+                before.proxy_chunks
+            ),
+            (1, 1, 1)
+        );
+        let moved = StreamSources {
+            simulation: DVec3::Z * 500.,
+            ..src
+        };
+        let short = w.stream_frame_view(moved, back, 1, Some(0.2))?;
+        assert_eq!(
+            (
+                short.active_chunks,
+                short.dormant_chunks,
+                short.proxy_chunks
+            ),
+            (0, 2, 1)
+        );
+        assert_eq!(short.pending_reads, 0);
+        assert_eq!(
+            w.stream_frame_view(src, front, 2, Some(0.1))?
+                .committed_entities,
+            0
+        );
+        let long = w.stream_frame_view(src, back, 3, Some(0.45))?;
+        assert_eq!(
+            (long.active_chunks, long.dormant_chunks, long.proxy_chunks),
+            (1, 0, 1)
+        );
+        assert_eq!(
+            (long.chunks_unloaded_this_frame, long.pending_reads),
+            (2, 0)
+        );
+        w.stream_sync_view(src, front)?;
+        let cut = w.stream_frame_view(src, back, 4, None)?;
+        assert_eq!((cut.dormant_chunks, cut.proxy_chunks), (0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_index_covers_the_forward_boundary_and_releases_old_coverage() -> anyhow::Result<()> {
+        let mut w = World::new(config(), 1)?;
+        for x in -3000..3000 {
+            w.register_chunk_blueprint(ChunkBlueprint {
+                coord: IVec3::X * x,
+                ..Default::default()
+            });
+        }
+        let src = StreamSources::camera(DVec3::Z * 8.);
+        w.stream_sync_view(src, lens(-DVec3::X))?;
+        assert_eq!(w.chunk(IVec3::X * -9).unwrap().residency, ProxyOnly);
+        assert!(w.chunk(IVec3::X * -10).is_none());
+        let far = StreamSources::camera(DVec3::X * 16000. + src.view);
+        w.stream_sync_view(far, lens(DVec3::X))?;
+        assert!(w.chunk(IVec3::X * -9).is_none());
+        assert_eq!(w.chunk(IVec3::X * 1008).unwrap().residency, ProxyOnly);
+        Ok(())
+    }
+}
