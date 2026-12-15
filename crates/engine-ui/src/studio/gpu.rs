@@ -1,11 +1,14 @@
 use super::{SidebarTab, StudioView, UiCommand};
-use engine_runtime::{GpuFrame, GpuProfileMode, GpuQueue};
+use engine_runtime::{
+    GpuFrame, GpuProfileMode, GpuQueue, MemoryClass, MemoryPressure, RenderMemoryStats,
+};
 use gpui::{Context, IntoElement, div, prelude::*, px, rgb, uniform_list};
 use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Panel {
-    pub(super) frozen: Option<Arc<GpuFrame>>,
+    pub(super) frozen: Option<(Arc<GpuFrame>, RenderMemoryStats)>,
+    memory_details: bool,
     queue: Option<GpuQueue>,
     submission_order: bool,
     mode: GpuProfileMode,
@@ -42,9 +45,53 @@ impl StudioView {
             .min_h_0()
             .gap(px(6.))
             .text_size(px(11.));
+        let memory = state
+            .frozen
+            .as_ref()
+            .map_or(&self.last_telemetry.gpu_memory, |(_, memory)| memory);
+        let accent = match memory.pressure {
+            MemoryPressure::Normal => 0x5ee3b9,
+            MemoryPressure::High => 0xf5be69,
+            MemoryPressure::Critical => 0xff8c82,
+        };
+        panel = panel.child(
+            div()
+                .id("gpu-memory")
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .bg(rgb(0x0d131b))
+                .rounded(px(4.))
+                .p(px(6.))
+                .hover(|s| s.bg(rgb(0x243247)))
+                .child(format!(
+                    "Memory #{}   ·   {:.0} MiB local",
+                    memory.frame_id,
+                    mib(memory.allocations.live.device_local_bytes)
+                ))
+                .child(
+                    div()
+                        .text_color(rgb(accent))
+                        .child(format!("{:?}", memory.pressure)),
+                )
+                .child(if state.memory_details {
+                    "Hide −"
+                } else {
+                    "Details +"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gpu_panel.memory_details = !this.gpu_panel.memory_details;
+                    cx.notify();
+                })),
+        );
+        if state.memory_details {
+            panel = panel.child(memory_table(memory));
+        }
         let Some(frame) = state
             .frozen
-            .clone()
+            .as_ref()
+            .map(|(frame, _)| frame.clone())
             .or_else(|| self.last_telemetry.gpu_profile.clone())
         else {
             return panel.child("Waiting for a completed GPU frame…");
@@ -93,7 +140,10 @@ impl StudioView {
                                     this.gpu_panel.frozen = if this.gpu_panel.frozen.is_some() {
                                         None
                                     } else {
-                                        this.last_telemetry.gpu_profile.clone()
+                                        this.last_telemetry
+                                            .gpu_profile
+                                            .clone()
+                                            .map(|frame| (frame, this.last_telemetry.gpu_memory))
                                     };
                                     this.update_gpu_sampling();
                                     cx.notify();
@@ -261,4 +311,76 @@ impl StudioView {
             .w_full(),
         )
     }
+}
+
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024. * 1024.)
+}
+
+fn memory_table(m: &RenderMemoryStats) -> impl IntoElement {
+    let stats = &m.allocations;
+    let heaps = m.heaps;
+    let budget = if heaps.driver_budget_bytes == 0 {
+        format!(
+            "Heap {:.0} MiB   ·   Driver budget unavailable",
+            mib(heaps.heap_bytes)
+        )
+    } else {
+        format!(
+            "Driver #{}   {:.0} / {:.0} MiB",
+            m.heaps_frame_id,
+            mib(heaps.driver_usage_bytes),
+            mib(heaps.driver_budget_bytes)
+        )
+    };
+    let row = |label: String, count: String, live: String, local: String, peak: String| {
+        div()
+            .flex()
+            .child(div().flex_1().child(label))
+            .child(div().w(px(38.)).text_right().child(count))
+            .child(div().w(px(56.)).text_right().child(live))
+            .child(div().w(px(56.)).text_right().child(local))
+            .child(div().w(px(56.)).text_right().child(peak))
+    };
+    let mut list = div()
+        .id("gpu-memory-table")
+        .max_h(px(230.))
+        .overflow_y_scroll()
+        .p(px(6.))
+        .bg(rgb(0x0d131b))
+        .rounded(px(4.))
+        .child(budget)
+        .child(format!(
+            "Live {:.1} / {:.1} MiB in allocator blocks",
+            mib(stats.live.bytes),
+            mib(stats.block_capacity_bytes)
+        ))
+        .child(format!(
+            "Staging {:.1} / {:.1} MiB   ·   {} pending retirements",
+            mib(m.staging_used_bytes),
+            mib(m.staging_capacity_bytes),
+            m.deletions.pending
+        ))
+        .child(
+            row(
+                "MiB".into(),
+                "Count".into(),
+                "Live".into(),
+                "Local".into(),
+                "Peak".into(),
+            )
+            .mt(px(6.))
+            .text_color(rgb(0x9bafc6)),
+        );
+    for class in MemoryClass::ALL {
+        let u = stats.usage(class);
+        list = list.child(row(
+            format!("{class:?}"),
+            u.allocations.to_string(),
+            format!("{:.2}", mib(u.bytes)),
+            format!("{:.2}", mib(u.device_local_bytes)),
+            format!("{:.2}", mib(u.peak_bytes)),
+        ));
+    }
+    list
 }

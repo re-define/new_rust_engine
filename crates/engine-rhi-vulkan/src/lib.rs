@@ -12,6 +12,7 @@ mod batch_pool;
 pub mod commands;
 pub mod device;
 pub mod mega;
+mod memory;
 pub mod pipelines;
 pub mod profiler;
 pub mod resources;
@@ -26,12 +27,17 @@ pub use commands::{
     StagingImageCopyCmd, StagingImageRegion, WorkerCommandPools,
 };
 pub use device::{MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice};
+pub use gpu_allocator::MemoryLocation;
+pub use memory::{
+    DeviceMemoryBudget, GpuAllocationReport, GpuMemoryBlock, GpuMemoryChunk, GpuMemoryStats,
+    MemoryClass, MemoryUsage,
+};
 pub use profiler::{
     GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue,
 };
 pub use resources::{
-    BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, PageLease, StagingAllocation,
-    StagingRingBuffer, TransientImage, TransientMemoryHeap, align_up_u64,
+    BindlessHeap, DeferredDeletionQueue, DeletionStats, GpuBuffer, GpuImage, PageLease,
+    StagingAllocation, StagingRingBuffer, TransientImage, TransientMemoryHeap, align_up_u64,
 };
 pub use rhi_thread::{RhiStats, RhiThread};
 pub use swapchain::VulkanSwapchain;

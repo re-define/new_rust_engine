@@ -32,6 +32,8 @@ pub struct DagTraversalStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuStreamStats {
+    /// Source of GPU feedback counters. CPU pool occupancy is current.
+    pub feedback_frame_id: Option<u64>,
     /// Real compressed BC7/BC5 Streaming Virtual Texture (SVT) telemetry from `VirtualTextureSystem`
     pub svt_tiles_resident: u32,
     pub svt_tiles_capacity: u32,

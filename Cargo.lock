@@ -1357,7 +1357,6 @@ dependencies = [
  "engine-rhi-vulkan",
  "engine-world",
  "glam",
- "gpu-allocator",
  "serde",
 ]
 

@@ -1,38 +1,30 @@
 use crate::device::VulkanDevice;
+use crate::{MemoryClass, MemoryLocation, memory::DeviceAllocation};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
-use gpu_allocator::{
-    MemoryLocation,
-    vulkan::{Allocation, AllocationCreateDesc, AllocationScheme},
-};
 use std::{ops::Range, sync::Arc};
 
 /// One device allocation shared by images with compatible memory requirements.
 pub struct TransientMemoryHeap {
     pub name: String,
-    pub allocation: Option<Allocation>,
+    allocation: DeviceAllocation,
     pub size_bytes: u64,
     pub unaliased_total_bytes: u64,
-    pub device: Arc<VulkanDevice>,
 }
 
 impl TransientMemoryHeap {
-    /// Bind images at their aligned byte offsets within one allocation.
-    pub fn allocate_and_bind_images(
-        device: Arc<VulkanDevice>,
+    fn allocate(
+        device: &Arc<VulkanDevice>,
         name: &str,
-        bindings: &[(vk::Image, vk::MemoryRequirements, u64)],
+        targets: &[TransientImage<'_>],
     ) -> Result<Arc<Self>> {
-        ensure!(
-            !bindings.is_empty(),
-            "TransientMemoryHeap requires at least one image"
-        );
         let mut total_size = 0u64;
         let mut unaliased = 0u64;
         let mut max_align = 1u64;
         let mut mem_type_bits = u32::MAX;
-        for &(_, reqs, sub_off) in bindings {
-            total_size = total_size.max(binding_range(reqs, sub_off).end);
+        for target in targets {
+            let reqs = target.requirements;
+            total_size = total_size.max(target.range().end);
             unaliased += reqs.size;
             max_align = max_align.max(reqs.alignment.max(1));
             mem_type_bits &= reqs.memory_type_bits;
@@ -46,49 +38,32 @@ impl TransientMemoryHeap {
             alignment: max_align,
             memory_type_bits: mem_type_bits,
         };
-        let allocation = device
-            .allocator
-            .lock()
-            .unwrap()
-            .as_mut()
-            .context("allocator dropped")?
-            .allocate(&AllocationCreateDesc {
-                name,
-                requirements: heap_reqs,
-                location: MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .map_err(|e| anyhow::anyhow!("gpu-allocator transient heap '{name}' failed: {e}"))?;
-
-        // Own the allocation before the first fallible bind.
-        let memory = unsafe { allocation.memory() };
-        let base = allocation.offset();
-        let heap = Arc::new(Self {
+        let allocation = device.allocate(
+            MemoryClass::Transient,
+            name,
+            heap_reqs,
+            MemoryLocation::GpuOnly,
+            false,
+        )?;
+        Ok(Arc::new(Self {
             name: name.to_string(),
-            allocation: Some(allocation),
+            allocation,
             size_bytes: total_size,
             unaliased_total_bytes: unaliased,
-            device,
-        });
-        for &(img, reqs, sub_off) in bindings {
-            let offset = binding_range(reqs, sub_off).start;
-            unsafe {
-                heap.device
-                    .device
-                    .bind_image_memory(img, memory, base + offset)?;
-            }
-        }
-        Ok(heap)
+        }))
     }
 }
 
-impl Drop for TransientMemoryHeap {
-    fn drop(&mut self) {
-        if let Some(alloc) = self.allocation.take()
-            && let Some(allocator) = self.device.allocator.lock().unwrap().as_mut()
-        {
-            let _ = allocator.free(alloc);
+enum ImageMemory {
+    Owned(DeviceAllocation),
+    Shared(Arc<TransientMemoryHeap>),
+}
+
+impl ImageMemory {
+    fn allocation(&self) -> &DeviceAllocation {
+        match self {
+            Self::Owned(allocation) => allocation,
+            Self::Shared(heap) => &heap.allocation,
         }
     }
 }
@@ -113,10 +88,9 @@ pub struct GpuImage {
     pub aspect: vk::ImageAspectFlags,
     pub mip_levels: u32,
     pub array_layers: u32,
-    pub allocation: Option<Allocation>,
-    /// Optional shared physical VRAM heap for `VK_IMAGE_CREATE_ALIAS_BIT` transient targets.
-    /// Dropped AFTER `Drop::drop` destroys `self.handle` & `self.view`!
-    pub transient_heap: Option<Arc<TransientMemoryHeap>>,
+    // Only an image under construction can be unbound. The backing cannot
+    // be detached while another owner can still use this image.
+    backing: Option<ImageMemory>,
     pub device: Arc<VulkanDevice>,
 }
 
@@ -191,8 +165,7 @@ impl GpuImage {
             aspect,
             mip_levels: mip_levels.max(1),
             array_layers: 1,
-            allocation: None,
-            transient_heap: None,
+            backing: None,
             device,
         }
     }
@@ -231,54 +204,40 @@ impl GpuImage {
         Ok((handle, reqs))
     }
 
-    /// Allocate an unbound aliasable image for callers managing the heap directly.
-    pub fn create_unbacked_aliased_2d(
-        device: &VulkanDevice,
-        name: &str,
-        width: u32,
-        height: u32,
-        format: vk::Format,
-        usage: vk::ImageUsageFlags,
-        mip_levels: u32,
-    ) -> Result<(vk::Image, vk::MemoryRequirements)> {
-        Self::create_image(
-            device,
-            name,
-            extent_2d(width, height),
-            format,
-            usage,
-            mip_levels,
-            vk::ImageCreateFlags::ALIAS,
+    fn bind(&mut self, name: &str, backing: ImageMemory, sub_offset: u64) -> Result<()> {
+        // Keep the allocation alive even when a later bind or view creation fails.
+        let raw = self.backing.insert(backing).allocation().raw();
+        unsafe {
+            self.device
+                .device
+                .bind_image_memory(self.handle, raw.memory(), raw.offset() + sub_offset)
+                .with_context(|| format!("bind VkImage '{name}'"))?;
+        }
+        self.view = create_view(
+            &self.device,
+            self.handle,
+            self.format,
+            self.aspect,
+            0,
+            self.mip_levels,
         )
+        .with_context(|| format!("create VkImageView '{name}'"))?;
+        Ok(())
     }
 
-    /// Take ownership of a bound image on success. The caller still owns it on error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_bound_aliased_2d(
-        device: Arc<VulkanDevice>,
-        name: &str,
-        handle: vk::Image,
-        width: u32,
-        height: u32,
-        format: vk::Format,
-        aspect: vk::ImageAspectFlags,
-        mip_levels: u32,
-        transient_heap: Arc<TransientMemoryHeap>,
-    ) -> Result<Self> {
-        let mips = mip_levels.max(1);
-        let view = create_view(&device, handle, format, aspect, 0, mips)
-            .with_context(|| format!("create aliased VkImageView '{name}'"))?;
-        let mut image = Self::own_2d(
-            device,
-            handle,
-            extent_2d(width, height),
-            format,
-            aspect,
-            mips,
-        );
-        image.view = view;
-        image.transient_heap = Some(transient_heap);
-        Ok(image)
+    pub fn memory_class(&self) -> MemoryClass {
+        self.backing
+            .as_ref()
+            .expect("bound image")
+            .allocation()
+            .class()
+    }
+
+    pub fn transient_heap(&self) -> Option<&TransientMemoryHeap> {
+        match &self.backing {
+            Some(ImageMemory::Shared(heap)) => Some(heap),
+            _ => None,
+        }
     }
 
     /// Create a single-mip `VkImageView` for per-subresource sampling/storage (e.g., 6-mip Bloom pyramid).
@@ -302,6 +261,7 @@ impl GpuImage {
     #[allow(clippy::too_many_arguments)]
     pub fn new_2d(
         device: Arc<VulkanDevice>,
+        class: MemoryClass,
         name: &str,
         width: u32,
         height: u32,
@@ -328,29 +288,8 @@ impl GpuImage {
             aspect,
             mip_levels,
         );
-        let allocation = device
-            .allocator
-            .lock()
-            .unwrap()
-            .as_mut()
-            .context("allocator dropped")?
-            .allocate(&AllocationCreateDesc {
-                name,
-                requirements: reqs,
-                location: MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .map_err(|e| anyhow::anyhow!("gpu-allocator image '{name}' failed: {e}"))?;
-
-        let memory = unsafe { allocation.memory() };
-        let offset = allocation.offset();
-        image.allocation = Some(allocation);
-        unsafe {
-            device.device.bind_image_memory(handle, memory, offset)?;
-        }
-        image.view = create_view(&device, handle, format, aspect, 0, image.mip_levels)
-            .with_context(|| format!("create VkImageView '{name}'"))?;
+        let allocation = device.allocate(class, name, reqs, MemoryLocation::GpuOnly, false)?;
+        image.bind(name, ImageMemory::Owned(allocation), 0)?;
         Ok(image)
     }
 }
@@ -360,11 +299,6 @@ impl Drop for GpuImage {
         unsafe {
             self.device.device.destroy_image_view(self.view, None);
             self.device.device.destroy_image(self.handle, None);
-        }
-        if let Some(alloc) = self.allocation.take()
-            && let Some(allocator) = self.device.allocator.lock().unwrap().as_mut()
-        {
-            let _ = allocator.free(alloc);
         }
     }
 }
@@ -387,13 +321,20 @@ impl<'a> TransientImage<'a> {
         usage: vk::ImageUsageFlags,
         mip_levels: u32,
     ) -> Result<Self> {
-        let (handle, requirements) = GpuImage::create_unbacked_aliased_2d(
-            device, name, width, height, format, usage, mip_levels,
+        let extent = extent_2d(width, height);
+        let (handle, requirements) = GpuImage::create_image(
+            device,
+            name,
+            extent,
+            format,
+            usage,
+            mip_levels,
+            vk::ImageCreateFlags::ALIAS,
         )?;
         let image = GpuImage::own_2d(
             Arc::clone(device),
             handle,
-            extent_2d(width, height),
+            extent,
             format,
             vk::ImageAspectFlags::COLOR,
             mip_levels,
@@ -427,23 +368,12 @@ impl<'a> TransientImage<'a> {
             targets.iter().all(|t| Arc::ptr_eq(device, &t.image.device)),
             "mixed devices in transient heap '{name}'"
         );
-        let bindings = targets
-            .each_ref()
-            .map(|t| (t.image.handle, t.requirements, t.offset));
-        let heap =
-            TransientMemoryHeap::allocate_and_bind_images(Arc::clone(device), name, &bindings)?;
+        let heap = TransientMemoryHeap::allocate(device, name, &targets)?;
         for target in &mut targets {
-            let img = &mut target.image;
-            img.transient_heap = Some(Arc::clone(&heap));
-            img.view = create_view(
-                &img.device,
-                img.handle,
-                img.format,
-                img.aspect,
-                0,
-                img.mip_levels,
-            )
-            .with_context(|| format!("create aliased VkImageView '{}'", target.name))?;
+            let offset = target.range().start;
+            target
+                .image
+                .bind(target.name, ImageMemory::Shared(Arc::clone(&heap)), offset)?;
         }
         Ok((heap, targets.map(|t| t.image)))
     }

@@ -99,6 +99,8 @@ pub struct TelemetrySnapshot {
     pub rt_ms: f32,
     pub rhi_ms: f32,
     pub gpu_profile: Option<std::sync::Arc<crate::GpuFrame>>,
+    /// The last render-thread sample, which can be newer than the GPU queries.
+    pub gpu_memory: crate::RenderMemoryStats,
     pub phys_ms: f32,
     pub cpu_blocks_used: u32,
     pub cpu_blocks_total: u32,

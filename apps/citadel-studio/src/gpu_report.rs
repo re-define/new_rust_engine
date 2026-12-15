@@ -64,6 +64,16 @@ fn ms(value: Option<f64>) -> String {
     value.map(|v| format!("{v:.6}")).unwrap_or_default()
 }
 
+pub(super) fn csv_writer(path: &Path) -> Result<BufWriter<File>> {
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(BufWriter::with_capacity(
+        256 * 1024,
+        File::create(path).with_context(|| format!("create GPU report {}", path.display()))?,
+    ))
+}
+
 impl<'a> Report<'a> {
     pub fn start(
         path: &'a Path,
@@ -71,13 +81,7 @@ impl<'a> Report<'a> {
         profiler: GpuProfiler,
         next: u64,
     ) -> Result<Self> {
-        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut writer = BufWriter::with_capacity(
-            256 * 1024,
-            File::create(path).with_context(|| format!("create GPU report {}", path.display()))?,
-        );
+        let mut writer = csv_writer(path)?;
         writeln!(
             writer,
             "frame,queue,family,queue_index,batch,wait_batches,pass_index,kind,pass,occurrence,queue_start_ms,gpu_ms,timestamp_valid_bits,mode"

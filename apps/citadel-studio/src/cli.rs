@@ -14,6 +14,7 @@ pub(super) const HELP: &str =
   --cook-cells <new directory>             export a binary scene package
   --bake-dags                              all scenes unless --scene is set
   --benchmark <frames> [--gpu-profile <csv> [--gpu-overlap]] [--shadow-job-limit <count>]
+    [--gpu-memory-report <csv>] [--gpu-budget-mib <MiB>]  diagnostic only
     [--dag-hiz all|none|instance|node|cluster] [--dag-flat] [--dag-expand <0..32768>]
     [--sw-triangle-px <0..28>] [--sw-brick-px <0..14>]
   --system-graphs <dir> [--graph-frame <n>]    World, render, GPU and RHI, default frame 12
@@ -36,6 +37,15 @@ pub(super) struct Timing {
     pub fps: u32,
     pub seconds: f32,
 }
+pub(super) struct BenchmarkOptions {
+    pub profile: Option<PathBuf>,
+    pub profile_mode: GpuProfileMode,
+    pub shadow_limit: u32,
+    pub geometry: GeometryTuning,
+    pub memory_report: Option<PathBuf>,
+    pub gpu_budget_bytes: u64,
+}
+
 pub(super) struct Options {
     pub mode: Mode,
     pub scene: Option<String>,
@@ -44,10 +54,7 @@ pub(super) struct Options {
     pub npcs: Option<usize>,
     pub size: [u32; 2],
     pub graph_frame: Option<u32>,
-    pub profile: Option<PathBuf>,
-    pub profile_mode: GpuProfileMode,
-    pub shadow_limit: u32,
-    pub geometry: GeometryTuning,
+    pub benchmark: BenchmarkOptions,
     pub keyframes: Option<PathBuf>,
     pub timing: Timing,
 }
@@ -72,10 +79,14 @@ impl Options {
             npcs: None,
             size: [1280, 720],
             graph_frame: None,
-            profile: None,
-            profile_mode: GpuProfileMode::Isolated,
-            shadow_limit: u32::MAX,
-            geometry: GeometryTuning::default(),
+            benchmark: BenchmarkOptions {
+                profile: None,
+                profile_mode: GpuProfileMode::Isolated,
+                shadow_limit: u32::MAX,
+                geometry: GeometryTuning::default(),
+                memory_report: None,
+                gpu_budget_bytes: 0,
+            },
             keyframes: None,
             timing: Timing {
                 fps: 30,
@@ -146,16 +157,26 @@ impl Options {
                         "--height" => opts.size[1] = value(&mut args, &flag)?,
                         "--npcs" => opts.npcs = Some(value(&mut args, &flag)?),
                         "--graph-frame" => opts.graph_frame = Some(value(&mut args, &flag)?),
-                        "--gpu-profile" => opts.profile = Some(value(&mut args, &flag)?),
-                        "--gpu-overlap" => opts.profile_mode = GpuProfileMode::Overlap,
+                        "--gpu-memory-report" => {
+                            benchmark_flags = true;
+                            opts.benchmark.memory_report = Some(value(&mut args, &flag)?);
+                        }
+                        "--gpu-budget-mib" => {
+                            benchmark_flags = true;
+                            opts.benchmark.gpu_budget_bytes = value::<u64>(&mut args, &flag)?
+                                .checked_mul(1024 * 1024).filter(|&n| n != 0)
+                                .context("--gpu-budget-mib requires a positive MiB size that fits in u64 bytes")?;
+                        }
+                        "--gpu-profile" => opts.benchmark.profile = Some(value(&mut args, &flag)?),
+                        "--gpu-overlap" => opts.benchmark.profile_mode = GpuProfileMode::Overlap,
                         "--shadow-job-limit" => {
                             benchmark_flags = true;
                             shadow_limit_set = true;
-                            opts.shadow_limit = value(&mut args, &flag)?;
+                            opts.benchmark.shadow_limit = value(&mut args, &flag)?;
                         }
                         "--dag-hiz" => {
                             benchmark_flags = true;
-                            let g = &mut opts.geometry;
+                            let g = &mut opts.benchmark.geometry;
                             (g.instance_hiz, g.node_hiz, g.cluster_hiz) =
                                 match value::<String>(&mut args, &flag)?.as_str() {
                                     "all" => (true, true, true),
@@ -168,13 +189,13 @@ impl Options {
                         }
                         "--dag-flat" => {
                             benchmark_flags = true;
-                            opts.geometry.instance_hierarchy = false;
+                            opts.benchmark.geometry.instance_hierarchy = false;
                         }
                         "--dag-expand" => {
                             benchmark_flags = true;
-                            opts.geometry.expansion_groups = value(&mut args, &flag)?;
+                            opts.benchmark.geometry.expansion_groups = value(&mut args, &flag)?;
                             ensure!(
-                                opts.geometry.expansion_groups
+                                opts.benchmark.geometry.expansion_groups
                                     <= GeometryTuning::MAX_EXPANSION_GROUPS,
                                 "--dag-expand expects 0..{}",
                                 GeometryTuning::MAX_EXPANSION_GROUPS
@@ -185,12 +206,12 @@ impl Options {
                             let (limit, dst) = if flag == "--sw-triangle-px" {
                                 (
                                     GeometryTuning::MAX_TRIANGLE_PX,
-                                    &mut opts.geometry.software_triangle_px,
+                                    &mut opts.benchmark.geometry.software_triangle_px,
                                 )
                             } else {
                                 (
                                     GeometryTuning::MAX_BRICK_PX,
-                                    &mut opts.geometry.software_brick_px,
+                                    &mut opts.benchmark.geometry.software_brick_px,
                                 )
                             };
                             *dst = value(&mut args, &flag)?;
@@ -217,6 +238,22 @@ impl Options {
             !(shadow_limit_set && opts.render.shadow == ShadowMode::Mega),
             "--shadow-job-limit only applies to VSM"
         );
+        if let (Some(profile), Some(memory)) =
+            (&opts.benchmark.profile, &opts.benchmark.memory_report)
+        {
+            let normalize = |path: &PathBuf| {
+                let path = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+                Ok::<_, std::io::Error>(if cfg!(windows) {
+                    PathBuf::from(path.as_os_str().to_ascii_lowercase())
+                } else {
+                    path
+                })
+            };
+            ensure!(
+                normalize(profile)? != normalize(memory)?,
+                "GPU profile and memory report require separate output paths"
+            );
+        }
         let [w, h] = opts.size;
         ensure!(
             w >= 16 && h >= 16 && w.checked_mul(h).and_then(|p| p.checked_mul(4)).is_some(),
@@ -233,11 +270,13 @@ impl Options {
             "benchmark frame count must be positive"
         );
         ensure!(
-            !(benchmark_flags || opts.profile.is_some()) || matches!(opts.mode, Mode::Benchmark(_)),
+            !(benchmark_flags || opts.benchmark.profile.is_some())
+                || matches!(opts.mode, Mode::Benchmark(_)),
             "profiling, queue limits and geometry tuning require --benchmark"
         );
         ensure!(
-            opts.profile_mode == GpuProfileMode::Isolated || opts.profile.is_some(),
+            opts.benchmark.profile_mode == GpuProfileMode::Isolated
+                || opts.benchmark.profile.is_some(),
             "--gpu-overlap requires --gpu-profile"
         );
         ensure!(
@@ -289,6 +328,11 @@ mod tests {
             "--list-scenes --bake-dags",
             "--gpu-overlap",
             "--gpu-profile out.csv",
+            "--gpu-memory-report out.csv",
+            "--gpu-budget-mib 128",
+            "--benchmark 3 --gpu-budget-mib 0",
+            "--benchmark 3 --gpu-budget-mib 18446744073709551615",
+            "--benchmark 3 --gpu-profile out.csv --gpu-memory-report ./out.csv",
             "--record-video a --fps 0",
             "--record-video a --seconds NaN",
             "--record-video a --width 319",
@@ -320,7 +364,7 @@ mod tests {
         let opt = parse(
             "--shadows mega --benchmark 2 --dag-hiz cluster --dag-flat --dag-expand 0 --sw-triangle-px 0 --sw-brick-px 9",
         )?;
-        let g = opt.geometry;
+        let g = opt.benchmark.geometry;
         assert!(g.cluster_hiz && !g.node_hiz && !g.instance_hiz && !g.instance_hierarchy);
         assert_eq!(
             (
@@ -333,11 +377,22 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn memory_report_does_not_require_gpu_queries() -> Result<()> {
+        let opts = parse("--gpu-budget-mib 512 --gpu-memory-report memory.csv --benchmark 1")?;
+        assert_eq!(opts.benchmark.gpu_budget_bytes, 512 * 1024 * 1024);
+        assert!(opts.benchmark.profile.is_none());
+        assert_eq!(
+            opts.benchmark.memory_report,
+            Some(PathBuf::from("memory.csv"))
+        );
+        Ok(())
+    }
+    #[test]
     fn accepts_profile_options_in_any_order() -> Result<()> {
         let opts = parse("--gpu-overlap --npcs 0 --benchmark 7 --gpu-profile out.csv")?;
         assert!(matches!(opts.mode, Mode::Benchmark(7)));
         assert_eq!(opts.npcs, Some(0));
-        assert_eq!(opts.profile_mode, GpuProfileMode::Overlap);
+        assert_eq!(opts.benchmark.profile_mode, GpuProfileMode::Overlap);
         Ok(())
     }
 }

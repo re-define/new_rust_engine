@@ -34,15 +34,15 @@ pub(super) fn run_benchmark(
     assets_root: &Path,
     run: packages::StudioRun,
     frames: u32,
-    shadow_job_limit: u32,
-    geometry: engine_render_core::GeometryTuning,
-    gpu_profile: Option<(&Path, engine_runtime::GpuProfileMode)>,
+    options: crate::cli::BenchmarkOptions,
 ) -> Result<()> {
     let [width, height] = run.size;
     let t_boot = Instant::now();
     println!("=== NewRustEngine Live Benchmark ({}) ===", scene.label());
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
-    engine.render_config.page_budgets.shadow_job_limit = shadow_job_limit;
+    engine.render_config.page_budgets.shadow_job_limit = options.shadow_limit;
+    engine.render_config.gpu_memory_budget_bytes = options.gpu_budget_bytes;
+    let geometry = options.geometry;
     engine.render_config.geometry = geometry;
     println!("NDAG settings {geometry:?}");
     engine.use_scene_camera = true;
@@ -95,15 +95,23 @@ pub(super) fn run_benchmark(
     engine.flush_gpu()?;
     let warmup_s = t_warm.elapsed().as_secs_f32();
     // Keep the warm-up frames out of the GPU sample set.
-    let mut report = gpu_profile
-        .map(|(path, mode)| {
+    let first_frame = engine.frame_time().frame_id + 1;
+    let mut report = options
+        .profile
+        .as_deref()
+        .map(|path| {
             gpu_report::Report::start(
                 path,
-                mode,
+                options.profile_mode,
                 engine.render_thread.gpu_profiler.clone(),
-                engine.frame_time().frame_id + 1,
+                first_frame,
             )
         })
+        .transpose()?;
+    let mut memory = options
+        .memory_report
+        .as_deref()
+        .map(|path| crate::memory_report::Report::start(path, first_frame))
         .transpose()?;
 
     let t0 = Instant::now();
@@ -163,10 +171,72 @@ pub(super) fn run_benchmark(
     let mut vt_probe_failures = 0u64;
     let mut sum_mat_pixels = 0u64;
     let mut sum_bin_pixels = [0u64; 6];
-    let mut last_stream = engine_render_core::GpuStreamStats::default();
-    let mut last_rdg = engine_render_core::RdgCompileReport::default();
-    let mut last_skel_foliage = 0u32;
-    let mut last_voxel_foliage = 0u32;
+    // Feed the same render result to all consumers. With one outstanding
+    // frame this excludes the final warm-up and includes the reply at flush.
+    let mut record_render = |metrics: &engine_runtime::RenderThreadMetrics,
+                             index: u32|
+     -> Result<()> {
+        let expected = first_frame + u64::from(index);
+        anyhow::ensure!(
+            metrics.frame_id == expected && metrics.gpu_memory.frame_id == expected,
+            "expected render frame {expected}, got {} with memory frame {}",
+            metrics.frame_id,
+            metrics.gpu_memory.frame_id
+        );
+        if let Some(report) = &mut memory {
+            report.record(metrics)?;
+        }
+        sum_rt += metrics.rt_ms as f64;
+        sum_rhi += metrics.rhi.last_submit_ms as f64;
+        sum_gpu_wait += metrics.gpu_wait_ms as f64;
+        sum_tris += metrics.triangles_drawn;
+        let gs = metrics.gpu_stream;
+        sum_frustum_vis += gs.frustum_visible as u64;
+        sum_hiz_culled += gs.hiz_culled_pass1 as u64;
+        sum_hiz_recovered += gs.hiz_recovered_pass2 as u64;
+        sum_vsm_req += gs.vsm_pages_requested as u64;
+        sum_vsm_hits += gs.vsm_cache_hits as u64;
+        sum_vsm_dirty += gs.vsm_dirty_updates as u64;
+        for ((_, total), (_, value)) in traversal.iter_mut().zip(traversal_counters(gs.traversal)) {
+            *total += u64::from(value);
+        }
+        sum_bvh_nodes += gs.bvh_nodes_visited as u64;
+        sum_dag_groups += gs.dag_groups_selected as u64;
+        sum_tri_cl_p1 += gs.tri_clusters_pass1 as u64;
+        sum_tri_cl_hiz += gs.tri_clusters_hiz_culled as u64;
+        sum_tri_cl_rec += gs.tri_clusters_recovered as u64;
+        sum_soft_tri_cl += gs.soft_tri_clusters_rendered as u64;
+        sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
+        sum_instances += u64::from(gs.gpu_scene_instances);
+        peak_traditional = peak_traditional.max(gs.gpu_scene_instances - gs.dag_instances_active);
+        sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
+        sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
+        sum_soft_bricks += gs.soft_bricks_rendered as u64;
+        sum_voxel_clusters += gs.voxel_clusters_visible as u64;
+        sum_root_early_term += gs.root_early_term_clusters as u64;
+        sum_sw_early_z_rej += gs.sw_bricks_early_z_rejected as u64;
+        sum_sw_traced_px += gs.sw_bricks_traced_pixels as u64;
+        sum_eff_tris_main += gs.effective_cluster_tris_main as u64;
+        sum_eff_tris_shadow += gs.effective_cluster_tris_shadow as u64;
+        sum_sh_near_cl += gs.shadow_near_clusters as u64;
+        sum_sh_far_cl += gs.shadow_far_clusters as u64;
+        sum_shadow_bricks += gs.shadow_bricks as u64;
+        for i in 0..4 {
+            shadow_peaks[i] = shadow_peaks[i].max(gs.shadow_jobs[i]);
+            shadow_drops[i] += u64::from(gs.shadow_jobs_dropped[i]);
+        }
+        shadow_requests += u64::from(gs.geom_shadow_requests);
+        prefetched += u64::from(gs.geom_prefetched_pages);
+        shadow_installs += u64::from(gs.geom_shadow_installs);
+        probe_failures += u64::from(gs.geom_feedback_probe_failures);
+        vt_probe_failures += u64::from(gs.svt_feedback_probe_failures);
+        overflow_frames += u32::from(gs.shadow_retried);
+        sum_mat_pixels += gs.material_pixels_binned as u64;
+        for (sum, count) in sum_bin_pixels.iter_mut().zip(gs.material_bin_pixels) {
+            *sum += u64::from(count);
+        }
+        Ok(())
+    };
 
     // A streamed actor can enter after the benchmark starts or reuse a
     // departed actor's index. Keep historical counters by full generation.
@@ -198,6 +268,9 @@ pub(super) fn run_benchmark(
         );
 
         let out = engine.step_frame(cam, input, false, None, cel.phase)?;
+        if f > 0 {
+            record_render(&out.metrics, f - 1)?;
+        }
         let events = engine
             .world
             .resource::<engine_runtime::AnimationEvents>()
@@ -248,10 +321,6 @@ pub(super) fn run_benchmark(
             samples.push(value);
         }
         sum_gt += out.gt_ms as f64;
-        sum_rt += out.metrics.rt_ms as f64;
-        sum_rhi += out.metrics.rhi.last_submit_ms as f64;
-        sum_gpu_wait += out.metrics.gpu_wait_ms as f64;
-        sum_tris += out.metrics.triangles_drawn;
         sum_contacts += out.contacts_this_frame as u64;
         poses += engine.evaluated_poses as u64;
         reused += engine.extraction_cache.reused_items as u64;
@@ -294,60 +363,31 @@ pub(super) fn run_benchmark(
         sum_migrations += engine.world.last_streaming_stats.migrations_this_frame as u64;
         sum_chunks_loaded += engine.world.last_streaming_stats.chunks_loaded_this_frame as u64;
         sum_chunks_unloaded += engine.world.last_streaming_stats.chunks_unloaded_this_frame as u64;
-        let gs = out.metrics.gpu_stream;
-        sum_frustum_vis += gs.frustum_visible as u64;
-        sum_hiz_culled += gs.hiz_culled_pass1 as u64;
-        sum_hiz_recovered += gs.hiz_recovered_pass2 as u64;
-        sum_vsm_req += gs.vsm_pages_requested as u64;
-        sum_vsm_hits += gs.vsm_cache_hits as u64;
-        sum_vsm_dirty += gs.vsm_dirty_updates as u64;
-        for ((_, total), (_, value)) in traversal.iter_mut().zip(traversal_counters(gs.traversal)) {
-            *total += u64::from(value);
-        }
-        sum_bvh_nodes += gs.bvh_nodes_visited as u64;
-        sum_dag_groups += gs.dag_groups_selected as u64;
-        sum_tri_cl_p1 += gs.tri_clusters_pass1 as u64;
-        sum_tri_cl_hiz += gs.tri_clusters_hiz_culled as u64;
-        sum_tri_cl_rec += gs.tri_clusters_recovered as u64;
-        sum_soft_tri_cl += gs.soft_tri_clusters_rendered as u64;
-        sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
-        sum_instances += u64::from(gs.gpu_scene_instances);
-        peak_traditional = peak_traditional.max(gs.gpu_scene_instances - gs.dag_instances_active);
-        sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
-        sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
-        sum_soft_bricks += gs.soft_bricks_rendered as u64;
-        sum_voxel_clusters += gs.voxel_clusters_visible as u64;
-        sum_root_early_term += gs.root_early_term_clusters as u64;
-        sum_sw_early_z_rej += gs.sw_bricks_early_z_rejected as u64;
-        sum_sw_traced_px += gs.sw_bricks_traced_pixels as u64;
-        sum_eff_tris_main += gs.effective_cluster_tris_main as u64;
-        sum_eff_tris_shadow += gs.effective_cluster_tris_shadow as u64;
-        sum_sh_near_cl += gs.shadow_near_clusters as u64;
-        sum_sh_far_cl += gs.shadow_far_clusters as u64;
-        sum_shadow_bricks += gs.shadow_bricks as u64;
-        for i in 0..4 {
-            shadow_peaks[i] = shadow_peaks[i].max(gs.shadow_jobs[i]);
-            shadow_drops[i] += u64::from(gs.shadow_jobs_dropped[i]);
-        }
-        shadow_requests += u64::from(gs.geom_shadow_requests);
-        prefetched += u64::from(gs.geom_prefetched_pages);
-        shadow_installs += u64::from(gs.geom_shadow_installs);
-        probe_failures += u64::from(gs.geom_feedback_probe_failures);
-        vt_probe_failures += u64::from(gs.svt_feedback_probe_failures);
-        overflow_frames += u32::from(gs.shadow_retried);
-        sum_mat_pixels += gs.material_pixels_binned as u64;
-        for (sum, count) in sum_bin_pixels.iter_mut().zip(gs.material_bin_pixels) {
-            *sum += u64::from(count);
-        }
-        last_stream = gs;
-        last_rdg = out.metrics.rdg.clone();
-        last_skel_foliage = out.metrics.skeletal_foliage_entities;
-        last_voxel_foliage = out.metrics.voxel_foliage_entities;
     }
     // Wait for all in-flight pipelined frames to complete on GPU before stopping the benchmark clock!
     engine.flush_gpu()?;
 
     let wall_s = t0.elapsed().as_secs_f64();
+    let last = engine.render_thread.latest_metrics();
+    record_render(last, frames - 1)?;
+    let last_stream = &last.gpu_stream;
+    let last_rdg = &last.rdg;
+    let last_skel_foliage = last.skeletal_foliage_entities;
+    let last_voxel_foliage = last.voxel_foliage_entities;
+    if let Some(report) = memory {
+        report.finish(first_frame + u64::from(frames))?;
+        // The full walk happens once, after timing and GPU retirement.
+        let inventory = engine.render_thread.allocation_report()?;
+        println!(
+            "GPU after flush requirements={} B padding={} B occupied={} B unused={} B blocks={} B",
+            inventory.stats.live.bytes,
+            inventory.padding_bytes,
+            inventory.occupied_bytes,
+            inventory.unused_block_bytes,
+            inventory.stats.block_capacity_bytes
+        );
+    }
+    crate::memory_report::summary(&last.gpu_memory);
     let n = frames.max(1) as f64;
     println!(
         "Geometry feedback shadow_only={shadow_requests} shadow_installs={shadow_installs} prefetched={prefetched} failed_probes={probe_failures} vt_failed_probes={vt_probe_failures}"

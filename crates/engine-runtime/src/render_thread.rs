@@ -18,11 +18,14 @@ use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
 pub struct RenderThreadMetrics {
+    /// Producer of this result. RHI and GPU feedback each have their own stamp.
+    pub frame_id: u64,
     pub rt_ms: f32,
     pub gpu_wait_ms: f32,
     pub rhi: RhiStats,
     pub rdg: RdgCompileReport,
     pub gpu_stream: GpuStreamStats,
+    pub gpu_memory: engine_render_core::RenderMemoryStats,
     /// Optional, per-pixel reverse-Z depth bits (high 32) and visibility ID (low 32).
     pub visibility: Option<Arc<[u64]>>,
     pub width: u32,
@@ -64,6 +67,7 @@ pub struct RenderThread {
     /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
     desired_extent: Arc<std::sync::atomic::AtomicU64>,
     pub device_name: String,
+    device: Arc<VulkanDevice>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -78,6 +82,7 @@ impl RenderThread {
         dag_cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
         let device_name = device.device_name.clone();
+        let render_device = Arc::clone(&device);
         let has_swapchain = swapchain.is_some();
         let desired_extent = Arc::new(std::sync::atomic::AtomicU64::new(
             ((width as u64) << 32) | (height as u64),
@@ -185,6 +190,7 @@ impl RenderThread {
             retired: SnapshotBuffers::default(),
             desired_extent,
             device_name,
+            device: render_device,
             join: Some(join),
         })
     }
@@ -237,6 +243,18 @@ impl RenderThread {
         self.retired = retired;
         self.last_metrics = metrics;
         Ok(pixels)
+    }
+
+    /// One on-demand, consistent allocation inventory. Call after flush for
+    /// an idle snapshot, or during rendering to include in-flight resources.
+    pub fn allocation_report(&self) -> Result<engine_rhi_vulkan::GpuAllocationReport> {
+        self.device.allocation_report()
+    }
+
+    /// Most recent result received by the game thread. After flush this
+    /// includes the final asynchronous frame, without a colour readback.
+    pub fn latest_metrics(&self) -> &RenderThreadMetrics {
+        &self.last_metrics
     }
 
     pub fn flush(&mut self) -> Result<()> {
@@ -325,12 +343,14 @@ fn execute_render_frame(
     };
     Ok((
         RenderThreadMetrics {
+            frame_id: snapshot.time.frame_id,
             visibility,
             rt_ms,
             gpu_wait_ms,
             rhi: rhi_stats,
             rdg: rdg_report,
             gpu_stream: transfer.stats,
+            gpu_memory: *gpu_scene.memory_stats(),
             width: gpu_scene.targets.width,
             height: gpu_scene.targets.height,
             triangles_drawn: gpu_scene.total_triangles_drawn,

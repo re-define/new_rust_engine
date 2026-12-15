@@ -34,6 +34,8 @@
 
 ## 资源所有权和命令录制
 
+[设备分配入口](../../crates/engine-rhi-vulkan/src/memory.rs)封装每个设备唯一的分配器。创建缓冲和普通图像时，在设备后传 `MemoryClass`。上传或回读的放置偏好用 RHI 导出的 `MemoryLocation`。`memory_stats()` 返回实时计数，`memory_budget()` 查询物理堆，`allocation_report()` 按需核对具名子块。`DeferredDeletionQueue::stats()` 统计记录数，等待时间线完成的资源继续计入申请量。详见[GPU 内存与生命周期](../gpu-memory.md)。
+
 [GpuBuffer::read_mapped](../../crates/engine-rhi-vulkan/src/resources.rs) 只返回 Vulkan 缓冲区声明的范围，分配器给出的尾部对齐字节不能当作有效数据。以 641×359 的 Vis64 为例，恰好应读到 230,119 个 `u64`。验证命令见 [NDAG 测试](../ndag-culling.md)。
 
 [PipelinePool](../../crates/engine-rhi-vulkan/src/pipelines.rs) 持有设备引用和已经创建的管线。临时着色器模块在一次创建调用结束后释放。建到中途失败时，池也接管 Vulkan 随错误返回的有效管线。顶点管线提供顶点输入和图元装配状态，网格着色器直接输出图元。VSM 图集写入使用未指定深度附件的变体。

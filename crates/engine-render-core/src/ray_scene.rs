@@ -240,7 +240,7 @@ struct BindVertex {
 }
 impl SkinnedBatch {
     fn new(d: &Arc<VulkanDevice>, items: &[Actor], dir: Option<&Path>) -> Result<Self> {
-        use gpu_allocator::MemoryLocation::*;
+        use engine_rhi_vulkan::MemoryLocation::*;
         let mut topology = HashMap::new();
         let mut data = GeometryInput::default();
         let mut input = Vec::new();
@@ -265,6 +265,7 @@ impl SkinnedBatch {
         let bytes = bytemuck::cast_slice(&input);
         let mut bind = GpuBuffer::new(
             d.clone(),
+            engine_rhi_vulkan::MemoryClass::RayTracing,
             "CLAS bind vertices",
             bytes.len() as u64,
             storage,
@@ -273,6 +274,7 @@ impl SkinnedBatch {
         bind.write_mapped(0, bytes)?;
         let actors = GpuBuffer::new(
             d.clone(),
+            engine_rhi_vulkan::MemoryClass::RayTracing,
             "CLAS pose ranges",
             items.len() as u64 * 8,
             storage,
@@ -281,6 +283,7 @@ impl SkinnedBatch {
         let vertex_count = u32::try_from(input.len())?;
         let positions = GpuBuffer::new(
             d.clone(),
+            engine_rhi_vulkan::MemoryClass::RayTracing,
             "Skinned CLAS vertices",
             u64::from(vertex_count) * 12,
             storage | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,

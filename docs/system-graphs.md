@@ -46,6 +46,8 @@ Invoke-Item target/graphs/auto/systems.html
 
 两个 JSON 的 `metadata.time` 包含帧末游戏时间、整步数、末步、插值权重、丢弃时间和两对来源。`query_frame/query_step` 对应本帧同步查询，`simulation_frame/simulation_step` 对应已完成的动态求解，后者首次可能为空。参阅[引擎时钟](engine-time.md)。
 
+`render.json` 的 `memory.frame` 与当前系统图同帧。`feedback_frame` 来自退役帧槽，`rhi_sample_frame` 来自 CPU 侧最近一次 RHI 提交统计，`heap_sample_frame` 标明驱动查询时点。GPU Pass 时间戳另按当前目标帧收齐。`memory.after_flush` 单独保留清空在飞工作后的具名分配清单。打开渲染 ECS 或 GPU 系统视图，未选节点时在侧栏展开内存分类和块列表。详见[GPU 内存诊断](gpu-memory.md)。
+
 ## 依赖如何形成
 
 [公共图实现](../crates/engine-core/src/system_graph.rs)把系统编号映射为紧凑下标。命名层先检查 `before`、`after` 和生命周期边界，稳定拓扑排序后按访问历史加入数据依赖。读跟随上一个写，写等待上一个写和中间所有读，两个只读者可并行。重名、未知系统和环会在验证阶段报错。图结构不变时复用执行计划。

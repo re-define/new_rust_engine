@@ -60,6 +60,8 @@ flowchart TD
 
 ## 渲染基础设施与界面
 
+从[GPU 内存与逐帧报告](gpu-memory.md)可以追到 RHI 分配入口、Render Core 采样、Runtime 帧号和 Studio 面板。其他跨包建设建议见[基础设施路线](infrastructure.md)。
+
 | 模块 | 运行逻辑 |
 | --- | --- |
 | [engine-render-core](modules/engine-render-core.md) | 列式快照、渲染 ECS、资源池与 GPU 图 |
@@ -90,4 +92,4 @@ flowchart TD
 
 ## 如何验证
 
-`cargo test --locked --workspace` 运行默认测试。十项 Studio GPU 用例需要传入 `--ignored`，运行方式与结果见[Highpass 报告](highpass.md)和[河谷巡游](modules/scene-greenreach.md)。渲染算法包主要通过 Render Core、Runtime 和 Studio 集成验证。详见[测试边界](operations.md#测试边界)。
+`cargo test --locked --workspace` 运行默认测试。Studio 的场景 GPU 用例需要传入 `--ignored`，运行方式与结果见[Highpass 报告](highpass.md)和[河谷巡游](modules/scene-greenreach.md)。渲染算法包主要通过 Render Core、Runtime 和 Studio 集成验证。详见[测试边界](operations.md#测试边界)。

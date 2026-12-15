@@ -3,7 +3,7 @@ use crate::{blackboard::RenderImageResource, rdg::RdgAliasRegion};
 use anyhow::Result;
 use ash::vk;
 use engine_rhi_vulkan::{BindlessHeap, GpuBuffer, GpuImage, TransientImage, VulkanDevice};
-use gpu_allocator::MemoryLocation;
+use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
 use std::{collections::HashMap, sync::Arc};
 
 /// Flat BDA Reverse-Z Furthest-Depth Hi-Z Pyramid mip-chain layout (`mip 0` = half-res down to `1×1` + 24-float footer).
@@ -208,6 +208,7 @@ impl FrameRenderTargets {
         } else if self.readback_visibility.is_none() {
             self.readback_visibility = Some(GpuBuffer::new(
                 Arc::clone(device),
+                MemoryClass::Readback,
                 "VisibilityReadback",
                 self.vis64_buf.size,
                 vk::BufferUsageFlags::TRANSFER_DST,
@@ -233,9 +234,10 @@ impl FrameRenderTargets {
         let half = [(w / 2).max(8), (h / 2).max(8)];
         let fog = [fog_w, fog_h];
         let rgba = vk::Format::R16G16B16A16_SFLOAT;
-        let persistent = |name, [width, height]: [u32; 2], format| {
+        let persistent = |class, name, [width, height]: [u32; 2], format| {
             GpuImage::new_2d(
                 Arc::clone(&device),
+                class,
                 name,
                 width,
                 height,
@@ -245,9 +247,10 @@ impl FrameRenderTargets {
                 1,
             )
         };
-        let gbuf_normal = persistent("GBuf_Normal", full, rgba)?;
+        let gbuf_normal = persistent(MemoryClass::Target, "GBuf_Normal", full, rgba)?;
         let depth = GpuImage::new_2d(
             Arc::clone(&device),
+            MemoryClass::Target,
             "Depth_ReverseZ",
             w,
             h,
@@ -256,9 +259,10 @@ impl FrameRenderTargets {
             vk::ImageAspectFlags::DEPTH,
             1,
         )?;
-        let motion = persistent("MotionVectors", full, rgba)?;
+        let motion = persistent(MemoryClass::Target, "MotionVectors", full, rgba)?;
         let shadow_map_far = GpuImage::new_2d(
             Arc::clone(&device),
+            MemoryClass::Shadow,
             "ShadowMap_Far",
             crate::layout::FAR_SHADOW_RES,
             crate::layout::FAR_SHADOW_RES,
@@ -268,15 +272,36 @@ impl FrameRenderTargets {
             1,
         )?;
         let vsm_pool = persistent(
+            MemoryClass::Shadow,
             "VsmPhysicalPool_DualSlice_2048x4096",
             [2048, 4096],
             vk::Format::R32_SFLOAT,
         )?;
-        let sky_transmittance = persistent("SkyTransmittanceLut_256x64", [256, 64], rgba)?;
-        let sky_multiscatter = persistent("SkyMultiScatterLut_32x32", [32, 32], rgba)?;
-        let sky_view = persistent("SkyViewLut_192x108", [192, 108], rgba)?;
-        let sky_aerial = persistent("SkyAerialLut_1024x32", [1024, 32], rgba)?;
-        let sky_prefilter = persistent("SkyPrefilterEnv_256x64", [256, 64], rgba)?;
+        let sky_transmittance = persistent(
+            MemoryClass::Target,
+            "SkyTransmittanceLut_256x64",
+            [256, 64],
+            rgba,
+        )?;
+        let sky_multiscatter = persistent(
+            MemoryClass::Target,
+            "SkyMultiScatterLut_32x32",
+            [32, 32],
+            rgba,
+        )?;
+        let sky_view = persistent(MemoryClass::Target, "SkyViewLut_192x108", [192, 108], rgba)?;
+        let sky_aerial = persistent(
+            MemoryClass::Target,
+            "SkyAerialLut_1024x32",
+            [1024, 32],
+            rgba,
+        )?;
+        let sky_prefilter = persistent(
+            MemoryClass::Target,
+            "SkyPrefilterEnv_256x64",
+            [256, 64],
+            rgba,
+        )?;
 
         let mut heaps = TargetHeaps::default();
         let color =
@@ -358,6 +383,7 @@ impl FrameRenderTargets {
         let hiz_layout = HiZLayout::for_extent(w, h);
         let vis64_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Visibility,
             "VisBuffer64",
             (w as u64) * (h as u64) * 8,
             vk::BufferUsageFlags::STORAGE_BUFFER
@@ -368,6 +394,7 @@ impl FrameRenderTargets {
         let shading_mask_bytes = (w.div_ceil(8) as u64) * (h.div_ceil(8) as u64) * 32;
         let shading_mask_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Visibility,
             "ShadingMask4Bit",
             shading_mask_bytes,
             vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -375,15 +402,17 @@ impl FrameRenderTargets {
         )?;
         let hiz_pyramid_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Visibility,
             "HiZPyramidBuf",
             (hiz_layout.total_floats as u64) * 4,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
-        let taa0 = persistent("TaaHistory_0", full, rgba)?;
-        let taa1 = persistent("TaaHistory_1", full, rgba)?;
+        let taa0 = persistent(MemoryClass::Target, "TaaHistory_0", full, rgba)?;
+        let taa1 = persistent(MemoryClass::Target, "TaaHistory_1", full, rgba)?;
         let readback_rgba8 = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Readback,
             "LdrReadback",
             (w as u64) * (h as u64) * 4,
             vk::BufferUsageFlags::TRANSFER_DST,

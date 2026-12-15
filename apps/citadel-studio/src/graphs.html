@@ -30,6 +30,7 @@ svg{position:absolute;inset:0;pointer-events:none}path{fill:none;stroke-width:1.
 .node small{color:var(--color);font-size:11px}.node.selected{border-color:var(--accent);box-shadow:0 0 0 2px #69dbc233;background:#1a3337}.node.dim{opacity:.38}.node.disabled{border-style:dashed;color:var(--muted);background:#151c23}
 .node.hit{border-color:var(--amber)}.level{position:absolute;color:#758997;font:12px Consolas,monospace}.batch{padding:20px 24px;margin:16px;background:var(--panel);border:1px solid var(--line);border-radius:10px}
 .row{justify-content:space-between;gap:8px}.batch table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;text-align:left;font-variant-numeric:tabular-nums}
+details{font-size:12px;margin:10px 0}summary{color:var(--accent);cursor:pointer}details table{font-size:11px}details details{padding-left:6px}
 th,td{font-weight:400;padding:6px 4px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}th{color:var(--muted)}.num{text-align:right;white-space:nowrap}td button{font:13px Consolas,monospace;padding:0;background:none;border:none;color:var(--blue);text-align:left;overflow-wrap:anywhere}
 .barline{width:20%}.barline div{height:5px;border-radius:6px}#message{padding:22px;color:var(--muted)}[hidden]{display:none!important}
 @media(max-width:940px){main{grid-template-columns:minmax(0,1fr) 272px}.hint{display:none}#summary{display:none}.legend{display:none}nav button{padding-inline:9px}header,nav,.bar{padding-inline:12px}}
@@ -97,6 +98,39 @@ function openTab(index,id=null){
     if(id!=null && views[tab].nodes[id].skipped)$("inactive").checked=true;
     draw(true);
 }
+function describeMemory(){
+    const s=render.memory, mib=n=>(n/1048576).toFixed(2);
+    if(!s)return;
+    add(panel,"h3","GPU 内存 · 第 "+s.frame+" 帧");
+    if(s.feedback_frame)add(panel,"p","GPU 回读来自第 "+s.feedback_frame+" 帧。");
+    add(panel,"p","设备本地 "+mib(s.local_bytes)+" MiB · "+s.pressure);
+    add(panel,"p","申请 "+mib(s.live_bytes)+" MiB，分配器预留 "+mib(s.block_capacity_bytes)+" MiB，包含主机可见内存。");
+    if(s.driver_budget_bytes)add(panel,"p","驱动第 "+s.heap_sample_frame+" 帧用量 / 预算为 "+mib(s.driver_usage_bytes)+" / "+mib(s.driver_budget_bytes)+" MiB。");
+    const details=add(panel,"details");
+    add(details,"summary","按用途查看（MiB）");
+    const table=add(details,"table"), head=add(table,"tr");
+    ["用途","申请","本地","峰值"].forEach((h,i)=>add(head,"th",h,i?"num":""));
+    for(const [name,u] of Object.entries(s.classes).sort((a,b)=>b[1].bytes-a[1].bytes)){
+        const row=add(table,"tr");
+        add(row,"td",name);
+        for(const n of [u.bytes,u.local_bytes,u.peak_bytes])add(row,"td",mib(n),"num");
+    }
+    add(details,"p","峰值按用途独立累计。共享图像堆计入 Transient 一次。");
+    const inv=s.after_flush, list=add(panel,"details");
+    add(list,"summary","GPU 完成后的 "+inv.blocks.length+" 个内存块");
+    add(list,"p","含对齐占用 "+mib(inv.occupied_bytes)+" MiB，填充 "+inv.padding_bytes.toLocaleString()+" B，块内未用 "+mib(inv.unused_block_bytes)+" MiB。");
+    inv.blocks.forEach((b,i)=>{
+        const block=add(list,"details");
+        add(block,"summary","#"+i+" · "+mib(b.capacity_bytes)+" MiB · "+b.chunks.length+" 项");
+        const table=add(block,"table"),header=add(table,"tr");
+        add(header,"th","分配名");add(header,"th","含填充（B）","num");
+        for(const c of b.chunks){
+            const row=add(table,"tr");
+            add(row,"td",c.name).title="块内起点 "+c.offset+" B";
+            add(row,"td",c.occupied_bytes.toLocaleString(),"num");
+        }
+    });
+}
 function describe(id){
     const g=views[tab];
     panel.replaceChildren();panel.scrollTop=0;
@@ -115,6 +149,7 @@ function describe(id){
             const legend=add(panel,"div",null,"legend");
             for(const q of ["Graphics","AsyncCompute"])add(legend,"span",q,"dot").style.color=color(q);
             button(panel,"查看实际队列提交 →",()=>openTab(3));
+        describeMemory();
         }
         return;
     }

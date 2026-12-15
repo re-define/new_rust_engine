@@ -22,8 +22,8 @@ use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, VulkanDevice,
 };
+use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
 use engine_world::{ClusterGeometryComponent, GeometryMode};
-use gpu_allocator::MemoryLocation;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,6 +73,8 @@ impl GpuMeshBuffers {
 }
 
 mod frame_buffers;
+mod memory;
+pub use memory::{MemoryPressure, RenderMemoryStats};
 mod pipelines;
 mod targets;
 mod traversal;
@@ -106,6 +108,7 @@ pub struct GpuSceneCache {
     pub mesh_table_buf: GpuBuffer,
     free_mesh_indices: Vec<u32>,
     deletions: Arc<DeferredDeletionQueue>,
+    memory: memory::MemoryMonitor,
     asset_changes: pools::AssetChanges,
     pending_mesh_uploads: BTreeMap<u32, GpuMeshTableEntry>,
     /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 80B each)
@@ -236,6 +239,7 @@ impl GpuSceneCache {
 
         let mesh_table_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Scene,
             "PersistentMeshTable_GpuOnly",
             (Self::MAX_MESHES * std::mem::size_of::<GpuMeshTableEntry>()) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -243,6 +247,7 @@ impl GpuSceneCache {
         )?;
         let assembly_transforms_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Scene,
             "PersistentAssemblyTransforms_GpuOnly_80B",
             (Self::MAX_ASSEMBLY_PARTS * std::mem::size_of::<GpuAssemblyPart>()) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -250,6 +255,7 @@ impl GpuSceneCache {
         )?;
         let instances_gpu_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Scene,
             "PersistentInstances_GpuOnly_112B",
             (Self::MAX_INSTANCES * std::mem::size_of::<GpuDrawInstance>()) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -257,6 +263,7 @@ impl GpuSceneCache {
         )?;
         let material_table_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Scene,
             "PersistentMaterialTable_GpuOnly",
             (Self::MAX_MATERIALS * std::mem::size_of::<GpuMaterial>()) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -280,6 +287,7 @@ impl GpuSceneCache {
 
         let vsm_depth_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Shadow,
             "VsmStaticDynamicDepth",
             2 * 256 * 128 * 128 * 4,
             vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -287,6 +295,7 @@ impl GpuSceneCache {
         )?;
         let vsm_tags_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Shadow,
             "VsmPersistentTags256",
             256 * (16 + 8),
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -294,6 +303,7 @@ impl GpuSceneCache {
         )?;
         let vsm_mapping_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Shadow,
             "VsmMapping320",
             (320 + 30) * 4,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -301,6 +311,7 @@ impl GpuSceneCache {
         )?;
         let vsm_dirty_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Shadow,
             "VsmDirtyList256",
             256 * 8,
             vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -308,6 +319,7 @@ impl GpuSceneCache {
         )?;
         let vsm_args_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Shadow,
             "VsmDispatchArgs",
             16,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
@@ -315,6 +327,7 @@ impl GpuSceneCache {
         )?;
         let sky_sh_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Scene,
             "RealTimeSkyLightSH_256B",
             256,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -322,6 +335,7 @@ impl GpuSceneCache {
         )?;
         let exposure_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Scene,
             "AutoExposureHistogram64_272B",
             272,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -334,6 +348,7 @@ impl GpuSceneCache {
         let lut_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         let brdf_lut = GpuImage::new_2d(
             Arc::clone(&device),
+            MemoryClass::Texture,
             "StaticBrdfLut_128x128",
             128,
             128,
@@ -344,6 +359,7 @@ impl GpuSceneCache {
         )?;
         let ltc_mat_lut = GpuImage::new_2d(
             Arc::clone(&device),
+            MemoryClass::Texture,
             "StaticLtcMatLut_64x64",
             64,
             64,
@@ -354,6 +370,7 @@ impl GpuSceneCache {
         )?;
         let ltc_amp_lut = GpuImage::new_2d(
             Arc::clone(&device),
+            MemoryClass::Texture,
             "StaticLtcAmpLut_64x64",
             64,
             64,
@@ -364,6 +381,7 @@ impl GpuSceneCache {
         )?;
         let mut stg_lut = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Upload,
             "StageLightingLuts",
             (brdf_bytes.len() + ltc_mat_bytes.len() + ltc_amp_bytes.len()) as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
@@ -497,6 +515,7 @@ impl GpuSceneCache {
             last_frame_index: 0,
             instances: instances::Instances::default(),
             frame_stamp: 0,
+            memory: Default::default(),
             geometry_revision: 0,
             force_full_instance_sync: false,
             dirty_patch_count: 0,
@@ -679,6 +698,7 @@ impl GpuSceneCache {
         };
         let mut stage_v = GpuBuffer::new(
             Arc::clone(&self.device),
+            MemoryClass::Upload,
             "StageV",
             v_bytes.len() as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
@@ -687,6 +707,7 @@ impl GpuSceneCache {
         stage_v.write_mapped(0, v_bytes)?;
         let mut stage_i = GpuBuffer::new(
             Arc::clone(&self.device),
+            MemoryClass::Upload,
             "StageI",
             i_bytes.len() as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
@@ -699,6 +720,7 @@ impl GpuSceneCache {
             let s_bytes: &[u8] = bytemuck::cast_slice(&skin_verts);
             let mut stg = GpuBuffer::new(
                 Arc::clone(&self.device),
+                MemoryClass::Upload,
                 "StageSkinV",
                 s_bytes.len() as u64,
                 vk::BufferUsageFlags::TRANSFER_SRC,
@@ -707,6 +729,7 @@ impl GpuSceneCache {
             stg.write_mapped(0, s_bytes)?;
             let dst = GpuBuffer::new(
                 Arc::clone(&self.device),
+                MemoryClass::Geometry,
                 &format!("MeshSkin_{}", mesh.name),
                 s_bytes.len() as u64,
                 vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -720,6 +743,7 @@ impl GpuSceneCache {
 
         let vertex_buf = GpuBuffer::new(
             Arc::clone(&self.device),
+            MemoryClass::Geometry,
             &format!("MeshV_{}", mesh.name),
             v_bytes.len() as u64,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -727,6 +751,7 @@ impl GpuSceneCache {
         )?;
         let index_buf = GpuBuffer::new(
             Arc::clone(&self.device),
+            MemoryClass::Geometry,
             &format!("MeshI_{}", mesh.name),
             i_bytes.len() as u64,
             vk::BufferUsageFlags::TRANSFER_DST

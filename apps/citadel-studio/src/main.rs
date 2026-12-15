@@ -7,6 +7,7 @@ mod cli;
 mod gpu_report;
 mod graphs;
 mod interactive;
+mod memory_report;
 mod packages;
 mod video;
 
@@ -62,15 +63,9 @@ fn main() -> Result<()> {
             println!("Cooked {count} world cells in {}", path.display());
             Ok(())
         }
-        Mode::Benchmark(frames) => benchmark::run_benchmark(
-            scene,
-            &assets,
-            run,
-            frames,
-            args.shadow_limit,
-            args.geometry,
-            args.profile.as_deref().map(|p| (p, args.profile_mode)),
-        ),
+        Mode::Benchmark(frames) => {
+            benchmark::run_benchmark(scene, &assets, run, frames, args.benchmark)
+        }
         Mode::Graphs(dir) => graphs::run(scene, &assets, &dir, run, args.graph_frame.unwrap_or(12)),
         Mode::Audit(dir) => capture::run_flicker_audit(scene, &assets, &dir, run),
         Mode::Record(out) => capture::run_video_capture(

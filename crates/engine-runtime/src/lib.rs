@@ -18,8 +18,10 @@ pub mod telemetry;
 
 pub use engine_core::system_graph::SystemSpec;
 pub use engine_core::time::{FrameInput, FrameTime, TimeMode};
+pub use engine_render_core::{MemoryPressure, RenderMemoryStats};
 pub use engine_rhi_vulkan::{
-    GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue,
+    GpuAllocationReport, GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler,
+    GpuQueue, MemoryClass,
 };
 pub use render_thread::{RenderThread, RenderThreadMetrics};
 pub use runtime::{

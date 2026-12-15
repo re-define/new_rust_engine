@@ -41,6 +41,8 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 ## 把一次慢帧拆开看
 
+`FrameOutcome.time` 是当前游戏帧，`RenderThreadMetrics.frame_id` 是返回的渲染帧，异步时可相差一帧。`metrics.gpu_memory`、`metrics.gpu_stream.feedback_frame_id` 和 `metrics.rhi.frame_index` 保留各自来源。整段采集结束后调用 `flush_gpu()`，再用 `render_thread.latest_metrics()` 取得尾帧。`render_thread.allocation_report()` 可核对当时仍然存活的分配，详细扫描不应放进正常帧循环。见[逐帧诊断](../gpu-memory.md)。
+
 [step_frame](../../crates/engine-runtime/src/runtime.rs) 的 GT 计时从验证系统计划开始，直到取出快照，随后才调用 `render_frame`。所以 GT 数值很小、整帧却很慢时，需要继续看等待上轮回复、帧槽、GPU 和呈现。物理求解耗时归入领取结果的帧，查询同步在实际执行它的游戏帧统计。单步调试还会在本轮提交后领取新结果。`Named scene systems` 覆盖整批派发及命令提交，不能把同批各节点耗时再加一遍。
 
 | 现象 | 先核对的代码和字段 |

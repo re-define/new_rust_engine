@@ -15,6 +15,8 @@
 
 ## 导出与诊断
 
+`--gpu-memory-report <csv>` 可在基准中独立采集显存，或与 `--gpu-profile <另一个文件>` 按帧关联。`--gpu-budget-mib` 只用于测试诊断阈值。`--system-graphs` 会同时输出录帧分类与清空后的具名分配清单。见[命令与字段](../gpu-memory.md)和[报表实现](../../apps/citadel-studio/src/memory_report.rs)。
+
 `--cook-cells` 加载场景并导出分区来源，操作步骤见[生成二进制分区](../scenes.md)。`Agent sets` 依次输出全速、降频、后台、休眠、复查、冷启动和后台调用的每帧均值。`World proxies` 记录目标半径和实际代理数的区间以及峰值空间块数。`World streaming` 记录工作线程数、等待请求峰值、构建行峰值和上限、隐藏构建总行数以及帧末仍在构建的帧数。结合 `World cache` 中的待完成数检查摄像机高速移动后的积压。见[验证数据](../highpass-p45.md)。
 
 ## 导出系统依赖
@@ -46,7 +48,7 @@
 
 基准吞吐不含录制编码成本。比较测试时固定分辨率、驱动、阴影后端、缓存状态和采样长度。切换模式后检查实际选中的算法和设备特性。
 
-先运行 `--list-scenes` 确认发现 Highpass、Greenreach 和 Traversal。`cargo test --locked -p citadel-studio -- --ignored --test-threads=1` 运行 10 项 GPU 集成测试，覆盖流送、密集可见性、GI、资源替换、VSM、引擎时钟和[训练场动作](../traversal.md)。
+先运行 `--list-scenes` 确认发现 Highpass、Greenreach 和 Traversal。`cargo test --locked -p citadel-studio -- --ignored --test-threads=1` 运行 GPU 集成测试，覆盖内存记账、帧号、流送、密集可见性、GI、资源替换、VSM、引擎时钟和[训练场动作](../traversal.md)。
 
 `--flicker-audit <目录>` 先采集场景定义的镜头，再用首个机位运行两个对照组。两组都以零时间步运行，预热 32 帧、采集 16 帧。`held_no_jitter` 关闭投影抖动，`held_jitter` 使用 8 帧 Halton 序列。查看同一机位的热图和连续两帧截图，区分静止采样噪声、边缘抖动与模拟运动。该指标没有运动补偿。
 

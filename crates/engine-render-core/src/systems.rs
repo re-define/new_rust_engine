@@ -297,7 +297,11 @@ impl RenderSystemGraph {
             let staging = &mut frame.transfer.staging;
             use Step::*;
             match &self.graph.tasks()[i] {
-                FeedbackReceive => scene.receive_feedback(slot, snapshot)?,
+                FeedbackReceive => {
+                    scene.receive_feedback(slot)?;
+                    frame.transfer.stats.feedback_frame_id =
+                        scene.frame_bufs[slot].feedback_frame_id;
+                }
                 AssetChanges => scene.poll_asset_changes(assets),
                 GeometryPool => {
                     scene.refresh_geometry_pool(config.page_budgets.geometry_idle_frames)
@@ -407,6 +411,12 @@ impl RenderSystemGraph {
                 },
             ));
         }
+        frame.gpu_scene.frame_bufs[slot].feedback_frame_id = Some(snapshot.time.frame_id);
+        frame.gpu_scene.record_memory(
+            snapshot.time.frame_id,
+            config.gpu_memory_budget_bytes,
+            frame.transfer,
+        );
         Ok((packet, report))
     }
 }

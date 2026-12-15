@@ -19,8 +19,8 @@ use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd, StagingRingBuffer,
     VulkanDevice,
 };
+use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
 use fixups::PageFlags;
-use gpu_allocator::MemoryLocation;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -255,6 +255,7 @@ impl GeometryStreamingSystem {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let root_pool_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::GeometryPool,
             "GeomRootPagePool_64KiB_GpuOnly",
             root_bytes,
             usage,
@@ -262,6 +263,7 @@ impl GeometryStreamingSystem {
         )?;
         let stream_pool_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::GeometryPool,
             "GeomStreamPagePool_128KiB_GpuOnly",
             stream_bytes,
             usage,
@@ -336,6 +338,7 @@ impl GeometryStreamingSystem {
         let allocate = |name: &str, data: &[u8]| {
             GpuBuffer::new(
                 Arc::clone(&self.device),
+                MemoryClass::Geometry,
                 &format!("{name}_{mesh_name}"),
                 data.len().max(16) as u64,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -372,6 +375,7 @@ impl GeometryStreamingSystem {
         ];
         let mut staging = GpuBuffer::new(
             Arc::clone(&self.device),
+            MemoryClass::Upload,
             "StageDagMetadata",
             uploads.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
             vk::BufferUsageFlags::TRANSFER_SRC,

@@ -698,6 +698,7 @@ impl EngineRuntime {
                 rt_ms: metrics.rt_ms,
                 rhi_ms: metrics.rhi.last_submit_ms,
                 gpu_profile: self.render_thread.gpu_profiler.latest(),
+                gpu_memory: metrics.gpu_memory,
                 phys_ms: self.last_physics_output.step_ms,
                 cpu_blocks_used: self.world.arena().used_blocks_count(),
                 cpu_blocks_total: self.world.arena().total_blocks(),

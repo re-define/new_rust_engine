@@ -3,6 +3,101 @@ use super::*;
 mod ndag;
 
 #[test]
+#[ignore = "requires Vulkan and Highpass assets"]
+fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> Result<()> {
+    use engine_render_core::{RenderOptions, ShadowMode};
+    use engine_runtime::{MemoryClass, MemoryPressure};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
+    let run = packages::StudioRun {
+        size: [641, 359],
+        npcs: 4,
+        render: RenderOptions {
+            shadow: ShadowMode::Vsm,
+            ..Default::default()
+        },
+    };
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    engine.synchronous_streaming = true;
+    let cel = clock.publish_daylight(
+        &mut engine.world,
+        engine.hour_override,
+        false,
+        FrameInput::WARMUP,
+    );
+    let cam = make_camera(
+        scene.camera(),
+        scene.sample_camera(0.),
+        run.size,
+        run.size,
+        &cel,
+        [0.; 2],
+    );
+    let first = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, cel.phase)?;
+    let base = first.metrics.gpu_memory;
+    assert_eq!(base.frame_id, first.time.frame_id);
+    assert_eq!(first.metrics.frame_id, base.frame_id);
+    assert_eq!(first.metrics.rhi.frame_index, base.frame_id);
+    assert_eq!(first.metrics.gpu_stream.feedback_frame_id, None);
+    assert_eq!(base.heaps_frame_id, base.frame_id);
+    assert!(base.heaps.heap_bytes > 0);
+    let readback = base.allocations.usage(MemoryClass::Readback);
+    let pool = base.allocations.usage(MemoryClass::GeometryPool);
+    assert!(pool.bytes > 0 && readback.bytes > 0);
+    assert!(base.allocations.usage(MemoryClass::Transient).bytes > 0);
+    assert!(first.metrics.rdg.transient_heap_saved_bytes > 0);
+
+    // A deliberately tiny target must only change the diagnostic state.
+    engine.render_config.gpu_memory_budget_bytes = 1;
+    engine.render_config.capture_visibility = true;
+    let capture = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, cel.phase)?;
+    let tagged = capture.metrics.gpu_memory;
+    let extra = tagged.allocations.usage(MemoryClass::Readback);
+    assert_eq!(tagged.pressure, MemoryPressure::Critical);
+    assert_eq!(capture.metrics.gpu_stream.feedback_frame_id, None);
+    assert_eq!(tagged.heaps_frame_id, base.heaps_frame_id);
+    assert_eq!(tagged.allocations.usage(MemoryClass::GeometryPool), pool);
+    assert_eq!(extra.allocations, readback.allocations + 1);
+    assert!(extra.bytes >= readback.bytes + 641 * 359 * 8);
+    assert_eq!(
+        capture.metrics.visibility.as_ref().unwrap().len(),
+        641 * 359
+    );
+    engine.render_config.capture_visibility = false;
+    engine.render_config.gpu_memory_budget_bytes = 0;
+    for _ in 0..29 {
+        let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, cel.phase)?;
+        assert_eq!(out.metrics.gpu_memory.frame_id + 1, out.time.frame_id);
+    }
+    engine.flush_gpu()?;
+    let latest = engine.render_thread.latest_metrics().gpu_memory;
+    assert_eq!(latest.frame_id, engine.frame_time().frame_id);
+    assert_eq!(
+        engine
+            .render_thread
+            .latest_metrics()
+            .gpu_stream
+            .feedback_frame_id,
+        Some(latest.frame_id - 2)
+    );
+    assert_eq!(latest.heaps_frame_id, base.frame_id + 30);
+    assert_eq!(latest.local_budget_bytes, 0);
+    assert!(latest.staging_used_bytes <= latest.staging_capacity_bytes);
+    let current = latest.allocations.usage(MemoryClass::Readback);
+    assert_eq!(current.bytes, readback.bytes);
+    assert!(current.peak_bytes >= extra.bytes);
+    assert_eq!(latest.allocations.usage(MemoryClass::GeometryPool), pool);
+    let inventory = engine.render_thread.allocation_report()?;
+    assert_eq!(inventory.stats.allocation_failures, 0);
+    assert_eq!(inventory.stats.release_failures, 0);
+    assert_eq!(
+        inventory.stats.usage(MemoryClass::Readback).bytes,
+        readback.bytes
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Vulkan and the highpass scene assets"]
 fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
     use engine_render_core::{DenoiseMode, ParticleMode, RenderOptions};

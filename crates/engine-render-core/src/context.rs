@@ -105,6 +105,8 @@ pub struct RenderConfig {
     pub capture_graph: bool,
     /// Include raw visibility words in synchronous frame readback for culling audits.
     pub capture_visibility: bool,
+    /// Optional diagnostic threshold on live device-local bytes. Zero disables it.
+    pub gpu_memory_budget_bytes: u64,
     pub page_budgets: crate::PageBudgets,
     pub denoise_mode: DenoiseMode,
     pub enable_taa: bool,
@@ -142,6 +144,7 @@ impl Default for RenderConfig {
             capture_graph: false,
             capture_visibility: false,
             options: Default::default(),
+            gpu_memory_budget_bytes: 0,
             page_budgets: crate::PageBudgets::default(),
             denoise_mode: DenoiseMode::RelaxAtrous,
             enable_taa: true,
@@ -189,10 +192,11 @@ impl RenderContext<'_> {
             Entry::Vacant(e) => (
                 e.insert(engine_rhi_vulkan::GpuBuffer::new(
                     self.gpu_scene.device.clone(),
+                    engine_rhi_vulkan::MemoryClass::Compute,
                     name,
                     bytes,
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-                    gpu_allocator::MemoryLocation::GpuOnly,
+                    engine_rhi_vulkan::MemoryLocation::GpuOnly,
                 )?),
                 true,
             ),

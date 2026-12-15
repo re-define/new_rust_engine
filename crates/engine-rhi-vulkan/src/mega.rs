@@ -1,9 +1,9 @@
 //! VK_NV_cluster_acceleration_structure revision 4. ash 0.38 predates the NV
 //! commands. Only this module mirrors the additional Vulkan ABI.
 use crate::{GpuBuffer, VulkanDevice, vk};
+use crate::{MemoryClass, MemoryLocation};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
-use gpu_allocator::MemoryLocation;
 use std::{
     ffi::{CStr, c_void},
     sync::Arc,
@@ -287,6 +287,7 @@ fn align(a: u64, n: u64) -> u64 {
 fn storage(d: &Arc<VulkanDevice>, bytes: u64, name: &str, alignment: u64) -> Result<GpuBuffer> {
     GpuBuffer::new(
         d.clone(),
+        MemoryClass::RayTracing,
         name,
         bytes + alignment,
         vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
@@ -297,6 +298,7 @@ fn storage(d: &Arc<VulkanDevice>, bytes: u64, name: &str, alignment: u64) -> Res
 fn upload<T: Pod>(d: &Arc<VulkanDevice>, name: &str, items: &[T]) -> Result<GpuBuffer> {
     let mut b = GpuBuffer::new(
         d.clone(),
+        MemoryClass::RayTracing,
         name,
         std::mem::size_of_val(items) as u64,
         vk::BufferUsageFlags::STORAGE_BUFFER
@@ -667,6 +669,7 @@ impl RayTopLevel {
             let capacity = items.len().max(1).next_power_of_two();
             let input = GpuBuffer::new(
                 d.clone(),
+                MemoryClass::RayTracing,
                 "TLAS instances",
                 (capacity * size_of::<RayInstance>()) as u64,
                 vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
@@ -798,6 +801,7 @@ mod tests {
         std::fs::remove_file(&spv)?;
         let output = GpuBuffer::new(
             device.clone(),
+            MemoryClass::Readback,
             "RayHits",
             12,
             vk::BufferUsageFlags::STORAGE_BUFFER,

@@ -1,6 +1,6 @@
+use crate::memory::DeviceMemory;
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
-use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
@@ -30,7 +30,7 @@ pub struct VulkanDevice {
     pub graphics_queue_lock: Mutex<()>,
     pub compute_queue_lock: Mutex<()>,
     pub transfer_queue_lock: Mutex<()>,
-    pub allocator: Mutex<Option<Allocator>>,
+    pub(crate) memory: DeviceMemory,
     pub graphics_timeline: vk::Semaphore,
     pub compute_timeline: vk::Semaphore,
     pub transfer_timeline: vk::Semaphore,
@@ -271,15 +271,7 @@ impl VulkanDevice {
         let compute_queue = unsafe { device.get_device_queue(compute, 0) };
         let transfer_queue = unsafe { device.get_device_queue(transfer, 0) };
 
-        let allocator = Allocator::new(&AllocatorCreateDesc {
-            instance: instance.clone(),
-            device: device.clone(),
-            physical_device,
-            debug_settings: Default::default(),
-            buffer_device_address: true,
-            allocation_sizes: Default::default(),
-        })
-        .map_err(|e| anyhow::anyhow!("gpu-allocator init failed: {e}"))?;
+        let memory = DeviceMemory::new(&instance, &device, physical_device, &available_exts)?;
 
         let create_timeline = || -> Result<vk::Semaphore> {
             let mut type_info = vk::SemaphoreTypeCreateInfo::default()
@@ -310,7 +302,7 @@ impl VulkanDevice {
             graphics_queue_lock: Mutex::new(()),
             compute_queue_lock: Mutex::new(()),
             transfer_queue_lock: Mutex::new(()),
-            allocator: Mutex::new(Some(allocator)),
+            memory,
             graphics_timeline,
             compute_timeline,
             transfer_timeline,
@@ -452,7 +444,7 @@ impl Drop for VulkanDevice {
     fn drop(&mut self) {
         let _ = unsafe { self.device.device_wait_idle() };
         // Drop gpu-allocator before destroying VkDevice.
-        let _ = self.allocator.lock().unwrap().take();
+        self.memory.shutdown();
         unsafe {
             self.device.destroy_semaphore(self.graphics_timeline, None);
             self.device.destroy_semaphore(self.compute_timeline, None);

@@ -28,7 +28,8 @@ pub use context::{
 pub use engine_core::system_graph::SystemSpec;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
-    FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout, RenderPipelines,
+    FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout, MemoryPressure,
+    RenderMemoryStats, RenderPipelines,
 };
 pub use layout::cluster_args;
 pub use paging::PageBudgets;

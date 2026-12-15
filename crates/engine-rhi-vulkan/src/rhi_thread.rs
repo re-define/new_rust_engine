@@ -18,6 +18,8 @@ use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RhiStats {
+    /// Packet associated with this sample. Valid after the first submission.
+    pub frame_index: u64,
     pub last_submit_ms: f32,
     pub total_frames_submitted: u64,
     pub secondary_cmdbufs_executed: u32,
@@ -811,6 +813,7 @@ fn rhi_thread_loop(
                     }
 
                     let stats = RhiStats {
+                        frame_index,
                         last_submit_ms: t0.elapsed().as_secs_f32() * 1000.0,
                         total_frames_submitted: total_submitted,
                         secondary_cmdbufs_executed: secondary_executed,
@@ -855,7 +858,7 @@ mod tests {
         StagingCopyCmd, WorkerCommandPools,
     };
     use crate::resources::{GpuBuffer, GpuImage, StagingRingBuffer};
-    use gpu_allocator::MemoryLocation;
+    use crate::{MemoryClass, MemoryLocation};
 
     #[test]
     fn vulkan_m1_secondary_cmdbuf_and_transfer_on_rhi_thread() {
@@ -871,6 +874,7 @@ mod tests {
         let mut staging = StagingRingBuffer::new(Arc::clone(&device), 1024 * 1024).unwrap();
         let dst_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Compute,
             "test-vpage-dst",
             65536,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -883,6 +887,7 @@ mod tests {
         // Test Dynamic Rendering + Worker Secondary Command Buffer + CopyImageToBuffer readback
         let img = GpuImage::new_2d(
             Arc::clone(&device),
+            MemoryClass::Target,
             "m1-offscreen",
             64,
             64,
@@ -894,6 +899,7 @@ mod tests {
         .unwrap();
         let readback = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Readback,
             "m1-readback",
             64 * 64 * 4,
             vk::BufferUsageFlags::TRANSFER_DST,
@@ -1073,6 +1079,7 @@ mod tests {
         rhi.flush().expect("flush all pipelined frames");
         assert!(device.completed_graphics_timeline().unwrap() >= last_tl);
         assert_eq!(rhi.latest_stats().total_frames_submitted, 10);
+        assert_eq!(rhi.latest_stats().frame_index, 10);
         let frames = rhi.gpu_profiler.drain();
         assert_eq!(
             frames.iter().map(|f| f.frame_index).collect::<Vec<_>>(),

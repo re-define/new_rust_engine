@@ -57,8 +57,10 @@ pub(super) fn run(
         .as_ref()
         .context("missing render system capture")?;
     ensure!(
-        render.frame_index == engine.frame_time().frame_id,
-        "world and render captures differ"
+        render.frame_index == engine.frame_time().frame_id
+            && render.frame_index == out.metrics.frame_id
+            && render.frame_index == out.metrics.gpu_memory.frame_id,
+        "world, render and memory captures differ"
     );
     let frame = profiler
         .drain()
@@ -112,6 +114,8 @@ pub(super) fn run(
     let mut render_json = serde_json::to_value(render)?;
     render_json["metadata"] = metadata;
     render_json["rhi"] = Value::Array(rhi);
+    render_json["memory"] =
+        crate::memory_report::graph(&out.metrics, &engine.render_thread.allocation_report()?);
     fs::write(
         dir.join("world.json"),
         serde_json::to_vec_pretty(&world_json)?,

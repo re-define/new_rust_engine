@@ -39,12 +39,8 @@ impl VisEncoding {
 
 impl GpuSceneCache {
     /// The render thread already waited for the retired slot's timeline value.
-    pub(crate) fn receive_feedback(
-        &mut self,
-        slot: usize,
-        snapshot: &RenderSnapshot,
-    ) -> Result<()> {
-        if snapshot.time.frame_id >= MAX_FRAMES_IN_FLIGHT as u64 {
+    pub(crate) fn receive_feedback(&mut self, slot: usize) -> Result<()> {
+        if self.frame_bufs[slot].feedback_frame_id.is_some() {
             if let Ok(bytes) = self.frame_bufs[slot].feedback_readback_buf.read_mapped()
                 && bytes.len() >= std::mem::size_of::<GpuFeedbackPacket>()
             {

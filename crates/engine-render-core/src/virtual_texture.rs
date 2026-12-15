@@ -33,7 +33,7 @@ use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, PageLease, StagingCopyCmd,
     StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer, VulkanDevice,
 };
-use gpu_allocator::MemoryLocation;
+use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -140,6 +140,7 @@ impl SvtPhysicalPool {
         let capacity = tiles_per_row * tiles_per_row;
         let atlas = GpuImage::new_2d(
             Arc::clone(device),
+            MemoryClass::TexturePool,
             name,
             dim,
             dim,
@@ -371,6 +372,7 @@ impl VirtualTextureSystem {
             (Self::MAX_VIRTUAL_TEXTURES * std::mem::size_of::<GpuVtDescriptor>()) as u64;
         let vt_table_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::Texture,
             "VirtualTextureDescTable_GpuOnly",
             table_bytes,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -379,6 +381,7 @@ impl VirtualTextureSystem {
         let pt_bytes = (Self::SVT_PAGE_TABLE_CAPACITY * std::mem::size_of::<u32>()) as u64;
         let svt_page_table_buf = GpuBuffer::new(
             Arc::clone(&device),
+            MemoryClass::TexturePool,
             "SvtPageTable_GpuOnly",
             pt_bytes,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -691,6 +694,7 @@ impl VirtualTextureSystem {
         let mip_levels = compressed.mips.len().max(1) as u32;
         let img = GpuImage::new_2d(
             Arc::clone(&self.device),
+            MemoryClass::Texture,
             &tex.name,
             compressed.width,
             compressed.height,
@@ -1163,6 +1167,7 @@ fn create_1x1_placeholder(
 ) -> Result<(GpuImage, u32)> {
     let mut stage = GpuBuffer::new(
         Arc::clone(device),
+        MemoryClass::Upload,
         "Stage1x1",
         16,
         vk::BufferUsageFlags::TRANSFER_SRC,
@@ -1171,6 +1176,7 @@ fn create_1x1_placeholder(
     stage.write_mapped(0, &rgba)?;
     let img = GpuImage::new_2d(
         Arc::clone(device),
+        MemoryClass::Texture,
         name,
         1,
         1,

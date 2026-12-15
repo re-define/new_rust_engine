@@ -82,6 +82,8 @@
 
 ## GPU 资源的创建和复用
 
+渲染图编译成功后，[MemoryMonitor](../../crates/engine-render-core/src/gpu_scene/memory.rs)在 CPU 上采样。`GpuSceneCache::memory_stats()` 可读出最近一次结果。`RenderConfig.gpu_memory_budget_bytes` 仅用于观测超线，页安装量、缓存寿命和阴影任务上限仍由 `PageBudgets` 管理。`GpuStreamStats.feedback_frame_id` 记录回读数据来自哪个帧槽提交。见[分类、压力和帧号](../gpu-memory.md)。
+
 [GPU 场景缓存](../../crates/engine-render-core/src/gpu_scene.rs)负责组合资源，按生命周期读下面三个入口。
 
 | 资源 | 修改入口 | 需要保持的条件 |

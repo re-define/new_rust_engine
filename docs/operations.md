@@ -49,6 +49,8 @@ $render.rhi | Select-Object index,queue,family,valid_bits,duration_ms
 
 ## 流送和资源
 
+先用 `--benchmark 300 --gpu-memory-report target/memory.csv` 区分三种情况。`geom_resident_bytes` 增长表示更多几何槽被使用，`local_bytes` 增长表示设备本地申请增加，`block_capacity_bytes` 增长表示分配器保留了更多块。若只看到驱动用量变化，先核对 `heap_sample_frame`。见[统计口径与核账流程](gpu-memory.md)。
+
 ```powershell
 & $studio --scene greenreach --cook-cells "$out/cells"
 & $studio --scene "$out/cells" --width 641 --height 359 --shadows vsm --benchmark 300
@@ -124,5 +126,5 @@ Import-Csv "$out/isolated.csv" | Where-Object { $_.pass -eq 'VisibilityGeometryP
 ## 测试边界
 
 - [开发检查](../CONTRIBUTING.md)覆盖格式、构建、Clippy、默认测试和 Vulkan 验证层。默认测试也有设备依赖。
-- `cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture` 显式运行 7 个 [Studio 集成测试](../apps/citadel-studio/src/capture/tests.rs)，包括降噪、高空升降、大实例数、Highpass 往返、热替换、VSM 缓存身份和限额重试。
+- `cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture` 显式运行 [Studio 集成测试](../apps/citadel-studio/src/capture/tests.rs)，覆盖内存与帧号、降噪、世界流送、动作、密集场景、剔除、热替换和 VSM 限额重试等路径。
 - 限额重试专门触发超限，日志中允许出现根级重试。正常巡游应独立检查 `overflow_frames`、`dropped`、验证层错误与未清空请求。少数稳定镜头不能替代运动序列、低显存和其他厂商设备验证。

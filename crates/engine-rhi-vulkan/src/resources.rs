@@ -1,10 +1,7 @@
 use crate::device::VulkanDevice;
+use crate::{MemoryClass, MemoryLocation, memory::DeviceAllocation};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
-use gpu_allocator::{
-    MemoryLocation,
-    vulkan::{Allocation, AllocationCreateDesc, AllocationScheme},
-};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
@@ -15,13 +12,14 @@ pub struct GpuBuffer {
     pub handle: vk::Buffer,
     pub size: u64,
     pub device_address: u64,
-    pub allocation: Option<Allocation>,
+    allocation: Option<DeviceAllocation>,
     pub device: Arc<VulkanDevice>,
 }
 
 impl GpuBuffer {
     pub fn new(
         device: Arc<VulkanDevice>,
+        class: MemoryClass,
         name: &str,
         size: u64,
         usage: vk::BufferUsageFlags,
@@ -63,36 +61,31 @@ impl GpuBuffer {
             .with_context(|| format!("create VkBuffer '{name}' ({size} B)"))?;
         let reqs = unsafe { device.device.get_buffer_memory_requirements(handle) };
 
-        let allocation = device
-            .allocator
-            .lock()
-            .unwrap()
-            .as_mut()
-            .context("allocator dropped")?
-            .allocate(&AllocationCreateDesc {
-                name,
-                requirements: reqs,
-                location,
-                linear: true,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .map_err(|e| anyhow::anyhow!("gpu-allocator buffer '{name}' failed: {e}"))?;
-
-        unsafe {
-            device
-                .device
-                .bind_buffer_memory(handle, allocation.memory(), allocation.offset())?;
-        }
-        let addr_info = vk::BufferDeviceAddressInfo::default().buffer(handle);
-        let device_address = unsafe { device.device.get_buffer_device_address(&addr_info) };
-
-        Ok(Self {
+        let mut buffer = Self {
             handle,
             size,
-            device_address,
-            allocation: Some(allocation),
+            device_address: 0,
+            allocation: None,
             device,
-        })
+        };
+        let alloc = buffer
+            .allocation
+            .insert(buffer.device.allocate(class, name, reqs, location, true)?)
+            .raw();
+        unsafe {
+            buffer
+                .device
+                .device
+                .bind_buffer_memory(handle, alloc.memory(), alloc.offset())
+                .with_context(|| format!("bind VkBuffer '{name}'"))?;
+            let addr = vk::BufferDeviceAddressInfo::default().buffer(handle);
+            buffer.device_address = buffer.device.device.get_buffer_device_address(&addr);
+        }
+        Ok(buffer)
+    }
+
+    pub fn memory_class(&self) -> MemoryClass {
+        self.allocation.as_ref().expect("bound buffer").class()
     }
 
     pub fn write_mapped(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
@@ -115,6 +108,7 @@ impl GpuBuffer {
         // Vulkan memory requirements may pad the allocation past VkBuffer::size,
         // e.g. visibility readback at an odd viewport width and height.
         alloc
+            .raw()
             .mapped_slice()
             .context("buffer is not host-mapped")?
             .get(..self.size as usize)
@@ -124,11 +118,6 @@ impl GpuBuffer {
 
 impl Drop for GpuBuffer {
     fn drop(&mut self) {
-        if let Some(alloc) = self.allocation.take()
-            && let Some(allocator) = self.device.allocator.lock().unwrap().as_mut()
-        {
-            let _ = allocator.free(alloc);
-        }
         unsafe {
             self.device.device.destroy_buffer(self.handle, None);
         }
@@ -507,6 +496,7 @@ impl StagingRingBuffer {
     pub fn new(device: Arc<VulkanDevice>, capacity_bytes: u64) -> Result<Self> {
         let buffer = GpuBuffer::new(
             device,
+            MemoryClass::Upload,
             "StagingRingBuffer",
             capacity_bytes,
             vk::BufferUsageFlags::TRANSFER_SRC,
@@ -597,25 +587,53 @@ impl PageLease {
     }
 }
 
+/// Counts timeline records. A single record can own many allocations.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeletionStats {
+    pub pending: usize,
+    pub drained_total: u64,
+}
+
+#[derive(Default)]
+struct Deletions {
+    items: Vec<(u64, Box<dyn Send + 'static>)>,
+    drained_total: u64,
+}
+
 /// Timeline-gated deferred deletion queue owned by the RHI Thread.
 /// Prevents GPU use-after-free when destroying buffers, images, or pipelines.
 #[derive(Default)]
 pub struct DeferredDeletionQueue {
-    items: Mutex<Vec<(u64, Box<dyn Send + 'static>)>>,
+    queue: Mutex<Deletions>,
 }
 
 impl DeferredDeletionQueue {
     pub fn push<T: Send + 'static>(&self, retire_timeline: u64, resource: T) {
-        self.items
+        self.queue
             .lock()
             .unwrap()
+            .items
             .push((retire_timeline, Box::new(resource)));
     }
 
+    pub fn stats(&self) -> DeletionStats {
+        let queue = self.queue.lock().unwrap();
+        DeletionStats {
+            pending: queue.items.len(),
+            drained_total: queue.drained_total,
+        }
+    }
+
     pub fn collect(&self, completed_timeline: u64) -> usize {
-        let mut guard = self.items.lock().unwrap();
-        let before = guard.len();
-        guard.retain(|(tl, _)| *tl > completed_timeline);
-        before - guard.len()
+        // Dropping a resource may acquire the device allocator lock or queue
+        // another retirement. Release the queue lock before running destructors.
+        let mut queue = self.queue.lock().unwrap();
+        let retired: Vec<_> = queue
+            .items
+            .extract_if(.., |(tl, _)| *tl <= completed_timeline)
+            .collect();
+        queue.drained_total += retired.len() as u64;
+        drop(queue);
+        retired.len()
     }
 }
