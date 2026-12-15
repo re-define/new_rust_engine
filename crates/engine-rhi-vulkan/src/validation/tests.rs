@@ -162,3 +162,60 @@ fn declared_alias_must_match_bound_bytes_and_view() {
     );
     assert_eq!(v.stats().faults, 2);
 }
+
+#[test]
+fn compressed_edge_mips_and_tightly_packed_regions_fit_the_actual_image() -> Result<()> {
+    let size = |width, height| vk::Extent3D {
+        width,
+        height,
+        depth: 1,
+    };
+    let bc = ImageInfo::new(vk::Format::BC7_SRGB_BLOCK, size(11, 10), 4);
+    assert_eq!(bc.bytes(0, [0; 3], size(11, 10))?, 144);
+    assert_eq!(bc.bytes(0, [8, 8, 0], size(3, 2))?, 16);
+    assert_eq!(bc.bytes(3, [0; 3], size(1, 1))?, 16);
+    assert!(bc.bytes(0, [3, 0, 0], size(8, 4)).is_err());
+    assert!(bc.bytes(0, [4, 0, 0], size(5, 4)).is_err());
+    assert!(bc.bytes(1, [0; 3], size(8, 4)).is_err());
+    assert!(bc.bytes(4, [0; 3], size(1, 1)).is_err());
+    let rgba = ImageInfo::new(vk::Format::R8G8B8A8_UNORM, size(16, 8), 1);
+    assert_eq!(rgba.bytes(0, [2, 3, 0], size(12, 5))?, 240);
+    assert!(rgba.bytes(0, [-1, 0, 0], size(1, 1)).is_err());
+    Ok(())
+}
+
+#[test]
+fn rejected_image_dma_is_reported_without_reserving_a_timeline() -> Result<()> {
+    let v = fixture();
+    image_fixture(&v);
+    let extent = vk::Extent3D {
+        width: 8,
+        height: 8,
+        depth: 1,
+    };
+    {
+        let mut registry = v.0.as_ref().unwrap().lock().unwrap();
+        let id = registry.current[&Key::Image(7)];
+        registry.live.get_mut(&id).unwrap().image =
+            Some(ImageInfo::new(vk::Format::BC5_UNORM_BLOCK, extent, 1));
+    }
+    let mut p = packet(frame(&v));
+    p.image_copies.push(crate::StagingImageCopyCmd {
+        src_buffer: vk::Buffer::from_raw(2),
+        dst_image: vk::Image::from_raw(7),
+        mip_levels: 1,
+        old_layout: vk::ImageLayout::UNDEFINED,
+        regions: vec![crate::StagingImageRegion {
+            buffer_offset: 976,
+            mip_level: 0,
+            dst_offset: [0; 3],
+            extent,
+        }],
+    });
+    let timeline = AtomicU64::new(9);
+    assert!(v.reserve(&mut p, &timeline).is_err());
+    assert_eq!(timeline.load(Ordering::Relaxed), 9);
+    assert_eq!((v.stats().faults, v.stats().submissions), (1, 0));
+    assert!(v.finish().unwrap_err().to_string().contains("ImageCopy"));
+    Ok(())
+}

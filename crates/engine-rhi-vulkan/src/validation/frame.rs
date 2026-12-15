@@ -1,4 +1,4 @@
-use super::{Access, Key, Registry, ResourceValidation};
+use super::{Access, ImageInfo, Key, Registry, ResourceValidation};
 use crate::{CompiledPassSubmit, RhiFramePacket};
 use anyhow::{Context, Result, ensure};
 use ash::vk::{self, Handle};
@@ -57,26 +57,43 @@ impl ResourceValidation {
         }))
     }
     pub(crate) fn reserve(&self, packet: &mut RhiFramePacket, timeline: &AtomicU64) -> Result<u64> {
-        if !self.enabled() {
+        let Some(registry) = &self.0 else {
             return Ok(timeline.fetch_add(1, Ordering::AcqRel) + 1);
-        }
+        };
         let mut frame = packet
             .resources
             .take()
             .or_else(|| self.frame(packet.frame_index, vk::DescriptorSet::null()))
             .unwrap();
-        ensure!(
-            Arc::ptr_eq(self.0.as_ref().unwrap(), &frame.registry)
-                && frame.frame == packet.frame_index,
-            "resource manifest belongs to a different device or frame"
-        );
-        frame.inspect_commands(packet)?;
-        let signal = frame.commit(timeline)?;
+        let result = if Arc::ptr_eq(registry, &frame.registry) && frame.frame == packet.frame_index
+        {
+            frame
+                .inspect_commands(packet)
+                .and_then(|_| frame.commit(timeline))
+        } else {
+            Err(anyhow::anyhow!(
+                "resource manifest belongs to a different device or frame"
+            ))
+        };
         packet.resources = Some(frame);
-        Ok(signal)
+        result.inspect_err(|e| registry.lock().unwrap().reject(packet.frame_index, e))
     }
 }
 impl ResourceFrame {
+    /// Keep rejected graph/submit checks in the report even if no signal was reserved.
+    pub fn record_rejection(&self, error: &anyhow::Error) {
+        self.registry.lock().unwrap().reject(self.frame, error);
+    }
+    fn image_info(&self, image: vk::Image) -> Result<ImageInfo> {
+        let id = self.expected[&Key::Image(image.as_raw())];
+        self.registry
+            .lock()
+            .unwrap()
+            .live
+            .get(&id)
+            .and_then(|v| v.image)
+            .with_context(|| format!("image #{id} missing copy layout"))
+    }
     pub fn import_buffer(&mut self, buffer: vk::Buffer) {
         let k = Key::Buffer(buffer.as_raw());
         let r = self.registry.lock().unwrap();
@@ -301,6 +318,11 @@ impl ResourceFrame {
             };
             let site = ResourceSite::new("Uploads", "ImageCopy", queue);
             self.image(c.dst_image, site, true)?;
+            let layout = self.image_info(c.dst_image)?;
+            ensure!(
+                c.mip_levels <= layout.mips && !c.regions.is_empty(),
+                "{site:?}: invalid mip range or empty upload"
+            );
             for region in &c.regions {
                 ensure!(
                     region.mip_level < c.mip_levels,
@@ -310,7 +332,9 @@ impl ResourceFrame {
                 self.range(
                     Key::Buffer(c.src_buffer.as_raw()),
                     region.buffer_offset,
-                    1,
+                    layout
+                        .bytes(region.mip_level, region.dst_offset, region.extent)
+                        .with_context(|| format!("{site:?} uploading {:?}", c.dst_image))?,
                     site,
                     false,
                 )?;
@@ -354,10 +378,12 @@ impl ResourceFrame {
                         name,
                         src_image,
                         dst_buffer,
+                        extent,
                         ..
                     } => {
                         self.image(*src_image, site(name), false)?;
-                        self.buffer(*dst_buffer, site(name), true)?;
+                        let bytes = self.image_info(*src_image)?.bytes(0, [0; 3], *extent)?;
+                        self.range(Key::Buffer(dst_buffer.as_raw()), 0, bytes, site(name), true)?;
                     }
                     CopyBuffer {
                         name,

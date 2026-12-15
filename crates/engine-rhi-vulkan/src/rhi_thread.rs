@@ -324,7 +324,9 @@ fn rhi_thread_loop(
                 let slot = (frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
                 let res = (|| -> Result<RhiStats> {
                     if let Some(resources) = &packet.resources {
-                        resources.before_execute(target_tl)?;
+                        resources
+                            .before_execute(target_tl)
+                            .inspect_err(|err| resources.record_rejection(err))?;
                     }
                     // Wait ONLY for this frame slot's previous execution (Frame N - MAX_FRAMES_IN_FLIGHT),
                     // NEVER blocking on Frame N - 1 which is currently executing on the GPU!

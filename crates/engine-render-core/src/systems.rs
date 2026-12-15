@@ -413,7 +413,10 @@ impl RenderSystemGraph {
                 resources.image_slot(targets.bloom_pyramid.handle, 0, targets.slots.bloom_s[mip]);
                 resources.image_slot(targets.bloom_pyramid.handle, 1, targets.slots.bloom_u[mip]);
             }
-            frame.gpu_scene.declare_resources(resources)?;
+            frame
+                .gpu_scene
+                .declare_resources(resources)
+                .inspect_err(|err| resources.record_rejection(err))?;
         }
         let _compile = trace.span("Render", "CompileGPU");
         let (mut packet, report) = gpu.compile(snapshot.time.frame_id, copies)?;

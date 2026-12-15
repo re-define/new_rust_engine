@@ -701,7 +701,11 @@ impl GpuSystemGraph {
         transfer_copies: Vec<StagingCopyCmd>,
     ) -> anyhow::Result<(RhiFramePacket, RdgCompileReport)> {
         let plan = self.schedule()?;
-        self.manifest(&plan)?;
+        self.manifest(&plan).inspect_err(|err| {
+            if let Some(frame) = &self.resources {
+                frame.record_rejection(err);
+            }
+        })?;
         let graph = self
             .capture
             .take()

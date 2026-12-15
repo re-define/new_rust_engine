@@ -1,7 +1,9 @@
 //! Optional device-local lifetime ledger. IDs are monotonically allocated
 //! generations. A recycled Vulkan handle or descriptor never inherits an ID.
 mod frame;
+mod images;
 pub use frame::{ResourceFrame, ResourceSite};
+use images::ImageInfo;
 #[cfg(test)]
 mod tests;
 use anyhow::{Result, ensure};
@@ -57,6 +59,8 @@ struct Record {
     offset: u64,
     bytes: u64,
     shared_image: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<ImageInfo>,
     device_address: u64,
     first_write: Option<Access>,
     last_read: Option<Access>,
@@ -90,6 +94,13 @@ impl Registry {
         if self.errors.len() < 32 {
             eprintln!("[resource validation] {msg}");
             self.errors.push(msg);
+        }
+    }
+    fn reject(&mut self, frame: u64, e: &anyhow::Error) {
+        // Error propagation through later validation gates must not count
+        // the same failed frame or shadow the original resource violation.
+        if self.faults == 0 {
+            self.fault(format!("frame {frame} rejected: {e:#}"));
         }
     }
     fn check(&self) -> Result<()> {
@@ -138,6 +149,7 @@ impl Registry {
                 offset,
                 bytes,
                 shared_image: false,
+                image: None,
                 device_address: address,
                 first_write: None,
                 last_read: None,
@@ -283,6 +295,7 @@ impl ResourceValidation {
             let id = r.create(key, name, Some(allocation), offset, bytes, 0);
             if let Some(record) = r.live.get_mut(&id) {
                 record.shared_image = image.transient_heap().is_some();
+                record.image = Some(ImageInfo::new(image.format, image.extent, image.mip_levels));
             }
             r.create(Key::View(image.view.as_raw()), name, Some(id), 0, 0, 0);
         }
