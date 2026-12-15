@@ -317,6 +317,7 @@ impl RenderSystemGraph {
                     &scene.last_geom_page_used_bits,
                     current,
                     config.page_budgets,
+                    snapshot.time.frame_id,
                 ),
                 ViewUniforms => {
                     scene.write_view(slot, snapshot, config, config.enable_shadows && !rays)?

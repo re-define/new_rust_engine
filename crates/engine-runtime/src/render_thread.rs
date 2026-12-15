@@ -11,7 +11,6 @@ use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT, RhiStats, RhiThread, VulkanDevice,
     VulkanSwapchain, WorkerCommandPools,
 };
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -76,11 +75,13 @@ impl RenderThread {
         device: Arc<VulkanDevice>,
         assets: Arc<AssetRegistry>,
         workers: Arc<WorkerPool>,
-        [width, height]: [u32; 2],
-        make_pipeline: fn() -> RenderSystemGraph,
+        cfg: &crate::EngineConfig,
         swapchain: Option<VulkanSwapchain>,
-        dag_cache_dir: Option<PathBuf>,
+        io: engine_jobs::io::IoPool,
     ) -> Result<Self> {
+        let (width, height) = (cfg.width, cfg.height);
+        let make_pipeline = cfg.pipeline;
+        let dag_cache_dir = cfg.dag_cache_dir.clone();
         let device_name = device.device_name.clone();
         let render_device = Arc::clone(&device);
         let has_swapchain = swapchain.is_some();
@@ -112,6 +113,7 @@ impl RenderThread {
                         width,
                         height,
                         dag_cache_dir,
+                        &io,
                     )?;
                     let transfer = GpuTransferStaging::new(Arc::clone(&device))?;
                     let rhi = RhiThread::spawn(

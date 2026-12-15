@@ -390,6 +390,19 @@ pub(super) fn run_benchmark(
         );
     }
     crate::memory_report::summary(&last.gpu_memory);
+    for (lane, stats) in engine.io.stats() {
+        println!(
+            "IO {lane} | submitted={} ready={} failed={} cancelled={} backpressure={} outstanding={} bytes={} reserved={}",
+            stats.submitted,
+            stats.completed,
+            stats.failed,
+            stats.cancelled,
+            stats.rejected,
+            stats.outstanding,
+            stats.bytes_read,
+            stats.reserved_bytes
+        );
+    }
     let n = frames.max(1) as f64;
     println!(
         "Geometry feedback shadow_only={shadow_requests} shadow_installs={shadow_installs} prefetched={prefetched} failed_probes={probe_failures} vt_failed_probes={vt_probe_failures}"

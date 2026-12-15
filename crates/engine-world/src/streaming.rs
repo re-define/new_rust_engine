@@ -3,8 +3,10 @@
 //! near chunks activate full Mover, UAF animation, and Rapier3D physics.
 
 mod cell;
+mod queue;
 use crate::world::EntitySpawnDesc;
 use glam::{DVec3, IVec3};
+pub(crate) use queue::StreamQueue;
 
 /// Horizontal chunk ownership for both scene authoring and live migration.
 pub fn chunk_coord(position: DVec3, chunk_size_m: f32) -> IVec3 {
@@ -233,8 +235,7 @@ impl StreamSources {
 }
 
 use anyhow::{Context, Result, ensure};
-use crossbeam_channel::{Receiver, Sender, bounded};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub enum ChunkSource {
@@ -244,6 +245,14 @@ pub enum ChunkSource {
 
 impl ChunkSource {
     pub fn read(&self, coord: IVec3, detail: bool) -> Result<Vec<EntitySpawnDesc>> {
+        self.read_on(coord, detail, None)
+    }
+    fn read_on(
+        &self,
+        coord: IVec3,
+        detail: bool,
+        ctx: Option<&mut engine_jobs::io::IoContext<'_>>,
+    ) -> Result<Vec<EntitySpawnDesc>> {
         let rows = match self {
             Self::Memory(bp) => {
                 if detail {
@@ -252,7 +261,7 @@ impl ChunkSource {
                     bp.proxy_entities.clone()
                 }
             }
-            Self::File(path) => cell::read(path, coord, detail)
+            Self::File(path) => cell::read(path, coord, detail, ctx)
                 .with_context(|| format!("loading {} ({coord:?})", path.display()))?,
         };
         validate_rows(coord, &rows)?;
@@ -273,37 +282,6 @@ fn validate_rows(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
         );
     }
     Ok(())
-}
-
-#[derive(Default)]
-struct Ticket(Arc<std::sync::atomic::AtomicBool>);
-impl Drop for Ticket {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
-    }
-}
-
-struct Pending {
-    _cancel: Ticket,
-    requested: bool,
-    ticket: u64,
-    detail: bool,
-    rows: Option<Result<Vec<EntitySpawnDesc>>>,
-}
-
-struct Job {
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
-    coord: IVec3,
-    ticket: u64,
-    detail: bool,
-    source: ChunkSource,
-}
-
-type Completion = (IVec3, u64, Result<Vec<EntitySpawnDesc>>);
-
-struct Loader {
-    jobs: Sender<Job>,
-    results: Receiver<Completion>,
 }
 
 /// Sorted Z/X rows bound the work to the source rectangles and
@@ -402,176 +380,9 @@ impl StreamIndex {
     }
 }
 
-const MAX_PENDING: usize = 32;
-
-impl Loader {
-    fn start(workers: usize) -> Result<Self> {
-        let (jobs, rx) = bounded::<Job>(MAX_PENDING);
-        let (tx, results) = bounded(MAX_PENDING);
-        for n in 0..workers {
-            let rx = rx.clone();
-            let tx = tx.clone();
-            std::thread::Builder::new()
-                .name(format!("world-io-{n}"))
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        let cancelled = || job.cancelled.load(std::sync::atomic::Ordering::Acquire);
-                        if cancelled() {
-                            continue;
-                        }
-                        let rows = job.source.read(job.coord, job.detail);
-                        if !cancelled() && tx.send((job.coord, job.ticket, rows)).is_err() {
-                            break;
-                        }
-                    }
-                })?;
-        }
-        Ok(Self { jobs, results })
-    }
-}
-
-/// One slot per coordinate. A late result from a canceled request cannot commit into a new one.
-#[derive(Default)]
-pub(crate) struct StreamQueue {
-    loader: Option<Loader>,
-    pending: HashMap<IVec3, Pending>,
-    ticket: u64,
-}
-
-impl StreamQueue {
-    pub fn waiting(&self) -> usize {
-        self.pending.values().filter(|p| p.rows.is_none()).count()
-    }
-    pub fn drain(&mut self) {
-        if let Some(loader) = &self.loader {
-            for (coord, ticket, rows) in loader.results.try_iter() {
-                if let Some(p) = self.pending.get_mut(&coord)
-                    && p.ticket == ticket
-                {
-                    p.rows = Some(rows);
-                }
-            }
-        }
-    }
-
-    pub fn cancel(&mut self, coord: IVec3) {
-        if !self.pending.is_empty() {
-            self.pending.remove(&coord);
-        }
-    }
-
-    pub fn request(
-        &mut self,
-        coord: IVec3,
-        detail: bool,
-        source: &ChunkSource,
-        workers: usize,
-    ) -> Result<()> {
-        if let Some(p) = self.pending.get_mut(&coord) {
-            if p.detail == detail {
-                p.requested = true;
-                return Ok(());
-            }
-            self.cancel(coord);
-        }
-        if self.pending.len() >= MAX_PENDING {
-            // Sorted demand visits detail first. Don't let an old horizon backlog
-            // stall a newly needed collider or detail layer after fast travel.
-            if detail
-                && let Some(&victim) = self
-                    .pending
-                    .iter()
-                    .filter(|(_, p)| !p.detail && !p.requested)
-                    .max_by_key(|(_, p)| p.ticket)
-                    .map(|(coord, _)| coord)
-            {
-                self.cancel(victim);
-            } else {
-                return Ok(());
-            }
-        }
-        if self.loader.is_none() {
-            self.loader = Some(Loader::start(workers)?);
-        }
-        self.ticket = self.ticket.wrapping_add(1);
-        let ticket = self.ticket;
-        let cancel = Ticket::default();
-        let job = Job {
-            cancelled: Arc::clone(&cancel.0),
-            coord,
-            ticket,
-            detail,
-            source: source.clone(),
-        };
-        match self.loader.as_ref().unwrap().jobs.try_send(job) {
-            Ok(()) => {
-                self.pending.insert(
-                    coord,
-                    Pending {
-                        _cancel: cancel,
-                        ticket,
-                        detail,
-                        rows: None,
-                        requested: true,
-                    },
-                );
-            }
-            Err(crossbeam_channel::TrySendError::Full(_)) => {}
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                anyhow::bail!("chunk loader disconnected")
-            }
-        }
-        Ok(())
-    }
-
-    pub fn discard_unrequested(&mut self) {
-        self.pending.retain(|_, p| std::mem::take(&mut p.requested));
-    }
-
-    pub fn ready(&self, coord: IVec3) -> Option<usize> {
-        self.pending
-            .get(&coord)?
-            .rows
-            .as_ref()
-            .map(|r| r.as_ref().map_or(0, Vec::len))
-    }
-
-    pub fn take(&mut self, coord: IVec3) -> Result<Vec<EntitySpawnDesc>> {
-        self.pending
-            .remove(&coord)
-            .and_then(|p| p.rows)
-            .expect("ready checked before commit")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn detail_can_preempt_a_full_low_priority_horizon() -> Result<()> {
-        let (jobs, rx) = bounded(MAX_PENDING);
-        let (_tx, results) = bounded(MAX_PENDING);
-        let mut q = StreamQueue {
-            loader: Some(Loader { jobs, results }),
-            ..Default::default()
-        };
-        let src = ChunkSource::Memory(Arc::new(Default::default()));
-        for i in 0..MAX_PENDING {
-            q.request(IVec3::X * i as i32, false, &src, 1)?;
-        }
-        let old: Vec<_> = rx.try_iter().collect();
-        q.discard_unrequested();
-        q.request(IVec3::Z, true, &src, 1)?;
-        assert!(rx.try_recv()?.detail);
-        assert_eq!(q.waiting(), MAX_PENDING);
-        assert!(
-            old.last()
-                .unwrap()
-                .cancelled
-                .load(std::sync::atomic::Ordering::Acquire)
-        );
-        Ok(())
-    }
 
     #[test]
     fn altitude_expands_only_proxy_demand_and_preserves_hysteresis() -> Result<()> {
@@ -627,29 +438,6 @@ mod tests {
         assert_eq!(world.stream_sync(ground)?.proxy_chunks, a.proxy_chunks);
         cfg.elevated_horizon.as_mut().unwrap().max_radius_m = 90.;
         assert!(cfg.validate().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn late_results_cannot_replace_a_new_request() -> Result<()> {
-        let (jobs, rx) = bounded(4);
-        let (tx, results) = bounded(4);
-        let mut queue = StreamQueue {
-            loader: Some(Loader { jobs, results }),
-            ..Default::default()
-        };
-        let src = ChunkSource::Memory(Arc::new(Default::default()));
-        let coord = IVec3::Z;
-        queue.request(coord, true, &src, 2)?;
-        let old = rx.recv()?;
-        queue.cancel(coord);
-        assert!(old.cancelled.load(std::sync::atomic::Ordering::Acquire));
-        queue.request(coord, true, &src, 2)?;
-        let current = rx.recv()?;
-        tx.send((coord, current.ticket, Ok(vec![Default::default()])))?;
-        tx.send((coord, old.ticket, Err(anyhow::anyhow!("stale"))))?;
-        queue.drain();
-        assert_eq!(queue.take(coord)?.len(), 1);
         Ok(())
     }
 }

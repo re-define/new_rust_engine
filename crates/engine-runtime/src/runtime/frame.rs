@@ -72,7 +72,7 @@ impl EngineRuntime {
             self.world.stream_sync(sources)?
         } else {
             self.world
-                .stream_frame_facing(sources, camera.target - view)?
+                .stream_frame_facing(sources, camera.target - view, ctx.time.frame_id)?
         };
         Ok(())
     }

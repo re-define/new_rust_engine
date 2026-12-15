@@ -1286,7 +1286,6 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "crc32fast",
- "crossbeam-channel",
  "engine-core",
  "glam",
  "gltf",
@@ -1311,6 +1310,8 @@ dependencies = [
 name = "engine-jobs"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "crossbeam-channel",
  "engine-core",
  "rayon",
 ]
@@ -1360,6 +1361,7 @@ dependencies = [
  "engine-world",
  "glam",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -1438,7 +1440,6 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "crc32fast",
- "crossbeam-channel",
  "engine-core",
  "engine-jobs",
  "glam",

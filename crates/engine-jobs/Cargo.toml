@@ -6,3 +6,5 @@ edition.workspace = true
 [dependencies]
 rayon.workspace = true
 engine-core.workspace = true
+anyhow.workspace = true
+crossbeam-channel.workspace = true

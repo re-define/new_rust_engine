@@ -223,6 +223,7 @@ impl GpuSceneCache {
         width: u32,
         height: u32,
         dag_cache_dir: Option<PathBuf>,
+        io: &engine_jobs::io::IoPool,
     ) -> Result<Self> {
         let pipelines = RenderPipelines::new(Arc::clone(&device), &bindless)?;
         let targets = FrameRenderTargets::new(Arc::clone(&device), &bindless, width, height)?;
@@ -235,7 +236,7 @@ impl GpuSceneCache {
             Arc::clone(&deletions),
             vtex_cache_dir,
         )?;
-        let geom_streaming = GeometryStreamingSystem::new(Arc::clone(&device))?;
+        let geom_streaming = GeometryStreamingSystem::new(Arc::clone(&device), io)?;
 
         let mesh_table_buf = GpuBuffer::new(
             Arc::clone(&device),

@@ -13,6 +13,9 @@ pub(super) struct WorldPartition {
     other_origins: Vec<DVec3>,
 }
 impl World {
+    pub fn set_io_pool(&mut self, pool: &engine_jobs::io::IoPool) {
+        self.partition.stream_queue.use_pool(pool);
+    }
     /// Extra simulation volumes in the same coordinate system. View/prefetch stay independent.
     pub fn set_simulation_origins(&mut self, origins: &[DVec3]) -> Result<()> {
         anyhow::ensure!(
@@ -106,7 +109,9 @@ impl World {
         &mut self,
         sources: StreamSources,
         direction: DVec3,
+        frame_id: u64,
     ) -> Result<StreamingStats> {
+        self.partition.stream_queue.frame = frame_id;
         self.stream(sources, true, direction.normalize_or_zero())
     }
 
@@ -260,12 +265,13 @@ impl World {
                 {
                     return Ok(false);
                 }
-                let rows = self.partition.stream_queue.take(coord)?;
+                let (rows, receipt) = self.partition.stream_queue.take(coord)?;
                 if large {
                     self.partition.building =
-                        Some(build::Build::new(self, coord, desired, rows, len)?);
+                        Some(build::Build::new(self, coord, desired, rows, len, receipt)?);
                 } else {
                     self.publish_rows(coord, desired, rows, stats)?;
+                    receipt.finish("CellPublished", self.partition.stream_queue.frame);
                     return Ok(true);
                 }
             }
@@ -389,7 +395,7 @@ impl World {
                 {
                     self.partition.stream_queue.request(
                         coord,
-                        desired >= LoadedDormant,
+                        desired,
                         &self.partition.blueprints[&coord],
                         cfg.io_workers,
                     )?;

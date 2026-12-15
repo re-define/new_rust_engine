@@ -13,7 +13,7 @@ impl GeometryStreamingSystem {
         completed_tl: u64,
         budgets: PageBudgets,
     ) -> Result<Vec<StagingCopyCmd>> {
-        self.request_view_pages(feedback_requests, used_bits, cur_tl, budgets);
+        self.request_view_pages(feedback_requests, used_bits, cur_tl, budgets, cur_tl);
         self.install_ready_pages(staging, cur_tl, completed_tl, budgets)
     }
 }
@@ -57,7 +57,8 @@ fn prefetch_uses_dependency_budget_without_gpu_feedback() -> Result<()> {
     let meta = pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
     assert!(meta.num_streaming_pages >= 2);
     let device = VulkanDevice::new(false)?;
-    let mut system = GeometryStreamingSystem::new(device.clone())?;
+    let mut system =
+        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
     let (aid, _, _) = system.register_asset("projection", meta)?.unwrap();
     let mut ring = StagingRingBuffer::new(device, 4 << 20)?;
     system.hint_view(aid, 1e6);
@@ -90,7 +91,8 @@ fn deferred_child_cannot_evict_its_parent_or_publish_a_partial_cut() -> Result<(
     meta.page_dependencies.push(parent);
 
     let device = VulkanDevice::new(false)?;
-    let mut system = GeometryStreamingSystem::new(device.clone())?;
+    let mut system =
+        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
     let (aid, _, _) = system.register_asset("test/sphere", meta)?.unwrap();
     system.free_stream_slots = vec![0];
     let request = [(((aid << 16) | child) + 1, 32768)];
@@ -139,7 +141,8 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     let dag = bake_mesh_dag_bvh(&mesh, true).unwrap();
     let pack = || pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
     let device = VulkanDevice::new(false)?;
-    let mut system = GeometryStreamingSystem::new(device.clone())?;
+    let mut system =
+        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
     let deletion = DeferredDeletionQueue::default();
     let budgets = PageBudgets::default();
     let mut staging = StagingRingBuffer::new(device, 4 << 20)?;
@@ -199,7 +202,8 @@ fn insufficient_budget_for_eviction_does_not_publish_or_lose_the_old_slot() -> R
     let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
     let pack = || pack_dag_into_pages(&mesh, &dag).into_in_memory_metadata();
     let device = VulkanDevice::new(false)?;
-    let mut system = GeometryStreamingSystem::new(device.clone())?;
+    let mut system =
+        GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
     let (a, _, _) = system.register_asset("first", pack())?.unwrap();
     let (b, _, _) = system.register_asset("second", pack())?.unwrap();
     system.free_stream_slots = vec![0];
@@ -214,7 +218,7 @@ fn insufficient_budget_for_eviction_does_not_publish_or_lose_the_old_slot() -> R
     let mut ring = StagingRingBuffer::new(device.clone(), 4 << 20)?;
     system.tick_streaming_and_uploads(&request(a), &[], &mut ring, 1, 0, budgets)?;
     let before = system.revisions.clone();
-    system.request_view_pages(&request(b), &[], 2, budgets);
+    system.request_view_pages(&request(b), &[], 2, budgets, 2);
     let ready = &system.ready_stream_pages[0];
     let words = ready.fixup.part_fixups.len() + ready.fixup.parent_fixups.len();
     assert!(words > 0);
@@ -257,5 +261,57 @@ fn insufficient_budget_for_eviction_does_not_publish_or_lose_the_old_slot() -> R
             "overlapping transfers: {pair:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn disk_page_crc_failure_retains_full_width_target_and_releases_capacity() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sphere.ndag");
+    let mesh = primitives::uv_sphere(64, 48);
+    let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
+    pack_dag_into_pages(&mesh, &dag).write_to_file(&path)?;
+    let meta = PagedDagMetadata::load_from_file(&path).unwrap();
+    let mut state = meta.page_states[meta.num_root_pages as usize];
+    let pool = IoPool::new(1, Default::default())?;
+    let lane = pool.lane("test", 4, 1 << 20);
+    let target = PageTarget {
+        unit_id: 100_000,
+        generation: 9,
+        page_in_unit: 99_999,
+    };
+    let fetch = |state: PageStreamingState| -> Result<ReadyStreamingPage> {
+        let clone = path.clone();
+        let request = IoRequest {
+            frame: 32,
+            generation: 9,
+            estimated_bytes: state.bulk_size.into(),
+            priority: 1,
+        };
+        let mut read = lane
+            .try_submit(request, move |ctx| target.read(ctx, clone, state))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(value) = read.poll() {
+                return value;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    let ready = fetch(state)?;
+    assert_eq!(
+        (ready.runtime_asset_id, ready.resource_page_idx),
+        (100_000, 99_999)
+    );
+    state.page_crc32 ^= 1;
+    let message = fetch(state).err().unwrap().to_string();
+    assert!(
+        message.contains("CRC32") && message.contains("99999") && message.contains("sphere.ndag")
+    );
+    assert_eq!(lane.stats().failed, 1);
+    assert_eq!(lane.stats().bytes_read, 2 * u64::from(state.bulk_size));
     Ok(())
 }

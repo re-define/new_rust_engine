@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct Build {
+    receipt: engine_jobs::io::IoReceipt,
     pub coord: IVec3,
     pub desired: ChunkResidency,
     pub total: usize,
@@ -29,6 +30,7 @@ impl Build {
         desired: ChunkResidency,
         rows: Vec<EntitySpawnDesc>,
         count: usize,
+        receipt: engine_jobs::io::IoReceipt,
     ) -> Result<Self> {
         let pages = count.div_ceil(BLOCK_ENTITY_CAPACITY);
         let direct = pages.min(w.spatial.arena.free_blocks_count() as usize);
@@ -45,6 +47,7 @@ impl Build {
             .map(|_| allocate(&mut w.spatial.arena))
             .collect();
         Ok(Self {
+            receipt,
             coord,
             desired,
             total: rows.len(),
@@ -60,6 +63,8 @@ impl Build {
         })
     }
     pub fn cancel(self, w: &mut World) {
+        self.receipt
+            .finish("CellDiscard", w.partition.stream_queue.frame);
         for (id, _) in self.ids {
             let loc = &mut w.registry.locations[id.index as usize];
             loc.table = 0;
@@ -161,6 +166,8 @@ impl Build {
         w.activity.entered_active_physics.extend(self.physics);
         w.activity.active_foliage_count += self.foliage;
         w.activity.entity_count += self.count as u32;
+        self.receipt
+            .finish("CellPublished", w.partition.stream_queue.frame);
     }
 }
 

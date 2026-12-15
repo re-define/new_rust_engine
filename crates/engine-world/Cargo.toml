@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
-crossbeam-channel.workspace = true
 crc32fast.workspace = true
 postcard.workspace = true
 engine-core.workspace = true

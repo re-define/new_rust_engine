@@ -23,13 +23,13 @@
 //! 4. **Metadata-Only Disk Open**:
 //!    `.ndag` v10 places `[NdagHeaderV10 | BVH | Groups | PageStates | Deps | RootPages]` at the
 //!    head of the file and appends Streaming Pages at exact `bulk_offset`s so startup reads ONLY
-//!    metadata + Root Pages, while `DiskIoService` streams individual 128 KiB pages on demand.
+//!    metadata + Root Pages, while the IO executor streams individual 128 KiB pages on demand.
 
+use crate::crc32;
 use crate::dag_bvh::{
     BakedClusterDag, DAG_BINARY_MAGIC, GpuBvhNode, GpuMeshlet, GpuVoxelBrick, GpuVoxelCell,
     MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh, morton3d,
 };
-use crate::io_service::crc32;
 use crate::types::{
     GpuSkinVertex, GpuVertex, MeshAsset, pack_oct_normal_snorm16x2, pack_skin_vertex,
 };
@@ -364,7 +364,7 @@ pub struct PagedClusterDag {
 }
 
 /// Lightweight runtime descriptor loaded at startup: holds ONLY BVH + Groups + PageStates +
-/// pinned Root Pages + disk path. Streaming page bytes stay strictly on disk for `DiskIoService`!
+/// pinned Root Pages + disk path. Streaming page bytes stay strictly on disk for the IO executor!
 #[derive(Clone, Debug)]
 pub struct PagedDagMetadata {
     pub bvh_nodes: Vec<GpuBvhNode>,
@@ -384,7 +384,7 @@ pub struct PagedDagMetadata {
     pub total_meshlets: u32,
     pub has_voxel_bricks: bool,
     pub has_skin_stream: bool,
-    /// Backing `.ndag` v10 path on disk consumed by background `DiskIoService` for streaming pages.
+    /// Backing `.ndag` v10 path on disk consumed by the IO executor for streaming pages.
     pub file_path: Option<PathBuf>,
     /// Fallback in-memory streaming blobs `[fixup || payload]` ONLY when `file_path` is `None` (tests).
     pub in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,
@@ -975,7 +975,7 @@ pub fn paged_dag_cache_filename(hash: u64) -> String {
     format!("dag_{hash:016x}.ndag")
 }
 
-/// Decode one on-disk `[FixupChunk || GpuGeomPagePayload]` blob returned by `DiskIoService`.
+/// Decode one on-disk `[FixupChunk || GpuGeomPagePayload]` blob returned by the IO executor.
 pub fn decode_streaming_page_blob(
     raw: &[u8],
     expected_fixup_size: u32,
@@ -1350,7 +1350,7 @@ mod tests {
             }
         }
 
-        // 2. Write `.ndag` v10 to disk and verify metadata-only open + targeted DiskIoService seek read!
+        // 2. Write `.ndag` v10 to disk and verify metadata-only open + targeted seek read.
         let tmp_path = std::env::temp_dir().join("new_rust_engine_ndag_v10_test.ndag");
         let _ = std::fs::remove_file(&tmp_path);
         let file_bytes = paged.write_to_file(&tmp_path).expect("write NDAG v10");
@@ -1363,7 +1363,7 @@ mod tests {
         assert_eq!(meta.num_streaming_pages, paged.num_streaming_pages);
         assert_eq!(meta.root_pages.len(), paged.num_root_pages as usize);
 
-        // Read every streaming page independently via byte-range seek (exact DiskIoService path!)
+        // Read every streaming page independently via byte-range seek
         let mut f = File::open(&tmp_path).unwrap();
         let mut all_pages: Vec<(FixupChunk, Vec<u8>)> = meta.root_pages.clone();
         for p_idx in (meta.num_root_pages as usize)..total_pages {

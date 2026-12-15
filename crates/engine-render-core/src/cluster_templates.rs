@@ -2,7 +2,7 @@
 //! from these ranges on the GPU and never serialized across drivers.
 use anyhow::{Context, Result, ensure};
 use engine_assets::MeshAsset;
-use engine_assets::io_service::crc32;
+use engine_assets::crc32;
 use engine_rhi_vulkan::mega::{ClusterRange, GeometryInput};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;

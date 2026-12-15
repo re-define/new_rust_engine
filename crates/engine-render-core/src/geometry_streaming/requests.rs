@@ -88,7 +88,17 @@ impl GeometryStreamingSystem {
                 );
                 continue;
             }
+            let target = PageTarget {
+                unit_id: aid,
+                generation: asset.generation,
+                page_in_unit: p_idx,
+            };
             if asset.stream_pending_io[s_idx] {
+                if p_prio > old
+                    && let Some(ticket) = self.reads.get(&target)
+                {
+                    ticket.promote(p_prio);
+                }
                 continue;
             }
             // Leave at least half the pending slots available to camera requests.
@@ -97,7 +107,7 @@ impl GeometryStreamingSystem {
             } else {
                 Self::MAX_PENDING_PAGES
             };
-            if self.io_in_flight + (self.ready_stream_pages.len() as u32)
+            if self.reads.len() as u32 + (self.ready_stream_pages.len() as u32)
                 >= pending_limit.min(limit)
             {
                 continue;
@@ -105,19 +115,20 @@ impl GeometryStreamingSystem {
             let st = asset.page_states[p_idx as usize];
             asset.stream_pending_io[s_idx] = true;
             if let Some(path) = asset.file_path.clone() {
-                self.io.submit(PageReadRequest {
+                let spec = IoRequest {
+                    frame: self.frame_id,
                     priority: p_prio,
-                    path,
-                    offset: st.bulk_offset,
-                    len: st.bulk_size as usize,
-                    expected_crc32: Some(st.page_crc32),
-                    target: PageTarget {
-                        unit_id: aid,
-                        generation: asset.generation,
-                        page_in_unit: p_idx,
-                    },
-                });
-                self.io_in_flight += 1;
+                    generation: target.generation,
+                    estimated_bytes: u64::from(st.bulk_size),
+                };
+                if let Some(ticket) = self
+                    .io
+                    .try_submit(spec, move |ctx| target.read(ctx, path, st))
+                {
+                    self.reads.insert(target, ticket);
+                } else {
+                    asset.stream_pending_io[s_idx] = false;
+                }
             } else if let Some(blobs) = asset.in_memory_streaming_blobs.as_ref()
                 && let Some(raw) = blobs.get(s_idx)
                 && let Some(ready) = ReadyStreamingPage::decode(aid, p_idx, st, raw)
@@ -155,18 +166,18 @@ impl GeometryStreamingSystem {
         // Interleave coarse pages across assets. GPU requests already entered
         // the queue and retain higher priority. Leave half the IO slots free.
         requested.sort_unstable();
-        let before = self.io_in_flight + self.ready_stream_pages.len() as u32;
+        let before = self.reads.len() as u32 + self.ready_stream_pages.len() as u32;
         let limit =
             (Self::MAX_PENDING_PAGES / 2).min(before.saturating_add(installs.min(32) as u32));
         for (index, aid) in requested {
-            if self.io_in_flight + self.ready_stream_pages.len() as u32 >= limit {
+            if self.reads.len() as u32 + self.ready_stream_pages.len() as u32 >= limit {
                 break;
             }
             let page = self.assets[aid as usize].as_ref().unwrap().num_root_pages + index;
             self.request_streaming_page_with_parents(aid, page, Self::MAIN_PRIORITY, cur_tl, limit);
         }
         self.stats.prefetched_pages =
-            self.io_in_flight + self.ready_stream_pages.len() as u32 - before;
+            self.reads.len() as u32 + self.ready_stream_pages.len() as u32 - before;
     }
 
     /// Start asynchronous reads before view, table and texture uploads.
@@ -176,7 +187,9 @@ impl GeometryStreamingSystem {
         used_bits: &[u32],
         cur_tl: u64,
         budgets: PageBudgets,
+        frame_id: u64,
     ) {
+        self.frame_id = frame_id;
         self.stats.pages_uploaded_this_frame = 0;
         self.stats.pages_evicted_this_frame = 0;
         self.frame_counter += 1;
@@ -234,7 +247,7 @@ impl GeometryStreamingSystem {
 
         // Limit speculation to unclaimed pool space. Never displace a visible
         // page just to look ahead while the pool is under pressure.
-        let reserved = self.io_in_flight as usize + self.ready_stream_pages.len();
+        let reserved = self.reads.len() + self.ready_stream_pages.len();
         let spare = self.free_stream_slots.len().saturating_sub(reserved);
         self.prefetch_view(cur_tl, budgets.geometry_installs.min(spare));
     }

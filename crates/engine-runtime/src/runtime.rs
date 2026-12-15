@@ -327,6 +327,7 @@ pub struct EngineRuntime {
     /// Bypass worker scheduling for deterministic offline sampling.
     pub synchronous_streaming: bool,
     pub assets: Arc<AssetRegistry>,
+    pub io: engine_jobs::io::IoPool,
     pub workers: Arc<WorkerPool>,
     pub render_workers: Arc<WorkerPool>,
     pub physics_thread: PhysicsThread,
@@ -411,19 +412,20 @@ impl EngineRuntime {
             cfg.worker_threads.clamp(2, 6),
             cfg.trace.clone(),
         ));
+        let io = engine_jobs::io::IoPool::new(cfg.streaming.io_workers, cfg.trace.clone())?;
         let mut world = World::new(cfg.streaming, cfg.world_arena_mib)?;
+        world.set_io_pool(&io);
         world.insert_resource(SceneQueries::default());
         world.insert_resource(AnimationEvents::default());
         world.insert_resource(PhysicsFeedback::default());
-        let physics_thread = PhysicsThread::with_trace(RapierBackend::new(), cfg.trace)?;
+        let physics_thread = PhysicsThread::with_trace(RapierBackend::new(), cfg.trace.clone())?;
         let render_thread = RenderThread::spawn(
             Arc::clone(&device),
             Arc::clone(&assets),
             Arc::clone(&render_workers),
-            [cfg.width, cfg.height],
-            cfg.pipeline,
+            &cfg,
             swapchain,
-            cfg.dag_cache_dir.clone(),
+            io.clone(),
         )?;
 
         let uaf_stack = TraitStack::default();
@@ -431,6 +433,7 @@ impl EngineRuntime {
         let gpu_name = render_thread.device_name.clone();
         Ok(Self {
             world,
+            io,
             simulation_origin: None,
             synchronous_streaming: false,
             assets,

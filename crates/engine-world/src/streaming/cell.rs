@@ -39,14 +39,17 @@ pub(super) fn read(
     path: &std::path::Path,
     coord: IVec3,
     detail: bool,
+    ctx: Option<&mut engine_jobs::io::IoContext<'_>>,
 ) -> Result<Vec<EntitySpawnDesc>> {
+    let trace = ctx.as_ref().map(|c| c.trace());
+    let read = trace.and_then(|t| t.span("IO", "ReadCell"));
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0; 8];
     if file.metadata()?.len() >= 8 {
         file.read_exact(&mut magic)?;
     }
     if magic == MAGIC {
-        return decode(file, coord, detail);
+        return decode(file, coord, detail, ctx, read);
     }
     ensure!(
         path.extension().is_none_or(|s| s != "wcell"),
@@ -55,6 +58,11 @@ pub(super) fn read(
     file.rewind()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
+    drop(read);
+    if let Some(ctx) = ctx {
+        ctx.account_read(bytes.len() as u64)
+    }
+    let _decode = trace.and_then(|t| t.span("IO", "DecodeJSON"));
     let bp: ChunkBlueprint = serde_json::from_slice(&bytes)?;
     ensure!(bp.coord == coord, "chunk coordinate mismatch");
     Ok(if detail {
@@ -64,7 +72,13 @@ pub(super) fn read(
     })
 }
 
-fn decode(mut file: impl Read + Seek, coord: IVec3, detail: bool) -> Result<Vec<EntitySpawnDesc>> {
+fn decode(
+    mut file: impl Read + Seek,
+    coord: IVec3,
+    detail: bool,
+    ctx: Option<&mut engine_jobs::io::IoContext<'_>>,
+    read: Option<engine_core::trace::Span<'_>>,
+) -> Result<Vec<EntitySpawnDesc>> {
     let mut bytes = [0; 40];
     file.read_exact(&mut bytes)?;
     let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
@@ -91,6 +105,14 @@ fn decode(mut file: impl Read + Seek, coord: IVec3, detail: bool) -> Result<Vec<
     file.seek(SeekFrom::Start(offset))?;
     let mut payload = vec![0; len as usize];
     file.read_exact(&mut payload)?;
+    drop(read);
+    let _decode = if let Some(ctx) = ctx {
+        ctx.account_read(HEADER + len);
+        ensure!(!ctx.cancelled(), "cell cancelled");
+        ctx.trace().span("IO", "DecodeCell")
+    } else {
+        None
+    };
     ensure!(
         crc32fast::hash(&payload) == crc,
         "chunk layer checksum failed"
@@ -122,7 +144,7 @@ mod tests {
         let layer = |data: &[u8], detail| {
             let mut c = Cursor::new(data);
             c.set_position(8);
-            decode(c, bp.coord, detail)
+            decode(c, bp.coord, detail, None, None)
         };
         let rows = layer(&bytes, true)?;
         assert_eq!(rows[0].name, bp.detail_entities[0].name);
@@ -137,7 +159,9 @@ mod tests {
                     c
                 },
                 IVec3::X,
-                false
+                false,
+                None,
+                None
             )
             .is_err()
         );

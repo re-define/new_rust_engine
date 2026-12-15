@@ -1,4 +1,4 @@
-//! Extensible type-erased `AssetRegistry`, dedicated asynchronous 64 KiB `DiskIoService`,
+//! Extensible type-erased `AssetRegistry`, paged geometry assets,
 //! and native loaders for `.clod` v2 virtual geometry archives, `.pages`/`.index` packages,
 //! glTF 2.0 rigged characters/scenes, HDR/LDR textures, and procedural primitives.
 
@@ -9,7 +9,6 @@ pub mod dag_bvh;
 pub mod dag_paging;
 pub mod foliage;
 pub mod gltf_loader;
-pub mod io_service;
 mod material;
 pub use material::{MaterialKey, MaterialParameters, TextureBinding, TextureSet};
 pub mod primitives;
@@ -25,6 +24,7 @@ pub use bcn::{
     generate_rgba8_mip_chain, linear_to_srgb_u8, load_or_compress_texture,
 };
 pub use clod::{ClodArchive, ClodPlantBone, ClodPlantData, load_clod_v2};
+pub use crc32fast::hash as crc32;
 pub use dag_bvh::{
     BakedClusterDag, DAG_BINARY_MAGIC, GpuBvhNode, GpuClusterGroup, GpuMeshlet, GpuVoxelBrick,
     GpuVoxelCell, MAX_BRICKS_PER_VOXEL_CLUSTER, MAX_BVH_FANOUT, MAX_CLUSTER_BONE_INFLUENCES,
@@ -48,7 +48,6 @@ pub use foliage::{
     skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};
-pub use io_service::{DiskIoService, PageReadCompleted, PageReadRequest, PageTarget, crc32};
 pub use registry::{Asset, AssetRegistry, AssetState};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{

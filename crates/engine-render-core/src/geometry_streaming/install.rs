@@ -14,38 +14,6 @@ fn upload_cost(payload: &[u8], fixup: &FixupChunk) -> u64 {
 }
 
 impl GeometryStreamingSystem {
-    pub(super) fn accept_page_read(&mut self, target: PageTarget, data: Result<Vec<u8>>) {
-        let PageTarget {
-            unit_id: aid,
-            generation,
-            page_in_unit: p_idx,
-        } = target;
-        let Some(asset) = self.assets.get_mut(aid as usize).and_then(Option::as_mut) else {
-            return;
-        };
-        if asset.generation != generation || p_idx < asset.num_root_pages {
-            return;
-        }
-        let s_idx = (p_idx - asset.num_root_pages) as usize;
-        if s_idx >= asset.num_streaming_pages as usize {
-            return;
-        }
-        if asset.stream_to_phys[s_idx].is_some() {
-            asset.stream_pending_io[s_idx] = false;
-            return;
-        }
-        let state = asset.page_states[p_idx as usize];
-        if let Some(ready) = data
-            .ok()
-            .and_then(|bytes| ReadyStreamingPage::decode(aid, p_idx, state, &bytes))
-        {
-            // Keep the pending flag set until installation or expiration.
-            self.ready_stream_pages.push(ready);
-        } else {
-            asset.stream_pending_io[s_idx] = false;
-        }
-    }
-
     fn protect_pending_parents(&mut self) {
         self.pending_parents.clear();
         for asset in self.assets.iter().flatten() {
@@ -149,6 +117,9 @@ impl GeometryStreamingSystem {
                     .saturating_sub(asset.stream_last_request_frame[i])
                     > Self::PENDING_PAGE_MAX_AGE_FRAMES
             {
+                if let Some(receipt) = &ready.receipt {
+                    receipt.finish("PageDiscard", self.frame_id)
+                }
                 asset.stream_pending_io[i] = false;
                 return false;
             }
@@ -168,6 +139,13 @@ impl GeometryStreamingSystem {
                 return true;
             };
             available -= cost + eviction;
+            if let Some(receipt) = &ready.receipt {
+                receipt.trace().mark(
+                    "IO",
+                    "PageInstalled",
+                    &[("consumer_frame", self.frame_id), ("timeline", timeline)],
+                );
+            }
             let mut payload = std::mem::take(&mut ready.payload);
             let flags = PageFlags::prepare(&mut payload, ready.runtime_asset_id);
             writes.upload(Slot::Stream(slot), payload);
@@ -218,10 +196,7 @@ impl GeometryStreamingSystem {
         completed_tl: u64,
         budgets: PageBudgets,
     ) -> Result<Vec<StagingCopyCmd>> {
-        for comp in self.io.poll_completed(64) {
-            self.io_in_flight = self.io_in_flight.saturating_sub(1);
-            self.accept_page_read(comp.target, comp.data);
-        }
+        self.poll_reads();
         self.protect_pending_parents();
         let mut writes = PageWrites::new(self.root_pool_buf.handle, self.stream_pool_buf.handle);
         // Allow the ring to wrap at the largest possible page in this batch.
@@ -233,7 +208,7 @@ impl GeometryStreamingSystem {
         let copies = writes.stage(staging, cur_tl)?;
         let stream_res = self.lru.len() as u32;
         self.stats.stream_pages_resident = stream_res;
-        self.stats.io_pending = self.io_in_flight + (self.ready_stream_pages.len() as u32);
+        self.stats.io_pending = self.reads.len() as u32 + (self.ready_stream_pages.len() as u32);
         self.stats.resident_vram_bytes = (self.stats.root_pages_resident as u64)
             * (ROOT_PAGE_BYTES as u64)
             + (stream_res as u64) * (STREAMING_PAGE_BYTES as u64);
