@@ -96,24 +96,45 @@ bool historyValid(GpuCamera cam) {
         meta[0] + 1u == cam.screen_and_counts.w && meta[3] == traceMode();
 }
 
-float3 cache(GpuCamera cam, Surface s, uint level, float3 color) {
+// Two independent reservoirs per world-space bucket, each updated with one
+// 64-bit atomic. RGB9E5 keeps the payload, tag and priority in a single word.
+// The tag includes the high bit so a cleared entry can never match a surface.
+uint packIrradiance(float3 c) {
+    float peak = max(c.r,max(c.g,c.b));
+    uint e = uint(clamp(int(asuint(peak) >> 23) - 111,0,31));
+    float scale = asfloat((151u-e)<<23); // 2^(24-e)
+    uint3 rgb = uint3(min(c * scale + 0.5,511.0));
+    return rgb.x | rgb.y<<9 | rgb.z<<18 | e<<27;
+}
+
+float3 unpackIrradiance(uint word) {
+    uint3 rgb = uint3(word,word>>9,word>>18) & 511u;
+    return float3(rgb) * asfloat(((word>>27)+103u)<<23);
+}
+
+float3 cache(GpuCamera cam, Surface s, uint level, float3 color, uint sampleId) {
     uint key = cellKey(cam,s,level);
-    uint offset = (pc.cells * level + (key & (pc.cells-1))) * 4;
-    uint* prev = (uint*)pc.previous;
-    uint* dst = (uint*)pc.current;
+    uint offset = (pc.cells*level + (key & (pc.cells-1))) * 2;
+    uint tag = key >> 16;
     float3 result = clamp(color,0.0,32.0);
-    if (historyValid(cam) && prev[offset] == key) {
-        float3 old = asfloat(uint3(prev[offset+1],prev[offset+2],prev[offset+3]));
-        result = lerp(old,result,0.22);
+    if (historyValid(cam)) {
+        uint64_t* prev = (uint64_t*)pc.previous;
+        float3 total = 0;
+        uint count = 0;
+        [unroll] for (uint i=0; i<2; ++i) {
+            uint64_t old = prev[offset+i];
+            if ((uint(old >> 32) & 65535u) == tag) {
+                total += unpackIrradiance(uint(old));
+                count++;
+            }
+        }
+        if (count > 0) result = lerp(total / count,result,0.22);
     }
-    // One writer per cell. Current values are consumed only next frame.
-    uint original;
-    InterlockedCompareExchange(dst[offset],0u,key,original);
-    if (original == 0) {
-        dst[offset+1] = asuint(result.x);
-        dst[offset+2] = asuint(result.y);
-        dst[offset+3] = asuint(result.z);
-    }
+    // First-arrival wins bias is especially visible near neon. Give each
+    // sample a frame-varying rank independent of GPU workgroup scheduling.
+    uint rank = mixBits(sampleId ^ (level == 0 ? 0xa1d63afbu : 0x132ecaa7u));
+    uint64_t record = (uint64_t((rank & 0xffff0000u) | tag)<<32) | uint64_t(packIrradiance(result));
+    InterlockedMax(((uint64_t*)pc.current)[offset + (rank & 1u)],record);
     return result;
 }
 
@@ -155,8 +176,8 @@ void cs_trace(uint3 id:SV_DispatchThreadID) {
             float3 first,second;
             if (bounce(cam,src,primaryDirection(src.n,rot,i),a,first)) {
                 if (any(a.diffuse > 0) && bounce(cam,a,cosineDirection(a.n,rng^0x5763b91du),b,second))
-                    first += a.diffuse * cache(cam,b,1,second);
-                float3 c = cache(cam,a,0,first);
+                    first += a.diffuse * cache(cam,b,1,second,rng);
+                float3 c = cache(cam,a,0,first,rng);
                 float l = luminanceGI(c);
                 sum += float4(c,l*l);
             }

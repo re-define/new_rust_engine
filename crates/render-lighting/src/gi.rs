@@ -57,7 +57,10 @@ fn prepare(
     rdg: &mut GpuSystemGraph,
     bb: &mut RenderBlackboard,
 ) -> anyhow::Result<()> {
+    // The low 16 bits of the key are implicit in the bucket. Two packed
+    // reservoirs in each bucket carry independent samples and 16-bit tags.
     const CELLS: u32 = 1 << 17;
+    const _: () = assert!(CELLS.is_power_of_two() && CELLS >= (1 << 16));
     let t = &env.gpu_scene.targets;
     let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
     let (x, y) = (t.width.div_ceil(8), t.height.div_ceil(8));
