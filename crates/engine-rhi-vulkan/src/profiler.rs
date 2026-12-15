@@ -180,7 +180,7 @@ pub(crate) struct TimestampSlot {
     capacity: u32,
     used: u32,
     ticks: Vec<u64>,
-    capture: u64,
+    capture: Option<u64>,
     frame: GpuFrame,
 }
 
@@ -208,7 +208,7 @@ impl TimestampSlot {
             capacity: 0,
             used: 0,
             ticks: Vec::new(),
-            capture: 0,
+            capture: None,
             frame: GpuFrame::default(),
         }
     }
@@ -217,11 +217,14 @@ impl TimestampSlot {
     pub fn begin(&mut self, packet: &RhiFramePacket) {
         let config = self.output.0.config.load(Ordering::Acquire);
         let stride = u64::from(config as u32);
-        if stride == 0 || !packet.frame_index.is_multiple_of(stride) {
+        let profile = stride != 0 && packet.frame_index.is_multiple_of(stride);
+        if !profile && !self.device.trace.frame(packet.frame_index).enabled() {
             return;
         }
-        self.capture = config;
-        self.frame.mode = if config & (1 << 32) == 0 {
+        // Trace-only slots never publish into a UI/CSV capture, even if it
+        // starts while this frame is in flight.
+        self.capture = Some(if profile { config } else { 0 });
+        self.frame.mode = if profile && config & (1 << 32) == 0 {
             GpuProfileMode::Isolated
         } else {
             GpuProfileMode::Overlap
@@ -262,7 +265,7 @@ impl TimestampSlot {
     }
 
     pub fn enabled(&self) -> bool {
-        self.capture != 0
+        self.capture.is_some()
     }
 
     pub fn begin_batch(
@@ -384,10 +387,47 @@ impl TimestampSlot {
                 ),
             }
         }
-        self.output
-            .publish(self.capture, std::mem::take(&mut self.frame));
+        let frame = std::mem::take(&mut self.frame);
+        let trace = self.device.trace.frame(frame.frame_index);
+        if trace.enabled() {
+            let ns = |ms: f64| (ms * 1e6).round() as u64;
+            for (batch_index, batch) in frame.batches.iter().enumerate() {
+                let queue = match batch.queue {
+                    GpuQueue::Graphics => "GPU Graphics",
+                    GpuQueue::AsyncCompute => "GPU Compute",
+                    GpuQueue::Transfer => "GPU Transfer",
+                };
+                for pass in &batch.passes {
+                    if let (Some(offset), Some(duration)) = (pass.start_ms, pass.gpu_ms) {
+                        trace.gpu_pass(
+                            queue,
+                            pass.name.clone(),
+                            ns(offset),
+                            ns(duration),
+                            &[
+                                ("family", batch.family.into()),
+                                ("submission", batch_index as u64),
+                                ("waits", batch.waits.len() as u64),
+                                (
+                                    "isolated",
+                                    u64::from(frame.mode == GpuProfileMode::Isolated),
+                                ),
+                            ],
+                        );
+                    } else {
+                        trace.mark(
+                            "GPU",
+                            "TimestampUnavailable",
+                            &[("family", batch.family.into())],
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(generation) = self.capture.take().filter(|&n| n != 0) {
+            self.output.publish(generation, frame);
+        }
         self.used = 0;
-        self.capture = 0;
     }
 }
 

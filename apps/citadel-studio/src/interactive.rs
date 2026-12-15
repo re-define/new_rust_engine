@@ -29,14 +29,16 @@ pub(super) fn run_interactive_studio(
     let (surf_tx, surf_rx) = crossbeam_channel::bounded::<SendSurfaceHandles>(1);
 
     // Spawn Game Thread waiting for gpui's native owned-popup Vulkan ViewportSurface HWND, then presenting live!
-    std::thread::Builder::new()
+    let (stop, stopping) = crossbeam_channel::bounded::<()>(1);
+    let game=std::thread::Builder::new()
         .name("engine-game-thread".into())
         .spawn(move || {
-            let Ok(handles) = surf_rx.recv() else {
-                return;
-            };
+            let Ok(handles) = (crossbeam_channel::select!{
+                recv(surf_rx)->h=>h,
+                recv(stopping)->_=>return,
+            }) else {return};
             let (mut engine, mut clock) = match scene.load(
-                packages::config(&assets_root, run), &assets_root, npcs,
+                packages::config(&assets_root, &run), &assets_root, npcs,
                 |cfg| EngineRuntime::new_with_surface(cfg, handles.window, handles.display),
             ) {
                 Ok(result) => result,
@@ -60,7 +62,7 @@ pub(super) fn run_interactive_studio(
             let mut controller = CameraController::new((init_eye, init_target), scene.camera().fly_speed);
             let mut paused = false;
             let mut previous = None;
-            while engine.drain_ui_commands(&mut engine_bridge) {
+            while stopping.try_recv().is_err() && engine.drain_ui_commands(&mut engine_bridge) {
                 let now = Instant::now();
                 let elapsed = previous.replace(now)
                     .map_or(FrameInput::BENCHMARK.game_s(), |last| now.duration_since(last).as_secs_f64());
@@ -110,5 +112,8 @@ pub(super) fn run_interactive_studio(
             let _ = surf_tx.send(SendSurfaceHandles { window, display });
         }
     });
+    let _ = stop.try_send(());
+    game.join()
+        .map_err(|_| anyhow::anyhow!("game thread panicked"))?;
     Ok(())
 }

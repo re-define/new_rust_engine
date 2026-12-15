@@ -152,6 +152,8 @@ impl RhiThread {
         mut packet: RhiFramePacket,
         completion: Option<Sender<Result<RhiStats>>>,
     ) -> Result<u64> {
+        let tr = self.device.trace.frame(packet.frame_index);
+        let _submit = tr.span("RHI", "Enqueue");
         packet.prepare_submission()?;
         // Concurrent producers must enqueue timeline values in reservation order.
         let _submission = self.submit_order.lock().unwrap();
@@ -161,6 +163,7 @@ impl RhiThread {
             .graphics_timeline_value
             .fetch_add(1, Ordering::AcqRel)
             + 1;
+        tr.mark("RHI", "Reserve", &[("timeline", target_tl)]);
         self.tx.send(RhiMsg::SubmitFrame {
             packet,
             target_tl,
@@ -304,10 +307,14 @@ fn rhi_thread_loop(
             } => {
                 let t0 = Instant::now();
                 let frame_index = packet.frame_index;
+                let tr = device.trace.frame(frame_index);
+                let _submit = tr.span("RHI", "SubmitFrame");
+                tr.mark("RHI", "Packet", &[("timeline", target_tl)]);
                 let slot = (frame_index as usize) % MAX_FRAMES_IN_FLIGHT;
                 let res = (|| -> Result<RhiStats> {
                     // Wait ONLY for this frame slot's previous execution (Frame N - MAX_FRAMES_IN_FLIGHT),
                     // NEVER blocking on Frame N - 1 which is currently executing on the GPU!
+                    let wait = tr.span("RHI", "WaitSlot");
                     if slot_timelines[slot] > 0 {
                         device.wait_timeline(device.graphics_timeline, slot_timelines[slot])?;
                     }
@@ -315,6 +322,7 @@ fn rhi_thread_loop(
                         device
                             .wait_timeline(device.compute_timeline, slot_compute_timelines[slot])?;
                     }
+                    drop(wait);
                     let profile = &mut timings[slot];
                     profile.resolve();
                     profile.begin(&packet);
@@ -514,6 +522,23 @@ fn rhi_thread_loop(
                     for (b_idx, batch) in batches.iter().enumerate() {
                         let is_async = batch.queue == RhiQueueKind::AsyncCompute
                             && device.queues.has_dedicated_compute;
+                        let _batch = tr.span(
+                            "RHI",
+                            if is_async {
+                                "ComputeBatch"
+                            } else {
+                                "GraphicsBatch"
+                            },
+                        );
+                        tr.mark(
+                            "RHI",
+                            "Batch",
+                            &[
+                                ("index", b_idx as u64),
+                                ("waits", batch.wait_batches.len() as u64),
+                                ("passes", batch.passes.len() as u64),
+                            ],
+                        );
                         let pool = if is_async {
                             &mut comp_pools[slot]
                         } else {

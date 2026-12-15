@@ -18,7 +18,7 @@ pub(super) fn run(
     selected: u32,
 ) -> Result<()> {
     fs::create_dir_all(dir)?;
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets, run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets, &run)?;
     let camera = scene.sample_camera(0.);
     engine.world.update_streaming(camera.0)?;
     let input = FrameInput::BENCHMARK;

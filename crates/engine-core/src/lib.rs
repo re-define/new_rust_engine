@@ -10,3 +10,4 @@ pub mod time;
 pub use arena::{BlockHeader, BlockId, CHUNK_BLOCK_ALIGN, CHUNK_BLOCK_BYTES, WorldMemoryArena};
 pub use handles::{AssetHandle, AssetId, EntityId, Transform, UntypedAssetRef};
 pub use tags::EntityTags;
+pub mod trace;

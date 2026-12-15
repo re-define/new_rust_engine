@@ -10,6 +10,7 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [641, 359],
         npcs: 4,
         render: RenderOptions {
@@ -17,7 +18,7 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
             ..Default::default()
         },
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
     let cel = clock.publish_daylight(
         &mut engine.world,
@@ -104,6 +105,7 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [642, 362], // include partially covered probe tiles
         npcs: 1,
         render: RenderOptions {
@@ -111,7 +113,7 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
             ..Default::default()
         },
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
     engine.render_config.enable_taa = false;
     let cel = clock.publish_daylight(
@@ -174,11 +176,12 @@ fn highpass_streaming_round_trip() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [480, 270],
         npcs: 36,
         render: Default::default(),
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     let cel = clock.publish_daylight(
         &mut engine.world,
         engine.hour_override,
@@ -349,6 +352,7 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [641, 359],
         npcs: 36,
         render: RenderOptions {
@@ -356,7 +360,7 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
             ..Default::default()
         },
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
     let cel = clock.publish_daylight(
         &mut engine.world,
@@ -473,11 +477,12 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [480, 270],
         npcs: 4,
         render: Default::default(),
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
     engine.render_config.enable_taa = false;
     let cel = clock.publish_daylight(
@@ -758,6 +763,7 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let package = packages::catalog()?.open(root.join("scenes/greenreach"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [640, 360],
         npcs: package.default_npcs(),
         render: RenderOptions {
@@ -765,7 +771,7 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
             ..Default::default()
         },
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), &run)?;
     let (base, focus) = package.sample_camera(0.);
     let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
     let low = engine.world.update_streaming(base)?;
@@ -849,13 +855,14 @@ fn greenreach_dense_forest_and_crowd_exceed_legacy_visibility_slots() -> Result<
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let package = packages::catalog()?.open(root.join("scenes/greenreach"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [960, 540],
         // The shared forest DAG no longer contributes traditional slots.
         // Keep the wide visibility test above 8192 with actor meshes.
         npcs: 1800,
         render: Default::default(),
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), &run)?;
     let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
     let mut peak = 0;
     // Fly over the bridge as the proxy horizon fills. Slots include culled
@@ -892,11 +899,12 @@ fn highpass_shared_clock_covers_pause_offline_and_single_step() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [320, 180],
         npcs: 1,
         render: Default::default(),
     };
-    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
     let actor = engine.agent_ids()[0];
     let eye = scene.sample_camera(0.);
@@ -987,11 +995,12 @@ fn traversal_course_uses_current_collision_and_distinct_actions() -> Result<()> 
         [480, 270]
     };
     let run = packages::StudioRun {
+        trace: Default::default(),
         size,
         npcs: 1,
         render: Default::default(),
     };
-    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.world.update_streaming(glam::DVec3::ZERO)?;
     let actor = engine.agent_ids()[0];
     let time = FrameInput::offline(30)?;
@@ -1121,12 +1130,13 @@ fn traversal_run_has_continuous_hips_and_same_frame_follow() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/traversal"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [640, 360],
         npcs: 1,
         render: Default::default(),
     };
     for fps in [60, 120, 144] {
-        let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+        let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
         engine.use_scene_camera = true;
         engine.synchronous_streaming = true;
         engine.world.update_streaming(scene.sample_camera(0.).0)?;
@@ -1238,17 +1248,18 @@ fn traversal_streams_binary_cells_and_restores_the_start_on_return() -> Result<(
     let tmp = tempfile::tempdir()?;
     let folder = tmp.path().join("course");
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: [480, 270],
         npcs: 1,
         render: Default::default(),
     };
     let cells = {
-        let (engine, _) = packages::load_offscreen(&source, &assets, run)?;
+        let (engine, _) = packages::load_offscreen(&source, &assets, &run)?;
         source.cook_cells(&engine.world, &folder, 1)?
     };
     assert!(cells >= 20);
     let scene = registry.open(&folder)?;
-    let (mut engine, mut sky) = packages::load_offscreen(&scene, &assets, run)?;
+    let (mut engine, mut sky) = packages::load_offscreen(&scene, &assets, &run)?;
     let id = engine.agent_ids()[0];
     engine.world.update_streaming(DVec3::ZERO)?;
     assert!(!engine.synchronous_streaming);

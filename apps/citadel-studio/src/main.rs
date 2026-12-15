@@ -50,15 +50,26 @@ fn main() -> Result<()> {
         args.scene.as_deref().unwrap_or("highpass"),
     ))?;
     let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
+    let first = if matches!(args.mode, Mode::Benchmark(_)) {
+        benchmark::WARMUP_FRAMES + 1
+    } else {
+        1
+    };
+    let trace = args
+        .trace
+        .as_ref()
+        .map(|_| engine_runtime::Trace::capture(first, args.trace_stride.unwrap_or(1), 262_144))
+        .unwrap_or_default();
     let run = packages::StudioRun {
+        trace: trace.clone(),
         size: args.size,
         npcs,
         render: args.render,
     };
-    match args.mode {
+    let result = match args.mode {
         Mode::Bake => bake::run_bake_dags(&assets, vec![scene]),
         Mode::CookCells(path) => {
-            let (engine, _) = packages::load_offscreen(&scene, &assets, run)?;
+            let (engine, _) = packages::load_offscreen(&scene, &assets, &run)?;
             let count = scene.cook_cells(&engine.world, &path, npcs)?;
             println!("Cooked {count} world cells in {}", path.display());
             Ok(())
@@ -78,5 +89,19 @@ fn main() -> Result<()> {
         ),
         Mode::Interactive => interactive::run_interactive_studio(scene, assets, run),
         Mode::Help | Mode::List => unreachable!(),
+    };
+    if let Some(path) = args.trace {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let stats = trace.export(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
+        println!(
+            "Trace {} | {} events, {} GPU passes, {} dropped",
+            path.display(),
+            stats.events,
+            stats.gpu_passes,
+            stats.dropped
+        );
     }
+    result
 }

@@ -17,7 +17,7 @@ pub(super) fn run_flicker_audit(
 ) -> Result<()> {
     let [width, height] = run.size;
     std::fs::create_dir_all(out_dir)?;
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, &run)?;
     engine.synchronous_streaming = true;
     clock.cycle_seconds = 323.0;
 
@@ -198,7 +198,7 @@ pub(super) fn run_video_capture(
         out_mp4.display()
     );
 
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, &run)?;
     let _ = engine.world.update_streaming(scene.sample_camera(0.0).0)?;
     engine.synchronous_streaming = true;
     engine.use_scene_camera = true;

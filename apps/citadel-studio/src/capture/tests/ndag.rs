@@ -18,6 +18,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
     let run = packages::StudioRun {
+        trace: Default::default(),
         size: SIZE,
         npcs: 36,
         render: RenderOptions {
@@ -28,7 +29,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
             pcg: PcgMode::Scatter,
         },
     };
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
     engine.use_scene_camera = true;
     engine.world.update_streaming(scene.sample_camera(0.).0)?;

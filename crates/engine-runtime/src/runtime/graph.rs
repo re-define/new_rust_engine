@@ -14,6 +14,7 @@ enum Task {
 }
 
 struct SceneJob {
+    name: &'static str,
     run: Box<Callback>,
     commands: Commands,
 }
@@ -335,6 +336,7 @@ impl WorldSystemGraph {
             Node::new(
                 Stage::SceneJobs,
                 Task::Scene(SceneJob {
+                    name: spec.name,
                     run: Box::new(f),
                     commands: Commands::default(),
                 }),
@@ -395,6 +397,10 @@ impl WorldSystemGraph {
                 unreachable!()
             };
             let start = Instant::now();
+            let _span = workers
+                .trace
+                .frame(ctx.time.frame_id)
+                .span("World", job.name);
             job.record(world, ctx);
             node.elapsed = start.elapsed().as_secs_f32() * 1000.;
         };
@@ -534,6 +540,8 @@ impl EngineRuntime {
 
     pub(super) fn run_world(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let batches = self.world_graph.batches()?.clone();
+        let trace = self.workers.trace.clone();
+        let tr = trace.frame(frame.ctx.time.frame_id);
         let mut start = Instant::now();
         for batch in batches.iter() {
             let ctx = frame.ctx;
@@ -547,6 +555,7 @@ impl EngineRuntime {
             }
             let i = batch[0];
             let name = self.world_graph.graph.specs()[i].name;
+            let _scope = tr.span("World", name);
             let node = self.world_graph.graph.task_mut(i);
             let result = match &mut node.task {
                 Task::Engine(f) => {
@@ -556,6 +565,7 @@ impl EngineRuntime {
                 Task::Components(Phase::FixedSimulation) => {
                     if self.systems.has_phase(Phase::FixedSimulation) {
                         for step_id in ctx.time.steps.ids() {
+                            let _step = tr.step(step_id).span("World", "FixedSimulation");
                             self.systems.run_phase(
                                 Phase::FixedSimulation,
                                 &mut self.world,

@@ -63,33 +63,28 @@ pub fn resolve_scene(root: &Path, arg: &str) -> PathBuf {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 pub struct StudioRun {
     pub size: [u32; 2],
     pub npcs: usize,
     pub render: engine_render_core::RenderOptions,
+    pub trace: engine_runtime::Trace,
 }
-pub fn config(
-    assets: &Path,
-    StudioRun {
-        size: [width, height],
-        render,
-        ..
-    }: StudioRun,
-) -> EngineConfig {
+pub fn config(assets: &Path, run: &StudioRun) -> EngineConfig {
+    let [width, height] = run.size;
     EngineConfig {
-        render,
+        render: run.render,
+        trace: run.trace.clone(),
         width,
         height,
         dag_cache_dir: Some(assets.join("baked_dag")),
         ..Default::default()
     }
 }
-
 pub fn load_offscreen(
     scene: &StudioScene,
     assets: &Path,
-    run: StudioRun,
+    run: &StudioRun,
 ) -> Result<(EngineRuntime, SceneClock)> {
     scene.load(config(assets, run), assets, run.npcs, |cfg| {
         EngineRuntime::new(cfg, None)

@@ -21,7 +21,13 @@ pub struct PhysicsThread {
 }
 
 impl PhysicsThread {
-    pub fn spawn<B: PhysicsBackend>(mut backend: B) -> Result<Self> {
+    pub fn spawn<B: PhysicsBackend>(backend: B) -> Result<Self> {
+        Self::with_trace(backend, Default::default())
+    }
+    pub fn with_trace<B: PhysicsBackend>(
+        mut backend: B,
+        trace: engine_core::trace::Trace,
+    ) -> Result<Self> {
         let (tx, cmd_rx) = bounded::<Step>(1);
         let (out_tx, rx) = bounded::<PhysicsOutputBuffer>(1);
 
@@ -34,6 +40,13 @@ impl PhysicsThread {
                     recycled_out,
                 }) = cmd_rx.recv()
                 {
+                    let source = trace.frame(time.frame_id).step(time.steps.last_step);
+                    let _simulation = source.span("Physics", "Advance");
+                    source.mark(
+                        "Physics",
+                        "StepPlan",
+                        &[("steps", u64::from(time.steps.count))],
+                    );
                     backend.advance(&inputs, FIXED_DT, time.steps.count);
                     let mut out = recycled_out.unwrap_or_default();
                     backend.write_outputs(&mut out);

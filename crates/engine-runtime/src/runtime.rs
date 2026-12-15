@@ -43,6 +43,7 @@ use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
+    pub trace: crate::Trace,
     pub pipeline: fn() -> engine_render_core::RenderSystemGraph,
     pub render: engine_render_core::RenderOptions,
     pub width: u32,
@@ -57,6 +58,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            trace: Default::default(),
             pipeline: crate::default_render_systems,
             render: Default::default(),
             width: 1280,
@@ -371,7 +373,7 @@ pub struct EngineRuntime {
 impl EngineRuntime {
     pub fn new(cfg: EngineConfig, swapchain: Option<VulkanSwapchain>) -> Result<Self> {
         let enable_surface = swapchain.is_some();
-        let device = VulkanDevice::new(enable_surface)?;
+        let device = VulkanDevice::with_trace(enable_surface, cfg.trace.clone())?;
         Self::new_with_device(cfg, device, swapchain)
     }
 
@@ -381,7 +383,7 @@ impl EngineRuntime {
         window_handle: RawWindowHandle,
         display_handle: RawDisplayHandle,
     ) -> Result<Self> {
-        let device = VulkanDevice::new(true)?;
+        let device = VulkanDevice::with_trace(true, cfg.trace.clone())?;
         let swapchain = VulkanSwapchain::new(
             Arc::clone(&device),
             window_handle,
@@ -399,16 +401,21 @@ impl EngineRuntime {
         let assets = AssetRegistry::new();
         // Dedicated Game WorkerPool & Render WorkerPool eliminate cross-stealing onto Vulkan CommandPools
         // when GT(N+1) UAF evaluation overlaps concurrently with RT(N) Secondary Command Buffer recording!
-        let workers = Arc::new(WorkerPool::new("engine-game-worker", cfg.worker_threads));
-        let render_workers = Arc::new(WorkerPool::new(
+        let workers = Arc::new(WorkerPool::with_trace(
+            "engine-game-worker",
+            cfg.worker_threads,
+            cfg.trace.clone(),
+        ));
+        let render_workers = Arc::new(WorkerPool::with_trace(
             "engine-render-worker",
             cfg.worker_threads.clamp(2, 6),
+            cfg.trace.clone(),
         ));
         let mut world = World::new(cfg.streaming, cfg.world_arena_mib)?;
         world.insert_resource(SceneQueries::default());
         world.insert_resource(AnimationEvents::default());
         world.insert_resource(PhysicsFeedback::default());
-        let physics_thread = PhysicsThread::spawn(RapierBackend::new())?;
+        let physics_thread = PhysicsThread::with_trace(RapierBackend::new(), cfg.trace)?;
         let render_thread = RenderThread::spawn(
             Arc::clone(&device),
             Arc::clone(&assets),
@@ -618,6 +625,15 @@ impl EngineRuntime {
         let gt_start = Instant::now();
         self.validate_systems()?;
         let time = self.clock.advance(input);
+        self.workers.set_frame_index(time.frame_id);
+        let trace = self.workers.trace.clone();
+        let tr = trace.frame(time.frame_id);
+        let _game = tr.span("Frame", "Game");
+        tr.step(time.steps.last_step).mark(
+            "Clock",
+            "FramePlan",
+            &[("steps", u64::from(time.steps.count))],
+        );
         let ctx = SystemContext {
             time,
             step_id: None,
@@ -648,6 +664,32 @@ impl EngineRuntime {
         } = frame;
         let snapshot =
             snapshot.ok_or_else(|| anyhow::anyhow!("ExtractSnapshot did not publish a frame"))?;
+        if tr.enabled() {
+            if let Some(q) = query_stamp {
+                tr.step(q.steps.last_step).mark(
+                    "Physics",
+                    "QueryReady",
+                    &[("source_frame", q.frame_id)],
+                );
+            }
+            if let Some(sim) = simulation_stamp {
+                tr.step(sim.steps.last_step).mark(
+                    "Physics",
+                    "Consume",
+                    &[("source_frame", sim.submission_frame)],
+                );
+            }
+            tr.mark(
+                "World",
+                "Streaming",
+                &[
+                    ("active", stream_stats.active_chunks.into()),
+                    ("dormant", stream_stats.dormant_chunks.into()),
+                    ("proxy", stream_stats.proxy_chunks.into()),
+                    ("deferred", stream_stats.deferred_transitions.into()),
+                ],
+            );
+        }
         let rendered_view = (snapshot.camera.world_pos, snapshot.camera.target);
         let active_lights = snapshot.scene.lights.len() as u32;
         let gt_ms = gt_start.elapsed().as_secs_f32() * 1000.0;

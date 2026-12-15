@@ -28,6 +28,8 @@ fn traversal_counters(dag: engine_render_core::DagTraversalStats) -> [(&'static 
     ]
 }
 
+pub(crate) const WARMUP_FRAMES: u64 = 10;
+
 /// Measure pure live Vulkan GPU/CPU rendering throughput (no RGBA8 GPU->CPU readback or video encode).
 pub(super) fn run_benchmark(
     scene: StudioScene,
@@ -39,7 +41,7 @@ pub(super) fn run_benchmark(
     let [width, height] = run.size;
     let t_boot = Instant::now();
     println!("=== NewRustEngine Live Benchmark ({}) ===", scene.label());
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, run)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, &run)?;
     engine.render_config.page_budgets.shadow_job_limit = options.shadow_limit;
     engine.render_config.gpu_memory_budget_bytes = options.gpu_budget_bytes;
     let geometry = options.geometry;
@@ -74,7 +76,7 @@ pub(super) fn run_benchmark(
     let t_warm = Instant::now();
     let input = FrameInput::BENCHMARK;
     // Warmup 10 frames so pipelines, meshes, mipmaps & streaming settle, then flush cleanly before timing
-    for _ in 0..10 {
+    for _ in 0..WARMUP_FRAMES {
         let cel = clock.publish_daylight(
             &mut engine.world,
             engine.hour_override,

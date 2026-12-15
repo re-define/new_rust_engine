@@ -287,9 +287,11 @@ impl RenderSystemGraph {
         let mut gpu = GpuSystemGraph::new();
         gpu.set_async_compute_enabled(device.queues.has_dedicated_compute);
         gpu.set_transient_saved_bytes(frame.gpu_scene.targets.transient_vram_saved_bytes);
+        let trace = frame.workers.trace.frame(snapshot.time.frame_id);
         let mut targets = None;
         for &i in &plan.order {
             let name = self.graph.specs()[i].name;
+            let _system = trace.span("Render", name);
             let start = capture.as_ref().map(|_| Instant::now());
             gpu.set_group(name);
             let mut enabled = true;
@@ -399,6 +401,7 @@ impl RenderSystemGraph {
                 gpu.label_resources(board, frame.gpu_scene, slot);
             }
         }
+        let _compile = trace.span("Render", "CompileGPU");
         let (mut packet, report) = gpu.compile(snapshot.time.frame_id, copies)?;
         packet.image_copies = image_copies;
         if frame.has_swapchain {

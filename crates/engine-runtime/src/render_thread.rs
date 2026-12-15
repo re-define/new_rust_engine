@@ -62,7 +62,7 @@ pub struct RenderThread {
     /// 1-frame overlapped GT -> RT pipeline reply channel (bounded backpressure without GPU stall).
     replies: Receiver<FrameReply>,
     retired: SnapshotBuffers,
-    in_flight: bool,
+    in_flight: Option<u64>,
     last_metrics: RenderThreadMetrics,
     /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
     desired_extent: Arc<std::sync::atomic::AtomicU64>,
@@ -185,7 +185,7 @@ impl RenderThread {
             gpu_profiler,
             tx,
             replies,
-            in_flight: false,
+            in_flight: None,
             last_metrics: RenderThreadMetrics::default(),
             retired: SnapshotBuffers::default(),
             desired_extent,
@@ -214,12 +214,17 @@ impl RenderThread {
         readback_rgba: bool,
     ) -> Result<FrameOutput> {
         self.collect_pending()?;
+        let frame = snapshot.time.frame_id;
+        self.device
+            .trace
+            .frame(frame)
+            .mark("Frame", "DispatchRT", &[]);
         self.tx.send(RtMsg::RenderFrame {
             snapshot,
             config,
             readback_rgba,
         })?;
-        self.in_flight = true;
+        self.in_flight = Some(frame);
         // A graph capture needs the matching CPU plan. Keep RHI execution
         // asynchronous and avoid inserting an artificial colour readback.
         let pixels = if readback_rgba || config.capture_graph {
@@ -236,9 +241,10 @@ impl RenderThread {
     }
 
     fn collect_pending(&mut self) -> Result<Option<Vec<u8>>> {
-        if !std::mem::take(&mut self.in_flight) {
+        let Some(frame) = self.in_flight.take() else {
             return Ok(None);
-        }
+        };
+        let _reply = self.device.trace.frame(frame).span("Frame", "WaitRTReply");
         let ((metrics, pixels), retired) = self.replies.recv()??;
         self.retired = retired;
         self.last_metrics = metrics;
@@ -290,6 +296,8 @@ fn execute_render_frame(
     readback_rgba: bool,
     has_swapchain: bool,
 ) -> Result<FrameOutput> {
+    let tr = workers.trace.frame(snapshot.time.frame_id);
+    let _frame = tr.span("Frame", "Render");
     let frame_slot = (snapshot.time.frame_id as usize) % MAX_FRAMES_IN_FLIGHT;
     workers.set_frame_index(snapshot.time.frame_id);
 
@@ -297,6 +305,7 @@ fn execute_render_frame(
     //    NEVER waiting for Frame N - 1 currently executing on the GPU!
     let t_wait = Instant::now();
     if slot_in_flight_tl[frame_slot] > 0 {
+        let _wait = tr.span("Render", "WaitGPUSlot");
         rhi.wait_frame(slot_in_flight_tl[frame_slot])?;
     }
     let gpu_wait_ms = t_wait.elapsed().as_secs_f32() * 1000.0;
@@ -330,6 +339,20 @@ fn execute_render_frame(
         (rhi.latest_stats(), None)
     };
 
+    if tr.enabled() {
+        tr.mark(
+            "Render",
+            "SampleOrigins",
+            &[
+                ("rhi_frame", rhi_stats.frame_index),
+                (
+                    "feedback_frame",
+                    transfer.stats.feedback_frame_id.unwrap_or(0),
+                ),
+                ("heap_frame", gpu_scene.memory_stats().heaps_frame_id),
+            ],
+        );
+    }
     let visibility = if readback_rgba && let Some(buffer) = &gpu_scene.targets.readback_visibility {
         Some(
             buffer

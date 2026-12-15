@@ -1,5 +1,6 @@
 //! Scoped game and render jobs. Each pool owns a distinct Rayon registry so
 //! command-pool indices always identify a worker in the render pool.
+use engine_core::trace::Trace;
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,10 +14,14 @@ pub struct TaskContext {
 pub struct WorkerPool {
     pool: ThreadPool,
     frame: AtomicU64,
+    pub trace: Trace,
 }
 
 impl WorkerPool {
     pub fn new(name_prefix: &str, num_workers: usize) -> Self {
+        Self::with_trace(name_prefix, num_workers, Trace::default())
+    }
+    pub fn with_trace(name_prefix: &str, num_workers: usize, trace: Trace) -> Self {
         let prefix = name_prefix.to_owned();
         let pool = ThreadPoolBuilder::new()
             .num_threads(num_workers.max(1))
@@ -25,6 +30,7 @@ impl WorkerPool {
             .expect("create worker pool");
         Self {
             pool,
+            trace,
             frame: AtomicU64::new(0),
         }
     }
@@ -59,7 +65,10 @@ impl WorkerPool {
             (0..len)
                 .into_par_iter()
                 .with_min_len(min_chunk.max(1))
-                .for_each(|i| f(i, self.context(frame)))
+                .for_each_init(
+                    || self.trace.frame(frame).span("Job", "parallel_for"),
+                    |_, i| f(i, self.context(frame)),
+                )
         });
     }
 
@@ -102,8 +111,13 @@ impl WorkerPool {
         if items.is_empty() {
             return 0;
         }
-        self.pool
-            .install(|| items.par_chunks_mut(grain.max(1)).map(&f).sum())
+        let trace = self.trace.frame(self.frame.load(Ordering::Relaxed));
+        self.pool.install(|| {
+            items
+                .par_chunks_mut(grain.max(1))
+                .map_init(|| trace.span("Job", "count_chunks"), |_, chunk| f(chunk))
+                .sum()
+        })
     }
 
     /// Preserve input order regardless of worker completion order. A failed chunk
@@ -121,7 +135,10 @@ impl WorkerPool {
         self.pool.install(|| {
             items
                 .par_chunks(grain)
-                .map(|chunk| f(chunk, self.context(frame)))
+                .map_init(
+                    || self.trace.frame(frame).span("Job", "map_chunks"),
+                    |_, chunk| f(chunk, self.context(frame)),
+                )
                 .collect()
         })
     }
@@ -150,7 +167,7 @@ mod tests {
             assert!(ctx.worker_index < ctx.worker_count);
             sum.fetch_add(i, Ordering::Relaxed);
         });
-        assert_eq!(sum.load(Ordering::SeqCst), (0..10_000).sum());
+        assert_eq!(sum.load(Ordering::SeqCst), (0..10_000).sum::<usize>());
     }
 
     #[test]

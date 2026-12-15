@@ -10,6 +10,7 @@ pub(super) const HELP: &str =
   [--width <pixels>] [--height <pixels>]    default 1280x720
   [--shadows auto|mega|vsm] [--direct mega|clustered] [--gi gi12|ibl]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
+  [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
   --list-scenes
   --cook-cells <new directory>             export a binary scene package
   --bake-dags                              all scenes unless --scene is set
@@ -53,6 +54,8 @@ pub(super) struct Options {
     pub render: RenderOptions,
     pub npcs: Option<usize>,
     pub size: [u32; 2],
+    pub trace: Option<PathBuf>,
+    pub trace_stride: Option<u32>,
     pub graph_frame: Option<u32>,
     pub benchmark: BenchmarkOptions,
     pub keyframes: Option<PathBuf>,
@@ -78,6 +81,8 @@ impl Options {
             render: Default::default(),
             npcs: None,
             size: [1280, 720],
+            trace: None,
+            trace_stride: None,
             graph_frame: None,
             benchmark: BenchmarkOptions {
                 profile: None,
@@ -156,6 +161,8 @@ impl Options {
                         "--width" => opts.size[0] = value(&mut args, &flag)?,
                         "--height" => opts.size[1] = value(&mut args, &flag)?,
                         "--npcs" => opts.npcs = Some(value(&mut args, &flag)?),
+                        "--trace" => opts.trace = Some(value(&mut args, &flag)?),
+                        "--trace-stride" => opts.trace_stride = Some(value(&mut args, &flag)?),
                         "--graph-frame" => opts.graph_frame = Some(value(&mut args, &flag)?),
                         "--gpu-memory-report" => {
                             benchmark_flags = true;
@@ -238,20 +245,41 @@ impl Options {
             !(shadow_limit_set && opts.render.shadow == ShadowMode::Mega),
             "--shadow-job-limit only applies to VSM"
         );
-        if let (Some(profile), Some(memory)) =
-            (&opts.benchmark.profile, &opts.benchmark.memory_report)
+
+        ensure!(
+            opts.trace_stride
+                .is_none_or(|stride| stride > 0 && opts.trace.is_some()),
+            "--trace-stride requires --trace and a positive stride"
+        );
+        ensure!(
+            opts.trace.is_none()
+                || !matches!(opts.mode, Mode::CookCells(_) | Mode::Bake | Mode::List),
+            "--trace requires a runtime mode"
+        );
+        let mut outputs = std::collections::HashSet::new();
+        let video = if let Mode::Record(path) = &opts.mode {
+            Some(path)
+        } else {
+            None
+        };
+        for path in [
+            opts.benchmark.profile.as_ref(),
+            opts.benchmark.memory_report.as_ref(),
+            opts.trace.as_ref(),
+            video,
+        ]
+        .into_iter()
+        .flatten()
         {
-            let normalize = |path: &PathBuf| {
-                let path = path.canonicalize().or_else(|_| std::path::absolute(path))?;
-                Ok::<_, std::io::Error>(if cfg!(windows) {
-                    PathBuf::from(path.as_os_str().to_ascii_lowercase())
-                } else {
-                    path
-                })
+            let path = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+            let path = if cfg!(windows) {
+                PathBuf::from(path.as_os_str().to_ascii_lowercase())
+            } else {
+                path
             };
             ensure!(
-                normalize(profile)? != normalize(memory)?,
-                "GPU profile and memory report require separate output paths"
+                outputs.insert(path),
+                "diagnostic and video files require separate output paths"
             );
         }
         let [w, h] = opts.size;
@@ -340,6 +368,21 @@ mod tests {
         ] {
             assert!(parse(line).is_err(), "{line}");
         }
+    }
+    #[test]
+    fn trace_is_optional_and_paths_are_distinct() -> Result<()> {
+        let opts = parse("--trace t.json --trace-stride 4 --benchmark 16 --gpu-profile cpu.csv")?;
+        assert_eq!(opts.trace_stride, Some(4));
+        for args in [
+            "--trace-stride 2",
+            "--trace t --trace-stride 0",
+            "--trace t --benchmark 1 --gpu-memory-report ./t",
+            "--trace t --bake-dags",
+            "--trace t --record-video t",
+        ] {
+            assert!(parse(args).is_err(), "{args}");
+        }
+        Ok(())
     }
     #[test]
     fn selects_backends_independently() -> Result<()> {

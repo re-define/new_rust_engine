@@ -1304,12 +1304,14 @@ dependencies = [
  "bytemuck",
  "glam",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "engine-jobs"
 version = "0.1.0"
 dependencies = [
+ "engine-core",
  "rayon",
 ]
 
@@ -1368,6 +1370,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "crossbeam-channel",
+ "engine-core",
  "gpu-allocator",
  "raw-window-handle",
 ]
