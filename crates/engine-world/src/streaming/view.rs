@@ -72,11 +72,22 @@ impl StreamView {
         self.height = height.max(1);
         self
     }
-    fn gain(self, delta: DVec2) -> f64 {
+    // Conservative upper bound on dot(forward, normalize(point)) over an
+    // entire cell. It is monotone under AABB inclusion, so a wide HLOD
+    // parent cannot hide a forward-facing child at the edge of a turn.
+    fn gain(self, delta: DVec2, half: DVec2, distance_sq: f64) -> f64 {
         if self.forward == DVec2::ZERO {
             return 0.;
         }
-        let align = self.forward.dot(delta.normalize_or_zero());
+        if distance_sq == 0. {
+            return 1.;
+        }
+        let dot_max = self.forward.dot(delta) + self.forward.abs().dot(half);
+        let align = if dot_max >= 0. {
+            dot_max / distance_sq.sqrt()
+        } else {
+            dot_max / (delta.abs() + half).length()
+        };
         let t = ((align - self.outer_cos) * self.inv_width).clamp(0., 1.);
         t * t * (3. - 2. * t)
     }
@@ -147,9 +158,10 @@ impl StreamPlan {
         });
         let reach = |eye| {
             let d = center - ground(eye);
-            let radius = (f64::from(base) + f64::from(extra) * self.view.gain(d))
-                .min(f64::from(self.max_proxy));
-            radius - (d.abs() - half).max(DVec2::ZERO).length()
+            let distance_sq = (d.abs() - half).max(DVec2::ZERO).length_squared();
+            let gain = self.view.gain(d, half, distance_sq);
+            let radius = (f64::from(base) + f64::from(extra) * gain).min(f64::from(self.max_proxy));
+            radius - distance_sq.sqrt()
         };
         let mut overlap = reach(self.sources.view);
         if self.sources.view != self.sources.predicted {
@@ -161,6 +173,14 @@ impl StreamPlan {
             } else {
                 0.
             }
+    }
+    /// Broad phase of the render forest. Include both source positions,
+    /// the largest possible sector, the outgoing band and cold prewarm.
+    pub(crate) fn render_bounds(&self, prewarm: f32) -> (DVec2, DVec2) {
+        let eye = ground(self.sources.view);
+        let ahead = ground(self.sources.predicted);
+        let radius = f64::from(self.max_proxy) + f64::from(self.cfg.ring_hysteresis_m.max(prewarm));
+        (eye.min(ahead) - radius, eye.max(ahead) + radius)
     }
     pub fn proxy_horizon(&self) -> f32 {
         self.cfg.proxy_radius_m
@@ -242,17 +262,19 @@ impl StreamPlan {
 
         let visual = |eye| {
             let delta = center - ground(eye);
-            let gain = self.view.gain(delta);
-            let (distance_sq, detail_extra, proxy_extra) = if let Some(c) = cfg.view_coverage {
-                let edge = (delta.abs() - DVec2::splat(0.5 * size)).max(DVec2::ZERO);
+            let half = DVec2::splat(if cfg.view_coverage.is_some() {
+                0.5 * size
+            } else {
+                0.
+            });
+            let distance_sq = (delta.abs() - half).max(DVec2::ZERO).length_squared();
+            let gain = self.view.gain(delta, half, distance_sq);
+            let (detail_extra, proxy_extra) = cfg.view_coverage.map_or((0., 0.), |c| {
                 (
-                    edge.length_squared(),
                     f64::from(c.detail_ahead_m) * gain,
                     f64::from(c.proxy_ahead_m) * gain,
                 )
-            } else {
-                (delta.length_squared(), 0., 0.)
-            };
+            });
             let detail = radius(LoadedDormant, cfg.prefetch_radius_m) + detail_extra;
             let proxy = (radius(ProxyOnly, cfg.proxy_radius_m) + proxy_extra)
                 .min(radius(ProxyOnly, self.max_proxy));
@@ -341,6 +363,20 @@ mod tests {
     }
     fn lens(direction: DVec3) -> StreamView {
         StreamView::new(direction, 54_f32.to_radians(), 16. / 9.)
+    }
+
+    #[test]
+    fn a_wide_parent_off_axis_cannot_reject_an_in_view_descendant() {
+        let plan = config().plan(StreamSources::camera(DVec3::ZERO), lens(DVec3::X));
+        // The front edge is in the extended radius. The center is outside
+        // the forward sector and beyond even the largest radius.
+        let parent =
+            plan.representation_reach(DVec2::new(104., 260.), DVec2::new(4., 260.), true, false);
+        assert!(parent >= 0.);
+        for z in [0., 50., 100., 260., 520.] {
+            let child = plan.representation_reach(DVec2::new(103., z), DVec2::ZERO, true, false);
+            assert!(parent >= child);
+        }
     }
 
     #[test]

@@ -5,6 +5,9 @@ use anyhow::{Result, ensure};
 use glam::{DVec2, DVec3};
 use std::ops::Range;
 
+mod roots;
+use roots::Roots;
+
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepresentationConfig {
@@ -77,7 +80,7 @@ pub struct RepresentationSelection {
 pub struct RepresentationIndex {
     config: RepresentationConfig,
     nodes: Vec<RepresentationNode>,
-    roots: Vec<u32>,
+    roots: Roots,
     history: Vec<History>,
     frame: u64,
     pub(crate) selection: RepresentationSelection,
@@ -144,6 +147,7 @@ impl RepresentationIndex {
             .enumerate()
             .filter_map(|(i, &v)| (!v).then_some(i as u32))
             .collect();
+        let roots = Roots::new(roots, &nodes);
         let history = std::iter::repeat_with(History::default)
             .take(nodes.len())
             .collect();
@@ -170,9 +174,7 @@ impl RepresentationIndex {
             plan,
             dt,
         };
-        for &root in &self.roots {
-            visitor.visit(root);
-        }
+        self.roots.visit(&mut visitor);
         self.selection.stats.prewarm = self.selection.prewarm.len() as u32;
     }
 }
@@ -252,7 +254,13 @@ impl Visitor<'_> {
         } else {
             cutoff + f64::from(cfg.hysteresis_m)
         };
-        let merged = !n.aggregate.is_empty() && dist >= threshold;
+        // While retiring a subtree, keep the previous cut. Switching to a
+        // newly distant mesh would issue IO solely for a view we just left.
+        let merged = if visible {
+            !n.aggregate.is_empty() && dist >= threshold
+        } else {
+            history.aggregate
+        };
         if was && merged != history.aggregate {
             self.output.stats.switches += 1;
         }
@@ -260,14 +268,14 @@ impl Visitor<'_> {
         if merged {
             self.output.visible.extend(n.aggregate.clone());
             self.output.stats.aggregates += n.aggregate.len() as u32;
-            if dist < cutoff + f64::from(cfg.prewarm_m) {
+            if visible && dist < cutoff + f64::from(cfg.prewarm_m) {
                 self.output.prewarm.extend(n.original.clone());
                 for &child in &n.children {
                     self.warm(child);
                 }
             }
         } else {
-            if dist + f64::from(cfg.prewarm_m) >= cutoff {
+            if visible && dist + f64::from(cfg.prewarm_m) >= cutoff {
                 self.output.prewarm.extend(n.aggregate.clone());
             }
             if !n.original.is_empty() {
@@ -348,6 +356,54 @@ mod tests {
         assert!(outside.visible.is_empty() && outside.prewarm.is_empty());
         Ok(())
     }
+    #[test]
+    fn sparse_forest_visits_local_roots_and_retires_previous_view_after_a_turn() -> Result<()> {
+        let count = 65_536;
+        let nodes = (0..count)
+            .map(|i| {
+                let mut l = leaf(i * 2);
+                l.min.x = (f64::from(i) - 32_768.) * 100.;
+                l.max.x = l.min.x;
+                l
+            })
+            .collect();
+        let mut index = RepresentationIndex::new(config(), nodes, count * 2)?;
+        let cfg = StreamingConfig {
+            active_radius_m: 10.,
+            prefetch_radius_m: 32.,
+            proxy_radius_m: 82.,
+            ring_hysteresis_m: 2.,
+            view_coverage: Some(crate::ViewCoverage {
+                detail_ahead_m: 0.,
+                proxy_ahead_m: 0.,
+                prediction_limit_m: 50.,
+                retention_s: 0.4,
+            }),
+            ..Default::default()
+        };
+        let start = cfg.plan(StreamSources::camera(DVec3::ZERO), StreamView::default());
+        index.resolve(&start, None);
+        assert_eq!(index.selection.visible, [count]);
+        assert_eq!(index.selection.prewarm, [count - 1, count + 3]);
+        assert!(index.selection.stats.visited <= 32);
+        let far = cfg.plan(
+            StreamSources {
+                predicted: DVec3::X * 50_030.,
+                ..StreamSources::camera(DVec3::X * 50_000.)
+            },
+            StreamView::default(),
+        );
+        index.resolve(&far, Some(0.1));
+        assert_eq!(index.selection.visible, [count, count + 1000, count + 1003]);
+        assert!(index.selection.stats.visited <= 64);
+        index.resolve(&far, Some(0.32));
+        assert_eq!(index.selection.visible, [count + 1000, count + 1003]);
+        index.resolve(&start, None);
+        assert_eq!(index.selection.visible, [count]);
+        assert!(index.selection.stats.visited <= 32);
+        Ok(())
+    }
+
     #[test]
     fn screen_error_can_override_distance_and_an_invalid_tree_cannot_publish() -> Result<()> {
         let mut l = leaf(0);

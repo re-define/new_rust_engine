@@ -8,6 +8,20 @@
     "active_radius_m": 22,
     "prefetch_radius_m": 34,
     "proxy_radius_m": 56,
+    "representation": {
+      "leaf_m": 10,
+      "levels": 3,
+      "aggregate_m": 40,
+      "hysteresis_m": 6,
+      "prewarm_m": 21,
+      "max_error_px": 1
+    },
+    "view_coverage": {
+      "detail_ahead_m": 96,
+      "proxy_ahead_m": 96,
+      "prediction_limit_m": 16,
+      "retention_s": 0.4
+    },
     "ring_hysteresis_m": 2.5,
     "migration_hysteresis_m": 0.35,
     "max_transitions_per_frame": 6,
