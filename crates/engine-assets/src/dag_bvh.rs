@@ -2030,7 +2030,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
 
     // LOD 0: spatial Morton meshlet partition (`<= 64` verts, `<= 124` tris) + exact bone influences
     let lod0_parts = build_meshlets_from_tris(&mesh.positions, &lod0_tris);
-    let welded = simplification_vertices(mesh);
+    let welded = simplification_vertices(mesh, false);
     let qem_vertex = |v: u32| welded.get(v as usize).copied().unwrap_or(v);
     let mut cur_level_cluster_ids: Vec<usize> = Vec::with_capacity(lod0_parts.len());
     for (tris, sph, bc, be) in lod0_parts {
@@ -2541,10 +2541,17 @@ mod tests {
         mesh.uvs[2] = [1., 0.];
         mesh.normals[3] = [1., 0., 0.];
         mesh.positions[4][1] = 1e-6;
-        assert_eq!(&simplification_vertices(&mesh)[..5], &[0, 0, 2, 3, 4]);
+        assert_eq!(
+            &simplification_vertices(&mesh, false)[..5],
+            &[0, 0, 2, 3, 4]
+        );
+        assert_eq!(&simplification_vertices(&mesh, true)[..5], &[0, 0, 0, 3, 4]);
+        mesh.flags |= crate::types::MeshFlags::UV_BAKED_VERTEX_ATTRS;
+        assert_eq!(&simplification_vertices(&mesh, true)[..5], &[0, 0, 2, 3, 4]);
         mesh.joints = vec![[0; 4]; mesh.positions.len()];
         mesh.weights = vec![[1., 0., 0., 0.]; mesh.positions.len()];
-        assert!(simplification_vertices(&mesh).is_empty());
+        assert!(simplification_vertices(&mesh, false).is_empty());
+        assert!(simplification_vertices(&mesh, true).is_empty());
     }
 
     #[test]

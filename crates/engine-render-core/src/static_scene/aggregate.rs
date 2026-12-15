@@ -125,7 +125,7 @@ fn empty(flags: MeshFlags) -> MeshAsset {
 fn reduce(source: &MeshAsset, world_uv: bool) -> Option<(MeshAsset, f32)> {
     let (result, error) = simplify_static_mesh(
         source,
-        world_uv && !source.flags.contains(MeshFlags::UV_BAKED_VERTEX_ATTRS),
+        world_uv,
         1400,
         MAX_MERGED_TRIANGLES.min(source.indices.len() / 6),
         source.bounds_radius * 0.08,

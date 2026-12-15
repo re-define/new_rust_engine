@@ -76,21 +76,28 @@ impl Ord for CollapseCandidate {
     }
 }
 
-/// Exporters can split an otherwise continuous static surface at tiny
-/// normal quantization differences. Reconnect only coincident vertices on
-/// the same UV chart, with normals less than ~0.6 degrees apart. Keep the
-/// original LOD0 attributes and never weld potentially independent skin.
-pub(super) fn simplification_vertices(mesh: &MeshAsset) -> Vec<u32> {
+/// Exporters split coincident vertices at UV or normal discontinuities.
+/// Tolerate quantization noise (~0.6 degrees for unit normals). World-space
+/// projection can ignore UV seams, never hard normals or packed attributes.
+pub(super) fn simplification_vertices(mesh: &MeshAsset, world_uv: bool) -> Vec<u32> {
     if !mesh.joints.is_empty() || !mesh.weights.is_empty() {
         return Vec::new();
     }
+    let preserve_uv = !world_uv
+        || mesh
+            .flags
+            .contains(crate::types::MeshFlags::UV_BAKED_VERTEX_ATTRS);
     let mut first = HashMap::with_capacity(mesh.positions.len());
     let bits = |x: f32| if x == 0. { 0 } else { x.to_bits() };
     mesh.positions
         .iter()
         .enumerate()
         .map(|(i, &p)| {
-            let uv = mesh.uvs.get(i).copied().map(|uv| uv.map(bits));
+            let uv = mesh
+                .uvs
+                .get(i)
+                .filter(|_| preserve_uv)
+                .map(|uv| uv.map(bits));
             let j = *first.entry((p.map(bits), uv)).or_insert(i);
             let normal = |k| mesh.normals.get(k).copied().map(Vec3::from_array);
             match (normal(i), normal(j)) {
@@ -132,21 +139,7 @@ pub fn simplify_static_mesh(
     {
         return None;
     }
-    // Reuse the DAG's chart-aware mapping for UV-driven surfaces. Only
-    // world-projected materials allow welding across UV discontinuities.
-    let map = if world_uv {
-        let mut first = HashMap::new();
-        mesh.positions
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| {
-                let key = p.map(|x| if x == 0. { 0 } else { x.to_bits() });
-                *first.entry(key).or_insert(i as u32)
-            })
-            .collect()
-    } else {
-        simplification_vertices(mesh)
-    };
+    let map = simplification_vertices(mesh, world_uv);
     let mut triangles = Vec::with_capacity(mesh.indices.len() / 3);
     for ids in mesh.indices.chunks_exact(3) {
         triangles.push([
