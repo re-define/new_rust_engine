@@ -1,0 +1,361 @@
+//! Garland-Heckbert simplification shared by rigid and mixed geometry.
+use super::*;
+
+/// Symmetric 4×4 Garland-Heckbert Quadric Error Matrix stored compactly in 10 `f64`s.
+#[derive(Clone, Copy, Default)]
+struct Quadric {
+    m: [f64; 10],
+}
+
+impl Quadric {
+    fn from_plane(a: f64, b: f64, c: f64, d: f64) -> Self {
+        Self {
+            m: [
+                a * a,
+                a * b,
+                a * c,
+                a * d,
+                b * b,
+                b * c,
+                b * d,
+                c * c,
+                c * d,
+                d * d,
+            ],
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        for i in 0..10 {
+            self.m[i] += other.m[i];
+        }
+    }
+
+    fn eval(&self, p: Vec3) -> f64 {
+        let (x, y, z) = (p.x as f64, p.y as f64, p.z as f64);
+        let q = &self.m;
+        (q[0] * x * x
+            + 2.0 * q[1] * x * y
+            + 2.0 * q[2] * x * z
+            + 2.0 * q[3] * x
+            + q[4] * y * y
+            + 2.0 * q[5] * y * z
+            + 2.0 * q[6] * y
+            + q[7] * z * z
+            + 2.0 * q[8] * z
+            + q[9])
+            .max(0.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CollapseCandidate {
+    cost: f64,
+    u: usize,
+    v: usize,
+    keep_v: bool,
+}
+impl PartialEq for CollapseCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost == other.cost && self.u == other.u && self.v == other.v
+    }
+}
+impl Eq for CollapseCandidate {}
+impl PartialOrd for CollapseCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for CollapseCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| self.u.cmp(&other.u))
+            .then_with(|| self.v.cmp(&other.v))
+    }
+}
+
+/// Exporters can split an otherwise continuous static surface at tiny
+/// normal quantization differences. Reconnect only coincident vertices on
+/// the same UV chart, with normals less than ~0.6 degrees apart. Keep the
+/// original LOD0 attributes and never weld potentially independent skin.
+pub(super) fn simplification_vertices(mesh: &MeshAsset) -> Vec<u32> {
+    if !mesh.joints.is_empty() || !mesh.weights.is_empty() {
+        return Vec::new();
+    }
+    let mut first = HashMap::with_capacity(mesh.positions.len());
+    let bits = |x: f32| if x == 0. { 0 } else { x.to_bits() };
+    mesh.positions
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let uv = mesh.uvs.get(i).copied().map(|uv| uv.map(bits));
+            let j = *first.entry((p.map(bits), uv)).or_insert(i);
+            let normal = |k| mesh.normals.get(k).copied().map(Vec3::from_array);
+            match (normal(i), normal(j)) {
+                (Some(a), Some(b)) if a.distance_squared(b) <= 0.0001 => j as u32,
+                (None, None) => j as u32,
+                _ => i as u32,
+            }
+        })
+        .collect()
+}
+
+/// Boundary-locked half-edge QEM. Return original vertex indices and a local error bound.
+pub(super) fn simplify_group_qem(
+    positions: &[[f32; 3]],
+    group_tris: &[[u32; 3]],
+    locked_global_verts: &HashSet<u32>,
+    target_tris: usize,
+) -> (Vec<[u32; 3]>, f32) {
+    if group_tris.len() <= target_tris || group_tris.len() <= 4 {
+        return (group_tris.to_vec(), 0.0);
+    }
+
+    let mut g2l: HashMap<u32, usize> = HashMap::with_capacity(group_tris.len());
+    let mut l2g: Vec<u32> = Vec::with_capacity(group_tris.len());
+    let mut local_tris: Vec<[usize; 3]> = Vec::with_capacity(group_tris.len());
+    for &t in group_tris {
+        let mut lt = [0usize; 3];
+        for k in 0..3 {
+            let g = t[k];
+            let l = *g2l.entry(g).or_insert_with(|| {
+                let idx = l2g.len();
+                l2g.push(g);
+                idx
+            });
+            lt[k] = l;
+        }
+        if lt[0] != lt[1] && lt[1] != lt[2] && lt[2] != lt[0] {
+            local_tris.push(lt);
+        }
+    }
+
+    let nv = l2g.len();
+    let mut locked = vec![false; nv];
+    let mut edge_use: HashMap<(usize, usize), u32> = HashMap::with_capacity(local_tris.len() * 2);
+    let mut quadrics = vec![Quadric::default(); nv];
+    let mut normals = Vec::with_capacity(local_tris.len());
+    let mut adj_tris: Vec<Vec<usize>> = vec![Vec::new(); nv];
+
+    for (ti, &t) in local_tris.iter().enumerate() {
+        let p0 = Vec3::from_array(positions[l2g[t[0]] as usize]);
+        let p1 = Vec3::from_array(positions[l2g[t[1]] as usize]);
+        let p2 = Vec3::from_array(positions[l2g[t[2]] as usize]);
+        let n = (p1 - p0).cross(p2 - p0);
+        normals.push(n.normalize_or_zero());
+        let area2 = n.length();
+        if area2 > 1e-8 {
+            let nn = n / area2;
+            let d = -nn.dot(p0);
+            let q = Quadric::from_plane(nn.x as f64, nn.y as f64, nn.z as f64, d as f64);
+            for k in 0..3 {
+                quadrics[t[k]].add(&q);
+                adj_tris[t[k]].push(ti);
+            }
+        }
+        for k in 0..3 {
+            let a = t[k];
+            let b = t[(k + 1) % 3];
+            let key = if a < b { (a, b) } else { (b, a) };
+            *edge_use.entry(key).or_default() += 1;
+        }
+    }
+
+    for (l, &g) in l2g.iter().enumerate() {
+        if locked_global_verts.contains(&g) {
+            locked[l] = true;
+        }
+    }
+
+    // Open edges include attribute seams whose geometric neighbours have
+    // different indices. A plane quadric cannot measure motion inside the
+    // plane, so a finite cost multiplier cannot protect these boundaries.
+    // Conservatively pin non-manifold edges as well.
+    for (&(a, b), &uses) in &edge_use {
+        if uses != 2 {
+            locked[a] = true;
+            locked[b] = true;
+        }
+    }
+
+    let mut remap: Vec<usize> = (0..nv).collect();
+    let find = |remap: &mut [usize], mut x: usize| -> usize {
+        while remap[x] != x {
+            remap[x] = remap[remap[x]];
+            x = remap[x];
+        }
+        x
+    };
+
+    let pos = |i: usize| Vec3::from_array(positions[l2g[i] as usize]);
+    let candidate = |a: usize, b: usize, q: &[Quadric]| {
+        let mut both = q[a];
+        both.add(&q[b]);
+        let pa = pos(a);
+        let pb = pos(b);
+        let ca = both.eval(pa);
+        let cb = both.eval(pb);
+        let keep_v = locked[b] || (!locked[a] && cb < ca);
+        let cost = if keep_v { cb } else { ca };
+        CollapseCandidate {
+            cost: cost + f64::from(pa.distance_squared(pb)) * 0.0025,
+            u: a,
+            v: b,
+            keep_v,
+        }
+    };
+    let mut heap = BinaryHeap::with_capacity(edge_use.len());
+    for (&(u, v), &uses) in &edge_use {
+        if uses == 2 && !(locked[u] && locked[v]) {
+            heap.push(candidate(u, v, &quadrics));
+        }
+    }
+
+    let mut tri_alive = vec![true; local_tris.len()];
+    let mut alive_count = local_tris.len();
+    let mut max_err_sq = 0.0f64;
+    let mut neighbours = Vec::new();
+    while alive_count > target_tris {
+        let Some(cand) = heap.pop() else { break };
+        let ru = find(&mut remap, cand.u);
+        let rv = find(&mut remap, cand.v);
+        if ru == rv || (locked[ru] && locked[rv]) {
+            continue;
+        }
+
+        // Previous contractions may have moved both endpoints, accumulated
+        // more planes, or changed which endpoint must stay fixed. Never
+        // collapse a long chain at the original cost of its shortest edge.
+        let current = candidate(ru, rv, &quadrics);
+        if current.cost > cand.cost {
+            heap.push(current);
+            continue;
+        }
+        let (dst, src) = if current.keep_v { (rv, ru) } else { (ru, rv) };
+        let pdst = pos(dst);
+
+        // Require a live interior edge and the link condition. Reject
+        // inversions and collapsed triangles outside the removed edge.
+        neighbours.clear();
+        let mut common = 0;
+        let mut removed = 0;
+        let mut valid = true;
+        for &ti in &adj_tris[src] {
+            if !tri_alive[ti] {
+                continue;
+            }
+            let tri = local_tris[ti];
+            for &i in &tri {
+                if i != src && i != dst && !neighbours.contains(&i) {
+                    neighbours.push(i);
+                }
+            }
+            if tri.contains(&dst) {
+                removed += 1;
+            } else {
+                let normal = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a);
+                let before = normal(tri.map(pos));
+                let after = normal(tri.map(|i| if i == src { pdst } else { pos(i) }));
+                // Also compare with the original face. Several individually
+                // valid turns must not accumulate into a folded sliver.
+                if before.dot(after) <= 0. || normals[ti].dot(after) < 0.5 * after.length() {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid || removed != 2 {
+            continue;
+        }
+        for &ti in &adj_tris[dst] {
+            if !tri_alive[ti] {
+                continue;
+            }
+            for &i in &local_tris[ti] {
+                if let Some(k) = neighbours.iter().position(|&v| v == i) {
+                    neighbours.swap_remove(k);
+                    common += 1;
+                }
+            }
+        }
+        if common != 2 {
+            continue;
+        }
+
+        let mut q_merged = quadrics[dst];
+        q_merged.add(&quadrics[src]);
+        max_err_sq = max_err_sq.max(q_merged.eval(pdst));
+        remap[src] = dst;
+        quadrics[dst] = q_merged;
+        for ti in std::mem::take(&mut adj_tris[src]) {
+            if !tri_alive[ti] {
+                continue;
+            }
+            let t = &mut local_tris[ti];
+            if t.contains(&dst) {
+                tri_alive[ti] = false;
+                alive_count -= 1;
+            } else {
+                for v in t.iter_mut() {
+                    if *v == src {
+                        *v = dst;
+                    }
+                }
+                adj_tris[dst].push(ti);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(alive_count);
+    for (ti, &alive) in tri_alive.iter().enumerate() {
+        if !alive {
+            continue;
+        }
+        let t = local_tris[ti];
+        let a = find(&mut remap, t[0]);
+        let b = find(&mut remap, t[1]);
+        let c = find(&mut remap, t[2]);
+        if a != b && b != c && c != a {
+            out.push([l2g[a], l2g[b], l2g[c]]);
+        }
+    }
+    if out.is_empty() {
+        return (group_tris.to_vec(), 0.0);
+    }
+    (out, (max_err_sq.sqrt() as f32).max(0.002))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_collapses_reprice_edges_and_keep_orientation() {
+        // Curved strip with deliberately uneven tessellation.
+        let n = 24u32;
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for z in 0..=n {
+            for x in 0..=n {
+                let u = (x as f32 / n as f32).powi(2);
+                let v = z as f32 / n as f32;
+                positions.push([u, 0.05 * (6. * u).sin() * (5. * v).cos(), v]);
+                if x < n && z < n {
+                    let a = z * (n + 1) + x;
+                    triangles.extend([[a, a + n + 1, a + 1], [a + 1, a + n + 1, a + n + 2]]);
+                }
+            }
+        }
+        let simplify =
+            || simplify_group_qem(&positions, &triangles, &HashSet::new(), triangles.len() / 2);
+        let (cut, error) = simplify();
+        assert_eq!(cut, simplify().0);
+        assert!(cut.len() <= triangles.len() / 2);
+        assert!(error < 0.021, "smooth patch error {error}");
+        for tri in cut {
+            let [a, b, c] = tri.map(|i| Vec3::from_array(positions[i as usize]));
+            assert!((b - a).cross(c - a).y > 0.);
+        }
+    }
+}
