@@ -215,12 +215,13 @@ pub(super) fn resolve(stage: &Vsm, env: &RenderContext, rdg: &mut GpuSystemGraph
         )
     };
     let limit = env.config.page_budgets.shadow_job_limit;
+    let [near_clusters, far_clusters] = fb.shadow_triangle_queues();
     let cull = ShadowCullPush {
         camera_bda: fb.camera_buf.device_address,
         instances_bda: scene.instances_gpu_buf.device_address,
         skin_mats_bda: fb.skins_gpu_buf.device_address,
-        shadow_near_buf_bda: fb.shadow_near_clusters_buf.device_address,
-        shadow_far_buf_bda: fb.shadow_far_clusters_buf.device_address,
+        shadow_near_buf_bda: near_clusters.device_address,
+        shadow_far_buf_bda: far_clusters.device_address,
         shadow_near_bricks_bda: fb.shadow_near_bricks_buf.device_address,
         shadow_far_bricks_bda: fb.shadow_far_bricks_buf.device_address,
         cluster_args_bda: fb.cluster_args_buf.device_address,
@@ -258,16 +259,23 @@ pub(super) fn resolve(stage: &Vsm, env: &RenderContext, rdg: &mut GpuSystemGraph
         );
         return;
     }
+    let list_access = if retry { Update } else { Write };
     buffers.extend([
         (rdg.track_buffer(scene.instances_gpu_buf.handle), Read),
         (rdg.track_buffer(work.handle), Read),
         (rdg.track_buffer(fb.skins_gpu_buf.handle), Read),
         (rdg.track_buffer(scene.material_table_buf.handle), Read),
         (mapping, Read),
-        (rdg.track_buffer(fb.shadow_near_clusters_buf.handle), Update),
-        (rdg.track_buffer(fb.shadow_far_clusters_buf.handle), Update),
-        (rdg.track_buffer(fb.shadow_near_bricks_buf.handle), Update),
-        (rdg.track_buffer(fb.shadow_far_bricks_buf.handle), Update),
+        (rdg.track_buffer(near_clusters.handle), list_access),
+        (rdg.track_buffer(far_clusters.handle), list_access),
+        (
+            rdg.track_buffer(fb.shadow_near_bricks_buf.handle),
+            list_access,
+        ),
+        (
+            rdg.track_buffer(fb.shadow_far_bricks_buf.handle),
+            list_access,
+        ),
         (rdg.track_buffer(fb.geom_feedback_buf.handle), Update),
         (rdg.track_buffer(fb.geom_page_used_bits_buf.handle), Update),
     ]);

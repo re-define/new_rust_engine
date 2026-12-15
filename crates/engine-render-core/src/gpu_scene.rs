@@ -203,8 +203,9 @@ impl GpuSceneCache {
     /// Queue entries per cascade, in mesh workgroups (not individual bricks).
     pub const MAX_SHADOW_BRICK_JOBS: usize = 524_288;
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
-    // Mirrors packShadowTriangleJob in common.slang. Keep each queue at 4 MiB.
-    const SHADOW_CLUSTER_BYTES: usize = std::mem::size_of::<[u32; 2]>();
+    // One uint4 per BVH node. The same bytes hold two uint2 records from
+    // packShadowTriangleJob once the shadow walk has emitted its ranges.
+    const NODE_QUEUE_BYTES: usize = Self::MAX_BVH_QUEUE * std::mem::size_of::<[u32; 4]>();
     pub const MAX_SHADOW_CLUSTERS: usize = {
         assert!(Self::MAX_INSTANCES <= 1 << 17);
         assert!(Self::MAX_ASSEMBLY_PARTS < 1 << 15);
@@ -212,7 +213,7 @@ impl GpuSceneCache {
         let page_limit = 1 << (28 - engine_assets::CLUSTER_INDEX_BITS);
         assert!(GeometryStreamingSystem::MAX_ROOT_PAGES <= page_limit);
         assert!(GeometryStreamingSystem::MAX_STREAMING_PAGES <= page_limit);
-        (4 * 1024 * 1024) / Self::SHADOW_CLUSTER_BYTES
+        Self::NODE_QUEUE_BYTES / std::mem::size_of::<[u32; 2]>()
     };
     pub const MAX_SHADED_PIXELS: usize = 4_194_304; // Supports up to 2560×1600 / 4K compacted per-pixel bins!
 

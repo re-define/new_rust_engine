@@ -209,7 +209,7 @@ fn shadows(g: &mut RenderSystemGraph) {
                 "Materials",
                 "SkinBuffer",
             ])
-            .writes(&["ShadowJobs", "ClusterArgs", "GeometryFeedback"]),
+            .writes(&["NodeQueue", "ShadowJobs", "ClusterArgs", "GeometryFeedback"]),
         Vsm::Cull,
     );
     g.add(
@@ -231,7 +231,7 @@ fn shadows(g: &mut RenderSystemGraph) {
                 "Materials",
                 "SkinBuffer",
             ])
-            .writes(&["ShadowJobs", "ClusterArgs", "GeometryFeedback"]),
+            .writes(&["NodeQueue", "ShadowJobs", "ClusterArgs", "GeometryFeedback"]),
         Vsm::Retry,
     );
     g.add(
@@ -261,6 +261,7 @@ fn shadows(g: &mut RenderSystemGraph) {
             .after(&["VsmClearTiles", "ShadowCheckRetry", "IndexedShadowCull"])
             .reads(&[
                 "VsmMapping",
+                "NodeQueue",
                 "ShadowJobs",
                 "IndexedShadowLists",
                 "SkinBuffer",
@@ -271,7 +272,12 @@ fn shadows(g: &mut RenderSystemGraph) {
     g.add(
         S::new("VsmRasterFar")
             .after(&["ShadowCheckRetry", "IndexedShadowCull"])
-            .reads(&["ShadowJobs", "IndexedShadowLists", "SkinBuffer"])
+            .reads(&[
+                "NodeQueue",
+                "ShadowJobs",
+                "IndexedShadowLists",
+                "SkinBuffer",
+            ])
             .writes(&["FarDepth"]),
         Vsm::RasterFar,
     );

@@ -86,8 +86,6 @@ pub struct DynamicFrameBuffers {
     pub brick_soft_pass2_buf: GpuBuffer,
     /// 4 blocks × 64 logarithmic depth buckets (`uint[256] = 1024B`) for Front-to-Back Voxel Sort!
     pub brick_depth_buckets_buf: GpuBuffer,
-    pub shadow_near_clusters_buf: GpuBuffer,
-    pub shadow_far_clusters_buf: GpuBuffer,
     /// Dedicated VSM and horizon cascade `4×4×4` Voxel Brick work queues (`brick_shadow_mesh.slang`)
     pub shadow_near_bricks_buf: GpuBuffer,
     pub shadow_far_bricks_buf: GpuBuffer,
@@ -116,6 +114,14 @@ pub struct DynamicFrameBuffers {
 }
 
 impl DynamicFrameBuffers {
+    /// Borrow the traversal scratch as near and far triangle lists. The
+    /// full cut reads only ranges, the root retry reads instance IDs. Both
+    /// finish before the next use of this frame slot for traversal. Track
+    /// these same handles in the graph to order the last node read and reuse.
+    pub fn shadow_triangle_queues(&self) -> [&GpuBuffer; 2] {
+        [&self.bvh_nodes_a_buf, &self.bvh_nodes_b_buf]
+    }
+
     pub(super) fn new(device: &Arc<VulkanDevice>, slot: usize) -> Result<Self> {
         let buffer = |class, name: &str, size, flags, memory| {
             GpuBuffer::new(
@@ -310,21 +316,21 @@ impl DynamicFrameBuffers {
             bvh_nodes_a_buf: buffer(
                 MemoryClass::Visibility,
                 "BvhNodesA",
-                (GpuSceneCache::MAX_BVH_QUEUE * 16) as u64,
+                GpuSceneCache::NODE_QUEUE_BYTES as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             bvh_nodes_b_buf: buffer(
                 MemoryClass::Visibility,
                 "BvhNodesB",
-                (GpuSceneCache::MAX_BVH_QUEUE * 16) as u64,
+                GpuSceneCache::NODE_QUEUE_BYTES as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             bvh_deferred_buf: buffer(
                 MemoryClass::Visibility,
                 "BvhDeferred",
-                (GpuSceneCache::MAX_BVH_QUEUE * 16) as u64,
+                GpuSceneCache::NODE_QUEUE_BYTES as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
@@ -417,20 +423,6 @@ impl DynamicFrameBuffers {
                 "BrickDepthBuckets",
                 1024, // 4 blocks × 64 logarithmic depth buckets × 4 bytes
                 Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?,
-            shadow_near_clusters_buf: buffer(
-                MemoryClass::Shadow,
-                "ShadowNearClusters",
-                (GpuSceneCache::MAX_SHADOW_CLUSTERS * GpuSceneCache::SHADOW_CLUSTER_BYTES) as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            shadow_far_clusters_buf: buffer(
-                MemoryClass::Shadow,
-                "ShadowFarClusters",
-                (GpuSceneCache::MAX_SHADOW_CLUSTERS * GpuSceneCache::SHADOW_CLUSTER_BYTES) as u64,
-                Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             shadow_near_bricks_buf: buffer(

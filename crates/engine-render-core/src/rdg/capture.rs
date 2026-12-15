@@ -286,8 +286,6 @@ impl GpuSystemGraph {
             brick_soft_pass1_buf,
             brick_soft_pass2_buf,
             brick_depth_buckets_buf,
-            shadow_near_clusters_buf,
-            shadow_far_clusters_buf,
             shadow_near_bricks_buf,
             shadow_far_bricks_buf,
             mat_pixel_list_buf,

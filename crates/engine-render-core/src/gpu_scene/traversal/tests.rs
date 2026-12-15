@@ -70,6 +70,7 @@ fn adaptive_dispatch_covers_each_node_once_across_two_dimensional_rows() {
     }
     for count in [
         DAG_TRI_LIMIT,
+        GpuSceneCache::MAX_SHADOW_CLUSTERS as u32,
         GpuSceneCache::MAX_CLUSTERS as u32 / (64 / DAG_RANGE_WIDTH),
     ] {
         assert!(count > 65535);

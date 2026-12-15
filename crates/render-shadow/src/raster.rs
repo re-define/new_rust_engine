@@ -9,13 +9,14 @@ pub(super) fn record(
 ) -> Result<()> {
     let scene = env.gpu_scene;
     let fb = &scene.frame_bufs[env.frame_slot];
+    let [near_clusters, far_clusters] = fb.shadow_triangle_queues();
     let smap_id = (!virtual_pages).then_some(bb.shadow_map_far);
     let (pass_name, indirect, visible, clusters, bricks, tri, brick) = if virtual_pages {
         (
             "VsmRasterDirtyPages",
             &fb.indirect_near_buf,
             &fb.visible_near_buf,
-            &fb.shadow_near_clusters_buf,
+            near_clusters,
             &fb.shadow_near_bricks_buf,
             cluster_args::SHADOW_NEAR_TRI,
             cluster_args::SHADOW_NEAR_BRICK,
@@ -25,7 +26,7 @@ pub(super) fn record(
             "ShadowDepthPass_Far",
             &fb.indirect_far_buf,
             &fb.visible_far_buf,
-            &fb.shadow_far_clusters_buf,
+            far_clusters,
             &fb.shadow_far_bricks_buf,
             cluster_args::SHADOW_FAR_TRI,
             cluster_args::SHADOW_FAR_BRICK,
