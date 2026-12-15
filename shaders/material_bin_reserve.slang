@@ -27,10 +27,16 @@ void cs_main(uint3 gtid : SV_GroupThreadID) {
         meta[b].pixel_count = clamped_cnt;
         meta[b].range_start = cursor;
         meta[b].scatter_cursor = 0u;
-        meta[b]._pad0 = 0u;
 
-        mat_args[b * 4u + 0u] = (clamped_cnt + 63u) / 64u;
-        mat_args[b * 4u + 1u] = (clamped_cnt > 0u) ? 1u : 0u;
+        // A 4K wall can put 129,600 groups in one bin. Stay within the
+        // portable 65,535 limit per axis without padding an entire row.
+        uint groups = (clamped_cnt + 63u) / 64u;
+        uint rows = (groups + 65534u) / 65535u;
+        uint columns = (groups + max(1u, rows) - 1u) / max(1u, rows);
+        meta[b].groups_per_row = columns;
+
+        mat_args[b * 4u + 0u] = columns;
+        mat_args[b * 4u + 1u] = rows;
         mat_args[b * 4u + 2u] = (clamped_cnt > 0u) ? 1u : 0u;
         mat_args[b * 4u + 3u] = clamped_cnt;
 

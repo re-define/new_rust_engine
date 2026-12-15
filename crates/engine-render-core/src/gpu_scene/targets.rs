@@ -108,6 +108,8 @@ pub struct FrameRenderTargets {
     /// Packed 4-bit/pixel 8×8-tile ShadingMask (`8 uints / tile = 0.5 B/px`) written by `material_bin_count`
     /// and read in O(1) by `material_bin_scatter` (zero VisBuffer/Instance/Material BDA chases!).
     pub shading_mask_buf: GpuBuffer,
+    /// One packed coordinate per visible pixel at the internal extent.
+    pub mat_pixel_list_buf: GpuBuffer,
     /// Flat BDA Hi-Z pyramid buffer (`mips[0..N]` + camera footer) for Two-Pass Hi-Z Occlusion Culling.
     pub hiz_pyramid_buf: GpuBuffer,
     pub hiz_layout: HiZLayout,
@@ -232,6 +234,12 @@ impl FrameRenderTargets {
         let [fog_w, fog_h] = FOG_TILE.map(|v| v * FOG_ATLAS_SIDE);
         let w = width.max(16);
         let h = height.max(16);
+        // Pixel coordinates are stored as two u16s and the prefix sum runs
+        // over u32s. Validate before allocating any resolution-dependent data.
+        anyhow::ensure!(
+            w <= u32::from(u16::MAX) && h <= u32::from(u16::MAX),
+            "render extent {w}x{h} exceeds packed visibility coordinates"
+        );
         let compute_s_u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
 
         let full = [w, h];
@@ -402,6 +410,14 @@ impl FrameRenderTargets {
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryLocation::GpuOnly,
+        )?;
+        let mat_pixel_list_buf = GpuBuffer::new(
+            Arc::clone(&device),
+            MemoryClass::Visibility,
+            "MatPixelList",
+            u64::from(w) * u64::from(h) * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
         let shading_mask_bytes = (w.div_ceil(8) as u64) * (h.div_ceil(8) as u64) * 32;
@@ -580,6 +596,7 @@ impl FrameRenderTargets {
             readback_visibility: None,
             vis64_buf,
             shading_mask_buf,
+            mat_pixel_list_buf,
             hiz_pyramid_buf,
             hiz_layout,
             alias_regions,

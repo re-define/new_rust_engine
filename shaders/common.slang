@@ -449,7 +449,7 @@ struct GpuShadingBinMeta {
     uint pixel_count;          // Exact active pixel count belonging to this Shading Bin
     uint range_start;          // Exclusive prefix-sum start offset into flat `mat_pixel_list[]`
     uint scatter_cursor;       // Atomic scatter cursor during `material_bin_scatter`
-    uint _pad0;
+    uint groups_per_row;       // X dimension of this bin's 2D indirect dispatch
 };
 
 // =============================================================================

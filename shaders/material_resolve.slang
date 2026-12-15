@@ -173,7 +173,7 @@ float4 surfaceMotion(GpuCamera cam, GpuDrawInstance inst, float2 ndc, float3 pre
 void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     GpuVisFrameDesc vf = *(GpuVisFrameDesc*)pc.vis_frame_bda;
     GpuShadingBinMeta meta = ((GpuShadingBinMeta*)vf.mat_bin_meta_bda)[SHADING_BIN];
-    uint elem_idx = groupID.x * 64u + gtid.x;
+    uint elem_idx = (groupID.y * meta.groups_per_row + groupID.x) * 64u + gtid.x;
     if (elem_idx >= meta.pixel_count) return;
 
     uint list_idx = meta.range_start + elem_idx;

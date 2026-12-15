@@ -671,7 +671,7 @@ impl GpuSceneCache {
             soft_brick_p2_bda: fb.brick_soft_pass2_buf.device_address,
             trad_vis_p1_bda: fb.visible_main_buf.device_address,
             trad_vis_p2_bda: fb.visible_pass2_buf.device_address,
-            mat_pixel_list_bda: fb.mat_pixel_list_buf.device_address,
+            mat_pixel_list_bda: self.targets.mat_pixel_list_buf.device_address,
             mat_bin_meta_bda: fb.mat_bin_meta_buf.device_address,
             mat_args_bda: fb.mat_args_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,

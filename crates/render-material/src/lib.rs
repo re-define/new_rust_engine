@@ -4,7 +4,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_assets::ShadingModel;
 use engine_render_core::{
-    GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
 use engine_render_core::{RdgBufferId, RenderSystemGraph, SystemSpec as S};
@@ -144,7 +144,7 @@ impl RenderSystem for MaterialStage {
         let tiles_x = width.div_ceil(8);
         let tiles = [tiles_x, height.div_ceil(8), 1];
         let vis_frame_bda = fb.vis_frame_buf.device_address;
-        let max_shaded_pixels = GpuSceneCache::MAX_SHADED_PIXELS as u32;
+        let max_shaded_pixels = width * height;
         let meta = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
         let mut images = Vec::new();
         let mut buffers = Vec::new();
@@ -252,7 +252,7 @@ impl RenderSystem for MaterialStage {
                     ),
                     (meta, ComputeStorageReadWrite),
                     (
-                        rdg.track_buffer(fb.mat_pixel_list_buf.handle),
+                        rdg.track_buffer(t.mat_pixel_list_buf.handle),
                         ComputeStorageWrite,
                     ),
                 ]);
@@ -280,7 +280,7 @@ impl RenderSystem for MaterialStage {
                     (args_buffer, ComputeStorageRead),
                     (meta, ComputeStorageRead),
                     (
-                        rdg.track_buffer(fb.mat_pixel_list_buf.handle),
+                        rdg.track_buffer(t.mat_pixel_list_buf.handle),
                         ComputeStorageRead,
                     ),
                     (

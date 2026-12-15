@@ -89,8 +89,7 @@ pub struct DynamicFrameBuffers {
     /// Dedicated VSM and horizon cascade `4×4×4` Voxel Brick work queues (`brick_shadow_mesh.slang`)
     pub shadow_near_bricks_buf: GpuBuffer,
     pub shadow_far_bricks_buf: GpuBuffer,
-    /// Official UE Per-Pixel Material Shading Binning (`uint[MAX_SHADED_PIXELS]` + `GpuShadingBinMeta[6]` + `VkDispatchIndirectCommand[6]`)
-    pub mat_pixel_list_buf: GpuBuffer,
+    /// Per-bin counters, offsets and indirect dispatch dimensions.
     pub mat_bin_meta_buf: GpuBuffer,
     pub mat_args_buf: GpuBuffer,
     /// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA descriptor table (`GpuVisFrameDesc`)
@@ -436,13 +435,6 @@ impl DynamicFrameBuffers {
                 MemoryClass::Shadow,
                 "ShadowFarBricks",
                 (GpuSceneCache::MAX_SHADOW_BRICK_JOBS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            mat_pixel_list_buf: buffer(
-                MemoryClass::Frame,
-                "MatPixelList",
-                (GpuSceneCache::MAX_SHADED_PIXELS * 4) as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,

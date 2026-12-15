@@ -225,7 +225,6 @@ impl GpuSceneCache {
         assert!(Self::UNSORTED_SOFT_BRICKS_BYTES >= Self::DEFERRED_CLUSTERS_BYTES);
         Self::DEFERRED_CLUSTERS_BYTES / Self::TRIANGLE_JOB_BYTES
     };
-    pub const MAX_SHADED_PIXELS: usize = 4_194_304; // Supports up to 2560×1600 / 4K compacted per-pixel bins!
 
     pub fn new(
         device: Arc<VulkanDevice>,

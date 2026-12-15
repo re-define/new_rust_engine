@@ -230,6 +230,7 @@ impl GpuSystemGraph {
             readback_rgba8,
             vis64_buf,
             shading_mask_buf,
+            mat_pixel_list_buf,
             hiz_pyramid_buf
         );
         buffers!(
@@ -288,7 +289,6 @@ impl GpuSystemGraph {
             brick_depth_buckets_buf,
             shadow_near_bricks_buf,
             shadow_far_bricks_buf,
-            mat_pixel_list_buf,
             mat_bin_meta_buf,
             mat_args_buf,
             vis_frame_buf,

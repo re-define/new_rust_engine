@@ -9,7 +9,9 @@ use engine_runtime::{EngineConfig, EngineRuntime};
 use engine_world::{ChunkBlueprint, EntitySpawnDesc, RepresentationConfig, StreamingConfig};
 use glam::{DVec3, Vec3};
 
-fn fixture() -> Result<(
+fn fixture(
+    [width, height]: [u32; 2],
+) -> Result<(
     EngineRuntime,
     CameraSnapshot,
     engine_runtime::ResourceValidation,
@@ -18,8 +20,8 @@ fn fixture() -> Result<(
     let mut engine = EngineRuntime::new(
         EngineConfig {
             validation: validation.clone(),
-            width: 320,
-            height: 180,
+            width,
+            height,
             streaming: StreamingConfig {
                 representation: Some(RepresentationConfig {
                     leaf_m: 32.,
@@ -50,9 +52,9 @@ fn fixture() -> Result<(
         target: DVec3::ZERO,
         fov_y_rad: 1.,
         near: 0.1,
-        aspect: 320. / 180.,
-        width: 320,
-        height: 180,
+        aspect: width as f32 / height as f32,
+        width,
+        height,
         hour_of_day: 12.,
         sun_toward_sky: sun,
         moon_toward_sky: -sun,
@@ -66,7 +68,7 @@ fn fixture() -> Result<(
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn indexed_render_blocks_recover_primitives_beyond_the_first_16_bit_segment() -> Result<()> {
-    let (mut engine, cam, validation) = fixture()?;
+    let (mut engine, cam, validation) = fixture([320, 180])?;
     let assets = engine.assets.clone();
     let mut cube = primitives::unit_cube();
     cube.flags = MeshFlags::DAG_ELIGIBLE;
@@ -147,7 +149,7 @@ fn indexed_render_blocks_recover_primitives_beyond_the_first_16_bit_segment() ->
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
-    let (mut engine, mut cam, validation) = fixture()?;
+    let (mut engine, mut cam, validation) = fixture([320, 180])?;
     engine.render_config.enable_shadows = false;
     cam.world_pos = DVec3::new(4., 0., 8.);
     cam.target = DVec3::new(4., 0., 2.);
@@ -267,7 +269,7 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
 fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy() -> Result<()> {
     use engine_render_core::{DirectMode, layout::MAX_LIGHTS};
     use engine_world::LightComponent;
-    let (mut engine, cam, validation) = fixture()?;
+    let (mut engine, cam, validation) = fixture([320, 180])?;
     engine.render_config.options.direct = DirectMode::Clustered;
     engine.render_config.options.reflections = engine_render_core::ReflectionMode::Off;
     engine.render_config.enable_shadows = false;
@@ -356,7 +358,7 @@ fn a_full_froxel_preserves_the_last_light() -> Result<()> {
     use engine_render_core::layout::MAX_LIGHTS;
     use engine_world::LightComponent;
 
-    let (mut engine, cam, validation) = fixture()?;
+    let (mut engine, cam, validation) = fixture([320, 180])?;
     let mesh = engine
         .assets
         .insert_named("light/probe", primitives::unit_cube());
@@ -400,6 +402,62 @@ fn a_full_froxel_preserves_the_last_light() -> Result<()> {
         "{first:?} vs {end:?}"
     );
     engine.flush_gpu()?;
+    drop(engine);
+    validation.finish()
+}
+
+/// One surface fills the viewport. At UHD a single shading model needs
+/// 129,600 workgroups and the list must contain every visible pixel.
+#[test]
+#[ignore = "requires a Vulkan device and 4K render targets"]
+fn uhd_one_material_covers_every_visible_pixel_across_dispatch_rows() -> Result<()> {
+    let [w, h] = [3840, 2160];
+    let (mut engine, cam, validation) = fixture([w, h])?;
+    engine.render_config.options.direct = engine_render_core::DirectMode::Clustered;
+    engine.render_config.options.reflections = engine_render_core::ReflectionMode::Off;
+    engine.render_config.enable_shadows = false;
+    engine.render_config.denoise_mode = engine_render_core::DenoiseMode::Off;
+    let mesh = engine.assets.insert_named("wall", primitives::unit_cube());
+    let mat = engine.assets.insert_named(
+        "panel",
+        MaterialAsset {
+            emissive: [8., 0., 0.],
+            ..Default::default()
+        },
+    );
+    engine.world.spawn(EntitySpawnDesc {
+        mesh: mesh.id,
+        material: mat.id,
+        scale: Vec3::new(20., 20., 0.2),
+        tags: T::VISIBLE | T::TRADITIONAL_MESH | T::PERSISTENT,
+        ..Default::default()
+    })?;
+    for _ in 0..4 {
+        engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, "panel")?;
+    }
+    let out = engine.step_frame(cam, FrameInput::WARMUP, true, None, "panel")?;
+    let stats = out.metrics.gpu_stream;
+    let visible = out
+        .metrics
+        .visibility
+        .unwrap()
+        .iter()
+        .filter(|&&v| v != 0)
+        .count();
+    let red = out
+        .rgba8
+        .unwrap()
+        .chunks_exact(4)
+        .filter(|p| p[0] > p[2].saturating_add(32))
+        .count();
+    println!(
+        "UHD wall {visible} visible, {red} red, bins {:?}",
+        stats.material_bin_pixels
+    );
+    assert_eq!(visible, (w * h) as usize);
+    assert_eq!(stats.material_pixels_binned, w * h);
+    assert_eq!(stats.material_bin_pixels.into_iter().max(), Some(w * h));
+    assert_eq!(red, visible);
     drop(engine);
     validation.finish()
 }
