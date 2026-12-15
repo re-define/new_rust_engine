@@ -1,13 +1,13 @@
 library,model,vertices,triangles,materials
 botanics,PhoenixCanariensis,85549,113256,3
-botanics,AcerPalmatum,147671,146796,4
+botanics,AcerPalmatum,398583,458780,4
 botanics,BirdOfParadise,4269,5762,6
 botanics,SwordFern,12280,15360,3
 botanics,ReedBank,8930,10340,3
 gardenware,FlutedTerrazzo,2304,4408,3
 gardenware,StreetPlanter,6264,12372,5
-lagoon,Salix,134776,173848,4
-lagoon,LotusShoal,7824,11888,6
+lagoon,Salix,136462,177528,4
+lagoon,LotusShoal,19224,31408,9
 lagoon,ReflectionPool,19376,37720,7
 lagoon,Tide,193,192,1
 lagoon,MoonBridge,29708,58016,5

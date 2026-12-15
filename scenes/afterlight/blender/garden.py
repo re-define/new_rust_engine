@@ -1,5 +1,6 @@
 """Botanical meshes. Leaf blades have folded midribs, curved edges and no alpha cards."""
 
+from itertools import pairwise
 from math import cos, pi, sin, tau
 from random import Random
 
@@ -60,7 +61,9 @@ def palm(lib):
         for k in range(12):
             side = polar(tau * (k + j * 0.5) / 12)
             p = trunk(0.91 + j * 0.018)
-            m.rod("Bark", p + side * 0.146, p + side * 0.255 + Z * 0.17, 0.078, 10, 0.036)
+            m.rod(
+                "Bark", p + side * 0.146, p + side * 0.255 + Z * 0.17, 0.078, 10, 0.036
+            )
     for b in range(25):
         t = b / 25
         angle = tau * b * 0.381966 + rng.uniform(-0.13, 0.13)
@@ -85,7 +88,11 @@ def palm(lib):
             spread = (0.25 + 0.36 * sin(pi * s) ** 0.45) * (1 - s**4)
             for sign in [-1, 1]:
                 start = frond(s + rng.uniform(-0.006, 0.006))
-                d = (side * sign + along * (0.29 + 0.54 * s)) * spread * rng.uniform(0.86, 1.14)
+                d = (
+                    (side * sign + along * (0.29 + 0.54 * s))
+                    * spread
+                    * rng.uniform(0.86, 1.14)
+                )
                 d += Z * rng.uniform(-0.12, 0.24)
                 v = (along - side * sign * 0.42) * rng.uniform(0.028, 0.046)
                 blade(
@@ -100,6 +107,49 @@ def palm(lib):
                     0.55,
                 )
     lib.model("botanics", m)
+
+
+def bough(m, path, radii, sides):
+    """Taper, twist and thin longitudinal flutes in the actual bark silhouette."""
+    start = len(m.verts)
+    m.tube("Bark", path, radii, sides, caps=True)
+    for k, center in enumerate(path):
+        h = k / (len(path) - 1)
+        for i in range(sides):
+            j = start + k * sides + i
+            a = tau * i / sides + 0.43 * h
+            flute = 0.05 * sin(6 * a + h) + 0.038 * cos(3 * a) + 0.022 * cos(11 * a)
+            swell = 0.17 * (1.0 - h) ** 7 + 0.052 * sin(8 * h + 0.6 * sin(a))
+            v = Vector(m.verts[j]) - center
+            m.verts[j] = tuple(center + v * (1 + swell + flute))
+
+
+def palmate(m, color, pivot, d, side, r, turn):
+    """Seven lobes. Shoulders and sinus valleys fold around raised veins."""
+    normal = d.cross(side).normalized()
+    hub = m.push([pivot])
+
+    def point(fan, reach, lift):
+        a = fan * 0.67
+        span = r * reach * (1 - 0.049 * fan * fan)
+        camber = (lift + 0.073 * turn * fan) * span - 0.27 * span**2 / r
+        return pivot + (d * cos(a) + side * sin(a)) * span + normal * camber
+
+    prev = m.push([point(-3.5, 0.37, -0.045)])
+    for k in range(-3, 4):
+        mid = m.push(
+            [
+                point(k, 0.49, 0.176),
+                point(k - 0.225, 0.62, 0.018),
+                point(k, 1.0, 0.098),
+                point(k + 0.225, 0.64, 0.018),
+                point(k + 0.5, 0.37, -0.045),
+            ]
+        )
+        edge = [hub, prev, mid + 1, mid + 2, mid + 3, mid + 4, hub]
+        for a, b in pairwise(edge):
+            m.face(color, (mid, a, b), True)
+        prev = mid + 4
 
 
 def maple(lib):
@@ -118,50 +168,68 @@ def maple(lib):
             p = center + axis * 0.056 * size
             dir0 = axis + Z * rng.uniform(-0.9, 0.42)
             across = Z.cross(axis)
-            col = rng.choices(["Vermilion", "Maple", "Tip"], weights=[0.47, 0.40, 0.13])[0]
+            col = rng.choices(
+                ["Vermilion", "Maple", "Tip"], weights=[0.47, 0.40, 0.13]
+            )[0]
             r = rng.uniform(0.105, 0.164) * size
-            pts = [p + Z * 0.009]
-            for k in range(-6, 7):
-                ang = k * 0.36
-                amp = 0.47 if k % 2 else 1.0
-                length = r * amp * (1 - abs(k) * 0.082)
-                v = (dir0 * cos(ang) + across * sin(ang)) * length
-                pts.append(p + v - Z * (length * 0.3 * (ang * ang * 0.17 + 0.2)))
-            idx = m.push(pts)
-            for k in range(12):
-                m.face(col, (idx, idx + 1 + k, idx + 2 + k), True)
+            m.rod(col, center, p, size * 0.0021, 4, size * 0.00113, False)
+            palmate(m, col, p, dir0.normalized(), across, r, sin(i * 2.4 + a))
 
     def branch(a, b, r, r2):
         d = b - a
         mid = (
             a
             + 0.55 * d
-            + Vector((rng.uniform(-0.09, 0.09), rng.uniform(-0.09, 0.09), rng.uniform(0.02, 0.16)))
+            + Vector(
+                (
+                    rng.uniform(-0.09, 0.09),
+                    rng.uniform(-0.09, 0.09),
+                    rng.uniform(0.02, 0.16),
+                )
+            )
         )
-        path = [a.lerp(mid, t / 6).lerp(mid.lerp(b, t / 6), t / 6) for t in range(7)]
-        m.tube("Bark", path, [r + (r2 - r) * t / 6 for t in range(7)], 12 if r > 0.07 else 7)
+        steps = 24 if r > 0.065 else 6
+        path = []
+        lateral = Z.cross(d).normalized()
+        for i in range(steps + 1):
+            t = i / steps
+            curl = 0.58 * r * sin(2 * pi * t) * sin(pi * t)
+            path.append(a.lerp(mid, t).lerp(mid.lerp(b, t), t) + lateral * curl)
+        radii = [r + (r2 - r) * i / steps for i in range(steps + 1)]
+        if r > 0.065:
+            bough(m, path, radii, 36 if r > 0.2 else 20)
+        else:
+            m.tube("Bark", path, radii, 7)
         return path
 
     path = branch(Vector((0, 0, -0.12)), Vector((0.1, 0.16, 2.36)), 0.25, 0.115)
     for i in range(11):
         a = i * 2.399
         d = polar(a)
-        branch(path[0] + d * 0.66, path[1], 0.032, 0.124)
-        start = path[3 + i % 4]
+        branch(path[0] + d * 0.66, path[4], 0.032, 0.124)
+        start = path[9 + (7 * i + 1) % 16]
         h = i / 11
         end = start + d * (1.24 - 0.78 * h) + Z * (0.44 + 1.55 * h)
-        branch(start, end, 0.115 - 0.04 * h, 0.045)
+        limb = branch(start, end, 0.115 - 0.04 * h, 0.045)
         for j in range(6):
             a1 = a + (j - 2.5) * 0.62
-            end2 = end + polar(a1) * rng.uniform(0.43, 1.42) + Z * rng.uniform(0.15, 0.97)
-            branch(end, end2, 0.042, 0.015)
+            end2 = (
+                end + polar(a1) * rng.uniform(0.43, 1.42) + Z * rng.uniform(0.15, 0.97)
+            )
+            branch(limb[14 + 2 * j], end2, 0.042, 0.015)
             for k in range(5):
                 a2 = a1 + rng.uniform(-1.65, 1.65)
-                end3 = end2 + polar(a2) * rng.uniform(0.22, 0.64) + Z * rng.uniform(-0.17, 0.49)
+                end3 = (
+                    end2
+                    + polar(a2) * rng.uniform(0.22, 0.64)
+                    + Z * rng.uniform(-0.17, 0.49)
+                )
                 twigs = branch(end2, end3, 0.017, 0.005)
                 for q in range(4):
                     spray(
-                        twigs[2 + q], a2 + (-1) ** q * rng.uniform(0.1, 1.55), rng.uniform(0.74, 1.28)
+                        twigs[2 + q],
+                        a2 + (-1) ** q * rng.uniform(0.1, 1.55),
+                        rng.uniform(0.74, 1.28),
                     )
     lib.model("botanics", m)
 
@@ -174,7 +242,11 @@ def garden(lib):
         d = polar(a)
         root = d * rng.uniform(0.015, 0.29)
         upper = i / 32
-        tip = root + d * rng.uniform(0.22, 0.72) * (1 - 0.6 * upper) + Z * (0.15 + upper * 0.89)
+        tip = (
+            root
+            + d * rng.uniform(0.22, 0.72) * (1 - 0.6 * upper)
+            + Z * (0.15 + upper * 0.89)
+        )
         m.rod("Moss", root, tip, 0.012, 9, 0.008)
         delta = d * rng.uniform(0.38, 0.74) + Z * (0.1 + 0.62 * upper)
         blade(
@@ -277,11 +349,20 @@ def garden(lib):
         m.transform = frame((0, 0, 0), pi * 0.5 * side)
         m.box("Mint", (0, -1.354, 0.34), (1.8, 0.022, 0.026), 0.006, 2)
         for i in range(8):
-            m.box("Timber", (0, -1.13 - i * 0.035, 0.75), (2.25 + i * 0.07, 0.032, 0.095), 0.012, 2)
+            m.box(
+                "Timber",
+                (0, -1.13 - i * 0.035, 0.75),
+                (2.25 + i * 0.07, 0.032, 0.095),
+                0.012,
+                2,
+            )
     lib.model("gardenware", m)
     for name, plant in [("PotGreen", "BirdOfParadise"), ("PotFern", "SwordFern")]:
         lib.group(name).add("FlutedTerrazzo").add(plant, (0, 0, 0.64))
-    for name, tree in [("Phoenix", "PhoenixCanariensis"), ("ScarletTree", "AcerPalmatum")]:
+    for name, tree in [
+        ("Phoenix", "PhoenixCanariensis"),
+        ("ScarletTree", "AcerPalmatum"),
+    ]:
         g = lib.group(name).add("StreetPlanter").add(tree, (0, 0, 0.65))
         for i in range(4):
             g.add("ReedBank", polar(i * pi / 2) * 0.78 + Z * 0.71, 90 * i + 90, 0.94)
