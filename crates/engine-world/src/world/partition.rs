@@ -1,12 +1,45 @@
 //! Streaming ownership and commit barriers. Spatial blocks remain accessible to render extraction.
 use super::*;
 mod build;
+use crate::streaming::{CellCounts, CellRows};
+
+impl CellCounts {
+    fn blocks(self) -> usize {
+        self.overlay.div_ceil(BLOCK_ENTITY_CAPACITY) + self.shared.div_ceil(BLOCK_ENTITY_CAPACITY)
+    }
+    // Original indices are stable within a layer, including after actor promotions.
+    fn slot(self, state: ChunkResidency, i: usize) -> (Layer, usize) {
+        if i < self.overlay {
+            (Layer::overlay(state), i)
+        } else {
+            (Layer::Shared, i - self.overlay)
+        }
+    }
+    // Physical rows are dense and exclude actors that already left the cell.
+    fn location(self, i: usize) -> (usize, usize) {
+        if i < self.overlay {
+            (i / BLOCK_ENTITY_CAPACITY, i % BLOCK_ENTITY_CAPACITY)
+        } else {
+            let j = i - self.overlay;
+            (
+                self.overlay.div_ceil(BLOCK_ENTITY_CAPACITY) + j / BLOCK_ENTITY_CAPACITY,
+                j % BLOCK_ENTITY_CAPACITY,
+            )
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum Retire {
+    All,
+    Authored,
+    Overlay(ChunkResidency),
+}
 
 #[derive(Default)]
 pub(super) struct WorldPartition {
     pub(super) blueprints: HashMap<IVec3, ChunkSource>,
     // Authored slot -> live actor promoted out of its original layer.
-    pub(super) promoted: HashMap<IVec3, HashMap<(bool, usize), EntityId>>,
+    pub(super) promoted: HashMap<IVec3, HashMap<(Layer, usize), EntityId>>,
     stream_index: crate::streaming::StreamIndex,
     stream_queue: StreamQueue,
     building: Option<build::Build>,
@@ -38,21 +71,32 @@ impl World {
     /// its 64 KiB `BlockId`s directly back to `WorldMemoryArena`'s free-list with zero heap fragmentation.
     pub fn unload_chunk(&mut self, coord: IVec3) {
         self.partition.stream_index.reset(coord);
-        self.retire_blocks(coord, false);
+        self.retire_blocks(coord, Retire::All);
         self.cancel_build(coord);
         self.partition.stream_queue.cancel(coord);
     }
 
-    fn retire_blocks(&mut self, coord: IVec3, authored_only: bool) {
+    fn retire_blocks(&mut self, coord: IVec3, scope: Retire) {
         let Some(mut chunk) = self.spatial.chunks.remove(&coord) else {
             return;
         };
-        self.components.retire_cell(coord, &mut self.registry);
+        let retain_shared = matches!(scope, Retire::Overlay(_))
+            && chunk
+                .blocks
+                .iter()
+                .any(|&bid| self.spatial.arena.header(bid).archetype_id == SHARED);
+        if !retain_shared {
+            self.components.retire_cell(coord, &mut self.registry);
+        }
         chunk.blocks.retain(|&bid| {
-            if authored_only && self.spatial.arena.header(bid).archetype_id != AUTHORED {
+            let header = self.spatial.arena.header(bid);
+            if matches!(scope, Retire::Overlay(_)) && header.archetype_id == SHARED {
                 return true;
             }
-            let count = self.spatial.arena.header(bid).count as usize;
+            if !matches!(scope, Retire::All) && !matches!(header.archetype_id, AUTHORED | SHARED) {
+                return true;
+            }
+            let count = header.count as usize;
             for i in 0..count {
                 let bytes = self.spatial.arena.block_bytes(bid);
                 let (id, tags) = (block_soa::ids(bytes)[i], block_soa::tags(bytes)[i]);
@@ -64,6 +108,10 @@ impl World {
         if !chunk.blocks.is_empty() {
             chunk.residency = ChunkResidency::Unloaded;
             self.spatial.chunks.insert(coord, chunk);
+            if let Retire::Overlay(desired) = scope {
+                // Only shared visuals and runtime blocks can remain here.
+                self.set_residency(coord, desired);
+            }
         }
     }
 
@@ -84,7 +132,7 @@ impl World {
         } else {
             self.partition.stream_index.reset(coord);
         }
-        self.retire_blocks(coord, true);
+        self.retire_blocks(coord, Retire::Authored);
     }
 
     pub fn blueprints(&self) -> &HashMap<IVec3, ChunkSource> {
@@ -115,16 +163,13 @@ impl World {
         self.stream(sources, true, direction.normalize_or_zero())
     }
 
-    fn toggle_simulation(&mut self, coord: IVec3, desired: ChunkResidency) {
-        let chunk = self
-            .spatial
-            .chunks
-            .get_mut(&coord)
-            .expect("resident detail layer");
+    fn set_residency(&mut self, coord: IVec3, desired: ChunkResidency) {
+        let chunk = self.spatial.chunks.get_mut(&coord).expect("resident layer");
         chunk.residency = desired;
         let active = desired == ChunkResidency::ActiveSim;
         for &bid in &chunk.blocks {
-            if self.spatial.arena.header(bid).archetype_id != AUTHORED {
+            let owner = self.spatial.arena.header(bid).archetype_id;
+            if !matches!(owner, AUTHORED | SHARED) {
                 continue;
             }
             let bytes = self.spatial.arena.block_bytes_mut(bid);
@@ -142,6 +187,13 @@ impl World {
                 }
             }
             for tags in block_soa::tags_mut(bytes) {
+                if owner == SHARED {
+                    if desired == ChunkResidency::ProxyOnly {
+                        tags.insert(EntityTags::HLOD_PROXY);
+                    } else {
+                        tags.remove(EntityTags::HLOD_PROXY);
+                    }
+                }
                 apply_residency_tags(tags, active);
             }
         }
@@ -173,19 +225,24 @@ impl World {
         }
     }
 
-    fn spawn_count(&self, coord: IVec3, detail: bool, rows: usize) -> usize {
-        let moved = self.partition.promoted.get(&coord).map_or(0, |slots| {
-            slots
-                .iter()
-                .filter(|&(&(layer, index), &id)| {
-                    layer == detail && index < rows && self.is_alive(id)
-                })
-                .count()
-        });
-        rows - moved
+    fn spawn_count(&self, coord: IVec3, desired: ChunkResidency, total: CellCounts) -> CellCounts {
+        let mut count = total;
+        if let Some(slots) = self.partition.promoted.get(&coord) {
+            for (&(layer, index), &id) in slots {
+                if self.is_alive(id) {
+                    if layer == Layer::Shared && index < total.shared {
+                        count.shared -= 1
+                    }
+                    if layer == Layer::overlay(desired) && index < total.overlay {
+                        count.overlay -= 1
+                    }
+                }
+            }
+        }
+        count
     }
 
-    fn has_room(&self, coord: IVec3, rows: usize) -> bool {
+    fn has_room(&self, coord: IVec3, blocks: usize) -> bool {
         let reclaim = self.spatial.chunks.get(&coord).map_or(0, |chunk| {
             chunk
                 .blocks
@@ -193,8 +250,7 @@ impl World {
                 .filter(|&&bid| self.spatial.arena.header(bid).archetype_id == AUTHORED)
                 .count()
         });
-        rows.div_ceil(BLOCK_ENTITY_CAPACITY)
-            <= self.spatial.arena.free_blocks_count() as usize + reclaim
+        blocks <= self.spatial.arena.free_blocks_count() as usize + reclaim
     }
 
     fn cancel_build(&mut self, coord: IVec3) {
@@ -212,15 +268,14 @@ impl World {
         &self,
         coord: IVec3,
         desired: ChunkResidency,
-        index: usize,
+        slot: (Layer, usize),
         d: &mut EntitySpawnDesc,
     ) -> bool {
-        let detail = desired >= ChunkResidency::LoadedDormant;
         if self
             .partition
             .promoted
             .get(&coord)
-            .and_then(|slots| slots.get(&(detail, index)))
+            .and_then(|slots| slots.get(&slot))
             .is_some_and(|&id| self.is_alive(id))
         {
             return false;
@@ -239,6 +294,7 @@ impl World {
         &mut self,
         coord: IVec3,
         desired: ChunkResidency,
+        cold: bool,
         stats: &mut StreamingStats,
         budget: Option<std::time::Instant>,
     ) -> Result<bool> {
@@ -253,8 +309,9 @@ impl World {
                 let Some(total) = self.partition.stream_queue.ready(coord) else {
                     return Ok(false);
                 };
-                let len = self.spawn_count(coord, detail, total);
-                if !self.has_room(coord, len) {
+                let count = self.spawn_count(coord, desired, total);
+                let len = count.total();
+                if !self.has_room(coord, count.blocks()) {
                     return Ok(false);
                 }
                 let large = len > self.config.max_spawns_per_frame.min(256);
@@ -267,8 +324,9 @@ impl World {
                 }
                 let (rows, receipt) = self.partition.stream_queue.take(coord)?;
                 if large {
-                    self.partition.building =
-                        Some(build::Build::new(self, coord, desired, rows, len, receipt)?);
+                    self.partition.building = Some(build::Build::new(
+                        self, coord, desired, rows, count, receipt,
+                    )?);
                 } else {
                     self.publish_rows(coord, desired, rows, stats)?;
                     receipt.finish("CellPublished", self.partition.stream_queue.frame);
@@ -283,10 +341,13 @@ impl World {
             building.publish(self);
             return Ok(true);
         } else {
-            self.partition.blueprints[&coord].read(coord, detail)?
+            self.partition.blueprints[&coord].read_on(coord, detail, cold, None)?
         };
         anyhow::ensure!(
-            self.has_room(coord, self.spawn_count(coord, detail, rows.len())),
+            self.has_room(
+                coord,
+                self.spawn_count(coord, desired, rows.counts()).blocks()
+            ),
             "no space for chunk {coord:?}"
         );
         self.publish_rows(coord, desired, rows, stats)?;
@@ -297,18 +358,20 @@ impl World {
         &mut self,
         coord: IVec3,
         desired: ChunkResidency,
-        rows: Vec<EntitySpawnDesc>,
+        rows: CellRows,
         stats: &mut StreamingStats,
     ) -> Result<()> {
-        self.retire_blocks(coord, true);
+        self.retire_blocks(coord, Retire::Overlay(desired));
         self.ensure_chunk(coord, desired).residency = desired;
-        for (index, mut d) in rows.into_iter().enumerate() {
-            if !self.prepare_row(coord, desired, index, &mut d) {
+        let total = rows.counts();
+        for (index, mut d) in rows.into_rows().into_iter().enumerate() {
+            let slot = total.slot(desired, index);
+            if !self.prepare_row(coord, desired, slot, &mut d) {
                 continue;
             }
             let phys = d.tags.contains(EntityTags::PHYSICS_ACTIVE);
-            let id = self.spawn_inner(d, Some(coord))?;
-            self.registry.locations[id.index as usize].source_row = index as u32;
+            let id = self.spawn_inner(d, Some((coord, slot.0)))?;
+            self.registry.locations[id.index as usize].source_row = slot.1 as u32;
             if phys {
                 self.activity.entered_active_physics.push(id);
             }
@@ -369,7 +432,7 @@ impl World {
         if let Some(b) = &self.partition.building
             && (!budgeted
                 || !changes.iter().any(|c| c.0 == b.coord && c.2 == b.desired)
-                || self.spawn_count(b.coord, b.desired >= LoadedDormant, b.total) != b.count)
+                || self.spawn_count(b.coord, b.desired, b.total) != b.count)
         {
             self.cancel_build(b.coord);
         }
@@ -384,7 +447,7 @@ impl World {
                 };
                 rank(a.2).cmp(&rank(b.2)).then_with(|| a.3.total_cmp(&b.3))
             });
-            for &(coord, _, desired, _, toggle, _) in &changes {
+            for &(coord, current, desired, _, toggle, _) in &changes {
                 if !toggle
                     && desired != Unloaded
                     && self
@@ -396,6 +459,7 @@ impl World {
                     self.partition.stream_queue.request(
                         coord,
                         desired,
+                        current == Unloaded,
                         &self.partition.blueprints[&coord],
                         cfg.io_workers,
                     )?;
@@ -419,12 +483,18 @@ impl World {
                 break;
             }
             if desired == Unloaded {
-                self.retire_blocks(coord, true);
+                self.retire_blocks(coord, Retire::Authored);
                 stats.chunks_unloaded_this_frame += 1;
             } else if toggle {
-                self.toggle_simulation(coord, desired);
+                self.set_residency(coord, desired);
             } else {
-                if !self.commit_layer(coord, desired, &mut stats, budgeted.then_some(start))? {
+                if !self.commit_layer(
+                    coord,
+                    desired,
+                    current == Unloaded,
+                    &mut stats,
+                    budgeted.then_some(start),
+                )? {
                     continue;
                 }
                 stats.prepared_chunks += u32::from(budgeted);

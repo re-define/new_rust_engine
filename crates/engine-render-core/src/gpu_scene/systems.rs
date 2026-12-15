@@ -169,7 +169,7 @@ impl GpuSceneCache {
             let tags = item.geometry().tags;
             let mut flags = 0u32;
             if tags.intersects(EntityTags::VOXEL_FOLIAGE | EntityTags::WIND_ANIMATED) {
-                if tags.contains(EntityTags::VOXEL_FOLIAGE) {
+                if tags.intersects(EntityTags::VOXEL_FOLIAGE | EntityTags::HLOD_PROXY) {
                     voxel_foliage_cnt += 1;
                 } else {
                     skeletal_foliage_cnt += 1;

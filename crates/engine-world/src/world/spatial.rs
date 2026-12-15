@@ -182,10 +182,13 @@ impl World {
 
             let (dst_bid, dst_row) = self.insert_spatial_row(req.to_chunk, row, 0)?;
 
-            if self.spatial.arena.header(src_loc.block_id).archetype_id == AUTHORED {
-                let detail =
-                    self.spatial.chunks[&req.from_chunk].residency >= ChunkResidency::LoadedDormant;
-                let slot = (detail, src_loc.source_row as usize);
+            if src_loc.authored {
+                let layer = if self.spatial.arena.header(src_loc.block_id).archetype_id == SHARED {
+                    Layer::Shared
+                } else {
+                    Layer::overlay(self.spatial.chunks[&req.from_chunk].residency)
+                };
+                let slot = (layer, src_loc.source_row as usize);
                 self.partition
                     .promoted
                     .entry(req.from_chunk)

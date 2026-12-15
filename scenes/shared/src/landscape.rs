@@ -1,8 +1,7 @@
-//! Both streaming layers use the same mesh DAGs. Switching a partition
-//! changes ownership, never the shape, shading or wind phase of a tree.
+//! Shared static visuals keep the same entity, geometry and wind phase across residency changes.
 use super::*;
 use engine_assets::{
-    MeshAsset, MeshFlags, PhysicsProxyAsset, ShadingModel, load_clod_v2, primitives,
+    MeshAsset, PhysicsProxyAsset, ShadingModel, load_clod_v2, primitives,
     skin_foliage_mesh_in_bounds,
 };
 use engine_world::{ChunkBlueprint, streaming::chunk_coord};
@@ -66,24 +65,13 @@ impl Cells {
 
     /// Retain the same mesh at distance for cheap surfaces and native cluster LODs.
     pub fn add(&mut self, row: EntitySpawnDesc, far: bool) {
-        let mesh = row.mesh;
-        self.add_with_proxy(row, far.then_some(mesh));
-    }
-
-    pub fn add_with_proxy(&mut self, row: EntitySpawnDesc, proxy: Option<AssetId>) {
         let bp = self.at(row.world_position);
-        if let Some(mesh) = proxy {
-            bp.proxy_entities.push(EntitySpawnDesc {
-                tags: proxy_tags(row.tags),
-                mesh,
-                material: row.material,
-                rotation: row.rotation,
-                scale: row.scale,
-                world_position: row.world_position,
-                ..Default::default()
-            });
+        if far {
+            debug_assert!(row.can_share_visual());
+            bp.shared_entities.push(row);
+        } else {
+            bp.detail_entities.push(row);
         }
-        bp.detail_entities.push(row);
     }
 
     pub fn publish(self, world: &mut World) {
@@ -91,14 +79,6 @@ impl Cells {
             world.register_chunk_blueprint(bp);
         }
     }
-}
-
-fn proxy_tags(source: T) -> T {
-    let mut tags = T::VISIBLE | T::HLOD_PROXY | T::SPATIALLY_LOADED;
-    if source.contains(T::CAST_SHADOW) {
-        tags.insert(T::CAST_SHADOW);
-    }
-    tags
 }
 
 pub struct Tree {
@@ -165,11 +145,8 @@ impl Tree {
         };
         let tags = T::VISIBLE | T::SPATIALLY_LOADED | T::CAST_SHADOW | T::CLUSTER_LOD;
         for (mesh, material) in self.parts {
-            bp.detail_entities
+            bp.shared_entities
                 .push(row(mesh, material, tags | T::WIND_ANIMATED));
-            // Both tags select the same position-keyed shared wind palette.
-            bp.proxy_entities
-                .push(row(mesh, material, tags | T::HLOD_PROXY | T::VOXEL_FOLIAGE));
         }
     }
 }
@@ -186,77 +163,6 @@ pub fn foliage(reg: &AssetRegistry, name: &str, base_color: [f32; 4]) -> AssetId
         },
     )
     .id
-}
-
-/// Shared opaque rock proxy. One vertex per occupied bin, preserving face
-/// winding and dropping collapsed/repeated triangles. No skin or DAG work.
-pub fn rock_shell(src: &MeshAsset) -> MeshAsset {
-    use std::collections::{HashMap, HashSet};
-    let (lo, hi) = bounds(src);
-    let mut cells = HashMap::new();
-    let mut points = Vec::new();
-    let remap: Vec<_> = src
-        .positions
-        .iter()
-        .zip(&src.normals)
-        .map(|(&p, &n)| {
-            let p = Vec3::from(p);
-            let key = ((p - lo) * 12. / (hi - lo).max(Vec3::splat(1e-6))).as_ivec3();
-            let id = *cells.entry(key).or_insert_with(|| {
-                let id = points.len();
-                points.push((Vec3::ZERO, Vec3::ZERO, 0.));
-                id
-            });
-            let v = &mut points[id];
-            v.0 += p;
-            v.1 += Vec3::from(n);
-            v.2 += 1.;
-            id as u32
-        })
-        .collect();
-    let mut seen = HashSet::new();
-    let mut indices = Vec::new();
-    for face in src.indices.chunks_exact(3) {
-        let tri = [0, 1, 2].map(|i| remap[face[i] as usize]);
-        let mut key = tri;
-        key.sort_unstable();
-        if key[0] != key[1] && key[1] != key[2] && seen.insert(key) {
-            indices.extend(tri);
-        }
-    }
-    // Sample UVs at a real source vertex near the centroid. Averaging all
-    // UVs in the bucket would mix distant islands at chart boundaries.
-    let mut uvs = vec![[0.; 2]; points.len()];
-    let mut nearest = vec![f32::INFINITY; points.len()];
-    for ((&p, &uv), &id) in src.positions.iter().zip(&src.uvs).zip(&remap) {
-        let i = id as usize;
-        let d = Vec3::from(p).distance_squared(points[i].0 / points[i].2);
-        if d < nearest[i] {
-            nearest[i] = d;
-            uvs[i] = uv;
-        }
-    }
-    let mut mesh = MeshAsset {
-        name: format!("{} HLOD", src.name),
-        positions: points
-            .iter()
-            .map(|(p, _, k)| (*p / *k).to_array())
-            .collect(),
-        normals: points
-            .iter()
-            .map(|(_, n, _)| n.normalize_or(Vec3::Y).to_array())
-            .collect(),
-        uvs,
-        indices,
-        joints: vec![],
-        weights: vec![],
-        flags: MeshFlags::PROXY_HLOD,
-        plant: None,
-        bounds_center: [0.; 3],
-        bounds_radius: 0.,
-    };
-    mesh.compute_bounds();
-    mesh
 }
 
 #[cfg(test)]
@@ -278,29 +184,18 @@ mod tests {
                 Quat::from_rotation_y(1.4),
             );
             let bp = &cells.data[&(1, -1)];
-            assert_eq!(bp.detail_entities.len(), 2);
-            assert_eq!(bp.proxy_entities.len(), 2);
-            for (i, (near, far)) in bp
-                .detail_entities
-                .iter()
-                .zip(&bp.proxy_entities)
-                .enumerate()
-            {
+            assert!(bp.detail_entities.is_empty() && bp.proxy_entities.is_empty());
+            assert_eq!(bp.shared_entities.len(), 2);
+            for (i, row) in bp.shared_entities.iter().enumerate() {
                 assert!(
-                    far.tags.contains(
-                        T::HLOD_PROXY | T::CAST_SHADOW | T::CLUSTER_LOD | T::VOXEL_FOLIAGE
-                    )
+                    row.tags
+                        .contains(T::CAST_SHADOW | T::CLUSTER_LOD | T::WIND_ANIMATED)
                 );
-                assert!(!far.skeleton.is_valid() && !far.physics_proxy.is_valid());
-                assert_eq!((near.mesh, near.material), (far.mesh, far.material));
-                assert_eq!(near.world_position, far.world_position);
-                assert_eq!(near.rotation, far.rotation);
-                assert_eq!(near.scale, far.scale);
-                assert!(near.tags.contains(T::WIND_ANIMATED | T::CLUSTER_LOD));
-                let mesh = reg.get(AssetHandle::<MeshAsset>::new(far.mesh)).unwrap();
+                assert!(row.can_share_visual());
+                let mesh = reg.get(AssetHandle::<MeshAsset>::new(row.mesh)).unwrap();
                 assert!(engine_assets::is_voxel_dag_mesh(&mesh));
                 let mat = reg
-                    .get(AssetHandle::<MaterialAsset>::new(far.material))
+                    .get(AssetHandle::<MaterialAsset>::new(row.material))
                     .unwrap();
                 assert_eq!(
                     mat.shading,

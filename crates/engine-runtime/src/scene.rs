@@ -256,11 +256,7 @@ impl<S> ScenePackage<S> {
         for (&coord, source) in cells {
             ensure!(coord.y == 0, "cannot cook a non-horizontal partition");
             let file = PathBuf::from(format!("cell_{}_{}.wcell", coord.x, coord.z));
-            let bp = engine_world::ChunkBlueprint {
-                coord,
-                proxy_entities: source.read(coord, false)?,
-                detail_entities: source.read(coord, true)?,
-            };
+            let bp = source.blueprint(coord)?;
             let dst = std::fs::File::create_new(out.join(&file))?;
             bp.write_binary(std::io::BufWriter::new(dst))?;
             self.manifest.chunks.push(ExternalChunk {

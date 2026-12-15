@@ -156,6 +156,9 @@ impl StreamingConfig {
 #[serde(deny_unknown_fields)]
 pub struct ChunkBlueprint {
     pub coord: IVec3,
+    /// Static visuals shared across all resident levels. Loaded once per visit.
+    #[serde(default)]
+    pub shared_entities: Vec<EntitySpawnDesc>,
     pub proxy_entities: Vec<EntitySpawnDesc>,
     pub detail_entities: Vec<EntitySpawnDesc>,
 }
@@ -243,32 +246,112 @@ pub enum ChunkSource {
     File(PathBuf),
 }
 
-impl ChunkSource {
-    pub fn read(&self, coord: IVec3, detail: bool) -> Result<Vec<EntitySpawnDesc>> {
-        self.read_on(coord, detail, None)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CellCounts {
+    pub overlay: usize,
+    pub shared: usize,
+}
+impl CellCounts {
+    pub fn total(self) -> usize {
+        self.overlay + self.shared
     }
-    fn read_on(
+}
+pub(crate) struct CellRows {
+    pub overlay: Vec<EntitySpawnDesc>,
+    pub shared: Vec<EntitySpawnDesc>,
+}
+impl CellRows {
+    pub fn counts(&self) -> CellCounts {
+        CellCounts {
+            overlay: self.overlay.len(),
+            shared: self.shared.len(),
+        }
+    }
+    pub fn into_rows(mut self) -> Vec<EntitySpawnDesc> {
+        if self.overlay.is_empty() {
+            return self.shared;
+        }
+        self.overlay.append(&mut self.shared);
+        self.overlay
+    }
+}
+
+impl ChunkSource {
+    pub fn blueprint(&self, coord: IVec3) -> Result<ChunkBlueprint> {
+        let rows = self.read_on(coord, true, true, None)?;
+        Ok(ChunkBlueprint {
+            coord,
+            shared_entities: rows.shared,
+            detail_entities: rows.overlay,
+            proxy_entities: self.read_on(coord, false, false, None)?.overlay,
+        })
+    }
+    pub(crate) fn read_on(
         &self,
         coord: IVec3,
         detail: bool,
+        cold: bool,
         ctx: Option<&mut engine_jobs::io::IoContext<'_>>,
-    ) -> Result<Vec<EntitySpawnDesc>> {
+    ) -> Result<CellRows> {
         let rows = match self {
-            Self::Memory(bp) => {
-                if detail {
+            Self::Memory(bp) => CellRows {
+                overlay: if detail {
                     bp.detail_entities.clone()
                 } else {
                     bp.proxy_entities.clone()
-                }
-            }
-            Self::File(path) => cell::read(path, coord, detail, ctx)
+                },
+                shared: if cold {
+                    bp.shared_entities.clone()
+                } else {
+                    Vec::new()
+                },
+            },
+            Self::File(path) => cell::read(path, coord, detail, cold, ctx)
                 .with_context(|| format!("loading {} ({coord:?})", path.display()))?,
         };
-        validate_rows(coord, &rows)?;
+        validate_rows(coord, &rows.overlay)?;
+        validate_shared(coord, &rows.shared)?;
         Ok(rows)
     }
 }
 
+impl EntitySpawnDesc {
+    /// Shared visuals can use geometry LOD and the procedural wind palette.
+    /// A static collider can share the same identity. Its physical body is
+    /// created only on entry to ActiveSim, just like a detail-only collider.
+    pub fn can_share_visual(&self) -> bool {
+        use engine_core::EntityTags as T;
+        let collision = T::STATIC_COLLIDER | T::PHYSICS_CAPABLE;
+        let static_shape = if self.physics_proxy.is_valid() {
+            self.tags.contains(collision)
+        } else {
+            !self.tags.intersects(collision)
+        };
+        static_shape
+            && !self.tags.intersects(
+                T::MOVABLE
+                    | T::DYNAMIC_BODY
+                    | T::KINEMATIC
+                    | T::PHYSICS_ACTIVE
+                    | T::MOVER_ENABLED
+                    | T::HAS_SKELETON
+                    | T::UAF_ACTIVE
+                    | T::HLOD_PROXY
+                    | T::PERSISTENT
+                    | T::LIGHT,
+            )
+            && !self.skeleton.is_valid()
+            && self.light.is_none()
+    }
+}
+fn validate_shared(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
+    validate_rows(coord, rows)?;
+    ensure!(
+        rows.iter().all(EntitySpawnDesc::can_share_visual),
+        "shared layers require static visual content in {coord:?}"
+    );
+    Ok(())
+}
 fn validate_rows(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
     for row in rows {
         ensure!(

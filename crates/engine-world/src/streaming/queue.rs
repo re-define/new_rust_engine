@@ -1,6 +1,6 @@
 //! Cell demand and publication policy. The shared IO executor owns workers,
 //! priorities and cancellation. Each replacement gets a new, private reply slot.
-use super::{ChunkResidency, ChunkSource, EntitySpawnDesc};
+use super::{CellCounts, CellRows, ChunkResidency, ChunkSource};
 use anyhow::Result;
 use engine_jobs::io::{IoLane, IoPool, IoReceipt, IoRequest, IoTicket};
 use glam::IVec3;
@@ -8,11 +8,11 @@ use std::collections::HashMap;
 
 const MAX_PENDING: usize = 32;
 struct Pending {
-    ticket: IoTicket<Vec<EntitySpawnDesc>>,
+    ticket: IoTicket<CellRows>,
     requested: bool,
     detail: bool,
     priority: u16,
-    rows: Option<Result<Vec<EntitySpawnDesc>>>,
+    rows: Option<Result<CellRows>>,
 }
 #[derive(Default)]
 pub(crate) struct StreamQueue {
@@ -49,6 +49,7 @@ impl StreamQueue {
         &mut self,
         coord: IVec3,
         desired: ChunkResidency,
+        cold: bool,
         source: &ChunkSource,
         workers: usize,
     ) -> Result<()> {
@@ -94,7 +95,12 @@ impl StreamQueue {
                 } else {
                     &bp.proxy_entities
                 };
-                std::mem::size_of_val(rows.as_slice()) as u64
+                (std::mem::size_of_val(rows.as_slice())
+                    + if cold {
+                        std::mem::size_of_val(bp.shared_entities.as_slice())
+                    } else {
+                        0
+                    }) as u64
             }
             ChunkSource::File(_) => 64 << 10,
         };
@@ -120,7 +126,7 @@ impl StreamQueue {
                     &[],
                 );
             }
-            source.read_on(coord, detail, Some(ctx))
+            source.read_on(coord, detail, cold, Some(ctx))
         });
         if let Some(ticket) = ticket {
             self.pending.insert(
@@ -145,14 +151,13 @@ impl StreamQueue {
             keep
         });
     }
-    pub fn ready(&self, coord: IVec3) -> Option<usize> {
-        self.pending
-            .get(&coord)?
-            .rows
-            .as_ref()
-            .map(|r| r.as_ref().map_or(0, Vec::len))
+    pub fn ready(&self, coord: IVec3) -> Option<CellCounts> {
+        self.pending.get(&coord)?.rows.as_ref().map(|r| {
+            r.as_ref()
+                .map_or_else(|_| CellCounts::default(), CellRows::counts)
+        })
     }
-    pub fn take(&mut self, coord: IVec3) -> Result<(Vec<EntitySpawnDesc>, IoReceipt)> {
+    pub fn take(&mut self, coord: IVec3) -> Result<(CellRows, IoReceipt)> {
         let pending = self.pending.remove(&coord).expect("pending cell");
         let rows = pending.rows.expect("ready checked before commit")?;
         Ok((rows, pending.ticket.receipt().clone()))
@@ -171,10 +176,16 @@ mod tests {
         let mut q = StreamQueue::default();
         let src = ChunkSource::Memory(Arc::new(Default::default()));
         for i in 0..MAX_PENDING {
-            q.request(IVec3::X * i as i32, ChunkResidency::ProxyOnly, &src, 1)?;
+            q.request(
+                IVec3::X * i as i32,
+                ChunkResidency::ProxyOnly,
+                true,
+                &src,
+                1,
+            )?;
         }
         q.discard_unrequested();
-        q.request(IVec3::Z, ChunkResidency::ActiveSim, &src, 1)?;
+        q.request(IVec3::Z, ChunkResidency::ActiveSim, true, &src, 1)?;
         assert!(q.pending[&IVec3::Z].detail);
         assert_eq!(q.waiting(), MAX_PENDING);
         assert!(
@@ -194,10 +205,10 @@ mod tests {
                 ..Default::default()
             }))
         };
-        q.request(coord, ChunkResidency::ActiveSim, &src(50), 2)?;
+        q.request(coord, ChunkResidency::ActiveSim, true, &src(50), 2)?;
         let old = q.pending[&coord].ticket.receipt().id;
         q.cancel(coord);
-        q.request(coord, ChunkResidency::ActiveSim, &src(1), 2)?;
+        q.request(coord, ChunkResidency::ActiveSim, true, &src(1), 2)?;
         let until = Instant::now() + Duration::from_secs(3);
         while q.ready(coord).is_none() {
             q.drain();
@@ -206,7 +217,7 @@ mod tests {
         }
         let (data, receipt) = q.take(coord)?;
         assert_ne!(old, receipt.id);
-        assert_eq!(data.len(), 1);
+        assert_eq!(data.overlay.len(), 1);
         Ok(())
     }
 }

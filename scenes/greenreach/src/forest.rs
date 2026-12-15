@@ -4,7 +4,7 @@ use engine_procgen::{Grid, PointPattern, Scatter};
 use engine_render_core::PcgMode;
 use scene_shared::{
     Lcg,
-    landscape::{Tree, foliage, rock_shell},
+    landscape::{Tree, foliage},
 };
 
 pub fn build(engine: &mut SceneBuilder, cells: &mut Cells, assets: &Path) -> Result<()> {
@@ -22,7 +22,6 @@ pub fn build(engine: &mut SceneBuilder, cells: &mut Cells, assets: &Path) -> Res
     let fern_mat = foliage(&reg, "Fern fronds", [0.112, 0.221, 0.045, 1.]);
     let rock = load_clod_v2(&assets.join("environments/boulder_01/boulder_01.clod"))?.mesh;
     let (lo, hi) = bounds(&rock);
-    let rock_proxy = reg.insert_named("Distant crags", rock_shell(&rock)).id;
     let rock = reg.insert_named("Crags", rock).id;
     let granite = reg
         .insert_named(
@@ -100,7 +99,7 @@ pub fn build(engine: &mut SceneBuilder, cells: &mut Cells, assets: &Path) -> Res
                 let mut item = row(rock, granite, p, Vec3::splat(scale));
                 item.rotation = rot;
                 item.tags.insert(T::CLUSTER_LOD);
-                cells.add_with_proxy(item, (size > 4.).then_some(rock_proxy));
+                cells.add(item, size > 4.);
                 continue;
             }
             let clearing = 0.09 + 0.15 * (z * 0.123 + x * 0.085).sin() + 0.79 * ridge;

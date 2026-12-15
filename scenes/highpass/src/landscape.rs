@@ -51,9 +51,6 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
     let arch = reg.insert_named("Gatehouse", arch).id;
     let rock = load("environments/boulder_01/boulder_01.clod")?;
     let (rmin, rmax) = bounds(&rock);
-    let rock_proxy = reg
-        .insert_named("Granite HLOD", scene_shared::landscape::rock_shell(&rock))
-        .id;
     let rock = reg.insert_named("Granite", rock).id;
     let crates = load_gltf_scene(
         &reg,
@@ -142,7 +139,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
                     if i % 5 == 1 {
                         let s =
                             (rng.range(1.2, 3.3) + px.abs() * 0.07) / (rmax.y - rmin.y).max(0.05);
-                        cells.add_with_proxy(
+                        cells.add(
                             EntitySpawnDesc {
                                 rotation: rot,
                                 tags: tags | T::CLUSTER_LOD,
@@ -153,7 +150,7 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
                                     stone,
                                 )
                             },
-                            Some(rock_proxy),
+                            true,
                         );
                     } else {
                         pine.plant(

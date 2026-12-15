@@ -10,11 +10,34 @@ use std::collections::{HashMap, HashSet};
 
 /// Arena blocks with this owner are replaced by streaming. Live actors use separate blocks.
 const AUTHORED: u32 = 1;
+const SHARED: u32 = 2;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Layer {
+    Proxy,
+    Detail,
+    Shared,
+}
+impl Layer {
+    fn overlay(state: ChunkResidency) -> Self {
+        if state >= ChunkResidency::LoadedDormant {
+            Self::Detail
+        } else {
+            Self::Proxy
+        }
+    }
+    fn owner(self) -> u32 {
+        if self == Self::Shared {
+            SHARED
+        } else {
+            AUTHORED
+        }
+    }
+}
 
 /// Stable across swap-removal in an authored block, for the lifetime of this source.
 struct PromotedActor {
     source: IVec3,
-    slot: (bool, usize),
+    slot: (Layer, usize),
 }
 
 pub const PERSISTENT_CHUNK_SLOT: u32 = u32::MAX;
@@ -274,10 +297,7 @@ impl World {
     /// runtime entities have no dependency on an authored layer.
     pub fn authored_cell(&self, id: EntityId) -> Option<IVec3> {
         let loc = self.registry.locations.get(id.index as usize)?;
-        (loc.alive
-            && loc.generation == id.generation
-            && !loc.persistent
-            && self.spatial.arena.header(loc.block_id).archetype_id == AUTHORED)
+        (loc.alive && loc.generation == id.generation && !loc.persistent && loc.authored)
             .then_some(loc.chunk_coord)
     }
 
@@ -294,7 +314,7 @@ impl World {
     fn spawn_inner(
         &mut self,
         mut desc: EntitySpawnDesc,
-        authored: Option<IVec3>,
+        authored: Option<(IVec3, Layer)>,
     ) -> Result<EntityId> {
         if let Some(ref light) = desc.light {
             desc.tags.insert(EntityTags::LIGHT);
@@ -328,7 +348,7 @@ impl World {
         &mut self,
         id: EntityId,
         mut desc: EntitySpawnDesc,
-        authored: Option<IVec3>,
+        authored: Option<(IVec3, Layer)>,
     ) -> Result<EntityId> {
         let is_persistent = desc.tags.contains(EntityTags::PERSISTENT)
             || !desc.tags.contains(EntityTags::SPATIALLY_LOADED);
@@ -336,7 +356,10 @@ impl World {
         let chunk_coord = if is_persistent {
             IVec3::ZERO
         } else {
-            authored.unwrap_or_else(|| self.chunk_coord_for_pos(desc.world_position))
+            authored.map_or_else(
+                || self.chunk_coord_for_pos(desc.world_position),
+                |(coord, _)| coord,
+            )
         };
         let row = Self::make_row(id, &desc, self.chunk_origin(chunk_coord));
         let (bid, ridx) = if is_persistent {
@@ -354,7 +377,7 @@ impl World {
             self.insert_spatial_row(
                 chunk_coord,
                 row,
-                if authored.is_some() { AUTHORED } else { 0 },
+                authored.map_or(0, |(_, layer)| layer.owner()),
             )?
         };
 
@@ -552,7 +575,10 @@ impl World {
         for (&coord, chunk) in &self.spatial.chunks {
             let origin = self.chunk_origin(coord);
             for &bid in &chunk.blocks {
-                let authored = self.spatial.arena.header(bid).archetype_id == AUTHORED;
+                let authored = matches!(
+                    self.spatial.arena.header(bid).archetype_id,
+                    AUTHORED | SHARED
+                );
                 visit(
                     bid,
                     origin,
@@ -796,6 +822,7 @@ mod tests {
     fn sync_streaming_separates_simulation_and_view() {
         let mut w = World::new(StreamingConfig::default(), 1).unwrap();
         w.register_chunk_blueprint(ChunkBlueprint {
+            shared_entities: vec![],
             coord: IVec3::ZERO,
             detail_entities: vec![EntitySpawnDesc::default()],
             proxy_entities: vec![],
@@ -829,6 +856,7 @@ mod tests {
             .unwrap();
         w.hierarchy.attach(live, parent);
         w.register_chunk_blueprint(ChunkBlueprint {
+            shared_entities: vec![],
             coord: IVec3::ZERO,
             detail_entities: vec![EntitySpawnDesc::default()],
             proxy_entities: vec![EntitySpawnDesc::default()],
@@ -860,6 +888,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("new-engine-cell-{}.json", std::process::id()));
         let cell = ChunkBlueprint {
+            shared_entities: vec![],
             coord: IVec3::ZERO,
             proxy_entities: vec![EntitySpawnDesc::default()],
             detail_entities: vec![EntitySpawnDesc::default(); 2],
@@ -936,6 +965,7 @@ mod tests {
     fn insufficient_space_preserves_resident_proxy() {
         let mut w = World::new(StreamingConfig::default(), 1).unwrap();
         w.register_chunk_blueprint(ChunkBlueprint {
+            shared_entities: vec![],
             coord: IVec3::ZERO,
             proxy_entities: vec![EntitySpawnDesc::default()],
             detail_entities: vec![EntitySpawnDesc::default(); 16 * BLOCK_ENTITY_CAPACITY + 1],
@@ -959,6 +989,7 @@ mod tests {
         let half = f64::from(cfg.chunk_size_m) * 0.5;
         let center = world.chunk_origin(coord) + DVec3::new(half, 0.0, half);
         world.register_chunk_blueprint(ChunkBlueprint {
+            shared_entities: vec![],
             coord,
             proxy_entities: vec![EntitySpawnDesc {
                 name: "HLOD Proxy".into(),
