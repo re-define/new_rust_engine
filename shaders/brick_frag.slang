@@ -22,7 +22,7 @@ struct BrickFragIn {
     [[vk::location(2)]] nointerpolation float3 ray_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_center : LOC3;
     [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds_off : LOC4;
-    [[vk::location(5)]] nointerpolation uint vis_id : LOC5;
+    [[vk::location(5)]] nointerpolation uint2 vis_meta : LOC5;
     [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
     [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
 };
@@ -38,6 +38,7 @@ int minAxis3(float3 v) {
 [shader("fragment")]
 BrickDepthOut fs_main(BrickFragIn inp) {
     uint2 pixel = uint2(inp.fragCoord.xy);
+    if (!hlodCovers(inp.vis_meta.y, pixel)) discard;
     float3 origin = inp.grid_eye_size.xyz;
     float3 dir = normalize(inp.ray_center + float(pixel.x) * inp.ray_x + float(pixel.y) * inp.ray_y);
 
@@ -113,7 +114,7 @@ BrickDepthOut fs_main(BrickFragIn inp) {
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     if (pixel.x < cam.screen_and_counts.x && pixel.y < cam.screen_and_counts.y) {
-        uint vis_id = inp.vis_id | (hit_bit & 63u);
+        uint vis_id = inp.vis_meta.x | (hit_bit & 63u);
         uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
         writeBrickHit(cam, vis64, pixel.y * cam.screen_and_counts.x + pixel.x,
                       (uint4*)pc.visible_bricks_bda, hit_depth, vis_id);

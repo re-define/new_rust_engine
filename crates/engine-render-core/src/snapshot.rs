@@ -199,6 +199,7 @@ pub struct GpuDrawInstance {
     pub prev_model_idx: u32,
     pub skin_offset: u32,
     pub prev_skin_offset: u32,
+    /// Low 16 bits hold instance flags, then 8 bits each for skin count and HLOD coverage.
     pub flags_and_skin: u32,
     /// Stable (uploaded mesh variant, caster policy) index in the per-frame draw table.
     pub draw_group: u32,

@@ -154,3 +154,30 @@ fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history()
         page = make_page(17, 3);
     }
 }
+
+#[test]
+fn complementary_static_coverage_keeps_reprojection_until_material_changes() {
+    let mut cache = instances::Instances::default();
+    let mut page = make_page(20, 1);
+    Arc::get_mut(&mut page).unwrap().wind = false;
+    for (material, mask, invalid) in [(1, 16, 0), (1, 20, 0), (2, 30, 1), (2, 0, 0)] {
+        let binding = Binding {
+            flags: mask << 24,
+            material,
+            ..Default::default()
+        };
+        prepare(
+            &mut cache,
+            &[Block {
+                page: &page,
+                binding,
+            }],
+            0,
+            0.,
+            false,
+        );
+        let inst = &cache.previous[0];
+        assert_eq!(inst.motion_invalid, invalid);
+        assert_eq!(inst.flags_and_skin >> 24, mask);
+    }
+}

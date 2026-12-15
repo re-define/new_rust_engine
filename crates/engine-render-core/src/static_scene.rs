@@ -3,6 +3,7 @@
 mod aggregate;
 pub mod archive;
 mod build;
+pub(crate) mod handoff;
 #[cfg(test)]
 mod tests;
 
@@ -120,6 +121,7 @@ impl StaticScene {
 pub struct StaticFrame {
     pub pages: Vec<Arc<StaticPage>>,
     pub prewarm: Vec<Arc<StaticPage>>,
+    pub(crate) overlap: Option<Box<handoff::Overlap>>,
     pub row_count: usize,
     pub stats: RepresentationStats,
     pub fallback_pages: u32,
@@ -160,6 +162,7 @@ impl StaticFrame {
             row_count: pages.iter().map(|p| p.rows.len()).sum(),
             pages,
             prewarm,
+            overlap: None,
             fallback_pages,
             stats: selection.stats,
             wind: base.map(|b| (b, prev.unwrap_or(b))),

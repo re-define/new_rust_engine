@@ -206,6 +206,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
         uint num_pixels = 0u;
         uint packed_min = 0u;
+        uint coverage = 0u;
         uint packed_rw = 1u | (32768u << 16u);
         float nearest_z = 0.0;
 
@@ -217,6 +218,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint brick_local = job.z;
 
             GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
+            coverage = hlodMask(inst);
             uint64_t page_bda;
             GpuGeomPageHeader hdr;
             GpuMeshlet m;
@@ -321,7 +323,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             }
         }
 
-        sBrickRect[lane] = uint4(packed_min, packed_rw, asuint(nearest_z), 0u);
+        sBrickRect[lane] = uint4(packed_min, packed_rw, asuint(nearest_z), coverage);
 
         // 2. Workgroup-Uniform Prefix Sum over Surviving Brick Pixel Counts!
         uint pixel_start = 0u;
@@ -378,7 +380,9 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
                 // Official UE `OcclusionTestPixel`: Front-to-Back Early-Z test BEFORE queuing for DDA!
                 uint64_t nearest_key = uint64_t(br_rect.z) << 32ull;
-                if (vis64[pixel.y * scr_w + pixel.x] >= nearest_key) {
+                if (!hlodCovers(br_rect.w, pixel)) {
+                    active = false;
+                } else if (vis64[pixel.y * scr_w + pixel.x] >= nearest_key) {
                     local_early_z_rej += 1u;
                     active = false;
                 } else {

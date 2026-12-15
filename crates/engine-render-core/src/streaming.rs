@@ -33,6 +33,9 @@ pub struct DagTraversalStats {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StaticBlockStats {
     pub fallback_pages: u32,
+    /// Additional rows used only for complementary camera coverage.
+    pub transition_rows: u32,
+    pub skipped_transitions: u32,
     pub pages: u32,
     pub rows: u32,
     pub aggregated_pages: u32,

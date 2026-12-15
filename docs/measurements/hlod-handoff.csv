@@ -1,0 +1,13 @@
+scene,frame,changed_pages,extra_rows,baseline_peak_gt8,baseline_peak_gt22,baseline_peak_max,handoff_peak_gt8,handoff_peak_gt22,handoff_peak_max,return_baseline_gt8,return_baseline_gt22,return_baseline_max,return_handoff_gt8,return_handoff_gt22,return_handoff_max
+greenreach,125,4,12,1241,281,77,33,10,38,1221,276,71,20,2,42
+greenreach,128,8,16,239,41,50,6,2,36,233,39,50,4,1,29
+greenreach,134,11,30,1681,580,97,46,25,78,1653,561,91,31,12,62
+greenreach,151,9,20,1327,447,110,37,17,92,1318,445,110,27,8,79
+greenreach,173,7,8,289,111,92,6,1,43,289,105,92,8,2,33
+greenreach,473,10,22,19,5,51,0,0,8,15,4,52,0,0,7
+greenreach,474,14,36,1012,354,115,18,5,69,1016,348,96,18,7,68
+greenreach,481,12,24,248,49,63,3,1,25,248,49,63,4,1,29
+greenreach,483,10,24,2809,816,107,39,17,68,2794,802,106,31,9,68
+highpass,334,10,10,4,0,17,4,0,17,3,0,22,3,0,22
+highpass,483,14,10,2,0,13,2,0,13,3,0,14,3,0,14
+highpass,527,18,18,3,0,11,3,0,11,2,0,18,2,0,18

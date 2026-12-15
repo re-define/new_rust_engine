@@ -26,6 +26,72 @@ pub(super) struct Block<'a> {
     pub page: &'a Arc<StaticPage>,
     pub binding: Binding,
 }
+#[derive(Default)]
+pub(super) struct ExtraRows {
+    pub dag_rows: u32,
+    pub indexed_rows: u32,
+    pub depth: u32,
+    pub triangles: u64,
+}
+
+impl GpuSceneCache {
+    // Keep canonical shadow casters, scene queries and ray instances single
+    // sided. Only the primary visibility pass needs a copy of departing pages.
+    pub(super) fn stage_overlap<'a>(
+        &mut self,
+        masks: &'a crate::static_scene::handoff::Overlap,
+        blocks: &mut Vec<Block<'a>>,
+        indexed: &mut batches::IndexedBatches,
+        assets: &AssetRegistry,
+        capacity: usize,
+    ) -> Result<Option<ExtraRows>> {
+        // Do not let a teleport double the scene's GPU work or evict a real
+        // instance. Never apply one side of a complementary mask in isolation.
+        const EXTRA_BUDGET: usize = 4096;
+        let rows: usize = masks.outgoing.iter().map(|(p, _)| p.rows.len()).sum();
+        if rows > capacity.min(EXTRA_BUDGET) {
+            return Ok(None);
+        }
+        let offset = blocks.len();
+        let mut trial = indexed.clone();
+        let mut extra = ExtraRows::default();
+        for (page, code) in &masks.outgoing {
+            let Some((mesh, material)) = self.static_binding(page, assets)? else {
+                blocks.truncate(offset);
+                return Ok(None);
+            };
+            let n = page.rows.len() as u32;
+            let flags = u32::from(*code) << 24;
+            let binding = Binding {
+                mesh: mesh.mesh_idx,
+                material,
+                revision: mesh.revision,
+                group: trial.add(&mesh, flags, n),
+                flags,
+                dag: mesh.dag.is_some(),
+                wind: None,
+            };
+            if binding.dag {
+                extra.dag_rows += n;
+                extra.depth = extra.depth.max(mesh.bvh_depth);
+            } else {
+                extra.indexed_rows += n;
+            }
+            extra.triangles += u64::from(n) * u64::from(mesh.index_count / 3);
+            blocks.push(Block { page, binding });
+        }
+        if !trial.fits() {
+            blocks.truncate(offset);
+            return Ok(None);
+        }
+        for &(slot, code) in &masks.incoming {
+            blocks[slot].binding.flags |= u32::from(code) << 24;
+        }
+        *indexed = trial;
+        Ok(Some(extra))
+    }
+}
+
 struct Resident {
     page: Arc<StaticPage>,
     previous: Option<Binding>,
@@ -127,9 +193,12 @@ pub(super) fn sync(
             allocate(&mut states.holes, page.rows.len(), &mut resident.ranges);
         }
         let binding = b.binding;
-        let invalid = resident
-            .previous
-            .is_none_or(|old| old.revision != binding.revision || old.material != binding.material);
+        // Complementary coverage is only generated for the same static surface.
+        // Keep its camera reprojection on the first frame of the new page. The
+        // depth/normal tests still reject disocclusions and changed silhouettes.
+        let invalid = resident.previous.map_or(binding.flags >> 24 == 0, |old| {
+            old.revision != binding.revision || old.material != binding.material
+        });
         if !moved && !force && !resident.clear_motion_flag && resident.previous == Some(binding) {
             if binding.dag {
                 for run in &resident.ranges {

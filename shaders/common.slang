@@ -159,7 +159,7 @@ struct GpuDrawInstance {
     uint   prev_model_idx;   // index into `cam.prev_models_bda` (`0xFFFFFFFF` = static!)
     uint   skin_offset;      // Current-frame bone base in `skins_buf` (`0xFFFFFFFF` = unskinned)
     uint   prev_skin_offset; // Previous-frame bone base in `skins_buf`
-    uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count
+    uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count, 24..31: HLOD coverage
     uint   draw_group;       // stable mesh variant and shadow policy key
     uint   assembly_transform_offset; // Start index in persistent `AssemblyTransforms` SSBO
     uint   assembly_transform_count;  // Number of `GpuAssemblyPart` records (`0` = regular mesh!)
@@ -175,6 +175,17 @@ struct GpuInstancePatch {
     uint _p2;
     GpuDrawInstance inst;
 };
+
+// One unjittered pixel rank for both sides of a static HLOD boundary.
+// Integer arithmetic gives exactly complementary decisions across indexed,
+// mesh and compute raster. The sign bit selects the side, zero is opaque.
+uint hlodMask(GpuDrawInstance inst) { return inst.flags_and_skin >> 24u; }
+bool hlodCovers(uint mask, uint2 px) {
+    if (mask == 0u) return true;
+    uint gradient = (px.x * 4398u + px.y * 383u) & 65535u;
+    uint rank = ((gradient * 6782u) >> 16u) & 127u;
+    return (rank < (mask & 127u)) == ((mask & 128u) != 0u);
+}
 
 uint instFlags(GpuDrawInstance inst)        { return inst.flags_and_skin & 0xFFFFu; }
 uint instSkinCount(GpuDrawInstance inst)    { return (inst.flags_and_skin >> 16u) & 0xFFu; }

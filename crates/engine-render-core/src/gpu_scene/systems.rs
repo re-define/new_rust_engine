@@ -102,6 +102,28 @@ impl GpuSceneCache {
         Ok(())
     }
 
+    pub(super) fn static_binding(
+        &mut self,
+        page: &crate::static_scene::StaticPage,
+        assets: &AssetRegistry,
+    ) -> Result<Option<(MeshDrawInfo, u32)>> {
+        let Some(mesh) = self.ensure_mesh_uploaded(page.mesh, page.policy, assets)? else {
+            return Ok(None);
+        };
+        let material = if page.material.is_valid() {
+            self.ensure_material_slot(
+                MaterialKey {
+                    base: page.material,
+                    ..Default::default()
+                },
+                assets,
+            )?
+        } else {
+            0
+        };
+        Ok(Some((mesh, material)))
+    }
+
     pub(crate) fn sync_instances(
         &mut self,
         slot: usize,
@@ -247,19 +269,8 @@ impl GpuSceneCache {
             .map(|p| (p, false))
             .chain(frame.prewarm.iter().map(|p| (p, true)))
         {
-            let Some(mesh) = self.ensure_mesh_uploaded(page.mesh, page.policy, assets)? else {
+            let Some((mesh, material)) = self.static_binding(page, assets)? else {
                 continue;
-            };
-            let material = if page.material.is_valid() {
-                self.ensure_material_slot(
-                    MaterialKey {
-                        base: page.material,
-                        ..Default::default()
-                    },
-                    assets,
-                )?
-            } else {
-                0
             };
             if let Some(dag) = mesh.dag {
                 let delta = (page.center - cam_wp).as_vec3();
@@ -300,6 +311,24 @@ impl GpuSceneCache {
                 wind: if page.wind { wind } else { None },
             };
             blocks.push(blocks::Block { page, binding });
+        }
+        if let Some(masks) = &frame.overlap {
+            let capacity = Self::MAX_INSTANCES.saturating_sub(prepared.len() + stats.rows as usize);
+            let extra = if blocks.len() == frame.pages.len() {
+                self.stage_overlap(masks, &mut blocks, &mut indexed, assets, capacity)?
+            } else {
+                None
+            };
+            if let Some(extra) = extra {
+                stats.transition_rows = extra.dag_rows + extra.indexed_rows;
+                stats.rows += stats.transition_rows;
+                stats.indexed_rows += extra.indexed_rows;
+                dag_inst_cnt += extra.dag_rows;
+                max_bvh_depth = max_bvh_depth.max(extra.depth);
+                tri_sum += extra.triangles;
+            } else {
+                stats.skipped_transitions = 1;
+            }
         }
         let total = prepared.len() + stats.rows as usize;
         anyhow::ensure!(

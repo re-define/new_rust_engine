@@ -26,7 +26,7 @@ struct ClusterVertOut {
 struct ClusterPrimOut {
     // Slang offsets `out primitives` locations by the vertex-output location count (1),
     // so `vk::location(0)` here emits SPIR-V `Location 1`, matching `vis_tri_frag.slang`!
-    [[vk::location(0)]] nointerpolation uint2 vis_meta : TEXCOORD0;
+    [[vk::location(0)]] nointerpolation uint3 vis_meta : TEXCOORD0;
 };
 
 [shader("mesh")]
@@ -88,7 +88,7 @@ void ms_main(
         uint packed = page_tris[m.triangle_offset + t];
         tris[t] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
         ClusterPrimOut po;
-        po.vis_meta = uint2(packVisDagTri(pc.pass_bit, slot, t), eff_mat_idx);
+        po.vis_meta = uint3(packVisDagTri(pc.pass_bit, slot, t), eff_mat_idx, hlodMask(inst));
         prims[t] = po;
     }
 }

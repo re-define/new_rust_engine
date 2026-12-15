@@ -75,6 +75,7 @@ impl RenderWorld {
 #[derive(Default)]
 pub struct ExtractionCache {
     spare: SnapshotBuffers,
+    handoffs: crate::static_scene::handoff::Handoffs,
     last_frame: Option<u64>,
     current_models: FrameColumn<(DVec3, Mat4)>,
     previous_models: FrameColumn<(DVec3, Mat4)>,
@@ -143,6 +144,7 @@ impl ExtractionCache {
                 .is_some_and(|prev| frame_index != prev.wrapping_add(1))
         {
             self.previous_models.clear();
+            self.handoffs = Default::default();
         }
         render.prepare(world, assets, (foliage_skin_base, prev_foliage_skin_base));
         self.reused_items = 0;
@@ -361,16 +363,23 @@ impl ExtractionCache {
 
         let (lights, light_entities, primary_shadow_light_idx) =
             self.project_lights(world, &camera);
+        let mut static_frame = crate::static_scene::StaticFrame::snapshot(
+            world,
+            foliage_skin_base,
+            prev_foliage_skin_base,
+        );
+        if let Some(scene) = world.resource::<crate::static_scene::StaticScene>() {
+            self.handoffs
+                .advance(scene.pages(), &mut static_frame, time);
+        } else {
+            self.handoffs = Default::default();
+        }
         RenderSnapshot {
             time,
             camera,
             prev_view_proj,
             scene: RenderScene {
-                static_frame: crate::static_scene::StaticFrame::snapshot(
-                    world,
-                    foliage_skin_base,
-                    prev_foliage_skin_base,
-                ),
+                static_frame,
                 transient: items,
                 instance_count,
                 batches,

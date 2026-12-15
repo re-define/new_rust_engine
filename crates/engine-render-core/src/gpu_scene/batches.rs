@@ -48,7 +48,7 @@ impl DrawBatch {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct IndexedBatches(BTreeMap<(VisEncoding, u32), DrawBatch>);
 impl IndexedBatches {
     pub fn add(&mut self, m: &MeshDrawInfo, flags: u32, count: u32) -> u32 {
@@ -75,6 +75,17 @@ impl IndexedBatches {
             });
         draw.instance_count += count;
         group
+    }
+    /// Optional crossfades must fit all of their visibility slots, or none.
+    pub fn fits(&self) -> bool {
+        self.0.len() <= GpuSceneCache::MAX_BATCHES
+            && self
+                .0
+                .iter()
+                .try_fold(0u32, |base, ((encoding, _), draw)| {
+                    encoding.end(base, draw.index_count, draw.instance_count)
+                })
+                .is_ok()
     }
     pub fn finish(self, batches: &mut Vec<DrawBatch>, table: &mut Vec<u32>) -> Result<()> {
         anyhow::ensure!(
@@ -137,6 +148,11 @@ mod tests {
         };
         let narrow = mesh(24, 36);
         let wide = mesh(8, 9000 * 3);
+        let mut trial = IndexedBatches::default();
+        trial.add(&wide, 0, WIDE_SLOTS as u32);
+        assert!(trial.fits());
+        trial.add(&wide, 0, 1);
+        assert!(!trial.fits());
         let mut table = Vec::new();
         let mut batches = Vec::new();
         for n in [10, 200, 1] {

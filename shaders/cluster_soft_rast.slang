@@ -156,7 +156,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                     float b1 = float(c1) * inv_area;
                     float b2 = 1.0 - b0 - b1;
                     float depth = z0 * b0 + z1 * b1 + z2 * b2;
-                    if (depth > 0.0 && depth <= 1.0) {
+                    if (depth > 0.0 && depth <= 1.0 && hlodCovers(hlodMask(inst), uint2(px, py))) {
                         InterlockedMax(vis64[row_off + uint(px)], packVis64(depth, vis_id));
                     }
                 }

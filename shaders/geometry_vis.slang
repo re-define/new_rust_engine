@@ -23,7 +23,7 @@ struct GeometryPush {
 struct VsOut {
     float4 clip_pos : SV_Position;
     [[vk::location(0)]] float2 uv : TEXCOORD0;
-    [[vk::location(1)]] nointerpolation uint3 vis_meta : TEXCOORD1;
+    [[vk::location(1)]] nointerpolation uint4 vis_meta : TEXCOORD1;
 };
 
 [shader("vertex")]
@@ -59,7 +59,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
     VsOut o;
     o.clip_pos = mul(cam.view_proj, world4);
     o.uv = v.uv;
-    o.vis_meta = uint3(trad_slot, inst_idx, inst.material_idx);
+    o.vis_meta = uint4(trad_slot, inst_idx, inst.material_idx, hlodMask(inst));
     return o;
 }
 
@@ -74,6 +74,7 @@ void fs_main(VsOut inp, uint prim_id : SV_PrimitiveID) {
     }
 
     uint2 px = uint2(inp.clip_pos.xy);
+    if (!hlodCovers(inp.vis_meta.w, px)) discard;
     if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
         uint vis_id = packVisTradTri(pc.pass_bit, inp.vis_meta.x, inp.vis_meta.y, prim_id);
         uint64_t* vis64 = (uint64_t*)pc.vis64_bda;

@@ -209,6 +209,7 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
         .unwrap()
         .pages()
         .len();
+    let mut coverage: Option<Vec<bool>> = None;
     let mut sample = |threshold: f32, count: u32| -> Result<Vec<u8>> {
         grid.aggregate_m = threshold;
         engine
@@ -219,12 +220,25 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
                 pages as u32,
             )?);
         for _ in 0..8 {
-            engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, "Noon")?;
+            let step = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
+            if let Some(reference) = &coverage {
+                let stats = step.metrics.gpu_stream.static_blocks;
+                assert_eq!(stats.transition_rows, 4 - count);
+                assert_eq!(stats.skipped_transitions, 0);
+                let pixels = step.metrics.visibility.unwrap();
+                let changed = reference
+                    .iter()
+                    .zip(pixels.iter())
+                    .filter(|(a, b)| **a != (**b != 0))
+                    .count();
+                assert_eq!(changed, 0, "transition left uncovered pixels");
+            }
         }
         let frame = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
         assert_eq!(frame.metrics.gpu_stream.static_blocks.indexed_rows, count);
         let rgba = frame.rgba8.unwrap();
         let vis = frame.metrics.visibility.unwrap();
+        coverage = Some(vis.iter().map(|v| *v != 0).collect());
         let mut samples = vec![];
         for x in [105, 160, 215] {
             let i = 90 * 320 + x;

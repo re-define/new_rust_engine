@@ -167,7 +167,7 @@ pub(super) fn run_benchmark(
     let mut sum_soft_tri_cl = 0u64;
     let mut sum_bvh_hiz_culled = 0u64;
     let mut sum_instances = 0u64;
-    let mut blocks = [0u64; 9];
+    let mut blocks = [0u64; 11];
     let mut peak_traditional = 0;
     let mut sum_dirty_patches = 0u64;
     let mut sum_voxel_bricks = 0u64;
@@ -240,6 +240,8 @@ pub(super) fn run_benchmark(
             b.reused_rows,
             b.patched_rows,
             b.switches,
+            b.transition_rows,
+            b.skipped_transitions,
         ]) {
             *total += u64::from(v);
         }
@@ -648,10 +650,12 @@ pub(super) fn run_benchmark(
         reused,
         patches,
         _,
+        transition,
+        _,
     ] = blocks.map(|v| v as f64 / n);
     println!(
-        "Static blocks   : {pages:.1} pages/f | {rows:.0} rows/f (indexed {indexed:.0}) | HLOD {aggregates:.1}/f saved {saved:.0} rows/f | warm {warm:.1}/f | reused {reused:.0}/f patched {patches:.1}/f | {} switches",
-        blocks[8]
+        "Static blocks   : {pages:.1} pages/f | {rows:.0} rows/f (indexed {indexed:.0}) | HLOD {aggregates:.1}/f saved {saved:.0} rows/f | warm {warm:.1}/f | reused {reused:.0}/f patched {patches:.1}/f | {} switches | crossfade {transition:.1} extra rows/f, {} skipped frames",
+        blocks[8], blocks[10]
     );
     println!(
         "GPUScene+SVT    : DirtyPatches {:.0}/f of {:.0} live instances/f | peak traditional {peak_traditional} | SVT MipBias {:.2}",
