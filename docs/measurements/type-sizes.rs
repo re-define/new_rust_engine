@@ -21,6 +21,10 @@ fn main() {
     );
     show!(
         engine_world::EntityLocation,
+        engine_world::SystemActivity,
+        engine_world::SimulationRanges,
+        engine_world::RepresentationNode,
+        engine_world::RepresentationSelection,
         engine_world::EntityRowData,
         engine_world::ComponentTicks,
         engine_world::MeshComponent,
@@ -67,6 +71,9 @@ fn main() {
         engine_physics::JointDrive
     );
     show!(
+        engine_render_core::static_scene::StaticRow,
+        engine_render_core::static_scene::StaticPage,
+        engine_render_core::static_scene::StaticFrame,
         engine_render_core::RenderTransform,
         engine_render_core::RenderMotion,
         engine_render_core::RenderGeometry,

@@ -11,10 +11,12 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 ## 执行顺序
 
 1. `EngineRuntime::step_frame` 运行 `WorldSystemGraph`。`PhysicsReceive` 收取已完成批次，`PhysicsFeedback` 导入动态位姿并按角色汇总外来撞击，`PhysicsWriteback` 写回 World。`PostPhysics` 可读这些结果。原始接触保留在 `physics_output().contacts`。
-2. `WorldStreaming` 执行驻留切换。流入的实体可在 `StreamingCommit` 装配游戏组件。`AgentActivity` 复查角色，`PhysicsBindings` 处理开启、停用、代理替换、资产重试与关节变化。
+2. `WorldStreaming` 分别更新驻留、活动域和表示选择。`StreamingCommit` 允许装配新组件。`AgentActivity` 在 `PreSimulation` 之前复查角色的物理、动画、Mover、AI 四个位。固定阶段结束后 `PhysicsBindings` 处理启停、代理替换、延迟资产与关节变化。
 3. `SceneQuery` 同步本帧环境和运动学目标。`PreMovement` 后，`NpcMover` 处理角色移动并由 `CharacterQueries` 发布新胶囊。`EvaluateAnimation` 求姿态和全身 IK，`PhysicalPose` 混合模拟骨骼，`BoneQueries` 同步骨骼代理。
-4. `PhysicsSimulation` 提交异步求解。游戏线程继续更新挂点和晚期变换，迁移脏实体，在 `ExtractSnapshot` 提取不可变列。`EndFrame` 之后，有限容量的通道把快照交给渲染线程。
+4. `PhysicsSimulation` 提交异步求解。游戏线程继续更新挂点和晚期变换、迁移脏实体，并在提取前处理聚合网格的就绪与回退。`ExtractSnapshot` 发布不可变组件列与 `StaticFrame`。`EndFrame` 后由有限容量通道交给渲染线程。
 5. `EngineConfig.pipeline` 创建渲染系统图。渲染线程按计划更新 GPU 场景、录制系统并编译 GPU 依赖，向 RHI 线程提交批次。需要回读或导出图时按请求帧号等待对应的回复。
+
+`EngineRuntime` 持有 [Trace、异步 IO 和资源校验](../infrastructure.md) 的会话。场景通过 `SceneBuilder::publish_cells` 批量发布，使用打包目录时跳过这次内存发布。帧内并行任务、IO 工单、物理批次、渲染回复与提交记录都使用同一帧号，异步物理另带固定步号。
 
 ## 角色和自定义系统
 
@@ -30,7 +32,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | `PreStreaming` | 计算预测视点和分区目标前，可增改额外模拟中心。 |
 | `StreamingCommit` | 本次分区提交完成后，新加载的实体已经可见。 |
 | `PreSimulation` | 场景系统的默认阶段。旋转电机和 Highpass 信标在这里运行。 |
-| `FixedSimulation` | 遍历 `ctx.time.steps.ids()`，每步 1/60 秒并各自提交。随后统一更新角色活动和物理绑定，再运行 Mover。 |
+| `FixedSimulation` | 按 `ctx.time.steps.ids()` 逐步执行和提交，步长 1/60 秒。角色活动表在此之前更新。接下来处理物理绑定和同步查询。 |
 | `PreMovement` | 在 `SceneQuery` 之后查询当前环境，随后再运行角色控制器。 |
 | `Animation` | Mover 和角色胶囊已提交，尚未求完整姿态图。 |
 | `LateTransform` | 骨骼、物理姿态和挂点写回后，处理当帧脏迁移前。 |

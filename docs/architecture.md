@@ -33,12 +33,14 @@
 
 例如新增可推动的木箱，场景决定摆在哪里、显示什么网格、使用哪种碰撞代理。物理模块提供通用刚体能力。运行时把实体与刚体绑定，渲染端只需要读显示变换、表面和几何。若新增一套材质参数，先检查能否复用表面池，无需为每个箱子复制纹理。
 
+[分区入口](streaming.md)每帧产生三类结果。世界实体驻留选择共享层和附加层，四个独立活动位决定模拟工作，渲染表示树选择可见与预热页。前两路在 World ECS 中更新实体，第三路把静态块交给 Render ECS。普通索引 Mesh 和 CLOD 使用相同的 GPU Scene 和表面池。`ChunkResidency` 不进入渲染组件。
+
 ## 启动与退出
 
 1. [应用入口](../apps/citadel-studio/src/main.rs)选择窗口或离屏模式。[packages.rs](../apps/citadel-studio/src/packages.rs) 的 `catalog` 注册三个内置构建器。简单名字在场景目录解析，显式传入的目录或清单可以在工作区之外。`--list-scenes` 可先验证清单发现。
 2. [SceneRegistry](../crates/engine-runtime/src/scene.rs) 按 `builder` 关联已编译的构建函数，检查清单版本、镜头、流送配置与外部分区。新 JSON 可复用已有构建器。增加新的 Rust 构建器需要链接并注册场景包。
 3. `ScenePackage::load` 把清单中的流送策略写入配置，用传入的创建函数构造运行时。交互模式需要表面和交换链，离屏模式仍需 Vulkan 设备。`EngineConfig.pipeline` 提供渲染系统图工厂，渲染线程初始化时验证系统图。
-4. 构建器借用 `SceneBuilder`，创建资源、实体、分区来源、活动中心、动画映射和场景系统。外部 `.wcell` 在构建后按坐标注册，可替换该位置的内存蓝图。包里保存的是可重新读取的初始描述。运行中的速度、接触和动画相位不会被 `--cook-cells` 保存。
+4. 构建器借用 `SceneBuilder` 创建资源、角色、活动中心、动画映射和场景系统。`publish_cells` 提交内存编排。有 `render_blocks` 时改为安装打包目录与清单中的 `.wcell`。外部文件按坐标覆盖同格内存来源。打包保存初始数据，速度、接触和动画相位仍由运行时管理。
 5. 每轮应用传入相机和时间步，调用 [step_frame](../crates/engine-runtime/src/runtime.rs)。离屏基准走流水线，视频和图像审计等待像素，系统图导出会等对应帧的记录。三种负载的耗时不能直接比较。
 6. 需要精确收尾时调用 `flush_gpu` 收回在途渲染回复并排空 RHI。在 [RenderThread](../crates/engine-runtime/src/render_thread.rs) 析构中会发送退出消息并等待线程结束。销毁 GPU 资源仍须满足时间线条件。World 已经删除实体只代表后续快照不再包含它。
 
@@ -51,8 +53,8 @@ flowchart TD
     A[上次物理输出] --> B[PhysicsFeedback 与 PhysicsWriteback]
     B --> C[PostPhysics 和 PreStreaming]
     C --> D[WorldStreaming 和 StreamingCommit]
-    D --> E[PreSimulation 和 FixedSimulation]
-    E --> F[AgentActivity 与 PhysicsBindings]
+    D --> E[AgentActivity 先于 PreSimulation]
+    E --> F[FixedSimulation 与 PhysicsBindings]
     F --> Q[SceneQuery 和 PreMovement]
     Q --> G[NpcMover]
     G --> R[CharacterQueries]
@@ -78,7 +80,8 @@ flowchart TD
 | `PostPhysics` | 最新已完成求解，首次可能没有结果 | 本帧流送前的游戏状态 |
 | `PreStreaming` | 当前相机与已有分区 | 本次驻留选择，例如额外模拟中心 |
 | `StreamingCommit` | 已完成发布的区块 | 组装本帧组件，碰撞资产就绪后可在本帧进入查询 |
-| `PreSimulation` 和 `FixedSimulation` | 已发布的组件 | 本帧活动集合、刚体绑定及移动输入 |
+| `AgentActivity` | 已发布的组件、激活来源和四域范围 | 四个活动掩码，供接下来的场景系统、绑定、Mover 和动画使用 |
+| `PreSimulation` 和 `FixedSimulation` | 本帧活动集合及已发布的组件 | 刚体绑定及移动输入。下一次活动选择会考虑新写入的策略和位置 |
 | `PreMovement` | 已完成本帧绑定的同步查询 | 角色行为与运动意图 |
 | `Animation` | Mover 的模拟状态、事件和新胶囊 | 随后的图求值和物理姿态 |
 | `LateTransform` | 当前蒙皮和骨骼挂点 | 本次迁移与提取。已经交给物理的输入不会追溯修改 |
@@ -107,14 +110,15 @@ flowchart TD
 
 | 身份 | 负责定位 | 失效与复用条件 |
 | --- | --- | --- |
-| `EntityId` | World 内的逻辑对象 | 删除后旧代次失效。分区切层重建的树可能拿到新 ID |
+| `EntityId` | World 内的逻辑对象 | 删除后代次失效，共享层换档保留 ID，附加层重新创建 |
+| 静态页编号和 `Arc` 身份 | 一组无实体的渲染放置 | 目录重建后页号可复用，旧帧仍引用旧内容 |
 | 空间块及行 | 变换、空间位置和迁移 | 换区或紧凑删除会改变行号。不要向异步任务传长期行号 |
 | 原型页及行 | 同类组件的连续列 | 增删组件会换原型。运行时实体跨区可以保留组件位置 |
 | `AssetHandle<T>` 和修订 | 共享网格、骨架、材质、纹理和碰撞资源 | 同一 ID 的数据也可能替换。使用者需消费修订或重新核对 |
 | `RenderSnapshot` 中的行与蒙皮切片 | 某一帧显示状态 | 外观部件可共享姿态源。旧帧仍持有自己的列和历史 |
 | GPU 实例槽、物理页和帧槽 | 当前表项、驻留及上传内存 | 实例表可压紧，资源会淘汰，帧槽复用要等对应提交完成 |
 
-[World 的组件和分区](world-ecs.md)与[快照提取](../crates/engine-render-core/src/snapshot/extract.rs)由实体身份连接。静态列可以跨帧共享，动态变换和骨骼按帧发布。物理输入使用模拟姿态，屏幕运动向量使用前后两次显示姿态。传送、姿态来源变化或者实体代次变化时应断开无效历史。
+[World 组件](world-ecs.md)通过实体 ID 连接[快照列](../crates/engine-render-core/src/snapshot/extract.rs)。另一路从 [StaticFrame](../crates/engine-render-core/src/static_scene.rs) 获得只读静态页。动态变换和骨骼逐帧发布，物理输入使用模拟姿态，运动向量使用前后两次显示姿态。换表示、传送、姿态来源或代次变化时断开无效历史。跨线程时间与资源退休见[基础设施](infrastructure.md)。
 
 ## 从渲染系统到硬件队列
 

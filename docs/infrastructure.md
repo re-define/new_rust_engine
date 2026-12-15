@@ -1,95 +1,108 @@
-# 下一批引擎基础设施
+# 跨线程追踪、异步 IO 与 GPU 资源生命周期
 
-[架构边界](architecture.md) · [GPU 内存](gpu-memory.md) · [性能实测](engineering-review.md) · [开发与验证](../CONTRIBUTING.md)
+[整帧架构](architecture.md) · [系统图](system-graphs.md) · [流式加载](streaming.md) · [内存报告](gpu-memory.md) · [验证数据](partition-validation.md)
 
-本轮已接入设备级分配、用途归类、预算观测、退役记录和带帧号的诊断。下面按源码现状列出后续建设建议。优先级以能否让多个系统共同受益、能否复现问题、是否需要改动游戏行为来判断。下面的接口名和验收场景属于设计建议。
+当镜头越过山脊后某一帧变慢，可以从三个问题入手。哪一帧在等哪个线程？请求从入队到能用花了多久？录命令时引用的资源到执行时还有效吗？三个入口共用帧号，开启方式彼此独立，平时默认关闭详细追踪和资源校验。
 
-## 先回答一个慢帧问题
+## 一次可复现的采集
 
-假设 Greenreach 镜头快速拉高，远处树木迟了几帧才换成细节模型。当前可以从世界统计看到代理数量，从 GPU 反馈看到几何请求，从内存面板看到页池仍是 288 MiB。仅凭这些数字，仍然不知道具体一棵树的等待发生在哪一步。
+在仓库根目录运行。先生成二进制包，才能同时看到世界文件和聚合网格的实际读取。`--cook-cells` 要求目标目录尚不存在。示例把每次输出放进新的临时目录。
 
-最有用的下一步是给同一个内容请求保留可关联的编号，以及每次交接的时间、队列和结果。先让排查能从“看到了一个慢帧”走到“知道哪一次请求等了多久”，再决定是否合并线程、改变调度或调整容量。
+```powershell
+cargo build --release --locked -p citadel-studio
+$exe = '.\target\release\citadel-studio.exe'
+$out = Join-Path $env:TEMP ("nre-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $out | Out-Null
+& $exe --scene greenreach --cook-cells "$out\world"
+& $exe --scene "$out\world" --shadows vsm --benchmark 240 --trace "$out\frame.json" --trace-stride 4 --resource-report "$out\resources.json" --gpu-profile "$out\passes.csv" --gpu-overlap --gpu-memory-report "$out\memory.csv" --stream-report "$out\coverage.csv"
+& $exe --scene "$out\world" --shadows vsm --system-graphs "$out\graphs" --graph-frame 12
+```
 
-| 顺序 | 先建设什么 | 首个可验收结果 |
+各输出使用独立文件名。`--trace-stride` 必须配合 `--trace` 且大于零。`--resource-report` 自动开启校验，单用 `--validate-resources` 则只输出校验统计。关掉所有采集再测吞吐，特别是 `--stream-report` 每帧会遍历一次逻辑放置表。
+
+| 文件 | 主键和时间口径 | 适合回答 |
 | --- | --- | --- |
-| P0 | 跨线程帧追踪和请求事件 | 选一帧能回溯 World、RT、RHI、GPU、物理及资源请求的实际来源 |
-| P1 | 流送请求、取消和完成协议 | 同一份报告能拆开世界分区与几何页的排队、读取、解码和安装时间 |
-| P2 | 资产依赖及派生数据清单 | 改一项源资产，可列出需要重建的缓存与分区，解释每一次缓存失效 |
-| P3 | 资源寿命与访问校验 | 定位跨帧旧地址、失效绑定和队列等待，报告具体资源与系统 |
-| P4 | 可回放的回归用例和能力矩阵 | 一条命令复测相同轨迹，失败时保留同帧证据并区分硬件差异 |
+| `frame.json` | `args.frame`，可带 `step`、`request`、来源或消费帧 | 工作在哪条线程开始，谁在等待，结果被哪帧使用 |
+| `passes.csv` | Render 帧号、实际队列、GPU 时间戳区间 | 哪个 pass 慢，哪些工作放在 Graphics 或 Compute |
+| `memory.csv` | Render 帧号和堆采样来源帧 | 哪类分配增长，分配器占用与驱动预算如何变化 |
+| `coverage.csv` | 本次 World 更新的帧号 | 视野内新增、移除、替换或聚合回退 |
+| `resources.json` | 每次创建的代次 ID、父级、时间线 | 哪一代句柄被谁使用、何时退休、退出后是否仍存活 |
+| `graphs` | 单帧 World、Render、GPU 和 RHI 的结构 | 依赖是否真实存在，哪些系统被裁掉，哪些批次需要等待 |
 
-## P0 跨线程帧追踪
+## Trace 的读取顺序
 
-**已有基础**。[EngineClock](../crates/engine-core/src/time.rs) 给出帧、固定步和历史世代。[World 图](../crates/engine-runtime/src/runtime/graph.rs)编译批次并根据工作量决策，[WorkerPool](../crates/engine-jobs/src/pool.rs)向任务提供帧号和工作线程编号。[RenderThread](../crates/engine-runtime/src/render_thread.rs)允许游戏线程与渲染线程流水运行。[GPU 计时](../crates/engine-rhi-vulkan/src/profiler.rs)有按采集代次隔离的帧队列。[系统图](../apps/citadel-studio/src/graphs.rs)把同一帧的逻辑节点、批次和实际提交关联起来。
+[会话](../crates/engine-core/src/trace.rs)由 `EngineConfig` 传给世界、工作池、物理线程、Render 和 RHI。`Trace::default()` 为空，启用时 `Trace::capture(first, stride, events_per_lane)` 建立会话。同进程的多次运行彼此隔离。每条线程第一次写入时注册一条轨道，之后从线程局部的弱引用查找会话，单独锁定自己的事件缓冲。上限 256 条轨道，Studio 每条最多 262,144 条事件，超额计入 `dropped`。
 
-**还缺什么**。系统图适合冻结单帧，`FrameTimings` 适合看 CPU 阶段总量。两者都没有为一次跨线程请求保存从产生到消费的完整事件序列。上一帧的物理结果、本帧的场景查询、刚退役的 GPU 反馈和本帧的资源申请可能同时出现在一份遥测里。把接收时间当成产生时间，会把问题定位到错误的帧。
+1. 基准预热 10 帧，第一条正式帧是 11。步长 4 取 11、15、19 等帧。交互、录制和审计从帧 1 起。线程晚收到的反馈仍按生产帧标记。找不到后续事件时，先核对采样条件、队列是否排空和 `metadata.dropped`。
+2. 在 Perfetto 的 Trace Viewer 中打开 [Chrome Trace JSON](../crates/engine-core/src/trace/export.rs)。在 `Engine CPU` 找 `Game`，展开 World 系统区间、并行任务和物理步骤。同步查询与异步模拟各自有来源帧，不能把收到结果的时刻当成模拟发生的时刻。
+3. 沿 `DispatchRT`、`Render`、`WaitRTReply`、`WaitGPUSlot` 和 RHI 的 `WaitSlot` 查找等待。CPU 轨道共用单调时钟，内部单位 ns，JSON 的 `ts`、`dur` 单位 µs。作用域事件用 `X`，瞬时事件用 `i`。嵌套区间有包含关系，不能直接求和。
+4. GPU 时间戳按帧槽完成后回收。查看 `pid=2` 的队列轨和 `queue_offset_ns`。`metadata.gpu_clock=frame_queue_relative` 表示每个帧和队列各有原点。导出器把这些区间排列在 CPU 区间之后，保留各自的相对间隔和持续时间。屏幕上的跨轨水平距离不能用来推算 CPU 与 GPU 的同步延迟或跨队列重叠。核实依赖用系统图的等待边。
+5. 只启用 Trace 时保留 GPU 重叠调度。单独指定 `--gpu-profile` 默认隔离计时，`--gpu-overlap` 用于观察并发调度。两种口径要分开比较。详见[渲染测量](rendering.md)。
 
-**落地顺序**
+线程上新加一个固定工作区间时，传递原始帧号。步骤或异步操作再附上真实步号或请求号。动态字符串放到 `enabled()` 分支里，避免关闭追踪时构造名称。
 
-1. 在 `engine-core` 定义固定大小的事件头，包含采集代次、生产帧、可选模拟步、工作线程或队列、系统编号、请求编号、事件类别和单调时钟。系统名和资源名走会话字典。只对跨线程工作分配关联编号。
-2. 在 `engine-jobs`、物理提交与完成、[快照提取](../crates/engine-runtime/src/runtime/frame.rs)、RT 等待帧槽及 RHI 提交处记录开始、结束和等待。采用每线程有界缓冲，禁用采样时不分配名称或创建事件集合。缓冲写满时计入丢失数，保留游戏线程继续运行的能力。
-3. 采集线程按编号合并记录，由 Studio 导出可用 Perfetto 打开的事件文件。保留 CPU 单调时钟和独立 GPU 队列时钟的来源。没有可靠校准时只连因果箭头，不能把不同队列的零点当成同一时刻。
-4. 接入已有 `frame`、`feedback_frame`、`rhi_sample_frame`、`heap_sample_frame`、查询帧和物理提交帧。GPU 查询晚到时补到记录对应的帧。先复用现有 `SystemSpec` 和编译结果，避免另造一份系统图。
+```rust
+let frame = trace.frame(frame_id).step(step_id);
+let _scope = frame.span("Simulation", "SyncQueries");
+frame.mark("Simulation", "QueryInputs", &[("source_frame", source_frame)]);
+```
 
-**验收**。在 Traversal 做暂停、单步、跳跃和跨区回返，确认查询对应当前角色步，模拟结果保留生产步。在 Highpass 分别采集异步基准、单帧系统图和同步回读，验证没有把预热、尾帧或晚到查询塞到错误帧。分别测关闭、稀疏采集、全采集的时间和数据量。
+## 共用异步 IO
 
-## P1 请求生命周期与流送调度
+[调度器](../crates/engine-jobs/src/io.rs)和[工作线程](../crates/engine-jobs/src/io/worker.rs)提供一个运行时共用的阻塞 IO 线程池。场景的 `streaming.io_workers` 默认为 4，合法范围 1 至 32。World 单独用于测试时可以延迟创建自己的池。CPU 并行计算仍走任务工作池，GPU 页安装、实体发布和渲染提交分别回到原所属线程。
 
-| 来源 | 现有机制 | 必须保留的领域规则 |
+| 消费者 | 准入数量 | 估算字节额度 | 从工作线程回到所属系统的边界 |
+| --- | ---: | ---: | --- |
+| [WorldCell](../crates/engine-world/src/streaming/queue.rs) | 32 项待处理，通道多留 1 个替换名额 | 512 MiB | 读取文件目录或克隆蓝图，检查坐标、CRC、行，World 分批构建并整层发布 |
+| [GeometryPage](../crates/engine-render-core/src/geometry_streaming/io.rs) | 128 项，另受安装队列和阴影限额约束 | 32 MiB | 工作线程验证和解码，Render 按资产代次、父页和时间线修补安装 |
+| [RenderHlod](../crates/engine-render-core/src/static_scene/archive/streaming.rs) | 32 项 | 32 MiB，单块至多 8 MiB | 按 `static.rpack` 目录定位并校验网格，发布前继续显示完整原始集合 |
+
+`IoRequest` 保存生产帧、来源代次、优先级和预计字节数。`IoLane::try_submit` 返回的 `Ok(Some(ticket))` 代表已受理，`Ok(None)` 表示临时满载，需求留在消费端下次再试。单个请求本来就超出通道上限时立即返回错误，避免永久重试。通道额度跨越排队、执行和未释放的结果。World 文件的预留按 64 KiB 估算，内存蓝图按描述行估算，不包含所有解码临时分配。预留值不能作为进程内存硬上限。
+
+全局等待队列最多 256 项。每次出队选择 `priority + 1024 × 已等待的出队次数` 最大者，同分时先发先取。可见需求可以给已排队的预取提权。每个线程最多缓存 16 个按路径和代次区分的文件游标。页读取和 HLOD 分段读取可以复用游标，世界文件由自己的目录读取器处理。
+
+`IoTicket::poll` 只消费一次。失去兴趣时释放票据，排队中的任务立即移除，已开始的读取可以协作取消。读取已经进入系统调用时，通道额度等工作线程退出后才会释放。完成、失败和取消互斥，丢弃已完成但未取走的结果只记 `Discard`。工作闭包 panic 会转成失败结果。停池唤醒线程并回收未执行请求，等待者可以看到执行器停止错误。
+
+在 Trace 里按 `request` 过滤，先找到通道名，再观察 `Execute`、`ReadRange` 或 `ReadCellDirectory`、解码区间和 `Ready`。`CellReceived → CellPublished`、`PageReceived → PageInstalled`、`HlodInstalled` 标出消费位置。若 `Ready` 很早但安装很晚，先看实体构建预算、父页、上传环和在途时间线，再决定是否增加 IO 线程。
+
+控制台的 `submitted`、`ready`、`failed`、`cancelled` 为累计任务数，`backpressure` 按尝试计数，`outstanding` 和 `reserved` 反映采样时仍占用的名额和估算字节。`bytes` 是累计登记的实际读取量。内存蓝图也可有大量成功任务而没有磁盘流量。虚拟纹理的已烘焙瓦片、运行时纹理生产和 VSM 深度页继续使用自己的生产与驻留逻辑。
+
+## 资源校验如何拦住错误帧
+
+[生命周期登记表](../crates/engine-rhi-vulkan/src/validation.rs)和[逐帧清单](../crates/engine-rhi-vulkan/src/validation/frame.rs)在启用后跟随设备。它们回答所有权与使用时序的问题。分配量、碎片、显存分类和驱动预算仍看[内存报告](gpu-memory.md)。
+
+| 阶段 | 核对内容 | 典型错误 |
 | --- | --- | --- |
-| [世界分区](../crates/engine-world/src/streaming.rs) | `Loader` 用容量 32 的有界通道，任务带坐标、票号和取消标志 | [分批构造](../crates/engine-world/src/world/partition/build.rs)，完整发布，旧代理维持到新内容可用 |
-| [NDAG](../crates/engine-render-core/src/geometry_streaming/requests.rs) | 调用方限制在途和就绪页，后台 [DiskIoService](../crates/engine-assets/src/io_service.rs) 用优先队列、文件缓存、页代次和 CRC | 主视图与阴影的请求优先级，根页回退，父子修补和 GPU 使用期限 |
-| [SVT](../crates/engine-render-core/src/virtual_texture.rs) | 烘焙瓦片或运行时生产器，反馈去重和分帧上传 | 祖先 mip 回退、格式和边界像素。运行时生产器可暂时返回无数据 |
-| [VSM](../crates/render-shadow/src/lib.rs) | GPU 标记、分配和绘制阴影页 | 视图失效、静动态切片、脏页预算和队列重试。阴影深度生成无需经过磁盘读取队列 |
+| 创建与绑定 | 分配、缓冲、图像、默认视图、各 mip 视图、采样与存储槽位、TLAS 的 ID 和父子关系 | 资源没有有效的底层分配，旧槽位重复登记 |
+| 导入图 | 固定当前 Vulkan 句柄的代次，图像别名范围与实际内存偏移和跨度对照 | 同名句柄已回收复用，临时图像绑定范围与声明不一致 |
+| 生成执行计划 | [两条队列的依赖验证](../crates/engine-render-core/src/rdg/validation.rs)逐批传播已完成的生产批次，检查每个活跃系统的前驱 | 列表顺序正确但另一条队列缺了实际等待 |
+| 补充隐式引用 | [GPU Scene](../crates/engine-render-core/src/gpu_scene.rs)保守声明着色器经设备地址、几何池、纹理表或加速结构访问的资源 | 图只登记描述表，底层缓冲提前退休 |
+| RHI 预检 | 缓冲区间、间接参数、BDA、加速结构构建、附件，以及[图像拷贝范围](../crates/engine-rhi-vulkan/src/validation/images.rs) | 起始字节合法但整个 BC 块越界，引用了刚被替换的资源 |
+| 提交与执行 | 所有检查通过才递增图形时间线。将读写点和信号写回整条父链，执行前再次检查保护范围 | 被拒的提交留下永远不会完成的信号，或者槽位在队列读取前失效 |
+| 延迟销毁和退出 | 核对最后使用、计划退休和实际释放。运行时及设备持有者释放后调用 `finish` | 先释放父图像、重复退休、仍有活对象 |
 
-**先统一协议**。请求头包含来源、内容键、代次、优先级、最晚需要帧、估算与实际字节、取消令牌。记录产生、入队、读完、解码完成、等待安装、可见、取消和失败。各来源只实现自己需要的阶段。保留现有加载器发出的票号与资产代次，统一报告晚到、重复、校验失败和被取消的结果。
+例如，一个 8×8 的 BC5 区域需要 4 个 16 B 压缩块。1,024 B 的缓冲从偏移 976 开始只剩 48 B。预检会拒绝这次 64 B 上传，保留当前时间线值，并记录 `ImageCopy` 的错误。边缘 mip 允许最后一个块不足 4×4 个像素，拷贝尺寸仍按整块计算。验证器按当前 RHI 的紧密排列、单层拷贝语义核对格式。引入新格式或带显式行跨度的操作时需同步扩展该处。
 
-**再决定执行器**。先让世界分区和 NDAG 各自接入事件，测出两者的队列长度、读盘等待、吞吐、取消后浪费的字节和回退持续时间。有证据表明它们竞争同一存储设备时，再共享有界的读取调度器。给紧急碰撞区、主视图根页保留进展机会，允许远景代理在等待过久后提高优先级。页面安装、资产重建和 GPU 上传各自独立限流。
+### 读一条资源记录
 
-**验收**。Greenreach 快速爬升、掉头和瞬移期间，过期任务不得写入复用后的格子或几何槽。故意让一个文件读取失败，报告应能指明区块或资产与页号。把正常运行与故障注入分开，核对前后台队列均能在停止请求后收敛。
+先看 `faults` 和 `errors`。错误列表保留最先发生的 32 条。`live` 包含仍活跃的对象，`recent` 只保留最近销毁的 4,096 条记录。`next_id` 是累计创建的代次数。正常关闭后应看到 `live` 为空、`destroyed == next_id`、`faults == 0`。`checked_references` 统计每次提交触及的不同代次及其父级，不能解释成 draw 数。
 
-## P2 资产依赖和派生数据
+用 `id` 和 `parent` 沿槽位 → 视图 → 图像 → 分配查询。`first_write`、`last_read` 和 `last_use` 给出系统、pass、队列、帧号与图形时间线信号。`retire_after` 是允许回收的完成值，`destroyed_at` 是实际销毁时取得的完成值。某个访问字段为空代表清单未记录到该类访问，启动期的同步上传也可能如此。资源表无法枚举着色器任意计算出的地址，间接访问依赖上层补全声明。
 
-**已有基础**。[资产注册表](../crates/engine-assets/src/registry.rs)提供类型、ID、修订和变化日志。各格式已经分别实现校验和缓存键。
+检查图像布局、执行屏障和 Vulkan API 约束时仍需 Khronos 验证层。建议单独在测试终端运行，避免基准误带验证开销。
 
-| 产物 | 已有依据 | 需要能追溯的关系 |
-| --- | --- | --- |
-| [世界分区文件](../crates/engine-world/src/streaming/cell.rs) | 格式版本、区块坐标、各层校验 | 场景构建器版本、引用资产、碰撞体和代理生成设置 |
-| [几何 NDAG](../crates/engine-assets/src/dag_paging.rs) | 网格哈希、烘焙选项、格式标识和页 CRC | 哪些源网格或烘焙策略变动影响根页、代理和体素 |
-| [虚拟纹理](../crates/engine-assets/src/bcn.rs) | 源纹理、格式、mip 与虚拟化选项参与缓存键 | 哪个材质绑定引用了旧的纹理构建结果 |
-| [光追模板](../crates/engine-render-core/src/cluster_templates.rs) | 便携拓扑缓存含标识和 CRC，按网格拓扑定位 | 便携拓扑与设备相关模板分层记录，避免把设备对象当作跨机器缓存 |
-| [着色器构建](../crates/engine-render-core/build.rs) | 编译入口和生成的共享布局 | 编译器版本、目标能力、宏、布局及包含文件的摘要 |
+```powershell
+$env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
+$env:VK_LAYER_VALIDATE_SYNC = '1'
+cargo test --locked -p engine-rhi-vulkan -- --test-threads=1
+cargo test --locked -p engine-render-core consumer_needs_a_real_cross_queue_path
+cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture
+```
 
-**第一步**。让现有构建器额外生成同一格式的清单，记录产物类型、源 ID、内容摘要、构建器与设置版本、依赖键、字节数和校验。保留各自的二进制格式与读取逻辑。热更新时先检查依赖链，给出需要重建的最小集合。加载失败时区分“源缺失”“依赖过期”“格式不支持”和“载荷损坏”。
+[负向用例](../crates/engine-rhi-vulkan/src/validation/tests.rs)刻意制造越界、重复退休和已销毁代次。单测打印的预期错误要与真实场景验证失败区分。回归时同时核对进程退出码、引擎报告以及验证层的 `VUID` 和 `SYNC-HAZARD`。
 
-**验收**。替换一张贴图，仅相关材质与纹理依赖失效。替换树木网格，检查 NDAG、代理和受影响的光追拓扑。用旧分区配新资产、损坏页 CRC、同 ID 热更新分别测试。跨版本只读包应给出可定位的诊断。
+## 扩展时的边界
 
-## P3 资源寿命与访问校验
+新增异步资产类型时，消费端负责定义完整键、代次、状态转换、就绪条件和回退。把读取、校验与解码放进有界通道，保留 `IoReceipt` 到实际发布点。新增 GPU 系统时同时补图访问、隐式资源声明和生命周期负例。排查慢帧先关联同一帧或同一请求，再分析各阶段各自的预算。
 
-当前 [RHI](../crates/engine-rhi-vulkan/src/resources.rs)有延迟销毁、绑定槽复用与 `PageLease`。[GPU 图](../crates/engine-render-core/src/rdg/plan.rs)验证资源访问并生成依赖，[批次计划](../crates/engine-render-core/src/rdg/batches.rs)决定跨队列等待。新的显存清单能解释分配大小和所属块，但不能直接说明一个地址最后由哪个系统访问，也不能把驱动内部资源归到某一行。
-
-1. 先在采集模式给分配、图像视图、绑定槽和导入的持久资源增加稳定的诊断编号及代次。分别记录对象、所依赖的内存和别名范围。重用同一个裸地址时生成新代次。
-2. 将[图资源标签](../crates/engine-render-core/src/rdg/capture.rs)与这些编号关联。标注首次写入、最后读取、提交队列、保护时间线和实际销毁。对经设备地址间接访问的资源，由发出命令的系统声明对应的资源集合。
-3. 在开发模式检查提前复用、旧代次引用、别名生命周期重叠、缺失跨队列依赖。不要在正式帧中扫描全部存活对象。
-4. 先用一个共享图像堆、一个热替换材质和一个蒙皮加速结构验证。发生故障时应能给出对象名、生产系统、最后消费者和等待值。只有看到这些数据，才能判断长时间常驻究竟是正确的缓存、未完成的提交，还是遗漏回收。
-
-## P4 回放和持续验证
-
-现有 [Studio](modules/citadel-studio.md)已经支持基准、时间戳、系统图、闪烁审计和场景集成测试。缺口在于一次异常之后，如何用相同的资产、输入和设备能力重新运行。
-
-建议给一次实验保存统一清单。记录版本与工作区状态、GPU 及驱动、开启的扩展和队列族、场景与资产摘要、分辨率、角色数、时钟模式、采样设置、随机种子、镜头轨迹、缓存状态和正式帧区间。动态交互额外保留输入及其生产帧。原始 CSV、系统图和需要时的截图通过同一个实验编号关联。
-
-| 短回归 | 判断依据 |
-| --- | --- |
-| Highpass，自动阴影和 VSM，常规及奇数分辨率 | 每个正式帧恰有一个内存样本，时间戳帧集合一致，分类与清单可对账 |
-| Greenreach，快速升高后返回原位 | 代理到细节的交接完整，失效请求不能发布，区块、几何和纹理队列能收敛 |
-| Traversal，暂停、单步、翻越和跨区返回 | 角色、场景查询和后台刚体保留真实来源帧，无旧代次命中 |
-| 阴影任务上限、损坏页、热替换 | 区分预期的重试、受控降级和真正的提交失败 |
-
-长回归应包含只有通用队列的设备、没有显存预算扩展的设备、可用独立计算队列的设备，以及支持和不支持硬件光追的路径。当前单机的 Vulkan 结果不能代替这些实机覆盖。性能用同机交替运行的分布及中位数评价。图像先测同版本重复运行的噪声，再比较版本间的偏差。
-
-## 建议的模块边界
-
-`engine-core` 保存请求身份、时间戳和事件格式。`engine-jobs` 提供工作线程上下文与有界采集通道。`engine-assets` 负责内容与派生产物依赖。`engine-world` 保留区块发布和实体迁移语义。`engine-render-core` 记录驻留、图资源和消费者。`engine-rhi-vulkan` 负责具体分配、队列和设备完成条件。`engine-runtime` 关联各层采集会话。Studio 负责展示、落盘和复跑。
-
-第一批只需打通一条完整路径。选定一个 Highpass 区块，跟到其中一项几何资源的首个可用帧，再回溯它的排队、读取、安装、传输和首个消费者。能归因之后，其他系统逐一接入同一协议。
+目前世界文件、几何页、纹理和光追模板仍有各自的缓存键与版本。`static.rpack` 会检查源网格和影响聚合资格的材质签名。覆盖所有产物的统一依赖清单、跨设备输入回放与校准过的 CPU/GPU 共同时轴仍是后续工作。当前可复现的场景、命令、测量范围和硬件条件见[分区验证](partition-validation.md)。

@@ -23,9 +23,9 @@
 ## 刚体如何进入和离开
 
 1. 代码注册的 `PhysicsBodySpawn` 保存生成配方，组件路径使用 `PhysicsProxyComponent` 引用碰撞资产。绑定系统合并驻留变化、组件增删、等待资产和修订变化。实体关联使用完整 `EntityId`。
-2. 有效的活动代理才进入求解器。对资产代理，`DYNAMIC_BODY` 优先，其次 `KINEMATIC`，否则为静态。渲染网格和碰撞形状各自加载，换材质不会改变碰撞。
+2. [激活管理](streaming.md#p2四个模拟域)单独决定物理位。动态体和运动学代理按物理域绑定，静态查询形状还要覆盖 Mover 的扫掠范围。对资产代理，`DYNAMIC_BODY` 优先，其次 `KINEMATIC`，否则为静态。渲染原始页切到聚合页时，已登记的碰撞仍可查询。
 3. 失活或替换先移除旧刚体。仍存在的实体可以通过 `SuspendedVelocity` 或刚收回的速度恢复线速度和角速度。卸载并销毁实体后，不能依靠旧代次找回状态。子体上的 `JointLink` 只有在两端都存在时才建立，一端替换会清理旧约束。
-4. `pending_cells` 只拦截确实仍缺少代理资产的格。脚下格和支撑格还需处于活动层。刚登记的静态碰撞在本帧即可用。远端重置会先清除移动历史，目的地未就绪时冻结移动，避免角色在未加载的地面上做自由落体。
+4. [`query_ready`](../crates/engine-runtime/src/simulation/bodies.rs)分别检查脚下格与支撑格。`pending_cells` 中缺少形状的格需要等待，已编排格还要满足 `activity.mover || activity.physics`。未编排格允许直接查询已注册的全局形状。刚登记的静态碰撞在本帧即可用。远端重置先清除移动历史，目的地未就绪时冻结移动。
 
 [BodyBindings](../crates/engine-runtime/src/simulation/bodies.rs) 还消费 World 的碰撞变换变更。角色胶囊、旋转马达和骨骼由各自的系统写目标，每个代理只保留一条驱动路径。对大型场景，重点检查开始驻留、离开驻留、原地替换和代次复用四种情况。
 

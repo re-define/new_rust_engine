@@ -10,7 +10,7 @@ flowchart LR
     Cells[分区 IO 与暂存页] -->|完整发布| World
     Solver[物理线程] -->|最近完成的动态位姿与事件| World
     World -->|本帧物理输入| Solver
-    World -->|RenderSnapshot| Render[渲染系统图]
+    World -->|RenderSnapshot 含实体列与静态页引用| Render[渲染系统图]
     Assets[资源注册表] --> World
     Assets --> Render
     Render -->|具体读写与命令| GPU[逐帧 GPU 系统图]
@@ -40,13 +40,19 @@ Invoke-Item target/graphs/auto/systems.html
 | `render.json` | `systems` 是逻辑节点，`gpu` 是按实际资源生成的图，`batches` 是编译的队列和等待，`rhi` 是设备实测。传输提交有独立记录。导出前逐批检查队列和等待关系 |
 | `systems.html` | 内嵌两份数据，可离线打开。搜索系统或资源，选择节点查看直接上下游、读写和子调度。点击 GPU 批次进入 RHI 队列，再从指令返回 GPU 图 |
 
-例如先查 `DirectLighting`，进入 `MegaLightsDirect`，检查读入的阴影、法线、灯光网格和 TLAS，再看实际的 Vulkan 批次。切到 VSM 采集可追踪 `VsmMark → VsmAllocate → ShadowCull → ShadowCheck → ShadowRetry → ShadowCheckRetry → VsmResolve`。启用“显示未执行项”能看到设备和选项排除的另一分支。
+例如先查 `DirectLighting`，进入 `MegaLightsDirect`，检查读入的阴影、法线、灯光网格和 TLAS，再看实际的 Vulkan 批次。切到 VSM 时，`VsmMark → VsmAllocate` 提供接收区和脏页。聚簇路径沿 `ShadowCull → ShadowCheck → ShadowRetry → ShadowCheckRetry` 检查重试，普通索引网格走 `IndexedShadowCull`。两条路径写入的深度最终交给 `VsmResolve`。启用“显示未执行项”可看到被裁剪的分支。
 
 `skipped` 可表示空 World 阶段、关闭的逻辑系统或被裁剪的 GPU 工作。`level` 是依赖深度。`batch` 是实际编排的执行组。只看层级无法推断并发。`next_frame` 标记跨帧反馈，它不参加帧内拓扑排序。GPU 区间允许重叠，不能把各项直接相加当作整帧耗时。
 
 两个 JSON 的 `metadata.time` 包含帧末游戏时间、整步数、末步、插值权重、丢弃时间和两对来源。`query_frame/query_step` 对应本帧同步查询，`simulation_frame/simulation_step` 对应已完成的动态求解，后者首次可能为空。参阅[引擎时钟](engine-time.md)。
 
 `render.json` 的 `memory.frame` 与当前系统图同帧。`feedback_frame` 来自退役帧槽，`rhi_sample_frame` 来自 CPU 侧最近一次 RHI 提交统计，`heap_sample_frame` 标明驱动查询时点。GPU Pass 时间戳另按当前目标帧收齐。`memory.after_flush` 单独保留清空在飞工作后的具名分配清单。打开渲染 ECS 或 GPU 系统视图，未选节点时在侧栏展开内存分类和块列表。详见[GPU 内存诊断](gpu-memory.md)。
+
+### 从同一个区块追到三个执行结果
+
+- World 中查 `WorldStreaming → StreamingCommit → AgentActivity → PreSimulation → FixedSimulation → PhysicsBindings`。装配先于活动选择，查询发生在绑定之后。活动域和组件读写集分别控制可处理的行和任务依赖。
+- 渲染中从 [`StaticFrame`](streaming.md#一块数据从-cpu-到-gpu-的变化) 追踪原始页、聚合页和预热页。预热只申请资源。用 `--stream-report` 的实际切换记录核对图，不能根据实体数推算绘制数。
+- 图给出执行顺序和资源依赖。[Trace](infrastructure.md#trace-的读取顺序) 补充线程时间和每个队列的实际用时，`--resource-report` 则记录释放次序与非法使用。用于对图的测试见[分区验收](partition-validation.md)。
 
 ## 依赖如何形成
 

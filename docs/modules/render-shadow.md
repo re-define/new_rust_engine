@@ -17,7 +17,7 @@
 
 [页标记](../../shaders/vsm_mark.slang) 从可见像素重建世界坐标，按接收点选择第一层。只有落在混合区或距混合区不足法线偏移上限的接收点还请求下一层。远景投影另外记录一张 128×128 位图，每格对应 16×16 个阴影纹素。已有请求缓冲每帧额外清零 2048 字节。全部接收点都标记远景，近景页未分配时仍可回退。
 
-[各视图的接收区检测](../../shaders/shadow_views.slang)把远景投影中的投射体包围球扩大到覆盖法线偏移、PCF 和双线性过滤范围，只有与已标记区域相交的实例才遍历几何簇层级。沿光线方向的深度不参与该测试，屏幕外物体仍可向屏内投影。
+[接收区判断](../../shaders/shadow_views.slang)扩大球体投影，覆盖法线偏移、PCF 和双线性过滤范围。在根部排除整片无关的投射体后，入选远景簇还会复查接收位图。沿光线的深度不参与该测试，屏外物体仍可向屏内投影。普通网格也用同一保守判断。
 
 [ShadowTraversal](../../crates/render-shadow/src/culling.rs) 在近景需求页分配后复用主视图用完的节点和范围缓冲。每条 [BVH 工作记录](../../shaders/shadow_nodes.slang) 带五级近景和一级远景掩码。[ShadowCull](../../shaders/cluster_shadow_cull.slang) 逐视图检查误差和脏页，对同一候选合并几何页反馈。合计 `ShadowInstanceSeed`、`ShadowBvhLevel*` 和 `ShadowCullClipmapsAndHorizon` 才能和改造前的剔除时间对照。见[多视图遍历](../ndag-culling.md#阴影如何共享遍历)。
 
@@ -25,7 +25,9 @@
 
 ## 用导出图定位问题
 
-`RayShadow` 和 VSM 节点发布相同的阴影结果。VSM 依次包括 `VsmClearMask`、`VsmInvalidate`、`VsmMark`、`VsmAllocate`、`ShadowTraversal`、`ShadowCull`、`ShadowCheck`、`ShadowRetry`、`ShadowCheckRetry`、`VsmClearTiles`、`VsmRasterNear`、`VsmRasterFar`、`VsmMerge` 和 `VsmResolve`。重试由 GPU 参数控制，图中有该节点时仍可能有零个实际工作组。
+`RayShadow` 和 VSM 发布相同的阴影结果。VSM 从标记接收页进入 `VsmAllocate`，再做 `ShadowTraversal → ShadowCull → ShadowCheck → ShadowRetry → ShadowCheckRetry`。重试由 GPU 参数控制，可以零工作组执行。
+
+[IndexedShadowCull](../../shaders/shadow_indexed.slang) 在 `VsmAllocate` 与 `ShadowCheckRetry` 后运行。普通实例按投影档位、静态或动态脏页、远景接收区过滤。近景列表打包实例号和层号，单批只需一次间接绘制。`VsmRasterNear` 等清页与两条路径的列表就绪，`VsmRasterFar` 等两条路径的列表，最后合并并解析。
 
 [失效计算](../../shaders/vsm_invalidate.slang)跟踪完整投影身份、几何版本和变换。移动其他实体导致稠密表换槽时，静止物体可以复用旧页。原 ID 的几何资源重载时必须重新绘制受影响的页。运行 `vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload` 可区分这两种行为。
 
@@ -51,7 +53,7 @@
 
 ## 排查和验证
 
-近景和远景三角形队列各占 4 MiB，每条任务 8 字节，可容纳 524288 条。[裁剪着色器](../../shaders/cluster_shadow_cull.slang) 与[网格着色器](../../shaders/cluster_shadow_mesh.slang) 使用[共享函数](../../shaders/common.slang) 读写两个 32 位整数。第一个的低 17 位是实例号，高 15 位是装配槽加一，零表示无装配。第二个保留最高位的根页标志，低 28 位存页与簇索引，中间 3 位存阴影层级。`GpuSceneCache` 在编译期核对上限。体素砖任务另有偏移字段，仍用 16 字节布局。
+[帧槽](../../crates/engine-render-core/src/gpu_scene/frame_buffers.rs)在最后一级节点遍历后，把 A、B 各 8 MiB 交给近、远三角形队列。每条 8 B，每队 1,048,576 条。两个体素砖队列每条 16 B，各 524,288 条。复用同一图资源，双帧槽共省去 16 MiB 独立缓冲。[共享布局](../../shaders/common.slang) 的第一个字存 17 位实例号和 15 位装配槽加一。第二个字存根页标志、28 位页与簇索引和 3 位层级。`GpuSceneCache` 在编译期核对上限。
 
 排查先记录实际后端。光追模式下 VSM 计数为零可能正常。VSM 下检查 requests、dirty、pool、peaks、dropped 和 overflow_frames，区分页池压力与工作列表越界。
 

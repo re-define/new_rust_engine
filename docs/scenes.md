@@ -12,7 +12,7 @@
 | --- | --- |
 | 调整标题、人数、镜头或加载半径 | 对应场景目录内的 `scene.json` |
 | 添加建筑、植被组合、出生点或剧情规则 | 对应场景的 `src/`，例如 [Highpass](../scenes/highpass/src/lib.rs) |
-| 复用日夜、树木代理、角色装配和审计镜头逻辑 | [scenes/shared](../scenes/shared/src/lib.rs) |
+| 复用日夜、树木与静态页编排、角色装配和审计镜头逻辑 | [scenes/shared](../scenes/shared/src/lib.rs) |
 | 改变实体生命周期、流送规则、物理步进或渲染算法 | 对应的 [引擎包](modules.md) |
 | 决定应用链接哪些构建器、使用哪个窗口或如何导出文件 | [Studio](../apps/citadel-studio/src/main.rs) |
 
@@ -64,7 +64,7 @@ Highpass 在 [SceneClock](../scenes/shared/src/lib.rs) 中计算当前天体状�
 
 ## 按需读取分区
 
-场景构建器可在内存中注册 `ChunkBlueprint`，也可在清单中添加 `chunks` 字段。下面是需并入清单的 JSON 片段。
+建议在场景构建器内一次调用 `SceneBuilder::publish_cells`，用 `ChunkBlueprint` 交给引擎拆分视觉行和玩法实体。直接向 World 注册的来源和清单中的 `chunks` 仍按实体分层加载。下面是可加入清单的 JSON 片段。
 
 ```json
 {
@@ -79,12 +79,15 @@ Highpass 在 [SceneClock](../scenes/shared/src/lib.rs) 中计算当前天体状�
 ```json
 {
   "coord": [12, 0, -3],
+  "shared_entities": [],
   "proxy_entities": [],
   "detail_entities": []
 }
 ```
 
-两组数组承载 `EntitySpawnDesc`。示例是空分区。坐标不匹配在读取文件时返回错误，同一清单不能重复声明坐标。构建器先注册内存来源，清单后注册，重合坐标使用清单中的文件。
+三组数组都保存 `EntitySpawnDesc`。跨层存在的内容只放 `shared_entities`，有意设计的两种替代表现才分别放另外两组。示例为空分区。坐标不匹配在读取时返回错误，同一清单不能重复声明坐标。文件来源覆盖重合坐标的内存来源。
+
+[`SceneBuilder::publish_cells`](../crates/engine-runtime/src/scene.rs) 先按三维坐标收集，重复提交以最后一份为准。构建函数返回后，先排除清单里外部文件占用的 `[x, 0, z]`，再把剩下的蓝图拆为实体层和静态渲染块。这样用外部空格替换旧格也能移除树木等纯视觉放置。指定 `render_blocks` 后，整个静态目录和配套实体格都由打包结果提供。改布局时一起重新导出。
 
 ## 二进制分区
 
@@ -97,26 +100,26 @@ $studio = "target/release/citadel-studio.exe"
 & $studio --scene target/highpass-cooked --npcs 500 --width 1280 --height 720 --benchmark 600
 ```
 
-1. `ScenePackage::cook_cells` 从已注册的蓝图或文件读取两层，按 Z、X 顺序写出 `.wcell` 文件，最后生成 `scene.json`。Highpass 共 240 个分区。该命令通过离屏运行时创建场景，需要 Vulkan 和原场景资产。加载时原构建器仍负责建立资产、角色与行为，因此 Highpass 的建场过程还会生成一次内存蓝图。
-2. [文件格式](../crates/engine-world/src/streaming/cell.rs) 使用 48 字节小端文件头。前 8 字节为 `NRECell` 和零字节，接下来是 `u32` 版本号及三个 `i32` 坐标。代理与细节层各有 `u64` 字节数和 `u32` CRC32。两段载荷分别按 Postcard 编码。加载一层时仅校验和解码该层，单层最多 512 MiB。实体或嵌套类型改变编码结构时应升级版本并重新烘焙。
+1. `ScenePackage::cook_cells` 从已注册的来源读取共享与附加层，按坐标写出剩余的 `.wcell`、可选的 `static.rpack` 和 `scene.json`。Highpass 默认编排产生 24 个实体格和 7,295 个静态原始行。需要 Vulkan 和原场景资产。重新加载时构建器仍建立资产、角色和行为，`render_blocks` 存在时跳过内存分区的再次发布。
+2. [文件格式](../crates/engine-world/src/streaming/cell.rs) 的 v2 为 60 字节小端文件头，记录 `NRECell` 加零、版本、三个坐标和三组长度与 CRC32。Postcard 分层编码，每层最多 512 MiB。v1 两层仍可读。渲染目录和按需读取的 HLOD 网格见[文件与启动](streaming.md#文件与启动)。
 3. 文件中的资源引用沿用构建器注册的 `AssetId`。导出内容是分区来源，运行中修改的实体状态、控制器和外部资产不在文件内。使用同一个构建器和匹配的资产版本。现有 JSON 分区仍可加载。
 
 ## 驻留与更新
 
-[StreamSources](../crates/engine-world/src/streaming.rs) 用分区中心到来源的水平距离判定驻留，按以下顺序选择第一个满足的状态。Highpass 在清单中覆盖为 85、136、地面 240 米和 7 米退出缓冲，`World::set_simulation_origins` 可增加模拟中心。表中为引擎默认进入距离，已驻留区域有 28 米退出缓冲。
+[StreamSources](../crates/engine-world/src/streaming.rs) 携带视点、预测位置与主模拟中心。`World::set_simulation_origins` 可补充模拟中心。下表为没有额外配置的引擎默认距离，退出有 28 米缓冲。显式配置 `simulation` 后按四个域分别计算，`view_coverage` 还会按视场向前延伸。Highpass 基础详细和远景范围分别为 164、244 米，退出缓冲 7 米。
 
 | 状态 | 进入条件 | 数据和模拟 |
 | --- | --- | --- |
-| `ActiveSim` | 到最近模拟中心不超过 320 米 | 细节实体，激活可模拟对象 |
-| `LoadedDormant` | 到视点或预测位置不超过 520 米 | 细节实体，暂停该层的模拟 |
-| `ProxyOnly` | 到视点或预测位置不超过 1800 米 | 代理层 |
-| `Unloaded` | 其余情况 | 释放场景分层数据，保留来源 |
+| `ActiveSim` | 默认距模拟中心不超过 320 米，显式配置取各域并集 | 共享和详细附加行，各域单独启停 |
+| `LoadedDormant` | 距视点或预测位置不超过 520 米 | 共享和详细附加行，保留姿态 |
+| `ProxyOnly` | 距视点或预测位置不超过 1,800 米 | 共享和远景附加行 |
+| `Unloaded` | 无实体需求 | 释放编排行并保留来源。静态表示树另算 |
 
-可选的 `streaming.elevated_horizon` 只扩展 `ProxyOnly`。未配置时保留固定半径。下面是 [Greenreach](modules/scene-greenreach.md) 的设置。
+`streaming.elevated_horizon` 提高远景格与远景渲染页的覆盖上限。下面节选自 [Greenreach](modules/scene-greenreach.md)。
 
 ```json
 {
-  "proxy_radius_m": 320,
+  "proxy_radius_m": 312,
   "elevated_horizon": {
     "start_y_m": 12,
     "extra_radius_per_m": 2.6,
@@ -125,16 +128,16 @@ $studio = "target/release/citadel-studio.exe"
 }
 ```
 
-取当前视点和预测视点的较高 Y 值，超出 12 米的部分每米增加 2.6 米代理半径，上限 640 米。`start_y_m` 使用场景世界坐标，山坡下方的地形高度不会被自动扣除。默认预测 0.2 秒，位移限制为一个分区，高速传送时跳过预测。已有区块到达退出缓冲外才释放，所以回到原高度时驻留数可能略高。Highpass 从 10 米开始，每米增加 2.5 米，最大 480 米。
+取当前与预测视点较高的 Y，超出 12 米的部分每米增加 2.6 米远景半径，上限 640 米。`start_y_m` 使用世界坐标。Highpass 从 10 米开始，每米增加 2.5 米，最大 480 米。高度不会扩大角色模拟范围。
 
-运行时用 `stream_frame_facing` 优先请求朝向镜头前方且较近的新代理。视线越接近垂直，方向偏好越弱。转头只改变优先级，不改变驻留资格。模拟和完整细节优先于新代理，队列已满时二者可以取消上帧尚未重新确认的代理请求。手动调用 `stream_frame` 时各方向同权。`stream_sync` 和录像、定点审计使用同步加载，测流送性能应使用 `--benchmark`。
+运行时通过 `stream_frame_view` 传入带视场和高度的视图。Highpass 和 Greenreach 向前预测 0.45 秒，限制为 64、96 米，保留退出视野的视觉内容 0.48 秒。模拟进出优先，接着处理视野空白。`stream_sync_view` 用于同步定位和审计。测量异步流送应使用 `--benchmark`。
 
-代理内容由场景分别写入 `proxy_entities`。空数组不会自动合并或简化 `detail_entities`。两套内置场景在每层都保留树干、树冠两条记录，共用网格、材质和风场。分区决定树是否驻留，GPU 按投影误差选择三角形和体素。修改模型键或代理生成规则后，旧的外部分区文件仍会覆盖内存蓝图，请重新烘焙到新目录。
+树干、树冠、风动和共享材质只编排一次。启用 `representation` 时，大量静态行按独立空间层级进入渲染目录，远景既可以保留原始几何，也可以使用真实合并网格。空 `proxy_entities` 不会自动简化实体。修改空间布局或编排规则后请重新烘焙到新目录。
 
-- `World::stream_frame` 使用异步准备与主线程提交。`streaming.io_workers` 默认为 4，支持 1 到 32。每个工作线程都能读取、解码和验证独立分区。请求队列、完成队列及待处理坐标表各有 32 个槽位。早已取消的请求可在读取前跳过，读盘中取消时丢弃结果。主线程还会检查票号，防止迟到的旧结果覆盖新来源。
+- `streaming.io_workers` 默认为 4，支持 1 到 32。世界格、聚合网格和几何页共用[异步 IO](infrastructure.md#共用异步-io)。每个消费者独立计数，取消和过期的票据不能覆盖新请求。
 - 默认每帧最多完成 24 次状态切换，构建 2048 行，目标提交时间 1.5 ms。Highpass 覆盖成 16 次和 768 行。分区行数超过 256 或一帧行上限时启动[隐藏构建](../crates/engine-world/src/world/partition/build.rs)。每个 World 同时最多一个隐藏构建，其他小分区仍可使用剩余预算。等待期间旧代理继续渲染，预留的实体无法被查询，也不向物理线程提交。完成后一次替换层级。取消时回收块和预留 ID。
 - `committed_entities` 统计本次构建行数，包含尚未发布的 `staged_entities`。`pending_reads` 是尚未得到结果的请求数，`pending_builds` 是未完成构建数，`deferred_transitions` 统计未达目标的状态变化。构建行数有硬上限，时间按批次检查。最终发布、旧层退役以及资源分配可能超过时间目标。
-- 默认预测时间为 0.2 秒，预测距离限制为一个分区。`simulation_origin` 可让离开角色的镜头继续保留角色附近的模拟。同步模式使用当前视点作为预测点，仍保留独立的模拟中心。
+- 未设 `view_coverage` 时预测距离限制为一个分区，默认预测 0.2 秒。`simulation_origin` 让离开角色的镜头继续保持角色附近的模拟。同步模式使用当前视点作为预测点，保留独立模拟中心。
 - `World::stream_sync` 用于显式指定来源的同步加载。`update_streaming(position)` 将视点、预测点和主模拟中心设到同一点，可用于初始化。捕获时的同步分区加载不会强制所有 GPU 虚拟页立刻驻留。
 - 场景分层数据与运行时生成的实体分开管理。蓝图中的可移动对象首次跨区后转为运行时对象。它仍按自身位置切换模拟，原分区重载时会跳过对应的蓝图行。直接生成的常驻对象由场景控制。
 

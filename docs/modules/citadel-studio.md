@@ -17,7 +17,9 @@
 
 `--gpu-memory-report <csv>` 可在基准中独立采集显存，或与 `--gpu-profile <另一个文件>` 按帧关联。`--gpu-budget-mib` 只用于测试诊断阈值。`--system-graphs` 会同时输出录帧分类与清空后的具名分配清单。见[命令与字段](../gpu-memory.md)和[报表实现](../../apps/citadel-studio/src/memory_report.rs)。
 
-`--cook-cells` 加载场景并导出分区来源，操作步骤见[生成二进制分区](../scenes.md)。`Agent sets` 依次输出全速、降频、后台、休眠、复查、冷启动和后台调用的每帧均值。`World proxies` 记录目标半径和实际代理数的区间以及峰值空间块数。`World streaming` 记录工作线程数、等待请求峰值、构建行峰值和上限、隐藏构建总行数以及帧末仍在构建的帧数。结合 `World cache` 中的待完成数检查摄像机高速移动后的积压。见[验证数据](../highpass-p45.md)。
+`--cook-cells` 导出[文件格与静态目录](../scenes.md#二进制分区)。`Agent sets` 包含角色调度档位、复查、冷启动、后台调用和各域工作量。`World proxies` 仅记录实体格，`World streaming` 记录读取与构建进展。`Static blocks` 单独报告原始与聚合页、行复用、预热和切换。每个 IO 消费者报告完成、取消和积压。
+
+[覆盖诊断](../../apps/citadel-studio/src/stream_report.rs)的 `--stream-report <csv>` 配合基准模式记录每帧静态逻辑变化。`--trace <json>` 可按 `--trace-stride` 采样。`--validate-resources` 启用生命周期校验，`--resource-report <json>` 还导出结果。不同输出使用独立路径。见[测量与限制](../partition-validation.md)。
 
 ## 导出系统依赖
 

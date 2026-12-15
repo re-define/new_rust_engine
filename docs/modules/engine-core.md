@@ -17,6 +17,12 @@ World 创建时按容量预留块。实体编号、资源编号和块编号分�
 
 [time.rs](../../crates/engine-core/src/time.rs) 定义 `FrameInput`、`EngineClock`、`FrameTime` 和 `StepPlan`。输入指定交互、录像、预热或调试策略。每个运行时持有一个累计器，输出可复制的帧时间和连续步号。这里只处理时间，不执行 World 作业、求解或 GPU 同步。见[统一时钟与时序测试](../engine-time.md)。
 
+## 跨线程事件
+
+[Trace](../../crates/engine-core/src/trace.rs) 由运行时持有，默认关闭。`TraceFrame` 随帧快照、请求和作业传播，`step` 区分同一帧的固定步，`request` 关联 IO，`span` 在作用域结束时记录耗时。线程在首次写入时登记有界分区，TLS 用弱引用和会话号避免把事件写进后开的捕获。达到容量后计入 `dropped`。
+
+[导出](../../crates/engine-core/src/trace/export.rs)取走已完成事件并写出 Chrome Trace JSON。CPU 线程使用同一单调时钟。GPU 时间戳按帧和队列分开，对照依赖和帧号解释。采样、字段与时钟边界见[基础设施](../infrastructure.md)。
+
 ## 公共系统图
 
 `SystemGraph<T>` 把系统约定和具体任务分开存放。添加声明或硬边界后，首次请求 `plan()` 重新编译，计划只包含节点下标、拓扑序、依赖和层级。修改执行状态可以保留计划。World 与渲染端各自拥有任务、执行器和帧状态。

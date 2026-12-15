@@ -123,4 +123,4 @@ cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored
 cargo run --locked --release -p citadel-studio -- --scene highpass --npcs 36
 ```
 
-需要逐个观察动作时可切到[单人训练场](traversal.md)。角色活动集合和支撑区同步见[世界分区](world-ecs.md)。
+需要逐个观察动作时可切到[单人训练场](traversal.md)。[活动域](streaming.md#p2四个模拟域)分别决定角色是否移动、是否接受 AI 控制、是否有物理胶囊和是否求值动画。Mover 还要等待[脚下与支撑格就绪](physics.md)。

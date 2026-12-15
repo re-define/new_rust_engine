@@ -23,6 +23,7 @@ cargo test --locked -p engine-core -p engine-jobs -p engine-world -p engine-phys
 - 先核对[系统边界](docs/system-graphs.md)。World 的只读任务显式声明结果和提交顺序，类型化组件任务遵守阶段可见性。新增跨帧输入必须标明所属帧，不能生成帧内反向依赖。
 - 改动组件存储时验证迁移、卸载、代次复用、过期游标和不可见构建。用 `cargo run --release --locked -p engine-world --example partition_bench -- 1000000 4 wcell mesh` 检查带渲染组件的整区生命周期。
 - 录制系统改动后导出默认和 VSM 两套 `--system-graphs`，对照 GPU 资源边、裁剪、实际队列与时间线。按[对照报告](docs/dual-ecs-benchmark.md)复测，分别报告 CPU 和端到端结果。
+- 改动流送或表示规则时，分别检查共享实体身份、四个域、普通网格和 CLOD、聚合冷载回退、回程释放。照[复现步骤](docs/partition-validation.md)记录 `--stream-report`。用 `--trace` 和 `--resource-report` 排错，性能轮次单独跑。
 
 ## 改变渲染行为时
 

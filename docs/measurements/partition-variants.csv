@@ -1,0 +1,9 @@
+scene,mode,variant,fps,gt_ms,rt_ms,stream_ms,snapshot_ms,patches,gpu_rows,main_dag_mtris,shadow_dag_mtris,avg_live_entities,added,removed,within_160m,within_320m,nearest_m,entity_changes,representation_changes,max_cold
+highpass,auto,entity,303.9,0.54,1.03,0.039,0.086,826,7267,3.05,0.0,7275.56,1200,60,0,0,350.64,0,0,0
+highpass,auto,original,302.6,0.53,0.69,0.057,0.066,827,7339,3.06,0.0,999.31,1156,77,0,0,338.33,0,0,0
+highpass,auto,default,303.0,0.54,0.72,0.057,0.067,825,7290,3.06,0.0,999.31,1140,77,0,0,338.33,0,98,0
+highpass,auto,radial,308.5,0.52,0.67,0.055,0.063,820,5882,2.76,0.0,993.78,3294,390,0,3530,168.98,0,91,0
+greenreach,vsm,entity,134.6,1.15,1.92,0.078,0.221,1593,13765,10.42,22.69,13768.86,958,526,0,0,377.58,0,0,0
+greenreach,vsm,original,134.5,1.11,1.22,0.171,0.139,1601,13745,10.65,23.1,1650,1086,492,0,0,375.4,0,0,0
+greenreach,vsm,default,178.6,1.02,1.18,0.152,0.129,1621,13701,3.11,6.22,1650,1084,492,0,0,375.4,0,1217,0
+greenreach,vsm,radial,193.6,1.0,1.1,0.14,0.124,1644,11280,2.67,5.29,1650,5045,2639,0,5285,187.25,0,694,0

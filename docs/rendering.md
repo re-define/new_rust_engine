@@ -34,7 +34,7 @@ flowchart TD
 
 ### 数据如何跨线程
 
-1. [`ExtractionCache`](../crates/engine-render-core/src/snapshot/extract.rs) 按世界身份、组件游标和资产修订刷新渲染投影。静态块持有 `Arc<RenderColumns>`，动态页指向可回收缓冲区中的范围。`FrameColumn` 的稀疏索引会检查完整代次，用于绑定显示变换和前后帧蒙皮切片。
+1. [`ExtractionCache`](../crates/engine-render-core/src/snapshot/extract.rs) 按世界身份、组件游标和资产修订刷新实体投影。静态实体块持有 `Arc<RenderColumns>`，动态页指向可回收缓冲区内的范围。`FrameColumn` 的稀疏索引检查完整代次。纯视觉放置由 [`StaticScene`](../crates/engine-render-core/src/static_scene.rs) 另行发布共享页及风动基址，保留原始来源与预热清单。
 2. [`RenderScene::instance_batches`](../crates/engine-render-core/src/snapshot.rs) 返回 [`RenderView`](../crates/engine-render-core/src/snapshot/columns.rs)。每个批次的 `entities`、`geometry`、`surfaces`、`transforms`、`bounds` 和 `skins` 以相同行号对齐，静态页可省略 `history`。`instances()` 提供逐行借用视图。灯光有独立实体序列和 GPU 数据，骨骼矩阵按切片索引。
 3. [渲染线程](../crates/engine-runtime/src/render_thread.rs) 等待可复用槽位的时间线。[帧系统](../crates/engine-render-core/src/systems.rs) 先收反馈和资产变更，再更新几何池、材质池、蒙皮、灯光、实例、视图常量、上传和可选的 TLAS。必需场景表先于可延后的页上传占用暂存空间。
 4. `BindTargets` 注册这一帧的图像与黑板。由[默认工厂](../crates/engine-runtime/src/render_systems.rs)装配的功能系统按依赖记录 GPU 工作。`FrameOutput` 标出呈现或离屏输出、历史与反馈回读等外部使用。
@@ -45,6 +45,7 @@ flowchart TD
 
 [实例分配器](../crates/engine-render-core/src/gpu_scene/instances.rs) 按本帧已解析的实体总数确定连续区间。先标记区间内的幸存者，再把新实体及超出新区间的旧实例填入空位。旧值按目标槽比较，只上传变化的记录。一次换区可以整批替换同等数量的实例。跨帧运动标识来自带代次的实体 ID。GPU 槽可以移动，插件不能把它存为持久身份。
 
+[静态块分配器](../crates/engine-render-core/src/gpu_scene/blocks.rs) 将没有实体身份的放置排在实体区间后面，复用仍有效的页区间并填补空位。切换到聚合时只发布选中页，预热资源与冷页回退不额外贡献绘制。两类数据共用 GPU 表、材质和纹理池。[普通索引网格](streaming.md#普通索引-mesh-和-clod-可以混用)还需要稳定批次、间接绘制和 Vis64 对应的图元解码，不能用是否拥有 NDAG 来判断可见性。
 单帧最多 131,072 个有效实例、4,096 个传统绘制批次。超限、重复身份或同索引交叠代次会报错。蒙皮矩阵容量为 262,144，前一模型变换容量为 16,384。缺少可用的历史记录时拒绝相应的运动历史。`GPUScene+SVT` 中的更新数和总数都按全部有效实例逐帧统计。
 
 [几何系统](../crates/render-geometry/src/schedule.rs) 先处理实例补丁和计数清零。传统网格做视锥与上一帧遮挡测试，簇路径依次生成根、遍历 BVH、筛选几何簇并按深度排列体素砖。硬件和两类软件光栅写入同一 Vis64。`HiZMid` 用当前可见结果建金字塔，恢复阶段只复查此前被延后的候选，`HiZFinal` 留给下一帧。每一级对应独立 GPU 名称。无可绘制对象时仍清理必要目标并发布空历史。
@@ -93,6 +94,7 @@ flowchart TD
 
 [光追场景](../crates/engine-render-core/src/ray_scene.rs) 从投影实体创建相机相对的 TLAS。静态实例共享网格 BLAS，组合件按零件及骨骼变换放置。蒙皮角色按帧槽保留模板、地址及工作区，网格序列不变时只更新姿态，重新实例化 CLAS 并构建 BLAS。主方向光和体积雾使用同一 TLAS。启用光追时，VSM 页生成与阴影几何反馈停用。`auto` 遇到不支持的设备或 `--shadow-job-limit` 压测时选择 VSM。强制 `mega` 要求 `VK_NV_cluster_acceleration_structure`、`VK_KHR_acceleration_structure` 和 `VK_KHR_ray_query`，缺失时返回错误。
 
+光追还从选中的静态块读取投射体，按页准备依赖。预热可构建 BLAS，只有可见页能进入本帧 TLAS。一次分配共享多个 BLAS 时，删除单个地址只撤掉该键，等所有地址都退役后才按时间线回收。
 光追按原网格重新分簇，与光栅当前的 DAG 细节层级独立。静态 BLAS 跟随网格缓存生命周期，网格变更或淘汰时失效。光追数据仍按网格构建，未细分到流式几何页。风动画植被的非组合网格使用静态姿态，三角形按不透明处理，镂空叶片、风摆和体素代理周边可能与光栅轮廓不一致。比较两条路径时应同时记录显存和 GPU 时间。
 
 ### 增加或替换系统
@@ -114,6 +116,7 @@ flowchart TD
 
 ## 几何包围体与运动连续性
 
+[材质解析](../shaders/material_resolve.slang)用模型线性部分的逆转置变换法线，再归一化。镜像变换还要保留行列式符号，合并网格时配合反转绕序。这样非均匀缩放下，普通 Mesh 切到 HLOD 再切回时保持相同的受光方向。体素用已有的逆变换计算同一方向。[回归测试](../apps/citadel-studio/src/capture/tests/blocks.rs)固定光照并比较三个表面的 RGB。
 [光栅蒙皮](../shaders/skinning.slang)统一主视图、阴影、硬件网格着色器与软件光栅对三角形顶点的处理。缺少矩阵、顶点权重流或有效骨骼时保留原位置。四个权重的和大于 `1e-4` 才归一化，并把关节索引限制在当前调色板范围。[材质解析](../shaders/material_resolve.slang)对当前和上一显示姿态复用同一组权重，上一帧骨骼偏移缺失时使用当前偏移。体素砖只跟随一个关节。若阴影和可见轮廓对不上，先核对组合件变换和骨骼偏移，再检查各自的投影。光追几何有[独立的蒙皮输入和计算着色器](../shaders/ray_skin.slang)。
 
 [包围体池](../crates/engine-render-core/src/snapshot/extract/geometry.rs)按网格或装配件的类型化资产 ID 共享局部包围球。发布绑定时获取槽号，移除最后一份绑定时归还。动态实例只按整数索引查找局部球并变换到世界坐标。装配件保存子网格依赖，任意子件重载时重新组合包围体。静态块只在相关键变化时失效。
@@ -193,5 +196,5 @@ Import-Csv target/measurements/isolated.csv |
 ## 定位闪烁
 
 - 先固定场景、镜头、尺寸、人数和光照，运行 `--flicker-audit <目录>`。查看 `frame8_*`、`frame9_*` 和 `heatmap_*`。连续两次亮度变化方向相反时，取两次变化绝对值的较小值，再对每个像素取时间峰值。输出统计超过 8/255 和 22/255 的比例。风动、角色运动、光照变化与 TAA 也会贡献这些像素。
-- 整块内容变化时查分区驻留和异步提交积压。只有轮廓跳变时查几何请求、父页依赖、Hi-Z 恢复和遮挡结果。表面细节变化时查纹理页反馈冲突和 mip 偏置。
+- 整块内容变化时用 [`--stream-report`](streaming.md#诊断顺序) 区分实体切换、渲染范围、聚合和冷页回退。只有轮廓跳变时查几何请求、父页依赖、Hi-Z 恢复和遮挡结果。表面细节变化时查法线、纹理页反馈冲突和 mip 偏置。
 - 仅投影异常时，联合检查阴影任务重试、丢弃、VSM 请求与脏页更新。缩小 `--shadow-job-limit` 可触发压力路径，测完恢复默认值。

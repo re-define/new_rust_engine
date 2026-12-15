@@ -13,6 +13,16 @@ cargo build --release --locked -p citadel-studio
 if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
 ```
 
+## 世界分区与渲染表示
+
+[逐轮性能](partition-p0-p4.csv)是两版、三组、五轮交错测量。`scene_build_s` 包含场景创建。`*_ms` 默认是 600 帧均值，名称含 `p95` 时取该轮 P95。`main_dag_mtris` 和 `shadow_dag_mtris` 是每帧百万个 DAG 三角形，普通索引网格与光追工作另计。`peak_*` 是该轮峰值。新版专有的静态块字段在基线留空。
+
+[新版逐项对照](partition-variants.csv)合并了三轮性能中位数和另一轮可见性审计。[Highpass GPU 分项](partition-gpu.csv)每列是同名 Pass 在一轮中的每帧平均毫秒数，保留调度重叠。不能把这些时间相加当成总帧时。[误差预算](partition-errors.csv)把固定机位颜色差与 600 帧几何量列在一起，`lower320_above8` 统计画面底部 320 行的超限像素。
+
+[覆盖记录](partition-coverage.csv)来自独立的逻辑放置审计。旧版驻留层变化和新版表示切换单独成列。距离列留空表示没有该类事件，未在该版本采集的计数也留空。复测命令、取样规则和局限见[分区验收](../partition-validation.md)。
+
+[相邻帧静态页重放](partition-cuts.rs)使用场景真实选出的两组页，锁定视图和模拟时间测量图像变化。见[同机位重放](../partition-validation.md#同机位重放)。只有复测时才需编译这个探针，Studio 正常运行不链接它。
+
 ## 实验一，改变同一场景的角色数
 
 每次新开一个进程，离屏 1280×720，预热 10 帧，再测量 1,200 帧，无图像回读。巡游按每帧 1/60 秒模拟，20 秒模拟时间可以在少于 20 秒的现实时间内完成。自动阴影在这台机器上选择了 MegaGeometry。复测先查启动输出中的 `[MegaGeometry]`、模板数量与 VSM 计数。若后端不同，应另列结果。
@@ -92,7 +102,7 @@ foreach ($case in @(@('highpass','vsm',36),@('greenreach','auto',384))) {
 
 ## 实验四，核对类型尺寸
 
-[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测 64 个公开类型。类型表已按 UAF 与 NDAG 更新后的 Release 版本复测，前三组实验保留原始基准。命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节。探针没有追踪堆分配。若版本发生变化，应同时保留工具链、目标平台和代码提交，再按对象数及容量重算。
+[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测量 71 个公开类型。类型表已按分区与静态块重构后的 Release 版本复测，前三组保留原始基准。命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节，不含堆分配。
 
 ## 实验五，平台移开后角色何时发现失去支撑
 
@@ -199,3 +209,43 @@ $studio = '.\target\release\citadel-studio.exe'
 - `profile=isolated` 时，先按帧将同类 `gpu_ms` 相加，再对全部 300 帧求均值。`seed_ms` 匹配 `ClusterInstances`，`bvh_ms` 匹配 `ClusterBvh`，`cluster_ms` 匹配 `ClusterOcclusion`，`main_cull_ms` 为前三者之和。`shadow_cull_ms` 匹配 `ShadowInstance`、`ShadowBvh`、`ShadowCull`。`visibility_raster_ms` 匹配 `VisibilityGeometry`、`BrickSoftRast`、`ClusterSoftRast`。
 - `shadow_overflow_frames` 为触发阴影回退的帧数。`main_queue_overflow` 和 `shadow_spill` 记录超出容量的工作数量。空字段表示该轮没有启用该项计时，或基线尚未提供对应计数。
 - `main_mtris_per_frame` 和 `shadow_mtris_per_frame` 为每帧提交的 NDAG 三角形数量，单位为百万，基准输出保留两位小数。后者仅统计 VSM 和远景光栅阴影。`range_clusters`、`ranges`、`cell_frustum`、`cell_hiz`、`deferred`、`recovered` 和 `shadow_shared` 是整轮累计计数。簇和范围均包含恢复，遮挡恢复按实例或独立部件计数，统计含义见[剔除流程](../ndag-culling.md#从实例到候选范围)。
+
+## 相邻帧静态页重放
+
+在仓库根目录执行。构建脚本从 Cargo 的本轮输出挑选库，直接调用 `rustc` 时沿用 Release 的 ThinLTO。命令末尾是场景、NPC 数和一组帧号，帧号取 `--stream-report` 的 `frame` 列，范围 11 到 610。只适用于启用了独立表示树的场景，使用 VSM、1280×720、固定 600 帧。诊断文件放在 `target/partition-audit`。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$lab = 'target/partition-audit'
+New-Item -ItemType Directory -Path $lab -Force | Out-Null
+$artifacts = cargo build --locked --release -p citadel-studio --message-format=json
+if ($LASTEXITCODE) { throw 'Studio build failed' }
+$libs = 'engine_world','engine_render_core','engine_runtime','scene_highpass','scene_greenreach','scene_traversal','scene_shared','glam','anyhow'
+$deps = foreach ($line in $artifacts) {
+    $a = $line | ConvertFrom-Json
+    if ($a.reason -eq 'compiler-artifact' -and $libs -contains $a.target.name) {
+        foreach ($file in $a.filenames) {
+            if ($file.EndsWith('.rlib')) {
+                '--extern'
+                "$($a.target.name)=$file"
+            }
+        }
+    }
+}
+$previousManifest = $env:CARGO_MANIFEST_DIR
+try {
+    $env:CARGO_MANIFEST_DIR = (Resolve-Path apps/citadel-studio).Path
+    rustc --edition 2024 -Dwarnings -O -Clto=thin -L dependency=target/release/deps @deps docs/measurements/partition-cuts.rs -o "$lab/cuts.exe"
+    if ($LASTEXITCODE) { throw 'Probe build failed' }
+} finally {
+    $env:CARGO_MANIFEST_DIR = $previousManifest
+}
+& "$lab/cuts.exe" greenreach 384 125 128 134 151 173 473 474 481 483 | Set-Content -Encoding ascii "$lab/greenreach.csv"
+if ($LASTEXITCODE) { throw 'Greenreach replay failed' }
+& "$lab/cuts.exe" highpass 240 334 483 527 | Set-Content -Encoding ascii "$lab/highpass.csv"
+if ($LASTEXITCODE) { throw 'Highpass replay failed' }
+Get-Content "$lab/greenreach.csv" -Tail 3
+Get-Content "$lab/highpass.csv" -Tail 3
+```
+
+[汇总 CSV](partition-cuts.csv)又按 `scene` 与 `frame` 连接当时的流送报告，加入变化锚点数、有简化的锚点数和最近切换距离。`changed_pages` 是实际静态页编号集合的对称差，两端的完整页数见 `from_pages` 和 `to_pages`。各机位的前三次采样及时间冻结条件见[图像对照](../partition-validation.md#同机位重放)。GPU 工作顺序和时域滤波可能引起小幅波动。

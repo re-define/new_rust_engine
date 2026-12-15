@@ -1,6 +1,6 @@
 # Highpass 实机验证报告
 
-> 本页保留双 ECS 重构前的验证记录。当前架构见[系统图](system-graphs.md)，重构前后数据见[双 ECS 对照](dual-ecs-benchmark.md)，当前两套场景的测量见[引擎实测](engineering-review.md)。
+> 本页保留双 ECS 重构前的验证记录。当前实现见[系统图](system-graphs.md)与[世界分区](streaming.md)。性能数据按版本分为[双 ECS 对照](dual-ecs-benchmark.md)、[早期实测](engineering-review.md)和[本次重构验证](partition-validation.md)。
 
 [首页](../README.md) · [场景代码](../scenes/highpass/src/lib.rs) · [模块运行手册](modules.md) · [分区与 ECS](world-ecs.md)
 

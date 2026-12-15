@@ -10,11 +10,13 @@
 
 `AgentActivity` 组件保存角色的列表槽位、激活与恢复标记、支撑格和地面实体。同名系统通过 [AgentSets](../crates/engine-runtime/src/simulation/agents.rs) 维护活动槽位、按 XZ 格索引的休眠集合、背景集合和未初始化调色板集合。运行时另有一张紧凑句柄表 `agent_ids`。槽位只在当前列表内有效，跨帧引用用完整 ID。正常更新从活动者、发生变化的组件和可能跨过范围边界的休眠者中选择候选。重建索引时要重新核对成员关系。
 
+四域分别按上次的活动位和本次水平距离选择，详见[各场景阈值](streaming.md#p2四个模拟域)。`AgentActivity` 在 `StreamingCommit` 之后、`PreSimulation` 之前执行。`resumed` 只重置刚刚恢复的移动状态，`pose_resumed` 只重置恢复动画的节拍。激活任一域的角色都会进入候选表，是否移动、发起动作图或同步刚体仍需分别判断。
 | 运行状态 | 做哪些工作 | 从哪里验证 |
 | --- | --- | --- |
-| 活动且查询可用 | 行为更新、固定步移动、动作状态更新、按需姿态求值、生成矩阵 | `Agent sets` 的 full 和 reduced 分类，结合实际控制器作业数 |
-| 活动但等待支撑 | 等待可用查询和碰撞支撑。已有姿态可以保留 | `SceneQueries.source_frame`、`query_ready` 和待处理格 |
-| 非活动且位于外圈 | 每累计至少 0.25 s 调一次 `behavior.background`，传入累计时间 | background 是成员数，background ticks 是本帧实际回调数 |
+| Mover 开且查询就绪 | 按计划步进。AI 开或有玩家输入时才调用控制器生成新意图，物理位单独控制运动学目标 | 对照 `Agent sets` 的 mover、ai、physics 和实际控制器作业数 |
+| 仅动画仍开，或 Mover 在等支撑 | 固定角色根，按现有状态继续更新姿态。没有动画位的角色通常沿用旧调色板 | animation、`SceneQueries.source_frame`、`query_ready` 和待处理格 |
+| AI 开而 Mover 关 | 有游戏时间就调用 `behavior.background`，允许更新内部决策，不能移动或提交物理动作 | `AgentSets::tick_background` 中的 `thinking` 集合 |
+| 各域均关且在后台半径内 | 每累计至少 0.25 s 调一次 `behavior.background`，传入累计时间 | background 是外圈成员数，background ticks 是外圈实际回调数 |
 | 更远或禁用 | 停止常规行为与姿态作业，已有调色板仍可显示 | dormant 与当前蒙皮切片 |
 | 尚无调色板 | 即使非活动也可加入一次冷启动求值，默认尝试 idle | cold 与 active 可能重叠。骨架未就绪时还会再尝试 |
 

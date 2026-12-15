@@ -11,7 +11,7 @@
 1. `load_gltf_scene` 读取几何、材质、纹理与节点实例。应用端组合实例变换与场景基变换。Highpass 货箱保留每个部件的网格和材质绑定。`load_image_texture` 区分颜色纹理和线性数据纹理。
 2. `load_clod_v2` 解析已有簇归档。松树的木质和树冠使用同一套高度及半径范围生成骨骼权重，确保两部分共享风场。组合体可用 placements 多次引用同一 part。
 3. `AssetRegistry::insert_named` 或 `insert_with_id` 发布类型化资源。`get` 返回共享引用。物理、提取和 GPU 系统用独立修订游标判断哪些绑定需要更新。
-4. 几何层级与页表把常驻根数据和按需数据分开。`DiskIoService` 独占文件缓存，接收带优先级和页标识的读取请求，完成项由调用者轮询。纹理走独立的 BC 压缩及切片路径。
+4. 几何层级与页表把常驻根数据和按需数据分开。`engine-assets` 提供格式与解码。实际的区间读取由 [IoPool](engine-jobs.md#共用-io-工作池) 执行，几何消费者在 RT 处理代次和页安装。纹理有自己的 BC 压缩及切片路径。
 
 ## 资源修订与按需绑定
 
@@ -32,7 +32,9 @@
 
 ## 分清导出文件的用途
 
-`.clod` 是场景引用的簇资源，`.ndag` 是[分页派生数据](../../crates/engine-assets/src/dag_paging.rs)，`.wcell` 记录一个坐标处两层实体描述。改简化算法应使对应派生键失效。改代理装配或资源键需重新导出外部分区。只重烘焙几何不会修改已有的外部分区记录。部署时仍要提供构建器依赖的源资源，见[资源清单](../../assets/README.md)。
+`.clod` 是源网格，`.ndag` 是[分页派生数据](../../crates/engine-assets/src/dag_paging.rs)，`.wcell` v2 记录共享、远景和详细行。`static.rpack` 独立保存紧凑放置与 HLOD 网格。简化策略变更需要使几何派生键失效。改动场景分组与表示构建时需要重新导出。部署仍需构建器使用的[原始资源](../../assets/README.md)。
+
+[QEM](../../crates/engine-assets/src/dag_bvh/qem.rs)在端点变更后重新估价，锁住开口和非流形边界，检查共同邻居、翻面和相对初始面的累计转角。普通 UV 材质仅合并同位置、同 UV 和近似同法线的顶点。世界投影的 HLOD 模板可按位置合并。[双向表面距离](../../crates/engine-assets/src/dag_bvh/surface.rs)仅对满足面数约束的静态 HLOD 候选计算。NDAG 仍沿用簇级误差。
 
 ## 调用关系与源码
 
@@ -41,7 +43,7 @@
 | 直接依赖 | [engine-core](engine-core.md) |
 | 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[render-material](render-material.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
 
-[registry.rs](../../crates/engine-assets/src/registry.rs) · [types.rs](../../crates/engine-assets/src/types.rs) · [gltf_loader.rs](../../crates/engine-assets/src/gltf_loader.rs) · [clod.rs](../../crates/engine-assets/src/clod.rs) · [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) · [dag_paging.rs](../../crates/engine-assets/src/dag_paging.rs) · [bcn.rs](../../crates/engine-assets/src/bcn.rs) · [io_service.rs](../../crates/engine-assets/src/io_service.rs) · [assembly.rs](../../crates/engine-assets/src/assembly.rs) · [foliage.rs](../../crates/engine-assets/src/foliage.rs)
+[registry.rs](../../crates/engine-assets/src/registry.rs) · [types.rs](../../crates/engine-assets/src/types.rs) · [gltf_loader.rs](../../crates/engine-assets/src/gltf_loader.rs) · [clod.rs](../../crates/engine-assets/src/clod.rs) · [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) · [dag_paging.rs](../../crates/engine-assets/src/dag_paging.rs) · [bcn.rs](../../crates/engine-assets/src/bcn.rs) · [io.rs](../../crates/engine-jobs/src/io.rs) · [assembly.rs](../../crates/engine-assets/src/assembly.rs) · [foliage.rs](../../crates/engine-assets/src/foliage.rs)
 
 ## 几何简化的边界条件
 

@@ -11,7 +11,7 @@ World 在游戏线程管理空间块、注册表、挂接关系和可选组件�
 ## 执行顺序
 
 1. `register_chunk_blueprint` 或 `register_chunk_file` 登记来源。`StreamIndex` 在大地图上按 Z 和 X 排序，查询视点、预测点和各模拟中心附近的窗口，同时保留旧驻留分区用于降级。
-2. [高度与预测](../scenes.md#驻留与更新)决定本帧代理范围。`stream_frame_facing` 传入相机方向以排序新代理。`stream_frame` 调度异步读取，按票号剔除过期结果，根据预算提交完整分区。`stream_sync` 用于要求本次完成的调用。投放实体时先申请带代次身份，再写空间行和反向定位。
+2. [视图计划](../../crates/engine-world/src/streaming/view.rs)由 `stream_frame_view` 接收镜头、预测和模拟中心。实体格、[域掩码](../../crates/engine-world/src/streaming/activation.rs)与[渲染表示索引](../../crates/engine-world/src/representation.rs)分别求解。`stream_sync_view` 适用于同步定位。World 只持有表示页编号与空间误差，网格和 GPU 资源由渲染端管理。
 3. `EntityRegistry` 统一记录空间行以及原型、页和组件行。`insert_bundle_batch` 按源表规划迁移，`Components` 缓存匹配表。变更追踪随列迁移，`Schedule` 按阶段与读写依赖分发任务，在阶段末提交命令。
 4. `migrate_dirty` 只处理进入脏集合的可移动实体。蓝图对象移出来源后保留来源行身份，原区重载跳过已提升的对象。最终销毁清除可选组件、挂接和物理活动记录。
 
@@ -19,11 +19,12 @@ World 在游戏线程管理空间块、注册表、挂接关系和可选组件�
 
 `SpatialStore` 管理块、常驻位置和脏迁移。`WorldPartition` 管理分区来源、空间索引、准备票号和已提升对象。`SceneGraph` 维护父子关系及双向兄弟链，`BoneSocketAttachment` 保存骨骼挂点，`Activity` 收集进入和退出物理的事件。外部代码通过只读访问器检查原始数据，通过 World 方法更新变换、标签和关系。空间写入推动块版本，可选组件写入推动独立时钟。
 
+每个实体的 `SystemActivity` 随空间与组件迁移维护。组件页保存活动并集以及物理、动画、Mover 和 AI 掩码。`query_domain` 与 `Schedule::set_domain` 可只读指定域，单独改模拟位不改变静态显示版本。共享层在附加层替换时保持身份。详见[分区三条路径](../streaming.md)。
 新增签名会清空查询计划。末行补位只更新被移动实体的行号。移动共有列保留原添加和修改时间。`removed_since` 的记录数上限为每类型 4096，溢出时返回 `None`。消费者应重建投影，同时校验世界编号。详见[游标与分块示例](../world-ecs.md)。
 
 ## 从文件到可见分区
 
-读取阶段与当前驻留质量分别跟踪。主线程按卸载、活动模拟、休眠细节和代理层的顺序处理需求，同档优先近处。工作线程通过[读取器](../../crates/engine-world/src/streaming/cell.rs) 解析所需层，完成顺序不决定发布顺序。取消会使票号过期。文件损坏会在退役旧层前返回错误。
+[分层读取器](../../crates/engine-world/src/streaming/cell.rs)通过共享 IO 池读取冷载所需的共享层和目标附加层。后续仅替换附加层。模拟进出、视野缺口、常规升级与推测预取分开排序。主线程按预算发布，取消后忽略旧票据，损坏在退役旧层前报告。
 
 [隐藏构建](../../crates/engine-world/src/world/partition/build.rs) 优先预留世界中空闲的块。若要回收旧层才能容纳全部数据，差额先放临时块，发布时只复制这部分。预留 ID 在注册表中不可见。暂存层持有名称、装配件、灯光等组件页。发布时转交这些页，绑定实体位置，重置列时间戳并交付物理进入事件。需求撤销、切换质量、替换来源及改用同步加载时清理未完成的构建。可用容量加旧层容量仍然不足时，异步请求继续等待，旧层保持可见。同步调用返回空间不足。
 

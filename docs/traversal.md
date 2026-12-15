@@ -46,7 +46,7 @@ $studio = ".\target\release\citadel-studio.exe"
 | 28 m | 红栏高 1.54、厚 0.46 m | 它超过薄栏自动翻越上限。助跑，在栏前约 2.6 m 起跳，约 0.3 s 后第二跳 |
 | 32.6～39 m | 冲刺区和高 2.8 m 的停止墙 | 落地后按 X，检查冲刺不能穿墙。沿墙一侧绕行回到中线 |
 | 60 m 与 73 m | 室外栏杆高 0.96 m，平台高 1.33 m | 加速进入，比较第二组动作的收腿和起身节奏 |
-| 98 m 折返 | 起点已经离开代理范围 | 转到 X 约 −4.6 m 的侧道向 −Z 返回，观察起点地面和碰撞恢复 |
+| 98 m 折返 | 起点碰撞已卸载，视觉覆盖单独计算 | 在 X 约 −4.6 m 的侧道向 −Z 返回，检查碰撞恢复和画面连续性 |
 
 [演示控制器](../scenes/traversal/src/pilot.rs) 指定行进方向、速度、滑铲、两次跳跃和冲刺输入。它没有给两道栏杆或两座平台下发片段名、翻越指令或终点。手动和演示使用同一条[探测、选片、根运动、扭曲、碰撞和全身 IK 链路](mover.md#一次自动翻越)。
 
@@ -85,7 +85,7 @@ cargo test --locked -p citadel-studio traversal_ -- --ignored --test-threads=1 -
 第二条需 Vulkan。[测试源码](../apps/citadel-studio/src/capture/tests.rs) 包含三条独立回归。
 
 1. `traversal_course_uses_current_collision_and_distinct_actions` 按 30 Hz 跑完室内动作，检查 11 个状态、平台高度、不能穿过停止墙、每帧脚底和头部探针、手动跳跃与滑铲冲刺输入。设置 `CITADEL_TRAVERSAL_FRAMES` 为绝对目录可每四帧保存一张图片。
-2. `traversal_streams_binary_cells_and_restores_the_start_on_return` 先导出 43 个 `.wcell`，再从临时场景目录重开，开启异步流送。以 24 Hz 提交并交替跑 2、3 个固定步，每帧验证移动末步、旁侧地板、角色高度、查询代理、根运动和相机距离。到远端后要求起点碰撞已卸载，返回后必须是新代次。再用 10 Hz、每帧六个固定步跑到远端，在起点卸载时按 R，检查重载后能站稳并继续前进。
+2. `traversal_streams_binary_cells_and_restores_the_start_on_return` 导出 20 个 `.wcell` 和 969 行静态放置，再从临时包重开。24 Hz 提交时每帧交替跑 2、3 个固定步，验证移动末步、旁侧地板、高度、查询代理、根运动和相机距离。远端确认起点碰撞卸载并在回程核对新代次。另用 10 Hz 跑到远端再重启，检查起点能重新站稳。
 3. `traversal_run_has_continuous_hips_and_same_frame_follow` 以 60、120、144 FPS 重放全程，检查跑动髋部位移、接触与受击、落地、当前帧跟拍视角和屏幕位移。物理固定为 60 Hz，后两组会出现没有物理步的显示帧。
 
 也可导出自己的文件分区包。`--cook-cells` 的目标应为新目录。
@@ -115,7 +115,7 @@ cargo test --locked -p citadel-studio traversal_ -- --ignored --test-threads=1 -
 
 在 RTX 5070 上另用 Release 对导出的分区包跑了一次 2376 帧基准。1280×720、无像素回读，四个流送工作线程，异步准备 159 个块次，结束时等待队列为零。单人场景游戏线程均值 0.08 ms，查询维护均值 0.005 ms，P95 为 0.007 ms。该跑道几何简单，较重场景的成本见 [Highpass 与 Greenreach 对照](measurements/README.md#实验七同步查询的游戏线程开销)。
 
-以下是一次 24 Hz 文件分区往返的记录。分区边长 12 m，激活、预取和代理半径依次为 22、34、56 m。起点经历 `ActiveSim → LoadedDormant → ProxyOnly → Unloaded → ProxyOnly → LoadedDormant → ActiveSim`。最远 Z 为 97.99 m，统计到 68 次实体跨区迁移。该计数包含随行实体，与经过的地面分区数量不同。
+24 Hz 文件往返中，实体格宽 12 m，活动、预取和远景基础半径为 22、34、56 m。渲染树按 10 / 20 / 40 m 独立组织，视线前方额外覆盖 96 m。一次回放的起点状态为 `ActiveSim → LoadedDormant → ProxyOnly → Unloaded → LoadedDormant → ActiveSim`，返回可以直接进入详细层。最远 Z 为 97.99 m，加载与卸载各 32 次，准备 52 行，迁移 68 次。翻过与攀上各两次。
 
 | 实测顶面高 / 厚度 | 进入速度 | 选中片段 | 结果 |
 | --- | --- | --- | --- |

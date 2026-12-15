@@ -67,7 +67,7 @@ cargo run --locked --release -p citadel-studio -- --scene traversal
 
 ## Greenreach 河谷巡游
 
-[Greenreach](docs/modules/scene-greenreach.md) 用 384 名持续移动的角色、两类树冠、蕨类、河谷和石桥展示流送。按 F 可以随镜头从桥面升至 156 米。World 面板的 `Prx` 同时显示代理区块数和当前目标半径。基准中的 `World proxies` 报告半径范围、实际驻留区块数范围以及峰值块数。
+[Greenreach](docs/modules/scene-greenreach.md) 用 384 名移动角色、两类树冠、蕨类、河谷和石桥展示流送。按 F 可跟随镜头从桥面升至 156 米。`World proxies` 统计世界格，`Static blocks` 统计独立渲染层。两者分开后，即使玩法格数量不动，高处仍会看到更多树。普通索引 Mesh 与 CLOD 都支持原始页、聚合表示和共享材质。
 
 ```powershell
 & $studio --scene greenreach
@@ -103,17 +103,21 @@ cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture
 ```powershell
 New-Item -ItemType Directory -Force -Path target/measurements
 & $studio --scene highpass --benchmark 120 --gpu-profile target/measurements/passes.csv
+& $studio --scene highpass --benchmark 120 --trace target/measurements/frame.json --trace-stride 4 --resource-report target/measurements/resources.json
+& $studio --scene greenreach --npcs 384 --shadows vsm --benchmark 600 --width 1280 --height 720 --stream-report target/measurements/coverage.csv
 & $studio --scene highpass --benchmark 120 --width 1920 --height 1080
 & $studio --scene highpass --flicker-audit target/measurements/flicker
 & $studio --scene highpass --record-video target/measurements/tour.mp4 --seconds 5 --fps 30
 & $studio --scene highpass --bake-dags
 ```
 
-`--cook-cells <新目录>` 导出可加载的[二进制分区包](docs/scenes.md)。`--assets` 指定资源根目录，`--npcs 0` 可关闭场景默认的人群。内部尺寸至少 16×16，MP4 的宽高还需为偶数。视频默认 30 秒、每秒 30 帧。省略场景运行 `--bake-dags` 会处理全部已发现场景。
+`--cook-cells <新目录>` 导出可加载的[分区包](docs/scenes.md#二进制分区)，其中 `.wcell` 保存玩法分层数据，`static.rpack` 保存独立静态目录和可按需读取的 HLOD 网格。`--assets` 指定资源根，`--npcs 0` 可关闭人群。内部尺寸至少 16×16，MP4 的宽高还需为偶数。视频默认 30 秒、每秒 30 帧。省略场景运行 `--bake-dags` 会处理全部已发现场景。
 
 ## 开发导航
 
 - [模块运行手册](docs/modules.md) 列出全部工作区包、依赖方向和源码入口。
+- [世界分区与渲染流送](docs/streaming.md) 说明三种独立决策、四个模拟域、HLOD、普通网格和 GPU Scene 静态块。[实测与复现](docs/partition-validation.md)给出覆盖变化、端到端性能和压力测试。
+- [基础设施](docs/infrastructure.md) 说明如何在 Perfetto 里追踪一帧、检查共享异步 IO 与资源生命周期。
 - [场景与模拟](docs/scenes.md) 说明场景包、分区流送、物理和动画如何协作。
 - [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。历史测量见 [P0 到 P3 对照](docs/highpass-p03.md) 与 [P4、P5 角色和分区实测](docs/highpass-p45.md)。
 - [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。

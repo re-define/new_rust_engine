@@ -15,8 +15,8 @@
 
 ## 分区景物与角色
 
-- [landscape.rs](../../scenes/shared/src/landscape.rs) 按世界位置确定区块。`Cells::add` 可复用网格，`add_with_proxy` 接受独立的代理网格。`rock_shell` 按包围盒三轴各 12 段聚合顶点，过滤重叠和退化面。每组从实际顶点选取接近质心的 UV，适用于远处岩面。
-- `Tree::load` 为树干和树冠按共同包围盒生成风蒙皮。`plant` 把相同的两件网格、变换、材质和投影标记写入分区的两层。细节层带 `WIND_ANIMATED`，代理层带 `HLOD_PROXY | VOXEL_FOLIAGE`。两层共享位置决定的 12 骨风场和同一个簇层级，树干用 PBR，树冠用 Foliage。代理不会为单棵树运行 UAF 或物理。远景细化程度由屏幕误差和驻留页决定，见[几何页预取](engine-render-core.md#几何页预取)。
+- [landscape.rs](../../scenes/shared/src/landscape.rs) 先为每一行计算来源格。`Cells::add(row, true)` 将远近都需要的内容写入 `shared_entities`，传入 `false` 则进入详细附加层。`Cells::publish` 交给 `SceneBuilder::publish_cells`。构建器返回后，引擎先解决同坐标覆盖，再按用途拆分实体格与渲染页。
+- `Tree::load` 为树干和树冠按共同包围盒生成风蒙皮。`plant` 只编排一份树干和一份树冠，材质分别为 PBR 和 Foliage，两者共用位置决定的 12 骨风场。树木不逐棵运行 UAF 或物理。几何模型、材质和投影策略不会因为世界格切换而重建。细化由[几何页预取](engine-render-core.md#几何页预取)、可见性、屏幕误差与实际驻留共同决定。
 - [couriers.rs](../../scenes/shared/src/couriers.rs) 组装 [21 关节角色](../../scenes/shared/src/mannequin.rs)、Kimodo 动作库、运动学胶囊和首名角色的手臂约束。调用方提供出生点、服装和 `AgentBehavior`。具体路线在各场景中。`Lcg` 提供可复现的随机序列。
 
 ## 一名 Courier 对应多少对象
@@ -27,7 +27,7 @@
 
 ## 复用场景系统
 
-场景在构建时调用 `daylight` 注册规则，帧开始前由 `SceneClock` 发布本次天体数据。修改昼夜速度时分别检查交互、视频和审计路径的时钟参数。排查树木层切换时运行 `tree_layers_share_dags_materials_and_wind_without_proxy_physics`，它检查两层实体描述及共享资产，不代替实际像素对比。
+场景构建时调用 `daylight` 注册规则，帧开始前由 `SceneClock` 发布本次天体数据。修改昼夜速度时分别检查交互、视频和审计时钟。`tree_layers_share_dags_materials_and_wind_without_proxy_physics` 检查共享行和资产，`greenreach_climb` 检查升空后的渲染页数量和模拟范围。
 
 ## 调用关系与源码
 

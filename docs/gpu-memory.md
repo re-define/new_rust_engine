@@ -84,7 +84,7 @@ flowchart TD
 | `GeometryPool` | 根页和流送页缓冲 | [几何页池](../crates/engine-render-core/src/geometry_streaming.rs) |
 | `Texture` | 材质纹理、光照 LUT、虚拟纹理描述 | [纹理资源](../crates/engine-render-core/src/virtual_texture.rs) |
 | `TexturePool` | 虚拟纹理物理图集和页表 | [纹理页池](../crates/engine-render-core/src/virtual_texture.rs) |
-| `Shadow` | VSM 深度、采样图集、远阴影、阴影队列和页元数据 | [投影数据](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) |
+| `Shadow` | VSM 深度、采样图集、远阴影、体素砖队列和页元数据。三角形队列复用两块遍历节点内存，统计时只计一次 | [投影数据](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) |
 | `Visibility` | 可见性缓冲、Hi-Z、簇和体素工作队列 | [剔除工作区](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) |
 | `Frame` | 帧槽相机、蒙皮矩阵、灯表、材质分桶、反馈写入 | [帧槽](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) |
 | `Target` | 常驻 GBuffer、深度、运动向量、历史和天空目标 | [渲染目标](../crates/engine-render-core/src/gpu_scene/targets.rs) |

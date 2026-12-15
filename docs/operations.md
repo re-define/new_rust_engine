@@ -21,7 +21,7 @@ git rev-parse HEAD
 | 问题 | 首次检查 | 下一步 |
 | --- | --- | --- |
 | 程序找不到场景 | `--list-scenes`、`scene.json` 的 `builder`、工作目录 | [清单与构建器](scenes.md)，再检查源资源目录与缓存权限 |
-| 游戏状态正常，画面缺件 | 实体 ID、可见标记、GPU 实例槽、分区层 | [流送和资源](#流送和资源) |
+| 游戏状态正常，画面缺件 | 实体或静态块、可见标记、GPU 实例槽、聚合回退 | [流送和资源](#流送和资源) |
 | 角色不动、掉落或抖动 | 活动集合、支撑格、查询来源、脚底位置 | [角色与刚体](#角色与刚体) |
 | 改了组件却延迟生效 | 系统阶段、命令提交、提取时间 | [核对系统图](#核对系统图) |
 | 材质发白、闪点、残影 | 固定机位对照、直接光与 GI 分离 | [图像质量](#图像质量) |
@@ -53,7 +53,7 @@ $render.rhi | Select-Object index,queue,family,valid_bits,duration_ms
 
 ```powershell
 & $studio --scene greenreach --cook-cells "$out/cells"
-& $studio --scene "$out/cells" --width 641 --height 359 --shadows vsm --benchmark 300
+& $studio --scene "$out/cells" --width 641 --height 359 --shadows vsm --benchmark 300 --stream-report "$out/coverage.csv" --trace "$out/timeline.json" --resource-report "$out/resources.json"
 & $studio --scene greenreach --bake-dags
 cargo test --locked -p engine-world
 cargo test --locked -p citadel-studio greenreach -- --ignored --test-threads=1 --nocapture
@@ -61,13 +61,15 @@ cargo test --locked -p citadel-studio greenreach -- --ignored --test-threads=1 -
 
 | 第一个异常信号 | 数据属于谁 | 调查方向 |
 | --- | --- | --- |
-| `World proxies` 范围不增 | World 策略 | 清单是否配置海拔扩展，预测位置和当前 Y、上限及退出缓冲 |
-| 半径已够，但某种道具始终消失 | 场景内容 | 检查该坐标的 `proxy_entities`，再确认外部 `.wcell` 文件没有覆盖新的蓝图 |
+| 高处仍然空旷 | 空间选择 | 检查清单里的海拔扩展、预测方向、距离上限及退出缓冲。`World proxies` 只统计实体格，纯视觉行看 `Static blocks` |
+| 半径已够，但某种道具始终消失 | 场景内容 | 查 `shared_entities`、显式替代层和 `static.rpack` 里的原始页。外部同坐标文件优先于内存蓝图 |
+| 同一位置出现轮廓变化 | 表示选择 | [流送报告](streaming.md#诊断顺序)将进出视野的放置、实体重建、无简化合并与有简化切换分开统计。同步查看 `cold_aggregates` 和 `max_visible_error_px` |
 | `peak reads`、`pending` 或未完成构建帧数上升 | 世界分区 | 分开看排队、读盘、解析、每帧行预算和整区发布。`pending` 是末帧读数，不表示中途没有等待 |
 | 树或岩石可见但粗级保留很久 | 几何流送 | `prefetched` 是预测读取数。查 `GeomPages` 驻留、`ioPend`、淘汰和父子依赖。预读发出不代表已安装 |
 | 轮廓正确但贴图模糊 | 虚拟贴图 | 查物理图集、`MipBias`、`vt_failed_probes` 和父级回退。检查压缩格式及颜色空间 |
 | 只缺阴影 | VSM 或光追 | VSM 查请求、脏页、重试、丢弃。光追查资产是否进入 TLAS、蒙皮和几何假设 |
 
+[统一追踪与校验](infrastructure.md)可把 IO 等待、帧号和队列关联起来。先确认 `faults` 与丢弃计数，检查最后一次提交的时间线。测吞吐时单独再跑一次，关闭以上三种诊断输出。
 [World 分区](modules/engine-world.md)、[几何与纹理驻留](modules/engine-render-core.md)和[阴影深度页](modules/render-shadow.md)有不同的所有者。不要只因为它们都叫“页”就同时调大预算。一次只改一个限制，保留触发前后的峰值、末帧值和同机位图像。
 
 ## 角色与刚体

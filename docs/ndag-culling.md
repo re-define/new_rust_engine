@@ -78,6 +78,7 @@ flowchart TD
 - [布局常量](../crates/engine-render-core/src/layout.rs)由 [build.rs](../crates/engine-render-core/build.rs) 写入 Slang 头。间接命令和统计字段使用 `cluster_args` 的 212 个 `u32`（848 字节）。`GpuFeedbackPacket` 另占 128 字节，保留首次阴影需求、实际任务数和重试状态。两者分别做[字段边界和重叠检查](../crates/engine-render-core/src/gpu_scene/traversal/tests.rs)。
 - [BvhPass::levels](../crates/engine-render-core/src/gpu_scene/traversal.rs) 为主视图、恢复、阴影各保留 8 组层级参数，后续不清零前面需要回读的计数。主视图和阴影从 A 读，下一层从 B 读。恢复先读延后队列，再从 A 开始交替。末层不写下一层，深度不在 1 到 8 之间时在记录命令前报错。
 - [每帧槽](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) 复用两个节点缓冲和一个延后节点缓冲，每个可容纳 524,288 条记录。两个候选缓冲各容纳 2,097,152 个范围。主视图写入超过物理容量时停止写入超出部分并增加 `overflow`，目前没有主视图整帧重试。压测出现非零值时不能把该帧的速度当成完整绘制的速度。
+- 阴影共享遍历结束后，两块节点队列改存近、远三角形簇，每块可容纳 1,048,576 个 8 B 任务。最终远景簇按带偏移余量的接收区复查。普通网格的 `IndexedShadowCull` 同样检查接收区，使用自己的间接列表。详见[阴影模块](modules/render-shadow.md)。
 - `projectSphereScreenExtent` 根据投影矩阵给出整个球的像素直径上界及球内子物体的投影倍率上界。近裁平面相交、超预算和带镂空测试的三角形走硬件。其余三角形簇默认 16 像素以内可进软件光栅。体素按变形后单砖的保守尺寸判断，默认阈值 14 像素。两条路径都写 Vis64。阈值影响执行路径，几何细节仍由投影误差决定。
 
 ## 阴影如何共享遍历

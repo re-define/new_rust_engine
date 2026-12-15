@@ -11,7 +11,7 @@
 | 加载一个场景 | [应用注册](modules/citadel-studio.md) | [运行时](modules/engine-runtime.md) → [共享装配](modules/scene-shared.md) → [资源](modules/engine-assets.md) | [清单和外部分区](scenes.md) |
 | 新增一类 World 系统 | [依赖分析](modules/engine-core.md) | [分页组件](modules/engine-world.md) → [工作池](modules/engine-jobs.md) | [运行时系统图](system-graphs.md) |
 | NPC 跨区并翻越 | [Traversal](traversal.md)、[Highpass](modules/scene-highpass.md) | [查询](modules/engine-physics.md) → [Mover](modules/engine-mover.md) → [UAF](modules/engine-uaf.md) | [角色排查](operations.md#角色与刚体) |
-| 摄像机升高时扩大森林 | [Greenreach](modules/scene-greenreach.md) | [生成](modules/engine-procgen.md) → [World 驻留](modules/engine-world.md) → [几何](modules/render-geometry.md) | [流送和资源](operations.md#流送和资源) |
+| 摄像机升高时扩大森林 | [Greenreach](modules/scene-greenreach.md) | [PCG](modules/engine-procgen.md) → [空间选择](streaming.md) → [静态块](modules/engine-render-core.md) → [几何](modules/render-geometry.md) | [覆盖和切换对照](partition-validation.md) |
 | 看一个像素的光照和运动 | [材质](modules/render-material.md) | [阴影](modules/render-shadow.md) → [光照](modules/render-lighting.md) → [降噪](modules/render-denoise.md) → [特效](modules/render-effects.md) → [后处理](modules/render-post.md) | [图像对照](operations.md#图像质量) |
 | 查 GPU 队列 | [快照与 GPU 图](modules/engine-render-core.md) | [Vulkan 提交](modules/engine-rhi-vulkan.md) → [面板](modules/engine-ui.md) | [时间戳与吞吐](operations.md#性能与回归) |
 
@@ -43,8 +43,8 @@ flowchart TD
 
 | 模块 | 运行逻辑 |
 | --- | --- |
-| [engine-core](modules/engine-core.md) | 公共依赖图、实体身份、坐标和块内存 |
-| [engine-jobs](modules/engine-jobs.md) | 工作线程与数据交接 |
+| [engine-core](modules/engine-core.md) | 公共依赖图、实体身份、坐标、块内存和跨线程 Trace |
+| [engine-jobs](modules/engine-jobs.md) | 工作线程、数据交接、带预算与取消的异步 IO |
 | [engine-assets](modules/engine-assets.md) | 模型、材质与分页资源 |
 | [engine-procgen](modules/engine-procgen.md) | 散布、地貌与离线几何生成 |
 
@@ -60,7 +60,7 @@ flowchart TD
 
 ## 渲染基础设施与界面
 
-从[GPU 内存与逐帧报告](gpu-memory.md)可以追到 RHI 分配入口、Render Core 采样、Runtime 帧号和 Studio 面板。其他跨包建设建议见[基础设施路线](infrastructure.md)。
+[GPU 内存与逐帧报告](gpu-memory.md)串起 RHI 分配、Render Core 采样、Runtime 帧号和 Studio 面板。[统一基础设施](infrastructure.md)说明如何从 Trace 查到占用队列、排队读盘与 GPU 资源的最后一次访问。
 
 | 模块 | 运行逻辑 |
 | --- | --- |

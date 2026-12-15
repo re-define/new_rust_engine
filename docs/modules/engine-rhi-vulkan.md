@@ -46,6 +46,12 @@
 
 [命令录制](../../crates/engine-rhi-vulkan/src/rhi_thread/record.rs)处理一个编译后的 Pass，共用同一套屏障转换处理直接屏障、设置事件和等待事件。[RHI 线程](../../crates/engine-rhi-vulkan/src/rhi_thread.rs)负责批次、时间线与提交。排查跨队列等待时先看批次计划，排查单个 Pass 内的访问冲突时再看录制代码。
 
+## 可选的生命周期检查
+
+[资源账本](../../crates/engine-rhi-vulkan/src/validation.rs)区分 Vulkan 句柄与资源代次，记录分配、视图、绑定槽、加速结构与父资源。图编译验证访问声明和跨队列等待，RHI 在预留时间线前检查句柄、读写范围、间接命令及图像复制，执行前再检查有效性。推迟释放时跟踪最后使用与销毁时间。`--resource-report` 在释放拥有者后导出，检查 `faults`、`live` 及 `destroyed`。动态生成的地址不能完全靠 CPU 证明，仍需 Vulkan 同步验证。
+
+启用 `--trace` 时采集队列提交、等待和可用的 GPU 时间戳。即使同时输出 GPU CSV 也共用查询结果。GPU 时间在各队列内解释，排查步骤见[基础设施](../infrastructure.md)。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |

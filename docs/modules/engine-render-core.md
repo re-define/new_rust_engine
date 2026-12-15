@@ -10,7 +10,7 @@
 
 ## 执行顺序
 
-1. `RenderWorld` 根据组件的写入和删除游标更新渲染绑定。`BoundsPool` 维护共享的局部包围体。替换网格或装配件时，通过资产到块的反向索引使对应静态页失效。受影响的实例在重载帧丢弃运动历史。`RenderScene::instance_batches` 按顺序提供静态页和临时列范围，`instances` 提供逐行视图。
+1. `RenderWorld` 按变更与删除游标更新实体绑定，`BoundsPool` 维护共享的局部包围体。`RenderScene::instance_batches` 与 `instances` 仅遍历实体列。另一条路径通过 [StaticFrame](../../crates/engine-render-core/src/static_scene.rs) 引用表示树选出的页，资源未到时取全套原始来源。`entity_instance_count()` 数实体行，`instance_count()` 包含两路。
 2. `FeedbackReceive` 读取已退役帧的反馈，`AssetChanges` 比较资产修订。`GeometryPool` 和 `SurfacePool` 维护共享资源，`SkinUpload`、`LightUpload` 和 `InstanceSync` 分别更新矩阵、灯和稠密实例表。`GeometryPrefetch` 汇合 GPU 反馈和本帧实例的投影信息，先发出读请求。随后 `ViewUniforms` 构造相机常量。
 3. `SceneTransfer` 提交必需的表更新。`TextureStreaming` 处理虚拟贴图，`GeometryStreaming` 按安装预算接收几何页、修补父子依赖并记录上传，`StreamingStats` 汇总状态。`RayScene` 按需准备加速结构。`BindTargets` 建立帧资源和黑板。
 4. [功能系统](../../crates/engine-runtime/src/render_systems.rs)消费只读 `RenderContext`，按依赖写入 `GpuSystemGraph`。`FrameOutput` 标记外部输出和回读。GPU 编译器校验资源，反向裁剪未使用工作，跟踪每个 mip 的访问，按队列生成批次，再降为 RHI 屏障、等待、渲染段和命令。
@@ -31,15 +31,22 @@
 
 ### 使用 GPU 数据的调用方
 
-- `GpuDrawInstance.flags_and_skin` 的低 16 位仅保留近阴影、远阴影和静态蒙皮投影标志，16 至 23 位保存蒙皮关节数。代理、植被和水面判断从快照的场景标签或材质读取。`INST_FLAG_HLOD_PROXY`、`INST_FLAG_FOLIAGE`、`INST_FLAG_WATER`、`INST_FLAG_CLUSTER_LOD` 与 `MESH_FLAG_VOXEL_DAG` 已移除。模型是否走 NDAG 看装配部件数量与 `cluster_asset_bda`，实际体素类型看簇标志。
+- `GpuDrawInstance.flags_and_skin` 的低 16 位包含近影、远影和静态蒙皮投影策略，16 至 23 位保存关节数。投影资格来自原件。通过装配和 `cluster_asset_bda` 区分实际 CLOD 路径，簇标志再区分三角形和体素。原始实例和聚合实例共享同一套表，不依赖 World 驻留枚举。
 - 业务侧读 [GpuStreamStats](../../crates/engine-render-core/src/streaming.rs)。直接分析退役帧时，用 `layout::feedback` 的字段偏移访问 `GpuFeedbackPacket.raw`。阴影任务需求、限额和压力仍可通过相应方法读取。`engine_render_core::cluster_args` 保留根模块导出，定义移至 [layout.rs](../../crates/engine-render-core/src/layout.rs)。
 - 渲染器内部先请求页，再安装已完成的页。合并两步的 `tick_streaming_and_uploads` 只在几何流送测试中使用。
+
+## 无实体静态块
+
+- [构建](../../crates/engine-render-core/src/static_scene/build.rs)按渲染族与独立格网打包 72 B 的行。[聚合](../../crates/engine-render-core/src/static_scene/aggregate.rs)合并兼容的小网格或复用简化模板。相同的模板与相对变换序列可以共享一个几何载荷。
+- [打包](../../crates/engine-render-core/src/static_scene/archive.rs)将目录和可单独读取的网格写到 `static.rpack`。可见与预热请求按网格去重，来源发生变化时从原始页重建。
+- [分配](../../crates/engine-render-core/src/gpu_scene/blocks.rs)把稠密表尾段用于无实体页。原地复用、填空洞和重新定位分开处理。`draw_group` 关联小型批次表，批次号调整不改实例内容。
+- [光追](../../crates/engine-render-core/src/ray_scene.rs)按页准备 BLAS，预热不写 TLAS。共享分配逐个撤销失效键，最后一个键离开后按时间线回收分配。运动历史、风动和调试口径见[静态块说明](../streaming.md)。
 
 ## 几何页预取
 
 1. [注册几何资产](../../crates/engine-render-core/src/geometry_streaming.rs)时，`ViewHints` 按流式页汇总簇组的最大有限父级误差，跳过常驻根页。每帧 [InstanceSync](../../crates/engine-render-core/src/gpu_scene/systems.rs) 用焦距、最大轴缩放和包围球最近距离求每个 DAG 在相机前方的最大投影比例。新分区进入第一份快照时就可参与估算。
 2. [GeometryPrefetch](../../crates/engine-render-core/src/geometry_streaming/requests.rs) 先提交已到达的 GPU 反馈，再按粗到细交错处理各资产。父级误差的投影首次越过 `1.65 / 1.2` 像素时才建议读取。常驻或正在读取的目标页不重复请求。预取使用基础误差，实际 GPU 切分还受运行时压力调节。
-3. 预读数量受剩余物理页、当帧安装预算（默认 24）和 32 页上限限制。队列达到总容量一半即停止追加预测请求。预读使用主视图最低优先级，沿用几何流送的父页依赖、代次和校验。基准输出 `Geometry feedback` 的 `prefetched` 统计新增预读请求。
+3. 预读数量受物理页、当帧安装预算和 32 页上限限制，队列达到一半容量即停止追加。越过阈值但未取得名额的页保存在 `deferred`，下一帧仍有需求时续办。优先级 0 低于两类 GPU 请求，预读不会替换实际可见页。`prefetched` 统计新请求。
 4. 首帧不阻塞等盘。预算不足、预读未命中或尚未完成时，继续显示已驻留的父级并通过 GPU 反馈细化。预读不会自行改变屏幕误差或放宽可见性和阴影队列。
 
 预取和反馈到达后，由[安装阶段](../../crates/engine-render-core/src/geometry_streaming/install.rs)检查依赖、GPU 时间线和上传空间。[修补阶段](../../crates/engine-render-core/src/geometry_streaming/fixups.rs)合并簇组地址与父级标志。单槽复用的换入顺序见[几何换页流程](../streaming.md#几何页如何安全换入)。
@@ -52,11 +59,11 @@
 
 ## 大批量传统网格的可见性
 
-旧的 Vis64 只保留传统可见槽的低 13 位。每个批次先按最大成员数预留空间，因此即使只有少量实体通过剔除，后续批次的槽也可能超过 8,191。槽位回绕会令材质分箱和三角形解析读错网格，甚至访问超出范围的索引。高处增加树木代理和大规模 NPC 时尤其容易触发。
+[编排批次](../../crates/engine-render-core/src/gpu_scene/batches.rs)先排宽图元网格，再排直接编码网格。稳定组号由网格槽和投影档位决定，批次、基址每帧重建。相同模型可同时使用普通索引和簇变体。
 
-- [编排批次](../../crates/engine-render-core/src/gpu_scene/systems.rs) 优先排布单个网格超过 8,192 个三角形的批次。大网格共用前 8,192 个槽，单个最多 65,536 个三角形。超限时在 CPU 返回错误，拆分网格或切换到簇路径后可以重新加载。
-- [Vis64 编码与解码](../../shaders/common.slang) 使用 `11` 存放 17 位 GPUScene 实例号和 13 位三角形号，覆盖全部 131,072 个实例槽。三角形号从 8,192 开始改用 `10`，保留可见性阶段、13 位可见槽和 16 位三角形号。位数由 [layout.rs](../../crates/engine-render-core/src/layout.rs) 传给着色器。分箱和材质解析共享 `decodeTradTri`，原有簇和体素编码保持不变。
-- 基准输出 `peak traditional` 统计整段巡游中的传统实例峰值。`cargo test -p citadel-studio greenreach_dense -- --ignored --nocapture` 用 1,800 名 NPC 和高空森林跨过旧上限，并等待图像回读。
+- [Vis64](../../shaders/common.slang) 直接编码使用 17 位实例号与 13 位图元号，覆盖 131,072 个实例槽。每个超过 8,192 面的实例在每个阶段预留 `ceil(三角形数 / 65536)` 个宽槽，合计上限 8,192 槽。超过上限返回错误。
+- 宽槽记录实例与段号。片元将基槽加上图元号的高位，解析时用段号和 16 位段内编号恢复完整图元。主视图的初次和恢复阶段都使用同一公式，大网格无需按段拆成多次索引绘制。
+- `peak traditional` 统计实例峰值。`greenreach_dense` 用 2,112 名 NPC 和高空森林跨过旧槽位上限。`indexed_render_blocks` 读回第 65,536 和 131,072 个零基图元后的可见性和颜色。
 
 ## GPU 编译边界
 
