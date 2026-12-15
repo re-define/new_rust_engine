@@ -104,6 +104,10 @@ impl StaticScene {
     pub fn page(&self, id: u32) -> &StaticPage {
         &self.pages[id as usize]
     }
+    /// A cold generated mesh still uses the original pages for this frame.
+    pub fn is_ready(&self, page: &StaticPage) -> bool {
+        !self.archive.as_ref().is_some_and(|a| a.cold(page))
+    }
     pub fn original_rows(&self) -> usize {
         self.pages
             .iter()
@@ -129,13 +133,12 @@ impl StaticFrame {
         ) else {
             return Self::default();
         };
-        let ready = |p: &StaticPage| !scene.archive.as_ref().is_some_and(|a| a.cold(p));
         let mut pages = Vec::with_capacity(selection.visible.len());
         let mut fallback = HashSet::new();
         let mut fallback_pages = 0;
         for &id in &selection.visible {
             let page = &scene.pages[id as usize];
-            if ready(page) {
+            if scene.is_ready(page) {
                 pages.push(Arc::clone(page));
             } else {
                 fallback_pages += 1;
@@ -150,7 +153,7 @@ impl StaticFrame {
             .iter()
             .filter_map(|&id| {
                 let p = &scene.pages[id as usize];
-                (ready(p) && !fallback.contains(&id)).then(|| Arc::clone(p))
+                (scene.is_ready(p) && !fallback.contains(&id)).then(|| Arc::clone(p))
             })
             .collect();
         Self {

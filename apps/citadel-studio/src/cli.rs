@@ -16,6 +16,7 @@ pub(super) const HELP: &str =
   --cook-cells <new directory>             export a binary scene package
   --bake-dags                              all scenes unless --scene is set
   --benchmark <frames> [--gpu-profile <csv> [--gpu-overlap]] [--shadow-job-limit <count>]
+    [--stream-report <csv>]               track changes in the view, adds CPU work
     [--gpu-memory-report <csv>] [--gpu-budget-mib <MiB>]  diagnostic only
     [--dag-hiz all|none|instance|node|cluster] [--dag-flat] [--dag-expand <0..32768>]
     [--sw-triangle-px <0..28>] [--sw-brick-px <0..14>]
@@ -44,6 +45,7 @@ pub(super) struct BenchmarkOptions {
     pub profile_mode: GpuProfileMode,
     pub shadow_limit: u32,
     pub geometry: GeometryTuning,
+    pub stream_report: Option<PathBuf>,
     pub memory_report: Option<PathBuf>,
     pub gpu_budget_bytes: u64,
 }
@@ -94,6 +96,7 @@ impl Options {
                 profile_mode: GpuProfileMode::Isolated,
                 shadow_limit: u32::MAX,
                 geometry: GeometryTuning::default(),
+                stream_report: None,
                 memory_report: None,
                 gpu_budget_bytes: 0,
             },
@@ -174,6 +177,10 @@ impl Options {
                         "--trace" => opts.trace = Some(value(&mut args, &flag)?),
                         "--trace-stride" => opts.trace_stride = Some(value(&mut args, &flag)?),
                         "--graph-frame" => opts.graph_frame = Some(value(&mut args, &flag)?),
+                        "--stream-report" => {
+                            benchmark_flags = true;
+                            opts.benchmark.stream_report = Some(value(&mut args, &flag)?);
+                        }
                         "--gpu-memory-report" => {
                             benchmark_flags = true;
                             opts.benchmark.memory_report = Some(value(&mut args, &flag)?);
@@ -279,6 +286,7 @@ impl Options {
         for path in [
             opts.benchmark.profile.as_ref(),
             opts.benchmark.memory_report.as_ref(),
+            opts.benchmark.stream_report.as_ref(),
             opts.trace.as_ref(),
             opts.resource_report.as_ref(),
             video,
@@ -376,6 +384,8 @@ mod tests {
             "--benchmark 3 --gpu-budget-mib 0",
             "--benchmark 3 --gpu-budget-mib 18446744073709551615",
             "--benchmark 3 --gpu-profile out.csv --gpu-memory-report ./out.csv",
+            "--stream-report view.csv",
+            "--benchmark 3 --stream-report ./a.csv --trace a.csv",
             "--record-video a --fps 0",
             "--record-video a --seconds NaN",
             "--record-video a --width 319",

@@ -62,10 +62,22 @@ pub(super) fn run_benchmark(
         engine.world.arena().used_blocks_count(),
         engine.world.arena().total_blocks(),
     );
+    let ranges = sc.ranges();
     println!(
-        "Streaming Config: Chunk {:.0}m | ActiveSim (Phys+UAF) {:.0}m | FullDetail {:.0}m | ProxyHorizon {:.0}m | Chunks A:{} D:{} P:{} U:{}",
+        "Simulation enter/exit (m)  physics {}/{} | animation {}/{} | mover {}/{} | AI {}/{} | background {}",
+        ranges.physics.enter_m,
+        ranges.physics.exit_m,
+        ranges.animation.enter_m,
+        ranges.animation.exit_m,
+        ranges.mover.enter_m,
+        ranges.mover.exit_m,
+        ranges.ai.enter_m,
+        ranges.ai.exit_m,
+        ranges.background_ai_m,
+    );
+    println!(
+        "Streaming Config: Chunk {:.0}m | Detail {:.0}m | Horizon {:.0}m | Chunks A:{} D:{} P:{} U:{}",
         sc.chunk_size_m,
-        sc.active_radius_m,
         sc.prefetch_radius_m,
         engine.world.last_streaming_stats.proxy_horizon_m,
         engine.world.last_streaming_stats.active_chunks,
@@ -117,6 +129,11 @@ pub(super) fn run_benchmark(
         .map(|path| crate::memory_report::Report::start(path, first_frame))
         .transpose()?;
 
+    let mut streaming = options
+        .stream_report
+        .as_deref()
+        .map(|path| crate::stream_report::Report::start(path, &engine.world))
+        .transpose()?;
     let t0 = Instant::now();
     let mut stages = [const { Vec::new() }; 9];
     let mut poses = 0u64;
@@ -285,7 +302,13 @@ pub(super) fn run_benchmark(
             offset,
         );
 
+        let frustum = streaming
+            .as_ref()
+            .map(|_| crate::stream_report::View::from(&cam));
         let out = engine.step_frame(cam, input, false, None, cel.phase)?;
+        if let (Some(report), Some(view)) = (&mut streaming, frustum) {
+            report.record(out.time.frame_id, &engine.world, view)?;
+        }
         if f > 0 {
             record_render(&out.metrics, f - 1)?;
         }
@@ -395,6 +418,9 @@ pub(super) fn run_benchmark(
     let last_stream = &last.gpu_stream;
     let last_rdg = &last.rdg;
     let last_skel_foliage = last.skeletal_foliage_entities;
+    if let Some(report) = streaming {
+        report.finish()?;
+    }
     if let Some(report) = memory {
         report.finish(first_frame + u64::from(frames))?;
         // The full walk happens once, after timing and GPU retirement.

@@ -9,6 +9,7 @@ mod graphs;
 mod interactive;
 mod memory_report;
 mod packages;
+mod stream_report;
 mod video;
 
 use anyhow::Result;

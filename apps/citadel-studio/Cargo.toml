@@ -7,6 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 crossbeam-channel.workspace = true
 engine-assets.workspace = true
+engine-core.workspace = true
 engine-render-core.workspace = true
 engine-runtime.workspace = true
 engine-uaf.workspace = true
@@ -24,6 +25,5 @@ serde_json.workspace = true
 scene-shared = { path = "../../scenes/shared" }
 
 [dev-dependencies]
-engine-core.workspace = true
 tempfile = "3"
 engine-physics.workspace = true
