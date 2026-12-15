@@ -123,3 +123,26 @@ fn corrupt_directory_or_geometry_cannot_publish_and_changed_sources_rebuild() ->
     assert_eq!(view(&mut w, -200.)?.row_count, 1);
     Ok(())
 }
+
+#[test]
+fn invalid_palette_span_and_coverage_counts_are_rejected_before_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("blocks");
+    fixture(&path)?;
+    let bytes = std::fs::read(path)?;
+    let end = u64::from_le_bytes(bytes[12..20].try_into()?);
+    let mut d: Directory = exact(&bytes[end as usize..])?;
+    let check = |d: &Directory| validate(&d.nodes, &d.pages, &d.chunks, end);
+    check(&d)?;
+    let page = Arc::get_mut(&mut d.pages[0]).unwrap();
+    page.wind = true;
+    page.rows[0].wind_offset =
+        (engine_assets::FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT - 1) as u32;
+    assert!(check(&d).is_err());
+    let page = Arc::get_mut(&mut d.pages[0]).unwrap();
+    page.wind = false;
+    page.rows[0].wind_offset = u32::MAX;
+    page.original_rows = 0;
+    assert!(check(&d).is_err());
+    Ok(())
+}

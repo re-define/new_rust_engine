@@ -62,7 +62,7 @@ pub struct StreamingConfig {
     pub representation: Option<crate::RepresentationConfig>,
     pub ring_hysteresis_m: f32,
     pub migration_hysteresis_m: f32,
-    /// Concurrent file reads and layer decoders per world.
+    /// Worker count shared by world cells, render aggregates and geometry pages.
     pub io_workers: usize,
     /// Bound transitions and hidden entity construction independently.
     pub max_transitions_per_frame: usize,
@@ -74,14 +74,10 @@ pub struct StreamingConfig {
 impl Default for StreamingConfig {
     fn default() -> Self {
         Self {
-            // Large 128m × 128m spatial partition chunks (4× footprint vs 64m)
             chunk_size_m: 128.0,
-            // Enlarged active simulation ring: full Rapier3D physics + UAF animation + Mover within 320m
             active_radius_m: 320.0,
             simulation: None,
-            // Full high-precision `.clod` detail retained out to 520m; downgrades to HLOD Proxy only beyond 520m
             prefetch_radius_m: 520.0,
-            // Horizon-covering 1.8 km HLOD proxy ring so distant landmasses are always resident & lit
             proxy_radius_m: 1800.0,
             elevated_horizon: None,
             view_coverage: None,
@@ -298,7 +294,7 @@ impl ChunkSource {
 impl EntitySpawnDesc {
     /// Shared visuals can use geometry LOD and the procedural wind palette.
     /// A static collider can share the same identity. Its physical body is
-    /// created only on entry to ActiveSim, just like a detail-only collider.
+    /// activated by the physics and Mover query ranges.
     pub fn can_share_visual(&self) -> bool {
         use engine_core::EntityTags as T;
         let collision = T::STATIC_COLLIDER | T::PHYSICS_CAPABLE;

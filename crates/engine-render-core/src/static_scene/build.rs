@@ -27,6 +27,7 @@ fn origin((x, z): Tile, size: f32) -> DVec3 {
 #[derive(Default)]
 pub(super) struct Sources {
     families: BTreeMap<Family, BTreeMap<Tile, Vec<StaticRow>>>,
+    meshes: std::collections::HashMap<AssetId, Option<Arc<MeshAsset>>>,
 }
 fn packable(d: &EntitySpawnDesc) -> bool {
     // Unknown gameplay tags must not be silently discarded by the visual path.
@@ -53,10 +54,22 @@ impl Sources {
         cfg: RepresentationConfig,
         assets: &AssetRegistry,
     ) -> Result<()> {
-        for d in rows.extract_if(.., |d| {
-            packable(d) && assets.get(AssetHandle::<MeshAsset>::new(d.mesh)).is_some()
-        }) {
-            let mesh = assets.get(AssetHandle::<MeshAsset>::new(d.mesh)).unwrap();
+        // Keep only the ECS rows in the blueprint. Draining into a new small
+        // vector also releases the capacity of cells packed almost entirely
+        // into render blocks. The source registry is read once per mesh.
+        for d in std::mem::take(rows) {
+            if !packable(&d) {
+                rows.push(d);
+                continue;
+            }
+            let Some(mesh) = self
+                .meshes
+                .entry(d.mesh)
+                .or_insert_with(|| assets.get(AssetHandle::<MeshAsset>::new(d.mesh)))
+            else {
+                rows.push(d);
+                continue;
+            };
             let tile = tile(d.world_position, cfg.leaf_m);
             let pos = (d.world_position - origin(tile, cfg.leaf_m)).as_vec3();
             ensure!(
@@ -75,7 +88,7 @@ impl Sources {
             } else {
                 u32::MAX
             };
-            let row = StaticRow::from_model(model, &mesh, d.bounds_radius, offset);
+            let row = StaticRow::from_model(model, mesh, d.bounds_radius, offset);
             let cast = d.tags.contains(T::CAST_SHADOW);
             let key = Family {
                 mesh: d.mesh,
@@ -98,8 +111,11 @@ impl Sources {
     }
     pub fn retain_pages(&mut self, scene: &StaticScene, assets: &AssetRegistry) -> Result<()> {
         for p in scene.pages.iter().filter(|p| !p.is_aggregate()) {
-            let mesh = assets
-                .get(AssetHandle::<MeshAsset>::new(p.mesh))
+            let mesh = self
+                .meshes
+                .entry(p.mesh)
+                .or_insert_with(|| assets.get(AssetHandle::<MeshAsset>::new(p.mesh)))
+                .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("static mesh {:?} unavailable", p.mesh))?;
             for row in &p.rows {
                 let model = row.model_at(DVec3::ZERO);
@@ -109,7 +125,7 @@ impl Sources {
                 } else {
                     u32::MAX
                 };
-                let row = StaticRow::from_model(model, &mesh, row.radius_floor, wind_offset);
+                let row = StaticRow::from_model(model, mesh, row.radius_floor, wind_offset);
                 let key = Family {
                     mesh: p.mesh,
                     material: p.material,

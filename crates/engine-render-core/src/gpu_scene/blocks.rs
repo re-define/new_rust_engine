@@ -28,9 +28,9 @@ pub(super) struct Block<'a> {
 }
 struct Resident {
     page: Arc<StaticPage>,
-    binding: Binding,
+    previous: Option<Binding>,
     ranges: Vec<Range<usize>>,
-    invalid: Option<bool>,
+    clear_motion_flag: bool,
 }
 #[derive(Default)]
 pub(super) struct Blocks {
@@ -69,9 +69,9 @@ impl Blocks {
                 .filter(|r| Arc::ptr_eq(&r.page, page));
             let mut resident = old.unwrap_or_else(|| Resident {
                 page: Arc::clone(page),
-                binding: b.binding,
+                previous: None,
                 ranges: Vec::new(),
-                invalid: None,
+                clear_motion_flag: false,
             });
             if !resident
                 .ranges
@@ -127,10 +127,10 @@ pub(super) fn sync(
             allocate(&mut states.holes, page.rows.len(), &mut resident.ranges);
         }
         let binding = b.binding;
-        let new_surface = resident.binding.revision != binding.revision
-            || resident.binding.material != binding.material;
-        let invalid = new_surface || resident.invalid.is_none();
-        if !moved && !force && resident.invalid == Some(false) && resident.binding == binding {
+        let invalid = resident
+            .previous
+            .is_none_or(|old| old.revision != binding.revision || old.material != binding.material);
+        if !moved && !force && !resident.clear_motion_flag && resident.previous == Some(binding) {
             if binding.dag {
                 for run in &resident.ranges {
                     cache.dag.reuse(run.clone());
@@ -160,8 +160,8 @@ pub(super) fn sync(
                 stats.patched_rows += 1;
             }
         }
-        resident.binding = binding;
-        resident.invalid = Some(invalid);
+        resident.previous = Some(binding);
+        resident.clear_motion_flag = invalid;
     }
     debug_assert!(states.holes.is_empty());
 }

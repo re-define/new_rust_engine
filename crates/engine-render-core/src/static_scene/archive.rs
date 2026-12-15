@@ -307,16 +307,26 @@ fn validate(
                 && p.radius.is_finite()
                 && p.radius >= 0.
                 && p.max_scale.is_finite()
+                && p.max_scale > 0.
                 && p.mesh.is_valid()
+                && if p.is_aggregate() {
+                    p.original_rows as usize >= p.rows.len()
+                        && p.policy.mode == GeometryMode::Traditional
+                } else {
+                    p.original_rows as usize == p.rows.len()
+                }
                 && p.is_aggregate() == chunks.contains_key(&p.mesh)
                 && p.rows.iter().all(|r| r.bounds[3] >= 0.
+                    && r.radius_floor.is_finite()
                     && r.bounds
                         .iter()
                         .chain(r.model.iter().flatten())
                         .all(|v| v.is_finite())
                     && (r.wind_offset == u32::MAX
-                        || (r.wind_offset as usize)
-                            < engine_assets::FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT)),
+                        || (p.wind
+                            && (r.wind_offset as usize).is_multiple_of(FOLIAGE_BONE_COUNT)
+                            && (r.wind_offset as usize)
+                                < engine_assets::FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT))),
             "invalid render page {id}"
         );
     }
