@@ -235,7 +235,7 @@ struct Branch {
 struct Catalog {
     pages: Vec<Arc<StaticPage>>,
     nodes: Vec<RepresentationNode>,
-    merged: usize,
+    merged: aggregate::Merged,
 }
 impl Catalog {
     fn add_page(

@@ -1,7 +1,10 @@
 //! Build real indexed HLOD meshes. A compatible instanced proxy can reuse one
 //! simplified source when a merged mesh would cost more than the draw it saves.
 use super::{build::Family, *};
-use engine_assets::{MaterialFlags, ShadingModel, dag_bvh::simplify_static_mesh};
+use engine_assets::{
+    MaterialFlags, ShadingModel,
+    dag_bvh::{MAX_MESHLET_TRIS, simplify_static_mesh},
+};
 use std::collections::HashMap;
 
 const MAX_MERGED_TRIANGLES: usize = 1 << crate::layout::VIS_DIRECT_PRIM_BITS;
@@ -9,6 +12,16 @@ const MAX_MERGED_ASSETS: usize = crate::GpuSceneCache::MAX_MESHES / 8;
 
 #[derive(Default)]
 pub(super) struct Templates(HashMap<(AssetId, bool), Option<Template>>);
+// Relative placements identify the vertex/index payload. Materials and
+// absolute locations are page bindings and deliberately excluded.
+#[derive(Hash, PartialEq, Eq)]
+struct Layout {
+    mesh: AssetId,
+    placements: Vec<[[u32; 4]; 3]>,
+}
+#[derive(Default)]
+pub(super) struct Merged(HashMap<Layout, (AssetId, StaticRow)>);
+
 pub(super) struct Template {
     mesh: Arc<MeshAsset>,
     reduced: Option<AssetId>,
@@ -59,6 +72,7 @@ impl Templates {
             "invalid mesh indices for {}",
             mesh.name
         );
+        let triangles = mesh.indices.len() / 3;
         let candidate = if !mesh.joints.is_empty()
             || !mesh.weights.is_empty()
             || mesh.plant.is_some()
@@ -68,12 +82,16 @@ impl Templates {
             || mesh.indices.is_empty()
         {
             None
-        } else if mesh.indices.len() / 3 <= MAX_MERGED_TRIANGLES {
+        } else if triangles <= MAX_MESHLET_TRIS {
             Some(Template {
                 mesh,
                 reduced: None,
                 error: 0.,
             })
+        } else if triangles <= MAX_MERGED_TRIANGLES {
+            // Keep independent culling of multi-cluster meshes when a
+            // single indexed draw would still process all their triangles.
+            None
         } else {
             reduce(&mesh, world_uv).map(|(mut reduced, error)| {
                 let name = format!("hlod/rigid/{:016x}/{}", f.mesh.0, world_uv);
@@ -138,7 +156,7 @@ impl Template {
         sources: &[u32],
         node: &RepresentationNode,
         assets: &AssetRegistry,
-        merged: &mut usize,
+        merged: &mut Merged,
     ) -> Option<Proxy> {
         let blocks = || sources.iter().map(|&i| &pages[i as usize]);
         let count = blocks().map(|p| p.rows.len()).sum::<usize>();
@@ -146,36 +164,52 @@ impl Template {
             .map(|p| self.error * p.max_scale)
             .fold(0_f32, f32::max);
         let triangles = self.mesh.indices.len() / 3;
-        // Only spend a distinct mesh slot if we retire enough independent rows.
-        // A proxy never requires a wider visibility encoding than its source.
-        if count >= 3 && count <= MAX_MERGED_TRIANGLES / triangles && *merged < MAX_MERGED_ASSETS {
+        if count >= 3 && count <= MAX_MERGED_TRIANGLES / triangles {
             let origin = (node.min + node.max) * 0.5;
-            let mut mesh = empty(self.mesh.flags);
+            let first = blocks().next()?;
+            let mut layout = Layout {
+                mesh: self.reduced.unwrap_or(first.mesh),
+                placements: Vec::with_capacity(count),
+            };
             for p in blocks() {
                 for row in &p.rows {
-                    append(&mut mesh, &self.mesh, row.model_at(p.origin - origin))?;
+                    let transform = mat4_to_rows3(row.model_at(p.origin - origin));
+                    layout
+                        .placements
+                        .push(transform.map(|r| r.map(f32::to_bits)));
                 }
             }
-            let first = blocks().next()?;
-            let key = format!(
-                "hlod/merged/{:016x}/{:016x}/{}/{}/{}",
-                first.mesh.0,
-                first.material.0,
-                first.id,
-                node.level,
-                sources.len()
-            );
-            mesh.name = key.clone();
-            mesh.compute_bounds();
-            let row = StaticRow::from_model(Mat4::IDENTITY, &mesh, 0., u32::MAX);
-            let id = assets.insert_named(&key, mesh).id;
-            *merged += 1;
-            return Some(Proxy {
-                mesh: id,
-                origin,
-                rows: vec![row],
-                error,
-            });
+            if let Some(&(mesh, row)) = merged.0.get(&layout) {
+                return Some(Proxy {
+                    mesh,
+                    origin,
+                    rows: vec![row],
+                    error,
+                });
+            }
+            if merged.0.len() < MAX_MERGED_ASSETS {
+                let mut mesh = empty(self.mesh.flags);
+                for p in blocks() {
+                    for row in &p.rows {
+                        append(&mut mesh, &self.mesh, row.model_at(p.origin - origin))?;
+                    }
+                }
+                let key = format!(
+                    "hlod/merged/{:016x}/{}/{}",
+                    layout.mesh.0, first.id, node.level
+                );
+                mesh.name = key.clone();
+                mesh.compute_bounds();
+                let row = StaticRow::from_model(Mat4::IDENTITY, &mesh, 0., u32::MAX);
+                let id = assets.insert_named(&key, mesh).id;
+                merged.0.insert(layout, (id, row));
+                return Some(Proxy {
+                    mesh: id,
+                    origin,
+                    rows: vec![row],
+                    error,
+                });
+            }
         }
         // A template shared by many cells still has per-instance culling.
         // Avoid making identical copies of this representation at parent levels.

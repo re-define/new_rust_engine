@@ -50,6 +50,54 @@ fn thin_render_tiles_keep_tight_bounds_for_distance_and_coverage() -> Result<()>
 }
 
 #[test]
+fn identical_local_layouts_share_geometry_and_keep_distinct_world_placements() -> Result<()> {
+    let assets = AssetRegistry::new();
+    let mesh = assets.insert_named("block", primitives::unit_cube()).id;
+    let mut w = World::new(config(), 1)?;
+    let mut bp = ChunkBlueprint::default();
+    for x in [1., 4., 7., 33., 36., 39., 65., 69., 71.] {
+        bp.shared_entities.push(row(mesh, x));
+    }
+    install_cells(&mut w, &assets, [bp])?;
+    let mut frame = select(&mut w, -110.)?;
+    frame
+        .pages
+        .sort_by(|a, b| a.origin.x.total_cmp(&b.origin.x));
+    assert_eq!(frame.pages.len(), 3);
+    assert!(
+        frame
+            .pages
+            .iter()
+            .all(|p| p.is_aggregate() && p.original_rows == 3)
+    );
+    assert_eq!(frame.pages[1].origin.x - frame.pages[0].origin.x, 32.);
+    assert_eq!(frame.pages[0].mesh, frame.pages[1].mesh);
+    assert_ne!(frame.pages[1].mesh, frame.pages[2].mesh);
+    Ok(())
+}
+
+#[test]
+fn larger_unsimplified_instances_keep_independent_culling() -> Result<()> {
+    let assets = AssetRegistry::new();
+    let mesh = assets
+        .insert_named("ball", primitives::uv_sphere(16, 12))
+        .id;
+    let mut w = World::new(config(), 1)?;
+    install_cells(
+        &mut w,
+        &assets,
+        [ChunkBlueprint {
+            shared_entities: [1., 5., 9.].map(|x| row(mesh, x)).to_vec(),
+            ..Default::default()
+        }],
+    )?;
+    let frame = select(&mut w, -110.)?;
+    assert_eq!(frame.row_count, 3);
+    assert!(frame.pages.iter().all(|p| !p.is_aggregate()));
+    Ok(())
+}
+
+#[test]
 fn a_real_indexed_parent_replaces_the_entire_subtree_but_not_its_caster_policy() -> Result<()> {
     let assets = AssetRegistry::new();
     let cube = primitives::unit_cube();
