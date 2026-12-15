@@ -252,6 +252,7 @@ impl GpuSceneCache {
         let mut blocks = Vec::with_capacity(frame.pages.len());
         let mut stats = crate::StaticBlockStats {
             switches: frame.stats.switches,
+            skipped_transitions: u32::from(frame.clipped_transitions),
             fallback_pages: frame.fallback_pages,
             ..Default::default()
         };
@@ -318,11 +319,8 @@ impl GpuSceneCache {
         // Give tree-cut replacements first claim on the shared overlap budget.
         // When a cold page is absent, target indices no longer match the slots.
         let complete = blocks.len() == frame.pages.len();
-        const EXTRA_BUDGET: usize = 4096;
         for masks in [&frame.overlap, &frame.boundary].into_iter().flatten() {
-            let capacity = Self::MAX_INSTANCES
-                .saturating_sub(prepared.len() + stats.rows as usize)
-                .min(EXTRA_BUDGET.saturating_sub(stats.transition_rows as usize));
+            let capacity = Self::MAX_INSTANCES.saturating_sub(prepared.len() + stats.rows as usize);
             let extra = if complete {
                 self.stage_overlap(masks, &mut blocks, &mut indexed, assets, capacity, wind)?
             } else {

@@ -3,10 +3,10 @@
 static const uint LG_TOTAL_CLUSTERS = LG_DIM_X * LG_DIM_Y * LG_DIM_Z;
 static const uint LG_GLOBAL_OFFSET = LG_TOTAL_CLUSTERS * LG_STRIDE;
 static const float LG_Z_NEAR = 0.25;
-static const float LG_Z_FAR = 650.0;
+static const float LG_Z_FAR = float(LG_FAR_METRES);
 static const uint VF_D = VF_SIDE * VF_SIDE;
 static const float VF_Z_NEAR = 1.0;
-static const float VF_Z_FAR = 650.0;
+static const float VF_Z_FAR = LG_Z_FAR;
 
 static const uint LG_PER_WORD = 32u / LG_INDEX_BITS;
 uint localLightIndex(uint* grid, uint offset, uint rank) {

@@ -103,9 +103,10 @@ impl ViewFrustum {
             plane_norm: (tangent * tangent + glam::Vec2::ONE).map(f32::sqrt),
         }
     }
-    fn intersects(&self, relative: Vec3, radius: f32) -> bool {
+    fn intersects(&self, relative: Vec3, radius: f32, far: f32) -> bool {
         let p = self.view.transform_point3(relative);
-        p.z <= radius
+        -p.z <= far + radius
+            && p.z <= radius
             && (p.truncate().abs() + self.tangent * p.z)
                 .cmple(radius * self.plane_norm)
                 .all()
@@ -414,9 +415,13 @@ impl ExtractionCache {
         if let Some(scene) = world.resource::<crate::static_scene::StaticScene>() {
             self.handoffs
                 .advance(scene.pages(), &mut static_frame, time, |page| {
-                    // Only budget edge fades for potentially visible pages.
+                    // Only budget visibility fades for potentially visible pages.
                     // A small pad covers raster jitter and wind displacement.
-                    frustum.intersects((page.center - camera.world_pos).as_vec3(), page.radius + 2.)
+                    frustum.intersects(
+                        (page.center - camera.world_pos).as_vec3(),
+                        page.radius + 2.,
+                        f32::INFINITY,
+                    )
                 });
         } else {
             self.handoffs = Default::default();

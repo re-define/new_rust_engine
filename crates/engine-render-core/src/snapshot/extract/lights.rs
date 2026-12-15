@@ -1,6 +1,6 @@
 //! A lamp change never invalidates static mesh columns in the same spatial block.
 use super::*;
-use crate::layout::{GLOBAL_LIGHT_WORDS, MAX_LIGHTS};
+use crate::layout::{GLOBAL_LIGHT_WORDS, LIGHT_GRID_FAR_METRES, MAX_LIGHTS};
 
 fn contribution(light: &GpuLight, relative: Vec3, reach: f32) -> f32 {
     // Projected solid angle times approximate incident power. Treat a camera
@@ -38,7 +38,11 @@ impl ExtractionCache {
                     LightKind::TubeArea { length, .. } => 0.5 * length,
                     _ => 0.,
                 };
-            if !infinite && !view.intersects(rel_pos, reach.max(0.1)) {
+            // A light beyond the last froxel cannot be evaluated by either
+            // direct lighting or fog. Test its full reach in view depth, not
+            // Euclidean distance, before it can displace an on-screen lamp.
+            if !infinite && !view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32)
+            {
                 continue;
             }
             let aim_dir = (rotation * Vec3::NEG_Z).normalize_or_zero();

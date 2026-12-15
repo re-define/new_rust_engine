@@ -1,5 +1,5 @@
 // Official UE5-Style Modular Physical Lighting Pass (`lighting_direct.slang`):
-// - `O(k)` 3D Froxel Clustered LightGrid (`16×10×24`, zero linear scan over 512 scene lights!)
+// - `O(k)` froxel lookup over a stable, packed list of local lights.
 // - Heitz 2016 64×64 LTC Analytic RectArea & DiskArea Specular + Diffuse Polygon Integration!
 // - Karis Sphere & `ClosestPointLineToRay` TubeArea Lights with Radius-Roughness Energy Normalization + IES/Cookie!
 // - Half-Res HZB Short-Range GTAO + Bent Normal + Jimenez Multi-Bounce Albedo AO!

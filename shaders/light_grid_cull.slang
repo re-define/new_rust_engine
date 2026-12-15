@@ -15,7 +15,9 @@ struct LightGridPush {
 
 groupshared uint sCount;
 groupshared uint sGlobalCount;
-groupshared uint sHits[32];
+static const uint WORDS_PER_LANE = LG_MAX_LIGHTS / (32u * 32u);
+groupshared uint sHits[LG_MAX_LIGHTS / 32u];
+groupshared uint sSizes[32];
 groupshared uint sIndices[LG_MAX_LIGHTS];
 
 float3 unprojectNdcToView(GpuCamera cam, float2 ndc_xy, float view_z_pos) {
@@ -43,7 +45,8 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     if (lane == 0u) {
         sGlobalCount = 0u;
     }
-    sHits[lane] = 0u;
+    [unroll]
+    for (uint k = 0; k < WORDS_PER_LANE; ++k) sHits[lane + k * 32u] = 0u;
     GroupMemoryBarrierWithGroupSync();
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
@@ -87,17 +90,27 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // A lane owns 32 adjacent lights. No assumption about the subgroup width.
-    uint mask = sHits[lane];
+    // Exclusive scan of contiguous runs, independent of subgroup width.
+    // Only the hit counters are shared for the prefix sum.
+    uint base = lane * WORDS_PER_LANE;
+    uint hits = 0u;
+    [unroll]
+    for (uint k = 0u; k < WORDS_PER_LANE; ++k) hits += countbits(sHits[base + k]);
+    sSizes[lane] = hits;
+    GroupMemoryBarrierWithGroupSync();
     uint first = 0u;
     [unroll]
     for (uint k = 0u; k < 32u; ++k) {
-        if (k < lane) first += countbits(sHits[k]);
+        if (k < lane) first += sSizes[k];
     }
-    if (lane == 31u) sCount = first + countbits(mask);
-    while (mask != 0u) {
-        sIndices[first++] = (lane << 5u) | uint(firstbitlow(mask));
-        mask &= mask - 1u;
+    if (lane == 31u) sCount = first + hits;
+    [unroll]
+    for (uint k = 0u; k < WORDS_PER_LANE; ++k) {
+        uint mask = sHits[base + k];
+        while (mask != 0u) {
+            sIndices[first++] = ((base + k) << 5u) | uint(firstbitlow(mask));
+            mask &= mask - 1u;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     for (uint i = lane * LG_PER_WORD; i < sCount; i += 32u * LG_PER_WORD) {

@@ -3,13 +3,16 @@
 // GPUScene index. Wide entries use one pass bit and a compacted draw slot.
 pub const VIS_DIRECT_PRIM_BITS: u32 = 13;
 pub const VIS_INDEXED_PRIM_BITS: u32 = 16;
+/// Match the far face of the last froxel in CPU light selection and fog.
+pub const LIGHT_GRID_FAR_METRES: u32 = 650;
 pub const LIGHT_GRID: [u32; 3] = [16, 10, 24];
-// 32 mask words are compacted to three 10-bit indices per GPU word.
-// Even a cell containing every local light fits without truncation.
-pub const LIGHT_INDEX_BITS: u32 = 10;
+// Each 32-lane group covers one froxel. A lane compacts adjacent mask
+// words to a stable index range. A cell can hold every light, even if all
+// influence spheres overlap and the list crosses the 1024-light boundary.
+pub const LIGHT_INDEX_BITS: u32 = 11;
 pub const MAX_LIGHTS: u32 = 1 << LIGHT_INDEX_BITS;
 pub const LIGHT_CELL_WORDS: u32 = 1 + MAX_LIGHTS.div_ceil(32 / LIGHT_INDEX_BITS);
-const _: () = assert!(MAX_LIGHTS == 32 * 32);
+const _: () = assert!(MAX_LIGHTS.is_multiple_of(32 * 32));
 pub const GLOBAL_LIGHT_WORDS: u32 = 16;
 pub const FOG_TILE: [u32; 2] = [160, 90];
 pub const FOG_ATLAS_SIDE: u32 = 8;

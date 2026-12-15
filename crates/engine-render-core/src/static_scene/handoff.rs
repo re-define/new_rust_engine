@@ -13,6 +13,13 @@ mod tests;
 const SECONDS: f32 = 0.15;
 const NONE: u32 = u32::MAX;
 
+// Reserve up to one extra row per eight selected static rows. Small scenes
+// keep headroom for a sudden cut. Teleports never duplicate the whole world.
+// GPU Scene also enforces its physical instance and visibility limits.
+fn extra_budget(selected: usize) -> usize {
+    selected.div_ceil(8).clamp(4096, 16_384)
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Overlap {
     /// False when blending into empty space at the streaming horizon.
@@ -119,8 +126,11 @@ impl Handoffs {
                 time.input.view_dt()
             };
             let step = (step / SECONDS).min(0.25);
-            self.emit(pages, frame, step);
+            let budget = self.emit(pages, frame, step, &visible);
             self.emit_boundary(pages, frame, step, visible);
+            if let Some(edge) = &mut frame.boundary {
+                frame.clipped_transitions |= self.trim_boundary(edge, budget);
+            }
         }
         std::mem::swap(&mut self.previous, &mut self.next);
     }
@@ -179,7 +189,14 @@ impl Handoffs {
         }
     }
 
-    fn emit(&mut self, pages: &[Arc<StaticPage>], frame: &mut StaticFrame, step: f32) {
+    fn emit(
+        &mut self,
+        pages: &[Arc<StaticPage>],
+        frame: &mut StaticFrame,
+        step: f32,
+        visible: &impl Fn(&StaticPage) -> bool,
+    ) -> usize {
+        let mut budget = extra_budget(frame.row_count);
         let target = &self.next;
         self.active.retain(|&parent, t| {
             if target.contains(parent) {
@@ -194,6 +211,28 @@ impl Handoffs {
             let Some(threshold) = threshold(t.amount) else {
                 return false;
             };
+            // Advance phase outside the view too. A fast pan can expose the
+            // group again mid-fade. Reject only if neither cut intersects.
+            if !visible(&pages[parent as usize])
+                && !t.children.iter().any(|&id| visible(&pages[id as usize]))
+            {
+                return true;
+            }
+            // Commit a whole replacement group or leave the new cut fully
+            // opaque. An oversized group must not cancel unrelated fades.
+            let cost = if target.contains(parent) {
+                t.children
+                    .iter()
+                    .map(|&id| pages[id as usize].rows.len())
+                    .sum()
+            } else {
+                pages[parent as usize].rows.len()
+            };
+            let Some(remaining) = budget.checked_sub(cost) else {
+                frame.clipped_transitions = true;
+                return false;
+            };
+            budget = remaining;
             let overlap = frame.overlap.get_or_insert_with(Default::default);
             overlap.paired = true;
             let mut add = |id: u32, code: u8| {
@@ -210,6 +249,28 @@ impl Handoffs {
             }
             true
         });
+        budget
+    }
+
+    // Arrivals need no extra rows. Under pressure retire only the least
+    // covered departing pages, and never resurrect a retired outgoing mask.
+    fn trim_boundary(&mut self, edge: &mut Overlap, mut budget: usize) -> bool {
+        let cost: usize = edge.outgoing.iter().map(|(p, _)| p.rows.len()).sum();
+        if cost <= budget {
+            return false;
+        }
+        edge.outgoing
+            .sort_unstable_by_key(|(p, c)| (std::cmp::Reverse(*c), p.id));
+        edge.outgoing.retain(|(page, _)| {
+            if let Some(rest) = budget.checked_sub(page.rows.len()) {
+                budget = rest;
+                true
+            } else {
+                self.boundary.remove(&page.id);
+                false
+            }
+        });
+        true
     }
 
     fn emit_boundary(

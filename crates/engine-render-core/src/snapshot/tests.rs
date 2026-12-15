@@ -968,6 +968,9 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
     }
     let near = add(-2., point(90.))?;
     let rear = add(25., point(1e5))?;
+    let far = crate::layout::LIGHT_GRID_FAR_METRES as f64;
+    let beyond = add(-far - 13., point(1e12))?;
+    let straddling = add(-far - 11., point(1e12))?;
     let tube = add(
         13.,
         LightComponent {
@@ -1008,7 +1011,9 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
     };
     let first = extract(&world, 1, 1);
     assert_eq!(first.lights.len(), MAX_LIGHTS as usize);
-    assert_eq!(first.light_load, [MAX_LIGHTS + 36, 35]);
+    assert_eq!(first.light_load, [MAX_LIGHTS + 38, 36]);
+    assert!(!first.light_entities.contains(&beyond));
+    assert!(first.light_entities.contains(&straddling));
     assert_eq!(
         first.light_entities[first.primary_shadow_light_idx as usize],
         sun

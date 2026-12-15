@@ -128,6 +128,8 @@ pub struct StaticFrame {
     pub prewarm: Vec<Arc<StaticPage>>,
     pub(crate) overlap: Option<Box<handoff::Overlap>>,
     pub(crate) boundary: Option<Box<handoff::Overlap>>,
+    /// A visibility-only fade was shortened to respect the presentation budget.
+    pub(crate) clipped_transitions: bool,
     pub row_count: usize,
     pub stats: RepresentationStats,
     pub fallback_pages: u32,
@@ -185,6 +187,7 @@ impl StaticFrame {
             prewarm,
             overlap: None,
             boundary: None,
+            clipped_transitions: false,
             fallback_pages,
             stats: selection.stats,
             wind: base.map(|b| (b, prev.unwrap_or(b))),

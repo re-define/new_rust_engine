@@ -79,6 +79,40 @@ fn check_masks(blend: &Overlap, incoming: usize, outgoing: usize) -> u8 {
 }
 
 #[test]
+fn hidden_pairs_use_no_extra_rows_but_reenter_at_the_same_phase() {
+    let pages = directory();
+    let mut view = View::default();
+    let mut reference = View::default();
+    for v in [&mut reference, &mut view] {
+        v.draw(&pages, &[0, 1], FrameInput::WARMUP);
+    }
+    let mut frame = StaticFrame {
+        pages: vec![pages[4].clone()],
+        ..Default::default()
+    };
+    reference.draw(&pages, &[4], FrameInput::WARMUP);
+    view.history.advance(
+        &pages,
+        &mut frame,
+        view.time.advance(FrameInput::WARMUP),
+        |_| false,
+    );
+    assert!(frame.overlap.is_none() && frame.boundary.is_none());
+    // Even if only one child is visible the entire pair must be admitted.
+    view.history.advance(
+        &pages,
+        &mut frame,
+        view.time.advance(FrameInput::WARMUP),
+        |p| p.id == 1,
+    );
+    let expected = reference.draw(&pages, &[4], FrameInput::WARMUP).unwrap();
+    assert_eq!(
+        check_masks(&frame.overlap.unwrap(), 1, 2),
+        check_masks(&expected, 1, 2)
+    );
+}
+
+#[test]
 fn merge_reverse_and_converge_even_when_game_time_is_frozen() {
     let pages = directory();
     let mut view = View::default();
@@ -195,4 +229,55 @@ fn single_sided_fades_never_compete_with_a_replacement_or_a_camera_cut() {
     let cut = view.frame(&pages, &[0], tick.with_camera_cut());
     assert!(cut.overlap.is_none() && cut.boundary.is_none());
     assert!(view.frame(&pages, &[6], tick).boundary.is_none());
+}
+
+#[test]
+fn oversized_changes_cannot_spoil_unrelated_fades() {
+    assert_eq!(extra_budget(1), 4096);
+    assert_eq!(extra_budget(65_536), 8192);
+    assert_eq!(extra_budget(usize::MAX), 16_384);
+    let mut pages = directory();
+    use bytemuck::Zeroable;
+    Arc::get_mut(&mut pages[0]).unwrap().rows = vec![StaticRow::zeroed(); 4097].into_boxed_slice();
+    let mut view = View::default();
+    let tick = FrameInput::WARMUP;
+    view.frame(&pages, &[0, 1, 2, 3], tick);
+    let cut = view.frame(&pages, &[4, 5], tick);
+    assert!(cut.clipped_transitions);
+    let paired = cut.overlap.unwrap();
+    check_masks(&paired, 1, 2);
+    assert_eq!(paired.incoming[0].0, 1);
+    assert_eq!(paired.outgoing[0].0.id, 2);
+
+    let mut view = View::default();
+    view.frame(&pages, &[0, 1], tick);
+    let frame = view.frame(&pages, &[2], tick);
+    assert!(frame.clipped_transitions);
+    let edge = frame.boundary.unwrap();
+    assert_eq!(edge.incoming.len(), 1);
+    assert_eq!(edge.outgoing.len(), 1);
+    assert_eq!(edge.outgoing[0].0.id, 1);
+    let next = view.frame(&pages, &[2], tick);
+    assert!(!next.clipped_transitions);
+    assert_eq!(next.boundary.unwrap().outgoing.len(), 1);
+}
+
+#[test]
+fn retire_faintest_edges_first_and_only_once() {
+    let pages = directory();
+    let mut view = View::default();
+    view.frame(&pages, &[0, 1, 2], FrameInput::WARMUP);
+    view.frame(&pages, &[1, 2], FrameInput::WARMUP);
+    let mut edge = view
+        .frame(&pages, &[1, 3], FrameInput::WARMUP)
+        .boundary
+        .unwrap();
+    assert!(view.history.trim_boundary(&mut edge, 1));
+    assert_eq!(edge.outgoing.len(), 1);
+    assert_eq!(edge.outgoing[0].0.id, 2);
+    assert_eq!(edge.incoming.len(), 1);
+    let next = view.frame(&pages, &[1, 3], FrameInput::WARMUP);
+    let rest = next.boundary.unwrap();
+    assert_eq!(rest.outgoing.len(), 1);
+    assert_eq!(rest.outgoing[0].0.id, 2);
 }

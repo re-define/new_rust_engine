@@ -347,3 +347,59 @@ fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy()
     drop(engine);
     validation.finish()
 }
+
+/// All lamps overlap the same froxel. Exercise the last mask word and the
+/// last packed slot, then move the same radiance to the first slot.
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn a_full_froxel_preserves_the_last_light() -> Result<()> {
+    use engine_render_core::layout::MAX_LIGHTS;
+    use engine_world::LightComponent;
+
+    let (mut engine, cam, validation) = fixture()?;
+    let mesh = engine
+        .assets
+        .insert_named("light/probe", primitives::unit_cube());
+    let material = engine
+        .assets
+        .insert_named("light/white", MaterialAsset::default());
+    engine.world.spawn(EntitySpawnDesc {
+        mesh: mesh.id,
+        material: material.id,
+        tags: T::VISIBLE | T::PERSISTENT | T::TRADITIONAL_MESH,
+        scale: Vec3::splat(1.5),
+        ..Default::default()
+    })?;
+    let lamp = |power| LightComponent::point([1., 0., 0.], power, 6., 0.1);
+    let mut lights = Vec::new();
+    for _ in 0..MAX_LIGHTS {
+        lights.push(engine.world.spawn(EntitySpawnDesc {
+            world_position: DVec3::Z * 2.,
+            light: Some(lamp(0.)),
+            tags: T::LIGHT | T::PERSISTENT,
+            ..Default::default()
+        })?);
+    }
+    let capture = |engine: &mut EngineRuntime| -> Result<Vec<u8>> {
+        let cut = FrameInput::WARMUP.with_camera_cut();
+        engine.step_frame(cam.clone(), cut, false, None, "Noon")?;
+        let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
+        let i = 4 * (90 * 320 + 160);
+        Ok(out.rgba8.unwrap()[i..i + 3].to_vec())
+    };
+    let dark = capture(&mut engine)?;
+    let last = *lights.last().unwrap();
+    engine.world.insert_component(last, lamp(36.));
+    let end = capture(&mut engine)?;
+    engine.world.insert_component(last, lamp(0.));
+    engine.world.insert_component(lights[0], lamp(36.));
+    let first = capture(&mut engine)?;
+    assert!(end[0].saturating_sub(dark[0]) > 36, "{dark:?} vs {end:?}");
+    assert!(
+        first.iter().zip(&end).all(|(a, b)| a.abs_diff(*b) < 5),
+        "{first:?} vs {end:?}"
+    );
+    engine.flush_gpu()?;
+    drop(engine);
+    validation.finish()
+}
