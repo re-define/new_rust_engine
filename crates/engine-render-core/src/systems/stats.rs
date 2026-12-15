@@ -9,9 +9,13 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.svt_tiles_capacity = gpu_scene.vt.stats.tiles_capacity;
     st.svt_tiles_uploaded_this_frame = gpu_scene.vt.stats.tiles_uploaded_this_frame;
     st.svt_cache_hits = gpu_scene.vt.stats.cache_hits;
+    st.svt_cache_misses = gpu_scene.vt.stats.misses;
+    st.svt_tiles_evicted = gpu_scene.vt.stats.evicted;
     st.svt_feedback_probe_failures = gpu_scene.svt_feedback_probe_failures;
     st.svt_feedback_requests = gpu_scene.vt.stats.feedback_unique_requests;
     st.svt_residency_mip_bias = gpu_scene.vt.stats.residency_mip_bias;
+    st.candidate_triangles = gpu_scene.candidate_triangles;
+    st.effective_indexed_tris_main = gpu_fb.raw[feedback::INDEXED_TRIS];
     st.frustum_visible = gpu_fb.raw[feedback::FRUSTUM_VISIBLE];
     st.hiz_culled_pass1 = gpu_fb.raw[feedback::HIZ_DEFERRED];
     st.hiz_recovered_pass2 = gpu_fb.raw[feedback::HIZ_RECOVERED];
@@ -24,7 +28,18 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.dag_cache_hits = gpu_scene.dag_cache_hits;
     st.dag_cache_misses = gpu_scene.dag_cache_misses;
     st.dag_instances_active = gpu_scene.active_dag_instance_count;
+    use cluster_args as key;
+    let demand = |record: u32| ca[record as usize + 3];
+    let peak = |levels: [u32; key::BVH_LEVELS]| levels.map(demand).into_iter().max().unwrap_or(0);
     st.traversal = crate::DagTraversalStats {
+        queue_demand: [
+            [peak(key::BVH_MAIN), peak(key::BVH_RECOVERY)],
+            [key::CAND_PASS1, key::CAND_PASS2].map(demand),
+            [key::HW_TRI_PASS1, key::HW_TRI_PASS2].map(demand),
+            [key::SW_TRI_PASS1, key::SW_TRI_PASS2].map(demand),
+            [key::HW_BRICK_PASS1, key::HW_BRICK_PASS2].map(demand),
+            [key::SW_BRICK_PASS1, key::SW_BRICK_PASS2].map(demand),
+        ],
         cell_frustum: ca[cluster_args::STAT_CELL_REJECT],
         deferred: ca[cluster_args::STAT_INSTANCE_DEFER],
         recovered: ca[cluster_args::STAT_INSTANCE_RECOVER],
@@ -37,9 +52,8 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
         shadow_shared: ca[cluster_args::STAT_SHADOW_SHARED],
         cell_hiz: ca[cluster_args::STAT_CELL_HIZ],
         shadow_spill: ca[cluster_args::STAT_SHADOW_SPILL],
-        ranges: ca[cluster_args::CAND_PASS1 as usize + 3]
-            .saturating_add(ca[cluster_args::CAND_PASS2 as usize + 3]),
-        shadow_ranges: ca[cluster_args::DAG_SHADOW_RANGES as usize + 3],
+        ranges: demand(key::CAND_PASS1).saturating_add(demand(key::CAND_PASS2)),
+        shadow_ranges: demand(key::DAG_SHADOW_RANGES),
     };
     st.bvh_nodes_visited = ca[cluster_args::STAT_BVH_NODES_VISITED];
     st.dag_groups_selected = ca[cluster_args::STAT_GROUPS_SELECTED];
@@ -49,6 +63,11 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.soft_tri_clusters_rendered = ca[cluster_args::STAT_SW_TRI_CLUSTERS];
     st.bvh_nodes_hiz_culled = ca[cluster_args::STAT_BVH_HIZ_CULLED];
     st.gpu_scene_instances = gpu_scene.active_instance_count;
+    st.lights = [
+        gpu_scene.light_load[0],
+        gpu_scene.active_light_count,
+        gpu_scene.light_load[1],
+    ];
     st.static_blocks = gpu_scene.static_blocks;
     st.gpu_scene_dirty_patches = gpu_scene.dirty_patch_count;
     st.voxel_bricks_rendered = ca[cluster_args::STAT_HW_BRICKS];
@@ -106,6 +125,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.geom_pages_evicted_this_frame = gs.pages_evicted_this_frame;
     st.geom_total_pages_streamed = gs.total_pages_streamed_in;
     st.geom_total_pages_evicted = gs.total_pages_evicted;
+    st.geom_total_pages_retired = gs.total_pages_retired;
     st.geom_feedback_requests = gs.feedback_requests;
     st.geom_prefetched_pages = gs.prefetched_pages;
     st.geom_shadow_requests = gs.shadow_requests;

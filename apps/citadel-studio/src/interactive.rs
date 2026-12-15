@@ -47,6 +47,7 @@ pub(super) fn run_interactive_studio(
                     return;
                 }
             };
+            run.set_clock(&mut engine);
             let (init_eye, init_target) = scene.sample_camera(0.0);
             if let Err(e) = crate::camera::prime_view(&mut engine.world, scene.camera(), (init_eye, init_target), run.size) {
                 eprintln!("Initial world streaming failed: {e:#}");

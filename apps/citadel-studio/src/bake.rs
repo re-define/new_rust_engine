@@ -1,10 +1,12 @@
 use crate::packages::StudioScene;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_assets::{
-    MaterialAsset, MeshAsset, TextureAsset, TextureUsage, bake_and_write_paged_dag,
-    compute_paged_dag_hash, is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_compress_texture,
+    MaterialAsset, MeshAsset, TextureAsset, TextureUsage, compute_paged_dag_hash,
+    is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
+    load_or_compress_texture, unpack_group_count_and_page,
 };
 use engine_runtime::{EngineConfig, EngineRuntime};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
@@ -13,7 +15,8 @@ use std::time::Instant;
 /// by content hash, and bakes canonical CRC32-verified `.ndag` caches in parallel into `assets/baked_dag/`.
 pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Result<()> {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::OnceLock;
+    let mut reports = Vec::new();
 
     let t_all = Instant::now();
     let baked_dir = assets_root.join("baked_dag");
@@ -66,29 +69,21 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
             }
         }
 
-        let scene_baked = AtomicU32::new(0);
-        let scene_hits = AtomicU32::new(0);
-        let scene_fol = AtomicU32::new(0);
-        let scene_root_pages = std::sync::atomic::AtomicU64::new(0);
-        let scene_stream_pages = std::sync::atomic::AtomicU64::new(0);
-
+        let results: Vec<_> = (0..work.len()).map(|_| OnceLock::new()).collect();
         engine.workers.parallel_for(work.len(), 1, |idx, _| {
             let (ref mesh, allow_vox) = work[idx];
-            if let Some((hit, _fbytes, nr, ns, _depth)) =
-                bake_and_write_paged_dag(mesh, allow_vox, &baked_dir)
-            {
-                if hit {
-                    scene_hits.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    scene_baked.fetch_add(1, Ordering::Relaxed);
-                }
-                if allow_vox {
-                    scene_fol.fetch_add(1, Ordering::Relaxed);
-                }
-                scene_root_pages.fetch_add(nr as u64, Ordering::Relaxed);
-                scene_stream_pages.fetch_add(ns as u64, Ordering::Relaxed);
-            }
+            results[idx].get_or_init(|| bake_mesh(mesh, allow_vox, &baked_dir));
         });
+        let (mut sb, mut sh, mut sf, mut srp, mut ssp) = (0, 0, 0, 0, 0);
+        for result in results {
+            let cost = result.into_inner().context("missing worker result")??;
+            sb += u32::from(!cost.hit);
+            sh += u32::from(cost.hit);
+            sf += u32::from(cost.voxel);
+            srp += u64::from(cost.roots);
+            ssp += u64::from(cost.streams);
+            reports.push(cost.row);
+        }
 
         // Pre-bake `.vtex` v2 compressed tiled SVT / direct BC7/BC5 caches for all referenced textures!
         let mut tex_jobs: Vec<(std::sync::Arc<TextureAsset>, TextureUsage)> = Vec::new();
@@ -125,11 +120,6 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         total_vtex_baked += sv_baked;
         total_vtex_hits += sv_hits;
 
-        let sb = scene_baked.load(Ordering::Relaxed);
-        let sh = scene_hits.load(Ordering::Relaxed);
-        let sf = scene_fol.load(Ordering::Relaxed);
-        let srp = scene_root_pages.load(Ordering::Relaxed);
-        let ssp = scene_stream_pages.load(Ordering::Relaxed);
         total_baked += sb;
         total_hits += sh;
         total_foliage_dags += sf;
@@ -150,6 +140,17 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
             t_scene.elapsed().as_secs_f32(),
         );
     }
+
+    reports.sort_unstable();
+    let index = baked_dir.join("mesh_costs.csv");
+    let mut table = String::from(
+        "mesh,archive,triangles,lod_levels,bvh_depth,root_clusters,stored_clusters,voxel_clusters,root_pages,stream_pages,file_bytes\n",
+    );
+    for row in reports {
+        writeln!(&mut table, "{row}")?;
+    }
+    std::fs::write(&index, table)?;
+    println!("Mesh inventory  {}", index.display());
 
     let mut ndag_files = 0usize;
     let mut ndag_bytes = 0u64;
@@ -196,4 +197,57 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         vtex_bytes as f64 / (1024.0 * 1024.0),
     );
     Ok(())
+}
+
+struct MeshCost {
+    hit: bool,
+    voxel: bool,
+    roots: u32,
+    streams: u32,
+    row: String,
+}
+
+/// Inspect the exact paged cut that the runtime loads. In-memory fallback is fine
+/// for interactive use but must never turn a failed offline bake into a success.
+fn bake_mesh(mesh: &MeshAsset, voxels: bool, dir: &Path) -> Result<MeshCost> {
+    let (dag, hit) = load_or_bake_paged_dag_metadata(mesh, voxels, Some(dir))
+        .with_context(|| format!("invalid cluster geometry for {}", mesh.name))?;
+    let file = dag.file_path.as_ref().with_context(|| {
+        format!(
+            "could not persist and verify {} in {}",
+            mesh.name,
+            dir.display()
+        )
+    })?;
+    let name = file
+        .file_name()
+        .context("missing archive filename")?
+        .to_string_lossy();
+    let start = dag.root_group_start as usize;
+    let roots = dag.num_root_pages;
+    let streams = dag.num_streaming_pages;
+    let root_clusters: u64 = dag
+        .groups
+        .get(start..start + dag.root_group_count as usize)
+        .context("invalid root group span")?
+        .iter()
+        .map(|g| u64::from(unpack_group_count_and_page(g.count_and_page).0))
+        .sum();
+    let row = format!(
+        "\"{}\",{name},{},{},{},{root_clusters},{},{},{roots},{streams},{}",
+        mesh.name.replace('"', "\"\""),
+        mesh.indices.len() / 3,
+        dag.lod_level_count,
+        dag.bvh_depth,
+        dag.total_meshlets,
+        dag.voxel_cluster_count,
+        file.metadata()?.len()
+    );
+    Ok(MeshCost {
+        hit,
+        voxel: dag.has_voxel_bricks,
+        roots,
+        streams,
+        row,
+    })
 }

@@ -8,6 +8,12 @@ static const uint VF_D = VF_SIDE * VF_SIDE;
 static const float VF_Z_NEAR = 1.0;
 static const float VF_Z_FAR = 650.0;
 
+static const uint LG_PER_WORD = 32u / LG_INDEX_BITS;
+uint localLightIndex(uint* grid, uint offset, uint rank) {
+    uint word = grid[offset + 1u + rank / LG_PER_WORD];
+    return (word >> ((rank % LG_PER_WORD) * LG_INDEX_BITS)) & (LG_MAX_LIGHTS - 1u);
+}
+
 uint lightGridOffset(float2 uv, float view_z) {
     uint2 dims = uint2(LG_DIM_X, LG_DIM_Y);
     uint2 xy = min(uint2(saturate(uv) * float2(dims)), dims - 1u);
@@ -85,7 +91,7 @@ struct GpuCamera {
     uint64_t svt_page_table_bda;      // Real collision-free mip-pyramid SVT Page Table (`u32[65536]`)
     uint primary_shadow_light_idx;    // Explicit `lights[]` index for primary shadow caster (`0xFFFFFFFF` = none)
     uint camera_flags;                // Camera control bits (`CAMERA_FLAG_*`)
-    uint64_t geom_root_pool_bda;      // P2 `GpuOnly` 64 KiB pinned Root Geometry Page Pool
+    uint64_t geom_root_table_bda;     // per-frame array of pinned page bank bases
     uint64_t geom_stream_pool_bda;    // P2 `GpuOnly` 128 KiB on-demand Streaming Geometry Page Pool
     uint feedback_mask;
     uint shadow_streaming;
@@ -98,12 +104,13 @@ struct GpuCamera {
     float4 cull_limits; // LOD error, software triangle and brick bounds in pixels
 };
 
-// 64-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
+// 80-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
 struct GpuAtmosphereParams {
     float4 fog_height_params;        // x: base_density, y: height_density, z: base_height_m, w: height_falloff
     float4 fog_albedo_and_aerial;    // rgb: linear fog scattering albedo, w: 3D aerial perspective weight (0..1)
     float4 mist_band_params;         // x: band_center_y, y: band_half_height, z: dist_fade_start, w: dist_fade_end
     float4 mist_density_and_globals; // x: mist_density, y: ground_altitude_km, z: enable_fog (>0.5), w: hg_g
+    float4 horizon_haze; // xy: optical range in metres, z: extra range aloft, w: airglow
 };
 
 struct GpuLight {
@@ -112,6 +119,40 @@ struct GpuLight {
     float4 color_and_power;    // rgb: linear color, w: intensity
     float4 shape_params;       // x: radius/width, y: height/cos_inner, z: cos_outer/sky_frac, w: flags (bit 0 two_sided/cookie, bit 1 casts shadows)
 };
+
+// The light grid, proposal, direct BRDF and volume must agree on support.
+float3 localLightVector(GpuLight light, uint kind, float3 p) {
+    float3 d = light.pos_and_range.xyz - p;
+    if (kind == 5u) {
+        float3 axis = light.dir_and_type.xyz;
+        float halfLength = 0.5 * max(light.shape_params.y, 0.0);
+        d -= axis * clamp(dot(axis,d), -halfLength, halfLength);
+    }
+    return d;
+}
+
+float lightRangeWindow(float distanceSquared, float range) {
+    float t = distanceSquared / max(range * range, 0.01);
+    float fade = saturate(1.0 - t * t);
+    return fade * fade;
+}
+
+float lightAngularWeight(GpuLight light, uint kind, float3 toward) {
+    float cosine = dot(-toward, light.dir_and_type.xyz);
+    if (kind == 2u) {
+        float outer = light.shape_params.z;
+        float inner = max(light.shape_params.y, outer + 1e-5);
+        float spot = smoothstep(outer, inner, cosine);
+        if ((uint(light.shape_params.w) & 1u) != 0) {
+            float radial = saturate((cosine - outer) / max(1.0 - outer, 1e-3));
+            spot *= 0.72 + 0.28 * cos(radial * 9.424778);
+        }
+        return spot;
+    }
+    if ((kind == 3u || kind == 4u) && (uint(light.shape_params.w) & 1u) == 0)
+        return cosine > 0.0 ? 1.0 : 0.0;
+    return 1.0;
+}
 
 static const uint MAT_FLAG_DOUBLE_SIDED     = 1u << 0;
 static const uint MAT_FLAG_TOP_COAT         = 1u << 1;
@@ -517,6 +558,22 @@ float3 unpackVertexNormal(uint packed) {
     return octDecode(clamp(float2(float(ix), float(iy)) * (1.0 / 32767.0), -1.0, 1.0));
 }
 
+/// Sample Time-Sliced 4-Band Octahedral GGX Prefiltered SkyLight Env Map (`256×64` = 4 × `64×64` bands)!
+float3 sampleSkyPrefilter(uint slot, float3 R, float roughness) {
+    float2 oct_uv = octEncode(R) * 0.5 + 0.5;
+    float2 clamped = clamp(oct_uv, float2(0.012), float2(0.988));
+    float band_f = saturate(roughness) * 3.0;
+    uint b0 = min(uint(floor(band_f)), 3u);
+    uint b1 = min(b0 + 1u, 3u);
+    float frac_b = band_f - float(b0);
+
+    float2 uv0 = float2((float(b0) + clamped.x) * 0.25, clamped.y);
+    float2 uv1 = float2((float(b1) + clamped.x) * 0.25, clamped.y);
+    float3 c0 = gTextures[slot].SampleLevel(gSamplers[3], uv0, 0).rgb;
+    float3 c1 = gTextures[slot].SampleLevel(gSamplers[3], uv1, 0).rgb;
+    return lerp(c0, c1, frac_b);
+}
+
 float4 packGbufAlbedo(float3 albedo, uint shading, float metallic) {
     return float4(albedo, float(shading) + saturate(metallic) * 0.95);
 }
@@ -615,16 +672,25 @@ static const uint PHYS_PAGE_ROOT_BIT    = 0x80000000u;
 static const uint PHYS_PAGE_INVALID     = 0xFFFFFFFFu;
 static const uint CHILD_PAGE_NONE       = 0xFFFFu;
 
-// Triangle shadow jobs only. The Rust capacity assertions in GpuSceneCache
+// Main and shadow triangle queues. The capacity checks in GpuSceneCache
 // reserve 17 bits for instances and 15 for part+1 (0 = ASSEMBLY_PART_NONE).
-// Keep the root bit at 31 and use bits 28..30 above the physical page ID.
-uint2 packShadowTriangleJob(uint inst, uint cluster, uint level, uint part) {
+// Keep the root bit at 31. Bits 28..30 encode the shadow level, zero for the main view.
+uint2 packTriangleJob(uint inst, uint cluster, uint level, uint part) {
     return uint2(inst | ((part + 1u) << 17u), cluster | (level << 28u));
 }
 
-uint4 unpackShadowTriangleJob(uint2 job) {
+uint4 unpackTriangleJob(uint2 job) {
     return uint4(job.x & 0x1ffffu, job.y & 0x8fffffffu,
                  (job.y >> 28u) & 7u, (job.x >> 17u) - 1u);
+}
+
+uint4 loadVisTriangle(GpuVisFrameDesc vf, uint id) {
+    bool first = (id & (1u << 29u)) == 0u;
+    uint raw = (id >> 7u) & 0x3FFFFFu;
+    bool software = (raw & VIS_DAG_SOFT_BIT) != 0u;
+    uint64_t jobs = software ? (first ? vf.soft_tri_p1_bda : vf.soft_tri_p2_bda)
+                             : (first ? vf.vis_tri_p1_bda : vf.vis_tri_p2_bda);
+    return unpackTriangleJob(((uint2*)jobs)[raw & (VIS_DAG_SOFT_BIT - 1u)]);
 }
 
 static const uint SHADOW_BRICKS_PER_JOB = 16u;
@@ -734,7 +800,8 @@ struct GpuClusterAsset {
 uint64_t geomPageBda(GpuCamera cam, uint packed) {
     uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
     if ((packed & PHYS_PAGE_ROOT_BIT) != 0u) {
-        return cam.geom_root_pool_bda + uint64_t(phys_slot) * uint64_t(ROOT_PAGE_BYTES);
+        uint64_t base = ((uint64_t*)cam.geom_root_table_bda)[phys_slot / GEOM_ROOT_BANK_PAGES];
+        return base + uint64_t(phys_slot % GEOM_ROOT_BANK_PAGES) * uint64_t(ROOT_PAGE_BYTES);
     }
     return cam.geom_stream_pool_bda + uint64_t(phys_slot) * uint64_t(STREAMING_PAGE_BYTES);
 }
@@ -1070,19 +1137,7 @@ void decodeVisInstanceAndPart(
     uint kind = vis_id >> 30u;
     uint pass_bit = (vis_id >> 29u) & 1u;
     if (kind == VIS_KIND_DAG_TRI) {
-        uint raw_slot = (vis_id >> 7u) & 0x3FFFFFu;
-        bool is_soft_tri = (raw_slot & VIS_DAG_SOFT_BIT) != 0u;
-        uint slot = raw_slot & 0x1FFFFFu;
-        uint4 job;
-        if (is_soft_tri) {
-            job = (pass_bit == 0u)
-                ? ((uint4*)vf.soft_tri_p1_bda)[slot]
-                : ((uint4*)vf.soft_tri_p2_bda)[slot];
-        } else {
-            job = (pass_bit == 0u)
-                ? ((uint4*)vf.vis_tri_p1_bda)[slot]
-                : ((uint4*)vf.vis_tri_p2_bda)[slot];
-        }
+        uint4 job = loadVisTriangle(vf, vis_id);
         out_inst_idx = job.x;
         out_part_slot = job.w;
     } else if (kind == VIS_KIND_BRICK) {
@@ -1256,7 +1311,7 @@ void writeVsmDepth(VsmRaster raster, uint view, uint2 pixel, float reverseZ) {
 
 // Compact 64-bit rectangle in the current clipmap. Both the culler and
 // cache invalidation use the same light-space axes and page origins.
-uint64_t vsmCoverage(GpuVsmFrame f, uint level, float2 xy, float radius) {
+uint64_t vsmCoverage(GpuVsmFrame f, uint level, float2 xy, float2 radius) {
     float pw = vsmPageWidth(f, level);
     int2 lo = max(int2(floor((xy - radius) / pw)) - f.levels[level].xy, int2(0));
     int2 hi = min(int2(floor((xy + radius) / pw)) - f.levels[level].xy, int2(7));

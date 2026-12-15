@@ -5,9 +5,9 @@ import ndag;
 // Orthographic projection keeps the footprint of a caster on the same
 // light rays regardless of its depth. Inflate for receiver normal bias,
 // PCF and bilinear filtering, then intersect complete rows of tile bits.
-bool touchesFarReceiver(uint64_t wanted, GpuCamera cam, float3 center, float radius) {
+bool touchesFarReceiver(uint64_t wanted, GpuCamera cam, float3 center, float2 radius) {
     float2 uv = mul(cam.shadow_view_proj_far, float4(center, 1.0)).xy * 0.5 + 0.5;
-    float pad = (radius + FAR_BIAS_MAX) / (2.0 * cam.shadow_cascade_params.y)
+    float2 pad = (radius + FAR_BIAS_MAX) / (2.0 * cam.shadow_cascade_params.y)
               + (FAR_PCF_RADIUS + 1.0) / float(FAR_SHADOW_RES);
     if (any(uv + pad < 0.0) || any(uv - pad > 1.0)) return false;
     uint2 lo = farReceiverTile(uv - pad);
@@ -23,7 +23,7 @@ bool touchesFarReceiver(uint64_t wanted, GpuCamera cam, float3 center, float rad
     return false;
 }
 
-uint64_t coverage(GpuCamera cam, GpuVsmFrame f, uint level, float3 center, float radius) {
+uint64_t coverage(GpuCamera cam, GpuVsmFrame f, uint level, float3 center, float2 radius) {
     if (level == VSM_LEVELS) {
         float2 uv = mul(cam.shadow_view_proj_far, float4(center, 1.0)).xy;
         return all(abs(uv) <= 1.0 + radius / cam.shadow_cascade_params.y) ? 1ull : 0ull;
@@ -60,8 +60,8 @@ uint visibleViews(GpuCamera cam, GpuVsmFrame f, uint64_t* masks, uint64_t wanted
     for (uint bits=views; bits!=0u; bits&=bits-1u) {
         uint level = firstbitlow(bits);
         if (error<=shadowThreshold(cam,f,level)) continue;
-        if (level==VSM_LEVELS && root && !touchesFarReceiver(wanted,cam,sphere.xyz,sphere.w)) continue;
-        if ((coverage(cam,f,level,sphere.xyz,sphere.w) & viewPages(masks,level,0u))!=0ull)
+        if (level==VSM_LEVELS && root && !touchesFarReceiver(wanted,cam,sphere.xyz,sphere.ww)) continue;
+        if ((coverage(cam,f,level,sphere.xyz,sphere.ww) & viewPages(masks,level,0u))!=0ull)
             active |= 1u << level;
     }
     return active;

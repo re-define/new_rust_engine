@@ -1,6 +1,6 @@
 // 160 × 90 × 64 Froxel Volumetric Fog Pipeline (`volumetric_fog.slang`, ported from UE5 `VolumetricFog.usf`).
 // Packed into a standard bindless 2D `1280 × 720` (`8 × 8` tiles of `160 × 90` froxels) RGBA16F atlas:
-// - `cs_inject`: Dispatched `[20, 12, 64]`. Computes height-exponential fog + Kovir alpine cliff mist,
+// - `cs_inject`: Dispatched `[20, 12, 64]`. Computes height-exponential fog and a local mist band,
 //   evaluates VSM shadowed sun/moon Henyey-Greenstein phase in-scattering (genuine volumetric god-rays!),
 //   and loops ONLY over local lights in the matching 3D Clustered LightGrid froxel!
 // - `cs_integrate`: Dispatched `[20, 12, 1]`. Front-to-back exponential transmittance integration across
@@ -188,17 +188,17 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
 
         uint* grid = (uint*)pc.light_grid_bda;
         GpuLight* lights = (GpuLight*)pc.lights_bda;
-        uint cnt = min(grid[c_off], LG_STRIDE - 1u);
+        uint cnt = min(grid[c_off], LG_MAX_LIGHTS);
         for (uint k = 0u; k < cnt; ++k) {
-            GpuLight l = lights[grid[c_off + 1u + k]];
-            float3 to_l = l.pos_and_range.xyz - rel_pos;
+            GpuLight l = lights[localLightIndex(grid, c_off, k)];
+            uint kind = (uint)(l.dir_and_type.w + 0.5);
+            float3 to_l = localLightVector(l,kind,rel_pos);
             float d2 = dot(to_l, to_l);
             float rng = max(l.pos_and_range.w, 0.2);
             if (d2 >= rng * rng) continue;
-            float d = sqrt(max(d2, 0.04));
-            float sw = saturate(1.0 - pow(d / rng, 4.0));
-            float att = (sw * sw) / (d2 + 1.5);
-            float l_phase = hgPhase(dot(view_dir, to_l / d), 0.45);
+            float3 toward = to_l * rsqrt(max(d2, 1e-4));
+            float att = lightRangeWindow(d2,rng) * lightAngularWeight(l,kind,toward) / (d2 + 1.5);
+            float l_phase = hgPhase(dot(view_dir, toward), 0.45);
             scatter += l.color_and_power.rgb * (l.color_and_power.w * att * l_phase * 2.8) * albedo;
         }
     }

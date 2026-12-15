@@ -1,17 +1,12 @@
-// 3D Froxel Clustered LightGrid Culling (`light_grid_cull.slang`, ported from UE5 `LightGridInjection.usf`).
-// - Partitions camera frustum into `16 × 10 × 24 = 3,840` exponential-Z clusters (`0.25m .. 650m`).
-// - Dispatched `[16, 10, 24]` with `[numthreads(32, 1, 1)]`: all 32 threads cooperatively test every
-//   local light (`Point`, `Spot`, `RectArea`, `DiskArea`, `TubeArea`) against the cluster's exact
-//   view-space AABB, writing compact light indices directly into `light_grid_buf` (32 uints / cluster)!
-// - Also records global lights (`Directional`, `SkyAmbient`) in the 16-uint header at the end of
-//   `light_grid_buf` so `lighting_direct.slang` and `volumetric_fog.slang` run in `O(k)` with ZERO
-//   linear scans over hundreds of scene lights!
+// Froxel light assignment. Stable index order keeps the stratified sampler's
+// CDF reproducible across waves. Each cluster owns a count and a packed list.
+// Directional lights share a single header following the cluster array.
 import common;
 
 struct LightGridPush {
     uint64_t camera_bda;
     uint64_t lights_bda;
-    uint64_t light_grid_bda; // uint[3840 * 32 + 16]
+    uint64_t light_grid_bda;
     uint light_count;
     uint _pad0;
 };
@@ -20,6 +15,8 @@ struct LightGridPush {
 
 groupshared uint sCount;
 groupshared uint sGlobalCount;
+groupshared uint sHits[32];
+groupshared uint sIndices[LG_MAX_LIGHTS];
 
 float3 unprojectNdcToView(GpuCamera cam, float2 ndc_xy, float view_z_pos) {
     // Reconstruct view-space ray at depth `view_z_pos` directly from perspective projection!
@@ -44,14 +41,14 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     uint base_off = cluster_idx * LG_STRIDE;
 
     if (lane == 0u) {
-        sCount = 0u;
         sGlobalCount = 0u;
     }
+    sHits[lane] = 0u;
     GroupMemoryBarrierWithGroupSync();
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuLight* lights = (GpuLight*)pc.lights_bda;
-    uint total_lights = pc.light_count;
+    uint total_lights = min(pc.light_count, LG_MAX_LIGHTS);
 
     // Exact view-space AABB for this 3D frustum froxel (exponential Z slice `[z0, z1]`)
     float z0 = LG_Z_NEAR * pow(LG_Z_FAR / LG_Z_NEAR, float(groupID.z) / float(LG_DIM_Z));
@@ -72,13 +69,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
         GpuLight l = lights[i];
         uint ltype = (uint)(l.dir_and_type.w + 0.5);
         if (ltype == 0u || ltype == 6u) {
-            // Cluster 0 populates global directional/sky lights header once!
-            if (cluster_idx == 0u) {
-                uint gs = 0u;
-                InterlockedAdd(sGlobalCount, 1u, gs);
-                if (gs < (LG_GLOBAL_WORDS - 1u)) {
-                    grid[LG_GLOBAL_OFFSET + 1u + gs] = i;
-                }
+            // Snapshot extraction sorts the global prefix ahead of local lights.
+            if (cluster_idx == 0u && i < LG_GLOBAL_WORDS - 1u) {
+                grid[LG_GLOBAL_OFFSET + 1u + i] = i;
+                InterlockedAdd(sGlobalCount, 1u);
             }
             continue;
         }
@@ -88,19 +82,34 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
             r += 0.5 * max(l.shape_params.y, 0.0); // Expand tube light bounding sphere by half-length
         }
         if (sphereIntersectsAabb(lv, r, aabb_min, aabb_max)) {
-            uint slot = 0u;
-            InterlockedAdd(sCount, 1u, slot);
-            if (slot < (LG_STRIDE - 1u)) {
-                grid[base_off + 1u + slot] = i;
-            }
+            InterlockedOr(sHits[i >> 5u], 1u << (i & 31u));
         }
     }
-
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0u) {
-        grid[base_off] = min(sCount, LG_STRIDE - 1u);
-        if (cluster_idx == 0u) {
-            grid[LG_GLOBAL_OFFSET] = min(sGlobalCount, (LG_GLOBAL_WORDS - 1u));
+
+    // A lane owns 32 adjacent lights. No assumption about the subgroup width.
+    uint mask = sHits[lane];
+    uint first = 0u;
+    [unroll]
+    for (uint k = 0u; k < 32u; ++k) {
+        if (k < lane) first += countbits(sHits[k]);
+    }
+    if (lane == 31u) sCount = first + countbits(mask);
+    while (mask != 0u) {
+        sIndices[first++] = (lane << 5u) | uint(firstbitlow(mask));
+        mask &= mask - 1u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = lane * LG_PER_WORD; i < sCount; i += 32u * LG_PER_WORD) {
+        uint packed = 0u;
+        [unroll]
+        for (uint k = 0u; k < LG_PER_WORD; ++k) {
+            if (i + k < sCount) packed |= sIndices[i + k] << (k * LG_INDEX_BITS);
         }
+        grid[base_off + 1u + i / LG_PER_WORD] = packed;
+    }
+    if (lane == 0u) {
+        grid[base_off] = sCount;
+        if (cluster_idx == 0u) grid[LG_GLOBAL_OFFSET] = sGlobalCount;
     }
 }

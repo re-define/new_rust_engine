@@ -2,6 +2,38 @@
 use super::plan::GpuPlan;
 use super::*;
 
+/// Last users of an interval of transient memory. One image may have
+/// users on both queues, or leave several disjoint live intervals.
+#[derive(Clone, Copy)]
+struct AliasOccupant {
+    img_id: RdgImageId,
+    region: RdgAliasRegion,
+    stage: vk::PipelineStageFlags2,
+    access: vk::AccessFlags2,
+    queue: RhiQueueKind,
+}
+
+fn release_region(users: &mut Vec<AliasOccupant>, claimed: RdgAliasRegion) {
+    // A small target may reuse just the middle of a large allocation.
+    // Keep both sides for subsequent handoffs to different images.
+    for index in (0..users.len()).rev() {
+        if !users[index].region.overlaps(claimed) {
+            continue;
+        }
+        let old = users.swap_remove(index);
+        if old.region.byte_start < claimed.byte_start {
+            let mut left = old;
+            left.region.byte_end = claimed.byte_start;
+            users.push(left);
+        }
+        if old.region.byte_end > claimed.byte_end {
+            let mut right = old;
+            right.region.byte_start = claimed.byte_end;
+            users.push(right);
+        }
+    }
+}
+
 impl GpuSystemGraph {
     pub(super) fn lower(
         mut self,
@@ -26,15 +58,6 @@ impl GpuSystemGraph {
         let mut split_barrier_events = 0usize;
         let mut merged_render_passes = 0usize;
 
-        // Track active alias-heap writers/readers so transitioning to a new aliased image emits
-        // an exact Vulkan 1.3 `MemoryBarrierDesc` handoff (`AddAliasingTransition`)!
-        struct AliasOccupant {
-            img_id: RdgImageId,
-            region: RdgAliasRegion,
-            stage: vk::PipelineStageFlags2,
-            access: vk::AccessFlags2,
-            queue: RhiQueueKind,
-        }
         let mut alias_occupants: Vec<AliasOccupant> = Vec::new();
 
         let last_gfx_batch_idx = batch_plans
@@ -91,13 +114,17 @@ impl GpuSystemGraph {
                                 },
                                 src_access: prev_access,
                                 dst_stage,
-                                dst_access,
+                                // Aliases can be read through a different image view/cache.
+                                // Cover those reads even for a write-only first use: waiting
+                                // on a later split image barrier only scopes that image.
+                                dst_access: dst_access | vk::AccessFlags2::MEMORY_READ,
                             });
                             generated_aliasing_barriers += 1;
                             // Reset subresource layouts to UNDEFINED since physical memory was overwritten
                             for sub in &mut self.images[img_idx].mips {
                                 sub.layout = vk::ImageLayout::UNDEFINED;
-                                sub.stage = vk::PipelineStageFlags2::TOP_OF_PIPE;
+                                // Also order the discard transition against old uses.
+                                sub.stage = prev_stage | vk::PipelineStageFlags2::TOP_OF_PIPE;
                                 sub.access = vk::AccessFlags2::NONE;
                                 sub.visible_stages = vk::PipelineStageFlags2::NONE;
                                 sub.visible_accesses = vk::AccessFlags2::NONE;
@@ -105,7 +132,7 @@ impl GpuSystemGraph {
                                 sub.last_was_write = false;
                                 sub.last_pass_in_batch = None;
                             }
-                            alias_occupants.retain(|occ| !occ.region.overlaps(reg));
+                            release_region(&mut alias_occupants, reg);
                         }
                         if let Some(existing) = alias_occupants
                             .iter_mut()

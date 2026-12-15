@@ -733,7 +733,7 @@ dependencies = [
  "crossbeam-channel",
  "engine-assets",
  "engine-core",
- "engine-physics",
+ "engine-mover",
  "engine-render-core",
  "engine-runtime",
  "engine-uaf",
@@ -744,10 +744,7 @@ dependencies = [
  "mp4",
  "openh264",
  "raw-window-handle",
- "scene-greenreach",
- "scene-highpass",
- "scene-shared",
- "scene-traversal",
+ "scene-afterlight",
  "serde_json",
  "tempfile",
 ]
@@ -1423,6 +1420,7 @@ dependencies = [
  "glam",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4538,67 +4536,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "scene-greenreach"
+name = "scene-afterlight"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "engine-assets",
  "engine-core",
- "engine-mover",
- "engine-procgen",
- "engine-render-core",
  "engine-runtime",
  "engine-world",
  "glam",
- "scene-shared",
-]
-
-[[package]]
-name = "scene-highpass"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
- "engine-procgen",
- "engine-render-core",
- "engine-runtime",
- "engine-world",
- "glam",
- "scene-shared",
-]
-
-[[package]]
-name = "scene-shared"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
- "engine-runtime",
- "engine-uaf",
- "engine-world",
- "glam",
-]
-
-[[package]]
-name = "scene-traversal"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
- "engine-runtime",
- "engine-uaf",
- "engine-world",
- "glam",
- "scene-shared",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

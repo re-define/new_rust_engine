@@ -27,6 +27,25 @@ struct ClusterOccPush {
 
 [[vk::push_constant]] ConstantBuffer<ClusterOccPush> pc;
 
+// Every lane in the wave must use the same indirect record. Its fourth word
+// retains uncapped demand for diagnostics. Publish and count accepted jobs only.
+uint reserveTriangles(uint* args, uint word, bool active, bool main, bool software) {
+    uint count = WaveActiveCountBits(active);
+    uint offset = WavePrefixCountBits(active);
+    uint base = 0u;
+    if (WaveIsFirstLane() && count != 0u) {
+        InterlockedAdd(args[word+3u], count, base);
+        uint accepted = min(count, DAG_TRI_LIMIT - min(base, DAG_TRI_LIMIT));
+        if (accepted != 0u) {
+            publishGridIndirect(args + word, base + accepted - 1u);
+            if (main) InterlockedAdd(args[CARGS_STAT_TRI_CLUSTERS_P1], accepted);
+            if (software) InterlockedAdd(args[CARGS_STAT_SW_TRI_CLUSTERS], accepted);
+        }
+        if (accepted != count) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], count - accepted);
+    }
+    return WaveReadLaneFirst(base) + offset;
+}
+
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
@@ -88,7 +107,6 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     visibleClusterPage(cam,d.asset.runtime_asset_id,meshlet_idx,m,finer,error,false);
     uint requested = WaveActiveCountBits(finer);
     if (WaveIsFirstLane() && requested > 0u) InterlockedAdd(args[CARGS_STAT_STREAM_REQUESTS],requested);
-    uint4 job = uint4(inst_idx,meshlet_idx,0u,part_slot);
     float3 world_c = bounds.xyz;
     float world_r = bounds.w;
     uint eff_mat_idx = d.material;
@@ -110,62 +128,18 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
         && !has_alpha_cutout && cam.cull_limits.y > 0.0 && cluster_max_px <= cam.cull_limits.y;
     bool is_hw_tri = is_tri && !is_soft_tri;
 
-    // 3A-i. HW MeshShader Triangle Clusters (`MAX_VISIBLE_TRIS = 524,288`)
-    uint max_tri_out = DAG_TRI_LIMIT;
-    uint tri_args_base = (pass_mode == 0u) ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2;
-    uint t_cnt = WaveActiveCountBits(is_hw_tri);
-    uint t_off = WavePrefixCountBits(is_hw_tri);
-    uint t_tris = WaveActiveSum(is_tri ? m.triangle_count : 0u);
-    uint t_base = 0u;
-    if (WaveIsFirstLane() && t_cnt > 0u) {
-        InterlockedAdd(args[tri_args_base + 3u], t_cnt, t_base);
-        if (t_base < max_tri_out) {
-            uint last_t = min(t_base + t_cnt - 1u, max_tri_out - 1u);
-            publishGridIndirect(args + tri_args_base, last_t);
-            uint dummy;
-            if (pass_mode == 0u) {
-                InterlockedAdd(args[CARGS_STAT_TRI_CLUSTERS_P1], t_cnt, dummy);
-            }
-        }
+    uint hw_slot = reserveTriangles(args, main ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2,
+                                    is_hw_tri, main, false);
+    uint sw_slot = reserveTriangles(args, main ? CARGS_SW_TRI_PASS1 : CARGS_SW_TRI_PASS2,
+                                    is_soft_tri, main, true);
+    uint slot = is_soft_tri ? sw_slot : hw_slot;
+    bool emitted_tri = is_tri && slot < DAG_TRI_LIMIT;
+    if (emitted_tri) {
+        uint64_t dst = is_soft_tri ? pc.out_soft_tri_bda : pc.out_vis_tri_bda;
+        ((uint2*)dst)[slot] = packTriangleJob(inst_idx, meshlet_idx, 0u, part_slot);
     }
-    if (WaveIsFirstLane() && t_tris > 0u) {
-        uint dummy;
-        InterlockedAdd(args[CARGS_STAT_MAIN_TRIS], t_tris, dummy);
-    }
-    t_base = WaveReadLaneFirst(t_base);
-    if (is_hw_tri) {
-        uint tslot = t_base + t_off;
-        if (tslot >= max_tri_out) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],1u);
-        if (tslot < max_tri_out) {
-            ((uint4*)pc.out_vis_tri_bda)[tslot] = job;
-        }
-    }
-
-    // 3A-ii. Compute SW Micro-Triangle Clusters (`1` WG / cluster)
-    uint sw_tri_base = (pass_mode == 0u) ? CARGS_SW_TRI_PASS1 : CARGS_SW_TRI_PASS2;
-    uint st_cnt = WaveActiveCountBits(is_soft_tri);
-    uint st_off = WavePrefixCountBits(is_soft_tri);
-    uint st_base = 0u;
-    if (WaveIsFirstLane() && st_cnt > 0u) {
-        InterlockedAdd(args[sw_tri_base + 3u], st_cnt, st_base);
-        if (st_base < max_tri_out) {
-            uint last_st = min(st_base + st_cnt - 1u, max_tri_out - 1u);
-            publishGridIndirect(args + sw_tri_base, last_st);
-            uint dummy;
-            InterlockedAdd(args[CARGS_STAT_SW_TRI_CLUSTERS], st_cnt, dummy);
-            if (pass_mode == 0u) {
-                InterlockedAdd(args[CARGS_STAT_TRI_CLUSTERS_P1], st_cnt, dummy);
-            }
-        }
-    }
-    st_base = WaveReadLaneFirst(st_base);
-    if (is_soft_tri) {
-        uint stslot = st_base + st_off;
-        if (stslot >= max_tri_out) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],1u);
-        if (stslot < max_tri_out) {
-            ((uint4*)pc.out_soft_tri_bda)[stslot] = job;
-        }
-    }
+    uint submitted = WaveActiveSum(emitted_tri ? m.triangle_count : 0u);
+    if (WaveIsFirstLane() && submitted != 0u) InterlockedAdd(args[CARGS_STAT_MAIN_TRIS], submitted);
 
     // Bucket voxel jobs by depth before front-to-back rasterization.
     uint vc_cnt = WaveActiveCountBits(is_brick);

@@ -1,11 +1,6 @@
 use super::*;
+use crate::test_motion::bank as motion_bank;
 use crate::warping::{WarpMode, WarpWindow};
-use std::path::Path;
-
-fn motion_bank() -> MotionBank {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion");
-    MotionBank::load_from_dir(&dir).expect("load real Kimodo-SOMA motion bank")
-}
 
 #[test]
 fn mirrored_sampling_swaps_pairs_and_reflects_the_interpolated_pose_once() {
@@ -54,7 +49,7 @@ fn cadence_preserves_elapsed_time_and_interrupts_without_lag() {
 }
 
 #[test]
-fn uaf_motion_matching_cubic_hermite_skew_warp_and_ik_on_real_kimodo_bank() {
+fn uaf_motion_matching_cubic_hermite_skew_warp_and_ik_on_generated_bank() {
     let bank = motion_bank();
     for (range, name) in bank.clips() {
         if !range.is_empty() {
@@ -110,7 +105,7 @@ fn uaf_motion_matching_cubic_hermite_skew_warp_and_ik_on_real_kimodo_bank() {
 }
 
 #[test]
-fn uaf_walk_and_run_cycles_advance_continuously_with_real_leg_motion() {
+fn uaf_walk_and_run_cycles_advance_continuously_with_alternating_leg_motion() {
     let bank = motion_bank();
     let stack = TraitStack::default();
 

@@ -4,8 +4,12 @@
 pub const VIS_DIRECT_PRIM_BITS: u32 = 13;
 pub const VIS_INDEXED_PRIM_BITS: u32 = 16;
 pub const LIGHT_GRID: [u32; 3] = [16, 10, 24];
-pub const MAX_LIGHTS: u32 = 512;
-pub const LIGHT_CELL_WORDS: u32 = MAX_LIGHTS + 1;
+// 32 mask words are compacted to three 10-bit indices per GPU word.
+// Even a cell containing every local light fits without truncation.
+pub const LIGHT_INDEX_BITS: u32 = 10;
+pub const MAX_LIGHTS: u32 = 1 << LIGHT_INDEX_BITS;
+pub const LIGHT_CELL_WORDS: u32 = 1 + MAX_LIGHTS.div_ceil(32 / LIGHT_INDEX_BITS);
+const _: () = assert!(MAX_LIGHTS == 32 * 32);
 pub const GLOBAL_LIGHT_WORDS: u32 = 16;
 pub const FOG_TILE: [u32; 2] = [160, 90];
 pub const FOG_ATLAS_SIDE: u32 = 8;
@@ -21,11 +25,13 @@ pub const DAG_BRICK_JOINT_SHIFT: u32 = 4;
 pub const DAG_RANGE_WIDTH: u32 = 4;
 pub const DAG_CELL_WIDTH: u32 = 32;
 pub const DAG_ROW_GROUPS: u32 = 32_768;
-pub const DAG_TRI_LIMIT: u32 = 524_288;
+/// VisBuffer64 reserves 21 bits per triangle queue (pass and HW/SW are separate).
+pub const DAG_TRI_LIMIT: u32 = 1 << 21;
 pub const DAG_BRICK_LIMIT: u32 = 524_288;
 pub const DAG_FANOUT: u32 = 8;
 const _: () = assert!(DAG_FANOUT * DAG_FANOUT == 64 && 64u32.is_multiple_of(DAG_RANGE_WIDTH));
 
+pub const GEOM_ROOT_BANK_PAGES: u32 = 512;
 pub const GEOM_MAX_STREAM_PAGES: u32 = 2048;
 const _: () = assert!(GEOM_MAX_STREAM_PAGES.is_multiple_of(32));
 pub const MATERIAL_BIN_COUNT: usize = 6;
@@ -149,6 +155,7 @@ pub mod feedback {
         FRUSTUM_VISIBLE: usize = 0;
         HIZ_DEFERRED: usize = 1;
         HIZ_RECOVERED: usize = 2;
+        INDEXED_TRIS: usize = 3;
         VSM_REQUESTED: usize = 6;
         VSM_CACHE_HITS: usize = 7;
         VSM_DIRTY: usize = 8;

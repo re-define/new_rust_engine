@@ -64,7 +64,7 @@ void emitShadowCluster(
         uint s = 0u;
         InterlockedAdd(args[args_base + 3u], 1u, s);
         if (s < pc.max_shadow_clusters) {
-            ((uint2*)dst_bda)[s] = packShadowTriangleJob(inst_idx, mid, level, part_slot);
+            ((uint2*)dst_bda)[s] = packTriangleJob(inst_idx, mid, level, part_slot);
             publishGridIndirect(args + args_base, s);
             local_shadow_tris += m.triangle_count;
         }
@@ -81,6 +81,17 @@ void emitVisible(uint idx, uint slot, uint packed, uint active, DagPart d, GpuDr
     uint dirtyOffset = (vsmDynamic(inst) ? 2u : 1u) * VSM_LEVELS;
     uint* args = (uint*)pc.cluster_args_bda;
     float4 sphere = clusterBounds(d,inst,pc.skin_mats_bda,page,hdr,m);
+    // Both orthographic shadow views use the same light axes (up to a sign).
+    // Project a rigid meshlet's oriented box onto them. A long rail should
+    // not dirty a square of pages. Skinning and voxels retain their envelopes.
+    float2 extent = sphere.ww;
+    if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) == 0u &&
+        (d.simple || !hasSkinPalette(inst,pc.skin_mats_bda))) {
+        float3 s = mul(f.world_to_sun[0].xyz, (float3x3)d.model);
+        float3 t = mul(f.world_to_sun[1].xyz, (float3x3)d.model);
+        float2 box = float2(dot(abs(s),m.box_extent),dot(abs(t),m.box_extent));
+        extent = min(extent,box+d.inflate+0.004);
+    }
     float priority = 0.0;
     bool used = false;
     for (uint bits=active; bits!=0u; bits&=bits-1u) {
@@ -89,8 +100,8 @@ void emitVisible(uint idx, uint slot, uint packed, uint active, DagPart d, GpuDr
         if (!selectCluster(m,error>threshold)) continue;
         // A large root can straddle many empty tiles. Filter the selected
         // cluster as well, using the same bias and filter guard as the root.
-        if (level == VSM_LEVELS && !touchesFarReceiver(pc.wanted_bda,cam,sphere.xyz,sphere.w)) continue;
-        uint64_t pages = coverage(cam,f,level,sphere.xyz,sphere.w);
+        if (level == VSM_LEVELS && !touchesFarReceiver(pc.wanted_bda,cam,sphere.xyz,extent)) continue;
+        uint64_t pages = coverage(cam,f,level,sphere.xyz,extent);
         if ((pages & viewPages(masks,level,0u)) == 0ull) continue;
         used = true;
         if (error>threshold) priority = max(priority,error/max(threshold,1e-12));

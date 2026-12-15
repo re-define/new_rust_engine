@@ -228,11 +228,14 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     let requests = [(((id << 16) | first) + 1, 32768)];
     system.tick_streaming_and_uploads(&requests, &[], &mut staging, 1, 0, budgets)?;
     assert!(system.stats.stream_pages_resident > 0);
+    let occupied = u64::from(system.stats.stream_pages_resident);
     system.unregister_asset(id, 1, &deletion);
+    assert_eq!(system.stats.total_pages_retired, occupied);
+    assert_eq!(system.stats.total_pages_evicted, 0);
     assert_eq!(system.stats.total_streamable_bytes, 0);
     assert_eq!(
         system.free_root_slots.len(),
-        GeometryStreamingSystem::MAX_ROOT_PAGES as usize
+        system.stats.root_pages_capacity as usize
     );
     assert_eq!(
         system.free_stream_slots.len(),
@@ -384,5 +387,27 @@ fn disk_page_crc_failure_retains_full_width_target_and_releases_capacity() -> Re
     );
     assert_eq!(lane.stats().failed, 1);
     assert_eq!(lane.stats().bytes_read, 2 * u64::from(state.bulk_size));
+    Ok(())
+}
+
+#[test]
+fn root_growth_preserves_in_flight_addresses_and_slot_identity() -> Result<()> {
+    let device = VulkanDevice::new(false)?;
+    let mut system = GeometryStreamingSystem::new(device, &IoPool::new(1, Default::default())?)?;
+    assert!(system.reserve_roots(2)?);
+    let slot = system.free_root_slots.pop().unwrap();
+    let old = system.root_addresses();
+    assert_ne!(old[0], 0);
+    assert_eq!(old[1], 0);
+    assert!(system.reserve_roots(GEOM_ROOT_BANK_PAGES as usize)?);
+    let new = system.root_addresses();
+    assert_eq!(new[0], old[0]);
+    assert_ne!(new[1], 0);
+    assert_ne!(new[1], old[0]);
+    assert_eq!(system.free_root_slots.last(), Some(&GEOM_ROOT_BANK_PAGES));
+    assert!(!system.free_root_slots.contains(&slot));
+    assert_eq!(system.stats.root_pages_capacity, GEOM_ROOT_BANK_PAGES * 2);
+    assert!(!system.reserve_roots(GeometryStreamingSystem::MAX_ROOT_PAGES as usize)?);
+    assert_eq!(system.root_addresses(), new);
     Ok(())
 }

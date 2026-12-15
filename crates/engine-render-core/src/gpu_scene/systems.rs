@@ -2,9 +2,10 @@
 use super::batches::IndexedBatches;
 use super::*;
 use crate::GeometryTuning;
+use crate::snapshot::CameraPacket;
 
 /// Both mesh paths use the same caster policy, independent of CPU activity.
-fn draw_flags(cast: bool, far: bool, static_wind: bool) -> u32 {
+pub(super) fn draw_flags(cast: bool, far: bool, static_wind: bool) -> u32 {
     let mut flags = if static_wind {
         INST_FLAG_VSM_STATIC_SKIN
     } else {
@@ -66,6 +67,7 @@ impl GpuSceneCache {
     pub(crate) fn write_lights(&mut self, slot: usize, snapshot: &RenderSnapshot) -> Result<()> {
         let count = snapshot.scene.lights.len().min(Self::MAX_LIGHTS);
         self.active_light_count = count as u32;
+        self.light_load = snapshot.scene.light_load;
         if count > 0 {
             self.frame_bufs[slot]
                 .lights_buf
@@ -309,19 +311,27 @@ impl GpuSceneCache {
                 flags,
                 dag: mesh.dag.is_some(),
                 wind: if page.wind { wind } else { None },
+                paired: false,
             };
             blocks.push(blocks::Block { page, binding });
         }
-        if let Some(masks) = &frame.overlap {
-            let capacity = Self::MAX_INSTANCES.saturating_sub(prepared.len() + stats.rows as usize);
-            let extra = if blocks.len() == frame.pages.len() {
-                self.stage_overlap(masks, &mut blocks, &mut indexed, assets, capacity)?
+        // Give tree-cut replacements first claim on the shared overlap budget.
+        // When a cold page is absent, target indices no longer match the slots.
+        let complete = blocks.len() == frame.pages.len();
+        const EXTRA_BUDGET: usize = 4096;
+        for masks in [&frame.overlap, &frame.boundary].into_iter().flatten() {
+            let capacity = Self::MAX_INSTANCES
+                .saturating_sub(prepared.len() + stats.rows as usize)
+                .min(EXTRA_BUDGET.saturating_sub(stats.transition_rows as usize));
+            let extra = if complete {
+                self.stage_overlap(masks, &mut blocks, &mut indexed, assets, capacity, wind)?
             } else {
                 None
             };
             if let Some(extra) = extra {
-                stats.transition_rows = extra.dag_rows + extra.indexed_rows;
-                stats.rows += stats.transition_rows;
+                let rows = extra.dag_rows + extra.indexed_rows;
+                stats.transition_rows += rows;
+                stats.rows += rows;
                 stats.indexed_rows += extra.indexed_rows;
                 dag_inst_cnt += extra.dag_rows;
                 max_bvh_depth = max_bvh_depth.max(extra.depth);
@@ -462,7 +472,15 @@ impl GpuSceneCache {
             first_instance: 0,
         }));
 
-        self.total_triangles_drawn = tri_sum;
+        let indexed = self
+            .draw_batches
+            .iter()
+            .map(|b| u64::from(b.index_count / 3) * u64::from(b.instance_count))
+            .sum::<u64>();
+        self.candidate_triangles = crate::streaming::TriangleCandidates {
+            indexed,
+            clustered: tri_sum - indexed,
+        };
 
         let fb = &mut self.frame_bufs[slot];
         let slots = cache.dag.finish();
@@ -588,7 +606,8 @@ impl GpuSceneCache {
             svt_page_table_bda: self.vt.page_table_bda(),
             primary_shadow_light_idx: snapshot.scene.primary_shadow_light_idx,
             camera_flags,
-            geom_root_pool_bda: self.geom_streaming.root_pool_bda(),
+            geom_root_table_bda: self.frame_bufs[slot].camera_buf.device_address
+                + std::mem::offset_of!(CameraPacket, root_addresses) as u64,
             geom_stream_pool_bda: self.geom_streaming.stream_pool_bda(),
             feedback_mask: crate::paging::FEEDBACK_MASK,
             shadow_streaming: u32::from(shadows_enabled && budgets.shadow_geometry_installs > 0),
@@ -666,8 +685,13 @@ impl GpuSceneCache {
         };
         fb.vis_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vis_frame))?;
-        fb.camera_buf
-            .write_mapped(0, bytemuck::bytes_of(&gpu_cam))?;
+        fb.camera_buf.write_mapped(
+            0,
+            bytemuck::bytes_of(&CameraPacket {
+                camera: gpu_cam,
+                root_addresses: self.geom_streaming.root_addresses(),
+            }),
+        )?;
         fb.vsm_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vsm))?;
         Ok(())

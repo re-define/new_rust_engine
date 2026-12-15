@@ -1,10 +1,10 @@
 //! Studio composition root. Only this file links the built-in builders.
 use anyhow::Result;
+use engine_runtime::scene::SceneClock;
 use engine_runtime::{
     EngineConfig, EngineRuntime,
     scene::{ScenePackage, SceneRegistry},
 };
-use scene_shared::SceneClock;
 use std::path::{Path, PathBuf};
 
 pub type StudioScene = ScenePackage<SceneClock>;
@@ -23,9 +23,7 @@ pub fn scene_view(
 
 pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
     let mut registry = SceneRegistry::default();
-    scene_highpass::register(&mut registry)?;
-    scene_greenreach::register(&mut registry)?;
-    scene_traversal::register(&mut registry)?;
+    scene_afterlight::register(&mut registry)?;
     Ok(registry)
 }
 
@@ -67,6 +65,7 @@ pub fn resolve_scene(root: &Path, arg: &str) -> PathBuf {
 pub struct StudioRun {
     pub size: [u32; 2],
     pub npcs: usize,
+    pub hour: Option<f32>,
     pub render: engine_render_core::RenderOptions,
     pub trace: engine_runtime::Trace,
     pub validation: engine_runtime::ResourceValidation,
@@ -88,9 +87,20 @@ pub fn load_offscreen(
     assets: &Path,
     run: &StudioRun,
 ) -> Result<(EngineRuntime, SceneClock)> {
-    scene.load(config(assets, run), assets, run.npcs, |cfg| {
+    let (mut engine, clock) = scene.load(config(assets, run), assets, run.npcs, |cfg| {
         EngineRuntime::new(cfg, None)
-    })
+    })?;
+    run.set_clock(&mut engine);
+    Ok((engine, clock))
+}
+
+impl StudioRun {
+    pub fn set_clock(&self, engine: &mut EngineRuntime) {
+        if let Some(hour) = self.hour {
+            engine.hour_override = Some(hour.rem_euclid(24.));
+            engine.day_cycle_enabled = false;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -102,7 +112,10 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes");
         let registry = catalog()?;
         let discovered = registry.discover(&root)?;
-        for name in ["highpass", "greenreach", "traversal"] {
+        assert_eq!(discovered.len(), 1);
+        assert!(registry.open(root.join("afterlight")).is_ok());
+        for package in &discovered {
+            let name = package.directory().file_name().unwrap().to_str().unwrap();
             let directory = root.join(name);
             assert!(discovered.iter().any(|p| p.directory() == directory));
             let package = registry.open(resolve_scene(&root, name))?;

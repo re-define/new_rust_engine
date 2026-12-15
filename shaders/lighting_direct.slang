@@ -86,22 +86,6 @@ float3 evalSkyLightSH(uint64_t sh_bda, float3 n) {
     return max(res, float3(0.008, 0.010, 0.016));
 }
 
-/// Sample Time-Sliced 4-Band Octahedral GGX Prefiltered SkyLight Env Map (`256×64` = 4 × `64×64` bands)!
-float3 sampleSkyPrefilter(uint slot, float3 R, float roughness) {
-    float2 oct_uv = octEncode(R) * 0.5 + 0.5;
-    float2 clamped = clamp(oct_uv, float2(0.012), float2(0.988));
-    float band_f = saturate(roughness) * 3.0;
-    uint b0 = min(uint(floor(band_f)), 3u);
-    uint b1 = min(b0 + 1u, 3u);
-    float frac_b = band_f - float(b0);
-
-    float2 uv0 = float2((float(b0) + clamped.x) * 0.25, clamped.y);
-    float2 uv1 = float2((float(b1) + clamped.x) * 0.25, clamped.y);
-    float3 c0 = gTextures[slot].SampleLevel(gSamplers[3], uv0, 0).rgb;
-    float3 c1 = gTextures[slot].SampleLevel(gSamplers[3], uv1, 0).rgb;
-    return lerp(c0, c1, frac_b);
-}
-
 // =============================================================================
 // Heitz 2016 Analytic LTC Polygonal Form-Factor Integration (`RectArea` / `DiskArea`)
 // =============================================================================
@@ -291,16 +275,16 @@ float3 evalLocalLight(
         return evalLtcAreaLight(l, P, N, V, albedo, metallic, roughness);
     }
 
-    float3 toL = l.pos_and_range.xyz - P;
+    float3 toL = localLightVector(l, ltype, P);
     float dist2 = dot(toL, toL);
     float range = max(l.pos_and_range.w, 0.1);
-    if (ltype != 5u && dist2 > range * range) return float3(0.0);
+    if (dist2 > range * range) return float3(0.0);
     float dist = sqrt(max(dist2, 1e-4));
     float3 L_diff = toL / dist;
     float3 L_spec = L_diff;
     float src_radius = max(l.shape_params.x, 0.05);
-    float smoothWin = saturate(1.0 - pow(dist / range, 4.0));
-    float atten = (smoothWin * smoothWin) / (dist2 + 1.0);
+    float atten = lightRangeWindow(dist2, range) / (dist2 + (ltype == 5u ? 0.65 : 1.0));
+    atten *= lightAngularWeight(l, ltype, L_diff);
 
     if (ltype == 1u || ltype == 2u) {
         // Karis Sphere Representative Point for crisp area specular highlights!
@@ -308,38 +292,15 @@ float3 evalLocalLight(
         float3 closest_pt = toL + center_to_ray * saturate(src_radius / max(length(center_to_ray), 1e-4));
         L_spec = normalize(closest_pt);
 
-        if (ltype == 2u) {
-            float3 spot_dir = normalize(l.dir_and_type.xyz);
-            float cosA = dot(-L_diff, spot_dir);
-            float spot = smoothstep(l.shape_params.z, l.shape_params.y, cosA);
-            // Optional Analytic IES / Architectural Cookie profile modulation (`shape_params.w > 0.5`)
-            if ((uint(l.shape_params.w) & 1u) != 0) {
-                float radial = saturate((cosA - l.shape_params.z) / max(1.0 - l.shape_params.z, 1e-3));
-                float ies_ring = 0.72 + 0.28 * cos(radial * 9.424778);
-                spot *= ies_ring;
-            }
-            atten *= spot;
-        }
     } else if (ltype == 5u) {
         // Karis `ClosestPointLineToRay` Analytic TubeArea Light!
         float3 axis = normalize(l.dir_and_type.xyz);
-        float halfLen = 0.5 * max(l.shape_params.y, 0.5);
+        float halfLen = 0.5 * max(l.shape_params.y, 0.0);
         float3 p0 = l.pos_and_range.xyz - axis * halfLen;
         float3 p1 = l.pos_and_range.xyz + axis * halfLen;
         float3 L0 = p0 - P;
         float3 L1 = p1 - P;
         float3 Ld = L1 - L0;
-
-        // Closest point on segment to P for diffuse & distance falloff
-        float proj = clamp(dot(P - l.pos_and_range.xyz, axis), -halfLen, halfLen);
-        float3 closest_diff = l.pos_and_range.xyz + axis * proj;
-        float3 toTube = closest_diff - P;
-        float td2 = dot(toTube, toTube);
-        if (td2 > range * range) return float3(0.0);
-        dist = sqrt(max(td2, 1e-4));
-        L_diff = toTube / dist;
-        float sw = saturate(1.0 - pow(dist / range, 4.0));
-        atten = (sw * sw) / (td2 + 0.65);
 
         // Closest point on segment to reflection ray R for exact elongated specular tube highlight!
         float r_dot_ld = dot(R, Ld);
@@ -357,17 +318,35 @@ float3 evalLocalLight(
     );
 }
 
-// A positive support floor covers wide emitters, glossy lobes and backlit foliage.
-float proposal(GpuLight l, float3 p, float3 n, bool recent) {
-    float3 d = l.pos_and_range.xyz - p;
-    float d2 = max(dot(d,d), 0.01);
+// Unshadowed analytic emitters need neither a visibility ray nor an LTC integration.
+// Resolve these exactly. Reserve the stochastic budget for the costly paths.
+bool analyticOnly(GpuLight l) {
+    uint kind = (uint)(l.dir_and_type.w + 0.5);
+    return kind != 3u && kind != 4u && (pc.shadows == 0 || (uint(l.shape_params.w) & 2u) == 0);
+}
+
+// Exclude only provably dark lights before building the proposal. A positive
+// floor inside the support keeps glossy, grazing and transmissive paths valid.
+float proposal(GpuLight l, float3 p, float3 n, uint shading, bool recent) {
+    uint kind = (uint)(l.dir_and_type.w + 0.5);
+    float3 d = localLightVector(l, kind, p);
+    float d2 = dot(d,d);
+    float win = lightRangeWindow(d2, max(l.pos_and_range.w, 0.1));
+    float NoL = dot(n,d) * rsqrt(max(d2, 1e-4));
+    bool area = kind == 3u || kind == 4u;
+    if (!area) {
+        if (shading != SHADING_FOLIAGE && shading != SHADING_TOON && NoL <= 1e-4)
+            return 0;
+        win *= lightAngularWeight(l,kind,d * rsqrt(max(d2, 1e-4)));
+    }
+    if (win <= 0.0) return 0;
     float energy = dot(l.color_and_power.rgb, float3(0.2126,0.7152,0.0722)) * l.color_and_power.w;
-    return (recent ? 2.0 : 1.0) * max(1e-8, energy * (0.08 + saturate(dot(n,d)*rsqrt(d2))) / (1 + d2));
+    return (recent ? 2.0 : 1.0) * max(1e-8, win * energy * (0.08 + saturate(NoL)) / (1 + d2));
 }
 
 float localVisibility(GpuCamera cam, GpuLight light, float3 p, float3 n, uint seed) {
     if (pc.shadows == 0 || (uint(light.shape_params.w) & 2u) == 0) return 1;
-    float3 d = light.pos_and_range.xyz - p;
+    float3 d = localLightVector(light, (uint)(light.dir_and_type.w + 0.5), p);
     float distance = length(d);
     if (distance < 0.05) return 1;
     float3 l = d / distance;
@@ -460,38 +439,59 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float view_z = max(-mul(cam.view, float4(P, 1.0)).z, LG_Z_NEAR);
     uint c_off = lightGridOffset(uv, view_z);
 
-    uint local_cnt = min(grid[c_off], LG_STRIDE - 1u);
-    // Stratified inverse CDF. One monotone walk selects a bounded number of
-    // expensive BRDF + visibility samples even in densely populated cells.
-    bool sampleLights = pc.samples > 0 && local_cnt > pc.samples;
+    uint local_cnt = min(grid[c_off], LG_MAX_LIGHTS);
+    // A froxel may intersect many light volumes even when only a few reach
+    // this surface. Sample only if those survivors exceed our ray budget.
+    bool filter = pc.samples > 0 && local_cnt > pc.samples;
     float mass = 0;
-    if (sampleLights) {
-        for (uint i=0; i<local_cnt; ++i)
-            mass += proposal(lights[grid[c_off + 1 + i]], P, N, grid[c_off+1+i] == last);
+    uint live = 0;
+    uint last_rank = 0;
+    if (filter) {
+        for (uint i=0; i<local_cnt; ++i) {
+            uint index = localLightIndex(grid, c_off, i);
+            GpuLight l = lights[index];
+            if (analyticOnly(l)) {
+                direct += evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha);
+                continue;
+            }
+            float m = proposal(l, P, N, shading, index == last);
+            if (m > 0) {
+                mass += m;
+                ++live;
+                last_rank = i;
+            }
+        }
     }
-    uint seed = mixBits(tid.y * pc.width + tid.x) ^ cam.screen_and_counts.w;
+    uint seed = mixBits(tid.y * pc.width + tid.x) ^ frame;
     float jitter = unitSample(seed);
     float cdf = 0;
     uint cursor = 0;
     float strongest = 0;
-    uint count = sampleLights ? pc.samples : local_cnt;
+    bool stochastic = live > pc.samples;
+    uint count = filter ? min(live, pc.samples) : local_cnt;
     for (uint k=0; k<count; ++k) {
         float weight = 1;
-        uint selected = k;
-        if (sampleLights) {
+        uint lightId;
+        if (filter) {
             float target = mass * (k + jitter) / count;
-            while (cursor < local_cnt) {
-                float m = proposal(lights[grid[c_off+1+cursor]], P, N, grid[c_off+1+cursor] == last);
-                if (target < cdf + m || cursor+1 == local_cnt) {
-                    selected = cursor;
-                    weight = mass / (m * count);
+            // One monotone walk for both exact and stratified selection.
+            // The last nonzero rank handles a target rounded up to mass.
+            while (true) {
+                lightId = localLightIndex(grid, c_off, cursor);
+                GpuLight candidate = lights[lightId];
+                float m = analyticOnly(candidate) ? 0 : proposal(candidate, P, N, shading, lightId == last);
+                if (cursor == last_rank || (m > 0 && (!stochastic || target < cdf + m))) {
+                    if (stochastic) weight = mass / (m * count);
+                    else ++cursor;
                     break;
                 }
                 cdf += m;
                 ++cursor;
             }
+        } else {
+            lightId = localLightIndex(grid, c_off, k);
         }
-        GpuLight l = lights[grid[c_off+1+selected]];
+        GpuLight l = lights[lightId];
         float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha);
         if (any(value > 0) && pc.samples != 0)
             value *= localVisibility(cam, l, P, N, seed + 0x9e3779b9u * (k+1));
@@ -500,7 +500,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         float power = dot(value,float3(0.2126,0.7152,0.0722));
         if (writer && power > strongest) {
             strongest = power;
-            ((uint2*)pc.nextGuide)[tile] = uint2(frame,grid[c_off+1+selected]);
+            ((uint2*)pc.nextGuide)[tile] = uint2(frame,lightId);
         }
         direct += weight * value;
     }

@@ -44,6 +44,7 @@ pub struct StreamView {
     forward: DVec2,
     outer_cos: f64,
     inv_width: f64,
+    omni_gain: f64,
     focal_factor: f64,
     height: u32,
 }
@@ -54,16 +55,28 @@ fn ground(p: DVec3) -> DVec2 {
 
 impl StreamView {
     pub fn new(direction: DVec3, fov_y_rad: f32, aspect: f32) -> Self {
-        // Pad the horizontal FOV for cell corners and camera turns, then
-        // smoothly taper coverage. Pitch is handled by the altitude horizon.
-        let half = ((f64::from(fov_y_rad) * 0.5).tan() * f64::from(aspect)).atan();
+        // Project both frustum edges onto the partition plane. Near the
+        // vertical, horizontal FOV alone misses visible cells behind the eye.
+        let tan_v = (f64::from(fov_y_rad) * 0.5).tan();
+        let unit = direction.normalize_or_zero();
+        let planar = ground(unit);
+        let front = planar.length() - unit.y.abs() * tan_v;
+        let half = (tan_v * f64::from(aspect)).atan2(front.max(0.));
+        // Before a vertical ray enters the frustum, broaden continuously to
+        // all azimuths. Look direction then stays well-defined at the pole.
+        let t = (front * 6.).clamp(0., 1.);
         let inner_cos = (half + 12_f64.to_radians()).cos();
         let outer_cos = (half + 45_f64.to_radians()).cos();
         Self {
-            forward: ground(direction).normalize_or_zero(),
+            forward: planar.normalize_or_zero(),
+            omni_gain: if unit == DVec3::ZERO {
+                0.
+            } else {
+                1. - t * t * (3. - 2. * t)
+            },
             outer_cos,
             inv_width: (inner_cos - outer_cos).recip(),
-            focal_factor: 0.5 / (f64::from(fov_y_rad) * 0.5).tan(),
+            focal_factor: 0.5 / tan_v,
             height: 1080,
         }
     }
@@ -77,7 +90,7 @@ impl StreamView {
     // parent cannot hide a forward-facing child at the edge of a turn.
     fn gain(self, delta: DVec2, half: DVec2, distance_sq: f64) -> f64 {
         if self.forward == DVec2::ZERO {
-            return 0.;
+            return self.omni_gain;
         }
         if distance_sq == 0. {
             return 1.;
@@ -89,7 +102,7 @@ impl StreamView {
             dot_max / (delta.abs() + half).length()
         };
         let t = ((align - self.outer_cos) * self.inv_width).clamp(0., 1.);
-        t * t * (3. - 2. * t)
+        self.omni_gain + (1. - self.omni_gain) * t * t * (3. - 2. * t)
     }
 }
 
@@ -370,6 +383,39 @@ mod tests {
     }
     fn lens(direction: DVec3) -> StreamView {
         StreamView::new(direction, 54_f32.to_radians(), 16. / 9.)
+    }
+
+    #[test]
+    fn overhead_view_covers_all_azimuths_without_expanding_simulation() {
+        let sources = StreamSources::camera(DVec3::Y * 86.);
+        for axis in [DVec3::Y, -DVec3::Y, DVec3::new(0.01, -1., 0.)] {
+            let plan = config().plan(sources, lens(axis));
+            for dir in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
+                assert_eq!(plan.target(dir * 5, Unloaded, &[]), LoadedDormant);
+                assert_eq!(plan.target(dir * 8, Unloaded, &[]), ProxyOnly);
+            }
+        }
+        for query in [StreamView::default(), lens(DVec3::ZERO)] {
+            assert_eq!(
+                config()
+                    .plan(sources, query)
+                    .target(IVec3::X * 8, Unloaded, &[]),
+                Unloaded
+            );
+        }
+    }
+
+    #[test]
+    fn pitching_over_a_visible_cell_never_drops_coverage_at_the_pole() {
+        let mut previous = 0.;
+        for i in 0..=900 {
+            let (s, c) = (i as f64 * 0.1).to_radians().sin_cos();
+            let view = lens(DVec3::new(c, -s, 0.));
+            let gain = view.gain(-DVec2::X, DVec2::ZERO, 1.);
+            assert!(gain >= previous && gain - previous < 0.02);
+            previous = gain;
+        }
+        assert_eq!(previous, 1.);
     }
 
     #[test]

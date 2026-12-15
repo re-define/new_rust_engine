@@ -91,12 +91,21 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
     float3 curHdr = max(curSample.rgb, 0.0);
     bool isSky = curSample.a < 0.5;
     float3 resolvedHdr = curHdr;
+    float edgeMemory = 0;
 
     float2 texSize = float2(pc.width, pc.height);
     float2 uv = (float2(tid.xy) + 0.5) / texSize;
 
     if (pc.enable_taa != 0u && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) == 0u) {
         // 3x3 neighborhood stats in UE 5.7 perceptual GCS (`c / (c + 0.17)`)
+        // World samples are shifted by +jitter in the unjittered pixel frame.
+        // Reconstruct the current value at the resolve center before blending.
+        // Reuse the nine taps used for variance and neighborhood bounds.
+        float2 phase = cam.jitter_and_flags.xy * (0.5 * texSize);
+        float3 offsets = float3(-1,0,1);
+        float3 wx = exp2(-6.75 * (offsets + phase.x) * (offsets + phase.x));
+        float3 wy = exp2(-6.75 * (offsets + phase.y) * (offsets + phase.y));
+        float3 filtered = 0;
         float3 m1 = float3(0.0);
         float3 m2 = float3(0.0);
         float3 nbMin = float3(1e6);
@@ -109,6 +118,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
                 int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), int2(pc.width - 1, pc.height - 1));
                 float3 raw = max(gTextures[pc.hdr_slot].Load(int3(q, 0)).rgb, 0.0);
                 float3 s = linearToGCS(raw);
+                filtered += s * wx[dx+1] * wy[dy+1];
                 m1 += s;
                 m2 += s * s;
                 nbMin = min(nbMin, s);
@@ -151,19 +161,29 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
             float3 cmin = min(nbMin, mean - sigma * clampGamma);
             float3 cmax = max(nbMax, mean + sigma * clampGamma);
 
+            // A subpixel line can miss the entire neighborhood during one
+            // Halton phase. Decay a local contrast bound across those misses.
+            // Both surfaces have to be stationary. Moving pixels, invalid
+            // reprojection and camera cuts clear the bound immediately.
+            float previousRange = frac(gTextures[pc.history_slot].Load(int3(tid.xy, 0)).a) * 4;
+            float stillness = 1.0 - smoothstep(0.03,0.4,speed);
+            edgeMemory = max(edgeContrast, 0.716 * previousRange) * stillness;
+            float slack = saturate(previousRange - edgeContrast) * (0.74 * stillness);
+            cmin -= slack;
+            cmax += slack;
             float3 hist = sampleHistoryCatmullRom(pc.history_slot, prevUv, texSize);
             float3 histGcs = linearToGCS(hist);
             float3 clampedHist = clamp(histGcs, cmin, cmax);
-            float3 curGcs = linearToGCS(curHdr);
+            float3 curGcs = filtered / (dot(wx,float3(1)) * dot(wy,float3(1)));
 
-            float baseAlpha = lerp(clamp(cam.jitter_and_flags.z * 0.50, 0.065, 0.14), 0.055, thinRelax);
+            float baseAlpha = lerp(clamp(cam.jitter_and_flags.z * 0.50, 0.065, 0.14), 0.037, max(thinRelax,saturate(edgeMemory*2)));
             float alpha = lerp(baseAlpha, 0.38, saturate(speed * 0.18));
             resolvedHdr = gcsToLinear(lerp(clampedHist, curGcs, alpha));
         }
     }
 
     // Store Post-TAA HDR + sky mask (`0.0` sky, `1.0` scene) into `taa_history_next` for Bloom, Exposure & Tonemap!
-    gStorageImages[pc.out_history_slot][tid.xy] = float4(resolvedHdr, isSky ? 0.0 : 1.0);
+    gStorageImages[pc.out_history_slot][tid.xy] = float4(resolvedHdr, (isSky ? 0.0 : 1.0) + edgeMemory * 0.25);
 }
 
 // =============================================================================

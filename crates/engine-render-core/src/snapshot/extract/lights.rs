@@ -1,12 +1,24 @@
 //! A lamp change never invalidates static mesh columns in the same spatial block.
 use super::*;
+use crate::layout::{GLOBAL_LIGHT_WORDS, MAX_LIGHTS};
+
+fn contribution(light: &GpuLight, relative: Vec3, reach: f32) -> f32 {
+    // Projected solid angle times approximate incident power. Treat a camera
+    // inside the influence as a full footprint and prefer the nearer source.
+    let [r, g, b, power] = light.color_and_power;
+    let d2 = relative.length_squared();
+    let footprint = (reach * reach / (d2 + 1e-3)).min(1.);
+    (r * 0.2126 + g * 0.7152 + b * 0.0722) * power * footprint / (1. + d2)
+}
 
 impl ExtractionCache {
     pub(super) fn project_lights(
         &mut self,
         world: &World,
         camera: &CameraSnapshot,
-    ) -> (Vec<GpuLight>, Vec<EntityId>, u32) {
+        view: &ViewFrustum,
+    ) -> (Vec<GpuLight>, Vec<EntityId>, u32, [u32; 2]) {
+        let mut candidates = 0;
         let mut dir_lights = Vec::new();
         let mut local_lights = Vec::new();
         for (id, light) in world.query::<engine_world::LightComponent>() {
@@ -18,7 +30,17 @@ impl ExtractionCache {
                 .get(&id)
                 .copied()
                 .unwrap_or_else(|| (world.world_position(id).unwrap(), row.transform.rot()));
+            candidates += 1;
             let rel_pos = (world_pos - camera.world_pos).as_vec3();
+            let infinite = light.kind.is_infinite();
+            let reach = light.kind.range()
+                + match light.kind {
+                    LightKind::TubeArea { length, .. } => 0.5 * length,
+                    _ => 0.,
+                };
+            if !infinite && !view.intersects(rel_pos, reach.max(0.1)) {
+                continue;
+            }
             let aim_dir = (rotation * Vec3::NEG_Z).normalize_or_zero();
             let (mut shape_params, range) = match light.kind {
                 LightKind::Directional {
@@ -84,16 +106,36 @@ impl ExtractionCache {
                 ],
                 shape_params,
             };
-            if matches!(light.kind, LightKind::Directional { .. }) {
-                dir_lights.push((row.id, gpu_l, light.casts_shadows));
+            if infinite {
+                let caster =
+                    matches!(light.kind, LightKind::Directional { .. }) && light.casts_shadows;
+                dir_lights.push((row.id, gpu_l, caster));
             } else {
-                local_lights.push((row.id, gpu_l));
+                let keep = if self.retained_lights.contains(&id) {
+                    1.15
+                } else {
+                    1.
+                };
+                local_lights.push((row.id, gpu_l, keep * contribution(&gpu_l, rel_pos, reach)));
             }
         }
-        // Stable light indices across archetype moves, independent of component page order.
-        dir_lights.sort_unstable_by_key(|(id, ..)| id.to_u64());
-        local_lights.sort_unstable_by_key(|(id, _)| id.to_u64());
-
+        let visible = dir_lights.len() + local_lights.len();
+        // The grid header has a separate capacity. Prioritize shadow casters
+        // before reserving the remaining slots for local lamps.
+        dir_lights.sort_unstable_by_key(|(id, _, caster)| (!caster, id.to_u64()));
+        dir_lights.truncate((GLOBAL_LIGHT_WORDS - 1) as usize);
+        let budget = MAX_LIGHTS as usize - dir_lights.len();
+        if local_lights.len() > budget {
+            local_lights.select_nth_unstable_by(budget, |a, b| {
+                b.2.total_cmp(&a.2)
+                    .then_with(|| a.0.to_u64().cmp(&b.0.to_u64()))
+            });
+            local_lights.truncate(budget);
+        }
+        // Only membership uses importance. Stable output order preserves
+        // temporal proposal indices when two lamps exchange rank.
+        local_lights.sort_unstable_by_key(|(id, ..)| id.to_u64());
+        self.retained_lights.clear();
         let mut primary_shadow_light_idx = u32::MAX;
         let count = dir_lights.len() + local_lights.len();
         let mut lights = reuse_vec(std::mem::take(&mut self.spare.lights), count);
@@ -105,11 +147,17 @@ impl ExtractionCache {
             }
             lights.push(gpu_l);
         }
-        for (id, light) in local_lights {
+        for (id, light, _) in local_lights {
+            self.retained_lights.insert(id);
             light_entities.push(id);
             lights.push(light);
         }
 
-        (lights, light_entities, primary_shadow_light_idx)
+        (
+            lights,
+            light_entities,
+            primary_shadow_light_idx,
+            [candidates, (visible - count) as u32],
+        )
     }
 }

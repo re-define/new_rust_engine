@@ -8,6 +8,7 @@ mod requests;
 #[cfg(test)]
 mod tests;
 
+use crate::layout::GEOM_ROOT_BANK_PAGES;
 use crate::paging::{PageBudgets, PageLru};
 use anyhow::Result;
 use ash::vk;
@@ -27,6 +28,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub(crate) const GEOM_ROOT_BANKS: usize = 16;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GeomStreamStats {
     pub root_pages_resident: u32,
@@ -36,7 +39,10 @@ pub struct GeomStreamStats {
     pub pages_uploaded_this_frame: u32,
     pub pages_evicted_this_frame: u32,
     pub total_pages_streamed_in: u64,
+    /// Resident slots reclaimed due to physical pool pressure.
     pub total_pages_evicted: u64,
+    /// Slots released because their owning asset was retired or reimported.
+    pub total_pages_retired: u64,
     pub feedback_requests: u32,
     pub prefetched_pages: u32,
     pub shadow_requests: u32,
@@ -220,8 +226,8 @@ impl ReadyStreamingPage {
 pub struct GeometryStreamingSystem {
     device: Arc<VulkanDevice>,
     io: IoLane,
-    /// `GpuOnly` 64 KiB pinned Root Geometry Page Pool (`MAX_ROOT_PAGES × 64 KiB = 32 MiB`).
-    pub root_pool_buf: GpuBuffer,
+    /// Append-only slabs preserve every published physical slot and BDA.
+    root_banks: Vec<GpuBuffer>,
     /// `GpuOnly` 128 KiB on-demand Streaming Geometry Page Pool (`MAX_STREAMING_PAGES × 128 KiB = 256 MiB`,
     /// matching the scale of UE `r.Nanite.Streaming.StreamingPoolSize`).
     pub stream_pool_buf: GpuBuffer,
@@ -264,7 +270,9 @@ impl GeometryStreamingSystem {
                 frame.buffer(buf.handle, site, false)?;
             }
         }
-        frame.buffer(self.root_pool_buf.handle, site, false)?;
+        for bank in &self.root_banks {
+            frame.buffer(bank.handle, site, false)?;
+        }
         frame.buffer(self.stream_pool_buf.handle, site, false)
     }
 
@@ -273,7 +281,7 @@ impl GeometryStreamingSystem {
     // CPU hints may fill free slots but must yield to either GPU view.
     const PREFETCH_PRIORITY: u16 = 0;
     const MAIN_PRIORITY: u16 = 1 << 15;
-    pub const MAX_ROOT_PAGES: u32 = 512;
+    pub const MAX_ROOT_PAGES: u32 = GEOM_ROOT_BANK_PAGES * GEOM_ROOT_BANKS as u32;
     pub const MAX_STREAMING_PAGES: u32 = crate::layout::GEOM_MAX_STREAM_PAGES;
     pub const MAX_REGISTERED_ASSETS: usize = 4_096;
     /// Per-frame GPU keep-alive bitmask, one bit per physical slot.
@@ -286,17 +294,8 @@ impl GeometryStreamingSystem {
 
     pub fn new(device: Arc<VulkanDevice>, pool: &IoPool) -> Result<Self> {
         let io = pool.lane("GeometryPage", Self::MAX_PENDING_PAGES as usize, 32 << 20);
-        let root_bytes = (Self::MAX_ROOT_PAGES as u64) * (ROOT_PAGE_BYTES as u64);
         let stream_bytes = (Self::MAX_STREAMING_PAGES as u64) * (STREAMING_PAGE_BYTES as u64);
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-        let root_pool_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::GeometryPool,
-            "GeomRootPagePool_64KiB_GpuOnly",
-            root_bytes,
-            usage,
-            MemoryLocation::GpuOnly,
-        )?;
         let stream_pool_buf = GpuBuffer::new(
             Arc::clone(&device),
             MemoryClass::GeometryPool,
@@ -305,10 +304,6 @@ impl GeometryStreamingSystem {
             usage,
             MemoryLocation::GpuOnly,
         )?;
-        let mut free_root_slots = Vec::with_capacity(Self::MAX_ROOT_PAGES as usize);
-        for s in (0..Self::MAX_ROOT_PAGES).rev() {
-            free_root_slots.push(s);
-        }
         let mut free_stream_slots = Vec::with_capacity(Self::MAX_STREAMING_PAGES as usize);
         for s in (0..Self::MAX_STREAMING_PAGES).rev() {
             free_stream_slots.push(s);
@@ -319,9 +314,9 @@ impl GeometryStreamingSystem {
         Ok(Self {
             device,
             io,
-            root_pool_buf,
+            root_banks: Vec::new(),
             stream_pool_buf,
-            free_root_slots,
+            free_root_slots: Vec::new(),
             free_stream_slots,
             resident_stream,
             lru: PageLru::default(),
@@ -338,16 +333,38 @@ impl GeometryStreamingSystem {
             frame_id: 0,
             frame_counter: 0,
             stats: GeomStreamStats {
-                root_pages_capacity: Self::MAX_ROOT_PAGES,
                 stream_pages_capacity: Self::MAX_STREAMING_PAGES,
                 ..Default::default()
             },
         })
     }
 
-    #[inline]
-    pub fn root_pool_bda(&self) -> u64 {
-        self.root_pool_buf.device_address
+    fn reserve_roots(&mut self, count: usize) -> Result<bool> {
+        let occupied = self.stats.root_pages_capacity as usize - self.free_root_slots.len();
+        if occupied + count > Self::MAX_ROOT_PAGES as usize {
+            return Ok(false);
+        }
+        // Grow in 32 MiB steps. Existing frames keep their bank table, even
+        // if the next view registers enough meshes to add several banks.
+        while self.free_root_slots.len() < count {
+            let first = self.stats.root_pages_capacity;
+            let end = first + GEOM_ROOT_BANK_PAGES;
+            self.root_banks.push(GpuBuffer::new(
+                Arc::clone(&self.device),
+                MemoryClass::GeometryPool,
+                &format!("GeomRootPagePool_{}", self.root_banks.len()),
+                u64::from(GEOM_ROOT_BANK_PAGES) * ROOT_PAGE_BYTES as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+            )?);
+            self.free_root_slots.extend((first..end).rev());
+            self.stats.root_pages_capacity = end;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn root_addresses(&self) -> [u64; GEOM_ROOT_BANKS] {
+        std::array::from_fn(|i| self.root_banks.get(i).map_or(0, |b| b.device_address))
     }
 
     #[inline]
@@ -366,7 +383,11 @@ impl GeometryStreamingSystem {
             return Ok(None);
         }
         let nr = meta.num_root_pages as usize;
-        if nr == 0 || self.free_root_slots.len() < nr {
+        anyhow::ensure!(
+            meta.root_pages.len() == nr && meta.page_states.len() >= nr,
+            "Invalid root metadata for {mesh_name}"
+        );
+        if nr == 0 || !self.reserve_roots(nr)? {
             return Ok(None);
         }
         let reuse = self.free_asset_ids.last().copied();
@@ -538,7 +559,7 @@ impl GeometryStreamingSystem {
                 .remove(slot, page.lod_level.into(), page.last_used_timeline);
             self.pending_parents.remove(&slot);
             self.free_stream_slots.push(slot);
-            self.stats.total_pages_evicted += 1;
+            self.stats.total_pages_retired += 1;
         }
         self.stats.total_streamable_bytes -= asset.page_states[asset.num_root_pages as usize..]
             .iter()

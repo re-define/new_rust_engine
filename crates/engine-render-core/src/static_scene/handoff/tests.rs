@@ -51,13 +51,16 @@ impl View {
         ids: &[u32],
         input: FrameInput,
     ) -> Option<Box<Overlap>> {
+        self.frame(pages, ids, input).overlap
+    }
+    fn frame(&mut self, pages: &[Arc<StaticPage>], ids: &[u32], input: FrameInput) -> StaticFrame {
         let mut frame = StaticFrame {
             pages: ids.iter().map(|&id| pages[id as usize].clone()).collect(),
             ..Default::default()
         };
         self.history
-            .advance(pages, &mut frame, self.time.advance(input));
-        frame.overlap
+            .advance(pages, &mut frame, self.time.advance(input), |_| true);
+        frame
     }
 }
 
@@ -84,6 +87,10 @@ fn merge_reverse_and_converge_even_when_game_time_is_frozen() {
     let first = check_masks(&draw(&mut view, &[6]).unwrap(), 1, 3);
     let second = check_masks(&draw(&mut view, &[6]).unwrap(), 1, 3);
     assert!(second > first);
+    let same_view = view
+        .draw(&pages, &[6], FrameInput::interactive(0., 0.))
+        .unwrap();
+    assert_eq!(check_masks(&same_view, 1, 3), second);
     assert_eq!(
         check_masks(&draw(&mut view, &[2, 4, 3]).unwrap(), 3, 1),
         first
@@ -144,4 +151,48 @@ fn high_frame_rates_cannot_round_a_new_transition_to_completion() {
         assert!(view.draw(&pages, &[6], tick).is_some());
     }
     assert!(view.draw(&pages, &[6], tick).is_none());
+}
+
+#[test]
+fn boundary_reverses_without_restarting_and_releases_the_last_page() {
+    let mut view = View::default();
+    let pages = directory();
+    let mut draw = |ids: &[u32]| view.frame(&pages, ids, FrameInput::BENCHMARK).boundary;
+    assert!(draw(&[0]).is_none());
+    let a = draw(&[0, 1]).unwrap();
+    assert_eq!(a.incoming.len(), 1);
+    assert_eq!(a.incoming[0].0, 1);
+    assert!(a.outgoing.is_empty());
+    assert!(!a.paired);
+    let b = draw(&[1, 0]).unwrap();
+    assert!(b.incoming[0].1 > a.incoming[0].1);
+    let reverse = draw(&[0]).unwrap();
+    assert_eq!(reverse.outgoing[0].0.id, 1);
+    assert_eq!(reverse.outgoing[0].1, a.incoming[0].1);
+    assert!(draw(&[0]).is_none());
+    for _ in 0..8 {
+        assert_eq!(draw(&[]).unwrap().outgoing[0].0.id, 0);
+    }
+    assert!(draw(&[]).is_none());
+}
+
+#[test]
+fn single_sided_fades_never_compete_with_a_replacement_or_a_camera_cut() {
+    let mut view = View::default();
+    let pages = directory();
+    let tick = FrameInput::WARMUP;
+    view.frame(&pages, &[0, 1], tick);
+    assert!(view.frame(&pages, &[0, 1, 5], tick).boundary.is_some());
+    let split = view.frame(&pages, &[0, 1, 2, 3], tick);
+    assert!(split.boundary.is_none());
+    assert!(split.overlap.as_ref().unwrap().paired);
+    check_masks(&split.overlap.unwrap(), 2, 1);
+    let gap = view.frame(&pages, &[0, 1], tick);
+    assert!(gap.overlap.is_none());
+    assert_eq!(gap.boundary.unwrap().outgoing.len(), 2);
+    let back = view.frame(&pages, &[4, 5], tick);
+    assert!(back.boundary.unwrap().outgoing.is_empty());
+    let cut = view.frame(&pages, &[0], tick.with_camera_cut());
+    assert!(cut.overlap.is_none() && cut.boundary.is_none());
+    assert!(view.frame(&pages, &[6], tick).boundary.is_none());
 }

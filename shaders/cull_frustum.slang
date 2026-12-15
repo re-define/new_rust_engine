@@ -25,6 +25,8 @@ void appendDraw(uint64_t draws, uint64_t visible, GpuDrawInstance inst, uint idx
     uint slot;
     uint2 draw = indexedDraw(pc.draw_groups_bda, inst);
     InterlockedAdd(cmds[draw.x].instance_count, 1u, slot);
+    // Count each indirect instance once. Vis64 segments do not repeat the draw.
+    InterlockedAdd(((uint*)pc.stats_bda)[FB_INDEXED_TRIS], cmds[draw.x].index_count / 3u);
     uint segments = 1u + (cmds[draw.x].index_count - 1u) / (3u << VIS_INDEXED_PRIM_BITS);
     uint first = draw.y + slot * segments;
     for (uint s=0u; s<segments; ++s)

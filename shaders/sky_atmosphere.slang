@@ -264,6 +264,18 @@ void integrateAtmosphereSegment(
 }
 
 // =============================================================================
+// Integrate one sky ray up to the ground or the top of the atmosphere.
+float3 skyRay(float3 origin, float2 azimuth, float elevation, float3 sunDir, float3 moonDir) {
+    float2 flat = azimuth * cos(elevation);
+    float3 dir = float3(flat.x, sin(elevation), flat.y);
+    float ground = raySphereIntersectNearest(origin, dir, ATMO_R_BOTTOM);
+    bool hit = ground > 0.;
+    float end = hit ? ground : max(raySphereIntersectNearest(origin, dir, ATMO_R_TOP), 1.);
+    float3 scatter, trans;
+    integrateAtmosphereSegment(origin, dir, end, sunDir, moonDir, 24, hit, scatter, trans);
+    return scatter;
+}
+
 // 3. SkyView LUT (192 × 108, Hillaire 2020 non-linear horizon elevation mapping!)
 // =============================================================================
 [shader("compute")]
@@ -279,21 +291,33 @@ void cs_skyview(uint3 tid : SV_DispatchThreadID) {
         ? -pow(1.0 - 2.0 * uv.y, 2.0)
         :  pow(2.0 * uv.y - 1.0, 2.0);
     float elev = v_signed * 1.5707963;
-    float cos_e = cos(elev);
-    float3 rd = float3(cos_e * cos(azimuth), sin(elev), cos_e * sin(azimuth));
-
+    float2 az = float2(cos(azimuth), sin(azimuth));
     float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
     float3 ro = float3(0.0, ATMO_R_BOTTOM + cam_h_km, 0.0);
     float3 sun_dir = normalize(cam.sun_dir_and_hour.xyz);
     float3 moon_dir = normalize(cam.moon_dir_and_wind.xyz);
 
-    float t_ground = raySphereIntersectNearest(ro, rd, ATMO_R_BOTTOM);
-    float t_top = raySphereIntersectNearest(ro, rd, ATMO_R_TOP);
-    bool hit_g = (t_ground > 0.0);
-    float t_max = hit_g ? t_ground : max(t_top, 1.0);
-
-    float3 scatter, trans;
-    integrateAtmosphereSegment(ro, rd, t_max, sun_dir, moon_dir, 24, hit_g, scatter, trans);
+    // At grazing incidence the endpoint can jump from a few kilometres of
+    // ground fog to the entire atmosphere. Resolve a smooth optical transition
+    // in the LUT so the sky, probes and geometry see the same horizon.
+    float dip = -acos(ATMO_R_BOTTOM / ro.y);
+    float width = 0.074;
+    float3 scatter;
+    if (abs(elev - dip) < width) {
+        float3 below = skyRay(ro, az, dip - width, sun_dir, moon_dir);
+        float3 above = skyRay(ro, az, dip + width, sun_dir, moon_dir);
+        scatter = lerp(below, above, smoothstep(dip-width, dip+width, elev));
+    } else {
+        scatter = skyRay(ro, az, elev, sun_dir, moon_dir);
+    }
+    if (pc.atmosphere_bda != 0) {
+        GpuAtmosphereParams atmo = *(GpuAtmosphereParams*)pc.atmosphere_bda;
+        float glow = atmo.horizon_haze.w * (1. - smoothstep(-0.14, 0.08, sun_dir.y));
+        // Diffuse light scattered upwards by a populated horizon. This is part
+        // of the sky radiance, also seen by probes and distant surfaces.
+        float grazing = exp2(-5.5 * abs(sin(elev) + 0.07));
+        scatter += glow * grazing * atmo.fog_albedo_and_aerial.rgb;
+    }
     gStorageImages[pc.out_slot_u][tid.xy] = float4(scatter, 1.0);
 }
 

@@ -80,10 +80,36 @@ pub struct ExtractionCache {
     current_models: FrameColumn<(DVec3, Mat4)>,
     previous_models: FrameColumn<(DVec3, Mat4)>,
     affected: HashSet<BlockId>,
+    retained_lights: HashSet<EntityId>,
     pub render_world: RenderWorld,
     pub reused_items: usize,
     /// Interpolated visual poses never feed back into simulation or movement.
     pub display: FrameColumn<(DVec3, glam::Quat)>,
+}
+
+/// Conservative sphere test in the unjittered camera frame. A light or page
+/// whose center is behind the camera can still intersect visible surfaces.
+struct ViewFrustum {
+    view: Mat4,
+    tangent: glam::Vec2,
+    plane_norm: glam::Vec2,
+}
+impl ViewFrustum {
+    fn new(cam: &CameraSnapshot) -> Self {
+        let tangent = glam::Vec2::new(cam.aspect.max(0.1), 1.) * (cam.fov_y_rad * 0.5).tan();
+        Self {
+            view: cam.view_matrix(),
+            tangent,
+            plane_norm: (tangent * tangent + glam::Vec2::ONE).map(f32::sqrt),
+        }
+    }
+    fn intersects(&self, relative: Vec3, radius: f32) -> bool {
+        let p = self.view.transform_point3(relative);
+        p.z <= radius
+            && (p.truncate().abs() + self.tangent * p.z)
+                .cmple(radius * self.plane_norm)
+                .all()
+    }
 }
 
 impl ExtractionCache {
@@ -145,6 +171,7 @@ impl ExtractionCache {
         {
             self.previous_models.clear();
             self.handoffs = Default::default();
+            self.retained_lights.clear();
         }
         render.prepare(world, assets, (foliage_skin_base, prev_foliage_skin_base));
         self.reused_items = 0;
@@ -361,8 +388,9 @@ impl ExtractionCache {
             })
             .sum();
 
-        let (lights, light_entities, primary_shadow_light_idx) =
-            self.project_lights(world, &camera);
+        let frustum = ViewFrustum::new(&camera);
+        let (lights, light_entities, primary_shadow_light_idx, light_load) =
+            self.project_lights(world, &camera, &frustum);
         let mut static_frame = crate::static_scene::StaticFrame::snapshot(
             world,
             foliage_skin_base,
@@ -370,7 +398,11 @@ impl ExtractionCache {
         );
         if let Some(scene) = world.resource::<crate::static_scene::StaticScene>() {
             self.handoffs
-                .advance(scene.pages(), &mut static_frame, time);
+                .advance(scene.pages(), &mut static_frame, time, |page| {
+                    // Only budget edge fades for potentially visible pages.
+                    // A small pad covers raster jitter and wind displacement.
+                    frustum.intersects((page.center - camera.world_pos).as_vec3(), page.radius + 2.)
+                });
         } else {
             self.handoffs = Default::default();
         }
@@ -385,6 +417,7 @@ impl ExtractionCache {
                 batches,
                 lights,
                 light_entities,
+                light_load,
                 primary_shadow_light_idx,
                 skin_matrices,
             },

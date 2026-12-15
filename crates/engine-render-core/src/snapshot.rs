@@ -28,7 +28,7 @@ pub use crate::layout::draw_flags::{
     INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_INDEX_U16,
 };
 
-/// 64-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
+/// 80-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuAtmosphereParams {
@@ -40,8 +40,11 @@ pub struct GpuAtmosphereParams {
     pub mist_band_params: [f32; 4],
     /// x: mist_density, y: ground_altitude_km, z: enable_fog (>0.5), w: hg_g
     pub mist_density_and_globals: [f32; 4],
+    /// Horizontal visibility start/end in metres, extra visibility aloft,
+    /// and night airglow radiance. A zero interval disables the effect.
+    pub horizon_haze: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuAtmosphereParams>() == 64);
+const _: () = assert!(std::mem::size_of::<GpuAtmosphereParams>() == 80);
 
 impl Default for GpuAtmosphereParams {
     fn default() -> Self {
@@ -50,6 +53,7 @@ impl Default for GpuAtmosphereParams {
             fog_albedo_and_aerial: [0.75, 0.84, 0.92, 0.36],
             mist_band_params: [0.0, 1.0, 0.0, 1.0],
             mist_density_and_globals: [0.0, 0.18, 1.0, 0.62],
+            horizon_haze: [0.; 4],
         }
     }
 }
@@ -112,8 +116,8 @@ pub struct GpuCamera {
     /// Explicit index into `lights[]` for the primary shadow-casting light (`u32::MAX` = none).
     pub primary_shadow_light_idx: u32,
     pub camera_flags: u32,
-    /// P2 Real Paged Virtual Geometry Physical Pools (`GpuOnly` 64 KiB Root / 128 KiB Streaming) + Feedback!
-    pub geom_root_pool_bda: u64,
+    /// Pointer to the immutable address table following this header.
+    pub geom_root_table_bda: u64,
     pub geom_stream_pool_bda: u64,
     pub feedback_mask: u32,
     pub shadow_streaming: u32,
@@ -128,6 +132,13 @@ pub struct GpuCamera {
     pub cull_limits: [f32; 4],
 }
 const _: () = assert!(std::mem::size_of::<GpuCamera>() == 784);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub(crate) struct CameraPacket {
+    pub camera: GpuCamera,
+    pub root_addresses: [u64; crate::geometry_streaming::GEOM_ROOT_BANKS],
+}
 
 /// Cache-line aligned 64-byte physical light shared by all light kinds.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -512,6 +523,8 @@ pub struct RenderScene {
     instance_count: usize,
     pub lights: Vec<GpuLight>,
     pub light_entities: Vec<EntityId>,
+    /// Resident candidates and number rejected by the finite GPU light budget.
+    pub light_load: [u32; 2],
     pub primary_shadow_light_idx: u32,
     pub skin_matrices: Vec<Mat4>,
 }

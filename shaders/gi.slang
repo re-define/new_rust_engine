@@ -254,6 +254,18 @@ float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 curre
     int2 base = int2(floor(prevPixel));
     float2 f = frac(prevPixel);
     float tolerance = max(0.01, motion.z*0.003 + probeWidth(cam,motion.z)*0.20);
+    // A fractional shift on a grazing plane can move the nearest depth tap
+    // by many times the pixel footprint. Test the plane through the expected
+    // previous hit instead of comparing two unrelated ray lengths. The first
+    // two rows of the unjittered perspective transform are the signed view
+    // axes scaled by focal length. Only ray differences are needed here.
+    float3 rowX = cam.prev_view_proj[0].xyz;
+    float3 rowY = cam.prev_view_proj[1].xyz;
+    float2 slope = float2(dot(n,rowX),dot(n,rowY)) /
+                   max(float2(dot(rowX,rowX),dot(rowY,rowY)),1e-6);
+    float2 prevNdc = (prevPixel+0.5)*2.0/extent-1.0+prevJitter;
+    float planeRay = dot(n,cam.prev_view_proj[3].xyz) + dot(slope,prevNdc);
+    float2 derivative = slope*2.0/extent;
     float4 sum = 0;
     float weight = 0, frames = 0;
     [unroll] for (int i=0; i<4; ++i) {
@@ -263,9 +275,12 @@ float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 curre
         uint4 data = ((uint4*)pc.prev_pixels)[tap.x+tap.y*extent.x];
         uint count = data.z>>27;
         if (count == 0 || ((data.z>>16)&2047u)+1u != uint(motion.w)) continue;
-        float dz = abs(unpackPair(data.z).x-motion.z);
+        float z = unpackPair(data.z).x;
+        float dz = z-motion.z;
+        float planeError = dz*planeRay + z*dot(derivative,float2(offset)-f);
         float cosine = dot(octDecode(unpackPair(data.w)),n);
-        if (dz > tolerance || cosine < 0.80) continue;
+        if (cosine < 0.80 || abs(dz) > max(tolerance,0.1*motion.z)
+            || abs(planeError) > tolerance) continue;
         float2 tent = 1-abs(f-float2(offset));
         float w = tent.x*tent.y * saturate(5*(cosine-0.80));
         sum += float4(unpackPair(data.x),unpackPair(data.y))*w;

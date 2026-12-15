@@ -1,15 +1,10 @@
 use super::*;
+use crate::test_motion::bank;
 use crate::{MotionBank, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, evaluate_pose_jobs};
 use engine_assets::SkeletonAsset;
 use engine_core::EntityId;
 use engine_jobs::WorkerPool;
 use glam::{DVec3, Mat4, Quat};
-use std::path::Path;
-
-fn bank() -> MotionBank {
-    MotionBank::load_from_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion"))
-        .unwrap()
-}
 
 fn actor(bank: &MotionBank, id: u32) -> UafInstance {
     let mut inst = UafInstance::new(EntityId::new(id, 1), bank.bone_names.len(), 0., false);

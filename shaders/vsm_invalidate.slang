@@ -84,7 +84,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
     for (uint l = 0u; l < VSM_LEVELS; ++l) {
-        uint64_t coverage = vsmCoverage(f, l, xy, r);
+        uint64_t coverage = vsmCoverage(f, l, xy, r.xx);
         for (uint part = 0u; part < 2u; ++part) {
             uint bits = uint(coverage >> (32u * part));
             if (bits == 0u) continue;

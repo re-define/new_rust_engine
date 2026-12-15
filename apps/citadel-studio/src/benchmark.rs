@@ -148,7 +148,9 @@ pub(super) fn run_benchmark(
     let mut sum_rt = 0.0f64;
     let mut sum_rhi = 0.0f64;
     let mut sum_gpu_wait = 0.0f64;
-    let mut sum_tris = 0u64;
+    let mut clustered_candidates = 0u64;
+    let mut indexed_candidates = 0u64;
+    let mut indexed_main = 0u64;
     let mut sum_contacts = 0u64;
     let mut sum_migrations = 0u64;
     let mut sum_chunks_loaded = 0u64;
@@ -168,6 +170,8 @@ pub(super) fn run_benchmark(
     let mut sum_bvh_hiz_culled = 0u64;
     let mut sum_instances = 0u64;
     let mut blocks = [0u64; 11];
+    let mut light_sum = [0u64; 3];
+    let mut peak_lights = [0u32; 3];
     let mut peak_traditional = 0;
     let mut sum_dirty_patches = 0u64;
     let mut sum_voxel_bricks = 0u64;
@@ -182,6 +186,9 @@ pub(super) fn run_benchmark(
     let mut sum_sh_far_cl = 0u64;
     let mut sum_shadow_bricks = 0u64;
     let mut traversal = traversal_counters(Default::default()).map(|(name, _)| (name, 0u64));
+    let mut dag_peaks = [[0u32; 2]; 6];
+    let mut dag_overflow_frames = 0u32;
+    let mut dag_worst_overflow = 0u32;
     let mut shadow_peaks = [0u32; 4];
     let mut shadow_drops = [0u64; 4];
     let mut overflow_frames = 0u32;
@@ -190,6 +197,9 @@ pub(super) fn run_benchmark(
     let mut shadow_installs = 0u64;
     let mut probe_failures = 0u64;
     let mut vt_probe_failures = 0u64;
+    let mut peak_bias = 0.0_f32;
+    let mut page_peaks = [0u32; 8];
+    let mut page_sums = [0u64; 8];
     let mut sum_mat_pixels = 0u64;
     let mut sum_bin_pixels = [0u64; 6];
     // Feed the same render result to all consumers. With one outstanding
@@ -210,8 +220,10 @@ pub(super) fn run_benchmark(
         sum_rt += metrics.rt_ms as f64;
         sum_rhi += metrics.rhi.last_submit_ms as f64;
         sum_gpu_wait += metrics.gpu_wait_ms as f64;
-        sum_tris += metrics.triangles_drawn;
         let gs = metrics.gpu_stream;
+        clustered_candidates += gs.candidate_triangles.clustered;
+        indexed_candidates += gs.candidate_triangles.indexed;
+        indexed_main += u64::from(gs.effective_indexed_tris_main);
         sum_frustum_vis += gs.frustum_visible as u64;
         sum_hiz_culled += gs.hiz_culled_pass1 as u64;
         sum_hiz_recovered += gs.hiz_recovered_pass2 as u64;
@@ -229,6 +241,10 @@ pub(super) fn run_benchmark(
         sum_soft_tri_cl += gs.soft_tri_clusters_rendered as u64;
         sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
         sum_instances += u64::from(gs.gpu_scene_instances);
+        for (i, v) in gs.lights.into_iter().enumerate() {
+            light_sum[i] += u64::from(v);
+            peak_lights[i] = peak_lights[i].max(v);
+        }
         let b = gs.static_blocks;
         for (total, v) in blocks.iter_mut().zip([
             b.pages,
@@ -258,6 +274,13 @@ pub(super) fn run_benchmark(
         sum_sh_near_cl += gs.shadow_near_clusters as u64;
         sum_sh_far_cl += gs.shadow_far_clusters as u64;
         sum_shadow_bricks += gs.shadow_bricks as u64;
+        for (peak, load) in dag_peaks.iter_mut().zip(gs.traversal.queue_demand) {
+            for (high, current) in peak.iter_mut().zip(load) {
+                *high = (*high).max(current);
+            }
+        }
+        dag_overflow_frames += u32::from(gs.traversal.overflow != 0);
+        dag_worst_overflow = dag_worst_overflow.max(gs.traversal.overflow);
         for i in 0..4 {
             shadow_peaks[i] = shadow_peaks[i].max(gs.shadow_jobs[i]);
             shadow_drops[i] += u64::from(gs.shadow_jobs_dropped[i]);
@@ -267,6 +290,21 @@ pub(super) fn run_benchmark(
         shadow_installs += u64::from(gs.geom_shadow_installs);
         probe_failures += u64::from(gs.geom_feedback_probe_failures);
         vt_probe_failures += u64::from(gs.svt_feedback_probe_failures);
+        peak_bias = peak_bias.max(gs.svt_residency_mip_bias);
+        let demand = [
+            gs.geom_feedback_requests,
+            gs.geom_pages_uploaded_this_frame,
+            gs.geom_io_pending,
+            gs.svt_feedback_requests,
+            gs.svt_tiles_uploaded_this_frame,
+            gs.svt_tiles_resident,
+            gs.svt_cache_misses,
+            gs.svt_tiles_evicted,
+        ];
+        for ((sum, peak), count) in page_sums.iter_mut().zip(&mut page_peaks).zip(demand) {
+            *sum += u64::from(count);
+            *peak = (*peak).max(count);
+        }
         overflow_frames += u32::from(gs.shadow_retried);
         sum_mat_pixels += gs.material_pixels_binned as u64;
         for (sum, count) in sum_bin_pixels.iter_mut().zip(gs.material_bin_pixels) {
@@ -461,6 +499,16 @@ pub(super) fn run_benchmark(
         "UAF             : {:.1} graph evaluations/frame | {animation_events} notifies",
         poses as f64 / n
     );
+    print!("NDAG queue peaks [main,retest]");
+    for (label, pair) in [
+        "nodes", "ranges", "hw_tri", "sw_tri", "hw_brick", "sw_brick",
+    ]
+    .into_iter()
+    .zip(dag_peaks)
+    {
+        print!(" {label}={pair:?}");
+    }
+    println!(" overflow_frames={dag_overflow_frames} worst={dag_worst_overflow}");
     print!("NDAG totals    ");
     for (name, counter) in traversal {
         print!(" {name}={counter}");
@@ -545,7 +593,6 @@ pub(super) fn run_benchmark(
     let avg_rt = sum_rt / n;
     let avg_rhi = sum_rhi / n;
     let avg_gpu_wait = sum_gpu_wait / n;
-    let avg_tris = sum_tris as f64 / n;
     let net_hiz_culled = sum_hiz_culled.saturating_sub(sum_hiz_recovered);
     let hiz_cull_pct = if sum_frustum_vis > 0 {
         (net_hiz_culled as f64 * 100.0) / sum_frustum_vis as f64
@@ -587,9 +634,16 @@ pub(super) fn run_benchmark(
         last_rdg.transient_heap_saved_bytes as f64 / (1024.0 * 1024.0),
     );
     println!(
-        "Geometry Load   : {:.2}M tris/frame (main pass) | {:.2}M tris/frame (main + shadow)",
-        avg_tris / 1e6,
-        avg_tris * 2.0 / 1e6
+        "GPU candidates  : {:.3}M tris/f after HLOD (NDAG {:.3}M + indexed {:.3}M)",
+        (clustered_candidates + indexed_candidates) as f64 / n / 1e6,
+        clustered_candidates as f64 / n / 1e6,
+        indexed_candidates as f64 / n / 1e6
+    );
+    println!(
+        "Main submitted  : {:.3}M tris/f (NDAG {:.3}M + indexed {:.3}M), voxel bricks counted separately",
+        (sum_eff_tris_main + indexed_main) as f64 / n / 1e6,
+        sum_eff_tris_main as f64 / n / 1e6,
+        indexed_main as f64 / n / 1e6
     );
     println!(
         "Two-Pass Hi-Z   : FrustumVis {:.0}/f | Pass1 Culled {:.0}/f | Pass2 Recovered {:.0}/f | Net Occluded {:.1}%",
@@ -639,6 +693,10 @@ pub(super) fn run_benchmark(
         sum_voxel_bricks as f64 / n,
         sum_soft_bricks as f64 / n,
         sw_early_z_pct,
+    );
+    let [resident, selected, rejected] = light_sum.map(|v| v as f64 / n);
+    println!(
+        "Light selection   resident {resident:.1}/f, submitted {selected:.1}/f, over budget {rejected:.1}/f | peaks {peak_lights:?}"
     );
     let [
         pages,
@@ -704,12 +762,18 @@ pub(super) fn run_benchmark(
         last_skel_foliage, last_stream.assembly_instances_active, last_stream.assembly_parts_shared,
     );
     println!(
-        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (up {}/f, hits {}, reqs {}/f, mipBias {:.2}) | NDAG v10 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, evicted {}, reqs {}/f, ioPend {}, VRAM {:.1}/{:.1} MiB)",
+        "Page activity   [NDAG requests, uploads, pending, VT requests, uploads, resident, misses, evictions] mean={:.2?} peak={page_peaks:?} peakMipBias={peak_bias:.3}",
+        page_sums.map(|sum| sum as f64 / n)
+    );
+    let pool_bytes = u64::from(last_stream.geom_root_pages_capacity)
+        * engine_assets::ROOT_PAGE_BYTES as u64
+        + u64::from(last_stream.geom_stream_pages_capacity)
+            * engine_assets::STREAMING_PAGE_BYTES as u64;
+    println!(
+        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (hits {}, mipBias {:.2}) | NDAG v10 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, retired {}, evicted {}, ioPend {}, VRAM slots {:.1}/{:.1} MiB, stream payload {:.1} MiB)",
         last_stream.svt_tiles_resident,
         last_stream.svt_tiles_capacity,
-        last_stream.svt_tiles_uploaded_this_frame,
         last_stream.svt_cache_hits,
-        last_stream.svt_feedback_requests,
         last_stream.svt_residency_mip_bias,
         last_stream.geom_root_pages_resident,
         last_stream.geom_root_pages_capacity,
@@ -717,13 +781,12 @@ pub(super) fn run_benchmark(
         last_stream.geom_stream_pages_capacity,
         last_stream.geom_active_used_pages,
         last_stream.geom_total_pages_streamed,
+        last_stream.geom_total_pages_retired,
         last_stream.geom_total_pages_evicted,
-        last_stream.geom_feedback_requests,
         last_stream.geom_io_pending,
         last_stream.geom_resident_vram_bytes as f64 / (1024.0 * 1024.0),
-        (last_stream.geom_total_streamable_bytes as f64
-            + (last_stream.geom_root_pages_resident as f64) * 65536.0)
-            / (1024.0 * 1024.0),
+        pool_bytes as f64 / (1024.0 * 1024.0),
+        last_stream.geom_total_streamable_bytes as f64 / (1024.0 * 1024.0),
     );
     println!(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",

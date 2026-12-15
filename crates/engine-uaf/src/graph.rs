@@ -201,9 +201,19 @@ impl AnimationGraph {
         let rules: Rules = if path.exists() {
             serde_json::from_slice(&fs::read(path)?)?
         } else {
-            serde_json::from_str(include_str!(
-                "../../../assets/motion/pose-graphs/locomotion.json"
-            ))?
+            use AnimState::*;
+            Rules {
+                priority: [
+                    Vault, Mantle, Slide, Dash, Land, DoubleJump, Jump, Fall, Run, Walk, Idle,
+                ],
+                walk_threshold: 0.12,
+                run_threshold: 1.95,
+                blend_s: 0.09,
+                max_blend_hip_speed_mps: Some(6.),
+                landing_s: 0.24,
+                hit_threshold: 2.,
+                hit_s: 0.28,
+            }
         };
         ensure!(
             rules.priority.last() == Some(&AnimState::Idle)
@@ -231,7 +241,22 @@ impl AnimationGraph {
         let json = match fs::read(&program_path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                include_bytes!("../../../assets/motion/pose-graphs/evaluation.json").to_vec()
+                // The default program is a property of the evaluator. A standalone
+                // runtime must not depend on any installed character or scene.
+                serde_json::to_vec(&serde_json::json!({
+                    "root":"feedback",
+                    "nodes":[
+                        {"id":"stride","op":"motion_match","footsteps":["foot_r","foot_l"]},
+                        {"id":"smooth","op":"inertialize","input":"stride"},
+                        {"id":"ground","op":"foot_ik","input":"smooth"},
+                        {"id":"upper","op":"upper_body","input":"ground"},
+                        {"id":"action","op":"traversal","input":"upper"},
+                        {"id":"target","op":"double_jump","input":"action"},
+                        {"id":"source","op":"previous"},
+                        {"id":"transition","op":"blend","a":"source","b":"target","weight":"transition"},
+                        {"id":"feedback","op":"hit","input":"transition"}
+                    ]
+                }))?
             }
             Err(e) => return Err(e.into()),
         };
@@ -501,8 +526,7 @@ mod tests {
 
     #[test]
     fn transition_duration_is_frozen_at_entry_and_scales_with_pose_distance() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion");
-        let bank = MotionBank::load_from_dir(&dir).unwrap();
+        let bank = crate::test_motion::bank();
         let mut player = GraphPlayer::default();
         let mut pose = CompactPose::identity(1);
         let idle = PhysicsAnimFeedback {
@@ -538,12 +562,13 @@ mod tests {
 
     #[test]
     fn invalid_traversal_tracks_fail_before_movement() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion");
-        let bank = MotionBank::load_from_dir(&dir).unwrap();
+        let fixture = crate::test_motion::directory();
+        let dir = fixture.path();
+        let bank = MotionBank::load_from_dir(dir).unwrap();
         let profile = bank.profile.as_ref().unwrap();
         let valid = serde_json::to_value(&profile.actions["vault"].motion).unwrap();
         let load = || {
-            Clip::load(&dir, "vault", bank.bone_names.len(), Some(profile))
+            Clip::load(dir, "vault", bank.bone_names.len(), Some(profile))
                 .unwrap()
                 .unwrap()
         };
@@ -582,10 +607,7 @@ mod tests {
 
     #[test]
     fn no_solver_step_preserves_contact_but_a_measured_gap_rearms_it() {
-        let bank = MotionBank::load_from_dir(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion"),
-        )
-        .unwrap();
+        let bank = crate::test_motion::bank();
         let mut player = GraphPlayer::default();
         let last = CompactPose::identity(bank.bone_names.len());
         let mut update = |peak, end| {
@@ -611,10 +633,7 @@ mod tests {
 
     #[test]
     fn movement_selects_traversal_then_landing_with_independent_hit_layer() {
-        let bank = MotionBank::load_from_dir(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion"),
-        )
-        .unwrap();
+        let bank = crate::test_motion::bank();
         assert!(bank.graph.jump.is_some() && bank.graph.variants.len() == 4);
         let mut player = GraphPlayer::default();
         let mut pose = bank.poses[0].clone();

@@ -539,7 +539,12 @@ impl EngineRuntime {
                 UiCommand::SetShadowsEnabled(v) => self.render_config.enable_shadows = v,
                 UiCommand::SetDenoiseMode(m) => self.render_config.denoise_mode = m,
                 UiCommand::SetTaaEnabled(v) => self.render_config.enable_taa = v,
-                UiCommand::SetDayCycleEnabled(v) => self.day_cycle_enabled = v,
+                UiCommand::SetDayCycleEnabled(v) => {
+                    self.day_cycle_enabled = v;
+                    if v {
+                        self.hour_override = None;
+                    }
+                }
                 UiCommand::SetHourOfDay(h) => self.hour_override = Some(h.rem_euclid(24.0)),
                 UiCommand::ExecuteConsole(line) => {
                     self.execute_console(&line);

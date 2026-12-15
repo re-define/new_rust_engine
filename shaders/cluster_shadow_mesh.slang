@@ -8,7 +8,7 @@ struct ClusterShadowPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
-    uint64_t shadow_clusters_bda; // uint2[] packed by packShadowTriangleJob
+    uint64_t shadow_clusters_bda; // uint2[] packed by packTriangleJob
     uint64_t cluster_args_bda;
     uint count_word_idx;
     uint capacity;
@@ -46,7 +46,7 @@ void ms_main(
     GpuMeshlet m;
 
     if (valid) {
-        job = unpackShadowTriangleJob(((uint2*)pc.shadow_clusters_bda)[slot]);
+        job = unpackTriangleJob(((uint2*)pc.shadow_clusters_bda)[slot]);
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
         fetchPagedCluster(cam, job.y, page_bda, hdr, m);
         vcnt = min(m.vertex_count, 64u);

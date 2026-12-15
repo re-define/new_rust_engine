@@ -42,6 +42,13 @@ pub(super) const WIDE_SLOTS: usize = 1 << (29 - VIS_INDEXED_PRIM_BITS);
 fn segments(indices: u32) -> u32 {
     indices.div_ceil(3 << VIS_INDEXED_PRIM_BITS).max(1)
 }
+// The visibility address space bounds the sum written to FB_INDEXED_TRIS.
+const _: () = assert!(
+    ((WIDE_SLOTS as u64) << VIS_INDEXED_PRIM_BITS)
+        + ((GpuSceneCache::MAX_INSTANCES as u64) << VIS_DIRECT_PRIM_BITS)
+        <= u32::MAX as u64
+);
+
 impl DrawBatch {
     pub fn visible_stride(&self) -> u32 {
         segments(self.index_count)

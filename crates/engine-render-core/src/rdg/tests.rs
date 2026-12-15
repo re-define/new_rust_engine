@@ -276,6 +276,60 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
         rep.generated_aliasing_barriers, 1,
         "expected automatic MemoryBarrier2 aliasing handoff from gbuf -> hdr"
     );
+    let memory = pkt.batches[3]
+        .passes
+        .iter()
+        .find_map(|pass| match pass {
+            CompiledPassSubmit::ComputeDispatch { name, barriers, .. } if *name == "Effects" => {
+                barriers.memory_barriers.first()
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(memory.dst_access.contains(vk::AccessFlags2::MEMORY_READ));
+    assert!(
+        memory.dst_access.contains(
+            RdgUsage::ComputeStorageWrite
+                .vk_state_for_queue(RhiQueueKind::Graphics)
+                .2
+        )
+    );
+}
+
+#[test]
+fn rdg_partial_alias_does_not_forget_the_rest_of_the_heap() {
+    let mut graph = GpuSystemGraph::new();
+    for (id, (name, byte_start, byte_end)) in [
+        ("Full", 0, 256),
+        ("Middle", 64, 128),
+        ("Left", 0, 64),
+        ("Right", 128, 256),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let image = graph.register_aliased_image(
+            dummy_img(id as u64 + 1, 1),
+            vk::ImageLayout::UNDEFINED,
+            RdgAliasRegion {
+                heap_id: 0,
+                byte_start,
+                byte_end,
+            },
+        );
+        graph.add_image_system(
+            name,
+            vec![(image, RdgUsage::ComputeStorageWrite)],
+            GpuCommand::Compute {
+                pipeline: vk::Pipeline::null(),
+                push_constants: vec![],
+                groups: [1, 1, 1],
+            },
+            true,
+        );
+    }
+    let (_, report) = graph.compile(1, vec![]).unwrap();
+    assert_eq!(report.generated_aliasing_barriers, 3);
 }
 
 #[test]

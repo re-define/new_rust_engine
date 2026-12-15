@@ -1,4 +1,4 @@
-//! Presentation history for reversible transitions between complete tree cuts.
+//! Presentation history for reversible tree cuts and the edge of render residency.
 //! A cut still has one owner per original leaf. Only camera visibility may
 //! draw the previous coverage briefly. Shadows and ray queries use the target.
 use super::{StaticFrame, StaticPage};
@@ -15,6 +15,8 @@ const NONE: u32 = u32::MAX;
 
 #[derive(Default, Clone)]
 pub(crate) struct Overlap {
+    /// False when blending into empty space at the streaming horizon.
+    pub paired: bool,
     /// Page index in the target snapshot and its complementary coverage code.
     pub incoming: Vec<(usize, u8)>,
     pub outgoing: Vec<(Arc<StaticPage>, u8)>,
@@ -54,6 +56,13 @@ impl Cut {
     fn contains(&self, id: u32) -> bool {
         self.slots[id as usize] != NONE
     }
+    fn uncovered(&self, page: &StaticPage) -> bool {
+        if page.is_aggregate() {
+            page.sources.iter().all(|&id| self.owner(id) == NONE)
+        } else {
+            self.owner(page.id) == NONE
+        }
+    }
     fn owner(&self, leaf: u32) -> u32 {
         if self.contains(leaf) {
             leaf
@@ -75,9 +84,16 @@ pub(crate) struct Handoffs {
     previous: Cut,
     next: Cut,
     active: BTreeMap<u32, Change>,
+    boundary: BTreeMap<u32, f32>,
 }
 impl Handoffs {
-    pub fn advance(&mut self, pages: &[Arc<StaticPage>], frame: &mut StaticFrame, time: FrameTime) {
+    pub fn advance(
+        &mut self,
+        pages: &[Arc<StaticPage>],
+        frame: &mut StaticFrame,
+        time: FrameTime,
+        visible: impl Fn(&StaticPage) -> bool,
+    ) {
         let Some(first) = pages.first() else {
             *self = Self::default();
             return;
@@ -89,19 +105,22 @@ impl Handoffs {
             };
         }
         self.next.fill(pages, frame);
-        if time.resets_history() || self.previous.selected.is_empty() {
+        if time.resets_history() || (self.previous.selected.is_empty() && self.boundary.is_empty())
+        {
             self.active.clear();
+            self.boundary.clear();
         } else {
             self.discover(pages);
             // Paused views still move. A deliberate fixed-view warmup also
             // needs to converge without advancing any gameplay time.
-            let dt = time.input.view_dt();
-            let step = if dt > 0. {
-                dt
-            } else {
+            let step = if time.input.mode() == engine_core::time::TimeMode::Warmup {
                 engine_core::time::FIXED_DT
+            } else {
+                time.input.view_dt()
             };
-            self.emit(pages, frame, (step / SECONDS).min(0.25));
+            let step = (step / SECONDS).min(0.25);
+            self.emit(pages, frame, step);
+            self.emit_boundary(pages, frame, step, visible);
         }
         std::mem::swap(&mut self.previous, &mut self.next);
     }
@@ -113,6 +132,18 @@ impl Handoffs {
             (&self.previous, &self.next, 1.),
             (&self.next, &self.previous, 0.),
         ] {
+            // An entry/exit is single-sided only if the other cut has no
+            // owner for ANY of its leaves. As soon as another image of the
+            // same surface takes over, give the paired transition priority.
+            for &id in &a.selected {
+                if !b.contains(id) {
+                    if b.uncovered(&pages[id as usize]) {
+                        self.boundary.entry(id).or_insert(amount);
+                    } else {
+                        self.boundary.remove(&id);
+                    }
+                }
+            }
             for &parent in &a.aggregates {
                 if b.contains(parent) || self.active.contains_key(&parent) {
                     continue;
@@ -160,15 +191,11 @@ impl Handoffs {
                 // unless its complete complementary set will also be drawn.
                 return false;
             }
-            // Ease both endpoints without losing the phase on reversal.
-            let x = t.amount.clamp(0., 1.);
-            // Check the continuous phase before rounding. At 240 Hz the first
-            // eased step is less than half a quantization level.
-            if x <= 1e-6 || x >= 1. - 1e-6 {
+            let Some(threshold) = threshold(t.amount) else {
                 return false;
-            }
-            let threshold = (x * x * (3. - 2. * x) * 128.).round().clamp(1., 127.) as u8;
+            };
             let overlap = frame.overlap.get_or_insert_with(Default::default);
+            overlap.paired = true;
             let mut add = |id: u32, code: u8| {
                 let index = target.slots[id as usize];
                 if index == NONE {
@@ -184,4 +211,46 @@ impl Handoffs {
             true
         });
     }
+
+    fn emit_boundary(
+        &mut self,
+        pages: &[Arc<StaticPage>],
+        frame: &mut StaticFrame,
+        step: f32,
+        visible: impl Fn(&StaticPage) -> bool,
+    ) {
+        let target = &self.next;
+        self.boundary.retain(|&id, amount| {
+            let slot = target.slots[id as usize];
+            let page = &pages[id as usize];
+            if !visible(page) {
+                return false;
+            }
+            if slot != NONE {
+                *amount += step;
+            } else if target.uncovered(page) {
+                *amount -= step;
+            } else {
+                // An aggregate returned before its previous leaves retired.
+                return false;
+            }
+            let Some(code) = threshold(*amount) else {
+                return false;
+            };
+            let edge = frame.boundary.get_or_insert_with(Default::default);
+            if slot == NONE {
+                edge.outgoing.push((page.clone(), code | 128));
+            } else {
+                edge.incoming.push((slot as usize, code | 128));
+            }
+            true
+        });
+    }
+}
+
+// Ease both endpoints without losing the phase on reversal. At 240 Hz
+// the first eased step is smaller than half a quantization level.
+fn threshold(x: f32) -> Option<u8> {
+    (x > 1e-6 && x < 1. - 1e-6)
+        .then(|| (x * x * (3. - 2. * x) * 128.).round().clamp(1., 127.) as u8)
 }

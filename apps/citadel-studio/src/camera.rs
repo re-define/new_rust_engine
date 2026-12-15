@@ -1,7 +1,7 @@
 use engine_render_core::CameraSnapshot;
 use engine_runtime::camera::CameraPath;
+use engine_runtime::scene::CelestialFrame;
 use glam::DVec3;
-use scene_shared::day_night;
 
 fn aspect([width, height]: [u32; 2]) -> f32 {
     (width.max(1) as f32 / height.max(1) as f32).clamp(0.25, 4.)
@@ -47,7 +47,7 @@ pub(super) fn make_camera(
     (world_pos, target): (DVec3, DVec3),
     [width, height]: [u32; 2],
     viewport: [u32; 2],
-    cel: &day_night::CelestialFrame,
+    cel: &CelestialFrame,
     jitter_ndc: [f32; 2],
 ) -> CameraSnapshot {
     CameraSnapshot {

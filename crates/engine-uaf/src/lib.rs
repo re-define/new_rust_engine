@@ -29,3 +29,7 @@ pub use traits::{
     bake_skin_matrices_bound, evaluate_pose_jobs,
 };
 pub use warping::{MotionWarpingTrait, WarpMode, WarpTarget, WarpWindow};
+
+#[cfg(test)]
+#[path = "../tests/support/motion.rs"]
+mod test_motion;

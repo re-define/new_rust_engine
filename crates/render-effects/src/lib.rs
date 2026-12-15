@@ -1,6 +1,7 @@
 //! Modular Physical SkyAtmosphere, 3D Aerial Perspective & 160×90×64 Froxel Volumetric Fog (`RenderSystem`).
 
 mod particles;
+mod reflections;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -9,6 +10,7 @@ use engine_render_core::{
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 pub use particles::{ParticleEnergy, ParticleStage, PcgPoints, WorldScatter};
+pub use reflections::ScreenReflections;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

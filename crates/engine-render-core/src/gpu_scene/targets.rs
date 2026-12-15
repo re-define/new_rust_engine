@@ -54,6 +54,7 @@ pub struct TargetAliasRegions {
     pub hdr_color: RdgAliasRegion,
     pub ldr_output: RdgAliasRegion,
     pub raw_direct: RdgAliasRegion,
+    pub reflections: RdgAliasRegion,
     pub vol_fog_raw: RdgAliasRegion,
     pub bloom_pyramid: RdgAliasRegion,
     pub shadow_mask: RdgAliasRegion,
@@ -89,6 +90,7 @@ pub struct FrameRenderTargets {
     pub raw_direct: GpuImage,
     pub raw_indirect: GpuImage,
     pub resolved_lighting: GpuImage,
+    pub reflections: GpuImage,
     /// 160×90×64 Froxel Volumetric Fog Atlas (`1280×720`, 8×8 tiles of 160×90!)
     pub vol_fog_raw: GpuImage,
     pub vol_fog_integrated: GpuImage,
@@ -150,6 +152,8 @@ pub struct TargetBindlessSlots {
     pub raw_indirect_u: u32,
     pub resolved_s: u32,
     pub resolved_u: u32,
+    pub reflections_s: u32,
+    pub reflections_u: u32,
     pub vol_fog_raw_s: u32,
     pub vol_fog_raw_u: u32,
     pub vol_fog_integrated_s: u32,
@@ -330,11 +334,19 @@ impl FrameRenderTargets {
             compute_s_u,
             bloom_mip_count,
         )?;
-        let ([raw_direct, vol_fog_raw, bloom_pyramid], [direct_region, fog_region, bloom_region]) =
-            heaps.bind(
-                "RdgTransientHeap_B",
-                [color("RawDirect", full)?, color("VolFogRaw", fog)?, bloom],
-            )?;
+        // After fog integration and radiance denoising, screen reflections reuse this heap.
+        let (
+            [raw_direct, vol_fog_raw, reflections, bloom_pyramid],
+            [direct_region, fog_region, reflection_region, bloom_region],
+        ) = heaps.bind(
+            "RdgTransientHeap_B",
+            [
+                color("RawDirect", full)?,
+                color("VolFogRaw", fog)?,
+                color("ScreenReflections", full)?,
+                bloom,
+            ],
+        )?;
 
         // Shadow and both GTAO images coexist. Resolved lighting reuses
         // their memory after the graphics and async compute queues join.
@@ -371,6 +383,7 @@ impl FrameRenderTargets {
             ldr_output: ldr_region,
             raw_direct: direct_region,
             vol_fog_raw: fog_region,
+            reflections: reflection_region,
             bloom_pyramid: bloom_region,
             shadow_mask: shadow_region,
             gtao_raw: raw_region,
@@ -500,6 +513,8 @@ impl FrameRenderTargets {
             raw_indirect_u: bindless.register_storage_image(raw_indirect.view),
             resolved_s: bindless.register_sampled_image(resolved_lighting.view, ro),
             resolved_u: bindless.register_storage_image(resolved_lighting.view),
+            reflections_s: bindless.register_sampled_image(reflections.view, ro),
+            reflections_u: bindless.register_storage_image(reflections.view),
             vol_fog_raw_s: bindless.register_sampled_image(vol_fog_raw.view, ro),
             vol_fog_raw_u: bindless.register_storage_image(vol_fog_raw.view),
             vol_fog_integrated_s: bindless.register_sampled_image(vol_fog_integrated.view, ro),
@@ -553,6 +568,7 @@ impl FrameRenderTargets {
             raw_direct,
             raw_indirect,
             resolved_lighting,
+            reflections,
             vol_fog_raw,
             vol_fog_integrated,
             hdr_color,

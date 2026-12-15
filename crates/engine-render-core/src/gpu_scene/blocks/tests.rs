@@ -63,7 +63,10 @@ fn prepare(
     let mut seen = vec![false; n];
     let mut dag = Vec::new();
     for b in blocks {
-        let ranges = &cache.blocks.current[&b.page.id].ranges;
+        let index = cache.blocks.lookup[b.page.id as usize] as usize;
+        let resident = &cache.blocks.current[index];
+        assert!(Arc::ptr_eq(&resident.page, b.page));
+        let ranges = &resident.ranges;
         let slots = ranges.iter().cloned().flatten().collect::<Vec<_>>();
         assert_eq!(slots.len(), b.page.rows.len());
         for (i, slot) in slots.into_iter().enumerate() {
@@ -163,6 +166,7 @@ fn complementary_static_coverage_keeps_reprojection_until_material_changes() {
     for (material, mask, invalid) in [(1, 16, 0), (1, 20, 0), (2, 30, 1), (2, 0, 0)] {
         let binding = Binding {
             flags: mask << 24,
+            paired: true,
             material,
             ..Default::default()
         };

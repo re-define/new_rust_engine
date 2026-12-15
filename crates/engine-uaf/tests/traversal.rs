@@ -10,16 +10,11 @@ use engine_core::{
 use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, QueryWorld};
 use glam::Quat;
 
+#[path = "support/motion.rs"]
+mod motion;
 fn graph() -> &'static AnimationGraph {
     static BANK: std::sync::OnceLock<MotionBank> = std::sync::OnceLock::new();
-    &BANK
-        .get_or_init(|| {
-            MotionBank::load_from_dir(
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/motion"),
-            )
-            .unwrap()
-        })
-        .graph
+    &BANK.get_or_init(motion::bank).graph
 }
 fn arena(blocks: &[([f64; 3], [f32; 3])]) -> QueryWorld {
     let mut w = QueryWorld::default();

@@ -5,7 +5,7 @@ use anyhow::Result;
 use engine_core::{AssetId, EntityId, EntityTags as T};
 use engine_render_core::{CameraSnapshot, static_scene::StaticScene};
 use engine_world::{MaterialComponent, MeshComponent, VisibilityComponent, World};
-use glam::DVec3;
+use glam::{DVec3, DVec4, Mat3};
 use std::{
     collections::HashMap,
     fs::File,
@@ -41,6 +41,19 @@ impl From<&CameraSnapshot> for View {
     }
 }
 impl View {
+    // The pivot of an overhang or tower can lie outside the frustum. This
+    // conservative bound measures possible coverage, not actual visibility.
+    fn near_surface(&self, sphere: DVec4) -> Option<f64> {
+        let delta = sphere.truncate() - self.eye;
+        let depth = delta.dot(self.forward);
+        let radius = sphere.w;
+        (depth + radius >= self.near
+            && delta.dot(self.right).abs()
+                <= depth * self.tan_x + radius * (1. + self.tan_x * self.tan_x).sqrt()
+            && delta.dot(self.up).abs()
+                <= depth * self.tan_y + radius * (1. + self.tan_y * self.tan_y).sqrt())
+        .then(|| (delta.length() - radius).max(0.))
+    }
     fn distance(&self, position: DVec3) -> Option<f64> {
         let d = position - self.eye;
         let z = d.dot(self.forward);
@@ -53,10 +66,12 @@ impl View {
 
 // A diagnostic key survives cell reactivation and page repacking. Report
 // coincident keys separately so a collision cannot silently hide an event.
-type Key = ([i64; 3], AssetId, AssetId);
+// Rotated spokes of an assembly can share a pivot, mesh and material.
+type Key = ([i64; 3], [i32; 9], AssetId, AssetId);
 #[derive(Clone, Copy)]
 struct Placement {
     position: DVec3,
+    bounds: DVec4,
     entity: Option<EntityId>,
     aggregate: Option<u32>,
 }
@@ -72,17 +87,20 @@ struct Catalog {
 impl Catalog {
     fn insert(
         &mut self,
-        pos: DVec3,
+        (pos, bounds): (DVec3, DVec4),
+        basis: Mat3,
         mesh: AssetId,
         material: AssetId,
         entity: Option<EntityId>,
         aggregate: Option<u32>,
     ) {
         let cm = pos.to_array().map(|v| (v * 100.).round() as i64);
+        let linear = basis.to_cols_array().map(|x| (x * 10000.).round() as i32);
         let old = self.entries.insert(
-            (cm, mesh, material),
+            (cm, linear, mesh, material),
             Placement {
                 position: pos,
+                bounds,
                 entity,
                 aggregate,
             },
@@ -107,8 +125,16 @@ impl Catalog {
                 let material = world
                     .component::<MaterialComponent>(row.id)
                     .map_or(AssetId::INVALID, |m| m.0);
+                let pivot = origin + row.transform.pos().as_dvec3();
+                let center = origin
+                    + row
+                        .transform
+                        .to_mat4()
+                        .transform_point3(glam::Vec3::from_slice(&row.bounds))
+                        .as_dvec3();
                 self.insert(
-                    origin + row.transform.pos().as_dvec3(),
+                    (pivot, center.extend(f64::from(row.bounds[3]))),
+                    Mat3::from_mat4(row.transform.to_mat4()),
                     mesh.0,
                     material,
                     Some(row.id),
@@ -142,9 +168,14 @@ impl Catalog {
             for &leaf in leaves {
                 let page = scene.page(leaf);
                 for row in &page.rows {
-                    let offset = row.model_at(DVec3::ZERO).w_axis.truncate().as_dvec3();
+                    let model = row.model_at(DVec3::ZERO);
                     self.insert(
-                        page.origin + offset,
+                        (
+                            page.origin + model.w_axis.truncate().as_dvec3(),
+                            (page.origin + row.center().as_dvec3())
+                                .extend(f64::from(row.bounds[3])),
+                        ),
+                        Mat3::from_mat4(model),
                         page.mesh,
                         page.material,
                         None,
@@ -160,6 +191,8 @@ struct Changes {
     events: [usize; 2],
     within: [usize; 2],
     nearest: [Option<f64>; 2],
+    nearest_surface: [Option<f64>; 2],
+    surfaces_within: [usize; 2],
     representations: usize,
     replacements: usize,
     simplified_changes: usize,
@@ -177,9 +210,20 @@ fn compare(previous: &Catalog, current: &Catalog, view: &View) -> Changes {
         .enumerate()
     {
         for (key, p) in &a.entries {
-            let Some(d) = view.distance(p.position) else {
+            let surface = view.near_surface(p.bounds);
+            let d = view.distance(p.position);
+            if surface.is_none() && d.is_none() {
                 continue;
-            };
+            }
+            let other = b.entries.get(key);
+            if other.is_none()
+                && let Some(surface) = surface
+            {
+                nearest(&mut changes.nearest_surface[i], surface);
+                for (count, radius) in changes.surfaces_within.iter_mut().zip([160., 320.]) {
+                    *count += usize::from(surface <= radius);
+                }
+            }
             let simplified = p.aggregate.and_then(|id| a.simplified.get(&id));
             if i == 0
                 && let Some(&(lo, hi, error)) = simplified
@@ -189,7 +233,10 @@ fn compare(previous: &Catalog, current: &Catalog, view: &View) -> Changes {
                     .max_visible_error_px
                     .max(f64::from(error) * view.focal / d_min.max(f64::EPSILON));
             }
-            if let Some(other) = b.entries.get(key) {
+            let Some(d) = d else {
+                continue;
+            };
+            if let Some(other) = other {
                 if i == 0 {
                     // Aggregate-to-aggregate transitions are real cut changes too.
                     if p.aggregate != other.aggregate {
@@ -229,7 +276,7 @@ impl Report {
         let mut out = BufWriter::new(File::create(path)?);
         writeln!(
             out,
-            "frame,logical_static,coincident_keys,added,removed,within_160m,within_320m,representation_changes,entity_changes,nearest_added_m,nearest_removed_m,cold_aggregates,live_entities,committed,deferred,pending_reads,physics_cells,animation_cells,mover_cells,ai_cells,nearest_representation_m,simplified_changes,nearest_simplified_m,max_visible_error_px"
+            "frame,logical_static,coincident_keys,added,removed,within_160m,within_320m,representation_changes,entity_changes,nearest_added_m,nearest_removed_m,cold_aggregates,live_entities,committed,deferred,pending_reads,physics_cells,animation_cells,mover_cells,ai_cells,nearest_representation_m,simplified_changes,nearest_simplified_m,max_visible_error_px,bounds_within_160m,bounds_within_320m,nearest_added_bound_m,nearest_removed_bound_m"
         )?;
         let mut previous = Catalog::default();
         previous.collect(world);
@@ -243,16 +290,25 @@ impl Report {
         self.current.collect(world);
         let ch = compare(&self.previous, &self.current, &view);
         let s = world.last_streaming_stats;
-        let [near_add, near_del, near_repr, near_lossy] = [
+        let [
+            near_add,
+            near_del,
+            near_repr,
+            near_lossy,
+            add_bound,
+            del_bound,
+        ] = [
             ch.nearest[0],
             ch.nearest[1],
             ch.nearest_representation,
             ch.nearest_simplified,
+            ch.nearest_surface[0],
+            ch.nearest_surface[1],
         ]
         .map(|d| d.map_or_else(String::new, |v| format!("{v:.2}")));
         writeln!(
             self.out,
-            "{frame},{},{},{},{},{},{},{},{},{near_add},{near_del},{},{},{},{},{},{},{},{},{},{near_repr},{},{near_lossy},{:.4}",
+            "{frame},{},{},{},{},{},{},{},{},{near_add},{near_del},{},{},{},{},{},{},{},{},{},{near_repr},{},{near_lossy},{:.4},{},{},{add_bound},{del_bound}",
             self.current.entries.len(),
             self.current.coincident,
             ch.events[0],
@@ -271,7 +327,9 @@ impl Report {
             s.mover_chunks,
             s.ai_chunks,
             ch.simplified_changes,
-            ch.max_visible_error_px
+            ch.max_visible_error_px,
+            ch.surfaces_within[0],
+            ch.surfaces_within[1]
         )?;
         std::mem::swap(&mut self.previous, &mut self.current);
         Ok(())
@@ -285,6 +343,25 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn point(position: DVec3) -> (DVec3, DVec4) {
+        (position, position.extend(0.))
+    }
+    #[test]
+    fn distinguish_repeated_meshes_with_a_shared_pivot() {
+        let mut c = Catalog::default();
+        for i in 0..=4 {
+            c.insert(
+                point(DVec3::ZERO),
+                Mat3::from_rotation_y(i as f32 * std::f32::consts::FRAC_PI_2),
+                AssetId(1),
+                AssetId(2),
+                None,
+                None,
+            );
+        }
+        assert_eq!(c.entries.len(), 4);
+        assert_eq!(c.coincident, 1);
+    }
     #[test]
     fn distinguish_representation_and_generation_changes_from_holes() {
         let view = View {
@@ -300,14 +377,16 @@ mod tests {
         let (mut a, mut b) = (Catalog::default(), Catalog::default());
         for (c, i) in [(&mut a, 1), (&mut b, 2)] {
             c.insert(
-                DVec3::Z * 10.,
+                point(DVec3::Z * 10.),
+                Mat3::IDENTITY,
                 AssetId(4),
                 AssetId(1),
                 None,
                 (i == 2).then_some(5),
             );
             c.insert(
-                DVec3::Z * 20.,
+                point(DVec3::Z * 20.),
+                Mat3::IDENTITY,
                 AssetId(5),
                 AssetId(1),
                 Some(EntityId {
@@ -318,11 +397,25 @@ mod tests {
             );
         }
         for p in [DVec3::Z * 60., -DVec3::Z, DVec3::X * 2. + DVec3::Z] {
-            a.insert(p, AssetId(4), AssetId(1), None, None);
+            a.insert(point(p), Mat3::IDENTITY, AssetId(4), AssetId(1), None, None);
         }
-        b.insert(DVec3::Z * 300., AssetId(7), AssetId(1), None, None);
+        b.insert(
+            point(DVec3::Z * 300.),
+            Mat3::IDENTITY,
+            AssetId(7),
+            AssetId(1),
+            None,
+            None,
+        );
         for (c, id) in [(&mut a, 6), (&mut b, 7)] {
-            c.insert(DVec3::Z * 280., AssetId(3), AssetId(1), None, Some(id));
+            c.insert(
+                point(DVec3::Z * 280.),
+                Mat3::IDENTITY,
+                AssetId(3),
+                AssetId(1),
+                None,
+                Some(id),
+            );
         }
         b.simplified
             .insert(7, (DVec3::Z * 270., DVec3::Z * 290., 0.75));
@@ -335,8 +428,24 @@ mod tests {
         assert_eq!(ch.simplified_changes, 1);
         assert_eq!(ch.nearest_simplified, Some(280.));
         assert_eq!(ch.max_visible_error_px, 1.5);
+        assert_eq!(ch.surfaces_within, [1, 2]);
         let back = compare(&b, &a, &view);
         assert_eq!(back.simplified_changes, 1);
         assert_eq!(back.max_visible_error_px, 0.);
+
+        // Pivot outside the frustum, while the elevated part reaches into view.
+        let pivot = DVec3::new(300., 0., 160.);
+        let sphere = DVec3::new(108., 0., 100.).extend(20.);
+        b.insert(
+            (pivot, sphere),
+            Mat3::IDENTITY,
+            AssetId(9),
+            AssetId(1),
+            None,
+            None,
+        );
+        let extended = compare(&a, &b, &view);
+        assert_eq!(extended.events, ch.events);
+        assert_eq!(extended.surfaces_within, [2, 3]);
     }
 }

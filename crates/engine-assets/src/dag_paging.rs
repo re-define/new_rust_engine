@@ -1262,38 +1262,6 @@ pub fn load_or_bake_paged_dag_metadata(
     Some((paged.into_in_memory_metadata(), false))
 }
 
-/// Offline CLI baker helper (`--bake-dags`): returns `(cache_hit, file_bytes, root_pages, stream_pages, bvh_depth)`.
-pub fn bake_and_write_paged_dag(
-    mesh: &MeshAsset,
-    allow_voxels: bool,
-    cache_dir: &Path,
-) -> Option<(bool, usize, u32, u32, u32)> {
-    let hash = compute_paged_dag_hash(mesh, allow_voxels);
-    let path = cache_dir.join(paged_dag_cache_filename(hash));
-    if let Some(meta) = PagedDagMetadata::load_from_file(&path) {
-        let fbytes = std::fs::metadata(&path)
-            .map(|m| m.len() as usize)
-            .unwrap_or(0);
-        return Some((
-            true,
-            fbytes,
-            meta.num_root_pages,
-            meta.num_streaming_pages,
-            meta.bvh_depth,
-        ));
-    }
-    let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
-    let paged = pack_dag_into_pages(mesh, &dag);
-    let fbytes = paged.write_to_file(&path).ok()?;
-    Some((
-        false,
-        fbytes,
-        paged.num_root_pages,
-        paged.num_streaming_pages,
-        paged.bvh_depth,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -20,6 +20,8 @@ Thumbs.db
 /captures/*.gif
 /captures/**/*.gif
 /captures/**/*.jsonl
+/captures/**/*.blend
+/captures/**/*.blend[0-9]*
 /captures/**/profile.json
 /assets/baked_vtex/
 /assets/baked_dag/

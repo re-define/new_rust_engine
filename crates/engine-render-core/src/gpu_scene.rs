@@ -184,7 +184,8 @@ pub struct GpuSceneCache {
     pub static_blocks: crate::StaticBlockStats,
     pub active_skeletal_foliage_count: u32,
     pub active_light_count: u32,
-    pub total_triangles_drawn: u64,
+    pub light_load: [u32; 2],
+    pub(crate) candidate_triangles: crate::streaming::TriangleCandidates,
 }
 
 impl GpuSceneCache {
@@ -198,22 +199,31 @@ impl GpuSceneCache {
     pub const MAX_SKIN_MATRICES: usize = 262_144;
     pub const MAX_BVH_QUEUE: usize = 524_288;
     pub const MAX_CLUSTERS: usize = 2_097_152;
-    pub const MAX_VISIBLE_TRIS: usize = crate::layout::DAG_TRI_LIMIT as usize;
+    const TRIANGLE_QUEUE_BYTES: usize =
+        crate::layout::DAG_TRI_LIMIT as usize * Self::TRIANGLE_JOB_BYTES;
     pub const MAX_BRICK_JOBS: usize = crate::layout::DAG_BRICK_LIMIT as usize;
     /// Queue entries per cascade, in mesh workgroups (not individual bricks).
     pub const MAX_SHADOW_BRICK_JOBS: usize = 524_288;
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
-    // One uint4 per BVH node. The same bytes hold two uint2 records from
-    // packShadowTriangleJob once the shadow walk has emitted its ranges.
     const NODE_QUEUE_BYTES: usize = Self::MAX_BVH_QUEUE * std::mem::size_of::<[u32; 4]>();
-    pub const MAX_SHADOW_CLUSTERS: usize = {
+    const DEFERRED_CLUSTERS_BYTES: usize = Self::MAX_CLUSTERS * size_of::<[u32; 4]>();
+    const UNSORTED_SOFT_BRICKS_BYTES: usize = Self::MAX_SOFT_BRICKS * size_of::<[u32; 4]>();
+    // Main and shadow views share the two-word triangle job encoding in common.slang.
+    const TRIANGLE_JOB_BYTES: usize = {
         assert!(Self::MAX_INSTANCES <= 1 << 17);
         assert!(Self::MAX_ASSEMBLY_PARTS < 1 << 15);
         assert!(crate::layout::VSM_PAGE_WIDTHS.len() < 8);
         let page_limit = 1 << (28 - engine_assets::CLUSTER_INDEX_BITS);
         assert!(GeometryStreamingSystem::MAX_ROOT_PAGES <= page_limit);
         assert!(GeometryStreamingSystem::MAX_STREAMING_PAGES <= page_limit);
-        Self::NODE_QUEUE_BYTES / std::mem::size_of::<[u32; 2]>()
+        assert!(crate::layout::DAG_TRI_LIMIT <= 1 << 21);
+        size_of::<[u32; 2]>()
+    };
+    /// Both shadow queues borrow scratch memory after main-view recovery
+    /// and the last brick scatter have retired.
+    pub const MAX_SHADOW_CLUSTERS: usize = {
+        assert!(Self::UNSORTED_SOFT_BRICKS_BYTES >= Self::DEFERRED_CLUSTERS_BYTES);
+        Self::DEFERRED_CLUSTERS_BYTES / Self::TRIANGLE_JOB_BYTES
     };
     pub const MAX_SHADED_PIXELS: usize = 4_194_304; // Supports up to 2560×1600 / 4K compacted per-pixel bins!
 
@@ -562,7 +572,8 @@ impl GpuSceneCache {
             static_blocks: Default::default(),
             active_skeletal_foliage_count: 0,
             active_light_count: 0,
-            total_triangles_drawn: 0,
+            light_load: [0; 2],
+            candidate_triangles: Default::default(),
         })
     }
 

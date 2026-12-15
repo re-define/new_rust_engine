@@ -24,7 +24,7 @@ pub mod shaders {
 pub use blackboard::{RenderBlackboard, RenderImageResource};
 pub use context::{
     ComputeBuffer, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, ParticleMode, PcgMode,
-    RenderConfig, RenderContext, RenderOptions, RenderSystem, ShadowMode,
+    ReflectionMode, RenderConfig, RenderContext, RenderOptions, RenderSystem, ShadowMode,
 };
 pub use engine_core::system_graph::SystemSpec;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};

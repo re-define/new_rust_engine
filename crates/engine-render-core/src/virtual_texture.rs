@@ -3,9 +3,9 @@
 //! Physical tile pools, mip lookup and fallback rules.
 //! 1. **Format-Separated Compressed 2D Physical Tile Atlases** (`136×136` = `128² + 4px` wrap border,
 //!    block-aligned `34×34` BC 4×4 blocks = 18,496 B/tile):
-//!    - Pool 0 (`BC7_SRGB_BLOCK`): `24×24 = 576` tiles (`3264×3264`, 10.16 MiB VRAM)
-//!    - Pool 1 (`BC5_UNORM_BLOCK`): `16×16 = 256` tiles (`2176×2176`, 4.52 MiB VRAM)
-//!    - Pool 2 (`BC7_UNORM_BLOCK`): `16×16 = 256` tiles (`2176×2176`, 4.52 MiB VRAM)
+//!    Color BC7 sRGB, normal BC5 and linear BC7 each hold 24×24 tiles.
+//!    Equal residency prevents a companion map in a smaller pool from forcing
+//!    coarser mip levels on every other layer in the material stack.
 //!
 //!    (Automatically falls back to `RGBA8_UNORM` pools when hardware lacks `texture_compression_bc`.)
 //! 2. **Collision-Free Mip-Pyramid Page Table (`GpuOnly`) + Top-Down Ancestor Fallback**:
@@ -101,6 +101,8 @@ pub struct SvtRuntimeStats {
     pub tiles_uploaded_this_frame: u32,
     pub runtime_tiles_uploaded: u32,
     pub cache_hits: u64,
+    pub misses: u32,
+    pub evicted: u32,
     pub feedback_unique_requests: u32,
     pub residency_mip_bias: f32,
     pub vtex_cache_hits: u32,
@@ -399,39 +401,22 @@ impl VirtualTextureSystem {
         })?;
 
         let bc = device.supports_bc_compression;
-        let pool_color = SvtPhysicalPool::new(
-            &device,
-            &bindless,
-            "SvtPool_ColorSrgb_24x24",
-            24,
-            if bc {
-                vk::Format::BC7_SRGB_BLOCK
-            } else {
-                vk::Format::R8G8B8A8_UNORM
-            },
-        )?;
-        let pool_normal = SvtPhysicalPool::new(
-            &device,
-            &bindless,
-            "SvtPool_NormalBc5_16x16",
-            16,
-            if bc {
-                vk::Format::BC5_UNORM_BLOCK
-            } else {
-                vk::Format::R8G8B8A8_UNORM
-            },
-        )?;
-        let pool_linear = SvtPhysicalPool::new(
-            &device,
-            &bindless,
-            "SvtPool_LinearUnorm_16x16",
-            16,
-            if bc {
-                vk::Format::BC7_UNORM_BLOCK
-            } else {
-                vk::Format::R8G8B8A8_UNORM
-            },
-        )?;
+        let pool = |name, format| {
+            SvtPhysicalPool::new(
+                &device,
+                &bindless,
+                name,
+                24,
+                if bc {
+                    format
+                } else {
+                    vk::Format::R8G8B8A8_UNORM
+                },
+            )
+        };
+        let pool_color = pool("SvtPool_ColorSrgb", vk::Format::BC7_SRGB_BLOCK)?;
+        let pool_normal = pool("SvtPool_NormalBc5", vk::Format::BC5_UNORM_BLOCK)?;
+        let pool_linear = pool("SvtPool_LinearUnorm", vk::Format::BC7_UNORM_BLOCK)?;
         let total_cap = pool_color.capacity + pool_normal.capacity + pool_linear.capacity;
 
         let (placeholder_white, placeholder_white_slot) = create_1x1_placeholder(
@@ -956,6 +941,8 @@ impl VirtualTextureSystem {
         // 2. Process mandatory Root/Prefetch tiles + GPU-deduplicated feedback tile requests
         let mut pool_regions: [Vec<StagingImageRegion>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut uploaded_tiles = 0u32;
+        self.stats.misses = 0;
+        self.stats.evicted = 0;
         let mut runtime_tiles = 0u32;
 
         // Build unified request stream: priority root tiles first (pinned), then GPU feedback keys
@@ -999,6 +986,7 @@ impl VirtualTextureSystem {
                 continue;
             }
 
+            self.stats.misses += u32::from(!is_priority);
             let runtime = matches!(source, TileSource::Runtime { .. });
             let full = if runtime {
                 runtime_tiles >= budgets.runtime_texture_uploads
@@ -1043,6 +1031,7 @@ impl VirtualTextureSystem {
                 continue;
             };
             if let Some(ev) = evicted_vt {
+                self.stats.evicted += 1;
                 self.dirty_pt_vts.insert(ev);
             }
             let Some(alloc) = staging.allocate_and_write(&tile_bytes, 16)? else {

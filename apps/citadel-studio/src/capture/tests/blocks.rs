@@ -261,3 +261,89 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
     drop(engine);
     validation.finish()
 }
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy() -> Result<()> {
+    use engine_render_core::{DirectMode, layout::MAX_LIGHTS};
+    use engine_world::LightComponent;
+    let (mut engine, cam, validation) = fixture()?;
+    engine.render_config.options.direct = DirectMode::Clustered;
+    engine.render_config.options.reflections = engine_render_core::ReflectionMode::Off;
+    engine.render_config.enable_shadows = false;
+    engine.render_config.denoise_mode = engine_render_core::DenoiseMode::Off;
+    engine.render_config.atmosphere.mist_density_and_globals[2] = 0.;
+    let mesh = engine
+        .assets
+        .insert_named("receiver", primitives::unit_cube());
+    let material = engine
+        .assets
+        .insert_named("matte", MaterialAsset::default());
+    engine.world.spawn(EntitySpawnDesc {
+        mesh: mesh.id,
+        material: material.id,
+        scale: Vec3::splat(2.),
+        tags: T::VISIBLE | T::TRADITIONAL_MESH | T::PERSISTENT,
+        ..Default::default()
+    })?;
+    let mut ids = Vec::new();
+    for _ in 0..MAX_LIGHTS {
+        ids.push(engine.world.spawn(EntitySpawnDesc {
+            world_position: DVec3::Z * 3.,
+            tags: T::PERSISTENT | T::LIGHT,
+            light: Some(LightComponent::point([1., 0., 0.], 0., 8., 0.1)),
+            ..Default::default()
+        })?);
+    }
+    // Sweep over 10-bit packing lanes, group boundaries, and the old 512-light
+    // limit. Every frame has exactly one emitter. A stale alias read can be
+    // intermittent, so check the resolved pixel on *every* readback.
+    let sample = |engine: &mut EngineRuntime, count: u32| -> Result<[u8; 5]> {
+        let mut red = [0; 5];
+        for (f, pixel) in red.iter_mut().enumerate() {
+            let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "pack")?;
+            if f == 4 {
+                let gpu = out.metrics.gpu_stream;
+                assert_eq!(gpu.lights, [count, count, 0]);
+                assert_eq!(gpu.effective_indexed_tris_main, 12);
+            }
+            *pixel = out.rgba8.unwrap()[4 * (90 * 320 + 160)];
+        }
+        Ok(red)
+    };
+    let off = sample(&mut engine, MAX_LIGHTS)?[4];
+    let mut sweep = Vec::new();
+    for limit in [
+        1024usize, 1023, 999, 792, 672, 552, 513, 512, 500, 260, 256, 128, 64, 33, 32, 20, 3, 2, 1,
+    ] {
+        while ids.len() > limit {
+            engine.world.despawn(ids.pop().unwrap());
+        }
+        let last = *ids.last().unwrap();
+        engine
+            .world
+            .component_mut::<LightComponent>(last)
+            .unwrap()
+            .intensity = 15.;
+        sweep.push((limit, sample(&mut engine, limit as u32)?));
+        engine
+            .world
+            .component_mut::<LightComponent>(last)
+            .unwrap()
+            .intensity = 0.;
+    }
+    let solo = sweep.last().unwrap().1[4];
+    println!(
+        "Packed lamp red channel {off} unlit, {solo} solo, {} samples",
+        sweep.len() * 5
+    );
+    assert!(solo > off.saturating_add(30));
+    for (n, values) in sweep {
+        assert!(
+            values.iter().all(|value| value.abs_diff(solo) <= 2),
+            "{n} lights: {values:?}, expected {solo}"
+        );
+    }
+    drop(engine);
+    validation.finish()
+}

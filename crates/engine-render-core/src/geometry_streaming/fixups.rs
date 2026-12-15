@@ -1,7 +1,8 @@
 //! Prepare GPU page images and coalesce all residency changes in a transfer batch.
 //! The group table lives on the GPU. Only meshlet flags need a CPU mirror.
+use super::GEOM_ROOT_BANKS;
 use super::{RegisteredDagAsset, ResidentStreamingPage};
-use crate::layout::DAG_BRICK_JOINT_SHIFT;
+use crate::layout::{DAG_BRICK_JOINT_SHIFT, GEOM_ROOT_BANK_PAGES};
 use anyhow::{Context, Result};
 use ash::vk;
 use engine_assets::{
@@ -107,14 +108,14 @@ impl Slot {
 }
 
 pub(super) struct PageWrites {
-    root: vk::Buffer,
+    root: [vk::Buffer; GEOM_ROOT_BANKS],
     streaming: vk::Buffer,
     pages: BTreeMap<(vk::Buffer, u64), Vec<u8>>,
     words: BTreeMap<(vk::Buffer, u64), u32>,
 }
 
 impl PageWrites {
-    pub(super) fn new(root: vk::Buffer, streaming: vk::Buffer) -> Self {
+    pub(super) fn new(root: [vk::Buffer; GEOM_ROOT_BANKS], streaming: vk::Buffer) -> Self {
         Self {
             root,
             streaming,
@@ -125,7 +126,10 @@ impl PageWrites {
 
     fn address(&self, slot: Slot) -> (vk::Buffer, u64) {
         match slot {
-            Slot::Root(i) => (self.root, u64::from(i) * ROOT_PAGE_BYTES as u64),
+            Slot::Root(i) => (
+                self.root[(i / GEOM_ROOT_BANK_PAGES) as usize],
+                u64::from(i % GEOM_ROOT_BANK_PAGES) * ROOT_PAGE_BYTES as u64,
+            ),
             Slot::Stream(i) => (self.streaming, u64::from(i) * STREAMING_PAGE_BYTES as u64),
         }
     }
@@ -309,7 +313,14 @@ mod tests {
     fn slot_reuse_cancels_only_old_writes_and_merges_current_leaf_patches() {
         let root = vk::Buffer::from_raw(1);
         let stream = vk::Buffer::from_raw(2);
-        let mut writes = PageWrites::new(root, stream);
+        let second = vk::Buffer::from_raw(3);
+        let mut banks = [root; GEOM_ROOT_BANKS];
+        banks[1] = second;
+        let mut writes = PageWrites::new(banks, stream);
+        assert_eq!(
+            writes.address(Slot::Root(GEOM_ROOT_BANK_PAGES + 2)),
+            (second, 2 * ROOT_PAGE_BYTES as u64)
+        );
         let slot = Slot::Stream(4);
         let offset = STREAMING_PAGE_BYTES as u64 * 4;
         writes.patch_flag(Slot::Root(4), 4, 4);

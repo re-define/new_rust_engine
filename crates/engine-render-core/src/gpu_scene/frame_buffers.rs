@@ -4,7 +4,7 @@ use crate::{
     cluster_args,
     geometry_streaming::GeometryStreamingSystem,
     snapshot::{
-        GpuAtmosphereParams, GpuCamera, GpuFeedbackPacket, GpuInstancePatch, GpuLight,
+        CameraPacket, GpuAtmosphereParams, GpuFeedbackPacket, GpuInstancePatch, GpuLight,
         GpuPrevModel, GpuVisFrameDesc, GpuVsmFrame,
     },
 };
@@ -58,7 +58,7 @@ pub struct DynamicFrameBuffers {
     pub vsm_wanted_buf: GpuBuffer,
     /// Dynamic shadow masks and order-independent static caster signatures per virtual page.
     pub vsm_dynamic_mask_buf: GpuBuffer,
-    /// 3D Froxel Clustered LightGrid (`16×10×24 = 3840` clusters × 32 uints + 16 global header = 491,584B `GpuOnly`)!
+    /// Packed local light indices per cluster, followed by a global light header.
     pub light_grid_buf: GpuBuffer,
     /// 128-byte (`uint[32]`) GPU->CPU feedback & telemetry buffer (GpuOnly VRAM for full-speed L2 atomics!)
     pub feedback_buf: GpuBuffer,
@@ -74,7 +74,7 @@ pub struct DynamicFrameBuffers {
     pub cluster_deferred_buf: GpuBuffer,
     pub cluster_vis_pass1_buf: GpuBuffer,
     pub cluster_vis_pass2_buf: GpuBuffer,
-    /// Compute SW Micro-Triangle Rasterizer (`cluster_soft_rast.slang`, <= 24 px clusters) work queues!
+    /// Software rasterizer. Same packed triangle format as the hardware pass.
     pub cluster_soft_tri_pass1_buf: GpuBuffer,
     pub cluster_soft_tri_pass2_buf: GpuBuffer,
     pub brick_vis_unsorted_buf: GpuBuffer,
@@ -97,7 +97,7 @@ pub struct DynamicFrameBuffers {
     pub vis_frame_buf: GpuBuffer,
     /// Double-buffered 128-byte scene-agnostic `GpuWorldSurfaceParams` uniform buffer (zero Frame N-1 race!).
     pub world_surface_buf: GpuBuffer,
-    /// Double-buffered 64-byte data-driven `GpuAtmosphereParams` uniform buffer.
+    /// Double-buffered data-driven `GpuAtmosphereParams` uniform buffer.
     pub atmosphere_buf: GpuBuffer,
     /// Feedback table of tile keys and sample counts.
     pub svt_feedback_buf: GpuBuffer,
@@ -114,12 +114,12 @@ pub struct DynamicFrameBuffers {
 }
 
 impl DynamicFrameBuffers {
-    /// Borrow the traversal scratch as near and far triangle lists. The
-    /// full cut reads only ranges, the root retry reads instance IDs. Both
-    /// finish before the next use of this frame slot for traversal. Track
-    /// these same handles in the graph to order the last node read and reuse.
+    /// Resolve runs after both main-view culls and brick sorting. The shadow
+    /// walk still owns its node lists and candidate ranges, while the deferred
+    /// main cut and unsorted SW bricks are dead. Track their actual handles in
+    /// both systems so the graph enforces the last read before the new write.
     pub fn shadow_triangle_queues(&self) -> [&GpuBuffer; 2] {
-        [&self.bvh_nodes_a_buf, &self.bvh_nodes_b_buf]
+        [&self.cluster_deferred_buf, &self.brick_soft_unsorted_buf]
     }
 
     pub(super) fn new(device: &Arc<VulkanDevice>, slot: usize) -> Result<Self> {
@@ -157,7 +157,7 @@ impl DynamicFrameBuffers {
             camera_buf: buffer(
                 MemoryClass::Frame,
                 "CamBuf",
-                std::mem::size_of::<GpuCamera>() as u64,
+                std::mem::size_of::<CameraPacket>() as u64,
                 usage,
                 MemoryLocation::CpuToGpu,
             )?,
@@ -344,35 +344,35 @@ impl DynamicFrameBuffers {
             cluster_deferred_buf: buffer(
                 MemoryClass::Visibility,
                 "ClusterDeferred",
-                (GpuSceneCache::MAX_CLUSTERS * 16) as u64,
+                GpuSceneCache::DEFERRED_CLUSTERS_BYTES as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             cluster_vis_pass1_buf: buffer(
                 MemoryClass::Visibility,
                 "ClusterVisP1",
-                (GpuSceneCache::MAX_VISIBLE_TRIS * 16) as u64,
+                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             cluster_vis_pass2_buf: buffer(
                 MemoryClass::Visibility,
                 "ClusterVisP2",
-                (GpuSceneCache::MAX_VISIBLE_TRIS * 16) as u64,
+                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             cluster_soft_tri_pass1_buf: buffer(
                 MemoryClass::Visibility,
                 "ClusterSoftTriP1",
-                (GpuSceneCache::MAX_VISIBLE_TRIS * 16) as u64,
+                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             cluster_soft_tri_pass2_buf: buffer(
                 MemoryClass::Visibility,
                 "ClusterSoftTriP2",
-                (GpuSceneCache::MAX_VISIBLE_TRIS * 16) as u64,
+                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
@@ -400,7 +400,7 @@ impl DynamicFrameBuffers {
             brick_soft_unsorted_buf: buffer(
                 MemoryClass::Visibility,
                 "BrickSoftUnsorted",
-                (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
+                GpuSceneCache::UNSORTED_SOFT_BRICKS_BYTES as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,

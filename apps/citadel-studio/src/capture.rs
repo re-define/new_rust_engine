@@ -9,6 +9,60 @@ use engine_runtime::FrameInput;
 use std::path::Path;
 use std::time::Instant;
 
+/// Independent viewpoints, fixed simulation, the production temporal and post passes.
+pub(super) fn shots(
+    scene: StudioScene,
+    assets: &Path,
+    dir: &Path,
+    run: packages::StudioRun,
+    mut positions: Vec<f32>,
+) -> Result<()> {
+    let [w, h] = run.size;
+    std::fs::create_dir_all(dir)?;
+    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets, &run)?;
+    engine.synchronous_streaming = true;
+    engine.use_scene_camera = true;
+    if positions.is_empty() {
+        positions.extend(clock.audit_shots.iter().map(|s| s.1));
+    }
+    for (i, t) in positions.into_iter().enumerate() {
+        let view = scene.sample_camera(t);
+        crate::camera::prime_view(&mut engine.world, scene.camera(), view, run.size)?;
+        for f in 0..40 {
+            let input = if f == 0 {
+                FrameInput::WARMUP.with_camera_cut()
+            } else {
+                FrameInput::WARMUP
+            };
+            let sky = clock.publish_daylight(&mut engine.world, engine.hour_override, false, input);
+            let camera = make_camera(
+                scene.camera(),
+                view,
+                run.size,
+                run.size,
+                &sky,
+                jitter(f, w, h),
+            );
+            let out = engine.step_frame(camera, input, f == 39, None, sky.phase)?;
+            if f == 39 {
+                let path = dir.join(format!("shot_{i:02}.png"));
+                let rgba = out
+                    .rgba8
+                    .ok_or_else(|| anyhow::anyhow!("missing still readback"))?;
+                image::save_buffer(&path, &rgba, w, h, image::ColorType::Rgba8)?;
+                let stream = out.metrics.gpu_stream;
+                println!(
+                    "{}  t={t:.4}  {} instances, {} HLOD pages",
+                    path.display(),
+                    stream.gpu_scene_instances,
+                    stream.static_blocks.aggregated_pages
+                );
+            }
+        }
+    }
+    engine.flush_gpu()
+}
+
 pub(super) fn run_flicker_audit(
     scene: StudioScene,
     assets_root: &Path,
@@ -313,7 +367,7 @@ pub(super) fn run_video_capture(
         total_gt += outcome.gt_ms;
         total_rt += outcome.metrics.rt_ms;
         total_rhi += outcome.metrics.rhi.last_submit_ms;
-        total_tris += outcome.metrics.triangles_drawn;
+        total_tris += outcome.metrics.gpu_stream.candidate_triangles.total();
         total_contacts += outcome.contacts_this_frame as u64;
         total_migrations += engine.world.last_streaming_stats.migrations_this_frame as u64;
         total_chunks_loaded += engine.world.last_streaming_stats.chunks_loaded_this_frame as u64;
@@ -374,7 +428,7 @@ pub(super) fn run_video_capture(
         if f % 45 == 0 || f + 1 == total_frames {
             let st = engine.world.last_streaming_stats;
             println!(
-                "Frame {:4}/{:4} ({:5.1}%) | {:05.2}h ({:<12}) | GT {:4.1} RT {:4.1} RHI {:4.1}ms | {:.2}M tris | Chunks A:{} D:{} P:{} U:{} | Ent {} (Wind:{})",
+                "Frame {:4}/{:4} ({:5.1}%) | {:05.2}h ({:<12}) | GT {:4.1} RT {:4.1} RHI {:4.1}ms | {:.2}M candidate tris | Chunks A:{} D:{} P:{} U:{} | Ent {} (Wind:{})",
                 f + 1,
                 total_frames,
                 progress * 100.0,
@@ -383,7 +437,7 @@ pub(super) fn run_video_capture(
                 outcome.gt_ms,
                 outcome.metrics.rt_ms,
                 outcome.metrics.rhi.last_submit_ms,
-                outcome.metrics.triangles_drawn as f64 / 1e6,
+                outcome.metrics.gpu_stream.candidate_triangles.total() as f64 / 1e6,
                 st.active_chunks,
                 st.dormant_chunks,
                 st.proxy_chunks,
@@ -412,7 +466,7 @@ pub(super) fn run_video_capture(
         wall_s
     );
     println!(
-        "Avg Timings: GT {:.2} ms | RT {:.2} ms | RHI {:.2} ms | Avg {:.2}M tris/frame",
+        "Avg Timings: GT {:.2} ms | RT {:.2} ms | RHI {:.2} ms | Avg {:.2}M candidate tris/frame",
         total_gt / n,
         total_rt / n,
         total_rhi / n,

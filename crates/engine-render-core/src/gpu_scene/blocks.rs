@@ -20,6 +20,7 @@ pub(super) struct Binding {
     pub group: u32,
     pub flags: u32,
     pub dag: bool,
+    pub paired: bool,
     pub wind: Option<(u32, u32)>,
 }
 pub(super) struct Block<'a> {
@@ -44,12 +45,12 @@ impl GpuSceneCache {
         indexed: &mut batches::IndexedBatches,
         assets: &AssetRegistry,
         capacity: usize,
+        wind: Option<(u32, u32)>,
     ) -> Result<Option<ExtraRows>> {
         // Do not let a teleport double the scene's GPU work or evict a real
         // instance. Never apply one side of a complementary mask in isolation.
-        const EXTRA_BUDGET: usize = 4096;
         let rows: usize = masks.outgoing.iter().map(|(p, _)| p.rows.len()).sum();
-        if rows > capacity.min(EXTRA_BUDGET) {
+        if rows > capacity {
             return Ok(None);
         }
         let offset = blocks.len();
@@ -61,7 +62,8 @@ impl GpuSceneCache {
                 return Ok(None);
             };
             let n = page.rows.len() as u32;
-            let flags = u32::from(*code) << 24;
+            let flags =
+                super::systems::draw_flags(false, false, page.wind) | (u32::from(*code) << 24);
             let binding = Binding {
                 mesh: mesh.mesh_idx,
                 material,
@@ -69,7 +71,8 @@ impl GpuSceneCache {
                 group: trial.add(&mesh, flags, n),
                 flags,
                 dag: mesh.dag.is_some(),
-                wind: None,
+                paired: masks.paired,
+                wind: if page.wind { wind } else { None },
             };
             if binding.dag {
                 extra.dag_rows += n;
@@ -85,6 +88,7 @@ impl GpuSceneCache {
             return Ok(None);
         }
         for &(slot, code) in &masks.incoming {
+            blocks[slot].binding.paired = masks.paired;
             blocks[slot].binding.flags |= u32::from(code) << 24;
         }
         *indexed = trial;
@@ -92,17 +96,22 @@ impl GpuSceneCache {
     }
 }
 
+const ABSENT: u32 = u32::MAX;
 struct Resident {
     page: Arc<StaticPage>,
     previous: Option<Binding>,
     ranges: Vec<Range<usize>>,
     clear_motion_flag: bool,
+    source: u32,
 }
+
 #[derive(Default)]
 pub(super) struct Blocks {
-    current: HashMap<u32, Resident>,
-    next: HashMap<u32, Resident>,
-    used: Vec<Range<usize>>,
+    // Directory ids are dense and stable until a catalog reload. Keep only
+    // the index per page. The large binding state belongs to the active cut.
+    lookup: Vec<u32>,
+    current: Vec<Resident>,
+    occupied: Vec<u8>,
     holes: Vec<Range<usize>>,
 }
 
@@ -125,51 +134,77 @@ fn allocate(holes: &mut Vec<Range<usize>>, mut count: usize, out: &mut Vec<Range
 
 impl Blocks {
     fn reserve(&mut self, blocks: &[Block<'_>], tail: Range<usize>) {
-        self.next.clear();
         let mut needs_space = false;
-        for b in blocks {
+        for (source, b) in blocks.iter().enumerate() {
             let page = b.page;
-            let old = self
-                .current
-                .remove(&page.id)
-                .filter(|r| Arc::ptr_eq(&r.page, page));
-            let mut resident = old.unwrap_or_else(|| Resident {
-                page: Arc::clone(page),
-                previous: None,
-                ranges: Vec::new(),
-                clear_motion_flag: false,
-            });
-            if !resident
+            let id = page.id as usize;
+            if id >= self.lookup.len() {
+                self.lookup.resize(id + 1, ABSENT);
+            }
+            let slot = &mut self.lookup[id];
+            if *slot == ABSENT {
+                *slot = self.current.len() as u32;
+                self.current.push(Resident {
+                    page: Arc::clone(page),
+                    previous: None,
+                    ranges: Vec::new(),
+                    clear_motion_flag: false,
+                    source: ABSENT,
+                });
+            }
+            let resident = &mut self.current[*slot as usize];
+            debug_assert_eq!(resident.source, ABSENT);
+            resident.source = source as u32;
+            // A new directory may recycle the same numeric id for different rows.
+            if !Arc::ptr_eq(&resident.page, page) {
+                resident.page = Arc::clone(page);
+                resident.previous = None;
+                resident.ranges.clear();
+            } else if resident
                 .ranges
                 .iter()
-                .all(|r| r.start >= tail.start && r.end <= tail.end)
+                .any(|r| r.start < tail.start || r.end > tail.end)
             {
                 resident.ranges.clear();
             }
             needs_space |= resident.ranges.is_empty();
-            let replaced = self.next.insert(page.id, resident);
-            debug_assert!(replaced.is_none());
         }
-        self.current.clear();
-        std::mem::swap(&mut self.current, &mut self.next);
+
+        let mut i = 0;
+        while i < self.current.len() {
+            if self.current[i].source == ABSENT {
+                let old = self.current.swap_remove(i);
+                self.lookup[old.page.id as usize] = ABSENT;
+                if let Some(moved) = self.current.get(i) {
+                    self.lookup[moved.page.id as usize] = i as u32;
+                }
+            } else {
+                i += 1;
+            }
+        }
         if !needs_space {
             return;
         }
-        self.used.clear();
-        self.used
-            .extend(self.current.values().flat_map(|v| v.ranges.iter().cloned()));
-        self.used.sort_unstable_by_key(|v| v.start);
-        self.holes.clear();
-        let mut end = tail.start;
-        for r in &self.used {
-            debug_assert!(end <= r.start);
-            if end < r.start {
-                self.holes.push(end..r.start);
-            }
-            end = r.end;
+
+        // Linear in the bounded GPU tail, even for a cut of single-row pages.
+        // Existing ranges never move merely because another block changed.
+        self.occupied.clear();
+        self.occupied.resize(tail.len(), 0);
+        for r in self.current.iter().flat_map(|b| &b.ranges) {
+            self.occupied[r.start - tail.start..r.end - tail.start].fill(1);
         }
-        if end < tail.end {
-            self.holes.push(end..tail.end);
+        self.holes.clear();
+        let mut i = 0;
+        while i < self.occupied.len() {
+            if self.occupied[i] != 0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < self.occupied.len() && self.occupied[i] == 0 {
+                i += 1;
+            }
+            self.holes.push(start + tail.start..i + tail.start);
         }
         self.holes.reverse();
     }
@@ -185,9 +220,10 @@ pub(super) fn sync(
     let tail = cache.slots.len()..cache.previous.len();
     let states = &mut cache.blocks;
     states.reserve(blocks, tail);
-    for b in blocks {
+    for resident in &mut states.current {
+        let source = std::mem::replace(&mut resident.source, ABSENT);
+        let b = &blocks[source as usize];
         let page = b.page;
-        let resident = states.current.get_mut(&page.id).unwrap();
         let moved = resident.ranges.is_empty();
         if moved {
             allocate(&mut states.holes, page.rows.len(), &mut resident.ranges);
@@ -196,7 +232,7 @@ pub(super) fn sync(
         // Complementary coverage is only generated for the same static surface.
         // Keep its camera reprojection on the first frame of the new page. The
         // depth/normal tests still reject disocclusions and changed silhouettes.
-        let invalid = resident.previous.map_or(binding.flags >> 24 == 0, |old| {
+        let invalid = resident.previous.map_or(!binding.paired, |old| {
             old.revision != binding.revision || old.material != binding.material
         });
         if !moved && !force && !resident.clear_motion_flag && resident.previous == Some(binding) {

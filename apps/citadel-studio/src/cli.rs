@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
-    DirectMode, GeometryTuning, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
+    DirectMode, GeometryTuning, IndirectMode, ParticleMode, PcgMode, ReflectionMode, RenderOptions,
+    ShadowMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -8,7 +9,8 @@ use std::{path::PathBuf, str::FromStr};
 pub(super) const HELP: &str =
     "citadel-studio [--scene <name|folder|scene.json>] [--assets <dir>] [--npcs <count>]
   [--width <pixels>] [--height <pixels>]    default 1280x720
-  [--shadows auto|mega|vsm] [--direct mega|clustered] [--gi gi12|ibl]
+  [--hour <0..24>]                       lock the sky clock in runtime modes
+  [--shadows auto|mega|vsm] [--direct mega|clustered] [--gi gi12|ibl] [--reflections screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -21,6 +23,7 @@ pub(super) const HELP: &str =
     [--dag-hiz all|none|instance|node|cluster] [--dag-flat] [--dag-expand <0..32768>]
     [--sw-triangle-px <0..28>] [--sw-brick-px <0..14>]
   --system-graphs <dir> [--graph-frame <n>]    World, render, GPU and RHI, default frame 12
+  --shots <dir> [--at <0..1>]...                       warm up and save PNG stills
   --flicker-audit <dir>
   --record-video <out.mp4> [--keyframes-dir <dir>] [--fps <rate>] [--seconds <duration>]
 Without a mode the interactive studio opens.";
@@ -33,6 +36,7 @@ pub(super) enum Mode {
     CookCells(PathBuf),
     Benchmark(u32),
     Audit(PathBuf),
+    Shots(PathBuf),
     Graphs(PathBuf),
     Record(PathBuf),
 }
@@ -64,6 +68,8 @@ pub(super) struct Options {
     pub graph_frame: Option<u32>,
     pub benchmark: BenchmarkOptions,
     pub keyframes: Option<PathBuf>,
+    pub positions: Vec<f32>,
+    pub hour: Option<f32>,
     pub timing: Timing,
 }
 
@@ -101,6 +107,8 @@ impl Options {
                 gpu_budget_bytes: 0,
             },
             keyframes: None,
+            positions: Vec::new(),
+            hour: None,
             timing: Timing {
                 fps: 30,
                 seconds: 30.0,
@@ -120,6 +128,7 @@ impl Options {
                 "--cook-cells" => Mode::CookCells(value(&mut args, &flag)?),
                 "--benchmark" => Mode::Benchmark(value(&mut args, &flag)?),
                 "--system-graphs" => Mode::Graphs(value(&mut args, &flag)?),
+                "--shots" => Mode::Shots(value(&mut args, &flag)?),
                 "--flicker-audit" => Mode::Audit(value(&mut args, &flag)?),
                 "--record-video" => Mode::Record(value(&mut args, &flag)?),
                 _ => {
@@ -146,6 +155,14 @@ impl Options {
                                 "ibl" => IndirectMode::Ibl,
                                 _ => bail!("--gi expects gi12|ibl"),
                             }
+                        }
+                        "--reflections" => {
+                            opts.render.reflections =
+                                match value::<String>(&mut args, &flag)?.as_str() {
+                                    "screen" => ReflectionMode::Screen,
+                                    "off" => ReflectionMode::Off,
+                                    _ => bail!("--reflections expects screen|off"),
+                                }
                         }
                         "--particles" => {
                             opts.render.particles =
@@ -241,6 +258,8 @@ impl Options {
                             *dst = value(&mut args, &flag)?;
                             ensure!((0.0..=limit).contains(dst), "{flag} expects 0..{limit}");
                         }
+                        "--at" => opts.positions.push(value(&mut args, &flag)?),
+                        "--hour" => opts.hour = Some(value(&mut args, &flag)?),
                         "--keyframes-dir" => opts.keyframes = Some(value(&mut args, &flag)?),
                         "--fps" => {
                             video_flags = true;
@@ -276,6 +295,20 @@ impl Options {
         ensure!(
             !opts.validation || !matches!(opts.mode, Mode::CookCells(_) | Mode::Bake | Mode::List),
             "resource validation requires a runtime mode"
+        );
+        ensure!(
+            opts.positions.is_empty() || matches!(opts.mode, Mode::Shots(_)),
+            "--at requires --shots"
+        );
+        ensure!(
+            opts.hour.is_none()
+                || !matches!(opts.mode, Mode::CookCells(_) | Mode::Bake | Mode::List),
+            "--hour requires a runtime mode"
+        );
+        ensure!(
+            opts.positions.iter().all(|t| (0.0..=1.0).contains(t))
+                && opts.hour.is_none_or(|h| (0.0..=24.0).contains(&h)),
+            "shot outside tour or clock range"
         );
         let mut outputs = std::collections::HashSet::new();
         let video = if let Mode::Record(path) = &opts.mode {
@@ -398,6 +431,12 @@ mod tests {
     fn trace_is_optional_and_paths_are_distinct() -> Result<()> {
         let opts = parse("--trace t.json --trace-stride 4 --benchmark 16 --gpu-profile cpu.csv")?;
         assert_eq!(opts.trace_stride, Some(4));
+        assert_eq!(parse("--record-video a.mp4 --hour 13")?.hour, Some(13.));
+        assert_eq!(parse("--benchmark 120 --hour 0")?.hour, Some(0.));
+        assert!(parse("--benchmark 120 --at 0.5").is_err());
+        assert!(parse("--list-scenes --hour 12").is_err());
+        assert!(parse("--hour NaN").is_err());
+        assert!(parse("--hour 24.01").is_err());
         assert!(parse("--resource-report gpu.json")?.validation);
         assert!(parse("--resource-report log --trace ./log").is_err());
         assert!(parse("--validate-resources --list-scenes").is_err());
@@ -425,7 +464,8 @@ mod tests {
                 direct: DirectMode::Clustered,
                 indirect: IndirectMode::Ibl,
                 pcg: PcgMode::Off,
-                particles: ParticleMode::Snow
+                particles: ParticleMode::Snow,
+                reflections: ReflectionMode::Screen,
             }
         );
         Ok(())

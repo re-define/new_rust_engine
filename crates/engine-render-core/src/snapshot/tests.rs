@@ -891,3 +891,79 @@ fn static_mesh_and_cluster_handles_share_their_page_through_physics_activation()
     }
     Ok(())
 }
+
+#[test]
+fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Result<()> {
+    use crate::layout::MAX_LIGHTS;
+    use engine_world::LightComponent;
+    let mut world = World::new(Default::default(), 8)?;
+    let mut add = |z, light| {
+        world.spawn(EntitySpawnDesc {
+            tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
+            world_position: DVec3::new(0., 0., z),
+            light: Some(light),
+            ..Default::default()
+        })
+    };
+    let point = |power| LightComponent::point([1.; 3], power, 12., 0.1);
+    let mut distant = Vec::new();
+    for _ in 0..MAX_LIGHTS + 32 {
+        distant.push(add(-120., point(1.))?);
+    }
+    let near = add(-2., point(90.))?;
+    let rear = add(25., point(1e5))?;
+    let tube = add(
+        13.,
+        LightComponent {
+            kind: LightKind::TubeArea {
+                length: 8.,
+                radius: 0.1,
+                range: 11.,
+            },
+            ..point(100.)
+        },
+    )?;
+    let sun = add(
+        0.,
+        LightComponent::directional([1.; 3], 1., 0.5, 0.).with_casts_shadows(true),
+    )?;
+    let mut cache = ExtractionCache::default();
+    let mut extract = |w: &World, tick, epoch| {
+        cache
+            .extract(
+                w,
+                &AssetRegistry::new(),
+                SnapshotInput {
+                    time: engine_core::time::FrameTime {
+                        history_epoch: epoch,
+                        ..test_time(tick)
+                    },
+                    camera: test_camera(),
+                    prev_view_proj: Mat4::IDENTITY,
+                    entity_skin_slices: &SkinSlices::default(),
+                    entity_prev_skin_slices: &SkinSlices::default(),
+                    foliage_skin_base: None,
+                    prev_foliage_skin_base: None,
+                    skin_matrices: vec![],
+                    selected_entity: None,
+                },
+            )
+            .scene
+    };
+    let first = extract(&world, 1, 1);
+    assert_eq!(first.lights.len(), MAX_LIGHTS as usize);
+    assert_eq!(first.light_load, [MAX_LIGHTS + 36, 35]);
+    assert_eq!(
+        first.light_entities[first.primary_shadow_light_idx as usize],
+        sun
+    );
+    assert!(first.light_entities.contains(&near));
+    assert!(first.light_entities.contains(&tube));
+    assert!(!first.light_entities.contains(&rear));
+    let new = distant.pop().unwrap();
+    assert!(!first.light_entities.contains(&new));
+    world.insert_component(new, point(1.1));
+    assert_eq!(extract(&world, 2, 1).light_entities, first.light_entities);
+    assert!(extract(&world, 3, 3).light_entities.contains(&new));
+    Ok(())
+}

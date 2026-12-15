@@ -35,17 +35,23 @@ pub enum IndirectMode {
     Ibl,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ParticleMode {
+pub enum ReflectionMode {
     #[default]
+    Screen,
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ParticleMode {
     Fireflies,
     Snow,
+    #[default]
     Off,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PcgMode {
-    #[default]
     Scatter,
     Grid,
+    #[default]
     Off,
 }
 
@@ -54,6 +60,7 @@ pub struct RenderOptions {
     pub shadow: ShadowMode,
     pub direct: DirectMode,
     pub indirect: IndirectMode,
+    pub reflections: ReflectionMode,
     pub particles: ParticleMode,
     pub pcg: PcgMode,
 }

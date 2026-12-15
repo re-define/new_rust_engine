@@ -42,6 +42,7 @@ pub struct RenderBlackboard {
     pub raw_direct: RdgImageId,
     pub raw_indirect: RdgImageId,
     pub resolved_lighting: RdgImageId,
+    pub reflections: RdgImageId,
     /// 160×90×64 Froxel Volumetric Fog Atlas (`1280×720`)
     pub vol_fog_raw: RdgImageId,
     pub vol_fog_integrated: RdgImageId,
@@ -184,6 +185,15 @@ impl RenderBlackboard {
                 ),
                 vk::ImageLayout::UNDEFINED,
                 ar.resolved_lighting,
+            ),
+            reflections: rdg.register_aliased_image(
+                FrameRenderTargets::as_rdg_resource(
+                    &t.reflections,
+                    s.reflections_s,
+                    s.reflections_u,
+                ),
+                vk::ImageLayout::UNDEFINED,
+                ar.reflections,
             ),
             vol_fog_raw: rdg.register_aliased_image(
                 FrameRenderTargets::as_rdg_resource(

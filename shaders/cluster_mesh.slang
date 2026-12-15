@@ -53,7 +53,7 @@ void ms_main(
     GpuMeshlet m;
 
     if (valid) {
-        job = ((uint4*)pc.visible_clusters_bda)[slot];
+        job = unpackTriangleJob(((uint2*)pc.visible_clusters_bda)[slot]);
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
         fetchPagedCluster(cam, job.y, page_bda, hdr, m);
         vcnt = min(m.vertex_count, 64u);

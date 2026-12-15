@@ -1,11 +1,13 @@
 //! Scene packages consist of a validated manifest and a registered builder.
 //! The application chooses which builders to link. No GPU is needed to inspect a package.
+mod clock;
 use crate::{
     EngineConfig, EngineRuntime, NpcAgent,
     camera::CameraPath,
     runtime::{RespawnPolicy, RotationMotor},
 };
 use anyhow::{Context, Result, ensure};
+pub use clock::{AuditShot, CelestialFrame, SceneClock};
 use engine_assets::{AssetRegistry, SkeletonAsset};
 use engine_core::{AssetHandle, EntityId};
 use engine_physics::PhysicsBodySpawn;
@@ -63,6 +65,11 @@ impl SceneBuilder<'_> {
     }
     pub fn assets(&self) -> Arc<AssetRegistry> {
         Arc::clone(&self.runtime.assets)
+    }
+    /// Cooked render archives provide the original placements. Builders can
+    /// still register their mesh library, but can skip expanding the world.
+    pub fn needs_source_cells(&self) -> bool {
+        self.cells.is_some()
     }
     /// Publish at the end of scene construction. Later submissions replace
     /// the same source coordinate. Explicit files override all builder rows.

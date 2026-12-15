@@ -48,7 +48,7 @@ fn main() -> Result<()> {
     }
     let scene = registry.open(packages::resolve_scene(
         &root,
-        args.scene.as_deref().unwrap_or("highpass"),
+        args.scene.as_deref().unwrap_or("afterlight"),
     ))?;
     let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
     let first = if matches!(args.mode, Mode::Benchmark(_)) {
@@ -71,6 +71,7 @@ fn main() -> Result<()> {
         trace: trace.clone(),
         size: args.size,
         npcs,
+        hour: args.hour,
         render: args.render,
     };
     let result = match args.mode {
@@ -92,6 +93,7 @@ fn main() -> Result<()> {
             benchmark::run_benchmark(scene, &assets, run, frames, args.benchmark)
         }
         Mode::Graphs(dir) => graphs::run(scene, &assets, &dir, run, args.graph_frame.unwrap_or(12)),
+        Mode::Shots(dir) => capture::shots(scene, &assets, &dir, run, args.positions),
         Mode::Audit(dir) => capture::run_flicker_audit(scene, &assets, &dir, run),
         Mode::Record(out) => capture::run_video_capture(
             scene,

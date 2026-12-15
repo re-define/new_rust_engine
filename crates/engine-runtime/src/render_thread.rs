@@ -29,7 +29,6 @@ pub struct RenderThreadMetrics {
     pub visibility: Option<Arc<[u64]>>,
     pub width: u32,
     pub height: u32,
-    pub triangles_drawn: u64,
     pub skeletal_foliage_entities: u32,
 }
 
@@ -394,7 +393,6 @@ fn execute_render_frame(
             gpu_memory: *gpu_scene.memory_stats(),
             width: gpu_scene.targets.width,
             height: gpu_scene.targets.height,
-            triangles_drawn: gpu_scene.total_triangles_drawn,
             skeletal_foliage_entities: gpu_scene.active_skeletal_foliage_count,
         },
         rgba,

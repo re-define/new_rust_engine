@@ -5,29 +5,31 @@ use engine_render_core::{
     ParticleMode, PcgMode, RenderOptions, ShadowMode,
 };
 use engine_runtime::EngineRuntime;
+use engine_runtime::scene::CelestialFrame;
 use engine_world::{ClusterGeometryComponent, EntitySpawnDesc, GeometryMode};
 use glam::{DVec3, Vec3};
-use scene_shared::day_night::CelestialFrame;
 use std::sync::Arc;
 
 const SIZE: [u32; 2] = [641, 359];
-const CENTER: DVec3 = DVec3::new(4., 96., 4.);
+const CENTER: DVec3 = DVec3::new(4., 310., 4.);
 const DIRECTION: DVec3 = DVec3::new(0., 0.8, 0.6);
 
 fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let scene = packages::catalog()?.open(root.join("scenes/highpass"))?;
+    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
     let run = packages::StudioRun {
+        hour: None,
         trace: Default::default(),
         validation: Default::default(),
         size: SIZE,
-        npcs: 36,
+        npcs: 0,
         render: RenderOptions {
             shadow: ShadowMode::Vsm,
             direct: DirectMode::Clustered,
             indirect: IndirectMode::Ibl,
             particles: ParticleMode::Off,
-            pcg: PcgMode::Scatter,
+            pcg: PcgMode::Off,
+            reflections: engine_render_core::ReflectionMode::Off,
         },
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
@@ -63,11 +65,12 @@ fn capture(
     phase: &str,
     setting: GeometryTuning,
     count: usize,
+    input: FrameInput,
 ) -> Result<(Arc<[u64]>, GpuStreamStats)> {
     engine.render_config.geometry = setting;
-    let mut out = engine.step_frame(view.clone(), FrameInput::WARMUP, true, None, phase)?;
+    let mut out = engine.step_frame(view.clone(), input, true, None, phase)?;
     for _ in 1..count {
-        out = engine.step_frame(view.clone(), FrameInput::WARMUP, true, None, phase)?;
+        out = engine.step_frame(view.clone(), input, true, None, phase)?;
     }
     let stats = out.metrics.gpu_stream;
     assert_eq!(
@@ -96,9 +99,16 @@ fn compare(a: &[u64], b: &[u64]) {
     let mut changed = 0usize;
     let mut missing = 0usize;
     let mut worst = 0f32;
-    for (&x, &y) in a.iter().zip(b) {
+    for (index, (&x, &y)) in a.iter().zip(b).enumerate() {
         let z = |v: u64| f32::from_bits((v >> 32) as u32);
         let (before, after) = (z(x), z(y));
+        if before != after && changed < 4 {
+            println!(
+                "Vis64 mismatch at ({},{}): {x:016x} vs {y:016x}",
+                index % SIZE[0] as usize,
+                index / SIZE[0] as usize
+            );
+        }
         changed += usize::from(before != after);
         missing += usize::from((before == 0.) != (after == 0.));
         worst = worst.max((before - after).abs());
@@ -111,11 +121,11 @@ fn compare(a: &[u64], b: &[u64]) {
 }
 
 #[test]
-#[ignore = "requires Vulkan and Highpass assets"]
+#[ignore = "requires Vulkan and Afterlight assets"]
 fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()> {
     let (mut engine, scene, cel) = fixture()?;
     let reference = single_level();
-    let mut frame = |at, setting, count| {
+    let mut frame = |at, setting, count, input| {
         let view = make_camera(
             scene.camera(),
             scene.sample_camera(at),
@@ -124,11 +134,11 @@ fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()>
             &cel,
             [0.; 2],
         );
-        capture(&mut engine, &view, cel.phase, setting, count)
+        capture(&mut engine, &view, cel.phase, setting, count, input)
     };
     let mut seen = [false; 4];
     for at in [0., 0.32, 0.57] {
-        let (depth, base) = frame(at, reference, 28)?;
+        let (depth, base) = frame(at, reference, 28, FrameInput::WARMUP)?;
         assert_eq!(base.traversal.fused_groups, 0);
         assert_eq!(base.traversal.deferred, 0);
         seen[0] |= base.traversal.simple > 0;
@@ -141,6 +151,7 @@ fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()>
                 ..reference
             },
             10,
+            FrameInput::WARMUP,
         )?;
         assert!(wide.traversal.fused_groups > 0 && wide.traversal.shadow_ranges > 0);
         assert!(wide.traversal.shadow_shared > 0);
@@ -148,7 +159,7 @@ fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()>
         // been rejected. The winning depth must nevertheless be bit-identical.
         assert_eq!(base.shadow_far_clusters, wide.shadow_far_clusters);
         compare(&depth, &fused);
-        let (temporal, culled) = frame(at, GeometryTuning::default(), 12)?;
+        let (temporal, culled) = frame(at, GeometryTuning::default(), 12, FrameInput::WARMUP)?;
         seen[2] |= culled.traversal.deferred > 0;
         assert!(culled.traversal.recovered <= culled.traversal.deferred);
         seen[3] |= culled.traversal.cell_frustum > 0;
@@ -160,8 +171,14 @@ fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()>
     let mut recovered = 0;
     for step in 1..=20 {
         let at = 0.57 + step as f32 * 0.001;
-        let (moving, a) = frame(at, GeometryTuning::default(), 1)?;
-        let (reference, b) = frame(at, reference, 1)?;
+        let (moving, a) = frame(at, GeometryTuning::default(), 1, FrameInput::WARMUP)?;
+        // Re-render the same presentation instant. A second warmup tick would
+        // advance the indexed HLOD masks independently of the NDAG traversal.
+        let (reference, b) = frame(at, reference, 1, FrameInput::interactive(0., 0.))?;
+        assert_eq!(
+            a.static_blocks.transition_rows,
+            b.static_blocks.transition_rows
+        );
         compare(&reference, &moving);
         recovered += a.traversal.recovered + b.traversal.recovered;
     }
@@ -173,13 +190,14 @@ fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()>
 }
 
 #[test]
-#[ignore = "requires Vulkan and Highpass assets"]
+#[ignore = "requires Vulkan and Afterlight assets"]
 fn ndag_recovers_complete_cells_as_soon_as_the_occluder_leaves() -> Result<()> {
     let (mut engine, scene, cel) = fixture()?;
     let reference = single_level();
     let view = sky_view(&scene, &cel);
-    let frame =
-        |e: &mut EngineRuntime, setting, count| capture(e, &view, cel.phase, setting, count);
+    let frame = |e: &mut EngineRuntime, setting, count| {
+        capture(e, &view, cel.phase, setting, count, FrameInput::WARMUP)
+    };
     // Pack enough objects into one Morton tile to guarantee at least two
     // complete cells irrespective of the surrounding scene's slot order.
     // Removing the only occluder must reveal the whole set in this frame.
@@ -255,13 +273,14 @@ fn ndag_recovers_complete_cells_as_soon_as_the_occluder_leaves() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires Vulkan and Highpass assets"]
+#[ignore = "requires Vulkan and Afterlight assets"]
 fn ndag_skin_bounds_include_the_unweighted_vertices_in_a_mixed_mesh() -> Result<()> {
     let (mut engine, scene, cel) = fixture()?;
     let reference = single_level();
     let view = sky_view(&scene, &cel);
-    let frame =
-        |e: &mut EngineRuntime, setting, count| capture(e, &view, cel.phase, setting, count);
+    let frame = |e: &mut EngineRuntime, setting, count| {
+        capture(e, &view, cel.phase, setting, count, FrameInput::WARMUP)
+    };
     let pixels = |depth: &[u64]| depth.iter().filter(|x| *x >> 32 != 0).count();
     let (empty, _) = frame(&mut engine, reference, 4)?;
     assert_eq!(pixels(&empty), 0);
@@ -269,7 +288,7 @@ fn ndag_skin_bounds_include_the_unweighted_vertices_in_a_mixed_mesh() -> Result<
     // Use a dormant actor's one-joint palette. Weighted vertices are
     // translated beyond the right plane. Zero-weight vertices must remain
     // in their bind position, even when the parent mask contains that joint.
-    let source = *engine.agent_ids().last().unwrap();
+    let source = probe_actor(&mut engine)?;
     engine.world.insert_component(
         source,
         engine_runtime::AgentPolicy {

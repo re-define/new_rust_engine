@@ -204,7 +204,12 @@ impl GeometryStreamingSystem {
     ) -> Result<Vec<StagingCopyCmd>> {
         self.poll_reads();
         self.protect_pending_parents();
-        let mut writes = PageWrites::new(self.root_pool_buf.handle, self.stream_pool_buf.handle);
+        let banks = std::array::from_fn(|i| {
+            self.root_banks
+                .get(i)
+                .map_or(vk::Buffer::null(), |b| b.handle)
+        });
+        let mut writes = PageWrites::new(banks, self.stream_pool_buf.handle);
         // Allow the ring to wrap at the largest possible page in this batch.
         let mut available = staging
             .available_bytes()

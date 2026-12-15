@@ -36,7 +36,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint batch = draw.x;
     uint base = draw.y;
     if ((flags & INST_FLAG_CAST_SHADOW_FAR) != 0u &&
-        touchesFarReceiver(pc.wanted_bda,cam,center,max(inst.bounds_sphere.w,1.5)+1.25)) {
+        touchesFarReceiver(pc.wanted_bda,cam,center,(max(inst.bounds_sphere.w,1.5)+1.25).xx)) {
         uint dst;
         InterlockedAdd(((IndirectDrawCmd*)pc.indirect_far_bda)[batch].instance_count,1u,dst);
         ((uint*)pc.visible_far_bda)[base+dst] = idx << 3u;
@@ -50,7 +50,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint views = 0u;
     [unroll] for (uint level=0u; level<VSM_LEVELS; ++level) {
         uint64_t dirty = masks[level+offset];
-        if (dirty!=0ull && (dirty & vsmCoverage(frame,level,xy,radius))!=0ull)
+        if (dirty!=0ull && (dirty & vsmCoverage(frame,level,xy,radius.xx))!=0ull)
             views |= 1u << level;
     }
     if (views==0u) return;

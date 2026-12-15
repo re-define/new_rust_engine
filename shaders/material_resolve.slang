@@ -207,20 +207,8 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     uint part_slot = ASSEMBLY_PART_NONE;
 
     if (kind == VIS_KIND_DAG_TRI) {
-        uint raw_slot = (vis_id >> 7u) & 0x3FFFFFu;
-        bool is_soft_tri = (raw_slot & VIS_DAG_SOFT_BIT) != 0u;
-        uint slot = raw_slot & 0x1FFFFFu;
         tri_idx = vis_id & 0x7Fu;
-        uint4 job;
-        if (is_soft_tri) {
-            job = (pass_bit == 0u)
-                ? ((uint4*)vf.soft_tri_p1_bda)[slot]
-                : ((uint4*)vf.soft_tri_p2_bda)[slot];
-        } else {
-            job = (pass_bit == 0u)
-                ? ((uint4*)vf.vis_tri_p1_bda)[slot]
-                : ((uint4*)vf.vis_tri_p2_bda)[slot];
-        }
+        uint4 job = loadVisTriangle(vf, vis_id);
         inst_idx = job.x;
         meshlet_idx = job.y;
         part_slot = job.w;
@@ -263,7 +251,12 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     );
     GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[eff_mat_idx];
 
-    float3 world_pos = float3(0.0);
+    // Anchor motion at the winning sample. At a grazing angle the projected
+    // determinant of a long, narrow triangle can lose several bits. A second
+    // reconstruction from its barycentrics would turn that error into velocity
+    // even when the object and camera were both completely stationary.
+    float4 hit = mul(cam.inv_view_proj, float4(pixel_ndc, rev_z_depth, 1.0));
+    float3 world_pos = hit.xyz / max(abs(hit.w), 1e-6);
     float3 wn = float3(0.0, 1.0, 0.0);
     float2 uv = float2(0.0);
     float2 ddx_uv = float2(0.0);
@@ -281,9 +274,6 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     float vox_ndf_alpha = 0.0;
 
     if (is_voxel_brick) {
-        float4 wp4 = mul(cam.inv_view_proj, float4(pixel_ndc, rev_z_depth, 1.0));
-        world_pos = wp4.xyz / max(abs(wp4.w), 1e-6);
-
         uint64_t page_bda;
         GpuGeomPageHeader hdr;
         GpuMeshlet m;
@@ -368,7 +358,6 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         float4 c2 = mul(cam.view_proj, float4(wp2, 1.0));
 
         AnalyticBary b = computeAnalyticBary(c0, c1, c2, pixel_ndc, inv_screen);
-        world_pos = wp0 * b.lambda.x + wp1 * b.lambda.y + wp2 * b.lambda.z;
         wn = normalize(wn0 * b.lambda.x + wn1 * b.lambda.y + wn2 * b.lambda.z + float3(0.0, 1e-5, 0.0));
         uv = v0.uv * b.lambda.x + v1.uv * b.lambda.y + v2.uv * b.lambda.z;
 
@@ -379,10 +368,14 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         ddx_n  = wn0 * b.ddx.x + wn1 * b.ddx.y + wn2 * b.ddx.z;
         ddy_n  = wn0 * b.ddy.x + wn1 * b.ddy.y + wn2 * b.ddy.z;
 
-        // Use the visible triangle's perspective-correct barycentrics for
-        // both traditional and paged hardware/software cluster rasterization.
+        // Interpolate the change in pose, not a second absolute position.
+        // This includes instance, assembly, bone and water deformation. The
+        // previous view projection already accounts for camera displacement.
+        float3 cur_local = lp0 * b.lambda.x + lp1 * b.lambda.y + lp2 * b.lambda.z;
         float3 prev_local = plp0 * b.lambda.x + plp1 * b.lambda.y + plp2 * b.lambda.z;
-        previous_position = mul(inst_prev_model, float4(prev_local, 1.0)).xyz;
+        float3 displacement = mul(inst_prev_model, float4(prev_local, 1.0)).xyz
+                            - mul(inst_model, float4(cur_local, 1.0)).xyz;
+        previous_position = world_pos + displacement;
 
         if ((SHADING_BIN == SHADING_PBR || SHADING_BIN == SHADING_TOON)
             && (mat.extra_slots.w & MAT_FLAG_UV_LUT) != 0u

@@ -28,6 +28,10 @@ pub struct DagTraversalStats {
     pub shadow_spill: u32,
     pub ranges: u32,
     pub shadow_ranges: u32,
+    /// Requested queue slots before capacity clipping. Rows are BFS level maximum,
+    /// ranges, hardware/software triangle clusters and hardware/software brick jobs.
+    /// Columns separate the main view and the current-depth recovery pass.
+    pub queue_demand: [[u32; 2]; 6],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -48,8 +52,25 @@ pub struct StaticBlockStats {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub struct TriangleCandidates {
+    pub clustered: u64,
+    pub indexed: u64,
+}
+impl TriangleCandidates {
+    pub fn total(self) -> u64 {
+        self.clustered + self.indexed
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct GpuStreamStats {
+    /// Current GPU Scene after HLOD, before visible-set and cluster selection.
+    pub candidate_triangles: TriangleCandidates,
+    /// Retired feedback for traditional main-view draws, including Hi-Z recovery.
+    pub effective_indexed_tris_main: u32,
     pub static_blocks: StaticBlockStats,
+    /// Resident, selected and rejected by the visible-light budget.
+    pub lights: [u32; 3],
     /// Source of GPU feedback counters. CPU pool occupancy is current.
     pub feedback_frame_id: Option<u64>,
     /// Real compressed BC7/BC5 Streaming Virtual Texture (SVT) telemetry from `VirtualTextureSystem`
@@ -57,6 +78,9 @@ pub struct GpuStreamStats {
     pub svt_tiles_capacity: u32,
     pub svt_tiles_uploaded_this_frame: u32,
     pub svt_cache_hits: u64,
+    /// Unique GPU feedback keys without a matching physical tile on this tick.
+    pub svt_cache_misses: u32,
+    pub svt_tiles_evicted: u32,
     pub svt_feedback_requests: u32,
     pub svt_feedback_probe_failures: u32,
     pub svt_residency_mip_bias: f32,
@@ -118,6 +142,7 @@ pub struct GpuStreamStats {
     pub geom_pages_evicted_this_frame: u32,
     pub geom_total_pages_streamed: u64,
     pub geom_total_pages_evicted: u64,
+    pub geom_total_pages_retired: u64,
     pub geom_feedback_requests: u32,
     pub geom_prefetched_pages: u32,
     pub geom_shadow_requests: u32,

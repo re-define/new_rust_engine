@@ -13,7 +13,7 @@ struct SoftTriPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
-    uint64_t soft_tri_jobs_bda; // uint4[]: (inst_idx, meshlet_idx, 0, part_slot)
+    uint64_t soft_tri_jobs_bda; // uint2[] packed by packTriangleJob
     uint64_t vis64_bda;
     uint64_t cluster_args_bda;
     uint count_word_idx;        // 95 = pass1, 99 = pass2
@@ -33,7 +33,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], DAG_TRI_LIMIT);
     if (slot >= total) return;
 
-    uint4 job = ((uint4*)pc.soft_tri_jobs_bda)[slot];
+    uint4 job = unpackTriangleJob(((uint2*)pc.soft_tri_jobs_bda)[slot]);
     uint inst_idx = job.x;
     uint meshlet_idx = job.y;
 

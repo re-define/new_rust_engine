@@ -68,24 +68,46 @@ impl CameraPath {
         let a = &self.keys[seg.saturating_sub(1)];
         let b = &self.keys[seg];
         let c = &self.keys[seg + 1];
-        let d = &self.keys[(seg + 2).min(last)];
-        let u = (t - b.t) / (c.t - b.t);
-        let spline = |p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3| {
-            let u2 = u * u;
-            let u3 = u2 * u;
-            (0.5 * ((2.0 * p1)
-                + (-p0 + p2) * u
-                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
-                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3))
-                .as_dvec3()
-        };
-        let eye = spline(a.eye, b.eye, c.eye, d.eye);
-        let target = spline(a.target, b.target, c.target, d.target);
-        if (target - eye).cross(DVec3::Y).length_squared() < 1e-10 {
-            return (eye, eye + (b.target - b.eye).as_dvec3());
+        if t == b.t || t == c.t {
+            let key = if t == b.t { b } else { c };
+            return (key.eye.as_dvec3(), key.target.as_dvec3());
         }
-        (eye, target)
+        let d = &self.keys[(seg + 2).min(last)];
+        // Interpolate in seconds along each axis. Use one tangent per key,
+        // including at unevenly spaced stops. Avoid overshoot through walls.
+        let [t0, t1, t2, t3] = [a, b, c, d].map(|k| f64::from(k.t));
+        let span = t2 - t1;
+        let u = (f64::from(t) - t1) / span;
+        let spline = |[a, b, c, d]: [f64; 4]| {
+            let start = tangent(b - a, c - b, t1 - t0, span);
+            let end = tangent(c - b, d - c, span, t3 - t2);
+            let v = 1. - u;
+            b + (c - b) * (u * u * (3. - 2. * u)) + span * u * v * (v * start - u * end)
+        };
+        let knots = [a, b, c, d].map(|k| Pose::from_look((k.eye.as_dvec3(), k.target.as_dvec3())));
+        let [a, b, c, d] = knots.map(|k| k.yaw);
+        let turn = wrap(c - b);
+        let pose = Pose {
+            eye: DVec3::from_array(std::array::from_fn(|i| spline(knots.map(|k| k.eye[i])))),
+            // Interpolate the lens direction separately. A nearby focus point
+            // should not pull the eye into a turn toward a distant target.
+            yaw: b + spline([wrap(a - b), 0., turn, turn + wrap(d - c)]),
+            pitch: spline(knots.map(|k| k.pitch)),
+            distance: spline(knots.map(|k| k.distance)),
+        };
+        (pose.eye, pose.eye + pose.forward() * pose.distance)
     }
+}
+
+// Shape-preserving cubic Hermite interpolation. A change of sign is a
+// turning point; repeated endpoints ease to rest before reversing a tour.
+fn tangent(delta0: f64, delta1: f64, h0: f64, h1: f64) -> f64 {
+    if h0 <= 0. || h1 <= 0. || delta0 * delta1 <= 0. {
+        return 0.;
+    }
+    let w0 = 2. * h1 + h0;
+    let w1 = h1 + 2. * h0;
+    (w0 + w1) / (w0 * h0 / delta0 + w1 * h1 / delta1)
 }
 
 const MIN_SPEED: f32 = 0.25;
@@ -110,8 +132,10 @@ impl Pose {
         Self {
             eye,
             yaw: v.x.atan2(v.z),
-            pitch: v.y.atan2(v.x.hypot(v.z)).clamp(-PITCH_LIMIT, PITCH_LIMIT),
-            distance: v.length().max(0.001),
+            // Apply pitch limits to mouse input only. Authored shots
+            // can look almost straight down from high altitude.
+            pitch: v.y.atan2(v.x.hypot(v.z)),
+            distance: v.length(),
         }
     }
 
@@ -286,6 +310,48 @@ impl CameraController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uneven_waypoints_share_speed_and_avoid_overshooting_tight_corners() {
+        let keys = [
+            (0., -30., 176., 5.),
+            (0.18, 0., 178., 78.),
+            (0.3, 1., -177., 4.),
+            (1., 1., -102., 10.),
+        ]
+        .map(|(t, x, yaw, focal): (f32, f32, f32, f32)| {
+            let eye = Vec3::X * x;
+            let (s, c) = yaw.to_radians().sin_cos();
+            Key {
+                t,
+                eye,
+                target: eye + Vec3::new(s, 0., c) * focal,
+            }
+        });
+        let path = CameraPath {
+            tour_seconds: 10.,
+            fly_speed: 8.,
+            fov_y_degrees: 61.,
+            near: 0.1,
+            keys: keys.into(),
+        };
+        path.validate().unwrap();
+        for i in 0..=1000 {
+            let t = i as f32 / 1000.;
+            let (eye, target) = path.sample(t);
+            if (0.18..=0.3).contains(&t) {
+                assert!((0.0..=1.0).contains(&eye.x));
+                assert!((target - eye).normalize().z < -0.99);
+            }
+            if t >= 0.3 {
+                assert_eq!(eye.x, 1.);
+            }
+        }
+        let x = |t| path.sample(t).0.x;
+        let left = x(0.18) - x(0.17999);
+        let right = x(0.18001) - x(0.18);
+        assert!((left / right - 1.).abs() < 0.02);
+    }
 
     fn path(t: f32) -> (DVec3, DVec3) {
         let eye = DVec3::X * t as f64 * 100.0;

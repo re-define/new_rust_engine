@@ -41,10 +41,23 @@ pub fn default_render_systems() -> RenderSystemGraph {
         Atmosphere::FogIntegrate,
     );
     graph.add(
-        S::new("Atmosphere")
+        S::new("ScreenReflections")
             .after(&["RelaxAtrous", "FogIntegrate"])
             .reads(&[
+                "View",
                 "ResolvedLighting",
+                "GBuffer",
+                "Visibility",
+                "SkyPrefilter",
+            ])
+            .writes(&["ReflectedLighting"]),
+        render_effects::ScreenReflections,
+    );
+    graph.add(
+        S::new("Atmosphere")
+            .after(&["ScreenReflections"])
+            .reads(&[
+                "ReflectedLighting",
                 "SkyView",
                 "SkyAerial",
                 "Visibility",

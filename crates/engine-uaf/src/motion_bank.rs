@@ -226,7 +226,7 @@ pub struct CharacterProfile {
     pub actions: HashMap<String, ActionSpec>,
 }
 
-/// Complete 30 Hz Motion Bank loaded from `assets/motion/{bank.json, poses.bin, search.json, character-profile.json}`.
+/// A motion bank directory contains `{bank.json, poses.bin, search.json, character-profile.json}`.
 pub struct MotionBank {
     pub graph: crate::AnimationGraph,
     pub fps: f32,
