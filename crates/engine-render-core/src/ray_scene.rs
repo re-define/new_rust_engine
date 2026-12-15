@@ -32,9 +32,25 @@ fn transform(model: Mat4) -> [f32; 12] {
     let cols = model.transpose().to_cols_array();
     cols[..12].try_into().unwrap()
 }
+// Multiple BLAS live in one immutable GPU allocation. Detach only the keys
+// that disappeared. Retire the allocation after its last live key leaves.
+fn detach(
+    bottom: &mut HashMap<AssetId, u64>,
+    keys: &mut Vec<AssetId>,
+    dirty: impl Fn(AssetId) -> bool,
+) -> bool {
+    keys.retain(|&id| {
+        if dirty(id) {
+            bottom.remove(&id);
+            false
+        } else {
+            true
+        }
+    });
+    keys.is_empty()
+}
+
 impl RayScene {
-    /// A static cluster allocation may contain several meshes. Retire that
-    /// allocation as a unit and compile the still-visible subset on demand.
     pub(crate) fn retire_meshes(
         &mut self,
         all: bool,
@@ -45,15 +61,19 @@ impl RayScene {
         if !all && ids.is_empty() {
             return;
         }
-        let dirty = |keys: &[AssetId]| all || keys.iter().any(|id| ids.contains(id));
-        for (meshes, resident) in self.resident.extract_if(.., |(meshes, _)| dirty(meshes)) {
-            for id in meshes {
-                self.bottom.remove(&id);
-            }
+        let dirty = |id| all || ids.contains(&id);
+        for (_, resident) in self
+            .resident
+            .extract_if(.., |(meshes, _)| detach(&mut self.bottom, meshes, dirty))
+        {
             deferred.push(retire, resident);
         }
         for slot in &mut self.slots {
-            if let Some(batch) = slot.skin.take_if(|batch| dirty(&batch.meshes)) {
+            // Skin batches share vertex offsets and are rebuilt as a unit.
+            if let Some(batch) = slot
+                .skin
+                .take_if(|batch| batch.meshes.iter().copied().any(dirty))
+            {
                 deferred.push(retire, batch);
             }
         }
@@ -72,7 +92,7 @@ impl RayScene {
         slot.resources = BuildResources::default();
         let mut missing = BTreeSet::new();
         let mut animated = Vec::new();
-        let mut placements = Vec::with_capacity(snapshot.scene.instance_count());
+        let mut placements = Vec::with_capacity(snapshot.scene.entity_instance_count());
         let mut place = |id: AssetId, model: Mat4| {
             if !id.is_valid() || !model.is_finite() || model.determinant().abs() < 1e-12 {
                 return;
@@ -127,13 +147,12 @@ impl RayScene {
                 place(item.geometry().mesh.id, model);
             }
         }
-        // Wind uses the same rigid shadow template as entity-backed foliage.
-        for page in &snapshot.scene.static_frame.pages {
-            if page.cast_shadow {
-                let delta = page.origin - snapshot.camera.world_pos;
-                for row in &page.rows {
-                    place(page.mesh, row.model_at(delta));
-                }
+        // Resolve a mesh once per block. Prewarm the immutable BLAS but never
+        // expose hidden placements to the shadow, lighting or GI queries.
+        let blocks = &snapshot.scene.static_frame;
+        for page in blocks.pages.iter().chain(&blocks.prewarm) {
+            if page.cast_shadow && !self.bottom.contains_key(&page.mesh) {
+                missing.insert(page.mesh);
             }
         }
         if !missing.is_empty() {
@@ -175,17 +194,34 @@ impl RayScene {
                 self.resident.push((ids, resident));
             }
         }
-        let mut instances: Vec<_> = placements
-            .into_iter()
-            .filter_map(|(id, model)| {
-                Some(RayInstance {
-                    transform: transform(model),
-                    id_and_mask: 0xff000000,
-                    flags: 0,
-                    blas: *self.bottom.get(&id)?,
-                })
-            })
-            .collect();
+        let mut instances = Vec::with_capacity(snapshot.scene.instance_count());
+        let mut emit = |model: Mat4, blas| {
+            instances.push(RayInstance {
+                transform: transform(model),
+                id_and_mask: 0xff000000,
+                flags: 0,
+                blas,
+            });
+        };
+        for (id, model) in placements {
+            if let Some(&blas) = self.bottom.get(&id) {
+                emit(model, blas);
+            }
+        }
+        // Wind uses the same rigid shadow template as entity-backed foliage.
+        for page in &blocks.pages {
+            if page.cast_shadow
+                && let Some(&blas) = self.bottom.get(&page.mesh)
+            {
+                let delta = page.origin - snapshot.camera.world_pos;
+                for row in &page.rows {
+                    let model = row.model_at(delta);
+                    if model.is_finite() && model.determinant().abs() >= 1e-12 {
+                        emit(model, blas);
+                    }
+                }
+            }
+        }
         if !animated.is_empty() {
             // Keep the batch ordering independent of entity iteration order.
             animated.sort_by_key(|(item, _)| item.geometry().mesh.id);
@@ -386,5 +422,25 @@ impl SkinnedBatch {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_a_sibling_cannot_invalidate_a_reloaded_blas() {
+        let a = AssetId::from_path("a");
+        let b = AssetId::from_path("b");
+        let mut table = HashMap::from([(a, 1), (b, 2)]);
+        let mut group = vec![a, b];
+        assert!(!detach(&mut table, &mut group, |id| id == a));
+        assert_eq!(table, HashMap::from([(b, 2)]));
+        table.insert(a, 3);
+        assert!(detach(&mut table, &mut group, |id| id == b));
+        assert_eq!(table, HashMap::from([(a, 3)]));
+        assert!(detach(&mut table, &mut vec![a], |_| true));
+        assert!(table.is_empty());
     }
 }
