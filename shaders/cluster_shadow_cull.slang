@@ -106,6 +106,10 @@ void emitVisible(uint idx, uint slot, uint packed, uint active, DagPart d, GpuDr
         used = true;
         if (error>threshold) priority = max(priority,error/max(threshold,1e-12));
         if ((pages & viewPages(masks,level,dirtyOffset)) == 0ull) continue;
+        // Do not alter page demand or the selected LOD. Only the triangle
+        // raster queue can drop work between sample locations.
+        if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) == 0u &&
+            !coversShadowSample(cam, f, level, sphere.xyz, extent)) continue;
         if (level == VSM_LEVELS)
             emitShadowCluster(idx,packed,slot,m,level,args,totals.y,totals.w);
         else

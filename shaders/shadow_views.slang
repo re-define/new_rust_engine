@@ -32,6 +32,25 @@ uint64_t coverage(GpuCamera cam, GpuVsmFrame f, uint level, float3 center, float
     return vsmCoverage(f, level, xy, radius);
 }
 
+// These two orthographic raster passes use one sample at each texel centre.
+// An entire thin meshlet can fit strictly between consecutive rows or columns.
+// Project with the very same matrices as the mesh shader, including the page
+// origin and the far cascade snap. A one-sixteenth texel guard leaves room
+// for raster subpixel quantization. Touching the guard band always survives.
+bool coversShadowSample(GpuCamera cam, GpuVsmFrame f, uint level, float3 center, float2 radius) {
+    bool far = level == VSM_LEVELS;
+    float width = far ? 2.0 * cam.shadow_cascade_params.y : vsmPageWidth(f, min(level, VSM_LEVELS - 1u));
+    float density = (far ? float(FAR_SHADOW_RES) : float(VSM_PAGE_TEXELS)) / width;
+    float2 halfSpan = (radius + 0.004) * density + 0.0625;
+    if (all(halfSpan >= 0.5)) return true;
+    float4x4 projection = cam.shadow_view_proj_far;
+    if (!far) projection = vsmProjection(cam, f, level);
+    float2 ndc = mul(projection, float4(center, 1.0)).xy;
+    float size = far ? float(FAR_SHADOW_RES) : float(VSM_GRID_SIDE * VSM_PAGE_TEXELS);
+    float2 pixel = (ndc + 1.0) * (0.5 * size);
+    return all(abs(frac(pixel) - 0.5) <= halfSpan);
+}
+
 float shadowThreshold(GpuCamera cam, GpuVsmFrame f, uint level) {
     if (level == VSM_LEVELS) return cam.shadow_cascade_params.w;
     return
