@@ -17,7 +17,8 @@ impl EntityTags {
     // Spatial & Streaming (bits 0..7)
     pub const MOVABLE: Self = Self(1 << 0);
     pub const SPATIALLY_LOADED: Self = Self(1 << 1);
-    pub const HLOD_PROXY: Self = Self(1 << 2);
+    /// An authored World cell overlay. Render HLOD pages have no entity tags.
+    pub const PROXY_LAYER: Self = Self(1 << 2);
     pub const PERSISTENT: Self = Self(1 << 3);
 
     // Physics (bits 8..15)

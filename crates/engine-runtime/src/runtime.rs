@@ -820,7 +820,7 @@ impl EngineRuntime {
 
     fn format_tags_short(&self, id: EntityId, tags: EntityTags) -> String {
         let mut parts: Vec<&'static str> = Vec::with_capacity(6);
-        if tags.contains(EntityTags::HLOD_PROXY) {
+        if tags.contains(EntityTags::PROXY_LAYER) {
             parts.push("PROXY");
         }
         if tags.contains(EntityTags::VOXEL_FOLIAGE) {
@@ -887,7 +887,7 @@ impl EngineRuntime {
                     .is_some()
                     || row.tags.contains(EntityTags::WIND_ANIMATED),
                 is_light: row.tags.contains(EntityTags::LIGHT),
-                is_proxy: row.tags.contains(EntityTags::HLOD_PROXY),
+                is_proxy: row.tags.contains(EntityTags::PROXY_LAYER),
             })
             .collect();
         Some(ChunkInspectorSnapshot {

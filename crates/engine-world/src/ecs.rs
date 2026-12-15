@@ -430,7 +430,7 @@ mod tests {
         let mut active = Vec::new();
         w.for_each_tagged(
             EntityTags::MOVABLE | EntityTags::PHYSICS_ACTIVE,
-            EntityTags::HLOD_PROXY,
+            EntityTags::PROXY_LAYER,
             |id| active.push(id),
         );
         assert_eq!(active.len(), 3);

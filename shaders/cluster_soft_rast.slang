@@ -13,7 +13,7 @@ struct SoftTriPush {
     uint64_t camera_bda;
     uint64_t instances_bda;
     uint64_t skin_mats_bda;
-    uint64_t soft_tri_jobs_bda; // uint4[]: (inst_idx, meshlet_idx, packed_fade, 0)
+    uint64_t soft_tri_jobs_bda; // uint4[]: (inst_idx, meshlet_idx, 0, part_slot)
     uint64_t vis64_bda;
     uint64_t cluster_args_bda;
     uint count_word_idx;        // 95 = pass1, 99 = pass2

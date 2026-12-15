@@ -280,7 +280,12 @@ mod tests {
         let id = w.query::<crate::AssemblyComponent>().next().unwrap().0;
         let block = w.location(id).unwrap().block_id;
         w.insert_component(id, 7_u32);
-        assert!(!w.get_row(id).unwrap().tags.contains(EntityTags::HLOD_PROXY));
+        assert!(
+            !w.get_row(id)
+                .unwrap()
+                .tags
+                .contains(EntityTags::PROXY_LAYER)
+        );
         assert_eq!(w.query_active::<u32>().count(), 0);
         wait(&mut w, near, |s| s.pending_builds == 1)?;
         assert_eq!(w.stream_frame(far)?.pending_builds, 0);
@@ -291,7 +296,7 @@ mod tests {
                 5
             );
             let tags = w.get_row(id).unwrap().tags;
-            assert!(!tags.contains(EntityTags::HLOD_PROXY));
+            assert!(!tags.contains(EntityTags::PROXY_LAYER));
             assert!(tags.contains(EntityTags::PHYSICS_ACTIVE));
             assert_eq!(w.take_streaming_physics_events(), (vec![id], vec![]));
             assert_eq!(w.query_active::<u32>().count(), 1);

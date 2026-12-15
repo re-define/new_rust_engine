@@ -312,7 +312,7 @@ impl EntitySpawnDesc {
                     | T::MOVER_ENABLED
                     | T::HAS_SKELETON
                     | T::UAF_ACTIVE
-                    | T::HLOD_PROXY
+                    | T::PROXY_LAYER
                     | T::PERSISTENT
                     | T::LIGHT,
             )

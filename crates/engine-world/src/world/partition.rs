@@ -306,7 +306,7 @@ impl World {
         }
         d.tags.insert(EntityTags::SPATIALLY_LOADED);
         if slot.0 == Layer::Proxy {
-            d.tags.insert(EntityTags::HLOD_PROXY);
+            d.tags.insert(EntityTags::PROXY_LAYER);
         }
         activity.apply(&mut d.tags);
         true
