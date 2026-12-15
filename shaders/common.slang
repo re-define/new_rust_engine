@@ -75,7 +75,7 @@ struct GpuCamera {
     float4x4 view_proj;
     float4x4 inv_view_proj;
     float4x4 prev_view_proj;
-    float4x4 shadow_view_proj;
+    float4 shadow_direction_radius; // xyz toward the primary light, w tangent of its angular radius
     float4x4 shadow_view_proj_far;
     float4 frustum_planes[6];  // 5 Reverse-Z main camera frustum planes (L,R,B,T,Near) + pad
     float4 camera_world_pos;   // xyz: world pos, w: time_s

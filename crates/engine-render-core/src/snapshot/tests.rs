@@ -1028,3 +1028,59 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
     assert!(extract(&world, 3, 3).light_entities.contains(&new));
     Ok(())
 }
+
+#[test]
+fn directional_shadow_uses_the_selected_light_independent_of_sky_elevation() {
+    let mut cam = test_camera();
+    let toward = Vec3::new(-0.3, 0.4, 0.6).normalize();
+    let key = GpuLight {
+        dir_and_type: (-toward).extend(0.).to_array(),
+        shape_params: [0.5, 0., 0., 2.],
+        ..GpuLight::zeroed()
+    };
+    let mut prior = None;
+    for elevation in [-0.05, 0.0, 0.02, 0.06, 0.1] {
+        cam.sun_toward_sky = Vec3::new(1., elevation, 0.).normalize();
+        cam.moon_toward_sky = -cam.sun_toward_sky;
+        let shadow = ShadowView::new(&cam, Some(&key));
+        let vsm = shadow.clipmaps();
+        let matrix = Mat4::from_cols_array_2d(&vsm.world_to_sun);
+        assert!(matrix.transform_vector3(toward).abs_diff_eq(Vec3::Z, 1e-6));
+        assert!(shadow.direction_radius.truncate().abs_diff_eq(toward, 1e-6));
+        assert!((shadow.direction_radius.w - 0.5_f32.to_radians().tan()).abs() < 1e-6);
+        let projection = shadow.far_projection();
+        let offset = projection.transform_vector3(toward);
+        assert!(offset.x.abs() < 1e-6 && offset.y.abs() < 1e-6 && offset.z > 0.);
+        let current = (vsm.levels, projection);
+        if let Some(before) = prior {
+            assert_eq!(
+                before, current,
+                "sky motion moved a fixed directional light"
+            );
+        }
+        prior = Some(current);
+        let natural = ShadowView::new(&cam, None);
+        assert!(natural.direction_radius.y >= 0.);
+        assert_ne!(natural.clipmaps().levels[0][3], vsm.levels[0][3]);
+    }
+}
+
+#[test]
+fn far_shadow_stays_texel_snapped_after_large_world_translation() {
+    let mut cam = test_camera();
+    let texel = 1440. / f64::from(crate::layout::FAR_SHADOW_RES);
+    let mut reference = None;
+    for origin in [DVec3::ZERO, DVec3::new(1e8, -3e7, -1e8)] {
+        cam.world_pos = origin * texel;
+        cam.target = cam.world_pos + DVec3::new(0.17, 0., -10.);
+        let view = ShadowView::new(&cam, None);
+        let far = view.far_projection();
+        let centre = far.transform_point3((cam.target - cam.world_pos).as_vec3());
+        assert!(centre.x.abs() <= 1. / 2048. && centre.y.abs() <= 1. / 2048.);
+        assert!((0.0..1.0).contains(&centre.z));
+        if let Some(m) = reference {
+            assert!(far.abs_diff_eq(m, 1e-6));
+        }
+        reference = Some(far);
+    }
+}

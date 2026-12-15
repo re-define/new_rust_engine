@@ -119,3 +119,68 @@ fn afterlight_hlod_fixed_view_round_trip() -> Result<()> {
     );
     engine.flush_gpu()
 }
+
+/// Recording can wait for disk reads, but must not turn every sample into
+/// a camera cut. Walk the same ascent with the same elapsed view time.
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn afterlight_offline_and_interactive_views_select_the_same_hlod_pages() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let run = packages::StudioRun {
+        size: [480, 270],
+        render: RenderOptions {
+            shadow: ShadowMode::Vsm,
+            direct: DirectMode::Clustered,
+            indirect: IndirectMode::Ibl,
+            reflections: ReflectionMode::Off,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    engine.render_config.enable_shadows = false;
+    let mut reference = Vec::new();
+    let mut switches = 0;
+    for blocking in [true, false] {
+        engine.synchronous_streaming = blocking;
+        let tick = if blocking {
+            FrameInput::offline(30)?
+        } else {
+            FrameInput::interactive(1. / 30., 1.)
+        };
+        for sample in 0..=40 {
+            let input = if sample == 0 {
+                tick.with_camera_cut()
+            } else {
+                tick
+            };
+            let view = scene.sample_camera(0.33 + sample as f32 * 0.002);
+            let cel = sky.publish_daylight(&mut engine.world, Some(20.65), false, input);
+            let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
+            engine.step_frame(camera, input, false, None, cel.phase)?;
+            let cut = engine.world.representation_selection().unwrap();
+            if sample == 0 {
+                assert_eq!(cut.stats.switches, 0);
+            }
+            if blocking {
+                switches += cut.stats.switches;
+                reference.push((cut.visible.clone(), cut.prewarm.clone(), cut.stats.switches));
+            } else {
+                let (visible, prewarm, changed) = &reference[sample];
+                assert!(
+                    cut.visible == *visible,
+                    "selected pages differ at sample {sample}"
+                );
+                assert!(
+                    cut.prewarm == *prewarm,
+                    "prewarm differs at sample {sample}"
+                );
+                assert_eq!(cut.stats.switches, *changed, "sample {sample}");
+            }
+        }
+    }
+    println!("Afterlight matched live and captured HLOD selections across {switches} switches");
+    assert!(switches > 0);
+    engine.flush_gpu()
+}

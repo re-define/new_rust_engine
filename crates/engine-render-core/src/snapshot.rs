@@ -98,7 +98,8 @@ pub struct GpuCamera {
     pub view_proj: [[f32; 4]; 4],
     pub inv_view_proj: [[f32; 4]; 4],
     pub prev_view_proj: [[f32; 4]; 4],
-    pub shadow_view_proj: [[f32; 4]; 4],
+    /// Receiver to key light, plus tangent of its angular radius.
+    pub shadow_direction_radius: [f32; 4],
     pub shadow_view_proj_far: [[f32; 4]; 4],
     pub frustum_planes: [[f32; 4]; 6],
     pub camera_world_pos: [f32; 4],
@@ -131,7 +132,7 @@ pub struct GpuCamera {
     /// X = DAG error tolerance, Y/Z = software size limits, W = near plane.
     pub cull_limits: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuCamera>() == 784);
+const _: () = assert!(std::mem::size_of::<GpuCamera>() == 736);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -359,60 +360,6 @@ impl CameraSnapshot {
         m
     }
 
-    fn shadow_light(&self) -> (Vec3, Vec3) {
-        let key_dir = if self.sun_toward_sky.y >= 0.08 {
-            self.sun_toward_sky
-        } else {
-            self.moon_toward_sky
-        };
-        let light_dir = key_dir.normalize_or_zero();
-        let l = if light_dir.length_squared() < 1e-4 {
-            Vec3::new(-0.5, 0.8, 0.3).normalize()
-        } else {
-            light_dir
-        };
-        let up = if l.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
-        (l, up)
-    }
-
-    /// Camera-relative orthographic Reverse-Z shadow cascade matrix with light-space texel snapping
-    /// to eliminate shadow-edge crawling/swimming across large streamed worlds.
-    pub fn shadow_view_proj_cascade(&self, half: f32, eye_dist: f32, far: f32) -> Mat4 {
-        let (l, up) = self.shadow_light();
-        let light_right = up.cross(l).normalize();
-        let light_up = l.cross(light_right).normalize();
-        let near = 1.0f32;
-
-        // Snap shadow focus in light-space texel grid increments (2*half / 2048) in full f64 LWC
-        // precision BEFORE subtracting `self.world_pos`, preventing shadow crawl far from world origin!
-        let texel_world = (2.0 * half as f64) / f64::from(crate::layout::FAR_SHADOW_RES);
-        let lr_d = light_right.as_dvec3();
-        let lu_d = light_up.as_dvec3();
-        let l_d = l.as_dvec3();
-        let rx = (self.target.dot(lr_d) / texel_world).round() * texel_world;
-        let ry = (self.target.dot(lu_d) / texel_world).round() * texel_world;
-        let rz = self.target.dot(l_d);
-        let snapped_world = lr_d * rx + lu_d * ry + l_d * rz;
-
-        let focus = (snapped_world - self.world_pos).as_vec3();
-        let eye = focus + l * eye_dist;
-        let view = Mat4::look_at_rh(eye, focus, up);
-
-        let proj = Mat4::from_cols_array_2d(&[
-            [1.0 / half, 0.0, 0.0, 0.0],
-            [0.0, -1.0 / half, 0.0, 0.0],
-            [0.0, 0.0, 1.0 / (far - near), 0.0],
-            [0.0, 0.0, far / (far - near), 1.0],
-        ]);
-        proj * view
-    }
-
-    /// Cascade 0 (Near ±100m @ 2048²): crisp shadows for NPCs, arches, bridge deck & physics props
-    /// with 380m sunward clearance so tall 280m alpine peaks never clip behind the shadow camera!
-    pub fn shadow_view_proj(&self) -> Mat4 {
-        self.shadow_view_proj_cascade(100.0, 380.0, 820.0)
-    }
-
     /// Extract 5 normalized infinite Reverse-Z camera frustum planes `(L, R, B, T, Near)` in
     /// camera-relative world space for GPU-driven Compute Frustum Culling (`cull_frustum.slang`).
     pub fn frustum_planes(&self) -> [[f32; 4]; 6] {
@@ -435,74 +382,16 @@ impl CameraSnapshot {
             [0.0, 0.0, 0.0, 1.0],
         ]
     }
-
-    /// Cascade 1 (Far ±720m @ 2048²): 1.44 km directional shadow coverage including distant
-    /// full-detail islands AND low-poly HLOD proxy chunks!
-    pub fn shadow_view_proj_far(&self) -> Mat4 {
-        self.shadow_view_proj_cascade(720.0, 460.0, 1250.0)
-    }
-
-    /// Build the 5-Level Camera-Centered Virtual Shadow Map (VSM) Clipmap descriptor (`GpuVsmFrame`)
-    /// with world-space page-snapped clipmap origins and exact sun-angle consistency (zero drift/strobing!).
-    pub fn build_vsm_frame(&self, _frame_index: u64) -> GpuVsmFrame {
-        let (l, up) = self.shadow_light();
-        let r = up.cross(l).normalize();
-        let u = l.cross(r).normalize();
-
-        // Rows = [light_right, light_up, light_dir, (0,0,0,1)] in Slang column-major layout
-        let world_to_sun = Mat4::from_cols(
-            Vec4::new(r.x, u.x, l.x, 0.0),
-            Vec4::new(r.y, u.y, l.y, 0.0),
-            Vec4::new(r.z, u.z, l.z, 0.0),
-            Vec4::new(0.0, 0.0, 0.0, 1.0),
-        );
-
-        // Full f64 LWC projection into light-space clipmap page indices (zero precision loss at >10 km!)
-        let dir_to_target = (self.target - self.world_pos)
-            .as_vec3()
-            .clamp_length_max(32.0);
-        let vsm_center_w = self.world_pos + dir_to_target.as_dvec3();
-        let r_d = r.as_dvec3();
-        let u_d = u.as_dvec3();
-        let l_d = l.as_dvec3();
-        let center_lx = vsm_center_w.dot(r_d);
-        let center_ly = vsm_center_w.dot(u_d);
-        let focus_sun_z = self.target.dot(l_d) as f32;
-
-        // Camera motion can reuse absolute light pages. A change in quantized
-        // light direction invalidates all static depths in the old projection.
-        let qx = (l.x * 4096.0).round() as i32;
-        let qy = (l.y * 4096.0).round() as i32;
-        let qz = (l.z * 4096.0).round() as i32;
-        let light_hash = (qx.wrapping_mul(73_856_093)
-            ^ qy.wrapping_mul(19_349_663)
-            ^ qz.wrapping_mul(83_492_791))
-            | 1;
-
-        let mut levels = [[0i32; 4]; VSM_PAGE_WIDTHS.len()];
-        for (idx, &pw) in VSM_PAGE_WIDTHS.iter().enumerate() {
-            let pw_d = pw as f64;
-            let ox = (center_lx / pw_d).floor() as i32 - 4;
-            let oy = (center_ly / pw_d).floor() as i32 - 4;
-            levels[idx] = [ox, oy, pw.to_bits() as i32, light_hash];
-        }
-
-        GpuVsmFrame {
-            world_to_sun: world_to_sun.to_cols_array_2d(),
-            levels,
-            limits: [8, 128, 256, crate::PageBudgets::default().shadow_updates],
-            view_center: [center_lx as f32, center_ly as f32, focus_sun_z, focus_sun_z],
-            cascade_params: [380.0, 820.0, 460.0, 1250.0],
-        }
-    }
 }
 
 mod columns;
+mod shadow;
 use columns::RenderColumns;
 pub use columns::{
     RenderBounds, RenderGeometry, RenderItem, RenderMotion, RenderSkin, RenderSurface,
     RenderTransform, RenderView,
 };
+pub(crate) use shadow::ShadowView;
 
 /// Completely immutable, zero-entity-pointer RenderSnapshot handed from Game Thread -> Render Thread.
 #[derive(Clone)]

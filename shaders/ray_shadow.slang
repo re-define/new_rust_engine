@@ -3,7 +3,7 @@ import common;
 #include "light_sampling.slang"
 
 struct RayShadowPush {
-    uint64_t camera, lights, vis64, tlas;
+    uint64_t camera, vis64, tlas;
     uint normal, mask, albedo, _pad;
 };
 [[vk::push_constant]] ConstantBuffer<RayShadowPush> pc;
@@ -21,8 +21,7 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
     if (cam.primary_shadow_light_idx < cam.screen_and_counts.z &&
         reconstructWorldPosFromVis64(cam, pc.vis64, id.xy, size, p) &&
         unpackGbufNormal(gTextures[pc.normal].Load(int3(id.xy,0)), n, rough, foliage, alpha)) {
-        GpuLight light = ((GpuLight*)pc.lights)[cam.primary_shadow_light_idx];
-        float3 sun = -normalize(light.dir_and_type.xyz);
+        float3 sun = cam.shadow_direction_radius.xyz;
         // Direct lighting evaluates the BRDF at the centre of the sun.
         // Only visibility jitters. Foliage transmits backlight and toon
         // shading uses visibility even below the Lambertian horizon.
@@ -32,7 +31,7 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
         unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(id.xy,0)), albedo, shading, metallic);
         bool twoSided = shading == SHADING_FOLIAGE || shading == SHADING_TOON;
         if (shading != SHADING_EMITTER && (twoSided || dot(n, sun) > 0)) {
-            float radius = tan(radians(clamp(light.shape_params.x,0.0,30.0)));
+            float radius = cam.shadow_direction_radius.w;
             uint seed = mixBits(id.x + size.x * id.y) ^ cam.screen_and_counts.w;
             float3 dir = normalize(sun + radius * sampleDisk(sun, seed));
             visibility = occluded(pc.tlas, offsetSurface(p,n,dir), dir, 10000.0) ? 0 : 1;

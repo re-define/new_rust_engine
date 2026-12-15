@@ -186,7 +186,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    float3 L = normalize(cam.sun_dir_and_hour.y >= 0.08 ? cam.sun_dir_and_hour.xyz : cam.moon_dir_and_wind.xyz);
+    float3 L = cam.shadow_direction_radius.xyz;
     float ndotl = saturate(dot(N, L));
 
     // Deterministic spatially-hashed IGN (zero frame-to-frame shimmer!)

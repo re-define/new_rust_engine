@@ -153,7 +153,6 @@ impl RenderSystem for RayShadows {
         #[repr(C)]
         struct RayShadowPush {
             camera: u64,
-            lights: u64,
             vis64: u64,
             tlas: u64,
             normal: u32,
@@ -168,7 +167,6 @@ impl RenderSystem for RayShadows {
         let vis = rdg.track_buffer(targets.vis64_buf.handle);
         let pc = RayShadowPush {
             camera: fb.camera_buf.device_address,
-            lights: fb.lights_buf.device_address,
             vis64: targets.vis64_buf.device_address,
             tlas: env.gpu_scene.rays.tlas,
             normal: rdg.image_info(normal).sampled_slot,

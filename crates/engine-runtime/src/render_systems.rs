@@ -162,7 +162,7 @@ fn indirect(g: &mut RenderSystemGraph) {
 fn shadows(g: &mut RenderSystemGraph) {
     g.add(
         S::new("RayShadow")
-            .reads(&["GBuffer", "Visibility", "TLAS", "LightBuffer"])
+            .reads(&["GBuffer", "Visibility", "TLAS", "View"])
             .writes(&["ShadowMask"]),
         RayShadows,
     );

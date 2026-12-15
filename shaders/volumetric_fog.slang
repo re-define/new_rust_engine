@@ -158,7 +158,7 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
     float3 sun_dir = normalize(cam.sun_dir_and_hour.xyz);
     float3 moon_dir = normalize(cam.moon_dir_and_wind.xyz);
     float day_t = smoothstep(-0.10, 0.25, sun_dir.y);
-    float3 L_dir = (sun_dir.y >= 0.04) ? sun_dir : moon_dir;
+    float3 L_dir = cam.shadow_direction_radius.xyz;
 
     float vsm_vis = 1.0;
 #ifdef USE_RAY_QUERY
@@ -176,9 +176,12 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
         : lerp(float3(0.03, 0.05, 0.09), float3(0.28, 0.42, 0.56), day_t);
 
     float phase = hgPhase(dot(view_dir, L_dir), clamp(atmo.mist_density_and_globals.w, -0.9, 0.9));
-    float3 dir_col = (sun_dir.y >= 0.04)
-        ? (sun_trans * (3.2 * day_t))
-        : (float3(0.18, 0.26, 0.44) * smoothstep(-0.05, 0.18, moon_dir.y));
+    // Fade directional scattering to zero at the astronomical handoff.
+    // Its occlusion and phase use the same direction as surface lighting.
+    float3 dir_col = (sun_dir.y >= 0.0)
+        ? (sun_trans * (3.2 * day_t * smoothstep(0.0, 0.04, sun_dir.y)))
+        : (float3(0.18, 0.26, 0.44) * smoothstep(-0.05, 0.18, moon_dir.y)
+           * smoothstep(0.0, 0.04, -sun_dir.y));
 
     float3 scatter = (amb_sky * 0.55 + dir_col * phase * vsm_vis * 2.2) * albedo;
 

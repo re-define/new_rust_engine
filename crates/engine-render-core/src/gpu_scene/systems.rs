@@ -522,8 +522,11 @@ impl GpuSceneCache {
         let proj = cam.proj_matrix_reverse_z();
         let vp = proj * view;
         let inv_vp = vp.inverse();
-        let shadow_vp = cam.shadow_view_proj();
-        let shadow_vp_far = cam.shadow_view_proj_far();
+        let primary = snapshot
+            .scene
+            .lights
+            .get(snapshot.scene.primary_shadow_light_idx as usize);
+        let shadow = crate::snapshot::ShadowView::new(cam, primary);
         let frustum_planes = cam.frustum_planes();
         let light_count = self.active_light_count;
 
@@ -558,8 +561,8 @@ impl GpuSceneCache {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
             prev_view_proj: snapshot.prev_view_proj.to_cols_array_2d(),
-            shadow_view_proj: shadow_vp.to_cols_array_2d(),
-            shadow_view_proj_far: shadow_vp_far.to_cols_array_2d(),
+            shadow_direction_radius: shadow.direction_radius.to_array(),
+            shadow_view_proj_far: shadow.far_projection().to_cols_array_2d(),
             frustum_planes,
             camera_world_pos: [
                 cam.world_pos.x as f32,
@@ -632,7 +635,7 @@ impl GpuSceneCache {
             ],
         };
 
-        let mut gpu_vsm = cam.build_vsm_frame(snapshot.time.frame_id);
+        let mut gpu_vsm = shadow.clipmaps();
         for level in &mut gpu_vsm.levels {
             level[3] ^= shadow_scale.to_bits() as i32;
         }
