@@ -37,6 +37,7 @@ pub(super) fn run_benchmark(
     run: packages::StudioRun,
     frames: u32,
     options: crate::cli::BenchmarkOptions,
+    stream_report: Option<&Path>,
 ) -> Result<()> {
     let [width, height] = run.size;
     let t_boot = Instant::now();
@@ -141,9 +142,7 @@ pub(super) fn run_benchmark(
         .map(|path| crate::memory_report::Report::start(path, first_frame))
         .transpose()?;
 
-    let mut streaming = options
-        .stream_report
-        .as_deref()
+    let mut streaming = stream_report
         .map(|path| crate::stream_report::Report::start(path, &engine.world))
         .transpose()?;
     let t0 = Instant::now();
@@ -354,12 +353,11 @@ pub(super) fn run_benchmark(
             offset,
         );
 
-        let frustum = streaming
-            .as_ref()
-            .map(|_| crate::stream_report::View::from(&cam));
+        let lens = streaming.as_ref().map(|_| cam.clone());
         let out = engine.step_frame(cam, input, false, None, cel.phase)?;
-        if let (Some(report), Some(view)) = (&mut streaming, frustum) {
-            report.record(out.time.frame_id, &engine.world, view)?;
+        if let (Some(report), Some(cam)) = (&mut streaming, lens) {
+            let view = crate::stream_report::View::rendered(&cam, out.rendered_view);
+            report.record(out.time.frame_id, &engine.world, view, None)?;
         }
         if f > 0 {
             record_render(&out.metrics, f - 1)?;

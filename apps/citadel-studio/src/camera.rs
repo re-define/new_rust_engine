@@ -20,7 +20,7 @@ pub(super) fn prime_view(
         aspect(viewport),
     )
     .with_height(viewport[1]);
-    world.stream_sync_view(engine_world::StreamSources::camera(eye), view)
+    world.stream_sync_view(engine_world::StreamSources::camera(eye), view, None)
 }
 
 fn halton(mut index: u32, base: u32) -> f32 {

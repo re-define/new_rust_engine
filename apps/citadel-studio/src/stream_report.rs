@@ -23,13 +23,13 @@ pub(super) struct View {
     near: f64,
     focal: f64,
 }
-impl From<&CameraSnapshot> for View {
-    fn from(camera: &CameraSnapshot) -> Self {
-        let forward = (camera.target - camera.world_pos).normalize();
+impl View {
+    pub(super) fn rendered(camera: &CameraSnapshot, (eye, target): (DVec3, DVec3)) -> Self {
+        let forward = (target - eye).normalize();
         let right = forward.cross(DVec3::Y).normalize();
         let tan_y = f64::from(camera.fov_y_rad * 0.5).tan();
         Self {
-            eye: camera.world_pos,
+            eye,
             forward,
             right,
             up: right.cross(forward),
@@ -39,8 +39,7 @@ impl From<&CameraSnapshot> for View {
             focal: 0.5 * f64::from(camera.height) / tan_y,
         }
     }
-}
-impl View {
+
     // The pivot of an overhang or tower can lie outside the frustum. This
     // conservative bound measures possible coverage, not actual visibility.
     fn near_surface(&self, sphere: DVec4) -> Option<f64> {
@@ -265,6 +264,17 @@ fn compare(previous: &Catalog, current: &Catalog, view: &View) -> Changes {
     changes
 }
 
+/// Synchronous readback only. Benchmark telemetry can belong to an
+/// earlier submit and must not be attributed to the current camera.
+pub(super) struct VideoSample {
+    pub index: u32,
+    pub pts_s: f64,
+    pub luma: f64,
+    pub dark_pct: f64,
+    pub overlap_rows: u32,
+    pub clipped: u32,
+}
+
 pub(super) struct Report {
     out: BufWriter<File>,
     previous: Catalog,
@@ -276,7 +286,7 @@ impl Report {
         let mut out = BufWriter::new(File::create(path)?);
         writeln!(
             out,
-            "frame,logical_static,coincident_keys,added,removed,within_160m,within_320m,representation_changes,entity_changes,nearest_added_m,nearest_removed_m,cold_aggregates,live_entities,committed,deferred,pending_reads,physics_cells,animation_cells,mover_cells,ai_cells,nearest_representation_m,simplified_changes,nearest_simplified_m,max_visible_error_px,bounds_within_160m,bounds_within_320m,nearest_added_bound_m,nearest_removed_bound_m"
+            "frame,logical_static,coincident_keys,added,removed,within_160m,within_320m,representation_changes,entity_changes,nearest_added_m,nearest_removed_m,cold_aggregates,live_entities,committed,deferred,pending_reads,physics_cells,animation_cells,mover_cells,ai_cells,nearest_representation_m,simplified_changes,nearest_simplified_m,max_visible_error_px,bounds_within_160m,bounds_within_320m,nearest_added_bound_m,nearest_removed_bound_m,eye_x,eye_y,eye_z,hlod_switches,video_frame,pts_s,luma,dark_pct,overlap_rows,clipped"
         )?;
         let mut previous = Catalog::default();
         previous.collect(world);
@@ -286,7 +296,13 @@ impl Report {
             current: Catalog::default(),
         })
     }
-    pub(super) fn record(&mut self, frame: u64, world: &World, view: View) -> Result<()> {
+    pub(super) fn record(
+        &mut self,
+        frame: u64,
+        world: &World,
+        view: View,
+        video: Option<VideoSample>,
+    ) -> Result<()> {
         self.current.collect(world);
         let ch = compare(&self.previous, &self.current, &view);
         let s = world.last_streaming_stats;
@@ -306,7 +322,7 @@ impl Report {
             ch.nearest_surface[1],
         ]
         .map(|d| d.map_or_else(String::new, |v| format!("{v:.2}")));
-        writeln!(
+        write!(
             self.out,
             "{frame},{},{},{},{},{},{},{},{},{near_add},{near_del},{},{},{},{},{},{},{},{},{},{near_repr},{},{near_lossy},{:.4},{},{},{add_bound},{del_bound}",
             self.current.entries.len(),
@@ -331,6 +347,25 @@ impl Report {
             ch.surfaces_within[0],
             ch.surfaces_within[1]
         )?;
+        let [x, y, z] = view.eye.to_array();
+        let switches = world
+            .representation_selection()
+            .map_or(0, |s| s.stats.switches);
+        write!(self.out, ",{x:.4},{y:.4},{z:.4},{switches}")?;
+        if let Some(sample) = video {
+            writeln!(
+                self.out,
+                ",{},{:.6},{:.4},{:.4},{},{}",
+                sample.index,
+                sample.pts_s,
+                sample.luma,
+                sample.dark_pct,
+                sample.overlap_rows,
+                sample.clipped
+            )?;
+        } else {
+            writeln!(self.out, ",,,,,,")?;
+        }
         std::mem::swap(&mut self.previous, &mut self.current);
         Ok(())
     }

@@ -157,19 +157,28 @@ impl World {
     }
 
     pub fn stream_sync(&mut self, sources: StreamSources) -> Result<StreamingStats> {
-        self.stream_sync_view(sources, StreamView::default())
+        self.stream_sync_view(sources, StreamView::default(), None)
     }
 
+    /// Finish all reads and transitions now. As in stream_frame_view, only
+    /// None signals a cut. Consecutive offline samples retain their horizon
+    /// and representation hysteresis even when the IO itself is blocking.
     pub fn stream_sync_view(
         &mut self,
         sources: StreamSources,
         view: StreamView,
+        dt: Option<f32>,
     ) -> Result<StreamingStats> {
-        self.stream(sources, false, view, None)
+        self.stream(sources, None, view, dt)
     }
 
     pub fn stream_frame(&mut self, sources: StreamSources) -> Result<StreamingStats> {
-        self.stream(sources, true, StreamView::default(), None)
+        self.stream(
+            sources,
+            Some(self.partition.stream_queue.frame),
+            StreamView::default(),
+            None,
+        )
     }
 
     /// dt is elapsed view time in seconds. A cut clears retention immediately.
@@ -180,12 +189,7 @@ impl World {
         frame_id: u64,
         dt: Option<f32>,
     ) -> Result<StreamingStats> {
-        anyhow::ensure!(
-            dt.is_none_or(|s| s.is_finite() && s >= 0.),
-            "invalid view delta"
-        );
-        self.partition.stream_queue.frame = frame_id;
-        self.stream(sources, true, view, dt)
+        self.stream(sources, Some(frame_id), view, dt)
     }
 
     fn set_residency(&mut self, change: Transition) {
@@ -404,11 +408,19 @@ impl World {
     fn stream(
         &mut self,
         sources: StreamSources,
-        budgeted: bool,
+        budget_frame: Option<u64>,
         view: StreamView,
         dt: Option<f32>,
     ) -> Result<StreamingStats> {
         use ChunkResidency::*;
+        anyhow::ensure!(
+            dt.is_none_or(|s| s.is_finite() && s >= 0.),
+            "invalid view delta"
+        );
+        if let Some(frame) = budget_frame {
+            self.partition.stream_queue.frame = frame;
+        }
+        let budgeted = budget_frame.is_some();
         // A physics result can move an authored row in the same frame that
         // streaming retires its source cell. Transfer ownership first.
         let mut stats = StreamingStats {

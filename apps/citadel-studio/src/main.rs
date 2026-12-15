@@ -98,9 +98,14 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Mode::Benchmark(frames) => {
-            benchmark::run_benchmark(scene, &assets, run, frames, args.benchmark)
-        }
+        Mode::Benchmark(frames) => benchmark::run_benchmark(
+            scene,
+            &assets,
+            run,
+            frames,
+            args.benchmark,
+            args.stream_report.as_deref(),
+        ),
         Mode::Graphs(dir) => graphs::run(scene, &assets, &dir, run, args.graph_frame.unwrap_or(12)),
         Mode::Shots(dir) => capture::shots(scene, &assets, &dir, run, args.positions),
         Mode::Audit(dir) => capture::run_flicker_audit(scene, &assets, &dir, run),
@@ -109,6 +114,7 @@ fn main() -> Result<()> {
             &assets,
             &out,
             args.keyframes.as_deref(),
+            args.stream_report.as_deref(),
             run,
             args.timing,
         ),

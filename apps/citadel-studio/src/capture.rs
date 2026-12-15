@@ -272,6 +272,7 @@ pub(super) fn run_video_capture(
     assets_root: &Path,
     out_mp4: &Path,
     keyframes_dir: Option<&Path>,
+    stream_report: Option<&Path>,
     run: packages::StudioRun,
     timing: crate::cli::Timing,
 ) -> Result<()> {
@@ -323,6 +324,9 @@ pub(super) fn run_video_capture(
         },
     );
 
+    let mut streaming = stream_report
+        .map(|path| crate::stream_report::Report::start(path, &engine.world))
+        .transpose()?;
     let mut total_gt = 0.0f32;
     let mut total_rt = 0.0f32;
     let mut total_rhi = 0.0f32;
@@ -332,7 +336,7 @@ pub(super) fn run_video_capture(
     let mut total_chunks_unloaded = 0u64;
     let mut total_contacts = 0u64;
     let mut prev_luma: Option<f64> = None;
-    let mut prev_shadow_band: Option<f64> = None;
+    let mut prev_dark_pct: Option<f64> = None;
     let mut max_luma_jump = 0.0f64;
     let mut max_luma_jump_frame = 0u32;
     let mut max_dark_jump = 0.0f64;
@@ -360,6 +364,7 @@ pub(super) fn run_video_capture(
             &cel,
             offset,
         );
+        let lens = streaming.as_ref().map(|_| cam.clone());
         let outcome = engine.step_frame(cam, input, true, None, cel.phase)?;
 
         total_gt += outcome.gt_ms;
@@ -374,7 +379,7 @@ pub(super) fn run_video_capture(
 
         let rgba = outcome.rgba8.expect("readback RGBA8 frame");
 
-        // Measure frame-to-frame temporal lighting & shadow stability directly on rendered RGBA8 pixels!
+        // Screen brightness and dark pixel share include changes in framing.
         let mut luma_sum = 0.0f64;
         let mut dark_count = 0u64;
         let mut samples = 0u64;
@@ -388,7 +393,7 @@ pub(super) fn run_video_capture(
         }
         let mean_luma = luma_sum / samples.max(1) as f64;
         let dark_frac = (dark_count as f64 * 100.0) / samples.max(1) as f64;
-        if let (Some(pl), Some(pd)) = (prev_luma, prev_shadow_band) {
+        if let (Some(pl), Some(pd)) = (prev_luma, prev_dark_pct) {
             let dl = (mean_luma - pl).abs();
             let dd = (dark_frac - pd).abs();
             sum_luma_delta += dl;
@@ -403,13 +408,34 @@ pub(super) fn run_video_capture(
             if dl > 2.5 || dd > 1.8 {
                 luma_spikes += 1;
                 println!(
-                    "  [TEMPORAL WARN] Frame {:4}: dLuma={:.2} ({:.1}->{:.1}), dShadowFrac={:.2}% ({:.1}%->{:.1}%)",
+                    "  [TEMPORAL WARN] Frame {:4}: dLuma={:.2} ({:.1}->{:.1}), dDarkFrac={:.2}% ({:.1}%->{:.1}%)",
                     f, dl, pl, mean_luma, dd, pd, dark_frac
                 );
             }
         }
+        if let (Some(report), Some(cam)) = (&mut streaming, lens) {
+            let view = crate::stream_report::View::rendered(&cam, outcome.rendered_view);
+            anyhow::ensure!(
+                outcome.metrics.frame_id == outcome.time.frame_id,
+                "readback frame mismatch"
+            );
+            let blocks = outcome.metrics.gpu_stream.static_blocks;
+            report.record(
+                outcome.time.frame_id,
+                &engine.world,
+                view,
+                Some(crate::stream_report::VideoSample {
+                    index: f,
+                    pts_s: f64::from(f) / f64::from(fps),
+                    luma: mean_luma,
+                    dark_pct: dark_frac,
+                    overlap_rows: blocks.transition_rows,
+                    clipped: blocks.skipped_transitions,
+                }),
+            )?;
+        }
         prev_luma = Some(mean_luma);
-        prev_shadow_band = Some(dark_frac);
+        prev_dark_pct = Some(dark_frac);
 
         recorder.push_rgba8_frame(&rgba)?;
 
@@ -446,6 +472,9 @@ pub(super) fn run_video_capture(
         }
     }
 
+    if let Some(report) = streaming {
+        report.finish()?;
+    }
     let (encoded_frames, mp4_bytes) = recorder.finish(out_mp4)?;
     let wall_s = t_rec.elapsed().as_secs_f32();
     let n = total_frames as f32;
@@ -475,7 +504,7 @@ pub(super) fn run_video_capture(
         total_migrations, total_chunks_loaded, total_chunks_unloaded, total_contacts
     );
     println!(
-        "Temporal Stability : Avg dLuma {:.3}/255 | Max dLuma {:.2}/255 (f={}) | Max dShadowFrac {:.2}% (f={}) | Spikes: {}",
+        "Temporal Stability : Avg dLuma {:.3}/255 | Max dLuma {:.2}/255 (f={}) | Max dDarkFrac {:.2}% (f={}) | Spikes: {}",
         sum_luma_delta / (total_frames.saturating_sub(1).max(1) as f64),
         max_luma_jump,
         max_luma_jump_frame,

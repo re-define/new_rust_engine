@@ -70,21 +70,14 @@ impl EngineRuntime {
         let sources = engine_world::StreamSources {
             simulation: cam_pos,
             view,
-            predicted: if self.synchronous_streaming {
-                view
-            } else {
-                view + lead
-            },
+            predicted: view + lead,
         };
+        let elapsed = continuous.then_some(dt);
         frame.stream = if self.synchronous_streaming {
-            self.world.stream_sync_view(sources, lens)?
+            self.world.stream_sync_view(sources, lens, elapsed)?
         } else {
-            self.world.stream_frame_view(
-                sources,
-                lens,
-                ctx.time.frame_id,
-                continuous.then_some(dt),
-            )?
+            self.world
+                .stream_frame_view(sources, lens, ctx.time.frame_id, elapsed)?
         };
         engine_render_core::static_scene::archive::prepare(
             &mut self.world,

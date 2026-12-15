@@ -27,6 +27,7 @@ pub(super) const HELP: &str =
   --shots <dir> [--at <0..1>]...                       warm up and save PNG stills
   --flicker-audit <dir>
   --record-video <out.mp4> [--keyframes-dir <dir>] [--fps <rate>] [--seconds <duration>]
+    [--stream-report <csv>]               match zero-based video frames to coverage and brightness
 Without a mode the interactive studio opens.";
 
 pub(super) enum Mode {
@@ -50,7 +51,6 @@ pub(super) struct BenchmarkOptions {
     pub profile_mode: GpuProfileMode,
     pub shadow_limit: u32,
     pub geometry: GeometryTuning,
-    pub stream_report: Option<PathBuf>,
     pub memory_report: Option<PathBuf>,
     pub gpu_budget_bytes: u64,
 }
@@ -64,6 +64,7 @@ pub(super) struct Options {
     pub npcs: Option<usize>,
     pub size: [u32; 2],
     pub validation: bool,
+    pub stream_report: Option<PathBuf>,
     pub resource_report: Option<PathBuf>,
     pub trace: Option<PathBuf>,
     pub trace_stride: Option<u32>,
@@ -96,6 +97,7 @@ impl Options {
             npcs: None,
             size: [1280, 720],
             validation: false,
+            stream_report: None,
             resource_report: None,
             trace: None,
             trace_stride: None,
@@ -105,7 +107,6 @@ impl Options {
                 profile_mode: GpuProfileMode::Isolated,
                 shadow_limit: u32::MAX,
                 geometry: GeometryTuning::default(),
-                stream_report: None,
                 memory_report: None,
                 gpu_budget_bytes: 0,
             },
@@ -198,10 +199,7 @@ impl Options {
                         "--trace" => opts.trace = Some(value(&mut args, &flag)?),
                         "--trace-stride" => opts.trace_stride = Some(value(&mut args, &flag)?),
                         "--graph-frame" => opts.graph_frame = Some(value(&mut args, &flag)?),
-                        "--stream-report" => {
-                            benchmark_flags = true;
-                            opts.benchmark.stream_report = Some(value(&mut args, &flag)?);
-                        }
+                        "--stream-report" => opts.stream_report = Some(value(&mut args, &flag)?),
                         "--gpu-memory-report" => {
                             benchmark_flags = true;
                             opts.benchmark.memory_report = Some(value(&mut args, &flag)?);
@@ -323,7 +321,7 @@ impl Options {
         for path in [
             opts.benchmark.profile.as_ref(),
             opts.benchmark.memory_report.as_ref(),
-            opts.benchmark.stream_report.as_ref(),
+            opts.stream_report.as_ref(),
             opts.trace.as_ref(),
             opts.resource_report.as_ref(),
             video,
@@ -356,6 +354,11 @@ impl Options {
         ensure!(
             !matches!(opts.mode, Mode::Benchmark(0)),
             "benchmark frame count must be positive"
+        );
+        ensure!(
+            opts.stream_report.is_none()
+                || matches!(opts.mode, Mode::Benchmark(_) | Mode::Record(_)),
+            "--stream-report requires --benchmark or --record-video"
         );
         ensure!(
             !(benchmark_flags || opts.benchmark.profile.is_some())
@@ -425,6 +428,9 @@ mod tests {
             "--benchmark 3 --gpu-budget-mib 18446744073709551615",
             "--benchmark 3 --gpu-profile out.csv --gpu-memory-report ./out.csv",
             "--stream-report view.csv",
+            "--record-video out.mp4 --stream-report ./out.mp4",
+            "--record-video out.mp4 --stream-report data.csv --gpu-profile gpu.csv",
+            "--shots out --stream-report data.csv",
             "--benchmark 3 --stream-report ./a.csv --trace a.csv",
             "--record-video a --fps 0",
             "--record-video a --seconds NaN",
@@ -438,7 +444,9 @@ mod tests {
     fn trace_is_optional_and_paths_are_distinct() -> Result<()> {
         let opts = parse("--trace t.json --trace-stride 4 --benchmark 16 --gpu-profile cpu.csv")?;
         assert_eq!(opts.trace_stride, Some(4));
-        assert_eq!(parse("--record-video a.mp4 --hour 13")?.hour, Some(13.));
+        let video = parse("--record-video a.mp4 --hour 13 --stream-report frames.csv")?;
+        assert_eq!(video.hour, Some(13.));
+        assert_eq!(video.stream_report, Some(PathBuf::from("frames.csv")));
         assert_eq!(parse("--benchmark 120 --hour 0")?.hour, Some(0.));
         assert!(parse("--benchmark 120 --at 0.5").is_err());
         assert!(parse("--list-scenes --hour 12").is_err());

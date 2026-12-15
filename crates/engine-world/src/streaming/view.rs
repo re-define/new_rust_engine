@@ -490,7 +490,7 @@ mod tests {
         }
         let front = lens(DVec3::X);
         let back = lens(-DVec3::X);
-        let before = w.stream_sync_view(src, front)?;
+        let before = w.stream_sync_view(src, front, None)?;
         assert_eq!(
             (
                 before.active_chunks,
@@ -527,9 +527,24 @@ mod tests {
             (long.chunks_unloaded_this_frame, long.pending_reads),
             (2, 0)
         );
-        w.stream_sync_view(src, front)?;
+        w.stream_sync_view(src, front, None)?;
         let cut = w.stream_frame_view(src, back, 4, None)?;
         assert_eq!((cut.dormant_chunks, cut.proxy_chunks), (0, 1));
+
+        // Recording must select the same coverage as the live camera.
+        w.stream_sync_view(src, front, None)?;
+        let turn = w.stream_sync_view(moved, back, Some(0.2))?;
+        assert_eq!(
+            (turn.active_chunks, turn.dormant_chunks, turn.proxy_chunks),
+            (
+                short.active_chunks,
+                short.dormant_chunks,
+                short.proxy_chunks
+            )
+        );
+        let cut = w.stream_sync_view(src, back, None)?;
+        assert_eq!((cut.dormant_chunks, cut.proxy_chunks), (0, 1));
+        assert!(w.stream_sync_view(src, back, Some(f32::NAN)).is_err());
         Ok(())
     }
 
@@ -543,11 +558,11 @@ mod tests {
             });
         }
         let src = StreamSources::camera(DVec3::Z * 8.);
-        w.stream_sync_view(src, lens(-DVec3::X))?;
+        w.stream_sync_view(src, lens(-DVec3::X), None)?;
         assert_eq!(w.chunk(IVec3::X * -9).unwrap().residency, ProxyOnly);
         assert!(w.chunk(IVec3::X * -10).is_none());
         let far = StreamSources::camera(DVec3::X * 16000. + src.view);
-        w.stream_sync_view(far, lens(DVec3::X))?;
+        w.stream_sync_view(far, lens(DVec3::X), None)?;
         assert!(w.chunk(IVec3::X * -9).is_none());
         assert_eq!(w.chunk(IVec3::X * 1008).unwrap().residency, ProxyOnly);
         Ok(())
