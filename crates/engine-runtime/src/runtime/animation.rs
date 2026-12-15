@@ -50,7 +50,12 @@ impl EngineRuntime {
         let palette_size = anim.palette_capacity;
         // Keep both foliage palettes at fixed offsets before character data.
         // Keep the actual wind pose, including the previous wind strength.
-        let foliage = self.world.has_foliage_entities().then(|| {
+        let has_wind = self.world.has_foliage_entities()
+            || self
+                .world
+                .resource::<engine_render_core::static_scene::StaticScene>()
+                .is_some_and(|scene| scene.has_wind);
+        let foliage = has_wind.then(|| {
             evaluate_foliage_wind_palettes(frame.ctx.time.game_end_s as f32, camera.wind_strength)
         });
         let foliage_size = foliage.as_ref().map_or(0, |m| m.len() * 2);

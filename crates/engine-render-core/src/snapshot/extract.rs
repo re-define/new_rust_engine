@@ -366,6 +366,11 @@ impl ExtractionCache {
             camera,
             prev_view_proj,
             scene: RenderScene {
+                static_frame: crate::static_scene::StaticFrame::snapshot(
+                    world,
+                    foliage_skin_base,
+                    prev_foliage_skin_base,
+                ),
                 transient: items,
                 instance_count,
                 batches,

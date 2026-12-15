@@ -26,7 +26,7 @@ fn build(engine: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scene
     basin::build(engine, assets)?;
     forest::build(engine, &mut cells, assets)?;
     avenue::build(engine, &mut cells, assets, count)?;
-    cells.publish(engine.world());
+    cells.publish(engine)?;
     scene_shared::daylight(engine)?;
     Ok(SceneClock {
         hour: 15.0,

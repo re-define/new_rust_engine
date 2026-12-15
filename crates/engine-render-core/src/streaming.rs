@@ -31,7 +31,21 @@ pub struct DagTraversalStats {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub struct StaticBlockStats {
+    pub pages: u32,
+    pub rows: u32,
+    pub aggregated_pages: u32,
+    pub merged_rows_saved: u32,
+    pub warmed_pages: u32,
+    pub switches: u32,
+    pub indexed_rows: u32,
+    pub reused_rows: u32,
+    pub patched_rows: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct GpuStreamStats {
+    pub static_blocks: StaticBlockStats,
     /// Source of GPU feedback counters. CPU pool occupancy is current.
     pub feedback_frame_id: Option<u64>,
     /// Real compressed BC7/BC5 Streaming Virtual Texture (SVT) telemetry from `VirtualTextureSystem`

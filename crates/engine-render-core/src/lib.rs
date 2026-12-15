@@ -12,6 +12,7 @@ pub mod paging;
 pub mod ray_scene;
 pub mod rdg;
 pub mod snapshot;
+pub mod static_scene;
 pub mod streaming;
 pub mod systems;
 pub mod virtual_texture;
@@ -46,7 +47,7 @@ pub use snapshot::{
     RenderMotion, RenderPageStats, RenderScene, RenderSkin, RenderSnapshot, RenderSurface,
     RenderTransform, RenderView, RenderWorld, SkinSlices, SnapshotInput,
 };
-pub use streaming::{DagTraversalStats, GpuStreamStats, GpuTransferStaging};
+pub use streaming::{DagTraversalStats, GpuStreamStats, GpuTransferStaging, StaticBlockStats};
 pub use systems::{RenderFrame, RenderSystemGraph};
 pub use virtual_texture::{
     GpuVtDescriptor, RuntimeTileProducer, RuntimeTileRequest, SvtRuntimeStats, VT_FLAG_BC5,

@@ -47,6 +47,7 @@ impl EngineRuntime {
         let dt = ctx.time.input.view_dt();
         let camera = frame.camera;
         let cam_pos = ctx.simulation_origin;
+        engine_render_core::static_scene::refresh(&mut self.world, &self.assets)?;
         let cfg = self.world.config();
         let view = camera.world_pos;
         // Both samples must come from the early view, before LateTransform.

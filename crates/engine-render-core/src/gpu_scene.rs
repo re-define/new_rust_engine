@@ -181,6 +181,7 @@ pub struct GpuSceneCache {
     pub active_dag_instance_count: u32,
     pub draw_batches: Vec<DrawBatch>,
     pub active_instance_count: u32,
+    pub static_blocks: crate::StaticBlockStats,
     pub active_skeletal_foliage_count: u32,
     pub active_light_count: u32,
     pub total_triangles_drawn: u64,
@@ -557,6 +558,7 @@ impl GpuSceneCache {
             active_dag_instance_count: 0,
             draw_batches: Vec::new(),
             active_instance_count: 0,
+            static_blocks: Default::default(),
             active_skeletal_foliage_count: 0,
             active_light_count: 0,
             total_triangles_drawn: 0,
@@ -859,6 +861,7 @@ impl GpuSceneCache {
 }
 
 mod assemblies;
+mod blocks;
 mod instances;
 mod pools;
 mod surfaces;

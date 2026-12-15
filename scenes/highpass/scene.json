@@ -16,6 +16,14 @@
     "prefetch_radius_m": 164,
     "proxy_radius_m": 244,
     "elevated_horizon": { "start_y_m": 10, "extra_radius_per_m": 2.5, "max_radius_m": 480 },
+    "representation": {
+      "leaf_m": 40,
+      "levels": 3,
+      "aggregate_m": 112,
+      "hysteresis_m": 15,
+      "prewarm_m": 60,
+      "max_error_px": 1.5
+    },
     "view_coverage": {
       "detail_ahead_m": 168,
       "proxy_ahead_m": 156,

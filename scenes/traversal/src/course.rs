@@ -307,7 +307,7 @@ pub(super) fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
     }
     yard.facility(concrete);
     yard.return_lane(assets, concrete, span, end)?;
-    yard.cells.publish(engine.world());
+    yard.cells.publish(engine)?;
     Ok(())
 }
 

@@ -36,6 +36,17 @@ impl SceneBuilder<'_> {
     pub fn assets(&self) -> Arc<AssetRegistry> {
         Arc::clone(&self.runtime.assets)
     }
+    /// Route eligible static visuals to Render ECS and publish gameplay cells to World ECS.
+    pub fn publish_cells(
+        &mut self,
+        cells: impl IntoIterator<Item = engine_world::ChunkBlueprint>,
+    ) -> Result<()> {
+        engine_render_core::static_scene::install_cells(
+            &mut self.runtime.world,
+            &self.runtime.assets,
+            cells,
+        )
+    }
     pub fn render_config(&mut self) -> &mut RenderConfig {
         &mut self.runtime.render_config
     }

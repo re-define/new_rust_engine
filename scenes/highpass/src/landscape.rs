@@ -217,6 +217,6 @@ pub fn build(engine: &mut SceneBuilder, assets: &Path) -> Result<()> {
             false,
         );
     }
-    cells.publish(engine.world());
+    cells.publish(engine)?;
     Ok(())
 }

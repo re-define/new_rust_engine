@@ -109,6 +109,41 @@ pub(super) fn simplify_group_qem(
     locked_global_verts: &HashSet<u32>,
     target_tris: usize,
 ) -> (Vec<[u32; 3]>, f32) {
+    simplify(
+        positions,
+        group_tris,
+        locked_global_verts,
+        target_tris,
+        None,
+    )
+}
+
+/// A representation switch needs a world-space displacement bound. Track the
+/// radius of the accumulated source vertices around every live endpoint. The
+/// cluster baker keeps its existing quadric error metric and pays no extra storage.
+pub fn simplify_static_triangles(
+    positions: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+    target: usize,
+    max_displacement: f32,
+) -> (Vec<[u32; 3]>, f32) {
+    let (after, limit) = simplify(
+        positions,
+        triangles,
+        &HashSet::new(),
+        target,
+        Some(max_displacement),
+    );
+    let bound = super::surface::bound(positions, triangles, &after, limit);
+    (after, bound)
+}
+fn simplify(
+    positions: &[[f32; 3]],
+    group_tris: &[[u32; 3]],
+    locked_global_verts: &HashSet<u32>,
+    target_tris: usize,
+    max_displacement: Option<f32>,
+) -> (Vec<[u32; 3]>, f32) {
     if group_tris.len() <= target_tris || group_tris.len() <= 4 {
         return (group_tris.to_vec(), 0.0);
     }
@@ -180,6 +215,7 @@ pub(super) fn simplify_group_qem(
         }
     }
 
+    let mut displacement = max_displacement.map(|_| vec![0_f32; nv]);
     let mut remap: Vec<usize> = (0..nv).collect();
     let find = |remap: &mut [usize], mut x: usize| -> usize {
         while remap[x] != x {
@@ -235,6 +271,11 @@ pub(super) fn simplify_group_qem(
         }
         let (dst, src) = if current.keep_v { (rv, ru) } else { (ru, rv) };
         let pdst = pos(dst);
+        if let (Some(radii), Some(limit)) = (&displacement, max_displacement)
+            && radii[src] + pos(src).distance(pdst) > limit
+        {
+            continue;
+        }
 
         // Require a live interior edge and the link condition. Reject
         // inversions and collapsed triangles outside the removed edge.
@@ -287,6 +328,9 @@ pub(super) fn simplify_group_qem(
         let mut q_merged = quadrics[dst];
         q_merged.add(&quadrics[src]);
         max_err_sq = max_err_sq.max(q_merged.eval(pdst));
+        if let Some(radii) = &mut displacement {
+            radii[dst] = radii[dst].max(radii[src] + pos(src).distance(pdst));
+        }
         remap[src] = dst;
         quadrics[dst] = q_merged;
         for ti in std::mem::take(&mut adj_tris[src]) {
@@ -323,7 +367,11 @@ pub(super) fn simplify_group_qem(
     if out.is_empty() {
         return (group_tris.to_vec(), 0.0);
     }
-    (out, (max_err_sq.sqrt() as f32).max(0.002))
+    let error = displacement.map_or_else(
+        || (max_err_sq.sqrt() as f32).max(0.002),
+        |r| r.into_iter().fold(0_f32, f32::max),
+    );
+    (out, error)
 }
 
 #[cfg(test)]

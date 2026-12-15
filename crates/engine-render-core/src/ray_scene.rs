@@ -127,6 +127,15 @@ impl RayScene {
                 place(item.geometry().mesh.id, model);
             }
         }
+        // Wind uses the same rigid shadow template as entity-backed foliage.
+        for page in &snapshot.scene.static_frame.pages {
+            if page.cast_shadow {
+                let delta = page.origin - snapshot.camera.world_pos;
+                for row in &page.rows {
+                    place(page.mesh, row.model_at(delta));
+                }
+            }
+        }
         if !missing.is_empty() {
             let mut input = GeometryInput::default();
             let mut ids = Vec::new();

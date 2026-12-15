@@ -6,7 +6,7 @@ use crate::layout::{VIS_DIRECT_PRIM_BITS, VIS_INDEXED_PRIM_BITS};
 const _: () = assert!(GpuSceneCache::MAX_INSTANCES <= 1 << (30 - VIS_DIRECT_PRIM_BITS));
 
 /// Both mesh paths use the same caster policy, independent of CPU activity.
-fn draw_flags(cast: bool, radius: f32, static_wind: bool) -> u32 {
+fn draw_flags(cast: bool, far: bool, static_wind: bool) -> u32 {
     let mut flags = if static_wind {
         INST_FLAG_VSM_STATIC_SKIN
     } else {
@@ -14,7 +14,7 @@ fn draw_flags(cast: bool, radius: f32, static_wind: bool) -> u32 {
     };
     if cast {
         flags |= INST_FLAG_CAST_SHADOW_NEAR;
-        if radius >= FAR_SHADOW_MIN_RADIUS_M {
+        if far {
             flags |= INST_FLAG_CAST_SHADOW_FAR;
         }
     }
@@ -170,9 +170,14 @@ impl GpuSceneCache {
             asm_offset: u32,
             asm_count: u32,
         }
-        let mut prepared: Vec<PreparedMeta> = Vec::with_capacity(snapshot.scene.instance_count());
+        let mut prepared: Vec<PreparedMeta> =
+            Vec::with_capacity(snapshot.scene.entity_instance_count());
+        enum Member {
+            Entity(usize),
+            Block(usize),
+        }
         type BatchKey = (VisEncoding, AssetId, bool, bool);
-        type BatchData = (vk::Buffer, vk::IndexType, u32, Vec<usize>);
+        type BatchData = (vk::Buffer, vk::IndexType, u32, Vec<Member>);
         let mut trad_groups = BTreeMap::<BatchKey, BatchData>::new();
         let mut skeletal_foliage_cnt = 0u32;
         let mut dag_inst_cnt = 0u32;
@@ -185,7 +190,7 @@ impl GpuSceneCache {
             skeletal_foliage_cnt += u32::from(geometry.wind);
             let flags = draw_flags(
                 geometry.cast_shadow,
-                item.bounds().radius,
+                item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M,
                 geometry.wind && !item.dynamic(),
             );
 
@@ -261,7 +266,7 @@ impl GpuSceneCache {
                         )
                     })
                     .3
-                    .push(p_idx);
+                    .push(Member::Entity(p_idx));
             }
             tri_sum += (mesh.index_count as u64) / 3;
             prepared.push(PreparedMeta {
@@ -277,6 +282,105 @@ impl GpuSceneCache {
             });
         }
 
+        let frame = &snapshot.scene.static_frame;
+        let mut blocks = Vec::with_capacity(frame.pages.len());
+        let mut stats = crate::StaticBlockStats {
+            switches: frame.stats.switches,
+            ..Default::default()
+        };
+        let palette =
+            (engine_assets::FOLIAGE_WIND_VARIANTS * engine_assets::FOLIAGE_BONE_COUNT) as u32;
+        let wind = frame.wind.filter(|&(a, b)| {
+            a.max(b).saturating_add(palette) as usize
+                <= snapshot
+                    .scene
+                    .skin_matrices
+                    .len()
+                    .min(Self::MAX_SKIN_MATRICES)
+        });
+        for (page, warm) in frame
+            .pages
+            .iter()
+            .map(|p| (p, false))
+            .chain(frame.prewarm.iter().map(|p| (p, true)))
+        {
+            let Some(mesh) = self.ensure_mesh_uploaded(page.mesh, page.policy, assets)? else {
+                continue;
+            };
+            let material = if page.material.is_valid() {
+                self.ensure_material_slot(
+                    MaterialKey {
+                        base: page.material,
+                        ..Default::default()
+                    },
+                    assets,
+                )?
+            } else {
+                0
+            };
+            if let Some(dag) = mesh.dag {
+                let delta = (page.center - cam_wp).as_vec3();
+                if delta.dot(forward) + page.radius > 0. {
+                    self.geom_streaming.hint_view(
+                        dag,
+                        focal_px * page.max_scale / (delta.length() - page.radius).max(0.25),
+                    );
+                }
+            }
+            if warm {
+                stats.warmed_pages += 1;
+                continue;
+            }
+            let n = page.rows.len() as u32;
+            stats.pages += 1;
+            stats.rows += n;
+            stats.aggregated_pages += u32::from(page.is_aggregate());
+            stats.merged_rows_saved += page.original_rows - n;
+            let flags = draw_flags(page.cast_shadow, page.far_shadow, page.wind);
+            if mesh.dag.is_some() {
+                dag_inst_cnt += n;
+                max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
+            } else {
+                stats.indexed_rows += n;
+                trad_groups
+                    .entry((
+                        VisEncoding::for_indices(mesh.index_count),
+                        page.mesh,
+                        page.cast_shadow,
+                        page.far_shadow,
+                    ))
+                    .or_insert_with(|| {
+                        (
+                            mesh.index_buffer,
+                            mesh.index_type,
+                            mesh.index_count,
+                            Vec::new(),
+                        )
+                    })
+                    .3
+                    .push(Member::Block(blocks.len()));
+            }
+            if page.wind {
+                skeletal_foliage_cnt += n;
+            }
+            tri_sum += u64::from(n) * u64::from(mesh.index_count / 3);
+            let binding = blocks::Binding {
+                mesh: mesh.mesh_idx,
+                material,
+                revision: mesh.revision,
+                batch: 0,
+                flags,
+                dag: mesh.dag.is_some(),
+                wind: if page.wind { wind } else { None },
+            };
+            blocks.push(blocks::Block { page, binding });
+        }
+        let total = prepared.len() + stats.rows as usize;
+        anyhow::ensure!(
+            total <= Self::MAX_INSTANCES,
+            "frame needs {total} GPU instances, capacity is {}",
+            Self::MAX_INSTANCES
+        );
         // Assign deterministic traditional draw batches & `visible_*` offsets
         self.draw_batches.clear();
         anyhow::ensure!(
@@ -293,11 +397,21 @@ impl GpuSceneCache {
         for ((encoding, _, cast_shadow, far_shadow_caster), (ib, it, ic, members)) in trad_groups {
             let b_idx = self.draw_batches.len() as u32;
             let b_base = trad_slot_cursor;
-            let count = members.len() as u32;
-            encoding.validate(ic, b_base + count)?;
-            for p_idx in members {
-                prepared[p_idx].batch_and_base = b_idx | (b_base << 12);
+            let mut count = 0;
+            let encoded = b_idx | (b_base << 12);
+            for member in members {
+                match member {
+                    Member::Entity(i) => {
+                        prepared[i].batch_and_base = encoded;
+                        count += 1;
+                    }
+                    Member::Block(i) => {
+                        blocks[i].binding.batch = encoded;
+                        count += blocks[i].page.rows.len() as u32;
+                    }
+                }
             }
+            encoding.validate(ic, b_base + count)?;
             self.draw_batches.push(DrawBatch {
                 batch_idx: b_idx,
                 index_buffer: ib,
@@ -320,9 +434,7 @@ impl GpuSceneCache {
         let dynamic_prev_models = &mut cache.motion;
         let dirty_patches = &mut cache.patches;
         let old_len = cache.previous.len();
-        cache
-            .previous
-            .resize(prepared.len(), GpuDrawInstance::default());
+        cache.previous.resize(total, GpuDrawInstance::default());
 
         for (meta, &slot_idx) in prepared.iter().zip(&cache.slots) {
             let item = meta.item;
@@ -405,9 +517,19 @@ impl GpuSceneCache {
             }
         }
 
+        blocks::sync(
+            cache,
+            &blocks,
+            scene_origin,
+            self.force_full_instance_sync,
+            &mut stats,
+        );
+        self.static_blocks = stats;
+        let dirty_patches = &cache.patches;
+        let dynamic_prev_models = &cache.motion;
         self.force_full_instance_sync = false;
 
-        self.active_instance_count = prepared.len() as u32;
+        self.active_instance_count = total as u32;
         self.active_dag_instance_count = dag_inst_cnt;
         self.active_assembly_instance_count = asm_inst_cnt;
         self.active_skeletal_foliage_count = skeletal_foliage_cnt;

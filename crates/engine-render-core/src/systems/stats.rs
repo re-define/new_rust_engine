@@ -49,6 +49,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.soft_tri_clusters_rendered = ca[cluster_args::STAT_SW_TRI_CLUSTERS];
     st.bvh_nodes_hiz_culled = ca[cluster_args::STAT_BVH_HIZ_CULLED];
     st.gpu_scene_instances = gpu_scene.active_instance_count;
+    st.static_blocks = gpu_scene.static_blocks;
     st.gpu_scene_dirty_patches = gpu_scene.dirty_patch_count;
     st.voxel_bricks_rendered = ca[cluster_args::STAT_HW_BRICKS];
     st.soft_bricks_rendered = ca[cluster_args::STAT_SW_BRICKS];

@@ -504,6 +504,7 @@ pub struct RenderSnapshot {
 /// Render-facing data only. No ECS row addresses, archetype IDs or World references.
 #[derive(Clone)]
 pub struct RenderScene {
+    pub static_frame: crate::static_scene::StaticFrame,
     transient: RenderColumns,
     batches: Vec<RenderBatch>,
     instance_count: usize,
@@ -518,7 +519,11 @@ enum RenderBatch {
     Transient(std::ops::Range<usize>),
 }
 impl RenderScene {
+    /// All GPU input rows, including blocks without entity handles.
     pub fn instance_count(&self) -> usize {
+        self.instance_count + self.static_frame.row_count
+    }
+    pub fn entity_instance_count(&self) -> usize {
         self.instance_count
     }
     pub fn instance_batches(&self) -> impl Iterator<Item = RenderView<'_>> {
@@ -527,6 +532,7 @@ impl RenderScene {
             RenderBatch::Transient(r) => self.transient.view(r.clone()),
         })
     }
+    /// Entity-backed instances only. Static blocks are in static_frame.pages.
     pub fn instances(&self) -> impl Iterator<Item = RenderItem<'_>> {
         self.batches.iter().flat_map(|b| {
             let (columns, range) = match b {

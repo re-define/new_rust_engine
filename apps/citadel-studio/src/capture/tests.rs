@@ -782,10 +782,11 @@ fn vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload() -> Resu
 
 #[test]
 #[ignore = "requires Vulkan and Greenreach assets"]
-fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Result<()> {
+fn greenreach_climb_streams_tree_blocks_without_growing_the_simulation() -> Result<()> {
+    use engine_render_core::static_scene::StaticScene;
     use engine_render_core::{RenderOptions, ShadowMode};
     use engine_runtime::AgentActivity;
-    use engine_world::ChunkResidency;
+    use std::collections::BTreeSet;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let package = packages::catalog()?.open(root.join("scenes/greenreach"))?;
     let run = packages::StudioRun {
@@ -804,9 +805,12 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
     let low =
         crate::camera::prime_view(&mut engine.world, package.camera(), (base, focus), run.size)?;
     let cfg = engine.world.config();
-    let mut proxy_counts = vec![];
-    let mut proxy_layers = Vec::new();
-    let mut peak = 0;
+    let mut layers = Vec::new();
+    let mut counts = Vec::new();
+    let mut saw_mixed = false;
+    let mut saw_hlod = false;
+    let mut warm = false;
+    let mut reused = 0;
     let mut start = None;
     let mut end = None;
     for eye in [base, base + glam::DVec3::Y * 152., base] {
@@ -825,7 +829,26 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
             assert!(stats.committed_entities as usize <= cfg.max_spawns_per_frame);
             assert_eq!(stats.active_chunks, low.active_chunks);
             assert_eq!(stats.dormant_chunks, low.dormant_chunks);
-            peak = peak.max(stats.deferred_transitions);
+            let b = out.metrics.gpu_stream.static_blocks;
+            saw_mixed |= b.indexed_rows > 0 && b.rows > b.indexed_rows;
+            saw_hlod |= b.aggregated_pages > 0;
+            warm |= b.warmed_pages > 0;
+            reused = reused.max(b.reused_rows);
+            assert!(b.reused_rows + b.patched_rows <= b.rows);
+            assert_eq!(
+                (
+                    stats.physics_chunks,
+                    stats.animation_chunks,
+                    stats.mover_chunks,
+                    stats.ai_chunks
+                ),
+                (
+                    low.physics_chunks,
+                    low.animation_chunks,
+                    low.mover_chunks,
+                    low.ai_chunks
+                )
+            );
             assert_eq!(out.metrics.gpu_stream.shadow_jobs_dropped, [0; 4]);
             assert!(engine.npcs().all(|a| a.mover.state.position.y.abs() < 0.2));
             let pos = engine.npcs().next().unwrap().mover.state.position;
@@ -842,41 +865,44 @@ fn greenreach_climb_streams_tree_proxies_without_growing_the_simulation() -> Res
                 .count(),
             run.npcs
         );
-        let summary = engine.world.chunk_grid_summary();
-        let layer: Vec<_> = summary
-            .into_iter()
-            .filter(|(_, state, _, _)| *state == ChunkResidency::ProxyOnly)
-            .map(|(coord, _, rows, _)| (coord, rows))
-            .collect();
-        let proxy_rows: u32 = layer.iter().map(|e| e.1).sum();
-        proxy_counts.push((stats.proxy_chunks, proxy_rows));
-        proxy_layers.push(layer);
+        let scene = engine.world.resource::<StaticScene>().unwrap();
+        let selection = engine.world.representation_selection().unwrap();
+        let mut original = BTreeSet::new();
+        let mut trees = BTreeSet::new();
+        let mut rows = 0;
+        for &id in &selection.visible {
+            let page = scene.page(id);
+            if page.wind && page.horizon {
+                assert!(!page.is_aggregate());
+                assert!(trees.insert(id));
+                rows += page.rows.len();
+            }
+            if page.is_aggregate() {
+                for &leaf in &page.sources {
+                    assert!(original.insert(leaf), "overlap on leaf {leaf}");
+                }
+            } else {
+                assert!(original.insert(id), "duplicate original {id}");
+            }
+        }
+        assert!(
+            selection
+                .prewarm
+                .iter()
+                .all(|id| !selection.visible.contains(id))
+        );
+        counts.push((trees.len(), rows));
+        layers.push(trees);
     }
-    assert!(peak > 0);
-    assert!(proxy_counts[1].0 > proxy_counts[0].0 * 2);
-    assert!(proxy_counts[2].0 < proxy_counts[1].0 / 2);
-    // Density varies across a forest. Check every retained cell and its row
-    // count against the high view, including the exit hysteresis on descent.
-    let view = engine_world::StreamView::new(
-        focus - base,
-        package.camera().fov_y_degrees.to_radians(),
-        run.size[0] as f32 / run.size[1] as f32,
+    assert!(saw_mixed && saw_hlod && warm && reused > 0);
+    assert!(
+        counts[0].1 > 0 && counts[1].1 > counts[0].1 && counts[2].1 < counts[1].1,
+        "{counts:?}"
     );
-    let plan = cfg.plan(engine_world::StreamSources::camera(base), view);
-    for (idx, previous) in [
-        (0, ChunkResidency::Unloaded),
-        (2, ChunkResidency::ProxyOnly),
-    ] {
-        let expected: Vec<_> = proxy_layers[1]
-            .iter()
-            .copied()
-            .filter(|(coord, _)| plan.target(*coord, previous, &[]) == ChunkResidency::ProxyOnly)
-            .collect();
-        assert_eq!(proxy_layers[idx], expected);
-    }
+    assert!(layers[0].is_subset(&layers[2]) && layers[2].is_subset(&layers[1]));
     assert!(start.unwrap().distance(end.unwrap()) > 2.);
     println!(
-        "Greenreach proxy (cells,rows) {proxy_counts:?} active={} dormant={} agents={} peak backlog={peak}",
+        "Greenreach tree (blocks,rows) {counts:?} active={} dormant={} agents={} peak reused={reused}",
         low.active_chunks, low.dormant_chunks, run.npcs
     );
     Ok(())
@@ -893,7 +919,7 @@ fn greenreach_dense_forest_and_crowd_exceed_legacy_visibility_slots() -> Result<
         size: [960, 540],
         // The shared forest DAG no longer contributes traditional slots.
         // Keep the wide visibility test above 8192 with actor meshes.
-        npcs: 1800,
+        npcs: 2112,
         render: Default::default(),
     };
     let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), &run)?;

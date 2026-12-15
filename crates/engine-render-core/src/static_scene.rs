@@ -1,0 +1,213 @@
+//! The render partition owns immutable blocks, independently of the ECS cells.
+//! Only the selected block handles cross the game/render thread boundary.
+mod aggregate;
+mod build;
+#[cfg(test)]
+mod tests;
+
+use crate::FAR_SHADOW_MIN_RADIUS_M;
+use crate::snapshot::{foliage_wind_variant, mat4_to_rows3, pack_unorm8x4};
+use anyhow::{Result, ensure};
+use bytemuck::{Pod, Zeroable};
+use engine_assets::{AssetRegistry, FOLIAGE_BONE_COUNT, MaterialAsset, MeshAsset, MeshFlags};
+use engine_core::{AssetHandle, AssetId, EntityTags as T};
+use engine_world::{
+    ChunkBlueprint, ClusterGeometryComponent, EntitySpawnDesc, GeometryMode, RepresentationConfig,
+    RepresentationIndex, RepresentationNode, RepresentationStats, World,
+};
+use glam::{DVec3, Mat4, Vec3};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
+
+/// Transform and sphere relative to the block origin. Assets, draw flags,
+/// shadow policy, and spatial ownership are stored once on the block.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct StaticRow {
+    pub model: [[f32; 4]; 3],
+    pub bounds: [f32; 4],
+    pub radius_floor: f32,
+    pub wind_offset: u32,
+}
+const _: () = assert!(std::mem::size_of::<StaticRow>() == 72);
+impl StaticRow {
+    pub fn model_at(&self, delta: DVec3) -> Mat4 {
+        let [x, y, z] = self.model;
+        let mut m = Mat4::from_cols_array_2d(&[x, y, z, [0., 0., 0., 1.]]).transpose();
+        m.w_axis += (delta.as_vec3()).extend(0.);
+        m
+    }
+    pub fn center(&self) -> Vec3 {
+        Vec3::from_slice(&self.bounds)
+    }
+    fn from_model(model: Mat4, mesh: &MeshAsset, floor: f32, wind_offset: u32) -> Self {
+        let center = model.transform_point3(Vec3::from_array(mesh.bounds_center));
+        let radius = (max_scale(model) * mesh.bounds_radius).max(floor);
+        Self {
+            model: mat4_to_rows3(model),
+            bounds: center.extend(radius).to_array(),
+            radius_floor: floor,
+            wind_offset,
+        }
+    }
+}
+fn max_scale(m: Mat4) -> f32 {
+    m.x_axis
+        .length_squared()
+        .max(m.y_axis.length_squared())
+        .max(m.z_axis.length_squared())
+        .sqrt()
+        .max(0.01)
+}
+
+#[derive(Debug)]
+pub struct StaticPage {
+    pub id: u32,
+    pub origin: DVec3,
+    pub mesh: AssetId,
+    pub material: AssetId,
+    pub tint: u32,
+    pub policy: ClusterGeometryComponent,
+    pub wind: bool,
+    pub cast_shadow: bool,
+    pub far_shadow: bool,
+    pub horizon: bool,
+    pub rows: Box<[StaticRow]>,
+    /// Original render pages represented by this merged block. Empty for originals.
+    pub sources: Box<[u32]>,
+    pub original_rows: u32,
+    pub center: DVec3,
+    pub radius: f32,
+    pub max_scale: f32,
+}
+impl StaticPage {
+    pub fn is_aggregate(&self) -> bool {
+        !self.sources.is_empty()
+    }
+}
+
+pub struct StaticScene {
+    pages: Vec<Arc<StaticPage>>,
+    pub has_wind: bool,
+    dependencies: HashSet<AssetId>,
+    revision: u64,
+    leaf_m: f32,
+}
+impl StaticScene {
+    pub fn pages(&self) -> &[Arc<StaticPage>] {
+        &self.pages
+    }
+    pub fn page(&self, id: u32) -> &StaticPage {
+        &self.pages[id as usize]
+    }
+    pub fn original_rows(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|p| !p.is_aggregate())
+            .map(|p| p.rows.len())
+            .sum()
+    }
+}
+#[derive(Default, Clone)]
+pub struct StaticFrame {
+    pub pages: Vec<Arc<StaticPage>>,
+    pub prewarm: Vec<Arc<StaticPage>>,
+    pub row_count: usize,
+    pub stats: RepresentationStats,
+    pub wind: Option<(u32, u32)>,
+}
+impl StaticFrame {
+    pub(crate) fn snapshot(world: &World, base: Option<u32>, prev: Option<u32>) -> Self {
+        let (Some(scene), Some(selection)) = (
+            world.resource::<StaticScene>(),
+            world.representation_selection(),
+        ) else {
+            return Self::default();
+        };
+        let collect = |ids: &[u32]| {
+            ids.iter()
+                .map(|&id| Arc::clone(&scene.pages[id as usize]))
+                .collect::<Vec<_>>()
+        };
+        let pages = collect(&selection.visible);
+        Self {
+            row_count: pages.iter().map(|p| p.rows.len()).sum(),
+            pages,
+            prewarm: collect(&selection.prewarm),
+            stats: selection.stats,
+            wind: base.map(|b| (b, prev.unwrap_or(b))),
+        }
+    }
+}
+
+/// Opt in at the scene boundary. The remaining cell payload is still a regular
+/// blueprint and may be cooked, loaded asynchronously and upgraded normally.
+pub fn install_cells(
+    world: &mut World,
+    assets: &AssetRegistry,
+    cells: impl IntoIterator<Item = ChunkBlueprint>,
+) -> Result<()> {
+    let Some(cfg) = world.config().representation else {
+        for cell in cells {
+            world.register_chunk_blueprint(cell);
+        }
+        return Ok(());
+    };
+    let mut source = build::Sources::default();
+    if let Some(scene) = world.resource::<StaticScene>() {
+        source.retain_pages(scene, assets)?;
+    }
+    let mut remaining = Vec::new();
+    for mut cell in cells {
+        source.extract(&mut cell.shared_entities, true, cfg, assets)?;
+        // A hand-authored far replacement may correspond to any detail row.
+        // Keep that authored pair together, including during a cell swap.
+        if cell.proxy_entities.is_empty() {
+            source.extract(&mut cell.detail_entities, false, cfg, assets)?;
+        }
+        if !(cell.shared_entities.is_empty()
+            && cell.proxy_entities.is_empty()
+            && cell.detail_entities.is_empty())
+        {
+            remaining.push(cell);
+        }
+    }
+    source.publish(world, cfg, assets)?;
+    for cell in remaining {
+        world.register_chunk_blueprint(cell);
+    }
+    Ok(())
+}
+
+/// A mesh reload may change bounds or invalidate a merged mesh. Rebuild from
+/// the compact originals once before the next selection, never from live ECS.
+pub fn refresh(world: &mut World, assets: &AssetRegistry) -> Result<()> {
+    let Some(scene) = world.resource_mut::<StaticScene>() else {
+        return Ok(());
+    };
+    if scene.revision == assets.revision() {
+        return Ok(());
+    }
+    let (revision, delta) = assets.changes_since(scene.revision);
+    if delta.is_some_and(|changes| {
+        !changes.iter().any(|change| {
+            change
+                .cast::<MeshAsset>()
+                .map(|h| h.id)
+                .or_else(|| change.cast::<MaterialAsset>().map(|h| h.id))
+                .is_some_and(|id| scene.dependencies.contains(&id))
+        })
+    }) {
+        scene.revision = revision;
+        return Ok(());
+    }
+    let mut source = build::Sources::default();
+    source.retain_pages(scene, assets)?;
+    let cfg = world
+        .config()
+        .representation
+        .expect("installed representation config");
+    source.publish(world, cfg, assets)
+}

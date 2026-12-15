@@ -1,4 +1,4 @@
-//! Shared static visuals keep the same entity, geometry and wind phase across residency changes.
+//! Scene placement is independent of gameplay cells and render block layout.
 use super::*;
 use engine_assets::{
     MeshAsset, PhysicsProxyAsset, ShadingModel, load_clod_v2, primitives,
@@ -74,10 +74,8 @@ impl Cells {
         }
     }
 
-    pub fn publish(self, world: &mut World) {
-        for bp in self.data.into_values() {
-            world.register_chunk_blueprint(bp);
-        }
+    pub fn publish(self, engine: &mut SceneBuilder) -> Result<()> {
+        engine.publish_cells(self.data.into_values())
     }
 }
 

@@ -20,6 +20,7 @@ pub(super) struct Instances {
     pub slots: Vec<u32>,
     pub dag: DagOrder,
     pub previous: Vec<GpuDrawInstance>,
+    pub blocks: super::blocks::Blocks,
     pub patches: Vec<GpuInstancePatch>,
     pub motion: Vec<GpuPrevModel>,
     pub indirect: Vec<DrawIndexedIndirectCmd>,
@@ -138,6 +139,10 @@ impl DagOrder {
             SlotStatus::Moved
         };
         self.count += 1;
+    }
+    pub fn reuse(&mut self, range: std::ops::Range<usize>) {
+        self.count += range.len();
+        self.status[range].fill(SlotStatus::Stable);
     }
     pub fn finish(&mut self) -> &[u32] {
         if self.updates.is_empty() && self.count == self.slots.len() {

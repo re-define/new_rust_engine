@@ -150,6 +150,7 @@ pub(super) fn run_benchmark(
     let mut sum_soft_tri_cl = 0u64;
     let mut sum_bvh_hiz_culled = 0u64;
     let mut sum_instances = 0u64;
+    let mut blocks = [0u64; 9];
     let mut peak_traditional = 0;
     let mut sum_dirty_patches = 0u64;
     let mut sum_voxel_bricks = 0u64;
@@ -211,6 +212,20 @@ pub(super) fn run_benchmark(
         sum_soft_tri_cl += gs.soft_tri_clusters_rendered as u64;
         sum_bvh_hiz_culled += gs.bvh_nodes_hiz_culled as u64;
         sum_instances += u64::from(gs.gpu_scene_instances);
+        let b = gs.static_blocks;
+        for (total, v) in blocks.iter_mut().zip([
+            b.pages,
+            b.rows,
+            b.indexed_rows,
+            b.aggregated_pages,
+            b.merged_rows_saved,
+            b.warmed_pages,
+            b.reused_rows,
+            b.patched_rows,
+            b.switches,
+        ]) {
+            *total += u64::from(v);
+        }
         peak_traditional = peak_traditional.max(gs.gpu_scene_instances - gs.dag_instances_active);
         sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
         sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
@@ -596,6 +611,21 @@ pub(super) fn run_benchmark(
         sum_voxel_bricks as f64 / n,
         sum_soft_bricks as f64 / n,
         sw_early_z_pct,
+    );
+    let [
+        pages,
+        rows,
+        indexed,
+        aggregates,
+        saved,
+        warm,
+        reused,
+        patches,
+        _,
+    ] = blocks.map(|v| v as f64 / n);
+    println!(
+        "Static blocks   : {pages:.1} pages/f | {rows:.0} rows/f (indexed {indexed:.0}) | HLOD {aggregates:.1}/f saved {saved:.0} rows/f | warm {warm:.1}/f | reused {reused:.0}/f patched {patches:.1}/f | {} switches",
+        blocks[8]
     );
     println!(
         "GPUScene+SVT    : DirtyPatches {:.0}/f of {:.0} live instances/f | peak traditional {peak_traditional} | SVT MipBias {:.2}",

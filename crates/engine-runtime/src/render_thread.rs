@@ -341,6 +341,22 @@ fn execute_render_frame(
     };
 
     if tr.enabled() {
+        let b = transfer.stats.static_blocks;
+        tr.mark(
+            "Render",
+            "StaticBlocks",
+            &[
+                ("pages", b.pages.into()),
+                ("rows", b.rows.into()),
+                ("indexed", b.indexed_rows.into()),
+                ("aggregate", b.aggregated_pages.into()),
+                ("saved", b.merged_rows_saved.into()),
+                ("warm", b.warmed_pages.into()),
+                ("switches", b.switches.into()),
+                ("reused", b.reused_rows.into()),
+                ("patched", b.patched_rows.into()),
+            ],
+        );
         tr.mark(
             "Render",
             "SampleOrigins",
