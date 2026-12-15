@@ -28,6 +28,28 @@ fn select(w: &mut World, x: f64) -> Result<StaticFrame> {
 }
 
 #[test]
+fn thin_render_tiles_keep_tight_bounds_for_distance_and_coverage() -> Result<()> {
+    let assets = AssetRegistry::new();
+    let mesh = assets.insert_named("box", primitives::unit_cube()).id;
+    let mut w = World::new(config(), 1)?;
+    let bp = ChunkBlueprint {
+        shared_entities: [1., 11., 30.].map(|x| row(mesh, x)).to_vec(),
+        ..Default::default()
+    };
+    install_cells(&mut w, &assets, [bp])?;
+    let node = &w.representation_index().unwrap().nodes()[0];
+    let page = &w.resource::<StaticScene>().unwrap().pages[0];
+    assert!(node.max.z - node.min.z < f64::from(page.radius));
+    for r in &page.rows {
+        let center = page.origin + r.center().as_dvec3();
+        let radius = f64::from(r.bounds[3]);
+        assert!(node.min.cmple(center - radius).all());
+        assert!(node.max.cmpge(center + radius).all());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_real_indexed_parent_replaces_the_entire_subtree_but_not_its_caster_policy() -> Result<()> {
     let assets = AssetRegistry::new();
     let cube = primitives::unit_cube();

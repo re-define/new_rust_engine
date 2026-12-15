@@ -161,12 +161,11 @@ impl Sources {
             let mut layer = BTreeMap::new();
             for (coord, rows) in tiles {
                 let pos = origin(coord, cfg.leaf_m);
-                let page = out.add_page(family, pos, rows, Vec::new());
-                let source = &out.pages[page as usize];
+                let (page, min, max) = out.add_page(family, pos, rows, Vec::new());
                 let node = RepresentationNode {
                     level: 0,
-                    min: source.center - f64::from(source.radius),
-                    max: source.center + f64::from(source.radius),
+                    min,
+                    max,
                     horizon: family.horizon,
                     error_m: 0.,
                     original: page..page + 1,
@@ -245,16 +244,18 @@ impl Catalog {
         origin: DVec3,
         rows: Vec<StaticRow>,
         sources: Vec<u32>,
-    ) -> u32 {
-        let mut lo = Vec3::INFINITY;
-        let mut hi = Vec3::NEG_INFINITY;
+    ) -> (u32, DVec3, DVec3) {
+        // Keep the union of the individual bounds for partition and error
+        // tests. Boxing the enclosing sphere again inflates long thin pages.
+        let mut lo = DVec3::INFINITY;
+        let mut hi = DVec3::NEG_INFINITY;
         let mut scale = 0_f32;
         for row in &rows {
-            lo = lo.min(row.center() - row.bounds[3]);
-            hi = hi.max(row.center() + row.bounds[3]);
+            lo = lo.min(row.center().as_dvec3() - f64::from(row.bounds[3]));
+            hi = hi.max(row.center().as_dvec3() + f64::from(row.bounds[3]));
             scale = scale.max(max_scale(row.model_at(DVec3::ZERO)));
         }
-        let center = (lo + hi) * 0.5;
+        let center = ((lo + hi) * 0.5).as_vec3();
         let radius = rows
             .iter()
             .map(|r| r.center().distance(center) + r.bounds[3])
@@ -286,7 +287,7 @@ impl Catalog {
             radius,
             max_scale: scale,
         }));
-        id
+        (id, origin + lo, origin + hi)
     }
     fn add_node(
         &mut self,
@@ -309,7 +310,7 @@ impl Catalog {
                 },
                 ..family
             };
-            let id = self.add_page(f, proxy.origin, proxy.rows, sources.clone());
+            let (id, _, _) = self.add_page(f, proxy.origin, proxy.rows, sources.clone());
             node.aggregate = id..id + 1;
             node.error_m = proxy.error;
         }

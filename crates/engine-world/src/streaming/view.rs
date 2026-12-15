@@ -135,7 +135,8 @@ impl StreamPlan {
     pub(crate) fn retention(&self) -> f32 {
         self.cfg.view_coverage.map_or(0., |v| v.retention_s)
     }
-    /// Signed horizontal overlap with the independent representation layer.
+    /// Signed distance to coverage, saturated at zero on the inside.
+    /// Only nodes outside the omnidirectional band need a cone test.
     pub(crate) fn representation_reach(
         &self,
         center: DVec2,
@@ -156,23 +157,29 @@ impl StreamPlan {
                 v.detail_ahead_m
             }
         });
-        let reach = |eye| {
-            let d = center - ground(eye);
-            let distance_sq = (d.abs() - half).max(DVec2::ZERO).length_squared();
-            let gain = self.view.gain(d, half, distance_sq);
-            let radius = (f64::from(base) + f64::from(extra) * gain).min(f64::from(self.max_proxy));
-            radius - distance_sq.sqrt()
+        let hold = if was {
+            f64::from(c.ring_hysteresis_m)
+        } else {
+            0.
         };
-        let mut overlap = reach(self.sources.view);
-        if self.sources.view != self.sources.predicted {
-            overlap = overlap.max(reach(self.sources.predicted));
-        }
-        overlap
-            + if was {
-                f64::from(c.ring_hysteresis_m)
-            } else {
-                0.
+        let base = f64::from(base);
+        let limit = f64::from(self.max_proxy);
+        let inner = base.min(limit) + hold;
+        let reach = |eye| {
+            let delta = center - ground(eye);
+            let distance_sq = (delta.abs() - half).max(DVec2::ZERO).length_squared();
+            if distance_sq <= inner * inner {
+                return 0.;
             }
+            let gain = self.view.gain(delta, half, distance_sq);
+            let radius = (base + f64::from(extra) * gain).min(limit);
+            (radius - distance_sq.sqrt() + hold).min(0.)
+        };
+        let current = reach(self.sources.view);
+        if current == 0. || self.sources.view == self.sources.predicted {
+            return current;
+        }
+        current.max(reach(self.sources.predicted))
     }
     /// Broad phase of the render forest. Include both source positions,
     /// the largest possible sector, the outgoing band and cold prewarm.

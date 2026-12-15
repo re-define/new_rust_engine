@@ -172,6 +172,7 @@ impl RepresentationIndex {
             output: &mut self.selection,
             frame: self.frame,
             plan,
+            projection: plan.focal_px() / f64::from(self.config.max_error_px),
             dt,
         };
         self.roots.visit(&mut visitor);
@@ -186,6 +187,7 @@ struct Visitor<'a> {
     output: &'a mut RepresentationSelection,
     frame: u64,
     plan: &'a StreamPlan,
+    projection: f64,
     dt: Option<f32>,
 }
 impl Visitor<'_> {
@@ -203,7 +205,7 @@ impl Visitor<'_> {
         let dist = eye.distance(eye.clamp(n.min, n.max));
         let cfg = self.config;
         let cutoff = (f64::from(cfg.aggregate_m) * f64::from(1u32 << n.level))
-            .max(f64::from(n.error_m) * self.plan.focal_px() / f64::from(cfg.max_error_px));
+            .max(f64::from(n.error_m) * self.projection);
         (dist, cutoff)
     }
     // Only warm the part of the next cut within the guard band. A sparse
@@ -213,10 +215,17 @@ impl Visitor<'_> {
         if self.reach(n, false) < -f64::from(self.config.prewarm_m) {
             return;
         }
-        let (dist, cutoff) = self.distance_and_cutoff(n);
-        if !n.aggregate.is_empty() && dist >= cutoff + f64::from(self.config.hysteresis_m) {
-            self.output.prewarm.extend(n.aggregate.clone());
-        } else if !n.original.is_empty() {
+        self.warm_inside(n);
+    }
+    fn warm_inside(&mut self, n: &RepresentationNode) {
+        if !n.aggregate.is_empty() {
+            let (dist, cutoff) = self.distance_and_cutoff(n);
+            if dist >= cutoff + f64::from(self.config.hysteresis_m) {
+                self.output.prewarm.extend(n.aggregate.clone());
+                return;
+            }
+        }
+        if !n.original.is_empty() {
             self.output.prewarm.extend(n.original.clone());
         } else {
             for &child in &n.children {
@@ -231,7 +240,6 @@ impl Visitor<'_> {
         let was = history.active && self.dt.is_some() && history.frame + 1 == self.frame;
         let cfg = self.config;
         let reach = self.reach(n, was);
-        let (dist, cutoff) = self.distance_and_cutoff(n);
         let history = &mut self.history[id as usize];
         history.frame = self.frame;
         let visible = reach >= 0.;
@@ -245,10 +253,21 @@ impl Visitor<'_> {
         history.active = visible || history.remaining > 0.;
         if !history.active {
             if reach >= -f64::from(cfg.prewarm_m) {
-                self.warm(id);
+                // A released node no longer gets the outgoing band's padding.
+                if was {
+                    self.warm(id);
+                } else {
+                    self.warm_inside(n);
+                }
             }
             return;
         }
+        if n.aggregate.is_empty() {
+            self.original(n);
+            return;
+        }
+        let (dist, cutoff) = self.distance_and_cutoff(n);
+        let history = &mut self.history[id as usize];
         let threshold = if was && history.aggregate {
             cutoff
         } else {
@@ -257,7 +276,7 @@ impl Visitor<'_> {
         // While retiring a subtree, keep the previous cut. Switching to a
         // newly distant mesh would issue IO solely for a view we just left.
         let merged = if visible {
-            !n.aggregate.is_empty() && dist >= threshold
+            dist >= threshold
         } else {
             history.aggregate
         };
@@ -278,14 +297,18 @@ impl Visitor<'_> {
             if visible && dist + f64::from(cfg.prewarm_m) >= cutoff {
                 self.output.prewarm.extend(n.aggregate.clone());
             }
-            if !n.original.is_empty() {
-                self.output.stats.originals += n.original.len() as u32;
-                self.output.stats.visible_leaves += 1;
-                self.output.visible.extend(n.original.clone());
-            }
-            for &child in &n.children {
-                self.visit(child);
-            }
+            self.original(n);
+        }
+    }
+
+    fn original(&mut self, n: &RepresentationNode) {
+        if !n.original.is_empty() {
+            self.output.stats.originals += n.original.len() as u32;
+            self.output.stats.visible_leaves += 1;
+            self.output.visible.extend(n.original.clone());
+        }
+        for &child in &n.children {
+            self.visit(child);
         }
     }
 }

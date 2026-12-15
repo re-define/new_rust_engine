@@ -147,28 +147,43 @@ pub(super) fn bound(
     }
     let a = Surface::new(vertices, before);
     let b = Surface::new(vertices, after);
-    for tolerance in [
-        limit / 16.,
-        limit / 8.,
-        limit / 5.,
-        limit / 4.,
-        limit / 3.,
-        limit * 0.4,
-        limit / 2.,
-        limit * 0.625,
-        limit * 0.75,
-    ] {
-        if a.faces.iter().all(|&t| b.covers(t, tolerance, 6))
-            && b.faces.iter().all(|&t| a.covers(t, tolerance, 6))
-        {
-            return tolerance;
+    // Raise one shared bound as faces demand it. A witness at a smaller
+    // tolerance remains valid at every larger one, so we never have to
+    // walk either surface from the beginning to refine a coarse estimate.
+    const STEPS: u32 = 128;
+    let mut step = STEPS / 16;
+    let tolerance = |i: u32| limit * (i as f32 / STEPS as f32);
+    for (source, target) in [(&a, &b), (&b, &a)] {
+        for &face in &source.faces {
+            while !target.covers(face, tolerance(step), 6) {
+                step += 1;
+                if step == STEPS {
+                    return limit;
+                }
+            }
         }
     }
-    limit
+    tolerance(step)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_patch_bound_is_tight_in_both_directions() {
+        let v = [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 0., 1.],
+            [0., 0.351, 0.],
+            [1., 0.351, 0.],
+            [0., 0.351, 1.],
+        ];
+        let a = [[0, 1, 2]];
+        let b = [[3, 4, 5]];
+        let upper = bound(&v, &a, &b, 1.);
+        assert!((0.351..=0.351 + 1. / 128.).contains(&upper));
+        assert_eq!(upper, bound(&v, &b, &a, 1.));
+    }
     #[test]
     fn flat_retriangulation_is_tight_but_a_filled_opening_is_rejected() {
         let v = [
