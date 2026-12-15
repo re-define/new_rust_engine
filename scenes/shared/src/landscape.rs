@@ -74,8 +74,8 @@ impl Cells {
         }
     }
 
-    pub fn publish(self, engine: &mut SceneBuilder) -> Result<()> {
-        engine.publish_cells(self.data.into_values())
+    pub fn publish(self, engine: &mut SceneBuilder) {
+        engine.publish_cells(self.data.into_values());
     }
 }
 

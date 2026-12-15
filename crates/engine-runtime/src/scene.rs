@@ -11,7 +11,7 @@ use engine_core::{AssetHandle, EntityId};
 use engine_physics::PhysicsBodySpawn;
 use engine_render_core::RenderConfig;
 use engine_uaf::{MotionBank, TraitStack};
-use engine_world::{StreamingConfig, World};
+use engine_world::{ChunkBlueprint, StreamingConfig, World};
 use glam::{DVec3, Vec3};
 use serde::Deserialize;
 use std::{
@@ -20,11 +20,38 @@ use std::{
     sync::Arc,
 };
 
+/// Resolve ownership in source coordinates before a row can migrate into a
+/// different render tile. Multiple builder submissions form a single catalog.
+#[derive(Default)]
+struct CellBatch(BTreeMap<(i32, i32, i32), ChunkBlueprint>);
+impl CellBatch {
+    fn add(&mut self, cells: impl IntoIterator<Item = ChunkBlueprint>) {
+        for cell in cells {
+            let c = cell.coord;
+            self.0.insert((c.z, c.x, c.y), cell);
+        }
+    }
+    fn install(
+        mut self,
+        world: &mut World,
+        assets: &AssetRegistry,
+        external: &[ExternalChunk],
+    ) -> Result<()> {
+        for ExternalChunk { coord: [x, z], .. } in external {
+            self.0.remove(&(*z, *x, 0));
+        }
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        engine_render_core::static_scene::install_cells(world, assets, self.0.into_values())
+    }
+}
+
 /// Content creation API. Render, physics and job threads stay private to the runtime.
 pub struct SceneBuilder<'a> {
     runtime: &'a mut EngineRuntime,
     directory: &'a Path,
-    cooked_blocks: bool,
+    cells: Option<CellBatch>,
 }
 
 impl SceneBuilder<'_> {
@@ -37,21 +64,12 @@ impl SceneBuilder<'_> {
     pub fn assets(&self) -> Arc<AssetRegistry> {
         Arc::clone(&self.runtime.assets)
     }
-    /// Route eligible static visuals to Render ECS and publish gameplay cells to World ECS.
-    pub fn publish_cells(
-        &mut self,
-        cells: impl IntoIterator<Item = engine_world::ChunkBlueprint>,
-    ) -> Result<()> {
-        // Scene builders still register their source assets and runtime actors.
-        // The package supplies both static blocks and the remaining cell payloads.
-        if self.cooked_blocks {
-            return Ok(());
+    /// Publish at the end of scene construction. Later submissions replace
+    /// the same source coordinate. Explicit files override all builder rows.
+    pub fn publish_cells(&mut self, cells: impl IntoIterator<Item = ChunkBlueprint>) {
+        if let Some(batch) = &mut self.cells {
+            batch.add(cells);
         }
-        engine_render_core::static_scene::install_cells(
-            &mut self.runtime.world,
-            &self.runtime.assets,
-            cells,
-        )
     }
     pub fn render_config(&mut self) -> &mut RenderConfig {
         &mut self.runtime.render_config
@@ -317,16 +335,22 @@ impl<S> ScenePackage<S> {
     ) -> Result<(EngineRuntime, S)> {
         config.streaming = self.manifest.streaming;
         let mut runtime = create(config)?;
-        let state = (self.build)(
-            &mut SceneBuilder {
-                runtime: &mut runtime,
-                directory: &self.directory,
-                cooked_blocks: self.manifest.render_blocks.is_some(),
-            },
-            assets,
-            npcs,
-        )
-        .with_context(|| format!("building scene {}", self.label()))?;
+        let mut builder = SceneBuilder {
+            runtime: &mut runtime,
+            directory: &self.directory,
+            cells: self
+                .manifest
+                .render_blocks
+                .is_none()
+                .then(CellBatch::default),
+        };
+        let state = (self.build)(&mut builder, assets, npcs)
+            .with_context(|| format!("building scene {}", self.label()))?;
+        if let Some(cells) = builder.cells {
+            cells
+                .install(&mut runtime.world, &runtime.assets, &self.manifest.chunks)
+                .with_context(|| format!("publishing cells for {}", self.label()))?;
+        }
         if let Some(file) = &self.manifest.render_blocks {
             engine_render_core::static_scene::archive::install(
                 &mut runtime.world,
@@ -352,6 +376,56 @@ impl<S> ScenePackage<S> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn source_replacement_precedes_render_tile_extraction() -> Result<()> {
+        use engine_core::EntityTags as T;
+        use engine_render_core::static_scene::StaticScene;
+        let assets = AssetRegistry::new();
+        let mesh = assets
+            .insert_named("block", engine_assets::primitives::unit_cube())
+            .id;
+        let mut w = World::new(
+            StreamingConfig {
+                chunk_size_m: 16.,
+                representation: Some(engine_world::RepresentationConfig {
+                    leaf_m: 64.,
+                    levels: 2,
+                    aggregate_m: 100.,
+                    hysteresis_m: 2.,
+                    prewarm_m: 8.,
+                    max_error_px: 1.5,
+                }),
+                ..Default::default()
+            },
+            8,
+        )?;
+        let cell = |x, position| ChunkBlueprint {
+            coord: glam::IVec3::new(x, 0, -1),
+            shared_entities: vec![engine_world::EntitySpawnDesc {
+                mesh,
+                world_position: DVec3::new(position, 0., -4.),
+                tags: T::SPATIALLY_LOADED | T::VISIBLE,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut batch = CellBatch::default();
+        batch.add([cell(1, 20.), cell(2, 36.)]);
+        batch.add([cell(2, 40.)]);
+        batch.install(
+            &mut w,
+            &assets,
+            &[ExternalChunk {
+                coord: [1, -1],
+                file: "empty.json".into(),
+            }],
+        )?;
+        let pages = w.resource::<StaticScene>().unwrap().pages();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].rows.len(), 1);
+        assert_eq!(pages[0].rows[0].model_at(pages[0].origin).w_axis.x, 40.);
+        Ok(())
+    }
     #[test]
     fn reject_invalid_manifests_before_creating_a_world() -> Result<()> {
         let mut r = SceneRegistry::default();
