@@ -8,6 +8,7 @@ use std::{path::PathBuf, str::FromStr};
 
 pub(super) const HELP: &str =
     "citadel-studio [--scene <name|folder|scene.json>] [--assets <dir>] [--npcs <count>]
+  [--camera <path.json>]                   replace the camera track for this run
   [--width <pixels>] [--height <pixels>]    default 1280x720
   [--hour <0..24>]                       lock the sky clock in runtime modes
   [--shadows auto|mega|vsm] [--direct mega|clustered] [--gi gi12|ibl] [--reflections screen|off]
@@ -58,6 +59,7 @@ pub(super) struct Options {
     pub mode: Mode,
     pub scene: Option<String>,
     pub assets: Option<PathBuf>,
+    pub camera: Option<PathBuf>,
     pub render: RenderOptions,
     pub npcs: Option<usize>,
     pub size: [u32; 2],
@@ -89,6 +91,7 @@ impl Options {
             mode: Mode::Interactive,
             scene: None,
             assets: None,
+            camera: None,
             render: Default::default(),
             npcs: None,
             size: [1280, 720],
@@ -183,6 +186,7 @@ impl Options {
                         }
                         "--scene" => opts.scene = Some(value(&mut args, &flag)?),
                         "--assets" => opts.assets = Some(value(&mut args, &flag)?),
+                        "--camera" => opts.camera = Some(value(&mut args, &flag)?),
                         "--width" => opts.size[0] = value(&mut args, &flag)?,
                         "--height" => opts.size[1] = value(&mut args, &flag)?,
                         "--npcs" => opts.npcs = Some(value(&mut args, &flag)?),
@@ -301,9 +305,9 @@ impl Options {
             "--at requires --shots"
         );
         ensure!(
-            opts.hour.is_none()
+            (opts.hour.is_none() && opts.camera.is_none())
                 || !matches!(opts.mode, Mode::CookCells(_) | Mode::Bake | Mode::List),
-            "--hour requires a runtime mode"
+            "--hour and --camera require a runtime mode"
         );
         ensure!(
             opts.positions.iter().all(|t| (0.0..=1.0).contains(t))
@@ -391,6 +395,9 @@ mod tests {
             "--scene",
             "--benchmark --width 1",
             "--benchmark 0",
+            "--camera",
+            "--camera route.json --bake-dags",
+            "--camera route.json --list-scenes",
             "--dag-flat",
             "--benchmark 3 --sw-triangle-px 29",
             "--benchmark 3 --sw-brick-px NaN",

@@ -45,8 +45,9 @@ def train(scene, obj, run):
     cycle.mode_before = cycle.mode_after = "MIRROR"
 
 
-def camera(scene, cam):
-    spec = json.loads((Path(__file__).resolve().parents[1] / "scene.json").read_text())["camera"]
+def camera(scene, cam, spec=None):
+    if spec is None:
+        spec = json.loads((Path(__file__).resolve().parents[1] / "scene.json").read_text())["camera"]
     frames = round(spec["tour_seconds"] * scene.render.fps)
     scene.frame_end = frames
     scene.render.resolution_x, scene.render.resolution_y = 1920, 1080

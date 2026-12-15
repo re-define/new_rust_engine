@@ -1,7 +1,10 @@
 """Run with blender -b Afterlight.blend -P check_tour.py to check the moving lens."""
 
+import argparse
 import json
+import sys
 from functools import cache
+from pathlib import Path
 
 import bmesh
 import bpy
@@ -54,6 +57,15 @@ def main():
     camera = scene.camera
     if not camera:
         raise ValueError("Open the authored .blend first")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--camera", type=Path)
+    parser.add_argument("--geometry-only", action="store_true")
+    args = parser.parse_args(sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else [])
+    if args.camera:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import tour
+
+        tour.camera(scene, camera, json.loads(args.camera.read_text(encoding="utf8")))
     action = camera.animation_data.action
     curves = [action.fcurve_ensure_for_datablock(camera, "location", index=i) for i in range(3)]
     fps = scene.render.fps
@@ -90,7 +102,7 @@ def main():
 
     city = bpy.data.collections["03   AFTERLIGHT"]
     routes = json.loads(city["delivery_routes"])
-    if routes:
+    if routes and not args.geometry_only:
         dist, t, index = courier_clearance(routes, track, padding, seconds)
         print(f"Camera against {len(routes)} swept courier routes: {dist:.3f} m at {t:.3f}s (#{index})")
         nearest[f"Pico route {index}"] = (dist, t)

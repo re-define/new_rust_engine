@@ -290,6 +290,14 @@ impl<S> ScenePackage<S> {
         &self.manifest.camera
     }
 
+    /// Replace only the view track. Keep cell files relative to the original
+    /// package, and keep the previous track if validation fails.
+    pub fn set_camera(&mut self, camera: CameraPath) -> Result<()> {
+        camera.validate()?;
+        self.manifest.camera = camera;
+        Ok(())
+    }
+
     pub fn sample_camera(&self, progress: f32) -> (DVec3, DVec3) {
         let (eye, target) = self.camera().sample(progress);
         ((self.adjust_eye)(eye), target)
@@ -459,9 +467,19 @@ mod tests {
                 {"t":1,"eye":[1,0,1],"target":[1,0,0]}]}
         });
         let parse = |v: &serde_json::Value| r.parse(&v.to_string(), Path::new("test/scene.json"));
-        let p = parse(&spec)?;
+        let mut p = parse(&spec)?;
         assert_eq!(p.directory(), Path::new("test"));
         assert_eq!(p.manifest.streaming.active_radius_m, 50.0);
+        assert_eq!(p.sample_camera(0.5).0, DVec3::new(0.5, 0.0, 1.0));
+        let mut override_path = spec["camera"].clone();
+        override_path["fly_speed"] = 16.into();
+        p.set_camera(serde_json::from_value(override_path.clone())?)?;
+        assert_eq!(p.camera().fly_speed, 16.);
+        override_path["keys"][0]["t"] = 1.into();
+        assert!(
+            p.set_camera(serde_json::from_value(override_path)?)
+                .is_err()
+        );
         assert_eq!(p.sample_camera(0.5).0, DVec3::new(0.5, 0.0, 1.0));
         for (key, value) in [
             ("/builder", serde_json::json!("missing")),

@@ -12,7 +12,7 @@ mod packages;
 mod stream_report;
 mod video;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cli::{Mode, Options};
 use packages::{catalog, resolve_root};
 
@@ -46,10 +46,19 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let scene = registry.open(packages::resolve_scene(
+    let mut scene = registry.open(packages::resolve_scene(
         &root,
         args.scene.as_deref().unwrap_or("afterlight"),
     ))?;
+    if let Some(path) = &args.camera {
+        let data =
+            std::fs::read(path).with_context(|| format!("reading camera {}", path.display()))?;
+        let camera = serde_json::from_slice(&data)
+            .with_context(|| format!("parsing camera {}", path.display()))?;
+        scene
+            .set_camera(camera)
+            .with_context(|| format!("invalid camera {}", path.display()))?;
+    }
     let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
     let first = if matches!(args.mode, Mode::Benchmark(_)) {
         benchmark::WARMUP_FRAMES + 1
