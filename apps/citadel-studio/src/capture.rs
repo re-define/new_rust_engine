@@ -97,6 +97,28 @@ pub(super) fn shots(
     engine.flush_gpu()
 }
 
+/// Largest pair of consecutive opposite luminance changes and the last value.
+/// A single transition or monotone fade is not oscillation.
+fn oscillation(frames: &[Vec<u8>], p: usize) -> (f32, f32) {
+    let mut osc_peak = 0.0f32;
+    let mut prev_l = 0.0f32;
+    let mut prev_dl = 0.0f32;
+    for (fi, fr) in frames.iter().enumerate() {
+        let i4 = p * 4;
+        let l = 0.2126 * fr[i4] as f32 + 0.7152 * fr[i4 + 1] as f32 + 0.0722 * fr[i4 + 2] as f32;
+        if fi >= 1 {
+            let dl = l - prev_l;
+            if fi >= 2 && dl * prev_dl < 0.0 {
+                let amp = dl.abs().min(prev_dl.abs());
+                osc_peak = osc_peak.max(amp);
+            }
+            prev_dl = dl;
+        }
+        prev_l = l;
+    }
+    (osc_peak, prev_l)
+}
+
 pub(super) fn run_flicker_audit(
     scene: StudioScene,
     assets_root: &Path,
@@ -208,24 +230,7 @@ pub(super) fn run_flicker_audit(
         let mut severe_osc_pix = 0usize;
         let mut max_jump = 0.0f32;
         for p in 0..npix {
-            let mut osc_peak = 0.0f32;
-            let mut prev_l = 0.0f32;
-            let mut prev_dl = 0.0f32;
-            for (fi, fr) in frames.iter().enumerate() {
-                let i4 = p * 4;
-                let l = 0.2126 * fr[i4] as f32
-                    + 0.7152 * fr[i4 + 1] as f32
-                    + 0.0722 * fr[i4 + 2] as f32;
-                if fi >= 1 {
-                    let dl = l - prev_l;
-                    if fi >= 2 && dl * prev_dl < 0.0 {
-                        let amp = dl.abs().min(prev_dl.abs());
-                        osc_peak = osc_peak.max(amp);
-                    }
-                    prev_dl = dl;
-                }
-                prev_l = l;
-            }
+            let (osc_peak, prev_l) = oscillation(&frames, p);
             if osc_peak > 8.0 {
                 max_osc_pix += 1;
             }

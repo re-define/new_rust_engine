@@ -875,3 +875,81 @@ fn cloud_extinction_reaches_the_receiver_and_clear_sky_is_recoverable() -> Resul
     assert!((vacuum[0] - display(0.5)).abs() < 2. && (fog[0] - expected).abs() < 2.);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn thin_reflected_signs_survive_jitter_without_flashing() -> Result<()> {
+    use engine_render_core::{CameraExposure, SecondaryRays};
+    let (mut e, mut cam, phase) = fixture(RenderOptions {
+        exposure: CameraExposure::Fixed { gain_ev: 0. },
+        shadow: ShadowMode::Off,
+        indirect: IndirectMode::Ibl,
+        reflections: SurfaceMode::Hybrid,
+        rays: SecondaryRays::Mega,
+        ..Default::default()
+    })?;
+    e.render_config.enable_taa = true;
+    let mirror = e.assets.insert_named(
+        "jitter/mirror",
+        MaterialAsset {
+            base_color: [0.94, 0.94, 0.94, 1.],
+            roughness: 0.09,
+            metallic: 1.,
+            ..Default::default()
+        },
+    );
+    panel(&mut e, &cam, mirror.id, 3., 24.)?;
+    let sign = e.assets.insert_named(
+        "jitter/sign",
+        MaterialAsset {
+            emissive: [3., 2., 0.5],
+            ..Default::default()
+        },
+    );
+    let mesh = e.assets.insert_named("jitter/bar", primitives::unit_cube());
+    for i in -15..=15 {
+        let id = e.world.spawn(EntitySpawnDesc {
+            world_position: cam.world_pos + DVec3::new(f64::from(i) * 0.38, 0., -3.),
+            mesh: mesh.id,
+            material: sign.id,
+            scale: Vec3::new(0.038, 7., 0.12),
+            bounds_radius: 7.,
+            ..Default::default()
+        })?;
+        e.world.insert_bundle(
+            id,
+            (
+                ShadowComponent { cast: false },
+                ClusterGeometryComponent {
+                    mode: GeometryMode::Traditional,
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+    let mut frames = Vec::new();
+    for f in 0..64 {
+        cam.jitter_ndc = jitter(f, SIZE[0], SIZE[1]);
+        if let Some(frame) = e
+            .step_frame(cam.clone(), FrameInput::WARMUP, f >= 48, None, phase)?
+            .rgba8
+        {
+            frames.push(frame);
+        }
+    }
+    let mut severe = 0;
+    let mut bright = 0;
+    let mut pixels = 0;
+    for y in 56..124 {
+        for x in 86..234 {
+            let (peak, last) = oscillation(&frames, (y * SIZE[0] + x) as usize);
+            severe += u32::from(peak > 22.);
+            bright += u32::from(last > 70.);
+            pixels += 1;
+        }
+    }
+    println!("Reflected bars under jitter, severe {severe}, bright {bright}, total {pixels}");
+    assert!(bright * 20 > pixels && bright * 2 < pixels);
+    assert!(severe * 100 < pixels);
+    Ok(())
+}

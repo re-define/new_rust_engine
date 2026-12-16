@@ -90,4 +90,7 @@ void main() {
     r[34]=all(abs(appendAir(airTransfer(0.15,0.04),end)-airTransfer(0.15,0.39))<0.00001);
     r[35]=all(throughAir(airTransfer(5,0),hdr)==hdr) && diskResponse(0.5,0.01,0.001)==0;
     r[36]=abs(diskResponse(0,0.01,0.0001)/diskResponse(0,0.02,0.0001)-4)<0.002;
+    r[37]=resolveChange(2,1,1,0,0)==0 && resolveChange(1,8,1,0,0)==0;
+    r[38]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.6)==0;
+    r[39]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.2)==1;
 }

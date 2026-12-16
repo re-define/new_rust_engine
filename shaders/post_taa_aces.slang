@@ -1,14 +1,6 @@
-// Official UE 5.7 Canonical Post-Processing Order (`post_taa_aces.slang`, matching `PostProcessing.cpp` & `TSRColorSpace.ush`):
-// Pass 1 (`cs_taa`):
-//   - 5-Tap Catmull-Rom History TAA in UE 5.7 Perceptual Guide Color Space (`LinearToGCS: c / (c + 0.17)`)!
-//   - Full-viewport reprojection (`prevUv in [0, 1]`, zero 2px screen-border shimmer!).
-//   - UE 5.7 `TSRShadingAnalysis`-style Thin-Geometry / High-Contrast Stationary History Relaxation
-//     (crushes emissive window rim, ship rigging & pine-needle/snow Halton jitter oscillation with zero motion ghosting!).
-//   - Analytic Sky Camera-Rotation Motion Vectors.
-//   - Writes temporally stable HDR + sky mask (`a = 0` sky, `1` scene) into `taa_history_next` BEFORE AutoExposure & Bloom!
-// Pass 2 (`cs_tonemap`, runs AFTER Post-TAA AutoExposure & 6-Level Dual-Kawase Bloom):
-//   - True Post-TAA Contrast Adaptive Sharpening (CAS on `taa_history_next`, NEVER on raw jittered pre-TAA neighbors!).
-//   - Post-TAA Bloom compositing + 64-Bin Histogram Auto-Exposure + ACES Filmic Tone Mapping -> sRGB LDR!
+// Resolve scene-linear HDR before metering and bloom. History alpha carries
+// a sky/geometry bit and contrast memory. Current alpha is the surface's
+// candidate change signal and is consumed here, never copied to history.
 import common;
 #include "camera_response.slang"
 
@@ -29,9 +21,7 @@ struct PostPush {
 
 [[vk::push_constant]] ConstantBuffer<PostPush> pc;
 
-// Official UE 5.7 `TSRColorSpace.ush:51-79` Perceptual Guide Color Space (`kGCSPreceptionAdd = 0.17`):
-// Matches ACES highlight & shadow perceptual weighting so TAA variance clamping & blending remain rock-solid
-// across both dark conifer needles (`0.02..0.15`) AND bright emissive windows (`8.0..20.0`) before Bloom!
+// Bound HDR values while testing and blending temporal samples.
 static const float kGCSPerceptionAdd = 0.17;
 
 float3 linearToGCS(float3 c) {
@@ -107,6 +97,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
         float3 wx = exp2(-6.75 * (offsets + phase.x) * (offsets + phase.x));
         float3 wy = exp2(-6.75 * (offsets + phase.y) * (offsets + phase.y));
         float3 filtered = 0;
+        float changeSum = 0;
         float3 m1 = float3(0.0);
         float3 m2 = float3(0.0);
         float3 nbMin = float3(1e6);
@@ -117,8 +108,9 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
             [unroll]
             for (int dx = -1; dx <= 1; ++dx) {
                 int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), int2(pc.width - 1, pc.height - 1));
-                float3 raw = max(gTextures[pc.hdr_slot].Load(int3(q, 0)).rgb, 0.0);
-                float3 s = linearToGCS(raw);
+                float4 tap = gTextures[pc.hdr_slot].Load(int3(q, 0));
+                changeSum += saturate(tap.a - 1.0);
+                float3 s = linearToGCS(tap.rgb);
                 filtered += s * wx[dx+1] * wy[dy+1];
                 m1 += s;
                 m2 += s * s;
@@ -154,9 +146,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
             float3 boxRange = nbMax - nbMin;
             float edgeContrast = max(boxRange.r, max(boxRange.g, boxRange.b));
 
-            // UE 5.7 `TSRShadingAnalysis.ush`: relax variance clamp & deepen integration on stationary
-            // high-contrast thin-geometry / emissive edges (pine needles, ship rigging, cottage window rims!)
-            // while keeping moving regions tightly clamped (`gamma = 1.25`, `alpha = 0.38`) for zero ghosting!
+            // A static subpixel emitter can leave the current sample footprint.
             float thinRelax = stationary * saturate((edgeContrast - 0.08) * 3.0);
             float clampGamma = lerp(1.25, lerp(1.75, 2.55, thinRelax), stationary);
             float3 cmin = min(nbMin, mean - sigma * clampGamma);
@@ -178,7 +168,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
             float3 curGcs = filtered / (dot(wx,float3(1)) * dot(wy,float3(1)));
 
             float baseAlpha = lerp(clamp(cam.jitter_and_flags.z * 0.50, 0.065, 0.14), 0.037, max(thinRelax,saturate(edgeMemory*2)));
-            float reactive=saturate(curSample.a-1.0);
+            float reactive = resolveChange(curSample.a, changeSum, histGcs, nbMin, nbMax);
             float alpha=max(reactive,lerp(baseAlpha,0.38,saturate(speed*0.18)));
             edgeMemory*=1-reactive;
             resolvedHdr = gcsToLinear(lerp(clampedHist, curGcs, alpha));

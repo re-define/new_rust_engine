@@ -20,3 +20,14 @@ float adaptTo(float previous, float target,float dt,bool reset) {
     float rate=target>previous ? 1.8 : 2.6;
     return lerp(previous,target,1-exp(-max(0.0,dt)*rate));
 }
+
+// A stochastic hit/miss or a jittered silhouette is weak evidence for a
+// change in the reflected scene. A coherent change can still reject all
+// history on a stationary surface in one frame. Reuse the existing 3x3
+// footprint in perceptual space, before adding stationary edge slack.
+float resolveChange(float alpha, float changeSum, float3 previous, float3 low, float3 high) {
+    float3 residual = abs(previous - clamp(previous, low, high));
+    float error = max(residual.x, max(residual.y, residual.z));
+    float agreement = smoothstep(3.5, 7.5, changeSum);
+    return saturate(alpha - 1.0) * agreement * smoothstep(0.035, 0.21, error);
+}
