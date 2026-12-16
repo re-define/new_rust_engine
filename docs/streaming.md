@@ -224,7 +224,7 @@ CPU 对同一几何资源取多实例最大投影尺度。`ViewHints` 以 `BASE_
 
 [虚拟纹理](../crates/engine-render-core/src/virtual_texture.rs)对小图及 LUT 有直接绑定路径。分瓦片资产使用颜色、法线和线性数据三个图集，根瓦片固定，缺页时页表回退。运行时生产的内容还要处理更新和失效。观察请求、已上传、命中、失败探测和 mip 偏置，不能只看图集总容量。
 
-[虚拟阴影](../crates/render-shadow/src/lib.rs)还需要决定物理深度页是否有效、哪些页要重画和投影队列是否有容量。过载时检查 `Shadow jobs` 的四类峰值、丢弃和重试。[阴影模式](../crates/engine-render-core/src/context.rs)选择 MegaGeometry 时，VSM 队列为零是预期结果。对照实验显式选 `--shadows vsm`。
+[虚拟阴影](../crates/render-shadow/src/lib.rs)还需要决定物理深度页是否有效、哪些页要重画和投影队列是否有容量。过载时检查 `Shadow jobs` 的四类峰值、丢弃和重试。[阴影模式](../crates/engine-render-core/src/config.rs)选择 MegaGeometry 时，VSM 队列为零是预期结果。对照实验显式选 `--shadows vsm`。
 
 ### VSM 的两条投影路径
 

@@ -1,6 +1,6 @@
 //! Motion matching, sampling and velocity-continuous transitions.
 use super::{CompactPose, MotionBank, UafEvalContext, UafInstance};
-use engine_mover::RootMotionDelta;
+use engine_core::motion::RootMotionDelta;
 use glam::{Quat, Vec3};
 use std::ops::Range;
 

@@ -2,6 +2,10 @@
 //! Supports edge-stopping 3×3 À-trous indirect filtering (`RelaxAtrous`) and zero-overhead
 //! `Off` pass-through, consuming slim 16 B/px Octahedral Normal + canonical `vis64_buf` depth!
 
+mod schedule;
+pub use schedule::{
+    add_diffuse_filter, add_direct_filters, add_reflection_filter, add_shadow_filter,
+};
 mod temporal;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -9,7 +13,6 @@ use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
-use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 pub use temporal::{SpatialDirect, Temporal};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -43,14 +46,13 @@ impl RenderSystem for RelaxAtrousDenoiser {
         let nrm_id = bb.gbuf_normal;
         let out_id = bb.resolved_lighting;
 
-        let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
 
         let specular = bb.get_custom::<engine_render_core::SkySpecular>();
         let pc = DenoisePush {
             environment: specular.map_or(0, |b| b.0.address),
-            camera_bda: env.gpu_scene.frame_bufs[slot].camera_buf.device_address,
+            camera_bda: env.frame_buffers().camera_buf.device_address,
             vis64_bda: env.gpu_scene.targets.vis64_buf.device_address,
             in_direct_slot: rdg.image_info(dir_id).sampled_slot,
             in_indirect_slot: rdg.image_info(ind_id).sampled_slot,
@@ -78,11 +80,11 @@ impl RenderSystem for RelaxAtrousDenoiser {
                 RdgImageAccess::all(out_id, RdgUsage::ComputeStorageWrite),
             ],
             buffers,
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.denoise_atrous,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [w.div_ceil(8), h.div_ceil(8), 1],
-            },
+            GpuCommand::compute(
+                env.gpu_scene.pipelines.denoise_atrous,
+                &pc,
+                [w.div_ceil(8), h.div_ceil(8), 1],
+            ),
             false,
         );
         Ok(())

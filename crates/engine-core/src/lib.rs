@@ -3,6 +3,7 @@
 
 pub mod arena;
 pub mod handles;
+pub mod motion;
 pub mod system_graph;
 pub mod tags;
 pub mod time;

@@ -3,7 +3,7 @@
 use crate::traversal::Variant;
 use crate::{CompactPose, MotionBank, PhysicsAnimFeedback};
 use anyhow::{Context, Result, ensure};
-use engine_mover::TraversalKind;
+use engine_core::motion::TraversalKind;
 use glam::{Quat, Vec3, Vec4};
 use serde::Deserialize;
 use std::{fs, path::Path};

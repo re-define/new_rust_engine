@@ -299,39 +299,62 @@ impl RdgAliasRegion {
     }
 }
 
+/// Work dimensions are independent of acceleration-structure access. The graph
+/// derives indirect reads and queue waits from this same command operand.
+#[derive(Clone, Copy, Debug)]
+pub enum DispatchSize {
+    Groups([u32; 3]),
+    Indirect {
+        args_buffer: RdgBufferId,
+        args_offset: vk::DeviceSize,
+    },
+}
+
+impl DispatchSize {
+    /// Work queue with VkDispatchIndirectCommand at byte zero.
+    pub const fn indirect(args_buffer: RdgBufferId) -> Self {
+        Self::Indirect {
+            args_buffer,
+            args_offset: 0,
+        }
+    }
+
+    pub fn command(
+        self,
+        pipeline: vk::Pipeline,
+        push: &impl bytemuck::Pod,
+        reads_tlas: bool,
+    ) -> GpuCommand {
+        GpuCommand::Dispatch {
+            pipeline,
+            push_constants: bytemuck::bytes_of(push).to_vec(),
+            size: self,
+            reads_tlas,
+        }
+    }
+}
+
+impl GpuCommand {
+    pub fn compute(pipeline: vk::Pipeline, push: &impl bytemuck::Pod, groups: [u32; 3]) -> Self {
+        DispatchSize::Groups(groups).command(pipeline, push, false)
+    }
+}
+
 pub enum GpuCommand {
     /// Opaque vendor work, always on a graphics primary. Inputs and outputs
     /// participate in normal scheduling, layout transitions, and validation.
     External(engine_rhi_vulkan::commands::ExternalDispatch),
     Acceleration(engine_rhi_vulkan::mega::AccelerationBuild),
-    /// A compute dispatch reading the acceleration structures built on graphics.
-    RayQuery {
-        pipeline: vk::Pipeline,
-        push_constants: Vec<u8>,
-        groups: [u32; 3],
-    },
     GraphicsSecondary {
         rendering: DynamicRenderingPassDesc,
         secondary_cmds: Vec<vk::CommandBuffer>,
     },
-    Compute {
+    Dispatch {
         pipeline: vk::Pipeline,
         push_constants: Vec<u8>,
-        groups: [u32; 3],
-    },
-    /// Indirect compute with an explicit acceleration-structure dependency.
-    /// Like a direct RayQuery this stays on the graphics queue.
-    RayQueryIndirect {
-        pipeline: vk::Pipeline,
-        push_constants: Vec<u8>,
-        args_buffer: RdgBufferId,
-        args_offset: vk::DeviceSize,
-    },
-    ComputeIndirect {
-        pipeline: vk::Pipeline,
-        push_constants: Vec<u8>,
-        args_buffer: RdgBufferId,
-        args_offset: vk::DeviceSize,
+        size: DispatchSize,
+        /// Inline queries depend on the TLAS build and stay on graphics.
+        reads_tlas: bool,
     },
     CopyImageToBuffer {
         src_image: RdgImageId,
@@ -694,8 +717,10 @@ impl GpuSystemGraph {
                 image_accesses.push(RdgImageAccess::all(src_image, RdgUsage::TransferSrc));
                 buffer_accesses.push((dst_buffer, TransferDst));
             }
-            GpuCommand::ComputeIndirect { args_buffer, .. }
-            | GpuCommand::RayQueryIndirect { args_buffer, .. } => {
+            GpuCommand::Dispatch {
+                size: DispatchSize::Indirect { args_buffer, .. },
+                ..
+            } => {
                 if let Some((_, usage)) = buffer_accesses
                     .iter_mut()
                     .find(|(id, _)| *id == args_buffer)

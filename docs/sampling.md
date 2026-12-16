@@ -6,7 +6,7 @@
 
 ## 怎么打开与比较
 
-默认 `--restir off`。默认照明已使用公共分布、序列、探针布局、更新预算、射线起点和历史校验。开关只控制额外的蓄水池重采样。可以在[命令行](../apps/citadel-studio/src/cli.rs)或[渲染配置](../crates/engine-render-core/src/context.rs)中分别控制三条光路。
+默认 `--restir off`。默认照明已使用公共分布、序列、探针布局、更新预算、射线起点和历史校验。开关只控制额外的蓄水池重采样。可以在[命令行](../apps/citadel-studio/src/cli.rs)或[渲染配置](../crates/engine-render-core/src/config.rs)中分别控制三条光路。
 
 | 参数 | 实际执行条件 | 改变的工作 | 旁路 |
 | --- | --- | --- | --- |
@@ -112,7 +112,7 @@ flowchart TD
 | [直接光信号](../shaders/direct_signal.slang) → [降噪](../shaders/direct_denoise.slang) | `StochasticDirect` 提供采样间距、每像素 12 字节信号和可选的可见性提示。第三个字区分随机选灯和完整灯表下的软阴影 | 用约定的编码器区分空样本、被遮挡的黑色样本、置信度和未遮挡亮度。后两者使用不同历史统计 |
 | [GI 调度](../crates/render-lighting/src/gi.rs) → [方向提议](../crates/render-lighting/src/gi/resample.rs) | `ProbeRayQueue` 提供种子、压紧队列、重投影、旧图和输出缓冲。`ProbeRayPhases` 在生产者记录完工作后发布 | 追踪以实际发布的缓冲为准，允许独立输出，也可原地处理。无发布或系数为零时沿用原相位 |
 | [反射追踪](../crates/render-effects/src/reflections.rs) → [时域重建](../crates/render-denoise/src/temporal.rs) | `SpecularSignal` 包含信号、是否已重建和可选的两帧路径。命中位置按帧号检查 | 源数据每像素 8 字节，内置时间滤波结果为 16 字节。外部光线重建只读未滤波状态 |
-| [重投影与生命周期](../crates/engine-render-core/src/context.rs) | `sparse_history` 初次同时清空两份历史。每个记录带帧号，未写入的旧槽下一帧不再有效 | 必须声明读写与跨帧输出。关闭某个提供方会停止提交，已分配的缓冲可在同尺寸下再次使用 |
+| [历史信号](../crates/engine-render-core/src/signals.rs)与[分配](../crates/engine-render-core/src/context.rs) | `sparse_history` 初次同时清空两份历史。每个记录带帧号，未写入的旧槽下一帧不再有效 | 必须声明读写与跨帧输出。关闭某个提供方会停止提交，已分配的缓冲可在同尺寸下再次使用 |
 
 设内部像素数为 `P`，屏幕网格数为 `G=ceil(width/16)×ceil(height/16)`。下表是开启实验相对于已有方向图与图像重建的附加分配。关闭 GI 颜色滤波却开启方向复用时还需要另一份方向图。
 
@@ -124,8 +124,8 @@ flowchart TD
 
 ### 还存在哪些耦合
 
-- 通过 `cargo metadata --no-deps --format-version 1 --locked` 核对工作区。`render-lighting`、`render-effects`、`render-denoise`、`render-post` 与 `render-ngx` 各自直接依赖 `engine-render-core` 和 `engine-rhi-vulkan`，它们之间没有 Rust 包的相互依赖。场景和世界模拟无需识别灯光蓄水池。
-- [运行时](../crates/engine-runtime/src/render_systems.rs)装配具体模块。[渲染核心](../crates/engine-render-core/src/gpu_scene/pipelines.rs)仍列举内建管线，并由[构建脚本](../crates/engine-render-core/build.rs)编译入口。新增内建着色器仍要在两处登记。BDA、推送常量与绑定表也保留 Vulkan 约定。
+- 通过 `cargo metadata --no-deps --format-version 1 --locked` 核对工作区。八个渲染功能包共用 `engine-render-core`，彼此没有包依赖。几何、阴影及 NGX 仍直接依赖 Vulkan RHI。详见[依赖审查](module-boundaries.md)。场景和世界模拟无需识别灯光蓄水池。
+- [运行时](../crates/engine-runtime/src/render_systems.rs)装配具体模块。[着色器清单](../crates/engine-render-core/shader_catalog.rs)同时供[构建脚本](../crates/engine-render-core/build.rs)和[运行时管线](../crates/engine-render-core/src/gpu_scene/pipelines.rs)使用。BDA、推送常量与绑定表也保留 Vulkan 约定。
 - 公共采样目录只包含同目录文件。具体着色器通过 `common` 提供相机、纹理表、法线编码和数值常量。当前实现替换采样策略时要遵守这些二进制布局。渲染器的世界表面缓存和方向缓存仍按各自的物理含义分配页面、做命中判断。
 - [视图历史键](../crates/engine-render-core/src/gpu_scene/systems.rs)排除曝光和三路重采样选项。停用再开启时，各路用帧号拒绝跳过的历史。反射另用 `specularMode` 区分镜面与分布采样的方向记录。关闭 DI 的对照中，修复前 GI 和反射都会出现只剩新候选的一帧。现在继续运行的通道保留复用，重新开启的通道各自从新样本开始。真正切镜头时仍共同重置。其余渲染选项、天气和表面编辑仍可能触发全视图重置。
 - [光源与遮挡版本](../shaders/world_lights.slang)由所有需要它的系统声明。处理屏幕 GI 与反射时，灯光或静态几何改变会让历史过期，动态物体通过实测路径和运动检查影响对应位置。直接光阴影和世界缓存保留更保守的遮挡版本。把这些条件统一成一个全局失效位，会重现[花箱旁的跳变](stationary-lighting.md)。

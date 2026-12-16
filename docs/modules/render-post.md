@@ -36,14 +36,16 @@
 
 `--flicker-audit` 的数值是最终图像变化。它同时包含场景运动、曝光和各级历史，无法直接当作 TAA 的单独误差。
 
+本包分别注册 `ReconstructionGuides` 和后处理节点。光线重建要在基色显存被 HDR 覆盖前导出引导图，后续的 `ImageReconstruction` 在完整 HDR 上调用选定后端。详见[重建接口](../reconstruction.md)。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
+| 直接依赖 | [engine-render-core](engine-render-core.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[lib.rs](../../crates/render-post/src/lib.rs)
+[reconstruct.rs](../../crates/render-post/src/reconstruct.rs) · [lib.rs](../../crates/render-post/src/lib.rs)
 
 ## 排查和验证
 

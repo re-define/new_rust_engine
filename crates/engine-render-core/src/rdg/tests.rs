@@ -28,21 +28,13 @@ fn rdg_dead_pass_culling_and_barrier_synthesis() {
     rdg.add_image_system(
         "produce_a",
         vec![(a, RdgUsage::ComputeStorageWrite)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     rdg.add_image_system(
         "unused_debug_pass",
         vec![(dead, RdgUsage::ComputeStorageWrite)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     assert!(rdg.writes_image(a));
@@ -53,11 +45,7 @@ fn rdg_dead_pass_culling_and_barrier_synthesis() {
             (a, RdgUsage::ShaderSampledRead),
             (b, RdgUsage::ComputeStorageWrite),
         ],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     rdg.mark_external_output(b);
@@ -84,11 +72,7 @@ fn rdg_buffer_culling_read_read_elision_and_per_mip_bloom() {
         RdgQueue::Graphics,
         vec![],
         vec![(buf_live, RdgBufferUsage::ComputeStorageWrite)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     rdg.add_system(
@@ -96,11 +80,7 @@ fn rdg_buffer_culling_read_read_elision_and_per_mip_bloom() {
         RdgQueue::Graphics,
         vec![],
         vec![(buf_dead, RdgBufferUsage::ComputeStorageWrite)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     rdg.add_system(
@@ -108,11 +88,7 @@ fn rdg_buffer_culling_read_read_elision_and_per_mip_bloom() {
         RdgQueue::Graphics,
         vec![RdgImageAccess::mip(bloom, 0, RdgUsage::ComputeStorageWrite)],
         vec![(buf_live, RdgBufferUsage::ComputeStorageRead)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     // Second reader of `buf_live` + per-mip Bloom Mip0->Mip1 transition
@@ -124,11 +100,7 @@ fn rdg_buffer_culling_read_read_elision_and_per_mip_bloom() {
             RdgImageAccess::mip(bloom, 1, RdgUsage::ComputeStorageWrite),
         ],
         vec![(buf_live, RdgBufferUsage::ComputeStorageRead)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     // Third reader of `bloom` Mip 0 -> Read->Read elided!
@@ -141,11 +113,7 @@ fn rdg_buffer_culling_read_read_elision_and_per_mip_bloom() {
             RdgImageAccess::mip(bloom, 2, RdgUsage::ComputeStorageWrite),
         ],
         vec![],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     rdg.mark_external_output_with_usage(bloom, RdgUsage::TransferSrc);
@@ -196,22 +164,14 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
     rdg.add_image_system(
         "Material",
         vec![(gbuf, RdgUsage::ComputeStorageWrite)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     // Pass 1 (Graphics): Shadow writes `smap` (independent of GTAO!)
     rdg.add_image_system(
         "Shadow",
         vec![(smap, RdgUsage::ComputeStorageWrite)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     // Pass 2 (AsyncCompute): GTAO reads `gbuf`, writes `gtao` -> hoisted to overlap Shadow!
@@ -223,11 +183,7 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
             RdgImageAccess::all(gtao, RdgUsage::ComputeStorageWrite),
         ],
         vec![],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     // Pass 3 (Graphics): Lighting joins `smap` + `gtao` + `gbuf` (last use of `gbuf`!)
@@ -240,11 +196,7 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
             (gtao, RdgUsage::ShaderSampledRead),
             (lit, RdgUsage::ComputeStorageWrite),
         ],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     // Pass 4 (Graphics): Effects aliases `hdr` over dead `gbuf` heap!
@@ -254,11 +206,7 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
             (lit, RdgUsage::ShaderSampledRead),
             (hdr, RdgUsage::ComputeStorageWrite),
         ],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     rdg.mark_external_output(hdr);
@@ -320,11 +268,7 @@ fn rdg_partial_alias_does_not_forget_the_rest_of_the_heap() {
         graph.add_image_system(
             name,
             vec![(image, RdgUsage::ComputeStorageWrite)],
-            GpuCommand::Compute {
-                pipeline: vk::Pipeline::null(),
-                push_constants: vec![],
-                groups: [1, 1, 1],
-            },
+            dispatch(),
             true,
         );
     }
@@ -369,21 +313,13 @@ fn rdg_split_barriers_and_renderpass_merging() {
     rdg.add_image_system(
         "p0",
         vec![(a, RdgUsage::ComputeStorageWrite)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     rdg.add_image_system(
         "p1_independent",
         vec![(b, RdgUsage::ComputeStorageWrite)],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     rdg.add_image_system(
@@ -393,11 +329,7 @@ fn rdg_split_barriers_and_renderpass_merging() {
             (b, RdgUsage::ShaderSampledRead),
             (out, RdgUsage::ComputeStorageWrite),
         ],
-        GpuCommand::Compute {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            groups: [1, 1, 1],
-        },
+        dispatch(),
         false,
     );
     rdg.mark_external_output(out);
@@ -410,11 +342,7 @@ fn rdg_split_barriers_and_renderpass_merging() {
 }
 
 fn dispatch() -> GpuCommand {
-    GpuCommand::Compute {
-        pipeline: vk::Pipeline::null(),
-        push_constants: vec![],
-        groups: [1; 3],
-    }
+    GpuCommand::compute(vk::Pipeline::null(), &(), [1; 3])
 }
 
 #[test]
@@ -552,12 +480,7 @@ fn transfer_and_indirect_operands_create_their_own_dependencies() {
         RdgQueue::AsyncCompute,
         vec![],
         vec![],
-        GpuCommand::ComputeIndirect {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            args_buffer: b,
-            args_offset: 0,
-        },
+        DispatchSize::indirect(b).command(vk::Pipeline::null(), &(), false),
         true,
     );
     let (_, report) = g.compile(0, vec![]).unwrap();
@@ -631,12 +554,7 @@ fn indirect_ray_queries_consume_arguments_and_shader_data() {
         RdgQueue::Graphics,
         vec![],
         vec![(args, RdgBufferUsage::ComputeStorageRead)],
-        GpuCommand::RayQueryIndirect {
-            pipeline: vk::Pipeline::null(),
-            push_constants: vec![],
-            args_buffer: args,
-            args_offset: 0,
-        },
+        DispatchSize::indirect(args).command(vk::Pipeline::null(), &(), true),
         true,
     );
     assert!(matches!(
@@ -647,4 +565,107 @@ fn indirect_ray_queries_consume_arguments_and_shader_data() {
     assert_eq!(report.executed_passes, 2);
     assert_eq!(report.graph.unwrap().gpu.edges.len(), 1);
     assert_eq!(report.generated_buffer_barriers, 2);
+}
+
+#[test]
+fn work_dimensions_and_tlas_reads_are_independent() {
+    use RdgBufferUsage::{ComputeStorageRead as Read, ComputeStorageWrite as Write};
+    for (indirect, ray, label) in [
+        (false, false, "Dispatch"),
+        (true, false, "DispatchIndirect"),
+        (false, true, "RayQuery"),
+        (true, true, "RayQueryIndirect"),
+    ] {
+        let mut g = GpuSystemGraph::new();
+        g.set_async_compute_enabled(true);
+        g.capture(GraphSnapshot::default());
+        let handle = vk::Buffer::from_raw(9);
+        let args = g.import_graphics_compute(handle, true);
+        let dst = g.import_graphics_compute(vk::Buffer::from_raw(10), false);
+        g.add_system(
+            "Producer",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(args, Write)],
+            dispatch(),
+            false,
+        );
+        g.add_image_system("Independent", vec![], dispatch(), true);
+        let size = if indirect {
+            DispatchSize::Indirect {
+                args_buffer: args,
+                args_offset: 64,
+            }
+        } else {
+            DispatchSize::Groups([9, 3, 1])
+        };
+        g.add_system(
+            "Kernel",
+            RdgQueue::AsyncCompute,
+            vec![],
+            vec![(args, Read), (dst, Write)],
+            size.command(vk::Pipeline::null(), &7u32, ray),
+            false,
+        );
+        g.add_system(
+            "Consume",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(dst, Read)],
+            dispatch(),
+            true,
+        );
+        let (packet, report) = g.compile(0, vec![]).unwrap();
+        assert_eq!(report.async_compute_passes, if ray { 0 } else { 1 });
+        let graph = report.graph.unwrap();
+        let node = graph.gpu.nodes.iter().find(|n| n.name == "Kernel").unwrap();
+        assert_eq!(node.detail.split_whitespace().next(), Some(label));
+        assert_eq!(
+            node.reads.iter().any(|s| s == "Acceleration structures"),
+            ray
+        );
+        assert!(
+            packet
+                .batches
+                .iter()
+                .flat_map(|b| &b.passes)
+                .any(|pass| match pass {
+                    CompiledPassSubmit::ComputeDispatchIndirect {
+                        name: "Kernel",
+                        args_offset,
+                        args_buffer,
+                        ..
+                    } => indirect && *args_offset == 64 && *args_buffer == handle,
+                    CompiledPassSubmit::ComputeDispatch {
+                        name: "Kernel",
+                        groups,
+                        ..
+                    } => !indirect && *groups == [9, 3, 1],
+                    _ => false,
+                })
+        );
+    }
+}
+
+#[test]
+fn reject_misaligned_dispatch_offset_before_submission() {
+    for ray in [false, true] {
+        let mut graph = GpuSystemGraph::new();
+        let args = graph.import_graphics_compute(vk::Buffer::from_raw(11), true);
+        let size = DispatchSize::Indirect {
+            args_buffer: args,
+            args_offset: 3,
+        };
+        graph.add_image_system(
+            "BadArgs",
+            vec![],
+            size.command(vk::Pipeline::null(), &(), ray),
+            true,
+        );
+        let err = graph.compile(0, vec![]).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("BadArgs indirect offset is not word aligned")
+        );
+    }
 }

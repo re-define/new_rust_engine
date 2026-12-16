@@ -26,11 +26,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
         render: RenderOptions {
             shadow: ShadowMode::Vsm,
             rays: engine_render_core::SecondaryRays::Screen,
-            local_shadows: engine_render_core::LocalShadows::Auto,
             direct: DirectMode::Clustered,
-            light_guide: Default::default(),
-            restir: Default::default(),
-            reconstruction: Default::default(),
             indirect: IndirectMode::Ibl,
             particles: ParticleMode::Off,
             pcg: PcgMode::Off,
@@ -38,10 +34,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
             transmission: engine_render_core::SurfaceMode::Off,
             radiance_cache: engine_render_core::RadianceMode::Off,
             denoise: DenoiseMode::Off,
-            ray_wind: Default::default(),
-            exposure: Default::default(),
-            fog: Default::default(),
-            clouds: Default::default(),
+            ..Default::default()
         },
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;

@@ -3,8 +3,8 @@ use super::{LightProposals, slots};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard,
-    RenderContext, RenderSystem,
+    DispatchSize, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderContext, RenderSystem,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -44,7 +44,7 @@ impl RenderSystem for ResampleLocalLights {
             .get_custom::<LightProposals>()
             .context("missing MegaLights proposals")?;
         let scene = &env.gpu_scene;
-        let fb = &scene.frame_bufs[env.frame_slot];
+        let fb = env.frame_buffers();
         let t = &scene.targets;
         let pixels = u64::from(t.width) * u64::from(t.height);
         // One stamped DiHistory per possible owner. Sparse writes never
@@ -102,10 +102,9 @@ impl RenderSystem for ResampleLocalLights {
             RdgQueue::Graphics,
             images.into(),
             buffers,
-            crate::dispatch::indirect(
-                cells.queue,
+            DispatchSize::indirect(cells.queue.id).command(
                 scene.pipelines.resample_direct,
-                bytemuck::bytes_of(&pc).to_vec(),
+                &pc,
                 false,
             ),
             false,

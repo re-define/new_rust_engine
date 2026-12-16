@@ -98,10 +98,48 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
     );
     engine.render_config.capture_visibility = false;
     engine.render_config.gpu_memory_budget_bytes = 0;
-    for _ in 0..29 {
-        let out = engine.step_frame(cam.clone(), FrameInput::WARMUP, false, None, cel.phase)?;
+    let (mut ui, mut bridge) = engine_runtime::telemetry::create_ui_bridge();
+    let mut previous = None;
+    let mut shared = false;
+    use engine_runtime::UiCommand;
+    let coord = [-2, 5];
+    for i in 0..29 {
+        match i {
+            0 => ui.cmd_tx.send(UiCommand::InspectPersistentLayer)?,
+            1 => ui.cmd_tx.send(UiCommand::InspectChunk(Some(coord)))?,
+            2 => ui.cmd_tx.send(UiCommand::InspectChunk(None))?,
+            _ => {}
+        }
+        assert!(engine.drain_ui_commands(&mut bridge));
+        let held_frame = ui.telemetry_rx.current().time.frame_id;
+        let out = engine.step_frame(
+            cam.clone(),
+            FrameInput::WARMUP,
+            false,
+            Some(&mut bridge),
+            cel.phase,
+        )?;
         assert_eq!(out.metrics.gpu_memory.frame_id + 1, out.time.frame_id);
+        assert_eq!(ui.telemetry_rx.current().time.frame_id, held_frame);
+        let view = ui.telemetry_rx.latest();
+        assert_eq!(view.time.frame_id, out.time.frame_id);
+        assert_eq!(view.gpu_memory.frame_id, out.metrics.gpu_memory.frame_id);
+        match (i, &view.inspected_chunk) {
+            (0, Some(item)) => assert!(item.is_persistent),
+            (1, Some(item)) => assert!(!item.is_persistent && item.coord == coord),
+            (2.., None) => {}
+            _ => panic!("inspector disagrees with the requested layer at step {i}"),
+        }
+        assert!(!view.chunks.is_empty());
+        assert!(
+            view.chunks
+                .is_sorted_by_key(|chunk| (chunk.coord[1], chunk.coord[0]))
+        );
+        if let Some(old) = previous.replace(view.chunks.clone()) {
+            shared |= std::sync::Arc::ptr_eq(&old, &view.chunks);
+        }
     }
+    assert!(shared, "a stationary inspector should reuse its chunk grid");
     engine.flush_gpu()?;
     let latest = engine.render_thread.latest_metrics().gpu_memory;
     assert_eq!(latest.frame_id, engine.frame_time().frame_id);

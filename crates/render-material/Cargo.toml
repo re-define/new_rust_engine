@@ -8,4 +8,3 @@ anyhow.workspace = true
 bytemuck.workspace = true
 engine-assets.workspace = true
 engine-render-core.workspace = true
-engine-rhi-vulkan.workspace = true

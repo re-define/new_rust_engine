@@ -3,8 +3,10 @@
 
 pub mod blackboard;
 pub mod cluster_templates;
+mod config;
 mod context;
 mod exposure;
+mod signals;
 pub use exposure::CameraExposure;
 pub mod geometry_streaming;
 pub mod gpu_scene;
@@ -25,13 +27,12 @@ pub mod shaders {
 }
 
 pub use blackboard::{RenderBlackboard, RenderImageResource};
-pub use context::{
-    CloudMode, ComputeBuffer, DenoiseMode, DiffuseSignal, DirectMode, DirectionalCache,
-    FilteredShadow, FogMode, GeometryTuning, IndirectMode, LightGuideMode, LightingCacheFrame,
-    LocalShadows, ParticleMode, PcgMode, PixelHistory, RadianceMode, RayWind, RenderConfig,
-    RenderContext, RenderOptions, RenderSystem, ResamplingOptions, SecondaryRays, ShadowMode,
-    SkySpecular, SpecularSignal, StochasticDirect, SurfaceMode,
+pub use config::{
+    CloudMode, DenoiseMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightGuideMode,
+    LocalShadows, ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache, RenderConfig,
+    RenderOptions, ResamplingOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
+pub use context::{LightingDemand, RenderContext, RenderRequests, RenderSystem, WorldGridDemand};
 pub use engine_core::system_graph::SystemSpec;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
@@ -41,8 +42,13 @@ pub use gpu_scene::{
 pub use layout::cluster_args;
 pub use paging::PageBudgets;
 pub use rdg::{
-    GpuCommand, GpuSystemGraph, QueueBatch, RdgAliasRegion, RdgBufferId, RdgBufferUsage,
-    RdgCompileReport, RdgImageAccess, RdgImageId, RdgQueue, RdgUsage, RenderGraphCapture,
+    DispatchSize, GpuCommand, GpuSystemGraph, QueueBatch, RdgAliasRegion, RdgBufferId,
+    RdgBufferUsage, RdgCompileReport, RdgImageAccess, RdgImageId, RdgQueue, RdgUsage,
+    RenderGraphCapture,
+};
+pub use signals::{
+    ComputeBuffer, DiffuseSignal, DirectionalCache, FilteredShadow, LightingCacheFrame,
+    PixelHistory, ScreenProbeSeeds, SkySpecular, SpecularSignal, StochasticDirect,
 };
 pub use snapshot::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, ExtractionCache, FAR_SHADOW_MIN_RADIUS_M,

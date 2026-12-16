@@ -53,11 +53,13 @@
 
 运动数据保留无抖动位移，GI 和 TAA 各自处理历史采样位置。姿态来源变化、首次出现或历史中断时必须允许下游拒绝旧结果。调试蒙皮拖尾时同时固定相机和角色根位置，只让骨骼运动，随后反过来冻结骨骼、移动相机。
 
+每个 `ShadingModel` 通过明确的匹配选择计算管线。分类桶和间接命令仍以材质模型编号寻址。调整编号时需要同步检查着色器和命令偏移。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-assets](engine-assets.md)、[engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
+| 直接依赖 | [engine-assets](engine-assets.md)、[engine-render-core](engine-render-core.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
 [lib.rs](../../crates/render-material/src/lib.rs)

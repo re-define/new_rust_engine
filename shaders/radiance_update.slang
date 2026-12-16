@@ -30,11 +30,28 @@ void cs_mark(uint3 id:SV_DispatchThreadID) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint index=linearThread64(id);
     if(index>=pc.probeCount)return;
-    Probe p=((Probe*)pc.probes)[index];
-    if(p.normal.w<=0)return;
+    float3 position, direction;
+    if(pc.probes!=0) {
+        Probe p=((Probe*)pc.probes)[index];
+        if(p.normal.w<=0)return;
+        position=p.position.xyz;
+        direction=p.normal.xyz;
+    } else {
+        // An independent view consumer may not have diffuse probe seeds.
+        // Mark the eight corners touched by its visible reflection lobe.
+        uint2 size=cam.screen_and_counts.xy;
+        uint stride=probeGrid(size).x;
+        uint2 px=min(size-1,uint2(index%stride,index/stride)*PROBE_SPACING+PROBE_SPACING/2);
+        float3 n;
+        float rough,alpha;
+        bool foliage;
+        if(!reconstructWorldPosFromVis64(cam,pc.vis,px,size,position) ||
+            !unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),n,rough,foliage,alpha))return;
+        direction=reflect(normalize(position),n);
+    }
     RcRegion region;
-    if(!rcRegion(cam,p.position.xyz,region))return;
-    uint normalMask=1u<<equalAreaIndex(p.normal.xyz,4);
+    if(!rcRegion(cam,position,region))return;
+    uint normalMask=1u<<equalAreaIndex(direction,4);
     [unroll]for(uint j=0;j<8;j++){
         uint slot=rcIndex(region.cell+rcCorner(j),region.level);
         InterlockedOr(rcDemand()[slot],normalMask);

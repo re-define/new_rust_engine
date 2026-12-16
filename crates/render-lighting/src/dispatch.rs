@@ -1,31 +1,5 @@
-//! Direct visibility, probe bounces and cache rays share a GPU queue header.
-//! See dispatch_queue.slang. RDG infers indirect access from the command.
-use engine_render_core::{ComputeBuffer, GpuCommand, layout::draw_flags::DISPATCH_ROW_GROUPS};
-use engine_rhi_vulkan::vk;
-
-pub(crate) fn indirect(
-    work: ComputeBuffer,
-    pipeline: vk::Pipeline,
-    push_constants: Vec<u8>,
-    reads_tlas: bool,
-) -> GpuCommand {
-    let args_buffer = work.id;
-    if reads_tlas {
-        GpuCommand::RayQueryIndirect {
-            pipeline,
-            push_constants,
-            args_buffer,
-            args_offset: 0,
-        }
-    } else {
-        GpuCommand::ComputeIndirect {
-            pipeline,
-            push_constants,
-            args_buffer,
-            args_offset: 0,
-        }
-    }
-}
+//! Map a linear work list to two-dimensional dispatches (dispatch_queue.slang).
+use engine_render_core::layout::draw_flags::DISPATCH_ROW_GROUPS;
 
 pub(crate) fn dispatch_groups(groups: u32) -> [u32; 3] {
     [

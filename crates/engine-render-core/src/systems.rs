@@ -29,7 +29,7 @@ impl RenderFrame<'_> {
     fn slot(&self) -> usize {
         self.snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT
     }
-    fn env(&self) -> RenderContext<'_> {
+    fn env(&self, lighting: crate::LightingDemand) -> RenderContext<'_> {
         RenderContext {
             snapshot: self.snapshot,
             config: self.config,
@@ -37,6 +37,7 @@ impl RenderFrame<'_> {
             workers: self.workers,
             cmd_pools: self.cmd_pools,
             frame_slot: self.slot(),
+            lighting,
         }
     }
 }
@@ -63,6 +64,8 @@ enum Step {
 
 pub struct RenderSystemGraph {
     graph: SystemGraph<Step>,
+    // Logical product and first feature allowed to overwrite its backing memory.
+    reuse: &'static [(&'static str, &'static str)],
 }
 
 impl Default for RenderSystemGraph {
@@ -197,17 +200,38 @@ impl Default for RenderSystemGraph {
                 .writes(&["Readback", "Feedback"]),
             FrameOutput,
         );
-        Self { graph }
+        Self { graph, reuse: &[] }
     }
 }
 
 impl RenderSystemGraph {
+    /// Set target lifetimes for the selected pipeline before adding features.
+    /// All users of an old product (including later plugins) must finish before
+    /// the first writer of its alias. RDG still verifies the actual byte ranges.
+    pub fn with_target_reuse(reuse: &'static [(&'static str, &'static str)]) -> Self {
+        Self {
+            reuse,
+            ..Self::default()
+        }
+    }
+
     /// Add a feature before or after other features. Target lifetime and the
     /// end-of-frame readbacks are hard boundaries even for a custom renderer.
     pub fn add(&mut self, spec: SystemSpec, system: impl RenderSystem) {
         self.graph.constrain("BindTargets", spec.name);
         self.graph.constrain(spec.name, "FrameOutput");
+        for &(product, next_writer) in self.reuse {
+            if spec.reads.contains(&product) || spec.writes.contains(&product) {
+                self.graph.constrain(spec.name, next_writer);
+            }
+        }
         self.graph.add(spec, Step::Feature(Box::new(system)));
+    }
+    /// Preserve the current producer/consumer relationships before accepting
+    /// extensions. Adding a feature can still split an edge or introduce work
+    /// in parallel. An attempt to invert an existing dependency is a cycle.
+    pub fn preserve_dependencies(&mut self) -> Result<()> {
+        self.graph.preserve_dependencies()
     }
     pub fn replace(&mut self, name: &str, system: impl RenderSystem) -> Result<()> {
         let i = self
@@ -277,7 +301,8 @@ impl RenderSystemGraph {
         let assets = frame.assets;
         let slot = frame.slot();
         let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;
-        let mut rays = crate::context::RayDemand::default();
+        let mut rays = crate::config::RayDemand::default();
+        let mut lighting = crate::LightingDemand::default();
         let device = &frame.gpu_scene.device;
         let completed = device.completed_graphics_timeline()?;
         let current = device
@@ -323,15 +348,19 @@ impl RenderSystemGraph {
                     scene.sync_instances(slot, snapshot, assets)?;
                     // Resolve feature demand after instantiation and material edits. Both
                     // RayScene and ViewUniforms depend on this step.
-                    let mut requested = crate::context::RayDemand::default();
+                    let mut requested = crate::RenderRequests {
+                        config,
+                        scene,
+                        rays: Default::default(),
+                        lighting: Default::default(),
+                    };
                     for step in self.graph.tasks() {
                         if let Step::Feature(f) = step {
-                            requested.primary |= f.uses_ray_scene();
-                            requested.local |= f.uses_local_visibility();
-                            requested.surface |= f.uses_surface_queries(&config.options, scene);
+                            f.request_resources(&mut requested);
                         }
                     }
-                    rays = config.ray_demand(scene.device.mega.is_some(), requested)?;
+                    rays = config.ray_demand(scene.device.mega.is_some(), requested.rays)?;
+                    lighting = requested.lighting;
                 }
                 GeometryPrefetch => scene.geom_streaming.request_view_pages(
                     &scene.last_geom_feedback_requests,
@@ -399,7 +428,7 @@ impl RenderSystemGraph {
                     ));
                 }
                 Feature(system) => {
-                    let env = frame.env();
+                    let env = frame.env(lighting);
                     enabled = system.is_enabled(&env);
                     if enabled {
                         system

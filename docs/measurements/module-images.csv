@@ -1,0 +1,16 @@
+left_version,right_version,left_camera,right_camera,path_position,left_warmup,right_warmup,mean_abs_rgb,p99_rgb,p99_9_rgb,max_rgb,pixels_over_8
+before,after,market,market,0.7160,64,64,0.06336,1,2,20,78
+before,after,market,market,0.1700,48,48,0.06407,1,2,11,9
+before,after,neon,neon,0.0000,80,80,0.02118,1,1,14,16
+before,after,neon2,neon2,0.0000,80,80,0.02788,1,1,15,12
+before,after,reuseShot,reuseShot,0.7160,64,64,0.07209,1,2,21,57
+before,after,vsmShot,vsmShot,0.7160,88,96,0.14338,1,3,23,152
+before,after,vsmRepeat1,vsmRepeat1,0.7160,96,96,0.05347,1,1,29,68
+before,after,vsmRepeat2,vsmRepeat2,0.7160,96,88,0.14271,1,3,23,151
+before,after,vsmRepeat3,vsmRepeat3,0.7160,88,88,0.05354,1,1,11,2
+before,before,neon,neon2,0.0000,80,80,0.02483,1,1,32,19
+before,before,vsmShot,vsmRepeat3,0.7160,88,88,0.04995,1,1,11,1
+before,before,vsmRepeat1,vsmRepeat2,0.7160,96,96,0.04992,1,1,29,68
+after,after,neon,neon2,0.0000,80,80,0.02516,1,1,32,17
+after,after,vsmRepeat2,vsmRepeat3,0.7160,88,88,0.05066,1,1,9,1
+after,after,vsmShot,vsmRepeat1,0.7160,96,96,0.05262,1,1,7,0

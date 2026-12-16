@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::ComputeBuffer;
 use engine_render_core::{
-    GpuSystemGraph, IndirectMode, RdgBufferUsage, RdgQueue, RenderBlackboard, RenderContext,
-    RenderSystem,
+    DispatchSize, GpuSystemGraph, IndirectMode, RdgBufferUsage, RdgQueue, RenderBlackboard,
+    RenderContext, RenderSystem,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -64,7 +64,7 @@ impl RenderSystem for ResampleProbeRays {
             .get_custom::<ProbeRayQueue>()
             .context("missing GI proposals")?;
         let scene = &env.gpu_scene;
-        let fb = &scene.frame_bufs[env.frame_slot];
+        let fb = env.frame_buffers();
         // One 16-byte PhaseHistory per stable probe and unsplit direction.
         let bytes = u64::from(gi.seeds.count) * u64::from(RAYS) * 16;
         let history = env.sparse_history(
@@ -107,12 +107,7 @@ impl RenderSystem for ResampleProbeRays {
             RdgQueue::Graphics,
             vec![],
             buffers,
-            crate::dispatch::indirect(
-                gi.work,
-                scene.pipelines.gi_resample,
-                bytemuck::bytes_of(&pc).to_vec(),
-                false,
-            ),
+            DispatchSize::indirect(gi.work.id).command(scene.pipelines.gi_resample, &pc, false),
             false,
         );
         bb.insert_custom(ProbeRayPhases(gi.output));

@@ -7,9 +7,11 @@ use crate::dispatch::{dispatch_64, dispatch_groups};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    ComputeBuffer, DirectionalCache, GpuCommand, GpuSystemGraph, IndirectMode, LightingCacheFrame,
-    PixelHistory, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Usage,
-    RenderBlackboard, RenderContext, RenderSystem,
+    ComputeBuffer, DirectionalCache, DispatchSize,
+    DispatchSize::Groups,
+    GpuSystemGraph, IndirectMode, LightingCacheFrame, PixelHistory, RdgBufferUsage as Buffer,
+    RdgImageAccess as Image, RdgQueue, RdgUsage as Usage, RenderBlackboard, RenderContext,
+    RenderRequests, RenderSystem, ScreenProbeSeeds,
     layout::draw_flags::{PROBE_GATHER_SIDE, PROBE_SPACING, PROBE_TRACE_SIDE},
 };
 
@@ -58,15 +60,6 @@ struct GiResources {
     work: ComputeBuffer,
     bounces: ComputeBuffer,
     rays: ComputeBuffer,
-}
-
-/// The first 32 bytes of each 48-byte record are position/tag and
-/// normal/depth. Nonpositive depth marks an empty slot. No queue offsets,
-/// history layout or filtering decisions are exposed to cache providers.
-#[derive(Clone, Copy)]
-pub struct ScreenProbeSeeds {
-    pub samples: ComputeBuffer,
-    pub count: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -137,12 +130,21 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
 }
 
 impl RenderSystem for Gi12 {
-    fn uses_surface_queries(
-        &self,
-        options: &engine_render_core::RenderOptions,
-        _scene: &engine_render_core::GpuSceneCache,
-    ) -> bool {
-        matches!(self, Self::Trace | Self::Bounce) && options.indirect == IndirectMode::Gi12
+    fn request_resources(&self, r: &mut RenderRequests<'_>) {
+        if r.config.options.indirect == IndirectMode::Gi12 {
+            if matches!(self, Self::Trace | Self::Bounce) {
+                r.surface_queries();
+            }
+            if matches!(self, Self::Trace | Self::Schedule | Self::Resolve) {
+                r.lighting_cache(r.config.options.radiance_cache);
+            }
+            if matches!(
+                self,
+                Self::Schedule | Self::Trace | Self::Bounce | Self::Scatter | Self::Resolve
+            ) {
+                r.occluder_revisions();
+            }
+        }
     }
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.indirect == IndirectMode::Gi12
@@ -182,7 +184,7 @@ impl RenderSystem for Gi12 {
         let far = bb.get_custom::<DirectionalCache>().map(|f| f.0);
         let cache = bb.get_custom::<LightingCacheFrame>().map(|f| f.cache);
         let scene = &env.gpu_scene;
-        let fb = &scene.frame_bufs[env.frame_slot];
+        let fb = env.frame_buffers();
         let t = &scene.targets;
         let pipes = &scene.pipelines;
         let tiles = [
@@ -234,7 +236,7 @@ impl RenderSystem for Gi12 {
         if matches!(self, Mark | Schedule | Trace | Bounce | Scatter | Resolve) {
             buffers.push((rdg.track_buffer(fb.feedback_buf.handle), Both));
             if ray_query {
-                scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
+                env.secondary_reads(rdg, &mut buffers);
             } else {
                 buffers.push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
                 if !matches!(self, Mark) {
@@ -255,21 +257,21 @@ impl RenderSystem for Gi12 {
             buffers.push((atlas.id, Read));
         }
 
-        let (name, pipeline, groups) = match self {
+        let (name, pipeline, size) = match self {
             Prepare => unreachable!(),
             Place => {
                 pc.scratch = bounces.address;
                 buffers.extend([(probes.id, Write), (work.id, Write), (bounces.id, Write)]);
-                ("GiPlaceUniform", pipes.gi_place, tiles)
+                ("GiPlaceUniform", pipes.gi_place, Groups(tiles))
             }
             Mark => {
                 buffers.extend([(probes.id, Read), (scratch.id, Write)]);
-                ("GiMarkAdaptive", pipes.gi_mark, tiles)
+                ("GiMarkAdaptive", pipes.gi_mark, Groups(tiles))
             }
             Spawn => {
                 bb.insert_custom(seeds);
                 buffers.extend([(scratch.id, Read), (probes.id, Both)]);
-                ("GiSpawnAdaptive", pipes.gi_spawn, tiles)
+                ("GiSpawnAdaptive", pipes.gi_spawn, Groups(tiles))
             }
             Schedule => {
                 bb.insert_custom(ProbeRayQueue {
@@ -280,7 +282,11 @@ impl RenderSystem for Gi12 {
                     output: rays,
                 });
                 buffers.extend([(probes.id, Both), (work.id, Both), (scratch.id, Write)]);
-                ("GiScheduleRays", pipes.gi_schedule, dispatch_groups(count))
+                (
+                    "GiScheduleRays",
+                    pipes.gi_schedule,
+                    Groups(dispatch_groups(count)),
+                )
             }
             Trace | Bounce => {
                 pc.scratch = bounces.address;
@@ -290,9 +296,9 @@ impl RenderSystem for Gi12 {
                 if let Some(c) = cache {
                     buffers.push((c.id, Read));
                 }
-                let label = if matches!(self, Bounce) {
+                let (label, queue) = if matches!(self, Bounce) {
                     buffers.extend([(bounces.id, Read), (rays.id, Both)]);
-                    "GiTraceBounces"
+                    ("GiTraceBounces", bounces.id)
                 } else {
                     // The optional producer publishes the actual buffer. If
                     // replaced or absent, trace the scheduled directions.
@@ -311,7 +317,7 @@ impl RenderSystem for Gi12 {
                         (rays.id, output),
                         (bounces.id, Both),
                     ]);
-                    "Gi12TraceProbes"
+                    ("Gi12TraceProbes", work.id)
                 };
                 (
                     label,
@@ -320,7 +326,7 @@ impl RenderSystem for Gi12 {
                     } else {
                         pipes.gi_trace
                     },
-                    [0; 3],
+                    DispatchSize::indirect(queue),
                 )
             }
             Scatter => {
@@ -338,7 +344,7 @@ impl RenderSystem for Gi12 {
                 (
                     "GiScatterDirections",
                     pipes.gi_scatter,
-                    dispatch_groups(count),
+                    Groups(dispatch_groups(count)),
                 )
             }
             Filter1 | Filter2 => {
@@ -352,13 +358,17 @@ impl RenderSystem for Gi12 {
                 pc.history_dst = out.address;
                 pc.step_size = step;
                 buffers.extend([(probes.id, Read), (src.id, Read), (out.id, Write)]);
-                (name, pipes.gi_filter, dispatch_64(count * BINS))
+                (name, pipes.gi_filter, Groups(dispatch_64(count * BINS)))
             }
             Integrate => {
                 let atlas = filter.map_or(directions, |f| f.filtered);
                 pc.history_src = atlas.address;
                 buffers.extend([(probes.id, Both), (atlas.id, Read), (scratch.id, Write)]);
-                ("GiIntegrate", pipes.gi_integrate, dispatch_64(count))
+                (
+                    "GiIntegrate",
+                    pipes.gi_integrate,
+                    Groups(dispatch_64(count)),
+                )
             }
             Resolve => {
                 if let Some(c) = cache {
@@ -387,25 +397,11 @@ impl RenderSystem for Gi12 {
                 (
                     "Gi12Resolve",
                     pipes.gi_resolve,
-                    [t.width.div_ceil(8), t.height.div_ceil(8), 1],
+                    Groups([t.width.div_ceil(8), t.height.div_ceil(8), 1]),
                 )
             }
         };
-        let push_constants = bytemuck::bytes_of(&pc).to_vec();
-        let cmd = if matches!(self, Trace | Bounce) {
-            let queue = if matches!(self, Bounce) {
-                bounces
-            } else {
-                work
-            };
-            crate::dispatch::indirect(queue, pipeline, push_constants, ray_query)
-        } else {
-            GpuCommand::Compute {
-                pipeline,
-                push_constants,
-                groups,
-            }
-        };
+        let cmd = size.command(pipeline, &pc, ray_query);
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         Ok(())
     }

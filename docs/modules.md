@@ -1,6 +1,6 @@
 # 模块运行手册
 
-[首页](../README.md) · [完整帧生命周期](architecture.md) · [故障排查](operations.md) · [当前实测](afterlight.md) · [世界分区与 ECS](world-ecs.md) · [动画图](uaf.md) · [GPU 排查](rendering.md)
+[首页](../README.md) · [完整帧生命周期](architecture.md) · [模块边界与依赖](module-boundaries.md) · [光照源码对照](lighting-comparison.md) · [故障排查](operations.md) · [当前实测](afterlight.md) · [世界分区与 ECS](world-ecs.md) · [动画图](uaf.md) · [GPU 排查](rendering.md)
 
 以下 22 个入口与 Cargo 工作区一一对应。每篇说明输入和输出、执行顺序、工作区依赖、源码位置、失败表现与验证方法。可从一个角色的完整路径开始，再按性能数据定位具体阶段。
 
@@ -43,7 +43,7 @@ flowchart TD
 
 | 模块 | 运行逻辑 |
 | --- | --- |
-| [engine-core](modules/engine-core.md) | 公共依赖图、实体身份、坐标、块内存和跨线程 Trace |
+| [engine-core](modules/engine-core.md) | 公共依赖图、实体身份、坐标、动作数据接口、块内存和跨线程 Trace |
 | [engine-jobs](modules/engine-jobs.md) | 工作线程、数据交接、带预算与取消的异步 IO |
 | [engine-assets](modules/engine-assets.md) | 模型、材质与分页资源 |
 | [engine-procgen](modules/engine-procgen.md) | 散布、地貌与离线几何生成 |

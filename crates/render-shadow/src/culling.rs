@@ -32,7 +32,7 @@ const _: () = assert!(std::mem::size_of::<IndexedShadowPush>() == 88);
 
 pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph) {
     let s = env.gpu_scene;
-    let fb = &s.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+    let fb = env.frame_buffers();
     let pc = IndexedShadowPush {
         camera: fb.camera_buf.device_address,
         instances: s.instances_gpu_buf.device_address,
@@ -65,11 +65,7 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph) {
         RdgQueue::Graphics,
         vec![],
         buffers,
-        GpuCommand::Compute {
-            pipeline: s.pipelines.vsm_indexed,
-            push_constants: bytemuck::bytes_of(&pc).to_vec(),
-            groups: [pc.count.div_ceil(64), 1, 1],
-        },
+        GpuCommand::compute(s.pipelines.vsm_indexed, &pc, [pc.count.div_ceil(64), 1, 1]),
         false,
     );
 }
@@ -98,7 +94,7 @@ const _: () = assert!(std::mem::size_of::<ShadowWalkPush>() == 104);
 
 pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<()> {
     let scene = env.gpu_scene;
-    let fb = &scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+    let fb = env.frame_buffers();
     let levels = BvhPass::Shadow.levels(fb, scene.max_scene_bvh_depth)?;
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
     let common = [
@@ -137,11 +133,11 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<()> 
         RdgQueue::Graphics,
         vec![],
         seed,
-        GpuCommand::Compute {
-            pipeline: scene.pipelines.vsm_seed,
-            push_constants: bytemuck::bytes_of(&pc).to_vec(),
-            groups: [pc.instance_count.div_ceil(64), 1, 1],
-        },
+        GpuCommand::compute(
+            scene.pipelines.vsm_seed,
+            &pc,
+            [pc.instance_count.div_ceil(64), 1, 1],
+        ),
         false,
     );
     for level in levels {
@@ -160,12 +156,11 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<()> 
             RdgQueue::Graphics,
             vec![],
             access,
-            GpuCommand::ComputeIndirect {
-                pipeline: scene.pipelines.vsm_nodes,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
+            DispatchSize::Indirect {
                 args_buffer: args,
                 args_offset: u64::from(pc.in_word) * 4,
-            },
+            }
+            .command(scene.pipelines.vsm_nodes, &pc, false),
             false,
         );
     }
@@ -198,7 +193,7 @@ const _: () = assert!(std::mem::size_of::<ShadowCullPush>() == 128);
 
 pub(super) fn resolve(stage: &Vsm, env: &RenderContext, rdg: &mut GpuSystemGraph) {
     let scene = env.gpu_scene;
-    let fb = &scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+    let fb = env.frame_buffers();
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
     let mapping = rdg.track_buffer(scene.vsm_mapping_buf.handle);
     let stats = rdg.track_buffer(fb.feedback_buf.handle);
@@ -236,7 +231,6 @@ pub(super) fn resolve(stage: &Vsm, env: &RenderContext, rdg: &mut GpuSystemGraph
         wanted_bda: fb.vsm_wanted_buf.device_address,
         work_bda: work.device_address,
     };
-    let push_constants = bytemuck::bytes_of(&cull).to_vec();
     let mut buffers = vec![(args, Update), (stats, Update)];
     if check {
         buffers.push((mapping, Update));
@@ -250,11 +244,7 @@ pub(super) fn resolve(stage: &Vsm, env: &RenderContext, rdg: &mut GpuSystemGraph
             RdgQueue::Graphics,
             vec![],
             buffers,
-            GpuCommand::Compute {
-                pipeline: scene.pipelines.vsm_check,
-                push_constants,
-                groups: [1, 1, 1],
-            },
+            GpuCommand::compute(scene.pipelines.vsm_check, &cull, [1, 1, 1]),
             false,
         );
         return;
@@ -298,12 +288,11 @@ pub(super) fn resolve(stage: &Vsm, env: &RenderContext, rdg: &mut GpuSystemGraph
         RdgQueue::Graphics,
         vec![],
         buffers,
-        GpuCommand::ComputeIndirect {
-            pipeline,
-            push_constants,
+        DispatchSize::Indirect {
             args_buffer: args,
             args_offset: u64::from(word) * 4,
-        },
+        }
+        .command(pipeline, &cull, false),
         false,
     );
 }

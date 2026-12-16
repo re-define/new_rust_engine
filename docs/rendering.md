@@ -1,6 +1,6 @@
 # 渲染 ECS、资源池与 GPU 执行
 
-[首页](../README.md) · [模块索引](modules.md) · [验证命令](../CONTRIBUTING.md)
+[首页](../README.md) · [模块索引](modules.md) · [模块边界](module-boundaries.md) · [与虚幻的光照对照](lighting-comparison.md) · [验证命令](../CONTRIBUTING.md)
 
 帧槽队列的字节预算、GPU 内存采样和共享页寿命见[内存布局](memory-layout.md)。各类页面的请求和回收见[流式加载](streaming.md)。
 
@@ -119,7 +119,7 @@ flowchart TD
 
 ### 增加或替换系统
 
-`EngineConfig.pipeline` 接收返回 `RenderSystemGraph` 的工厂。用 `engine_runtime::default_render_systems()` 取得标准组合，`replace` 或 `add` 一个命名系统。[系统图指南](system-graphs.md)说明访问声明。`InstanceSync` 之后汇总 `uses_ray_scene`、`uses_local_visibility` 与 `uses_surface_queries`，分别选择主光、局部光和表面查询能力。
+`EngineConfig.pipeline` 接收返回 `RenderSystemGraph` 的工厂。用 `engine_runtime::default_render_systems()` 取得标准组合，`replace` 或 `add` 一个命名系统。[系统图指南](system-graphs.md)说明访问声明。`InstanceSync` 后，各功能通过 [`request_resources`](../crates/engine-render-core/src/context.rs) 按本帧配置申请主光阴影、局部可见性、表面查询、世界灯光或遮挡修订。核心统一协商设备能力，给视图常量和光线场景同一份结果。
 
 | 功能 | 影响范围和典型替换点 |
 | --- | --- |

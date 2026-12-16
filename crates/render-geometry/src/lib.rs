@@ -9,10 +9,10 @@ use RdgBufferUsage::*;
 use anyhow::Result;
 use ash::vk;
 use engine_render_core::{
-    GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderBlackboard,
-    RenderContext, RenderSystem, cluster_args, gpu_scene::DynamicFrameBuffers,
+    DispatchSize, GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage, RdgQueue,
+    RenderBlackboard, RenderContext, RenderSystem, cluster_args, gpu_scene::DynamicFrameBuffers,
 };
-use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT};
+use engine_rhi_vulkan::GpuBuffer;
 use push::*;
 pub use schedule::{VisibilityStage, add_visibility_systems};
 
@@ -107,20 +107,14 @@ impl Geometry<'_> {
             .into_iter()
             .map(|(b, u)| (self.gpu.track_buffer(b.handle), u))
             .collect();
-        let push_constants = bytemuck::bytes_of(&pc).to_vec();
-        let command = match dispatch {
-            Direct(groups) => GpuCommand::Compute {
-                pipeline,
-                push_constants,
-                groups,
-            },
-            Indirect(word) => GpuCommand::ComputeIndirect {
-                pipeline,
-                push_constants,
+        let size = match dispatch {
+            Direct(groups) => DispatchSize::Groups(groups),
+            Indirect(word) => DispatchSize::Indirect {
                 args_buffer: self.gpu.track_buffer(self.fb.cluster_args_buf.handle),
                 args_offset: u64::from(word) * 4,
             },
         };
+        let command = size.command(pipeline, &pc, false);
         self.gpu
             .add_system(name, RdgQueue::Graphics, vec![], buffers, command, false);
     }
@@ -153,7 +147,6 @@ impl Geometry<'_> {
             ("ClearBrickDepthBucketsBuf", &fb.brick_depth_buckets_buf),
             ("ClearGpuFeedbackBuf", &fb.feedback_buf),
             ("ClearClusterArgsBuf", &fb.cluster_args_buf),
-            ("ClearVsmWantedBuf", &fb.vsm_wanted_buf),
             ("ClearGeomFeedbackBuf", &fb.geom_feedback_buf),
             ("ClearGeomUsedBitsBuf", &fb.geom_page_used_bits_buf),
         ] {

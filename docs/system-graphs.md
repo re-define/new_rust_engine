@@ -117,7 +117,7 @@ use render_lighting::DirectLighting;
 
 fn pipeline() -> RenderSystemGraph {
     let mut graph = default_render_systems();
-    graph.replace("DirectLighting", DirectLighting).expect("direct lighting slot");
+    graph.replace("DirectLighting", DirectLighting::Shade).expect("direct lighting slot");
     graph.validate().expect("valid render graph");
     graph
 }
@@ -128,9 +128,12 @@ fn config() -> EngineConfig {
 ```
 
 - [`RenderSystem`](../crates/engine-render-core/src/context.rs) 的 `record` 收到只读帧环境、可写 `GpuSystemGraph` 和 `RenderBlackboard`。自定义资源可以用 `insert_custom`、`get_custom` 或 `get_or_insert_custom` 在同一帧共享。
+- 实现 `request_resources` 时，根据 `requests.config` 累加真正需要的能力。主光阴影用 `primary_shadows()`，局部可见性用 `local_visibility()`，次级表面用 `surface_queries()`。`world_lights()` 请求灯光，`occluder_revisions()` 同时请求灯光与遮挡修订。设备和视图的最终选择由渲染核心负责。
 - 添加新节点使用 `graph.add(spec, system)`，所有功能节点都在 `BindTargets` 和 `FrameOutput` 之间。上传、帧边界和回读属于渲染基础设施。替换接口会拒绝修改它们。
+- 默认工厂调用 `preserve_dependencies()` 固定已有生产者关系。例如在 `MegaLightsGenerate` 和 `MegaLightsVisibility` 之间插入检查节点，`DirectLighting` 仍会等到可见性写完。自建工厂可在完整管线交给扩展前调用同一接口。保留的是依赖边，可并行的节点仍可并行。
+- [临时图像](../crates/engine-render-core/src/gpu_scene/targets.rs)的不同名字可能共用内存。`with_target_reuse` 在工厂里声明哪些通道会被下个写入者覆盖。读 `GBuffer` 的插件应在 `Atmosphere` 之前完成。若它还要求在大气合成之后运行，图在编译时报告环。需要延长生命期时，先复制到独立资源并声明读写。
 - `GpuSystemGraph::add_system` 的资源声明必须覆盖着色器实际访问。设备地址里的读写不能靠 Rust 自动推断。`fill_buffer`、`copy_buffer`、`copy_image_to_buffer` 和间接调度参数会从命令操作数补齐访问。
-- 图必须声明 `Ldr` 生产者，录制时还会检查实际的 LDR 目标是否有写入。若某个可选生产者被禁用，应为消费者提供对应的旁路或关闭它。依赖 TLAS 的节点需要使用 `GpuCommand::RayQuery` 并选择支持的路径。
+- 图必须声明 `Ldr` 生产者，录制时还会检查实际的 LDR 目标是否有写入。若某个可选生产者被禁用，应为消费者提供对应的旁路或关闭它。常规计算可用 [`DispatchSize`](../crates/engine-render-core/src/rdg.rs) 选择固定工作组或间接参数缓冲及字节偏移。`GpuCommand::Dispatch` 的 `reads_tlas` 声明加速结构依赖，抓帧仍区分 `RayQuery` 和 `RayQueryIndirect`。光线读取的普通缓冲仍需单独登记。完整例子见[模块边界](module-boundaries.md)。
 
 ## 核对可选采样阶段
 

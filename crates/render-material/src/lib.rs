@@ -4,11 +4,10 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_assets::ShadingModel;
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
 use engine_render_core::{RdgBufferId, RenderSystemGraph, SystemSpec as S};
-use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -138,7 +137,7 @@ impl RenderSystem for MaterialStage {
     ) -> Result<()> {
         use RdgBufferUsage::*;
         let scene = env.gpu_scene;
-        let fb = &scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+        let fb = env.frame_buffers();
         let t = &scene.targets;
         let p = &scene.pipelines;
         let (width, height) = (t.width, t.height);
@@ -205,11 +204,7 @@ impl RenderSystem for MaterialStage {
                 ]);
                 (
                     "MaterialBinCountPass",
-                    GpuCommand::Compute {
-                        pipeline: p.material_bin_count,
-                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                        groups: tiles,
-                    },
+                    GpuCommand::compute(p.material_bin_count, &pc, tiles),
                 )
             }
             Reserve => {
@@ -231,11 +226,7 @@ impl RenderSystem for MaterialStage {
                 ]);
                 (
                     "MaterialBinReservePass",
-                    GpuCommand::Compute {
-                        pipeline: p.material_bin_reserve,
-                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                        groups: [1, 1, 1],
-                    },
+                    GpuCommand::compute(p.material_bin_reserve, &pc, [1, 1, 1]),
                 )
             }
             Scatter => {
@@ -259,11 +250,7 @@ impl RenderSystem for MaterialStage {
                 ]);
                 (
                     "MaterialBinScatterPass",
-                    GpuCommand::Compute {
-                        pipeline: p.material_bin_scatter,
-                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                        groups: tiles,
-                    },
+                    GpuCommand::compute(p.material_bin_scatter, &pc, tiles),
                 )
             }
             Shade(model) => {
@@ -294,15 +281,19 @@ impl RenderSystem for MaterialStage {
                         ComputeAtomicOverlap,
                     ),
                 ]);
-                (
-                    name(model),
-                    GpuCommand::ComputeIndirect {
-                        pipeline: p.material_resolve_bins[model as usize],
-                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                        args_buffer,
-                        args_offset: (model as u64) * 16,
-                    },
-                )
+                let pipeline = match model {
+                    ShadingModel::Pbr => p.material_resolve_pbr,
+                    ShadingModel::Toon => p.material_resolve_toon,
+                    ShadingModel::Foliage => p.material_resolve_foliage,
+                    ShadingModel::Water => p.material_resolve_water,
+                    ShadingModel::Emitter => p.material_resolve_emitter,
+                    ShadingModel::Terrain => p.material_resolve_terrain,
+                };
+                let size = DispatchSize::Indirect {
+                    args_buffer,
+                    args_offset: (model as u64) * 16,
+                };
+                (name(model), size.command(pipeline, &pc, false))
             }
         };
         rdg.add_system(label, RdgQueue::Graphics, images, buffers, command, false);

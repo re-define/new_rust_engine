@@ -149,7 +149,7 @@ pub struct GpuSceneCache {
     pub(crate) surfaces: surfaces::SurfacePool,
     programs: programs::Programs,
     pending_mat_uploads: BTreeMap<u32, GpuMaterial>,
-    pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
+    pub(crate) frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
     /// Persistent cross-frame VSM physical page cache tags (`int4[256]`), virtual->physical mapping (`uint[320]`),
     /// dirty page worklist (`uint2[256]`), and dispatch indirect args (`uint[4]`).
     pub vsm_depth_buf: GpuBuffer,

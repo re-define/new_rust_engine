@@ -8,7 +8,7 @@ pub(super) fn record(
     virtual_pages: bool,
 ) -> Result<()> {
     let scene = env.gpu_scene;
-    let fb = &scene.frame_bufs[env.frame_slot];
+    let fb = env.frame_buffers();
     let [near_clusters, far_clusters] = fb.shadow_triangle_queues();
     let smap_id = (!virtual_pages).then_some(bb.shadow_map_far);
     let (pass_name, indirect, visible, clusters, bricks, tri, brick) = if virtual_pages {

@@ -574,3 +574,182 @@ fn glossy_receiver_follows_a_small_light_in_a_crowd() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn consumers_request_the_world_grid_and_vsm_owns_its_clear() -> Result<()> {
+    use engine_render_core::SecondaryRays;
+    let base = RenderOptions {
+        direct: DirectMode::Clustered,
+        indirect: IndirectMode::Ibl,
+        reflections: SurfaceMode::Off,
+        transmission: SurfaceMode::Off,
+        light_guide: LightGuideMode::Off,
+        shadow: ShadowMode::Off,
+        local_shadows: LocalShadows::Off,
+        rays: SecondaryRays::Screen,
+        particles: ParticleMode::Off,
+        ..Default::default()
+    };
+    let (mut e, cam, phase) = fixture(base)?;
+    let mat = e
+        .assets
+        .insert_named("grid/receiver", MaterialAsset::default());
+    panel(&mut e, &cam, mat.id, 3., 2.)?;
+    e.render_config.capture_graph = true;
+    e.render_config.enable_shadows = true;
+    // Keep the device, scene and frame slots alive across all mode changes.
+    for (options, lights, revisions) in [
+        (base, false, false),
+        (
+            RenderOptions {
+                reflections: SurfaceMode::Screen,
+                ..base
+            },
+            true,
+            true,
+        ),
+        (
+            RenderOptions {
+                direct: DirectMode::Mega,
+                ..base
+            },
+            true,
+            false,
+        ),
+        (
+            RenderOptions {
+                indirect: IndirectMode::Gi12,
+                ..base
+            },
+            true,
+            true,
+        ),
+        (
+            RenderOptions {
+                shadow: ShadowMode::Vsm,
+                ..base
+            },
+            false,
+            false,
+        ),
+        (base, false, false),
+    ] {
+        e.render_config.options = options;
+        let result = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
+        let graph = result.metrics.rdg.graph.as_ref().unwrap();
+        let ran = |name: &str| graph.gpu.nodes.iter().any(|p| p.name == name && !p.skipped);
+        assert_eq!(ran("WorldLightGridReset"), lights, "{options:?}");
+        assert_eq!(ran("WorldOccluders"), revisions, "{options:?}");
+        let wanted = graph
+            .gpu
+            .nodes
+            .iter()
+            .find(|p| p.name == "ClearVsmWantedBuf");
+        if options.shadow == ShadowMode::Vsm {
+            let clear = wanted.expect("VSM has to initialize its own request mask");
+            assert_eq!(clear.group, "VsmMark");
+            assert!(!clear.skipped && ran("VsmMarkVisiblePagesPass"));
+        } else {
+            assert!(wanted.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires MegaGeometry, Vulkan and Afterlight assets"]
+fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()> {
+    use engine_render_core::{RadianceMode, ReflectionCache, SecondaryRays};
+    let base = RenderOptions {
+        indirect: IndirectMode::Ibl,
+        rays: SecondaryRays::Mega,
+        reflection_cache: ReflectionCache::Request,
+        ..Default::default()
+    };
+    let (mut e, cam, phase) = fixture_sized(base, 20.65, [323, 185])?;
+    let mat = e
+        .assets
+        .insert_named("cache/receiver", MaterialAsset::default());
+    panel(&mut e, &cam, mat.id, 3., 2.)?;
+    e.render_config.capture_graph = true;
+    for (opts, surface, far) in [
+        (base, true, true),
+        (
+            RenderOptions {
+                radiance_cache: RadianceMode::Directional,
+                ..base
+            },
+            false,
+            true,
+        ),
+        (
+            RenderOptions {
+                radiance_cache: RadianceMode::World,
+                ..base
+            },
+            true,
+            false,
+        ),
+        (
+            RenderOptions {
+                reflection_cache: ReflectionCache::Shared,
+                ..base
+            },
+            false,
+            false,
+        ),
+        (
+            RenderOptions {
+                reflection_cache: ReflectionCache::Off,
+                ..base
+            },
+            false,
+            false,
+        ),
+        (
+            RenderOptions {
+                rays: SecondaryRays::Screen,
+                ..base
+            },
+            false,
+            false,
+        ),
+        (
+            RenderOptions {
+                reflections: SurfaceMode::Off,
+                ..base
+            },
+            false,
+            false,
+        ),
+        (
+            RenderOptions {
+                indirect: IndirectMode::Gi12,
+                reflection_cache: ReflectionCache::Off,
+                ..base
+            },
+            true,
+            true,
+        ),
+        (base, true, true),
+    ] {
+        e.render_config.options = opts;
+        for _ in 0..4 {
+            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
+        }
+        let result = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
+        let graph = result.metrics.rdg.graph.as_ref().unwrap();
+        let ran = |name: &str| graph.gpu.nodes.iter().any(|p| p.name == name && !p.skipped);
+        assert_eq!(ran("PublishWorldCache"), surface, "{opts:?}");
+        assert_eq!(ran("RadianceMark"), far, "{opts:?}");
+        assert_eq!(ran("RadianceTrace"), far, "{opts:?}");
+        assert_eq!(ran("Gi12TraceProbes"), opts.indirect == IndirectMode::Gi12);
+        let stats = result.metrics.gpu_stream;
+        assert_eq!(stats.directional[0] > 0, far, "{opts:?}");
+        if opts.reflection_cache == ReflectionCache::Off {
+            assert_eq!(stats.directional[8], 0);
+        }
+    }
+    Ok(())
+}

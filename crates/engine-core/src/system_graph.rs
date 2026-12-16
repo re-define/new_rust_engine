@@ -155,11 +155,24 @@ pub struct SystemPlan {
 }
 impl SystemPlan {
     pub fn compile(specs: &[SystemSpec]) -> Result<Self> {
-        Self::compile_with_edges(specs, &[])
+        Self::compile_with_edges(specs, &[], None)
     }
-    fn compile_with_edges(specs: &[SystemSpec], edges: &[(&str, &str)]) -> Result<Self> {
+    fn compile_with_edges(
+        specs: &[SystemSpec],
+        edges: &[(&str, &str)],
+        base: Option<&Self>,
+    ) -> Result<Self> {
         let mut names = HashMap::with_capacity(specs.len());
-        let mut deps = Dependencies::new(specs.len());
+        // Registration only appends. A pinned prefix retains its dense IDs and
+        // is copied only if an extension actually changes the topology.
+        let mut deps = if let Some(previous) = base {
+            let mut deps = previous.dependencies.clone();
+            deps.predecessors.resize_with(specs.len(), Vec::new);
+            deps.successors.resize_with(specs.len(), Vec::new);
+            deps
+        } else {
+            Dependencies::new(specs.len())
+        };
         for (i, spec) in specs.iter().enumerate() {
             ensure!(!spec.name.trim().is_empty(), "empty system name at {i}");
             ensure!(
@@ -264,6 +277,7 @@ pub struct SystemGraph<T> {
     specs: Vec<SystemSpec>,
     tasks: Vec<T>,
     edges: Vec<(&'static str, &'static str)>,
+    base: Option<Arc<SystemPlan>>,
     compiled: OnceLock<Result<Arc<SystemPlan>, String>>,
 }
 impl<T> Default for SystemGraph<T> {
@@ -272,6 +286,7 @@ impl<T> Default for SystemGraph<T> {
             specs: vec![],
             tasks: vec![],
             edges: vec![],
+            base: None,
             compiled: OnceLock::new(),
         }
     }
@@ -286,6 +301,16 @@ impl<T> SystemGraph<T> {
     pub fn constrain(&mut self, from: &'static str, to: &'static str) {
         self.compiled.take();
         self.edges.push((from, to));
+    }
+    /// Keep the data flow of a completed group when a later extension inserts
+    /// tasks. Otherwise a new `before` edge can delay a writer, and the next
+    /// compilation infers a read-before-write hazard in the opposite direction.
+    /// Independent tasks stay independent. The cached plan is still valid.
+    pub fn preserve_dependencies(&mut self) -> Result<()> {
+        self.base = Some(Arc::clone(self.plan()?));
+        // The retained plan includes all explicit constraints added so far.
+        self.edges = Vec::new();
+        Ok(())
     }
     pub fn specs(&self) -> &[SystemSpec] {
         &self.specs
@@ -303,7 +328,7 @@ impl<T> SystemGraph<T> {
     pub fn plan(&self) -> Result<&Arc<SystemPlan>> {
         self.compiled
             .get_or_init(|| {
-                SystemPlan::compile_with_edges(&self.specs, &self.edges)
+                SystemPlan::compile_with_edges(&self.specs, &self.edges, self.base.as_deref())
                     .map(Arc::new)
                     .map_err(|e| e.to_string())
             })
@@ -370,6 +395,27 @@ impl GraphSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extending_a_group_keeps_data_and_order_edges_without_serializing_it() -> Result<()> {
+        let mut g = SystemGraph::default();
+        g.add(SystemSpec::new("write").writes(&["x"]), ());
+        g.add(SystemSpec::new("read").reads(&["x"]), ());
+        g.add(SystemSpec::new("other"), ());
+        g.add(SystemSpec::new("end"), ());
+        g.constrain("read", "end");
+        g.preserve_dependencies()?;
+        g.add(SystemSpec::new("hook").before(&["write"]), ());
+        let plan = g.plan()?;
+        assert_eq!(plan.levels, [1, 2, 0, 3, 0]);
+        g.preserve_dependencies()?;
+        g.add(
+            SystemSpec::new("bad").after(&["end"]).before(&["write"]),
+            (),
+        );
+        assert!(g.plan().unwrap_err().to_string().contains("cycle"));
+        Ok(())
+    }
+
     #[test]
     fn insert_between_declared_systems_and_find_hazards() -> Result<()> {
         let specs = [

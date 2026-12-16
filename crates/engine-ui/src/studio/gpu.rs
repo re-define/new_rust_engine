@@ -45,10 +45,11 @@ impl StudioView {
             .min_h_0()
             .gap(px(6.))
             .text_size(px(11.));
+        let telemetry = self.bridge.telemetry_rx.current();
         let memory = state
             .frozen
             .as_ref()
-            .map_or(&self.last_telemetry.gpu_memory, |(_, memory)| memory);
+            .map_or(&telemetry.gpu_memory, |(_, memory)| memory);
         let accent = match memory.pressure {
             MemoryPressure::Normal => 0x5ee3b9,
             MemoryPressure::High => 0xf5be69,
@@ -92,7 +93,7 @@ impl StudioView {
             .frozen
             .as_ref()
             .map(|(frame, _)| frame.clone())
-            .or_else(|| self.last_telemetry.gpu_profile.clone())
+            .or_else(|| telemetry.gpu_profile.clone())
         else {
             return panel.child("Waiting for a completed GPU frame…");
         };
@@ -140,10 +141,11 @@ impl StudioView {
                                     this.gpu_panel.frozen = if this.gpu_panel.frozen.is_some() {
                                         None
                                     } else {
-                                        this.last_telemetry
+                                        let sample = this.bridge.telemetry_rx.current();
+                                        sample
                                             .gpu_profile
                                             .clone()
-                                            .map(|frame| (frame, this.last_telemetry.gpu_memory))
+                                            .map(|frame| (frame, sample.gpu_memory))
                                     };
                                     this.update_gpu_sampling();
                                     cx.notify();

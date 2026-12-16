@@ -4,11 +4,12 @@ use crate::{ScreenProbeSeeds, dispatch::dispatch_64};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    ComputeBuffer, DirectionalCache, GpuCommand, GpuSceneCache, GpuSystemGraph, IndirectMode,
-    LightingCacheFrame, RadianceMode, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
-    RdgUsage, RenderBlackboard, RenderContext, RenderOptions, RenderSystem,
+    ComputeBuffer, DirectionalCache, DispatchSize,
+    DispatchSize::Groups,
+    GpuSystemGraph, LightingCacheFrame, RdgBufferUsage as Buffer, RdgImageAccess as Image,
+    RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
     layout::draw_flags::{
-        RC_BASE_RES, RC_BUDGET, RC_LEVELS, RC_PAGES, RC_REFINEMENTS, RC_RES, RC_SIDE,
+        PROBE_SPACING, RC_BASE_RES, RC_BUDGET, RC_LEVELS, RC_PAGES, RC_REFINEMENTS, RC_RES, RC_SIDE,
     },
 };
 
@@ -71,16 +72,10 @@ pub enum RadianceCache {
 }
 
 impl RenderSystem for RadianceCache {
-    fn uses_surface_queries(&self, opts: &RenderOptions, _scene: &GpuSceneCache) -> bool {
-        matches!(self, Self::Trace)
-            && opts.indirect == IndirectMode::Gi12
-            && opts.radiance_cache == RadianceMode::Auto
-    }
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.uses_world_cache()
-            && env.config.options.radiance_cache == RadianceMode::Auto
-            && env.gpu_scene.rays.surface() != 0
+        env.lighting.directional && env.gpu_scene.rays.surface() != 0
     }
+
     fn record(
         &self,
         env: &RenderContext,
@@ -105,24 +100,25 @@ impl RenderSystem for RadianceCache {
             *bb.get_custom::<Resources>()
                 .context("directional cache preparation")?
         };
-        let ScreenProbeSeeds {
-            samples: probes,
-            count,
-        } = *bb
-            .get_custom::<ScreenProbeSeeds>()
-            .context("screen probe placement")?;
+        let seeds = bb.get_custom::<ScreenProbeSeeds>();
         let world = bb.get_custom::<LightingCacheFrame>().map(|f| f.cache);
         let scene = &env.gpu_scene;
-        let f = &scene.frame_bufs[env.frame_slot];
+        let f = env.frame_buffers();
         let t = &scene.targets;
         let pipes = &scene.pipelines;
+        // An independent consumer can request the volume without running a
+        // diffuse gather. Sample visible receivers directly in that case.
+        let count = seeds.map_or_else(
+            || t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING),
+            |s| s.count,
+        );
         let pc = Push {
             camera: f.camera_buf.device_address,
             probe_count: count,
             _pad: 0,
             data: data.address,
             work: work.address,
-            probes: probes.address,
+            probes: seeds.map_or(0, |s| s.samples.address),
             cache: world.map_or(0, |c| c.address),
             feedback: f.feedback_buf.device_address,
             vis: t.vis64_buf.device_address,
@@ -147,12 +143,17 @@ impl RenderSystem for RadianceCache {
         if matches!(self, Rank | Compact | Trace) {
             buffers.push((rdg.track_buffer(f.feedback_buf.handle), Both));
         }
-        let slots = [CELLS.div_ceil(128), 1, 1];
-        let (name, pipeline, groups) = match self {
+        let slots = Groups([CELLS.div_ceil(128), 1, 1]);
+        let (name, pipeline, size) = match self {
             Begin => ("RadianceBegin", pipes.rc_begin, slots),
             Mark => {
-                buffers.push((probes.id, Read));
-                ("RadianceMark", pipes.rc_mark, dispatch_64(count))
+                if let Some(s) = seeds {
+                    buffers.push((s.samples.id, Read));
+                } else {
+                    buffers.push((rdg.track_buffer(t.vis64_buf.handle), Read));
+                    images.push(Image::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead));
+                }
+                ("RadianceMark", pipes.rc_mark, Groups(dispatch_64(count)))
             }
             Rank => {
                 buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
@@ -160,7 +161,7 @@ impl RenderSystem for RadianceCache {
             }
             Budget => {
                 buffers.push((data.id, Read));
-                ("RadianceBudget", pipes.rc_budget, [1; 3])
+                ("RadianceBudget", pipes.rc_budget, Groups([1; 3]))
             }
             Compact => ("RadianceCompact", pipes.rc_compact, slots),
             Trace => {
@@ -176,25 +177,20 @@ impl RenderSystem for RadianceCache {
                     images.push(Image::all(i, RdgUsage::ShaderSampledRead));
                 }
                 env.read_clouds(bb, &mut images);
-                scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
+                env.secondary_reads(rdg, &mut buffers);
                 if let Some(c) = world {
                     buffers.push((c.id, Read));
                 }
                 rdg.mark_external_buffer_output(data.id);
                 bb.insert_custom(DirectionalCache(data));
-                ("RadianceTrace", pipes.rc_trace, [0; 3])
+                (
+                    "RadianceTrace",
+                    pipes.rc_trace,
+                    DispatchSize::indirect(work.id),
+                )
             }
         };
-        let push_constants = bytemuck::bytes_of(&pc).to_vec();
-        let cmd = if matches!(self, Trace) {
-            crate::dispatch::indirect(work, pipeline, push_constants, true)
-        } else {
-            GpuCommand::Compute {
-                pipeline,
-                push_constants,
-                groups,
-            }
-        };
+        let cmd = size.command(pipeline, &pc, matches!(self, Trace));
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         Ok(())
     }

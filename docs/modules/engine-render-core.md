@@ -16,6 +16,8 @@
 4. [功能系统](../../crates/engine-runtime/src/render_systems.rs)消费只读 `RenderContext`，按依赖写入 `GpuSystemGraph`。`FrameOutput` 标记外部输出和回读。GPU 编译器校验资源，反向裁剪未使用工作，跟踪每个 mip 的访问，按队列生成批次，再降为 RHI 屏障、等待、渲染段和命令。
 5. 快照消费完成后可以回收临时列。GPU 实际使用的物理页、表范围、加速结构和上传内存分别遵守时间线与在飞帧限制。
 
+[配置](../../crates/engine-render-core/src/config.rs)定义选项，[帧上下文](../../crates/engine-render-core/src/context.rs)收集能力请求并提供当前帧缓冲，[信号](../../crates/engine-render-core/src/signals.rs)定义包间数据布局。`frame_buffers()` 返回调度器选定的槽。替换实现可以请求表面查询并用 `secondary_reads` 登记设备地址背后的实际缓冲。
+
 ## 身份、池和历史
 
 - `RenderColumns` 保存实体、几何、表面、变换、包围体、蒙皮和可选历史。只读 `RenderView` 的行号在同一批次对齐。静态块共享 `Arc<RenderColumns>`，动态列逐帧更新。每帧目录完整，旧快照可在分区退役后继续读取。
@@ -25,7 +27,7 @@
 
 ## 渲染剔除状态
 
-[GeometryTuning](../../crates/engine-render-core/src/context.rs) 提供分层遮挡、BVH 展开目标和软件光栅阈值。[GPU Scene](../../crates/engine-render-core/src/gpu_scene/systems.rs) 按物理槽写实例补丁和前一帧变换，另传一份按类别与空间排序的 NDAG 索引。材质表给出世界偏移和本地位移上界。[DagTraversalStats](../../crates/engine-render-core/src/streaming.rs) 在帧槽复用时读取常规统计。需要当前帧原始可见性时，打开 `RenderConfig.capture_visibility` 并请求同步图像读回，结果在 `RenderThreadMetrics.visibility`。见[队列与回归](../ndag-culling.md)。
+[GeometryTuning](../../crates/engine-render-core/src/config.rs) 提供分层遮挡、BVH 展开目标和软件光栅阈值。[GPU Scene](../../crates/engine-render-core/src/gpu_scene/systems.rs) 按物理槽写实例补丁和前一帧变换，另传一份按类别与空间排序的 NDAG 索引。材质表给出世界偏移和本地位移上界。[DagTraversalStats](../../crates/engine-render-core/src/streaming.rs) 在帧槽复用时读取常规统计。需要当前帧原始可见性时，打开 `RenderConfig.capture_visibility` 并请求同步图像读回，结果在 `RenderThreadMetrics.visibility`。见[队列与回归](../ndag-culling.md)。
 
 [遍历调度](../../crates/engine-render-core/src/gpu_scene/traversal.rs) 统一选择主视图、恢复及阴影各层的名称、输入输出缓冲和间接参数。每个视图仍独立判断可见性。[布局定义](../../crates/engine-render-core/src/layout.rs) 同时服务于 CPU 分配、读回和 Slang 编译。增删计数器时运行 `cargo test -p engine-render-core gpu_scene::traversal` 验证字段范围。
 
@@ -108,6 +110,8 @@
 
 `FrameRenderTargets` 按输入尺寸分配可见性、材质和着色资源，按输出尺寸分配显示历史、Bloom、LDR 和回读。`GuideImages` 在需要时单独创建，方便从 RDG 查询实际图像视图。`ExternalWrite` 在 GENERAL 布局下允许计算存储写和传输清除。系统层的 `ImageReconstruction` 生产 `ResolvedHdr`，GPU 图显示当前执行的具体实现。见[可选图像重建](../reconstruction.md)。
 
+[shader_catalog.rs](../../crates/engine-render-core/shader_catalog.rs) 是编译入口和内建计算管线字段的共同清单。光线查询管线按设备能力创建，图形管线仍单独选择光栅能力。新增入口时请同时核对着色器绑定和推送常量布局。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
@@ -115,7 +119,7 @@
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-world](engine-world.md) |
 | 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[engine-ui](engine-ui.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-ngx](render-ngx.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
 
-[snapshot.rs](../../crates/engine-render-core/src/snapshot.rs) · [snapshot/columns.rs](../../crates/engine-render-core/src/snapshot/columns.rs) · [snapshot/frame_column.rs](../../crates/engine-render-core/src/snapshot/frame_column.rs) · [snapshot/extract.rs](../../crates/engine-render-core/src/snapshot/extract.rs) · [snapshot/extract/bindings.rs](../../crates/engine-render-core/src/snapshot/extract/bindings.rs) · [snapshot/extract/geometry.rs](../../crates/engine-render-core/src/snapshot/extract/geometry.rs) · [systems.rs](../../crates/engine-render-core/src/systems.rs) · [context.rs](../../crates/engine-render-core/src/context.rs) · [blackboard.rs](../../crates/engine-render-core/src/blackboard.rs) · [gpu_scene/systems.rs](../../crates/engine-render-core/src/gpu_scene/systems.rs) · [gpu_scene/instances.rs](../../crates/engine-render-core/src/gpu_scene/instances.rs) · [gpu_scene/surfaces.rs](../../crates/engine-render-core/src/gpu_scene/surfaces.rs) · [rdg.rs](../../crates/engine-render-core/src/rdg.rs) · [rdg/plan.rs](../../crates/engine-render-core/src/rdg/plan.rs) · [rdg/batches.rs](../../crates/engine-render-core/src/rdg/batches.rs) · [rdg/lower.rs](../../crates/engine-render-core/src/rdg/lower.rs) · [rdg/capture.rs](../../crates/engine-render-core/src/rdg/capture.rs) · [paging.rs](../../crates/engine-render-core/src/paging.rs) · [geometry_streaming.rs](../../crates/engine-render-core/src/geometry_streaming.rs) · [virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs) · [ray_scene.rs](../../crates/engine-render-core/src/ray_scene.rs) · [cluster_templates.rs](../../crates/engine-render-core/src/cluster_templates.rs) · [layout.rs](../../crates/engine-render-core/src/layout.rs)
+[snapshot.rs](../../crates/engine-render-core/src/snapshot.rs) · [snapshot/columns.rs](../../crates/engine-render-core/src/snapshot/columns.rs) · [snapshot/frame_column.rs](../../crates/engine-render-core/src/snapshot/frame_column.rs) · [snapshot/extract.rs](../../crates/engine-render-core/src/snapshot/extract.rs) · [snapshot/extract/bindings.rs](../../crates/engine-render-core/src/snapshot/extract/bindings.rs) · [snapshot/extract/geometry.rs](../../crates/engine-render-core/src/snapshot/extract/geometry.rs) · [systems.rs](../../crates/engine-render-core/src/systems.rs) · [config.rs](../../crates/engine-render-core/src/config.rs) · [signals.rs](../../crates/engine-render-core/src/signals.rs) · [context.rs](../../crates/engine-render-core/src/context.rs) · [blackboard.rs](../../crates/engine-render-core/src/blackboard.rs) · [gpu_scene/systems.rs](../../crates/engine-render-core/src/gpu_scene/systems.rs) · [gpu_scene/instances.rs](../../crates/engine-render-core/src/gpu_scene/instances.rs) · [gpu_scene/surfaces.rs](../../crates/engine-render-core/src/gpu_scene/surfaces.rs) · [rdg.rs](../../crates/engine-render-core/src/rdg.rs) · [rdg/plan.rs](../../crates/engine-render-core/src/rdg/plan.rs) · [rdg/batches.rs](../../crates/engine-render-core/src/rdg/batches.rs) · [rdg/lower.rs](../../crates/engine-render-core/src/rdg/lower.rs) · [rdg/capture.rs](../../crates/engine-render-core/src/rdg/capture.rs) · [paging.rs](../../crates/engine-render-core/src/paging.rs) · [geometry_streaming.rs](../../crates/engine-render-core/src/geometry_streaming.rs) · [virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs) · [ray_scene.rs](../../crates/engine-render-core/src/ray_scene.rs) · [cluster_templates.rs](../../crates/engine-render-core/src/cluster_templates.rs) · [layout.rs](../../crates/engine-render-core/src/layout.rs)
 
 ## 排查和验证
 

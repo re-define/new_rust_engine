@@ -9,7 +9,7 @@ use crate::motion_bank::MotionBank;
 use crate::program::EvaluationStats;
 use crate::warping::{MotionWarpingTrait, WarpTarget};
 use engine_core::EntityId;
-use engine_mover::{RootMotionDelta, TrajectoryPrediction};
+use engine_core::motion::{RootMotionDelta, TrajectoryPrediction};
 use glam::{DVec3, Mat4, Quat, Vec3};
 
 pub(crate) use matching::sample_pose;

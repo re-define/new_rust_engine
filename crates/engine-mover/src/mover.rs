@@ -2,30 +2,10 @@ use crate::TraversalPath;
 use crate::layered::{LayeredMove, MixMode};
 use crate::modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
 use engine_core::EntityId;
+pub use engine_core::motion::{RootMotionDelta, TrajectoryPoint, TrajectoryPrediction};
 use engine_physics::PhysicsSceneQuery;
 use glam::{DVec3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
-
-/// Root motion displacement produced by UAF (`MotionMatchingTrait` -> `MotionWarpingTrait`).
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct RootMotionDelta {
-    pub translation: Vec3,
-    pub yaw_delta: f32,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TrajectoryPoint {
-    pub time_offset_s: f32,
-    pub local_offset: Vec3,
-    pub facing_dir: Vec3,
-}
-
-/// Future trajectory predicted by Mover 2.0 at +0.2s, +0.4s, +0.6s for UAF Motion Matching.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TrajectoryPrediction {
-    pub points: [TrajectoryPoint; 3],
-    pub desired_speed: f32,
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MovementEvents {

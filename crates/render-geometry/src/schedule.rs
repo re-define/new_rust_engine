@@ -181,7 +181,7 @@ impl RenderSystem for VisibilityStage {
         let scene = env.gpu_scene;
         let mut ctx = Geometry {
             scene,
-            fb: &scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT],
+            fb: env.frame_buffers(),
             gpu,
         };
         match *self {

@@ -1,15 +1,19 @@
 //! Modular Physical SkyAtmosphere, 3D Aerial Perspective & 160×90×64 Froxel Volumetric Fog (`RenderSystem`).
 
+mod schedule;
+pub use schedule::{
+    add_atmosphere, add_fog_systems, add_particle_systems, add_reflection_trace,
+    add_surface_composition,
+};
 mod particles;
 mod reflections;
 mod transmission;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
-use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 pub use particles::{ParticleEnergy, ParticleStage, PcgPoints, WorldScatter};
 pub use reflections::Reflections;
 pub use transmission::Transmission;
@@ -73,8 +77,7 @@ impl RenderSystem for Atmosphere {
         let vf_raw_id = bb.vol_fog_raw;
         let vf_int_id = bb.vol_fog_integrated;
 
-        let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-        let fb = &env.gpu_scene.frame_bufs[slot];
+        let fb = env.frame_buffers();
         let cam_bda = fb.camera_buf.device_address;
         let atmo_bda = fb.atmosphere_buf.device_address;
         let w = env.gpu_scene.targets.width;
@@ -107,8 +110,7 @@ impl RenderSystem for Atmosphere {
                 }
                 let vf_inj_pc = VolFogPush {
                     cutouts: if tlas != 0 {
-                        env.gpu_scene
-                            .shadow_reads(rdg, env.frame_slot, &mut buffers)
+                        env.shadow_reads(rdg, &mut buffers)
                     } else {
                         0
                     },
@@ -133,19 +135,15 @@ impl RenderSystem for Atmosphere {
                     RdgQueue::Graphics,
                     images,
                     buffers,
-                    if tlas != 0 {
-                        GpuCommand::RayQuery {
-                            pipeline: env.gpu_scene.pipelines.fog_rt,
-                            push_constants: bytemuck::bytes_of(&vf_inj_pc).to_vec(),
-                            groups: [gx, gy, FOG_ATLAS_SIDE * FOG_ATLAS_SIDE],
-                        }
-                    } else {
-                        GpuCommand::Compute {
-                            pipeline: env.gpu_scene.pipelines.vol_fog_inject,
-                            push_constants: bytemuck::bytes_of(&vf_inj_pc).to_vec(),
-                            groups: [gx, gy, FOG_ATLAS_SIDE * FOG_ATLAS_SIDE],
-                        }
-                    },
+                    DispatchSize::Groups([gx, gy, FOG_ATLAS_SIDE * FOG_ATLAS_SIDE]).command(
+                        if tlas != 0 {
+                            env.gpu_scene.pipelines.fog_rt
+                        } else {
+                            env.gpu_scene.pipelines.vol_fog_inject
+                        },
+                        &vf_inj_pc,
+                        tlas != 0,
+                    ),
                     false,
                 );
             }
@@ -161,11 +159,11 @@ impl RenderSystem for Atmosphere {
                         (vf_raw_id, RdgUsage::ShaderSampledRead),
                         (vf_int_id, RdgUsage::ComputeStorageWrite),
                     ],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.vol_fog_integrate,
-                        push_constants: bytemuck::bytes_of(&vf_int_pc).to_vec(),
-                        groups: [gx, gy, 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.vol_fog_integrate,
+                        &vf_int_pc,
+                        [gx, gy, 1],
+                    ),
                     false,
                 );
             }
@@ -204,11 +202,11 @@ impl RenderSystem for Atmosphere {
                         (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                         (sh, RdgBufferUsage::ComputeStorageRead),
                     ],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.sky_effects,
-                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                        groups: [w.div_ceil(8), h.div_ceil(8), 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.sky_effects,
+                        &pc,
+                        [w.div_ceil(8), h.div_ceil(8), 1],
+                    ),
                     false,
                 );
             }

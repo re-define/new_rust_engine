@@ -2,7 +2,10 @@
 use crate::blackboard::RenderImageResource;
 use anyhow::{Result, ensure};
 use ash::vk;
-use engine_rhi_vulkan::{ExtensionRequest, VulkanDevice, commands::ExternalKernel};
+use engine_rhi_vulkan::{
+    ExtensionRequest, VulkanDevice,
+    commands::{ExternalDispatch, ExternalKernel},
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -173,7 +176,15 @@ impl Reconstruction {
             self.request
         }
     }
-    pub fn kernel(&self, frame: ReconstructionFrame) -> Result<Box<dyn ExternalKernel>> {
+    /// Build a validated provider dispatch together with the native fallback.
+    /// The post-processing system only supplies image resources and parameters.
+    pub fn dispatch(
+        &self,
+        frame: ReconstructionFrame,
+        fallback_pipeline: vk::Pipeline,
+        fallback_push: Vec<u8>,
+        groups: [u32; 3],
+    ) -> Result<(&'static str, crate::GpuCommand)> {
         let Some(active) = self.active.clone() else {
             anyhow::bail!("no active reconstruction provider")
         };
@@ -208,7 +219,15 @@ impl Reconstruction {
                 check_extent(im, self.input)?;
             }
         }
-        Ok(Box::new(Reconstruct { active, frame }))
+        Ok((
+            active.provider.name(),
+            crate::GpuCommand::External(ExternalDispatch {
+                kernel: Box::new(Reconstruct { active, frame }),
+                fallback_pipeline,
+                fallback_push,
+                groups,
+            }),
+        ))
     }
 }
 

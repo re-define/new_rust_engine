@@ -2,15 +2,17 @@
 //! Five clipmaps share a static/dynamic depth pool. A separate distant cascade
 //! covers the horizon and samples without an allocated virtual page.
 
+mod schedule;
 use anyhow::Result;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderSystem, cluster_args,
+    DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderContext, RenderRequests, RenderSystem, cluster_args,
     gpu_scene::{DrawIndexedIndirectCmd, GpuSceneCache},
 };
-use engine_rhi_vulkan::{DynamicAttachmentDesc, DynamicRenderingPassDesc, MAX_FRAMES_IN_FLIGHT};
+use engine_rhi_vulkan::{DynamicAttachmentDesc, DynamicRenderingPassDesc};
+pub use schedule::add_shadow_systems;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -137,8 +139,8 @@ const _: () = assert!(std::mem::size_of::<ShadowMaskPush>() == 64);
 pub struct RayShadows;
 
 impl RenderSystem for RayShadows {
-    fn uses_ray_scene(&self) -> bool {
-        true
+    fn request_resources(&self, r: &mut RenderRequests<'_>) {
+        r.primary_shadows();
     }
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.shadows_enabled() && env.gpu_scene.rays.primary() != 0
@@ -162,7 +164,7 @@ impl RenderSystem for RayShadows {
             _pad: u32,
         }
         let targets = &env.gpu_scene.targets;
-        let fb = &env.gpu_scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+        let fb = env.frame_buffers();
         let normal = bb.gbuf_normal;
         let mask = bb.shadow_mask;
         let vis = rdg.track_buffer(targets.vis64_buf.handle);
@@ -172,9 +174,7 @@ impl RenderSystem for RayShadows {
             (vis, RdgBufferUsage::ComputeStorageRead),
             (surface, RdgBufferUsage::ComputeStorageRead),
         ];
-        let cutouts = env
-            .gpu_scene
-            .shadow_reads(rdg, env.frame_slot, &mut buffers);
+        let cutouts = env.shadow_reads(rdg, &mut buffers);
         if cutouts == 0 {
             buffers.push((material, RdgBufferUsage::ComputeStorageRead));
         }
@@ -197,11 +197,8 @@ impl RenderSystem for RayShadows {
                 RdgImageAccess::all(mask, RdgUsage::ComputeStorageWrite),
             ],
             buffers,
-            GpuCommand::RayQuery {
-                pipeline: env.gpu_scene.pipelines.ray_shadow,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [targets.width.div_ceil(8), targets.height.div_ceil(8), 1],
-            },
+            DispatchSize::Groups([targets.width.div_ceil(8), targets.height.div_ceil(8), 1])
+                .command(env.gpu_scene.pipelines.ray_shadow, &pc, true),
             false,
         );
         Ok(())
@@ -254,14 +251,12 @@ impl RenderSystem for Vsm {
         use Vsm::*;
         match self {
             ClearMask => {
-                let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-                let fb = &env.gpu_scene.frame_bufs[slot];
+                let fb = env.frame_buffers();
                 let vsm_dyn_buf = rdg.track_buffer(fb.vsm_dynamic_mask_buf.handle);
                 rdg.fill_buffer("ClearVsmDynamicMask", vsm_dyn_buf, 0);
             }
             Invalidate => {
-                let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-                let fb = &env.gpu_scene.frame_bufs[slot];
+                let fb = env.frame_buffers();
                 let cam_bda = fb.camera_buf.device_address;
                 let inst_bda = env.gpu_scene.instances_gpu_buf.device_address;
                 let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
@@ -288,21 +283,23 @@ impl RenderSystem for Vsm {
                         (materials, RdgBufferUsage::ComputeStorageRead),
                         (vsm_dyn_buf, RdgBufferUsage::ComputeStorageReadWrite),
                     ],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.vsm_invalidate,
-                        push_constants: bytemuck::bytes_of(&inv_pc).to_vec(),
-                        groups: [inst_count.div_ceil(64), 1, 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.vsm_invalidate,
+                        &inv_pc,
+                        [inst_count.div_ceil(64), 1, 1],
+                    ),
                     false,
                 );
             }
             Mark => {
                 let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
-                let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-                let fb = &env.gpu_scene.frame_bufs[slot];
+                let fb = env.frame_buffers();
                 let cam_bda = fb.camera_buf.device_address;
                 let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
                 let vsm_wanted_buf = rdg.track_buffer(fb.vsm_wanted_buf.handle);
+                // Mark uses atomic OR. Its request mask belongs to the VSM
+                // backend even when visibility comes from a custom renderer.
+                rdg.fill_buffer("ClearVsmWantedBuf", vsm_wanted_buf, 0);
                 let w = env.gpu_scene.targets.width;
                 let h = env.gpu_scene.targets.height;
                 let mark_pc = VsmMarkPush {
@@ -321,17 +318,16 @@ impl RenderSystem for Vsm {
                         (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                         (vsm_wanted_buf, RdgBufferUsage::ComputeStorageReadWrite),
                     ],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.vsm_mark,
-                        push_constants: bytemuck::bytes_of(&mark_pc).to_vec(),
-                        groups: [w.div_ceil(8), h.div_ceil(8), 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.vsm_mark,
+                        &mark_pc,
+                        [w.div_ceil(8), h.div_ceil(8), 1],
+                    ),
                     false,
                 );
             }
             Allocate => {
-                let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-                let fb = &env.gpu_scene.frame_bufs[slot];
+                let fb = env.frame_buffers();
                 let vsm_dyn_buf = rdg.track_buffer(fb.vsm_dynamic_mask_buf.handle);
                 let vsm_wanted_buf = rdg.track_buffer(fb.vsm_wanted_buf.handle);
                 let vsm_tags_buf = rdg.track_buffer(env.gpu_scene.vsm_tags_buf.handle);
@@ -362,11 +358,7 @@ impl RenderSystem for Vsm {
                         (vsm_args_buf, RdgBufferUsage::ComputeStorageWrite),
                         (feedback_buf, RdgBufferUsage::ComputeStorageReadWrite),
                     ],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.vsm_allocate,
-                        push_constants: bytemuck::bytes_of(&alloc_pc).to_vec(),
-                        groups: [1, 1, 1],
-                    },
+                    GpuCommand::compute(env.gpu_scene.pipelines.vsm_allocate, &alloc_pc, [1, 1, 1]),
                     false,
                 );
             }
@@ -375,8 +367,7 @@ impl RenderSystem for Vsm {
             Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg),
             ClearTiles | Merge => {
                 let vsm_pool_id = bb.vsm_pool;
-                let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-                let fb = &env.gpu_scene.frame_bufs[slot];
+                let fb = env.frame_buffers();
                 let vsm_depth_buf = rdg.track_buffer(env.gpu_scene.vsm_depth_buf.handle);
                 let vsm_dirty_buf = rdg.track_buffer(env.gpu_scene.vsm_dirty_buf.handle);
                 let vsm_args_buf = rdg.track_buffer(env.gpu_scene.vsm_args_buf.handle);
@@ -391,11 +382,8 @@ impl RenderSystem for Vsm {
                     pool_slot: rdg.image_info(vsm_pool_id).storage_slot,
                     _pad: 0,
                 };
-                let tile_dispatch = |pipeline| GpuCommand::ComputeIndirect {
-                    pipeline,
-                    push_constants: bytemuck::bytes_of(&tiles).to_vec(),
-                    args_buffer: vsm_args_buf,
-                    args_offset: 0,
+                let tile_dispatch = |pipeline| {
+                    DispatchSize::indirect(vsm_args_buf).command(pipeline, &tiles, false)
                 };
                 if matches!(self, ClearTiles) {
                     rdg.add_system(
@@ -433,8 +421,7 @@ impl RenderSystem for Vsm {
                 let smask_id = bb.shadow_mask;
                 let nrm_id = bb.gbuf_normal;
                 let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
-                let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-                let fb = &env.gpu_scene.frame_bufs[slot];
+                let fb = env.frame_buffers();
                 let cam_bda = fb.camera_buf.device_address;
                 let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
                 let vsm_depth_buf = rdg.track_buffer(env.gpu_scene.vsm_depth_buf.handle);
@@ -471,11 +458,11 @@ impl RenderSystem for Vsm {
                         (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                         (vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead),
                     ],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.shadow_mask,
-                        push_constants: bytemuck::bytes_of(&mask_pc).to_vec(),
-                        groups: [w.div_ceil(8), h.div_ceil(8), 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.shadow_mask,
+                        &mask_pc,
+                        [w.div_ceil(8), h.div_ceil(8), 1],
+                    ),
                     false,
                 );
                 rdg.mark_external_output_with_usage(vsm_pool_id, RdgUsage::ShaderSampledRead);

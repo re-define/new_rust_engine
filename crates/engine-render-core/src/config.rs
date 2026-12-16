@@ -1,0 +1,397 @@
+//! View options and feature negotiation. No per-frame resource handles.
+use crate::GpuAtmosphereParams;
+use anyhow::Result;
+use engine_assets::GpuWorldSurfaceParams;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DenoiseMode {
+    Off = 0,
+    #[default]
+    RelaxAtrous = 1,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ShadowMode {
+    #[default]
+    Auto,
+    Mega,
+    Vsm,
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RayWind {
+    #[default]
+    Near,
+    Static,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SecondaryRays {
+    #[default]
+    Auto,
+    Mega,
+    Screen,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LocalShadows {
+    #[default]
+    Auto,
+    Mega,
+    Contact,
+    Off,
+}
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RayDemand {
+    pub primary: bool,
+    pub local: bool,
+    pub surface: bool,
+}
+impl RayDemand {
+    pub fn any(self) -> bool {
+        self.primary || self.local || self.surface
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DirectMode {
+    #[default]
+    Mega,
+    MegaFull,
+    Clustered,
+}
+impl DirectMode {
+    pub fn sampled(self) -> bool {
+        self != Self::Clustered
+    }
+    pub fn sample_stride(self) -> u32 {
+        if self == Self::Mega { 2 } else { 1 }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LightGuideMode {
+    /// Guide the proposal with reprojection of last frame's screen tiles.
+    #[default]
+    Screen,
+    /// Also fill gaps with recent measurements at the world receiver.
+    World,
+    /// Uniform prior for shadowed emitters. Still measure for the denoiser.
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IndirectMode {
+    #[default]
+    Gi12,
+    Ibl,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RadianceMode {
+    /// World surfaces and, on hardware ray queries, distant directional samples.
+    #[default]
+    Auto,
+    /// Keep the surface cache only.
+    World,
+    /// Only the directional volume. Light its hits without surface records.
+    Directional,
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReflectionCache {
+    /// Read published caches without extending their lifetime.
+    #[default]
+    Shared,
+    /// Request caches even if no other consumer needs them.
+    Request,
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// The reflection and transmission passes choose their own source.
+pub enum SurfaceMode {
+    #[default]
+    Hybrid,
+    Screen,
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CloudMode {
+    Scene,
+    #[default]
+    Clear,
+    Overcast,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FogMode {
+    Scene,
+    #[default]
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ParticleMode {
+    Fireflies,
+    Snow,
+    #[default]
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PcgMode {
+    Scatter,
+    Grid,
+    #[default]
+    Off,
+}
+
+/// Optional importance resampling is independent of the image denoiser.
+/// Inactive lighting paths never request a reservoir history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResamplingOptions {
+    pub direct: bool,
+    pub indirect: bool,
+    pub reflection: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderOptions {
+    pub exposure: crate::CameraExposure,
+    pub shadow: ShadowMode,
+    pub rays: SecondaryRays,
+    pub ray_wind: RayWind,
+    pub local_shadows: LocalShadows,
+    pub direct: DirectMode,
+    pub light_guide: LightGuideMode,
+    pub restir: ResamplingOptions,
+    pub reconstruction: crate::reconstruction::ReconstructionRequest,
+    pub indirect: IndirectMode,
+    pub reflections: SurfaceMode,
+    pub transmission: SurfaceMode,
+    pub clouds: CloudMode,
+    pub fog: FogMode,
+    pub radiance_cache: RadianceMode,
+    pub reflection_cache: ReflectionCache,
+    pub denoise: DenoiseMode,
+    pub particles: ParticleMode,
+    pub pcg: PcgMode,
+}
+/// Runtime controls for testing culling and routing on the same scene and device.
+/// Zero thresholds route that primitive type through the hardware path.
+#[derive(Clone, Copy, Debug)]
+pub struct GeometryTuning {
+    pub instance_hierarchy: bool,
+    pub instance_hiz: bool,
+    pub node_hiz: bool,
+    pub cluster_hiz: bool,
+    /// Number of workgroups targeted before switching from two levels to one.
+    pub expansion_groups: u32,
+    pub software_triangle_px: f32,
+    pub software_brick_px: f32,
+}
+impl Default for GeometryTuning {
+    fn default() -> Self {
+        Self {
+            instance_hierarchy: true,
+            instance_hiz: true,
+            node_hiz: true,
+            cluster_hiz: true,
+            expansion_groups: 256,
+            software_triangle_px: 16.,
+            software_brick_px: Self::MAX_BRICK_PX,
+        }
+    }
+}
+impl GeometryTuning {
+    pub const MAX_EXPANSION_GROUPS: u32 = crate::layout::DAG_ROW_GROUPS;
+    pub const MAX_TRIANGLE_PX: f32 = 28.;
+    pub const MAX_BRICK_PX: f32 = 14.;
+
+    pub(crate) fn bits(self) -> u32 {
+        use crate::layout::culling::*;
+        (u32::from(self.instance_hierarchy) * HIERARCHY)
+            | (u32::from(self.instance_hiz) * INSTANCE_HIZ)
+            | (u32::from(self.node_hiz) * NODE_HIZ)
+            | (u32::from(self.cluster_hiz) * CLUSTER_HIZ)
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct RenderConfig {
+    pub geometry: GeometryTuning,
+    pub options: RenderOptions,
+    pub enable_shadows: bool,
+    /// Build diagnostic nodes, edges and queue assignments only for selected frames.
+    pub capture_graph: bool,
+    /// Include raw visibility words in synchronous frame readback for culling audits.
+    pub capture_visibility: bool,
+    /// Optional diagnostic threshold on live device-local bytes. Zero disables it.
+    pub gpu_memory_budget_bytes: u64,
+    pub page_budgets: crate::PageBudgets,
+    pub enable_taa: bool,
+    pub taa_blend: f32,
+    /// Scene-authored generic Atmosphere & Volumetric Fog parameter collection.
+    pub atmosphere: GpuAtmosphereParams,
+    /// Scene-authored generic World Surface Parameter Collection (triplanar terrain layers,
+    /// top-coat deposition, and global wetness).
+    pub world_surface: GpuWorldSurfaceParams,
+}
+
+impl RenderConfig {
+    /// Reconstruct the sparse irradiance field before composing it into HDR.
+    /// Probe noise has a tile-sized footprint, unlike per-pixel ray samples.
+    pub fn integrate_probes(&self) -> bool {
+        self.options.denoise != DenoiseMode::Off
+    }
+
+    /// A joint provider replaces the per-pixel direct, shadow, reflection
+    /// and final image denoisers. Probe integration remains independent.
+    pub fn denoiser(&self) -> DenoiseMode {
+        if self.options.reconstruction.mode
+            == crate::reconstruction::ReconstructionMode::RayReconstruction
+        {
+            DenoiseMode::Off
+        } else {
+            self.options.denoise
+        }
+    }
+    /// Even a full light list samples points on finite area emitters.
+    pub fn filter_direct_samples(&self) -> bool {
+        self.denoiser() != DenoiseMode::Off
+            && (self.options.direct.sampled() || self.local_shadows_enabled())
+    }
+    pub fn shadows_enabled(&self) -> bool {
+        self.enable_shadows && self.options.shadow != ShadowMode::Off
+    }
+    pub fn local_shadows_enabled(&self) -> bool {
+        self.shadows_enabled() && self.options.local_shadows != LocalShadows::Off
+    }
+    pub(crate) fn ray_demand(&self, supported: bool, requested: RayDemand) -> Result<RayDemand> {
+        let primary = self.use_ray_scene(supported, requested.primary)?;
+        let local = requested.local
+            && self.local_shadows_enabled()
+            && match self.options.local_shadows {
+                LocalShadows::Auto => {
+                    supported
+                        && !matches!(self.options.shadow, ShadowMode::Vsm)
+                        && self.page_budgets.shadow_job_limit == u32::MAX
+                }
+                LocalShadows::Mega => true,
+                LocalShadows::Contact | LocalShadows::Off => false,
+            };
+        let surface = requested.surface
+            && match self.options.rays {
+                SecondaryRays::Auto => supported,
+                SecondaryRays::Mega => true,
+                SecondaryRays::Screen => false,
+            };
+        anyhow::ensure!(
+            supported || !(local || surface),
+            "requested MegaGeometry visibility or surface queries require NV clusters and ray queries"
+        );
+        Ok(RayDemand {
+            primary,
+            local,
+            surface,
+        })
+    }
+    pub fn use_ray_scene(&self, supported: bool, requested: bool) -> Result<bool> {
+        if !self.shadows_enabled() || !requested {
+            return Ok(false);
+        }
+        match self.options.shadow {
+            ShadowMode::Auto => Ok(supported && self.page_budgets.shadow_job_limit == u32::MAX),
+            ShadowMode::Vsm | ShadowMode::Off => Ok(false),
+            ShadowMode::Mega => {
+                anyhow::ensure!(
+                    supported,
+                    "MegaGeometry requires VK_NV_cluster_acceleration_structure and KHR ray queries"
+                );
+                Ok(true)
+            }
+        }
+    }
+}
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            enable_shadows: true,
+            geometry: Default::default(),
+            capture_graph: false,
+            capture_visibility: false,
+            options: Default::default(),
+            gpu_memory_budget_bytes: 0,
+            page_budgets: crate::PageBudgets::default(),
+            enable_taa: true,
+            taa_blend: 0.16,
+            atmosphere: GpuAtmosphereParams::default(),
+            world_surface: GpuWorldSurfaceParams::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sampled_direct_history_follows_shadow_and_denoiser_ownership() {
+        let mut config = RenderConfig::default();
+        config.options.direct = DirectMode::Clustered;
+        config.options.local_shadows = LocalShadows::Off;
+        assert!(!config.filter_direct_samples());
+        config.options.local_shadows = LocalShadows::Contact;
+        assert!(config.filter_direct_samples());
+        config.enable_shadows = false;
+        assert!(!config.filter_direct_samples());
+        config.options.direct = DirectMode::Mega;
+        assert!(config.filter_direct_samples());
+        config.options.denoise = DenoiseMode::Off;
+        assert!(!config.filter_direct_samples());
+        config.options.denoise = DenoiseMode::RelaxAtrous;
+        config.options.reconstruction.mode =
+            crate::reconstruction::ReconstructionMode::RayReconstruction;
+        assert!(!config.filter_direct_samples());
+        assert!(config.integrate_probes());
+    }
+
+    #[test]
+    fn light_and_surface_queries_route_independently() -> Result<()> {
+        let mut c = RenderConfig::default();
+        let all = RayDemand {
+            primary: true,
+            local: true,
+            surface: true,
+        };
+        c.options.shadow = ShadowMode::Vsm;
+        assert_eq!(
+            c.ray_demand(true, all)?,
+            RayDemand {
+                primary: false,
+                local: false,
+                surface: true
+            }
+        );
+        c.options.local_shadows = LocalShadows::Mega;
+        assert_eq!(
+            c.ray_demand(true, all)?,
+            RayDemand {
+                primary: false,
+                local: true,
+                surface: true
+            }
+        );
+        assert!(c.ray_demand(false, all).is_err());
+        c.enable_shadows = false;
+        assert!(c.ray_demand(true, all)?.surface);
+        c.options.rays = SecondaryRays::Screen;
+        assert!(!c.ray_demand(true, all)?.any());
+        c.options.rays = SecondaryRays::Mega;
+        assert!(!c.ray_demand(false, RayDemand::default())?.any());
+        Ok(())
+    }
+    #[test]
+    fn ray_scene_requires_a_consumer_and_handles_missing_features() -> Result<()> {
+        let mut config = RenderConfig::default();
+        assert!(config.use_ray_scene(true, true)?);
+        assert!(!config.use_ray_scene(false, true)?);
+        assert!(!config.use_ray_scene(true, false)?);
+        config.page_budgets.shadow_job_limit = 8;
+        assert!(!config.use_ray_scene(true, true)?);
+        config.options.shadow = ShadowMode::Mega;
+        assert!(config.use_ray_scene(false, true).is_err());
+        config.enable_shadows = false;
+        assert!(!config.use_ray_scene(true, true)?);
+        Ok(())
+    }
+}

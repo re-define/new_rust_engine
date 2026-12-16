@@ -11,7 +11,7 @@ pub(super) fn hardware(
     dag_active: bool,
 ) -> Result<()> {
     let scene = env.gpu_scene;
-    let fb = &scene.frame_bufs[env.frame_slot % MAX_FRAMES_IN_FLIGHT];
+    let fb = env.frame_buffers();
     let lists = phase.lists(fb);
     let pass_name = lists.names[0];
     let clear_targets = phase == Phase::Main;

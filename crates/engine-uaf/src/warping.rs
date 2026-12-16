@@ -3,7 +3,7 @@
 
 use crate::{UafEvalContext, UafInstance};
 use engine_core::EntityId;
-use engine_mover::RootMotionDelta;
+use engine_core::motion::RootMotionDelta;
 use glam::{DVec3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 

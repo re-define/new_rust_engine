@@ -20,6 +20,8 @@ Rust 2024 与 Vulkan 1.3 实时引擎，包含 22 个工作区包。入口是 [C
 | 追踪本引擎的角色和世界数据 | [动画运行时](docs/animation-runtime.md) · [物理与查询](docs/physics.md) · [流式加载](docs/streaming.md) · [内存分布](docs/memory-layout.md) |
 | 定位 GPU 分配、回收和预算告警 | [GPU 内存与逐帧报告](docs/gpu-memory.md) · [后续基础设施](docs/infrastructure.md) |
 | 角色落地和受击何时进入动画，查询延迟多大 | [动画和物理同步](docs/animation-physics-sync.md) · [平台](docs/animation-physics-sync.md#实验平台从脚下移开)和[受击](docs/animation-physics-sync.md#实验持续接触会不会重复触发受击)实验 · [虚幻源码对照](docs/animation-physics-sync.md#虚幻引擎如何处理同一个问题) |
+| 看哪些模块还相互依赖，核对清理前后的实际帧图 | [依赖、扩展与验证](docs/module-boundaries.md) |
+| 比较直接光和 GI 的选样、可见性、缓存与重建 | [本引擎和虚幻的源码对照](docs/lighting-comparison.md) |
 | 评估 ECS 架构和时间管理 | [学习路线与 ECS 评审](docs/ecs-review.md) · [统一引擎时钟](docs/engine-time.md) · [复测与数据](docs/measurements/README.md) |
 | 创建单人场景并追踪运行结果 | [从一份新清单追踪角色](docs/scenes.md#从一份新清单追踪角色) |
 | 找到某个模块的职责、接口、源码和测试 | [22 个包的运行手册](docs/modules.md) |

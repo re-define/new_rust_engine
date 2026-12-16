@@ -4,6 +4,10 @@
 
 | 记录 | 用途 |
 | --- | --- |
+| [模块重构吞吐](module-throughput.csv) | [模块边界](../module-boundaries.md)中的结构前后对照，按模式与轮次交错 |
+| [模块重构图像](module-images.csv) | 改变光照算法前的图像误差与同版本重复运行波动 |
+| [模块重构 GPU 分项](module-lighting-gpu.csv) | 相同着色器下各光照任务的计时和队列 |
+| [光照开关基线](module-lighting-modes.csv) | [光照源码对照](../lighting-comparison.md)中原有光照算法的缓存、射线和整帧耗时。空白表示未执行或没有该计数 |
 | [霓虹地砖](neon-floor.csv) | [固定镜头跳变](../stationary-lighting.md)的 4 个测区，包含 224 帧的逐像素统计和超过 8 个色阶的反转次数 |
 | [公共采样与复用](sampling.csv) | [三路采样开关](../sampling.md)的七组 1200 帧对照。统计候选、获选、执行时间和显存，空白代表任务未执行 |
 | [常规吞吐](sampling-throughput.csv) | 关闭 GPU 分项计时、流送审计和显存报告，默认和三路重采样交替运行六次，每次 1,200 帧 |

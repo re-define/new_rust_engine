@@ -3,9 +3,8 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image,
-    RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext, RenderOptions, RenderSystem,
-    SurfaceMode,
+    DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
+    RdgUsage as Access, RenderBlackboard, RenderContext, RenderRequests, RenderSystem, SurfaceMode,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -32,8 +31,10 @@ impl RenderSystem for Transmission {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.transmission != SurfaceMode::Off && env.gpu_scene.has_transmission()
     }
-    fn uses_surface_queries(&self, options: &RenderOptions, scene: &GpuSceneCache) -> bool {
-        options.transmission == SurfaceMode::Hybrid && scene.has_transmission()
+    fn request_resources(&self, r: &mut RenderRequests<'_>) {
+        if r.config.options.transmission == SurfaceMode::Hybrid && r.scene.has_transmission() {
+            r.surface_queries();
+        }
     }
     fn record(
         &self,
@@ -43,8 +44,8 @@ impl RenderSystem for Transmission {
     ) -> Result<()> {
         let scene = env.gpu_scene;
         let targets = &scene.targets;
-        let frame = &scene.frame_bufs[env.frame_slot];
-        let tlas = if self.uses_surface_queries(&env.config.options, scene) {
+        let frame = env.frame_buffers();
+        let tlas = if env.config.options.transmission == SurfaceMode::Hybrid {
             scene.rays.surface()
         } else {
             0
@@ -84,32 +85,17 @@ impl RenderSystem for Transmission {
             Buffer::ComputeStorageRead,
         ));
         let groups = [width.div_ceil(8), height.div_ceil(8), 1];
-        let push_constants = bytemuck::bytes_of(&pc).to_vec();
-        let (name, cmd) = if tlas != 0 {
-            scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
-
-            (
-                "HybridTransmission",
-                GpuCommand::RayQuery {
-                    pipeline: scene.pipelines.transmission_rt,
-                    push_constants,
-                    groups,
-                },
-            )
+        let (name, pipeline) = if tlas != 0 {
+            env.secondary_reads(rdg, &mut buffers);
+            ("HybridTransmission", scene.pipelines.transmission_rt)
         } else {
             buffers.push((
                 rdg.track_buffer(scene.material_table_buf.handle),
                 Buffer::ComputeStorageRead,
             ));
-            (
-                "ScreenTransmission",
-                GpuCommand::Compute {
-                    pipeline: scene.pipelines.transmission,
-                    push_constants,
-                    groups,
-                },
-            )
+            ("ScreenTransmission", scene.pipelines.transmission)
         };
+        let cmd = DispatchSize::Groups(groups).command(pipeline, &pc, tlas != 0);
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         std::mem::swap(&mut bb.resolved_lighting, &mut bb.reflections);
         Ok(())

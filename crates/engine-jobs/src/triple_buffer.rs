@@ -33,7 +33,11 @@ impl TripleBuffer {
                 inner: Arc::clone(&inner),
                 write_idx: 0,
             },
-            TripleReader { inner, read_idx: 2 },
+            TripleReader {
+                inner,
+                read_idx: 2,
+                slot: std::marker::PhantomData,
+            },
         )
     }
 }
@@ -62,6 +66,9 @@ impl<T> TripleWriter<T> {
 pub struct TripleReader<T> {
     inner: Arc<Inner<T>>,
     read_idx: u8,
+    // Unlike the cross-thread exchange, current() borrows the reader's T
+    // through &self. Only allow the reader to be Sync for a Sync payload.
+    slot: std::marker::PhantomData<T>,
 }
 
 impl<T> TripleReader<T> {
@@ -72,6 +79,11 @@ impl<T> TripleReader<T> {
             let prev = self.inner.state.swap(self.read_idx, Ordering::AcqRel);
             self.read_idx = prev & 0x03;
         }
+        self.current()
+    }
+
+    /// Reuse the reader-owned snapshot until the next explicit latest() call.
+    pub fn current(&self) -> &T {
         // SAFETY: `read_idx` is exclusively owned by this reader until the next swap.
         unsafe { &*self.inner.slots[self.read_idx as usize].get() }
     }
@@ -89,7 +101,14 @@ mod tests {
         w.publish();
         *w.write_slot_mut() = 20;
         w.publish();
+        assert_eq!(*r.current(), 0);
         assert_eq!(*r.latest(), 20);
-        assert_eq!(*r.latest(), 20);
+        for i in 21..=80 {
+            *w.write_slot_mut() = i;
+            w.publish();
+            assert_eq!(*r.current(), 20);
+        }
+        assert_eq!(*r.latest(), 80);
+        assert_eq!(*r.current(), 80);
     }
 }

@@ -3,9 +3,9 @@
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
-    RdgUsage as Access, RenderBlackboard, RenderContext, RenderOptions, RenderSystem, SkySpecular,
-    SpecularSignal, SurfaceMode,
+    DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
+    RdgUsage as Access, ReflectionCache, RenderBlackboard, RenderContext, RenderRequests,
+    RenderSystem, SkySpecular, SpecularSignal, SurfaceMode,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -39,16 +39,22 @@ pub enum Reflections {
     Trace,
     Composite,
 }
+impl Reflections {
+    fn trace_surfaces(&self, mode: SurfaceMode) -> bool {
+        matches!(self, Self::Trace) && mode == SurfaceMode::Hybrid
+    }
+}
 impl RenderSystem for Reflections {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.reflections != SurfaceMode::Off
     }
-    fn uses_surface_queries(
-        &self,
-        options: &RenderOptions,
-        _scene: &engine_render_core::GpuSceneCache,
-    ) -> bool {
-        matches!(self, Self::Trace) && options.reflections == SurfaceMode::Hybrid
+    fn request_resources(&self, r: &mut RenderRequests<'_>) {
+        if self.trace_surfaces(r.config.options.reflections)
+            && r.surface_queries()
+            && r.config.options.reflection_cache == ReflectionCache::Request
+        {
+            r.lighting_cache(r.config.options.radiance_cache);
+        }
     }
     fn record(
         &self,
@@ -58,7 +64,7 @@ impl RenderSystem for Reflections {
     ) -> Result<()> {
         let scene = &env.gpu_scene;
         let targets = &scene.targets;
-        let frame = &scene.frame_bufs[env.frame_slot];
+        let frame = env.frame_buffers();
         let (w, h) = (targets.width, targets.height);
         let paths = if matches!(self, Self::Trace) && env.config.options.restir.reflection {
             Some(env.sparse_history(
@@ -91,18 +97,25 @@ impl RenderSystem for Reflections {
             .get_custom::<SkySpecular>()
             .context("lighting provider must publish its SkySpecular term")?
             .0;
-        let tlas = if self.uses_surface_queries(&env.config.options, scene) {
+        let tlas = if self.trace_surfaces(env.config.options.reflections) {
             scene.rays.surface()
         } else {
             0
         };
-        let cache = bb.get_custom::<engine_render_core::LightingCacheFrame>();
-        let directional = bb
-            .get_custom::<engine_render_core::DirectionalCache>()
-            .map(|f| f.0);
+        let (cache, directional) =
+            if tlas != 0 && env.config.options.reflection_cache != ReflectionCache::Off {
+                (
+                    bb.get_custom::<engine_render_core::LightingCacheFrame>()
+                        .map(|f| f.cache),
+                    bb.get_custom::<engine_render_core::DirectionalCache>()
+                        .map(|f| f.0),
+                )
+            } else {
+                (None, None)
+            };
         let pc = Push {
             directional: directional.map_or(0, |b| b.address),
-            cache: cache.map_or(0, |c| c.cache.address),
+            cache: cache.map_or(0, |c| c.address),
             camera: frame.camera_buf.device_address,
             visibility: targets.vis64_buf.device_address,
             environment: env_specular.address,
@@ -127,10 +140,10 @@ impl RenderSystem for Reflections {
             current: paths.map_or(0, |p| p.current.address),
         };
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
-        let push_constants = bytemuck::bytes_of(&pc).to_vec();
         let mut images = vec![Image::all(bb.resolved_lighting, Access::ShaderSampledRead)];
         let mut buffers = vec![(env_specular.id, Buffer::ComputeStorageRead)];
-        let (name, cmd) = match self {
+        let pipes = &scene.pipelines;
+        let (name, pipeline) = match self {
             Self::Trace => {
                 env.read_clouds(bb, &mut images);
                 if let Some(paths) = paths {
@@ -154,76 +167,38 @@ impl RenderSystem for Reflections {
                 for buffer in [&targets.vis64_buf, &targets.surface_buf] {
                     buffers.push((rdg.track_buffer(buffer.handle), Buffer::ComputeStorageRead));
                 }
-                if tlas != 0 && (cache.is_some() || directional.is_some()) {
-                    if let Some(cache) = cache {
-                        buffers.push((cache.cache.id, Buffer::ComputeStorageRead));
-                    }
-                    if let Some(b) = directional {
-                        buffers.push((b.id, Buffer::ComputeStorageRead));
-                    }
+                for b in [cache, directional].into_iter().flatten() {
+                    buffers.push((b.id, Buffer::ComputeStorageRead));
                 }
-                if paths.is_some() || (tlas != 0 && (cache.is_some() || directional.is_some())) {
+                if paths.is_some() || cache.is_some() || directional.is_some() {
                     buffers.push((
                         rdg.track_buffer(frame.feedback_buf.handle),
                         Buffer::ComputeStorageReadWrite,
                     ));
                 }
                 if tlas != 0 {
-                    scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
-
-                    (
-                        if paths.is_some() {
-                            "ResampledHybridReflections"
-                        } else {
-                            "HybridReflections"
-                        },
-                        GpuCommand::RayQuery {
-                            pipeline: if paths.is_some() {
-                                scene.pipelines.resampled_reflections_rt
-                            } else {
-                                scene.pipelines.reflections_rt
-                            },
-                            push_constants,
-                            groups,
-                        },
-                    )
+                    env.secondary_reads(rdg, &mut buffers);
                 } else {
                     buffers.push((
                         rdg.track_buffer(scene.material_table_buf.handle),
                         Buffer::ComputeStorageRead,
                     ));
-                    (
-                        if paths.is_some() {
-                            "ResampledScreenReflections"
-                        } else {
-                            "ScreenReflections"
-                        },
-                        GpuCommand::Compute {
-                            pipeline: if paths.is_some() {
-                                scene.pipelines.resampled_reflections
-                            } else {
-                                scene.pipelines.reflections
-                            },
-                            push_constants,
-                            groups,
-                        },
-                    )
+                }
+                match (tlas != 0, paths.is_some()) {
+                    (true, true) => ("ResampledHybridReflections", pipes.resampled_reflections_rt),
+                    (true, false) => ("HybridReflections", pipes.reflections_rt),
+                    (false, true) => ("ResampledScreenReflections", pipes.resampled_reflections),
+                    (false, false) => ("ScreenReflections", pipes.reflections),
                 }
             }
             Self::Composite => {
                 buffers.push((signal.id, Buffer::ComputeStorageRead));
                 images.push(Image::all(bb.reflections, Access::ComputeStorageWrite));
                 std::mem::swap(&mut bb.resolved_lighting, &mut bb.reflections);
-                (
-                    "ReflectionComposite",
-                    GpuCommand::Compute {
-                        pipeline: scene.pipelines.reflections_composite,
-                        push_constants,
-                        groups,
-                    },
-                )
+                ("ReflectionComposite", pipes.reflections_composite)
             }
         };
+        let cmd = DispatchSize::Groups(groups).command(pipeline, &pc, tlas != 0);
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         Ok(())
     }

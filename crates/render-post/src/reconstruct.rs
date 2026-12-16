@@ -8,7 +8,6 @@ use engine_render_core::{
     RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext, RenderSystem, SpecularSignal,
     reconstruction::{RayGuides, ReconstructionFrame, ReconstructionMode},
 };
-use engine_rhi_vulkan::commands::ExternalDispatch;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -67,7 +66,7 @@ impl RenderSystem for ReconstructionGuides {
             Buffer::ComputeStorageRead,
         )];
         let mut pc = GuidePush {
-            camera: gpu.frame_bufs[env.frame_slot].camera_buf.device_address,
+            camera: env.frame_buffers().camera_buf.device_address,
             visibility: t.vis64_buf.device_address,
             reflections: 0,
             indirect: 0,
@@ -112,11 +111,11 @@ impl RenderSystem for ReconstructionGuides {
             RdgQueue::Graphics,
             images,
             buffers,
-            GpuCommand::Compute {
-                pipeline: gpu.pipelines.reconstruction_guides,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [t.width.div_ceil(8), t.height.div_ceil(8), 1],
-            },
+            GpuCommand::compute(
+                gpu.pipelines.reconstruction_guides,
+                &pc,
+                [t.width.div_ceil(8), t.height.div_ceil(8), 1],
+            ),
             false,
         );
         bb.insert_custom(Inputs {
@@ -144,16 +143,11 @@ pub(super) fn resolve(
     ];
     let groups = [pc.width.div_ceil(8), pc.height.div_ceil(8), 1];
     let fallback_pipeline = gpu.pipelines.post_taa_aces;
-    let fallback_push = bytemuck::bytes_of(&pc).to_vec();
     if env.config.options.reconstruction.mode == ReconstructionMode::Native {
         rdg.add_image_system(
             "SpatialResolve",
             images,
-            GpuCommand::Compute {
-                pipeline: fallback_pipeline,
-                push_constants: fallback_push,
-                groups,
-            },
+            GpuCommand::compute(fallback_pipeline, &pc, groups),
             false,
         );
         return Ok(());
@@ -205,16 +199,12 @@ pub(super) fn resolve(
         },
         reset: gpu.reset_reconstruction,
     };
-    rdg.add_image_system(
-        resolve.name().context("missing reconstruction provider")?,
-        images,
-        GpuCommand::External(ExternalDispatch {
-            kernel: resolve.kernel(frame)?,
-            fallback_pipeline,
-            fallback_push,
-            groups,
-        }),
-        false,
-    );
+    let (name, command) = resolve.dispatch(
+        frame,
+        fallback_pipeline,
+        bytemuck::bytes_of(&pc).to_vec(),
+        groups,
+    )?;
+    rdg.add_image_system(name, images, command, false);
     Ok(())
 }

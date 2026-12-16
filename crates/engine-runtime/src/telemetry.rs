@@ -130,7 +130,8 @@ pub struct TelemetrySnapshot {
     pub scene_hints: Option<[&'static str; 3]>,
     pub scene_status: Option<&'static str>,
     pub camera_fly_speed: f32,
-    pub chunks: Vec<ChunkSummaryItem>,
+    /// Immutable grid sorted by (z, x). Frames and the UI share it until refresh.
+    pub chunks: std::sync::Arc<[ChunkSummaryItem]>,
     pub inspected_chunk: Option<ChunkInspectorSnapshot>,
     pub selected_entity: Option<EntityId>,
     pub selected_details: Vec<String>,

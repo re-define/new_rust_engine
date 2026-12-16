@@ -31,14 +31,16 @@
 
 [固定镜头测试](../../apps/citadel-studio/src/capture/tests.rs)使用 642×362 和 0 名 NPC，停用粒子、TAA 和抖动。每组预热后比较连续 15 帧对的每通道绝对差。另有[受控光照测试](../../apps/citadel-studio/src/capture/tests/optics.rs)，可分离可见性、离屏发光体、反射物移动与曝光。测试均值不会显示稀疏坏点的位置，应同时查看高分位和图像。
 
+[信号约定](../../crates/engine-render-core/src/signals.rs)定义可选导引图和历史对。需要读两帧时，`PixelHistory::read_pair` 只为有效的上一帧登记读访问，首次使用的旧地址为零。向本帧输出历史的工作另行声明写入。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
+| 直接依赖 | [engine-render-core](engine-render-core.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[lib.rs](../../crates/render-denoise/src/lib.rs)
+[schedule.rs](../../crates/render-denoise/src/schedule.rs) · [temporal.rs](../../crates/render-denoise/src/temporal.rs) · [lib.rs](../../crates/render-denoise/src/lib.rs)
 
 ## 排查和验证
 

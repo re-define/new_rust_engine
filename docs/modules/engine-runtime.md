@@ -63,6 +63,12 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 `EngineRuntime::frame_time()` 记录本帧计划。`SceneQueries::stamp()` 记录本帧查询步计划，`PhysicsFeedback::stamp()` 记录已领取的模拟结果。低帧率时不要用渲染帧序号代替实际物理步数。详见[帧时间与模拟步](../architecture.md#帧时间与模拟步)。
 
+## 组装与检查器
+
+[默认渲染工厂](../../crates/engine-runtime/src/render_systems.rs)组合功能包，声明临时显存的交接点，然后保存已有数据流。各节点的读写清单跟实现放在同一包。扩展示例和依赖统计见[模块边界](../module-boundaries.md)。
+
+[检查器](../../crates/engine-runtime/src/runtime/inspection.rs)负责消费命令、生成选中对象详情并发布遥测。仅传入桥接端时执行发布和帧时平滑。分区摘要首次、每四帧或区块装卸时刷新。其余帧共享同一份不可变数组，详细列表仍按请求生成。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
@@ -70,7 +76,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
 | 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-ui](engine-ui.md)、[scene-afterlight](scene-afterlight.md) |
 
-[scene.rs](../../crates/engine-runtime/src/scene.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [runtime/graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) · [runtime/frame.rs](../../crates/engine-runtime/src/runtime/frame.rs) · [runtime/movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) · [runtime/animation.rs](../../crates/engine-runtime/src/runtime/animation.rs) · [runtime/physics.rs](../../crates/engine-runtime/src/runtime/physics.rs) · [simulation.rs](../../crates/engine-runtime/src/simulation.rs) · [simulation/agents.rs](../../crates/engine-runtime/src/simulation/agents.rs) · [simulation/bodies.rs](../../crates/engine-runtime/src/simulation/bodies.rs) · [physical.rs](../../crates/engine-runtime/src/physical.rs) · [render_systems.rs](../../crates/engine-runtime/src/render_systems.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) · [camera.rs](../../crates/engine-runtime/src/camera.rs) · [telemetry.rs](../../crates/engine-runtime/src/telemetry.rs)
+[scene.rs](../../crates/engine-runtime/src/scene.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [runtime/inspection.rs](../../crates/engine-runtime/src/runtime/inspection.rs) · [runtime/graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) · [runtime/frame.rs](../../crates/engine-runtime/src/runtime/frame.rs) · [runtime/movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) · [runtime/animation.rs](../../crates/engine-runtime/src/runtime/animation.rs) · [runtime/physics.rs](../../crates/engine-runtime/src/runtime/physics.rs) · [simulation.rs](../../crates/engine-runtime/src/simulation.rs) · [simulation/agents.rs](../../crates/engine-runtime/src/simulation/agents.rs) · [simulation/bodies.rs](../../crates/engine-runtime/src/simulation/bodies.rs) · [physical.rs](../../crates/engine-runtime/src/physical.rs) · [render_systems.rs](../../crates/engine-runtime/src/render_systems.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) · [camera.rs](../../crates/engine-runtime/src/camera.rs) · [telemetry.rs](../../crates/engine-runtime/src/telemetry.rs)
 
 ## 排查和验证
 

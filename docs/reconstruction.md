@@ -64,7 +64,7 @@ $city = @("--scene","afterlight","--width","1920","--height","1080","--npcs","48
                     LDR、交换链或离屏回读
 ```
 
-逻辑系统用 [RenderSystemGraph](../crates/engine-runtime/src/render_systems.rs) 表达依赖。具体 GPU 工作是 [图像重建系统](../crates/render-post/src/reconstruct.rs) 录制的转换计算和外部命令。`ReconstructionGuides` 依赖材质、速度、反射信号和探针重建结果，必须早于大气合成。原因是 GBuffer 基色与 HDR 复用了内存，延后提取会把已经写入的光照当成材质。只有外部后端才分配引导图。SR 与 DLAA 只需要深度、速度，RR 再加六张图。
+逻辑系统用 [RenderSystemGraph](../crates/engine-render-core/src/systems.rs) 表达依赖。具体 GPU 工作是 [图像重建系统](../crates/render-post/src/reconstruct.rs) 录制的转换计算和外部命令。`ReconstructionGuides` 依赖材质、速度、反射信号和探针重建结果，必须早于大气合成。原因是 GBuffer 基色与 HDR 复用了内存，延后提取会把已经写入的光照当成材质。[默认管线](../crates/engine-runtime/src/render_systems.rs) 用 `GBuffer → Atmosphere` 声明这一组图像的生命周期，后来添加的读取者也受约束。[重建接口](../crates/engine-render-core/src/reconstruction.rs)通过 `dispatch` 一起封装外部求值和原生回退。只有外部后端才分配引导图。SR 与 DLAA 只需要深度、速度，RR 再加六张图。
 
 世界仍以用户镜头、显示视野和时间运行。提取快照时复制相机，把副本宽高改为协商的输入尺寸。原生 TAA 保留既有 8 相位采样，每种外部实现通过 `jitter_phases()` 指定采样周期。NGX 按输入尺寸生成 32 相位 Halton 序列，纯空间算法可返回零。显式零抖动仍为零，方便固定条件测试。主视图材质把两个方向的导数各乘相应的 `input / output`，使小贴图和虚拟贴图按显示像素选择细节。VT 的驻留压力、阴影透明度覆盖、几何裁剪和次级射线锥各自独立。
 

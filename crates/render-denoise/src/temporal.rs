@@ -5,7 +5,8 @@ use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     ComputeBuffer, DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph,
     RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
-    RenderBlackboard, RenderContext, RenderSystem, SpecularSignal, StochasticDirect, SurfaceMode,
+    RenderBlackboard, RenderConfig, RenderContext, RenderRequests, RenderSystem, SpecularSignal,
+    StochasticDirect, SurfaceMode,
 };
 
 #[repr(C)]
@@ -34,20 +35,35 @@ pub enum Temporal {
     Reflection,
 }
 
-impl RenderSystem for Temporal {
-    fn is_enabled(&self, env: &RenderContext) -> bool {
-        let c = env.config;
+impl Temporal {
+    fn enabled(&self, c: &RenderConfig) -> bool {
         c.denoiser() != DenoiseMode::Off
             && match self {
-                Self::Shadow => {
-                    c.shadows_enabled()
-                        && env.snapshot.scene.primary_shadow_light_idx
-                            < env.gpu_scene.active_light_count
-                }
+                Self::Shadow => c.shadows_enabled(),
                 Self::Direct => c.filter_direct_samples(),
                 Self::Reflection => c.options.reflections != SurfaceMode::Off,
             }
     }
+}
+
+impl RenderSystem for Temporal {
+    fn request_resources(&self, r: &mut RenderRequests<'_>) {
+        // A stationary receiver can be shadowed by a moving off-screen caster.
+        if self.enabled(r.config) {
+            match self {
+                Self::Shadow => {}
+                Self::Direct if !r.config.local_shadows_enabled() => r.world_lights(),
+                Self::Direct | Self::Reflection => r.occluder_revisions(),
+            }
+        }
+    }
+
+    fn is_enabled(&self, env: &RenderContext) -> bool {
+        self.enabled(env.config)
+            && (!matches!(self, Self::Shadow)
+                || env.snapshot.scene.primary_shadow_light_idx < env.gpu_scene.active_light_count)
+    }
+
     fn record(
         &self,
         env: &RenderContext,
@@ -55,7 +71,7 @@ impl RenderSystem for Temporal {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let scene = env.gpu_scene;
-        let frame = &scene.frame_bufs[env.frame_slot];
+        let frame = env.frame_buffers();
         let t = &scene.targets;
         let mut images = vec![
             Image::all(bb.motion_vectors, Access::ShaderSampledRead),
@@ -74,11 +90,12 @@ impl RenderSystem for Temporal {
         let mut visibility = [0; 2];
         let mut paths = [0; 2];
         let mut sample_stride = 1;
-        let (pass, names, source, image) = match self {
+        let (pass, pipeline, names, source, image) = match self {
             Self::Shadow => {
                 images.push(Image::all(bb.shadow_mask, Access::ShaderSampledRead));
                 (
                     "TemporalShadow",
+                    scene.pipelines.temporal_shadow,
                     ["ShadowHistoryA", "ShadowHistoryB"],
                     0,
                     rdg.image_info(bb.shadow_mask).sampled_slot,
@@ -95,15 +112,12 @@ impl RenderSystem for Temporal {
                 };
                 sample_stride = spacing;
                 if let Some(tiles) = tiles {
-                    if !tiles.previous.fresh {
-                        buffers.push((tiles.previous.id, Buffer::ComputeStorageRead));
-                    }
-                    buffers.push((tiles.current.id, Buffer::ComputeStorageRead));
-                    visibility = [tiles.previous_address(), tiles.current.address];
+                    visibility = tiles.read_pair(&mut buffers);
                 }
                 buffers.push((samples.id, Buffer::ComputeStorageRead));
                 (
                     "TemporalDirect",
+                    scene.pipelines.temporal_direct,
                     ["DirectHistoryA", "DirectHistoryB"],
                     samples.address,
                     0,
@@ -119,15 +133,12 @@ impl RenderSystem for Temporal {
                     return Ok(());
                 };
                 if let Some(pair) = path_data {
-                    if !pair.previous.fresh {
-                        buffers.push((pair.previous.id, Buffer::ComputeStorageRead));
-                    }
-                    buffers.push((pair.current.id, Buffer::ComputeStorageRead));
-                    paths = [pair.previous_address(), pair.current.address];
+                    paths = pair.read_pair(&mut buffers);
                 }
                 buffers.push((samples.id, Buffer::ComputeStorageRead));
                 (
                     "TemporalReflections",
+                    scene.pipelines.temporal_specular,
                     ["ReflectionHistoryA", "ReflectionHistoryB"],
                     samples.address,
                     0,
@@ -157,11 +168,11 @@ impl RenderSystem for Temporal {
             RdgQueue::Graphics,
             images,
             buffers,
-            GpuCommand::Compute {
-                pipeline: scene.pipelines.temporal[*self as usize],
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [t.width.div_ceil(8), t.height.div_ceil(8), 1],
-            },
+            GpuCommand::compute(
+                pipeline,
+                &pc,
+                [t.width.div_ceil(8), t.height.div_ceil(8), 1],
+            ),
             false,
         );
         match self {
@@ -200,7 +211,7 @@ impl RenderSystem for SpatialDirect {
         let scene = env.gpu_scene;
         let t = &scene.targets;
         let pc = Push {
-            camera: scene.frame_bufs[env.frame_slot].camera_buf.device_address,
+            camera: env.frame_buffers().camera_buf.device_address,
             vis: t.vis64_buf.device_address,
             source: samples.address,
             current: record.address,
@@ -218,11 +229,11 @@ impl RenderSystem for SpatialDirect {
                 (samples.id, Buffer::ComputeStorageRead),
                 (visibility, Buffer::ComputeStorageRead),
             ],
-            GpuCommand::Compute {
-                pipeline: scene.pipelines.spatial_direct,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [t.width.div_ceil(8), t.height.div_ceil(8), 1],
-            },
+            GpuCommand::compute(
+                scene.pipelines.spatial_direct,
+                &pc,
+                [t.width.div_ceil(8), t.height.div_ceil(8), 1],
+            ),
             false,
         );
         Ok(())

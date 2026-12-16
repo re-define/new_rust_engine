@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
     CloudMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightGuideMode, LocalShadows,
-    ParticleMode, PcgMode, RadianceMode, RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
+    ParticleMode, PcgMode, RadianceMode, ReflectionCache, RenderOptions, SecondaryRays, ShadowMode,
+    SurfaceMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -14,7 +15,7 @@ pub(super) const HELP: &str =
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
   [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|mega-full|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
-  [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
+  [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|directional|off] [--reflection-cache shared|request|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--restir off|di|gi|reflection|all]      comma-separated independent reuse paths
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
@@ -310,12 +311,23 @@ impl Options {
                             }
                         }
                         "--radiance-cache" => {
-                            opts.render.radiance_cache =
+                            opts.render.radiance_cache = match value::<String>(&mut args, &flag)?
+                                .as_str()
+                            {
+                                "auto" => RadianceMode::Auto,
+                                "world" => RadianceMode::World,
+                                "directional" => RadianceMode::Directional,
+                                "off" => RadianceMode::Off,
+                                _ => bail!("--radiance-cache expects auto|world|directional|off"),
+                            }
+                        }
+                        "--reflection-cache" => {
+                            opts.render.reflection_cache =
                                 match value::<String>(&mut args, &flag)?.as_str() {
-                                    "auto" => RadianceMode::Auto,
-                                    "world" => RadianceMode::World,
-                                    "off" => RadianceMode::Off,
-                                    _ => bail!("--radiance-cache expects auto|world|off"),
+                                    "shared" => ReflectionCache::Shared,
+                                    "request" => ReflectionCache::Request,
+                                    "off" => ReflectionCache::Off,
+                                    _ => bail!("--reflection-cache expects shared|request|off"),
                                 }
                         }
                         "--reflections" | "--transmission" => {
@@ -752,6 +764,11 @@ mod tests {
             parse("--radiance-cache off")?.render.radiance_cache,
             RadianceMode::Off
         );
+        let separated = parse("--radiance-cache directional --reflection-cache request")?.render;
+        assert_eq!(separated.radiance_cache, RadianceMode::Directional);
+        assert_eq!(separated.reflection_cache, ReflectionCache::Request);
+        assert_eq!(defaults.reflection_cache, ReflectionCache::Shared);
+        assert!(parse("--reflection-cache auto").is_err());
         assert!(parse("--radiance-cache local").is_err());
         assert_eq!(
             parse("--reflections off")?.render.reflections,
@@ -764,12 +781,7 @@ mod tests {
             opts.render,
             RenderOptions {
                 shadow: ShadowMode::Vsm,
-                rays: SecondaryRays::Auto,
-                local_shadows: LocalShadows::Auto,
                 direct: DirectMode::Clustered,
-                light_guide: Default::default(),
-                restir: Default::default(),
-                reconstruction: Default::default(),
                 indirect: IndirectMode::Ibl,
                 pcg: PcgMode::Off,
                 particles: ParticleMode::Snow,
@@ -777,10 +789,7 @@ mod tests {
                 transmission: SurfaceMode::Off,
                 clouds: CloudMode::Scene,
                 fog: FogMode::Scene,
-                radiance_cache: RadianceMode::Auto,
-                denoise: Default::default(),
-                ray_wind: Default::default(),
-                exposure: Default::default(),
+                ..Default::default()
             }
         );
         Ok(())

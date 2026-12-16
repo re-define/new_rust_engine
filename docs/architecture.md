@@ -1,6 +1,6 @@
 # 引擎架构与一帧的生命周期
 
-[首页](../README.md) · [24 个包的运行手册](modules.md) · [按问题排查](operations.md) · [性能与改进计划](engineering-review.md)
+[首页](../README.md) · [22 个包的运行手册](modules.md) · [模块边界实测](module-boundaries.md) · [按问题排查](operations.md) · [性能与改进计划](engineering-review.md)
 
 一名 NPC 走过桥面时，位置由 Mover 计算，碰撞来自当前查询树和最近一次交付的动态位姿，动画根据这次移动选择姿态。World 把显示变换和前后两份骨骼数据交给渲染线程。渲染线程从这些数据准备可见性、阴影和运动向量，最后由 RHI 提交给 GPU。要定位角色抖动，第一步是确认从哪一次交接开始，数据偏离了预期。
 
@@ -37,7 +37,7 @@
 
 ## 启动与退出
 
-1. [应用入口](../apps/citadel-studio/src/main.rs)选择窗口或离屏模式。[packages.rs](../apps/citadel-studio/src/packages.rs) 的 `catalog` 注册三个内置构建器。简单名字在场景目录解析，显式传入的目录或清单可以在工作区之外。`--list-scenes` 可先验证清单发现。
+1. [应用入口](../apps/citadel-studio/src/main.rs)选择窗口或离屏模式。[packages.rs](../apps/citadel-studio/src/packages.rs) 的 `catalog` 通过 `scene_afterlight::register` 注册内置场景构建器。简单名字在场景目录解析，显式传入的目录或清单可以在工作区之外。`--list-scenes` 可先验证清单发现。
 2. [SceneRegistry](../crates/engine-runtime/src/scene.rs) 按 `builder` 关联已编译的构建函数，检查清单版本、镜头、流送配置与外部分区。新 JSON 可复用已有构建器。增加新的 Rust 构建器需要链接并注册场景包。
 3. `ScenePackage::load` 把清单中的流送策略写入配置，用传入的创建函数构造运行时。交互模式需要表面和交换链，离屏模式仍需 Vulkan 设备。`EngineConfig.pipeline` 提供渲染系统图工厂，渲染线程初始化时验证系统图。
 4. 构建器借用 `SceneBuilder` 创建资源、角色、活动中心、动画映射和场景系统。`publish_cells` 提交内存编排。有 `render_blocks` 时改为安装打包目录与清单中的 `.wcell`。外部文件按坐标覆盖同格内存来源。打包保存初始数据，速度、接触和动画相位仍由运行时管理。
@@ -128,7 +128,7 @@ flowchart TD
 
 1. [渲染线程](../crates/engine-runtime/src/render_thread.rs) 收到快照。游戏到渲染的请求和回复通道容量各为 1。普通帧先收上一份回复再发送当前快照，因此 UI 里的 RT 数据可以落后于 GT。`readback_rgba` 还需要等当前像素，`capture_graph` 等当前渲染回复。
 2. 帧槽按 `time.frame_id % MAX_FRAMES_IN_FLIGHT` 选择，当前有两个。渲染线程先等该槽上次提交的时间线，再使用它的反馈、命令池和上传资源。`GPU slot-wait` 高时检查 GPU 工作和队列等待，不能直接归因给 CPU 录制。
-3. [RenderSystemGraph](../crates/engine-render-core/src/systems.rs) 先处理资产修订、表面与几何绑定、灯光、实例、蒙皮和页请求。[默认算法装配](../crates/engine-runtime/src/render_systems.rs)根据配置和能力选择工作，再把访问声明和执行内容交给 GPU 图。
+3. [RenderSystemGraph](../crates/engine-render-core/src/systems.rs) 先处理资产修订、表面与几何绑定、灯光、实例、蒙皮和页请求。[默认算法装配](../crates/engine-runtime/src/render_systems.rs)组合每个包提供的节点并固定已有数据流。各节点按需申请主光、局部光可见性、表面查询及世界灯网格，再把具体资源访问和执行命令交给 GPU 图。
 4. GPU 图按最终输出反向保留工作，分析图像子资源、缓冲和加速结构的使用顺序，安排屏障、可复用的临时资源以及跨队列信号。渲染系统可能跳过，也可能展开到多个 GPU 工作，例如每级 Hi-Z。系统数、GPU 工作数和提交数应分别统计。
 5. [RHI](modules/engine-rhi-vulkan.md) 接收 `RhiFramePacket` 并提交。上传还可在独立传输队列上出现。图中的队列分配、实际设备队列族和 CSV 中的时间戳共同说明执行情况。下一次使用相同帧槽时才能安全回收对应的临时资源。
 

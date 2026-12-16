@@ -9,8 +9,8 @@ pub mod layered;
 pub mod modes;
 pub mod mover;
 mod traversal;
-pub use traversal::{TraversalKind, TraversalMotion, TraversalPath, TraversalProbe};
 
+pub use engine_core::motion::{TraversalKind, TraversalMotion, TraversalPath, TraversalProbe};
 pub use layered::{DashMove, KnockbackMove, LayeredMove, MixMode};
 pub use modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
 pub use mover::{

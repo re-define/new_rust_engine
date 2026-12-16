@@ -37,7 +37,7 @@ pub struct RayScene {
     epoch: u64,
     touched: HashMap<AssetId, u64>,
     tlas: u64,
-    demand: crate::context::RayDemand,
+    demand: crate::config::RayDemand,
     pub bindings: u64,
     pub cutouts: u64,
     reads: Vec<vk::Buffer>,
@@ -89,7 +89,7 @@ impl RayScene {
     pub fn surface(&self) -> u64 {
         if self.demand.surface { self.tlas } else { 0 }
     }
-    pub(crate) fn reset(&mut self, demand: crate::context::RayDemand) {
+    pub(crate) fn reset(&mut self, demand: crate::config::RayDemand) {
         self.demand = demand;
         self.reads.clear();
         self.wind_stats = [0; 4];
@@ -653,11 +653,11 @@ impl SkinnedBatch {
             RdgQueue::Graphics,
             vec![],
             vec![(out, RdgBufferUsage::ComputeStorageWrite)],
-            GpuCommand::Compute {
+            GpuCommand::compute(
                 pipeline,
-                push_constants: bytemuck::cast_slice(&pc).to_vec(),
-                groups: [groups.min(65535), groups.div_ceil(65535), 1],
-            },
+                &pc,
+                [groups.min(65535), groups.div_ceil(65535), 1],
+            ),
             false,
         );
         let names = if wind {

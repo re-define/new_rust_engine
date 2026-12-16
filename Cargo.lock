@@ -1386,7 +1386,6 @@ name = "engine-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ash",
  "crossbeam-channel",
  "engine-assets",
  "engine-core",
@@ -4207,7 +4206,6 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-render-core",
- "engine-rhi-vulkan",
 ]
 
 [[package]]
@@ -4217,7 +4215,6 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-render-core",
- "engine-rhi-vulkan",
 ]
 
 [[package]]
@@ -4238,7 +4235,6 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-render-core",
- "engine-rhi-vulkan",
 ]
 
 [[package]]
@@ -4249,7 +4245,6 @@ dependencies = [
  "bytemuck",
  "engine-assets",
  "engine-render-core",
- "engine-rhi-vulkan",
 ]
 
 [[package]]
@@ -4270,7 +4265,6 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-render-core",
- "engine-rhi-vulkan",
 ]
 
 [[package]]

@@ -6,6 +6,8 @@
 
 每名 NPC 持有一个 `MoverComponent`。场景提供 `MoverInputCmd`、速度配置和可选分层移动。控制器使用本固定步的只读查询视图计算脚底位置，物理世界接收胶囊中心的运动学目标。
 
+Mover 实现探测和准入判断。它通过 [`TraversalMotion`](../../crates/engine-core/src/motion.rs) 调用角色提供的动作库。即使动作库找到了匹配片段，路径检验仍可拒绝它。原有的 `engine_mover::TraversalPath` 等导入路径继续可用。
+
 ## 执行顺序
 
 1. 运行时先判断模拟范围和支撑分区是否就绪。行为根据上一帧位置、速度和接触给出意图，移动系统按 [`StepPlan`](../engine-time.md) 的步号推进，可从 `last_step_id()` 查看最近一次实际积分。瞬移重置不连续的移动和显示历史。
@@ -37,9 +39,9 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-physics](engine-physics.md) |
-| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[scene-afterlight](scene-afterlight.md)、[citadel-studio](citadel-studio.md)（仅测试） |
+| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)（仅测试）、[scene-afterlight](scene-afterlight.md)、[citadel-studio](citadel-studio.md)（仅测试） |
 
-[mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs)
+[traversal.rs](../../crates/engine-mover/src/traversal.rs) · [mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs)
 
 ## 排查和验证
 

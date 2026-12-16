@@ -8,7 +8,7 @@ use crate::{
     AnimState, CompactPose, FootIkTrait, PoseStage, TraitStack, UafEvalContext, UafInstance,
     UpperBodyOverlayTrait, graph::TraversalSample, traits::sample_pose,
 };
-use engine_mover::RootMotionDelta;
+use engine_core::motion::RootMotionDelta;
 pub use registry::{PoseTrait, TraitRegistry, TraitUpdate};
 use serde::Deserialize;
 use std::{ops::Range, sync::Arc};

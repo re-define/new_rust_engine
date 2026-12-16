@@ -2,7 +2,7 @@
 use anyhow::Result;
 use engine_render_core::{
     ComputeBuffer, GpuCommand, GpuSystemGraph, LightGuideMode, RdgBufferUsage, RdgQueue,
-    RenderBlackboard, RenderContext, RenderSystem, layout::draw_flags::GUIDE_CELLS,
+    RenderBlackboard, RenderConfig, RenderContext, RenderSystem, layout::draw_flags::GUIDE_CELLS,
 };
 
 /// Independent of the indirect surface and directional caches. The producer
@@ -16,16 +16,16 @@ pub enum LightGuide {
     Prepare,
     Commit,
 }
-pub(crate) fn uses_light_guide(env: &RenderContext) -> bool {
-    let options = env.config.options;
+pub(crate) fn uses_light_guide(config: &RenderConfig) -> bool {
+    let options = config.options;
     options.direct.sampled()
         && options.light_guide != LightGuideMode::Off
-        && env.config.local_shadows_enabled()
+        && config.local_shadows_enabled()
 }
 
 impl RenderSystem for LightGuide {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        uses_light_guide(env)
+        uses_light_guide(env.config)
             && env.config.options.light_guide == LightGuideMode::World
             && env.gpu_scene.rays.local() != 0
     }
@@ -57,11 +57,11 @@ impl RenderSystem for LightGuide {
                     RdgQueue::Graphics,
                     vec![],
                     vec![(table.id, RdgBufferUsage::ComputeStorageReadWrite)],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.commit_light_guide,
-                        push_constants: bytemuck::cast_slice(&push).to_vec(),
-                        groups: [GUIDE_CELLS.div_ceil(64), 1, 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.commit_light_guide,
+                        &push,
+                        [GUIDE_CELLS.div_ceil(64), 1, 1],
+                    ),
                     false,
                 );
                 rdg.mark_external_buffer_output(table.id);

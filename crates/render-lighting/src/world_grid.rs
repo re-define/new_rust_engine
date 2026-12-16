@@ -1,28 +1,15 @@
 //! World-space candidates and the local revisions used by lighting histories.
 use anyhow::Result;
 use engine_render_core::{
-    DenoiseMode, GpuCommand, GpuSystemGraph, IndirectMode, RdgBufferUsage, RdgQueue,
-    RenderBlackboard, RenderContext, RenderSystem, SurfaceMode,
+    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderBlackboard, RenderContext,
+    RenderSystem, WorldGridDemand,
 };
-
-// An occluder can move off screen while the receiver has zero motion.
-// Direct and reflected histories need this information even with IBL and
-// screen-only light proposals. Include every revision consumer here.
-fn needs_occluders(env: &RenderContext) -> bool {
-    let config = env.config;
-    config.options.indirect == IndirectMode::Gi12
-        || crate::light_guide::uses_light_guide(env)
-        || (config.filter_direct_samples() && config.local_shadows_enabled())
-        || (config.denoiser() != DenoiseMode::Off && config.options.reflections != SurfaceMode::Off)
-}
 
 /// View-frustum froxels cannot supply lights for a hit behind the eye.
 pub struct WorldLightGrid;
 impl RenderSystem for WorldLightGrid {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.gpu_scene.rays.surface() != 0
-            || needs_occluders(env)
-            || env.config.filter_direct_samples()
+        env.gpu_scene.rays.surface() != 0 || env.lighting.grid != WorldGridDemand::None
     }
     fn record(
         &self,
@@ -30,7 +17,7 @@ impl RenderSystem for WorldLightGrid {
         rdg: &mut GpuSystemGraph,
         _bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
+        let fb = env.frame_buffers();
         let cam_bda = fb.camera_buf.device_address;
         let grid = rdg.track_buffer(fb.world_light_grid.handle);
         rdg.fill_buffer("WorldLightGridReset", grid, 0);
@@ -46,11 +33,11 @@ impl RenderSystem for WorldLightGrid {
                     (lights, RdgBufferUsage::ComputeStorageRead),
                     (grid, RdgBufferUsage::ComputeStorageReadWrite),
                 ],
-                GpuCommand::Compute {
-                    pipeline: env.gpu_scene.pipelines.world_light_grid,
-                    push_constants: bytemuck::cast_slice(&push).to_vec(),
-                    groups: [count, 1, 1],
-                },
+                GpuCommand::compute(
+                    env.gpu_scene.pipelines.world_light_grid,
+                    &push,
+                    [count, 1, 1],
+                ),
                 false,
             );
         }
@@ -63,7 +50,7 @@ impl RenderSystem for WorldLightGrid {
 pub struct WorldOccluders;
 impl RenderSystem for WorldOccluders {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        needs_occluders(env)
+        env.lighting.grid == WorldGridDemand::LightsAndOccluders
     }
     fn record(
         &self,
@@ -76,7 +63,7 @@ impl RenderSystem for WorldOccluders {
         if count == 0 {
             return Ok(());
         }
-        let fb = &scene.frame_bufs[env.frame_slot];
+        let fb = env.frame_buffers();
         let grid = rdg.track_buffer(fb.world_light_grid.handle);
         let instances = rdg.track_buffer(scene.instances_gpu_buf.handle);
         let push = [
@@ -92,11 +79,11 @@ impl RenderSystem for WorldOccluders {
                 (instances, RdgBufferUsage::ComputeStorageRead),
                 (grid, RdgBufferUsage::ComputeStorageReadWrite),
             ],
-            GpuCommand::Compute {
-                pipeline: scene.pipelines.world_occluders,
-                push_constants: bytemuck::cast_slice(&push).to_vec(),
-                groups: [count.div_ceil(64), 1, 1],
-            },
+            GpuCommand::compute(
+                scene.pipelines.world_occluders,
+                &push,
+                [count.div_ceil(64), 1, 1],
+            ),
             false,
         );
         use engine_render_core::layout::draw_flags::{WORLD_LIGHT_XZ as XZ, WORLD_LIGHT_Y as Y};
@@ -112,11 +99,11 @@ impl RenderSystem for WorldOccluders {
                 RdgQueue::Graphics,
                 vec![],
                 vec![(grid, RdgBufferUsage::ComputeStorageReadWrite)],
-                GpuCommand::Compute {
-                    pipeline: scene.pipelines.occlusion_scan,
-                    push_constants: bytemuck::cast_slice(&scan).to_vec(),
-                    groups: [dims[(axis + 1) % 3], dims[(axis + 2) % 3], 1],
-                },
+                GpuCommand::compute(
+                    scene.pipelines.occlusion_scan,
+                    &scan,
+                    [dims[(axis + 1) % 3], dims[(axis + 2) % 3], 1],
+                ),
                 false,
             );
         }

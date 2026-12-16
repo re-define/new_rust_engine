@@ -2,8 +2,8 @@
 use super::{CompactPose, TraitStack, UafEvalContext, UafInstance};
 use crate::{AnimState, PoseStage, SkeletonBankBinding, program::EvaluationVm};
 use engine_assets::SkeletonAsset;
+use engine_core::motion::RootMotionDelta;
 use engine_jobs::WorkerPool;
-use engine_mover::RootMotionDelta;
 use glam::Mat4;
 use std::cell::RefCell;
 

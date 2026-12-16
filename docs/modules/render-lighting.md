@@ -4,7 +4,7 @@
 
 ## 输入与输出
 
-`SkyLut`、`Gtao`、`LightGrid`、`WorldLightGrid`、`WorldOccluders`、`DirectLighting`、`LightingCache`、`RadianceCache` 和 `Gi12` 分别注册到 [Render ECS](../../crates/engine-runtime/src/render_systems.rs)。输入包括颜色、法线、材质槽与切线、运动、阴影和相机。输出包括直接光、间接光、可替换的环境镜面项、随机局部光分量、屏幕探针、世界表面缓存和方向缓存。
+`SkyLut`、`Gtao`、`LightGrid`、`WorldLightGrid`、`WorldOccluders`、`DirectLighting`、`LightingCache`、`RadianceCache` 和 `Gi12` 通过[本包调度表](../../crates/render-lighting/src/schedule.rs)注册到 Render ECS。输入包括颜色、法线、材质槽与切线、运动、阴影和相机。输出包括直接光、间接光、可替换的环境镜面项、随机局部光分量、屏幕探针、世界表面缓存和方向缓存。
 
 ## 执行顺序
 
@@ -32,9 +32,11 @@
 
 天空分为 `SkyTransmittance`、`SkyMultiScatter`、`SkyView`、`SkyAerial`、`SkyIrradiance` 和 `SkyPrefilter`。`GtaoSample`、`GtaoBilateral`、`LightGrid`、`MegaLightsGenerate`、`MegaLightsVisibility` 和 `DirectLighting` 有独立声明。仅更换直接光可用[替换示例](../system-graphs.md#扩展渲染图)。
 
-`GiPrepare` 准备 `GiResources`。间接调度由 `GpuCommand::RayQueryIndirect` 声明参数缓冲和加速结构读，屏幕模式用 `ComputeIndirect`。`GiFilter1`、`GiFilter2` 可跳过，`GiResolve` 仍会从积分后的探针重建。`--gi ibl` 跳过探针和两层缓存。
+`GiPrepare` 准备 `GiResources`。通过 `DispatchSize::indirect` 指定参数缓冲，`reads_tlas` 独立声明加速结构读。`GiFilter1`、`GiFilter2` 可跳过，`GiResolve` 仍会从积分后的探针重建。`--gi ibl` 跳过漫反射探针。默认反射只读已有缓存，`--reflection-cache request` 可单独申请缓存。
 
 [表面缓存](../../crates/render-lighting/src/cache.rs)只向消费者发布 `LightingCacheFrame`。[方向缓存](../../crates/render-lighting/src/radiance.rs)独立发布 `DirectionalCache`。未注册、关闭或缺少能力时，相应地址为零，当前帧的表面着色仍然可用。不要把点灯提示、表面辐射度、空间探针和像素历史当成同一种记录。详见[逐阶段说明、源代码对照和实测](../world-cache.md)。
+
+[世界灯网格](../../crates/render-lighting/src/world_grid.rs)只消费汇总需求。替换直接光或 GI 时在 `request_resources` 中声明是否需要灯、遮挡修订和光追表面。关掉 GI 后，反射仍能独立请求修订。具体差异和夜市测量见[与虚幻的对照](../lighting-comparison.md)。
 
 ## 定位一个亮斑
 
@@ -49,10 +51,10 @@
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
+| 直接依赖 | [engine-render-core](engine-render-core.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[lib.rs](../../crates/render-lighting/src/lib.rs) · [direct.rs](../../crates/render-lighting/src/direct.rs) · [light_guide.rs](../../crates/render-lighting/src/light_guide.rs) · [gi.rs](../../crates/render-lighting/src/gi.rs)
+[schedule.rs](../../crates/render-lighting/src/schedule.rs) · [world_grid.rs](../../crates/render-lighting/src/world_grid.rs) · [cache.rs](../../crates/render-lighting/src/cache.rs) · [radiance.rs](../../crates/render-lighting/src/radiance.rs) · [dispatch.rs](../../crates/render-lighting/src/dispatch.rs) · [lib.rs](../../crates/render-lighting/src/lib.rs) · [direct.rs](../../crates/render-lighting/src/direct.rs) · [light_guide.rs](../../crates/render-lighting/src/light_guide.rs) · [gi.rs](../../crates/render-lighting/src/gi.rs)
 
 ## 排查和验证
 

@@ -6,7 +6,6 @@ use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
-use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 pub use reconstruct::ReconstructionGuides;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -86,6 +85,24 @@ pub enum PostStage {
     BloomDown(usize),
     BloomUp(usize),
     Tonemap,
+}
+
+/// Export surface and ray guides for the selected reconstruction backend.
+pub fn add_reconstruction_guides(g: &mut RenderSystemGraph) {
+    g.add(
+        S::new("ReconstructionGuides")
+            .reads(&[
+                "View",
+                "Visibility",
+                "GBuffer",
+                "MotionVectors",
+                "Materials",
+                "SpecularSignal",
+                "DiffuseSignal",
+            ])
+            .writes(&["ReconstructionInputs"]),
+        ReconstructionGuides,
+    );
 }
 
 /// All mip systems are independently replaceable. An extent too small for a
@@ -183,8 +200,7 @@ impl RenderSystem for PostStage {
             )
         };
 
-        let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
-        let cam_bda = env.gpu_scene.frame_bufs[slot].camera_buf.device_address;
+        let cam_bda = env.frame_buffers().camera_buf.device_address;
         let exp_bda = if env.config.options.exposure.automatic() {
             env.gpu_scene.exposure_buf.device_address
         } else {
@@ -223,11 +239,11 @@ impl RenderSystem for PostStage {
                         (mot_id, RdgUsage::ShaderSampledRead),
                         (hist_next, RdgUsage::ComputeStorageWrite),
                     ],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.post_taa_aces,
-                        push_constants: bytemuck::bytes_of(&taa_pc).to_vec(),
-                        groups: [w.div_ceil(8), h.div_ceil(8), 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.post_taa_aces,
+                        &taa_pc,
+                        [w.div_ceil(8), h.div_ceil(8), 1],
+                    ),
                     false,
                 );
             }
@@ -248,11 +264,11 @@ impl RenderSystem for PostStage {
                         RdgQueue::Graphics,
                         vec![RdgImageAccess::all(hist_next, RdgUsage::ShaderSampledRead)],
                         vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                        GpuCommand::Compute {
-                            pipeline: env.gpu_scene.pipelines.auto_exposure_hist,
-                            push_constants: bytemuck::bytes_of(&exp_pc).to_vec(),
-                            groups: [w.div_ceil(32), h.div_ceil(32), 1],
-                        },
+                        GpuCommand::compute(
+                            env.gpu_scene.pipelines.auto_exposure_hist,
+                            &exp_pc,
+                            [w.div_ceil(32), h.div_ceil(32), 1],
+                        ),
                         false,
                     );
                 } else {
@@ -261,11 +277,11 @@ impl RenderSystem for PostStage {
                         RdgQueue::Graphics,
                         vec![],
                         vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                        GpuCommand::Compute {
-                            pipeline: env.gpu_scene.pipelines.auto_exposure_adapt,
-                            push_constants: bytemuck::bytes_of(&exp_pc).to_vec(),
-                            groups: [1, 1, 1],
-                        },
+                        GpuCommand::compute(
+                            env.gpu_scene.pipelines.auto_exposure_adapt,
+                            &exp_pc,
+                            [1, 1, 1],
+                        ),
                         false,
                     );
 
@@ -291,11 +307,11 @@ impl RenderSystem for PostStage {
                         RdgImageAccess::mip(bloom_id, 0, RdgUsage::ComputeStorageWrite),
                     ],
                     vec![],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.bloom_prefilter,
-                        push_constants: bytemuck::bytes_of(&pre_pc).to_vec(),
-                        groups: [m0_w.div_ceil(8), m0_h.div_ceil(8), 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.bloom_prefilter,
+                        &pre_pc,
+                        [m0_w.div_ceil(8), m0_h.div_ceil(8), 1],
+                    ),
                     false,
                 );
             }
@@ -323,11 +339,11 @@ impl RenderSystem for PostStage {
                         RdgImageAccess::mip(bloom_id, lvl as u32, RdgUsage::ComputeStorageWrite),
                     ],
                     vec![],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.bloom_down,
-                        push_constants: bytemuck::bytes_of(&down_pc).to_vec(),
-                        groups: [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.bloom_down,
+                        &down_pc,
+                        [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
+                    ),
                     false,
                 );
             }
@@ -360,11 +376,11 @@ impl RenderSystem for PostStage {
                         ),
                     ],
                     vec![],
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.bloom_up,
-                        push_constants: bytemuck::bytes_of(&up_pc).to_vec(),
-                        groups: [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.bloom_up,
+                        &up_pc,
+                        [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
+                    ),
                     false,
                 );
             }
@@ -404,11 +420,11 @@ impl RenderSystem for PostStage {
                         RdgImageAccess::all(ldr_id, RdgUsage::ComputeStorageWrite),
                     ],
                     exposure,
-                    GpuCommand::Compute {
-                        pipeline: env.gpu_scene.pipelines.post_tonemap,
-                        push_constants: bytemuck::bytes_of(&tm_pc).to_vec(),
-                        groups: [w.div_ceil(8), h.div_ceil(8), 1],
-                    },
+                    GpuCommand::compute(
+                        env.gpu_scene.pipelines.post_tonemap,
+                        &tm_pc,
+                        [w.div_ceil(8), h.div_ceil(8), 1],
+                    ),
                     false,
                 );
             }

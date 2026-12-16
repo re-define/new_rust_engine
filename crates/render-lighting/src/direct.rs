@@ -7,9 +7,9 @@ use crate::{WorldVisibility, light_guide::uses_light_guide};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    ComputeBuffer, FilteredShadow, GpuCommand, GpuSystemGraph, PixelHistory, RdgBufferUsage,
-    RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem, SkySpecular,
-    StochasticDirect,
+    ComputeBuffer, DispatchSize, FilteredShadow, GpuCommand, GpuSystemGraph, PixelHistory,
+    RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderContext,
+    RenderRequests, RenderSystem, SkySpecular, StochasticDirect,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -56,7 +56,7 @@ impl RenderSystem for LightGrid {
         rdg: &mut GpuSystemGraph,
         _bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
+        let fb = env.frame_buffers();
         let cam_bda = fb.camera_buf.device_address;
         let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
         let lg_pc = LightGridPush {
@@ -71,11 +71,11 @@ impl RenderSystem for LightGrid {
             RdgQueue::AsyncCompute,
             vec![],
             vec![(light_grid_buf, RdgBufferUsage::ComputeStorageWrite)],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.light_grid_cull,
-                push_constants: bytemuck::bytes_of(&lg_pc).to_vec(),
-                groups: engine_render_core::layout::LIGHT_GRID,
-            },
+            GpuCommand::compute(
+                env.gpu_scene.pipelines.light_grid_cull,
+                &lg_pc,
+                engine_render_core::layout::LIGHT_GRID,
+            ),
             false,
         );
 
@@ -111,7 +111,7 @@ impl LightProposals {
     /// Candidate proposals can consult previous votes, never modify them.
     pub fn previous_visibility(&self, env: &RenderContext) -> Option<ComputeBuffer> {
         let previous = self.votes?.history.previous;
-        (uses_light_guide(env) && !previous.fresh).then_some(previous)
+        (uses_light_guide(env.config) && !previous.fresh).then_some(previous)
     }
 
     fn allocate(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<Self> {
@@ -167,7 +167,7 @@ impl LightProposals {
             queue,
             votes,
         } = self;
-        let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
+        let fb = env.frame_buffers();
         buffers.push((
             packets.id,
             match stage {
@@ -195,7 +195,7 @@ impl LightProposals {
             pc.queue = queue.address;
         }
         if let Some(TileVotes { raw, history }) = votes {
-            if matches!(stage, Generate) && uses_light_guide(env) {
+            if matches!(stage, Generate) && uses_light_guide(env.config) {
                 buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
                 if !history.previous.fresh {
                     buffers.push((history.previous.id, Read));
@@ -232,8 +232,13 @@ impl RenderSystem for DirectLighting {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         matches!(self, Self::Shade) || env.config.options.direct.sampled()
     }
-    fn uses_local_visibility(&self) -> bool {
-        !matches!(self, Self::Generate)
+    fn request_resources(&self, r: &mut RenderRequests<'_>) {
+        match self {
+            Self::Generate if uses_light_guide(r.config) => r.occluder_revisions(),
+            Self::Visibility if r.config.options.direct.sampled() => r.local_visibility(),
+            Self::Shade if !r.config.options.direct.sampled() => r.local_visibility(),
+            _ => {}
+        }
     }
 
     fn record(
@@ -250,7 +255,7 @@ impl RenderSystem for DirectLighting {
         use RdgUsage::{ComputeStorageWrite, ShaderSampledRead};
         let scene = &env.gpu_scene;
         let t = &scene.targets;
-        let fb = &scene.frame_bufs[env.frame_slot];
+        let fb = env.frame_buffers();
         let opts = env.config.options;
         let sampled = opts.direct.sampled();
         let stride = opts.direct.sample_stride();
@@ -268,7 +273,7 @@ impl RenderSystem for DirectLighting {
             0
         };
         let cutouts = if tlas != 0 {
-            scene.shadow_reads(rdg, env.frame_slot, &mut buffers)
+            env.shadow_reads(rdg, &mut buffers)
         } else {
             0
         };
@@ -320,7 +325,7 @@ impl RenderSystem for DirectLighting {
             noise: scene.lighting_luts.blue_noise,
             flags: u32::from(env.config.shadows_enabled())
                 | (u32::from(env.config.local_shadows_enabled()) << 1)
-                | (u32::from(uses_light_guide(env)) << 2)
+                | (u32::from(uses_light_guide(env.config)) << 2)
                 | (u32::from(stride == 1) << 3),
             ..LightingPush::zeroed()
         };
@@ -329,8 +334,12 @@ impl RenderSystem for DirectLighting {
         }
         let pipes = &scene.pipelines;
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
-        let (label, pipeline) = match self {
-            Generate => ("MegaLightsGenerate", pipes.mega_generate),
+        let (label, pipeline, size) = match self {
+            Generate => (
+                "MegaLightsGenerate",
+                pipes.mega_generate,
+                DispatchSize::Groups(groups),
+            ),
             Visibility => (
                 "MegaLightsVisibility",
                 if tlas != 0 {
@@ -338,6 +347,7 @@ impl RenderSystem for DirectLighting {
                 } else {
                     pipes.mega_visibility
                 },
+                DispatchSize::indirect(resources.context("missing visibility dispatch")?.queue.id),
             ),
             Shade => {
                 images.extend([
@@ -390,26 +400,11 @@ impl RenderSystem for DirectLighting {
                     } else {
                         pipes.lighting_direct
                     },
+                    DispatchSize::Groups(groups),
                 )
             }
         };
-        let push_constants = bytemuck::bytes_of(&pc).to_vec();
-        let command = if matches!(self, Visibility) {
-            let work = resources.context("missing visibility dispatch")?.queue;
-            crate::dispatch::indirect(work, pipeline, push_constants, tlas != 0)
-        } else if tlas != 0 {
-            GpuCommand::RayQuery {
-                pipeline,
-                push_constants,
-                groups,
-            }
-        } else {
-            GpuCommand::Compute {
-                pipeline,
-                push_constants,
-                groups,
-            }
-        };
+        let command = size.command(pipeline, &pc, tlas != 0);
         rdg.add_system(label, RdgQueue::Graphics, images, buffers, command, false);
         Ok(())
     }
@@ -420,7 +415,7 @@ impl RenderSystem for DirectLighting {
 pub struct FilterLightVisibility;
 impl RenderSystem for FilterLightVisibility {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        uses_light_guide(env)
+        uses_light_guide(env.config)
             || (env.config.options.direct.sampled()
                 && env.config.local_shadows_enabled()
                 && env.config.filter_direct_samples())
@@ -439,7 +434,7 @@ impl RenderSystem for FilterLightVisibility {
         let scene = env.gpu_scene;
         let t = &scene.targets;
         let pc = [
-            scene.frame_bufs[env.frame_slot].camera_buf.device_address,
+            env.frame_buffers().camera_buf.device_address,
             raw.address,
             history.current.address,
         ];
@@ -451,11 +446,11 @@ impl RenderSystem for FilterLightVisibility {
                 (raw.id, RdgBufferUsage::ComputeStorageRead),
                 (history.current.id, RdgBufferUsage::ComputeStorageWrite),
             ],
-            GpuCommand::Compute {
-                pipeline: scene.pipelines.filter_light_visibility,
-                push_constants: bytemuck::cast_slice(&pc).to_vec(),
-                groups: [t.width.div_ceil(64), t.height.div_ceil(64), 1],
-            },
+            GpuCommand::compute(
+                scene.pipelines.filter_light_visibility,
+                &pc,
+                [t.width.div_ceil(64), t.height.div_ceil(64), 1],
+            ),
             false,
         );
         rdg.mark_external_buffer_output(history.current.id);

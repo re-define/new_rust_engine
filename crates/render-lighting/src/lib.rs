@@ -1,6 +1,8 @@
 //! Lighting systems operate independently on render resources. Every lookup,
 //! filter, cull and shading kernel declares its own GPU read/write set.
 
+mod schedule;
+pub use schedule::{add_direct_systems, add_environment_systems, add_indirect_systems};
 mod cache;
 mod direct;
 mod dispatch;
@@ -19,7 +21,8 @@ pub use cache::LightingCache;
 pub use direct::{
     DirectLighting, FilterLightVisibility, LightGrid, LightProposals, ResampleLocalLights,
 };
-pub use gi::{Gi12, ProbeRayPhases, ProbeRayQueue, ResampleProbeRays, ScreenProbeSeeds};
+pub use engine_render_core::ScreenProbeSeeds;
+pub use gi::{Gi12, ProbeRayPhases, ProbeRayQueue, ResampleProbeRays};
 pub use light_guide::{LightGuide, WorldVisibility};
 pub use radiance::RadianceCache;
 pub use world_grid::{WorldLightGrid, WorldOccluders};
@@ -80,7 +83,7 @@ impl RenderSystem for SkyLut {
     ) -> Result<()> {
         use SkyLut::*;
         let p = &env.gpu_scene.pipelines;
-        let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
+        let fb = env.frame_buffers();
         let (name, pipeline, output) = match self {
             Clouds => ("CloudField", p.cloud_field, Some(bb.cloud_field)),
             Transmittance => (
@@ -165,11 +168,7 @@ impl RenderSystem for SkyLut {
             RdgQueue::AsyncCompute,
             images,
             buffers,
-            GpuCommand::Compute {
-                pipeline,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups,
-            },
+            GpuCommand::compute(pipeline, &pc, groups),
             false,
         );
         Ok(())
@@ -217,9 +216,7 @@ impl RenderSystem for Gtao {
         let target = rdg.image_info(out);
         let (half_w, half_h) = (target.extent.width, target.extent.height);
         let pc = GtaoPush {
-            camera_bda: env.gpu_scene.frame_bufs[env.frame_slot]
-                .camera_buf
-                .device_address,
+            camera_bda: env.frame_buffers().camera_buf.device_address,
             vis64_bda: t.vis64_buf.device_address,
             gbuf_normal_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,
             in_gtao_slot,
@@ -235,11 +232,7 @@ impl RenderSystem for Gtao {
             RdgQueue::AsyncCompute,
             images,
             vec![(vis, RdgBufferUsage::ComputeStorageRead)],
-            GpuCommand::Compute {
-                pipeline,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [half_w.div_ceil(8), half_h.div_ceil(8), 1],
-            },
+            GpuCommand::compute(pipeline, &pc, [half_w.div_ceil(8), half_h.div_ceil(8), 1]),
             false,
         );
         Ok(())

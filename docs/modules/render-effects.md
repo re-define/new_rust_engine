@@ -42,14 +42,16 @@
 
 `ParticleClear` 初始化本帧中间缓冲，`ParticleSplat` 累加贡献，`ParticleComposite` 与 HDR 合成。新增粒子模式要检查关闭再开启、无点输入和非整工作组尺寸，避免读取上次启用时留下的能量。
 
+反射、透射和雾按启用模式汇报各自的查询需求。光追分支通过 `secondary_reads` 登记表面、材质和灯网格缓冲。反射追踪输出信号，反射合成才写入与雾共用临时内存的目标。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
+| 直接依赖 | [engine-render-core](engine-render-core.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[lib.rs](../../crates/render-effects/src/lib.rs) · [粒子](../../crates/render-effects/src/particles.rs) · [折射公式](../../shaders/dielectric.slang) · [透射路径](../../shaders/transmission.slang) · [天空和大气](../../shaders/sky_effects.slang)
+[schedule.rs](../../crates/render-effects/src/schedule.rs) · [reflections.rs](../../crates/render-effects/src/reflections.rs) · [transmission.rs](../../crates/render-effects/src/transmission.rs) · [lib.rs](../../crates/render-effects/src/lib.rs) · [粒子](../../crates/render-effects/src/particles.rs) · [折射公式](../../shaders/dielectric.slang) · [透射路径](../../shaders/transmission.slang) · [天空和大气](../../shaders/sky_effects.slang)
 
 ## 排查和验证
 

@@ -3,7 +3,7 @@
 use crate::graph::{AnimationGraph, Clip};
 use crate::warping::hash_name;
 use anyhow::{Result, ensure};
-use engine_mover::{
+use engine_core::motion::{
     RootMotionDelta, TraversalKind, TraversalMotion, TraversalPath, TraversalProbe,
 };
 use glam::{DVec3, Quat, Vec3, Vec4};

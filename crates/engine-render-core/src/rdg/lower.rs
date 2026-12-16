@@ -456,15 +456,11 @@ impl GpuSystemGraph {
                         rendering,
                         secondary_cmds,
                     },
-                    GpuCommand::RayQuery {
+                    GpuCommand::Dispatch {
                         pipeline,
                         push_constants,
-                        groups,
-                    }
-                    | GpuCommand::Compute {
-                        pipeline,
-                        push_constants,
-                        groups,
+                        size: DispatchSize::Groups(groups),
+                        ..
                     } => CompiledPassSubmit::ComputeDispatch {
                         name: pass.name,
                         barriers,
@@ -472,17 +468,15 @@ impl GpuSystemGraph {
                         push_constants,
                         groups,
                     },
-                    GpuCommand::RayQueryIndirect {
+                    GpuCommand::Dispatch {
                         pipeline,
                         push_constants,
-                        args_buffer,
-                        args_offset,
-                    }
-                    | GpuCommand::ComputeIndirect {
-                        pipeline,
-                        push_constants,
-                        args_buffer,
-                        args_offset,
+                        size:
+                            DispatchSize::Indirect {
+                                args_buffer,
+                                args_offset,
+                            },
+                        ..
                     } => CompiledPassSubmit::ComputeDispatchIndirect {
                         name: pass.name,
                         barriers,

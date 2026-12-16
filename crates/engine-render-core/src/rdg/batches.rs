@@ -110,7 +110,10 @@ pub(super) fn schedule_batches(
         s.queue == RdgQueue::AsyncCompute
             && matches!(
                 s.kind,
-                GpuCommand::Compute { .. } | GpuCommand::ComputeIndirect { .. }
+                GpuCommand::Dispatch {
+                    reads_tlas: false,
+                    ..
+                }
             )
     };
     if !enabled || !systems.iter().any(&eligible) {
@@ -134,11 +137,15 @@ pub(super) fn schedule_batches(
         compute.needs_signal = true;
         let stages = handoff(systems, &graphics[wave.join..], &mut fork, &mut compute);
         let mut wait = vk::PipelineStageFlags2::COMPUTE_SHADER;
-        if compute
-            .pass_indices
-            .iter()
-            .any(|&i| matches!(systems[i].kind, GpuCommand::ComputeIndirect { .. }))
-        {
+        if compute.pass_indices.iter().any(|&i| {
+            matches!(
+                systems[i].kind,
+                GpuCommand::Dispatch {
+                    size: DispatchSize::Indirect { .. },
+                    ..
+                }
+            )
+        }) {
             wait |= vk::PipelineStageFlags2::DRAW_INDIRECT;
         }
         compute.wait_batches.push((fork_index, wait));

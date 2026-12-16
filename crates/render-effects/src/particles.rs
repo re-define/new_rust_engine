@@ -46,9 +46,7 @@ impl RenderSystem for WorldScatter {
         let count = SIDE * SIDE * SIDE;
         let buffer = env.compute_buffer(rdg, "WorldPoints", u64::from(count) * 16)?;
         let pc = Push {
-            camera: env.gpu_scene.frame_bufs[env.frame_slot]
-                .camera_buf
-                .device_address,
+            camera: env.frame_buffers().camera_buf.device_address,
             points: buffer.address,
             point_count: count,
             grid_side: SIDE,
@@ -60,15 +58,14 @@ impl RenderSystem for WorldScatter {
             RdgQueue::Graphics,
             vec![],
             vec![(buffer.id, RdgBufferUsage::ComputeStorageWrite)],
-            GpuCommand::Compute {
-                pipeline: env.gpu_scene.pipelines.pcg_points,
-                push_constants: bytemuck::bytes_of(&Push {
+            GpuCommand::compute(
+                env.gpu_scene.pipelines.pcg_points,
+                &Push {
                     mode: u32::from(grid),
                     ..pc
-                })
-                .to_vec(),
-                groups: [count.div_ceil(64), 1, 1],
-            },
+                },
+                [count.div_ceil(64), 1, 1],
+            ),
             false,
         );
         bb.insert_custom(PcgPoints { buffer, count });
@@ -107,9 +104,7 @@ impl RenderSystem for ParticleStage {
             .0;
         let hdr = bb.hdr_color;
         let pc = Push {
-            camera: env.gpu_scene.frame_bufs[env.frame_slot]
-                .camera_buf
-                .device_address,
+            camera: env.frame_buffers().camera_buf.device_address,
             vis: t.vis64_buf.device_address,
             points: points.map_or(0, |p| p.buffer.address),
             energy: energy.address,
@@ -118,7 +113,6 @@ impl RenderSystem for ParticleStage {
             mode: u32::from(env.config.options.particles == ParticleMode::Snow),
             hdr: rdg.image_info(hdr).storage_slot,
         };
-        let push_constants = bytemuck::bytes_of(&pc).to_vec();
         if matches!(self, Self::Splat) {
             let mut buffers = vec![
                 (
@@ -135,11 +129,11 @@ impl RenderSystem for ParticleStage {
                 RdgQueue::Graphics,
                 vec![],
                 buffers,
-                GpuCommand::Compute {
-                    pipeline: env.gpu_scene.pipelines.particle_splat,
-                    push_constants,
-                    groups: [pc.point_count, 1, 1],
-                },
+                GpuCommand::compute(
+                    env.gpu_scene.pipelines.particle_splat,
+                    &pc,
+                    [pc.point_count, 1, 1],
+                ),
                 false,
             );
         } else {
@@ -148,11 +142,11 @@ impl RenderSystem for ParticleStage {
                 RdgQueue::Graphics,
                 vec![RdgImageAccess::all(hdr, RdgUsage::ComputeStorageReadWrite)],
                 vec![(energy.id, RdgBufferUsage::ComputeStorageRead)],
-                GpuCommand::Compute {
-                    pipeline: env.gpu_scene.pipelines.particle_resolve,
-                    push_constants,
-                    groups: [t.width.div_ceil(8), t.height.div_ceil(8), 1],
-                },
+                GpuCommand::compute(
+                    env.gpu_scene.pipelines.particle_resolve,
+                    &pc,
+                    [t.width.div_ceil(8), t.height.div_ceil(8), 1],
+                ),
                 false,
             );
         }

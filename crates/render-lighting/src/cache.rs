@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    ComputeBuffer, GpuCommand, GpuSystemGraph, LightingCacheFrame, RdgBufferUsage as Access,
+    ComputeBuffer, DispatchSize, GpuSystemGraph, LightingCacheFrame, RdgBufferUsage as Access,
     RdgImageAccess as Image, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
     layout::draw_flags::{WC_BUCKETS, WC_CAPACITY, WC_VERTICES, WC_WAYS},
 };
@@ -59,7 +59,7 @@ fn prepare(
 ) -> Result<Work> {
     let scene = &env.gpu_scene;
     let t = &scene.targets;
-    let f = &scene.frame_bufs[env.frame_slot];
+    let f = env.frame_buffers();
     // Bound update work independently of final-gather resolution.
     let (cols, rows) = (t.width.div_ceil(8), t.height.div_ceil(8));
     let phases = cols.div_ceil((16_384 / rows).max(1));
@@ -97,18 +97,8 @@ fn prepare(
 }
 
 impl RenderSystem for LightingCache {
-    fn uses_surface_queries(
-        &self,
-        options: &engine_render_core::RenderOptions,
-        _scene: &engine_render_core::GpuSceneCache,
-    ) -> bool {
-        matches!(self, Self::Trace | Self::Direct)
-            && options.indirect == engine_render_core::IndirectMode::Gi12
-            && options.radiance_cache != engine_render_core::RadianceMode::Off
-    }
-
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.uses_world_cache()
+        env.lighting.world
     }
 
     fn record(
@@ -135,7 +125,7 @@ impl RenderSystem for LightingCache {
         };
         let scene = &env.gpu_scene;
         let t = &scene.targets;
-        let f = &scene.frame_bufs[env.frame_slot];
+        let f = env.frame_buffers();
         let p = &scene.pipelines;
         let mut buffers = vec![(
             cache.id,
@@ -148,7 +138,7 @@ impl RenderSystem for LightingCache {
         let mut images = Vec::new();
         let ray = matches!(self, Trace | Direct) && push.tlas != 0;
         if ray {
-            scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
+            env.secondary_reads(rdg, &mut buffers);
         } else if matches!(self, Retire | Trace | Propagate) {
             buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
         }
@@ -206,20 +196,7 @@ impl RenderSystem for LightingCache {
                 ("PublishWorldCache", p.wc_resolve, rows)
             }
         };
-        let push_constants = bytemuck::bytes_of(&push).to_vec();
-        let cmd = if ray {
-            GpuCommand::RayQuery {
-                pipeline,
-                push_constants,
-                groups,
-            }
-        } else {
-            GpuCommand::Compute {
-                pipeline,
-                push_constants,
-                groups,
-            }
-        };
+        let cmd = DispatchSize::Groups(groups).command(pipeline, &push, ray);
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         Ok(())
     }

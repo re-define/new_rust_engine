@@ -8,6 +8,8 @@
 
 输入为共享 `MotionBank`、骨架绑定、每个角色的 `UafInstance` 和本帧移动与物理反馈。输出为当前姿态、蒙皮矩阵、根运动结果与求值统计。图结构和节点示例见[UAF 手册](../uaf.md)。
 
+共享数据来自 [`engine_core::motion`](../../crates/engine-core/src/motion.rs)。`AnimationGraph` 实现 `TraversalMotion`，按代价提议路径并接受调用方的准入回调。运行时传入轨迹和接触结果。编译动画库时无需 Mover 或物理求解器，[端到端翻越测试](../../crates/engine-uaf/tests/traversal.rs)仍会使用它们。
+
 ## 执行顺序
 
 1. 加载动作库时读取骨骼名称、动作片段、姿态样本和检索索引。`SkeletonBankBinding` 预计算目标骨架映射和绑定姿态。资源版本变化时重新建立绑定。
@@ -52,10 +54,10 @@
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)（仅测试） |
+| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)（仅测试）、[engine-physics](engine-physics.md)（仅测试） |
 | 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md) |
 
-[graph.rs](../../crates/engine-uaf/src/graph.rs) · [program.rs](../../crates/engine-uaf/src/program.rs) · [motion_bank.rs](../../crates/engine-uaf/src/motion_bank.rs) · [traits.rs](../../crates/engine-uaf/src/traits.rs) · [warping.rs](../../crates/engine-uaf/src/warping.rs)
+[graph.rs](../../crates/engine-uaf/src/graph.rs) · [program.rs](../../crates/engine-uaf/src/program.rs) · [motion_bank.rs](../../crates/engine-uaf/src/motion_bank.rs) · [traits.rs](../../crates/engine-uaf/src/traits.rs) · [traversal.rs](../../crates/engine-uaf/src/traversal.rs) · [warping.rs](../../crates/engine-uaf/src/warping.rs)
 
 [TraitStack](../../crates/engine-uaf/src/traits.rs) 保存匹配、惯性化和根运动配置。播放时钟、转场时间和脚锁分属各自的实例。[匹配器](../../crates/engine-uaf/src/traits/matching.rs)与触地通知使用同一个帧步长，转场在切换时锁定时长。[姿态修正](../../crates/engine-uaf/src/traits/modifiers.rs)只改变当前姿态。单个角色和批量作业共用线程本地的临时姿态与虚拟机。旧接口迁移见 [UAF 调用约定](../uaf.md#rust-调用方迁移)。
 

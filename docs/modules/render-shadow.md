@@ -49,6 +49,8 @@
 
 [几何模板](../../crates/engine-render-core/src/cluster_templates.rs)允许复用拓扑。模板可复用并不保证本帧无需更新变形后的加速结构。硬件能力和路径限制见[渲染手册](../rendering.md)。本机对照见[性能与改进计划](../engineering-review.md)。
 
+`VsmMark` 在第一次写入页面请求之前清零 `ClearVsmWantedBuf`。关闭 VSM 时几何包无需创建这条清零工作。同步和间接参数仍由 GPU 图根据缓冲访问推导。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
@@ -56,7 +58,7 @@
 | 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[lib.rs](../../crates/render-shadow/src/lib.rs) · [raster.rs](../../crates/render-shadow/src/raster.rs)
+[schedule.rs](../../crates/render-shadow/src/schedule.rs) · [culling.rs](../../crates/render-shadow/src/culling.rs) · [lib.rs](../../crates/render-shadow/src/lib.rs) · [raster.rs](../../crates/render-shadow/src/raster.rs)
 
 ## 排查和验证
 

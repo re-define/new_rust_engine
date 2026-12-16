@@ -55,11 +55,15 @@ impl GpuSystem {
         let op = match self.kind {
             GpuCommand::External(_) => "External",
             GpuCommand::Acceleration(_) => "Acceleration",
-            GpuCommand::RayQuery { .. } => "RayQuery",
-            GpuCommand::RayQueryIndirect { .. } => "RayQueryIndirect",
             GpuCommand::GraphicsSecondary { .. } => "Draw",
-            GpuCommand::Compute { .. } => "Dispatch",
-            GpuCommand::ComputeIndirect { .. } => "DispatchIndirect",
+            GpuCommand::Dispatch {
+                size, reads_tlas, ..
+            } => match (size, reads_tlas) {
+                (DispatchSize::Groups(_), false) => "Dispatch",
+                (DispatchSize::Groups(_), true) => "RayQuery",
+                (DispatchSize::Indirect { .. }, false) => "DispatchIndirect",
+                (DispatchSize::Indirect { .. }, true) => "RayQueryIndirect",
+            },
             GpuCommand::CopyImageToBuffer { .. } => "Readback",
             GpuCommand::FillBuffer { .. } => "Fill",
             GpuCommand::CopyBuffer { .. } => "Copy",
@@ -86,9 +90,9 @@ impl GpuSystem {
         };
         match self.kind {
             GpuCommand::Acceleration(_) => access("Acceleration structures".into(), true, false),
-            GpuCommand::RayQuery { .. } | GpuCommand::RayQueryIndirect { .. } => {
-                access("Acceleration structures".into(), false, true)
-            }
+            GpuCommand::Dispatch {
+                reads_tlas: true, ..
+            } => access("Acceleration structures".into(), false, true),
             _ => {}
         }
         for &a in &self.image_accesses {

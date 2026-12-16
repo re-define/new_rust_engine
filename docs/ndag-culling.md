@@ -31,7 +31,7 @@ flowchart TD
     Q --> L[回读、异步读取与依赖修补]
 ```
 
-图中省略了传统网格的并行路径。它在 `GpuCullPass1_FrustumAndPrevHiZ` 和 `GpuCullPass2_RecoverDisoccluded` 中处理。光追阴影走独立的加速结构，仅 VSM 开启时执行下面的六视图遍历。[渲染系统注册](../crates/engine-runtime/src/render_systems.rs)描述资源依赖，[几何调度](../crates/render-geometry/src/schedule.rs)与[阴影调度](../crates/render-shadow/src/culling.rs)把系统拆成具体 GPU 命令。
+图中省略了传统网格的并行路径。它在 `GpuCullPass1_FrustumAndPrevHiZ` 和 `GpuCullPass2_RecoverDisoccluded` 中处理。光追阴影走独立的加速结构，仅 VSM 开启时执行下面的六视图遍历。[几何系统](../crates/render-geometry/src/schedule.rs)和[阴影系统](../crates/render-shadow/src/schedule.rs)各自注册资源依赖。[阴影剔除](../crates/render-shadow/src/culling.rs)把对应系统拆成具体 GPU 命令。
 
 ## 从实例到候选范围
 

@@ -618,26 +618,23 @@ impl World {
     /// Snapshot all known spatial chunks (resident + unloaded blueprints) for UI World Partition visualization:
     /// returns `(coord, residency, entity_count, block_count)` sorted by `(z, x)`.
     pub fn chunk_grid_summary(&self) -> Vec<(IVec3, ChunkResidency, u32, u32)> {
-        let mut by_coord: HashMap<IVec3, (ChunkResidency, u32, u32)> = HashMap::with_capacity(
-            self.partition
-                .blueprints
-                .len()
-                .max(self.spatial.chunks.len()),
-        );
-        for &coord in self.partition.blueprints.keys() {
-            by_coord.insert(coord, (ChunkResidency::Unloaded, 0, 0));
-        }
-        for (&coord, chunk) in &self.spatial.chunks {
-            let mut ent_cnt = 0u32;
-            for &bid in &chunk.blocks {
-                ent_cnt += block_soa::block_count(self.spatial.arena.block_bytes(bid)) as u32;
+        let resident = &self.spatial.chunks;
+        let blueprints = &self.partition.blueprints;
+        // A resident row takes precedence. The residency map is already indexed.
+        let mut out = Vec::with_capacity(blueprints.len().max(resident.len()));
+        for &coord in blueprints.keys() {
+            if !resident.contains_key(&coord) {
+                out.push((coord, ChunkResidency::Unloaded, 0, 0));
             }
-            by_coord.insert(coord, (chunk.residency, ent_cnt, chunk.blocks.len() as u32));
         }
-        let mut out: Vec<(IVec3, ChunkResidency, u32, u32)> = by_coord
-            .into_iter()
-            .map(|(c, (r, e, b))| (c, r, e, b))
-            .collect();
+        for (&coord, chunk) in resident {
+            let count = chunk
+                .blocks
+                .iter()
+                .map(|&bid| block_soa::block_count(self.spatial.arena.block_bytes(bid)) as u32)
+                .sum();
+            out.push((coord, chunk.residency, count, chunk.blocks.len() as u32));
+        }
         out.sort_unstable_by_key(|(c, _, _, _)| (c.z, c.x));
         out
     }
@@ -821,6 +818,45 @@ mod tests {
         world.unload_chunk(IVec3::new(0, 0, 0));
         world.unload_chunk(IVec3::new(1, 0, 0));
         assert_eq!(world.spatial.arena.free_blocks_count(), initial_free);
+    }
+
+    #[test]
+    fn grid_summary_merges_residency_with_sparse_blueprints_in_row_order() -> Result<()> {
+        let mut w = World::new(StreamingConfig::default(), 1)?;
+        let far = IVec3::new(-80, 0, 100);
+        let other = IVec3::new(60, 0, -100);
+        for coord in [far, IVec3::ZERO, other] {
+            w.register_chunk_blueprint(ChunkBlueprint {
+                coord,
+                shared_entities: vec![],
+                detail_entities: vec![EntitySpawnDesc::default()],
+                proxy_entities: vec![],
+            });
+        }
+        w.stream_sync(StreamSources::camera(DVec3::ZERO))?;
+        // An unregistered spatial entity must be visible alongside the blueprints.
+        let position = DVec3::new(-0.5, 0., 0.);
+        let coord = w.chunk_coord_for_pos(position);
+        w.spawn(EntitySpawnDesc {
+            world_position: position,
+            tags: EntityTags::SPATIALLY_LOADED,
+            ..Default::default()
+        })?;
+        let rows = w.chunk_grid_summary();
+        assert_eq!(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [other, coord, IVec3::ZERO, far]
+        );
+        assert_eq!(rows[0], (other, ChunkResidency::Unloaded, 0, 0));
+        assert_eq!(rows[3], (far, ChunkResidency::Unloaded, 0, 0));
+        assert_eq!((rows[1].2, rows[1].3), (1, 1));
+        assert_eq!(rows[2], (IVec3::ZERO, ChunkResidency::ActiveSim, 1, 1));
+        w.unload_chunk(IVec3::ZERO);
+        assert_eq!(
+            w.chunk_grid_summary()[2],
+            (IVec3::ZERO, ChunkResidency::Unloaded, 0, 0)
+        );
+        Ok(())
     }
 
     #[test]
