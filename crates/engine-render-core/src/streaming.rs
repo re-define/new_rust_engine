@@ -114,7 +114,9 @@ pub struct GpuStreamStats {
     pub directional: [u32; 9],
     /// Base and refined world rays, allocation misses and live pages.
     pub radiance_pages: [u32; 4],
-    /// Marked tiles, diffuse receivers and those without interpolation support.
+    /// Overlapping candidates, budget rejections, and tiles with two extra seeds.
+    pub adaptive_allocation: [u32; 3],
+    /// Marked seeds, diffuse receivers and those without interpolation support.
     pub probe_coverage: [u32; 3],
     /// Unsupported receivers recovered by current world data or pixel history.
     pub probe_recovery: [u32; 2],

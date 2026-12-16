@@ -180,6 +180,7 @@ pub(super) fn run_benchmark(
     let mut probe_directions = [0u64; 7];
     let mut gi_traversal = [0u64; 8];
     let mut probe_recovery = [0u64; 2];
+    let mut adaptive_allocation = [0u64; 3];
     let mut probe_coverage = [0u64; 3];
     let mut radiance = [0u64; 6];
     let (mut merged, mut saved_rays) = (0u64, 0u64);
@@ -273,6 +274,9 @@ pub(super) fn run_benchmark(
             *sum += u64::from(count);
         }
         for (sum, count) in probe_recovery.iter_mut().zip(gs.probe_recovery) {
+            *sum += u64::from(count);
+        }
+        for (sum, count) in adaptive_allocation.iter_mut().zip(gs.adaptive_allocation) {
             *sum += u64::from(count);
         }
         for (sum, count) in probe_coverage.iter_mut().zip(gs.probe_coverage) {
@@ -942,6 +946,10 @@ pub(super) fn run_benchmark(
     if probe_coverage[1] != 0 {
         let [marked, pixels, gaps] = probe_coverage.map(|x| x as f64 / n);
         let [surface, history] = probe_recovery.map(|x| x as f64 / n);
+        let [duplicates, limited, pairs] = adaptive_allocation.map(|x| x as f64 / n);
+        println!(
+            "Adaptive probes   duplicate={duplicates:.1} budget_culled={limited:.1} dual_tiles={pairs:.1}"
+        );
         println!(
             "Probe fallback    surface={surface:.1} history={history:.1} unresolved={:.1} supported={:.3}%",
             gaps - surface - history,

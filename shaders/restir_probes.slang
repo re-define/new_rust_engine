@@ -80,7 +80,8 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
     uint3 job=decodeJob(((uint*)pc.work)[4+index]);
     uint2 grid=probeGrid(cam.screen_and_counts.xy);
     uint2* outPhase=(uint2*)pc.phases;
-    float3 n=((Probe*)pc.seeds)[job.x].normal.xyz;
+    Probe p=((Probe*)pc.seeds)[job.x];
+    float3 n=p.normal.xyz;
     // Do not cross child boundaries or change the conditional distribution
     // of horizon cells after back-facing jobs have already been compacted.
     if(job.z!=0 || dot(n,screenLayout.baseDirection(job.y))<=0.5) {
@@ -92,9 +93,9 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
     ProbeHistory h=((ProbeHistory*)pc.reprojection)[job.x];
     uint2 sources=supportingSlots(h,job.y);
     CellGuide guide=makeGuide(n,job.y,sources.x);
-    SampleSequence seq={frame,mixBits(slot^0x4c10f72du)};
+    SampleSequence seq={frame,mixBits(asuint(p.radiance.x)*PROBE_RAYS+job.y^0x4c10f72du)};
     PhaseSampler stream=(PhaseSampler)0;
-    uint base=encodePhase(probePhase(cam,job.x,grid,pc.noise));
+    uint base=encodePhase(probePhase(cam,p,job.x,grid,pc.noise));
     stream.initial(base,guide.target(base),0);
     uint extra=encodePhase(seq.sobol(1));
     stream.initial(extra,guide.target(extra),seq.random(2));

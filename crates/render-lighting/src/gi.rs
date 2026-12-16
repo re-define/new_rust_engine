@@ -79,15 +79,17 @@ pub enum Gi12 {
 fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackboard) -> Result<()> {
     let t = &env.gpu_scene.targets;
     let tiles = t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING);
-    let count = 2 * tiles;
+    let count = tiles + tiles.div_ceil(2);
     anyhow::ensure!(
         count <= 1 << 23,
         "screen probe index exceeds packed ray format"
     );
     let slots = u64::from(count);
-    let samples = env.compute_buffer(rdg, "GiProbes", slots * 48)?;
-    // One header, then a 16-byte surface guide and 12 bytes per bin.
-    let bytes = 16 + slots * (16 + u64::from(RAYS) * 12);
+    // Two optional indices per tile. Reprojection reads the previous
+    // directory, never the newly ranked assignment of that pool.
+    let directory = u64::from(tiles) * 8;
+    let samples = env.compute_buffer(rdg, "GiProbes", slots * 48 + directory)?;
+    let bytes = 16 + slots * (16 + u64::from(RAYS) * 12) + directory;
     // Reprojecting a proposal requires a direction atlas, but should not
     // implicitly enable temporal accumulation or allocate pixel histories.
     let (directions, previous) =
@@ -118,7 +120,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     // Candidate storage retires before filtering. At most the bottom-right
     // 8x8 block can have odd area, including partially populated viewports.
     let scratch = env.compute_buffer(rdg, "GiScratch", bytes)?;
-    let jobs = u64::from(tiles + tiles.div_ceil(2)) * u64::from(RAYS);
+    let jobs = slots * u64::from(RAYS);
     let work = env.compute_queue(rdg, "GiRayQueue", 16 + jobs * 4)?;
     // Only a cache miss with a diffuse receiver can enqueue a second
     // ray. The worst case is one 24-byte job per primary ray.
@@ -243,13 +245,16 @@ impl RenderSystem for Gi12 {
                 buffers.push((rdg.track_buffer(scene.material_table_buf.handle), Read));
             }
         }
-        if matches!(self, Mark | Schedule | Trace | Bounce | Scatter | Resolve) {
+        if matches!(
+            self,
+            Mark | Spawn | Schedule | Trace | Bounce | Scatter | Resolve
+        ) {
             buffers.push((rdg.track_buffer(fb.feedback_buf.handle), Both));
             if ray_query {
                 env.secondary_reads(rdg, &mut buffers);
             } else {
                 buffers.push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
-                if !matches!(self, Mark) {
+                if !matches!(self, Mark | Spawn) {
                     buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
                 }
             }
@@ -275,7 +280,15 @@ impl RenderSystem for Gi12 {
             }
             Mark => {
                 buffers.extend([(probes.id, Read), (scratch.id, Write)]);
-                ("GiMarkAdaptive", pipes.gi_mark, Groups(tiles))
+                (
+                    "GiMarkAdaptive",
+                    pipes.gi_mark,
+                    Groups([
+                        t.width.div_ceil(PROBE_SPACING * 2),
+                        t.height.div_ceil(PROBE_SPACING * 2),
+                        1,
+                    ]),
+                )
             }
             Spawn => {
                 bb.insert_custom(seeds);

@@ -25,10 +25,16 @@ struct DirectionTile {
 };
 DirectionTile* directionTiles(uint64_t data) { return (DirectionTile*)(data+16); }
 
-float2 probePhase(GpuCamera cam,uint index,uint2 grid,uint noise) {
-    uint tile=index>>1u;
-    uint2 xy=uint2(tile%grid.x,tile/grid.x);
-    return blueSample(noise,xy+(index&1u)*uint2(13u,19u),cam.screen_and_counts.w);
+uint2* historyMap(uint64_t data,uint2 grid) {
+    return (uint2*)(directionTiles(data)+probeCapacity(grid));
+}
+// Assignment rank may change when an unrelated tile needs an extra seed.
+// Keep the phase tied to its actual screen footprint, never the pool offset.
+float2 probePhase(GpuCamera cam,Probe p,uint index,uint2 grid,uint noise) {
+    uint2 px=seedPixel(p,cam.screen_and_counts.x);
+    uint2 xy=px/PROBE_SPACING;
+    if(index>=uniformCount(grid))xy+=uint2(13,19)+(px%PROBE_SPACING);
+    return blueSample(noise,xy,cam.screen_and_counts.w);
 }
 float3 probeRay(uint cell,uint child,float2 phase) {
     if(child==0)return screenLayout.jitteredBase(cell,phase);

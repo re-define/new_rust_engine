@@ -15,16 +15,19 @@ ProbeHistory probeHistory(GpuCamera cam,Probe p,uint2 grid) {
     [unroll]for(uint k=0;k<4;k++) {
         int2 q=base+int2(quadrant(k));
         if(any(q<0) || any(q>=int2(grid)))continue;
-        uint slot=2*(q.y*grid.x+q.x);
-        [unroll]for(uint j=0;j<2;j++) {
-            uint4 g=previous[slot+j].guide;
+        uint tile=q.y*grid.x+q.x;
+        uint3 slots=uint3(tile,historyMap(pc.historySrc,grid)[tile]);
+        [unroll]for(uint j=0;j<3;j++) {
+            uint slot=slots[j];
+            if(slot==INVALID_PROBE)continue;
+            uint4 g=previous[slot].guide;
             if(g.x==0u || g.w!=asuint(p.radiance.w))continue;
             int2 tap=int2(g.z%size.x,g.z/size.x);
             float2 d=(float2(tap)-plane.pixel)/PROBE_SPACING;
             float w=compatible(plane,g.xy,tap)*exp2(-2.5*dot(d,d));
             if(w>h.weights[k]) {
                 h.weights[k]=w;
-                h.slots[k]=slot+j;
+                h.slots[k]=slot;
             }
         }
     }

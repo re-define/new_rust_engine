@@ -798,6 +798,11 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         }
         let stats = result.metrics.gpu_stream;
         assert_eq!(stats.directional[0] > 0, far, "{opts:?}");
+        let [redundant, rejected, pairs] = stats.adaptive_allocation;
+        let allocated = stats.radiance[1];
+        let tiles = cam.width.div_ceil(16) * cam.height.div_ceil(16);
+        assert_eq!(allocated + redundant + rejected, stats.probe_coverage[0]);
+        assert!(2 * pairs <= allocated && allocated <= tiles.div_ceil(2));
         if opts.rays == SecondaryRays::Hardware {
             let [
                 screen,

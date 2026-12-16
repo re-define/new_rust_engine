@@ -39,6 +39,9 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.probe_directions[..6]
         .copy_from_slice(&gpu_fb.raw[feedback::GI_SPLIT..=feedback::GI_BIN_ACTIVE]);
     st.probe_directions[6] = gpu_fb.raw[feedback::GI_LIT_MIXED];
+    st.adaptive_allocation = gpu_fb.raw[feedback::GI_REDUNDANT..=feedback::GI_DUAL_TILE]
+        .try_into()
+        .unwrap();
     st.radiance_pages = gpu_fb.raw[feedback::RC_COARSE..=feedback::RC_OCCUPIED]
         .try_into()
         .unwrap();

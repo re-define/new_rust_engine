@@ -7,9 +7,11 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 grid=probeGrid(cam.screen_and_counts.xy);
     uint index=linearGroup(group);
-    if(index>=grid.x*grid.y*2)return;
+    if(index>=probeCapacity(grid))return;
     DirectionTile* dst=directionTiles(pc.historyDst);
     if(index==0 && lane==0)stampSignal(cam,(uint*)pc.historyDst,traceMode(cam));
+    if(lane==0 && index<uniformCount(grid))
+        historyMap(pc.historyDst,grid)[index]=adaptiveMap(pc.probes,grid)[index];
     Probe p=((Probe*)pc.probes)[index];
     if(p.normal.w<=0) {
         if(lane==0)dst[index].guide=0;
@@ -61,9 +63,8 @@ struct ProbeTap {
 };
 groupshared ProbeTap neighbors[8];
 
-ProbeTap matchProbe(GpuCamera cam,uint index,uint lane,Probe center,uint2 grid) {
-    uint tile=index/2;
-    int2 coord=int2(tile%grid.x,tile/grid.x);
+ProbeTap matchProbe(GpuCamera cam,uint lane,Probe center,uint2 grid) {
+    int2 coord=int2(seedPixel(center,cam.screen_and_counts.x)/PROBE_SPACING);
     uint k=lane+uint(lane>=4);
     int2 step=int2(k%3,k/3)-1;
     int2 xy=coord+step*int(pc.step_size);
@@ -71,10 +72,14 @@ ProbeTap matchProbe(GpuCamera cam,uint index,uint lane,Probe center,uint2 grid) 
     if(any(xy<0) || any(xy>=int2(grid)))return result;
     Probe* probes=(Probe*)pc.probes;
     float width=probeWidth(cam,center.normal.w)*pc.step_size;
-    uint q=(xy.x+xy.y*grid.x)*2;
+    uint q=xy.x+xy.y*grid.x;
+    uint2 extra=adaptiveMap(pc.probes,grid)[q];
     float w=seedSupport(center,probes[q],width);
-    float other=seedSupport(center,probes[q+1],width);
-    if(other>w) {w=other;q++;}
+    [unroll]for(uint j=0;j<2;j++) {
+        if(extra[j]==INVALID_PROBE)continue;
+        float other=seedSupport(center,probes[extra[j]],width);
+        if(other>w) {w=other;q=extra[j];}
+    }
     if(w<0.02)return result;
     result.index=q;
     result.weight=w*((step.x==0 || step.y==0)?0.5:0.25);
@@ -88,10 +93,10 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 grid=probeGrid(cam.screen_and_counts.xy);
     uint index=linearGroup(group);
-    if(index>=grid.x*grid.y*2)return;
+    if(index>=probeCapacity(grid))return;
     Probe p=((Probe*)pc.probes)[index];
     if(p.normal.w<=0)return;
-    if(lane<8)neighbors[lane]=matchProbe(cam,index,lane,p,grid);
+    if(lane<8)neighbors[lane]=matchProbe(cam,lane,p,grid);
     GroupMemoryBarrierWithGroupSync();
     DirectionTile* src=directionTiles(pc.historySrc);
     DirectionTile* dst=directionTiles(pc.historyDst);
@@ -136,7 +141,7 @@ void cs_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 grid=probeGrid(cam.screen_and_counts.xy);
     uint index=linearGroup(group);
-    if(index>=grid.x*grid.y*2)return;
+    if(index>=probeCapacity(grid))return;
     Probe* probes=(Probe*)pc.probes;
     if(probes[index].normal.w<=0)return;
     DirectionBin bin=directionTiles(pc.historySrc)[index].bins[lane];

@@ -278,11 +278,14 @@ pub mod feedback {
         WC_SCREEN_FIRST: usize = 98;
         WC_HW_RAYS: usize = 99;
         GI_LIT_MIXED: usize = 100;
+        GI_REDUNDANT: usize = 101;
+        GI_NO_SLOT: usize = 102;
+        GI_DUAL_TILE: usize = 103;
     }
-    pub const WORD_COUNT: usize = GI_LIT_MIXED + 1;
+    pub const WORD_COUNT: usize = GI_DUAL_TILE + 1;
     const _: () = assert!(
         RESAMPLE_REFLECTION + 4 == GI_SCREEN_FIRST
             && GI_SCREEN_FIRST + 8 == GI_LIT_MIXED
-            && WC_HW_RAYS + 2 == WORD_COUNT
+            && GI_REDUNDANT + 3 == WORD_COUNT
     );
 }

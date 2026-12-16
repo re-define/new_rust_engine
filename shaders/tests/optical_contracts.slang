@@ -299,7 +299,24 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[99]=equalAreaDirection(float2(0,0)).z==-1 && equalAreaDirection(0.5).z==1 &&
           all(abs(equalAreaUV(float3(0,0,1))-0.5)<1.e-6);
     r[100]=all(probeGrid(uint2(17,33))==uint2(2,3)) && all(probeGrid(uint2(1,16))==1);
-    r[101]=sizeof(DirectionTile)==16+12*PROBE_RAYS && sizeof(DirectionBin)==12 &&
+    // Sweep partial blocks in both dimensions. Every pooled slot must
+    // have exactly one writer, with no gaps or writes beyond the directory.
+    bool contiguous=true;
+    [loop]for(uint h=1;h<=19;h++) {
+        [loop]for(uint w=1;w<=19;w++) {
+            uint2 shape=uint2(w,h);
+            uint nextSlot=w*h;
+            [loop]for(uint y=0;y<h;y+=8) {
+                [loop]for(uint x=0;x<w;x+=8) {
+                    uint2 block=adaptiveBlock(uint2(x,y),shape);
+                    contiguous=contiguous && nextSlot==block.x && block.y>0 && block.y<=32;
+                    nextSlot+=block.y;
+                }
+            }
+            contiguous=contiguous && nextSlot==probeCapacity(shape) && nextSlot==w*h+(w*h+1)/2;
+        }
+    }
+    r[101]=contiguous && sizeof(DirectionTile)==16+12*PROBE_RAYS && sizeof(DirectionBin)==12 &&
            equalAreaNeighbor(int2(-1,2),8)==40 && equalAreaNeighbor(int2(8,2),8)==47 &&
            equalAreaNeighbor(int2(-1,-1),8)==63;
     DirectionBin testBin=encodeBin(float4(0.25,2,4,17),-1.25,2.5,5);

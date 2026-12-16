@@ -47,7 +47,7 @@ GatherRay loadRay(GpuCamera cam,uint index,bool continuation) {
         // may publish a separate buffer. Zero preserves the original job.
         uint2 entry=0;
         if(pc.historySrc!=0)entry=((uint2*)pc.historySrc)[index];
-        float2 phase=entry.y!=0?decodePhase(entry.x):probePhase(cam,job.x,grid,pc.noise);
+        float2 phase=entry.y!=0?decodePhase(entry.x):probePhase(cam,p,job.x,grid,pc.noise);
         float normalization=entry.y!=0?asfloat(entry.y):1.0;
         ray.output=index;
         ray.direction=probeRay(job.y,job.z,phase);

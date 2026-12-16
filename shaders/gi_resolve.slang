@@ -53,8 +53,10 @@ float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 curre
 }
 
 // An 8x8 workgroup fits inside a single 16x16 probe tile. Fetch its 3x3 support once for all 64 pixels.
-groupshared Probe neighborhood[18];
-groupshared float2 samplePixel[18],sampleGuide[18];
+static const uint NEIGHBORS=27;
+groupshared Probe neighborhood[NEIGHBORS];
+groupshared float2 samplePixel[NEIGHBORS],sampleGuide[NEIGHBORS];
+groupshared uint liveProbes;
 
 [shader("compute")]
 [numthreads(8,8,1)]
@@ -65,20 +67,30 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     if(all(id.xy==0) && pc.history!=0) {
         stampPixels(cam,pc.historyDst,traceMode(cam));
     }
-    if (lane < 18) {
-        int2 xy = int2(id.xy/PROBE_SPACING) + int2((lane/2)%3,lane/6)-1;
+    if(lane==0)liveProbes=0;
+    GroupMemoryBarrierWithGroupSync();
+    uint present=0;
+    if (lane < NEIGHBORS) {
+        int2 xy = int2(id.xy/PROBE_SPACING) + int2((lane/3)%3,lane/9)-1;
         Probe p = (Probe)0;
         sampleGuide[lane]=0;
         if (all(xy>=0) && all(xy<int2(grid))) {
-            uint probe=(xy.x+xy.y*grid.x)*2+(lane&1);
-            p = ((Probe*)pc.probes)[probe];
-            if(p.normal.w>0)sampleGuide[lane]=((float2*)pc.scratch)[probe];
+            uint tile=xy.x+xy.y*grid.x;
+            uint3 slots=uint3(tile,adaptiveMap(pc.probes,grid)[tile]);
+            uint probe=slots[lane%3];
+            if(probe!=INVALID_PROBE) {
+                p=((Probe*)pc.probes)[probe];
+                if(p.normal.w>0)sampleGuide[lane]=((float2*)pc.scratch)[probe];
+            }
         }
         uint2 pixel=0;
         if(p.normal.w>0 && !projectPixel(cam,p.position.xyz,pixel))p=(Probe)0;
         neighborhood[lane]=p;
         samplePixel[lane]=float2(pixel);
+        if(p.normal.w>0)present=1u<<lane;
     }
+    uint mask=WaveActiveBitOr(present);
+    if(WaveIsFirstLane() && mask!=0)InterlockedOr(liveProbes,mask);
     GroupMemoryBarrierWithGroupSync();
     if (any(id.xy >= extent)) return;
     uint idx = id.x + id.y*extent.x;
@@ -94,29 +106,31 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     float4 sum = 0;
     float total = 0;
     float2 guide=0;
-    [loop] for (int i=0; i<18; ++i) {
+    [loop]for(uint bits=liveProbes;bits!=0;bits&=bits-1u) {
+        uint i=firstbitlow(bits);
         Probe p = neighborhood[i];
-        if(p.normal.w<=0 || p.position.w!=motion.w) continue;
+        if(p.position.w!=motion.w)continue;
         float2 delta = (samplePixel[i]-float2(id.xy))/float(PROBE_SPACING);
-        float w = surfaceWeight(s.p,s.n,motion.w,width,p) * exp2(-1.6*dot(delta,delta));
+        float w = surfaceWeight(s.p,s.n,motion.w,width,p) * screenSupport(delta);
         sum += p.radiance*w;
         guide+=sampleGuide[i]*w;
         total += w;
     }
-    bool covered=total>0.005;
+    bool covered=total>PROBE_PRIMARY_MIN;
     if(!covered) {
         sum=0; total=0; guide=0;
-        [loop]for(int j=0;j<18;j++) {
+        [loop]for(uint bits=liveProbes;bits!=0;bits&=bits-1u) {
+            uint j=firstbitlow(bits);
             Probe p=neighborhood[j];
             float w=probeFallback(s.p,s.n,depth,width,p);
             if(w<=0)continue;
             float2 delta=(samplePixel[j]-float2(id.xy))/float(PROBE_SPACING);
-            w*=exp2(-1.6*dot(delta,delta));
+            w*=screenSupport(delta);
             sum+=w*p.radiance;
             guide+=sampleGuide[j]*w;
             total+=w;
         }
-        covered=total>0.01;
+        covered=total>PROBE_FALLBACK_MIN;
     }
     accumulateCounter(viewFeedback(cam),FB_GI_GAPS,covered?0u:1u);
     // A large projected footprint can miss all probes on a narrow patch.

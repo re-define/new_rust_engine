@@ -104,7 +104,7 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 grid=probeGrid(cam.screen_and_counts.xy);
     uint index=linearGroup(group);
-    if(index>=grid.x*grid.y*2)return;
+    if(index>=probeCapacity(grid))return;
     Probe* probes=(Probe*)pc.probes;
     Probe p=probes[index];
     if(p.normal.w<=0)return;
@@ -144,7 +144,7 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     // Compact useful leaves before the expensive ray kernel. Subgroups
     // reserve a range inside this probe, then lane zero reserves once
     // globally. Neither reduction assumes a device subgroup width.
-    float3 dir=probeRay(leaf.x,leaf.y,probePhase(cam,index,grid,pc.noise));
+    float3 dir=probeRay(leaf.x,leaf.y,probePhase(cam,p,index,grid,pc.noise));
     uint active=uint(dot(dir,p.normal.xyz)>0);
     uint live=WaveActiveSum(active);
     uint rank=WavePrefixSum(active);
@@ -157,7 +157,7 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         uint base=reserveJobs64(queue,localCount);
         groupOffset=base;
         probes[index].radiance.yz=asfloat(uint2(base|(sharedHistory.covered<<31),localCount));
-        incrementCounter(fb,(index&1u)==0?FB_GI_PRIMARY:FB_GI_EDGE);
+        incrementCounter(fb,index<uniformCount(grid)?FB_GI_PRIMARY:FB_GI_EDGE);
         accumulateCounter(fb,FB_GI_SAVED_RAYS,PROBE_RAYS-localCount);
     }
     GroupMemoryBarrierWithGroupSync();
