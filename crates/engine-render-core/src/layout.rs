@@ -65,6 +65,37 @@ macro_rules! shared_constants {
     };
 }
 
+/// Byte strides of packed lighting records passed by device address. Host
+/// allocation and shader-side sizeof assertions consume this same table.
+pub mod lighting_stride {
+    use super::draw_flags::{PROBE_TRACE_SIDE, RC_BASE_RES, RC_RES};
+
+    const BASE: u64 = (RC_BASE_RES * RC_BASE_RES) as u64;
+    const FINE: u64 = (RC_RES * RC_RES) as u64;
+    const DIRECTIONS: u64 = (PROBE_TRACE_SIDE * PROBE_TRACE_SIDE) as u64;
+    shared_constants! {
+        "STRIDE_";
+        LIGHT_PACKET: u64 = 48;
+        VISIBILITY_TILE: u64 = 40;
+        DIRECT_SIGNAL: u64 = 12;
+        DIRECT_RECORD: u64 = 32;
+        DI_HISTORY: u64 = 32;
+        SPECULAR_PATH: u64 = 32;
+        PHASE_HISTORY: u64 = 16;
+        PROBE: u64 = 48;
+        DIRECTION_BIN: u64 = 12;
+        DIRECTION_TILE: u64 = 16 + DIRECTIONS * DIRECTION_BIN;
+        BOUNCE_JOB: u64 = 24;
+        WC_SURFACE: u64 = 32;
+        WC_LIGHT: u64 = 32;
+        WC_VERTEX: u64 = WC_SURFACE + 16;
+        WC_SUM: u64 = 32;
+        RC_CELL: u64 = 32;
+        RC_RAY: u64 = 12;
+        RC_PAGE: u64 = (FINE + BASE) * RC_RAY + BASE * 4;
+    }
+}
+
 /// GPU flags only. Scene tags determine routing on the CPU and do not need
 /// another copy in every draw. Keep the shadow bits in their original slots.
 pub mod draw_flags {

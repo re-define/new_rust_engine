@@ -21,9 +21,14 @@ struct RcPage {
 };
 uint* rcFreeCount(uint64_t data) {return (uint*)(data+16);}
 uint* rcReady(uint64_t data) {return (uint*)(data+32);}
-RcCell* rcCells(uint64_t data) {return (RcCell*)(rcReady(data)+RC_COUNT);}
+RcCell* rcCells(uint64_t data) {
+    static_assert(sizeof(RcCell)==STRIDE_RC_CELL, "RcCell stride differs from host allocation");
+    return (RcCell*)(rcReady(data)+RC_COUNT);
+}
 uint* rcFree(uint64_t data) {return (uint*)(rcCells(data)+RC_COUNT);}
 RcPage* rcPage(uint64_t data,uint page) {
+    static_assert(sizeof(RcRay)==STRIDE_RC_RAY, "RcRay stride differs from host allocation");
+    static_assert(sizeof(RcPage)==STRIDE_RC_PAGE, "RcPage stride differs from host allocation");
     return (RcPage*)(rcFree(data)+RC_PAGES)+(page-1u);
 }
 float rcStep(uint level) {return float(1u<<level);}

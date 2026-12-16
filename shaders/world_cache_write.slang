@@ -15,7 +15,10 @@ struct WorldSum {
     uint4 incoming; // scene-linear sum and number of observations
     uint4 direct;   // direct plus emission, and second moment of incoming
 };
-uint vertexSlot(WorldVertex v) { return v.info & WC_SLOT_MASK; }
+uint vertexSlot(WorldVertex v) {
+    static_assert(sizeof(WorldVertex)==STRIDE_WC_VERTEX, "WorldVertex stride differs from host allocation");
+    return v.info & WC_SLOT_MASK;
+}
 
 // Lifetime is for capacity management only. A changed lighting stamp
 // or an out-of-range cell always expires in this frame. Retire one extra

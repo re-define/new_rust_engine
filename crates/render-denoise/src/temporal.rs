@@ -2,6 +2,7 @@
 //! reflected highlights from borrowing each other's response or lifetime.
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DenoiseMode, DiffuseExitance, FilteredShadow, GpuCommand, GpuSystemGraph,
     RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
@@ -146,14 +147,18 @@ impl RenderSystem for Temporal {
                 )
             }
         };
-        let stride = if matches!(self, Self::Direct) { 32 } else { 16 };
+        let record_bytes = if matches!(self, Self::Direct) {
+            lighting_stride::DIRECT_RECORD
+        } else {
+            16
+        };
         use engine_render_core::HistorySignal;
         let signal = match self {
             Self::Shadow => HistorySignal::Shadow,
             Self::Direct => HistorySignal::Direct,
             Self::Reflection => HistorySignal::Reflection,
         };
-        let history = env.pixel_history(rdg, signal, names, stride)?;
+        let history = env.pixel_history(rdg, signal, names, record_bytes)?;
         history.declare(rdg, &mut buffers);
         let pc = Push {
             camera: frame.camera_buf.device_address,

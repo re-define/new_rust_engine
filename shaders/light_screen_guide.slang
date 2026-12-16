@@ -18,6 +18,7 @@ uint4 guideStamp(GpuCamera cam) {
     return uint4(cam.screen_and_counts.xy, cam.surfaceEpoch, cam.screen_and_counts.w);
 }
 VisibilityGuide readGuide(GpuCamera cam, uint64_t address, float2 uv, float4 motion, uint receiver=0) {
+    static_assert(sizeof(VisibilityTile)==STRIDE_VISIBILITY_TILE, "VisibilityTile stride differs from host allocation");
     VisibilityGuide empty = (VisibilityGuide)0;
     if (address == 0 || motion.z <= 0 || (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0)
         return empty;

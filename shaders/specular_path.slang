@@ -11,6 +11,7 @@ struct SpecularPath {
     float distance;
 };
 float3 measuredDirection(uint64_t paths,uint index,uint frame,float3 fallback) {
+    static_assert(sizeof(SpecularPath)==STRIDE_SPECULAR_PATH, "SpecularPath stride differs from host allocation");
     if(paths==0)return fallback;
     SpecularPath path=((SpecularPath*)paths)[index];
     if(path.temporal.frame!=frame || path.distance<=0)return fallback;

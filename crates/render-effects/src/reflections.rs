@@ -2,6 +2,7 @@
 //! signal. The receiver only replaces the part of the sky that was actually hit.
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
     RdgUsage as Access, ReflectionCache, RenderBlackboard, RenderContext, RenderRequests,
@@ -71,7 +72,7 @@ impl RenderSystem for Reflections {
                 rdg,
                 engine_render_core::HistorySignal::Reflection,
                 ["SpecularPathA", "SpecularPathB"],
-                u64::from(w) * u64::from(h) * 32,
+                u64::from(w) * u64::from(h) * lighting_stride::SPECULAR_PATH,
                 "ResetSpecularPath",
             )?)
         } else {

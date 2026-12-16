@@ -7,6 +7,7 @@ struct Probe {
     float4 position, normal, radiance;
 };
 float probeWidth(GpuCamera cam,float z) {
+    static_assert(sizeof(Probe)==STRIDE_PROBE, "Probe stride differs from host allocation");
     return max(0.003,2.0*PROBE_SPACING*z/(abs(cam.proj[1][1])*cam.screen_and_counts.y));
 }
 

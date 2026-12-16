@@ -23,7 +23,10 @@ void cs_begin() {
 // per live cache row and other observations add to its already cleared sum.
 // Only the first (row -> vertex) column scales with the persistent capacity.
 uint vertexCount() { return pc.paths*WC_VERTICES; }
-WorldSum* observations() { return (WorldSum*)pc.sums; }
+WorldSum* observations() {
+    static_assert(sizeof(WorldSum)==STRIDE_WC_SUM, "WorldSum stride differs from host allocation");
+    return (WorldSum*)pc.sums;
+}
 uint* rowClaims() { return (uint*)(observations()+vertexCount()); }
 uint* claimedRows() { return rowClaims()+WC_CAPACITY; }
 

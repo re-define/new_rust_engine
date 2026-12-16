@@ -6,6 +6,7 @@ pub use resample::{ProbeRayPhases, ProbeRayQueue, ResampleProbeRays};
 use crate::dispatch::dispatch_groups;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DirectionalCache, DispatchSize,
     DispatchSize::Groups,
@@ -89,8 +90,9 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     // Two optional indices per tile. Reprojection reads the previous
     // directory, never the newly ranked assignment of that pool.
     let directory = u64::from(tiles) * 8;
-    let samples = env.compute_buffer(rdg, "GiProbes", slots * 48 + directory)?;
-    let bytes = 16 + slots * (16 + u64::from(RAYS) * 12) + directory;
+    let samples =
+        env.compute_buffer(rdg, "GiProbes", slots * lighting_stride::PROBE + directory)?;
+    let bytes = 16 + slots * lighting_stride::DIRECTION_TILE + directory;
     // Reprojecting a proposal requires a direction atlas, but should not
     // implicitly enable temporal accumulation or allocate pixel histories.
     let (directions, previous) =
@@ -125,7 +127,11 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     let work = env.compute_queue(rdg, "GiRayQueue", 16 + jobs * 4)?;
     // Only a cache miss with a diffuse receiver can enqueue a second
     // ray. The worst case is one 24-byte job per primary ray.
-    let bounces = env.compute_queue(rdg, "GiBounceQueue", 16 + jobs * 24)?;
+    let bounces = env.compute_queue(
+        rdg,
+        "GiBounceQueue",
+        16 + jobs * lighting_stride::BOUNCE_JOB,
+    )?;
     let rays = env.compute_buffer(rdg, "GiRayLights", jobs * 8)?;
     bb.insert_custom(GiResources {
         seeds: ScreenProbeSeeds { samples, count },

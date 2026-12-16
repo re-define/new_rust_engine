@@ -26,6 +26,7 @@ struct DiHistory {
 };
 
 bool readCandidate(GpuCamera cam,HistoryPlane plane,int2 tap,uint support,out DiHistory h) {
+    static_assert(sizeof(DiHistory)==STRIDE_DI_HISTORY, "DiHistory stride differs from host allocation");
     h=(DiHistory)0;
     uint2 size=cam.screen_and_counts.xy;
     if(any(uint2(tap)>=size))return false;

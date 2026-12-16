@@ -6,6 +6,7 @@ pub use resample::ResampleLocalLights;
 use crate::{WorldVisibility, light_guide::uses_light_guide};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DiffuseExitance, DispatchSize, FilteredShadow, GpuCommand, GpuSystemGraph,
     PixelHistory, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard,
@@ -76,7 +77,11 @@ impl LightProposals {
         // Each pixel maps to one proposal or a sentinel. Even if all
         // neighbors disagree, each input can emit at most one packet.
         const _: () = assert!(engine_render_core::layout::LIGHT_INDEX_BITS <= 12);
-        let packets = env.compute_buffer(rdg, "MegaLightCells", pixels * (4 + 48))?;
+        let packets = env.compute_buffer(
+            rdg,
+            "MegaLightCells",
+            pixels * (4 + lighting_stride::LIGHT_PACKET),
+        )?;
         let support = if env.config.options.restir.direct {
             Some(env.compute_buffer(rdg, "DiProposalSupport", pixels * 4)?)
         } else {
@@ -86,7 +91,7 @@ impl LightProposals {
         queue.clear(rdg, "ResetMegaLightWork");
         let votes = if FilterLightVisibility.is_enabled(env) {
             let tiles = u64::from(t.width.div_ceil(8)) * u64::from(t.height.div_ceil(8));
-            let bytes = 16 + tiles * 40; // guide stamp and VisibilityTile records
+            let bytes = 16 + tiles * lighting_stride::VISIBILITY_TILE; // guide stamp and VisibilityTile records
             let raw = env.compute_buffer(rdg, "LightVisibilityVotes", bytes)?;
             raw.clear(rdg, "ResetLightVisibility");
             let history = env.compute_history(
@@ -347,7 +352,11 @@ impl RenderSystem for DirectLighting {
                     pc.work = diffuse.address;
                 }
                 if env.config.filter_direct_samples() {
-                    let samples = env.compute_buffer(rdg, "StochasticDirect", pixels * 12)?;
+                    let samples = env.compute_buffer(
+                        rdg,
+                        "StochasticDirect",
+                        pixels * lighting_stride::DIRECT_SIGNAL,
+                    )?;
                     buffers.push((samples.id, Write));
                     pc.stage_output = samples.address;
                     bb.insert_custom(StochasticDirect {

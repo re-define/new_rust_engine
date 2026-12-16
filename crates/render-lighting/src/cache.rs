@@ -2,6 +2,7 @@
 //! light transport. Consumers only see the resolved read-only directory.
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DispatchSize, GpuSystemGraph, LightingCacheFrame, RdgBufferUsage as Access,
     RdgImageAccess as Image, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
@@ -21,7 +22,8 @@ pub enum LightingCache {
 const ROWS: u64 = WC_CAPACITY as u64;
 const SLOTS: u64 = (WC_BUCKETS * WC_WAYS) as u64;
 // Stamp + allocator, keys + row indices, surface + radiance + free list.
-const CACHE_BYTES: u64 = 32 + SLOTS * 8 + ROWS * (32 + 32 + 4);
+const CACHE_BYTES: u64 =
+    32 + SLOTS * 8 + ROWS * (lighting_stride::WC_SURFACE + lighting_stride::WC_LIGHT + 4);
 const _: () = assert!(WC_BUCKETS.is_power_of_two() && WC_WAYS == 4 && SLOTS < 1 << 28);
 
 #[repr(C)]
@@ -68,9 +70,13 @@ fn prepare(
         cache.clear(rdg, "InitializeWorldCache");
     }
     let count = u64::from(paths * WC_VERTICES);
-    let vertices = env.compute_buffer(rdg, "WorldVertices", count * 48)?;
+    let vertices = env.compute_buffer(rdg, "WorldVertices", count * lighting_stride::WC_VERTEX)?;
     // Per-vertex sums, a row-to-vertex election table and its sparse inverse.
-    let sums = env.compute_buffer(rdg, "WorldLightSums", count * 32 + ROWS * 4 + count * 4)?;
+    let sums = env.compute_buffer(
+        rdg,
+        "WorldLightSums",
+        count * lighting_stride::WC_SUM + ROWS * 4 + count * 4,
+    )?;
     let push = WorldUpdate {
         camera: f.camera_buf.device_address,
         cache: cache.address,

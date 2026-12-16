@@ -21,6 +21,7 @@ struct PhaseSampler {
         }
     }
     PhaseHistory history(uint frame) {
+        static_assert(sizeof(PhaseHistory)==STRIDE_PHASE_HISTORY, "PhaseHistory stride differs from host allocation");
         PhaseHistory result={state.selected,frame,exportWeight(state)};
         return result;
     }

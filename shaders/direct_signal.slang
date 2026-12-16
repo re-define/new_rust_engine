@@ -9,6 +9,7 @@ struct DirectSignal {
     uint diffuse, specular, quality;
 };
 DirectSignal encodeDirect(float3 diffuse,float3 specular,float confidence) {
+    static_assert(sizeof(DirectSignal)==STRIDE_DIRECT_SIGNAL, "DirectSignal stride differs from host allocation");
     DirectSignal result;
     result.diffuse=packRadiance(diffuse);
     result.specular=packRadiance(specular);

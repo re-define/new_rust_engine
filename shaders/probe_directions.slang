@@ -26,7 +26,10 @@ struct DirectionTile {
 // Age belongs to individual bins. In the tile guide, bit 27 marks a
 // valid receiver and bit 28 marks at least one moving ray out of <=64.
 static const uint PROBE_MOVING=1u<<28;
-DirectionTile* directionTiles(uint64_t data) { return (DirectionTile*)(data+16); }
+DirectionTile* directionTiles(uint64_t data) {
+    static_assert(sizeof(DirectionTile)==STRIDE_DIRECTION_TILE, "DirectionTile stride differs from host allocation");
+    return (DirectionTile*)(data+16);
+}
 
 uint2* historyMap(uint64_t data,uint2 grid) {
     return (uint2*)(directionTiles(data)+probeCapacity(grid));
@@ -70,6 +73,7 @@ float4 binValue(DirectionBin bin) {
 float hitDistance(DirectionBin bin) {return unpackPair(bin.distribution).y;}
 float binArea(DirectionBin bin) {return unpackPair(bin.support).x;}
 DirectionBin encodeBin(float4 value,float distance,float area,float age) {
+    static_assert(sizeof(DirectionBin)==STRIDE_DIRECTION_BIN, "DirectionBin stride differs from host allocation");
     DirectionBin bin;
     bin.color=packRadiance(value.rgb);
     bin.distribution=packPair(float2(value.w,distance));

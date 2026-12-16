@@ -3,6 +3,7 @@
 use crate::{ScreenProbeSeeds, dispatch::dispatch_64};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DirectionalCache, DispatchSize,
     DispatchSize::Groups,
@@ -29,8 +30,9 @@ const _: () = assert!(
 );
 // A real spatial directory, independent of the bounded radiance allocation.
 // Per page: one free-list entry, base and fine rays plus a stamp per 4x4 block.
-const PAGE_BYTES: u64 = 4 + (BASE + FINE) * 12 + BASE * 4;
-const BYTES: u64 = 32 + CELLS as u64 * (4 + 32) + RC_PAGES as u64 * PAGE_BYTES;
+const PAGE_BYTES: u64 = 4 + lighting_stride::RC_PAGE;
+const BYTES: u64 =
+    32 + CELLS as u64 * (4 + lighting_stride::RC_CELL) + RC_PAGES as u64 * PAGE_BYTES;
 const QUEUE_BYTES: u64 = (32 + CELLS as u64 + RC_BUDGET as u64) * 4;
 
 #[repr(C)]

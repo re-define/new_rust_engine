@@ -11,6 +11,7 @@ struct DirectRecord {
     uint ages, support;
 };
 uint* directStamp(GpuCamera cam,uint64_t base) {
+    static_assert(sizeof(DirectRecord)==STRIDE_DIRECT_RECORD, "DirectRecord stride differs from host allocation");
     return (uint*)((DirectRecord*)base+cam.screen_and_counts.x*cam.screen_and_counts.y);
 }
 float2 readMoments(uint v) {

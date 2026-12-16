@@ -42,7 +42,7 @@
 - [构建](../../crates/engine-render-core/src/static_scene/build.rs)按渲染族与独立格网打包 72 B 的行。[聚合](../../crates/engine-render-core/src/static_scene/aggregate.rs)合并兼容的小网格或复用简化模板。相同的模板与相对变换序列可以共享一个几何载荷。
 - [打包](../../crates/engine-render-core/src/static_scene/archive.rs)将目录和可单独读取的网格写到 `static.rpack`。可见与预热请求按网格去重，来源发生变化时从原始页重建。
 - [分配](../../crates/engine-render-core/src/gpu_scene/blocks.rs)把稠密表尾段用于无实体页。原地复用、填空洞和重新定位分开处理。`draw_group` 关联小型批次表，批次号调整不改实例内容。
-- [光追](../../crates/engine-render-core/src/ray_scene.rs)按页准备 BLAS。预热不写 TLAS。共享分配逐个撤销失效键，最后一个键离开后按时间线回收分配。实例同步后才解析主光、局部投影与次级表面三种需求。主方向光使用 VSM 时，可以同时保留反射与 GI 的硬件射线。禁用硬件路径可用 `--shadows vsm --local-shadows contact --rays screen`。
+- [光追](../../crates/engine-render-core/src/ray_scene.rs)按页准备 BLAS。预热不写 TLAS。共享分配逐个撤销失效键，最后一个键离开后按时间线回收分配。实例同步后才解析主光、局部投影与次级表面三种需求。主方向光使用 VSM 时，可以同时保留反射与 GI 的硬件射线。默认 `--rays auto` 在支持时先用硬件确认交点，`--rays hardware` 强制硬件，`--rays mega` 允许优先查屏幕深度。禁用硬件路径可用 `--shadows vsm --local-shadows contact --rays screen`。
 - [射线属性](../../crates/engine-render-core/src/ray_scene/surfaces.rs)按模板批次共享，实例自定义索引找到帧内绑定，簇和图元编号进一步定位顶点及 UV。投影体掩码和可见表面掩码互相独立。详情见[交点与材质](../rendering-progress.md)。
 
 ## 几何页预取
@@ -111,6 +111,8 @@
 `FrameRenderTargets` 按输入尺寸分配可见性、材质和着色资源，按输出尺寸分配显示历史、Bloom、LDR 和回读。`GuideImages` 在需要时单独创建，方便从 RDG 查询实际图像视图。`ExternalWrite` 在 GENERAL 布局下允许计算存储写和传输清除。系统层的 `ImageReconstruction` 生产 `ResolvedHdr`，GPU 图显示当前执行的具体实现。见[可选图像重建](../reconstruction.md)。
 
 [shader_catalog.rs](../../crates/engine-render-core/shader_catalog.rs) 是编译入口和内建计算管线字段的共同清单。光线查询管线按设备能力创建，图形管线仍单独选择光栅能力。新增入口时请同时核对着色器绑定和推送常量布局。
+
+[光照内存布局](../module-boundaries.md#谁决定信号的内存布局)为 18 种记录导出字节步长，生产着色器用编译期大小检查防止分配和访问失配。[时空蓝噪声](../sampling.md#为什么把空间和时间一起采样)与着色器并行构建，初始上传后由光照和降噪共用。
 
 ## 调用关系与源码
 

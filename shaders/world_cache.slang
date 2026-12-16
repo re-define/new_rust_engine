@@ -19,8 +19,14 @@ struct RadianceRecord {
 };
 uint* worldKeys(uint64_t cache) { return (uint*)(cache+32); }
 uint* worldRows(uint64_t cache) { return worldKeys(cache)+WC_SLOTS; }
-SurfaceRecord* surfaceRecords(uint64_t cache) { return (SurfaceRecord*)(worldRows(cache)+WC_SLOTS); }
-RadianceRecord* lightRecords(uint64_t cache) { return (RadianceRecord*)(surfaceRecords(cache)+WC_CAPACITY); }
+SurfaceRecord* surfaceRecords(uint64_t cache) {
+    static_assert(sizeof(SurfaceRecord)==STRIDE_WC_SURFACE, "SurfaceRecord stride differs from host allocation");
+    return (SurfaceRecord*)(worldRows(cache)+WC_SLOTS);
+}
+RadianceRecord* lightRecords(uint64_t cache) {
+    static_assert(sizeof(RadianceRecord)==STRIDE_WC_LIGHT, "RadianceRecord stride differs from host allocation");
+    return (RadianceRecord*)(surfaceRecords(cache)+WC_CAPACITY);
+}
 uint* worldFreeList(uint64_t cache) { return (uint*)(lightRecords(cache)+WC_CAPACITY); }
 
 #include "cache_common.slang"

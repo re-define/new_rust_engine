@@ -2,6 +2,7 @@
 use super::{LightProposals, slots};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     DispatchSize, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
@@ -52,7 +53,7 @@ impl RenderSystem for ResampleLocalLights {
             rdg,
             engine_render_core::HistorySignal::Direct,
             ["DiReservoirA", "DiReservoirB"],
-            pixels * 32,
+            pixels * lighting_stride::DI_HISTORY,
             "ResetDiReservoir",
         )?;
         let support = cells.support.context("missing proposal support")?;

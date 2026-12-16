@@ -4,6 +4,7 @@ use super::{RAYS, ScreenProbeSeeds};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::ComputeBuffer;
+use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     DispatchSize, GpuSystemGraph, IndirectMode, RdgBufferUsage, RdgQueue, RenderBlackboard,
     RenderContext, RenderSystem,
@@ -66,7 +67,7 @@ impl RenderSystem for ResampleProbeRays {
         let scene = &env.gpu_scene;
         let fb = env.frame_buffers();
         // One 16-byte PhaseHistory per stable probe and unsplit direction.
-        let bytes = u64::from(gi.seeds.count) * u64::from(RAYS) * 16;
+        let bytes = u64::from(gi.seeds.count) * u64::from(RAYS) * lighting_stride::PHASE_HISTORY;
         let history = env.sparse_history(
             rdg,
             engine_render_core::HistorySignal::Indirect,

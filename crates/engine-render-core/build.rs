@@ -196,6 +196,7 @@ fn main() {
         .chain(layout::feedback::SLANG.iter().copied())
         .chain(layout::culling::SLANG.iter().copied())
         .chain(layout::draw_flags::SLANG.iter().copied())
+        .chain(layout::lighting_stride::SLANG.iter().copied())
         .map(|(name, value)| format!("static const uint {name} = {value}u;\n"))
         .collect();
     fs::write(out_dir.join("engine_layout.slang"), header).expect("write shared GPU layout");

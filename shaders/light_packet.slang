@@ -57,5 +57,6 @@ LightCell decodePacket(LightPacket a) {
 }
 
 LightPacket* lightPackets(uint64_t address,uint2 size) {
+    static_assert(sizeof(LightPacket)==STRIDE_LIGHT_PACKET, "LightPacket stride differs from host allocation");
     return (LightPacket*)(address+uint64_t(size.x)*size.y*4);
 }

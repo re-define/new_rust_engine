@@ -9,6 +9,7 @@ struct BounceJob {
 };
 
 BounceJob* bounceJobs(uint64_t queue) {
+    static_assert(sizeof(BounceJob)==STRIDE_BOUNCE_JOB, "BounceJob stride differs from host allocation");
     return (BounceJob*)(queue+16);
 }
 
