@@ -96,8 +96,9 @@ pub enum PcgMode {
     Off,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RenderOptions {
+    pub exposure: crate::CameraExposure,
     pub shadow: ShadowMode,
     pub rays: SecondaryRays,
     pub ray_wind: RayWind,

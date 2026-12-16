@@ -525,12 +525,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 kD = (1.0-F)*(1.0-metallic)*(1.0-layers.transmission)*coatTransmission(layers,NdotV);
     float3 spec_ibl = reflectedSky(layers,albedo,metallic,NdotV,eff_rough,R,pc.sky_prefilter_slot,pc.brdf_lut_slot);
     float spec_occ = specularOcclusion(NdotV,ao,eff_rough);
-    float ibl_scale = skyScale(cam);
     float3 diff_ao = multiBounceAo(ao, albedo);
 
     // Apply the receiver color only after diffuse reconstruction.
-    float3 indirect = kD * env_diff * diff_ao * ibl_scale;
-    ((uint*)pc.environment)[index]=packRadiance(spec_ibl*spec_occ*ibl_scale);
+    float3 indirect = kD * env_diff * diff_ao;
+    ((uint*)pc.environment)[index]=packRadiance(spec_ibl*spec_occ);
 
     gStorageImages[pc.out_direct_slot][tid.xy] = float4(direct, 1.0);
     gStorageImages[pc.out_indirect_slot][tid.xy] = float4(indirect, spec_occ);

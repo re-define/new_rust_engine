@@ -1,4 +1,5 @@
 import common;
+#include "camera_response.slang"
 #include "bsdf.slang"
 #include "light_sampling.slang"
 #include "world_cache.slang"
@@ -50,4 +51,11 @@ void main() {
     r[13]=all(abs(offsetSurface(0,up,-up)+up*0.012)<0.00001);
     r[14]=sizeof(SurfaceRecord)==32 && sizeof(RadianceRecord)==32;
     r[15]=sizeof(Observation)==64 && sizeof(GpuMaterial)==208 && sizeof(GpuVoxelCell)==24;
+    float3 scene=float3(0.15,3.0,16.0);
+    r[16]=all(abs(exposeScene(scene,-1.0)*2.0-exposeScene(scene,0.0))<0.00001);
+    r[17]=luminanceBin(float3(asfloat(0x7f800000u)))==0 && luminanceBin(float3(asfloat(0x7fc00000u)))==0
+        && luminanceBin(0)==0 && luminanceBin(1)>0 && luminanceBin(63000)==63;
+    float ev=adaptTo(0,2,1.0/60.0,false);
+    r[18]=abs(adaptTo(ev,2,1.0/60.0,false)-adaptTo(0,2,1.0/30.0,false))<0.00001;
+    r[19]=adaptTo(1,-1,0,true)==-1 && adaptTo(1,-1,0,false)==1;
 }

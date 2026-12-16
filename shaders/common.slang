@@ -81,7 +81,7 @@ struct GpuCamera {
     float4 camera_world_pos;   // xyz: world pos, w: time_s
     float4 sun_dir_and_hour;   // xyz: toward sky, w: hour (0..24)
     float4 moon_dir_and_wind;  // xyz: toward sky, w: wind_strength
-    float4 sky_and_exposure;   // xyz: zenith tint, w: exposure_ev
+    float4 camera_response;    // display EV, metering key, automatic EV range, reserved
     uint4 screen_and_counts;   // x: width, y: height, z: light_count, w: frame_index
     float4 jitter_and_flags;   // xy: jitter_ndc, z: taa_blend, w: denoise_mode
     float4 scene_origin_delta;    // xyz: (camera_world_pos - persistent_scene_origin), w: max_bvh_depth

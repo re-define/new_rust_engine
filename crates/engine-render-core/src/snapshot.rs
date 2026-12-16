@@ -105,7 +105,8 @@ pub struct GpuCamera {
     pub camera_world_pos: [f32; 4],
     pub sun_dir_and_hour: [f32; 4],
     pub moon_dir_and_wind: [f32; 4],
-    pub sky_and_exposure: [f32; 4],
+    /// Display gain (stops), automatic key, adaptation range, reserved.
+    pub camera_response: [f32; 4],
     pub screen_and_counts: [u32; 4],
     pub jitter_and_flags: [f32; 4],
     pub scene_origin_delta: [f32; 4],

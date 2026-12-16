@@ -146,6 +146,7 @@ impl RenderSystem for PostStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let levels = env.gpu_scene.targets.bloom_pyramid.mip_levels as usize;
         match *self {
+            Self::Adapt | Self::Histogram => env.config.options.exposure.automatic(),
             Self::BloomDown(i) => i < levels,
             Self::BloomUp(i) => (1..levels).contains(&i),
             _ => true,
@@ -181,7 +182,11 @@ impl RenderSystem for PostStage {
 
         let slot = env.frame_slot % MAX_FRAMES_IN_FLIGHT;
         let cam_bda = env.gpu_scene.frame_bufs[slot].camera_buf.device_address;
-        let exp_bda = env.gpu_scene.exposure_buf.device_address;
+        let exp_bda = if env.config.options.exposure.automatic() {
+            env.gpu_scene.exposure_buf.device_address
+        } else {
+            0
+        };
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
 
@@ -357,7 +362,14 @@ impl RenderSystem for PostStage {
                 );
             }
             Tonemap => {
-                let exp_buf = rdg.track_buffer(env.gpu_scene.exposure_buf.handle);
+                let exposure = if exp_bda != 0 {
+                    vec![(
+                        rdg.track_buffer(env.gpu_scene.exposure_buf.handle),
+                        RdgBufferUsage::ComputeStorageRead,
+                    )]
+                } else {
+                    Vec::new()
+                };
                 let tm_pc = PostPush {
                     camera_bda: cam_bda,
                     exposure_bda: exp_bda,
@@ -380,7 +392,7 @@ impl RenderSystem for PostStage {
                         RdgImageAccess::mip(bloom_id, 0, RdgUsage::ShaderSampledRead),
                         RdgImageAccess::all(ldr_id, RdgUsage::ComputeStorageWrite),
                     ],
-                    vec![(exp_buf, RdgBufferUsage::ComputeStorageRead)],
+                    exposure,
                     GpuCommand::Compute {
                         pipeline: env.gpu_scene.pipelines.post_tonemap,
                         push_constants: bytemuck::bytes_of(&tm_pc).to_vec(),

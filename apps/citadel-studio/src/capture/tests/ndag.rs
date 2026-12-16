@@ -35,6 +35,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
             radiance_cache: engine_render_core::RadianceMode::Off,
             denoise: DenoiseMode::Off,
             ray_wind: Default::default(),
+            exposure: Default::default(),
         },
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;

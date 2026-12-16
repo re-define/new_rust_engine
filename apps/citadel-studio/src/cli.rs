@@ -10,6 +10,7 @@ pub(super) const HELP: &str =
     "citadel-studio [--scene <name|folder|scene.json>] [--assets <dir>] [--npcs <count>]
   [--camera <path.json>]                   replace the camera track for this run
   [--width <pixels>] [--height <pixels>]    default 1280x720
+  [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
   [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|off] [--reflections hybrid|screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
@@ -137,6 +138,25 @@ impl Options {
                 "--record-video" => Mode::Record(value(&mut args, &flag)?),
                 _ => {
                     match flag.as_str() {
+                        "--exposure" => {
+                            use engine_render_core::CameraExposure;
+                            opts.render.exposure = match value::<String>(&mut args, &flag)?.as_str()
+                            {
+                                "auto" => CameraExposure::Auto,
+                                "fixed" => CameraExposure::Fixed {
+                                    gain_ev: value(&mut args, &flag)?,
+                                },
+                                "physical" => CameraExposure::Physical {
+                                    aperture: value(&mut args, &flag)?,
+                                    shutter_s: value(&mut args, &flag)?,
+                                    iso: value(&mut args, &flag)?,
+                                },
+                                _ => bail!(
+                                    "--exposure expects auto, fixed <gain-ev> or physical <f-number> <seconds> <iso>"
+                                ),
+                            };
+                            opts.render.exposure.gain_ev(0.)?;
+                        }
                         "--rays" => {
                             opts.render.rays = match value::<String>(&mut args, &flag)?.as_str() {
                                 "auto" => SecondaryRays::Auto,
@@ -463,6 +483,12 @@ mod tests {
             "--particles dust",
             "--shadows mega --benchmark 1 --shadow-job-limit 1",
             "--gi invalid",
+            "--exposure fixed NaN",
+            "--exposure fixed 1000",
+            "--exposure physical 2 0 200",
+            "--exposure physical 2 0.05 -1",
+            "--exposure physical 2",
+            "--exposure brightness",
             "--pcg invalid",
             "--direct invalid",
             "--list-scenes --bake-dags",
@@ -539,6 +565,7 @@ mod tests {
                 radiance_cache: RadianceMode::Auto,
                 denoise: Default::default(),
                 ray_wind: Default::default(),
+                exposure: Default::default(),
             }
         );
         Ok(())

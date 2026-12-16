@@ -208,7 +208,7 @@ uint2 reflection(GpuCamera cam,uint2 pixel,uint index) {
     // under glossy clearcoat retain their broad environment response.
     float3 sky=sampleSkyPrefilter(pc.sky,dir,rough)*base;
     if(coat>0) sky+=sampleSkyPrefilter(pc.sky,dir,l.coatRough)*coat;
-    float3 delta=(hit.light*(base+coat)-sky*skyScale(cam))*occlusion;
+    float3 delta=(hit.light*(base+coat)-sky)*occlusion;
     float3 specular=max(old+delta,0);
     // Distance in 1/64 m, confidence, source and perceptual roughness.
     uint metadata=uint(round(hit.distance*64))|(uint(round(saturate(hit.confidence)*255))<<16)|

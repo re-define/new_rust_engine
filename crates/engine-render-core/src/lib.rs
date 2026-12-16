@@ -4,6 +4,8 @@
 pub mod blackboard;
 pub mod cluster_templates;
 mod context;
+mod exposure;
+pub use exposure::CameraExposure;
 pub mod geometry_streaming;
 pub mod gpu_scene;
 pub mod layout;

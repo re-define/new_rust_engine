@@ -32,11 +32,12 @@ fn optical_shader_contracts() -> Result<()> {
     let heap = BindlessHeap::new(device.clone())?;
     let mut pool = PipelinePool::new(device.clone(), heap.pipeline_layout);
     let cs = pool.compute(&code)?;
+    const TESTS: usize = 20;
     let output = GpuBuffer::new(
         device.clone(),
         MemoryClass::Readback,
         "Optical checks",
-        64,
+        (TESTS * 4) as u64,
         vk::BufferUsageFlags::STORAGE_BUFFER,
         MemoryLocation::GpuToCpu,
     )?;
@@ -55,7 +56,7 @@ fn optical_shader_contracts() -> Result<()> {
         api.cmd_dispatch(cmd, 1, 1, 1);
     })?;
     let data = output.read_mapped()?;
-    let result = &bytemuck::cast_slice::<_, u32>(data)[..16];
+    let result = &bytemuck::cast_slice::<_, u32>(data)[..TESTS];
     for (i, &passed) in result.iter().enumerate() {
         assert_eq!(passed, 1, "optical_contracts.slang result[{i}]");
     }

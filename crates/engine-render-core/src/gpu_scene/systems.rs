@@ -554,7 +554,11 @@ impl GpuSceneCache {
                 cam.aspect.to_bits(),
                 cam.near.to_bits(),
             ],
-            options: config.options,
+            // History is scene-linear, independent of the display camera.
+            options: crate::RenderOptions {
+                exposure: crate::CameraExposure::Auto,
+                ..config.options
+            },
             taa: config.enable_taa,
             shadows: config.shadows_enabled(),
             surface_epoch: self.surfaces.edits,
@@ -626,7 +630,12 @@ impl GpuSceneCache {
                 cam.moon_toward_sky.z,
                 cam.wind_strength,
             ],
-            sky_and_exposure: [0.5, 0.72, 1.0, cam.exposure_ev],
+            camera_response: [
+                config.options.exposure.gain_ev(cam.exposure_ev)?,
+                0.24,
+                0.55,
+                0.,
+            ],
             screen_and_counts: [
                 self.targets.width,
                 self.targets.height,

@@ -10,6 +10,7 @@
 //   - True Post-TAA Contrast Adaptive Sharpening (CAS on `taa_history_next`, NEVER on raw jittered pre-TAA neighbors!).
 //   - Post-TAA Bloom compositing + 64-Bin Histogram Auto-Exposure + ACES Filmic Tone Mapping -> sRGB LDR!
 import common;
+#include "camera_response.slang"
 
 struct PostPush {
     uint64_t camera_bda;
@@ -221,15 +222,14 @@ void cs_tonemap(uint3 tid : SV_DispatchThreadID) {
 
     // Post-TAA 6-Level Dual-Kawase HDR Bloom Pyramid + 64-Bin Log-Luminance Histogram Auto-Exposure!
     float3 bloom = gTextures[pc.bloom_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
-    float ev = cam.sky_and_exposure.w + 0.25;
+    float ev = cam.camera_response.x;
     if (pc.exposure_bda != 0) {
         uint* exp_buf = (uint*)pc.exposure_bda;
-        if (exp_buf[67] != 0u) {
+        if (exp_buf[67] == cam.screen_and_counts.w+1 && isfinite(asfloat(exp_buf[64]))) {
             ev = asfloat(exp_buf[64]);
         }
     }
-    float exposure = exp2(ev);
-    float3 mapped = acesFilmic((sharpHdr + bloom * 0.065) * exposure);
+    float3 mapped = acesFilmic(exposeScene(sharpHdr + bloom * 0.065,ev));
     float3 srgb = linearToSrgb(mapped);
     gStorageImages[pc.out_ldr_slot][tid.xy] = float4(srgb, 1.0);
 }

@@ -650,3 +650,51 @@ fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<(
     assert!(rest.distance(fixed) < 1. && rest.distance(restored) < 1.);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn display_exposure_is_applied_once_and_metering_restarts_after_manual() -> Result<()> {
+    use engine_render_core::CameraExposure::{Auto, Fixed, Physical};
+    let (mut e, mut cam, phase) = fixture(RenderOptions {
+        shadow: ShadowMode::Off,
+        indirect: IndirectMode::Ibl,
+        reflections: ReflectionMode::Off,
+        ..Default::default()
+    })?;
+    e.render_config.atmosphere.mist_density_and_globals[2] = 0.;
+    let gray = e.assets.insert_named(
+        "exposure/gray",
+        MaterialAsset {
+            shading: engine_assets::ShadingModel::Emitter,
+            emissive: [0.18; 3],
+            base_color: [0., 0., 0., 1.],
+            ..Default::default()
+        },
+    );
+    panel(&mut e, &cam, gray.id, 2., 32.)?;
+    let mut measure = |mode, scene| -> Result<f32> {
+        cam.exposure_ev = scene;
+        e.render_config.options.exposure = mode;
+        Ok(capture(&mut e, &cam, phase, 1)?[0])
+    };
+    let metered = measure(Auto, 0.)?;
+    let linear = measure(Fixed { gain_ev: 0. }, 3.)?;
+    let brighter = measure(Fixed { gain_ev: 1. }, -2.)?;
+    let equivalent = measure(
+        Physical {
+            aperture: 1.,
+            shutter_s: 1.,
+            iso: 120.,
+        },
+        -6.,
+    )?;
+    let restarted = measure(Auto, 0.)?;
+    let display =
+        |x: f32| 255. * ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).powf(1. / 2.2);
+    println!(
+        "Gray chart auto {metered:.2}, gain=1 {linear:.2}, gain=2 {brighter:.2}, physical {equivalent:.2}, auto again {restarted:.2}"
+    );
+    assert!((linear - display(0.18)).abs() < 2. && (brighter - display(0.36)).abs() < 2.);
+    assert!((linear - equivalent).abs() < 1. && (metered - restarted).abs() < 2.);
+    Ok(())
+}

@@ -20,6 +20,6 @@ bool visibleRadiance(GpuCamera cam,uint64_t vis,uint source,uint normal,float3 p
 float3 outgoingRadiance(GpuCamera cam,uint64_t lights,uint64_t tlas,uint64_t table,
                        uint64_t skySh,SurfaceData s) {
     float3 direct=secondaryLight(cam,lights,tlas,table,s);
-    return direct+diffuseResponse(s)*evalSkyLightSH(skySh,s.n)*skyScale(cam);
+    return direct+diffuseResponse(s)*evalSkyLightSH(skySh,s.n);
 }
 #endif

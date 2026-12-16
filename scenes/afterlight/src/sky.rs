@@ -13,7 +13,7 @@ fn sample(hour: f32) -> CelestialFrame {
     let sun = Vec3::new(c, s * 0.82, s * 0.55 - c * 0.28).normalize();
     let day = sun.y > 0.;
     let twilight = (sun.y * 3. + 0.45).clamp(0., 1.);
-    let exposure_ev = -0.95 + 0.5 * twilight * twilight * (3. - 2. * twilight);
+    let exposure_ev = -0.70 + 0.5 * twilight * twilight * (3. - 2. * twilight);
     CelestialFrame {
         hour,
         phase: if day { "Day" } else { "Night market" },
