@@ -1064,8 +1064,22 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
     let new = distant.pop().unwrap();
     assert!(!first.light_entities.contains(&new));
     world.insert_component(new, point(1.1));
-    assert_eq!(extract(&world, 2, 1).light_entities, first.light_entities);
-    assert!(extract(&world, 3, 3).light_entities.contains(&new));
+    assert!(first.light_power_ratios.iter().all(|&r| r == 0.));
+    world.insert_component(near, point(180.));
+    let next = extract(&world, 2, 1);
+    assert_eq!(next.light_entities, first.light_entities);
+    let ratio = |scene: &RenderScene, id| {
+        scene.light_power_ratios[scene.light_entities.iter().position(|&i| i == id).unwrap()]
+    };
+    assert_eq!(ratio(&next, near), 0.5);
+    assert_eq!(ratio(&next, tube), 1.);
+    world.despawn(next.light_entities[1]);
+    let shifted = extract(&world, 3, 1);
+    assert_eq!(ratio(&shifted, near), 1.);
+    assert_eq!(ratio(&shifted, new), 0.);
+    let cut = extract(&world, 4, 4);
+    assert!(cut.light_entities.contains(&new));
+    assert!(cut.light_power_ratios.iter().all(|&r| r == 0.));
     Ok(())
 }
 

@@ -425,6 +425,9 @@ pub struct RenderScene {
     pub lights: Vec<GpuLight>,
     pub secondary_lights: Vec<GpuLight>,
     pub light_entities: Vec<EntityId>,
+    /// Previous/current scene-linear power in primary order. Zero for an
+    /// emitter absent from the previous projection. Proposal guidance only.
+    pub(crate) light_power_ratios: Vec<f32>,
     /// Resident candidates and number rejected by the finite GPU light budget.
     pub light_load: [u32; 2],
     pub primary_shadow_light_idx: u32,
@@ -478,6 +481,7 @@ pub struct SnapshotBuffers {
     lights: Vec<GpuLight>,
     secondary_lights: Vec<GpuLight>,
     light_entities: Vec<EntityId>,
+    light_power_ratios: Vec<f32>,
 }
 
 impl RenderSnapshot {
@@ -491,6 +495,7 @@ impl RenderSnapshot {
             lights: self.scene.lights,
             secondary_lights: self.scene.secondary_lights,
             light_entities: self.scene.light_entities,
+            light_power_ratios: self.scene.light_power_ratios,
         }
     }
 }

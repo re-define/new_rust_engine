@@ -75,9 +75,15 @@ impl GpuSceneCache {
                 .write_mapped(0, bytemuck::cast_slice(&snapshot.scene.secondary_lights))?;
         }
         if count > 0 {
-            self.frame_bufs[slot]
-                .lights_buf
-                .write_mapped(0, bytemuck::cast_slice(&snapshot.scene.lights[..count]))?;
+            // The optional proposal column follows only the live prefix.
+            // Keep the shared 64-byte GpuLight stride and secondary ABI.
+            let buf = &mut self.frame_bufs[slot].lights_buf;
+            let lights = bytemuck::cast_slice(&snapshot.scene.lights[..count]);
+            buf.write_mapped(0, lights)?;
+            buf.write_mapped(
+                lights.len(),
+                bytemuck::cast_slice(&snapshot.scene.light_power_ratios[..count]),
+            )?;
         }
         Ok(())
     }

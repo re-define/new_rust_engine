@@ -209,7 +209,8 @@ impl DynamicFrameBuffers {
             lights_buf: buffer(
                 MemoryClass::Frame,
                 "LightBuf",
-                (GpuSceneCache::MAX_LIGHTS * std::mem::size_of::<GpuLight>()) as u64,
+                (GpuSceneCache::MAX_LIGHTS * (std::mem::size_of::<GpuLight>() + size_of::<f32>()))
+                    as u64,
                 usage,
                 MemoryLocation::CpuToGpu,
             )?,

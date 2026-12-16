@@ -45,8 +45,7 @@ float mixturePdf(float a,float b,float probabilityB) {
 float cosinePdf(float3 n,float3 d) {
     return max(0,dot(n,d))*0.3183098861837907;
 }
-float logImportance(float3 value) {
-    float energy=max(0,lightLuma(value));
+float logImportance(float energy) {
     // Preserve the slope when 1+energy would round to one.
     return energy<0.001?1.442695*energy:log2(1+energy);
 }

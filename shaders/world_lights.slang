@@ -35,12 +35,18 @@ struct LocalRevisions {
     uint structural;
     uint moving;
 };
-LocalRevisions revisionsAt(GpuCamera cam,float3 p) {
+LocalRevisions revisionsAt(GpuCamera cam,float3 p,bool geometryOnly=false) {
     int3 c=int3(floor((p-gridOrigin(cam))/float(WORLD_LIGHT_CELL)));
     if(any(c<0)||any(c>=WORLD_GRID))return (LocalRevisions)0;
     uint* grid=(uint*)cam.world_light_grid;
-    LocalRevisions stamps={grid[influenceIndex(c)],grid[dynamicIndex(c)]};
+    LocalRevisions stamps={grid[geometryOnly?geometryIndex(c):influenceIndex(c)],grid[dynamicIndex(c)]};
     return stamps;
+}
+// A color or power edit does not move a blocker. Visibility proposals can
+// survive it; measured direct/indirect lighting still uses the full stamp.
+uint occluderRevision(GpuCamera cam,float3 p) {
+    LocalRevisions stamps=revisionsAt(cam,p,true);
+    return stamps.structural+stamps.moving;
 }
 // Reusing a world-space lighting or visibility sample without remeasuring
 // the path requires the stricter stamp, including moving occluders.

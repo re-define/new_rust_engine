@@ -2,13 +2,17 @@
 use super::*;
 use crate::layout::{GLOBAL_LIGHT_WORDS, LIGHT_GRID_FAR_METRES, MAX_LIGHTS};
 
+fn luminance(light: &GpuLight) -> f32 {
+    let [r, g, b, power] = light.color_and_power;
+    (r * 0.2126 + g * 0.7152 + b * 0.0722) * power
+}
+
 fn contribution(light: &GpuLight, relative: Vec3, reach: f32) -> f32 {
     // Projected solid angle times approximate incident power. Treat a camera
     // inside the influence as a full footprint and prefer the nearer source.
-    let [r, g, b, power] = light.color_and_power;
     let d2 = relative.length_squared();
     let footprint = (reach * reach / (d2 + 1e-3)).min(1.);
-    (r * 0.2126 + g * 0.7152 + b * 0.0722) * power * footprint / (1. + d2)
+    luminance(light) * footprint / (1. + d2)
 }
 
 impl ExtractionCache {
@@ -18,6 +22,7 @@ impl ExtractionCache {
         camera: &CameraSnapshot,
         view: &ViewFrustum,
         secondary: &mut Vec<GpuLight>,
+        power_ratios: &mut Vec<f32>,
     ) -> (Vec<GpuLight>, Vec<EntityId>, u32, [u32; 2]) {
         use crate::layout::draw_flags::{WORLD_LIGHT_CELL, WORLD_LIGHT_XZ, WORLD_LIGHT_Y};
         let half = Vec3::new(
@@ -138,12 +143,16 @@ impl ExtractionCache {
                     matches!(light.kind, LightKind::Directional { .. }) && light.casts_shadows;
                 dir_lights.push((row.id, gpu_l, caster));
             } else {
-                let keep = if self.retained_lights.contains(&id) {
-                    1.15
-                } else {
-                    1.
-                };
-                local_lights.push((row.id, gpu_l, keep * contribution(&gpu_l, rel_pos, reach)));
+                // Reuse the membership lookup. Entity generation survives
+                // sorting and prevents a recycled index inheriting a light.
+                let previous = self.retained_lights.get(&id).copied();
+                let keep = if previous.is_some() { 1.15 } else { 1. };
+                local_lights.push((
+                    row.id,
+                    gpu_l,
+                    keep * contribution(&gpu_l, rel_pos, reach),
+                    previous.unwrap_or(0.),
+                ));
             }
         }
         if secondary.len() > MAX_LIGHTS as usize {
@@ -178,6 +187,9 @@ impl ExtractionCache {
         let count = dir_lights.len() + local_lights.len();
         let mut lights = reuse_vec(std::mem::take(&mut self.spare.lights), count);
         let mut light_entities = reuse_vec(std::mem::take(&mut self.spare.light_entities), count);
+        power_ratios.clear();
+        power_ratios.reserve(count);
+        power_ratios.resize(dir_lights.len(), 0.);
         for (id, gpu_l, casts_shadows) in dir_lights {
             light_entities.push(id);
             if casts_shadows && primary_shadow_light_idx == u32::MAX {
@@ -185,8 +197,10 @@ impl ExtractionCache {
             }
             lights.push(gpu_l);
         }
-        for (id, light, _) in local_lights {
-            self.retained_lights.insert(id);
+        for (id, light, _, previous) in local_lights {
+            let power = luminance(&light);
+            power_ratios.push(if power > 0. { previous / power } else { 0. });
+            self.retained_lights.insert(id, power);
             light_entities.push(id);
             lights.push(light);
         }

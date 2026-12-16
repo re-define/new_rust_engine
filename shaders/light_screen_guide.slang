@@ -32,11 +32,14 @@ VisibilityGuide readGuide(GpuCamera cam, uint64_t address, float2 uv, float4 mot
     if(receiver!=0 && !acceptsReceiver(prior.receivers,receiver))return empty;
     return prior.votes;
 }
-float guideWeight(VisibilityGuide guide, uint key) {
+float guideWeight(VisibilityGuide guide, uint key, float previousLuminance=1.0) {
     uint word = (key >> 5) & 3u;
     uint bit = 1u << (key & 31u);
-    if ((guide.tested[word] & bit) == 0) return 0.4;
-    return (guide.visible[word] & bit) != 0 ? 1.0 : 0.1;
+    if ((guide.visible[word] & bit) != 0) return 1.0;
+    float weight=(guide.tested[word] & bit)!=0?0.1:0.4;
+    // An emitter which used to contribute almost nothing may simply have
+    // gone unsampled. Fade the penalty, never cull a nonzero target.
+    return lerp(1.0,weight,smoothstep(5.e-5,2.e-4,previousLuminance));
 }
 void observeLight(inout VisibilityGuide tile, uint key, bool visible) {
     uint4 flag = select(uint4(0,1,2,3) == ((key >> 5) & 3u), 1u << (key & 31u), 0u);

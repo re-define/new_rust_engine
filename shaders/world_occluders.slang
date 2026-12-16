@@ -75,7 +75,7 @@ void cs_scan(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     }
     if(valid) {
         if(axis==2)grid[influenceIndex(c)]+=v.x;
-        else grid[geometryIndex(c)]=v.x;
+        grid[geometryIndex(c)]=v.x;
         grid[dynamicIndex(c)]=v.y;
     }
 }

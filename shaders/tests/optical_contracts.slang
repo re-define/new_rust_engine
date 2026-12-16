@@ -127,7 +127,9 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[42]=visibilityChanged(seen,blind) && visibilityChanged(blind,seen);
     r[43]=!visibilityChanged(blind,blind) && !visibilityChanged((VisibilityGuide)0,seen);
     r[44]=guideWeight(blind,0)>0 && guideWeight(blind,0)<guideWeight(blind,1)
-       && guideWeight(blind,1)<guideWeight(seen,0);
+       && guideWeight(blind,1)<guideWeight(seen,0)
+       && guideWeight(blind,0,0)==1 && guideWeight(blind,0,1e-4)>guideWeight(blind,0)
+       && abs(guideWeight(blind,0)-0.1)<1.e-6 && abs(guideWeight(blind,1)-0.4)<1.e-6;
     observeLight(blind,128,true);
     r[45]=guideWeight(blind,0)==1 && sizeof(VisibilityGuide)==32;
     // Keep a dominant key visible to the sampler even with stale guidance.

@@ -92,8 +92,7 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
     [loop]for(uint k=0;k<resampled;k++) {
         uint dst=tailSlot((k+shift)%count,c.anchor);
         uint id=c.lights.id[dst];
-        float importance=logImportance(combined(localResponse(lights[id],s)));
-        importance*=guideWeight(guide,lightKey(lights[id]));
+        float importance=lightTarget(cam,s,lights[id],id,guide,pc.guide!=0).mass();
         float inversePdf=c.lights.weight[dst]*count;
         Reservoir<uint> r=(Reservoir<uint>)0;
         r.initialRIS(id,importance,1/inversePdf,0);
@@ -105,8 +104,7 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
             }
             DiHistory h;
             if(previousOwner(cam,plane,tap,support,h)) {
-                float target=logImportance(combined(localResponse(lights[h.lamp],s)));
-                target*=guideWeight(guide,h.key);
+                float target=lightTarget(cam,s,lights[h.lamp],h.lamp,guide,pc.guide!=0).mass();
                 float u=seq.random(1+k);
                 if(target>0 && isfinite(target)) {
                     if(k==0) {

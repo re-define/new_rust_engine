@@ -41,7 +41,7 @@ LightCell generateCell(GpuCamera cam,DirectReceiver s,uint2 px,uint2 coord) {
         c.flags|=CELL_DENSE;
         float2 uv=(float2(px)+0.5)/size;
         if((pc.flags&4u)!=0) {
-            c.receiver=receiverKey(cam,s.p,s.n,localRevision(cam,s.p));
+            c.receiver=receiverKey(cam,s.p,s.n,occluderRevision(cam,s.p));
             prior=readGuide(cam,pc.previousGuide,uv,motion,c.receiver);
             if(pc.worldGuide!=0)
                 prior=lookupWorldGuide(cam,pc.worldGuide,c.receiver,prior);
@@ -61,11 +61,11 @@ LightCell generateCell(GpuCamera cam,DirectReceiver s,uint2 px,uint2 coord) {
             if(!reaches(l,s))continue;
         }
         // A short list is already exact. No need to run LTC / GGX twice.
-        float m=costly>budget?logImportance(combined(localResponse(l,s))):1;
-        float guiding=castsLocalShadow(l)?guideWeight(prior,lightKey(l)):1;
-        if(pc.stageOutput!=0 && m>0)
+        LightTarget target={1,1};
+        if(costly>budget)target=lightTarget(cam,s,l,id,prior,c.receiver!=0);
+        if(pc.stageOutput!=0 && target.strength>0)
             c.support+=mixBits((id+1)*0x9e3779b9u^lightKey(l));
-        offerLight(stream,id,m,guiding);
+        offerLight(stream,id,target.strength,target.guide);
     }
     c.lights=finishLights(stream,u.y);
     c.flags|=min(stream.count,budget);
