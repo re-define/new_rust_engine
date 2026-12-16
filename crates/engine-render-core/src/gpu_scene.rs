@@ -3,11 +3,11 @@
 use crate::cluster_args;
 use crate::geometry_streaming::GeometryStreamingSystem;
 use crate::snapshot::{
-    CAMERA_FLAG_RESET_HISTORY, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuCamera,
-    GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuMaterial, GpuMeshTableEntry,
-    GpuPrevModel, GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR,
-    INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_INDEX_U16, RenderSnapshot,
-    encode_material_gpu, mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
+    FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
+    GpuInstancePatch, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc,
+    GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_VSM_STATIC_SKIN,
+    MESH_FLAG_INDEX_U16, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
+    pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
@@ -127,13 +127,9 @@ pub struct GpuSceneCache {
     /// Chunk-quantized LWC scene origin (1024m snap) keeping static instances bit-identical in `instances_gpu_buf`!
     scene_origin: glam::DVec3,
     scene_origin_initialized: bool,
-    last_cam_world_pos: glam::DVec3,
-    last_view_direction: glam::Vec3,
-    last_frame_index: u64,
+    pub(crate) view_history: crate::history::ViewHistory,
     pub reset_reconstruction: bool,
-    previous_view: Option<systems::ViewKey>,
     key_history: light_history::KeyHistory,
-    previous_jitter: [f32; 2],
     instances: instances::Instances,
     frame_stamp: u64,
     geometry_revision: u32,
@@ -394,13 +390,9 @@ impl GpuSceneCache {
             instances_gpu_buf,
             scene_origin: glam::DVec3::ZERO,
             scene_origin_initialized: false,
-            last_cam_world_pos: glam::DVec3::ZERO,
-            last_view_direction: glam::Vec3::ZERO,
-            last_frame_index: 0,
+            view_history: Default::default(),
             reset_reconstruction: true,
-            previous_view: None,
             key_history: Default::default(),
-            previous_jitter: [0.; 2],
             instances: instances::Instances::default(),
             frame_stamp: 0,
             memory: Default::default(),

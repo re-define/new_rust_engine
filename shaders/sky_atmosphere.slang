@@ -406,7 +406,7 @@ void cs_ibl_prefilter(uint3 tid : SV_DispatchThreadID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     uint band = tid.x / 64u;
     uint frame_idx = cam.screen_and_counts.w;
-    bool reset_hist = (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0u;
+    bool reset_hist = (cam.camera_flags & CAMERA_FLAG_RESET_SKY) != 0u;
     if (!reset_hist && (frame_idx & 3u) != band) return; // Time-sliced 1 roughness band / frame!
 
     uint lx = tid.x % 64u;

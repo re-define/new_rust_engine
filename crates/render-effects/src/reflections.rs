@@ -69,9 +69,10 @@ impl RenderSystem for Reflections {
         let paths = if matches!(self, Self::Trace) && env.config.options.restir.reflection {
             Some(env.sparse_history(
                 rdg,
+                engine_render_core::HistorySignal::Reflection,
                 ["SpecularPathA", "SpecularPathB"],
                 u64::from(w) * u64::from(h) * 32,
-                ["ResetSpecularPath", "ResetPreviousSpecularPath"],
+                "ResetSpecularPath",
             )?)
         } else {
             None

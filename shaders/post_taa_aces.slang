@@ -94,7 +94,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
     float2 texSize = float2(pc.width, pc.height);
     float2 uv = (float2(tid.xy) + 0.5) / texSize;
 
-    if (pc.enable_taa != 0u && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) == 0u) {
+    if (pc.enable_taa != 0u && (cam.camera_flags & CAMERA_FLAG_RESET_DISPLAY) == 0u) {
         // 3x3 neighborhood stats in UE 5.7 perceptual GCS (`c / (c + 0.17)`)
         // World samples are shifted by +jitter in the unjittered pixel frame.
         // Reconstruct the current value at the resolve center before blending.

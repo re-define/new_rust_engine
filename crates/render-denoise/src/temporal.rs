@@ -147,7 +147,13 @@ impl RenderSystem for Temporal {
             }
         };
         let stride = if matches!(self, Self::Direct) { 32 } else { 16 };
-        let history = env.pixel_history(rdg, names, stride)?;
+        use engine_render_core::HistorySignal;
+        let signal = match self {
+            Self::Shadow => HistorySignal::Shadow,
+            Self::Direct => HistorySignal::Direct,
+            Self::Reflection => HistorySignal::Reflection,
+        };
+        let history = env.pixel_history(rdg, signal, names, stride)?;
         history.declare(rdg, &mut buffers);
         let pc = Push {
             camera: frame.camera_buf.device_address,

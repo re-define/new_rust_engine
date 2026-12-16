@@ -68,21 +68,17 @@ pub struct SpecularSignal {
 
 #[derive(Clone, Copy)]
 pub struct PixelHistory {
-    pub previous: ComputeBuffer,
+    pub previous: Option<ComputeBuffer>,
     pub current: ComputeBuffer,
 }
 impl PixelHistory {
     pub fn previous_address(&self) -> u64 {
-        if self.previous.fresh {
-            0
-        } else {
-            self.previous.address
-        }
+        self.previous.map_or(0, |p| p.address)
     }
     /// Read an already produced pair in a later pass, without republishing it.
     pub fn read_pair(self, buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>) -> [u64; 2] {
-        if !self.previous.fresh {
-            buffers.push((self.previous.id, RdgBufferUsage::ComputeStorageRead));
+        if let Some(previous) = self.previous {
+            buffers.push((previous.id, RdgBufferUsage::ComputeStorageRead));
         }
         buffers.push((self.current.id, RdgBufferUsage::ComputeStorageRead));
         [self.previous_address(), self.current.address]
@@ -93,8 +89,8 @@ impl PixelHistory {
         buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
     ) {
         use crate::RdgBufferUsage as Access;
-        if !self.previous.fresh {
-            buffers.push((self.previous.id, Access::ComputeStorageRead));
+        if let Some(previous) = self.previous {
+            buffers.push((previous.id, Access::ComputeStorageRead));
         }
         buffers.push((self.current.id, Access::ComputeStorageWrite));
         rdg.mark_external_buffer_output(self.current.id);

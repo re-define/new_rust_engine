@@ -1,7 +1,7 @@
 //! Feature systems share a read-only frame and emit GPU systems into a single graph.
 use crate::{
-    ComputeBuffer, GpuSceneCache, GpuSystemGraph, PixelHistory, RdgBufferId, RdgBufferUsage,
-    RenderBlackboard, RenderConfig, RenderSnapshot,
+    ComputeBuffer, GpuSceneCache, GpuSystemGraph, HistorySignal, PixelHistory, RdgBufferId,
+    RdgBufferUsage, RenderBlackboard, RenderConfig, RenderSnapshot,
     gpu_scene::{DrawBatch, DynamicFrameBuffers},
 };
 use anyhow::Result;
@@ -78,12 +78,13 @@ impl<'a> RenderContext<'a> {
     pub fn pixel_history(
         &self,
         rdg: &mut GpuSystemGraph,
+        signal: HistorySignal,
         names: [&'static str; 2],
         stride: u64,
     ) -> Result<PixelHistory> {
         let t = &self.gpu_scene.targets;
         let bytes = u64::from(t.width) * u64::from(t.height) * stride + 16;
-        self.compute_history(rdg, names, bytes)
+        self.compute_history(rdg, signal, names, bytes)
     }
 
     /// Select a frame pair by submitted frame ID. The producer is responsible
@@ -91,33 +92,42 @@ impl<'a> RenderContext<'a> {
     pub fn compute_history(
         &self,
         rdg: &mut GpuSystemGraph,
+        signal: HistorySignal,
         names: [&'static str; 2],
         bytes: u64,
     ) -> Result<PixelHistory> {
         let ping = self.snapshot.time.frame_id as usize & 1;
-        let previous = self.compute_buffer(rdg, names[ping ^ 1], bytes)?;
         let current = self.compute_buffer(rdg, names[ping], bytes)?;
+        // Look up the previous allocation only. Allocating it on a cold
+        // frame creates an uninitialized buffer which appears live on reuse.
+        let previous = if self.gpu_scene.view_history.accepts(signal) {
+            let pool = self.gpu_scene.targets.compute_buffers.lock().unwrap();
+            pool.get(names[ping ^ 1])
+                .filter(|b| b.size == bytes)
+                .map(|b| ComputeBuffer {
+                    id: rdg.import_graphics_compute(b.handle, false),
+                    address: b.device_address,
+                    fresh: false,
+                })
+        } else {
+            None
+        };
         Ok(PixelHistory { previous, current })
     }
 
-    /// Sparse producers only write selected records. Initialize both ping-pong
-    /// buffers on first use; a frame stamp in each record rejects missed frames.
+    /// Sparse producers write selected records. Clear the destination on
+    /// first use and after a discontinuity. Per-record stamps reject gaps.
     pub fn sparse_history(
         &self,
         rdg: &mut GpuSystemGraph,
+        signal: HistorySignal,
         names: [&'static str; 2],
         bytes: u64,
-        init: [&'static str; 2],
+        init: &'static str,
     ) -> Result<PixelHistory> {
-        let mut pair = self.compute_history(rdg, names, bytes)?;
-        if pair.current.fresh {
-            pair.current.clear(rdg, init[0]);
-        }
-        if pair.previous.fresh {
-            pair.previous.clear(rdg, init[1]);
-            // The initialized empty previous frame must be declared as an
-            // input so the graph retains its clear and transfer barrier.
-            pair.previous.fresh = false;
+        let pair = self.compute_history(rdg, signal, names, bytes)?;
+        if pair.current.fresh || pair.previous.is_none() {
+            pair.current.clear(rdg, init);
         }
         Ok(pair)
     }

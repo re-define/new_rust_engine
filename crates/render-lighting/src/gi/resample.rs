@@ -69,9 +69,10 @@ impl RenderSystem for ResampleProbeRays {
         let bytes = u64::from(gi.seeds.count) * u64::from(RAYS) * 16;
         let history = env.sparse_history(
             rdg,
+            engine_render_core::HistorySignal::Indirect,
             ["GiReservoirA", "GiReservoirB"],
             bytes,
-            ["ResetGiReservoir", "ResetPreviousGiReservoir"],
+            "ResetGiReservoir",
         )?;
         let mut buffers = vec![
             (gi.work.id, Read),
@@ -81,9 +82,7 @@ impl RenderSystem for ResampleProbeRays {
             (rdg.track_buffer(fb.vis_frame_buf.handle), Read),
             (rdg.track_buffer(fb.feedback_buf.handle), Both),
         ];
-        let atlas = if let Some(atlas) = gi.previous
-            && !atlas.fresh
-        {
+        let atlas = if let Some(atlas) = gi.previous {
             buffers.push((atlas.id, Read));
             atlas.address
         } else {

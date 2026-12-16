@@ -57,6 +57,9 @@ pub mod draw_flags {
         CAMERA_FLAG_RESET_HISTORY: u32 = 1;
         CAMERA_FLAG_CAMERA_CUT: u32 = 1<<3;
         CAMERA_FLAG_HARDWARE_TRACE: u32 = 1<<4;
+        CAMERA_FLAG_RESET_DISPLAY: u32 = 1<<5;
+        CAMERA_FLAG_RESET_SKY: u32 = 1<<6;
+        CAMERA_FLAG_STATIC_RAYS: u32 = 1<<7;
         CAMERA_FLAG_SUN_SHADOW:u32=1<<1;
         CAMERA_FLAG_LOCAL_SHADOW:u32=1<<2;
         WORLD_LIGHT_XZ:u32=48;

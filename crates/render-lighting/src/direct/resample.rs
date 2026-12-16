@@ -47,13 +47,13 @@ impl RenderSystem for ResampleLocalLights {
         let fb = env.frame_buffers();
         let t = &scene.targets;
         let pixels = u64::from(t.width) * u64::from(t.height);
-        // One stamped DiHistory per possible owner. Sparse writes never
-        // require clearing old frames, only initializing the allocation.
+        // One stamped DiHistory per possible owner.
         let history = env.sparse_history(
             rdg,
+            engine_render_core::HistorySignal::Direct,
             ["DiReservoirA", "DiReservoirB"],
             pixels * 32,
-            ["ResetDiReservoir", "ResetPreviousDiReservoir"],
+            "ResetDiReservoir",
         )?;
         let support = cells.support.context("missing proposal support")?;
         let mut buffers = vec![

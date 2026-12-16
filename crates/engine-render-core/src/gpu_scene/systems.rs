@@ -2,16 +2,6 @@
 use super::batches::IndexedBatches;
 use super::*;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct ViewKey {
-    size: [u32; 2],
-    projection: [u32; 3],
-    options: crate::RenderOptions,
-    taa: bool,
-    shadows: bool,
-    surface_epoch: u32,
-    atmosphere: u32,
-}
 use crate::GeometryTuning;
 use crate::snapshot::CameraPacket;
 
@@ -519,7 +509,8 @@ impl GpuSceneCache {
         slot: usize,
         snapshot: &RenderSnapshot,
         config: &crate::RenderConfig,
-        shadows_enabled: bool,
+        rays: crate::config::RayDemand,
+        lighting: crate::LightingDemand,
     ) -> Result<()> {
         let budgets = config.page_budgets;
         let cam_wp = snapshot.camera.world_pos;
@@ -553,66 +544,17 @@ impl GpuSceneCache {
         let anchor = (cam_wp / cell).floor();
         let sky_revision = self.key_history.update(primary, weather_revision);
 
-        let direction = (cam.target - cam.world_pos).as_vec3().normalize_or_zero();
-        let view_key = ViewKey {
-            size: [cam.width, cam.height],
-            projection: [
-                cam.fov_y_rad.to_bits(),
-                cam.aspect.to_bits(),
-                cam.near.to_bits(),
-            ],
-            // The scene-linear signals are independent of display exposure
-            // and proposal selection. Restarted reservoirs reject skipped
-            // frames and the reflection history tags its ray convention.
-            // Do not reset world caches, motion or other active signals.
-            options: crate::RenderOptions {
-                exposure: crate::CameraExposure::Auto,
-                restir: crate::ResamplingOptions::default(),
-                ..config.options
-            },
-            taa: config.enable_taa,
-            shadows: config.shadows_enabled(),
-            atmosphere: weather_revision,
-            surface_epoch: self.surfaces.edits,
-        };
-        let prev_eye = (self.last_cam_world_pos - cam_wp).as_vec3();
-        let prev_jitter = self.previous_jitter;
-        // Changing a rendering algorithm invalidates its samples, not the
-        // camera adaptation or the elapsed time for world displacement.
-        let pipeline_changed = self.previous_view != Some(view_key);
-        let camera_cut = snapshot.time.resets_history()
-            || snapshot.time.frame_id <= 1
-            || direction.dot(self.last_view_direction) < 0.7
-            || snapshot.time.frame_id != self.last_frame_index.wrapping_add(1)
-            || (cam_wp - self.last_cam_world_pos).length() > 25.0;
-        self.previous_view = Some(view_key);
-        self.previous_jitter = cam.jitter_ndc;
-        self.last_view_direction = direction;
-        self.last_cam_world_pos = cam_wp;
-        self.last_frame_index = snapshot.time.frame_id;
-        self.reset_reconstruction = camera_cut || pipeline_changed;
-        let mut camera_flags = if self.reset_reconstruction {
-            CAMERA_FLAG_RESET_HISTORY
-        } else {
-            0
-        };
-
-        if camera_cut {
-            camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT;
-        }
-        if matches!(
-            config.options.rays,
-            crate::SecondaryRays::Auto | crate::SecondaryRays::Hardware
-        ) && self.device.mega.is_some()
-        {
-            camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_HARDWARE_TRACE;
-        }
-        if config.shadows_enabled() {
-            camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_SUN_SHADOW;
-        }
-        if config.local_shadows_enabled() {
-            camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_LOCAL_SHADOW;
-        }
+        let inputs = crate::history::Inputs::new(
+            config,
+            rays,
+            lighting,
+            self.surfaces.edits,
+            weather_revision,
+        );
+        let previous = self.view_history.advance(cam, snapshot.time, inputs);
+        let camera_flags = previous.flags;
+        self.reset_reconstruction =
+            camera_flags & crate::layout::draw_flags::CAMERA_FLAG_RESET_DISPLAY != 0;
         let mesh_table_bda = self.mesh_table_buf.device_address;
         let instances_gpu_bda = self.instances_gpu_buf.device_address;
         let skins_gpu_bda = self.frame_bufs[slot].skins_gpu_buf.device_address;
@@ -684,7 +626,9 @@ impl GpuSceneCache {
                 + std::mem::offset_of!(CameraPacket, root_addresses) as u64,
             geom_stream_pool_bda: self.geom_streaming.stream_pool_bda(),
             feedback_mask: crate::paging::FEEDBACK_MASK,
-            shadow_streaming: u32::from(shadows_enabled && budgets.shadow_geometry_installs > 0),
+            shadow_streaming: u32::from(
+                config.shadows_enabled() && !rays.primary && budgets.shadow_geometry_installs > 0,
+            ),
             geom_feedback_bda: self.frame_bufs[slot].geom_feedback_buf.device_address,
             geom_page_used_bits_bda: self.frame_bufs[slot].geom_page_used_bits_buf.device_address,
             assembly_transforms_bda: self.assembly_transforms_buf.device_address,
@@ -697,8 +641,8 @@ impl GpuSceneCache {
             surface_epoch: self.surfaces.edits,
             primary_lights: self.frame_bufs[slot].lights_buf.device_address,
             sky_sh: self.sky_sh_buf.device_address,
-            previous_eye: prev_eye.extend(0.).to_array(),
-            previous_jitter: prev_jitter,
+            previous_eye: previous.eye.extend(0.).to_array(),
+            previous_jitter: previous.jitter,
             atmosphere_bda: self.frame_bufs[slot].atmosphere_buf.device_address,
             expansion_groups: config
                 .geometry
@@ -733,11 +677,12 @@ impl GpuSceneCache {
         let mut ws = config.world_surface;
         ws.weather_and_globals[2] = self.vt.stats.residency_mip_bias;
         // Displacement uses the render clock, which can pause or scrub independently of simulation.
-        ws.weather_and_globals[3] = if camera_cut {
-            0.0
-        } else {
-            snapshot.time.input.dt()
-        };
+        ws.weather_and_globals[3] =
+            if camera_flags & crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT != 0 {
+                0.0
+            } else {
+                snapshot.time.input.dt()
+            };
         let fb = &mut self.frame_bufs[slot];
         fb.world_surface_buf
             .write_mapped(0, bytemuck::bytes_of(&ws))?;

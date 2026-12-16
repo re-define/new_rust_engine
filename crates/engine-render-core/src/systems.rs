@@ -369,12 +369,7 @@ impl RenderSystemGraph {
                     config.page_budgets,
                     snapshot.time.frame_id,
                 )?,
-                ViewUniforms => scene.write_view(
-                    slot,
-                    snapshot,
-                    config,
-                    config.shadows_enabled() && !rays.primary,
-                )?,
+                ViewUniforms => scene.write_view(slot, snapshot, config, rays, lighting)?,
                 SceneTransfer => scene.stage_scene_tables(staging, current, &mut copies)?,
                 TextureStreaming => {
                     let (buffers, images) = scene.vt.tick_svt_feedback_and_uploads(

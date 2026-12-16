@@ -6,6 +6,8 @@ pub mod cluster_templates;
 mod config;
 mod context;
 mod exposure;
+mod history;
+pub use history::HistorySignal;
 mod signals;
 pub use exposure::CameraExposure;
 pub mod geometry_streaming;

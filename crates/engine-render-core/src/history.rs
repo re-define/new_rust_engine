@@ -1,0 +1,279 @@
+//! A camera discontinuity and a change of estimator have different lifetimes.
+//! Compare effective inputs after resource negotiation. Histories additionally
+//! check the submitted frame, jitter and receiver on the GPU.
+use crate::config::RayDemand;
+use crate::layout::draw_flags::*;
+use crate::{CameraSnapshot, LightingDemand, RayWind, RenderConfig, RenderOptions, SecondaryRays};
+use engine_core::time::FrameTime;
+use glam::{DVec3, Vec3};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistorySignal {
+    Shadow,
+    Direct,
+    Indirect,
+    Reflection,
+}
+
+#[derive(Default)]
+pub(crate) struct ViewHistory {
+    last: Option<View>,
+    reuse: Reuse,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Reuse {
+    shadow: bool,
+    direct: bool,
+    indirect: bool,
+    reflection: bool,
+}
+
+pub(crate) struct PreviousView {
+    pub eye: Vec3,
+    pub jitter: [f32; 2],
+    pub flags: u32,
+}
+
+struct View {
+    frame: u64,
+    position: DVec3,
+    forward: Vec3,
+    jitter: [f32; 2],
+    projection: [u32; 5],
+    inputs: Inputs,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Inputs {
+    options: RenderOptions,
+    rays: RayDemand,
+    caches: [bool; 2],
+    flags: u32,
+    taa: bool,
+    surface: u32,
+    atmosphere: u32,
+}
+
+impl Inputs {
+    pub fn new(
+        config: &RenderConfig,
+        rays: RayDemand,
+        lighting: LightingDemand,
+        surface: u32,
+        atmosphere: u32,
+    ) -> Self {
+        let options = config.options;
+        let hardware =
+            rays.surface && matches!(options.rays, SecondaryRays::Auto | SecondaryRays::Hardware);
+        let mut flags = 0;
+        if config.shadows_enabled() {
+            flags |= CAMERA_FLAG_SUN_SHADOW;
+        }
+        if config.local_shadows_enabled() {
+            flags |= CAMERA_FLAG_LOCAL_SHADOW;
+        }
+        if hardware {
+            flags |= CAMERA_FLAG_HARDWARE_TRACE;
+        }
+        if rays.surface && options.ray_wind == RayWind::Static {
+            flags |= CAMERA_FLAG_STATIC_RAYS;
+        }
+        Self {
+            options,
+            rays,
+            flags,
+            surface,
+            atmosphere,
+            taa: config.enable_taa,
+            caches: [lighting.world, lighting.directional && rays.surface],
+        }
+    }
+
+    // A quality change which only alters the proposal, number of trials, or
+    // display exposure does not change the target scene-linear radiance.
+    fn compare(self, old: Self) -> (Reuse, u32) {
+        let a = self.options;
+        let b = old.options;
+        let changed = self.flags ^ old.flags;
+        let geometry = self.surface == old.surface;
+        let wind = a.ray_wind == b.ray_wind;
+        let sky = self.atmosphere == old.atmosphere && a.clouds == b.clouds && a.fog == b.fog;
+        let shadow = geometry
+            && self.rays.primary == old.rays.primary
+            && changed & CAMERA_FLAG_SUN_SHADOW == 0
+            && (!self.rays.primary || wind);
+        let direct = geometry
+            && a.direct == b.direct
+            && self.rays.local == old.rays.local
+            && changed & CAMERA_FLAG_LOCAL_SHADOW == 0
+            && (!self.rays.local || wind);
+        // Screen probes and specular paths share hit shading, not their
+        // directional and pixel histories. Use active cache layers, not requests.
+        let incident = geometry && sky && changed == 0 && self.rays.surface == old.rays.surface;
+        let indirect = incident && a.indirect == b.indirect && self.caches == old.caches;
+        let reflection = incident
+            && a.reflections == b.reflections
+            && self.reflection_caches() == old.reflection_caches();
+        let display = shadow
+            && direct
+            && indirect
+            && reflection
+            && self.taa == old.taa
+            && a.reconstruction == b.reconstruction
+            && a.transmission == b.transmission
+            && a.denoise == b.denoise
+            && a.particles == b.particles
+            && a.pcg == b.pcg;
+        let mut flags = 0;
+        if !display {
+            flags |= CAMERA_FLAG_RESET_DISPLAY;
+        }
+        if !sky {
+            flags |= CAMERA_FLAG_RESET_SKY;
+        }
+        (
+            Reuse {
+                shadow,
+                direct,
+                indirect,
+                reflection,
+            },
+            flags,
+        )
+    }
+
+    fn reflection_caches(self) -> [bool; 2] {
+        if self.options.reflection_cache == crate::ReflectionCache::Off {
+            [false; 2]
+        } else {
+            self.caches
+        }
+    }
+}
+
+impl ViewHistory {
+    pub fn accepts(&self, signal: HistorySignal) -> bool {
+        match signal {
+            HistorySignal::Shadow => self.reuse.shadow,
+            HistorySignal::Direct => self.reuse.direct,
+            HistorySignal::Indirect => self.reuse.indirect,
+            HistorySignal::Reflection => self.reuse.reflection,
+        }
+    }
+
+    pub fn advance(
+        &mut self,
+        cam: &CameraSnapshot,
+        time: FrameTime,
+        inputs: Inputs,
+    ) -> PreviousView {
+        let view = View {
+            frame: time.frame_id,
+            position: cam.world_pos,
+            forward: (cam.target - cam.world_pos).as_vec3().normalize_or_zero(),
+            jitter: cam.jitter_ndc,
+            projection: [
+                cam.width,
+                cam.height,
+                cam.fov_y_rad.to_bits(),
+                cam.aspect.to_bits(),
+                cam.near.to_bits(),
+            ],
+            inputs,
+        };
+        let last = self.last.as_ref();
+        let cut = time.resets_history()
+            || last.is_none_or(|p| {
+                view.frame != p.frame.wrapping_add(1)
+                    || view.forward.dot(p.forward) < 0.7
+                    || (view.position - p.position).length_squared() > 25. * 25.
+            });
+        let mut flags = inputs.flags;
+        if cut {
+            flags |= CAMERA_FLAG_CAMERA_CUT;
+        }
+        let (eye, jitter) = if let Some(p) =
+            last.filter(|p| !cut && p.projection == view.projection)
+        {
+            let (reuse, reset) = inputs.compare(p.inputs);
+            self.reuse = reuse;
+            flags |= reset;
+            ((p.position - view.position).as_vec3(), p.jitter)
+        } else {
+            self.reuse = Reuse::default();
+            flags |= CAMERA_FLAG_RESET_HISTORY | CAMERA_FLAG_RESET_DISPLAY | CAMERA_FLAG_RESET_SKY;
+            (Vec3::ZERO, view.jitter)
+        };
+        self.last = Some(view);
+        PreviousView { eye, jitter, flags }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DirectMode, LightGuideMode, LightSamples, ReflectionCache, SurfaceMode};
+
+    fn active() -> Inputs {
+        let config = RenderConfig::default();
+        Inputs::new(
+            &config,
+            RayDemand {
+                primary: true,
+                local: true,
+                surface: true,
+            },
+            LightingDemand {
+                world: true,
+                directional: true,
+                ..Default::default()
+            },
+            15,
+            7,
+        )
+    }
+
+    #[test]
+    fn change_proposals_without_changing_scene_radiance() {
+        let a = active();
+        let mut b = a;
+        b.options.light_samples = LightSamples::One;
+        b.options.light_guide = LightGuideMode::World;
+        b.options.restir.direct = true;
+        b.options.exposure = crate::CameraExposure::Fixed { gain_ev: -1. };
+        let (reuse, reset) = b.compare(a);
+        assert!(reuse.shadow && reuse.direct && reuse.indirect && reuse.reflection);
+        assert_eq!(reset, 0);
+    }
+
+    #[test]
+    fn changing_one_provider_does_not_discard_other_signals() {
+        let a = active();
+        let mut b = a;
+        b.options.reflection_cache = ReflectionCache::Off;
+        let (r, flags) = b.compare(a);
+        assert!(r.shadow && r.direct && r.indirect && !r.reflection);
+        assert_eq!(flags, CAMERA_FLAG_RESET_DISPLAY);
+        b = a;
+        b.options.direct = DirectMode::Clustered;
+        let (r, flags) = b.compare(a);
+        assert!(r.shadow && !r.direct && r.indirect && r.reflection);
+        assert_eq!(flags, CAMERA_FLAG_RESET_DISPLAY);
+        b = a;
+        b.options.transmission = SurfaceMode::Off;
+        let (r, flags) = b.compare(a);
+        assert!(r.shadow && r.direct && r.indirect && r.reflection);
+        assert_eq!(flags, CAMERA_FLAG_RESET_DISPLAY);
+        b = a;
+        b.flags ^= CAMERA_FLAG_HARDWARE_TRACE;
+        let (r, flags) = b.compare(a);
+        assert!(r.shadow && r.direct && !r.indirect && !r.reflection);
+        assert_eq!(flags, CAMERA_FLAG_RESET_DISPLAY);
+        b = a;
+        b.surface += 1;
+        let (r, flags) = b.compare(a);
+        assert!(!r.shadow && !r.direct && !r.indirect && !r.reflection);
+        assert_eq!(flags, CAMERA_FLAG_RESET_DISPLAY);
+    }
+}

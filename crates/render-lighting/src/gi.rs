@@ -92,15 +92,25 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     // implicitly enable temporal accumulation or allocate pixel histories.
     let (directions, previous) =
         if env.config.integrate_probes() || env.config.options.restir.indirect {
-            let atlas = env.compute_history(rdg, ["GiAtlasA", "GiAtlasB"], bytes)?;
-            (atlas.current, Some(atlas.previous))
+            let atlas = env.compute_history(
+                rdg,
+                engine_render_core::HistorySignal::Indirect,
+                ["GiAtlasA", "GiAtlasB"],
+                bytes,
+            )?;
+            (atlas.current, atlas.previous)
         } else {
             (env.compute_buffer(rdg, "GiAtlasA", bytes)?, None)
         };
     let filter = if env.config.integrate_probes() {
         Some(Filter {
             filtered: env.compute_buffer(rdg, "GiFiltered", bytes)?,
-            pixels: env.pixel_history(rdg, ["GiPixelsA", "GiPixelsB"], 16)?,
+            pixels: env.pixel_history(
+                rdg,
+                engine_render_core::HistorySignal::Indirect,
+                ["GiPixelsA", "GiPixelsB"],
+                16,
+            )?,
         })
     } else {
         None
@@ -210,8 +220,10 @@ impl RenderSystem for Gi12 {
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             noise: scene.lighting_luts.blue_noise,
             history: match self {
-                Schedule | Scatter => previous.map_or(0, |p| 1 + u32::from(!p.fresh)),
-                Resolve => filter.map_or(0, |f| 1 + u32::from(!f.pixels.previous.fresh)),
+                Schedule | Scatter if filter.is_some() || env.config.options.restir.indirect => {
+                    1 + u32::from(previous.is_some())
+                }
+                Resolve => filter.map_or(0, |f| 1 + u32::from(f.pixels.previous.is_some())),
                 _ => 0,
             },
             step_size: 0,
@@ -249,7 +261,6 @@ impl RenderSystem for Gi12 {
         }
         if (matches!(self, Schedule) || (matches!(self, Scatter) && filter.is_some()))
             && let Some(atlas) = previous
-            && !atlas.fresh
         {
             pc.history_src = atlas.address;
             buffers.push((atlas.id, Read));
@@ -336,7 +347,7 @@ impl RenderSystem for Gi12 {
                     (scratch.id, Read),
                     (directions.id, Write),
                 ]);
-                if previous.is_some() {
+                if pc.history != 0 {
                     rdg.mark_external_buffer_output(directions.id);
                 }
                 (

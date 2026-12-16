@@ -110,8 +110,10 @@ struct TileVotes {
 impl LightProposals {
     /// Candidate proposals can consult previous votes, never modify them.
     pub fn previous_visibility(&self, env: &RenderContext) -> Option<ComputeBuffer> {
-        let previous = self.votes?.history.previous;
-        (uses_light_guide(env.config) && !previous.fresh).then_some(previous)
+        self.votes?
+            .history
+            .previous
+            .filter(|_| uses_light_guide(env.config))
     }
 
     fn allocate(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<Self> {
@@ -133,8 +135,12 @@ impl LightProposals {
             let bytes = 16 + tiles * 40; // guide stamp and VisibilityTile records
             let raw = env.compute_buffer(rdg, "LightVisibilityVotes", bytes)?;
             raw.clear(rdg, "ResetLightVisibility");
-            let history =
-                env.compute_history(rdg, ["LightVisibilityA", "LightVisibilityB"], bytes)?;
+            let history = env.compute_history(
+                rdg,
+                engine_render_core::HistorySignal::Direct,
+                ["LightVisibilityA", "LightVisibilityB"],
+                bytes,
+            )?;
             Some(TileVotes { raw, history })
         } else {
             None
@@ -197,9 +203,9 @@ impl LightProposals {
         if let Some(TileVotes { raw, history }) = votes {
             if matches!(stage, Generate) && uses_light_guide(env.config) {
                 buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
-                if !history.previous.fresh {
-                    buffers.push((history.previous.id, Read));
-                    pc.guide[0] = history.previous.address;
+                if let Some(previous) = history.previous {
+                    buffers.push((previous.id, Read));
+                    pc.guide[0] = previous.address;
                 }
             }
             if matches!(stage, Visibility) {

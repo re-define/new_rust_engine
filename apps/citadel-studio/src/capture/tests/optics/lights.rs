@@ -820,3 +820,61 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires MegaGeometry, Vulkan and Afterlight assets"]
+fn changing_direct_sampling_preserves_probe_and_cache_history_until_a_cut() -> Result<()> {
+    let (mut e, cam, phase) = fixture(RenderOptions::default())?;
+    let mat = e
+        .assets
+        .insert_named("history/receiver", MaterialAsset::default());
+    panel(&mut e, &cam, mat.id, 3., 20.)?;
+    panel(&mut e, &cam, mat.id, -4., 20.)?;
+    let mut start = u64::MAX;
+    let mut cut = None;
+    let mut checked = 0;
+    let mut cleared = false;
+    for i in 0..42 {
+        let mut input = FrameInput::WARMUP;
+        if (22..32).contains(&i) {
+            let o = &mut e.render_config.options;
+            o.light_samples = [LightSamples::Two, LightSamples::One][i % 2];
+            o.direct = [DirectMode::MegaFull, DirectMode::Mega][i % 2];
+            o.reflections = [SurfaceMode::Off, SurfaceMode::Hybrid][i % 2];
+        }
+        if i == 32 {
+            input = input.with_camera_cut();
+        }
+        let out = e.step_frame(cam.clone(), input, false, None, phase)?;
+        if i == 32 {
+            cut = Some(out.time.frame_id);
+        }
+        if i == 22 {
+            start = out.time.frame_id;
+        }
+        let stats = out.metrics.gpu_stream;
+        let Some(frame) = stats.feedback_frame_id else {
+            continue;
+        };
+        let support = [
+            // Same-frame publications may already be hit on a camera cut.
+            // Active minus newly allocated counts surviving surface records.
+            stats.world_cache[10].saturating_sub(stats.world_cache[8]),
+            stats.directional[1],
+            stats.probe_directions[1],
+        ];
+        if Some(frame) == cut {
+            assert_eq!(support, [0; 3], "cut {frame}");
+            cleared = true;
+        } else if frame >= start && cut.is_none_or(|c| frame < c) {
+            assert!(
+                support.iter().all(|&n| n > 0),
+                "frame {frame}, cache survivors/ready/history {support:?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(cleared);
+    assert_eq!(checked, 10);
+    Ok(())
+}

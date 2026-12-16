@@ -68,7 +68,7 @@ uint historyLighting(GpuCamera cam,float3 p) {
     return mixBits(illuminationKey(cam,revisionsAt(cam,p).structural)^cam.surfaceEpoch)>>18;
 }
 uint4 worldStamp(GpuCamera cam,bool hardware) {
-    uint mode=(hardware?1u:0u)|(cam.camera_flags&(CAMERA_FLAG_LOCAL_SHADOW|CAMERA_FLAG_SUN_SHADOW|CAMERA_FLAG_HARDWARE_TRACE));
+    uint mode=(hardware?1u:0u)|(cam.camera_flags&(CAMERA_FLAG_LOCAL_SHADOW|CAMERA_FLAG_SUN_SHADOW|CAMERA_FLAG_HARDWARE_TRACE|CAMERA_FLAG_STATIC_RAYS));
     return uint4(cam.screen_and_counts.w,cam.surfaceEpoch,cam.skyRevision,mode^0x57434c31u);
 }
 #endif
