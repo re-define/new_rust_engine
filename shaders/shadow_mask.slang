@@ -84,7 +84,7 @@ bool fetchVsmDepthCrossPage(GpuVsmFrame f, uint* mapping, float2 sun_xy, uint l,
 /// UE5 SMRT (Shadow Map Ray Tracing) contact-hardening soft shadows on Dual-Slice Cross-Page VSM!
 bool sampleVsmLevelSmrt(
     GpuVsmFrame f, uint* mapping, float3 q_sun, uint l,
-    float2x2 rot, float ndotl, out float out_vis
+    float2x2 rot, float ndotl,float radius, out float out_vis
 ) {
     out_vis = 1.0;
     // Verify center page is mapped first
@@ -94,7 +94,7 @@ bool sampleVsmLevelSmrt(
     float texel_m = vsmPageWidth(f, l) / float(VSM_PAGE_TEXELS);
     float bias = lerp(0.18, 0.70, 1.0 - ndotl) * max(texel_m * 1.35, 0.14);
     float max_penumbra_m = clamp(texel_m * 4.5, 0.14, 1.85);
-    const float SUN_TAN_ANG = 0.011; // ~0.63 deg solar disk angular half-tangent
+    float SUN_TAN_ANG = max(radius,1e-5);
 
     float lit_rays = 0.0;
     [unroll]
@@ -224,7 +224,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         bool vsm_hit = false;
         for (uint l = first_l; l < VSM_LEVELS; ++l) {
             float lvl_vis;
-            if (!sampleVsmLevelSmrt(f, mapping, q_sun, l, rot, ndotl, lvl_vis)) continue;
+            if (!sampleVsmLevelSmrt(f, mapping, q_sun, l, rot, ndotl,cam.shadow_direction_radius.w, lvl_vis)) continue;
             vsm_hit = true;
             float w = 1.0 - smoothstep(edge - VSM_BLEND_WIDTH, edge, dist_eye / max(vsmPageWidth(f, l), 1.0));
             accum += rem * w * lvl_vis;

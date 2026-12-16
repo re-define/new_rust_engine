@@ -15,6 +15,7 @@ pub use reflections::ScreenReflections;
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct VolFogPush {
+    cutouts: u64,
     camera_bda: u64,
     lights_bda: u64,
     light_grid_bda: u64,
@@ -27,7 +28,7 @@ struct VolFogPush {
     out_fog_slot: u32,
     _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<VolFogPush>() == 72);
+const _: () = assert!(std::mem::size_of::<VolFogPush>() == 80);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -80,8 +81,8 @@ impl RenderSystem for Atmosphere {
             Self::FogInject => {
                 let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
                 let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
-                let tlas = env.gpu_scene.rays.tlas;
-                let vsm = env.config.enable_shadows && tlas == 0;
+                let tlas = env.gpu_scene.rays.primary();
+                let vsm = env.config.shadows_enabled() && tlas == 0;
                 let mut images = vec![RdgImageAccess::all(
                     vf_raw_id,
                     RdgUsage::ComputeStorageWrite,
@@ -99,6 +100,12 @@ impl RenderSystem for Atmosphere {
                     buffers.push((vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead));
                 }
                 let vf_inj_pc = VolFogPush {
+                    cutouts: if tlas != 0 {
+                        env.gpu_scene
+                            .shadow_reads(rdg, env.frame_slot, &mut buffers)
+                    } else {
+                        0
+                    },
                     camera_bda: cam_bda,
                     lights_bda: fb.lights_buf.device_address,
                     light_grid_bda: fb.light_grid_buf.device_address,

@@ -8,9 +8,11 @@
 import common;
 #ifdef USE_RAY_QUERY
 #include "ray_query.slang"
+#include "ray_coverage.slang"
 #endif
 
 struct VolFogPush {
+    uint64_t cutouts;
     uint64_t camera_bda;
     uint64_t lights_bda;
     uint64_t light_grid_bda;
@@ -162,7 +164,7 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
 
     float vsm_vis = 1.0;
 #ifdef USE_RAY_QUERY
-    vsm_vis = occluded(pc.vsm_frame_bda, rel_pos, L_dir, 10000.0) ? 0 : 1;
+    vsm_vis = shadowRay(cam,pc.vsm_frame_bda,pc.cutouts, rel_pos, L_dir, 10000.0) ? 0 : 1;
 #else
     if (pc.vsm_frame_bda != 0 && pc.vsm_mapping_bda != 0 && pc.vsm_pool_slot != 0xFFFFFFFFu) {
         GpuVsmFrame f = *(GpuVsmFrame*)pc.vsm_frame_bda;
@@ -200,7 +202,7 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
             float rng = max(l.pos_and_range.w, 0.2);
             if (d2 >= rng * rng) continue;
             float3 toward = to_l * rsqrt(max(d2, 1e-4));
-            float att = lightRangeWindow(d2,rng) * lightAngularWeight(l,kind,toward) / (d2 + 1.5);
+            float att = localAttenuation(l,kind,d2) * lightAngularWeight(l,kind,toward);
             float l_phase = hgPhase(dot(view_dir, toward), 0.45);
             scatter += l.color_and_power.rgb * (l.color_and_power.w * att * l_phase * 2.8) * albedo;
         }

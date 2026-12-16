@@ -34,8 +34,10 @@ pub struct RayScene {
     articulated: HashMap<AssetId, Vec<(u32, Blas)>>,
     epoch: u64,
     touched: HashMap<AssetId, u64>,
-    pub tlas: u64,
+    tlas: u64,
+    demand: crate::context::RayDemand,
     pub bindings: u64,
+    pub cutouts: u64,
     reads: Vec<vk::Buffer>,
 }
 fn transform(model: Mat4) -> [f32; 12] {
@@ -60,16 +62,33 @@ fn detach<T>(
     keys.is_empty()
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RayMaterial {
+    pub slot: u32,
+    pub cutout: bool,
+}
+
 pub(crate) struct RayInput<'a> {
     pub dir: Option<&'a Path>,
     pub skin: (vk::Pipeline, u64),
-    pub materials: &'a dyn Fn(MaterialKey) -> u32,
+    pub materials: &'a dyn Fn(MaterialKey) -> RayMaterial,
 }
 
 impl RayScene {
-    pub(crate) fn reset(&mut self) {
+    pub fn primary(&self) -> u64 {
+        if self.demand.primary { self.tlas } else { 0 }
+    }
+    pub fn local(&self) -> u64 {
+        if self.demand.local { self.tlas } else { 0 }
+    }
+    pub fn surface(&self) -> u64 {
+        if self.demand.surface { self.tlas } else { 0 }
+    }
+    pub(crate) fn reset(&mut self, demand: crate::context::RayDemand) {
+        self.demand = demand;
         self.reads.clear();
         self.bindings = 0;
+        self.cutouts = 0;
         self.tlas = 0;
     }
     /// Consumers that reconstruct a surface, unlike any-hit shadow queries,
@@ -373,6 +392,7 @@ impl RayScene {
         }
         let (address, buffer) = instances.upload(d, &mut slot.bindings)?;
         self.bindings = address;
+        self.cutouts = if instances.needs_coverage { address } else { 0 };
         self.reads.push(buffer);
         for (_, batch) in &self.resident {
             self.reads.extend(batch.handles());

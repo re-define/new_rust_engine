@@ -71,14 +71,15 @@ struct LightingPush {
     ltc_amp_slot: u32,
     out_direct_slot: u32,
     out_indirect_slot: u32,
-    width: u32,
-    height: u32,
+    motion: u32,
+    _pad: u32,
     tlas: u64,
     samples: u32,
     shadows: u32,
     guide: [u64; 2],
+    cutouts: u64,
 }
-const _: () = assert!(std::mem::size_of::<LightingPush>() == 120);
+const _: () = assert!(std::mem::size_of::<LightingPush>() == 128);
 
 #[derive(Clone, Copy)]
 pub enum SkyLut {
@@ -289,8 +290,51 @@ impl RenderSystem for LightGrid {
     }
 }
 
+/// View-frustum froxels cannot supply lights for a hit behind the eye.
+pub struct WorldLightGrid;
+impl RenderSystem for WorldLightGrid {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
+        env.gpu_scene.rays.surface() != 0
+    }
+    fn record(
+        &self,
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        _bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
+        let cam_bda = fb.camera_buf.device_address;
+        let grid = rdg.track_buffer(fb.world_light_grid.handle);
+        rdg.fill_buffer("WorldLightGridReset", grid, 0);
+        let count = env.snapshot.scene.secondary_lights.len() as u32;
+        if count > 0 {
+            let lights = rdg.track_buffer(fb.world_lights.handle);
+            let push = [cam_bda, u64::from(count)];
+            rdg.add_system(
+                "WorldLightGrid",
+                RdgQueue::Graphics,
+                vec![],
+                vec![
+                    (lights, RdgBufferUsage::ComputeStorageRead),
+                    (grid, RdgBufferUsage::ComputeStorageReadWrite),
+                ],
+                GpuCommand::Compute {
+                    pipeline: env.gpu_scene.pipelines.world_light_grid,
+                    push_constants: bytemuck::cast_slice(&push).to_vec(),
+                    groups: [count, 1, 1],
+                },
+                false,
+            );
+        }
+        Ok(())
+    }
+}
+
 pub struct DirectLighting;
 impl RenderSystem for DirectLighting {
+    fn uses_local_visibility(&self) -> bool {
+        true
+    }
     fn record(
         &self,
         env: &RenderContext,
@@ -308,7 +352,7 @@ impl RenderSystem for DirectLighting {
         let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
 
         let mega = env.config.options.direct == engine_render_core::DirectMode::Mega;
-        let tlas = env.gpu_scene.rays.tlas;
+        let tlas = env.gpu_scene.rays.local();
         let mut images = vec![
             RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
             RdgImageAccess::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead),
@@ -317,7 +361,7 @@ impl RenderSystem for DirectLighting {
             RdgImageAccess::all(bb.raw_direct, RdgUsage::ComputeStorageWrite),
             RdgImageAccess::all(bb.raw_indirect, RdgUsage::ComputeStorageWrite),
         ];
-        if env.config.enable_shadows {
+        if env.config.shadows_enabled() {
             images.push(RdgImageAccess::all(
                 bb.shadow_mask,
                 RdgUsage::ShaderSampledRead,
@@ -329,18 +373,30 @@ impl RenderSystem for DirectLighting {
                 rdg.track_buffer(env.gpu_scene.targets.surface_buf.handle),
                 RdgBufferUsage::ComputeStorageRead,
             ),
-            (
-                rdg.track_buffer(env.gpu_scene.material_table_buf.handle),
-                RdgBufferUsage::ComputeStorageRead,
-            ),
             (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
             (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
         ];
+        let cutouts = if tlas != 0 {
+            env.gpu_scene
+                .shadow_reads(rdg, env.frame_slot, &mut buffers)
+        } else {
+            0
+        };
+        if cutouts == 0 {
+            buffers.push((
+                rdg.track_buffer(env.gpu_scene.material_table_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ));
+        }
         let mut guide = [0; 2];
         if mega {
-            let names = ["VisibleLightsA", "VisibleLightsB"];
+            images.push(RdgImageAccess::all(
+                bb.motion_vectors,
+                RdgUsage::ShaderSampledRead,
+            ));
+            let names = ["LightReservoirA", "LightReservoirB"];
             let ping = env.snapshot.time.frame_id as usize & 1;
-            let bytes = u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8)) * 8;
+            let bytes = u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8)) * 32;
             let old = env.compute_buffer(rdg, names[ping ^ 1], bytes)?;
             let new = env.compute_buffer(rdg, names[ping], bytes)?;
             if old.fresh {
@@ -352,10 +408,12 @@ impl RenderSystem for DirectLighting {
             guide = [old.address, new.address];
         }
         let pc = LightingPush {
+            cutouts,
             guide,
             tlas,
             samples: if mega { 4 } else { 0 },
-            shadows: u32::from(env.config.enable_shadows),
+            shadows: u32::from(env.config.shadows_enabled())
+                | (u32::from(env.config.local_shadows_enabled()) << 1),
             camera_bda: cam_bda,
             lights_bda: fb.lights_buf.device_address,
             light_grid_bda: fb.light_grid_buf.device_address,
@@ -371,8 +429,8 @@ impl RenderSystem for DirectLighting {
             ltc_amp_slot: env.gpu_scene.ltc_amp_slot,
             out_direct_slot: rdg.image_info(bb.raw_direct).storage_slot,
             out_indirect_slot: rdg.image_info(bb.raw_indirect).storage_slot,
-            width: w,
-            height: h,
+            motion: rdg.image_info(bb.motion_vectors).sampled_slot,
+            _pad: 0,
         };
 
         let push_constants = bytemuck::bytes_of(&pc).to_vec();

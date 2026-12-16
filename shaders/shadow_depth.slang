@@ -18,6 +18,8 @@ struct ShadowPush {
 struct ShadowVertex {
     float4 position : SV_Position;
     [[vk::location(0)]] nointerpolation uint view : LOC0;
+    [[vk::location(1)]] nointerpolation uint material : LOC1;
+    [[vk::location(2)]] float2 uv : LOC2;
 };
 
 [shader("vertex")]
@@ -41,5 +43,7 @@ ShadowVertex vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_Instanc
 
     float4 world4 = mul(instModelRel(inst, cam), float4(local_pos, 1.0));
     result.position = mul(svp, world4);
+    result.material = inst.material_idx;
+    result.uv = v.uv;
     return result;
 }

@@ -1,10 +1,11 @@
 import common;
 #include "bsdf.slang"
 #include "ray_query.slang"
+#include "ray_coverage.slang"
 #include "light_sampling.slang"
 
 struct RayShadowPush {
-    uint64_t camera, vis64, tlas;
+    uint64_t camera, vis64, tlas,cutouts;
     uint normal, mask, albedo, _pad;
 };
 [[vk::push_constant]] ConstantBuffer<RayShadowPush> pc;
@@ -37,7 +38,7 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
             float radius = cam.shadow_direction_radius.w;
             uint seed = mixBits(id.x + size.x * id.y) ^ cam.screen_and_counts.w;
             float3 dir = normalize(sun + radius * sampleDisk(sun, seed));
-            visibility = occluded(pc.tlas, offsetSurface(p,n,dir), dir, 10000.0) ? 0 : 1;
+            visibility = shadowRay(cam,pc.tlas,pc.cutouts, offsetSurface(p,n,dir), dir, 10000.0) ? 0 : 1;
         }
     }
     gStorageImages[pc.mask][id.xy] = float4(visibility.xxx,1);

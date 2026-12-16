@@ -21,6 +21,8 @@ struct ClusterShadowPush {
 struct ShadowVertOut {
     float4 position : SV_Position;
     [[vk::location(0)]] nointerpolation uint view : LOC0;
+    [[vk::location(1)]] nointerpolation uint material : LOC1;
+    [[vk::location(2)]] float2 uv : LOC2;
 };
 
 [shader("mesh")]
@@ -74,6 +76,8 @@ void ms_main(
         float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
         float4 world4 = mul(model, float4(local_pos, 1.0));
         verts[i].position = mul(svp, world4);
+        verts[i].material = eff_mat_idx;
+        verts[i].uv = v.uv;
         verts[i].view = level | (vsmDynamic(inst) ? VSM_DYNAMIC : 0u);
     }
 

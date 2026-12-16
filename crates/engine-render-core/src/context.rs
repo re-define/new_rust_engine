@@ -21,6 +21,33 @@ pub enum ShadowMode {
     Auto,
     Mega,
     Vsm,
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SecondaryRays {
+    #[default]
+    Auto,
+    Mega,
+    Screen,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LocalShadows {
+    #[default]
+    Auto,
+    Mega,
+    Contact,
+    Off,
+}
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RayDemand {
+    pub primary: bool,
+    pub local: bool,
+    pub surface: bool,
+}
+impl RayDemand {
+    pub fn any(self) -> bool {
+        self.primary || self.local || self.surface
+    }
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DirectMode {
@@ -58,6 +85,8 @@ pub enum PcgMode {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RenderOptions {
     pub shadow: ShadowMode,
+    pub rays: SecondaryRays,
+    pub local_shadows: LocalShadows,
     pub direct: DirectMode,
     pub indirect: IndirectMode,
     pub reflections: ReflectionMode,
@@ -126,13 +155,48 @@ pub struct RenderConfig {
 }
 
 impl RenderConfig {
+    pub fn shadows_enabled(&self) -> bool {
+        self.enable_shadows && self.options.shadow != ShadowMode::Off
+    }
+    pub fn local_shadows_enabled(&self) -> bool {
+        self.shadows_enabled() && self.options.local_shadows != LocalShadows::Off
+    }
+    pub(crate) fn ray_demand(&self, supported: bool, requested: RayDemand) -> Result<RayDemand> {
+        let primary = self.use_ray_scene(supported, requested.primary)?;
+        let local = requested.local
+            && self.local_shadows_enabled()
+            && match self.options.local_shadows {
+                LocalShadows::Auto => {
+                    supported
+                        && !matches!(self.options.shadow, ShadowMode::Vsm)
+                        && self.page_budgets.shadow_job_limit == u32::MAX
+                }
+                LocalShadows::Mega => true,
+                LocalShadows::Contact | LocalShadows::Off => false,
+            };
+        let surface = requested.surface
+            && match self.options.rays {
+                SecondaryRays::Auto => supported,
+                SecondaryRays::Mega => true,
+                SecondaryRays::Screen => false,
+            };
+        anyhow::ensure!(
+            supported || !(local || surface),
+            "requested MegaGeometry visibility or surface queries require NV clusters and ray queries"
+        );
+        Ok(RayDemand {
+            primary,
+            local,
+            surface,
+        })
+    }
     pub fn use_ray_scene(&self, supported: bool, requested: bool) -> Result<bool> {
-        if !self.enable_shadows || !requested {
+        if !self.shadows_enabled() || !requested {
             return Ok(false);
         }
         match self.options.shadow {
             ShadowMode::Auto => Ok(supported && self.page_budgets.shadow_job_limit == u32::MAX),
-            ShadowMode::Vsm => Ok(false),
+            ShadowMode::Vsm | ShadowMode::Off => Ok(false),
             ShadowMode::Mega => {
                 anyhow::ensure!(
                     supported,
@@ -264,6 +328,12 @@ pub trait RenderSystem: Send + Sync + 'static {
     fn is_enabled(&self, _env: &RenderContext) -> bool {
         true
     }
+    fn uses_local_visibility(&self) -> bool {
+        false
+    }
+    fn uses_surface_queries(&self, _options: &RenderOptions) -> bool {
+        false
+    }
     fn uses_ray_scene(&self) -> bool {
         false
     }
@@ -278,6 +348,41 @@ pub trait RenderSystem: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn light_and_surface_queries_route_independently() -> Result<()> {
+        let mut c = RenderConfig::default();
+        let all = RayDemand {
+            primary: true,
+            local: true,
+            surface: true,
+        };
+        c.options.shadow = ShadowMode::Vsm;
+        assert_eq!(
+            c.ray_demand(true, all)?,
+            RayDemand {
+                primary: false,
+                local: false,
+                surface: true
+            }
+        );
+        c.options.local_shadows = LocalShadows::Mega;
+        assert_eq!(
+            c.ray_demand(true, all)?,
+            RayDemand {
+                primary: false,
+                local: true,
+                surface: true
+            }
+        );
+        assert!(c.ray_demand(false, all).is_err());
+        c.enable_shadows = false;
+        assert!(c.ray_demand(true, all)?.surface);
+        c.options.rays = SecondaryRays::Screen;
+        assert!(!c.ray_demand(true, all)?.any());
+        c.options.rays = SecondaryRays::Mega;
+        assert!(!c.ray_demand(false, RayDemand::default())?.any());
+        Ok(())
+    }
     #[test]
     fn ray_scene_requires_a_consumer_and_handles_missing_features() -> Result<()> {
         let mut config = RenderConfig::default();

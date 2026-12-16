@@ -1,16 +1,5 @@
-// Template-local offsets, not raster primitive IDs. See ray_scene/surfaces.rs.
-struct RayGeometry {
-    uint64_t indices, positions, dynamicNormals;
-    uint clusters, vertices;
-};
-struct RayBinding {
-    uint64_t batch;
-    uint material, tint;
-};
-struct RayAttribute {
-    uint normal;
-    float2 uv;
-};
+#include "world_lights.slang"
+#include "light_visibility.slang"
 
 struct RayHit {
     float t;
@@ -19,12 +8,15 @@ struct RayHit {
     float3x3 objectToWorld, normalToWorld;
 };
 
-bool closestSurface(uint64_t tlas, float3 origin, float3 dir, float extent, out RayHit hit) {
+bool closestSurface(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float extent, out RayHit hit) {
     hit = (RayHit)0;
     RayDesc ray = {origin,0.008,dir,extent};
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SURFACE,ray);
-    while (q.Proceed()) {}
+    while(q.Proceed()){
+        if(coveredHit(cam,table,q.CandidateInstanceID(),uint(q.CandidateClusterID()),
+            q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics())) q.CommitNonOpaqueTriangleHit();
+    }
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     hit.t = q.CommittedRayT();
     hit.instance = q.CommittedInstanceID();
@@ -37,26 +29,18 @@ bool closestSurface(uint64_t tlas, float3 origin, float3 dir, float extent, out 
     return true;
 }
 
-uint rayIndex(uint64_t base, uint index) {
-    return (((uint*)base)[index >> 2] >> ((index & 3u)*8)) & 255u;
-}
-
 bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir, float coneAngle, out SurfaceData s) {
     s = (SurfaceData)0;
-    if (table == 0 || hit.instance >= *(uint*)table) return false;
-    RayBinding row = ((RayBinding*)table)[hit.instance+1];
-    RayGeometry g = *(RayGeometry*)row.batch;
-    if (hit.cluster >= g.clusters) return false;
-    uint4 range = ((uint4*)(row.batch + 32))[hit.cluster];
-    if (hit.primitive >= range.z) return false;
+    RayBinding row;
+    RayGeometry g;
+    uint3 vertices;
+    if (!triangleData(table,hit.instance,hit.cluster,hit.primitive,row,g,vertices)) return false;
     RayAttribute* attr = (RayAttribute*)(row.batch + 32 + g.clusters*16);
     float3 pos[3];
     float2 uv[3];
     float3 normal = 0;
     [unroll] for (uint i=0; i<3; i++) {
-        uint local = rayIndex(g.indices,range.x + hit.primitive*3 + i);
-        uint v = local + range.y;
-        if (local >= range.w || v >= g.vertices) return false;
+        uint v=vertices[i];
         pos[i] = ((float3*)g.positions)[v];
         uv[i] = attr[v].uv;
         uint oct = attr[v].normal;
@@ -97,15 +81,34 @@ bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir,
     return true;
 }
 
-float3 secondaryLight(GpuCamera cam, uint64_t lights, uint64_t tlas, SurfaceData s) {
+float3 secondaryLight(GpuCamera cam, uint64_t lights, uint64_t tlas,uint64_t table, SurfaceData s) {
     float3 direct = s.emission;
     float3 diffuse = diffuseResponse(s);
     if (cam.primary_shadow_light_idx < cam.screen_and_counts.z && any(diffuse>0)) {
         GpuLight l = ((GpuLight*)lights)[cam.primary_shadow_light_idx];
         float3 sun = -normalize(l.dir_and_type.xyz);
         float cosine = saturate(dot(s.n,sun));
-        if (cosine>0 && !occluded(tlas,offsetSurface(s.p,s.ng,sun),sun,10000.0))
+        if (cosine>0 && ((cam.camera_flags&CAMERA_FLAG_SUN_SHADOW)==0 || !shadowRay(cam,tlas,table,offsetSurface(s.p,s.ng,sun),sun,10000.0)))
             direct += diffuse*(cosine/3.14159265)*l.color_and_power.rgb*l.color_and_power.w;
+    }
+    int3 cell=int3(floor((s.p-gridOrigin(cam))/float(WORLD_LIGHT_CELL)));
+    if (any(diffuse>0) && all(cell>=0) && all(cell<WORLD_GRID)) {
+        uint offset=worldCellIndex(cell);
+        [loop] for(uint i=0;i<WORLD_LIGHT_SLOTS;i++) {
+            uint id=((uint*)cam.world_light_grid)[offset+i]&4095u;
+            if(id==0) break;
+            GpuLight l=((GpuLight*)cam.world_lights)[id-1];
+            uint kind=uint(l.dir_and_type.w+0.5);
+            float3 d=localLightVector(l,kind,s.p);
+            float d2=dot(d,d);
+            if (d2<1e-6 || d2>=l.pos_and_range.w*l.pos_and_range.w) continue;
+            float3 toward=d*rsqrt(d2);
+            float k=saturate(dot(s.n,toward))*localAttenuation(l,kind,d2)*lightAngularWeight(l,kind,toward);
+            if (k<=0) continue;
+            k*=localVisibility(cam,tlas,table,0,(cam.camera_flags&CAMERA_FLAG_LOCAL_SHADOW)!=0,
+                l,s.p,s.ng,cam.screen_and_counts.w^mixBits(offset));
+            direct+=diffuse*l.color_and_power.rgb*(l.color_and_power.w*k/3.14159265);
+        }
     }
     return direct;
 }

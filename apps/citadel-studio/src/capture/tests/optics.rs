@@ -224,3 +224,175 @@ fn material_program_matches_baked_value_and_respects_visibility_slice() -> Resul
     assert!((0..3).any(|i| (shader[i] - hidden[i]).abs() > 50.));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()> {
+    use engine_assets::{
+        MaterialGraph,
+        material_graph::{Input, Node},
+    };
+    use engine_core::EntityTags;
+    use engine_render_core::{DirectMode, LocalShadows};
+    use engine_world::LightComponent;
+    let (mut e, cam, phase) = fixture(RenderOptions {
+        indirect: IndirectMode::Ibl,
+        reflections: ReflectionMode::Off,
+        shadow: ShadowMode::Mega,
+        ..Default::default()
+    })?;
+    let assets = e.assets.clone();
+    let cube = assets.insert_named("visibility/cube", primitives::unit_cube());
+    let matte = assets.insert_named(
+        "visibility/matte",
+        MaterialAsset {
+            roughness: 0.95,
+            ..Default::default()
+        },
+    );
+    let cutout = MaterialAsset {
+        alpha_cutoff: 0.5,
+        program: Some(
+            MaterialGraph {
+                nodes: vec![Node::Input(Input::Parameter), Node::Channel(0, 3)],
+                opacity: Some(1),
+                ..Default::default()
+            }
+            .compile()?,
+        ),
+        ..Default::default()
+    };
+    let blocker = assets.insert_named("visibility/cutout", cutout.clone());
+    for (p, scale, m) in [
+        (DVec3::Z * 4., Vec3::new(12., 12., 0.25), matte.id),
+        (
+            DVec3::new(1.5, 0., 2.4),
+            Vec3::new(1.2, 3., 0.6),
+            blocker.id,
+        ),
+    ] {
+        let id = e.world.spawn(EntitySpawnDesc {
+            mesh: cube.id,
+            material: m,
+            world_position: cam.world_pos + p,
+            scale,
+            bounds_radius: scale.max_element(),
+            ..Default::default()
+        })?;
+        e.world.insert_bundle(
+            id,
+            (
+                ShadowComponent { cast: true },
+                ClusterGeometryComponent {
+                    mode: GeometryMode::Traditional,
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+    let lamp = |e: &mut EngineRuntime, x, y, power| {
+        e.world.spawn(EntitySpawnDesc {
+            tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
+            world_position: cam.world_pos + DVec3::new(x, y, 1.),
+            light: Some(
+                LightComponent::point([1., 0.75, 0.5], power, 10., 0.03).with_casts_shadows(true),
+            ),
+            ..Default::default()
+        })
+    };
+    lamp(&mut e, 3., 0., 36.)?;
+    let blocked = capture(&mut e, &cam, phase, 12)?;
+    e.render_config.options.direct = DirectMode::Clustered;
+    let reference = capture(&mut e, &cam, phase, 8)?;
+    e.render_config.options.local_shadows = LocalShadows::Off;
+    let lit = capture(&mut e, &cam, phase, 8)?;
+    e.render_config.options.local_shadows = LocalShadows::Mega;
+    let mut hole = cutout;
+    hole.parameter[3] = 0.;
+    assets.insert_with_id(blocker.id, hole);
+    let transparent = capture(&mut e, &cam, phase, 8)?;
+    println!(
+        "Shadowed mega {blocked:?}, exact {reference:?}, disabled {lit:?}, cutout {transparent:?}"
+    );
+    assert!(reference[0] + 50. < lit[0] && blocked[0] + 50. < lit[0]);
+    assert!((0..3).all(|i|(blocked[i]-reference[i]).abs()<3. && (lit[i]-transparent[i]).abs()<4.));
+    for i in 0..12 {
+        lamp(
+            &mut e,
+            -2. + i as f64 * 0.35,
+            ((i * 5) % 9) as f64 * 0.28 - 1.,
+            2. + i as f32 * 0.35,
+        )?;
+    }
+    let exact = capture(&mut e, &cam, phase, 15)?;
+    e.render_config.options.direct = DirectMode::Mega;
+    let mut mean = [0.; 3];
+    for _ in 0..16 {
+        let c = capture(&mut e, &cam, phase, 2)?;
+        for i in 0..3 {
+            mean[i] += c[i] / 16.;
+        }
+    }
+    println!("13 lights, exact {exact:?}, sampled mean {mean:?}");
+    assert!((0..3).all(|i| (exact[i] - mean[i]).abs() < 8.));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
+    use engine_core::EntityTags;
+    use engine_world::LightComponent;
+    let (mut e, cam, phase) = fixture(RenderOptions {
+        reflections: ReflectionMode::Off,
+        shadow: ShadowMode::Mega,
+        ..Default::default()
+    })?;
+    let mesh = e
+        .assets
+        .insert_named("bounce/wall", primitives::unit_cube());
+    let matte = e.assets.insert_named(
+        "bounce/matte",
+        MaterialAsset {
+            base_color: [0.85, 0.85, 0.85, 1.],
+            roughness: 1.,
+            ..Default::default()
+        },
+    );
+    for z in [2., -6.] {
+        let id = e.world.spawn(EntitySpawnDesc {
+            world_position: cam.world_pos + DVec3::Z * z,
+            scale: Vec3::new(30., 30., 0.25),
+            mesh: mesh.id,
+            material: matte.id,
+            bounds_radius: 30.,
+            ..Default::default()
+        })?;
+        e.world.insert_bundle(
+            id,
+            (
+                ShadowComponent { cast: false },
+                ClusterGeometryComponent {
+                    mode: GeometryMode::Traditional,
+                    ..Default::default()
+                },
+            ),
+        );
+    }
+    let dark = capture(&mut e, &cam, phase, 18)?;
+    // The entire influence sphere is behind the eye, too far to reach
+    // the receiver. A frustum-only light list cannot reproduce this bounce.
+    e.world.spawn(EntitySpawnDesc {
+        tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
+        world_position: cam.world_pos - DVec3::Z * 4.2,
+        light: Some(LightComponent::point([1., 0., 0.], 200., 4., 0.1)),
+        ..Default::default()
+    })?;
+    let bounce = capture(&mut e, &cam, phase, 54)?;
+    e.render_config.options.indirect = IndirectMode::Ibl;
+    let control = capture(&mut e, &cam, phase, 10)?;
+    println!("Hidden lamp off {dark:?}, on {bounce:?}, IBL {control:?}");
+    assert!(bounce[0] > dark[0] + 10. && bounce[0] > control[0] + 10.);
+    assert!(bounce[0] > bounce[1] + 10.);
+    Ok(())
+}

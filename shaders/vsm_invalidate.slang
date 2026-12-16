@@ -31,6 +31,13 @@ uint meshRevision(GpuCamera cam, uint meshIndex) {
     return mixCaster(meshIndex ^ mixCaster(revision));
 }
 
+// Shading-only edits to opaque materials do not invalidate depths. Slot
+// recycling cannot resurrect an old cutout's contribution to a static page.
+uint casterMaterial(GpuCamera cam, uint slot) {
+    GpuMaterial m = ((GpuMaterial*)cam.cull_materials_bda)[slot];
+    return m.pbr_params.z > 0 ? mixCaster(m.revision) : 0;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
@@ -67,11 +74,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         // cell retires. The key follows the entity generation and geometry.
         key = mixCaster(inst.motion_key);
         if (inst.assembly_transform_count == 0u) {
-            key ^= meshRevision(cam, inst.mesh_idx);
+            key ^= meshRevision(cam, inst.mesh_idx) ^ casterMaterial(cam,inst.material_idx);
         } else {
             for (uint p = 0u; p < inst.assembly_transform_count; ++p) {
                 GpuAssemblyPart part = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[inst.assembly_transform_offset + p];
-                key = mixCaster(key ^ meshRevision(cam, part.part_mesh_idx));
+                key = mixCaster(key ^ meshRevision(cam, part.part_mesh_idx) ^ casterMaterial(cam,part.part_material_idx));
             }
         }
         uint4 a = asuint(inst.model_row0);

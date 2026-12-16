@@ -18,6 +18,7 @@ fn bindings(ids: [AssetId; 7]) -> impl Iterator<Item = TextureKey> {
 #[derive(Clone, Copy)]
 struct Entry {
     slot: u32,
+    cutout: bool,
     textures: [AssetId; 7],
     touched: u64,
     assemblies: u32,
@@ -29,11 +30,17 @@ pub(crate) struct SurfacePool {
     references: HashMap<TextureKey, usize>,
     free: Vec<u32>,
     pub(super) epoch: u64,
+    revision: u32,
 }
 
 impl SurfacePool {
-    pub(crate) fn slot(&self, key: MaterialKey) -> u32 {
-        self.entries.get(&key).map_or(0, |e| e.slot)
+    pub(crate) fn slot(&self, key: MaterialKey) -> crate::ray_scene::RayMaterial {
+        self.entries
+            .get(&key)
+            .map_or_else(Default::default, |e| crate::ray_scene::RayMaterial {
+                slot: e.slot,
+                cutout: e.cutout,
+            })
     }
     fn touch(&mut self, key: MaterialKey) -> Option<u32> {
         let entry = self.entries.get_mut(&key)?;
@@ -54,6 +61,7 @@ impl SurfacePool {
             key,
             Entry {
                 slot,
+                cutout: false,
                 touched: self.epoch,
                 textures: [AssetId::INVALID; 7],
                 assemblies: 0,
@@ -208,6 +216,9 @@ impl GpuSceneCache {
         let [albedo, normal, orm, lut, a, b, c] = textures;
         let mut encoded = encode_material_gpu(&m, albedo, lut, normal, orm, a, b, c);
         encoded.program = program;
+        self.surfaces.revision = self.surfaces.revision.wrapping_add(1).max(1);
+        encoded.revision = self.surfaces.revision;
+        self.surfaces.entries.get_mut(&key).unwrap().cutout = m.alpha_cutoff > 0.;
         self.pending_mat_uploads.insert(slot, encoded);
         Ok(())
     }

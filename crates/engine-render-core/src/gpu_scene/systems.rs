@@ -68,6 +68,11 @@ impl GpuSceneCache {
         let count = snapshot.scene.lights.len().min(Self::MAX_LIGHTS);
         self.active_light_count = count as u32;
         self.light_load = snapshot.scene.light_load;
+        if !snapshot.scene.secondary_lights.is_empty() {
+            self.frame_bufs[slot]
+                .world_lights
+                .write_mapped(0, bytemuck::cast_slice(&snapshot.scene.secondary_lights))?;
+        }
         if count > 0 {
             self.frame_bufs[slot]
                 .lights_buf
@@ -539,12 +544,18 @@ impl GpuSceneCache {
         self.last_view_direction = direction;
         self.last_cam_world_pos = cam_wp;
         self.last_frame_index = snapshot.time.frame_id;
-        let camera_flags = if camera_cut {
+        let mut camera_flags = if camera_cut {
             CAMERA_FLAG_RESET_HISTORY
         } else {
             0
         };
 
+        if config.shadows_enabled() {
+            camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_SUN_SHADOW;
+        }
+        if config.local_shadows_enabled() {
+            camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_LOCAL_SHADOW;
+        }
         let mesh_table_bda = self.mesh_table_buf.device_address;
         let instances_gpu_bda = self.instances_gpu_buf.device_address;
         let skins_gpu_bda = self.frame_bufs[slot].skins_gpu_buf.device_address;
@@ -616,6 +627,8 @@ impl GpuSceneCache {
             geom_page_used_bits_bda: self.frame_bufs[slot].geom_page_used_bits_buf.device_address,
             assembly_transforms_bda: self.assembly_transforms_buf.device_address,
             cull_materials_bda: self.material_table_buf.device_address,
+            world_lights: self.frame_bufs[slot].world_lights.device_address,
+            world_light_grid: self.frame_bufs[slot].world_light_grid.device_address,
             expansion_groups: config
                 .geometry
                 .expansion_groups

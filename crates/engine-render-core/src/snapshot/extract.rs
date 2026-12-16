@@ -405,8 +405,10 @@ impl ExtractionCache {
             .sum();
 
         let frustum = ViewFrustum::new(&camera);
+        let mut secondary_lights = std::mem::take(&mut self.spare.secondary_lights);
+        secondary_lights.clear();
         let (lights, light_entities, primary_shadow_light_idx, light_load) =
-            self.project_lights(world, &camera, &frustum);
+            self.project_lights(world, &camera, &frustum, &mut secondary_lights);
         let mut static_frame = crate::static_scene::StaticFrame::snapshot(
             world,
             foliage_skin_base,
@@ -437,6 +439,7 @@ impl ExtractionCache {
                 batches,
                 lights,
                 light_entities,
+                secondary_lights,
                 light_load,
                 primary_shadow_light_idx,
                 skin_matrices,

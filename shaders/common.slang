@@ -103,6 +103,7 @@ struct GpuCamera {
     uint culling_flags;
     float4 cull_limits; // LOD error, software triangle and brick bounds in pixels
     uint64_t surface_bda, vis_frame_bda;
+    uint64_t world_lights,world_light_grid;
 };
 
 // 80-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
@@ -136,6 +137,17 @@ float lightRangeWindow(float distanceSquared, float range) {
     float t = distanceSquared / max(range * range, 0.01);
     float fade = saturate(1.0 - t * t);
     return fade * fade;
+}
+
+// Point and spot intensities are per steradian. Finite emitter radii
+// bound the inverse-square term, while the range window goes smoothly to zero.
+float localAttenuation(GpuLight l,uint kind,float d2) {
+    float radius=max(l.shape_params.x,0.05);
+    float scale=1.0;
+    if(kind==3u){scale=max(l.shape_params.x*l.shape_params.y,0.001);radius*=0.5;}
+    if(kind==4u)scale=3.14159265*radius*radius;
+    if(kind==5u) d2+=0.25*max(l.shape_params.y,0.0)*sqrt(max(d2,0.0));
+    return scale*lightRangeWindow(d2,l.pos_and_range.w)/max(d2,radius*radius);
 }
 
 float lightAngularWeight(GpuLight light, uint kind, float3 toward) {
@@ -173,7 +185,8 @@ struct GpuMaterial {
     float4 displacement; // world offset and local displacement radii
     float4 coat; // weight, perceptual roughness, anisotropy, IOR
     float4 medium; // transmission, thickness (m), subsurface wrap, thin
-    float4 absorption; // extinction per metre
+    float3 absorption; // extinction per metre
+    uint revision; // changes on slot reuse, parameter and texture replacement
     float4 parameter;
     uint64_t program;
     uint texture_mask, visibility_offset;

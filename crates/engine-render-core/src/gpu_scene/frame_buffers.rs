@@ -39,6 +39,8 @@ pub struct DynamicFrameBuffers {
     /// Per-frame-slot `GpuOnly` Skinning Matrix Bank (`Mat4[MAX_SKIN_MATRICES]`, DMA'd via Dedicated Transfer Queue!)
     pub skins_gpu_buf: GpuBuffer,
     pub lights_buf: GpuBuffer,
+    pub world_lights: GpuBuffer,
+    pub world_light_grid: GpuBuffer,
     /// GPU-driven indirect draw commands populated atomically by Two-Pass `cull_frustum.slang`.
     pub draw_groups_buf: GpuBuffer,
     pub indirect_main_buf: GpuBuffer,
@@ -179,6 +181,24 @@ impl DynamicFrameBuffers {
                 MemoryClass::Frame,
                 "SkinsBank_GpuOnly",
                 (GpuSceneCache::MAX_SKIN_MATRICES * std::mem::size_of::<[[f32; 4]; 4]>()) as u64,
+                Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
+                MemoryLocation::GpuOnly,
+            )?,
+            world_lights: buffer(
+                MemoryClass::Frame,
+                "SecondaryLights",
+                (GpuSceneCache::MAX_LIGHTS * size_of::<GpuLight>()) as u64,
+                usage,
+                MemoryLocation::CpuToGpu,
+            )?,
+            world_light_grid: buffer(
+                MemoryClass::Frame,
+                "SecondaryLightGrid",
+                {
+                    use crate::layout::draw_flags::*;
+                    u64::from(WORLD_LIGHT_XZ * WORLD_LIGHT_XZ * WORLD_LIGHT_Y * WORLD_LIGHT_SLOTS)
+                        * 4
+                },
                 Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?,

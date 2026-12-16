@@ -141,7 +141,7 @@ impl RenderSystem for RayShadows {
         true
     }
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.enable_shadows && env.gpu_scene.rays.tlas != 0
+        env.config.shadows_enabled() && env.gpu_scene.rays.primary() != 0
     }
     fn record(
         &self,
@@ -155,6 +155,7 @@ impl RenderSystem for RayShadows {
             camera: u64,
             vis64: u64,
             tlas: u64,
+            cutouts: u64,
             normal: u32,
             mask: u32,
             albedo: u32,
@@ -167,10 +168,21 @@ impl RenderSystem for RayShadows {
         let vis = rdg.track_buffer(targets.vis64_buf.handle);
         let material = rdg.track_buffer(env.gpu_scene.material_table_buf.handle);
         let surface = rdg.track_buffer(targets.surface_buf.handle);
+        let mut buffers = vec![
+            (vis, RdgBufferUsage::ComputeStorageRead),
+            (surface, RdgBufferUsage::ComputeStorageRead),
+        ];
+        let cutouts = env
+            .gpu_scene
+            .shadow_reads(rdg, env.frame_slot, &mut buffers);
+        if cutouts == 0 {
+            buffers.push((material, RdgBufferUsage::ComputeStorageRead));
+        }
         let pc = RayShadowPush {
+            cutouts,
             camera: fb.camera_buf.device_address,
             vis64: targets.vis64_buf.device_address,
-            tlas: env.gpu_scene.rays.tlas,
+            tlas: env.gpu_scene.rays.primary(),
             normal: rdg.image_info(normal).sampled_slot,
             mask: rdg.image_info(mask).storage_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
@@ -184,11 +196,7 @@ impl RenderSystem for RayShadows {
                 RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(mask, RdgUsage::ComputeStorageWrite),
             ],
-            vec![
-                (vis, RdgBufferUsage::ComputeStorageRead),
-                (surface, RdgBufferUsage::ComputeStorageRead),
-                (material, RdgBufferUsage::ComputeStorageRead),
-            ],
+            buffers,
             GpuCommand::RayQuery {
                 pipeline: env.gpu_scene.pipelines.ray_shadow,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),
@@ -224,8 +232,8 @@ pub enum Vsm {
 impl RenderSystem for Vsm {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let scene = env.gpu_scene;
-        env.config.enable_shadows
-            && scene.rays.tlas == 0
+        env.config.shadows_enabled()
+            && scene.rays.primary() == 0
             && match self {
                 Self::Indexed => scene.draw_batches.iter().any(|b| b.cast_shadow),
                 Self::Invalidate => scene.active_instance_count > 0,

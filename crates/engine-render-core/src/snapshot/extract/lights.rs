@@ -17,7 +17,14 @@ impl ExtractionCache {
         world: &World,
         camera: &CameraSnapshot,
         view: &ViewFrustum,
+        secondary: &mut Vec<GpuLight>,
     ) -> (Vec<GpuLight>, Vec<EntityId>, u32, [u32; 2]) {
+        use crate::layout::draw_flags::{WORLD_LIGHT_CELL, WORLD_LIGHT_XZ, WORLD_LIGHT_Y};
+        let half = Vec3::new(
+            WORLD_LIGHT_XZ as f32,
+            WORLD_LIGHT_Y as f32,
+            WORLD_LIGHT_XZ as f32,
+        ) * (0.5 * WORLD_LIGHT_CELL as f32);
         let mut candidates = 0;
         let mut dir_lights = Vec::new();
         let mut local_lights = Vec::new();
@@ -41,8 +48,12 @@ impl ExtractionCache {
             // A light beyond the last froxel cannot be evaluated by either
             // direct lighting or fog. Test its full reach in view depth, not
             // Euclidean distance, before it can displace an on-screen lamp.
-            if !infinite && !view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32)
-            {
+            let in_view =
+                infinite || view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32);
+            let nearby = !infinite
+                && (rel_pos.abs() - half).max(Vec3::ZERO).length_squared()
+                    <= (reach + WORLD_LIGHT_CELL as f32).powi(2);
+            if !in_view && !nearby {
                 continue;
             }
             let aim_dir = (rotation * Vec3::NEG_Z).normalize_or_zero();
@@ -94,6 +105,12 @@ impl ExtractionCache {
             if light.casts_shadows {
                 shape_params[3] += 2.0;
             }
+            // Upper 22 exact integer bits are a stable proposal key. The
+            // lower two still encode shape and shadow flags. A collision can
+            // affect only proposal quality, never visibility or total energy.
+            let key = (id.index.wrapping_mul(0x9e3779b9) ^ id.generation.wrapping_mul(0x85ebca6b))
+                & 0x3fffff;
+            shape_params[3] += (key << 2) as f32;
             let gpu_l = GpuLight {
                 pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
                 dir_and_type: [
@@ -110,6 +127,12 @@ impl ExtractionCache {
                 ],
                 shape_params,
             };
+            if nearby {
+                secondary.push(gpu_l);
+            }
+            if !in_view {
+                continue;
+            }
             if infinite {
                 let caster =
                     matches!(light.kind, LightKind::Directional { .. }) && light.casts_shadows;
@@ -122,6 +145,17 @@ impl ExtractionCache {
                 };
                 local_lights.push((row.id, gpu_l, keep * contribution(&gpu_l, rel_pos, reach)));
             }
+        }
+        if secondary.len() > MAX_LIGHTS as usize {
+            let score = |l: &GpuLight| {
+                contribution(l, Vec3::from_slice(&l.pos_and_range), l.pos_and_range[3])
+            };
+            secondary.select_nth_unstable_by(MAX_LIGHTS as usize, |a, b| {
+                score(b)
+                    .total_cmp(&score(a))
+                    .then_with(|| a.shape_params[3].total_cmp(&b.shape_params[3]))
+            });
+            secondary.truncate(MAX_LIGHTS as usize);
         }
         let visible = dir_lights.len() + local_lights.len();
         // The grid header has a separate capacity. Prioritize shadow casters

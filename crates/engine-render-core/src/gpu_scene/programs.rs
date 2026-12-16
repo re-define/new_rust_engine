@@ -81,9 +81,50 @@ impl GpuSceneCache {
         {
             access.push((
                 rdg.track_buffer(buffer.handle),
+                RdgBufferUsage::AllShaderStorageRead,
+            ));
+        }
+    }
+    /// Surface queries share the hit-table, material and lighting inputs.
+    /// Track each BDA target even when only a small subset of rays hit it.
+    pub fn secondary_reads(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        slot: usize,
+        access: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    ) {
+        self.rays.surface_reads(rdg, access);
+        self.material_reads(rdg, access);
+        let fb = &self.frame_bufs[slot];
+        for buffer in [
+            &fb.world_lights,
+            &fb.world_light_grid,
+            &fb.world_surface_buf,
+            &fb.vis_frame_buf,
+            &fb.lights_buf,
+        ] {
+            access.push((
+                rdg.track_buffer(buffer.handle),
                 RdgBufferUsage::ComputeStorageRead,
             ));
         }
+    }
+    pub fn shadow_reads(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        frame_slot: usize,
+        access: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    ) -> u64 {
+        let cutouts = self.rays.cutouts;
+        if cutouts != 0 {
+            self.rays.surface_reads(rdg, access);
+            self.material_reads(rdg, access);
+            access.push((
+                rdg.track_buffer(self.frame_bufs[frame_slot].vis_frame_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ));
+        }
+        cutouts
     }
     pub fn pooled_program_count(&self) -> usize {
         self.programs.resident.len()

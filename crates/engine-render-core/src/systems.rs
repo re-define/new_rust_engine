@@ -269,13 +269,16 @@ impl RenderSystemGraph {
         let assets = frame.assets;
         let slot = frame.slot();
         let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;
-        let requested = self
-            .graph
-            .tasks()
-            .iter()
-            .any(|s| matches!(s,Step::Feature(f) if f.uses_ray_scene()));
+        let mut requested = crate::context::RayDemand::default();
+        for step in self.graph.tasks() {
+            if let Step::Feature(f) = step {
+                requested.primary |= f.uses_ray_scene();
+                requested.local |= f.uses_local_visibility();
+                requested.surface |= f.uses_surface_queries(&config.options);
+            }
+        }
         let device = &frame.gpu_scene.device;
-        let rays = config.use_ray_scene(device.mega.is_some(), requested)?;
+        let rays = config.ray_demand(device.mega.is_some(), requested)?;
         let completed = device.completed_graphics_timeline()?;
         let current = device
             .graphics_timeline_value
@@ -324,9 +327,12 @@ impl RenderSystemGraph {
                     config.page_budgets,
                     snapshot.time.frame_id,
                 )?,
-                ViewUniforms => {
-                    scene.write_view(slot, snapshot, config, config.enable_shadows && !rays)?
-                }
+                ViewUniforms => scene.write_view(
+                    slot,
+                    snapshot,
+                    config,
+                    config.shadows_enabled() && !rays.primary,
+                )?,
                 SceneTransfer => scene.stage_scene_tables(staging, current, &mut copies)?,
                 TextureStreaming => {
                     let (buffers, images) = scene.vt.tick_svt_feedback_and_uploads(
@@ -350,9 +356,9 @@ impl RenderSystemGraph {
                 }
                 StreamingStats => stats::collect(scene, &mut frame.transfer.stats),
                 RayScene => {
-                    scene.rays.reset();
-                    enabled = rays;
-                    if rays {
+                    scene.rays.reset(rays);
+                    enabled = rays.any();
+                    if enabled {
                         scene.rays.prepare(
                             &scene.device,
                             &mut gpu,

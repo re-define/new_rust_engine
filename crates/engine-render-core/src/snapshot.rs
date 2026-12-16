@@ -133,8 +133,10 @@ pub struct GpuCamera {
     pub cull_limits: [f32; 4],
     pub surface_bda: u64,
     pub vis_frame_bda: u64,
+    pub world_lights: u64,
+    pub world_light_grid: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuCamera>() == 752);
+const _: () = assert!(std::mem::size_of::<GpuCamera>() == 768);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -177,7 +179,8 @@ pub struct GpuMaterial {
     pub displacement: [f32; 4],
     pub coat: [f32; 4],
     pub medium: [f32; 4],
-    pub absorption: [f32; 4],
+    pub absorption: [f32; 3],
+    pub revision: u32,
     pub parameter: [f32; 4],
     pub program: u64,
     pub texture_mask: u32,
@@ -420,6 +423,7 @@ pub struct RenderScene {
     batches: Vec<RenderBatch>,
     instance_count: usize,
     pub lights: Vec<GpuLight>,
+    pub secondary_lights: Vec<GpuLight>,
     pub light_entities: Vec<EntityId>,
     /// Resident candidates and number rejected by the finite GPU light budget.
     pub light_load: [u32; 2],
@@ -472,6 +476,7 @@ pub struct SnapshotBuffers {
     skin: Vec<Mat4>,
     batches: Vec<RenderBatch>,
     lights: Vec<GpuLight>,
+    secondary_lights: Vec<GpuLight>,
     light_entities: Vec<EntityId>,
 }
 
@@ -484,6 +489,7 @@ impl RenderSnapshot {
             skin: self.scene.skin_matrices,
             batches: self.scene.batches,
             lights: self.scene.lights,
+            secondary_lights: self.scene.secondary_lights,
             light_entities: self.scene.light_entities,
         }
     }
@@ -556,12 +562,8 @@ pub fn encode_material_gpu(
             mat.layers.subsurface,
             if mat.layers.thin { 1. } else { 0. },
         ],
-        absorption: [
-            mat.layers.absorption[0],
-            mat.layers.absorption[1],
-            mat.layers.absorption[2],
-            0.,
-        ],
+        absorption: mat.layers.absorption,
+        revision: 0,
         parameter: mat.parameter,
         program: 0,
         texture_mask: mat.program.as_ref().map_or(0, |p| p.texture_mask()),

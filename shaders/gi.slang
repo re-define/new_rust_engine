@@ -6,6 +6,7 @@ import common;
 #include "surface_trace.slang"
 #ifdef USE_RAY_QUERY
 #include "ray_query.slang"
+#include "ray_coverage.slang"
 #include "material_eval.slang"
 #include "ray_surface.slang"
 #endif
@@ -52,7 +53,7 @@ bool bounce(GpuCamera cam, Surface from, float3 dir, out Surface s, out float3 d
     float3 p;
 #ifdef USE_RAY_QUERY
     RayHit hit;
-    if (!closestSurface(pc.tlas,origin,dir,60.0,hit)) return false;
+    if (!closestSurface(cam,pc.bindings,pc.tlas,origin,dir,60.0,hit)) return false;
     p = origin+dir*hit.t;
 #else
     if (!traceDepth(cam,pc.vis,origin,dir,4.8,16,p)) return false;
@@ -70,7 +71,7 @@ bool bounce(GpuCamera cam, Surface from, float3 dir, out Surface s, out float3 d
     s.n = surface.n;
     s.ng = surface.ng;
     s.diffuse = diffuseResponse(surface);
-    direct = secondaryLight(cam,pc.lights,pc.tlas,surface);
+    direct = secondaryLight(cam,pc.lights,pc.tlas,pc.bindings,surface);
     return true;
 #else
     return false;

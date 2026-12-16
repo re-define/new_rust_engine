@@ -46,6 +46,11 @@ pub(super) fn record(
             RdgBufferUsage::GraphicsStorageRead,
         ),
     ];
+    scene.material_reads(rdg, &mut buffer_accesses);
+    buffer_accesses.push((
+        rdg.track_buffer(fb.vis_frame_buf.handle),
+        RdgBufferUsage::GraphicsStorageRead,
+    ));
     let raster = if virtual_pages {
         buffer_accesses.push((
             rdg.track_buffer(scene.vsm_mapping_buf.handle),

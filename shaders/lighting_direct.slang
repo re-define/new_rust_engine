@@ -1,18 +1,15 @@
-// Official UE5-Style Modular Physical Lighting Pass (`lighting_direct.slang`):
-// - `O(k)` froxel lookup over a stable, packed list of local lights.
-// - Heitz 2016 64×64 LTC Analytic RectArea & DiskArea Specular + Diffuse Polygon Integration!
-// - Karis Sphere & `ClosestPointLineToRay` TubeArea Lights with Radius-Roughness Energy Normalization + IES/Cookie!
-// - Half-Res HZB Short-Range GTAO + Bent Normal + Jimenez Multi-Bounce Albedo AO!
-// - Real-Time SkyLight L2 SH Irradiance (`sky_sh_bda`) + 4-Band Octahedral GGX Prefilter + 128×128 Split-Sum BRDF LUT!
-// - Official UE Analytic SGGX Microflake Two-Sided Foliage BRDF (`ShadingModels.ush:851-941`)!
 import common;
 #include "bsdf.slang"
 #include "light_sampling.slang"
 #ifdef USE_RAY_QUERY
 #include "ray_query.slang"
+#include "ray_coverage.slang"
 #else
 #include "surface_trace.slang"
 #endif
+
+#include "light_visibility.slang"
+#include "light_reservoir.slang"
 
 struct LightingPush {
     uint64_t camera_bda;
@@ -30,12 +27,12 @@ struct LightingPush {
     uint ltc_amp_slot;
     uint out_direct_slot;
     uint out_indirect_slot;
-    uint width;
-    uint height;
+    uint motion;
+    uint padding;
     uint64_t tlas;
     uint samples;
     uint shadows;
-    uint64_t previousGuide, nextGuide;
+    uint64_t previousGuide, nextGuide,cutouts;
 };
 
 [[vk::push_constant]] ConstantBuffer<LightingPush> pc;
@@ -134,8 +131,7 @@ float3 evalLtcAreaLight(
     float dist = length(to_c);
     float range = max(l.pos_and_range.w, 0.1);
     if (dist > range) return float3(0.0);
-    float sw = saturate(1.0 - pow(dist / range, 4.0));
-    float win = sw * sw;
+    float win = lightRangeWindow(dist*dist,range);
 
     float3 emit_n = normalize(l.dir_and_type.xyz);
     bool two_sided = (uint(l.shape_params.w) & 1u) != 0;
@@ -296,19 +292,19 @@ float3 evalLocalLight(
     float3 toL = localLightVector(l, ltype, P);
     float dist2 = dot(toL, toL);
     float range = max(l.pos_and_range.w, 0.1);
-    if (dist2 > range * range) return float3(0.0);
+    if (dist2 < 1e-8 || dist2 > range * range) return float3(0.0);
     float dist = sqrt(max(dist2, 1e-4));
     float3 L_diff = toL / dist;
     float3 L_spec = L_diff;
     float src_radius = max(l.shape_params.x, 0.05);
-    float atten = lightRangeWindow(dist2, range) / (dist2 + (ltype == 5u ? 0.65 : 1.0));
+    float atten = localAttenuation(l,ltype,dist2);
     atten *= lightAngularWeight(l, ltype, L_diff);
 
     if (ltype == 1u || ltype == 2u) {
         // Karis Sphere Representative Point for crisp area specular highlights!
         float3 center_to_ray = dot(toL, R) * R - toL;
         float3 closest_pt = toL + center_to_ray * saturate(src_radius / max(length(center_to_ray), 1e-4));
-        L_spec = normalize(closest_pt);
+        if (dot(closest_pt,closest_pt)>1e-8) L_spec = normalize(closest_pt);
 
     } else if (ltype == 5u) {
         // Karis `ClosestPointLineToRay` Analytic TubeArea Light!
@@ -327,7 +323,8 @@ float3 evalLocalLight(
         float t_seg = saturate(t_num / max(t_den, 1e-4));
         float3 rep_pt = L0 + Ld * t_seg;
         float3 c2r = dot(rep_pt, R) * R - rep_pt;
-        L_spec = normalize(rep_pt + c2r * saturate(src_radius / max(length(c2r), 1e-4)));
+        float3 aim = rep_pt + c2r * saturate(src_radius / max(length(c2r), 1e-4));
+        if (dot(aim,aim)>1e-8) L_spec = normalize(aim);
     }
 
     return evalBrdfAreaNorm(
@@ -340,16 +337,16 @@ float3 evalLocalLight(
 // Resolve these exactly. Reserve the stochastic budget for the costly paths.
 bool analyticOnly(GpuLight l) {
     uint kind = (uint)(l.dir_and_type.w + 0.5);
-    return kind != 3u && kind != 4u && (pc.shadows == 0 || (uint(l.shape_params.w) & 2u) == 0);
+    return kind != 3u && kind != 4u && ((pc.shadows&2u)==0 || (uint(l.shape_params.w) & 2u) == 0);
 }
 
 // Exclude only provably dark lights before building the proposal. A positive
 // floor inside the support keeps glossy, grazing and transmissive paths valid.
-float proposal(GpuLight l, float3 p, float3 n, uint shading, bool recent) {
+float proposal(GpuLight l, float3 p, float3 n, uint shading, Reuse reuse) {
     uint kind = (uint)(l.dir_and_type.w + 0.5);
     float3 d = localLightVector(l, kind, p);
     float d2 = dot(d,d);
-    float win = lightRangeWindow(d2, max(l.pos_and_range.w, 0.1));
+    float win = localAttenuation(l,kind,d2);
     float NoL = dot(n,d) * rsqrt(max(d2, 1e-4));
     bool area = kind == 3u || kind == 4u;
     if (!area) {
@@ -359,43 +356,22 @@ float proposal(GpuLight l, float3 p, float3 n, uint shading, bool recent) {
     }
     if (win <= 0.0) return 0;
     float energy = dot(l.color_and_power.rgb, float3(0.2126,0.7152,0.0722)) * l.color_and_power.w;
-    return (recent ? 2.0 : 1.0) * max(1e-8, win * energy * (0.08 + saturate(NoL)) / (1 + d2));
-}
-
-float localVisibility(GpuCamera cam, GpuLight light, float3 p, float3 n, uint seed) {
-    if (pc.shadows == 0 || (uint(light.shape_params.w) & 2u) == 0) return 1;
-    float3 d = localLightVector(light, (uint)(light.dir_and_type.w + 0.5), p);
-    float distance = length(d);
-    if (distance < 0.05) return 1;
-    float3 l = d / distance;
-    float radius = min(max(light.shape_params.x,0), distance * 0.35);
-    d += sampleDisk(l,seed) * radius;
-    float3 origin = offsetSurface(p,n,l);
-    float3 dir = normalize(d);
-#ifdef USE_RAY_QUERY
-    return occluded(pc.tlas, origin, dir, length(d)-0.03) ? 0 : 1;
-#else
-    float3 hit;
-    return traceDepth(cam,pc.vis64_bda,origin,dir,min(1.2,distance-0.03),6,hit) ? 0 : 1;
-#endif
+    return guidedMass(l,reuse,max(1e-8,win*energy*(0.08+saturate(NoL))));
 }
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= pc.width || tid.y >= pc.height) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-
-    uint tile = (tid.y / 8) * ((pc.width+7)/8) + tid.x/8;
-    bool writer = pc.samples != 0 && all((tid.xy & 7u) == 0);
-    uint frame = cam.screen_and_counts.w;
-    uint last = 0xffffffffu;
-    if (pc.samples != 0) {
-        if (writer) ((uint2*)pc.nextGuide)[tile] = uint2(frame,0xffffffffu);
-        uint2 old = ((uint2*)pc.previousGuide)[tile];
-        if (old.x + 1 == frame && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) == 0) last = old.y;
-    }
-
+    uint2 size=cam.screen_and_counts.xy;
+    if(any(tid.xy>=size))return;
+    uint2 group=tid.xy/8;
+    uint tile=group.y*((size.x+7)/8)+group.x;
+    bool writer=pc.samples>0 && all(tid.xy==min(group*8+4,size-1));
+    uint frame=cam.screen_and_counts.w;
+    Reservoir selected=(Reservoir)0;
+    selected.frame=frame;
+    if(writer) ((Reservoir*)pc.nextGuide)[tile]=selected;
     float4 alb_sh = gTextures[pc.gbuf_albedo_slot].Load(int3(tid.xy, 0));
     float4 nrm_rg = gTextures[pc.gbuf_normal_slot].Load(int3(tid.xy, 0));
 
@@ -405,7 +381,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float ndf_alpha;
     float3 P;
     if (!unpackGbufNormal(nrm_rg, N, roughness, is_sggx_raw, ndf_alpha)
-        || !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, uint2(pc.width, pc.height), P)) {
+        || !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, size, P)) {
         gStorageImages[pc.out_direct_slot][tid.xy] = float4(0.0);
         gStorageImages[pc.out_indirect_slot][tid.xy] = float4(0.0);
         return;
@@ -429,7 +405,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     Lobes layers=pixelLobes(cam,tid.xy);
     uint proposalModel=(layers.subsurface>0 || (layers.thin && layers.transmission>0)) ? SHADING_FOLIAGE : shading;
     float shadowVis = 1.0;
-    if (pc.shadows != 0) shadowVis = gTextures[pc.shadow_mask_slot].Load(int3(tid.xy, 0)).r;
+    if ((pc.shadows&1u)!=0) shadowVis = gTextures[pc.shadow_mask_slot].Load(int3(tid.xy, 0)).r;
     GpuLight* lights = (GpuLight*)pc.lights_bda;
     uint* grid = (uint*)pc.light_grid_bda;
     float3 direct = float3(0.0);
@@ -455,7 +431,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     // 2. O(k) 3D Froxel Clustered LightGrid Local Lights Lookup!
-    float2 uv = (float2(tid.xy) + 0.5) / float2(pc.width, pc.height);
+    float2 uv = (float2(tid.xy) + 0.5) / float2(size);
     float view_z = max(-mul(cam.view, float4(P, 1.0)).z, LG_Z_NEAR);
     uint c_off = lightGridOffset(uv, view_z);
 
@@ -463,6 +439,15 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     // A froxel may intersect many light volumes even when only a few reach
     // this surface. Sample only if those survivors exceed our ray budget.
     bool filter = pc.samples > 0 && local_cnt > pc.samples;
+    uint seed=mixBits(tid.y*size.x+tid.x)^frame;
+    Reuse reuse=(Reuse)0;
+    if (filter||writer){
+        float4 motion=gTextures[pc.motion].Load(int3(tid.xy,0));
+        if(filter) reuse=findHistory(cam,pc.previousGuide,uv,N,motion,seed);
+        selected.surface=uint(motion.w);
+        selected.depth=view_z;
+        selected.normal=packLightNormal(N);
+    }
     float mass = 0;
     uint live = 0;
     uint last_rank = 0;
@@ -474,7 +459,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 direct += evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
                 continue;
             }
-            float m = proposal(l, P, N, proposalModel, index == last);
+            float m = proposal(l, P, N, proposalModel, reuse);
             if (m > 0) {
                 mass += m;
                 ++live;
@@ -482,11 +467,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             }
         }
     }
-    uint seed = mixBits(tid.y * pc.width + tid.x) ^ frame;
     float jitter = unitSample(seed);
     float cdf = 0;
     uint cursor = 0;
-    float strongest = 0;
     bool stochastic = live > pc.samples;
     uint count = filter ? min(live, pc.samples) : local_cnt;
     for (uint k=0; k<count; ++k) {
@@ -499,7 +482,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             while (true) {
                 lightId = localLightIndex(grid, c_off, cursor);
                 GpuLight candidate = lights[lightId];
-                float m = analyticOnly(candidate) ? 0 : proposal(candidate, P, N, proposalModel, lightId == last);
+                float m = analyticOnly(candidate) ? 0 : proposal(candidate, P, N, proposalModel, reuse);
                 if (cursor == last_rank || (m > 0 && (!stochastic || target < cdf + m))) {
                     if (stochastic) weight = mass / (m * count);
                     else ++cursor;
@@ -513,17 +496,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
         GpuLight l = lights[lightId];
         float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
-        if (any(value > 0) && pc.samples != 0)
-            value *= localVisibility(cam, l, P, N, seed + 0x9e3779b9u * (k+1));
-        // The brightest visible sample at one representative pixel guides
-        // this tile next frame. A stale index only changes the proposal PDF.
-        float power = dot(value,float3(0.2126,0.7152,0.0722));
-        if (writer && power > strongest) {
-            strongest = power;
-            ((uint2*)pc.nextGuide)[tile] = uint2(frame,lightId);
-        }
+        if (any(value>0))
+            value*=localVisibility(cam,pc.tlas,pc.cutouts,pc.vis64_bda,(pc.shadows&2u)!=0,l,P,N,
+                seed+0x9e3779b9u*(stochastic ? (k+1):0u));
+        if (writer) addSample(selected,l,value,weight*count,seed^((k+1)*0x61c88647u));
         direct += weight * value;
     }
+
+    if (writer) ((Reservoir*)pc.nextGuide)[tile]=selected;
 
     // 3. Half-Res HZB GTAO + Bent Normal + Real-Time Physical SkyLight SH + Split-Sum GGX IBL!
     float4 gtao_sample = gTextures[pc.gtao_slot].SampleLevel(gSamplers[3], uv, 0);

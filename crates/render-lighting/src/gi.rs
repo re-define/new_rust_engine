@@ -93,7 +93,7 @@ fn prepare(
     let pc = GiPush {
         camera: fb.camera_buf.device_address,
         vis: t.vis64_buf.device_address,
-        tlas: env.gpu_scene.rays.tlas,
+        tlas: env.gpu_scene.rays.surface(),
         bindings: env.gpu_scene.rays.bindings,
         probes: probes.address,
         scratch: 0,
@@ -125,6 +125,9 @@ fn prepare(
 }
 
 impl RenderSystem for Gi12 {
+    fn uses_surface_queries(&self, options: &engine_render_core::RenderOptions) -> bool {
+        matches!(self, Self::Trace) && options.indirect == IndirectMode::Gi12
+    }
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.indirect == IndirectMode::Gi12
             && (!matches!(self, Self::Filter1 | Self::Filter2)
@@ -186,21 +189,8 @@ impl RenderSystem for Gi12 {
                     ));
                 }
                 if pc.tlas != 0 {
-                    let scene = &env.gpu_scene;
-                    scene.rays.surface_reads(rdg, &mut buffers);
-                    scene.material_reads(rdg, &mut buffers);
-                    buffers.push((
-                        rdg.track_buffer(scene.frame_bufs[env.frame_slot].world_surface_buf.handle),
-                        Buffer::ComputeStorageRead,
-                    ));
-                    buffers.push((
-                        rdg.track_buffer(scene.frame_bufs[env.frame_slot].vis_frame_buf.handle),
-                        Buffer::ComputeStorageRead,
-                    ));
-                    buffers.push((
-                        rdg.track_buffer(scene.frame_bufs[env.frame_slot].lights_buf.handle),
-                        Buffer::ComputeStorageRead,
-                    ));
+                    env.gpu_scene
+                        .secondary_reads(rdg, env.frame_slot, &mut buffers);
                 }
                 rdg.add_system(
                     "Gi12TraceProbes",

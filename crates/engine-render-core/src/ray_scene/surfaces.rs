@@ -115,7 +115,7 @@ impl Batch {
 
 #[derive(Clone, Copy)]
 pub(super) struct Surface {
-    pub(super) material: u32,
+    pub(super) material: RayMaterial,
     pub(super) tint: u32,
     pub(super) casts: bool,
 }
@@ -132,6 +132,7 @@ struct Binding {
 pub(super) struct Instances {
     pub(super) tlas: Vec<RayInstance>,
     rows: Vec<Binding>,
+    pub(super) needs_coverage: bool,
 }
 impl Instances {
     pub(super) fn new(n: usize) -> Self {
@@ -140,20 +141,26 @@ impl Instances {
         Self {
             tlas: Vec::with_capacity(n),
             rows,
+            needs_coverage: false,
         }
     }
     pub(super) fn emit(&mut self, model: Mat4, blas: Blas, surface: Surface) {
         let index = self.tlas.len() as u32;
         let mask = 2 | u32::from(surface.casts);
+        self.needs_coverage |= surface.material.cutout && surface.casts;
         self.tlas.push(RayInstance {
             transform: transform(model),
             id_and_mask: index | (mask << 24),
-            flags: 0,
+            flags: if surface.material.cutout {
+                vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE.as_raw() << 24
+            } else {
+                0
+            },
             blas: blas.address,
         });
         self.rows.push(Binding {
             batch: blas.data,
-            material: surface.material,
+            material: surface.material.slot,
             tint: surface.tint,
         });
     }
@@ -197,12 +204,16 @@ mod tests {
                 Mat4::IDENTITY,
                 b,
                 Surface {
-                    material,
+                    material: RayMaterial {
+                        slot: material,
+                        cutout: material == 1,
+                    },
                     tint: u32::MAX,
                     casts: material == 1,
                 },
             );
         }
+        assert!(instances.needs_coverage);
         assert_eq!(instances.tlas[0].id_and_mask, 0x02000000);
         assert_eq!(instances.tlas[1].id_and_mask, 0x03000001);
         assert_eq!(instances.rows[1].batch, instances.rows[2].batch);

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
-    DirectMode, GeometryTuning, IndirectMode, ParticleMode, PcgMode, ReflectionMode, RenderOptions,
-    ShadowMode,
+    DirectMode, GeometryTuning, IndirectMode, LocalShadows, ParticleMode, PcgMode, ReflectionMode,
+    RenderOptions, SecondaryRays, ShadowMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -11,7 +11,7 @@ pub(super) const HELP: &str =
   [--camera <path.json>]                   replace the camera track for this run
   [--width <pixels>] [--height <pixels>]    default 1280x720
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm] [--direct mega|clustered] [--gi gi12|ibl] [--reflections screen|off]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--reflections screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -137,12 +137,31 @@ impl Options {
                 "--record-video" => Mode::Record(value(&mut args, &flag)?),
                 _ => {
                     match flag.as_str() {
+                        "--rays" => {
+                            opts.render.rays = match value::<String>(&mut args, &flag)?.as_str() {
+                                "auto" => SecondaryRays::Auto,
+                                "screen" => SecondaryRays::Screen,
+                                "mega" => SecondaryRays::Mega,
+                                _ => bail!("--rays expects auto|mega|screen"),
+                            }
+                        }
+                        "--local-shadows" => {
+                            opts.render.local_shadows =
+                                match value::<String>(&mut args, &flag)?.as_str() {
+                                    "auto" => LocalShadows::Auto,
+                                    "mega" => LocalShadows::Mega,
+                                    "contact" => LocalShadows::Contact,
+                                    "off" => LocalShadows::Off,
+                                    _ => bail!("--local-shadows expects auto|mega|contact|off"),
+                                }
+                        }
                         "--shadows" => {
                             opts.render.shadow = match value::<String>(&mut args, &flag)?.as_str() {
                                 "auto" => ShadowMode::Auto,
                                 "mega" => ShadowMode::Mega,
                                 "vsm" => ShadowMode::Vsm,
-                                _ => bail!("--shadows expects auto|mega|vsm"),
+                                "off" => ShadowMode::Off,
+                                _ => bail!("--shadows expects auto|mega|vsm|off"),
                             }
                         }
                         "--direct" => {
@@ -476,6 +495,8 @@ mod tests {
             opts.render,
             RenderOptions {
                 shadow: ShadowMode::Vsm,
+                rays: SecondaryRays::Auto,
+                local_shadows: LocalShadows::Auto,
                 direct: DirectMode::Clustered,
                 indirect: IndirectMode::Ibl,
                 pcg: PcgMode::Off,

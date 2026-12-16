@@ -117,6 +117,8 @@ fn indirect(g: &mut RenderSystemGraph) {
             .reads(&[
                 "GiResources",
                 "GiPrevious",
+                "WorldLightGrid",
+                "Materials",
                 "TLAS",
                 "LightBuffer",
                 "GBuffer",
@@ -162,7 +164,7 @@ fn indirect(g: &mut RenderSystemGraph) {
 fn shadows(g: &mut RenderSystemGraph) {
     g.add(
         S::new("RayShadow")
-            .reads(&["GBuffer", "Visibility", "TLAS", "View"])
+            .reads(&["GBuffer", "Visibility", "TLAS", "View", "Materials"])
             .writes(&["ShadowMask"]),
         RayShadows,
     );
@@ -372,6 +374,12 @@ fn lighting(g: &mut RenderSystemGraph) {
         LightGrid,
     );
     g.add(
+        S::new("WorldLightGrid")
+            .reads(&["LightBuffer", "View"])
+            .writes(&["WorldLightGrid"]),
+        render_lighting::WorldLightGrid,
+    );
+    g.add(
         S::new("DirectLighting")
             .after(&[
                 "RayShadow",
@@ -385,6 +393,8 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "GBuffer",
                 "Visibility",
                 "ShadowMask",
+                "MotionVectors",
+                "Materials",
                 "LightBuffer",
                 "LightGrid",
                 "View",

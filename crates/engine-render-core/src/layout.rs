@@ -55,6 +55,12 @@ pub mod draw_flags {
     shared_constants! {
         "";
         CAMERA_FLAG_RESET_HISTORY: u32 = 1;
+        CAMERA_FLAG_SUN_SHADOW:u32=1<<1;
+        CAMERA_FLAG_LOCAL_SHADOW:u32=1<<2;
+        WORLD_LIGHT_XZ:u32=48;
+        WORLD_LIGHT_Y:u32=24;
+        WORLD_LIGHT_CELL:u32=4;
+        WORLD_LIGHT_SLOTS:u32=4;
         MESH_FLAG_INDEX_U16: u32 = 1;
         INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
         INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
