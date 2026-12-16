@@ -42,6 +42,7 @@ bool reaches(GpuLight l,DirectReceiver s) {
     return kind==3u || kind==4u || s.layers.subsurface>0 || s.shading==SHADING_FOLIAGE ||
         s.shading==SHADING_TOON || dot(s.n,d)>0;
 }
+uint lightBudget() { return (pc.flags>>4)&7u; }
 uint sampleStride() { return (pc.flags&8u)!=0?1u:2u; }
 
 #include "mega_lights.slang"

@@ -323,7 +323,8 @@ impl RenderSystem for DirectLighting {
             flags: u32::from(env.config.shadows_enabled())
                 | (u32::from(env.config.local_shadows_enabled()) << 1)
                 | (u32::from(uses_light_guide(env.config)) << 2)
-                | (u32::from(stride == 1) << 3),
+                | (u32::from(stride == 1) << 3)
+                | ((opts.light_samples as u32) << 4),
             ..LightingPush::zeroed()
         };
         if let Some(cells) = resources {

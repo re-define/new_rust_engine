@@ -70,9 +70,9 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
     HistoryPlane plane=previousPlane(cam,motion,px,s.n,revision);
     bool valid=pc.previous!=0 && canReproject(cam,plane);
     SampleSequence seq={frame,mixBits(a.pixel^0x8d17a5d3u)};
-    uint count=c.anchor!=0?3u:4u;
+    uint count=(c.flags&CELL_COUNT)-uint(c.anchor!=0);
     // Random permutation gives each tail slot the full proposal marginal,
-    // even when one of the four CDF strata was replaced by the anchor.
+    // even when one of the CDF strata was replaced by the anchor.
     // Hash the slot dimension independently of the CDF's blue-noise
     // phase. A second XOR shift of the same Sobol bits would correlate.
     uint shift=uint(seq.random(0)*count);
@@ -83,12 +83,13 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
     // tail may drastically under-sample a newly revealed group of lights.
     // Keep the new CDF intact for one frame, but still seed the next history.
     if(pc.guide!=0 && c.receiver!=0 && !any(guide.tested))valid=false;
-    // Preserve two untouched strata on a four-sample proposal. Replacing
-    // all four independently loses the CDF's negative correlation.
-    uint4 stats=uint4(2,0,0,0);
+    // Never replace an anchor or reuse the same tail slot twice. Preserve
+    // the negative correlation of other stratified samples.
+    uint resampled=min(2u,count);
+    uint4 stats=uint4(resampled,0,0,0);
     ReuseBudget budget={2,1};
     GpuLight* lights=(GpuLight*)cam.primaryLights;
-    [loop]for(uint k=0;k<2;k++) {
+    [loop]for(uint k=0;k<resampled;k++) {
         uint dst=tailSlot((k+shift)%count,c.anchor);
         uint id=c.lights.id[dst];
         float importance=logImportance(combined(localResponse(lights[id],s)));

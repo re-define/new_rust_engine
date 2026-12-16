@@ -1,7 +1,9 @@
 //! Compare direct lighting against exhaustive evaluation with identical emitters and shadows.
 use super::*;
 use engine_core::EntityTags;
-use engine_render_core::{CameraExposure, DenoiseMode, DirectMode, LightGuideMode, LocalShadows};
+use engine_render_core::{
+    CameraExposure, DenoiseMode, DirectMode, LightGuideMode, LightSamples, LocalShadows,
+};
 use engine_world::LightComponent;
 
 mod visibility;
@@ -364,6 +366,29 @@ fn check_dense_lighting(mode: LightGuideMode, reuse: bool) -> Result<()> {
     let frame = image(&mut e, &cam, phase, 10)?;
     let exact = center_mean(&frame, 20);
     e.render_config.options.direct = DirectMode::Mega;
+    if mode == LightGuideMode::Screen {
+        // Change the sample count without resizing the viewport. The same
+        // shuffled bank must be covered with fewer rays, including ReSTIR DI.
+        for budget in [LightSamples::One, LightSamples::Two] {
+            e.render_config.options.light_samples = budget;
+            let s = samples(&mut e, &cam, phase, &frame, 20, 32)?;
+            let gpu = e
+                .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
+                .metrics
+                .gpu_stream;
+            let [base, rays, repair, _] = gpu.mega_work;
+            println!(
+                "DI {reuse} {budget:?} mean {:?} reference {exact:?}, delta {}, rays {rays} for {} cells",
+                s.mean,
+                s.delta,
+                base + repair
+            );
+            assert!(rays > 0 && rays <= (base + repair) * budget as u32);
+            assert!((0..3).all(|i| (s.mean[i] - exact[i]).abs() < 9.));
+            assert_eq!(gpu.resampling[0][0] > 0, reuse);
+        }
+        e.render_config.options.light_samples = LightSamples::Four;
+    }
     e.render_config.options.denoise = DenoiseMode::Off;
     let Samples {
         mean: raw,

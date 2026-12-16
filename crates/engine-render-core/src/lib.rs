@@ -29,8 +29,8 @@ pub mod shaders {
 pub use blackboard::{RenderBlackboard, RenderImageResource};
 pub use config::{
     CloudMode, DenoiseMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightGuideMode,
-    LocalShadows, ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache, RenderConfig,
-    RenderOptions, ResamplingOptions, SecondaryRays, ShadowMode, SurfaceMode,
+    LightSamples, LocalShadows, ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache,
+    RenderConfig, RenderOptions, ResamplingOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 pub use context::{LightingDemand, RenderContext, RenderRequests, RenderSystem, WorldGridDemand};
 pub use engine_core::system_graph::SystemSpec;

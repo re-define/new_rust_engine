@@ -26,6 +26,7 @@ pub enum RayWind {
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SecondaryRays {
+    /// Prefer hardware intersections, fall back to the screen path on unsupported devices.
     #[default]
     Auto,
     /// Require hardware for off-screen surfaces. Allow screen-first traces.
@@ -68,6 +69,16 @@ impl DirectMode {
     pub fn sample_stride(self) -> u32 {
         if self == Self::Mega { 2 } else { 1 }
     }
+}
+/// Per-receiver budget for stochastic lights. Sample rate and pixel stride
+/// are independent. The exhaustive path ignores this setting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u32)]
+pub enum LightSamples {
+    One = 1,
+    Two = 2,
+    #[default]
+    Four = 4,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LightGuideMode {
@@ -159,6 +170,7 @@ pub struct RenderOptions {
     pub local_shadows: LocalShadows,
     pub direct: DirectMode,
     pub light_guide: LightGuideMode,
+    pub light_samples: LightSamples,
     pub restir: ResamplingOptions,
     pub reconstruction: crate::reconstruction::ReconstructionRequest,
     pub indirect: IndirectMode,

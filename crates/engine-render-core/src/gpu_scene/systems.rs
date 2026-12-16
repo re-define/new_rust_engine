@@ -600,7 +600,11 @@ impl GpuSceneCache {
         if camera_cut {
             camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT;
         }
-        if config.options.rays == crate::SecondaryRays::Hardware {
+        if matches!(
+            config.options.rays,
+            crate::SecondaryRays::Auto | crate::SecondaryRays::Hardware
+        ) && self.device.mega.is_some()
+        {
             camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_HARDWARE_TRACE;
         }
         if config.shadows_enabled() {

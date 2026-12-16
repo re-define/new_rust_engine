@@ -14,16 +14,16 @@ float balanceMIS(float a,float b) {
     Distribution d={a,a+b};
     return d.pdf();
 }
-// Four stratified positions in a streaming CDF. Each coordinate is
+// Up to four stratified positions in a streaming CDF. Each coordinate is
 // conditional on the interval still containing its sample.
 struct StratifiedCdf4 {
     uint4 id;
     float4 mass, coordinate;
     float total;
 };
-StratifiedCdf4 stratifiedCdf4(float phase) {
+StratifiedCdf4 stratifiedCdf4(float phase,uint count=4) {
     StratifiedCdf4 s=(StratifiedCdf4)0;
-    s.coordinate=stratified4(phase);
+    s.coordinate=stratified4(phase,count);
     return s;
 }
 void appendMass(inout StratifiedCdf4 s,uint id,float mass) {

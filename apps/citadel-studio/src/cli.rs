@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
-    CloudMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightGuideMode, LocalShadows,
-    ParticleMode, PcgMode, RadianceMode, ReflectionCache, RenderOptions, SecondaryRays, ShadowMode,
-    SurfaceMode,
+    CloudMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightGuideMode, LightSamples,
+    LocalShadows, ParticleMode, PcgMode, RadianceMode, ReflectionCache, RenderOptions,
+    SecondaryRays, ShadowMode, SurfaceMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -14,7 +14,8 @@ pub(super) const HELP: &str =
   [--clouds scene|clear|overcast] [--fog scene|off]
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|hardware|screen] [--direct mega|mega-full|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|hardware|screen]
+  [--direct mega|mega-full|clustered] [--light-samples 1|2|4] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
   [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|directional|off] [--reflection-cache shared|request|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--restir off|di|gi|reflection|all]      comma-separated independent reuse paths
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
@@ -215,6 +216,14 @@ impl Options {
                                 "vsm" => ShadowMode::Vsm,
                                 "off" => ShadowMode::Off,
                                 _ => bail!("--shadows expects auto|mega|vsm|off"),
+                            }
+                        }
+                        "--light-samples" => {
+                            opts.render.light_samples = match value::<u32>(&mut args, &flag)? {
+                                1 => LightSamples::One,
+                                2 => LightSamples::Two,
+                                4 => LightSamples::Four,
+                                _ => bail!("--light-samples expects 1|2|4"),
                             }
                         }
                         "--light-guide" => {
@@ -751,6 +760,16 @@ mod tests {
         assert_eq!(defaults.clouds, CloudMode::Clear);
         assert_eq!(defaults.fog, FogMode::Off);
         assert_eq!(defaults.radiance_cache, RadianceMode::Auto);
+        assert_eq!(defaults.light_samples, LightSamples::Four);
+        assert_eq!(
+            parse("--light-samples 1")?.render.light_samples,
+            LightSamples::One
+        );
+        assert_eq!(
+            parse("--light-samples 2")?.render.light_samples,
+            LightSamples::Two
+        );
+        assert!(parse("--light-samples 3").is_err());
         assert_eq!(defaults.light_guide, LightGuideMode::Screen);
         assert_eq!(
             parse("--light-guide world")?.render.light_guide,

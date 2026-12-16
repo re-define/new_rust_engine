@@ -52,8 +52,10 @@ struct SampleSequence {
         return unitSample(seed^mixBits(index+0x9e3779b9u*dimension));
     }
 };
-float4 stratified4(float phase) {
-    return min((float4(0,1,2,3)+phase)*0.25,asfloat(0x3f7fffffu));
+// Only the first count lanes are consumed. A reduced budget still spans
+// the entire CDF, including the last light.
+float4 stratified4(float phase,uint count=4) {
+    return min((float4(0,1,2,3)+phase)/float(count),asfloat(0x3f7fffffu));
 }
 uint2 samplePhase(uint frame) {
     // The tiled rank texture has eight bits per dimension.

@@ -3,18 +3,19 @@
 struct LightProposal {
     StratifiedCdf4 tail;
     uint4 exact;
-    uint count, strongest;
+    uint count, strongest, budget;
     float peak,peakMass,energy;
 };
-LightProposal initProposal(float phase) {
+LightProposal initProposal(float phase,uint budget=4) {
     LightProposal p=(LightProposal)0;
-    p.tail=stratifiedCdf4(phase);
+    p.budget=budget;
+    p.tail=stratifiedCdf4(phase,budget);
     return p;
 }
 
 void offerLight(inout LightProposal p,uint id,float strength,float guide) {
     if(strength<=0)return;
-    if(p.count<4)p.exact[p.count]=id;
+    if(p.count<p.budget)p.exact[p.count]=id;
     ++p.count;
     float mass=strength*guide;
     p.energy+=strength;
@@ -34,26 +35,30 @@ struct SelectedLights {
 // Zero denotes a full stochastic tail. Other values are a one-based
 // deterministic slot so that optional resampling preserves its energy.
 uint anchorSlot(LightProposal p,float phase) {
-    return p.count>4 && 4*p.peak>p.energy?1+min(3u,uint(phase*4.0)):0;
+    if(p.budget==1 || p.count<=p.budget || p.budget*p.peak<=p.energy)return 0;
+    return 1+min(p.budget-1u,uint(phase*p.budget));
 }
 SelectedLights finishLights(LightProposal p,float discardPhase) {
     SelectedLights result;
     uint anchor=anchorSlot(p,discardPhase);
-    if(p.count<=4) {
+    if(p.count<=p.budget) {
         result.id=p.exact;
-        result.weight=select(uint4(0,1,2,3)<p.count,1.0,0.0);
+        result.weight=1;
     } else if(anchor!=0) {
         // The removed stratum must be uniform and independent of its CDF
-        // coordinate. The other three each have inclusion probability 3/4.
+        // coordinate. Each other stratum has inclusion probability (N-1)/N.
         uint slot=anchor-1;
         result.id=p.tail.id;
-        result.weight=p.tail.total/(3.0*p.tail.mass);
+        result.weight=p.tail.total/(float(p.budget-1u)*p.tail.mass);
         result.id[slot]=p.strongest;
         result.weight[slot]=1;
     } else {
         appendMass(p.tail,p.strongest,p.peakMass);
         result.id=p.tail.id;
-        result.weight=p.tail.total/(4.0*p.tail.mass);
+        result.weight=p.tail.total/(float(p.budget)*p.tail.mass);
     }
+    bool4 live=uint4(0,1,2,3)<min(p.count,p.budget);
+    result.id=select(live,result.id,0u);
+    result.weight=select(live,result.weight,0.0);
     return result;
 }

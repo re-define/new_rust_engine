@@ -84,10 +84,7 @@ impl RenderSystem for ResampleLocalLights {
             queue: cells.queue.address,
             previous: history.previous_address(),
             current: history.current.address,
-            gbuf: slots(
-                rdg.image_info(bb.gbuf_albedo).sampled_slot,
-                rdg.image_info(bb.gbuf_normal).sampled_slot,
-            ),
+            gbuf: bb.gbuffer_slots(rdg),
             ltc: slots(
                 scene.lighting_luts.ltc_matrix,
                 scene.lighting_luts.ltc_amplitude,

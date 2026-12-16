@@ -370,21 +370,29 @@ void main(uint3 thread:SV_DispatchThreadID) {
         }
     }
     r[118]=allLevels;
-    // Exhaust all four discard strata independently from the CDF phase.
+    // Exhaust each budget's discard strata independently from the CDF phase.
     // Estimate a separate test function to catch mistaken normalization.
-    float totals[2]={0,0};
-    [loop]for(uint trial=0;trial<2;trial++){
-        [loop]for(uint batch=0;batch<16384;batch++){
-            LightProposal lights=initProposal((float(batch>>2)+0.5)/4096.0);
-            [loop]for(uint q=0;q<8;q++)
-                offerLight(lights,q,(trial==1 && q==2)?11:1.+float(q&1u),(q%3u==0 || q==2)?0.12:1);
-            SelectedLights chosen=finishLights(lights,float(batch&3u)*.25);
-            [unroll]for(uint slot=0;slot<4;slot++)
-                totals[trial]+=chosen.weight[slot]*(chosen.id[slot]+1);
+    bool unbiased[2]={true,true};
+    [loop]for(uint budget=1;budget<=4;budget*=2) {
+        [loop]for(uint trial=0;trial<2;trial++) {
+            float total=0;
+            [loop]for(uint batch=0;batch<16384;batch++) {
+                float phase=(float(batch/budget)+0.5)*float(budget)/16384.;
+                LightProposal lights=initProposal(phase,budget);
+                [loop]for(uint q=0;q<8;q++)
+                    offerLight(lights,q,(trial==1 && q==2)?11:1.+float(q&1u),(q%3u==0 || q==2)?0.1:1);
+                SelectedLights chosen=finishLights(lights,float(batch%budget)/float(budget));
+                [unroll]for(uint slot=0;slot<4;slot++) {
+                    unbiased[trial]=unbiased[trial] && (slot<budget ?
+                        chosen.weight[slot]>0 : chosen.weight[slot]==0 && chosen.id[slot]==0);
+                    total+=chosen.weight[slot]*(chosen.id[slot]+1);
+                }
+            }
+            unbiased[trial]=unbiased[trial] && abs(total/16384.-36.)<.2;
         }
     }
-    r[119]=abs(totals[0]/16384.-36.)<.2;
-    r[120]=abs(totals[1]/16384.-36.)<.2;
+    r[119]=unbiased[0];
+    r[120]=unbiased[1];
     r[121]=sizeof(SelectedLights)==32 && all(finishLights(initProposal(.5),.7).weight==0);
     DirectSignal blocked=encodeDirect(0,0,1);
     DirectSignal extreme=encodeDirect(float3(1,5,0),float3(0,0,255),0);

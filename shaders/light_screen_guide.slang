@@ -35,8 +35,8 @@ VisibilityGuide readGuide(GpuCamera cam, uint64_t address, float2 uv, float4 mot
 float guideWeight(VisibilityGuide guide, uint key) {
     uint word = (key >> 5) & 3u;
     uint bit = 1u << (key & 31u);
-    if ((guide.tested[word] & bit) == 0) return 0.6;
-    return (guide.visible[word] & bit) != 0 ? 1.0 : 0.12;
+    if ((guide.tested[word] & bit) == 0) return 0.4;
+    return (guide.visible[word] & bit) != 0 ? 1.0 : 0.1;
 }
 void observeLight(inout VisibilityGuide tile, uint key, bool visible) {
     uint4 flag = select(uint4(0,1,2,3) == ((key >> 5) & 3u), 1u << (key & 31u), 0u);

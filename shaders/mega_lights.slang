@@ -35,8 +35,9 @@ LightCell generateCell(GpuCamera cam,DirectReceiver s,uint2 px,uint2 coord) {
         costly=n;
     }
     if(costly==0)return c;
+    uint budget=lightBudget();
     VisibilityGuide prior=(VisibilityGuide)0;
-    if(costly>4) {
+    if(costly>budget) {
         c.flags|=CELL_DENSE;
         float2 uv=(float2(px)+0.5)/size;
         if((pc.flags&4u)!=0) {
@@ -49,7 +50,7 @@ LightCell generateCell(GpuCamera cam,DirectReceiver s,uint2 px,uint2 coord) {
     float2 u=blueSample(pc.noise,coord,cam.screen_and_counts.w);
     uint jitter=mixBits(coord.x^(coord.y*0x957ae1c5u)^mixBits(cam.screen_and_counts.w));
     u+=(float2(uint2(jitter,jitter>>16)&65535u)+0.5-32768.0)/16777216.0;
-    LightProposal stream=initProposal(u.x);
+    LightProposal stream=initProposal(u.x,budget);
     [loop]for(uint j=0;j<costly;j++) {
         uint i=compact?uint(firstbitlow(mask)):j;
         mask&=mask-1;
@@ -60,15 +61,15 @@ LightCell generateCell(GpuCamera cam,DirectReceiver s,uint2 px,uint2 coord) {
             if(!reaches(l,s))continue;
         }
         // A short list is already exact. No need to run LTC / GGX twice.
-        float m=costly>4?logImportance(combined(localResponse(l,s))):1;
+        float m=costly>budget?logImportance(combined(localResponse(l,s))):1;
         float guiding=castsLocalShadow(l)?guideWeight(prior,lightKey(l)):1;
         if(pc.stageOutput!=0 && m>0)
             c.support+=mixBits((id+1)*0x9e3779b9u^lightKey(l));
         offerLight(stream,id,m,guiding);
     }
     c.lights=finishLights(stream,u.y);
-    c.flags|=min(stream.count,4u);
-    if(stream.count>4) {
+    c.flags|=min(stream.count,budget);
+    if(stream.count>budget) {
         c.flags|=CELL_RANDOM|CELL_NOISY;
         if(pc.stageOutput!=0) {
             c.anchor=anchorSlot(stream,u.y);
@@ -279,7 +280,7 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
         sum.randomSelection=random;
         [loop]for(uint k=0;k<count;k++) {
             float w=c.lights.weight[k];
-            if(random)sum.confidence+=0.0625/max(abs(w),1e-6);
+            if(random)sum.confidence+=rcp(float(count*count)*max(abs(w),1e-6));
             if(w<=0 && (random || pc.stageOutput==0))continue;
             GpuLight l=lights[c.lights.id[k]];
             bool noisy=random || (castsLocalShadow(l) && l.shape_params.x>0);
