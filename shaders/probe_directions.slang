@@ -21,7 +21,7 @@ struct DirectionBin {
 };
 struct DirectionTile {
     uint4 guide;       // packed depth/tag, normal/lights, seed pixel, material revision
-    DirectionBin bins[PROBE_BINS];
+    DirectionBin bins[PROBE_RAYS];
 };
 DirectionTile* directionTiles(uint64_t data) { return (DirectionTile*)(data+16); }
 
@@ -31,12 +31,24 @@ float2 probePhase(GpuCamera cam,uint index,uint2 grid,uint noise) {
     return blueSample(noise,xy+(index&1u)*uint2(13u,19u),cam.screen_and_counts.w);
 }
 float3 probeRay(uint cell,uint child,float2 phase) {
-    if(child!=0)phase=(phase+float2(quadrant(child-1u)))*0.5;
-    return screenLayout.jittered(cell,phase);
+    if(child==0)return screenLayout.jitteredBase(cell,phase);
+    return screenLayout.jittered(screenLayout.child(cell,child-1u),phase);
 }
 // Units of the base cell solid angle, 4*pi/64. The ranking PDF selects
 // subdivisions. It does not multiply radiance a second time.
 float cellArea(uint child) {return child==0?1.0:0.25;}
+
+// Reproject the nearer of two endpoints to preserve contact lighting.
+// Use the sine of the angular error over the small (10 degree) filter cone.
+float probeHitAgreement(float3 axis,float3 delta,float center,float other) {
+    if((center<0)!=(other<0))return 0;
+    float3 endpoint=delta+axis*min(abs(center),abs(other));
+    float axial=dot(endpoint,axis);
+    if(axial<=0)return 0;
+    float3 lateral=endpoint-axial*axis;
+    float error=dot(lateral,lateral)/max(1.e-10,dot(endpoint,endpoint));
+    return saturate(1-sqrt(error)*5.7587705);
+}
 
 float varianceGI(float4 signal) {
     float l=lightLuma(signal.rgb);

@@ -13,18 +13,16 @@ struct ProbeResamplePush {
 [[vk::push_constant]] ConstantBuffer<ProbeResamplePush> pc;
 
 // All candidates are sampled in the same unsplit equal-area cell. Use a
-// bounded bilinear guide in that cell, including new directions with no
+// bounded local gradient in that cell, including new directions with no
 // history. The previous radiance never enters the measured color.
 struct CellGuide {
     float3 n;
     uint cell;
-    float4 energy;
-    float2 side;
+    float2 gradient;
     float target(uint phase) {
         float2 u=decodePhase(phase);
-        float2 f=0.5*abs(u-side);
-        float light=lerp(lerp(energy.x,energy.y,f.x),lerp(energy.z,energy.w,f.x),f.y);
-        float cosine=dot(n,screenLayout.jittered(cell,u));
+        float light=clamp(1+dot(u-0.5,gradient),0.5,2.0);
+        float cosine=dot(n,screenLayout.jitteredBase(cell,u));
         return max(0.06,cosine)*light;
     }
 };
@@ -37,20 +35,19 @@ CellGuide makeGuide(float3 n,uint cell,uint anchor) {
     CellGuide g;
     g.n=n;
     g.cell=cell;
-    g.energy=1;
-    uint2 p=uint2(cell%PROBE_TRACE_SIDE,cell/PROBE_TRACE_SIDE);
-    g.side=1.0-float2(p&1u);
+    g.gradient=0;
     if(anchor==~0u)return g;
-    int2 dir=int2(p&1u)*2-1;
     DirectionTile* tiles=directionTiles(pc.atlas);
-    [unroll]for(uint k=0;k<4;k++) {
-        int2 q=clamp(int2(p/2)+int2(quadrant(k))*dir,0,int(PROBE_GATHER_SIDE-1));
-        DirectionBin bin=tiles[anchor].bins[q.x+q.y*PROBE_GATHER_SIDE];
-        if(stableBin(bin))g.energy[k]=lightingDensity(unpackRadiance(bin.color));
-        else g.energy[k]=0;
+    float center=lightingDensity(unpackRadiance(tiles[anchor].bins[cell].color));
+    int2 p=int2(cell%PROBE_TRACE_SIDE,cell/PROBE_TRACE_SIDE);
+    const int2 offsets[4]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
+    float4 taps;
+    [unroll]for(uint i=0;i<4;i++) {
+        uint q=equalAreaNeighbor(p+offsets[i],PROBE_TRACE_SIDE);
+        DirectionBin b=tiles[anchor].bins[q];
+        taps[i]=stableBin(b)?lightingDensity(unpackRadiance(b.color)):center;
     }
-    float reference=max(g.energy.x,0.03);
-    g.energy=select(g.energy>0,clamp(g.energy/reference,0.5,2.0),1.0);
+    g.gradient=clamp((taps.yw-taps.xz)*0.5/max(center,0.03),-1.0,1.0);
     return g;
 }
 
@@ -86,14 +83,14 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
     float3 n=((Probe*)pc.seeds)[job.x].normal.xyz;
     // Do not cross child boundaries or change the conditional distribution
     // of horizon cells after back-facing jobs have already been compacted.
-    if(job.z!=0 || dot(n,screenLayout.direction(job.y))<=0.5) {
+    if(job.z!=0 || dot(n,screenLayout.baseDirection(job.y))<=0.5) {
         outPhase[index]=0;
         return;
     }
     uint frame=cam.screen_and_counts.w;
     uint slot=job.x*PROBE_RAYS+job.y;
     ProbeHistory h=((ProbeHistory*)pc.reprojection)[job.x];
-    uint2 sources=supportingSlots(h,screenLayout.parent(job.y));
+    uint2 sources=supportingSlots(h,job.y);
     CellGuide guide=makeGuide(n,job.y,sources.x);
     SampleSequence seq={frame,mixBits(slot^0x4c10f72du)};
     PhaseSampler stream=(PhaseSampler)0;

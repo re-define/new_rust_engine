@@ -81,7 +81,6 @@ pub mod draw_flags {
         RC_PAGES: u32 = RC_BUDGET * (RC_TTL + 1);
         PROBE_SPACING: u32 = 16;
         PROBE_TRACE_SIDE: u32 = 8;
-        PROBE_GATHER_SIDE: u32 = 4;
         DISPATCH_ROW_GROUPS: u32 = 65535;
         GUIDE_CELLS: u32 = 32768;
         GUIDE_TTL: u32 = 16;

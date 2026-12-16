@@ -19,6 +19,9 @@ struct ProbeLayout {
     uint directionIndex(float3 d) {return equalAreaIndex(d,detailSide);}
     float3 direction(uint index) {return equalAreaCenter(index,detailSide);}
     float3 baseDirection(uint index) {return equalAreaCenter(index,baseSide);}
+    float3 jitteredBase(uint index,float2 phase) {
+        return equalAreaDirection((float2(index%baseSide,index/baseSide)+phase)/baseSide);
+    }
     float3 jittered(uint index,float2 phase) {
         return equalAreaDirection((float2(index%detailSide,index/detailSide)+phase)/detailSide);
     }

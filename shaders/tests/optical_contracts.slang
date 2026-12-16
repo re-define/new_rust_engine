@@ -283,11 +283,12 @@ void main(uint3 thread:SV_DispatchThreadID) {
         first+=d/256;
         second+=d*d/256;
         if(i>=PROBE_RAYS)continue;
-        uint b=screenLayout.parent(i);
-        parents=parents && screenLayout.child(b,(i&1)|((i/8u&1)<<1))==i;
+        parents=parents && equalAreaIndex(screenLayout.baseDirection(i),PROBE_TRACE_SIDE)==i;
         [unroll]for(uint k=1;k<=4;k++) {
             float3 leaf=probeRay(i,k,0.5);
-            parents=parents && equalAreaIndex(leaf,8)==i;
+            uint child=screenLayout.child(i,k-1);
+            parents=parents && equalAreaIndex(leaf,PROBE_TRACE_SIDE)==i &&
+                screenLayout.parent(child)==i && screenLayout.directionIndex(leaf)==child;
             projected+=max(0,dot(leaf,up))*cellArea(k);
         }
     }
@@ -296,10 +297,15 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[99]=equalAreaDirection(float2(0,0)).z==-1 && equalAreaDirection(0.5).z==1 &&
           all(abs(equalAreaUV(float3(0,0,1))-0.5)<1.e-6);
     r[100]=all(probeGrid(uint2(17,33))==uint2(2,3)) && all(probeGrid(uint2(1,16))==1);
-    r[101]=sizeof(DirectionTile)==208 && sizeof(DirectionBin)==12;
+    r[101]=sizeof(DirectionTile)==16+12*PROBE_RAYS && sizeof(DirectionBin)==12 &&
+           equalAreaNeighbor(int2(-1,2),8)==40 && equalAreaNeighbor(int2(8,2),8)==47 &&
+           equalAreaNeighbor(int2(-1,-1),8)==63;
     DirectionBin testBin=encodeBin(float4(0.25,2,4,17),-1.25,2.5,5);
     r[102]=all(abs(binValue(testBin)-float4(0.25,2,4,17))<0.001) &&
-        binArea(testBin)==2.5 && hitDistance(testBin)==-1.25 && unpackPair(testBin.support).y==5;
+        binArea(testBin)==2.5 && hitDistance(testBin)==-1.25 && unpackPair(testBin.support).y==5 &&
+        probeHitAgreement(up,0,1,1)==1 && probeHitAgreement(up,0,-1,1)==0 &&
+        probeHitAgreement(float3(0,0,1),float3(1,0,0),1,40)==0 &&
+        probeHitAgreement(float3(0,0,1),float3(1,0,0),40,40)>0.8;
     r[103]=cellArea(0)==1 && cellArea(1)+cellArea(2)+cellArea(3)+cellArea(4)==1;
     uint strata=0;
     for(uint j=0;j<16;j++){

@@ -47,7 +47,6 @@ float probeFallback(float3 p,float3 n,float depth,float width,Probe tap) {
 
 uint2 probeGrid(uint2 size) { return (size+PROBE_SPACING-1u)/PROBE_SPACING; }
 static const uint PROBE_RAYS=PROBE_TRACE_SIDE*PROBE_TRACE_SIDE;
-static const uint PROBE_BINS=PROBE_GATHER_SIDE*PROBE_GATHER_SIDE;
 
 // All 64 lanes of an indirect workgroup refer to one probe. Keep the
 // parent cell on split jobs so reduction never depends on queue ordering.
@@ -56,4 +55,5 @@ uint rayJob(uint probe,uint cell,uint child) {
 }
 uint3 decodeJob(uint word) { return uint3(word>>9,(word>>3)&63u,word&7u); }
 uint2 quadrant(uint i) {return uint2(i&1u,(i>>1u)&1u);}
-static const ProbeLayout screenLayout={PROBE_GATHER_SIDE,PROBE_TRACE_SIDE};
+// Each base cell owns one persistent direction and up to four observations.
+static const ProbeLayout screenLayout={PROBE_TRACE_SIDE,2*PROBE_TRACE_SIDE};

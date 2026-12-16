@@ -30,6 +30,13 @@ uint equalAreaIndex(float3 direction,uint side) {
     uint2 cell=min(uint2(equalAreaUV(direction)*side),side-1u);
     return cell.x+cell.y*side;
 }
+// Fold a one-texel halo across the octahedral seam. Crossing a side
+// reverses its tangent axis. Crossing a corner folds both axes.
+uint equalAreaNeighbor(int2 p,int side) {
+    if(p.x<0 || p.x>=side)p=int2(p.x<0?0:side-1,side-1-p.y);
+    if(p.y<0 || p.y>=side)p=int2(side-1-p.x,p.y<0?0:side-1);
+    return uint(p.x+p.y*side);
+}
 float3 equalAreaCenter(uint lane,uint side) {
     return equalAreaDirection((float2(lane%side,lane/side)+0.5)/float(side));
 }

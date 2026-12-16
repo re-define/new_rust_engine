@@ -3,7 +3,7 @@
 mod resample;
 pub use resample::{ProbeRayPhases, ProbeRayQueue, ResampleProbeRays};
 
-use crate::dispatch::{dispatch_64, dispatch_groups};
+use crate::dispatch::dispatch_groups;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -12,7 +12,7 @@ use engine_render_core::{
     GpuSystemGraph, IndirectMode, LightingCacheFrame, PixelHistory, RdgBufferUsage as Buffer,
     RdgImageAccess as Image, RdgQueue, RdgUsage as Usage, RenderBlackboard, RenderContext,
     RenderRequests, RenderSystem, ScreenProbeSeeds,
-    layout::draw_flags::{PROBE_GATHER_SIDE, PROBE_SPACING, PROBE_TRACE_SIDE},
+    layout::draw_flags::{PROBE_SPACING, PROBE_TRACE_SIDE},
 };
 
 #[repr(C)]
@@ -40,9 +40,8 @@ struct GiPush {
     step_size: u32,
 }
 const _: () = assert!(size_of::<GiPush>() == 128);
-const BINS: u32 = PROBE_GATHER_SIDE * PROBE_GATHER_SIDE;
 const RAYS: u32 = PROBE_TRACE_SIDE * PROBE_TRACE_SIDE;
-const _: () = assert!(PROBE_SPACING == 16 && RAYS == 64 && BINS == 16);
+const _: () = assert!(PROBE_SPACING == 16 && RAYS == 64);
 
 #[derive(Clone, Copy)]
 struct Filter {
@@ -89,7 +88,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     let slots = u64::from(count);
     let samples = env.compute_buffer(rdg, "GiProbes", slots * 48)?;
     // One header, then a 16-byte surface guide and 12 bytes per bin.
-    let bytes = 16 + slots * (16 + u64::from(BINS) * 12);
+    let bytes = 16 + slots * (16 + u64::from(RAYS) * 12);
     // Reprojecting a proposal requires a direction atlas, but should not
     // implicitly enable temporal accumulation or allocate pixel histories.
     let (directions, previous) =
@@ -358,7 +357,7 @@ impl RenderSystem for Gi12 {
                 pc.history_dst = out.address;
                 pc.step_size = step;
                 buffers.extend([(probes.id, Read), (src.id, Read), (out.id, Write)]);
-                (name, pipes.gi_filter, Groups(dispatch_64(count * BINS)))
+                (name, pipes.gi_filter, Groups(dispatch_groups(count)))
             }
             Integrate => {
                 let atlas = filter.map_or(directions, |f| f.filtered);
@@ -367,7 +366,7 @@ impl RenderSystem for Gi12 {
                 (
                     "GiIntegrate",
                     pipes.gi_integrate,
-                    Groups(dispatch_64(count)),
+                    Groups(dispatch_groups(count)),
                 )
             }
             Resolve => {

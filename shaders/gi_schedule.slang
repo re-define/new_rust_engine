@@ -6,7 +6,6 @@ groupshared float energies[PROBE_RAYS];
 groupshared uint ranked[PROBE_RAYS];
 groupshared uint localCount,groupOffset;
 groupshared ProbeHistory sharedHistory;
-groupshared BinHistory guides[PROBE_BINS];
 
 // Reject unrelated depth layers before projecting the local normal field.
 // The seed itself guarantees support even on a wire or a silhouette.
@@ -78,15 +77,14 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     }
     normals[lane]=neighborSH(cam,p,lane);
     GroupMemoryBarrierWithGroupSync();
-    if(lane<PROBE_BINS)guides[lane]=binHistory(lane,sharedHistory);
     [unroll]for(uint step=32;step!=0;step>>=1) {
         if(lane<step)normals[lane]=addDiffuse(normals[lane],normals[lane+step]);
         GroupMemoryBarrierWithGroupSync();
     }
-    float3 d=equalAreaCenter(lane,PROBE_TRACE_SIDE);
+    float3 d=screenLayout.baseDirection(lane);
     float cosine=dot(p.normal.xyz,d);
     float brdf=diffuseDensity(normals[0],d);
-    BinHistory prior=guides[screenLayout.parent(lane)];
+    BinHistory prior=binHistory(lane,sharedHistory);
     bool recent=prior.support>=0.08 && prior.distance>0;
     float3 value=prior.value.rgb;
     bool distant=false;
