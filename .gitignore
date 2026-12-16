@@ -17,6 +17,10 @@ Thumbs.db
 *.rscene
 /captures/*.mp4
 /captures/**/*.mp4
+/captures/afterlight/*-4K.png
+/captures/afterlight/Review.html
+/captures/afterlight/film.csv
+/captures/afterlight/shadows/
 /captures/*.gif
 /captures/**/*.gif
 /captures/**/*.jsonl

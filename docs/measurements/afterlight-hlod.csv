@@ -1,0 +1,13 @@
+view,direction,peak_overlap_rows,endpoint_gt_8,peak_step_gt_8,endpoint_gt_22,peak_step_gt_22
+0.000,finer,56,28,7,11,3
+0.000,coarser,146,28,7,11,3
+0.395,finer,33,16,5,3,1
+0.395,coarser,76,16,5,3,1
+0.565,finer,51,351,54,280,46
+0.565,coarser,109,351,54,280,46
+0.657,finer,27,21,4,17,4
+0.657,coarser,46,21,4,17,4
+0.716,finer,57,244,43,115,24
+0.716,coarser,203,244,43,115,24
+0.951,finer,15,3,2,0,0
+0.951,coarser,39,3,2,0,0

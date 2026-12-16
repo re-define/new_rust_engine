@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>潮汐港 · Afterlight</title>
+<style>{{review.css}}</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><circle cx="24" cy="24" r="22" stroke="currentColor" stroke-width="1.5"/><path d="M7 24a17 17 0 0 1 34 0z" fill="currentColor"/><path d="M8 28h32M10 32h28M13 36h22M19 40h10" stroke="currentColor" stroke-width="2"/></svg>
+    <div><strong>潮汐港</strong><div class="eng">AFTERLIGHT</div></div>
+  </div>
+  <nav aria-label="测量视图">
+    <button aria-pressed="true" data-go="tour">巡游回放</button>
+    <button aria-pressed="false" data-go="light">阴影对比</button>
+    <button aria-pressed="false" data-go="gpu">GPU 剔除</button>
+  </nav>
+  <div class="equipment"><span class="dot"></span>VULKAN &nbsp;/&nbsp; RTX 5070</div>
+</header>
+<main>
+  <section id="tour">
+    <div class="split">
+      <div class="screen">
+        <video id="video" preload="auto" playsinline muted src="Afterlight.mp4" aria-label="引擎实时场景，百秒离屏录像"></video>
+        <button id="overlay" aria-label="播放巡游"><svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3l15 9-15 9z"/></svg></button>
+        <div id="failure" hidden>请把 Afterlight.mp4 放在本页旁边，用支持 H.264 的浏览器打开。</div>
+      </div>
+      <aside>
+        <div class="eyebrow">WORLD &nbsp; / &nbsp; HLOD</div>
+        <div class="row"><h1 id="location">市场入口</h1><span id="height"></span></div>
+        <div class="row stats"><div>交接附加行<b id="overlap"></b></div><div>视内表示变化<b id="changed"></b></div></div>
+        <dl>
+          <dt>树节点切换</dt><dd id="cuts"></dd>
+          <dt>涉及简化的变化</dt><dd id="simple"></dd>
+          <dt>投影误差上限估计</dt><dd id="error"></dd>
+          <dt>320 m 内静态增删</dt><dd id="near"></dd>
+          <dt>未就绪页 / 交接截断</dt><dd id="bad"></dd>
+          <dt>平均亮度步差</dt><dd id="luma"></dd>
+        </dl>
+        <div class="eyebrow">定位峰值</div>
+        <div id="bookmarks"></div>
+      </aside>
+    </div>
+    <div class="transport row">
+      <div class="row controls">
+        <button id="prev" title="上一帧 (←)" aria-label="上一帧">❮</button>
+        <button id="play">播放</button>
+        <button id="next" title="下一帧 (→)" aria-label="下一帧">❯</button>
+        <select id="speed" aria-label="播放速度">
+          <option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1.0×</option>
+        </select>
+        <strong id="time" class="num"></strong>
+      </div>
+      <div class="row framegroup">
+        <span id="frames" class="num"></span>
+        <button id="loop" aria-pressed="false" title="在当前画面前后各半秒内循环">循环 1 秒</button>
+        <button id="jump">下一次表示变化 ↗</button>
+      </div>
+    </div>
+    <div class="timeline">
+      <canvas id="chart" aria-hidden="true"></canvas>
+      <div id="head"></div>
+      <input id="scrub" type="range" min="0" max="2999" aria-label="定位视频帧" value="0">
+    </div>
+    <div class="ticks" aria-hidden="true"><span>0 s</span><span>20</span><span>40</span><span>60</span><span>80</span><span>100 s</span></div>
+    <div class="row note">
+      <span><i></i>交接附加行　<i class="gold"></i>视内表示变化　<i class="pink"></i>亮度报警</span>
+      <span>30 FPS · 1080p · 空格播放，方向键逐帧 · <a href="film.csv" download>逐帧 CSV ↓</a></span>
+    </div>
+    <p class="detail">时间轴按各自峰值的平方根显示，便于看见较小的变化。交接行表示同时保留的新旧几何，表示变化按视内静态物件计数。亮度报警也可能来自镜头运动。逐帧数据来自编码前的引擎输出，录像为 H.264 压缩画面。</p>
+  </section>
+  <section id="light" hidden>
+    <div class="row heading"><div><div class="eyebrow">SHADOWS &nbsp; / &nbsp; 15:36</div><h1>同一机位的两条阴影路径</h1></div>
+      <div class="locations" id="locations"></div>
+    </div>
+    <div id="comparison" class="screen">
+      <img id="vsm" alt="VSM 画面"><div id="clip"><img id="mega" alt="MegaGeometry 画面"></div>
+      <b class="label left">MegaGeometry</b><b class="label right">VSM</b>
+      <div id="divider"><span>‹　›</span></div>
+      <input id="slider" type="range" min="0" max="100" step="0.1" value="50" aria-label="左右画面对比分界">
+    </div>
+    <div class="row note"><a id="viewMega" target="_blank" rel="noopener">打开光追原图 ↗</a>
+      <div class="row"><button id="zoom" aria-pressed="false">放大 2×</button><button id="reset">分界居中</button></div>
+      <a id="viewVsm" target="_blank" rel="noopener">打开 VSM 原图 ↗</a></div>
+    <p class="detail">拖动分界对比原始 1920×1080 截图。放大后移动指针选择细节，按住拖动时视角固定。左边对主光和指定的局部灯追踪遮挡。右边的方向光使用 VSM 与远级阴影，局部灯沿屏幕空间深度最多查询 1.2 米。留意吧台器皿下的阴影、树冠和地面。</p>
+  </section>
+  <section id="gpu" hidden>
+    <div class="eyebrow">GEOMETRY &nbsp; / &nbsp; 1920 × 1080</div>
+    <h1>高面数场景的遮挡剔除</h1>
+    <p class="detail">同一路线，48 名机器人，固定 20:39，每轮 1,200 帧。下方比较主视图提交量，体素砖、阴影和光追单独计量。</p>
+    <div id="bars"></div>
+    <div class="row note"><span><i></i>NDAG　 <i class="gold"></i>普通索引 Mesh</span><span>每帧百万三角形 · 两轮平均</span></div>
+    <h2>单独启用各级 Hi-Z</h2>
+    <div class="scroll"><table>
+    <thead><tr><th>路径</th><th>BVH 节点</th><th>网格簇</th><th>体素砖</th><th>主视图三角形</th><th>图形队列均值</th><th>两轮 P95 均值</th></tr></thead>
+    <tbody id="layers"></tbody>
+    </table></div>
+    <p class="detail">表格使用另一组开启 GPU 队列时间戳的运行，每种设置按正反顺序各测一轮。关闭分层仅跳过实例空间层，保留三级遮挡。两组均保留普通网格剔除和 NDAG 屏幕误差控制。数据来自此机器的发布构建，重新录制视频不会重测此表。</p>
+  </section>
+</main>
+<script type="application/json" id="measurements">{{data}}</script>
+<script>{{player.js}}</script>
+</body>
+</html>
