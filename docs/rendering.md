@@ -66,17 +66,19 @@ flowchart TD
 | 选项 | 可选值 | 影响范围 |
 | --- | --- | --- |
 | `--direct` | `mega`、`mega-full`、`clustered` | 局部光用半分辨率代表、全分辨率独立选样或逐灯累加。方向光和天空光走单独的全局列表。 |
+| `--light-samples` | `1`、`2`、`4` | 每个有效局部样本包的选灯预算，默认 4。逐灯模式忽略此项。 |
 | `--restir` | `off`、`di`、`gi`、`reflection`、`all` | [附加候选复用](sampling.md)可用逗号组合。可见性始终在本帧重新测量。 |
 | `--gi` | `gi12`、`ibl` | 在环境光基础上追加漫反射多次反弹，或只保留原有天空光、GTAO 与 IBL。 |
 | `--shadows` | `auto`、`mega`、`vsm`、`off` | 选择主方向光投影，关闭时同时禁用局部灯遮挡。 |
 | `--local-shadows` | `auto`、`mega`、`contact`、`off` | 局部光使用发光体采样与硬件遮挡或短程接触近似，不分配局部 VSM 页。 |
-| `--rays` | `auto`、`mega`、`screen` | GI、反射与透射使用的表面查询能力。与阴影独立。 |
-| `--reflections` | `hybrid`、`screen`、`off` | 反射用屏幕起步、按预算补硬件查询，或只用屏幕，或保留预过滤环境。 |
+| `--rays` | `auto`、`hardware`、`mega`、`screen` | 默认在支持时硬件求交。`hardware` 强制硬件，`mega` 允许屏幕先测，`screen` 只测屏幕。独立于阴影开关。 |
+| `--reflections` | `hybrid`、`screen`、`off` | 使用选定的次级追踪路径，或指定仅屏幕、只保留预过滤环境。 |
 | `--transmission` | `hybrid`、`screen`、`off` | 透射使用几何出口、单层近似或只留前表面。 |
 | `--denoise` | `temporal`、`off`、`rr` | 引擎分路重建、对照旁路或单次联合光线重建。RR 保留稀疏 GI 积分。 |
 | `--aa` | `taa`、`dlaa`、`dlss` | 原生 TAA、原生分辨率抗锯齿或较低分辨率输入。 |
 | `--dlss-quality` | `quality`、`balanced`、`performance`、`ultra-performance` | 选择超分质量档。见[图像重建](reconstruction.md)。 |
-| `--radiance-cache` | `auto`、`world`、`off` | 默认启用表面缓存，硬件路径再启用方向缓存。`world` 只开表面缓存。`off` 保留屏幕和真实交点求值。 |
+| `--radiance-cache` | `auto`、`world`、`directional`、`off` | 默认按需启用表面缓存，硬件路径再启用方向缓存。另可只允许其中一层，或全部绕过。 |
+| `--reflection-cache` | `shared`、`request`、`off` | 默认只读已发布缓存。反射也可以单独请求，或完全不读取。 |
 | `--ray-wind` | `near`、`static` | 近处更新风动射线几何，或全部用静态姿态。 |
 | `--exposure` | `auto`、`fixed <档数>`、`physical <光圈> <秒> <ISO>` | 固定模式 +1 档把显示映射前的线性值翻倍。 |
 | `--clouds` | `clear`、`scene`、`overcast` | 默认无云。显式指定时才生成共享云密度图。 |
@@ -88,9 +90,9 @@ flowchart TD
 
 ### 光照估计
 
-[直接光](../shaders/lighting_direct.slang)使用 16×10×24 的视锥灯表，最多提交 2048 盏灯。全局光独立处理，局部光按可见性预算选择。每个 8×8 像素块保留已测和可见灯的位图，接收面版本通过验证后，用[材质响应和四层抽样](direct-lighting.md)挑选局部灯，再做当帧可见性测试。默认以 2×2 分组，拒绝共享处单独补算。`--direct mega-full` 对每个像素独立选灯。`--direct clustered` 提供同一灯表上的逐灯参照。次级交点另用 4 m 世界光网格。详细路径见[光照模块](modules/render-lighting.md)。
+[直接光](../shaders/lighting_direct.slang)使用 16×10×24 的视锥灯表，超过 128 项时先筛父格，最多提交 2048 盏灯。全局光独立处理，局部光按可见性预算选择。每个 8×8 像素块保留已测和可见灯的位图，接收面版本通过验证后，用[材质响应和分层抽样](direct-lighting.md)挑选局部灯，再做当帧可见性测试。默认以 2×2 分组，拒绝共享处单独补算。`--direct mega-full` 对每个像素独立选灯。`--direct clustered` 提供同一灯表上的逐灯参照。次级交点另用 4 m 世界光网格。详细路径见[光照模块](modules/render-lighting.md)。
 
-[屏幕探针](../shaders/gi_placement.slang)检查基础网格四角能否覆盖接收面，在局部缺口补点并去重。[GI 追踪](../shaders/gi.slang)优先采用当前屏幕的可信着色。近段真实交点可查 [World Cache](../shaders/world_cache.slang)，不满足几何与光照校验时直接着色。八角有效且近段无遮挡时，[Radiance Cache](../shaders/radiance_cache.slang)才为剩余射线提供方向光照。详见[三层查询、更新预算、失效规则与测试](world-cache.md)。
+[屏幕探针](../shaders/gi_placement.slang)检查 3×3 邻域能否覆盖接收面，在局部缺口补点并去重。[GI 追踪](../shaders/gi.slang)在硬件模式下先确认交点，通过材质、朝向和深度检查才可读取屏幕上的漫反射出射光。近段真实交点可查 [World Cache](../shaders/world_cache.slang)，不满足几何与光照校验时直接着色。八角有效且近段无遮挡时，[Radiance Cache](../shaders/radiance_cache.slang)才为剩余射线提供方向光照。详见[三层查询、更新预算、失效规则与测试](world-cache.md)。
 
 [混合反射](../shaders/reflections.slang)按置信度替换同一表面的镜面天空项。黑色命中仍可遮住天空。[透射](../shaders/transmission.slang)从反射后的结果读取前景，按 IOR、厚度、法线和吸收计算背景。玻璃之后才合成大气与粒子，再执行图像重建。纯屏幕追踪只能使用当前可见信息，无法恢复完全隐藏的内容。算法属于工程内独立实现。
 
@@ -98,9 +100,9 @@ flowchart TD
 
 [Gi12 调度](../crates/render-lighting/src/gi.rs)先重建辐照度，再乘表面响应。`--denoise temporal` 默认开启。
 
-1. `GiScheduleRays` 计算联合概率，`Gi12TraceProbes` 追踪主射线，`GiTraceBounces` 只处理有剩余贡献的未完成路径。`GiScatterDirections` 写入 4×4 方向格，`Gi12Filter1` 和 `Gi12Filter2` 以不同步长过滤相同方向，最后 `GiIntegrate` 计算归一化辐照度。详见[方向采样](directional-probes.md)。
+1. `GiScheduleRays` 计算联合概率，`Gi12TraceProbes` 追踪主射线，`GiTraceBounces` 只处理有剩余贡献的未完成路径。`GiScatterDirections` 写入 8×8 方向格，`Gi12Filter1` 至 `Gi12Filter3` 分三轮过滤相同方向，有运动的探针另查外圈，最后 `GiIntegrate` 计算归一化辐照度。详见[方向采样](directional-probes.md)。
 2. `Gi12Resolve` 按像素重建。用上一显示姿态、速度、投影抖动差及深度、法线和身份检查历史，按方差和运动限制复用。通用检查见[历史契约](../shaders/sampling/validation.slang)。
-3. [最终合成](../shaders/denoise_atrous.slang)保留直接光细节。主阴影、随机直接光与反射各有独立的历史，`--denoise off` 可旁路。每路 16 B/像素，两代在 1080p 共约 63.28 MiB。世界辐射缓存与选灯提示有独立生命周期。
+3. [最终合成](../shaders/denoise_atrous.slang)保留直接光细节。主阴影、随机直接光与反射各有独立的历史，`--denoise off` 可旁路。主阴影与反射的像素历史各为 16 B/像素，随机直接光的两个波瓣合计为 32 B/像素。按内部 1080p 计算，两代各占约 63.28、63.28、126.56 MiB。世界辐射缓存与选灯提示有独立生命周期。
 
 [材质解析](../shaders/material_resolve.slang) 写入 RGBA16F 运动缓冲。RG 是去抖动的当前 UV 减上一帧 UV，B 是同一表面上一帧的线性视深，0 表示不可重投影。A 是实体、组合件局部序号和材质的 11 位散列加 1，天空保留 0。散列可能冲突，因此仍需检查深度和法线。
 
@@ -124,7 +126,7 @@ flowchart TD
 | 功能 | 影响范围和典型替换点 |
 | --- | --- |
 | 直接光 | `LightGrid`、`MegaLightsGenerate`、`MegaLightsVisibility`、`DirectLighting` 和 `FilterLightVisibility` 分别调度。天空 LUT 和 GTAO 也有自己的节点。`MegaLightsDirect` 是最终着色的 GPU 指令名 |
-| 间接光 | 更新并发布 World Cache，基础和自适应布点，按需更新方向缓存，压紧队列，`GiTrace`、`GiBounce`、`GiScatter`，可选双层方向滤波，`GiIntegrate` 和 `GiResolve` |
+| 间接光 | 更新并发布 World Cache，基础和自适应布点，按需更新方向缓存，压紧队列，`GiTrace`、`GiBounce`、`GiScatter`，可选三轮方向滤波，`GiIntegrate` 和 `GiResolve` |
 | 阴影 | `RayShadow` 和 13 个 VSM 节点按能力和配置启用。近远光栅分开，正常裁剪、检查、重试和重试后检查各有自己的时间戳 |
 | 反射和透射 | `ReflectionTrace`、`TemporalReflections`、`ReflectionComposite`、`Transmission`，后两者交换已有全尺寸目标 |
 | 大气 | `Atmosphere` 合成天空和远景，云场、体积雾注入与积分只在启用后运行 |
@@ -133,7 +135,7 @@ flowchart TD
 
 [点生成与粒子](../crates/render-effects/src/particles.rs) 用 `PcgPoints` 交换世界坐标和种子，每点 16 字节。默认覆盖相机附近 13³ 个边长 4 米的单元。点由单元坐标确定，移动相机时重叠单元保持稳定。替换点源时在粒子系统前写同类型数据。粒子按时间解析求值，经可见性缓冲做深度测试，定点原子累加后写回 HDR。没有消费者的点生成会被裁剪。场景内地形散布可单独实现 [PointPattern](../crates/engine-procgen/src/biome.rs)。
 
-在 CSV 中查找 `MegaGeometryCompileTemplates`、`MegaGeometryInstantiateCLAS`、`MegaGeometryBuildBLAS`、`MegaGeometryBuildTLAS`、`MegaGeometryRayShadows`、`MegaLightsGenerate`、`MegaLightsVisibility`、`MegaLightsDirect`、`TemporalDirect`、`SpatialDirect`、`Gi12TraceProbes`、`Gi12Filter1`、`Gi12Filter2`、`Gi12Resolve` 和 `ParticleComposite`。基准预热期间完成的首次编译可能不在统计区间内。固定相机检查光照噪声时先指定 `--particles off`，避免粒子的实际运动影响像素差。
+在 CSV 中查找 `MegaGeometryCompileTemplates`、`MegaGeometryInstantiateCLAS`、`MegaGeometryBuildBLAS`、`MegaGeometryBuildTLAS`、`MegaGeometryRayShadows`、`MegaLightsGenerate`、`MegaLightsVisibility`、`MegaLightsDirect`、`TemporalDirect`、`SpatialDirect`、`Gi12TraceProbes`、`Gi12Filter1`、`Gi12Filter2`、`Gi12Filter3`、`Gi12Resolve` 和 `ParticleComposite`。基准预热期间完成的首次编译可能不在统计区间内。固定相机检查光照噪声时先指定 `--particles off`，避免粒子的实际运动影响像素差。
 
 ## 几何包围体与运动连续性
 

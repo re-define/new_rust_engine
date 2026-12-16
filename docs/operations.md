@@ -105,9 +105,11 @@ cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 | --- | --- | --- |
 | 固定相机和时间，只改变抖动 | 轮廓出现周期性亮边 | 可见性、细几何覆盖、运动向量、历史抖动修正 |
 | `--direct mega`、`--direct mega-full`、`--direct clustered` | 局部光附近闪点变化 | 光网格、光源采样和可见性。空间 GI 滤波不直接处理直接高光 |
+| `--rays hardware` 和 `--rays mega` | 先做屏幕求交是否影响遮挡和近处倒影 | 看 `GI traversal` 的 `screen_hit` 与 `reproject`。硬件确认位置后复用屏内光照只记在后者 |
+| `--light-samples 1`、`2` 和 `4` | 降低灯预算时的噪声与真实遮挡工作量 | 看 `MegaLights work`，用 `--direct clustered` 检查能量，阴影、GI 与曝光保持相同设置 |
 | `--gi gi12` 和 `--gi ibl` | 新显露区域残影变化 | GI 追踪、历史拒绝、深度和法线。两条路径的稳态亮度允许不同 |
 | `--light-guide screen`、`world` 和 `off` | 多光源提议历史对方差和首帧亮度有什么影响 | 固定 `--direct mega --local-shadows mega`，同时看 `World light guide`、`MegaLightsDirect`、`CommitLightGuide` 和 [遮挡复测](direct-lighting.md#为什么再试一层世界可见性) |
-| `--radiance-cache auto`、`world` 和 `off` | 方向与表面缓存分别贡献多少 | 查看 `World cache hash`、`Gather per frame`、`Radiance cache` 与 `Probe coverage`。命中率和整帧时间一起看。详见[判读说明](world-cache.md) |
+| `--radiance-cache auto`、`world`、`directional` 和 `off` | 方向与表面缓存分别贡献多少 | 查看 `World cache hash`、`Gather per frame`、`Radiance cache` 与 `Probe coverage`。命中率和整帧时间一起看。详见[判读说明](world-cache.md) |
 | 自动阴影和 VSM | 树冠影子或动态物体影子不同 | 确认自动模式选中的后端，检查光追姿态或 VSM 缓存失效 |
 | 固定视角，只改变静态聚合策略 | 整个剪影改变 | 核对来源覆盖、首选页是否已就绪、投影误差和交接行是否被裁掉。逐像素示例见[切换连续性](afterlight.md#切换连续性) |
 

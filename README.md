@@ -85,10 +85,11 @@ Invoke-Item .\target\graphs\systems.html
 
 ## 选择渲染系统
 
-默认用固定预算的多光源直接光、双反弹漫反射 GI、混合反射与透射、分信号降噪和自动曝光。体积雾和云层默认关闭。支持 NV 簇加速结构和 KHR Ray Query 时可查询离屏表面，其他设备用 VSM 与屏幕空间追踪。可独立切换[各条光路与实验开关](docs/rendering.md#切换光照阴影粒子和-pcg)。额外的[蓄水池重采样](docs/sampling.md)默认关闭，用 `--restir di,gi` 只对局部光和间接光启用。
+默认用固定预算的多光源直接光、双反弹漫反射 GI、混合反射与透射、分信号降噪和自动曝光。体积雾和云层默认关闭。支持 NV 簇加速结构和 KHR Ray Query 时，默认用硬件求交处理 GI、反射与透射。在其他设备上，自动模式仍可选择 VSM 和屏幕空间追踪。强制硬件模式会在能力不足时明确报错。详见[与虚幻源码的对照和实测](docs/lighting-comparison.md)。可独立切换[各条光路与实验开关](docs/rendering.md#切换光照阴影粒子和-pcg)。额外的[蓄水池重采样](docs/sampling.md)默认关闭，用 `--restir di,gi` 只对局部光和间接光启用。
 
 ```powershell
 & $studio --scene afterlight --shadows auto --direct mega --gi gi12 --particles fireflies --pcg scatter
+& $studio --scene afterlight --rays hardware --shadows mega --local-shadows mega --light-samples 4
 & $studio --scene afterlight --shadows vsm --direct clustered --gi ibl --particles off --pcg off
 & $studio --scene afterlight --pcg grid --particles snow --benchmark 120 --gpu-profile target/snow.csv
 ```

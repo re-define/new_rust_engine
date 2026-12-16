@@ -10,7 +10,7 @@
 
 1. `TemporalShadow` 在直接光前以十字邻域限制主光可见率。无主光或关闭投影时跳过。
 2. `TemporalDirect` 按信号类型分别处理两种波瓣。随机选灯用四点重投影、亮度矩和 3×3 邻域裁剪，`SpatialDirect` 根据方差和历史置信度执行 4 或 8 点滤波。灯表完整但阴影需要采样时，每个波瓣用未遮挡亮度估计可见率，检查短期与长期差异，较大突变时查看同一表面的空间支持。此时 `SpatialDirect` 只执行差量合成。两类记录各有标记，不能混合。详见[直接光重建与实测](../direct-lighting.md)。
-3. `GiScatterDirections` 对同一方向格求辐射度和亮度二阶矩。`GiFilter1`、`GiFilter2` 在同一世界方向上过滤，`GiIntegrate` 还原归一化辐照度，`Gi12Resolve` 在漫反射颜色调制前插值，按亮度方差和局部遮挡版本决定跨帧重用。[间接光重建](../world-cache.md)给出计算依据。之后 `DenoiseAtrousPass` 负责屏幕空间保边合成。
+3. `GiScatterDirections` 对同一方向格求辐射度和亮度二阶矩。`GiFilter1` 至 `GiFilter3` 在同一世界方向上过滤，对应 GPU 报表中的 `Gi12Filter1` 至 `Gi12Filter3`，`GiIntegrate` 还原归一化辐照度，`Gi12Resolve` 在漫反射颜色调制前插值，按亮度方差和局部遮挡版本决定跨帧重用。[间接光重建](../world-cache.md)给出计算依据。之后 `DenoiseAtrousPass` 负责屏幕空间保边合成。
 4. [TemporalReflections](../../shaders/reflection_denoise.slang)先以投影波瓣约束同表面 3×3 邻域，再结合虚像与接收面运动，分别验证四个历史位置的接收面和三维命中点。离屏速度未知时缩短历史。反射合成把不稳定程度传给最终 TAA。
 
 ## 历史和依赖

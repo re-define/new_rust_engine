@@ -2,6 +2,8 @@
 
 [方向探针](directional-probes.md) · [局部灯](direct-lighting.md) · [反射](modules/render-effects.md) · [镜头](../scenes/afterlight/cameras/neon-floor.json) · [回归用例](../apps/citadel-studio/src/capture/tests/optics/market.rs)
 
+下文保留早期跳变的定位记录。当时的镜头与现有 [7 处采样区](measurements/lighting-neon.csv)可以对照。[新的硬件追踪与采样对照](lighting-comparison.md)单独记录探针噪声和粗糙近场反射的变化。
+
 ## 复现条件
 
 在 Afterlight 夜市，面向花箱和两根青色灯带。用两帧相同的相机键保持视角不动，时刻固定在 20.65。角色模拟、投影抖动、方向采样都继续运行。若只用 `--shots`，模拟时间停在预热阶段，很容易漏掉这个问题。

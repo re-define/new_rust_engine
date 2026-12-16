@@ -54,7 +54,7 @@ cargo test --release --locked -p citadel-studio optics -- --ignored --test-threa
 | --- | --- |
 | `--shadows auto/mega/vsm/off` | 主光遮挡。off 同时禁用局部光投影，不会阻止 GI 或反射查询 |
 | `--local-shadows auto/mega/contact/off` | 局部光可独立选硬件遮挡或最多 1.2 m 的屏幕接触近似。VSM 只覆盖主光 |
-| `--rays auto/mega/screen` | 次级可见面查询，可与主光 VSM 组合 |
+| `--rays auto/hardware/mega/screen` | 次级可见面查询，可与主光 VSM 组合 |
 
 [世界光网格](../shaders/world_light_grid.slang) 独立于视锥，覆盖相机附近 192×96×192 m，4 m 一格，每格按能量估计保留 4 盏局部灯，含离屏光源。GPU 以排序原子插入维护前四，帧槽之间不共享可写网格。网格占 864 KiB/槽，灯表上限 2048 个。次级光源估计会忽略格外和预算外的灯。主光盘取方向光的角半径。投影与表面射线分别使用可见掩码。裁剪材质按覆盖率短程序判定，静态阴影页的投影物签名包含裁剪材质修订号。
 
