@@ -90,12 +90,13 @@ bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir,
 float3 secondaryLight(GpuCamera cam, uint64_t lights, uint64_t tlas,uint64_t table, SurfaceData s) {
     float3 direct = s.emission;
     float3 diffuse = diffuseResponse(s);
-    if (cam.primary_shadow_light_idx < cam.screen_and_counts.z && any(diffuse>0)) {
-        GpuLight l = ((GpuLight*)lights)[cam.primary_shadow_light_idx];
-        float3 sun = -normalize(l.dir_and_type.xyz);
-        float cosine = saturate(dot(s.n,sun));
-        if (cosine>0 && ((cam.camera_flags&CAMERA_FLAG_SUN_SHADOW)==0 || !shadowRay(cam,tlas,table,offsetSurface(s.p,s.ng,sun),sun,10000.0)))
-            direct += diffuse*(cosine/3.14159265)*l.color_and_power.rgb*l.color_and_power.w;
+    uint key=weather(cam).key_light;
+    if (key<cam.screen_and_counts.z && any(diffuse>0)) {
+        float3 sun=cam.shadow_direction_radius.xyz;
+        float cosine=saturate(dot(s.n,sun));
+        bool cast=key==cam.primary_shadow_light_idx && (cam.camera_flags&CAMERA_FLAG_SUN_SHADOW)!=0;
+        if(cosine>0 && (!cast || !shadowRay(cam,tlas,table,offsetSurface(s.p,s.ng,sun),sun,10000.0)))
+            direct+=diffuse*(cosine/3.14159265)*keyIlluminance(cam,s.p);
     }
     int3 cell=int3(floor((s.p-gridOrigin(cam))/float(WORLD_LIGHT_CELL)));
     if (any(diffuse>0) && all(cell>=0) && all(cell<WORLD_GRID)) {
@@ -111,6 +112,7 @@ float3 secondaryLight(GpuCamera cam, uint64_t lights, uint64_t tlas,uint64_t tab
             float3 toward=d*rsqrt(d2);
             float k=saturate(dot(s.n,toward))*localAttenuation(l,kind,d2)*lightAngularWeight(l,kind,toward);
             if (k<=0) continue;
+            k*=localBeamVisibility(cam,s.p,d);
             k*=localVisibility(cam,tlas,table,0,(cam.camera_flags&CAMERA_FLAG_LOCAL_SHADOW)!=0,
                 l,s.p,s.ng,cam.screen_and_counts.w^mixBits(offset));
             direct+=diffuse*l.color_and_power.rgb*(l.color_and_power.w*k/3.14159265);

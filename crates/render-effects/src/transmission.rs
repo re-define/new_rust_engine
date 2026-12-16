@@ -80,14 +80,16 @@ impl RenderSystem for Transmission {
         for b in [&targets.vis64_buf, &targets.surface_buf] {
             buffers.push((rdg.track_buffer(b.handle), Buffer::ComputeStorageRead));
         }
+        env.read_clouds(bb, &mut images);
+        buffers.push((
+            rdg.track_buffer(scene.sky_sh_buf.handle),
+            Buffer::ComputeStorageRead,
+        ));
         let groups = [width.div_ceil(8), height.div_ceil(8), 1];
         let push_constants = bytemuck::bytes_of(&pc).to_vec();
         let (name, cmd) = if tlas != 0 {
             scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
-            buffers.push((
-                rdg.track_buffer(scene.sky_sh_buf.handle),
-                Buffer::ComputeStorageRead,
-            ));
+
             (
                 "HybridTransmission",
                 GpuCommand::RayQuery {

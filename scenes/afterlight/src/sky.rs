@@ -28,10 +28,13 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
     // A low layer of maritime haze lit by the actual local lamps.
     let atmo = &mut builder.render_config().atmosphere;
     atmo.fog_height_params = [0.0021, 0.0052, 1.8, 0.041];
+    atmo.fog_extent = [54., 0.028, 420., 0.45];
     atmo.fog_albedo_and_aerial = [0.26, 0.42, 0.83, 0.49];
     atmo.mist_band_params = [22., 16., 16., 86.];
     atmo.mist_density_and_globals = [0.008, 0.018, 1., 0.27];
     atmo.horizon_haze = [241., 465., 224., 0.048];
+    atmo.cloud_layer = [870., 290., 0.47, 1.65];
+    atmo.cloud_wind = [5.8, -1.6, 5800., 0.95];
     let sun = builder.world().spawn(EntitySpawnDesc {
         name: "Celestial key".into(),
         tags: T::PERSISTENT | T::LIGHT | T::LIGHT_INFINITE,

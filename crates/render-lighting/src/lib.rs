@@ -85,6 +85,7 @@ const _: () = assert!(std::mem::size_of::<LightingPush>() == 128);
 
 #[derive(Clone, Copy)]
 pub enum SkyLut {
+    Clouds,
     Transmittance,
     MultiScatter,
     View,
@@ -93,6 +94,12 @@ pub enum SkyLut {
     Prefilter,
 }
 impl RenderSystem for SkyLut {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
+        match self {
+            Self::Clouds => env.config.clouds_enabled(),
+            _ => true,
+        }
+    }
     fn record(
         &self,
         env: &RenderContext,
@@ -103,6 +110,7 @@ impl RenderSystem for SkyLut {
         let p = &env.gpu_scene.pipelines;
         let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
         let (name, pipeline, output) = match self {
+            Clouds => ("CloudField", p.cloud_field, Some(bb.cloud_field)),
             Transmittance => (
                 "SkyAtmosphereTransmittanceLut",
                 p.sky_transmittance,
@@ -142,6 +150,15 @@ impl RenderSystem for SkyLut {
         );
         let multiscatter_s = input(bb.sky_multiscatter, matches!(self, View | Aerial));
         let skyview_s = input(bb.sky_view, matches!(self, Irradiance | Prefilter));
+        if matches!(self, View | Aerial) {
+            env.read_clouds(bb, &mut images);
+        }
+        if matches!(self, View | Aerial | Irradiance) {
+            buffers.push((
+                rdg.track_buffer(fb.lights_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ));
+        }
         let (out_slot_u, width, height, groups) = if let Some(id) = output {
             let usage = if matches!(self, Prefilter) {
                 rdg.mark_external_output_with_usage(id, RdgUsage::ShaderSampledRead);
@@ -364,6 +381,7 @@ impl RenderSystem for DirectLighting {
             RdgImageAccess::all(bb.raw_direct, RdgUsage::ComputeStorageWrite),
             RdgImageAccess::all(bb.raw_indirect, RdgUsage::ComputeStorageWrite),
         ];
+        env.read_clouds(bb, &mut images);
         if env.config.shadows_enabled() {
             images.push(RdgImageAccess::all(
                 bb.shadow_mask,

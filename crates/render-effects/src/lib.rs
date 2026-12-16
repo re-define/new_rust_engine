@@ -56,6 +56,9 @@ pub enum Atmosphere {
 }
 
 impl RenderSystem for Atmosphere {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
+        matches!(self, Self::Composite) || env.config.fog_enabled()
+    }
     fn record(
         &self,
         env: &RenderContext,
@@ -93,6 +96,7 @@ impl RenderSystem for Atmosphere {
                     (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
                     (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
                 ];
+                env.read_clouds(bb, &mut images);
                 if vsm {
                     images.push(RdgImageAccess::all(
                         vsm_pool_id,
@@ -181,17 +185,25 @@ impl RenderSystem for Atmosphere {
                     _pad0: 0,
                 };
 
+                let mut images = vec![
+                    RdgImageAccess::all(res_id, RdgUsage::ShaderSampledRead),
+                    RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
+                    RdgImageAccess::all(hdr_id, RdgUsage::ComputeStorageWrite),
+                ];
+                images.push(RdgImageAccess::all(aer_id, RdgUsage::ShaderSampledRead));
+                if env.config.fog_enabled() {
+                    images.push(RdgImageAccess::all(vf_int_id, RdgUsage::ShaderSampledRead));
+                }
+                env.read_clouds(bb, &mut images);
+                let sh = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
                 rdg.add_system(
-                    "PhysicalSkyAndVolumetricFogPass",
+                    "AtmosphereComposite",
                     RdgQueue::Graphics,
+                    images,
                     vec![
-                        RdgImageAccess::all(res_id, RdgUsage::ShaderSampledRead),
-                        RdgImageAccess::all(sv_id, RdgUsage::ShaderSampledRead),
-                        RdgImageAccess::all(aer_id, RdgUsage::ShaderSampledRead),
-                        RdgImageAccess::all(vf_int_id, RdgUsage::ShaderSampledRead),
-                        RdgImageAccess::all(hdr_id, RdgUsage::ComputeStorageWrite),
+                        (vis64_buf, RdgBufferUsage::ComputeStorageRead),
+                        (sh, RdgBufferUsage::ComputeStorageRead),
                     ],
-                    vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
                     GpuCommand::Compute {
                         pipeline: env.gpu_scene.pipelines.sky_effects,
                         push_constants: bytemuck::bytes_of(&pc).to_vec(),

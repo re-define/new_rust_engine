@@ -154,9 +154,14 @@ impl RenderSystem for Gi12 {
                 let vis = rdg.track_buffer(t.vis64_buf.handle);
                 let dir = bb.raw_direct;
                 let mut trace = surface();
+                env.read_clouds(bb, &mut trace);
                 trace.push(Image::all(dir, Usage::ShaderSampledRead));
                 let mut buffers = vec![
                     (vis, Buffer::ComputeStorageRead),
+                    (
+                        rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ),
                     (probes.id, Buffer::ComputeStorageWrite),
                 ];
                 buffers.push((

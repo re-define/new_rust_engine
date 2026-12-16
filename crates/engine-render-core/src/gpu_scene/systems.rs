@@ -10,6 +10,7 @@ pub(super) struct ViewKey {
     taa: bool,
     shadows: bool,
     surface_epoch: u32,
+    atmosphere: u32,
 }
 use crate::GeometryTuning;
 use crate::snapshot::CameraPacket;
@@ -528,19 +529,37 @@ impl GpuSceneCache {
         let proj = cam.proj_matrix_reverse_z();
         let vp = proj * view;
         let inv_vp = vp.inverse();
-        let primary = snapshot
-            .scene
-            .lights
-            .get(snapshot.scene.primary_shadow_light_idx as usize);
+        let lights = &snapshot.scene.lights;
+        let key = if snapshot.scene.primary_shadow_light_idx != u32::MAX {
+            snapshot.scene.primary_shadow_light_idx
+        } else {
+            lights
+                .iter()
+                .position(|light| light.dir_and_type[3] == 0.)
+                .map_or(u32::MAX, |i| i as u32)
+        };
+        let primary = lights.get(key as usize);
         let shadow = crate::snapshot::ShadowView::new(cam, primary);
+        let atmosphere = config.atmosphere_frame(
+            cam_wp,
+            snapshot.time.game_end_s,
+            self.targets.slots.cloud_field_s,
+            key,
+        )?;
+        let weather_revision = atmosphere.revision();
         let frustum_planes = cam.frustum_planes();
         let light_count = self.active_light_count;
         let cell = f64::from(crate::layout::draw_flags::WORLD_LIGHT_CELL);
         let anchor = (cam_wp / cell).floor();
         // Quantize slow celestial motion, reject abrupt changes immediately.
-        let mut sky_revision = 0u32;
+        let mut sky_revision = weather_revision;
         if let Some(light) = primary {
-            for f in light.dir_and_type.into_iter().chain(light.color_and_power) {
+            for f in light
+                .dir_and_type
+                .into_iter()
+                .chain(light.color_and_power)
+                .chain([light.shape_params[0]])
+            {
                 sky_revision =
                     (sky_revision ^ (f * 256.).round() as i32 as u32).wrapping_mul(16777619);
             }
@@ -561,6 +580,7 @@ impl GpuSceneCache {
             },
             taa: config.enable_taa,
             shadows: config.shadows_enabled(),
+            atmosphere: weather_revision,
             surface_epoch: self.surfaces.edits,
         };
         let prev_eye = (self.last_cam_world_pos - cam_wp).as_vec3();
@@ -679,7 +699,7 @@ impl GpuSceneCache {
             sky_sh: self.sky_sh_buf.device_address,
             previous_eye: prev_eye.extend(0.).to_array(),
             previous_jitter: prev_jitter,
-            _view_padding: [0; 2],
+            atmosphere_bda: self.frame_bufs[slot].atmosphere_buf.device_address,
             expansion_groups: config
                 .geometry
                 .expansion_groups
@@ -722,7 +742,7 @@ impl GpuSceneCache {
         fb.world_surface_buf
             .write_mapped(0, bytemuck::bytes_of(&ws))?;
         fb.atmosphere_buf
-            .write_mapped(0, bytemuck::bytes_of(&config.atmosphere))?;
+            .write_mapped(0, bytemuck::bytes_of(&atmosphere))?;
         let world_surface_bda = fb.world_surface_buf.device_address;
         let gpu_vis_frame = GpuVisFrameDesc {
             camera_bda: fb.camera_buf.device_address,

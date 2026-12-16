@@ -1,4 +1,5 @@
 import common;
+#include "weather.slang"
 #include "bsdf.slang"
 #include "light_sampling.slang"
 #ifdef USE_RAY_QUERY
@@ -413,6 +414,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         if (ltype == 0u) {
             float3 L = normalize(-l.dir_and_type.xyz);
             float vis = (li == cam.primary_shadow_light_idx) ? shadowVis : 1.0;
+            if(li==weather(cam).key_light) col=keyIlluminance(cam,P);
             direct += evalBrdfAreaNorm(
                 N, V, L, L, albedo, metallic, roughness, shading,
                 ndf_alpha, col, vis, 0.0, 1000.0,layers
@@ -491,9 +493,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
         GpuLight l = lights[lightId];
         float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
-        if (any(value>0))
+        if (any(value>0)) {
+            value*=localBeamVisibility(cam,P,localLightVector(l,uint(l.dir_and_type.w+0.5),P));
             value*=localVisibility(cam,pc.tlas,pc.cutouts,vis,(pc.shadows&2u)!=0,l,P,N,
                 seed+0x9e3779b9u*(stochastic ? (k+1):0u));
+        }
         if (writer) addSample(selected,l,value,weight*count,seed^((k+1)*0x61c88647u));
         direct += weight * value;
         if (stochastic || ((pc.shadows&2u)!=0 && (uint(l.shape_params.w)&2u)!=0 && l.shape_params.x>0)) {

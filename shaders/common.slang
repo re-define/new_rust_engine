@@ -111,16 +111,22 @@ struct GpuCamera {
     uint64_t primaryLights,skySh;
     float4 previousEye;
     float2 previousJitter;
-    uint2 viewPadding;
+    uint64_t atmosphere;
 };
 
-// 80-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
+// 144-byte atmosphere frame (`GpuAtmosphereParams`).
 struct GpuAtmosphereParams {
     float4 fog_height_params;        // x: base_density, y: height_density, z: base_height_m, w: height_falloff
+    float4 fog_extent; // base top, falloff per metre, range, local phase asymmetry
     float4 fog_albedo_and_aerial;    // rgb: linear fog scattering albedo, w: 3D aerial perspective weight (0..1)
     float4 mist_band_params;         // x: band_center_y, y: band_half_height, z: dist_fade_start, w: dist_fade_end
     float4 mist_density_and_globals; // x: mist_density, y: ground_altitude_km, z: enable_fog (>0.5), w: hg_g
     float4 horizon_haze; // xy: optical range in metres, z: extra range aloft, w: airglow
+    float4 cloud_layer; // base height, layer thickness (m), coverage, vertical optical depth
+    float4 cloud_wind; // velocity XZ, world period (m), single scattering albedo
+    float2 cloud_origin; // advected, reduced in double precision
+    uint cloud_slot;
+    uint key_light;
 };
 
 struct GpuLight {

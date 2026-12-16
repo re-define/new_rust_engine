@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
-    DirectMode, GeometryTuning, IndirectMode, LocalShadows, ParticleMode, PcgMode, RadianceMode,
-    RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
+    CloudMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LocalShadows, ParticleMode,
+    PcgMode, RadianceMode, RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -10,6 +10,7 @@ pub(super) const HELP: &str =
     "citadel-studio [--scene <name|folder|scene.json>] [--assets <dir>] [--npcs <count>]
   [--camera <path.json>]                   replace the camera track for this run
   [--width <pixels>] [--height <pixels>]    default 1280x720
+  [--clouds scene|clear|overcast] [--fog scene|off]
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
   [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
@@ -138,6 +139,21 @@ impl Options {
                 "--record-video" => Mode::Record(value(&mut args, &flag)?),
                 _ => {
                     match flag.as_str() {
+                        "--clouds" => {
+                            opts.render.clouds = match value::<String>(&mut args, &flag)?.as_str() {
+                                "scene" => CloudMode::Scene,
+                                "clear" => CloudMode::Clear,
+                                "overcast" => CloudMode::Overcast,
+                                _ => bail!("--clouds expects scene|clear|overcast"),
+                            };
+                        }
+                        "--fog" => {
+                            opts.render.fog = match value::<String>(&mut args, &flag)?.as_str() {
+                                "scene" => FogMode::Scene,
+                                "off" => FogMode::Off,
+                                _ => bail!("--fog expects scene|off"),
+                            };
+                        }
                         "--exposure" => {
                             use engine_render_core::CameraExposure;
                             opts.render.exposure = match value::<String>(&mut args, &flag)?.as_str()
@@ -493,6 +509,8 @@ mod tests {
             "--exposure physical 2 0.05 -1",
             "--exposure physical 2",
             "--exposure brightness",
+            "--clouds fog",
+            "--fog rain",
             "--transmission full",
             "--pcg invalid",
             "--direct invalid",
@@ -550,12 +568,14 @@ mod tests {
         assert_eq!(defaults.indirect, IndirectMode::Gi12);
         assert_eq!(defaults.reflections, SurfaceMode::Hybrid);
         assert_eq!(defaults.transmission, SurfaceMode::Hybrid);
+        assert_eq!(defaults.clouds, CloudMode::Clear);
+        assert_eq!(defaults.fog, FogMode::Off);
         assert_eq!(
             parse("--reflections off")?.render.reflections,
             SurfaceMode::Off
         );
         let opts = parse(
-            "--direct clustered --gi ibl --particles snow --pcg off --shadows vsm --reflections screen --transmission off",
+            "--direct clustered --gi ibl --particles snow --pcg off --shadows vsm --reflections screen --transmission off --clouds scene --fog scene",
         )?;
         assert_eq!(
             opts.render,
@@ -569,6 +589,8 @@ mod tests {
                 particles: ParticleMode::Snow,
                 reflections: SurfaceMode::Screen,
                 transmission: SurfaceMode::Off,
+                clouds: CloudMode::Scene,
+                fog: FogMode::Scene,
                 radiance_cache: RadianceMode::Auto,
                 denoise: Default::default(),
                 ray_wind: Default::default(),

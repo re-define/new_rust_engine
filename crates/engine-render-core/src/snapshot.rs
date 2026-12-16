@@ -28,35 +28,9 @@ pub use crate::layout::draw_flags::{
     INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_INDEX_U16,
 };
 
-/// 80-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-#[repr(C)]
-pub struct GpuAtmosphereParams {
-    /// x: base_density, y: height_density, z: base_height_m, w: height_falloff
-    pub fog_height_params: [f32; 4],
-    /// rgb: linear fog scattering albedo, w: 3D aerial perspective weight (0..1)
-    pub fog_albedo_and_aerial: [f32; 4],
-    /// x: band_center_y, y: band_half_height, z: dist_fade_start_m, w: dist_fade_end_m
-    pub mist_band_params: [f32; 4],
-    /// x: mist_density, y: ground_altitude_km, z: enable_fog (>0.5), w: hg_g
-    pub mist_density_and_globals: [f32; 4],
-    /// Horizontal visibility start/end in metres, extra visibility aloft,
-    /// and night airglow radiance. A zero interval disables the effect.
-    pub horizon_haze: [f32; 4],
-}
-const _: () = assert!(std::mem::size_of::<GpuAtmosphereParams>() == 80);
-
-impl Default for GpuAtmosphereParams {
-    fn default() -> Self {
-        Self {
-            fog_height_params: [0.0, 0.00022, -4.0, 0.018],
-            fog_albedo_and_aerial: [0.75, 0.84, 0.92, 0.36],
-            mist_band_params: [0.0, 1.0, 0.0, 1.0],
-            mist_density_and_globals: [0.0, 0.18, 1.0, 0.62],
-            horizon_haze: [0.; 4],
-        }
-    }
-}
+mod atmosphere;
+pub(crate) use atmosphere::AtmosphereFrame;
+pub use atmosphere::GpuAtmosphereParams;
 
 /// Minimum world bounding radius for Far Shadow Cascade casters (consistent across CPU & GPU!).
 pub const FAR_SHADOW_MIN_RADIUS_M: f32 = 5.0;
@@ -145,7 +119,7 @@ pub struct GpuCamera {
     pub sky_sh: u64,
     pub previous_eye: [f32; 4],
     pub previous_jitter: [f32; 2],
-    pub _view_padding: [u32; 2],
+    pub atmosphere_bda: u64,
 }
 const _: () = assert!(std::mem::size_of::<GpuCamera>() == 848);
 

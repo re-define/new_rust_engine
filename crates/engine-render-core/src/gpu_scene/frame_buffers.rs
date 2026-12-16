@@ -4,8 +4,8 @@ use crate::{
     cluster_args,
     geometry_streaming::GeometryStreamingSystem,
     snapshot::{
-        CameraPacket, GpuAtmosphereParams, GpuFeedbackPacket, GpuInstancePatch, GpuLight,
-        GpuPrevModel, GpuVisFrameDesc, GpuVsmFrame,
+        AtmosphereFrame, CameraPacket, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuPrevModel,
+        GpuVisFrameDesc, GpuVsmFrame,
     },
 };
 use anyhow::Result;
@@ -98,7 +98,7 @@ pub struct DynamicFrameBuffers {
     pub vis_frame_buf: GpuBuffer,
     /// Double-buffered 128-byte scene-agnostic `GpuWorldSurfaceParams` uniform buffer (zero Frame N-1 race!).
     pub world_surface_buf: GpuBuffer,
-    /// Double-buffered data-driven `GpuAtmosphereParams` uniform buffer.
+    /// Double-buffered data-driven `AtmosphereFrame` uniform buffer.
     pub atmosphere_buf: GpuBuffer,
     /// Feedback table of tile keys and sample counts.
     pub svt_feedback_buf: GpuBuffer,
@@ -495,11 +495,11 @@ impl DynamicFrameBuffers {
                 let mut b = buffer(
                     MemoryClass::Frame,
                     "AtmosphereParams",
-                    std::mem::size_of::<GpuAtmosphereParams>() as u64,
+                    std::mem::size_of::<AtmosphereFrame>() as u64,
                     usage,
                     MemoryLocation::CpuToGpu,
                 )?;
-                b.write_mapped(0, bytemuck::bytes_of(&GpuAtmosphereParams::default()))?;
+                b.write_mapped(0, bytemuck::bytes_of(&AtmosphereFrame::default()))?;
                 b
             },
             svt_feedback_buf: buffer(

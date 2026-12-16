@@ -1,13 +1,6 @@
-// Official UE5-Style Physical SkyAtmosphere 4-LUT Pipeline (Bruneton 2008 / Hillaire 2020)
-// + Time-Sliced Real-Time SkyLight L2 SH Irradiance & 4-Band Octahedral GGX Prefiltered IBL!
-//
-// Five compute entry points sharing exact physical Rayleigh + Mie + Ozone scattering constants:
-// 1. `cs_transmittance` (256×64): Optical-depth atmospheric transmittance LUT
-// 2. `cs_multiscatter`  (32×32):  Isotropic 2nd+ order multi-scattering factor `psi_ms`
-// 3. `cs_skyview`       (192×108): Non-linear elevation physical sky-dome radiance LUT
-// 4. `cs_aerial`        (1024×32 = 32×32×32): 3D Camera-Frustum Aerial Perspective volume LUT
-// 5. `cs_ibl_capture`   (1 WG SH + 256×128 4-band octahedral specular prefilter): Real-Time SkyLight!
+// Sky LUTs and view integration share one directional source with surface lighting.
 import common;
+#include "weather.slang"
 
 struct SkyLutPush {
     uint64_t camera_bda;
@@ -22,6 +15,7 @@ struct SkyLutPush {
 };
 
 [[vk::push_constant]] ConstantBuffer<SkyLutPush> pc;
+#include "cloud_field.slang"
 
 // Earth-scale physical atmosphere parameters (kilometers, matching UE5 USkyAtmosphereComponent defaults)
 static const float ATMO_R_BOTTOM = 6360.0;
@@ -33,7 +27,6 @@ static const float3 SIGMA_OZONE    = float3(0.650e-3, 1.881e-3, 0.085e-3);
 static const float  SIGMA_MIE_SCAT = 3.996e-3;
 static const float  SIGMA_MIE_EXT  = 4.440e-3;
 static const float3 GROUND_ALBEDO  = float3(0.18, 0.20, 0.22);
-static const float  SUN_IRRADIANCE = 9.8;
 
 float atmosphereGroundAltKm() {
     if (pc.atmosphere_bda != 0) {
@@ -198,81 +191,86 @@ void cs_multiscatter(uint3 tid : SV_DispatchThreadID) {
     gStorageImages[pc.out_slot_u][tid.xy] = float4(psi_ms, 1.0);
 }
 
-// Shared single + multi-scattering raymarch helper used by SkyView & Aerial Perspective LUTs!
-void integrateAtmosphereSegment(
-    float3 ro, float3 rd, float t_max, float3 sun_dir, float3 moon_dir,
-    int steps, bool include_ground_term,
-    out float3 out_scatter, out float3 out_trans
-) {
-    float dt = t_max / float(steps);
-    float cos_sun = dot(rd, sun_dir);
-    float cos_moon = dot(rd, moon_dir);
-    float p_ray_s = rayleighPhase(cos_sun);
-    float p_mie_s = miePhaseHG(cos_sun, 0.78);
-    float p_ray_m = rayleighPhase(cos_moon);
-    float p_mie_m = miePhaseHG(cos_moon, 0.70);
-
-    float sun_vis_w = smoothstep(-0.14, 0.06, sun_dir.y);
-    float moon_vis_w = smoothstep(-0.08, 0.16, moon_dir.y) * (1.0 - sun_vis_w * 0.75);
-
-    float3 lum = float3(0.0);
-    float3 thr = float3(1.0);
-
-    for (int i = 0; i < steps; ++i) {
-        float t = (float(i) + 0.45) * dt;
-        float3 p = ro + rd * t;
-        float pr = length(p);
-        float3 up = p / max(pr, 1e-4);
-        float3 sr, st;
+// Integrate clear air before and after the cloud layer. A thin layer must
+// remain visible even if one of the atmospheric quadrature steps spans it.
+void integrateAtmosphereSegment(GpuCamera cam,float3 ro,float3 rd,float t_max,
+    int steps,bool include_ground_term,out float3 out_scatter,out float3 out_trans) {
+    float3 key=cam.shadow_direction_radius.xyz;
+    float3 energy=celestialSource(cam);
+    float mu=dot(rd,key);
+    float rayPhase=rayleighPhase(mu);
+    float miePhase=miePhaseHG(mu,0.76);
+    float3 glow=float3(0.0035,0.0065,0.0145);
+    GpuAtmosphereParams a=weather(cam);
+    float center;
+    float tau=cloudDepth(cam,0,rd,t_max*1000.,center);
+    float cloudT=exp(-tau);
+    float3 cloudSource=0;
+    if(tau>0) {
+        float3 x=rd*center;
+        float3 pos=ro+x*0.001;
+        float r=length(pos);
+        float angle=dot(pos/r,key);
+        float3 beam=sampleTransmittance(pc.transmittance_s,r,angle);
+        float trans=cloudVisibility(cam,x,key);
+        float3 ambient=sampleMultiScatter(pc.multiscatter_s,r,angle);
+        float phase=lerp(1.0/(4*3.14159265),miePhaseHG(mu,0.68),0.62);
+        cloudSource=a.cloud_wind.w*(energy*(beam*phase*trans+ambient)+glow);
+    }
+    float3 lum=0;
+    float3 thr=1;
+    float lowSun=cloudVisibility(cam,0,key);
+    float t0=0;
+    [loop] for(int i=0;i<steps;++i) {
+        float f=float(i+1)/float(steps);
+        float t1=t_max*f*f;
+        float3 pos=ro+rd*((t0+t1)*0.5);
+        float r=length(pos);
+        float angle=dot(pos/r,key);
+        float3 sr,st;
         float sm;
-        sampleMedium(pr - ATMO_R_BOTTOM, sr, sm, st);
-
-        float3 step_t = exp(-st * dt);
-        float3 scat_int = (1.0 - step_t) / max(st, float3(1e-5));
-
-        float3 sun_t = sampleTransmittance(pc.transmittance_s, pr, dot(up, sun_dir));
-        float3 ms = sampleMultiScatter(pc.multiscatter_s, pr, dot(up, sun_dir));
-        float sun_hit = (raySphereIntersectNearest(p, sun_dir, ATMO_R_BOTTOM) > 0.0) ? 0.0 : 1.0;
-
-        float3 s_sun = (sr * p_ray_s + float3(sm * p_mie_s)) * sun_t * sun_hit + (sr + float3(sm)) * ms;
-        float3 in_scat = s_sun * (SUN_IRRADIANCE * sun_vis_w);
-
-        // Gentle physical lunar Rayleigh/Mie scattering so 24h night skies remain richly lit!
-        if (moon_vis_w > 0.001) {
-            float3 moon_t = sampleTransmittance(pc.transmittance_s, pr, dot(up, moon_dir));
-            float3 s_moon = (sr * p_ray_m + float3(sm * p_mie_m)) * moon_t;
-            in_scat += s_moon * (float3(0.32, 0.48, 0.85) * moon_vis_w * 1.15);
+        sampleMedium(r-ATMO_R_BOTTOM,sr,sm,st);
+        float3 solar=sampleTransmittance(pc.transmittance_s,r,angle);
+        float3 ms=sampleMultiScatter(pc.multiscatter_s,r,angle);
+        float eclipse=(raySphereIntersectNearest(pos,key,ATMO_R_BOTTOM)>0)?0:1;
+        float altitude=(r-ro.y)*1000.+cam.camera_world_pos.y;
+        float blend=saturate((altitude-a.cloud_layer.x)/max(1.0,a.cloud_layer.y));
+        float3 beam=solar*eclipse*lerp(lowSun,1.0,blend);
+        float3 source=((sr*rayPhase+sm*miePhase)*beam+(sr+sm)*ms)*energy+(sr+sm)*glow;
+        float3 equilibrium=source/max(st,1e-7);
+        float middle=center*0.001;
+        if(tau>0 && middle>=t0 && middle<t1) {
+            float3 nearT=exp(-st*(middle-t0));
+            lum+=thr*(1-nearT)*equilibrium;
+            thr*=nearT;
+            lum+=thr*(1-cloudT)*cloudSource;
+            thr*=cloudT;
+            t0=middle;
         }
-
-        // Subtle starlight / night airglow floor
-        in_scat += (sr + float3(sm)) * float3(0.0035, 0.0065, 0.0145);
-
-        lum += thr * in_scat * scat_int;
-        thr *= step_t;
+        float3 stepT=exp(-st*(t1-t0));
+        lum+=thr*(1-stepT)*equilibrium;
+        thr*=stepT;
+        t0=t1;
     }
-
-    if (include_ground_term) {
-        float3 pg = ro + rd * t_max;
-        float3 up = normalize(pg);
-        float ndl = saturate(dot(up, sun_dir));
-        float3 sun_t = sampleTransmittance(pc.transmittance_s, ATMO_R_BOTTOM + 0.02, dot(up, sun_dir));
-        lum += thr * (GROUND_ALBEDO / 3.14159265) * sun_t * ndl * (SUN_IRRADIANCE * sun_vis_w * 0.45);
+    if(include_ground_term) {
+        float ndl=saturate(dot(normalize(ro+rd*t_max),key));
+        float3 t=sampleTransmittance(pc.transmittance_s,ATMO_R_BOTTOM+0.02,ndl);
+        lum+=thr*(GROUND_ALBEDO/3.14159265)*t*energy*ndl*cloudVisibility(cam,rd*t_max*1000.,key);
     }
-
-    out_scatter = lum;
-    out_trans = thr;
+    out_scatter=lum;
+    out_trans=thr;
 }
 
 // =============================================================================
 // Integrate one sky ray up to the ground or the top of the atmosphere.
-float3 skyRay(float3 origin, float2 azimuth, float elevation, float3 sunDir, float3 moonDir) {
+float3 skyRay(GpuCamera cam,float3 origin, float2 azimuth, float elevation) {
     float2 flat = azimuth * cos(elevation);
     float3 dir = float3(flat.x, sin(elevation), flat.y);
     float ground = raySphereIntersectNearest(origin, dir, ATMO_R_BOTTOM);
     bool hit = ground > 0.;
     float end = hit ? ground : max(raySphereIntersectNearest(origin, dir, ATMO_R_TOP), 1.);
     float3 scatter, trans;
-    integrateAtmosphereSegment(origin, dir, end, sunDir, moonDir, 24, hit, scatter, trans);
+    integrateAtmosphereSegment(cam,origin,dir,end,24,hit,scatter,trans);
     return scatter;
 }
 
@@ -294,8 +292,6 @@ void cs_skyview(uint3 tid : SV_DispatchThreadID) {
     float2 az = float2(cos(azimuth), sin(azimuth));
     float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
     float3 ro = float3(0.0, ATMO_R_BOTTOM + cam_h_km, 0.0);
-    float3 sun_dir = normalize(cam.sun_dir_and_hour.xyz);
-    float3 moon_dir = normalize(cam.moon_dir_and_wind.xyz);
 
     // At grazing incidence the endpoint can jump from a few kilometres of
     // ground fog to the entire atmosphere. Resolve a smooth optical transition
@@ -304,15 +300,15 @@ void cs_skyview(uint3 tid : SV_DispatchThreadID) {
     float width = 0.074;
     float3 scatter;
     if (abs(elev - dip) < width) {
-        float3 below = skyRay(ro, az, dip - width, sun_dir, moon_dir);
-        float3 above = skyRay(ro, az, dip + width, sun_dir, moon_dir);
+        float3 below = skyRay(cam,ro,az, dip - width);
+        float3 above = skyRay(cam,ro,az, dip + width);
         scatter = lerp(below, above, smoothstep(dip-width, dip+width, elev));
     } else {
-        scatter = skyRay(ro, az, elev, sun_dir, moon_dir);
+        scatter = skyRay(cam,ro,az, elev);
     }
     if (pc.atmosphere_bda != 0) {
         GpuAtmosphereParams atmo = *(GpuAtmosphereParams*)pc.atmosphere_bda;
-        float glow = atmo.horizon_haze.w * (1. - smoothstep(-0.14, 0.08, sun_dir.y));
+        float glow = atmo.horizon_haze.w * (1. - smoothstep(-0.14, 0.08, cam.sun_dir_and_hour.y));
         // Diffuse light scattered upwards by a populated horizon. This is part
         // of the sky radiance, also seen by probes and distant surfaces.
         float grazing = exp2(-5.5 * abs(sin(elev) + 0.07));
@@ -345,27 +341,11 @@ void cs_aerial(uint3 tid : SV_DispatchThreadID) {
 
     float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
     float3 ro = float3(0.0, ATMO_R_BOTTOM + cam_h_km, 0.0);
-    float3 sun_dir = normalize(cam.sun_dir_and_hour.xyz);
-    float3 moon_dir = normalize(cam.moon_dir_and_wind.xyz);
 
     float3 scatter, trans;
-    integrateAtmosphereSegment(ro, rd, max(dist_km, 0.02), sun_dir, moon_dir, 12, false, scatter, trans);
+    integrateAtmosphereSegment(cam,ro,rd,dist_km,12,false,scatter,trans);
     float avg_t = dot(trans, float3(0.333333));
     gStorageImages[pc.out_slot_u][tid.xy] = float4(scatter, saturate(avg_t));
-}
-
-// Helper: sample SkyView LUT for any world direction
-float3 sampleSkyViewDir(uint skyview_slot, float3 dir) {
-    float3 d = normalize(dir);
-    float az = atan2(d.z, d.x);
-    if (az < 0.0) az += 6.283185307;
-    float u = az / 6.283185307;
-    float elev = asin(clamp(d.y, -1.0, 1.0));
-    float e_norm = elev / 1.5707963;
-    float v = (e_norm < 0.0)
-        ? 0.5 - 0.5 * sqrt(saturate(-e_norm))
-        : 0.5 + 0.5 * sqrt(saturate(e_norm));
-    return gTextures[skyview_slot].SampleLevel(gSamplers[3], float2(u, clamp(v, 0.005, 0.995)), 0).rgb;
 }
 
 // =============================================================================
@@ -384,16 +364,7 @@ void cs_ibl_sh(uint lane : SV_GroupIndex) {
     float phi = float(lane) * GOLDEN;
     float3 d = float3(cos(phi) * rad, y, sin(phi) * rad);
 
-    float3 rad_col;
-    if (d.y >= -0.02) {
-        rad_col = sampleSkyViewDir(pc.skyview_s, d);
-    } else {
-        // Physically tinted terrain bounce below horizon scaled by sun zenith irradiance!
-        float day_t = smoothstep(-0.12, 0.25, cam.sun_dir_and_hour.y);
-        float3 zen = sampleSkyViewDir(pc.skyview_s, float3(0.0, 1.0, 0.0));
-        rad_col = lerp(float3(0.015, 0.022, 0.036), float3(0.14, 0.14, 0.12) + zen * 0.22, day_t);
-    }
-
+    float3 rad_col=sampleSkyViewDir(pc.skyview_s,d);
     float w = 4.0 * 3.14159265 / 64.0;
     float3 L = rad_col * w;
     // Standard Ramamoorthi 2001 L2 SH basis weighted by cosine convolution factors (A0=pi, A1=2pi/3, A2=pi/4) / pi
@@ -416,8 +387,10 @@ void cs_ibl_sh(uint lane : SV_GroupIndex) {
         ((float4*)pc.sky_sh_bda)[lane] = float4(sum, 1.0);
     } else if (lane == 9u) {
         float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
-        float3 sun_t = sampleTransmittance(pc.transmittance_s, ATMO_R_BOTTOM + cam_h_km, cam.sun_dir_and_hour.y);
-        ((float4*)pc.sky_sh_bda)[9] = float4(sun_t, 1.0);
+        float3 t=sampleTransmittance(pc.transmittance_s,ATMO_R_BOTTOM+cam_h_km,cam.shadow_direction_radius.y);
+        // Incident irradiance through molecular air. Test local fog and
+        // the advected cloud field at the actual receiver.
+        ((float4*)pc.sky_sh_bda)[9]=float4(celestialSource(cam)*t,1);
     }
 }
 
@@ -445,10 +418,6 @@ void cs_ibl_prefilter(uint3 tid : SV_DispatchThreadID) {
     float rough = BAND_ROUGH[min(band, 3u)];
     float a2 = max(rough * rough * rough * rough, 0.0004);
     float3x3 t2w = buildTangentBasis(N);
-    float day_t = smoothstep(-0.12, 0.25, cam.sun_dir_and_hour.y);
-    float3 zen = sampleSkyViewDir(pc.skyview_s, float3(0.0, 1.0, 0.0));
-    float3 ground_col = lerp(float3(0.015, 0.022, 0.036), float3(0.14, 0.14, 0.12) + zen * 0.22, day_t);
-
     const uint SAMPLES = 16u;
     const float GOLDEN = 2.39996323;
     float3 acc = float3(0.0);
@@ -465,7 +434,7 @@ void cs_ibl_prefilter(uint3 tid : SV_DispatchThreadID) {
         float3 L = normalize(2.0 * dot(N, H) * H - N);
         float ndl = max(dot(N, L), 0.0);
         if (ndl > 0.0) {
-            float3 sample_c = (L.y >= -0.02) ? sampleSkyViewDir(pc.skyview_s, L) : ground_col;
+            float3 sample_c=sampleSkyViewDir(pc.skyview_s,L);
             acc += sample_c * ndl;
             w_tot += ndl;
         }

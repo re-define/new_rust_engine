@@ -1,6 +1,7 @@
 // Scene-linear light before camera-path fog. The first interface already
 // has its specular and residual diffuse terms in pc.lighting.
 import common;
+#include "air_segment.slang"
 #include "bsdf.slang"
 #include "dielectric.slang"
 #include "surface_trace.slang"
@@ -41,7 +42,7 @@ float3 background(GpuCamera cam,float3 p,float3 dir,float rough) {
         float r,a;
         bool brick;
         if(!unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),n,r,brick,a) || dot(n,dir)>=0) continue;
-        return gTextures[pc.lighting].Load(int3(px,0)).rgb;
+        return throughAir(secondaryAir(cam,p,q),gTextures[pc.lighting].Load(int3(px,0)).rgb);
     }
     return sampleSkyPrefilter(pc.sky,dir,rough);
 }
@@ -159,6 +160,9 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
             if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,start,dir,INTERFACE_EPS,SEARCH_RANGE,hit))
                 return light+weight*sampleSkyPrefilter(pc.sky,dir,rough);
             float3 p=start+hit.t*dir;
+            float4 air=secondaryAir(cam,start,p);
+            light+=weight*air.rgb;
+            weight*=air.a;
             uint2 px;
             float3 value;
             if(projectPixel(cam,p,px) && visibleRadiance(cam,pc.visibility,pc.lighting,pc.normal,p,dir,value)) {

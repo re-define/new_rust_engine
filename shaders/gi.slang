@@ -1,6 +1,7 @@
 // Sparse adaptive probes. Reconstruct irradiance in screen space and
 // publish bounded world-space observations for reuse by other signals.
 import common;
+#include "air_segment.slang"
 #include "bsdf.slang"
 #include "light_sampling.slang"
 #include "surface_trace.slang"
@@ -126,6 +127,7 @@ Probe integrate(GpuCamera cam,Surface src,uint2 center,uint sampleIndex,
         uint rng=seed+i*0x9e3779b9u;
         Surface a=(Surface)0;
         float3 first=0, incoming=0;
+        float4 firstAir=float4(0,0,0,1);
         float3 dir=primaryDirection(src.n,rot,i,count);
         bool valid=false,reused=false;
         Surface from=src;
@@ -136,14 +138,16 @@ Probe integrate(GpuCamera cam,Surface src,uint2 center,uint sampleIndex,
             Surface target;
             float3 radiance;
             if(!bounce(cam,from,direction,target,radiance))break;
+            float4 air=secondaryAir(cam,from.p,target.p);
             if(hop!=0){
-                incoming=clamp(radiance,0.0,32.0);
+                incoming=clamp(throughAir(air,radiance),0.0,32.0);
                 break;
             }
             valid=true;
             a=target;
             first=radiance;
-            firstBounce+=clamp(first,0.0,32.0);
+            firstAir=air;
+            firstBounce+=clamp(throughAir(air,first),0.0,32.0);
             if(!any(a.diffuse>0))break;
             RadianceRecord previous;
             if(pc.cache!=0 && (mixBits(rng)&3u)!=0 && readCache(cam,pc.cache,describe(cam,a),previous)) {
@@ -167,6 +171,9 @@ Probe integrate(GpuCamera cam,Surface src,uint2 center,uint sampleIndex,
                 incoming,first,-dir,1,a.moving,rng);
             offered=true;
         }
+        // The world entry above stores outgoing radiance at the hit,
+        // before attenuation to this particular receiver.
+        first=throughAir(firstAir,first);
         float l=luminanceGI(first);
         sum+=float4(first,l*l);
     }

@@ -83,6 +83,19 @@ pub enum SurfaceMode {
     Off,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CloudMode {
+    Scene,
+    #[default]
+    Clear,
+    Overcast,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FogMode {
+    Scene,
+    #[default]
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ParticleMode {
     Fireflies,
     Snow,
@@ -108,6 +121,8 @@ pub struct RenderOptions {
     pub indirect: IndirectMode,
     pub reflections: SurfaceMode,
     pub transmission: SurfaceMode,
+    pub clouds: CloudMode,
+    pub fog: FogMode,
     pub radiance_cache: RadianceMode,
     pub denoise: DenoiseMode,
     pub particles: ParticleMode,
@@ -321,6 +336,15 @@ impl ComputeBuffer {
     }
 }
 impl RenderContext<'_> {
+    /// Match the shader branch when no cloud field was generated this frame.
+    pub fn read_clouds(&self, bb: &RenderBlackboard, images: &mut Vec<crate::RdgImageAccess>) {
+        if self.config.clouds_enabled() {
+            images.push(crate::RdgImageAccess::all(
+                bb.cloud_field,
+                crate::RdgUsage::ShaderSampledRead,
+            ));
+        }
+    }
     /// A uint4 trailer records the actual submitted frame, jitter and
     /// signal kind. Ping-pong parity alone does not imply valid history.
     pub fn pixel_history(

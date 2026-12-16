@@ -22,6 +22,7 @@ pub fn default_render_systems() -> RenderSystemGraph {
         S::new("FogInject")
             .after(&["LightGrid", "VsmMerge", "SkyIrradiance"])
             .reads(&[
+                "CloudDensity",
                 "View",
                 "LightGrid",
                 "LightBuffer",
@@ -44,6 +45,7 @@ pub fn default_render_systems() -> RenderSystemGraph {
         S::new("ReflectionTrace")
             .after(&["RelaxAtrous", "FogIntegrate"])
             .reads(&[
+                "CloudDensity",
                 "View",
                 "ResolvedLighting",
                 "GBuffer",
@@ -90,6 +92,7 @@ pub fn default_render_systems() -> RenderSystemGraph {
         S::new("Transmission")
             .after(&["ReflectionComposite"])
             .reads(&[
+                "CloudDensity",
                 "ResolvedLighting",
                 "ReflectedLighting",
                 "SkyPrefilter",
@@ -109,6 +112,10 @@ pub fn default_render_systems() -> RenderSystemGraph {
         S::new("Atmosphere")
             .after(&["Transmission"])
             .reads(&[
+                "View",
+                "CloudDensity",
+                "LightBuffer",
+                "SkySH",
                 "ResolvedLighting",
                 "ReflectedLighting",
                 "TransmittedLighting",
@@ -169,6 +176,9 @@ fn indirect(g: &mut RenderSystemGraph) {
         S::new("GiTrace")
             .after(&["GiPrepare"])
             .reads(&[
+                "View",
+                "CloudDensity",
+                "SkySH",
                 "GiResources",
                 "GiPrevious",
                 "CacheHistory",
@@ -377,6 +387,12 @@ fn shadows(g: &mut RenderSystemGraph) {
 
 fn lighting(g: &mut RenderSystemGraph) {
     g.add(
+        S::new("CloudField")
+            .reads(&["View"])
+            .writes(&["CloudDensity"]),
+        SkyLut::Clouds,
+    );
+    g.add(
         S::new("SkyTransmittance")
             .reads(&["View"])
             .writes(&["Transmittance"]),
@@ -392,21 +408,33 @@ fn lighting(g: &mut RenderSystemGraph) {
     g.add(
         S::new("SkyView")
             .after(&["SkyMultiScatter"])
-            .reads(&["Transmittance", "MultiScatter"])
+            .reads(&[
+                "View",
+                "CloudDensity",
+                "LightBuffer",
+                "Transmittance",
+                "MultiScatter",
+            ])
             .writes(&["SkyView"]),
         SkyLut::View,
     );
     g.add(
         S::new("SkyAerial")
             .after(&["SkyMultiScatter"])
-            .reads(&["Transmittance", "MultiScatter"])
+            .reads(&[
+                "View",
+                "CloudDensity",
+                "LightBuffer",
+                "Transmittance",
+                "MultiScatter",
+            ])
             .writes(&["SkyAerial"]),
         SkyLut::Aerial,
     );
     g.add(
         S::new("SkyIrradiance")
             .after(&["SkyView"])
-            .reads(&["SkyView", "Transmittance"])
+            .reads(&["View", "LightBuffer", "SkyView", "Transmittance"])
             .writes(&["SkySH"]),
         SkyLut::Irradiance,
     );
@@ -468,6 +496,7 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "LightGrid",
             ])
             .reads(&[
+                "CloudDensity",
                 "GBuffer",
                 "Visibility",
                 "ShadowMask",
@@ -567,6 +596,7 @@ mod tests {
                 "TaaResolve",
             ],
             ["FogInject", "FogIntegrate", "Atmosphere", "TaaResolve"],
+            ["CloudField", "SkyView", "SkyIrradiance", "DirectLighting"],
             [
                 "TaaResolve",
                 "ExposureHistogram",

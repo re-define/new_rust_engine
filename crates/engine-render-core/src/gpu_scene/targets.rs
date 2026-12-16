@@ -81,6 +81,7 @@ pub struct FrameRenderTargets {
     /// Bruneton/Hillaire Physical SkyAtmosphere 4-LUTs + Time-Sliced 4-Band Octahedral SkyLight Prefilter
     pub sky_transmittance: GpuImage,
     pub sky_multiscatter: GpuImage,
+    pub cloud_field: GpuImage,
     pub sky_view: GpuImage,
     pub sky_aerial: GpuImage,
     pub sky_prefilter: GpuImage,
@@ -139,6 +140,8 @@ pub struct TargetBindlessSlots {
     pub sky_transmittance_u: u32,
     pub sky_multiscatter_s: u32,
     pub sky_multiscatter_u: u32,
+    pub cloud_field_s: u32,
+    pub cloud_field_u: u32,
     pub sky_view_s: u32,
     pub sky_view_u: u32,
     pub sky_aerial_s: u32,
@@ -302,6 +305,7 @@ impl FrameRenderTargets {
             [32, 32],
             rgba,
         )?;
+        let cloud_field = persistent(MemoryClass::Target, "CloudField_256x256", [256, 256], rgba)?;
         let sky_view = persistent(MemoryClass::Target, "SkyViewLut_192x108", [192, 108], rgba)?;
         let sky_aerial = persistent(
             MemoryClass::Target,
@@ -522,6 +526,8 @@ impl FrameRenderTargets {
             sky_transmittance_u: bindless.register_storage_image(sky_transmittance.view),
             sky_multiscatter_s: bindless.register_sampled_image(sky_multiscatter.view, ro),
             sky_multiscatter_u: bindless.register_storage_image(sky_multiscatter.view),
+            cloud_field_s: bindless.register_sampled_image(cloud_field.view, ro),
+            cloud_field_u: bindless.register_storage_image(cloud_field.view),
             sky_view_s: bindless.register_sampled_image(sky_view.view, ro),
             sky_view_u: bindless.register_storage_image(sky_view.view),
             sky_aerial_s: bindless.register_sampled_image(sky_aerial.view, ro),
@@ -585,6 +591,7 @@ impl FrameRenderTargets {
             shadow_mask,
             sky_transmittance,
             sky_multiscatter,
+            cloud_field,
             sky_view,
             sky_aerial,
             sky_prefilter,

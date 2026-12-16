@@ -6,6 +6,7 @@
 // - `cs_integrate`: Dispatched `[20, 12, 1]`. Front-to-back exponential transmittance integration across
 //   slices `z = 0..63`, storing `(in_scatter.rgb, transmittance)` in `vol_fog_integrated`!
 import common;
+#include "air_segment.slang"
 #ifdef USE_RAY_QUERY
 #include "ray_query.slang"
 #include "ray_coverage.slang"
@@ -36,40 +37,6 @@ uint2 froxelToAtlasPx(uint3 coord) {
 
 float sliceToDepth(float z_idx) {
     return VF_Z_NEAR * pow(VF_Z_FAR / VF_Z_NEAR, z_idx / float(VF_D));
-}
-
-float hgPhase(float cos_t, float g) {
-    float g2 = g * g;
-    float d = max(1.0 + g2 - 2.0 * g * cos_t, 1e-3);
-    return (1.0 - g2) / (4.0 * 3.14159265 * pow(d, 1.5));
-}
-
-float hash31(int3 p) {
-    uint3 q = uint3(p) * uint3(1597334677u, 3812015801u, 2798796415u);
-    uint n = (q.x ^ q.y ^ q.z) * 1597334677u;
-    n = (n ^ (n >> 16u)) * 0x45d9f3bu;
-    n ^= (n >> 16u);
-    return float(n & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
-float vnoise3(float3 p) {
-    float3 fl = floor(p);
-    int3 i = int3(fl);
-    float3 f = saturate(p - fl);
-    f = f * f * (3.0 - 2.0 * f);
-    float n000 = hash31(i + int3(0, 0, 0));
-    float n100 = hash31(i + int3(1, 0, 0));
-    float n010 = hash31(i + int3(0, 1, 0));
-    float n110 = hash31(i + int3(1, 1, 0));
-    float n001 = hash31(i + int3(0, 0, 1));
-    float n101 = hash31(i + int3(1, 0, 1));
-    float n011 = hash31(i + int3(0, 1, 1));
-    float n111 = hash31(i + int3(1, 1, 1));
-    float nx00 = lerp(n000, n100, f.x);
-    float nx10 = lerp(n010, n110, f.x);
-    float nx01 = lerp(n001, n101, f.x);
-    float nx11 = lerp(n011, n111, f.x);
-    return lerp(lerp(nx00, nx10, f.y), lerp(nx01, nx11, f.y), f.z);
 }
 
 float sampleVsmShadowAtPoint(GpuVsmFrame f, uint* mapping, float3 abs_wp) {
@@ -130,36 +97,18 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
     float3 rel_pos = view_dir * ray_t;
     float3 abs_pos = rel_pos + cam.camera_world_pos.xyz;
 
-    // 1. Generic data-driven height-exponential participating medium + optional altitude mist band
-    float base_density = max(atmo.fog_height_params.x, 0.0);
-    float height_density = max(atmo.fog_height_params.y, 0.0);
-    float base_height_m = atmo.fog_height_params.z;
-    float height_falloff = max(atmo.fog_height_params.w, 0.0);
-    float h_decay = exp(-max(abs_pos.y - base_height_m, 0.0) * height_falloff);
-    float density = base_density + height_density * h_decay;
-
-    float mist_density = atmo.mist_density_and_globals.x;
-    if (mist_density > 1e-6) {
-        float half_h = max(atmo.mist_band_params.y, 1.0);
-        float band = exp(-pow((abs_pos.y - atmo.mist_band_params.x) / half_h, 2.0));
-        float mist_dist = smoothstep(atmo.mist_band_params.z, max(atmo.mist_band_params.w, atmo.mist_band_params.z + 1.0), ray_t);
-        if (band > 0.05 && mist_dist > 0.001) {
-            float t_anim = cam.camera_world_pos.w;
-            float n = vnoise3(abs_pos * float3(0.0038, 0.011, 0.0038) + float3(t_anim * 0.012, 0.0, -t_anim * 0.008));
-            density += saturate((n - 0.52) * 3.0) * band * mist_dist * mist_density;
-        }
-    }
-    float3 albedo = atmo.fog_albedo_and_aerial.rgb;
+    // Froxel coordinates are view depths. Convert to physical metres and
+    // integrate only the portion of the slice inside the local fog volume.
+    float width=max(z1-z0,1e-6);
+    float segment=clamp(atmo.fog_extent.z-z0/cos_fwd,0.0,width/cos_fwd);
+    float density=segment>0 ? fogDensity(cam,rel_pos)*segment/width : 0;
+    float3 albedo=saturate(atmo.fog_albedo_and_aerial.rgb);
 
     if (density <= 1e-6) {
         gStorageImages[pc.out_fog_slot][dst_px] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
-    // 2. Directional Sun/Moon Shadowed In-Scattering (VSM God-Rays!) + SkyLight Ambient Floor
-    float3 sun_dir = normalize(cam.sun_dir_and_hour.xyz);
-    float3 moon_dir = normalize(cam.moon_dir_and_wind.xyz);
-    float day_t = smoothstep(-0.10, 0.25, sun_dir.y);
     float3 L_dir = cam.shadow_direction_radius.xyz;
 
     float vsm_vis = 1.0;
@@ -172,20 +121,7 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
     }
 
 #endif
-    float3 sun_trans = (pc.sky_sh_bda != 0) ? ((float4*)pc.sky_sh_bda)[9].rgb : float3(1.0, 0.92, 0.82);
-    float3 amb_sky = (pc.sky_sh_bda != 0)
-        ? max(((float4*)pc.sky_sh_bda)[0].rgb * 0.282095, float3(0.02, 0.03, 0.05))
-        : lerp(float3(0.03, 0.05, 0.09), float3(0.28, 0.42, 0.56), day_t);
-
-    float phase = hgPhase(dot(view_dir, L_dir), clamp(atmo.mist_density_and_globals.w, -0.9, 0.9));
-    // Fade directional scattering to zero at the astronomical handoff.
-    // Its occlusion and phase use the same direction as surface lighting.
-    float3 dir_col = (sun_dir.y >= 0.0)
-        ? (sun_trans * (3.2 * day_t * smoothstep(0.0, 0.04, sun_dir.y)))
-        : (float3(0.18, 0.26, 0.44) * smoothstep(-0.05, 0.18, moon_dir.y)
-           * smoothstep(0.0, 0.04, -sun_dir.y));
-
-    float3 scatter = (amb_sky * 0.55 + dir_col * phase * vsm_vis * 2.2) * albedo;
+    float3 scatter=fogSource(cam,rel_pos,view_dir,vsm_vis);
 
     // 3. Clustered LightGrid Local Point/Spot/Area Volumetric Glow (`O(k)` cluster lookup!)
     if (pc.light_grid_bda != 0 && pc.lights_bda != 0) {
@@ -203,8 +139,9 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
             if (d2 >= rng * rng) continue;
             float3 toward = to_l * rsqrt(max(d2, 1e-4));
             float att = localAttenuation(l,kind,d2) * lightAngularWeight(l,kind,toward);
-            float l_phase = hgPhase(dot(view_dir, toward), 0.45);
-            scatter += l.color_and_power.rgb * (l.color_and_power.w * att * l_phase * 2.8) * albedo;
+            att*=localBeamVisibility(cam,rel_pos,to_l);
+            float l_phase = hgPhase(dot(view_dir, toward), atmo.fog_extent.w);
+            scatter += l.color_and_power.rgb * (l.color_and_power.w * att * l_phase) * albedo;
         }
     }
 
@@ -219,8 +156,7 @@ void cs_inject(uint3 tid : SV_DispatchThreadID) {
 void cs_integrate(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= VF_W || tid.y >= VF_H) return;
 
-    float3 accum = float3(0.0);
-    float trans = 1.0;
+    float4 path=float4(0,0,0,1);
 
     for (uint z = 0u; z < VF_D; ++z) {
         uint2 px = froxelToAtlasPx(uint3(tid.xy, z));
@@ -230,15 +166,7 @@ void cs_integrate(uint3 tid : SV_DispatchThreadID) {
 
         float z0 = sliceToDepth(float(z));
         float z1 = sliceToDepth(float(z + 1u));
-        float step_m = max(z1 - z0, 0.05);
-
-        float slice_t = exp(-sigma_t * step_m);
-        float3 slice_scat = (sigma_t > 1e-6)
-            ? (scat * ((1.0 - slice_t) / sigma_t))
-            : (scat * step_m);
-
-        accum += trans * slice_scat;
-        trans *= slice_t;
-        gStorageImages[pc.out_fog_slot][px] = float4(accum, saturate(trans));
+        if (sigma_t>1e-6) path=appendAir(path,airTransfer(scat/sigma_t,sigma_t*(z1-z0)));
+        gStorageImages[pc.out_fog_slot][px]=path;
     }
 }

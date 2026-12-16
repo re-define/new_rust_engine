@@ -33,6 +33,7 @@ pub struct RenderBlackboard {
     /// Physical SkyAtmosphere 4-LUTs + Time-Sliced SkyLight Specular Prefilter
     pub sky_transmittance: RdgImageId,
     pub sky_multiscatter: RdgImageId,
+    pub cloud_field: RdgImageId,
     pub sky_view: RdgImageId,
     pub sky_aerial: RdgImageId,
     pub sky_prefilter: RdgImageId,
@@ -130,6 +131,14 @@ impl RenderBlackboard {
                     &t.sky_multiscatter,
                     s.sky_multiscatter_s,
                     s.sky_multiscatter_u,
+                ),
+                vk::ImageLayout::UNDEFINED,
+            ),
+            cloud_field: rdg.register_image(
+                FrameRenderTargets::as_rdg_resource(
+                    &t.cloud_field,
+                    s.cloud_field_s,
+                    s.cloud_field_u,
                 ),
                 vk::ImageLayout::UNDEFINED,
             ),

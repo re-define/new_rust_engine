@@ -114,6 +114,11 @@ impl RenderSystem for Reflections {
         let mut buffers = vec![(env_specular.id, Buffer::ComputeStorageRead)];
         let (name, cmd) = match self {
             Self::Trace => {
+                env.read_clouds(bb, &mut images);
+                buffers.push((
+                    rdg.track_buffer(scene.sky_sh_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ));
                 for image in [bb.gbuf_normal, bb.gbuf_albedo, bb.sky_prefilter] {
                     images.push(Image::all(image, Access::ShaderSampledRead));
                 }
@@ -132,10 +137,7 @@ impl RenderSystem for Reflections {
                 }
                 if tlas != 0 {
                     scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
-                    buffers.push((
-                        rdg.track_buffer(scene.sky_sh_buf.handle),
-                        Buffer::ComputeStorageRead,
-                    ));
+
                     (
                         "HybridReflections",
                         GpuCommand::RayQuery {

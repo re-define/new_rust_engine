@@ -240,6 +240,7 @@ fn main() {
         ("SHADOW_MASK_COMP", "shadow_mask.slang", "cs_main", "compute", "shadow_mask.comp.spv", &[]),
         ("SKY_TRANSMITTANCE_COMP", "sky_atmosphere.slang", "cs_transmittance", "compute", "sky_transmittance.comp.spv", &[]),
         ("SKY_MULTISCATTER_COMP", "sky_atmosphere.slang", "cs_multiscatter", "compute", "sky_multiscatter.comp.spv", &[]),
+        ("CLOUD_FIELD_COMP", "sky_atmosphere.slang", "cs_cloud_field", "compute", "cloud_field.comp.spv", &[]),
         ("SKY_VIEW_COMP", "sky_atmosphere.slang", "cs_skyview", "compute", "sky_view.comp.spv", &[]),
         ("SKY_AERIAL_COMP", "sky_atmosphere.slang", "cs_aerial", "compute", "sky_aerial.comp.spv", &[]),
         ("SKY_IBL_SH_COMP", "sky_atmosphere.slang", "cs_ibl_sh", "compute", "sky_ibl_sh.comp.spv", &[]),

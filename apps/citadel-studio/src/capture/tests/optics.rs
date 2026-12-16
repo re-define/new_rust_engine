@@ -11,10 +11,17 @@ use glam::{DVec3, Vec3};
 const SIZE: [u32; 2] = [320, 180];
 
 fn fixture(options: RenderOptions) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
+    fixture_at(options, 20.65)
+}
+
+fn fixture_at(
+    options: RenderOptions,
+    hour: f32,
+) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
     let run = packages::StudioRun {
-        hour: Some(20.65),
+        hour: Some(hour),
         trace: Default::default(),
         validation: engine_runtime::ResourceValidation::capture(),
         size: SIZE,
@@ -651,6 +658,10 @@ fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<(
     Ok(())
 }
 
+fn display(x: f32) -> f32 {
+    255. * ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).powf(1. / 2.2)
+}
+
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn display_exposure_is_applied_once_and_metering_restarts_after_manual() -> Result<()> {
@@ -689,8 +700,6 @@ fn display_exposure_is_applied_once_and_metering_restarts_after_manual() -> Resu
         -6.,
     )?;
     let restarted = measure(Auto, 0.)?;
-    let display =
-        |x: f32| 255. * ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).powf(1. / 2.2);
     println!(
         "Gray chart auto {metered:.2}, gain=1 {linear:.2}, gain=2 {brighter:.2}, physical {equivalent:.2}, auto again {restarted:.2}"
     );
@@ -776,5 +785,93 @@ fn transmission_separates_sheets_closed_solids_and_occluded_backgrounds() -> Res
     assert!(thin[0] > thin[2] + 45. && thin[1] > solid[1] + 45.);
     assert!(thin[2] > stacked[2] + 25. && stacked[0] > 150.);
     assert!(lit[0] > gone[0] + 80.);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn cloud_extinction_reaches_the_receiver_and_clear_sky_is_recoverable() -> Result<()> {
+    use engine_render_core::{CameraExposure, CloudMode, FogMode, SecondaryRays};
+    let (mut e, mut cam, phase) = fixture_at(
+        RenderOptions {
+            exposure: CameraExposure::Fixed { gain_ev: 0. },
+            shadow: ShadowMode::Off,
+            indirect: IndirectMode::Ibl,
+            reflections: SurfaceMode::Off,
+            transmission: SurfaceMode::Off,
+            rays: SecondaryRays::Screen,
+            clouds: CloudMode::Clear,
+            fog: FogMode::Off,
+            ..Default::default()
+        },
+        12.,
+    )?;
+    let normal = cam.sun_toward_sky.normalize();
+    let matte = e.assets.insert_named(
+        "sky/matte",
+        MaterialAsset {
+            base_color: [0.65, 0.65, 0.65, 1.],
+            roughness: 1.,
+            metallic: 0.,
+            ..Default::default()
+        },
+    );
+    cam.target = cam.world_pos - normal.as_dvec3();
+    let id = panel(&mut e, &cam, matte.id, 3., 12.)?;
+    e.world.set_world_transform(
+        id,
+        cam.world_pos - normal.as_dvec3() * 3.,
+        glam::Quat::from_rotation_arc(-Vec3::Z, normal),
+        None,
+    );
+    let clear = capture(&mut e, &cam, phase, 6)?;
+    e.render_config.options.clouds = CloudMode::Overcast;
+    let dark = capture(&mut e, &cam, phase, 5)?;
+    e.render_config.options.clouds = CloudMode::Clear;
+    let recovered = capture(&mut e, &cam, phase, 5)?;
+    cam.target = cam.world_pos + normal.as_dvec3();
+    // Use a narrower lens so the emitter occupies measurable screen area.
+    cam.fov_y_rad = 0.18;
+    e.render_config.options.exposure = CameraExposure::Fixed { gain_ev: -11. };
+    let sun = capture(&mut e, &cam, phase, 4)?;
+    e.render_config.options.clouds = CloudMode::Overcast;
+    let behind = capture(&mut e, &cam, phase, 4)?;
+    println!(
+        "Noon matte {clear:?}, overcast {dark:?}, clear again {recovered:?}. Disk {sun:?} behind clouds {behind:?}"
+    );
+    assert!(clear[0] > dark[0] + 35.);
+    assert!((0..3).all(|i| (clear[i] - recovered[i]).abs() <= 1.));
+    assert!(sun[0] > behind[0] + 5.);
+    // A pure absorbing medium has no source, even with a bright sky.
+    cam.target = cam.world_pos - normal.as_dvec3();
+    e.render_config.options.clouds = CloudMode::Clear;
+    e.render_config.options.exposure = CameraExposure::Fixed { gain_ev: 0. };
+    let white = e.assets.insert_named(
+        "sky/white",
+        MaterialAsset {
+            shading: engine_assets::ShadingModel::Emitter,
+            base_color: [0., 0., 0., 1.],
+            emissive: [0.5; 3],
+            ..Default::default()
+        },
+    );
+    let screen = panel(&mut e, &cam, white.id, 1., 10.)?;
+    e.world.set_world_transform(
+        screen,
+        cam.world_pos - normal.as_dvec3() * 2.,
+        glam::Quat::from_rotation_arc(-Vec3::Z, normal),
+        None,
+    );
+    let vacuum = capture(&mut e, &cam, phase, 4)?;
+    e.render_config.atmosphere.fog_height_params = [0.55, 0., 0., 0.];
+    e.render_config.atmosphere.fog_extent = [1000., 0., 60., 0.];
+    e.render_config.atmosphere.fog_albedo_and_aerial = [0.; 4];
+    e.render_config.options.fog = FogMode::Scene;
+    let fog = capture(&mut e, &cam, phase, 4)?;
+    println!("Two metre emissive panel {vacuum:?} -> {fog:?}");
+    // The froxel volume begins at VF_Z_NEAR (1 m). The camera sees the
+    // near face of the 12 cm panel, so only 94 cm are inside the volume.
+    let expected = display(0.5 * (-0.55_f32 * (2. - 0.06 - 1.)).exp());
+    assert!((vacuum[0] - display(0.5)).abs() < 2. && (fog[0] - expected).abs() < 2.);
     Ok(())
 }
