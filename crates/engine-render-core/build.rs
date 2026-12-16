@@ -267,6 +267,8 @@ fn main() {
         ("DENOISE_ATROUS_COMP", "denoise_atrous.slang", "cs_main", "compute", "denoise_atrous.comp.spv", &[]),
         ("VOL_FOG_INJECT_COMP", "volumetric_fog.slang", "cs_inject", "compute", "vol_fog_inject.comp.spv", &[]),
         ("VOL_FOG_INTEGRATE_COMP", "volumetric_fog.slang", "cs_integrate", "compute", "vol_fog_integrate.comp.spv", &[]),
+        ("TRANSMISSION_RT_COMP", "transmission_rt.slang", "cs_main", "compute", "transmission_rt.comp.spv", &[]),
+        ("TRANSMISSION_COMP", "transmission.slang", "cs_main", "compute", "transmission.comp.spv", &[]),
         ("REFLECTIONS_RT_COMP", "reflections_rt.slang", "cs_main", "compute", "reflections_rt.comp.spv", &[]),
         ("REFLECTIONS_COMPOSITE_COMP", "reflections.slang", "cs_composite", "compute", "reflections_composite.comp.spv", &[]),
         ("REFLECTIONS_COMP", "reflections.slang", "cs_main", "compute", "reflections.comp.spv", &[]),

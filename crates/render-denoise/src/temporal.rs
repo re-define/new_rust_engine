@@ -4,8 +4,8 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     DenoiseMode, DirectMode, FilteredShadow, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer,
-    RdgImageAccess as Image, RdgQueue, RdgUsage as Access, ReflectionMode, RenderBlackboard,
-    RenderContext, RenderSystem, SpecularSignal, StochasticDirect,
+    RdgImageAccess as Image, RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext,
+    RenderSystem, SpecularSignal, StochasticDirect, SurfaceMode,
 };
 
 #[repr(C)]
@@ -41,7 +41,7 @@ impl RenderSystem for Temporal {
                             < env.gpu_scene.active_light_count
                 }
                 Self::Direct => c.options.direct == DirectMode::Mega,
-                Self::Reflection => c.options.reflections != ReflectionMode::Off,
+                Self::Reflection => c.options.reflections != SurfaceMode::Off,
             }
     }
     fn record(

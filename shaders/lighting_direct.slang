@@ -229,7 +229,7 @@ float3 evalBrdfAreaNorm(
     // Normalized wrapped diffuse is a local subsurface approximation.
     float diffuseCos = saturate((rawNdotL+wrap)/(1+wrap))/(1+wrap);
     if (NdotL <= 1e-4) {
-        float back = layers.thin ? layers.transmission*saturate(-rawNdotL) : 0;
+        float back = (layers.thin && layers.subsurface>0) ? layers.transmission*saturate(-rawNdotL) : 0;
         float scattered = diffuseCos*(1-layers.transmission)+back;
         return albedo*lightCol*(shadowVis/3.14159265)*(1-metallic)*(1-layers.f0)*scattered;
     }
@@ -393,7 +393,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     Lobes layers=pixelLobes(cam,tid.xy);
-    uint proposalModel=(layers.subsurface>0 || (layers.thin && layers.transmission>0)) ? SHADING_FOLIAGE : shading;
+    uint proposalModel=layers.subsurface>0 ? SHADING_FOLIAGE : shading;
     float shadowVis = 1.0;
     if(pc.filteredShadow!=0)
         shadowVis=asfloat(((uint4*)pc.filteredShadow)[index].x);

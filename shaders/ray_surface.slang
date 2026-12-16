@@ -4,13 +4,14 @@
 struct RayHit {
     float t;
     uint instance, cluster, primitive;
+    bool front;
     float3 weights;
     float3x3 objectToWorld, normalToWorld;
 };
 
-bool closestSurface(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float extent, out RayHit hit) {
+bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float minimum, float extent, out RayHit hit) {
     hit = (RayHit)0;
-    RayDesc ray = {origin,0.008,dir,extent};
+    RayDesc ray = {origin,minimum,dir,extent};
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SURFACE,ray);
     while(q.Proceed()){
@@ -19,6 +20,7 @@ bool closestSurface(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, f
     }
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     hit.t = q.CommittedRayT();
+    hit.front = q.CommittedTriangleFrontFace();
     hit.instance = q.CommittedInstanceID();
     hit.cluster = uint(q.CommittedClusterID());
     hit.primitive = q.CommittedPrimitiveIndex();
@@ -27,6 +29,10 @@ bool closestSurface(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, f
     hit.objectToWorld = (float3x3)q.CommittedObjectToWorld3x4();
     hit.normalToWorld = transpose((float3x3)q.CommittedWorldToObject3x4());
     return true;
+}
+
+bool closestSurface(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float extent, out RayHit hit) {
+    return closestSurfaceFrom(cam,table,tlas,origin,dir,0.008,extent,hit);
 }
 
 bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir, float coneAngle, out SurfaceData s) {

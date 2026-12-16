@@ -75,7 +75,8 @@ pub enum RadianceMode {
     Off,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ReflectionMode {
+/// The reflection and transmission passes choose their own source.
+pub enum SurfaceMode {
     #[default]
     Hybrid,
     Screen,
@@ -105,7 +106,8 @@ pub struct RenderOptions {
     pub local_shadows: LocalShadows,
     pub direct: DirectMode,
     pub indirect: IndirectMode,
-    pub reflections: ReflectionMode,
+    pub reflections: SurfaceMode,
+    pub transmission: SurfaceMode,
     pub radiance_cache: RadianceMode,
     pub denoise: DenoiseMode,
     pub particles: ParticleMode,
@@ -418,7 +420,7 @@ pub trait RenderSystem: Send + Sync + 'static {
     fn uses_local_visibility(&self) -> bool {
         false
     }
-    fn uses_surface_queries(&self, _options: &RenderOptions) -> bool {
+    fn uses_surface_queries(&self, _options: &RenderOptions, _scene: &GpuSceneCache) -> bool {
         false
     }
     fn uses_ray_scene(&self) -> bool {

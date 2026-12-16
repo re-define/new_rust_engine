@@ -107,7 +107,11 @@ fn prepare(
 }
 
 impl RenderSystem for Gi12 {
-    fn uses_surface_queries(&self, options: &engine_render_core::RenderOptions) -> bool {
+    fn uses_surface_queries(
+        &self,
+        options: &engine_render_core::RenderOptions,
+        _scene: &engine_render_core::GpuSceneCache,
+    ) -> bool {
         matches!(self, Self::Trace) && options.indirect == IndirectMode::Gi12
     }
     fn is_enabled(&self, env: &RenderContext) -> bool {

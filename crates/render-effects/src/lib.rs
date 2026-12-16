@@ -2,6 +2,7 @@
 
 mod particles;
 mod reflections;
+mod transmission;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -11,6 +12,7 @@ use engine_render_core::{
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 pub use particles::{ParticleEnergy, ParticleStage, PcgPoints, WorldScatter};
 pub use reflections::Reflections;
+pub use transmission::Transmission;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

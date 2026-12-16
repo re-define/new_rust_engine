@@ -4,7 +4,7 @@
 use super::*;
 use crate::camera::prime_view;
 use engine_render_core::{
-    DirectMode, IndirectMode, ReflectionMode, RenderOptions, ShadowMode, static_scene::StaticScene,
+    DirectMode, IndirectMode, RenderOptions, ShadowMode, SurfaceMode, static_scene::StaticScene,
 };
 use engine_world::{RepresentationConfig, RepresentationIndex, World};
 
@@ -40,7 +40,8 @@ fn afterlight_hlod_fixed_view_round_trip() -> Result<()> {
             shadow: ShadowMode::Vsm,
             direct: DirectMode::Clustered,
             indirect: IndirectMode::Ibl,
-            reflections: ReflectionMode::Off,
+            reflections: SurfaceMode::Off,
+            transmission: SurfaceMode::Off,
             ..Default::default()
         },
         ..Default::default()
@@ -133,7 +134,8 @@ fn afterlight_offline_and_interactive_views_select_the_same_hlod_pages() -> Resu
             shadow: ShadowMode::Vsm,
             direct: DirectMode::Clustered,
             indirect: IndirectMode::Ibl,
-            reflections: ReflectionMode::Off,
+            reflections: SurfaceMode::Off,
+            transmission: SurfaceMode::Off,
             ..Default::default()
         },
         ..Default::default()

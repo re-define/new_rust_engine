@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
     DirectMode, GeometryTuning, IndirectMode, LocalShadows, ParticleMode, PcgMode, RadianceMode,
-    ReflectionMode, RenderOptions, SecondaryRays, ShadowMode,
+    RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -12,7 +12,7 @@ pub(super) const HELP: &str =
   [--width <pixels>] [--height <pixels>]    default 1280x720
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|off] [--reflections hybrid|screen|off]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -225,14 +225,18 @@ impl Options {
                                     _ => bail!("--radiance-cache expects auto|off"),
                                 }
                         }
-                        "--reflections" => {
-                            opts.render.reflections =
-                                match value::<String>(&mut args, &flag)?.as_str() {
-                                    "hybrid" => ReflectionMode::Hybrid,
-                                    "screen" => ReflectionMode::Screen,
-                                    "off" => ReflectionMode::Off,
-                                    _ => bail!("--reflections expects hybrid|screen|off"),
-                                }
+                        "--reflections" | "--transmission" => {
+                            let source = match value::<String>(&mut args, &flag)?.as_str() {
+                                "hybrid" => SurfaceMode::Hybrid,
+                                "screen" => SurfaceMode::Screen,
+                                "off" => SurfaceMode::Off,
+                                _ => bail!("{flag} expects hybrid|screen|off"),
+                            };
+                            if flag == "--reflections" {
+                                opts.render.reflections = source;
+                            } else {
+                                opts.render.transmission = source;
+                            }
                         }
                         "--particles" => {
                             opts.render.particles =
@@ -489,6 +493,7 @@ mod tests {
             "--exposure physical 2 0.05 -1",
             "--exposure physical 2",
             "--exposure brightness",
+            "--transmission full",
             "--pcg invalid",
             "--direct invalid",
             "--list-scenes --bake-dags",
@@ -543,13 +548,14 @@ mod tests {
         let defaults = parse("")?.render;
         assert_eq!(defaults.direct, DirectMode::Mega);
         assert_eq!(defaults.indirect, IndirectMode::Gi12);
-        assert_eq!(defaults.reflections, ReflectionMode::Hybrid);
+        assert_eq!(defaults.reflections, SurfaceMode::Hybrid);
+        assert_eq!(defaults.transmission, SurfaceMode::Hybrid);
         assert_eq!(
             parse("--reflections off")?.render.reflections,
-            ReflectionMode::Off
+            SurfaceMode::Off
         );
         let opts = parse(
-            "--direct clustered --gi ibl --particles snow --pcg off --shadows vsm --reflections screen",
+            "--direct clustered --gi ibl --particles snow --pcg off --shadows vsm --reflections screen --transmission off",
         )?;
         assert_eq!(
             opts.render,
@@ -561,7 +567,8 @@ mod tests {
                 indirect: IndirectMode::Ibl,
                 pcg: PcgMode::Off,
                 particles: ParticleMode::Snow,
-                reflections: ReflectionMode::Screen,
+                reflections: SurfaceMode::Screen,
+                transmission: SurfaceMode::Off,
                 radiance_cache: RadianceMode::Auto,
                 denoise: Default::default(),
                 ray_wind: Default::default(),

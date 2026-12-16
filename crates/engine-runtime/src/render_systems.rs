@@ -87,10 +87,31 @@ pub fn default_render_systems() -> RenderSystemGraph {
         render_effects::Reflections::Composite,
     );
     graph.add(
-        S::new("Atmosphere")
+        S::new("Transmission")
             .after(&["ReflectionComposite"])
             .reads(&[
+                "ResolvedLighting",
                 "ReflectedLighting",
+                "SkyPrefilter",
+                "SkySH",
+                "Visibility",
+                "View",
+                "TLAS",
+                "WorldLightGrid",
+                "LightBuffer",
+                "Materials",
+                "GBuffer",
+            ])
+            .writes(&["TransmittedLighting"]),
+        render_effects::Transmission,
+    );
+    graph.add(
+        S::new("Atmosphere")
+            .after(&["Transmission"])
+            .reads(&[
+                "ResolvedLighting",
+                "ReflectedLighting",
+                "TransmittedLighting",
                 "SkyView",
                 "SkyAerial",
                 "Visibility",
@@ -532,6 +553,12 @@ mod tests {
             ],
             ["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
             ["DirectLighting", "Atmosphere", "TaaResolve", "FrameOutput"],
+            [
+                "ReflectionComposite",
+                "Transmission",
+                "Atmosphere",
+                "ParticleComposite",
+            ],
             ["GiTrace", "GiFilter1", "GiFilter2", "GiResolve"],
             [
                 "WorldScatter",

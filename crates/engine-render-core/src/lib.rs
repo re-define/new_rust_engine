@@ -27,8 +27,8 @@ pub use blackboard::{RenderBlackboard, RenderImageResource};
 pub use context::{
     ComputeBuffer, DenoiseMode, DirectMode, FilteredShadow, GeometryTuning, IndirectMode,
     LightingCacheFrame, LocalShadows, ParticleMode, PcgMode, PixelHistory, RadianceMode, RayWind,
-    ReflectionMode, RenderConfig, RenderContext, RenderOptions, RenderSystem, SecondaryRays,
-    ShadowMode, SkySpecular, SpecularSignal, StochasticDirect,
+    RenderConfig, RenderContext, RenderOptions, RenderSystem, SecondaryRays, ShadowMode,
+    SkySpecular, SpecularSignal, StochasticDirect, SurfaceMode,
 };
 pub use engine_core::system_graph::SystemSpec;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};

@@ -269,16 +269,8 @@ impl RenderSystemGraph {
         let assets = frame.assets;
         let slot = frame.slot();
         let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;
-        let mut requested = crate::context::RayDemand::default();
-        for step in self.graph.tasks() {
-            if let Step::Feature(f) = step {
-                requested.primary |= f.uses_ray_scene();
-                requested.local |= f.uses_local_visibility();
-                requested.surface |= f.uses_surface_queries(&config.options);
-            }
-        }
+        let mut rays = crate::context::RayDemand::default();
         let device = &frame.gpu_scene.device;
-        let rays = config.ray_demand(device.mega.is_some(), requested)?;
         let completed = device.completed_graphics_timeline()?;
         let current = device
             .graphics_timeline_value
@@ -319,7 +311,20 @@ impl RenderSystemGraph {
                 SurfacePool => scene.refresh_material_pool(assets)?,
                 SkinUpload => scene.stage_skins(slot, snapshot, staging, current, &mut copies)?,
                 LightUpload => scene.write_lights(slot, snapshot)?,
-                InstanceSync => scene.sync_instances(slot, snapshot, assets)?,
+                InstanceSync => {
+                    scene.sync_instances(slot, snapshot, assets)?;
+                    // Resolve feature demand after instantiation and material edits. Both
+                    // RayScene and ViewUniforms depend on this step.
+                    let mut requested = crate::context::RayDemand::default();
+                    for step in self.graph.tasks() {
+                        if let Step::Feature(f) = step {
+                            requested.primary |= f.uses_ray_scene();
+                            requested.local |= f.uses_local_visibility();
+                            requested.surface |= f.uses_surface_queries(&config.options, scene);
+                        }
+                    }
+                    rays = config.ray_demand(scene.device.mega.is_some(), requested)?;
+                }
                 GeometryPrefetch => scene.geom_streaming.request_view_pages(
                     &scene.last_geom_feedback_requests,
                     &scene.last_geom_page_used_bits,

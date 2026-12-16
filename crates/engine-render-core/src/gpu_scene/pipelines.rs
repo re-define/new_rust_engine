@@ -77,6 +77,8 @@ pub struct RenderPipelines {
     pub vol_fog_integrate: vk::Pipeline,
     pub reflections: vk::Pipeline,
     pub reflections_rt: vk::Pipeline,
+    pub transmission: vk::Pipeline,
+    pub transmission_rt: vk::Pipeline,
     pub reflections_composite: vk::Pipeline,
     pub sky_effects: vk::Pipeline,
     pub auto_exposure_hist: vk::Pipeline,
@@ -145,6 +147,7 @@ impl RenderPipelines {
             gi_rt,
             ray_skin,
             reflections_rt,
+            transmission_rt,
         ] = if ray {
             [
                 pool.compute(shaders::LIGHTING_RT_COMP)?,
@@ -153,9 +156,10 @@ impl RenderPipelines {
                 pool.compute(shaders::GI_RT_COMP)?,
                 pool.compute(shaders::RAY_SKIN_COMP)?,
                 pool.compute(shaders::REFLECTIONS_RT_COMP)?,
+                pool.compute(shaders::TRANSMISSION_RT_COMP)?,
             ]
         } else {
-            [vk::Pipeline::null(); 6]
+            [vk::Pipeline::null(); 7]
         };
         Ok(Self {
             gpu_scene_scatter: pool.compute(shaders::GPU_SCENE_SCATTER_COMP)?,
@@ -244,7 +248,9 @@ impl RenderPipelines {
             vol_fog_inject: pool.compute(shaders::VOL_FOG_INJECT_COMP)?,
             vol_fog_integrate: pool.compute(shaders::VOL_FOG_INTEGRATE_COMP)?,
             reflections: pool.compute(shaders::REFLECTIONS_COMP)?,
+            transmission: pool.compute(shaders::TRANSMISSION_COMP)?,
             reflections_rt,
+            transmission_rt,
             reflections_composite: pool.compute(shaders::REFLECTIONS_COMPOSITE_COMP)?,
             sky_effects: pool.compute(shaders::SKY_EFFECTS_COMP)?,
             auto_exposure_hist: pool.compute(shaders::AUTO_EXPOSURE_HIST_COMP)?,

@@ -271,7 +271,8 @@ fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy()
     use engine_world::LightComponent;
     let (mut engine, cam, validation) = fixture([320, 180])?;
     engine.render_config.options.direct = DirectMode::Clustered;
-    engine.render_config.options.reflections = engine_render_core::ReflectionMode::Off;
+    engine.render_config.options.reflections = engine_render_core::SurfaceMode::Off;
+    engine.render_config.options.transmission = engine_render_core::SurfaceMode::Off;
     engine.render_config.enable_shadows = false;
     engine.render_config.options.denoise = engine_render_core::DenoiseMode::Off;
     engine.render_config.atmosphere.mist_density_and_globals[2] = 0.;
@@ -414,7 +415,8 @@ fn uhd_one_material_covers_every_visible_pixel_across_dispatch_rows() -> Result<
     let [w, h] = [3840, 2160];
     let (mut engine, cam, validation) = fixture([w, h])?;
     engine.render_config.options.direct = engine_render_core::DirectMode::Clustered;
-    engine.render_config.options.reflections = engine_render_core::ReflectionMode::Off;
+    engine.render_config.options.reflections = engine_render_core::SurfaceMode::Off;
+    engine.render_config.options.transmission = engine_render_core::SurfaceMode::Off;
     engine.render_config.enable_shadows = false;
     engine.render_config.options.denoise = engine_render_core::DenoiseMode::Off;
     let mesh = engine.assets.insert_named("wall", primitives::unit_cube());

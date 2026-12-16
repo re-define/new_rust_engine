@@ -19,6 +19,7 @@ fn bindings(ids: [AssetId; 7]) -> impl Iterator<Item = TextureKey> {
 struct Entry {
     slot: u32,
     cutout: bool,
+    transmissive: bool,
     textures: [AssetId; 7],
     touched: u64,
     assemblies: u32,
@@ -63,6 +64,7 @@ impl SurfacePool {
             Entry {
                 slot,
                 cutout: false,
+                transmissive: false,
                 touched: self.epoch,
                 textures: [AssetId::INVALID; 7],
                 assemblies: 0,
@@ -113,6 +115,12 @@ impl GpuSceneCache {
     }
     pub fn pooled_material_count(&self) -> usize {
         self.surfaces.entries.len()
+    }
+    /// Ignore unreferenced materials kept warm for a few frames.
+    pub fn has_transmission(&self) -> bool {
+        self.surfaces.entries.values().any(|entry| {
+            entry.transmissive && (entry.assemblies != 0 || entry.touched == self.surfaces.epoch)
+        })
     }
     fn recycle_material(&mut self, key: MaterialKey) {
         self.release_program(key);
@@ -225,7 +233,11 @@ impl GpuSceneCache {
         encoded.program = program;
         self.surfaces.revision = self.surfaces.revision.wrapping_add(1).max(1);
         encoded.revision = self.surfaces.revision;
-        self.surfaces.entries.get_mut(&key).unwrap().cutout = m.alpha_cutoff > 0.;
+        let entry = self.surfaces.entries.get_mut(&key).unwrap();
+        entry.cutout = m.alpha_cutoff > 0.;
+        entry.transmissive = m.shading == engine_assets::ShadingModel::Pbr
+            && m.layers.transmission > 0.
+            && m.layers.subsurface == 0.;
         self.pending_mat_uploads.insert(slot, encoded);
         Ok(())
     }

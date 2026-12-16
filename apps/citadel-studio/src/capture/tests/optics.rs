@@ -2,7 +2,7 @@
 use super::*;
 use engine_assets::{MaterialAsset, primitives};
 use engine_render_core::{
-    CameraSnapshot, IndirectMode, ParticleMode, ReflectionMode, RenderOptions, ShadowMode,
+    CameraSnapshot, IndirectMode, ParticleMode, RenderOptions, ShadowMode, SurfaceMode,
 };
 use engine_runtime::EngineRuntime;
 use engine_world::{ClusterGeometryComponent, EntitySpawnDesc, GeometryMode, ShadowComponent};
@@ -76,7 +76,7 @@ fn capture(
 fn offscreen_emitter_tints_receiver_without_casting_a_shadow() -> Result<()> {
     let (mut engine, cam, phase) = fixture(RenderOptions {
         shadow: ShadowMode::Mega,
-        reflections: ReflectionMode::Off,
+        reflections: SurfaceMode::Off,
         ..Default::default()
     })?;
     let assets = engine.assets.clone();
@@ -138,7 +138,7 @@ fn material_program_matches_baked_value_and_respects_visibility_slice() -> Resul
     };
     let (mut e, cam, phase) = fixture(RenderOptions {
         indirect: IndirectMode::Ibl,
-        reflections: ReflectionMode::Off,
+        reflections: SurfaceMode::Off,
         shadow: ShadowMode::Vsm,
         ..Default::default()
     })?;
@@ -237,7 +237,7 @@ fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()>
     use engine_world::LightComponent;
     let (mut e, cam, phase) = fixture(RenderOptions {
         indirect: IndirectMode::Ibl,
-        reflections: ReflectionMode::Off,
+        reflections: SurfaceMode::Off,
         shadow: ShadowMode::Mega,
         ..Default::default()
     })?;
@@ -368,7 +368,7 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     use engine_core::EntityTags;
     use engine_world::LightComponent;
     let (mut e, cam, phase) = fixture(RenderOptions {
-        reflections: ReflectionMode::Off,
+        reflections: SurfaceMode::Off,
         shadow: ShadowMode::Mega,
         ..Default::default()
     })?;
@@ -486,7 +486,7 @@ fn reflection_replaces_sky_even_for_an_offscreen_black_wall() -> Result<()> {
     let (mut e, cam, phase) = fixture(RenderOptions {
         shadow: ShadowMode::Off,
         indirect: IndirectMode::Ibl,
-        reflections: ReflectionMode::Hybrid,
+        reflections: SurfaceMode::Hybrid,
         rays: SecondaryRays::Mega,
         ..Default::default()
     })?;
@@ -512,11 +512,11 @@ fn reflection_replaces_sky_even_for_an_offscreen_black_wall() -> Result<()> {
     let red = capture(&mut e, &cam, phase, 16)?;
     assets.insert_with_id(back.id, wall([0., 0., 2.]));
     let blue = capture(&mut e, &cam, phase, 10)?;
-    e.render_config.options.reflections = ReflectionMode::Screen;
+    e.render_config.options.reflections = SurfaceMode::Screen;
     let screen = capture(&mut e, &cam, phase, 8)?;
-    e.render_config.options.reflections = ReflectionMode::Off;
+    e.render_config.options.reflections = SurfaceMode::Off;
     let sky = capture(&mut e, &cam, phase, 8)?;
-    e.render_config.options.reflections = ReflectionMode::Hybrid;
+    e.render_config.options.reflections = SurfaceMode::Hybrid;
     assets.insert_with_id(back.id, wall([0.; 3]));
     let black = capture(&mut e, &cam, phase, 10)?;
     e.world.despawn(id);
@@ -571,7 +571,7 @@ fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<(
     let (mut e, mut cam, phase) = fixture(RenderOptions {
         shadow: ShadowMode::Off,
         indirect: IndirectMode::Ibl,
-        reflections: ReflectionMode::Hybrid,
+        reflections: SurfaceMode::Hybrid,
         rays: SecondaryRays::Mega,
         denoise: engine_render_core::DenoiseMode::Off,
         ..Default::default()
@@ -658,7 +658,7 @@ fn display_exposure_is_applied_once_and_metering_restarts_after_manual() -> Resu
     let (mut e, mut cam, phase) = fixture(RenderOptions {
         shadow: ShadowMode::Off,
         indirect: IndirectMode::Ibl,
-        reflections: ReflectionMode::Off,
+        reflections: SurfaceMode::Off,
         ..Default::default()
     })?;
     e.render_config.atmosphere.mist_density_and_globals[2] = 0.;
@@ -696,5 +696,85 @@ fn display_exposure_is_applied_once_and_metering_restarts_after_manual() -> Resu
     );
     assert!((linear - display(0.18)).abs() < 2. && (brighter - display(0.36)).abs() < 2.);
     assert!((linear - equivalent).abs() < 1. && (metered - restarted).abs() < 2.);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn transmission_separates_sheets_closed_solids_and_occluded_backgrounds() -> Result<()> {
+    use engine_assets::OpticalLayers;
+    use engine_render_core::{CameraExposure, SecondaryRays};
+    let (mut e, cam, phase) = fixture(RenderOptions {
+        exposure: CameraExposure::Fixed { gain_ev: 0. },
+        shadow: ShadowMode::Off,
+        indirect: IndirectMode::Ibl,
+        reflections: SurfaceMode::Off,
+        rays: SecondaryRays::Mega,
+        ..Default::default()
+    })?;
+    e.render_config.atmosphere.mist_density_and_globals[2] = 0.;
+    let assets = e.assets.clone();
+    let window = |thin, absorption| MaterialAsset {
+        layers: OpticalLayers {
+            thin,
+            absorption,
+            thickness: 0.008,
+            transmission: 1.,
+            ior: 1.5,
+            ..Default::default()
+        },
+        base_color: [0., 0., 0., 1.],
+        roughness: 0.09,
+        metallic: 0.,
+        ..Default::default()
+    };
+    let emitter = |emissive| MaterialAsset {
+        shading: engine_assets::ShadingModel::Emitter,
+        emissive,
+        base_color: [0., 0., 0., 1.],
+        ..Default::default()
+    };
+    let sheet = assets.insert_named("glass/pane", window(true, [0.; 3]));
+    let back = assets.insert_named("glass/back", emitter([0.45, 0., 0.]));
+    panel(&mut e, &cam, sheet.id, 2., 8.)?;
+    let source = panel(&mut e, &cam, back.id, 6., 4.)?;
+    let red = capture(&mut e, &cam, phase, 4)?;
+    assets.insert_with_id(back.id, emitter([0., 0., 0.45]));
+    let blue = capture(&mut e, &cam, phase, 2)?;
+    e.render_config.options.transmission = SurfaceMode::Screen;
+    let screen = capture(&mut e, &cam, phase, 2)?;
+    assets.insert_with_id(back.id, emitter([0.45, 0., 0.]));
+    let hidden = capture(&mut e, &cam, phase, 2)?;
+    e.render_config.options.transmission = SurfaceMode::Off;
+    let off = capture(&mut e, &cam, phase, 2)?;
+    e.render_config.options.transmission = SurfaceMode::Hybrid;
+    assets.insert_with_id(back.id, emitter([0.45; 3]));
+    assets.insert_with_id(sheet.id, window(true, [0., 25., 180.]));
+    let thin = capture(&mut e, &cam, phase, 2)?;
+    let second = panel(&mut e, &cam, sheet.id, 3.5, 8.)?;
+    let stacked = capture(&mut e, &cam, phase, 2)?;
+    e.world.despawn(second);
+    assets.insert_with_id(sheet.id, window(false, [0., 25., 180.]));
+    let solid = capture(&mut e, &cam, phase, 2)?;
+    e.render_config.enable_taa = true;
+    assets.insert_with_id(sheet.id, window(true, [0.; 3]));
+    let lit = capture(&mut e, &cam, phase, 10)?;
+    e.world.set_world_transform(
+        source,
+        cam.world_pos + DVec3::new(35., 0., 6.),
+        glam::Quat::IDENTITY,
+        None,
+    );
+    let gone = capture(&mut e, &cam, phase, 1)?;
+    println!("Glass {red:?} {blue:?}, screen {screen:?} {hidden:?}, off {off:?}");
+    println!(
+        "Absorption thin {thin:?}, stacked {stacked:?}, solid {solid:?}, TAA {lit:?} -> {gone:?}"
+    );
+    assert!(red[0] > red[2] + 100. && blue[2] > blue[0] + 100.);
+    assert!(red[0] > off[0] + 80.);
+    assert!((0..3).all(|i| (screen[i] - hidden[i]).abs() < 2.));
+    assert!(thin[0] > thin[2] + 45. && thin[1] > solid[1] + 45.);
+    assert!(thin[2] > stacked[2] + 25. && stacked[0] > 150.);
+    assert!(lit[0] > gone[0] + 80.);
     Ok(())
 }

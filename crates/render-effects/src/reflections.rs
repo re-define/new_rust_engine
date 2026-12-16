@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
-    RdgUsage as Access, ReflectionMode, RenderBlackboard, RenderContext, RenderOptions,
-    RenderSystem, SkySpecular, SpecularSignal,
+    RdgUsage as Access, RenderBlackboard, RenderContext, RenderOptions, RenderSystem, SkySpecular,
+    SpecularSignal, SurfaceMode,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -39,10 +39,14 @@ pub enum Reflections {
 }
 impl RenderSystem for Reflections {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.options.reflections != ReflectionMode::Off
+        env.config.options.reflections != SurfaceMode::Off
     }
-    fn uses_surface_queries(&self, options: &RenderOptions) -> bool {
-        matches!(self, Self::Trace) && options.reflections == ReflectionMode::Hybrid
+    fn uses_surface_queries(
+        &self,
+        options: &RenderOptions,
+        _scene: &engine_render_core::GpuSceneCache,
+    ) -> bool {
+        matches!(self, Self::Trace) && options.reflections == SurfaceMode::Hybrid
     }
     fn record(
         &self,
@@ -74,7 +78,7 @@ impl RenderSystem for Reflections {
             .get_custom::<SkySpecular>()
             .context("lighting provider must publish its SkySpecular term")?
             .0;
-        let tlas = if self.uses_surface_queries(&env.config.options) {
+        let tlas = if self.uses_surface_queries(&env.config.options, scene) {
             scene.rays.surface()
         } else {
             0
@@ -158,7 +162,7 @@ impl RenderSystem for Reflections {
             Self::Composite => {
                 buffers.push((signal.id, Buffer::ComputeStorageRead));
                 images.push(Image::all(bb.reflections, Access::ComputeStorageWrite));
-                bb.resolved_lighting = bb.reflections;
+                std::mem::swap(&mut bb.resolved_lighting, &mut bb.reflections);
                 (
                     "ReflectionComposite",
                     GpuCommand::Compute {

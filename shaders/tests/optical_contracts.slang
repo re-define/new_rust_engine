@@ -1,6 +1,7 @@
 import common;
 #include "camera_response.slang"
 #include "bsdf.slang"
+#include "dielectric.slang"
 #include "light_sampling.slang"
 #include "world_cache.slang"
 
@@ -58,4 +59,20 @@ void main() {
     float ev=adaptTo(0,2,1.0/60.0,false);
     r[18]=abs(adaptTo(ev,2,1.0/60.0,false)-adaptTo(0,2,1.0/30.0,false))<0.00001;
     r[19]=adaptTo(1,-1,0,true)==-1 && adaptTo(1,-1,0,false)==1;
+    float3 incoming=normalize(float3(0.81,-0.3,0));
+    Interface equal=dielectric(incoming,up,1);
+    r[20]=all(abs(equal.direction-incoming)<0.00001) && abs(equal.transmit-1)<0.00001;
+    Interface normal=dielectric(-up,up,1.0/1.5);
+    r[21]=abs(normal.transmit-0.96)<0.00001 && length(normal.direction+up)<0.00001;
+    Interface enter=dielectric(incoming,up,1.0/1.5);
+    Interface leave=dielectric(enter.direction,up,1.5);
+    r[22]=!leave.internal && abs(leave.transmit-enter.transmit)<0.00001 &&
+          length(leave.direction-incoming)<0.00001 && enter.transmit<normal.transmit;
+    Interface tir=dielectric(incoming,up,1.5);
+    r[23]=tir.internal && tir.transmit==0 && dot(tir.direction,up)>0 && abs(length(tir.direction)-1)<0.00001;
+    float3 sigma=float3(0,0.69314718,1.38629436);
+    r[24]=all(abs(beerLambert(sigma,1)-float3(1,0.5,0.25))<0.00001);
+    r[25]=all(abs(beerLambert(sigma,0.1)*beerLambert(sigma,0.2)-beerLambert(sigma,0.3))<0.00001);
+    float3 slab=slabOffset(enter.direction,up,0.008);
+    r[26]=length(slab)>0.008 && abs(slab.y+0.008)<0.00001;
 }
