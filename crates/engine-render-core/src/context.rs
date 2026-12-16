@@ -63,6 +63,16 @@ pub enum DirectMode {
     Clustered,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LightGuideMode {
+    /// Guide the proposal with reprojection of last frame's screen tiles.
+    #[default]
+    Screen,
+    /// Also fill gaps with recent measurements at the world receiver.
+    World,
+    /// Uniform prior for shadowed emitters. Still measure for the denoiser.
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum IndirectMode {
     #[default]
     Gi12,
@@ -121,6 +131,7 @@ pub struct RenderOptions {
     pub ray_wind: RayWind,
     pub local_shadows: LocalShadows,
     pub direct: DirectMode,
+    pub light_guide: LightGuideMode,
     pub indirect: IndirectMode,
     pub reflections: SurfaceMode,
     pub transmission: SurfaceMode,

@@ -170,6 +170,7 @@ pub(super) fn run_benchmark(
     let mut sum_hiz_culled = 0u64;
     let mut sum_hiz_recovered = 0u64;
     let mut world_cache = [0u64; 16];
+    let mut light_guide = [0u64; 4];
     let mut directional = [0u64; 9];
     let mut probe_coverage = [0u64; 3];
     let mut radiance = [0u64; 6];
@@ -255,6 +256,9 @@ pub(super) fn run_benchmark(
             *sum += u64::from(count);
         }
         for (sum, count) in directional.iter_mut().zip(gs.directional) {
+            *sum += u64::from(count);
+        }
+        for (sum, count) in light_guide.iter_mut().zip(gs.light_guide) {
             *sum += u64::from(count);
         }
         merged += u64::from(gs.radiance_merged);
@@ -800,6 +804,13 @@ pub(super) fn run_benchmark(
             candidates / centers,
             100. * filtered / centers,
             100. * stochastic / centers
+        );
+    }
+    if light_guide[0] != 0 {
+        let [query, found, extra, conflicts] = light_guide.map(|x| x as f64 / n);
+        println!(
+            "World light guide queries={query:.1}/f hits={found:.1} ({:.2}%) extended={extra:.1} conflicts={conflicts:.1}",
+            100. * found / query
         );
     }
     if world_cache[15] != 0 || world_cache[0] != 0 {

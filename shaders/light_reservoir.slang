@@ -68,9 +68,7 @@ void finishLights(inout LightSampleSet s, DominantLight best, float random) {
 // A tile remembers which shadowed emitters were tested and which were visible.
 // These masks can only affect the next proposal. Even a false positive from a
 // hash collision still gets its own current-frame visibility and PDF.
-struct VisibilityGuide {
-    uint4 tested, visible;
-};
+#include "visibility_mask.slang"
 uint4 guideStamp(GpuCamera cam) {
     return uint4(cam.screen_and_counts.xy, cam.surfaceEpoch, cam.screen_and_counts.w);
 }
@@ -105,10 +103,8 @@ void publishGuide(uint64_t address, uint tile, VisibilityGuide votes) {
     uint4 visible = WaveActiveBitOr(votes.visible);
     if (WaveIsFirstLane()) {
         uint* data = (uint*)(address + 16) + 8 * tile;
-        [unroll] for (uint i = 0; i < 4; ++i) {
-            if (tested[i] != 0) InterlockedOr(data[i], tested[i]);
-            if (visible[i] != 0) InterlockedOr(data[4+i], visible[i]);
-        }
+        VisibilityGuide combined={tested,visible};
+        mergeVotes(data,combined);
     }
 }
 

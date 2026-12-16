@@ -99,6 +99,8 @@ pub struct GpuStreamStats {
     /// Surface cache hash queries, insert work and final gather source counts.
     /// Field order follows feedback::WC_QUERIES through feedback::GI_RAYS.
     pub world_cache: [u32; 16],
+    /// World proposals: queried, found, extended, rejected writes.
+    pub light_guide: [u32; 4],
     /// Directional clipmap demand, work and source counters in feedback order.
     pub directional: [u32; 9],
     /// Marked tiles, diffuse receivers and those without interpolation support.

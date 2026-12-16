@@ -12,6 +12,7 @@ impl RenderSystem for WorldLightGrid {
         env.gpu_scene.rays.surface() != 0
             || env.config.options.indirect == engine_render_core::IndirectMode::Gi12
             || env.config.options.denoise != engine_render_core::DenoiseMode::Off
+            || crate::light_guide::wants_world_guide(env)
     }
     fn record(
         &self,
@@ -53,6 +54,7 @@ pub struct WorldOccluders;
 impl RenderSystem for WorldOccluders {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.indirect == engine_render_core::IndirectMode::Gi12
+            || crate::light_guide::wants_world_guide(env)
     }
     fn record(
         &self,

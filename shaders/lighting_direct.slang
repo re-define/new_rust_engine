@@ -11,6 +11,8 @@ import common;
 
 #include "light_visibility.slang"
 #include "light_reservoir.slang"
+#include "world_guide.slang"
+#include "world_lights.slang"
 
 struct LightingPush {
     uint64_t camera_bda;
@@ -29,10 +31,9 @@ struct LightingPush {
     uint out_direct_slot;
     uint out_indirect_slot;
     uint motion;
-    uint padding;
+    uint flags;
     uint64_t tlas;
-    uint samples;
-    uint shadows;
+    uint64_t worldGuide;
     uint64_t previousGuide, nextGuide,cutouts;
 };
 
@@ -44,7 +45,7 @@ struct LightingPush {
 // Resolve these exactly. Reserve the sampling budget for shadows and area lights.
 bool analyticOnly(GpuLight l) {
     uint kind = (uint)(l.dir_and_type.w + 0.5);
-    return kind != 3u && kind != 4u && ((pc.shadows&2u)==0 || (uint(l.shape_params.w) & 2u) == 0);
+    return kind != 3u && kind != 4u && ((pc.flags&2u)==0 || (uint(l.shape_params.w) & 2u) == 0);
 }
 
 // Evaluate the current receiver, including its base, coat, emitter shape
@@ -109,7 +110,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float shadowVis = 1.0;
     if(pc.filteredShadow!=0)
         shadowVis=asfloat(((uint4*)pc.filteredShadow)[index].x);
-    else if ((pc.shadows&1u)!=0)
+    else if ((pc.flags&1u)!=0)
         shadowVis = gTextures[pc.shadow_mask_slot].Load(int3(tid.xy, 0)).r;
     GpuLight* lights = (GpuLight*)cam.primaryLights;
     uint* grid = (uint*)pc.light_grid_bda;
@@ -147,7 +148,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     // Compact short lists in a register. Cheap sphere and hemisphere
     // tests often prove the exact set fits the budget before sampling.
     uint mask = 0, candidates = local_cnt, costly = local_cnt;
-    bool compact = local_cnt <= 32u && pc.samples > 0;
+    uint budget=pc.flags&4u; // four independent streams when enabled
+    uint receiver=0;
+    bool compact = local_cnt <= 32u && budget > 0;
     if (compact) {
         costly = 0;
         [loop] for (uint rank=0; rank<local_cnt; ++rank) {
@@ -163,7 +166,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
         candidates = countbits(mask);
     }
-    bool filter = pc.samples > 0 && costly > pc.samples;
+    bool filter = budget > 0 && costly > budget;
     uint seed = mixBits(index) ^ frame;
     uint live = 0;
     LightSampleSet set = (LightSampleSet)0;
@@ -171,6 +174,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         float4 motion = gTextures[pc.motion].Load(int3(tid.xy,0));
         DominantLight best = (DominantLight)0;
         VisibilityGuide prior = readGuide(cam, pc.previousGuide, uv, motion);
+        if(pc.worldGuide!=0) {
+            receiver=receiverKey(cam,P,N,localRevision(cam,P));
+            prior=lookupWorldGuide(cam,pc.worldGuide,receiver,prior);
+        }
         [loop] for (uint j=0; j<candidates; ++j) {
             uint i = compact ? uint(firstbitlow(mask)) : j;
             mask &= mask-1u;
@@ -189,7 +196,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
         finishLights(set, best, unitSample(seed ^ 0x6c8e9cf5u));
     }
-    bool stochastic = live > pc.samples;
+    bool stochastic = live > budget;
     // One representative receiver per tile, including clipped edge tiles.
     if (all(tid.xy == min(group * 8 + 4, size - 1))) {
         uint* fb = (uint*)(*(GpuVisFrameDesc*)cam.vis_frame_bda).feedback_bda;
@@ -201,7 +208,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 sampledSignal = 0;
     bool hasNoise = false;
     VisibilityGuide votes = (VisibilityGuide)0;
-    uint count = filter ? min(live, pc.samples) : candidates;
+    uint count = filter ? min(live, budget) : candidates;
     [loop] for (uint k=0; k<count; ++k) {
         float weight = 1;
         uint lightId;
@@ -213,7 +220,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
         GpuLight l = lights[lightId];
         float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
-        bool shadowed = (pc.shadows & 2u) != 0 && (uint(l.shape_params.w) & 2u) != 0;
+        bool shadowed = (pc.flags & 2u) != 0 && (uint(l.shape_params.w) & 2u) != 0;
         if (any(value>0)) {
             value *= localBeamVisibility(cam,P,localLightVector(l,uint(l.dir_and_type.w+0.5),P));
             float visibility = localVisibility(cam,pc.tlas,pc.cutouts,vis,shadowed,l,P,N,
@@ -227,7 +234,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             hasNoise = true;
         }
     }
-    if (filter) publishGuide(pc.nextGuide, tile, votes);
+    if (filter) {
+        publishGuide(pc.nextGuide, tile, votes);
+        if(pc.worldGuide!=0)stageWorldGuide(cam,pc.worldGuide,receiver,votes);
+    }
     // A valid blocked sample (zero radiance) differs from an analytic pixel.
     if (pc.samples_bda != 0 && hasNoise)
         ((uint*)pc.samples_bda)[index] = min(packRadiance(sampledSignal),0xfffffffeu) + 1u;

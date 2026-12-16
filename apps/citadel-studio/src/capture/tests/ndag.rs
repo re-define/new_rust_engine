@@ -28,6 +28,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
             rays: engine_render_core::SecondaryRays::Screen,
             local_shadows: engine_render_core::LocalShadows::Auto,
             direct: DirectMode::Clustered,
+            light_guide: Default::default(),
             indirect: IndirectMode::Ibl,
             particles: ParticleMode::Off,
             pcg: PcgMode::Off,

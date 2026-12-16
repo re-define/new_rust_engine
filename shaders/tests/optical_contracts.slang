@@ -10,6 +10,7 @@ import common;
 
 #include "probe_support.slang"
 #include "radiance_cache.slang"
+#include "world_guide.slang"
 struct TestPush { uint64_t output; };
 [[vk::push_constant]] ConstantBuffer<TestPush> pc;
 
@@ -220,4 +221,30 @@ void main() {
     r[73]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(cam,a,b);
     r[74]=probeThread(uint3(0,1,0))==65535u*64 && probeThread(uint3(123,0,0))==123;
     r[75]=geometryIndex(lastCell)+1u==uint(WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y*(WORLD_LIGHT_STRIDE+2));
+    uint tag=receiverKey(cam,p,up,19);
+    r[76]=tag!=0 && tag!=receiverKey(cam,p,-up,19);
+    next=cam;
+    next.cacheAnchor.x++;
+    next.cacheFraction.x=0.25;
+    r[77]=tag==receiverKey(next,p-float3(0.5,0,0),up,19);
+    next.surfaceEpoch++;
+    r[78]=tag!=receiverKey(next,p-float3(0.5,0,0),up,19);
+    r[79]=recentGuide(uint2(tag,2),tag,2+GUIDE_TTL)
+        && !recentGuide(uint2(tag,2),tag,3+GUIDE_TTL)
+        && !recentGuide(uint2(tag,2),tag,2)
+        && !recentGuide(uint2(tag,1),tag+1,2);
+    VisibilityGuide fresh=(VisibilityGuide)0,oldGuide=(VisibilityGuide)0;
+    observeLight(fresh,2,false);
+    observeLight(oldGuide,2,true);
+    observeLight(oldGuide,38,true);
+    VisibilityGuide result=supplementGuide(fresh,oldGuide);
+    r[80]=guideWeight(result,2)==guideWeight(fresh,2) && guideWeight(result,38)==1;
+    r[81]=guideAddress(0xffffffffu)==GUIDE_CELLS-1
+        && recentGuide(uint2(tag,0xfffffffeu),tag,1);
+    r[82]=tag!=receiverKey(cam,p,up,18);
+    // A key can temporarily exist in both slots if a conflicting receiver
+    // used its preferred slot last frame. The newest measurement wins.
+    r[83]=selectGuideSlot(10u,21u,uint4(10,18,10,20))==11u;
+    r[84]=selectGuideSlot(11u,1u,uint4(11,0,11,0xfffffffeu))==10u;
+    r[85]=selectGuideSlot(11u,1u,uint4(10,0,11,0xfffffffeu))==11u;
 }

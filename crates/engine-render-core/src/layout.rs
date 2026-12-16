@@ -76,6 +76,8 @@ pub mod draw_flags {
         RC_BUDGET: u32 = 192;
         RC_TTL: u32 = 48;
         PROBE_ROW_GROUPS: u32 = 65535;
+        GUIDE_CELLS: u32 = 32768;
+        GUIDE_TTL: u32 = 16;
         MESH_FLAG_INDEX_U16: u32 = 1;
         INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
         INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
@@ -233,7 +235,11 @@ pub mod feedback {
         RC_SKY: usize = 57;
         GI_RADIANCE: usize = 58;
         RC_REFLECTED: usize = 59;
+        GUIDE_QUERIES: usize = 60;
+        GUIDE_HITS: usize = 61;
+        GUIDE_EXTRA: usize = 62;
+        GUIDE_CONFLICTS: usize = 63;
     }
     pub const WORD_COUNT: usize = 64;
-    const _: () = assert!(RC_REFLECTED < WORD_COUNT);
+    const _: () = assert!(GUIDE_CONFLICTS < WORD_COUNT);
 }

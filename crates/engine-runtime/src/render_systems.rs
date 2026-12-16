@@ -645,6 +645,12 @@ fn lighting(g: &mut RenderSystemGraph) {
         Temporal::Shadow,
     );
     g.add(
+        S::new("PrepareLightGuide")
+            .reads(&["View"])
+            .writes(&["WorldVisibility"]),
+        render_lighting::LightGuide::Prepare,
+    );
+    g.add(
         S::new("DirectLighting")
             .after(&[
                 "TemporalShadow",
@@ -661,6 +667,8 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "Visibility",
                 "ShadowMask",
                 "FilteredShadow",
+                "WorldVisibility",
+                "WorldLightGrid",
                 "MotionVectors",
                 "Materials",
                 "LightBuffer",
@@ -677,8 +685,15 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "SkySpecular",
                 "StochasticDirect",
                 "LightVisibility",
+                "WorldVisibilityVotes",
             ]),
         DirectLighting,
+    );
+    g.add(
+        S::new("CommitLightGuide")
+            .reads(&["View", "WorldVisibilityVotes"])
+            .writes(&["WorldVisibilityHistory"]),
+        render_lighting::LightGuide::Commit,
     );
     g.add(
         S::new("TemporalDirect")
@@ -748,6 +763,18 @@ mod tests {
                 "DirectLighting",
             ],
             ["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
+            [
+                "WorldLightGrid",
+                "WorldOccluders",
+                "DirectLighting",
+                "CommitLightGuide",
+            ],
+            [
+                "PrepareLightGuide",
+                "DirectLighting",
+                "TemporalDirect",
+                "GiTrace",
+            ],
             ["DirectLighting", "Atmosphere", "TaaResolve", "FrameOutput"],
             [
                 "ReflectionComposite",

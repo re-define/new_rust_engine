@@ -4,6 +4,7 @@
 
 | 记录 | 用途 |
 | --- | --- |
+| [局部灯可见性](light-guide.csv) | [世界空间灯光引导](../direct-lighting.md#为什么再试一层世界可见性)中固定容量哈希表、遮挡恢复和像素闪烁计数 |
 | [间接光与探针](indirect-lighting.csv) | [从屏幕探针到世界光照缓存](../world-cache.md)中的 13 组 GPU 分项、哈希读写和闪烁计数。空格表示当时未采集 |
 | [P7 光照对照](afterlight-p7.csv) | 10 个基准画面与 47 个变体。输入均为 8 位 RGB，分别列出两次独立进程的实际预热帧数 |
 | [遮挡剔除](afterlight-culling.csv) | `--dag-hiz all/none`，每进程 1,200 帧。`_M` 表示每帧平均百万个三角形 |

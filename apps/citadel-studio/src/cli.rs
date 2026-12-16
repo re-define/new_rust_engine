@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
-    CloudMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LocalShadows, ParticleMode,
-    PcgMode, RadianceMode, RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
+    CloudMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightGuideMode, LocalShadows,
+    ParticleMode, PcgMode, RadianceMode, RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -13,7 +13,7 @@ pub(super) const HELP: &str =
   [--clouds scene|clear|overcast] [--fog scene|off]
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|world|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|world|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -199,6 +199,15 @@ impl Options {
                                 "off" => ShadowMode::Off,
                                 _ => bail!("--shadows expects auto|mega|vsm|off"),
                             }
+                        }
+                        "--light-guide" => {
+                            opts.render.light_guide =
+                                match value::<String>(&mut args, &flag)?.as_str() {
+                                    "screen" => LightGuideMode::Screen,
+                                    "world" => LightGuideMode::World,
+                                    "off" => LightGuideMode::Off,
+                                    _ => bail!("--light-guide expects screen|world|off"),
+                                }
                         }
                         "--direct" => {
                             opts.render.direct = match value::<String>(&mut args, &flag)?.as_str() {
@@ -572,6 +581,16 @@ mod tests {
         assert_eq!(defaults.clouds, CloudMode::Clear);
         assert_eq!(defaults.fog, FogMode::Off);
         assert_eq!(defaults.radiance_cache, RadianceMode::Auto);
+        assert_eq!(defaults.light_guide, LightGuideMode::Screen);
+        assert_eq!(
+            parse("--light-guide world")?.render.light_guide,
+            LightGuideMode::World
+        );
+        assert_eq!(
+            parse("--light-guide off")?.render.light_guide,
+            LightGuideMode::Off
+        );
+        assert!(parse("--light-guide hidden").is_err());
         assert_eq!(
             parse("--radiance-cache world")?.render.radiance_cache,
             RadianceMode::World
@@ -595,6 +614,7 @@ mod tests {
                 rays: SecondaryRays::Auto,
                 local_shadows: LocalShadows::Auto,
                 direct: DirectMode::Clustered,
+                light_guide: Default::default(),
                 indirect: IndirectMode::Ibl,
                 pcg: PcgMode::Off,
                 particles: ParticleMode::Snow,

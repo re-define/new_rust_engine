@@ -23,27 +23,13 @@ SurfaceRecord* surfaceRecords(uint64_t cache) { return (SurfaceRecord*)(worldRow
 RadianceRecord* lightRecords(uint64_t cache) { return (RadianceRecord*)(surfaceRecords(cache)+WC_CAPACITY); }
 uint* worldFreeList(uint64_t cache) { return (uint*)(lightRecords(cache)+WC_CAPACITY); }
 
-void sumCache(uint64_t feedback,uint slot,uint value) {
-    uint count=WaveActiveSum(value);
-    if(WaveIsFirstLane() && count>0) InterlockedAdd(((uint*)feedback)[slot],count);
-}
-void countCache(uint64_t feedback,uint slot) {
-    sumCache(feedback,slot,1u);
-}
-uint64_t viewFeedback(GpuCamera cam) {
-    return (*(GpuVisFrameDesc*)cam.vis_frame_bda).feedback_bda;
-}
+#include "cache_common.slang"
 uint cacheOct(float3 n) {
     uint2 xy=uint2(round(saturate(octEncode(n)*0.5+0.5)*65535.0));
     return xy.x|(xy.y<<16);
 }
 float3 cacheNormal(uint value) {
     return octDecode(float2(uint2(value,value>>16)&65535u)*(2.0/65535.0)-1.0);
-}
-uint cacheFace(float3 n) {
-    float3 a=abs(n);
-    uint axis=a.x>=a.y?(a.x>=a.z?0u:2u):(a.y>=a.z?1u:2u);
-    return 2*axis + (n[axis]<0?1u:0u);
 }
 uint surfaceLevel(SurfaceRecord s) { return s.position>>27; }
 float cellWidth(uint level) { return 0.125*float(1u<<level); }

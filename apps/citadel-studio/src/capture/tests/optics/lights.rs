@@ -1,7 +1,7 @@
 //! Compare direct lighting against exhaustive evaluation with identical emitters and shadows.
 use super::*;
 use engine_core::EntityTags;
-use engine_render_core::{CameraExposure, DenoiseMode, DirectMode, LocalShadows};
+use engine_render_core::{CameraExposure, DenoiseMode, DirectMode, LightGuideMode, LocalShadows};
 use engine_world::LightComponent;
 
 struct Samples {
@@ -196,7 +196,18 @@ fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()>
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]
 fn dense_lighting_tracks_visibility_and_rejects_removed_lights() -> Result<()> {
+    check_dense_lighting(LightGuideMode::Screen)
+}
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn dense_lighting_with_world_guide_retests_occluders() -> Result<()> {
+    check_dense_lighting(LightGuideMode::World)
+}
+
+fn check_dense_lighting(mode: LightGuideMode) -> Result<()> {
     let (mut e, cam, phase) = crowded_lights()?;
+    e.render_config.options.light_guide = mode;
     let mat = e.assets.insert_named(
         "dense/matte",
         MaterialAsset {
@@ -273,6 +284,18 @@ fn dense_lighting_tracks_visibility_and_rejects_removed_lights() -> Result<()> {
         delta: residual,
         ..
     } = samples(&mut e, &cam, phase, &frame, 20, 24)?;
+    let guide = e
+        .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
+        .metrics
+        .gpu_stream
+        .light_guide;
+    println!("Proposal {mode:?} stats {guide:?}");
+    if mode == LightGuideMode::World {
+        let [queries, hits, extra, _] = guide;
+        assert!(queries > 0 && hits > 0 && hits <= queries && extra > 0 && extra <= hits);
+    } else {
+        assert_eq!(guide, [0; 4]);
+    }
     e.world.despawn(block);
     let first = capture(&mut e, &cam, phase, 1)?;
     let after = capture(&mut e, &cam, phase, 11)?;
@@ -343,6 +366,12 @@ fn dense_lighting_tracks_visibility_and_rejects_removed_lights() -> Result<()> {
     assert!((0..3).all(|i| (filtered[i] - exact[i]).abs() < 5.));
     assert!(residual < 1.4 && residual < drift * 0.15);
     assert!((first[0] - unblocked[0]).abs() < 22.);
+    if mode == LightGuideMode::World {
+        // A world miss must not keep suppressing newly revealed emitters
+        // via the previous screen proposal, even with stable receiver depth.
+        assert!((first[0] - unblocked[0]).abs() < 9.);
+        assert!(residual < 1.0 && drift < 12.);
+    }
     assert!(
         (0..3).all(|i| (after[i] - unblocked[i]).abs() < 6. && (removed[i] - dark[i]).abs() < 3.)
     );

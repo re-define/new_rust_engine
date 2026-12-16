@@ -273,6 +273,7 @@ fn main() {
         ("RC_TRACE_COMP", "radiance_trace.slang", "cs_trace", "compute", "rc_trace.comp.spv", &[]),
         ("WORLD_OCCLUDERS_COMP", "world_occluders.slang", "cs_main", "compute", "world_occluders.comp.spv", &[]),
         ("OCCLUSION_SCAN_COMP", "world_occluders.slang", "cs_scan", "compute", "occlusion_scan.comp.spv", &[]),
+        ("COMMIT_LIGHT_GUIDE_COMP", "light_guide_update.slang", "cs_main", "compute", "commit_light_guide.comp.spv", &[]),
         ("GI_TRACE_COMP", "gi.slang", "cs_trace", "compute", "gi_trace.comp.spv", &[]),
         ("GI_FILTER_COMP", "gi.slang", "cs_filter", "compute", "gi_filter.comp.spv", &[]),
         ("GI_RESOLVE_COMP", "gi.slang", "cs_resolve", "compute", "gi_resolve.comp.spv", &[]),

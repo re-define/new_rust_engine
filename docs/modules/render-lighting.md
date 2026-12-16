@@ -36,7 +36,7 @@
 
 ## 定位一个亮斑
 
-1. 固定机位和时间，关闭粒子。保留同一组可见几何与光源，只把 `--direct mega` 切换到 `--direct clustered`。若变化随局部光源数量或采样分布改变，检查[直接光](../../shaders/lighting_direct.slang)的候选、重要性权重和可见性。
+1. 固定机位和时间，关闭粒子。用 `--light-guide screen|world|off` 分别观察屏幕提议、带空间记录验证的提议和不参考历史的提议。后者仍保留降噪需要的观测。详见[灯光提议缓存](../direct-lighting.md#为什么再试一层世界可见性)。保留同一组可见几何与光源，只把 `--direct mega` 切换到 `--direct clustered`。若变化随局部光源数量或采样分布改变，检查[直接光](../../shaders/lighting_direct.slang)的候选、重要性权重和可见性。
 2. 保持直接光选择不变，比较 `--gi gi12` 与 `--gi ibl`。两种间接光模型本身的亮度可以不同，重点观察闪烁位置是否跟随遮挡边缘或运动物体。
 3. `--radiance-cache auto` 包含可用的两层缓存，`world` 只用表面，`off` 只保留屏幕和完整交点求值。另测 `--denoise off` 排除时间重建。切镜、投影或分辨率变化后先看首帧，再看稳定段。检查[重投影](../../shaders/history.slang)和[表面判定](../../shaders/world_cache.slang)。
 4. 亮度在整幅图上同步改变时，继续看日夜和自动曝光。局部残留才进一步检查[降噪和历史](render-denoise.md)。`--gi ibl`、关闭降噪和关闭 TAA 分别改变不同阶段。
@@ -50,7 +50,7 @@
 | 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[lib.rs](../../crates/render-lighting/src/lib.rs) · [gi.rs](../../crates/render-lighting/src/gi.rs)
+[lib.rs](../../crates/render-lighting/src/lib.rs) · [direct.rs](../../crates/render-lighting/src/direct.rs) · [light_guide.rs](../../crates/render-lighting/src/light_guide.rs) · [gi.rs](../../crates/render-lighting/src/gi.rs)
 
 ## 排查和验证
 

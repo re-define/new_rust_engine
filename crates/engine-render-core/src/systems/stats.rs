@@ -33,6 +33,9 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.directional = gpu_fb.raw[feedback::RC_MARKED..=feedback::RC_REFLECTED]
         .try_into()
         .unwrap();
+    st.light_guide = gpu_fb.raw[feedback::GUIDE_QUERIES..=feedback::GUIDE_CONFLICTS]
+        .try_into()
+        .unwrap();
     st.light_work = gpu_fb.raw[feedback::LIGHT_TILES..=feedback::LIGHT_STOCHASTIC]
         .try_into()
         .unwrap();
