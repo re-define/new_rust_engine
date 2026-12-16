@@ -1,7 +1,7 @@
 //! World partition panel. The inspector follows the published selection.
 //! Only existing cells create elements, even for widely separated regions.
 use super::{StudioView, UiCommand};
-use engine_runtime::{ChunkSummaryItem, TelemetrySnapshot};
+use engine_telemetry::{ChunkSummaryItem, TelemetrySnapshot};
 use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 
 #[derive(Default)]

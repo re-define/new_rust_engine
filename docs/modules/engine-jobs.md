@@ -42,7 +42,7 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md) |
-| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
+| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-telemetry](engine-telemetry.md)（bridge）、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
 
 [pool.rs](../../crates/engine-jobs/src/pool.rs) · [triple_buffer.rs](../../crates/engine-jobs/src/triple_buffer.rs)
 

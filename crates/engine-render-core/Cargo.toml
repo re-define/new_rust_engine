@@ -9,6 +9,7 @@ ash.workspace = true
 bytemuck = { workspace = true, features = ["min_const_generics"] }
 engine-assets.workspace = true
 engine-core.workspace = true
+engine-telemetry.workspace = true
 engine-jobs.workspace = true
 engine-rhi-vulkan.workspace = true
 engine-world.workspace = true

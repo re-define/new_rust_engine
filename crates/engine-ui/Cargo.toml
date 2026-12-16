@@ -5,10 +5,12 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-engine-render-core.workspace = true
-engine-runtime.workspace = true
+engine-telemetry = { workspace = true, features = ["bridge"] }
 gpui.workspace = true
 raw-window-handle.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[dev-dependencies]
+engine-runtime.workspace = true

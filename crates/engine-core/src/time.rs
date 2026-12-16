@@ -120,6 +120,20 @@ impl StepPlan {
     }
 }
 
+/// Frame whose authored collision edits are visible to synchronous queries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueryStamp {
+    pub frame_id: u64,
+    pub steps: StepPlan,
+}
+
+/// Submitted work represented by a completed asynchronous solver output.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhysicsStamp {
+    pub submission_frame: u64,
+    pub steps: StepPlan,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameTime {
     pub frame_id: u64,

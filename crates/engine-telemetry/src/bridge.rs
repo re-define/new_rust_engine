@@ -1,7 +1,7 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use engine_core::EntityId;
+use engine_core::time::{PhysicsStamp, QueryStamp};
 use engine_jobs::{TripleBuffer, TripleReader, TripleWriter};
-use engine_render_core::DenoiseMode;
 
 /// Virtual key codes for `InputEvent::KeyState` shared between `gpui` UI and Game Thread.
 pub mod input_keys {
@@ -46,7 +46,7 @@ pub enum UiCommand {
     SetViewportExtent([u32; 2]),
     SetGpuProfile(u32, crate::GpuProfileMode),
     SetShadowsEnabled(bool),
-    SetDenoiseMode(DenoiseMode),
+    SetDenoiseEnabled(bool),
     SetTaaEnabled(bool),
     SetDayCycleEnabled(bool),
     SetHourOfDay(f32),
@@ -92,8 +92,8 @@ pub struct ChunkInspectorSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
     pub time: crate::FrameTime,
-    pub query_stamp: Option<crate::QueryStamp>,
-    pub simulation_stamp: Option<engine_physics::PhysicsStamp>,
+    pub query_stamp: Option<QueryStamp>,
+    pub simulation_stamp: Option<PhysicsStamp>,
     pub fps: f32,
     pub gt_ms: f32,
     pub rt_ms: f32,

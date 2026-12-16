@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [完整帧生命周期](architecture.md) · [模块边界与依赖](module-boundaries.md) · [光照源码对照](lighting-comparison.md) · [故障排查](operations.md) · [当前实测](afterlight.md) · [世界分区与 ECS](world-ecs.md) · [动画图](uaf.md) · [GPU 排查](rendering.md)
 
-以下 22 个入口与 Cargo 工作区一一对应。每篇说明输入和输出、执行顺序、工作区依赖、源码位置、失败表现与验证方法。可从一个角色的完整路径开始，再按性能数据定位具体阶段。
+以下 23 个入口与 Cargo 工作区一一对应。每篇说明输入和输出、执行顺序、工作区依赖、源码位置、失败表现与验证方法。可从一个角色的完整路径开始，再按性能数据定位具体阶段。
 
 ## 按功能追踪跨包调用
 
@@ -66,6 +66,7 @@ flowchart TD
 | --- | --- |
 | [engine-render-core](modules/engine-render-core.md) | 列式快照、渲染 ECS、资源池与 GPU 图 |
 | [engine-rhi-vulkan](modules/engine-rhi-vulkan.md) | Vulkan 设备、队列执行与计时 |
+| [engine-telemetry](modules/engine-telemetry.md) | GPU 报表、输入通道与只读快照 |
 | [engine-ui](modules/engine-ui.md) | 编辑视口、输入桥与世界检查器 |
 
 ## 渲染算法

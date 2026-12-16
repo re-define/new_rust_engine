@@ -13,6 +13,7 @@ engine-mover.workspace = true
 engine-physics.workspace = true
 engine-render-core.workspace = true
 engine-rhi-vulkan.workspace = true
+engine-telemetry = { workspace = true, features = ["bridge"] }
 engine-uaf.workspace = true
 engine-world.workspace = true
 glam.workspace = true

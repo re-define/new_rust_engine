@@ -1,6 +1,6 @@
 # New Rust Engine
 
-Rust 2024 与 Vulkan 1.3 实时引擎，包含 22 个工作区包。入口是 [Citadel Studio](apps/citadel-studio/src/main.rs)。当前场景 **Afterlight · 潮汐港** 由 Blender 建模，引擎导入、烘焙、流送和渲染。
+Rust 2024 与 Vulkan 1.3 实时引擎，包含 23 个工作区包。入口是 [Citadel Studio](apps/citadel-studio/src/main.rs)。当前场景 **Afterlight · 潮汐港** 由 Blender 建模，引擎导入、烘焙、流送和渲染。
 
 ![潮汐港街景，Vulkan 离屏实拍](captures/afterlight/market.png)
 

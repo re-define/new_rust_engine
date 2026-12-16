@@ -39,7 +39,7 @@ Mover 实现探测和准入判断。它通过 [`TraversalMotion`](../../crates/e
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-physics](engine-physics.md) |
-| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)（仅测试）、[scene-afterlight](scene-afterlight.md)、[citadel-studio](citadel-studio.md)（仅测试） |
+| 上层使用者 | [engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md)、[citadel-studio](citadel-studio.md)（仅测试）、[engine-uaf](engine-uaf.md)（仅测试） |
 
 [traversal.rs](../../crates/engine-mover/src/traversal.rs) · [mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs)
 

@@ -66,6 +66,16 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                         "use render-core commands: {name} -> {to}"
                     );
                 }
+                "engine-ui" | "engine-telemetry"
+                    if to.starts_with("engine-") || to.starts_with("render-") =>
+                {
+                    let allowed = if name == "engine-ui" {
+                        to == "engine-telemetry"
+                    } else {
+                        matches!(to, "engine-core" | "engine-jobs")
+                    };
+                    assert!(allowed, "keep UI reports independent: {name} -> {to}");
+                }
                 "engine-uaf" => assert!(
                     !matches!(to, "engine-mover" | "engine-physics"),
                     "use motion contracts: {name} -> {to}"

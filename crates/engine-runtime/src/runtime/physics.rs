@@ -1,12 +1,7 @@
 use super::*;
 use engine_physics::{PhysicsStamp, QueryView, QueryWorld};
 
-/// The frame whose authored collision edits are visible to gameplay.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct QueryStamp {
-    pub frame_id: u64,
-    pub steps: engine_core::time::StepPlan,
-}
+pub use engine_core::time::QueryStamp;
 
 /// Game-side collision data. Views are borrowed, so a system cannot retain an old
 /// tree across a write boundary. Only the scoped controller jobs hold an Arc.

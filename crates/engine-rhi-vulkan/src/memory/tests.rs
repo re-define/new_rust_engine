@@ -189,17 +189,14 @@ fn device_budget_ignores_host_heaps_and_incomplete_driver_data() {
         heap_bytes: 150,
         ..Default::default()
     };
-    assert_eq!(DeviceMemoryBudget::from_heaps(&heaps, None), fallback);
+    assert_eq!(from_heaps(&heaps, None), fallback);
     let mut report = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     report.heap_usage[..3].copy_from_slice(&[80, 900, 20]);
     report.heap_budget[..3].copy_from_slice(&[90, 950, 0]);
-    assert_eq!(
-        DeviceMemoryBudget::from_heaps(&heaps, Some(&report)),
-        fallback
-    );
+    assert_eq!(from_heaps(&heaps, Some(&report)), fallback);
     report.heap_budget[2] = 45;
     assert_eq!(
-        DeviceMemoryBudget::from_heaps(&heaps, Some(&report)),
+        from_heaps(&heaps, Some(&report)),
         DeviceMemoryBudget {
             heap_bytes: 150,
             driver_usage_bytes: 100,

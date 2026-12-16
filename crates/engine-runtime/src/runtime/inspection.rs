@@ -4,6 +4,15 @@ use super::*;
 use crate::telemetry::{ChunkEntityEntry, ChunkInspectorSnapshot, TelemetrySnapshot, UiCommand};
 
 impl EngineRuntime {
+    fn set_denoise(&mut self, on: bool) {
+        use engine_render_core::DenoiseMode;
+        self.render_config.options.denoise = if on {
+            DenoiseMode::RelaxAtrous
+        } else {
+            DenoiseMode::Off
+        };
+    }
+
     pub fn drain_ui_commands(&mut self, bridge: &mut EngineBridgeEnd) -> bool {
         while let Ok(cmd) = bridge.cmd_rx.try_recv() {
             match cmd {
@@ -19,7 +28,7 @@ impl EngineRuntime {
                     self.render_thread.gpu_profiler.configure(n, mode)
                 }
                 UiCommand::SetShadowsEnabled(v) => self.render_config.enable_shadows = v,
-                UiCommand::SetDenoiseMode(m) => self.render_config.options.denoise = m,
+                UiCommand::SetDenoiseEnabled(on) => self.set_denoise(on),
                 UiCommand::SetTaaEnabled(v) => self.render_config.enable_taa = v,
                 UiCommand::SetDayCycleEnabled(v) => {
                     self.day_cycle_enabled = v;
@@ -46,11 +55,11 @@ impl EngineRuntime {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.as_slice() {
             ["denoise", "off"] => {
-                self.render_config.options.denoise = engine_render_core::DenoiseMode::Off;
+                self.set_denoise(false);
                 self.console_log.push("denoise -> off".into());
             }
             ["denoise", "relax"] => {
-                self.render_config.options.denoise = engine_render_core::DenoiseMode::RelaxAtrous;
+                self.set_denoise(true);
                 self.console_log.push("denoise -> relax".into());
             }
             ["shadows", "off"] => {

@@ -1,0 +1,12 @@
+[package]
+name = "engine-telemetry"
+version.workspace = true
+edition.workspace = true
+
+[features]
+bridge = ["dep:engine-core", "dep:engine-jobs", "dep:crossbeam-channel"]
+
+[dependencies]
+engine-core = { workspace = true, optional = true }
+engine-jobs = { workspace = true, optional = true }
+crossbeam-channel = { workspace = true, optional = true }

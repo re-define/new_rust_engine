@@ -2,8 +2,7 @@ mod gpu;
 mod partition;
 
 use crate::viewport::{ViewportSurface, create_viewport_surface};
-use engine_render_core::DenoiseMode;
-use engine_runtime::{InputEvent, UiBridge, UiCommand, telemetry::input_keys};
+use engine_telemetry::{InputEvent, UiBridge, UiCommand, input_keys};
 use gpui::{
     App, Application, Bounds, Context, DispatchPhase, FocusHandle, IntoElement, KeyDownEvent,
     KeyUpEvent, ModifiersChangedEvent, Render, ScrollDelta, ScrollWheelEvent, WeakEntity, Window,
@@ -109,12 +108,7 @@ impl StudioView {
 
     fn toggle_denoise(&mut self, cx: &mut Context<Self>) {
         self.denoise_on = !self.denoise_on;
-        let mode = if self.denoise_on {
-            DenoiseMode::RelaxAtrous
-        } else {
-            DenoiseMode::Off
-        };
-        self.command(UiCommand::SetDenoiseMode(mode), cx);
+        self.command(UiCommand::SetDenoiseEnabled(self.denoise_on), cx);
     }
 
     fn toggle_taa(&mut self, cx: &mut Context<Self>) {
@@ -255,7 +249,7 @@ impl Render for StudioView {
             ))
             .child(format!(
                 "{}Time {:05.2}h ({}) | {} ({:.2} m/s) | RDG {}p",
-                if matches!(t.time.input.mode(),engine_runtime::TimeMode::Paused | engine_runtime::TimeMode::SingleStep) {
+                if matches!(t.time.input.mode(),engine_telemetry::TimeMode::Paused | engine_telemetry::TimeMode::SingleStep) {
                     format!("Paused · Step {} | ", t.time.steps.last_step)
                 } else {String::new()},
                 t.hour_of_day,

@@ -4,7 +4,7 @@
 
 ## 输入与输出
 
-`launch_gpui_studio` 创建应用窗口和 `StudioView`，原生视口提供渲染所需的窗口表面。界面和游戏线程通过运行时定义的事件与遥测桥交换数据。
+`launch_gpui_studio` 创建应用窗口和 `StudioView`，原生视口提供渲染所需的窗口表面。界面和游戏线程通过[共用的事件与遥测桥](engine-telemetry.md)交换数据。降噪开关只传递开关值，游戏线程选择生效的算法。只有拖动测试需要链接 Runtime 的相机控制器。
 
 ## 执行顺序
 
@@ -30,7 +30,7 @@
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md) |
+| 直接依赖 | [engine-telemetry](engine-telemetry.md)、[engine-runtime](engine-runtime.md)（仅测试） |
 | 上层使用者 | [citadel-studio](citadel-studio.md) |
 
 [studio.rs](../../crates/engine-ui/src/studio.rs) · [viewport.rs](../../crates/engine-ui/src/viewport.rs) · [lib.rs](../../crates/engine-ui/src/lib.rs)

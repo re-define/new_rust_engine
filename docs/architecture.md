@@ -1,6 +1,6 @@
 # 引擎架构与一帧的生命周期
 
-[首页](../README.md) · [22 个包的运行手册](modules.md) · [模块边界实测](module-boundaries.md) · [按问题排查](operations.md) · [性能与改进计划](engineering-review.md)
+[首页](../README.md) · [23 个包的运行手册](modules.md) · [模块边界实测](module-boundaries.md) · [按问题排查](operations.md) · [性能与改进计划](engineering-review.md)
 
 一名 NPC 走过桥面时，位置由 Mover 计算，碰撞来自当前查询树和最近一次交付的动态位姿，动画根据这次移动选择姿态。World 把显示变换和前后两份骨骼数据交给渲染线程。渲染线程从这些数据准备可见性、阴影和运动向量，最后由 RHI 提交给 GPU。要定位角色抖动，第一步是确认从哪一次交接开始，数据偏离了预期。
 

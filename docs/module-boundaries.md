@@ -6,21 +6,25 @@
 
 ## 1. 谁编译谁
 
-以 `fcfc322` 为清理前基线。对 22 个工作区包运行 `cargo metadata --locked --no-deps --format-version 1`，只统计工作区内部普通依赖，每个有向包对计一次。原有 70 条，现在 64 条。当前另有 4 条测试依赖，测试能组合多个真实实现。外部库和着色器的导入不计入这一数字。
+以 `fcfc322` 为基线。对当前 23 个工作区包运行 `cargo metadata --locked --no-deps --format-version 1`，统计内部普通依赖声明，每个有向包对计一次，包括可选依赖。基线 70 条，第一次拆分后 64 条，独立出遥测包后 68 条。另有 5 条仅用于测试。外部库和着色器的导入不计入这一数字。
 
 | 包 | 直接引用的内部包数 | 直接引用它的包数 | 全部下游依赖数 | 边界 |
 | --- | ---: | ---: | ---: | --- |
-| `engine-core` | 0 | 11 | 0 | 身份、时间、图、动作数据和诊断基础 |
+| `engine-core` | 0 | 12 | 0 | 身份、时间、图、动作数据和追踪基础 |
 | `engine-world` | 2 | 4 | 2 | 只依赖 Core 和 Jobs，持有 ECS 与分区数据 |
 | `engine-mover` | 2 | 2 | 3 | 查询物理世界，负责胶囊实际接受的位移 |
 | `engine-uaf` | 3 | 3 | 3 | 只需要资产、Core 和 Jobs |
-| `engine-render-core` | 5 | 11 | 5 | 快照提取、GPU Scene、GPU 图、内建管线与后端桥接 |
-| `render-lighting` | 1 | 1 | 6 | 通过渲染核心间接使用世界数据和 Vulkan |
-| `engine-runtime` | 16 | 3 | 16 | 构造默认系统图、连接执行器、管理线程和帧提交 |
-| `engine-ui` | 2 | 1 | 17 | 依赖 Runtime 的遥测数据和渲染选项，引入了运行时的完整编译链 |
-| `scene-afterlight` | 7 | 1 | 17 | 选择场景内容、规则与配置。引擎包不导入该场景 |
+| `engine-telemetry` | 2 | 4 | 2 | GPU 报表本身零依赖，`bridge` 引入 Core 和 Jobs |
+| `engine-rhi-vulkan` | 2 | 5 | 3 | 解析 Vulkan 查询并发布共享报表 |
+| `engine-render-core` | 6 | 10 | 6 | 快照提取、GPU Scene、GPU 图、内建管线与后端桥接 |
+| `render-lighting` | 1 | 1 | 7 | 通过渲染核心间接使用世界数据和 Vulkan |
+| `engine-runtime` | 17 | 2 | 17 | 构造默认系统图、连接执行器、管理线程和帧提交 |
+| `engine-ui` | 1 | 1 | 3 | 通过共享协议收发事件、读取状态 |
+| `scene-afterlight` | 7 | 1 | 18 | 选择场景内容、规则与配置。引擎包不导入该场景 |
 
-表中最后一个数字包括直接依赖以及通过它们可达的其他包，按名称去重。`engine-runtime` 的直接引用多，主要来自它负责选择具体实现。`engine-render-core` 的上层使用者多，在其中修改公共类型更容易造成大范围重新编译。`engine-ui` 只列了两项直接依赖，单独编译仍然很重。
+最后一列数字按声明递归统计去重后的所有下游包，包含可选特性可能引入的依赖。单包构建按实际特性裁剪。独立构建 RHI 不启用 `bridge`，实际只依赖两个内部包。Runtime 的直接引用较多，主要来自它负责选择具体实现。
+
+界面过去通过 Runtime 间接依赖 17 个工作区包。运行 `cargo tree --locked -p engine-ui -e normal` 可以验证当前只需 [Telemetry](modules/engine-telemetry.md)、Core 和 Jobs。实际驱动相机的 Win32 测试保留 Runtime 开发依赖。GPU 查询偏移、驱动句柄和命令录制都留在 RHI，界面只读取已解析的数据。GPU 内存压力、时间戳和提交批次的公共数据结构仍会影响两端编译。
 
 `render-geometry`、`render-material`、`render-shadow`、`render-lighting`、`render-denoise`、`render-effects`、`render-post` 和 `render-ngx` 之间没有直接包依赖。去掉了材质、光照、降噪、效果、后处理对 `engine-rhi-vulkan` 的五条直接依赖，也移除了运行时未使用的 `ash`。几何、阴影和 NGX 仍需要直接操作底层接口。Vulkan 类型、设备地址、绑定和管线格式仍存在于公共渲染层，换图形后端需要继续改造。
 

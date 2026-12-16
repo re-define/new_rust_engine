@@ -1,5 +1,5 @@
 use super::{SidebarTab, StudioView, UiCommand};
-use engine_runtime::{
+use engine_telemetry::{
     GpuFrame, GpuProfileMode, GpuQueue, MemoryClass, MemoryPressure, RenderMemoryStats,
 };
 use gpui::{Context, IntoElement, div, prelude::*, px, rgb, uniform_list};

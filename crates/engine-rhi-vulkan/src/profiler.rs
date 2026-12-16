@@ -11,96 +11,7 @@ use std::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
-pub enum GpuQueue {
-    Graphics,
-    AsyncCompute,
-    Transfer,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
-pub enum GpuPassKind {
-    Acceleration,
-    Draw,
-    Dispatch,
-    External,
-    Indirect,
-    Readback,
-    Copy,
-    Fill,
-    Barrier,
-    SetEvent,
-    WaitEvent,
-    Blit,
-    ResetEvent,
-}
-
-impl GpuPassKind {
-    fn writes_data(self) -> bool {
-        matches!(
-            self,
-            Self::Acceleration
-                | Self::Draw
-                | Self::Dispatch
-                | Self::External
-                | Self::Indirect
-                | Self::Readback
-                | Self::Copy
-                | Self::Fill
-                | Self::Blit
-        )
-    }
-}
-
-impl std::fmt::Display for GpuPassKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-#[derive(Debug)]
-pub struct GpuPass {
-    pub name: Cow<'static, str>,
-    pub kind: GpuPassKind,
-    /// Relative to this hardware queue's first boundary in this frame.
-    pub start_ms: Option<f64>,
-    /// Completion-to-completion interval, including the leading barrier.
-    pub gpu_ms: Option<f64>,
-}
-
-#[derive(Debug)]
-pub struct GpuBatch {
-    /// RDG batch index. The separate upload submission has no RDG index.
-    pub index: Option<usize>,
-    pub queue: GpuQueue,
-    pub family: u32,
-    pub valid_bits: u32,
-    pub waits: Vec<usize>,
-    pub passes: Vec<GpuPass>,
-    first: Option<u32>,
-}
-
-impl GpuBatch {
-    pub fn duration_ms(&self) -> Option<f64> {
-        self.passes.iter().map(|p| p.gpu_ms).sum()
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum GpuProfileMode {
-    /// Fence pass writes on the sampled queue for more precise attribution.
-    #[default]
-    Isolated,
-    /// Preserve RDG barriers and allow overlap to shift time to a consumer.
-    Overlap,
-}
-
-#[derive(Debug, Default)]
-pub struct GpuFrame {
-    pub mode: GpuProfileMode,
-    pub frame_index: u64,
-    pub batches: Vec<GpuBatch>,
-}
+pub use engine_telemetry::{GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuQueue};
 
 /// Shared by RHI, benchmark and UI. The render path pays one atomic load
 /// per frame while disabled. Slow readers cannot grow the capture unboundedly.
@@ -183,6 +94,8 @@ pub(crate) struct TimestampSlot {
     capacity: u32,
     used: u32,
     ticks: Vec<u64>,
+    // One entry per recorded batch, including unsupported queue families.
+    first_queries: Vec<Option<u32>>,
     capture: Option<u64>,
     frame: GpuFrame,
 }
@@ -211,6 +124,7 @@ impl TimestampSlot {
             capacity: 0,
             used: 0,
             ticks: Vec::new(),
+            first_queries: Vec::new(),
             capture: None,
             frame: GpuFrame::default(),
         }
@@ -291,13 +205,12 @@ impl TimestampSlot {
         let available = valid_bits != 0
             && self.capacity != 0
             && (self.device.host_query_reset || queue != GpuQueue::Transfer);
-        let first = available.then_some(self.used);
+        self.first_queries.push(available.then_some(self.used));
         self.frame.batches.push(GpuBatch {
             queue,
             family,
             index,
             valid_bits,
-            first,
             waits: waits.iter().map(|w| w.0).collect(),
             passes: Vec::new(),
         });
@@ -305,12 +218,12 @@ impl TimestampSlot {
     }
 
     fn stamp(&mut self, cmd: vk::CommandBuffer, isolate: bool) {
-        let batch = self.frame.batches.last_mut().unwrap();
-        if batch.first.is_none() {
+        let first = self.first_queries.last_mut().unwrap();
+        if first.is_none() {
             return;
         }
         if self.used >= self.capacity {
-            batch.first = None;
+            *first = None;
             return;
         }
         unsafe {
@@ -383,7 +296,12 @@ impl TimestampSlot {
                 )
             };
             match result {
-                Ok(()) => decode(&mut self.frame, &self.ticks, self.period_ns),
+                Ok(()) => decode(
+                    &mut self.frame,
+                    &self.first_queries,
+                    &self.ticks,
+                    self.period_ns,
+                ),
                 Err(err) => eprintln!(
                     "[GPU profiler] frame {} unavailable: {err:?}",
                     self.frame.frame_index
@@ -431,6 +349,7 @@ impl TimestampSlot {
             self.output.publish(generation, frame);
         }
         self.used = 0;
+        self.first_queries.clear();
     }
 }
 
@@ -441,10 +360,11 @@ impl Drop for TimestampSlot {
     }
 }
 
-fn decode(frame: &mut GpuFrame, ticks: &[u64], period_ns: f64) {
+fn decode(frame: &mut GpuFrame, first_queries: &[Option<u32>], ticks: &[u64], period_ns: f64) {
     let mut origins = [None; 3];
-    for batch in &mut frame.batches {
-        let Some(first) = batch.first else { continue };
+    debug_assert_eq!(frame.batches.len(), first_queries.len());
+    for (batch, &query) in frame.batches.iter_mut().zip(first_queries) {
+        let Some(first) = query else { continue };
         let first = first as usize;
         let base = *origins[batch.queue as usize].get_or_insert(ticks[first]);
         let mask = u64::MAX >> (64 - batch.valid_bits);
@@ -460,11 +380,10 @@ fn decode(frame: &mut GpuFrame, ticks: &[u64], period_ns: f64) {
 mod tests {
     use super::*;
 
-    fn batch(queue: GpuQueue, bits: u32, first: Option<u32>) -> GpuBatch {
+    fn batch(queue: GpuQueue, bits: u32) -> GpuBatch {
         GpuBatch {
             queue,
             family: 0,
-            first,
             valid_bits: bits,
             index: None,
             waits: vec![],
@@ -484,13 +403,18 @@ mod tests {
             mode: GpuProfileMode::Overlap,
             frame_index: 17,
             batches: vec![
-                batch(Graphics, 36, Some(0)),
-                batch(AsyncCompute, 64, Some(2)),
-                batch(Transfer, 0, None),
-                batch(Graphics, 36, Some(4)),
+                batch(Graphics, 36),
+                batch(AsyncCompute, 64),
+                batch(Transfer, 0),
+                batch(Graphics, 36),
             ],
         };
-        decode(&mut frame, &[(1 << 36) - 3, 2, u64::MAX - 1, 1, 8, 12], 2.0);
+        decode(
+            &mut frame,
+            &[Some(0), Some(2), None, Some(4)],
+            &[(1 << 36) - 3, 2, u64::MAX - 1, 1, 8, 12],
+            2.0,
+        );
         let g = &frame.batches;
         assert!((g[0].duration_ms().unwrap() - 0.000010).abs() < 1e-12);
         assert_eq!(g[1].passes[0].start_ms, Some(0.));

@@ -2,7 +2,7 @@
 //! The Win32 Vulkan popup owns pointer capture. The GPUI owner keeps keyboard focus.
 
 use anyhow::Result;
-use engine_runtime::InputEvent;
+use engine_telemetry::InputEvent;
 use gpui::{AnyElement, Window, canvas, prelude::*};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::rc::Rc;
@@ -338,7 +338,7 @@ mod win32 {
     #[test]
     fn captured_drag_reaches_camera_and_stops_on_capture_loss() {
         use engine_runtime::camera::CameraController;
-        let (ui, game) = engine_runtime::telemetry::create_ui_bridge();
+        let (ui, game) = engine_telemetry::create_ui_bridge();
         let p = Pointer {
             send: Box::new(move |e| ui.input_tx.send(e).unwrap()),
             drag: Cell::new(None),

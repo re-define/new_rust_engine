@@ -615,12 +615,7 @@ impl PageLease {
     }
 }
 
-/// Counts timeline records. A single record can own many allocations.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeletionStats {
-    pub pending: usize,
-    pub drained_total: u64,
-}
+pub use engine_telemetry::DeletionStats;
 
 #[derive(Default)]
 struct Deletions {

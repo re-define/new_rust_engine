@@ -164,11 +164,7 @@ pub struct PhysicsOutputBuffer {
     pub step_ms: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PhysicsStamp {
-    pub submission_frame: u64,
-    pub steps: engine_core::time::StepPlan,
-}
+pub use engine_core::time::PhysicsStamp;
 
 impl PhysicsOutputBuffer {
     /// Presentation only. Gameplay and scene queries read the current simulation state.

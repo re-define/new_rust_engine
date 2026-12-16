@@ -13,140 +13,30 @@ use gpu_allocator::{
 };
 use std::sync::{Arc, Mutex};
 
-/// Purpose is independent of memory placement. An upload may be device-local.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum MemoryClass {
-    Scene,
-    Geometry,
-    GeometryPool,
-    Texture,
-    TexturePool,
-    Shadow,
-    Visibility,
-    Frame,
-    Target,
-    Transient,
-    RayTracing,
-    Compute,
-    Upload,
-    Readback,
-}
+pub use engine_telemetry::{DeviceMemoryBudget, GpuMemoryStats, MemoryClass, MemoryUsage};
 
-impl MemoryClass {
-    pub const ALL: [Self; Self::Readback as usize + 1] = [
-        Self::Scene,
-        Self::Geometry,
-        Self::GeometryPool,
-        Self::Texture,
-        Self::TexturePool,
-        Self::Shadow,
-        Self::Visibility,
-        Self::Frame,
-        Self::Target,
-        Self::Transient,
-        Self::RayTracing,
-        Self::Compute,
-        Self::Upload,
-        Self::Readback,
-    ];
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MemoryUsage {
-    /// Bound allocation sizes, including Vulkan requirements but excluding
-    /// padding before each suballocation in its parent memory block.
-    pub bytes: u64,
-    pub device_local_bytes: u64,
-    pub peak_bytes: u64,
-    pub allocations: u32,
-}
-impl MemoryUsage {
-    fn add(&mut self, size: u64, local: bool) {
-        self.bytes += size;
-        self.peak_bytes = self.peak_bytes.max(self.bytes);
-        if local {
-            self.device_local_bytes += size;
+fn from_heaps(
+    heaps: &[vk::MemoryHeap],
+    report: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+) -> DeviceMemoryBudget {
+    let mut result = DeviceMemoryBudget::default();
+    let mut complete = true;
+    for (i, heap) in heaps.iter().enumerate() {
+        if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            continue;
         }
-        self.allocations += 1;
-    }
-
-    fn remove(&mut self, size: u64, local: bool) {
-        self.bytes -= size;
-        if local {
-            self.device_local_bytes -= size;
+        result.heap_bytes += heap.size;
+        if let Some(budget) = report {
+            complete &= budget.heap_budget[i] > 0;
+            result.driver_usage_bytes += budget.heap_usage[i];
+            result.driver_budget_bytes += budget.heap_budget[i];
         }
-        self.allocations -= 1;
     }
-}
-
-/// Allocator block capacity includes reusable space and all memory types.
-/// Device-local bytes are a subset of live bytes, even on a unified GPU.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GpuMemoryStats {
-    pub live: MemoryUsage,
-    pub peak_device_local_bytes: u64,
-    pub block_capacity_bytes: u64,
-    /// Cumulative allocation traffic, including allocations that have since been freed.
-    pub allocated_bytes_total: u64,
-    pub allocations_total: u64,
-    pub allocation_failures: u64,
-    pub release_failures: u64,
-    classes: [MemoryUsage; MemoryClass::ALL.len()],
-}
-impl GpuMemoryStats {
-    pub fn usage(&self, class: MemoryClass) -> MemoryUsage {
-        self.classes[class as usize]
+    if !complete {
+        result.driver_usage_bytes = 0;
+        result.driver_budget_bytes = 0;
     }
-
-    fn charge(&mut self, class: MemoryClass, size: u64, local: bool) {
-        self.live.add(size, local);
-        self.allocated_bytes_total += size;
-        self.allocations_total += 1;
-        self.classes[class as usize].add(size, local);
-        self.peak_device_local_bytes = self
-            .peak_device_local_bytes
-            .max(self.live.device_local_bytes);
-    }
-
-    fn release(&mut self, class: MemoryClass, size: u64, local: bool) {
-        self.live.remove(size, local);
-        self.classes[class as usize].remove(size, local);
-    }
-}
-
-/// Physical heap telemetry. Driver usage includes resources outside this allocator.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DeviceMemoryBudget {
-    pub heap_bytes: u64,
-    pub driver_budget_bytes: u64,
-    pub driver_usage_bytes: u64,
-}
-
-impl DeviceMemoryBudget {
-    fn from_heaps(
-        heaps: &[vk::MemoryHeap],
-        report: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
-    ) -> Self {
-        let mut result = Self::default();
-        let mut complete = true;
-        for (i, heap) in heaps.iter().enumerate() {
-            if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                continue;
-            }
-            result.heap_bytes += heap.size;
-            if let Some(budget) = report {
-                complete &= budget.heap_budget[i] > 0;
-                result.driver_usage_bytes += budget.heap_usage[i];
-                result.driver_budget_bytes += budget.heap_budget[i];
-            }
-        }
-        if !complete {
-            result.driver_usage_bytes = 0;
-            result.driver_budget_bytes = 0;
-        }
-        result
-    }
+    result
 }
 
 struct State {
@@ -156,10 +46,9 @@ struct State {
 
 impl State {
     fn snapshot(&self) -> GpuMemoryStats {
-        GpuMemoryStats {
-            block_capacity_bytes: self.allocator.capacity(),
-            ..self.stats
-        }
+        let mut stats = self.stats;
+        stats.block_capacity_bytes = self.allocator.capacity();
+        stats
     }
 }
 
@@ -238,7 +127,7 @@ impl VulkanDevice {
                 .get_physical_device_memory_properties2(self.physical_device, &mut query)
         };
         let props = query.memory_properties;
-        DeviceMemoryBudget::from_heaps(
+        from_heaps(
             &props.memory_heaps[..props.memory_heap_count as usize],
             self.memory.has_budget.then_some(&budget),
         )
