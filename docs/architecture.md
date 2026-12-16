@@ -24,7 +24,7 @@
 | 层 | 负责的数据与决策 | 修改入口 |
 | --- | --- | --- |
 | 应用和窗口 | 解析命令行、注册可用场景、窗口输入、导出和基准 | [Studio](modules/citadel-studio.md)、[UI](modules/engine-ui.md) |
-| 内容 | 相机路径、日夜、NPC 路线、资产选择、分区蓝图及场景系统 | [共享装配](modules/scene-shared.md)、[Highpass](modules/scene-highpass.md)、[Greenreach](modules/scene-greenreach.md)、[Traversal](traversal.md) |
+| 内容 | 相机路径、日夜、NPC 路线、资产选择、分区蓝图及场景系统 | [潮汐港场景模块](modules/scene-afterlight.md)、[新增场景](scenes.md)、[Blender 生成器](../scenes/afterlight/blender/) |
 | 基础服务 | 身份、坐标、内存、依赖分析、工作池、资源句柄、程序化生成 | [Core](modules/engine-core.md)、[Jobs](modules/engine-jobs.md)、[Assets](modules/engine-assets.md)、[Procgen](modules/engine-procgen.md) |
 | 仿真 | 组件、空间索引、活动集合、角色移动、碰撞、动画状态 | [World](modules/engine-world.md)、[Mover](modules/engine-mover.md)、[Physics](modules/engine-physics.md)、[UAF](modules/engine-uaf.md) |
 | 编排 | 装配依赖，推进帧，安排查询发布、线程交接、快照提取 | [Runtime](modules/engine-runtime.md) |
@@ -130,14 +130,14 @@ flowchart TD
 
 ### 一次真实导出的读法
 
-Greenreach、384 人、1920×1080、RTX 5070 的第 12 帧，World 导出 24 个节点，渲染图有 102 个节点。自动阴影跳过 13 个渲染节点，GPU 保留 113 项工作。强制 VSM 时跳过 2 个渲染节点，GPU 保留 122 项。以下四批来自这次导出。其他设备、配置、输入或帧可能产生不同的批次。
+Afterlight、48 名机器人、1920×1080、RTX 5070，夜间第 12 帧。World 有 29 个节点、69 条边，渲染图有 105 个节点、573 条边。自动阴影选中 MegaGeometry，跳过 19 个渲染节点，GPU 保留 111 项工作。强制 VSM 后跳过 6 个渲染节点，GPU 保留 131 项。下表给出本次导出的批次，换设备、配置、镜头或帧可能改变结果。
 
 | 批次 | 本机队列 | 前置条件与内容 |
 | --- | --- | --- |
-| 0 | Graphics | 准备场景、主视图可见性和材质。光追路径还构建加速结构 |
-| 1 | AsyncCompute | 等批次 0，更新天空、GTAO 和光网格 |
-| 2 | Graphics | 同队列接在批次 0 后。执行光追阴影或 VSM，此处可以与批次 1 重叠 |
-| 3 | Graphics | 同队列接在批次 2 后，另等批次 1。消费光网格和阴影，做光照、降噪和后处理 |
+| 0 | Graphics | 70 项工作，准备场景、主视图可见性和材质。光追路径还构建加速结构 |
+| 1 | AsyncCompute | 9 项工作，等批次 0，更新天空、GTAO 和光网格 |
+| 2 | Graphics | 同队列接在批次 0 后。光追阴影 1 项，VSM 21 项，可以与批次 1 重叠 |
+| 3 | Graphics | 31 项工作，接在批次 2 后，另等批次 1。消费光网格和阴影，做光照、降噪和后处理 |
 
 `render.json` 的 `systems` 描述渲染节点，`gpu` 描述展开后的工作，`batches` 是依赖计划，`rhi` 是采样记录。上传记录可能出现 `index = null`。没有显式跨队列等待也要考虑同队列的先后关系。具体复现办法见[排查手册](operations.md#核对系统图)。
 

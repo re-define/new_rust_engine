@@ -1,10 +1,12 @@
 # scene-highpass · 石路、松林、巡路角色与关节验证
 
-[运行手册索引](../modules.md) · [包清单](../../scenes/highpass/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+> 历史记录。旧场景和配套资源保存在版本 `15b50f0`。涉及旧场景的命令需在对应版本运行，具体测量以各实验注明的版本为准。当前场景与复现步骤见 [Afterlight · 潮汐港](../afterlight.md)。
+
+[运行手册索引](../modules.md) · 包清单（`15b50f0:scenes/highpass/Cargo.toml`） · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
 
 ## 输入与输出
 
-[清单](../../scenes/highpass/scene.json) 定义 32 秒相机路径、默认 36 名角色和 32 米分区。构建器接收资源目录和人数，向 World 注册 240 个分区源，返回日夜控制器。巡逻路线、翻越逻辑和吊灯属于本场景，树木及角色装配复用 [scene-shared](scene-shared.md)。
+清单（`15b50f0:scenes/highpass/scene.json`） 定义 32 秒相机路径、默认 36 名角色和 32 米分区。构建器接收资源目录和人数，向 World 注册 240 个分区源，返回日夜控制器。巡逻路线、翻越逻辑和吊灯属于本场景，树木及角色装配复用 [scene-shared](scene-shared.md)。
 
 ## 执行顺序
 
@@ -27,7 +29,7 @@
 
 | 位置 | 场景负责的输入 | 需要核对的引擎输出 |
 | --- | --- | --- |
-| 障碍前 | [traffic.rs](../../scenes/highpass/src/traffic.rs)给出起跳或翻越意图 | `NpcMover` 的模式、起跳次数、支撑状态，随后检查 UAF 的片段与相位 |
+| 障碍前 | traffic.rs（`15b50f0:scenes/highpass/src/traffic.rs`）给出起跳或翻越意图 | `NpcMover` 的模式、起跳次数、支撑状态，随后检查 UAF 的片段与相位 |
 | 吊灯和手臂 | 局部关节锚、驱动参数、混合权重 | 物理关节数、显示姿态与骨骼切片。吊索由 `PendulumCables` 更新 |
 | 信标 | `BeaconPhase` 推进相位，`BeaconLight` 与 `BeaconTint` 消费结果 | 导出图中两个消费者应位于相位写入之后。观察灯光与表面是否同步 |
 | 拱门 | 独立网格和碰撞代理 | 先核对源几何、简化边和驻留，再判断是否只在某个阴影路径缺失 |
@@ -41,7 +43,7 @@
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-world](engine-world.md)、[scene-shared](scene-shared.md) |
 | 上层使用者 | [citadel-studio](citadel-studio.md) |
 
-[lib.rs](../../scenes/highpass/src/lib.rs) · [landscape.rs](../../scenes/highpass/src/landscape.rs) · [traffic.rs](../../scenes/highpass/src/traffic.rs) · [mannequin.rs](../../scenes/shared/src/mannequin.rs) · [random.rs](../../scenes/shared/src/random.rs)
+lib.rs（`15b50f0:scenes/highpass/src/lib.rs`） · landscape.rs（`15b50f0:scenes/highpass/src/landscape.rs`） · traffic.rs（`15b50f0:scenes/highpass/src/traffic.rs`） · mannequin.rs（`15b50f0:scenes/shared/src/mannequin.rs`） · random.rs（`15b50f0:scenes/shared/src/random.rs`）
 
 ## 排查和验证
 

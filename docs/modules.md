@@ -1,17 +1,17 @@
 # 模块运行手册
 
-[首页](../README.md) · [完整帧生命周期](architecture.md) · [故障排查](operations.md) · [当前实测](engineering-review.md) · [世界分区与 ECS](world-ecs.md) · [动画图](uaf.md) · [GPU 排查](rendering.md)
+[首页](../README.md) · [完整帧生命周期](architecture.md) · [故障排查](operations.md) · [当前实测](afterlight.md) · [世界分区与 ECS](world-ecs.md) · [动画图](uaf.md) · [GPU 排查](rendering.md)
 
-以下 24 个入口与 Cargo 工作区一一对应。每篇说明输入和输出、执行顺序、工作区依赖、源码位置、失败表现与验证方法。可从一个角色的完整路径开始，再按性能数据定位具体阶段。
+以下 21 个入口与 Cargo 工作区一一对应。每篇说明输入和输出、执行顺序、工作区依赖、源码位置、失败表现与验证方法。可从一个角色的完整路径开始，再按性能数据定位具体阶段。
 
 ## 按功能追踪跨包调用
 
 | 功能 | 先读 | 接着追到 | 验证出口 |
 | --- | --- | --- | --- |
-| 加载一个场景 | [应用注册](modules/citadel-studio.md) | [运行时](modules/engine-runtime.md) → [共享装配](modules/scene-shared.md) → [资源](modules/engine-assets.md) | [清单和外部分区](scenes.md) |
+| 加载一个场景 | [应用注册](modules/citadel-studio.md) | [运行时](modules/engine-runtime.md) → [潮汐港](modules/scene-afterlight.md) → [资源](modules/engine-assets.md) | [清单和外部分区](scenes.md) |
 | 新增一类 World 系统 | [依赖分析](modules/engine-core.md) | [分页组件](modules/engine-world.md) → [工作池](modules/engine-jobs.md) | [运行时系统图](system-graphs.md) |
-| NPC 跨区并翻越 | [Traversal](traversal.md)、[Highpass](modules/scene-highpass.md) | [查询](modules/engine-physics.md) → [Mover](modules/engine-mover.md) → [UAF](modules/engine-uaf.md) | [角色排查](operations.md#角色与刚体) |
-| 摄像机升高时扩大森林 | [Greenreach](modules/scene-greenreach.md) | [PCG](modules/engine-procgen.md) → [空间选择](streaming.md) → [静态块](modules/engine-render-core.md) → [几何](modules/render-geometry.md) | [覆盖和切换对照](partition-validation.md) |
+| NPC 在街面行走和折返 | [派送控制器](../scenes/afterlight/src/dispatch.rs) | [查询](modules/engine-physics.md) → [Mover](modules/engine-mover.md) → [UAF](modules/engine-uaf.md) | [角色排查](operations.md#角色与刚体) |
+| 摄像机升高时扩大城市可见范围 | [Afterlight](modules/scene-afterlight.md) | [空间选择](streaming.md) → [静态块](modules/engine-render-core.md) → [几何](modules/render-geometry.md) | [覆盖和切换对照](afterlight.md) |
 | 看一个像素的光照和运动 | [材质](modules/render-material.md) | [阴影](modules/render-shadow.md) → [光照](modules/render-lighting.md) → [降噪](modules/render-denoise.md) → [特效](modules/render-effects.md) → [后处理](modules/render-post.md) | [图像对照](operations.md#图像质量) |
 | 查 GPU 队列 | [快照与 GPU 图](modules/engine-render-core.md) | [Vulkan 提交](modules/engine-rhi-vulkan.md) → [面板](modules/engine-ui.md) | [时间戳与吞吐](operations.md#性能与回归) |
 
@@ -84,12 +84,9 @@ flowchart TD
 
 | 模块 | 运行逻辑 |
 | --- | --- |
-| [scene-shared](modules/scene-shared.md) | 日夜、分区景物及角色装配 |
-| [scene-greenreach](modules/scene-greenreach.md) | 高密度森林、山谷巡游和跨区人群 |
-| [scene-traversal](traversal.md) | 角色操控、障碍动作、跟拍镜头和跨区往返 |
-| [scene-highpass](modules/scene-highpass.md) | 石路、松林、巡路角色与关节验证 |
+| [scene-afterlight](modules/scene-afterlight.md) | Blender 库、城市装配、轨交、天空、派送机器人与镜头验证 |
 | [citadel-studio](modules/citadel-studio.md) | 程序入口、交互与离屏验证 |
 
 ## 如何验证
 
-`cargo test --locked --workspace` 运行默认测试。Studio 的场景 GPU 用例需要传入 `--ignored`，运行方式与结果见[Highpass 报告](highpass.md)和[河谷巡游](modules/scene-greenreach.md)。渲染算法包主要通过 Render Core、Runtime 和 Studio 集成验证。详见[测试边界](operations.md#测试边界)。
+`cargo test --locked --workspace` 运行默认测试。Studio 场景 GPU 用例还需 `--ignored`。见[运行报告](afterlight.md)和[测试边界](operations.md#测试边界)。

@@ -1,6 +1,6 @@
 # engine-ui · 编辑视口、输入桥与世界检查器
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-ui/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-ui/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 

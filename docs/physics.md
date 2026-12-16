@@ -1,6 +1,6 @@
 # 物理世界、同步查询与异步模拟
 
-[首页](../README.md) · [物理基础](physics-basics.md) · [引擎时钟](engine-time.md) · [测量与 UE 对照](animation-physics-sync.md) · [训练场](traversal.md)
+[首页](../README.md) · [物理基础](physics-basics.md) · [引擎时钟](engine-time.md) · [测量与 UE 对照](animation-physics-sync.md) · [当前场景](afterlight.md)
 
 `engine-physics` 负责碰撞几何、空间查询和刚体模拟。`engine-mover` 对角色有最终位移决定权。`engine-uaf` 提供可供移动使用的根轨迹和用于显示的姿态。World 将它们接成一张有顺序的系统图。
 
@@ -85,7 +85,7 @@
 
 ## 验证
 
-[36 人与 384 人的查询成本对照](measurements/README.md#实验七同步查询的游戏线程开销) · [完整训练场测试](traversal.md#两种验证方式)
+[36 人与 384 人的查询成本对照](measurements/README.md#实验七同步查询的游戏线程开销) · [旧训练场实验](traversal.md#两种验证方式)
 
 ```powershell
 cargo test --locked -p engine-physics -p engine-mover -p engine-uaf -p engine-runtime

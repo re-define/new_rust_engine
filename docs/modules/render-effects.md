@@ -1,6 +1,6 @@
 # render-effects · 体积雾、大气合成与粒子
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-effects/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/render-effects/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -25,7 +25,7 @@
 | --- | --- | --- |
 | `--particles off` | 停止粒子清理、散布与合成路径 | 保留相同 PCG、天空、时刻和相机 |
 | `--particles fireflies` 或 `snow` | [模拟与写入能量](../../shaders/particles.slang)的模式差异 | 固定 PCG 点、输出分辨率和直接光 |
-| `--pcg off` | 去掉 GPU 点缓冲输入，允许粒子使用备用发射方式 | 它还会影响内置场景的植被生成。比较整帧时记录可见物体数量 |
+| `--pcg off` | 去掉 GPU 点缓冲输入，允许粒子使用备用发射方式 | Afterlight 的静态植被已由 Blender 布置，仍参与渲染 |
 
 `ParticleClear` 初始化本帧中间缓冲，`ParticleSplat` 累加贡献，`ParticleComposite` 与 HDR 合成。新增粒子模式要检查关闭再开启、无点输入和非整工作组尺寸，避免读取上次启用时留下的能量。
 
@@ -47,5 +47,5 @@
 ```powershell
 cargo check --locked -p render-effects
 cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene highpass --benchmark 120 --gpu-profile target/render-effects.csv --gpu-overlap
+cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-effects.csv --gpu-overlap
 ```

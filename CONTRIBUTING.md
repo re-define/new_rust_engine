@@ -23,7 +23,7 @@ cargo test --locked -p engine-core -p engine-jobs -p engine-world -p engine-phys
 - 先核对[系统边界](docs/system-graphs.md)。World 的只读任务显式声明结果和提交顺序，类型化组件任务遵守阶段可见性。新增跨帧输入必须标明所属帧，不能生成帧内反向依赖。
 - 改动组件存储时验证迁移、卸载、代次复用、过期游标和不可见构建。用 `cargo run --release --locked -p engine-world --example partition_bench -- 1000000 4 wcell mesh` 检查带渲染组件的整区生命周期。
 - 录制系统改动后导出默认和 VSM 两套 `--system-graphs`，对照 GPU 资源边、裁剪、实际队列与时间线。按[对照报告](docs/dual-ecs-benchmark.md)复测，分别报告 CPU 和端到端结果。
-- 改动流送或表示规则时，分别检查共享实体身份、四个域、普通网格和 CLOD、聚合冷载回退、回程释放。照[复现步骤](docs/partition-validation.md)记录 `--stream-report`。用 `--trace` 和 `--resource-report` 排错，性能轮次单独跑。
+- 改动流送或表示规则时，分别检查共享实体身份、四个域、普通网格和 CLOD、聚合冷载回退、回程释放。照[复现步骤](docs/afterlight.md)记录 `--stream-report`。用 `--trace` 和 `--resource-report` 排错，性能轮次单独跑。
 
 ## 改变渲染行为时
 
@@ -37,16 +37,16 @@ cargo test --locked -p engine-core -p engine-jobs -p engine-world -p engine-phys
 $env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
 $env:VK_LAYER_VALIDATE_SYNC = '1'
 cargo test --locked -p engine-rhi-vulkan -- --nocapture
-cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture
+cargo test --release --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture
 cargo build --release --locked -p citadel-studio
 $studio = '.\target\release\citadel-studio.exe'
 New-Item -ItemType Directory -Force -Path target/measurements
-& $studio --scene highpass --npcs 0 --width 16 --height 16 --benchmark 9 --gpu-profile target/measurements/tiny.csv
-& $studio --scene highpass --npcs 0 --width 641 --height 359 --benchmark 9 --gpu-profile target/measurements/odd.csv
-& $studio --scene highpass --width 640 --height 360 --npcs 0 --benchmark 60 --shadows vsm --shadow-job-limit 1024
+& $studio --scene afterlight --npcs 0 --width 16 --height 16 --benchmark 9 --gpu-profile target/measurements/tiny.csv
+& $studio --scene afterlight --npcs 0 --width 641 --height 359 --benchmark 9 --gpu-profile target/measurements/odd.csv
+& $studio --scene afterlight --width 640 --height 360 --npcs 0 --benchmark 60 --shadows vsm --shadow-job-limit 1024
 ```
 
-小尺寸应只出现实际存在的 Bloom 层级。最后一条刻意压低阴影任务预算，用于验证重试、丢弃计数和队列边界。随后移除限制，分别验证 Highpass 的默认阴影与 VSM 路径。检查输出中的 VUID、设备错误、提交失败及溢出帧。退出临时会话即可结束该组环境设置。
+小尺寸应只出现实际存在的 Bloom 层级。最后一条刻意压低阴影任务预算，用于验证重试、丢弃计数和队列边界。随后移除限制，分别验证 Afterlight 的默认阴影与 VSM 路径。检查输出中的 VUID、设备错误、提交失败及溢出帧。退出临时会话即可结束该组环境设置。
 
 ## 变更交付
 

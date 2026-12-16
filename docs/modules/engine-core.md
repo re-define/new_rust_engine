@@ -1,6 +1,6 @@
 # engine-core · 公共系统图、身份与块内存
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-core/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-core/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -46,7 +46,7 @@ World 创建时按容量预留块。实体编号、资源编号和块编号分�
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | 无工作区内直接依赖 |
-| 上层使用者 | [engine-assets](engine-assets.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-assets](engine-assets.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[scene-afterlight](scene-afterlight.md) |
 
 [system_graph.rs](../../crates/engine-core/src/system_graph.rs) · [handles.rs](../../crates/engine-core/src/handles.rs) · [arena.rs](../../crates/engine-core/src/arena.rs) · [tags.rs](../../crates/engine-core/src/tags.rs)
 

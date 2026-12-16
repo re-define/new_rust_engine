@@ -1,6 +1,6 @@
 # engine-runtime · 帧调度、场景加载与跨线程同步
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-runtime/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-runtime/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 [系统依赖与性能评审](../ecs-review.md) · [帧时间与固定步号](../engine-time.md)
 
@@ -31,7 +31,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | `PostPhysics` | 帧首收回上次异步求解并写回模拟姿态后。显示插值仅供渲染。 |
 | `PreStreaming` | 计算预测视点和分区目标前，可增改额外模拟中心。 |
 | `StreamingCommit` | 本次分区提交完成后，新加载的实体已经可见。 |
-| `PreSimulation` | 场景系统的默认阶段。旋转电机和 Highpass 信标在这里运行。 |
+| `PreSimulation` | 场景系统的默认阶段。`AfterlightTransit` 在 `StreamingCommit` 后、此阶段前，按场景时钟更新列车。 |
 | `FixedSimulation` | 按 `ctx.time.steps.ids()` 逐步执行和提交，步长 1/60 秒。角色活动表在此之前更新。接下来处理物理绑定和同步查询。 |
 | `PreMovement` | 在 `SceneQuery` 之后查询当前环境，随后再运行角色控制器。 |
 | `Animation` | Mover 和角色胶囊已提交，尚未求完整姿态图。 |
@@ -62,7 +62,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-ui](engine-ui.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-ui](engine-ui.md)、[scene-afterlight](scene-afterlight.md) |
 
 [scene.rs](../../crates/engine-runtime/src/scene.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [runtime/graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) · [runtime/frame.rs](../../crates/engine-runtime/src/runtime/frame.rs) · [runtime/movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) · [runtime/animation.rs](../../crates/engine-runtime/src/runtime/animation.rs) · [runtime/physics.rs](../../crates/engine-runtime/src/runtime/physics.rs) · [simulation.rs](../../crates/engine-runtime/src/simulation.rs) · [simulation/agents.rs](../../crates/engine-runtime/src/simulation/agents.rs) · [simulation/bodies.rs](../../crates/engine-runtime/src/simulation/bodies.rs) · [physical.rs](../../crates/engine-runtime/src/physical.rs) · [render_systems.rs](../../crates/engine-runtime/src/render_systems.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) · [camera.rs](../../crates/engine-runtime/src/camera.rs) · [telemetry.rs](../../crates/engine-runtime/src/telemetry.rs)
 
@@ -70,7 +70,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 多线程时间不可直接相加。`physics_receive` 是收取等待，`physics_solve` 累加本帧实际领取的求解时间。`physics_query_sync` 统计游戏线程导入动态位姿和同步环境、胶囊、骨骼查询的时间。`AgentPart` 只用于生命周期绑定，层级关系仍需显式 attach。
 
-运行 `highpass_streaming_round_trip`，检查碰撞层就绪、关节计数和角色销毁。对比控制器、姿态、迁移、快照四段耗时，确认负载出现在哪一个阶段。
+运行 `afterlight_cooked_cells_retire_and_recreate_the_same_street_lights` 检查同一街区卸载和重载后的灯源，再运行 `afterlight_delivery_motion` 检查固定步和显示插值。对比控制器、姿态、迁移、快照四段耗时，区分各阶段的负载。
 
 ```powershell
 cargo test --locked -p engine-runtime

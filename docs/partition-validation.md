@@ -1,5 +1,7 @@
 # 世界分区与渲染表示的验收
 
+> 历史记录。旧场景和配套资源保存在版本 `15b50f0`。涉及旧场景的命令需在对应版本运行，具体测量以各实验注明的版本为准。当前场景与复现步骤见 [Afterlight · 潮汐港](afterlight.md)。
+
 [架构和算法](streaming.md) · [场景打包](scenes.md) · [逐轮数据](measurements/partition-p0-p4.csv) · [覆盖统计](measurements/partition-coverage.csv) · [图像重放](measurements/partition-cuts.csv) · [追踪与校验](infrastructure.md)
 
 ## 先读结论

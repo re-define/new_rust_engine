@@ -46,18 +46,18 @@ flowchart TD
 
 [覆盖计算](../crates/engine-world/src/streaming/view.rs)按 XZ 水平距离工作。启用 `view_coverage` 时取视点到格子边缘的最短距离，前方额外范围按水平视角平滑衰减。水平半视场角外再留 12° 满增益，到额外 45° 时衰减完。用包围盒在前向的最远投影和距离界估算最大朝向增益，整棵子树不会因父节点中心偏离视线而被错误排除。近乎垂直俯视时依靠基础半径和高空扩展。当前与预测视点取覆盖并集。
 
-高空扩展采用 `H = max(view.y, predicted.y)`。全方向远景半径为 `min(max_radius_m, proxy_radius_m + max(0, H − start_y_m) × extra_radius_per_m)`，前向扩展仍受同一上限约束。这里用世界高度，未扣除地形海拔。例如 Greenreach 的 H 为 112 m 时，基础远景从 312 增到 572 m，正前方可达 640 m。原有模拟中心不变时不会因此扩大刚体范围。
+高空扩展采用 `H = max(view.y, predicted.y)`。全方向远景半径为 `min(max_radius_m, proxy_radius_m + max(0, H − start_y_m) × extra_radius_per_m)`，前向扩展仍受同一上限约束。这里用世界高度，未扣除地形海拔。例如 Afterlight 的 H 为 112 m 时，基础远景从 310 增到 617.2 m，正前方可达 716 m。原有模拟中心不变时不会因此扩大刚体范围。
 
-| 参数，长度单位 m | [Highpass](../scenes/highpass/scene.json) | [Greenreach](../scenes/greenreach/scene.json) | [Traversal](../scenes/traversal/scene.json) |
-| --- | ---: | ---: | ---: |
-| 世界格宽 | 32 | 48 | 12 |
-| 详细基础 + 前向增量 | 164 + 168 | 176 + 176 | 34 + 96 |
-| 远景基础 + 前向增量 | 244 + 156 | 312 + 164 | 56 + 96 |
-| 高空起始 Y / 每 m 增量 / 上限 | 10 / 2.5 / 480 | 12 / 2.6 / 640 | 关闭 |
-| 前瞻秒数 / 预测位移上限 | 0.45 / 64 | 0.45 / 96 | 0.35 / 16 |
-| 退出迟滞 / 视觉保留秒数 | 7 / 0.48 | 10 / 0.48 | 2.5 / 0.4 |
-| 每帧转换数 / 构建行数 | 16 / 768 | 24 / 1,280 | 6 / 96 |
-| 提交预算 ms | 1.5 | 1.5 | 0.65 |
+| 参数，长度单位 m | [Afterlight](../scenes/afterlight/scene.json) |
+| --- | ---: |
+| 世界格宽 | 48 |
+| 详细基础 + 前向增量 | 152 + 190 |
+| 远景基础 + 前向增量 | 310 + 166 |
+| 高空起始 Y / 每 m 增量 / 上限 | 16 / 3.2 / 716 |
+| 前瞻秒数 / 预测位移上限 | 0.53 / 64 |
+| 退出迟滞 / 视觉保留秒数 | 9 / 0.5 |
+| 每帧转换数 / 构建行数 | 28 / 1,200 |
+| 提交预算 ms | 1.5 |
 
 [默认配置](../crates/engine-world/src/streaming.rs)为 128 m 格宽、320 m 统一模拟入口、520 m 详细和 1,800 m 远景基础半径，默认关闭视向扩展、高空扩展和静态表示树。场景可以分别启用。物理步、World 格、渲染叶格、几何页、纹理瓦片和 VSM 页无需尺寸一致。
 
@@ -78,7 +78,7 @@ flowchart TD
 
 `RenderGeometry` 携带网格、组合、几何策略、投影资格和风动信息。`ChunkResidency` 不进入几何精度或投影判断。是否投影看 `CAST_SHADOW`，远级资格使用原实例的包围球半径阈值 5 m。聚合前按该资格分组，多个小物体合成较大的包围球也不会凭空成为远级投射体。CLOD 按屏幕误差和页可用性选簇，VT 根据采样足迹选 mip。
 
-[场景共享构建器](../scenes/shared/src/landscape.rs)将需要远景的树干和树冠各写一次。原网格、材质和由世界位置选出的风动相位贯穿远近。树叶可在自己的 NDAG 中改变三角形和体素表达。纯近景地被只用详细覆盖半径。远处缺树时依次检查布置时是否申请远景、表示树是否选到原始页、网格策略、根页和材质绑定，最后再看体素误差或纹理回退。
+[树木生成器](../scenes/afterlight/blender/garden.py)给枫树和棕榈设置 `horizon=True`。[装配器](../scenes/afterlight/src/lib.rs)将它们的各个图元写入共享层。原网格、材质和由世界位置选出的风动相位贯穿远近。树叶可在自己的 NDAG 中改变三角形和体素表达。纯近景地被只用详细覆盖半径。远处缺树时依次检查布置时是否申请远景、表示树是否选到原始页、网格策略、根页和材质绑定，最后再看体素误差或纹理回退。
 
 以前用于 World 远景附加层的 `EntityTags::HLOD_PROXY` 改名为 `PROXY_LAYER`，二进制位仍是 `1 << 2`，用于来源标识和调试。`MeshFlags::PROXY_HLOD` 是聚合资产的几何标志，两者独立。使用旧常量的场景代码需要更新名称。
 
@@ -104,15 +104,13 @@ flowchart TD
 
 | 场景 | 刚体进入 / 退出 | 动画进入 / 退出 | Mover 进入 / 退出 | AI 进入 / 退出 | 后台 AI 半径 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Highpass | 85 / 92 | 116 / 123 | 85 / 92 | 82 / 89 | 136 |
-| Greenreach | 108 / 118 | 124 / 134 | 108 / 118 | 105 / 115 | 158 |
-| Traversal | 22 / 24.5 | 22 / 24.5 | 22 / 24.5 | 22 / 24.5 | 34 |
+| Afterlight | 80 / 89 | 80 / 89 | 80 / 89 | 80 / 89 | 152 |
 
 所有数字均为水平米。`simulation` 可独立指定各域。省略时从 `active_radius_m` 和 `ring_hysteresis_m` 推导同一进入和退出范围，后台半径取 `prefetch_radius_m`。显式配置时以格中心判断刚体等活动，并为 Mover 按到格边缘的距离保留相邻静态查询形状。这样角色在边界做扫掠时仍能找到下一段地板。角色自身还按实际位置和最近模拟中心重新分类。
 
 [组件存储](../crates/engine-world/src/ecs/archetype.rs)的每页维护 Any、Physics、Animation、Mover 和 Ai 五份掩码。`world.query_domain::<T>(SimulationDomain::Physics)` 可只查指定域。场景用 `Schedule::set_domain` 绑定任务。默认的移动前任务和动画任务各使用对应掩码，读取所有已发布实体仍可走普通查询。
 
-例如 Highpass 中一个已经在运行的角色离开 92 m 后，Mover 和独立刚体可以暂停，动画还能继续到 123 m。重新进入时分别设置移动恢复和姿态恢复标志。AI 在外层可低频运行。后台工作不会独自要求整格变成 `ActiveSim`。每次进入、离开还需核对物理形状、骨骼体、关节与速度恢复，详见[物理](physics.md)和[动画](animation-runtime.md)。
+这里四个域沿用统一的默认半径，各自维护状态。可以单独扩大动画域，让角色停止移动后仍然有姿态更新。角色的[显示距离](modules/scene-afterlight.md#系统边界)单独计算。重新进入时分别设置移动恢复和姿态恢复标志。AI 在外层可低频运行。后台工作不会独自要求整格变成 `ActiveSim`。每次进入、离开还需核对物理形状、骨骼体、关节与速度恢复，详见[物理](physics.md)和[动画](animation-runtime.md)。
 
 ## P3　独立的 HLOD 空间树
 
@@ -124,9 +122,7 @@ flowchart TD
 
 | 场景 | World 格宽 | 渲染格宽 | 第 0 层基础距离 | 滞回 | 预热 | 允许的投影误差 |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Highpass | 32 m | 40 / 80 / 160 m | 112 m | 15 m | 60 m | 1.5 px |
-| Greenreach | 48 m | 40 / 80 / 160 m | 112 m | 15 m | 60 m | 1.5 px |
-| Traversal | 12 m | 10 / 20 / 40 m | 40 m | 6 m | 21 m | 1 px |
+| Afterlight | 48 m | 128 / 256 / 512 m | 110 m | 18 m | 56 m | 0.85 px |
 
 ### 聚合网格怎么生成
 
@@ -145,10 +141,10 @@ focal_px = height / (2 × tan(fov_y / 2))
 cutoff   = max(aggregate_m × 2^level, error_m × focal_px / max_error_px)
 ```
 
-例如 Highpass 的零误差合并叶页，向外走到 127 m 可换成合并网格，走回 112 m 以内才恢复原始页。相同层级若几何误差 0.6 m、焦距 600 px，则门槛升至 240 m，向外切换点变为 255 m。调高分辨率或缩小视场也会推远有误差的切换点。
+Afterlight 的零误差合并叶页向外走到 128 m 可切换，走回 110 m 以内恢复原始页。若同级几何误差 0.51 m、焦距 600 px，门槛升至 360 m，向外切换点变为 378 m。提高分辨率或缩小视场也会推远有误差的切换点。
 
-- 选中聚合时停止下降，未选中时遍历子树或原始页。镜头离开后在保留窗口内冻结已有选择。每个来源在逻辑选择、投影和光追中只有一份覆盖。主视图只在表示交接期间允许两套候选几何。
-- 从近处接近门槛时预热聚合。由远及近时预热下一层。覆盖边缘外还有一个 `prewarm_m` 宽的候选带，稀疏父节点会对各子节点再判断，避免请求整片山谷。
+- 选中聚合时停止下降，未选中时遍历子树或原始页。镜头离开后不再主动降精度。保留期间仍按当前镜头的误差上限检查聚合。需要拆分时，子树继承父级剩余时间，计时不会因此重置。每个来源在逻辑选择、投影和光追中只有一份覆盖。主视图只在表示交接期间允许两套候选几何。
+- 从近处接近门槛时预热聚合。由远及近时预热下一层。覆盖边缘外还有一个 `prewarm_m` 宽的候选带，这个带也覆盖保留期间重新靠近的子节点，避免下一次合并才第一次读取聚合网格。
 - [打包场景的载入](../crates/engine-render-core/src/static_scene/archive/streaming.rs)对相同网格去重，可见请求优先于预热，失去需求时取消未完成票据。IO 工作线程读区间、验 CRC、解码，主线程在快照前发布完整网格。同步定位可以立即读取。
 - 若选中的聚合仍在读取，[静态快照](../crates/engine-render-core/src/static_scene.rs)会展开它的全部原始来源。新网格到齐后整体替换。文件校验失败返回错误，避免消费坏数据。预热页只请求资源，不参加绘制或光追。
 
@@ -158,7 +154,9 @@ cutoff   = max(aggregate_m × 2^level, error_m × focal_px / max_error_px)
 
 [GPU Scene](../crates/engine-render-core/src/gpu_scene/blocks.rs)把临时页追加到实例表尾部。目标页正常参与投影和光线查询，离场页只参与相机可见性。两个表示使用相同的静态相机重投影。相同像素的[稳定采样序号](../shaders/common.slang)落在 0 到 127，低于阈值时选父页，其余选子页。普通 Mesh、硬件簇光栅、软件光栅和体素都在写入 Vis64 前使用此规则。这保证重合表面每个像素只被一边接受。原件和简化版自身的轮廓、深度与材质差异依然需要由几何误差和历史检验控制。
 
-交接持续 150 ms，60 Hz 下第 9 帧收敛。中途反向沿原进度折返，首尾平滑减速。单帧最多推进四分之一，暂停时允许相机继续运动。全帧最多额外保留 4,096 行，另受实例表、传统批次和可见性宽槽余量限制。不足时整组保留目标覆盖，避免只画半边。`Static blocks` 报告额外实例行和跳过过渡的帧数。
+交接持续 150 ms，60 Hz 下第 9 帧收敛。中途反向沿原进度折返，首尾平滑减速。单帧最多推进四分之一，暂停时允许相机继续运动。只对可能进入画面的完整组保留重叠。额外行预算为选择行数除以 8 向上取整，限制在 4,096 至 16,384 行之间，还受实例表、普通网格批次和可见性容量制约。先保留父子页交接，余量给视野边缘的出场。超出预算时保留整组目标覆盖，避免只画半边。`Static blocks` 报告额外行和跳过过渡的帧数。
+
+用 `--record-video` 和 `--stream-report` 可把 0 起算的 `video_frame`、`pts_s`、画面亮度、`overlap_rows`、`clipped` 与选页结果逐帧对应。`hlod_switches` 是树节点状态变化数。一个节点可以对应多个模型，变化也可能发生在屏幕之外。结合[固定视角与巡游实验](afterlight.md#切换连续性)判断。
 
 [迁移前实测](measurements/hlod-handoff.csv)在 RTX 5070 上以 1280 × 720、VSM 运行 600 帧，冻结游戏与相机，关闭抖动，重放发生过的页集变化。每次正向和反向分别连续回读 32 帧，统计相邻帧 RGB 任一通道绝对差超过 8 或 22 的像素数，各列独立取峰值。旧资产可在 `15b50f0` 找到。Greenreach 第 483 帧对应的正向交接超过 8 的峰值从 2,809 降到 39，反向从 2,794 降到 31。这个实验隔离了瞬时跳变，无法证明所有运动中的镜头都无感。
 
@@ -232,22 +230,23 @@ CPU 对同一几何资源取多实例最大投影尺度。`ViewHints` 以 `BASE_
 
 1. 可见像素标记近景虚拟页，同时在 128×128 位图记录远景接收区域。近景页没有物理映射时还需读取远影。接收区测试按法线偏移、PCF 和双线性采样扩大投射体边界，保留可投向画面内的屏外物体。
 2. 簇路径对五个近层和一个远层共享一次层级遍历。根和最终入选的远景簇都检查接收位图。近景仅为脏页发任务，静态与动态分开。只有缓存命中的页仍能给几何页反馈保温。
-3. 节点遍历完成后复用 [A、B 两个队列](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs)。原来每个 8 MiB 的缓冲存 524,288 个 16 B 节点，接下来分别存近、远各 1,048,576 个 8 B 三角形簇任务。两个体素砖队列各 524,288 条。资源图沿用同一缓冲句柄，保证上一个阶段先完成。每帧槽省去两个独立的 4 MiB 队列。
-4. 初次超限时先检查共享遍历是否溢出，按受影响的组重新发起完整根切分。重试仍超限才整组放弃并报告。`--shadow-job-limit` 仅用于模拟压力。重试会降低该帧精度，`dropped` 为零时也要检查 `overflow_frames`。
-5. 普通网格走 [IndexedShadowCull](../shaders/shadow_indexed.slang)，独立按实例判断脏页与远景接收区。近景压入实例号和层号，一批一次间接绘制。此路径不占用上述簇队列。两条路径都写入统一深度结果。更多细节见[阴影模块](modules/render-shadow.md)。
+3. 近、远的三角形簇任务各占 8 B，容量各 4,194,304 项。[两个队列](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs)分别复用 32 MiB 的主视图延迟簇缓冲和 60 MiB 的未排序软件砖缓冲，共用较小者的容量上限。两个体素砖队列各 524,288 条。RDG 沿用相同资源句柄，主视图恢复与砖排序之后才允许写阴影任务。
+4. [阴影剔除](../shaders/cluster_shadow_cull.slang)先写使用和需求反馈。三角形簇投到单采样正交阴影图时，如果包围盒在一个轴上完全落在两个采样中心之间，跳过该层的入队。计算沿用近页和远级投影，增加 4 mm 和 1/16 纹素余量。此检测不用于体素、主视图或光线查询。
+5. 初次超限时先检查共享遍历是否溢出，按受影响的组重新发起完整根切分。重试仍超限才整组放弃并报告。`--shadow-job-limit` 仅用于模拟压力。重试会降低该帧精度，`dropped` 为零时也要检查 `overflow_frames`。
+6. 普通网格走 [IndexedShadowCull](../shaders/shadow_indexed.slang)，独立按实例判断脏页与远景接收区。近景压入实例号和层号，一批一次间接绘制。此路径不占用上述簇队列。两条路径都写入统一深度结果。更多细节见[阴影模块](modules/render-shadow.md)。
 
 ## 诊断顺序
 
 ```powershell
 cargo build --locked --release -p citadel-studio
 $studio = "./target/release/citadel-studio.exe"
-& $studio --scene greenreach --npcs 384 --width 1280 --height 720 --shadows vsm --benchmark 600 --stream-report target/coverage.csv
-& $studio --scene highpass --cook-cells target/highpass-cooked
-& $studio --scene target/highpass-cooked --shadows vsm --benchmark 120 --trace target/cooked.json --resource-report target/live.json
+& $studio --scene afterlight --npcs 48 --width 1920 --height 1080 --hour 20.65 --benchmark 1200 --stream-report target/coverage.csv
+& $studio --scene afterlight --cook-cells target/port-cooked
+& $studio --scene target/port-cooked --camera scenes/afterlight/cameras/cross-city.json --npcs 1150 --shadows vsm --benchmark 1200 --trace target/cooked.json --resource-report target/live.json
 cargo test --locked -p engine-world -p engine-render-core
 ```
 
-- **物体整片进出**　先看 `--stream-report` 的 `added`、`removed`、最近距离、`pending_reads` 和 `cold_aggregates`。它用同一帧视锥比较前后逻辑对象，能区分身份变化和聚合换档，无法判断像素遮挡。
+- **物体整片进出**　先看 `--stream-report` 的 `added`、`removed`、最近距离、`pending_reads` 和 `cold_aggregates`。优先核对包围球距离 `nearest_added_bound_m`、`nearest_removed_bound_m` 与 `bounds_within_320m`，大楼的枢轴可能远在几百米外。报告用同一帧视锥比较前后逻辑对象，能区分身份变化和聚合换档，无法判断像素遮挡。
 - **数量稳定但轮廓跳变**　`representation_changes` 按原始放置计数，包括两个聚合页之间的转换。`nearest_representation_m` 是最近一次变化到相机的距离。任一端有几何简化的变化另计 `simplified_changes` 与 `nearest_simplified_m`。`max_visible_error_px` 是本帧可见锚点所在简化节点的最大误差估计，取节点几何误差乘焦距再除以眼点到包围盒的最近距离。继续查 `Static blocks`、几何请求、安装和父页依赖。用 `--flicker-audit` 区分固定镜头与抖动差异。
 - **模型正常但表面发糊或阴影变化**　分别看 VT 页命中和 mip 偏置、投影体几何版本、VSM 脏页与重试，确认实际阴影后端。`--shadows auto` 在支持 MegaGeometry 的设备上可能没有 VSM 任务。
 - **退回或传送后加载了旧内容**　按 Trace 的请求号检查排队、取消、安装及丢弃。用 `late_results_cannot_replace_a_new_request`、`oversized_layer_is_invisible_and_cancel_reclaims_all_rows` 和 `cold_aggregate_falls_back_without_a_gap_and_cancels_on_retreat` 检查旧结果与隐藏行。文件压力要用打包场景复测。

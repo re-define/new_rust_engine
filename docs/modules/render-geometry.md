@@ -1,6 +1,6 @@
 # render-geometry · 可见性缓冲、两阶段裁剪与光栅
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-geometry/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/render-geometry/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -28,7 +28,7 @@ World 分别选择实体与静态表示页。主视图根据[烘焙误差](engin
 3. [簇遮挡](../../shaders/cluster_occlusion.slang)区分首轮和恢复轮。`Two-Pass Hi-Z` 的 `Pass1 Culled` 包含稍后恢复的对象。比较 `Pass2 Recovered`、相机切换和冻结镜头，避免把首轮延后数量当成最终丢失数量。
 4. 按 `Meshlet+Bricks` 区分硬件三角形、软件微三角形和体素砖。对象进入了绘制列表但着色异常时，继续查 Vis64 解码、材质桶和阴影路径。若强制完整三角形也缺失，回到源几何和包围体检查。
 
-提高内部尺寸会同时增加像素量和投影误差，可能触发更多几何细化。做消融时分别固定相机、页热度、阴影和人数，记录实际三角形与砖数。示例见[树木切换对照](scene-greenreach.md#树木切换对照)。
+提高内部尺寸会同时增加像素量和投影误差，可能触发更多几何细化。做消融时分别固定相机、页热度、阴影和人数，记录实际三角形与砖数。示例见[树木和聚合切换实验](../afterlight.md#切换连续性)。
 
 ## 调用关系与源码
 
@@ -45,10 +45,10 @@ World 分别选择实体与静态表示页。主视图根据[烘焙误差](engin
 
 [详细流程与测量](../ndag-culling.md)给出了 `--dag-hiz`、`--dag-expand`、软硬件分流阈值和 Vis64 逐像素验证的用法。
 
-用巡游基准检查 `VisibilityGeometryPass1`、恢复阶段和最终 Hi-Z 的队列与耗时。`--pcg off` 可减少林地几何，便于区分角色蒙皮和植被开销。
+用巡游基准检查 `VisibilityGeometryPass1`、恢复阶段和最终 Hi-Z 的队列与耗时。`--dag-hiz all` 与 `--dag-hiz none` 只切换 NDAG 的遮挡检查。对比普通 Mesh、三角簇和体素时分别读取对应计数。
 
 ```powershell
 cargo check --locked -p render-geometry
 cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene highpass --benchmark 120 --gpu-profile target/render-geometry.csv --gpu-overlap
+cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-geometry.csv --gpu-overlap
 ```

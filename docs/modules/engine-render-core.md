@@ -1,6 +1,6 @@
 # engine-render-core · 列式快照、渲染 ECS 与 GPU 图
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-render-core/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-render-core/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 [快照与 GPU 内存](../memory-layout.md#快照到-gpu-的两种布局) · [页面流送](../streaming.md)
 
@@ -63,7 +63,7 @@
 
 - [Vis64](../../shaders/common.slang) 直接编码使用 17 位实例号与 13 位图元号，覆盖 131,072 个实例槽。每个超过 8,192 面的实例在每个阶段预留 `ceil(三角形数 / 65536)` 个宽槽，合计上限 8,192 槽。超过上限返回错误。
 - 宽槽记录实例与段号。片元将基槽加上图元号的高位，解析时用段号和 16 位段内编号恢复完整图元。主视图的初次和恢复阶段都使用同一公式，大网格无需按段拆成多次索引绘制。
-- `peak traditional` 统计实例峰值。`greenreach_dense` 用 2,112 名 NPC 和高空森林跨过旧槽位上限。`indexed_render_blocks` 读回第 65,536 和 131,072 个零基图元后的可见性和颜色。
+- `peak traditional` 统计普通网格实例峰值。`afterlight_dense_district` 以 960×540、0 个 NPC 从高处看静态城市，让建筑和植被超过旧槽位上限。`indexed_render_blocks` 读回第 65,536 和 131,072 个零基图元后的可见性和颜色。
 
 ## GPU 编译边界
 
@@ -106,7 +106,7 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-world](engine-world.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[engine-ui](engine-ui.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[engine-ui](engine-ui.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
 
 [snapshot.rs](../../crates/engine-render-core/src/snapshot.rs) · [snapshot/columns.rs](../../crates/engine-render-core/src/snapshot/columns.rs) · [snapshot/frame_column.rs](../../crates/engine-render-core/src/snapshot/frame_column.rs) · [snapshot/extract.rs](../../crates/engine-render-core/src/snapshot/extract.rs) · [snapshot/extract/bindings.rs](../../crates/engine-render-core/src/snapshot/extract/bindings.rs) · [snapshot/extract/geometry.rs](../../crates/engine-render-core/src/snapshot/extract/geometry.rs) · [systems.rs](../../crates/engine-render-core/src/systems.rs) · [context.rs](../../crates/engine-render-core/src/context.rs) · [blackboard.rs](../../crates/engine-render-core/src/blackboard.rs) · [gpu_scene/systems.rs](../../crates/engine-render-core/src/gpu_scene/systems.rs) · [gpu_scene/instances.rs](../../crates/engine-render-core/src/gpu_scene/instances.rs) · [gpu_scene/surfaces.rs](../../crates/engine-render-core/src/gpu_scene/surfaces.rs) · [rdg.rs](../../crates/engine-render-core/src/rdg.rs) · [rdg/plan.rs](../../crates/engine-render-core/src/rdg/plan.rs) · [rdg/batches.rs](../../crates/engine-render-core/src/rdg/batches.rs) · [rdg/lower.rs](../../crates/engine-render-core/src/rdg/lower.rs) · [rdg/capture.rs](../../crates/engine-render-core/src/rdg/capture.rs) · [paging.rs](../../crates/engine-render-core/src/paging.rs) · [geometry_streaming.rs](../../crates/engine-render-core/src/geometry_streaming.rs) · [virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs) · [ray_scene.rs](../../crates/engine-render-core/src/ray_scene.rs) · [cluster_templates.rs](../../crates/engine-render-core/src/cluster_templates.rs) · [layout.rs](../../crates/engine-render-core/src/layout.rs)
 

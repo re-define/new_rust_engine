@@ -11,7 +11,7 @@ $out = Join-Path 'target' ('review-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $out | Out-Null
 git rev-parse HEAD
 & $studio --list-scenes
-& $studio --scene highpass --npcs 1 --benchmark 120
+& $studio --scene afterlight --npcs 1 --benchmark 120
 ```
 
 先保留 Git 版本和本地改动、显卡与驱动、分辨率、场景或外部分区目录、人数、阴影模式、渲染开关、缓存冷热、镜头和测量帧数。`--shadows auto` 在不同设备上可以走不同路径。对比算法时记录实际路径。
@@ -30,8 +30,8 @@ git rev-parse HEAD
 ## 核对系统图
 
 ```powershell
-& $studio --scene greenreach --npcs 384 --width 1920 --height 1080 --shadows auto --system-graphs "$out/auto" --graph-frame 12
-& $studio --scene greenreach --npcs 384 --width 1920 --height 1080 --shadows vsm --system-graphs "$out/vsm" --graph-frame 12
+& $studio --scene afterlight --npcs 48 --width 1920 --height 1080 --shadows auto --system-graphs "$out/auto" --graph-frame 12
+& $studio --scene afterlight --npcs 48 --width 1920 --height 1080 --shadows vsm --system-graphs "$out/vsm" --graph-frame 12
 $world = Get-Content "$out/auto/world.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 $render = Get-Content "$out/auto/render.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 $world.metadata.frame_index -eq $render.frame_index
@@ -52,11 +52,11 @@ $render.rhi | Select-Object index,queue,family,valid_bits,duration_ms
 先用 `--benchmark 300 --gpu-memory-report target/memory.csv` 区分三种情况。`geom_resident_bytes` 增长表示更多几何槽被使用，`local_bytes` 增长表示设备本地申请增加，`block_capacity_bytes` 增长表示分配器保留了更多块。若只看到驱动用量变化，先核对 `heap_sample_frame`。见[统计口径与核账流程](gpu-memory.md)。
 
 ```powershell
-& $studio --scene greenreach --cook-cells "$out/cells"
+& $studio --scene afterlight --cook-cells "$out/cells"
 & $studio --scene "$out/cells" --width 641 --height 359 --shadows vsm --benchmark 300 --stream-report "$out/coverage.csv" --trace "$out/timeline.json" --resource-report "$out/resources.json"
-& $studio --scene greenreach --bake-dags
+& $studio --scene afterlight --bake-dags
 cargo test --locked -p engine-world
-cargo test --locked -p citadel-studio greenreach -- --ignored --test-threads=1 --nocapture
+cargo test --release --locked -p citadel-studio afterlight_ -- --ignored --test-threads=1 --nocapture
 ```
 
 | 第一个异常信号 | 数据属于谁 | 调查方向 |
@@ -74,7 +74,7 @@ cargo test --locked -p citadel-studio greenreach -- --ignored --test-threads=1 -
 
 ## 角色与刚体
 
-用 `--scene traversal` 直接看自动翻越、攀上、滑铲、二段跳、冲刺及跨区返回。按 R 重置到手动模式，T 重新演示。批量路径可用 `--scene highpass --npcs 240`，森林和高视点可用 Greenreach。
+`--camera scenes/afterlight/cameras/courier.json --npcs 1` 跟随第一名派送机器人。`--npcs 1150` 可展开全城巡行路径。观察 `Agent sets`、活动格和可见实例计数。支撑盒用于步行检查。自动翻越、攀上等测试场的历史操作见[旧版记录](traversal.md)。
 
 1. **确认身份和就绪**。沿完整 `EntityId` 查控制器、活动集合、脚下格、支撑格和代理资产是否就绪。确认碰撞随本帧绑定进入查询。
 2. **确认轨迹**。核对行为意图、`MoverSyncState`、当前模式与移动事件。把脚底转换为胶囊中心后再比较物理目标。刚体由物理积分，Mover 负责角色脚底。
@@ -84,14 +84,14 @@ cargo test --locked -p citadel-studio greenreach -- --ignored --test-threads=1 -
 
 ```powershell
 cargo test --locked -p engine-runtime -p engine-physics -p engine-mover -p engine-uaf
-cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored --nocapture
+cargo test --release --locked -p citadel-studio afterlight_delivery_motion -- --ignored --nocapture
 ```
 
 ## 图像质量
 
 ```powershell
-& $studio --scene greenreach --npcs 384 --flicker-audit "$out/forest"
-& $studio --scene highpass --npcs 1 --particles off --shadows vsm --flicker-audit "$out/pass"
+& $studio --scene afterlight --npcs 48 --hour 20.65 --flicker-audit "$out/market"
+& $studio --scene afterlight --camera scenes/afterlight/cameras/canopy.json --hour 11.65 --particles off --shadows vsm --flicker-audit "$out/canopy"
 cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 ```
 
@@ -103,14 +103,14 @@ cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 | `--direct mega` 和 `--direct clustered` | 局部光附近闪点变化 | 光网格、光源采样和可见性。空间 GI 滤波不直接处理直接高光 |
 | `--gi gi12` 和 `--gi ibl` | 新显露区域残影变化 | GI 追踪、历史拒绝、深度和法线。两条路径的稳态亮度允许不同 |
 | 自动阴影和 VSM | 树冠影子或动态物体影子不同 | 确认自动模式选中的后端，检查光追姿态或 VSM 缓存失效 |
-| 固定一棵树，只切换 World 层 | 整个剪影改变 | 先核对两层引用的网格、风和材质，再区分簇级误差。定量方法见[单树对照](modules/scene-greenreach.md#树木切换对照) |
+| 固定视角，只改变静态聚合策略 | 整个剪影改变 | 核对来源覆盖、首选页是否已就绪、投影误差和交接行是否被裁掉。逐像素示例见[切换连续性](afterlight.md#切换连续性) |
 
 ## 性能与回归
 
 先跑一次预热，再在相同尺寸和帧数下收集三轮关闭采样的吞吐。单独采集 GPU 隔离和重叠模式。把 `$caseArgs` 换成[当前样本表](engineering-review.md)中的一组配置即可复测其他场景。
 
 ```powershell
-$caseArgs = @('--scene','greenreach','--width','1920','--height','1080','--npcs','384','--shadows','auto','--benchmark','600')
+$caseArgs = @('--scene','afterlight','--width','1920','--height','1080','--npcs','48','--hour','20.65','--shadows','auto','--benchmark','600')
 & $studio @caseArgs | Out-Null
 foreach ($round in 1..3) {
     & $studio @caseArgs *> "$out/run-$round.log"

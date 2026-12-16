@@ -10,8 +10,8 @@
 
 | 目标 | 入口 |
 | --- | --- |
-| 调整走跑分界、起跳、落地和受击 | [状态规则](../assets/motion/pose-graphs/locomotion.json) 和 [GraphPlayer](../crates/engine-uaf/src/graph.rs) |
-| 修改姿态处理顺序或增加混合分支 | [默认求值图](../assets/motion/pose-graphs/evaluation.json) 和 [图编译](../crates/engine-uaf/src/program/compiler.rs)、[任务生成及执行](../crates/engine-uaf/src/program/vm.rs) |
+| 调整走跑分界、起跳、落地和受击 | [状态规则与 GraphPlayer](../crates/engine-uaf/src/graph.rs) |
+| 修改姿态处理顺序或增加混合分支 | [默认求值图](../crates/engine-uaf/src/graph.rs) 和 [图编译](../crates/engine-uaf/src/program/compiler.rs)、[任务生成及执行](../crates/engine-uaf/src/program/vm.rs) |
 | 换动作库、设置骨骼映射和分层权重 | [MotionBank 和 SkeletonBankBinding](../crates/engine-uaf/src/motion_bank.rs) |
 | 修改 KD 树遍历、候选过滤或续播代价 | [动作检索](../crates/engine-uaf/src/motion_bank/search.rs) · [评分与后备规则](modules/engine-uaf.md#检索候选和续播) |
 | 调整动作切换与约束 | [匹配和惯性化](../crates/engine-uaf/src/traits/matching.rs)、[脚部约束和上身叠加](../crates/engine-uaf/src/traits/modifiers.rs) |
@@ -87,19 +87,18 @@ flowchart TD
 
 ## 资源与编译
 
-默认动作库位于 [assets/motion](../assets/motion/)。本仓库的 `bank.json` 声明 39 个片段、21 根骨骼和 30 Hz 采样率。它们属于当前数据，加载其他库时以其清单为准。
+当前场景的[配送动作库](../assets/afterlight/dispatch/)使用 30 Hz、15 根骨骼。`idle_01` 为 180 帧，`walk_01` 为 192 帧，都标记 `looped`。运动轨迹和挂接脚本见 [parcel.py](../scenes/afterlight/blender/parcel.py)。[测试夹具](../crates/engine-uaf/tests/support/motion.rs)另外生成包含特技动作的临时库。
 
 | 文件 | 读取方式与用途 |
 | --- | --- |
-| `bank.json`、`poses.bin` | 动作片段名称、帧范围、特征、朝向、髋部位置和局部四元数。解析后按样本索引直接访问 |
-| `search.json` | 动作匹配的 PCA 和 KD 树搜索数据。指定风格后先从对应样本范围选取候选 |
-| `character-profile.json`、`traversal/*.bin` | 帧窗口、根轨迹、障碍匹配参数和四肢接触窗。声明了 `motion` 的动作必须有同名片段。选片和运行时数据布局见[训练场](traversal.md) |
-| `pose-graphs/locomotion.json` | 11 个状态各出现一次，最后一个为 `idle`。阈值和持续时间在加载时校验 |
+| `bank.json`、`poses.bin` | 本场景提供。每帧 `28 + 4 × 骨数` 个小端 `f32`，包含特征、根朝向、髋位置及按骨序的局部四元数。15 骨时为 352 B/帧 |
+| `search.json` | 可选 PCA 和 KD 树搜索数据。配送员直接按风格驱动指定片段 |
+| `character-profile.json`、`traversal/*.bin` | 前者指定动作和片段风格。声明 `motion` 才需要相应的根轨迹与接触文件，见[动作资产](mover.md#动作资产) |
+| `pose-graphs/locomotion.json` | 可选覆盖。11 个状态各出现一次，最后为 `idle`，加载时校验阈值和持续时间 |
 | `pose-graphs/evaluation.json` | 姿态节点和有向链接。缺少此文件时用编译进引擎的默认图。存在但解析失败时报告错误 |
-| `pose-graphs/default.json`、`pose-graphs/upper-body.json` | 历史格式示例。当前 VM 读取 `evaluation.json`，不会自动导入旧文件 |
 
 加载入口是 `MotionBank::load_from_dir`。每个动作库持有一个 `AnimationGraph`。其内部共享 `EvaluationGraph`，每个角色独立持有 `GraphPlayer`、动作匹配游标、惯性化残差、脚部锁定、片段时钟、姿态缓冲和调度状态。
-
+循环片段的最后一帧与第一帧相邻。时间游标保留分数帧，姿态可跨接缝插值。根位移还须计入完整周期的累计行程，否则会在接缝处倒退。`looped` 默认关闭，单次动作仍需检查片尾余量。
 编译时先建立名称到整数索引的映射，再解析输入边和片段帧范围。允许向后引用。编译器从根开始检查环路与可达性，并为被多条边引用的子图分配缓存槽。图必须有 1 至 64 个节点。上限来自单个 `u64` 访问掩码，也限制了递归遍历深度。检查还覆盖重名、空名称、缺失输入、无效片段、非法权重、非正播放速率和多份 `foot_ik`。脚部锁定状态目前由每个角色唯一的一对脚共享。
 
 ### 节点速查
@@ -165,7 +164,7 @@ fn bind_graph(
 
 ### 播放规则和运动边界
 
-默认优先级依次为翻过、攀上、滑铲、冲刺、着地、二段跳、起跳、下落、跑、走和待机。阈值与时长以 [locomotion.json](../assets/motion/pose-graphs/locomotion.json) 为准。在上升段按当前竖直速度与起跳速度之比确定起跳到顶点的采样位置，在下降段按下落速度确定顶点到着地的采样位置。翻越使用 Mover 的归一化进度。落地时根据前一状态选择翻越或跳跃片段的落地尾段。
+默认优先级依次为翻过、攀上、滑铲、冲刺、着地、二段跳、起跳、下落、跑、走和待机。阈值与时长由[默认值](../crates/engine-uaf/src/graph.rs)或动作库里的 `locomotion.json` 决定。在上升段按当前竖直速度与起跳速度之比确定起跳到顶点的采样位置，在下降段按下落速度确定顶点到着地的采样位置。翻越使用 Mover 的归一化进度。落地时根据前一状态选择翻越或跳跃片段的落地尾段。
 
 默认的 `blend_s = 0.09` 是最短过渡时长。状态切换那一刻冻结起始姿态，按目标动作或当前走跑样本估算髋部位移 `d`。三次平滑曲线在中点的斜率是平均值的 1.5 倍，因而过渡时间取 `max(blend_s, 1.5 × d / max_blend_hip_speed_mps)`。例如从滑铲低姿抬高 0.55 m，配置 6 m/s 时用约 138 ms。两段动作自身的运动仍会叠加。省略该配置项时使用固定时长。
 
@@ -177,7 +176,7 @@ fn bind_graph(
 
 ### 调用约定
 
-场景通常通过 [set_locomotion 调用](../scenes/highpass/src/traffic.rs) 将动作库、骨架和 `TraitStack` 注册给 `SceneBuilder`。为角色创建 `UafInstance` 时传入动作库的骨骼数量。绑定目标骨架的关节数可能不同，使用 `SkeletonBankBinding::build` 预先生成映射。
+场景通常通过 [set_locomotion_for_skeleton](../scenes/afterlight/src/dispatch.rs) 将动作库、骨架和 `TraitStack` 注册给 `SceneBuilder`。为角色创建 `UafInstance` 时传入动作库的骨骼数量。绑定目标骨架的关节数可能不同，使用 `SkeletonBankBinding::build` 预先生成映射。
 
 - **引擎批处理**。准备好每个角色的 `PoseJob` 后调用 `evaluate_pose_jobs`。它已经包含状态更新、调度、姿态求值、插值和蒙皮。调用方无需另行调用 `GraphPlayer::advance`。
 - 单独运行时用 `stack.tick(&ctx, &mut instance)`。拆分调用时，每个动画更新只调用一次 `stack.update`，按需调用 `stack.evaluate`。没有新 Update 时再次 Evaluate 不推进时钟、交换姿态或重复发通知。单独调用不会自动生成蒙皮矩阵。
@@ -290,20 +289,20 @@ fn attach(bank: &mut MotionBank) -> anyhow::Result<()> {
 在仓库根目录运行以下命令。基准需要支持当前渲染后端的 Vulkan 设备和场景资产。
 
 ```powershell
-cargo test --locked -p engine-uaf -p engine-runtime -p scene-highpass
+cargo test --locked -p engine-uaf -p engine-runtime -p scene-afterlight
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --locked -p citadel-studio
 $exe = ".\target\release\citadel-studio.exe"
-& $exe --scene highpass --npcs 1 --benchmark 600 --gpu-profile target/solo.csv --gpu-overlap
-& $exe --scene highpass --npcs 36 --benchmark 600 --gpu-profile target/crowd.csv --gpu-overlap
-& $exe --scene highpass --npcs 240 --shadows vsm --benchmark 300 --gpu-profile target/dense.csv --gpu-overlap
+& $exe --scene afterlight --npcs 1 --benchmark 600 --gpu-profile target/solo.csv --gpu-overlap
+& $exe --scene afterlight --npcs 36 --benchmark 600 --gpu-profile target/crowd.csv --gpu-overlap
+& $exe --scene afterlight --npcs 240 --shadows vsm --benchmark 300 --gpu-profile target/dense.csv --gpu-overlap
 ```
 
-使用 `Animation actors` 检查进入过各个状态的不同角色数。场景规模和镜头路径都会改变实际激活数。`AgentPolicy.max_pose_hz` 可单独限制非关键姿态的频率。骨骼物理读取未混合的源姿态，驱动约束后只修改显示矩阵，上一帧的显示姿态另行保存。详见[实机回归](highpass.md)。
+使用 `Animation actors` 检查进入过各个状态的不同角色数。场景规模和镜头路径都会改变实际激活数。`AgentPolicy.max_pose_hz` 可单独限制非关键姿态的频率。骨骼物理读取未混合的源姿态，驱动约束后只修改显示矩阵，上一帧的显示姿态另行保存。详见[实机回归](afterlight.md)。
 
 ### 实机检查
 
-[Highpass 测试](../apps/citadel-studio/src/capture/tests.rs)用 36 名角色在 30 Hz 下推进 365 帧。本机这次共收到 485 次右脚、601 次左脚通知，测试检查事件帧号、角色存活、实体顺序、子帧时间、两侧均有触地及历史可用于检索。具体次数会受选片和运动路径影响。跨分区后的显示连续性见[训练场](traversal.md#角色连续性)，多角色耗时见[分轮数据](measurements/uaf-ndag.csv)。`Animation + skinning` 包含更新、采样、IK、蒙皮与发布，不能单独归因于某种 Trait。
+[配送员测试](../apps/citadel-studio/src/capture/tests/dispatch.rs)检查跟拍中的接地、转身、固定步最大位移、踝部高度与接触滑动。`Animation + skinning` 包含更新、采样、IK、蒙皮与发布，不能单独归因于某个 Trait。对比角色数时固定镜头和帧数。
 
 ### 常见问题
 

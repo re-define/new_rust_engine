@@ -2,7 +2,7 @@
 
 [内存分布](memory-layout.md) · [系统图](system-graphs.md) · [流式加载](streaming.md) · [基础设施建设顺序](infrastructure.md)
 
-一次 Highpass 巡游中，几何页有约 10.56 MiB 的有效槽，承载这些页的两个缓冲仍然占用 288 MiB。卸载一页会把槽交还给流送器，只有销毁缓冲并释放分配才会改变这一项的申请量。即使分配归零，分配器仍可能留下可供下次申请的内存块。
+潮汐港烘焙出 1,109 个根页和 2,004 个流送页，全部占槽时约 319.81 MiB。巡游时两个池合计申请 352 MiB，根页按需分组扩充。卸载一页会把槽交还给流送器，只有销毁缓冲并释放分配才会改变这一项的申请量。即使分配归零，分配器仍可能留下可供下次申请的内存块。
 
 **先看分配归属，再看驻留，最后看驱动。** RHI 统一分配、所有权、分类和回收记录。Render Core 统一采样和压力判断。几何、纹理和阴影系统各自决定要保留哪些内容。压力状态只用于诊断，不调整容量、页面安装数、缓存寿命、画质或渲染路径。
 
@@ -14,7 +14,7 @@
 cargo build --locked --release -p citadel-studio
 $studio = '.\target\release\citadel-studio.exe'
 $out = 'target/memory-lab'
-$sceneArgs = @('--scene', 'highpass', '--npcs', '240', '--width', '1280', '--height', '720')
+$sceneArgs = @('--scene', 'afterlight', '--npcs', '48', '--width', '1280', '--height', '720')
 
 & $studio @sceneArgs --shadows auto --benchmark 300 --gpu-memory-report "$out/memory.csv"
 & $studio @sceneArgs --shadows vsm --benchmark 300 --gpu-memory-report "$out/vsm.csv" --gpu-profile "$out/passes.csv" --gpu-overlap
@@ -151,7 +151,9 @@ fn create_work_buffer(device: &Arc<VulkanDevice>, bytes: u64) -> anyhow::Result<
 - 新增用途时维护 `MemoryClass` 与 `ALL` 的顺序。补充分配和释放测试。Studio 的[表格与报告](../apps/citadel-studio/src/memory_report.rs)遍历同一组用途。流送器继续单独上报槽数和有效负载。
 - 不要在每帧调用 `allocation_report()`。要临时核对一个帧包是否还占用旧资源，可以在提交后、清空前后各取一次报告，再对照时间线和 `deletions_pending`。基准里的完整清单仅在启用显存导出时检查。
 
-## 验证记录
+## 早期 GPU 账本验证记录
+
+以下为更换场景和扩大几何、纹理与照明容量前的记录。原场景可从 `15b50f0` 读取。当前配置参考 [Afterlight](afterlight.md) 和[各池布局](memory-layout.md#gpu-大块预算)。
 
 在 Windows 的 GeForce RTX 5070 上使用 1280×720、同一套资产与两帧槽。下面是开启 Vulkan 同步验证的 Release 单次运行。Highpass 正式采集 90 帧，Greenreach 60 帧。预热 10 帧。单位是 MiB，驱动预算均为 11,175 MiB，物理本地堆为 11,943 MiB。
 
@@ -161,7 +163,7 @@ fn create_work_buffer(device: &Arc<VulkanDevice>, bytes: u64) -> anyhow::Result<
 | Highpass，240 NPC，VSM | 100 | 1,403.38 | 1,399.74 | 1,728 | 211 | 1,705.15，帧 91 |
 | Greenreach，384 NPC，VSM | 70 | 1,408.65 | 1,405.01 | 1,728 | 309 | 1,705.15，帧 61 |
 
-Highpass 自动路径的 `RayTracing` 为 397.61 MiB。两条 Highpass 路径都保留约 130.36 MiB 的 `Shadow` 资源。主视图的可见性工作区约 660.96 MiB，几何页池 288 MiB。这些数字用于定位当前分配归属。自动路径没有因为本次接入移除 VSM，VSM 也没有因为测试设置 1 MiB 诊断阈值缩小池。
+Highpass 自动路径的 `RayTracing` 为 397.61 MiB。两条 Highpass 路径都保留约 130.36 MiB 的 `Shadow` 资源。主视图的可见性工作区约 660.96 MiB，几何页池 288 MiB。这些数字用于定位当时的分配归属。自动路径没有因为本次接入移除 VSM，VSM 也没有因为测试设置 1 MiB 诊断阈值缩小池。
 
 以自动路径结束后的具名清单核账，资源要求为 1,888,479,328 B，加 3,472 B 填充，得到 1,888,482,800 B 的子块占用。再加 326,109,712 B 的块内未用空间，正好是 2,214,592,512 B，即 2,112 MiB。与驱动读数仍有差异，且驱动列早于清单 9 个渲染帧。
 

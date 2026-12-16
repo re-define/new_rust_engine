@@ -1,4 +1,20 @@
-# ECS、内存与动画物理同步的复测方法
+# 复测与数据
+
+当前场景的运行步骤见 [Afterlight · 潮汐港](../afterlight.md)。使用同一台 RTX 5070，队列和吞吐测量基于 `b35c519`，其后 `460b0a9` 固定了烘焙时同权重关节和共享网格名称的顺序。各组独立运行，详见[实测与条件](../afterlight.md#高面数与-gpu-剔除)。
+
+| 记录 | 用途 |
+| --- | --- |
+| [遮挡剔除](afterlight-culling.csv) | `--dag-hiz all/none`，每进程 1,200 帧。`_M` 表示每帧平均百万个三角形 |
+| [分层遮挡](afterlight-layers.csv) | 保持路线、人数和时段不变，对六种设置各采两轮，体素砖在硬件和软件列中单独给出 |
+| [阴影对照](afterlight-shadows.csv) | 同时段同分辨率交错运行，4K 未开诊断，时间戳留空 |
+| [HLOD 固定机位](afterlight-hlod.csv) | 六处双向切换。`endpoint` 是稳定画面差异，`peak_step` 是逐帧峰值，单位为像素 |
+| [六组性能和流送](afterlight-profiles.csv) | 各队列时间、分配峰值、灯光、页池和 IO。`_end` 和 `_outstanding` 是最后一次采样值 |
+| [逐帧巡游](afterlight-film.csv) | `460b0a9` 重录，100 秒，30 FPS。`frame` 是引擎帧号，`video_frame` 从 0 起始，`pts_s` 是录像播放秒数 |
+| [类型布局](type-sizes.csv) | [探针](type-sizes.rs)测量当前 Release 构建的内联大小与对齐 |
+
+## 早期实验
+
+> 旧场景和配套资源保存在版本 `15b50f0`。涉及旧场景的命令需在对应版本运行，具体测量以各实验注明的版本为准。
 
 [架构评审与结果](../ecs-review.md) · [内存布局](../memory-layout.md) · [如何读系统图](../system-graphs.md)
 
@@ -102,7 +118,7 @@ foreach ($case in @(@('highpass','vsm',36),@('greenreach','auto',384))) {
 
 ## 实验四，核对类型尺寸
 
-[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测量 71 个公开类型。类型表已按分区与静态块重构后的 Release 版本复测，前三组保留原始基准。命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节，不含堆分配。
+[探针](type-sizes.rs)用 `size_of` 和 `align_of` 测量 72 个公开类型。类型表已按分区与静态块重构后的 Release 版本复测，前三组保留原始基准。命令见[复测类型尺寸](../memory-layout.md#复测类型尺寸)。[结果](type-sizes.csv)的 `bytes` 和 `alignment` 单位均为字节，不含堆分配。
 
 ## 实验五，平台移开后角色何时发现失去支撑
 
@@ -201,7 +217,7 @@ $studio = '.\target\release\citadel-studio.exe'
 
 ## UAF 和 NDAG 联合对照
 
-[uaf-ndag.csv](uaf-ndag.csv) 每行代表一次 Highpass 或 Greenreach 的 Release 运行。命令、算法、基线提交和各组中位数见[剔除实测](../ndag-culling.md#与改动前的实测对照)。每个场景和阴影组合下有四轮普通运行和三轮独立 GPU 计时运行。每轮执行三个版本，NPC 数和分辨率在组内固定。`variant` 列的 `before` 是原始基线 [388c7d9](https://github.com/re-define/new_rust_engine/commit/388c7d96557d880c4d65e20db4db0bd77cb0bf02)，`features` 是完成 UAF 和 NDAG 功能的 [30f5e39](https://github.com/re-define/new_rust_engine/commit/30f5e397437e90ace6f955305ba05994aafed8c3)，`after` 是本次结构清理提交。基线使用自己的动作图，后两版共用更新后的配置。
+[uaf-ndag.csv](uaf-ndag.csv) 每行代表一次 Highpass 或 Greenreach 的 Release 运行。命令、算法、基线提交和各组中位数见[剔除实测](../ndag-culling.md#旧场景的实测对照)。每个场景和阴影组合下有四轮普通运行和三轮独立 GPU 计时运行。每轮执行三个版本，NPC 数和分辨率在组内固定。`variant` 列的 `before` 是原始基线 [388c7d9](https://github.com/re-define/new_rust_engine/commit/388c7d96557d880c4d65e20db4db0bd77cb0bf02)，`features` 是完成 UAF 和 NDAG 功能的 [30f5e39](https://github.com/re-define/new_rust_engine/commit/30f5e397437e90ace6f955305ba05994aafed8c3)，`after` 是本次结构清理提交。基线使用自己的动作图，后两版共用更新后的配置。
 
 按上述顺序将三个版本编号为 1、2、3。普通运行按 123、321、213、312 的顺序运行，让每对版本各自先跑两次。独立 GPU 计时按 123、231、312 轮转。每次都是独立进程，共 63 次、29,700 个计入统计的帧。
 

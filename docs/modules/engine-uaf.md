@@ -1,6 +1,6 @@
 # engine-uaf · 动画图编译、检索与姿态执行
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-uaf/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-uaf/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 [动画入门](../animation-basics.md) · [角色作业与姿态发布](../animation-runtime.md) · [虚幻动画源码](../unreal-animation.md)
 
@@ -26,7 +26,7 @@
 1. 在 Mover 作业中只读 [AnimationGraph 的候选表](../../crates/engine-uaf/src/traversal.rs)。利用碰撞高度、厚度、进入速度和落点距离打分。候选必须先通过整段路径的胶囊预检。运行中按固定步取出位置和偏航，按三个区段匹配实际障碍。每步返回的是累计轨迹上的点，Mover 扣除已经走过的距离后再碰撞。
 2. 在姿态作业中以相同 `clip_id` 和相位取骨骼通道，并将已执行的根增量原样发布。`TraversalPose::new` 把接触目标转入显示根局部空间。插值和正向运动学之后，[FullBodyRig](../../crates/engine-uaf/src/full_body_ik.rs) 先联合调整骨盆和脊柱，再解双臂、双腿，最后统一生成蒙皮矩阵。`ContactReport` 保存右掌、左掌、右脚和左脚的权重及求解前后距离。
 
-改片段和同步窗口见[动作资产](../mover.md#动作资产)，验证手脚误差和运动轨迹见[训练场](../traversal.md)。
+改片段和同步窗口见[动作资产](../mover.md#动作资产)，验证运动轨迹见[跟拍集成测试](../../apps/citadel-studio/src/capture/tests/dispatch.rs)及[自动跨越测试](../../crates/engine-uaf/tests/traversal.rs)。
 
 ## 同一个角色的三种更新频率
 
@@ -38,7 +38,7 @@
 
 [基础频率](../../crates/engine-runtime/src/runtime.rs)按 `屏高 / tan(垂直视场角 / 2) / 距离` 估算重要性。大于 48 时允许每帧求值，大于 20 且不超过 48 时取 30 Hz，否则取 15 Hz。场景策略还可限制最高频率。选中、存在扭曲目标、离地、滑铲、冲刺或冲量大于 2 时会触发关键路径。切换片段和命中事件还可能打断原定间隔。
 
-例如 384 名角色在 Greenreach 的 1080p 巡游中平均只有 132.3 次图求值。不要用这个数推算可见实例数或硬件光追的蒙皮量。先比较 `Agent sets` 和 `UAF`，再读 `UAF VM` 的任务数、采样数、缓存命中和混合深度。对照 `cadence_preserves_elapsed_time_and_interrupts_without_lag` 检查降频后的时间推进，改图时用 `shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack` 验证共享分支。
+例如 Afterlight 可通过 `--npcs 1150` 分配全城路线，求值预算只消耗在本帧需要姿态的实体上。可见网格数、图求值次数和光追蒙皮量分属三个指标。先比较 `Agent sets` 和 `UAF`，再读 `UAF VM` 的任务数、采样数、缓存命中和混合深度。对照 `cadence_preserves_elapsed_time_and_interrupts_without_lag` 检查降频后的时间推进，改图时用 `shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack` 验证共享分支。
 
 ## 检索候选和续播
 
@@ -53,7 +53,7 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)（仅测试） |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md) |
 
 [graph.rs](../../crates/engine-uaf/src/graph.rs) · [program.rs](../../crates/engine-uaf/src/program.rs) · [motion_bank.rs](../../crates/engine-uaf/src/motion_bank.rs) · [traits.rs](../../crates/engine-uaf/src/traits.rs) · [warping.rs](../../crates/engine-uaf/src/warping.rs)
 

@@ -1,5 +1,7 @@
 # Highpass 实测 · World 与 ECS 重构前后
 
+> 历史记录。旧场景和配套资源保存在版本 `15b50f0`。涉及旧场景的命令需在对应版本运行，具体测量以各实验注明的版本为准。当前场景与复现步骤见 [Afterlight · 潮汐港](afterlight.md)。
+
 > 本页保留双 ECS 重构前的验证记录。当前架构见[系统图](system-graphs.md)，最新测量及适用范围见[双 ECS 对照](dual-ecs-benchmark.md)。
 
 [场景验收](highpass.md) · [运行原理](world-ecs.md) · [30 次测量明细 CSV](highpass-p03.csv)

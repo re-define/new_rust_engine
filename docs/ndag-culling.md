@@ -78,7 +78,7 @@ flowchart TD
 - [布局常量](../crates/engine-render-core/src/layout.rs)由 [build.rs](../crates/engine-render-core/build.rs) 写入 Slang 头。间接命令和统计字段使用 `cluster_args` 的 212 个 `u32`（848 字节）。`GpuFeedbackPacket` 另占 128 字节，保留首次阴影需求、实际任务数和重试状态。两者分别做[字段边界和重叠检查](../crates/engine-render-core/src/gpu_scene/traversal/tests.rs)。
 - [BvhPass::levels](../crates/engine-render-core/src/gpu_scene/traversal.rs) 为主视图、恢复、阴影各保留 8 组层级参数，后续不清零前面需要回读的计数。主视图和阴影从 A 读，下一层从 B 读。恢复先读延后队列，再从 A 开始交替。末层不写下一层，深度不在 1 到 8 之间时在记录命令前报错。
 - [每帧槽](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) 复用两个节点缓冲和一个延后节点缓冲，每个可容纳 524,288 条记录。两个候选缓冲各容纳 2,097,152 个范围。主视图写入超过物理容量时停止写入超出部分并增加 `overflow`，目前没有主视图整帧重试。压测出现非零值时不能把该帧的速度当成完整绘制的速度。
-- 阴影共享遍历结束后，两块节点队列改存近、远三角形簇，每块可容纳 1,048,576 个 8 B 任务。最终远景簇按带偏移余量的接收区复查。普通网格的 `IndexedShadowCull` 同样检查接收区，使用自己的间接列表。详见[阴影模块](modules/render-shadow.md)。
+- 两遍主视图的硬件和软件三角形列表各可写 2,097,152 个 8 B 簇任务。阴影阶段改用主视图的延迟簇、未排序软件砖工作区，分别容纳 4,194,304 个近、远三角形簇。最终远景簇按接收区复查。三角形簇如果在正交投影下确定覆盖不到纹素中心，保留几何需求并跳过光栅入队。普通网格的 `IndexedShadowCull` 使用自己的间接列表。详见[阴影模块](modules/render-shadow.md)。
 - `projectSphereScreenExtent` 根据投影矩阵给出整个球的像素直径上界及球内子物体的投影倍率上界。近裁平面相交、超预算和带镂空测试的三角形走硬件。其余三角形簇默认 16 像素以内可进软件光栅。体素按变形后单砖的保守尺寸判断，默认阈值 14 像素。两条路径都写 Vis64。阈值影响执行路径，几何细节仍由投影误差决定。
 
 ## 阴影如何共享遍历
@@ -109,16 +109,16 @@ flowchart TD
 ```powershell
 cargo build --release --locked -p citadel-studio
 $studio = '.\target\release\citadel-studio.exe'
-$scene = @('--scene','highpass','--width','1280','--height','720','--npcs','240','--shadows','vsm')
+$scene = @('--scene','afterlight','--width','1920','--height','1080','--npcs','48','--shadows','vsm','--hour','15.6')
 & $studio @scene --benchmark 600
-& $studio @scene --benchmark 300 --gpu-profile target/highpass-cull.csv
+& $studio @scene --benchmark 300 --gpu-profile target/afterlight-cull.csv
 & $studio @scene --benchmark 300 --dag-flat --dag-hiz none --dag-expand 0
 & $studio @scene --benchmark 300 --dag-hiz instance --dag-expand 256
 & $studio @scene --benchmark 300 --sw-triangle-px 0 --sw-brick-px 0
 & $studio @scene --benchmark 60 --shadow-job-limit 1
-& $studio @scene --system-graphs target/highpass-graphs --graph-frame 12
-cargo test --locked -p citadel-studio ndag_ -- --ignored --test-threads=1 --nocapture
-cargo test --locked -p citadel-studio vsm_ -- --ignored --test-threads=1 --nocapture
+& $studio @scene --system-graphs target/afterlight-graphs --graph-frame 12
+cargo test --release --locked -p citadel-studio ndag_ -- --ignored --test-threads=1 --nocapture
+cargo test --release --locked -p citadel-studio vsm_ -- --ignored --test-threads=1 --nocapture
 ```
 
 | 现象 | 对照办法 |
@@ -132,7 +132,13 @@ cargo test --locked -p citadel-studio vsm_ -- --ignored --test-threads=1 --nocap
 
 [实机回归](../apps/citadel-studio/src/capture/tests/ndag.rs)同步读取 641×359 的 Vis64，逐像素比较高 32 位反向 Z。三个固定机位分别对照单层无时间遮挡、双层和默认策略。另有二十个连续移动位置、撤除遮挡墙的第一帧和混合权重蒙皮，合计 28 对画面。全部深度值与覆盖一致。遮挡墙用例中 96 个物体都被延后，其中 64 个命中子组遮挡，撤墙首帧 96 个都恢复。蒙皮用例把关节移到视野外，整球带权重时无可见像素，半球保留原位时仍有可见像素。帧槽计数通常等两个提交后才返回，图像是同步读回。测试还核对固定机位的远景阴影簇数。它不比较 Vis64 低位索引、颜色或每个阴影像素，也不证明所有输入都不会出错。
 
-## 与改动前的实测对照
+## 从高密度场景判断剔除收益
+
+先对比同一条路线的 `--dag-hiz all` 与 `--dag-hiz none`，再分别排查实例、节点与簇。`GPU candidates` 是当前驻留、聚合和角色显示范围决策后的源面数。`Main submitted` 统计硬件与软件三角形任务对应的面数，另列普通网格。体素砖不换算成三角形。二者的差还包括视锥、细节选择、不可见实例等多种因素。隔离变量的方法和逐轮数据见 [Afterlight](afterlight.md)。
+
+## 旧场景的实测对照
+
+下列为早期版本，`15b50f0` 保留替换前的场景与源资产。
 
 Windows，Ryzen 7 9700X、RTX 5070、Rust 1.92.0，Release，1280×720 离屏巡游，几何缓存已预热。测量覆盖原始基线 `388c7d9`、功能版 `30f5e39` 和本次清理后的版本，每次先预热 10 帧。三版按轮次改变出场顺序。[63 次运行的分轮数据](measurements/uaf-ndag.csv)共 29,700 个测量帧。[复测方法](measurements/README.md#uaf-和-ndag-联合对照)说明命令、版本和轮次。
 
@@ -189,4 +195,4 @@ Windows，Ryzen 7 9700X、RTX 5070、Rust 1.92.0，Release，1280×720 离屏巡
 | Greenreach VSM · 384 人 | 0.0348 | 0.0010 | 0.0181 |
 | Traversal 自动 · 24 人 | 0.0234 | 0.0201 | 0.0210 |
 
-这组测量只检查清理是否引入明显的整体色差。局部像素仍有变化，不能由均值判断某个骨骼是否抖动。针对角色和遮挡的验证分别见[训练场连续性测试](traversal.md#角色连续性)与上文的原始深度对照。
+这组测量只检查清理是否引入明显的整体色差。局部像素仍有变化，不能由均值判断某个骨骼是否抖动。针对角色和遮挡的验证分别见[邮差步态验证](modules/scene-afterlight.md#可复现检查)与上文的原始深度对照。

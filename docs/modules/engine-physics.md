@@ -1,6 +1,6 @@
 # engine-physics · 同步场景查询与异步刚体世界
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-physics/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-physics/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 [从刚体开始](../physics-basics.md) · [本引擎的求解与查询](../physics.md) · [虚幻 Chaos 源码](../unreal-physics.md)
 
@@ -48,14 +48,14 @@
 
 ```powershell
 cargo test --locked -p engine-physics
-cargo test --locked -p citadel-studio traversal_streams -- --ignored --nocapture
+cargo test --release --locked -p citadel-studio afterlight_delivery_motion -- --ignored --nocapture
 ```
 
-[查询单测](../../crates/engine-physics/src/query/tests.rs) 会让后端停在一次求解内，验证查询和编辑仍可进行。第二条需要 Vulkan，覆盖[训练场](../traversal.md)中的碰撞驻留、骨骼锚点、区块卸载与重新激活。
+[查询单测](../../crates/engine-physics/src/query/tests.rs)让后端停在一次求解内，验证查询和编辑仍可进行。第二条需要 Vulkan。检查配送员脚下的静态查询地面、接地帧数以及姿态和位移的一致性。装饰物没有自动生成可碰撞的物理壳体。
 
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md) |
-| 上层使用者 | [engine-mover](engine-mover.md)、[engine-runtime](engine-runtime.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md)、[engine-uaf](engine-uaf.md)（仅测试）、[citadel-studio](citadel-studio.md)（仅测试） |
+| 上层使用者 | [engine-mover](engine-mover.md)、[engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md)、[engine-uaf](engine-uaf.md)（仅测试） |

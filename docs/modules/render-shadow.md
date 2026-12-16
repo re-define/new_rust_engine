@@ -1,10 +1,16 @@
 # render-shadow · 方向光可见性、VSM 与簇光追
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-shadow/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/render-shadow/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
 `RayShadows` 和 `Vsm` 两组系统读取主投影光、相机、表面深度、法线和几何表。输出统一的方向光可见性掩码。实际后端受 `--shadows` 和设备能力共同决定。
+
+## 阴影方向和天空
+
+[ShadowView](../../crates/engine-render-core/src/snapshot/shadow.rs)读当前投影方向光的反向射线向量，生成朝向光源的正交基。世界格位置和相机在光平面上的投影先用 `f64` 取整，再转成相机相对坐标。远级、五层 VSM、体积雾与方向光阴影射线在日出前后也共用同一方向，主光索引来自不可变渲染快照。
+
+[方向光射线](../../shaders/ray_shadow.slang)读取法线和材质类别。自发光材质直接显示自身颜色。单面 PBR、水和地面朝背光面时，直接光函数的方向项为零，可以省掉该像素的阴影射线。叶片有透射，卡通材质的分段着色也需要能见度，二者保留。这个优化利用当前直接光以方向光中心计算 BRDF、只对可见性抖动的约定。替换材料模型时需一起核对。
 
 ## 执行顺序
 
@@ -53,7 +59,9 @@
 
 ## 排查和验证
 
-[帧槽](../../crates/engine-render-core/src/gpu_scene/frame_buffers.rs)在最后一级节点遍历后，把 A、B 各 8 MiB 交给近、远三角形队列。每条 8 B，每队 1,048,576 条。两个体素砖队列每条 16 B，各 524,288 条。复用同一图资源，双帧槽共省去 16 MiB 独立缓冲。[共享布局](../../shaders/common.slang) 的第一个字存 17 位实例号和 15 位装配槽加一。第二个字存根页标志、28 位页与簇索引和 3 位层级。`GpuSceneCache` 在编译期核对上限。
+[帧槽](../../crates/engine-render-core/src/gpu_scene/frame_buffers.rs)在主视图恢复和体素排序后，复用 32 MiB 的 `cluster_deferred_buf` 与 60 MiB 的 `brick_soft_unsorted_buf`。近、远三角形队列各保留 4,194,304 个 8 B 任务。两个体素砖队列每条 16 B，各 524,288 条。原资源句柄参与图编译，写入前等待上个读者。[共享布局](../../shaders/common.slang)第一个字存 17 位实例号和 15 位装配槽加一。第二个字存根页标志、28 位页与簇索引和 3 位层级。`GpuSceneCache` 在编译期核对上限。
+
+[正交采样检测](../../shaders/shadow_views.slang)将簇中心和包围半径投影到近页或远级纹素坐标。在两个方向上都必须有可能覆盖到某个纹素中心，才会生成三角形光栅任务。半径加 4 mm 和 1/16 纹素作为余量，接触余量就保留。它只适用于当前单采样布局，不干扰几何页反馈、误差选择和体素投影。若改用多重采样或保守光栅，需要重算覆盖判据。
 
 排查先记录实际后端。光追模式下 VSM 计数为零可能正常。VSM 下检查 requests、dirty、pool、peaks、dropped 和 overflow_frames，区分页池压力与工作列表越界。
 
@@ -62,5 +70,5 @@
 ```powershell
 cargo check --locked -p render-shadow
 cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene highpass --benchmark 120 --gpu-profile target/render-shadow.csv --gpu-overlap
+cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-shadow.csv --gpu-overlap
 ```

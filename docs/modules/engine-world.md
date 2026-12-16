@@ -1,6 +1,6 @@
 # engine-world · 世界分区、分页组件与系统调度
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-world/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-world/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 [分区流送与迁移](../streaming.md) · [空间行与组件页布局](../memory-layout.md) · [调度评审](../ecs-review.md)
 
@@ -60,7 +60,7 @@ World 在游戏线程管理空间块、注册表、挂接关系和可选组件�
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-jobs](engine-jobs.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)（仅测试）、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md) |
 
 [world.rs](../../crates/engine-world/src/world.rs) · [world/registry.rs](../../crates/engine-world/src/world/registry.rs) · [world/partition.rs](../../crates/engine-world/src/world/partition.rs) · [world/partition/build.rs](../../crates/engine-world/src/world/partition/build.rs) · [streaming.rs](../../crates/engine-world/src/streaming.rs) · [block_soa.rs](../../crates/engine-world/src/block_soa.rs) · [ecs.rs](../../crates/engine-world/src/ecs.rs) · [ecs/archetype.rs](../../crates/engine-world/src/ecs/archetype.rs) · [ecs/pages.rs](../../crates/engine-world/src/ecs/pages.rs) · [ecs/presentation.rs](../../crates/engine-world/src/ecs/presentation.rs) · [ecs/schedule.rs](../../crates/engine-world/src/ecs/schedule.rs) · [ecs/select.rs](../../crates/engine-world/src/ecs/select.rs) · [world/spatial.rs](../../crates/engine-world/src/world/spatial.rs) · [ecs/bundle.rs](../../crates/engine-world/src/ecs/bundle.rs) · [ecs/changes.rs](../../crates/engine-world/src/ecs/changes.rs) · [scene_graph.rs](../../crates/engine-world/src/scene_graph.rs) · [light.rs](../../crates/engine-world/src/light.rs)
 
@@ -68,7 +68,7 @@ World 在游戏线程管理空间块、注册表、挂接关系和可选组件�
 
 实体代次、块索引、原型表索引、分区票号各自处理不同的复用风险。移除组件会改写行顺序。跨帧引用只保留完整 ID。异步路径对构建行数设硬上限，时间为软目标。超大分区分批构建，最终可见性与碰撞状态统一切换。
 
-先运行 `cargo test --locked -p engine-world`，覆盖分块资源依赖、环检测、批量迁移和超出移除历史的游标。检查 `indexed_candidates_match_full_scan`、`archetypes_move_noncopy_rows`、`concurrent_shared_readers` 三组测试。另用 Highpass 观察重复进入同一路段是否产生重复角色和悬空碰撞体。
+先运行 `cargo test --locked -p engine-world`，覆盖分块资源依赖、环检测、批量迁移和超出移除历史的游标。检查 `indexed_candidates_match_full_scan`、`archetypes_move_noncopy_rows`、`concurrent_shared_readers` 三组测试。另用 `afterlight_cooked_cells_retire_and_recreate_the_same_street_lights` 验证重复进入路段时灯光实体的回收和重建。
 
 ```powershell
 cargo test --locked -p engine-world

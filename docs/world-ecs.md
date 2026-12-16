@@ -1,6 +1,6 @@
 # World ECS、流式驻留与快照
 
-[双系统图](system-graphs.md) · [场景包与分区格式](scenes.md) · [渲染 ECS](rendering.md) · [Highpass 实测](dual-ecs-benchmark.md)
+[双系统图](system-graphs.md) · [场景包与分区格式](scenes.md) · [渲染 ECS](rendering.md) · [当前实测](afterlight.md)
 
 [架构评审](ecs-review.md)对照两种作业调度和命令提交时机。驻留和布局可分别查看[流式加载](streaming.md)与[内存分布](memory-layout.md)。
 
@@ -8,7 +8,7 @@
 
 ## 从一次换区理解内存布局
 
-穿过 Highpass 的拱门时，树干和树冠由独立表示树选页，GPU 按视图选择几何簇。路面碰撞和互动实体按 World 格加载，角色跨格时可以保留控制器和动画状态。空间索引和组件列通过带代次的实体句柄连接。没有玩法身份的视觉行直接走[静态块](streaming.md)。
+穿过潮汐港的主街时，树干和树冠由表示树选页，GPU 按视图选择几何簇。街灯随 World 格加载。配送员的控制器和动画状态随路线保留，活动域决定每帧的工作量。空间索引和组件列通过带代次的实体句柄连接。
 
 | 所有者 | 数据和职责 |
 | --- | --- |
@@ -105,7 +105,7 @@ cargo test --locked -p engine-world -p engine-runtime -p engine-render-core
 cargo run --release --locked -p engine-world --example partition_bench -- 1000000 4 wcell
 cargo run --release --locked -p engine-world --example partition_bench -- 1000000 4 wcell mesh
 cargo run --release --locked -p engine-world --example partition_bench -- 8192 4 wcell linked
-cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored --nocapture
+cargo test --release --locked -p citadel-studio afterlight_cooked_cells -- --ignored --nocapture
 ```
 
-分区探针对 16 个单元检查行预算和完整发布。默认测试空间行，`mesh` 增加网格、材质、色调、可见性、阴影及簇策略，`linked` 再挂到同一个常驻父节点。后两者分别验证完整发布和卸载。这些测试只测 CPU，模型和材质使用共享的测试 ID。带真实资产的测量见[Highpass 对照](dual-ecs-benchmark.md)。
+分区探针对 16 个单元检查行预算和完整发布。默认测试空间行，`mesh` 增加网格、材质、色调、可见性、阴影及簇策略，`linked` 再挂到同一个常驻父节点。后两者分别验证完整发布和卸载。这些测试只测 CPU，模型和材质使用共享的测试 ID。带真实资产的测量见[Afterlight 对照](afterlight.md)。

@@ -1,6 +1,6 @@
 # NPC 移动、物理与动画图
 
-[训练场与录像](traversal.md) · [物理与查询](physics.md) · [动画运行时](animation-runtime.md) · [World ECS](world-ecs.md)
+[配送员与场景](modules/scene-afterlight.md) · [物理与查询](physics.md) · [动画运行时](animation-runtime.md) · [World ECS](world-ecs.md)
 
 从角色脚下看，翻过栏杆和翻上平台最重要的区别是**最后要站在哪里**。栏杆后面的地面必须可达，平台上则要有容纳脚掌和整个胶囊的空间。先从碰撞确定这个目标，再让动作去匹配它。
 
@@ -8,7 +8,7 @@
 
 | 数据 | 负责写入 | 读取者 |
 | --- | --- | --- |
-| 方向、跑步、跳跃、滑铲、冲刺、是否自动翻越 | 场景的 [AgentBehavior](../scenes/traversal/src/pilot.rs) | [NpcMover](../crates/engine-runtime/src/runtime/movement.rs) |
+| 方向、跑步、跳跃、滑铲、冲刺、是否自动翻越 | 场景的 `AgentBehavior`，见[配送路线](../scenes/afterlight/src/dispatch.rs) | [NpcMover](../crates/engine-runtime/src/runtime/movement.rs) |
 | 形状、运动学目标和已完成的刚体位姿 | [同步查询系统](../crates/engine-runtime/src/runtime/physics.rs) | 区域行为、Mover、镜头 |
 | 障碍测量、移动模式、脚底位置、姿态方向和移动事件 | [MoverComponent](../crates/engine-mover/src/mover.rs) | 碰撞胶囊、动画反馈、显示插值 |
 | 候选片段和根轨迹 | [AnimationGraph](../crates/engine-uaf/src/traversal.rs)，加载后只读 | Mover 的固定步作业 |
@@ -56,7 +56,7 @@ flowchart TD
 | 攀上 Mantle | 厚度 ≥ `3r + 0.08` | 从前缘向内 `2r + 0.08` 的顶面 |
 | 过渡区、无落点、手脚支撑不足 | 默认半径下厚度在 0.68 和 0.98 m 之间，或任一必要检查失败 | 保持正常碰撞。可改为跳跃或绕行 |
 
-例如训练场第一道栏杆实测厚 0.460 m，落点在前缘之后约 1.76 m。随后平台实测厚 3.596 m，落点只深入台面 0.68 m。即使两者使用同一种材质，结果也相同。
+[窄栏杆与平台测试](../crates/engine-uaf/tests/traversal.rs)分别检查翻过后能落地、宽平台能在台面站稳。更换视觉材质不会改变查询到的碰撞几何。
 
 ### 2. 选择最匹配且能完成的动作
 
@@ -89,21 +89,19 @@ depth_scale = 0.22 m（翻过）或 1.5 m（攀上）
 
 ## 动作资产
 
-[角色配置](../assets/motion/character-profile.json) 中 `flight` 指定片段帧窗口，`motion` 指定类型、标定几何、速度、倍率、两个同步点和四个接触窗口。每个窗口按“开始淡入、完全接触、开始释放、结束淡出”排列，`null` 表示不锁定。当前 Vault 只用右掌和右脚，Mantle 用双手和双脚。
+[测试角色配置](../crates/engine-uaf/tests/support/motion.rs)中 `flight` 指定片段窗口，`motion` 指定类型、标定几何、速度、倍率、两个同步点和四个接触窗口。每个窗口按开始淡入、完全接触、开始释放、结束淡出排列，`null` 表示不锁定。
 
 - 有 `motion` 的片段按小端 `f32` 存储。每帧依次为根轨迹 `[横向, 高度, 前进, 偏航弧度]`、原地姿态的四个标量和各骨局部四元数。字节步长为 `16 × (骨数 + 2)`。其他片段少第一组，步长为 `16 × (骨数 + 1)`。
 - [加载器](../crates/engine-uaf/src/graph.rs) 校验帧大小、有限值、四元数和起落窗口。声明 `motion` 必须提供同名文件。同步点须严格递增，接触窗口有序，每段都须向前推进，动作时长限 0.1～4 秒。
-- [离线脚本](../assets/motion/source/bake_actions.py) 从已有 Kimodo 翻越、下蹲和跑步片段以及编排的关键姿态烘焙动作。翻过保留原始前进节奏并加入抬升，快版另调收腿和倾身。攀上以支撑、抬腿和站立关键姿态配合腿部求解。滑铲和冲刺也各自有独立姿态。运行时直接读烘焙结果，无需 Python 或动作生成服务。
+- 当前[配送员资产](../assets/afterlight/dispatch/bank.json)由 [Blender 工具](../scenes/afterlight/blender/parcel.py)生成待机和行走循环。自动跨越属于可选动作。测试通过现场生成的临时库覆盖窄障碍、宽平台、滑铲和着陆，不需要旧场景。
 
 ```powershell
-# 仅重烘焙时需要 Python、NumPy 和 SciPy
-python assets/motion/source/bake_actions.py
 cargo test --locked -p engine-uaf --test traversal
 ```
 
 ## 动画图
 
-[优先级表](../assets/motion/pose-graphs/locomotion.json) 按 Vault、Mantle、Slide、Dash、Land、DoubleJump、Jump、Fall、Run、Walk、Idle 的顺序选择。翻过接原片段落地尾段，攀上站稳后回到地面移动。受击作为独立层叠加。选择状态在降频判断之前，离地、滑铲、冲刺和关键反馈会要求及时采样。图程序和骨骼频率见 [UAF](uaf.md)。
+[默认优先级](../crates/engine-uaf/src/graph.rs) 按 Vault、Mantle、Slide、Dash、Land、DoubleJump、Jump、Fall、Run、Walk、Idle 的顺序选择。翻过接原片段落地尾段，攀上站稳后回到地面移动。受击作为独立层叠加。选择状态在降频判断之前，离地、滑铲、冲刺和关键反馈会要求及时采样。图程序和骨骼频率见 [UAF](uaf.md)。
 
 滑铲把胶囊高度降到 1.00 m。0.75 秒后先向上扫新增的空间，仍被压住时保持低姿并允许转向。冲刺是分层移动，也经过普通碰撞。零步输入边沿会保存到下一固定步，低帧率下同一输入不会在每个子步重复触发。
 
@@ -111,16 +109,15 @@ cargo test --locked -p engine-uaf --test traversal
 
 ```powershell
 cargo test --locked -p engine-mover -p engine-uaf -p engine-runtime
-cargo test --locked -p citadel-studio traversal_ -- --ignored --test-threads=1 --nocapture
-cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored --nocapture
+cargo test --release --locked -p citadel-studio afterlight_delivery_motion -- --ignored --nocapture
 ```
 
-[CPU 回归](../crates/engine-uaf/tests/traversal.rs) 覆盖不同刷新率、复合碰撞、拼接平台、头顶遮挡、支撑撤销和中途插入的障碍。后两条需要 Vulkan。训练场检查实际动作、手脚和分区，Highpass 还检查多角色、骨骼关节和销毁。
+[CPU 回归](../crates/engine-uaf/tests/traversal.rs)覆盖不同刷新率、复合碰撞、拼接平台、头顶遮挡、支撑撤销和中途插入的障碍。第二条需要 Vulkan，检查机器人实际位移、转身及踝部高度。
 
-## 运行 Highpass
+## 在街道跟拍配送员
 
 ```powershell
-cargo run --locked --release -p citadel-studio -- --scene highpass --npcs 36
+cargo run --locked --release -p citadel-studio -- --scene afterlight --npcs 48 --camera scenes/afterlight/cameras/courier.json --record-video target/dispatch.mp4 --seconds 7 --fps 30
 ```
 
-需要逐个观察动作时可切到[单人训练场](traversal.md)。[活动域](streaming.md#p2四个模拟域)分别决定角色是否移动、是否接受 AI 控制、是否有物理胶囊和是否求值动画。Mover 还要等待[脚下与支撑格就绪](physics.md)。
+[活动域](streaming.md#p2四个模拟域)分别决定角色是否移动、是否接受 AI 控制、是否有物理胶囊和是否求值动画。Mover 还要等待[脚下与支撑格就绪](physics.md)。在 `afterlight_delivery_motion` 中对照意图、固定步提交量和最终可见姿态。

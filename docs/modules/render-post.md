@@ -1,6 +1,6 @@
 # render-post · 时间抗锯齿、曝光与输出映射
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-post/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/render-post/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -48,5 +48,5 @@
 ```powershell
 cargo check --locked -p render-post
 cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene highpass --benchmark 120 --gpu-profile target/render-post.csv --gpu-overlap
+cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-post.csv --gpu-overlap
 ```

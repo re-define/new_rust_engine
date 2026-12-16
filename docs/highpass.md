@@ -1,12 +1,14 @@
 # Highpass 实机验证报告
 
+> 历史记录。旧场景和配套资源保存在版本 `15b50f0`。涉及旧场景的命令需在对应版本运行，具体测量以各实验注明的版本为准。当前场景与复现步骤见 [Afterlight · 潮汐港](afterlight.md)。
+
 > 本页保留双 ECS 重构前的验证记录。当前实现见[系统图](system-graphs.md)与[世界分区](streaming.md)。性能数据按版本分为[双 ECS 对照](dual-ecs-benchmark.md)、[早期实测](engineering-review.md)和[本次重构验证](partition-validation.md)。
 
-[首页](../README.md) · [场景代码](../scenes/highpass/src/lib.rs) · [模块运行手册](modules.md) · [分区与 ECS](world-ecs.md)
+[首页](../README.md) · 场景代码（`15b50f0:scenes/highpass/src/lib.rs`） · [模块运行手册](modules.md) · [分区与 ECS](world-ecs.md)
 
 ## 测试范围
 
-2026 年 12 月 13 日，在 Windows、NVIDIA GeForce RTX 5070 上测试。工作区只注册 [Highpass](../scenes/highpass/scene.json)。资产库中的原始文件和许可说明继续保留，详见[来源清单](../assets/README.md)。本报告使用仓库内现有的松树、岩石、石拱门、木箱、地表贴图及 Kimodo 动作。角色沿用改名整理后的 21 关节分段人偶。
+2026 年 12 月 13 日，在 Windows、NVIDIA GeForce RTX 5070 上测试。工作区只注册 Highpass（`15b50f0:scenes/highpass/scene.json`）。资产库中的原始文件和许可说明继续保留，详见[来源清单](../assets/README.md)。本报告使用仓库内现有的松树、岩石、石拱门、木箱、地表贴图及 Kimodo 动作。角色沿用改名整理后的 21 关节分段人偶。
 
 场景在游戏线程生成 10×24 个内存蓝图。分区边长 32 米，活动、细节和代理半径分别为 85、136、240 米。退出迟滞为 7 米。每帧目标最多提交 16 次状态变化和 768 个实体。异步构建严格限制每帧行数，时间预算仍是软目标。巡路角色保留完整句柄和行为状态，离开活动范围时暂停模拟。
 
@@ -50,7 +52,7 @@ Auto 在本机启用了 Mega Geometry 路径。扩大活动范围一组使用临
 
 ## 拱顶缺口的定位过程
 
-使用 [corinthian_arch.clod](../assets/citadel/corinthian_arch.clod) 核对原始数据。文件校验通过，LOD0 含 21512 个三角形，拱圈两侧各 144 个三角形。截取模型空间 Y 等于 8.6 与 9.1 的水平线，两侧均连续覆盖中心。单侧拱圈用了 288 个顶点索引，对应 146 个不同位置。相邻窄条沿接缝复制了顶点。
+使用 corinthian_arch.clod（`15b50f0:assets/citadel/corinthian_arch.clod`） 核对原始数据。文件校验通过，LOD0 含 21512 个三角形，拱圈两侧各 144 个三角形。截取模型空间 Y 等于 8.6 与 9.1 的水平线，两侧均连续覆盖中心。单侧拱圈用了 288 个顶点索引，对应 146 个不同位置。相邻窄条沿接缝复制了顶点。
 
 旧的几何简化只强制保护跨簇组共享的顶点，开边代价乘以 4。共面折叠的点到面误差接近零，导致一个窄条里的两个三角形被折成一个或全部消失。用 24 块各自独立的矩形重现，旧逻辑从 48 个三角形削到 24 个。
 

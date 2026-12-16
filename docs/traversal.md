@@ -1,6 +1,8 @@
 # Traversal · Switchyard 动作与流送训练场
 
-[首页](../README.md) · [播放全程录像](media/switchyard.mp4) · [动作链路](mover.md) · [查询与模拟](animation-physics-sync.md) · [场景源码](../scenes/traversal/)
+> 历史记录。旧场景和配套资源保存在版本 `15b50f0`。涉及旧场景的命令需在对应版本运行，具体测量以各实验注明的版本为准。当前场景与复现步骤见 [Afterlight · 潮汐港](afterlight.md)。
+
+[首页](../README.md) · [播放全程录像](media/switchyard.mp4) · [动作链路](mover.md) · [查询与模拟](animation-physics-sync.md) · 场景源码（`15b50f0:scenes/traversal`）
 
 从起点沿主跑道前进约 98 m，绕开挡墙进入室外段，最后从侧道跑回。用同一个角色可以观察自动翻过、翻上平台、滑铲、二段跳、冲刺和跨分区重载。
 
@@ -32,7 +34,7 @@ $studio = ".\target\release\citadel-studio.exe"
 
 如果用自由相机把镜头拉远，仍由受控角色决定训练场的流送中心。先切回跟拍再操控角色。其他场景未注册 `SceneControls` 时保留原有的自由相机和巡游方式。
 
-跟拍时，[TraversalCamera](../scenes/traversal/src/view.rs) 在 `LateTransform` 用 `MoverComponent::display_pose(alpha)` 取得和渲染角色相同的脚底位置。Studio 打开 `use_scene_camera` 后，[快照提取](../crates/engine-runtime/src/runtime/frame.rs) 会在计算视图矩阵和运动向量历史前读回本帧镜头。自由相机、切回跟拍的过渡以及外部指定镜头保留调用者给定的视角。流送预测单独比较连续两帧的早期输入，避免用不同阶段的镜头估算速度。
+跟拍时，TraversalCamera（`15b50f0:scenes/traversal/src/view.rs`） 在 `LateTransform` 用 `MoverComponent::display_pose(alpha)` 取得和渲染角色相同的脚底位置。Studio 打开 `use_scene_camera` 后，[快照提取](../crates/engine-runtime/src/runtime/frame.rs) 会在计算视图矩阵和运动向量历史前读回本帧镜头。自由相机、切回跟拍的过渡以及外部指定镜头保留调用者给定的视角。流送预测单独比较连续两帧的早期输入，避免用不同阶段的镜头估算速度。
 
 ## 如何走完全程
 
@@ -48,20 +50,20 @@ $studio = ".\target\release\citadel-studio.exe"
 | 60 m 与 73 m | 室外栏杆高 0.96 m，平台高 1.33 m | 加速进入，比较第二组动作的收腿和起身节奏 |
 | 98 m 折返 | 起点碰撞已卸载，视觉覆盖单独计算 | 在 X 约 −4.6 m 的侧道向 −Z 返回，检查碰撞恢复和画面连续性 |
 
-[演示控制器](../scenes/traversal/src/pilot.rs) 指定行进方向、速度、滑铲、两次跳跃和冲刺输入。它没有给两道栏杆或两座平台下发片段名、翻越指令或终点。手动和演示使用同一条[探测、选片、根运动、扭曲、碰撞和全身 IK 链路](mover.md#一次自动翻越)。
+演示控制器（`15b50f0:scenes/traversal/src/pilot.rs`） 指定行进方向、速度、滑铲、两次跳跃和冲刺输入。它没有给两道栏杆或两座平台下发片段名、翻越指令或终点。手动和演示使用同一条[探测、选片、根运动、扭曲、碰撞和全身 IK 链路](mover.md#一次自动翻越)。
 
 ## 场景和引擎各管什么
 
 | 位置 | 工作 |
 | --- | --- |
-| [scene.json](../scenes/traversal/scene.json) 与 [lib.rs](../scenes/traversal/src/lib.rs) | 默认一名 Courier，配置分区、天空和相机，绑定受控实体 |
-| [course.rs](../scenes/traversal/src/course.rs) | 组装地面、栏杆、平台、门架和空间标识，写入分区蓝图。路面和对应碰撞随区块释放，没有永久地面托底 |
-| [pilot.rs](../scenes/traversal/src/pilot.rs) | 产生 `AgentMotion`。只给受控角色发送键鼠或演示意图 |
-| [view.rs](../scenes/traversal/src/view.rs) | `LateTransform` 阶段跟拍，球扫掠限制镜头距离，提供操作提示与当前动作名 |
+| scene.json（`15b50f0:scenes/traversal/scene.json`） 与 lib.rs（`15b50f0:scenes/traversal/src/lib.rs`） | 默认一名 Courier，配置分区、天空和相机，绑定受控实体 |
+| course.rs（`15b50f0:scenes/traversal/src/course.rs`） | 组装地面、栏杆、平台、门架和空间标识，写入分区蓝图。路面和对应碰撞随区块释放，没有永久地面托底 |
+| pilot.rs（`15b50f0:scenes/traversal/src/pilot.rs`） | 产生 `AgentMotion`。只给受控角色发送键鼠或演示意图 |
+| view.rs（`15b50f0:scenes/traversal/src/view.rs`） | `LateTransform` 阶段跟拍，球扫掠限制镜头距离，提供操作提示与当前动作名 |
 | [Studio](../apps/citadel-studio/src/interactive.rs) 与 [SceneControls](../crates/engine-runtime/src/controls.rs) | 收集输入，分发到活动镜头或控制对象。暂停保留短按，失焦释放按键 |
 | [World 系统图](../crates/engine-runtime/src/runtime/graph.rs) | 装配分区，发布同步查询，运行 Mover 与 UAF，更新角色和骨骼查询，异步提交刚体模拟并提取渲染快照 |
 
-[scene-traversal](../scenes/traversal/Cargo.toml) 由 [Studio](modules/citadel-studio.md) 注册。直接依赖 [scene-shared](modules/scene-shared.md)、[engine-core](modules/engine-core.md)、[engine-assets](modules/engine-assets.md)、[engine-world](modules/engine-world.md)、[engine-runtime](modules/engine-runtime.md)、[engine-physics](modules/engine-physics.md)、[engine-mover](modules/engine-mover.md) 和 [engine-uaf](modules/engine-uaf.md)。
+scene-traversal（`15b50f0:scenes/traversal/Cargo.toml`） 由 [Studio](modules/citadel-studio.md) 注册。直接依赖 [scene-shared](modules/scene-shared.md)、[engine-core](modules/engine-core.md)、[engine-assets](modules/engine-assets.md)、[engine-world](modules/engine-world.md)、[engine-runtime](modules/engine-runtime.md)、[engine-physics](modules/engine-physics.md)、[engine-mover](modules/engine-mover.md) 和 [engine-uaf](modules/engine-uaf.md)。
 
 ## 两种验证方式
 

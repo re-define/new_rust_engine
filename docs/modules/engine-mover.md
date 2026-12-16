@@ -1,6 +1,6 @@
 # engine-mover · 角色移动、扫掠与轨迹预测
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-mover/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-mover/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -37,7 +37,7 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-physics](engine-physics.md) |
-| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
+| 上层使用者 | [engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[scene-afterlight](scene-afterlight.md)、[citadel-studio](citadel-studio.md)（仅测试） |
 
 [mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs)
 
@@ -45,7 +45,7 @@
 
 检查穿透时先确认碰撞体在查询树中可见、忽略句柄为自身、脚底与胶囊偏移一致。自定义行为只有在各实例独立时才应返回 `parallel_safe`。引擎没有自动路径规划。
 
-运行移动模式、扫掠、分层移动测试，再运行 Highpass 的固定步往返测试。分别看跳跃事件、落地次数和到达位置，单看动画片段无法判定翻越是否成功。
+`cargo test --locked -p engine-mover` 覆盖移动模式、扫掠和分层移动。另用 `afterlight_delivery_motion` 验证 Mover 接受的实际位移、回程和足底接触。街景只演示行走和转身，跳跃、落地与翻越规则由独立测试覆盖。
 
 ```powershell
 cargo test --locked -p engine-mover

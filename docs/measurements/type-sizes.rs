@@ -37,6 +37,7 @@ fn main() {
         engine_world::TextureOverrideComponent,
         engine_world::TintComponent,
         engine_world::VisibilityComponent,
+        engine_world::DrawDistance,
         engine_world::NameComponent
     );
     show!(

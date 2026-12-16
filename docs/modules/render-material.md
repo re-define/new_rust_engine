@@ -1,6 +1,6 @@
 # render-material · 材质分桶、纹理反馈与运动向量
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-material/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/render-material/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -13,9 +13,17 @@
 3. PBR、Toon、Foliage、Water、Emitter 和 Terrain 分别执行对应着色入口。按可见三角形恢复属性，采样已驻留纹理页，记录缺页并写出表面参数。
 4. 重建上一帧顶点时使用上一帧模型和对应蒙皮切片。骨骼历史必须包含角色、挂接部件与风场。相机原点发生变化时两帧变换都要使用本帧参考系，历史失效交给时间滤波处理。
 
+## 4K 和单一材质
+
+[渲染目标](../../crates/engine-render-core/src/gpu_scene/targets.rs)按内部宽高分配 `MatPixelList`。每个可见像素占一个 `u32`，高低各 16 位保存坐标。列表与 Vis64 和着色掩码同尺寸更新，通过 RDG 声明写入与读取。元数据和间接参数仍由在途帧槽持有。
+
+以没有天空的 3840×2160 墙面为例，旧列表容纳 4,194,304 项，后续分桶会被截断。完整列表需要 8,294,400 项。即便只用一种材质，64 线程一组也要 129,600 组，已经超过单维保证的 65,535 组。[预留阶段](../../shaders/material_bin_reserve.slang)发出 64,800 × 2 组并写入行宽，[求值阶段](../../shaders/material_resolve.slang)用 `(group.y × 行宽 + group.x) × 64 + lane` 定位像素，最后一行检查上界。
+
+`cargo test --release --locked -p citadel-studio uhd_one_material -- --ignored --nocapture` 检查 Vis64 非空数、各桶计数和最后读回的红色像素。三项都应为 8,294,400。若某些机位在高分辨率出现大片发白或局部不着色，先检查这些数字，再分离 GI、反射与曝光。
+
 ## 植被表面
 
-[材质解析](../../shaders/material_resolve.slang)对三角形与体素采用相同的色板和 AO 语义，未贴图的 PBR 表面不会仅因切入体素就额外压暗。[直接光](../../shaders/lighting_direct.slang)对 Foliage 材质统一使用双面 SGGX。三角形的几何展宽参数取 0，体素使用烘焙出的法线分布宽度。树干仍由 PBR 着色。检查交接时，先固定相机、风、曝光和页驻留，再分别看可见掩码、法线和光照，见[树木切换对照](scene-greenreach.md#树木切换对照)。
+[材质解析](../../shaders/material_resolve.slang)对三角形与体素采用相同的色板和 AO 语义，未贴图的 PBR 表面不会仅因切入体素就额外压暗。[直接光](../../shaders/lighting_direct.slang)对 Foliage 材质统一使用双面 SGGX。三角形的几何展宽参数取 0，体素使用烘焙出的法线分布宽度。树干仍由 PBR 着色。检查交接时，先固定相机、风、曝光和页驻留，再分别看可见掩码、法线和光照，见[树木和聚合切换实验](../afterlight.md#切换连续性)。
 
 ## 绑定和着色的分工
 
@@ -51,5 +59,5 @@
 ```powershell
 cargo check --locked -p render-material
 cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene highpass --benchmark 120 --gpu-profile target/render-material.csv --gpu-overlap
+cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-material.csv --gpu-overlap
 ```

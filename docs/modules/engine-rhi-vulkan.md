@@ -1,6 +1,6 @@
 # engine-rhi-vulkan · Vulkan 设备、队列执行与计时
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-rhi-vulkan/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-rhi-vulkan/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -21,7 +21,7 @@
 
 ## 检查一次 GPU 交接
 
-以 Greenreach 的天空查表和直接光为例。天空节点在这台设备的异步计算队列上更新资源，直接光在图形队列读取。先在 `render.json` 中查生产者和消费者所属批次，再核对消费者的 `waits`，最后看 RHI 记录中的队列族和时间。命令是 Dispatch 并不能说明它运行在异步计算队列上。
+以 Afterlight 的天空查表和直接光为例。天空节点在这台设备的异步计算队列上更新资源，直接光在图形队列读取。先在 `render.json` 中查生产者和消费者所属批次，再核对消费者的 `waits`，最后看 RHI 记录中的队列族和时间。命令是 Dispatch 并不能说明它运行在异步计算队列上。
 
 | 观察 | 解释和下一步 |
 | --- | --- |
@@ -56,7 +56,7 @@
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | 无工作区内直接依赖 |
+| 直接依赖 | [engine-core](engine-core.md) |
 | 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
 
 [device.rs](../../crates/engine-rhi-vulkan/src/device.rs) · [resources.rs](../../crates/engine-rhi-vulkan/src/resources.rs) · [commands.rs](../../crates/engine-rhi-vulkan/src/commands.rs) · [batch_pool.rs](../../crates/engine-rhi-vulkan/src/batch_pool.rs) · [rhi_thread.rs](../../crates/engine-rhi-vulkan/src/rhi_thread.rs) · [profiler.rs](../../crates/engine-rhi-vulkan/src/profiler.rs) · [mega.rs](../../crates/engine-rhi-vulkan/src/mega.rs) · [swapchain.rs](../../crates/engine-rhi-vulkan/src/swapchain.rs)

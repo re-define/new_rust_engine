@@ -43,6 +43,8 @@ flowchart TD
 
 ### 实例与可见性
 
+`Vis64` 保存反向深度和图元索引。材质求值的坐标表按内部画幅分配，每个像素 4 B。单桶使用二维间接派发，高分辨率回归方法见[材质像素列表](modules/render-material.md#4k-和单一材质)。
+
 [实例分配器](../crates/engine-render-core/src/gpu_scene/instances.rs) 按本帧已解析的实体总数确定连续区间。先标记区间内的幸存者，再把新实体及超出新区间的旧实例填入空位。旧值按目标槽比较，只上传变化的记录。一次换区可以整批替换同等数量的实例。跨帧运动标识来自带代次的实体 ID。GPU 槽可以移动，插件不能把它存为持久身份。
 
 [静态块分配器](../crates/engine-render-core/src/gpu_scene/blocks.rs) 将没有实体身份的放置排在实体区间后面，复用仍有效的页区间并填补空位。切换到聚合时只发布选中页，预热资源与冷页回退不额外贡献绘制。两类数据共用 GPU 表、材质和纹理池。[普通索引网格](streaming.md#普通索引-mesh-和-clod-可以混用)还需要稳定批次、间接绘制和 Vis64 对应的图元解码，不能用是否拥有 NDAG 来判断可见性。
@@ -64,13 +66,13 @@ flowchart TD
 | `--gi` | `gi12`、`ibl` | 在环境光基础上追加漫反射多次反弹，或只保留原有天空光、GTAO 与 IBL。 |
 | `--shadows` | `auto`、`mega`、`vsm` | 自动选路、强制 NV 簇光追或强制虚拟阴影页。运行中还可用控制台 `shadows off` 关闭。 |
 | `--particles` | `fireflies`、`snow`、`off` | 萤火虫、降雪或关闭。粒子参与 HDR 后处理。 |
-| `--pcg` | `scatter`、`grid`、`off` | GPU 世界空间点分布和 Highpass 建场时的生态散布。关闭后，仍开启的粒子使用一个邻近发射器。 |
+| `--pcg` | `scatter`、`grid`、`off` | 控制 GPU 世界空间点分布。关闭后，仍开启的粒子使用一个邻近发射器。潮汐港建筑和树木的放置来自 Blender 清单。 |
 
 ### 光照估计
 
-[直接光着色器](../shaders/lighting_direct.slang) 借鉴 [Epic MegaLights](https://dev.epicgames.com/documentation/en-us/unreal-engine/megalights-in-unreal-engine) 的固定采样预算。光源网格按最多 512 个场景光源分配空间。在每个像素，超过 4 个局部候选时，按能量、距离、朝向和前一帧同一 8×8 区域里可见的光源建立累积分布，分层抽取 4 个样本并用采样概率补偿。筛选仍需遍历候选列表。标记 `casts_shadows` 的局部光在 `mega` 直接光模式下使用到光源的射线，VSM 路径改用短距离屏幕空间接触阴影。`clustered` 保留原有逐灯求值。
+[直接光着色器](../shaders/lighting_direct.slang) 借鉴 [Epic MegaLights](https://dev.epicgames.com/documentation/en-us/unreal-engine/megalights-in-unreal-engine) 的固定采样预算。最多提交 2,048 盏光源，光网格使用 16×10×24 个视锥单元，每个单元最多记录 2,048 个 11 位局部索引。每像素超过 4 个局部候选时，可直接求值的无阴影解析灯先独立累加。对其余候选按光照范围、能量、距离、朝向和前一帧同一 8×8 区域的可见灯筛选。幸存者在 4 盏以内时逐个求值，更多时按累积分布分层抽取 4 个样本并用采样概率补偿。筛选仍需遍历候选列表。标记 `casts_shadows` 的局部光在 `mega` 直接光模式下使用到光源的射线，VSM 路径改用短距离屏幕空间接触阴影。`clustered` 保留原有逐灯求值。
 
-[GI 探针](../shaders/gi.slang) 参考 [AMD GI-1.2](https://gpuopen.com/learn/gi-1-2-multibounce-indirect-rendering/) 的屏幕探针和两级世界空间辐射缓存。每个 8×8 区域从中心的漫反射表面发出 4 条余弦加权射线，按投影圆盘面积分层采样。第二级记录第二个交点的直接光，第一级记录首个交点的直接光及第二级贡献。两个层级各有 131072 个单元，按世界位置和法线散列。前后帧独立存储，冲突时只允许一个写入者。
+[GI 探针](../shaders/gi.slang) 参考 [AMD GI-1.2](https://gpuopen.com/learn/gi-1-2-multibounce-indirect-rendering/) 的屏幕探针和两级世界空间辐射缓存。每个 8×8 区域从中心的漫反射表面发出 4 条余弦加权射线，按投影圆盘面积分层采样。第二级记录第二个交点的直接光，第一级记录首个交点的直接光及第二级贡献。两个层级各有 131072 个单元，按世界位置和法线散列。前后帧独立存储。每个单元中有两个 64 位槽。每个样本由种子决定槽号和优先级，打包优先级、标签和 RGB9E5 辐照度，再用 `InterlockedMax` 一次原子更新。同样的输入不再由工作组到达顺序决定胜者。上一帧只混入命中标签的槽，至少有一个命中时历史权重为 0.78。
 
 这两条路径是引擎内的独立实现。直接光保留高光细节，合成后参与 TAA。间接光复用屏幕可见交点的 GBuffer 和直接光，屏幕外的硬件射线命中采用朝向入射方向的灰色漫反射近似，仅计算主方向光。屏幕空间路径无法恢复画面外的遮挡物。极亮光源、细薄几何和新显露区域仍可能有噪点或漏光。
 
@@ -92,7 +94,7 @@ flowchart TD
 
 `--bake-dags` 同时在 `assets/baked_dag` 写入 [`.rtpl` 拓扑模板](../crates/engine-render-core/src/cluster_templates.rs)。模板包含顶点重映射和局部 8 位索引，每簇至多 128 个三角形、128 个顶点。加载时校验版本、CRC 和范围，缺失或损坏时从原始网格重建。驱动相关的模板在首次使用时通过 [Vulkan NV 簇加速结构](https://docs.vulkan.org/features/latest/features/proposals/VK_NV_cluster_acceleration_structure.html) 在 GPU 编译。
 
-[光追场景](../crates/engine-render-core/src/ray_scene.rs) 从投影实体创建相机相对的 TLAS。静态实例共享网格 BLAS，组合件按零件及骨骼变换放置。蒙皮角色按帧槽保留模板、地址及工作区，网格序列不变时只更新姿态，重新实例化 CLAS 并构建 BLAS。主方向光和体积雾使用同一 TLAS。启用光追时，VSM 页生成与阴影几何反馈停用。`auto` 遇到不支持的设备或 `--shadow-job-limit` 压测时选择 VSM。强制 `mega` 要求 `VK_NV_cluster_acceleration_structure`、`VK_KHR_acceleration_structure` 和 `VK_KHR_ray_query`，缺失时返回错误。
+[光追场景](../crates/engine-render-core/src/ray_scene.rs) 从投影实体创建相机相对的 TLAS。静态实例共享网格 BLAS，组合件按零件及骨骼变换放置。若每个三角形都刚性绑定到单个关节，角色在各帧和各实例间共享关节局部 BLAS，姿态变换写入实例。混合权重或跨关节面走整块蒙皮路径，按帧槽保留模板、地址及工作区，重新实例化 CLAS 并构建 BLAS。主方向光和体积雾使用同一 TLAS。启用光追时，VSM 页生成与阴影几何反馈停用。`auto` 遇到不支持的设备或 `--shadow-job-limit` 压测时选择 VSM。强制 `mega` 要求 `VK_NV_cluster_acceleration_structure`、`VK_KHR_acceleration_structure` 和 `VK_KHR_ray_query`，缺失时返回错误。
 
 光追还从选中的静态块读取投射体，按页准备依赖。预热可构建 BLAS，只有可见页能进入本帧 TLAS。一次分配共享多个 BLAS 时，删除单个地址只撤掉该键，等所有地址都退役后才按时间线回收。
 光追按原网格重新分簇，与光栅当前的 DAG 细节层级独立。静态 BLAS 跟随网格缓存生命周期，网格变更或淘汰时失效。光追数据仍按网格构建，未细分到流式几何页。风动画植被的非组合网格使用静态姿态，三角形按不透明处理，镂空叶片、风摆和体素代理周边可能与光栅轮廓不一致。比较两条路径时应同时记录显存和 GPU 时间。
@@ -173,9 +175,9 @@ fn wet_stone(world: &mut World, assets: &AssetRegistry, ids: &[EntityId],
 ```powershell
 $studio = '.\target\release\citadel-studio.exe'
 New-Item -ItemType Directory -Force -Path target/measurements
-& $studio --scene highpass --benchmark 360 --shadows vsm --gpu-profile target/measurements/isolated.csv
-& $studio --scene highpass --benchmark 360 --shadows vsm --gpu-profile target/measurements/overlap.csv --gpu-overlap
-& $studio --scene highpass --benchmark 360
+& $studio --scene afterlight --benchmark 360 --shadows vsm --gpu-profile target/measurements/isolated.csv
+& $studio --scene afterlight --benchmark 360 --shadows vsm --gpu-profile target/measurements/overlap.csv --gpu-overlap
+& $studio --scene afterlight --benchmark 360
 Import-Csv target/measurements/isolated.csv |
     Where-Object { $_.pass -eq 'ShadowCullClipmapsAndHorizon' } |
     Select-Object -First 5 frame,queue,family,queue_index,batch,wait_batches,gpu_ms

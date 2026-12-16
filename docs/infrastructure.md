@@ -13,7 +13,7 @@ cargo build --release --locked -p citadel-studio
 $exe = '.\target\release\citadel-studio.exe'
 $out = Join-Path $env:TEMP ("nre-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $out | Out-Null
-& $exe --scene greenreach --cook-cells "$out\world"
+& $exe --scene afterlight --cook-cells "$out\world"
 & $exe --scene "$out\world" --shadows vsm --benchmark 240 --trace "$out\frame.json" --trace-stride 4 --resource-report "$out\resources.json" --gpu-profile "$out\passes.csv" --gpu-overlap --gpu-memory-report "$out\memory.csv" --stream-report "$out\coverage.csv"
 & $exe --scene "$out\world" --shadows vsm --system-graphs "$out\graphs" --graph-frame 12
 ```

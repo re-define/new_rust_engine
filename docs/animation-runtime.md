@@ -62,7 +62,7 @@
 
 ### 按实际资产推演一次落地
 
-打开[移动规则](../assets/motion/pose-graphs/locomotion.json)和[姿态图](../assets/motion/pose-graphs/evaluation.json)。前者决定状态优先级和持续时间，后者描述求一套姿态需要的运算。以下使用默认动作库，假设跳跃片段已加载且过渡两端的髋部差不超过 0.36 m，因此使用最短 90 ms。位移更大时按[髋部速度预算](uaf.md#播放规则和运动边界)延长过渡。读 [GraphPlayer::advance 和 traversal_sample](../crates/engine-uaf/src/graph.rs) 时逐行对照。
+打开[移动规则与默认姿态图](../crates/engine-uaf/src/graph.rs)。前者决定状态优先级和持续时间，后者描述求一套姿态需要的运算。以下跳跃示例使用[测试动作库](../crates/engine-uaf/tests/support/motion.rs)。假设过渡两端的髋部差不超过 0.36 m，因此使用最短 90 ms。位移更大时按[髋部速度预算](uaf.md#播放规则和运动边界)延长过渡。读 `GraphPlayer::advance` 和 `traversal_sample` 时逐行对照。
 
 | 时刻 | 输入 | 选择和采样 |
 | --- | --- | --- |
@@ -123,11 +123,11 @@ flowchart LR
 
 ## 用实测判断下一步
 
-在本次 [Greenreach 测量](ecs-review.md)中，384 个角色平均每帧求值 118.3 次。性能分析应同时记录作业数、VM 执行数、FK 骨骼数、发布及上传矩阵字节。当前后两项没有完整分项计时。若降低采样频率后时间降不下来，可先分别计时 `evaluate_pose_jobs` 和 `publish_poses`，然后再决定是否缓存休眠调色板。
+用 `--npcs 1150` 跟踪全城角色，区分配置数量、活动域、图求值和 GPU 可见数量。性能分析同时记录作业数、VM 执行数、FK 骨骼数、发布及上传矩阵字节，缺少实测的列不要按角色数线性外推。见 [Afterlight 实测](afterlight.md)。
 
 ```powershell
 cargo test --locked -p engine-uaf -p engine-mover -p engine-runtime
-cargo test --locked -p citadel-studio greenreach_dense_forest_and_crowd -- --ignored --test-threads=1
+cargo test --release --locked -p citadel-studio afterlight_delivery_motion -- --ignored --test-threads=1
 ```
 
 修改节拍检查 `cadence_preserves_elapsed_time_and_interrupts_without_lag`，调整混合图检查 `shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack`。切换行为并行方式时检查 `controller_batch_preserves_actor_order_and_honors_serial_behaviors`。

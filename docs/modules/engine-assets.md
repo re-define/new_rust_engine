@@ -1,6 +1,6 @@
 # engine-assets · 模型、材质与分页资源
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-assets/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-assets/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -8,7 +8,7 @@
 
 ## 执行顺序
 
-1. `load_gltf_scene` 读取几何、材质、纹理与节点实例。应用端组合实例变换与场景基变换。Highpass 货箱保留每个部件的网格和材质绑定。`load_image_texture` 区分颜色纹理和线性数据纹理。
+1. `load_gltf_scene` 读取几何、材质、纹理与节点实例。应用端组合实例变换与场景基变换。Afterlight 列车保留每个部件的网格和材质绑定。`load_image_texture` 区分颜色纹理和线性数据纹理。
 2. `load_clod_v2` 解析已有簇归档。松树的木质和树冠使用同一套高度及半径范围生成骨骼权重，确保两部分共享风场。组合体可用 placements 多次引用同一 part。
 3. `AssetRegistry::insert_named` 或 `insert_with_id` 发布类型化资源。`get` 返回共享引用。物理、提取和 GPU 系统用独立修订游标判断哪些绑定需要更新。
 4. 几何层级与页表把常驻根数据和按需数据分开。`engine-assets` 提供格式与解码。实际的区间读取由 [IoPool](engine-jobs.md#共用-io-工作池) 执行，几何消费者在 RT 处理代次和页安装。纹理有自己的 BC 压缩及切片路径。
@@ -41,7 +41,7 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[render-material](render-material.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-shared](scene-shared.md)、[scene-traversal](../traversal.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[render-material](render-material.md)、[scene-afterlight](scene-afterlight.md) |
 
 [registry.rs](../../crates/engine-assets/src/registry.rs) · [types.rs](../../crates/engine-assets/src/types.rs) · [gltf_loader.rs](../../crates/engine-assets/src/gltf_loader.rs) · [clod.rs](../../crates/engine-assets/src/clod.rs) · [dag_bvh.rs](../../crates/engine-assets/src/dag_bvh.rs) · [dag_paging.rs](../../crates/engine-assets/src/dag_paging.rs) · [bcn.rs](../../crates/engine-assets/src/bcn.rs) · [io.rs](../../crates/engine-jobs/src/io.rs) · [assembly.rs](../../crates/engine-assets/src/assembly.rs) · [foliage.rs](../../crates/engine-assets/src/foliage.rs)
 
@@ -71,7 +71,7 @@ QEM 将投影误差加入几何误差。体素把投影误差和 0.9 倍边长�
 
 CPU 资源可读与 GPU 页面可用有不同的就绪时间。遇到缺件先检查句柄类型、资产键、导入路径和 revision，再检查上传完成以及对应页表。法线图使用线性采样。
 
-单测覆盖导入和页格式。运行 `--scene highpass --bake-dags` 检查场景实际引用的资源，结合几何反馈和 SVT 反馈区分文件问题与显存驻留问题。
+单测覆盖导入和页格式。运行 `--scene afterlight --bake-dags` 检查场景实际引用的资源，结合几何反馈和 SVT 反馈区分文件问题与显存驻留问题。
 
 ```powershell
 cargo test --locked -p engine-assets

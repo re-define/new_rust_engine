@@ -1,6 +1,6 @@
 # render-denoise · 光照降噪与旁路
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-denoise/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/render-denoise/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -25,7 +25,7 @@
 
 ## 如何读静态回归
 
-[gi_history_reduces_stationary_noise_without_taa](../../apps/citadel-studio/src/capture/tests.rs)在 Highpass 以 642×362 运行，停用粒子与 TAA，固定时间步为零、关闭抖动。按关、开、关、开顺序各执行 32 帧，对每组后 16 帧的 15 个相邻帧对计算每通道绝对差均值。本次结果为 4.0643、3.0681、4.0825、3.0568 个 8 位色阶。这个指标反映静态稳定性。移动角色、细枝和新显露区域还需用运动序列检查残影与细节。
+[gi_history_reduces_stationary_noise_without_taa](../../apps/citadel-studio/src/capture/tests.rs)在 Afterlight 以 642×362 和 0 名 NPC 运行，停用粒子、TAA 和抖动。按关、开、关、开顺序各执行 32 帧，对每组后 16 帧的 15 个相邻帧对计算每通道绝对差均值。该测试隔离静态历史降噪，移动镜头还应单独检查拖影。结果见[实测](../afterlight.md)。
 
 ## 调用关系与源码
 
@@ -45,5 +45,5 @@
 ```powershell
 cargo check --locked -p render-denoise
 cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene highpass --benchmark 120 --gpu-profile target/render-denoise.csv --gpu-overlap
+cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-denoise.csv --gpu-overlap
 ```

@@ -23,6 +23,7 @@ engine_world::ShadowComponent,1,1
 engine_world::TextureOverrideComponent,8,8
 engine_world::TintComponent,16,4
 engine_world::VisibilityComponent,1,1
+engine_world::DrawDistance,8,4
 engine_world::NameComponent,24,8
 engine_runtime::NpcAgent,1760,16
 engine_runtime::runtime::AgentMotion,144,8
@@ -51,7 +52,7 @@ engine_physics::JointLink,40,4
 engine_physics::JointDrive,32,16
 engine_render_core::static_scene::StaticRow,72,4
 engine_render_core::static_scene::StaticPage,128,8
-engine_render_core::static_scene::StaticFrame,96,8
+engine_render_core::static_scene::StaticFrame,136,8
 engine_render_core::RenderTransform,96,16
 engine_render_core::RenderMotion,112,16
 engine_render_core::RenderGeometry,24,8
@@ -63,10 +64,10 @@ engine_render_core::GpuDrawInstance,112,4
 engine_render_core::GpuPrevModel,48,4
 engine_render_core::GpuLight,64,64
 engine_render_core::GpuMaterial,128,4
-engine_render_core::GpuCamera,784,8
-engine_render_core::DagTraversalStats,56,4
+engine_render_core::GpuCamera,736,8
+engine_render_core::DagTraversalStats,104,4
 engine_render_core::GpuVertex,24,4
 engine_render_core::GpuSkinVertex,8,4
 engine_render_core::GpuMeshTableEntry,40,8
 engine_render_core::GpuFeedbackPacket,128,4
-engine_render_core::RenderSnapshot,640,16
+engine_render_core::RenderSnapshot,688,16

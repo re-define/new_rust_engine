@@ -1,6 +1,6 @@
 # 双 ECS 的执行与调试
 
-[帧生命周期](architecture.md) · [导出图的逐项检查](operations.md#核对系统图) · [World 的存储与流送](world-ecs.md) · [渲染与资源池](rendering.md) · [Highpass 对照](dual-ecs-benchmark.md)
+[帧生命周期](architecture.md) · [导出图的逐项检查](operations.md#核对系统图) · [World 的存储与流送](world-ecs.md) · [渲染与资源池](rendering.md) · [当前场景实测](afterlight.md)
 
 一个场景有两张可执行的系统图。World ECS 决定本帧的世界状态，渲染 ECS 接收有帧号的只读 `RenderSnapshot`，将其中的组件列、资源池和当前视图编译成 `RhiFramePacket`。可以单独运行 World 测试，也可以替换一个光照节点而保留场景和物理代码。
 
@@ -27,8 +27,8 @@ GPU 图是本帧渲染图展开后的执行计划。它保留实际发生的绘�
 ```powershell
 cargo build --release --locked -p citadel-studio
 $studio = '.\target\release\citadel-studio.exe'
-& $studio --scene highpass --npcs 500 --system-graphs target/graphs/auto --graph-frame 12
-& $studio --scene highpass --npcs 500 --shadows vsm --system-graphs target/graphs/vsm
+& $studio --scene afterlight --npcs 48 --width 1920 --height 1080 --system-graphs target/graphs/auto --graph-frame 12
+& $studio --scene afterlight --npcs 48 --width 1920 --height 1080 --shadows vsm --system-graphs target/graphs/vsm
 Invoke-Item target/graphs/auto/systems.html
 ```
 

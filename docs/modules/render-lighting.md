@@ -1,6 +1,6 @@
 # render-lighting · 天空、直接光与间接光
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-lighting/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/render-lighting/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -12,6 +12,14 @@
 2. 使用半分辨率深度层级估计 GTAO 并执行双边滤波。`ClusteredLightGridCullPass` 按空间范围裁剪局部光源，避免每像素遍历全部灯光。
 3. 直接光路径根据模式选择 `MegaLightsDirect` 或 `ClusteredDirect`。前者使用引导和可见性历史进行采样，后者按分簇光源列表求值。切换时要同时检查参与计算的灯光数量和随机噪声。
 4. GI 路径初始化历史及哈希表，执行 `Gi12TraceProbes`、两轮探针过滤和 `Gi12Resolve`。运动向量和表面信息用于重投影与拒绝不匹配的样本。IBL 路径提供单独的间接光选择。
+## 城区灯光怎样参与一帧
+
+1. [提取阶段](../../crates/engine-render-core/src/snapshot/extract/lights.rs)先选全局灯，再按球体投影和 650 m 视深过滤局部灯。管灯计入半管长。超出预算时保留上一帧灯具的评分乘以 1.15，再按贡献选择，最终按实体 ID 排序。全局表预留 16 个字，计数占 1 个，方向光与半球光最多 15 盏。总表上限 2,048。
+2. [光网格](../../shaders/light_grid_cull.slang)按 16×10×24 切视锥，深度对数分层。每组 32 个线程测试一个单元，先写命中位图，再前缀求和，保留索引顺序。一个 32 位字存两个 11 位索引。最后一个灯的单独亮度与满表亮度由 [Vulkan 用例](../../apps/citadel-studio/src/capture/tests/blocks.rs)核对。
+3. [直接光](../../shaders/lighting_direct.slang)让无阴影点、聚光、管灯走解析路径。拥挤时，构造分布和可见性评估的成本要分开看。每像素 4 个随机样本限制的是昂贵求值，筛选仍会扫描本单元的候选。带阴影的局部灯在支持的设备上使用可见性射线，其余使用屏幕空间接触测试。
+4. [主光方向](../../crates/engine-render-core/src/snapshot/shadow.rs)从实际选中的投影方向光计算，传给 VSM、远级、射线和体积雾。天空仍按场景天体方向计算。没有主光时，投影坐标系按太阳是否在地平线上方选择备用方向。`--shadows auto` 在本次测试的 RTX 5070 上使用 MegaGeometry。比较 VSM 成本时需显式传 `--shadows vsm`。
+
+[潮汐港实测](../afterlight.md)列出灯具总量、驻留、提交与队列耗时。`--npcs` 影响机器人数量，与可见灯的预算分开。
 
 ## 替换和旁路
 
@@ -46,5 +54,5 @@
 ```powershell
 cargo check --locked -p render-lighting
 cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene highpass --benchmark 120 --gpu-profile target/render-lighting.csv --gpu-overlap
+cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-lighting.csv --gpu-overlap
 ```

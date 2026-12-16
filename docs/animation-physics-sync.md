@@ -1,6 +1,6 @@
 # 动画、同步查询和异步刚体怎样对齐
 
-[引擎时钟](engine-time.md) · [角色移动](mover.md) · [训练场](traversal.md) · [平台实验](#实验平台从脚下移开) · [受击实验](#实验持续接触会不会重复触发受击) · [虚幻源码对照](#虚幻引擎如何处理同一个问题)
+[引擎时钟](engine-time.md) · [角色移动](mover.md) · [旧训练场记录](traversal.md) · [平台实验](#实验平台从脚下移开) · [受击实验](#实验持续接触会不会重复触发受击) · [虚幻源码对照](#虚幻引擎如何处理同一个问题)
 
 **判断角色能否翻过去，先看本步已知的空间。判断箱子撞人有多重，等真实的刚体求解结果。** 两个问题的输入在不同时间准备好。World 因而把查询维护和求解提交拆成了两条路径。
 
@@ -173,11 +173,11 @@ UE 让组件指定开始运行的 Tick 组，必要时再添加前置依赖，�
 
 ## 怎样判断延迟来自哪里
 
-### 先在 Highpass 找到交接点
+### 在 Afterlight 找到交接点
 
 ```powershell
 cargo build --release --locked -p citadel-studio
-.\target\release\citadel-studio.exe --scene highpass --npcs 1 --system-graphs target/ecs-notes/sync --graph-frame 12
+.\target\release\citadel-studio.exe --scene afterlight --npcs 1 --system-graphs target/ecs-notes/sync --graph-frame 12
 ```
 
 ### 用同一个实体逐项对照
@@ -188,4 +188,4 @@ cargo build --release --locked -p citadel-studio
 - 假如显示手臂被拉长，先匹配同一物理步的肩和肘，再检查连接骨骼的旋转混合。不要把下一次肩部目标同上一批肘部结果相减。
 - 假如接触次数随 FPS 改变，复跑[两个独立实验](measurements/README.md)，同时检查本次交付步数及末步接触是否存在。
 
-[训练场测试](../apps/citadel-studio/src/capture/tests.rs) 额外验证真实区块文件、跨区返回、六步帧、空中姿态和手脚锁定。操作方法见[训练场说明](traversal.md)。
+[时钟与角色测试](../apps/citadel-studio/src/capture/tests.rs)覆盖异步模拟回执、同步物理查询、离线录制、暂停和单步。[邮差测试](../apps/citadel-studio/src/capture/tests/dispatch.rs)从完整的 FK 姿态读取脚踝落点。在 [Afterlight](afterlight.md) 使用 `--npcs 1 --camera scenes/afterlight/cameras/courier.json` 跟拍。

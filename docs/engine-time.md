@@ -42,7 +42,7 @@ flowchart TD
 | `offline(fps)` | 每帧使用双精度的 1/fps，帧率必须为正，所有到期步都执行 | [录像](../apps/citadel-studio/src/capture.rs)采用指定输出帧率，动态闪烁审计为 30 FPS |
 | `WARMUP` | 游戏时间为零，仍有帧号、上传、结构同步、查询发布和显示历史 | 录像预热和静止画面对照。暂停与预热都能初始化缺失的调色板 |
 
-[昼夜](../scenes/shared/src/lib.rs)读取同一个 `FrameInput`，按游戏秒数推进双精度小时值，保留独立调节昼夜周期、固定小时和关闭昼夜的选项。基准、录像镜头沿取景路径采样，轨迹进度仍由场景和输出帧数决定。
+[昼夜](../crates/engine-runtime/src/scene/clock.rs)读取同一个 `FrameInput`，按游戏秒数推进双精度小时值，保留独立调节昼夜周期、固定小时和关闭昼夜的选项。基准、录像镜头沿取景路径采样，轨迹进度仍由场景和输出帧数决定。
 
 ## 一次规划怎样算出步号
 
@@ -93,16 +93,16 @@ game_end_s   = (last_step + 新余量) / 60
 ```powershell
 cargo test --locked -p engine-core time::tests
 cargo test --locked -p engine-mover -p engine-physics
-cargo test --locked -p citadel-studio highpass_shared_clock -- --ignored --test-threads=1
+cargo test --locked -p citadel-studio afterlight_shared_clock -- --ignored --test-threads=1
 cargo build --release --locked -p citadel-studio
 $studio = '.\target\release\citadel-studio.exe'
-& $studio --scene highpass --npcs 36 --shadows vsm --system-graphs target/clock-graph --graph-frame 12
+& $studio --scene afterlight --npcs 36 --shadows vsm --system-graphs target/clock-graph --graph-frame 12
 (Get-Content target/clock-graph/world.json -Raw | ConvertFrom-Json).metadata.time
 foreach ($fps in 10,24) {
-    & $studio --scene highpass --npcs 3 --record-video "target/clock-$fps.mp4" --width 640 --height 360 --fps $fps --seconds 1
+    & $studio --scene afterlight --npcs 3 --record-video "target/clock-$fps.mp4" --width 640 --height 360 --fps $fps --seconds 1
 }
 ```
 
-在 Highpass 第 12 帧导出的 `world.json` 和 `render.json` 中，检查逻辑时间 0.2 s、末步 12、查询帧与查询步 12、求解提交帧与求解步 11。离线 10 和 24 FPS 各录制一秒时都应推进 60 个固定步。预热帧数随资产就绪情况变化。
+在 Afterlight 第 12 帧导出的 `world.json` 和 `render.json` 中，检查逻辑时间 0.2 s、末步 12、查询帧与查询步 12、求解提交帧与求解步 11。离线 10 和 24 FPS 各录制一秒时都应推进 60 个固定步。预热帧数随资产就绪情况变化。
 
-[联合测试](../apps/citadel-studio/src/capture/tests.rs)给 Highpass 注册一个真正的固定系统，检查逐步回调、角色步号、查询和求解的独立时间戳、暂停时的姿态与昼夜、单步等待和显式切镜。另有 300 帧暂停、非有限输入、1～240 FPS 多种输出频率以及[零步后六步只起跳一次](../crates/engine-mover/src/mover.rs)的回归测试。
+[联合测试](../apps/citadel-studio/src/capture/tests.rs)给 Afterlight 注册一个真正的固定系统，检查逐步回调、角色步号、查询和求解的独立时间戳、暂停时的姿态与昼夜、单步等待和显式切镜。另有 300 帧暂停、非有限输入、1～240 FPS 多种输出频率以及[零步后六步只起跳一次](../crates/engine-mover/src/mover.rs)的回归测试。

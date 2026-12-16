@@ -1,6 +1,6 @@
 # engine-jobs · 工作线程与数据交接
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-jobs/Cargo.toml) · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+[运行手册索引](../modules.md) · [包清单](../../crates/engine-jobs/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
@@ -41,7 +41,7 @@
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | 无工作区内直接依赖 |
+| 直接依赖 | [engine-core](engine-core.md) |
 | 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
 
 [pool.rs](../../crates/engine-jobs/src/pool.rs) · [triple_buffer.rs](../../crates/engine-jobs/src/triple_buffer.rs)
@@ -50,7 +50,7 @@
 
 需要每条都消费的物理命令和输入事件应走可靠队列。工作任务内部写共享全局状态会绕过切片的互斥保证，尤其要检查嵌套任务使用的上下文。
 
-运行池测试中的嵌套调用、错误传播和顺序检查。再看 Highpass 的 `CPU Agent controllers`，同时记录任务数和工作线程配置。
+运行池测试中的嵌套调用、错误传播和顺序检查。再看 Afterlight 的 `CPU Agent controllers`，同时记录任务数和工作线程配置。
 
 ```powershell
 cargo test --locked -p engine-jobs
