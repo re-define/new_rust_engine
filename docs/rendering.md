@@ -73,7 +73,7 @@ flowchart TD
 | `--reflections` | `hybrid`、`screen`、`off` | 反射用屏幕起步、按预算补硬件查询，或只用屏幕，或保留预过滤环境。 |
 | `--transmission` | `hybrid`、`screen`、`off` | 透射使用几何出口、单层近似或只留前表面。 |
 | `--denoise` | `temporal`、`off` | 控制阴影、随机直接光、间接漫反射和反射的重建。与 TAA 分开。 |
-| `--radiance-cache` | `auto`、`off` | 关闭后仍能使用屏幕探针。 |
+| `--radiance-cache` | `auto`、`world`、`off` | 默认启用表面缓存，硬件路径再启用方向缓存。`world` 只开表面缓存。`off` 保留屏幕和真实交点求值。 |
 | `--ray-wind` | `near`、`static` | 近处更新风动射线几何，或全部用静态姿态。 |
 | `--exposure` | `auto`、`fixed <档数>`、`physical <光圈> <秒> <ISO>` | 固定模式 +1 档把显示映射前的线性值翻倍。 |
 | `--clouds` | `clear`、`scene`、`overcast` | 默认无云。显式指定时才生成共享云密度图。 |
@@ -85,7 +85,7 @@ flowchart TD
 
 [直接光](../shaders/lighting_direct.slang)使用 16×10×24 的视锥灯表，最多提交 2048 盏灯。全局光独立处理，局部光按可见性预算选择。每个 8×8 像素块保留已测和可见灯的位图，当前像素用[材质响应和四路抽样](direct-lighting.md)挑选局部灯，再做当帧可见性测试。`--direct clustered` 提供同一灯表上的逐灯参照。次级交点另用 4 m 世界光网格。详细路径见[光照模块](modules/render-lighting.md)。
 
-[GI 探针](../shaders/gi.slang)在 8×8 像素内选择可用表面，在深度或法线边缘补一组探针。第一个交点的出射光来自其直接照明和下一次反弹。屏幕能确认同一表面时可复用主视图，硬件离屏交点按簇拓扑读取 UV、法线、材质和灯光。[世界缓存](../shaders/world_cache.slang)分前后两代，先竞争槽位再发布。缓存未命中时仍可直接着色。
+[屏幕探针](../shaders/gi_placement.slang)检查基础网格四角能否覆盖接收面，在局部缺口补点并去重。[GI 追踪](../shaders/gi.slang)优先采用当前屏幕的可信着色。近段真实交点可查 [World Cache](../shaders/world_cache.slang)，不满足几何与光照校验时直接着色。八角有效且近段无遮挡时，[Radiance Cache](../shaders/radiance_cache.slang)才为剩余射线提供方向光照。详见[三层查询、更新预算、失效规则与测试](world-cache.md)。
 
 [混合反射](../shaders/reflections.slang)按置信度替换同一表面的镜面天空项。黑色命中仍可遮住天空。[透射](../shaders/transmission.slang)从反射后的结果读取前景，按 IOR、厚度、法线和吸收计算背景。玻璃之后才合成大气、粒子和 TAA。纯屏幕追踪只能使用当前可见信息，无法恢复完全隐藏的内容。算法属于工程内独立实现。
 
@@ -93,7 +93,7 @@ flowchart TD
 
 [Gi12 调度](../crates/render-lighting/src/gi.rs)先重建辐照度，再乘表面响应。`--denoise temporal` 默认开启。
 
-1. `Gi12TraceProbes` 写位置、法线、视深、辐照度与二阶矩。`Gi12Filter1` 和 `Gi12Filter2` 用不同步长在探针邻域过滤，限制跨面泄漏。
+1. `Gi12TraceProbes` 输出紧凑队列中每条射线的光照，`GiIntegrate` 按探针合并辐照度和二阶矩。`Gi12Filter1` 和 `Gi12Filter2` 用不同步长在探针邻域过滤，限制跨面泄漏。
 2. `Gi12Resolve` 按像素重建。用上一显示姿态、速度、投影抖动差及深度、法线和身份检查历史，按方差和运动限制复用。通用检查见[历史契约](../shaders/history.slang)。
 3. [最终合成](../shaders/denoise_atrous.slang)保留直接光细节。主阴影、随机直接光与反射各有独立的历史，`--denoise off` 可旁路。每路 16 B/像素，两代在 1080p 共约 63.28 MiB。世界辐射缓存与选灯提示有独立生命周期。
 
@@ -119,7 +119,7 @@ flowchart TD
 | 功能 | 影响范围和典型替换点 |
 | --- | --- |
 | 直接光 | `LightGrid`、`DirectLighting` 各自独立。天空 LUT 和 GTAO 也有自己的节点。`MegaLightsDirect` 是具体 GPU 指令名 |
-| 间接光 | `PrepareWorldCache`、`GiPrepare`、`GiTrace`、两次过滤、`GiResolve` 和独立缓存发布。关闭降噪后跳过两级过滤 |
+| 间接光 | 更新并发布 World Cache，基础和自适应布点，按需更新方向缓存，压紧队列，`GiTrace` 与 `GiIntegrate`，可选双层滤波，`GiResolve` |
 | 阴影 | `RayShadow` 和 13 个 VSM 节点按能力和配置启用。近远光栅分开，正常裁剪、检查、重试和重试后检查各有自己的时间戳 |
 | 反射和透射 | `ReflectionTrace`、`TemporalReflections`、`ReflectionComposite`、`Transmission`，后两者交换已有全尺寸目标 |
 | 大气 | `Atmosphere` 合成天空和远景，云场、体积雾注入与积分只在启用后运行 |

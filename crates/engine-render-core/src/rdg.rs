@@ -306,6 +306,14 @@ pub enum GpuCommand {
         push_constants: Vec<u8>,
         groups: [u32; 3],
     },
+    /// Indirect compute with an explicit acceleration-structure dependency.
+    /// Like a direct RayQuery this stays on the graphics queue.
+    RayQueryIndirect {
+        pipeline: vk::Pipeline,
+        push_constants: Vec<u8>,
+        args_buffer: RdgBufferId,
+        args_offset: vk::DeviceSize,
+    },
     ComputeIndirect {
         pipeline: vk::Pipeline,
         push_constants: Vec<u8>,
@@ -537,11 +545,20 @@ impl GpuSystemGraph {
 
     /// Import a persistent buffer whose last use was compute on Graphics.
     /// The next frame can start before the previous GPU dispatch has retired.
-    pub(crate) fn import_graphics_compute(&mut self, handle: vk::Buffer) -> RdgBufferId {
+    pub(crate) fn import_graphics_compute(
+        &mut self,
+        handle: vk::Buffer,
+        indirect: bool,
+    ) -> RdgBufferId {
         let id = self.track_buffer(handle);
         let b = &mut self.buffers[id.0 as usize];
         b.stage = vk::PipelineStageFlags2::COMPUTE_SHADER;
         b.access = vk::AccessFlags2::SHADER_STORAGE_WRITE;
+        if indirect {
+            // A prior frame may still be reading these arguments at DRAW_INDIRECT.
+            b.stage |= vk::PipelineStageFlags2::DRAW_INDIRECT;
+            b.access |= vk::AccessFlags2::INDIRECT_COMMAND_READ;
+        }
         b.ever_written = true;
         b.last_was_write = true;
         id
@@ -664,7 +681,8 @@ impl GpuSystemGraph {
                 image_accesses.push(RdgImageAccess::all(src_image, RdgUsage::TransferSrc));
                 buffer_accesses.push((dst_buffer, TransferDst));
             }
-            GpuCommand::ComputeIndirect { args_buffer, .. } => {
+            GpuCommand::ComputeIndirect { args_buffer, .. }
+            | GpuCommand::RayQueryIndirect { args_buffer, .. } => {
                 if let Some((_, usage)) = buffer_accesses
                     .iter_mut()
                     .find(|(id, _)| *id == args_buffer)

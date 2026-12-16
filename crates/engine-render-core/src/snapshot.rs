@@ -283,12 +283,17 @@ pub struct GpuVisFrameDesc {
 const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 192);
 
 /// The feedback slot is read after its GPU submission retires.
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuFeedbackPacket {
-    pub raw: [u32; 32],
+    pub raw: [u32; feedback::WORD_COUNT],
 }
-const _: () = assert!(std::mem::size_of::<GpuFeedbackPacket>() == 128);
+impl Default for GpuFeedbackPacket {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+const _: () = assert!(std::mem::size_of::<GpuFeedbackPacket>() == feedback::WORD_COUNT * 4);
 
 impl GpuFeedbackPacket {
     pub fn shadow_jobs(&self) -> [u32; 4] {

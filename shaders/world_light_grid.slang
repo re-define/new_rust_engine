@@ -42,16 +42,35 @@ void cs_main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         float3 d=localLightVector(l,kind,center);
         float dist=max(0.0,length(d)-0.866026*float(WORLD_LIGHT_CELL));
         if(dist>l.pos_and_range.w+bounceRadius)continue;
-        InterlockedXor(grid[influenceIndex(c)],revision);
+        // Commutative addition retains even multiplicities of identical lights.
+        InterlockedAdd(grid[influenceIndex(c)],revision);
         if(dist>l.pos_and_range.w)continue;
         float estimate=power*lightRangeWindow(dist*dist,l.pos_and_range.w)/(1+dot(d,d));
         uint candidate=(asuint(estimate)&0xfffff000u)|(group.x+1u);
         uint slot=worldCellIndex(c);
-        [unroll] for(uint k=0;k<WORLD_LIGHT_SLOTS;k++){
+        [unroll] for(uint k=0;k<WORLD_LIGHT_ANCHORS;k++){
             uint prev;
             InterlockedMax(grid[slot+k],candidate,prev);
             candidate=min(candidate,prev);
             if(candidate==0)break;
+        }
+        // Every item displaced from the sorted prefix falls through once.
+        // Random priorities, independent of power, give a uniform subset of
+        // the remainder. A lamp still receives only one slot in the cell.
+        if(candidate!=0){
+            uint overflow=candidate&4095u;
+            uint key=uint(((GpuLight*)cam.world_lights)[overflow-1].shape_params.w)>>2;
+            int3 world=c+cam.cacheAnchor-WORLD_GRID/2;
+            uint salt=asuint(world.x)*73856093u ^ asuint(world.y)*19349663u ^ asuint(world.z)*83492791u;
+            uint priority=mixBits(key^mixBits(salt^cam.screen_and_counts.w));
+            uint sample=(priority&0xfffff000u)|overflow;
+            InterlockedAdd(grid[slot+WORLD_LIGHT_STRIDE-1u],1u);
+            [unroll] for(uint j=0;j<WORLD_LIGHT_TAIL;j++){
+                uint prev;
+                InterlockedMax(grid[slot+WORLD_LIGHT_ANCHORS+j],sample,prev);
+                sample=min(sample,prev);
+                if(sample==0)break;
+            }
         }
     }
 }

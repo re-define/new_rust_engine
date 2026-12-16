@@ -57,7 +57,8 @@ pub fn default_render_systems() -> RenderSystemGraph {
                 "TLAS",
                 "LightBuffer",
                 "WorldLightGrid",
-                "CacheHistory",
+                "WorldCache",
+                "DirectionalCache",
             ])
             .writes(&["SpecularSignal"]),
         render_effects::Reflections::Trace,
@@ -156,32 +157,188 @@ pub fn default_render_systems() -> RenderSystemGraph {
     graph
 }
 
+fn radiance_cache(g: &mut RenderSystemGraph) {
+    use render_lighting::RadianceCache;
+    g.add(
+        S::new("RadianceBegin")
+            .after(&["GiSpawnAdaptive"])
+            .reads(&["View"])
+            .writes(&["RadianceVolume"]),
+        RadianceCache::Begin,
+    );
+    g.add(
+        S::new("RadianceMark")
+            .reads(&["View", "RadianceVolume", "GiSeeds"])
+            .writes(&["RadianceDemand"]),
+        RadianceCache::Mark,
+    );
+    g.add(
+        S::new("RadianceRank")
+            .reads(&["View", "RadianceDemand", "WorldLightGrid"])
+            .writes(&["RadiancePriorities"]),
+        RadianceCache::Rank,
+    );
+    g.add(
+        S::new("RadianceBudget")
+            .reads(&["RadiancePriorities"])
+            .writes(&["RadianceCutoff"]),
+        RadianceCache::Budget,
+    );
+    g.add(
+        S::new("RadianceCompact")
+            .reads(&["RadianceCutoff", "RadiancePriorities"])
+            .writes(&["RadianceQueue"]),
+        RadianceCache::Compact,
+    );
+    g.add(
+        S::new("RadianceTrace")
+            .reads(&[
+                "View",
+                "WorldCache",
+                "RadianceQueue",
+                "Materials",
+                "LightBuffer",
+                "WorldLightGrid",
+                "TLAS",
+                "GBuffer",
+                "Visibility",
+                "MotionVectors",
+                "Direct",
+                "CloudDensity",
+                "SkySH",
+            ])
+            .writes(&["DirectionalCache"]),
+        RadianceCache::Trace,
+    );
+}
+
 fn indirect(g: &mut RenderSystemGraph) {
     use render_lighting::{Gi12, LightingCache};
     g.add(
         S::new("PrepareWorldCache")
             .after(&["TemporalDirect"])
             .reads(&["View"])
-            .writes(&["CacheHistory", "CacheClaims"]),
+            .writes(&["WorldAllocator"]),
         LightingCache::Prepare,
     );
     g.add(
+        S::new("RetireWorldCache")
+            .reads(&["View", "WorldAllocator", "WorldLightGrid"])
+            .writes(&["WorldDirectory", "WorldSums"]),
+        LightingCache::Retire,
+    );
+    g.add(
+        S::new("TraceWorldCache")
+            .reads(&[
+                "View",
+                "WorldDirectory",
+                "WorldLightGrid",
+                "TLAS",
+                "Materials",
+                "GBuffer",
+                "Direct",
+                "Visibility",
+                "MotionVectors",
+            ])
+            .writes(&["WorldPaths", "WorldReservations"]),
+        LightingCache::Trace,
+    );
+    g.add(
+        S::new("DirectWorldCache")
+            .reads(&[
+                "View",
+                "WorldPaths",
+                "WorldReservations",
+                "WorldLightGrid",
+                "LightBuffer",
+                "Materials",
+                "TLAS",
+                "CloudDensity",
+            ])
+            .writes(&["LitWorldPaths"]),
+        LightingCache::Direct,
+    );
+    g.add(
+        S::new("PropagateWorldCache")
+            .reads(&[
+                "View",
+                "LitWorldPaths",
+                "WorldSums",
+                "WorldLightGrid",
+                "CloudDensity",
+            ])
+            .writes(&["WorldObservations"]),
+        LightingCache::Propagate,
+    );
+    g.add(
+        S::new("PublishWorldCache")
+            .reads(&["View", "WorldObservations", "WorldReservations"])
+            .writes(&["WorldCache"]),
+        LightingCache::Publish,
+    );
+    g.add(
         S::new("GiPrepare")
-            .after(&["PrepareWorldCache"])
-            .reads(&["View", "TLAS", "LightBuffer", "CacheHistory"])
+            .after(&["PublishWorldCache"])
+            .reads(&["View", "TLAS", "LightBuffer", "WorldCache"])
             .writes(&["GiResources", "GiPrevious"]),
         Gi12::Prepare,
     );
     g.add(
-        S::new("GiTrace")
+        S::new("GiPlaceUniform")
             .after(&["GiPrepare"])
             .reads(&[
                 "View",
-                "CloudDensity",
-                "SkySH",
                 "GiResources",
+                "GBuffer",
+                "Materials",
+                "MotionVectors",
+                "Visibility",
+            ])
+            .writes(&["UniformProbes"]),
+        Gi12::Place,
+    );
+    g.add(
+        S::new("GiMarkAdaptive")
+            .reads(&[
+                "View",
+                "UniformProbes",
+                "GBuffer",
+                "Materials",
+                "MotionVectors",
+                "Visibility",
+            ])
+            .writes(&["UncoveredSurfaces"]),
+        Gi12::Mark,
+    );
+    g.add(
+        S::new("GiSpawnAdaptive")
+            .reads(&["UniformProbes", "UncoveredSurfaces", "View"])
+            .writes(&["GiSeeds"]),
+        Gi12::Spawn,
+    );
+    radiance_cache(g);
+    g.add(
+        S::new("GiScheduleRays")
+            .reads(&[
+                "GiSeeds",
+                "WorldCache",
+                "DirectionalCache",
+                "WorldLightGrid",
+                "View",
+                "MotionVectors",
                 "GiPrevious",
-                "CacheHistory",
+            ])
+            .writes(&["GiRayQueue"]),
+        Gi12::Schedule,
+    );
+    g.add(
+        S::new("GiTrace")
+            .reads(&[
+                "View",
+                "CloudDensity",
+                "GiRayQueue",
+                "WorldCache",
+                "DirectionalCache",
                 "WorldLightGrid",
                 "Materials",
                 "TLAS",
@@ -189,22 +346,20 @@ fn indirect(g: &mut RenderSystemGraph) {
                 "GBuffer",
                 "MotionVectors",
                 "Direct",
-                "SkyView",
                 "Visibility",
             ])
-            .writes(&["CacheClaims", "CacheCandidates", "GiProbes"]),
+            .writes(&["GiRayLights"]),
         Gi12::Trace,
     );
     g.add(
-        S::new("PublishWorldCache")
-            .after(&["GiTrace"])
-            .reads(&["View", "CacheHistory", "CacheClaims", "CacheCandidates"])
-            .writes(&["NextWorldCache"]),
-        LightingCache::Publish,
+        S::new("GiIntegrate")
+            .reads(&["View", "GiRayLights", "GiRayQueue"])
+            .writes(&["GiProbes"]),
+        Gi12::Integrate,
     );
     g.add(
         S::new("GiFilter1")
-            .after(&["GiTrace"])
+            .after(&["GiIntegrate"])
             .reads(&["GiProbes"])
             .writes(&["GiScratch"]),
         Gi12::Filter1,
@@ -467,8 +622,14 @@ fn lighting(g: &mut RenderSystemGraph) {
     g.add(
         S::new("WorldLightGrid")
             .reads(&["LightBuffer", "View"])
-            .writes(&["WorldLightGrid"]),
+            .writes(&["WorldLampGrid"]),
         render_lighting::WorldLightGrid,
+    );
+    g.add(
+        S::new("WorldOccluders")
+            .reads(&["View", "WorldLampGrid", "Instances"])
+            .writes(&["WorldLightGrid"]),
+        render_lighting::WorldOccluders,
     );
     g.add(
         S::new("TemporalShadow")
@@ -594,6 +755,37 @@ mod tests {
                 "Atmosphere",
                 "ParticleComposite",
             ],
+            [
+                "PrepareWorldCache",
+                "RetireWorldCache",
+                "TraceWorldCache",
+                "DirectWorldCache",
+            ],
+            [
+                "DirectWorldCache",
+                "PropagateWorldCache",
+                "PublishWorldCache",
+                "GiPrepare",
+            ],
+            [
+                "GiPlaceUniform",
+                "GiMarkAdaptive",
+                "GiSpawnAdaptive",
+                "GiScheduleRays",
+            ],
+            [
+                "GiSpawnAdaptive",
+                "RadianceMark",
+                "RadianceRank",
+                "RadianceBudget",
+            ],
+            [
+                "RadianceBudget",
+                "RadianceCompact",
+                "RadianceTrace",
+                "GiScheduleRays",
+            ],
+            ["GiScheduleRays", "GiTrace", "GiIntegrate", "GiFilter1"],
             ["GiTrace", "GiFilter1", "GiFilter2", "GiResolve"],
             [
                 "WorldScatter",

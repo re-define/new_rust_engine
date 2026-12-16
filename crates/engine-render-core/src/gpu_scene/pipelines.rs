@@ -62,7 +62,27 @@ pub struct RenderPipelines {
     pub lighting_rt: vk::Pipeline,
     pub fog_rt: vk::Pipeline,
     pub ray_shadow: vk::Pipeline,
-    pub cache_publish: vk::Pipeline,
+    pub wc_begin: vk::Pipeline,
+    pub wc_retire: vk::Pipeline,
+    pub wc_propagate: vk::Pipeline,
+    pub wc_resolve: vk::Pipeline,
+    pub wc_place: vk::Pipeline,
+    pub wc_place_rt: vk::Pipeline,
+    pub wc_direct: vk::Pipeline,
+    pub wc_direct_rt: vk::Pipeline,
+    pub gi_place: vk::Pipeline,
+    pub gi_mark: vk::Pipeline,
+    pub gi_spawn: vk::Pipeline,
+    pub gi_schedule: vk::Pipeline,
+    pub gi_integrate: vk::Pipeline,
+    pub rc_begin: vk::Pipeline,
+    pub rc_mark: vk::Pipeline,
+    pub rc_rank: vk::Pipeline,
+    pub rc_budget: vk::Pipeline,
+    pub rc_compact: vk::Pipeline,
+    pub rc_trace: vk::Pipeline,
+    pub world_occluders: vk::Pipeline,
+    pub occlusion_scan: vk::Pipeline,
     pub gi_trace: vk::Pipeline,
     pub gi_filter: vk::Pipeline,
     pub gi_resolve: vk::Pipeline,
@@ -231,7 +251,39 @@ impl RenderPipelines {
             lighting_rt,
             fog_rt,
             ray_shadow,
-            cache_publish: pool.compute(shaders::CACHE_PUBLISH_COMP)?,
+            wc_begin: pool.compute(shaders::WC_BEGIN_COMP)?,
+            wc_retire: pool.compute(shaders::WC_RETIRE_COMP)?,
+            wc_propagate: pool.compute(shaders::WC_PROPAGATE_COMP)?,
+            wc_resolve: pool.compute(shaders::WC_RESOLVE_COMP)?,
+            wc_place: pool.compute(shaders::WC_PLACE_COMP)?,
+            wc_place_rt: if ray {
+                pool.compute(shaders::WC_PLACE_RT_COMP)?
+            } else {
+                vk::Pipeline::null()
+            },
+            wc_direct: pool.compute(shaders::WC_DIRECT_COMP)?,
+            wc_direct_rt: if ray {
+                pool.compute(shaders::WC_DIRECT_RT_COMP)?
+            } else {
+                vk::Pipeline::null()
+            },
+            gi_place: pool.compute(shaders::GI_PLACE_COMP)?,
+            gi_mark: pool.compute(shaders::GI_MARK_COMP)?,
+            gi_spawn: pool.compute(shaders::GI_SPAWN_COMP)?,
+            gi_schedule: pool.compute(shaders::GI_SCHEDULE_COMP)?,
+            gi_integrate: pool.compute(shaders::GI_INTEGRATE_COMP)?,
+            rc_begin: pool.compute(shaders::RC_BEGIN_COMP)?,
+            rc_mark: pool.compute(shaders::RC_MARK_COMP)?,
+            rc_rank: pool.compute(shaders::RC_RANK_COMP)?,
+            rc_budget: pool.compute(shaders::RC_BUDGET_COMP)?,
+            rc_compact: pool.compute(shaders::RC_COMPACT_COMP)?,
+            rc_trace: if ray {
+                pool.compute(shaders::RC_TRACE_COMP)?
+            } else {
+                vk::Pipeline::null()
+            },
+            world_occluders: pool.compute(shaders::WORLD_OCCLUDERS_COMP)?,
+            occlusion_scan: pool.compute(shaders::OCCLUSION_SCAN_COMP)?,
             gi_trace: pool.compute(shaders::GI_TRACE_COMP)?,
             gi_filter: pool.compute(shaders::GI_FILTER_COMP)?,
             gi_resolve: pool.compute(shaders::GI_RESOLVE_COMP)?,

@@ -169,7 +169,11 @@ pub(super) fn run_benchmark(
     let mut sum_frustum_vis = 0u64;
     let mut sum_hiz_culled = 0u64;
     let mut sum_hiz_recovered = 0u64;
+    let mut world_cache = [0u64; 16];
+    let mut directional = [0u64; 9];
+    let mut probe_coverage = [0u64; 3];
     let mut radiance = [0u64; 6];
+    let (mut merged, mut saved_rays) = (0u64, 0u64);
     let mut light_work = [0u64; 4];
     let mut sum_vsm_req = 0u64;
     let mut sum_vsm_hits = 0u64;
@@ -244,6 +248,17 @@ pub(super) fn run_benchmark(
         for (sum, count) in light_work.iter_mut().zip(gs.light_work) {
             *sum += u64::from(count);
         }
+        for (sum, count) in world_cache.iter_mut().zip(gs.world_cache) {
+            *sum += u64::from(count);
+        }
+        for (sum, count) in probe_coverage.iter_mut().zip(gs.probe_coverage) {
+            *sum += u64::from(count);
+        }
+        for (sum, count) in directional.iter_mut().zip(gs.directional) {
+            *sum += u64::from(count);
+        }
+        merged += u64::from(gs.radiance_merged);
+        saved_rays += u64::from(gs.gi_saved_rays);
         for (sum, count) in radiance.iter_mut().zip(gs.radiance) {
             *sum += u64::from(count);
         }
@@ -787,12 +802,69 @@ pub(super) fn run_benchmark(
             100. * stochastic / centers
         );
     }
+    if world_cache[15] != 0 || world_cache[0] != 0 {
+        let [
+            lookups,
+            hits,
+            parents,
+            rejected,
+            steps,
+            contended,
+            full,
+            no_data,
+            new,
+            expired,
+            live,
+            screen,
+            surface,
+            shaded,
+            sky,
+            rays,
+        ] = world_cache.map(|x| x as f64 / n);
+        println!(
+            "World cache hash  lookups={lookups:.1}/f hits={hits:.1} ({:.2}%) parent={parents:.1} rejected={rejected:.1} reads={:.3}/lookup",
+            100. * hits / lookups.max(1.),
+            steps / lookups.max(1.)
+        );
+        println!(
+            "World cache pool  live={live:.1}/f new={new:.1} retired={expired:.1} other_key={contended:.1} bucket_full={full:.1} data_full={no_data:.1}"
+        );
+        println!(
+            "Gather per frame  rays={rays:.1} screen={screen:.1} surface={surface:.1} shaded={shaded:.1} radiance={:.1} environment={sky:.1}",
+            directional[7] as f64 / n
+        );
+    }
+    if directional[0] != 0 {
+        let [
+            marked,
+            ready,
+            traced,
+            new,
+            screen,
+            world,
+            sky,
+            gather,
+            reflections,
+        ] = directional.map(|x| x as f64 / n);
+        println!(
+            "Radiance cache    marked={marked:.1}/f ready_before={ready:.1} updated={traced:.1} cold={new:.1} screen={screen:.1} world={world:.1} sky={sky:.1} gather={gather:.1} reflected={reflections:.1}"
+        );
+    }
+    if probe_coverage[1] != 0 {
+        let [marked, pixels, gaps] = probe_coverage.map(|x| x as f64 / n);
+        println!(
+            "Probe coverage    marked={marked:.1} receivers={pixels:.1} missing={gaps:.1} coverage={:.3}%",
+            100. * (1. - gaps / pixels.max(1.))
+        );
+    }
     if radiance[0] > 0 {
         let [primary, adaptive, reused, offers, stored, reflected] =
             radiance.map(|count| count as f64 / n);
         println!(
-            "Radiance per frame  main={primary:.1} edge={adaptive:.1} reused={reused:.1} offers={offers:.1} stored={stored:.1} conflicts={:.1} reflected={reflected:.1}",
-            offers - stored
+            "Radiance per frame  main={primary:.1} edge={adaptive:.1} reused={reused:.1} offers={offers:.1} stored={stored:.1} merged={:.1} discarded={:.1} reflected={reflected:.1} saved_directions={:.1}",
+            merged as f64 / n,
+            offers - stored - merged as f64 / n,
+            saved_rays as f64 / n
         );
     }
     println!(

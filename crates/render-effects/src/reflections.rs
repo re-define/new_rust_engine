@@ -17,9 +17,9 @@ struct Push {
     signal: u64,
     tlas: u64,
     bindings: u64,
-    lights: u64,
     sky_sh: u64,
     cache: u64,
+    directional: u64,
     lighting: u32,
     normal: u32,
     albedo: u32,
@@ -84,15 +84,18 @@ impl RenderSystem for Reflections {
             0
         };
         let cache = bb.get_custom::<engine_render_core::LightingCacheFrame>();
+        let directional = bb
+            .get_custom::<engine_render_core::DirectionalCache>()
+            .map(|f| f.0);
         let pc = Push {
-            cache: cache.map_or(0, |c| c.previous.address),
+            directional: directional.map_or(0, |b| b.address),
+            cache: cache.map_or(0, |c| c.cache.address),
             camera: frame.camera_buf.device_address,
             visibility: targets.vis64_buf.device_address,
             environment: env_specular.address,
             signal: signal.address,
             tlas,
             bindings: scene.rays.bindings,
-            lights: frame.lights_buf.device_address,
             sky_sh: scene.sky_sh_buf.device_address,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
@@ -126,10 +129,13 @@ impl RenderSystem for Reflections {
                 for buffer in [&targets.vis64_buf, &targets.surface_buf] {
                     buffers.push((rdg.track_buffer(buffer.handle), Buffer::ComputeStorageRead));
                 }
-                if tlas != 0
-                    && let Some(cache) = cache
-                {
-                    buffers.push((cache.previous.id, Buffer::ComputeStorageRead));
+                if tlas != 0 && (cache.is_some() || directional.is_some()) {
+                    if let Some(cache) = cache {
+                        buffers.push((cache.cache.id, Buffer::ComputeStorageRead));
+                    }
+                    if let Some(b) = directional {
+                        buffers.push((b.id, Buffer::ComputeStorageRead));
+                    }
                     buffers.push((
                         rdg.track_buffer(frame.feedback_buf.handle),
                         Buffer::ComputeStorageReadWrite,

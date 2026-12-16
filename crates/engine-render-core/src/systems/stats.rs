@@ -22,6 +22,17 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.radiance = gpu_fb.raw[feedback::GI_PRIMARY..=feedback::CACHE_REFLECTED]
         .try_into()
         .unwrap();
+    st.radiance_merged = gpu_fb.raw[feedback::CACHE_MERGED];
+    st.gi_saved_rays = gpu_fb.raw[feedback::GI_SAVED_RAYS];
+    st.world_cache = gpu_fb.raw[feedback::WC_QUERIES..=feedback::GI_RAYS]
+        .try_into()
+        .unwrap();
+    st.probe_coverage = gpu_fb.raw[feedback::GI_DEMAND..=feedback::GI_GAPS]
+        .try_into()
+        .unwrap();
+    st.directional = gpu_fb.raw[feedback::RC_MARKED..=feedback::RC_REFLECTED]
+        .try_into()
+        .unwrap();
     st.light_work = gpu_fb.raw[feedback::LIGHT_TILES..=feedback::LIGHT_STOCHASTIC]
         .try_into()
         .unwrap();

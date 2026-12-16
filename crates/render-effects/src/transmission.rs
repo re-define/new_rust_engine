@@ -15,7 +15,6 @@ struct Push {
     visibility: u64,
     tlas: u64,
     bindings: u64,
-    lights: u64,
     sky_sh: u64,
     lighting: u32,
     normal: u32,
@@ -26,7 +25,7 @@ struct Push {
     width: u32,
     height: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 80);
+const _: () = assert!(std::mem::size_of::<Push>() == 72);
 
 pub struct Transmission;
 impl RenderSystem for Transmission {
@@ -56,7 +55,6 @@ impl RenderSystem for Transmission {
             visibility: targets.vis64_buf.device_address,
             tlas,
             bindings: scene.rays.bindings,
-            lights: frame.lights_buf.device_address,
             sky_sh: scene.sky_sh_buf.device_address,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,

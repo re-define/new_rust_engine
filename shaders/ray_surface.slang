@@ -87,36 +87,44 @@ bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir,
     return true;
 }
 
-float3 secondaryLight(GpuCamera cam, uint64_t lights, uint64_t tlas,uint64_t table, SurfaceData s) {
-    float3 direct = s.emission;
-    float3 diffuse = diffuseResponse(s);
+float3 diffuseHitLighting(GpuCamera cam,uint64_t tlas,uint64_t table,float3 p,float3 ng,float3 n,
+                          float3 diffuse,float3 emission) {
+    float3 direct=emission;
     uint key=weather(cam).key_light;
     if (key<cam.screen_and_counts.z && any(diffuse>0)) {
         float3 sun=cam.shadow_direction_radius.xyz;
-        float cosine=saturate(dot(s.n,sun));
+        float cosine=saturate(dot(n,sun));
         bool cast=key==cam.primary_shadow_light_idx && (cam.camera_flags&CAMERA_FLAG_SUN_SHADOW)!=0;
-        if(cosine>0 && (!cast || !shadowRay(cam,tlas,table,offsetSurface(s.p,s.ng,sun),sun,10000.0)))
-            direct+=diffuse*(cosine/3.14159265)*keyIlluminance(cam,s.p);
+        if(cosine>0 && (!cast || !shadowRay(cam,tlas,table,offsetSurface(p,ng,sun),sun,10000.0)))
+            direct+=diffuse*(cosine/3.14159265)*keyIlluminance(cam,p);
     }
-    int3 cell=int3(floor((s.p-gridOrigin(cam))/float(WORLD_LIGHT_CELL)));
+    int3 cell=int3(floor((p-gridOrigin(cam))/float(WORLD_LIGHT_CELL)));
     if (any(diffuse>0) && all(cell>=0) && all(cell<WORLD_GRID)) {
         uint offset=worldCellIndex(cell);
-        [loop] for(uint i=0;i<WORLD_LIGHT_SLOTS;i++) {
-            uint id=((uint*)cam.world_light_grid)[offset+i]&4095u;
+        uint* grid=(uint*)cam.world_light_grid;
+        uint tail=grid[offset+WORLD_LIGHT_STRIDE-1u];
+        uint count=WORLD_LIGHT_ANCHORS+min(tail,WORLD_LIGHT_TAIL);
+        [loop] for(uint i=0;i<count;i++) {
+            uint id=grid[offset+i]&4095u;
             if(id==0) break;
             GpuLight l=((GpuLight*)cam.world_lights)[id-1];
             uint kind=uint(l.dir_and_type.w+0.5);
-            float3 d=localLightVector(l,kind,s.p);
+            float3 d=localLightVector(l,kind,p);
             float d2=dot(d,d);
             if (d2<1e-6 || d2>=l.pos_and_range.w*l.pos_and_range.w) continue;
             float3 toward=d*rsqrt(d2);
-            float k=saturate(dot(s.n,toward))*localAttenuation(l,kind,d2)*lightAngularWeight(l,kind,toward);
+            float k=saturate(dot(n,toward))*localAttenuation(l,kind,d2)*lightAngularWeight(l,kind,toward);
             if (k<=0) continue;
-            k*=localBeamVisibility(cam,s.p,d);
+            if(i>=WORLD_LIGHT_ANCHORS) k*=tailWeight(tail);
+            k*=localBeamVisibility(cam,p,d);
             k*=localVisibility(cam,tlas,table,0,(cam.camera_flags&CAMERA_FLAG_LOCAL_SHADOW)!=0,
-                l,s.p,s.ng,cam.screen_and_counts.w^mixBits(offset));
+                l,p,ng,cam.screen_and_counts.w^mixBits(offset));
             direct+=diffuse*l.color_and_power.rgb*(l.color_and_power.w*k/3.14159265);
         }
     }
     return direct;
+}
+
+float3 secondaryLight(GpuCamera cam,uint64_t tlas,uint64_t table,SurfaceData s) {
+    return diffuseHitLighting(cam,tlas,table,s.p,s.ng,s.n,diffuseResponse(s),s.emission);
 }

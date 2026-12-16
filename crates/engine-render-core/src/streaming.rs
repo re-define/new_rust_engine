@@ -92,6 +92,17 @@ pub struct GpuStreamStats {
     pub hiz_recovered_pass2: u32,
     /// Main probes, adaptive probes, reused bounces, cache offers, winners, reflection hits.
     pub radiance: [u32; 6],
+    /// Additional compatible observations incorporated in this publication.
+    pub radiance_merged: u32,
+    /// First-bounce probe directions avoided after validating the receiver.
+    pub gi_saved_rays: u32,
+    /// Surface cache hash queries, insert work and final gather source counts.
+    /// Field order follows feedback::WC_QUERIES through feedback::GI_RAYS.
+    pub world_cache: [u32; 16],
+    /// Directional clipmap demand, work and source counters in feedback order.
+    pub directional: [u32; 9],
+    /// Marked tiles, diffuse receivers and those without interpolation support.
+    pub probe_coverage: [u32; 3],
     /// Tile-center samples, candidate sum, filtered tiles, stochastic tiles.
     pub light_work: [u32; 4],
     pub vsm_pages_requested: u32,

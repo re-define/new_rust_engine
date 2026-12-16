@@ -3,6 +3,8 @@
 
 mod cache;
 mod gi;
+mod radiance;
+mod world_grid;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -11,7 +13,9 @@ use engine_render_core::{
 };
 
 pub use cache::LightingCache;
-pub use gi::{Gi12, GiResources};
+pub use gi::{Gi12, GiResources, ScreenProbeSeeds};
+pub use radiance::RadianceCache;
+pub use world_grid::{WorldLightGrid, WorldOccluders};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -305,48 +309,6 @@ impl RenderSystem for LightGrid {
             false,
         );
 
-        Ok(())
-    }
-}
-
-/// View-frustum froxels cannot supply lights for a hit behind the eye.
-pub struct WorldLightGrid;
-impl RenderSystem for WorldLightGrid {
-    fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.gpu_scene.rays.surface() != 0
-            || env.config.options.indirect == engine_render_core::IndirectMode::Gi12
-            || env.config.options.denoise != engine_render_core::DenoiseMode::Off
-    }
-    fn record(
-        &self,
-        env: &RenderContext,
-        rdg: &mut GpuSystemGraph,
-        _bb: &mut RenderBlackboard,
-    ) -> Result<()> {
-        let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
-        let cam_bda = fb.camera_buf.device_address;
-        let grid = rdg.track_buffer(fb.world_light_grid.handle);
-        rdg.fill_buffer("WorldLightGridReset", grid, 0);
-        let count = env.snapshot.scene.secondary_lights.len() as u32;
-        if count > 0 {
-            let lights = rdg.track_buffer(fb.world_lights.handle);
-            let push = [cam_bda, u64::from(count)];
-            rdg.add_system(
-                "WorldLightGrid",
-                RdgQueue::Graphics,
-                vec![],
-                vec![
-                    (lights, RdgBufferUsage::ComputeStorageRead),
-                    (grid, RdgBufferUsage::ComputeStorageReadWrite),
-                ],
-                GpuCommand::Compute {
-                    pipeline: env.gpu_scene.pipelines.world_light_grid,
-                    push_constants: bytemuck::cast_slice(&push).to_vec(),
-                    groups: [count, 1, 1],
-                },
-                false,
-            );
-        }
         Ok(())
     }
 }

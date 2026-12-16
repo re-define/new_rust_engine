@@ -13,10 +13,11 @@ import common;
 #endif
 #include "secondary_radiance.slang"
 #include "world_cache.slang"
+#include "radiance_cache.slang"
 
 struct ReflectionPush {
     uint64_t camera, visibility, environment, signal;
-    uint64_t tlas, bindings, lights, skySh, cache;
+    uint64_t tlas, bindings, skySh, cache, directional;
     uint lighting,normal,albedo,temporal;
     uint sky,brdf,output,width,height,padding;
 };
@@ -135,30 +136,51 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
                       *(1-smoothstep(52.0,82.0,origin.w));
     if(hit.confidence<0.94 && budget>0.001) {
         RayHit ray;
-        if(closestSurface(cam,pc.bindings,pc.tlas,start,dir,extent,ray)) {
+        // Only broad lobes can tolerate octahedral directional interpolation.
+        // Retain exact hardware hits for mirrors and all nearby blockers.
+        RcRegion region;
+        bool clip=rough>=0.265 && pc.directional!=0 && rcCovered(cam,pc.directional,p,region);
+        float limit=clip?min(extent,max(10.0,2*rcMinimum(region.level))):extent;
+        bool found=closestSurface(cam,pc.bindings,pc.tlas,start,dir,limit,ray);
+        float fraction=1;
+        FarLighting far=(FarLighting)0;
+        bool sampled=false;
+        if(!found && limit<extent){
+            sampled=rcInterpolate(cam,pc.directional,region,p,dir,limit,extent,true,far);
+            if(sampled){
+                countCache(viewFeedback(cam),FB_RC_REFLECTED);
+                fraction=far.hitWeight;
+                ray.t=far.distance;
+            }else {
+                found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,start,dir,limit,extent,ray);
+            }
+        }
+        if(found || (sampled && fraction>0.001)) {
             float3 point=start+ray.t*dir;
-            float3 value;
-            bool onScreen=visibleRadiance(cam,pc.visibility,pc.lighting,pc.normal,point,dir,value);
-            if(!onScreen){
+            float3 value=far.radiance;
+            bool onScreen=false;
+            if(found)onScreen=visibleRadiance(cam,pc.visibility,pc.lighting,pc.normal,point,dir,value);
+            if(found && !onScreen){
                 SurfaceData s;
                 float spread=max(1.0/pc.height,0.25*rough*rough);
                 if(!hitSurface(cam,pc.bindings,ray,point,dir,spread,s)) return hit;
                 bool reused=false;
                 if(pc.cache!=0 && rough>0.15 && s.rough>0.25 && any(diffuseResponse(s)>0)) {
                     uint rev=((GpuMaterial*)cam.cull_materials_bda)[s.material].revision;
-                    SurfaceRecord key=makeSurface(cam,s.p,s.n,rev,diffuseResponse(s),s.emission);
+                    SurfaceRecord key=makeSurface(cam,s.p,s.ng,rev,diffuseResponse(s),s.emission);
                     RadianceRecord old;
-                    if(readCache(cam,pc.cache,key,old) && old.lifetime>1 &&
-                       dot(cacheNormal(old.direction),-dir)>lerp(0.99,0.70,saturate(rough*2))) {
-                        value=unpackRadiance(old.outgoing);
+                    RayBinding binding=((RayBinding*)pc.bindings)[ray.instance+1];
+                    if((*(RayGeometry*)binding.batch).dynamicNormals==0 &&
+                       readCache(cam,pc.cache,key,old) && old.samples>1) {
+                        value=unpackRadiance(old.outgoing)+diffuseResponse(s)*evalSkyLightSH(pc.skySh,s.n);
                         reused=true;
                         countCache(viewFeedback(cam),FB_CACHE_REFLECTED);
                     }
                 }
-                if(!reused)value=outgoingRadiance(cam,pc.lights,pc.tlas,pc.bindings,pc.skySh,s);
+                if(!reused)value=outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s);
             }
             value=throughAir(secondaryAir(cam,p,point),value);
-            float w=(1-hit.confidence)*budget*(1-smoothstep(0.75*extent,extent,ray.t));
+            float w=fraction*(1-hit.confidence)*budget*(1-smoothstep(0.75*extent,extent,ray.t));
             float total=w+hit.confidence;
             if(w>hit.confidence) {
                 hit.source=onScreen?2:3;

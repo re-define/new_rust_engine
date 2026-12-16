@@ -70,8 +70,11 @@ pub enum IndirectMode {
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RadianceMode {
+    /// World surfaces and, on hardware ray queries, distant directional samples.
     #[default]
     Auto,
+    /// Keep the surface cache only.
+    World,
     Off,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -189,9 +192,9 @@ pub struct RenderConfig {
 }
 
 impl RenderConfig {
-    pub fn uses_radiance_cache(&self) -> bool {
+    pub fn uses_world_cache(&self) -> bool {
         self.options.indirect == IndirectMode::Gi12
-            && self.options.radiance_cache == RadianceMode::Auto
+            && self.options.radiance_cache != RadianceMode::Off
     }
     pub fn shadows_enabled(&self) -> bool {
         self.enable_shadows && self.options.shadow != ShadowMode::Off
@@ -324,14 +327,16 @@ impl PixelHistory {
     }
 }
 
-/// Published once per GI frame. Only the previous generation can be sampled.
+/// Read-only handle published after the world-space light update.
+/// The directory, geometry and lighting records share one GPU allocation.
 #[derive(Clone, Copy)]
 pub struct LightingCacheFrame {
-    pub previous: ComputeBuffer,
-    pub current: ComputeBuffer,
-    pub claims: ComputeBuffer,
-    pub candidates: ComputeBuffer,
+    pub cache: ComputeBuffer,
 }
+
+/// Available only when directional probes have finished updating.
+#[derive(Clone, Copy)]
+pub struct DirectionalCache(pub ComputeBuffer);
 
 impl ComputeBuffer {
     pub fn clear(&self, rdg: &mut GpuSystemGraph, pass: &'static str) {
@@ -372,7 +377,31 @@ impl RenderContext<'_> {
         name: &'static str,
         bytes: u64,
     ) -> Result<ComputeBuffer> {
+        self.compute_allocation(rdg, name, bytes, false)
+    }
+
+    /// GPU-written dispatch arguments may share storage with their work queue.
+    pub fn compute_queue(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        name: &'static str,
+        bytes: u64,
+    ) -> Result<ComputeBuffer> {
+        self.compute_allocation(rdg, name, bytes, true)
+    }
+
+    fn compute_allocation(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        name: &'static str,
+        bytes: u64,
+        indirect: bool,
+    ) -> Result<ComputeBuffer> {
         use std::collections::hash_map::Entry;
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        if indirect {
+            usage |= vk::BufferUsageFlags::INDIRECT_BUFFER;
+        }
         let mut pool = self.gpu_scene.targets.compute_buffers.lock().unwrap();
         let (buf, fresh) = match pool.entry(name) {
             Entry::Occupied(e) => (e.into_mut(), false),
@@ -382,17 +411,23 @@ impl RenderContext<'_> {
                     engine_rhi_vulkan::MemoryClass::Compute,
                     name,
                     bytes,
-                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    usage,
                     engine_rhi_vulkan::MemoryLocation::GpuOnly,
                 )?),
                 true,
             ),
         };
-        anyhow::ensure!(buf.size == bytes, "inconsistent buffer size for {name}");
+        anyhow::ensure!(
+            buf.size == bytes && buf.usage.contains(usage),
+            "inconsistent compute allocation for {name}"
+        );
         let id = if fresh {
             rdg.track_buffer(buf.handle)
         } else {
-            rdg.import_graphics_compute(buf.handle)
+            rdg.import_graphics_compute(
+                buf.handle,
+                buf.usage.contains(vk::BufferUsageFlags::INDIRECT_BUFFER),
+            )
         };
         Ok(ComputeBuffer {
             id,

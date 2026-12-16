@@ -62,9 +62,9 @@ pub struct DynamicFrameBuffers {
     pub vsm_dynamic_mask_buf: GpuBuffer,
     /// Packed local light indices per cluster, followed by a global light header.
     pub light_grid_buf: GpuBuffer,
-    /// 128-byte (`uint[32]`) GPU->CPU feedback & telemetry buffer (GpuOnly VRAM for full-speed L2 atomics!)
+    /// GPU-local counters. Allocation and copy lengths follow GpuFeedbackPacket.
     pub feedback_buf: GpuBuffer,
-    /// Host-visible 128-byte DMA readback mirror copied once per frame & read on retired slot `N - 2`.
+    /// Host-visible mirror, read after the producing frame slot retires.
     pub feedback_readback_buf: GpuBuffer,
     /// GPU Cluster DAG + 8-Way Indirect BVH Traversal & `VK_EXT_mesh_shader` + SW Micro-Triangle work queues
     pub dag_indices_buf: GpuBuffer,
@@ -197,7 +197,7 @@ impl DynamicFrameBuffers {
                 {
                     use crate::layout::draw_flags::*;
                     u64::from(
-                        WORLD_LIGHT_XZ * WORLD_LIGHT_XZ * WORLD_LIGHT_Y * (WORLD_LIGHT_SLOTS + 1),
+                        WORLD_LIGHT_XZ * WORLD_LIGHT_XZ * WORLD_LIGHT_Y * (WORLD_LIGHT_STRIDE + 2),
                     ) * 4
                 },
                 Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,

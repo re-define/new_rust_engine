@@ -55,6 +55,7 @@ impl GpuSystem {
         let op = match self.kind {
             GpuCommand::Acceleration(_) => "Acceleration",
             GpuCommand::RayQuery { .. } => "RayQuery",
+            GpuCommand::RayQueryIndirect { .. } => "RayQueryIndirect",
             GpuCommand::GraphicsSecondary { .. } => "Draw",
             GpuCommand::Compute { .. } => "Dispatch",
             GpuCommand::ComputeIndirect { .. } => "DispatchIndirect",
@@ -84,7 +85,9 @@ impl GpuSystem {
         };
         match self.kind {
             GpuCommand::Acceleration(_) => access("Acceleration structures".into(), true, false),
-            GpuCommand::RayQuery { .. } => access("Acceleration structures".into(), false, true),
+            GpuCommand::RayQuery { .. } | GpuCommand::RayQueryIndirect { .. } => {
+                access("Acceleration structures".into(), false, true)
+            }
             _ => {}
         }
         for &a in &self.image_accesses {

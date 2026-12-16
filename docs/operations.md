@@ -37,7 +37,7 @@ $render = Get-Content "$out/auto/render.json" -Raw -Encoding UTF8 | ConvertFrom-
 $world.metadata.frame_index -eq $render.frame_index
 $world.nodes | Sort-Object level | Format-Table name,level,batch,queue,detail
 $render.systems.nodes | Where-Object { $_.skipped } | Select-Object name,group
-$render.gpu.nodes | Where-Object { $_.name -match 'Shadow|Direct|Gi12' } |
+$render.gpu.nodes | Where-Object { $_.name -match 'Shadow|Direct|Gi|WorldCache|Radiance' } |
     Format-Table name,queue,batch,skipped
 $render.rhi | Select-Object index,queue,family,valid_bits,duration_ms
 ```
@@ -102,6 +102,7 @@ cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 | 固定相机和时间，只改变抖动 | 轮廓出现周期性亮边 | 可见性、细几何覆盖、运动向量、历史抖动修正 |
 | `--direct mega` 和 `--direct clustered` | 局部光附近闪点变化 | 光网格、光源采样和可见性。空间 GI 滤波不直接处理直接高光 |
 | `--gi gi12` 和 `--gi ibl` | 新显露区域残影变化 | GI 追踪、历史拒绝、深度和法线。两条路径的稳态亮度允许不同 |
+| `--radiance-cache auto`、`world` 和 `off` | 方向与表面缓存分别贡献多少 | 查看 `World cache hash`、`Gather per frame`、`Radiance cache` 与 `Probe coverage`。命中率和整帧时间一起看。详见[判读说明](world-cache.md) |
 | 自动阴影和 VSM | 树冠影子或动态物体影子不同 | 确认自动模式选中的后端，检查光追姿态或 VSM 缓存失效 |
 | 固定视角，只改变静态聚合策略 | 整个剪影改变 | 核对来源覆盖、首选页是否已就绪、投影误差和交接行是否被裁掉。逐像素示例见[切换连续性](afterlight.md#切换连续性) |
 

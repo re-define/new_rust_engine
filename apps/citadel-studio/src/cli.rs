@@ -13,7 +13,7 @@ pub(super) const HELP: &str =
   [--clouds scene|clear|overcast] [--fog scene|off]
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|world|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -237,8 +237,9 @@ impl Options {
                             opts.render.radiance_cache =
                                 match value::<String>(&mut args, &flag)?.as_str() {
                                     "auto" => RadianceMode::Auto,
+                                    "world" => RadianceMode::World,
                                     "off" => RadianceMode::Off,
-                                    _ => bail!("--radiance-cache expects auto|off"),
+                                    _ => bail!("--radiance-cache expects auto|world|off"),
                                 }
                         }
                         "--reflections" | "--transmission" => {
@@ -570,6 +571,16 @@ mod tests {
         assert_eq!(defaults.transmission, SurfaceMode::Hybrid);
         assert_eq!(defaults.clouds, CloudMode::Clear);
         assert_eq!(defaults.fog, FogMode::Off);
+        assert_eq!(defaults.radiance_cache, RadianceMode::Auto);
+        assert_eq!(
+            parse("--radiance-cache world")?.render.radiance_cache,
+            RadianceMode::World
+        );
+        assert_eq!(
+            parse("--radiance-cache off")?.render.radiance_cache,
+            RadianceMode::Off
+        );
+        assert!(parse("--radiance-cache local").is_err());
         assert_eq!(
             parse("--reflections off")?.render.reflections,
             SurfaceMode::Off

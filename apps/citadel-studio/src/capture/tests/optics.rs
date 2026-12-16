@@ -301,24 +301,80 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
         ..Default::default()
     })?;
     let bounce = capture(&mut e, &cam, phase, 54)?;
-    let counts = e
+    let stats = e
         .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
         .metrics
-        .gpu_stream
-        .radiance;
-    let [main, _, _, offers, stored, _] = counts;
+        .gpu_stream;
+    let counts = stats.radiance;
+    let [main, adaptive, _, offers, stored, _] = counts;
+    let [
+        queries,
+        hits,
+        parents,
+        _,
+        reads,
+        _,
+        _,
+        no_data,
+        _,
+        _,
+        active,
+        screen,
+        surface,
+        shaded,
+        sky,
+        rays,
+    ] = stats.world_cache;
+    let [
+        marked,
+        ready,
+        traced,
+        cold,
+        rc_screen,
+        rc_world,
+        rc_sky,
+        far,
+        _,
+    ] = stats.directional;
+    let [candidates, pixels, gaps] = stats.probe_coverage;
+    use engine_render_core::layout::draw_flags::{RC_BUDGET, RC_RES, WC_CAPACITY};
+    println!(
+        "Surface {:?}, directional {:?}, coverage {:?}",
+        stats.world_cache, stats.directional, stats.probe_coverage
+    );
+    assert_eq!(rays, screen + surface + shaded + far + sky);
+    assert!(rays >= main + adaptive && rays <= 4 * (main + adaptive));
+    assert!(candidates >= adaptive && pixels > gaps);
+    assert!(hits > 0 && parents <= hits && hits <= queries);
+    assert!(queries <= reads && reads <= 2 * queries);
+    assert!(active >= stored && active <= WC_CAPACITY && no_data == 0);
+    assert!(
+        marked >= ready && ready > 0 && traced <= marked && traced <= RC_BUDGET && cold <= traced
+    );
+    assert!(traced > 0 && rc_screen + rc_world + rc_sky <= traced * RC_RES * RC_RES);
+    assert!(far > 0);
+    assert!(stats.radiance_merged > 0 && stored + stats.radiance_merged <= offers);
     assert!(
         main > 0 && offers >= main && stored > 0 && stored < offers,
         "{counts:?}"
     );
+    e.render_config.options.radiance_cache = engine_render_core::RadianceMode::World;
+    let world = capture(&mut e, &cam, phase, 32)?;
+    let world_stats = e
+        .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
+        .metrics
+        .gpu_stream;
+    assert!(world_stats.world_cache[1] > 0);
+    assert_eq!(world_stats.directional, [0; 9]);
     e.render_config.options.radiance_cache = engine_render_core::RadianceMode::Off;
     let uncached = capture(&mut e, &cam, phase, 32)?;
     let disabled = e
         .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
         .metrics
-        .gpu_stream
-        .radiance;
-    assert_eq!(disabled[2..], [0; 4]);
+        .gpu_stream;
+    assert_eq!(disabled.radiance[2..], [0; 4]);
+    assert_eq!(disabled.world_cache[0..11], [0; 11]);
+    assert_eq!(disabled.directional, [0; 9]);
     e.render_config.options.radiance_cache = engine_render_core::RadianceMode::Auto;
     e.render_config.options.indirect = IndirectMode::Ibl;
     let control = capture(&mut e, &cam, phase, 10)?;
@@ -326,13 +382,77 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     let _ = capture(&mut e, &cam, phase, 32)?;
     e.world.despawn(lamp);
     let unlit = capture(&mut e, &cam, phase, 12)?;
+    // Splitting an unshadowed lamp into many coincident emitters with the
+    // same total flux cannot make the secondary surface go dark.
+    for _ in 0..96 {
+        e.world.spawn(EntitySpawnDesc {
+            tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
+            world_position: cam.world_pos - DVec3::Z * 4.2,
+            light: Some(LightComponent::point([1., 0., 0.], 200. / 96., 4., 0.1)),
+            ..Default::default()
+        })?;
+    }
+    let split = capture(&mut e, &cam, phase, 54)?;
+    check_near_occlusion(&mut e, &cam, phase, dark[0])?;
+    println!("96 hidden lamps {split:?} compared to one {bounce:?}");
     println!(
-        "Hidden lamp off {dark:?}, on {bounce:?}, IBL {control:?}, uncached {uncached:?}, removed {unlit:?}, counters {counts:?}"
+        "Hidden lamp off {dark:?}, on {bounce:?}, IBL {control:?}, world {world:?}, uncached {uncached:?}, removed {unlit:?}, counters {counts:?}"
     );
     assert!((unlit[0] - dark[0]).abs() < 7.);
+    assert!((split[0] - bounce[0]).abs() < 9.);
     assert!((uncached[0] - bounce[0]).abs() < 20.);
+    assert!((world[0] - bounce[0]).abs() < 20.);
     assert!(bounce[0] > dark[0] + 10. && bounce[0] > control[0] + 10.);
     assert!(bounce[0] > bounce[1] + 10.);
+    Ok(())
+}
+
+fn check_near_occlusion(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+    dark: f32,
+) -> Result<()> {
+    use engine_render_core::RadianceMode;
+    // A near black wall must win over an already valid bright far field.
+    // The receiver and all lights remain in place through this transition.
+    let black = e.assets.insert_named(
+        "bounce/absorber",
+        MaterialAsset {
+            base_color: [0., 0., 0., 1.],
+            roughness: 1.,
+            metallic: 0.,
+            ..Default::default()
+        },
+    );
+    for mode in [RadianceMode::Auto, RadianceMode::World, RadianceMode::Off] {
+        e.render_config.options.radiance_cache = mode;
+        let warm = capture(e, cam, phase, 32)?[0];
+        let blocker = panel(e, cam, black.id, -0.75, 48.)?;
+        let blocked = capture(e, cam, phase, 1)?[0];
+        let steady = capture(e, cam, phase, 18)?[0];
+        e.world.set_world_transform(
+            blocker,
+            cam.world_pos - DVec3::Z * 14.,
+            glam::Quat::IDENTITY,
+            None,
+        );
+        let moved = capture(e, cam, phase, 1)?[0];
+        e.world.set_world_transform(
+            blocker,
+            cam.world_pos - DVec3::Z * 0.75,
+            glam::Quat::IDENTITY,
+            None,
+        );
+        let back = capture(e, cam, phase, 1)?[0];
+        e.world.despawn(blocker);
+        let reopened = capture(e, cam, phase, 1)?[0];
+        println!(
+            "Occlusion {mode:?} warm {warm} inserted {blocked} steady {steady} moved {moved} returned {back} removed {reopened}"
+        );
+        assert!(blocked < dark + 15. && steady < dark + 15. && back < dark + 15.);
+        assert!(warm > 150. && (reopened - warm).abs() < 30. && (moved - warm).abs() < 30.);
+    }
     Ok(())
 }
 

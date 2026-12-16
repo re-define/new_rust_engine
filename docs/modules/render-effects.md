@@ -8,7 +8,7 @@
 
 ## 执行顺序
 
-1. `ReflectionTrace` 先沿屏幕深度追踪，低置信度且高光贡献明显时查询硬件几何。交点可以复用屏内辐射，或求值真实材质和光源。`TemporalReflections` 重建后，`ReflectionComposite` 加上置信度乘以命中项和环境镜面项的差值。纯黑也能有效遮挡。
+1. `ReflectionTrace` 先沿屏幕深度追踪，低置信度且高光贡献明显时查询硬件几何。真实命中可以复用屏内辐射、World Cache，或求值实际材质和光源。较粗糙的波瓣在近段无遮挡、八角探针都有效时才插值[远场方向光](../world-cache.md)。`TemporalReflections` 重建后，`ReflectionComposite` 加上置信度乘以命中项和环境镜面项的差值。黑色命中依然能遮挡天空。
 2. `Transmission` 检查本帧绑定。对透明 PBR 介质计算菲涅耳、折射和 Beer 吸收。平行薄片使用标注厚度，闭合体追到同实例出口，限定相继三层，最多两次额外内部反射。屏幕模式只读方向和深度吻合的可见背景。细节见[分层透射](../rendering-progress.md)。
 3. `AtmosphereComposite` 按深度合成天空与大气透视。默认 `--clouds clear --fog off`，不生成云场，不执行 `VolumetricFogInjectPass` 或 `VolumetricFogIntegratePass`。使用 `--clouds scene` 或 `--fog scene` 才会请求相应工作。
 4. `PcgGrid` 或 `PcgScatter` 生成 `PcgPoints`。关闭 PCG 时粒子仍可使用邻近发射器。点缓冲与世界分区的实体编号独立。

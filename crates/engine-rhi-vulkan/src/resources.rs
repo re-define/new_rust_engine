@@ -10,6 +10,7 @@ use std::sync::{
 /// Device or host-visible Vulkan buffer backed by `gpu-allocator`, with optional 64-bit BDA.
 pub struct GpuBuffer {
     pub handle: vk::Buffer,
+    pub usage: vk::BufferUsageFlags,
     pub size: u64,
     pub device_address: u64,
     allocation: Option<DeviceAllocation>,
@@ -65,6 +66,7 @@ impl GpuBuffer {
             handle,
             size,
             device_address: 0,
+            usage,
             allocation: None,
             device,
         };

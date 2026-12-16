@@ -15,7 +15,7 @@ import common;
 #endif
 
 struct TransmissionPush {
-    uint64_t camera,visibility,tlas,bindings,lights,skySh;
+    uint64_t camera,visibility,tlas,bindings,skySh;
     uint lighting,normal,albedo,sky,brdf,output,width,height;
 };
 [[vk::push_constant]] ConstantBuffer<TransmissionPush> pc;
@@ -173,7 +173,7 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
             if(!hitSurface(cam,pc.bindings,hit,p,dir,max(1.0/pc.height,0.15*rough*rough),s)) return light;
             GpuMaterial next=surfaceMaterial(cam,s.material);
             if(!clearMedium(next))
-                return light+weight*outgoingRadiance(cam,pc.lights,pc.tlas,pc.bindings,pc.skySh,s);
+                return light+weight*outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s);
             // Later interfaces contribute their own reflected environment and emission.
             light+=weight*(s.emission+reflectedSky(lobes(next,s.tangent),s.base,s.metal,
                 saturate(-dot(dir,s.n)),s.rough,reflect(dir,s.n),pc.sky,pc.brdf));

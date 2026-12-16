@@ -88,7 +88,12 @@ impl GpuSystemGraph {
                 );
             }
             match system.kind {
-                GpuCommand::ComputeIndirect {
+                GpuCommand::RayQueryIndirect {
+                    args_buffer,
+                    args_offset,
+                    ..
+                }
+                | GpuCommand::ComputeIndirect {
                     args_buffer,
                     args_offset,
                     ..
@@ -175,7 +180,9 @@ impl GpuSystemGraph {
             // barriers for these opaque device addresses.
             match system.kind {
                 GpuCommand::Acceleration(_) => acceleration.access(&mut dependencies, i, true),
-                GpuCommand::RayQuery { .. } => acceleration.access(&mut dependencies, i, false),
+                GpuCommand::RayQuery { .. } | GpuCommand::RayQueryIndirect { .. } => {
+                    acceleration.access(&mut dependencies, i, false)
+                }
                 _ => {}
             }
             for &a in &system.image_accesses {

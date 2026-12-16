@@ -459,7 +459,13 @@ impl GpuSystemGraph {
                         push_constants,
                         groups,
                     },
-                    GpuCommand::ComputeIndirect {
+                    GpuCommand::RayQueryIndirect {
+                        pipeline,
+                        push_constants,
+                        args_buffer,
+                        args_offset,
+                    }
+                    | GpuCommand::ComputeIndirect {
                         pipeline,
                         push_constants,
                         args_buffer,

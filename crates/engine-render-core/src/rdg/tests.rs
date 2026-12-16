@@ -607,3 +607,44 @@ fn invalid_resources_mips_and_alias_lifetimes_report_the_system() {
     let msg = fail(g);
     assert!(msg.contains("Last") && msg.contains("Conflict"));
 }
+
+#[test]
+fn indirect_ray_queries_consume_arguments_and_shader_data() {
+    let mut g = GpuSystemGraph::new();
+    g.capture(GraphSnapshot::default());
+    let args = g.import_graphics_compute(vk::Buffer::from_raw(1), true);
+    assert!(
+        g.buffers[args.0 as usize]
+            .stage
+            .contains(vk::PipelineStageFlags2::DRAW_INDIRECT)
+    );
+    g.add_system(
+        "Schedule",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(args, RdgBufferUsage::ComputeStorageWrite)],
+        dispatch(),
+        false,
+    );
+    g.add_system(
+        "Trace",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(args, RdgBufferUsage::ComputeStorageRead)],
+        GpuCommand::RayQueryIndirect {
+            pipeline: vk::Pipeline::null(),
+            push_constants: vec![],
+            args_buffer: args,
+            args_offset: 0,
+        },
+        true,
+    );
+    assert!(matches!(
+        g.passes[1].buffer_accesses[0].1,
+        RdgBufferUsage::IndirectAndComputeRead
+    ));
+    let (_, report) = g.compile(0, vec![]).unwrap();
+    assert_eq!(report.executed_passes, 2);
+    assert_eq!(report.graph.unwrap().gpu.edges.len(), 1);
+    assert_eq!(report.generated_buffer_barriers, 2);
+}

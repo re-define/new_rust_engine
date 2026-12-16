@@ -5,8 +5,11 @@ import common;
 #include "air_segment.slang"
 #include "light_sampling.slang"
 #include "world_cache.slang"
+#include "world_cache_write.slang"
 #include "light_reservoir.slang"
 
+#include "probe_support.slang"
+#include "radiance_cache.slang"
 struct TestPush { uint64_t output; };
 [[vk::push_constant]] ConstantBuffer<TestPush> pc;
 
@@ -22,24 +25,28 @@ void main() {
     float3 up=float3(0,1,0);
     SurfaceRecord a=makeSurface(cam,p,up,37,0.6,0);
     SurfaceRecord b=makeSurface(cam,p,-up,37,0.6,0);
-    r[0]=cellSlot(a)!=cellSlot(b) && !sameSurface(cam,a,b);
+    r[0]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(cam,a,b);
     GpuCamera next=cam;
     next.cacheAnchor.x++;
     next.cacheFraction.x=0.25;
     b=makeSurface(next,p-float3(0.5,0,0),up,37,0.6,0);
-    r[1]=cellSlot(a)==cellSlot(b) && sameSurface(cam,a,b);
+    r[1]=surfaceHash(a)==surfaceHash(b) && sameSurface(cam,a,b);
     r[2]=distance(recordPosition(cam,a),p)<0.001;
     b.revision++;
     r[3]=!sameSurface(cam,a,b);
     b=a;b.emission=packRadiance(float3(6,0,0));
     r[4]=!sameSurface(cam,a,b);
-    b=a;a.cell=int3(95,0,0);b.cell=int3(208,0,0);
-    r[5]=cellSlot(a)==cellSlot(b) && !sameSurface(cam,a,b);
+    // Swapping the two odd hash factors gives equal products and
+    // therefore an actual collision with distinct signed coordinates.
+    SurfaceRecord left=a,right=a;
+    left.cell=int3(19349663,0,0);
+    right.cell=int3(0,73856093,0);
+    r[5]=surfaceHash(left)==surfaceHash(right) && !sameSurface(cam,left,right);
     RadianceRecord old=(RadianceRecord)0;
-    old.samples=2;old.frame=23;old.lifetime=6;
-    r[6]=alive(cam,old);
+    old.samples=2;old.frame=23;
+    r[6]=keepWorldRecord(cam,old,6u);
     old.frame--;
-    r[7]=!alive(cam,old);
+    r[7]=!keepWorldRecord(cam,old,6u);
     GpuMaterial m=(GpuMaterial)0;
     m.coat=float4(1,0.15,0,1.5);
     Lobes l=lobes(m,float3(1,0,0));
@@ -53,7 +60,7 @@ void main() {
     r[12]=isfinite(localAttenuation(lamp,1,0)) && localAttenuation(lamp,1,16)==0;
     r[13]=all(abs(offsetSurface(0,up,-up)+up*0.012)<0.00001);
     r[14]=sizeof(SurfaceRecord)==32 && sizeof(RadianceRecord)==32;
-    r[15]=sizeof(Observation)==64 && sizeof(GpuMaterial)==208 && sizeof(GpuVoxelCell)==24;
+    r[15]=sizeof(WorldVertex)==48 && sizeof(WorldSum)==32 && sizeof(GpuMaterial)==208 && sizeof(GpuVoxelCell)==24;
     float3 scene=float3(0.15,3.0,16.0);
     r[16]=all(abs(exposeScene(scene,-1.0)*2.0-exposeScene(scene,0.0))<0.00001);
     r[17]=luminanceBin(float3(asfloat(0x7f800000u)))==0 && luminanceBin(float3(asfloat(0x7fc00000u)))==0
@@ -135,4 +142,82 @@ void main() {
     [unroll] for(uint j=0;j<5;++j) offerLight(picked,best,j,1,1,0.9);
     finishLights(picked,best,0.9);
     r[48]=all(picked.mass==1) && all(picked.total==float4(2,1,1,1)) && picked.id.x==1;
+    r[49]=cacheFace(float3(1,0,0))==0 && cacheFace(float3(-1,0,0))==1 &&
+          cacheFace(up)==2 && cacheFace(-up)==3 &&
+          cacheFace(float3(0,0,1))==4 && cacheFace(float3(0,0,-1))==5;
+    SurfaceRecord parent=moveToLevel(cam,a,p,1u);
+    r[50]=distance(recordPosition(cam,parent),p)<0.002 && !sameSurface(cam,a,parent);
+    uint3 merged=quantizeWorldLight(float3(1,0.5,0.25))+3u*quantizeWorldLight(float3(3,0.5,0.25));
+    r[51]=all(meanWorldLight(merged,4u)==float3(2.5,0.5,0.25));
+    r[52]=all(limitRadiance(float3(64,12,-2))==float3(32,6,0));
+    r[53]=matchingSlot(uint4(13,0,25,0),25)==2 && matchingSlot(uint4(0,0,0,0),25)==WC_UNUSED;
+    old.frame=cam.screen_and_counts.w;
+    old.samples=0;
+    r[54]=!keepWorldRecord(cam,old,WC_MAX_AGE) && vertexSlot((WorldVertex)0)==0;
+    r[55]=tailWeight(0)==1 && tailWeight(WORLD_LIGHT_TAIL)==1 &&
+          tailWeight(92u)*float(WORLD_LIGHT_TAIL)==92.0;
+    int3 lastCell=WORLD_GRID-1;
+    r[56]=worldCellIndex(lastCell)+WORLD_LIGHT_STRIDE==influenceIndex(int3(0));
+    Probe seed=(Probe)0;
+    seed.normal=float4(up,2);
+    seed.position=float4(p,778);
+    Probe other=seed;
+    other.position.x+=0.2;
+    r[57]=redundantSeed(seed,other,1.0,float2(0.25,0)) &&
+        !redundantSeed(seed,other,1.0,float2(1.0,0));
+    other.position.w++;
+    r[58]=seedSupport(seed,other,1.0)==0;
+    other=seed;
+    other.position.y+=1.0;
+    r[59]=seedSupport(seed,other,1.0)<0.2 && !redundantSeed(seed,other,1.0,0);
+    other=seed;
+    other.normal.xyz=-up;
+    r[60]=seedSupport(seed,other,1.0)==0 && sizeof(Probe)==48;
+    r[61]=all(decodeJob(rayJob(462715,4,3))==uint3(462715,4,3)) &&
+          all(decodeJob(rayJob(0,1,0))==uint3(0,1,0));
+    r[62]=sizeof(RcCell)==24 && sizeof(RcRay)==12 && RC_RAYS==64;
+    bool roundtrip=true;
+    for(uint i=0;i<RC_RAYS;i++)roundtrip=roundtrip && rcDirectionIndex(rcDirection(i))==i;
+    r[63]=roundtrip;
+    RcRegion rc0,rc1;
+    r[64]=rcRegion(cam,p,rc0) && rcRegion(next,p-float3(0.5,0,0),rc1)
+        && rc0.level==rc1.level && all(rc0.cell==rc1.cell) && distance(rc0.fraction,rc1.fraction)<1e-4;
+    bool ring=true;
+    for(uint j=0;j<RC_LEVELS;j++) {
+        int3 origin=rcOrigin(cam,j);
+        int3 coord=origin+int3(RC_SIDE-1,0,RC_SIDE/2);
+        uint slot=rcIndex(coord,j);
+        ring=ring && all(rcCoord(cam,slot)==coord) &&
+             rcIndex(coord+int3(RC_SIDE,0,0),j)==slot && slot/RC_CELLS==j;
+    }
+    r[65]=ring && !rcRegion(cam,float3(-90.0,0,0),rc1);
+    r[66]=rcRank(false,3,1)<rcRank(true,0,24) && rcRank(true,0,10)<rcRank(true,0,1)
+        && rcRank(true,0,20)<rcRank(true,3,20);
+    float3 recon=rcLocation(cam,rc0.cell,rc0.level)+rc0.fraction*rcStep(rc0.level);
+    r[67]=distance(recon,p)<0.001;
+    uint corners=0;
+    for(uint j=0;j<8;j++) {
+        int3 q=rcCorner(j);
+        corners|=1u<<uint(q.x+2*q.y+4*q.z);
+    }
+    r[68]=corners==255u && rcMinimum(1)>3.46 && rcMinimum(1)<3.47;
+    other=seed;
+    other.position.w++;
+    other.position.x+=0.10;
+    r[69]=coplanarSupport(seed.position.xyz,up,1,other)>0.95;
+    other.position.y+=0.05;
+    r[70]=coplanarSupport(seed.position.xyz,up,1,other)==0;
+    other=seed;
+    other.normal.xyz=normalize(float3(0.8,0.2,0));
+    r[71]=coplanarSupport(seed.position.xyz,up,1,other)==0;
+    // Non-divisible groups still cover every requested tile without overflow.
+    uint visited=0;
+    for(uint f=0;f<4;f++)for(uint j=0;j<3;j++)
+        visited|=1u<<worldPathTile(j,4u,10u,f);
+    r[72]=visited==1023u && worldPathTile(0,1,1,31)==0;
+    b=a;
+    b.position^=128u<<8;
+    r[73]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(cam,a,b);
+    r[74]=probeThread(uint3(0,1,0))==65535u*64 && probeThread(uint3(123,0,0))==123;
+    r[75]=geometryIndex(lastCell)+1u==uint(WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y*(WORLD_LIGHT_STRIDE+2));
 }
