@@ -4247,6 +4247,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-render-core",
+ "engine-rhi-vulkan",
 ]
 
 [[package]]

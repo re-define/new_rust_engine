@@ -14,6 +14,18 @@ pub const MAX_LIGHTS: u32 = 1 << LIGHT_INDEX_BITS;
 pub const LIGHT_CELL_WORDS: u32 = 1 + MAX_LIGHTS.div_ceil(32 / LIGHT_INDEX_BITS);
 const _: () = assert!(MAX_LIGHTS.is_multiple_of(32 * 32));
 pub const GLOBAL_LIGHT_WORDS: u32 = 16;
+pub const LIGHT_PARENT_WIDTH: u32 = 4;
+pub const LIGHT_PARENTS: [u32; 3] = [
+    LIGHT_GRID[0].div_ceil(LIGHT_PARENT_WIDTH),
+    LIGHT_GRID[1].div_ceil(LIGHT_PARENT_WIDTH),
+    LIGHT_GRID[2].div_ceil(LIGHT_PARENT_WIDTH),
+];
+pub const LIGHT_GRID_CELLS: u32 = LIGHT_GRID[0] * LIGHT_GRID[1] * LIGHT_GRID[2];
+pub const LIGHT_GRID_WORDS: u32 = LIGHT_GRID_CELLS * LIGHT_CELL_WORDS
+    + GLOBAL_LIGHT_WORDS
+    + LIGHT_PARENTS[0] * LIGHT_PARENTS[1] * LIGHT_PARENTS[2] * (MAX_LIGHTS / 32);
+
+const _: () = assert!(LIGHT_GRID_WORDS <= u32::MAX / 4);
 pub const FOG_TILE: [u32; 2] = [160, 90];
 pub const FOG_ATLAS_SIDE: u32 = 8;
 // One bit per 16x16 texel tile in the 2048² fallback cascade.

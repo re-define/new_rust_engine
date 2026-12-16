@@ -49,9 +49,9 @@ pub use rdg::{
     RenderGraphCapture,
 };
 pub use signals::{
-    ComputeBuffer, DiffuseExitance, DiffuseSignal, DirectionalCache, FilteredShadow,
-    LightingCacheFrame, PixelHistory, ScreenProbeSeeds, SkySpecular, SpecularSignal,
-    StochasticDirect,
+    CameraLightGrid, ComputeBuffer, DiffuseExitance, DiffuseSignal, DirectionalCache,
+    FilteredShadow, LightingCacheFrame, PixelHistory, ScreenProbeSeeds, SkySpecular,
+    SpecularSignal, StochasticDirect,
 };
 pub use snapshot::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, ExtractionCache, FAR_SHADOW_MIN_RADIUS_M,

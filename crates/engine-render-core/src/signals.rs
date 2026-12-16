@@ -8,6 +8,14 @@ pub struct ComputeBuffer {
     pub address: u64,
     pub fresh: bool,
 }
+/// Camera-relative local light lists and global prefix, in layout::LIGHT_GRID
+/// order. The producer owns the choice of broad phase and any scratch space.
+#[derive(Clone, Copy)]
+pub struct CameraLightGrid {
+    pub id: RdgBufferId,
+    pub address: u64,
+}
+
 /// Scene-linear reflected diffuse light plus emission (RGB9E5 per pixel).
 /// Never contains camera-facing highlights, ambient or indirect light. Only
 /// published when a secondary lighting consumer requests screen hit shading.
@@ -15,6 +23,17 @@ pub struct ComputeBuffer {
 pub struct DiffuseExitance(pub ComputeBuffer);
 
 impl crate::RenderBlackboard {
+    pub fn read_light_grid(
+        &self,
+        buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    ) -> anyhow::Result<u64> {
+        let grid = self.get_custom::<CameraLightGrid>().ok_or_else(|| {
+            anyhow::anyhow!("light grid provider must publish the requested camera grid")
+        })?;
+        buffers.push((grid.id, RdgBufferUsage::ComputeStorageRead));
+        Ok(grid.address)
+    }
+
     pub fn read_exitance(
         &self,
         buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,

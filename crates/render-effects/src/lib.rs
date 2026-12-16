@@ -12,7 +12,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderSystem,
+    RenderBlackboard, RenderContext, RenderRequests, RenderSystem,
 };
 pub use particles::{ParticleEnergy, ParticleStage, PcgPoints, WorldScatter};
 pub use reflections::Reflections;
@@ -60,6 +60,11 @@ pub enum Atmosphere {
 }
 
 impl RenderSystem for Atmosphere {
+    fn request_resources(&self, r: &mut RenderRequests<'_>) {
+        if matches!(self, Self::FogInject) && r.config.fog_enabled() {
+            r.camera_light_grid();
+        }
+    }
     fn is_enabled(&self, env: &RenderContext) -> bool {
         matches!(self, Self::Composite) || env.config.fog_enabled()
     }
@@ -87,7 +92,6 @@ impl RenderSystem for Atmosphere {
         let [gx, gy] = FOG_TILE.map(|d| d.div_ceil(8));
         match self {
             Self::FogInject => {
-                let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
                 let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
                 let tlas = env.gpu_scene.rays.primary();
                 let vsm = env.config.shadows_enabled() && tlas == 0;
@@ -95,10 +99,8 @@ impl RenderSystem for Atmosphere {
                     vf_raw_id,
                     RdgUsage::ComputeStorageWrite,
                 )];
-                let mut buffers = vec![
-                    (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
-                    (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
-                ];
+                let mut buffers = vec![(sky_sh_buf, RdgBufferUsage::ComputeStorageRead)];
+                let light_grid_bda = bb.read_light_grid(&mut buffers)?;
                 env.read_clouds(bb, &mut images);
                 if vsm {
                     images.push(RdgImageAccess::all(
@@ -116,7 +118,7 @@ impl RenderSystem for Atmosphere {
                     },
                     camera_bda: cam_bda,
                     lights_bda: fb.lights_buf.device_address,
-                    light_grid_bda: fb.light_grid_buf.device_address,
+                    light_grid_bda,
                     vsm_frame_bda: if vsm {
                         fb.vsm_frame_buf.device_address
                     } else {

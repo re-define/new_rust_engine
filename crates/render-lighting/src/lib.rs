@@ -7,7 +7,9 @@ mod cache;
 mod direct;
 mod dispatch;
 mod gi;
+mod light_grid;
 mod light_guide;
+pub use light_grid::LightGrid;
 mod radiance;
 mod world_grid;
 use anyhow::Result;
@@ -18,9 +20,7 @@ use engine_render_core::{
 };
 
 pub use cache::LightingCache;
-pub use direct::{
-    DirectLighting, FilterLightVisibility, LightGrid, LightProposals, ResampleLocalLights,
-};
+pub use direct::{DirectLighting, FilterLightVisibility, LightProposals, ResampleLocalLights};
 pub use engine_render_core::ScreenProbeSeeds;
 pub use gi::{Gi12, ProbeRayPhases, ProbeRayQueue, ResampleProbeRays};
 pub use light_guide::{LightGuide, WorldVisibility};

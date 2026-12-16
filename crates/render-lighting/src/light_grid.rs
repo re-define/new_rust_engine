@@ -1,0 +1,81 @@
+//! Stable, camera-relative candidates for the direct and volume passes.
+use anyhow::Result;
+use engine_render_core::{
+    CameraLightGrid, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderBlackboard,
+    RenderContext, RenderSystem,
+};
+
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct LightGridPush {
+    camera_bda: u64,
+    light_grid_bda: u64,
+    /// 1 bypasses the parent mask.
+    parent_width: u32,
+    build_parent: u32,
+}
+const _: () = assert!(std::mem::size_of::<LightGridPush>() == 24);
+
+#[cfg(test)]
+mod tests;
+
+pub struct LightGrid;
+impl RenderSystem for LightGrid {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
+        env.lighting.camera_light_grid
+    }
+    fn record(
+        &self,
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        use RdgBufferUsage::{ComputeStorageReadWrite, ComputeStorageWrite};
+        use engine_render_core::layout::{LIGHT_GRID, LIGHT_PARENT_WIDTH, LIGHT_PARENTS};
+        let fb = env.frame_buffers();
+        let grid = rdg.track_buffer(fb.light_grid_buf.handle);
+        let pipeline = env.gpu_scene.pipelines.light_grid_cull;
+        let two_level = env.gpu_scene.active_light_count > 128;
+        let pc = LightGridPush {
+            camera_bda: fb.camera_buf.device_address,
+            light_grid_bda: fb.light_grid_buf.device_address,
+            parent_width: if two_level { LIGHT_PARENT_WIDTH } else { 1 },
+            build_parent: 0,
+        };
+        if two_level {
+            rdg.add_system(
+                "ClusteredLightGridParents",
+                RdgQueue::AsyncCompute,
+                vec![],
+                vec![(grid, ComputeStorageWrite)],
+                GpuCommand::compute(
+                    pipeline,
+                    &LightGridPush {
+                        build_parent: 1,
+                        ..pc
+                    },
+                    LIGHT_PARENTS,
+                ),
+                false,
+            );
+        }
+        let usage = if two_level {
+            ComputeStorageReadWrite
+        } else {
+            ComputeStorageWrite
+        };
+        rdg.add_system(
+            "ClusteredLightGridCullPass",
+            RdgQueue::AsyncCompute,
+            vec![],
+            vec![(grid, usage)],
+            GpuCommand::compute(pipeline, &pc, LIGHT_GRID),
+            false,
+        );
+        bb.insert_custom(CameraLightGrid {
+            id: grid,
+            address: pc.light_grid_bda,
+        });
+        Ok(())
+    }
+}

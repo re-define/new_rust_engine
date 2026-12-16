@@ -311,11 +311,7 @@ impl DynamicFrameBuffers {
             light_grid_buf: buffer(
                 MemoryClass::Frame,
                 "ClusteredLightGrid",
-                u64::from(
-                    crate::layout::LIGHT_GRID.into_iter().product::<u32>()
-                        * crate::layout::LIGHT_CELL_WORDS
-                        + crate::layout::GLOBAL_LIGHT_WORDS,
-                ) * 4,
+                u64::from(crate::layout::LIGHT_GRID_WORDS) * 4,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,

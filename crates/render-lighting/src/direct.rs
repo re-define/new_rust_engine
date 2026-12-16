@@ -14,17 +14,6 @@ use engine_render_core::{
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct LightGridPush {
-    camera_bda: u64,
-    lights_bda: u64,
-    light_grid_bda: u64,
-    light_count: u32,
-    _pad0: u32,
-}
-const _: () = assert!(std::mem::size_of::<LightGridPush>() == 32);
-
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
 struct LightingPush {
     camera_bda: u64,
     stage_output: u64,
@@ -47,41 +36,6 @@ struct LightingPush {
     cutouts: u64,
 }
 const _: () = assert!(std::mem::size_of::<LightingPush>() == 128);
-
-pub struct LightGrid;
-impl RenderSystem for LightGrid {
-    fn record(
-        &self,
-        env: &RenderContext,
-        rdg: &mut GpuSystemGraph,
-        _bb: &mut RenderBlackboard,
-    ) -> Result<()> {
-        let fb = env.frame_buffers();
-        let cam_bda = fb.camera_buf.device_address;
-        let light_grid_buf = rdg.track_buffer(fb.light_grid_buf.handle);
-        let lg_pc = LightGridPush {
-            camera_bda: cam_bda,
-            lights_bda: fb.lights_buf.device_address,
-            light_grid_bda: fb.light_grid_buf.device_address,
-            light_count: env.gpu_scene.active_light_count,
-            _pad0: 0,
-        };
-        rdg.add_system(
-            "ClusteredLightGridCullPass",
-            RdgQueue::AsyncCompute,
-            vec![],
-            vec![(light_grid_buf, RdgBufferUsage::ComputeStorageWrite)],
-            GpuCommand::compute(
-                env.gpu_scene.pipelines.light_grid_cull,
-                &lg_pc,
-                engine_render_core::layout::LIGHT_GRID,
-            ),
-            false,
-        );
-
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy)]
 pub enum DirectLighting {
@@ -239,10 +193,21 @@ impl RenderSystem for DirectLighting {
         matches!(self, Self::Shade) || env.config.options.direct.sampled()
     }
     fn request_resources(&self, r: &mut RenderRequests<'_>) {
+        let sampled = r.config.options.direct.sampled();
         match self {
-            Self::Generate if uses_light_guide(r.config) => r.occluder_revisions(),
-            Self::Visibility if r.config.options.direct.sampled() => r.local_visibility(),
-            Self::Shade if !r.config.options.direct.sampled() => r.local_visibility(),
+            Self::Generate if sampled => {
+                r.camera_light_grid();
+                if uses_light_guide(r.config) {
+                    r.occluder_revisions();
+                }
+            }
+            Self::Visibility if sampled => r.local_visibility(),
+            Self::Shade => {
+                r.camera_light_grid();
+                if !sampled {
+                    r.local_visibility();
+                }
+            }
             _ => {}
         }
     }
@@ -289,9 +254,10 @@ impl RenderSystem for DirectLighting {
                 buffers.push((rdg.track_buffer(scene.material_table_buf.handle), Read));
             }
         }
+        let mut light_grid_bda = 0;
         if !matches!(self, Visibility) {
             buffers.push((rdg.track_buffer(t.surface_buf.handle), Read));
-            buffers.push((rdg.track_buffer(fb.light_grid_buf.handle), Read));
+            light_grid_bda = bb.read_light_grid(&mut buffers)?;
             images.extend([
                 RdgImageAccess::all(bb.gbuf_albedo, ShaderSampledRead),
                 RdgImageAccess::all(bb.gbuf_normal, ShaderSampledRead),
@@ -316,7 +282,7 @@ impl RenderSystem for DirectLighting {
 
         let mut pc = LightingPush {
             camera_bda: fb.camera_buf.device_address,
-            light_grid_bda: fb.light_grid_buf.device_address,
+            light_grid_bda,
             tlas,
             cutouts,
             gbuf: bb.gbuffer_slots(rdg),

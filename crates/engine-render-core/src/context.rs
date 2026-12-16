@@ -249,6 +249,7 @@ pub enum WorldGridDemand {
 /// separately, e.g. the directional cache needs hardware surface queries.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LightingDemand {
+    pub camera_light_grid: bool,
     pub grid: WorldGridDemand,
     pub diffuse_exitance: bool,
     pub diffuse_hit_guide: bool,
@@ -292,6 +293,11 @@ impl RenderRequests<'_> {
     /// Requesting this signal alone never forces a tracing mode or enables GI.
     pub fn diffuse_hit_guide(&mut self) {
         self.lighting.diffuse_hit_guide = true;
+    }
+    /// Ordered, depth-sliced lights for camera receivers, independent of
+    /// secondary lighting and the visibility backend.
+    pub fn camera_light_grid(&mut self) {
+        self.lighting.camera_light_grid = true;
     }
     pub fn world_lights(&mut self) {
         self.lighting.grid = self.lighting.grid.max(WorldGridDemand::Lights);

@@ -65,7 +65,7 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-telemetry](engine-telemetry.md) |
-| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[render-geometry](render-geometry.md)、[render-ngx](render-ngx.md)、[render-shadow](render-shadow.md)、[citadel-studio](citadel-studio.md)（仅测试） |
+| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[render-geometry](render-geometry.md)、[render-ngx](render-ngx.md)、[render-shadow](render-shadow.md)、[citadel-studio](citadel-studio.md)（仅测试）、[render-lighting](render-lighting.md)（仅测试） |
 
 [device.rs](../../crates/engine-rhi-vulkan/src/device.rs) · [resources.rs](../../crates/engine-rhi-vulkan/src/resources.rs) · [commands.rs](../../crates/engine-rhi-vulkan/src/commands.rs) · [batch_pool.rs](../../crates/engine-rhi-vulkan/src/batch_pool.rs) · [rhi_thread.rs](../../crates/engine-rhi-vulkan/src/rhi_thread.rs) · [profiler.rs](../../crates/engine-rhi-vulkan/src/profiler.rs) · [mega.rs](../../crates/engine-rhi-vulkan/src/mega.rs) · [swapchain.rs](../../crates/engine-rhi-vulkan/src/swapchain.rs)
 

@@ -7,3 +7,6 @@ edition.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 engine-render-core.workspace = true
+
+[dev-dependencies]
+engine-rhi-vulkan.workspace = true
