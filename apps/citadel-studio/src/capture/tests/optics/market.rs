@@ -124,6 +124,11 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
         strip(731, 334, 709, 517, 14),
         strip(1161, 214, 1056, 356, 13),
         region(|x, y| (x - 815).abs() <= 15 && (y - 483).abs() <= 12),
+        // Test a short segment with a rough receiver. Its contrast can
+        // disappear even as the full strip remains bright and stable.
+        strip(737, 340, 732, 367, 7),
+        strip(714, 340, 709, 367, 7),
+        strip(760, 340, 755, 367, 7),
     ];
     let enabled = ResamplingOptions {
         direct: true,
@@ -200,6 +205,12 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
     assert!(check("left", &regions[1]) > background + 20.);
     assert!(check("right", &regions[2]) > background + 20.);
     assert!(check("spot", &regions[3]) > background + 10.);
+    let near = check("near", &regions[4]);
+    let adjacent = (check("near_l", &regions[5]) + check("near_r", &regions[6])) * 0.5;
+    assert!(
+        near > adjacent + 15.,
+        "lost near reflection: {near} vs {adjacent}"
+    );
     eprintln!("neon-floor reuse {totals:?}");
     if resample {
         // This view contains no stochastic light tail. Test DI reuse on

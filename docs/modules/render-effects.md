@@ -4,11 +4,11 @@
 
 ## 输入与输出
 
-[反射](../../crates/render-effects/src/reflections.rs)读取已解析照明、几何、天空镜面贡献和上帧可用的表面缓存。[透射](../../crates/render-effects/src/transmission.rs)读取前表面颜色和光学参数。它们通过黑板交换两张已有的光照图。`Atmosphere` 合成 HDR，`WorldScatter` 与 `ParticleStage` 按需提供粒子。
+[反射](../../crates/render-effects/src/reflections.rs)读取已解析照明、几何、天空镜面贡献和由本帧发布的表面与方向缓存。[透射](../../crates/render-effects/src/transmission.rs)读取前表面颜色和光学参数。它们通过黑板交换两张已有的光照图。`Atmosphere` 合成 HDR，`WorldScatter` 与 `ParticleStage` 按需提供粒子。
 
 ## 执行顺序
 
-1. `ReflectionTrace` 先沿屏幕深度追踪，低置信度且高光贡献明显时查询硬件几何。真实命中可以复用屏内辐射、World Cache，或求值实际材质和光源。较粗糙的波瓣在近段无遮挡、八角探针都有效时才插值[远场方向光](../world-cache.md)。默认先执行 `TemporalReflections`，启用[联合光线重建](../reconstruction.md)时保留当帧样本和反射距离，交给后续重建。`ReflectionComposite` 加上置信度乘以命中项和环境镜面项的差值。黑色命中依然能遮挡天空。
+1. `ReflectionTrace` 默认在设备支持时直接追踪硬件几何。`--rays mega` 保留屏幕优先并让硬件补足低置信度命中。真实命中可以复用屏内辐射、World Cache，或求值实际材质和光源。较粗糙的波瓣在近段无遮挡、八角探针都有效时才插值[远场方向光](../world-cache.md)。默认先执行 `TemporalReflections`，启用[联合光线重建](../reconstruction.md)时保留当帧样本和反射距离，交给后续重建。`ReflectionComposite` 加上置信度乘以命中项和环境镜面项的差值。黑色命中依然能遮挡天空。
 2. `Transmission` 检查本帧绑定。对透明 PBR 介质计算菲涅耳、折射和 Beer 吸收。平行薄片使用标注厚度，闭合体追到同实例出口，限定相继三层，最多两次额外内部反射。屏幕模式只读方向和深度吻合的可见背景。细节见[分层透射](../rendering-progress.md)。
 3. `AtmosphereComposite` 按深度合成天空与大气透视。默认 `--clouds clear --fog off`，不生成云场，不执行 `VolumetricFogInjectPass` 或 `VolumetricFogIntegratePass`。使用 `--clouds scene` 或 `--fog scene` 才会请求相应工作。
 4. `PcgGrid` 或 `PcgScatter` 生成 `PcgPoints`。关闭 PCG 时粒子仍可使用邻近发射器。点缓冲与世界分区的实体编号独立。
@@ -25,6 +25,14 @@
 该处理位于 [screenLight](../../shaders/reflections.slang)，所有重建方案共享。它没有增加取样次数，也不改几何命中、置信度、遮挡和环境镜面项。参见[实测对照](../reconstruction.md#反射闪烁的定位与代价)。
 
 启用 [`--restir reflection`](../sampling.md) 时，粗糙波瓣用单位方形坐标做时间和空间重采样。[方向提议](../../shaders/restir_reflections.slang)只影响本次测量。`SpecularSignal.paths` 传递实际追踪的方向与帧号，供反射重建检查命中点。镜面维持确定方向，关闭实验时用独立的编译入口。
+
+### 硬件模式下近处倒影为什么会变短
+
+在花箱附近，反射强度已经按底层材质与清漆各自的粗糙度衰减。旧的硬件补射还按亮度和粗糙度压低命中置信度。混合模式里，屏幕先测到的灯管保留全权重。切换成纯硬件求交后，即使灯管和地面只隔几十厘米也会再暗一次。只减小射线偏移量没有改善。
+
+现在对前 1 米内的真实表面保留波瓣算出的完整贡献，在 1 至 2 米间平滑过渡到原远段权重。远段预算为零时让硬件在 2 米处结束求交，仍可看见近处障碍和发光条。其他情况保留原来的远段、方向缓存和几何续查。`--rays hardware` 下仍允许**命中后**复用同一表面的屏幕着色。
+
+[花箱实机回归](../../apps/citadel-studio/src/capture/tests/optics/market.rs)分别读出靠墙的一段灯带和左右等宽的地砖。每组 224 帧，要求灯带的蓝通道均值超过邻砖均值至少 15 级。还要测每像素时间标准差和短时反向跳变，避免靠抹平细节来降低闪烁。
 
 ## 数据依赖
 

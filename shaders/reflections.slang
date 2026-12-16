@@ -142,18 +142,21 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
         }
     }
 #ifdef USE_RAY_QUERY
-    // Restrict expensive material decoding to glossy, significant misses.
-    // Ramp the ray contribution down rather than cutting at the budget edge.
-    float budget=(1-smoothstep(0.25,0.36,rough))*smoothstep(0.012,0.045,energy)
-                      *(1-smoothstep(52.0,82.0,origin.w));
-    if(hit.confidence<0.94 && budget>0.001) {
+    // The BRDF already scales each reflected lobe. Preserve nearby hits
+    // even on dark, rough surfaces. Fade only distant contributions to the
+    // fallback sky, and shorten the query when the tail has zero weight.
+    const float nearRange=2.0; // metres
+    float farWeight=(1-smoothstep(0.25,0.36,rough))*smoothstep(0.012,0.045,energy)
+                    *(1-smoothstep(52.0,82.0,origin.w));
+    if(hit.confidence<0.94) {
         RayHit ray;
         // Only broad lobes can tolerate octahedral directional interpolation.
         // Retain exact hardware hits for mirrors and all nearby blockers.
         RcRegion region;
-        bool clip=rough>=0.265 && pc.directional!=0 && rcCovered(cam,pc.directional,p,region);
+        bool clip=farWeight>0.0 && rough>=0.265 && pc.directional!=0 && rcCovered(cam,pc.directional,p,region);
         float limit=clip?min(extent,max(10.0,2*rcMinimum(region.level))):extent;
-        bool found=closestSurface(cam,pc.bindings,pc.tlas,start,dir,limit,ray);
+        float rayLimit=farWeight>0.0?limit:nearRange;
+        bool found=closestSurface(cam,pc.bindings,pc.tlas,start,dir,rayLimit,ray);
         float fraction=1;
         FarLighting far=(FarLighting)0;
         bool sampled=false;
@@ -203,7 +206,8 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
                 if(!reused)value=outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s);
             }
             value=throughAir(secondaryAir(cam,p,point),value);
-            float w=fraction*(1-hit.confidence)*budget*(1-smoothstep(0.75*extent,extent,ray.t));
+            float weight=lerp(1.0,farWeight,smoothstep(0.5*nearRange,nearRange,ray.t));
+            float w=fraction*(1-hit.confidence)*weight*(1-smoothstep(0.75*extent,extent,ray.t));
             float total=w+hit.confidence;
             if(w>hit.confidence) {
                 hit.source=onScreen?2:3;
