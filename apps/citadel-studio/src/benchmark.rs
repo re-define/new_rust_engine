@@ -169,6 +169,7 @@ pub(super) fn run_benchmark(
     let mut sum_frustum_vis = 0u64;
     let mut sum_hiz_culled = 0u64;
     let mut sum_hiz_recovered = 0u64;
+    let mut radiance = [0u64; 6];
     let mut sum_vsm_req = 0u64;
     let mut sum_vsm_hits = 0u64;
     let mut sum_vsm_dirty = 0u64;
@@ -238,6 +239,9 @@ pub(super) fn run_benchmark(
         sum_frustum_vis += gs.frustum_visible as u64;
         sum_hiz_culled += gs.hiz_culled_pass1 as u64;
         sum_hiz_recovered += gs.hiz_recovered_pass2 as u64;
+        for (sum, count) in radiance.iter_mut().zip(gs.radiance) {
+            *sum += u64::from(count);
+        }
         sum_vsm_req += gs.vsm_pages_requested as u64;
         sum_vsm_hits += gs.vsm_cache_hits as u64;
         sum_vsm_dirty += gs.vsm_dirty_updates as u64;
@@ -760,6 +764,14 @@ pub(super) fn run_benchmark(
         last_stream.pooled_materials,
         last_stream.virtual_textures_registered,
     );
+    if radiance[0] > 0 {
+        let [primary, adaptive, reused, offers, stored, reflected] =
+            radiance.map(|count| count as f64 / n);
+        println!(
+            "Radiance per frame  main={primary:.1} edge={adaptive:.1} reused={reused:.1} offers={offers:.1} stored={stored:.1} conflicts={:.1} reflected={reflected:.1}",
+            offers - stored
+        );
+    }
     println!(
         "VSM Clipmaps    : Req {:.1}/f | Cache Hit {:.1}% | Dirty Updates {:.1}/f | Physical Pool {}/256",
         sum_vsm_req as f64 / n,

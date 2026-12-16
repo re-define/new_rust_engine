@@ -11,10 +11,11 @@ import common;
 #include "ray_surface.slang"
 #endif
 #include "secondary_radiance.slang"
+#include "world_cache.slang"
 
 struct ReflectionPush {
     uint64_t camera, visibility, environment, signal;
-    uint64_t tlas, bindings, lights, skySh;
+    uint64_t tlas, bindings, lights, skySh, cache;
     uint lighting,normal,albedo,reserved;
     uint sky,brdf,output,width,height,padding;
 };
@@ -141,7 +142,19 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
                 SurfaceData s;
                 float spread=max(1.0/pc.height,0.25*rough*rough);
                 if(!hitSurface(cam,pc.bindings,ray,point,dir,spread,s)) return hit;
-                value=outgoingRadiance(cam,pc.lights,pc.tlas,pc.bindings,pc.skySh,s);
+                bool reused=false;
+                if(pc.cache!=0 && rough>0.15 && s.rough>0.25 && any(diffuseResponse(s)>0)) {
+                    uint rev=((GpuMaterial*)cam.cull_materials_bda)[s.material].revision;
+                    SurfaceRecord key=makeSurface(cam,s.p,s.n,rev,diffuseResponse(s),s.emission);
+                    RadianceRecord old;
+                    if(readCache(cam,pc.cache,key,old) && old.lifetime>1 &&
+                       dot(cacheNormal(old.direction),-dir)>lerp(0.99,0.70,saturate(rough*2))) {
+                        value=unpackRadiance(old.outgoing);
+                        reused=true;
+                        countCache(viewFeedback(cam),FB_CACHE_REFLECTED);
+                    }
+                }
+                if(!reused)value=outgoingRadiance(cam,pc.lights,pc.tlas,pc.bindings,pc.skySh,s);
             }
             float w=(1-hit.confidence)*budget*(1-smoothstep(0.75*extent,extent,ray.t));
             float total=w+hit.confidence;

@@ -31,6 +31,7 @@ pub(crate) struct SurfacePool {
     free: Vec<u32>,
     pub(super) epoch: u64,
     revision: u32,
+    pub(super) edits: u32,
 }
 
 impl SurfacePool {
@@ -157,6 +158,9 @@ impl GpuSceneCache {
                     .then_some((e.slot, k))
                 })
                 .collect::<Vec<_>>();
+            if !dirty.is_empty() {
+                self.surfaces.edits = self.surfaces.edits.wrapping_add(1);
+            }
             dirty.sort_unstable_by_key(|p| p.0);
             for (slot, key) in dirty {
                 self.upload_material(key, assets, slot)?;

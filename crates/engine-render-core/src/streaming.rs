@@ -88,6 +88,8 @@ pub struct GpuStreamStats {
     pub frustum_visible: u32,
     pub hiz_culled_pass1: u32,
     pub hiz_recovered_pass2: u32,
+    /// Main probes, adaptive probes, reused bounces, cache offers, winners, reflection hits.
+    pub radiance: [u32; 6],
     pub vsm_pages_requested: u32,
     pub vsm_cache_hits: u32,
     pub vsm_dirty_updates: u32,

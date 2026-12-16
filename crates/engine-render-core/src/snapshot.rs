@@ -135,8 +135,13 @@ pub struct GpuCamera {
     pub vis_frame_bda: u64,
     pub world_lights: u64,
     pub world_light_grid: u64,
+    /// Integer 4 m world cell and small residual avoid loss of sub-metre keys.
+    pub cache_anchor: [i32; 3],
+    pub sky_revision: u32,
+    pub cache_fraction: [f32; 3],
+    pub surface_epoch: u32,
 }
-const _: () = assert!(std::mem::size_of::<GpuCamera>() == 768);
+const _: () = assert!(std::mem::size_of::<GpuCamera>() == 800);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

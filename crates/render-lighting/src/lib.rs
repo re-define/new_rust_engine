@@ -1,6 +1,7 @@
 //! Lighting systems operate independently on render resources. Every lookup,
 //! filter, cull and shading kernel declares its own GPU read/write set.
 
+mod cache;
 mod gi;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -9,6 +10,7 @@ use engine_render_core::{
     RenderBlackboard, RenderContext, RenderSystem,
 };
 
+pub use cache::LightingCache;
 pub use gi::{Gi12, GiResources};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -295,6 +297,7 @@ pub struct WorldLightGrid;
 impl RenderSystem for WorldLightGrid {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.gpu_scene.rays.surface() != 0
+            || env.config.options.indirect == engine_render_core::IndirectMode::Gi12
     }
     fn record(
         &self,

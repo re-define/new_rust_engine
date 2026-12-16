@@ -534,6 +534,16 @@ impl GpuSceneCache {
         let shadow = crate::snapshot::ShadowView::new(cam, primary);
         let frustum_planes = cam.frustum_planes();
         let light_count = self.active_light_count;
+        let cell = f64::from(crate::layout::draw_flags::WORLD_LIGHT_CELL);
+        let anchor = (cam_wp / cell).floor();
+        // Quantize slow celestial motion, reject abrupt changes immediately.
+        let mut sky_revision = 0u32;
+        if let Some(light) = primary {
+            for f in light.dir_and_type.into_iter().chain(light.color_and_power) {
+                sky_revision =
+                    (sky_revision ^ (f * 256.).round() as i32 as u32).wrapping_mul(16777619);
+            }
+        }
 
         let direction = (cam.target - cam.world_pos).as_vec3().normalize_or_zero();
         let camera_cut = snapshot.time.resets_history()
@@ -629,6 +639,10 @@ impl GpuSceneCache {
             cull_materials_bda: self.material_table_buf.device_address,
             world_lights: self.frame_bufs[slot].world_lights.device_address,
             world_light_grid: self.frame_bufs[slot].world_light_grid.device_address,
+            cache_anchor: anchor.as_ivec3().to_array(),
+            cache_fraction: (cam_wp - anchor * cell).as_vec3().to_array(),
+            sky_revision,
+            surface_epoch: self.surfaces.edits,
             expansion_groups: config
                 .geometry
                 .expansion_groups

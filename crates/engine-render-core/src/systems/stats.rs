@@ -19,6 +19,9 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.frustum_visible = gpu_fb.raw[feedback::FRUSTUM_VISIBLE];
     st.hiz_culled_pass1 = gpu_fb.raw[feedback::HIZ_DEFERRED];
     st.hiz_recovered_pass2 = gpu_fb.raw[feedback::HIZ_RECOVERED];
+    st.radiance = gpu_fb.raw[feedback::GI_PRIMARY..=feedback::CACHE_REFLECTED]
+        .try_into()
+        .unwrap();
     st.vsm_pages_requested = gpu_fb.raw[feedback::VSM_REQUESTED];
     st.vsm_cache_hits = gpu_fb.raw[feedback::VSM_CACHE_HITS];
     st.vsm_dirty_updates = gpu_fb.raw[feedback::VSM_DIRTY];

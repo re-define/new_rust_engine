@@ -23,9 +23,9 @@ pub mod shaders {
 
 pub use blackboard::{RenderBlackboard, RenderImageResource};
 pub use context::{
-    ComputeBuffer, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LocalShadows,
-    ParticleMode, PcgMode, ReflectionMode, RenderConfig, RenderContext, RenderOptions,
-    RenderSystem, SecondaryRays, ShadowMode, SkySpecular,
+    ComputeBuffer, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LightingCacheFrame,
+    LocalShadows, ParticleMode, PcgMode, RadianceMode, ReflectionMode, RenderConfig, RenderContext,
+    RenderOptions, RenderSystem, SecondaryRays, ShadowMode, SkySpecular,
 };
 pub use engine_core::system_graph::SystemSpec;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
@@ -55,3 +55,6 @@ pub use virtual_texture::{
     VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT,
     VT_FLAG_UV_LUT, VirtualTextureSystem,
 };
+
+#[cfg(test)]
+mod optics_tests;

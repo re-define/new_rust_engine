@@ -62,6 +62,12 @@ pub enum IndirectMode {
     Ibl,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RadianceMode {
+    #[default]
+    Auto,
+    Off,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ReflectionMode {
     #[default]
     Hybrid,
@@ -91,6 +97,7 @@ pub struct RenderOptions {
     pub direct: DirectMode,
     pub indirect: IndirectMode,
     pub reflections: ReflectionMode,
+    pub radiance_cache: RadianceMode,
     pub particles: ParticleMode,
     pub pcg: PcgMode,
 }
@@ -156,6 +163,10 @@ pub struct RenderConfig {
 }
 
 impl RenderConfig {
+    pub fn uses_radiance_cache(&self) -> bool {
+        self.options.indirect == IndirectMode::Gi12
+            && self.options.radiance_cache == RadianceMode::Auto
+    }
     pub fn shadows_enabled(&self) -> bool {
         self.enable_shadows && self.options.shadow != ShadowMode::Off
     }
@@ -246,6 +257,15 @@ pub struct ComputeBuffer {
 /// RGB9E5 environment specular at the receiver. Kept out of the diffuse filter.
 #[derive(Clone, Copy)]
 pub struct SkySpecular(pub ComputeBuffer);
+
+/// Published once per GI frame. Only the previous generation can be sampled.
+#[derive(Clone, Copy)]
+pub struct LightingCacheFrame {
+    pub previous: ComputeBuffer,
+    pub current: ComputeBuffer,
+    pub claims: ComputeBuffer,
+    pub candidates: ComputeBuffer,
+}
 
 impl ComputeBuffer {
     pub fn clear(&self, rdg: &mut GpuSystemGraph, pass: &'static str) {

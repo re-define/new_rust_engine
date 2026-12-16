@@ -19,6 +19,7 @@ struct Push {
     bindings: u64,
     lights: u64,
     sky_sh: u64,
+    cache: u64,
     lighting: u32,
     normal: u32,
     albedo: u32,
@@ -30,7 +31,7 @@ struct Push {
     height: u32,
     _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 104);
+const _: () = assert!(std::mem::size_of::<Push>() == 112);
 
 #[derive(Clone, Copy)]
 struct SpecularSignal(ComputeBuffer);
@@ -78,7 +79,9 @@ impl RenderSystem for Reflections {
         } else {
             0
         };
+        let cache = bb.get_custom::<engine_render_core::LightingCacheFrame>();
         let pc = Push {
+            cache: cache.map_or(0, |c| c.previous.address),
             camera: frame.camera_buf.device_address,
             visibility: targets.vis64_buf.device_address,
             environment: env_specular.address,
@@ -110,6 +113,15 @@ impl RenderSystem for Reflections {
                 buffers.push((signal.id, Buffer::ComputeStorageWrite));
                 for buffer in [&targets.vis64_buf, &targets.surface_buf] {
                     buffers.push((rdg.track_buffer(buffer.handle), Buffer::ComputeStorageRead));
+                }
+                if tlas != 0
+                    && let Some(cache) = cache
+                {
+                    buffers.push((cache.previous.id, Buffer::ComputeStorageRead));
+                    buffers.push((
+                        rdg.track_buffer(frame.feedback_buf.handle),
+                        Buffer::ComputeStorageReadWrite,
+                    ));
                 }
                 if tlas != 0 {
                     scene.secondary_reads(rdg, env.frame_slot, &mut buffers);

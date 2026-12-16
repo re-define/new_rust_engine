@@ -60,7 +60,8 @@ pub mod draw_flags {
         WORLD_LIGHT_XZ:u32=48;
         WORLD_LIGHT_Y:u32=24;
         WORLD_LIGHT_CELL:u32=4;
-        WORLD_LIGHT_SLOTS:u32=4;
+        WORLD_LIGHT_SLOTS: u32 = 4;
+        RADIANCE_SLOTS: u32 = 131072;
         MESH_FLAG_INDEX_U16: u32 = 1;
         INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
         INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
@@ -178,5 +179,11 @@ pub mod feedback {
         FAR_TRIS: usize = 19;
         NEAR_BRICKS: usize = 20;
         FAR_BRICKS: usize = 21;
+        GI_PRIMARY: usize = 22;
+        GI_EDGE: usize = 23;
+        GI_REUSE: usize = 24;
+        CACHE_OFFERS: usize = 25;
+        CACHE_STORED: usize = 26;
+        CACHE_REFLECTED: usize = 27;
     }
 }

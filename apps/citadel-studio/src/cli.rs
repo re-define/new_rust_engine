@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
-    DirectMode, GeometryTuning, IndirectMode, LocalShadows, ParticleMode, PcgMode, ReflectionMode,
-    RenderOptions, SecondaryRays, ShadowMode,
+    DirectMode, GeometryTuning, IndirectMode, LocalShadows, ParticleMode, PcgMode, RadianceMode,
+    ReflectionMode, RenderOptions, SecondaryRays, ShadowMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -11,7 +11,7 @@ pub(super) const HELP: &str =
   [--camera <path.json>]                   replace the camera track for this run
   [--width <pixels>] [--height <pixels>]    default 1280x720
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--reflections hybrid|screen|off]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--radiance-cache auto|off] [--reflections hybrid|screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -178,6 +178,14 @@ impl Options {
                                 "ibl" => IndirectMode::Ibl,
                                 _ => bail!("--gi expects gi12|ibl"),
                             }
+                        }
+                        "--radiance-cache" => {
+                            opts.render.radiance_cache =
+                                match value::<String>(&mut args, &flag)?.as_str() {
+                                    "auto" => RadianceMode::Auto,
+                                    "off" => RadianceMode::Off,
+                                    _ => bail!("--radiance-cache expects auto|off"),
+                                }
                         }
                         "--reflections" => {
                             opts.render.reflections =
@@ -510,6 +518,7 @@ mod tests {
                 pcg: PcgMode::Off,
                 particles: ParticleMode::Snow,
                 reflections: ReflectionMode::Screen,
+                radiance_cache: RadianceMode::Auto,
             }
         );
         Ok(())

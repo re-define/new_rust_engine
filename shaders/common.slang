@@ -104,6 +104,10 @@ struct GpuCamera {
     float4 cull_limits; // LOD error, software triangle and brick bounds in pixels
     uint64_t surface_bda, vis_frame_bda;
     uint64_t world_lights,world_light_grid;
+    int3 cacheAnchor;
+    uint skyRevision;
+    float3 cacheFraction;
+    uint surfaceEpoch;
 };
 
 // 80-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).

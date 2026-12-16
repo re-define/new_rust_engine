@@ -1,5 +1,5 @@
-//! Diffuse multi-bounce lighting. Each level has its own half of a hash table.
-//! Only the retired previous table is sampled, so collisions cannot tear RGB.
+//! Adaptive diffuse probes and screen-space reconstruction. World-space
+//! observations are resolved by the independently scheduled cache provider.
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     ComputeBuffer, DenoiseMode, GpuCommand, GpuSystemGraph, IndirectMode, RdgBufferUsage as Buffer,
@@ -15,8 +15,9 @@ struct GiPush {
     tlas: u64,
     probes: u64,
     scratch: u64,
-    previous: u64,
-    current: u64,
+    cache: u64,
+    claims: u64,
+    candidates: u64,
     lights: u64,
     prev_pixels: u64,
     pixels: u64,
@@ -25,12 +26,12 @@ struct GiPush {
     indirect: u32,
     normal: u32,
     albedo: u32,
-    cells: u32,
+    _pad: u32,
     history: u32,
     motion: u32,
     step_size: u32,
 }
-const _: () = assert!(std::mem::size_of::<GiPush>() == 120);
+const _: () = assert!(std::mem::size_of::<GiPush>() == 128);
 
 /// Frame-local slots and addresses. A custom probe filter can reuse these
 /// without looking up a name or re-importing the same physical allocation.
@@ -38,15 +39,12 @@ const _: () = assert!(std::mem::size_of::<GiPush>() == 120);
 pub struct GiResources {
     pub probes: ComputeBuffer,
     pub filter: Option<(ComputeBuffer, ComputeBuffer, ComputeBuffer)>,
-    pub previous: ComputeBuffer,
-    pub current: ComputeBuffer,
     push: GiPush,
 }
 
 #[derive(Clone, Copy)]
 pub enum Gi12 {
     Prepare,
-    Clear,
     Trace,
     Filter1,
     Filter2,
@@ -58,20 +56,16 @@ fn prepare(
     rdg: &mut GpuSystemGraph,
     bb: &mut RenderBlackboard,
 ) -> anyhow::Result<()> {
-    // The low 16 bits of the key are implicit in the bucket. Two packed
-    // reservoirs in each bucket carry independent samples and 16-bit tags.
-    const CELLS: u32 = 1 << 17;
-    const _: () = assert!(CELLS.is_power_of_two() && CELLS >= (1 << 16));
+    let cache = bb.get_custom::<engine_render_core::LightingCacheFrame>();
     let t = &env.gpu_scene.targets;
     let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
     let (x, y) = (t.width.div_ceil(8), t.height.div_ceil(8));
-    let names = ["GiHashA", "GiHashB"];
     let ping = env.snapshot.time.frame_id as usize & 1;
-    let probe_bytes = u64::from(x) * u64::from(y) * 48;
+    let probe_bytes = u64::from(x) * u64::from(y) * 2 * 48;
     let probes = env.compute_buffer(rdg, "GiProbes", probe_bytes)?;
     let filter = if env.config.denoise_mode != DenoiseMode::Off {
         let pixels = ["GiPixelsA", "GiPixelsB"];
-        let size = u64::from(t.width) * u64::from(t.height) * 16;
+        let size = u64::from(t.width) * u64::from(t.height) * 16 + 16;
         Some((
             env.compute_buffer(rdg, "GiScratch", probe_bytes)?,
             env.compute_buffer(rdg, pixels[ping ^ 1], size)?,
@@ -80,13 +74,6 @@ fn prepare(
     } else {
         None
     };
-    // A uint4 after both levels records the frame, jitter and trace mode.
-    let bytes = u64::from(CELLS) * 2 * 16 + 16;
-    let previous = env.compute_buffer(rdg, names[ping ^ 1], bytes)?;
-    let current = env.compute_buffer(rdg, names[ping], bytes)?;
-    if previous.fresh {
-        previous.clear(rdg, "GiInitHistory");
-    }
     let (normal, albedo) = (bb.gbuf_normal, bb.gbuf_albedo);
     let (dir, ind) = (bb.raw_direct, bb.raw_indirect);
     let motion = bb.motion_vectors;
@@ -99,26 +86,23 @@ fn prepare(
         scratch: 0,
         prev_pixels: filter.map_or(0, |(_, prev, _)| prev.address),
         pixels: filter.map_or(0, |(_, _, dst)| dst.address),
-        previous: previous.address,
-        current: current.address,
+        cache: cache.map_or(0, |c| c.previous.address),
+        claims: cache.map_or(0, |c| c.claims.address),
+        candidates: cache.map_or(0, |c| c.candidates.address),
         lights: fb.lights_buf.device_address,
         direct: rdg.image_info(dir).sampled_slot,
         indirect: rdg.image_info(ind).storage_slot,
         normal: rdg.image_info(normal).sampled_slot,
         albedo: rdg.image_info(albedo).sampled_slot,
-        cells: CELLS,
+        _pad: 0,
         // 0 bypasses filtering, 1 initializes history, 2 permits reprojection.
-        history: filter.map_or(0, |(_, prev, _)| {
-            1 + u32::from(!previous.fresh && !prev.fresh)
-        }),
+        history: filter.map_or(0, |(_, prev, _)| 1 + u32::from(!prev.fresh)),
         motion: rdg.image_info(motion).sampled_slot,
         step_size: 0,
     };
     bb.insert_custom(GiResources {
         probes,
         filter,
-        previous,
-        current,
         push: pc,
     });
     Ok(())
@@ -147,8 +131,6 @@ impl RenderSystem for Gi12 {
         let &GiResources {
             probes,
             filter,
-            previous,
-            current,
             push: pc,
         } = bb
             .get_custom::<GiResources>()
@@ -166,7 +148,6 @@ impl RenderSystem for Gi12 {
         };
         match self {
             Prepare => unreachable!(),
-            Clear => current.clear(rdg, "GiClearHash"),
             Trace => {
                 let vis = rdg.track_buffer(t.vis64_buf.handle);
                 let dir = bb.raw_direct;
@@ -174,15 +155,42 @@ impl RenderSystem for Gi12 {
                 trace.push(Image::all(dir, Usage::ShaderSampledRead));
                 let mut buffers = vec![
                     (vis, Buffer::ComputeStorageRead),
-                    (previous.id, Buffer::ComputeStorageRead),
-                    (current.id, Buffer::ComputeStorageReadWrite),
                     (probes.id, Buffer::ComputeStorageWrite),
                 ];
                 buffers.push((
                     rdg.track_buffer(t.surface_buf.handle),
                     Buffer::ComputeStorageRead,
                 ));
+                if let Some((_, prev, _)) = filter
+                    && pc.history == 2
+                {
+                    buffers.push((prev.id, Buffer::ComputeStorageRead));
+                }
+                let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
+                if let Some(cache) = bb.get_custom::<engine_render_core::LightingCacheFrame>() {
+                    buffers.extend([
+                        (cache.previous.id, Buffer::ComputeStorageRead),
+                        (cache.claims.id, Buffer::ComputeStorageReadWrite),
+                        (cache.candidates.id, Buffer::ComputeStorageWrite),
+                    ]);
+                    if pc.tlas == 0 {
+                        for buffer in [&fb.world_lights, &fb.world_light_grid] {
+                            buffers.push((
+                                rdg.track_buffer(buffer.handle),
+                                Buffer::ComputeStorageRead,
+                            ));
+                        }
+                    }
+                }
+                buffers.push((
+                    rdg.track_buffer(fb.feedback_buf.handle),
+                    Buffer::ComputeStorageReadWrite,
+                ));
                 if pc.tlas == 0 {
+                    buffers.push((
+                        rdg.track_buffer(fb.vis_frame_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ));
                     buffers.push((
                         rdg.track_buffer(env.gpu_scene.material_table_buf.handle),
                         Buffer::ComputeStorageRead,
@@ -212,7 +220,6 @@ impl RenderSystem for Gi12 {
                     },
                     false,
                 );
-                rdg.mark_external_buffer_output(current.id);
             }
             Filter1 | Filter2 => {
                 let (scratch, _, _) = filter.context("filter buffers missing")?;
@@ -238,7 +245,7 @@ impl RenderSystem for Gi12 {
                     GpuCommand::Compute {
                         pipeline: pipes.gi_filter,
                         push_constants: bytemuck::bytes_of(&pass).to_vec(),
-                        groups,
+                        groups: [groups[0], groups[1], 2],
                     },
                     false,
                 );
@@ -247,6 +254,14 @@ impl RenderSystem for Gi12 {
                 let vis = rdg.track_buffer(t.vis64_buf.handle);
                 let ind = bb.raw_indirect;
                 let mut inputs = vec![
+                    (
+                        rdg.track_buffer(
+                            env.gpu_scene.frame_bufs[env.frame_slot]
+                                .world_light_grid
+                                .handle,
+                        ),
+                        Buffer::ComputeStorageRead,
+                    ),
                     (vis, Buffer::ComputeStorageRead),
                     (
                         rdg.track_buffer(t.surface_buf.handle),
@@ -259,7 +274,6 @@ impl RenderSystem for Gi12 {
                     (probes.id, Buffer::ComputeStorageRead),
                 ];
                 if let Some((_, prev, dst)) = filter {
-                    inputs.push((previous.id, Buffer::ComputeStorageRead));
                     if pc.history == 2 {
                         inputs.push((prev.id, Buffer::ComputeStorageRead));
                     }

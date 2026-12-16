@@ -196,8 +196,9 @@ impl DynamicFrameBuffers {
                 "SecondaryLightGrid",
                 {
                     use crate::layout::draw_flags::*;
-                    u64::from(WORLD_LIGHT_XZ * WORLD_LIGHT_XZ * WORLD_LIGHT_Y * WORLD_LIGHT_SLOTS)
-                        * 4
+                    u64::from(
+                        WORLD_LIGHT_XZ * WORLD_LIGHT_XZ * WORLD_LIGHT_Y * (WORLD_LIGHT_SLOTS + 1),
+                    ) * 4
                 },
                 Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
                 MemoryLocation::GpuOnly,

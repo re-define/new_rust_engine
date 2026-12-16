@@ -55,6 +55,7 @@ pub fn default_render_systems() -> RenderSystemGraph {
                 "TLAS",
                 "LightBuffer",
                 "WorldLightGrid",
+                "CacheHistory",
             ])
             .writes(&["SpecularSignal"]),
         render_effects::Reflections::Trace,
@@ -109,27 +110,28 @@ pub fn default_render_systems() -> RenderSystemGraph {
 }
 
 fn indirect(g: &mut RenderSystemGraph) {
-    use render_lighting::Gi12;
+    use render_lighting::{Gi12, LightingCache};
+    g.add(
+        S::new("PrepareWorldCache")
+            .after(&["DirectLighting"])
+            .reads(&["View"])
+            .writes(&["CacheHistory", "CacheClaims"]),
+        LightingCache::Prepare,
+    );
     g.add(
         S::new("GiPrepare")
-            .after(&["DirectLighting"])
-            .reads(&["View", "TLAS", "LightBuffer"])
+            .after(&["PrepareWorldCache"])
+            .reads(&["View", "TLAS", "LightBuffer", "CacheHistory"])
             .writes(&["GiResources", "GiPrevious"]),
         Gi12::Prepare,
     );
     g.add(
-        S::new("GiClear")
-            .after(&["GiPrepare"])
-            .reads(&["GiResources"])
-            .writes(&["GiHash"]),
-        Gi12::Clear,
-    );
-    g.add(
         S::new("GiTrace")
-            .after(&["GiClear"])
+            .after(&["GiPrepare"])
             .reads(&[
                 "GiResources",
                 "GiPrevious",
+                "CacheHistory",
                 "WorldLightGrid",
                 "Materials",
                 "TLAS",
@@ -140,8 +142,15 @@ fn indirect(g: &mut RenderSystemGraph) {
                 "SkyView",
                 "Visibility",
             ])
-            .writes(&["GiHash", "GiProbes"]),
+            .writes(&["CacheClaims", "CacheCandidates", "GiProbes"]),
         Gi12::Trace,
+    );
+    g.add(
+        S::new("PublishWorldCache")
+            .after(&["GiTrace"])
+            .reads(&["View", "CacheHistory", "CacheClaims", "CacheCandidates"])
+            .writes(&["NextWorldCache"]),
+        LightingCache::Publish,
     );
     g.add(
         S::new("GiFilter1")
@@ -161,6 +170,7 @@ fn indirect(g: &mut RenderSystemGraph) {
         S::new("GiResolve")
             .after(&["GiFilter2"])
             .reads(&[
+                "WorldLightGrid",
                 "GiResources",
                 "GiPrevious",
                 "GiProbes",

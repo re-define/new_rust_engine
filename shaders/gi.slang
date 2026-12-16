@@ -1,9 +1,10 @@
-// Screen probes and two world-space radiance caches. Level 0 stores direct
-// plus another diffuse bounce. Level 1 stores direct illumination only.
+// Sparse adaptive probes. Reconstruct irradiance in screen space and
+// publish bounded world-space observations for reuse by other signals.
 import common;
 #include "bsdf.slang"
 #include "light_sampling.slang"
 #include "surface_trace.slang"
+#include "world_cache.slang"
 #ifdef USE_RAY_QUERY
 #include "ray_query.slang"
 #include "ray_coverage.slang"
@@ -12,8 +13,8 @@ import common;
 #endif
 
 struct GiPush {
-    uint64_t camera, vis, tlas, probes, scratch, previous, current, lights, prev_pixels, pixels, bindings;
-    uint direct, indirect, normal, albedo, cells, history, motion, step_size;
+    uint64_t camera, vis, tlas, probes, scratch, cache, claims, candidates, lights, prev_pixels, pixels, bindings;
+    uint direct, indirect, normal, albedo, reserved, history, motion, step_size;
 };
 [[vk::push_constant]] ConstantBuffer<GiPush> pc;
 
@@ -21,7 +22,9 @@ struct Probe {
     float4 position, normal, radiance;
 };
 struct Surface {
-    float3 p, n, ng, diffuse;
+    float3 p, n, ng, diffuse, emission;
+    uint revision;
+    bool moving;
 };
 
 bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
@@ -34,10 +37,12 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
     float3 color;
     unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(px,0)),color,shading,metal);
     s.ng = s.n;
+    GpuMaterial m=surfaceMaterial(cam,surfaceKey(cam,px));
+    s.revision=m.revision;
     if (shading != SHADING_EMITTER) {
-        Lobes l=pixelLobes(cam,px);
+        Lobes l=lobes(m,0);
         s.diffuse=saturate(color)*(1-metal)*(1-l.transmission)*coatTransmission(l,saturate(dot(s.n,normalize(-s.p))));
-    }
+    } else s.emission=color;
     return true;
 }
 
@@ -60,7 +65,9 @@ bool bounce(GpuCamera cam, Surface from, float3 dir, out Surface s, out float3 d
 #endif
     uint2 px;
     if (projectPixel(cam,p,px) && loadSurface(cam,px,s)
-        && length(s.p-p) < max(0.12, length(p)*0.012)) {
+        && dot(s.n,dir)<0 && length(s.p-p)<max(0.04,length(p)*0.006)) {
+        float4 mv=gTextures[pc.motion].Load(int3(px,0));
+        s.moving=mv.z<=0 || length(mv.xy*cam.screen_and_counts.xy)>8;
         direct = gTextures[pc.direct].Load(int3(px,0)).rgb;
         return true;
     }
@@ -71,6 +78,11 @@ bool bounce(GpuCamera cam, Surface from, float3 dir, out Surface s, out float3 d
     s.n = surface.n;
     s.ng = surface.ng;
     s.diffuse = diffuseResponse(surface);
+    s.emission=surface.emission;
+    s.revision=((GpuMaterial*)cam.cull_materials_bda)[surface.material].revision;
+    RayBinding row=((RayBinding*)pc.bindings)[hit.instance+1];
+    s.moving=(*(RayGeometry*)row.batch).dynamicNormals!=0;
+
     direct = secondaryLight(cam,pc.lights,pc.tlas,pc.bindings,surface);
     return true;
 #else
@@ -78,103 +90,144 @@ bool bounce(GpuCamera cam, Surface from, float3 dir, out Surface s, out float3 d
 #endif
 }
 
-uint cellKey(GpuCamera cam, Surface s, uint level) {
-    int3 cell = int3(floor((cam.camera_world_pos.xyz + s.p) * (level == 0 ? 2.0 : 1.0)));
-    uint3 n = uint3(round((s.n + 1) * 1.5));
-    uint normal = n.x | (n.y << 2) | (n.z << 4);
-    return mixBits(mixBits(asuint(cell.x)) ^ asuint(cell.y)*73856093u ^
-                   asuint(cell.z)*19349663u ^ normal*83492791u) | 0x80000000u;
+uint traceMode(GpuCamera cam) {
+    return (pc.tlas!=0?1u:0u) ^ (pc.cache!=0?2u:0u) ^ mixBits(cam.surfaceEpoch);
 }
-
-uint traceMode() {
-    return (pc.tlas != 0 ? 1u : 0u) | (pc.history != 0 ? 2u : 0u);
+uint* pixelMeta(uint64_t pixels,GpuCamera cam) {
+    return (uint*)(pixels+uint64_t(cam.screen_and_counts.x*cam.screen_and_counts.y)*16);
 }
-
 bool historyValid(GpuCamera cam) {
-    uint* meta = (uint*)pc.previous + pc.cells*8;
-    return pc.history == 2 && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) == 0 &&
-        meta[0] + 1u == cam.screen_and_counts.w && meta[3] == traceMode();
-}
-
-// Two independent reservoirs per world-space bucket, each updated with one
-// 64-bit atomic. RGB9E5 keeps the payload, tag and priority in a single word.
-// The tag includes the high bit so a cleared entry can never match a surface.
-float3 cache(GpuCamera cam, Surface s, uint level, float3 color, uint sampleId) {
-    uint key = cellKey(cam,s,level);
-    uint offset = (pc.cells*level + (key & (pc.cells-1))) * 2;
-    uint tag = key >> 16;
-    float3 result = clamp(color,0.0,32.0);
-    if (historyValid(cam)) {
-        uint64_t* prev = (uint64_t*)pc.previous;
-        float3 total = 0;
-        uint count = 0;
-        [unroll] for (uint i=0; i<2; ++i) {
-            uint64_t old = prev[offset+i];
-            if ((uint(old >> 32) & 65535u) == tag) {
-                total += unpackRadiance(uint(old));
-                count++;
-            }
-        }
-        if (count > 0) result = lerp(total / count,result,0.22);
-    }
-    // First-arrival wins bias is especially visible near neon. Give each
-    // sample a frame-varying rank independent of GPU workgroup scheduling.
-    uint rank = mixBits(sampleId ^ (level == 0 ? 0xa1d63afbu : 0x132ecaa7u));
-    uint64_t record = (uint64_t((rank & 0xffff0000u) | tag)<<32) | uint64_t(packRadiance(result));
-    InterlockedMax(((uint64_t*)pc.current)[offset + (rank & 1u)],record);
-    return result;
+    if(pc.history!=2 || (cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0)return false;
+    uint* meta=pixelMeta(pc.prev_pixels,cam);
+    return meta[0]+1u==cam.screen_and_counts.w && meta[3]==traceMode(cam);
 }
 
 float luminanceGI(float3 c) { return dot(c, float3(0.2126,0.7152,0.0722)); }
 
 // Stratify the projected disk by area and rotate it per probe and frame.
-float3 primaryDirection(float3 n, float2 rotation, uint i) {
+float3 primaryDirection(float3 n,float2 rotation,uint i,uint count) {
     float3 t = normalize(cross(n, abs(n.y) < 0.99 ? float3(0,1,0) : float3(1,0,0)));
     float phi = 6.2831853 * frac(rotation.x + i * 0.61803399);
-    float r2 = (i + rotation.y) * 0.25;
-    return sqrt(r2)*(t*cos(phi) + cross(n,t)*sin(phi)) + sqrt(1-r2)*n;
+    float r2 = (i + rotation.y) / float(count);
+    return sqrt(r2)*(t*cos(phi) + cross(n,t)*sin(phi)) + sqrt(saturate(1-r2))*n;
 }
 
+SurfaceRecord describe(GpuCamera cam,Surface s) {
+    return makeSurface(cam,s.p,s.n,s.revision,s.diffuse,s.emission);
+}
+
+Probe integrate(GpuCamera cam,Surface src,uint2 center,uint sampleIndex,
+                uint count,uint seed) {
+    float4 motion=gTextures[pc.motion].Load(int3(center,0));
+    bool moving=motion.z<=0 || length(motion.xy*cam.screen_and_counts.xy)>8;
+    float2 rot=float2(unitSample(seed),unitSample(seed^0x2858a12du));
+    float4 sum=0;
+    float3 firstBounce=0;
+    bool offered=false;
+    [loop] for(uint i=0;i<count;++i) {
+        uint rng=seed+i*0x9e3779b9u;
+        Surface a=(Surface)0;
+        float3 first=0, incoming=0;
+        float3 dir=primaryDirection(src.n,rot,i,count);
+        bool valid=false,reused=false;
+        Surface from=src;
+        float3 direction=dir;
+        // One physical material evaluation site for both bounces. Bound the
+        // loop even on surfaces whose second ray hits another diffuse object.
+        [loop]for(uint hop=0;hop<2;hop++){
+            Surface target;
+            float3 radiance;
+            if(!bounce(cam,from,direction,target,radiance))break;
+            if(hop!=0){
+                incoming=clamp(radiance,0.0,32.0);
+                break;
+            }
+            valid=true;
+            a=target;
+            first=radiance;
+            firstBounce+=clamp(first,0.0,32.0);
+            if(!any(a.diffuse>0))break;
+            RadianceRecord previous;
+            if(pc.cache!=0 && (mixBits(rng)&3u)!=0 && readCache(cam,pc.cache,describe(cam,a),previous)) {
+                float3 v=unpackRadiance(previous.incoming);
+                float lum=luminanceGI(v);
+                float variance=max(0.0,asfloat(previous.moment)-lum*lum);
+                if(variance<0.04+lum*lum && previous.lifetime>1) {
+                    incoming=v;
+                    reused=true;
+                    countCache(viewFeedback(cam),FB_GI_REUSE);
+                    break;
+                }
+            }
+            from=a;
+            direction=cosineDirection(a.n,rng^0x5763b91du);
+        }
+        if(!valid)continue;
+        first=clamp(first+a.diffuse*incoming,0.0,32.0);
+        if(!reused && !offered && pc.cache!=0) {
+            offerCache(cam,pc.claims,pc.candidates,2*sampleIndex+1,describe(cam,a),
+                incoming,first,-dir,1,a.moving,rng);
+            offered=true;
+        }
+        float l=luminanceGI(first);
+        sum+=float4(first,l*l);
+    }
+    Probe probe;
+    probe.position=float4(src.p,motion.w);
+    probe.normal=float4(src.n,abs(mul(cam.view,float4(src.p,1)).z));
+    probe.radiance=sum/float(count);
+    if(pc.cache!=0) {
+        float3 outgoing=gTextures[pc.direct].Load(int3(center,0)).rgb+src.diffuse*probe.radiance.rgb;
+        offerCache(cam,pc.claims,pc.candidates,2*sampleIndex,describe(cam,src),
+            firstBounce/float(count),outgoing,normalize(-src.p),count,moving,seed^0xa8917d1u);
+    }
+    return probe;
+}
+
+// A sky or metallic center must not erase an entire tile. Test a rotated
+// quadrant pattern, then spend a second probe only across a real edge.
 [shader("compute")]
 [numthreads(8,8,1)]
 void cs_trace(uint3 id:SV_DispatchThreadID) {
-    GpuCamera cam = *(GpuCamera*)pc.camera;
-    uint2 extent = cam.screen_and_counts.xy;
-    uint2 grid = (extent+7)/8;
-    if (any(id.xy >= grid)) return;
-    uint index = id.y * grid.x + id.x;
-    if (index == 0) {
-        uint* meta = (uint*)pc.current + pc.cells*8;
-        meta[0] = cam.screen_and_counts.w;
-        meta[1] = asuint(cam.jitter_and_flags.x);
-        meta[2] = asuint(cam.jitter_and_flags.y);
-        meta[3] = traceMode();
+    GpuCamera cam=*(GpuCamera*)pc.camera;
+    uint2 extent=cam.screen_and_counts.xy;
+    uint2 grid=(extent+7)/8;
+    if(any(id.xy>=grid))return;
+    uint index=id.y*grid.x+id.x;
+    uint seed=mixBits(index)^cam.screen_and_counts.w;
+    Surface main,edge;
+    uint2 center=min(id.xy*8+4,extent-1),other=center;
+    bool found=loadSurface(cam,center,main) && any(main.diffuse>0);
+    float best=0.0;
+    [loop]for(uint j=0;j<4;j++) {
+        uint q=(seed+j)&3u;
+        uint2 offset=uint2(q&1,q>>1)*4+uint2((seed>>2)&3,(seed>>4)&3);
+        uint2 px=min(id.xy*8+offset,extent-1);
+        Surface s;
+        if(!loadSurface(cam,px,s)||!any(s.diffuse>0)) continue;
+        if(!found){main=s;center=px;found=true;continue;}
+        float4 a=gTextures[pc.motion].Load(int3(center,0));
+        float4 b=gTextures[pc.motion].Load(int3(px,0));
+        float discontinuity=abs(dot(main.n,s.p-main.p))/max(0.04,0.012*length(main.p));
+        float score=max(1-dot(main.n,s.n),saturate(discontinuity)*0.4);
+        score+=a.w!=b.w?1.0:0.0;
+        score+=b.z<=0 && a.z>0 ? 0.4:0.0;
+        if(score>max(best,0.28)) {edge=s;other=px;best=score;}
     }
-    uint seed = mixBits(index) ^ cam.screen_and_counts.w;
-    Probe probe = (Probe)0;
-    Surface src;
-    uint2 center = min(id.xy*8+4,extent-1);
-    if (loadSurface(cam,center,src) && any(src.diffuse > 0)) {
-        float2 rot = float2(unitSample(seed),unitSample(seed ^ 0x2858a12du));
-        float4 sum = 0;
-        [loop] for (uint i=0; i<4; ++i) {
-            uint rng = seed + i*0x9e3779b9u;
-            Surface a,b;
-            float3 first,second;
-            if (bounce(cam,src,primaryDirection(src.n,rot,i),a,first)) {
-                if (any(a.diffuse > 0) && bounce(cam,a,cosineDirection(a.n,rng^0x5763b91du),b,second))
-                    first += a.diffuse * cache(cam,b,1,second,rng);
-                float3 c = cache(cam,a,0,first,rng);
-                float l = luminanceGI(c);
-                sum += float4(c,l*l);
-            }
-        }
-        float tag = gTextures[pc.motion].Load(int3(center,0)).w;
-        probe.position = float4(src.p,tag);
-        probe.normal = float4(src.n,abs(mul(cam.view,float4(src.p,1)).z));
-        probe.radiance = sum * 0.25;
+    bool extra=found && best>0;
+    bool stable=found && pc.cache!=0 && !extra && dot(main.p,main.p)>36*36 &&
+                gTextures[pc.motion].Load(int3(center,0)).z>0 && historyValid(cam);
+    Probe* result=(Probe*)pc.probes;
+    if(!found)result[2*index]=(Probe)0;
+    if(!extra)result[2*index+1]=(Probe)0;
+    uint probes=found?(extra?2u:1u):0u;
+    [loop]for(uint j=0;j<probes;j++){
+        if(j==0)countCache(viewFeedback(cam),FB_GI_PRIMARY);
+        else countCache(viewFeedback(cam),FB_GI_EDGE);
+        uint count=j==1?2u:(extra?3u:(stable?2u:4u));
+        result[2*index+j]=integrate(cam,j==0?main:edge,j==0?center:other,
+                            2*index+j,count,seed^(j*0x5c409a1du));
     }
-    ((Probe*)pc.probes)[index] = probe;
 }
 
 float probeWidth(GpuCamera cam, float z) {
@@ -184,7 +237,7 @@ float probeWidth(GpuCamera cam, float z) {
 // Same-surface support, measured in projected probe spacings. Avoid large
 // world coordinates and allow gradual curvature across adjacent samples.
 float surfaceWeight(float3 pos, float3 n, float tag, float width, Probe p) {
-    if (tag != p.position.w) return 0;
+    if (tag != p.position.w || p.normal.w<=0) return 0;
     float3 d = p.position.xyz - pos;
     float plane = abs(dot(d,n));
     float cosine = saturate(dot(n,p.normal.xyz));
@@ -205,7 +258,7 @@ void cs_filter(uint3 id:SV_DispatchThreadID) {
     GpuCamera cam = *(GpuCamera*)pc.camera;
     uint2 grid = (cam.screen_and_counts.xy+7)/8;
     if (any(id.xy >= grid)) return;
-    uint index = id.x + id.y*grid.x;
+    uint index = (id.x + id.y*grid.x)*2+id.z;
     Probe c = ((Probe*)pc.probes)[index];
     if (c.position.w != 0) {
         float width = probeWidth(cam,c.normal.w)*pc.step_size;
@@ -216,7 +269,7 @@ void cs_filter(uint3 id:SV_DispatchThreadID) {
             int2 delta = int2(i%3,i/3)-1;
             int2 xy = int2(id.xy) + delta*int(pc.step_size);
             if (any(xy<0) || any(xy>=int2(grid))) continue;
-            Probe p = ((Probe*)pc.probes)[xy.x+xy.y*grid.x];
+            Probe p = ((Probe*)pc.probes)[(xy.x+xy.y*grid.x)*2+id.z];
             float w = surfaceWeight(c.position.xyz,c.normal.xyz,c.position.w,width,p);
             w *= (delta.x == 0 || delta.y == 0) ? 0.5 : 0.25;
             if (pc.step_size > 1) {
@@ -241,20 +294,22 @@ float2 unpackPair(uint bits) {
     return spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $bits; };
 }
 
+#include "history.slang"
+
 // 16 bytes per pixel. RG/B and E[L²], linear Z, 11-bit surface signature,
-// 5-bit sample age (zero is invalid), octahedral world normal.
-uint4 encodePixel(float4 value, float depth, float tag, uint age, float3 n) {
+// 5-bit age (zero is invalid), 9+9-bit oct normal, 14-bit lighting revision.
+uint4 encodePixel(float4 value, float depth, float tag, uint age, float3 n,uint lights) {
     if (depth > 65504 || tag == 0 || any(!isfinite(value))) return 0;
     uint flags = packPair(float2(depth,0)) | ((uint(tag)-1u)<<16) | (age<<27);
-    return uint4(packPair(value.xy),packPair(value.zw),flags,packPair(octEncode(n)));
+    return uint4(packPair(value.xy),packPair(value.zw),flags,historyNormal(n,lights));
 }
 
-float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 current,
+float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 current,uint lights,
                   bool covered, out uint age) {
     age = covered ? 1 : 0;
     if (motion.z <= 0 || !historyValid(cam)) return current;
     uint2 extent = cam.screen_and_counts.xy;
-    uint* meta = (uint*)pc.previous + pc.cells*8;
+    uint* meta = pixelMeta(pc.prev_pixels,cam);
     float2 prevJitter = asfloat(uint2(meta[1],meta[2]));
     // Motion excludes jitter. Restore the previous raster sample location.
     float2 uvDelta = 0.5*(cam.jitter_and_flags.xy-prevJitter) - motion.xy;
@@ -286,7 +341,8 @@ float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 curre
         float z = unpackPair(data.z).x;
         float dz = z-motion.z;
         float planeError = dz*planeRay + z*dot(derivative,float2(offset)-f);
-        float cosine = dot(octDecode(unpackPair(data.w)),n);
+        if ((data.w>>18)!=lights) continue;
+        float cosine = dot(previousNormal(data.w),n);
         if (cosine < 0.80 || abs(dz) > max(tolerance,0.1*motion.z)
             || abs(planeError) > tolerance) continue;
         float2 tent = 1-abs(f-float2(offset));
@@ -316,7 +372,7 @@ float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 curre
 }
 
 // A workgroup covers one probe tile. Fetch its 3x3 support once for all 64 pixels.
-groupshared Probe neighborhood[9];
+groupshared Probe neighborhood[18];
 
 [shader("compute")]
 [numthreads(8,8,1)]
@@ -324,11 +380,18 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     GpuCamera cam = *(GpuCamera*)pc.camera;
     uint2 extent = cam.screen_and_counts.xy;
     uint2 grid = (extent+7)/8;
-    if (lane < 9) {
-        int2 xy = int2(id.xy/8) + int2(lane%3,lane/3)-1;
+    if(all(id.xy==0) && pc.history!=0) {
+        uint* meta=pixelMeta(pc.pixels,cam);
+        meta[0]=cam.screen_and_counts.w;
+        meta[1]=asuint(cam.jitter_and_flags.x);
+        meta[2]=asuint(cam.jitter_and_flags.y);
+        meta[3]=traceMode(cam);
+    }
+    if (lane < 18) {
+        int2 xy = int2(id.xy/8) + int2((lane/2)%3,lane/6)-1;
         Probe p = (Probe)0;
         if (all(xy>=0) && all(xy<int2(grid)))
-            p = ((Probe*)pc.probes)[xy.x+xy.y*grid.x];
+            p = ((Probe*)pc.probes)[(xy.x+xy.y*grid.x)*2+(lane&1)];
         neighborhood[lane] = p;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -345,9 +408,10 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     float2 loc = (float2(id.xy%8)-4.0)/8.0;
     float4 sum = 0;
     float total = 0;
-    [unroll] for (int i=0; i<9; ++i) {
+    [loop] for (int i=0; i<18; ++i) {
         Probe p = neighborhood[i];
-        float2 delta = float2(i%3,i/3)-1-loc;
+        if(p.normal.w<=0 || p.position.w!=motion.w) continue;
+        float2 delta = float2((i/2)%3,i/6)-1-loc;
         float w = surfaceWeight(s.p,s.n,motion.w,width,p) * exp2(-1.6*dot(delta,delta));
         sum += p.radiance*w;
         total += w;
@@ -356,8 +420,9 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     float4 value = covered ? sum/max(total,0.005) : float4(0);
     if (pc.history != 0) {
         uint age;
-        value = accumulate(cam,id.xy,s.n,motion,value,covered,age);
-        ((uint4*)pc.pixels)[idx] = encodePixel(value,depth,motion.w,age,s.n);
+        uint lights=historyLighting(cam,s.p);
+        value = accumulate(cam,id.xy,s.n,motion,value,lights,covered,age);
+        ((uint4*)pc.pixels)[idx] = encodePixel(value,depth,motion.w,age,s.n,lights);
     }
     float4 indirect = gStorageImages[pc.indirect][id.xy];
     indirect.rgb += s.diffuse * value.rgb;

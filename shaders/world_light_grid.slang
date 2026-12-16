@@ -1,5 +1,16 @@
 import common;
 #include "world_lights.slang"
+#include "light_sampling.slang"
+
+uint lightingRevision(GpuCamera cam,GpuLight l) {
+    int3 q=int3(round((l.pos_and_range.xyz+cam.cacheFraction)*32.0))
+         + cam.cacheAnchor*int(WORLD_LIGHT_CELL*32);
+    uint hash=asuint(q.x)*19u+asuint(q.y)*193u+asuint(q.z)*9203u;
+    uint4 a=asuint(l.color_and_power),b=asuint(l.shape_params),d=asuint(l.dir_and_type);
+    hash=mixBits(hash ^ a.x ^ (a.y*71u) ^ (a.z*299u) ^ (a.w*419u) ^ asuint(l.pos_and_range.w));
+    return mixBits(hash ^ b.x ^ b.y*11u ^ b.z*137u ^ uint(l.shape_params.w) ^
+                   d.x*431u ^ d.y*17u ^ d.z*73u ^ d.w);
+}
 struct GridPush { uint64_t camera, count; };
 [[vk::push_constant]] ConstantBuffer<GridPush> pc;
 
@@ -12,7 +23,11 @@ void cs_main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     GpuLight l=((GpuLight*)cam.world_lights)[group.x];
     uint kind=uint(l.dir_and_type.w+0.5);
-    float reach=max(0.0,l.pos_and_range.w)+(kind==5u?0.5*l.shape_params.y:0);
+    // Two cells around each lamp cover nearby bounce receivers, without
+    // invalidating a distant part of the city when this fixture switches off.
+    float bounceRadius=2.0*float(WORLD_LIGHT_CELL);
+    uint revision=lightingRevision(cam,l);
+    float reach=bounceRadius+max(0.0,l.pos_and_range.w)+(kind==5u?0.5*l.shape_params.y:0);
     float3 origin=gridOrigin(cam);
     float3 p=l.pos_and_range.xyz-origin;
     int3 lo=clamp(int3(floor((p-reach)/float(WORLD_LIGHT_CELL))),0,WORLD_GRID-1);
@@ -26,6 +41,8 @@ void cs_main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         float3 center=origin+(float3(c)+0.5)*float(WORLD_LIGHT_CELL);
         float3 d=localLightVector(l,kind,center);
         float dist=max(0.0,length(d)-0.866026*float(WORLD_LIGHT_CELL));
+        if(dist>l.pos_and_range.w+bounceRadius)continue;
+        InterlockedXor(grid[influenceIndex(c)],revision);
         if(dist>l.pos_and_range.w)continue;
         float estimate=power*lightRangeWindow(dist*dist,l.pos_and_range.w)/(1+dot(d,d));
         uint candidate=(asuint(estimate)&0xfffff000u)|(group.x+1u);

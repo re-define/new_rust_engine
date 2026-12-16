@@ -382,16 +382,43 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     let dark = capture(&mut e, &cam, phase, 18)?;
     // The entire influence sphere is behind the eye, too far to reach
     // the receiver. A frustum-only light list cannot reproduce this bounce.
-    e.world.spawn(EntitySpawnDesc {
+    let lamp = e.world.spawn(EntitySpawnDesc {
         tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
         world_position: cam.world_pos - DVec3::Z * 4.2,
         light: Some(LightComponent::point([1., 0., 0.], 200., 4., 0.1)),
         ..Default::default()
     })?;
     let bounce = capture(&mut e, &cam, phase, 54)?;
+    let counts = e
+        .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
+        .metrics
+        .gpu_stream
+        .radiance;
+    let [main, _, _, offers, stored, _] = counts;
+    assert!(
+        main > 0 && offers >= main && stored > 0 && stored < offers,
+        "{counts:?}"
+    );
+    e.render_config.options.radiance_cache = engine_render_core::RadianceMode::Off;
+    let uncached = capture(&mut e, &cam, phase, 32)?;
+    let disabled = e
+        .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
+        .metrics
+        .gpu_stream
+        .radiance;
+    assert_eq!(disabled[2..], [0; 4]);
+    e.render_config.options.radiance_cache = engine_render_core::RadianceMode::Auto;
     e.render_config.options.indirect = IndirectMode::Ibl;
     let control = capture(&mut e, &cam, phase, 10)?;
-    println!("Hidden lamp off {dark:?}, on {bounce:?}, IBL {control:?}");
+    e.render_config.options.indirect = IndirectMode::Gi12;
+    let _ = capture(&mut e, &cam, phase, 32)?;
+    e.world.despawn(lamp);
+    let unlit = capture(&mut e, &cam, phase, 12)?;
+    println!(
+        "Hidden lamp off {dark:?}, on {bounce:?}, IBL {control:?}, uncached {uncached:?}, removed {unlit:?}, counters {counts:?}"
+    );
+    assert!((unlit[0] - dark[0]).abs() < 7.);
+    assert!((uncached[0] - bounce[0]).abs() < 20.);
     assert!(bounce[0] > dark[0] + 10. && bounce[0] > control[0] + 10.);
     assert!(bounce[0] > bounce[1] + 10.);
     Ok(())
