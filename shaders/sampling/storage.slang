@@ -1,6 +1,14 @@
 #ifndef SAMPLING_STORAGE_INCLUDED
 #define SAMPLING_STORAGE_INCLUDED
 
+// SPIR-V packing needs neither native half arithmetic nor int16.
+uint packPair(float2 v) {
+    return spirv_asm { result:$$uint = OpExtInst glsl450 PackHalf2x16 $v; };
+}
+float2 unpackPair(uint bits) {
+    return spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $bits; };
+}
+
 // A compact persistent sample needs W and M, not the previous target or
 // running sum. Evaluate the candidate again at the receiving surface.
 struct ResamplingWeight {

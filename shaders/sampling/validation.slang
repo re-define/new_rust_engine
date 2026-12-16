@@ -1,5 +1,7 @@
 #ifndef SAMPLING_VALIDATION_INCLUDED
 #define SAMPLING_VALIDATION_INCLUDED
+#include "sampling/storage.slang"
+
 uint historyNormal(float3 n,uint lights) {
     uint2 q=uint2(round(saturate(0.5*octEncode(n)+0.5)*511));
     return q.x|(q.y<<9)|(lights<<18);
@@ -8,13 +10,6 @@ float3 previousNormal(uint packed){
     return octDecode(float2(uint2(packed,packed>>9)&511u)*(2.0/511.0)-1.0);
 }
 
-// SPIR-V packing needs neither native half arithmetic nor int16.
-uint packPair(float2 v) {
-    return spirv_asm { result:$$uint = OpExtInst glsl450 PackHalf2x16 $v; };
-}
-float2 unpackPair(uint bits) {
-    return spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $bits; };
-}
 uint* pixelMeta(uint64_t pixels,GpuCamera cam) {
     return (uint*)(pixels+uint64_t(cam.screen_and_counts.x*cam.screen_and_counts.y)*16);
 }

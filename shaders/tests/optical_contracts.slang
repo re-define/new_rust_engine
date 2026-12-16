@@ -403,5 +403,12 @@ void main(uint3 thread:SV_DispatchThreadID) {
         all(decoded.p==input.p) && decoded.receiver==input.receiver && decoded.normal==input.normal;
     r[128]=all(decoded.lights.id==input.lights.id) && decoded.flags==input.flags && decoded.anchor==4;
     r[129]=all(decoded.lights.weight==input.lights.weight);
-    samplingContracts(r+130);
+    DirectSignal covered=encodeVisibility(0,0,float2(2.5,512));
+    DirectSignal black=encodeVisibility(0,0,0);
+    r[130]=visibilityOnly(covered) && !visibilityOnly(extreme) && !visibilityOnly(blocked);
+    r[131]=all(visibilityBounds(covered)==float2(2.5,512)) && covered.diffuse==0 &&
+        covered.specular==0;
+    r[132]=black.quality!=0 && all(visibilityBounds(black)==0);
+    r[133]=all(visibilityBounds(encodeVisibility(0,0,float2(-1,1e8)))==float2(0,65504));
+    samplingContracts(r+134);
 }

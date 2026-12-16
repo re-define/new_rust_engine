@@ -211,6 +211,55 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
             assert!(temporal + spatial <= fresh && selected <= temporal + spatial);
         }
         let mut i = PRE + FRAMES;
+        // Allow for delayed feedback. An uninterrupted stream should never
+        // lose all its previous samples as another stream is toggled. A
+        // restarted stream must have a fresh-only frame before it recovers.
+        for mode in [
+            ResamplingOptions {
+                direct: false,
+                ..enabled
+            },
+            ResamplingOptions {
+                indirect: false,
+                ..enabled
+            },
+            enabled,
+            ResamplingOptions {
+                reflection: false,
+                ..enabled
+            },
+            enabled,
+        ] {
+            let before = engine.render_config.options.restir;
+            engine.render_config.options.restir = mode;
+            let mut cold = [false; 2];
+            let mut last = [[0; 4]; 3];
+            for _ in 0..12 {
+                last = draw(&mut engine, i, false, false)?
+                    .metrics
+                    .gpu_stream
+                    .resampling;
+                i += 1;
+                for (seen, [fresh, t, s, used]) in cold.iter_mut().zip(&last[1..]) {
+                    *seen |= *fresh > 0 && t + s + used == 0;
+                }
+            }
+            eprintln!("neon-floor independent streams {mode:?}, fresh-only {cold:?}");
+            for (k, (was, on)) in [
+                (before.indirect, mode.indirect),
+                (before.reflection, mode.reflection),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if on {
+                    assert_eq!(cold[k], !was, "unrelated history reset or stale stream {k}");
+                    assert!(last[k + 1][1] > 0 && last[k + 1][3] > 0);
+                } else {
+                    assert_eq!(last[k + 1], [0; 4]);
+                }
+            }
+        }
         // Include the delayed GPU statistics. The last frames must only
         // report active streams. A camera cut forces a frame of fresh RIS.
         for (mode, active) in [

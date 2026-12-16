@@ -561,9 +561,13 @@ impl GpuSceneCache {
                 cam.aspect.to_bits(),
                 cam.near.to_bits(),
             ],
-            // History is scene-linear, independent of the display camera.
+            // The scene-linear signals are independent of display exposure
+            // and proposal selection. Restarted reservoirs reject skipped
+            // frames and the reflection history tags its ray convention.
+            // Do not reset world caches, motion or other active signals.
             options: crate::RenderOptions {
                 exposure: crate::CameraExposure::Auto,
+                restir: crate::ResamplingOptions::default(),
                 ..config.options
             },
             taa: config.enable_taa,

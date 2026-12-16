@@ -62,7 +62,7 @@ cargo test --locked -p engine-render-core cluster_templates
 cargo test --locked -p engine-uaf authored_cycles
 ```
 
-`afterlight_delivery_motion` 针对派送路线同时检查根节点行走距离、折返、速度、接地、脚踝高度和全权重脚锁漂移。`afterlight_climb_streams_tree_blocks_without_growing_the_simulation` 检查升高时的树木、空间覆盖和模拟范围。`afterlight_hlod_fixed_view_round_trip` 用固定视角单独改变聚合策略，避免把镜头移动误判为表示跳动。
+`afterlight_delivery_motion` 针对派送路线同时检查根节点行走距离、折返、速度、接地、脚踝高度和全权重脚锁漂移。`afterlight_climb_streams_tree_blocks_without_growing_the_simulation` 检查升高时的树木、空间覆盖和模拟范围。`afterlight_hlod_fixed_view_round_trip` 在固定视角改变聚合策略，`afterlight_hlod_without_sampled_local_shadows` 额外排除随机局部阴影的影响。两者都检查切换前的稳定程度，详见[六个机位的结果](../afterlight.md#固定机位的正反切换)。
 
 | 关系 | 工作区包 |
 | --- | --- |

@@ -6,6 +6,9 @@
 | --- | --- |
 | [霓虹地砖](neon-floor.csv) | [固定镜头跳变](../stationary-lighting.md)的 4 个测区，包含 224 帧的逐像素统计和超过 8 个色阶的反转次数 |
 | [公共采样与复用](sampling.csv) | [三路采样开关](../sampling.md)的七组 1200 帧对照。统计候选、获选、执行时间和显存，空白代表任务未执行 |
+| [常规吞吐](sampling-throughput.csv) | 关闭 GPU 分项计时、流送审计和显存报告，默认和三路重采样交替运行六次，每次 1,200 帧 |
+| [树冠遮挡](canopy-shadow.csv) | MegaLights 与硬件局部阴影，逐帧比较全图与 480×368 树冠区域。第 0 行记录切换前的基线，第 1 到 48 步是正反切换 |
+| [面积光重建计时](area-shadow-profile.csv) | 同一程序交替运行原滤波和可见率滤波，每次 1,200 帧。`direct_sum_ms` 统计生成、遮挡、着色、投票和内置直接光滤波，RR 下最后两项内置滤波不执行 |
 | [局部灯可见性](light-guide.csv) | [世界空间灯光引导](../direct-lighting.md#为什么再试一层世界可见性)中固定容量哈希表、遮挡恢复和像素闪烁计数 |
 | [图像重建](reconstruction.csv) | [DLSS、DLAA 和 RR](../reconstruction.md) 与默认 TAA 的双向整帧计时、GPU 分项和闪烁对照 |
 | [间接光与探针](indirect-lighting.csv) | [从屏幕探针到世界光照缓存](../world-cache.md)中的 13 组 GPU 分项、哈希读写和闪烁计数。空格表示当时未采集 |
@@ -13,7 +16,7 @@
 | [遮挡剔除](afterlight-culling.csv) | `--dag-hiz all/none`，每进程 1,200 帧。`_M` 表示每帧平均百万个三角形 |
 | [分层遮挡](afterlight-layers.csv) | 保持路线、人数和时段不变，对六种设置各采两轮，体素砖在硬件和软件列中单独给出 |
 | [阴影对照](afterlight-shadows.csv) | 同时段同分辨率交错运行，4K 未开诊断，时间戳留空 |
-| [HLOD 固定机位](afterlight-hlod.csv) | 六处双向切换。`endpoint` 是稳定画面差异，`peak_step` 是逐帧峰值，单位为像素 |
+| [HLOD 固定机位](afterlight-hlod.csv) | 六个机位各往返一次。`previous` 是修复前的采样，`auto` 和 `off` 分别开启自动局部阴影和关闭局部阴影。`baseline`、`endpoint` 和 `peak_step` 分别为切换前、两端和逐帧峰值的差异像素数 |
 | [六组性能和流送](afterlight-profiles.csv) | 各队列时间、分配峰值、灯光、页池和 IO。`_end` 和 `_outstanding` 是最后一次采样值 |
 | [逐帧巡游](afterlight-film.csv) | `460b0a9` 重录，100 秒，30 FPS。`frame` 是引擎帧号，`video_frame` 从 0 起始，`pts_s` 是录像播放秒数 |
 | [类型布局](type-sizes.csv) | [探针](type-sizes.rs)测量当前 Release 构建的内联大小与对齐 |

@@ -102,7 +102,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     LocalLighting local=shadeLocal(cam,vis,s,tid.xy);
     direct+=local.exact+combined(local.noisy);
     if(pc.stageOutput!=0 && local.sampled)
-        ((DirectSignal*)pc.stageOutput)[index]=encodeDirect(local.noisy.diffuse,local.noisy.specular,local.confidence);
+        ((DirectSignal*)pc.stageOutput)[index]=local.randomSelection?
+            encodeDirect(local.noisy.diffuse,local.noisy.specular,local.confidence):
+            encodeVisibility(local.noisy.diffuse,local.noisy.specular,local.possible);
 
     // 3. Half-Res HZB GTAO + Bent Normal + Real-Time Physical SkyLight SH + Split-Sum GGX IBL!
     float4 gtao_sample = gTextures[pc.shadowAO>>16].SampleLevel(gSamplers[3], uv, 0);

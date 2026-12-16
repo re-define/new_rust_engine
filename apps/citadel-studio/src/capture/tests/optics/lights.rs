@@ -4,6 +4,8 @@ use engine_core::EntityTags;
 use engine_render_core::{CameraExposure, DenoiseMode, DirectMode, LightGuideMode, LocalShadows};
 use engine_world::LightComponent;
 
+mod visibility;
+
 struct Samples {
     mean: [f32; 3],
     error: f32,
@@ -388,9 +390,14 @@ fn check_dense_lighting(mode: LightGuideMode, reuse: bool) -> Result<()> {
         assert!(selected > 0 && selected <= temporal + spatial);
         // Toggle without reallocating the frame targets. Validate the first
         // frame after a cut even when feedback is delayed by the GPU ring.
+        let mut restarted = false;
         let mut cut = false;
-        for i in 0..24 {
+        for i in 0..36 {
             e.render_config.options.restir.direct = i >= 6;
+            // These two options have no active producer in this fixture.
+            // Neither should interrupt a live DI reservoir.
+            e.render_config.options.restir.indirect = (22..28).contains(&i);
+            e.render_config.options.restir.reflection = (25..31).contains(&i);
             let mut step = FrameInput::WARMUP;
             if i == 12 {
                 step = step.with_camera_cut();
@@ -403,11 +410,14 @@ fn check_dense_lighting(mode: LightGuideMode, reuse: bool) -> Result<()> {
             if i == 5 {
                 assert_eq!([fresh, t, s, r], [0; 4]);
             }
-            if i >= 12 {
+            if (6..12).contains(&i) {
+                restarted |= fresh > 0 && t + s + r == 0;
+            }
+            if (12..22).contains(&i) {
                 cut |= fresh > 0 && t + s + r == 0;
             }
-            if i == 23 {
-                assert!(cut && t > 0 && s > 0 && r > 0);
+            if i >= 22 {
+                assert!(restarted && cut && t > 0 && s > 0 && r > 0);
             }
         }
     } else {

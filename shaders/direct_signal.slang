@@ -1,5 +1,8 @@
 #ifndef STOCHASTIC_DIRECT_INCLUDED
 #define STOCHASTIC_DIRECT_INCLUDED
+#include "sampling/storage.slang"
+// The two nonnegative half floats below leave the top bit for the mode.
+static const uint VISIBILITY_SIGNAL=0x80000000u;
 // Independent RGB9E5 values retain small colored highlights. Zero radiance
 // with a nonzero validity tag is a real sample of a blocked emitter.
 struct DirectSignal {
@@ -11,6 +14,19 @@ DirectSignal encodeDirect(float3 diffuse,float3 specular,float confidence) {
     result.specular=packRadiance(specular);
     result.quality=1u+uint(round(saturate(confidence)*65535));
     return result;
+}
+bool visibilityOnly(DirectSignal signal) {
+    return (signal.quality&VISIBILITY_SIGNAL)!=0;
+}
+DirectSignal encodeVisibility(float3 diffuse,float3 specular,float2 possible) {
+    DirectSignal result;
+    result.diffuse=packRadiance(diffuse);
+    result.specular=packRadiance(specular);
+    result.quality=VISIBILITY_SIGNAL|packPair(clamp(possible,0,65504));
+    return result;
+}
+float2 visibilityBounds(DirectSignal signal) {
+    return unpackPair(signal.quality&~VISIBILITY_SIGNAL);
 }
 float maxDirectFrames(DirectSignal signal) {
     float confidence=float(signal.quality-1u)/65535;

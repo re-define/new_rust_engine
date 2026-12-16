@@ -239,14 +239,20 @@ struct LocalLighting {
     float3 exact;
     LightResponse noisy;
     float confidence;
-    bool sampled;
+    float2 possible;
+    bool sampled,randomSelection;
 };
 void accumulateLocal(inout LocalLighting sum,GpuCamera cam,DirectReceiver s,
                      GpuLight lamp,float weight,bool sampled) {
-    if(weight<=0)return;
+    // A visibility-only estimate needs the unoccluded response even
+    // for a blocked sample. Joint reconstruction does not use this bound.
+    bool measure=sampled && !sum.randomSelection && pc.stageOutput!=0;
+    if(weight<=0 && !measure)return;
     LightResponse v=localResponse(lamp,s);
     float3 d=localLightVector(lamp,uint(lamp.dir_and_type.w+0.5),s.p);
-    weight*=localBeamVisibility(cam,s.p,d);
+    float beam=localBeamVisibility(cam,s.p,d);
+    if(measure)sum.possible+=beam*float2(lightLuma(v.diffuse),lightLuma(v.specular));
+    weight=max(weight,0)*beam;
     if(sampled) {
         sum.noisy.diffuse+=weight*v.diffuse;
         sum.noisy.specular+=weight*v.specular;
@@ -268,11 +274,11 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
         uint count=c.flags&CELL_COUNT;
         bool random=(c.flags&CELL_RANDOM)!=0;
         sum.sampled=(c.flags&CELL_NOISY)!=0;
-        sum.confidence=random?0:1;
+        sum.randomSelection=random;
         [loop]for(uint k=0;k<count;k++) {
             float w=c.lights.weight[k];
             if(random)sum.confidence+=0.0625/max(abs(w),1e-6);
-            if(w<=0)continue;
+            if(w<=0 && (random || pc.stageOutput==0))continue;
             GpuLight l=lights[c.lights.id[k]];
             bool noisy=random || (castsLocalShadow(l) && l.shape_params.x>0);
             accumulateLocal(sum,cam,s,l,w,noisy);
@@ -293,7 +299,6 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
             sum.sampled=sum.sampled||noisy;
             accumulateLocal(sum,cam,s,l,w,noisy);
         }
-        if(!mega)sum.confidence=1;
     }
     if(all(px==min((px/8)*8+4,size-1))) {
         uint* fb=(uint*)viewFeedback(cam);

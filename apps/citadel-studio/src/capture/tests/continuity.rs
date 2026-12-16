@@ -1,10 +1,10 @@
-//! Measure the rendered handoff independently of parallax, view jitter,
-//! gameplay, stochastic light selection and temporal history. The test only
-//! changes the distance at which World selects the existing HLOD tree.
+//! Compare the same HLOD cuts with and without sampled local shadows.
+//! Both runs keep directional VSM, the viewpoint and all gameplay fixed.
 use super::*;
 use crate::camera::prime_view;
 use engine_render_core::{
-    DirectMode, IndirectMode, RenderOptions, ShadowMode, SurfaceMode, static_scene::StaticScene,
+    DirectMode, IndirectMode, LocalShadows, RenderOptions, ShadowMode, SurfaceMode,
+    static_scene::StaticScene,
 };
 use engine_world::{RepresentationConfig, RepresentationIndex, World};
 
@@ -32,11 +32,22 @@ fn changes(a: &[u8], b: &[u8]) -> [usize; 2] {
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn afterlight_hlod_fixed_view_round_trip() -> Result<()> {
+    compare_hlod_cuts(LocalShadows::Auto)
+}
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn afterlight_hlod_without_sampled_local_shadows() -> Result<()> {
+    compare_hlod_cuts(LocalShadows::Off)
+}
+
+fn compare_hlod_cuts(local_shadows: LocalShadows) -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
     let run = packages::StudioRun {
         size: [1280, 720],
         render: RenderOptions {
+            local_shadows,
             shadow: ShadowMode::Vsm,
             direct: DirectMode::Clustered,
             indirect: IndirectMode::Ibl,
@@ -99,10 +110,17 @@ fn afterlight_hlod_fixed_view_round_trip() -> Result<()> {
                         changes(&reference, &rgba)
                     };
                     println!(
-                        "HLOD view={position:.3} step={step} overlap={overlap} peak={peak:?} endpoint={ab:?}"
+                        "HLOD {local_shadows:?} view={position:.3} step={step} overlap={overlap} peak={peak:?} endpoint={ab:?}"
                     );
                     assert_eq!(block.transition_rows, 0);
-                    if step != 0 && overlap != 0 {
+                    if step == 0 {
+                        // No representation has changed yet. A noisy baseline
+                        // would dominate both the step and endpoint metrics.
+                        assert!(
+                            delta[0] < 64 && delta[1] < 16,
+                            "unstable fixed view {position:.3} before HLOD transition: {delta:?}"
+                        );
+                    } else if overlap != 0 {
                         transitions += 1;
                         largest_endpoint = largest_endpoint.max(ab[0]);
                         largest_step = largest_step.max(peak[0]);

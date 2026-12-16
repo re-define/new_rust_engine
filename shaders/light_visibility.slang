@@ -3,7 +3,6 @@
 struct VisibilityQuery {
     float3 origin, direction;
     float distance, cone;
-    uint lightKey;
 };
 float3 sampleEmitter(GpuLight light,float3 p,float2 sampleUV,out float radius) {
     uint kind=uint(light.dir_and_type.w+0.5);
@@ -24,7 +23,6 @@ float3 sampleEmitter(GpuLight light,float3 p,float2 sampleUV,out float radius) {
 }
 VisibilityQuery lightQuery(GpuLight light,float3 p,float3 n,float2 sampleUV){
     VisibilityQuery q;
-    q.lightKey=lightKey(light);
     float radius;
     float3 d=sampleEmitter(light,p,sampleUV,radius);
     q.origin=offsetSurface(p,n,d);
