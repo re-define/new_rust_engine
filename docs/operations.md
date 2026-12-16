@@ -95,7 +95,7 @@ cargo test --release --locked -p citadel-studio afterlight_delivery_motion -- --
 cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 ```
 
-先比较同一次捕获的 `held_no_jitter` 和 `held_jitter`，然后看运动镜头。冻结样本仍会改变随机采样。热图按最终颜色统计，运动、风、日夜、曝光和时间滤波都会影响结果。
+先比较同一次捕获的 `held_no_jitter` 和 `held_jitter`，然后看运动镜头。冻结样本仍会改变随机采样。固定时刻、`--particles off --exposure fixed 0` 可以隔离相机增益和粒子运动。默认云和体积雾均关闭。按 `--direct clustered`、`--gi ibl`、`--reflections off`、`--transmission off` 分别做单变量对照。只有在定位历史作用时再切换 `--denoise off`。
 
 | 对照实验 | 观察结果 | 继续排查 |
 | --- | --- | --- |

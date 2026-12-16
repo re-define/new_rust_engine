@@ -4,18 +4,18 @@
 
 ## 输入与输出
 
-`RelaxAtrousDenoiser` 以 `RelaxAtrous` 名称实现 `RenderSystem`，在间接光解析与大气合成之间运行。它消费直接光、间接光、法线和可见性深度，向黑板登记的 `resolved_lighting` 写入供天空和雾合成读取的结果。
+[Temporal](../../crates/render-denoise/src/temporal.rs)处理主光阴影、随机直接光和反射。漫反射间接光由[探针与像素解析](../../crates/render-lighting/src/gi.rs)先重建，`RelaxAtrousDenoiser` 最后合成直接光与间接光。光照各自的历史在最终 TAA 之前更新。
 
 ## 执行顺序
 
-1. 构图时解析输入输出资源，依据实际渲染尺寸设置调度范围。输入按读取、结果按写入声明，图编译器由此安排光照和合成之间的同步。
-2. `DenoiseAtrousPass` 传入尺寸、模式与资源地址。空间滤波在邻域中检查深度和法线差异，降低跨前景与背景边界的错误混合，主要处理间接光。
-3. GI 探针历史和像素重投影由上游 GI 路径管理。这里的空间处理与后续 TAA 位于不同阶段。关掉 TAA 仍可单独测量光照阶段的帧间变化。
-4. 选择 `Off` 时需保持下游的输入契约。运行中切换 Off 和 RelaxAtrous 还要考虑历史的重新建立，尤其是相机切换或目标尺寸变化时。
+1. `TemporalShadow` 在直接光前以十字邻域限制主光可见率。无主光或关闭投影时跳过。
+2. `TemporalDirect` 只重建直接光里的随机分量。按重投影、局部灯光修订、亮度矩与邻域裁剪更新估计，将差量加回照明，保留确定性分量。
+3. `GiFilter1`、`GiFilter2` 与 `Gi12Resolve` 在漫反射颜色调制前过滤。之后 `DenoiseAtrousPass` 负责屏幕空间保边合成。
+4. `TemporalReflections` 验证接收面和命中点，使用方向、距离、粗糙度、来源及反射物的屏幕运动。离屏速度未知时缩短历史。反射合成把不稳定程度传给最终 TAA。
 
 ## 历史和依赖
 
-`GiFilter1`、`GiFilter2` 负责探针域，`RelaxAtrous` 负责屏幕域。旁路时仍需要一份可供 `Atmosphere` 读取的合成结果。替换 `RelaxAtrous` 时保留 `ResolvedLighting` 输出，并核对 GPU 图中的颜色、法线及可见性读写。定位运动残影应一起查看蒙皮切片、前一模型变换、GI 历史和 TAA 的拒绝条件。
+[公共历史检查](../../shaders/history.slang)与[逐信号重建](../../shaders/temporal.slang)分开。当前 UV 减去无抖动速度，再校正两帧投影抖动差。帧号、视图、分辨率、算法、几何历史、法线与表面身份都需匹配。每路两份 16 B/像素的历史，1080p 约 63.28 MiB，按使用情况建立。`--denoise off` 旁路各路时间重建和间接光空间滤波。TAA 和世界缓存仍分别受自己的开关控制。
 
 ## 具体滤波范围
 
@@ -25,7 +25,7 @@
 
 ## 如何读静态回归
 
-[gi_history_reduces_stationary_noise_without_taa](../../apps/citadel-studio/src/capture/tests.rs)在 Afterlight 以 642×362 和 0 名 NPC 运行，停用粒子、TAA 和抖动。按关、开、关、开顺序各执行 32 帧，对每组后 16 帧的 15 个相邻帧对计算每通道绝对差均值。该测试隔离静态历史降噪，移动镜头还应单独检查拖影。结果见[实测](../afterlight.md)。
+[固定镜头测试](../../apps/citadel-studio/src/capture/tests.rs)使用 642×362 和 0 名 NPC，停用粒子、TAA 和抖动。每组预热后比较连续 15 帧对的每通道绝对差。另有[受控光照测试](../../apps/citadel-studio/src/capture/tests/optics.rs)，可分离可见性、离屏发光体、反射物移动与曝光。测试均值不会显示稀疏坏点的位置，应同时查看高分位和图像。
 
 ## 调用关系与源码
 

@@ -27,7 +27,10 @@ flowchart TD
     G --> I[天空、GTAO 与光网格]
     H --> J[直接光与间接光]
     I --> J
-    J --> K[降噪、雾、粒子和后处理]
+    J --> R[分信号重建与反射]
+    F --> R
+    R --> T[玻璃透射]
+    T --> K[大气、粒子和后处理]
     K --> L[输出和反馈拷贝]
     L --> M[GPU 系统编译与 RHI 批次]
 ```
@@ -64,25 +67,35 @@ flowchart TD
 | --- | --- | --- |
 | `--direct` | `mega`、`clustered` | 局部光按重要性选样或逐灯累加。方向光和天空光走单独的全局列表。 |
 | `--gi` | `gi12`、`ibl` | 在环境光基础上追加漫反射多次反弹，或只保留原有天空光、GTAO 与 IBL。 |
-| `--shadows` | `auto`、`mega`、`vsm` | 自动选路、强制 NV 簇光追或强制虚拟阴影页。运行中还可用控制台 `shadows off` 关闭。 |
-| `--particles` | `fireflies`、`snow`、`off` | 萤火虫、降雪或关闭。粒子参与 HDR 后处理。 |
-| `--pcg` | `scatter`、`grid`、`off` | 控制 GPU 世界空间点分布。关闭后，仍开启的粒子使用一个邻近发射器。潮汐港建筑和树木的放置来自 Blender 清单。 |
+| `--shadows` | `auto`、`mega`、`vsm`、`off` | 选择主方向光投影，关闭时同时禁用局部灯遮挡。 |
+| `--local-shadows` | `auto`、`mega`、`contact`、`off` | 局部光使用发光体采样与硬件遮挡或短程接触近似，不分配局部 VSM 页。 |
+| `--rays` | `auto`、`mega`、`screen` | GI、反射与透射使用的表面查询能力。与阴影独立。 |
+| `--reflections` | `hybrid`、`screen`、`off` | 反射用屏幕起步、按预算补硬件查询，或只用屏幕，或保留预过滤环境。 |
+| `--transmission` | `hybrid`、`screen`、`off` | 透射使用几何出口、单层近似或只留前表面。 |
+| `--denoise` | `temporal`、`off` | 控制阴影、随机直接光、间接漫反射和反射的重建。与 TAA 分开。 |
+| `--radiance-cache` | `auto`、`off` | 关闭后仍能使用屏幕探针。 |
+| `--ray-wind` | `near`、`static` | 近处更新风动射线几何，或全部用静态姿态。 |
+| `--exposure` | `auto`、`fixed <档数>`、`physical <光圈> <秒> <ISO>` | 固定模式 +1 档把显示映射前的线性值翻倍。 |
+| `--clouds` | `clear`、`scene`、`overcast` | 默认无云。显式指定时才生成共享云密度图。 |
+| `--fog` | `off`、`scene` | 默认不注入或积分局部体积雾。天空和远景大气透视独立。 |
+| `--particles` | `off`、`fireflies`、`snow` | 可按需启用萤火虫或降雪，参与 HDR 后处理。 |
+| `--pcg` | `off`、`scatter`、`grid` | 选择 GPU 世界空间点分布。关闭时粒子使用邻近发射器。潮汐港建筑和树木的放置来自 Blender 清单。 |
 
 ### 光照估计
 
-[直接光着色器](../shaders/lighting_direct.slang) 借鉴 [Epic MegaLights](https://dev.epicgames.com/documentation/en-us/unreal-engine/megalights-in-unreal-engine) 的固定采样预算。最多提交 2,048 盏光源，光网格使用 16×10×24 个视锥单元，每个单元最多记录 2,048 个 11 位局部索引。每像素超过 4 个局部候选时，可直接求值的无阴影解析灯先独立累加。对其余候选按光照范围、能量、距离、朝向和前一帧同一 8×8 区域的可见灯筛选。幸存者在 4 盏以内时逐个求值，更多时按累积分布分层抽取 4 个样本并用采样概率补偿。筛选仍需遍历候选列表。标记 `casts_shadows` 的局部光在 `mega` 直接光模式下使用到光源的射线，VSM 路径改用短距离屏幕空间接触阴影。`clustered` 保留原有逐灯求值。
+[直接光](../shaders/lighting_direct.slang)使用 16×10×24 的视锥灯表，最多提交 2048 盏灯。全局光独立处理，局部光按可见性预算选择。历史蓄水池提示上一帧值得尝试的灯，当前帧重新评估选择概率、材质和可见性。`--direct clustered` 提供同一灯表上的逐灯参照。次级交点另用 4 m 世界光网格。详细路径见[光照模块](modules/render-lighting.md)。
 
-[GI 探针](../shaders/gi.slang) 参考 [AMD GI-1.2](https://gpuopen.com/learn/gi-1-2-multibounce-indirect-rendering/) 的屏幕探针和两级世界空间辐射缓存。每个 8×8 区域从中心的漫反射表面发出 4 条余弦加权射线，按投影圆盘面积分层采样。第二级记录第二个交点的直接光，第一级记录首个交点的直接光及第二级贡献。两个层级各有 131072 个单元，按世界位置和法线散列。前后帧独立存储。每个单元中有两个 64 位槽。每个样本由种子决定槽号和优先级，打包优先级、标签和 RGB9E5 辐照度，再用 `InterlockedMax` 一次原子更新。同样的输入不再由工作组到达顺序决定胜者。上一帧只混入命中标签的槽，至少有一个命中时历史权重为 0.78。
+[GI 探针](../shaders/gi.slang)在 8×8 像素内选择可用表面，在深度或法线边缘补一组探针。第一个交点的出射光来自其直接照明和下一次反弹。屏幕能确认同一表面时可复用主视图，硬件离屏交点按簇拓扑读取 UV、法线、材质和灯光。[世界缓存](../shaders/world_cache.slang)分前后两代，先竞争槽位再发布。缓存未命中时仍可直接着色。
 
-这两条路径是引擎内的独立实现。直接光保留高光细节，合成后参与 TAA。间接光复用屏幕可见交点的 GBuffer 和直接光，屏幕外的硬件射线命中采用朝向入射方向的灰色漫反射近似，仅计算主方向光。屏幕空间路径无法恢复画面外的遮挡物。极亮光源、细薄几何和新显露区域仍可能有噪点或漏光。
+[混合反射](../shaders/reflections.slang)按置信度替换同一表面的镜面天空项。黑色命中仍可遮住天空。[透射](../shaders/transmission.slang)从反射后的结果读取前景，按 IOR、厚度、法线和吸收计算背景。玻璃之后才合成大气、粒子和 TAA。纯屏幕追踪只能使用当前可见信息，无法恢复完全隐藏的内容。算法属于工程内独立实现。
 
 ### GI 降噪与运动向量
 
-[Gi12 调度](../crates/render-lighting/src/gi.rs) 在漫反射颜色调制前处理多次反弹的辐照度。默认的 `denoise relax` 模式按以下顺序运行。
+[Gi12 调度](../crates/render-lighting/src/gi.rs)先重建辐照度，再乘表面响应。`--denoise temporal` 默认开启。
 
-1. `Gi12TraceProbes` 记录相机相对位置、表面标识、法线、视深、平均辐照度和亮度二阶矩。`Gi12Filter1` 和 `Gi12Filter2` 以 1、2 个探针为步长做 3×3 à-trous 滤波，按表面归属、法线与平面距离限制邻域，第二级用方差估计区分光照突变和采样噪声。
-2. `Gi12Resolve` 按像素重建辐照度，使用运动向量和两帧的投影抖动定位上一帧。双线性采样的四个历史像素分别通过表面标识、预期深度和法线检查后才参与混合。按亮度方差裁剪历史，静止时最多积累 24 帧，快速运动时缩短到 8 帧。镜头切换、帧号不连续、光追模式或降噪开关变化会使旧历史失效。
-3. [最终合成](../shaders/denoise_atrous.slang) 对含环境光的间接光做一次保边滤波，随后叠加直接光。`denoise off` 旁路探针滤波、历史复用和最终滤波。`--gi ibl` 跳过整个 Gi12 路径。Gi12 的全分辨率历史按需分配两份，每份 16 字节/像素，1280×720 共约 28.1 MiB。关闭降噪后已分配的缓冲仍保留到渲染目标重建。
+1. `Gi12TraceProbes` 写位置、法线、视深、辐照度与二阶矩。`Gi12Filter1` 和 `Gi12Filter2` 用不同步长在探针邻域过滤，限制跨面泄漏。
+2. `Gi12Resolve` 按像素重建。用上一显示姿态、速度、投影抖动差及深度、法线和身份检查历史，按方差和运动限制复用。通用检查见[历史契约](../shaders/history.slang)。
+3. [最终合成](../shaders/denoise_atrous.slang)保留直接光细节。主阴影、随机直接光与反射各有独立的历史，`--denoise off` 可旁路。每路 16 B/像素，两代在 1080p 共约 63.28 MiB。世界辐射缓存与选灯提示有独立生命周期。
 
 [材质解析](../shaders/material_resolve.slang) 写入 RGBA16F 运动缓冲。RG 是去抖动的当前 UV 减上一帧 UV，B 是同一表面上一帧的线性视深，0 表示不可重投影。A 是实体、组合件局部序号和材质的 11 位散列加 1，天空保留 0。散列可能冲突，因此仍需检查深度和法线。
 
@@ -94,21 +107,22 @@ flowchart TD
 
 `--bake-dags` 同时在 `assets/baked_dag` 写入 [`.rtpl` 拓扑模板](../crates/engine-render-core/src/cluster_templates.rs)。模板包含顶点重映射和局部 8 位索引，每簇至多 128 个三角形、128 个顶点。加载时校验版本、CRC 和范围，缺失或损坏时从原始网格重建。驱动相关的模板在首次使用时通过 [Vulkan NV 簇加速结构](https://docs.vulkan.org/features/latest/features/proposals/VK_NV_cluster_acceleration_structure.html) 在 GPU 编译。
 
-[光追场景](../crates/engine-render-core/src/ray_scene.rs) 从投影实体创建相机相对的 TLAS。静态实例共享网格 BLAS，组合件按零件及骨骼变换放置。若每个三角形都刚性绑定到单个关节，角色在各帧和各实例间共享关节局部 BLAS，姿态变换写入实例。混合权重或跨关节面走整块蒙皮路径，按帧槽保留模板、地址及工作区，重新实例化 CLAS 并构建 BLAS。主方向光和体积雾使用同一 TLAS。启用光追时，VSM 页生成与阴影几何反馈停用。`auto` 遇到不支持的设备或 `--shadow-job-limit` 压测时选择 VSM。强制 `mega` 要求 `VK_NV_cluster_acceleration_structure`、`VK_KHR_acceleration_structure` 和 `VK_KHR_ray_query`，缺失时返回错误。
+[光追场景](../crates/engine-render-core/src/ray_scene.rs)用同一份相机相对 TLAS 分开标记投影体和可着色表面。不投影的发光板依然可以出现在镜子里。静态实例共享 BLAS，纯刚性关节共享关节局部 BLAS。混合权重和跨关节面按帧槽重建变形几何。主光可独立选择 VSM。强制硬件模式要求 NV 簇、加速结构和射线查询扩展。
 
 光追还从选中的静态块读取投射体，按页准备依赖。预热可构建 BLAS，只有可见页能进入本帧 TLAS。一次分配共享多个 BLAS 时，删除单个地址只撤掉该键，等所有地址都退役后才按时间线回收。
-光追按原网格重新分簇，与光栅当前的 DAG 细节层级独立。静态 BLAS 跟随网格缓存生命周期，网格变更或淘汰时失效。光追数据仍按网格构建，未细分到流式几何页。风动画植被的非组合网格使用静态姿态，三角形按不透明处理，镂空叶片、风摆和体素代理周边可能与光栅轮廓不一致。比较两条路径时应同时记录显存和 GPU 时间。
+光追按源网格分簇，与光栅当前 DAG 层级分离。镂空材质用覆盖率短程序。近处风动使用共享姿态，远处或超预算使用静态代理。硬件查询仍按网格和模板分配，未细分到每个流送页。详见[几何与风动边界](rendering-progress.md)。
 
 ### 增加或替换系统
 
-`EngineConfig.pipeline` 接收返回 `RenderSystemGraph` 的工厂。用 `engine_runtime::default_render_systems()` 取得标准组合，然后 `replace` 一个具体功能节点，或 `add` 新的命名系统。工厂、访问声明和运行边界的示例见[系统图指南](system-graphs.md)。光追场景的主要消费者通过 `uses_ray_scene()` 声明需求，支持可选光追的节点按当前 TLAS 是否可用选路。
+`EngineConfig.pipeline` 接收返回 `RenderSystemGraph` 的工厂。用 `engine_runtime::default_render_systems()` 取得标准组合，`replace` 或 `add` 一个命名系统。[系统图指南](system-graphs.md)说明访问声明。`InstanceSync` 之后汇总 `uses_ray_scene`、`uses_local_visibility` 与 `uses_surface_queries`，分别选择主光、局部光和表面查询能力。
 
 | 功能 | 影响范围和典型替换点 |
 | --- | --- |
 | 直接光 | `LightGrid`、`DirectLighting` 各自独立。天空 LUT 和 GTAO 也有自己的节点。`MegaLightsDirect` 是具体 GPU 指令名 |
-| 间接光 | `GiPrepare`、`GiClear`、`GiTrace`、`GiFilter1`、`GiFilter2`、`GiResolve` 共享 `GiResources`。关闭降噪时跳过两级滤波 |
+| 间接光 | `PrepareWorldCache`、`GiPrepare`、`GiTrace`、两次过滤、`GiResolve` 和独立缓存发布。关闭降噪后跳过两级过滤 |
 | 阴影 | `RayShadow` 和 13 个 VSM 节点按能力和配置启用。近远光栅分开，正常裁剪、检查、重试和重试后检查各有自己的时间戳 |
-| 大气 | `FogInject`、`FogIntegrate`、`Atmosphere` 分别完成体积注入、积分与天空合成。注入只声明当前路径所用的阴影资源 |
+| 反射和透射 | `ReflectionTrace`、`TemporalReflections`、`ReflectionComposite`、`Transmission`，后两者交换已有全尺寸目标 |
+| 大气 | `Atmosphere` 合成天空和远景，云场、体积雾注入与积分只在启用后运行 |
 | 特效 | `WorldScatter` 发布点集，`ParticleClear`、`ParticleSplat`、`ParticleComposite` 经 `ParticleEnergy` 传递屏幕能量 |
 | 后处理 | `TaaResolve`、曝光直方图、曝光适应、Bloom 各级下采样和上采样、`Tonemap` 按实际目标尺寸运行 |
 

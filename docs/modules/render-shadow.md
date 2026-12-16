@@ -17,7 +17,8 @@
 1. 支持簇加速结构及 Ray Query 的路径会准备光追场景，使用已有模板和实例变换，然后通过 `MegaGeometryRayShadows` 写掩码。模板描述几何拓扑，蒙皮和实例变换仍需按当前帧处理。
 2. VSM 路径先清动态掩码，使受到移动物体影响的页失效。根据可见面标记需求，再由 `VsmAllocatePhysicalPagesPass` 选择物理槽和需要重画的层。
 3. 裁剪按剪贴层与远景组织工作，检查根切分和输出队列容量。必要时回退或重试。只清理、重画脏层，并将近景页和远景结果解析为可见性。
-4. 阴影与主视图共享几何资产，观察方向、覆盖范围和工作预算不同。一个网格能出现在主视图中，并不保证它对应的阴影页已完成栅格化。
+4. 阴影和主视图共享几何资产，观察方向、覆盖范围和工作预算各自独立。局部光不占用方向光 VSM 页。主光 VSM 可以和硬件次级交点同时工作，`--shadows vsm --rays screen --local-shadows contact` 才能明确限制三条查询路径。
+5. [覆盖测试](../../shaders/ray_coverage.slang)对镂空实例按图元和 UV 检查覆盖，实心三角形仍交给硬件提交。阴影掩码和表面掩码分开，不投影的发光体可成为倒影或间接光来源。主方向光的可见率在 `TemporalShadow` 后进入直接光。
 
 ## 阴影任务的生成和重试
 
@@ -44,7 +45,7 @@
 | 阴影跳变并伴随 `overflow_frames` | `Shadow jobs` 分别统计近砖、远砖、近三角形、远三角形。检查最终 `dropped` | 降低任务上限复现重试，然后移除限制，核对相同镜头能否恢复 |
 | 没有丢任务，但 VSM 很慢 | `VSM Clipmaps` 请求量、命中率、脏页和 `VsmRasterDirtyPages` | 固定光向与相机，分别移动投射体和接收面，分辨页失效与投射体遍历成本 |
 | 光追路径随人数变慢 | `MegaGeometrySkinVertices`、`MegaGeometryInstantiateSkinCLAS`、`MegaGeometryBuildSkinBLAS` 和 `MegaGeometryRayShadows` | 同一路径改变人数。把加速结构更新和最终射线查询分开计时 |
-| 树叶轮廓和光追阴影对不上 | [光追场景](../../crates/engine-render-core/src/ray_scene.rs)中的原始几何、风姿态和不透明假设 | 在同一机位对比 VSM 与光追，确认差异是否只跟风摆、细枝或体素级别有关 |
+| 树叶轮廓和光追阴影对不上 | [光追场景](../../crates/engine-render-core/src/ray_scene.rs)的几何、近处风姿态和覆盖率 | 切换 `--ray-wind near` 与 `static`，然后检查细枝、体素轮廓和透明遮罩 |
 
 [几何模板](../../crates/engine-render-core/src/cluster_templates.rs)允许复用拓扑。模板可复用并不保证本帧无需更新变形后的加速结构。硬件能力和路径限制见[渲染手册](../rendering.md)。本机对照见[性能与改进计划](../engineering-review.md)。
 

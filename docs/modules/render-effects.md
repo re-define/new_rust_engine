@@ -1,21 +1,22 @@
-# render-effects · 体积雾、大气合成与粒子
+# render-effects · 反射、透射、大气与粒子
 
 [运行手册索引](../modules.md) · [包清单](../../crates/render-effects/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
-`Atmosphere` 使用已解析光照、天空表、阴影和场景深度。`WorldScatter` 与 `ParticleStage` 负责 GPU 点集和粒子图像。场景的 CPU 植被生成走独立的 procgen 接口。
+[反射](../../crates/render-effects/src/reflections.rs)读取已解析照明、几何、天空镜面贡献和上帧可用的表面缓存。[透射](../../crates/render-effects/src/transmission.rs)读取前表面颜色和光学参数。它们通过黑板交换两张已有的光照图。`Atmosphere` 合成 HDR，`WorldScatter` 与 `ParticleStage` 按需提供粒子。
 
 ## 执行顺序
 
-1. `VolumetricFogInjectPass` 按体积格子和切片位置注入密度与照明。`VolumetricFogIntegratePass` 沿视线积累透射和散射，生成供屏幕合成采样的积分数据。
-2. `PhysicalSkyAndVolumetricFogPass` 根据几何深度、空中透视和天空背景合成 HDR 图像。图集的切片边界应根据实际格子尺寸计算，避免相邻切片渗色。
-3. 点分布阶段在 `PcgGrid` 与 `PcgScatter` 间选择，生成 `PcgPoints`。关闭 PCG 后，仍开启的粒子可以走邻近发射路径，点缓冲和 CPU 分区没有实体编号对应关系。
-4. 粒子先清理能量缓冲，再由 `ParticleSimulateAndSplat` 计算粒子贡献，最后 `ParticleComposite` 混入 HDR。萤火虫和降雪使用不同模式，关闭时跳过粒子工作。
+1. `ReflectionTrace` 先沿屏幕深度追踪，低置信度且高光贡献明显时查询硬件几何。交点可以复用屏内辐射，或求值真实材质和光源。`TemporalReflections` 重建后，`ReflectionComposite` 加上置信度乘以命中项和环境镜面项的差值。纯黑也能有效遮挡。
+2. `Transmission` 检查本帧绑定。对透明 PBR 介质计算菲涅耳、折射和 Beer 吸收。平行薄片使用标注厚度，闭合体追到同实例出口，限定相继三层，最多两次额外内部反射。屏幕模式只读方向和深度吻合的可见背景。细节见[分层透射](../rendering-progress.md)。
+3. `AtmosphereComposite` 按深度合成天空与大气透视。默认 `--clouds clear --fog off`，不生成云场，不执行 `VolumetricFogInjectPass` 或 `VolumetricFogIntegratePass`。使用 `--clouds scene` 或 `--fog scene` 才会请求相应工作。
+4. `PcgGrid` 或 `PcgScatter` 生成 `PcgPoints`。关闭 PCG 时粒子仍可使用邻近发射器。点缓冲与世界分区的实体编号独立。
+5. `ParticleClear` 清理能量缓冲，`ParticleSimulateAndSplat` 写入粒子贡献，`ParticleComposite` 在 TAA 和 Bloom 之前合成。关闭粒子时，没有消费者的点生成可被裁剪。
 
 ## 数据依赖
 
-`FogInject` 读取灯光表和阴影资源，光追路径还声明 TLAS 访问。`FogIntegrate` 只消费散射结果，`Atmosphere` 等待积分结果和 `RelaxAtrous` 输出。`WorldScatter` 发布类型化点集。`ParticleClear` 建立 `ParticleEnergy`，`ParticleSplat` 写能量，`ParticleComposite` 累加到 HDR。关闭粒子后，无消费者的 GPU 点生成可被裁剪。
+屏幕反射和透射依赖 Vis64、材质槽、法线和颜色。硬件分支还声明 TLAS、图元属性、材质程序与世界光网格。`--rays screen` 可固定回退能力。光照和透射图位于不同别名区，后续 HDR 复用已经读完的 GBuffer 颜色区。切换功能时总是从 `resolved_lighting` 取得最近一次有效结果。
 
 ## 拆分雾、天空和粒子的贡献
 
@@ -36,7 +37,7 @@
 | 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[lib.rs](../../crates/render-effects/src/lib.rs) · [particles.rs](../../crates/render-effects/src/particles.rs)
+[lib.rs](../../crates/render-effects/src/lib.rs) · [粒子](../../crates/render-effects/src/particles.rs) · [折射公式](../../shaders/dielectric.slang) · [透射路径](../../shaders/transmission.slang) · [天空和大气](../../shaders/sky_effects.slang)
 
 ## 排查和验证
 

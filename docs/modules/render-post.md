@@ -9,13 +9,17 @@
 ## 执行顺序
 
 1. `TaaResolvePass` 按运动向量和抖动关系重投影历史，生成当前解析结果和下一帧历史。发生摄像机跳变或历史尺寸变化时检查历史有效标记。
-2. `AutoExposureHistogramPass` 汇总亮度分布，`AutoExposureAdaptPass` 更新曝光。突然进入树荫可能带来整体亮度改变，与单个像素的高频振荡要分开测量。
+2. 自动模式才运行 `AutoExposureHistogramPass` 和 `AutoExposureAdaptPass`。计量时忽略非有限值和近黑，按真实时间适应。切镜、跳帧或手动恢复到自动时，过期计量不会参与混合。
 3. Bloom 先预过滤再逐级降采样，然后逆序上采样合并。使用已分配的真实 mip 数量，最多六层。相邻层的读写依赖按子资源描述。
 4. `CasBloomAcesTonemapPass` 合成锐化、Bloom 与色调映射，写出最终图像。离屏编码器使用输出像素，视频帧率决定每帧累计的游戏时间，编码耗时不影响步数。曝光适应用帧时间，零游戏时间不推进适应。
 
 ## 图与尺寸
 
 `BloomPrefilterDownMip0` 与每一级 `BloomDownMipN`、`BloomUpMipN` 都是独立可替换系统。逻辑图保留最大层级，`is_enabled` 按实际纹理尺寸过滤。具体 GPU 工作只声明所读写的 mip。`Tonemap` 负责 `Ldr` 契约，图校验要求存在生产者，录制结束还要检查该帧的 LDR 目标确有写入。
+
+## 相机约定
+
+[CameraExposure](../../crates/engine-render-core/src/exposure.rs)仅控制显示增益。自动模式采用场景曝光补偿。`--exposure fixed 0` 将增益设为 1，`fixed 1` 设为 2。物理模式使用 `EV100 = log₂(N²/t × 100/ISO)`，`--exposure physical 4 0.015625 100` 对应 EV100 10。这里不模拟光圈景深和运动模糊。比较不同照明算法时固定增益，避免屏幕亮度自动回调掩盖误差。
 
 ## 区分重投影、曝光和锐化
 

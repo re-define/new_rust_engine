@@ -40,7 +40,8 @@
 - [构建](../../crates/engine-render-core/src/static_scene/build.rs)按渲染族与独立格网打包 72 B 的行。[聚合](../../crates/engine-render-core/src/static_scene/aggregate.rs)合并兼容的小网格或复用简化模板。相同的模板与相对变换序列可以共享一个几何载荷。
 - [打包](../../crates/engine-render-core/src/static_scene/archive.rs)将目录和可单独读取的网格写到 `static.rpack`。可见与预热请求按网格去重，来源发生变化时从原始页重建。
 - [分配](../../crates/engine-render-core/src/gpu_scene/blocks.rs)把稠密表尾段用于无实体页。原地复用、填空洞和重新定位分开处理。`draw_group` 关联小型批次表，批次号调整不改实例内容。
-- [光追](../../crates/engine-render-core/src/ray_scene.rs)按页准备 BLAS，预热不写 TLAS。共享分配逐个撤销失效键，最后一个键离开后按时间线回收分配。运动历史、风动和调试口径见[静态块说明](../streaming.md)。
+- [光追](../../crates/engine-render-core/src/ray_scene.rs)按页准备 BLAS。预热不写 TLAS。共享分配逐个撤销失效键，最后一个键离开后按时间线回收分配。实例同步后才解析主光、局部投影与次级表面三种需求。主方向光使用 VSM 时，可以同时保留反射与 GI 的硬件射线。禁用硬件路径可用 `--shadows vsm --local-shadows contact --rays screen`。
+- [射线属性](../../crates/engine-render-core/src/ray_scene/surfaces.rs)按模板批次共享，实例自定义索引找到帧内绑定，簇和图元编号进一步定位顶点及 UV。投影体掩码和可见表面掩码互相独立。详情见[交点与材质](../rendering-progress.md)。
 
 ## 几何页预取
 
@@ -99,7 +100,7 @@
 | 跟随分辨率的图像、Hi-Z 和绑定槽 | [FrameRenderTargets](../../crates/engine-render-core/src/gpu_scene/targets.rs) | 调整尺寸时同时重建图像、别名范围和描述符。Bloom 每个有效 mip 单独注册视图 |
 | 每个在途帧独占的缓冲 | [DynamicFrameBuffers](../../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) | 当前槽位的 GPU 工作结束后才可复用。新建回读缓冲要有确定的初值，避免把未写入的计数当成反馈 |
 
-12 张临时图像分在 4 个堆上。每个堆从偏移 0 开始复用。C 堆里的阴影遮罩、原始 GTAO 和过滤后 GTAO 可以同时存活，后两张图通过 `after` 按各自的对齐要求顺序放置。等这些读写结束后，`ResolvedLighting` 再从 0 开始复用。`TargetHeaps::bind` 从同一组绑定信息生成 `RdgAliasRegion`，区间右端不包含在内。新增目标时检查 `rdg_async_compute_fork_join_and_transient_aliasing`，并在系统图中核对资源最后一次使用、队列汇合和别名屏障。
+13 张临时图像分在 4 个堆上。每个堆从偏移 0 开始复用。C 堆里的阴影遮罩、原始 GTAO 和过滤后 GTAO 可以同时存活，后两张图通过 `after` 按各自的对齐要求顺序放置。等这些读写结束后，`ResolvedLighting` 再从 0 开始复用。`TargetHeaps::bind` 从同一组绑定信息生成 `RdgAliasRegion`，区间右端不包含在内。新增目标时检查 `rdg_async_compute_fork_join_and_transient_aliasing`，并在系统图中核对资源最后一次使用、队列汇合和别名屏障。
 
 ## 调用关系与源码
 

@@ -13,6 +13,14 @@
 3. PBR、Toon、Foliage、Water、Emitter 和 Terrain 分别执行对应着色入口。按可见三角形恢复属性，采样已驻留纹理页，记录缺页并写出表面参数。
 4. 重建上一帧顶点时使用上一帧模型和对应蒙皮切片。骨骼历史必须包含角色、挂接部件与风场。相机原点发生变化时两帧变换都要使用本帧参考系，历史失效交给时间滤波处理。
 
+## 表面、材质程序和绑定
+
+[图编译器](../../crates/engine-assets/src/material_graph.rs)验证引用，折叠常量并移除不可达节点。实例参数、共享程序和带用途的虚拟纹理引用分开更新。[程序池](../../crates/engine-render-core/src/gpu_scene/programs.rs)复用相同字节码。[表面池](../../crates/engine-render-core/src/gpu_scene/surfaces.rs)保留稳定槽号、处理更换和版本递增。只做覆盖测试时使用更短的依赖集合。
+
+纹理、材质图、法线和层参数在[表面求值](../../shaders/material_eval.slang)中汇合。光栅使用像素微分，二次射线按锥宽估计过滤级别。没有细页时读取已有祖先。光栅每个有效像素另存 32 位表面键，低 10 位标识材质，另外两个 11 位字段编码切线。天空不读取这个键。
+
+透射、涂层、各向异性和 IOR 与吸收系数保存在 [GpuMaterial](../../crates/engine-render-core/src/snapshot.rs) 中。厚度以米、吸收系数以每米为单位。金属度会压低透过率。制作玻璃时使用介质表面，薄窗和实心容器分别设置 `thin`。程序示例见[材质图和光学层](../rendering-progress.md)。
+
 ## 4K 和单一材质
 
 [渲染目标](../../crates/engine-render-core/src/gpu_scene/targets.rs)按内部宽高分配 `MatPixelList`。每个可见像素占一个 `u32`，高低各 16 位保存坐标。列表与 Vis64 和着色掩码同尺寸更新，通过 RDG 声明写入与读取。元数据和间接参数仍由在途帧槽持有。

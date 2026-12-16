@@ -77,7 +77,7 @@ flowchart TD
 | [render-shadow](modules/render-shadow.md) | 方向光可见性、VSM 与簇光追 |
 | [render-lighting](modules/render-lighting.md) | 天空、直接光与间接光 |
 | [render-denoise](modules/render-denoise.md) | 光照降噪与旁路 |
-| [render-effects](modules/render-effects.md) | 体积雾、大气合成与粒子 |
+| [render-effects](modules/render-effects.md) | 混合反射、玻璃透射、大气与粒子 |
 | [render-post](modules/render-post.md) | 时间抗锯齿、曝光与输出映射 |
 
 ## 场景和应用
