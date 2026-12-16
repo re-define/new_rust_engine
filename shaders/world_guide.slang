@@ -38,7 +38,7 @@ VisibilityGuide* pendingVotes(uint64_t table){return knownVotes(table)+GUIDE_CEL
 
 VisibilityGuide lookupWorldGuide(GpuCamera cam,uint64_t table,uint key,VisibilityGuide screen) {
     uint64_t fb=viewFeedback(cam);
-    countCache(fb,FB_GUIDE_QUERIES);
+    incrementCounter(fb,FB_GUIDE_QUERIES);
     uint slot=guideAddress(key);
     uint4 pair=((uint4*)table)[slot>>1];
     slot=selectGuideSlot(key,cam.screen_and_counts.w,pair);
@@ -47,9 +47,9 @@ VisibilityGuide lookupWorldGuide(GpuCamera cam,uint64_t table,uint key,Visibilit
     // reprojected screen tile even though the receiver itself stayed put.
     // Relearn with a neutral prior until there is matching local evidence.
     if(!recentGuide(stamp,key,cam.screen_and_counts.w))return (VisibilityGuide)0;
-    countCache(fb,FB_GUIDE_HITS);
+    incrementCounter(fb,FB_GUIDE_HITS);
     VisibilityGuide extra=knownVotes(table)[slot];
-    sumCache(fb,FB_GUIDE_EXTRA,any((extra.tested&~screen.tested)!=0)?1u:0u);
+    accumulateCounter(fb,FB_GUIDE_EXTRA,any((extra.tested&~screen.tested)!=0)?1u:0u);
     return supplementGuide(screen,extra);
 }
 
@@ -63,7 +63,7 @@ void stageWorldGuide(GpuCamera cam,uint64_t table,uint key,VisibilityGuide votes
         slot^=1u;
         InterlockedCompareExchange(pendingKeys(table)[slot],0u,key,existing);
         if(existing!=0u && existing!=key) {
-            countCache(viewFeedback(cam),FB_GUIDE_CONFLICTS);
+            incrementCounter(viewFeedback(cam),FB_GUIDE_CONFLICTS);
             return;
         }
     }

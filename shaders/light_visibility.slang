@@ -5,9 +5,6 @@ struct VisibilityQuery {
     float distance, cone;
     uint lightKey;
 };
-uint lightKey(GpuLight l) {
-    return uint(l.shape_params.w) >> 2;
-}
 float3 sampleEmitter(GpuLight light,float3 p,float2 sampleUV,out float radius) {
     uint kind=uint(light.dir_and_type.w+0.5);
     float3 delta=localLightVector(light,kind,p);

@@ -1,15 +1,5 @@
-#include "dispatch_queue.slang"
+#include "sampling/dispatch_queue.slang"
 
-LightPacket* lightPackets(uint2 size) {
-    return (LightPacket*)(pc.packets+uint64_t(size.x)*size.y*4);
-}
-uint packedNormal(float3 n) {
-    uint2 oct=uint2(round(saturate(octEncode(n)*0.5+0.5)*65535.0));
-    return oct.x|(oct.y<<16);
-}
-float3 cellNormal(uint normal) {
-    return octDecode(float2(uint2(normal,normal>>16)&65535u)*(2.0/65535.0)-1);
-}
 uint tileIndex(uint2 size,uint2 px) {
     return px.x/8+(px.y/8)*((size.x+7)/8);
 }
@@ -26,7 +16,7 @@ LightCell generateCell(GpuCamera cam,DirectReceiver s,uint2 px,uint2 coord) {
     float4 motion=gTextures[pc.motion].Load(int3(px,0));
     LightCell c=(LightCell)0;
     c.p=s.p;
-    c.normal=packedNormal(s.n);
+    c.normal=packDirection16(s.n);
     uint* grid=(uint*)pc.light_grid_bda;
     GpuLight* lights=(GpuLight*)cam.primaryLights;
     uint n=min(grid[s.offset],LG_MAX_LIGHTS);
@@ -70,20 +60,28 @@ LightCell generateCell(GpuCamera cam,DirectReceiver s,uint2 px,uint2 coord) {
             if(!reaches(l,s))continue;
         }
         // A short list is already exact. No need to run LTC / GGX twice.
-        float m=costly>4?proposal(combined(localResponse(l,s))):1;
+        float m=costly>4?logImportance(combined(localResponse(l,s))):1;
         float guiding=castsLocalShadow(l)?guideWeight(prior,lightKey(l)):1;
+        if(pc.stageOutput!=0 && m>0)
+            c.support+=mixBits((id+1)*0x9e3779b9u^lightKey(l));
         offerLight(stream,id,m,guiding);
     }
     c.lights=finishLights(stream,u.y);
     c.flags|=min(stream.count,4u);
-    if(stream.count>4)c.flags|=CELL_RANDOM|CELL_NOISY;
+    if(stream.count>4) {
+        c.flags|=CELL_RANDOM|CELL_NOISY;
+        if(pc.stageOutput!=0) {
+            c.anchor=anchorSlot(stream,u.y);
+            if(c.anchor!=0)c.support^=mixBits(stream.strongest+1);
+        }
+    }
     return c;
 }
 
 // Duplicate hard rays can share a test. Area samples retain their UV.
 void traceCell(GpuCamera cam,uint64_t vis,uint2 px,uint2 coord,inout LightCell c) {
     VisibilityGuide votes=(VisibilityGuide)0;
-    float3 n=cellNormal(c.normal);
+    float3 n=unpackDirection16(c.normal);
     uint count=c.flags&CELL_COUNT;
     uint queries=0;
     [loop]for(uint k=0;k<count;k++) {
@@ -112,7 +110,7 @@ void traceCell(GpuCamera cam,uint64_t vis,uint2 px,uint2 coord,inout LightCell c
         publishGuide(pc.nextGuide,tileIndex(cam.screen_and_counts.xy,px),votes,c.receiver);
         if(pc.worldGuide!=0)stageWorldGuide(cam,pc.worldGuide,c.receiver,votes);
     }
-    sumCache(viewFeedback(cam),FB_MEGA_QUERIES,queries);
+    accumulateCounter(viewFeedback(cam),FB_MEGA_QUERIES,queries);
 }
 
 // Reconstruct the same representative on every lane of a footprint.
@@ -133,7 +131,7 @@ bool supportedCell(DirectReceiver s,uint signature,Footprint c) {
     if(c.grid!=s.offset)return false;
     if(((signature^c.signature)&0x00ffffffu)!=0 ||
        abs(float(c.signature>>24)/255-s.rough)>0.06)return false;
-    float3 delta=s.p-c.p,n=cellNormal(c.normal);
+    float3 delta=s.p-c.p,n=unpackDirection16(c.normal);
     float tolerance=max(0.008,0.001*length(s.p));
     float limit=lerp(0.9995,0.97,smoothstep(0.15,0.6,s.rough));
     return dot(n,s.n)>limit && max(abs(dot(n,delta)),abs(dot(s.n,delta)))<tolerance &&
@@ -166,7 +164,7 @@ void cs_generate(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
         uint signature=0;
         if(lit)signature=cellSignature(cam,px,s.rough);
         if(inside && owner==lane) {
-            Footprint f={s.p,packedNormal(s.n),lit?s.offset:~0u,signature,lane};
+            Footprint f={s.p,packDirection16(s.n),lit?s.offset:~0u,signature,lane};
             representatives[local]=f;
         }
         GroupMemoryBarrierWithGroupSync();
@@ -200,7 +198,9 @@ void cs_generate(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
         if((c.flags&CELL_COUNT)!=0) {
             if(repair)c.flags|=CELL_REPAIR;
             index=appendJob64((uint*)pc.queue);
-            lightPackets(size)[index]=encodePacket(c,pixel);
+            lightPackets(pc.packets,size)[index]=encodePacket(c,pixel);
+            if(pc.stageOutput!=0 && (c.flags&CELL_RANDOM)!=0)
+                ((uint*)pc.stageOutput)[index]=c.support;
         } else if((c.flags&CELL_ANALYTIC)!=0)index=ANALYTIC_ONLY;
     }
     if(sampleStride()==2) {
@@ -210,9 +210,9 @@ void cs_generate(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
     }
     if(inside)((uint*)pc.packets)[pixel]=index;
     uint64_t fb=viewFeedback(cam);
-    sumCache(fb,FB_MEGA_CELLS,uint(valid && owner==lane));
-    sumCache(fb,FB_MEGA_REPAIR,uint(repair));
-    sumCache(fb,FB_MEGA_SUPPORTED,uint(lit && !repair));
+    accumulateCounter(fb,FB_MEGA_CELLS,uint(valid && owner==lane));
+    accumulateCounter(fb,FB_MEGA_REPAIR,uint(repair));
+    accumulateCounter(fb,FB_MEGA_SUPPORTED,uint(lit && !repair));
 }
 
 [shader("compute")]
@@ -222,7 +222,7 @@ void cs_visibility(uint3 tid:SV_DispatchThreadID) {
     if(index>=((uint*)pc.queue)[3])return;
     GpuCamera cam=*(GpuCamera*)pc.camera_bda;
     uint2 size=cam.screen_and_counts.xy;
-    LightPacket* packets=lightPackets(size);
+    LightPacket* packets=lightPackets(pc.packets,size);
     LightPacket a=packets[index];
     LightCell c=decodePacket(a);
     uint2 px=uint2(a.pixel%size.x,a.pixel/size.x);
@@ -263,7 +263,7 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
     bool mega=pc.packets!=0;
     if(mega && n>0) {
         uint index=((uint*)pc.packets)[px.x+size.x*px.y];
-        if(index<ANALYTIC_ONLY)c=decodePacket(lightPackets(size)[index]);
+        if(index<ANALYTIC_ONLY)c=decodePacket(lightPackets(pc.packets,size)[index]);
         else if(index==ANALYTIC_ONLY)c.flags=CELL_ANALYTIC;
         uint count=c.flags&CELL_COUNT;
         bool random=(c.flags&CELL_RANDOM)!=0;

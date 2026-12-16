@@ -1,0 +1,31 @@
+#ifndef SAMPLING_STORAGE_INCLUDED
+#define SAMPLING_STORAGE_INCLUDED
+
+// A compact persistent sample needs W and M, not the previous target or
+// running sum. Evaluate the candidate again at the receiving surface.
+struct ResamplingWeight {
+    float normalization;
+    float count;
+};
+
+// Use the unit square as a common measure. Each consumer maps the selected
+// phase to a direction at its own receiver. The map (and any cosine or
+// solid-angle factor) must be evaluated at that receiver, never copied.
+uint encodePhase(float2 phase) {
+    uint2 p=min(uint2(saturate(phase)*65536.0),65535u);
+    return p.x|(p.y<<16);
+}
+float2 decodePhase(uint word) {
+    return (float2(uint2(word,word>>16)&65535u)+0.5)/65536.0;
+}
+
+struct PhaseHistory {
+    uint phase,frame;
+    ResamplingWeight weight;
+    bool recent(uint now) {
+        return frame+1==now && weight.count>0 && weight.normalization>0 &&
+            isfinite(weight.normalization) && isfinite(weight.count);
+    }
+};
+
+#endif

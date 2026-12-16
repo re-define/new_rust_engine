@@ -17,7 +17,7 @@ void enqueueBounce(float3 origin,float3 direction,float3 weight,uint slot) {
     BounceJob job;
     job.origin=origin;
     job.slot=slot;
-    job.direction=cacheOct(direction);
+    job.direction=packDirection16(direction);
     job.throughput=packRadiance(weight);
     bounceJobs(pc.scratch)[appendJob64(queue)]=job;
 }
@@ -37,18 +37,23 @@ GatherRay loadRay(GpuCamera cam,uint index,bool continuation) {
         ray.output=job.slot;
         ray.point=job.origin;
         ray.origin=job.origin;
-        ray.direction=cacheNormal(job.direction);
+        ray.direction=unpackDirection16(job.direction);
         ray.weight=unpackRadiance(job.throughput);
     } else {
         uint3 job=decodeJob(((uint*)pc.work)[4+index]);
         Probe p=((Probe*)pc.probes)[job.x];
         uint2 grid=probeGrid(cam.screen_and_counts.xy);
-        float2 phase=probePhase(cam,job.x,grid,pc.noise);
+        // The default provider uses rayLights in place. A replacement
+        // may publish a separate buffer. Zero preserves the original job.
+        uint2 entry=0;
+        if(pc.historySrc!=0)entry=((uint2*)pc.historySrc)[index];
+        float2 phase=entry.y!=0?decodePhase(entry.x):probePhase(cam,job.x,grid,pc.noise);
+        float normalization=entry.y!=0?asfloat(entry.y):1.0;
         ray.output=index;
         ray.direction=probeRay(job.y,job.z,phase);
         ray.point=p.position.xyz;
         ray.origin=offsetSurface(ray.point,p.normal.xyz,ray.direction);
-        ray.area=cellArea(job.z)*saturate(dot(p.normal.xyz,ray.direction));
+        ray.area=normalization*cellArea(job.z)*saturate(dot(p.normal.xyz,ray.direction));
         ray.weight=1;
         ray.hasFar=(asuint(p.radiance.y)>>31)!=0;
     }
@@ -95,7 +100,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     if(cached) {
         float3 outgoing=screen?direct+target.diffuse*unpackRadiance(l.incoming)
                               :unpackRadiance(l.outgoing);
-        countCache(viewFeedback(cam),FB_GI_REUSE);
+        incrementCounter(viewFeedback(cam),FB_GI_REUSE);
         return throughAir(air,outgoing);
     }
 #ifdef USE_RAY_QUERY
@@ -113,7 +118,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_trace(uint3 id:SV_DispatchThreadID) {
-    bool continuation=pc.step_size!=0;
+    bool continuation=pc.step_size==1;
     uint index=linearThread64(id);
     if(index>=((uint*)(continuation?pc.scratch:pc.work))[3])return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
@@ -129,10 +134,10 @@ void cs_trace(uint3 id:SV_DispatchThreadID) {
     }
     samples[index]=uint2(packRadiance(limitRadiance(value)),packPair(float2(ray.area,distance)));
     uint64_t fb=viewFeedback(cam);
-    countCache(fb,FB_GI_RAYS);
-    sumCache(fb,FB_GI_RADIANCE,source==FB_GI_RADIANCE?1u:0u);
-    sumCache(fb,FB_GI_SCREEN,source==FB_GI_SCREEN?1u:0u);
-    sumCache(fb,FB_GI_SURFACE,source==FB_GI_SURFACE?1u:0u);
-    sumCache(fb,FB_GI_SHADED,source==FB_GI_SHADED?1u:0u);
-    sumCache(fb,FB_GI_ENVIRONMENT,source==FB_GI_ENVIRONMENT?1u:0u);
+    incrementCounter(fb,FB_GI_RAYS);
+    accumulateCounter(fb,FB_GI_RADIANCE,source==FB_GI_RADIANCE?1u:0u);
+    accumulateCounter(fb,FB_GI_SCREEN,source==FB_GI_SCREEN?1u:0u);
+    accumulateCounter(fb,FB_GI_SURFACE,source==FB_GI_SURFACE?1u:0u);
+    accumulateCounter(fb,FB_GI_SHADED,source==FB_GI_SHADED?1u:0u);
+    accumulateCounter(fb,FB_GI_ENVIRONMENT,source==FB_GI_ENVIRONMENT?1u:0u);
 }

@@ -1,5 +1,8 @@
 //! Candidate lists and per-receiver direct lighting. Guide allocation and
 //! visibility history publication are independent render systems.
+mod resample;
+pub use resample::ResampleLocalLights;
+
 use crate::{WorldVisibility, light_guide::uses_light_guide};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -24,7 +27,7 @@ const _: () = assert!(std::mem::size_of::<LightGridPush>() == 32);
 #[repr(C)]
 struct LightingPush {
     camera_bda: u64,
-    samples_bda: u64,
+    stage_output: u64,
     light_grid_bda: u64,
     environment: u64,
     filtered_shadow: u64,
@@ -87,10 +90,14 @@ pub enum DirectLighting {
     Shade,
 }
 
+/// In-place proposals between Generate and Visibility. A replacement
+/// may update weights and sample IDs but must preserve exact anchors,
+/// packet owners and the queue header. See light_packet.slang.
 #[derive(Clone, Copy)]
-struct Cells {
-    packets: ComputeBuffer,
-    queue: ComputeBuffer,
+pub struct LightProposals {
+    pub packets: ComputeBuffer,
+    pub support: Option<ComputeBuffer>,
+    pub queue: ComputeBuffer,
     votes: Option<TileVotes>,
 }
 
@@ -100,7 +107,13 @@ struct TileVotes {
     history: PixelHistory,
 }
 
-impl Cells {
+impl LightProposals {
+    /// Candidate proposals can consult previous votes, never modify them.
+    pub fn previous_visibility(&self, env: &RenderContext) -> Option<ComputeBuffer> {
+        let previous = self.votes?.history.previous;
+        (uses_light_guide(env) && !previous.fresh).then_some(previous)
+    }
+
     fn allocate(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<Self> {
         let t = &env.gpu_scene.targets;
         let pixels = u64::from(t.width) * u64::from(t.height);
@@ -108,6 +121,11 @@ impl Cells {
         // neighbors disagree, each input can emit at most one packet.
         const _: () = assert!(engine_render_core::layout::LIGHT_INDEX_BITS <= 12);
         let packets = env.compute_buffer(rdg, "MegaLightCells", pixels * (4 + 48))?;
+        let support = if env.config.options.restir.direct {
+            Some(env.compute_buffer(rdg, "DiProposalSupport", pixels * 4)?)
+        } else {
+            None
+        };
         let queue = env.compute_queue(rdg, "MegaLightWork", 16)?;
         queue.clear(rdg, "ResetMegaLightWork");
         let votes = if FilterLightVisibility.is_enabled(env) {
@@ -123,6 +141,7 @@ impl Cells {
         };
         Ok(Self {
             packets,
+            support,
             queue,
             votes,
         })
@@ -144,6 +163,7 @@ impl Cells {
         };
         let Self {
             packets,
+            support,
             queue,
             votes,
         } = self;
@@ -157,6 +177,12 @@ impl Cells {
             },
         ));
         pc.packets = packets.address;
+        if matches!(stage, Generate)
+            && let Some(mask) = support
+        {
+            buffers.push((mask.id, Write));
+            pc.stage_output = mask.address;
+        }
         if !matches!(stage, Shade) {
             buffers.push((
                 queue.id,
@@ -265,12 +291,12 @@ impl RenderSystem for DirectLighting {
         }
 
         let resources = if matches!(self, Generate) {
-            let cells = Cells::allocate(env, rdg)?;
+            let cells = LightProposals::allocate(env, rdg)?;
             bb.insert_custom(cells);
             Some(cells)
         } else if sampled {
             Some(
-                *bb.get_custom::<Cells>()
+                *bb.get_custom::<LightProposals>()
                     .context("missing MegaLights proposals")?,
             )
         } else {
@@ -337,7 +363,7 @@ impl RenderSystem for DirectLighting {
                 if env.config.filter_direct_samples() {
                     let samples = env.compute_buffer(rdg, "StochasticDirect", pixels * 12)?;
                     buffers.push((samples.id, Write));
-                    pc.samples_bda = samples.address;
+                    pc.stage_output = samples.address;
                     bb.insert_custom(StochasticDirect {
                         samples,
                         sample_stride: stride,
@@ -405,7 +431,8 @@ impl RenderSystem for FilterLightVisibility {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let Some(TileVotes { raw, history }) = bb.get_custom::<Cells>().and_then(|c| c.votes)
+        let Some(TileVotes { raw, history }) =
+            bb.get_custom::<LightProposals>().and_then(|c| c.votes)
         else {
             return Ok(());
         };

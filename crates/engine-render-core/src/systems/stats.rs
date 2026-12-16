@@ -42,6 +42,13 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.directional = gpu_fb.raw[feedback::RC_MARKED..=feedback::RC_REFLECTED]
         .try_into()
         .unwrap();
+    for (out, base) in st.resampling.iter_mut().zip([
+        feedback::RESAMPLE_DIRECT,
+        feedback::RESAMPLE_GI,
+        feedback::RESAMPLE_REFLECTION,
+    ]) {
+        out.copy_from_slice(&gpu_fb.raw[base..base + 4]);
+    }
     st.mega_work = gpu_fb.raw[feedback::MEGA_CELLS..=feedback::MEGA_SUPPORTED]
         .try_into()
         .unwrap();

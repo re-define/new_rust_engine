@@ -1,0 +1,45 @@
+#ifndef SAMPLING_RESERVOIR_INCLUDED
+#define SAMPLING_RESERVOIR_INCLUDED
+#include "storage.slang"
+
+// All weights use a single measure per stream (discrete IDs or solid
+// angle). No visibility or color can be recovered from the payload alone.
+struct Reservoir<T> {
+    T selected;
+    float target;       // unnormalized importance at the selected sample
+    float sum;          // sum(target * inverse source density * multiplicity)
+    float count;        // represented candidates, including zero contributions
+
+    bool valid() {
+        return target>0 && sum>0 && count>0 && isfinite(sum) && isfinite(count);
+    }
+    float normalization() {
+        return valid() ? (sum/count)/target : 0;
+    }
+    [mutating]
+    bool offer(T candidate,float importance,float weight,float multiplicity,float u) {
+        if(multiplicity<=0 || !isfinite(multiplicity) || !isfinite(weight) ||
+           weight<0 || !isfinite(importance) || importance<0)return false;
+        float total=sum+weight;
+        float samples=count+multiplicity;
+        if(!isfinite(total) || !isfinite(samples) || !(u>=0 && u<1) ||
+           (importance==0 && weight>0))return false;
+        count=samples;
+        sum=total;
+        if(weight<=0 || u*total>=weight)return false;
+        selected=candidate;
+        target=importance;
+        return true;
+    }
+    [mutating]
+    bool initialRIS(T candidate,float importance,float pdf,float u) {
+        if(pdf<=0 || !isfinite(pdf))return false;
+        return offer(candidate,importance,importance/pdf,1,u);
+    }
+};
+
+ResamplingWeight exportWeight<T>(Reservoir<T> r) {
+    ResamplingWeight w={r.normalization(),r.count};
+    return w;
+}
+#endif

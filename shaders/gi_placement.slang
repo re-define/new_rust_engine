@@ -87,7 +87,7 @@ void cs_mark(uint3 id:SV_DispatchThreadID) {
             highest+=0.12;
         else if(score>highest) {best=test; highest=score;}
     }
-    if(highest>0)countCache(viewFeedback(cam),FB_GI_DEMAND);
+    if(highest>0)incrementCounter(viewFeedback(cam),FB_GI_DEMAND);
     best.radiance.y=highest;
     ((Probe*)pc.scratch)[index]=best;
 }

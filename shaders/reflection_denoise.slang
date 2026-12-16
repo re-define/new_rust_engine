@@ -1,3 +1,5 @@
+#include "specular_path.slang"
+uint specularMode() { return pc.paths==0?3u:4u; }
 float hitRange(uint data){return float(data&8191u)/64.0;}
 uint hitKind(uint data){return (data>>24)&3u;}
 float hitRoughness(uint data){return float(data>>26)/63.0;}
@@ -48,11 +50,12 @@ struct MirrorSample {
 };
 bool mirrorHistory(GpuCamera cam,uint2 px,Receiver s,uint data,out MirrorSample old,out float trust) {
     old=(MirrorSample)0;trust=0;
-    if(s.motion.z<=0 || !validPixels(cam,pc.previous,3))return false;
+    if(s.motion.z<=0 || !validPixels(cam,pc.previous,specularMode()))return false;
     float rough=hitRoughness(data);
     float t=hitRange(data);
     float3 v=normalize(s.p);
-    float3 hit=s.p+reflect(v,s.n)*t;
+    float3 ray=measuredDirection(pc.paths,indexOf(cam,px),cam.screen_and_counts.w,reflect(v,s.n));
+    float3 hit=s.p+ray*t;
     float3 oldHit=hit;
     float2 size=float2(cam.screen_and_counts.xy);
     if(hitKind(data)!=3) {
@@ -97,6 +100,7 @@ bool mirrorHistory(GpuCamera cam,uint2 px,Receiver s,uint data,out MirrorSample 
         if(support<0.83 || hitKind(a.y)==0 || abs(hitRoughness(a.y)-rough)>0.045)continue;
         float3 oldP=previousPosition(cam,float2(tap),unpackPair(a.z).x);
         float3 oldR=reflect(normalize(oldP-cam.previousEye.xyz),previousNormal(a.w));
+        oldR=measuredDirection(pc.oldPaths,indexOf(cam,uint2(tap)),cam.screen_and_counts.w-1,oldR);
         float3 priorHit=oldP+oldR*hitRange(a.y);
         float w=tent.x*tent.y*support*(1-smoothstep(limit*0.35,limit,length(priorHit-oldHit)));
         total+=w;
@@ -120,7 +124,7 @@ void cs_specular(uint3 id:SV_DispatchThreadID){
     uint2 px=id.xy;
     if(any(px>=cam.screen_and_counts.xy))return;
     uint i=indexOf(cam,px);
-    if(i==0)stampPixels(cam,pc.current,3);
+    if(i==0)stampPixels(cam,pc.current,specularMode());
     uint2* source=(uint2*)pc.source;
     uint2 trace=source[i];
     Receiver s;
@@ -128,7 +132,7 @@ void cs_specular(uint3 id:SV_DispatchThreadID){
         // A reflected sign can leave a stationary floor in one frame.
         // Preserve a one-frame reactive bit, never the old reflected color.
         uint disappeared=0;
-        if(validPixels(cam,pc.previous,3)) {
+        if(validPixels(cam,pc.previous,specularMode())) {
             float4 motion=gTextures[pc.motion].Load(int3(px,0));
             int2 tap=int2(round(previousPixel(cam,float2(px),motion)));
             if(motion.z>0 && all(tap>=0) && all(tap<int2(cam.screen_and_counts.xy))) {
@@ -154,7 +158,7 @@ void cs_specular(uint3 id:SV_DispatchThreadID){
         float3 lo=neighbors.lo,hi=neighbors.hi;
         float rough=hitRoughness(trace.y);
         float3 prior=old.radiance;
-        float difference=luma(abs(prior-value))/(0.025+luma(value)+luma(prior));
+        float difference=lightLuma(abs(prior-value))/(0.025+lightLuma(value)+lightLuma(prior));
         moment=lerp(old.moment,difference*difference,0.35);
         float3 radius=0.004+(0.1+0.45*rough)*(hi-lo)+0.08*sqrt(moment)*value;
         prior=clamp(prior,max(0.0,lo-radius),hi+radius);
@@ -162,12 +166,12 @@ void cs_specular(uint3 id:SV_DispatchThreadID){
         uint limit=1+uint((5.0+12.0*rough)*trust*reactive);
         age=min(old.age+1,limit);
         value=lerp(prior,value,1.0/age);
-    }else if(validPixels(cam,pc.previous,3)) {
+    }else if(validPixels(cam,pc.previous,specularMode())) {
         int2 tap=int2(round(previousPixel(cam,float2(px),s.motion)));
         if(all(tap>=0) && all(tap<int2(cam.screen_and_counts.xy))) {
             uint2 prev=((uint4*)pc.previous)[indexOf(cam,uint2(tap))].xy;
             float3 prior=unpackRadiance(prev.x);
-            moment=smoothstep(0.25,0.85,luma(abs(value-prior))/(0.05+luma(value+prior)));
+            moment=smoothstep(0.25,0.85,lightLuma(abs(value-prior))/(0.05+lightLuma(value+prior)));
         }
     }
     uint metadata=trace.y|(uint(round(saturate(moment)*7))<<13);

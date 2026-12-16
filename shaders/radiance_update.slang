@@ -1,7 +1,8 @@
 import common;
 #include "air_segment.slang"
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
 #include "world_cache.slang"
+#include "sampling/budget.slang"
 #include "probe_support.slang"
 #include "radiance_cache.slang"
 #include "radiance_push.slang"
@@ -62,7 +63,7 @@ void cs_rank(uint3 id:SV_DispatchThreadID) {
     // Even continually requested cells expire if they cannot win a
     // refresh. Before this frame's grants at most RC_BUDGET*RC_TTL
     // allocations can still be live. Never evict a newer owner's page.
-    bool expire=frame-cell.frame>RC_TTL;
+    bool expire=!withinLifetime(frame,cell.frame,RC_TTL);
     bool retire=demand==0 && (any(cell.cell!=coord) || frame-cell.lastUse>12u);
     if(cell.page!=0 && (expire || retire)) {
         uint free;
@@ -72,19 +73,19 @@ void cs_rank(uint3 id:SV_DispatchThreadID) {
         rcCells(pc.data)[slot]=cell;
     }
     if(demand==0) {
-        if(cell.page!=0)countCache(pc.feedback,FB_RC_OCCUPIED);
+        if(cell.page!=0)incrementCounter(pc.feedback,FB_RC_OCCUPIED);
         return;
     }
     cell.lastUse=frame;
     rcCells(pc.data)[slot].lastUse=frame;
-    if(cell.page!=0)countCache(pc.feedback,FB_RC_OCCUPIED);
+    if(cell.page!=0)incrementCounter(pc.feedback,FB_RC_OCCUPIED);
     uint key=incidentKey(cam,rcLocation(cam,coord,level));
     uint age=cam.screen_and_counts.w-cell.frame;
     bool valid=cell.page!=0 && cell.updates!=0 && all(cell.cell==coord) && cell.lights==key && age<=RC_TTL;
-    countCache(pc.feedback,FB_RC_MARKED);
+    incrementCounter(pc.feedback,FB_RC_MARKED);
     if(valid) {
         rcReady(pc.data)[slot]=cell.page;
-        countCache(pc.feedback,FB_RC_READY);
+        incrementCounter(pc.feedback,FB_RC_READY);
         // Stagger steady-state refresh. Invalid data bypasses the cadence.
         uint period=2u+level;
         if(age<period && (cam.screen_and_counts.w+mixBits(slot))%period!=0) {
@@ -108,16 +109,10 @@ void cs_rank(uint3 id:SV_DispatchThreadID) {
 [numthreads(1,1,1)]
 void cs_budget() {
     uint* control=(uint*)pc.work;
-    uint left=RC_BUDGET;
-    uint i=0;
-    for(;i<16;i++) {
-        uint count=control[8+i];
-        if(count>left)break;
-        left-=count;
-    }
+    SampleBudget budget=allocateBudget(control+8,16,RC_BUDGET);
     control[24]=*rcFreeCount(pc.data);
-    control[4]=i;
-    control[5]=left;
+    control[4]=budget.cutoff;
+    control[5]=budget.remaining;
 }
 [shader("compute")]
 [numthreads(128,1,1)]
@@ -126,29 +121,27 @@ void cs_compact(uint3 id:SV_DispatchThreadID) {
     if(slot>=RC_COUNT)return;
     uint* control=(uint*)pc.work;
     uint rank=(rcDemand()[slot]>>16)-1u;
-    if(rank>control[4])return;
-    if(rank==control[4]){
-        uint at;
-        InterlockedAdd(control[6],1u,at);
-        if(at>=control[5])return;
-    }
+    SampleBudget budget={control[4],control[5]};
+    uint order=0;
+    if(rank==budget.cutoff)InterlockedAdd(control[6],1u,order);
+    if(!budget.admits(rank,order))return;
     if(rcCells(pc.data)[slot].page==0) {
         uint ticket;
         InterlockedAdd(control[7],1u,ticket);
         if(ticket>=control[24]) {
-            countCache(pc.feedback,FB_RC_PAGE_STALL);
+            incrementCounter(pc.feedback,FB_RC_PAGE_STALL);
             return;
         }
         uint page=rcFree(pc.data)[control[24]-1u-ticket];
         InterlockedAdd(*rcFreeCount(pc.data),~0u);
         rcCells(pc.data)[slot].page=page;
-        countCache(pc.feedback,FB_RC_OCCUPIED);
+        incrementCounter(pc.feedback,FB_RC_OCCUPIED);
     }
     uint prefix=WavePrefixSum(1u);
     uint count=WaveActiveSum(1u);
     uint base=0;
     if(WaveIsFirstLane())InterlockedAdd(control[0],count,base);
     rcQueue()[WaveReadLaneFirst(base)+prefix]=slot;
-    countCache(pc.feedback,FB_RC_TRACED);
-    if(rcCells(pc.data)[slot].updates==0) countCache(pc.feedback,FB_RC_NEW);
+    incrementCounter(pc.feedback,FB_RC_TRACED);
+    if(rcCells(pc.data)[slot].updates==0) incrementCounter(pc.feedback,FB_RC_NEW);
 }

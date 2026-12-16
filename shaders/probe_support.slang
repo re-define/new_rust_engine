@@ -1,4 +1,5 @@
-#include "dispatch_queue.slang"
+#include "sampling/probes.slang"
+#include "sampling/dispatch_queue.slang"
 
 // position.w is a surface signature. normal.w is positive view depth.
 // The last 16 bytes hold seed metadata until final irradiance integration.
@@ -55,11 +56,4 @@ uint rayJob(uint probe,uint cell,uint child) {
 }
 uint3 decodeJob(uint word) { return uint3(word>>9,(word>>3)&63u,word&7u); }
 uint2 quadrant(uint i) {return uint2(i&1u,(i>>1u)&1u);}
-uint binCell(uint bin,uint i) {
-    uint2 xy=2*uint2(bin%PROBE_GATHER_SIDE,bin/PROBE_GATHER_SIDE)+quadrant(i);
-    return xy.x+xy.y*PROBE_TRACE_SIDE;
-}
-uint cellBin(uint cell) {
-    uint2 xy=uint2(cell%PROBE_TRACE_SIDE,cell/PROBE_TRACE_SIDE)/2;
-    return xy.x+xy.y*PROBE_GATHER_SIDE;
-}
+static const ProbeLayout screenLayout={PROBE_GATHER_SIDE,PROBE_TRACE_SIDE};

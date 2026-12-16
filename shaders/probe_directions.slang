@@ -1,6 +1,16 @@
 #ifndef PROBE_DIRECTIONS_INCLUDED
 #define PROBE_DIRECTIONS_INCLUDED
-#include "equal_area.slang"
+
+// Find up to four previous tiles supporting this receiver. The same
+// correspondence guides the next PDF and verifies later measurements.
+struct ProbeHistory {
+    uint4 slots;
+    float4 weights;
+    uint lights;
+    float motion;
+    float confidence;
+    uint covered;
+};
 
 // Linear, buffer-backed octahedral texture. Coordinates within a tile
 // always denote world directions, independent of the receiver normal.
@@ -21,9 +31,8 @@ float2 probePhase(GpuCamera cam,uint index,uint2 grid,uint noise) {
     return blueSample(noise,xy+(index&1u)*uint2(13u,19u),cam.screen_and_counts.w);
 }
 float3 probeRay(uint cell,uint child,float2 phase) {
-    float2 uv=float2(cell%PROBE_TRACE_SIDE,cell/PROBE_TRACE_SIDE);
     if(child!=0)phase=(phase+float2(quadrant(child-1u)))*0.5;
-    return equalAreaDirection((uv+phase)/float(PROBE_TRACE_SIDE));
+    return screenLayout.jittered(cell,phase);
 }
 // Units of the base cell solid angle, 4*pi/64. The ranking PDF selects
 // subdivisions. It does not multiply radiance a second time.

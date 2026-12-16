@@ -1,5 +1,6 @@
 #ifndef WORLD_LIGHT_GRID_DEFINED
 #define WORLD_LIGHT_GRID_DEFINED
+#include "sampling/distribution.slang"
 // Secondary rays may land behind the camera. Quantize to the same world
 // cells as the camera moves. Coordinates are small and camera relative.
 static const int3 WORLD_GRID = int3(WORLD_LIGHT_XZ,WORLD_LIGHT_Y,WORLD_LIGHT_XZ);
@@ -59,7 +60,13 @@ float3 limitRadiance(float3 rgb) {
     rgb=max(0.0,rgb);
     return rgb * (32.0/max(32.0,max(rgb.x,max(rgb.y,rgb.z))));
 }
-float lightLuma(float3 v) { return dot(v,float3(0.2126,0.7152,0.0722)); }
+// Preserve the receiver signature separately. An indirect light source can
+// change even when depth, normal and motion are all unchanged.
+uint historyLighting(GpuCamera cam,float3 p) {
+    // Every screen path is retested. Reject changes at the measured
+    // hit, not all directions in the four-metre neighborhood of a mover.
+    return mixBits(illuminationKey(cam,revisionsAt(cam,p).structural)^cam.surfaceEpoch)>>18;
+}
 uint4 worldStamp(GpuCamera cam,bool hardware) {
     uint mode=(hardware?1u:0u)|(cam.camera_flags&(CAMERA_FLAG_LOCAL_SHADOW|CAMERA_FLAG_SUN_SHADOW));
     return uint4(cam.screen_and_counts.w,cam.surfaceEpoch,cam.skyRevision,mode^0x57434c31u);

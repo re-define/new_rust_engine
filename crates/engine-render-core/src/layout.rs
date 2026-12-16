@@ -262,7 +262,11 @@ pub mod feedback {
         MEGA_QUERIES: usize = 77;
         MEGA_REPAIR: usize = 78;
         MEGA_SUPPORTED: usize = 79;
+        // Each stream writes four consecutive counters. See sampling/metrics.slang.
+        RESAMPLE_DIRECT: usize = 80;
+        RESAMPLE_GI: usize = 84;
+        RESAMPLE_REFLECTION: usize = 88;
     }
-    pub const WORD_COUNT: usize = 80;
-    const _: () = assert!(MEGA_SUPPORTED < WORD_COUNT);
+    pub const WORD_COUNT: usize = 92;
+    const _: () = assert!(RESAMPLE_REFLECTION + 4 == WORD_COUNT);
 }

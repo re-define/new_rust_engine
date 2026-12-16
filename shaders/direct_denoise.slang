@@ -1,5 +1,5 @@
 #include "direct_signal.slang"
-#include "sample_sequence.slang"
+#include "sampling/sequence.slang"
 
 // HDR history is captured before the spatial pass. Store RMS rather
 // than Y^2 in the second half to avoid a 256-unit highlight ceiling.
@@ -19,7 +19,7 @@ uint storeMoments(float2 m) {
     return packPair(min(65504,float2(m.x,sqrt(max(m.y,0)))));
 }
 float2 directMoments(float3 rgb) {
-    float y=luma(rgb);
+    float y=lightLuma(rgb);
     return float2(y,y*y);
 }
 struct DirectHistory {
@@ -187,11 +187,11 @@ struct DirectFilter {
     float y;
 };
 DirectFilter startDirectFilter(float3 center) {
-    DirectFilter f={center,1.0,luma(center)};
+    DirectFilter f={center,1.0,lightLuma(center)};
     return f;
 }
 void filterDirectTap(inout DirectFilter f,float3 color,float geometry,float sigma,float cold){
-    float y=luma(color);
+    float y=lightLuma(color);
     // Very young histories have no reliable temporal luminance range.
     float w=geometry*exp2(-(1-cold)*abs(y-f.y)/max(0.001,sigma));
     w/=1+cold*max(0.0,y-f.y-4.0*sigma);

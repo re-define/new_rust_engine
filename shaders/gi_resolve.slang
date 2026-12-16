@@ -118,7 +118,7 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
         }
         covered=total>0.01;
     }
-    sumCache(viewFeedback(cam),FB_GI_GAPS,covered?0u:1u);
+    accumulateCounter(viewFeedback(cam),FB_GI_GAPS,covered?0u:1u);
     // A large projected footprint can miss all probes on a narrow patch.
     // Only restore a validated receiver observation from the surface cache.
     if(!covered && pc.cache!=0 && !movingReceiver(cam,s.p,id.xy,motion)) {
@@ -129,10 +129,10 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
             total=1;
             guide=0;
             covered=true;
-            countCache(viewFeedback(cam),FB_GI_SURFACE_RESCUE);
+            incrementCounter(viewFeedback(cam),FB_GI_SURFACE_RESCUE);
         }
     }
-    countCache(viewFeedback(cam),FB_GI_PIXELS);
+    incrementCounter(viewFeedback(cam),FB_GI_PIXELS);
     float4 value = covered ? sum/max(total,0.005) : float4(0);
     guide=covered?guide/max(total,0.005):float2(0);
     float change=pc.history==2?smoothstep(0.32,0.85,guide.y):0;
@@ -145,7 +145,7 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
         uint age;
         uint lights=historyLighting(cam,s.p);
         value = accumulate(cam,id.xy,s.n,motion,value,lights,covered,change,age);
-        if(!covered && age>0)countCache(viewFeedback(cam),FB_GI_HISTORY_RESCUE);
+        if(!covered && age>0)incrementCounter(viewFeedback(cam),FB_GI_HISTORY_RESCUE);
         ((uint4*)pc.historyDst)[idx] = encodePixel(value,depth,motion.w,age,s.n,lights);
     }
     float4 indirect = gStorageImages[pc.indirect][id.xy];

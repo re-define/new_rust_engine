@@ -1,7 +1,8 @@
 import common;
 #include "air_segment.slang"
 #include "bsdf.slang"
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
+#include "sampling/ray_origin.slang"
 #include "surface_trace.slang"
 #include "world_cache.slang"
 #include "radiance_cache.slang"
@@ -19,7 +20,7 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level) {
     RcRay result=(RcRay)0;
     RayHit hit;
     if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,rcMinimum(level),RC_EXTENT,hit)) {
-        countCache(pc.feedback,FB_RC_SKY);
+        incrementCounter(pc.feedback,FB_RC_SKY);
         return result;
     }
     result.depthKey=rcDepthKey(cam,origin+dir*hit.t,hit.t);
@@ -37,10 +38,10 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level) {
     if(screen){
         value=direct;
         if(cached)value+=target.diffuse*unpackRadiance(l.incoming);
-        countCache(pc.feedback,FB_RC_SCREEN);
+        incrementCounter(pc.feedback,FB_RC_SCREEN);
     }else if(cached){
         value=unpackRadiance(l.outgoing);
-        countCache(pc.feedback,FB_RC_WORLD);
+        incrementCounter(pc.feedback,FB_RC_WORLD);
     }else {
         value=diffuseHitLighting(cam,pc.tlas,pc.bindings,target.p,target.ng,target.n,target.diffuse,target.emission);
     }
@@ -51,11 +52,12 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level) {
 
 groupshared RcCell sharedCell;
 groupshared float3 baseSignal[RC_BASE];
-groupshared uint priorities[RC_BASE],previousStamps[RC_BASE];
+#include "sampling/budget.slang"
+groupshared uint previousStamps[RC_BASE];
 groupshared uint selected[RC_REFINEMENTS];
 
 uint refinementPriority(uint slot,uint lane,uint mask,uint tick,uint last) {
-    float3 d=equalAreaCenter(lane,RC_BASE_RES);
+    float3 d=rcLayout.baseDirection(lane);
     float response=0;
     [loop]while(mask!=0) {
         uint bit=firstbitlow(mask);
@@ -83,7 +85,8 @@ RcRay updateDirection(GpuCamera cam,float3 center,float3 direction,uint level,Rc
     if(age>0 && age<=RC_TTL && ray.depthKey!=0 && ray.depthKey!=65535u &&
        (old.depthKey>>16)==(ray.depthKey>>16) && old.depthKey!=0 && old.depthKey!=65535u &&
        abs(rcDepth(old)-rcDepth(ray))<0.12*rcStep(level)) {
-        float alpha=max(1.0/float(min(sharedCell.updates,6u)+1),saturate(float(age)/24.0));
+        ProbeUpdate step=probeUpdate(1,sharedCell.updates,6,1);
+        float alpha=max(step.fraction(),saturate(float(age)/24.0));
         ray.bounce=packRadiance(lerp(unpackRadiance(old.bounce),unpackRadiance(ray.bounce),alpha));
     }
     return ray;
@@ -112,18 +115,15 @@ void cs_trace(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
             GroupMemoryBarrierWithGroupSync();
             uint mask=rcDemand()[slot]&65535u;
             uint key=refinementPriority(slot,lane,mask,now,previousStamps[lane]);
-            priorities[lane]=key;
-            GroupMemoryBarrierWithGroupSync();
-            uint rank=0;
-            [unroll]for(uint i=0;i<RC_BASE;i++)rank+=uint(priorities[i]>key);
+            uint rank=rank64(key,lane);
             if(rank<RC_REFINEMENTS)selected[rank]=lane;
             GroupMemoryBarrierWithGroupSync();
         }
         bool base=batch==0;
         uint parent=lane;
         if(!base)parent=selected[(batch-1u)*4u+lane/16u];
-        uint rayIndex=base?lane:rcFineIndex(parent,lane%16u);
-        float3 direction=base?equalAreaCenter(lane,RC_BASE_RES):rcDirection(rayIndex);
+        uint rayIndex=base?lane:rcLayout.child(parent,lane%16u);
+        float3 direction=base?rcLayout.baseDirection(lane):rcLayout.direction(rayIndex);
         uint last=previousStamps[parent];
         uint age=base?(cold?0:now-cell.frame):(last==0?0:now+1u-last);
         RcRay ray=(RcRay)0;
@@ -133,7 +133,7 @@ void cs_trace(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
             ray=updateDirection(cam,center,direction,level,ray,age);
             if(base)page->coarse[lane]=ray;
             else page->fine[rayIndex]=ray;
-            countCache(pc.feedback,base?FB_RC_COARSE:FB_RC_REFINED);
+            incrementCounter(pc.feedback,base?FB_RC_COARSE:FB_RC_REFINED);
         }
         if(base) {
             float depth=ray.depthKey==0?RC_EXTENT:rcDepth(ray);

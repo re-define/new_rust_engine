@@ -2,7 +2,8 @@ import common;
 #include "bsdf.slang"
 #include "ray_query.slang"
 #include "ray_coverage.slang"
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
+#include "sampling/ray_origin.slang"
 
 struct RayShadowPush {
     uint64_t camera, vis64, tlas,cutouts;

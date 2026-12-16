@@ -1,10 +1,5 @@
-// Preserve the receiver signature separately. An indirect light source can
-// change even when depth, normal and motion are all unchanged.
-uint historyLighting(GpuCamera cam,float3 p) {
-    // Every screen path is retested. Reject changes at the measured
-    // hit, not all directions in the four-metre neighborhood of a mover.
-    return mixBits(illuminationKey(cam,revisionsAt(cam,p).structural)^cam.surfaceEpoch)>>18;
-}
+#ifndef SAMPLING_VALIDATION_INCLUDED
+#define SAMPLING_VALIDATION_INCLUDED
 uint historyNormal(float3 n,uint lights) {
     uint2 q=uint2(round(saturate(0.5*octEncode(n)+0.5)*511));
     return q.x|(q.y<<9)|(lights<<18);
@@ -81,6 +76,14 @@ HistoryPlane previousPlane(GpuCamera cam,float4 motion,float2 px,float3 n,uint l
     plane.derivative=slope*2.0/size;
     return plane;
 }
+// Reject invalid motion before converting to an integer tap or looking
+// for a neighboring owner. A spatial tap must not rescue an off-screen
+// receiver whose previous image contains no matching center.
+bool canReproject(GpuCamera cam,HistoryPlane plane) {
+    return (cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)==0 &&
+        plane.z>0 && isfinite(plane.z) && plane.tag>0 && plane.tag<=2048 &&
+        all(plane.pixel>=0) && all(plane.pixel<float2(cam.screen_and_counts.xy));
+}
 float compatible(HistoryPlane plane,uint2 guide,int2 tap) {
     uint count=guide.x>>27;
     if(count==0 || plane.z<=0 || ((guide.x>>16)&2047u)+1u!=plane.tag ||
@@ -91,3 +94,4 @@ float compatible(HistoryPlane plane,uint2 guide,int2 tap) {
     if(abs(dz)>max(plane.tolerance,0.1*plane.z) || abs(error)>plane.tolerance)return 0;
     return saturate(5.0*(dot(previousNormal(guide.y),plane.n)-0.80));
 }
+#endif

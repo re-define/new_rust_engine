@@ -25,6 +25,7 @@ Rust 2024 与 Vulkan 1.3 实时引擎，包含 22 个工作区包。入口是 [C
 | 找到某个模块的职责、接口、源码和测试 | [22 个包的运行手册](docs/modules.md) |
 | 排查角色、分区、画面问题或队列耗时 | [开发与故障排查](docs/operations.md) |
 | 看当前场景的剔除、流送与 GPU 成本 | [Afterlight 实测与复现](docs/afterlight.md) |
+| 对照不同采样方式、了解 PDF 和蓄水池复用 | [公共采样框架与 ReSTIR 实验](docs/sampling.md) · [多光源直接光](docs/direct-lighting.md) · [方向探针](docs/directional-probes.md) |
 | 从几何交点追到反射、全局光照和曝光 | [P0–P7 设计计划](docs/rendering-roadmap.md) · [实现、实测和限制](docs/rendering-progress.md) · [固定机位闪烁排查](docs/stationary-lighting.md) |
 | 比较 TAA、DLAA、DLSS 和光线重建 | [接入方法、信号和实测](docs/reconstruction.md) · [可替换提供者](docs/modules/render-ngx.md) |
 
@@ -82,7 +83,7 @@ Invoke-Item .\target\graphs\systems.html
 
 ## 选择渲染系统
 
-默认用固定预算的多光源直接光、双反弹漫反射 GI、混合反射与透射、分信号降噪和自动曝光。体积雾和云层默认关闭。支持 NV 簇加速结构和 KHR Ray Query 时可查询离屏表面，其他设备用 VSM 与屏幕空间追踪。可独立切换[各条光路与实验开关](docs/rendering.md#切换光照阴影粒子和-pcg)。
+默认用固定预算的多光源直接光、双反弹漫反射 GI、混合反射与透射、分信号降噪和自动曝光。体积雾和云层默认关闭。支持 NV 簇加速结构和 KHR Ray Query 时可查询离屏表面，其他设备用 VSM 与屏幕空间追踪。可独立切换[各条光路与实验开关](docs/rendering.md#切换光照阴影粒子和-pcg)。额外的[蓄水池重采样](docs/sampling.md)默认关闭，用 `--restir di,gi` 只对局部光和间接光启用。
 
 ```powershell
 & $studio --scene afterlight --shadows auto --direct mega --gi gi12 --particles fireflies --pcg scatter

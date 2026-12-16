@@ -1,5 +1,5 @@
 import common;
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
 #include "world_guide.slang"
 
 struct GuidePush {uint64_t table,frame;};

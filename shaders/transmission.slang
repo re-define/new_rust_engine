@@ -6,7 +6,8 @@ import common;
 #include "dielectric.slang"
 #include "surface_trace.slang"
 #ifdef USE_RAY_QUERY
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
+#include "sampling/ray_origin.slang"
 #include "ray_query.slang"
 #include "ray_coverage.slang"
 #include "material_eval.slang"

@@ -1,7 +1,8 @@
 import common;
 #include "air_segment.slang"
 #include "bsdf.slang"
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
+#include "sampling/ray_origin.slang"
 #include "surface_trace.slang"
 #include "world_cache.slang"
 #ifdef USE_RAY_QUERY
@@ -18,7 +19,7 @@ import common;
 // Only the winner writes the row reference. Wait-free contenders carry
 // the bucket slot to a later dispatch that runs after the allocator.
 uint reserveWorldSlot(SurfaceRecord s,uint lights) {
-    countCache(pc.feedback,FB_CACHE_OFFERS);
+    incrementCounter(pc.feedback,FB_CACHE_OFFERS);
     uint hash=surfaceHash(s);
     uint start=bucketStart(hash);
     uint vacant=0;
@@ -28,7 +29,7 @@ uint reserveWorldSlot(SurfaceRecord s,uint lights) {
         if(prior==hash)return start+k;
         if(prior==0)vacant|=1u<<k;
     }
-    if(vacant!=(1u<<WC_WAYS)-1)countCache(pc.feedback,FB_WC_COLLISIONS);
+    if(vacant!=(1u<<WC_WAYS)-1)incrementCounter(pc.feedback,FB_WC_COLLISIONS);
     while(vacant!=0) {
         uint slot=start+uint(firstbitlow(vacant));
         vacant&=vacant-1u;
@@ -47,19 +48,19 @@ uint reserveWorldSlot(SurfaceRecord s,uint lights) {
             l.slot=slot;
             lightRecords(pc.cache)[row]=l;
             surfaceRecords(pc.cache)[row]=s;
-            countCache(pc.feedback,FB_WC_NEW);
-        } else countCache(pc.feedback,FB_WC_NO_DATA);
+            incrementCounter(pc.feedback,FB_WC_NEW);
+        } else incrementCounter(pc.feedback,FB_WC_NO_DATA);
         worldRows(pc.cache)[slot]=ref;
         return slot|WC_VERTEX_OWNER;
     }
-    countCache(pc.feedback,FB_WC_FULL);
+    incrementCounter(pc.feedback,FB_WC_FULL);
     return WC_SLOT_MASK;
 }
 
 WorldVertex observeVertex(GpuCamera cam,Surface s,bool screen,float3 direct,bool terminal) {
     WorldVertex v;
     v.surface=describe(cam,s);
-    v.normal=cacheOct(s.n);
+    v.normal=packDirection16(s.n);
     v.lights=incidentKey(cam,recordPosition(cam,v.surface));
     // A terminal sample measures direct light but has no outgoing query.
     // Don't add a spurious black indirect observation to that surface.
@@ -78,7 +79,7 @@ void cs_place(uint3 id:SV_DispatchThreadID) {
     uint cols=(grid.x+pc.phases-1u)/pc.phases;
     if(id.x>=cols || id.y>=grid.y)return;
     uint index=id.y*cols+id.x;
-    uint col=worldPathTile(id.x,pc.phases,grid.x,cam.screen_and_counts.w+mixBits(id.y));
+    uint col=rotatingMember(id.x,pc.phases,grid.x,cam.screen_and_counts.w+mixBits(id.y));
     uint2 xy=uint2(col,id.y);
     uint tile=id.y*grid.x+col;
     WorldVertex* vertices=(WorldVertex*)pc.vertices+index*WC_VERTICES;
@@ -127,7 +128,7 @@ void cs_direct(uint3 id:SV_DispatchThreadID) {
         GpuCamera cam=*(GpuCamera*)pc.camera;
         SurfaceRecord s=v.surface;
         float3 direct=diffuseHitLighting(cam,pc.tlas,pc.bindings,recordPosition(cam,s),
-            cacheNormal(s.normal),cacheNormal(v.normal),unpackRadiance(s.albedo),unpackRadiance(s.emission));
+            unpackDirection16(s.normal),unpackDirection16(v.normal),unpackRadiance(s.albedo),unpackRadiance(s.emission));
         vertices[i].outgoingDirect=packRadiance(limitRadiance(direct));
     }
 #endif

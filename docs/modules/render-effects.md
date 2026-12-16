@@ -24,6 +24,8 @@
 
 该处理位于 [screenLight](../../shaders/reflections.slang)，所有重建方案共享。它没有增加取样次数，也不改几何命中、置信度、遮挡和环境镜面项。参见[实测对照](../reconstruction.md#反射闪烁的定位与代价)。
 
+启用 [`--restir reflection`](../sampling.md) 时，粗糙波瓣用单位方形坐标做时间和空间重采样。[方向提议](../../shaders/restir_reflections.slang)只影响本次测量。`SpecularSignal.paths` 传递实际追踪的方向与帧号，供反射重建检查命中点。镜面维持确定方向，关闭实验时用独立的编译入口。
+
 ## 数据依赖
 
 屏幕反射和透射依赖 Vis64、材质槽、法线和颜色。硬件分支还声明 TLAS、图元属性、材质程序与世界光网格。`--rays screen` 可固定回退能力。光照和透射图位于不同别名区，后续 HDR 复用已经读完的 GBuffer 颜色区。切换功能时总是从 `resolved_lighting` 取得最近一次有效结果。

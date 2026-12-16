@@ -1,5 +1,5 @@
 import common;
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
 #include "surface_trace.slang"
 
 struct ParticlePush {

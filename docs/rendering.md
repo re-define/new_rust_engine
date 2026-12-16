@@ -65,7 +65,8 @@ flowchart TD
 
 | 选项 | 可选值 | 影响范围 |
 | --- | --- | --- |
-| `--direct` | `mega`、`clustered` | 局部光按重要性选样或逐灯累加。方向光和天空光走单独的全局列表。 |
+| `--direct` | `mega`、`mega-full`、`clustered` | 局部光用半分辨率代表、全分辨率独立选样或逐灯累加。方向光和天空光走单独的全局列表。 |
+| `--restir` | `off`、`di`、`gi`、`reflection`、`all` | [附加候选复用](sampling.md)可用逗号组合。可见性始终在本帧重新测量。 |
 | `--gi` | `gi12`、`ibl` | 在环境光基础上追加漫反射多次反弹，或只保留原有天空光、GTAO 与 IBL。 |
 | `--shadows` | `auto`、`mega`、`vsm`、`off` | 选择主方向光投影，关闭时同时禁用局部灯遮挡。 |
 | `--local-shadows` | `auto`、`mega`、`contact`、`off` | 局部光使用发光体采样与硬件遮挡或短程接触近似，不分配局部 VSM 页。 |
@@ -98,7 +99,7 @@ flowchart TD
 [Gi12 调度](../crates/render-lighting/src/gi.rs)先重建辐照度，再乘表面响应。`--denoise temporal` 默认开启。
 
 1. `GiScheduleRays` 计算联合概率，`Gi12TraceProbes` 追踪主射线，`GiTraceBounces` 只处理有剩余贡献的未完成路径。`GiScatterDirections` 写入 4×4 方向格，`Gi12Filter1` 和 `Gi12Filter2` 以不同步长过滤相同方向，最后 `GiIntegrate` 计算归一化辐照度。详见[方向采样](directional-probes.md)。
-2. `Gi12Resolve` 按像素重建。用上一显示姿态、速度、投影抖动差及深度、法线和身份检查历史，按方差和运动限制复用。通用检查见[历史契约](../shaders/history.slang)。
+2. `Gi12Resolve` 按像素重建。用上一显示姿态、速度、投影抖动差及深度、法线和身份检查历史，按方差和运动限制复用。通用检查见[历史契约](../shaders/sampling/validation.slang)。
 3. [最终合成](../shaders/denoise_atrous.slang)保留直接光细节。主阴影、随机直接光与反射各有独立的历史，`--denoise off` 可旁路。每路 16 B/像素，两代在 1080p 共约 63.28 MiB。世界辐射缓存与选灯提示有独立生命周期。
 
 [材质解析](../shaders/material_resolve.slang) 写入 RGBA16F 运动缓冲。RG 是去抖动的当前 UV 减上一帧 UV，B 是同一表面上一帧的线性视深，0 表示不可重投影。A 是实体、组合件局部序号和材质的 11 位散列加 1，天空保留 0。散列可能冲突，因此仍需检查深度和法线。

@@ -2,7 +2,8 @@
 import common;
 #include "air_segment.slang"
 #include "bsdf.slang"
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
+#include "sampling/ray_origin.slang"
 #include "surface_trace.slang"
 #include "world_cache.slang"
 #include "radiance_cache.slang"
@@ -19,7 +20,6 @@ struct GiPush {
 };
 [[vk::push_constant]] ConstantBuffer<GiPush> pc;
 
-#include "sample_sequence.slang"
 #include "probe_support.slang"
 #include "gi_surface.slang"
 
@@ -28,13 +28,14 @@ struct GiPush {
 uint traceMode(GpuCamera cam) {
     return (pc.history==0?8u:0u) ^ (pc.tlas!=0?1u:0u) ^ (pc.cache!=0?2u:0u) ^ (pc.directional!=0?4u:0u) ^ mixBits(cam.surfaceEpoch);
 }
-#include "history.slang"
+#include "sampling/validation.slang"
 bool historyValid(GpuCamera cam) {
     return pc.history==2 && validPixels(cam,pc.historySrc,traceMode(cam));
 }
 
 
 #include "probe_directions.slang"
+#include "sampling/storage.slang"
 #include "gi_history.slang"
 #include "gi_schedule.slang"
 #include "gi_trace.slang"

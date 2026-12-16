@@ -1,5 +1,8 @@
 //! Directional screen gather. Placement, visibility, filtering and
 //! integration are independent graph nodes and have separate timings.
+mod resample;
+pub use resample::{ProbeRayPhases, ProbeRayQueue, ResampleProbeRays};
+
 use crate::dispatch::{dispatch_64, dispatch_groups};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -41,7 +44,6 @@ const _: () = assert!(PROBE_SPACING == 16 && RAYS == 64 && BINS == 16);
 
 #[derive(Clone, Copy)]
 struct Filter {
-    previous: ComputeBuffer,
     filtered: ComputeBuffer,
     pixels: PixelHistory,
 }
@@ -50,6 +52,7 @@ struct Filter {
 struct GiResources {
     seeds: ScreenProbeSeeds,
     directions: ComputeBuffer,
+    previous: Option<ComputeBuffer>,
     filter: Option<Filter>,
     scratch: ComputeBuffer,
     work: ComputeBuffer,
@@ -94,18 +97,22 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     let samples = env.compute_buffer(rdg, "GiProbes", slots * 48)?;
     // One header, then a 16-byte surface guide and 12 bytes per bin.
     let bytes = 16 + slots * (16 + u64::from(BINS) * 12);
-    let (directions, filter) = if env.config.integrate_probes() {
-        let atlas = env.compute_history(rdg, ["GiAtlasA", "GiAtlasB"], bytes)?;
-        (
-            atlas.current,
-            Some(Filter {
-                previous: atlas.previous,
-                filtered: env.compute_buffer(rdg, "GiFiltered", bytes)?,
-                pixels: env.pixel_history(rdg, ["GiPixelsA", "GiPixelsB"], 16)?,
-            }),
-        )
+    // Reprojecting a proposal requires a direction atlas, but should not
+    // implicitly enable temporal accumulation or allocate pixel histories.
+    let (directions, previous) =
+        if env.config.integrate_probes() || env.config.options.restir.indirect {
+            let atlas = env.compute_history(rdg, ["GiAtlasA", "GiAtlasB"], bytes)?;
+            (atlas.current, Some(atlas.previous))
+        } else {
+            (env.compute_buffer(rdg, "GiAtlasA", bytes)?, None)
+        };
+    let filter = if env.config.integrate_probes() {
+        Some(Filter {
+            filtered: env.compute_buffer(rdg, "GiFiltered", bytes)?,
+            pixels: env.pixel_history(rdg, ["GiPixelsA", "GiPixelsB"], 16)?,
+        })
     } else {
-        (env.compute_buffer(rdg, "GiAtlasA", bytes)?, None)
+        None
     };
     // Candidate storage retires before filtering. At most the bottom-right
     // 8x8 block can have odd area, including partially populated viewports.
@@ -119,6 +126,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     bb.insert_custom(GiResources {
         seeds: ScreenProbeSeeds { samples, count },
         directions,
+        previous,
         filter,
         scratch,
         work,
@@ -158,6 +166,7 @@ impl RenderSystem for Gi12 {
         let GiResources {
             seeds,
             directions,
+            previous,
             filter,
             scratch,
             work,
@@ -200,9 +209,11 @@ impl RenderSystem for Gi12 {
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             noise: scene.lighting_luts.blue_noise,
-            history: filter.map_or(0, |f| {
-                1 + u32::from(!f.previous.fresh && !f.pixels.previous.fresh)
-            }),
+            history: match self {
+                Schedule | Scatter => previous.map_or(0, |p| 1 + u32::from(!p.fresh)),
+                Resolve => filter.map_or(0, |f| 1 + u32::from(!f.pixels.previous.fresh)),
+                _ => 0,
+            },
             step_size: 0,
         };
         let mut images = vec![];
@@ -236,12 +247,12 @@ impl RenderSystem for Gi12 {
         {
             buffers.push((f.id, Read));
         }
-        if matches!(self, Schedule | Scatter)
-            && let Some(f) = filter
-            && pc.history == 2
+        if (matches!(self, Schedule) || (matches!(self, Scatter) && filter.is_some()))
+            && let Some(atlas) = previous
+            && !atlas.fresh
         {
-            pc.history_src = f.previous.address;
-            buffers.push((f.previous.id, Read));
+            pc.history_src = atlas.address;
+            buffers.push((atlas.id, Read));
         }
 
         let (name, pipeline, groups) = match self {
@@ -261,6 +272,13 @@ impl RenderSystem for Gi12 {
                 ("GiSpawnAdaptive", pipes.gi_spawn, tiles)
             }
             Schedule => {
+                bb.insert_custom(ProbeRayQueue {
+                    seeds,
+                    work,
+                    reprojection: scratch,
+                    previous,
+                    output: rays,
+                });
                 buffers.extend([(probes.id, Both), (work.id, Both), (scratch.id, Write)]);
                 ("GiScheduleRays", pipes.gi_schedule, dispatch_groups(count))
             }
@@ -276,10 +294,21 @@ impl RenderSystem for Gi12 {
                     buffers.extend([(bounces.id, Read), (rays.id, Both)]);
                     "GiTraceBounces"
                 } else {
+                    // The optional producer publishes the actual buffer. If
+                    // replaced or absent, trace the scheduled directions.
+                    let mut output = Write;
+                    if let Some(&ProbeRayPhases(phases)) = bb.get_custom::<ProbeRayPhases>() {
+                        pc.history_src = phases.address;
+                        if phases.id == rays.id {
+                            output = Both;
+                        } else {
+                            buffers.push((phases.id, Read));
+                        }
+                    }
                     buffers.extend([
                         (probes.id, Read),
                         (work.id, Read),
-                        (rays.id, Write),
+                        (rays.id, output),
                         (bounces.id, Both),
                     ]);
                     "Gi12TraceProbes"
@@ -303,7 +332,7 @@ impl RenderSystem for Gi12 {
                     (scratch.id, Read),
                     (directions.id, Write),
                 ]);
-                if filter.is_some() {
+                if previous.is_some() {
                     rdg.mark_external_buffer_output(directions.id);
                 }
                 (

@@ -1,13 +1,3 @@
-// Find up to four previous tiles supporting this receiver. The same
-// correspondence guides the next PDF and verifies later measurements.
-struct ProbeHistory {
-    uint4 slots;
-    float4 weights;
-    uint lights;
-    float motion;
-    float confidence;
-    uint covered;
-};
 ProbeHistory probeHistory(GpuCamera cam,Probe p,uint2 grid) {
     ProbeHistory h=(ProbeHistory)0;
     h.lights=historyLighting(cam,p.position.xyz);
@@ -19,7 +9,7 @@ ProbeHistory probeHistory(GpuCamera cam,Probe p,uint2 grid) {
     if(velocity.z<=0)return h;
     h.motion=movingReceiver(cam,p.position.xyz,px,velocity)?1:0;
     HistoryPlane plane=previousPlane(cam,velocity,float2(px),p.normal.xyz,h.lights);
-    if(any(plane.pixel<0) || any(plane.pixel>=float2(size)))return h;
+    if(!canReproject(cam,plane))return h;
     int2 base=int2(floor((plane.pixel+0.5)/PROBE_SPACING-0.5));
     DirectionTile* previous=directionTiles(pc.historySrc);
     [unroll]for(uint k=0;k<4;k++) {
@@ -81,7 +71,7 @@ bool farGuide(GpuCamera cam,float3 p,float3 direction,out float3 value) {
     uint slot=rcIndex(coord,region.level);
     uint physical=rcReady(pc.directional)[slot];
     if(physical==0)return false;
-    uint ray=rcDirectionIndex(direction);
+    uint ray=rcLayout.directionIndex(direction);
     float3 sampleDir;
     RcRay entry=rcSample(rcPage(pc.directional,physical),ray,cam.screen_and_counts.w,sampleDir);
     if(entry.depthKey==65535u)return false;
@@ -95,6 +85,7 @@ bool farGuide(GpuCamera cam,float3 p,float3 direction,out float3 value) {
 // A directional change is local. A moving hand in one cone must not
 // invalidate every illuminated direction on the static floor underneath it.
 DirectionBin temporalBin(GpuCamera cam,uint bin,ProbeHistory h,float4 value,float distance,float area) {
+    if(pc.historySrc==0)return encodeBin(value,distance,area,1);
     BinHistory previous=binHistory(bin,h);
     if(previous.support<0.08)return encodeBin(value,distance,area,1);
     uint64_t fb=viewFeedback(cam);
@@ -102,7 +93,7 @@ DirectionBin temporalBin(GpuCamera cam,uint bin,ProbeHistory h,float4 value,floa
     float dz=abs(abs(previous.distance)-abs(distance));
     float agreement=1-smoothstep(0.12,0.65,dz/(0.25+nearDepth));
     if(distance<0 || previous.distance<0 || agreement<=0) {
-        countCache(fb,FB_GI_BIN_CHANGE);
+        incrementCounter(fb,FB_GI_BIN_CHANGE);
         // A negative count identifies a measured disocclusion. A new
         // direction without a comparable prior is simply one sample old.
         return encodeBin(value,distance,area,-1);
@@ -112,7 +103,7 @@ DirectionBin temporalBin(GpuCamera cam,uint bin,ProbeHistory h,float4 value,floa
     float trust=saturate((0.03+1.5*sigma)/max(delta,0.0001));
     float support=saturate(2*previous.support);
     float limit=lerp(8.0,2.0,h.motion);
-    float age=1+min(previous.age,limit-1)*trust*support*agreement;
-    countCache(fb,FB_GI_BIN_REUSE);
-    return encodeBin(lerp(previous.value,value,1.0/age),distance,area,age);
+    ProbeUpdate step=probeUpdate(1,previous.age,limit-1,trust*support*agreement);
+    incrementCounter(fb,FB_GI_BIN_REUSE);
+    return encodeBin(lerp(previous.value,value,step.fraction()),distance,area,step.count());
 }

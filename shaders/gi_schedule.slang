@@ -1,8 +1,8 @@
-#include "probe_pdf.slang"
+#include "sampling/distribution.slang"
+#include "sampling/budget.slang"
 
 groupshared DiffuseSH normals[PROBE_RAYS];
 groupshared float energies[PROBE_RAYS];
-groupshared uint rankKeys[PROBE_RAYS];
 groupshared uint ranked[PROBE_RAYS];
 groupshared uint localCount,groupOffset;
 groupshared ProbeHistory sharedHistory;
@@ -44,17 +44,14 @@ uint2 refineDirection(uint lane,float pdf,float cosine) {
     float density=pdf*PROBE_RAYS;
     bool donor=canDonate(cosine,density);
     uint priority=donor?0u:1u+uint(round(min(density,64.0)*65536.0));
-    rankKeys[lane]=(priority<<6u)|(63u-lane);
-    GroupMemoryBarrierWithGroupSync();
-    uint rank=0;
-    [unroll]for(uint i=0;i<PROBE_RAYS;i++)rank+=uint(rankKeys[i]>rankKeys[lane]);
+    uint rank=rank64((priority<<6u)|(63u-lane),lane);
     ranked[rank]=lane;
     GroupMemoryBarrierWithGroupSync();
     uint reverse=63-rank;
     uint target=donor?reverse/3u:rank;
     if(target>=16)return uint2(lane,0);
-    if(rankKeys[ranked[61u-3u*target]]<64u &&
-            rankKeys[ranked[target]]>=(65537u<<6u)) {
+    if(sampleKeys[ranked[61u-3u*target]]<64u &&
+            sampleKeys[ranked[target]]>=(65537u<<6u)) {
         return uint2(ranked[target],donor?2u+reverse%3u:1u);
     }
     return uint2(lane,0);
@@ -89,19 +86,20 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float3 d=equalAreaCenter(lane,PROBE_TRACE_SIDE);
     float cosine=dot(p.normal.xyz,d);
     float brdf=diffuseDensity(normals[0],d);
-    BinHistory prior=guides[cellBin(lane)];
+    BinHistory prior=guides[screenLayout.parent(lane)];
     bool recent=prior.support>=0.08 && prior.distance>0;
     float3 value=prior.value.rgb;
     bool distant=false;
     if(!recent && cosine>0)distant=farGuide(cam,p.position.xyz,d,value);
-    sumCache(fb,FB_GI_LIT_HISTORY,recent?1u:0u);
-    sumCache(fb,FB_GI_LIT_FAR,distant?1u:0u);
+    accumulateCounter(fb,FB_GI_LIT_HISTORY,recent?1u:0u);
+    accumulateCounter(fb,FB_GI_LIT_FAR,distant?1u:0u);
     float light=lightingDensity(value);
     float meanLight=groupTotal(light,lane)/PROBE_RAYS;
     float weight=jointDensity(brdf,light,meanLight);
-    float pdf=weight/max(groupTotal(weight,lane),1.e-6);
+    Distribution directions={weight,groupTotal(weight,lane)};
+    float pdf=directions.pdf();
     uint2 leaf=refineDirection(lane,pdf,cosine);
-    sumCache(fb,FB_GI_SPLIT,leaf.y==1?1u:0u);
+    accumulateCounter(fb,FB_GI_SPLIT,leaf.y==1?1u:0u);
 
     // Compact useful leaves before the expensive ray kernel. Subgroups
     // reserve a range inside this probe, then lane zero reserves once
@@ -119,8 +117,8 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         uint base=reserveJobs64(queue,localCount);
         groupOffset=base;
         probes[index].radiance.yz=asfloat(uint2(base|(sharedHistory.covered<<31),localCount));
-        countCache(fb,(index&1u)==0?FB_GI_PRIMARY:FB_GI_EDGE);
-        sumCache(fb,FB_GI_SAVED_RAYS,PROBE_RAYS-localCount);
+        incrementCounter(fb,(index&1u)==0?FB_GI_PRIMARY:FB_GI_EDGE);
+        accumulateCounter(fb,FB_GI_SAVED_RAYS,PROBE_RAYS-localCount);
     }
     GroupMemoryBarrierWithGroupSync();
     if(active!=0)queue[4+groupOffset+rank]=rayJob(index,leaf.x,leaf.y);

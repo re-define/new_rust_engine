@@ -171,6 +171,7 @@ pub(super) fn run_benchmark(
     let mut sum_hiz_culled = 0u64;
     let mut sum_hiz_recovered = 0u64;
     let mut world_cache = [0u64; 16];
+    let mut resampling = [[0u64; 4]; 3];
     let mut mega_work = [0u64; 4];
     let mut light_guide = [0u64; 4];
     let mut directional = [0u64; 9];
@@ -275,6 +276,11 @@ pub(super) fn run_benchmark(
         }
         for (sum, count) in directional.iter_mut().zip(gs.directional) {
             *sum += u64::from(count);
+        }
+        for (totals, counters) in resampling.iter_mut().zip(gs.resampling) {
+            for (sum, count) in totals.iter_mut().zip(counters) {
+                *sum += u64::from(count);
+            }
         }
         for (sum, count) in mega_work.iter_mut().zip(gs.mega_work) {
             *sum += u64::from(count);
@@ -843,6 +849,14 @@ pub(super) fn run_benchmark(
             100. * filtered / centers,
             100. * stochastic / centers
         );
+    }
+    for (name, counts) in ["direct", "gi", "reflection"].into_iter().zip(resampling) {
+        if counts[0] > 0 {
+            let [fresh, temporal, spatial, reused] = counts.map(|v| v as f64 / n);
+            println!(
+                "ReSTIR {name} fresh={fresh:.1}/f temporal={temporal:.1} spatial={spatial:.1} reused={reused:.1}"
+            );
+        }
     }
     if mega_work[0] != 0 {
         let [cells, queries, repair, accepted] = mega_work.map(|v| v as f64 / n);

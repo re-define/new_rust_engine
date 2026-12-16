@@ -49,6 +49,7 @@ pub fn default_render_systems() -> RenderSystemGraph {
                 "View",
                 "ResolvedLighting",
                 "GBuffer",
+                "MotionVectors",
                 "Visibility",
                 "SkyPrefilter",
                 "SkySpecular",
@@ -348,12 +349,25 @@ fn indirect(g: &mut RenderSystemGraph) {
         Gi12::Schedule,
     );
     g.add(
+        S::new("GiResample")
+            .reads(&[
+                "View",
+                "GiSeeds",
+                "GiRayQueue",
+                "GiReprojection",
+                "GiPrevious",
+            ])
+            .writes(&["GiProposals"]),
+        render_lighting::ResampleProbeRays,
+    );
+    g.add(
         S::new("GiTrace")
             .reads(&[
                 "View",
                 "CloudDensity",
                 "GiSeeds",
                 "GiRayQueue",
+                "GiProposals",
                 "WorldCache",
                 "DirectionalCache",
                 "WorldLightGrid",
@@ -717,11 +731,26 @@ fn lighting(g: &mut RenderSystemGraph) {
         DirectLighting::Generate,
     );
     g.add(
+        S::new("ResampleLocalLights")
+            .reads(&[
+                "View",
+                "Visibility",
+                "GBuffer",
+                "Materials",
+                "LightBuffer",
+                "MotionVectors",
+                "LightProposals",
+            ])
+            .writes(&["ResampledLights"]),
+        render_lighting::ResampleLocalLights,
+    );
+    g.add(
         S::new("MegaLightsVisibility")
             .reads(&[
                 "View",
                 "Visibility",
                 "LightProposals",
+                "ResampledLights",
                 "TLAS",
                 "LightBuffer",
                 "Materials",
@@ -851,8 +880,8 @@ mod tests {
             ],
             ["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
             [
-                "LightGrid",
                 "MegaLightsGenerate",
+                "ResampleLocalLights",
                 "MegaLightsVisibility",
                 "DirectLighting",
             ],
@@ -917,7 +946,8 @@ mod tests {
                 "RadianceTrace",
                 "GiScheduleRays",
             ],
-            ["GiScheduleRays", "GiTrace", "GiBounce", "GiScatter"],
+            ["GiScheduleRays", "GiResample", "GiTrace", "GiBounce"],
+            ["GiTrace", "GiBounce", "GiScatter", "GiIntegrate"],
             ["GiFilter1", "GiFilter2", "GiIntegrate", "GiResolve"],
             [
                 "WorldScatter",

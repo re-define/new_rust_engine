@@ -24,13 +24,6 @@ RadianceRecord* lightRecords(uint64_t cache) { return (RadianceRecord*)(surfaceR
 uint* worldFreeList(uint64_t cache) { return (uint*)(lightRecords(cache)+WC_CAPACITY); }
 
 #include "cache_common.slang"
-uint cacheOct(float3 n) {
-    uint2 xy=uint2(round(saturate(octEncode(n)*0.5+0.5)*65535.0));
-    return xy.x|(xy.y<<16);
-}
-float3 cacheNormal(uint value) {
-    return octDecode(float2(uint2(value,value>>16)&65535u)*(2.0/65535.0)-1.0);
-}
 uint surfaceLevel(SurfaceRecord s) { return s.position>>27; }
 float cellWidth(uint level) { return 0.125*float(1u<<level); }
 uint cacheLevel(float3 p) {
@@ -57,7 +50,7 @@ float3 recordPosition(GpuCamera cam,SurfaceRecord s) {
 }
 SurfaceRecord makeSurface(GpuCamera cam,float3 p,float3 n,uint revision,float3 diffuse,float3 emission) {
     SurfaceRecord s=moveToLevel(cam,(SurfaceRecord)0,p,cacheLevel(p));
-    s.normal=cacheOct(n);
+    s.normal=packDirection16(n);
     s.position|=cacheFace(n)<<24;
     s.revision=revision;
     s.albedo=packRadiance(diffuse);
@@ -78,8 +71,8 @@ bool sameSurface(GpuCamera cam,SurfaceRecord a,SurfaceRecord b) {
     uint level=surfaceLevel(a);
     if (any(a.cell!=b.cell) || level!=surfaceLevel(b) ||
         a.revision!=b.revision || a.emission!=b.emission) return false;
-    float3 n=cacheNormal(a.normal);
-    if (dot(n,cacheNormal(b.normal))<0.93 ||
+    float3 n=unpackDirection16(a.normal);
+    if (dot(n,unpackDirection16(b.normal))<0.93 ||
         any(abs(unpackRadiance(a.albedo)-unpackRadiance(b.albedo))>0.09))return false;
     float3 d=recordPosition(cam,a)-recordPosition(cam,b);
     float w=cellWidth(level);
@@ -105,12 +98,12 @@ bool lookupSurface(GpuCamera cam,uint64_t cache,SurfaceRecord s,float3 p,
     SurfaceRecord saved=surfaceRecords(cache)[row];
     RadianceRecord candidate=lightRecords(cache)[row];
     if(candidate.samples==0 || candidate.lights!=incidentKey(cam,p) || !sameSurface(cam,s,saved)){
-        countCache(viewFeedback(cam),FB_WC_REJECTED);
+        incrementCounter(viewFeedback(cam),FB_WC_REJECTED);
         return false;
     }
     if(radius>0) {
         float3 d=p-recordPosition(cam,saved);
-        if(dot(d,d)>radius*radius || abs(dot(d,cacheNormal(s.normal)))>0.08*radius)return false;
+        if(dot(d,d)>radius*radius || abs(dot(d,unpackDirection16(s.normal)))>0.08*radius)return false;
     }
     l=candidate;
     return true;
@@ -128,12 +121,12 @@ bool readCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out RadianceRecord l
         ok=lookupSurface(cam,cache,moveToLevel(cam,s,p,level+1),p,radius,l);
         if(ok) {
             l.samples=min(l.samples,3u);
-            countCache(feedback,FB_WC_PARENT);
+            incrementCounter(feedback,FB_WC_PARENT);
         }
     }
-    countCache(feedback,FB_WC_QUERIES);
-    sumCache(feedback,FB_WC_PROBES,parent?2u:1u);
-    sumCache(feedback,FB_WC_HITS,ok?1u:0u);
+    incrementCounter(feedback,FB_WC_QUERIES);
+    accumulateCounter(feedback,FB_WC_PROBES,parent?2u:1u);
+    accumulateCounter(feedback,FB_WC_HITS,ok?1u:0u);
     return ok;
 }
 #endif

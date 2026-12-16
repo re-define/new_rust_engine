@@ -137,6 +137,9 @@ struct GpuLight {
 };
 
 // The light grid, proposal, direct BRDF and volume must agree on support.
+uint lightKey(GpuLight l) {
+    return uint(l.shape_params.w) >> 2;
+}
 float3 localLightVector(GpuLight light, uint kind, float3 p) {
     float3 d = light.pos_and_range.xyz - p;
     if (kind == 5u) {
@@ -584,6 +587,14 @@ float3 octDecode(float2 e) {
         n.xy = (1.0 - abs(n.yx)) * octSignNotZero(n.xy);
     }
     return normalize(n);
+}
+
+uint packDirection16(float3 n) {
+    uint2 xy=uint2(round(saturate(octEncode(n)*0.5+0.5)*65535.0));
+    return xy.x|(xy.y<<16);
+}
+float3 unpackDirection16(uint value) {
+    return octDecode(float2(uint2(value,value>>16)&65535u)*(2.0/65535.0)-1.0);
 }
 
 float3 unpackVertexNormal(uint packed) {

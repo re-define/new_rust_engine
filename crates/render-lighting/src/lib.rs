@@ -16,8 +16,10 @@ use engine_render_core::{
 };
 
 pub use cache::LightingCache;
-pub use direct::{DirectLighting, FilterLightVisibility, LightGrid};
-pub use gi::{Gi12, ScreenProbeSeeds};
+pub use direct::{
+    DirectLighting, FilterLightVisibility, LightGrid, LightProposals, ResampleLocalLights,
+};
+pub use gi::{Gi12, ProbeRayPhases, ProbeRayQueue, ResampleProbeRays, ScreenProbeSeeds};
 pub use light_guide::{LightGuide, WorldVisibility};
 pub use radiance::RadianceCache;
 pub use world_grid::{WorldLightGrid, WorldOccluders};

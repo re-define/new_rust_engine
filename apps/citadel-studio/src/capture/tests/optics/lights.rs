@@ -279,18 +279,25 @@ fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()>
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]
 fn dense_lighting_tracks_visibility_and_rejects_removed_lights() -> Result<()> {
-    check_dense_lighting(LightGuideMode::Screen)
+    check_dense_lighting(LightGuideMode::Screen, false)
 }
 
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]
 fn dense_lighting_with_world_guide_retests_occluders() -> Result<()> {
-    check_dense_lighting(LightGuideMode::World)
+    check_dense_lighting(LightGuideMode::World, false)
 }
 
-fn check_dense_lighting(mode: LightGuideMode) -> Result<()> {
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn resampled_lights_retest_shadows_and_reject_stale_ids() -> Result<()> {
+    check_dense_lighting(LightGuideMode::Screen, true)
+}
+
+fn check_dense_lighting(mode: LightGuideMode, reuse: bool) -> Result<()> {
     let (mut e, cam, phase) = crowded_lights()?;
     e.render_config.options.light_guide = mode;
+    e.render_config.options.restir.direct = reuse;
     let mat = e.assets.insert_named(
         "dense/matte",
         MaterialAsset {
@@ -367,12 +374,45 @@ fn check_dense_lighting(mode: LightGuideMode) -> Result<()> {
         delta: residual,
         ..
     } = samples(&mut e, &cam, phase, &frame, 20, 24)?;
-    let guide = e
+    let gpu = e
         .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
         .metrics
-        .gpu_stream
-        .light_guide;
-    println!("Proposal {mode:?} stats {guide:?}");
+        .gpu_stream;
+    let guide = gpu.light_guide;
+    let [direct, gi, reflection] = gpu.resampling;
+    println!("Proposal {mode:?} stats {guide:?}, DI {direct:?}");
+    assert_eq!([gi, reflection], [[0; 4]; 2]);
+    if reuse {
+        let [fresh, temporal, spatial, selected] = direct;
+        assert!(temporal > 0 && spatial > 0 && temporal + spatial <= fresh);
+        assert!(selected > 0 && selected <= temporal + spatial);
+        // Toggle without reallocating the frame targets. Validate the first
+        // frame after a cut even when feedback is delayed by the GPU ring.
+        let mut cut = false;
+        for i in 0..24 {
+            e.render_config.options.restir.direct = i >= 6;
+            let mut step = FrameInput::WARMUP;
+            if i == 12 {
+                step = step.with_camera_cut();
+            }
+            let [fresh, t, s, r] = e
+                .step_frame(cam.clone(), step, false, None, phase)?
+                .metrics
+                .gpu_stream
+                .resampling[0];
+            if i == 5 {
+                assert_eq!([fresh, t, s, r], [0; 4]);
+            }
+            if i >= 12 {
+                cut |= fresh > 0 && t + s + r == 0;
+            }
+            if i == 23 {
+                assert!(cut && t > 0 && s > 0 && r > 0);
+            }
+        }
+    } else {
+        assert_eq!(direct, [0; 4]);
+    }
     if mode == LightGuideMode::World {
         let [queries, hits, extra, _] = guide;
         assert!(queries > 0 && hits > 0 && hits <= queries && extra > 0 && extra <= hits);

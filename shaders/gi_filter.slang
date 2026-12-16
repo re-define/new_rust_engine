@@ -35,7 +35,7 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float closest=RC_EXTENT;
     float moving=0;
     [unroll]for(uint k=0;k<4;k++) {
-        uint cell=binCell(lane,k);
+        uint cell=screenLayout.child(lane,k);
         [unroll]for(uint j=0;j<4;j++) {
             uint2 sample=directionSamples[cell+j*PROBE_RAYS];
             float2 info=unpackPair(sample.y);
@@ -51,7 +51,7 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float distance=moving>0?-closest:closest;
     DirectionBin bin=(DirectionBin)0;
     if(area>0.00001) {
-        countCache(viewFeedback(cam),FB_GI_BIN_ACTIVE);
+        incrementCounter(viewFeedback(cam),FB_GI_BIN_ACTIVE);
         bin=temporalBin(cam,lane,((ProbeHistory*)pc.scratch)[index],sum/area,distance,area);
     }
     dst[index].bins[lane]=bin;

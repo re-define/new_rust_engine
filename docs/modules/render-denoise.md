@@ -15,9 +15,11 @@
 
 ## 历史和依赖
 
-[公共历史检查](../../shaders/history.slang)与[逐信号重建](../../shaders/temporal.slang)分开。当前 UV 减去无抖动速度，再校正两帧投影抖动差。帧号、视图、分辨率、算法、几何历史、法线与表面身份都需匹配。阴影和反射各两份 16 B/像素的历史，1080p 每路约 63.28 MiB。直接光两代各 32 B/像素，共约 126.56 MiB。按使用情况建立。`--denoise off` 旁路各路时间重建和间接光空间滤波。TAA 和世界缓存仍分别受自己的开关控制。
+[公共历史检查](../../shaders/sampling/validation.slang)与[逐信号重建](../../shaders/temporal.slang)分开。当前 UV 减去无抖动速度，再校正两帧投影抖动差。帧号、视图、分辨率、算法、几何历史、法线与表面身份都需匹配。阴影和反射各两份 16 B/像素的历史，1080p 每路约 63.28 MiB。直接光两代各 32 B/像素，共约 126.56 MiB。按使用情况建立。`--denoise off` 旁路各路时间重建和间接光空间滤波。TAA 和世界缓存仍分别受自己的开关控制。
 
 [光线重建](../reconstruction.md#为什么-rr-仍保留-gi-积分)启用时，`RenderConfig::denoiser()` 让三个 `Temporal` 系统和 `SpatialDirect` 跳过，`DenoiseAtrousPass` 仍承担颜色合成。`integrate_probes()` 单独控制 GI 探针和像素积分。外部后端在 HDR 合成之后同时完成抗锯齿与降噪。只启用超分或 DLAA 不影响这些内置滤波器。
+
+启用[实验反射采样](../sampling.md)时，前后帧的光线可能偏离理想镜面。重建通过[路径记录](../../shaders/specular_path.slang)读取实际方向并验证帧号。命中变化时只拒绝对应的反射，不把失效标记扩大到整块地面。切换方向来源会重置对应的颜色历史。
 
 ## 具体滤波范围
 

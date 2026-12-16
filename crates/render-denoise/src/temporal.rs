@@ -17,6 +17,7 @@ struct Push {
     current: u64,
     source: u64,
     visibility: [u64; 2],
+    paths: [u64; 2],
     motion: u32,
     normal: u32,
     image: u32,
@@ -24,7 +25,7 @@ struct Push {
     sample_stride: u32,
     _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 80);
+const _: () = assert!(std::mem::size_of::<Push>() == 96);
 
 #[derive(Clone, Copy)]
 pub enum Temporal {
@@ -71,6 +72,7 @@ impl RenderSystem for Temporal {
             ));
         }
         let mut visibility = [0; 2];
+        let mut paths = [0; 2];
         let mut sample_stride = 1;
         let (pass, names, source, image) = match self {
             Self::Shadow => {
@@ -108,10 +110,21 @@ impl RenderSystem for Temporal {
                 )
             }
             Self::Reflection => {
-                let Some(&SpecularSignal { samples, .. }) = bb.get_custom::<SpecularSignal>()
+                let Some(&SpecularSignal {
+                    samples,
+                    paths: path_data,
+                    ..
+                }) = bb.get_custom::<SpecularSignal>()
                 else {
                     return Ok(());
                 };
+                if let Some(pair) = path_data {
+                    if !pair.previous.fresh {
+                        buffers.push((pair.previous.id, Buffer::ComputeStorageRead));
+                    }
+                    buffers.push((pair.current.id, Buffer::ComputeStorageRead));
+                    paths = [pair.previous_address(), pair.current.address];
+                }
                 buffers.push((samples.id, Buffer::ComputeStorageRead));
                 (
                     "TemporalReflections",
@@ -131,6 +144,7 @@ impl RenderSystem for Temporal {
             current: history.current.address,
             source,
             visibility,
+            paths,
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             image,
@@ -156,6 +170,7 @@ impl RenderSystem for Temporal {
             Self::Reflection => bb.insert_custom(SpecularSignal {
                 samples: history.current,
                 temporal: true,
+                paths: None,
             }),
         }
         Ok(())

@@ -132,6 +132,15 @@ pub enum PcgMode {
     Off,
 }
 
+/// Optional importance resampling is independent of the image denoiser.
+/// Inactive lighting paths never request a reservoir history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResamplingOptions {
+    pub direct: bool,
+    pub indirect: bool,
+    pub reflection: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RenderOptions {
     pub exposure: crate::CameraExposure,
@@ -141,6 +150,7 @@ pub struct RenderOptions {
     pub local_shadows: LocalShadows,
     pub direct: DirectMode,
     pub light_guide: LightGuideMode,
+    pub restir: ResamplingOptions,
     pub reconstruction: crate::reconstruction::ReconstructionRequest,
     pub indirect: IndirectMode,
     pub reflections: SurfaceMode,
@@ -351,6 +361,9 @@ pub struct SpecularSignal {
     pub samples: ComputeBuffer,
     /// Raw trace uses uint2. Reconstructed samples add a uint2 surface guide.
     pub temporal: bool,
+    /// Optional 32-byte paths including each measured ray direction. The
+    /// temporal pass can verify endpoints when rays differ from a mirror.
+    pub paths: Option<PixelHistory>,
 }
 
 #[derive(Clone, Copy)]
@@ -431,6 +444,28 @@ impl RenderContext<'_> {
         let previous = self.compute_buffer(rdg, names[ping ^ 1], bytes)?;
         let current = self.compute_buffer(rdg, names[ping], bytes)?;
         Ok(PixelHistory { previous, current })
+    }
+
+    /// Sparse producers only write selected records. Initialize both ping-pong
+    /// buffers on first use; a frame stamp in each record rejects missed frames.
+    pub fn sparse_history(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        names: [&'static str; 2],
+        bytes: u64,
+        init: [&'static str; 2],
+    ) -> Result<PixelHistory> {
+        let mut pair = self.compute_history(rdg, names, bytes)?;
+        if pair.current.fresh {
+            pair.current.clear(rdg, init[0]);
+        }
+        if pair.previous.fresh {
+            pair.previous.clear(rdg, init[1]);
+            // The initialized empty previous frame must be declared as an
+            // input so the graph retains its clear and transfer barrier.
+            pair.previous.fresh = false;
+        }
+        Ok(pair)
     }
 
     /// Lazily allocated for this render extent. Use only in compute passes

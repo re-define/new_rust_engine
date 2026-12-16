@@ -3,7 +3,8 @@
 import common;
 #include "air_segment.slang"
 #include "bsdf.slang"
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
+#include "sampling/ray_origin.slang"
 #include "surface_trace.slang"
 #ifdef USE_RAY_QUERY
 #include "ray_query.slang"
@@ -20,7 +21,8 @@ struct ReflectionPush {
     uint64_t camera, visibility, environment, signal;
     uint64_t tlas, bindings, skySh, cache, directional;
     uint lighting,normal,albedo,temporal;
-    uint sky,brdf,output,width,height,padding;
+    uint sky,brdf,output,width,height,motion;
+    uint64_t previous,current;
 };
 [[vk::push_constant]] ConstantBuffer<ReflectionPush> pc;
 
@@ -153,7 +155,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
         if(!found && limit<extent){
             sampled=rcInterpolate(cam,pc.directional,region,p,dir,limit,extent,true,far);
             if(sampled){
-                countCache(viewFeedback(cam),FB_RC_REFLECTED);
+                incrementCounter(viewFeedback(cam),FB_RC_REFLECTED);
                 fraction=far.hitWeight;
                 ray.t=far.distance;
             }else {
@@ -189,7 +191,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
                        readCache(cam,pc.cache,key,old) && old.samples>1) {
                         value=unpackRadiance(old.outgoing)+diffuseResponse(s)*evalSkyLightSH(pc.skySh,s.n);
                         reused=true;
-                        countCache(viewFeedback(cam),FB_CACHE_REFLECTED);
+                        incrementCounter(viewFeedback(cam),FB_CACHE_REFLECTED);
                     }
                 }
                 if(!reused)value=outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s);
@@ -214,7 +216,9 @@ float traceWeight(float r) {
     return 1.0-smoothstep(0.2,0.47,r);
 }
 
-uint2 reflection(GpuCamera cam,uint2 pixel,uint index) {
+#include "restir_reflections.slang"
+
+uint2 reflection<let reuse:bool>(GpuCamera cam,uint2 pixel,uint index) {
     float3 n,p,color;
     float rough,alpha,metal;
     uint shading;
@@ -239,7 +243,17 @@ uint2 reflection(GpuCamera cam,uint2 pixel,uint index) {
     }
     float energy=coat+max(base.r,max(base.g,base.b));
     if(energy<0.001) return 0;
-    SpecularHit hit=incoming(cam,p,n,dir,width,energy);
+    bool glossy=reuse && width>0.20;
+    GlossySample proposal=(GlossySample)0;
+    if(glossy)proposal=resampleGlossy(cam,pixel,index,p,n,dir,width);
+    SpecularHit hit=incoming(cam,p,n,glossy?proposal.direction:dir,width,energy);
+    if(glossy) {
+        // Record misses too. Selecting only successful paths would bias
+        // the next proposal and suppress newly uncovered directions.
+        proposal.path.distance=hit.confidence<0.002?0:hit.distance;
+        ((SpecularPath*)pc.current)[index]=proposal.path;
+        hit.light*=proposal.weight;
+    }
     if(hit.confidence<0.002) return 0;
     float3 old=unpackRadiance(((uint*)pc.environment)[index]);
     float occlusion=gTextures[pc.lighting].Load(int3(pixel,0)).a;
@@ -255,14 +269,21 @@ uint2 reflection(GpuCamera cam,uint2 pixel,uint index) {
     return uint2(packRadiance(specular),metadata);
 }
 
-[shader("compute")]
-[numthreads(8,8,1)]
-void cs_main(uint3 id:SV_DispatchThreadID) {
+void traceReflection<let reuse:bool>(uint3 id) {
     if (id.x>=pc.width || id.y>=pc.height) return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint i=id.y*pc.width+id.x;
-    ((uint2*)pc.signal)[i]=reflection(cam,id.xy,i);
+    ((uint2*)pc.signal)[i]=reflection<reuse>(cam,id.xy,i);
 }
+
+// Distinct entry points let the compiler remove proposal logic entirely
+// when the optional resampler is disabled.
+[shader("compute")]
+[numthreads(8,8,1)]
+void cs_main(uint3 id:SV_DispatchThreadID) { traceReflection<false>(id); }
+[shader("compute")]
+[numthreads(8,8,1)]
+void cs_resampled(uint3 id:SV_DispatchThreadID) { traceReflection<true>(id); }
 
 [shader("compute")]
 [numthreads(8,8,1)]

@@ -1,0 +1,71 @@
+#ifndef SAMPLE_SEQUENCE_INCLUDED
+#define SAMPLE_SEQUENCE_INCLUDED
+
+// Stateless sample dimensions shared by shadows, local lights and GI.
+uint mixBits(uint v) {
+    v ^= v >> 16;
+    v *= 0x7feb352du;
+    v ^= v >> 15;
+    v *= 0x846ca68bu;
+    return v ^ (v >> 16);
+}
+
+float unitSample(uint seed) {
+    return float(mixBits(seed) >> 8) * (1.0 / 16777216.0);
+}
+
+float3 diskDirection(float3 axis,float2 u) {
+    float3 T = normalize(cross(axis, abs(axis.y) < 0.99 ? float3(0,1,0) : float3(1,0,0)));
+    float phi = 6.2831853*u.x;
+    return sqrt(u.y) * (T * cos(phi) + cross(axis,T) * sin(phi));
+}
+
+float3 sampleDisk(float3 axis,uint seed) {
+    return diskDirection(axis,float2(unitSample(seed),unitSample(seed^0x2858a12du)));
+}
+
+float3 cosineDirection(float3 n, uint seed) {
+    float3 disk = sampleDisk(n,seed);
+    return disk + n * sqrt(saturate(1-dot(disk,disk)));
+}
+
+// First two Sobol dimensions in binary index order. The second uses
+// the binary Pascal matrix. An XOR scramble preserves the digital net.
+uint2 sobolBits(uint index) {
+    uint y=index;
+    y^=y>>16;
+    y^=(y>>8)&0x00ff00ffu;
+    y^=(y>>4)&0x0f0f0f0fu;
+    y^=(y>>2)&0x33333333u;
+    y^=(y>>1)&0x55555555u;
+    return uint2(reversebits(index),reversebits(y));
+}
+struct SampleSequence {
+    uint index,seed;
+    // Absolute dimensions keep the sequence stable across skipped branches.
+    float2 sobol(uint dimension) {
+        uint salt=seed^(0x9e3779b9u*dimension);
+        uint2 scramble=uint2(mixBits(salt),mixBits(salt^0x2858a12du));
+        return (float2((sobolBits(index)^scramble)>>9)+0.5)/8388608.0;
+    }
+    float random(uint dimension) {
+        return unitSample(seed^mixBits(index+0x9e3779b9u*dimension));
+    }
+};
+float4 stratified4(float phase) {
+    return min((float4(0,1,2,3)+phase)*0.25,asfloat(0x3f7fffffu));
+}
+uint2 samplePhase(uint frame) {
+    // The tiled rank texture has eight bits per dimension.
+    return sobolBits(frame&255u)>>24u;
+}
+uint4 blueRanks(uint table,uint2 cell) {
+    return uint4(round(gTextures[table].Load(int3(cell&31u,0))*255.0));
+}
+float2 shiftedRanks(uint2 ranks,uint frame) {
+    return (float2(ranks^samplePhase(frame))+0.5)/256.0;
+}
+float2 blueSample(uint table,uint2 cell,uint frame) {
+    return shiftedRanks(blueRanks(table,cell).xy,frame);
+}
+#endif

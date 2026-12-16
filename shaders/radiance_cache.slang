@@ -1,6 +1,6 @@
 #ifndef DIRECTIONAL_CACHE_INCLUDED
 #define DIRECTIONAL_CACHE_INCLUDED
-#include "equal_area.slang"
+#include "sampling/probes.slang"
 // Snapped clipmaps use a dense toroidal directory and a bounded sparse
 // atlas. Ready entries are one-based page numbers, zero means unavailable.
 static const uint RC_CELLS=RC_SIDE*RC_SIDE*RC_SIDE;
@@ -85,27 +85,14 @@ bool rcCovered(GpuCamera cam,uint64_t data,float3 p,out RcRegion region) {
     return live!=0;
 }
 
-float3 rcDirection(uint ray) {
-    return equalAreaCenter(ray,RC_RES);
-}
-uint rcDirectionIndex(float3 dir) {
-    return equalAreaIndex(dir,RC_RES);
-}
-uint rcCoarseIndex(uint fine) {
-    return (fine%RC_RES)/4u+RC_BASE_RES*((fine/RC_RES)/4u);
-}
-uint rcFineIndex(uint coarse,uint child) {
-    uint x=(coarse%RC_BASE_RES)*4u+child%4u;
-    uint y=(coarse/RC_BASE_RES)*4u+child/4u;
-    return x+y*RC_RES;
-}
+static const ProbeLayout rcLayout={RC_BASE_RES,RC_RES};
 bool rcCurrent(uint now,uint stamp) {
-    return stamp!=0 && now+1u-stamp<=RC_TTL;
+    return stamp!=0 && withinLifetime(now+1u,stamp,RC_TTL);
 }
 RcRay rcSample(RcPage* page,uint ray,uint now,out float3 direction) {
-    uint parent=rcCoarseIndex(ray);
+    uint parent=rcLayout.parent(ray);
     if(rcCurrent(now,page->stamp[parent])) {
-        direction=rcDirection(ray);
+        direction=rcLayout.direction(ray);
         return page->fine[ray];
     }
     direction=equalAreaCenter(parent,RC_BASE_RES);
@@ -132,7 +119,7 @@ bool rcInterpolate(GpuCamera cam,uint64_t data,RcRegion region,float3 p,float3 d
     result=(FarLighting)0;
     float total=0;
     float step=rcStep(region.level);
-    uint face=rcDirectionIndex(dir);
+    uint face=rcLayout.directionIndex(dir);
     [loop]for(uint i=0;i<8;i++) {
         int3 corner=rcCorner(i);
         int3 coord=region.cell+corner;
@@ -152,7 +139,7 @@ bool rcInterpolate(GpuCamera cam,uint64_t data,RcRegion region,float3 p,float3 d
         float radius=d>0?d:extent;
         float b=dot(dir,bias);
         float t=sqrt(max(radius*radius-dot(bias,bias)+b*b,0.0))-b;
-        uint ray=rcDirectionIndex(dir*max(t,step)+bias);
+        uint ray=rcLayout.directionIndex(dir*max(t,step)+bias);
         RcRay sample=rcSample(tile,ray,cam.screen_and_counts.w,rayDirection);
         if(sample.depthKey==65535u)continue;
         d=rcDepth(sample);

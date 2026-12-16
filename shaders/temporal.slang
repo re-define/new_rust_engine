@@ -1,13 +1,13 @@
 // Histories are pre-exposure HDR. Every dispatch writes all pixels, including
 // invalid or bypassed samples. A hole can never revive an old contribution.
 import common;
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
 #include "world_lights.slang"
-#include "history.slang"
+#include "sampling/validation.slang"
 #include "light_screen_guide.slang"
 
 struct TemporalPush {
-    uint64_t camera,vis,previous,current,source,oldTiles,tiles;
+    uint64_t camera,vis,previous,current,source,oldTiles,tiles,oldPaths,paths;
     uint motion,normal,image,noise;
     uint sampleStride,padding;
 };
@@ -38,7 +38,6 @@ uint indexOf(GpuCamera cam,uint2 px) {
 uint neighbor(GpuCamera cam,uint2 px,int2 d) {
     return indexOf(cam,uint2(clamp(int2(px)+d,0,int2(cam.screen_and_counts.xy)-1)));
 }
-float luma(float3 c) {return dot(c,float3(0.2126,0.7152,0.0722));}
 
 bool previousSample(GpuCamera cam,uint2 px,Receiver s,uint signal,out uint4 record) {
     record=0;

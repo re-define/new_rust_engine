@@ -29,9 +29,11 @@ struct Push {
     output: u32,
     width: u32,
     height: u32,
-    _pad: u32,
+    motion: u32,
+    previous: u64,
+    current: u64,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 112);
+const _: () = assert!(std::mem::size_of::<Push>() == 128);
 
 pub enum Reflections {
     Trace,
@@ -58,6 +60,16 @@ impl RenderSystem for Reflections {
         let targets = &scene.targets;
         let frame = &scene.frame_bufs[env.frame_slot];
         let (w, h) = (targets.width, targets.height);
+        let paths = if matches!(self, Self::Trace) && env.config.options.restir.reflection {
+            Some(env.sparse_history(
+                rdg,
+                ["SpecularPathA", "SpecularPathB"],
+                u64::from(w) * u64::from(h) * 32,
+                ["ResetSpecularPath", "ResetPreviousSpecularPath"],
+            )?)
+        } else {
+            None
+        };
         let signal = match self {
             Self::Trace => {
                 let buffer =
@@ -65,6 +77,7 @@ impl RenderSystem for Reflections {
                 bb.insert_custom(SpecularSignal {
                     samples: buffer,
                     temporal: false,
+                    paths,
                 });
                 buffer
             }
@@ -109,7 +122,9 @@ impl RenderSystem for Reflections {
             output: rdg.image_info(bb.reflections).storage_slot,
             width: w,
             height: h,
-            _pad: 0,
+            motion: rdg.image_info(bb.motion_vectors).sampled_slot,
+            previous: paths.map_or(0, |p| p.previous_address()),
+            current: paths.map_or(0, |p| p.current.address),
         };
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
         let push_constants = bytemuck::bytes_of(&pc).to_vec();
@@ -118,6 +133,16 @@ impl RenderSystem for Reflections {
         let (name, cmd) = match self {
             Self::Trace => {
                 env.read_clouds(bb, &mut images);
+                if let Some(paths) = paths {
+                    paths.declare(rdg, &mut buffers);
+                    images.push(Image::all(bb.motion_vectors, Access::ShaderSampledRead));
+                    if tlas == 0 {
+                        buffers.push((
+                            rdg.track_buffer(frame.vis_frame_buf.handle),
+                            Buffer::ComputeStorageRead,
+                        ));
+                    }
+                }
                 buffers.push((
                     rdg.track_buffer(scene.sky_sh_buf.handle),
                     Buffer::ComputeStorageRead,
@@ -136,6 +161,8 @@ impl RenderSystem for Reflections {
                     if let Some(b) = directional {
                         buffers.push((b.id, Buffer::ComputeStorageRead));
                     }
+                }
+                if paths.is_some() || (tlas != 0 && (cache.is_some() || directional.is_some())) {
                     buffers.push((
                         rdg.track_buffer(frame.feedback_buf.handle),
                         Buffer::ComputeStorageReadWrite,
@@ -145,9 +172,17 @@ impl RenderSystem for Reflections {
                     scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
 
                     (
-                        "HybridReflections",
+                        if paths.is_some() {
+                            "ResampledHybridReflections"
+                        } else {
+                            "HybridReflections"
+                        },
                         GpuCommand::RayQuery {
-                            pipeline: scene.pipelines.reflections_rt,
+                            pipeline: if paths.is_some() {
+                                scene.pipelines.resampled_reflections_rt
+                            } else {
+                                scene.pipelines.reflections_rt
+                            },
                             push_constants,
                             groups,
                         },
@@ -158,9 +193,17 @@ impl RenderSystem for Reflections {
                         Buffer::ComputeStorageRead,
                     ));
                     (
-                        "ScreenReflections",
+                        if paths.is_some() {
+                            "ResampledScreenReflections"
+                        } else {
+                            "ScreenReflections"
+                        },
                         GpuCommand::Compute {
-                            pipeline: scene.pipelines.reflections,
+                            pipeline: if paths.is_some() {
+                                scene.pipelines.resampled_reflections
+                            } else {
+                                scene.pipelines.reflections
+                            },
                             push_constants,
                             groups,
                         },

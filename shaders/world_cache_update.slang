@@ -1,6 +1,6 @@
 import common;
 #include "air_segment.slang"
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
 #include "world_cache.slang"
 #include "world_cache_write.slang"
 #include "world_cache_push.slang"
@@ -48,7 +48,7 @@ void cs_retire(uint3 id:SV_DispatchThreadID) {
                 worldKeys(pc.cache)[old.slot]=0;
                 worldRows(pc.cache)[old.slot]=0;
                 lightRecords(pc.cache)[row]=(RadianceRecord)0;
-                countCache(pc.feedback,FB_WC_EXPIRED);
+                incrementCounter(pc.feedback,FB_WC_EXPIRED);
             }
         }
     }
@@ -124,7 +124,7 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
     WorldSum sum=((WorldSum*)pc.sums)[row];
     uint count=min(sum.incoming.w,65535u);
     if(count==0) {
-        if(l.samples!=0)countCache(pc.feedback,FB_WC_ACTIVE);
+        if(l.samples!=0)incrementCounter(pc.feedback,FB_WC_ACTIVE);
         return;
     }
     GpuCamera cam=*(GpuCamera*)pc.camera;
@@ -133,8 +133,8 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
     float3 direct=meanWorldLight(sum.direct.xyz,count);
     float moment=float(sum.direct.w)/(32.0*count);
     uint age=cam.screen_and_counts.w-l.frame;
-    uint history=min(l.samples,WC_HISTORY/max(age,1u));
-    float a=float(count)/(count+history);
+    ProbeUpdate step=probeUpdate(count,l.samples,WC_HISTORY/max(age,1u),1);
+    float a=step.fraction();
     incoming=lerp(unpackRadiance(l.incoming),incoming,a);
     moment=lerp(asfloat(l.moment),moment,a);
     // Restrict hysteresis when a moving occluder changed the local light.
@@ -145,10 +145,10 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
     l.incoming=packRadiance(incoming);
     l.outgoing=packRadiance(direct+min(unpackRadiance(s.albedo),0.95)*incoming);
     l.moment=asuint(moment);
-    l.samples=min(WC_HISTORY,count+history);
+    l.samples=min(WC_HISTORY,uint(step.count()));
     l.frame=cam.screen_and_counts.w;
     lightRecords(pc.cache)[row]=l;
-    countCache(pc.feedback,FB_CACHE_STORED);
-    countCache(pc.feedback,FB_WC_ACTIVE);
-    sumCache(pc.feedback,FB_CACHE_MERGED,count-1u);
+    incrementCounter(pc.feedback,FB_CACHE_STORED);
+    incrementCounter(pc.feedback,FB_WC_ACTIVE);
+    accumulateCounter(pc.feedback,FB_CACHE_MERGED,count-1u);
 }

@@ -10,10 +10,10 @@
 
 1. 按实际图像尺寸更新透射、多重散射、天空视图和空中透视查找表，准备实时天空照明的球谐与预过滤结果。这些表也会被大气合成读取。
 2. 使用半分辨率深度层级估计 GTAO 并执行双边滤波。`ClusteredLightGridCullPass` 按空间范围裁剪局部光源，避免每像素遍历全部灯光。
-3. `MegaLightsGenerate` 先选择相容代表并生成紧凑工作队列。`MegaLightsVisibility` 间接追踪。`FilterLightVisibility` 和可选世界发布阶段更新下帧提示。最终 `MegaLightsDirect` 或 `ClusteredDirect` 使用同一套灯具、BRDF 和投影开关。前者限制局部灯可见性查询次数，后者在同一候选表内逐灯计算。切换时需同时观察灯表截断、光源面积采样和局部光可见性。
+3. `MegaLightsGenerate` 先选择相容代表并生成紧凑工作队列。可选的 `ResampleLocalLights` 合入已验证的灯样本。`MegaLightsVisibility` 间接追踪。`FilterLightVisibility` 和可选世界发布阶段更新下帧提示。最终 `MegaLightsDirect` 或 `ClusteredDirect` 使用同一套灯具、BRDF 和投影开关。前者限制局部灯可见性查询次数，后者在同一候选表内逐灯计算。切换时需同时观察灯表截断、光源面积采样和局部光可见性。
 4. `PrepareWorldCache` 到 `PublishWorldCache` 完成表面采样、离屏直接光和跨交点回传。`GiPlaceUniform` 放基础探针，`GiMarkAdaptive` 找支持不足的接收点，`GiSpawnAdaptive` 去重并补点。
 5. `RadianceMark` 从屏幕探针请求空间探针。`RadianceRank`、`RadianceBudget`、`RadianceCompact` 决定本帧更新，`RadianceTrace` 写入方向光照和深度。
-6. `GiScheduleRays` 把有效方向压紧为 GPU 队列。`Gi12TraceProbes` 依次考虑屏幕、真实表面及剩余远段，`GiTraceBounces` 独立追踪未完成的反弹。`GiScatterDirections` 把 8×8 方向归入 4×4 方向格。可选双层方向滤波之后才执行 `GiIntegrate`，`GiResolve` 负责像素重建和光线重建输入。反射替换镜面环境项，玻璃再读取透射背景。
+6. `GiScheduleRays` 把有效方向压紧为 GPU 队列。`GiResample` 可在保留预算的前提下选择格内相位。`Gi12TraceProbes` 依次考虑屏幕、真实表面及剩余远段，`GiTraceBounces` 独立追踪未完成的反弹。`GiScatterDirections` 把 8×8 方向归入 4×4 方向格。可选双层方向滤波之后才执行 `GiIntegrate`，`GiResolve` 负责像素重建和光线重建输入。反射替换镜面环境项，玻璃再读取透射背景。
 
 ## 城区灯光怎样参与一帧
 
@@ -28,6 +28,8 @@
 
 ## 替换和旁路
 
+[公共采样框架](../sampling.md)说明 `LightProposals`、`ProbeRayQueue`、`ProbeRayPhases` 的读写约定。`--restir off` 使用默认候选。`--restir di,gi` 在两个阶段启用独立的蓄水池历史。关闭颜色滤波后仍可用上一帧方向来提议本帧射线。
+
 天空分为 `SkyTransmittance`、`SkyMultiScatter`、`SkyView`、`SkyAerial`、`SkyIrradiance` 和 `SkyPrefilter`。`GtaoSample`、`GtaoBilateral`、`LightGrid`、`MegaLightsGenerate`、`MegaLightsVisibility` 和 `DirectLighting` 有独立声明。仅更换直接光可用[替换示例](../system-graphs.md#扩展渲染图)。
 
 `GiPrepare` 准备 `GiResources`。间接调度由 `GpuCommand::RayQueryIndirect` 声明参数缓冲和加速结构读，屏幕模式用 `ComputeIndirect`。`GiFilter1`、`GiFilter2` 可跳过，`GiResolve` 仍会从积分后的探针重建。`--gi ibl` 跳过探针和两层缓存。
@@ -38,7 +40,7 @@
 
 1. 固定机位和时间，关闭粒子。用 `--light-guide screen|world|off` 分别观察屏幕提议、带空间记录验证的提议和不参考历史的提议。后者仍保留降噪需要的观测。详见[灯光提议缓存](../direct-lighting.md#为什么再试一层世界可见性)。保留同一组可见几何与光源，只把 `--direct mega` 切换到 `--direct clustered`。若变化随局部光源数量或采样分布改变，检查[直接光](../../shaders/lighting_direct.slang)的候选、重要性权重和可见性。
 2. 保持直接光选择不变，比较 `--gi gi12` 与 `--gi ibl`。两种间接光模型本身的亮度可以不同，重点观察闪烁位置是否跟随遮挡边缘或运动物体。
-3. `--radiance-cache auto` 包含可用的两层缓存，`world` 只用表面，`off` 只保留屏幕和完整交点求值。另测 `--denoise off` 排除时间重建。切镜、投影或分辨率变化后先看首帧，再看稳定段。检查[重投影](../../shaders/history.slang)和[表面判定](../../shaders/world_cache.slang)。
+3. `--radiance-cache auto` 包含可用的两层缓存，`world` 只用表面，`off` 只保留屏幕和完整交点求值。另测 `--denoise off` 排除时间重建。切镜、投影或分辨率变化后先看首帧，再看稳定段。检查[重投影](../../shaders/sampling/validation.slang)和[表面判定](../../shaders/world_cache.slang)。
 4. 亮度在整幅图上同步改变时，继续看日夜和自动曝光。局部残留才进一步检查[降噪和历史](render-denoise.md)。`--gi ibl`、关闭降噪和关闭 TAA 分别改变不同阶段。
 
 在[第 12 帧实例](../architecture.md#一次真实导出的读法)中，光网格与天空使用 AsyncCompute，`MegaLightsDirect` 在 Graphics 执行。看各阶段的实际批次才能判断能否与阴影工作重叠。

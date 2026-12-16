@@ -25,11 +25,6 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
     return true;
 }
 
-float3 cosineDirection(float3 n, uint seed) {
-    float3 disk = sampleDisk(n,seed);
-    return disk + n * sqrt(saturate(1-dot(disk,disk)));
-}
-
 // Motion includes camera travel. Compare against the previous projection of
 // this world point before declaring a static facade or receiver dynamic.
 bool movingReceiver(GpuCamera cam, float3 p, uint2 px, float4 motion) {

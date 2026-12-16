@@ -3,23 +3,25 @@ import common;
 #include "bsdf.slang"
 #include "dielectric.slang"
 #include "air_segment.slang"
-#include "light_sampling.slang"
+#include "sampling/sequence.slang"
+#include "sampling/ray_origin.slang"
 #include "world_cache.slang"
 #include "world_cache_write.slang"
-#include "light_reservoir.slang"
+#include "light_proposal.slang"
 #include "light_screen_guide.slang"
 #include "light_packet.slang"
 #include "direct_signal.slang"
 
 #include "probe_support.slang"
-#include "history.slang"
-#include "sample_sequence.slang"
+#include "sampling/validation.slang"
 #include "probe_directions.slang"
-#include "probe_pdf.slang"
+#include "sampling/distribution.slang"
+#include "sampling/budget.slang"
 #include "radiance_cache.slang"
 #include "world_guide.slang"
 #include "reconstruction_guides.slang"
 #include "reflection_filter.slang"
+#include "tests/sampling_contracts.slang"
 struct TestPush { uint64_t output; };
 [[vk::push_constant]] ConstantBuffer<TestPush> pc;
 
@@ -111,9 +113,9 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[37]=resolveChange(2,1,1,0,0)==0 && resolveChange(1,8,1,0,0)==0;
     r[38]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.6)==0;
     r[39]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.2)==1;
-    LightSampleSet set=stratifiedLights(0.5);
-    considerLight(set,5,1);
-    considerLight(set,8,1);
+    StratifiedCdf4 set=stratifiedCdf4(0.5);
+    appendMass(set,5,1);
+    appendMass(set,8,1);
     r[40]=all(set.id==uint4(5,5,8,8)) && all(set.mass==1) && set.total==2;
     r[41]=all(abs(set.coordinate-float4(.25,.75,.25,.75))<1e-5);
     VisibilityGuide blind=(VisibilityGuide)0;
@@ -177,7 +179,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
           all(decodeJob(rayJob(0,1,0))==uint3(0,1,0));
     r[62]=sizeof(RcCell)==32 && sizeof(RcRay)==12 && RC_BASE==64 && RC_RAYS==1024;
     bool roundtrip=true;
-    for(uint i=0;i<RC_RAYS;i++)roundtrip=roundtrip && rcDirectionIndex(rcDirection(i))==i;
+    for(uint i=0;i<RC_RAYS;i++)roundtrip=roundtrip && rcLayout.directionIndex(rcLayout.direction(i))==i;
     r[63]=roundtrip;
     RcRegion rc0,rc1;
     r[64]=rcRegion(cam,p,rc0) && rcRegion(next,p-float3(0.5,0,0),rc1)
@@ -213,8 +215,8 @@ void main(uint3 thread:SV_DispatchThreadID) {
     // Non-divisible groups still cover every requested tile without overflow.
     uint visited=0;
     for(uint f=0;f<4;f++)for(uint j=0;j<3;j++)
-        visited|=1u<<worldPathTile(j,4u,10u,f);
-    r[72]=visited==1023u && worldPathTile(0,1,1,31)==0;
+        visited|=1u<<rotatingMember(j,4u,10u,f);
+    r[72]=visited==1023u && rotatingMember(0,1,1,31)==0;
     b=a;
     b.position^=128u<<8;
     r[73]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(cam,a,b);
@@ -281,8 +283,8 @@ void main(uint3 thread:SV_DispatchThreadID) {
         first+=d/256;
         second+=d*d/256;
         if(i>=PROBE_RAYS)continue;
-        uint b=cellBin(i);
-        parents=parents && binCell(b,(i&1)|((i/8u&1)<<1))==i;
+        uint b=screenLayout.parent(i);
+        parents=parents && screenLayout.child(b,(i&1)|((i/8u&1)<<1))==i;
         [unroll]for(uint k=1;k<=4;k++) {
             float3 leaf=probeRay(i,k,0.5);
             parents=parents && equalAreaIndex(leaf,8)==i;
@@ -326,8 +328,8 @@ void main(uint3 thread:SV_DispatchThreadID) {
     bool subdivisions=true;
     [loop]for(uint pidx=0;pidx<64;pidx++) {
         [loop]for(uint child=0;child<16;child++) {
-            uint fine=rcFineIndex(pidx,child);
-            subdivisions=subdivisions && rcCoarseIndex(fine)==pidx &&
+            uint fine=rcLayout.child(pidx,child);
+            subdivisions=subdivisions && rcLayout.parent(fine)==pidx &&
                 fine<RC_RAYS && (fine%4u)+4u*(fine/RC_RES%4u)==child;
         }
     }
@@ -340,7 +342,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[114]=abs(avgFlux-1)<0.06;
 
     float3 parallax=testD*35.0;
-    r[115]=rcDirectionIndex(parallax)==rcDirectionIndex(testD) &&
+    r[115]=rcLayout.directionIndex(parallax)==rcLayout.directionIndex(testD) &&
            all(abs(equalAreaUV(parallax)-equalAreaUV(testD))<1.e-6);
 
     // Use a runtime coordinate. Literal remainders may be folded by the
@@ -392,12 +394,14 @@ void main(uint3 thread:SV_DispatchThreadID) {
     input.normal=0xfedcba98;
     input.receiver=0x3456789a;
     input.flags=4|CELL_NOISY|CELL_DENSE|CELL_REPAIR;
+    input.anchor=4;
     input.lights.id=uint4(0,LG_MAX_LIGHTS-1,41,999);
     input.lights.weight=float4(-1,1,2.5,200000.);
     LightPacket packet=encodePacket(input,641u*359u-1u);
     LightCell decoded=decodePacket(packet);
     r[127]=sizeof(LightPacket)==48 && packet.pixel==641u*359u-1u &&
         all(decoded.p==input.p) && decoded.receiver==input.receiver && decoded.normal==input.normal;
-    r[128]=all(decoded.lights.id==input.lights.id) && decoded.flags==input.flags;
+    r[128]=all(decoded.lights.id==input.lights.id) && decoded.flags==input.flags && decoded.anchor==4;
     r[129]=all(decoded.lights.weight==input.lights.weight);
+    samplingContracts(r+130);
 }

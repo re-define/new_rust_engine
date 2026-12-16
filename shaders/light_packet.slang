@@ -11,7 +11,7 @@ static const uint CELL_NOISY=128u;
 
 struct LightCell {
     float3 p;
-    uint normal, receiver, flags;
+    uint normal, receiver, flags, anchor, support;
     SelectedLights lights;
 };
 
@@ -32,6 +32,7 @@ LightPacket encodePacket(LightCell c,uint pixel) {
     a.receiver=c.receiver;
     a.ids=c.lights.id.xz|(c.lights.id.yw<<12);
     a.ids.x|=c.flags<<24;
+    a.ids.y|=c.anchor<<24;
     a.weight=c.lights.weight;
     return a;
 }
@@ -41,7 +42,13 @@ LightCell decodePacket(LightPacket a) {
     c.normal=a.normal;
     c.receiver=a.receiver;
     c.flags=a.ids.x>>24;
+    c.anchor=a.ids.y>>24;
+    c.support=0;
     c.lights.id=uint4(a.ids.x,a.ids.x>>12,a.ids.y,a.ids.y>>12)&4095u;
     c.lights.weight=a.weight;
     return c;
+}
+
+LightPacket* lightPackets(uint64_t address,uint2 size) {
+    return (LightPacket*)(address+uint64_t(size.x)*size.y*4);
 }

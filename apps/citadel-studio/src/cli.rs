@@ -15,6 +15,7 @@ pub(super) const HELP: &str =
   [--hour <0..24>]                       lock the sky clock in runtime modes
   [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|mega-full|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
   [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
+  [--restir off|di|gi|reflection|all]      comma-separated independent reuse paths
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -222,6 +223,33 @@ impl Options {
                                     "off" => LightGuideMode::Off,
                                     _ => bail!("--light-guide expects screen|world|off"),
                                 }
+                        }
+                        "--restir" => {
+                            let channels = value::<String>(&mut args, &flag)?;
+                            let mut mode = engine_render_core::ResamplingOptions::default();
+                            match channels.as_str() {
+                                "off" => {}
+                                "all" => {
+                                    mode = engine_render_core::ResamplingOptions {
+                                        direct: true,
+                                        indirect: true,
+                                        reflection: true,
+                                    }
+                                }
+                                _ => {
+                                    for channel in channels.split(',') {
+                                        match channel {
+                                            "di" => mode.direct = true,
+                                            "gi" => mode.indirect = true,
+                                            "reflection" => mode.reflection = true,
+                                            _ => bail!(
+                                                "--restir expects off, all, or a list of di,gi,reflection"
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                            opts.render.restir = mode;
                         }
                         "--direct" => {
                             opts.render.direct = match value::<String>(&mut args, &flag)?.as_str() {
@@ -679,6 +707,20 @@ mod tests {
     }
 
     #[test]
+    fn importance_reuse_is_opt_in_per_signal() -> Result<()> {
+        let default = parse("")?.render;
+        assert_eq!(default.restir, Default::default());
+        let pair = parse("--restir di,reflection")?.render;
+        assert!(pair.restir.direct && pair.restir.reflection && !pair.restir.indirect);
+        assert_eq!(pair.denoise, default.denoise);
+        assert_eq!(
+            parse("--restir all")?.render.restir,
+            parse("--restir di,gi,reflection")?.render.restir
+        );
+        assert!(parse("--restir gi,bogus").is_err());
+        Ok(())
+    }
+    #[test]
     fn selects_backends_independently() -> Result<()> {
         let defaults = parse("")?.render;
         assert_eq!(defaults.direct, DirectMode::Mega);
@@ -726,6 +768,7 @@ mod tests {
                 local_shadows: LocalShadows::Auto,
                 direct: DirectMode::Clustered,
                 light_guide: Default::default(),
+                restir: Default::default(),
                 reconstruction: Default::default(),
                 indirect: IndirectMode::Ibl,
                 pcg: PcgMode::Off,

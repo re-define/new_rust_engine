@@ -4,6 +4,8 @@
 
 | 记录 | 用途 |
 | --- | --- |
+| [霓虹地砖](neon-floor.csv) | [固定镜头跳变](../stationary-lighting.md)的 4 个测区，包含 224 帧的逐像素统计和超过 8 个色阶的反转次数 |
+| [公共采样与复用](sampling.csv) | [三路采样开关](../sampling.md)的七组 1200 帧对照。统计候选、获选、执行时间和显存，空白代表任务未执行 |
 | [局部灯可见性](light-guide.csv) | [世界空间灯光引导](../direct-lighting.md#为什么再试一层世界可见性)中固定容量哈希表、遮挡恢复和像素闪烁计数 |
 | [图像重建](reconstruction.csv) | [DLSS、DLAA 和 RR](../reconstruction.md) 与默认 TAA 的双向整帧计时、GPU 分项和闪烁对照 |
 | [间接光与探针](indirect-lighting.csv) | [从屏幕探针到世界光照缓存](../world-cache.md)中的 13 组 GPU 分项、哈希读写和闪烁计数。空格表示当时未采集 |
