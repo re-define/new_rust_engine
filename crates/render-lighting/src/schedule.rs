@@ -168,7 +168,13 @@ pub fn add_direct_systems(g: &mut RenderSystemGraph) {
                 "SkySH",
                 "TLAS",
             ])
-            .writes(&["Direct", "Indirect", "SkySpecular", "StochasticDirect"]),
+            .writes(&[
+                "Direct",
+                "DiffuseExitance",
+                "Indirect",
+                "SkySpecular",
+                "StochasticDirect",
+            ]),
         DirectLighting::Shade,
     );
     g.add(
@@ -215,7 +221,7 @@ fn world_cache(g: &mut RenderSystemGraph) {
                 "TLAS",
                 "Materials",
                 "GBuffer",
-                "Direct",
+                "DiffuseExitance",
                 "Visibility",
                 "MotionVectors",
             ])
@@ -342,7 +348,7 @@ fn radiance_cache(g: &mut RenderSystemGraph) {
                 "GBuffer",
                 "Visibility",
                 "MotionVectors",
-                "Direct",
+                "DiffuseExitance",
                 "CloudDensity",
                 "SkySH",
             ])
@@ -396,7 +402,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
                 "LightBuffer",
                 "GBuffer",
                 "MotionVectors",
-                "Direct",
+                "DiffuseExitance",
                 "Visibility",
             ])
             .writes(&["GiFirstHit", "GiBounceQueue"]),
@@ -416,7 +422,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
                 "LightBuffer",
                 "GBuffer",
                 "MotionVectors",
-                "Direct",
+                "DiffuseExitance",
                 "Visibility",
             ])
             .writes(&["GiRayLights"]),

@@ -355,6 +355,19 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
         stats.world_cache, stats.directional, stats.probe_coverage
     );
     assert_eq!(rays, screen + surface + shaded + far + sky);
+    let [
+        screen_hits,
+        first,
+        resumed,
+        projected,
+        bounces,
+        hw_bounces,
+        _,
+        _,
+    ] = stats.gi_traversal;
+    assert_eq!(rays, screen_hits + first);
+    assert_eq!(screen, screen_hits + projected);
+    assert!(resumed <= first && projected <= first && hw_bounces <= bounces);
     let probes = main + adaptive;
     assert_eq!(rays + stats.gi_saved_rays, 64 * probes);
     assert!((16 * probes..=64 * probes).contains(&rays));

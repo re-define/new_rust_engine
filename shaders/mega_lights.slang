@@ -197,7 +197,7 @@ void cs_generate(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
         LightCell c=generateCell(cam,s,px,coord);
         if((c.flags&CELL_COUNT)!=0) {
             if(repair)c.flags|=CELL_REPAIR;
-            index=appendJob64((uint*)pc.queue);
+            index=appendJob64((uint*)pc.work);
             lightPackets(pc.packets,size)[index]=encodePacket(c,pixel);
             if(pc.stageOutput!=0 && (c.flags&CELL_RANDOM)!=0)
                 ((uint*)pc.stageOutput)[index]=c.support;
@@ -219,7 +219,7 @@ void cs_generate(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
 [numthreads(64,1,1)]
 void cs_visibility(uint3 tid:SV_DispatchThreadID) {
     uint index=linearThread64(tid);
-    if(index>=((uint*)pc.queue)[3])return;
+    if(index>=((uint*)pc.work)[3])return;
     GpuCamera cam=*(GpuCamera*)pc.camera_bda;
     uint2 size=cam.screen_and_counts.xy;
     LightPacket* packets=lightPackets(pc.packets,size);
@@ -236,8 +236,7 @@ void cs_visibility(uint3 tid:SV_DispatchThreadID) {
 // Evaluate the material at the actual output pixel. Sharing a light ID
 // and its visibility never copies a neighboring pixel's BRDF or color.
 struct LocalLighting {
-    float3 exact;
-    LightResponse noisy;
+    LightResponse exact,noisy;
     float confidence;
     float2 possible;
     bool sampled,randomSelection;
@@ -256,7 +255,10 @@ void accumulateLocal(inout LocalLighting sum,GpuCamera cam,DirectReceiver s,
     if(sampled) {
         sum.noisy.diffuse+=weight*v.diffuse;
         sum.noisy.specular+=weight*v.specular;
-    }else sum.exact+=weight*combined(v);
+    }else {
+        sum.exact.diffuse+=weight*v.diffuse;
+        sum.exact.specular+=weight*v.specular;
+    }
 }
 
 LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {

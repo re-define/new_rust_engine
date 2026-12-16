@@ -46,7 +46,7 @@ void cs_mark(uint3 id:SV_DispatchThreadID) {
         float rough,alpha;
         bool foliage;
         if(!reconstructWorldPosFromVis64(cam,pc.vis,px,size,position) ||
-            !unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),n,rough,foliage,alpha))return;
+            !unpackGbufNormal(gTextures[pc.gbuf>>16].Load(int3(px,0)),n,rough,foliage,alpha))return;
         direction=reflect(normalize(position),n);
     }
     RcRegion region;

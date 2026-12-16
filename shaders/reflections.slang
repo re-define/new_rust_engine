@@ -118,8 +118,12 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
     float3 start=offsetSurface(p,n,dir);
     float4 origin=mul(cam.view_proj,float4(start,1));
     if(origin.w<0.12 || origin.w>95) return hit;
-    float cone;
-    float3 ssr=trace(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(pc.width,pc.height),cone);
+    float cone=0;
+    float3 ssr=0;
+#ifdef USE_RAY_QUERY
+    if((cam.camera_flags&CAMERA_FLAG_HARDWARE_TRACE)==0)
+#endif
+        ssr=trace(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(pc.width,pc.height),cone);
     float extent=lerp(94.0,18.0,saturate(rough*rough*4.0));
     if(ssr.z>0) {
         float3 q;
@@ -170,6 +174,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
                 uint2 px;
                 float2 uv;
                 onScreen=visibleProjection(cam,pc.visibility,pc.normal,point,dir,px,uv);
+                if(onScreen)onScreen=matchesRayMaterial(pc.bindings,ray,surfaceKey(cam,px)&1023u);
                 if(onScreen) {
                     // A change of visibility provider must not change the
                     // reconstruction footprint on the same hit.

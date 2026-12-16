@@ -67,9 +67,13 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     float3 direct;
     float3 origin=ray.origin;
     float3 dir=ray.direction;
+    uint64_t feedback=viewFeedback(cam);
     bool screen=screenRay(cam,origin,dir,RC_EXTENT,target,direct);
+    if(continuation)incrementCounter(feedback,FB_GI_BOUNCES);
+    else accumulateCounter(feedback,FB_GI_SCREEN_FIRST,uint(screen));
     if(!screen) {
 #ifdef USE_RAY_QUERY
+        incrementCounter(feedback,continuation?FB_GI_HW_BOUNCE:FB_GI_HW_FIRST);
         RcRegion region=(RcRegion)0;
         bool farField=ray.hasFar && rcRegion(cam,ray.point,region);
         float limit=farField?max(6.0,2*rcMinimum(region.level)):RC_EXTENT;
@@ -84,9 +88,11 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
                 float4 air=secondaryAir(cam,ray.point,ray.point+dir*far.distance);
                 return air.rgb*far.hitWeight+far.radiance*air.a;
             }
+            incrementCounter(feedback,FB_GI_HW_RESUME);
             found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,limit,RC_EXTENT,hit);
         }
         if(!found || !decodeHit(cam,hit,origin,dir,target,screen,direct))return 0;
+        if(!continuation && screen)incrementCounter(feedback,FB_GI_HW_REPROJECT);
 #else
         return 0;
 #endif

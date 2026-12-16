@@ -8,6 +8,33 @@ pub struct ComputeBuffer {
     pub address: u64,
     pub fresh: bool,
 }
+/// Scene-linear reflected diffuse light plus emission (RGB9E5 per pixel).
+/// Never contains camera-facing highlights, ambient or indirect light. Only
+/// published when a secondary lighting consumer requests screen hit shading.
+#[derive(Clone, Copy)]
+pub struct DiffuseExitance(pub ComputeBuffer);
+
+impl crate::RenderBlackboard {
+    pub fn read_exitance(
+        &self,
+        buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    ) -> anyhow::Result<u64> {
+        let signal = self.get_custom::<DiffuseExitance>().ok_or_else(|| {
+            anyhow::anyhow!("lighting provider must publish the requested diffuse exitance")
+        })?;
+        buffers.push((signal.0.id, RdgBufferUsage::ComputeStorageRead));
+        Ok(signal.0.address)
+    }
+
+    /// Shared by primary and secondary surface loaders.
+    pub fn gbuffer_slots(&self, graph: &GpuSystemGraph) -> u32 {
+        let albedo = graph.image_info(self.gbuf_albedo).sampled_slot;
+        let normal = graph.image_info(self.gbuf_normal).sampled_slot;
+        debug_assert!(albedo <= 0xffff && normal <= 0xffff);
+        albedo | (normal << 16)
+    }
+}
+
 /// RGB9E5 environment specular at the receiver. Kept out of the diffuse filter.
 #[derive(Clone, Copy)]
 pub struct SkySpecular(pub ComputeBuffer);

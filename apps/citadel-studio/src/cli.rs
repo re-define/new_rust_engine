@@ -14,7 +14,7 @@ pub(super) const HELP: &str =
   [--clouds scene|clear|overcast] [--fog scene|off]
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|mega-full|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|hardware|screen] [--direct mega|mega-full|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
   [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|directional|off] [--reflection-cache shared|request|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--restir off|di|gi|reflection|all]      comma-separated independent reuse paths
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
@@ -194,7 +194,8 @@ impl Options {
                                 "auto" => SecondaryRays::Auto,
                                 "screen" => SecondaryRays::Screen,
                                 "mega" => SecondaryRays::Mega,
-                                _ => bail!("--rays expects auto|mega|screen"),
+                                "hardware" => SecondaryRays::Hardware,
+                                _ => bail!("--rays expects auto|mega|hardware|screen"),
                             }
                         }
                         "--local-shadows" => {
@@ -741,6 +742,10 @@ mod tests {
             DirectMode::MegaFull
         );
         assert_eq!(defaults.indirect, IndirectMode::Gi12);
+        assert_eq!(
+            parse("--rays hardware")?.render.rays,
+            SecondaryRays::Hardware
+        );
         assert_eq!(defaults.reflections, SurfaceMode::Hybrid);
         assert_eq!(defaults.transmission, SurfaceMode::Hybrid);
         assert_eq!(defaults.clouds, CloudMode::Clear);

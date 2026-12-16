@@ -60,11 +60,6 @@ struct Boundary {
 static const float INTERFACE_EPS=0.00035;
 static const float SEARCH_RANGE=96.0;
 
-bool sameMaterial(RayHit h,uint slot) {
-    return h.instance<*(uint*)pc.bindings &&
-        ((RayBinding*)pc.bindings)[h.instance+1].material==slot;
-}
-
 // Recover the actual ray instance at the entry. Raster IDs, draw indices,
 // material slots and acceleration structure instance indices are independent.
 bool findEntry(GpuCamera cam,float3 dir,inout Boundary entry) {
@@ -72,7 +67,7 @@ bool findEntry(GpuCamera cam,float3 dir,inout Boundary entry) {
     float3 origin=entry.p-dir*band;
     RayHit h;
     if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,0,band*2,h)
-       || !sameMaterial(h,entry.material)) return false;
+       || !matchesRayMaterial(pc.bindings,h,entry.material)) return false;
     entry.p=origin+dir*h.t;
     entry.instance=h.instance;
     entry.front=h.front;
@@ -170,7 +165,7 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
             if(visibleProjection(cam,pc.visibility,pc.normal,p,dir,px,uv)) {
                 value=gTextures[pc.lighting].Load(int3(px,0)).rgb;
                 uint slot=surfaceKey(cam,px)&1023u;
-                if(sameMaterial(hit,slot) && !clearMedium(surfaceMaterial(cam,slot))) return light+weight*value;
+                if(matchesRayMaterial(pc.bindings,hit,slot) && !clearMedium(surfaceMaterial(cam,slot))) return light+weight*value;
             }
             SurfaceData s;
             if(!hitSurface(cam,pc.bindings,hit,p,dir,max(1.0/pc.height,0.15*rough*rough),s)) return light;
@@ -194,6 +189,12 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
     float3 start;
     entry.instance=0xffffffffu;
     if(!traverseMedium(cam,entry,surfaceMaterial(cam,entry.material),dir,start,weight)) return 0;
+#ifdef USE_RAY_QUERY
+    // Do not fabricate a depth-buffer hit if strict hardware mode could
+    // not resolve a ray interface (for example, outside the TLAS range).
+    if((cam.camera_flags&CAMERA_FLAG_HARDWARE_TRACE)!=0)
+        return weight*sampleSkyPrefilter(pc.sky,dir,rough);
+#endif
     return weight*background(cam,start,dir,rough);
 }
 

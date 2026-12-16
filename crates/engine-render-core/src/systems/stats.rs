@@ -23,6 +23,9 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
         .try_into()
         .unwrap();
     st.radiance_merged = gpu_fb.raw[feedback::CACHE_MERGED];
+    st.gi_traversal = gpu_fb.raw[feedback::GI_SCREEN_FIRST..=feedback::WC_HW_RAYS]
+        .try_into()
+        .unwrap();
     st.gi_saved_rays = gpu_fb.raw[feedback::GI_SAVED_RAYS];
     st.world_cache = gpu_fb.raw[feedback::WC_QUERIES..=feedback::GI_RAYS]
         .try_into()

@@ -600,6 +600,9 @@ impl GpuSceneCache {
         if camera_cut {
             camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT;
         }
+        if config.options.rays == crate::SecondaryRays::Hardware {
+            camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_HARDWARE_TRACE;
+        }
         if config.shadows_enabled() {
             camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_SUN_SHADOW;
         }

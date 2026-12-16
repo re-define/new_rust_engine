@@ -35,9 +35,8 @@ struct WorldUpdate {
     tlas: u64,
     bindings: u64,
     feedback: u64,
-    direct: u32,
-    normal: u32,
-    albedo: u32,
+    exitance: u64,
+    gbuf: u32,
     motion: u32,
     paths: u32,
     phases: u32,
@@ -79,9 +78,8 @@ fn prepare(
         tlas: scene.rays.surface(),
         bindings: scene.rays.bindings,
         feedback: f.feedback_buf.device_address,
-        direct: rdg.image_info(bb.raw_direct).sampled_slot,
-        normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
-        albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
+        exitance: 0,
+        gbuf: bb.gbuffer_slots(rdg),
         motion: rdg.image_info(bb.motion_vectors).sampled_slot,
         paths,
         phases,
@@ -116,7 +114,7 @@ impl RenderSystem for LightingCache {
             cache,
             vertices,
             sums,
-            push,
+            mut push,
         } = if matches!(self, Prepare) {
             prepare(env, rdg, bb)?
         } else {
@@ -154,6 +152,7 @@ impl RenderSystem for LightingCache {
                 ("RetireWorldCache", p.wc_retire, rows)
             }
             Trace => {
+                push.exitance = bb.read_exitance(&mut buffers)?;
                 buffers.push((vertices.id, Write));
                 for b in [&t.vis64_buf, &t.surface_buf] {
                     buffers.push((rdg.track_buffer(b.handle), Read));
@@ -161,12 +160,7 @@ impl RenderSystem for LightingCache {
                 if !ray {
                     buffers.push((rdg.track_buffer(scene.material_table_buf.handle), Read));
                 }
-                for i in [
-                    bb.raw_direct,
-                    bb.gbuf_normal,
-                    bb.gbuf_albedo,
-                    bb.motion_vectors,
-                ] {
+                for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
                     images.push(Image::all(i, RdgUsage::ShaderSampledRead));
                 }
                 (

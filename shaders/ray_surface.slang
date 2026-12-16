@@ -9,6 +9,13 @@ struct RayHit {
     float3x3 objectToWorld, normalToWorld;
 };
 
+// Depth alone is ambiguous where two materials meet or a thin layer
+// lies close to a wall. Verify the raster material before reusing lighting.
+bool matchesRayMaterial(uint64_t table,RayHit hit,uint rasterSlot) {
+    if(hit.instance>=*(uint*)table)return false;
+    return ((RayBinding*)table)[hit.instance+1].material==rasterSlot;
+}
+
 bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float minimum, float extent, out RayHit hit) {
     hit = (RayHit)0;
     RayDesc ray = {origin,minimum,dir,extent};

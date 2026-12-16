@@ -270,8 +270,9 @@ float2 directOffset(float2 seed,uint k,uint count) {
     float radius=8*sqrt((float(k)+seed.y)/count);
     return float2(cos(angle),sin(angle))*radius;
 }
-float3 spatialResolve(GpuCamera cam,uint2 px,DirectRecord c,float limit) {
+float3 spatialResolve(GpuCamera cam,uint2 px,DirectRecord c,float limit,out float3 diffuseResult) {
     float3 d=unpackRadiance(c.color.x),s=unpackRadiance(c.color.y);
+    diffuseResult=d;
     float2 dm=readMoments(c.moments.x),sm=readMoments(c.moments.y);
     float2 cold=saturate(1-(unpackPair(c.ages)-1)/min(2.0,limit-1));
     float2 mean=float2(dm.x,sm.x);
@@ -310,7 +311,8 @@ float3 spatialResolve(GpuCamera cam,uint2 px,DirectRecord c,float limit) {
         if(specular && abs(float(other.support>>24)/255-rough)<0.08)
             filterDirectTap(b,unpackRadiance(other.color.y),w*saturate(1-angle/lobe),sigma.y,cold.y);
     }
-    return a.energy/a.weight+b.energy/b.weight;
+    diffuseResult=a.energy/a.weight;
+    return diffuseResult+b.energy/b.weight;
 }
 
 [shader("compute")]
@@ -323,9 +325,15 @@ void cs_direct_spatial(uint3 id:SV_DispatchThreadID) {
     DirectRecord record=((DirectRecord*)pc.current)[i];
     if(record.receiver.x==0)return;
     DirectSignal raw=((DirectSignal*)pc.source)[i];
+    float3 diffuse=unpackRadiance(record.color.x);
     float3 filtered;
-    if(visibilityOnly(raw))filtered=unpackRadiance(record.color.x)+unpackRadiance(record.color.y);
-    else filtered=spatialResolve(cam,px,record,maxDirectFrames(raw));
+    if(visibilityOnly(raw))filtered=diffuse+unpackRadiance(record.color.y);
+    else filtered=spatialResolve(cam,px,record,maxDirectFrames(raw),diffuse);
+    if(pc.exitance!=0) {
+        uint* dst=(uint*)pc.exitance;
+        float3 exact=max(0,unpackRadiance(dst[i])-unpackRadiance(raw.diffuse));
+        dst[i]=packRadiance(exact+diffuse);
+    }
     float3 before=unpackRadiance(raw.diffuse)+unpackRadiance(raw.specular);
     // Apply a delta only. Sun, analytic lights and emissive surfaces
     // never enter either of the two filters.

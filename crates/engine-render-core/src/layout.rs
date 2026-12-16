@@ -56,6 +56,7 @@ pub mod draw_flags {
         "";
         CAMERA_FLAG_RESET_HISTORY: u32 = 1;
         CAMERA_FLAG_CAMERA_CUT: u32 = 1<<3;
+        CAMERA_FLAG_HARDWARE_TRACE: u32 = 1<<4;
         CAMERA_FLAG_SUN_SHADOW:u32=1<<1;
         CAMERA_FLAG_LOCAL_SHADOW:u32=1<<2;
         WORLD_LIGHT_XZ:u32=48;
@@ -265,7 +266,16 @@ pub mod feedback {
         RESAMPLE_DIRECT: usize = 80;
         RESAMPLE_GI: usize = 84;
         RESAMPLE_REFLECTION: usize = 88;
+        GI_SCREEN_FIRST: usize = 92;
+        GI_HW_FIRST: usize = 93;
+        GI_HW_RESUME: usize = 94;
+        GI_HW_REPROJECT: usize = 95;
+        GI_BOUNCES: usize = 96;
+        GI_HW_BOUNCE: usize = 97;
+        WC_SCREEN_FIRST: usize = 98;
+        WC_HW_RAYS: usize = 99;
     }
-    pub const WORD_COUNT: usize = 92;
-    const _: () = assert!(RESAMPLE_REFLECTION + 4 == WORD_COUNT);
+    pub const WORD_COUNT: usize = WC_HW_RAYS + 1;
+    const _: () =
+        assert!(RESAMPLE_REFLECTION + 4 == GI_SCREEN_FIRST && GI_SCREEN_FIRST + 8 == WORD_COUNT);
 }

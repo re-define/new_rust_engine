@@ -1,6 +1,7 @@
 struct RcPush {
     uint64_t camera, data, work, probes, cache, feedback, vis, tlas, bindings, skySh;
-    uint direct,normal,albedo,motion,probeCount,pad;
+    uint64_t exitance;
+    uint gbuf,motion,probeCount,pad;
 };
 [[vk::push_constant]] ConstantBuffer<RcPush> pc;
 

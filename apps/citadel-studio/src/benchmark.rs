@@ -178,6 +178,7 @@ pub(super) fn run_benchmark(
     let mut peak_radiance_pages = [0u32; 2];
     let mut radiance_pages = [0u64; 4];
     let mut probe_directions = [0u64; 6];
+    let mut gi_traversal = [0u64; 8];
     let mut probe_recovery = [0u64; 2];
     let mut probe_coverage = [0u64; 3];
     let mut radiance = [0u64; 6];
@@ -263,6 +264,9 @@ pub(super) fn run_benchmark(
             *peak = (*peak).max(*count);
         }
         for (sum, count) in radiance_pages.iter_mut().zip(gs.radiance_pages) {
+            *sum += u64::from(count);
+        }
+        for (sum, count) in gi_traversal.iter_mut().zip(gs.gi_traversal) {
             *sum += u64::from(count);
         }
         for (sum, count) in probe_directions.iter_mut().zip(gs.probe_directions) {
@@ -870,6 +874,21 @@ pub(super) fn run_benchmark(
         println!(
             "World light guide queries={query:.1}/f hits={found:.1} ({:.2}%) extended={extra:.1} conflicts={conflicts:.1}",
             100. * found / query
+        );
+    }
+    if gi_traversal.iter().any(|&v| v > 0) {
+        let [
+            screen,
+            first,
+            resume,
+            reproject,
+            bounce,
+            hw_bounce,
+            world_screen,
+            world_hw,
+        ] = gi_traversal.map(|v| v as f64 / n);
+        println!(
+            "GI traversal      screen_hit={screen:.1} hardware={first:.1} resume={resume:.1} reproject={reproject:.1} bounce={bounce:.1} hardware_bounce={hw_bounce:.1} world_screen={world_screen:.1} world_hardware={world_hw:.1}"
         );
     }
     if world_cache[15] != 0 || world_cache[0] != 0 {

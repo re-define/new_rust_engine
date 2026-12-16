@@ -30,10 +30,9 @@ struct GiPush {
     history_src: u64,
     history_dst: u64,
     bindings: u64,
-    direct: u32,
+    exitance: u64,
     indirect: u32,
-    normal: u32,
-    albedo: u32,
+    gbuf: u32,
     noise: u32,
     history: u32,
     motion: u32,
@@ -133,6 +132,7 @@ impl RenderSystem for Gi12 {
         if r.config.options.indirect == IndirectMode::Gi12 {
             if matches!(self, Self::Trace | Self::Bounce) {
                 r.surface_queries();
+                r.diffuse_exitance();
             }
             if matches!(self, Self::Trace | Self::Schedule | Self::Resolve) {
                 r.lighting_cache(r.config.options.radiance_cache);
@@ -204,10 +204,9 @@ impl RenderSystem for Gi12 {
             bindings: scene.rays.bindings,
             history_src: 0,
             history_dst: 0,
-            direct: rdg.image_info(bb.raw_direct).sampled_slot,
+            exitance: 0,
             indirect: rdg.image_info(bb.raw_indirect).storage_slot,
-            normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
-            albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
+            gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             noise: scene.lighting_luts.blue_noise,
             history: match self {
@@ -291,7 +290,7 @@ impl RenderSystem for Gi12 {
                 pc.scratch = bounces.address;
                 pc.step_size = u32::from(matches!(self, Bounce));
                 env.read_clouds(bb, &mut images);
-                images.push(Image::all(bb.raw_direct, Usage::ShaderSampledRead));
+                pc.exitance = bb.read_exitance(&mut buffers)?;
                 if let Some(c) = cache {
                     buffers.push((c.id, Read));
                 }

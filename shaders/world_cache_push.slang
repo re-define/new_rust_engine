@@ -1,6 +1,7 @@
 struct WorldUpdate {
     uint64_t camera, cache, vertices, sums, vis, tlas, bindings, feedback;
-    uint direct, normal, albedo, motion;
+    uint64_t exitance;
+    uint gbuf, motion;
     uint paths, phases;
 };
 [[vk::push_constant]] ConstantBuffer<WorldUpdate> pc;

@@ -96,6 +96,10 @@ pub struct GpuStreamStats {
     pub radiance_merged: u32,
     /// Backfacing first-bounce strata omitted after subdivision.
     pub gi_saved_rays: u32,
+    /// Screen-first hits, primary hardware queries, resumed queries, hits
+    /// reusing a screen texel, diffuse bounces, hardware bounces, and the
+    /// separate World Cache screen-hit and hardware path segment counts.
+    pub gi_traversal: [u32; 8],
     /// Surface cache hash queries, insert work and final gather source counts.
     /// Field order follows feedback::WC_QUERIES through feedback::GI_RAYS.
     pub world_cache: [u32; 16],

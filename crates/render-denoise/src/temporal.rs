@@ -3,7 +3,7 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    ComputeBuffer, DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph,
+    ComputeBuffer, DenoiseMode, DiffuseExitance, FilteredShadow, GpuCommand, GpuSystemGraph,
     RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
     RenderBlackboard, RenderConfig, RenderContext, RenderRequests, RenderSystem, SpecularSignal,
     StochasticDirect, SurfaceMode,
@@ -19,6 +19,7 @@ struct Push {
     source: u64,
     visibility: [u64; 2],
     paths: [u64; 2],
+    exitance: u64,
     motion: u32,
     normal: u32,
     image: u32,
@@ -26,7 +27,7 @@ struct Push {
     sample_stride: u32,
     _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 96);
+const _: () = assert!(std::mem::size_of::<Push>() == 104);
 
 #[derive(Clone, Copy)]
 pub enum Temporal {
@@ -156,6 +157,7 @@ impl RenderSystem for Temporal {
             source,
             visibility,
             paths,
+            exitance: 0,
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             image,
@@ -210,8 +212,10 @@ impl RenderSystem for SpatialDirect {
         };
         let scene = env.gpu_scene;
         let t = &scene.targets;
+        let exitance = bb.get_custom::<DiffuseExitance>();
         let pc = Push {
             camera: env.frame_buffers().camera_buf.device_address,
+            exitance: exitance.map_or(0, |s| s.0.address),
             vis: t.vis64_buf.device_address,
             source: samples.address,
             current: record.address,
@@ -220,15 +224,19 @@ impl RenderSystem for SpatialDirect {
             ..Push::zeroed()
         };
         let visibility = rdg.track_buffer(t.vis64_buf.handle);
+        let mut buffers = vec![
+            (record.id, Buffer::ComputeStorageRead),
+            (samples.id, Buffer::ComputeStorageRead),
+            (visibility, Buffer::ComputeStorageRead),
+        ];
+        if let Some(s) = exitance {
+            buffers.push((s.0.id, Buffer::ComputeStorageReadWrite));
+        }
         rdg.add_system(
             "SpatialDirect",
             RdgQueue::Graphics,
             vec![Image::all(bb.raw_direct, Access::ComputeStorageReadWrite)],
-            vec![
-                (record.id, Buffer::ComputeStorageRead),
-                (samples.id, Buffer::ComputeStorageRead),
-                (visibility, Buffer::ComputeStorageRead),
-            ],
+            buffers,
             GpuCommand::compute(
                 scene.pipelines.spatial_direct,
                 &pc,

@@ -1,6 +1,6 @@
 struct Surface {
     float3 p, n, ng, diffuse, emission;
-    uint revision;
+    uint material,revision;
     float diffuseScale;
     bool moving;
 };
@@ -10,12 +10,13 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
     if (!reconstructWorldPosFromVis64(cam,pc.vis,px,cam.screen_and_counts.xy,s.p)) return false;
     float rough, alpha, metal;
     bool foliage;
-    if (!unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),s.n,rough,foliage,alpha)) return false;
+    if (!unpackGbufNormal(gTextures[pc.gbuf>>16].Load(int3(px,0)),s.n,rough,foliage,alpha)) return false;
     uint shading;
     float3 color;
-    unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(px,0)),color,shading,metal);
+    unpackGbufAlbedo(gTextures[pc.gbuf&65535u].Load(int3(px,0)),color,shading,metal);
     s.ng = s.n;
-    GpuMaterial m=surfaceMaterial(cam,surfaceKey(cam,px));
+    s.material=surfaceKey(cam,px)&1023u;
+    GpuMaterial m=surfaceMaterial(cam,s.material);
     s.revision=m.revision;
     if (shading != SHADING_EMITTER) {
         Lobes l=lobes(m,0);
@@ -43,11 +44,8 @@ SurfaceRecord describe(GpuCamera cam,Surface s) {
 
 // A screen hit must both cross a visible depth and end on the ray.
 // Reprojection after a hardware hit uses the same surface tests.
-float3 screenDirect(Surface s,uint2 px) {
-    if(any(s.emission>0))return s.emission;
-    float3 lit=gTextures[pc.direct].Load(int3(px,0)).rgb;
-    // A camera-facing highlight on a mirror is not diffuse exitance.
-    return lit*smoothstep(0.0,0.12,s.diffuseScale);
+float3 screenDirect(GpuCamera cam,uint2 px) {
+    return unpackRadiance(((uint*)pc.exitance)[px.y*cam.screen_and_counts.x+px.x]);
 }
 bool screenSurface(GpuCamera cam,float3 p,float3 dir,out Surface s,out float3 light) {
     s=(Surface)0;
@@ -58,7 +56,7 @@ bool screenSurface(GpuCamera cam,float3 p,float3 dir,out Surface s,out float3 li
     float3 error=p-s.p;
     if(dot(error,error)>tolerance*tolerance || abs(dot(error,s.n))>0.6*tolerance)return false;
     s.moving=movingReceiver(cam,s.p,px,gTextures[pc.motion].Load(int3(px,0)));
-    light=screenDirect(s,px);
+    light=screenDirect(cam,px);
     return true;
 }
 bool crossesDepth(uint2 size,float4 h,out bool behind) {
@@ -73,6 +71,9 @@ bool crossesDepth(uint2 size,float4 h,out bool behind) {
 bool screenRay(GpuCamera cam,float3 origin,float3 dir,float extent,out Surface s,out float3 light) {
     s=(Surface)0;
     light=0;
+#ifdef USE_RAY_QUERY
+    if((cam.camera_flags&CAMERA_FLAG_HARDWARE_TRACE)!=0)return false;
+#endif
     float4 h=mul(cam.view_proj,float4(origin,1));
     if(h.w<=0 || any(abs(h.xy)>h.w))return false;
     float4 delta=mul(cam.view_proj,float4(dir,0));
@@ -101,7 +102,8 @@ bool decodeHit(GpuCamera cam,RayHit hit,float3 origin,float3 dir,
                out Surface s,out bool screen,out float3 light) {
     float3 p=origin+dir*hit.t;
     screen=screenSurface(cam,p,dir,s,light);
-    if(screen)return true;
+    if(screen && matchesRayMaterial(pc.bindings,hit,s.material))return true;
+    screen=false;
     SurfaceData surface;
     if(!hitSurface(cam,pc.bindings,hit,p,dir,0.07,surface))return false;
     s=(Surface)0;
@@ -110,25 +112,10 @@ bool decodeHit(GpuCamera cam,RayHit hit,float3 origin,float3 dir,
     s.ng=surface.ng;
     s.diffuse=diffuseResponse(surface);
     s.emission=surface.emission;
+    s.material=surface.material;
     s.revision=((GpuMaterial*)cam.cull_materials_bda)[surface.material].revision;
     RayBinding row=((RayBinding*)pc.bindings)[hit.instance+1];
     s.moving=(*(RayGeometry*)row.batch).dynamicNormals!=0;
     return true;
 }
 #endif
-
-// Query visibility separately from lighting. A valid screen-space hit can
-// avoid a TLAS traversal. An off-screen hit may avoid shading via a cache.
-bool querySurface(GpuCamera cam,Surface from,float3 dir,float extent,
-                  out Surface s,out bool screen,out float3 light) {
-    float3 origin=offsetSurface(from.p,from.ng,dir);
-    screen=screenRay(cam,origin,dir,extent,s,light);
-    if(screen)return true;
-#ifdef USE_RAY_QUERY
-    RayHit hit;
-    if(!closestSurface(cam,pc.bindings,pc.tlas,origin,dir,extent,hit))return false;
-    return decodeHit(cam,hit,origin,dir,s,screen,light);
-#else
-    return false;
-#endif
-}

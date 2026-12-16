@@ -674,6 +674,15 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
     panel(&mut e, &cam, mat.id, 3., 2.)?;
     e.render_config.capture_graph = true;
     for (opts, surface, far) in [
+        (
+            RenderOptions {
+                indirect: IndirectMode::Gi12,
+                rays: SecondaryRays::Hardware,
+                ..base
+            },
+            true,
+            true,
+        ),
         (base, true, true),
         (
             RenderOptions {
@@ -744,9 +753,42 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         assert_eq!(ran("PublishWorldCache"), surface, "{opts:?}");
         assert_eq!(ran("RadianceMark"), far, "{opts:?}");
         assert_eq!(ran("RadianceTrace"), far, "{opts:?}");
-        assert_eq!(ran("Gi12TraceProbes"), opts.indirect == IndirectMode::Gi12);
+        let gather = opts.indirect == IndirectMode::Gi12;
+        assert_eq!(ran("Gi12TraceProbes"), gather);
+        let produced = graph
+            .gpu
+            .nodes
+            .iter()
+            .any(|n| !n.skipped && n.writes.iter().any(|s| s.starts_with("DiffuseExitance ")));
+        assert_eq!(produced, surface || far || gather);
+        for node in graph.gpu.nodes.iter().filter(|p| {
+            !p.skipped
+                && matches!(
+                    p.name.as_str(),
+                    "TraceWorldCache" | "RadianceTrace" | "Gi12TraceProbes" | "GiTraceBounces"
+                )
+        }) {
+            assert!(node.reads.iter().any(|s| s.starts_with("DiffuseExitance ")));
+            assert!(!node.reads.iter().any(|s| s.starts_with("raw_direct ")));
+        }
         let stats = result.metrics.gpu_stream;
         assert_eq!(stats.directional[0] > 0, far, "{opts:?}");
+        if opts.rays == SecondaryRays::Hardware {
+            let [
+                screen,
+                first,
+                resumed,
+                reused,
+                bounce,
+                second,
+                world_screen,
+                world_hw,
+            ] = stats.gi_traversal;
+            assert_eq!((screen, world_screen), (0, 0));
+            assert_eq!(first, stats.world_cache[15]);
+            assert_eq!(bounce, second);
+            assert!(first > 0 && world_hw > 0 && resumed <= first && reused <= first);
+        }
         if opts.reflection_cache == ReflectionCache::Off {
             assert_eq!(stats.directional[8], 0);
         }

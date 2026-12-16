@@ -70,6 +70,26 @@ WorldVertex observeVertex(GpuCamera cam,Surface s,bool screen,float3 direct,bool
     return v;
 }
 
+// Query visibility separately from lighting. A valid screen-space hit can
+// avoid a TLAS traversal. An off-screen hit may avoid shading via a cache.
+bool queryWorldSurface(GpuCamera cam,Surface from,float3 dir,float extent,
+                  out Surface s,out bool screen,out float3 light) {
+    float3 origin=offsetSurface(from.p,from.ng,dir);
+    screen=screenRay(cam,origin,dir,extent,s,light);
+    if(screen) {
+        incrementCounter(viewFeedback(cam),FB_WC_SCREEN_FIRST);
+        return true;
+    }
+#ifdef USE_RAY_QUERY
+    incrementCounter(viewFeedback(cam),FB_WC_HW_RAYS);
+    RayHit hit;
+    if(!closestSurface(cam,pc.bindings,pc.tlas,origin,dir,extent,hit))return false;
+    return decodeHit(cam,hit,origin,dir,s,screen,light);
+#else
+    return false;
+#endif
+}
+
 [shader("compute")]
 [numthreads(8,8,1)]
 void cs_place(uint3 id:SV_DispatchThreadID) {
@@ -94,7 +114,7 @@ void cs_place(uint3 id:SV_DispatchThreadID) {
     float3 direct=0;
     if(valid){
         s.moving=movingReceiver(cam,s.p,px,gTextures[pc.motion].Load(int3(px,0)));
-        direct=screenDirect(s,px);
+        direct=screenDirect(cam,px);
     }
     bool screen=true;
     [loop] for(uint i=0;i<WC_VERTICES;i++) {
@@ -105,7 +125,7 @@ void cs_place(uint3 id:SV_DispatchThreadID) {
             if(!last && any(s.diffuse>0)) {
                 float3 dir=cosineDirection(s.n,mixBits(seed+0x9e3779b9u*(i+1)));
                 Surface target;
-                valid=querySurface(cam,s,dir,60.0,target,screen,direct);
+                valid=queryWorldSurface(cam,s,dir,60.0,target,screen,direct);
                 s=target;
             }else valid=false;
         }

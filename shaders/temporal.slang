@@ -7,7 +7,7 @@ import common;
 #include "light_screen_guide.slang"
 
 struct TemporalPush {
-    uint64_t camera,vis,previous,current,source,oldTiles,tiles,oldPaths,paths;
+    uint64_t camera,vis,previous,current,source,oldTiles,tiles,oldPaths,paths,exitance;
     uint motion,normal,image,noise;
     uint sampleStride,padding;
 };

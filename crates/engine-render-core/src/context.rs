@@ -240,6 +240,7 @@ pub enum WorldGridDemand {
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LightingDemand {
     pub grid: WorldGridDemand,
+    pub diffuse_exitance: bool,
     pub world: bool,
     pub directional: bool,
 }
@@ -273,6 +274,9 @@ impl RenderRequests<'_> {
         self.rays.surface = true;
         self.scene.device.mega.is_some() && self.config.options.rays != crate::SecondaryRays::Screen
     }
+    pub fn diffuse_exitance(&mut self) {
+        self.lighting.diffuse_exitance = true;
+    }
     pub fn world_lights(&mut self) {
         self.lighting.grid = self.lighting.grid.max(WorldGridDemand::Lights);
     }
@@ -286,6 +290,7 @@ impl RenderRequests<'_> {
         if mode != crate::RadianceMode::Off {
             self.surface_queries();
             self.occluder_revisions();
+            self.diffuse_exitance();
             self.lighting.include(mode);
         }
     }

@@ -28,7 +28,11 @@ pub enum RayWind {
 pub enum SecondaryRays {
     #[default]
     Auto,
+    /// Require hardware for off-screen surfaces. Allow screen-first traces.
     Mega,
+    /// Require hardware intersections. A confirmed hit may still read
+    /// screen lighting after depth, material and face validation.
+    Hardware,
     Screen,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -273,7 +277,7 @@ impl RenderConfig {
         let surface = requested.surface
             && match self.options.rays {
                 SecondaryRays::Auto => supported,
-                SecondaryRays::Mega => true,
+                SecondaryRays::Mega | SecondaryRays::Hardware => true,
                 SecondaryRays::Screen => false,
             };
         anyhow::ensure!(
@@ -376,8 +380,12 @@ mod tests {
         assert!(c.ray_demand(true, all)?.surface);
         c.options.rays = SecondaryRays::Screen;
         assert!(!c.ray_demand(true, all)?.any());
-        c.options.rays = SecondaryRays::Mega;
-        assert!(!c.ray_demand(false, RayDemand::default())?.any());
+        for backend in [SecondaryRays::Mega, SecondaryRays::Hardware] {
+            c.options.rays = backend;
+            assert!(!c.ray_demand(false, RayDemand::default())?.any());
+            assert!(c.ray_demand(false, all).is_err());
+            assert!(c.ray_demand(true, all)?.surface);
+        }
         Ok(())
     }
     #[test]

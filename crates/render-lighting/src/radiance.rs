@@ -46,9 +46,8 @@ struct Push {
     tlas: u64,
     bindings: u64,
     sky_sh: u64,
-    direct: u32,
-    normal: u32,
-    albedo: u32,
+    exitance: u64,
+    gbuf: u32,
     motion: u32,
     probe_count: u32,
     _pad: u32,
@@ -112,7 +111,7 @@ impl RenderSystem for RadianceCache {
             || t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING),
             |s| s.count,
         );
-        let pc = Push {
+        let mut pc = Push {
             camera: f.camera_buf.device_address,
             probe_count: count,
             _pad: 0,
@@ -125,9 +124,8 @@ impl RenderSystem for RadianceCache {
             tlas: scene.rays.surface(),
             bindings: scene.rays.bindings,
             sky_sh: scene.sky_sh_buf.device_address,
-            direct: rdg.image_info(bb.raw_direct).sampled_slot,
-            normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
-            albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
+            exitance: 0,
+            gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
         };
         let mut images = Vec::new();
@@ -165,15 +163,11 @@ impl RenderSystem for RadianceCache {
             }
             Compact => ("RadianceCompact", pipes.rc_compact, slots),
             Trace => {
+                pc.exitance = bb.read_exitance(&mut buffers)?;
                 for b in [&t.vis64_buf, &t.surface_buf, &scene.sky_sh_buf] {
                     buffers.push((rdg.track_buffer(b.handle), Read));
                 }
-                for i in [
-                    bb.raw_direct,
-                    bb.gbuf_normal,
-                    bb.gbuf_albedo,
-                    bb.motion_vectors,
-                ] {
+                for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
                     images.push(Image::all(i, RdgUsage::ShaderSampledRead));
                 }
                 env.read_clouds(bb, &mut images);

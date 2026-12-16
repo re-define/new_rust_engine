@@ -21,7 +21,7 @@ struct LightingPush {
     uint64_t camera_bda, stageOutput, light_grid_bda, environment, filteredShadow, packets;
     uint gbuf, shadowAO, skyBrdf, ltc;
     uint outputs, motion, flags, noise;
-    uint64_t queue;
+    uint64_t work; // Proposal queue in Generate/Visibility, diffuse exitance in Shade.
     uint64_t tlas, worldGuide, previousGuide, nextGuide, cutouts;
 };
 [[vk::push_constant]] ConstantBuffer<LightingPush> pc;
@@ -60,6 +60,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     DirectReceiver s;
     bool valid=loadReceiver(cam,vis,tid.xy,s);
     if(!valid || s.shading==SHADING_EMITTER) {
+        if(pc.work!=0)((uint*)pc.work)[index]=valid?packRadiance(s.albedo):0;
         gStorageImages[pc.outputs&65535u][tid.xy]=float4(s.albedo,valid?1:0);
         gStorageImages[pc.outputs>>16][tid.xy]=float4(0,0,0,valid?1:0);
         return;
@@ -76,7 +77,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         shadowVis = gTextures[pc.shadowAO&65535u].Load(int3(tid.xy, 0)).r;
     GpuLight* lights = (GpuLight*)cam.primaryLights;
     uint* grid = (uint*)pc.light_grid_bda;
-    float3 direct = float3(0.0);
+    LightResponse direct=(LightResponse)0;
 
     // 1. Global Lights (Directional Sun/Moon + SkyAmbient) from LightGrid global header!
     uint global_cnt = min(grid[LG_GLOBAL_OFFSET], (LG_GLOBAL_WORDS - 1u));
@@ -89,18 +90,22 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             float3 L = normalize(-l.dir_and_type.xyz);
             float vis = (li == cam.primary_shadow_light_idx) ? shadowVis : 1.0;
             if(li==weather(cam).key_light) col=keyIlluminance(cam,P);
-            direct += combined(evalBrdfAreaNorm(
+            LightResponse global=evalBrdfAreaNorm(
                 N, V, L, L, albedo, metallic, roughness, shading,
                 ndf_alpha, col, vis, 0.0, 1000.0,layers
-            ));
+            );
+            direct.diffuse+=global.diffuse;
+            direct.specular+=global.specular;
         } else if (ltype == 6u) {
             float hemi = N.y * 0.5 + 0.5;
-            direct += (1.0-layers.transmission)*(1.0-metallic)*albedo * lerp(l.shape_params.xyz, l.color_and_power.rgb, hemi) * l.color_and_power.w * 0.25;
+            direct.diffuse += (1.0-layers.transmission)*(1.0-metallic)*albedo * lerp(l.shape_params.xyz, l.color_and_power.rgb, hemi) * l.color_and_power.w * 0.25;
         }
     }
 
     LocalLighting local=shadeLocal(cam,vis,s,tid.xy);
-    direct+=local.exact+combined(local.noisy);
+    direct.diffuse+=local.exact.diffuse+local.noisy.diffuse;
+    direct.specular+=local.exact.specular+local.noisy.specular;
+    if(pc.work!=0)((uint*)pc.work)[index]=packRadiance(direct.diffuse);
     if(pc.stageOutput!=0 && local.sampled)
         ((DirectSignal*)pc.stageOutput)[index]=local.randomSelection?
             encodeDirect(local.noisy.diffuse,local.noisy.specular,local.confidence):
@@ -131,6 +136,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 indirect = kD * env_diff * diff_ao;
     ((uint*)pc.environment)[index]=packRadiance(spec_ibl*spec_occ);
 
-    gStorageImages[pc.outputs&65535u][tid.xy] = float4(direct, 1.0);
+    gStorageImages[pc.outputs&65535u][tid.xy] = float4(combined(direct), 1.0);
     gStorageImages[pc.outputs>>16][tid.xy] = float4(indirect, spec_occ);
 }

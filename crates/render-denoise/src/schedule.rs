@@ -35,7 +35,7 @@ pub fn add_direct_filters(g: &mut RenderSystemGraph) {
     g.add(
         S::new("SpatialDirect")
             .reads(&["DirectHistory", "StochasticDirect", "Visibility", "View"])
-            .writes(&["Direct"]),
+            .writes(&["Direct", "DiffuseExitance"]),
         SpatialDirect,
     );
 }

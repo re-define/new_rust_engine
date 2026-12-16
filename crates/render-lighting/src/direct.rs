@@ -7,9 +7,9 @@ use crate::{WorldVisibility, light_guide::uses_light_guide};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    ComputeBuffer, DispatchSize, FilteredShadow, GpuCommand, GpuSystemGraph, PixelHistory,
-    RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderContext,
-    RenderRequests, RenderSystem, SkySpecular, StochasticDirect,
+    ComputeBuffer, DiffuseExitance, DispatchSize, FilteredShadow, GpuCommand, GpuSystemGraph,
+    PixelHistory, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard,
+    RenderContext, RenderRequests, RenderSystem, SkySpecular, StochasticDirect,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -40,7 +40,7 @@ struct LightingPush {
     motion: u32,
     flags: u32,
     noise: u32,
-    queue: u64,
+    work: u64,
     tlas: u64,
     world: u64,
     guide: [u64; 2],
@@ -192,7 +192,7 @@ impl LightProposals {
                     Read
                 },
             ));
-            pc.queue = queue.address;
+            pc.work = queue.address;
         }
         if let Some(TileVotes { raw, history }) = votes {
             if matches!(stage, Generate) && uses_light_guide(env.config) {
@@ -313,10 +313,7 @@ impl RenderSystem for DirectLighting {
             light_grid_bda: fb.light_grid_buf.device_address,
             tlas,
             cutouts,
-            gbuf: slots(
-                rdg.image_info(bb.gbuf_albedo).sampled_slot,
-                rdg.image_info(bb.gbuf_normal).sampled_slot,
-            ),
+            gbuf: bb.gbuffer_slots(rdg),
             ltc: slots(
                 scene.lighting_luts.ltc_matrix,
                 scene.lighting_luts.ltc_amplitude,
@@ -370,6 +367,12 @@ impl RenderSystem for DirectLighting {
                 buffers.push((sky.id, Write));
                 bb.insert_custom(SkySpecular(sky));
                 pc.environment = sky.address;
+                if env.lighting.diffuse_exitance {
+                    let diffuse = env.compute_buffer(rdg, "DiffuseExitance", pixels * 4)?;
+                    buffers.push((diffuse.id, Write));
+                    bb.insert_custom(DiffuseExitance(diffuse));
+                    pc.work = diffuse.address;
+                }
                 if env.config.filter_direct_samples() {
                     let samples = env.compute_buffer(rdg, "StochasticDirect", pixels * 12)?;
                     buffers.push((samples.id, Write));
