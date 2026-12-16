@@ -5,7 +5,7 @@ uint tileIndex(uint2 size,uint2 px) {
 }
 float2 emitterUV(GpuCamera cam,uint2 cell,uint slot,uint key) {
     uint2 offset=uint2(slot&1,slot>>1);
-    uint2 rank=blueRanks(pc.noise,cell*2+offset).zw;
+    uint2 rank=fixedRanks(pc.noise,cell*2+offset);
     uint seed=mixBits(key);
     rank^=uint2(seed,seed>>8)&255u;
     return shiftedRanks(rank,cam.screen_and_counts.w);
@@ -158,8 +158,7 @@ void cs_generate(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
     bool repair=false;
     if(sampleStride()==2) {
         uint2 block=px/2;
-        uint2 q=uint2(shiftedRanks(blueRanks(pc.noise,block).zw,cam.screen_and_counts.w)*2);
-        uint2 chosen=min(2*block+q,size-1);
+        uint2 chosen=lightRepresentative(pc.noise,block,size,cam.screen_and_counts.w);
         owner=(chosen.x&7u)+8*(chosen.y&7u);
         uint local=(block.x&3u)+4*(block.y&3u);
         uint signature=0;
@@ -173,7 +172,7 @@ void cs_generate(uint3 tid:SV_DispatchThreadID,uint lane:SV_GroupIndex) {
             // A full-rate pixel lies 1/4 of a low-res texel from its
             // nearest center on each axis. Stochastically select a tap,
             // clamping at tile borders and rejecting foreign receivers.
-            float2 u=shiftedRanks(blueRanks(pc.noise,px+uint2(11,23)).zw,cam.screen_and_counts.w+73);
+            float2 u=shiftedRanks(fixedRanks(pc.noise,px+uint2(11,23)),cam.screen_and_counts.w+73);
             int2 side=int2(px&1u)*2-1;
             int2 base=int2(block&3u);
             int2 last=min(int2((size-1)/2)-int2(block)+base,3);

@@ -1,137 +1,137 @@
-//! Progressive void-and-cluster rank masks. No file or random engine state.
-//! Wrap the stencil so that sampling across a tile boundary is continuous.
-use std::sync::OnceLock;
+//! A periodic 2D vector mask for screen sampling. Each texel starts with a
+//! digitally shifted (0,6,2) Sobol net. Only swap samples of the same texel
+//! within aligned octets, preserving the strata both at 8 and at 64 frames.
+use crate::layout::{NOISE_ATLAS_SIDE, NOISE_FRAMES_PER_ROW, NOISE_TILE_SIDE};
 
-pub(crate) const SIDE: usize = 32;
-const N: usize = SIDE * SIDE;
-const DENSITY: usize = N / 10;
+const SIDE: usize = NOISE_TILE_SIDE as usize;
+const ROW: usize = NOISE_FRAMES_PER_ROW as usize;
+const FRAMES: usize = ROW * ROW;
+const PIXELS: usize = SIDE * SIDE;
+const _: () = assert!(FRAMES == 64 && SIDE.is_power_of_two());
+type Point = [u8; 2];
 
-#[derive(Clone)]
-struct Field {
-    occupied: [bool; N],
-    energy: [i32; N],
-    order: [usize; N],
+fn random(state: &mut u32) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    *state as usize
 }
-impl Field {
-    fn new(mut seed: u32) -> Self {
-        let mut order = std::array::from_fn(|i| i);
-        for i in (1..N).rev() {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            order.swap(i, seed as usize % (i + 1));
+
+fn initial(frame: usize, scramble: usize, jitter: usize) -> Point {
+    let x = frame as u8;
+    let mut y = x;
+    y ^= y >> 4;
+    y ^= (y >> 2) & 0x33;
+    y ^= (y >> 1) & 0x55;
+    // Jitter only the two low bits inside each of the 64 axis strata.
+    let offset = (scramble ^ (jitter & 0x0303)) as u16;
+    (u16::from_le_bytes([x.reverse_bits(), y.reverse_bits()]) ^ offset).to_le_bytes()
+}
+
+// Distance between samples in the unit square. Penalize clustering on
+// either individual axis as well as clustering of the full 2D vector.
+fn similarity_table() -> Vec<i16> {
+    let kernel: [f64; 256] = std::array::from_fn(|i| {
+        let d = i as f64 / (256. * 0.12);
+        (-0.5 * d * d).exp()
+    });
+    kernel
+        .iter()
+        .flat_map(|&v| {
+            kernel
+                .iter()
+                .map(move |&u| ((u + v + u * v) * 512.).round() as i16)
+        })
+        .collect()
+}
+
+fn spatial_neighbors(pixel: usize) -> Vec<(usize, i32)> {
+    let mut neighbors = Vec::new();
+    for y in -3i32..=3 {
+        for x in -3i32..=3 {
+            let d = x * x + y * y;
+            if d == 0 || d > 10 {
+                continue;
+            }
+            let wrap = |i: usize, delta: i32| i.wrapping_add_signed(delta as isize) % SIDE;
+            let p = wrap(pixel % SIDE, x) + wrap(pixel / SIDE, y) * SIDE;
+            neighbors.push((
+                p,
+                (256. * (-0.5 * f64::from(d) / (1.4 * 1.4)).exp()).round() as i32,
+            ));
         }
-        let mut field = Self {
-            occupied: [false; N],
-            energy: [0; N],
-            order,
+    }
+    neighbors
+}
+
+fn temporal_neighbors(frame: usize) -> Vec<(usize, i32)> {
+    (-12i32..=12)
+        .filter(|&i| i != 0)
+        .map(|i| {
+            let other = frame.wrapping_add_signed(i as isize) % FRAMES;
+            let w = (512. * (-0.5 * f64::from(i * i) / 25.).exp()).round() as i32;
+            (other * PIXELS, w)
+        })
+        .collect()
+}
+
+pub fn bake() -> Vec<u8> {
+    let mut rng = 0x0258_b63b;
+    let mut points = vec![[0u8; 2]; PIXELS * FRAMES];
+    for p in 0..PIXELS {
+        let scramble = random(&mut rng);
+        for frame in 0..FRAMES {
+            points[p + frame * PIXELS] = initial(frame, scramble, random(&mut rng));
+        }
+    }
+    let spatial: Vec<_> = (0..PIXELS).map(spatial_neighbors).collect();
+    let temporal: Vec<_> = (0..FRAMES).map(temporal_neighbors).collect();
+    let weights = similarity_table();
+    for _ in 0..8 * points.len() {
+        let i = random(&mut rng) % points.len();
+        let p = i % PIXELS;
+        let f = i / PIXELS;
+        let g = (f & !7) | (random(&mut rng) & 7);
+        if f == g {
+            continue;
+        }
+        let j = g * PIXELS + p;
+        let (a, b) = (points[i], points[j]);
+        let cost = |q: Point, v: Point| {
+            let key = u16::from_le_bytes([q[0].abs_diff(v[0]), q[1].abs_diff(v[1])]);
+            i32::from(weights[usize::from(key)])
         };
-        for &i in &order[..DENSITY] {
-            field.set(i, true);
+        let change = |q| cost(q, b) - cost(q, a);
+        // Spatial neighbors are in the same frame. Temporal neighbors
+        // share the pixel. The mutual cost of a and b never changes.
+        let mut delta = 0;
+        for &(q, w) in &spatial[p] {
+            delta += w * (change(points[f * PIXELS + q]) - change(points[g * PIXELS + q]));
         }
-        field
-    }
-    fn set(&mut self, i: usize, on: bool) {
-        debug_assert_ne!(self.occupied[i], on);
-        self.occupied[i] = on;
-        let delta = if on { 1 } else { -1 };
-        // Separable discrete Gaussian, sigma approximately 1.5 pixels.
-        const K: [i32; 11] = [1, 7, 35, 105, 205, 256, 205, 105, 35, 7, 1];
-        for (y, ky) in K.iter().enumerate() {
-            let row = (i / SIDE + y + SIDE - 5) % SIDE;
-            for (x, kx) in K.iter().enumerate() {
-                let col = (i + x + SIDE - 5) % SIDE;
-                self.energy[row * SIDE + col] += delta * kx * ky;
+        for &(base, w) in &temporal[f] {
+            if base + p != j {
+                delta += w * change(points[base + p]);
             }
         }
-    }
-    fn extreme(&self, occupied: bool) -> usize {
-        let mut index = 0;
-        let mut best = i32::MIN;
-        for &i in &self.order {
-            let score = if occupied {
-                self.energy[i]
-            } else {
-                -self.energy[i]
-            };
-            if self.occupied[i] == occupied && score > best {
-                best = score;
-                index = i;
+        for &(base, w) in &temporal[g] {
+            if base + p != i {
+                delta -= w * change(points[base + p]);
             }
         }
-        index
+        if delta < 0 {
+            points.swap(i, j);
+        }
     }
-    fn ranks(mut self) -> [u8; N] {
-        let mut result = [0; N];
-        // Stop exchanging dots when the move no longer reduces pair energy.
-        for _ in 0..N {
-            let a = self.extreme(true);
-            self.set(a, false);
-            let b = self.extreme(false);
-            if self.energy[a] <= self.energy[b] {
-                self.set(a, true);
-                break;
-            }
-            self.set(b, true);
-        }
-        let mut sparse = self.clone();
-        for r in (0..DENSITY).rev() {
-            let i = sparse.extreme(true);
-            sparse.set(i, false);
-            result[i] = (r * 256 / N) as u8;
-        }
-        // On a torus the complement has energy constant - E. Its
-        // tightest cluster is exactly the largest void of this field.
-        for r in DENSITY..N {
-            let i = self.extreme(false);
-            self.set(i, true);
-            result[i] = (r * 256 / N) as u8;
-        }
-        result
-    }
-}
-
-/// Four decorrelated scalar ranks. Share the CPU bake across GPU scenes.
-pub(crate) fn rgba() -> &'static [u8] {
-    static TILE: OnceLock<Vec<u8>> = OnceLock::new();
-    TILE.get_or_init(|| {
-        let channels =
-            [0x3549deaf, 0xe49b29c3, 0x6b6b866d, 0x298bfd81].map(|seed| Field::new(seed).ranks());
-        (0..N)
-            .flat_map(|i| channels.each_ref().map(|c| c[i]))
-            .collect()
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn blue_noise_is_uniform_and_suppresses_low_frequencies() {
-        let tile = rgba();
-        for channel in 0..4 {
-            let mut counts = [0; 256];
-            let v: [f64; N] = std::array::from_fn(|i| {
-                let rank = tile[4 * i + channel];
-                counts[rank as usize] += 1;
-                f64::from(rank) - 127.5
-            });
-            assert_eq!(counts, [N / 256; 256]);
-            let power = v.iter().map(|x| x * x).sum::<f64>();
-            for f in [[1, 0], [0, 1], [1, 1], [2, 1], [1, 2], [0, 3], [3, 0]] {
-                let (mut real, mut imaginary) = (0., 0.);
-                for (i, x) in v.iter().enumerate() {
-                    let phase = (i % SIDE) * f[0] + (i / SIDE) * f[1];
-                    let (s, c) = (std::f64::consts::TAU * phase as f64 / SIDE as f64).sin_cos();
-                    real += c * x;
-                    imaginary += s * x;
+    // Pack complete frames in row-major order for coherent texture reads.
+    let mut bytes = Vec::with_capacity(2 * NOISE_ATLAS_SIDE.pow(2) as usize);
+    for strip in points.chunks_exact(ROW * PIXELS) {
+        for row in 0..SIDE {
+            for frame in strip.chunks_exact(PIXELS) {
+                for uv in &frame[row * SIDE..(row + 1) * SIDE] {
+                    bytes.extend_from_slice(uv);
                 }
-                let ratio = (real * real + imaginary * imaginary) / power;
-                assert!(
-                    ratio < 0.1,
-                    "channel {channel}, bin {f:?}, relative power {ratio}"
-                );
             }
         }
     }
+    bytes
 }

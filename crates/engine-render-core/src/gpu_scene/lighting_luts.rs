@@ -1,5 +1,5 @@
 //! Immutable sampled tables share one staging allocation and transition.
-use crate::lighting_luts::{bake_brdf_lut_128, bake_ltc_luts_64, blue_noise};
+use crate::lighting_luts::{BLUE_NOISE, bake_brdf_lut_128, bake_ltc_luts_64};
 use anyhow::Result;
 use ash::vk;
 use engine_rhi_vulkan::{
@@ -46,10 +46,10 @@ impl StagedLuts {
                 amplitude.as_slice(),
             ),
             (
-                "BlueNoiseRanks",
-                blue_noise::SIDE as u32,
-                vk::Format::R8G8B8A8_UNORM,
-                blue_noise::rgba(),
+                "SpatiotemporalBlueNoise",
+                crate::layout::NOISE_ATLAS_SIDE,
+                vk::Format::R8G8_UNORM,
+                BLUE_NOISE.as_slice(),
             ),
         ];
         let mut staging = GpuBuffer::new(

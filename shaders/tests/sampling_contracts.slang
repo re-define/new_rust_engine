@@ -66,7 +66,9 @@ void samplingContracts(uint* test) {
     SampleBudget cap={2u,7u};
     test[14]=cap.admits(1,42) && cap.admits(2,6) && !cap.admits(2,7) && !cap.admits(3,0);
     test[15]=all(sobolBits(0)==0) && any(sobolBits(256)!=sobolBits(0)) &&
-            all(samplePhase(256)==samplePhase(0));
+            all(samplePhase(256)==samplePhase(0)) &&
+            all(noiseTile(uint2(32,32),64)==uint2(0,0)) &&
+            all(noiseTile(uint2(31,31),0xffffffffu)==uint2(255,255));
 
     // Sparse histories must be self-validating, even after a skipped frame.
     uint lo=encodePhase(float2(0,1));

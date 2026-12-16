@@ -61,13 +61,23 @@ uint2 samplePhase(uint frame) {
     // The tiled rank texture has eight bits per dimension.
     return sobolBits(frame&255u)>>24u;
 }
-uint4 blueRanks(uint table,uint2 cell) {
-    return uint4(round(gTextures[table].Load(int3(cell&31u,0))*255.0));
+// A fixed slice keeps receiver positions stable. Direction and proposal
+// samples advance through the periodic 2D vector field.
+uint2 noiseTile(uint2 cell,uint frame) {
+    uint2 tile=uint2(frame,frame/NOISE_FRAMES_PER_ROW)%NOISE_FRAMES_PER_ROW;
+    return tile*NOISE_TILE_SIDE+cell%NOISE_TILE_SIDE;
+}
+uint2 blueRanks(uint table,uint2 cell,uint frame) {
+    return uint2(round(gTextures[table].Load(int3(noiseTile(cell,frame),0)).xy*255.0));
+}
+// Keep the static jitter independent of the first dynamic sample at this cell.
+uint2 fixedRanks(uint table,uint2 cell) {
+    return blueRanks(table,cell+NOISE_TILE_SIDE/2,0);
 }
 float2 shiftedRanks(uint2 ranks,uint frame) {
     return (float2(ranks^samplePhase(frame))+0.5)/256.0;
 }
 float2 blueSample(uint table,uint2 cell,uint frame) {
-    return shiftedRanks(blueRanks(table,cell).xy,frame);
+    return (float2(blueRanks(table,cell,frame))+0.5)/256.0;
 }
 #endif

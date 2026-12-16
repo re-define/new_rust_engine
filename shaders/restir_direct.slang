@@ -40,8 +40,7 @@ bool previousOwner(GpuCamera cam,HistoryPlane plane,int2 tap,uint support,out Di
     uint2 size=cam.screen_and_counts.xy;
     if(pc.stride==1 || any(uint2(tap)>=size))return false;
     uint2 block=uint2(tap)/2;
-    float2 phase=shiftedRanks(blueRanks(pc.noise,block).zw,cam.screen_and_counts.w-1);
-    uint2 owner=min(block*2+uint2(phase*2),size-1);
+    uint2 owner=lightRepresentative(pc.noise,block,size,cam.screen_and_counts.w-1);
     return readCandidate(cam,plane,int2(owner),support,h);
 }
 uint tailSlot(uint index,uint anchor) {

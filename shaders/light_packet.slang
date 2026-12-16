@@ -9,6 +9,13 @@ static const uint CELL_DENSE=32u;
 static const uint CELL_RANDOM=64u;
 static const uint CELL_NOISY=128u;
 
+// The 2x2 representative and the previous-frame lookup must agree even
+// at the last partially covered block of an odd-sized viewport.
+uint2 lightRepresentative(uint noise,uint2 block,uint2 size,uint frame) {
+    float2 u=shiftedRanks(fixedRanks(noise,block),frame);
+    return min(2*block+uint2(2*u),size-1);
+}
+
 struct LightCell {
     float3 p;
     uint normal, receiver, flags, anchor, support;

@@ -143,6 +143,8 @@ fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Result<Vec<u8>, 
 #[path = "src/layout.rs"]
 mod layout;
 
+#[path = "src/lighting_luts/blue_noise.rs"]
+mod blue_noise;
 mod shader_catalog;
 use shader_catalog::Target;
 
@@ -153,6 +155,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", shader_dir.display());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=shader_catalog.rs");
+    println!("cargo:rerun-if-changed=src/lighting_luts/blue_noise.rs");
 
     let compiler = env::var_os("SLANGC").unwrap_or_else(|| "slangc".into());
     println!("cargo:rerun-if-changed=src/layout.rs");
@@ -160,6 +163,8 @@ fn main() {
     let constants = [
         ("VIS_DIRECT_PRIM_BITS", layout::VIS_DIRECT_PRIM_BITS),
         ("VIS_INDEXED_PRIM_BITS", layout::VIS_INDEXED_PRIM_BITS),
+        ("NOISE_TILE_SIDE", layout::NOISE_TILE_SIDE),
+        ("NOISE_FRAMES_PER_ROW", layout::NOISE_FRAMES_PER_ROW),
         ("LG_FAR_METRES", layout::LIGHT_GRID_FAR_METRES),
         ("LG_DIM_X", layout::LIGHT_GRID[0]),
         ("LG_DIM_Y", layout::LIGHT_GRID[1]),
@@ -250,6 +255,9 @@ fn main() {
         .unwrap_or(1)
         .clamp(1, 6);
     std::thread::scope(|scope| {
+        scope.spawn(|| {
+            fs::write(out_dir.join("stbn.rg8"), blue_noise::bake()).expect("write sampling atlas");
+        });
         for i in 0..workers {
             let tasks = targets.iter().skip(i).step_by(workers);
             scope.spawn(move || tasks.for_each(compile));

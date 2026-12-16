@@ -1,12 +1,15 @@
-//! Pure-Rust Precomputed Physical Lighting LUT Generators (baked once at startup, zero external files):
+//! Lighting tables. The angular response is baked at startup, the sampling sequence at build time.
 //! 1. **128×128 Split-Sum GGX Environment BRDF LUT (`R16G16_SFLOAT`)**:
 //!    Karis 2013 Hammersley importance-sampled `(scale, bias)` indexed by `(NdotV, roughness)`.
 //! 2. **64×64 Heitz 2016 LTC Inverse Matrix (`R16G16B16A16_SFLOAT`) & Amplitude (`R16G16_SFLOAT`) LUTs**:
 //!    Physically-fitted Linearly Transformed Cosine GGX distribution tables `(m00, m02, m20, m22)`
 //!    and `(norm, fresnel)` across `(roughness, sqrt(1 - cos(theta)))` for analytic Rect & Disk Area Lights!
 
+use crate::layout::NOISE_ATLAS_SIDE;
 use glam::Vec3;
-pub(crate) mod blue_noise;
+
+pub(crate) const BLUE_NOISE: &[u8; 2 * (NOISE_ATLAS_SIDE * NOISE_ATLAS_SIDE) as usize] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/stbn.rg8"));
 
 /// Exact IEEE-754 binary32 -> binary16 (`f16`) bit converter (pure Rust, zero crate dependencies).
 #[inline]
@@ -208,6 +211,65 @@ pub fn bake_ltc_luts_64() -> (Vec<u8>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rank(x: usize, y: usize, frame: usize) -> [u8; 2] {
+        let u = x % 32 + (frame % 8) * 32;
+        let v = y % 32 + (frame / 8 % 8) * 32;
+        let offset = 2 * (v * NOISE_ATLAS_SIDE as usize + u);
+        [BLUE_NOISE[offset], BLUE_NOISE[offset + 1]]
+    }
+
+    #[test]
+    fn vector_mask_covers_short_axis_strata_and_the_whole_net() {
+        for y in 0..32 {
+            for x in 0..32 {
+                let mut bins = [0u64; 3];
+                for start in (0..64).step_by(8) {
+                    let mut octet = [0u8; 2];
+                    for frame in start..start + 8 {
+                        let uv = rank(x, y, frame);
+                        for k in 0..2 {
+                            octet[k] |= 1 << (uv[k] / 32);
+                            bins[k] |= 1 << (uv[k] / 4);
+                        }
+                        bins[2] |= 1 << (uv[0] / 32 + 8 * (uv[1] / 32));
+                    }
+                    assert_eq!(octet, [u8::MAX; 2]);
+                }
+                assert_eq!(bins, [u64::MAX; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn vector_mask_suppresses_low_frequencies_in_space_and_time() {
+        // For independent noise the expected power of a sum of N values
+        // is N times the power of one value. Include all tile boundaries.
+        for channel in 0..2 {
+            let sample = |x, y, t| f64::from(rank(x, y, t)[channel]) - 127.5;
+            let (mut power, mut spatial, mut temporal) = (0., 0., 0.);
+            for t in 0..64 {
+                for y in 0..32 {
+                    for x in 0..32 {
+                        power += sample(x, y, t).powi(2);
+                        spatial += (0..16)
+                            .map(|k| sample(x + k % 4, y + k / 4, t))
+                            .sum::<f64>()
+                            .powi(2);
+                        temporal += (0..8).map(|k| sample(x, y, t + k)).sum::<f64>().powi(2);
+                    }
+                }
+            }
+            assert!(
+                spatial < 0.45 * 16. * power,
+                "spatial power {spatial} vs {power}"
+            );
+            assert!(
+                temporal < 0.40 * 8. * power,
+                "temporal power {temporal} vs {power}"
+            );
+        }
+    }
 
     #[test]
     fn brdf_and_ltc_luts_have_valid_dimensions_and_energy() {

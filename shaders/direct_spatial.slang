@@ -79,7 +79,8 @@ float3 spatialResolve(GpuCamera cam,uint2 px,DirectRecord c,float limit,out floa
     float lobe=min(1.5708,(0.01+rough*rough*0.95)*(1+cold.y));
     uint count=4u+uint(round(4*max(cold.x,cold.y)));
     DirectFilter a=startDirectFilter(d),b=startDirectFilter(s);
-    float2 seed=blueSample(pc.noise,px,cam.screen_and_counts.w);
+    // Full-resolution light selection also indexes the mask with px.
+    float2 seed=blueSample(pc.noise,px+uint2(NOISE_TILE_SIDE/2,0),cam.screen_and_counts.w);
     [loop]for(uint k=0;k<count;k++){
         int2 q=int2(px)+int2(round(directOffset(seed,k,count)));
         if(any(q<0) || any(q>=int2(cam.screen_and_counts.xy)) || all(q==int2(px)))continue;

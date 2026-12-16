@@ -25,8 +25,8 @@ void cs_place(uint3 id:SV_DispatchThreadID) {
     uint2 extent=min(size-origin,PROBE_SPACING);
     // Keep the spatial phase stable while the directional phase advances.
     // A center-biased jitter breaks up alignment with railings and grates.
-    uint4 ranks=blueRanks(pc.noise,id.xy);
-    uint2 center=uint2((0.375+float2(ranks.zw)/1024.0)*extent);
+    uint2 ranks=fixedRanks(pc.noise,id.xy);
+    uint2 center=uint2((0.375+float2(ranks)/1024.0)*extent);
     Probe main=makeSeed(cam,origin+center);
     if(main.normal.w<=0) {
         [loop]for(uint i=0;i<4;i++) {

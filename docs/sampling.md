@@ -49,13 +49,26 @@ flowchart TD
 | 公共文件 | 负责的约定 | 使用示例 |
 | --- | --- | --- |
 | [distribution](../shaders/sampling/distribution.slang) | 质量、总量、PDF、逆 PDF、平衡权重、混合 PDF、四位置累积分布、漫反射球谐和光照引导 | 多灯选样与屏幕方向细分 |
-| [sequence](../shaders/sampling/sequence.slang) | 无状态散列、二维 Sobol、秩纹理、分层、圆盘和余弦半球 | 面光源、太阳、二次反弹、探针 |
+| [sequence](../shaders/sampling/sequence.slang) | 无状态散列、二维 Sobol、时空蓝噪声、分层、圆盘和余弦半球 | 面光源、太阳、二次反弹、探针 |
 | [equal_area](../shaders/sampling/equal_area.slang) 与 [probes](../shaders/sampling/probes.slang) | 等面积球面、方向格与子格、刷新比例、时间戳寿命 | 屏幕探针和稀疏 Radiance Cache |
 | [budget](../shaders/sampling/budget.slang) 与 [dispatch_queue](../shaders/sampling/dispatch_queue.slang) | 64 项排名、优先级直方图、分组轮转、压紧与二维间接调度 | 世界表面刷新、方向探针预算、光源包和反弹队列 |
 | [reservoir](../shaders/sampling/reservoir.slang) 与 [resampling](../shaders/sampling/resampling.slang) | `Reservoir<T>`、初始 RIS、时间与空间合并、样本数限制 | 对整数灯 ID 或编码方向进行在线选择 |
 | [storage](../shaders/sampling/storage.slang) 与 [phase](../shaders/sampling/phase.slang) | 方向相位编码、历史权重和单位方形的复用 | 探针格内抖动和反射波瓣内采样 |
 | [validation](../shaders/sampling/validation.slang) 与 [ray_origin](../shaders/sampling/ray_origin.slang) | 旧像素坐标、接收平面、法线、深度和标识，以及射线起点偏移 | 光照、阴影、运动与降噪 |
 | [metrics](../shaders/sampling/metrics.slang) | 波内合计、按通道反馈 | [GPU 反馈布局](../crates/engine-render-core/src/layout.rs)与[基准](../apps/citadel-studio/src/benchmark.rs) |
+
+## 为什么把空间和时间一起采样
+
+如果一片地面上许多探针在同一帧恰好都打中蓝色灯箱，邻域滤波后仍会留下大块亮斑。即使每帧看起来都很均匀，一个探针连续多帧只朝格子的同一侧取样，反射光也会缓慢起伏。需要同时约束同一帧的相邻位置，以及同一个位置连续多帧的采样。
+
+[生成器](../crates/engine-render-core/src/lighting_luts/blue_noise.rs)在编译着色器时用 Rust 生成一张 256×256 的 `RG8_UNORM` 纹理，每个 32×32 的小块存一帧，8×8 块共 64 帧，128 KiB。随可执行文件嵌入，[初始化场景](../crates/engine-render-core/src/gpu_scene/lighting_luts.rs)时与其他查找表同批上传。没有运行时优化过程，也无需下载贴图。
+
+1. 每个空间位置从一组独立数字平移的二维 Sobol 点开始，低两位抖动只在 1/64 宽的小区间里移动。
+2. 同一帧、相邻位置的两点越相像，代价越大。同一位置、相邻时间也如此。代价分别比较两轴与二维距离，空间和时间边界都循环计算。只交换同一位置、同一个对齐的八帧分组里的两点，而且只有总代价降低才接受。
+3. 因此每个对齐的 8 帧内，两轴各自完整覆盖 8 段。64 帧内各轴完整覆盖 64 段，8×8 二维格也恰好各一次。这个结论针对图集坐标。遮挡拒绝、重要性细分和 ReSTIR 的重新选择会改变最终射线的分布。
+4. [序列接口](../shaders/sampling/sequence.slang)按整数帧号选择小块。静态布点使用平移半个空间周期的固定切片。2×2 接收像素与面光源坐标继续在固定秩上做 256 帧数字平移，当前帧和历史查询共享 [lightRepresentative](../shaders/light_packet.slang)。直接光累积分布、探针方向和空间滤波用时空向量，滤波另在横向平移半个周期。这样第一帧选接收点和选灯不会直接共享相同的坐标对。
+
+[CPU 验证](../crates/engine-render-core/src/lighting_luts.rs)检查每个格子和每个八帧组，也检查任意起点的 4×4 空间和 8 帧时间窗口。在独立白噪声假设下，求和能量约随样本数线性增加。测试要求两通道的空间和时间能量分别低于该参考的 45% 和 40%。[GPU 验证](../shaders/tests/sampling_contracts.slang)覆盖纹理边界、周期、帧号回绕和数字平移。
 
 ## 先确定概率对应的量
 
@@ -72,9 +85,9 @@ flowchart TD
 
 ## 直接光怎样保留分层
 
-[生成器](../shaders/mega_lights.slang)和[提议规则](../shaders/light_proposal.slang)先从单一累积分布取四个位置。特别亮的灯可能占据一个固定位置。该位置直接贡献一次，其余位置估计随机部分。这个阶段保留了原本的四次遮挡查询上限。
+[生成器](../shaders/mega_lights.slang)和[提议规则](../shaders/light_proposal.slang)先从单一累积分布取 `--light-samples` 指定的 1、2 或 4 个分层位置。两个及以上位置时，特别亮的灯可能占据一个固定位置。该位置直接贡献一次，其余位置估计随机部分。这个阶段不增加遮挡查询预算。
 
-[可选 DI](../shaders/restir_direct.slang)只处理随机部分。用与 CDF 相位独立的散列选择循环起点。一个位置与重投影后的时间候选合并，另一个位置与附近的旧帧候选合并。余下的位置保留分层结果。假如四个位置都各自随机替换，原本相互补充的分层关系就会削弱。96 灯测试里，这种早期实现的滤波后帧间误差为 1.49，超过回归门槛 1.4。
+[可选 DI](../shaders/restir_direct.slang)只处理随机部分。用与 CDF 相位独立的散列选择循环起点。最多取两个不同的尾部位置。第一个与重投影后的时间候选合并，仍有空间才用第二个合并附近的旧帧候选。余下的位置保留分层结果。假如四个位置都各自随机替换，原本相互补充的分层关系就会削弱。96 灯测试里，这种早期实现的滤波后帧间误差为 1.49，超过回归门槛 1.4。
 
 若随机部分有 `k` 个样本，原包的单样本系数是 `1/(k q)`。放入 RIS 前乘回 `k` 得到逆概率，输出时再把 `W` 除以 `k`。灯列表按索引和稳定灯键计算 32 位无序摘要，同时区分确定灯。重投影还要匹配帧号、法线、深度、接收面和灯键。由遮挡变化导致屏幕可见性提示被拒绝时，这一帧保留新 CDF，照常为下帧建立历史。摘要存在碰撞概率，不能用来替代灯索引边界和真实遮挡查询。
 
@@ -88,11 +101,17 @@ flowchart TD
 
 1. 在一个等面积格内放入蓝噪声相位和另一个加扰 Sobol 坐标。两个新候选先做便宜的目标函数计算，只发一条被选中的射线。
 2. `ProbeHistory` 最多给出四个匹配的上一帧接收者。按几何相容度选最好的两个，依次作为时间和空间来源。运动接收面、动态命中、遮挡突变标志或没有支持的方向会被拒绝。
-3. 当前法线的余弦与附近 4×4 方向光照的双线性近似共同构成引导。邻格亮度相对中心的倍率限制在 0.5 到 2 之间。跳过的帧、没有写入的槽和上帧已细分的格子没有可复用的记录。
+3. 当前法线的余弦与 8×8 方向图上的局部梯度共同构成引导。梯度取同一格四侧的亮度差，跨八面体接缝时翻折坐标。缺测的邻格使用中心亮度。方向格内的修正系数限制在 0.5 到 2 之间。跳过的帧、没有写入的槽和上帧已细分的格子没有可复用的记录。
 4. 稳定历史下标为 `probe × 64 + cell`。压紧队列的下标可能每帧重排，只用于本帧。每个任务开始时用 8 字节传递相位和 `W`，追踪后同一位置被实测辐射度与距离覆盖。
-5. [追踪](../shaders/gi_trace.slang)仍然先查屏幕，随后根据硬件交点查世界表面或对剩余远段查询方向缓存。二次反弹只处理未完成的路径。投影面积乘一次 `W`，[散射与积分](../shaders/gi_filter.slang)按总投影面积归一化，所以常量光场仍能保持常量。
+5. [追踪](../shaders/gi_trace.slang)默认优先硬件求交。在已确认的交点复用屏内漫反射、查世界表面或单独着色，无遮挡的远段可查方向缓存。二次反弹只处理未完成的路径。投影面积乘一次 `W`，[散射与积分](../shaders/gi_filter.slang)按总投影面积归一化，所以常量光场仍能保持常量。
 
 这里实现的是方向域重采样。它不存完整反弹路径，也不把旧的交点连到当前接收点。World Cache 的表面辐射度和 Radiance Cache 的稀疏方向页各自更新。它们与屏幕探针共享坐标、时效、预算及序列规则中适用的部分，不要求三种存储使用相同的空间索引。
+
+### 队列位置和采样身份
+
+`GiRayQueue` 由线程组原子压紧。不同帧即使产生完全相同的任务集合，写入顺序也可能变化。首段和反弹的离屏选灯以打包的探针、方向和子格编号为随机序列的输入，使用独立的反弹维度。`GiBounce` 为此显式声明原任务队列只读。方向页按空间槽位和实际方向格编号确定样本，基础格与细分格使用互不重叠的编号区间。帧号仍推进随机序列。这能消除写入先后对选灯的影响，无法消除并行缓存竞争和有限采样带来的全部变化。
+
+[命中着色](../shaders/hit_lighting.slang)与可选的 ReSTIR DI 都用 `Reservoir<T>`。前者枚举有入选率补偿的离散集合，用 `enumeratedWeight()` 恢复总和。后者表示从概率分布产生的多次试验，使用 `normalization()` 恢复均值。两者多除或少除一次样本数，都会让同一片灯随预算变化而变暗或过亮。详见[离屏直接光](world-cache.md#多光源下的离屏直接光)。
 
 ## 反射怎样校验实际射线
 
@@ -127,7 +146,7 @@ flowchart TD
 - 通过 `cargo metadata --no-deps --format-version 1 --locked` 核对工作区。八个渲染功能包共用 `engine-render-core`，彼此没有包依赖。几何、阴影及 NGX 仍直接依赖 Vulkan RHI。详见[依赖审查](module-boundaries.md)。场景和世界模拟无需识别灯光蓄水池。
 - [运行时](../crates/engine-runtime/src/render_systems.rs)装配具体模块。[着色器清单](../crates/engine-render-core/shader_catalog.rs)同时供[构建脚本](../crates/engine-render-core/build.rs)和[运行时管线](../crates/engine-render-core/src/gpu_scene/pipelines.rs)使用。BDA、推送常量与绑定表也保留 Vulkan 约定。
 - 公共采样目录只包含同目录文件。具体着色器通过 `common` 提供相机、纹理表、法线编码和数值常量。当前实现替换采样策略时要遵守这些二进制布局。渲染器的世界表面缓存和方向缓存仍按各自的物理含义分配页面、做命中判断。
-- [视图历史键](../crates/engine-render-core/src/gpu_scene/systems.rs)排除曝光和三路重采样选项。停用再开启时，各路用帧号拒绝跳过的历史。反射另用 `specularMode` 区分镜面与分布采样的方向记录。关闭 DI 的对照中，修复前 GI 和反射都会出现只剩新候选的一帧。现在继续运行的通道保留复用，重新开启的通道各自从新样本开始。真正切镜头时仍共同重置。其余渲染选项、天气和表面编辑仍可能触发全视图重置。
+- [视图历史](../crates/engine-render-core/src/history.rs)按阴影、直接光、GI 和反射分别判断。曝光、选灯预算、采样引导以及三路额外重采样不改变线性光照的目标。关闭再开启时，通道用帧号拒绝缺帧的记录。反射另用 `specularMode` 区分镜面与分布采样的方向记录。切镜或投影变化会让屏幕历史共同重置，相关的几何、天空或可见性变化仍可能同时影响几条光路。
 - [光源与遮挡版本](../shaders/world_lights.slang)由所有需要它的系统声明。处理屏幕 GI 与反射时，灯光或静态几何改变会让历史过期，动态物体通过实测路径和运动检查影响对应位置。直接光阴影和世界缓存保留更保守的遮挡版本。把这些条件统一成一个全局失效位，会重现[花箱旁的跳变](stationary-lighting.md)。
 
 ### 怎样检查执行图
