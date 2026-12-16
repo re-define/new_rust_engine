@@ -16,7 +16,8 @@ bool visibleProjection(GpuCamera cam,uint64_t vis,uint normal,float3 p,float3 di
 #ifdef USE_RAY_QUERY
 float3 outgoingRadiance(GpuCamera cam,uint64_t tlas,uint64_t table,
                        uint64_t skySh,SurfaceData s) {
-    float3 direct=secondaryLight(cam,tlas,table,s);
-    return direct+diffuseResponse(s)*evalSkyLightSH(skySh,s.n);
+    float3 diffuse=diffuseResponse(s);
+    float3 direct=diffuseHitLighting<false>(cam,tlas,table,s.p,s.ng,s.n,diffuse,s.emission,0);
+    return direct+diffuse*evalSkyLightSH(skySh,s.n);
 }
 #endif

@@ -16,6 +16,11 @@ struct Reservoir<T> {
     float normalization() {
         return valid() ? (sum/count)/target : 0;
     }
+    // A discrete set of candidates, each visited once if included.
+    // The selection weight already includes inverse inclusion probability.
+    float enumeratedWeight() {
+        return valid() ? sum/target : 0;
+    }
     [mutating]
     bool offer(T candidate,float importance,float weight,float multiplicity,float u) {
         if(multiplicity<=0 || !isfinite(multiplicity) || !isfinite(weight) ||
@@ -30,6 +35,11 @@ struct Reservoir<T> {
         selected=candidate;
         target=importance;
         return true;
+    }
+    [mutating]
+    bool includeCandidate(T candidate,float importance,float inverseInclusion,float u) {
+        if(inverseInclusion<1 || !isfinite(inverseInclusion))return false;
+        return offer(candidate,importance,importance*inverseInclusion,1,u);
     }
     [mutating]
     bool initialRIS(T candidate,float importance,float pdf,float u) {

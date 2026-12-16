@@ -10,6 +10,7 @@ import common;
 #include "ray_coverage.slang"
 #include "material_eval.slang"
 #include "ray_surface.slang"
+#include "hit_lighting.slang"
 #endif
 
 #include "world_cache_write.slang"
@@ -147,8 +148,8 @@ void cs_direct(uint3 id:SV_DispatchThreadID) {
     if((v.info&WC_VERTEX_SCREEN)==0) {
         GpuCamera cam=*(GpuCamera*)pc.camera;
         SurfaceRecord s=v.surface;
-        float3 direct=diffuseHitLighting(cam,pc.tlas,pc.bindings,recordPosition(cam,s),
-            unpackDirection16(s.normal),unpackDirection16(v.normal),unpackRadiance(s.albedo),unpackRadiance(s.emission));
+        float3 direct=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,recordPosition(cam,s),
+            unpackDirection16(s.normal),unpackDirection16(v.normal),unpackRadiance(s.albedo),unpackRadiance(s.emission),i);
         vertices[i].outgoingDirect=packRadiance(limitRadiance(direct));
     }
 #endif

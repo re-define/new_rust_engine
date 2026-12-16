@@ -100,6 +100,9 @@ pub struct GpuStreamStats {
     /// reusing a screen texel, diffuse bounces, hardware bounces, and the
     /// separate World Cache screen-hit and hardware path segment counts.
     pub gi_traversal: [u32; 8],
+    /// Diffuse secondary hits inside the light grid, candidate visits, receivers
+    /// with a sampled tail, shadowed proposals and selected visibility tests.
+    pub hit_lighting: [u32; 5],
     /// Surface cache hash queries, insert work and final gather source counts.
     /// Field order follows feedback::WC_QUERIES through feedback::GI_RAYS.
     pub world_cache: [u32; 16],

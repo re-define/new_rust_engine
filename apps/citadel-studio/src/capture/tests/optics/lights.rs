@@ -6,6 +6,7 @@ use engine_render_core::{
 };
 use engine_world::LightComponent;
 
+mod indirect;
 mod visibility;
 
 struct Samples {

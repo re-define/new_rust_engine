@@ -179,6 +179,7 @@ pub(super) fn run_benchmark(
     let mut radiance_pages = [0u64; 4];
     let mut probe_directions = [0u64; 7];
     let mut gi_traversal = [0u64; 8];
+    let mut hit_lighting = [0u64; 5];
     let mut probe_recovery = [0u64; 2];
     let mut adaptive_allocation = [0u64; 3];
     let mut probe_coverage = [0u64; 3];
@@ -265,6 +266,9 @@ pub(super) fn run_benchmark(
             *peak = (*peak).max(*count);
         }
         for (sum, count) in radiance_pages.iter_mut().zip(gs.radiance_pages) {
+            *sum += u64::from(count);
+        }
+        for (sum, count) in hit_lighting.iter_mut().zip(gs.hit_lighting) {
             *sum += u64::from(count);
         }
         for (sum, count) in gi_traversal.iter_mut().zip(gs.gi_traversal) {
@@ -893,6 +897,13 @@ pub(super) fn run_benchmark(
         ] = gi_traversal.map(|v| v as f64 / n);
         println!(
             "GI traversal      screen_hit={screen:.1} hardware={first:.1} resume={resume:.1} reproject={reproject:.1} bounce={bounce:.1} hardware_bounce={hw_bounce:.1} world_screen={world_screen:.1} world_hardware={world_hw:.1}"
+        );
+    }
+    if hit_lighting[0] != 0 {
+        let [receivers, candidates, overflow, eligible, selected] =
+            hit_lighting.map(|x| x as f64 / n);
+        println!(
+            "GI hit lighting   receivers={receivers:.1}/f candidates={candidates:.1} sampled_tail={overflow:.1} shadowed={eligible:.1} selected={selected:.1}"
         );
     }
     if world_cache[15] != 0 || world_cache[0] != 0 {

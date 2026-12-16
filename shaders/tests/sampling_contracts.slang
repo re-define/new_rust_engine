@@ -107,4 +107,21 @@ void samplingContracts(uint* test) {
     [unroll]for(uint i=0;i<5;i++)offerLight(a,i,i==4?10.:1.,1.);
     test[29]=anchorSlot(a,0.)==1 && anchorSlot(a,0.99)==4 &&
         finishLights(a,0.99).id.w==4;
+
+    // One bright anchor (63) and a unit tail light present in half of
+    // the candidate sets. Its conditional selection probability is 2/8.
+    // Blocking the anchor should still recover unit linear power.
+    float2 gridEstimate=0;
+    uint visibleCount=0;
+    [loop]for(uint trial=0;trial<128;++trial) {
+        Reservoir<uint> set=(Reservoir<uint>)0;
+        set.includeCandidate(0,logImportance(63.),1.,.5);
+        if(trial<64)set.includeCandidate(1,logImportance(1.),2.,(trial+.5)/64.);
+        gridEstimate[set.selected]+=set.enumeratedWeight()*(set.selected==0?63.:1.);
+        visibleCount+=uint(set.selected==1);
+    }
+    test[30]=all(abs(gridEstimate/128-float2(63,1))<.001) && visibleCount==16;
+    Reservoir<uint> bad=(Reservoir<uint>)0;
+    bad.includeCandidate(1,1,.5,0.);
+    test[31]=bad.count==0 && bad.enumeratedWeight()==0;
 }

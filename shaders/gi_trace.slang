@@ -110,8 +110,11 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
         return throughAir(air,outgoing);
     }
 #ifdef USE_RAY_QUERY
-    if(!screen)direct=diffuseHitLighting(cam,pc.tlas,pc.bindings,
-        target.p,target.ng,target.n,target.diffuse,target.emission);
+    if(!screen) {
+        uint path=ray.output^(continuation?0x5be0cd19u:0u);
+        direct=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,
+            target.p,target.ng,target.n,target.diffuse,target.emission,path);
+    }
 #endif
     if(!continuation && any(target.diffuse>0)) {
         uint seed=mixBits(((uint*)pc.work)[4+ray.output]^mixBits(cam.screen_and_counts.w));

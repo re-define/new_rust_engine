@@ -66,7 +66,7 @@ pub mod draw_flags {
         WORLD_LIGHT_Y:u32=24;
         WORLD_LIGHT_CELL:u32=4;
         WORLD_LIGHT_ANCHORS: u32 = 4;
-        WORLD_LIGHT_TAIL: u32 = 4;
+        WORLD_LIGHT_TAIL: u32 = 12;
         WORLD_LIGHT_STRIDE: u32 = WORLD_LIGHT_ANCHORS + WORLD_LIGHT_TAIL + 1;
         WORLD_LIGHT_REVISIONS: u32 = 3;
         WC_BUCKETS: u32 = 262144;
@@ -281,11 +281,17 @@ pub mod feedback {
         GI_REDUNDANT: usize = 101;
         GI_NO_SLOT: usize = 102;
         GI_DUAL_TILE: usize = 103;
+        HIT_RECEIVERS: usize = 104;
+        HIT_CANDIDATES: usize = 105;
+        HIT_OVERFLOW: usize = 106;
+        HIT_ELIGIBLE: usize = 107;
+        HIT_SELECTED: usize = 108;
     }
-    pub const WORD_COUNT: usize = GI_DUAL_TILE + 1;
+    pub const WORD_COUNT: usize = HIT_SELECTED + 1;
     const _: () = assert!(
         RESAMPLE_REFLECTION + 4 == GI_SCREEN_FIRST
             && GI_SCREEN_FIRST + 8 == GI_LIT_MIXED
-            && GI_REDUNDANT + 3 == WORD_COUNT
+            && GI_REDUNDANT + 3 == HIT_RECEIVERS
+            && HIT_RECEIVERS + 5 == WORD_COUNT
     );
 }

@@ -142,7 +142,7 @@ impl RenderSystem for LightingCache {
         } else if matches!(self, Retire | Trace | Propagate) {
             buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
         }
-        if matches!(self, Retire | Trace | Publish) {
+        if matches!(self, Retire | Trace | Publish) || (matches!(self, Direct) && ray) {
             buffers.push((rdg.track_buffer(f.feedback_buf.handle), Both));
         }
         let count = push.paths * WC_VERTICES;

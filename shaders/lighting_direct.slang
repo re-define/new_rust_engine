@@ -28,7 +28,7 @@ struct LightingPush {
 #include "direct_receiver.slang"
 
 bool castsLocalShadow(GpuLight l) {
-    return (pc.flags&2u)!=0 && (uint(l.shape_params.w)&2u)!=0;
+    return requiresVisibility(l,(pc.flags&2u)!=0);
 }
 bool analyticOnly(GpuLight l) {
     uint kind=uint(l.dir_and_type.w+0.5);

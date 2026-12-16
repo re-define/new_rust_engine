@@ -11,6 +11,7 @@ import common;
 #include "ray_coverage.slang"
 #include "material_eval.slang"
 #include "ray_surface.slang"
+#include "hit_lighting.slang"
 #endif
 #include "secondary_radiance.slang"
 #include "world_cache.slang"

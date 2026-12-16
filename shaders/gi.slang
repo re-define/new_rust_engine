@@ -12,6 +12,7 @@ import common;
 #include "ray_coverage.slang"
 #include "material_eval.slang"
 #include "ray_surface.slang"
+#include "hit_lighting.slang"
 #endif
 
 struct GiPush {

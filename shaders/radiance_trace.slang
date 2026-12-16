@@ -12,11 +12,12 @@ import common;
 #include "ray_coverage.slang"
 #include "material_eval.slang"
 #include "ray_surface.slang"
+#include "hit_lighting.slang"
 #include "gi_surface.slang"
 
 // Each workgroup owns one octahedral tile. Store direct plus diffuse
 // interreflection separately from sky irradiance for reflection consumers.
-RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level) {
+RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level,uint path) {
     RcRay result=(RcRay)0;
     RayHit hit;
     if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,rcMinimum(level),RC_EXTENT,hit)) {
@@ -43,7 +44,8 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level) {
         value=unpackRadiance(l.outgoing);
         incrementCounter(pc.feedback,FB_RC_WORLD);
     }else {
-        value=diffuseHitLighting(cam,pc.tlas,pc.bindings,target.p,target.ng,target.n,target.diffuse,target.emission);
+        value=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,
+            target.p,target.ng,target.n,target.diffuse,target.emission,path);
     }
     result.bounce=packRadiance(limitRadiance(value));
     result.sky=packRadiance(target.diffuse*evalSkyLightSH(pc.skySh,target.n));
@@ -80,8 +82,8 @@ uint refinementPriority(uint slot,uint lane,uint mask,uint tick,uint last) {
     return (uint(score*65536.0)<<6u)|lane;
 }
 
-RcRay updateDirection(GpuCamera cam,float3 center,float3 direction,uint level,RcRay old,uint age) {
-    RcRay ray=traceDirection(cam,center,direction,level);
+RcRay updateDirection(GpuCamera cam,float3 center,float3 direction,uint level,RcRay old,uint age,uint path) {
+    RcRay ray=traceDirection(cam,center,direction,level,path);
     if(age>0 && age<=RC_TTL && ray.depthKey!=0 && ray.depthKey!=65535u &&
        (old.depthKey>>16)==(ray.depthKey>>16) && old.depthKey!=0 && old.depthKey!=65535u &&
        abs(rcDepth(old)-rcDepth(ray))<0.12*rcStep(level)) {
@@ -130,7 +132,8 @@ void cs_trace(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         if(age>0)ray=base?page->coarse[lane]:page->fine[rayIndex];
         bool rotate=((lane+mixBits(slot))&3u)==(cell.updates&3u);
         if(!base || cold || rotate) {
-            ray=updateDirection(cam,center,direction,level,ray,age);
+            uint path=mixBits(slot)^(batch*64u+lane);
+            ray=updateDirection(cam,center,direction,level,ray,age,path);
             if(base)page->coarse[lane]=ray;
             else page->fine[rayIndex]=ray;
             incrementCounter(pc.feedback,base?FB_RC_COARSE:FB_RC_REFINED);

@@ -1,5 +1,8 @@
 // Common local emitter sample. World distances and emitter dimensions are in
 // metres. The estimator budget never selects a visibility implementation.
+bool requiresVisibility(GpuLight light,bool enabled) {
+    return enabled && (uint(light.shape_params.w)&2u)!=0;
+}
 struct VisibilityQuery {
     float3 origin, direction;
     float distance, cone;
@@ -35,7 +38,7 @@ VisibilityQuery lightQuery(GpuLight light,float3 p,float3 n,float2 sampleUV){
 }
 float localVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,
                       bool enabled,GpuLight light,float3 p,float3 n,float2 sampleUV) {
-    if (!enabled || (uint(light.shape_params.w)&2u)==0) return 1;
+    if(!requiresVisibility(light,enabled))return 1;
     VisibilityQuery q=lightQuery(light,p,n,sampleUV);
     if(q.distance<0.02) return 1;
 #ifdef USE_RAY_QUERY
