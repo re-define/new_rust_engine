@@ -56,7 +56,6 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
     float3 pal_albedo, float2 pal_rm, inout SurfaceData s) {
     uint SHADING_BIN=MODEL<MATERIAL_BIN_COUNT ? MODEL : dynamicShading;
     GpuWorldSurfaceParams ws = *(GpuWorldSurfaceParams*)vf.world_surface_bda;
-    uint frame_idx = cam.screen_and_counts.w;
     float svt_mip_bias = ws.weather_and_globals.z;
     float3 wn = s.n;
     float2 uv = s.uv;
@@ -76,127 +75,77 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         wn = -wn;
     }
 
-    if (SHADING_BIN == SHADING_TERRAIN) {
-        if ((mat_flags & MAT_FLAG_TRIPLANAR_LAYERS) != 0u) {
-            float3 tw = pow(abs(wn), float3(4.0, 4.0, 4.0));
-            tw /= max(tw.x + tw.y + tw.z, 1e-4);
-            float base_scale   = ws.triplanar_scales.x;
-            float ground_scale = ws.triplanar_scales.y;
-            float coat_scale   = ws.triplanar_scales.z;
-            float strata_scale = ws.triplanar_scales.w;
+    bool triplanar=SHADING_BIN==SHADING_TERRAIN && (mat_flags&MAT_FLAG_TRIPLANAR_LAYERS)!=0;
+    bool palette=SHADING_BIN==SHADING_FOLIAGE && (mat_flags&MAT_FLAG_VERTEX_PALETTE)!=0;
+    bool swatch=(SHADING_BIN==SHADING_PBR || SHADING_BIN==SHADING_TOON)
+        && (mat_flags&MAT_FLAG_UV_LUT)!=0 && mat.tex_slots.y!=0xffffffffu && !is_voxel_brick;
+    bool mapped=!triplanar && !palette && !swatch && SHADING_BIN!=SHADING_WATER;
+    uint requests=mat.program!=0?mat.texture_mask&7u:0;
+    if(mapped) {
+        requests|=MAP_ALBEDO;
+        if(SHADING_BIN!=SHADING_EMITTER)
+            requests|=MAP_ORM|(is_voxel_brick?0u:MAP_NORMAL);
+    }
+    SurfaceMaps tex=sampleSurfaceMaps(vf,cam,mat,uv,ddx_uv,ddy_uv,px,svt_mip_bias,requests);
+    if(triplanar) {
+        float macro_n = fbm2(abs_wp.xz * 0.0042 + float2(3.1, 7.4));
+        float detail_n = fbm2(abs_wp.xz * 0.028 + float2(abs_wp.y * 0.015, 0.0));
+        float strata_n = sin(abs_wp.y * 0.085 + macro_n * 5.2) * 0.5 + 0.5;
 
-            float3 base_col = (mat.tex_slots.x != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf, cam, mat.tex_slots.x, abs_wp, ddx_wp, ddy_wp, tw, base_scale, px, frame_idx, svt_mip_bias, 3u)
-                : float3(0.26, 0.27, 0.30);
-            float3 coat_col = (mat.extra_slots.x != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.x, abs_wp, ddx_wp, ddy_wp, tw, coat_scale, px, frame_idx, svt_mip_bias, 4u)
-                : float3(0.86, 0.89, 0.94);
-            float3 strata_col = (mat.extra_slots.y != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.y, abs_wp, ddx_wp, ddy_wp, tw, strata_scale, px, frame_idx, svt_mip_bias, 5u)
-                : base_col;
-            float3 ground_col = (mat.extra_slots.z != 0xFFFFFFFFu)
-                ? vtSampleTriplanarGrad(vf, cam, mat.extra_slots.z, abs_wp, ddx_wp, ddy_wp, tw, ground_scale, px, frame_idx, svt_mip_bias, 6u)
-                : base_col;
-
-            float macro_n = fbm2(abs_wp.xz * 0.0042 + float2(3.1, 7.4));
-            float detail_n = fbm2(abs_wp.xz * 0.028 + float2(abs_wp.y * 0.015, 0.0));
-            float strata_n = sin(abs_wp.y * 0.085 + macro_n * 5.2) * 0.5 + 0.5;
-
-            float steep_mask = smoothstep(ws.strata_mask_params.z, ws.strata_mask_params.w, 1.0 - wn.y);
-            float strata_mask = steep_mask
-                * smoothstep(0.32, 0.68, macro_n * 0.65 + strata_n * 0.35)
-                * smoothstep(ws.strata_mask_params.x, ws.strata_mask_params.y, abs_wp.y)
-                * saturate(ws.strata_tint_strength.w);
-            float3 rock_albedo = lerp(base_col * 0.72, strata_col * ws.strata_tint_strength.rgb, strata_mask);
-
-            float slope_flat = smoothstep(ws.ground_mask_params.z, ws.ground_mask_params.w, wn.y);
-            float ground_mask = slope_flat
-                * (1.0 - smoothstep(ws.ground_mask_params.x, ws.ground_mask_params.y, abs_wp.y));
-            float3 blended = lerp(rock_albedo, ground_col * ws.ground_tint_prop_alt.rgb, ground_mask * 0.85);
-
-            // Sample terrain ORM triplanarly when authored (R=AO, G=Roughness, B=Metallic)
-            if (mat.tex_slots.w != 0xFFFFFFFFu) {
-                float4 orm = vtSampleTriplanarLinearGrad(vf, cam, mat.tex_slots.w, abs_wp, ddx_wp, ddy_wp, tw, base_scale, px, frame_idx, svt_mip_bias, 8u);
-                blended *= lerp(1.0, orm.r, 0.55);
-                roughness = clamp(roughness * orm.g, 0.10, 0.98);
-                metallic = saturate(metallic * orm.b);
-            }
-
-            float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
-            float coat_mask = 0.0;
-            if (coat_cov > 0.001) {
-                float alt_span = max(ws.coat_altitude.y - ws.coat_altitude.x, 1.0);
-                float alt_coat = smoothstep(ws.coat_altitude.x, ws.coat_altitude.y, abs_wp.y + (macro_n - 0.5) * alt_span * 0.35);
-                float slope_thresh = lerp(0.86, 0.64, alt_coat);
-                float high_coat = smoothstep(slope_thresh - 0.08, slope_thresh + 0.09, wn.y + (detail_n - 0.5) * 0.28)
-                    * smoothstep(ws.coat_altitude.x * 0.6, ws.coat_altitude.x * 1.45 + 1.0, abs_wp.y);
-                float low_patch = smoothstep(0.80, 0.94, wn.y)
-                    * smoothstep(0.28, 0.62, detail_n + 0.16 * macro_n)
-                    * smoothstep(ws.ground_tint_prop_alt.w, ws.ground_tint_prop_alt.w + 4.0, abs_wp.y)
-                    * (1.0 - smoothstep(ws.coat_altitude.x * 0.4, ws.coat_altitude.x, abs_wp.y));
-                coat_mask = saturate(max(high_coat, low_patch * 0.82) * coat_cov);
-            }
-
-            albedo = lerp(blended, coat_col * ws.coat_tint_rough.rgb, coat_mask) * albedo;
-            roughness = lerp(lerp(roughness, 0.72, strata_mask), ws.coat_tint_rough.w, coat_mask);
-
-            if (mat.tex_slots.z != 0xFFFFFFFFu) {
-                float n_str = lerp(ws.coat_altitude.w, 0.24, coat_mask);
-                wn = vtSampleTriplanarNormalGrad(vf, cam, mat.tex_slots.z, abs_wp, ddx_wp, ddy_wp, wn, tw, base_scale, n_str, px, frame_idx, svt_mip_bias, 7u);
-            }
-        } else {
-            if (mat.tex_slots.x != 0xFFFFFFFFu) {
-                albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
-            }
-            if (mat.tex_slots.w != 0xFFFFFFFFu) {
-                float4 orm = vtSampleLinearGrad(vf, cam, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
-                albedo *= lerp(1.0, orm.r, 0.65);
-                roughness = clamp(roughness * orm.g, 0.08, 0.98);
-                metallic = saturate(metallic * orm.b);
-            }
-            if (mat.tex_slots.z != 0xFFFFFFFFu && !is_voxel_brick) {
-                float3 nmap = vtSampleNormalGrad(vf, cam, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
-                wn = perturbNormalAnalytic(wn, ddx_wp, ddy_wp, ddx_uv, ddy_uv, nmap);
-            }
+        float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
+        float coat_mask = 0.0;
+        if (coat_cov > 0.001) {
+            float alt_span = max(ws.coat_altitude.y - ws.coat_altitude.x, 1.0);
+            float alt_coat = smoothstep(ws.coat_altitude.x, ws.coat_altitude.y, abs_wp.y + (macro_n - 0.5) * alt_span * 0.35);
+            float slope_thresh = lerp(0.86, 0.64, alt_coat);
+            float high_coat = smoothstep(slope_thresh - 0.08, slope_thresh + 0.09, wn.y + (detail_n - 0.5) * 0.28)
+                * smoothstep(ws.coat_altitude.x * 0.6, ws.coat_altitude.x * 1.45 + 1.0, abs_wp.y);
+            float low_patch = smoothstep(0.80, 0.94, wn.y)
+                * smoothstep(0.28, 0.62, detail_n + 0.16 * macro_n)
+                * smoothstep(ws.ground_tint_prop_alt.w, ws.ground_tint_prop_alt.w + 4.0, abs_wp.y)
+                * (1.0 - smoothstep(ws.coat_altitude.x * 0.4, ws.coat_altitude.x, abs_wp.y));
+            coat_mask = saturate(max(high_coat, low_patch * 0.82) * coat_cov);
         }
-    } else if (SHADING_BIN == SHADING_FOLIAGE) {
-        if ((mat_flags & MAT_FLAG_VERTEX_PALETTE) != 0u) {
-            float ao_v = is_voxel_brick ? vox_ao : clamp(uv.x, 0.22, 1.0);
-            float cls_v = is_voxel_brick ? vox_cls : saturate(uv.y);
-            float3 secondary_c = mat.custom_vec0.rgb;
-            float3 primary_c = albedo;
-            float3 tip_c = lerp(primary_c * 1.20, mat.custom_vec1.rgb, saturate(mat.custom_vec0.w));
-            float3 col = (cls_v < 0.25) ? secondary_c : lerp(primary_c, tip_c, smoothstep(0.74, 0.98, cls_v));
-            float var_str = saturate(mat.custom_vec1.w);
-            float var_n = (1.0 - 0.5 * var_str) + var_str * vnoise2(abs_wp.xz * 0.045);
-            albedo = col * ao_v * var_n;
-            roughness = lerp(roughness, max(roughness * 0.65, 0.35), smoothstep(0.74, 0.98, cls_v));
-            metallic = 0.0;
-        } else {
-            if (mat.tex_slots.x != 0xFFFFFFFFu) {
-                albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
-            }
-            if (mat.tex_slots.w != 0xFFFFFFFFu) {
-                float4 orm = vtSampleLinearGrad(vf, cam, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
-                albedo *= lerp(1.0, orm.r, 0.65);
-                roughness = clamp(roughness * orm.g, 0.08, 0.98);
-            }
-            // Evaluate generic top-coat from un-perturbed geometric normal BEFORE normal map so
-            // Triangle Meshlets and SGGX Voxel Bricks receive identical coat dusting across the LOD seam!
-            float geo_ny = wn.y;
-            if (mat.tex_slots.z != 0xFFFFFFFFu && !is_voxel_brick) {
-                float3 nmap = vtSampleNormalGrad(vf, cam, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
-                wn = perturbNormalAnalytic(wn, ddx_wp, ddy_wp, ddx_uv, ddy_uv, nmap);
-            }
-            float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
-            if ((mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
-                float coat_alt = smoothstep(ws.coat_altitude.x * 0.7, ws.coat_altitude.y * 0.55, abs_wp.y);
-                float coat_n = vnoise2(abs_wp.xz * 0.09 + float2(abs_wp.y * 0.14, 0.0));
-                float coat_w = coat_alt * smoothstep(0.42, 0.85, geo_ny + (coat_n - 0.5) * 0.28) * coat_cov;
-                albedo = lerp(albedo, ws.coat_tint_rough.rgb * 0.88, saturate(coat_w * 0.55));
-                roughness = lerp(roughness, ws.coat_tint_rough.w, saturate(coat_w * 0.55));
-            }
+
+        float strength=lerp(ws.coat_altitude.w,0.24,coat_mask);
+        TerrainMaps maps=sampleTerrainMaps(vf,cam,mat,abs_wp,ddx_wp,ddy_wp,wn,
+            ws.triplanar_scales,strength,px,svt_mip_bias);
+        float steep_mask = smoothstep(ws.strata_mask_params.z, ws.strata_mask_params.w, 1.0 - wn.y);
+        float strata_mask = steep_mask
+            * smoothstep(0.32, 0.68, macro_n * 0.65 + strata_n * 0.35)
+            * smoothstep(ws.strata_mask_params.x, ws.strata_mask_params.y, abs_wp.y)
+            * saturate(ws.strata_tint_strength.w);
+        float3 rock_albedo = lerp(maps.base * 0.72, maps.strata * ws.strata_tint_strength.rgb, strata_mask);
+
+        float slope_flat = smoothstep(ws.ground_mask_params.z, ws.ground_mask_params.w, wn.y);
+        float ground_mask = slope_flat
+            * (1.0 - smoothstep(ws.ground_mask_params.x, ws.ground_mask_params.y, abs_wp.y));
+        float3 blended = lerp(rock_albedo, maps.ground * ws.ground_tint_prop_alt.rgb, ground_mask * 0.85);
+
+        // Sample terrain ORM triplanarly when authored (R=AO, G=Roughness, B=Metallic)
+        if (mat.tex_slots.w != 0xFFFFFFFFu) {
+            float3 orm = maps.orm;
+            blended *= lerp(1.0, orm.r, 0.55);
+            roughness = clamp(roughness * orm.g, 0.10, 0.98);
+            metallic = saturate(metallic * orm.b);
         }
+
+        albedo = lerp(blended, maps.coat * ws.coat_tint_rough.rgb, coat_mask) * albedo;
+        roughness = lerp(lerp(roughness, 0.72, strata_mask), ws.coat_tint_rough.w, coat_mask);
+
+        wn=maps.normal;
+    } else if(palette) {
+        float ao_v = is_voxel_brick ? vox_ao : clamp(uv.x, 0.22, 1.0);
+        float cls_v = is_voxel_brick ? vox_cls : saturate(uv.y);
+        float3 secondary_c = mat.custom_vec0.rgb;
+        float3 primary_c = albedo;
+        float3 tip_c = lerp(primary_c * 1.20, mat.custom_vec1.rgb, saturate(mat.custom_vec0.w));
+        float3 col = (cls_v < 0.25) ? secondary_c : lerp(primary_c, tip_c, smoothstep(0.74, 0.98, cls_v));
+        float var_str = saturate(mat.custom_vec1.w);
+        float var_n = (1.0 - 0.5 * var_str) + var_str * vnoise2(abs_wp.xz * 0.045);
+        albedo = col * ao_v * var_n;
+        roughness = lerp(roughness, max(roughness * 0.65, 0.35), smoothstep(0.74, 0.98, cls_v));
+        metallic = 0.0;
     } else if (SHADING_BIN == SHADING_WATER) {
         // Unified data-driven water model: combines world-space multi-octave wave normals & UV-flow streaks
         float t = cam.camera_world_pos.w * mat.custom_vec1.x;
@@ -238,33 +187,35 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         float foam = saturate(foam_acc * mat.custom_vec0.w);
         albedo = lerp(albedo, mat.custom_vec0.rgb, foam);
         roughness = lerp(roughness, clamp(roughness + 0.32, 0.20, 0.65), foam);
-    } else if (SHADING_BIN == SHADING_EMITTER) {
-        if (mat.tex_slots.x != 0xFFFFFFFFu) {
-            albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
-        }
+    } else if(swatch) {
+        albedo*=pal_albedo;
+        roughness=clamp(pal_rm.x,0.06,0.98);
+        metallic=saturate(pal_rm.y);
+    } else if(SHADING_BIN==SHADING_EMITTER) {
+        albedo*=tex.albedo.rgb;
     } else {
-        // `SHADING_PBR` or `SHADING_TOON`
-        if ((mat_flags & MAT_FLAG_UV_LUT) != 0u && mat.tex_slots.y != 0xFFFFFFFFu && !is_voxel_brick) {
-            albedo *= pal_albedo;
-            roughness = clamp(pal_rm.x, 0.06, 0.98);
-            metallic = saturate(pal_rm.y);
-        } else {
-            if (mat.tex_slots.x != 0xFFFFFFFFu) {
-                albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
-            }
-            // AO comes from the same authored material on either side of the cut.
-            if (mat.tex_slots.w != 0xFFFFFFFFu) {
-                float4 orm = vtSampleLinearGrad(vf, cam, mat.tex_slots.w, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
-                albedo *= lerp(1.0, orm.r, 0.65);
-                roughness = clamp(roughness * orm.g, 0.08, 0.98);
-                metallic = saturate(metallic * orm.b);
-            }
-            if (mat.tex_slots.z != 0xFFFFFFFFu && !is_voxel_brick) {
-                float3 nmap = vtSampleNormalGrad(vf, cam, mat.tex_slots.z, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias);
-                wn = perturbNormalAnalytic(wn, ddx_wp, ddy_wp, ddx_uv, ddy_uv, nmap);
-            }
+        albedo*=tex.albedo.rgb;
+        if(mat.tex_slots.w!=0xffffffffu) {
+            albedo*=lerp(1.0,tex.orm.r,0.65);
+            roughness=clamp(roughness*tex.orm.g,0.08,0.98);
+            metallic=saturate(metallic*tex.orm.b);
+        }
+        // Foliage coat depends on the geometry normal even on voxel bricks.
+        float geo_ny=wn.y;
+        if(mat.tex_slots.z!=0xffffffffu && !is_voxel_brick)
+            wn=perturbNormalAnalytic(wn,ddx_wp,ddy_wp,ddx_uv,ddy_uv,tex.normal);
+        if(SHADING_BIN==SHADING_FOLIAGE) {
             float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
-            if (SHADING_BIN == SHADING_PBR && (mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
+            if ((mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
+                float coat_alt = smoothstep(ws.coat_altitude.x * 0.7, ws.coat_altitude.y * 0.55, abs_wp.y);
+                float coat_n = vnoise2(abs_wp.xz * 0.09 + float2(abs_wp.y * 0.14, 0.0));
+                float coat_w = coat_alt * smoothstep(0.42, 0.85, geo_ny + (coat_n - 0.5) * 0.28) * coat_cov;
+                albedo = lerp(albedo, ws.coat_tint_rough.rgb * 0.88, saturate(coat_w * 0.55));
+                roughness = lerp(roughness, ws.coat_tint_rough.w, saturate(coat_w * 0.55));
+            }
+        } else if(SHADING_BIN==SHADING_PBR) {
+            float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
+            if ((mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
                 float top_coat = smoothstep(0.64, 0.88, wn.y)
                     * smoothstep(ws.ground_tint_prop_alt.w, ws.weather_and_globals.y, abs_wp.y)
                     * coat_cov;
@@ -285,15 +236,9 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         v.properties = float4(roughness,metallic,0,0);
         v.uv = uv;
         v.coverage = mat.base_color.w;
-        v.albedo = 1;
-        v.orm = 1;
-        v.detail = 1;
-        if ((mat.texture_mask&1)!=0 && mat.tex_slots.x!=0xffffffffu)
-            v.albedo = vtSampleColorGrad(vf,cam,mat.tex_slots.x,uv,ddx_uv,ddy_uv,px,frame_idx,svt_mip_bias);
-        if ((mat.texture_mask&2)!=0 && mat.tex_slots.w!=0xffffffffu)
-            v.orm = vtSampleLinearGrad(vf,cam,mat.tex_slots.w,uv,ddx_uv,ddy_uv,px,frame_idx,svt_mip_bias);
-        if ((mat.texture_mask&4)!=0 && mat.extra_slots.x!=0xffffffffu)
-            v.detail = vtSampleColorGrad(vf,cam,mat.extra_slots.x,uv,ddx_uv,ddy_uv,px,frame_idx,svt_mip_bias);
+        v.albedo = (mat.texture_mask&MAP_ALBEDO)!=0 ? tex.albedo : 1;
+        v.orm = (mat.texture_mask&MAP_ORM)!=0 ? tex.orm : 1;
+        v.detail = (mat.texture_mask&MAP_DETAIL)!=0 ? tex.detail : 1;
         if (mat.visibility_offset!=0 && mat.tex_slots.x!=0xffffffffu)
             v.coverage *= vtSampleAlpha(cam,vf.vt_table_bda,mat.tex_slots.x,uv);
         runMaterial(mat.program,mat.parameter,v);

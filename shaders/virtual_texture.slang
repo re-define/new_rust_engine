@@ -241,53 +241,6 @@ float4 vtSampleGradEx(
     );
 }
 
-float4 vtSampleColorGrad(
-    GpuVisFrameDesc vf,
-    GpuCamera cam,
-    uint vt_id,
-    float2 uv,
-    float2 ddx_uv,
-    float2 ddy_uv,
-    uint2 px,
-    uint frame_idx,
-    float mip_bias
-) {
-    GpuVtDescriptor d;
-    float4 s = vtSampleGradEx(vf, cam, vt_id, uv, ddx_uv, ddy_uv, px, frame_idx, mip_bias, 0u, d);
-    return float4(vtDecodeColor(d, s.rgb), s.a);
-}
-
-float3 vtSampleNormalGrad(
-    GpuVisFrameDesc vf,
-    GpuCamera cam,
-    uint vt_id,
-    float2 uv,
-    float2 ddx_uv,
-    float2 ddy_uv,
-    uint2 px,
-    uint frame_idx,
-    float mip_bias
-) {
-    GpuVtDescriptor d;
-    float4 s = vtSampleGradEx(vf, cam, vt_id, uv, ddx_uv, ddy_uv, px, frame_idx, mip_bias, 1u, d);
-    return vtDecodeNormal(d, s);
-}
-
-float4 vtSampleLinearGrad(
-    GpuVisFrameDesc vf,
-    GpuCamera cam,
-    uint vt_id,
-    float2 uv,
-    float2 ddx_uv,
-    float2 ddy_uv,
-    uint2 px,
-    uint frame_idx,
-    float mip_bias
-) {
-    GpuVtDescriptor d;
-    return vtSampleGradEx(vf, cam, vt_id, uv, ddx_uv, ddy_uv, px, frame_idx, mip_bias, 2u, d);
-}
-
 /// Alpha-cutout sampler for geometry visibility passes (supports BOTH direct and tiled SVT!).
 float vtSampleAlpha(GpuCamera cam, uint64_t vt_table_bda, uint vt_id, float2 uv) {
     if (vt_id == 0xFFFFFFFFu || vt_table_bda == 0) return 1.0;
@@ -323,114 +276,99 @@ void vtLoadPalette(uint64_t vt_table_bda, uint vt_id, int swatch, out float3 out
     out_rm = float2(clamp(p_rm.g, 0.06, 0.98), saturate(p_rm.b));
 }
 
-/// Triplanar color sampling routed through the unified SVT engine (emits feedback on all axes!).
-float3 vtSampleTriplanarGrad(
-    GpuVisFrameDesc vf,
-    GpuCamera cam,
-    uint vt_id,
-    float3 wp,
-    float3 ddx_wp,
-    float3 ddy_wp,
-    float3 wts,
-    float scale,
-    uint2 px,
-    uint frame_idx,
-    float mip_bias,
-    uint slot_salt
-) {
-    if (vt_id == 0xFFFFFFFFu || vf.vt_table_bda == 0) return float3(0.5, 0.5, 0.5);
-    GpuVtDescriptor d = (GpuVtDescriptor)0;
-    float3 cx = float3(0.0);
-    float3 cy = float3(0.0);
-    float3 cz = float3(0.0);
-    if (wts.x > 0.01) {
-        float4 sx = vtSampleGradEx(vf, cam, vt_id, wp.zy * scale, ddx_wp.zy * scale, ddy_wp.zy * scale, px, frame_idx, mip_bias, slot_salt, d);
-        cx = vtDecodeColor(d, sx.rgb);
+// Collect the fixed shading model and material program's UV requests
+// before sampling. The same authored texture feeds both consumers.
+struct SurfaceMaps {
+    float4 albedo, orm, detail;
+    float3 normal;
+};
+static const uint MAP_ALBEDO=1, MAP_ORM=2, MAP_DETAIL=4, MAP_NORMAL=8;
+SurfaceMaps sampleSurfaceMaps(GpuVisFrameDesc vf, GpuCamera cam, GpuMaterial m,
+                              float2 uv, float2 dx, float2 dy, uint2 px,
+                              float mipBias, uint requests) {
+    SurfaceMaps result;
+    result.albedo=1;
+    result.orm=1;
+    result.detail=1;
+    result.normal=float3(0,0,1);
+    uint4 ids=uint4(m.tex_slots.x, m.tex_slots.w, m.extra_slots.x, m.tex_slots.z);
+    [loop]while(requests!=0) {
+        uint i=uint(firstbitlow(requests));
+        requests&=requests-1u;
+        if(ids[i]==0xffffffffu)continue;
+        uint salt=i==3?1u:(i==1?2u:0u);
+        GpuVtDescriptor d;
+        float4 s=vtSampleGradEx(vf,cam,ids[i],uv,dx,dy,px,cam.screen_and_counts.w,mipBias,salt,d);
+        if(i==3)result.normal=vtDecodeNormal(d,s);
+        else if(i==1)result.orm=s;
+        else {
+            s.rgb=vtDecodeColor(d,s.rgb);
+            if(i==0)result.albedo=s;
+            else result.detail=s;
+        }
     }
-    if (wts.y > 0.01) {
-        float4 sy = vtSampleGradEx(vf, cam, vt_id, wp.xz * scale, ddx_wp.xz * scale, ddy_wp.xz * scale, px, frame_idx, mip_bias, slot_salt, d);
-        cy = vtDecodeColor(d, sy.rgb);
-    }
-    if (wts.z > 0.01) {
-        float4 sz = vtSampleGradEx(vf, cam, vt_id, wp.xy * scale, ddx_wp.xy * scale, ddy_wp.xy * scale, px, frame_idx, mip_bias, slot_salt, d);
-        cz = vtDecodeColor(d, sz.rgb);
-    }
-    return cx * wts.x + cy * wts.y + cz * wts.z;
+    return result;
 }
 
-/// Triplanar normal sampling routed through the unified SVT engine (BC5 + feedback!).
-float3 vtSampleTriplanarNormalGrad(
-    GpuVisFrameDesc vf,
-    GpuCamera cam,
-    uint vt_id,
-    float3 wp,
-    float3 ddx_wp,
-    float3 ddy_wp,
-    float3 wn,
-    float3 wts,
-    float scale,
-    float strength,
-    uint2 px,
-    uint frame_idx,
-    float mip_bias,
-    uint slot_salt
-) {
-    if (vt_id == 0xFFFFFFFFu || vf.vt_table_bda == 0) return wn;
-    GpuVtDescriptor d = (GpuVtDescriptor)0;
-    float3 wx = wn;
-    float3 wy = wn;
-    float3 wz = wn;
-    if (wts.x > 0.01) {
-        float4 sx = vtSampleGradEx(vf, cam, vt_id, wp.zy * scale, ddx_wp.zy * scale, ddy_wp.zy * scale, px, frame_idx, mip_bias, slot_salt, d);
-        float3 nx = vtDecodeNormal(d, sx);
-        nx.xy *= strength;
-        wx = float3(nx.z * sign(wn.x), nx.y + wn.y, nx.x + wn.z);
-    }
-    if (wts.y > 0.01) {
-        float4 sy = vtSampleGradEx(vf, cam, vt_id, wp.xz * scale, ddx_wp.xz * scale, ddy_wp.xz * scale, px, frame_idx, mip_bias, slot_salt, d);
-        float3 ny = vtDecodeNormal(d, sy);
-        ny.xy *= strength;
-        wy = float3(ny.x + wn.x, ny.z * sign(wn.y), ny.y + wn.z);
-    }
-    if (wts.z > 0.01) {
-        float4 sz = vtSampleGradEx(vf, cam, vt_id, wp.xy * scale, ddx_wp.xy * scale, ddy_wp.xy * scale, px, frame_idx, mip_bias, slot_salt, d);
-        float3 nz = vtDecodeNormal(d, sz);
-        nz.xy *= strength;
-        wz = float3(nz.x + wn.x, nz.y + wn.y, nz.z * sign(wn.z));
-    }
-    return normalize(wx * wts.x + wy * wts.y + wz * wts.z);
+struct TerrainMaps {
+    float3 base, coat, strata, ground;
+    float3 normal, orm;
+};
+float2 planarUV(float3 v,uint axis) {
+    return axis==0?v.zy:(axis==1?v.xz:v.xy);
+}
+float3 planarNormal(float3 wn,float3 n,uint axis,float strength) {
+    n.xy*=strength;
+    if(axis==0)return float3(n.z*sign(wn.x),n.y+wn.y,n.x+wn.z);
+    if(axis==1)return float3(n.x+wn.x,n.z*sign(wn.y),n.y+wn.z);
+    return float3(n.x+wn.x,n.y+wn.y,n.z*sign(wn.z));
 }
 
-/// Triplanar linear data sampling (e.g. Terrain ORM: R=AO, G=Roughness, B=Metallic) routed through SVT!
-float4 vtSampleTriplanarLinearGrad(
-    GpuVisFrameDesc vf,
-    GpuCamera cam,
-    uint vt_id,
-    float3 wp,
-    float3 ddx_wp,
-    float3 ddy_wp,
-    float3 wts,
-    float scale,
-    uint2 px,
-    uint frame_idx,
-    float mip_bias,
-    uint slot_salt
-) {
-    if (vt_id == 0xFFFFFFFFu || vf.vt_table_bda == 0) return float4(1.0, 1.0, 0.0, 1.0);
-    GpuVtDescriptor d;
-    float4 cx = float4(0.0);
-    float4 cy = float4(0.0);
-    float4 cz = float4(0.0);
-    if (wts.x > 0.01) {
-        cx = vtSampleGradEx(vf, cam, vt_id, wp.zy * scale, ddx_wp.zy * scale, ddy_wp.zy * scale, px, frame_idx, mip_bias, slot_salt, d);
+// Keep a single VT lookup in the compiled loop for all six layers and
+// three projections, including when reached from a secondary ray.
+TerrainMaps sampleTerrainMaps(GpuVisFrameDesc vf,GpuCamera cam,GpuMaterial m,
+                              float3 p,float3 dx,float3 dy,float3 wn,
+                              float4 scales,float strength,uint2 px,float mipBias) {
+    TerrainMaps result;
+    result.base=float3(0.26,0.27,0.30);
+    result.coat=float3(0.86,0.89,0.94);
+    result.normal=wn;
+    result.orm=float3(1,1,0);
+    result.strata=result.ground=result.base;
+    uint4 colors=uint4(m.tex_slots.x,m.extra_slots.xyz);
+    float3 w=pow(abs(wn),4.0);
+    w/=max(w.x+w.y+w.z,1e-4);
+    [loop]for(uint layer=0;layer<6;layer++) {
+        uint id=layer<4?colors[layer&3u]:(layer==4?m.tex_slots.z:m.tex_slots.w);
+        if(id==0xffffffffu)continue;
+        float scale=layer<4?scales.xzwy[layer&3u]:scales.x;
+        float3 value=0;
+        if(vf.vt_table_bda==0) {
+            if(layer>=4)continue;
+            value=0.5;
+        } else {
+            [loop]for(uint axis=0;axis<3;axis++) {
+                if(w[axis]<=0.01) {
+                    if(layer==4)value+=wn*w[axis];
+                    continue;
+                }
+                GpuVtDescriptor d;
+                float4 s=vtSampleGradEx(vf,cam,id,planarUV(p,axis)*scale,planarUV(dx,axis)*scale,
+                    planarUV(dy,axis)*scale,px,cam.screen_and_counts.w,mipBias,3u+layer,d);
+                float3 v=s.rgb;
+                if(layer<4)v=vtDecodeColor(d,v);
+                else if(layer==4)v=planarNormal(wn,vtDecodeNormal(d,s),axis,strength);
+                value+=v*w[axis];
+            }
+        }
+        if(layer==0)result.base=result.strata=result.ground=value;
+        if(layer==1)result.coat=value;
+        if(layer==2)result.strata=value;
+        if(layer==3)result.ground=value;
+        if(layer==4)result.normal=normalize(value);
+        if(layer==5)result.orm=value;
     }
-    if (wts.y > 0.01) {
-        cy = vtSampleGradEx(vf, cam, vt_id, wp.xz * scale, ddx_wp.xz * scale, ddy_wp.xz * scale, px, frame_idx, mip_bias, slot_salt, d);
-    }
-    if (wts.z > 0.01) {
-        cz = vtSampleGradEx(vf, cam, vt_id, wp.xy * scale, ddx_wp.xy * scale, ddy_wp.xy * scale, px, frame_idx, mip_bias, slot_salt, d);
-    }
-    return cx * wts.x + cy * wts.y + cz * wts.z;
+    return result;
 }
 
 // The visibility slice can only read alpha, UV, constants and instance parameters.
