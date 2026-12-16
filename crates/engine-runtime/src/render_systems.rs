@@ -511,7 +511,13 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "SkySH",
                 "TLAS",
             ])
-            .writes(&["Direct", "Indirect", "SkySpecular", "StochasticDirect"]),
+            .writes(&[
+                "Direct",
+                "Indirect",
+                "SkySpecular",
+                "StochasticDirect",
+                "LightVisibility",
+            ]),
         DirectLighting,
     );
     g.add(
@@ -519,6 +525,7 @@ fn lighting(g: &mut RenderSystemGraph) {
             .after(&["DirectLighting"])
             .reads(&[
                 "StochasticDirect",
+                "LightVisibility",
                 "MotionVectors",
                 "Visibility",
                 "View",

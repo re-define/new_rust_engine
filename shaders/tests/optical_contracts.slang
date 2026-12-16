@@ -5,6 +5,7 @@ import common;
 #include "air_segment.slang"
 #include "light_sampling.slang"
 #include "world_cache.slang"
+#include "light_reservoir.slang"
 
 struct TestPush { uint64_t output; };
 [[vk::push_constant]] ConstantBuffer<TestPush> pc;
@@ -93,4 +94,23 @@ void main() {
     r[37]=resolveChange(2,1,1,0,0)==0 && resolveChange(1,8,1,0,0)==0;
     r[38]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.6)==0;
     r[39]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.2)==1;
+    LightSampleSet set=(LightSampleSet)0;
+    [unroll] for(uint i=0;i<4;++i) considerLight(set,i,1+i,0.9);
+    r[40]=all(set.id==uint4(3,2,1,0)) && all(set.mass==set.total);
+    considerLight(set,4,3,0.1);
+    float weight;
+    uint id=popLight(set,weight);
+    r[41]=id==4 && abs(weight-4.0/3.0)<0.0001;
+    VisibilityGuide blind=(VisibilityGuide)0;
+    VisibilityGuide seen=(VisibilityGuide)0;
+    [unroll] for(uint k=0;k<8;++k) {
+        observeLight(blind,k*17,false);
+        observeLight(seen,k*17,true);
+    }
+    r[42]=visibilityChanged(seen,blind) && visibilityChanged(blind,seen);
+    r[43]=!visibilityChanged(blind,blind) && !visibilityChanged((VisibilityGuide)0,seen);
+    r[44]=guideWeight(blind,0)>0 && guideWeight(blind,0)<guideWeight(blind,1)
+       && guideWeight(blind,1)<guideWeight(seen,0);
+    observeLight(blind,128,true);
+    r[45]=guideWeight(blind,0)==1 && sizeof(VisibilityGuide)==32;
 }

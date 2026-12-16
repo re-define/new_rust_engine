@@ -396,6 +396,10 @@ impl RenderSystem for DirectLighting {
             ),
             (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
             (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
+            (
+                rdg.track_buffer(fb.feedback_buf.handle),
+                RdgBufferUsage::ComputeStorageReadWrite,
+            ),
         ];
         let cutouts = if tlas != 0 {
             env.gpu_scene
@@ -419,23 +423,39 @@ impl RenderSystem for DirectLighting {
         }
         bb.insert_custom(engine_render_core::SkySpecular(specular));
         let mut guide = [0; 2];
+        let mut samples_bda = 0;
         if mega {
             images.push(RdgImageAccess::all(
                 bb.motion_vectors,
                 RdgUsage::ShaderSampledRead,
             ));
-            let names = ["LightReservoirA", "LightReservoirB"];
+            let names = ["LightVisibilityA", "LightVisibilityB"];
             let ping = env.snapshot.time.frame_id as usize & 1;
-            let bytes = u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8)) * 32;
+            // 16-byte generation header, then tested and visible masks (128 bits each).
+            let bytes = 16 + u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8)) * 32;
             let old = env.compute_buffer(rdg, names[ping ^ 1], bytes)?;
             let new = env.compute_buffer(rdg, names[ping], bytes)?;
-            if old.fresh {
-                old.clear(rdg, "MegaLightsInitGuide");
+            if !old.fresh {
+                buffers.push((old.id, RdgBufferUsage::ComputeStorageRead));
+                guide[0] = old.address;
             }
-            buffers.push((old.id, RdgBufferUsage::ComputeStorageRead));
-            buffers.push((new.id, RdgBufferUsage::ComputeStorageWrite));
+            new.clear(rdg, "ResetLightVisibility");
+            buffers.push((new.id, RdgBufferUsage::ComputeStorageReadWrite));
             rdg.mark_external_buffer_output(new.id);
-            guide = [old.address, new.address];
+            guide[1] = new.address;
+            if env.config.options.denoise != engine_render_core::DenoiseMode::Off {
+                let samples =
+                    env.compute_buffer(rdg, "StochasticDirect", u64::from(w) * u64::from(h) * 4)?;
+                buffers.push((samples.id, RdgBufferUsage::ComputeStorageWrite));
+                samples_bda = samples.address;
+                bb.insert_custom(engine_render_core::StochasticDirect {
+                    samples,
+                    visibility: engine_render_core::PixelHistory {
+                        previous: old,
+                        current: new,
+                    },
+                });
+            }
         }
         buffers.push((
             rdg.track_buffer(fb.lights_buf.handle),
@@ -447,20 +467,11 @@ impl RenderSystem for DirectLighting {
                 buffers.push((b.0.id, RdgBufferUsage::ComputeStorageRead));
                 b.0.address
             });
-        let samples_bda =
-            if mega && env.config.options.denoise != engine_render_core::DenoiseMode::Off {
-                let signal =
-                    env.compute_buffer(rdg, "StochasticDirect", u64::from(w) * u64::from(h) * 4)?;
-                buffers.push((signal.id, RdgBufferUsage::ComputeStorageWrite));
-                bb.insert_custom(engine_render_core::StochasticDirect(signal));
-                signal.address
-            } else {
-                0
-            };
         let pc = LightingPush {
             cutouts,
             guide,
             tlas,
+            // The register layout of LightSampleSet has four streams.
             samples: if mega { 4 } else { 0 },
             shadows: u32::from(env.config.shadows_enabled())
                 | (u32::from(env.config.local_shadows_enabled()) << 1),

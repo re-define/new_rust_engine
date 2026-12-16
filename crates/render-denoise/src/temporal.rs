@@ -16,12 +16,13 @@ struct Push {
     previous: u64,
     current: u64,
     source: u64,
+    visibility: [u64; 2],
     motion: u32,
     normal: u32,
     image: u32,
     _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 56);
+const _: () = assert!(std::mem::size_of::<Push>() == 72);
 
 #[derive(Clone, Copy)]
 pub enum Temporal {
@@ -67,6 +68,7 @@ impl RenderSystem for Temporal {
                 Buffer::ComputeStorageRead,
             ),
         ];
+        let mut visibility = [0; 2];
         let (pass, names, source, image) = match self {
             Self::Shadow => {
                 images.push(Image::all(bb.shadow_mask, Access::ShaderSampledRead));
@@ -78,9 +80,18 @@ impl RenderSystem for Temporal {
                 )
             }
             Self::Direct => {
-                let Some(&StochasticDirect(samples)) = bb.get_custom::<StochasticDirect>() else {
+                let Some(&StochasticDirect {
+                    samples,
+                    visibility: tiles,
+                }) = bb.get_custom::<StochasticDirect>()
+                else {
                     return Ok(());
                 };
+                if !tiles.previous.fresh {
+                    buffers.push((tiles.previous.id, Buffer::ComputeStorageRead));
+                }
+                buffers.push((tiles.current.id, Buffer::ComputeStorageRead));
+                visibility = [tiles.previous_address(), tiles.current.address];
                 buffers.push((samples.id, Buffer::ComputeStorageRead));
                 images.push(Image::all(bb.raw_direct, Access::ComputeStorageReadWrite));
                 (
@@ -112,6 +123,7 @@ impl RenderSystem for Temporal {
             previous: history.previous_address(),
             current: history.current.address,
             source,
+            visibility,
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             image,

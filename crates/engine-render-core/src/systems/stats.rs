@@ -22,6 +22,9 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.radiance = gpu_fb.raw[feedback::GI_PRIMARY..=feedback::CACHE_REFLECTED]
         .try_into()
         .unwrap();
+    st.light_work = gpu_fb.raw[feedback::LIGHT_TILES..=feedback::LIGHT_STOCHASTIC]
+        .try_into()
+        .unwrap();
     st.vsm_pages_requested = gpu_fb.raw[feedback::VSM_REQUESTED];
     st.vsm_cache_hits = gpu_fb.raw[feedback::VSM_CACHE_HITS];
     st.vsm_dirty_updates = gpu_fb.raw[feedback::VSM_DIRTY];

@@ -4,9 +4,10 @@ import common;
 #include "light_sampling.slang"
 #include "world_lights.slang"
 #include "history.slang"
+#include "light_reservoir.slang"
 
 struct TemporalPush {
-    uint64_t camera,vis,previous,current,source;
+    uint64_t camera,vis,previous,current,source,oldTiles,tiles;
     uint motion,normal,image,padding;
 };
 [[vk::push_constant]] ConstantBuffer<TemporalPush> pc;
@@ -113,8 +114,12 @@ void cs_direct(uint3 id:SV_DispatchThreadID) {
         float3 sum=value,sum2=value*value;
         float count=1;
         [unroll]for(int k=0;k<4;k++) {
-            uint v=signal[neighbor(cam,px,plusKernel[k])];
+            int2 tap=int2(px)+plusKernel[k];
+            if(any(tap<0) || any(tap>=int2(cam.screen_and_counts.xy)))continue;
+            uint v=signal[indexOf(cam,uint2(tap))];
             if(v==0)continue;
+            float4 m=gTextures[pc.motion].Load(int3(tap,0));
+            if(m.w!=s.motion.w || abs(m.z-s.motion.z)>max(0.05,0.04*s.motion.z))continue;
             float3 c=unpackRadiance(v-1u);
             sum+=c;sum2+=c*c;count++;
         }
@@ -128,9 +133,28 @@ void cs_direct(uint3 id:SV_DispatchThreadID) {
         float rejected=luma(abs(prior-clipped))/(0.01+luma(prior));
         float speed=length(s.motion.xy*cam.screen_and_counts.xy);
         uint limit=uint(lerp(14.0,3.0,saturate(speed/10.0+rejected)));
-        age=min((old.z>>27)+1,limit);
-        filtered=lerp(clipped,value,1.0/age);
-        moments=lerp(previous,moments,1.0/age);
+        // A moving blocker can expose a whole bank of lamps without
+        // changing the receiver, material or lamp revisions.
+        bool changed = false;
+        if (pc.oldTiles != 0) {
+            uint2 grid = (cam.screen_and_counts.xy + 7) / 8;
+            uint tile = (px.y/8) * grid.x + px.x/8;
+            float2 uv = (float2(px)+0.5)/cam.screen_and_counts.xy;
+            VisibilityGuide now = ((VisibilityGuide*)(pc.tiles+16))[tile];
+            VisibilityGuide last = readGuide(cam,pc.oldTiles,uv,s.motion);
+            changed = visibilityChanged(now,last);
+        }
+        if (changed) {
+            // The old PDF undersamples a just revealed lamp. Pool fresh
+            // observations for this frame only, with no old illumination.
+            filtered=avg;
+            float mean=luma(avg);
+            moments=float2(mean,min(mean*mean,65000.0));
+        } else {
+            age=min((old.z>>27)+1,limit);
+            filtered=lerp(clipped,value,1.0/age);
+            moments=lerp(previous,moments,1.0/age);
+        }
         // Add the correction to the original FP16 lighting, keeping the
         // deterministic part intact and avoiding quantization on a reset.
         float4 original=gStorageImages[pc.image][px];

@@ -20,13 +20,29 @@ groupshared uint sHits[LG_MAX_LIGHTS / 32u];
 groupshared uint sSizes[32];
 groupshared uint sIndices[LG_MAX_LIGHTS];
 
-float3 unprojectNdcToView(GpuCamera cam, float2 ndc_xy, float view_z_pos) {
-    // Reconstruct view-space ray at depth `view_z_pos` directly from perspective projection!
-    float px = ndc_xy.x * view_z_pos / max(abs(cam.proj[0][0]), 1e-4);
-    float py = ndc_xy.y * view_z_pos / max(abs(cam.proj[1][1]), 1e-4);
-    // Account for Vulkan negative-Y projection flip if `proj[1][1] < 0`
-    if (cam.proj[1][1] < 0.0) py = -py;
-    return float3(px, py, -view_z_pos);
+// A cluster is a truncated pyramid. Off-axis, its enclosing AABB can
+// accept many lights behind a side plane. Also account for the actual
+// jittered raster ray and the clamped near-depth slice.
+struct Froxel {
+    float2 lo, hi, loLength, hiLength;
+    float3 bmin,bmax;
+};
+Froxel makeFroxel(GpuCamera cam,uint3 index) {
+    float2 dims=float2(LG_DIM_X, LG_DIM_Y);
+    float2 center=(float2(index.xy)+0.5)*2.0/dims-1.0+cam.jitter_and_flags.xy;
+    float2 projection=float2(cam.proj[0][0],cam.proj[1][1]);
+    float2 slope=center/projection;
+    float2 halfWidth=1.0/(dims*abs(projection));
+    float2 depth = LG_Z_NEAR * pow(LG_Z_FAR/LG_Z_NEAR, (float(index.z)+float2(0,1))/float(LG_DIM_Z));
+    if (index.z==0) depth.x=0;
+    Froxel f;
+    f.lo=slope-halfWidth;
+    f.hi=slope+halfWidth;
+    f.loLength=sqrt(1.0+f.lo*f.lo);
+    f.hiLength=sqrt(1.0+f.hi*f.hi);
+    f.bmin=float3(min(f.lo*depth.x, f.lo*depth.y), -depth.y);
+    f.bmax=float3(max(f.hi*depth.x, f.hi*depth.y), -depth.x);
+    return f;
 }
 
 bool sphereIntersectsAabb(float3 center, float radius, float3 bmin, float3 bmax) {
@@ -53,21 +69,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     GpuLight* lights = (GpuLight*)pc.lights_bda;
     uint total_lights = min(pc.light_count, LG_MAX_LIGHTS);
 
-    // Exact view-space AABB for this 3D frustum froxel (exponential Z slice `[z0, z1]`)
-    float z0 = LG_Z_NEAR * pow(LG_Z_FAR / LG_Z_NEAR, float(groupID.z) / float(LG_DIM_Z));
-    float z1 = LG_Z_NEAR * pow(LG_Z_FAR / LG_Z_NEAR, float(groupID.z + 1u) / float(LG_DIM_Z));
-
-    float2 ndc_min = (float2(groupID.xy) / float2(LG_DIM_X, LG_DIM_Y)) * 2.0 - 1.0;
-    float2 ndc_max = (float2(groupID.xy + 1u) / float2(LG_DIM_X, LG_DIM_Y)) * 2.0 - 1.0;
-
-    float3 c000 = unprojectNdcToView(cam, float2(ndc_min.x, ndc_min.y), z0);
-    float3 c110 = unprojectNdcToView(cam, float2(ndc_max.x, ndc_max.y), z0);
-    float3 c001 = unprojectNdcToView(cam, float2(ndc_min.x, ndc_min.y), z1);
-    float3 c111 = unprojectNdcToView(cam, float2(ndc_max.x, ndc_max.y), z1);
-
-    float3 aabb_min = min(min(c000, c110), min(c001, c111));
-    float3 aabb_max = max(max(c000, c110), max(c001, c111));
-
+    Froxel f = makeFroxel(cam,groupID);
     for (uint i = lane; i < total_lights; i += 32u) {
         GpuLight l = lights[i];
         uint ltype = (uint)(l.dir_and_type.w + 0.5);
@@ -84,7 +86,9 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
         if (ltype == 5u) {
             r += 0.5 * max(l.shape_params.y, 0.0); // Expand tube light bounding sphere by half-length
         }
-        if (sphereIntersectsAabb(lv, r, aabb_min, aabb_max)) {
+        if (sphereIntersectsAabb(lv, r, f.bmin, f.bmax)
+            && all(lv.xy + lv.z*f.lo >= -r*f.loLength)
+            && all(lv.xy + lv.z*f.hi <= r*f.hiLength)) {
             InterlockedOr(sHits[i >> 5u], 1u << (i & 31u));
         }
     }

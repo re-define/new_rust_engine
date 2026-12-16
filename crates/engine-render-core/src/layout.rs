@@ -186,5 +186,9 @@ pub mod feedback {
         CACHE_OFFERS: usize = 25;
         CACHE_STORED: usize = 26;
         CACHE_REFLECTED: usize = 27;
+        LIGHT_TILES: usize = 28;
+        LIGHT_CANDIDATES: usize = 29;
+        LIGHT_FILTERED: usize = 30;
+        LIGHT_STOCHASTIC: usize = 31;
     }
 }

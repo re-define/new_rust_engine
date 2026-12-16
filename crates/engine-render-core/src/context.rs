@@ -286,7 +286,10 @@ pub struct SkySpecular(pub ComputeBuffer);
 #[derive(Clone, Copy)]
 pub struct FilteredShadow(pub ComputeBuffer);
 #[derive(Clone, Copy)]
-pub struct StochasticDirect(pub ComputeBuffer);
+pub struct StochasticDirect {
+    pub samples: ComputeBuffer,
+    pub visibility: PixelHistory,
+}
 #[derive(Clone, Copy)]
 pub struct SpecularSignal {
     pub samples: ComputeBuffer,

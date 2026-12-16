@@ -170,6 +170,7 @@ pub(super) fn run_benchmark(
     let mut sum_hiz_culled = 0u64;
     let mut sum_hiz_recovered = 0u64;
     let mut radiance = [0u64; 6];
+    let mut light_work = [0u64; 4];
     let mut sum_vsm_req = 0u64;
     let mut sum_vsm_hits = 0u64;
     let mut sum_vsm_dirty = 0u64;
@@ -240,6 +241,9 @@ pub(super) fn run_benchmark(
         sum_frustum_vis += gs.frustum_visible as u64;
         sum_hiz_culled += gs.hiz_culled_pass1 as u64;
         sum_hiz_recovered += gs.hiz_recovered_pass2 as u64;
+        for (sum, count) in light_work.iter_mut().zip(gs.light_work) {
+            *sum += u64::from(count);
+        }
         for (sum, count) in radiance.iter_mut().zip(gs.radiance) {
             *sum += u64::from(count);
         }
@@ -773,6 +777,16 @@ pub(super) fn run_benchmark(
         last_stream.pooled_materials,
         last_stream.virtual_textures_registered,
     );
+    let [centers, candidates, filtered, stochastic] = light_work.map(|v| v as f64);
+    if centers > 0. {
+        println!(
+            "Local light tiles  sampled={:.1}/f candidates={:.2}/center filtered={:.2}% stochastic={:.2}%",
+            centers / n,
+            candidates / centers,
+            100. * filtered / centers,
+            100. * stochastic / centers
+        );
+    }
     if radiance[0] > 0 {
         let [primary, adaptive, reused, offers, stored, reflected] =
             radiance.map(|count| count as f64 / n);

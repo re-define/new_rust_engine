@@ -329,7 +329,7 @@ bool analyticOnly(GpuLight l) {
 
 // Exclude only provably dark lights before building the proposal. A positive
 // floor inside the support keeps glossy, grazing and transmissive paths valid.
-float proposal(GpuLight l, float3 p, float3 n, uint shading, Reuse reuse) {
+float proposal(GpuLight l, float3 p, float3 n, uint shading, VisibilityGuide prior) {
     uint kind = (uint)(l.dir_and_type.w + 0.5);
     float3 d = localLightVector(l, kind, p);
     float d2 = dot(d,d);
@@ -343,7 +343,8 @@ float proposal(GpuLight l, float3 p, float3 n, uint shading, Reuse reuse) {
     }
     if (win <= 0.0) return 0;
     float energy = dot(l.color_and_power.rgb, float3(0.2126,0.7152,0.0722)) * l.color_and_power.w;
-    return guidedMass(l,reuse,max(1e-8,win*energy*(0.08+saturate(NoL))));
+    float guide = (uint(l.shape_params.w) & 2u) != 0 ? guideWeight(prior, lightKey(l)) : 1.0;
+    return max(1e-8,win*energy*(0.08+saturate(NoL))*guide);
 }
 
 [shader("compute")]
@@ -358,11 +359,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if(pc.samples_bda!=0)((uint*)pc.samples_bda)[index]=0;
     uint2 group=tid.xy/8;
     uint tile=group.y*((size.x+7)/8)+group.x;
-    bool writer=pc.samples>0 && all(tid.xy==min(group*8+4,size-1));
-    uint frame=cam.screen_and_counts.w;
-    Reservoir selected=(Reservoir)0;
-    selected.frame=frame;
-    if(writer) ((Reservoir*)pc.nextGuide)[tile]=selected;
+    uint frame = cam.screen_and_counts.w;
+    if (index == 0 && pc.nextGuide != 0) *((uint4*)pc.nextGuide) = guideStamp(cam);
     float4 alb_sh = gTextures[pc.gbuf_albedo_slot].Load(int3(tid.xy, 0));
     float4 nrm_rg = gTextures[pc.gbuf_normal_slot].Load(int3(tid.xy, 0));
 
@@ -433,82 +431,89 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint local_cnt = min(grid[c_off], LG_MAX_LIGHTS);
     // A froxel may intersect many light volumes even when only a few reach
     // this surface. Sample only if those survivors exceed our ray budget.
-    bool filter = pc.samples > 0 && local_cnt > pc.samples;
-    uint seed=mixBits(tid.y*size.x+tid.x)^frame;
-    Reuse reuse=(Reuse)0;
-    if (filter||writer){
-        float4 motion=gTextures[pc.motion].Load(int3(tid.xy,0));
-        if(filter) reuse=findHistory(cam,pc.previousGuide,uv,N,motion,seed);
-        selected.surface=uint(motion.w);
-        selected.depth=view_z;
-        selected.normal=packLightNormal(N);
+    // Compact short lists in a register. Cheap sphere and hemisphere
+    // tests often prove the exact set fits the budget before sampling.
+    uint mask = 0, candidates = local_cnt, costly = local_cnt;
+    bool compact = local_cnt <= 32u && pc.samples > 0;
+    if (compact) {
+        costly = 0;
+        [loop] for (uint rank=0; rank<local_cnt; ++rank) {
+            GpuLight l = lights[localLightIndex(grid,c_off,rank)];
+            uint kind = uint(l.dir_and_type.w+0.5);
+            float3 d = localLightVector(l,kind,P);
+            float range = max(0.1,l.pos_and_range.w);
+            if (dot(d,d) > range*range) continue;
+            if (kind != 3u && kind != 4u && proposalModel != SHADING_FOLIAGE &&
+                proposalModel != SHADING_TOON && dot(N,d) <= 0) continue;
+            mask |= 1u << rank;
+            if (!analyticOnly(l)) ++costly;
+        }
+        candidates = countbits(mask);
     }
-    float mass = 0;
+    bool filter = pc.samples > 0 && costly > pc.samples;
+    uint seed = mixBits(index) ^ frame;
     uint live = 0;
-    uint last_rank = 0;
+    LightSampleSet set = (LightSampleSet)0;
     if (filter) {
-        for (uint i=0; i<local_cnt; ++i) {
-            uint index = localLightIndex(grid, c_off, i);
-            GpuLight l = lights[index];
+        float4 motion = gTextures[pc.motion].Load(int3(tid.xy,0));
+        VisibilityGuide prior = readGuide(cam, pc.previousGuide, uv, motion);
+        [loop] for (uint j=0; j<candidates; ++j) {
+            uint i = compact ? uint(firstbitlow(mask)) : j;
+            mask &= mask-1u;
+            uint id = localLightIndex(grid, c_off, i);
+            GpuLight l = lights[id];
             if (analyticOnly(l)) {
-                direct += evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
+                float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
+                direct += value * localBeamVisibility(cam,P,localLightVector(l,uint(l.dir_and_type.w+0.5),P));
                 continue;
             }
-            float m = proposal(l, P, N, proposalModel, reuse);
-            if (m > 0) {
-                mass += m;
-                ++live;
-                last_rank = i;
-            }
+            float m = proposal(l, P, N, proposalModel, prior);
+            if (m <= 0) continue;
+            considerLight(set, id, m, unitSample(seed ^ (0x2c1b3c6du * (i+1))));
+            ++live;
         }
     }
-    float jitter = unitSample(seed);
-    float cdf = 0;
-    uint cursor = 0;
     bool stochastic = live > pc.samples;
-    float3 sampledSignal=0;
-    bool hasNoise=false;
-    uint count = filter ? min(live, pc.samples) : local_cnt;
-    for (uint k=0; k<count; ++k) {
+    // One representative receiver per tile, including clipped edge tiles.
+    if (all(tid.xy == min(group * 8 + 4, size - 1))) {
+        uint* fb = (uint*)(*(GpuVisFrameDesc*)cam.vis_frame_bda).feedback_bda;
+        InterlockedAdd(fb[FB_LIGHT_TILES], 1u);
+        InterlockedAdd(fb[FB_LIGHT_CANDIDATES], local_cnt);
+        if (filter) InterlockedAdd(fb[FB_LIGHT_FILTERED], 1u);
+        if (stochastic) InterlockedAdd(fb[FB_LIGHT_STOCHASTIC], 1u);
+    }
+    float3 sampledSignal = 0;
+    bool hasNoise = false;
+    VisibilityGuide votes = (VisibilityGuide)0;
+    uint count = filter ? min(live, pc.samples) : candidates;
+    [loop] for (uint k=0; k<count; ++k) {
         float weight = 1;
         uint lightId;
-        if (filter) {
-            float target = mass * (k + jitter) / count;
-            // One monotone walk for both exact and stratified selection.
-            // The last nonzero rank handles a target rounded up to mass.
-            while (true) {
-                lightId = localLightIndex(grid, c_off, cursor);
-                GpuLight candidate = lights[lightId];
-                float m = analyticOnly(candidate) ? 0 : proposal(candidate, P, N, proposalModel, reuse);
-                if (cursor == last_rank || (m > 0 && (!stochastic || target < cdf + m))) {
-                    if (stochastic) weight = mass / (m * count);
-                    else ++cursor;
-                    break;
-                }
-                cdf += m;
-                ++cursor;
-            }
-        } else {
-            lightId = localLightIndex(grid, c_off, k);
+        if (filter) lightId = popLight(set, weight);
+        else {
+            uint i = compact ? uint(firstbitlow(mask)) : k;
+            mask &= mask-1u;
+            lightId = localLightIndex(grid, c_off, i);
         }
         GpuLight l = lights[lightId];
         float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
+        bool shadowed = (pc.shadows & 2u) != 0 && (uint(l.shape_params.w) & 2u) != 0;
         if (any(value>0)) {
-            value*=localBeamVisibility(cam,P,localLightVector(l,uint(l.dir_and_type.w+0.5),P));
-            value*=localVisibility(cam,pc.tlas,pc.cutouts,vis,(pc.shadows&2u)!=0,l,P,N,
-                seed+0x9e3779b9u*(stochastic ? (k+1):0u));
+            value *= localBeamVisibility(cam,P,localLightVector(l,uint(l.dir_and_type.w+0.5),P));
+            float visibility = localVisibility(cam,pc.tlas,pc.cutouts,vis,shadowed,l,P,N,
+                seed + 0x9e3779b9u * (stochastic ? (k+1) : 0u));
+            if (filter && shadowed) observeLight(votes, lightKey(l), visibility > 0);
+            value *= visibility;
         }
-        if (writer) addSample(selected,l,value,weight*count,seed^((k+1)*0x61c88647u));
         direct += weight * value;
-        if (stochastic || ((pc.shadows&2u)!=0 && (uint(l.shape_params.w)&2u)!=0 && l.shape_params.x>0)) {
-            sampledSignal+=weight*value;
-            hasNoise=true;
+        if (stochastic || (shadowed && l.shape_params.x>0)) {
+            sampledSignal += weight * value;
+            hasNoise = true;
         }
     }
+    if (filter) publishGuide(pc.nextGuide, tile, votes);
     // A valid blocked sample (zero radiance) differs from an analytic pixel.
-    if(pc.samples_bda!=0 && hasNoise) ((uint*)pc.samples_bda)[index]=packRadiance(sampledSignal)+1u;
-
-    if (writer) ((Reservoir*)pc.nextGuide)[tile]=selected;
+    if (pc.samples_bda != 0 && hasNoise) ((uint*)pc.samples_bda)[index] = packRadiance(sampledSignal) + 1u;
 
     // 3. Half-Res HZB GTAO + Bent Normal + Real-Time Physical SkyLight SH + Split-Sum GGX IBL!
     float4 gtao_sample = gTextures[pc.gtao_slot].SampleLevel(gSamplers[3], uv, 0);
