@@ -177,7 +177,7 @@ pub(super) fn run_benchmark(
     let mut directional = [0u64; 9];
     let mut peak_radiance_pages = [0u32; 2];
     let mut radiance_pages = [0u64; 4];
-    let mut probe_directions = [0u64; 6];
+    let mut probe_directions = [0u64; 7];
     let mut gi_traversal = [0u64; 8];
     let mut probe_recovery = [0u64; 2];
     let mut probe_coverage = [0u64; 3];
@@ -958,9 +958,10 @@ pub(super) fn run_benchmark(
             "Radiance pages    base_rays={coarse:.1} fine_rays={refined:.1} stalls={stalls:.1} live={pages:.1} total_misses={} peak_misses={} peak_live={}",
             radiance_pages[2], peak_radiance_pages[0], peak_radiance_pages[1]
         );
-        let [split, history, far, reuse, change, active] = probe_directions.map(|v| v as f64 / n);
+        let [split, history, far, reuse, change, active, mixed] =
+            probe_directions.map(|v| v as f64 / n);
         println!(
-            "Probe directions  split={split:.1} history={history:.1} far={far:.1} reused={reuse:.1} changed={change:.1} bins={active:.1}"
+            "Probe directions  split={split:.1} history={history:.1} far={far:.1} reused={reuse:.1} changed={change:.1} bins={active:.1} mixed={mixed:.1}"
         );
         let [primary, adaptive, reused, offers, stored, reflected] =
             radiance.map(|count| count as f64 / n);

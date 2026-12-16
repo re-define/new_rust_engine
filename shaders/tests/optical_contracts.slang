@@ -331,7 +331,10 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[108]=abs(diffuseDensity(projectDiffuse(testN,0.35),testD)-
                 max(0.0,4*(0.09375+0.5*dt+0.46875*dt*dt)))<1.e-5;
     r[109]=jointDensity(1,0,1)>0 && jointDensity(1,2,1)>jointDensity(1,1,1) &&
-           jointDensity(0,1,1)==0 && lightingDensity(float3(0,0,4))>lightingDensity(0);
+           jointDensity(0,1,1)==0 && lightingDensity(float3(0,0,4))>lightingDensity(0) &&
+           jointDensity(2,0,1)==0.1 && jointDensity(2,0,0)==2 &&
+           probeDensity(1,float2(0,0),float2(8,4))==1 &&
+           probeDensity(1,float2(1,0.25),float2(8,4))==1.25;
     r[110]=canDonate(-0.9,0.05) && !canDonate(-0.49,0.05) && !canDonate(-0.6,0.11);
     bool subdivisions=true;
     [loop]for(uint pidx=0;pidx<64;pidx++) {

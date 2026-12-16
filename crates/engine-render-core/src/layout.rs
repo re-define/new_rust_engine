@@ -277,8 +277,12 @@ pub mod feedback {
         GI_HW_BOUNCE: usize = 97;
         WC_SCREEN_FIRST: usize = 98;
         WC_HW_RAYS: usize = 99;
+        GI_LIT_MIXED: usize = 100;
     }
-    pub const WORD_COUNT: usize = WC_HW_RAYS + 1;
-    const _: () =
-        assert!(RESAMPLE_REFLECTION + 4 == GI_SCREEN_FIRST && GI_SCREEN_FIRST + 8 == WORD_COUNT);
+    pub const WORD_COUNT: usize = GI_LIT_MIXED + 1;
+    const _: () = assert!(
+        RESAMPLE_REFLECTION + 4 == GI_SCREEN_FIRST
+            && GI_SCREEN_FIRST + 8 == GI_LIT_MIXED
+            && WC_HW_RAYS + 2 == WORD_COUNT
+    );
 }

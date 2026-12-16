@@ -34,7 +34,7 @@ ProbeHistory probeHistory(GpuCamera cam,Probe p,uint2 grid) {
 
 struct BinHistory {
     float4 value;
-    float support,age,distance;
+    float support,age,distance,coverage;
 };
 BinHistory binHistory(uint bin,ProbeHistory h) {
     BinHistory prior=(BinHistory)0;
@@ -52,6 +52,9 @@ BinHistory binHistory(uint bin,ProbeHistory h) {
         prior.age+=abs(info.y)*w;
         prior.distance+=abs(hitDistance(b))*w;
         if(hitDistance(b)<0)moving+=w;
+        // Four reprojection taps can contribute independent evidence.
+        // Keep occlusion changes out of the importance prior for one frame.
+        else if(info.y>0)prior.coverage+=0.25*saturate(8.0*w);
     }
     float inv=1/max(prior.support,0.00001);
     prior.value*=inv;
@@ -59,27 +62,6 @@ BinHistory binHistory(uint bin,ProbeHistory h) {
     prior.distance*=inv*(moving>0?-1:1);
     prior.support=saturate(prior.support);
     return prior;
-}
-
-// Guide only. A nearest valid directional texel is cheap to query and
-// never supplies visibility or energy for the actual first segment.
-bool farGuide(GpuCamera cam,float3 p,float3 direction,out float3 value) {
-    value=0;
-    RcRegion region;
-    if(pc.directional==0 || !rcRegion(cam,p,region))return false;
-    int3 coord=region.cell+int3(round(region.fraction));
-    uint slot=rcIndex(coord,region.level);
-    uint physical=rcReady(pc.directional)[slot];
-    if(physical==0)return false;
-    uint ray=rcLayout.directionIndex(direction);
-    float3 sampleDir;
-    RcRay entry=rcSample(rcPage(pc.directional,physical),ray,cam.screen_and_counts.w,sampleDir);
-    if(entry.depthKey==65535u)return false;
-    if(entry.depthKey==0)return true;
-    float3 hit=rcLocation(cam,coord,region.level)+sampleDir*rcDepth(entry);
-    if(rcLightTag(cam,hit)!=(entry.depthKey>>16))return false;
-    value=unpackRadiance(entry.bounce);
-    return true;
 }
 
 // A directional change is local. A moving hand in one cone must not

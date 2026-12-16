@@ -119,7 +119,8 @@ pub struct GpuStreamStats {
     /// Unsupported receivers recovered by current world data or pixel history.
     pub probe_recovery: [u32; 2],
     /// Split cells, history and far-guided cells, reused, changed and live bins.
-    pub probe_directions: [u32; 6],
+    /// Last count is the intersection of history and far-guided cells.
+    pub probe_directions: [u32; 7],
     /// Tile-center samples, candidate sum, filtered tiles, stochastic tiles.
     pub light_work: [u32; 4],
     pub vsm_pages_requested: u32,

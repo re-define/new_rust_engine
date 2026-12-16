@@ -82,8 +82,16 @@ float lightingDensity(float3 radiance) {
     float peak=max(radiance.x,max(radiance.y,radiance.z));
     return sqrt(0.001+max(lightLuma(radiance),0.25*peak));
 }
+// The lighting field is a relative PDF over equal-area cells. Treat
+// unobserved mass as uniform, keep non-negligible BRDF lobes alive even
+// when every previous light sample in that direction was black.
 float jointDensity(float brdf,float light,float meanLight) {
-    float relative=light/max(meanLight,1.e-6);
-    return brdf*lerp(0.15,1.0,min(relative,4.0));
+    if(meanLight<=1.e-6)return brdf;
+    float relative=max(0.,light)/meanLight;
+    return max(brdf*relative,brdf>=0.1?0.1:0.);
+}
+float probeDensity(float brdf,float2 observed,float2 total) {
+    float mean=total.x/max(total.y,1.e-6);
+    return jointDensity(brdf,observed.x+mean*saturate(1.-observed.y),mean);
 }
 #endif
