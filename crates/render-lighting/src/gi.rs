@@ -321,7 +321,7 @@ impl RenderSystem for Gi12 {
                     buffers.push((c.id, Read));
                 }
                 let (label, queue) = if matches!(self, Bounce) {
-                    buffers.extend([(bounces.id, Read), (rays.id, Both)]);
+                    buffers.extend([(bounces.id, Read), (work.id, Read), (rays.id, Both)]);
                     ("GiTraceBounces", bounces.id)
                 } else {
                     // The optional producer publishes the actual buffer. If

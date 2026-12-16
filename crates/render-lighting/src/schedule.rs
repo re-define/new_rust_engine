@@ -414,6 +414,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
                 "View",
                 "CloudDensity",
                 "GiFirstHit",
+                "GiRayQueue",
                 "GiBounceQueue",
                 "WorldCache",
                 "WorldLightGrid",

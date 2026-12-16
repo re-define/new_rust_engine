@@ -109,15 +109,19 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
         incrementCounter(viewFeedback(cam),FB_GI_REUSE);
         return throughAir(air,outgoing);
     }
+    // Atomic compaction can reorder workgroups. Use the packed probe,
+    // direction and child for both shading and continuation, never the
+    // physical queue offset. The bounce points back to this original job.
+    uint job=((uint*)pc.work)[4+ray.output];
 #ifdef USE_RAY_QUERY
     if(!screen) {
-        uint path=ray.output^(continuation?0x5be0cd19u:0u);
+        uint path=job^(continuation?0x5be0cd19u:0u);
         direct=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,
             target.p,target.ng,target.n,target.diffuse,target.emission,path);
     }
 #endif
     if(!continuation && any(target.diffuse>0)) {
-        uint seed=mixBits(((uint*)pc.work)[4+ray.output]^mixBits(cam.screen_and_counts.w));
+        uint seed=mixBits(job^mixBits(cam.screen_and_counts.w));
         float3 next=cosineDirection(target.n,seed^0x5763b91du);
         enqueueBounce(offsetSurface(target.p,target.ng,next),next,target.diffuse*air.w,ray.output);
     }

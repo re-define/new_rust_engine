@@ -132,7 +132,9 @@ void cs_trace(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         if(age>0)ray=base?page->coarse[lane]:page->fine[rayIndex];
         bool rotate=((lane+mixBits(slot))&3u)==(cell.updates&3u);
         if(!base || cold || rotate) {
-            uint path=mixBits(slot)^(batch*64u+lane);
+            // Refinement priority can move the same texel to another batch.
+            // Keep base and fine texels in non-overlapping ranges.
+            uint path=mixBits(slot)^(base?RC_RAYS+rayIndex:rayIndex);
             ray=updateDirection(cam,center,direction,level,ray,age,path);
             if(base)page->coarse[lane]=ray;
             else page->fine[rayIndex]=ray;
