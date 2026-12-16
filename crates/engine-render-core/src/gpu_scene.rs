@@ -73,6 +73,7 @@ impl GpuMeshBuffers {
 }
 
 mod frame_buffers;
+mod light_history;
 mod memory;
 pub use memory::{MemoryPressure, RenderMemoryStats};
 mod pipelines;
@@ -127,6 +128,7 @@ pub struct GpuSceneCache {
     last_view_direction: glam::Vec3,
     last_frame_index: u64,
     previous_view: Option<systems::ViewKey>,
+    key_history: light_history::KeyHistory,
     previous_jitter: [f32; 2],
     instances: instances::Instances,
     frame_stamp: u64,
@@ -531,6 +533,7 @@ impl GpuSceneCache {
             last_view_direction: glam::Vec3::ZERO,
             last_frame_index: 0,
             previous_view: None,
+            key_history: Default::default(),
             previous_jitter: [0.; 2],
             instances: instances::Instances::default(),
             frame_stamp: 0,

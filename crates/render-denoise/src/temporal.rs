@@ -58,16 +58,16 @@ impl RenderSystem for Temporal {
             Image::all(bb.motion_vectors, Access::ShaderSampledRead),
             Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
         ];
-        let mut buffers = vec![
-            (
-                rdg.track_buffer(t.vis64_buf.handle),
-                Buffer::ComputeStorageRead,
-            ),
-            (
+        let mut buffers = vec![(
+            rdg.track_buffer(t.vis64_buf.handle),
+            Buffer::ComputeStorageRead,
+        )];
+        if !matches!(self, Self::Shadow) {
+            buffers.push((
                 rdg.track_buffer(frame.world_light_grid.handle),
                 Buffer::ComputeStorageRead,
-            ),
-        ];
+            ));
+        }
         let mut visibility = [0; 2];
         let (pass, names, source, image) = match self {
             Self::Shadow => {

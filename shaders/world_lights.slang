@@ -16,10 +16,13 @@ uint influenceIndex(int3 c) {
         + uint(c.x+WORLD_GRID.x*(c.y+WORLD_GRID.y*c.z));
 }
 
-uint incidentKey(GpuCamera cam,float3 p) {
-    uint sig=cam.skyRevision^(cam.camera_flags&(CAMERA_FLAG_SUN_SHADOW|CAMERA_FLAG_LOCAL_SHADOW));
+uint localRevision(GpuCamera cam,float3 p) {
     int3 c=int3(floor((p-gridOrigin(cam))/float(WORLD_LIGHT_CELL)));
-    if(any(c<0)||any(c>=WORLD_GRID))return sig;
-    return sig ^ ((uint*)cam.world_light_grid)[influenceIndex(c)];
+    if(any(c<0)||any(c>=WORLD_GRID))return 0;
+    return ((uint*)cam.world_light_grid)[influenceIndex(c)];
+}
+uint incidentKey(GpuCamera cam,float3 p) {
+    return cam.skyRevision ^ localRevision(cam,p)
+        ^ (cam.camera_flags&(CAMERA_FLAG_SUN_SHADOW|CAMERA_FLAG_LOCAL_SHADOW));
 }
 #endif

@@ -472,14 +472,13 @@ fn lighting(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("TemporalShadow")
-            .after(&["RayShadow", "VsmResolve", "WorldLightGrid"])
+            .after(&["RayShadow", "VsmResolve"])
             .reads(&[
                 "ShadowMask",
                 "MotionVectors",
                 "Visibility",
                 "View",
                 "GBuffer",
-                "WorldLightGrid",
             ])
             .writes(&["FilteredShadow"]),
         Temporal::Shadow,

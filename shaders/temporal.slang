@@ -26,7 +26,6 @@ bool receiver(GpuCamera cam,uint2 px,out Receiver s) {
        !reconstructWorldPosFromVis64(cam,pc.vis,px,cam.screen_and_counts.xy,s.p)) return false;
     s.depth=abs(mul(cam.view,float4(s.p,1)).z);
     s.motion=gTextures[pc.motion].Load(int3(px,0));
-    s.lighting=historyLighting(cam,s.p);
     return s.motion.w>0;
 }
 uint2 guide(Receiver s,uint age) {
@@ -62,6 +61,8 @@ void cs_shadow(uint3 id:SV_DispatchThreadID){
     Receiver s;
     uint4 outValue=uint4(asuint(1.0),0,0,0);
     if(receiver(cam,px,s)) {
+        // Local emitters cannot invalidate primary shadow visibility.
+        s.lighting=mixBits(cam.skyRevision^cam.surfaceEpoch)>>18;
         float v=saturate(gTextures[pc.image].Load(int3(px,0)).r);
         float m2=v*v;
         uint age=1;
@@ -104,6 +105,8 @@ void cs_direct(uint3 id:SV_DispatchThreadID) {
         ((uint4*)pc.current)[i]=0;
         return;
     }
+    // Only the sampled local contribution enters this history.
+    s.lighting=mixBits(localRevision(cam,s.p)^cam.surfaceEpoch)>>18;
     float3 value=unpackRadiance(raw-1u);
     float3 filtered=value;
     float y=luma(value);
@@ -246,6 +249,7 @@ void cs_specular(uint3 id:SV_DispatchThreadID){
         ((uint4*)pc.current)[i]=0;
         return;
     }
+    s.lighting=historyLighting(cam,s.p);
     float3 value=unpackRadiance(trace.x);
     uint age=1;
     uint4 old;

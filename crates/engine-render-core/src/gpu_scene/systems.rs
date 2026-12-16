@@ -551,19 +551,7 @@ impl GpuSceneCache {
         let light_count = self.active_light_count;
         let cell = f64::from(crate::layout::draw_flags::WORLD_LIGHT_CELL);
         let anchor = (cam_wp / cell).floor();
-        // Quantize slow celestial motion, reject abrupt changes immediately.
-        let mut sky_revision = weather_revision;
-        if let Some(light) = primary {
-            for f in light
-                .dir_and_type
-                .into_iter()
-                .chain(light.color_and_power)
-                .chain([light.shape_params[0]])
-            {
-                sky_revision =
-                    (sky_revision ^ (f * 256.).round() as i32 as u32).wrapping_mul(16777619);
-            }
-        }
+        let sky_revision = self.key_history.update(primary, weather_revision);
 
         let direction = (cam.target - cam.world_pos).as_vec3().normalize_or_zero();
         let view_key = ViewKey {
