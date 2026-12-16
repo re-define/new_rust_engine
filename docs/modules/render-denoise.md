@@ -10,7 +10,7 @@
 
 1. `TemporalShadow` 在直接光前以十字邻域限制主光可见率。无主光或关闭投影时跳过。
 2. `TemporalDirect` 只重建直接光里的随机分量。Mega 模式和启用局部阴影的逐灯模式都能产生这份信号，后者对面积光采样但无需选灯位表。按重投影、局部灯光修订、亮度矩与邻域裁剪更新估计。首帧或遮挡显著变化时只用同一表面的当前样本。将差量加回照明，保留确定性分量。详见[直接光重建与实测](../direct-lighting.md)。
-3. `GiIntegrate` 对变长射线队列求均值和二阶矩。`GiFilter1`、`GiFilter2` 与 `Gi12Resolve` 在漫反射颜色调制前过滤，按亮度方差和局部遮挡版本决定跨帧重用。[间接光重建](../world-cache.md)给出计算依据。之后 `DenoiseAtrousPass` 负责屏幕空间保边合成。
+3. `GiScatterDirections` 对同一方向格求辐射度和亮度二阶矩。`GiFilter1`、`GiFilter2` 在同一世界方向上过滤，`GiIntegrate` 还原归一化辐照度，`Gi12Resolve` 在漫反射颜色调制前插值，按亮度方差和局部遮挡版本决定跨帧重用。[间接光重建](../world-cache.md)给出计算依据。之后 `DenoiseAtrousPass` 负责屏幕空间保边合成。
 4. `TemporalReflections` 验证接收面和命中点，使用方向、距离、粗糙度、来源及反射物的屏幕运动。离屏速度未知时缩短历史。反射合成把不稳定程度传给最终 TAA。
 
 ## 历史和依赖

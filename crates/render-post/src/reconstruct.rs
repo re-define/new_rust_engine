@@ -16,21 +16,22 @@ struct GuidePush {
     camera: u64,
     visibility: u64,
     reflections: u64,
+    indirect: u64,
     motion: u32,
     albedo: u32,
     normal: u32,
     brdf: u32,
     depth_out: u32,
     motion_out: u32,
-    rays: [u32; 4],
+    rays: [u32; 6],
 }
-const _: () = assert!(size_of::<GuidePush>() == 64);
+const _: () = assert!(size_of::<GuidePush>() == 80);
 
 #[derive(Clone, Copy)]
 struct Inputs {
     depth: RdgImageId,
     motion: RdgImageId,
-    rays: Option<[RdgImageId; 4]>,
+    rays: Option<[RdgImageId; 6]>,
 }
 
 pub(super) fn external_or_scaled(env: &RenderContext) -> bool {
@@ -69,13 +70,14 @@ impl RenderSystem for ReconstructionGuides {
             camera: gpu.frame_bufs[env.frame_slot].camera_buf.device_address,
             visibility: t.vis64_buf.device_address,
             reflections: 0,
+            indirect: 0,
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
-            brdf: gpu.brdf_lut_slot,
+            brdf: gpu.lighting_luts.brdf,
             depth_out: rdg.image_info(depth).storage_slot,
             motion_out: rdg.image_info(motion).storage_slot,
-            rays: [u32::MAX; 4],
+            rays: [u32::MAX; 6],
         };
         if let Some(outputs) = rays {
             images.extend(
@@ -92,6 +94,10 @@ impl RenderSystem for ReconstructionGuides {
                 rdg.track_buffer(gpu.material_table_buf.handle),
                 Buffer::ComputeStorageRead,
             ));
+            if let Some(signal) = bb.get_custom::<engine_render_core::DiffuseSignal>() {
+                buffers.push((signal.0.id, Buffer::ComputeStorageRead));
+                pc.indirect = signal.0.address;
+            }
             if let Some(signal) = bb.get_custom::<SpecularSignal>() {
                 ensure!(
                     !signal.temporal,
@@ -162,12 +168,21 @@ pub(super) fn resolve(
     images.extend([depth, motion].map(|id| (id, Access::ShaderSampledRead)));
     let guides = rays.map(|ids| {
         images.extend(ids.map(|id| (id, Access::ShaderSampledRead)));
-        let [diffuse, specular, normal_roughness, hit_distance] = ids.map(|id| rdg.image_info(id));
+        let [
+            diffuse,
+            specular,
+            normal_roughness,
+            hit_distance,
+            diffuse_distance,
+            disocclusion,
+        ] = ids.map(|id| rdg.image_info(id));
         RayGuides {
             diffuse,
             specular,
             normal_roughness,
             hit_distance,
+            diffuse_distance,
+            disocclusion,
         }
     });
     let dt = input.time.input;

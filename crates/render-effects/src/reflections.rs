@@ -105,7 +105,7 @@ impl RenderSystem for Reflections {
                 bb.get_custom::<SpecularSignal>()
                     .is_some_and(|s| s.temporal),
             ),
-            brdf: scene.brdf_lut_slot,
+            brdf: scene.lighting_luts.brdf,
             output: rdg.image_info(bb.reflections).storage_slot,
             width: w,
             height: h,

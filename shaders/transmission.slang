@@ -165,7 +165,9 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
             weight*=air.a;
             uint2 px;
             float3 value;
-            if(projectPixel(cam,p,px) && visibleRadiance(cam,pc.visibility,pc.lighting,pc.normal,p,dir,value)) {
+            float2 uv;
+            if(visibleProjection(cam,pc.visibility,pc.normal,p,dir,px,uv)) {
+                value=gTextures[pc.lighting].Load(int3(px,0)).rgb;
                 uint slot=surfaceKey(cam,px)&1023u;
                 if(sameMaterial(hit,slot) && !clearMedium(surfaceMaterial(cam,slot))) return light+weight*value;
             }

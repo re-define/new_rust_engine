@@ -13,7 +13,7 @@
 3. `MegaLightsDirect` 或 `ClusteredDirect` 使用同一套灯具、BRDF 和投影开关。前者限制局部灯可见性查询次数，后者在同一候选表内逐灯计算。切换时需同时观察灯表截断、光源面积采样和局部光可见性。
 4. `PrepareWorldCache` 到 `PublishWorldCache` 完成表面采样、离屏直接光和跨交点回传。`GiPlaceUniform` 放基础探针，`GiMarkAdaptive` 找支持不足的接收点，`GiSpawnAdaptive` 去重并补点。
 5. `RadianceMark` 从屏幕探针请求空间探针。`RadianceRank`、`RadianceBudget`、`RadianceCompact` 决定本帧更新，`RadianceTrace` 写入方向光照和深度。
-6. `GiScheduleRays` 把有效方向压紧为 GPU 队列。`Gi12TraceProbes` 依次考虑屏幕、真实表面及剩余远段，`GiIntegrate` 合并可变数量的样本。双层滤波和像素重建之后合成两类照明。反射替换镜面环境项，玻璃再读取透射背景。
+6. `GiScheduleRays` 把有效方向压紧为 GPU 队列。`Gi12TraceProbes` 依次考虑屏幕、真实表面及剩余远段，`GiTraceBounces` 独立追踪未完成的反弹。`GiScatterDirections` 把 8×8 方向归入 4×4 方向格。可选双层方向滤波之后才执行 `GiIntegrate`，`GiResolve` 负责像素重建和光线重建输入。反射替换镜面环境项，玻璃再读取透射背景。
 
 ## 城区灯光怎样参与一帧
 

@@ -264,6 +264,7 @@ fn main() {
         ("GI_MARK_COMP", "gi.slang", "cs_mark", "compute", "gi_mark.comp.spv", &[]),
         ("GI_SPAWN_COMP", "gi.slang", "cs_spawn", "compute", "gi_spawn.comp.spv", &[]),
         ("GI_SCHEDULE_COMP", "gi.slang", "cs_schedule", "compute", "gi_schedule.comp.spv", &[]),
+        ("GI_SCATTER_COMP", "gi.slang", "cs_scatter", "compute", "gi_scatter.comp.spv", &[]),
         ("GI_INTEGRATE_COMP", "gi.slang", "cs_integrate", "compute", "gi_integrate.comp.spv", &[]),
         ("RC_BEGIN_COMP", "radiance_update.slang", "cs_begin", "compute", "rc_begin.comp.spv", &[]),
         ("RC_MARK_COMP", "radiance_update.slang", "cs_mark", "compute", "rc_mark.comp.spv", &[]),

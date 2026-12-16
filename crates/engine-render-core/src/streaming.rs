@@ -94,7 +94,7 @@ pub struct GpuStreamStats {
     pub radiance: [u32; 6],
     /// Additional compatible observations incorporated in this publication.
     pub radiance_merged: u32,
-    /// First-bounce probe directions avoided after validating the receiver.
+    /// Backfacing first-bounce strata omitted after subdivision.
     pub gi_saved_rays: u32,
     /// Surface cache hash queries, insert work and final gather source counts.
     /// Field order follows feedback::WC_QUERIES through feedback::GI_RAYS.
@@ -103,8 +103,14 @@ pub struct GpuStreamStats {
     pub light_guide: [u32; 4],
     /// Directional clipmap demand, work and source counters in feedback order.
     pub directional: [u32; 9],
+    /// Base and refined world rays, allocation misses and live pages.
+    pub radiance_pages: [u32; 4],
     /// Marked tiles, diffuse receivers and those without interpolation support.
     pub probe_coverage: [u32; 3],
+    /// Unsupported receivers recovered by current world data or pixel history.
+    pub probe_recovery: [u32; 2],
+    /// Split cells, history and far-guided cells, reused, changed and live bins.
+    pub probe_directions: [u32; 6],
     /// Tile-center samples, candidate sum, filtered tiles, stochastic tiles.
     pub light_work: [u32; 4],
     pub vsm_pages_requested: u32,

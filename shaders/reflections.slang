@@ -39,6 +39,10 @@ float3 projectToScreen(float4 clip) {
 // Project once, then linearly interpolate reciprocal depth along the screen segment.
 // Reject depth discontinuities instead of reflecting a foreground silhouette onto
 // the surface behind it. Only read the G-buffer where the ray remains on screen.
+float coneRadius(float pixels,float rough) {
+    return clamp(pixels*rough*rough*0.38,0.5,5.5);
+}
+
 float3 trace(float4 origin, float4 step, float rough, float2 size, out float cone) {
     cone = 0;
     float lengthLimit = lerp(94.0, 18.0, saturate(rough*rough*4.0));
@@ -84,7 +88,7 @@ float3 trace(float4 origin, float4 step, float rough, float2 size, out float con
         float2 border = min(hit.xy, 1.0-hit.xy);
         float fade = smoothstep(0.002,0.072,min(border.x,border.y));
         float confidence = fade * (1.0-smoothstep(thickness * 0.35, thickness, relativeError));
-        cone = clamp(high * pixels * rough * rough * 0.38, 0.5, 5.5);
+        cone = coneRadius(high*pixels,rough);
         return float3(hit.xy, confidence);
     }
     return 0;
@@ -160,7 +164,17 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
             float3 point=start+ray.t*dir;
             float3 value=far.radiance;
             bool onScreen=false;
-            if(found)onScreen=visibleRadiance(cam,pc.visibility,pc.lighting,pc.normal,point,dir,value);
+            if(found) {
+                uint2 px;
+                float2 uv;
+                onScreen=visibleProjection(cam,pc.visibility,pc.normal,point,dir,px,uv);
+                if(onScreen) {
+                    // A change of visibility provider must not change the
+                    // reconstruction footprint on the same hit.
+                    float pixels=length((uv-projectToScreen(origin).xy)*cam.screen_and_counts.xy);
+                    value=screenLight(uv,coneRadius(pixels,rough));
+                }
+            }
             if(found && !onScreen){
                 SurfaceData s;
                 float spread=max(1.0/pc.height,0.25*rough*rough);

@@ -23,7 +23,7 @@ impl Target {
 pub struct GuideImages {
     depth: Target,
     motion: Target,
-    rays: Option<[Target; 4]>,
+    rays: Option<[Target; 6]>,
 }
 impl GuideImages {
     pub(crate) fn allocate(
@@ -57,6 +57,8 @@ impl GuideImages {
                 target("GuideSpecular", rgba)?,
                 target("GuideNormalRoughness", rgba)?,
                 target("GuideSpecularDistance", vk::Format::R32_SFLOAT)?,
+                target("GuideDiffuseDistance", vk::Format::R32_SFLOAT)?,
+                target("GuideDisocclusion", vk::Format::R16_SFLOAT)?,
             ])
         } else {
             None
@@ -70,7 +72,7 @@ impl GuideImages {
     pub fn declare(
         &self,
         rdg: &mut GpuSystemGraph,
-    ) -> (RdgImageId, RdgImageId, Option<[RdgImageId; 4]>) {
+    ) -> (RdgImageId, RdgImageId, Option<[RdgImageId; 6]>) {
         (
             self.depth.declare(rdg),
             self.motion.declare(rdg),

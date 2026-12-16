@@ -30,7 +30,7 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level) {
     // Keep skinned or moving geometry out of the persistent far field.
     // A reserved depth invalidates just this direction until its refresh.
     if(target.moving){result.depthKey=65535u; return result;}
-    RadianceRecord l;
+    RadianceRecord l=(RadianceRecord)0;
     bool cached=pc.cache!=0 && any(target.diffuse>0)
         && readCache(cam,pc.cache,describe(cam,target),l);
     float3 value;
@@ -50,6 +50,45 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level) {
 }
 
 groupshared RcCell sharedCell;
+groupshared float3 baseSignal[RC_BASE];
+groupshared uint priorities[RC_BASE],previousStamps[RC_BASE];
+groupshared uint selected[RC_REFINEMENTS];
+
+uint refinementPriority(uint slot,uint lane,uint mask,uint tick,uint last) {
+    float3 d=equalAreaCenter(lane,RC_BASE_RES);
+    float response=0;
+    [loop]while(mask!=0) {
+        uint bit=firstbitlow(mask);
+        mask&=mask-1u;
+        response=max(response,dot(d,equalAreaCenter(bit,4)));
+    }
+    float3 current=baseSignal[lane];
+    float3 x=baseSignal[lane^1u];
+    float3 y=baseSignal[lane^RC_BASE_RES];
+    float edge=max(abs(current.y-x.y),abs(current.y-y.y));
+    float contrast=max(abs(current.x-x.x),abs(current.x-y.x));
+    float detail=saturate(2.0*edge)+saturate(contrast);
+    float light=sqrt(current.x);
+    // Dark directions eventually get visits too. Two reserved blocks
+    // walk all 64 parents in 32 updates, independent of their priority.
+    float refresh=last==0?1:saturate(float(tick+1u-last)/16);
+    float score=(0.1+response)*(0.05+light+0.5*detail)*(0.3+0.7*refresh)+current.z;
+    uint rotation=(2u*sharedCell.updates+mixBits(slot))&63u;
+    if(((lane-rotation)&63u)<2u)score+=64;
+    return (uint(score*65536.0)<<6u)|lane;
+}
+
+RcRay updateDirection(GpuCamera cam,float3 center,float3 direction,uint level,RcRay old,uint age) {
+    RcRay ray=traceDirection(cam,center,direction,level);
+    if(age>0 && age<=RC_TTL && ray.depthKey!=0 && ray.depthKey!=65535u &&
+       (old.depthKey>>16)==(ray.depthKey>>16) && old.depthKey!=0 && old.depthKey!=65535u &&
+       abs(rcDepth(old)-rcDepth(ray))<0.12*rcStep(level)) {
+        float alpha=max(1.0/float(min(sharedCell.updates,6u)+1),saturate(float(age)/24.0));
+        ray.bounce=packRadiance(lerp(unpackRadiance(old.bounce),unpackRadiance(ray.bounce),alpha));
+    }
+    return ray;
+}
+
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_trace(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
@@ -58,26 +97,56 @@ void cs_trace(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     GpuCamera cam=*(GpuCamera*)pc.camera;
     RcCell cell=sharedCell;
+    uint now=cam.screen_and_counts.w;
     uint level=slot/RC_CELLS;
     float3 center=rcLocation(cam,cell.cell,level);
-    RcRay ray=traceDirection(cam,center,rcDirection(lane),level);
-    RcRay* tile=rcTile(pc.data,slot);
-    if(cell.updates>0 && ray.depthKey!=0) {
-        RcRay old=tile[lane];
-        // Never average two unrelated depth layers or keep a newly
-        // occluded miss alive. High age also weakens the prior.
-        uint age=cam.screen_and_counts.w-cell.frame;
-        if((old.depthKey>>16)==(ray.depthKey>>16) && old.depthKey!=0 &&
-           abs(rcDepth(old)-rcDepth(ray))<0.12*rcStep(level)) {
-            float alpha=max(1.0/float(cell.updates+1),saturate(float(age)/24.0));
-            ray.bounce=packRadiance(lerp(unpackRadiance(old.bounce),unpackRadiance(ray.bounce),alpha));
+    bool cold=cell.updates==0;
+    RcPage* page=rcPage(pc.data,cell.page);
+    previousStamps[lane]=cold?0u:page->stamp[lane];
+    if(cold)page->stamp[lane]=0;
+    // Keep a single compiled copy of the material and ray-query path.
+    // Batch zero fills the entire initial sphere or rotates one quarter.
+    // Subsequent batches trace 4x4 leaves in the selected parent cells.
+    [loop]for(uint batch=0;batch<=RC_REFINEMENTS/4;batch++) {
+        if(batch==1) {
+            GroupMemoryBarrierWithGroupSync();
+            uint mask=rcDemand()[slot]&65535u;
+            uint key=refinementPriority(slot,lane,mask,now,previousStamps[lane]);
+            priorities[lane]=key;
+            GroupMemoryBarrierWithGroupSync();
+            uint rank=0;
+            [unroll]for(uint i=0;i<RC_BASE;i++)rank+=uint(priorities[i]>key);
+            if(rank<RC_REFINEMENTS)selected[rank]=lane;
+            GroupMemoryBarrierWithGroupSync();
+        }
+        bool base=batch==0;
+        uint parent=lane;
+        if(!base)parent=selected[(batch-1u)*4u+lane/16u];
+        uint rayIndex=base?lane:rcFineIndex(parent,lane%16u);
+        float3 direction=base?equalAreaCenter(lane,RC_BASE_RES):rcDirection(rayIndex);
+        uint last=previousStamps[parent];
+        uint age=base?(cold?0:now-cell.frame):(last==0?0:now+1u-last);
+        RcRay ray=(RcRay)0;
+        if(age>0)ray=base?page->coarse[lane]:page->fine[rayIndex];
+        bool rotate=((lane+mixBits(slot))&3u)==(cell.updates&3u);
+        if(!base || cold || rotate) {
+            ray=updateDirection(cam,center,direction,level,ray,age);
+            if(base)page->coarse[lane]=ray;
+            else page->fine[rayIndex]=ray;
+            countCache(pc.feedback,base?FB_RC_COARSE:FB_RC_REFINED);
+        }
+        if(base) {
+            float depth=ray.depthKey==0?RC_EXTENT:rcDepth(ray);
+            baseSignal[lane]=float3(lightLuma(unpackRadiance(ray.bounce)),log2(1+depth),
+                                    ray.depthKey==65535u?1.5:0.0);
         }
     }
-    tile[lane]=ray;
-    if(lane==0){
-        cell.frame=cam.screen_and_counts.w;
-        cell.updates=min(cell.updates+1,6u);
+    GroupMemoryBarrierWithGroupSync();
+    if(lane<RC_REFINEMENTS)page->stamp[selected[lane]]=now+1u;
+    if(lane==0) {
+        cell.frame=now;
+        cell.updates=cell.updates==0xffffffffu?1u:cell.updates+1u;
         rcCells(pc.data)[slot]=cell;
-        rcReady(pc.data)[slot]=1;
+        rcReady(pc.data)[slot]=cell.page;
     }
 }

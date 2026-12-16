@@ -173,6 +173,10 @@ pub(super) fn run_benchmark(
     let mut world_cache = [0u64; 16];
     let mut light_guide = [0u64; 4];
     let mut directional = [0u64; 9];
+    let mut peak_radiance_pages = [0u32; 2];
+    let mut radiance_pages = [0u64; 4];
+    let mut probe_directions = [0u64; 6];
+    let mut probe_recovery = [0u64; 2];
     let mut probe_coverage = [0u64; 3];
     let mut radiance = [0u64; 6];
     let (mut merged, mut saved_rays) = (0u64, 0u64);
@@ -251,6 +255,18 @@ pub(super) fn run_benchmark(
             *sum += u64::from(count);
         }
         for (sum, count) in world_cache.iter_mut().zip(gs.world_cache) {
+            *sum += u64::from(count);
+        }
+        for (peak, count) in peak_radiance_pages.iter_mut().zip(&gs.radiance_pages[2..]) {
+            *peak = (*peak).max(*count);
+        }
+        for (sum, count) in radiance_pages.iter_mut().zip(gs.radiance_pages) {
+            *sum += u64::from(count);
+        }
+        for (sum, count) in probe_directions.iter_mut().zip(gs.probe_directions) {
+            *sum += u64::from(count);
+        }
+        for (sum, count) in probe_recovery.iter_mut().zip(gs.probe_recovery) {
             *sum += u64::from(count);
         }
         for (sum, count) in probe_coverage.iter_mut().zip(gs.probe_coverage) {
@@ -881,12 +897,27 @@ pub(super) fn run_benchmark(
     }
     if probe_coverage[1] != 0 {
         let [marked, pixels, gaps] = probe_coverage.map(|x| x as f64 / n);
+        let [surface, history] = probe_recovery.map(|x| x as f64 / n);
+        println!(
+            "Probe fallback    surface={surface:.1} history={history:.1} unresolved={:.1} supported={:.3}%",
+            gaps - surface - history,
+            100. * (1. - (gaps - surface - history) / pixels.max(1.))
+        );
         println!(
             "Probe coverage    marked={marked:.1} receivers={pixels:.1} missing={gaps:.1} coverage={:.3}%",
             100. * (1. - gaps / pixels.max(1.))
         );
     }
     if radiance[0] > 0 {
+        let [coarse, refined, stalls, pages] = radiance_pages.map(|v| v as f64 / n);
+        println!(
+            "Radiance pages    base_rays={coarse:.1} fine_rays={refined:.1} stalls={stalls:.1} live={pages:.1} total_misses={} peak_misses={} peak_live={}",
+            radiance_pages[2], peak_radiance_pages[0], peak_radiance_pages[1]
+        );
+        let [split, history, far, reuse, change, active] = probe_directions.map(|v| v as f64 / n);
+        println!(
+            "Probe directions  split={split:.1} history={history:.1} far={far:.1} reused={reuse:.1} changed={change:.1} bins={active:.1}"
+        );
         let [primary, adaptive, reused, offers, stored, reflected] =
             radiance.map(|count| count as f64 / n);
         println!(

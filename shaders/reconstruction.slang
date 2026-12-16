@@ -2,9 +2,9 @@ import common;
 #include "bsdf.slang"
 
 struct GuidePush {
-    uint64_t camera,visibility,reflections;
+    uint64_t camera,visibility,reflections,indirect;
     uint motion,albedo,normal,brdf;
-    uint depthOut,motionOut,diffuseOut,specularOut,normalOut,distanceOut;
+    uint depthOut,motionOut,diffuseOut,specularOut,normalOut,distanceOut,diffuseDistanceOut,changeOut;
 };
 [[vk::push_constant]] ConstantBuffer<GuidePush> pc;
 
@@ -55,5 +55,12 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
     gStorageImages[pc.diffuseOut][px]=float4(diffuse,1);
     gStorageImages[pc.specularOut][px]=float4(specular,1);
     gStorageImages[pc.normalOut][px]=normalRough;
+    float2 indirect=float2(65504,0);
+    if(valid && pc.indirect!=0) {
+        uint word=((uint*)pc.indirect)[index];
+        indirect=spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $word; };
+    }
+    gStorageImages[pc.diffuseDistanceOut][px]=float4(indirect.x,0,0,0);
+    gStorageImages[pc.changeOut][px]=float4(saturate(indirect.y),0,0,0);
     gStorageImages[pc.distanceOut][px]=float4(reflectedDistance(metadata),0,0,0);
 }

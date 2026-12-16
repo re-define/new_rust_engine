@@ -27,7 +27,16 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.world_cache = gpu_fb.raw[feedback::WC_QUERIES..=feedback::GI_RAYS]
         .try_into()
         .unwrap();
+    st.probe_recovery = gpu_fb.raw[feedback::GI_SURFACE_RESCUE..=feedback::GI_HISTORY_RESCUE]
+        .try_into()
+        .unwrap();
     st.probe_coverage = gpu_fb.raw[feedback::GI_DEMAND..=feedback::GI_GAPS]
+        .try_into()
+        .unwrap();
+    st.probe_directions = gpu_fb.raw[feedback::GI_SPLIT..=feedback::GI_BIN_ACTIVE]
+        .try_into()
+        .unwrap();
+    st.radiance_pages = gpu_fb.raw[feedback::RC_COARSE..=feedback::RC_OCCUPIED]
         .try_into()
         .unwrap();
     st.directional = gpu_fb.raw[feedback::RC_MARKED..=feedback::RC_REFLECTED]

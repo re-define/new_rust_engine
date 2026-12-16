@@ -70,11 +70,17 @@ pub mod draw_flags {
         WC_VERTICES: u32 = 3;
         WC_MAX_AGE: u32 = 32;
         WC_HISTORY: u32 = 16;
-        RC_SIDE: u32 = 16;
+        RC_SIDE: u32 = 48;
         RC_LEVELS: u32 = 4;
-        RC_RES: u32 = 8;
-        RC_BUDGET: u32 = 192;
+        RC_RES: u32 = 32;
+        RC_BASE_RES: u32 = 8;
+        RC_REFINEMENTS: u32 = 8;
+        RC_BUDGET: u32 = 150;
         RC_TTL: u32 = 48;
+        RC_PAGES: u32 = RC_BUDGET * (RC_TTL + 1);
+        PROBE_SPACING: u32 = 16;
+        PROBE_TRACE_SIDE: u32 = 8;
+        PROBE_GATHER_SIDE: u32 = 4;
         PROBE_ROW_GROUPS: u32 = 65535;
         GUIDE_CELLS: u32 = 32768;
         GUIDE_TTL: u32 = 16;
@@ -239,7 +245,19 @@ pub mod feedback {
         GUIDE_HITS: usize = 61;
         GUIDE_EXTRA: usize = 62;
         GUIDE_CONFLICTS: usize = 63;
+        GI_SPLIT: usize = 64;
+        GI_LIT_HISTORY: usize = 65;
+        GI_LIT_FAR: usize = 66;
+        GI_BIN_REUSE: usize = 67;
+        GI_BIN_CHANGE: usize = 68;
+        GI_BIN_ACTIVE: usize = 69;
+        RC_COARSE: usize = 70;
+        RC_REFINED: usize = 71;
+        RC_PAGE_STALL: usize = 72;
+        RC_OCCUPIED: usize = 73;
+        GI_SURFACE_RESCUE: usize = 74;
+        GI_HISTORY_RESCUE: usize = 75;
     }
-    pub const WORD_COUNT: usize = 64;
-    const _: () = assert!(GUIDE_CONFLICTS < WORD_COUNT);
+    pub const WORD_COUNT: usize = 76;
+    const _: () = assert!(GI_HISTORY_RESCUE < WORD_COUNT);
 }

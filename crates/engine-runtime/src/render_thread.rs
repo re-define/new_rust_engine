@@ -114,6 +114,7 @@ impl RenderThread {
                         reconstruction,
                         dag_cache_dir,
                         &io,
+                        &workers,
                     )?;
                     let transfer = GpuTransferStaging::new(Arc::clone(&device))?;
                     let rhi = RhiThread::spawn(

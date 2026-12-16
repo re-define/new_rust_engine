@@ -1,10 +1,12 @@
-//! Adaptive diffuse probes and screen-space reconstruction. World-space
-//! observations are resolved by the independently scheduled cache provider.
+//! Directional screen gather. Placement, visibility, filtering and
+//! integration are independent graph nodes and have separate timings.
+use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    ComputeBuffer, GpuCommand, GpuSystemGraph, IndirectMode, RdgBufferUsage as Buffer,
-    RdgImageAccess as Image, RdgQueue, RdgUsage as Usage, RenderBlackboard, RenderContext,
-    RenderSystem,
+    ComputeBuffer, DirectionalCache, GpuCommand, GpuSystemGraph, IndirectMode, LightingCacheFrame,
+    PixelHistory, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Usage,
+    RenderBlackboard, RenderContext, RenderSystem,
+    layout::draw_flags::{PROBE_GATHER_SIDE, PROBE_ROW_GROUPS, PROBE_SPACING, PROBE_TRACE_SIDE},
 };
 
 #[repr(C)]
@@ -19,49 +21,59 @@ struct GiPush {
     work: u64,
     ray_lights: u64,
     directional: u64,
-    prev_pixels: u64,
-    pixels: u64,
+    history_src: u64,
+    history_dst: u64,
     bindings: u64,
     direct: u32,
     indirect: u32,
     normal: u32,
     albedo: u32,
-    _pad: u32,
+    noise: u32,
     history: u32,
     motion: u32,
     step_size: u32,
 }
-const _: () = assert!(std::mem::size_of::<GiPush>() == 128);
+const _: () = assert!(size_of::<GiPush>() == 128);
+const BINS: u32 = PROBE_GATHER_SIDE * PROBE_GATHER_SIDE;
+const RAYS: u32 = PROBE_TRACE_SIDE * PROBE_TRACE_SIDE;
+const _: () = assert!(PROBE_SPACING == 16 && RAYS == 64 && BINS == 16);
 
-/// Frame-local slots and addresses. A custom probe filter can reuse these
-/// without looking up a name or re-importing the same physical allocation.
 #[derive(Clone, Copy)]
-pub struct GiResources {
-    pub probes: ComputeBuffer,
-    pub filter: Option<(ComputeBuffer, ComputeBuffer, ComputeBuffer)>,
-    requests: ComputeBuffer,
-    work: ComputeBuffer,
-    rays: ComputeBuffer,
-    push: GiPush,
+struct Filter {
+    previous: ComputeBuffer,
+    filtered: ComputeBuffer,
+    pixels: PixelHistory,
 }
 
-/// Placement-to-cache interface. Each 48-byte Probe starts with position
-/// and normal/depth. A non-positive depth is a missing seed. Providers can
-/// replace placement without exposing any denoiser or queue internals.
+#[derive(Clone, Copy)]
+struct GiResources {
+    seeds: ScreenProbeSeeds,
+    directions: ComputeBuffer,
+    filter: Option<Filter>,
+    scratch: ComputeBuffer,
+    work: ComputeBuffer,
+    bounces: ComputeBuffer,
+    rays: ComputeBuffer,
+}
+
+/// The first 32 bytes of each 48-byte record are position/tag and
+/// normal/depth. Nonpositive depth marks an empty slot. No queue offsets,
+/// history layout or filtering decisions are exposed to cache providers.
 #[derive(Clone, Copy)]
 pub struct ScreenProbeSeeds {
     pub samples: ComputeBuffer,
     pub count: u32,
 }
 
-pub(crate) fn probe_dispatch(count: u32) -> [u32; 3] {
-    use engine_render_core::layout::draw_flags::PROBE_ROW_GROUPS;
-    let groups = count.div_ceil(64);
+fn dispatch_groups(groups: u32) -> [u32; 3] {
     [
         groups.min(PROBE_ROW_GROUPS),
         groups.div_ceil(PROBE_ROW_GROUPS).max(1),
         1,
     ]
+}
+pub(crate) fn probe_dispatch(count: u32) -> [u32; 3] {
+    dispatch_groups(count.div_ceil(64))
 }
 
 #[derive(Clone, Copy)]
@@ -72,74 +84,56 @@ pub enum Gi12 {
     Spawn,
     Schedule,
     Trace,
-    Integrate,
+    Bounce,
+    Scatter,
     Filter1,
     Filter2,
+    Integrate,
     Resolve,
 }
 
-fn prepare(
-    env: &RenderContext,
-    rdg: &mut GpuSystemGraph,
-    bb: &mut RenderBlackboard,
-) -> anyhow::Result<()> {
-    let cache = bb.get_custom::<engine_render_core::LightingCacheFrame>();
+fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackboard) -> Result<()> {
     let t = &env.gpu_scene.targets;
-    let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
-    let (x, y) = (t.width.div_ceil(8), t.height.div_ceil(8));
-    let probe_bytes = u64::from(x) * u64::from(y) * 2 * 48;
-    let probes = env.compute_buffer(rdg, "GiProbes", probe_bytes)?;
-    let filter = if env.config.integrate_probes() {
-        let history = env.pixel_history(rdg, ["GiPixelsA", "GiPixelsB"], 16)?;
-        Some((
-            env.compute_buffer(rdg, "GiScratch", probe_bytes)?,
-            history.previous,
-            history.current,
-        ))
+    let tiles = t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING);
+    let count = 2 * tiles;
+    anyhow::ensure!(
+        count <= 1 << 23,
+        "screen probe index exceeds packed ray format"
+    );
+    let slots = u64::from(count);
+    let samples = env.compute_buffer(rdg, "GiProbes", slots * 48)?;
+    // One header, then a 16-byte surface guide and 12 bytes per bin.
+    let bytes = 16 + slots * (16 + u64::from(BINS) * 12);
+    let (directions, filter) = if env.config.integrate_probes() {
+        let atlas = env.compute_history(rdg, ["GiAtlasA", "GiAtlasB"], bytes)?;
+        (
+            atlas.current,
+            Some(Filter {
+                previous: atlas.previous,
+                filtered: env.compute_buffer(rdg, "GiFiltered", bytes)?,
+                pixels: env.pixel_history(rdg, ["GiPixelsA", "GiPixelsB"], 16)?,
+            }),
+        )
     } else {
-        None
+        (env.compute_buffer(rdg, "GiAtlasA", bytes)?, None)
     };
-    let requests = match filter {
-        Some((scratch, _, _)) => scratch,
-        None => env.compute_buffer(rdg, "GiCandidates", probe_bytes / 2)?,
-    };
-    // Split tiles emit 3+2 samples, unsplit tiles emit at most four.
-    let jobs = u64::from(x) * u64::from(y) * 5;
-    let work = env.compute_queue(rdg, "GiRayQueue", 16 + 4 * jobs)?;
-    let rays = env.compute_buffer(rdg, "GiRayLights", (4 * jobs).max(16))?;
-    let (normal, albedo) = (bb.gbuf_normal, bb.gbuf_albedo);
-    let (dir, ind) = (bb.raw_direct, bb.raw_indirect);
-    let motion = bb.motion_vectors;
-    let pc = GiPush {
-        camera: fb.camera_buf.device_address,
-        vis: t.vis64_buf.device_address,
-        tlas: env.gpu_scene.rays.surface(),
-        bindings: env.gpu_scene.rays.bindings,
-        probes: probes.address,
-        scratch: requests.address,
-        work: work.address,
-        ray_lights: rays.address,
-        directional: 0,
-        prev_pixels: filter.map_or(0, |(_, prev, _)| prev.address),
-        pixels: filter.map_or(0, |(_, _, dst)| dst.address),
-        cache: cache.map_or(0, |c| c.cache.address),
-        direct: rdg.image_info(dir).sampled_slot,
-        indirect: rdg.image_info(ind).storage_slot,
-        normal: rdg.image_info(normal).sampled_slot,
-        albedo: rdg.image_info(albedo).sampled_slot,
-        _pad: 0,
-        // 0 bypasses filtering, 1 initializes history, 2 permits reprojection.
-        history: filter.map_or(0, |(_, prev, _)| 1 + u32::from(!prev.fresh)),
-        motion: rdg.image_info(motion).sampled_slot,
-        step_size: 0,
-    };
+    // Candidate storage retires before filtering. At most the bottom-right
+    // 8x8 block can have odd area, including partially populated viewports.
+    let scratch = env.compute_buffer(rdg, "GiScratch", bytes)?;
+    let jobs = u64::from(tiles + tiles.div_ceil(2)) * u64::from(RAYS);
+    let work = env.compute_queue(rdg, "GiRayQueue", 16 + jobs * 4)?;
+    // Only a cache miss with a diffuse receiver can enqueue a second
+    // ray. The worst case is one 24-byte job per primary ray.
+    let bounces = env.compute_queue(rdg, "GiBounceQueue", 16 + jobs * 24)?;
+    let rays = env.compute_buffer(rdg, "GiRayLights", jobs * 8)?;
     bb.insert_custom(GiResources {
-        probes,
+        seeds: ScreenProbeSeeds { samples, count },
+        directions,
         filter,
-        requests,
+        scratch,
         work,
+        bounces,
         rays,
-        push: pc,
     });
     Ok(())
 }
@@ -150,241 +144,260 @@ impl RenderSystem for Gi12 {
         options: &engine_render_core::RenderOptions,
         _scene: &engine_render_core::GpuSceneCache,
     ) -> bool {
-        matches!(self, Self::Trace) && options.indirect == IndirectMode::Gi12
+        matches!(self, Self::Trace | Self::Bounce) && options.indirect == IndirectMode::Gi12
     }
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.indirect == IndirectMode::Gi12
             && (!matches!(self, Self::Filter1 | Self::Filter2) || env.config.integrate_probes())
     }
+
     fn record(
         &self,
         env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
+        use Buffer::{
+            ComputeStorageRead as Read, ComputeStorageReadWrite as Both,
+            ComputeStorageWrite as Write,
+        };
         use Gi12::*;
-        use anyhow::Context;
         if matches!(self, Prepare) {
             return prepare(env, rdg, bb);
         }
-        let &GiResources {
-            probes,
+        let GiResources {
+            seeds,
+            directions,
             filter,
-            requests,
+            scratch,
             work,
+            bounces,
             rays,
-            push: prepared,
-        } = bb
+        } = *bb
             .get_custom::<GiResources>()
             .context("missing GiResources from GiPrepare")?;
-        let far = bb
-            .get_custom::<engine_render_core::DirectionalCache>()
-            .map(|f| f.0);
-        let pc = GiPush {
+        let ScreenProbeSeeds {
+            samples: probes,
+            count,
+        } = seeds;
+        let far = bb.get_custom::<DirectionalCache>().map(|f| f.0);
+        let cache = bb.get_custom::<LightingCacheFrame>().map(|f| f.cache);
+        let scene = &env.gpu_scene;
+        let fb = &scene.frame_bufs[env.frame_slot];
+        let t = &scene.targets;
+        let pipes = &scene.pipelines;
+        let tiles = [
+            t.width.div_ceil(PROBE_SPACING * 8),
+            t.height.div_ceil(PROBE_SPACING * 8),
+            1,
+        ];
+        let mut pc = GiPush {
+            camera: fb.camera_buf.device_address,
+            vis: t.vis64_buf.device_address,
+            tlas: scene.rays.surface(),
+            probes: probes.address,
+            scratch: scratch.address,
+            work: work.address,
+            ray_lights: rays.address,
+            cache: cache.map_or(0, |b| b.address),
             directional: far.map_or(0, |b| b.address),
-            ..prepared
+            bindings: scene.rays.bindings,
+            history_src: 0,
+            history_dst: 0,
+            direct: rdg.image_info(bb.raw_direct).sampled_slot,
+            indirect: rdg.image_info(bb.raw_indirect).storage_slot,
+            normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
+            albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
+            motion: rdg.image_info(bb.motion_vectors).sampled_slot,
+            noise: scene.lighting_luts.blue_noise,
+            history: filter.map_or(0, |f| {
+                1 + u32::from(!f.previous.fresh && !f.pixels.previous.fresh)
+            }),
+            step_size: 0,
         };
-        let t = &env.gpu_scene.targets;
-        let (x, y) = (t.width.div_ceil(8), t.height.div_ceil(8));
-        let groups = [x.div_ceil(8), y.div_ceil(8), 1];
-        let pipes = &env.gpu_scene.pipelines;
-        let surface = || {
-            vec![
+        let mut images = vec![];
+        let mut buffers = vec![];
+        let ray_query = matches!(self, Trace | Bounce) && pc.tlas != 0;
+        if matches!(self, Place | Mark | Schedule | Trace | Bounce | Resolve) {
+            images.extend([
                 Image::all(bb.motion_vectors, Usage::ShaderSampledRead),
                 Image::all(bb.gbuf_normal, Usage::ShaderSampledRead),
                 Image::all(bb.gbuf_albedo, Usage::ShaderSampledRead),
-            ]
-        };
-        match self {
-            Prepare => unreachable!(),
-            Place | Mark | Spawn | Schedule | Trace | Integrate => {
-                use Buffer::{
-                    ComputeStorageRead as Read, ComputeStorageReadWrite as Both,
-                    ComputeStorageWrite as Write,
-                };
-                let scene = &env.gpu_scene;
-                let fb = &scene.frame_bufs[env.frame_slot];
-                let probe_groups = probe_dispatch(x * y * 2);
-                let mut images = vec![];
-                let mut buffers = vec![];
-                if matches!(self, Place | Mark | Trace) {
-                    images = surface();
-                    buffers.push((rdg.track_buffer(t.vis64_buf.handle), Read));
-                    buffers.push((rdg.track_buffer(t.surface_buf.handle), Read));
-                    if !matches!(self, Trace) || pc.tlas == 0 {
-                        buffers.push((rdg.track_buffer(scene.material_table_buf.handle), Read));
-                    }
-                }
-                if matches!(self, Schedule | Trace) {
-                    if let Some(b) = far {
-                        buffers.push((b.id, Read));
-                    }
-                    buffers.push((rdg.track_buffer(fb.feedback_buf.handle), Both));
-                    if matches!(self, Trace) && pc.tlas != 0 {
-                        scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
-                    } else {
-                        buffers.push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
-                        buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
-                    }
-                    if let Some(cache) = bb.get_custom::<engine_render_core::LightingCacheFrame>() {
-                        buffers.push((cache.cache.id, Read));
-                    }
-                }
-                let (name, pipeline, dispatch) = match self {
-                    Place => {
-                        buffers.extend([(probes.id, Write), (work.id, Write)]);
-                        ("GiPlaceUniform", pipes.gi_place, groups)
-                    }
-                    Mark => {
-                        buffers.push((rdg.track_buffer(fb.feedback_buf.handle), Both));
-                        buffers.push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
-                        buffers.extend([(probes.id, Read), (requests.id, Write)]);
-                        ("GiMarkAdaptive", pipes.gi_mark, groups)
-                    }
-                    Spawn => {
-                        bb.insert_custom(ScreenProbeSeeds {
-                            samples: probes,
-                            count: x * y * 2,
-                        });
-                        buffers.extend([(requests.id, Read), (probes.id, Both)]);
-                        ("GiSpawnAdaptive", pipes.gi_spawn, groups)
-                    }
-                    Schedule => {
-                        images.push(Image::all(bb.motion_vectors, Usage::ShaderSampledRead));
-                        buffers.extend([(probes.id, Both), (work.id, Both)]);
-                        if let Some((_, prev, _)) = filter
-                            && pc.history == 2
-                        {
-                            buffers.push((prev.id, Read));
-                        }
-                        ("GiScheduleRays", pipes.gi_schedule, probe_groups)
-                    }
-                    Trace => {
-                        env.read_clouds(bb, &mut images);
-                        images.push(Image::all(bb.raw_direct, Usage::ShaderSampledRead));
-                        buffers.extend([(probes.id, Read), (work.id, Read), (rays.id, Write)]);
-                        (
-                            "Gi12TraceProbes",
-                            if pc.tlas != 0 {
-                                pipes.gi_rt
-                            } else {
-                                pipes.gi_trace
-                            },
-                            [0; 3],
-                        )
-                    }
-                    Integrate => {
-                        buffers.extend([(probes.id, Both), (rays.id, Read)]);
-                        ("GiIntegrate", pipes.gi_integrate, probe_groups)
-                    }
-                    _ => unreachable!(),
-                };
-                let push_constants = bytemuck::bytes_of(&pc).to_vec();
-                let cmd = match (self, pc.tlas != 0) {
-                    (Trace, true) => GpuCommand::RayQueryIndirect {
-                        pipeline,
-                        push_constants,
-                        args_buffer: work.id,
-                        args_offset: 0,
-                    },
-                    (Trace, false) => GpuCommand::ComputeIndirect {
-                        pipeline,
-                        push_constants,
-                        args_buffer: work.id,
-                        args_offset: 0,
-                    },
-                    _ => GpuCommand::Compute {
-                        pipeline,
-                        push_constants,
-                        groups: dispatch,
-                    },
-                };
-                rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
-            }
-            Filter1 | Filter2 => {
-                let (scratch, _, _) = filter.context("filter buffers missing")?;
-                let (name, step_size, src, out) = if matches!(self, Filter1) {
-                    ("Gi12Filter1", 1, probes, scratch)
-                } else {
-                    ("Gi12Filter2", 2, scratch, probes)
-                };
-                let pass = GiPush {
-                    probes: src.address,
-                    scratch: out.address,
-                    step_size,
-                    ..pc
-                };
-                rdg.add_system(
-                    name,
-                    RdgQueue::Graphics,
-                    vec![],
-                    vec![
-                        (src.id, Buffer::ComputeStorageRead),
-                        (out.id, Buffer::ComputeStorageWrite),
-                    ],
-                    GpuCommand::Compute {
-                        pipeline: pipes.gi_filter,
-                        push_constants: bytemuck::bytes_of(&pass).to_vec(),
-                        groups: [groups[0], groups[1], 2],
-                    },
-                    false,
-                );
-            }
-            Resolve => {
-                let vis = rdg.track_buffer(t.vis64_buf.handle);
-                let ind = bb.raw_indirect;
-                let mut inputs = vec![
-                    (
-                        rdg.track_buffer(
-                            env.gpu_scene.frame_bufs[env.frame_slot]
-                                .world_light_grid
-                                .handle,
-                        ),
-                        Buffer::ComputeStorageRead,
-                    ),
-                    (vis, Buffer::ComputeStorageRead),
-                    (
-                        rdg.track_buffer(t.surface_buf.handle),
-                        Buffer::ComputeStorageRead,
-                    ),
-                    (
-                        rdg.track_buffer(env.gpu_scene.material_table_buf.handle),
-                        Buffer::ComputeStorageRead,
-                    ),
-                    (probes.id, Buffer::ComputeStorageRead),
-                ];
-                if let Some((_, prev, dst)) = filter {
-                    if pc.history == 2 {
-                        inputs.push((prev.id, Buffer::ComputeStorageRead));
-                    }
-                    inputs.push((dst.id, Buffer::ComputeStorageWrite));
-                    rdg.mark_external_buffer_output(dst.id);
-                }
-                let f = &env.gpu_scene.frame_bufs[env.frame_slot];
-                inputs.push((
-                    rdg.track_buffer(f.feedback_buf.handle),
-                    Buffer::ComputeStorageReadWrite,
-                ));
-                inputs.push((
-                    rdg.track_buffer(f.vis_frame_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ));
-                let mut resolve = surface();
-                resolve.push(Image::all(ind, Usage::ComputeStorageReadWrite));
-                rdg.add_system(
-                    "Gi12Resolve",
-                    RdgQueue::Graphics,
-                    resolve,
-                    inputs,
-                    GpuCommand::Compute {
-                        pipeline: pipes.gi_resolve,
-                        push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                        groups: [x, y, 1],
-                    },
-                    false,
-                );
+            ]);
+            buffers.push((rdg.track_buffer(t.vis64_buf.handle), Read));
+            buffers.push((rdg.track_buffer(t.surface_buf.handle), Read));
+            if !ray_query {
+                buffers.push((rdg.track_buffer(scene.material_table_buf.handle), Read));
             }
         }
+        if matches!(self, Mark | Schedule | Trace | Bounce | Scatter | Resolve) {
+            buffers.push((rdg.track_buffer(fb.feedback_buf.handle), Both));
+            if ray_query {
+                scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
+            } else {
+                buffers.push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
+                if !matches!(self, Mark) {
+                    buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
+                }
+            }
+        }
+        if matches!(self, Schedule | Trace)
+            && let Some(f) = far
+        {
+            buffers.push((f.id, Read));
+        }
+        if matches!(self, Schedule | Scatter)
+            && let Some(f) = filter
+            && pc.history == 2
+        {
+            pc.history_src = f.previous.address;
+            buffers.push((f.previous.id, Read));
+        }
+
+        let (name, pipeline, groups) = match self {
+            Prepare => unreachable!(),
+            Place => {
+                pc.scratch = bounces.address;
+                buffers.extend([(probes.id, Write), (work.id, Write), (bounces.id, Write)]);
+                ("GiPlaceUniform", pipes.gi_place, tiles)
+            }
+            Mark => {
+                buffers.extend([(probes.id, Read), (scratch.id, Write)]);
+                ("GiMarkAdaptive", pipes.gi_mark, tiles)
+            }
+            Spawn => {
+                bb.insert_custom(seeds);
+                buffers.extend([(scratch.id, Read), (probes.id, Both)]);
+                ("GiSpawnAdaptive", pipes.gi_spawn, tiles)
+            }
+            Schedule => {
+                buffers.extend([(probes.id, Both), (work.id, Both), (scratch.id, Write)]);
+                ("GiScheduleRays", pipes.gi_schedule, dispatch_groups(count))
+            }
+            Trace | Bounce => {
+                pc.scratch = bounces.address;
+                pc.step_size = u32::from(matches!(self, Bounce));
+                env.read_clouds(bb, &mut images);
+                images.push(Image::all(bb.raw_direct, Usage::ShaderSampledRead));
+                if let Some(c) = cache {
+                    buffers.push((c.id, Read));
+                }
+                let label = if matches!(self, Bounce) {
+                    buffers.extend([(bounces.id, Read), (rays.id, Both)]);
+                    "GiTraceBounces"
+                } else {
+                    buffers.extend([
+                        (probes.id, Read),
+                        (work.id, Read),
+                        (rays.id, Write),
+                        (bounces.id, Both),
+                    ]);
+                    "Gi12TraceProbes"
+                };
+                (
+                    label,
+                    if ray_query {
+                        pipes.gi_rt
+                    } else {
+                        pipes.gi_trace
+                    },
+                    [0; 3],
+                )
+            }
+            Scatter => {
+                pc.history_dst = directions.address;
+                buffers.extend([
+                    (probes.id, Read),
+                    (work.id, Read),
+                    (rays.id, Read),
+                    (scratch.id, Read),
+                    (directions.id, Write),
+                ]);
+                if filter.is_some() {
+                    rdg.mark_external_buffer_output(directions.id);
+                }
+                (
+                    "GiScatterDirections",
+                    pipes.gi_scatter,
+                    dispatch_groups(count),
+                )
+            }
+            Filter1 | Filter2 => {
+                let f = filter.context("direction filter requires allocated history")?;
+                let (name, step, src, out) = if matches!(self, Filter1) {
+                    ("Gi12Filter1", 1, directions, scratch)
+                } else {
+                    ("Gi12Filter2", 2, scratch, f.filtered)
+                };
+                pc.history_src = src.address;
+                pc.history_dst = out.address;
+                pc.step_size = step;
+                buffers.extend([(probes.id, Read), (src.id, Read), (out.id, Write)]);
+                (name, pipes.gi_filter, probe_dispatch(count * BINS))
+            }
+            Integrate => {
+                let atlas = filter.map_or(directions, |f| f.filtered);
+                pc.history_src = atlas.address;
+                buffers.extend([(probes.id, Both), (atlas.id, Read), (scratch.id, Write)]);
+                ("GiIntegrate", pipes.gi_integrate, probe_dispatch(count))
+            }
+            Resolve => {
+                if let Some(c) = cache {
+                    buffers.push((c.id, Read));
+                }
+                buffers.extend([(probes.id, Read), (scratch.id, Read)]);
+                pc.ray_lights = 0;
+                if env.config.options.reconstruction.mode
+                    == engine_render_core::reconstruction::ReconstructionMode::RayReconstruction
+                {
+                    let guide = env.compute_buffer(
+                        rdg,
+                        "DiffuseHitGuide",
+                        u64::from(t.width) * u64::from(t.height) * 4,
+                    )?;
+                    pc.ray_lights = guide.address;
+                    buffers.push((guide.id, Write));
+                    bb.insert_custom(engine_render_core::DiffuseSignal(guide));
+                }
+                if let Some(f) = filter {
+                    f.pixels.declare(rdg, &mut buffers);
+                    pc.history_src = f.pixels.previous_address();
+                    pc.history_dst = f.pixels.current.address;
+                }
+                images.push(Image::all(bb.raw_indirect, Usage::ComputeStorageReadWrite));
+                (
+                    "Gi12Resolve",
+                    pipes.gi_resolve,
+                    [t.width.div_ceil(8), t.height.div_ceil(8), 1],
+                )
+            }
+        };
+        let push_constants = bytemuck::bytes_of(&pc).to_vec();
+        let args_buffer = if matches!(self, Bounce) {
+            bounces.id
+        } else {
+            work.id
+        };
+        let cmd = match (self, ray_query) {
+            (Trace | Bounce, true) => GpuCommand::RayQueryIndirect {
+                pipeline,
+                push_constants,
+                args_buffer,
+                args_offset: 0,
+            },
+            (Trace | Bounce, false) => GpuCommand::ComputeIndirect {
+                pipeline,
+                push_constants,
+                args_buffer,
+                args_offset: 0,
+            },
+            _ => GpuCommand::Compute {
+                pipeline,
+                push_constants,
+                groups,
+            },
+        };
+        rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         Ok(())
     }
 }

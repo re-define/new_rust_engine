@@ -41,6 +41,8 @@ pub struct RayGuides {
     pub specular: RenderImageResource,
     pub normal_roughness: RenderImageResource,
     pub hit_distance: RenderImageResource,
+    pub diffuse_distance: RenderImageResource,
+    pub disocclusion: RenderImageResource,
 }
 
 #[derive(Clone, Copy)]
@@ -195,7 +197,14 @@ impl Reconstruction {
             check_extent(im, self.input)?;
         }
         if let Some(g) = frame.guides {
-            for im in [g.diffuse, g.specular, g.normal_roughness, g.hit_distance] {
+            for im in [
+                g.diffuse,
+                g.specular,
+                g.normal_roughness,
+                g.hit_distance,
+                g.diffuse_distance,
+                g.disocclusion,
+            ] {
                 check_extent(im, self.input)?;
             }
         }

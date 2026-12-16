@@ -18,6 +18,7 @@ void cs_begin(uint3 id:SV_DispatchThreadID) {
     uint4 old=*(uint4*)pc.data;
     old.x++;
     bool reset=any(old!=stamp) || (cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0;
+    if(reset)*rcFreeCount(pc.data)=RC_PAGES;
     *(uint4*)pc.data=stamp;
     *(uint4*)pc.work=uint4(0,1,1,reset?1u:0u);
 }
@@ -32,9 +33,10 @@ void cs_mark(uint3 id:SV_DispatchThreadID) {
     if(p.normal.w<=0)return;
     RcRegion region;
     if(!rcRegion(cam,p.position.xyz,region))return;
+    uint normalMask=1u<<equalAreaIndex(p.normal.xyz,4);
     [unroll]for(uint j=0;j<8;j++){
         uint slot=rcIndex(region.cell+rcCorner(j),region.level);
-        InterlockedOr(rcDemand()[slot],1u);
+        InterlockedOr(rcDemand()[slot],normalMask);
     }
 }
 
@@ -46,18 +48,42 @@ void cs_rank(uint3 id:SV_DispatchThreadID) {
     uint* control=(uint*)pc.work;
     rcReady(pc.data)[slot]=0;
     bool reset=control[3]!=0;
-    if(reset)rcCells(pc.data)[slot]=(RcCell)0;
-    if(rcDemand()[slot]==0)return;
+    if(reset) {
+        if(slot<RC_PAGES)rcFree(pc.data)[slot]=slot+1u;
+        rcCells(pc.data)[slot]=(RcCell)0;
+    }
+    uint demand=rcDemand()[slot];
+    RcCell cell=rcCells(pc.data)[slot];
+    if(demand==0 && cell.page==0)return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
+    uint frame=cam.screen_and_counts.w;
     uint level=slot/RC_CELLS;
     int3 coord=rcCoord(cam,slot);
+    // Even continually requested cells expire if they cannot win a
+    // refresh. Before this frame's grants at most RC_BUDGET*RC_TTL
+    // allocations can still be live. Never evict a newer owner's page.
+    bool expire=frame-cell.frame>RC_TTL;
+    bool retire=demand==0 && (any(cell.cell!=coord) || frame-cell.lastUse>12u);
+    if(cell.page!=0 && (expire || retire)) {
+        uint free;
+        InterlockedAdd(*rcFreeCount(pc.data),1u,free);
+        rcFree(pc.data)[free]=cell.page;
+        cell=(RcCell)0;
+        rcCells(pc.data)[slot]=cell;
+    }
+    if(demand==0) {
+        if(cell.page!=0)countCache(pc.feedback,FB_RC_OCCUPIED);
+        return;
+    }
+    cell.lastUse=frame;
+    rcCells(pc.data)[slot].lastUse=frame;
+    if(cell.page!=0)countCache(pc.feedback,FB_RC_OCCUPIED);
     uint key=incidentKey(cam,rcLocation(cam,coord,level));
-    RcCell cell=rcCells(pc.data)[slot];
     uint age=cam.screen_and_counts.w-cell.frame;
-    bool valid=cell.updates!=0 && all(cell.cell==coord) && cell.lights==key && age<=RC_TTL;
+    bool valid=cell.page!=0 && cell.updates!=0 && all(cell.cell==coord) && cell.lights==key && age<=RC_TTL;
     countCache(pc.feedback,FB_RC_MARKED);
     if(valid) {
-        rcReady(pc.data)[slot]=1;
+        rcReady(pc.data)[slot]=cell.page;
         countCache(pc.feedback,FB_RC_READY);
         // Stagger steady-state refresh. Invalid data bypasses the cadence.
         uint period=2u+level;
@@ -66,13 +92,13 @@ void cs_rank(uint3 id:SV_DispatchThreadID) {
             return;
         }
     } else {
-        cell=(RcCell)0;
+        cell.updates=0u;
         cell.cell=coord;
         cell.lights=key;
         rcCells(pc.data)[slot]=cell;
     }
     uint rank=rcRank(valid,level,age);
-    rcDemand()[slot]=rank+1u;
+    rcDemand()[slot]=((rank+1u)<<16)|demand;
     InterlockedAdd(control[8+rank],1u);
 }
 
@@ -89,6 +115,7 @@ void cs_budget() {
         if(count>left)break;
         left-=count;
     }
+    control[24]=*rcFreeCount(pc.data);
     control[4]=i;
     control[5]=left;
 }
@@ -98,12 +125,24 @@ void cs_compact(uint3 id:SV_DispatchThreadID) {
     uint slot=id.x;
     if(slot>=RC_COUNT)return;
     uint* control=(uint*)pc.work;
-    uint rank=rcDemand()[slot]-1u;
+    uint rank=(rcDemand()[slot]>>16)-1u;
     if(rank>control[4])return;
     if(rank==control[4]){
         uint at;
         InterlockedAdd(control[6],1u,at);
         if(at>=control[5])return;
+    }
+    if(rcCells(pc.data)[slot].page==0) {
+        uint ticket;
+        InterlockedAdd(control[7],1u,ticket);
+        if(ticket>=control[24]) {
+            countCache(pc.feedback,FB_RC_PAGE_STALL);
+            return;
+        }
+        uint page=rcFree(pc.data)[control[24]-1u-ticket];
+        InterlockedAdd(*rcFreeCount(pc.data),~0u);
+        rcCells(pc.data)[slot].page=page;
+        countCache(pc.feedback,FB_RC_OCCUPIED);
     }
     uint prefix=WavePrefixSum(1u);
     uint count=WaveActiveSum(1u);

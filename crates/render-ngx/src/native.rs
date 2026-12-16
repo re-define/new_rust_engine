@@ -33,13 +33,15 @@ pub(super) struct Frame {
     pub specular: Image,
     pub normals: Image,
     pub distance: Image,
+    pub diffuse_distance: Image,
+    pub disocclusion: Image,
     pub world_to_view: [f32; 16],
     pub view_to_clip: [f32; 16],
     pub jitter: [f32; 2],
     pub milliseconds: f32,
     pub reset: u32,
 }
-const _: () = assert!(size_of::<Image>() == 32 && size_of::<Frame>() == 400);
+const _: () = assert!(size_of::<Image>() == 32 && size_of::<Frame>() == 464);
 
 unsafe extern "C" {
     fn nre_ngx_open(data: *const u16, bin: *const u16, rr: u32, mode: u32) -> *mut c_void;
@@ -354,6 +356,8 @@ impl ReconstructionProvider for Provider {
             frame.specular = g.specular.into();
             frame.normals = g.normal_roughness.into();
             frame.distance = g.hit_distance.into();
+            frame.diffuse_distance = g.diffuse_distance.into();
+            frame.disocclusion = g.disocclusion.into();
         }
         let mut session = self
             .session

@@ -60,7 +60,7 @@ impl RenderSystem for Transmission {
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             sky: rdg.image_info(bb.sky_prefilter).sampled_slot,
-            brdf: scene.brdf_lut_slot,
+            brdf: scene.lighting_luts.brdf,
             output: rdg.image_info(bb.reflections).storage_slot,
             width,
             height,

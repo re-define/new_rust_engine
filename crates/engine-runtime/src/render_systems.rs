@@ -118,6 +118,7 @@ pub fn default_render_systems() -> RenderSystemGraph {
                 "MotionVectors",
                 "Materials",
                 "SpecularSignal",
+                "DiffuseSignal",
             ])
             .writes(&["ReconstructionInputs"]),
         render_post::ReconstructionGuides,
@@ -334,14 +335,16 @@ fn indirect(g: &mut RenderSystemGraph) {
         S::new("GiScheduleRays")
             .reads(&[
                 "GiSeeds",
-                "WorldCache",
+                "GBuffer",
+                "Visibility",
+                "Materials",
                 "DirectionalCache",
                 "WorldLightGrid",
                 "View",
                 "MotionVectors",
                 "GiPrevious",
             ])
-            .writes(&["GiRayQueue"]),
+            .writes(&["GiRayQueue", "GiReprojection"]),
         Gi12::Schedule,
     );
     g.add(
@@ -349,6 +352,7 @@ fn indirect(g: &mut RenderSystemGraph) {
             .reads(&[
                 "View",
                 "CloudDensity",
+                "GiSeeds",
                 "GiRayQueue",
                 "WorldCache",
                 "DirectionalCache",
@@ -361,33 +365,66 @@ fn indirect(g: &mut RenderSystemGraph) {
                 "Direct",
                 "Visibility",
             ])
-            .writes(&["GiRayLights"]),
+            .writes(&["GiFirstHit", "GiBounceQueue"]),
         Gi12::Trace,
     );
     g.add(
-        S::new("GiIntegrate")
-            .reads(&["View", "GiRayLights", "GiRayQueue"])
-            .writes(&["GiProbes"]),
-        Gi12::Integrate,
+        S::new("GiBounce")
+            .reads(&[
+                "View",
+                "CloudDensity",
+                "GiFirstHit",
+                "GiBounceQueue",
+                "WorldCache",
+                "WorldLightGrid",
+                "Materials",
+                "TLAS",
+                "LightBuffer",
+                "GBuffer",
+                "MotionVectors",
+                "Direct",
+                "Visibility",
+            ])
+            .writes(&["GiRayLights"]),
+        Gi12::Bounce,
+    );
+    g.add(
+        S::new("GiScatter")
+            .reads(&[
+                "View",
+                "GiSeeds",
+                "GiRayLights",
+                "GiRayQueue",
+                "GiReprojection",
+                "GiPrevious",
+                "WorldLightGrid",
+            ])
+            .writes(&["GiDirections"]),
+        Gi12::Scatter,
     );
     g.add(
         S::new("GiFilter1")
-            .after(&["GiIntegrate"])
-            .reads(&["GiProbes"])
+            .reads(&["View", "GiSeeds", "GiDirections"])
             .writes(&["GiScratch"]),
         Gi12::Filter1,
     );
     g.add(
         S::new("GiFilter2")
-            .after(&["GiFilter1"])
-            .reads(&["GiScratch"])
-            .writes(&["GiProbes"]),
+            .reads(&["View", "GiSeeds", "GiScratch"])
+            .writes(&["GiFiltered"]),
         Gi12::Filter2,
     );
     g.add(
+        S::new("GiIntegrate")
+            .reads(&["View", "GiSeeds", "GiDirections", "GiFiltered"])
+            .writes(&["GiProbes"]),
+        Gi12::Integrate,
+    );
+    g.add(
         S::new("GiResolve")
-            .after(&["GiFilter2"])
+            .after(&["GiIntegrate"])
             .reads(&[
+                "WorldCache",
                 "WorldLightGrid",
                 "GiResources",
                 "GiPrevious",
@@ -397,7 +434,7 @@ fn indirect(g: &mut RenderSystemGraph) {
                 "Visibility",
                 "Indirect",
             ])
-            .writes(&["Indirect", "GiPixels"]),
+            .writes(&["Indirect", "GiPixels", "DiffuseSignal"]),
         Gi12::Resolve,
     );
 }
@@ -830,8 +867,8 @@ mod tests {
                 "RadianceTrace",
                 "GiScheduleRays",
             ],
-            ["GiScheduleRays", "GiTrace", "GiIntegrate", "GiFilter1"],
-            ["GiTrace", "GiFilter1", "GiFilter2", "GiResolve"],
+            ["GiScheduleRays", "GiTrace", "GiBounce", "GiScatter"],
+            ["GiFilter1", "GiFilter2", "GiIntegrate", "GiResolve"],
             [
                 "WorldScatter",
                 "ParticleSplat",

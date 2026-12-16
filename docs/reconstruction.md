@@ -64,7 +64,7 @@ $city = @("--scene","afterlight","--width","1920","--height","1080","--npcs","48
                     LDR、交换链或离屏回读
 ```
 
-逻辑系统用 [RenderSystemGraph](../crates/engine-runtime/src/render_systems.rs) 表达依赖。具体 GPU 工作是 [图像重建系统](../crates/render-post/src/reconstruct.rs) 录制的转换计算和外部命令。`ReconstructionGuides` 依赖材质、速度与反射信号，必须早于大气合成。原因是 GBuffer 基色与 HDR 复用了内存，延后提取会把已经写入的光照当成材质。只有外部后端才分配引导图。SR 与 DLAA 只需要深度、速度，RR 再加四张图。
+逻辑系统用 [RenderSystemGraph](../crates/engine-runtime/src/render_systems.rs) 表达依赖。具体 GPU 工作是 [图像重建系统](../crates/render-post/src/reconstruct.rs) 录制的转换计算和外部命令。`ReconstructionGuides` 依赖材质、速度、反射信号和探针重建结果，必须早于大气合成。原因是 GBuffer 基色与 HDR 复用了内存，延后提取会把已经写入的光照当成材质。只有外部后端才分配引导图。SR 与 DLAA 只需要深度、速度，RR 再加六张图。
 
 世界仍以用户镜头、显示视野和时间运行。提取快照时复制相机，把副本宽高改为协商的输入尺寸。原生 TAA 保留既有 8 相位采样，每种外部实现通过 `jitter_phases()` 指定采样周期。NGX 按输入尺寸生成 32 相位 Halton 序列，纯空间算法可返回零。显式零抖动仍为零，方便固定条件测试。主视图材质把两个方向的导数各乘相应的 `input / output`，使小贴图和虚拟贴图按显示像素选择细节。VT 的驻留压力、阴影透明度覆盖、几何裁剪和次级射线锥各自独立。
 
@@ -84,11 +84,13 @@ $city = @("--scene","afterlight","--width","1920","--height","1080","--npcs","48
 | RR 镜面反射 | RGBA16F | 复用分层材质、视角、粗糙度和 BRDF 积分表估计镜面反射率。 |
 | RR 法线与粗糙度 | RGBA16F | 世界空间着色法线在 RGB，粗糙度在 A，避免把八面体编码直接交给外部实现。 |
 | RR 镜面距离 | R32F，米 | 从未做时间滤波的反射样本解包，低 16 位除以 64。没有有效命中时写 65504。 |
+| RR 漫反射距离 | R32F，米 | 各有效方向格保留最近命中，用投影面积计算倒距离均值，插值后再取倒数。纯天空和无信号为 65504。 |
+| RR 遮挡变化 | R16F，0 到 1 | 动态遮挡和方向距离跳变经过面积归一，再用当前反弹亮度调制。没有可比较历史时为 0。 |
 | RR 矩阵 | 两个 4×4 矩阵 | 相机相对的世界到视图、无抖动反向 Z 投影。glam 列主序列向量的内存可直接解释成行主序行向量的转置。 |
 
 例如 1280×720 输入中某一点向右移动 8 像素，材质运动向量的 X 为 `8/1280`，交给后端的是 `−8`。输出即便为 1920×1080，运动仍然为 `−8`。普通网格、NDAG 簇、蒙皮和体素共用 [surfaceMotion](../shaders/material_resolve.slang)。有对应姿态时使用实际前一显示帧的骨骼和实例变换。缺乏速度时，几何用前帧矩阵作静态重投影，天空使用齐次方向去掉相机平移。切镜或历史失效时速度清零并通知后端重置。
 
-参考 [NVIDIA 的 RR 引导图说明](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideDLSS_RR.md)，本次采用法线、粗糙度、反射距离和相机矩阵组合。引擎没有输出独立镜面运动向量，反射物自身运动、透明物体遮挡、粒子和复杂二次折射仍是近似。未提供单独的雾、粒子或景深引导层。文中的固定机位指标不能代替这些边界测试。
+参考 [NVIDIA 的 RR 引导图说明](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideDLSS_RR.md)，本次采用法线、粗糙度、两类命中距离、当前帧颜色偏好掩码和相机矩阵组合。`DiffuseSignal` 仅在 RR 需要时生成。关闭 GI 仍会填入安全的远距离与零变化，关闭反射也不需要分配一套空的反射历史。引擎没有输出独立镜面运动向量，反射物自身运动、透明物体遮挡、粒子和复杂二次折射仍是近似。未提供单独的雾、粒子或景深引导层。文中的固定机位指标不能代替这些边界测试。
 
 ## 为什么 RR 仍保留 GI 积分
 
@@ -153,7 +155,7 @@ Windows、Ryzen 7 9700X、RTX 5070 12 GB、驱动 621.47、Release，Afterlight 
 | DLAA | 1920×1080 | 13.64 | 13.68 | 13.660 | 73.2 |
 | RR 原生 | 1920×1080 | 17.77 | 17.78 | 17.775 | 56.3 |
 
-另开一轮独立 GPU 时间戳，并开启内存与流送报告。这轮只用于解释成本，区间包含屏障。下表单位为 ms。直接光为 `MegaLightsDirect`，探针仅计 `Gi12TraceProbes`，反射仅计 `HybridReflections`，信号滤波列为阴影、直接光、反射三个时域 Pass 之和。GPU 队列之间存在重叠，整帧时间看上表。
+另开一轮独立 GPU 时间戳，并开启内存与流送报告。这轮只用于解释成本，区间包含屏障。下表单位为 ms。直接光为 `MegaLightsDirect`，探针仅计当时的 `Gi12TraceProbes`，后续的[方向图集版本](directional-probes.md)另有 `GiTraceBounces`，应将两次追踪相加，反射仅计 `HybridReflections`，信号滤波列为阴影、直接光、反射三个时域 Pass 之和。GPU 队列之间存在重叠，整帧时间看上表。
 
 | 模式 | 直接光 | 探针追踪 | 反射 | 信号滤波 | 引导图 | 重建均值 | 重建 P95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -97,7 +97,7 @@ flowchart TD
 
 [Gi12 调度](../crates/render-lighting/src/gi.rs)先重建辐照度，再乘表面响应。`--denoise temporal` 默认开启。
 
-1. `Gi12TraceProbes` 输出紧凑队列中每条射线的光照，`GiIntegrate` 按探针合并辐照度和二阶矩。`Gi12Filter1` 和 `Gi12Filter2` 用不同步长在探针邻域过滤，限制跨面泄漏。
+1. `GiScheduleRays` 计算联合概率，`Gi12TraceProbes` 追踪主射线，`GiTraceBounces` 只处理有剩余贡献的未完成路径。`GiScatterDirections` 写入 4×4 方向格，`Gi12Filter1` 和 `Gi12Filter2` 以不同步长过滤相同方向，最后 `GiIntegrate` 计算归一化辐照度。详见[方向采样](directional-probes.md)。
 2. `Gi12Resolve` 按像素重建。用上一显示姿态、速度、投影抖动差及深度、法线和身份检查历史，按方差和运动限制复用。通用检查见[历史契约](../shaders/history.slang)。
 3. [最终合成](../shaders/denoise_atrous.slang)保留直接光细节。主阴影、随机直接光与反射各有独立的历史，`--denoise off` 可旁路。每路 16 B/像素，两代在 1080p 共约 63.28 MiB。世界辐射缓存与选灯提示有独立生命周期。
 
@@ -123,7 +123,7 @@ flowchart TD
 | 功能 | 影响范围和典型替换点 |
 | --- | --- |
 | 直接光 | `LightGrid`、`DirectLighting` 各自独立。天空 LUT 和 GTAO 也有自己的节点。`MegaLightsDirect` 是具体 GPU 指令名 |
-| 间接光 | 更新并发布 World Cache，基础和自适应布点，按需更新方向缓存，压紧队列，`GiTrace` 与 `GiIntegrate`，可选双层滤波，`GiResolve` |
+| 间接光 | 更新并发布 World Cache，基础和自适应布点，按需更新方向缓存，压紧队列，`GiTrace`、`GiBounce`、`GiScatter`，可选双层方向滤波，`GiIntegrate` 和 `GiResolve` |
 | 阴影 | `RayShadow` 和 13 个 VSM 节点按能力和配置启用。近远光栅分开，正常裁剪、检查、重试和重试后检查各有自己的时间戳 |
 | 反射和透射 | `ReflectionTrace`、`TemporalReflections`、`ReflectionComposite`、`Transmission`，后两者交换已有全尺寸目标 |
 | 大气 | `Atmosphere` 合成天空和远景，云场、体积雾注入与积分只在启用后运行 |

@@ -7,16 +7,29 @@ use engine_render_core::{
     ComputeBuffer, DirectionalCache, GpuCommand, GpuSceneCache, GpuSystemGraph, IndirectMode,
     LightingCacheFrame, RadianceMode, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
     RdgUsage, RenderBlackboard, RenderContext, RenderOptions, RenderSystem,
-    layout::draw_flags::{RC_BUDGET, RC_LEVELS, RC_RES, RC_SIDE},
+    layout::draw_flags::{
+        RC_BASE_RES, RC_BUDGET, RC_LEVELS, RC_PAGES, RC_REFINEMENTS, RC_RES, RC_SIDE,
+    },
 };
 
 const CELLS: u32 = RC_SIDE * RC_SIDE * RC_SIDE * RC_LEVELS;
-const RAYS: u64 = (RC_RES * RC_RES) as u64;
+const BASE: u64 = (RC_BASE_RES * RC_BASE_RES) as u64;
+const FINE: u64 = (RC_RES * RC_RES) as u64;
 const _: () = assert!(
-    RC_SIDE.is_power_of_two() && RC_SIDE >= 8 && RC_LEVELS < 16 && RAYS == 64 && RC_BUDGET <= 65535
+    RC_SIDE >= 8
+        && RC_LEVELS < 16
+        && BASE == 64
+        && FINE == 16 * BASE
+        && RC_BUDGET <= 65535
+        && RC_PAGES <= CELLS
+        && RC_REFINEMENTS >= 4
+        && RC_REFINEMENTS.is_multiple_of(4)
+        && RC_REFINEMENTS <= 64
 );
-// Header, ready column, RcCell column, per-direction RcRay columns.
-const BYTES: u64 = 16 + CELLS as u64 * (4 + 24 + RAYS * 12);
+// A real spatial directory, independent of the bounded radiance allocation.
+// Per page: one free-list entry, base and fine rays plus a stamp per 4x4 block.
+const PAGE_BYTES: u64 = 4 + (BASE + FINE) * 12 + BASE * 4;
+const BYTES: u64 = 32 + CELLS as u64 * (4 + 32) + RC_PAGES as u64 * PAGE_BYTES;
 const QUEUE_BYTES: u64 = (32 + CELLS as u64 + RC_BUDGET as u64) * 4;
 
 #[repr(C)]
@@ -128,7 +141,7 @@ impl RenderSystem for RadianceCache {
             _ => Both,
         };
         let mut buffers = vec![(work.id, access)];
-        if matches!(self, Begin | Rank | Trace) {
+        if matches!(self, Begin | Rank | Compact | Trace) {
             buffers.push((data.id, Both));
         }
         if matches!(self, Rank | Compact | Trace) {
@@ -145,11 +158,11 @@ impl RenderSystem for RadianceCache {
                 buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
                 ("RadianceRank", pipes.rc_rank, slots)
             }
-            Budget => ("RadianceBudget", pipes.rc_budget, [1; 3]),
-            Compact => {
+            Budget => {
                 buffers.push((data.id, Read));
-                ("RadianceCompact", pipes.rc_compact, slots)
+                ("RadianceBudget", pipes.rc_budget, [1; 3])
             }
+            Compact => ("RadianceCompact", pipes.rc_compact, slots),
             Trace => {
                 for b in [&t.vis64_buf, &t.surface_buf, &scene.sky_sh_buf] {
                     buffers.push((rdg.track_buffer(b.handle), Read));

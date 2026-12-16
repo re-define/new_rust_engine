@@ -205,7 +205,7 @@ pub struct RenderConfig {
 
 impl RenderConfig {
     /// Reconstruct the sparse irradiance field before composing it into HDR.
-    /// Probe noise has an 8x8 footprint, unlike per-pixel ray samples.
+    /// Probe noise has a tile-sized footprint, unlike per-pixel ray samples.
     pub fn integrate_probes(&self) -> bool {
         self.options.denoise != DenoiseMode::Off
     }
@@ -328,6 +328,12 @@ pub struct StochasticDirect {
     /// Only light selection uses the optional per-tile visibility guide.
     pub visibility: Option<PixelHistory>,
 }
+/// Optional per-pixel diffuse guide, packed as two half floats.
+/// X is the effective first-hit distance in meters (65504 for none).
+/// Y is an occlusion-change response in [0, 1], independent of vendor.
+#[derive(Clone, Copy)]
+pub struct DiffuseSignal(pub ComputeBuffer);
+
 #[derive(Clone, Copy)]
 pub struct SpecularSignal {
     pub samples: ComputeBuffer,
@@ -398,6 +404,17 @@ impl RenderContext<'_> {
     ) -> Result<PixelHistory> {
         let t = &self.gpu_scene.targets;
         let bytes = u64::from(t.width) * u64::from(t.height) * stride + 16;
+        self.compute_history(rdg, names, bytes)
+    }
+
+    /// Select a frame pair by submitted frame ID. The producer is responsible
+    /// for stamping the signal and rejecting stale results on the GPU.
+    pub fn compute_history(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        names: [&'static str; 2],
+        bytes: u64,
+    ) -> Result<PixelHistory> {
         let ping = self.snapshot.time.frame_id as usize & 1;
         let previous = self.compute_buffer(rdg, names[ping ^ 1], bytes)?;
         let current = self.compute_buffer(rdg, names[ping], bytes)?;

@@ -6,6 +6,7 @@
 //!    and `(norm, fresnel)` across `(roughness, sqrt(1 - cos(theta)))` for analytic Rect & Disk Area Lights!
 
 use glam::Vec3;
+pub(crate) mod blue_noise;
 
 /// Exact IEEE-754 binary32 -> binary16 (`f16`) bit converter (pure Rust, zero crate dependencies).
 #[inline]

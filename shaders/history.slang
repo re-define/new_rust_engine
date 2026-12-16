@@ -21,18 +21,23 @@ float2 unpackPair(uint bits) {
 uint* pixelMeta(uint64_t pixels,GpuCamera cam) {
     return (uint*)(pixels+uint64_t(cam.screen_and_counts.x*cam.screen_and_counts.y)*16);
 }
-void stampPixels(GpuCamera cam,uint64_t current,uint mode) {
-    uint* meta=pixelMeta(current,cam);
+void stampSignal(GpuCamera cam,uint* meta,uint mode) {
     meta[0]=cam.screen_and_counts.w;
     meta[1]=asuint(cam.jitter_and_flags.x);
     meta[2]=asuint(cam.jitter_and_flags.y);
     meta[3]=mode;
 }
-bool validPixels(GpuCamera cam,uint64_t previous,uint mode) {
-    if(previous==0 || (cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0) return false;
-    uint* meta=pixelMeta(previous,cam);
+bool validSignal(GpuCamera cam,uint* meta,uint mode) {
+    if((cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0)return false;
     return meta[0]+1u==cam.screen_and_counts.w && meta[3]==mode
         && all(uint2(meta[1],meta[2])==asuint(cam.previousJitter));
+}
+void stampPixels(GpuCamera cam,uint64_t current,uint mode) {
+    stampSignal(cam,pixelMeta(current,cam),mode);
+}
+bool validPixels(GpuCamera cam,uint64_t previous,uint mode) {
+    if(previous==0)return false;
+    return validSignal(cam,pixelMeta(previous,cam),mode);
 }
 uint packGuide(float z,float tag,uint age) {
     if(z<=0 || z>65504 || tag<=0 || age==0)return 0;

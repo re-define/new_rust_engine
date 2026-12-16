@@ -19,7 +19,7 @@ use engine_assets::{
 };
 use engine_core::{AssetHandle, AssetId};
 use engine_rhi_vulkan::{
-    BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
+    BindlessHeap, DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, VulkanDevice,
 };
 use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
@@ -74,6 +74,8 @@ impl GpuMeshBuffers {
 
 mod frame_buffers;
 mod light_history;
+mod lighting_luts;
+pub use lighting_luts::LightingLuts;
 mod memory;
 pub use memory::{MemoryPressure, RenderMemoryStats};
 mod pipelines;
@@ -158,13 +160,7 @@ pub struct GpuSceneCache {
     pub vsm_mapping_buf: GpuBuffer,
     pub vsm_dirty_buf: GpuBuffer,
     pub vsm_args_buf: GpuBuffer,
-    /// Static Precomputed Physical Lighting LUTs (128×128 Split-Sum GGX BRDF + 64×64 Heitz LTC Mat/Amp)!
-    pub brdf_lut: GpuImage,
-    pub brdf_lut_slot: u32,
-    pub ltc_mat_lut: GpuImage,
-    pub ltc_mat_slot: u32,
-    pub ltc_amp_lut: GpuImage,
-    pub ltc_amp_slot: u32,
+    pub lighting_luts: LightingLuts,
     /// Persistent Real-Time SkyLight L2 SH Irradiance (`float4[16] = 256B`) & 64-Bin Log-Luminance Auto-Exposure (`272B`)!
     pub sky_sh_buf: GpuBuffer,
     pub exposure_buf: GpuBuffer,
@@ -240,10 +236,11 @@ impl GpuSceneCache {
         reconstruction: crate::reconstruction::Reconstruction,
         dag_cache_dir: Option<PathBuf>,
         io: &engine_jobs::io::IoPool,
+        workers: &engine_jobs::WorkerPool,
     ) -> Result<Self> {
         let pipelines = {
             let _scope = device.trace.startup().span("Startup", "RenderPipelines");
-            RenderPipelines::new(Arc::clone(&device), &bindless)?
+            RenderPipelines::new(Arc::clone(&device), &bindless, workers)?
         };
         let targets = FrameRenderTargets::new(Arc::clone(&device), &bindless, &reconstruction)?;
         let vtex_cache_dir = dag_cache_dir
@@ -362,154 +359,16 @@ impl GpuSceneCache {
             MemoryLocation::GpuOnly,
         )?;
 
-        // Bake & upload static physical LUTs ONCE (128×128 Split-Sum GGX BRDF + 64×64 Heitz LTC Mat & Amp)!
-        let brdf_bytes = crate::lighting_luts::bake_brdf_lut_128();
-        let (ltc_mat_bytes, ltc_amp_bytes) = crate::lighting_luts::bake_ltc_luts_64();
-        let lut_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let brdf_lut = GpuImage::new_2d(
-            Arc::clone(&device),
-            MemoryClass::Texture,
-            "StaticBrdfLut_128x128",
-            128,
-            128,
-            vk::Format::R16G16_SFLOAT,
-            lut_usage,
-            vk::ImageAspectFlags::COLOR,
-            1,
+        let lighting_luts = LightingLuts::upload(
+            &device,
+            &bindless,
+            &[
+                vsm_tags_buf.handle,
+                vsm_mapping_buf.handle,
+                sky_sh_buf.handle,
+                exposure_buf.handle,
+            ],
         )?;
-        let ltc_mat_lut = GpuImage::new_2d(
-            Arc::clone(&device),
-            MemoryClass::Texture,
-            "StaticLtcMatLut_64x64",
-            64,
-            64,
-            vk::Format::R16G16B16A16_SFLOAT,
-            lut_usage,
-            vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
-        let ltc_amp_lut = GpuImage::new_2d(
-            Arc::clone(&device),
-            MemoryClass::Texture,
-            "StaticLtcAmpLut_64x64",
-            64,
-            64,
-            vk::Format::R16G16_SFLOAT,
-            lut_usage,
-            vk::ImageAspectFlags::COLOR,
-            1,
-        )?;
-        let mut stg_lut = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Upload,
-            "StageLightingLuts",
-            (brdf_bytes.len() + ltc_mat_bytes.len() + ltc_amp_bytes.len()) as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            MemoryLocation::CpuToGpu,
-        )?;
-        let off_ltc_mat = brdf_bytes.len() as u64;
-        let off_ltc_amp = (brdf_bytes.len() + ltc_mat_bytes.len()) as u64;
-        stg_lut.write_mapped(0, &brdf_bytes)?;
-        stg_lut.write_mapped(off_ltc_mat as usize, &ltc_mat_bytes)?;
-        stg_lut.write_mapped(off_ltc_amp as usize, &ltc_amp_bytes)?;
-
-        device.immediate_submit(|cmd| unsafe {
-            device
-                .device
-                .cmd_fill_buffer(cmd, vsm_tags_buf.handle, 0, vk::WHOLE_SIZE, 0);
-            device
-                .device
-                .cmd_fill_buffer(cmd, vsm_mapping_buf.handle, 0, vk::WHOLE_SIZE, 0);
-            device
-                .device
-                .cmd_fill_buffer(cmd, sky_sh_buf.handle, 0, vk::WHOLE_SIZE, 0);
-            device
-                .device
-                .cmd_fill_buffer(cmd, exposure_buf.handle, 0, vk::WHOLE_SIZE, 0);
-
-            let lut_imgs = [brdf_lut.handle, ltc_mat_lut.handle, ltc_amp_lut.handle];
-            let to_dst = lut_imgs.map(|img| {
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .image(img)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-            });
-            device.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
-            );
-            let make_copy = |buf_off: u64, w: u32, h: u32| {
-                [vk::BufferImageCopy::default()
-                    .buffer_offset(buf_off)
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: w,
-                        height: h,
-                        depth: 1,
-                    })]
-            };
-            device.device.cmd_copy_buffer_to_image(
-                cmd,
-                stg_lut.handle,
-                brdf_lut.handle,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &make_copy(0, 128, 128),
-            );
-            device.device.cmd_copy_buffer_to_image(
-                cmd,
-                stg_lut.handle,
-                ltc_mat_lut.handle,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &make_copy(off_ltc_mat, 64, 64),
-            );
-            device.device.cmd_copy_buffer_to_image(
-                cmd,
-                stg_lut.handle,
-                ltc_amp_lut.handle,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &make_copy(off_ltc_amp, 64, 64),
-            );
-            let to_ro = lut_imgs.map(|img| {
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .image(img)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-            });
-            device.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_ro),
-            );
-        })?;
-        let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-        let brdf_lut_slot = bindless.register_sampled_image(brdf_lut.view, ro);
-        let ltc_mat_slot = bindless.register_sampled_image(ltc_mat_lut.view, ro);
-        let ltc_amp_slot = bindless.register_sampled_image(ltc_amp_lut.view, ro);
 
         Ok(Self {
             device,
@@ -560,12 +419,7 @@ impl GpuSceneCache {
             vsm_mapping_buf,
             vsm_dirty_buf,
             vsm_args_buf,
-            brdf_lut,
-            brdf_lut_slot,
-            ltc_mat_lut,
-            ltc_mat_slot,
-            ltc_amp_lut,
-            ltc_amp_slot,
+            lighting_luts,
             sky_sh_buf,
             exposure_buf,
             last_gpu_feedback: GpuFeedbackPacket::default(),

@@ -44,12 +44,12 @@ struct Image {
 };
 struct Frame {
     Image color, output, depth, motion;
-    Image diffuse, specular, normals, distance;
+    Image diffuse, specular, normals, distance, diffuse_distance, disocclusion;
     float world_to_view[16], view_to_clip[16];
     float jitter_x, jitter_y, milliseconds;
     unsigned reset;
 };
-static_assert(sizeof(Image) == 32 && sizeof(Frame) == 400);
+static_assert(sizeof(Image) == 32 && sizeof(Frame) == 464);
 NVSDK_NGX_Resource_VK resource(const Image& i, bool write = false) {
     VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     return NVSDK_NGX_Create_ImageView_Resource_VK(i.view, i.image, all, i.format, i.width, i.height, write);
@@ -172,6 +172,8 @@ uint32_t nre_ngx_record(Session* s, VkCommandBuffer cmd, Frame* f) {
         auto specular = resource(f->specular);
         auto normals = resource(f->normals);
         auto distance = resource(f->distance);
+        auto diffuse_distance = resource(f->diffuse_distance);
+        auto disocclusion = resource(f->disocclusion);
         NVSDK_NGX_VK_DLSSD_Eval_Params p{};
         inputs(p);
         p.pInColor = &color;
@@ -180,6 +182,8 @@ uint32_t nre_ngx_record(Session* s, VkCommandBuffer cmd, Frame* f) {
         p.pInSpecularAlbedo = &specular;
         p.pInNormals = &normals;
         p.pInSpecularHitDistance = &distance;
+        p.pInDiffuseHitDistance = &diffuse_distance;
+        p.pInBiasCurrentColorMask = &disocclusion;
         p.pInWorldToViewMatrix = f->world_to_view;
         p.pInViewToClipMatrix = f->view_to_clip;
         return NGX_VULKAN_EVALUATE_DLSSD_EXT(cmd, s->feature, s->params, &p);

@@ -9,6 +9,10 @@ import common;
 #include "light_reservoir.slang"
 
 #include "probe_support.slang"
+#include "history.slang"
+#include "sample_sequence.slang"
+#include "probe_directions.slang"
+#include "probe_pdf.slang"
 #include "radiance_cache.slang"
 #include "world_guide.slang"
 #include "reconstruction_guides.slang"
@@ -18,7 +22,7 @@ struct TestPush { uint64_t output; };
 
 [shader("compute")]
 [numthreads(1,1,1)]
-void main() {
+void main(uint3 thread:SV_DispatchThreadID) {
     uint* r=(uint*)pc.output;
     GpuCamera cam=(GpuCamera)0;
     cam.cacheAnchor=int3(16777222,-20000000,943596);
@@ -176,9 +180,9 @@ void main() {
     other=seed;
     other.normal.xyz=-up;
     r[60]=seedSupport(seed,other,1.0)==0 && sizeof(Probe)==48;
-    r[61]=all(decodeJob(rayJob(462715,4,3))==uint3(462715,4,3)) &&
+    r[61]=all(decodeJob(rayJob(8388607,63,4))==uint3(8388607,63,4)) &&
           all(decodeJob(rayJob(0,1,0))==uint3(0,1,0));
-    r[62]=sizeof(RcCell)==24 && sizeof(RcRay)==12 && RC_RAYS==64;
+    r[62]=sizeof(RcCell)==32 && sizeof(RcRay)==12 && RC_BASE==64 && RC_RAYS==1024;
     bool roundtrip=true;
     for(uint i=0;i<RC_RAYS;i++)roundtrip=roundtrip && rcDirectionIndex(rcDirection(i))==i;
     r[63]=roundtrip;
@@ -193,7 +197,7 @@ void main() {
         ring=ring && all(rcCoord(cam,slot)==coord) &&
              rcIndex(coord+int3(RC_SIDE,0,0),j)==slot && slot/RC_CELLS==j;
     }
-    r[65]=ring && !rcRegion(cam,float3(-90.0,0,0),rc1);
+    r[65]=ring && rcRegion(cam,float3(-90.0,0,0),rc1) && !rcRegion(cam,float3(-190.0,0,0),rc1);
     r[66]=rcRank(false,3,1)<rcRank(true,0,24) && rcRank(true,0,10)<rcRank(true,0,1)
         && rcRank(true,0,20)<rcRank(true,3,20);
     float3 recon=rcLocation(cam,rc0.cell,rc0.level)+rc0.fraction*rcStep(rc0.level);
@@ -207,12 +211,12 @@ void main() {
     other=seed;
     other.position.w++;
     other.position.x+=0.10;
-    r[69]=coplanarSupport(seed.position.xyz,up,1,other)>0.95;
+    r[69]=probeFallback(seed.position.xyz,up,2,1,other)>0.95;
     other.position.y+=0.05;
-    r[70]=coplanarSupport(seed.position.xyz,up,1,other)==0;
+    r[70]=probeFallback(seed.position.xyz,up,2,1,other)==0;
     other=seed;
     other.normal.xyz=normalize(float3(0.8,0.2,0));
-    r[71]=coplanarSupport(seed.position.xyz,up,1,other)==0;
+    r[71]=probeFallback(seed.position.xyz,up,2,1,other)==0;
     // Non-divisible groups still cover every requested tile without overflow.
     uint visited=0;
     for(uint f=0;f<4;f++)for(uint j=0;j<3;j++)
@@ -272,4 +276,96 @@ void main() {
     r[94]=lightLuma(impulse)>0 && lightLuma(impulse)<lightLuma(signColor)/6.0;
     r[95]=all(abs(impulse/impulse.z-signColor/signColor.z)<0.0001);
     r[96]=all(abs(impulse-reflectionCone(0,0,0,signColor,0))<1e-6);
+
+    // Equal-area charts need to round-trip on both hemispheres.
+    bool chart=true,parents=true;
+    float3 first=0,second=0;
+    float projected=0;
+    [loop]for(uint i=0;i<256u;i++) {
+        float3 d=equalAreaCenter(i,16);
+        chart=chart && equalAreaIndex(d,16)==i && abs(dot(d,d)-1)<1.e-5;
+        first+=d/256;
+        second+=d*d/256;
+        if(i>=PROBE_RAYS)continue;
+        uint b=cellBin(i);
+        parents=parents && binCell(b,(i&1)|((i/8u&1)<<1))==i;
+        [unroll]for(uint k=1;k<=4;k++) {
+            float3 leaf=probeRay(i,k,0.5);
+            parents=parents && equalAreaIndex(leaf,8)==i;
+            projected+=max(0,dot(leaf,up))*cellArea(k);
+        }
+    }
+    r[97]=chart && all(abs(first)<1.e-5) && all(abs(second-1.0/3)<0.01);
+    r[98]=parents && abs(projected-16)<0.25;
+    r[99]=equalAreaDirection(float2(0,0)).z==-1 && equalAreaDirection(0.5).z==1 &&
+          all(abs(equalAreaUV(float3(0,0,1))-0.5)<1.e-6);
+    r[100]=all(probeGrid(uint2(17,33))==uint2(2,3)) && all(probeGrid(uint2(1,16))==1);
+    r[101]=sizeof(DirectionTile)==208 && sizeof(DirectionBin)==12;
+    DirectionBin testBin=encodeBin(float4(0.25,2,4,17),-1.25,2.5,5);
+    r[102]=all(abs(binValue(testBin)-float4(0.25,2,4,17))<0.001) &&
+        binArea(testBin)==2.5 && hitDistance(testBin)==-1.25 && unpackPair(testBin.support).y==5;
+    r[103]=cellArea(0)==1 && cellArea(1)+cellArea(2)+cellArea(3)+cellArea(4)==1;
+    uint strata=0;
+    for(uint j=0;j<16;j++){
+        uint2 xy=uint2(shiftedRanks(uint2(234u,21u),j)*4);
+        strata|=1u<<(xy.x+4u*xy.y);
+    }
+    r[104]=strata==65535 && all(samplePhase(271)==samplePhase(15));
+    r[105]=probeGroup(uint3(7,1,0))==PROBE_ROW_GROUPS+7 &&
+           probeThread(uint3(12,3,0))==3*64*PROBE_ROW_GROUPS+12;
+    r[106]=all(abs(equalAreaDirection(equalAreaUV(normalize(float3(-1,-2,-3))))-
+                  normalize(float3(-1,-2,-3)))<1.e-5);
+
+    DiffuseSH single=projectDiffuse(up,1);
+    DiffuseSH pairSH=addDiffuse(single,projectDiffuse(-up,1));
+    r[107]=abs(diffuseDensity(single,up)-4.25)<1.e-5 &&
+           diffuseDensity(single,up)>diffuseDensity(single,-up) &&
+           abs(diffuseDensity(pairSH,up)-diffuseDensity(pairSH,-up))<1.e-5;
+    float3 testN=normalize(float3(2,-3,4));
+    float3 testD=normalize(float3(-3,1,5));
+    float dt=dot(testN,testD);
+    r[108]=abs(diffuseDensity(projectDiffuse(testN,0.35),testD)-
+                max(0.0,4*(0.09375+0.5*dt+0.46875*dt*dt)))<1.e-5;
+    r[109]=jointDensity(1,0,1)>0 && jointDensity(1,2,1)>jointDensity(1,1,1) &&
+           jointDensity(0,1,1)==0 && lightingDensity(float3(0,0,4))>lightingDensity(0);
+    r[110]=canDonate(-0.9,0.05) && !canDonate(-0.49,0.05) && !canDonate(-0.6,0.11);
+    bool subdivisions=true;
+    [loop]for(uint pidx=0;pidx<64;pidx++) {
+        [loop]for(uint child=0;child<16;child++) {
+            uint fine=rcFineIndex(pidx,child);
+            subdivisions=subdivisions && rcCoarseIndex(fine)==pidx &&
+                fine<RC_RAYS && (fine%4u)+4u*(fine/RC_RES%4u)==child;
+        }
+    }
+    r[111]=subdivisions && sizeof(RcPage)==(RC_RAYS+RC_BASE)*12+RC_BASE*4;
+    r[112]=!rcCurrent(1,0) && rcCurrent(51,52) && rcCurrent(51,4) && !rcCurrent(51,3);
+    r[113]=all(rcWrap(int3(-49,0,-1))==uint3(47,0,47)) &&
+           rcIndex(int3(-49,2,0),0)==rcIndex(int3(-1,2,0),0);
+    float avgFlux=0;
+    [loop]for(uint k=0;k<256;k++)avgFlux+=diffuseDensity(single,equalAreaCenter(k,16))/256.0;
+    r[114]=abs(avgFlux-1)<0.06;
+
+    float3 parallax=testD*35.0;
+    r[115]=rcDirectionIndex(parallax)==rcDirectionIndex(testD) &&
+           all(abs(equalAreaUV(parallax)-equalAreaUV(testD))<1.e-6);
+
+    // Use a runtime coordinate. Literal remainders may be folded by the
+    // front end before the driver's SPIR-V arithmetic ever runs.
+    int delta=int(thread.x);
+    r[116]=all(rcWrap(int3(-24,-48,-49)+delta)==uint3(24,0,47)) &&
+           all(rcWrap(int3(0x80000000u,0x7fffffffu,0x80000001u)+delta)==uint3(16,31,17));
+    GpuCamera ringCam=(GpuCamera)0;
+    ringCam.cacheAnchor=int3(0,85,0)+delta;
+    int3 probeCell=int3(-1,340,2)+delta;
+    r[117]=all(rcCoord(ringCam,rcIndex(probeCell,0))==probeCell) &&
+        all(rcLocation(ringCam,probeCell,0)==float3(-0.5,0.5,2.5));
+    bool allLevels=true;
+    [loop]for(uint level=0;level<RC_LEVELS;level++) {
+        int3 anchor=rcOrigin(cam,level)+delta;
+        [loop]for(int idx=0;idx<int(RC_SIDE);idx++) {
+            int3 cell=anchor+int3(idx,int(RC_SIDE)-1-idx,idx);
+            allLevels=allLevels && all(rcCoord(cam,rcIndex(cell,level))==cell);
+        }
+    }
+    r[118]=allLevels;
 }

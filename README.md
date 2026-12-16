@@ -121,6 +121,6 @@ New-Item -ItemType Directory -Force -Path target/measurements
 - [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。历史测量见 [P0 到 P3 对照](docs/highpass-p03.md) 与 [P4、P5 角色和分区实测](docs/highpass-p45.md)。
 - [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。
 - [NDAG 剔除与阴影](docs/ndag-culling.md) 说明实例层级、两阶段遮挡、蒙皮包围体、多视图队列和实机对照。
-- [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。[多光源照明](docs/direct-lighting.md)介绍选灯、投影、反遮挡和闪烁测试。[间接光与自适应探针](docs/world-cache.md)讲解屏幕、World Cache、Radiance Cache 的使用顺序和成本。
+- [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。[多光源照明](docs/direct-lighting.md)介绍选灯、投影、反遮挡和闪烁测试。[间接光与自适应探针](docs/world-cache.md)讲解屏幕、World Cache、Radiance Cache 的使用顺序和成本。[方向采样实验](docs/directional-probes.md)沿同一夜市路线测量地面、灯带与角色的闪烁。
 - [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。
 - [开发与验证](CONTRIBUTING.md) 提供测试、验证层和压力测试命令。

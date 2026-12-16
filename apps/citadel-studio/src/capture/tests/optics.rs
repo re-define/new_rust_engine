@@ -338,13 +338,20 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
         _,
     ] = stats.directional;
     let [candidates, pixels, gaps] = stats.probe_coverage;
-    use engine_render_core::layout::draw_flags::{RC_BUDGET, RC_RES, WC_CAPACITY};
+    use engine_render_core::layout::draw_flags::{
+        RC_BUDGET, RC_PAGES, RC_REFINEMENTS, WC_CAPACITY,
+    };
     println!(
         "Surface {:?}, directional {:?}, coverage {:?}",
         stats.world_cache, stats.directional, stats.probe_coverage
     );
     assert_eq!(rays, screen + surface + shaded + far + sky);
-    assert!(rays >= main + adaptive && rays <= 4 * (main + adaptive));
+    let probes = main + adaptive;
+    assert_eq!(rays + stats.gi_saved_rays, 64 * probes);
+    assert!((16 * probes..=64 * probes).contains(&rays));
+    let [split, history, guide, reused, changed, bins] = stats.probe_directions;
+    assert!(split <= 16 * probes && history + guide <= 64 * probes);
+    assert!(bins > 0 && bins <= 16 * probes && reused + changed <= bins);
     assert!(candidates >= adaptive && pixels > gaps);
     assert!(hits > 0 && parents <= hits && hits <= queries);
     assert!(queries <= reads && reads <= 2 * queries);
@@ -352,7 +359,12 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert!(
         marked >= ready && ready > 0 && traced <= marked && traced <= RC_BUDGET && cold <= traced
     );
-    assert!(traced > 0 && rc_screen + rc_world + rc_sky <= traced * RC_RES * RC_RES);
+    let [coarse, fine, stalls, live] = stats.radiance_pages;
+    assert_eq!(coarse, cold * 64 + (traced - cold) * 16);
+    assert_eq!(fine, traced * RC_REFINEMENTS * 16);
+    assert!(traced > 0 && rc_screen + rc_world + rc_sky <= coarse + fine);
+    assert!(stalls == 0 && live >= ready && live <= RC_PAGES);
+    assert!(stats.probe_recovery.iter().sum::<u32>() <= gaps);
     assert!(far > 0);
     assert!(stats.radiance_merged > 0 && stored + stats.radiance_merged <= offers);
     assert!(
