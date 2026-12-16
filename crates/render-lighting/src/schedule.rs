@@ -445,14 +445,20 @@ fn gather_probes(g: &mut RenderSystemGraph) {
     g.add(
         S::new("GiFilter1")
             .reads(&["View", "GiSeeds", "GiDirections"])
-            .writes(&["GiScratch"]),
+            .writes(&["GiDenoised1"]),
         Gi12::Filter1,
     );
     g.add(
         S::new("GiFilter2")
-            .reads(&["View", "GiSeeds", "GiScratch"])
-            .writes(&["GiFiltered"]),
+            .reads(&["View", "GiSeeds", "GiDenoised1"])
+            .writes(&["GiDenoised2"]),
         Gi12::Filter2,
+    );
+    g.add(
+        S::new("GiFilter3")
+            .reads(&["View", "GiSeeds", "GiDenoised2"])
+            .writes(&["GiFiltered"]),
+        Gi12::Filter3,
     );
     g.add(
         S::new("GiIntegrate")

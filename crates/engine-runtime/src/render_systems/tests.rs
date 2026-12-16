@@ -119,7 +119,8 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
         ],
         ["GiScheduleRays", "GiResample", "GiTrace", "GiBounce"],
         ["GiTrace", "GiBounce", "GiScatter", "GiIntegrate"],
-        ["GiFilter1", "GiFilter2", "GiIntegrate", "GiResolve"],
+        ["GiScatter", "GiFilter1", "GiFilter2", "GiFilter3"],
+        ["GiFilter2", "GiFilter3", "GiIntegrate", "GiResolve"],
         [
             "WorldScatter",
             "ParticleSplat",

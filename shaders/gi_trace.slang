@@ -124,7 +124,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_trace(uint3 id:SV_DispatchThreadID) {
-    bool continuation=pc.step_size==1;
+    bool continuation=pc.phase==1;
     uint index=linearThread64(id);
     if(index>=((uint*)(continuation?pc.scratch:pc.work))[3])return;
     GpuCamera cam=*(GpuCamera*)pc.camera;

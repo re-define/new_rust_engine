@@ -5,7 +5,8 @@ use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgImageId,
-    RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext, RenderSystem, SpecularSignal,
+    RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext, RenderRequests, RenderSystem,
+    SpecularSignal,
     reconstruction::{RayGuides, ReconstructionFrame, ReconstructionMode},
 };
 
@@ -40,6 +41,12 @@ pub(super) fn external_or_scaled(env: &RenderContext) -> bool {
 
 pub struct ReconstructionGuides;
 impl RenderSystem for ReconstructionGuides {
+    fn request_resources(&self, requests: &mut RenderRequests<'_>) {
+        if requests.config.options.reconstruction.mode == ReconstructionMode::RayReconstruction {
+            requests.diffuse_hit_guide();
+        }
+    }
+
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.reconstruction.mode != ReconstructionMode::Native
     }

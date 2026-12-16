@@ -17,7 +17,7 @@ import common;
 struct GiPush {
     uint64_t camera, vis, tlas, probes, scratch, cache, work, rayLights, directional, historySrc, historyDst, bindings;
     uint64_t exitance;
-    uint indirect, gbuf, noise, history, motion, step_size;
+    uint indirect, gbuf, noise, history, motion, phase;
 };
 [[vk::push_constant]] ConstantBuffer<GiPush> pc;
 

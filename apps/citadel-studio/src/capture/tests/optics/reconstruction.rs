@@ -105,7 +105,7 @@ fn check_frames(
         assert_eq!(ran("TaaResolvePass"), pass == "TaaResolvePass");
         let rr = provider && e.reconstruction.request.mode == Mode::RayReconstruction;
         assert_eq!(ran("TemporalDirect"), !rr);
-        assert!(ran("Gi12Filter2"));
+        assert!(ran("Gi12Filter1") && ran("Gi12Filter2") && ran("Gi12Filter3"));
         let pixels = result.rgba8.unwrap();
         assert_eq!(pixels.len(), (w * h * 4) as usize);
         for (x, y) in [

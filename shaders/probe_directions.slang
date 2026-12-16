@@ -20,9 +20,12 @@ struct DirectionBin {
     uint support;      // projected area and signed age (negative for occlusion change)
 };
 struct DirectionTile {
-    uint4 guide;       // packed depth/tag, normal/lights, seed pixel, material revision
+    uint4 guide;       // depth/tag/state, normal/lights, seed pixel, material revision
     DirectionBin bins[PROBE_RAYS];
 };
+// Age belongs to individual bins. In the tile guide, bit 27 marks a
+// valid receiver and bit 28 marks at least one moving ray out of <=64.
+static const uint PROBE_MOVING=1u<<28;
 DirectionTile* directionTiles(uint64_t data) { return (DirectionTile*)(data+16); }
 
 uint2* historyMap(uint64_t data,uint2 grid) {
@@ -46,8 +49,9 @@ float cellArea(uint child) {return child==0?1.0:0.25;}
 
 // Reproject the nearer of two endpoints to preserve contact lighting.
 // Use the sine of the angular error over the small (10 degree) filter cone.
-float probeHitAgreement(float3 axis,float3 delta,float center,float other) {
+float probeHitAgreement(float3 axis,float3 delta,float center,float other,bool relaxed=false) {
     if((center<0)!=(other<0))return 0;
+    if(relaxed)return 1;
     float3 endpoint=delta+axis*min(abs(center),abs(other));
     float axial=dot(endpoint,axis);
     if(axial<=0)return 0;

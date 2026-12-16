@@ -1,6 +1,7 @@
 // Each lane owns one leaf. Sorting the samples by parent in shared
 // memory lets the gather shader reduce entire cones without float atomics.
 groupshared uint2 directionSamples[PROBE_RAYS*4];
+groupshared uint movingHits;
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
@@ -17,18 +18,22 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         if(lane==0)dst[index].guide=0;
         return;
     }
+    if(lane==0)movingHits=0;
     [unroll]for(uint j=0;j<4;j++)directionSamples[lane+j*PROBE_RAYS]=0;
     GroupMemoryBarrierWithGroupSync();
     if(lane<asuint(p.radiance.z)) {
         uint slot=(asuint(p.radiance.y)&0x7fffffffu)+lane;
         uint3 job=decodeJob(((uint*)pc.work)[4+slot]);
         uint child=job.z==0?0:job.z-1;
-        directionSamples[job.y+PROBE_RAYS*child]=((uint2*)pc.rayLights)[slot];
+        uint2 hit=((uint2*)pc.rayLights)[slot];
+        directionSamples[job.y+PROBE_RAYS*child]=hit;
+        if(unpackPair(hit.y).y<0)InterlockedOr(movingHits,PROBE_MOVING);
     }
     GroupMemoryBarrierWithGroupSync();
     if(lane==0) {
         uint lights=((ProbeHistory*)pc.scratch)[index].lights;
-        dst[index].guide=uint4(packGuide(p.normal.w,p.position.w,1),
+        uint receiver=packGuide(p.normal.w,p.position.w,1);
+        dst[index].guide=uint4(receiver!=0?receiver|movingHits:0,
             historyNormal(p.normal.xyz,lights),asuint(p.radiance.xw));
     }
     float4 sum=0;
@@ -55,23 +60,27 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     dst[index].bins[lane]=bin;
 }
 
-// One group per probe. The same eight surface matches feed all directions.
+// Stationary probes use a cross. Only a probe with moving hits gathers
+// the outer cross and diagonals. All 64 directions share the receiver tests.
+static const int2 filterOffsets[12]={
+    int2(-1,0),int2(1,0),int2(0,-1),int2(0,1),
+    int2(-2,0),int2(2,0),int2(0,-2),int2(0,2),
+    int2(-1,-1),int2(-1,1),int2(1,-1),int2(1,1)
+};
 struct ProbeTap {
     uint index;
     float weight;
     float3 delta;
 };
-groupshared ProbeTap neighbors[8];
+groupshared ProbeTap neighbors[12];
 
 ProbeTap matchProbe(GpuCamera cam,uint lane,Probe center,uint2 grid) {
     int2 coord=int2(seedPixel(center,cam.screen_and_counts.x)/PROBE_SPACING);
-    uint k=lane+uint(lane>=4);
-    int2 step=int2(k%3,k/3)-1;
-    int2 xy=coord+step*int(pc.step_size);
+    int2 xy=coord+filterOffsets[lane];
     ProbeTap result=(ProbeTap)0;
     if(any(xy<0) || any(xy>=int2(grid)))return result;
     Probe* probes=(Probe*)pc.probes;
-    float width=probeWidth(cam,center.normal.w)*pc.step_size;
+    float width=probeWidth(cam,center.normal.w);
     uint q=xy.x+xy.y*grid.x;
     uint2 extra=adaptiveMap(pc.probes,grid)[q];
     float w=seedSupport(center,probes[q],width);
@@ -82,7 +91,8 @@ ProbeTap matchProbe(GpuCamera cam,uint lane,Probe center,uint2 grid) {
     }
     if(w<0.02)return result;
     result.index=q;
-    result.weight=w*((step.x==0 || step.y==0)?0.5:0.25);
+    float relative=(center.normal.w-probes[q].normal.w)/center.normal.w;
+    result.weight=w*exp2(-1000*relative*relative);
     result.delta=probes[q].position.xyz-center.position.xyz;
     return result;
 }
@@ -96,10 +106,14 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     if(index>=probeCapacity(grid))return;
     Probe p=((Probe*)pc.probes)[index];
     if(p.normal.w<=0)return;
-    if(lane<8)neighbors[lane]=matchProbe(cam,lane,p,grid);
-    GroupMemoryBarrierWithGroupSync();
     DirectionTile* src=directionTiles(pc.historySrc);
     DirectionTile* dst=directionTiles(pc.historyDst);
+    uint4 guide=src[index].guide;
+    if(lane==0)dst[index].guide=guide;
+    bool dynamic=(guide.x&PROBE_MOVING)!=0;
+    uint count=dynamic?12u:4u;
+    if(lane<count)neighbors[lane]=matchProbe(cam,lane,p,grid);
+    GroupMemoryBarrierWithGroupSync();
     DirectionBin center=src[index].bins[lane];
     float area=binArea(center);
     if(area<=0) {
@@ -111,17 +125,21 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float4 current=binValue(center);
     float4 sum=current;
     float total=1;
-    [loop]for(uint j=0;j<8;j++) {
+    bool revealed=unpackPair(center.support).y<0;
+    [loop]for(uint j=0;j<count;j++) {
         ProbeTap neighbor=neighbors[j];
         if(neighbor.weight<=0)continue;
         DirectionBin tap=src[neighbor.index].bins[lane];
         float coverage=binArea(tap);
         if(coverage<=0)continue;
-        float w=neighbor.weight*probeHitAgreement(axis,neighbor.delta,distance,hitDistance(tap));
+        float other=hitDistance(tap);
+        // A moving or newly revealed direction has no reliable endpoint
+        // history. Preserve the surface and sign tests in either case.
+        float w=neighbor.weight*probeHitAgreement(axis,neighbor.delta,distance,other,dynamic||revealed);
         if(w<=0)continue;
         w*=saturate(coverage/max(area*0.5,0.001));
         float4 v=binValue(tap);
-        if(pc.step_size>1) {
+        if(pc.phase>1) {
             float sigma=sqrt(varianceGI(current)+varianceGI(v));
             w*=exp2(-abs(lightLuma(v.rgb-current.rgb))/(0.04+2*sigma));
         }

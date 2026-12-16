@@ -251,6 +251,7 @@ pub enum WorldGridDemand {
 pub struct LightingDemand {
     pub grid: WorldGridDemand,
     pub diffuse_exitance: bool,
+    pub diffuse_hit_guide: bool,
     pub world: bool,
     pub directional: bool,
 }
@@ -286,6 +287,11 @@ impl RenderRequests<'_> {
     }
     pub fn diffuse_exitance(&mut self) {
         self.lighting.diffuse_exitance = true;
+    }
+    /// The indirect provider can publish a hit distance and occlusion bias.
+    /// Requesting this signal alone never forces a tracing mode or enables GI.
+    pub fn diffuse_hit_guide(&mut self) {
+        self.lighting.diffuse_hit_guide = true;
     }
     pub fn world_lights(&mut self) {
         self.lighting.grid = self.lighting.grid.max(WorldGridDemand::Lights);

@@ -36,7 +36,7 @@ struct GiPush {
     noise: u32,
     history: u32,
     motion: u32,
-    step_size: u32,
+    phase: u32,
 }
 const _: () = assert!(size_of::<GiPush>() == 128);
 const RAYS: u32 = PROBE_TRACE_SIDE * PROBE_TRACE_SIDE;
@@ -72,6 +72,7 @@ pub enum Gi12 {
     Scatter,
     Filter1,
     Filter2,
+    Filter3,
     Integrate,
     Resolve,
 }
@@ -159,7 +160,8 @@ impl RenderSystem for Gi12 {
     }
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.indirect == IndirectMode::Gi12
-            && (!matches!(self, Self::Filter1 | Self::Filter2) || env.config.integrate_probes())
+            && (!matches!(self, Self::Filter1 | Self::Filter2 | Self::Filter3)
+                || env.config.integrate_probes())
     }
 
     fn record(
@@ -228,7 +230,7 @@ impl RenderSystem for Gi12 {
                 Resolve => filter.map_or(0, |f| 1 + u32::from(f.pixels.previous.is_some())),
                 _ => 0,
             },
-            step_size: 0,
+            phase: 0,
         };
         let mut images = vec![];
         let mut buffers = vec![];
@@ -312,7 +314,7 @@ impl RenderSystem for Gi12 {
             }
             Trace | Bounce => {
                 pc.scratch = bounces.address;
-                pc.step_size = u32::from(matches!(self, Bounce));
+                pc.phase = u32::from(matches!(self, Bounce));
                 env.read_clouds(bb, &mut images);
                 pc.exitance = bb.read_exitance(&mut buffers)?;
                 if let Some(c) = cache {
@@ -369,16 +371,20 @@ impl RenderSystem for Gi12 {
                     Groups(dispatch_groups(count)),
                 )
             }
-            Filter1 | Filter2 => {
-                let f = filter.context("direction filter requires allocated history")?;
-                let (name, step, src, out) = if matches!(self, Filter1) {
-                    ("Gi12Filter1", 1, directions, scratch)
-                } else {
-                    ("Gi12Filter2", 2, scratch, f.filtered)
+            Filter1 | Filter2 | Filter3 => {
+                // Preserve the pre-spatial atlas for next frame. Integration
+                // reclaims scratch only after the last direction read.
+                let final_atlas = filter
+                    .context("direction filter requires allocated history")?
+                    .filtered;
+                let (name, phase, src, out) = match self {
+                    Filter1 => ("Gi12Filter1", 1, directions, final_atlas),
+                    Filter2 => ("Gi12Filter2", 2, final_atlas, scratch),
+                    _ => ("Gi12Filter3", 3, scratch, final_atlas),
                 };
                 pc.history_src = src.address;
                 pc.history_dst = out.address;
-                pc.step_size = step;
+                pc.phase = phase;
                 buffers.extend([(probes.id, Read), (src.id, Read), (out.id, Write)]);
                 (name, pipes.gi_filter, Groups(dispatch_groups(count)))
             }
@@ -398,9 +404,7 @@ impl RenderSystem for Gi12 {
                 }
                 buffers.extend([(probes.id, Read), (scratch.id, Read)]);
                 pc.ray_lights = 0;
-                if env.config.options.reconstruction.mode
-                    == engine_render_core::reconstruction::ReconstructionMode::RayReconstruction
-                {
+                if env.lighting.diffuse_hit_guide {
                     let guide = env.compute_buffer(
                         rdg,
                         "DiffuseHitGuide",

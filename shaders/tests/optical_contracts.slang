@@ -323,6 +323,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[102]=all(abs(binValue(testBin)-float4(0.25,2,4,17))<0.001) &&
         binArea(testBin)==2.5 && hitDistance(testBin)==-1.25 && unpackPair(testBin.support).y==5 &&
         probeHitAgreement(up,0,1,1)==1 && probeHitAgreement(up,0,-1,1)==0 &&
+        probeHitAgreement(up,float3(1,0,0),1,1,true)==1 && probeHitAgreement(up,0,-1,1,true)==0 &&
         probeHitAgreement(float3(0,0,1),float3(1,0,0),1,40)==0 &&
         probeHitAgreement(float3(0,0,1),float3(1,0,0),40,40)>0.8;
     r[103]=cellArea(0)==1 && cellArea(1)+cellArea(2)+cellArea(3)+cellArea(4)==1;
