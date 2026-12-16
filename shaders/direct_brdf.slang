@@ -1,3 +1,12 @@
+struct LightResponse {
+    float3 diffuse, specular;
+};
+LightResponse response(float3 diffuse,float3 specular) {
+    LightResponse r={diffuse,specular};
+    return r;
+}
+float3 combined(LightResponse r) { return r.diffuse+r.specular; }
+
 // Receiver response shared by the exhaustive and sampled direct paths.
 // Include after LightingPush for the LTC lookup slots.
 float distributionGGX(float NdotH, float rough) {
@@ -71,19 +80,19 @@ float evalLtcQuadFormFactor(float3 N, float3 V, float3 P, float3x3 minv, float3 
     return max(form, 0.0);
 }
 
-float3 evalLtcAreaLight(
+LightResponse evalLtcAreaLight(
     GpuLight l, float3 P, float3 N, float3 V,
     float3 albedo, float metallic, float roughness, Lobes layers
 ) {
     float3 to_c = l.pos_and_range.xyz - P;
     float dist = length(to_c);
     float range = max(l.pos_and_range.w, 0.1);
-    if (dist > range) return float3(0.0);
+    if (dist > range) return (LightResponse)0;
     float win = lightRangeWindow(dist*dist,range);
 
     float3 emit_n = normalize(l.dir_and_type.xyz);
     bool two_sided = (uint(l.shape_params.w) & 1u) != 0;
-    if (!two_sided && dot(P - l.pos_and_range.xyz, emit_n) <= -0.02) return float3(0.0);
+    if (!two_sided && dot(P - l.pos_and_range.xyz, emit_n) <= -0.02) return (LightResponse)0;
 
     float3x3 lb = buildTangentBasis(emit_n);
     float half_w = max(l.shape_params.x * 0.5, 0.15);
@@ -95,8 +104,8 @@ float3 evalLtcAreaLight(
 
     float ndv = saturate(dot(N, V));
     float2 ltc_uv = clamp(float2(roughness, sqrt(max(1.0 - ndv, 0.0))), float2(0.01), float2(0.99));
-    float4 t1 = gTextures[pc.ltc_mat_slot].SampleLevel(gSamplers[3], ltc_uv, 0);
-    float2 t2 = gTextures[pc.ltc_amp_slot].SampleLevel(gSamplers[3], ltc_uv, 0).rg;
+    float4 t1 = gTextures[pc.ltc&65535u].SampleLevel(gSamplers[3], ltc_uv, 0);
+    float2 t2 = gTextures[pc.ltc>>16].SampleLevel(gSamplers[3], ltc_uv, 0).rg;
 
     float3x3 minv_spec = float3x3(
         float3(t1.x, 0.0, t1.y),
@@ -117,13 +126,13 @@ float3 evalLtcAreaLight(
     float3 diff_col = albedo*(1-metallic)*(1-layers.transmission)*(1-F0);
     float film=coatTransmission(layers,ndv);
     float3 light_col = l.color_and_power.rgb * (l.color_and_power.w * win * 0.35);
-    return ((diff_col*diff_ff+spec_col*spec_ff)*film*film+
-        layers.coat*schlick(ndv,0.04)*spec_ff)*light_col;
+    return response(diff_col*(diff_ff*film*film)*light_col,
+        (spec_col*film*film+layers.coat*schlick(ndv,0.04))*spec_ff*light_col);
 }
 
 // Blend the two-sided leaf response toward an SGGX distribution
 // for broad clusters and voxels. Narrow leaves share the triangle limit.
-float3 evalSggxFoliageBrdf(
+LightResponse evalSggxFoliageBrdf(
     float3 N, float3 V, float3 L,
     float3 albedo, float roughness, float ndf_alpha,
     float3 lightCol, float shadowVis
@@ -161,10 +170,10 @@ float3 evalSggxFoliageBrdf(
     float3 trans_tint = saturate(albedo * 1.4 + float3(0.10));
     float3 trans = albedo * trans_tint * (wrap_back * scatter);
 
-    return (diffuse + spec + trans) * lightCol * shadowVis;
+    return response((diffuse+trans)*lightCol*shadowVis,spec*lightCol*shadowVis);
 }
 
-float3 evalBrdfAreaNorm(
+LightResponse evalBrdfAreaNorm(
     float3 N, float3 V, float3 L_diff, float3 L_spec,
     float3 albedo, float metallic, float roughness, uint shading,
     float ndf_alpha,
@@ -178,7 +187,7 @@ float3 evalBrdfAreaNorm(
         float3 H = normalize(V + L_spec);
         float spec = smoothstep(0.86, 0.94, dot(N, H)) * (1.0 - roughness) * 0.28 * shadowVis;
         float rim = pow(saturate(1.0 - max(dot(N, V), 0.0)), 3.2) * 0.14;
-        return (albedo * (band * 0.52) + float3(spec + rim)) * lightCol;
+        return response(albedo*(band*0.52)*lightCol,(spec+rim)*lightCol);
     }
     if (shading == SHADING_FOLIAGE) {
         // Triangles are the narrow-distribution limit of the same leaf BRDF.
@@ -192,7 +201,7 @@ float3 evalBrdfAreaNorm(
     if (NdotL <= 1e-4) {
         float back = (layers.thin && layers.subsurface>0) ? layers.transmission*saturate(-rawNdotL) : 0;
         float scattered = diffuseCos*(1-layers.transmission)+back;
-        return albedo*lightCol*(shadowVis/3.14159265)*(1-metallic)*(1-layers.f0)*scattered;
+        return response(albedo*lightCol*(shadowVis/3.14159265)*(1-metallic)*(1-layers.f0)*scattered,0);
     }
     float NdotV = max(dot(N, V), 0.001);
     float3 H = normalize(V + L_spec);
@@ -213,17 +222,20 @@ float3 evalBrdfAreaNorm(
 
     float3 kD = (1.0 - F) * (1.0 - metallic);
     float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
-    float3 result = kD*(1-layers.transmission)*albedo*(diffuseCos/3.14159265)+spec*NdotL;
+    float3 diffuse=kD*(1-layers.transmission)*albedo*(diffuseCos/3.14159265);
+    spec*=NdotL;
     if (layers.coat>0) {
         float ca=saturate(layers.coatRough*layers.coatRough+source_radius/max(2.0*light_dist,0.1));
         float coat=distributionGGX(NdotH,sqrt(ca))*geometrySmith(NdotV,NdotL,layers.coatRough)
                   * schlick(HdotV,0.04)/max(4*NdotV,1e-4);
-        result = result*coatTransmission(layers,NdotV)*coatTransmission(layers,NdotL)+layers.coat*coat;
+        float trans=coatTransmission(layers,NdotV)*coatTransmission(layers,NdotL);
+        diffuse*=trans;
+        spec=spec*trans+layers.coat*coat;
     }
-    return result*lightCol*shadowVis;
+    return response(diffuse*lightCol*shadowVis,spec*lightCol*shadowVis);
 }
 
-float3 evalLocalLight(
+LightResponse evalLocalLight(
     GpuLight l, float3 P, float3 N, float3 V, float3 R,
     float3 albedo, float metallic, float roughness, uint shading,
     float ndf_alpha, Lobes layers
@@ -239,7 +251,7 @@ float3 evalLocalLight(
     float3 toL = localLightVector(l, ltype, P);
     float dist2 = dot(toL, toL);
     float range = max(l.pos_and_range.w, 0.1);
-    if (dist2 < 1e-8 || dist2 > range * range) return float3(0.0);
+    if (dist2 < 1e-8 || dist2 > range * range) return (LightResponse)0;
     float dist = sqrt(max(dist2, 1e-4));
     float3 L_diff = toL / dist;
     float3 L_spec = L_diff;

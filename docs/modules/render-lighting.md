@@ -10,7 +10,7 @@
 
 1. 按实际图像尺寸更新透射、多重散射、天空视图和空中透视查找表，准备实时天空照明的球谐与预过滤结果。这些表也会被大气合成读取。
 2. 使用半分辨率深度层级估计 GTAO 并执行双边滤波。`ClusteredLightGridCullPass` 按空间范围裁剪局部光源，避免每像素遍历全部灯光。
-3. `MegaLightsDirect` 或 `ClusteredDirect` 使用同一套灯具、BRDF 和投影开关。前者限制局部灯可见性查询次数，后者在同一候选表内逐灯计算。切换时需同时观察灯表截断、光源面积采样和局部光可见性。
+3. `MegaLightsGenerate` 先选择相容代表并生成紧凑工作队列。`MegaLightsVisibility` 间接追踪。`FilterLightVisibility` 和可选世界发布阶段更新下帧提示。最终 `MegaLightsDirect` 或 `ClusteredDirect` 使用同一套灯具、BRDF 和投影开关。前者限制局部灯可见性查询次数，后者在同一候选表内逐灯计算。切换时需同时观察灯表截断、光源面积采样和局部光可见性。
 4. `PrepareWorldCache` 到 `PublishWorldCache` 完成表面采样、离屏直接光和跨交点回传。`GiPlaceUniform` 放基础探针，`GiMarkAdaptive` 找支持不足的接收点，`GiSpawnAdaptive` 去重并补点。
 5. `RadianceMark` 从屏幕探针请求空间探针。`RadianceRank`、`RadianceBudget`、`RadianceCompact` 决定本帧更新，`RadianceTrace` 写入方向光照和深度。
 6. `GiScheduleRays` 把有效方向压紧为 GPU 队列。`Gi12TraceProbes` 依次考虑屏幕、真实表面及剩余远段，`GiTraceBounces` 独立追踪未完成的反弹。`GiScatterDirections` 把 8×8 方向归入 4×4 方向格。可选双层方向滤波之后才执行 `GiIntegrate`，`GiResolve` 负责像素重建和光线重建输入。反射替换镜面环境项，玻璃再读取透射背景。
@@ -19,16 +19,16 @@
 
 1. [提取阶段](../../crates/engine-render-core/src/snapshot/extract/lights.rs)先选全局灯，再按球体投影和 650 m 视深过滤局部灯。管灯计入半管长。超出预算时保留上一帧灯具的评分乘以 1.15，再按贡献选择，最终按实体 ID 排序。全局表预留 16 个字，计数占 1 个，方向光与半球光最多 15 盏。总表上限 2,048。
 2. [光网格](../../shaders/light_grid_cull.slang)按 16×10×24 切视锥，深度对数分层。每组 32 个线程测试一个单元，先写命中位图，再前缀求和，保留索引顺序。一个 32 位字存两个 11 位索引。最后一个灯的单独亮度与满表亮度由 [Vulkan 用例](../../apps/citadel-studio/src/capture/tests/blocks.rs)核对。
-3. [直接光](../../shaders/lighting_direct.slang)让无阴影点光、聚光和管灯走解析路径。密集列表仍需扫描候选和评估材质响应。最强灯按未加历史权重的响应判断，剩余预算由四路抽样和屏幕可见性记录分配，局部光每像素至多 4 次遮挡查询。支持硬件追踪时查询场景，否则可选屏幕接触测试。见[多灯原理和遮挡回归](../direct-lighting.md)。
+3. [直接光](../../shaders/lighting_direct.slang)让无阴影点光、聚光和管灯走解析路径。密集列表仍需扫描候选和评估材质响应。最强灯按未加历史权重的响应判断，剩余预算由统一累积分布上的四个分层位置与屏幕可见性记录分配，每个代表或补算包的局部光至多 4 次遮挡查询。支持硬件追踪时查询场景，否则可选屏幕接触测试。见[多灯原理和遮挡回归](../direct-lighting.md)。
 4. [主光方向](../../crates/engine-render-core/src/snapshot/shadow.rs)取实际投影方向光。没有投影灯时优先取非投影方向灯，缺省时只构造备用方向。天空圆盘、散射、地面、次级表面和可选雾共享角半径、颜色、方向及强度。SH 的第 0 至 8 项保存漫反射环境，第 9 项保存当前主光穿过分子大气后的辐照度。相机曝光在最后显示时发生。
 5. 离屏灯具由[世界光网格](../../shaders/world_light_grid.slang)独立选取。每个 4 m 单元保留四个强候选和最多四个随机尾部候选，用尾部总体和入选数之比补偿能量。覆盖相机附近 192×96×192 m。
-6. [遮挡物版本](../../shaders/world_occluders.slang)按实例的稳定身份、变换和范围在邻近格子累加签名。灯和接收面都静止时，把中间的墙挪开也能使局部历史失效。
+6. [遮挡物版本](../../shaders/world_occluders.slang)按实例的稳定身份、变换和范围在邻近格子累加签名。灯和接收面都静止时，把中间的墙挪开也能使局部历史失效。提供给已重测的屏幕 GI 和反射的版本独立于移动遮挡列，实际命中变化在路径级验证。详见[固定机位实测](../stationary-lighting.md)。
 
 [潮汐港实测](../afterlight.md)列出灯具总量、驻留、提交与队列耗时。`--npcs` 影响机器人数量，与可见灯的预算分开。
 
 ## 替换和旁路
 
-天空分为 `SkyTransmittance`、`SkyMultiScatter`、`SkyView`、`SkyAerial`、`SkyIrradiance` 和 `SkyPrefilter`。`GtaoSample`、`GtaoBilateral`、`LightGrid` 和 `DirectLighting` 有独立声明。仅更换直接光可用[替换示例](../system-graphs.md#扩展渲染图)。
+天空分为 `SkyTransmittance`、`SkyMultiScatter`、`SkyView`、`SkyAerial`、`SkyIrradiance` 和 `SkyPrefilter`。`GtaoSample`、`GtaoBilateral`、`LightGrid`、`MegaLightsGenerate`、`MegaLightsVisibility` 和 `DirectLighting` 有独立声明。仅更换直接光可用[替换示例](../system-graphs.md#扩展渲染图)。
 
 `GiPrepare` 准备 `GiResources`。间接调度由 `GpuCommand::RayQueryIndirect` 声明参数缓冲和加速结构读，屏幕模式用 `ComputeIndirect`。`GiFilter1`、`GiFilter2` 可跳过，`GiResolve` 仍会从积分后的探针重建。`--gi ibl` 跳过探针和两层缓存。
 

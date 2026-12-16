@@ -65,7 +65,7 @@ uint2 refineDirection(uint lane,float pdf,float cosine) {
 void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 grid=probeGrid(cam.screen_and_counts.xy);
-    uint index=probeGroup(group);
+    uint index=linearGroup(group);
     if(index>=grid.x*grid.y*2)return;
     Probe* probes=(Probe*)pc.probes;
     Probe p=probes[index];
@@ -116,7 +116,7 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     uint* queue=(uint*)pc.work;
     if(lane==0) {
-        uint base=reserveRays(queue,localCount);
+        uint base=reserveJobs64(queue,localCount);
         groupOffset=base;
         probes[index].radiance.yz=asfloat(uint2(base|(sharedHistory.covered<<31),localCount));
         countCache(fb,(index&1u)==0?FB_GI_PRIMARY:FB_GI_EDGE);

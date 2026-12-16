@@ -1,18 +1,28 @@
-//! Secondary-light candidates and the local version used by GI history.
+//! World-space candidates and the local revisions used by lighting histories.
 use anyhow::Result;
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderBlackboard, RenderContext,
-    RenderSystem,
+    DenoiseMode, GpuCommand, GpuSystemGraph, IndirectMode, RdgBufferUsage, RdgQueue,
+    RenderBlackboard, RenderContext, RenderSystem, SurfaceMode,
 };
+
+// An occluder can move off screen while the receiver has zero motion.
+// Direct and reflected histories need this information even with IBL and
+// screen-only light proposals. Include every revision consumer here.
+fn needs_occluders(env: &RenderContext) -> bool {
+    let config = env.config;
+    config.options.indirect == IndirectMode::Gi12
+        || crate::light_guide::uses_light_guide(env)
+        || (config.filter_direct_samples() && config.local_shadows_enabled())
+        || (config.denoiser() != DenoiseMode::Off && config.options.reflections != SurfaceMode::Off)
+}
 
 /// View-frustum froxels cannot supply lights for a hit behind the eye.
 pub struct WorldLightGrid;
 impl RenderSystem for WorldLightGrid {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.gpu_scene.rays.surface() != 0
-            || env.config.options.indirect == engine_render_core::IndirectMode::Gi12
-            || env.config.denoiser() != engine_render_core::DenoiseMode::Off
-            || crate::light_guide::wants_world_guide(env)
+            || needs_occluders(env)
+            || env.config.filter_direct_samples()
     }
     fn record(
         &self,
@@ -53,8 +63,7 @@ impl RenderSystem for WorldLightGrid {
 pub struct WorldOccluders;
 impl RenderSystem for WorldOccluders {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.options.indirect == engine_render_core::IndirectMode::Gi12
-            || crate::light_guide::wants_world_guide(env)
+        needs_occluders(env)
     }
     fn record(
         &self,

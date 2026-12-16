@@ -25,7 +25,7 @@ Rust 2024 与 Vulkan 1.3 实时引擎，包含 22 个工作区包。入口是 [C
 | 找到某个模块的职责、接口、源码和测试 | [22 个包的运行手册](docs/modules.md) |
 | 排查角色、分区、画面问题或队列耗时 | [开发与故障排查](docs/operations.md) |
 | 看当前场景的剔除、流送与 GPU 成本 | [Afterlight 实测与复现](docs/afterlight.md) |
-| 从几何交点追到反射、全局光照和曝光 | [P0–P7 设计计划](docs/rendering-roadmap.md) · [实现、实测和限制](docs/rendering-progress.md) |
+| 从几何交点追到反射、全局光照和曝光 | [P0–P7 设计计划](docs/rendering-roadmap.md) · [实现、实测和限制](docs/rendering-progress.md) · [固定机位闪烁排查](docs/stationary-lighting.md) |
 | 比较 TAA、DLAA、DLSS 和光线重建 | [接入方法、信号和实测](docs/reconstruction.md) · [可替换提供者](docs/modules/render-ngx.md) |
 
 ## 在 Windows 上运行

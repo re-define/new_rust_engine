@@ -9,15 +9,15 @@
 ## 执行顺序
 
 1. `TemporalShadow` 在直接光前以十字邻域限制主光可见率。无主光或关闭投影时跳过。
-2. `TemporalDirect` 只重建直接光里的随机分量。Mega 模式和启用局部阴影的逐灯模式都能产生这份信号，后者对面积光采样但无需选灯位表。按重投影、局部灯光修订、亮度矩与邻域裁剪更新估计。首帧或遮挡显著变化时只用同一表面的当前样本。将差量加回照明，保留确定性分量。详见[直接光重建与实测](../direct-lighting.md)。
+2. `TemporalDirect` 只重建直接光里的随机分量。Mega 模式和启用局部阴影的逐灯模式都能产生这份信号，后者对面积光采样但无需选灯位表。按四点重投影、局部遮挡与灯光修订、亮度矩和 3×3 邻域裁剪独立更新漫反射和高光。首帧或遮挡显著变化时只用同一表面的当前样本。`SpatialDirect` 再根据方差、历史置信度、法线与粗糙度执行 4 或 8 点滤波，只将差量加回照明。详见[直接光重建与实测](../direct-lighting.md)。
 3. `GiScatterDirections` 对同一方向格求辐射度和亮度二阶矩。`GiFilter1`、`GiFilter2` 在同一世界方向上过滤，`GiIntegrate` 还原归一化辐照度，`Gi12Resolve` 在漫反射颜色调制前插值，按亮度方差和局部遮挡版本决定跨帧重用。[间接光重建](../world-cache.md)给出计算依据。之后 `DenoiseAtrousPass` 负责屏幕空间保边合成。
-4. `TemporalReflections` 验证接收面和命中点，使用方向、距离、粗糙度、来源及反射物的屏幕运动。离屏速度未知时缩短历史。反射合成把不稳定程度传给最终 TAA。
+4. [TemporalReflections](../../shaders/reflection_denoise.slang)先以投影波瓣约束同表面 3×3 邻域，再结合虚像与接收面运动，分别验证四个历史位置的接收面和三维命中点。离屏速度未知时缩短历史。反射合成把不稳定程度传给最终 TAA。
 
 ## 历史和依赖
 
-[公共历史检查](../../shaders/history.slang)与[逐信号重建](../../shaders/temporal.slang)分开。当前 UV 减去无抖动速度，再校正两帧投影抖动差。帧号、视图、分辨率、算法、几何历史、法线与表面身份都需匹配。每路两份 16 B/像素的历史，1080p 约 63.28 MiB，按使用情况建立。`--denoise off` 旁路各路时间重建和间接光空间滤波。TAA 和世界缓存仍分别受自己的开关控制。
+[公共历史检查](../../shaders/history.slang)与[逐信号重建](../../shaders/temporal.slang)分开。当前 UV 减去无抖动速度，再校正两帧投影抖动差。帧号、视图、分辨率、算法、几何历史、法线与表面身份都需匹配。阴影和反射各两份 16 B/像素的历史，1080p 每路约 63.28 MiB。直接光两代各 32 B/像素，共约 126.56 MiB。按使用情况建立。`--denoise off` 旁路各路时间重建和间接光空间滤波。TAA 和世界缓存仍分别受自己的开关控制。
 
-[光线重建](../reconstruction.md#为什么-rr-仍保留-gi-积分)启用时，`RenderConfig::denoiser()` 让三个 `Temporal` 系统跳过，`DenoiseAtrousPass` 仍承担颜色合成。`integrate_probes()` 单独控制 GI 探针和像素积分。外部后端在 HDR 合成之后同时完成抗锯齿与降噪。只启用超分或 DLAA 不影响这些内置滤波器。
+[光线重建](../reconstruction.md#为什么-rr-仍保留-gi-积分)启用时，`RenderConfig::denoiser()` 让三个 `Temporal` 系统和 `SpatialDirect` 跳过，`DenoiseAtrousPass` 仍承担颜色合成。`integrate_probes()` 单独控制 GI 探针和像素积分。外部后端在 HDR 合成之后同时完成抗锯齿与降噪。只启用超分或 DLAA 不影响这些内置滤波器。
 
 ## 具体滤波范围
 

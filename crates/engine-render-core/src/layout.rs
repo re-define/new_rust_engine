@@ -64,6 +64,7 @@ pub mod draw_flags {
         WORLD_LIGHT_ANCHORS: u32 = 4;
         WORLD_LIGHT_TAIL: u32 = 4;
         WORLD_LIGHT_STRIDE: u32 = WORLD_LIGHT_ANCHORS + WORLD_LIGHT_TAIL + 1;
+        WORLD_LIGHT_REVISIONS: u32 = 3;
         WC_BUCKETS: u32 = 131072;
         WC_WAYS: u32 = 4;
         WC_CAPACITY: u32 = 262144;
@@ -81,7 +82,7 @@ pub mod draw_flags {
         PROBE_SPACING: u32 = 16;
         PROBE_TRACE_SIDE: u32 = 8;
         PROBE_GATHER_SIDE: u32 = 4;
-        PROBE_ROW_GROUPS: u32 = 65535;
+        DISPATCH_ROW_GROUPS: u32 = 65535;
         GUIDE_CELLS: u32 = 32768;
         GUIDE_TTL: u32 = 16;
         MESH_FLAG_INDEX_U16: u32 = 1;
@@ -257,7 +258,11 @@ pub mod feedback {
         RC_OCCUPIED: usize = 73;
         GI_SURFACE_RESCUE: usize = 74;
         GI_HISTORY_RESCUE: usize = 75;
+        MEGA_CELLS: usize = 76;
+        MEGA_QUERIES: usize = 77;
+        MEGA_REPAIR: usize = 78;
+        MEGA_SUPPORTED: usize = 79;
     }
-    pub const WORD_COUNT: usize = 76;
-    const _: () = assert!(GI_HISTORY_RESCUE < WORD_COUNT);
+    pub const WORD_COUNT: usize = 80;
+    const _: () = assert!(MEGA_SUPPORTED < WORD_COUNT);
 }

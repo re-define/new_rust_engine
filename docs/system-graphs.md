@@ -40,7 +40,7 @@ Invoke-Item target/graphs/auto/systems.html
 | `render.json` | `systems` 是逻辑节点，`gpu` 是按实际资源生成的图，`batches` 是编译的队列和等待，`rhi` 是设备实测。传输提交有独立记录。导出前逐批检查队列和等待关系 |
 | `systems.html` | 内嵌两份数据，可离线打开。搜索系统或资源，选择节点查看直接上下游、读写和子调度。点击 GPU 批次进入 RHI 队列，再从指令返回 GPU 图 |
 
-例如先查 `DirectLighting`，进入 `MegaLightsDirect`，检查读入的阴影、法线、灯光网格和 TLAS，再看实际的 Vulkan 批次。切到 VSM 时，`VsmMark → VsmAllocate` 提供接收区和脏页。聚簇路径沿 `ShadowCull → ShadowCheck → ShadowRetry → ShadowCheckRetry` 检查重试，普通索引网格走 `IndexedShadowCull`。两条路径写入的深度最终交给 `VsmResolve`。启用“显示未执行项”可看到被裁剪的分支。
+例如查 `MegaLightsGenerate → MegaLightsVisibility → DirectLighting`。生成阶段读取法线、运动和灯光网格，可见性阶段读取间接命令头与可选 TLAS，着色阶段读取已测样本和主光阴影。比较 `FilterLightVisibility → TemporalDirect → SpatialDirect` 和实际的 Vulkan 批次，联合重建会跳过后两个阶段。切到 VSM 时，`VsmMark → VsmAllocate` 提供接收区和脏页。聚簇路径沿 `ShadowCull → ShadowCheck → ShadowRetry → ShadowCheckRetry` 检查重试，普通索引网格走 `IndexedShadowCull`。两条路径写入的深度最终交给 `VsmResolve`。启用“显示未执行项”可看到被裁剪的分支。
 
 `skipped` 可表示空 World 阶段、关闭的逻辑系统或被裁剪的 GPU 工作。`level` 是依赖深度。`batch` 是实际编排的执行组。只看层级无法推断并发。`next_frame` 标记跨帧反馈，它不参加帧内拓扑排序。GPU 区间允许重叠，不能把各项直接相加当作整帧耗时。
 

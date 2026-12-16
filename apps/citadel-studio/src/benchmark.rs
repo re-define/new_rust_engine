@@ -171,6 +171,7 @@ pub(super) fn run_benchmark(
     let mut sum_hiz_culled = 0u64;
     let mut sum_hiz_recovered = 0u64;
     let mut world_cache = [0u64; 16];
+    let mut mega_work = [0u64; 4];
     let mut light_guide = [0u64; 4];
     let mut directional = [0u64; 9];
     let mut peak_radiance_pages = [0u32; 2];
@@ -273,6 +274,9 @@ pub(super) fn run_benchmark(
             *sum += u64::from(count);
         }
         for (sum, count) in directional.iter_mut().zip(gs.directional) {
+            *sum += u64::from(count);
+        }
+        for (sum, count) in mega_work.iter_mut().zip(gs.mega_work) {
             *sum += u64::from(count);
         }
         for (sum, count) in light_guide.iter_mut().zip(gs.light_guide) {
@@ -838,6 +842,13 @@ pub(super) fn run_benchmark(
             candidates / centers,
             100. * filtered / centers,
             100. * stochastic / centers
+        );
+    }
+    if mega_work[0] != 0 {
+        let [cells, queries, repair, accepted] = mega_work.map(|v| v as f64 / n);
+        println!(
+            "MegaLights work  {cells:.0} cells, {queries:.0} shadow queries, {repair:.0} repairs, {accepted:.0} supported ({:.2}%) per frame",
+            100. * accepted / (accepted + repair).max(1.)
         );
     }
     if light_guide[0] != 0 {

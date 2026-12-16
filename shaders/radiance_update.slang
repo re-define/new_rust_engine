@@ -27,7 +27,7 @@ void cs_begin(uint3 id:SV_DispatchThreadID) {
 [numthreads(64,1,1)]
 void cs_mark(uint3 id:SV_DispatchThreadID) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
-    uint index=probeThread(id);
+    uint index=linearThread64(id);
     if(index>=pc.probeCount)return;
     Probe p=((Probe*)pc.probes)[index];
     if(p.normal.w<=0)return;

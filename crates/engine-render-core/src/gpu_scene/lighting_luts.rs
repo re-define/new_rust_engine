@@ -15,12 +15,15 @@ pub struct LightingLuts {
     pub blue_noise: u32,
 }
 
-impl LightingLuts {
-    pub(super) fn upload(
-        device: &Arc<VulkanDevice>,
-        bindless: &BindlessHeap,
-        clear: &[vk::Buffer],
-    ) -> Result<Self> {
+/// The scene owns submission. Hold both the staging allocation and images
+/// until the copy completes, then publish the immutable descriptors.
+pub(super) struct StagedLuts {
+    staging: GpuBuffer,
+    images: [(GpuImage, u64, u32); 4],
+}
+
+impl StagedLuts {
+    pub(super) fn new(device: &Arc<VulkanDevice>) -> Result<Self> {
         let brdf = bake_brdf_lut_128();
         let (matrix, amplitude) = bake_ltc_luts_64();
         let luts = [
@@ -78,12 +81,12 @@ impl LightingLuts {
             };
         let [a, b, c, d] = luts.map(&mut stage);
         let images = [a?, b?, c?, d?];
-        device.immediate_submit(|cmd| unsafe {
-            for &buffer in clear {
-                device
-                    .device
-                    .cmd_fill_buffer(cmd, buffer, 0, vk::WHOLE_SIZE, 0);
-            }
+        Ok(Self { staging, images })
+    }
+
+    pub(super) fn record(&self, device: &VulkanDevice, cmd: vk::CommandBuffer) {
+        let Self { staging, images } = self;
+        unsafe {
             let lut_imgs = images.each_ref().map(|entry| entry.0.handle);
             let to_dst = lut_imgs.map(|img| {
                 vk::ImageMemoryBarrier2::default()
@@ -120,7 +123,7 @@ impl LightingLuts {
                         depth: 1,
                     })]
             };
-            for (image, offset, side) in &images {
+            for (image, offset, side) in images {
                 device.device.cmd_copy_buffer_to_image(
                     cmd,
                     staging.handle,
@@ -150,17 +153,21 @@ impl LightingLuts {
                 cmd,
                 &vk::DependencyInfo::default().image_memory_barriers(&to_ro),
             );
-        })?;
+        }
+    }
+
+    pub(super) fn publish(self, bindless: &BindlessHeap) -> LightingLuts {
+        let images = self.images;
         let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         let [brdf, ltc_matrix, ltc_amplitude, blue_noise] = images
             .each_ref()
             .map(|entry| bindless.register_sampled_image(entry.0.view, ro));
-        Ok(Self {
+        LightingLuts {
             _images: images.map(|entry| entry.0),
             brdf,
             ltc_matrix,
             ltc_amplitude,
             blue_noise,
-        })
+        }
     }
 }

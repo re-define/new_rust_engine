@@ -3,6 +3,7 @@
 
 mod cache;
 mod direct;
+mod dispatch;
 mod gi;
 mod light_guide;
 mod radiance;
@@ -15,7 +16,7 @@ use engine_render_core::{
 };
 
 pub use cache::LightingCache;
-pub use direct::{DirectLighting, LightGrid};
+pub use direct::{DirectLighting, FilterLightVisibility, LightGrid};
 pub use gi::{Gi12, ScreenProbeSeeds};
 pub use light_guide::{LightGuide, WorldVisibility};
 pub use radiance::RadianceCache;

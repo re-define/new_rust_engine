@@ -7,6 +7,9 @@ import common;
 #include "world_cache.slang"
 #include "world_cache_write.slang"
 #include "light_reservoir.slang"
+#include "light_screen_guide.slang"
+#include "light_packet.slang"
+#include "direct_signal.slang"
 
 #include "probe_support.slang"
 #include "history.slang"
@@ -108,13 +111,11 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[37]=resolveChange(2,1,1,0,0)==0 && resolveChange(1,8,1,0,0)==0;
     r[38]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.6)==0;
     r[39]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.2)==1;
-    LightSampleSet set=(LightSampleSet)0;
-    [unroll] for(uint i=0;i<4;++i) considerLight(set,i,1+i,0.9);
-    r[40]=all(set.id==uint4(3,2,1,0)) && all(set.mass==set.total);
-    considerLight(set,4,3,0.1);
-    float weight;
-    uint id=popLight(set,weight);
-    r[41]=id==4 && abs(weight-4.0/3.0)<0.0001;
+    LightSampleSet set=stratifiedLights(0.5);
+    considerLight(set,5,1);
+    considerLight(set,8,1);
+    r[40]=all(set.id==uint4(5,5,8,8)) && all(set.mass==1) && set.total==2;
+    r[41]=all(abs(set.coordinate-float4(.25,.75,.25,.75))<1e-5);
     VisibilityGuide blind=(VisibilityGuide)0;
     VisibilityGuide seen=(VisibilityGuide)0;
     [unroll] for(uint k=0;k<8;++k) {
@@ -127,28 +128,20 @@ void main(uint3 thread:SV_DispatchThreadID) {
        && guideWeight(blind,1)<guideWeight(seen,0);
     observeLight(blind,128,true);
     r[45]=guideWeight(blind,0)==1 && sizeof(VisibilityGuide)==32;
-    // Even a previously blocked candidate above a quarter of the
-    // unguided mass retains a guaranteed test. Weights on the two
-    // merged strata must include the discarded representative.
-    LightSampleSet picked=(LightSampleSet)0;
-    DominantLight best=(DominantLight)0;
-    [unroll] for(uint j=0;j<4;++j) offerLight(picked,best,j,1,1,0.5);
-    offerLight(picked,best,9,2,0.12,0.9);
-    finishLights(picked,best,0.1);
-    r[46]=picked.id.w==9 && picked.mass.w==picked.total.w &&
-          picked.total.z==2 && picked.mass.z==1 && picked.id.z==1;
-    // The ordinary path must retain all four live candidates and never
-    // scale a lone sample, even if the strongest light arrived first.
-    picked=(LightSampleSet)0;
-    best=(DominantLight)0;
-    [unroll] for(uint j=0;j<4;++j) offerLight(picked,best,j,4-j,0.6,0.9);
-    finishLights(picked,best,0.9);
-    r[47]=all(picked.id==uint4(0,3,2,1)) && all(picked.mass==picked.total);
-    picked=(LightSampleSet)0;
-    best=(DominantLight)0;
-    [unroll] for(uint j=0;j<5;++j) offerLight(picked,best,j,1,1,0.9);
-    finishLights(picked,best,0.9);
-    r[48]=all(picked.mass==1) && all(picked.total==float4(2,1,1,1)) && picked.id.x==1;
+    // Keep a dominant key visible to the sampler even with stale guidance.
+    LightProposal picked=initProposal(0.5);
+    [unroll] for(uint j=0;j<4;++j) offerLight(picked,j,1,1);
+    offerLight(picked,9,2,0.12);
+    SelectedLights sel=finishLights(picked,0.9);
+    r[46]=sel.id.w==9 && sel.weight.w==1 && all(abs(sel.weight.xyz-4.0/3.0)<1e-5);
+    picked=initProposal(0.5);
+    [unroll] for(uint j=0;j<4;++j) offerLight(picked,j,4-j,0.6);
+    sel=finishLights(picked,0.9);
+    r[47]=all(sel.id==uint4(0,1,2,3)) && all(sel.weight==1);
+    picked=initProposal(0.5);
+    [unroll] for(uint j=0;j<5;++j) offerLight(picked,j,1,1);
+    sel=finishLights(picked,0.9);
+    r[48]=all(abs(sel.weight-1.25)<1e-5);
     r[49]=cacheFace(float3(1,0,0))==0 && cacheFace(float3(-1,0,0))==1 &&
           cacheFace(up)==2 && cacheFace(-up)==3 &&
           cacheFace(float3(0,0,1))==4 && cacheFace(float3(0,0,-1))==5;
@@ -225,8 +218,9 @@ void main(uint3 thread:SV_DispatchThreadID) {
     b=a;
     b.position^=128u<<8;
     r[73]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(cam,a,b);
-    r[74]=probeThread(uint3(0,1,0))==65535u*64 && probeThread(uint3(123,0,0))==123;
-    r[75]=geometryIndex(lastCell)+1u==uint(WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y*(WORLD_LIGHT_STRIDE+2));
+    r[74]=linearThread64(uint3(0,1,0))==65535u*64 && linearThread64(uint3(123,0,0))==123;
+    r[75]=geometryIndex(lastCell)+1u==dynamicIndex(int3(0)) &&
+          dynamicIndex(lastCell)+1u==uint(WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y*(WORLD_LIGHT_STRIDE+WORLD_LIGHT_REVISIONS));
     uint tag=receiverKey(cam,p,up,19);
     r[76]=tag!=0 && tag!=receiverKey(cam,p,-up,19);
     next=cam;
@@ -311,8 +305,8 @@ void main(uint3 thread:SV_DispatchThreadID) {
         strata|=1u<<(xy.x+4u*xy.y);
     }
     r[104]=strata==65535 && all(samplePhase(271)==samplePhase(15));
-    r[105]=probeGroup(uint3(7,1,0))==PROBE_ROW_GROUPS+7 &&
-           probeThread(uint3(12,3,0))==3*64*PROBE_ROW_GROUPS+12;
+    r[105]=linearGroup(uint3(7,1,0))==DISPATCH_ROW_GROUPS+7 &&
+           linearThread64(uint3(12,3,0))==3*64*DISPATCH_ROW_GROUPS+12;
     r[106]=all(abs(equalAreaDirection(equalAreaUV(normalize(float3(-1,-2,-3))))-
                   normalize(float3(-1,-2,-3)))<1.e-5);
 
@@ -368,4 +362,42 @@ void main(uint3 thread:SV_DispatchThreadID) {
         }
     }
     r[118]=allLevels;
+    // Exhaust all four discard strata independently from the CDF phase.
+    // Estimate a separate test function to catch mistaken normalization.
+    float totals[2]={0,0};
+    [loop]for(uint trial=0;trial<2;trial++){
+        [loop]for(uint batch=0;batch<16384;batch++){
+            LightProposal lights=initProposal((float(batch>>2)+0.5)/4096.0);
+            [loop]for(uint q=0;q<8;q++)
+                offerLight(lights,q,(trial==1 && q==2)?11:1.+float(q&1u),(q%3u==0 || q==2)?0.12:1);
+            SelectedLights chosen=finishLights(lights,float(batch&3u)*.25);
+            [unroll]for(uint slot=0;slot<4;slot++)
+                totals[trial]+=chosen.weight[slot]*(chosen.id[slot]+1);
+        }
+    }
+    r[119]=abs(totals[0]/16384.-36.)<.2;
+    r[120]=abs(totals[1]/16384.-36.)<.2;
+    r[121]=sizeof(SelectedLights)==32 && all(finishLights(initProposal(.5),.7).weight==0);
+    DirectSignal blocked=encodeDirect(0,0,1);
+    DirectSignal extreme=encodeDirect(float3(1,5,0),float3(0,0,255),0);
+    r[122]=sizeof(DirectSignal)==12 && blocked.quality!=0 && blocked.diffuse==0 && blocked.specular==0;
+    r[123]=maxDirectFrames(blocked)==2 && maxDirectFrames(extreme)==12;
+    r[124]=all(unpackRadiance(extreme.diffuse)==float3(1,5,0)) && unpackRadiance(extreme.specular).z==255;
+    r[125]=all(abs(directColor(directChroma(hdr))-hdr)<1e-4);
+    uint2 keys=receiverBits(0x10203040u)|receiverBits(0xffeeddccu);
+    r[126]=sizeof(VisibilityTile)==40 && acceptsReceiver(keys,0x10203040u) &&
+        acceptsReceiver(keys,0xffeeddccu) && !acceptsReceiver(keys,0xffedddccu);
+    LightCell input=(LightCell)0;
+    input.p=float3(-3,0.5,3);
+    input.normal=0xfedcba98;
+    input.receiver=0x3456789a;
+    input.flags=4|CELL_NOISY|CELL_DENSE|CELL_REPAIR;
+    input.lights.id=uint4(0,LG_MAX_LIGHTS-1,41,999);
+    input.lights.weight=float4(-1,1,2.5,200000.);
+    LightPacket packet=encodePacket(input,641u*359u-1u);
+    LightCell decoded=decodePacket(packet);
+    r[127]=sizeof(LightPacket)==48 && packet.pixel==641u*359u-1u &&
+        all(decoded.p==input.p) && decoded.receiver==input.receiver && decoded.normal==input.normal;
+    r[128]=all(decoded.lights.id==input.lights.id) && decoded.flags==input.flags;
+    r[129]=all(decoded.lights.weight==input.lights.weight);
 }

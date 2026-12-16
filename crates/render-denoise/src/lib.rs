@@ -10,7 +10,7 @@ use engine_render_core::{
     RenderBlackboard, RenderContext, RenderSystem,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
-pub use temporal::Temporal;
+pub use temporal::{SpatialDirect, Temporal};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

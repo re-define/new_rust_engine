@@ -1,128 +1,77 @@
-// Four disjoint streams of live candidates. Rotate the lanes instead of
-// indexing a per-thread array. A reservoir with one member is exact. For
-// longer streams, inverse probability is the stream mass / selected mass.
+// Four samples from a single streaming CDF. The random numbers are
+// conditional coordinates within the surviving interval, not four
+// unrelated reservoirs. The weights below include the sample count.
 struct LightSampleSet {
     uint4 id;
-    float4 mass, total;
+    float4 mass, coordinate;
+    float total;
 };
-void considerLight(inout LightSampleSet s, uint id, float mass, float random) {
-    float total = s.total.w + mass;
-    bool take = random * total < mass || s.total.w == 0;
-    s.id = uint4(take ? id : s.id.w, s.id.xyz);
-    s.mass = float4(take ? mass : s.mass.w, s.mass.xyz);
-    s.total = float4(total, s.total.xyz);
+LightSampleSet stratifiedLights(float phase) {
+    LightSampleSet s=(LightSampleSet)0;
+    s.coordinate=(float4(0,1,2,3)+phase)*0.25;
+    return s;
 }
-uint popLight(inout LightSampleSet s, out float inversePdf) {
-    uint id = s.id.x;
-    inversePdf = s.total.x / max(s.mass.x, 1e-20);
-    s.id = s.id.yzwx;
-    s.mass = s.mass.yzwx;
-    s.total = s.total.yzwx;
-    return id;
+void considerLight(inout LightSampleSet s,uint id,float mass) {
+    if(mass<=0)return;
+    float next=s.total+mass;
+    float boundary=s.total/next;
+    bool4 replace=s.coordinate>=boundary;
+    float4 lower=s.coordinate/max(boundary,1e-20);
+    float4 upper=(s.coordinate-boundary)/max(1.0-boundary,1e-20);
+    s.coordinate=clamp(select(replace,upper,lower),0,asfloat(0x3f7fffffu));
+    s.id=select(replace,id.xxxx,s.id);
+    s.mass=select(replace,mass.xxxx,s.mass);
+    s.total=next;
 }
 
-// Keep the strongest candidate aside until we know its share of the
-// proposal. This avoids pouring a very bright highlight and many small
-// emitters into the same stratum, then amplifying the rare weak samples.
-struct DominantLight {
-    uint id;
-    float mass, strength, total;
+struct LightProposal {
+    LightSampleSet tail;
+    uint4 exact;
+    uint count, strongest;
+    float peak,peakMass,energy;
 };
-void offerLight(inout LightSampleSet s, inout DominantLight best, uint id, float strength,
-                float guide, float random) {
-    // A moving occluder can reveal the dominant lamp in one frame. Do
-    // not let old visibility demote this test. Guide only the remaining rays.
-    float mass = strength * guide;
-    best.total += strength;
-    if (strength > best.strength) {
-        best.strength = strength;
-        uint oldId = best.id;
-        float oldMass = best.mass;
-        best.id = id;
-        best.mass = mass;
-        id = oldId;
-        mass = oldMass;
-    }
-    if (mass > 0) considerLight(s, id, mass, random);
+LightProposal initProposal(float phase) {
+    LightProposal p=(LightProposal)0;
+    p.tail=stratifiedLights(phase);
+    return p;
 }
-void finishLights(inout LightSampleSet s, DominantLight best, float random) {
-    if (best.mass <= 0) return;
-    // The four streams reserve at most one ray for a dominant emitter.
-    // Re-sample the union of two smaller streams by *total* mass. Their
-    // chosen sample retains its original mass for the reciprocal PDF.
-    if (s.total.w > 0 && best.strength * 4 > best.total) {
-        float combined = s.total.z + s.total.w;
-        if (random * combined < s.total.w) {
-            s.id.z = s.id.w;
-            s.mass.z = s.mass.w;
-        }
-        s.total.z = combined;
-        s.id.w = best.id;
-        s.mass.w = best.mass;
-        s.total.w = best.mass;
+
+void offerLight(inout LightProposal p,uint id,float strength,float guide) {
+    if(strength<=0)return;
+    if(p.count<4)p.exact[p.count]=id;
+    ++p.count;
+    float mass=strength*guide;
+    p.energy+=strength;
+    // Defer the largest unoccluded candidate. A newly revealed key
+    // light cannot be starved by visibility observed before the move.
+    if(strength>p.peak) {
+        p.peak=strength;
+        considerLight(p.tail,p.strongest,p.peakMass);
+        p.strongest=id;
+        p.peakMass=mass;
+    }else considerLight(p.tail,id,mass);
+}
+struct SelectedLights {
+    uint4 id;
+    float4 weight;
+};
+SelectedLights finishLights(LightProposal p,float discardPhase) {
+    SelectedLights result;
+    if(p.count<=4) {
+        result.id=p.exact;
+        result.weight=select(uint4(0,1,2,3)<p.count,1.0,0.0);
+    } else if(4*p.peak>p.energy) {
+        // The removed stratum must be uniform and independent of its CDF
+        // coordinate. The other three each have inclusion probability 3/4.
+        uint slot=min(3u,uint(discardPhase*4.0));
+        result.id=p.tail.id;
+        result.weight=p.tail.total/(3.0*p.tail.mass);
+        result.id[slot]=p.strongest;
+        result.weight[slot]=1;
     } else {
-        considerLight(s, best.id, best.mass, random);
+        considerLight(p.tail,p.strongest,p.peakMass);
+        result.id=p.tail.id;
+        result.weight=p.tail.total/(4.0*p.tail.mass);
     }
-}
-
-// A tile remembers which shadowed emitters were tested and which were visible.
-// These masks can only affect the next proposal. Even a false positive from a
-// hash collision still gets its own current-frame visibility and PDF.
-#include "visibility_mask.slang"
-uint4 guideStamp(GpuCamera cam) {
-    return uint4(cam.screen_and_counts.xy, cam.surfaceEpoch, cam.screen_and_counts.w);
-}
-VisibilityGuide readGuide(GpuCamera cam, uint64_t address, float2 uv, float4 motion) {
-    VisibilityGuide empty = (VisibilityGuide)0;
-    if (address == 0 || motion.z <= 0 || (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0)
-        return empty;
-    uint4 stamp = *((uint4*)address);
-    stamp.w++;
-    if (any(stamp != guideStamp(cam))) return empty;
-    float2 prev = uv - motion.xy + 0.5 * (cam.jitter_and_flags.xy - cam.previousJitter);
-    if (any(prev < 0) || any(prev >= 1)) return empty;
-    uint2 size = cam.screen_and_counts.xy;
-    uint2 tile = uint2(prev * size) / 8;
-    return ((VisibilityGuide*)(address + 16))[tile.y * ((size.x + 7) / 8) + tile.x];
-}
-float guideWeight(VisibilityGuide guide, uint key) {
-    uint word = (key >> 5) & 3u;
-    uint bit = 1u << (key & 31u);
-    if ((guide.tested[word] & bit) == 0) return 0.6;
-    return (guide.visible[word] & bit) != 0 ? 1.0 : 0.12;
-}
-void observeLight(inout VisibilityGuide tile, uint key, bool visible) {
-    uint4 flag = select(uint4(0,1,2,3) == ((key >> 5) & 3u), 1u << (key & 31u), 0u);
-    tile.tested |= flag;
-    if (visible) tile.visible |= flag;
-}
-// Every wave belongs to one 8x8 group. Reduce votes before a small number
-// of tile-local atomics. Lanes outside the viewport need no group barrier.
-void publishGuide(uint64_t address, uint tile, VisibilityGuide votes) {
-    uint4 tested = WaveActiveBitOr(votes.tested);
-    uint4 visible = WaveActiveBitOr(votes.visible);
-    if (WaveIsFirstLane()) {
-        uint* data = (uint*)(address + 16) + 8 * tile;
-        VisibilityGuide combined={tested,visible};
-        mergeVotes(data,combined);
-    }
-}
-
-// Compare only emitters observed on both frames. Skipping a lamp or
-// changing the sample pattern alone says nothing about its visibility.
-uint votesIn(uint4 mask) {
-    uint4 v = countbits(mask);
-    return v.x + v.y + v.z + v.w;
-}
-bool visibilityChanged(VisibilityGuide now, VisibilityGuide last) {
-    uint4 common = now.tested & last.tested;
-    uint4 blocked = common & ~last.visible;
-    uint4 lit = common & last.visible;
-    uint open = votesIn(blocked & now.visible);
-    uint close = votesIn(lit & ~now.visible);
-    // A formerly hidden bank is intentionally sampled less. Compare
-    // support within each population, or its many visible neighbors can
-    // hide a real disocclusion. A single soft edge is never a quorum.
-    return (open >= 3 && open * 2 >= votesIn(blocked) && open > 2*close) ||
-           (close >= 3 && close * 5 >= votesIn(lit) && close > 2*open);
+    return result;
 }

@@ -98,7 +98,7 @@ $city = @("--scene","afterlight","--width","1920","--height","1080","--npcs","48
 
 在 960×540、夜市、固定曝光、冻结模拟和零抖动的同一组控制实验里，先用同一 RR 模型比较。禁用 GI 后，单测直接光和反射分别有 76、57 个像素超过 8/255。恢复 GI 但关闭探针滤波和历史时有 115,759 个。仅恢复空间滤波后仍有 76,296 个。保留 `Gi12Filter1/2` 和 `Gi12Resolve` 的历史积分后降至 66 个。这个对照用于选择数据交接位置，后续还更换了 RR 预设和主材质采样范围，最终数据另列。
 
-因此 `RenderConfig::integrate_probes` 决定是否重建稀疏辐照度场，`denoiser()` 决定逐像素信号归谁处理。RR 路径仍保留 `DenoiseAtrousPass` 的颜色合成分支，跳过它的空间滤波，也跳过 `TemporalShadow`、`TemporalDirect`、`TemporalReflections` 和 TAA。屏幕追踪、World Cache、Radiance Cache 和可见灯光提示的历史仍由各自系统维护。
+因此 `RenderConfig::integrate_probes` 决定是否重建稀疏辐照度场，`denoiser()` 决定逐像素信号归谁处理。RR 路径仍保留 `DenoiseAtrousPass` 的颜色合成分支，跳过它的空间滤波，也跳过 `TemporalShadow`、`TemporalDirect`、`SpatialDirect`、`TemporalReflections` 和 TAA。屏幕追踪、World Cache、Radiance Cache 和可见灯光提示的历史仍由各自系统维护。
 
 ## 验证与排查
 
@@ -155,7 +155,7 @@ Windows、Ryzen 7 9700X、RTX 5070 12 GB、驱动 621.47、Release，Afterlight 
 | DLAA | 1920×1080 | 13.64 | 13.68 | 13.660 | 73.2 |
 | RR 原生 | 1920×1080 | 17.77 | 17.78 | 17.775 | 56.3 |
 
-另开一轮独立 GPU 时间戳，并开启内存与流送报告。这轮只用于解释成本，区间包含屏障。下表单位为 ms。直接光为 `MegaLightsDirect`，探针仅计当时的 `Gi12TraceProbes`，后续的[方向图集版本](directional-probes.md)另有 `GiTraceBounces`，应将两次追踪相加，反射仅计 `HybridReflections`，信号滤波列为阴影、直接光、反射三个时域 Pass 之和。GPU 队列之间存在重叠，整帧时间看上表。
+另开一轮独立 GPU 时间戳，并开启内存与流送报告。这轮只用于解释成本，区间包含屏障。下表单位为 ms。本表采集时直接光为 `MegaLightsDirect`，新版直接光还应加上[生成、可见性与提示过滤](direct-lighting.md)的耗时，探针仅计当时的 `Gi12TraceProbes`，后续的[方向图集版本](directional-probes.md)另有 `GiTraceBounces`，应将两次追踪相加，反射仅计 `HybridReflections`，信号滤波列为阴影、直接光、反射三个时域 Pass 之和。GPU 队列之间存在重叠，整帧时间看上表。
 
 | 模式 | 直接光 | 探针追踪 | 反射 | 信号滤波 | 引导图 | 重建均值 | 重建 P95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

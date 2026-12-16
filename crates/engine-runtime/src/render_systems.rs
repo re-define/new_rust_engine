@@ -230,7 +230,7 @@ fn indirect(g: &mut RenderSystemGraph) {
     use render_lighting::{Gi12, LightingCache};
     g.add(
         S::new("PrepareWorldCache")
-            .after(&["TemporalDirect"])
+            .after(&["SpatialDirect"])
             .reads(&["View"])
             .writes(&["WorldAllocator"]),
         LightingCache::Prepare,
@@ -701,6 +701,40 @@ fn lighting(g: &mut RenderSystemGraph) {
         render_lighting::LightGuide::Prepare,
     );
     g.add(
+        S::new("MegaLightsGenerate")
+            .reads(&[
+                "View",
+                "GBuffer",
+                "Visibility",
+                "MotionVectors",
+                "Materials",
+                "LightBuffer",
+                "LightGrid",
+                "WorldVisibility",
+                "WorldLightGrid",
+            ])
+            .writes(&["LightProposals"]),
+        DirectLighting::Generate,
+    );
+    g.add(
+        S::new("MegaLightsVisibility")
+            .reads(&[
+                "View",
+                "Visibility",
+                "LightProposals",
+                "TLAS",
+                "LightBuffer",
+                "Materials",
+                "WorldVisibility",
+            ])
+            .writes(&[
+                "LocalLightSamples",
+                "LightVisibilityVotes",
+                "WorldVisibilityVotes",
+            ]),
+        DirectLighting::Visibility,
+    );
+    g.add(
         S::new("DirectLighting")
             .after(&[
                 "TemporalShadow",
@@ -717,9 +751,7 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "Visibility",
                 "ShadowMask",
                 "FilteredShadow",
-                "WorldVisibility",
-                "WorldLightGrid",
-                "MotionVectors",
+                "LocalLightSamples",
                 "Materials",
                 "LightBuffer",
                 "LightGrid",
@@ -729,15 +761,14 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "SkySH",
                 "TLAS",
             ])
-            .writes(&[
-                "Direct",
-                "Indirect",
-                "SkySpecular",
-                "StochasticDirect",
-                "LightVisibility",
-                "WorldVisibilityVotes",
-            ]),
-        DirectLighting,
+            .writes(&["Direct", "Indirect", "SkySpecular", "StochasticDirect"]),
+        DirectLighting::Shade,
+    );
+    g.add(
+        S::new("FilterLightVisibility")
+            .reads(&["View", "LightVisibilityVotes"])
+            .writes(&["LightVisibility"]),
+        render_lighting::FilterLightVisibility,
     );
     g.add(
         S::new("CommitLightGuide")
@@ -757,8 +788,14 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "GBuffer",
                 "WorldLightGrid",
             ])
-            .writes(&["Direct"]),
+            .writes(&["DirectHistory"]),
         Temporal::Direct,
+    );
+    g.add(
+        S::new("SpatialDirect")
+            .reads(&["DirectHistory", "StochasticDirect", "Visibility", "View"])
+            .writes(&["Direct"]),
+        render_denoise::SpatialDirect,
     );
 }
 
@@ -769,7 +806,7 @@ mod tests {
     fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Result<()> {
         let mut g = default_render_systems();
         g.validate()?;
-        g.replace("DirectLighting", DirectLighting)?;
+        g.replace("DirectLighting", DirectLighting::Shade)?;
         assert!(g.replace("BindTargets", LightGrid).is_err());
         assert!(g.replace("Unknown", LightGrid).is_err());
         let view = g.describe()?;
@@ -814,9 +851,22 @@ mod tests {
             ],
             ["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
             [
+                "LightGrid",
+                "MegaLightsGenerate",
+                "MegaLightsVisibility",
+                "DirectLighting",
+            ],
+            [
+                "MegaLightsVisibility",
+                "FilterLightVisibility",
+                "TemporalDirect",
+                "SpatialDirect",
+            ],
+            ["TemporalDirect", "SpatialDirect", "GiTrace", "GiResolve"],
+            [
                 "WorldLightGrid",
                 "WorldOccluders",
-                "DirectLighting",
+                "MegaLightsVisibility",
                 "CommitLightGuide",
             ],
             [

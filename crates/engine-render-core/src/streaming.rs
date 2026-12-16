@@ -101,6 +101,8 @@ pub struct GpuStreamStats {
     pub world_cache: [u32; 16],
     /// World proposals: queried, found, extended, rejected writes.
     pub light_guide: [u32; 4],
+    /// Valid cells, shadow queries, repaired and shared full-rate receivers.
+    pub mega_work: [u32; 4],
     /// Directional clipmap demand, work and source counters in feedback order.
     pub directional: [u32; 9],
     /// Base and refined world rays, allocation misses and live pages.

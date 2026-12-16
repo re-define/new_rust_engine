@@ -61,6 +61,89 @@ fn crowded_lights() -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
 
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn odd_viewport_covers_the_last_row_with_and_without_visibility_jobs() -> Result<()> {
+    const ODD: [u32; 2] = [641, 359];
+    let (mut e, cam, phase) = fixture_sized(
+        RenderOptions {
+            indirect: IndirectMode::Ibl,
+            reflections: SurfaceMode::Off,
+            shadow: ShadowMode::Mega,
+            denoise: DenoiseMode::Off,
+            exposure: CameraExposure::Fixed { gain_ev: 0. },
+            ..Default::default()
+        },
+        20.65,
+        ODD,
+    )?;
+    let wall = e.assets.insert_named(
+        "edge/matte",
+        MaterialAsset {
+            roughness: 0.96,
+            ..Default::default()
+        },
+    );
+    let cube = e.assets.insert_named("edge/box", primitives::unit_cube());
+    e.world.spawn(EntitySpawnDesc {
+        mesh: cube.id,
+        material: wall.id,
+        world_position: cam.world_pos + DVec3::Z * 4.,
+        scale: Vec3::new(20., 20., 0.2),
+        bounds_radius: 20.,
+        ..Default::default()
+    })?;
+    e.world.spawn(EntitySpawnDesc {
+        tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
+        world_position: cam.world_pos + DVec3::Z,
+        light: Some(LightComponent::point([1., 0.7, 0.2], 42., 14., 0.).with_casts_shadows(true)),
+        ..Default::default()
+    })?;
+    let mut draw = |mode, shadows| -> Result<_> {
+        e.render_config.options.direct = mode;
+        e.render_config.options.local_shadows = shadows;
+        for _ in 0..10 {
+            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
+        }
+        let out = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
+        let work = out.metrics.gpu_stream.mega_work;
+        eprintln!("odd extent {mode:?} {shadows:?} cells/queries/repair/shared={work:?}");
+        Ok((out.rgba8.unwrap(), work))
+    };
+    let (reference, exact_work) = draw(DirectMode::Clustered, LocalShadows::Mega)?;
+    assert_eq!(exact_work, [0; 4]);
+    let [width, height] = ODD;
+    assert_eq!(reference.len(), (width * height * 4) as usize);
+    assert!(reference[reference.len() - 4] > 50);
+    for (mode, shadow) in [
+        (DirectMode::Mega, LocalShadows::Mega),
+        (DirectMode::MegaFull, LocalShadows::Mega),
+        (DirectMode::Mega, LocalShadows::Off),
+        (DirectMode::MegaFull, LocalShadows::Contact),
+    ] {
+        let (result, [cells, queries, repair, shared]) = draw(mode, shadow)?;
+        let stride = mode.sample_stride();
+        assert_eq!(cells, width.div_ceil(stride) * height.div_ceil(stride));
+        assert_eq!(repair + shared, width * height);
+        if stride == 1 {
+            assert_eq!(repair, 0);
+        }
+        if shadow == LocalShadows::Off {
+            assert_eq!(queries, 0);
+        } else {
+            assert_eq!(queries, cells + repair);
+        }
+        let worst = reference
+            .iter()
+            .zip(&result)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(worst <= 3, "{mode:?} {shadow:?} max error={worst}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
 fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()> {
     use engine_assets::{
         MaterialGraph,
@@ -353,7 +436,7 @@ fn check_dense_lighting(mode: LightGuideMode) -> Result<()> {
         "Dominant closed {closed_first:?} -> {closed:?}, open {open_first:?} -> {open:?} vs {open_ref:?}"
     );
     assert!(open_ref[0] > closed[0] + 80.);
-    assert!((open_first[0] - open_ref[0]).abs() < 7. && (closed_first[0] - closed[0]).abs() < 12.);
+    assert!((open_first[0] - open_ref[0]).abs() < 7. && (closed_first[0] - closed[0]).abs() < 5.);
     for id in keep {
         e.world.despawn(id);
     }
@@ -365,11 +448,10 @@ fn check_dense_lighting(mode: LightGuideMode) -> Result<()> {
     assert!(exact[2] > exact[0] + 30. && unblocked[0] > exact[0] + 30.);
     assert!((0..3).all(|i| (filtered[i] - exact[i]).abs() < 5.));
     assert!(residual < 1.4 && residual < drift * 0.15);
-    assert!((first[0] - unblocked[0]).abs() < 22.);
+    // Both proposal providers must drop stale visibility when blockers
+    // change, even if the motion/depth at the receiver are identical.
+    assert!((first[0] - unblocked[0]).abs() < 9.);
     if mode == LightGuideMode::World {
-        // A world miss must not keep suppressing newly revealed emitters
-        // via the previous screen proposal, even with stable receiver depth.
-        assert!((first[0] - unblocked[0]).abs() < 9.);
         assert!(residual < 1.0 && drift < 12.);
     }
     assert!(

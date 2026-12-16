@@ -1,7 +1,9 @@
 // Preserve the receiver signature separately. An indirect light source can
 // change even when depth, normal and motion are all unchanged.
 uint historyLighting(GpuCamera cam,float3 p) {
-    return mixBits(incidentKey(cam,p)^cam.surfaceEpoch)>>18;
+    // Every screen path is retested. Reject changes at the measured
+    // hit, not all directions in the four-metre neighborhood of a mover.
+    return mixBits(illuminationKey(cam,revisionsAt(cam,p).structural)^cam.surfaceEpoch)>>18;
 }
 uint historyNormal(float3 n,uint lights) {
     uint2 q=uint2(round(saturate(0.5*octEncode(n)+0.5)*511));

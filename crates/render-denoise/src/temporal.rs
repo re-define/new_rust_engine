@@ -3,9 +3,9 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer,
-    RdgImageAccess as Image, RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext,
-    RenderSystem, SpecularSignal, StochasticDirect, SurfaceMode,
+    ComputeBuffer, DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph,
+    RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
+    RenderBlackboard, RenderContext, RenderSystem, SpecularSignal, StochasticDirect, SurfaceMode,
 };
 
 #[repr(C)]
@@ -20,9 +20,11 @@ struct Push {
     motion: u32,
     normal: u32,
     image: u32,
+    noise: u32,
+    sample_stride: u32,
     _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 72);
+const _: () = assert!(std::mem::size_of::<Push>() == 80);
 
 #[derive(Clone, Copy)]
 pub enum Temporal {
@@ -69,6 +71,7 @@ impl RenderSystem for Temporal {
             ));
         }
         let mut visibility = [0; 2];
+        let mut sample_stride = 1;
         let (pass, names, source, image) = match self {
             Self::Shadow => {
                 images.push(Image::all(bb.shadow_mask, Access::ShaderSampledRead));
@@ -82,11 +85,13 @@ impl RenderSystem for Temporal {
             Self::Direct => {
                 let Some(&StochasticDirect {
                     samples,
+                    sample_stride: spacing,
                     visibility: tiles,
                 }) = bb.get_custom::<StochasticDirect>()
                 else {
                     return Ok(());
                 };
+                sample_stride = spacing;
                 if let Some(tiles) = tiles {
                     if !tiles.previous.fresh {
                         buffers.push((tiles.previous.id, Buffer::ComputeStorageRead));
@@ -95,12 +100,11 @@ impl RenderSystem for Temporal {
                     visibility = [tiles.previous_address(), tiles.current.address];
                 }
                 buffers.push((samples.id, Buffer::ComputeStorageRead));
-                images.push(Image::all(bb.raw_direct, Access::ComputeStorageReadWrite));
                 (
                     "TemporalDirect",
                     ["DirectHistoryA", "DirectHistoryB"],
                     samples.address,
-                    rdg.image_info(bb.raw_direct).storage_slot,
+                    0,
                 )
             }
             Self::Reflection => {
@@ -117,7 +121,8 @@ impl RenderSystem for Temporal {
                 )
             }
         };
-        let history = env.pixel_history(rdg, names, 16)?;
+        let stride = if matches!(self, Self::Direct) { 32 } else { 16 };
+        let history = env.pixel_history(rdg, names, stride)?;
         history.declare(rdg, &mut buffers);
         let pc = Push {
             camera: frame.camera_buf.device_address,
@@ -129,7 +134,9 @@ impl RenderSystem for Temporal {
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             image,
+            sample_stride,
             _pad: 0,
+            noise: scene.lighting_luts.blue_noise,
         };
         rdg.add_system(
             pass,
@@ -145,12 +152,64 @@ impl RenderSystem for Temporal {
         );
         match self {
             Self::Shadow => bb.insert_custom(FilteredShadow(history.current)),
-            Self::Direct => (),
+            Self::Direct => bb.insert_custom(DirectHistory(history.current)),
             Self::Reflection => bb.insert_custom(SpecularSignal {
                 samples: history.current,
                 temporal: true,
             }),
         }
+        Ok(())
+    }
+}
+
+/// Temporal history holds resolved lobes before spatial filtering. Only
+/// the spatial stage applies the correction to the renderer's HDR image.
+struct DirectHistory(ComputeBuffer);
+pub struct SpatialDirect;
+impl RenderSystem for SpatialDirect {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
+        env.config.filter_direct_samples()
+    }
+    fn record(
+        &self,
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        let (Some(DirectHistory(record)), Some(StochasticDirect { samples, .. })) = (
+            bb.get_custom::<DirectHistory>(),
+            bb.get_custom::<StochasticDirect>(),
+        ) else {
+            return Ok(());
+        };
+        let scene = env.gpu_scene;
+        let t = &scene.targets;
+        let pc = Push {
+            camera: scene.frame_bufs[env.frame_slot].camera_buf.device_address,
+            vis: t.vis64_buf.device_address,
+            source: samples.address,
+            current: record.address,
+            image: rdg.image_info(bb.raw_direct).storage_slot,
+            noise: scene.lighting_luts.blue_noise,
+            ..Push::zeroed()
+        };
+        let visibility = rdg.track_buffer(t.vis64_buf.handle);
+        rdg.add_system(
+            "SpatialDirect",
+            RdgQueue::Graphics,
+            vec![Image::all(bb.raw_direct, Access::ComputeStorageReadWrite)],
+            vec![
+                (record.id, Buffer::ComputeStorageRead),
+                (samples.id, Buffer::ComputeStorageRead),
+                (visibility, Buffer::ComputeStorageRead),
+            ],
+            GpuCommand::Compute {
+                pipeline: scene.pipelines.spatial_direct,
+                push_constants: bytemuck::bytes_of(&pc).to_vec(),
+                groups: [t.width.div_ceil(8), t.height.div_ceil(8), 1],
+            },
+            false,
+        );
         Ok(())
     }
 }

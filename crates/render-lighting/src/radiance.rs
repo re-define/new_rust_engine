@@ -1,6 +1,6 @@
 //! Far-field directional lighting, requested by either kind of screen probe.
 //! A rolling world-aligned directory avoids hashing the regular volume.
-use crate::{ScreenProbeSeeds, gi::probe_dispatch};
+use crate::{ScreenProbeSeeds, dispatch::dispatch_64};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -152,7 +152,7 @@ impl RenderSystem for RadianceCache {
             Begin => ("RadianceBegin", pipes.rc_begin, slots),
             Mark => {
                 buffers.push((probes.id, Read));
-                ("RadianceMark", pipes.rc_mark, probe_dispatch(count))
+                ("RadianceMark", pipes.rc_mark, dispatch_64(count))
             }
             Rank => {
                 buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
@@ -187,12 +187,7 @@ impl RenderSystem for RadianceCache {
         };
         let push_constants = bytemuck::bytes_of(&pc).to_vec();
         let cmd = if matches!(self, Trace) {
-            GpuCommand::RayQueryIndirect {
-                pipeline,
-                push_constants,
-                args_buffer: work.id,
-                args_offset: 0,
-            }
+            crate::dispatch::indirect(work, pipeline, push_constants, true)
         } else {
             GpuCommand::Compute {
                 pipeline,

@@ -13,7 +13,7 @@ pub(super) const HELP: &str =
   [--clouds scene|clear|overcast] [--fog scene|off]
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|mega-full|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
   [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
@@ -226,8 +226,9 @@ impl Options {
                         "--direct" => {
                             opts.render.direct = match value::<String>(&mut args, &flag)?.as_str() {
                                 "mega" => DirectMode::Mega,
+                                "mega-full" => DirectMode::MegaFull,
                                 "clustered" => DirectMode::Clustered,
-                                _ => bail!("--direct expects mega|clustered"),
+                                _ => bail!("--direct expects mega|mega-full|clustered"),
                             }
                         }
                         "--gi" => {
@@ -681,6 +682,10 @@ mod tests {
     fn selects_backends_independently() -> Result<()> {
         let defaults = parse("")?.render;
         assert_eq!(defaults.direct, DirectMode::Mega);
+        assert_eq!(
+            parse("--direct mega-full")?.render.direct,
+            DirectMode::MegaFull
+        );
         assert_eq!(defaults.indirect, IndirectMode::Gi12);
         assert_eq!(defaults.reflections, SurfaceMode::Hybrid);
         assert_eq!(defaults.transmission, SurfaceMode::Hybrid);

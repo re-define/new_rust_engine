@@ -1,3 +1,5 @@
+#include "dispatch_queue.slang"
+
 // position.w is a surface signature. normal.w is positive view depth.
 // The last 16 bytes hold seed metadata until final irradiance integration.
 struct Probe {
@@ -52,9 +54,6 @@ uint rayJob(uint probe,uint cell,uint child) {
     return (probe<<9)|(cell<<3)|child;
 }
 uint3 decodeJob(uint word) { return uint3(word>>9,(word>>3)&63u,word&7u); }
-uint probeGroup(uint3 group) {
-    return group.x+group.y*PROBE_ROW_GROUPS;
-}
 uint2 quadrant(uint i) {return uint2(i&1u,(i>>1u)&1u);}
 uint binCell(uint bin,uint i) {
     uint2 xy=2*uint2(bin%PROBE_GATHER_SIDE,bin/PROBE_GATHER_SIDE)+quadrant(i);
@@ -63,20 +62,4 @@ uint binCell(uint bin,uint i) {
 uint cellBin(uint cell) {
     uint2 xy=uint2(cell%PROBE_TRACE_SIDE,cell/PROBE_TRACE_SIDE)/2;
     return xy.x+xy.y*PROBE_GATHER_SIDE;
-}
-
-// Spill very large indirect workloads into y on Vulkan implementations
-// guaranteeing only 65535 groups per dimension.
-uint probeThread(uint3 id) {
-    return id.x+id.y*(PROBE_ROW_GROUPS*64u);
-}
-
-uint reserveRays(uint* queue,uint count) {
-    uint base;
-    InterlockedAdd(queue[3],count,base);
-    uint groups=(base+count+63u)/64u;
-    InterlockedMax(queue[0],min(groups,PROBE_ROW_GROUPS));
-    if(groups>PROBE_ROW_GROUPS)
-        InterlockedMax(queue[1],(groups+PROBE_ROW_GROUPS-1)/PROBE_ROW_GROUPS);
-    return base;
 }

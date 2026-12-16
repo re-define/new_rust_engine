@@ -21,7 +21,7 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
     float3 local=inst.bounds_sphere.xyz-(cam.scene_origin_delta.xyz+gridOrigin(cam));
     // Quantize relative to a world-aligned origin. Do not include draw slot,
     // previous model offset, bone upload address or projected coverage.
-    bool dynamic=inst.prev_model_idx!=0xffffffffu;
+    bool dynamic=inst.prev_model_idx!=0xffffffffu || inst.skin_offset!=0xffffffffu;
     int scale=dynamic?4:32;
     int3 q=int3(round(local*scale));
     local=float3(q)/scale;
@@ -45,13 +45,13 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
         int3 c=lo+corner*(hi-lo+1);
         if(any(c>=WORLD_GRID))continue;
         uint signedHash=(countbits(j)&1u)!=0u?0u-hash:hash;
-        InterlockedAdd(grid[geometryIndex(c)],signedHash);
+        InterlockedAdd(grid[dynamic?dynamicIndex(c):geometryIndex(c)],signedHash);
     }
 }
 
 // Inclusive scans fit one world row into one group. Ping-pong LDS avoids
 // relying on either a particular subgroup width or lane mapping.
-groupshared uint row[2][64];
+groupshared uint2 row[2][64];
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_scan(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
@@ -63,8 +63,8 @@ void cs_scan(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     c[(axis+1u)%3u]=int(group.x);
     c[(axis+2u)%3u]=int(group.y);
     bool valid=lane<uint(WORLD_GRID[axis]);
-    uint v=0;
-    if(valid)v=grid[geometryIndex(c)];
+    uint2 v=0;
+    if(valid)v=uint2(grid[geometryIndex(c)],grid[dynamicIndex(c)]);
     row[0][lane]=v;
     GroupMemoryBarrierWithGroupSync();
     [unroll]for(uint i=0;i<6;i++) {
@@ -74,7 +74,8 @@ void cs_scan(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         GroupMemoryBarrierWithGroupSync();
     }
     if(valid) {
-        if(axis==2)grid[influenceIndex(c)]+=v;
-        else grid[geometryIndex(c)]=v;
+        if(axis==2)grid[influenceIndex(c)]+=v.x;
+        else grid[geometryIndex(c)]=v.x;
+        grid[dynamicIndex(c)]=v.y;
     }
 }

@@ -1,8 +1,8 @@
 //! Proposal hints for direct lighting. No radiance or final visibility is cached here.
 use anyhow::Result;
 use engine_render_core::{
-    ComputeBuffer, DirectMode, GpuCommand, GpuSystemGraph, LightGuideMode, RdgBufferUsage,
-    RdgQueue, RenderBlackboard, RenderContext, RenderSystem, layout::draw_flags::GUIDE_CELLS,
+    ComputeBuffer, GpuCommand, GpuSystemGraph, LightGuideMode, RdgBufferUsage, RdgQueue,
+    RenderBlackboard, RenderContext, RenderSystem, layout::draw_flags::GUIDE_CELLS,
 };
 
 /// Independent of the indirect surface and directional caches. The producer
@@ -16,17 +16,18 @@ pub enum LightGuide {
     Prepare,
     Commit,
 }
-pub(crate) fn wants_world_guide(env: &RenderContext) -> bool {
-    let o = env.config.options;
-    o.direct == DirectMode::Mega
-        && o.light_guide == LightGuideMode::World
+pub(crate) fn uses_light_guide(env: &RenderContext) -> bool {
+    let options = env.config.options;
+    options.direct.sampled()
+        && options.light_guide != LightGuideMode::Off
         && env.config.local_shadows_enabled()
-        && env.gpu_scene.rays.local() != 0
 }
 
 impl RenderSystem for LightGuide {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        wants_world_guide(env)
+        uses_light_guide(env)
+            && env.config.options.light_guide == LightGuideMode::World
+            && env.gpu_scene.rays.local() != 0
     }
     fn record(
         &self,

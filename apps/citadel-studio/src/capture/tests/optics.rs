@@ -18,13 +18,21 @@ fn fixture_at(
     options: RenderOptions,
     hour: f32,
 ) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
+    fixture_sized(options, hour, SIZE)
+}
+
+fn fixture_sized(
+    options: RenderOptions,
+    hour: f32,
+    size: [u32; 2],
+) -> Result<(EngineRuntime, CameraSnapshot, &'static str)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
     let run = packages::StudioRun {
         hour: Some(hour),
         trace: Default::default(),
         validation: engine_runtime::ResourceValidation::capture(),
-        size: SIZE,
+        size,
         npcs: 0,
         render: RenderOptions {
             particles: ParticleMode::Off,
@@ -45,8 +53,8 @@ fn fixture_at(
     let cam = make_camera(
         scene.camera(),
         (center, center + DVec3::Z),
-        SIZE,
-        SIZE,
+        size,
+        size,
         &cel,
         [0.; 2],
     );
@@ -54,6 +62,7 @@ fn fixture_at(
 }
 
 mod lights;
+mod market;
 mod reconstruction;
 
 fn image(

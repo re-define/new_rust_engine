@@ -359,16 +359,20 @@ impl GpuSceneCache {
             MemoryLocation::GpuOnly,
         )?;
 
-        let lighting_luts = LightingLuts::upload(
-            &device,
-            &bindless,
-            &[
-                vsm_tags_buf.handle,
-                vsm_mapping_buf.handle,
-                sky_sh_buf.handle,
-                exposure_buf.handle,
-            ],
-        )?;
+        let tables = lighting_luts::StagedLuts::new(&device)?;
+        device.immediate_submit(|cmd| {
+            for buffer in [&vsm_tags_buf, &vsm_mapping_buf, &sky_sh_buf, &exposure_buf] {
+                // All four are device-local, TRANSFER_DST and unobserved until
+                // this initialization submission completes.
+                unsafe {
+                    device
+                        .device
+                        .cmd_fill_buffer(cmd, buffer.handle, 0, vk::WHOLE_SIZE, 0)
+                };
+            }
+            tables.record(&device, cmd);
+        })?;
+        let lighting_luts = tables.publish(&bindless);
 
         Ok(Self {
             device,

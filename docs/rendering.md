@@ -87,7 +87,7 @@ flowchart TD
 
 ### 光照估计
 
-[直接光](../shaders/lighting_direct.slang)使用 16×10×24 的视锥灯表，最多提交 2048 盏灯。全局光独立处理，局部光按可见性预算选择。每个 8×8 像素块保留已测和可见灯的位图，当前像素用[材质响应和四路抽样](direct-lighting.md)挑选局部灯，再做当帧可见性测试。`--direct clustered` 提供同一灯表上的逐灯参照。次级交点另用 4 m 世界光网格。详细路径见[光照模块](modules/render-lighting.md)。
+[直接光](../shaders/lighting_direct.slang)使用 16×10×24 的视锥灯表，最多提交 2048 盏灯。全局光独立处理，局部光按可见性预算选择。每个 8×8 像素块保留已测和可见灯的位图，接收面版本通过验证后，用[材质响应和四层抽样](direct-lighting.md)挑选局部灯，再做当帧可见性测试。默认以 2×2 分组，拒绝共享处单独补算。`--direct mega-full` 对每个像素独立选灯。`--direct clustered` 提供同一灯表上的逐灯参照。次级交点另用 4 m 世界光网格。详细路径见[光照模块](modules/render-lighting.md)。
 
 [屏幕探针](../shaders/gi_placement.slang)检查基础网格四角能否覆盖接收面，在局部缺口补点并去重。[GI 追踪](../shaders/gi.slang)优先采用当前屏幕的可信着色。近段真实交点可查 [World Cache](../shaders/world_cache.slang)，不满足几何与光照校验时直接着色。八角有效且近段无遮挡时，[Radiance Cache](../shaders/radiance_cache.slang)才为剩余射线提供方向光照。详见[三层查询、更新预算、失效规则与测试](world-cache.md)。
 
@@ -122,7 +122,7 @@ flowchart TD
 
 | 功能 | 影响范围和典型替换点 |
 | --- | --- |
-| 直接光 | `LightGrid`、`DirectLighting` 各自独立。天空 LUT 和 GTAO 也有自己的节点。`MegaLightsDirect` 是具体 GPU 指令名 |
+| 直接光 | `LightGrid`、`MegaLightsGenerate`、`MegaLightsVisibility`、`DirectLighting` 和 `FilterLightVisibility` 分别调度。天空 LUT 和 GTAO 也有自己的节点。`MegaLightsDirect` 是最终着色的 GPU 指令名 |
 | 间接光 | 更新并发布 World Cache，基础和自适应布点，按需更新方向缓存，压紧队列，`GiTrace`、`GiBounce`、`GiScatter`，可选双层方向滤波，`GiIntegrate` 和 `GiResolve` |
 | 阴影 | `RayShadow` 和 13 个 VSM 节点按能力和配置启用。近远光栅分开，正常裁剪、检查、重试和重试后检查各有自己的时间戳 |
 | 反射和透射 | `ReflectionTrace`、`TemporalReflections`、`ReflectionComposite`、`Transmission`，后两者交换已有全尺寸目标 |
@@ -132,7 +132,7 @@ flowchart TD
 
 [点生成与粒子](../crates/render-effects/src/particles.rs) 用 `PcgPoints` 交换世界坐标和种子，每点 16 字节。默认覆盖相机附近 13³ 个边长 4 米的单元。点由单元坐标确定，移动相机时重叠单元保持稳定。替换点源时在粒子系统前写同类型数据。粒子按时间解析求值，经可见性缓冲做深度测试，定点原子累加后写回 HDR。没有消费者的点生成会被裁剪。场景内地形散布可单独实现 [PointPattern](../crates/engine-procgen/src/biome.rs)。
 
-在 CSV 中查找 `MegaGeometryCompileTemplates`、`MegaGeometryInstantiateCLAS`、`MegaGeometryBuildBLAS`、`MegaGeometryBuildTLAS`、`MegaGeometryRayShadows`、`MegaLightsDirect`、`Gi12TraceProbes`、`Gi12Filter1`、`Gi12Filter2`、`Gi12Resolve` 和 `ParticleComposite`。基准预热期间完成的首次编译可能不在统计区间内。固定相机检查光照噪声时先指定 `--particles off`，避免粒子的实际运动影响像素差。
+在 CSV 中查找 `MegaGeometryCompileTemplates`、`MegaGeometryInstantiateCLAS`、`MegaGeometryBuildBLAS`、`MegaGeometryBuildTLAS`、`MegaGeometryRayShadows`、`MegaLightsGenerate`、`MegaLightsVisibility`、`MegaLightsDirect`、`TemporalDirect`、`SpatialDirect`、`Gi12TraceProbes`、`Gi12Filter1`、`Gi12Filter2`、`Gi12Resolve` 和 `ParticleComposite`。基准预热期间完成的首次编译可能不在统计区间内。固定相机检查光照噪声时先指定 `--particles off`，避免粒子的实际运动影响像素差。
 
 ## 几何包围体与运动连续性
 

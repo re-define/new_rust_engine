@@ -60,7 +60,16 @@ impl RayDemand {
 pub enum DirectMode {
     #[default]
     Mega,
+    MegaFull,
     Clustered,
+}
+impl DirectMode {
+    pub fn sampled(self) -> bool {
+        self != Self::Clustered
+    }
+    pub fn sample_stride(self) -> u32 {
+        if self == Self::Mega { 2 } else { 1 }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LightGuideMode {
@@ -224,7 +233,7 @@ impl RenderConfig {
     /// Even a full light list samples points on finite area emitters.
     pub fn filter_direct_samples(&self) -> bool {
         self.denoiser() != DenoiseMode::Off
-            && (self.options.direct == DirectMode::Mega || self.local_shadows_enabled())
+            && (self.options.direct.sampled() || self.local_shadows_enabled())
     }
     pub fn uses_world_cache(&self) -> bool {
         self.options.indirect == IndirectMode::Gi12
@@ -325,7 +334,10 @@ pub struct FilteredShadow(pub ComputeBuffer);
 #[derive(Clone, Copy)]
 pub struct StochasticDirect {
     pub samples: ComputeBuffer,
-    /// Only light selection uses the optional per-tile visibility guide.
+    /// Pixel spacing of independent proposals. Set by the producer so a
+    /// replacement lighting system can use the same filter.
+    pub sample_stride: u32,
+    /// Optional screen observations for history validation.
     pub visibility: Option<PixelHistory>,
 }
 /// Optional per-pixel diffuse guide, packed as two half floats.

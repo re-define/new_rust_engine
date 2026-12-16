@@ -9,8 +9,9 @@ float3 gridOrigin(GpuCamera cam) {
 uint worldCellIndex(int3 c) {
     return uint(c.x+WORLD_GRID.x*(c.y+WORLD_GRID.y*c.z))*WORLD_LIGHT_STRIDE;
 }
-// The revision after the light lists also covers nearby geometry that
-// may block a bounce without changing the visible receiver or emitter.
+// Lamp revisions and two difference grids follow the packed lists.
+// The final scan folds static edits into the lamp stamp. The separate
+// dynamic stamp lets fully remeasured receivers keep temporal support.
 uint influenceIndex(int3 c) {
     return WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y*WORLD_LIGHT_STRIDE
         + uint(c.x+WORLD_GRID.x*(c.y+WORLD_GRID.y*c.z));
@@ -20,19 +21,38 @@ uint geometryIndex(int3 c) {
     return WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y+influenceIndex(c);
 }
 
+uint dynamicIndex(int3 c) {
+    return WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y+geometryIndex(c);
+}
+
 // The leading lamps always have unit weight. Every remaining emitter
 // has the same inclusion probability in a fixed-size sample without replacement.
 float tailWeight(uint population) {
     return max(1.0,float(population)/float(WORLD_LIGHT_TAIL));
 }
-uint localRevision(GpuCamera cam,float3 p) {
+struct LocalRevisions {
+    uint structural;
+    uint moving;
+};
+LocalRevisions revisionsAt(GpuCamera cam,float3 p) {
     int3 c=int3(floor((p-gridOrigin(cam))/float(WORLD_LIGHT_CELL)));
-    if(any(c<0)||any(c>=WORLD_GRID))return 0;
-    return ((uint*)cam.world_light_grid)[influenceIndex(c)];
+    if(any(c<0)||any(c>=WORLD_GRID))return (LocalRevisions)0;
+    uint* grid=(uint*)cam.world_light_grid;
+    LocalRevisions stamps={grid[influenceIndex(c)],grid[dynamicIndex(c)]};
+    return stamps;
+}
+// Reusing a world-space lighting or visibility sample without remeasuring
+// the path requires the stricter stamp, including moving occluders.
+uint localRevision(GpuCamera cam,float3 p) {
+    LocalRevisions stamps=revisionsAt(cam,p);
+    return stamps.structural+stamps.moving;
+}
+uint illuminationKey(GpuCamera cam,uint revision) {
+    return cam.skyRevision ^ revision
+        ^ (cam.camera_flags&(CAMERA_FLAG_SUN_SHADOW|CAMERA_FLAG_LOCAL_SHADOW));
 }
 uint incidentKey(GpuCamera cam,float3 p) {
-    return cam.skyRevision ^ localRevision(cam,p)
-        ^ (cam.camera_flags&(CAMERA_FLAG_SUN_SHADOW|CAMERA_FLAG_LOCAL_SHADOW));
+    return illuminationKey(cam,localRevision(cam,p));
 }
 
 float3 limitRadiance(float3 rgb) {

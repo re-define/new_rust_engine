@@ -197,7 +197,10 @@ impl DynamicFrameBuffers {
                 {
                     use crate::layout::draw_flags::*;
                     u64::from(
-                        WORLD_LIGHT_XZ * WORLD_LIGHT_XZ * WORLD_LIGHT_Y * (WORLD_LIGHT_STRIDE + 2),
+                        WORLD_LIGHT_XZ
+                            * WORLD_LIGHT_XZ
+                            * WORLD_LIGHT_Y
+                            * (WORLD_LIGHT_STRIDE + WORLD_LIGHT_REVISIONS),
                     ) * 4
                 },
                 Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,

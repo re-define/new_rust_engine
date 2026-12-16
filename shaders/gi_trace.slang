@@ -14,16 +14,12 @@ BounceJob* bounceJobs(uint64_t queue) {
 
 void enqueueBounce(float3 origin,float3 direction,float3 weight,uint slot) {
     uint* queue=(uint*)pc.scratch;
-    uint prefix=WavePrefixSum(1u);
-    uint size=WaveActiveSum(1u);
-    uint base=0;
-    if(WaveIsFirstLane())base=reserveRays(queue,size);
     BounceJob job;
     job.origin=origin;
     job.slot=slot;
     job.direction=cacheOct(direction);
     job.throughput=packRadiance(weight);
-    bounceJobs(pc.scratch)[WaveReadLaneFirst(base)+prefix]=job;
+    bounceJobs(pc.scratch)[appendJob64(queue)]=job;
 }
 
 struct GatherRay {
@@ -118,7 +114,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
 [numthreads(64,1,1)]
 void cs_trace(uint3 id:SV_DispatchThreadID) {
     bool continuation=pc.step_size!=0;
-    uint index=probeThread(id);
+    uint index=linearThread64(id);
     if(index>=((uint*)(continuation?pc.scratch:pc.work))[3])return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     GatherRay ray=loadRay(cam,index,continuation);

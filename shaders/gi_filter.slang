@@ -6,7 +6,7 @@ groupshared uint2 directionSamples[PROBE_RAYS*4];
 void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 grid=probeGrid(cam.screen_and_counts.xy);
-    uint index=probeGroup(group);
+    uint index=linearGroup(group);
     if(index>=grid.x*grid.y*2)return;
     DirectionTile* dst=directionTiles(pc.historyDst);
     if(index==0 && lane==0)stampSignal(cam,(uint*)pc.historyDst,traceMode(cam));
@@ -64,7 +64,7 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
 void cs_filter(uint3 id:SV_DispatchThreadID) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 grid=probeGrid(cam.screen_and_counts.xy);
-    uint thread=probeThread(id);
+    uint thread=linearThread64(id);
     uint index=thread/PROBE_BINS;
     uint bin=thread%PROBE_BINS;
     if(index>=grid.x*grid.y*2)return;
@@ -118,7 +118,7 @@ void cs_filter(uint3 id:SV_DispatchThreadID) {
 void cs_integrate(uint3 id:SV_DispatchThreadID) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 grid=probeGrid(cam.screen_and_counts.xy);
-    uint index=probeThread(id);
+    uint index=linearThread64(id);
     if(index>=grid.x*grid.y*2)return;
     Probe* probes=(Probe*)pc.probes;
     if(probes[index].normal.w<=0)return;

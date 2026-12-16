@@ -95,6 +95,8 @@ cargo test --release --locked -p citadel-studio afterlight_delivery_motion -- --
 cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 ```
 
+固定相机且角色仍活动时，先用[霓虹地砖回归](stationary-lighting.md)检查实际模拟。只冻结画面会漏掉遮挡体引发的历史重置。
+
 先比较同一次捕获的 `held_no_jitter` 和 `held_jitter`，然后看运动镜头。冻结样本仍会改变随机采样。固定时刻、`--particles off --exposure fixed 0` 可以隔离相机增益和粒子运动。默认云和体积雾均关闭。按 `--direct clustered`、`--gi ibl`、`--reflections off`、`--transmission off` 分别做单变量对照。只有在定位历史作用时再切换 `--denoise off`。
 
 再看 `steady_jitter`，它从预热第一帧就保持抖动。`steady_motion` 使用同一机位，在预热与测量时都以 30 Hz 推进模拟。运行 [DLSS 或 RR](reconstruction.md) 时还要看启动日志和系统图的 `metadata.reconstruction`，确认实际输入尺寸、提供者、求值次数与失败标记。`--benchmark` 统计区间内应有与请求帧数相同的成功求值次数。启动时回退会明确打印原因，原生结果应单列。
@@ -102,7 +104,7 @@ cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 | 对照实验 | 观察结果 | 继续排查 |
 | --- | --- | --- |
 | 固定相机和时间，只改变抖动 | 轮廓出现周期性亮边 | 可见性、细几何覆盖、运动向量、历史抖动修正 |
-| `--direct mega` 和 `--direct clustered` | 局部光附近闪点变化 | 光网格、光源采样和可见性。空间 GI 滤波不直接处理直接高光 |
+| `--direct mega`、`--direct mega-full`、`--direct clustered` | 局部光附近闪点变化 | 光网格、光源采样和可见性。空间 GI 滤波不直接处理直接高光 |
 | `--gi gi12` 和 `--gi ibl` | 新显露区域残影变化 | GI 追踪、历史拒绝、深度和法线。两条路径的稳态亮度允许不同 |
 | `--light-guide screen`、`world` 和 `off` | 多光源提议历史对方差和首帧亮度有什么影响 | 固定 `--direct mega --local-shadows mega`，同时看 `World light guide`、`MegaLightsDirect`、`CommitLightGuide` 和 [遮挡复测](direct-lighting.md#为什么再试一层世界可见性) |
 | `--radiance-cache auto`、`world` 和 `off` | 方向与表面缓存分别贡献多少 | 查看 `World cache hash`、`Gather per frame`、`Radiance cache` 与 `Probe coverage`。命中率和整帧时间一起看。详见[判读说明](world-cache.md) |

@@ -1,12 +1,13 @@
 //! Directional screen gather. Placement, visibility, filtering and
 //! integration are independent graph nodes and have separate timings.
+use crate::dispatch::{dispatch_64, dispatch_groups};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     ComputeBuffer, DirectionalCache, GpuCommand, GpuSystemGraph, IndirectMode, LightingCacheFrame,
     PixelHistory, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Usage,
     RenderBlackboard, RenderContext, RenderSystem,
-    layout::draw_flags::{PROBE_GATHER_SIDE, PROBE_ROW_GROUPS, PROBE_SPACING, PROBE_TRACE_SIDE},
+    layout::draw_flags::{PROBE_GATHER_SIDE, PROBE_SPACING, PROBE_TRACE_SIDE},
 };
 
 #[repr(C)]
@@ -63,17 +64,6 @@ struct GiResources {
 pub struct ScreenProbeSeeds {
     pub samples: ComputeBuffer,
     pub count: u32,
-}
-
-fn dispatch_groups(groups: u32) -> [u32; 3] {
-    [
-        groups.min(PROBE_ROW_GROUPS),
-        groups.div_ceil(PROBE_ROW_GROUPS).max(1),
-        1,
-    ]
-}
-pub(crate) fn probe_dispatch(count: u32) -> [u32; 3] {
-    dispatch_groups(count.div_ceil(64))
 }
 
 #[derive(Clone, Copy)]
@@ -333,13 +323,13 @@ impl RenderSystem for Gi12 {
                 pc.history_dst = out.address;
                 pc.step_size = step;
                 buffers.extend([(probes.id, Read), (src.id, Read), (out.id, Write)]);
-                (name, pipes.gi_filter, probe_dispatch(count * BINS))
+                (name, pipes.gi_filter, dispatch_64(count * BINS))
             }
             Integrate => {
                 let atlas = filter.map_or(directions, |f| f.filtered);
                 pc.history_src = atlas.address;
                 buffers.extend([(probes.id, Both), (atlas.id, Read), (scratch.id, Write)]);
-                ("GiIntegrate", pipes.gi_integrate, probe_dispatch(count))
+                ("GiIntegrate", pipes.gi_integrate, dispatch_64(count))
             }
             Resolve => {
                 if let Some(c) = cache {
@@ -373,47 +363,21 @@ impl RenderSystem for Gi12 {
             }
         };
         let push_constants = bytemuck::bytes_of(&pc).to_vec();
-        let args_buffer = if matches!(self, Bounce) {
-            bounces.id
+        let cmd = if matches!(self, Trace | Bounce) {
+            let queue = if matches!(self, Bounce) {
+                bounces
+            } else {
+                work
+            };
+            crate::dispatch::indirect(queue, pipeline, push_constants, ray_query)
         } else {
-            work.id
-        };
-        let cmd = match (self, ray_query) {
-            (Trace | Bounce, true) => GpuCommand::RayQueryIndirect {
-                pipeline,
-                push_constants,
-                args_buffer,
-                args_offset: 0,
-            },
-            (Trace | Bounce, false) => GpuCommand::ComputeIndirect {
-                pipeline,
-                push_constants,
-                args_buffer,
-                args_offset: 0,
-            },
-            _ => GpuCommand::Compute {
+            GpuCommand::Compute {
                 pipeline,
                 push_constants,
                 groups,
-            },
+            }
         };
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::probe_dispatch;
-    use engine_render_core::layout::draw_flags::PROBE_ROW_GROUPS;
-
-    #[test]
-    fn probe_dispatch_spills_at_the_vulkan_row_limit() {
-        let row = PROBE_ROW_GROUPS;
-        assert_eq!(probe_dispatch(0), [0, 1, 1]);
-        assert_eq!(probe_dispatch(65), [2, 1, 1]);
-        assert_eq!(probe_dispatch(row * 64), [row, 1, 1]);
-        assert_eq!(probe_dispatch(row * 64 + 1), [row, 2, 1]);
-        assert_eq!(probe_dispatch(row * 128), [row, 2, 1]);
     }
 }
