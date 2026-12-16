@@ -17,6 +17,17 @@ struct WorldSum {
 };
 uint vertexSlot(WorldVertex v) { return v.info & WC_SLOT_MASK; }
 
+// Lifetime is for capacity management only. A changed lighting stamp
+// or an out-of-range cell always expires in this frame. Retire one extra
+// age band under pressure, two if a full frame of new rows may not fit.
+// The gap between the low and high thresholds prevents oscillation.
+uint worldRetention(uint previous,uint freeRows,uint paths) {
+    uint ttl=clamp(previous,4u,WC_MAX_AGE);
+    if(freeRows<paths*(WC_VERTICES-1u))return max(4u,ttl-2u);
+    if(freeRows<=WC_CAPACITY/4u)return max(4u,ttl-1u);
+    if(freeRows>WC_CAPACITY/3u)return min(WC_MAX_AGE,ttl+1u);
+    return ttl;
+}
 bool keepWorldRecord(GpuCamera cam,RadianceRecord light,uint ttl) {
     return light.samples!=0 && withinLifetime(cam.screen_and_counts.w,light.frame,ttl);
 }

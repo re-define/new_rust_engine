@@ -37,23 +37,23 @@ void main(uint3 thread:SV_DispatchThreadID) {
     float3 up=float3(0,1,0);
     SurfaceRecord a=makeSurface(cam,p,up,37,0.6,0);
     SurfaceRecord b=makeSurface(cam,p,-up,37,0.6,0);
-    r[0]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(cam,a,b);
+    r[0]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(a,b);
     GpuCamera next=cam;
     next.cacheAnchor.x++;
     next.cacheFraction.x=0.25;
     b=makeSurface(next,p-float3(0.5,0,0),up,37,0.6,0);
-    r[1]=surfaceHash(a)==surfaceHash(b) && sameSurface(cam,a,b);
+    r[1]=surfaceHash(a)==surfaceHash(b) && sameSurface(a,b);
     r[2]=distance(recordPosition(cam,a),p)<0.001;
     b.revision++;
-    r[3]=!sameSurface(cam,a,b);
+    r[3]=!sameSurface(a,b);
     b=a;b.emission=packRadiance(float3(6,0,0));
-    r[4]=!sameSurface(cam,a,b);
+    r[4]=!sameSurface(a,b);
     // Swapping the two odd hash factors gives equal products and
     // therefore an actual collision with distinct signed coordinates.
     SurfaceRecord left=a,right=a;
     left.cell=int3(19349663,0,0);
     right.cell=int3(0,73856093,0);
-    r[5]=surfaceHash(left)==surfaceHash(right) && !sameSurface(cam,left,right);
+    r[5]=surfaceHash(left)==surfaceHash(right) && !sameSurface(left,right);
     RadianceRecord old=(RadianceRecord)0;
     old.samples=2;old.frame=23;
     r[6]=keepWorldRecord(cam,old,6u);
@@ -150,7 +150,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
           cacheFace(up)==2 && cacheFace(-up)==3 &&
           cacheFace(float3(0,0,1))==4 && cacheFace(float3(0,0,-1))==5;
     SurfaceRecord parent=moveToLevel(cam,a,p,1u);
-    r[50]=distance(recordPosition(cam,parent),p)<0.002 && !sameSurface(cam,a,parent);
+    r[50]=distance(recordPosition(cam,parent),p)<0.002 && !sameSurface(a,parent);
     uint3 merged=quantizeWorldLight(float3(1,0.5,0.25))+3u*quantizeWorldLight(float3(3,0.5,0.25));
     r[51]=all(meanWorldLight(merged,4u)==float3(2.5,0.5,0.25));
     r[52]=all(limitRadiance(float3(64,12,-2))==float3(32,6,0));
@@ -221,7 +221,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[72]=visited==1023u && rotatingMember(0,1,1,31)==0;
     b=a;
     b.position^=128u<<8;
-    r[73]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(cam,a,b);
+    r[73]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(a,b);
     r[74]=linearThread64(uint3(0,1,0))==65535u*64 && linearThread64(uint3(123,0,0))==123;
     r[75]=geometryIndex(lastCell)+1u==dynamicIndex(int3(0)) &&
           dynamicIndex(lastCell)+1u==uint(WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y*(WORLD_LIGHT_STRIDE+WORLD_LIGHT_REVISIONS));
@@ -446,5 +446,20 @@ void main(uint3 thread:SV_DispatchThreadID) {
         covered.specular==0;
     r[132]=black.quality!=0 && all(visibilityBounds(black)==0);
     r[133]=all(visibilityBounds(encodeVisibility(0,0,float2(-1,1e8)))==float2(0,65504));
-    samplingContracts(r+134);
+    // Distinct directions within one dominant face need different keys.
+    float3 slant=normalize(float3(1,2,0));
+    SurfaceRecord tilted=makeSurface(cam,p,slant,37,0.6,0);
+    r[134]=cacheFace(up)==cacheFace(slant) && surfaceHash(a)!=surfaceHash(tilted) &&
+           !sameSurface(a,tilted);
+    // Translate along a tilted surface. The depth layer follows the plane.
+    SurfaceRecord tangent=tilted;
+    tilted.position=(tilted.position&0xff000000u)|0x803080u;
+    tangent.position=(tangent.position&0xff000000u)|0x8020a0u;
+    r[135]=surfaceHash(tilted)==surfaceHash(tangent) && sameSurface(tilted,tangent);
+    r[136]=worldRetention(64,WC_CAPACITY/4u,1000)==63u &&
+           worldRetention(42,WC_CAPACITY/3u,1000)==42u;
+    r[137]=worldRetention(12,WC_CAPACITY,1000)==13u &&
+           worldRetention(WC_MAX_AGE,WC_CAPACITY,1000)==WC_MAX_AGE;
+    r[138]=worldRetention(33,0,1000)==31u && worldRetention(4,0,1000)==4u;
+    samplingContracts(r+139);
 }

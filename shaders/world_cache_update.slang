@@ -14,10 +14,18 @@ void cs_begin() {
     old.x++;
     bool reset=(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0 || any(old!=stamp);
     uint free=allocator()[0]-min(allocator()[0],allocator()[1]);
-    uint ttl=free<WC_CAPACITY/8?4u:(free<WC_CAPACITY/4?12u:WC_MAX_AGE);
+    uint ttl=reset?WC_MAX_AGE:worldRetention(allocator()[3],free,pc.paths);
     *(uint4*)pc.cache=stamp;
     *(uint4*)allocator()=uint4(0,0,reset?1:0,ttl);
 }
+
+// A path vertex needs at most one accumulator. A CAS elects one vertex
+// per live cache row and other observations add to its already cleared sum.
+// Only the first (row -> vertex) column scales with the persistent capacity.
+uint vertexCount() { return pc.paths*WC_VERTICES; }
+WorldSum* observations() { return (WorldSum*)pc.sums; }
+uint* rowClaims() { return (uint*)(observations()+vertexCount()); }
+uint* claimedRows() { return rowClaims()+WC_CAPACITY; }
 
 // Rebuild a compact list of available data rows. Live rows retain their
 // index, so maintenance copies no surface or light data. A reset touches
@@ -26,7 +34,9 @@ void cs_begin() {
 [numthreads(128,1,1)]
 void cs_retire(uint3 id:SV_DispatchThreadID) {
     uint row=id.x;
+    if(row<vertexCount())observations()[row]=(WorldSum)0;
     if(row>=WC_CAPACITY)return;
+    rowClaims()[row]=WC_UNUSED;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     bool reset=allocator()[2]!=0;
     bool free=true;
@@ -58,7 +68,6 @@ void cs_retire(uint3 id:SV_DispatchThreadID) {
     if(WaveIsFirstLane() && count!=0) InterlockedAdd(allocator()[0],count,base);
     base=WaveReadLaneFirst(base);
     if(free) worldFreeList(pc.cache)[base+rank]=row;
-    ((WorldSum*)pc.sums)[row]=(WorldSum)0;
 }
 
 // All entry indices, material hits and direct lighting have been published
@@ -68,13 +77,13 @@ uint resolveVertex(WorldVertex v) {
     uint slot=vertexSlot(v);
     return slot<WC_SLOTS ? worldRows(pc.cache)[slot]-1u : WC_UNUSED;
 }
-float3 incidentFromVertex(GpuCamera cam, WorldVertex v) {
+float3 incidentFromVertex(WorldVertex v) {
     float3 direct=unpackRadiance(v.outgoingDirect);
     uint row=resolveVertex(v);
     if(row>=WC_CAPACITY)return direct;
     RadianceRecord old=lightRecords(pc.cache)[row];
     if(old.samples==0 || old.lights!=v.lights ||
-       !sameSurface(cam,v.surface,surfaceRecords(pc.cache)[row]))return direct;
+       !sameSurface(v.surface,surfaceRecords(pc.cache)[row]))return direct;
     // Retain the new direct measurement. Propagate only the indirect
     // term of a different hit, with bounded diffuse reflectance.
     return direct+min(unpackRadiance(v.surface.albedo),0.95)*unpackRadiance(old.incoming);
@@ -83,7 +92,7 @@ float3 incidentFromVertex(GpuCamera cam, WorldVertex v) {
 [numthreads(64,1,1)]
 void cs_propagate(uint3 id:SV_DispatchThreadID) {
     uint i=id.x;
-    if(i>=pc.paths*WC_VERTICES)return;
+    if(i>=vertexCount())return;
     WorldVertex* vertices=(WorldVertex*)pc.vertices;
     WorldVertex v=vertices[i];
     if((v.info&WC_VERTEX_VALID)==0)return;
@@ -91,42 +100,52 @@ void cs_propagate(uint3 id:SV_DispatchThreadID) {
     if(row>=WC_CAPACITY)return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     SurfaceRecord cell=surfaceRecords(pc.cache)[row];
-    if(!sameSurface(cam,cell,v.surface) || incidentKey(cam,recordPosition(cam,cell))!=v.lights)return;
+    if(!sameSurface(cell,v.surface) || incidentKey(cam,recordPosition(cam,cell))!=v.lights)return;
     float3 incoming=0;
     if(i%WC_VERTICES+1<WC_VERTICES) {
         WorldVertex next=vertices[i+1];
         if((next.info&WC_VERTEX_VALID)!=0 && resolveVertex(next)!=row) {
-            float3 value=incidentFromVertex(cam,next);
+            float3 value=incidentFromVertex(next);
             float4 air=secondaryAir(cam,recordPosition(cam,v.surface),recordPosition(cam,next.surface));
             incoming=limitRadiance(throughAir(air,value));
         }
     }
+    // Publication is consumed only by the next dispatch. Contributors
+    // never spin on a different lane's store.
+    uint slot;
+    InterlockedCompareExchange(rowClaims()[row],WC_UNUSED,i,slot);
+    if(slot==WC_UNUSED) {
+        slot=i;
+        claimedRows()[slot]=row;
+    }
     // Saturate the observation count before fixed-point sums can wrap.
-    WorldSum* sums=(WorldSum*)pc.sums;
+    WorldSum* sums=observations();
     uint prior;
-    InterlockedAdd(sums[row].incoming.w,1u,prior);
+    InterlockedAdd(sums[slot].incoming.w,1u,prior);
     if(prior>=65535u)return;
     uint3 a=quantizeWorldLight(incoming);
     uint3 b=quantizeWorldLight(unpackRadiance(v.outgoingDirect));
     float y=lightLuma(incoming);
     [unroll] for(uint k=0;k<3;k++) {
-        if(a[k]!=0) InterlockedAdd(sums[row].incoming[k],a[k]);
-        if(b[k]!=0) InterlockedAdd(sums[row].direct[k],b[k]);
+        if(a[k]!=0) InterlockedAdd(sums[slot].incoming[k],a[k]);
+        if(b[k]!=0) InterlockedAdd(sums[slot].direct[k],b[k]);
     }
-    if(y>0) InterlockedAdd(sums[row].direct.w,uint(round(y*y*32.0)));
+    if(y>0) InterlockedAdd(sums[slot].direct.w,uint(round(y*y*32.0)));
 }
 [shader("compute")]
 [numthreads(128,1,1)]
 void cs_resolve(uint3 id:SV_DispatchThreadID) {
-    uint row=id.x;
-    if(row>=WC_CAPACITY)return;
-    RadianceRecord l=lightRecords(pc.cache)[row];
-    WorldSum sum=((WorldSum*)pc.sums)[row];
-    uint count=min(sum.incoming.w,65535u);
-    if(count==0) {
-        if(l.samples!=0)incrementCounter(pc.feedback,FB_WC_ACTIVE);
-        return;
+    if(id.x==0) {
+        uint available=allocator()[0];
+        uint allocated=min(available,allocator()[1]);
+        accumulateCounter(pc.feedback,FB_WC_ACTIVE,WC_CAPACITY-available+allocated);
     }
+    if(id.x>=vertexCount())return;
+    WorldSum sum=observations()[id.x];
+    uint count=min(sum.incoming.w,65535u);
+    if(count==0)return;
+    uint row=claimedRows()[id.x];
+    RadianceRecord l=lightRecords(pc.cache)[row];
     GpuCamera cam=*(GpuCamera*)pc.camera;
     SurfaceRecord s=surfaceRecords(pc.cache)[row];
     float3 incoming=meanWorldLight(sum.incoming.xyz,count);
@@ -149,6 +168,5 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
     l.frame=cam.screen_and_counts.w;
     lightRecords(pc.cache)[row]=l;
     incrementCounter(pc.feedback,FB_CACHE_STORED);
-    incrementCounter(pc.feedback,FB_WC_ACTIVE);
     accumulateCounter(pc.feedback,FB_CACHE_MERGED,count-1u);
 }

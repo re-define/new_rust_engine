@@ -42,10 +42,13 @@ SurfaceRecord moveToLevel(GpuCamera cam,SurfaceRecord s,float3 p,uint level) {
     s.position=offset.x|(offset.y<<8)|(offset.z<<16)|(s.position&0x07000000u)|(level<<27);
     return s;
 }
+int3 surfaceOffset(SurfaceRecord s) {
+    return int3(uint3(s.position,s.position>>8,s.position>>16)&255u);
+}
 float3 recordPosition(GpuCamera cam,SurfaceRecord s) {
     uint level=surfaceLevel(s);
     int3 local=(s.cell<<level)-cam.cacheAnchor*32;
-    float3 fraction=float3(uint3(s.position,s.position>>8,s.position>>16)&255u)/255.0;
+    float3 fraction=float3(surfaceOffset(s))/255.0;
     return float3(local)*0.125+fraction*cellWidth(level)-cam.cacheFraction;
 }
 SurfaceRecord makeSurface(GpuCamera cam,float3 p,float3 n,uint revision,float3 diffuse,float3 emission) {
@@ -60,21 +63,27 @@ SurfaceRecord makeSurface(GpuCamera cam,float3 p,float3 n,uint revision,float3 d
 uint surfaceHash(SurfaceRecord s) {
     uint key=asuint(s.cell.x)*73856093u ^ asuint(s.cell.y)*19349663u ^
         asuint(s.cell.z)*83492791u ^ (s.position>>24)*0x9e3779b9u ^ s.revision*0x85ebca6bu;
-    // Partition along the dominant normal to separate nearby parallel
-    // surfaces without fragmenting a large flat wall along its tangent.
-    uint axis=(s.position>>25)&3u;
-    uint layer=((s.position>>(axis*8u))&255u)>>(surfaceLevel(s)>=2?6u:7u);
-    return max(mixBits(key^(layer*0xc2b2ae35u)),1u);
+    // A dominant face can contain many mutually incompatible normals
+    // (foliage, rails, beveled trim). Split the face into coarse sectors,
+    // then project the cell-local offset onto the sector's normal. Parallel
+    // layers get separate keys without splitting a plane along its tangent.
+    int3 bin=int3(round(unpackDirection16(s.normal)*2));
+    int3 delta=surfaceOffset(s)*2-255;
+    int plane=bin.x*delta.x+bin.y*delta.y+bin.z*delta.z;
+    uint sector=asuint(bin.x+8*bin.y+64*bin.z);
+    uint layer=asuint(plane)>>7u;
+    return max(mixBits(key^(sector*0x93719819u)^(layer*0xc2b2ae35u)),1u);
 }
 uint bucketStart(uint hash) { return (hash & (WC_BUCKETS-1u))*WC_WAYS; }
-bool sameSurface(GpuCamera cam,SurfaceRecord a,SurfaceRecord b) {
+bool sameSurface(SurfaceRecord a,SurfaceRecord b) {
     uint level=surfaceLevel(a);
     if (any(a.cell!=b.cell) || level!=surfaceLevel(b) ||
         a.revision!=b.revision || a.emission!=b.emission) return false;
     float3 n=unpackDirection16(a.normal);
     if (dot(n,unpackDirection16(b.normal))<0.93 ||
         any(abs(unpackRadiance(a.albedo)-unpackRadiance(b.albedo))>0.09))return false;
-    float3 d=recordPosition(cam,a)-recordPosition(cam,b);
+    // Cell equality above lets us compare small integers before scaling.
+    float3 d=float3(surfaceOffset(a)-surfaceOffset(b))*(cellWidth(level)/255.0);
     float w=cellWidth(level);
     return abs(dot(d,n))<min(0.08,0.10*w) && dot(d,d)<w*w;
 }
@@ -97,7 +106,7 @@ bool lookupSurface(GpuCamera cam,uint64_t cache,SurfaceRecord s,float3 p,
     if(row>=WC_CAPACITY)return false;
     SurfaceRecord saved=surfaceRecords(cache)[row];
     RadianceRecord candidate=lightRecords(cache)[row];
-    if(candidate.samples==0 || candidate.lights!=incidentKey(cam,p) || !sameSurface(cam,s,saved)){
+    if(candidate.samples==0 || candidate.lights!=incidentKey(cam,p) || !sameSurface(s,saved)){
         incrementCounter(viewFeedback(cam),FB_WC_REJECTED);
         return false;
     }

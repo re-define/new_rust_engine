@@ -69,11 +69,11 @@ pub mod draw_flags {
         WORLD_LIGHT_TAIL: u32 = 4;
         WORLD_LIGHT_STRIDE: u32 = WORLD_LIGHT_ANCHORS + WORLD_LIGHT_TAIL + 1;
         WORLD_LIGHT_REVISIONS: u32 = 3;
-        WC_BUCKETS: u32 = 131072;
+        WC_BUCKETS: u32 = 262144;
         WC_WAYS: u32 = 4;
-        WC_CAPACITY: u32 = 262144;
+        WC_CAPACITY: u32 = 524288;
         WC_VERTICES: u32 = 3;
-        WC_MAX_AGE: u32 = 32;
+        WC_MAX_AGE: u32 = 64;
         WC_HISTORY: u32 = 16;
         RC_SIDE: u32 = 48;
         RC_LEVELS: u32 = 4;

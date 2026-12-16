@@ -67,8 +67,10 @@ fn prepare(
     if cache.fresh {
         cache.clear(rdg, "InitializeWorldCache");
     }
-    let vertices = env.compute_buffer(rdg, "WorldVertices", u64::from(paths * WC_VERTICES) * 48)?;
-    let sums = env.compute_buffer(rdg, "WorldLightSums", ROWS * 32)?;
+    let count = u64::from(paths * WC_VERTICES);
+    let vertices = env.compute_buffer(rdg, "WorldVertices", count * 48)?;
+    // Per-vertex sums, a row-to-vertex election table and its sparse inverse.
+    let sums = env.compute_buffer(rdg, "WorldLightSums", count * 32 + ROWS * 4 + count * 4)?;
     let push = WorldUpdate {
         camera: f.camera_buf.device_address,
         cache: cache.address,
@@ -143,8 +145,9 @@ impl RenderSystem for LightingCache {
         if matches!(self, Retire | Trace | Publish) {
             buffers.push((rdg.track_buffer(f.feedback_buf.handle), Both));
         }
-        let rows = [WC_CAPACITY.div_ceil(128), 1, 1];
-        let hits = [(push.paths * WC_VERTICES).div_ceil(64), 1, 1];
+        let count = push.paths * WC_VERTICES;
+        let rows = [WC_CAPACITY.max(count).div_ceil(128), 1, 1];
+        let hits = [count.div_ceil(64), 1, 1];
         let (name, pipeline, groups) = match self {
             Prepare => ("PrepareWorldCache", p.wc_begin, [1, 1, 1]),
             Retire => {
@@ -187,7 +190,11 @@ impl RenderSystem for LightingCache {
                 buffers.push((sums.id, Read));
                 rdg.mark_external_buffer_output(cache.id);
                 bb.insert_custom(LightingCacheFrame { cache });
-                ("PublishWorldCache", p.wc_resolve, rows)
+                (
+                    "PublishWorldCache",
+                    p.wc_resolve,
+                    [count.div_ceil(128), 1, 1],
+                )
             }
         };
         let cmd = DispatchSize::Groups(groups).command(pipeline, &push, ray);

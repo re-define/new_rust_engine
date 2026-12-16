@@ -324,9 +324,9 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
         _,
         reads,
         _,
-        _,
+        full,
         no_data,
-        _,
+        published,
         _,
         active,
         screen,
@@ -380,7 +380,7 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert!(candidates >= adaptive && pixels > gaps);
     assert!(hits > 0 && parents <= hits && hits <= queries);
     assert!(queries <= reads && reads <= 2 * queries);
-    assert!(active >= stored && active <= WC_CAPACITY && no_data == 0);
+    assert!(published <= stored && stored <= active && active <= WC_CAPACITY && no_data == 0);
     assert!(
         marked >= ready && ready > 0 && traced <= marked && traced <= RC_BUDGET && cold <= traced
     );
@@ -391,7 +391,7 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert!(stalls == 0 && live >= ready && live <= RC_PAGES);
     assert!(stats.probe_recovery.iter().sum::<u32>() <= gaps);
     assert!(far > 0);
-    assert!(stats.radiance_merged > 0 && stored + stats.radiance_merged <= offers);
+    assert!(stats.radiance_merged > 0 && stored + stats.radiance_merged + full <= offers);
     assert!(
         main > 0 && offers >= main && stored > 0 && stored < offers,
         "{counts:?}"

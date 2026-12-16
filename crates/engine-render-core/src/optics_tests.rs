@@ -32,7 +32,7 @@ fn optical_shader_contracts() -> Result<()> {
     let heap = BindlessHeap::new(device.clone())?;
     let mut pool = PipelinePool::new(device.clone(), heap.pipeline_layout);
     let cs = pool.compute(&code)?;
-    const TESTS: usize = 134 + 30;
+    const TESTS: usize = 139 + 30;
     let output = GpuBuffer::new(
         device.clone(),
         MemoryClass::Readback,

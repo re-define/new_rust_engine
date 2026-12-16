@@ -839,6 +839,7 @@ fn changing_direct_sampling_preserves_probe_and_cache_history_until_a_cut() -> R
     let mut cut = None;
     let mut checked = 0;
     let mut cleared = false;
+    let mut prior_rows = None;
     for i in 0..42 {
         let mut input = FrameInput::WARMUP;
         if (22..32).contains(&i) {
@@ -861,10 +862,22 @@ fn changing_direct_sampling_preserves_probe_and_cache_history_until_a_cut() -> R
         let Some(frame) = stats.feedback_frame_id else {
             continue;
         };
+        // Every successful reservation contributes a measurement. Many
+        // observers may merge into one row, but a row is published only once.
+        let [_, _, _, offers, stored, _] = stats.radiance;
+        let [_, _, _, _, _, _, full, no_data, new, retired, active, ..] = stats.world_cache;
+        assert!(new <= stored && stored <= active, "frame {frame}");
+        assert!(stored + stats.radiance_merged + full + no_data <= offers);
+        if let Some((last, rows)) = prior_rows
+            && last + 1 == frame
+            && Some(frame) != cut
+        {
+            assert_eq!(rows + new, active + retired, "row accounting at {frame}");
+        }
+        prior_rows = Some((frame, active));
+        // Same-frame publications may already be hit on a camera cut.
         let support = [
-            // Same-frame publications may already be hit on a camera cut.
-            // Active minus newly allocated counts surviving surface records.
-            stats.world_cache[10].saturating_sub(stats.world_cache[8]),
+            active - new,
             stats.directional[1],
             stats.probe_directions[1],
         ];
