@@ -90,6 +90,10 @@ flowchart TD
 
 常规模式下 `PhysicsSimulation` 节点计时覆盖提交动作。后台求解可以同挂点、迁移、提取重叠。若求解太慢，游戏线程下一次在 `PhysicsReceive` 才出现等待。调试单步在提交节点内等待并重新发布结果。详见[移动时读取的查询与帧末结果](animation-physics-sync.md#用同一个实体逐项对照)。分析时同时读 `Physics solve (async)`、`Query sync (GT)` 和 `Physics receive`。
 
+## 显示端的可选重建
+
+场景定义视点、内容和时间。应用负责选择后端，运行时协商输入尺寸，Render ECS 根据有效模式提取引导图，RHI 负责外部录制和队列同步。世界系统与光照缓存不引用厂商 SDK。输入和显示尺寸不同的视图只在渲染快照中改变相机副本。详细交接见[图像重建](reconstruction.md)和 [NGX 提供者](modules/render-ngx.md)。
+
 ## 帧时间与模拟步
 
 [统一引擎时钟](engine-time.md)由运行时持有。每帧提交一份 `FrameInput`，帧号、逻辑时间和 60 Hz 固定步计划一起进入 `FrameTime`。每帧都规划步号，包括没有注册固定玩法系统的场景。

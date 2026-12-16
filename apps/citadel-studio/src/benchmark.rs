@@ -124,6 +124,7 @@ pub(super) fn run_benchmark(
     let warmup_s = t_warm.elapsed().as_secs_f32();
     // Keep the warm-up frames out of the GPU sample set.
     let first_frame = engine.frame_time().frame_id + 1;
+    let resolved_before = engine.reconstruction.evaluations();
     let mut report = options
         .profile
         .as_deref()
@@ -494,6 +495,23 @@ pub(super) fn run_benchmark(
     engine.flush_gpu()?;
 
     let wall_s = t0.elapsed().as_secs_f64();
+    let resolve = &engine.reconstruction;
+    if let Some(name) = resolve.name() {
+        let evaluations = resolve.evaluations() - resolved_before;
+        println!(
+            "Reconstruction  {name} {:?} {}x{} -> {}x{} | evaluations={evaluations}/{frames} | failed={}",
+            resolve.request.quality,
+            resolve.input[0],
+            resolve.input[1],
+            resolve.output[0],
+            resolve.output[1],
+            resolve.failed()
+        );
+        anyhow::ensure!(
+            !resolve.failed() && evaluations == u64::from(frames),
+            "incomplete reconstruction during benchmark"
+        );
+    }
     let last = engine.render_thread.latest_metrics();
     record_render(last, frames - 1)?;
     let last_stream = &last.gpu_stream;

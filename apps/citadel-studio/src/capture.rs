@@ -31,6 +31,7 @@ fn settle_view(
     readback: bool,
 ) -> Result<(u32, bool, engine_runtime::FrameOutcome)> {
     const MIN: u32 = 40;
+    let period = engine.reconstruction.jitter_phases().max(1);
     crate::camera::prime_view(&mut engine.world, scene.camera(), view, size)?;
     let mut quiet = 0;
     for frame in 1..=MAX_WARMUP {
@@ -48,8 +49,8 @@ fn settle_view(
             &cel,
             jitter(frame - 1, size[0], size[1]),
         );
-        let candidate =
-            frame == MAX_WARMUP || (frame >= MIN && frame % 8 == 0 && quiet + 1 >= QUIET);
+        let candidate = frame == MAX_WARMUP
+            || (frame >= MIN && frame.is_multiple_of(period) && quiet + 1 >= QUIET);
         let out = engine.step_frame(camera, input, readback && candidate, None, cel.phase)?;
         let idle = settled(&out.metrics.gpu_stream);
         quiet = if idle { quiet + 1 } else { 0 };
@@ -131,22 +132,29 @@ pub(super) fn run_flicker_audit(
     engine.synchronous_streaming = true;
     clock.cycle_seconds = 323.0;
 
-    // Match the first shot without advancing the simulation. The first
-    // control measures sampling noise alone, the second adds camera jitter.
+    // Keep the original no-jitter and cold-jitter controls comparable with
+    // earlier captures. Also measure a history that was *already* jittered.
+    enum Sampling {
+        Fixed,
+        Cold,
+        Steady,
+    }
     let controls = clock
         .audit_shots
         .first()
         .into_iter()
         .flat_map(|&(_, progress, _)| {
             [
-                ("held_no_jitter", progress, false, true, false),
-                ("held_jitter", progress, false, true, true),
+                ("held_no_jitter", progress, false, true, Sampling::Fixed),
+                ("held_jitter", progress, false, true, Sampling::Cold),
+                ("steady_jitter", progress, false, true, Sampling::Steady),
+                ("steady_motion", progress, false, false, Sampling::Steady),
             ]
         });
-    for (label, progress, moving_sun, held, add_jitter) in clock
+    for (label, progress, moving_sun, held, sampling) in clock
         .audit_shots
         .iter()
-        .map(|&(name, t, moving)| (name, t, moving, false, true))
+        .map(|&(name, t, moving)| (name, t, moving, false, Sampling::Cold))
         .chain(controls)
     {
         let input = if held {
@@ -157,7 +165,12 @@ pub(super) fn run_flicker_audit(
         engine.day_cycle_enabled = moving_sun;
         let (eye, target) = scene.sample_camera(progress);
         crate::camera::prime_view(&mut engine.world, scene.camera(), (eye, target), run.size)?;
-        for warm in 0..if held { 32 } else { 8 } {
+        let warmup = if held || matches!(sampling, Sampling::Steady) {
+            32
+        } else {
+            8
+        };
+        for warm in 0..warmup {
             let input = if warm == 0 {
                 input.with_camera_cut()
             } else {
@@ -175,7 +188,11 @@ pub(super) fn run_flicker_audit(
                 [width, height],
                 [width, height],
                 &cel,
-                [0.0, 0.0],
+                if matches!(sampling, Sampling::Steady) {
+                    jitter(warm, width, height)
+                } else {
+                    [0.; 2]
+                },
             );
             let _ = engine.step_frame(cam, input, false, None, cel.phase)?;
         }
@@ -188,7 +205,7 @@ pub(super) fn run_flicker_audit(
                 engine.day_cycle_enabled,
                 input,
             );
-            let offset = if add_jitter {
+            let offset = if !matches!(sampling, Sampling::Fixed) {
                 jitter(f, width, height)
             } else {
                 [0.; 2]

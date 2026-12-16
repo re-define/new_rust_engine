@@ -1,10 +1,5 @@
-//! Modular Post-Processing Stage (`RenderSystem`, aligned to official UE 5.7 `PostProcessing.cpp` order):
-//! 1. **Ping-Pong Catmull-Rom TAA** in UE 5.7 Perceptual GCS (`c/(c+0.17)`) with **Analytic Sky Camera-Rotation Motion Vectors**
-//!    & **Thin-Geometry Stationary History Relaxation** -> writes temporally stable Post-TAA HDR (`taa_history_next`)!
-//! 2. **64-Bin Log-Luminance Histogram Auto-Exposure** (`auto_exposure.slang` on Post-TAA HDR -> zero micro-exposure flicker!)
-//! 3. **6-Level Dual-Kawase / Karis-Average HDR Bloom Pyramid** (`bloom_pass.slang` on Post-TAA HDR -> zero window/glint bloom pulse!)
-//! 4. **Post-TAA Contrast Adaptive Sharpening (CAS) + Bloom Composite + ACES Filmic** -> sRGB LDR!
-
+//! HDR reconstruction, exposure metering, bloom, and final display mapping.
+mod reconstruct;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -12,6 +7,7 @@ use engine_render_core::{
     RenderBlackboard, RenderContext, RenderSystem,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
+pub use reconstruct::ReconstructionGuides;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -84,7 +80,7 @@ const MIPS: [&[&str]; MAX_BLOOM_MIPS] = [
 
 #[derive(Clone, Copy)]
 pub enum PostStage {
-    Taa,
+    Reconstruct,
     Histogram,
     Adapt,
     BloomDown(usize),
@@ -97,14 +93,19 @@ pub enum PostStage {
 pub fn add_post_systems(g: &mut RenderSystemGraph) {
     use PostStage::*;
     g.add(
-        S::new("TaaResolve")
-            .reads(&["Hdr", "MotionVectors", "PreviousTaa"])
-            .writes(&["TaaHistory"]),
-        Taa,
+        S::new("ImageReconstruction")
+            .reads(&[
+                "Hdr",
+                "MotionVectors",
+                "PreviousResolvedHdr",
+                "ReconstructionInputs",
+            ])
+            .writes(&["ResolvedHdr"]),
+        Reconstruct,
     );
     g.add(
         S::new("ExposureHistogram")
-            .reads(&["TaaHistory"])
+            .reads(&["ResolvedHdr"])
             .writes(&["Histogram"]),
         Histogram,
     );
@@ -115,7 +116,9 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
         Adapt,
     );
     g.add(
-        S::new(DOWN_NAMES[0]).reads(&["TaaHistory"]).writes(MIPS[0]),
+        S::new(DOWN_NAMES[0])
+            .reads(&["ResolvedHdr"])
+            .writes(MIPS[0]),
         BloomDown(0),
     );
     for lvl in 1..MAX_BLOOM_MIPS {
@@ -136,7 +139,7 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
     }
     g.add(
         S::new("Tonemap")
-            .reads(&["TaaHistory", "Bloom0", "Exposure"])
+            .reads(&["ResolvedHdr", "Bloom0", "Exposure"])
             .writes(&["Ldr"]),
         Tonemap,
     );
@@ -187,14 +190,14 @@ impl RenderSystem for PostStage {
         } else {
             0
         };
-        let w = env.gpu_scene.targets.width;
-        let h = env.gpu_scene.targets.height;
+        let output = env.gpu_scene.targets.display_extent();
+        let (w, h) = (output.width, output.height);
 
         use PostStage::*;
         let post_taa_hdr_slot = rdg.image_info(hist_next).sampled_slot;
         match *self {
-            Taa => {
-                let taa_pc = PostPush {
+            Reconstruct => {
+                let mut taa_pc = PostPush {
                     camera_bda: cam_bda,
                     exposure_bda: exp_bda,
                     hdr_slot: rdg.image_info(hdr_id).sampled_slot,
@@ -208,6 +211,10 @@ impl RenderSystem for PostStage {
                     enable_taa: if env.config.enable_taa { 1 } else { 0 },
                     _pad0: 0,
                 };
+                if reconstruct::external_or_scaled(env) {
+                    taa_pc.enable_taa = 2;
+                    return reconstruct::resolve(env, rdg, bb, taa_pc);
+                }
                 rdg.add_image_system(
                     "TaaResolvePass",
                     vec![
@@ -381,7 +388,11 @@ impl RenderSystem for PostStage {
                     out_ldr_slot: rdg.image_info(ldr_id).storage_slot,
                     width: w,
                     height: h,
-                    enable_taa: if env.config.enable_taa { 1 } else { 0 },
+                    enable_taa: if reconstruct::external_or_scaled(env) {
+                        2
+                    } else {
+                        env.config.enable_taa.into()
+                    },
                     _pad0: 0,
                 };
                 rdg.add_system(

@@ -72,7 +72,9 @@ flowchart TD
 | `--rays` | `auto`、`mega`、`screen` | GI、反射与透射使用的表面查询能力。与阴影独立。 |
 | `--reflections` | `hybrid`、`screen`、`off` | 反射用屏幕起步、按预算补硬件查询，或只用屏幕，或保留预过滤环境。 |
 | `--transmission` | `hybrid`、`screen`、`off` | 透射使用几何出口、单层近似或只留前表面。 |
-| `--denoise` | `temporal`、`off` | 控制阴影、随机直接光、间接漫反射和反射的重建。与 TAA 分开。 |
+| `--denoise` | `temporal`、`off`、`rr` | 引擎分路重建、对照旁路或单次联合光线重建。RR 保留稀疏 GI 积分。 |
+| `--aa` | `taa`、`dlaa`、`dlss` | 原生 TAA、原生分辨率抗锯齿或较低分辨率输入。 |
+| `--dlss-quality` | `quality`、`balanced`、`performance`、`ultra-performance` | 选择超分质量档。见[图像重建](reconstruction.md)。 |
 | `--radiance-cache` | `auto`、`world`、`off` | 默认启用表面缓存，硬件路径再启用方向缓存。`world` 只开表面缓存。`off` 保留屏幕和真实交点求值。 |
 | `--ray-wind` | `near`、`static` | 近处更新风动射线几何，或全部用静态姿态。 |
 | `--exposure` | `auto`、`fixed <档数>`、`physical <光圈> <秒> <ISO>` | 固定模式 +1 档把显示映射前的线性值翻倍。 |
@@ -81,13 +83,15 @@ flowchart TD
 | `--particles` | `off`、`fireflies`、`snow` | 可按需启用萤火虫或降雪，参与 HDR 后处理。 |
 | `--pcg` | `off`、`scatter`、`grid` | 选择 GPU 世界空间点分布。关闭时粒子使用邻近发射器。潮汐港建筑和树木的放置来自 Blender 清单。 |
 
+默认构建无 SDK 依赖。[启动示例](reconstruction.md#在-windows-上复现)包含可选构建步骤。启用 RR 但不指定超分时保持原生尺寸。每帧只调用一个最终重建后端。
+
 ### 光照估计
 
 [直接光](../shaders/lighting_direct.slang)使用 16×10×24 的视锥灯表，最多提交 2048 盏灯。全局光独立处理，局部光按可见性预算选择。每个 8×8 像素块保留已测和可见灯的位图，当前像素用[材质响应和四路抽样](direct-lighting.md)挑选局部灯，再做当帧可见性测试。`--direct clustered` 提供同一灯表上的逐灯参照。次级交点另用 4 m 世界光网格。详细路径见[光照模块](modules/render-lighting.md)。
 
 [屏幕探针](../shaders/gi_placement.slang)检查基础网格四角能否覆盖接收面，在局部缺口补点并去重。[GI 追踪](../shaders/gi.slang)优先采用当前屏幕的可信着色。近段真实交点可查 [World Cache](../shaders/world_cache.slang)，不满足几何与光照校验时直接着色。八角有效且近段无遮挡时，[Radiance Cache](../shaders/radiance_cache.slang)才为剩余射线提供方向光照。详见[三层查询、更新预算、失效规则与测试](world-cache.md)。
 
-[混合反射](../shaders/reflections.slang)按置信度替换同一表面的镜面天空项。黑色命中仍可遮住天空。[透射](../shaders/transmission.slang)从反射后的结果读取前景，按 IOR、厚度、法线和吸收计算背景。玻璃之后才合成大气、粒子和 TAA。纯屏幕追踪只能使用当前可见信息，无法恢复完全隐藏的内容。算法属于工程内独立实现。
+[混合反射](../shaders/reflections.slang)按置信度替换同一表面的镜面天空项。黑色命中仍可遮住天空。[透射](../shaders/transmission.slang)从反射后的结果读取前景，按 IOR、厚度、法线和吸收计算背景。玻璃之后才合成大气与粒子，再执行图像重建。纯屏幕追踪只能使用当前可见信息，无法恢复完全隐藏的内容。算法属于工程内独立实现。
 
 ### GI 降噪与运动向量
 
@@ -124,7 +128,7 @@ flowchart TD
 | 反射和透射 | `ReflectionTrace`、`TemporalReflections`、`ReflectionComposite`、`Transmission`，后两者交换已有全尺寸目标 |
 | 大气 | `Atmosphere` 合成天空和远景，云场、体积雾注入与积分只在启用后运行 |
 | 特效 | `WorldScatter` 发布点集，`ParticleClear`、`ParticleSplat`、`ParticleComposite` 经 `ParticleEnergy` 传递屏幕能量 |
-| 后处理 | `TaaResolve`、曝光直方图、曝光适应、Bloom 各级下采样和上采样、`Tonemap` 按实际目标尺寸运行 |
+| 后处理 | `ReconstructionGuides` 按需提取材质与运动，`ImageReconstruction` 选择当前视图的实现，曝光、Bloom、`Tonemap` 使用输出尺寸 |
 
 [点生成与粒子](../crates/render-effects/src/particles.rs) 用 `PcgPoints` 交换世界坐标和种子，每点 16 字节。默认覆盖相机附近 13³ 个边长 4 米的单元。点由单元坐标确定，移动相机时重叠单元保持稳定。替换点源时在粒子系统前写同类型数据。粒子按时间解析求值，经可见性缓冲做深度测试，定点原子累加后写回 HDR。没有消费者的点生成会被裁剪。场景内地形散布可单独实现 [PointPattern](../crates/engine-procgen/src/biome.rs)。
 
@@ -212,5 +216,7 @@ Import-Csv target/measurements/isolated.csv |
 ## 定位闪烁
 
 - 先固定场景、镜头、尺寸、人数和光照，运行 `--flicker-audit <目录>`。查看 `frame8_*`、`frame9_*` 和 `heatmap_*`。连续两次亮度变化方向相反时，取两次变化绝对值的较小值，再对每个像素取时间峰值。输出统计超过 8/255 和 22/255 的比例。风动、角色运动、光照变化与 TAA 也会贡献这些像素。
+
+  `held_no_jitter` 冻结模拟和投影抖动，`held_jitter` 在采样开始时打开抖动，`steady_jitter` 从预热开始持续抖动。先分别比较三个条件，再分析运动、遮挡变化与镜面反射。参见[对照方法](reconstruction.md#验证与排查)。
 - 整块内容变化时用 [`--stream-report`](streaming.md#诊断顺序) 区分实体切换、渲染范围、聚合和冷页回退。只有轮廓跳变时查几何请求、父页依赖、Hi-Z 恢复和遮挡结果。表面细节变化时查法线、纹理页反馈冲突和 mip 偏置。
 - 仅投影异常时，联合检查阴影任务重试、丢弃、VSM 请求与脏页更新。缩小 `--shadow-job-limit` 可触发压力路径，测完恢复默认值。

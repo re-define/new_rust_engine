@@ -13,6 +13,7 @@ pub mod lighting_luts;
 pub mod paging;
 pub mod ray_scene;
 pub mod rdg;
+pub mod reconstruction;
 pub mod snapshot;
 pub mod static_scene;
 pub mod streaming;

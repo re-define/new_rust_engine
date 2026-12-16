@@ -104,6 +104,7 @@ pub struct GpuSceneCache {
     pub bindless: Arc<BindlessHeap>,
     pub pipelines: RenderPipelines,
     pub targets: FrameRenderTargets,
+    pub reconstruction: crate::reconstruction::Reconstruction,
     meshes: HashMap<(AssetId, bool, bool), GpuMeshBuffers>,
     /// Persistent `GpuOnly` Mesh Table (`GpuMeshTableEntry[MAX_MESHES]`) replacing 3×8B BDAs per instance!
     pub mesh_table_buf: GpuBuffer,
@@ -127,6 +128,7 @@ pub struct GpuSceneCache {
     last_cam_world_pos: glam::DVec3,
     last_view_direction: glam::Vec3,
     last_frame_index: u64,
+    pub reset_reconstruction: bool,
     previous_view: Option<systems::ViewKey>,
     key_history: light_history::KeyHistory,
     previous_jitter: [f32; 2],
@@ -235,8 +237,7 @@ impl GpuSceneCache {
         device: Arc<VulkanDevice>,
         bindless: Arc<BindlessHeap>,
         deletions: Arc<DeferredDeletionQueue>,
-        width: u32,
-        height: u32,
+        reconstruction: crate::reconstruction::Reconstruction,
         dag_cache_dir: Option<PathBuf>,
         io: &engine_jobs::io::IoPool,
     ) -> Result<Self> {
@@ -244,7 +245,7 @@ impl GpuSceneCache {
             let _scope = device.trace.startup().span("Startup", "RenderPipelines");
             RenderPipelines::new(Arc::clone(&device), &bindless)?
         };
-        let targets = FrameRenderTargets::new(Arc::clone(&device), &bindless, width, height)?;
+        let targets = FrameRenderTargets::new(Arc::clone(&device), &bindless, &reconstruction)?;
         let vtex_cache_dir = dag_cache_dir
             .as_ref()
             .and_then(|d| d.parent().map(|p| p.join("baked_vtex")));
@@ -515,6 +516,7 @@ impl GpuSceneCache {
             bindless,
             pipelines,
             targets,
+            reconstruction,
             meshes: HashMap::new(),
             mesh_table_buf,
             free_mesh_indices: Vec::new(),
@@ -532,6 +534,7 @@ impl GpuSceneCache {
             last_cam_world_pos: glam::DVec3::ZERO,
             last_view_direction: glam::Vec3::ZERO,
             last_frame_index: 0,
+            reset_reconstruction: true,
             previous_view: None,
             key_history: Default::default(),
             previous_jitter: [0.; 2],

@@ -110,8 +110,21 @@ pub fn default_render_systems() -> RenderSystemGraph {
         render_effects::Transmission,
     );
     graph.add(
+        S::new("ReconstructionGuides")
+            .reads(&[
+                "View",
+                "Visibility",
+                "GBuffer",
+                "MotionVectors",
+                "Materials",
+                "SpecularSignal",
+            ])
+            .writes(&["ReconstructionInputs"]),
+        render_post::ReconstructionGuides,
+    );
+    graph.add(
         S::new("Atmosphere")
-            .after(&["Transmission"])
+            .after(&["Transmission", "ReconstructionGuides"])
             .reads(&[
                 "View",
                 "CloudDensity",
@@ -775,7 +788,12 @@ mod tests {
                 "TemporalDirect",
                 "GiTrace",
             ],
-            ["DirectLighting", "Atmosphere", "TaaResolve", "FrameOutput"],
+            [
+                "DirectLighting",
+                "Atmosphere",
+                "ImageReconstruction",
+                "FrameOutput",
+            ],
             [
                 "ReflectionComposite",
                 "Transmission",
@@ -818,12 +836,17 @@ mod tests {
                 "WorldScatter",
                 "ParticleSplat",
                 "ParticleComposite",
-                "TaaResolve",
+                "ImageReconstruction",
             ],
-            ["FogInject", "FogIntegrate", "Atmosphere", "TaaResolve"],
+            [
+                "FogInject",
+                "FogIntegrate",
+                "Atmosphere",
+                "ImageReconstruction",
+            ],
             ["CloudField", "SkyView", "SkyIrradiance", "DirectLighting"],
             [
-                "TaaResolve",
+                "ImageReconstruction",
                 "ExposureHistogram",
                 "ExposureAdapt",
                 "Tonemap",

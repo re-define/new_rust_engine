@@ -28,6 +28,46 @@ fn test_time(frame_id: u64) -> engine_core::time::FrameTime {
     }
 }
 
+#[test]
+fn projection_sampling_respects_fixed_views_and_phase_boundaries() {
+    use crate::reconstruction::{Reconstruction, jitter};
+    let mut cam = test_camera();
+    let size = [cam.width, cam.height];
+    cam.jitter_ndc = [0.00003, -0.0001];
+    let original = cam.jitter_ndc;
+    let native = Reconstruction::native(size);
+    native.prepare_camera(&mut cam, 21);
+    assert_eq!(cam.jitter_ndc, original);
+    assert_eq!(native.jitter_phases(), 8);
+    assert_eq!(jitter(21, size, 0), [0.; 2]);
+    for phases in [8, 17, 32] {
+        assert_ne!(jitter(1, size, phases), jitter(2, size, phases));
+        assert_eq!(
+            jitter(1, size, phases),
+            jitter(1 + u64::from(phases), size, phases)
+        );
+    }
+}
+
+#[test]
+fn provider_jitter_matches_projected_vertex_in_input_pixels() {
+    let mut camera = test_camera();
+    [camera.width, camera.height] = [643, 362];
+    for i in 0..32 {
+        camera.jitter_ndc = crate::reconstruction::jitter(i, [camera.width, camera.height], 32);
+        let projected = glam::Vec2::from_array(camera.projected_jitter_pixels());
+        let p = glam::Vec3::new(0.8, -2., -5.);
+        let before = camera.proj_matrix_unjittered().project_point3(p);
+        let after = camera.proj_matrix_reverse_z().project_point3(p);
+        let actual = (after - before).truncate() * glam::Vec2::new(643., 362.) * 0.5;
+        assert!(
+            projected.abs_diff_eq(actual, 0.0001),
+            "{projected} vs {actual}"
+        );
+        assert!(projected.abs().max_element() <= 0.5);
+    }
+}
+
 fn test_camera() -> CameraSnapshot {
     CameraSnapshot {
         world_pos: DVec3::ZERO,

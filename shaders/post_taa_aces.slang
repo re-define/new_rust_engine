@@ -78,6 +78,13 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= pc.width || tid.y >= pc.height) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
 
+    // An external evaluation can fail after the graph has already been
+    // recorded. Always cover the entire display, including upscaled edges.
+    if(pc.enable_taa==2u){
+        float2 uv=(float2(tid.xy)+0.5)/float2(pc.width,pc.height);
+        gStorageImages[pc.out_history_slot][tid.xy]=gTextures[pc.hdr_slot].SampleLevel(gSamplers[3],uv,0);
+        return;
+    }
     float4 curSample = gTextures[pc.hdr_slot].Load(int3(tid.xy, 0));
     float3 curHdr = max(curSample.rgb, 0.0);
     bool isSky = curSample.a < 0.5;
@@ -197,7 +204,7 @@ void cs_tonemap(uint3 tid : SV_DispatchThreadID) {
 
     // True Post-TAA Contrast Adaptive Sharpening (reads `taa_history_next` neighbors — ZERO raw-jitter reinjection!)
     float3 sharpHdr = resolvedHdr;
-    if (!isSky) {
+    if (!isSky && pc.enable_taa!=2u) {
         int2 maxPx = int2(pc.width - 1, pc.height - 1);
         float3 nN = max(gTextures[pc.hdr_slot].Load(int3(clamp(int2(tid.xy) + int2(0, -1), int2(0, 0), maxPx), 0)).rgb, 0.0);
         float3 nS = max(gTextures[pc.hdr_slot].Load(int3(clamp(int2(tid.xy) + int2(0,  1), int2(0, 0), maxPx), 0)).rgb, 0.0);

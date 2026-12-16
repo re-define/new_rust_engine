@@ -175,7 +175,7 @@ impl RenderSystem for DirectLighting {
             buffers.push((new.id, RdgBufferUsage::ComputeStorageReadWrite));
             rdg.mark_external_buffer_output(new.id);
             guide[1] = new.address;
-            if env.config.options.denoise != engine_render_core::DenoiseMode::Off {
+            if env.config.denoiser() != engine_render_core::DenoiseMode::Off {
                 let samples =
                     env.compute_buffer(rdg, "StochasticDirect", u64::from(w) * u64::from(h) * 4)?;
                 buffers.push((samples.id, RdgBufferUsage::ComputeStorageWrite));

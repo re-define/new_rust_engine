@@ -21,6 +21,9 @@ use engine_physics::{
     PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsThread,
     QueryView, RapierBackend,
 };
+use engine_render_core::reconstruction::{
+    Reconstruction, ReconstructionFactory, ReconstructionMode,
+};
 use engine_render_core::{
     CameraSnapshot, RenderConfig,
     snapshot::{ExtractionCache, SkinSlices, SnapshotInput, foliage_wind_variant},
@@ -47,6 +50,7 @@ pub struct EngineConfig {
     pub validation: crate::ResourceValidation,
     pub pipeline: fn() -> engine_render_core::RenderSystemGraph,
     pub render: engine_render_core::RenderOptions,
+    pub reconstruction_factory: Option<ReconstructionFactory>,
     pub width: u32,
     pub height: u32,
     pub worker_threads: usize,
@@ -63,6 +67,7 @@ impl Default for EngineConfig {
             validation: Default::default(),
             pipeline: crate::default_render_systems,
             render: Default::default(),
+            reconstruction_factory: None,
             width: 1280,
             height: 720,
             worker_threads: std::thread::available_parallelism()
@@ -340,6 +345,7 @@ pub struct EngineRuntime {
     pub physics_thread: PhysicsThread,
     pub render_thread: RenderThread,
     pub render_config: RenderConfig,
+    pub reconstruction: Reconstruction,
     /// Optional scene-authored dynamic prop respawn bounds (`None` = no automatic respawn).
     pub respawn_policy: Option<RespawnPolicy>,
     clock: EngineClock,
@@ -381,15 +387,55 @@ pub struct EngineRuntime {
 impl EngineRuntime {
     pub fn new(cfg: EngineConfig, swapchain: Option<VulkanSwapchain>) -> Result<Self> {
         let enable_surface = swapchain.is_some();
-        let device = {
-            let _scope = cfg.trace.startup().span("Startup", "VulkanDevice");
-            VulkanDevice::with_diagnostics(
-                enable_surface,
-                cfg.trace.clone(),
-                cfg.validation.clone(),
-            )?
-        };
-        Self::new_with_device(cfg, device, swapchain)
+        let (device, resolve) = Self::create_device(&cfg, enable_surface)?;
+        Self::new_with_device(cfg, device, swapchain, resolve)
+    }
+
+    fn create_device(
+        cfg: &EngineConfig,
+        surface: bool,
+    ) -> Result<(Arc<VulkanDevice>, Reconstruction)> {
+        let _scope = cfg.trace.startup().span("Startup", "VulkanDevice");
+        let output = [cfg.width.max(16), cfg.height.max(16)];
+        let request = cfg.render.reconstruction;
+        if request.mode != ReconstructionMode::Native {
+            let open = || -> Result<_> {
+                let factory = cfg
+                    .reconstruction_factory
+                    .ok_or_else(|| anyhow::anyhow!("no reconstruction provider installed"))?;
+                let mut provider = factory(request)?;
+                let device = VulkanDevice::with_extensions(
+                    surface,
+                    cfg.trace.clone(),
+                    cfg.validation.clone(),
+                    Some(provider.as_mut()),
+                )?;
+                let resolve =
+                    Reconstruction::initialize(provider, device.clone(), request, output)?;
+                Ok((device, resolve))
+            };
+            match open() {
+                Ok((device, session)) => {
+                    eprintln!(
+                        "[Reconstruction] {} {:?} {}x{} -> {}x{}",
+                        session.name().unwrap(),
+                        request.quality,
+                        session.input[0],
+                        session.input[1],
+                        output[0],
+                        output[1]
+                    );
+                    return Ok((device, session));
+                }
+                Err(e) => eprintln!(
+                    "[Reconstruction] {request:?} unavailable, using native TAA and configured denoisers: {e:#}"
+                ),
+            }
+        }
+        Ok((
+            VulkanDevice::with_diagnostics(surface, cfg.trace.clone(), cfg.validation.clone())?,
+            Reconstruction::native(output),
+        ))
     }
 
     /// Create an interactive `EngineRuntime` bound to a live native `ViewportSurface` (`VulkanSwapchain`).
@@ -398,22 +444,23 @@ impl EngineRuntime {
         window_handle: RawWindowHandle,
         display_handle: RawDisplayHandle,
     ) -> Result<Self> {
-        let device =
-            VulkanDevice::with_diagnostics(true, cfg.trace.clone(), cfg.validation.clone())?;
+        let (device, resolve) = Self::create_device(&cfg, true)?;
         let swapchain = VulkanSwapchain::new(
             Arc::clone(&device),
             window_handle,
             display_handle,
             [cfg.width, cfg.height],
         )?;
-        Self::new_with_device(cfg, device, Some(swapchain))
+        Self::new_with_device(cfg, device, Some(swapchain), resolve)
     }
 
     fn new_with_device(
-        cfg: EngineConfig,
+        mut cfg: EngineConfig,
         device: Arc<VulkanDevice>,
         swapchain: Option<VulkanSwapchain>,
+        reconstruction: Reconstruction,
     ) -> Result<Self> {
+        cfg.render.reconstruction = reconstruction.request;
         let assets = AssetRegistry::new();
         // Dedicated Game WorkerPool & Render WorkerPool eliminate cross-stealing onto Vulkan CommandPools
         // when GT(N+1) UAF evaluation overlaps concurrently with RT(N) Secondary Command Buffer recording!
@@ -444,6 +491,7 @@ impl EngineRuntime {
             &cfg,
             swapchain,
             io.clone(),
+            reconstruction.clone(),
         )?;
 
         let uaf_stack = TraitStack::default();
@@ -459,6 +507,7 @@ impl EngineRuntime {
             render_workers,
             physics_thread,
             render_thread,
+            reconstruction,
             render_config: RenderConfig {
                 options: cfg.render,
                 ..Default::default()

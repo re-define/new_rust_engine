@@ -95,6 +95,8 @@ impl EngineRuntime {
     }
     pub(super) fn extract_render_snapshot(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let mut camera = frame.camera.clone();
+        self.reconstruction
+            .prepare_camera(&mut camera, frame.ctx.time.frame_id);
         if self.use_scene_camera
             && let Some(controls) = self.world.resource::<crate::SceneControls>()
         {

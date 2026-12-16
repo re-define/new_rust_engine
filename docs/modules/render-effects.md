@@ -8,11 +8,19 @@
 
 ## 执行顺序
 
-1. `ReflectionTrace` 先沿屏幕深度追踪，低置信度且高光贡献明显时查询硬件几何。真实命中可以复用屏内辐射、World Cache，或求值实际材质和光源。较粗糙的波瓣在近段无遮挡、八角探针都有效时才插值[远场方向光](../world-cache.md)。`TemporalReflections` 重建后，`ReflectionComposite` 加上置信度乘以命中项和环境镜面项的差值。黑色命中依然能遮挡天空。
+1. `ReflectionTrace` 先沿屏幕深度追踪，低置信度且高光贡献明显时查询硬件几何。真实命中可以复用屏内辐射、World Cache，或求值实际材质和光源。较粗糙的波瓣在近段无遮挡、八角探针都有效时才插值[远场方向光](../world-cache.md)。默认先执行 `TemporalReflections`，启用[联合光线重建](../reconstruction.md)时保留当帧样本和反射距离，交给后续重建。`ReflectionComposite` 加上置信度乘以命中项和环境镜面项的差值。黑色命中依然能遮挡天空。
 2. `Transmission` 检查本帧绑定。对透明 PBR 介质计算菲涅耳、折射和 Beer 吸收。平行薄片使用标注厚度，闭合体追到同实例出口，限定相继三层，最多两次额外内部反射。屏幕模式只读方向和深度吻合的可见背景。细节见[分层透射](../rendering-progress.md)。
 3. `AtmosphereComposite` 按深度合成天空与大气透视。默认 `--clouds clear --fog off`，不生成云场，不执行 `VolumetricFogInjectPass` 或 `VolumetricFogIntegratePass`。使用 `--clouds scene` 或 `--fog scene` 才会请求相应工作。
 4. `PcgGrid` 或 `PcgScatter` 生成 `PcgPoints`。关闭 PCG 时粒子仍可使用邻近发射器。点缓冲与世界分区的实体编号独立。
-5. `ParticleClear` 清理能量缓冲，`ParticleSimulateAndSplat` 写入粒子贡献，`ParticleComposite` 在 TAA 和 Bloom 之前合成。关闭粒子时，没有消费者的点生成可被裁剪。
+5. `ParticleClear` 清理能量缓冲，`ParticleSimulateAndSplat` 写入粒子贡献，`ParticleComposite` 在图像重建和 Bloom 之前合成。关闭粒子时，没有消费者的点生成可被裁剪。
+
+## 湿地面的反射为什么会闪
+
+粗糙表面的反射锥在屏幕上覆盖多个像素。夜市的一条窄灯带比地面亮得多。当投影抖动让五个采样点中的一个刚好扫过灯带时，算术平均会让地面突然变亮。下一帧那个点离开灯带，地面又暗下来。此时反射距离可以完全正确。
+
+[反射锥采样](../../shaders/reflection_filter.slang)继续使用中心和上下左右五个位置。中心基础权重为 2，其他点为 1。每个位置的权重再除以 `1 + 0.25 × 线性亮度`，用加权颜色和除以权重和。RGB 共用一个权重以保留色相。若所有点同色，归一化后颜色不变，即使整面都是高亮霓虹。只有一个极亮点时，它对整个波瓣的影响会减弱。代价是很窄的真实高光也可能变暗。
+
+该处理位于 [screenLight](../../shaders/reflections.slang)，所有重建方案共享。它没有增加取样次数，也不改几何命中、置信度、遮挡和环境镜面项。参见[实测对照](../reconstruction.md#反射闪烁的定位与代价)。
 
 ## 数据依赖
 

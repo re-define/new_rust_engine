@@ -55,8 +55,9 @@ struct MaterialResolvePush {
     out_albedo_u: u32,
     out_normal_u: u32,
     out_motion_u: u32,
+    gradient_scale: [f32; 2],
 }
-const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 32);
+const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 40);
 
 #[derive(Clone, Copy)]
 pub enum MaterialStage {
@@ -269,6 +270,9 @@ impl RenderSystem for MaterialStage {
                 scene.material_reads(rdg, &mut buffers);
                 buffers.push((rdg.track_buffer(t.surface_buf.handle), ComputeStorageWrite));
                 let pc = MaterialResolvePush {
+                    // Use the display pixel footprint for primary shading.
+                    // VT pressure and geometric visibility stay independent.
+                    gradient_scale: scene.reconstruction.gradient_scale(),
                     vis_frame_bda,
                     width,
                     height,

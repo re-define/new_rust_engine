@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>潮汐港 · 图像重建对比</title>
+<style>
+{{review.css}}
+#comparison {max-width:none}
+#comparison video {position:absolute;inset:0;transform-origin:var(--anchor,50% 50%);transform:scale(var(--zoom,1))}
+#comparison:focus-within {outline:2px solid var(--mint)}
+#divider {pointer-events:none}
+#leftName,.a {color:var(--mint)}
+#rightName,.b {color:var(--orange)}
+#timeline {flex:1;min-width:90px;accent-color:var(--mint);cursor:pointer}
+#frames {min-width:85px;text-align:right}
+#stills {justify-content:start;gap:5px;flex-wrap:wrap}
+#stills button {padding:5px 9px;font:13px var(--mono)}
+#stills .eyebrow {margin-right:6px}
+#kind {margin-left:auto;font-size:12px;color:var(--muted)}
+.mode {padding-block:12px;border-bottom:1px solid var(--line)}
+.mode select {color:var(--fg);background:#1b2738;flex:1;min-width:0}
+.mode small, .mode code {font:12px/1.8 var(--mono);color:var(--muted)}
+.mode small {white-space:nowrap}
+.mode code {display:block;margin:5px 0 0 26px}
+#results {display:grid;grid-template-columns:1fr auto auto;gap:4px 18px;align-items:baseline;margin:16px 0}
+#results span {font-size:13px;color:var(--muted)}
+#results b {font:19px var(--mono);text-align:right}
+#note {color:var(--orange)}
+@media(max-width:1070px){
+ aside {display:block} .modes {display:grid;grid-template-columns:1fr 1fr;gap:20px}
+ #results {max-width:450px}
+}
+@media(max-width:700px){
+ .modes {display:block} #kind {display:none} .transport.row {gap:5px}
+ #frames {min-width:64px} #play {min-width:62px} #prev,#next {padding-inline:9px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><circle cx="24" cy="24" r="22" stroke="currentColor" stroke-width="1.5"/><path d="M7 24a17 17 0 0 1 34 0z" fill="currentColor"/><path d="M8 28h32M10 32h28M13 36h22M19 40h10" stroke="currentColor" stroke-width="2"/></svg>
+    <div><strong>潮汐港</strong><div class="eng">AFTERLIGHT</div></div>
+  </div>
+  <div class="equipment">夜市 &nbsp; / &nbsp; 48 NPC &nbsp; · &nbsp; 1920×1080 &nbsp; · &nbsp; 30 FPS</div>
+  <div class="row"><button id="zoom" aria-pressed="false">放大 2×</button><button id="reset">重置</button></div>
+</header>
+<main class="split">
+  <div>
+    <div id="comparison" class="screen">
+      <video playsinline muted preload="metadata" id="videoB" aria-label="右侧录像"></video>
+      <img id="stillB" alt="右侧无损帧">
+      <div id="clip">
+        <video playsinline muted preload="metadata" id="videoA" aria-label="左侧录像"></video>
+        <img id="stillA" alt="左侧无损帧">
+      </div>
+      <span class="label left" id="leftName"></span><span class="label right" id="rightName"></span>
+      <div id="divider"><span>‹ &nbsp; ›</span></div>
+      <input id="slider" aria-label="左右画面的分隔位置" type="range" min="0" max="100" step=".1" value="50">
+    </div>
+    <div class="transport row">
+      <button id="play">播放</button>
+      <button id="prev" aria-label="上一帧">❮</button>
+      <button id="next" aria-label="下一帧">❯</button>
+      <input id="timeline" aria-label="录像帧号" type="range" min="0" max="299" step="1" value="0">
+      <output id="frames"></output>
+    </div>
+    <div class="row" id="stills"><span class="eyebrow">无损帧</span><span id="kind"></span></div>
+    <p id="note" role="status"></p>
+  </div>
+  <aside>
+    <div class="eyebrow">VULKAN &nbsp; / &nbsp; RECONSTRUCTION</div>
+    <h1>图像重建对比</h1>
+    <div class="detail">拖动白线切换左右画面。双击画面可在指定位置放大。检查灯牌细线或路面积水时，选下方无损帧可避开视频压缩。</div>
+    <div class="modes">
+      <div class="mode"><label class="row"><strong class="a">A</strong><select id="a" aria-label="左侧方案"></select><small id="sizeA"></small></label><code id="flagsA"></code></div>
+      <div class="mode"><label class="row"><strong class="b">B</strong><select id="b" aria-label="右侧方案"></select><small id="sizeB"></small></label><code id="flagsB"></code></div>
+    </div>
+    <div id="results">
+      <span>参考实测</span><b class="a">A</b><b class="b">B</b>
+      <span>整帧耗时 · ms</span><b id="msA"></b><b id="msB"></b>
+      <span>强波动像素</span><b id="countA"></b><b id="countB"></b>
+    </div>
+    <div class="detail">RTX 5070 · 驱动 621.47<br>整帧耗时来自 48 人完整巡游的两轮基准。强波动统计取自固定机位、零 NPC、持续抖动并推进场景的 16 帧，阈值为 22/255。两项都在播放前独立测得。</div>
+  </aside>
+</main>
+<script type="application/json" id="data">{{data}}</script>
+<script>{{reconstruction.js}}</script>
+</body>
+</html>

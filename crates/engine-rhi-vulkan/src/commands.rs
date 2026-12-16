@@ -420,7 +420,30 @@ pub struct StagingImageCopyCmd {
     pub regions: Vec<StagingImageRegion>,
 }
 
+/// A provider records compute work on the RHI thread. Implementations may
+/// change bind state, but must restore the declared layouts and cannot submit.
+pub trait ExternalKernel: Send + Sync {
+    /// # Safety
+    /// The graph must keep every declared resource alive in its stated
+    /// layout. The command buffer must be a recording graphics primary.
+    unsafe fn record(&self, cmd: vk::CommandBuffer) -> anyhow::Result<()>;
+}
+
+/// A failed evaluation must still produce a valid image for later passes.
+pub struct ExternalDispatch {
+    pub kernel: Box<dyn ExternalKernel>,
+    pub fallback_pipeline: vk::Pipeline,
+    pub fallback_push: Vec<u8>,
+    pub groups: [u32; 3],
+}
+
 pub enum CompiledPassSubmit {
+    External {
+        name: &'static str,
+        barriers: BarrierPlan,
+        images: Vec<(vk::Image, vk::ImageView, bool)>,
+        dispatch: ExternalDispatch,
+    },
     Acceleration {
         name: &'static str,
         barriers: BarrierPlan,
@@ -546,6 +569,23 @@ impl RhiFramePacket {
             signaled.resize(batch.used_split_events as usize, false);
             for pass in &batch.passes {
                 match pass {
+                    CompiledPassSubmit::External {
+                        name,
+                        images,
+                        dispatch,
+                        ..
+                    } => {
+                        anyhow::ensure!(
+                            batch.queue == RhiQueueKind::Graphics,
+                            "{name} needs a graphics primary command buffer"
+                        );
+                        anyhow::ensure!(
+                            images.iter().any(|(_, _, write)| *write)
+                                && dispatch.fallback_pipeline != vk::Pipeline::null()
+                                && !dispatch.groups.contains(&0),
+                            "{name} needs a declared output and a valid fallback dispatch"
+                        );
+                    }
                     CompiledPassSubmit::SetSplitEvent { event_idx, .. } => {
                         let slot = signaled.get_mut(*event_idx as usize).ok_or_else(|| {
                             anyhow::anyhow!("invalid event {event_idx} in batch {i}")
@@ -620,6 +660,38 @@ mod tests {
             packet.batches[1].wait_batches,
             [(0, vk::PipelineStageFlags2::ALL_COMMANDS)]
         );
+    }
+
+    #[test]
+    fn external_evaluation_requires_a_graphics_primary_and_fallback() {
+        use ash::vk::Handle;
+        struct Kernel;
+        impl ExternalKernel for Kernel {
+            unsafe fn record(&self, _: vk::CommandBuffer) -> anyhow::Result<()> {
+                unreachable!("submission validation must not invoke a provider")
+            }
+        }
+        let mut packet = compute_packet();
+        let pass = |write, groups| CompiledPassSubmit::External {
+            name: "Provider",
+            barriers: BarrierPlan::default(),
+            images: vec![(vk::Image::from_raw(1), vk::ImageView::from_raw(2), write)],
+            dispatch: ExternalDispatch {
+                kernel: Box::new(Kernel),
+                fallback_pipeline: vk::Pipeline::from_raw(3),
+                fallback_push: vec![],
+                groups,
+            },
+        };
+        packet.batches[0].passes.push(pass(true, [1; 3]));
+        assert!(packet.prepare_submission().is_err());
+        packet.batches[0].queue = RhiQueueKind::Graphics;
+        packet.batches[0].passes[0] = pass(false, [1; 3]);
+        assert!(packet.prepare_submission().is_err());
+        packet.batches[0].passes[0] = pass(true, [1, 0, 1]);
+        assert!(packet.prepare_submission().is_err());
+        packet.batches[0].passes[0] = pass(true, [1; 3]);
+        packet.prepare_submission().unwrap();
     }
 
     #[test]

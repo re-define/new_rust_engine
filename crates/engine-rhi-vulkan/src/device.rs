@@ -15,6 +15,45 @@ pub struct QueueFamilyIndices {
     pub has_dedicated_transfer: bool,
 }
 
+/// Optional device bootstrap for external compute providers. The returned
+/// strings are owned by the caller through vkCreateInstance/vkCreateDevice.
+pub trait ExtensionRequest {
+    fn instance_extensions(&mut self) -> Result<Vec<CString>> {
+        Ok(Vec::new())
+    }
+    fn device_extensions(
+        &mut self,
+        _instance: &ash::Instance,
+        _gpu: vk::PhysicalDevice,
+    ) -> Result<Vec<CString>> {
+        Ok(Vec::new())
+    }
+}
+
+fn append_extensions(
+    names: &mut Vec<*const i8>,
+    extra: &[CString],
+    available: &[vk::ExtensionProperties],
+) -> Result<()> {
+    for requested in extra {
+        ensure!(
+            available.iter().any(|v| v
+                .extension_name_as_c_str()
+                .is_ok_and(|s| s == requested.as_c_str())),
+            "Vulkan extension unavailable: {}",
+            requested.to_string_lossy()
+        );
+        // All names come from ash or a CString kept alive through the creation call.
+        if !names
+            .iter()
+            .any(|n| unsafe { CStr::from_ptr(*n) } == requested.as_c_str())
+        {
+            names.push(requested.as_ptr());
+        }
+    }
+    Ok(())
+}
+
 pub struct VulkanDevice {
     pub trace: engine_core::trace::Trace,
     pub validation: crate::ResourceValidation,
@@ -57,6 +96,15 @@ impl VulkanDevice {
         trace: engine_core::trace::Trace,
         validation: crate::ResourceValidation,
     ) -> Result<Arc<Self>> {
+        Self::with_extensions(enable_surface, trace, validation, None)
+    }
+
+    pub fn with_extensions(
+        enable_surface: bool,
+        trace: engine_core::trace::Trace,
+        validation: crate::ResourceValidation,
+        mut request: Option<&mut dyn ExtensionRequest>,
+    ) -> Result<Arc<Self>> {
         // SAFETY: Dynamically loads system Vulkan loader (`vulkan-1.dll` / `libvulkan.so`).
         let entry = unsafe { ash::Entry::load() }.context("load Vulkan loader via ash")?;
 
@@ -76,6 +124,12 @@ impl VulkanDevice {
             instance_exts.push(ash::khr::win32_surface::NAME.as_ptr());
         }
 
+        let extra_instance;
+        if let Some(req) = request.as_deref_mut() {
+            extra_instance = req.instance_extensions()?;
+            let available = unsafe { entry.enumerate_instance_extension_properties(None) }?;
+            append_extensions(&mut instance_exts, &extra_instance, &available)?;
+        }
         let create_info = vk::InstanceCreateInfo::default()
             .application_info(&app_info)
             .enabled_extension_names(&instance_exts);
@@ -263,12 +317,33 @@ impl VulkanDevice {
                 .push_next(&mut ray_query)
                 .push_next(&mut accel);
         }
+        let extra_device;
+        if let Some(req) = request {
+            extra_device =
+                match req
+                    .device_extensions(&instance, physical_device)
+                    .and_then(|names| {
+                        append_extensions(&mut device_exts, &names, &available_exts)?;
+                        Ok(names)
+                    }) {
+                    Ok(names) => names,
+                    Err(err) => {
+                        unsafe { instance.destroy_instance(None) };
+                        return Err(err);
+                    }
+                };
+        } else {
+            extra_device = Vec::new();
+        }
         let dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&device_exts)
             .push_next(&mut features2);
 
-        let device = unsafe { instance.create_device(physical_device, &dev_info, None) }
+        let result = unsafe { instance.create_device(physical_device, &dev_info, None) };
+        drop(extra_device);
+        let device = result
+            .inspect_err(|_| unsafe { instance.destroy_instance(None) })
             .context("create Vulkan 1.3 logical device")?;
         let mesh_shader_fn = if mesh_shader_supported {
             Some(ash::ext::mesh_shader::Device::new(&instance, &device))

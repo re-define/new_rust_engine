@@ -18,6 +18,7 @@ members = [
     "crates/render-denoise",
     "crates/render-effects",
     "crates/render-post",
+    "crates/render-ngx",
     "crates/engine-runtime",
     "crates/engine-ui",
     "scenes/afterlight",

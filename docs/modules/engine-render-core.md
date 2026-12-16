@@ -102,12 +102,18 @@
 
 13 张临时图像分在 4 个堆上。每个堆从偏移 0 开始复用。C 堆里的阴影遮罩、原始 GTAO 和过滤后 GTAO 可以同时存活，后两张图通过 `after` 按各自的对齐要求顺序放置。等这些读写结束后，`ResolvedLighting` 再从 0 开始复用。`TargetHeaps::bind` 从同一组绑定信息生成 `RdgAliasRegion`，区间右端不包含在内。新增目标时检查 `rdg_async_compute_fork_join_and_transient_aliasing`，并在系统图中核对资源最后一次使用、队列汇合和别名屏障。
 
+## 外部图像重建的资源版本
+
+[Reconstruction](../../crates/engine-render-core/src/reconstruction.rs) 保存输入与输出尺寸、活动提供者和共享的失败标记。视图初始化校验尺寸，创建外部命令前检查图像、单层视图、输入输出大小及引导图组合。成功计数表示主命令缓冲区已录制求值，队列完成仍需时间线。
+
+`FrameRenderTargets` 按输入尺寸分配可见性、材质和着色资源，按输出尺寸分配显示历史、Bloom、LDR 和回读。`GuideImages` 在需要时单独创建，方便从 RDG 查询实际图像视图。`ExternalWrite` 在 GENERAL 布局下允许计算存储写和传输清除。系统层的 `ImageReconstruction` 生产 `ResolvedHdr`，GPU 图显示当前执行的具体实现。见[可选图像重建](../reconstruction.md)。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-world](engine-world.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[engine-ui](engine-ui.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[engine-ui](engine-ui.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-ngx](render-ngx.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
 
 [snapshot.rs](../../crates/engine-render-core/src/snapshot.rs) · [snapshot/columns.rs](../../crates/engine-render-core/src/snapshot/columns.rs) · [snapshot/frame_column.rs](../../crates/engine-render-core/src/snapshot/frame_column.rs) · [snapshot/extract.rs](../../crates/engine-render-core/src/snapshot/extract.rs) · [snapshot/extract/bindings.rs](../../crates/engine-render-core/src/snapshot/extract/bindings.rs) · [snapshot/extract/geometry.rs](../../crates/engine-render-core/src/snapshot/extract/geometry.rs) · [systems.rs](../../crates/engine-render-core/src/systems.rs) · [context.rs](../../crates/engine-render-core/src/context.rs) · [blackboard.rs](../../crates/engine-render-core/src/blackboard.rs) · [gpu_scene/systems.rs](../../crates/engine-render-core/src/gpu_scene/systems.rs) · [gpu_scene/instances.rs](../../crates/engine-render-core/src/gpu_scene/instances.rs) · [gpu_scene/surfaces.rs](../../crates/engine-render-core/src/gpu_scene/surfaces.rs) · [rdg.rs](../../crates/engine-render-core/src/rdg.rs) · [rdg/plan.rs](../../crates/engine-render-core/src/rdg/plan.rs) · [rdg/batches.rs](../../crates/engine-render-core/src/rdg/batches.rs) · [rdg/lower.rs](../../crates/engine-render-core/src/rdg/lower.rs) · [rdg/capture.rs](../../crates/engine-render-core/src/rdg/capture.rs) · [paging.rs](../../crates/engine-render-core/src/paging.rs) · [geometry_streaming.rs](../../crates/engine-render-core/src/geometry_streaming.rs) · [virtual_texture.rs](../../crates/engine-render-core/src/virtual_texture.rs) · [ray_scene.rs](../../crates/engine-render-core/src/ray_scene.rs) · [cluster_templates.rs](../../crates/engine-render-core/src/cluster_templates.rs) · [layout.rs](../../crates/engine-render-core/src/layout.rs)
 

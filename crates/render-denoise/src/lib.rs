@@ -58,7 +58,7 @@ impl RenderSystem for RelaxAtrousDenoiser {
             out_resolved_slot: rdg.image_info(out_id).storage_slot,
             width: w,
             height: h,
-            mode: env.config.options.denoise as u32,
+            mode: env.config.denoiser() as u32,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
         };
 

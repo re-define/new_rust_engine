@@ -18,6 +18,12 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 `EngineRuntime` 持有 [Trace、异步 IO 和资源校验](../infrastructure.md) 的会话。场景通过 `SceneBuilder::publish_cells` 批量发布，使用打包目录时跳过这次内存发布。帧内并行任务、IO 工单、物理批次、渲染回复与提交记录都使用同一帧号，异步物理另带固定步号。
 
+## 启动时协商重建视图
+
+[EngineRuntime::create_device](../../crates/engine-runtime/src/runtime.rs) 为交互与离屏复用同一入口。只有请求了外部重建才调用应用注入的 `reconstruction_factory`，随后发现可选扩展、选择设备并查询输入尺寸。任何一步失败都会记录原因，再按原生输出尺寸构建设备和视图。普通 TAA 启动不创建 SDK 会话。
+
+[快照提取](../../crates/engine-runtime/src/runtime/frame.rs) 只调整渲染相机副本的内部分辨率和抖动。流送视野、物理步长、上一显示姿态和输出窗口保持自身语义。RHI 在录制后端时可以异步上报错误。[系统图入口](../../crates/engine-render-core/src/systems.rs) 在每帧开始复制一次有效选项，各系统读取同一个决定。参见[联合重建](../reconstruction.md)。
+
 ## 角色和自定义系统
 
 `NpcAgent` 用于装配。控制器、移动和动画实例留在 World 组件页，运行时另行维护角色活动集合。`AgentSets` 根据休眠格子、策略游标和物理活动通知构造本帧工作表。活动角色按槽位排序后从相应的列借用组件，低频行为只读移动状态。恢复时清理上一段显示插值，骨骼体随所属角色启停。

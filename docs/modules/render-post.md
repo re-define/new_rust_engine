@@ -1,14 +1,14 @@
-# render-post · 时间抗锯齿、曝光与输出映射
+# render-post · 图像重建、曝光与输出映射
 
 [运行手册索引](../modules.md) · [包清单](../../crates/render-post/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
 
 ## 输入与输出
 
-`add_post_systems` 登记多项 `PostStage`，分别接收 HDR、运动向量、前后两份 TAA 历史、曝光状态和 Bloom 金字塔。输出供交换链或离屏回读使用的 LDR 图像。
+`add_post_systems` 登记重建、计量、Bloom 和映射阶段。`ImageReconstruction` 从输入尺寸的 HDR 与运动向量产生输出尺寸的 `ResolvedHdr`。原生路径沿用两张 TAA 历史，外部后端在自己的会话中保存历史，只写本帧的解析目标。最终 LDR 供交换链或离屏回读使用。
 
 ## 执行顺序
 
-1. `TaaResolvePass` 按运动向量和抖动关系重投影历史，生成当前解析结果和下一帧历史。发生摄像机跳变或历史尺寸变化时检查历史有效标记。
+1. 在大气复用基色内存前，[ReconstructionGuides](../../crates/render-post/src/reconstruct.rs) 按需提取反向深度与屏幕速度，联合光线重建再提取四张引导图。合成 HDR 后，原生 `TaaResolvePass` 按速度与抖动重投影。选用外部提供者时同一位置只执行一次外部求值。两条路径都接收历史重置。
 2. 自动模式才运行 `AutoExposureHistogramPass` 和 `AutoExposureAdaptPass`。计量时忽略非有限值和近黑，按真实时间适应。切镜、跳帧或手动恢复到自动时，过期计量不会参与混合。
 3. Bloom 先预过滤再逐级降采样，然后逆序上采样合并。使用已分配的真实 mip 数量，最多六层。相邻层的读写依赖按子资源描述。
 4. `CasBloomAcesTonemapPass` 合成锐化、Bloom 与色调映射，写出最终图像。离屏编码器使用输出像素，视频帧率决定每帧累计的游戏时间，编码耗时不影响步数。曝光适应用帧时间，零游戏时间不推进适应。
@@ -16,6 +16,8 @@
 ## 图与尺寸
 
 `BloomPrefilterDownMip0` 与每一级 `BloomDownMipN`、`BloomUpMipN` 都是独立可替换系统。逻辑图保留最大层级，`is_enabled` 按实际纹理尺寸过滤。具体 GPU 工作只声明所读写的 mip。`Tonemap` 负责 `Ldr` 契约，图校验要求存在生产者，录制结束还要检查该帧的 LDR 目标确有写入。
+
+主视图按协商的输入尺寸构建，历史、计量、Bloom、显示和回读按输出尺寸构建。外部路径跳过内置二次锐化。求值出错时，当前命令缓冲区补写空间解析。后续帧恢复内置降噪，等尺寸视图恢复 TAA，已缩小的视图继续空间放大，直至重建视图。详见[引导图和故障处理](../reconstruction.md)。
 
 ## 相机约定
 

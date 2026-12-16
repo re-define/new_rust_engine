@@ -350,6 +350,12 @@ impl ResourceFrame {
             for pass in &batch.passes {
                 use CompiledPassSubmit::*;
                 match pass {
+                    External { name, images, .. } => {
+                        for &(image, view, write) in images {
+                            self.image(image, site(name), write)?;
+                            self.touch(Key::View(view.as_raw()), site(name), write)?;
+                        }
+                    }
                     Acceleration { name, build, .. } => build.validate(self, site(name))?,
                     GraphicsSecondary { rendering, .. } => {
                         for a in rendering

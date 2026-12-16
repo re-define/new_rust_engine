@@ -34,6 +34,7 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 | 完整巡游 | [默认 100 秒](../scenes/afterlight/scene.json) | 48 名机器人，固定夜景 |
 | 枫树、柳枝、荷花和亭子 | [canopy · 22 秒](../scenes/afterlight/cameras/canopy.json) | `--hour 11.65`，分别观察叶片、倒影和树下投影 |
 | Pico 脚步与跟拍 | [courier · 7 秒](../scenes/afterlight/cameras/courier.json) | `--npcs 48`，开启和关闭 TAA 各看一次 |
+| 诊所门面、霓虹和湿地反射 | [market · 10 秒](../scenes/afterlight/cameras/market.json) | 固定 EV 0、48 名机器人，[同镜头比较五种重建方式](reconstruction.md#并排回放) |
 | 连续多次越区与回程 | [cross-city · 90 秒](../scenes/afterlight/cameras/cross-city.json) | 打包目录，`--npcs 1150`，非阻塞基准 |
 
 ```powershell

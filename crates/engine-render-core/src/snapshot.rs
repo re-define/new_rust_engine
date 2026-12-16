@@ -363,6 +363,15 @@ impl CameraSnapshot {
         m
     }
 
+    /// Displacement of a projected vertex in input pixels, with Y down.
+    /// The added projection term is divided by clip.w = -view.z.
+    pub fn projected_jitter_pixels(&self) -> [f32; 2] {
+        [
+            -self.jitter_ndc[0] * self.width as f32 * 0.5,
+            -self.jitter_ndc[1] * self.height as f32 * 0.5,
+        ]
+    }
+
     /// Extract 5 normalized infinite Reverse-Z camera frustum planes `(L, R, B, T, Near)` in
     /// camera-relative world space for GPU-driven Compute Frustum Culling (`cull_frustum.slang`).
     pub fn frustum_planes(&self) -> [[f32; 4]; 6] {

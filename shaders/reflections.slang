@@ -14,6 +14,7 @@ import common;
 #include "secondary_radiance.slang"
 #include "world_cache.slang"
 #include "radiance_cache.slang"
+#include "reflection_filter.slang"
 
 struct ReflectionPush {
     uint64_t camera, visibility, environment, signal;
@@ -96,8 +97,8 @@ float3 radiance(float2 uv) {
 float3 screenLight(float2 uv,float cone) {
     float2 dx = float2(cone / pc.width,0);
     float2 dy = float2(0,cone / pc.height);
-    return (radiance(uv)*2 + radiance(uv-dx) + radiance(uv+dx)
-                         + radiance(uv-dy) + radiance(uv+dy)) / 6.0;
+    return reflectionCone(radiance(uv), radiance(uv-dx), radiance(uv+dx),
+                          radiance(uv-dy), radiance(uv+dy));
 }
 
 struct SpecularHit {

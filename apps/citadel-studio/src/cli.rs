@@ -13,7 +13,8 @@ pub(super) const HELP: &str =
   [--clouds scene|clear|overcast] [--fog scene|off]
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|world|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
+  [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -87,8 +88,21 @@ fn value<T: FromStr>(args: &mut impl Iterator<Item = String>, flag: &str) -> Res
         .map_err(|_| anyhow::anyhow!("invalid value for {flag}: {raw}"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AntiAliasing {
+    Taa,
+    Dlaa,
+    Dlss,
+}
+
 impl Options {
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        use engine_render_core::reconstruction::{
+            ReconstructionMode as Resolve, ReconstructionQuality as Quality,
+        };
+        let mut aa = None;
+        let mut scaling = None;
+        let mut rr = false;
         let mut mode = None;
         let mut opts = Self {
             mode: Mode::Interactive,
@@ -233,13 +247,37 @@ impl Options {
                                 _ => bail!("--ray-wind expects near|static"),
                             }
                         }
+                        "--aa" => {
+                            aa = Some(match value::<String>(&mut args, &flag)?.as_str() {
+                                "taa" => AntiAliasing::Taa,
+                                "dlaa" => AntiAliasing::Dlaa,
+                                "dlss" => AntiAliasing::Dlss,
+                                _ => bail!("--aa expects taa|dlaa|dlss"),
+                            });
+                        }
+                        "--dlss-quality" => {
+                            scaling = Some(match value::<String>(&mut args, &flag)?.as_str() {
+                                "quality" => Quality::Quality,
+                                "balanced" => Quality::Balanced,
+                                "performance" => Quality::Performance,
+                                "ultra-performance" => Quality::UltraPerformance,
+                                _ => bail!(
+                                    "--dlss-quality expects quality|balanced|performance|ultra-performance"
+                                ),
+                            })
+                        }
                         "--denoise" => {
                             use engine_render_core::DenoiseMode;
+                            rr = false;
                             opts.render.denoise = match value::<String>(&mut args, &flag)?.as_str()
                             {
                                 "temporal" => DenoiseMode::RelaxAtrous,
                                 "off" => DenoiseMode::Off,
-                                _ => bail!("--denoise expects temporal|off"),
+                                "rr" => {
+                                    rr = true;
+                                    DenoiseMode::RelaxAtrous
+                                }
+                                _ => bail!("--denoise expects temporal|off|rr"),
                             }
                         }
                         "--radiance-cache" => {
@@ -478,6 +516,28 @@ impl Options {
                 "invalid video duration"
             );
         }
+        ensure!(
+            !(aa == Some(AntiAliasing::Taa) && (rr || scaling.is_some())),
+            "explicit TAA cannot be combined with ray reconstruction or DLSS quality"
+        );
+        ensure!(
+            !(aa == Some(AntiAliasing::Dlaa) && scaling.is_some()),
+            "DLAA uses native resolution, omit --dlss-quality"
+        );
+        let r = &mut opts.render.reconstruction;
+        let upscale = aa == Some(AntiAliasing::Dlss) || scaling.is_some();
+        r.quality = if upscale {
+            scaling.unwrap_or(Quality::Quality)
+        } else {
+            Quality::Native
+        };
+        r.mode = if rr {
+            Resolve::RayReconstruction
+        } else if upscale || aa == Some(AntiAliasing::Dlaa) {
+            Resolve::SuperResolution
+        } else {
+            Resolve::Native
+        };
         Ok(opts)
     }
 }
@@ -513,6 +573,12 @@ mod tests {
             "--particles dust",
             "--shadows mega --benchmark 1 --shadow-job-limit 1",
             "--gi invalid",
+            "--aa unknown",
+            "--aa taa --denoise rr",
+            "--dlss-quality quality --aa taa",
+            "--aa dlaa --dlss-quality quality",
+            "--dlss-quality native",
+            "--denoise unknown",
             "--exposure fixed NaN",
             "--exposure fixed 1000",
             "--exposure physical 2 0 200",
@@ -572,6 +638,46 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn reconstruction_options_are_order_independent() -> Result<()> {
+        use engine_render_core::reconstruction::{
+            ReconstructionMode::*, ReconstructionQuality as Q, ReconstructionRequest,
+        };
+        for (flags, mode, quality) in [
+            ("", Native, Q::Native),
+            ("--aa taa", Native, Q::Native),
+            ("--aa dlaa", SuperResolution, Q::Native),
+            ("--aa dlss", SuperResolution, Q::Quality),
+            ("--dlss-quality balanced", SuperResolution, Q::Balanced),
+            (
+                "--aa dlss --dlss-quality performance",
+                SuperResolution,
+                Q::Performance,
+            ),
+            ("--denoise rr", RayReconstruction, Q::Native),
+            ("--denoise rr --aa dlaa", RayReconstruction, Q::Native),
+            ("--aa dlss --denoise rr", RayReconstruction, Q::Quality),
+            (
+                "--denoise rr --dlss-quality ultra-performance --aa dlss",
+                RayReconstruction,
+                Q::UltraPerformance,
+            ),
+            (
+                "--denoise rr --denoise temporal --aa dlss",
+                SuperResolution,
+                Q::Quality,
+            ),
+        ] {
+            let opts = parse(flags)?;
+            assert_eq!(
+                opts.render.reconstruction,
+                ReconstructionRequest { mode, quality },
+                "{flags}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn selects_backends_independently() -> Result<()> {
         let defaults = parse("")?.render;
         assert_eq!(defaults.direct, DirectMode::Mega);
@@ -615,6 +721,7 @@ mod tests {
                 local_shadows: LocalShadows::Auto,
                 direct: DirectMode::Clustered,
                 light_guide: Default::default(),
+                reconstruction: Default::default(),
                 indirect: IndirectMode::Ibl,
                 pcg: PcgMode::Off,
                 particles: ParticleMode::Snow,

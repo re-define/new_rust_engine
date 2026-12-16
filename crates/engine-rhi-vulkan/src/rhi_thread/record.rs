@@ -49,6 +49,37 @@ pub(super) fn record_pass(
                 }
             };
         match pass {
+            CompiledPassSubmit::External {
+                name,
+                barriers,
+                dispatch,
+                ..
+            } => {
+                sync(barriers, BarrierOp::Pipeline);
+                if let Err(err) = dispatch.kernel.record(cmd) {
+                    eprintln!("[RHI] {name} evaluation failed, using spatial resolve: {err:#}");
+                    // A failed provider may already have touched its output.
+                    let dependency = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(
+                            vk::AccessFlags2::SHADER_STORAGE_WRITE
+                                | vk::AccessFlags2::SHADER_SAMPLED_READ,
+                        )];
+                    vk.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().memory_barriers(&dependency),
+                    );
+                    bind_compute(
+                        &BarrierPlan::default(),
+                        dispatch.fallback_pipeline,
+                        &dispatch.fallback_push,
+                    );
+                    let [x, y, z] = dispatch.groups;
+                    vk.cmd_dispatch(cmd, x, y, z);
+                }
+            }
             CompiledPassSubmit::Acceleration {
                 barriers, build, ..
             } => {

@@ -429,6 +429,19 @@ impl GpuSystemGraph {
 
                 // 5C. Emit CompiledPassSubmit
                 let compiled = match pass.kind {
+                    GpuCommand::External(dispatch) => CompiledPassSubmit::External {
+                        name: pass.name,
+                        barriers,
+                        dispatch,
+                        images: pass
+                            .image_accesses
+                            .iter()
+                            .map(|a| {
+                                let image = self.images[a.id.0 as usize].res;
+                                (image.image, image.view, a.usage.is_write())
+                            })
+                            .collect(),
+                    },
                     GpuCommand::Acceleration(build) => CompiledPassSubmit::Acceleration {
                         name: pass.name,
                         barriers,

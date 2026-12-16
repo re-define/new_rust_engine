@@ -46,6 +46,14 @@
 
 [命令录制](../../crates/engine-rhi-vulkan/src/rhi_thread/record.rs)处理一个编译后的 Pass，共用同一套屏障转换处理直接屏障、设置事件和等待事件。[RHI 线程](../../crates/engine-rhi-vulkan/src/rhi_thread.rs)负责批次、时间线与提交。排查跨队列等待时先看批次计划，排查单个 Pass 内的访问冲突时再看录制代码。
 
+## 录制外部计算
+
+[ExtensionRequest](../../crates/engine-rhi-vulkan/src/device.rs) 在实例和逻辑设备创建前提供扩展名。RHI 检查必需项、去重并保留名称的所有权。没有提供者时沿用原初始化路径。
+
+[ExternalDispatch](../../crates/engine-rhi-vulkan/src/commands.rs) 带录制对象和一个可重写整个输出的备用计算管线。图中的图像、队列、屏障和时间戳仍归引擎管理。提交前检查队列、声明的写目标、备用管线和分派范围。RHI 在 Graphics 主命令缓冲区先录制依赖，再执行提供者，后续计算重新绑定自己的管线与描述符。若提供者返回错误，先等待它可能写入的内容，再用备用计算覆盖整张输出。每个外部调用只有一个 `External` 计时区间，无法据此拆出第三方内部各次 dispatch 的时间。示例见 [NGX](render-ngx.md)。
+
+`RhiStats::present_source` 只在交换链接受提交时记录本次复制的源尺寸。离屏模式、跳过获取或提交失败时为空。开启超分后应等于显示图像尺寸。可用 [Win32 交换链测试](../../apps/citadel-studio/src/capture/tests/optics/reconstruction/present.rs)同时覆盖异步呈现和带回读呈现。
+
 ## 可选的生命周期检查
 
 [资源账本](../../crates/engine-rhi-vulkan/src/validation.rs)区分 Vulkan 句柄与资源代次，记录分配、视图、绑定槽、加速结构与父资源。图编译验证访问声明和跨队列等待，RHI 在预留时间线前检查句柄、读写范围、间接命令及图像复制，执行前再检查有效性。推迟释放时跟踪最后使用与销毁时间。`--resource-report` 在释放拥有者后导出，检查 `faults`、`live` 及 `destroyed`。动态生成的地址不能完全靠 CPU 证明，仍需 Vulkan 同步验证。
@@ -57,7 +65,7 @@
 | 方向 | 工作区包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md) |
-| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
+| 上层使用者 | [citadel-studio](citadel-studio.md)（仅测试）、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-ngx](render-ngx.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
 
 [device.rs](../../crates/engine-rhi-vulkan/src/device.rs) · [resources.rs](../../crates/engine-rhi-vulkan/src/resources.rs) · [commands.rs](../../crates/engine-rhi-vulkan/src/commands.rs) · [batch_pool.rs](../../crates/engine-rhi-vulkan/src/batch_pool.rs) · [rhi_thread.rs](../../crates/engine-rhi-vulkan/src/rhi_thread.rs) · [profiler.rs](../../crates/engine-rhi-vulkan/src/profiler.rs) · [mega.rs](../../crates/engine-rhi-vulkan/src/mega.rs) · [swapchain.rs](../../crates/engine-rhi-vulkan/src/swapchain.rs)
 

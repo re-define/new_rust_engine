@@ -28,7 +28,7 @@ pub use commands::{
     RhiFramePacket, RhiQueueKind, RhiSubmitBatch, SecondaryRecorder, StagingCopyCmd,
     StagingImageCopyCmd, StagingImageRegion, WorkerCommandPools,
 };
-pub use device::{MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice};
+pub use device::{ExtensionRequest, MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice};
 pub use gpu_allocator::MemoryLocation;
 pub use memory::{
     DeviceMemoryBudget, GpuAllocationReport, GpuMemoryBlock, GpuMemoryChunk, GpuMemoryStats,

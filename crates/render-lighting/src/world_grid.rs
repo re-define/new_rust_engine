@@ -11,7 +11,7 @@ impl RenderSystem for WorldLightGrid {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.gpu_scene.rays.surface() != 0
             || env.config.options.indirect == engine_render_core::IndirectMode::Gi12
-            || env.config.options.denoise != engine_render_core::DenoiseMode::Off
+            || env.config.denoiser() != engine_render_core::DenoiseMode::Off
             || crate::light_guide::wants_world_guide(env)
     }
     fn record(

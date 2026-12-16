@@ -1,6 +1,6 @@
 # New Rust Engine
 
-Rust 2024 与 Vulkan 1.3 实时引擎，包含 21 个工作区包。入口是 [Citadel Studio](apps/citadel-studio/src/main.rs)。当前场景 **Afterlight · 潮汐港** 由 Blender 建模，引擎导入、烘焙、流送和渲染。
+Rust 2024 与 Vulkan 1.3 实时引擎，包含 22 个工作区包。入口是 [Citadel Studio](apps/citadel-studio/src/main.rs)。当前场景 **Afterlight · 潮汐港** 由 Blender 建模，引擎导入、烘焙、流送和渲染。
 
 ![潮汐港街景，Vulkan 离屏实拍](captures/afterlight/market.png)
 
@@ -22,10 +22,11 @@ Rust 2024 与 Vulkan 1.3 实时引擎，包含 21 个工作区包。入口是 [C
 | 角色落地和受击何时进入动画，查询延迟多大 | [动画和物理同步](docs/animation-physics-sync.md) · [平台](docs/animation-physics-sync.md#实验平台从脚下移开)和[受击](docs/animation-physics-sync.md#实验持续接触会不会重复触发受击)实验 · [虚幻源码对照](docs/animation-physics-sync.md#虚幻引擎如何处理同一个问题) |
 | 评估 ECS 架构和时间管理 | [学习路线与 ECS 评审](docs/ecs-review.md) · [统一引擎时钟](docs/engine-time.md) · [复测与数据](docs/measurements/README.md) |
 | 创建单人场景并追踪运行结果 | [从一份新清单追踪角色](docs/scenes.md#从一份新清单追踪角色) |
-| 找到某个模块的职责、接口、源码和测试 | [21 个包的运行手册](docs/modules.md) |
+| 找到某个模块的职责、接口、源码和测试 | [22 个包的运行手册](docs/modules.md) |
 | 排查角色、分区、画面问题或队列耗时 | [开发与故障排查](docs/operations.md) |
 | 看当前场景的剔除、流送与 GPU 成本 | [Afterlight 实测与复现](docs/afterlight.md) |
 | 从几何交点追到反射、全局光照和曝光 | [P0–P7 设计计划](docs/rendering-roadmap.md) · [实现、实测和限制](docs/rendering-progress.md) |
+| 比较 TAA、DLAA、DLSS 和光线重建 | [接入方法、信号和实测](docs/reconstruction.md) · [可替换提供者](docs/modules/render-ngx.md) |
 
 ## 在 Windows 上运行
 
@@ -88,6 +89,8 @@ Invoke-Item .\target\graphs\systems.html
 & $studio --scene afterlight --shadows vsm --direct clustered --gi ibl --particles off --pcg off
 & $studio --scene afterlight --pcg grid --particles snow --benchmark 120 --gpu-profile target/snow.csv
 ```
+
+默认构建使用原生 TAA。可选的 [DLSS 与光线重建](docs/reconstruction.md) 通过独立提供者接入。安装 SDK 后用 `cargo build --release --locked -p citadel-studio --features dlss` 编译，再选 `--aa dlaa`、`--aa dlss` 或 `--aa dlss --denoise rr`。原生分辨率 RR 只需 `--denoise rr`。未接入帧生成。
 
 ## 常用命令
 

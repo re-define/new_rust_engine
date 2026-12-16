@@ -865,6 +865,8 @@ mod tests {
                     "src/test_ray.slang",
                     "-profile",
                     "spirv_1_6",
+                    "-capability",
+                    "spvRayQueryKHR",
                     "-target",
                     "spirv",
                     "-entry",

@@ -76,6 +76,7 @@ impl RenderThread {
         cfg: &crate::EngineConfig,
         swapchain: Option<VulkanSwapchain>,
         io: engine_jobs::io::IoPool,
+        reconstruction: engine_render_core::reconstruction::Reconstruction,
     ) -> Result<Self> {
         let (width, height) = (cfg.width, cfg.height);
         let make_pipeline = cfg.pipeline;
@@ -110,8 +111,7 @@ impl RenderThread {
                         Arc::clone(&device),
                         Arc::clone(&bindless),
                         Arc::clone(&deletions),
-                        width,
-                        height,
+                        reconstruction,
                         dag_cache_dir,
                         &io,
                     )?;
@@ -393,8 +393,8 @@ fn execute_render_frame(
             rdg: rdg_report,
             gpu_stream: transfer.stats,
             gpu_memory: *gpu_scene.memory_stats(),
-            width: gpu_scene.targets.width,
-            height: gpu_scene.targets.height,
+            width: gpu_scene.targets.display_extent().width,
+            height: gpu_scene.targets.display_extent().height,
             skeletal_foliage_entities: gpu_scene.active_skeletal_foliage_count,
         },
         rgba,

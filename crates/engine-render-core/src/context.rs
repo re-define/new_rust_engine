@@ -132,6 +132,7 @@ pub struct RenderOptions {
     pub local_shadows: LocalShadows,
     pub direct: DirectMode,
     pub light_guide: LightGuideMode,
+    pub reconstruction: crate::reconstruction::ReconstructionRequest,
     pub indirect: IndirectMode,
     pub reflections: SurfaceMode,
     pub transmission: SurfaceMode,
@@ -203,6 +204,23 @@ pub struct RenderConfig {
 }
 
 impl RenderConfig {
+    /// Reconstruct the sparse irradiance field before composing it into HDR.
+    /// Probe noise has an 8x8 footprint, unlike per-pixel ray samples.
+    pub fn integrate_probes(&self) -> bool {
+        self.options.denoise != DenoiseMode::Off
+    }
+
+    /// A joint provider replaces the per-pixel direct, shadow, reflection
+    /// and final image denoisers. Probe integration remains independent.
+    pub fn denoiser(&self) -> DenoiseMode {
+        if self.options.reconstruction.mode
+            == crate::reconstruction::ReconstructionMode::RayReconstruction
+        {
+            DenoiseMode::Off
+        } else {
+            self.options.denoise
+        }
+    }
     pub fn uses_world_cache(&self) -> bool {
         self.options.indirect == IndirectMode::Gi12
             && self.options.radiance_cache != RadianceMode::Off

@@ -39,6 +39,8 @@ pub enum RdgUsage {
     ShaderSampledRead,
     ComputeStorageWrite,
     ComputeStorageReadWrite,
+    /// Providers can clear or copy the output before compute evaluation.
+    ExternalWrite,
     TransferSrc,
 }
 
@@ -88,6 +90,11 @@ impl RdgUsage {
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
                 vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             ),
+            Self::ExternalWrite => (
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER,
+                vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+            ),
             Self::TransferSrc => (
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 vk::PipelineStageFlags2::TRANSFER,
@@ -99,7 +106,10 @@ impl RdgUsage {
     pub fn is_write(self) -> bool {
         matches!(
             self,
-            Self::DepthAttachmentWrite | Self::ComputeStorageWrite | Self::ComputeStorageReadWrite
+            Self::DepthAttachmentWrite
+                | Self::ComputeStorageWrite
+                | Self::ComputeStorageReadWrite
+                | Self::ExternalWrite
         )
     }
 }
@@ -290,6 +300,9 @@ impl RdgAliasRegion {
 }
 
 pub enum GpuCommand {
+    /// Opaque vendor work, always on a graphics primary. Inputs and outputs
+    /// participate in normal scheduling, layout transitions, and validation.
+    External(engine_rhi_vulkan::commands::ExternalDispatch),
     Acceleration(engine_rhi_vulkan::mega::AccelerationBuild),
     /// A compute dispatch reading the acceleration structures built on graphics.
     RayQuery {

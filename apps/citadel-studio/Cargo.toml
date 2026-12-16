@@ -3,7 +3,11 @@ name = "citadel-studio"
 version.workspace = true
 edition.workspace = true
 
+[features]
+dlss = ["render-ngx/sdk"]
+
 [dependencies]
+render-ngx = { path = "../../crates/render-ngx" }
 anyhow.workspace = true
 crossbeam-channel.workspace = true
 engine-assets.workspace = true
@@ -22,5 +26,9 @@ scene-afterlight = { path = "../../scenes/afterlight" }
 serde_json.workspace = true
 
 [dev-dependencies]
+engine-rhi-vulkan.workspace = true
 tempfile = "3"
 engine-mover.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys.workspace = true

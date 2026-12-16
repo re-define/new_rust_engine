@@ -735,6 +735,7 @@ dependencies = [
  "engine-core",
  "engine-mover",
  "engine-render-core",
+ "engine-rhi-vulkan",
  "engine-runtime",
  "engine-uaf",
  "engine-ui",
@@ -744,9 +745,11 @@ dependencies = [
  "mp4",
  "openh264",
  "raw-window-handle",
+ "render-ngx",
  "scene-afterlight",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4245,6 +4248,17 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-assets",
+ "engine-render-core",
+ "engine-rhi-vulkan",
+]
+
+[[package]]
+name = "render-ngx"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "cc",
  "engine-render-core",
  "engine-rhi-vulkan",
 ]

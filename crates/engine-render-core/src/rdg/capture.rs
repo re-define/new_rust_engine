@@ -53,6 +53,7 @@ impl GpuSystemGraph {
 impl GpuSystem {
     fn describe(&self, images: &[ImageStateTrack], capture: &Capture, skipped: bool) -> GraphNode {
         let op = match self.kind {
+            GpuCommand::External(_) => "External",
             GpuCommand::Acceleration(_) => "Acceleration",
             GpuCommand::RayQuery { .. } => "RayQuery",
             GpuCommand::RayQueryIndirect { .. } => "RayQueryIndirect",

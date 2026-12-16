@@ -37,11 +37,15 @@
 
 [场景解析](../../apps/citadel-studio/src/packages.rs)接受场景目录名、路径或清单文件。排查同名场景时传明确路径。`--assets` 影响源资源和 `baked_dag` 缓存根目录。要分清是否读取了外部实体描述和是否命中了几何缓存，这两者可以独立变化。
 
+## 选择图像重建后端
+
+[命令行](../../apps/citadel-studio/src/cli.rs) 将 `--aa`、`--denoise`、`--dlss-quality` 解析为通用模式和质量等级。[装配](../../apps/citadel-studio/src/packages.rs) 注入后端工厂。`--system-graphs` 在 `metadata.reconstruction` 保存实际输入与输出尺寸、提供者和计数。`--benchmark` 排除预热后检查每帧是否完成录制。`--flicker-audit` 提供固定、刚开始抖动和持续抖动三种控制条件。见[构建与实测](../reconstruction.md)。
+
 ## 调用关系与源码
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-ui](engine-ui.md)、[engine-world](engine-world.md)、[scene-afterlight](scene-afterlight.md)、[engine-mover](engine-mover.md)（仅测试） |
+| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-ui](engine-ui.md)、[engine-world](engine-world.md)、[render-ngx](render-ngx.md)、[scene-afterlight](scene-afterlight.md)、[engine-mover](engine-mover.md)（仅测试）、[engine-rhi-vulkan](engine-rhi-vulkan.md)（仅测试） |
 | 上层使用者 | 无工作区上层使用者 |
 
 [main.rs](../../apps/citadel-studio/src/main.rs) · [cli.rs](../../apps/citadel-studio/src/cli.rs) · [packages.rs](../../apps/citadel-studio/src/packages.rs) · [interactive.rs](../../apps/citadel-studio/src/interactive.rs) · [graphs.rs](../../apps/citadel-studio/src/graphs.rs) · [graphs.html](../../apps/citadel-studio/src/graphs.html) · [benchmark.rs](../../apps/citadel-studio/src/benchmark.rs) · [gpu_report.rs](../../apps/citadel-studio/src/gpu_report.rs) · [capture.rs](../../apps/citadel-studio/src/capture.rs) · [capture/tests.rs](../../apps/citadel-studio/src/capture/tests.rs) · [camera.rs](../../apps/citadel-studio/src/camera.rs) · [video.rs](../../apps/citadel-studio/src/video.rs) · [bake.rs](../../apps/citadel-studio/src/bake.rs)

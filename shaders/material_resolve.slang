@@ -13,6 +13,7 @@ struct MaterialResolvePush {
     uint out_albedo_u;
     uint out_normal_u;
     uint out_motion_u;
+    float2 gradientScale;
 };
 
 [[vk::push_constant]] ConstantBuffer<MaterialResolvePush> pc;
@@ -366,7 +367,11 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         finishSurface(s,saturate(((GpuWorldSurfaceParams*)vf.world_surface_bda)->weather_and_globals.x));
         if (s.anisotropy!=0) s.tangent=uvTangent(s.n,ddx_wp,ddy_wp,ddx_uv,ddy_uv);
     } else {
-        evaluateSurface<SHADING_BIN>(cam,vf,mat,SHADING_BIN,-world_pos,ddx_wp,ddy_wp,ddx_uv,ddy_uv,
+        // Adjust only texture derivatives. Preserve the true coverage,
+        // geometric normal variance and independent secondary-ray cones.
+        float2 scale=pc.gradientScale;
+        evaluateSurface<SHADING_BIN>(cam,vf,mat,SHADING_BIN,-world_pos,
+            ddx_wp*scale.x,ddy_wp*scale.y,ddx_uv*scale.x,ddy_uv*scale.y,
             px,is_voxel_brick,vox_ao,vox_cls,pal_albedo,pal_rm,s);
     }
     float3 albedo = s.shading == SHADING_EMITTER ? s.emission : s.base;

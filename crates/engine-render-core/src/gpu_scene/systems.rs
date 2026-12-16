@@ -586,7 +586,8 @@ impl GpuSceneCache {
         self.last_view_direction = direction;
         self.last_cam_world_pos = cam_wp;
         self.last_frame_index = snapshot.time.frame_id;
-        let mut camera_flags = if camera_cut || pipeline_changed {
+        self.reset_reconstruction = camera_cut || pipeline_changed;
+        let mut camera_flags = if self.reset_reconstruction {
             CAMERA_FLAG_RESET_HISTORY
         } else {
             0
@@ -654,7 +655,7 @@ impl GpuSceneCache {
                 cam.jitter_ndc[0],
                 cam.jitter_ndc[1],
                 config.taa_blend,
-                config.options.denoise as u32 as f32,
+                config.denoiser() as u32 as f32,
             ],
             scene_origin_delta: [
                 scene_origin_delta.x,

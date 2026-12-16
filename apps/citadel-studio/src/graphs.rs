@@ -73,6 +73,13 @@ pub(super) fn run(
     let metadata = json!({
         "scene":scene.label(),"frame_index":frame.frame_index,
         "device": engine.render_thread.device_name,"viewport":run.size,"npcs":engine.agent_ids().len(),
+        "reconstruction": {
+            "provider":engine.reconstruction.name().unwrap_or("Native"),
+            "quality":format!("{:?}", engine.reconstruction.request.quality),
+            "input":engine.reconstruction.input,"output":engine.reconstruction.output,
+            "jitter_phases":engine.reconstruction.jitter_phases(),
+            "failed":engine.reconstruction.failed(),"evaluations":engine.reconstruction.evaluations()
+        },
         "entities":engine.world.last_streaming_stats.total_entities,
         "time":{"game_end_s":out.time.game_end_s, "steps":out.time.steps.count,
             "last_step":out.time.steps.last_step,"alpha":out.time.steps.alpha,

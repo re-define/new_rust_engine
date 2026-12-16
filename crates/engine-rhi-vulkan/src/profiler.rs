@@ -23,6 +23,7 @@ pub enum GpuPassKind {
     Acceleration,
     Draw,
     Dispatch,
+    External,
     Indirect,
     Readback,
     Copy,
@@ -41,6 +42,7 @@ impl GpuPassKind {
             Self::Acceleration
                 | Self::Draw
                 | Self::Dispatch
+                | Self::External
                 | Self::Indirect
                 | Self::Readback
                 | Self::Copy
@@ -159,6 +161,7 @@ impl CompiledPassSubmit {
         match self {
             Self::Acceleration { name, .. } => ((*name).into(), GpuPassKind::Acceleration),
             Self::GraphicsSecondary { name, .. } => (name.clone(), GpuPassKind::Draw),
+            Self::External { name, .. } => ((*name).into(), GpuPassKind::External),
             Self::ComputeDispatch { name, .. } => ((*name).into(), GpuPassKind::Dispatch),
             Self::ComputeDispatchIndirect { name, .. } => ((*name).into(), GpuPassKind::Indirect),
             Self::CopyImageToBuffer { name, .. } => ((*name).into(), GpuPassKind::Readback),

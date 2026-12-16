@@ -11,6 +11,8 @@ import common;
 #include "probe_support.slang"
 #include "radiance_cache.slang"
 #include "world_guide.slang"
+#include "reconstruction_guides.slang"
+#include "reflection_filter.slang"
 struct TestPush { uint64_t output; };
 [[vk::push_constant]] ConstantBuffer<TestPush> pc;
 
@@ -247,4 +249,27 @@ void main() {
     r[83]=selectGuideSlot(10u,21u,uint4(10,18,10,20))==11u;
     r[84]=selectGuideSlot(11u,1u,uint4(11,0,11,0xfffffffeu))==10u;
     r[85]=selectGuideSlot(11u,1u,uint4(10,0,11,0xfffffffeu))==11u;
+    // Higher-level providers expect current -> previous screen offsets.
+    GpuCamera motionCam=(GpuCamera)0;
+    float4 displaced=float4(0.25,-0.125,3,1);
+    r[86]=all(previousOffset(motionCam,0,0,displaced)==float2(-0.25,0.125));
+    motionCam.camera_flags=CAMERA_FLAG_RESET_HISTORY;
+    r[87]=all(previousOffset(motionCam,0,0,displaced)==0);
+    motionCam.camera_flags=0;
+    motionCam.jitter_and_flags.xy=float2(0.125,-0.125);
+    motionCam.prev_view_proj=float4x4(1,0,0,5, 0,1,0,6, 0,0,1,0, 0,0,-1,0);
+    // A homogeneous sky direction ignores translation. A point includes it.
+    float4 skyVector=float4(0.25,-0.25,-2,0);
+    r[88]=all(previousOffset(motionCam,0,skyVector,0)==0);
+    r[89]=all(previousOffset(motionCam,0,float4(skyVector.xyz,0.25),0)==float2(0.3125,0.375));
+    r[90]=all(previousOffset(motionCam,0,-skyVector,0)==0);
+    r[91]=reflectedDistance((249u<<16)|160u)==2.5 && reflectedDistance(0u)==65504.0;
+    float3 signColor=float3(48,9,3);
+    float3 flat=reflectionCone(signColor,signColor,signColor,signColor,signColor);
+    r[92]=all(abs(flat-signColor)<0.0001);
+    r[93]=all(reflectionCone(0,0,0,0,0)==0);
+    float3 impulse=reflectionCone(0,signColor,0,0,0);
+    r[94]=lightLuma(impulse)>0 && lightLuma(impulse)<lightLuma(signColor)/6.0;
+    r[95]=all(abs(impulse/impulse.z-signColor/signColor.z)<0.0001);
+    r[96]=all(abs(impulse-reflectionCone(0,0,0,signColor,0))<1e-6);
 }

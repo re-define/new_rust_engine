@@ -34,7 +34,7 @@ pub enum Temporal {
 impl RenderSystem for Temporal {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let c = env.config;
-        c.options.denoise != DenoiseMode::Off
+        c.denoiser() != DenoiseMode::Off
             && match self {
                 Self::Shadow => {
                     c.shadows_enabled()

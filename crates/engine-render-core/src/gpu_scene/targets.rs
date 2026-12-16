@@ -70,6 +70,7 @@ pub struct FrameRenderTargets {
     pub(crate) compute_buffers: std::sync::Mutex<HashMap<&'static str, GpuBuffer>>,
     pub width: u32,
     pub height: u32,
+    pub guides: Option<crate::reconstruction::GuideImages>,
     pub gbuf_albedo: GpuImage,
     pub gbuf_normal: GpuImage,
     pub depth: GpuImage,
@@ -206,6 +207,16 @@ impl TargetHeaps {
 }
 
 impl FrameRenderTargets {
+    /// Use the actual output image for presentation, readback and post effects.
+    /// Geometry and lighting remain at the input width and height.
+    pub fn display_extent(&self) -> vk::Extent2D {
+        let extent = self.ldr_output.extent;
+        vk::Extent2D {
+            width: extent.width,
+            height: extent.height,
+        }
+    }
+
     /// The diagnostic buffer is only used by submit-and-wait frames. No live
     /// packet can still reference the previous allocation when disabling it.
     pub(crate) fn visibility_capture(
@@ -231,9 +242,10 @@ impl FrameRenderTargets {
     pub fn new(
         device: Arc<VulkanDevice>,
         bindless: &BindlessHeap,
-        width: u32,
-        height: u32,
+        resolve: &crate::reconstruction::Reconstruction,
     ) -> Result<Self> {
+        let [width, height] = resolve.input;
+        let display = resolve.output;
         use crate::layout::{FOG_ATLAS_SIDE, FOG_TILE};
         let [fog_w, fog_h] = FOG_TILE.map(|v| v * FOG_ATLAS_SIDE);
         let w = width.max(16);
@@ -241,7 +253,9 @@ impl FrameRenderTargets {
         // Pixel coordinates are stored as two u16s and the prefix sum runs
         // over u32s. Validate before allocating any resolution-dependent data.
         anyhow::ensure!(
-            w <= u32::from(u16::MAX) && h <= u32::from(u16::MAX),
+            w <= u32::from(u16::MAX)
+                && h <= u32::from(u16::MAX)
+                && display.iter().all(|&x| x <= u32::from(u16::MAX)),
             "render extent {w}x{h} exceeds packed visibility coordinates"
         );
         let compute_s_u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
@@ -326,7 +340,7 @@ impl FrameRenderTargets {
         let ldr = TransientImage::color_2d(
             &device,
             "LdrOutput_RGBA8",
-            full,
+            display,
             vk::Format::R8G8B8A8_UNORM,
             compute_s_u | vk::ImageUsageFlags::TRANSFER_SRC,
             1,
@@ -337,12 +351,13 @@ impl FrameRenderTargets {
                 [color("GBuf_Albedo", full)?, color("HdrColor", full)?, ldr],
             )?;
 
-        let bloom_mip_count =
-            (half[0].max(half[1]).ilog2() + 1).min(crate::blackboard::MAX_BLOOM_MIPS as u32);
+        let display_half = display.map(|v| (v / 2).max(8));
+        let bloom_mip_count = (display_half[0].max(display_half[1]).ilog2() + 1)
+            .min(crate::blackboard::MAX_BLOOM_MIPS as u32);
         let bloom = TransientImage::color_2d(
             &device,
             "BloomPyramid",
-            half,
+            display_half,
             rgba,
             compute_s_u,
             bloom_mip_count,
@@ -450,13 +465,26 @@ impl FrameRenderTargets {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
-        let taa0 = persistent(MemoryClass::Target, "TaaHistory_0", full, rgba)?;
-        let taa1 = persistent(MemoryClass::Target, "TaaHistory_1", full, rgba)?;
+        let history = |name| {
+            GpuImage::new_2d(
+                device.clone(),
+                MemoryClass::Target,
+                name,
+                display[0],
+                display[1],
+                rgba,
+                compute_s_u | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::COLOR,
+                1,
+            )
+        };
+        let taa0 = history("TaaHistory_0")?;
+        let taa1 = history("TaaHistory_1")?;
         let readback_rgba8 = GpuBuffer::new(
             Arc::clone(&device),
             MemoryClass::Readback,
             "LdrReadback",
-            (w as u64) * (h as u64) * 4,
+            u64::from(display[0]) * u64::from(display[1]) * 4,
             vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuToCpu,
         )?;
@@ -581,6 +609,7 @@ impl FrameRenderTargets {
         Ok(Self {
             width: w,
             height: h,
+            guides: crate::reconstruction::GuideImages::allocate(&device, bindless, resolve)?,
             compute_buffers: Default::default(),
             gbuf_albedo,
             gbuf_normal,

@@ -2,7 +2,7 @@
 
 [首页](../README.md) · [完整帧生命周期](architecture.md) · [故障排查](operations.md) · [当前实测](afterlight.md) · [世界分区与 ECS](world-ecs.md) · [动画图](uaf.md) · [GPU 排查](rendering.md)
 
-以下 21 个入口与 Cargo 工作区一一对应。每篇说明输入和输出、执行顺序、工作区依赖、源码位置、失败表现与验证方法。可从一个角色的完整路径开始，再按性能数据定位具体阶段。
+以下 22 个入口与 Cargo 工作区一一对应。每篇说明输入和输出、执行顺序、工作区依赖、源码位置、失败表现与验证方法。可从一个角色的完整路径开始，再按性能数据定位具体阶段。
 
 ## 按功能追踪跨包调用
 
@@ -78,7 +78,8 @@ flowchart TD
 | [render-lighting](modules/render-lighting.md) | 天空、直接光与间接光 |
 | [render-denoise](modules/render-denoise.md) | 光照降噪与旁路 |
 | [render-effects](modules/render-effects.md) | 混合反射、玻璃透射、大气与粒子 |
-| [render-post](modules/render-post.md) | 时间抗锯齿、曝光与输出映射 |
+| [render-post](modules/render-post.md) | 图像重建、曝光与输出映射 |
+| [render-ngx](modules/render-ngx.md) | 可选的 NVIDIA NGX Vulkan 后端，提供 DLAA、DLSS 超分和光线重建 |
 
 ## 场景和应用
 

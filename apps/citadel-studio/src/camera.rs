@@ -23,23 +23,13 @@ pub(super) fn prime_view(
     world.stream_sync_view(engine_world::StreamSources::camera(eye), view, None)
 }
 
-fn halton(mut index: u32, base: u32) -> f32 {
-    let mut f = 1.0f32;
-    let mut r = 0.0f32;
-    while index > 0 {
-        f /= base as f32;
-        r += f * (index % base) as f32;
-        index /= base;
-    }
-    r
-}
-
 pub(super) fn jitter(frame: u32, width: u32, height: u32) -> [f32; 2] {
-    let sample = frame % 8 + 1;
-    [
-        (halton(sample, 2) - 0.5) * 2.0 / width as f32,
-        (halton(sample, 3) - 0.5) * 2.0 / height as f32,
-    ]
+    use engine_render_core::reconstruction;
+    reconstruction::jitter(
+        u64::from(frame),
+        [width, height],
+        reconstruction::TAA_JITTER_PHASES,
+    )
 }
 
 pub(super) fn make_camera(

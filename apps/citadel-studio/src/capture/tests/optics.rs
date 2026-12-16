@@ -54,6 +54,7 @@ fn fixture_at(
 }
 
 mod lights;
+mod reconstruction;
 
 fn image(
     e: &mut EngineRuntime,

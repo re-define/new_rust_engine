@@ -97,6 +97,8 @@ cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 
 先比较同一次捕获的 `held_no_jitter` 和 `held_jitter`，然后看运动镜头。冻结样本仍会改变随机采样。固定时刻、`--particles off --exposure fixed 0` 可以隔离相机增益和粒子运动。默认云和体积雾均关闭。按 `--direct clustered`、`--gi ibl`、`--reflections off`、`--transmission off` 分别做单变量对照。只有在定位历史作用时再切换 `--denoise off`。
 
+再看 `steady_jitter`，它从预热第一帧就保持抖动。`steady_motion` 使用同一机位，在预热与测量时都以 30 Hz 推进模拟。运行 [DLSS 或 RR](reconstruction.md) 时还要看启动日志和系统图的 `metadata.reconstruction`，确认实际输入尺寸、提供者、求值次数与失败标记。`--benchmark` 统计区间内应有与请求帧数相同的成功求值次数。启动时回退会明确打印原因，原生结果应单列。
+
 | 对照实验 | 观察结果 | 继续排查 |
 | --- | --- | --- |
 | 固定相机和时间，只改变抖动 | 轮廓出现周期性亮边 | 可见性、细几何覆盖、运动向量、历史抖动修正 |

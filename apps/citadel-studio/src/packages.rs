@@ -74,6 +74,7 @@ pub fn config(assets: &Path, run: &StudioRun) -> EngineConfig {
     let [width, height] = run.size;
     EngineConfig {
         render: run.render,
+        reconstruction_factory: Some(render_ngx::create),
         trace: run.trace.clone(),
         validation: run.validation.clone(),
         width,

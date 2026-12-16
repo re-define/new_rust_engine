@@ -8,7 +8,6 @@ use crate::{
     RenderConfig, RenderContext, RenderSnapshot, RenderSystem,
 };
 use anyhow::{Context, Result, ensure};
-use ash::vk;
 use engine_assets::AssetRegistry;
 use engine_core::system_graph::{GraphEdge, GraphSnapshot, SystemGraph, SystemSpec};
 use engine_jobs::WorkerPool;
@@ -194,7 +193,7 @@ impl Default for RenderSystemGraph {
         graph.add(
             S::new("FrameOutput")
                 .after(&["BindTargets", "StreamingStats"])
-                .reads(&["Ldr", "TaaHistory"])
+                .reads(&["Ldr", "ResolvedHdr"])
                 .writes(&["Readback", "Feedback"]),
             FrameOutput,
         );
@@ -261,6 +260,15 @@ impl RenderSystemGraph {
     pub fn record(&self, frame: RenderFrame<'_>) -> Result<(RhiFramePacket, RdgCompileReport)> {
         let plan = self.graph.plan()?;
         let snapshot = frame.snapshot;
+        // Negotiated resources are fixed for the lifetime of this view.
+        // Freeze one decision per graph. The RHI may signal failure while
+        // the next frame is recording, so systems must not poll separately.
+        let mut effective = *frame.config;
+        effective.options.reconstruction = frame.gpu_scene.reconstruction.effective_request();
+        let frame = RenderFrame {
+            config: &effective,
+            ..frame
+        };
         let config = frame.config;
         frame.gpu_scene.targets.visibility_capture(
             &frame.gpu_scene.device,
@@ -439,13 +447,7 @@ impl RenderSystemGraph {
         packet.image_copies = image_copies;
         if frame.has_swapchain {
             let t = &frame.gpu_scene.targets;
-            packet.present_blit_src = Some((
-                t.ldr_output.handle,
-                vk::Extent2D {
-                    width: t.width,
-                    height: t.height,
-                },
-            ));
+            packet.present_blit_src = Some((t.ldr_output.handle, t.display_extent()));
         }
         frame.gpu_scene.frame_bufs[slot].feedback_frame_id = Some(snapshot.time.frame_id);
         frame.gpu_scene.record_memory(

@@ -1,0 +1,16 @@
+[package]
+name = "render-ngx"
+version.workspace = true
+edition.workspace = true
+
+[features]
+sdk = ["dep:cc"]
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+engine-render-core.workspace = true
+engine-rhi-vulkan.workspace = true
+
+[build-dependencies]
+cc = { version = "1", optional = true }

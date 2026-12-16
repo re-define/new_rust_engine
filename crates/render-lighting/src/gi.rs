@@ -2,7 +2,7 @@
 //! observations are resolved by the independently scheduled cache provider.
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    ComputeBuffer, DenoiseMode, GpuCommand, GpuSystemGraph, IndirectMode, RdgBufferUsage as Buffer,
+    ComputeBuffer, GpuCommand, GpuSystemGraph, IndirectMode, RdgBufferUsage as Buffer,
     RdgImageAccess as Image, RdgQueue, RdgUsage as Usage, RenderBlackboard, RenderContext,
     RenderSystem,
 };
@@ -89,7 +89,7 @@ fn prepare(
     let (x, y) = (t.width.div_ceil(8), t.height.div_ceil(8));
     let probe_bytes = u64::from(x) * u64::from(y) * 2 * 48;
     let probes = env.compute_buffer(rdg, "GiProbes", probe_bytes)?;
-    let filter = if env.config.options.denoise != DenoiseMode::Off {
+    let filter = if env.config.integrate_probes() {
         let history = env.pixel_history(rdg, ["GiPixelsA", "GiPixelsB"], 16)?;
         Some((
             env.compute_buffer(rdg, "GiScratch", probe_bytes)?,
@@ -154,8 +154,7 @@ impl RenderSystem for Gi12 {
     }
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.indirect == IndirectMode::Gi12
-            && (!matches!(self, Self::Filter1 | Self::Filter2)
-                || env.config.options.denoise != DenoiseMode::Off)
+            && (!matches!(self, Self::Filter1 | Self::Filter2) || env.config.integrate_probes())
     }
     fn record(
         &self,

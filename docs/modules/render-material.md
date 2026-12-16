@@ -21,6 +21,10 @@
 
 透射、涂层、各向异性和 IOR 与吸收系数保存在 [GpuMaterial](../../crates/engine-render-core/src/snapshot.rs) 中。厚度以米、吸收系数以每米为单位。金属度会压低透过率。制作玻璃时使用介质表面，薄窗和实心容器分别设置 `thin`。程序示例见[材质图和光学层](../rendering-progress.md)。
 
+## 超分辨率下的纹理梯度
+
+[MaterialResolvePush](../../crates/render-material/src/lib.rs) 为两个屏幕轴传入 `input / output`。例如 1280×720 到 1920×1080，主表面求值的 UV 和世界坐标导数各乘 2/3。这样普通小贴图的 `SampleGrad` 与 VT 页选择都能看到对应输出像素的纹理范围。原生尺寸两个系数均为 1。该操作不抵消 VT 驻留压力产生的正向 mip 偏置，不改变可见性、几何法线方差或离屏射线的采样半径。参见[重建接口](../reconstruction.md)。
+
 ## 4K 和单一材质
 
 [渲染目标](../../crates/engine-render-core/src/gpu_scene/targets.rs)按内部宽高分配 `MatPixelList`。每个可见像素占一个 `u32`，高低各 16 位保存坐标。列表与 Vis64 和着色掩码同尺寸更新，通过 RDG 声明写入与读取。元数据和间接参数仍由在途帧槽持有。

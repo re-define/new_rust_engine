@@ -132,6 +132,10 @@ fn config() -> EngineConfig {
 - `GpuSystemGraph::add_system` 的资源声明必须覆盖着色器实际访问。设备地址里的读写不能靠 Rust 自动推断。`fill_buffer`、`copy_buffer`、`copy_image_to_buffer` 和间接调度参数会从命令操作数补齐访问。
 - 图必须声明 `Ldr` 生产者，录制时还会检查实际的 LDR 目标是否有写入。若某个可选生产者被禁用，应为消费者提供对应的旁路或关闭它。依赖 TLAS 的节点需要使用 `GpuCommand::RayQuery` 并选择支持的路径。
 
+## 核对图像重建
+
+打开 `render.json` 的 `metadata.reconstruction`，先核对 `input`、`output`、`provider`、`jitter_phases`、`failed` 和 `evaluations`。逻辑图中 `ReconstructionGuides` 受模式控制，`ImageReconstruction` 写出 `ResolvedHdr`。GPU 图只应出现一个最终解析实现。RHI 图可从 `kind = External` 的记录确认队列与时间，API 求值后的内部工作统一记在这段时间中。[重建实测](reconstruction.md)列出各模式预期启用和跳过的系统。
+
 ## 性能边界
 
 固定阶段中的独占入口、物理反馈的帧延迟、GPU 设备能力和资源别名都会限制并行度。当前方案在这些约束内尽早调度可运行任务，保留可复现的提交顺序。它没有做基于实测任务时长的全局最短工期搜索。建议在目标 GPU 上分别查看 `WorldStreaming`、`EvaluateAnimation`、`ExtractSnapshot`、`InstanceSync` 及实际批次等待，再决定下一处优化。

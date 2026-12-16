@@ -24,6 +24,9 @@ pub struct RhiStats {
     pub total_frames_submitted: u64,
     pub secondary_cmdbufs_executed: u32,
     pub transfer_copies_executed: u32,
+    /// Source extent of a blit accepted by vkQueuePresentKHR. No value for
+    /// offscreen work, a skipped acquisition or an unsuccessful present.
+    pub present_source: Option<[u32; 2]>,
 }
 
 enum RhiMsg {
@@ -531,6 +534,7 @@ fn rhi_thread_loop(
                     };
 
                     let mut secondary_executed = 0u32;
+                    let mut present_source = None;
                     let mut batch_signals: Vec<Option<(vk::Semaphore, u64)>> =
                         vec![None; batches.len()];
                     let mut last_frame_compute_tl: u64 = 0;
@@ -824,11 +828,14 @@ fn rhi_thread_loop(
                                     (acquired_present, present_sem, swapchain.as_mut())
                             {
                                 match sc.present(device.graphics_queue, psem, img_idx) {
-                                    Ok(false) => {}
-                                    Ok(true) | Err(_) => {
-                                        // Defer recreate to next frame start outside queue_lock!
-                                        need_recreate = true;
+                                    Ok(suboptimal) => {
+                                        present_source = packet
+                                            .present_blit_src
+                                            .map(|(_, size)| [size.width, size.height]);
+                                        need_recreate |= suboptimal;
                                     }
+                                    // Defer recreation until outside the queue lock.
+                                    Err(_) => need_recreate = true,
                                 }
                             }
                         }
@@ -859,6 +866,7 @@ fn rhi_thread_loop(
                         total_frames_submitted: total_submitted,
                         secondary_cmdbufs_executed: secondary_executed,
                         transfer_copies_executed: transfer_copies,
+                        present_source,
                     };
                     *last_stats.lock().unwrap() = stats;
                     Ok(stats)
