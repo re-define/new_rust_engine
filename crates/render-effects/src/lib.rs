@@ -10,7 +10,7 @@ use engine_render_core::{
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 pub use particles::{ParticleEnergy, ParticleStage, PcgPoints, WorldScatter};
-pub use reflections::ScreenReflections;
+pub use reflections::Reflections;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

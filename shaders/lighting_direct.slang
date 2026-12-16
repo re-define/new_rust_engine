@@ -15,7 +15,7 @@ struct LightingPush {
     uint64_t camera_bda;
     uint64_t lights_bda;
     uint64_t light_grid_bda;
-    uint64_t vis64_bda;
+    uint64_t environment;
     uint64_t sky_sh_bda;
     uint gbuf_albedo_slot;
     uint gbuf_normal_slot;
@@ -70,20 +70,6 @@ float3 multiBounceAo(float ao, float3 albedo) {
 }
 
 /// Evaluate Real-Time SkyLight L2 Spherical Harmonics irradiance at world-space normal `n`!
-float3 evalSkyLightSH(uint64_t sh_bda, float3 n) {
-    float4* sh = (float4*)sh_bda;
-    float3 res = sh[0].rgb * 0.282095
-               + sh[1].rgb * (0.488603 * n.y)
-               + sh[2].rgb * (0.488603 * n.z)
-               + sh[3].rgb * (0.488603 * n.x)
-               + sh[4].rgb * (1.092548 * n.x * n.y)
-               + sh[5].rgb * (1.092548 * n.y * n.z)
-               + sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0))
-               + sh[7].rgb * (1.092548 * n.x * n.z)
-               + sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
-    return max(res, float3(0.008, 0.010, 0.016));
-}
-
 // =============================================================================
 // Heitz 2016 Analytic LTC Polygonal Form-Factor Integration (`RectArea` / `DiskArea`)
 // =============================================================================
@@ -365,6 +351,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     uint2 size=cam.screen_and_counts.xy;
     if(any(tid.xy>=size))return;
+    uint64_t vis=(*(GpuVisFrameDesc*)cam.vis_frame_bda).vis64_bda;
+    uint index=tid.x+size.x*tid.y;
+    ((uint*)pc.environment)[index]=0;
     uint2 group=tid.xy/8;
     uint tile=group.y*((size.x+7)/8)+group.x;
     bool writer=pc.samples>0 && all(tid.xy==min(group*8+4,size-1));
@@ -381,7 +370,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float ndf_alpha;
     float3 P;
     if (!unpackGbufNormal(nrm_rg, N, roughness, is_sggx_raw, ndf_alpha)
-        || !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, size, P)) {
+        || !reconstructWorldPosFromVis64(cam, vis, tid.xy, size, P)) {
         gStorageImages[pc.out_direct_slot][tid.xy] = float4(0.0);
         gStorageImages[pc.out_indirect_slot][tid.xy] = float4(0.0);
         return;
@@ -497,7 +486,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         GpuLight l = lights[lightId];
         float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
         if (any(value>0))
-            value*=localVisibility(cam,pc.tlas,pc.cutouts,pc.vis64_bda,(pc.shadows&2u)!=0,l,P,N,
+            value*=localVisibility(cam,pc.tlas,pc.cutouts,vis,(pc.shadows&2u)!=0,l,P,N,
                 seed+0x9e3779b9u*(stochastic ? (k+1):0u));
         if (writer) addSample(selected,l,value,weight*count,seed^((k+1)*0x61c88647u));
         direct += weight * value;
@@ -524,11 +513,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 kD = (1.0-F)*(1.0-metallic)*(1.0-layers.transmission)*coatTransmission(layers,NdotV);
     float3 spec_ibl = reflectedSky(layers,albedo,metallic,NdotV,eff_rough,R,pc.sky_prefilter_slot,pc.brdf_lut_slot);
     float spec_occ = specularOcclusion(NdotV,ao,eff_rough);
-    float ibl_scale = exp2(cam.sky_and_exposure.w) * 0.58;
+    float ibl_scale = skyScale(cam);
     float3 diff_ao = multiBounceAo(ao, albedo);
 
-    float3 indirect = (kD * albedo * env_diff * diff_ao + spec_ibl * spec_occ) * ibl_scale;
+    float3 indirect = kD * albedo * env_diff * diff_ao * ibl_scale;
+    ((uint*)pc.environment)[index]=packRadiance(spec_ibl*spec_occ*ibl_scale);
 
     gStorageImages[pc.out_direct_slot][tid.xy] = float4(direct, 1.0);
-    gStorageImages[pc.out_indirect_slot][tid.xy] = float4(indirect, 1.0);
+    gStorageImages[pc.out_indirect_slot][tid.xy] = float4(indirect, spec_occ);
 }

@@ -14,7 +14,7 @@ pub fn default_render_systems() -> RenderSystemGraph {
     graph.add(
         S::new("RelaxAtrous")
             .after(&["GiResolve"])
-            .reads(&["Direct", "Indirect", "GBuffer", "Visibility"])
+            .reads(&["Direct", "Indirect", "GBuffer", "Visibility", "SkySpecular"])
             .writes(&["ResolvedLighting"]),
         RelaxAtrousDenoiser,
     );
@@ -41,7 +41,7 @@ pub fn default_render_systems() -> RenderSystemGraph {
         Atmosphere::FogIntegrate,
     );
     graph.add(
-        S::new("ScreenReflections")
+        S::new("ReflectionTrace")
             .after(&["RelaxAtrous", "FogIntegrate"])
             .reads(&[
                 "View",
@@ -49,13 +49,26 @@ pub fn default_render_systems() -> RenderSystemGraph {
                 "GBuffer",
                 "Visibility",
                 "SkyPrefilter",
+                "SkySpecular",
+                "SkySH",
+                "Materials",
+                "TLAS",
+                "LightBuffer",
+                "WorldLightGrid",
             ])
+            .writes(&["SpecularSignal"]),
+        render_effects::Reflections::Trace,
+    );
+    graph.add(
+        S::new("ReflectionComposite")
+            .after(&["ReflectionTrace"])
+            .reads(&["ResolvedLighting", "SkySpecular", "SpecularSignal"])
             .writes(&["ReflectedLighting"]),
-        render_effects::ScreenReflections,
+        render_effects::Reflections::Composite,
     );
     graph.add(
         S::new("Atmosphere")
-            .after(&["ScreenReflections"])
+            .after(&["ReflectionComposite"])
             .reads(&[
                 "ReflectedLighting",
                 "SkyView",
@@ -403,7 +416,7 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "SkySH",
                 "TLAS",
             ])
-            .writes(&["Direct", "Indirect"]),
+            .writes(&["Direct", "Indirect", "SkySpecular"]),
         DirectLighting,
     );
 }

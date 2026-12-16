@@ -74,3 +74,21 @@ float3 reflectedSky(Lobes l,float3 color,float metal,float nv,float rough,float3
 float specularOcclusion(float nv,float ao,float rough) {
     return saturate(pow(nv+ao,exp2(-16.0*rough-1.0))-1.0+ao);
 }
+
+float3 evalSkyLightSH(uint64_t sh_bda, float3 n) {
+    float4* sh = (float4*)sh_bda;
+    float3 res = sh[0].rgb * 0.282095
+               + sh[1].rgb * (0.488603 * n.y)
+               + sh[2].rgb * (0.488603 * n.z)
+               + sh[3].rgb * (0.488603 * n.x)
+               + sh[4].rgb * (1.092548 * n.x * n.y)
+               + sh[5].rgb * (1.092548 * n.y * n.z)
+               + sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0))
+               + sh[7].rgb * (1.092548 * n.x * n.z)
+               + sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
+    return max(res, float3(0.008, 0.010, 0.016));
+}
+
+float skyScale(GpuCamera cam) {
+    return exp2(cam.sky_and_exposure.w)*0.58;
+}

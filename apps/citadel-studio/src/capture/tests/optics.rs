@@ -396,3 +396,85 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert!(bounce[0] > bounce[1] + 10.);
     Ok(())
 }
+
+fn panel(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    material: engine_core::AssetId,
+    z: f64,
+    width: f32,
+) -> Result<engine_core::EntityId> {
+    let mesh = e
+        .assets
+        .insert_named("optics/panel", primitives::unit_cube());
+    let id = e.world.spawn(EntitySpawnDesc {
+        world_position: cam.world_pos + DVec3::Z * z,
+        mesh: mesh.id,
+        material,
+        scale: Vec3::new(width, width, 0.12),
+        bounds_radius: width,
+        ..Default::default()
+    })?;
+    e.world.insert_bundle(
+        id,
+        (
+            ShadowComponent { cast: false },
+            ClusterGeometryComponent {
+                mode: GeometryMode::Traditional,
+                ..Default::default()
+            },
+        ),
+    );
+    Ok(id)
+}
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn reflection_replaces_sky_even_for_an_offscreen_black_wall() -> Result<()> {
+    use engine_render_core::SecondaryRays;
+    let (mut e, cam, phase) = fixture(RenderOptions {
+        shadow: ShadowMode::Off,
+        indirect: IndirectMode::Ibl,
+        reflections: ReflectionMode::Hybrid,
+        rays: SecondaryRays::Mega,
+        ..Default::default()
+    })?;
+    let assets = e.assets.clone();
+    let mirror = assets.insert_named(
+        "reflection/silver",
+        MaterialAsset {
+            base_color: [0.93, 0.93, 0.93, 1.],
+            roughness: 0.09,
+            metallic: 1.,
+            ..Default::default()
+        },
+    );
+    panel(&mut e, &cam, mirror.id, 3., 14.)?;
+    let wall = |emissive| MaterialAsset {
+        emissive,
+        base_color: [0., 0., 0., 1.],
+        roughness: 1.,
+        ..Default::default()
+    };
+    let back = assets.insert_named("reflection/back", wall([2., 0., 0.]));
+    let id = panel(&mut e, &cam, back.id, -3., 20.)?;
+    let red = capture(&mut e, &cam, phase, 16)?;
+    assets.insert_with_id(back.id, wall([0., 0., 2.]));
+    let blue = capture(&mut e, &cam, phase, 10)?;
+    e.render_config.options.reflections = ReflectionMode::Screen;
+    let screen = capture(&mut e, &cam, phase, 8)?;
+    e.render_config.options.reflections = ReflectionMode::Off;
+    let sky = capture(&mut e, &cam, phase, 8)?;
+    e.render_config.options.reflections = ReflectionMode::Hybrid;
+    assets.insert_with_id(back.id, wall([0.; 3]));
+    let black = capture(&mut e, &cam, phase, 10)?;
+    e.world.despawn(id);
+    let miss = capture(&mut e, &cam, phase, 10)?;
+    println!(
+        "Rear panel red {red:?} blue {blue:?} screen {screen:?} sky {sky:?} black {black:?} miss {miss:?}"
+    );
+    assert!(red[0] > blue[0] + 60. && blue[2] > red[2] + 60.);
+    assert!(black[2] + 5. < sky[2]);
+    assert!((0..3).all(|i| (sky[i] - screen[i]).abs() < 2. && (sky[i] - miss[i]).abs() < 2.));
+    Ok(())
+}

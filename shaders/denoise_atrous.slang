@@ -5,6 +5,7 @@ import common;
 struct DenoisePush {
     uint64_t camera_bda;
     uint64_t vis64_bda;
+    uint64_t environment;
     uint in_direct_slot;
     uint in_indirect_slot;
     uint gbuf_normal_slot;
@@ -23,9 +24,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= pc.width || tid.y >= pc.height) return;
 
     float3 centerD = gTextures[pc.in_direct_slot].Load(int3(tid.xy, 0)).rgb;
-    float3 centerI = gTextures[pc.in_indirect_slot].Load(int3(tid.xy, 0)).rgb;
+    if(pc.environment!=0) centerD+=unpackRadiance(((uint*)pc.environment)[tid.y*pc.width+tid.x]);
+    // Carry specular occlusion through the alias boundary. The half-res
+    // AO image shares its memory with the output of this pass.
+    float4 indirect = gTextures[pc.in_indirect_slot].Load(int3(tid.xy, 0));
+    float3 centerI = indirect.rgb;
     if (pc.mode == 0u) {
-        gStorageImages[pc.out_resolved_slot][tid.xy] = float4(centerD + centerI, 1.0);
+        gStorageImages[pc.out_resolved_slot][tid.xy] = float4(centerD + centerI, indirect.a);
         return;
     }
 
@@ -67,5 +72,5 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     float3 resolved = centerD + accumI / max(wSum, 1e-4);
-    gStorageImages[pc.out_resolved_slot][tid.xy] = float4(resolved, 1.0);
+    gStorageImages[pc.out_resolved_slot][tid.xy] = float4(resolved, indirect.a);
 }

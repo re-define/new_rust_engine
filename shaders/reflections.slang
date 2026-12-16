@@ -1,19 +1,22 @@
-// Screen-space specular for glossy surfaces, independent of the ray query provider.
-// Read the current reverse-Z visibility and denoised radiance. Never sample the
-// output being written, so the reflection cannot feed itself or lag behind motion.
+// The sampled source is the lit frame before reflections and fog. Keep
+// misses distinct from black hits so a dark occluder can replace bright sky.
 import common;
+#include "bsdf.slang"
+#include "light_sampling.slang"
+#include "surface_trace.slang"
+#ifdef USE_RAY_QUERY
+#include "ray_query.slang"
+#include "ray_coverage.slang"
+#include "material_eval.slang"
+#include "ray_surface.slang"
+#endif
+#include "secondary_radiance.slang"
 
 struct ReflectionPush {
-    uint64_t camera;
-    uint64_t visibility;
-    uint lighting;
-    uint normal;
-    uint albedo;
-    uint sky;
-    uint brdf;
-    uint output;
-    uint width;
-    uint height;
+    uint64_t camera, visibility, environment, signal;
+    uint64_t tlas, bindings, lights, skySh;
+    uint lighting,normal,albedo,reserved;
+    uint sky,brdf,output,width,height,padding;
 };
 [[vk::push_constant]] ConstantBuffer<ReflectionPush> pc;
 
@@ -87,44 +90,137 @@ float3 radiance(float2 uv) {
     return gTextures[pc.lighting].SampleLevel(gSamplers[3], uv, 0).rgb;
 }
 
-float3 reflection(GpuCamera cam, uint2 pixel) {
-    float3 n, p, albedo;
-    float rough, alpha, metallic;
-    uint shading;
-    bool sggx;
-    float4 packed = gTextures[pc.normal].Load(int3(pixel,0));
-    if (!unpackGbufNormal(packed,n,rough,sggx,alpha) || rough>0.43 || sggx) return 0;
-    uint2 size = uint2(pc.width,pc.height);
-    if (!reconstructWorldPosFromVis64(cam, pc.visibility, pixel, size, p)) return 0;
-    unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(pixel,0)), albedo,shading,metallic);
-    if (shading != 0u && shading != 3u && shading != 5u) return 0;
-    float3 view = normalize(-p);
-    float nv = dot(n,view);
-    if (nv < 0.015) return 0;
-    float3 dir = reflect(-view,n);
-    float4 origin = mul(cam.view_proj, float4(p + n * max(0.015,length(p)*0.00065),1));
-    if (origin.w < 0.12 || origin.w > 95.0) return 0;
-    float cone;
-    float3 hit = trace(origin, mul(cam.view_proj,float4(dir,0)), rough, float2(size), cone);
-    if (hit.z <= 0.0) return 0;
+float3 screenLight(float2 uv,float cone) {
     float2 dx = float2(cone / pc.width,0);
     float2 dy = float2(0,cone / pc.height);
-    float3 light = (radiance(hit.xy)*2 + radiance(hit.xy-dx) + radiance(hit.xy+dx)
-                  + radiance(hit.xy-dy) + radiance(hit.xy+dy)) / 6.0;
-    float2 brdf = gTextures[pc.brdf].SampleLevel(gSamplers[3],float2(saturate(nv),rough),0).rg;
-    float3 response = lerp(float3(0.04),albedo,metallic) * brdf.x + brdf.y;
-    float weight = hit.z * (1.0-smoothstep(0.19,0.43,rough)) * (1.0-smoothstep(52.0,95.0,origin.w));
-    // Only add energy above the already resolved sky lobe. A miss retains IBL.
-    float3 sky = sampleSkyPrefilter(pc.sky,dir,rough) * exp2(cam.sky_and_exposure.w) * 0.58;
-    return max(min(light, float3(12.0))-sky, float3(0.0)) * response * weight;
+    return (radiance(uv)*2 + radiance(uv-dx) + radiance(uv+dx)
+                         + radiance(uv-dy) + radiance(uv+dy)) / 6.0;
+}
+
+struct SpecularHit {
+    float3 light;
+    float distance, confidence;
+    uint source;
+};
+
+SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,float energy) {
+    SpecularHit hit=(SpecularHit)0;
+    float3 start=offsetSurface(p,n,dir);
+    float4 origin=mul(cam.view_proj,float4(start,1));
+    if(origin.w<0.12 || origin.w>95) return hit;
+    float cone;
+    float3 ssr=trace(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(pc.width,pc.height),cone);
+    float extent=lerp(94.0,18.0,saturate(rough*rough*4.0));
+    if(ssr.z>0) {
+        float3 q;
+        uint2 px=min(uint2(ssr.xy*cam.screen_and_counts.xy),cam.screen_and_counts.xy-1);
+        if(reconstructWorldPosFromVis64(cam,pc.visibility,px,cam.screen_and_counts.xy,q)) {
+            float t=dot(q-start,dir);
+            float error=length(q-start-t*dir);
+            float limit=0.035+length(q)*2.5/float(pc.height);
+            if(t>0.02 && error<limit) {
+                hit.light=screenLight(ssr.xy,cone);
+                hit.confidence=ssr.z*(1-smoothstep(0.3*limit,limit,error))*(1-smoothstep(0.6*extent,extent,t));
+                hit.distance=t;
+                hit.source=1;
+            }
+        }
+    }
+#ifdef USE_RAY_QUERY
+    // Restrict expensive material decoding to glossy, significant misses.
+    // Ramp the ray contribution down rather than cutting at the budget edge.
+    float budget=(1-smoothstep(0.25,0.36,rough))*smoothstep(0.012,0.045,energy)
+                      *(1-smoothstep(52.0,82.0,origin.w));
+    if(hit.confidence<0.94 && budget>0.001) {
+        RayHit ray;
+        if(closestSurface(cam,pc.bindings,pc.tlas,start,dir,extent,ray)) {
+            float3 point=start+ray.t*dir;
+            float3 value;
+            bool onScreen=visibleRadiance(cam,pc.visibility,pc.lighting,pc.normal,point,dir,value);
+            if(!onScreen){
+                SurfaceData s;
+                float spread=max(1.0/pc.height,0.25*rough*rough);
+                if(!hitSurface(cam,pc.bindings,ray,point,dir,spread,s)) return hit;
+                value=outgoingRadiance(cam,pc.lights,pc.tlas,pc.bindings,pc.skySh,s);
+            }
+            float w=(1-hit.confidence)*budget*(1-smoothstep(0.75*extent,extent,ray.t));
+            float total=w+hit.confidence;
+            if(w>hit.confidence) {
+                hit.source=onScreen?2:3;
+                hit.distance=ray.t;
+            }
+            hit.light=lerp(hit.light,value,w/max(total,1e-6));
+            hit.confidence=total;
+        }
+    }
+#endif
+    hit.confidence*=1.0-smoothstep(60.0,95.0,origin.w);
+    return hit;
+}
+
+float traceWeight(float r) {
+    return 1.0-smoothstep(0.2,0.47,r);
+}
+
+uint2 reflection(GpuCamera cam,uint2 pixel,uint index) {
+    float3 n,p,color;
+    float rough,alpha,metal;
+    uint shading;
+    bool sggx;
+    if(!unpackGbufNormal(gTextures[pc.normal].Load(int3(pixel,0)),n,rough,sggx,alpha) || sggx) return 0;
+    Lobes l=pixelLobes(cam,pixel);
+    float width=l.coat>0?min(rough,l.coatRough):rough;
+    if(width>=0.47) return 0;
+    unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(pixel,0)),color,shading,metal);
+    if(shading!=SHADING_PBR && shading!=SHADING_WATER && shading!=SHADING_TERRAIN) return 0;
+    if(!reconstructWorldPosFromVis64(cam,pc.visibility,pixel,cam.screen_and_counts.xy,p)) return 0;
+    float3 view=normalize(-p);
+    float nv=dot(n,view);
+    if(nv<0.015) return 0;
+    float3 dir=reflect(-view,n);
+    float t=coatTransmission(l,nv);
+    float3 base=layerSpecular(l,color,metal,nv,rough,pc.brdf)*(t*t*traceWeight(rough));
+    float coat=0;
+    if(l.coat>0){
+        float2 f=gTextures[pc.brdf].SampleLevel(gSamplers[3],float2(nv,l.coatRough),0).rg;
+        coat=(0.04*f.x+f.y)*l.coat*traceWeight(l.coatRough);
+    }
+    float energy=coat+max(base.r,max(base.g,base.b));
+    if(energy<0.001) return 0;
+    SpecularHit hit=incoming(cam,p,n,dir,width,energy);
+    if(hit.confidence<0.002) return 0;
+    float3 old=unpackRadiance(((uint*)pc.environment)[index]);
+    float occlusion=gTextures[pc.lighting].Load(int3(pixel,0)).a;
+    // Replace each lobe in proportion to its own roughness. Rough substrates
+    // under glossy clearcoat retain their broad environment response.
+    float3 sky=sampleSkyPrefilter(pc.sky,dir,rough)*base;
+    if(coat>0) sky+=sampleSkyPrefilter(pc.sky,dir,l.coatRough)*coat;
+    float3 delta=(hit.light*(base+coat)-sky*skyScale(cam))*occlusion;
+    float3 specular=max(old+delta,0);
+    uint metadata=uint(round(hit.distance*512))|(uint(round(saturate(hit.confidence)*255))<<16)|(hit.source<<24);
+    return uint2(packRadiance(specular),metadata);
 }
 
 [shader("compute")]
 [numthreads(8,8,1)]
 void cs_main(uint3 id:SV_DispatchThreadID) {
-    if (id.x >= pc.width || id.y >= pc.height) return;
-    GpuCamera cam = *(GpuCamera*)pc.camera;
-    float4 base = gTextures[pc.lighting].Load(int3(id.xy,0));
-    base.rgb += reflection(cam, id.xy);
-    gStorageImages[pc.output][id.xy] = base;
+    if (id.x>=pc.width || id.y>=pc.height) return;
+    GpuCamera cam=*(GpuCamera*)pc.camera;
+    uint i=id.y*pc.width+id.x;
+    ((uint2*)pc.signal)[i]=reflection(cam,id.xy,i);
+}
+
+[shader("compute")]
+[numthreads(8,8,1)]
+void cs_composite(uint3 id:SV_DispatchThreadID) {
+    if (id.x>=pc.width || id.y>=pc.height) return;
+    uint i=id.y*pc.width+id.x;
+    uint2 data=((uint2*)pc.signal)[i];
+    float4 base=gTextures[pc.lighting].Load(int3(id.xy,0));
+    if(data.y!=0){
+        float confidence=float((data.y>>16)&255u)*(1.0/255.0);
+        float3 sky=unpackRadiance(((uint*)pc.environment)[i]);
+        base.rgb=max(0.0,base.rgb+confidence*(unpackRadiance(data.x)-sky));
+    }
+    gStorageImages[pc.output][id.xy]=base;
 }

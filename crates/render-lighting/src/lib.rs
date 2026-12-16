@@ -59,7 +59,7 @@ struct LightingPush {
     camera_bda: u64,
     lights_bda: u64,
     light_grid_bda: u64,
-    vis64_bda: u64,
+    environment: u64,
     sky_sh_bda: u64,
     gbuf_albedo_slot: u32,
     gbuf_normal_slot: u32,
@@ -343,7 +343,7 @@ impl RenderSystem for DirectLighting {
     ) -> Result<()> {
         let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
         let cam_bda = fb.camera_buf.device_address;
-        let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
+
         let sky_sh_bda = env.gpu_scene.sky_sh_buf.device_address;
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
@@ -388,6 +388,15 @@ impl RenderSystem for DirectLighting {
                 RdgBufferUsage::ComputeStorageRead,
             ));
         }
+        let specular = env.compute_buffer(rdg, "SkySpecular", u64::from(w) * u64::from(h) * 4)?;
+        buffers.push((specular.id, RdgBufferUsage::ComputeStorageWrite));
+        if cutouts == 0 {
+            buffers.push((
+                rdg.track_buffer(fb.vis_frame_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ));
+        }
+        bb.insert_custom(engine_render_core::SkySpecular(specular));
         let mut guide = [0; 2];
         if mega {
             images.push(RdgImageAccess::all(
@@ -417,7 +426,7 @@ impl RenderSystem for DirectLighting {
             camera_bda: cam_bda,
             lights_bda: fb.lights_buf.device_address,
             light_grid_bda: fb.light_grid_buf.device_address,
-            vis64_bda,
+            environment: specular.address,
             sky_sh_bda,
             gbuf_albedo_slot: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             gbuf_normal_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,

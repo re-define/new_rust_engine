@@ -263,6 +263,8 @@ fn main() {
         ("DENOISE_ATROUS_COMP", "denoise_atrous.slang", "cs_main", "compute", "denoise_atrous.comp.spv", &[]),
         ("VOL_FOG_INJECT_COMP", "volumetric_fog.slang", "cs_inject", "compute", "vol_fog_inject.comp.spv", &[]),
         ("VOL_FOG_INTEGRATE_COMP", "volumetric_fog.slang", "cs_integrate", "compute", "vol_fog_integrate.comp.spv", &[]),
+        ("REFLECTIONS_RT_COMP", "reflections_rt.slang", "cs_main", "compute", "reflections_rt.comp.spv", &[]),
+        ("REFLECTIONS_COMPOSITE_COMP", "reflections.slang", "cs_composite", "compute", "reflections_composite.comp.spv", &[]),
         ("REFLECTIONS_COMP", "reflections.slang", "cs_main", "compute", "reflections.comp.spv", &[]),
         ("SKY_EFFECTS_COMP", "sky_effects.slang", "cs_main", "compute", "sky_effects.comp.spv", &[]),
         ("AUTO_EXPOSURE_HIST_COMP", "auto_exposure.slang", "cs_histogram", "compute", "auto_exposure_hist.comp.spv", &[]),

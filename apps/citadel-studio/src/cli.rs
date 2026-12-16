@@ -11,7 +11,7 @@ pub(super) const HELP: &str =
   [--camera <path.json>]                   replace the camera track for this run
   [--width <pixels>] [--height <pixels>]    default 1280x720
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--reflections screen|off]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--reflections hybrid|screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -182,9 +182,10 @@ impl Options {
                         "--reflections" => {
                             opts.render.reflections =
                                 match value::<String>(&mut args, &flag)?.as_str() {
+                                    "hybrid" => ReflectionMode::Hybrid,
                                     "screen" => ReflectionMode::Screen,
                                     "off" => ReflectionMode::Off,
-                                    _ => bail!("--reflections expects screen|off"),
+                                    _ => bail!("--reflections expects hybrid|screen|off"),
                                 }
                         }
                         "--particles" => {
@@ -490,7 +491,14 @@ mod tests {
         let defaults = parse("")?.render;
         assert_eq!(defaults.direct, DirectMode::Mega);
         assert_eq!(defaults.indirect, IndirectMode::Gi12);
-        let opts = parse("--direct clustered --gi ibl --particles snow --pcg off --shadows vsm")?;
+        assert_eq!(defaults.reflections, ReflectionMode::Hybrid);
+        assert_eq!(
+            parse("--reflections off")?.render.reflections,
+            ReflectionMode::Off
+        );
+        let opts = parse(
+            "--direct clustered --gi ibl --particles snow --pcg off --shadows vsm --reflections screen",
+        )?;
         assert_eq!(
             opts.render,
             RenderOptions {

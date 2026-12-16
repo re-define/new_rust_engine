@@ -15,6 +15,7 @@ use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
 struct DenoisePush {
     camera_bda: u64,
     vis64_bda: u64,
+    environment: u64,
     in_direct_slot: u32,
     in_indirect_slot: u32,
     gbuf_normal_slot: u32,
@@ -24,7 +25,7 @@ struct DenoisePush {
     mode: u32,
     _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<DenoisePush>() == 48);
+const _: () = assert!(std::mem::size_of::<DenoisePush>() == 56);
 
 pub struct RelaxAtrousDenoiser;
 
@@ -44,7 +45,9 @@ impl RenderSystem for RelaxAtrousDenoiser {
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
 
+        let specular = bb.get_custom::<engine_render_core::SkySpecular>();
         let pc = DenoisePush {
+            environment: specular.map_or(0, |b| b.0.address),
             camera_bda: env.gpu_scene.frame_bufs[slot].camera_buf.device_address,
             vis64_bda: env.gpu_scene.targets.vis64_buf.device_address,
             in_direct_slot: rdg.image_info(dir_id).sampled_slot,
@@ -58,6 +61,10 @@ impl RenderSystem for RelaxAtrousDenoiser {
         };
 
         let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        let mut buffers = vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)];
+        if let Some(b) = specular {
+            buffers.push((b.0.id, RdgBufferUsage::ComputeStorageRead));
+        }
         rdg.add_system(
             "DenoiseAtrousPass",
             RdgQueue::Graphics,
@@ -67,7 +74,7 @@ impl RenderSystem for RelaxAtrousDenoiser {
                 RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(out_id, RdgUsage::ComputeStorageWrite),
             ],
-            vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)],
+            buffers,
             GpuCommand::Compute {
                 pipeline: env.gpu_scene.pipelines.denoise_atrous,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),

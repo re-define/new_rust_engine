@@ -1,9 +1,11 @@
-//! Screen-visible radiance for glossy surfaces before atmospheric compositing.
-use anyhow::Result;
+//! A screen trace and optional surface queries produce an independent specular
+//! signal. The receiver only replaces the part of the sky that was actually hit.
+use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, ReflectionMode,
-    RenderBlackboard, RenderContext, RenderSystem,
+    ComputeBuffer, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image,
+    RdgQueue, RdgUsage as Access, ReflectionMode, RenderBlackboard, RenderContext, RenderOptions,
+    RenderSystem, SkySpecular,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -11,65 +13,148 @@ use engine_render_core::{
 struct Push {
     camera: u64,
     visibility: u64,
+    environment: u64,
+    signal: u64,
+    tlas: u64,
+    bindings: u64,
+    lights: u64,
+    sky_sh: u64,
     lighting: u32,
     normal: u32,
     albedo: u32,
+    _reserved: u32,
     sky: u32,
     brdf: u32,
     output: u32,
     width: u32,
     height: u32,
+    _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 48);
+const _: () = assert!(std::mem::size_of::<Push>() == 104);
 
-pub struct ScreenReflections;
-impl RenderSystem for ScreenReflections {
+#[derive(Clone, Copy)]
+struct SpecularSignal(ComputeBuffer);
+
+pub enum Reflections {
+    Trace,
+    Composite,
+}
+impl RenderSystem for Reflections {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
+        env.config.options.reflections != ReflectionMode::Off
+    }
+    fn uses_surface_queries(&self, options: &RenderOptions) -> bool {
+        matches!(self, Self::Trace) && options.reflections == ReflectionMode::Hybrid
+    }
     fn record(
         &self,
         env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        if env.config.options.reflections == ReflectionMode::Off {
-            return Ok(());
-        }
         let scene = &env.gpu_scene;
         let targets = &scene.targets;
-        let frame = &scene.frame_bufs[env.frame_slot % engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT];
-        let visibility = rdg.track_buffer(targets.vis64_buf.handle);
+        let frame = &scene.frame_bufs[env.frame_slot];
+        let (w, h) = (targets.width, targets.height);
+        let signal = match self {
+            Self::Trace => {
+                let buffer =
+                    env.compute_buffer(rdg, "SpecularSignal", u64::from(w) * u64::from(h) * 8)?;
+                bb.insert_custom(SpecularSignal(buffer));
+                buffer
+            }
+            Self::Composite => {
+                bb.get_custom::<SpecularSignal>()
+                    .context("missing reflection trace")?
+                    .0
+            }
+        };
+        let env_specular = bb
+            .get_custom::<SkySpecular>()
+            .context("lighting provider must publish its SkySpecular term")?
+            .0;
+        let tlas = if self.uses_surface_queries(&env.config.options) {
+            scene.rays.surface()
+        } else {
+            0
+        };
         let pc = Push {
             camera: frame.camera_buf.device_address,
             visibility: targets.vis64_buf.device_address,
+            environment: env_specular.address,
+            signal: signal.address,
+            tlas,
+            bindings: scene.rays.bindings,
+            lights: frame.lights_buf.device_address,
+            sky_sh: scene.sky_sh_buf.device_address,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             sky: rdg.image_info(bb.sky_prefilter).sampled_slot,
+            _reserved: 0,
             brdf: scene.brdf_lut_slot,
             output: rdg.image_info(bb.reflections).storage_slot,
-            width: targets.width,
-            height: targets.height,
+            width: w,
+            height: h,
+            _pad: 0,
         };
-        rdg.add_system(
-            "ScreenReflectionsPass",
-            RdgQueue::Graphics,
-            vec![
-                RdgImageAccess::all(bb.resolved_lighting, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(bb.sky_prefilter, RdgUsage::ShaderSampledRead),
-                RdgImageAccess::all(bb.reflections, RdgUsage::ComputeStorageWrite),
-            ],
-            vec![(visibility, RdgBufferUsage::ComputeStorageRead)],
-            GpuCommand::Compute {
-                pipeline: scene.pipelines.reflections,
-                push_constants: bytemuck::bytes_of(&pc).to_vec(),
-                groups: [pc.width.div_ceil(8), pc.height.div_ceil(8), 1],
-            },
-            false,
-        );
-        // A disabled provider leaves the denoised source in place. All following
-        // systems consume the resolved lighting handle through the blackboard.
-        bb.resolved_lighting = bb.reflections;
+        let groups = [w.div_ceil(8), h.div_ceil(8), 1];
+        let push_constants = bytemuck::bytes_of(&pc).to_vec();
+        let mut images = vec![Image::all(bb.resolved_lighting, Access::ShaderSampledRead)];
+        let mut buffers = vec![(env_specular.id, Buffer::ComputeStorageRead)];
+        let (name, cmd) = match self {
+            Self::Trace => {
+                for image in [bb.gbuf_normal, bb.gbuf_albedo, bb.sky_prefilter] {
+                    images.push(Image::all(image, Access::ShaderSampledRead));
+                }
+                buffers.push((signal.id, Buffer::ComputeStorageWrite));
+                for buffer in [&targets.vis64_buf, &targets.surface_buf] {
+                    buffers.push((rdg.track_buffer(buffer.handle), Buffer::ComputeStorageRead));
+                }
+                if tlas != 0 {
+                    scene.secondary_reads(rdg, env.frame_slot, &mut buffers);
+                    buffers.push((
+                        rdg.track_buffer(scene.sky_sh_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ));
+                    (
+                        "HybridReflections",
+                        GpuCommand::RayQuery {
+                            pipeline: scene.pipelines.reflections_rt,
+                            push_constants,
+                            groups,
+                        },
+                    )
+                } else {
+                    buffers.push((
+                        rdg.track_buffer(scene.material_table_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ));
+                    (
+                        "ScreenReflections",
+                        GpuCommand::Compute {
+                            pipeline: scene.pipelines.reflections,
+                            push_constants,
+                            groups,
+                        },
+                    )
+                }
+            }
+            Self::Composite => {
+                buffers.push((signal.id, Buffer::ComputeStorageRead));
+                images.push(Image::all(bb.reflections, Access::ComputeStorageWrite));
+                bb.resolved_lighting = bb.reflections;
+                (
+                    "ReflectionComposite",
+                    GpuCommand::Compute {
+                        pipeline: scene.pipelines.reflections_composite,
+                        push_constants,
+                        groups,
+                    },
+                )
+            }
+        };
+        rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         Ok(())
     }
 }

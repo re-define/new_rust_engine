@@ -64,6 +64,7 @@ pub enum IndirectMode {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ReflectionMode {
     #[default]
+    Hybrid,
     Screen,
     Off,
 }
@@ -242,6 +243,10 @@ pub struct ComputeBuffer {
     pub address: u64,
     pub fresh: bool,
 }
+/// RGB9E5 environment specular at the receiver. Kept out of the diffuse filter.
+#[derive(Clone, Copy)]
+pub struct SkySpecular(pub ComputeBuffer);
+
 impl ComputeBuffer {
     pub fn clear(&self, rdg: &mut GpuSystemGraph, pass: &'static str) {
         rdg.fill_buffer(pass, self.id, 0);

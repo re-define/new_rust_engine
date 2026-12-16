@@ -99,19 +99,6 @@ bool historyValid(GpuCamera cam) {
 // Two independent reservoirs per world-space bucket, each updated with one
 // 64-bit atomic. RGB9E5 keeps the payload, tag and priority in a single word.
 // The tag includes the high bit so a cleared entry can never match a surface.
-uint packIrradiance(float3 c) {
-    float peak = max(c.r,max(c.g,c.b));
-    uint e = uint(clamp(int(asuint(peak) >> 23) - 111,0,31));
-    float scale = asfloat((151u-e)<<23); // 2^(24-e)
-    uint3 rgb = uint3(min(c * scale + 0.5,511.0));
-    return rgb.x | rgb.y<<9 | rgb.z<<18 | e<<27;
-}
-
-float3 unpackIrradiance(uint word) {
-    uint3 rgb = uint3(word,word>>9,word>>18) & 511u;
-    return float3(rgb) * asfloat(((word>>27)+103u)<<23);
-}
-
 float3 cache(GpuCamera cam, Surface s, uint level, float3 color, uint sampleId) {
     uint key = cellKey(cam,s,level);
     uint offset = (pc.cells*level + (key & (pc.cells-1))) * 2;
@@ -124,7 +111,7 @@ float3 cache(GpuCamera cam, Surface s, uint level, float3 color, uint sampleId) 
         [unroll] for (uint i=0; i<2; ++i) {
             uint64_t old = prev[offset+i];
             if ((uint(old >> 32) & 65535u) == tag) {
-                total += unpackIrradiance(uint(old));
+                total += unpackRadiance(uint(old));
                 count++;
             }
         }
@@ -133,7 +120,7 @@ float3 cache(GpuCamera cam, Surface s, uint level, float3 color, uint sampleId) 
     // First-arrival wins bias is especially visible near neon. Give each
     // sample a frame-varying rank independent of GPU workgroup scheduling.
     uint rank = mixBits(sampleId ^ (level == 0 ? 0xa1d63afbu : 0x132ecaa7u));
-    uint64_t record = (uint64_t((rank & 0xffff0000u) | tag)<<32) | uint64_t(packIrradiance(result));
+    uint64_t record = (uint64_t((rank & 0xffff0000u) | tag)<<32) | uint64_t(packRadiance(result));
     InterlockedMax(((uint64_t*)pc.current)[offset + (rank & 1u)],record);
     return result;
 }
