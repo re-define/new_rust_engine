@@ -138,7 +138,7 @@ pub struct GpuSceneCache {
     pub geom_streaming: GeometryStreamingSystem,
     /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
     pub material_table_buf: GpuBuffer,
-    surfaces: surfaces::SurfacePool,
+    pub(crate) surfaces: surfaces::SurfacePool,
     pending_mat_uploads: BTreeMap<u32, GpuMaterial>,
     pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
     /// Persistent cross-frame VSM physical page cache tags (`int4[256]`), virtual->physical mapping (`uint[320]`),

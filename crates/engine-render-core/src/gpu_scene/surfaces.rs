@@ -24,7 +24,7 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub(super) struct SurfacePool {
+pub(crate) struct SurfacePool {
     entries: HashMap<MaterialKey, Entry>,
     references: HashMap<TextureKey, usize>,
     free: Vec<u32>,
@@ -32,6 +32,9 @@ pub(super) struct SurfacePool {
 }
 
 impl SurfacePool {
+    pub(crate) fn slot(&self, key: MaterialKey) -> u32 {
+        self.entries.get(&key).map_or(0, |e| e.slot)
+    }
     fn touch(&mut self, key: MaterialKey) -> Option<u32> {
         let entry = self.entries.get_mut(&key)?;
         entry.touched = self.epoch;

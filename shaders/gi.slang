@@ -5,10 +5,12 @@ import common;
 #include "surface_trace.slang"
 #ifdef USE_RAY_QUERY
 #include "ray_query.slang"
+#include "surface.slang"
+#include "ray_surface.slang"
 #endif
 
 struct GiPush {
-    uint64_t camera, vis, tlas, probes, scratch, previous, current, lights, prev_pixels, pixels;
+    uint64_t camera, vis, tlas, probes, scratch, previous, current, lights, prev_pixels, pixels, bindings;
     uint direct, indirect, normal, albedo, cells, history, motion, step_size;
 };
 [[vk::push_constant]] ConstantBuffer<GiPush> pc;
@@ -17,7 +19,7 @@ struct Probe {
     float4 position, normal, radiance;
 };
 struct Surface {
-    float3 p, n, diffuse;
+    float3 p, n, ng, diffuse;
 };
 
 bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
@@ -29,6 +31,7 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
     uint shading;
     float3 color;
     unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(px,0)),color,shading,metal);
+    s.ng = s.n;
     if (shading != SHADING_EMITTER) s.diffuse = saturate(color) * (1-metal);
     return true;
 }
@@ -41,15 +44,12 @@ float3 cosineDirection(float3 n, uint seed) {
 bool bounce(GpuCamera cam, Surface from, float3 dir, out Surface s, out float3 direct) {
     s = (Surface)0;
     direct = 0;
-    float3 origin = offsetSurface(from.p,from.n,dir);
+    float3 origin = offsetSurface(from.p,from.ng,dir);
     float3 p;
 #ifdef USE_RAY_QUERY
-    RayDesc ray = {origin,0.008,dir,60.0};
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
-    query.TraceRayInline(rayScene(pc.tlas),0,255,ray);
-    while (query.Proceed()) {}
-    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
-    p = origin + dir * query.CommittedRayT();
+    RayHit hit;
+    if (!closestSurface(pc.tlas,origin,dir,60.0,hit)) return false;
+    p = origin+dir*hit.t;
 #else
     if (!traceDepth(cam,pc.vis,origin,dir,4.8,16,p)) return false;
 #endif
@@ -60,18 +60,13 @@ bool bounce(GpuCamera cam, Surface from, float3 dir, out Surface s, out float3 d
         return true;
     }
 #ifdef USE_RAY_QUERY
-    // Hidden surfaces have no raster material. Approximate with a diffuse
-    // reflector facing the incident ray, shadowed by the primary light.
+    SurfaceData surface;
+    if (!hitSurface(cam,pc.bindings,hit,p,dir,surface)) return false;
     s.p = p;
-    s.n = -dir;
-    s.diffuse = float3(0.35);
-    if (cam.primary_shadow_light_idx < cam.screen_and_counts.z) {
-        GpuLight l = ((GpuLight*)pc.lights)[cam.primary_shadow_light_idx];
-        float3 sun = -normalize(l.dir_and_type.xyz);
-        float cosine = saturate(dot(s.n,sun));
-        if (cosine > 0 && !occluded(pc.tlas, offsetSurface(p,s.n,sun),sun,10000.0))
-            direct = s.diffuse * (cosine / 3.14159265) * l.color_and_power.rgb * l.color_and_power.w;
-    }
+    s.n = surface.n;
+    s.ng = surface.ng;
+    s.diffuse = diffuseResponse(surface);
+    direct = secondaryLight(cam,pc.lights,pc.tlas,surface);
     return true;
 #else
     return false;

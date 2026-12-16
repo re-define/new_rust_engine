@@ -1,11 +1,13 @@
 //! Mesh-local cluster geometry is shared by all placements. A camera-relative
 //! TLAS is rebuilt into the retired frame slot; BLAS addresses remain stable.
+mod surfaces;
+
 use crate::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderSnapshot,
-    cluster_templates::ClusterTemplate,
+    cluster_templates::ClusterTemplate, snapshot::pack_unorm8x4,
 };
 use anyhow::Result;
-use engine_assets::{AssetRegistry, MeshAsset, NaniteAssemblyAsset};
+use engine_assets::{AssetRegistry, MaterialKey, MeshAsset, NaniteAssemblyAsset};
 use engine_core::{AssetHandle, AssetId};
 use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*, vk};
 use glam::Mat4;
@@ -14,23 +16,27 @@ use std::{
     path::Path,
     sync::Arc,
 };
+use surfaces::{Batch, Blas, Instances, Surface, append_attributes};
 
 #[derive(Default)]
 struct Slot {
     top: Option<RayTopLevel>,
+    bindings: Option<GpuBuffer>,
     skin: Option<SkinnedBatch>,
     resources: BuildResources,
 }
 #[derive(Default)]
 pub struct RayScene {
     slots: [Slot; MAX_FRAMES_IN_FLIGHT],
-    resident: Vec<(Vec<AssetId>, ResidentClusters)>,
-    bottom: HashMap<AssetId, u64>,
+    resident: Vec<(Vec<AssetId>, Batch)>,
+    bottom: HashMap<AssetId, Blas>,
     // Empty lists memoize meshes that require per-vertex skinning.
-    articulated: HashMap<AssetId, Vec<(u32, u64)>>,
+    articulated: HashMap<AssetId, Vec<(u32, Blas)>>,
     epoch: u64,
     touched: HashMap<AssetId, u64>,
     pub tlas: u64,
+    pub bindings: u64,
+    reads: Vec<vk::Buffer>,
 }
 fn transform(model: Mat4) -> [f32; 12] {
     let cols = model.transpose().to_cols_array();
@@ -38,8 +44,8 @@ fn transform(model: Mat4) -> [f32; 12] {
 }
 // Multiple BLAS live in one immutable GPU allocation. Detach only the keys
 // that disappeared. Retire the allocation after its last live key leaves.
-fn detach(
-    bottom: &mut HashMap<AssetId, u64>,
+fn detach<T>(
+    bottom: &mut HashMap<AssetId, T>,
     keys: &mut Vec<AssetId>,
     dirty: impl Fn(AssetId) -> bool,
 ) -> bool {
@@ -54,7 +60,30 @@ fn detach(
     keys.is_empty()
 }
 
+pub(crate) struct RayInput<'a> {
+    pub dir: Option<&'a Path>,
+    pub skin: (vk::Pipeline, u64),
+    pub materials: &'a dyn Fn(MaterialKey) -> u32,
+}
+
 impl RayScene {
+    pub(crate) fn reset(&mut self) {
+        self.reads.clear();
+        self.bindings = 0;
+        self.tlas = 0;
+    }
+    /// Consumers that reconstruct a surface, unlike any-hit shadow queries,
+    /// read the vertex and material data behind these device addresses.
+    pub fn surface_reads(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        buffers: &mut Vec<(crate::RdgBufferId, RdgBufferUsage)>,
+    ) {
+        for &b in &self.reads {
+            buffers.push((rdg.track_buffer(b), RdgBufferUsage::ComputeStorageRead));
+        }
+    }
+
     pub(crate) fn retire_meshes(
         &mut self,
         all: bool,
@@ -90,21 +119,30 @@ impl RayScene {
         }
     }
 
-    pub fn prepare(
+    pub(crate) fn prepare(
         &mut self,
         d: &Arc<VulkanDevice>,
         rdg: &mut GpuSystemGraph,
         snapshot: &RenderSnapshot,
         assets: &AssetRegistry,
-        dir: Option<&Path>,
-        skin: (vk::Pipeline, u64),
+        input: RayInput<'_>,
     ) -> Result<()> {
+        let RayInput {
+            dir,
+            skin,
+            materials,
+        } = input;
+        let binding = |item: crate::RenderItem| Surface {
+            material: materials(item.surface().material),
+            tint: pack_unorm8x4(item.surface().tint),
+            casts: item.geometry().cast_shadow,
+        };
         let slot = &mut self.slots[snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT];
         slot.resources = BuildResources::default();
         let mut missing = BTreeSet::new();
         let mut animated = Vec::new();
         let mut placements = Vec::with_capacity(snapshot.scene.entity_instance_count());
-        let mut place = |id: AssetId, model: Mat4| {
+        let mut place = |id: AssetId, model: Mat4, surface: Surface| {
             if !id.is_valid() || !model.is_finite() || model.determinant().abs() < 1e-12 {
                 return;
             }
@@ -112,12 +150,9 @@ impl RayScene {
             if !self.bottom.contains_key(&id) {
                 missing.insert(id);
             }
-            placements.push((id, model));
+            placements.push((id, model, surface));
         };
         for item in snapshot.scene.instances() {
-            if !item.geometry().cast_shadow {
-                continue;
-            }
             let model = item.model_at(snapshot.camera.world_pos);
             if item.geometry().assembly.is_valid() {
                 if let Some(assembly) = assets.get(AssetHandle::<NaniteAssemblyAsset>::new(
@@ -135,7 +170,18 @@ impl RayScene {
                             } else {
                                 Mat4::IDENTITY
                             };
-                            place(part.mesh.id, model * bone * p.local_transform);
+                            let tint = item.surface().tint;
+                            place(
+                                part.mesh.id,
+                                model * bone * p.local_transform,
+                                Surface {
+                                    material: materials(MaterialKey::new(part.material.id)),
+                                    tint: pack_unorm8x4(std::array::from_fn(|i| {
+                                        tint[i] * p.tint[i]
+                                    })),
+                                    casts: item.geometry().cast_shadow,
+                                },
+                            );
                         }
                     }
                 }
@@ -156,7 +202,7 @@ impl RayScene {
             {
                 animated.push((item, mesh));
             } else {
-                place(item.geometry().mesh.id, model);
+                place(item.geometry().mesh.id, model, binding(item));
             }
         }
         let mut classify = BTreeSet::new();
@@ -177,9 +223,6 @@ impl RayScene {
             .chain(&blocks.prewarm)
             .flat_map(|p| blocks.sources(p))
         {
-            if !page.cast_shadow {
-                continue;
-            }
             self.touched.insert(page.mesh, self.epoch);
             if !self.bottom.contains_key(&page.mesh) {
                 missing.insert(page.mesh);
@@ -187,6 +230,7 @@ impl RayScene {
         }
         if !missing.is_empty() || !classify.is_empty() {
             let mut input = GeometryInput::default();
+            let mut attributes = Vec::new();
             let mut ids = Vec::new();
             for id in missing {
                 let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
@@ -195,7 +239,9 @@ impl RayScene {
                 if mesh.indices.is_empty() || mesh.positions.is_empty() {
                     continue;
                 }
-                ClusterTemplate::load(&mesh, dir)?.append(&mesh, &mut input);
+                let template = ClusterTemplate::load(&mesh, dir)?;
+                template.append(&mesh, &mut input);
+                append_attributes(&template, &mesh, &mut attributes);
                 ids.push(id);
             }
             let mut pending = Vec::new();
@@ -210,13 +256,15 @@ impl RayScene {
                 let mut bones = Vec::with_capacity(parts.len());
                 for (joint, template) in parts {
                     template.append(&mesh, &mut input);
+                    append_attributes(&template, &mesh, &mut attributes);
                     bones.push(joint);
                 }
                 pending.push((id, bones));
             }
             if !input.mesh_counts.is_empty() {
-                let (resident, builds) = slot.resources.compile(d, &input, None)?;
-                let mut addresses = resident.bottom_addresses.iter().copied();
+                let (resident, builds) =
+                    Batch::compile(d, &mut slot.resources, &input, &attributes, None)?;
+                let mut addresses = resident.addresses();
                 self.bottom.extend(ids.iter().copied().zip(&mut addresses));
                 for (id, bones) in pending {
                     self.articulated
@@ -224,6 +272,7 @@ impl RayScene {
                     ids.push(id);
                 }
                 debug_assert_eq!(addresses.len(), 0);
+                drop(addresses);
                 for (name, build) in [
                     "MegaGeometryCompileTemplates",
                     "MegaGeometryInstantiateCLAS",
@@ -247,33 +296,26 @@ impl RayScene {
         let static_rows = blocks
             .pages
             .iter()
-            .filter(|p| p.cast_shadow)
             .map(|p| p.original_rows as usize)
             .sum::<usize>();
-        let mut instances = Vec::with_capacity(placements.len() + animated.len() + static_rows);
-        let mut emit = |model: Mat4, blas| {
-            instances.push(RayInstance {
-                transform: transform(model),
-                id_and_mask: 0xff000000,
-                flags: 0,
-                blas,
-            });
-        };
-        for (id, model) in placements {
+        let mut instances = Instances::new(placements.len() + animated.len() + static_rows);
+        for (id, model, surface) in placements {
             if let Some(&blas) = self.bottom.get(&id) {
-                emit(model, blas);
+                instances.emit(model, blas, surface);
             }
         }
-        // Wind uses the same rigid shadow template as entity-backed foliage.
         for page in blocks.pages.iter().flat_map(|p| blocks.sources(p)) {
-            if page.cast_shadow
-                && let Some(&blas) = self.bottom.get(&page.mesh)
-            {
+            if let Some(&blas) = self.bottom.get(&page.mesh) {
                 let delta = page.origin - snapshot.camera.world_pos;
+                let surface = Surface {
+                    material: materials(MaterialKey::new(page.material)),
+                    tint: page.tint,
+                    casts: page.cast_shadow,
+                };
                 for row in &page.rows {
                     let model = row.model_at(delta);
                     if model.is_finite() && model.determinant().abs() >= 1e-12 {
-                        emit(model, blas);
+                        instances.emit(model, blas, surface);
                     }
                 }
             }
@@ -291,7 +333,7 @@ impl RayScene {
                 parts,
                 item.model_at(snapshot.camera.world_pos),
                 palette,
-                &mut emit,
+                &mut |model, b| instances.emit(model, b, binding(*item)),
             )
         });
         if !animated.is_empty() {
@@ -319,24 +361,32 @@ impl RayScene {
                 batch.resources.declare(frame, site)?;
                 batch.resident.declare(frame, site)?;
             }
-            for ((item, _), &blas) in animated.iter().zip(&batch.resident.bottom_addresses) {
-                instances.push(RayInstance {
-                    transform: transform(item.model_at(snapshot.camera.world_pos)),
-                    id_and_mask: 0xff000000,
-                    flags: 0,
+            self.reads.extend(batch.resident.handles());
+            self.reads.push(batch.positions.handle);
+            for ((item, _), blas) in animated.iter().zip(batch.resident.addresses()) {
+                instances.emit(
+                    item.model_at(snapshot.camera.world_pos),
                     blas,
-                });
+                    binding(*item),
+                );
             }
+        }
+        let (address, buffer) = instances.upload(d, &mut slot.bindings)?;
+        self.bindings = address;
+        self.reads.push(buffer);
+        for (_, batch) in &self.resident {
+            self.reads.extend(batch.handles());
         }
         if let Some(frame) = rdg.resources_mut() {
             let site =
                 engine_rhi_vulkan::ResourceSite::new("RayScene", "ClusterAddresses", "Graphics");
             slot.resources.declare(frame, site)?;
+            frame.buffer(buffer, site, false)?;
             for (_, resident) in &self.resident {
                 resident.declare(frame, site)?;
             }
         }
-        let build = RayTopLevel::prepare(d, &mut slot.top, &instances)?;
+        let build = RayTopLevel::prepare(d, &mut slot.top, &instances.tlas)?;
         rdg.add_image_system(
             "MegaGeometryBuildTLAS",
             vec![],
@@ -350,11 +400,11 @@ impl RayScene {
 
 /// Validate the complete palette before emitting the first part. An
 /// invalid joint or a collapsed transform needs the skinned BLAS fallback.
-fn instance_parts(
-    parts: &[(u32, u64)],
+fn instance_parts<T: Copy>(
+    parts: &[(u32, T)],
     model: Mat4,
     palette: &[Mat4],
-    mut emit: impl FnMut(Mat4, u64),
+    mut emit: impl FnMut(Mat4, T),
 ) -> bool {
     if parts.is_empty()
         || parts.iter().any(|&(index, _)| {
@@ -384,7 +434,7 @@ struct SkinnedBatch {
     positions: GpuBuffer,
     vertex_count: u32,
     resources: BuildResources,
-    resident: ResidentClusters,
+    resident: Batch,
     commands: [AccelerationBuild; 3],
 }
 #[repr(C)]
@@ -393,6 +443,7 @@ struct BindVertex {
     position: [f32; 3],
     skin: crate::GpuSkinVertex,
     actor: u32,
+    normal: u32,
 }
 impl SkinnedBatch {
     fn new(d: &Arc<VulkanDevice>, items: &[Actor], dir: Option<&Path>) -> Result<Self> {
@@ -400,6 +451,7 @@ impl SkinnedBatch {
         let mut topology = HashMap::new();
         let mut data = GeometryInput::default();
         let mut input = Vec::new();
+        let mut attributes = Vec::new();
         for (actor, (item, mesh)) in items.iter().enumerate() {
             let t = match topology.entry(item.geometry().mesh.id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -408,12 +460,16 @@ impl SkinnedBatch {
                 }
             };
             t.append(mesh, &mut data);
+            append_attributes(t, mesh, &mut attributes);
             input.extend(t.vertices.iter().map(|&v| {
                 let i = v as usize;
                 BindVertex {
                     position: mesh.positions[i],
                     skin: engine_assets::pack_skin_vertex(mesh.joints[i], mesh.weights[i]),
                     actor: actor as u32,
+                    normal: engine_assets::pack_oct_normal_snorm16x2(
+                        mesh.normals.get(i).copied().unwrap_or([0., 1., 0.]),
+                    ),
                 }
             }));
         }
@@ -441,12 +497,13 @@ impl SkinnedBatch {
             d.clone(),
             engine_rhi_vulkan::MemoryClass::RayTracing,
             "Skinned CLAS vertices",
-            u64::from(vertex_count) * 12,
+            u64::from(vertex_count) * 16,
             storage | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
             GpuOnly,
         )?;
         let mut resources = BuildResources::default();
-        let (resident, commands) = resources.compile(d, &data, Some(&positions))?;
+        let (resident, commands) =
+            Batch::compile(d, &mut resources, &data, &attributes, Some(&positions))?;
         Ok(Self {
             meshes: items.iter().map(|(i, _)| i.geometry().mesh.id).collect(),
             bind,

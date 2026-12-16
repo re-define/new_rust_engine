@@ -20,6 +20,7 @@ struct GiPush {
     lights: u64,
     prev_pixels: u64,
     pixels: u64,
+    bindings: u64,
     direct: u32,
     indirect: u32,
     normal: u32,
@@ -29,7 +30,7 @@ struct GiPush {
     motion: u32,
     step_size: u32,
 }
-const _: () = assert!(std::mem::size_of::<GiPush>() == 112);
+const _: () = assert!(std::mem::size_of::<GiPush>() == 120);
 
 /// Frame-local slots and addresses. A custom probe filter can reuse these
 /// without looking up a name or re-importing the same physical allocation.
@@ -93,6 +94,7 @@ fn prepare(
         camera: fb.camera_buf.device_address,
         vis: t.vis64_buf.device_address,
         tlas: env.gpu_scene.rays.tlas,
+        bindings: env.gpu_scene.rays.bindings,
         probes: probes.address,
         scratch: 0,
         prev_pixels: filter.map_or(0, |(_, prev, _)| prev.address),
@@ -167,16 +169,29 @@ impl RenderSystem for Gi12 {
                 let dir = bb.raw_direct;
                 let mut trace = surface();
                 trace.push(Image::all(dir, Usage::ShaderSampledRead));
+                let mut buffers = vec![
+                    (vis, Buffer::ComputeStorageRead),
+                    (previous.id, Buffer::ComputeStorageRead),
+                    (current.id, Buffer::ComputeStorageReadWrite),
+                    (probes.id, Buffer::ComputeStorageWrite),
+                ];
+                if pc.tlas != 0 {
+                    let scene = &env.gpu_scene;
+                    scene.rays.surface_reads(rdg, &mut buffers);
+                    buffers.push((
+                        rdg.track_buffer(scene.material_table_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ));
+                    buffers.push((
+                        rdg.track_buffer(scene.frame_bufs[env.frame_slot].lights_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ));
+                }
                 rdg.add_system(
                     "Gi12TraceProbes",
                     RdgQueue::Graphics,
                     trace,
-                    vec![
-                        (vis, Buffer::ComputeStorageRead),
-                        (previous.id, Buffer::ComputeStorageRead),
-                        (current.id, Buffer::ComputeStorageReadWrite),
-                        (probes.id, Buffer::ComputeStorageWrite),
-                    ],
+                    buffers,
                     if pc.tlas != 0 {
                         GpuCommand::RayQuery {
                             pipeline: pipes.gi_rt,

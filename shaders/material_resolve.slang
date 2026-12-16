@@ -12,6 +12,7 @@
 import common;
 import skinning;
 import virtual_texture;
+#include "surface.slang"
 
 struct MaterialResolvePush {
     uint64_t vis_frame_bda;
@@ -393,12 +394,13 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     // =========================================================================
     // Compile-Time Specialized Generic Data-Driven Material Evaluation
     // =========================================================================
-    float3 albedo = mat.base_color.rgb * tint.rgb;
-    float roughness = clamp(mat.pbr_params.y, 0.08, 0.98);
-    float metallic = saturate(mat.pbr_params.x);
+    SurfaceData s = baseSurface(mat,eff_mat_idx,tint);
+    float3 albedo = s.base;
+    float roughness = s.rough;
+    float metallic = s.metal;
     uint mat_flags = mat.extra_slots.w;
     float3 abs_wp = world_pos + cam.camera_world_pos.xyz;
-    uint out_shading = SHADING_BIN;
+    s.shading = SHADING_BIN;
 
     // Two-sided normal orientation for PBR/Toon triangle surfaces (Foliage uses symmetric two-sided BRDF!)
     if ((SHADING_BIN == SHADING_PBR || SHADING_BIN == SHADING_TOON)
@@ -574,8 +576,6 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         if (mat.tex_slots.x != 0xFFFFFFFFu) {
             albedo *= vtSampleColorGrad(vf, cam, mat.tex_slots.x, uv, ddx_uv, ddy_uv, px, frame_idx, svt_mip_bias).rgb;
         }
-        // Direct physical HDR radiance authored in `MaterialAsset.emissive` (zero silent multiplier!)
-        albedo = max(albedo, mat.emissive_and_coat.rgb);
     } else {
         // `SHADING_PBR` or `SHADING_TOON`
         if ((mat_flags & MAT_FLAG_UV_LUT) != 0u && mat.tex_slots.y != 0xFFFFFFFFu && !is_voxel_brick) {
@@ -606,27 +606,18 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
                 roughness = lerp(roughness, ws.coat_tint_rough.w, top_coat * 0.72);
             }
         }
-        // Honor non-zero authored emissive on PBR/Toon materials without dropping emission!
-        float max_e = max(mat.emissive_and_coat.r, max(mat.emissive_and_coat.g, mat.emissive_and_coat.b));
-        if (max_e > 0.05) {
-            albedo = albedo * 0.25 + mat.emissive_and_coat.rgb;
-            out_shading = SHADING_EMITTER;
-        }
     }
-
-    // Global wetness darkening + gloss response (0 when dry)
-    float wet = saturate(ws.weather_and_globals.x);
-    if (wet > 0.001 && out_shading != SHADING_EMITTER && SHADING_BIN != SHADING_WATER) {
-        albedo *= lerp(1.0, 0.65, wet);
-        roughness = lerp(roughness, 0.14, wet * 0.75);
-    }
-
+    s.base = albedo;
+    s.rough = roughness;
+    finishSurface(s,saturate(ws.weather_and_globals.x));
+    albedo = s.shading == SHADING_EMITTER ? s.emission : s.base;
+    roughness = s.rough;
     float normVar = 0.25 * (dot(ddx_n, ddx_n) + dot(ddy_n, ddy_n));
     float specAaR2 = min(2.0 * normVar, 0.18);
     float filteredRough = sqrt(saturate(roughness * roughness + specAaR2));
 
     // Write Slim 16 B/px GBuffer (`GBuf_Albedo` + `GBuf_Normal` with Octahedral N & exact SGGX alpha)!
-    gStorageImages[pc.out_albedo_u][px] = packGbufAlbedo(albedo, out_shading, metallic);
+    gStorageImages[pc.out_albedo_u][px] = packGbufAlbedo(albedo, s.shading, metallic);
     gStorageImages[pc.out_normal_u][px] = packGbufNormal(wn, filteredRough, is_voxel_brick, vox_ndf_alpha);
     gStorageImages[pc.out_motion_u][px] = surfaceMotion(cam, inst, pixel_ndc, previous_position, part_slot, eff_mat_idx);
 }

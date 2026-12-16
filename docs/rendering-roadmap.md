@@ -1,6 +1,6 @@
 # 从几何命中到最终像素 · P0–P7 渲染改造计划
 
-[首页](../README.md) · [渲染系统](rendering.md) · [系统图](system-graphs.md) · [Afterlight 场景与复现命令](afterlight.md)
+[逐步实现和实测记录](rendering-progress.md) · [首页](../README.md) · [渲染系统](rendering.md) · [系统图](system-graphs.md) · [Afterlight 场景与复现命令](afterlight.md)
 
 这份设计在动工前写成。基线为 `8164671`，下文的“目前”均指这个版本。各阶段的目标、取舍和验收条件属于设计，实际交付范围、测量结果及偏差在实施中另记。按 P0 到 P7 顺序落地，每步保留可以运行和对照的版本。
 

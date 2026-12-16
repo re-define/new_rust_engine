@@ -4,6 +4,7 @@ mod blocks;
 mod continuity;
 mod dispatch;
 mod ndag;
+mod optics;
 
 /// Keep simulation and skinning probes independent of the active art package.
 fn probe_actor(engine: &mut engine_runtime::EngineRuntime) -> Result<engine_core::EntityId> {

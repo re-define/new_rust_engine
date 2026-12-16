@@ -439,6 +439,10 @@ pub struct GeometryInput {
 pub struct ResidentClusters {
     storage: GpuBuffer,
     pub bottom_addresses: Vec<u64>,
+    /// Original UINT8 template index stream, addressed by ClusterRange.
+    pub indices: GpuBuffer,
+    /// Deformed batches use their slot's position buffer instead.
+    pub positions: Option<GpuBuffer>,
 }
 /// Temporary host inputs, NV templates and build scratch retire with the frame slot.
 #[derive(Default)]
@@ -449,6 +453,10 @@ impl ResidentClusters {
         frame: &mut crate::ResourceFrame,
         site: crate::ResourceSite,
     ) -> Result<()> {
+        frame.buffer(self.indices.handle, site, false)?;
+        if let Some(p) = &self.positions {
+            frame.buffer(p.handle, site, false)?;
+        }
         frame.buffer(self.storage.handle, site, false)
     }
 }
@@ -594,7 +602,9 @@ impl BuildResources {
             )?),
             a,
         );
-        let index = self.keep(upload(d, "TemplateIndices", &data.indices)?);
+        let indices = upload(d, "TemplateIndices", &data.indices)?;
+        let index = indices.device_address;
+        let mut positions = None;
         let vertex = if let Some(buffer) = animated {
             ensure!(
                 buffer.size >= std::mem::size_of_val(data.positions.as_slice()) as u64,
@@ -602,7 +612,10 @@ impl BuildResources {
             );
             buffer.device_address
         } else {
-            self.keep(upload(d, "ClusterVertices", &data.positions)?)
+            let p = upload(d, "ClusterVertices", &data.positions)?;
+            let address = p.device_address;
+            positions = Some(p);
+            address
         };
         let mut dst = Vec::with_capacity(data.clusters.len() * 2 + data.mesh_counts.len());
         let mut src = Vec::with_capacity(data.clusters.len());
@@ -657,6 +670,8 @@ impl BuildResources {
             ResidentClusters {
                 storage,
                 bottom_addresses,
+                positions,
+                indices,
             },
             ops,
         ))
@@ -797,15 +812,31 @@ mod tests {
         );
         let mut temp = BuildResources::default();
         let mesh = GeometryInput {
-            positions: vec![[0., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 1., 0.]],
-            indices: vec![0, 1, 2, 2, 1, 3],
-            clusters: vec![ClusterRange {
-                first_index: 0,
-                first_vertex: 0,
-                triangles: 2,
-                vertices: 4,
-            }],
-            mesh_counts: vec![1],
+            positions: vec![
+                [0., 0., 0.],
+                [0., 1., 0.],
+                [1., 0., 0.],
+                [1., 1., 0.],
+                [2., 0., 0.],
+                [2., 1., 0.],
+                [3., 0., 0.],
+            ],
+            indices: vec![0, 1, 2, 2, 1, 3, 0, 0, 0, 1, 2, 0],
+            clusters: vec![
+                ClusterRange {
+                    first_index: 0,
+                    first_vertex: 0,
+                    triangles: 2,
+                    vertices: 4,
+                },
+                ClusterRange {
+                    first_index: 8,
+                    first_vertex: 4,
+                    triangles: 1,
+                    vertices: 3,
+                },
+            ],
+            mesh_counts: vec![2],
         };
         let (resident, commands) = temp.compile(&device, &mesh, None)?;
         let mut tlas = None;
@@ -814,7 +845,7 @@ mod tests {
             &mut tlas,
             &[RayInstance {
                 transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
-                id_and_mask: 0xff000000,
+                id_and_mask: 0x0200abcd,
                 flags: 0,
                 blas: resident.bottom_addresses[0],
             }],
@@ -849,7 +880,7 @@ mod tests {
             device.clone(),
             MemoryClass::Readback,
             "RayHits",
-            12,
+            64,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::GpuToCpu,
         )?;
@@ -890,8 +921,10 @@ mod tests {
             vk.destroy_shader_module(module, None);
         }
         assert_eq!(
-            bytemuck::cast_slice::<_, u32>(&output.read_mapped()?[..12]),
-            &[1, 1, 0]
+            bytemuck::cast_slice::<_, u32>(&output.read_mapped()?[..64]),
+            &[
+                0xabcd, 0, 0, 0x4040, 0xabcd, 0, 1, 0x8040, 0, 0, 0, 0, 0xabcd, 1, 0, 0x4040
+            ]
         );
         Ok(())
     }

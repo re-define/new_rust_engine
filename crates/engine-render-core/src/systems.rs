@@ -350,7 +350,7 @@ impl RenderSystemGraph {
                 }
                 StreamingStats => stats::collect(scene, &mut frame.transfer.stats),
                 RayScene => {
-                    scene.rays.tlas = 0;
+                    scene.rays.reset();
                     enabled = rays;
                     if rays {
                         scene.rays.prepare(
@@ -358,11 +358,14 @@ impl RenderSystemGraph {
                             &mut gpu,
                             snapshot,
                             assets,
-                            scene.dag_cache_dir.as_deref(),
-                            (
-                                scene.pipelines.ray_skin,
-                                scene.frame_bufs[slot].skins_gpu_buf.device_address,
-                            ),
+                            crate::ray_scene::RayInput {
+                                dir: scene.dag_cache_dir.as_deref(),
+                                skin: (
+                                    scene.pipelines.ray_skin,
+                                    scene.frame_bufs[slot].skins_gpu_buf.device_address,
+                                ),
+                                materials: &|key| scene.surfaces.slot(key),
+                            },
                         )?;
                     }
                 }

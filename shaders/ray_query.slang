@@ -7,10 +7,13 @@ RaytracingAccelerationStructure rayScene(uint64_t addr) {
     return scene;
 }
 
+static const uint RAY_SHADOW = 1u;
+static const uint RAY_SURFACE = 2u;
+
 bool occluded(uint64_t addr, float3 origin, float3 dir, float distance) {
     RayDesc ray = {origin, 0.003, dir, max(0.003, distance)};
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> query;
-    query.TraceRayInline(rayScene(addr), 0, 255, ray);
+    query.TraceRayInline(rayScene(addr), 0, RAY_SHADOW, ray);
     while (query.Proceed()) {}
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
