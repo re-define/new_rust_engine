@@ -21,6 +21,50 @@ uint popLight(inout LightSampleSet s, out float inversePdf) {
     return id;
 }
 
+// Keep the strongest candidate aside until we know its share of the
+// proposal. This avoids pouring a very bright highlight and many small
+// emitters into the same stratum, then amplifying the rare weak samples.
+struct DominantLight {
+    uint id;
+    float mass, strength, total;
+};
+void offerLight(inout LightSampleSet s, inout DominantLight best, uint id, float strength,
+                float guide, float random) {
+    // A moving occluder can reveal the dominant lamp in one frame. Do
+    // not let old visibility demote this test. Guide only the remaining rays.
+    float mass = strength * guide;
+    best.total += strength;
+    if (strength > best.strength) {
+        best.strength = strength;
+        uint oldId = best.id;
+        float oldMass = best.mass;
+        best.id = id;
+        best.mass = mass;
+        id = oldId;
+        mass = oldMass;
+    }
+    if (mass > 0) considerLight(s, id, mass, random);
+}
+void finishLights(inout LightSampleSet s, DominantLight best, float random) {
+    if (best.mass <= 0) return;
+    // The four streams reserve at most one ray for a dominant emitter.
+    // Re-sample the union of two smaller streams by *total* mass. Their
+    // chosen sample retains its original mass for the reciprocal PDF.
+    if (s.total.w > 0 && best.strength * 4 > best.total) {
+        float combined = s.total.z + s.total.w;
+        if (random * combined < s.total.w) {
+            s.id.z = s.id.w;
+            s.mass.z = s.mass.w;
+        }
+        s.total.z = combined;
+        s.id.w = best.id;
+        s.mass.w = best.mass;
+        s.total.w = best.mass;
+    } else {
+        considerLight(s, best.id, best.mass, random);
+    }
+}
+
 // A tile remembers which shadowed emitters were tested and which were visible.
 // These masks can only affect the next proposal. Even a false positive from a
 // hash collision still gets its own current-frame visibility and PDF.

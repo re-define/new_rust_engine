@@ -53,29 +53,47 @@ fn fixture_at(
     Ok((engine, cam, cel.phase))
 }
 
+mod lights;
+
+fn image(
+    e: &mut EngineRuntime,
+    cam: &CameraSnapshot,
+    phase: &str,
+    frames: usize,
+) -> Result<Vec<u8>> {
+    for _ in 1..frames {
+        e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
+    }
+    Ok(
+        e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?
+            .rgba8
+            .unwrap(),
+    )
+}
+
+fn center_pixels(radius: u32) -> impl Iterator<Item = usize> {
+    (SIZE[1] / 2 - radius..SIZE[1] / 2 + radius).flat_map(move |y| {
+        (SIZE[0] / 2 - radius..SIZE[0] / 2 + radius).map(move |x| ((x + y * SIZE[0]) * 4) as usize)
+    })
+}
+
+fn center_mean(frame: &[u8], radius: u32) -> [f32; 3] {
+    let mut result = [0.; 3];
+    for i in center_pixels(radius) {
+        for (c, sum) in result.iter_mut().enumerate() {
+            *sum += f32::from(frame[i + c]);
+        }
+    }
+    result.map(|v| v / (4 * radius * radius) as f32)
+}
+
 fn capture(
     e: &mut EngineRuntime,
     cam: &CameraSnapshot,
     phase: &str,
     frames: usize,
 ) -> Result<[f32; 3]> {
-    for _ in 1..frames {
-        e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
-    }
-    let image = e
-        .step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?
-        .rgba8
-        .unwrap();
-    let mut result = [0.; 3];
-    for y in SIZE[1] / 2 - 20..SIZE[1] / 2 + 20 {
-        for x in SIZE[0] / 2 - 20..SIZE[0] / 2 + 20 {
-            let i = ((x + y * SIZE[0]) * 4) as usize;
-            for (c, sum) in result.iter_mut().enumerate() {
-                *sum += f32::from(image[i + c]);
-            }
-        }
-    }
-    Ok(result.map(|v| v / 1600.))
+    Ok(center_mean(&image(e, cam, phase, frames)?, 20))
 }
 
 #[test]
@@ -229,143 +247,6 @@ fn material_program_matches_baked_value_and_respects_visibility_slice() -> Resul
     assert!(shader[2] > shader[0]);
     assert!((0..3).all(|i| (shader[i] - reference[i]).abs() < 3.));
     assert!((0..3).any(|i| (shader[i] - hidden[i]).abs() > 50.));
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()> {
-    use engine_assets::{
-        MaterialGraph,
-        material_graph::{Input, Node},
-    };
-    use engine_core::EntityTags;
-    use engine_render_core::{DirectMode, LocalShadows};
-    use engine_world::LightComponent;
-    let (mut e, cam, phase) = fixture(RenderOptions {
-        indirect: IndirectMode::Ibl,
-        reflections: SurfaceMode::Off,
-        shadow: ShadowMode::Mega,
-        ..Default::default()
-    })?;
-    let assets = e.assets.clone();
-    let cube = assets.insert_named("visibility/cube", primitives::unit_cube());
-    let matte = assets.insert_named(
-        "visibility/matte",
-        MaterialAsset {
-            roughness: 0.95,
-            ..Default::default()
-        },
-    );
-    let cutout = MaterialAsset {
-        alpha_cutoff: 0.5,
-        program: Some(
-            MaterialGraph {
-                nodes: vec![Node::Input(Input::Parameter), Node::Channel(0, 3)],
-                opacity: Some(1),
-                ..Default::default()
-            }
-            .compile()?,
-        ),
-        ..Default::default()
-    };
-    let blocker = assets.insert_named("visibility/cutout", cutout.clone());
-    for (p, scale, m) in [
-        (DVec3::Z * 4., Vec3::new(12., 12., 0.25), matte.id),
-        (
-            DVec3::new(1.5, 0., 2.4),
-            Vec3::new(1.2, 3., 0.6),
-            blocker.id,
-        ),
-    ] {
-        let id = e.world.spawn(EntitySpawnDesc {
-            mesh: cube.id,
-            material: m,
-            world_position: cam.world_pos + p,
-            scale,
-            bounds_radius: scale.max_element(),
-            ..Default::default()
-        })?;
-        e.world.insert_bundle(
-            id,
-            (
-                ShadowComponent { cast: true },
-                ClusterGeometryComponent {
-                    mode: GeometryMode::Traditional,
-                    ..Default::default()
-                },
-            ),
-        );
-    }
-    let lamp = |e: &mut EngineRuntime, x, y, power| {
-        e.world.spawn(EntitySpawnDesc {
-            tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
-            world_position: cam.world_pos + DVec3::new(x, y, 1.),
-            light: Some(
-                LightComponent::point([1., 0.75, 0.5], power, 10., 0.03).with_casts_shadows(true),
-            ),
-            ..Default::default()
-        })
-    };
-    lamp(&mut e, 3., 0., 36.)?;
-    let blocked = capture(&mut e, &cam, phase, 12)?;
-    e.render_config.options.direct = DirectMode::Clustered;
-    let reference = capture(&mut e, &cam, phase, 8)?;
-    e.render_config.options.local_shadows = LocalShadows::Off;
-    let lit = capture(&mut e, &cam, phase, 8)?;
-    e.render_config.options.local_shadows = LocalShadows::Mega;
-    let mut hole = cutout;
-    hole.parameter[3] = 0.;
-    assets.insert_with_id(blocker.id, hole);
-    let transparent = capture(&mut e, &cam, phase, 8)?;
-    println!(
-        "Shadowed mega {blocked:?}, exact {reference:?}, disabled {lit:?}, cutout {transparent:?}"
-    );
-    assert!(reference[0] + 50. < lit[0] && blocked[0] + 50. < lit[0]);
-    assert!((0..3).all(|i|(blocked[i]-reference[i]).abs()<3. && (lit[i]-transparent[i]).abs()<4.));
-    for i in 0..12 {
-        lamp(
-            &mut e,
-            -2. + i as f64 * 0.35,
-            ((i * 5) % 9) as f64 * 0.28 - 1.,
-            2. + i as f32 * 0.35,
-        )?;
-    }
-    let exact = capture(&mut e, &cam, phase, 15)?;
-    e.render_config.options.direct = DirectMode::Mega;
-    let mut mean = [0.; 3];
-    for _ in 0..16 {
-        let c = capture(&mut e, &cam, phase, 2)?;
-        for i in 0..3 {
-            mean[i] += c[i] / 16.;
-        }
-    }
-    println!("13 lights, exact {exact:?}, sampled mean {mean:?}");
-    assert!((0..3).all(|i| (exact[i] - mean[i]).abs() < 8.));
-    // Keep sky and GI deterministic to isolate the sampled direct term.
-    let mut drift = |mode| -> Result<f64> {
-        e.render_config.options.denoise = mode;
-        let mut previous = Vec::<u8>::new();
-        let mut sum = 0u64;
-        for t in 0..32 {
-            if let Some(now) = e
-                .step_frame(cam.clone(), FrameInput::WARMUP, t >= 16, None, phase)?
-                .rgba8
-            {
-                sum += now
-                    .iter()
-                    .zip(&previous)
-                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
-                    .sum::<u64>();
-                previous = now;
-            }
-        }
-        Ok(sum as f64 / (15. * 3. * f64::from(SIZE[0] * SIZE[1])))
-    };
-    let raw = drift(engine_render_core::DenoiseMode::Off)?;
-    let filtered = drift(engine_render_core::DenoiseMode::RelaxAtrous)?;
-    println!("13 lights frame-to-frame error without TAA {raw:.4} -> {filtered:.4}");
-    assert!(filtered < raw);
     Ok(())
 }
 
@@ -951,136 +832,5 @@ fn thin_reflected_signs_survive_jitter_without_flashing() -> Result<()> {
     println!("Reflected bars under jitter, severe {severe}, bright {bright}, total {pixels}");
     assert!(bright * 20 > pixels && bright * 2 < pixels);
     assert!(severe * 100 < pixels);
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn dense_lighting_tracks_visibility_and_rejects_removed_lights() -> Result<()> {
-    use engine_core::EntityTags;
-    use engine_render_core::{CameraExposure, DenoiseMode, DirectMode, LocalShadows};
-    use engine_world::LightComponent;
-    let (mut e, cam, phase) = fixture(RenderOptions {
-        exposure: CameraExposure::Fixed { gain_ev: 0. },
-        direct: DirectMode::Clustered,
-        indirect: IndirectMode::Ibl,
-        reflections: SurfaceMode::Off,
-        local_shadows: LocalShadows::Mega,
-        shadow: ShadowMode::Mega,
-        ..Default::default()
-    })?;
-    let mat = e.assets.insert_named(
-        "dense/matte",
-        MaterialAsset {
-            roughness: 0.84,
-            base_color: [0.64, 0.64, 0.64, 1.],
-            ..Default::default()
-        },
-    );
-    panel(&mut e, &cam, mat.id, 4., 22.)?;
-    let mesh = e
-        .assets
-        .insert_named("dense/block", primitives::unit_cube());
-    // The camera can see the center. Its shadow rays can see just one bank.
-    let block = e.world.spawn(EntitySpawnDesc {
-        world_position: cam.world_pos + DVec3::new(1.14, 0., 2.35),
-        mesh: mesh.id,
-        material: mat.id,
-        scale: Vec3::new(1.4, 6., 0.2),
-        bounds_radius: 6.,
-        ..Default::default()
-    })?;
-    e.world.insert_bundle(
-        block,
-        (
-            ShadowComponent { cast: true },
-            ClusterGeometryComponent {
-                mode: GeometryMode::Traditional,
-                ..Default::default()
-            },
-        ),
-    );
-    let dark = capture(&mut e, &cam, phase, 8)?;
-    let mut ids = Vec::new();
-    // Shuffle the two banks so no light ordering can separate the colors
-    // into different strata and make the estimate artificially exact.
-    let mut lamps: [i32; 96] = std::array::from_fn(|i| i as i32);
-    let mut random = 19237_u32;
-    for i in (1..lamps.len()).rev() {
-        random = random.wrapping_mul(1664525).wrapping_add(1013904223);
-        lamps.swap(i, ((random >> 8) as usize) % (i + 1));
-    }
-    for i in lamps {
-        let side = if i % 2 == 0 { 1. } else { -1. };
-        let x = side * (1.6 + 0.17 * f64::from((i / 2) % 8));
-        let y = 0.5 * f64::from(i / 16) - 1.25;
-        let color = if side > 0. {
-            [1., 0.18, 0.03]
-        } else {
-            [0.04, 0.48, 1.]
-        };
-        ids.push(e.world.spawn(EntitySpawnDesc {
-            world_position: cam.world_pos + DVec3::new(x, y, 0.65),
-            tags: EntityTags::PERSISTENT | EntityTags::LIGHT,
-            light: Some(LightComponent::point(color, 0.45, 10., 0.025).with_casts_shadows(true)),
-            ..Default::default()
-        })?);
-    }
-    let exact = capture(&mut e, &cam, phase, 10)?;
-    e.render_config.options.direct = DirectMode::Mega;
-    let mut stats = |mode| -> Result<([f32; 3], f32)> {
-        e.render_config.options.denoise = mode;
-        let mut sum = [0.; 3];
-        let mut change = 0_u64;
-        let mut previous = Vec::new();
-        for i in 0..56 {
-            let Some(now) = e
-                .step_frame(cam.clone(), FrameInput::WARMUP, i >= 24, None, phase)?
-                .rgba8
-            else {
-                continue;
-            };
-            for y in 70..110 {
-                for x in 140..180 {
-                    let p = ((y * SIZE[0] + x) * 4) as usize;
-                    for k in 0..3 {
-                        sum[k] += f32::from(now[p + k]);
-                        if !previous.is_empty() {
-                            change += u64::from(now[p + k].abs_diff(previous[p + k]));
-                        }
-                    }
-                }
-            }
-            previous = now;
-        }
-        Ok((
-            sum.map(|s| s / (1600. * 32.)),
-            change as f32 / (1600. * 3. * 31.),
-        ))
-    };
-    let (raw, drift) = stats(DenoiseMode::Off)?;
-    let (filtered, residual) = stats(DenoiseMode::RelaxAtrous)?;
-    e.world.despawn(block);
-    let first = capture(&mut e, &cam, phase, 1)?;
-    let after = capture(&mut e, &cam, phase, 11)?;
-    e.render_config.options.direct = DirectMode::Clustered;
-    let unblocked = capture(&mut e, &cam, phase, 8)?;
-    e.render_config.options.direct = DirectMode::Mega;
-    capture(&mut e, &cam, phase, 16)?;
-    for id in ids {
-        e.world.despawn(id);
-    }
-    let removed = capture(&mut e, &cam, phase, 1)?;
-    println!(
-        "96 lamps, exact {exact:?}, raw {raw:?}, filtered {filtered:?}, drift {drift:.4} -> {residual:.4}"
-    );
-    println!("Revealed {first:?} -> {after:?} vs {unblocked:?}, removed {removed:?} vs {dark:?}");
-    assert!(exact[2] > exact[0] + 30. && unblocked[0] > exact[0] + 30.);
-    assert!((0..3).all(|i| (filtered[i] - exact[i]).abs() < 5.));
-    assert!(residual < 1.4 && residual < drift * 0.15);
-    assert!((first[0] - unblocked[0]).abs() < 30.);
-    assert!(
-        (0..3).all(|i| (after[i] - unblocked[i]).abs() < 6. && (removed[i] - dark[i]).abs() < 3.)
-    );
     Ok(())
 }

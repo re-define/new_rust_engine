@@ -1,6 +1,6 @@
 # P0–P7 渲染实现与实测
 
-[改造前的设计和验收方法](rendering-roadmap.md) · [渲染系统](rendering.md) · [复现测试](../CONTRIBUTING.md)
+[改造前的设计和验收方法](rendering-roadmap.md) · [渲染系统](rendering.md) · [后续多光源与闪烁修复](direct-lighting.md) · [复现测试](../CONTRIBUTING.md)
 
 每节记录对应阶段的行为。后续阶段会继续调整算法和性能。基线取 `8164671` 的 Release，RTX 5070，Afterlight 1920×1080，20.65 时、48 名 NPC，关粒子，默认机位 1200 帧，单轮无插桩为 152.5 FPS。表中涉及屏幕颜色的数字均为 8 位显示值，不能用于推算物理能量。
 

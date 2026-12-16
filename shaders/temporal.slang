@@ -14,15 +14,15 @@ struct TemporalPush {
 
 struct Receiver {
     float3 p,n;
-    float depth;
+    float depth,roughness;
     float4 motion;
     uint lighting;
 };
 bool receiver(GpuCamera cam,uint2 px,out Receiver s) {
     s=(Receiver)0;
-    float rough,a;
+    float a;
     bool sggx;
-    if(!unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),s.n,rough,sggx,a) ||
+    if(!unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),s.n,s.roughness,sggx,a) ||
        !reconstructWorldPosFromVis64(cam,pc.vis,px,cam.screen_and_counts.xy,s.p)) return false;
     s.depth=abs(mul(cam.view,float4(s.p,1)).z);
     s.motion=gTextures[pc.motion].Load(int3(px,0));
@@ -113,20 +113,44 @@ void cs_direct(uint3 id:SV_DispatchThreadID) {
     float2 moments=float2(y,min(y*y,65000.0));
     uint age=1;
     uint4 old;
-    if(previousSample(cam,px,s,2,old)) {
-        float3 sum=value,sum2=value*value;
-        float count=1;
-        [unroll]for(int k=0;k<4;k++) {
-            int2 tap=int2(px)+plusKernel[k];
-            if(any(tap<0) || any(tap>=int2(cam.screen_and_counts.xy)))continue;
-            uint v=signal[indexOf(cam,uint2(tap))];
-            if(v==0)continue;
-            float4 m=gTextures[pc.motion].Load(int3(tap,0));
-            if(m.w!=s.motion.w || abs(m.z-s.motion.z)>max(0.05,0.04*s.motion.z))continue;
-            float3 c=unpackRadiance(v-1u);
-            sum+=c;sum2+=c*c;count++;
-        }
-        float3 avg=sum/count;
+    bool valid=previousSample(cam,px,s,2,old);
+    // A reset has no temporal support. Use only current samples from the
+    // same receiver and avoid widening a narrow highlight across a crease.
+    float3 sum=value,sum2=value*value;
+    float count=1;
+    [unroll]for(int k=0;k<4;k++) {
+        int2 tap=int2(px)+plusKernel[k];
+        if(any(tap<0) || any(tap>=int2(cam.screen_and_counts.xy)))continue;
+        uint v=signal[indexOf(cam,uint2(tap))];
+        if(v==0)continue;
+        float4 m=gTextures[pc.motion].Load(int3(tap,0));
+        if(m.w!=s.motion.w || abs(m.z-s.motion.z)>max(0.05,0.04*s.motion.z))continue;
+        float3 n;
+        float roughness,a;
+        bool sggx;
+        if(!unpackGbufNormal(gTextures[pc.normal].Load(int3(tap,0)),n,roughness,sggx,a)
+          || dot(n,s.n)<0.94 || abs(s.roughness-roughness)>0.12)continue;
+        float3 c=unpackRadiance(v-1u);
+        sum+=c;sum2+=c*c;count++;
+    }
+    float3 avg=sum/count;
+    // A moving blocker can expose a whole bank of lamps without
+    // changing the receiver, material or lamp revisions.
+    bool changed = !valid;
+    if (valid && pc.oldTiles != 0) {
+        uint2 grid = (cam.screen_and_counts.xy + 7) / 8;
+        uint tile = (px.y/8) * grid.x + px.x/8;
+        float2 uv = (float2(px)+0.5)/cam.screen_and_counts.xy;
+        VisibilityGuide now = ((VisibilityGuide*)(pc.tiles+16))[tile];
+        VisibilityGuide last = readGuide(cam,pc.oldTiles,uv,s.motion);
+        changed = visibilityChanged(now,last);
+    }
+    if (changed) {
+        // Cold starts and disocclusions use only current illumination.
+        filtered=avg;
+        float mean=luma(avg);
+        moments=float2(mean,min(mean*mean,65000.0));
+    } else {
         float3 sigma=sqrt(max(0,sum2/count-avg*avg));
         float2 previous=unpackPair(old.y);
         float noise=sqrt(max(0.0,previous.y-previous.x*previous.x));
@@ -136,34 +160,15 @@ void cs_direct(uint3 id:SV_DispatchThreadID) {
         float rejected=luma(abs(prior-clipped))/(0.01+luma(prior));
         float speed=length(s.motion.xy*cam.screen_and_counts.xy);
         uint limit=uint(lerp(14.0,3.0,saturate(speed/10.0+rejected)));
-        // A moving blocker can expose a whole bank of lamps without
-        // changing the receiver, material or lamp revisions.
-        bool changed = false;
-        if (pc.oldTiles != 0) {
-            uint2 grid = (cam.screen_and_counts.xy + 7) / 8;
-            uint tile = (px.y/8) * grid.x + px.x/8;
-            float2 uv = (float2(px)+0.5)/cam.screen_and_counts.xy;
-            VisibilityGuide now = ((VisibilityGuide*)(pc.tiles+16))[tile];
-            VisibilityGuide last = readGuide(cam,pc.oldTiles,uv,s.motion);
-            changed = visibilityChanged(now,last);
-        }
-        if (changed) {
-            // The old PDF undersamples a just revealed lamp. Pool fresh
-            // observations for this frame only, with no old illumination.
-            filtered=avg;
-            float mean=luma(avg);
-            moments=float2(mean,min(mean*mean,65000.0));
-        } else {
-            age=min((old.z>>27)+1,limit);
-            filtered=lerp(clipped,value,1.0/age);
-            moments=lerp(previous,moments,1.0/age);
-        }
-        // Add the correction to the original FP16 lighting, keeping the
-        // deterministic part intact and avoiding quantization on a reset.
-        float4 original=gStorageImages[pc.image][px];
-        original.rgb=max(0.0,original.rgb+filtered-value);
-        gStorageImages[pc.image][px]=original;
+        age=min((old.z>>27)+1,limit);
+        filtered=lerp(clipped,value,1.0/age);
+        moments=lerp(previous,moments,1.0/age);
     }
+    // Add the correction to the original FP16 lighting, keeping the
+    // deterministic part intact, including during history resets.
+    float4 original=gStorageImages[pc.image][px];
+    original.rgb=max(0.0,original.rgb+filtered-value);
+    gStorageImages[pc.image][px]=original;
     ((uint4*)pc.current)[i]=uint4(packRadiance(filtered),packPair(moments),guide(s,age));
 }
 

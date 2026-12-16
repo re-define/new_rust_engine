@@ -113,4 +113,26 @@ void main() {
        && guideWeight(blind,1)<guideWeight(seen,0);
     observeLight(blind,128,true);
     r[45]=guideWeight(blind,0)==1 && sizeof(VisibilityGuide)==32;
+    // Even a previously blocked candidate above a quarter of the
+    // unguided mass retains a guaranteed test. Weights on the two
+    // merged strata must include the discarded representative.
+    LightSampleSet picked=(LightSampleSet)0;
+    DominantLight best=(DominantLight)0;
+    [unroll] for(uint j=0;j<4;++j) offerLight(picked,best,j,1,1,0.5);
+    offerLight(picked,best,9,2,0.12,0.9);
+    finishLights(picked,best,0.1);
+    r[46]=picked.id.w==9 && picked.mass.w==picked.total.w &&
+          picked.total.z==2 && picked.mass.z==1 && picked.id.z==1;
+    // The ordinary path must retain all four live candidates and never
+    // scale a lone sample, even if the strongest light arrived first.
+    picked=(LightSampleSet)0;
+    best=(DominantLight)0;
+    [unroll] for(uint j=0;j<4;++j) offerLight(picked,best,j,4-j,0.6,0.9);
+    finishLights(picked,best,0.9);
+    r[47]=all(picked.id==uint4(0,3,2,1)) && all(picked.mass==picked.total);
+    picked=(LightSampleSet)0;
+    best=(DominantLight)0;
+    [unroll] for(uint j=0;j<5;++j) offerLight(picked,best,j,1,1,0.9);
+    finishLights(picked,best,0.9);
+    r[48]=all(picked.mass==1) && all(picked.total==float4(2,1,1,1)) && picked.id.x==1;
 }
