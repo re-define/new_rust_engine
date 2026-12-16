@@ -34,7 +34,11 @@
 
 `.clod` 是源网格，`.ndag` 是[分页派生数据](../../crates/engine-assets/src/dag_paging.rs)，`.wcell` v2 记录共享、远景和详细行。`static.rpack` 独立保存紧凑放置与 HLOD 网格。简化策略变更需要使几何派生键失效。改动场景分组与表示构建时需要重新导出。部署仍需构建器使用的[原始资源](../../assets/README.md)。
 
-[QEM](../../crates/engine-assets/src/dag_bvh/qem.rs)在端点变更后重新估价，锁住开口和非流形边界，检查共同邻居、翻面和相对初始面的累计转角。普通 UV 材质仅合并同位置、同 UV 和近似同法线的顶点。世界投影的 HLOD 模板可按位置合并。[双向表面距离](../../crates/engine-assets/src/dag_bvh/surface.rs)仅对满足面数约束的静态 HLOD 候选计算。NDAG 仍沿用簇级误差。
+[QEM](../../crates/engine-assets/src/dag_bvh/qem.rs)在端点变更后重新估价，锁住开口和非流形边界，检查共同邻居、翻面和相对初始面的累计转角。普通 UV 材质仅合并同位置、同 UV 和近似同法线的顶点。世界投影的 HLOD 模板可以忽略普通 UV 接缝，仍需保留硬法线与编码在 UV 里的顶点属性。[双向表面距离](../../crates/engine-assets/src/dag_bvh/surface.rs)仅对满足面数约束的静态 HLOD 候选计算。NDAG 仍沿用簇级误差。
+
+若一个非退化三角形的三个有效顶点法线分量在 0.00001 内相等，简化器把这三个端点标为平面端点。平面端点和倒角端点合并时只允许保留平面端点。两个平面端点之间仅在法线差向量长度平方不超过 0.0001 时允许合并。若另一端已因边界或拓扑被锁定，两个方向都不可行就舍弃候选。重新估价时按最新代表顶点再判断一次。这样仍可削减同一平面上的内部细分，也能防止短倒角把倾斜法线扩散到大面积金属面。
+
+NDAG 和 [HLOD 简化模板](../../crates/engine-render-core/src/static_scene/aggregate/cache.rs)共同把 `SIMPLIFICATION_REVISION` 计入缓存键。版本 7 会在下次加载或 `--bake-dags` 时重新生成对应的派生数据，NDAG v11 文件布局不变。已发布的 `static.rpack` 内含简化结果，需要重新导出。参见[诊所门面的逐帧验证](../reconstruction.md#辨别几何切换引起的亮斑)。
 
 ## 调用关系与源码
 

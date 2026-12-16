@@ -221,6 +221,11 @@ impl RenderConfig {
             self.options.denoise
         }
     }
+    /// Even a full light list samples points on finite area emitters.
+    pub fn filter_direct_samples(&self) -> bool {
+        self.denoiser() != DenoiseMode::Off
+            && (self.options.direct == DirectMode::Mega || self.local_shadows_enabled())
+    }
     pub fn uses_world_cache(&self) -> bool {
         self.options.indirect == IndirectMode::Gi12
             && self.options.radiance_cache != RadianceMode::Off
@@ -320,7 +325,8 @@ pub struct FilteredShadow(pub ComputeBuffer);
 #[derive(Clone, Copy)]
 pub struct StochasticDirect {
     pub samples: ComputeBuffer,
-    pub visibility: PixelHistory,
+    /// Only light selection uses the optional per-tile visibility guide.
+    pub visibility: Option<PixelHistory>,
 }
 #[derive(Clone, Copy)]
 pub struct SpecularSignal {
@@ -528,6 +534,27 @@ pub trait RenderSystem: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sampled_direct_history_follows_shadow_and_denoiser_ownership() {
+        let mut config = RenderConfig::default();
+        config.options.direct = DirectMode::Clustered;
+        config.options.local_shadows = LocalShadows::Off;
+        assert!(!config.filter_direct_samples());
+        config.options.local_shadows = LocalShadows::Contact;
+        assert!(config.filter_direct_samples());
+        config.enable_shadows = false;
+        assert!(!config.filter_direct_samples());
+        config.options.direct = DirectMode::Mega;
+        assert!(config.filter_direct_samples());
+        config.options.denoise = DenoiseMode::Off;
+        assert!(!config.filter_direct_samples());
+        config.options.denoise = DenoiseMode::RelaxAtrous;
+        config.options.reconstruction.mode =
+            crate::reconstruction::ReconstructionMode::RayReconstruction;
+        assert!(!config.filter_direct_samples());
+        assert!(config.integrate_probes());
+    }
+
     #[test]
     fn light_and_surface_queries_route_independently() -> Result<()> {
         let mut c = RenderConfig::default();

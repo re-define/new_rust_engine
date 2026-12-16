@@ -1,6 +1,11 @@
 //! Garland-Heckbert simplification shared by rigid and mixed geometry.
 use super::*;
 
+/// Shared by the paged DAG and static proxy caches. Bump when the same
+/// source mesh can produce a different cut without a binary format change.
+pub const SIMPLIFICATION_REVISION: u32 = 7;
+const NORMAL_SEAM_SQ: f32 = 0.0001;
+
 /// Symmetric 4×4 Garland-Heckbert Quadric Error Matrix stored compactly in 10 `f64`s.
 #[derive(Clone, Copy, Default)]
 struct Quadric {
@@ -101,7 +106,7 @@ pub(super) fn simplification_vertices(mesh: &MeshAsset, world_uv: bool) -> Vec<u
             let j = *first.entry((p.map(bits), uv)).or_insert(i);
             let normal = |k| mesh.normals.get(k).copied().map(Vec3::from_array);
             match (normal(i), normal(j)) {
-                (Some(a), Some(b)) if a.distance_squared(b) <= 0.0001 => j as u32,
+                (Some(a), Some(b)) if a.distance_squared(b) <= NORMAL_SEAM_SQ => j as u32,
                 (None, None) => j as u32,
                 _ => i as u32,
             }
@@ -257,6 +262,7 @@ pub(super) fn simplify(
         .collect::<Vec<_>>();
     let nv = l2g.len();
     let mut locked = vec![false; nv];
+    let mut flat = vec![false; nv];
     let mut edge_use: HashMap<(usize, usize), u32> = HashMap::with_capacity(local_tris.len() * 2);
     let mut quadrics = vec![Quadric::default(); nv];
     let mut normals = Vec::with_capacity(local_tris.len());
@@ -270,10 +276,17 @@ pub(super) fn simplify(
         normals.push(n.normalize_or_zero());
         let area2 = n.length();
         if area2 > 1e-8 {
+            // A short bevel edge can control a very large triangle. Its
+            // squared length is a poor bound on the change in specular light.
+            // Mark constant *authored* normals separately from smooth curves.
+            let [a, b, c] = t.map(|i| vertices[i].n);
+            let planar =
+                a.length_squared() > 0.5 && a.abs_diff_eq(b, 1e-5) && a.abs_diff_eq(c, 1e-5);
             let nn = n / area2;
             let d = -nn.dot(p0);
             let q = Quadric::from_plane(nn.x as f64, nn.y as f64, nn.z as f64, d as f64);
             for k in 0..3 {
+                flat[t[k]] |= planar;
                 quadrics[t[k]].add(&q);
                 adj_tris[t[k]].push(ti);
             }
@@ -315,31 +328,42 @@ pub(super) fn simplify(
 
     let pos = |i: usize| Vec3::from_array(positions[l2g[i] as usize]);
     let candidate = |a: usize, b: usize, q: &[Quadric]| {
+        let va = vertices[a];
+        let vb = vertices[b];
+        let angle = va.n.distance_squared(vb.n);
+        // Keep a planar endpoint when contracting its bevel. A planar
+        // endpoint may still move to another one with the same normal,
+        // so this constraint survives chains of collapses without pinning
+        // the interior of a tessellated panel.
+        let pin_a = locked[a] || flat[a] && (!flat[b] || angle > NORMAL_SEAM_SQ);
+        let pin_b = locked[b] || flat[b] && (!flat[a] || angle > NORMAL_SEAM_SQ);
+        if pin_a && pin_b {
+            return None;
+        }
         let mut both = q[a];
         both.add(&q[b]);
         let pa = pos(a);
         let pb = pos(b);
         let ca = both.eval(pa);
         let cb = both.eval(pb);
-        let keep_v = locked[b] || (!locked[a] && cb < ca);
+        let keep_v = pin_b || (!pin_a && cb < ca);
         let cost = if keep_v { cb } else { ca };
-        let va = vertices[a];
-        let vb = vertices[b];
-        let angle = (va.n - vb.n).length_squared();
         let texel = (va.uv - vb.uv).length_squared().min(1.);
         let contrast = va.optical.difference(&vb.optical);
         let change = (0.04 + priority * 0.14) * angle + 0.015 * texel + 0.15 * contrast * contrast;
-        CollapseCandidate {
+        Some(CollapseCandidate {
             cost: cost.max(0.) + f64::from(pa.distance_squared(pb)) * (0.0025 + f64::from(change)),
             u: a,
             v: b,
             keep_v,
-        }
+        })
     };
     let mut heap = BinaryHeap::with_capacity(edge_use.len());
     for (&(u, v), &uses) in &edge_use {
-        if uses == 2 && !(locked[u] && locked[v]) {
-            heap.push(candidate(u, v, &quadrics));
+        if uses == 2
+            && let Some(edge) = candidate(u, v, &quadrics)
+        {
+            heap.push(edge);
         }
     }
 
@@ -351,14 +375,16 @@ pub(super) fn simplify(
         let Some(cand) = heap.pop() else { break };
         let ru = find(&mut remap, cand.u);
         let rv = find(&mut remap, cand.v);
-        if ru == rv || (locked[ru] && locked[rv]) {
+        if ru == rv {
             continue;
         }
 
         // Previous contractions may have moved both endpoints, accumulated
         // more planes, or changed which endpoint must stay fixed. Never
         // collapse a long chain at the original cost of its shortest edge.
-        let current = candidate(ru, rv, &quadrics);
+        let Some(current) = candidate(ru, rv, &quadrics) else {
+            continue;
+        };
         if current.cost > cand.cost {
             heap.push(current);
             continue;
@@ -477,6 +503,59 @@ pub(super) fn simplify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_bevel_does_not_bend_the_shading_of_a_flat_panel() {
+        // Only the middle column has free endpoints. Pure point-to-plane
+        // cost would replace the top of the panel with the first bevel row.
+        let mut mesh = crate::primitives::unit_cube();
+        mesh.positions.clear();
+        mesh.normals.clear();
+        mesh.uvs.clear();
+        let mut triangles = vec![];
+        for (row, (y, z, tilt)) in [
+            (0., 0., 0.),
+            (1., 0., 0.),
+            (1.012, -0.003, 0.5),
+            (1.024, -0.012, 1.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for column in 0..3 {
+                mesh.positions.push([column as f32 - 1., y, z]);
+                mesh.normals
+                    .push(Vec3::new(0., tilt, 1.).normalize().to_array());
+                if row < 3 && column < 2 {
+                    let a = 3 * row as u32 + column;
+                    triangles.extend([[a, a + 1, a + 3], [a + 1, a + 4, a + 3]]);
+                }
+            }
+        }
+        let reduce = |mesh: &MeshAsset, target, limit| {
+            let metric = Metric {
+                mesh,
+                surface: None,
+                world_uv: false,
+            };
+            simplify(metric, &triangles, &HashSet::new(), target, limit).0
+        };
+        for limit in [None, Some(0.02)] {
+            let cut = reduce(&mesh, 10, limit);
+            assert_eq!(cut.len(), 10, "still simplify the bevel");
+            assert!(
+                cut.iter().flatten().any(|&i| i == 4),
+                "lost the planar endpoint"
+            );
+            assert!(!cut.iter().flatten().any(|&i| i == 7));
+        }
+        // If the entire strip is planar both interior vertices can go.
+        mesh.normals.fill(Vec3::Z.to_array());
+        for p in &mut mesh.positions {
+            p[2] = 0.;
+        }
+        assert_eq!(reduce(&mesh, 8, None).len(), 8);
+    }
 
     #[test]
     fn repeated_collapses_reprice_edges_and_keep_orientation() {

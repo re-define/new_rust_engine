@@ -82,6 +82,7 @@ fn fingerprint(source: &MeshAsset, surface: Option<&BakeSurface>, world_uv: bool
     let mut h = DefaultHasher::new();
     (
         REVISION,
+        engine_assets::dag_bvh::SIMPLIFICATION_REVISION,
         surface.map_or(0, BakeSurface::key),
         TARGET,
         MAX_MERGED_TRIANGLES,

@@ -153,8 +153,7 @@ impl RenderSystem for DirectLighting {
         }
         bb.insert_custom(engine_render_core::SkySpecular(specular));
         let mut guide = [0; 2];
-        let mut samples_bda = 0;
-        if mega {
+        let visibility = if mega {
             images.push(RdgImageAccess::all(
                 bb.motion_vectors,
                 RdgUsage::ShaderSampledRead,
@@ -175,19 +174,23 @@ impl RenderSystem for DirectLighting {
             buffers.push((new.id, RdgBufferUsage::ComputeStorageReadWrite));
             rdg.mark_external_buffer_output(new.id);
             guide[1] = new.address;
-            if env.config.denoiser() != engine_render_core::DenoiseMode::Off {
-                let samples =
-                    env.compute_buffer(rdg, "StochasticDirect", u64::from(w) * u64::from(h) * 4)?;
-                buffers.push((samples.id, RdgBufferUsage::ComputeStorageWrite));
-                samples_bda = samples.address;
-                bb.insert_custom(engine_render_core::StochasticDirect {
-                    samples,
-                    visibility: engine_render_core::PixelHistory {
-                        previous: old,
-                        current: new,
-                    },
-                });
-            }
+            Some(engine_render_core::PixelHistory {
+                previous: old,
+                current: new,
+            })
+        } else {
+            None
+        };
+        let mut samples_bda = 0;
+        if env.config.filter_direct_samples() {
+            let samples =
+                env.compute_buffer(rdg, "StochasticDirect", u64::from(w) * u64::from(h) * 4)?;
+            buffers.push((samples.id, RdgBufferUsage::ComputeStorageWrite));
+            samples_bda = samples.address;
+            bb.insert_custom(engine_render_core::StochasticDirect {
+                samples,
+                visibility,
+            });
         }
         buffers.push((
             rdg.track_buffer(fb.lights_buf.handle),

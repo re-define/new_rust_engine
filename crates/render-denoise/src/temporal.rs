@@ -3,7 +3,7 @@
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DenoiseMode, DirectMode, FilteredShadow, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer,
+    DenoiseMode, FilteredShadow, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer,
     RdgImageAccess as Image, RdgQueue, RdgUsage as Access, RenderBlackboard, RenderContext,
     RenderSystem, SpecularSignal, StochasticDirect, SurfaceMode,
 };
@@ -41,7 +41,7 @@ impl RenderSystem for Temporal {
                         && env.snapshot.scene.primary_shadow_light_idx
                             < env.gpu_scene.active_light_count
                 }
-                Self::Direct => c.options.direct == DirectMode::Mega,
+                Self::Direct => c.filter_direct_samples(),
                 Self::Reflection => c.options.reflections != SurfaceMode::Off,
             }
     }
@@ -87,11 +87,13 @@ impl RenderSystem for Temporal {
                 else {
                     return Ok(());
                 };
-                if !tiles.previous.fresh {
-                    buffers.push((tiles.previous.id, Buffer::ComputeStorageRead));
+                if let Some(tiles) = tiles {
+                    if !tiles.previous.fresh {
+                        buffers.push((tiles.previous.id, Buffer::ComputeStorageRead));
+                    }
+                    buffers.push((tiles.current.id, Buffer::ComputeStorageRead));
+                    visibility = [tiles.previous_address(), tiles.current.address];
                 }
-                buffers.push((tiles.current.id, Buffer::ComputeStorageRead));
-                visibility = [tiles.previous_address(), tiles.current.address];
                 buffers.push((samples.id, Buffer::ComputeStorageRead));
                 images.push(Image::all(bb.raw_direct, Access::ComputeStorageReadWrite));
                 (

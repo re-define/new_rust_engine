@@ -526,7 +526,7 @@ mod surface;
 use qem::simplification_vertices;
 #[cfg(test)]
 use qem::simplify_group_qem;
-pub use qem::simplify_static_mesh;
+pub use qem::{SIMPLIFICATION_REVISION, simplify_static_mesh};
 
 /// Group clusters at one DAG level (separate passes for Triangle Clusters via edge-adjacency and
 /// Voxel Clusters via spatial nearest-centroid grouping, matching UE `ClusterDAG.cpp:365-380`!).
