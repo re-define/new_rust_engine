@@ -13,7 +13,7 @@ struct DenoisePush {
     uint width;
     uint height;
     uint mode; // 0 = pass-through, 1 = spatial edge-stopping atrous
-    uint _pad0;
+    uint albedo;
 };
 
 [[vk::push_constant]] ConstantBuffer<DenoisePush> pc;
@@ -29,8 +29,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     // AO image shares its memory with the output of this pass.
     float4 indirect = gTextures[pc.in_indirect_slot].Load(int3(tid.xy, 0));
     float3 centerI = indirect.rgb;
+    float3 base;
+    uint model;
+    float metal;
+    unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(tid.xy,0)),base,model,metal);
+    base=model==SHADING_EMITTER?float3(0):saturate(base);
     if (pc.mode == 0u) {
-        gStorageImages[pc.out_resolved_slot][tid.xy] = float4(centerD + centerI, indirect.a);
+        gStorageImages[pc.out_resolved_slot][tid.xy] = float4(centerD + base*centerI, indirect.a);
         return;
     }
 
@@ -71,6 +76,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    float3 resolved = centerD + accumI / max(wSum, 1e-4);
+    float3 resolved = centerD + base*accumI / max(wSum, 1e-4);
     gStorageImages[pc.out_resolved_slot][tid.xy] = float4(resolved, indirect.a);
 }

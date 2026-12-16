@@ -1,6 +1,16 @@
 //! CPU systems consuming a frame's immutable render component columns.
 use super::batches::IndexedBatches;
 use super::*;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ViewKey {
+    size: [u32; 2],
+    projection: [u32; 3],
+    options: crate::RenderOptions,
+    taa: bool,
+    shadows: bool,
+    surface_epoch: u32,
+}
 use crate::GeometryTuning;
 use crate::snapshot::CameraPacket;
 
@@ -546,20 +556,42 @@ impl GpuSceneCache {
         }
 
         let direction = (cam.target - cam.world_pos).as_vec3().normalize_or_zero();
+        let view_key = ViewKey {
+            size: [cam.width, cam.height],
+            projection: [
+                cam.fov_y_rad.to_bits(),
+                cam.aspect.to_bits(),
+                cam.near.to_bits(),
+            ],
+            options: config.options,
+            taa: config.enable_taa,
+            shadows: config.shadows_enabled(),
+            surface_epoch: self.surfaces.edits,
+        };
+        let prev_eye = (self.last_cam_world_pos - cam_wp).as_vec3();
+        let prev_jitter = self.previous_jitter;
+        // Changing a rendering algorithm invalidates its samples, not the
+        // camera adaptation or the elapsed time for world displacement.
+        let pipeline_changed = self.previous_view != Some(view_key);
         let camera_cut = snapshot.time.resets_history()
             || snapshot.time.frame_id <= 1
             || direction.dot(self.last_view_direction) < 0.7
             || snapshot.time.frame_id != self.last_frame_index.wrapping_add(1)
             || (cam_wp - self.last_cam_world_pos).length() > 25.0;
+        self.previous_view = Some(view_key);
+        self.previous_jitter = cam.jitter_ndc;
         self.last_view_direction = direction;
         self.last_cam_world_pos = cam_wp;
         self.last_frame_index = snapshot.time.frame_id;
-        let mut camera_flags = if camera_cut {
+        let mut camera_flags = if camera_cut || pipeline_changed {
             CAMERA_FLAG_RESET_HISTORY
         } else {
             0
         };
 
+        if camera_cut {
+            camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT;
+        }
         if config.shadows_enabled() {
             camera_flags |= crate::layout::draw_flags::CAMERA_FLAG_SUN_SHADOW;
         }
@@ -614,7 +646,7 @@ impl GpuSceneCache {
                 cam.jitter_ndc[0],
                 cam.jitter_ndc[1],
                 config.taa_blend,
-                config.denoise_mode as u32 as f32,
+                config.options.denoise as u32 as f32,
             ],
             scene_origin_delta: [
                 scene_origin_delta.x,
@@ -643,6 +675,11 @@ impl GpuSceneCache {
             cache_fraction: (cam_wp - anchor * cell).as_vec3().to_array(),
             sky_revision,
             surface_epoch: self.surfaces.edits,
+            primary_lights: self.frame_bufs[slot].lights_buf.device_address,
+            sky_sh: self.sky_sh_buf.device_address,
+            previous_eye: prev_eye.extend(0.).to_array(),
+            previous_jitter: prev_jitter,
+            _view_padding: [0; 2],
             expansion_groups: config
                 .geometry
                 .expansion_groups

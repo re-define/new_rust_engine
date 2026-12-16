@@ -24,6 +24,7 @@ struct Probe {
 struct Surface {
     float3 p, n, ng, diffuse, emission;
     uint revision;
+    float diffuseScale;
     bool moving;
 };
 
@@ -41,7 +42,8 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
     s.revision=m.revision;
     if (shading != SHADING_EMITTER) {
         Lobes l=lobes(m,0);
-        s.diffuse=saturate(color)*(1-metal)*(1-l.transmission)*coatTransmission(l,saturate(dot(s.n,normalize(-s.p))));
+        s.diffuseScale=(1-metal)*(1-l.transmission)*coatTransmission(l,saturate(dot(s.n,normalize(-s.p))));
+        s.diffuse=saturate(color)*s.diffuseScale;
     } else s.emission=color;
     return true;
 }
@@ -93,13 +95,9 @@ bool bounce(GpuCamera cam, Surface from, float3 dir, out Surface s, out float3 d
 uint traceMode(GpuCamera cam) {
     return (pc.tlas!=0?1u:0u) ^ (pc.cache!=0?2u:0u) ^ mixBits(cam.surfaceEpoch);
 }
-uint* pixelMeta(uint64_t pixels,GpuCamera cam) {
-    return (uint*)(pixels+uint64_t(cam.screen_and_counts.x*cam.screen_and_counts.y)*16);
-}
+#include "history.slang"
 bool historyValid(GpuCamera cam) {
-    if(pc.history!=2 || (cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0)return false;
-    uint* meta=pixelMeta(pc.prev_pixels,cam);
-    return meta[0]+1u==cam.screen_and_counts.w && meta[3]==traceMode(cam);
+    return pc.history==2 && validPixels(cam,pc.prev_pixels,traceMode(cam));
 }
 
 float luminanceGI(float3 c) { return dot(c, float3(0.2126,0.7152,0.0722)); }
@@ -285,22 +283,11 @@ void cs_filter(uint3 id:SV_DispatchThreadID) {
     ((Probe*)pc.scratch)[index] = c;
 }
 
-// Use SPIR-V packing instructions, not native fp16 or int16 arithmetic.
-uint packPair(float2 v) {
-    return spirv_asm { result:$$uint = OpExtInst glsl450 PackHalf2x16 $v; };
-}
-
-float2 unpackPair(uint bits) {
-    return spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $bits; };
-}
-
-#include "history.slang"
-
 // 16 bytes per pixel. RG/B and E[L²], linear Z, 11-bit surface signature,
 // 5-bit age (zero is invalid), 9+9-bit oct normal, 14-bit lighting revision.
 uint4 encodePixel(float4 value, float depth, float tag, uint age, float3 n,uint lights) {
     if (depth > 65504 || tag == 0 || any(!isfinite(value))) return 0;
-    uint flags = packPair(float2(depth,0)) | ((uint(tag)-1u)<<16) | (age<<27);
+    uint flags = packGuide(depth,tag,age);
     return uint4(packPair(value.xy),packPair(value.zw),flags,historyNormal(n,lights));
 }
 
@@ -309,26 +296,9 @@ float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 curre
     age = covered ? 1 : 0;
     if (motion.z <= 0 || !historyValid(cam)) return current;
     uint2 extent = cam.screen_and_counts.xy;
-    uint* meta = pixelMeta(pc.prev_pixels,cam);
-    float2 prevJitter = asfloat(uint2(meta[1],meta[2]));
-    // Motion excludes jitter. Restore the previous raster sample location.
-    float2 uvDelta = 0.5*(cam.jitter_and_flags.xy-prevJitter) - motion.xy;
-    float2 prevPixel = float2(px) + uvDelta*extent;
-    int2 base = int2(floor(prevPixel));
-    float2 f = frac(prevPixel);
-    float tolerance = max(0.01, motion.z*0.003 + probeWidth(cam,motion.z)*0.20);
-    // A fractional shift on a grazing plane can move the nearest depth tap
-    // by many times the pixel footprint. Test the plane through the expected
-    // previous hit instead of comparing two unrelated ray lengths. The first
-    // two rows of the unjittered perspective transform are the signed view
-    // axes scaled by focal length. Only ray differences are needed here.
-    float3 rowX = cam.prev_view_proj[0].xyz;
-    float3 rowY = cam.prev_view_proj[1].xyz;
-    float2 slope = float2(dot(n,rowX),dot(n,rowY)) /
-                   max(float2(dot(rowX,rowX),dot(rowY,rowY)),1e-6);
-    float2 prevNdc = (prevPixel+0.5)*2.0/extent-1.0+prevJitter;
-    float planeRay = dot(n,cam.prev_view_proj[3].xyz) + dot(slope,prevNdc);
-    float2 derivative = slope*2.0/extent;
+    HistoryPlane plane=previousPlane(cam,motion,float2(px),n,lights);
+    int2 base=int2(floor(plane.pixel));
+    float2 f=frac(plane.pixel);
     float4 sum = 0;
     float weight = 0, frames = 0;
     [unroll] for (int i=0; i<4; ++i) {
@@ -336,17 +306,10 @@ float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 curre
         int2 tap = base+offset;
         if (any(tap<0) || any(tap>=int2(extent))) continue;
         uint4 data = ((uint4*)pc.prev_pixels)[tap.x+tap.y*extent.x];
-        uint count = data.z>>27;
-        if (count == 0 || ((data.z>>16)&2047u)+1u != uint(motion.w)) continue;
-        float z = unpackPair(data.z).x;
-        float dz = z-motion.z;
-        float planeError = dz*planeRay + z*dot(derivative,float2(offset)-f);
-        if ((data.w>>18)!=lights) continue;
-        float cosine = dot(previousNormal(data.w),n);
-        if (cosine < 0.80 || abs(dz) > max(tolerance,0.1*motion.z)
-            || abs(planeError) > tolerance) continue;
-        float2 tent = 1-abs(f-float2(offset));
-        float w = tent.x*tent.y * saturate(5*(cosine-0.80));
+        uint count=data.z>>27;
+        float2 tent=1-abs(f-float2(offset));
+        float w=tent.x*tent.y*compatible(plane,data.zw,tap);
+        if(w<=0)continue;
         sum += float4(unpackPair(data.x),unpackPair(data.y))*w;
         frames += count*w;
         weight += w;
@@ -381,11 +344,7 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     uint2 extent = cam.screen_and_counts.xy;
     uint2 grid = (extent+7)/8;
     if(all(id.xy==0) && pc.history!=0) {
-        uint* meta=pixelMeta(pc.pixels,cam);
-        meta[0]=cam.screen_and_counts.w;
-        meta[1]=asuint(cam.jitter_and_flags.x);
-        meta[2]=asuint(cam.jitter_and_flags.y);
-        meta[3]=traceMode(cam);
+        stampPixels(cam,pc.pixels,traceMode(cam));
     }
     if (lane < 18) {
         int2 xy = int2(id.xy/8) + int2((lane/2)%3,lane/6)-1;
@@ -425,6 +384,6 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
         ((uint4*)pc.pixels)[idx] = encodePixel(value,depth,motion.w,age,s.n,lights);
     }
     float4 indirect = gStorageImages[pc.indirect][id.xy];
-    indirect.rgb += s.diffuse * value.rgb;
+    indirect.rgb += s.diffuseScale * value.rgb;
     gStorageImages[pc.indirect][id.xy] = indirect;
 }

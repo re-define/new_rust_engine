@@ -108,6 +108,10 @@ struct GpuCamera {
     uint skyRevision;
     float3 cacheFraction;
     uint surfaceEpoch;
+    uint64_t primaryLights,skySh;
+    float4 previousEye;
+    float2 previousJitter;
+    uint2 viewPadding;
 };
 
 // 80-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).

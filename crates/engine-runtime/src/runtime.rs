@@ -543,7 +543,7 @@ impl EngineRuntime {
                     self.render_thread.gpu_profiler.configure(n, mode)
                 }
                 UiCommand::SetShadowsEnabled(v) => self.render_config.enable_shadows = v,
-                UiCommand::SetDenoiseMode(m) => self.render_config.denoise_mode = m,
+                UiCommand::SetDenoiseMode(m) => self.render_config.options.denoise = m,
                 UiCommand::SetTaaEnabled(v) => self.render_config.enable_taa = v,
                 UiCommand::SetDayCycleEnabled(v) => {
                     self.day_cycle_enabled = v;
@@ -570,11 +570,11 @@ impl EngineRuntime {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.as_slice() {
             ["denoise", "off"] => {
-                self.render_config.denoise_mode = engine_render_core::DenoiseMode::Off;
+                self.render_config.options.denoise = engine_render_core::DenoiseMode::Off;
                 self.console_log.push("denoise -> off".into());
             }
             ["denoise", "relax"] => {
-                self.render_config.denoise_mode = engine_render_core::DenoiseMode::RelaxAtrous;
+                self.render_config.options.denoise = engine_render_core::DenoiseMode::RelaxAtrous;
                 self.console_log.push("denoise -> relax".into());
             }
             ["shadows", "off"] => {

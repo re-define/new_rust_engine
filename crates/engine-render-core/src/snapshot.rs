@@ -140,8 +140,13 @@ pub struct GpuCamera {
     pub sky_revision: u32,
     pub cache_fraction: [f32; 3],
     pub surface_epoch: u32,
+    pub primary_lights: u64,
+    pub sky_sh: u64,
+    pub previous_eye: [f32; 4],
+    pub previous_jitter: [f32; 2],
+    pub _view_padding: [u32; 2],
 }
-const _: () = assert!(std::mem::size_of::<GpuCamera>() == 800);
+const _: () = assert!(std::mem::size_of::<GpuCamera>() == 848);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

@@ -22,7 +22,7 @@ struct Reuse {
 Reuse findHistory(GpuCamera cam, uint64_t address, float2 uv, float3 n, float4 motion, uint seed) {
     Reuse reuse=(Reuse)0;
     if (motion.z<=0 || (cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0) return reuse;
-    float2 prev=uv-motion.xy;
+    float2 prev=uv-motion.xy+0.5*(cam.jitter_and_flags.xy-cam.previousJitter);
     if(any(prev<0)||any(prev>=1))return reuse;
     uint2 size=cam.screen_and_counts.xy;
     int2 grid=int2((size+7u)/8u);

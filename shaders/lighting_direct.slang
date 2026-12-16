@@ -13,10 +13,10 @@ import common;
 
 struct LightingPush {
     uint64_t camera_bda;
-    uint64_t lights_bda;
+    uint64_t samples_bda;
     uint64_t light_grid_bda;
     uint64_t environment;
-    uint64_t sky_sh_bda;
+    uint64_t filteredShadow;
     uint gbuf_albedo_slot;
     uint gbuf_normal_slot;
     uint shadow_mask_slot;
@@ -354,6 +354,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint64_t vis=(*(GpuVisFrameDesc*)cam.vis_frame_bda).vis64_bda;
     uint index=tid.x+size.x*tid.y;
     ((uint*)pc.environment)[index]=0;
+    if(pc.samples_bda!=0)((uint*)pc.samples_bda)[index]=0;
     uint2 group=tid.xy/8;
     uint tile=group.y*((size.x+7)/8)+group.x;
     bool writer=pc.samples>0 && all(tid.xy==min(group*8+4,size-1));
@@ -394,8 +395,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     Lobes layers=pixelLobes(cam,tid.xy);
     uint proposalModel=(layers.subsurface>0 || (layers.thin && layers.transmission>0)) ? SHADING_FOLIAGE : shading;
     float shadowVis = 1.0;
-    if ((pc.shadows&1u)!=0) shadowVis = gTextures[pc.shadow_mask_slot].Load(int3(tid.xy, 0)).r;
-    GpuLight* lights = (GpuLight*)pc.lights_bda;
+    if(pc.filteredShadow!=0)
+        shadowVis=asfloat(((uint4*)pc.filteredShadow)[index].x);
+    else if ((pc.shadows&1u)!=0)
+        shadowVis = gTextures[pc.shadow_mask_slot].Load(int3(tid.xy, 0)).r;
+    GpuLight* lights = (GpuLight*)cam.primaryLights;
     uint* grid = (uint*)pc.light_grid_bda;
     float3 direct = float3(0.0);
 
@@ -460,6 +464,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float cdf = 0;
     uint cursor = 0;
     bool stochastic = live > pc.samples;
+    float3 sampledSignal=0;
+    bool hasNoise=false;
     uint count = filter ? min(live, pc.samples) : local_cnt;
     for (uint k=0; k<count; ++k) {
         float weight = 1;
@@ -490,7 +496,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 seed+0x9e3779b9u*(stochastic ? (k+1):0u));
         if (writer) addSample(selected,l,value,weight*count,seed^((k+1)*0x61c88647u));
         direct += weight * value;
+        if (stochastic || ((pc.shadows&2u)!=0 && (uint(l.shape_params.w)&2u)!=0 && l.shape_params.x>0)) {
+            sampledSignal+=weight*value;
+            hasNoise=true;
+        }
     }
+    // A valid blocked sample (zero radiance) differs from an analytic pixel.
+    if(pc.samples_bda!=0 && hasNoise) ((uint*)pc.samples_bda)[index]=packRadiance(sampledSignal)+1u;
 
     if (writer) ((Reservoir*)pc.nextGuide)[tile]=selected;
 
@@ -499,10 +511,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float ao = saturate(gtao_sample.r);
     float3 bent_n = normalize(lerp(N, gtao_sample.gba, 0.65));
 
-    float3 env_diff = evalSkyLightSH(pc.sky_sh_bda, bent_n);
+    float3 env_diff = evalSkyLightSH(cam.skySh, bent_n);
     if (ndf_alpha > 0.0) {
         // Exact analytical spherical average of L2 SH irradiance is DC band `sh[0] * Y_00`!
-        float3 iso_sh = max(((float4*)pc.sky_sh_bda)[0].rgb * 0.282095, float3(0.008, 0.010, 0.016));
+        float3 iso_sh = max(((float4*)cam.skySh)[0].rgb * 0.282095, float3(0.008, 0.010, 0.016));
         env_diff = lerp(env_diff, iso_sh, saturate(ndf_alpha * 0.35));
     }
 
@@ -516,7 +528,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float ibl_scale = skyScale(cam);
     float3 diff_ao = multiBounceAo(ao, albedo);
 
-    float3 indirect = kD * albedo * env_diff * diff_ao * ibl_scale;
+    // Apply the receiver color only after diffuse reconstruction.
+    float3 indirect = kD * env_diff * diff_ao * ibl_scale;
     ((uint*)pc.environment)[index]=packRadiance(spec_ibl*spec_occ*ibl_scale);
 
     gStorageImages[pc.out_direct_slot][tid.xy] = float4(direct, 1.0);

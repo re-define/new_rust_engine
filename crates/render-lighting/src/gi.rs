@@ -60,16 +60,14 @@ fn prepare(
     let t = &env.gpu_scene.targets;
     let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
     let (x, y) = (t.width.div_ceil(8), t.height.div_ceil(8));
-    let ping = env.snapshot.time.frame_id as usize & 1;
     let probe_bytes = u64::from(x) * u64::from(y) * 2 * 48;
     let probes = env.compute_buffer(rdg, "GiProbes", probe_bytes)?;
-    let filter = if env.config.denoise_mode != DenoiseMode::Off {
-        let pixels = ["GiPixelsA", "GiPixelsB"];
-        let size = u64::from(t.width) * u64::from(t.height) * 16 + 16;
+    let filter = if env.config.options.denoise != DenoiseMode::Off {
+        let history = env.pixel_history(rdg, ["GiPixelsA", "GiPixelsB"], 16)?;
         Some((
             env.compute_buffer(rdg, "GiScratch", probe_bytes)?,
-            env.compute_buffer(rdg, pixels[ping ^ 1], size)?,
-            env.compute_buffer(rdg, pixels[ping], size)?,
+            history.previous,
+            history.current,
         ))
     } else {
         None
@@ -115,7 +113,7 @@ impl RenderSystem for Gi12 {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.indirect == IndirectMode::Gi12
             && (!matches!(self, Self::Filter1 | Self::Filter2)
-                || env.config.denoise_mode != DenoiseMode::Off)
+                || env.config.options.denoise != DenoiseMode::Off)
     }
     fn record(
         &self,

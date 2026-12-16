@@ -2,6 +2,7 @@
 //! Supports edge-stopping 3×3 À-trous indirect filtering (`RelaxAtrous`) and zero-overhead
 //! `Off` pass-through, consuming slim 16 B/px Octahedral Normal + canonical `vis64_buf` depth!
 
+mod temporal;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -9,6 +10,7 @@ use engine_render_core::{
     RenderBlackboard, RenderContext, RenderSystem,
 };
 use engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT;
+pub use temporal::Temporal;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -23,7 +25,7 @@ struct DenoisePush {
     width: u32,
     height: u32,
     mode: u32,
-    _pad0: u32,
+    albedo: u32,
 }
 const _: () = assert!(std::mem::size_of::<DenoisePush>() == 56);
 
@@ -56,8 +58,8 @@ impl RenderSystem for RelaxAtrousDenoiser {
             out_resolved_slot: rdg.image_info(out_id).storage_slot,
             width: w,
             height: h,
-            mode: env.config.denoise_mode as u32,
-            _pad0: 0,
+            mode: env.config.options.denoise as u32,
+            albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
         };
 
         let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
@@ -72,6 +74,7 @@ impl RenderSystem for RelaxAtrousDenoiser {
                 RdgImageAccess::all(dir_id, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(ind_id, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(nrm_id, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(out_id, RdgUsage::ComputeStorageWrite),
             ],
             buffers,

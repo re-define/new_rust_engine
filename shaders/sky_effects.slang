@@ -121,9 +121,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     bool is_sky = !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, uint2(pc.width, pc.height), pos);
 
     float pixelAngle = 2. / (float(pc.height) * abs(cam.proj[1][1]));
-    float3 lit = is_sky
-        ? sampleSkyViewPhysical(pc.sky_view_slot, view_dir, sun_dir, moon_dir, pixelAngle)
-        : gTextures[pc.resolved_lighting_slot].Load(int3(tid.xy, 0)).rgb;
+    float4 surface=0;
+    if(!is_sky)surface=gTextures[pc.resolved_lighting_slot].Load(int3(tid.xy,0));
+    float3 lit=is_sky?sampleSkyViewPhysical(pc.sky_view_slot,view_dir,sun_dir,moon_dir,pixelAngle):surface.rgb;
 
     if (pc.atmosphere_bda != 0) {
         GpuAtmosphereParams atmo = *(GpuAtmosphereParams*)pc.atmosphere_bda;
@@ -164,5 +164,5 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    gStorageImages[pc.out_hdr_slot][tid.xy] = float4(max(lit, 0.0), is_sky ? 0.0 : 1.0);
+    gStorageImages[pc.out_hdr_slot][tid.xy] = float4(max(lit, 0.0), is_sky ? 0.0 : max(1.0,surface.a));
 }

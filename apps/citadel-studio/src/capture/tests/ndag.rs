@@ -33,6 +33,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
             pcg: PcgMode::Off,
             reflections: engine_render_core::ReflectionMode::Off,
             radiance_cache: engine_render_core::RadianceMode::Off,
+            denoise: DenoiseMode::Off,
         },
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
@@ -41,7 +42,6 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
     engine.world.update_streaming(scene.sample_camera(0.).0)?;
     engine.render_config.enable_taa = false;
     engine.render_config.capture_visibility = true;
-    engine.render_config.denoise_mode = DenoiseMode::Off;
     let cel = clock.publish_daylight(
         &mut engine.world,
         engine.hour_override,

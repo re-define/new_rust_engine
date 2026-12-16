@@ -23,9 +23,10 @@ pub mod shaders {
 
 pub use blackboard::{RenderBlackboard, RenderImageResource};
 pub use context::{
-    ComputeBuffer, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LightingCacheFrame,
-    LocalShadows, ParticleMode, PcgMode, RadianceMode, ReflectionMode, RenderConfig, RenderContext,
-    RenderOptions, RenderSystem, SecondaryRays, ShadowMode, SkySpecular,
+    ComputeBuffer, DenoiseMode, DirectMode, FilteredShadow, GeometryTuning, IndirectMode,
+    LightingCacheFrame, LocalShadows, ParticleMode, PcgMode, PixelHistory, RadianceMode,
+    ReflectionMode, RenderConfig, RenderContext, RenderOptions, RenderSystem, SecondaryRays,
+    ShadowMode, SkySpecular, SpecularSignal, StochasticDirect,
 };
 pub use engine_core::system_graph::SystemSpec;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};

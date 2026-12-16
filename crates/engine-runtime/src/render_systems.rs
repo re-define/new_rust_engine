@@ -1,6 +1,6 @@
 //! Default render ECS composition. Applications may replace any feature by name.
 use engine_render_core::{RenderSystemGraph, SystemSpec as S};
-use render_denoise::RelaxAtrousDenoiser;
+use render_denoise::{RelaxAtrousDenoiser, Temporal};
 use render_effects::Atmosphere;
 use render_lighting::{DirectLighting, Gtao, LightGrid, SkyLut};
 use render_shadow::{RayShadows, Vsm};
@@ -61,9 +61,28 @@ pub fn default_render_systems() -> RenderSystemGraph {
         render_effects::Reflections::Trace,
     );
     graph.add(
-        S::new("ReflectionComposite")
+        S::new("TemporalReflections")
             .after(&["ReflectionTrace"])
-            .reads(&["ResolvedLighting", "SkySpecular", "SpecularSignal"])
+            .reads(&[
+                "SpecularSignal",
+                "MotionVectors",
+                "Visibility",
+                "View",
+                "GBuffer",
+                "WorldLightGrid",
+            ])
+            .writes(&["FilteredSpecular"]),
+        Temporal::Reflection,
+    );
+    graph.add(
+        S::new("ReflectionComposite")
+            .after(&["TemporalReflections"])
+            .reads(&[
+                "ResolvedLighting",
+                "SkySpecular",
+                "SpecularSignal",
+                "FilteredSpecular",
+            ])
             .writes(&["ReflectedLighting"]),
         render_effects::Reflections::Composite,
     );
@@ -113,7 +132,7 @@ fn indirect(g: &mut RenderSystemGraph) {
     use render_lighting::{Gi12, LightingCache};
     g.add(
         S::new("PrepareWorldCache")
-            .after(&["DirectLighting"])
+            .after(&["TemporalDirect"])
             .reads(&["View"])
             .writes(&["CacheHistory", "CacheClaims"]),
         LightingCache::Prepare,
@@ -403,8 +422,23 @@ fn lighting(g: &mut RenderSystemGraph) {
         render_lighting::WorldLightGrid,
     );
     g.add(
+        S::new("TemporalShadow")
+            .after(&["RayShadow", "VsmResolve", "WorldLightGrid"])
+            .reads(&[
+                "ShadowMask",
+                "MotionVectors",
+                "Visibility",
+                "View",
+                "GBuffer",
+                "WorldLightGrid",
+            ])
+            .writes(&["FilteredShadow"]),
+        Temporal::Shadow,
+    );
+    g.add(
         S::new("DirectLighting")
             .after(&[
+                "TemporalShadow",
                 "RayShadow",
                 "VsmResolve",
                 "SkyIrradiance",
@@ -416,6 +450,7 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "GBuffer",
                 "Visibility",
                 "ShadowMask",
+                "FilteredShadow",
                 "MotionVectors",
                 "Materials",
                 "LightBuffer",
@@ -426,8 +461,22 @@ fn lighting(g: &mut RenderSystemGraph) {
                 "SkySH",
                 "TLAS",
             ])
-            .writes(&["Direct", "Indirect", "SkySpecular"]),
+            .writes(&["Direct", "Indirect", "SkySpecular", "StochasticDirect"]),
         DirectLighting,
+    );
+    g.add(
+        S::new("TemporalDirect")
+            .after(&["DirectLighting"])
+            .reads(&[
+                "StochasticDirect",
+                "MotionVectors",
+                "Visibility",
+                "View",
+                "GBuffer",
+                "WorldLightGrid",
+            ])
+            .writes(&["Direct"]),
+        Temporal::Direct,
     );
 }
 

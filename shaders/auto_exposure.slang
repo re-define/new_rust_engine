@@ -102,7 +102,7 @@ void cs_adapt(uint lane : SV_GroupIndex) {
     uint init_flag = buf[67];
     float prev_ev = asfloat(buf[64]);
     float adapted_ev = target_ev;
-    if (init_flag != 0u && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) == 0u) {
+    if (init_flag != 0u && (cam.camera_flags & CAMERA_FLAG_CAMERA_CUT) == 0u) {
         float dt = pc.delta_time;
         float speed = (target_ev > prev_ev) ? 1.8 : 2.6;
         adapted_ev = lerp(prev_ev, target_ev, 1.0 - exp(-dt * speed));

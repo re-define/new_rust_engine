@@ -9,9 +9,10 @@ use engine_assets::GpuWorldSurfaceParams;
 use engine_jobs::WorkerPool;
 use engine_rhi_vulkan::{SecondaryRecorder, WorkerCommandPools, vk};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DenoiseMode {
     Off = 0,
+    #[default]
     RelaxAtrous = 1,
 }
 
@@ -98,6 +99,7 @@ pub struct RenderOptions {
     pub indirect: IndirectMode,
     pub reflections: ReflectionMode,
     pub radiance_cache: RadianceMode,
+    pub denoise: DenoiseMode,
     pub particles: ParticleMode,
     pub pcg: PcgMode,
 }
@@ -152,7 +154,6 @@ pub struct RenderConfig {
     /// Optional diagnostic threshold on live device-local bytes. Zero disables it.
     pub gpu_memory_budget_bytes: u64,
     pub page_budgets: crate::PageBudgets,
-    pub denoise_mode: DenoiseMode,
     pub enable_taa: bool,
     pub taa_blend: f32,
     /// Scene-authored generic Atmosphere & Volumetric Fog parameter collection.
@@ -229,7 +230,6 @@ impl Default for RenderConfig {
             options: Default::default(),
             gpu_memory_budget_bytes: 0,
             page_budgets: crate::PageBudgets::default(),
-            denoise_mode: DenoiseMode::RelaxAtrous,
             enable_taa: true,
             taa_blend: 0.16,
             atmosphere: GpuAtmosphereParams::default(),
@@ -258,6 +258,44 @@ pub struct ComputeBuffer {
 #[derive(Clone, Copy)]
 pub struct SkySpecular(pub ComputeBuffer);
 
+#[derive(Clone, Copy)]
+pub struct FilteredShadow(pub ComputeBuffer);
+#[derive(Clone, Copy)]
+pub struct StochasticDirect(pub ComputeBuffer);
+#[derive(Clone, Copy)]
+pub struct SpecularSignal {
+    pub samples: ComputeBuffer,
+    /// Raw trace uses uint2. Reconstructed samples add a uint2 surface guide.
+    pub temporal: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct PixelHistory {
+    pub previous: ComputeBuffer,
+    pub current: ComputeBuffer,
+}
+impl PixelHistory {
+    pub fn previous_address(&self) -> u64 {
+        if self.previous.fresh {
+            0
+        } else {
+            self.previous.address
+        }
+    }
+    pub fn declare(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        buffers: &mut Vec<(crate::RdgBufferId, crate::RdgBufferUsage)>,
+    ) {
+        use crate::RdgBufferUsage as Access;
+        if !self.previous.fresh {
+            buffers.push((self.previous.id, Access::ComputeStorageRead));
+        }
+        buffers.push((self.current.id, Access::ComputeStorageWrite));
+        rdg.mark_external_buffer_output(self.current.id);
+    }
+}
+
 /// Published once per GI frame. Only the previous generation can be sampled.
 #[derive(Clone, Copy)]
 pub struct LightingCacheFrame {
@@ -273,6 +311,22 @@ impl ComputeBuffer {
     }
 }
 impl RenderContext<'_> {
+    /// A uint4 trailer records the actual submitted frame, jitter and
+    /// signal kind. Ping-pong parity alone does not imply valid history.
+    pub fn pixel_history(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        names: [&'static str; 2],
+        stride: u64,
+    ) -> Result<PixelHistory> {
+        let t = &self.gpu_scene.targets;
+        let bytes = u64::from(t.width) * u64::from(t.height) * stride + 16;
+        let ping = self.snapshot.time.frame_id as usize & 1;
+        let previous = self.compute_buffer(rdg, names[ping ^ 1], bytes)?;
+        let current = self.compute_buffer(rdg, names[ping], bytes)?;
+        Ok(PixelHistory { previous, current })
+    }
+
     /// Lazily allocated for this render extent. Use only in compute passes
     /// submitted on Graphics. All modules sharing a name share the same buffer.
     pub fn compute_buffer(

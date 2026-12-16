@@ -335,6 +335,30 @@ fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()>
     }
     println!("13 lights, exact {exact:?}, sampled mean {mean:?}");
     assert!((0..3).all(|i| (exact[i] - mean[i]).abs() < 8.));
+    // Keep sky and GI deterministic to isolate the sampled direct term.
+    let mut drift = |mode| -> Result<f64> {
+        e.render_config.options.denoise = mode;
+        let mut previous = Vec::<u8>::new();
+        let mut sum = 0u64;
+        for t in 0..32 {
+            if let Some(now) = e
+                .step_frame(cam.clone(), FrameInput::WARMUP, t >= 16, None, phase)?
+                .rgba8
+            {
+                sum += now
+                    .iter()
+                    .zip(&previous)
+                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                    .sum::<u64>();
+                previous = now;
+            }
+        }
+        Ok(sum as f64 / (15. * 3. * f64::from(SIZE[0] * SIZE[1])))
+    };
+    let raw = drift(engine_render_core::DenoiseMode::Off)?;
+    let filtered = drift(engine_render_core::DenoiseMode::RelaxAtrous)?;
+    println!("13 lights frame-to-frame error without TAA {raw:.4} -> {filtered:.4}");
+    assert!(filtered < raw);
     Ok(())
 }
 
@@ -497,6 +521,39 @@ fn reflection_replaces_sky_even_for_an_offscreen_black_wall() -> Result<()> {
     let black = capture(&mut e, &cam, phase, 10)?;
     e.world.despawn(id);
     let miss = capture(&mut e, &cam, phase, 10)?;
+    // Change only the transform. The receiver and the lighting revisions
+    // remain stationary while a saturated reflection leaves the center.
+    let animated = assets.insert_named("reflection/animated", wall([2., 0., 0.]));
+    let id = panel(&mut e, &cam, animated.id, -3., 10.)?;
+    let prior = capture(&mut e, &cam, phase, 14)?;
+    e.world.set_world_transform(
+        id,
+        cam.world_pos + DVec3::new(32., 0., -3.),
+        glam::Quat::IDENTITY,
+        None,
+    );
+    let after = capture(&mut e, &cam, phase, 1)?;
+    println!("Moving mirror image, receiver stationary {prior:?} -> {after:?}");
+    assert!(prior[0] > after[0] + 90. && (after[0] - miss[0]).abs() < 4.);
+    e.world.set_world_transform(
+        id,
+        cam.world_pos - DVec3::Z * 3.,
+        glam::Quat::IDENTITY,
+        None,
+    );
+    let restored = capture(&mut e, &cam, phase, 1)?;
+    assert!((restored[0] - prior[0]).abs() < 5.);
+    e.render_config.enable_taa = true;
+    let with_aa = capture(&mut e, &cam, phase, 18)?;
+    e.world.set_world_transform(
+        id,
+        cam.world_pos + DVec3::new(32., 0., -3.),
+        glam::Quat::IDENTITY,
+        None,
+    );
+    let aa_after = capture(&mut e, &cam, phase, 1)?;
+    println!("Moving mirror with TAA {with_aa:?} -> {aa_after:?}");
+    assert!((aa_after[0] - miss[0]).abs() < 6.);
     println!(
         "Rear panel red {red:?} blue {blue:?} screen {screen:?} sky {sky:?} black {black:?} miss {miss:?}"
     );

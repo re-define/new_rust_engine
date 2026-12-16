@@ -59,10 +59,10 @@ const _: () = assert!(std::mem::size_of::<LightGridPush>() == 32);
 #[repr(C)]
 struct LightingPush {
     camera_bda: u64,
-    lights_bda: u64,
+    samples_bda: u64,
     light_grid_bda: u64,
     environment: u64,
-    sky_sh_bda: u64,
+    filtered_shadow: u64,
     gbuf_albedo_slot: u32,
     gbuf_normal_slot: u32,
     shadow_mask_slot: u32,
@@ -298,6 +298,7 @@ impl RenderSystem for WorldLightGrid {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.gpu_scene.rays.surface() != 0
             || env.config.options.indirect == engine_render_core::IndirectMode::Gi12
+            || env.config.options.denoise != engine_render_core::DenoiseMode::Off
     }
     fn record(
         &self,
@@ -347,7 +348,6 @@ impl RenderSystem for DirectLighting {
         let fb = &env.gpu_scene.frame_bufs[env.frame_slot];
         let cam_bda = fb.camera_buf.device_address;
 
-        let sky_sh_bda = env.gpu_scene.sky_sh_buf.device_address;
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
         let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
@@ -419,6 +419,26 @@ impl RenderSystem for DirectLighting {
             rdg.mark_external_buffer_output(new.id);
             guide = [old.address, new.address];
         }
+        buffers.push((
+            rdg.track_buffer(fb.lights_buf.handle),
+            RdgBufferUsage::ComputeStorageRead,
+        ));
+        let filtered_shadow = bb
+            .get_custom::<engine_render_core::FilteredShadow>()
+            .map_or(0, |b| {
+                buffers.push((b.0.id, RdgBufferUsage::ComputeStorageRead));
+                b.0.address
+            });
+        let samples_bda =
+            if mega && env.config.options.denoise != engine_render_core::DenoiseMode::Off {
+                let signal =
+                    env.compute_buffer(rdg, "StochasticDirect", u64::from(w) * u64::from(h) * 4)?;
+                buffers.push((signal.id, RdgBufferUsage::ComputeStorageWrite));
+                bb.insert_custom(engine_render_core::StochasticDirect(signal));
+                signal.address
+            } else {
+                0
+            };
         let pc = LightingPush {
             cutouts,
             guide,
@@ -427,10 +447,10 @@ impl RenderSystem for DirectLighting {
             shadows: u32::from(env.config.shadows_enabled())
                 | (u32::from(env.config.local_shadows_enabled()) << 1),
             camera_bda: cam_bda,
-            lights_bda: fb.lights_buf.device_address,
+            samples_bda,
             light_grid_bda: fb.light_grid_buf.device_address,
             environment: specular.address,
-            sky_sh_bda,
+            filtered_shadow,
             gbuf_albedo_slot: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             gbuf_normal_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,
             shadow_mask_slot: rdg.image_info(bb.shadow_mask).sampled_slot,

@@ -177,7 +177,9 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
             float3 curGcs = filtered / (dot(wx,float3(1)) * dot(wy,float3(1)));
 
             float baseAlpha = lerp(clamp(cam.jitter_and_flags.z * 0.50, 0.065, 0.14), 0.037, max(thinRelax,saturate(edgeMemory*2)));
-            float alpha = lerp(baseAlpha, 0.38, saturate(speed * 0.18));
+            float reactive=saturate(curSample.a-1.0);
+            float alpha=max(reactive,lerp(baseAlpha,0.38,saturate(speed*0.18)));
+            edgeMemory*=1-reactive;
             resolvedHdr = gcsToLinear(lerp(clampedHist, curGcs, alpha));
         }
     }

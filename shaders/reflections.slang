@@ -16,7 +16,7 @@ import common;
 struct ReflectionPush {
     uint64_t camera, visibility, environment, signal;
     uint64_t tlas, bindings, lights, skySh, cache;
-    uint lighting,normal,albedo,reserved;
+    uint lighting,normal,albedo,temporal;
     uint sky,brdf,output,width,height,padding;
 };
 [[vk::push_constant]] ConstantBuffer<ReflectionPush> pc;
@@ -210,7 +210,9 @@ uint2 reflection(GpuCamera cam,uint2 pixel,uint index) {
     if(coat>0) sky+=sampleSkyPrefilter(pc.sky,dir,l.coatRough)*coat;
     float3 delta=(hit.light*(base+coat)-sky*skyScale(cam))*occlusion;
     float3 specular=max(old+delta,0);
-    uint metadata=uint(round(hit.distance*512))|(uint(round(saturate(hit.confidence)*255))<<16)|(hit.source<<24);
+    // Distance in 1/64 m, confidence, source and perceptual roughness.
+    uint metadata=uint(round(hit.distance*64))|(uint(round(saturate(hit.confidence)*255))<<16)|
+                  (hit.source<<24)|(uint(round(width*63))<<26);
     return uint2(packRadiance(specular),metadata);
 }
 
@@ -228,12 +230,15 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
 void cs_composite(uint3 id:SV_DispatchThreadID) {
     if (id.x>=pc.width || id.y>=pc.height) return;
     uint i=id.y*pc.width+id.x;
-    uint2 data=((uint2*)pc.signal)[i];
+    uint2 data=((uint2*)pc.signal)[i*(1u+pc.temporal)];
     float4 base=gTextures[pc.lighting].Load(int3(id.xy,0));
     if(data.y!=0){
         float confidence=float((data.y>>16)&255u)*(1.0/255.0);
         float3 sky=unpackRadiance(((uint*)pc.environment)[i]);
         base.rgb=max(0.0,base.rgb+confidence*(unpackRadiance(data.x)-sky));
     }
+    // Only the composite has finished consuming specular occlusion.
+    // Carry reflection instability to the final AA resolve in the same lane.
+    base.a=1.0+float((data.y>>13)&7u)/7.0;
     gStorageImages[pc.output][id.xy]=base;
 }

@@ -168,7 +168,7 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
     // Freeze transforms and jitter, vary only the stochastic samples. Switch
     // denoising on an existing renderer so stale resources cannot seed the run.
     let mut measure = |mode| -> Result<f64> {
-        engine.render_config.denoise_mode = mode;
+        engine.render_config.options.denoise = mode;
         let mut previous = Vec::<u8>::new();
         let mut delta = 0u64;
         for frame in 0..32 {

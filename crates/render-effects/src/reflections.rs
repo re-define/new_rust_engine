@@ -3,9 +3,9 @@
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    ComputeBuffer, GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image,
-    RdgQueue, RdgUsage as Access, ReflectionMode, RenderBlackboard, RenderContext, RenderOptions,
-    RenderSystem, SkySpecular,
+    GpuCommand, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
+    RdgUsage as Access, ReflectionMode, RenderBlackboard, RenderContext, RenderOptions,
+    RenderSystem, SkySpecular, SpecularSignal,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -23,7 +23,7 @@ struct Push {
     lighting: u32,
     normal: u32,
     albedo: u32,
-    _reserved: u32,
+    temporal: u32,
     sky: u32,
     brdf: u32,
     output: u32,
@@ -32,9 +32,6 @@ struct Push {
     _pad: u32,
 }
 const _: () = assert!(std::mem::size_of::<Push>() == 112);
-
-#[derive(Clone, Copy)]
-struct SpecularSignal(ComputeBuffer);
 
 pub enum Reflections {
     Trace,
@@ -61,13 +58,16 @@ impl RenderSystem for Reflections {
             Self::Trace => {
                 let buffer =
                     env.compute_buffer(rdg, "SpecularSignal", u64::from(w) * u64::from(h) * 8)?;
-                bb.insert_custom(SpecularSignal(buffer));
+                bb.insert_custom(SpecularSignal {
+                    samples: buffer,
+                    temporal: false,
+                });
                 buffer
             }
             Self::Composite => {
                 bb.get_custom::<SpecularSignal>()
                     .context("missing reflection trace")?
-                    .0
+                    .samples
             }
         };
         let env_specular = bb
@@ -94,7 +94,10 @@ impl RenderSystem for Reflections {
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             sky: rdg.image_info(bb.sky_prefilter).sampled_slot,
-            _reserved: 0,
+            temporal: u32::from(
+                bb.get_custom::<SpecularSignal>()
+                    .is_some_and(|s| s.temporal),
+            ),
             brdf: scene.brdf_lut_slot,
             output: rdg.image_info(bb.reflections).storage_slot,
             width: w,
