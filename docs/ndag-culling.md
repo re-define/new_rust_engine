@@ -47,7 +47,7 @@ flowchart TD
 
 - 变换最大伸缩用线性部分 `A` 的 `AᵀA` 绝对行和最大值开平方来界定。正交缩放时恰为最大轴缩放，父子变换产生剪切时仍为上界。
 - [材质记录](../crates/engine-render-core/src/snapshot.rs)提供世界空间偏移与局部位移的最大幅度，膨胀量为 `max_world_offset + scale × max_local_displacement`，各项用绝对值。水材质会同时考虑波幅。自定义顶点动画要提供可信最大值，默认两个值都是零。它们只改变剔除范围。
-- 骨骼节点用骨骼掩码对局部 AABB 做变换并取并集。NDAG v10 的影响列表有上限。节点关节数超过 12 或掩码缺失时保守地合并整套调色板。三角形簇优先读其影响列表，可能截断时走保守路径。节点和三角形簇都纳入绑定范围，覆盖带权重和零权重顶点混用的情况。
+- 骨骼节点用骨骼掩码对局部 AABB 做变换并取并集。NDAG v11 的影响列表有上限。节点关节数超过 12 或掩码缺失时保守地合并整套调色板。三角形簇优先读其影响列表，可能截断时走保守路径。节点和三角形簇都纳入绑定范围，覆盖带权重和零权重顶点混用的情况。
 - 体素砖按主导关节刚性变形。安装根页和流送页时，[PageFlags::prepare](../crates/engine-render-core/src/geometry_streaming/fixups.rs) 把同尺寸砖用到的实际关节编号写进内存副本的标志位 4 至 15。页面修补缓存保留这些位，磁盘格式不变。第 12 号及以上关节或不同尺寸的混合范围走逐砖包围检测。前四个投票权重不能代表所有砖的关节。
 - `previousPart` 取上一帧模型、部件安装变换和蒙皮切片。测试上帧深度时再换算到当时的相机原点。首次出现、瞬移、历史重置和不可用的前一帧数据使时间遮挡失效。使用当前视锥和上帧深度各自匹配的坐标系。
 
@@ -100,7 +100,7 @@ flowchart TD
 | `NaniteCullingCommon.ush` 的 `GetProjectedEdgeScales` 和 `NaniteClusterCulling.usf` 的误差判断 | 使用球切线与近裁截面，保留近远两个误差尺度。资产格式、相机参数和阈值由本项目定义 |
 | `NaniteHierarchyTraversal.ush`、`NaniteCullingQueue.ush` 的 `AllocateCandidateClusterRange` | 64 线程、BVH8、单层或双层、四簇范围。简单与复杂路径按索引排序和标志分流，共用着色器。没有 UE 的全部分类管线或任意数量的视图模板 |
 | `NaniteRasterizer.usf` | 混合光栅写 Vis64，阈值按本机实测选取。对不同显卡和分辨率需重测 |
-| `NaniteSkinningUpdateViewData.usf` | 使用渲染快照的当前与上一帧调色板，未改变 NDAG v10 的骨骼索引格式，也未实现骨架 LOD |
+| `NaniteSkinningUpdateViewData.usf` | 使用渲染快照的当前与上一帧调色板，未改变 NDAG v11 的骨骼索引格式，也未实现骨架 LOD |
 
 ## 复测和排查
 

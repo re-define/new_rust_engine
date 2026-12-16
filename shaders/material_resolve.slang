@@ -220,6 +220,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     float vox_ao = 1.0;
     float vox_cls = 0.5;
     float vox_ndf_alpha = 0.0;
+    GpuVoxelCell cell=(GpuVoxelCell)0;
 
     if (is_voxel_brick) {
         uint64_t page_bda;
@@ -245,8 +246,9 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         float3x3 world_to_local = invert3x3((float3x3)curr_model);
         float3 transformed_n = mul(local_n, world_to_local);
         wn = dot(transformed_n, transformed_n) > 0.0 ? normalize(transformed_n) : local_n;
-        vox_ao = clamp(vc.uv_ao_cls.x, 0.22, 1.0);
-        vox_cls = saturate(vc.uv_ao_cls.y);
+        cell=vc;
+        vox_ao = clamp(float(vc.properties & 255u)/255.0, 0.22, 1.0);
+        vox_cls = float((vc.properties>>8)&255u)/255.0;
         uv = unpackVoxelUv(vc.exposed_mask);
 
         float dist = max(length(world_pos), 1.0);
@@ -342,8 +344,31 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     s.p = world_pos;
     s.n = wn;
     s.uv = uv;
-    evaluateSurface<SHADING_BIN>(cam,vf,mat,SHADING_BIN,-world_pos,ddx_wp,ddy_wp,ddx_uv,ddy_uv,
-        px,is_voxel_brick,vox_ao,vox_cls,pal_albedo,pal_rm,s);
+    uint tag=uint(mat.displacement.z)|(uint(mat.displacement.w)<<16);
+    bool palette=(mat.extra_slots.w&MAT_FLAG_VERTEX_PALETTE)!=0;
+    bool tinted=any(abs(tint-1)>0.0001);
+    // A graph may transform its tint nonlinearly, and a palette tints
+    // only the primary color. Edits and variants always have a live path.
+    bool baked=is_voxel_brick && tag!=0 && cell.material==tag &&
+        !(tinted && (mat.program!=0 || palette));
+    float normalSlope=0;
+    if (baked) {
+        float3 rgb=float3(uint3(cell.color_rough,cell.color_rough>>8,cell.color_rough>>16)&255u)/255.0;
+        s.base=rgb*rgb*tint.rgb;
+        s.rough=float(cell.color_rough>>24)/255.0;
+        s.metal=float((cell.properties>>16)&255u)/255.0;
+        s.emission=unpackRadiance(cell.emission);
+        normalSlope=float(cell.properties>>24)/255.0;
+        if(palette && SHADING_BIN==SHADING_FOLIAGE) {
+            float v=saturate(mat.custom_vec1.w);
+            s.base*=1.0+v*(vnoise2((world_pos+cam.camera_world_pos.xyz).xz*0.045)-0.5);
+        }
+        finishSurface(s,saturate(((GpuWorldSurfaceParams*)vf.world_surface_bda)->weather_and_globals.x));
+        if (s.anisotropy!=0) s.tangent=uvTangent(s.n,ddx_wp,ddy_wp,ddx_uv,ddy_uv);
+    } else {
+        evaluateSurface<SHADING_BIN>(cam,vf,mat,SHADING_BIN,-world_pos,ddx_wp,ddy_wp,ddx_uv,ddy_uv,
+            px,is_voxel_brick,vox_ao,vox_cls,pal_albedo,pal_rm,s);
+    }
     float3 albedo = s.shading == SHADING_EMITTER ? s.emission : s.base;
     float roughness = s.rough;
     uint encoded = eff_mat_idx;
@@ -353,7 +378,10 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     }
     ((uint*)cam.surface_bda)[px.y*pc.width+px.x] = encoded;
     float normVar = 0.25 * (dot(ddx_n, ddx_n) + dot(ddy_n, ddy_n));
-    float specAaR2 = min(2.0 * normVar, 0.18);
+    // Foliage lighting already convolves the SGGX normal distribution.
+    // Other bins need its variance once when reducing to a single normal.
+    float geoSlope=(is_voxel_brick && SHADING_BIN!=SHADING_FOLIAGE)?vox_ndf_alpha*vox_ndf_alpha:0.0;
+    float specAaR2 = min(2.0 * normVar+normalSlope+geoSlope, 0.18);
     float filteredRough = sqrt(saturate(roughness * roughness + specAaR2));
 
     // Write Slim 16 B/px GBuffer (`GBuf_Albedo` + `GBuf_Normal` with Octahedral N & exact SGGX alpha)!

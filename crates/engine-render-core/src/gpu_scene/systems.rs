@@ -271,16 +271,7 @@ impl GpuSceneCache {
             fallback_pages: frame.fallback_pages,
             ..Default::default()
         };
-        let palette =
-            (engine_assets::FOLIAGE_WIND_VARIANTS * engine_assets::FOLIAGE_BONE_COUNT) as u32;
-        let wind = frame.wind.filter(|&(a, b)| {
-            a.max(b).saturating_add(palette) as usize
-                <= snapshot
-                    .scene
-                    .skin_matrices
-                    .len()
-                    .min(Self::MAX_SKIN_MATRICES)
-        });
+        let wind = frame.valid_wind(snapshot.scene.skin_matrices.len());
         for (page, warm) in frame
             .pages
             .iter()

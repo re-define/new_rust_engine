@@ -1,4 +1,4 @@
-//! UE 5.7+ Paged Virtual Geometry (`NDAG` v10): Self-Contained 64 KiB Root / 128 KiB Streaming
+//! UE 5.7+ Paged Virtual Geometry (`NDAG` v11): Self-Contained 64 KiB Root / 128 KiB Streaming
 //! Pages, `FFixupChunk` Residency Patching & Acyclic Topological Page Dependencies (`dag_paging.rs`).
 //!
 //! Directly modeled on UE 5.10 `NaniteEncodePageAssignment.cpp`, `NaniteEncodeFixup.cpp`,
@@ -6,7 +6,7 @@
 //! 1. **Self-Contained Physical Pages (`GpuGeomPageHeader`, 64 B)**:
 //!    Every 64 KiB Root Page and 128 KiB Streaming Page packs page-local `GpuMeshlet[]`,
 //!    deduplicated 24 B `GpuVertex[]`, optional 8 B `GpuSkinVertex[]`, packed local triangles,
-//!    48 B `GpuVoxelBrick[]`, 16 B `GpuVoxelCell[]`, and `bone_influences[]` at 16 B alignment.
+//!    48 B `GpuVoxelBrick[]`, 24 B `GpuVoxelCell[]`, and `bone_influences[]` at 16 B alignment.
 //!    DAG meshes require ZERO per-mesh `vertex_buf`/`skin_buf`/`index_buf` full-asset VRAM!
 //! 2. **Acyclic Coarse-to-Fine Page Assignment**:
 //!    Root cut groups (`parent_error == INF`) pack into pinned 64 KiB Root Pages; finer non-root
@@ -21,7 +21,7 @@
 //!    - Evicting page `p` resets `resident_page_cluster = PHYS_PAGE_INVALID` and restores
 //!      `MESHLET_FLAG_STREAMING_LEAF` on parent clusters — zero holes, zero double-draws!
 //! 4. **Metadata-Only Disk Open**:
-//!    `.ndag` v10 places `[NdagHeaderV10 | BVH | Groups | PageStates | Deps | RootPages]` at the
+//!    `.ndag` v11 places `[NdagHeaderV11 | BVH | Groups | PageStates | Deps | RootPages]` at the
 //!    head of the file and appends Streaming Pages at exact `bulk_offset`s so startup reads ONLY
 //!    metadata + Root Pages, while the IO executor streams individual 128 KiB pages on demand.
 
@@ -68,8 +68,8 @@ pub const PAGE_FLAG_IS_ROOT: u32 = 1 << 2;
 /// `GroupFixup.flags` runtime installed bit.
 pub const FIXUP_FLAG_INSTALLED: u32 = 1 << 0;
 
-/// Canonical `NDAG` v10 archive version.
-pub const NDAG_V10_VERSION: u32 = 10;
+/// Canonical `NDAG` v11 archive version.
+pub const NDAG_V11_VERSION: u32 = 11;
 const FIXUP_MAGIC: u32 = 0x4658_5550; // "FXUP"
 
 #[inline]
@@ -108,7 +108,7 @@ pub const fn align_up_usize(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
 }
 
-/// 64-byte per-asset Paged Cluster DAG BDA descriptor (`NDAG` v10), matching `GpuClusterAsset`
+/// 64-byte per-asset Paged Cluster DAG BDA descriptor (`NDAG` v11), matching `GpuClusterAsset`
 /// in `shaders/common.slang`. All cluster payloads live in the shared 64 KiB Root / 128 KiB
 /// Streaming Physical Geometry Page Pools (`GpuOnly`) — zero per-asset cluster/vertex/index VRAM!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -153,7 +153,7 @@ pub struct GpuGeomPageHeader {
 }
 const _: () = assert!(std::mem::size_of::<GpuGeomPageHeader>() == 64);
 
-/// Slim 32-byte Paged GPU Cluster Group (`NDAG` v10) matching `GpuClusterGroup` in `shaders/common.slang`.
+/// Slim 32-byte Paged GPU Cluster Group (`NDAG` v11) matching `GpuClusterGroup` in `shaders/common.slang`.
 /// `resident_page_cluster` is patched atomically by `FFixupChunk` on page install / eviction!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -172,7 +172,7 @@ const _: () = assert!(std::mem::size_of::<GpuPagedClusterGroup>() == 32);
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct PageStreamingState {
-    /// Absolute byte offset in the `.ndag` v10 file for `[FixupChunk || GpuPagePayload]`.
+    /// Absolute byte offset in the `.ndag` v11 file for `[FixupChunk || GpuPagePayload]`.
     pub bulk_offset: u64,
     /// Total bytes on disk (`fixup_size + page_size`).
     pub bulk_size: u32,
@@ -315,10 +315,10 @@ impl FixupChunk {
     }
 }
 
-/// 80-byte binary file header for `.ndag` v10 paged virtual geometry archives.
+/// 80-byte binary file header for `.ndag` v11 paged virtual geometry archives.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
-pub struct NdagHeaderV10 {
+pub struct NdagHeaderV11 {
     pub magic: [u8; 4],
     pub version: u32,
     pub bvh_depth: u32,
@@ -339,9 +339,9 @@ pub struct NdagHeaderV10 {
     pub metadata_and_roots_bytes: u64,
     pub _pad0: u64,
 }
-const _: () = assert!(std::mem::size_of::<NdagHeaderV10>() == 80);
+const _: () = assert!(std::mem::size_of::<NdagHeaderV11>() == 80);
 
-/// Complete in-memory baked `NDAG` v10 archive (used during offline baking or cache-less tests).
+/// Complete in-memory baked `NDAG` v11 archive (used during offline baking or cache-less tests).
 #[derive(Clone, Debug)]
 pub struct PagedClusterDag {
     pub bvh_nodes: Vec<GpuBvhNode>,
@@ -384,7 +384,7 @@ pub struct PagedDagMetadata {
     pub total_meshlets: u32,
     pub has_voxel_bricks: bool,
     pub has_skin_stream: bool,
-    /// Backing `.ndag` v10 path on disk consumed by the IO executor for streaming pages.
+    /// Backing `.ndag` v11 path on disk consumed by the IO executor for streaming pages.
     pub file_path: Option<PathBuf>,
     /// Fallback in-memory streaming blobs `[fixup || payload]` ONLY when `file_path` is `None` (tests).
     pub in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,
@@ -587,7 +587,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
     let num_streaming_pages = (num_pages as u32).saturating_sub(num_root_pages);
     assert!(
         num_pages < CHILD_PAGE_NONE as usize,
-        "NDAG v10 asset exceeded 65,534 pages ({num_pages})"
+        "NDAG v11 asset exceeded 65,534 pages ({num_pages})"
     );
 
     // Map every group -> `(resource_page_idx, first_local_cluster)`
@@ -838,7 +838,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
 
         debug_assert!(
             payload.len() <= max_bytes,
-            "NDAG v10 page {} exceeded budget: {} > {}",
+            "NDAG v11 page {} exceeded budget: {} > {}",
             p_idx,
             payload.len(),
             max_bytes
@@ -935,7 +935,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
     }
 }
 
-/// Deterministic 64-bit FNV-1a fingerprint for `.ndag` v10 (includes normals + flags + skinning + voxel mode).
+/// Deterministic 64-bit FNV-1a fingerprint for `.ndag` v11 (includes normals + flags + skinning + voxel mode).
 pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
@@ -945,14 +945,15 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
         }
     };
     mix(&DAG_BINARY_MAGIC);
-    mix(&NDAG_V10_VERSION.to_le_bytes());
+    mix(&NDAG_V11_VERSION.to_le_bytes());
     // Baking policy changed, on-disk layout did not. Ignore old cuts with missing faces.
-    const SIMPLIFICATION_REVISION: u32 = 5;
+    const SIMPLIFICATION_REVISION: u32 = 6;
+    mix(&mesh.surface_key().to_le_bytes());
     mix(&SIMPLIFICATION_REVISION.to_le_bytes());
     mix(&[allow_voxels as u8]);
     if allow_voxels {
         // Projected cut fitting and authored AO. Binary layout is unchanged.
-        mix(b"voxel-projection-v2");
+        mix(b"voxel-moments-v3");
     }
     if !mesh.joints.is_empty()
         && mesh.joints.len() == mesh.positions.len()
@@ -977,7 +978,7 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     h
 }
 
-/// Content-addressed `.ndag` v10 filename (`dag_<hash16>.ndag`).
+/// Content-addressed `.ndag` v11 filename (`dag_<hash16>.ndag`).
 pub fn paged_dag_cache_filename(hash: u64) -> String {
     format!("dag_{hash:016x}.ndag")
 }
@@ -1004,10 +1005,10 @@ pub fn decode_streaming_page_blob(
 }
 
 impl PagedClusterDag {
-    /// Serialize into canonical split `.ndag` v10 bytes:
-    /// `[NdagHeaderV10 (80B) | Metadata + Root Pages (covered by header_crc32) | Streaming Pages (per-page CRC32)]`.
+    /// Serialize into canonical split `.ndag` v11 bytes:
+    /// `[NdagHeaderV11 (80B) | Metadata + Root Pages (covered by header_crc32) | Streaming Pages (per-page CRC32)]`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let hdr_sz = std::mem::size_of::<NdagHeaderV10>();
+        let hdr_sz = std::mem::size_of::<NdagHeaderV11>();
         let nr = self.num_root_pages as usize;
         let total_pages = self.pages.len();
 
@@ -1060,9 +1061,9 @@ impl PagedClusterDag {
         if self.has_skin_stream {
             flags |= 1 << 1;
         }
-        let hdr = NdagHeaderV10 {
+        let hdr = NdagHeaderV11 {
             magic: DAG_BINARY_MAGIC,
-            version: NDAG_V10_VERSION,
+            version: NDAG_V11_VERSION,
             bvh_depth: self.bvh_depth,
             lod_level_count: self.lod_level_count,
             root_group_start: self.root_group_start,
@@ -1089,7 +1090,7 @@ impl PagedClusterDag {
         out
     }
 
-    /// Atomically persist `.ndag` v10 to `path` via temp file + rename.
+    /// Atomically persist `.ndag` v11 to `path` via temp file + rename.
     pub fn write_to_file(&self, path: &Path) -> Result<usize> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1099,7 +1100,7 @@ impl PagedClusterDag {
         let tmp = path.with_extension("ndag.tmp");
         {
             let mut f = File::create(&tmp)
-                .with_context(|| format!("create temp NDAG v10 {}", tmp.display()))?;
+                .with_context(|| format!("create temp NDAG v11 {}", tmp.display()))?;
             f.write_all(&raw)?;
         }
         if std::fs::rename(&tmp, path).is_err() {
@@ -1148,19 +1149,19 @@ impl PagedClusterDag {
 }
 
 impl PagedDagMetadata {
-    /// Open `.ndag` v10 on disk and read **ONLY** `NdagHeaderV10` + BVH + Groups + PageStates +
+    /// Open `.ndag` v11 on disk and read **ONLY** `NdagHeaderV11` + BVH + Groups + PageStates +
     /// Dependencies + Root Pages (NEVER reads multi-megabyte Streaming Pages into RAM!).
     pub fn load_from_file(path: &Path) -> Option<Self> {
         let mut file = File::open(path).ok()?;
         let file_len = file.metadata().ok()?.len();
-        let hdr_sz = std::mem::size_of::<NdagHeaderV10>();
+        let hdr_sz = std::mem::size_of::<NdagHeaderV11>();
         if (file_len as usize) < hdr_sz {
             return None;
         }
-        let mut hdr_bytes = [0u8; std::mem::size_of::<NdagHeaderV10>()];
+        let mut hdr_bytes = [0u8; std::mem::size_of::<NdagHeaderV11>()];
         file.read_exact(&mut hdr_bytes).ok()?;
-        let hdr: NdagHeaderV10 = *bytemuck::try_from_bytes(&hdr_bytes).ok()?;
-        if hdr.magic != DAG_BINARY_MAGIC || hdr.version != NDAG_V10_VERSION {
+        let hdr: NdagHeaderV11 = *bytemuck::try_from_bytes(&hdr_bytes).ok()?;
+        if hdr.magic != DAG_BINARY_MAGIC || hdr.version != NDAG_V11_VERSION {
             return None;
         }
         let meta_len = hdr.metadata_and_roots_bytes as usize;
@@ -1241,8 +1242,8 @@ impl PagedDagMetadata {
     }
 }
 
-/// Canonical runtime loader: reads ONLY metadata + pinned Root Pages from `.ndag` v10 on disk
-/// (zero multi-MiB streaming page read!), or bakes & writes `.ndag` v10 on cache miss.
+/// Canonical runtime loader: reads ONLY metadata + pinned Root Pages from `.ndag` v11 on disk
+/// (zero multi-MiB streaming page read!), or bakes & writes `.ndag` v11 on cache miss.
 /// Returns `(PagedDagMetadata, cache_hit)`.
 pub fn load_or_bake_paged_dag_metadata(
     mesh: &MeshAsset,
@@ -1278,7 +1279,7 @@ mod tests {
     /// Helper: simulate CPU `FFixupChunk` install/uninstall and formally verify that EVERY single
     /// DAG path from root cut -> LOD 0 leaves hits EXACTLY ONE active leaf cluster (100% watertight!).
     #[test]
-    fn paged_ndag_v10_fixup_chunk_and_watertight_residency_invariants() {
+    fn paged_ndag_v11_fixup_chunk_and_watertight_residency_invariants() {
         // High-density skinned voxel-fallback sphere guaranteed to span multiple 128 KiB streaming pages
         let mut sphere = primitives::uv_sphere(64, 48);
         sphere.flags |=
@@ -1325,10 +1326,10 @@ mod tests {
             }
         }
 
-        // 2. Write `.ndag` v10 to disk and verify metadata-only open + targeted seek read.
-        let tmp_path = std::env::temp_dir().join("new_rust_engine_ndag_v10_test.ndag");
+        // 2. Write `.ndag` v11 to disk and verify metadata-only open + targeted seek read.
+        let tmp_path = std::env::temp_dir().join("new_rust_engine_ndag_v11_test.ndag");
         let _ = std::fs::remove_file(&tmp_path);
-        let file_bytes = paged.write_to_file(&tmp_path).expect("write NDAG v10");
+        let file_bytes = paged.write_to_file(&tmp_path).expect("write NDAG v11");
         assert!(file_bytes > ROOT_PAGE_BYTES);
 
         let meta = PagedDagMetadata::load_from_file(&tmp_path).expect("load metadata+roots");

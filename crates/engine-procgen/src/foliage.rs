@@ -301,6 +301,7 @@ impl MeshAcc {
             flags: engine_assets::MeshFlags::DAG_ELIGIBLE
                 | engine_assets::MeshFlags::ALLOW_VOXEL_FALLBACK
                 | engine_assets::MeshFlags::UV_BAKED_VERTEX_ATTRS,
+            bake_surface: None,
             plant: None,
         };
         m.compute_bounds();

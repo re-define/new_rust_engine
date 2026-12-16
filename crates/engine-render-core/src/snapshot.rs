@@ -186,6 +186,7 @@ pub struct GpuMaterial {
     /// - Foliage (`VERTEX_PALETTE`): rgb = tip_color, w = spatial_variation
     /// - Water: x = wave_speed, y = world_wave_amp, z = uv_flow_speed, w = uv_disp_amp
     pub custom_vec1: [f32; 4],
+    /// xy displacement bounds, zw exactly represented 16-bit halves of the voxel tag.
     pub displacement: [f32; 4],
     pub coat: [f32; 4],
     pub medium: [f32; 4],

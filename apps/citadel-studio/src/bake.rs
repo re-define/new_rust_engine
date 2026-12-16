@@ -149,7 +149,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         total_root_pages += srp;
         total_stream_pages += ssp;
         println!(
-            "  [{:<34}] {:3} unique NDAG v10 ({:3} baked, {:3} hits) | {:2} SGGX | {:3} root + {:4} stream pgs | {:2} VTEX ({} baked, {} hits) in {:.2}s",
+            "  [{:<34}] {:3} unique NDAG v11 ({:3} baked, {:3} hits) | {:2} SGGX | {:3} root + {:4} stream pgs | {:2} VTEX ({} baked, {} hits) in {:.2}s",
             scene.label(),
             work.len(),
             sb,
@@ -202,7 +202,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         }
     }
     println!(
-        "=== Offline Bake Complete in {:.2}s | NDAG v10 Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} | Pages: {} root + {} stream ===",
+        "=== Offline Bake Complete in {:.2}s | NDAG v11 Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} | Pages: {} root + {} stream ===",
         t_all.elapsed().as_secs_f32(),
         total_baked,
         total_hits,
@@ -213,7 +213,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         total_stream_pages,
     );
     println!(
-        "Disk Footprint  : {} .ndag v10 files ({:.2} MiB) + {} .vtex v2 files ({:.2} MiB)",
+        "Disk Footprint  : {} .ndag files (all cached versions) ({:.2} MiB) + {} .vtex v2 files ({:.2} MiB)",
         ndag_files,
         ndag_bytes as f64 / (1024.0 * 1024.0),
         vtex_files,

@@ -2,6 +2,8 @@
 //! and native loaders for `.clod` v2 virtual geometry archives, `.pages`/`.index` packages,
 //! glTF 2.0 rigged characters/scenes, HDR/LDR textures, and procedural primitives.
 
+mod appearance;
+pub use appearance::BakeSurface;
 pub mod assembly;
 pub mod bcn;
 pub mod clod;
@@ -36,7 +38,7 @@ pub use dag_bvh::{
 pub use dag_paging::{
     CHILD_PAGE_NONE, CLUSTER_INDEX_BITS, CLUSTER_INDEX_MASK, FIXUP_FLAG_INSTALLED, FixupChunk,
     GpuClusterAsset, GpuGeomPageHeader, GpuPagedClusterGroup, GroupFixup, MAX_CLUSTERS_PER_PAGE,
-    MESHLET_FLAG_STREAMING_LEAF, NDAG_V10_VERSION, PAGE_FLAG_HAS_SKIN, PAGE_FLAG_HAS_VOXELS,
+    MESHLET_FLAG_STREAMING_LEAF, NDAG_V11_VERSION, PAGE_FLAG_HAS_SKIN, PAGE_FLAG_HAS_VOXELS,
     PAGE_FLAG_IS_ROOT, PHYS_PAGE_INVALID, PHYS_PAGE_ROOT_BIT, PageStreamingState, PagedClusterDag,
     PagedDagMetadata, ParentFixup, PartFixup, ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES,
     compute_paged_dag_hash, decode_streaming_page_blob, load_or_bake_paged_dag_metadata,

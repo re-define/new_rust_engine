@@ -338,6 +338,7 @@ pub fn generate_high_precision_rock(recipe: &GeologyRecipe) -> GeneratedRockAsse
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
         flags: engine_assets::MeshFlags::DAG_ELIGIBLE,
+        bake_surface: None,
         plant: None,
     };
     mesh.compute_bounds();

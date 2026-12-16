@@ -109,18 +109,59 @@ pub(super) fn simplification_vertices(mesh: &MeshAsset, world_uv: bool) -> Vec<u
         .collect()
 }
 
-/// Boundary-locked half-edge QEM. Return original vertex indices and a local error bound.
+/// Endpoint cost uses the same attributes as the final material. A seam is
+/// locked by topology. Within a chart, interpolation changes are continuous.
+#[derive(Clone, Copy)]
+struct Vertex {
+    n: Vec3,
+    uv: Vec2,
+    optical: crate::appearance::Sample,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Metric<'a> {
+    pub mesh: &'a MeshAsset,
+    pub surface: Option<&'a crate::BakeSurface>,
+    pub world_uv: bool,
+}
+impl Metric<'_> {
+    fn vertex(self, i: usize) -> Vertex {
+        let n = self
+            .mesh
+            .normals
+            .get(i)
+            .copied()
+            .map_or(Vec3::ZERO, Vec3::from);
+        let uv = if self.world_uv {
+            Vec2::ZERO
+        } else {
+            self.mesh.uvs.get(i).copied().map_or(Vec2::ZERO, Vec2::from)
+        };
+        let optical = self.surface.map_or_else(Default::default, |s| s.sample(uv));
+        Vertex { n, uv, optical }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn simplify_group_qem(
     positions: &[[f32; 3]],
     group_tris: &[[u32; 3]],
-    locked_global_verts: &HashSet<u32>,
-    target_tris: usize,
+    locked: &HashSet<u32>,
+    target: usize,
 ) -> (Vec<[u32; 3]>, f32) {
+    let mut m = crate::primitives::unit_cube();
+    m.positions = positions.to_vec();
+    m.normals.clear();
+    m.uvs.clear();
     simplify(
-        positions,
+        Metric {
+            mesh: &m,
+            surface: None,
+            world_uv: false,
+        },
         group_tris,
-        locked_global_verts,
-        target_tris,
+        locked,
+        target,
         None,
     )
 }
@@ -131,6 +172,7 @@ pub(super) fn simplify_group_qem(
 pub fn simplify_static_mesh(
     mesh: &MeshAsset,
     world_uv: bool,
+    surface: Option<&crate::BakeSurface>,
     target: usize,
     max_triangles: usize,
     max_displacement: f32,
@@ -149,7 +191,11 @@ pub fn simplify_static_mesh(
         ]);
     }
     let (after, limit) = simplify(
-        &mesh.positions,
+        Metric {
+            mesh,
+            surface,
+            world_uv,
+        },
         &triangles,
         &HashSet::new(),
         target,
@@ -159,11 +205,22 @@ pub fn simplify_static_mesh(
     if after.is_empty() || after.len() > max_triangles {
         return None;
     }
+    let (stats, loss) = super::quality::triangle_loss(
+        mesh,
+        surface,
+        &triangles,
+        &after,
+        (mesh.bounds_center, [mesh.bounds_radius; 3]),
+        mesh.bounds_radius * 0.035,
+    );
+    if !stats.acceptable(surface.map_or(0., crate::BakeSurface::sensitivity)) {
+        return None;
+    }
     let bound = super::surface::bound(&mesh.positions, &triangles, &after, limit);
-    Some((after, bound))
+    Some((after, bound + loss))
 }
-fn simplify(
-    positions: &[[f32; 3]],
+pub(super) fn simplify(
+    metric: Metric<'_>,
     group_tris: &[[u32; 3]],
     locked_global_verts: &HashSet<u32>,
     target_tris: usize,
@@ -192,6 +249,12 @@ fn simplify(
         }
     }
 
+    let positions = &metric.mesh.positions;
+    let priority = metric.surface.map_or(0., crate::BakeSurface::sensitivity);
+    let vertices = l2g
+        .iter()
+        .map(|&g| metric.vertex(g as usize))
+        .collect::<Vec<_>>();
     let nv = l2g.len();
     let mut locked = vec![false; nv];
     let mut edge_use: HashMap<(usize, usize), u32> = HashMap::with_capacity(local_tris.len() * 2);
@@ -260,8 +323,14 @@ fn simplify(
         let cb = both.eval(pb);
         let keep_v = locked[b] || (!locked[a] && cb < ca);
         let cost = if keep_v { cb } else { ca };
+        let va = vertices[a];
+        let vb = vertices[b];
+        let angle = (va.n - vb.n).length_squared();
+        let texel = (va.uv - vb.uv).length_squared().min(1.);
+        let contrast = va.optical.difference(&vb.optical);
+        let change = (0.04 + priority * 0.14) * angle + 0.015 * texel + 0.15 * contrast * contrast;
         CollapseCandidate {
-            cost: cost + f64::from(pa.distance_squared(pb)) * 0.0025,
+            cost: cost.max(0.) + f64::from(pa.distance_squared(pb)) * (0.0025 + f64::from(change)),
             u: a,
             v: b,
             keep_v,
@@ -326,7 +395,13 @@ fn simplify(
                 let after = normal(tri.map(|i| if i == src { pdst } else { pos(i) }));
                 // Also compare with the original face. Several individually
                 // valid turns must not accumulate into a folded sliver.
-                if before.dot(after) <= 0. || normals[ti].dot(after) < 0.5 * after.length() {
+                let uv_area = |[a, b, c]: [Vec2; 3]| (b - a).perp_dot(c - a);
+                let was = uv_area(tri.map(|k| vertices[k].uv));
+                let next = uv_area(tri.map(|k| vertices[if k == src { dst } else { k }].uv));
+                if before.dot(after) <= 0.
+                    || normals[ti].dot(after) < (0.5 + priority * 0.3) * after.length()
+                    || (was.abs() > 1e-7 && was * next <= 0.)
+                {
                     valid = false;
                     break;
                 }

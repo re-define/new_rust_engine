@@ -1,4 +1,4 @@
-//! Unified UE 5.7+ Nanite Tri+Voxel SGGX Paged Cluster DAG (`.ndag` v10) Offline Baker.
+//! Unified UE 5.7+ Nanite Tri+Voxel SGGX Paged Cluster DAG (`.ndag` v11) Offline Baker.
 //!
 //! Directly delegates to `engine_assets::dag_paging` (`load_or_bake_paged_dag_metadata`,
 //! `PagedDagMetadata`) so procedural assets and runtime GPU page streaming share ONE canonical
@@ -18,7 +18,7 @@ pub struct BakedVirtualGeometry {
     pub cache_hit: bool,
 }
 
-/// Bake (or load metadata + root pages from `cache_dir` `.ndag` v10 cache) ANY `MeshAsset` into
+/// Bake (or load metadata + root pages from `cache_dir` `.ndag` v11 cache) ANY `MeshAsset` into
 /// the canonical multi-level Unified Mixed Triangle + SGGX Voxel Paged Cluster DAG + 8-Way BVH!
 pub fn bake_cluster_lod_and_voxels(
     src: &MeshAsset,

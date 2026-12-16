@@ -190,7 +190,7 @@ struct GpuMaterial {
     uint4 extra_slots;         // x: detail_a, y: detail_b, z: detail_c, w: MAT_FLAG_* bitmask
     float4 custom_vec0;        // Foliage(VERTEX_PALETTE): rgb=secondary_color, w=tip_blend | Water: rgb=foam_color, w=foam_strength
     float4 custom_vec1;        // Foliage(VERTEX_PALETTE): rgb=tip_color, w=variation       | Water: x=wave_speed, y=world_wave_amp, z=uv_flow_speed, w=uv_disp_amp
-    float4 displacement; // world offset and local displacement radii
+    float4 displacement; // xy bounds, zw low/high 16-bit voxel material tag
     float4 coat; // weight, perceptual roughness, anisotropy, IOR
     float4 medium; // transmission, thickness (m), subsurface wrap, thin
     float3 absorption; // extinction per metre
@@ -689,7 +689,7 @@ struct GpuVisFrameDesc {
 };
 
 // =============================================================================
-// Official UE 5.7+ Paged Unified Tri+Voxel Cluster DAG (`NDAG` v10) + 8-Way Spatial BVH ABI
+// Official UE 5.7+ Paged Unified Tri+Voxel Cluster DAG (`NDAG` v11) + 8-Way Spatial BVH ABI
 // =============================================================================
 static const uint MESHLET_FLAG_VOXEL_BRICKS   = 1u << 0;
 static const uint MESHLET_FLAG_STREAMING_LEAF = 1u << 1;
@@ -760,7 +760,7 @@ struct GpuGeomPageHeader {
     uint _pad3;
 };
 
-// Slim 32-byte Paged GPU Cluster Group (`NDAG` v10) patched atomically by `FFixupChunk`
+// Slim 32-byte Paged GPU Cluster Group (`NDAG` v11) patched atomically by `FFixupChunk`
 struct GpuClusterGroup {
     float4 bounds_sphere;
     float geometric_error;
@@ -800,14 +800,14 @@ struct GpuVoxelBrick {
     uint _pad1;
 };
 
-// 16-byte Voxel Cell with `TSGGX` Normal Distribution (`AvgNormal` + `ndf_alpha`)
+// 24-byte Voxel Cell with `TSGGX` Normal Distribution (`AvgNormal` + `ndf_alpha`)
 struct GpuVoxelCell {
-    float2 uv_ao_cls;          // x: palette AO (1 for ordinary UVs), y: class (0=bark, 0.5=needle, 1.0=frost)
+    uint material, color_rough, emission, properties;
     uint packed_normal;        // bits 0..23: snorm8x3 SGGX axis, bits 24..31: unorm8 SGGX `ndf_alpha`
     uint exposed_mask;         // bits 0..5: exposed6, 6..13: coverage_u8, 14..22: uv.x q9, 23..31: uv.y q9
 };
 
-// 64-byte per-asset Paged Cluster DAG descriptor (`NDAG` v10): ZERO per-asset cluster/vertex/index VRAM!
+// 64-byte per-asset Paged Cluster DAG descriptor (`NDAG` v11): ZERO per-asset cluster/vertex/index VRAM!
 struct GpuClusterAsset {
     uint64_t bvh_bda;
     uint64_t groups_bda;

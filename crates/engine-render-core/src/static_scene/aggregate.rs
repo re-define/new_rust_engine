@@ -12,7 +12,7 @@ const MAX_MERGED_TRIANGLES: usize = 1 << crate::layout::VIS_DIRECT_PRIM_BITS;
 const MAX_MERGED_ASSETS: usize = crate::GpuSceneCache::MAX_MESHES / 8;
 
 #[derive(Default)]
-pub(super) struct Templates(HashMap<(AssetId, bool), Option<Template>>);
+pub(super) struct Templates(HashMap<(AssetId, AssetId), Option<Template>>);
 // Relative placements identify the vertex/index payload. Materials and
 // absolute locations are page bindings and deliberately excluded.
 #[derive(Hash, PartialEq, Eq)]
@@ -49,10 +49,7 @@ impl Templates {
         if f.material.is_valid() && material.is_none()
             || material.as_ref().is_some_and(|m| {
                 m.alpha_cutoff > 0.
-                    || matches!(
-                        m.shading,
-                        ShadingModel::Foliage | ShadingModel::Water | ShadingModel::Emitter
-                    )
+                    || matches!(m.shading, ShadingModel::Foliage | ShadingModel::Water)
             })
         {
             return Ok(None);
@@ -62,7 +59,7 @@ impl Templates {
                 && !m.flags.contains(MaterialFlags::VERTEX_PALETTE)
                 && !m.flags.contains(MaterialFlags::UV_LUT)
         });
-        let entry = self.0.entry((f.mesh, world_uv));
+        let entry = self.0.entry((f.mesh, f.material));
         if let std::collections::hash_map::Entry::Occupied(e) = entry {
             return Ok(e.into_mut().as_ref());
         }
@@ -99,8 +96,12 @@ impl Templates {
             // single indexed draw would still process all their triangles.
             None
         } else {
-            reduce(&mesh, world_uv, cache).map(|(mut reduced, error)| {
-                let name = format!("hlod/rigid/{:016x}/{}", f.mesh.0, world_uv);
+            let surface = material
+                .as_ref()
+                .map(|m| engine_assets::BakeSurface::new(m, assets));
+            let key = surface.as_ref().map_or(0, |s| s.key());
+            reduce(&mesh, surface.as_ref(), world_uv, cache).map(|(mut reduced, error)| {
+                let name = format!("hlod/rigid/{:016x}/{key:016x}/{world_uv}", f.mesh.0);
                 reduced.name = name.clone();
                 let handle = assets.insert_named(&name, reduced);
                 Template {
@@ -124,16 +125,18 @@ fn empty(flags: MeshFlags) -> MeshAsset {
         indices: Vec::new(),
         bounds_center: [0.; 3],
         bounds_radius: 0.,
+        bake_surface: None,
         plant: None,
         flags: MeshFlags::PROXY_HLOD | MeshFlags(flags.0 & MeshFlags::UV_BAKED_VERTEX_ATTRS.0),
     }
 }
 fn reduce(
     source: &MeshAsset,
+    surface: Option<&engine_assets::BakeSurface>,
     world_uv: bool,
     cache: &mut ReductionCache,
 ) -> Option<(MeshAsset, f32)> {
-    let (result, error) = cache.reduce(source, world_uv)?;
+    let (result, error) = cache.reduce(source, surface, world_uv)?;
     let mut reduced = empty(source.flags);
     let mut slots = vec![u32::MAX; source.positions.len()];
     for id in result.into_iter().flatten() {

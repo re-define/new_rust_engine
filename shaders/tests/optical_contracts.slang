@@ -49,5 +49,5 @@ void main() {
     r[12]=isfinite(localAttenuation(lamp,1,0)) && localAttenuation(lamp,1,16)==0;
     r[13]=all(abs(offsetSurface(0,up,-up)+up*0.012)<0.00001);
     r[14]=sizeof(SurfaceRecord)==32 && sizeof(RadianceRecord)==32;
-    r[15]=sizeof(Observation)==64 && sizeof(GpuMaterial)==208;
+    r[15]=sizeof(Observation)==64 && sizeof(GpuMaterial)==208 && sizeof(GpuVoxelCell)==24;
 }

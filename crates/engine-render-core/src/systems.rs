@@ -177,7 +177,7 @@ impl Default for RenderSystemGraph {
             S::new("RayScene")
                 .after(&["SkinUpload", "InstanceSync"])
                 .reads(&["Geometry", "Transforms", "SkinBuffer", "Assets"])
-                .writes(&["TLAS", "RayMeshes"]),
+                .writes(&["TLAS", "RayMeshes", "RayStats"]),
             RayScene,
         );
         graph.add(
@@ -366,6 +366,7 @@ impl RenderSystemGraph {
                             assets,
                             crate::ray_scene::RayInput {
                                 dir: scene.dag_cache_dir.as_deref(),
+                                wind: config.options.ray_wind,
                                 skin: (
                                     scene.pipelines.ray_skin,
                                     scene.frame_bufs[slot].skins_gpu_buf.device_address,
@@ -374,6 +375,7 @@ impl RenderSystemGraph {
                             },
                         )?;
                     }
+                    frame.transfer.stats.ray_wind = scene.rays.wind_stats;
                 }
                 BindTargets => {
                     frame.cmd_pools.reset_frame_slot(slot)?;

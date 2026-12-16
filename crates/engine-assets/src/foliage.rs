@@ -344,6 +344,7 @@ pub fn merge_foliage_wood_canopy(
         flags: crate::types::MeshFlags::DAG_ELIGIBLE
             | crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK
             | crate::types::MeshFlags::UV_BAKED_VERTEX_ATTRS,
+        bake_surface: None,
         plant: None,
     };
     mesh.compute_bounds();

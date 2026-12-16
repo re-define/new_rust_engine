@@ -2,7 +2,7 @@
 //! materials, eligibility, transforms and screen error selection live.
 //! A valid negative entry avoids repeating a rejected high-poly reduction.
 use super::{MAX_MERGED_TRIANGLES, MeshAsset, simplify_static_mesh};
-use engine_assets::crc32;
+use engine_assets::{BakeSurface, crc32};
 use std::{
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const REVISION: u32 = u32::from_le_bytes(*b"HC01");
+const REVISION: u32 = u32::from_le_bytes(*b"HC02");
 const TARGET: usize = 1400;
 const DISPLACEMENT: f32 = 0.08;
 type Reduction = (Vec<[u32; 3]>, f32);
@@ -33,13 +33,20 @@ impl ReductionCache {
         }
     }
 
-    pub(super) fn reduce(&mut self, source: &MeshAsset, world_uv: bool) -> Option<Reduction> {
+    pub(super) fn reduce(
+        &mut self,
+        source: &MeshAsset,
+        surface: Option<&BakeSurface>,
+        world_uv: bool,
+    ) -> Option<Reduction> {
         let limit = MAX_MERGED_TRIANGLES.min(source.indices.len() / 6);
         let cook = || {
             simplify_static_mesh(
                 source,
                 world_uv,
-                TARGET,
+                surface,
+                (TARGET as f32 * (1. + surface.map_or(0., BakeSurface::sensitivity) * 0.30))
+                    as usize,
                 limit,
                 source.bounds_radius * DISPLACEMENT,
             )
@@ -47,7 +54,7 @@ impl ReductionCache {
         let Some(root) = &self.directory else {
             return cook();
         };
-        let id = fingerprint(source, world_uv);
+        let id = fingerprint(source, surface, world_uv);
         let path = root.join(format!("{id:016x}.hcut"));
         let result = match read(&path, id, limit, source.positions.len()) {
             Some(cut) => {
@@ -71,10 +78,11 @@ impl ReductionCache {
     }
 }
 
-fn fingerprint(source: &MeshAsset, world_uv: bool) -> u64 {
+fn fingerprint(source: &MeshAsset, surface: Option<&BakeSurface>, world_uv: bool) -> u64 {
     let mut h = DefaultHasher::new();
     (
         REVISION,
+        surface.map_or(0, BakeSurface::key),
         TARGET,
         MAX_MERGED_TRIANGLES,
         DISPLACEMENT.to_bits(),
@@ -168,9 +176,9 @@ mod tests {
     #[test]
     fn same_name_different_geometry_cannot_reuse_a_cut() {
         let mut model = engine_assets::primitives::unit_cube();
-        let key = fingerprint(&model, false);
-        assert_ne!(fingerprint(&model, true), key);
+        let key = fingerprint(&model, None, false);
+        assert_ne!(fingerprint(&model, None, true), key);
         model.positions[0][0] += 0.1;
-        assert_ne!(fingerprint(&model, false), key);
+        assert_ne!(fingerprint(&model, None, false), key);
     }
 }

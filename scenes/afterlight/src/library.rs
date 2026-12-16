@@ -231,6 +231,10 @@ pub fn load(
             if water {
                 mesh.flags |= MeshFlags::WATER;
             }
+            let authored = assets
+                .get(engine_core::AssetHandle::<engine_assets::MaterialAsset>::new(material))
+                .context("missing resolved surface")?;
+            mesh.bind_bake_surface(&authored, assets);
             let name = mesh.name.clone();
             let id = assets.insert_named(&name, mesh).id;
             model.parts.push(Part {

@@ -45,6 +45,8 @@ impl std::ops::BitOrAssign for MeshFlags {
 /// Triangle mesh asset supporting static meshes, skinned meshes, and Unified Tri+Voxel DAG assets.
 #[derive(Clone, Debug)]
 pub struct MeshAsset {
+    /// Immutable authoring reference for LOD selection and voxel moments.
+    pub bake_surface: Option<std::sync::Arc<crate::BakeSurface>>,
     pub name: String,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,

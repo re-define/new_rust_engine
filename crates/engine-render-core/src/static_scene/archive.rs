@@ -18,7 +18,7 @@ mod streaming;
 mod tests;
 pub use streaming::prepare;
 const MAGIC: [u8; 8] = *b"NREHLOD\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: u64 = 24;
 const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 const MAX_DIRECTORY: u64 = 512 * 1024 * 1024;
@@ -86,6 +86,7 @@ impl Chunk {
             indices: g.indices,
             joints: Vec::new(),
             weights: Vec::new(),
+            bake_surface: None,
             plant: None,
             bounds_center: [0.; 3],
             bounds_radius: 0.,
@@ -119,6 +120,7 @@ fn signature(assets: &AssetRegistry, id: AssetId) -> u32 {
     if let Some(m) = assets.get(AssetHandle::<MeshAsset>::new(id)) {
         hashes.extend([
             m.flags.0,
+            crc32(&m.surface_key().to_le_bytes()),
             crc32(bytemuck::cast_slice(&m.positions)),
             crc32(bytemuck::cast_slice(&m.indices)),
             crc32(bytemuck::cast_slice(&m.normals)),
@@ -131,7 +133,11 @@ fn signature(assets: &AssetRegistry, id: AssetId) -> u32 {
         ]);
     }
     if let Some(mat) = assets.get(AssetHandle::<MaterialAsset>::new(id)) {
-        hashes.extend([mat.flags.0, mat.shading as u32, mat.alpha_cutoff.to_bits()]);
+        hashes.push(crc32(
+            &engine_assets::BakeSurface::new(&mat, assets)
+                .key()
+                .to_le_bytes(),
+        ));
     }
     crc32(bytemuck::cast_slice(&hashes))
 }

@@ -182,6 +182,7 @@ pub(super) fn run_benchmark(
     let mut sum_bvh_hiz_culled = 0u64;
     let mut sum_instances = 0u64;
     let mut blocks = [0u64; 11];
+    let mut wind = [0u64; 4];
     let mut light_sum = [0u64; 3];
     let mut peak_lights = [0u32; 3];
     let mut peak_traditional = 0;
@@ -259,6 +260,9 @@ pub(super) fn run_benchmark(
         for (i, v) in gs.lights.into_iter().enumerate() {
             light_sum[i] += u64::from(v);
             peak_lights[i] = peak_lights[i].max(v);
+        }
+        for (sum, v) in wind.iter_mut().zip(gs.ray_wind) {
+            *sum += u64::from(v);
         }
         let b = gs.static_blocks;
         for (total, v) in blocks.iter_mut().zip([
@@ -725,6 +729,11 @@ pub(super) fn run_benchmark(
         transition,
         _,
     ] = blocks.map(|v| v as f64 / n);
+    let [poses, triangles, plants, _] = wind.map(|v| v as f64 / n);
+    println!(
+        "Ray wind        : {poses:.2} poses/f | {triangles:.0} triangles/f | {plants:.1} placements/f | {} cold builds",
+        wind[3]
+    );
     println!(
         "Static blocks   : {pages:.1} pages/f | {rows:.0} rows/f (indexed {indexed:.0}) | HLOD {aggregates:.1}/f saved {saved:.0} rows/f | warm {warm:.1}/f | reused {reused:.0}/f patched {patches:.1}/f | {} switches | crossfade {transition:.1} extra rows/f, {} skipped frames",
         blocks[8], blocks[10]
@@ -792,7 +801,7 @@ pub(super) fn run_benchmark(
         + u64::from(last_stream.geom_stream_pages_capacity)
             * engine_assets::STREAMING_PAGE_BYTES as u64;
     println!(
-        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (hits {}, mipBias {:.2}) | NDAG v10 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, retired {}, evicted {}, ioPend {}, VRAM slots {:.1}/{:.1} MiB, stream payload {:.1} MiB)",
+        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (hits {}, mipBias {:.2}) | NDAG v11 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, retired {}, evicted {}, ioPend {}, VRAM slots {:.1}/{:.1} MiB, stream payload {:.1} MiB)",
         last_stream.svt_tiles_resident,
         last_stream.svt_tiles_capacity,
         last_stream.svt_cache_hits,

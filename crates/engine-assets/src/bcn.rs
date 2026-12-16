@@ -140,7 +140,7 @@ pub struct CompressedTexture {
 // =============================================================================
 
 #[inline]
-fn srgb_u8_to_linear(v: u8) -> f32 {
+pub(crate) fn srgb_u8_to_linear(v: u8) -> f32 {
     let s = (v as f32) * (1.0 / 255.0);
     if s <= 0.04045 {
         s / 12.92

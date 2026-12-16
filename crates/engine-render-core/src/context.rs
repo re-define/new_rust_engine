@@ -25,6 +25,12 @@ pub enum ShadowMode {
     Off,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RayWind {
+    #[default]
+    Near,
+    Static,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SecondaryRays {
     #[default]
     Auto,
@@ -94,6 +100,7 @@ pub enum PcgMode {
 pub struct RenderOptions {
     pub shadow: ShadowMode,
     pub rays: SecondaryRays,
+    pub ray_wind: RayWind,
     pub local_shadows: LocalShadows,
     pub direct: DirectMode,
     pub indirect: IndirectMode,

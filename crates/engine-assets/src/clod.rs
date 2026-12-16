@@ -196,6 +196,7 @@ pub fn load_clod_v2(path: &Path) -> Result<ClodArchive> {
         bounds_center: [0.0; 3],
         bounds_radius: 0.0,
         flags: mesh_flags,
+        bake_surface: None,
         plant,
     };
     mesh.compute_bounds();

@@ -1,6 +1,7 @@
 //! Mesh-local cluster geometry is shared by all placements. A camera-relative
 //! TLAS is rebuilt into the retired frame slot; BLAS addresses remain stable.
 mod surfaces;
+mod wind;
 
 use crate::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderSnapshot,
@@ -23,6 +24,7 @@ struct Slot {
     top: Option<RayTopLevel>,
     bindings: Option<GpuBuffer>,
     skin: Option<SkinnedBatch>,
+    wind: wind::Pool,
     resources: BuildResources,
 }
 #[derive(Default)]
@@ -39,6 +41,8 @@ pub struct RayScene {
     pub bindings: u64,
     pub cutouts: u64,
     reads: Vec<vk::Buffer>,
+    selected_wind: HashSet<(AssetId, u32)>,
+    pub(crate) wind_stats: [u32; 4],
 }
 fn transform(model: Mat4) -> [f32; 12] {
     let cols = model.transpose().to_cols_array();
@@ -69,6 +73,7 @@ pub(crate) struct RayMaterial {
 }
 
 pub(crate) struct RayInput<'a> {
+    pub wind: crate::RayWind,
     pub dir: Option<&'a Path>,
     pub skin: (vk::Pipeline, u64),
     pub materials: &'a dyn Fn(MaterialKey) -> RayMaterial,
@@ -87,6 +92,10 @@ impl RayScene {
     pub(crate) fn reset(&mut self, demand: crate::context::RayDemand) {
         self.demand = demand;
         self.reads.clear();
+        self.wind_stats = [0; 4];
+        if !demand.any() {
+            self.selected_wind.clear();
+        }
         self.bindings = 0;
         self.cutouts = 0;
         self.tlas = 0;
@@ -128,6 +137,7 @@ impl RayScene {
             deferred.push(retire, resident);
         }
         for slot in &mut self.slots {
+            slot.wind.retire(dirty, retire, deferred);
             // Skin batches share vertex offsets and are rebuilt as a unit.
             if let Some(batch) = slot
                 .skin
@@ -150,7 +160,11 @@ impl RayScene {
             dir,
             skin,
             materials,
+            wind,
         } = input;
+        let use_wind = wind == crate::RayWind::Near;
+        let mut requests = wind::Requests::default();
+        let mut wind_rows = Vec::new();
         let binding = |item: crate::RenderItem| Surface {
             material: materials(item.surface().material),
             tint: pack_unorm8x4(item.surface().tint),
@@ -220,8 +234,35 @@ impl RayScene {
                 && mesh.weights.len() == mesh.positions.len()
             {
                 animated.push((item, mesh));
+            } else if use_wind
+                && item.geometry().wind
+                && item.skin().count > 0
+                && item.skin().offset.saturating_add(item.skin().count) as usize
+                    <= snapshot
+                        .scene
+                        .skin_matrices
+                        .len()
+                        .min(crate::GpuSceneCache::MAX_SKIN_MATRICES)
+                && model.is_finite()
+                && model.determinant().abs() >= 1e-12
+                && model.w_axis.truncate().length() < wind::OUTER
+            {
+                let id = item.geometry().mesh.id;
+                requests.observe(
+                    id,
+                    item.skin().offset,
+                    item.skin().count,
+                    model.w_axis.truncate().length(),
+                );
+                wind_rows.push((id, item.skin().offset, model, binding(item)));
             } else {
                 place(item.geometry().mesh.id, model, binding(item));
+            }
+        }
+        for &(id, _, _, _) in &wind_rows {
+            self.touched.insert(id, self.epoch);
+            if !self.bottom.contains_key(&id) {
+                missing.insert(id);
             }
         }
         let mut classify = BTreeSet::new();
@@ -236,6 +277,24 @@ impl RayScene {
         // placements. Its generated mesh is not a new optical surface. Reuse
         // the original BLAS for indexed and clustered sources across all cuts.
         let blocks = &snapshot.scene.static_frame;
+        let wind_base = blocks
+            .valid_wind(snapshot.scene.skin_matrices.len())
+            .filter(|_| use_wind)
+            .map(|(base, _)| base);
+        if let Some(base) = wind_base {
+            for p in blocks.pages.iter().filter(|p| p.wind) {
+                let delta = (p.origin - snapshot.camera.world_pos).as_vec3();
+                for r in p.rows.iter().filter(|r| r.wind_offset != u32::MAX) {
+                    let pos = glam::Vec3::new(r.model[0][3], r.model[1][3], r.model[2][3]) + delta;
+                    requests.observe(
+                        p.mesh,
+                        base + r.wind_offset,
+                        engine_assets::FOLIAGE_BONE_COUNT as u32,
+                        pos.length(),
+                    );
+                }
+            }
+        }
         for page in blocks
             .pages
             .iter()
@@ -312,12 +371,33 @@ impl RayScene {
                 self.resident.push((ids, resident));
             }
         }
+        let wind_map = slot.wind.record(
+            wind::Context {
+                device: d,
+                graph: rdg,
+                assets,
+                input: &input,
+                epoch: self.epoch,
+                reads: &mut self.reads,
+                stats: &mut self.wind_stats,
+            },
+            requests,
+            &mut self.selected_wind,
+        )?;
         let static_rows = blocks
             .pages
             .iter()
             .map(|p| p.original_rows as usize)
             .sum::<usize>();
-        let mut instances = Instances::new(placements.len() + animated.len() + static_rows);
+        let mut instances =
+            Instances::new(placements.len() + animated.len() + static_rows + wind_rows.len());
+        for (id, offset, model, surface) in wind_rows {
+            let pose = wind_map.get(&(id, offset));
+            self.wind_stats[2] += u32::from(pose.is_some());
+            if let Some(&blas) = pose.or_else(|| self.bottom.get(&id)) {
+                instances.emit(model, blas, surface);
+            }
+        }
         for (id, model, surface) in placements {
             if let Some(&blas) = self.bottom.get(&id) {
                 instances.emit(model, blas, surface);
@@ -334,7 +414,11 @@ impl RayScene {
                 for row in &page.rows {
                     let model = row.model_at(delta);
                     if model.is_finite() && model.determinant().abs() >= 1e-12 {
-                        instances.emit(model, blas, surface);
+                        let pose = wind_base
+                            .filter(|_| page.wind && row.wind_offset != u32::MAX)
+                            .and_then(|base| wind_map.get(&(page.mesh, base + row.wind_offset)));
+                        self.wind_stats[2] += u32::from(pose.is_some());
+                        instances.emit(model, pose.copied().unwrap_or(blas), surface);
                     }
                 }
             }
@@ -358,30 +442,21 @@ impl RayScene {
         if !animated.is_empty() {
             // Keep the batch ordering independent of entity iteration order.
             animated.sort_by_key(|(item, _)| item.geometry().mesh.id);
-            let changed = slot.skin.as_ref().is_none_or(|batch| {
-                batch
-                    .meshes
-                    .iter()
-                    .copied()
-                    .ne(animated.iter().map(|(i, _)| i.geometry().mesh.id))
-            });
+            let poses = animated
+                .iter()
+                .map(|(i, m)| Pose {
+                    id: i.geometry().mesh.id,
+                    mesh: m,
+                    range: [i.skin().offset, i.skin().count],
+                    strength: 1.,
+                })
+                .collect::<Vec<_>>();
+            let changed = slot.skin.as_ref().is_none_or(|b| !b.matches(&poses));
             if changed {
-                slot.skin = Some(SkinnedBatch::new(d, &animated, dir)?);
+                slot.skin = Some(SkinnedBatch::new(d, &poses, dir)?);
             }
             let batch = slot.skin.as_mut().unwrap();
-            batch.record(rdg, &animated, skin, changed)?;
-            if let Some(frame) = rdg.resources_mut() {
-                let site =
-                    engine_rhi_vulkan::ResourceSite::new("RayScene", "SkinnedClusters", "Graphics");
-                frame.device_address(skin.1, 1, site, false)?;
-                frame.buffer(batch.bind.handle, site, false)?;
-                frame.buffer(batch.actors.handle, site, false)?;
-                frame.buffer(batch.positions.handle, site, true)?;
-                batch.resources.declare(frame, site)?;
-                batch.resident.declare(frame, site)?;
-            }
-            self.reads.extend(batch.resident.handles());
-            self.reads.push(batch.positions.handle);
+            batch.record(rdg, &poses, skin, changed, &mut self.reads, false)?;
             for ((item, _), blas) in animated.iter().zip(batch.resident.addresses()) {
                 instances.emit(
                     item.model_at(snapshot.camera.world_pos),
@@ -442,7 +517,13 @@ fn instance_parts<T: Copy>(
     true
 }
 
-type Actor<'a> = (crate::RenderItem<'a>, Arc<MeshAsset>);
+#[derive(Clone, Copy)]
+struct Pose<'a> {
+    id: AssetId,
+    mesh: &'a MeshAsset,
+    range: [u32; 2],
+    strength: f32,
+}
 
 /// One copy per frame slot. Only the pose table is uploaded each frame.
 /// As long as the mesh sequence is unchanged the NV templates, input
@@ -466,14 +547,18 @@ struct BindVertex {
     normal: u32,
 }
 impl SkinnedBatch {
-    fn new(d: &Arc<VulkanDevice>, items: &[Actor], dir: Option<&Path>) -> Result<Self> {
+    fn matches(&self, poses: &[Pose<'_>]) -> bool {
+        self.meshes.iter().copied().eq(poses.iter().map(|p| p.id))
+    }
+    fn new(d: &Arc<VulkanDevice>, items: &[Pose<'_>], dir: Option<&Path>) -> Result<Self> {
         use engine_rhi_vulkan::MemoryLocation::*;
         let mut topology = HashMap::new();
         let mut data = GeometryInput::default();
         let mut input = Vec::new();
         let mut attributes = Vec::new();
-        for (actor, (item, mesh)) in items.iter().enumerate() {
-            let t = match topology.entry(item.geometry().mesh.id) {
+        for (actor, pose) in items.iter().enumerate() {
+            let mesh = pose.mesh;
+            let t = match topology.entry(pose.id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     e.insert(ClusterTemplate::load(mesh, dir)?)
@@ -508,7 +593,7 @@ impl SkinnedBatch {
             d.clone(),
             engine_rhi_vulkan::MemoryClass::RayTracing,
             "CLAS pose ranges",
-            items.len() as u64 * 8,
+            items.len() as u64 * 16,
             storage,
             CpuToGpu,
         )?;
@@ -525,7 +610,7 @@ impl SkinnedBatch {
         let (resident, commands) =
             Batch::compile(d, &mut resources, &data, &attributes, Some(&positions))?;
         Ok(Self {
-            meshes: items.iter().map(|(i, _)| i.geometry().mesh.id).collect(),
+            meshes: items.iter().map(|i| i.id).collect(),
             bind,
             actors,
             positions,
@@ -539,13 +624,15 @@ impl SkinnedBatch {
     fn record(
         &mut self,
         rdg: &mut GpuSystemGraph,
-        items: &[Actor],
+        items: &[Pose<'_>],
         (pipeline, matrices): (vk::Pipeline, u64),
         compile: bool,
+        reads: &mut Vec<vk::Buffer>,
+        wind: bool,
     ) -> Result<()> {
         let ranges: Vec<_> = items
             .iter()
-            .map(|(i, _)| [i.skin().offset, i.skin().count])
+            .map(|i| [i.range[0], i.range[1], i.strength.to_bits(), 0])
             .collect();
         self.actors.write_mapped(0, bytemuck::cast_slice(&ranges))?;
         let out = rdg.track_buffer(self.positions.handle);
@@ -558,7 +645,11 @@ impl SkinnedBatch {
         ];
         let groups = self.vertex_count.div_ceil(128);
         rdg.add_system(
-            "MegaGeometrySkinVertices",
+            if wind {
+                "MegaGeometryWindVertices"
+            } else {
+                "MegaGeometrySkinVertices"
+            },
             RdgQueue::Graphics,
             vec![],
             vec![(out, RdgBufferUsage::ComputeStorageWrite)],
@@ -569,14 +660,20 @@ impl SkinnedBatch {
             },
             false,
         );
-        for (i, name) in [
-            "MegaGeometryCompileSkinTemplates",
-            "MegaGeometryInstantiateSkinCLAS",
-            "MegaGeometryBuildSkinBLAS",
-        ]
-        .iter()
-        .enumerate()
-        {
+        let names = if wind {
+            [
+                "MegaGeometryCompileWindTemplates",
+                "MegaGeometryInstantiateWindCLAS",
+                "MegaGeometryBuildWindBLAS",
+            ]
+        } else {
+            [
+                "MegaGeometryCompileSkinTemplates",
+                "MegaGeometryInstantiateSkinCLAS",
+                "MegaGeometryBuildSkinBLAS",
+            ]
+        };
+        for (i, name) in names.iter().enumerate() {
             if !compile && i == 0 {
                 continue;
             }
@@ -594,6 +691,18 @@ impl SkinnedBatch {
                 true,
             );
         }
+        if let Some(frame) = rdg.resources_mut() {
+            let site =
+                engine_rhi_vulkan::ResourceSite::new("RayScene", "SkinnedClusters", "Graphics");
+            frame.device_address(matrices, 1, site, false)?;
+            frame.buffer(self.bind.handle, site, false)?;
+            frame.buffer(self.actors.handle, site, false)?;
+            frame.buffer(self.positions.handle, site, true)?;
+            self.resources.declare(frame, site)?;
+            self.resident.declare(frame, site)?;
+        }
+        reads.extend(self.resident.handles());
+        reads.push(self.positions.handle);
         Ok(())
     }
 }

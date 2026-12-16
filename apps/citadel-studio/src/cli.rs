@@ -11,7 +11,7 @@ pub(super) const HELP: &str =
   [--camera <path.json>]                   replace the camera track for this run
   [--width <pixels>] [--height <pixels>]    default 1280x720
   [--hour <0..24>]                       lock the sky clock in runtime modes
-  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--denoise temporal|off] [--radiance-cache auto|off] [--reflections hybrid|screen|off]
+  [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|screen] [--direct mega|clustered] [--gi gi12|ibl] [--denoise temporal|off] [--ray-wind near|static] [--radiance-cache auto|off] [--reflections hybrid|screen|off]
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -177,6 +177,15 @@ impl Options {
                                 "gi12" => IndirectMode::Gi12,
                                 "ibl" => IndirectMode::Ibl,
                                 _ => bail!("--gi expects gi12|ibl"),
+                            }
+                        }
+                        "--ray-wind" => {
+                            use engine_render_core::RayWind;
+                            opts.render.ray_wind = match value::<String>(&mut args, &flag)?.as_str()
+                            {
+                                "near" => RayWind::Near,
+                                "static" => RayWind::Static,
+                                _ => bail!("--ray-wind expects near|static"),
                             }
                         }
                         "--denoise" => {
@@ -529,6 +538,7 @@ mod tests {
                 reflections: ReflectionMode::Screen,
                 radiance_cache: RadianceMode::Auto,
                 denoise: Default::default(),
+                ray_wind: Default::default(),
             }
         );
         Ok(())

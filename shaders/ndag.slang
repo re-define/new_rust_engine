@@ -213,7 +213,7 @@ float4 nodeBounds(DagPart d, GpuDrawInstance inst, uint64_t matrices, GpuBvhNode
     if (d.simple || !hasSkinPalette(inst,matrices)) return rigidBounds(d,n.bounds_sphere);
     float4x4* bones = ((float4x4*)matrices) + inst.skin_offset;
     uint count = instSkinCount(inst);
-    // v10 masks say which joints move vertices, not whether *all* vertices
+    // v11 masks say which joints move vertices, not whether *all* vertices
     // have weights. Skinning leaves zero-weight vertices in their bind pose.
     float3 lo = n.box_center-n.box_extent, hi = n.box_center+n.box_extent;
     // A larger rig can have missing influences even with a non-zero mask.

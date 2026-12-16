@@ -562,3 +562,91 @@ fn reflection_replaces_sky_even_for_an_offscreen_black_wall() -> Result<()> {
     assert!((0..3).all(|i| (sky[i] - screen[i]).abs() < 2. && (sky[i] - miss[i]).abs() < 2.));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn moving_leaf_reflection_uses_the_uploaded_pose_not_the_bind_pose() -> Result<()> {
+    use engine_core::EntityTags as T;
+    use engine_render_core::{RayWind, SecondaryRays};
+    let (mut e, mut cam, phase) = fixture(RenderOptions {
+        shadow: ShadowMode::Off,
+        indirect: IndirectMode::Ibl,
+        reflections: ReflectionMode::Hybrid,
+        rays: SecondaryRays::Mega,
+        denoise: engine_render_core::DenoiseMode::Off,
+        ..Default::default()
+    })?;
+    let mirror = e.assets.insert_named(
+        "wind/mirror",
+        MaterialAsset {
+            base_color: [0.96, 0.96, 0.96, 1.],
+            metallic: 1.,
+            roughness: 0.08,
+            ..Default::default()
+        },
+    );
+    panel(&mut e, &cam, mirror.id, 3., 36.)?;
+    // An offscreen emitter attached to the tip of an eight metre branch.
+    // A change in camera wind alone has to move its reflected centroid.
+    let mut leaf = primitives::unit_cube();
+    for v in &mut leaf.positions {
+        v[2] += 8.;
+    }
+    leaf.joints = vec![[4, 3, 0, 0]; leaf.positions.len()];
+    leaf.weights = vec![[0.75, 0.25, 0., 0.]; leaf.positions.len()];
+    leaf.compute_bounds();
+    let mesh = e.assets.insert_named("wind/leaf", leaf);
+    let mat = e.assets.insert_named(
+        "wind/red",
+        MaterialAsset {
+            base_color: [0., 0., 0., 1.],
+            emissive: [3., 0., 0.],
+            ..Default::default()
+        },
+    );
+    let row = e.world.spawn(EntitySpawnDesc {
+        tags: T::PERSISTENT | T::VISIBLE | T::WIND_ANIMATED | T::TRADITIONAL_MESH,
+        world_position: cam.world_pos - DVec3::Z * 10.,
+        mesh: mesh.id,
+        material: mat.id,
+        bounds_radius: 11.,
+        ..Default::default()
+    })?;
+    assert!(e.world.insert_bundle(
+        row,
+        (
+            ShadowComponent { cast: false },
+            ClusterGeometryComponent {
+                mode: GeometryMode::Traditional,
+                ..Default::default()
+            },
+        ),
+    ));
+    let mut measure = |mode, strength| -> Result<glam::Vec2> {
+        e.render_config.options.ray_wind = mode;
+        cam.wind_strength = strength;
+        let _ = capture(&mut e, &cam, phase, 4)?;
+        let frame = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
+        if mode == RayWind::Near {
+            assert!(frame.metrics.gpu_stream.ray_wind[2] > 0);
+        }
+        let mut center = glam::Vec2::ZERO;
+        let mut count = 0;
+        for (i, px) in frame.rgba8.unwrap().chunks_exact(4).enumerate() {
+            if px[0] > 170 && px[1] < 45 && px[2] < 45 {
+                center += glam::Vec2::new((i as u32 % SIZE[0]) as f32, (i as u32 / SIZE[0]) as f32);
+                count += 1;
+            }
+        }
+        assert!(count > 20);
+        Ok(center / count as f32)
+    };
+    let rest = measure(RayWind::Near, 0.)?;
+    let moved = measure(RayWind::Near, 3.)?;
+    let fixed = measure(RayWind::Static, 3.)?;
+    let restored = measure(RayWind::Near, 0.)?;
+    println!("Wind reflection {rest:?} => {moved:?}, static {fixed:?}, restored {restored:?}");
+    assert!(rest.distance(moved) > 2.);
+    assert!(rest.distance(fixed) < 1. && rest.distance(restored) < 1.);
+    Ok(())
+}

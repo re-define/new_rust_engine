@@ -219,6 +219,9 @@ impl GpuSceneCache {
         }
         let [albedo, normal, orm, lut, a, b, c] = textures;
         let mut encoded = encode_material_gpu(&m, albedo, lut, normal, orm, a, b, c);
+        let tag = engine_assets::BakeSurface::new(&m, assets).voxel_tag();
+        encoded.displacement[2] = (tag & 0xffff) as f32;
+        encoded.displacement[3] = (tag >> 16) as f32;
         encoded.program = program;
         self.surfaces.revision = self.surfaces.revision.wrapping_add(1).max(1);
         encoded.revision = self.surfaces.revision;

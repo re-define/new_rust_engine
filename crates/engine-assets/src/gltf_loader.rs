@@ -452,6 +452,7 @@ pub fn load_gltf_scene_with_options(
                 } else {
                     crate::types::MeshFlags::DAG_ELIGIBLE
                 },
+                bake_surface: None,
                 plant: None,
             };
             if skin_as_foliage && asset.joints.is_empty() {
@@ -463,13 +464,16 @@ pub fn load_gltf_scene_with_options(
                 );
             }
             asset.compute_bounds();
-            let mh =
-                registry.insert_named(&format!("{prefix}::mesh::{}::{pidx}", mesh.index()), asset);
             let mat_h = prim
                 .material()
                 .index()
                 .and_then(|i| mat_handles.get(i).copied())
                 .unwrap_or(fallback_mat);
+            if let Some(m) = registry.get(mat_h) {
+                asset.bind_bake_surface(&m, registry);
+            }
+            let mh =
+                registry.insert_named(&format!("{prefix}::mesh::{}::{pidx}", mesh.index()), asset);
             prim_list.push((mh, mat_h));
         }
         mesh_prims.insert(mesh.index(), prim_list);

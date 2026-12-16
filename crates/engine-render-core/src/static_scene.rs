@@ -136,6 +136,14 @@ pub struct StaticFrame {
     pub wind: Option<(u32, u32)>,
 }
 impl StaticFrame {
+    pub(crate) fn valid_wind(&self, uploaded: usize) -> Option<(u32, u32)> {
+        let palette =
+            (engine_assets::FOLIAGE_WIND_VARIANTS * engine_assets::FOLIAGE_BONE_COUNT) as u32;
+        self.wind.filter(|&(a, b)| {
+            a.max(b).saturating_add(palette) as usize
+                <= uploaded.min(crate::GpuSceneCache::MAX_SKIN_MATRICES)
+        })
+    }
     /// Iterate just one side of each cut. Prewarm pages only prepare mesh
     /// templates and the optional screen-door overlap never enters the TLAS.
     pub(crate) fn sources<'a>(

@@ -42,6 +42,7 @@ pub fn unit_cube() -> MeshAsset {
         bounds_center: [0.0; 3],
         bounds_radius: 0.866,
         flags: crate::types::MeshFlags::NONE,
+        bake_surface: None,
         plant: None,
     };
     mesh.compute_bounds();
@@ -90,6 +91,7 @@ pub fn uv_sphere(segments: u32, rings: u32) -> MeshAsset {
         bounds_center: [0.0; 3],
         bounds_radius: 0.5,
         flags: crate::types::MeshFlags::DAG_ELIGIBLE,
+        bake_surface: None,
         plant: None,
     };
     mesh.compute_bounds();
