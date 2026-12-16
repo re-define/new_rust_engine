@@ -175,11 +175,26 @@ impl RenderSystem for Gi12 {
                     (current.id, Buffer::ComputeStorageReadWrite),
                     (probes.id, Buffer::ComputeStorageWrite),
                 ];
+                buffers.push((
+                    rdg.track_buffer(t.surface_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ));
+                if pc.tlas == 0 {
+                    buffers.push((
+                        rdg.track_buffer(env.gpu_scene.material_table_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ));
+                }
                 if pc.tlas != 0 {
                     let scene = &env.gpu_scene;
                     scene.rays.surface_reads(rdg, &mut buffers);
+                    scene.material_reads(rdg, &mut buffers);
                     buffers.push((
-                        rdg.track_buffer(scene.material_table_buf.handle),
+                        rdg.track_buffer(scene.frame_bufs[env.frame_slot].world_surface_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ));
+                    buffers.push((
+                        rdg.track_buffer(scene.frame_bufs[env.frame_slot].vis_frame_buf.handle),
                         Buffer::ComputeStorageRead,
                     ));
                     buffers.push((
@@ -243,6 +258,14 @@ impl RenderSystem for Gi12 {
                 let ind = bb.raw_indirect;
                 let mut inputs = vec![
                     (vis, Buffer::ComputeStorageRead),
+                    (
+                        rdg.track_buffer(t.surface_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ),
+                    (
+                        rdg.track_buffer(env.gpu_scene.material_table_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ),
                     (probes.id, Buffer::ComputeStorageRead),
                 ];
                 if let Some((_, prev, dst)) = filter {

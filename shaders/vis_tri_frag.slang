@@ -30,8 +30,8 @@ void fs_main(ClusterVisFragIn inp) {
     if (!hlodCovers(inp.vis_meta.z, px)) discard;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.y];
-    if (mat.pbr_params.z > 0.0 && mat.tex_slots.x != 0xFFFFFFFFu) {
-        if (vtSampleAlpha(cam, pc.vt_table_bda, mat.tex_slots.x, inp.uv) < mat.pbr_params.z) {
+    if (mat.pbr_params.z > 0.0) {
+        if (coverage(cam, pc.vt_table_bda, mat, inp.uv) < mat.pbr_params.z) {
             discard;
         }
     }

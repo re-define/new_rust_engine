@@ -128,3 +128,99 @@ fn offscreen_emitter_tints_receiver_without_casting_a_shadow() -> Result<()> {
     assert!((0..3).all(|i| (reference[i] - control[i]).abs() < 2.));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn material_program_matches_baked_value_and_respects_visibility_slice() -> Result<()> {
+    use engine_assets::{
+        MaterialGraph, TextureAsset,
+        material_graph::{Input, Node},
+    };
+    let (mut e, cam, phase) = fixture(RenderOptions {
+        indirect: IndirectMode::Ibl,
+        reflections: ReflectionMode::Off,
+        shadow: ShadowMode::Vsm,
+        ..Default::default()
+    })?;
+    let assets = e.assets.clone();
+    let cube = assets.insert_named("optics/tile", primitives::unit_cube());
+    let tex = assets.insert_named(
+        "optics/layer",
+        TextureAsset {
+            name: "layer".into(),
+            width: 4,
+            height: 4,
+            srgb: false,
+            rgba8: [255, 0, 0, 255].repeat(16),
+        },
+    );
+    let graph = MaterialGraph {
+        nodes: vec![
+            Node::Input(Input::Parameter),
+            Node::Input(Input::Detail),
+            Node::Constant([0.25; 4]),
+            Node::Mix(0, 1, 2),
+            Node::Input(Input::Coverage),
+            Node::Channel(0, 3),
+            Node::Mul(4, 5),
+        ],
+        emission: Some(3),
+        opacity: Some(6),
+        ..Default::default()
+    }
+    .compile()?;
+    let parameter = [0., 0.6, 2., 1.];
+    let wall = MaterialAsset {
+        base_color: [0., 0., 0., 1.],
+        parameter,
+        detail_tex_a: Some(tex),
+        program: Some(graph.clone()),
+        alpha_cutoff: 0.5,
+        ..Default::default()
+    };
+    let mat = assets.insert_named("optics/program", wall.clone());
+    let id = e.world.spawn(EntitySpawnDesc {
+        mesh: cube.id,
+        material: mat.id,
+        world_position: cam.world_pos + 3. * DVec3::Z,
+        scale: Vec3::new(10., 10., 0.2),
+        bounds_radius: 10.,
+        ..Default::default()
+    })?;
+    e.world.insert_bundle(
+        id,
+        (
+            ShadowComponent { cast: false },
+            ClusterGeometryComponent {
+                mode: GeometryMode::Traditional,
+                ..Default::default()
+            },
+        ),
+    );
+    let shader = capture(&mut e, &cam, phase, 16)?;
+    let compiled = graph.evaluate(false, |i| match i {
+        Input::Parameter => parameter,
+        Input::Coverage => [1.; 4],
+        Input::Detail => [1., 0., 0., 1.],
+        _ => unreachable!(),
+    })[2]
+        .unwrap();
+    assets.insert_with_id(
+        mat.id,
+        MaterialAsset {
+            program: None,
+            emissive: compiled[..3].try_into()?,
+            ..wall.clone()
+        },
+    );
+    let reference = capture(&mut e, &cam, phase, 8)?;
+    let mut cut = wall;
+    cut.parameter[3] = 0.;
+    assets.insert_with_id(mat.id, cut);
+    let hidden = capture(&mut e, &cam, phase, 8)?;
+    println!("Baked {compiled:?} GPU {shader:?} reference {reference:?} hidden {hidden:?}");
+    assert!(shader[2] > shader[0]);
+    assert!((0..3).all(|i| (shader[i] - reference[i]).abs() < 3.));
+    assert!((0..3).any(|i| (shader[i] - hidden[i]).abs() > 50.));
+    Ok(())
+}

@@ -165,6 +165,8 @@ impl RenderSystem for RayShadows {
         let normal = bb.gbuf_normal;
         let mask = bb.shadow_mask;
         let vis = rdg.track_buffer(targets.vis64_buf.handle);
+        let material = rdg.track_buffer(env.gpu_scene.material_table_buf.handle);
+        let surface = rdg.track_buffer(targets.surface_buf.handle);
         let pc = RayShadowPush {
             camera: fb.camera_buf.device_address,
             vis64: targets.vis64_buf.device_address,
@@ -182,7 +184,11 @@ impl RenderSystem for RayShadows {
                 RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(mask, RdgUsage::ComputeStorageWrite),
             ],
-            vec![(vis, RdgBufferUsage::ComputeStorageRead)],
+            vec![
+                (vis, RdgBufferUsage::ComputeStorageRead),
+                (surface, RdgBufferUsage::ComputeStorageRead),
+                (material, RdgBufferUsage::ComputeStorageRead),
+            ],
             GpuCommand::RayQuery {
                 pipeline: env.gpu_scene.pipelines.ray_shadow,
                 push_constants: bytemuck::bytes_of(&pc).to_vec(),

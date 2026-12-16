@@ -18,3 +18,28 @@
 cargo test --locked -p engine-rhi-vulkan triangle_template_to_tlas -- --nocapture
 cargo test --release --locked -p citadel-studio optics -- --ignored --test-threads=1 --nocapture
 ```
+
+## P1 · 材质图、光学层和资源池
+
+[表达式编译器](../crates/engine-assets/src/material_graph.rs) 接收四通道节点及输出索引。输入可以是初步着色后的基色、属性、发光、UV、原始颜色贴图、ORM、细节贴图、实例参数或覆盖率。运算包括常量、取通道、加、乘、混合和饱和。检查所有节点的环、下标和非有限值，折叠常量，再从输出追到实际需要的寄存器。最多 128 个源节点，每份程序最多 16 条去重后的指令。未绑定的输出保留原值。覆盖率仅使用 UV、覆盖率、参数和常量，这样几何阶段可以执行单独编译的子图。
+
+下面的程序给基色乘实例参数。同一份程序可同时给青瓷和邮筒用。把 `parameter` 改为其他值不改变程序。场景写法见 [Blender 调色板](../scenes/afterlight/blender/surfaces.py) 和 [加载器](../scenes/afterlight/src/library.rs)。
+
+```json
+{
+  "graph": {
+    "nodes": [{"input": "base"}, {"input": "parameter"}, {"mul": [0, 1]}],
+    "color": 2
+  },
+  "parameter": [0.91, 1.0, 0.96, 1.0],
+  "optics": {"clearcoat": 0.5, "coat_roughness": 0.12}
+}
+```
+
+[程序池](../crates/engine-render-core/src/gpu_scene/programs.rs) 按指令流内容共享不可变缓冲，引用归零后按时间线退役。`GpuMaterial` 从 128 变为 208 字节，新增两组光学系数、吸收、实例参数和程序地址等。`GpuCamera` 附加表面与可见帧地址。每个命中像素另写 32 位，低 10 位为本帧材质槽，剩余两组 11 位为各向异性切线。1080p 约 7.91 MiB。纯天空不得读取这一项。GPU 槽不能用作跨帧稳定身份。
+
+[光栅与射线共用求值](../shaders/material_eval.slang)。光栅采用解析梯度，六类分桶通过编译期常量消除无关分支。射线通过距离、锥宽、表面倾角及三角形 UV 差估计足迹，读当前可用 mip，关闭二次命中反馈。图指令在[独立解释器](../shaders/material_ops.slang)运行，无图时跳过。CPU 可用 `SurfaceProgram::evaluate` 传入烘焙采样值。
+
+[光学层](../shaders/bsdf.slang) 根据 IOR 算正入射反射率，IOR 1.5 对应 4%。点光、管光、主光等使用椭圆 GGX、清漆高光和底层的双程能量衰减，环境项为底层和清漆分别取预滤天空。矩形灯和圆盘沿用 LTC 近似。次表面散射使用归一化的局部包裹漫反射，薄片可接收背光。这两项不能模拟光在实体内部的任意距离扩散。窗和瓶子的折射背景在 P7 处理。
+
+**对照实验。** 表达式单测覆盖坏引用、环、非法覆盖率、常量折叠、寄存器预算、参数与纹理混合。Vulkan 测试将颜色贴图与参数混合，CPU 算得发光 (0.25, 0.45, 1.5)。烘焙常量和实时程序显示均值同为 (118, 159, 224)。覆盖率清零后变为背景色 (14.5, 23.9, 51.5)。离屏墙换色测试继续通过。

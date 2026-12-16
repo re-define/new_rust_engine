@@ -41,7 +41,7 @@ uint rayIndex(uint64_t base, uint index) {
     return (((uint*)base)[index >> 2] >> ((index & 3u)*8)) & 255u;
 }
 
-bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir, out SurfaceData s) {
+bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir, float coneAngle, out SurfaceData s) {
     s = (SurfaceData)0;
     if (table == 0 || hit.instance >= *(uint*)table) return false;
     RayBinding row = ((RayBinding*)table)[hit.instance+1];
@@ -74,10 +74,26 @@ bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir,
     s.n = unitOr(mul(hit.normalToWorld,normal),s.ng);
     if (dot(s.n,s.ng)<0) s.n = -s.n;
     s.uv = uv[0]*hit.weights.x + uv[1]*hit.weights.y + uv[2]*hit.weights.z;
-    float3 tangent = (e1*dv.y-e2*du.y) * (du.x*dv.y-du.y*dv.x<0 ? -1.0 : 1.0);
-    float3 axis = abs(s.n.y)<0.99 ? float3(0,1,0) : float3(1,0,0);
-    s.tangent = unitOr(tangent-s.n*dot(s.n,tangent),normalize(cross(axis,s.n)));
-    finishSurface(s,0);
+    GpuVisFrameDesc vf = *(GpuVisFrameDesc*)cam.vis_frame_bda;
+    // A secondary hit reads the best already resident ancestor. Do not let
+    // indirect bounces displace the primary screen's texture working set.
+    vf.svt_feedback_bda = 0;
+    float3 pal = 1;
+    float2 rm = m.pbr_params.yx;
+    if ((m.extra_slots.w&MAT_FLAG_UV_LUT)!=0 && m.tex_slots.y!=0xffffffffu) {
+        pal = 0;
+        rm = 0;
+        [unroll] for (uint i=0; i<3; i++) {
+            float3 a;
+            float2 b;
+            vtLoadPalette(vf.vt_table_bda,m.tex_slots.y,int(round(uv[i].x)),a,b);
+            pal += a*hit.weights[i];
+            rm += b*hit.weights[i];
+        }
+    }
+    float width = max(0.002,hit.t*coneAngle)/max(0.2,abs(dot(s.ng,dir)));
+    float sx = width/max(length(e1),1e-6), sy = width/max(length(e2),1e-6);
+    evaluateSurface<MATERIAL_BIN_COUNT>(cam,vf,m,s.shading,-dir,e1*sx,e2*sy,du*sx,dv*sy,0,false,1,0.5,pal,rm,s);
     return true;
 }
 

@@ -115,6 +115,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
         std::array::from_fn(|i| ca[cluster_args::STAT_MAT_BIN_PIXELS_BASE + i]);
     st.pooled_meshes = gpu_scene.pooled_mesh_count() as u32;
     st.pooled_materials = gpu_scene.pooled_material_count() as u32;
+    st.pooled_programs = gpu_scene.pooled_program_count() as u32;
     st.virtual_textures_registered = gpu_scene.vt.len() as u32;
     let gs = gpu_scene.geom_streaming.stats;
     st.geom_root_pages_resident = gs.root_pages_resident;

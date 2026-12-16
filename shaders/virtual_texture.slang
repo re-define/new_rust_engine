@@ -8,6 +8,7 @@
 //   with a continuous mip transition, border-clamped 8× hardware anisotropy (`gSamplers[2]`),
 //   and 26-bit collision-free GPU open-addressing hash-table feedback across ALL texture slots!
 import common;
+import material_ops;
 
 static const uint VT_FLAG_SRGB       = 1u << 0;
 static const uint VT_FLAG_NORMAL_MAP = 1u << 1;
@@ -430,4 +431,14 @@ float4 vtSampleTriplanarLinearGrad(
         cz = vtSampleGradEx(vf, cam, vt_id, wp.xy * scale, ddx_wp.xy * scale, ddy_wp.xy * scale, px, frame_idx, mip_bias, slot_salt, d);
     }
     return cx * wts.x + cy * wts.y + cz * wts.z;
+}
+
+// The visibility slice can only read alpha, UV, constants and instance parameters.
+float coverage(GpuCamera cam, uint64_t textures, GpuMaterial m, float2 uv) {
+    float a = m.tex_slots.x == 0xffffffffu ? 1.0 : vtSampleAlpha(cam,textures,m.tex_slots.x,uv);
+    MaterialValues inputs = (MaterialValues)0;
+    inputs.coverage = m.base_color.w*a;
+    inputs.uv = uv;
+    if (m.visibility_offset!=0) runMaterial(m.program+16*m.visibility_offset,m.parameter,inputs);
+    return saturate(inputs.coverage);
 }

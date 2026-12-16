@@ -621,6 +621,8 @@ impl GpuSceneCache {
                 .expansion_groups
                 .min(GeometryTuning::MAX_EXPANSION_GROUPS),
             culling_flags: config.geometry.bits(),
+            surface_bda: self.targets.surface_buf.device_address,
+            vis_frame_bda: self.frame_bufs[slot].vis_frame_buf.device_address,
             cull_limits: [
                 crate::GeometryStreamingSystem::BASE_ERROR_PX * self.geometry_error_scale,
                 config

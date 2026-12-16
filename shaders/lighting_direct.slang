@@ -6,6 +6,7 @@
 // - Real-Time SkyLight L2 SH Irradiance (`sky_sh_bda`) + 4-Band Octahedral GGX Prefilter + 128×128 Split-Sum BRDF LUT!
 // - Official UE Analytic SGGX Microflake Two-Sided Foliage BRDF (`ShadingModels.ush:851-941`)!
 import common;
+#include "bsdf.slang"
 #include "light_sampling.slang"
 #ifdef USE_RAY_QUERY
 #include "ray_query.slang"
@@ -127,7 +128,7 @@ float evalLtcQuadFormFactor(float3 N, float3 V, float3 P, float3x3 minv, float3 
 
 float3 evalLtcAreaLight(
     GpuLight l, float3 P, float3 N, float3 V,
-    float3 albedo, float metallic, float roughness
+    float3 albedo, float metallic, float roughness, Lobes layers
 ) {
     float3 to_c = l.pos_and_range.xyz - P;
     float dist = length(to_c);
@@ -167,11 +168,13 @@ float3 evalLtcAreaLight(
     float spec_ff = evalLtcQuadFormFactor(N, V, P, minv_spec, pts, two_sided);
     float diff_ff = evalLtcQuadFormFactor(N, V, P, minv_diff, pts, two_sided);
 
-    float3 F0 = lerp(float3(0.04), albedo, metallic);
+    float3 F0 = baseF0(layers,albedo,metallic);
     float3 spec_col = F0 * t2.x + (1.0 - F0) * t2.y;
-    float3 diff_col = albedo * (1.0 - metallic);
+    float3 diff_col = albedo*(1-metallic)*(1-layers.transmission)*(1-F0);
+    float film=coatTransmission(layers,ndv);
     float3 light_col = l.color_and_power.rgb * (l.color_and_power.w * win * 0.35);
-    return (diff_col * diff_ff + spec_col * spec_ff) * light_col;
+    return ((diff_col*diff_ff+spec_col*spec_ff)*film*film+
+        layers.coat*schlick(ndv,0.04)*spec_ff)*light_col;
 }
 
 /// Energy-Matched UE 5.7 Analytic SGGX Two-Sided Foliage BRDF (aligned with `ShadingModels.ush:942-955`):
@@ -223,7 +226,7 @@ float3 evalBrdfAreaNorm(
     float3 albedo, float metallic, float roughness, uint shading,
     float ndf_alpha,
     float3 lightCol, float shadowVis,
-    float source_radius, float light_dist
+    float source_radius, float light_dist, Lobes layers
 ) {
     float rawNdotL = dot(N, L_diff);
     if (shading == SHADING_TOON) {
@@ -240,7 +243,14 @@ float3 evalBrdfAreaNorm(
     }
 
     float NdotL = max(rawNdotL, 0.0);
-    if (NdotL <= 1e-4) return float3(0.0);
+    float wrap = layers.subsurface*0.5;
+    // Normalized wrapped diffuse is a local subsurface approximation.
+    float diffuseCos = saturate((rawNdotL+wrap)/(1+wrap))/(1+wrap);
+    if (NdotL <= 1e-4) {
+        float back = layers.thin ? layers.transmission*saturate(-rawNdotL) : 0;
+        float scattered = diffuseCos*(1-layers.transmission)+back;
+        return albedo*lightCol*(shadowVis/3.14159265)*(1-metallic)*(1-layers.f0)*scattered;
+    }
     float NdotV = max(dot(N, V), 0.001);
     float3 H = normalize(V + L_spec);
     float NdotH = max(dot(N, H), 0.0);
@@ -252,27 +262,35 @@ float3 evalBrdfAreaNorm(
     float energy_norm = (a / a_prime) * (a / a_prime);
     float eff_rough = sqrt(a_prime);
 
-    float3 F0 = lerp(float3(0.04), albedo, metallic);
-    float D = distributionGGX(NdotH, eff_rough) * energy_norm;
+    float3 F0 = baseF0(layers,albedo,metallic);
+    float D = (layers.aniso==0 ? distributionGGX(NdotH,eff_rough) :
+        ellipticalD(N,H,layers,a_prime))*energy_norm;
     float G = geometrySmith(NdotV, NdotL, roughness);
     float3 F = fresnelSchlick(HdotV, F0);
 
     float3 kD = (1.0 - F) * (1.0 - metallic);
     float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
-    return (kD * albedo / 3.14159265 + spec) * lightCol * NdotL * shadowVis;
+    float3 result = kD*(1-layers.transmission)*albedo*(diffuseCos/3.14159265)+spec*NdotL;
+    if (layers.coat>0) {
+        float ca=saturate(layers.coatRough*layers.coatRough+source_radius/max(2.0*light_dist,0.1));
+        float coat=distributionGGX(NdotH,sqrt(ca))*geometrySmith(NdotV,NdotL,layers.coatRough)
+                  * schlick(HdotV,0.04)/max(4*NdotV,1e-4);
+        result = result*coatTransmission(layers,NdotV)*coatTransmission(layers,NdotL)+layers.coat*coat;
+    }
+    return result*lightCol*shadowVis;
 }
 
 float3 evalLocalLight(
     GpuLight l, float3 P, float3 N, float3 V, float3 R,
     float3 albedo, float metallic, float roughness, uint shading,
-    float ndf_alpha
+    float ndf_alpha, Lobes layers
 ) {
     uint ltype = (uint)(l.dir_and_type.w + 0.5);
     float3 col = l.color_and_power.rgb * l.color_and_power.w;
 
     if (ltype == 3u || ltype == 4u) {
         // Heitz 64×64 LTC Analytic Area Light (RectArea / DiskArea)!
-        return evalLtcAreaLight(l, P, N, V, albedo, metallic, roughness);
+        return evalLtcAreaLight(l, P, N, V, albedo, metallic, roughness,layers);
     }
 
     float3 toL = localLightVector(l, ltype, P);
@@ -314,7 +332,7 @@ float3 evalLocalLight(
 
     return evalBrdfAreaNorm(
         N, V, L_diff, L_spec, albedo, metallic, roughness, shading,
-        ndf_alpha, col * atten, 1.0, src_radius, dist
+        ndf_alpha, col * atten, 1.0, src_radius, dist,layers
     );
 }
 
@@ -408,6 +426,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+    Lobes layers=pixelLobes(cam,tid.xy);
+    uint proposalModel=(layers.subsurface>0 || (layers.thin && layers.transmission>0)) ? SHADING_FOLIAGE : shading;
     float shadowVis = 1.0;
     if (pc.shadows != 0) shadowVis = gTextures[pc.shadow_mask_slot].Load(int3(tid.xy, 0)).r;
     GpuLight* lights = (GpuLight*)pc.lights_bda;
@@ -426,11 +446,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             float vis = (li == cam.primary_shadow_light_idx) ? shadowVis : 1.0;
             direct += evalBrdfAreaNorm(
                 N, V, L, L, albedo, metallic, roughness, shading,
-                ndf_alpha, col, vis, 0.0, 1000.0
+                ndf_alpha, col, vis, 0.0, 1000.0,layers
             );
         } else if (ltype == 6u) {
             float hemi = N.y * 0.5 + 0.5;
-            direct += albedo * lerp(l.shape_params.xyz, l.color_and_power.rgb, hemi) * l.color_and_power.w * 0.25;
+            direct += (1.0-layers.transmission)*(1.0-metallic)*albedo * lerp(l.shape_params.xyz, l.color_and_power.rgb, hemi) * l.color_and_power.w * 0.25;
         }
     }
 
@@ -451,10 +471,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             uint index = localLightIndex(grid, c_off, i);
             GpuLight l = lights[index];
             if (analyticOnly(l)) {
-                direct += evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha);
+                direct += evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
                 continue;
             }
-            float m = proposal(l, P, N, shading, index == last);
+            float m = proposal(l, P, N, proposalModel, index == last);
             if (m > 0) {
                 mass += m;
                 ++live;
@@ -479,7 +499,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             while (true) {
                 lightId = localLightIndex(grid, c_off, cursor);
                 GpuLight candidate = lights[lightId];
-                float m = analyticOnly(candidate) ? 0 : proposal(candidate, P, N, shading, lightId == last);
+                float m = analyticOnly(candidate) ? 0 : proposal(candidate, P, N, proposalModel, lightId == last);
                 if (cursor == last_rank || (m > 0 && (!stochastic || target < cdf + m))) {
                     if (stochastic) weight = mass / (m * count);
                     else ++cursor;
@@ -492,7 +512,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             lightId = localLightIndex(grid, c_off, k);
         }
         GpuLight l = lights[lightId];
-        float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha);
+        float3 value = evalLocalLight(l, P, N, V, R, albedo, metallic, roughness, shading, ndf_alpha,layers);
         if (any(value > 0) && pc.samples != 0)
             value *= localVisibility(cam, l, P, N, seed + 0x9e3779b9u * (k+1));
         // The brightest visible sample at one representative pixel guides
@@ -519,16 +539,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     float NdotV = max(dot(N, V), 0.004);
     float eff_rough = ndf_alpha > 0.0 ? sqrt(saturate(roughness * roughness + ndf_alpha * 0.35)) : roughness;
-    float3 env_spec = sampleSkyPrefilter(pc.sky_prefilter_slot, R, eff_rough);
-    float2 brdf = gTextures[pc.brdf_lut_slot].SampleLevel(gSamplers[3], float2(NdotV, eff_rough), 0).rg;
-
-    float3 F0 = lerp(float3(0.04), albedo, metallic);
+    float3 F0 = baseF0(layers,albedo,metallic);
     float3 F = F0 + (max(float3(1.0 - eff_rough), F0) - F0) * pow(saturate(1.0 - NdotV), 5.0);
-    float3 kD = (1.0 - F) * (1.0 - metallic);
-    float3 spec_ibl = env_spec * (F0 * brdf.x + brdf.y);
-
-    // Specular occlusion from AO + roughness (Lagarde 2014 `ComputeSpecularOcclusion`)
-    float spec_occ = saturate(pow(NdotV + ao, exp2(-16.0 * eff_rough - 1.0)) - 1.0 + ao);
+    float3 kD = (1.0-F)*(1.0-metallic)*(1.0-layers.transmission)*coatTransmission(layers,NdotV);
+    float3 spec_ibl = reflectedSky(layers,albedo,metallic,NdotV,eff_rough,R,pc.sky_prefilter_slot,pc.brdf_lut_slot);
+    float spec_occ = specularOcclusion(NdotV,ao,eff_rough);
     float ibl_scale = exp2(cam.sky_and_exposure.w) * 0.58;
     float3 diff_ao = multiBounceAo(ao, albedo);
 

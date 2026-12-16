@@ -27,6 +27,9 @@ pub struct Surface {
     surface: Option<String>,
     radiance: Option<[f32; 3]>,
     water: Option<[f32; 4]>,
+    optics: Option<engine_assets::OpticalLayers>,
+    graph: Option<engine_assets::MaterialGraph>,
+    parameter: Option<[f32; 4]>,
 }
 
 pub struct Part {
@@ -148,6 +151,25 @@ pub fn load(
             } else {
                 let mut mat = (*mat).clone();
                 if let Some(info) = surfaces.get(&mat.name) {
+                    if let Some(layers) = info.optics {
+                        layers
+                            .validate()
+                            .with_context(|| format!("surface {}", mat.name))?;
+                        mat.layers = layers;
+                        if layers.transmission > 0. {
+                            mat.metallic = 0.;
+                        }
+                    }
+                    if let Some(graph) = &info.graph {
+                        mat.program = Some(
+                            graph
+                                .compile()
+                                .with_context(|| format!("surface {}", mat.name))?,
+                        );
+                    }
+                    if let Some(parameter) = info.parameter {
+                        mat.parameter = parameter;
+                    }
                     if let Some(wave) = info.water {
                         mat.water_wave_params = wave;
                         mat.water_foam_strength = 0.04;

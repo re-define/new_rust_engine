@@ -148,6 +148,10 @@ impl std::ops::BitOrAssign for MaterialFlags {
 
 #[derive(Clone, Debug)]
 pub struct MaterialAsset {
+    pub layers: crate::OpticalLayers,
+    pub program: Option<std::sync::Arc<crate::SurfaceProgram>>,
+    /// Instance parameters read by the graph's Parameter input.
+    pub parameter: [f32; 4],
     pub name: String,
     pub shading: ShadingModel,
     pub base_color: [f32; 4],
@@ -193,6 +197,9 @@ impl Default for MaterialAsset {
     fn default() -> Self {
         Self {
             name: "DefaultMaterial".into(),
+            layers: Default::default(),
+            program: None,
+            parameter: [1.; 4],
             shading: ShadingModel::Pbr,
             base_color: [0.8, 0.8, 0.8, 1.0],
             metallic: 0.0,

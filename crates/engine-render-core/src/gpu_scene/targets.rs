@@ -105,6 +105,7 @@ pub struct FrameRenderTargets {
     /// Canonical UE 5.7 64-bit Visibility Buffer (`uint64_t[W*H]`: high 32b = Reverse-Z depth, low 32b = vis_id).
     /// Written atomically via `InterlockedMax` by BOTH Hardware Mesh/Vertex AND Compute Software Rasterizers!
     pub vis64_buf: GpuBuffer,
+    pub surface_buf: GpuBuffer,
     /// Packed 4-bit/pixel 8×8-tile ShadingMask (`8 uints / tile = 0.5 B/px`) written by `material_bin_count`
     /// and read in O(1) by `material_bin_scatter` (zero VisBuffer/Instance/Material BDA chases!).
     pub shading_mask_buf: GpuBuffer,
@@ -412,6 +413,14 @@ impl FrameRenderTargets {
                 | vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryLocation::GpuOnly,
         )?;
+        let surface_buf = GpuBuffer::new(
+            device.clone(),
+            MemoryClass::Visibility,
+            "SurfaceIdentity",
+            u64::from(w) * u64::from(h) * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::GpuOnly,
+        )?;
         let mat_pixel_list_buf = GpuBuffer::new(
             Arc::clone(&device),
             MemoryClass::Visibility,
@@ -595,6 +604,7 @@ impl FrameRenderTargets {
             readback_rgba8,
             readback_visibility: None,
             vis64_buf,
+            surface_buf,
             shading_mask_buf,
             mat_pixel_list_buf,
             hiz_pyramid_buf,

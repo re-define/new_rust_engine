@@ -325,6 +325,14 @@ impl RenderSystem for DirectLighting {
         }
         let mut buffers = vec![
             (vis64_buf, RdgBufferUsage::ComputeStorageRead),
+            (
+                rdg.track_buffer(env.gpu_scene.targets.surface_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ),
+            (
+                rdg.track_buffer(env.gpu_scene.material_table_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ),
             (sky_sh_buf, RdgBufferUsage::ComputeStorageRead),
             (light_grid_buf, RdgBufferUsage::ComputeStorageRead),
         ];

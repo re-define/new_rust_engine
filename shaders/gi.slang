@@ -1,11 +1,12 @@
 // Screen probes and two world-space radiance caches. Level 0 stores direct
 // plus another diffuse bounce. Level 1 stores direct illumination only.
 import common;
+#include "bsdf.slang"
 #include "light_sampling.slang"
 #include "surface_trace.slang"
 #ifdef USE_RAY_QUERY
 #include "ray_query.slang"
-#include "surface.slang"
+#include "material_eval.slang"
 #include "ray_surface.slang"
 #endif
 
@@ -32,7 +33,10 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
     float3 color;
     unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(px,0)),color,shading,metal);
     s.ng = s.n;
-    if (shading != SHADING_EMITTER) s.diffuse = saturate(color) * (1-metal);
+    if (shading != SHADING_EMITTER) {
+        Lobes l=pixelLobes(cam,px);
+        s.diffuse=saturate(color)*(1-metal)*(1-l.transmission)*coatTransmission(l,saturate(dot(s.n,normalize(-s.p))));
+    }
     return true;
 }
 
@@ -61,7 +65,7 @@ bool bounce(GpuCamera cam, Surface from, float3 dir, out Surface s, out float3 d
     }
 #ifdef USE_RAY_QUERY
     SurfaceData surface;
-    if (!hitSurface(cam,pc.bindings,hit,p,dir,surface)) return false;
+    if (!hitSurface(cam,pc.bindings,hit,p,dir,0.07,surface)) return false;
     s.p = p;
     s.n = surface.n;
     s.ng = surface.ng;

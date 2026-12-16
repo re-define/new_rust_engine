@@ -132,6 +132,7 @@ pub struct GpuStreamStats {
     pub material_bin_pixels: [u32; crate::layout::MATERIAL_BIN_COUNT],
     pub pooled_meshes: u32,
     pub pooled_materials: u32,
+    pub pooled_programs: u32,
     pub virtual_textures_registered: u32,
     /// Real P2 Cluster-Page-Level On-Demand Virtual Geometry Streaming telemetry (`GeometryStreamingSystem`)
     pub geom_root_pages_resident: u32,

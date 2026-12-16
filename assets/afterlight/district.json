@@ -548,7 +548,11 @@
 },
   "materials": {
   "Asphalt": {
-    "surface": "asphalt"
+    "surface": "asphalt",
+    "optics": {
+      "clearcoat": 0.12,
+      "coat_roughness": 0.27
+    }
   },
   "Paving": {
     "surface": "porcelain"
@@ -566,10 +570,41 @@
     "surface": "enamel"
   },
   "Enamel": {
-    "surface": "enamel"
+    "surface": "enamel",
+    "optics": {
+      "clearcoat": 0.42,
+      "coat_roughness": 0.18
+    }
   },
   "Celadon": {
-    "surface": "enamel"
+    "surface": "enamel",
+    "optics": {
+      "clearcoat": 0.5,
+      "coat_roughness": 0.12
+    },
+    "graph": {
+      "nodes": [
+        {
+          "input": "base"
+        },
+        {
+          "input": "parameter"
+        },
+        {
+          "mul": [
+            0,
+            1
+          ]
+        }
+      ],
+      "color": 2
+    },
+    "parameter": [
+      0.91,
+      1,
+      0.96,
+      1
+    ]
   },
   "Opal": {
     "surface": "enamel"
@@ -581,7 +616,34 @@
     "surface": "enamel"
   },
   "Postal": {
-    "surface": "enamel"
+    "surface": "enamel",
+    "optics": {
+      "clearcoat": 0.6,
+      "coat_roughness": 0.14
+    },
+    "graph": {
+      "nodes": [
+        {
+          "input": "base"
+        },
+        {
+          "input": "parameter"
+        },
+        {
+          "mul": [
+            0,
+            1
+          ]
+        }
+      ],
+      "color": 2
+    },
+    "parameter": [
+      1,
+      0.96,
+      0.9,
+      1
+    ]
   },
   "TarmacInk": {
     "surface": "concrete"
@@ -596,13 +658,31 @@
     "surface": "steel"
   },
   "Nickel": {
-    "surface": "steel"
+    "surface": "steel",
+    "optics": {
+      "anisotropy": 0.62
+    }
   },
   "Brass": {
     "surface": "steel"
   },
   "Copper": {
-    "surface": "steel"
+    "surface": "steel",
+    "optics": {
+      "anisotropy": 0.45
+    }
+  },
+  "Glass": {
+    "optics": {
+      "transmission": 0.86,
+      "ior": 1.52,
+      "thickness": 0.008,
+      "absorption": [
+        28,
+        10,
+        4
+      ]
+    }
   },
   "Timber": {
     "surface": "cedar"
@@ -612,6 +692,48 @@
   },
   "Bamboo": {
     "surface": "cedar"
+  },
+  "Satin": {
+    "optics": {
+      "anisotropy": -0.45,
+      "subsurface": 0.28
+    }
+  },
+  "AmberGlass": {
+    "optics": {
+      "transmission": 0.78,
+      "ior": 1.51,
+      "thickness": 0.006,
+      "absorption": [
+        9,
+        70,
+        192
+      ]
+    }
+  },
+  "Bottle": {
+    "optics": {
+      "transmission": 0.78,
+      "ior": 1.52,
+      "thickness": 0.006,
+      "absorption": [
+        210,
+        32,
+        64
+      ]
+    }
+  },
+  "Cobalt": {
+    "optics": {
+      "transmission": 0.75,
+      "ior": 1.52,
+      "thickness": 0.006,
+      "absorption": [
+        190,
+        94,
+        8
+      ]
+    }
   },
   "Bark": {
     "surface": "cedar"
@@ -625,7 +747,22 @@
       0.38,
       0.0,
       0.0
-    ]
+    ],
+    "optics": {
+      "ior": 1.333
+    }
+  },
+  "Blossom": {
+    "optics": {
+      "subsurface": 0.38,
+      "thin": true,
+      "transmission": 0.16
+    }
+  },
+  "Ivory": {
+    "optics": {
+      "subsurface": 0.58
+    }
   },
   "Apricot": {
     "radiance": [

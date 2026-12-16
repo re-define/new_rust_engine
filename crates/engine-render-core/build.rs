@@ -272,8 +272,14 @@ fn main() {
         ("POST_TONEMAP_COMP", "post_taa_aces.slang", "cs_tonemap", "compute", "post_tonemap.comp.spv", &[]),
     ];
 
-    let mut code = String::new();
-    for &(const_name, file, entry, stage, out_name, per_prim_locs) in targets {
+    // Each shader variant has a distinct output. Compile the heavy material
+    // and ray variants concurrently, then generate Rust bindings in source order.
+    let mut outputs = std::collections::HashSet::new();
+    assert!(
+        targets.iter().all(|t| outputs.insert(t.4)),
+        "duplicate SPIR-V output"
+    );
+    let compile = |&(_, file, entry, stage, out_name, per_prim_locs): &Target<'_>| {
         let src = shader_dir.join(file);
         println!("cargo:rerun-if-changed={}", src.display());
         let dst = out_dir.join(out_name);
@@ -304,6 +310,21 @@ fn main() {
                 .unwrap_or_else(|e| panic!("PerPrimitiveEXT patch failed for {file}: {e}"));
             fs::write(&dst, patched).expect("write patched SPIR-V");
         }
+    };
+    let workers = env::var("NUM_JOBS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 6);
+    std::thread::scope(|scope| {
+        for i in 0..workers {
+            let tasks = targets.iter().skip(i).step_by(workers);
+            scope.spawn(move || tasks.for_each(compile));
+        }
+    });
+    let mut code = String::new();
+    for &(const_name, _, _, _, out_name, _) in targets {
+        let dst = out_dir.join(out_name);
         let escaped = dst.display().to_string().replace('\\', "\\\\");
         code.push_str(&format!(
             "pub const {const_name}: &[u8] = include_bytes!(\"{escaped}\");\n"

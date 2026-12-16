@@ -266,6 +266,8 @@ impl RenderSystem for MaterialStage {
                 )
             }
             Shade(model) => {
+                scene.material_reads(rdg, &mut buffers);
+                buffers.push((rdg.track_buffer(t.surface_buf.handle), ComputeStorageWrite));
                 let pc = MaterialResolvePush {
                     vis_frame_bda,
                     width,

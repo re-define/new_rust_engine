@@ -106,6 +106,7 @@ impl GpuSceneCache {
         self.surfaces.entries.len()
     }
     fn recycle_material(&mut self, key: MaterialKey) {
+        self.release_program(key);
         let retire = self.retire_value();
         self.surfaces
             .remove(key, |(id, usage)| self.vt.release_asset(id, usage, retire));
@@ -187,6 +188,12 @@ impl GpuSceneCache {
     ) -> Result<()> {
         // A late material gets a stable slot too, including when referenced by a cached assembly.
         let m = key.resolve(assets).unwrap_or_default();
+        m.layers.validate()?;
+        anyhow::ensure!(
+            m.parameter.iter().all(|v| v.is_finite()),
+            "non-finite graph parameter"
+        );
+        let program = self.bind_program(key, m.program.as_ref())?;
         let ids = m.texture_ids();
         let retire = self.retire_value();
         self.surfaces.rebind(key, ids, |(id, usage)| {
@@ -199,7 +206,8 @@ impl GpuSceneCache {
             }
         }
         let [albedo, normal, orm, lut, a, b, c] = textures;
-        let encoded = encode_material_gpu(&m, albedo, lut, normal, orm, a, b, c);
+        let mut encoded = encode_material_gpu(&m, albedo, lut, normal, orm, a, b, c);
+        encoded.program = program;
         self.pending_mat_uploads.insert(slot, encoded);
         Ok(())
     }

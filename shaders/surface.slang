@@ -1,5 +1,8 @@
 // Logical surface, never an allocation per pixel. Raster writes a compact
 // projection and secondary rays materialize only the fields they consume.
+import material_ops;
+import virtual_texture;
+
 struct SurfaceData {
     float3 p, ng, n, tangent;
     float2 uv;
@@ -23,7 +26,10 @@ SurfaceData baseSurface(GpuMaterial m, uint slot, float4 tint) {
     s.rough = clamp(m.pbr_params.y,0.08,0.98);
     s.metal = saturate(m.pbr_params.x);
     s.opacity = saturate(m.base_color.w * tint.w);
-    s.ior = 1.5;
+    s.coat = m.coat.x;
+    s.anisotropy = m.coat.z;
+    s.ior = m.coat.w;
+    s.transmission = m.medium.x;
     return s;
 }
 

@@ -131,8 +131,10 @@ pub struct GpuCamera {
     pub culling_flags: u32,
     /// X = DAG error tolerance, Y/Z = software size limits, W = near plane.
     pub cull_limits: [f32; 4],
+    pub surface_bda: u64,
+    pub vis_frame_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuCamera>() == 736);
+const _: () = assert!(std::mem::size_of::<GpuCamera>() == 752);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -152,7 +154,7 @@ pub struct GpuLight {
 }
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 64);
 
-/// 128-byte scene-agnostic GPU material record pointing to Bindless/SVT texture slots + generic custom params.
+/// 208-byte scene-agnostic GPU material record pointing to Bindless/SVT texture slots + generic custom params.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuMaterial {
@@ -173,8 +175,15 @@ pub struct GpuMaterial {
     /// - Water: x = wave_speed, y = world_wave_amp, z = uv_flow_speed, w = uv_disp_amp
     pub custom_vec1: [f32; 4],
     pub displacement: [f32; 4],
+    pub coat: [f32; 4],
+    pub medium: [f32; 4],
+    pub absorption: [f32; 4],
+    pub parameter: [f32; 4],
+    pub program: u64,
+    pub texture_mask: u32,
+    pub visibility_offset: u32,
 }
-const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 128);
+const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 208);
 
 /// 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),
 /// shared ONCE per unique `NaniteAssemblyAsset` across all GPU instances referencing it!
@@ -535,6 +544,28 @@ pub fn encode_material_gpu(
     };
     GpuMaterial {
         base_color: mat.base_color,
+        coat: [
+            mat.layers.clearcoat,
+            mat.layers.coat_roughness,
+            mat.layers.anisotropy,
+            mat.layers.ior,
+        ],
+        medium: [
+            mat.layers.transmission,
+            mat.layers.thickness,
+            mat.layers.subsurface,
+            if mat.layers.thin { 1. } else { 0. },
+        ],
+        absorption: [
+            mat.layers.absorption[0],
+            mat.layers.absorption[1],
+            mat.layers.absorption[2],
+            0.,
+        ],
+        parameter: mat.parameter,
+        program: 0,
+        texture_mask: mat.program.as_ref().map_or(0, |p| p.texture_mask()),
+        visibility_offset: mat.program.as_ref().map_or(0, |p| p.visibility_offset()),
         pbr_params: [mat.metallic, mat.roughness, mat.alpha_cutoff, shading_code],
         emissive_and_coat: [
             mat.emissive[0],

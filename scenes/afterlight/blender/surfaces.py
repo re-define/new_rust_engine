@@ -103,6 +103,37 @@ EMITTERS = {
 }
 
 
+# Scene-authored optical coefficients. Extinction and thickness use metres.
+OPTICS = {
+    "Asphalt": dict(clearcoat=0.12, coat_roughness=0.27),
+    "Enamel": dict(clearcoat=0.42, coat_roughness=0.18),
+    "Celadon": dict(clearcoat=0.5, coat_roughness=0.12),
+    "Postal": dict(clearcoat=0.6, coat_roughness=0.14),
+    "Nickel": dict(anisotropy=0.62),
+    "Copper": dict(anisotropy=0.45),
+    "Satin": dict(anisotropy=-0.45, subsurface=0.28),
+    "Ivory": dict(subsurface=0.58),
+    "Glass": dict(transmission=0.86, ior=1.52, thickness=0.008, absorption=[28, 10, 4]),
+    "AmberGlass": dict(transmission=0.78, ior=1.51, thickness=0.006, absorption=[9, 70, 192]),
+    "Bottle": dict(transmission=0.78, ior=1.52, thickness=0.006, absorption=[210, 32, 64]),
+    "Cobalt": dict(transmission=0.75, ior=1.52, thickness=0.006, absorption=[190, 94, 8]),
+    "Blossom": dict(subsurface=0.38, thin=True, transmission=0.16),
+    "Lagoon": dict(ior=1.333),
+}
+
+
+def optical_layers(name, desc):
+    if name in OPTICS:
+        desc["optics"] = OPTICS[name]
+    # Same program with instance-specific enamel tints.
+    if name in {"Celadon", "Postal"}:
+        desc["graph"] = {
+            "nodes": [{"input": "base"}, {"input": "parameter"}, {"mul": [0, 1]}],
+            "color": 2,
+        }
+        desc["parameter"] = [0.91, 1, 0.96, 1] if name == "Celadon" else [1, 0.96, 0.9, 1]
+
+
 def make_materials():
     mats, info = {}, {}
     for name, tint, metal, rough, *surf in PALETTE + [
@@ -145,6 +176,7 @@ def make_materials():
             desc["water"] = [0.53, 0.38, 0.0, 0.0]
         if surf:
             desc["surface"], mat["tile_m"] = surf
+        optical_layers(name, desc)
         if desc:
             info[name] = desc
         mats[name] = mat

@@ -17,6 +17,8 @@ pub struct MaterialParameters {
     pub metallic: Option<f32>,
     pub emissive: Option<[f32; 3]>,
     pub coat_strength: Option<f32>,
+    pub layers: Option<crate::OpticalLayers>,
+    pub parameter: Option<[f32; 4]>,
 }
 impl Asset for MaterialParameters {
     const TYPE_NAME: &'static str = "MaterialParameters";
@@ -68,6 +70,12 @@ impl MaterialKey {
                 assets.get(AssetHandle::<MaterialParameters>::new(self.parameters))
         {
             let m = Arc::make_mut(&mut result);
+            if let Some(v) = params.layers {
+                m.layers = v;
+            }
+            if let Some(v) = params.parameter {
+                m.parameter = v;
+            }
             if let Some(v) = params.base_color {
                 m.base_color = v;
             }

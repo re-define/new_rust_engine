@@ -1,4 +1,5 @@
 import common;
+#include "bsdf.slang"
 #include "ray_query.slang"
 #include "light_sampling.slang"
 
@@ -29,7 +30,9 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
         uint shading;
         float metallic;
         unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(id.xy,0)), albedo, shading, metallic);
-        bool twoSided = shading == SHADING_FOLIAGE || shading == SHADING_TOON;
+        Lobes layers=pixelLobes(cam,id.xy);
+        bool twoSided = shading==SHADING_FOLIAGE || shading==SHADING_TOON ||
+            layers.subsurface>0 || (layers.thin && layers.transmission>0);
         if (shading != SHADING_EMITTER && (twoSided || dot(n, sun) > 0)) {
             float radius = cam.shadow_direction_radius.w;
             uint seed = mixBits(id.x + size.x * id.y) ^ cam.screen_and_counts.w;

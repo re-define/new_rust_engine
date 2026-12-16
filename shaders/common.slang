@@ -102,6 +102,7 @@ struct GpuCamera {
     uint expansion_groups;
     uint culling_flags;
     float4 cull_limits; // LOD error, software triangle and brick bounds in pixels
+    uint64_t surface_bda, vis_frame_bda;
 };
 
 // 80-byte data-driven Atmosphere & Volumetric Fog parameter collection (`GpuAtmosphereParams`).
@@ -160,7 +161,7 @@ static const uint MAT_FLAG_VERTEX_PALETTE   = 1u << 2;
 static const uint MAT_FLAG_TRIPLANAR_LAYERS = 1u << 3;
 static const uint MAT_FLAG_UV_LUT           = 1u << 4;
 
-// 128-byte scene-agnostic GPU Material record matching `GpuMaterial` in `snapshot.rs`.
+// 208-byte scene-agnostic GPU Material record matching `GpuMaterial` in `snapshot.rs`.
 struct GpuMaterial {
     float4 base_color;         // rgba
     float4 pbr_params;         // x: metallic, y: roughness, z: alpha_cutoff, w: shading_model
@@ -170,6 +171,12 @@ struct GpuMaterial {
     float4 custom_vec0;        // Foliage(VERTEX_PALETTE): rgb=secondary_color, w=tip_blend | Water: rgb=foam_color, w=foam_strength
     float4 custom_vec1;        // Foliage(VERTEX_PALETTE): rgb=tip_color, w=variation       | Water: x=wave_speed, y=world_wave_amp, z=uv_flow_speed, w=uv_disp_amp
     float4 displacement; // world offset and local displacement radii
+    float4 coat; // weight, perceptual roughness, anisotropy, IOR
+    float4 medium; // transmission, thickness (m), subsurface wrap, thin
+    float4 absorption; // extinction per metre
+    float4 parameter;
+    uint64_t program;
+    uint texture_mask, visibility_offset;
 };
 
 // 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),

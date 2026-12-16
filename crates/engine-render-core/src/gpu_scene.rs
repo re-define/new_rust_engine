@@ -139,6 +139,7 @@ pub struct GpuSceneCache {
     /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
     pub material_table_buf: GpuBuffer,
     pub(crate) surfaces: surfaces::SurfacePool,
+    programs: programs::Programs,
     pending_mat_uploads: BTreeMap<u32, GpuMaterial>,
     pub frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
     /// Persistent cross-frame VSM physical page cache tags (`int4[256]`), virtual->physical mapping (`uint[320]`),
@@ -538,6 +539,7 @@ impl GpuSceneCache {
             geom_streaming,
             material_table_buf,
             surfaces: surfaces::SurfacePool::default(),
+            programs: Default::default(),
             pending_mat_uploads: BTreeMap::from([(0, default_mat)]),
             frame_bufs,
             vsm_depth_buf,
@@ -590,6 +592,7 @@ impl GpuSceneCache {
         let site = engine_rhi_vulkan::ResourceSite::new("InstanceSync", "Mesh table", "Graphics");
         frame.buffer(self.mesh_table_buf.handle, site, false)?;
         frame.buffer(self.material_table_buf.handle, site, false)?;
+        self.declare_programs(frame, site)?;
         for mesh in self.meshes.values() {
             for buf in [&mesh.vertex_buf, &mesh.skin_buf, &mesh.index_buf]
                 .into_iter()
@@ -879,6 +882,7 @@ mod batches;
 mod blocks;
 mod instances;
 mod pools;
+mod programs;
 mod surfaces;
 mod systems;
 mod tables;
