@@ -26,6 +26,7 @@
 //!    metadata + Root Pages, while the IO executor streams individual 128 KiB pages on demand.
 
 mod codec;
+mod raster;
 pub use codec::decode_streaming_page_blob;
 
 use crate::crc32;
@@ -762,7 +763,12 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
                         vertex_count: p_verts.len() as u32 - dst_v_off,
                         triangle_offset: dst_t_off,
                         triangle_count: p_tris.len() as u32 - dst_t_off,
-                        flags: final_flags,
+                        flags: (final_flags & 0xffff0003)
+                            | raster::triangle_work(
+                                &p_verts[dst_v_off as usize..],
+                                &dag.meshlet_triangles[ts..te],
+                                src.bounds_sphere[3],
+                            ),
                         bone_influence_offset: bi_off,
                         bone_influence_count: bi_cnt,
                         ..src
@@ -951,6 +957,7 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     };
     mix(&DAG_BINARY_MAGIC);
     mix(&NDAG_VERSION.to_le_bytes());
+    mix(b"triangle-work-v1");
     mix(&mesh.surface_key().to_le_bytes());
     mix(&crate::dag_bvh::SIMPLIFICATION_REVISION.to_le_bytes());
     mix(&[allow_voxels as u8]);

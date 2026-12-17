@@ -11,7 +11,13 @@ void depthContracts(uint* r,uint64_t scratch) {
     float3 p=float3(-1.625,.25,2),dir=float3(1,0,0);
     bool mask=true;
     [loop]for(uint i=0;i<64;i++)mask=mask && tileMorton(decodeMorton2D(i))==i;
-    r[0]=mask && sizeof(GpuVisFrameDesc)==200;
+    uint flags=(200u<<2)|0x12340002u;
+    r[0]=mask && sizeof(GpuVisFrameDesc)==200 &&
+        fitsMicroTriangleBudget(flags,24.,28.,false,false) &&
+        !fitsMicroTriangleBudget(flags,24.,28.,false,true) &&
+        !fitsMicroTriangleBudget(flags,24.,28.,true,false) &&
+        !fitsMicroTriangleBudget(flags,8.,0.,false,false) &&
+        !fitsMicroTriangleBudget(flags,24.,16.,false,false);
     r[1]=shadingBin(shadingClass(5,true))==5 && shadowCaster(shadingClass(5,true)) &&
         shadingBin(shadingClass(MATERIAL_PBR_EXTENDED,true))==MATERIAL_PBR_EXTENDED &&
         shadowCaster(shadingClass(MATERIAL_PBR_EXTENDED,true)) && !shadowCaster(shadingClass(5,false)) && !shadowCaster(15);

@@ -199,6 +199,15 @@ impl RenderSystem for MaterialStage {
                 return Ok(());
             }
             Count => {
+                let pipeline = if env.config.geometry.raster_audit {
+                    buffers.push((
+                        rdg.track_buffer(fb.feedback_buf.handle),
+                        ComputeStorageReadWrite,
+                    ));
+                    p.material_bin_count_audit
+                } else {
+                    p.material_bin_count
+                };
                 let pc = MaterialBinPush {
                     vis_frame_bda,
                     width,
@@ -219,7 +228,7 @@ impl RenderSystem for MaterialStage {
                 ]);
                 (
                     "MaterialBinCountPass",
-                    GpuCommand::compute(p.material_bin_count, &pc, tiles),
+                    GpuCommand::compute(pipeline, &pc, tiles),
                 )
             }
             Reserve => {

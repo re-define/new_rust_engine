@@ -187,8 +187,11 @@ pub struct GeometryTuning {
     pub cluster_hiz: bool,
     /// Number of workgroups targeted before switching from two levels to one.
     pub expansion_groups: u32,
+    /// Upper bound. Dense and sparse clusters compete by projected work within it.
     pub software_triangle_px: f32,
     pub software_brick_px: f32,
+    /// Additional instrumentation in separate shader variants.
+    pub raster_audit: bool,
 }
 impl Default for GeometryTuning {
     fn default() -> Self {
@@ -198,8 +201,9 @@ impl Default for GeometryTuning {
             node_hiz: true,
             cluster_hiz: true,
             expansion_groups: 256,
-            software_triangle_px: 16.,
+            software_triangle_px: Self::MAX_TRIANGLE_PX,
             software_brick_px: Self::MAX_BRICK_PX,
+            raster_audit: false,
         }
     }
 }

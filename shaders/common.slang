@@ -1074,6 +1074,14 @@ bool sphereVisibleFrustum(GpuCamera cam, float3 center_rel, float radius) {
     return true;
 }
 
+bool fitsMicroTriangleBudget(uint flags, float span, float limit, bool masked, bool deformed) {
+    // Quantized average box work. A second cost limit handles diagonal
+    // slivers, overdraw and less predictable bounds after skinning.
+    float footprint = float((flags >> 2u) & 0x3fffu) * (1.0/16383.0);
+    float work = span * span * footprint;
+    return !masked && limit > 0 && span <= limit && work <= (deformed ? 6.0 : 9.0);
+}
+
 // Project a sphere without projecting eight corners. For p = clip.xy / w,
 // a displacement v changes p_i by dot(row_i - p_i * row_w, v) / (w + dw).
 // The minimum denominator bounds the whole sphere. Multiplying once more

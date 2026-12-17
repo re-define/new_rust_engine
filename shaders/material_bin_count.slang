@@ -6,6 +6,7 @@
 //   so Pass 3 (`material_bin_scatter.slang`) runs in O(1) with ZERO VisBuffer/Instance/Material BDA chases!
 // - One atomic per distinct dispatch class in the wave, including extended PBR.
 import common;
+#include "raster_work.slang"
 
 struct MaterialBinPush {
     uint64_t vis_frame_bda;
@@ -23,9 +24,7 @@ struct MaterialBinPush {
 
 groupshared uint sTileBins[8]; // 64 pixels × 4 bits = 8 uint32 words per 8×8 tile
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+void classify<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     if (gtid.x < 8u) sTileBins[gtid.x] = 0u;
     GroupMemoryBarrierWithGroupSync();
 
@@ -66,6 +65,27 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             if (bin==SHADING_PBR && (mat.program!=0 || mat.pbr_params.z>0 ||
                 (mat.extra_slots.w&(MAT_FLAG_COVERAGE_PAIR|MAT_FLAG_UV_LUT))!=0))
                 bin=MATERIAL_PBR_EXTENDED;
+            if (AUDIT) {
+                if ((mat.extra_slots.w & MAT_FLAG_BASE_SCALE)!=0)
+                    auditSum(vf.feedback_bda,FB_AUDIT_BASE_SCALE,1);
+                if (mat.program!=0) {
+                    auditSum(vf.feedback_bda,FB_AUDIT_VM_PIXELS,1);
+                    auditSum(vf.feedback_bda,FB_AUDIT_VM_OPS,((uint*)mat.program)[0]);
+                    auditSum(vf.feedback_bda,FB_AUDIT_VM_MAPS,countbits(mat.texture_mask&7u));
+                    // Distinct interpreted programs in this screen-space wave.
+                    uint n=0;
+                    bool pendingProgram=true;
+                    while (WaveActiveAnyTrue(pendingProgram)) {
+                        if (pendingProgram)
+                            pendingProgram=mat.program!=WaveReadLaneFirst(mat.program);
+                        ++n;
+                    }
+                    if (WaveIsFirstLane()) {
+                        InterlockedAdd(((uint*)vf.feedback_bda)[FB_AUDIT_VM_WAVES],1);
+                        InterlockedAdd(((uint*)vf.feedback_bda)[FB_AUDIT_VM_PROGRAMS],n);
+                    }
+                }
+            }
             has_pixel = true;
         }
     }
@@ -94,4 +114,15 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             }
         }
     }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    classify<false>(groupID,gtid);
+}
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_audit(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    classify<true>(groupID,gtid);
 }

@@ -28,7 +28,7 @@ pub(super) const HELP: &str =
     [--stream-report <csv>]               track changes in the view, adds CPU work
     [--gpu-memory-report <csv>] [--gpu-budget-mib <MiB>]  diagnostic only
     [--dag-hiz all|none|instance|node|cluster] [--dag-flat] [--dag-expand <0..32768>]
-    [--sw-triangle-px <0..28>] [--sw-brick-px <0..14>]
+    [--sw-triangle-px <0..28>] [--sw-brick-px <0..14>] [--raster-audit]
   --system-graphs <dir> [--graph-frame <n>]    World, render, GPU and RHI, default frame 12
   --shots <dir> [--at <0..1>]...                       warm up and save PNG stills
   --flicker-audit <dir>
@@ -401,6 +401,10 @@ impl Options {
                                 "--dag-expand expects 0..{}",
                                 GeometryTuning::MAX_EXPANSION_GROUPS
                             );
+                        }
+                        "--raster-audit" => {
+                            benchmark_flags = true;
+                            opts.benchmark.geometry.raster_audit = true;
                         }
                         "--sw-triangle-px" | "--sw-brick-px" => {
                             benchmark_flags = true;
@@ -800,9 +804,10 @@ mod tests {
     #[test]
     fn geometry_controls_are_independent_of_the_shadow_provider() -> Result<()> {
         let opt = parse(
-            "--shadows mega --benchmark 2 --dag-hiz cluster --dag-flat --dag-expand 0 --sw-triangle-px 0 --sw-brick-px 9",
+            "--shadows mega --benchmark 2 --dag-hiz cluster --dag-flat --dag-expand 0 --sw-triangle-px 0 --sw-brick-px 9 --raster-audit",
         )?;
         let g = opt.benchmark.geometry;
+        assert!(g.raster_audit);
         assert!(g.cluster_hiz && !g.node_hiz && !g.instance_hiz && !g.instance_hierarchy);
         assert_eq!(
             (

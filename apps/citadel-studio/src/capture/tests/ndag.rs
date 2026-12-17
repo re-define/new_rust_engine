@@ -145,6 +145,35 @@ fn compare(a: &[u64], b: &[u64]) {
 
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
+fn ndag_raster_counters_leave_visibility_unchanged() -> Result<()> {
+    let (mut engine, scene, cel) = fixture()?;
+    let view = make_camera(
+        scene.camera(),
+        scene.sample_camera(0.32),
+        SIZE,
+        SIZE,
+        &cel,
+        [0.; 2],
+    );
+    let plain = single_level();
+    let (depth, before) = capture(&mut engine, &view, cel.phase, plain, 28, FrameInput::WARMUP)?;
+    assert_eq!(before.raster_work, [0; 14]);
+    let audit = GeometryTuning {
+        raster_audit: true,
+        ..plain
+    };
+    let (seen, stats) = capture(&mut engine, &view, cel.phase, audit, 8, FrameInput::WARMUP)?;
+    let [tris, boxes, covered, lost, mask, cut, hw, hw_lost, ..] = stats.raster_work;
+    println!("Audited raster work {:?}", stats.raster_work);
+    assert!(tris > 0 && tris <= stats.effective_cluster_tris_main);
+    assert!(boxes >= covered && covered >= lost && covered > 0);
+    assert!(hw > 0 && hw >= hw_lost && mask >= cut);
+    compare(&depth, &seen);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
 fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()> {
     let (mut engine, scene, cel) = fixture()?;
     let reference = single_level();

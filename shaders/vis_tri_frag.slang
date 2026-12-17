@@ -1,6 +1,7 @@
 // Cluster triangle visibility and material alpha test.
 
 import common;
+#include "raster_work.slang"
 import virtual_texture;
 
 struct ClusterMeshPush {
@@ -24,20 +25,32 @@ struct ClusterVisFragIn {
     [[vk::location(1)]] nointerpolation uint3 vis_meta : TEXCOORD1; // visibility ID, material slot, HLOD mask
 };
 
-[shader("fragment")]
-void fs_main(ClusterVisFragIn inp) {
+void drawCluster<let AUDIT : bool>(ClusterVisFragIn inp) {
     uint2 px = uint2(inp.clip_pos.xy);
     if (!hlodCovers(inp.vis_meta.z, px)) discard;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.y];
+    uint64_t fb=0;
+    if (AUDIT) fb=((GpuVisFrameDesc*)cam.vis_frame_bda)->feedback_bda;
     if (mat.pbr_params.z > 0.0) {
-        if (coverage(cam, pc.vt_table_bda, mat, inp.uv, ddx(inp.uv), ddy(inp.uv)) < mat.pbr_params.z) {
-            discard;
+        bool reject=coverage(cam,pc.vt_table_bda,mat,inp.uv,ddx(inp.uv),ddy(inp.uv))<mat.pbr_params.z;
+        if (AUDIT) {
+            auditSum(fb,FB_AUDIT_HW_MASK,1);
+            auditSum(fb,FB_AUDIT_HW_MASK_REJECT,uint(reject));
+        }
+        if (reject) discard;
+    }
+    if (px.x<cam.screen_and_counts.x && px.y<cam.screen_and_counts.y) {
+        bool lost=submitVisibility<AUDIT>((uint64_t*)pc.vis64_bda,px.y*cam.screen_and_counts.x+px.x,
+                                          packVis64(inp.clip_pos.z,inp.vis_meta.x));
+        if (AUDIT) {
+            auditSum(fb,FB_AUDIT_HW_COVERED,1);
+            auditSum(fb,FB_AUDIT_HW_LOST,uint(lost));
         }
     }
-
-    if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
-        uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
-        InterlockedMax(vis64[px.y * cam.screen_and_counts.x + px.x], packVis64(inp.clip_pos.z, inp.vis_meta.x));
-    }
 }
+
+[shader("fragment")]
+void fs_main(ClusterVisFragIn inp) { drawCluster<false>(inp); }
+[shader("fragment")]
+void fs_audit(ClusterVisFragIn inp) { drawCluster<true>(inp); }

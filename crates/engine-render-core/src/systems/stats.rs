@@ -64,6 +64,9 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     ] {
         out.copy_from_slice(&gpu_fb.raw[base..base + 4]);
     }
+    st.raster_work = gpu_fb.raw[feedback::AUDIT_SW_TRIS..=feedback::AUDIT_VM_PROGRAMS]
+        .try_into()
+        .unwrap();
     st.light_work = gpu_fb.raw[feedback::LIGHT_TILES..=feedback::LIGHT_STOCHASTIC]
         .try_into()
         .unwrap();

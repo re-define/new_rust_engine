@@ -46,6 +46,12 @@ pub(super) fn hardware(
     }
     if dag_active {
         buffer_accesses.push((cluster_args_buf_id, RdgBufferUsage::IndirectAndGraphicsRead));
+        if env.config.geometry.raster_audit {
+            buffer_accesses.push((
+                rdg.track_buffer(fb.feedback_buf.handle),
+                RdgBufferUsage::GraphicsStorageReadWrite,
+            ));
+        }
         for buf in [lists.triangles, lists.bricks] {
             buffer_accesses.push((
                 rdg.track_buffer(buf.handle),
@@ -104,7 +110,11 @@ pub(super) fn hardware(
             count_word_idx: tri_word + 3,
             pass_bit,
         };
-        rec.bind_graphics_pipeline(env.gpu_scene.pipelines.cluster_mesh);
+        rec.bind_graphics_pipeline(if env.config.geometry.raster_audit {
+            scene.pipelines.cluster_mesh_audit
+        } else {
+            scene.pipelines.cluster_mesh
+        });
         rec.push_constants(&tri_pc);
         rec.draw_mesh_tasks_indirect_ext(mesh_fn, cluster_args_buf, u64::from(tri_word) * 4, 1, 16);
 
@@ -186,7 +196,11 @@ impl Geometry<'_> {
         } else {
             (
                 lists.soft_triangles,
-                pipes.cluster_soft_rast,
+                if self.audit {
+                    pipes.cluster_soft_rast_audit
+                } else {
+                    pipes.cluster_soft_rast
+                },
                 ComputeStorageRead,
             )
         };
@@ -212,7 +226,9 @@ impl Geometry<'_> {
                 (jobs, ComputeStorageRead),
                 (&fb.cluster_args_buf, args),
                 (&scene.targets.vis64_buf, ComputeAtomicOverlap),
-            ],
+            ]
+            .into_iter()
+            .chain((self.audit && !bricks).then_some((&fb.feedback_buf, ComputeAtomicOverlap))),
         );
     }
 

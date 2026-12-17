@@ -106,6 +106,7 @@ fn hot_material_edits_match_interpreted_pixels_and_release_the_program() -> Resu
         ..Default::default()
     })?;
     let assets = e.assets.clone();
+    e.render_config.geometry.raster_audit = true;
     let cube = assets.insert_named("filter/swatch", primitives::unit_cube());
     let mat = assets.insert_named("filter/material", MaterialAsset::default());
     let id = e.world.spawn(EntitySpawnDesc {
@@ -160,6 +161,32 @@ fn hot_material_edits_match_interpreted_pixels_and_release_the_program() -> Resu
         }
         let frame = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
         let gs = frame.metrics.gpu_stream;
+        let [
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            scaled,
+            interpreted,
+            ops,
+            _,
+            waves,
+            programs,
+        ] = gs.raster_work;
+        if extended {
+            assert!(
+                interpreted >= SIZE[0] * SIZE[1] / 2
+                    && ops >= interpreted
+                    && programs >= waves
+                    && waves > 0
+            );
+        } else {
+            assert!(scaled >= SIZE[0] * SIZE[1] / 2);
+        }
         let bin = if extended { MATERIAL_PBR_EXTENDED } else { 0 };
         assert!(
             gs.material_bin_pixels[bin] > SIZE[0] * SIZE[1] / 2,

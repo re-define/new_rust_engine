@@ -63,6 +63,7 @@ macro_rules! declare_pipelines {
             pub geometry_vis: vk::Pipeline,
             pub shadow_depth: vk::Pipeline,
             pub cluster_mesh: vk::Pipeline,
+            pub cluster_mesh_audit: vk::Pipeline,
             pub brick_mesh: vk::Pipeline,
             pub cluster_shadow_mesh: vk::Pipeline,
             pub brick_shadow_mesh: vk::Pipeline,
@@ -95,6 +96,7 @@ macro_rules! declare_pipelines {
                     geometry_vis: raster.geometry_vis,
                     shadow_depth: raster.shadow_depth,
                     cluster_mesh: raster.cluster_mesh,
+                    cluster_mesh_audit: raster.cluster_mesh_audit,
                     brick_mesh: raster.brick_mesh,
                     cluster_shadow_mesh: raster.cluster_shadow_mesh,
                     brick_shadow_mesh: raster.brick_shadow_mesh,
@@ -113,6 +115,7 @@ struct RasterPipelines {
     geometry_vis: vk::Pipeline,
     shadow_depth: vk::Pipeline,
     cluster_mesh: vk::Pipeline,
+    cluster_mesh_audit: vk::Pipeline,
     brick_mesh: vk::Pipeline,
     cluster_shadow_mesh: vk::Pipeline,
     brick_shadow_mesh: vk::Pipeline,
@@ -131,6 +134,7 @@ fn raster_pipelines(
     let mut pool = PipelinePool::new(device, bindless.pipeline_layout);
     let [
         cluster_mesh,
+        cluster_mesh_audit,
         brick_mesh,
         cluster_shadow_mesh,
         brick_shadow_mesh,
@@ -141,6 +145,11 @@ fn raster_pipelines(
             pool.raster(
                 Mesh(shaders::CLUSTER_MESH_MESH),
                 Some(shaders::VIS_TRI_FRAG),
+                depth,
+            )?,
+            pool.raster(
+                Mesh(shaders::CLUSTER_MESH_MESH),
+                Some(shaders::VIS_TRI_AUDIT_FRAG),
                 depth,
             )?,
             pool.raster(
@@ -170,7 +179,7 @@ fn raster_pipelines(
             )?,
         ]
     } else {
-        [vk::Pipeline::null(); 6]
+        [vk::Pipeline::null(); 7]
     };
     let raster = RasterPipelines {
         geometry_vis: pool.raster(
@@ -184,6 +193,7 @@ fn raster_pipelines(
             depth,
         )?,
         cluster_mesh,
+        cluster_mesh_audit,
         brick_mesh,
         cluster_shadow_mesh,
         brick_shadow_mesh,

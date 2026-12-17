@@ -125,7 +125,8 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
         has_alpha_cutout = (mat.pbr_params.z > 0.0);
     }
     bool is_soft_tri = is_tri && all_in_front && (pc.out_soft_tri_bda != 0)
-        && !has_alpha_cutout && cam.cull_limits.y > 0.0 && cluster_max_px <= cam.cull_limits.y;
+        && fitsMicroTriangleBudget(m.flags, cluster_max_px, cam.cull_limits.y, has_alpha_cutout,
+                                   !d.simple && hasSkinPalette(inst,pc.skin_mats_bda));
     bool is_hw_tri = is_tri && !is_soft_tri;
 
     uint hw_slot = reserveTriangles(args, main ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2,

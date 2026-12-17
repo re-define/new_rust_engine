@@ -182,6 +182,7 @@ impl RenderSystem for VisibilityStage {
         let mut ctx = Geometry {
             scene,
             fb: env.frame_buffers(),
+            audit: env.config.geometry.raster_audit,
             gpu,
         };
         match *self {

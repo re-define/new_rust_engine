@@ -87,6 +87,7 @@ struct Geometry<'a> {
     scene: &'a GpuSceneCache,
     fb: &'a DynamicFrameBuffers,
     gpu: &'a mut GpuSystemGraph,
+    audit: bool,
 }
 enum Dispatch {
     Direct([u32; 3]),

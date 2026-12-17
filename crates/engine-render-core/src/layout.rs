@@ -400,8 +400,23 @@ pub mod feedback {
         MEGA_SCREEN_CLEAR: usize = 125;
         MEGA_HW: usize = 126;
         MEGA_CONTACT: usize = 127;
+        // Optional geometry and material audit variants only.
+        AUDIT_SW_TRIS: usize = 128;
+        AUDIT_SW_BOX: usize = 129;
+        AUDIT_SW_COVERED: usize = 130;
+        AUDIT_SW_LOST: usize = 131;
+        AUDIT_HW_MASK: usize = 132;
+        AUDIT_HW_MASK_REJECT: usize = 133;
+        AUDIT_HW_COVERED: usize = 134;
+        AUDIT_HW_LOST: usize = 135;
+        AUDIT_BASE_SCALE: usize = 136;
+        AUDIT_VM_PIXELS: usize = 137;
+        AUDIT_VM_OPS: usize = 138;
+        AUDIT_VM_MAPS: usize = 139;
+        AUDIT_VM_WAVES: usize = 140;
+        AUDIT_VM_PROGRAMS: usize = 141;
     }
-    pub const WORD_COUNT: usize = MEGA_CONTACT + 1;
+    pub const WORD_COUNT: usize = AUDIT_VM_PROGRAMS + 1;
     const _: () = assert!(
         RESAMPLE_REFLECTION + 4 == GI_SCREEN_FIRST
             && GI_SCREEN_FIRST + 8 == GI_LIT_MIXED
@@ -409,6 +424,7 @@ pub mod feedback {
             && HIT_RECEIVERS + 5 == FIELD_MARKED
             && FIELD_MARKED + 7 == FIELD_COARSE
             && FIELD_COARSE + 8 == MEGA_SCREEN_BLOCKED
-            && MEGA_SCREEN_BLOCKED + 4 == WORD_COUNT
+            && MEGA_SCREEN_BLOCKED + 4 == AUDIT_SW_TRIS
+            && AUDIT_SW_TRIS + 14 == WORD_COUNT
     );
 }

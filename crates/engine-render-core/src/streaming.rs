@@ -153,6 +153,8 @@ pub struct GpuStreamStats {
     pub tri_clusters_hiz_culled: u32,
     pub tri_clusters_recovered: u32,
     pub soft_tri_clusters_rendered: u32,
+    /// SW loop samples, HW coverage and material graph work in feedback order.
+    pub raster_work: [u32; 14],
     pub bvh_nodes_hiz_culled: u32,
     pub gpu_scene_instances: u32,
     pub gpu_scene_dirty_patches: u32,
