@@ -82,7 +82,7 @@ flowchart TD
 
 ## 第三步，确定光线后端
 
-以下是[配置解析](../../crates/engine-render-core/src/config.rs#L268)和[相机标志](../../crates/engine-render-core/src/history.rs)的组合。`auto` 依据实际设备能力选择。当前硬件场景依赖 NV 簇加速结构和 KHR Ray Query。合规的通用 Vulkan 设备未必具备二者。
+以下是[配置解析](../../crates/engine-render-core/src/config.rs#L276)和[相机标志](../../crates/engine-render-core/src/history.rs)的组合。`auto` 依据实际设备能力选择。当前硬件场景依赖 NV 簇加速结构和 KHR Ray Query。合规的通用 Vulkan 设备未必具备二者。
 
 | 选项 | 实际意义 |
 | --- | --- |
@@ -115,7 +115,7 @@ flowchart TD
 
 ## 第五步，编译并提交 GPU 命令
 
-功能通过黑板传递[带类型的信号](../../crates/engine-render-core/src/signals.rs)，通过 GPU 图登记资源访问。拿到设备地址只回答“读哪里”，读写声明还回答“在谁之后读”。[编译帧包](../../crates/engine-render-core/src/systems.rs#L470)汇总上传、命令、资源屏障和跨队列等待。
+功能通过黑板传递[带类型的信号](../../crates/engine-render-core/src/signals.rs)，通过 GPU 图登记资源访问。拿到设备地址只回答“读哪里”，读写声明还回答“在谁之后读”。[编译帧包](../../crates/engine-render-core/src/systems.rs#L476)汇总上传、命令、资源屏障和跨队列等待。
 
 在[默认视图的执行图](passes.md)里，异步计算先取材质结果，再并行处理天空、AO、相机灯表。图形队列同步做主光和世界网格。两边在直接光生成前会合。这个调度由队列能力和本帧读写决定。GPU 列表中排在后面的节点不必等前一个节点完成，时间戳也不能跨队列直接求和。
 
