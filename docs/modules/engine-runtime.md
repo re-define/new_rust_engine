@@ -1,89 +1,89 @@
-# engine-runtime · 帧调度、场景加载与跨线程同步
+# engine-runtime · 从场景装配到交出一帧
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-runtime/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../crates/engine-runtime/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [系统图](../system-graphs.md) · [帧时钟](../engine-time.md)
 
-[系统依赖与性能评审](../ecs-review.md) · [帧时间与固定步号](../engine-time.md)
+假设玩家站在地铁口，镜头飞到街区另一端，画面里一名 NPC 正跨上列车。此时有三个位置都合理。玩家决定附近哪些物体需要模拟，早期相机决定下一批街景往哪里预取，动画和跟随系统完成后才得到最终拍摄位置。运行时负责把它们放在正确的时刻交给正确的系统。
 
-## 输入与输出
+## 场景怎样进入引擎
 
-Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全新运行时，再调用构建器并登记外部块。场景只在构建期借用 `SceneBuilder`，每帧主入口为 `EngineRuntime::step_frame`。
+从 [SceneRegistry](../../crates/engine-runtime/src/scene.rs#L200) 开始。应用登记能够构建的场景，清单给出场景类型、流送配置、相机及外部数据位置。打开包时先解析和校验。[ScenePackage::load](../../crates/engine-runtime/src/scene.rs#L344) 把清单里的流送配置写入引擎配置，再调用应用提供的创建函数。每次加载得到新的运行时，场景构建函数只在装配期间借用 [SceneBuilder](../../crates/engine-runtime/src/scene.rs#L53)。
 
-## 执行顺序
+构建器可以登记资源、实体、角色、物理绑定和系统。场景有两种交付静态内容的方式。
 
-1. `EngineRuntime::step_frame` 运行 `WorldSystemGraph`。`PhysicsReceive` 收取已完成批次，`PhysicsFeedback` 导入动态位姿并按角色汇总外来撞击，`PhysicsWriteback` 写回 World。`PostPhysics` 可读这些结果。原始接触保留在 `physics_output().contacts`。
-2. `WorldStreaming` 分别更新驻留、活动域和表示选择。`StreamingCommit` 允许装配新组件。`AgentActivity` 在 `PreSimulation` 之前复查角色的物理、动画、Mover、AI 四个位。固定阶段结束后 `PhysicsBindings` 处理启停、代理替换、延迟资产与关节变化。
-3. `SceneQuery` 同步本帧环境和运动学目标。`PreMovement` 后，`NpcMover` 处理角色移动并由 `CharacterQueries` 发布新胶囊。`EvaluateAnimation` 求姿态和全身 IK，`PhysicalPose` 混合模拟骨骼，`BoneQueries` 同步骨骼代理。
-4. `PhysicsSimulation` 提交异步求解。游戏线程继续更新挂点和晚期变换、迁移脏实体，并在提取前处理聚合网格的就绪与回退。`ExtractSnapshot` 发布不可变组件列与 `StaticFrame`。`EndFrame` 后由有限容量通道交给渲染线程。
-5. `EngineConfig.pipeline` 创建渲染系统图。渲染线程按计划更新 GPU 场景、录制系统并编译 GPU 依赖，向 RHI 线程提交批次。需要回读或导出图时按请求帧号等待对应的回复。
+- 使用源区块时，`publish_cells` 先收集蓝图，构建结束后统一安装。外部区块对源内容的替换要先于渲染块提取，否则替换前的物体还会留在远景里。
+- 已有 `render_blocks` 目录时，跳过上述内存收集，从 [静态渲染归档](engine-render-core.md) 安装索引。外部 World 区块文件仍需登记。这样相机看到远处建筑时，不必先创建楼里全部可交互实体。
 
-`EngineRuntime` 持有 [Trace、异步 IO 和资源校验](../infrastructure.md) 的会话。场景通过 `SceneBuilder::publish_cells` 批量发布，使用打包目录时跳过这次内存发布。帧内并行任务、IO 工单、物理批次、渲染回复与提交记录都使用同一帧号，异步物理另带固定步号。
+完成登记后校验系统计划。设备创建也有一条独立的协商路径。[create_device](../../crates/engine-runtime/src/runtime.rs#L392) 在请求外部重建时调用应用提供的工厂，先收集 Vulkan 扩展，再开重建会话。开通失败时记录原因并回到原生分辨率、TAA 与配置的降噪器。具体输入契约见 [图像重建](../lighting/reconstruction.md)。
 
-## 启动时协商重建视图
+## 从一次 step_frame 看系统依赖
 
-[EngineRuntime::create_device](../../crates/engine-runtime/src/runtime.rs) 为交互与离屏复用同一入口。只有请求了外部重建才调用应用注入的 `reconstruction_factory`，随后发现可选扩展、选择设备并查询输入尺寸。任何一步失败都会记录原因，再按原生输出尺寸构建设备和视图。普通 TAA 启动不创建 SDK 会话。
+[step_frame](../../crates/engine-runtime/src/runtime.rs#L619) 只推进一次时钟。固定步计划、帧号、插值比例和重置标记随上下文流过整张 [World 系统图](../../crates/engine-runtime/src/runtime/graph.rs#L121)。模拟中心优先使用显式指定的位置，其次是受控角色脚底，最后才取相机。下面按数据变得可用的顺序读图。
 
-[快照提取](../../crates/engine-runtime/src/runtime/frame.rs) 只调整渲染相机副本的内部分辨率和抖动。流送视野、物理步长、上一显示姿态和输出窗口保持自身语义。RHI 在录制后端时可以异步上报错误。[系统图入口](../../crates/engine-render-core/src/systems.rs) 在每帧开始复制一次有效选项，各系统读取同一个决定。参见[联合重建](../lighting/reconstruction.md)。
+### 收回上轮结果，再决定装入什么
 
-## 角色和自定义系统
+`PhysicsReceive` 领取上次提交的刚体输出。`PhysicsFeedback` 发布冲击并同步动态查询形状，`PhysicsWriteback` 回写物体。`PostPhysics` 的场景系统能读到这些变化。若要添加另一个模拟中心，在 `PreStreaming` 完成。
 
-`NpcAgent` 用于装配。控制器、移动和动画实例留在 World 组件页，运行时另行维护角色活动集合。`AgentSets` 根据休眠格子、策略游标和物理活动通知构造本帧工作表。活动角色按槽位排序后从相应的列借用组件，低频行为只读移动状态。恢复时清理上一段显示插值，骨骼体随所属角色启停。
+[WorldStreaming](../../crates/engine-runtime/src/runtime/frame.rs#L45) 用连续两次早期视点之差推测前进方向，按镜头视野和预取上限截断。时间重置、视图时间没有前进或位置变化过大时关闭这次外推。这样传送不会沿旧位置和新位置之间拉出一条加载带。World 提交驻留变化，同时准备静态渲染内容，`StreamingCommit` 可以给已进入的实体补充组件。
 
-`SceneBuilder::world_graph` 可插入具有前后依赖的场景节点。声明了读写的共享节点按依赖最早可用批次运行，每批结束提交独立命令缓冲。`SceneBuilder::systems` 在以下阶段运行类型化任务。`validate_systems()` 检查图，`world_system_graph()` 导出名称、依赖和阶段展开结果。详见[案例与执行边界](../system-graphs.md)。
+### 同步查询怎样赶上本帧移动
 
-## 每帧 ECS 阶段
+`AgentActivity` 在流送提交后更新角色集合。`PreSimulation` 每帧运行，`FixedSimulation` 遍历本帧计划的步号。无步帧会跳过后者，多步帧在同一个 `frame_id` 下多次运行。[逐步执行](../../crates/engine-runtime/src/runtime/graph.rs#L567) 的是固定阶段内的系统，外层图仍走一遍。
 
-| `Phase` | 触发位置与可见性 |
+[PhysicsBindings 和 SceneQuery](../../crates/engine-runtime/src/runtime/physics.rs#L235) 准备碰撞体与运动学目标，把输入同步到游戏线程查询世界并留下游标。此时 `PreMovement` 已可查询本帧环境。动态刚体的位置来自最近一次回收的模拟，正在求解的未来结果还不可见。
+
+[NpcMover](../../crates/engine-runtime/src/runtime/movement.rs#L20) 按活动集合借用控制器与移动组件，确认脚下的碰撞区域已经就绪。符合条件的独立行为可以并行执行，收集完成后按场景次序写回。随后 `CharacterQueries` 从游标之后追加新的目标、传送与形状改动。若要检测这一批角色移动**之后**的胶囊，选在它后面的 `Animation` 阶段。同批角色不能依赖另一名角色恰好先跑完。
+
+### 动画怎样接回物理和显示
+
+[EvaluateAnimation](../../crates/engine-runtime/src/runtime/animation.rs#L160) 让 [动画图](engine-uaf.md) 消费移动、受击和轨迹，收集通知。`PhysicalPose` 发布姿态、蒙皮切片与骨骼碰撞目标。`BoneQueries` 再用 [增量同步](../../crates/engine-runtime/src/runtime/physics.rs#L195) 更新查询视图。这样不必为了每批新目标重建整个查询世界。
+
+[PhysicsSimulation](../../crates/engine-runtime/src/runtime/physics.rs#L262) 将输入交给独立求解线程。通常可以继续处理骨骼挂点、`LateTransform` 和脏实体迁移。调试单步会等这次求解完成并发布新结果，重生等玩法反应仍在下一个输入边界处理。挂点如果读取握把所在的骨头，应在姿态发布后处理。挂点带来的区块迁移则由随后的 `Migration` 统一收尾。
+
+### 哪些改动能出现在本帧
+
+`RenderExtraction` 是快照封装前的场景阶段。[ExtractSnapshot](../../crates/engine-runtime/src/runtime/frame.rs#L96) 复制相机，给渲染视图设置内部尺寸和抖动。跟随模式还可换成场景刚算出的镜头。上一帧未抖动矩阵按相机原点差校正，发生历史重置时改用当前矩阵。当前和上一份显示骨骼切片随快照一起交出。
+
+`EndFrame` 运行时快照已经封装。此处修改 World 只能影响后续提取。若跟拍画面隔帧跳动，先比对 [镜头控制权](../../crates/engine-runtime/src/camera.rs#L203)、角色显示姿态与 `FrameOutcome.rendered_view`。用早期流送相机去核对晚期镜头，容易误判为移动计算错误。
+
+## 加一个场景系统该选哪种入口
+
+- 需要在已有阶段处理一组组件，使用 [SceneBuilder::systems](../../crates/engine-runtime/src/scene.rs#L103)。例如在 `StreamingCommit` 补组件，在 `FixedSimulation` 推进固定步状态。按数据何时就绪来选阶段。
+- 需要表达“在这个生产者之后、那个消费者之前”，使用 [SceneBuilder::world_graph](../../crates/engine-runtime/src/scene.rs#L100)。声明读写和前后依赖后，[批次计划](../../crates/engine-runtime/src/runtime/graph.rs#L349) 会将有条件共享读取的场景作业排进允许的最早批次。每个作业积累自己的命令，在批次末尾按确定次序提交。批内读取同一份世界，若 B 需要看到 A 的写入，应显式建立依赖。
+- 需要增加 GPU 工作，从 [渲染系统装配](../../crates/engine-runtime/src/render_systems.rs#L5) 和 `EngineConfig.pipeline` 进入。着色器所需的场景数据先通过快照传递，渲染线程不会回头借用正在推进的 World。
+
+## 为什么游戏帧、渲染帧和统计标号不同
+
+[render_frame](../../crates/engine-runtime/src/render_thread.rs#L213) 先收取仍在途的上一份回复，再将新快照发送给渲染线程。交互模式允许直接返回最近一次统计。请求像素回读时会等到指定帧完成。抓图结构时也会等对应的 CPU 录制计划，但不额外插入颜色回读。[渲染线程](../../crates/engine-runtime/src/render_thread.rs#L288) 等本次要复用的帧槽，录制 GPU 工作，再把执行包交给 [RHI 线程](engine-rhi-vulkan.md)。
+
+读一帧卡顿时，先区分四个来源。
+
+| 问题 | 对照的字段或事件 |
 | --- | --- |
-| `PostPhysics` | 帧首收回上次异步求解并写回模拟姿态后。显示插值仅供渲染。 |
-| `PreStreaming` | 计算预测视点和分区目标前，可增改额外模拟中心。 |
-| `StreamingCommit` | 本次分区提交完成后，新加载的实体已经可见。 |
-| `PreSimulation` | 场景系统的默认阶段。`AfterlightTransit` 在 `StreamingCommit` 后、此阶段前，按场景时钟更新列车。 |
-| `FixedSimulation` | 按 `ctx.time.steps.ids()` 逐步执行和提交，步长 1/60 秒。角色活动表在此之前更新。接下来处理物理绑定和同步查询。 |
-| `PreMovement` | 在 `SceneQuery` 之后查询当前环境，随后再运行角色控制器。 |
-| `Animation` | Mover 和角色胶囊已提交，尚未求完整姿态图。 |
-| `LateTransform` | 骨骼、物理姿态和挂点写回后，处理当帧脏迁移前。 |
-| `RenderExtraction` | 已发出物理输入，尚未提取快照。适合写渲染覆盖。 |
-| `EndFrame` | 快照已封装，交给渲染线程前。这里的世界修改最早影响下一帧画面。 |
+| 这次输入推进了哪些步 | `FrameOutcome.time` 和固定步范围 |
+| 扫掠看见的是哪批形状 | `query_stamp` 标出同步查询的输入帧与步计划，`simulation_stamp` 标出已消费的刚体批次 |
+| 画面统计对应哪次录制 | `metrics.frame_id`，流送反馈另有自己的来源帧 |
+| 时间花在计算还是等待 | `gt_ms` 在派发渲染前截止，继续看 `WaitRTReply`、`WaitGPUSlot` 和求解回收等待 |
 
-`EngineClock` 每帧生成一次固定步计划。`FixedSimulation` 按 `ctx.step_id` 逐步调用，`ctx.time.frame_id` 保持不变。Rapier 异步消费相同的步数，调试单步等待它返回。阶段之间的直接写入及已提交命令可见，晚于物理绑定的增删在下一轮绑定时生效。调度图注册后可先调用 `validate()`。跨阶段反向依赖与环会返回错误。
+[遥测发布](../../crates/engine-runtime/src/runtime/inspection.rs#L88) 将这些来源交给检查器。后台求解、游戏更新与渲染可以重叠，把各线程耗时相加会重复计算这段重叠时间。
 
-## 把一次慢帧拆开看
+## 工作区依赖
 
-`FrameOutcome.time` 是当前游戏帧，`RenderThreadMetrics.frame_id` 是返回的渲染帧，异步时可相差一帧。`metrics.gpu_memory`、`metrics.gpu_stream.feedback_frame_id` 和 `metrics.rhi.frame_index` 保留各自来源。整段采集结束后调用 `flush_gpu()`，再用 `render_thread.latest_metrics()` 取得尾帧。`render_thread.allocation_report()` 可核对当时仍然存活的分配，详细扫描不应放进正常帧循环。见[逐帧诊断](../gpu-memory.md)。
-
-[step_frame](../../crates/engine-runtime/src/runtime.rs) 的 GT 计时从验证系统计划开始，直到取出快照，随后才调用 `render_frame`。所以 GT 数值很小、整帧却很慢时，需要继续看等待上轮回复、帧槽、GPU 和呈现。物理求解耗时归入领取结果的帧，查询同步在实际执行它的游戏帧统计。单步调试还会在本轮提交后领取新结果。`Named scene systems` 覆盖整批派发及命令提交，不能把同批各节点耗时再加一遍。
-
-| 现象 | 先核对的代码和字段 |
-| --- | --- |
-| 角色已出现但没有起步 | [movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) 中的活动位、`SceneQueries::source_frame`、支撑区 `query_ready` |
-| 跟拍时角色隔帧跳动 | 对照 `MoverComponent::display_pose(alpha)` 和 `FrameOutcome::rendered_view`。启用 `use_scene_camera` 时，[提取阶段](../../crates/engine-runtime/src/runtime/frame.rs) 读取场景在 `LateTransform` 更新的镜头。流送预测仍只比较帧首输入 |
-| 组件修改晚一帧 | [graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) 中的阶段边界、命令提交批次和 `ExtractSnapshot` 位置 |
-| 同样人数忽然全变串行 | `NpcMoverSystem::run` 的作业数量和每个活跃行为的 `parallel_safe`，再查场景任务波次的调度成本 |
-| 画面已更新但统计还是旧帧 | [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) 的 `in_flight`、回复帧和当前采样方式 |
-
-`EngineRuntime::frame_time()` 记录本帧计划。`SceneQueries::stamp()` 记录本帧查询步计划，`PhysicsFeedback::stamp()` 记录已领取的模拟结果。低帧率时不要用渲染帧序号代替实际物理步数。详见[帧时间与模拟步](../architecture.md#帧时间与模拟步)。
-
-## 组装与检查器
-
-[默认渲染工厂](../../crates/engine-runtime/src/render_systems.rs)组合功能包，声明临时显存的交接点，然后保存已有数据流。各节点的读写清单跟实现放在同一包。扩展示例和依赖统计见[模块边界](../module-boundaries.md)。
-
-[检查器](../../crates/engine-runtime/src/runtime/inspection.rs)负责消费命令、生成选中对象详情并发布遥测。仅传入桥接端时执行发布和帧时平滑。分区摘要首次、每四帧或区块装卸时刷新。其余帧共享同一份不可变数组，详细列表仍按请求生成。
-
-## 调用关系与源码
-
-| 方向 | 工作区包 |
+| 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md)、[engine-telemetry](engine-telemetry.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md)、[render-denoise](render-denoise.md)、[render-effects](render-effects.md)、[render-geometry](render-geometry.md)、[render-lighting](render-lighting.md)、[render-material](render-material.md)、[render-post](render-post.md)、[render-shadow](render-shadow.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[scene-afterlight](scene-afterlight.md)、[engine-ui](engine-ui.md)（仅测试） |
+| 上层使用者 | [citadel-studio](citadel-studio.md)、[scene-afterlight](scene-afterlight.md) |
+| 仅测试时使用本包 | [engine-ui](engine-ui.md) |
 
-[scene.rs](../../crates/engine-runtime/src/scene.rs) · [runtime.rs](../../crates/engine-runtime/src/runtime.rs) · [runtime/inspection.rs](../../crates/engine-runtime/src/runtime/inspection.rs) · [runtime/graph.rs](../../crates/engine-runtime/src/runtime/graph.rs) · [runtime/frame.rs](../../crates/engine-runtime/src/runtime/frame.rs) · [runtime/movement.rs](../../crates/engine-runtime/src/runtime/movement.rs) · [runtime/animation.rs](../../crates/engine-runtime/src/runtime/animation.rs) · [runtime/physics.rs](../../crates/engine-runtime/src/runtime/physics.rs) · [simulation.rs](../../crates/engine-runtime/src/simulation.rs) · [simulation/agents.rs](../../crates/engine-runtime/src/simulation/agents.rs) · [simulation/bodies.rs](../../crates/engine-runtime/src/simulation/bodies.rs) · [physical.rs](../../crates/engine-runtime/src/physical.rs) · [render_systems.rs](../../crates/engine-runtime/src/render_systems.rs) · [render_thread.rs](../../crates/engine-runtime/src/render_thread.rs) · [camera.rs](../../crates/engine-runtime/src/camera.rs) · [遥测和输入](engine-telemetry.md) · [bridge.rs](../../crates/engine-telemetry/src/bridge.rs)
+## 验证
 
-## 排查和验证
-
-多线程时间不可直接相加。`physics_receive` 是收取等待，`physics_solve` 累加本帧实际领取的求解时间。`physics_query_sync` 统计游戏线程导入动态位姿和同步环境、胶囊、骨骼查询的时间。`AgentPart` 只用于生命周期绑定，层级关系仍需显式 attach。
-
-运行 `afterlight_cooked_cells_retire_and_recreate_the_same_street_lights` 检查同一街区卸载和重载后的灯源，再运行 `afterlight_delivery_motion` 检查固定步和显示插值。对比控制器、姿态、迁移、快照四段耗时，区分各阶段的负载。
+[源区块替换](../../crates/engine-runtime/src/scene.rs#L407)、[共享读取与稳定提交](../../crates/engine-runtime/src/runtime/graph.rs#L708) 和 [控制器并行条件](../../crates/engine-runtime/src/runtime.rs#L748) 分别覆盖装配、调度和角色行为。再用 [街区卸载与灯源重建](../../apps/citadel-studio/src/capture/tests.rs#L943) 检查跨包协作。
 
 ```powershell
 cargo test --locked -p engine-runtime
+```
+
+以下集成测试需要 Vulkan 设备和已处理的 Afterlight 资产，常规测试会跳过它。
+
+```powershell
+cargo test --release --locked -p citadel-studio afterlight_cooked_cells_retire_and_recreate_the_same_street_lights -- --ignored --nocapture
 ```
