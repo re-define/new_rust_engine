@@ -8,7 +8,7 @@
 
 [ShadowView](../../crates/engine-render-core/src/snapshot/shadow.rs#L13)把方向灯的射线方向换成朝向光源的基，先在高精度坐标中对齐投影，再传相机相对量。天空和投影使用同一主光。若日出时太阳和影子方向相反，先核对这两个方向的定义和实际入选的灯。
 
-[系统注册](../../crates/render-shadow/src/schedule.rs#L6)同时列出两条生产路径。[硬件入口](../../crates/render-shadow/src/lib.rs#L141)申请主光查询，[实际需求](../../crates/engine-render-core/src/config.rs#L276)结合配置和能力决定是否启用。[页表入口](../../crates/render-shadow/src/lib.rs#L229)在投影开启且主光未走硬件时录制。支持普通索引网格的阶段和需要簇、网格着色器的阶段另有各自条件。后端选择举例见[装配与执行](../lighting/frame.md)。
+[系统注册](../../crates/render-shadow/src/schedule.rs#L6)同时列出两条生产路径。[硬件入口](../../crates/render-shadow/src/lib.rs#L141)申请主光查询，[实际需求](../../crates/engine-render-core/src/config.rs#L268)结合配置和能力决定是否启用。[页表入口](../../crates/render-shadow/src/lib.rs#L229)在投影开启且主光未走硬件时录制。支持普通索引网格的阶段和需要簇、网格着色器的阶段另有各自条件。后端选择举例见[装配与执行](../lighting/frame.md)。
 
 ## 硬件查询怎样变成掩码
 
@@ -41,7 +41,7 @@
 
 ## 验证
 
-[过载恢复](../../apps/citadel-studio/src/capture/tests.rs#L245)覆盖近远组独立重试。[槽重用与重载](../../apps/citadel-studio/src/capture/tests.rs#L543)检查投射体换位后的缓存。两者均需要设备及场景资源。
+[过载恢复](../../apps/citadel-studio/src/capture/tests.rs#L262)覆盖近远组独立重试。[槽重用与重载](../../apps/citadel-studio/src/capture/tests.rs#L560)检查投射体换位后的缓存。两者均需要设备及场景资源。
 
 ```powershell
 cargo test --release --locked -p citadel-studio vsm_ -- --ignored --test-threads=1
