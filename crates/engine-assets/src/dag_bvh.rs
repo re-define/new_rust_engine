@@ -249,23 +249,26 @@ fn merge_aabb(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> ([f32; 3], [f
     )
 }
 
-fn bounds_of_points(pts: impl Iterator<Item = Vec3>) -> ([f32; 4], [f32; 3], [f32; 3]) {
+// Points are degenerate boxes. A voxel brick contributes every occupied
+// corner, including mixed signs relative to the common cluster center.
+fn cluster_bounds(
+    boxes: impl Iterator<Item = (Vec3, Vec3)> + Clone,
+) -> ([f32; 4], [f32; 3], [f32; 3]) {
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-    let mut all = Vec::new();
-    for p in pts {
-        bmin = bmin.min(p);
-        bmax = bmax.max(p);
-        all.push(p);
+    for (lo, hi) in boxes.clone() {
+        bmin = bmin.min(lo);
+        bmax = bmax.max(hi);
     }
-    if all.is_empty() {
-        return ([0.0, 0.0, 0.0, 0.01], [0.0; 3], [0.01; 3]);
+    if bmin.x > bmax.x {
+        return ([0., 0., 0., 0.01], [0.; 3], [0.01; 3]);
     }
     let c = (bmin + bmax) * 0.5;
     let ext = ((bmax - bmin) * 0.5).max(Vec3::splat(0.005));
     let mut r2 = 0.0f32;
-    for p in all {
-        r2 = r2.max(p.distance_squared(c));
+    for (lo, hi) in boxes {
+        let far = (hi - c).max(c - lo);
+        r2 = r2.max(far.length_squared());
     }
     (
         [c.x, c.y, c.z, r2.sqrt().max(0.01)],
@@ -506,11 +509,10 @@ fn build_meshlets_from_tris(positions: &[[f32; 3]], tris: &[[u32; 3]]) -> Vec<Bo
         if cur_tris.is_empty() {
             return;
         }
-        let (sph, bc, be) = bounds_of_points(
-            cur_verts
-                .iter()
-                .map(|&vi| Vec3::from_array(positions[vi as usize])),
-        );
+        let (sph, bc, be) = cluster_bounds(cur_verts.iter().map(|&vi| {
+            let p = Vec3::from_array(positions[vi as usize]);
+            (p, p)
+        }));
         out.push((std::mem::take(cur_tris), sph, bc, be));
         cur_verts.clear();
     };
@@ -1844,7 +1846,6 @@ fn pack_voxels_into_clusters(
     for chunk in built.chunks(MAX_BRICKS_PER_VOXEL_CLUSTER) {
         let first_brick = out_bricks.len() as u32;
         let first_cell = out_cells.len() as u32;
-        let mut pts = Vec::with_capacity(chunk.len() * 2);
         let mut cl_voxels = Vec::new();
 
         for bb in chunk {
@@ -1852,14 +1853,12 @@ fn pack_voxels_into_clusters(
             br.cell_offset = out_cells.len() as u32;
             out_cells.extend_from_slice(&bb.cells);
             out_bricks.push(br);
-            pts.push(bb.bmin);
-            pts.push(bb.bmax);
             cl_voxels.extend_from_slice(&bb.voxels);
         }
 
         let brick_cnt = out_bricks.len() as u32 - first_brick;
         let cell_cnt = out_cells.len() as u32 - first_cell;
-        let (sph, bc, be) = bounds_of_points(pts.into_iter());
+        let (sph, bc, be) = cluster_bounds(chunk.iter().map(|b| (b.bmin, b.bmax)));
         clusters_out.push((
             first_brick,
             brick_cnt,
@@ -2606,6 +2605,28 @@ mod tests {
         mesh.weights = vec![[1., 0., 0., 0.]; mesh.positions.len()];
         assert!(simplification_vertices(&mesh, false).is_empty());
         assert!(simplification_vertices(&mesh, true).is_empty());
+    }
+
+    #[test]
+    fn voxel_bounds_include_mixed_corners_across_offset_bricks() {
+        // Neither min nor max corner of either brick gives the farthest
+        // point. The diagonal (-4, 4, 1) was outside the two-point sphere.
+        let boxes = [
+            (Vec3::new(-4., 1., -1.), Vec3::new(-1., 4., 1.)),
+            (Vec3::new(1., -4., -1.), Vec3::new(4., -1., 1.)),
+        ];
+        let (sphere, center, _) = cluster_bounds(boxes.into_iter());
+        assert_eq!(center, [0.; 3]);
+        for (lo, hi) in boxes {
+            for x in [lo.x, hi.x] {
+                for y in [lo.y, hi.y] {
+                    for z in [lo.z, hi.z] {
+                        assert!(Vec3::new(x, y, z).distance(center.into()) <= sphere[3]);
+                    }
+                }
+            }
+        }
+        assert_eq!(sphere[3], 33.0f32.sqrt());
     }
 
     #[test]
