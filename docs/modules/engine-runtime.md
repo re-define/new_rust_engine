@@ -76,7 +76,7 @@
 
 ## 验证
 
-[源区块替换](../../crates/engine-runtime/src/scene.rs#L407)、[共享读取与稳定提交](../../crates/engine-runtime/src/runtime/graph.rs#L708) 和 [控制器并行条件](../../crates/engine-runtime/src/runtime.rs#L748) 分别覆盖装配、调度和角色行为。再用 [街区卸载与灯源重建](../../apps/citadel-studio/src/capture/tests.rs#L943) 检查跨包协作。
+[源区块替换](../../crates/engine-runtime/src/scene.rs#L407)、[共享读取与稳定提交](../../crates/engine-runtime/src/runtime/graph.rs#L708) 和 [控制器并行条件](../../crates/engine-runtime/src/runtime.rs#L748) 分别覆盖装配、调度和角色行为。再用 [街区卸载与灯源重建](../../apps/citadel-studio/src/capture/tests.rs#L960) 检查跨包协作。
 
 ```powershell
 cargo test --locked -p engine-runtime
