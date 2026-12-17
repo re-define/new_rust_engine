@@ -1,72 +1,84 @@
-# engine-uaf · 动画图编译、检索与姿态执行
+# engine-uaf · 一张动画图怎样驱动不同节奏的角色
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-uaf/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../crates/engine-uaf/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [物理与动画的时序](../animation-physics-sync.md)
 
-[动画入门](../animation-basics.md) · [角色作业与姿态发布](../animation-runtime.md) · [虚幻动画源码](../unreal-animation.md)
+看一个送货员从慢走变为奔跑，再扶着护栏翻过去。行走时系统要选下一段步态，越过栏杆时要保证手掌接触，远处的角色还要减少骨骼采样。把这三件事拆开，才能解释为什么有些帧足音正常触发，动画图却没有重新采样任何骨骼。
 
-## 输入与输出
+这里的 UAF 是本工程的动画运行时。学习动作片段、局部姿态、正向运动学和逆向运动学可先读 [动画基础](../animation-basics.md)。图配置和扩展接口见 [UAF 专题](../uaf.md)，对照阅读见 [虚幻动画源码导读](../unreal-animation.md)。
 
-输入为共享 `MotionBank`、骨架绑定、每个角色的 `UafInstance` 和本帧移动与物理反馈。输出为当前姿态、蒙皮矩阵、根运动结果与求值统计。图结构和节点示例见[UAF 手册](../uaf.md)。
+## 加载时先分清谁能共享
 
-共享数据来自 [`engine_core::motion`](../../crates/engine-core/src/motion.rs)。`AnimationGraph` 实现 `TraversalMotion`，按代价提议路径并接受调用方的准入回调。运行时传入轨迹和接触结果。编译动画库时无需 Mover 或物理求解器，[端到端翻越测试](../../crates/engine-uaf/tests/traversal.rs)仍会使用它们。
+- [MotionBank](../../crates/engine-uaf/src/motion_bank.rs#L233) 保存一套动作样本、片段范围、特征索引和动画图。[AnimationGraph](../../crates/engine-uaf/src/graph.rs#L163) 持有状态规则、动作和求值程序。多个角色可以读同一份。
+- [SkeletonBankBinding](../../crates/engine-uaf/src/motion_bank.rs#L15) 解决“库里的第几个关节对应模型的哪块骨头”。绑定时准备关节映射、初始局部变换、骨长和可用的 IK 链。不同模型即使播放同一段动作，骨架绑定也可能不同。
+- [UafInstance](../../crates/engine-uaf/src/traits.rs#L78) 留在角色身上，保存样本与小数相位、状态机、序列时钟、图节点的独立内存、姿态历史、足锁与蒙皮结果。共享一张图的两人可以处在不同步态。
+- [PoseWorker](../../crates/engine-uaf/src/traits/presentation.rs#L121) 保存工作线程临时使用的姿态栈和混合缓冲。切换线程不会改变角色的播放进度。
 
-## 执行顺序
-
-1. 加载动作库时读取骨骼名称、动作片段、姿态样本和检索索引。`SkeletonBankBinding` 预计算目标骨架映射和绑定姿态。资源版本变化时重新建立绑定。
-2. [图编译](../../crates/engine-uaf/src/program/compiler.rs)绑定拓扑、遮罩、序列、[扩展 Trait](../../crates/engine-uaf/src/program/registry.rs) 和状态区间。[Update](../../crates/engine-uaf/src/program/update.rs) 先选状态，再按根到叶顺序合并贡献。走跑被完全遮盖时不检索。有贡献的序列在[时间线](../../crates/engine-uaf/src/program/timeline.rs)上同步相位并发事件。
-3. [Evaluate](../../crates/engine-uaf/src/program/vm.rs) 只在到期或强制刷新时采样、分层、混合和修正。共享子图只算一次。单独重复调用 Evaluate 保留上次结果，所有时钟和根运动都在 Update 推进。
-4. [evaluate_pose_jobs](../../crates/engine-uaf/src/traits/presentation.rs) 对所有已提交的角色做显示插值、FK、接触 IK 和蒙皮。切换、冲击和着地等条件可提前求值。运行时按实体顺序归并 `AnimationEvents`，再叠加骨骼物理。详见[同步和通知示例](../uaf.md#步态同步分层和通知)。
-
-活动与降频角色按槽号进入姿态任务。低频图求值间的帧仍更新状态和插值。当前和上一帧的蒙皮切片通过[分页索引](engine-render-core.md)查找，同一角色的各外观部件引用相同切片。未拿到首次有效姿态的远处角色可以补一次显示姿态，之后复用最后的调色板。详见[角色活动集合](../world-ecs.md)。
-
-## 运行时任务的数据来源
-
-`UafInstance` 属于 World 原型页，`AgentActivity` 决定本轮需要处理哪些实体。`NpcMover` 写入运动结果后，[EvaluateAnimation](../../crates/engine-runtime/src/runtime/animation.rs)按稳定工作表借用实例，处理冷启动、动作切换、扭曲目标及缓存。`PhysicalPose` 再按权重叠加刚体结果。显示蒙皮切片由 `SkinComponent` 指定的姿态源共享。运行时系统图控制先后依赖，单个角色的姿态程序仍根据图节点决定本次实际工作量。
-
-## 翻越的两次取样
-
-1. 在 Mover 作业中只读 [AnimationGraph 的候选表](../../crates/engine-uaf/src/traversal.rs)。利用碰撞高度、厚度、进入速度和落点距离打分。候选必须先通过整段路径的胶囊预检。运行中按固定步取出位置和偏航，按三个区段匹配实际障碍。每步返回的是累计轨迹上的点，Mover 扣除已经走过的距离后再碰撞。
-2. 在姿态作业中以相同 `clip_id` 和相位取骨骼通道，并将已执行的根增量原样发布。`TraversalPose::new` 把接触目标转入显示根局部空间。插值和正向运动学之后，[FullBodyRig](../../crates/engine-uaf/src/full_body_ik.rs) 先联合调整骨盆和脊柱，再解双臂、双腿，最后统一生成蒙皮矩阵。`ContactReport` 保存右掌、左掌、右脚和左脚的权重及求解前后距离。
-
-改片段和同步窗口见[动作资产](../mover.md#动作资产)，验证运动轨迹见[跟拍集成测试](../../apps/citadel-studio/src/capture/tests/dispatch.rs)及[自动跨越测试](../../crates/engine-uaf/tests/traversal.rs)。
+[编译器](../../crates/engine-uaf/src/program/compiler.rs#L94) 把节点名、输入连线、遮罩、序列和扩展 Trait 解析为可执行图。未知引用、环和不可达节点会在装载时暴露。假设“上身举物”和“普通走路”都用同一份走路姿态，编译器可以给共享结果预留缓存槽。手臂遮罩全为零时，举物分支可以省掉。遮罩只盖住上身时，即使举物权重已满，腿仍要读下层。
 
 ## 同一个角色的三种更新频率
 
-| 工作 | 负责模块 | 可以省掉的工作 |
-| --- | --- | --- |
-| 移动和事件 | [控制器执行](../../crates/engine-runtime/src/runtime/movement.rs) | 活动和支撑状态决定是否前进。降低姿态求值频率不会自动减少扫掠次数 |
-| 动画图求值 | `UafInstance` 与 [姿态作业](../../crates/engine-runtime/src/runtime/animation.rs) | 根据角色重要性、片段和状态决定本次是否采样和混合 |
-| 显示与运动历史 | `PhysicalPose`、快照与 GPU 蒙皮 | 可复用已有姿态或共用骨骼切片。渲染仍要处理可见几何和上一显示姿态 |
+```mermaid
+flowchart TD
+  A["固定步移动与物理反馈"] --> B["收集本帧姿态作业"]
+  B --> C["Update 推进状态、相位与事件"]
+  C --> D{"求值到期或需要刷新"}
+  D -->|是| E["Evaluate 采样当前姿态"]
+  D -->|否| F["使用保留的姿态对"]
+  E --> G["关节插值与正向运动学"]
+  F --> G
+  G --> H["手脚接触、蒙皮与发布"]
+```
 
-[基础频率](../../crates/engine-runtime/src/runtime.rs)按 `屏高 / tan(垂直视场角 / 2) / 距离` 估算重要性。大于 48 时允许每帧求值，大于 20 且不超过 48 时取 30 Hz，否则取 15 Hz。场景策略还可限制最高频率。选中、存在扭曲目标、离地、滑铲、冲刺或冲量大于 2 时会触发关键路径。切换片段和命中事件还可能打断原定间隔。
+1. [角色移动](engine-mover.md) 按固定步推进。一次显示帧里可能走多步，也可能只缓存输入。活动范围和支撑就绪决定角色能否继续走。
+2. [运行时组装 PoseJob](../../crates/engine-runtime/src/runtime/animation.rs#L137)，给每个入选角色传入运动、冲击、轨迹、动作库和求值间隔。[工作线程](../../crates/engine-uaf/src/traits/presentation.rs#L159) 先执行 Update。只在周期到达或需要刷新时执行 Evaluate。状态切换、落地、受击及其结束、重置与骨架尺寸变化会打破原有节奏。
+3. 对已提交的姿态作业，显示路径每次都可使用最近两份骨骼姿态继续插值、解接触、生成蒙皮矩阵。没有进入作业的休眠角色另由运行时处理。减少 Evaluate 次数不会自动省掉胶囊扫掠、全部蒙皮或可见网格绘制。
 
-例如 Afterlight 可通过 `--npcs 1150` 分配全城路线，求值预算只消耗在本帧需要姿态的实体上。可见网格数、图求值次数和光追蒙皮量分属三个指标。先比较 `Agent sets` 和 `UAF`，再读 `UAF VM` 的任务数、采样数、缓存命中和混合深度。对照 `cadence_preserves_elapsed_time_and_interrupts_without_lag` 检查降频后的时间推进，改图时用 `shared_subgraph_is_sampled_once_and_blended_on_the_pose_stack` 验证共享分支。
+[PoseCadence](../../crates/engine-uaf/src/traits/presentation.rs#L70) 分散不同角色的首次截止时间，并将跳过的求值时间积累起来。到期后用真实累计间隔采样。若简单丢弃未求值帧的时间，远处角色会像在慢放。
+
+## Update 怎样确定这一帧发生了什么
+
+[GraphPlayer](../../crates/engine-uaf/src/graph.rs#L174) 先结合移动速度、是否离地、跳跃、滑铲和翻越信号选择状态，记录过渡所需的源姿态。受击还要分辨新的冲击和持续接触。物理模拟本帧可能没走步，缺少新样本时不能假定刚发生了一次接触结束。
+
+[贡献传播](../../crates/engine-uaf/src/program/update.rs#L6) 从根节点向输入端传播权重。多条路径读同一个节点时，先合并来自父节点的贡献，再决定它是否活跃。完整覆盖的下层可以停掉代价较高的检索。对比上次活跃集合，[扩展节点](../../crates/engine-uaf/src/program/registry.rs#L17) 才知道何时进入、更新和退出，重新绑定也要释放旧状态。
+
+[同步组与通知](../../crates/engine-uaf/src/program/timeline.rs#L261) 按优先级、贡献、原领播者和声明次序选出领播序列。假设走和跑的左脚落地时刻不同，跟播序列映射的是相邻标记之间的进度，直接复制秒数会错脚。只有领播者负责组内事件，检查的是上次端点之后直到本次端点的整个区间。即使跨循环或跳过了骨骼采样，也有机会正确发出落脚和窗口开闭通知。
 
 ## 检索候选和续播
 
-[PoseHistory](../../crates/engine-uaf/src/history.rs) 保存四个时刻的关节矩阵和安装旋转。检索发生时才从最近两次有效姿态提取左右脚的髋部相对位置和速度。相隔超过 0.25 秒、关节缺失或历史不足时复用库内样本特征。阶段可选 `evaluated`、`post_ik` 和 `published`。实际关节历史和避免近期重复选片的 `reselect_history` 用途不同。
+送货员向右转时，最合适的样本既要指向右侧，又要接得上现在支撑身体的那只脚。[构造查询](../../crates/engine-uaf/src/traits/matching.rs#L57) 从当前样本的特征出发，用 Mover 的局部预测覆盖未来位置与朝向，用 [姿态历史](../../crates/engine-uaf/src/history.rs#L137) 覆盖髋部相对的双脚位置和速度。历史不够、时间跨度不可靠或骨架缺少对应关节时，脚部特征沿用库中样本。镜像角色还要交换左右并反射坐标。
 
-[动作库](../../crates/engine-uaf/src/motion_bank.rs)管理片段、样本和骨架绑定。[PcaKdTree](../../crates/engine-uaf/src/motion_bank/search.rs) 的 `query` 和 `query_filtered` 共用一次树遍历。先用 6 维投影的包围盒下界剪枝，命中叶节点后用 24 维原始特征的加权平方距离评分。续播偏置从当前样本的代价中扣除，结果最低为 0。只有严格更低的代价才替换当前候选，因此相同代价下的遍历顺序会影响动作选择。
+[PCA 与 KD 树](../../crates/engine-uaf/src/motion_bank/search.rs#L84) 先在降维空间估计一整片候选可能达到的最近距离，跳过无法改善当前结果的分支，再用完整特征计算候选代价。查询策略可以限制动作家族、片段剩余时间、排除邻近帧，并对最近选过的姿态加代价。所有候选都被筛掉时仍有后备索引，此时极大代价表明没有合格匹配。
 
-带过滤的查询可以限定片段范围、要求片段剩余长度足够并排除给定索引前后 28 个样本。非续播候选落在最近选择记录前后 10 个样本内时加 1.5 分。当前样本不合格时，以允许范围起点或索引 0 为后备。非空树中所有候选都被排除时保留后备索引和 `f32::MAX` 代价。修改筛选策略时运行 `search_respects_bias_history_filters_and_tie_order`。
+[播放策略](../../crates/engine-uaf/src/traits/matching.rs#L102) 让循环步态跨尾帧时保留小数相位。指定风格时先在可用片段里错开起步相位，再根据风格变化或片段结尾重新选择。自由检索需要等冷却和最短续播时间，最佳结果仍在当前片段内时可以继续播。完全被遮住的行走分支可推进时间而跳过搜索。发生切换时，[惯性过渡](../../crates/engine-uaf/src/traits/matching.rs#L284) 记录新旧姿态的位置、旋转与速度差，随后衰减这部分残差，减少膝盖突然反折或髋部跳动。
 
-## 调用关系与源码
+## 翻越为何读两次同一个片段
 
-| 方向 | 工作区包 |
+**第一次为脚底求路径。** Mover 得到障碍高度、厚度、入场速度和落点后，[动作选择](../../crates/engine-uaf/src/traversal.rs#L215) 在同类片段内按代价从低到高提出候选，每次请 Mover 做整段碰撞预检。[根运动变形](../../crates/engine-uaf/src/traversal.rs#L149) 以两个动作标记切开接近、越障和落地三段。前进距离按原始根曲线重新映射，竖向校正分段摊开，保留腾起弧线。已经选中的路径仍要交给固定步碰撞处理。
+
+**第二次为身体求姿态。** [把接触点变换到显示根局部空间](../../crates/engine-runtime/src/runtime/movement.rs#L239) 后，图按同一个片段编号和相位采样骨骼。[根运动出口](../../crates/engine-uaf/src/program/update.rs#L162) 直接采用 Mover 已执行的翻越增量。普通移动的 [目标窗口修正](../../crates/engine-uaf/src/warping.rs#L75) 不会再给这段翻越追加一次根位移。
+
+## Evaluate 怎样把关节交给网格
+
+[求值虚拟机](../../crates/engine-uaf/src/program/vm.rs#L112) 根据活跃分支生成当前任务，采样片段，用姿态栈保留下层，按遮罩逐骨混合上层。共享子图第一次执行后缓存，再次用到时恢复。图未绑定或同一更新版本已经完成求值时不会重复推进。
+
+随后 [显示处理](../../crates/engine-uaf/src/traits/presentation.rs#L193) 在关节空间插值，沿父子关系计算模型空间变换。普通落脚可用世界锚点锁住支撑脚。翻越时 [全身 IK](../../crates/engine-uaf/src/full_body_ik.rs#L252) 按手脚接触窗口建立目标，将够不到目标的误差分给骨盆和脊柱，再解各条肢体链。最终骨骼变换与逆绑定变换组合为网格可用的蒙皮矩阵。
+
+历史记录点决定下次检索能看到什么。`Evaluated` 记录接触修正之前的模型姿态，`PostIk` 包含修正，`Published` 还允许 [运行时发布](../../crates/engine-runtime/src/runtime/animation.rs#L240) 用物理覆盖后的结果替换本次记录。若对接手掌正确、切回走路时脚却跳动，先确认检索读取的是哪一层历史。
+
+## 工作区依赖
+
+| 关系 | 包 |
 | --- | --- |
-| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md)、[engine-mover](engine-mover.md)（仅测试）、[engine-physics](engine-physics.md)（仅测试） |
+| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-jobs](engine-jobs.md) |
 | 上层使用者 | [citadel-studio](citadel-studio.md)、[engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md) |
+| 仅测试时依赖 | [engine-mover](engine-mover.md)、[engine-physics](engine-physics.md) |
 
-[graph.rs](../../crates/engine-uaf/src/graph.rs) · [program.rs](../../crates/engine-uaf/src/program.rs) · [motion_bank.rs](../../crates/engine-uaf/src/motion_bank.rs) · [traits.rs](../../crates/engine-uaf/src/traits.rs) · [traversal.rs](../../crates/engine-uaf/src/traversal.rs) · [warping.rs](../../crates/engine-uaf/src/warping.rs)
+## 验证
 
-[TraitStack](../../crates/engine-uaf/src/traits.rs) 保存匹配、惯性化和根运动配置。播放时钟、转场时间和脚锁分属各自的实例。[匹配器](../../crates/engine-uaf/src/traits/matching.rs)与触地通知使用同一个帧步长，转场在切换时锁定时长。[姿态修正](../../crates/engine-uaf/src/traits/modifiers.rs)只改变当前姿态。单个角色和批量作业共用线程本地的临时姿态与虚拟机。旧接口迁移见 [UAF 调用约定](../uaf.md#rust-调用方迁移)。
-
-## 排查和验证
-
-排查抖动时同时看活动节点、求值 revision、上一帧显示矩阵和根变换。重用前一姿态属于正常降频。骨架关节数变化时，前一矩阵切片不能继续用于重投影。
-
-检查 `last_evaluation` 中的 task_count、samples 和 cache_hits。搭配 `--npcs 1` 与 `--npcs 240` 观察求值频率、关键状态唤醒和蒙皮时间。图测试覆盖分层混合和共享子图。
+从 [共享子图](../../crates/engine-uaf/src/program/tests.rs#L107)、[跨帧通知](../../crates/engine-uaf/src/program/tests.rs#L666)、[低频角色受击](../../crates/engine-uaf/src/program/tests.rs#L226) 和 [临时障碍与落点卸载](../../crates/engine-uaf/tests/traversal.rs#L258) 四个测试入手。
 
 ```powershell
 cargo test --locked -p engine-uaf
 ```
+
+调试时按顺序看 `last_update` 的版本与活跃分支、通知队列、`last_evaluation` 的采样和缓存命中、最后发布的骨骼切片。版本在前进而采样数没增加时，先确认是否到了求值时刻。已经有新姿态但屏幕仍显示旧动作时，继续查 [姿态发布](engine-runtime.md) 与 [快照提取](engine-world.md)。
