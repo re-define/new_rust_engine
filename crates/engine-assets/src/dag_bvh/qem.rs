@@ -3,7 +3,7 @@ use super::*;
 
 /// Shared by the paged DAG and static proxy caches. Bump when the same
 /// source mesh can produce a different cut without a binary format change.
-pub const SIMPLIFICATION_REVISION: u32 = 7;
+pub const SIMPLIFICATION_REVISION: u32 = 9;
 const NORMAL_SEAM_SQ: f32 = 0.0001;
 
 /// Symmetric 4×4 Garland-Heckbert Quadric Error Matrix stored compactly in 10 `f64`s.

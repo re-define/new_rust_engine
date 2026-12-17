@@ -404,7 +404,10 @@ mod tests {
 
     #[test]
     fn constant_material_stays_constant_through_every_brick_level() {
-        let mut sphere = primitives::uv_sphere(24, 18);
+        // The small sphere no longer has to become a sparse voxel root.
+        // Use a denser input as well so packing is tested on accepted cuts.
+        let mut compact = primitives::uv_sphere(24, 18);
+        let mut sphere = primitives::uv_sphere(64, 48);
         let surface = MaterialAsset {
             base_color: [0.36, 0.25, 0.64, 1.],
             roughness: 0.32,
@@ -412,6 +415,10 @@ mod tests {
             metallic: 0.62,
             ..Default::default()
         };
+        compact.bind_bake_surface(&surface, &AssetRegistry::new());
+        let retained = crate::bake_mesh_dag_bvh(&compact, true).unwrap();
+        assert!(retained.cuts.voxel_rejections > 0 && retained.cuts.retained > 0);
+        assert!(retained.voxel_cells.is_empty() && retained.root_group_count > 0);
         sphere.bind_bake_surface(&surface, &AssetRegistry::new());
         let dag = crate::bake_mesh_dag_bvh(&sphere, true).unwrap();
         let tag = sphere.bake_surface.as_ref().unwrap().voxel_tag();

@@ -337,7 +337,7 @@ pub struct NdagHeaderV11 {
     pub total_meshlets: u32,
     /// Byte length of the entire resident metadata + root pages section immediately following this header.
     pub metadata_and_roots_bytes: u64,
-    pub _pad0: u64,
+    pub cuts: crate::dag_bvh::CutStats,
 }
 const _: () = assert!(std::mem::size_of::<NdagHeaderV11>() == 80);
 
@@ -360,6 +360,7 @@ pub struct PagedClusterDag {
     pub voxel_cluster_count: u32,
     pub total_meshlets: u32,
     pub has_voxel_bricks: bool,
+    pub cuts: crate::dag_bvh::CutStats,
     pub has_skin_stream: bool,
 }
 
@@ -383,6 +384,7 @@ pub struct PagedDagMetadata {
     pub voxel_cluster_count: u32,
     pub total_meshlets: u32,
     pub has_voxel_bricks: bool,
+    pub cuts: crate::dag_bvh::CutStats,
     pub has_skin_stream: bool,
     /// Backing `.ndag` v11 path on disk consumed by the IO executor for streaming pages.
     pub file_path: Option<PathBuf>,
@@ -931,6 +933,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
         voxel_cluster_count: dag.voxel_cluster_count,
         total_meshlets: dag.meshlets.len() as u32,
         has_voxel_bricks: dag.has_voxel_bricks,
+        cuts: dag.cuts,
         has_skin_stream: has_skin,
     }
 }
@@ -1077,7 +1080,7 @@ impl PagedClusterDag {
             dependencies_len: self.page_dependencies.len() as u32,
             total_meshlets: self.total_meshlets,
             metadata_and_roots_bytes,
-            _pad0: 0,
+            cuts: self.cuts,
         };
         out[..hdr_sz].copy_from_slice(bytemuck::bytes_of(&hdr));
 
@@ -1139,6 +1142,7 @@ impl PagedClusterDag {
             voxel_cluster_count: self.voxel_cluster_count,
             total_meshlets: self.total_meshlets,
             has_voxel_bricks: self.has_voxel_bricks,
+            cuts: self.cuts,
             has_skin_stream: self.has_skin_stream,
             file_path: None,
             in_memory_streaming_blobs: Some(streaming_blobs),
@@ -1233,6 +1237,7 @@ impl PagedDagMetadata {
             voxel_cluster_count: hdr.voxel_cluster_count,
             total_meshlets: hdr.total_meshlets,
             has_voxel_bricks: (hdr.flags & 1) != 0,
+            cuts: hdr.cuts,
             has_skin_stream: (hdr.flags & 2) != 0,
             file_path: Some(path.to_path_buf()),
             in_memory_streaming_blobs: None,

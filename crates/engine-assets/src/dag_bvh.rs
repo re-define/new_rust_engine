@@ -152,10 +152,21 @@ pub struct GpuVoxelCell {
 }
 const _: () = assert!(std::mem::size_of::<GpuVoxelCell>() == 24);
 
+/// Offline cut decisions, saturated per mesh. No GPU-visible layout change.
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct CutStats {
+    pub triangles: u16,
+    pub voxels: u16,
+    pub voxel_rejections: u16,
+    pub retained: u16,
+}
+
 /// Complete baked Unified Mixed Tri+Voxel Cluster DAG + 8-Way BVH + `TSGGX` Bricks + Bone Influences
 /// (intermediate builder output consumed by `dag_paging::pack_dag_into_pages` for `NDAG` v11!).
 #[derive(Clone, Debug)]
 pub struct BakedClusterDag {
+    pub cuts: CutStats,
     pub bvh_nodes: Vec<GpuBvhNode>,
     pub bvh_depth: u32,
     pub groups: Vec<GpuClusterGroup>,
@@ -522,6 +533,7 @@ fn build_meshlets_from_tris(positions: &[[f32; 3]], tris: &[[u32; 3]]) -> Vec<Bo
 
 mod qem;
 mod quality;
+mod reduction;
 mod surface;
 use qem::simplification_vertices;
 #[cfg(test)]
@@ -2098,7 +2110,6 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
     // LOD 0: spatial Morton meshlet partition (`<= 64` verts, `<= 124` tris) + exact bone influences
     let lod0_parts = build_meshlets_from_tris(&mesh.positions, &lod0_tris);
     let surface = mesh.bake_surface.as_deref();
-    let priority = surface.map_or(0., crate::BakeSurface::sensitivity);
     let metric = qem::Metric {
         mesh,
         surface,
@@ -2135,13 +2146,15 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
     const MAX_DAG_LEVELS: u32 = 10;
     let mut voxel_cluster_count = 0u32;
     let mut has_voxel_bricks = false;
+    let mut cuts = CutStats::default();
 
     // Unified UE `FClusterDAG::BuildDAG` + `ReduceGroup` loop!
     // Triangle clusters and Voxel clusters coexist in the SAME DAG levels and monotonically reduce to root!
     loop {
         let grouped =
             partition_clusters_into_groups(&all_clusters, &welded, &cur_level_cluster_ids);
-        // For voxel-fallback meshes, keep reducing until the root itself is a compact Voxel Cluster!
+        // At the normal root budget a triangle group gets one final comparison.
+        // Keeping the existing cut is legal even on voxel-enabled meshes.
         let all_are_voxels = cur_level_cluster_ids
             .iter()
             .all(|&cid| all_clusters[cid].is_voxel());
@@ -2182,7 +2195,12 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
 
         for g_cids in &grouped {
             let group_idx = all_groups.len() as u32;
-            let group_is_voxel = g_cids.iter().any(|&cid| all_clusters[cid].is_voxel());
+            let group_is_voxel = all_clusters[g_cids[0]].is_voxel();
+            debug_assert!(
+                g_cids
+                    .iter()
+                    .all(|&id| all_clusters[id].is_voxel() == group_is_voxel)
+            );
 
             let mut g_sphere = [0.0f32; 4];
             let mut g_aabb = (
@@ -2219,90 +2237,40 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
             let mut parent_sphere = g_sphere;
 
             if !is_root_level {
-                let mut voxel_candidate = None;
-                if !group_is_voxel {
-                    // =========================================================================
-                    // UE `ClusterDAG.cpp::ReduceGroup` Path A: Triangle Group -> QEM vs Voxelize!
-                    // =========================================================================
-                    let mut qem_tris = Vec::new();
-                    let mut qem_step_err = f32::INFINITY;
-                    let mut qem_ok = false;
-                    if combined_tris.len() > 16 {
-                        let target = ((combined_tris.len() as f32 * (0.50 + 0.10 * priority))
-                            as usize)
-                            .max(10);
-                        let (st, se) =
-                            qem::simplify(metric, &combined_tris, &boundary_verts, target, None);
-                        if !st.is_empty() && st.len() * 5 <= combined_tris.len() * 4 {
-                            let (_, loss) = quality::triangle_loss(
-                                mesh,
-                                surface,
-                                &combined_tris,
-                                &st,
-                                g_aabb,
-                                g_sphere[3] * 0.05,
-                            );
-                            qem_tris = st;
-                            qem_step_err = se + loss;
-                            qem_ok = true;
-                        }
-                    }
-
-                    // Compare candidate cuts in the same local-space units.
-                    let mut qem_error = (g_max_err + qem_step_err.max(g_sphere[3] * 0.008))
-                        .max(g_max_err * 1.35 + mesh_ext_y * 0.001);
-                    if allow_voxels && tri_total >= 48 {
-                        let mut group_area = 0.0f32;
-                        for &t in &combined_tris {
-                            let p0 = Vec3::from_array(mesh.positions[t[0] as usize]);
-                            let p1 = Vec3::from_array(mesh.positions[t[1] as usize]);
-                            let p2 = Vec3::from_array(mesh.positions[t[2] as usize]);
-                            group_area += (p1 - p0).cross(p2 - p0).length() * 0.5;
-                        }
-                        let target_voxels = ((combined_tris.len() * 2) / 5).clamp(24, 128);
-                        // Scale-invariant UE 5.7 `ClusterDAG.cpp:1498` voxel size relative to mesh height (`mesh_ext_y`):
-                        let min_vs = (mesh_ext_y * 0.008).max(0.006);
-                        let max_init_vs = (mesh_ext_y * 0.055).max(0.028);
-                        let cand_voxel_size = (0.75 * (group_area / target_voxels as f32).sqrt())
-                            .max(g_max_err * 0.92)
-                            .max((g_sphere[3] * 0.032).max(min_vs))
-                            .min(max_init_vs);
-                        let ray_grid = foliage_ray_grid.as_ref().expect("voxel ray grid");
-                        let (vgrid, extra_vox) = voxelize_group_triangles_sggx(
-                            mesh,
-                            ray_grid,
-                            &combined_tris,
-                            cand_voxel_size,
-                            target_voxels,
-                        );
-                        let project = || Projection::new(g_aabb, cand_voxel_size);
-                        let source = project().triangles(mesh, &combined_tris);
-                        let loss = source.error(&project().cells(vgrid.values()), cand_voxel_size);
-                        let lighting = quality::Moments::triangles(mesh, surface, &combined_tris)
-                            .compare(quality::Moments::cells(vgrid.values()), priority, true)
-                            .cost;
-                        let voxel_error = (g_max_err * 1.22 + mesh_ext_y * 0.0012)
-                            .max(((0.90 + 0.30 * lighting.min(1.)) * cand_voxel_size).hypot(loss))
-                            .max(g_sphere[3] * 0.012);
-                        if qem_ok {
-                            qem_error += source
-                                .error(&project().triangles(mesh, &qem_tris), cand_voxel_size);
-                        }
-                        // Retain the lower-error cut. Terminal groups must still
-                        // produce a finite voxel root for a voxel-enabled DAG.
-                        if !vgrid.is_empty()
-                            && (!qem_ok
-                                || voxel_error <= qem_error
-                                || cur_level_cluster_ids.len() <= 2)
-                        {
-                            voxel_candidate =
-                                Some((cand_voxel_size, vgrid, extra_vox, voxel_error));
-                        }
-                    }
-
-                    if voxel_candidate.is_none() && qem_ok {
+                use reduction::{Group, Parent};
+                let mut group = Group {
+                    metric,
+                    bounds: g_aabb,
+                    radius: g_sphere[3],
+                    mesh_height: mesh_ext_y,
+                    child_error: g_max_err,
+                    stats: &mut cuts,
+                };
+                let parent = if !group_is_voxel {
+                    group.triangles(
+                        &combined_tris,
+                        &boundary_verts,
+                        foliage_ray_grid.as_ref(),
+                        cur_level_cluster_ids.len() <= 2,
+                    )
+                } else if combined_voxels.len() > 8 || g_cids.len() > 1 {
+                    // Removed samples seed the next ray grid but do not
+                    // contribute to the cut we are replacing.
+                    let visible = g_cids.iter().flat_map(|&id| all_clusters[id].voxels.iter());
+                    group.cells(
+                        visible,
+                        &combined_voxels,
+                        max_child_vox_size,
+                        foliage_ray_grid.as_ref().expect("voxel ray grid"),
+                    )
+                } else {
+                    Parent::Retain
+                };
+                match parent {
+                    Parent::Retain => {}
+                    Parent::Triangles(qem_tris, new_err) => {
+                        cuts.triangles = cuts.triangles.saturating_add(1);
                         made_progress = true;
-                        let new_err = qem_error;
                         let parent_parts = build_meshlets_from_tris(&mesh.positions, &qem_tris);
                         for &(_, psph, _, _) in &parent_parts {
                             parent_sphere = merge_spheres(parent_sphere, psph);
@@ -2333,85 +2301,62 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
                         }
                         parent_err = new_err;
                     }
-                } else if combined_voxels.len() > 8 || g_cids.len() > 1 {
-                    // =========================================================================
-                    // UE 5.7 `ClusterDAG.cpp::ReduceGroup` Path B: Voxel Group -> Coarser Voxel Cluster(s)!
-                    // Maps child voxels + `extra_voxels` to coarser grid & ray-traces LOD-0 triangles directly!
-                    // =========================================================================
-                    let ray_grid = foliage_ray_grid
-                        .as_ref()
-                        .expect("foliage_ray_grid built for voxel-fallback meshes");
-                    let max_root_vs = (mesh_ext_y * 0.14).max(0.08);
-                    let next_vs = (max_child_vox_size * 1.55)
-                        .max(g_max_err * 1.10)
-                        .max(mesh_ext_y * 0.012)
-                        .min(max_root_vs);
-                    let target_vox = (combined_voxels.len() / 2).clamp(12, 96);
-                    let (vgrid, extra_vox) = voxelize_group_child_voxels_sggx(
-                        ray_grid,
-                        &combined_voxels,
-                        next_vs,
-                        target_vox,
-                    );
-                    if !vgrid.is_empty() {
-                        let project = || Projection::new(g_aabb, next_vs);
-                        let loss = project()
-                            .cells(combined_voxels.iter())
-                            .error(&project().cells(vgrid.values()), next_vs);
-                        let lighting = quality::Moments::cells(combined_voxels.iter())
-                            .compare(quality::Moments::cells(vgrid.values()), priority, true)
-                            .cost;
-                        let new_err = (g_max_err * 1.22 + mesh_ext_y * 0.0012)
-                            .max((next_vs * (0.9 + 0.3 * lighting.min(1.))).hypot(loss));
-                        voxel_candidate = Some((next_vs, vgrid, extra_vox, new_err));
-                    }
-                }
-                if let Some((voxel_size, vgrid, extra_vox, new_err)) = voxel_candidate {
-                    let v_parts = pack_voxels_into_clusters(
-                        &vgrid,
-                        voxel_size,
-                        surface.map_or(0, crate::BakeSurface::voxel_tag),
-                        &mut voxel_bricks,
-                        &mut voxel_cells,
-                    );
-                    if !v_parts.is_empty() {
-                        made_progress = true;
-                        has_voxel_bricks = true;
-                        for &(_, _, _, _, _, vsph, _, _) in &v_parts {
-                            parent_sphere = merge_spheres(parent_sphere, vsph);
+                    Parent::Voxels {
+                        size: voxel_size,
+                        cells: vgrid,
+                        extra: extra_vox,
+                        error: new_err,
+                    } => {
+                        let v_parts = pack_voxels_into_clusters(
+                            &vgrid,
+                            voxel_size,
+                            surface.map_or(0, crate::BakeSurface::voxel_tag),
+                            &mut voxel_bricks,
+                            &mut voxel_cells,
+                        );
+                        if !v_parts.is_empty() {
+                            made_progress = true;
+                            cuts.voxels = cuts.voxels.saturating_add(1);
+                            has_voxel_bricks = true;
+                            for &(_, _, _, _, _, vsph, _, _) in &v_parts {
+                                parent_sphere = merge_spheres(parent_sphere, vsph);
+                            }
+                            let parent_start = all_clusters.len();
+                            for (b_off, b_cnt, c_off, c_cnt, cl_vox, vsph, vbc, vbe) in v_parts {
+                                let (v_bones, v_bmask) =
+                                    compute_voxel_cluster_bone_influences(&cl_vox);
+                                let pcid = all_clusters.len();
+                                all_clusters.push(TempCluster {
+                                    tris: Vec::new(),
+                                    voxels: cl_vox,
+                                    extra_voxels: Vec::new(),
+                                    voxel_size,
+                                    bounds_sphere: vsph,
+                                    lod_sphere: parent_sphere,
+                                    box_center: vbc,
+                                    box_extent: vbe,
+                                    cluster_error: new_err,
+                                    parent_error: f32::INFINITY,
+                                    group_idx: u32::MAX,
+                                    flags: MESHLET_FLAG_VOXEL_BRICKS,
+                                    voxel_bricks_range: Some((b_off, b_cnt, c_off, c_cnt)),
+                                    bone_influences: v_bones,
+                                    bone_mask: v_bmask,
+                                    child_group_idx: Some(group_idx),
+                                });
+                                next_level_cluster_ids.push(pcid);
+                                voxel_cluster_count += 1;
+                            }
+                            // Retain discarded ray samples once per group for the next reduction.
+                            all_clusters[parent_start].extra_voxels = extra_vox;
+                            parent_err = new_err;
                         }
-                        let parent_start = all_clusters.len();
-                        for (b_off, b_cnt, c_off, c_cnt, cl_vox, vsph, vbc, vbe) in v_parts {
-                            let (v_bones, v_bmask) = compute_voxel_cluster_bone_influences(&cl_vox);
-                            let pcid = all_clusters.len();
-                            all_clusters.push(TempCluster {
-                                tris: Vec::new(),
-                                voxels: cl_vox,
-                                extra_voxels: Vec::new(),
-                                voxel_size,
-                                bounds_sphere: vsph,
-                                lod_sphere: parent_sphere,
-                                box_center: vbc,
-                                box_extent: vbe,
-                                cluster_error: new_err,
-                                parent_error: f32::INFINITY,
-                                group_idx: u32::MAX,
-                                flags: MESHLET_FLAG_VOXEL_BRICKS,
-                                voxel_bricks_range: Some((b_off, b_cnt, c_off, c_cnt)),
-                                bone_influences: v_bones,
-                                bone_mask: v_bmask,
-                                child_group_idx: Some(group_idx),
-                            });
-                            next_level_cluster_ids.push(pcid);
-                            voxel_cluster_count += 1;
-                        }
-                        // Retain discarded ray samples once per group for the next reduction.
-                        all_clusters[parent_start].extra_voxels = extra_vox;
-                        parent_err = new_err;
                     }
                 }
             }
-
+            if !is_root_level && !parent_err.is_finite() {
+                cuts.retained = cuts.retained.saturating_add(1);
+            }
             let first_cl = g_cids[0] as u32;
             for &cid in g_cids {
                 all_clusters[cid].group_idx = group_idx;
@@ -2570,6 +2515,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
     let (bvh_nodes, bvh_depth) = build_bvh8(&all_groups, &group_boxes, &group_lod_levels);
 
     Some(BakedClusterDag {
+        cuts,
         bvh_nodes,
         bvh_depth,
         groups: all_groups,

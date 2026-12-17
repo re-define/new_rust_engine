@@ -1,5 +1,5 @@
 //! Area and orientation moments shared by the triangle, voxel and HLOD cuts.
-use super::{DagVoxel, MeshAsset, Projection};
+use super::{DagVoxel, MeshAsset, Projection, projection::Difference};
 use crate::{BakeSurface, appearance::Sample};
 use glam::{Vec2, Vec3};
 
@@ -65,11 +65,14 @@ impl Moments {
         }
         out
     }
-    pub fn compare(self, other: Self, priority: f32, voxel: bool) -> CutError {
+    pub fn compare(self, other: Self, priority: f32, projection: Option<Difference>) -> CutError {
         let inv = 1. / self.area.max(1e-12);
         let rhs = 1. / other.area.max(1e-12);
         let delta = |a: Vec3, b: Vec3| (a * inv - b * rhs).length();
-        let area = (self.area - other.area).abs() / self.area.max(other.area).max(1e-12);
+        let area = projection.map_or_else(
+            || (self.area - other.area).abs() / self.area.max(other.area).max(1e-12),
+            |d| d.area,
+        );
         let normal = 0.5 * delta(self.normal, other.normal)
             + 0.25 * delta(self.diagonal, other.diagonal)
             + 0.5 * delta(self.off_diagonal, other.off_diagonal);
@@ -77,17 +80,17 @@ impl Moments {
             .response
             .scaled(inv)
             .difference(&other.response.scaled(rhs));
-        let energy = if voxel {
-            0.
+        // Unfolded area is meaningful only for two triangle surfaces.
+        // Cubes and triangles are compared at equal projected footprint.
+        let (shape, energy) = if let Some(d) = projection {
+            (0.5 * d.area, d.energy)
         } else {
             let a = self.response.emission;
             let b = other.response.emission;
-            (a - b).length() / (self.area + other.area + a.length() + b.length()).max(1e-12)
-        };
-        let shape = if voxel {
-            0.
-        } else {
-            area + 0.5 * delta(self.projected, other.projected)
+            (
+                area + 0.5 * delta(self.projected, other.projected),
+                (a - b).length() / (self.area + other.area + a.length() + b.length()).max(1e-12),
+            )
         };
         let cost = (0.3 + 0.7 * priority) * (shape + 0.75 * normal + albedo + energy);
         CutError {
@@ -117,6 +120,102 @@ impl CutError {
     }
 }
 
+/// One reference per group. The source and both candidates share the
+/// exact projection frame, even when the voxelizer chooses a large cell.
+#[derive(Clone, Copy)]
+pub(super) struct Frame {
+    pub bounds: ([f32; 3], [f32; 3]),
+    pub scale: f32,
+}
+struct Cut {
+    moments: Moments,
+    projection: Projection,
+}
+impl Frame {
+    fn triangles(self, mesh: &MeshAsset, surface: Option<&BakeSurface>, tris: &[[u32; 3]]) -> Cut {
+        Cut {
+            moments: Moments::triangles(mesh, surface, tris),
+            projection: Projection::new(self.bounds, self.scale).triangles(mesh, surface, tris),
+        }
+    }
+    fn cells<'a>(
+        self,
+        cells: impl Iterator<Item = &'a DagVoxel> + Clone,
+        surface: Option<&BakeSurface>,
+    ) -> Cut {
+        Cut {
+            moments: Moments::cells(cells.clone()),
+            projection: Projection::new(self.bounds, self.scale).cells(cells, surface),
+        }
+    }
+}
+
+pub(super) struct Reference {
+    frame: Frame,
+    source: Cut,
+    priority: f32,
+}
+impl Reference {
+    pub fn triangles(
+        frame: Frame,
+        mesh: &MeshAsset,
+        surface: Option<&BakeSurface>,
+        tris: &[[u32; 3]],
+    ) -> Self {
+        Self {
+            frame,
+            source: frame.triangles(mesh, surface, tris),
+            priority: surface.map_or(0., BakeSurface::sensitivity),
+        }
+    }
+    pub fn cells<'a>(
+        frame: Frame,
+        cells: impl Iterator<Item = &'a DagVoxel> + Clone,
+        surface: Option<&BakeSurface>,
+    ) -> Self {
+        Self {
+            frame,
+            source: frame.cells(cells, surface),
+            priority: surface.map_or(0., BakeSurface::sensitivity),
+        }
+    }
+    pub fn triangle_loss(
+        &self,
+        mesh: &MeshAsset,
+        surface: Option<&BakeSurface>,
+        tris: &[[u32; 3]],
+    ) -> (CutError, f32) {
+        let other = self.frame.triangles(mesh, surface, tris);
+        let d = self.source.projection.difference(&other.projection);
+        let diff = self
+            .source
+            .moments
+            .compare(other.moments, self.priority, None);
+        let loss =
+            self.frame.scale * diff.cost + d.loss(self.frame.scale) * (0.35 + 0.65 * self.priority);
+        (diff, loss)
+    }
+    pub fn voxel_loss<'a>(
+        &self,
+        cells: impl Iterator<Item = &'a DagVoxel> + Clone,
+        surface: Option<&BakeSurface>,
+    ) -> Result<f32, f32> {
+        let other = self.frame.cells(cells, surface);
+        let d = self.source.projection.difference(&other.projection);
+        let diff = self
+            .source
+            .moments
+            .compare(other.moments, self.priority, Some(d));
+        // A cut that erases most of the silhouette or luminous response
+        // is unusable even if no legal edge collapses remain.
+        if d.area > 0.8 || d.energy > 0.2 || other.moments.area <= 0. {
+            // At fixed cell count, projected area scales as pitch squared.
+            return Err(d.area_ratio.sqrt());
+        }
+        Ok(self.frame.scale * diff.cost + 0.5 * d.outline.min(self.frame.scale))
+    }
+}
+
 pub(super) fn triangle_loss(
     mesh: &MeshAsset,
     surface: Option<&BakeSurface>,
@@ -125,18 +224,8 @@ pub(super) fn triangle_loss(
     bounds: ([f32; 3], [f32; 3]),
     scale: f32,
 ) -> (CutError, f32) {
-    let priority = surface.map_or(0., BakeSurface::sensitivity);
-    let diff = Moments::triangles(mesh, surface, before).compare(
-        Moments::triangles(mesh, surface, after),
-        priority,
-        false,
-    );
-    let project = || Projection::new(bounds, scale);
-    let outline = project()
-        .triangles(mesh, before)
-        .error(&project().triangles(mesh, after), scale);
-    let loss = scale * diff.cost + outline * (0.35 + 0.65 * priority);
-    (diff, loss)
+    Reference::triangles(Frame { bounds, scale }, mesh, surface, before)
+        .triangle_loss(mesh, surface, after)
 }
 
 #[cfg(test)]
@@ -176,9 +265,10 @@ mod tests {
         let bounds = (mesh.bounds_center, [mesh.bounds_radius; 3]);
         let project = || Projection::new(bounds, 0.);
         let footprint = project()
-            .triangles(&mesh, &faces)
-            .error(&project().triangles(&mesh, &cut), 1.);
-        let diff = origin.compare(reduced, 1., false);
+            .triangles(&mesh, surface, &faces)
+            .difference(&project().triangles(&mesh, surface, &cut))
+            .loss(1.);
+        let diff = origin.compare(reduced, 1., None);
         let ratio = reduced.response.emission.x / origin.response.emission.x;
         println!(
             "emitting sphere {} -> {} tris, area {:.6} -> {:.6}, red flux ratio {ratio:.6}, normal error {:.6}, projected error {footprint:.6}, switch bound {bound:.6}",
@@ -191,7 +281,7 @@ mod tests {
         assert!(diff.acceptable(1.));
         assert!((ratio - 1.).abs() < 0.02 && footprint < 0.03);
         let missing = Moments::triangles(&mesh, surface, &faces[..faces.len() / 2]);
-        assert!(!origin.compare(missing, 1., false).acceptable(1.));
+        assert!(!origin.compare(missing, 1., None).acceptable(1.));
     }
 
     #[test]
@@ -210,14 +300,14 @@ mod tests {
         mesh.uvs.fill([1., 0.5]);
         let sample = |m: &MeshAsset| Moments::triangles(m, m.bake_surface.as_deref(), &[[0, 1, 2]]);
         let leaf = sample(&mesh);
-        assert_eq!(leaf.compare(leaf, 1., false).cost, 0.);
+        assert_eq!(leaf.compare(leaf, 1., None).cost, 0.);
         mesh.uvs.fill([1., 0.]);
         let bark = sample(&mesh);
-        let changed = leaf.compare(bark, 1., false);
+        let changed = leaf.compare(bark, 1., None);
         assert!(changed.albedo > 0.2 && changed.area == 0. && !changed.acceptable(1.));
         mesh.normals.fill([0., 1., 0.]);
         let n = sample(&mesh);
         mesh.normals.fill([1., 0., 0.]);
-        assert!(n.compare(sample(&mesh), 1., false).normal > 0.5);
+        assert!(n.compare(sample(&mesh), 1., None).normal > 0.5);
     }
 }

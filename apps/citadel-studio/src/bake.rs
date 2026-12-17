@@ -167,7 +167,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
     reports.sort_unstable();
     let index = baked_dir.join("mesh_costs.csv");
     let mut table = String::from(
-        "mesh,archive,triangles,lod_levels,bvh_depth,root_clusters,stored_clusters,voxel_clusters,root_pages,stream_pages,file_bytes\n",
+        "mesh,archive,triangles,lod_levels,bvh_depth,root_clusters,stored_clusters,voxel_clusters,root_pages,stream_pages,file_bytes,triangle_parents,voxel_parents,voxel_rejections,retained_cuts\n",
     );
     for row in reports {
         writeln!(&mut table, "{row}")?;
@@ -257,14 +257,18 @@ fn bake_mesh(mesh: &MeshAsset, voxels: bool, dir: &Path) -> Result<MeshCost> {
         .map(|g| u64::from(unpack_group_count_and_page(g.count_and_page).0))
         .sum();
     let row = format!(
-        "\"{}\",{name},{},{},{},{root_clusters},{},{},{roots},{streams},{}",
+        "\"{}\",{name},{},{},{},{root_clusters},{},{},{roots},{streams},{},{},{},{},{}",
         mesh.name.replace('"', "\"\""),
         mesh.indices.len() / 3,
         dag.lod_level_count,
         dag.bvh_depth,
         dag.total_meshlets,
         dag.voxel_cluster_count,
-        file.metadata()?.len()
+        file.metadata()?.len(),
+        dag.cuts.triangles,
+        dag.cuts.voxels,
+        dag.cuts.voxel_rejections,
+        dag.cuts.retained
     );
     Ok(MeshCost {
         hit,
