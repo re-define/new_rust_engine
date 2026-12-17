@@ -1,56 +1,33 @@
-# scene-highpass · 石路、松林、巡路角色与关节验证
+# scene-highpass · 沿山路复查流送、角色与关节的协作
 
-> 历史记录。旧场景和配套资源保存在版本 `15b50f0`。涉及旧场景的命令需在对应版本运行，具体测量以各实验注明的版本为准。当前场景与复现步骤见 [Afterlight · 潮汐港](../afterlight.md)。
+[当前模块索引](../modules.md) · [当前场景 Afterlight](../modules/scene-afterlight.md) · [历史包清单](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/Cargo.toml)
 
-[运行手册索引](../modules.md) · 包清单（`15b50f0:scenes/highpass/Cargo.toml`） · [系统图](../system-graphs.md) · [双 ECS 验证](../dual-ecs-benchmark.md)
+> 本文记录 [`15b50f0`](https://github.com/re-define/new_rust_engine/tree/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass) 的实现。这个包已从当前工作区移除。下文源码链接固定在该版本，实验结果以各报告标注的版本为准。
 
-## 输入与输出
+Highpass 把几种容易混淆的问题放在同一条巡游路线上。走过石栏时看角色能不能越障，穿过拱门时看镜头和几何是否连续，转向吊灯时看刚体、外观与灯光能否各自更新。阅读旧版性能报告前，先分清这些对象的来源。
 
-清单（`15b50f0:scenes/highpass/scene.json`） 定义 32 秒相机路径、默认 36 名角色和 32 米分区。构建器接收资源目录和人数，向 World 注册 240 个分区源，返回日夜控制器。巡逻路线、翻越逻辑和吊灯属于本场景，树木及角色装配复用 [scene-shared](scene-shared.md)。
+## 一条山路，几种生命周期
 
-## 执行顺序
+[历史清单](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/scene.json) 给出巡游镜头和分区策略。[地形构建](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/src/landscape.rs#L10) 将道路、松林、岩石、拱门和货箱放进空间目录。道路要提供可查询的支撑，静态装饰则可以交给独立的渲染表示树。[树木装配](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/shared/src/landscape.rs#L131) 以相同的树脚放置树干和树冠，保留风动与簇级细节能力。
 
-1. `landscape::build` 读取松树、拱门、岩石、glTF 货箱和地表贴图。路面碰撞按 32 米实体格管理。树干、树冠、岩石和无交互货箱可进入独立的 40 / 80 / 160 米渲染树。可见性范围向前扩展，地平线基础半径从 244 米随高度增加，到 Y 为 96 米时为 459 米，前方最远受 480 米上限约束。
-2. `traffic::build` 绑定 Kimodo 动作库和 21 关节骨架。六列角色各自保存前进方向和下次起跳意图。根实体挂运动学胶囊，其余三件外观通过 `AgentPart` 与根共享生命周期，并用 `SkinComponent::pose_source` 明确读取根实体的蒙皮切片。
-3. 三道障碍位于 Z 等于 −3、6 和 17 米处，分别触发单跳、二段跳和翻越请求。首名角色绑定一对手臂碰撞体，其中一个由动画跟随，另一个通过关节驱动并按 0.32 权重混入姿态。
-4. 两盏吊灯由固定锚点与动态球关节连接。用 `insert_bundle` 一次挂载 `JointLink` 和 `Beacon`。默认 `PreSimulation` 阶段中 `BeaconPhase` 写相位，`BeaconLight` 和 `BeaconTint` 共享读取相位，分别写 `LightComponent` 和 `TintComponent`。自由滚动的球提供真实接触，碰撞冲量进入动画反馈。
+石栏尤其适合检查错位。[隐藏碰撞体与石材外观](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/src/landscape.rs#L198) 用完整盒子描述阻挡范围，墙面和顶盖由不同高度的网格表示，避免重叠表面竞争同一深度。角色能站上石栏，只能说明支撑查询命中。要确认外观完整，还得检查对应实例、几何页和可见性。
 
-## 场景图
+## 从一次起跳追到着陆
 
-`SceneClock` 在调用帧入口前发布天体资源。`Daylight` 读取天体和灯光标记，`PendulumCables` 读取吊灯与挂点位置。这两个命名任务可以同批运行，在 `PreSimulation` 前提交命令。四个类型化任务包括 `RotationMotor` 和三个信标任务。可用 `--system-graphs target/highpass-graphs` 查看引擎和场景系统的合并结果。
+[Patrol::update](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/src/traffic.rs#L18) 让角色沿各自的列往返，根据偏离车道的距离做侧向修正。对前方障碍的判断使用有方向的剩余距离，因此返程也能正确触发。第一处按距离发出跳跃请求，第二处先记住还需要空中起跳，等角色确实起跳且经过一段时间再发第二次，第三处发出翻越请求。
 
-## 文件流送验证
+这里的触发区是作者布置的。移动模式、胶囊是否能通过、落地和动作相位仍由引擎处理。要学习由碰撞结果决定翻上平台还是翻过障碍物，可对照 [旧训练场](../traversal.md) 与 [当前 Mover](../modules/engine-mover.md)。角色数增加时，行为作业、骨骼求值、可见部件与射线几何都会变，不能把整帧差异全部算到动画上。
 
-用 `--scene highpass --cook-cells target/highpass-cooked` 导出 240 个来源。加载生成的目录时，清单中的分区替换构建器生成的同坐标内存蓝图，路线、骨架和灯光仍由 Highpass 负责。用 `--scene target/highpass-cooked --npcs 500 --benchmark 600` 观察 `Agent sets` 和 `World streaming`。当前样本见[引擎实测](../engineering-review.md)，历史版本见[双 ECS 对照](../dual-ecs-benchmark.md)和[压力测试](../highpass-p45.md)。
+## 为什么吊索不会把灯拉两次
 
-## 按系统拆解回归
+[吊灯与关节](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/src/lib.rs#L67) 分开创建固定锚点、动态灯体和可见吊索。关节连接锚点和灯体，物理引擎求灯的位置。[PendulumCables](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/src/lib.rs#L142) 随后根据可读的灯体位置和固定点计算中点、朝向和长度，只写吊索的显示变换。若吊索也参与驱动灯体，同一个约束就会有两个来源。
 
-建议先用 `--npcs 1` 观察动作，再用 `--npcs 240` 验证压力。改变人群规模会同时增加行为、蒙皮部件和光追加速结构工作，不能把帧率差都归给 UAF。
+信标还有另一条只涉及组件的路径。[相位更新](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/src/lib.rs#L63) 推进相位，[光强和外观](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/src/lib.rs#L165) 分别读取它，写入光源强度和颜色覆盖。两名消费者都需要相位写入完成，彼此不必因为使用同一个只读相位而排队。可结合 [系统图](../system-graphs.md) 理解读写依赖。
 
-| 位置 | 场景负责的输入 | 需要核对的引擎输出 |
-| --- | --- | --- |
-| 障碍前 | traffic.rs（`15b50f0:scenes/highpass/src/traffic.rs`）给出起跳或翻越意图 | `NpcMover` 的模式、起跳次数、支撑状态，随后检查 UAF 的片段与相位 |
-| 吊灯和手臂 | 局部关节锚、驱动参数、混合权重 | 物理关节数、显示姿态与骨骼切片。吊索由 `PendulumCables` 更新 |
-| 信标 | `BeaconPhase` 推进相位，`BeaconLight` 与 `BeaconTint` 消费结果 | 导出图中两个消费者应位于相位写入之后。观察灯光与表面是否同步 |
-| 拱门 | 独立网格和碰撞代理 | 先核对源几何、简化边和驻留，再判断是否只在某个阴影路径缺失 |
+## 如何读旧版验证
 
-[highpass_streaming_round_trip](../../apps/citadel-studio/src/capture/tests.rs) 覆盖往返过程的移动、接触、关节与跨区。当前本机样本记录到 3 个关节、144 次迁移。场景脚本或路线发生变化后，先复核测试断言代表的行为，再比较计数。
+- [拱门镜头](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/highpass/src/lib.rs#L190) 检查插值后的相机样本能否穿过开口。只验关键帧会漏掉两点之间的越界。此测试没有验证三角形是否缺失。
+- [往返测试](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/apps/citadel-studio/src/capture/tests.rs#L176) 检查查询视图、动作通知和关节等状态。应将装卸造成的重建与角色休眠后恢复分开判断。
+- [时钟测试](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/apps/citadel-studio/src/capture/tests.rs#L957) 覆盖暂停、离线推进与单步。复核求解延迟时同时记下游戏帧和消费的模拟批次。
 
-## 调用关系与源码
-
-| 方向 | 工作区包 |
-| --- | --- |
-| 直接依赖 | [engine-assets](../modules/engine-assets.md)、[engine-core](../modules/engine-core.md)、[engine-mover](../modules/engine-mover.md)、[engine-physics](../modules/engine-physics.md)、[engine-procgen](../modules/engine-procgen.md)、[engine-render-core](../modules/engine-render-core.md)、[engine-runtime](../modules/engine-runtime.md)、[engine-world](../modules/engine-world.md)、[scene-shared](scene-shared.md) |
-| 上层使用者 | [citadel-studio](../modules/citadel-studio.md) |
-
-lib.rs（`15b50f0:scenes/highpass/src/lib.rs`） · landscape.rs（`15b50f0:scenes/highpass/src/landscape.rs`） · traffic.rs（`15b50f0:scenes/highpass/src/traffic.rs`） · mannequin.rs（`15b50f0:scenes/shared/src/mannequin.rs`） · random.rs（`15b50f0:scenes/shared/src/random.rs`）
-
-## 排查和验证
-
-石栏使用独立的隐藏箱体，石墙与顶盖在不同高度结束以避免共面。实体格和渲染树各有自己的生命周期。默认场景打包后有 24 个实体格和 7,295 行纯视觉放置。角色沿预设路线运动。具体活动半径、聚合规则和高低机位对照见[流送](../streaming.md)与[实测](../partition-validation.md)。
-
-运行 `cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored --nocapture`。检查首名角色动作、三处约束、移除角色后的清理以及跨区返回，详见[实测数据](../highpass.md)。
-
-```powershell
-cargo test --locked -p citadel-studio highpass_streaming_round_trip -- --ignored --nocapture
-```
+完整历史条件和结果分别见 [场景说明](../highpass.md)、[早期 World 重构](../highpass-p03.md)、[调度与存储改动](../highpass-p45.md) 和 [双 ECS 对照](../dual-ecs-benchmark.md)。当前场景的入口和工作负载已经变化。要比较两次实现，先固定同一版资产和路线，再选择可比的运行条件。
