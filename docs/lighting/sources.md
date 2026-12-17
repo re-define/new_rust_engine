@@ -6,7 +6,7 @@
 
 本手册按两份确定的源码对照。项目链接指向仓库内对应的实现，虚幻链接固定在所读提交，便于检查分支条件。
 
-* 本项目以 [`186e1e7`](https://github.com/re-define/new_rust_engine/tree/186e1e7cf82b4d96f5ae9184153121fb30c95ccc) 的渲染实现为基准。后续仅重写说明并加入引擎实拍图。
+* 本项目的光照实现以 `e5673cc` 为基准。门口四张光路分解图保留自 `186e1e7`，用于辨认光的来源。当前版本的地砖、灯笼与子像素覆盖实验见[三模块对照报告](../geometry-material-texture.md)及[复现与定位](validation.md)。
 * 虚幻取本地 `UnrealEngine-ue6-main` 的 [`8c55061`](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Build/Build.version)，`Build.version` 标识为 6.0.0、UE6。比较的是这个开发分支快照。没有在虚幻里运行同一个关卡，也未比较两套引擎的帧率。
 * Epic 仓库需要相应源码权限。链接不可用时，可在自己的授权检出中按文件名和提交定位。下列索引只列入口与用途。C++ 看系统何时执行，配置文件看质量档覆写，着色器看每个样本实际做了什么。
 
@@ -139,6 +139,13 @@ git -C $ue show "${rev}:Engine/Source/Runtime/Renderer/Private/Lumen/LumenScreen
 * `LumenWorldCacheDirectLighting.usf`　[读取世界灯、能量阈值与方向灯参选](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenWorldCacheDirectLighting.usf#L47-L77) · [采样发光面后按需要查询阴影](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenWorldCacheDirectLighting.usf#L79-L109)
 * `LumenPTLightSampler.ush`　[平滑衰减、对数目标、候选概率修正](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/LumenPT/LumenPTLightSampler.ush#L85-L112) · [随机起点与按步长遍历局部光](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/LumenPT/LumenPTLightSampler.ush#L122-L159)
 
+### H5
+
+**屏幕射线从哪些深度层取证**　回到[间接光入口](hit-lighting.md)
+
+* `LumenScreenTracing.ush`　[法线偏移、最近深度与不确定命中](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenScreenTracing.ush#L14-L69)
+* `HZBTracing.ush`　[裁视口与跨越第一个像素](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/HZBTracing.ush#L34-L118) · [分层步进、全分辨率确认、继续追踪的起点](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/HZBTracing.ush#L119-L244)
+
 ### W1
 
 **World Cache 的项目条件和命中回退**　回到[表面缓存](world-cache.md)
@@ -182,6 +189,21 @@ git -C $ue show "${rev}:Engine/Source/Runtime/Renderer/Private/Lumen/LumenScreen
 * `LumenRadianceCacheInterpolation.ush`　[球面视差校正与方向采样](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenRadianceCacheInterpolation.ush#L375-L416) · [角点插值、预曝光及天空合成](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenRadianceCacheInterpolation.ush#L440-L508)
 
 ## 屏幕探针与积分
+
+### R3
+
+**辐照度场的布局、可见性和读回**　回到[方向缓存](radiance-cache.md)
+
+* `LumenIrradianceFieldGather.cpp`　[场的级数、范围、图集尺寸与偏移](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Runtime/Renderer/Private/Lumen/LumenIrradianceFieldGather.cpp#L25-L102) · [插值降采样、布点反馈与标记](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Runtime/Renderer/Private/Lumen/LumenIrradianceFieldGather.cpp#L119-L158)
+* `LumenIrradianceFieldGather.usf`　[标记需求和逐点插值](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenIrradianceFieldGather.usf#L33-L149)
+* `LumenRadianceCache.usf`　[从投影邻域推算探针偏移](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenRadianceCache.usf#L134-L228) · [余弦积分与边界](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenRadianceCache.usf#L1008-L1098) · [遮挡矩与正反面有效性](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenRadianceCache.usf#L1153-L1308)
+* `LumenIrradianceFieldInterpolation.ush`　[从距离矩到方向权重](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenIrradianceFieldInterpolation.ush#L76-L155) · [接收点偏移与取样](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenIrradianceFieldInterpolation.ush#L382-L456)
+
+### R4
+
+**空间探针滤波**　回到[方向缓存](radiance-cache.md)
+
+* `LumenRadianceCache.usf`　[邻居的视角和双向遮挡检验](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Lumen/LumenRadianceCache.usf#L853-L980)
 
 ### P1
 
