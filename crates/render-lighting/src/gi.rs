@@ -99,15 +99,14 @@ pub(crate) fn diffuse_guide(
 fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackboard) -> Result<()> {
     let t = &env.gpu_scene.targets;
     let tiles = t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING);
-    let count = tiles + tiles.div_ceil(2);
+    let count = tiles + tiles / 2;
     anyhow::ensure!(
         count <= 1 << 23,
         "screen probe index exceeds packed ray format"
     );
     let slots = u64::from(count);
-    // Two optional indices per tile. Reprojection reads the previous
-    // directory, never the newly ranked assignment of that pool.
-    let directory = u64::from(tiles) * 8;
+    // One contiguous span per tile and a single adaptive allocation head.
+    let directory = u64::from(tiles) * 8 + 4;
     let samples =
         env.compute_buffer(rdg, "GiProbes", slots * lighting_stride::PROBE + directory)?;
     let brdf = env.compute_buffer(rdg, "GiBrdf", slots * lighting_stride::PROBE_SH)?;
@@ -127,8 +126,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
         ["GiPixelsA", "GiPixelsB"],
         16,
     )?;
-    // Candidate storage retires before filtering. At most the bottom-right
-    // 8x8 block can have odd area, including partially populated viewports.
+    // Eight adaptive candidates per tile retire before directional filtering.
     let scratch = env.compute_buffer(rdg, "GiScratch", bytes)?;
     let jobs = slots * u64::from(RAYS);
     let work = env.compute_queue(rdg, "GiRayQueue", 16 + jobs * 4)?;
@@ -218,6 +216,9 @@ impl RenderSystem for Gi12 {
             t.height.div_ceil(PROBE_SPACING * 8),
             1,
         ];
+        // Mark and spawn process eight uniform tiles per 64-lane group.
+        let tile_count = t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING);
+        let adaptive = dispatch_groups(tile_count.div_ceil(8));
         let mut pc = GiPush {
             camera: fb.camera_buf.device_address,
             vis: t.vis64_buf.device_address,
@@ -243,8 +244,10 @@ impl RenderSystem for Gi12 {
         let mut buffers = vec![];
         let ray_query = matches!(self, Trace | Bounce) && pc.tlas != 0;
         if matches!(self, Place | Mark | ProjectBrdf | Trace | Bounce | Resolve) {
+            if !matches!(self, Place | Mark) {
+                images.push(Image::all(bb.motion_vectors, Usage::ShaderSampledRead));
+            }
             images.extend([
-                Image::all(bb.motion_vectors, Usage::ShaderSampledRead),
                 Image::all(bb.gbuf_normal, Usage::ShaderSampledRead),
                 Image::all(bb.gbuf_albedo, Usage::ShaderSampledRead),
             ]);
@@ -295,19 +298,11 @@ impl RenderSystem for Gi12 {
             }
             Mark => {
                 buffers.extend([(probes.id, Read), (scratch.id, Write)]);
-                (
-                    "GiMarkAdaptive",
-                    pipes.gi_mark,
-                    Groups([
-                        t.width.div_ceil(PROBE_SPACING * 2),
-                        t.height.div_ceil(PROBE_SPACING * 2),
-                        1,
-                    ]),
-                )
+                ("GiMarkAdaptive", pipes.gi_mark, Groups(adaptive))
             }
             Spawn => {
                 buffers.extend([(scratch.id, Read), (probes.id, Both)]);
-                ("GiSpawnAdaptive", pipes.gi_spawn, Groups(tiles))
+                ("GiSpawnAdaptive", pipes.gi_spawn, Groups(adaptive))
             }
             ProjectBrdf => {
                 pc.ray_lights = brdf.address;

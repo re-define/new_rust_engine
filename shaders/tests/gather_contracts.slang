@@ -57,6 +57,15 @@ void gatherContracts(uint* r) {
         abs(gatherDepthTolerance(10,0,false,0.5)-10*base)<1.e-5;
     r[8]=gatherDepthTolerance(10,1,false,0.1)<base && gatherDepthTolerance(10,1,false,0.9)>base;
     r[9]=!movingPath(0.12,0.12,1) && movingPath(0.03,0,1) && !movingPath(0.03,0,10);
+    uint4 a=encodeGatherPixel(float3(3,1,5),10,2048,old,false,11);
+    uint4 b=encodeGatherPixel(float3(2,1,3),10.25,2048,young,false,11);
+    uint4 c=encodeGatherPixel(float3(1,1,4),10,2048,old,true,11);
+    uint4 d=encodeGatherPixel(float3(0,1,5),10,2048,old,false,12);
+    r[10]=gatherSurfaceTap(a,2048,false,10,0.1,11) && !gatherSurfaceTap(a,2047,false,10,0.1,11);
+    r[11]=!gatherSurfaceTap(b,2048,false,10,0.1,11) && gatherSurfaceTap(b,2048,false,10,0.3,11);
+    r[12]=!gatherSurfaceTap(c,2048,false,10,0.1,11) && gatherSurfaceTap(c,2048,true,10,0.1,11);
+    r[13]=!gatherSurfaceTap(d,2048,false,10,0.1,11) && all(encodeGatherPixel(2,0,1,old,true,1)==0);
+    r[14]=unpackPair(a.y).x==5 && unpackGatherState(a.y>>16).frames==10;
 }
 
 // A sparse table with three rows and one previous pose. The extra index

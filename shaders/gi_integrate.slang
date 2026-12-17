@@ -15,7 +15,7 @@ void cs_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint index=linearGroup(group);
     if(index>=probeCapacity(grid))return;
     Probe* probes=(Probe*)pc.probes;
-    if(probes[index].normal.w<=0)return;
+    if(probes[index].depth<=0)return;
     DirectionBin bin=directionTiles(pc.historySrc)[index].bins[lane];
     float area=binArea(bin);
     float d=hitDistance(bin);
@@ -32,7 +32,7 @@ void cs_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     }
     if(lane==0) {
         float3 a=totals[0];
-        probes[index].radiance.yz=float2(a.y/max(a.x,1.),a.z/PROBE_RAYS);
+        probes[index].guide=float2(a.y/max(a.x,1.),a.z/PROBE_RAYS);
     }
     DirectionMoments m=momentTile[0];
     float3 irradiance=m.diffuse(irradianceAxis(lane));

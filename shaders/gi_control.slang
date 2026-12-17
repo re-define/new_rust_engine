@@ -40,4 +40,20 @@ float gatherDepthTolerance(float expectedZ,float noV,bool foliage,float jitter) 
 bool movingPath(float probeSpeed,float hitSpeed,float probeDepth) {
     return abs(probeSpeed-hitSpeed)>0.005*max(probeDepth,1.0);
 }
+
+// 16 bytes per pixel. RGB16F, the eight-bit gather state, linear depth,
+// surface signature, backface class and structural lighting revision.
+// The surface signature disambiguates overlapping geometry at similar Z.
+uint4 encodeGatherPixel(float3 rgb,float depth,float tag,GatherState state,bool foliage,uint lights) {
+    uint surface=packGuide(depth,tag,1);
+    if(surface==0 || any(!isfinite(rgb)))return 0;
+    float3 safe=clamp(rgb,0,65504);
+    uint blue=packPair(float2(safe.z,0));
+    return uint4(packPair(safe.xy),blue|(packGatherState(state)<<16),
+                 surface|(uint(foliage)<<28),lights);
+}
+bool gatherSurfaceTap(uint4 tap,uint tag,bool foliage,float z,float threshold,uint lights) {
+    return (tap.z>>27)==(1u+2u*uint(foliage)) && (((tap.z>>16)&2047u)+1u)==tag &&
+        tap.w==lights && abs(unpackPair(tap.z).x-z)<threshold;
+}
 #endif

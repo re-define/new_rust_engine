@@ -42,9 +42,9 @@ bool rcReceiver(GpuCamera cam,uint index,out RcRegion region,out float3 directio
     float3 position;
     if(pc.probes!=0) {
         Probe p=((Probe*)pc.probes)[index];
-        if(p.normal.w<=0)return false;
-        position=p.position.xyz;
-        direction=p.normal.xyz;
+        if(p.depth<=0)return false;
+        position=p.position;
+        direction=p.normal;
     } else {
         uint2 size=cam.screen_and_counts.xy;
         uint stride=probeGrid(size).x;

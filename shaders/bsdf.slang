@@ -1,11 +1,15 @@
-// Material identity is written only for valid surfaces. Never fetch it on sky.
-// A 10-bit pool index leaves two 11-bit octahedral coordinates for the tangent.
+float3 leafTransmissionTint(float3 albedo) {
+    return saturate(albedo*1.4+0.10);
+}
+
 struct Lobes {
     float3 t;
     float f0, coat, coatRough, aniso;
     float transmission, subsurface;
     bool thin;
 };
+// Material identity is written only for valid surfaces. Never fetch it on sky.
+// A 10-bit pool index leaves two 11-bit octahedral coordinates for the tangent.
 uint surfaceKey(GpuCamera cam,uint2 px) {
     return ((uint*)cam.surface_bda)[px.x+px.y*cam.screen_and_counts.x];
 }

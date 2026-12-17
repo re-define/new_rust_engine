@@ -49,14 +49,14 @@ GatherRay loadRay(GpuCamera cam,uint index,bool continuation) {
         float2 phase=probePhase(cam,p,job.x,grid,pc.noise);
         ray.output=index;
         ray.direction=probeRay(job.y,job.z,phase);
-        ray.point=p.position.xyz;
-        ray.depth=p.normal.w;
+        ray.point=p.position;
+        ray.depth=p.depth;
         ray.speed=probeSpeed(p);
-        ray.skipScreen=foliageProbe(p) && dot(ray.direction,p.normal.xyz)<0;
-        ray.origin=offsetSurface(ray.point,p.normal.xyz,ray.skipScreen?ray.direction:p.normal.xyz);
+        ray.skipScreen=foliageProbe(p) && dot(ray.direction,p.normal)<0;
+        ray.origin=offsetSurface(ray.point,p.normal,ray.skipScreen?ray.direction:p.normal);
         ray.area=cellArea(job.z);
         ray.weight=1;
-        ray.hasFar=(asuint(p.radiance.y)>>31)!=0;
+        ray.hasFar=(p.flagsAndSpeed&PROBE_HAS_FAR)!=0;
     }
     return ray;
 }

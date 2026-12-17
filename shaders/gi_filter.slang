@@ -11,12 +11,12 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint index=linearGroup(group);
     if(index>=probeCapacity(grid))return;
     Probe p=((Probe*)pc.probes)[index];
-    if(p.normal.w<=0)return;
+    if(p.depth<=0)return;
     DirectionTile* dst=directionTiles(pc.historyDst);
     if(lane==0)movingQuarters=0;
     [unroll]for(uint j=0;j<4;j++)directionSamples[lane+j*PROBE_RAYS]=0;
     GroupMemoryBarrierWithGroupSync();
-    uint slot=(asuint(p.radiance.y)&0x7fffffffu)+lane;
+    uint slot=p.firstRay+lane;
     uint3 job=decodeJob(((uint*)pc.work)[4+slot]);
     uint child=job.z==0?0:job.z-1;
     uint2 hit=((uint2*)pc.rayLights)[slot];
@@ -27,10 +27,10 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
 
     uint64_t fb=viewFeedback(cam);
     if(lane==0) {
-        bool young=(asuint(p.radiance.z)&PROBE_YOUNG)!=0;
+        bool young=(p.flagsAndSpeed&PROBE_YOUNG)!=0;
         bool moving=movingQuarters>0.01*(4*PROBE_RAYS);
         uint flags=1u|(moving?PROBE_MOVING:0u)|(young?PROBE_DISOCCLUDED:0u);
-        dst[index].guide=uint4(flags,asuint(p.position.xyz));
+        dst[index].guide=uint4(flags,asuint(p.position));
         accumulateCounter(fb,FB_GI_DISOCCLUDED,uint(young));
     }
 
@@ -70,17 +70,18 @@ struct ProbeTap {
 groupshared ProbeTap neighbors[12];
 
 ProbeTap matchProbe(GpuCamera cam,uint lane,Probe center,uint2 grid) {
-    int2 coord=int2(seedPixel(center,cam.screen_and_counts.x)/PROBE_SPACING);
+    int2 offset=int2(seedPixel(center,cam.screen_and_counts.x))-int2(probeJitter(cam.screen_and_counts.w));
+    int2 coord=(offset+int(PROBE_SPACING/2))/int(PROBE_SPACING);
     int2 xy=coord+filterOffsets[lane];
     ProbeTap result=(ProbeTap)0;
     if(any(xy<0) || any(xy>=int2(grid)))return result;
     uint q=xy.x+xy.y*grid.x;
     Probe other=((Probe*)pc.probes)[q];
-    if(other.normal.w<=0)return result;
+    if(other.depth<=0)return result;
     result.index=q;
-    float relative=(center.normal.w-other.normal.w)/center.normal.w;
+    float relative=(center.depth-other.depth)/center.depth;
     result.weight=exp2(-1000*relative*relative);
-    result.delta=other.position.xyz-center.position.xyz;
+    result.delta=other.position-center.position;
     return result;
 }
 
@@ -96,7 +97,7 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     DirectionTile* dst=directionTiles(pc.historyDst);
     if(pc.phase==3 && index==0 && lane==0)
         stampSignal(cam,(uint*)pc.historyDst,traceMode(cam));
-    if(p.normal.w<=0) {
+    if(p.depth<=0) {
         if(lane==0)dst[index].guide=0;
         return;
     }

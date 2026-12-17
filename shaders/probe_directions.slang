@@ -21,11 +21,7 @@ struct DirectionTile {
 };
 static const uint PROBE_MOVING=1u<<28;
 static const uint PROBE_DISOCCLUDED=1u<<29;
-static const uint PROBE_FOLIAGE=1u<<8;
-static const uint PROBE_YOUNG=1u<<9;
-bool foliageProbe(Probe p) { return (asuint(p.radiance.z)&PROBE_FOLIAGE)!=0; }
-float probeSpeed(Probe p) { return unpackPair(asuint(p.radiance.z)).y; }
-
+float probeSpeed(Probe p) { return unpackPair(p.flagsAndSpeed).y; }
 DirectionTile* directionTiles(uint64_t data) {
     static_assert(sizeof(DirectionTile)==STRIDE_DIRECTION_TILE, "DirectionTile stride differs from host allocation");
     return (DirectionTile*)(data+16);
@@ -37,7 +33,7 @@ float2 probePhase(GpuCamera cam,Probe p,uint index,uint2 grid,uint noise) {
     uint2 px=seedPixel(p,cam.screen_and_counts.x);
     uint2 xy=px/PROBE_SPACING;
     if(index>=uniformCount(grid))xy+=uint2(13,19)+(px%PROBE_SPACING);
-    return blueSample(noise,xy,cam.screen_and_counts.w);
+    return blueSample(noise,xy,cam.screen_and_counts.w&7u);
 }
 float3 probeRay(uint cell,uint child,float2 phase) {
     if(child==0)return screenLayout.jitteredBase(cell,phase);

@@ -89,9 +89,9 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     if(index>=probeCapacity(grid))return;
     Probe* probes=(Probe*)pc.probes;
     Probe p=probes[index];
-    if(p.normal.w<=0)return;
+    if(p.depth<=0)return;
     uint64_t fb=viewFeedback(cam);
-    if(lane<8)guideCorners[lane]=guideCorner(cam,p.position.xyz,lane);
+    if(lane<8)guideCorners[lane]=guideCorner(cam,p.position,lane);
     if(lane==0) {
         sharedBrdf=probeDistributions(pc.rayLights)[index];
         sharedBrdf.first.w=abs(sharedBrdf.first.w);
@@ -128,9 +128,9 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     if(lane==0) {
         uint base=reserveJobs64(queue,PROBE_RAYS);
         groupOffset=base;
-        uint flags=(asuint(p.radiance.z)!=0?PROBE_FOLIAGE:0u) | (p.radiance.y>0?PROBE_YOUNG:0u);
-        uint meta=PROBE_RAYS|flags|packPair(float2(0,sharedHistory.speed));
-        probes[index].radiance.yz=asfloat(uint2(base|(sharedHistory.covered<<31),meta));
+        uint flags=p.flagsAndSpeed|(sharedHistory.covered!=0?PROBE_HAS_FAR:0u);
+        probes[index].firstRay=base;
+        probes[index].flagsAndSpeed=flags|packPair(float2(0,sharedHistory.speed));
         incrementCounter(fb,index<uniformCount(grid)?FB_GI_PRIMARY:FB_GI_EDGE);
     }
     GroupMemoryBarrierWithGroupSync();

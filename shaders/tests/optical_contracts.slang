@@ -169,20 +169,19 @@ void main(uint3 thread:SV_DispatchThreadID) {
     int3 lastCell=WORLD_GRID-1;
     r[56]=worldCellIndex(lastCell)+WORLD_LIGHT_STRIDE==influenceIndex(int3(0));
     Probe seed=(Probe)0;
-    seed.normal=float4(up,2);
-    seed.position=float4(p,778);
+    seed.depth=2;
+    seed.normal=up;
+    seed.position=p;
+    seed.pixel=21*100+5;
     Probe other=seed;
     other.position.x+=0.2;
-    r[57]=redundantSeed(seed,other,1.0,float2(0.25,0)) &&
-        !redundantSeed(seed,other,1.0,float2(1.0,0));
-    other.position.w++;
-    r[58]=seedSupport(seed,other,1.0)==0;
-    other=seed;
-    other.position.y+=1.0;
-    r[59]=seedSupport(seed,other,1.0)<0.2 && !redundantSeed(seed,other,1.0,0);
-    other=seed;
-    other.normal.xyz=-up;
-    r[60]=seedSupport(seed,other,1.0)==0 && sizeof(Probe)==48;
+    r[57]=adaptiveTent(float2(1,21),other,100)==0.75 &&
+        adaptiveTent(float2(21,21),other,100)==0;
+    r[58]=all(planeWeights(p,up,2,false,other)==1);
+    other.position.y+=1.;
+    r[59]=all(planeWeights(p,up,2,false,other)<MIN_PROBE_WEIGHT);
+    other.depth=0;
+    r[60]=all(planeWeights(p,up,2,false,other)==0) && sizeof(Probe)==48;
     r[61]=all(decodeJob(rayJob(8388607,63,4))==uint3(8388607,63,4)) &&
           all(decodeJob(rayJob(0,1,0))==uint3(0,1,0));
     r[62]=sizeof(RcCell)==32 && sizeof(RcRay)==12 && RC_BASE==256 && RC_RAYS==1024;
@@ -212,14 +211,13 @@ void main(uint3 thread:SV_DispatchThreadID) {
     }
     r[68]=corners==255u && abs(rcMinimum(1)-3.608439)<1.e-5;
     other=seed;
-    other.position.w++;
-    other.position.x+=0.10;
-    r[69]=probeFallback(seed.position.xyz,up,2,1,other)>0.95;
-    other.position.y+=0.05;
-    r[70]=probeFallback(seed.position.xyz,up,2,1,other)==0;
-    other=seed;
-    other.normal.xyz=normalize(float3(0.8,0.2,0));
-    r[71]=probeFallback(seed.position.xyz,up,2,1,other)==0;
+    other.position.y+=0.06;
+    float2 depthMetric=planeWeights(p,up,2,false,other);
+    float2 leaves=planeWeights(p,up,2,true,other);
+    r[69]=depthMetric.x<MIN_PROBE_WEIGHT && depthMetric.y>0.5;
+    r[70]=leaves.x>MIN_PROBE_WEIGHT && leaves.y==depthMetric.y;
+    r[71]=chooseProbe(float4(0,1,0,0),0)==1 && chooseProbe(float4(1,0,1,0),.5)==2 &&
+        chooseProbe(float4(1,0,0,2),1)==3 && chooseProbe(float4(0,.01,0,0),.92)==1;
     // Non-divisible groups still cover every requested tile without overflow.
     uint visited=0;
     for(uint f=0;f<4;f++)for(uint j=0;j<3;j++)
@@ -298,23 +296,28 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[99]=equalAreaDirection(float2(0,0)).z==-1 && equalAreaDirection(0.5).z==1 &&
           all(abs(equalAreaUV(float3(0,0,1))-0.5)<1.e-6);
     r[100]=all(probeGrid(uint2(17,33))==uint2(2,3)) && all(probeGrid(uint2(1,16))==1);
-    // Sweep partial blocks in both dimensions. Every pooled slot must
-    // have exactly one writer, with no gaps or writes beyond the directory.
+    // Thin and partial views must never index an absent probe or
+    // create negative weights beyond the last column.
     bool contiguous=true;
-    [loop]for(uint h=1;h<=19;h++) {
-        [loop]for(uint w=1;w<=19;w++) {
-            uint2 shape=uint2(w,h);
-            uint nextSlot=w*h;
-            [loop]for(uint y=0;y<h;y+=8) {
-                [loop]for(uint x=0;x<w;x+=8) {
-                    uint2 block=adaptiveBlock(uint2(x,y),shape);
-                    contiguous=contiguous && nextSlot==block.x && block.y>0 && block.y<=32;
-                    nextSlot+=block.y;
-                }
+    uint xRanks=0,yRanks=0;
+    [loop]for(uint f=0;f<8;f++) {
+        uint2 jitter=probeJitter(f);
+        xRanks|=1u<<(jitter.x/2);
+        yRanks|=1u<<(jitter.y/2);
+        [loop]for(uint h=1;h<=19;h++) {
+            uint2 size=uint2(2*h+1,h);
+            uint2 shape=probeGrid(size);
+            ProbeFootprint q=probeFootprint(float2(size-1),shape,f);
+            float sum=0;
+            [unroll]for(uint j=0;j<4;j++) {
+                contiguous=contiguous && q.tile(j,shape)<uniformCount(shape) && q.weight(j)>=0;
+                sum+=q.weight(j);
             }
-            contiguous=contiguous && nextSlot==probeCapacity(shape) && nextSlot==w*h+(w*h+1)/2;
+            uint n=uniformCount(shape);
+            contiguous=contiguous && abs(sum-1.)<1.e-5 && probeCapacity(shape)==n+n/2;
         }
     }
+    contiguous=contiguous && xRanks==255 && yRanks==255 && all(probeJitter(5)==uint2(10,14));
     r[101]=contiguous && sizeof(DirectionTile)==16+8*PROBE_RAYS && sizeof(DirectionBin)==8 &&
            equalAreaNeighbor(int2(-1,2),8)==40 && equalAreaNeighbor(int2(8,2),8)==47 &&
            equalAreaNeighbor(int2(-1,-1),8)==63;
@@ -537,6 +540,6 @@ void main(uint3 thread:SV_DispatchThreadID) {
     samplingContracts(r+169);
     emitterContracts(r+201);
     gatherContracts(r+211);
-    irradianceContracts(r+221);
-    motionContracts(r+229,pc.output+1024);
+    irradianceContracts(r+226);
+    motionContracts(r+234,pc.output+1024);
 }

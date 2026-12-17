@@ -167,7 +167,7 @@ LightResponse evalSggxFoliageBrdf(
     // Shared UE 5.7 `TwoSidedBxDF` forward-scatter subsurface transmission derived from surface albedo
     float wrap_back = saturate((-NoL + 0.5) / 2.25);
     float scatter = distributionGGXAlpha2(saturate(-VoL), 0.36) * 0.20;
-    float3 trans_tint = saturate(albedo * 1.4 + float3(0.10));
+    float3 trans_tint = leafTransmissionTint(albedo);
     float3 trans = albedo * trans_tint * (wrap_back * scatter);
 
     return response((diffuse+trans)*lightCol*shadowVis,spec*lightCol*shadowVis);
