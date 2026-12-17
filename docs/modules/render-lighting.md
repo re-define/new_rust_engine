@@ -44,7 +44,7 @@
 
 ## 验证
 
-先用[隐藏灯照亮次级表面](../../apps/citadel-studio/src/capture/tests/optics.rs#L430)核实离屏光源，再用[复现与定位](../lighting/validation.md)分开观察地面底色与倒影。运行 GPU 场景测试需要本机设备和已准备的资源。
+先用[隐藏灯照亮次级表面](../../apps/citadel-studio/src/capture/tests/optics.rs#L431)核实离屏光源，再用[复现与定位](../lighting/validation.md)分开观察地面底色与倒影。运行 GPU 场景测试需要本机设备和已准备的资源。
 
 ```powershell
 cargo test --locked -p render-lighting
