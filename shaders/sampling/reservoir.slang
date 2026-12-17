@@ -41,6 +41,20 @@ struct Reservoir<T> {
         if(inverseInclusion<1 || !isfinite(inverseInclusion))return false;
         return offer(candidate,importance,importance*inverseInclusion,1,u);
     }
+    // A stream of enumerated lights needs one random variate. Remap the
+    // selected interval to [0,1) after every comparison. For independent
+    // samples at multiple strata, each stream retains its own variate.
+    [mutating]
+    bool includeRemapped(T candidate,float importance,float inverseInclusion,inout float u) {
+        float prior=sum;
+        bool kept=includeCandidate(candidate,importance,inverseInclusion,u);
+        float added=sum-prior;
+        if(added>0 && prior>0) {
+            float reweighted=u*sum;
+            u=min(0.99999994,max(0.0,kept?reweighted/added:(reweighted-added)/prior));
+        }
+        return kept;
+    }
     [mutating]
     bool initialRIS(T candidate,float importance,float pdf,float u) {
         if(pdf<=0 || !isfinite(pdf))return false;

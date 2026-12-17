@@ -8,7 +8,6 @@
 static const ProbeClipmap rcVolume={FIELD_SIDE,FIELD_LEVELS,16};
 static const uint RC_DETAIL=FIELD_RES;
 static const uint RC_KEEP=FIELD_UNUSED_FRAMES;
-static const float RC_EXTENT=125.0;
 static const uint RC_STRIDE=STRIDE_FIELD_PAGE;
 static const uint RC_SOURCES=FB_FIELD_MARKED;
 static const uint RC_WORK=FB_FIELD_COARSE;
@@ -16,7 +15,6 @@ static const uint RC_WORK=FB_FIELD_COARSE;
 static const ProbeClipmap rcVolume={RC_SIDE,RC_LEVELS,24};
 static const uint RC_DETAIL=RC_RES;
 static const uint RC_KEEP=RC_UNUSED_FRAMES;
-static const float RC_EXTENT=60.0;
 static const uint RC_STRIDE=STRIDE_RC_PAGE;
 static const uint RC_SOURCES=FB_RC_MARKED;
 static const uint RC_WORK=FB_RC_COARSE;
@@ -24,6 +22,7 @@ static const uint RC_WORK=FB_RC_COARSE;
 uint rcMetric(uint name) {
     return name>=FB_RC_COARSE?RC_WORK+(name-FB_RC_COARSE):RC_SOURCES+(name-FB_RC_MARKED);
 }
+static const float RC_EXTENT=float(GI_TRACE_METRES);
 static const uint RC_CELLS=rcVolume.side*rcVolume.side*rcVolume.side;
 static const uint RC_COUNT=RC_CELLS*rcVolume.levels;
 static const ProbeLayout rcLayout={RC_DETAIL/2,RC_DETAIL};
@@ -98,23 +97,31 @@ RcRay rcSample(RcPage* page,uint ray,out float3 direction) {
 uint rcLightTag(GpuCamera cam,float3 p) {
     return mixBits(incidentKey(cam,p))>>16;
 }
-// Field probes need the geometric side of a hit for occupancy. Distances
-// stay under 125 m, so two bits fit next to a 1/128 m depth.
+// Reserve the upper two depth bits in the field for surface properties.
+// Use fine units through the near zone, then 3.125 cm units. Neither
+// mode can collide with the sky (0) or transient geometry (65535).
+uint fieldDistanceCode(float d) {
+    return uint(clamp(round(d<=32.0?d*256.0:8192.0+(d-32.0)*32.0),1.0,16383.0));
+}
+float fieldDistance(uint code) {
+    uint q=code&16383u;
+    return q<=8192u?float(q)/256.0:32.0+float(q-8192u)/32.0;
+}
 #ifdef IRRADIANCE_FIELD
 static const uint FIELD_BACK=0x4000u;
 static const uint FIELD_THIN=0x8000u;
 uint rcDepthKey(GpuCamera cam,float3 p,float distance) {
-    return (rcLightTag(cam,p)<<16)|uint(clamp(round(distance*128.0),1.0,16383.0));
+    return (rcLightTag(cam,p)<<16)|fieldDistanceCode(distance);
 }
-float rcDepth(RcRay ray) {return float(ray.depthKey&16383u)/128.0;}
+float rcDepth(RcRay ray) {return fieldDistance(ray.depthKey);}
 bool rcBack(RcRay ray) {return (ray.depthKey&FIELD_BACK)!=0;}
 #else
 bool rcBack(RcRay ray) {return false;}
 uint rcDepthKey(GpuCamera cam,float3 p,float distance) {
-    return (rcLightTag(cam,p)<<16)|uint(clamp(round(distance*512.0),1.0,65535.0));
+    static_assert(GI_TRACE_METRES<256,"GI trace distance exceeds the depth representation");
+    return (rcLightTag(cam,p)<<16)|uint(clamp(round(distance*256.0),1.0,65534.0));
 }
-float rcDepth(RcRay ray) {return float(ray.depthKey&65535u)/512.0;}
-
+float rcDepth(RcRay ray) {return float(ray.depthKey&65535u)/256.0;}
 #endif
 // First trace has strict priority. Thereafter use elapsed demand divided
 // by clipmap scale in the logarithmic 16-bin priority histogram.

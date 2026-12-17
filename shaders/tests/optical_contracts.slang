@@ -8,6 +8,8 @@ import common;
 #include "sampling/ray_origin.slang"
 #include "world_cache.slang"
 #include "world_cache_write.slang"
+#include "world_path.slang"
+#include "sampling/reservoir.slang"
 #include "light_proposal.slang"
 #include "light_screen_guide.slang"
 #include "light_packet.slang"
@@ -525,5 +527,25 @@ void main(uint3 thread:SV_DispatchThreadID) {
         && !rcCanUpgrade(1,RC_COST_BUDGET-3) && RC_MAX_UPDATES>=RC_COST_BUDGET;
     r[162]=rcColdBucket(4096)<rcColdBucket(7) && rcColdBucket(7)<rcColdBucket(1)
         && rcColdBucket(0xffffffffu)==0 && rcColdBucket(0)==15;
-    samplingContracts(r+163);
+    uint3 address=worldDimension(uint2(4,9)+thread.xy,5,0,WORLD_SEED_LOBE);
+    r[163]=all(uint3(pcg16(address)*65536.0)==uint3(41779,40731,36354));
+    r[164]=all(uint3(pcg32(address)*16777216.0)==uint3(12414236,9212503,2193228));
+    r[165]=all(worldVertexCoord(uint2(17,11),14)==uint2(1,5)) &&
+        all(concentricDisk(float2(0.5))==0) && dot(cosineConcentric(up,float2(0.5)),up)>0.9999;
+    float meanCosine=0;
+    [loop]for(uint i=0;i<256;i++)meanCosine+=dot(up,cosineConcentric(up,(float2(i%16,i/16)+0.5)/16.0))/256.0;
+    r[166]=abs(meanCosine-2.0/3.0)<0.015;
+    r[167]=fieldDistance(fieldDistanceCode(200.0)|0xc000u)==200.0 &&
+        fieldDistance(fieldDistanceCode(32.0))==32 && fieldDistance(fieldDistanceCode(0.01))<0.012;
+    uint3 counts=0;
+    [loop]for(uint i=0;i<256;i++) {
+        Reservoir<uint> stream=(Reservoir<uint>)0;
+        float u=(float(i)+0.5)/256.0;
+        stream.includeRemapped(0u,1,1,u);
+        stream.includeRemapped(1u,1,1,u);
+        stream.includeRemapped(2u,2,1,u);
+        counts[stream.selected]++;
+    }
+    r[168]=all(counts==uint3(64,64,128));
+    samplingContracts(r+169);
 }

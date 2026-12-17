@@ -1,7 +1,7 @@
 import common;
 #include "air_segment.slang"
 #include "bsdf.slang"
-#include "sampling/sequence.slang"
+#include "world_path.slang"
 #include "sampling/dispatch_queue.slang"
 #include "sampling/microfacet.slang"
 #include "sampling/ray_origin.slang"
@@ -91,7 +91,7 @@ WorldVertex observeVertex(GpuCamera cam,Surface s,bool screen,float3 direct,bool
 
 // The primary pixel proposes a ray, not a cache observation. Reflections
 // find off-screen surfaces, foliage can seed the opposite hemisphere.
-float3 seedDirection(GpuCamera cam,Surface s,uint2 px,SampleSequence seq,out float3 normal) {
+float3 seedDirection(GpuCamera cam,Surface s,uint2 px,float3 sample,out float3 normal) {
     float3 v=normalize(-s.p);
     float nv=saturate(dot(s.n,v));
     Lobes l=pixelLobes(cam,px);
@@ -101,16 +101,15 @@ float3 seedDirection(GpuCamera cam,Surface s,uint2 px,SampleSequence seq,out flo
     float clear=pc.reflections!=0?coat*traceWeight(l.coatRough):0;
     float diffuse=lightLuma(s.diffuse)*saturate(1-spec);
     float back=diffuse*(s.shading==SHADING_FOLIAGE?1.0:saturate(l.subsurface));
-    float choice=seq.random(0)*(spec+coat+diffuse+back);
-    float2 u=seq.sobol(1);
+    float choice=sample.z*(spec+coat+diffuse+back);
+    float2 u=sample.xy;
     normal=s.ng;
     if(choice<glossy+clear) {
         bool top=choice<clear;
         float3 dir=sampleGgxReflection(s.n,v,l.t,top?0:l.aniso,top?l.coatRough:s.roughness,u);
         if(dot(dir,s.n)>0)return dir;
-    }
-    if(choice<glossy+clear+back)normal=-normal;
-    return diskDirection(normal,u)+normal*sqrt(saturate(1-u.y));
+    } else if(choice<glossy+clear+back)normal=-normal;
+    return cosineConcentric(normal,u);
 }
 
 float3 worldRayOrigin(float3 p,float3 n,float3 dir,bool primary) {
@@ -119,7 +118,7 @@ float3 worldRayOrigin(float3 p,float3 n,float3 dir,bool primary) {
 }
 bool queryWorldSurface(GpuCamera cam,float3 origin,float3 dir,
                        out Surface s,out bool screen,out float3 light) {
-    const float extent=60.0;
+    const float extent=float(GI_TRACE_METRES);
     screen=screenRay(cam,origin,dir,extent,s,light);
     if(screen) {
         incrementCounter(viewFeedback(cam),FB_WC_SCREEN_FIRST);
@@ -157,9 +156,9 @@ void cs_place(uint3 id:SV_DispatchThreadID) {
     uint2 px=min(id.xy*WC_TILE+uint2(blueSample(pc.noise,id.xy,frame)*WC_TILE),size-1u);
     Surface from;
     bool valid=loadSurface(cam,px,from);
-    SampleSequence seq={frame,mixBits(index^0x83cae63du)};
+    float3 random=pcg16(worldDimension(id.xy,frame,0,WORLD_SEED_LOBE));
     float3 dir=0,n=0;
-    if(valid)dir=seedDirection(cam,from,px,seq,n);
+    if(valid)dir=unpackDirection16(packDirection16(seedDirection(cam,from,px,random,n)));
     bool terminal=false;
     [loop] for(uint i=0;i<WC_BOUNCES;i++) {
         WorldVertex v=(WorldVertex)0;
@@ -174,10 +173,10 @@ void cs_place(uint3 id:SV_DispatchThreadID) {
                 valid=!terminal;
                 // Roulette chooses material evaluation versus a final
                 // cached ray. Both branches trace the continuation.
-                terminal=i+2u>=WC_BOUNCES || seq.random(2u+2u*i)>=0.5;
+                terminal=i+2u>=WC_BOUNCES || pcg16(worldDimension(id.xy,frame,i,WORLD_CONTINUE)).x>=0.5;
                 n=hit.ng;
-                float2 u=seq.sobol(3u+2u*i);
-                dir=diskDirection(n,u)+n*sqrt(saturate(1-u.y));
+                float2 u=pcg16(worldDimension(id.xy,frame,i,WORLD_DIRECTION)).xy;
+                dir=cosineConcentric(n,u);
                 from=hit;
             } else v.outgoingDirect=packRadiance(direct);
         }

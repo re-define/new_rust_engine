@@ -14,6 +14,38 @@ float unitSample(uint seed) {
     return float(mixBits(seed) >> 8) * (1.0 / 16777216.0);
 }
 
+// Three correlated state words from a coordinate and dimension. Keeping
+// the two PCG output variants explicit prevents using low bits of pcg16.
+uint3 pcgRound(uint3 v) {
+    [unroll]for(uint k=0;k<3;k++)v[k]+=v[(k+1)%3]*v[(k+2)%3];
+    return v;
+}
+uint3 pcgCoordinates(uint3 address) {
+    return pcgRound(address*1664525u+1013904223u);
+}
+float3 pcg16(uint3 address) {
+    return float3(pcgRound(pcgCoordinates(address))>>16u)/65536.0;
+}
+float3 pcg32(uint3 address) {
+    uint3 state=pcgCoordinates(address);
+    return float3(pcgRound(state^(state>>16u))>>8u)/16777216.0;
+}
+
+// Shirley-Chiu square-to-disk mapping. The signed radius covers the
+// opposite sector without another branch at the negative axes.
+float2 concentricDisk(float2 u) {
+    float2 q=u*2.0-1.0;
+    bool x=abs(q.x)>abs(q.y);
+    float r=x?q.x:q.y;
+    if(r==0)return 0;
+    float angle=0.7853981634*(x?q.y/r:2.0-q.x/r);
+    return r*float2(cos(angle),sin(angle));
+}
+float3 cosineConcentric(float3 axis,float2 u) {
+    float2 disk=concentricDisk(u);
+    float3 tangent=normalize(cross(axis,abs(axis.y)<0.99?float3(0,1,0):float3(1,0,0)));
+    return tangent*disk.x+cross(axis,tangent)*disk.y+axis*sqrt(saturate(1.0-dot(disk,disk)));
+}
 float3 diskDirection(float3 axis,float2 u) {
     float3 T = normalize(cross(axis, abs(axis.y) < 0.99 ? float3(0,1,0) : float3(1,0,0)));
     float phi = 6.2831853*u.x;

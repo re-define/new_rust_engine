@@ -1,4 +1,5 @@
 #include "world_lights.slang"
+#include "world_path.slang"
 #include "light_visibility.slang"
 #include "sampling/metrics.slang"
 #include "sampling/reservoir.slang"
@@ -22,6 +23,14 @@ float3 localHitLighting<let resample:bool,let combined:bool>(GpuCamera cam,uint6
     if(combined && !inside) {tail=0;count=0;}
     bool shadows=(cam.camera_flags&CAMERA_FLAG_LOCAL_SHADOW)!=0;
     uint seed=cam.screen_and_counts.w^mixBits(resample?path:offset);
+    float lightPhase=0;
+    float2 area=0;
+    if(combined) {
+        uint2 coord=worldVertexCoord(cam.screen_and_counts.xy,path);
+        uint frame=cam.screen_and_counts.w;
+        lightPhase=pcg32(worldDimension(coord,frame,0,WORLD_SELECT_LIGHT)).x;
+        area=pcg16(worldDimension(coord,frame,0,WORLD_AREA_SAMPLE)).xy;
+    }
     GpuLight* lights=(GpuLight*)cam.world_lights;
     Reservoir<HitEmitter> pick=(Reservoir<HitEmitter>)0;
     uint candidates=0,shadowCandidates=0;
@@ -48,7 +57,8 @@ float3 localHitLighting<let resample:bool,let combined:bool>(GpuCamera cam,uint6
         if(mass<=0)continue;
         shadowCandidates+=uint(requiresVisibility(l,shadows));
         HitEmitter candidate={key-1,irradiance};
-        pick.includeCandidate(candidate,mass,inv,unitSample(seed^mixBits(i+1u)));
+        if(combined)pick.includeRemapped(candidate,mass,inv,lightPhase);
+        else pick.includeCandidate(candidate,mass,inv,unitSample(seed^mixBits(i+1u)));
     }
     if(resample) {
         uint sunId=weather(cam).key_light;
@@ -56,20 +66,21 @@ float3 localHitLighting<let resample:bool,let combined:bool>(GpuCamera cam,uint6
         if(combined && sunId<cam.screen_and_counts.z) {
             float3 energy=keyIlluminance(cam,p)*saturate(dot(n,sun));
             HitEmitter sky={~0u,energy};
-            pick.includeCandidate(sky,lightLuma(energy),1,unitSample(seed^0x3919d455u));
+            pick.includeRemapped(sky,lightLuma(energy),1,lightPhase);
         }
         bool shadowSelected=false;
         if(pick.valid()) {
             float visible=1;
             if(combined && pick.selected.id==~0u) {
                 if(sunId==cam.primary_shadow_light_idx && (cam.camera_flags&CAMERA_FLAG_SUN_SHADOW)!=0) {
-                    float3 d=normalize(sun+cam.shadow_direction_radius.w*sampleDisk(sun,seed^0xf62d275du));
+                    float3 d=normalize(sun+cam.shadow_direction_radius.w*diskDirection(sun,area));
                     visible=shadowRay(cam,tlas,table,offsetSurface(p,ng,d),d,10000.0)?0:1;
                 }
             } else {
                 GpuLight l=lights[pick.selected.id];
                 shadowSelected=requiresVisibility(l,shadows);
-                visible=localVisibility(cam,tlas,table,0,shadows,l,p,ng,seed^0xc899902du);
+                if(combined)visible=localVisibility(cam,tlas,table,0,shadows,l,p,ng,area);
+                else visible=localVisibility(cam,tlas,table,0,shadows,l,p,ng,seed^0xc899902du);
             }
             result+=pick.selected.energy*(visible*pick.enumeratedWeight());
         }
