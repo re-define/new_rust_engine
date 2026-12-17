@@ -2,6 +2,8 @@
 
 [文档索引](README.md) · [渲染架构](rendering.md) · [剔除流程](ndag-culling.md) · [表面求值](lighting/surface.md) · [画面诊断](lighting/validation.md)
 
+本文记录的是几何、材质、贴图联合优化。随后单独做的 [CLOD P0 到 P3](clod.md) 改变了分簇、简化、切换阈值和遍历，下面保留上一轮的对照条件和数据。
+
 原始诊断以本项目 `e5673cc` 和本地 UE6 开发分支 [`8c55061`](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Build/Build.version) 为准。虚幻链接需要相应源码权限。本文已补入后续 P0 到 P2 的实现与 Afterlight 实测。新旧版本在本引擎中运行，虚幻部分只比较源码机制。
 
 **先确定画面中的一个像素实际看到了什么。** 如果采样位置在暗格栅和灯芯之间跳动，光照历史再稳定也不能替代面积过滤。如果采到错误的贴图页，单纯增加缓存也无法修正地址。解决这两类问题之后，再分别计算烘焙、IO 和 GPU 路径的代价。
@@ -59,15 +61,15 @@
 
 对应的虚幻入口是 [层级误差、投影边长与光栅选择](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Nanite/NaniteClusterCulling.usf#L255-L310)、[两阶段遮挡控制](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Runtime/Renderer/Private/Nanite/NaniteCullRaster.cpp#L3255)和[按材质范围组织光栅工作](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Nanite/NaniteRasterBinning.usf#L728-L797)。两边都有细粒度裁剪与混合光栅。这次改动集中在**选哪一层、保留哪些属性、同一批线程处理什么内容**。
 
-### 1　烘焙时比较可见误差
+### 1　网格内部的选择和整件代理的验收
 
-本项目的[边折叠代价](../crates/engine-assets/src/dag_bvh/qem.rs#L347)在两个已有端点评估误差，结合 UV、法线与外观差异。[外观统计](../crates/engine-assets/src/dag_bvh/quality.rs#L68)已考虑面积、法线分布、颜色和发光差异。[方向轮廓](../crates/engine-assets/src/dag_bvh/projection.rs#L242)用三个轴向和四个斜向比较空隙和边沿位移，再沿正反方向看哪些发光表面仍然可见。斜看细枝时，原本恰好重合的枝叶会分离，这时更容易识别错误填孔。端点折叠仍限制新顶点位置。
+同一栋楼有两种替代关系。原件内部的 [CLOD 简化器](../crates/engine-assets/src/dag_bvh/qem.rs)能求新顶点，并拟合法线和 UV。它按几何偏差决定何时切换。多件建筑合并时，静态 HLOD 模板仍只选已有端点，另外检查[面积和材质响应](../crates/engine-assets/src/dag_bvh/quality.rs)与[多方向轮廓](../crates/engine-assets/src/dag_bvh/projection.rs)。改亮招牌不应直接提高整栋楼的 CLOD 精度。
 
 [虚幻的三角形简化](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/NaniteBuilder/Private/Cluster.cpp#L966-L1146)对不同属性设置代价，锁定组边界，可按选项处理 UV 和保形。[体素分支](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/NaniteBuilder/Private/ClusterDAG.cpp#L1479-L1575)先看模型的保形设置与孩子类型。在能同时尝试两种表示时，它比较体素尺寸和三角形简化误差，并要求候选能满足体素、砖块和拆分限制。选择体素的条件并不等于所有 Nanite 模型必须体素化。
 
-这里的[父层选择](../crates/engine-assets/src/dag_bvh/reduction.rs#L85)让合法的三角形和体素候选竞争。两者使用同一组方向与投影范围，结合几何偏差、子层累计误差、可见覆盖、法线和材质外观比较。体素的六个面不能直接和叶片展开面积相加比较，朝向观察者且未被遮住的部分才决定看到多少发光。额外样本可用于下一次体素化，但未被画出的样本不算本层可见贡献。
+当前的[父层选择](../crates/engine-assets/src/dag_bvh/reduction.rs)只比较格距和几何误差，并检查砖的容量。没有合适的父层时保留当前组。[体素着色](modules/engine-assets.md#三角形与体素的切换误差)仍需保存覆盖、法线分布和材质采样。两者分开后，可以分别诊断“选错表示”和“选对表示却算错颜色”。
 
-体素候选的覆盖或发光损失过大时允许调整一次格距。仍不合格就拒绝。无法继续有效简化三角形时允许保留较重的切面，避免为减少簇数而接受错误轮廓。[选择与回退](modules/engine-assets.md#三角形与体素的切换误差)记录到归档，热烘焙也能在 `mesh_costs.csv` 中查看。此次常驻根页从 1,122 增至 1,186，流送页从 2,054 降至 2,021。可见误差约束有实际成本。离线评估不能覆盖所有风动和蒙皮姿态。
+本页记录的上一轮实验曾用多方向投影和材质评分筛选 CLOD 候选。当时常驻根页从 1,122 增至 1,186，流送页从 2,054 降至 2,021。后续独立实验以这组结果为起点，详见[对照方法与实测](clod.md)。
 
 ### 2　保留混合光栅，按真实工作分类
 
@@ -77,7 +79,7 @@
 
 ### 3　把磁盘格式、驻留格式和光追几何分开
 
-[几何分页](../crates/engine-assets/src/dag_paging.rs#L517)已有根页、流页、依赖和修补块。[异步读取与 CRC](../crates/engine-render-core/src/geometry_streaming/io.rs)完成后，[安装器](../crates/engine-render-core/src/geometry_streaming/install.rs)按预算处理满足依赖的页。NDAG v12 [独立编码](../crates/engine-assets/src/dag_paging/codec.rs#L60) 保留原始顶点属性，去掉局部三角形索引可恢复的填充字节，再对单页体使用 LZ4。没有收益或填充字节有实际意义时存原页。工作线程先验文件范围和 CRC，再还原索引和完整 GPU 数据。IO 额度用文件长度，上传环和物理槽用解码后大小。单页没有跨页解码依赖，父页仍要满足层级发布的约束。
+[几何分页](../crates/engine-assets/src/dag_paging.rs#L554)已有根页、流页、依赖和修补块。[异步读取与 CRC](../crates/engine-render-core/src/geometry_streaming/io.rs)完成后，[安装器](../crates/engine-render-core/src/geometry_streaming/install.rs)按预算处理满足依赖的页。NDAG v12 [独立编码](../crates/engine-assets/src/dag_paging/codec.rs#L60) 保留原始顶点属性，去掉局部三角形索引可恢复的填充字节，再对单页体使用 LZ4。没有收益或填充字节有实际意义时存原页。工作线程先验文件范围和 CRC，再还原索引和完整 GPU 数据。IO 额度用文件长度，上传环和物理槽用解码后大小。单页没有跨页解码依赖，父页仍要满足层级发布的约束。
 
 虚幻可以沿[装页](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/NaniteBuilder/Private/Encode/NaniteEncodePageAssignment.cpp#L122)、[几何编码](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/NaniteBuilder/Private/Encode/NaniteEncodeGeometryData.cpp#L129-L157)、[三角形索引编码](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/NaniteBuilder/Private/Encode/NaniteEncodeTriStrip.cpp#L47)、[上传与分阶段转码](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Runtime/Engine/Private/Nanite/NaniteStreamingPageUploader.cpp#L316-L368)和[父页相关解码](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Nanite/NaniteTranscode.usf#L596)追踪。本轮只使用独立无损编码。没有引入有损位置量化，跨页共边位置可以逐字节还原。进一步压缩时要一起衡量父页锁定、解码工作和失效恢复。
 
