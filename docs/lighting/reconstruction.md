@@ -6,7 +6,7 @@
 
 ## 1　先确认究竟选了哪条路
 
-[参数组合](../../apps/citadel-studio/src/cli.rs#L552)表达请求。[设备创建](../../crates/engine-runtime/src/runtime.rs#L399)尝试建立实际后端。下表假设初始化成功且未另选关闭分路降噪。
+[参数组合](../../apps/citadel-studio/src/cli.rs#L556)表达请求。[设备创建](../../crates/engine-runtime/src/runtime.rs#L399)尝试建立实际后端。下表假设初始化成功且未另选关闭分路降噪。
 
 | 命令增量 | 渲染输入 | 逐像素阴影、直接光、反射 | GI 探针 | 输出重建 |
 | --- | --- | --- | --- | --- |
@@ -19,11 +19,11 @@
 
 `--dlss-quality` 可选 `quality`、`balanced`、`performance`、`ultra-performance`。单独给质量档也会启用缩放，`--aa dlss` 不指定时选 quality。显式 TAA 与 RR 或超分档互斥，DLAA 不能另指定缩放档。RR 加 DLAA 请求的是原生尺寸 RR。此处没有帧生成。
 
-[过滤判断](../../crates/engine-render-core/src/config.rs#L253)将采样式直接光、枚举灯的面积阴影与通用逐像素过滤分开。RR 生效后接管直接光像素重建，保留选灯提示。探针 GI 的方向引导和像素积累属于自身求解过程，`--denoise off` 或 RR 均不会将其移除。若要检验 GI 历史，比较逐帧切镜与连续视图，并核对实际历史命中。
+[过滤判断](../../crates/engine-render-core/src/config.rs#L261)将采样式直接光、枚举灯的面积阴影与通用逐像素过滤分开。RR 生效后接管直接光像素重建，保留选灯提示。探针 GI 的方向引导和像素积累属于自身求解过程，`--denoise off` 或 RR 均不会将其移除。若要检验 GI 历史，比较逐帧切镜与连续视图，并核对实际历史命中。
 
 ## 2　尺寸、投影与抖动
 
-[协商](../../crates/engine-render-core/src/reconstruction.rs#L109)检查外部输入每边至少 16 像素、至多等于输出，原生质量要求完全相同。[相机副本](../../crates/engine-render-core/src/reconstruction.rs#L150)只调整提取到渲染侧的视图。世界流送、控制器和模拟仍用原来的时钟与视野。[主材质导数](../../crates/render-material/src/lib.rs#L262)乘横纵各自的 `输入 / 输出`，让采样细节考虑目标像素密度。几何剔除、探针数量与次级射线锥仍按各自的定义工作。
+[协商](../../crates/engine-render-core/src/reconstruction.rs#L109)检查外部输入每边至少 16 像素、至多等于输出，原生质量要求完全相同。[相机副本](../../crates/engine-render-core/src/reconstruction.rs#L150)只调整提取到渲染侧的视图。世界流送、控制器和模拟仍用原来的时钟与视野。[主材质导数](../../crates/render-material/src/lib.rs#L286)乘横纵各自的 `输入 / 输出`，让采样细节考虑目标像素密度。几何剔除、探针数量与次级射线锥仍按各自的定义工作。
 
 [投影序列](../../crates/engine-render-core/src/reconstruction.rs#L258)沿两个轴用基数 2 与 3 的 Halton。每轴 `j = 2 × (Halton(帧号 % 周期 + 1) − 0.5) / 该轴输入尺寸`，原生周期 8，[当前 NGX 后端](../../crates/render-ngx/src/native.rs#L335)取 32。禁用抖动时保留零值。[真正的像素位移](../../crates/engine-render-core/src/snapshot.rs#L385)为 `−j × 输入尺寸 / 2`，符号由投影矩阵中的加法位置决定。
 
