@@ -31,26 +31,25 @@
 
 ## 几何简化的边界条件
 
-[构建几何层级](../../crates/engine-assets/src/dag_bvh.rs#L2064)先为原网格生成细簇，随后把相邻簇分组，为同一组内容寻找更便宜的父级。父级需要覆盖子级原来代表的几何，否则切换精度会留下孔洞。
+[构建几何层级](../../crates/engine-assets/src/dag_bvh.rs)先把原始三角形分簇，再把相邻簇分组。一组一起尝试减面，减面后的三角形允许重新分簇。两侧合用的边如果只被一侧移动，另一侧仍画原来的边，裂缝就会跟着精度选择出现。
 
-* **保留接缝。** [简化用顶点](../../crates/engine-assets/src/dag_bvh/qem.rs#L87)为减面另建对应关系。位置相同的顶点可能在 UV、硬法线或编码属性上不同。原始细层和简化候选不能无条件共用焊接结果。
-* **限制折边。** 二次误差衡量折叠后偏离原平面的程度。沿平面删掉一整块薄片也可能误差很小，因此还要保护开口、非流形边、组间边界和面朝向。[平面端点约束](../../crates/engine-assets/src/dag_bvh/qem.rs#L338)能阻止倒角的倾斜法线扩散到整块面板。见[门板高光示例](../lighting/surface.md#门板没动高光为什么会换形状)。
-* **比较两个方向。** [表面距离上界](../../crates/engine-assets/src/dag_bvh/surface.rs#L139)从原面找简化面，也从简化面找原面。只做前一个方向，新增的封口面可能逃过检查。细分验证预算不足时使用保守的累计误差。
-* **考虑光照。** [材质敏感度](../../crates/engine-assets/src/appearance.rs#L121)让光滑、带涂层等表面更谨慎地减面。[候选比较](../../crates/engine-assets/src/dag_bvh/quality.rs#L219)同时考虑颜色、面积、方向分布与投影轮廓。即使位置误差相近，抹掉一条发光带的代价也可能大得多。
+1. [分簇与分组](../../crates/engine-assets/src/dag_bvh/partition.rs)从共享边找邻居。加入面时优先复用边和顶点，空间顺序用来选种子和连接散落的叶片。分组用共享边权重判断交换两侧的簇能否少切断一些边。一个组可以整体落入常驻页。
+2. [简化用顶点](../../crates/engine-assets/src/dag_bvh/qem.rs)只合并几何位置相同、法线相容、需要保留的 UV 一致的静态顶点。最细层沿用原索引和绕序。开口、非流形边、组间边界和属性接缝得到保护。边折叠还要检查邻域拓扑、面翻转、退化和面积变化。
+3. [属性拟合](../../crates/engine-assets/src/dag_bvh/qem/fit.rs)同时求位置、法线和 UV。先试满足局部体积约束的位置，再试自由解、边上解、中点和端点。承载离散属性的 UV 不能任意插值。只有两端关节与权重相同才允许移动蒙皮顶点。新顶点只追加到本次烘焙的工作数组，随后按簇复制到实际页面，原网格仍可用于普通绘制和光追。
+4. **静态 HLOD 有独立用途。** 聚合模板复用原顶点，采用端点折叠和位移限制，再检查[双向表面距离](../../crates/engine-assets/src/dag_bvh/surface.rs)、[材质响应](../../crates/engine-assets/src/dag_bvh/quality.rs)与[多方向覆盖](../../crates/engine-assets/src/dag_bvh/projection.rs)。这些检查只决定整个静态代理能否替代原件，不参与网格内部的 CLOD 切换。
 
 ## 三角形与体素的切换误差
 
-树冠由许多薄片构成。只保留几片大三角形往往会把细孔封死。允许体素替代时，烘焙器会拿两种候选覆盖同一组原始内容。
+一片树叶的形状可以用少数三角形表达。一丛叶片有许多独立的边，删除一半的面很容易留下孔洞。打开体素候选的网格，可以把一部分簇组改用稀疏体素表示，其他组继续用三角形。
 
-1. [三角形转体素](../../crates/engine-assets/src/dag_bvh.rs#L1548)把细节映到候选格。后续[合并子体素](../../crates/engine-assets/src/dag_bvh.rs#L1619)仍可参考原始微几何。每格要表达覆盖和法线分布，不能用一根平均法线取代所有叶片朝向。
-2. [投影比较](../../crates/engine-assets/src/dag_bvh/projection.rs#L242)用三个轴向和四个斜向检查覆盖、边界位移和两面可见的发光。空隙被封住、发光条被挡住，即使顶点平均位移很小也会增加代价。[评估体素](../../crates/engine-assets/src/dag_bvh/quality.rs#L198)用投影比较三角形和格子的可见面积，避免把格子的六个面当成六份受光面积。
-3. [选择父级](../../crates/engine-assets/src/dag_bvh/reduction.rs#L85)把格距或折边误差、子级累计误差和外观损失放在一起比较。体素覆盖或发光严重失真时，允许按面积比调整一次格距。仍不合格就拒绝。三角形无法有效减面也不会强制切到坏体素，可以保留原簇作为最终切面。下一轮用作生成候选的额外采样点不参与当前可见误差。
-4. [烘焙标签](../../crates/engine-assets/src/appearance.rs#L107)区分哪些属性可以复用。运行时若绑定已经变化，或实例染色需要重新求材质，[表面解析](render-material.md)重新计算。法线分布还会影响高光展宽。检查切换时，先对齐剪影，再比较基色、覆盖、法线和粗糙度。
-5. 若只有风吹时错位，再看[树干与冠层的绑定范围](../../crates/engine-assets/src/foliage.rs#L37)及[两帧风姿态](../../crates/engine-assets/src/foliage.rs#L255)。同一棵树的不同部位需要相容的变形基准。
+1. [三角形与子体素的体素化](../../crates/engine-assets/src/dag_bvh.rs)都向原始三角形发射局部射线，检查透明裁切并统计覆盖、法线分布与表面样本。丢弃的样本可以为更粗一层提供候选位置，不直接显示。
+2. [父级选择](../../crates/engine-assets/src/dag_bvh/reduction.rs)比较三角形简化的几何误差与体素格距。候选占用的砖太多可以增大格距再试，达到三角形误差时停止。两条路径都无法有效替代时，保留当前组作为根切面。
+3. 组内父簇共享同一误差和 LOD 球。误差取本轮几何偏差和子级最大误差的较大值，相等时只上推一个可表示的浮点步长。纯平面没有按整棵树高度附加的惩罚。改颜色、粗糙度或自发光强度不会单独改变 CLOD 层级。
+4. 体素仍需写入[着色样本和标签](../../crates/engine-assets/src/appearance.rs)。运行时若绑定已变化，或实例染色需要重新求材质，[表面解析](render-material.md)重新计算。若只有风吹时错位，还要核对[风动与骨骼绑定](../../crates/engine-assets/src/foliage.rs)。完整的烘焙、选择与验证流程见 [CLOD 与 Nanite 对照](../clod.md)。
 
 ## 哪些数据先读，哪些晚读
 
-[分页打包](../../crates/engine-assets/src/dag_paging.rs#L517)把常驻根、流送页、父子依赖和安装修补信息写入派生表示。[加载入口](../../crates/engine-assets/src/dag_paging.rs#L1231)命中磁盘缓存时先读元数据与根页。未命中时重新构建，落盘或回读不成功还可以保留内存形式。[范围读取](../../crates/engine-jobs/src/io/worker.rs)和[单页解码](../../crates/engine-assets/src/dag_paging/codec.rs#L93)只完成取数，渲染侧还要确认代次、父级和槽位才能发布。
+[分页打包](../../crates/engine-assets/src/dag_paging.rs#L554)把常驻根、流送页、父子依赖和安装修补信息写入派生表示。[加载入口](../../crates/engine-assets/src/dag_paging.rs#L1262)命中磁盘缓存时先读元数据与根页。未命中时重新构建，落盘或回读不成功还可以保留内存形式。[范围读取](../../crates/engine-jobs/src/io/worker.rs)和[单页解码](../../crates/engine-assets/src/dag_paging/codec.rs#L93)只完成取数，渲染侧还要确认代次、父级和槽位才能发布。
 
 **NDAG v12** 的[编码器](../../crates/engine-assets/src/dag_paging/codec.rs#L60)保留页首修补块，将三角形局部索引中可恢复的填充字节剔除，再独立压缩页体。若更大、等长或填充有实际数据，则存原页。读取先验证磁盘范围和 CRC，再按目录声明的驻留大小解码，逆序恢复每个索引的第四字节。磁盘长度用于 IO 配额，解码后长度用于上传和物理槽。两者混用会低估显存或误读下一页。
 
@@ -62,7 +61,7 @@
 | `.ndag`、`.vtex` | 分页几何与纹理派生内容 | 内容指纹、简化策略、格式与读写完整性 |
 | `.wcell`、`static.rpack` | 世界分区行、静态放置及聚合等场景数据 | 场景组织或已打包的聚合几何有变时要重新导出 |
 
-[NDAG 指纹](../../crates/engine-assets/src/dag_paging.rs#L950)与[聚合模板缓存](../../crates/engine-render-core/src/static_scene/aggregate/cache.rs)都会考虑简化规则的修订。文件布局未变也可能需要新的派生内容。已发布的场景包不会因为本地重新烘焙单个网格而自动更新。
+[NDAG 指纹](../../crates/engine-assets/src/dag_paging.rs#L980)与[聚合模板缓存](../../crates/engine-render-core/src/static_scene/aggregate/cache.rs)都会考虑简化规则的修订。纯三角形归档不再包含材质内容指纹，允许体素的网格仍需跟踪材质和纹理修订。文件布局未变也可能需要新的派生内容。已发布的场景包不会因为本地重新烘焙单个网格而自动更新。
 
 ## 工作区依赖
 
@@ -73,7 +72,7 @@
 
 ## 验证
 
-先读[变更日志测试](../../crates/engine-assets/src/registry.rs#L208)，再看[填孔反例](../../crates/engine-assets/src/dag_bvh/surface.rs#L188)和[分页完整性](../../crates/engine-assets/src/dag_paging.rs#L1265)。三项分别验证身份、几何与安装条件，能把加载失败和外观变化分开。 [归档测试](../../crates/engine-assets/src/bcn/archive/tests.rs)在头、根和细块分别制造损坏。[几何页测试](../../crates/engine-assets/src/dag_paging/codec.rs#L153)核对奇数偏移、索引填充和相邻数据。使用 `--bake-dags` 生成 `mesh_costs.csv`，查看每个网格的三角形父级、体素父级、拒绝次数和保留切面。重试可能多次被拒绝，拒绝次数与最终切面数应分开看。
+先读[变更日志测试](../../crates/engine-assets/src/registry.rs#L208)，再看[填孔反例](../../crates/engine-assets/src/dag_bvh/surface.rs#L188)和[分页完整性](../../crates/engine-assets/src/dag_paging.rs#L1349)。三项分别验证身份、几何与安装条件，能把加载失败和外观变化分开。 [归档测试](../../crates/engine-assets/src/bcn/archive/tests.rs)在头、根和细块分别制造损坏。[几何页测试](../../crates/engine-assets/src/dag_paging/codec.rs#L153)核对奇数偏移、索引填充和相邻数据。使用 `--bake-dags` 生成 `mesh_costs.csv`，查看每个网格的三角形父级、体素父级、拒绝次数和保留切面。同一组放弃体素后仍能选中三角形，拒绝次数与最终切面数应分开看。
 
 ```powershell
 cargo test --locked -p engine-assets
