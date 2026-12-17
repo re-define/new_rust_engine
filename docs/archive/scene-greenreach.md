@@ -37,4 +37,4 @@
 - [密集人群压力测试](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/apps/citadel-studio/src/capture/tests.rs#L914) 使用大量角色网格验证传统实例地址范围。共享森林改用层级几何后，树木数量不再等于普通实例槽数量。
 - [巡游轨迹检查](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/src/lib.rs#L83) 排除相机插值穿过门楣的情况。镜头未碰到门楣，仍需独立检查深度遮挡、渲染页及历史重投影。
 
-今天可以用 [Afterlight 树冠镜头](../../scenes/afterlight/cameras/canopy.json) 和 [登高测试](../../apps/citadel-studio/src/capture/tests.rs#L676) 复查相同的分离原则。两座场景的资源和路线不同，旧报告的帧率不应作为当前场景的验收线。
+今天可以用 [Afterlight 树冠镜头](../../scenes/afterlight/cameras/canopy.json) 和 [登高测试](../../apps/citadel-studio/src/capture/tests.rs#L693) 复查相同的分离原则。两座场景的资源和路线不同，旧报告的帧率不应作为当前场景的验收线。
