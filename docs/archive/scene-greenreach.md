@@ -1,99 +1,40 @@
-# scene-greenreach · 河谷与桥上人群
+# scene-greenreach · 用河谷和桥上人群分离远景、流送与模拟
 
-> 历史记录。旧场景和配套资源保存在版本 `15b50f0`。涉及旧场景的命令需在对应版本运行，具体测量以各实验注明的版本为准。当前场景与复现步骤见 [Afterlight · 潮汐港](../afterlight.md)。
+[当前模块索引](../modules.md) · [当前场景 Afterlight](../modules/scene-afterlight.md) · [历史包清单](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/Cargo.toml)
 
-[模块索引](../modules.md) · 场景清单（`15b50f0:scenes/greenreach/scene.json`） · [驻留规则](../scenes.md#驻留与更新) · [共享树木与角色](scene-shared.md)
+> 本文记录 [`15b50f0`](https://github.com/re-define/new_rust_engine/tree/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach) 的实现。这个包已从当前工作区移除。下文源码链接固定在该版本，实验结果以各报告标注的版本为准。
 
-## 运行
+在河谷里，贴着桥面看不到山脊后的树林。升到高空后，远处山坡进入视野，但桥上行人的活动范围不该随之扩展。Greenreach 当时用一条升降路线同时检查这两个目标。本文解释观察方法，版本、设备和数值保留在 [同期实验原表](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/docs/modules/scene-greenreach.md#L41) 与 [分区验证](../partition-validation.md)。
 
-在仓库根目录执行以下命令。进入窗口后按 F 切换自动巡游，或用 E 自由升高，查看 World 面板的 `Prx` 数量和目标半径。
+## 为什么同一个镜头里有三套空间规则
 
-```powershell
-cargo build --locked --release -p citadel-studio
-$studio = '.\target\release\citadel-studio.exe'
-& $studio --scene greenreach
-& $studio --scene greenreach --benchmark 600
-& $studio --scene greenreach --shadows vsm --benchmark 600
-& $studio --scene greenreach --npcs 1000 --width 1920 --height 1080 --benchmark 600
-& $studio --scene greenreach --system-graphs target/greenreach-graphs
-& $studio --scene greenreach --record-video target/greenreach.mp4 --seconds 50 --fps 30 --width 1920 --height 1080
-```
+[构建入口](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/src/lib.rs#L24) 先创建河谷，再生成森林和桥面，最后发布区块并安装日夜系统。
 
-## 场景如何运行
+1. **河谷提供连续的底面。** [地形与河面](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/src/basin.rs#L102) 生成常驻网格。[树脚高度](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/src/basin.rs#L38) 找出实际网格单元中的三角形，插值根部高度。如果直接在树脚处重新求连续地形函数，陡岸上得到的高度可能偏离实际画出来的平面。
+2. **树林跟随视野。** [固定候选格与局部种子](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/src/forest.rs#L75) 让一棵树的位置不依赖区块大小、遍历顺序或角色总数。候选先避开水道、道路和建筑，再按岸线、高度与疏密选择岩石、松树、榕树或留空。近地灌木和主树使用的发布层不同，镜头拉远后能留下主轮廓。
+3. **桥上人群跟随模拟中心。** [Runner](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/src/avenue.rs#L18) 计算角色相对桥中线或端点的径向偏差，取切向前进并向目标跑道修正，形成往返环路。[额外模拟中心](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/src/avenue.rs#L290) 仅在有人群时设置，镜头移开后仍能覆盖桥面。把人数直接设为零，也会移除这两个中心，不能把两组差值全归给骨骼求值。
 
-1. 构建器（`15b50f0:scenes/greenreach/src/lib.rs`） 组装地貌、植被、建筑和人群。场景共用 `Daylight` 和运动系统，路径、着色、分区预算和行为留在场景目录。巡游从双向人流中穿过拱门，沿天文塔转向，升到山谷上空再沿河返回。
-2. 地貌（`15b50f0:scenes/greenreach/src/basin.rs`） 在 1,536 米见方的区域用脊状分形噪声叠加坡地、峰顶和河床。36 块地形与 8 块水面常驻，跨块用相同的世界坐标求高度与法线。树根高度按实际地形三角形插值。河谷是可视背景，角色碰撞面位于桥上。
-3. 森林（`15b50f0:scenes/greenreach/src/forest.rs`）以固定格点和独立种子散布松树、榕树、蕨类与巨石。`--pcg grid` 取格心，`--pcg off` 关闭散布。树干、树冠与风场只编排一次，远近沿用 CLOD。巨石可以使用经双向表面验证的简化模板。蕨类和小岩石采用较短的视觉范围。
-4. 桥与人群（`15b50f0:scenes/greenreach/src/avenue.rs`） 用 18 段带碰撞面的桥板承载 384 名角色。四组环形路线各有两个方向，角色在两端按切线转弯，外侧步行，内侧跑动。每名角色使用独立的 Mover 和 UAF 状态，沿预定路径前进，不包含自由导航或人群避障。动画按投影尺寸和重要性降频。有人群时 Z 为 ±87 米的两个额外模拟中心使交通不随镜头远离而停止。
-5. World 格宽 48 米，物理、动画、Mover、AI 的进入半径分别为 108、124、108、105 米。渲染格宽 40 / 80 / 160 米，详细与远景基础覆盖 176 / 312 米，视线前方最多增加 176 / 164 米，远景上限 640 米。每帧最多切换 24 个实体格并构建 1,280 行。交互和基准异步，录像与定点捕获使用同步定位。
-
-## 复测与排查
-
-```powershell
-cargo test --locked -p scene-greenreach -p scene-shared
-cargo test --locked -p citadel-studio greenreach -- --ignored --nocapture
-& $studio --scene greenreach --cook-cells target/greenreach-cooked
-& $studio --scene target/greenreach-cooked --shadows vsm --benchmark 300 --width 641 --height 359
-```
-
-使用新目录导出。默认编排写出 19 个 `.wcell` 和含 13,279 个原始放置的 `static.rpack`。地形、素材和行为由构建器创建。改变 PCG 模式或布局后应重新打包。观察 `Static blocks` 和 `Agent sets`，不能根据 `World proxies` 推算树的数量。
-
-当前 384 人升降回归中，风动页数依次为 1,241、1,408、1,241，风动行数依次为 5,287、5,614、5,287。模拟活动格保持 19。2,112 人压力测试中普通网格实例峰值 11,133。见[覆盖与性能验证](../partition-validation.md)。
-
-## 历史基准与覆盖范围
-
-以下基准和单树实验记录旧版实体双层结构，供追溯几何细化与切换问题。当前版本的静态页和世界格分开统计。
-
-在 Ryzen 7 9700X、RTX 5070、Windows 和 Release 构建下运行 `--benchmark 600`。每组运行三次，列出各项中位数。默认阴影在这台机器上选用 MegaGeometry。基准不回读图像、不计窗口呈现时间，使用热缓存，自动镜头的每次采样位置相同。固定半径对照组仅从 `scene.json` 删除 `streaming.elevated_horizon`。
-
-| 分辨率 | NPC | 阴影 | 代理半径（米） | 代理区块峰值 | 传统实例峰值 | GT（ms） | RT（ms） | 吞吐（FPS） |
-| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1280×720 | 384 | MegaGeometry | 320–640 | 364 | 4,359 | 0.81 | 1.59 | 237.6 |
-| 1920×1080 | 384 | MegaGeometry | 320 | 114 | 2,542 | 0.83 | 1.58 | 152.9 |
-| 1920×1080 | 384 | MegaGeometry | 320–640 | 364 | 4,359 | 0.86 | 1.77 | 149.6 |
-| 1920×1080 | 384 | VSM | 320–640 | 364 | 4,359 | 0.89 | 1.38 | 100.7 |
-| 1920×1080 | 1,000 | MegaGeometry | 320–640 | 364 | 6,823 | 1.88 | 2.40 | 118.1 |
-
-GT 和 RT 分别为游戏线程和渲染线程的平均耗时，流水线阶段会重叠。1080p 下，扩展半径使代理区块峰值增加 250 个，吞吐下降约 2.2%。扩展组每帧构建峰值 324 行，巡游结束无待处理请求。384 人和千人巡游的动画图分别平均求值 132.3 和 340.1 次/帧。将人数提高到 1,800 的定点测试中，传统实例峰值达到 10,026，见 [Vis64 编码](../modules/engine-render-core.md#大批量传统网格的可见性)。
-
-- 导出 420 个分区，含 13,345 条精细记录和 8,423 条代理记录。2,326 棵松树和 481 棵榕树每棵各有两条远景记录。4,576 株蕨类只占精细层。
-- 固定桥面 XZ 坐标，镜头从 4.6 米升至 156.6 米再下降。驻留代理区块数依次为 97、377、108，代理实体数分别为 3,236、6,960、3,515。模拟区块始终为 28，休眠细节区块始终为 14。返回时额外保留的外圈区块来自 10 米退出缓冲。这个定点测试与表中的移动巡游经过不同位置。
-- 384 人的三轮 1080p VSM 巡游与单次千人 VSM 压测都未丢弃阴影任务。若在旧的导出目录测试，请重新导出分区，盘上的旧数据会覆盖构建器内最新的两层配置。
+[旧清单](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/scene.json) 将高空远景、视野预取、表示层级和各模拟系统的进入退出范围分开配置。高空扩展按视点和预测位置的高度增加远景覆盖，超过上限后停止扩大。镜头横移还受前向覆盖和保留时间影响。只看相机与某棵树的直线距离，无法还原整次选择。
 
 ## 树木切换对照
 
-当时从 524 面静态代理切换到两件带风场的簇实例，普通实例减少，簇遍历和体素绘制增加。1080p 的 384 人 MegaGeometry 中位数由 163.8 降至 149.6 FPS，VSM 由 107.0 降至 100.7 FPS，千人 MegaGeometry 由 127.1 降至 118.1 FPS。
+当时的问题是树木越过区块边界后突然变形。原方案在近处使用带风动的树干和树冠，远处切到另一件静态网格。后续将这两件原始部件放到 [共享层](scene-shared.md)，让簇级系统独立决定细节。这样少了一次整棵树的几何替换，同时增加了远景簇遍历和体素处理工作。
 
-为区分分区交接与簇细化，单独放置一棵树，在 158 米锁定相机、光照、曝光和风场，页面稳定后分别捕获精细层、代理层和强制原始三角形的可见性。下表的差异为两幅树木掩码中仅一方覆盖的像素数除以并集像素数。第一组比较同位置两层，第二组用全三角形作为混合簇的参考。
+比较时单独放一棵树，固定投影、光照、曝光和风相位，等资源稳定后做两次比较。
 
-| 样本 | 两层切换前 | 两层切换后 | 与全三角形差异（旧） | 与全三角形差异（新） |
-| --- | ---: | ---: | ---: | ---: |
-| 松树正面 | 57.0% | 0% | 22.0% | 15.7% |
-| 松树 45° | 51.0% | 0% | 22.2% | 18.1% |
-| 松树 90° | 55.0% | 0% | 24.7% | 18.3% |
-| 榕树正面 | 50.3% | 0% | 27.9% | 21.1% |
-
-松树正面与全三角形共同覆盖的体素像素上，法线夹角中位数从 37.7° 降到 19.8°，榕树从 78.3° 降到 43.1°。两版重叠像素集合随轮廓变化。榕树的平均绝对亮度差从 0.076 到 0.077，仍有局部明暗差异。分区交接一致不能保证移动中每一次簇细化都无跳变。
-
-另一次单树冷驻留测试中，松树在 60 米和 158 米分别预读 21 页和 5 页。按第 1 帧起算，稳定的三角形和体素像素计数分别从第 10、4 帧提前到第 2 帧。首帧仍可能只有常驻根页。实际细化速度受磁盘、在途请求和页池空位影响。
-
-## 把高空巡游拆成三个实验
-
-| 操作 | 主要观察 | 解释范围 |
+| 只改变什么 | 对照内容 | 能区分的原因 |
 | --- | --- | --- |
-| 固定 XZ，只升高视点 | 风动页数、行数和活动格数 | 可见范围随高度扩大，桥上交通继续沿用模拟中心 |
-| 384 与 1,000 人，同一巡游 | `Agent sets`、`Agent controllers`、`UAF`、`MegaGeometryInstantiateSkinCLAS` | 比较 CPU 行为、图求值和 GPU 蒙皮成本。两组都保留额外中心 |
-| 去掉 NPC | `World streaming`、`RenderWorld`、投影和可见性任务 | avenue.rs（`15b50f0:scenes/greenreach/src/avenue.rs`）只有在人群存在时增加两个模拟中心。零人组的驻留也会变化 |
+| 区块表示层 | 同位置的细节层和远景层 | 两层若轮廓、风动或材质不同，交接时整棵树会跳变 |
+| 几何表示 | 正常混合簇与原始三角形参考 | 同一组实例仍可能因体素占用、深度、法线与覆盖方式发生差异 |
 
-### 算一次海拔对应的半径
+轮廓误差看两张掩码中只有一边覆盖的像素占并集的比例。重叠区域再比较法线与亮度，避免把背景像素当成材质误差。[历史单树结果](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/docs/modules/scene-greenreach.md#L61) 中，换成共享行后，所测视角的两层覆盖一致，混合簇与全三角形之间仍有差异。重叠像素集合也随轮廓改变，不能根据法线误差下降就断言亮度同步改善。
 
-清单（`15b50f0:scenes/greenreach/scene.json`）从世界 Y 为 12 米处开始，每升高一米增加 2.6 米远景半径，上限 640 米。视点与预测位置较高者为 100 米时，基础半径为 `312 + (100 − 12) × 2.6 = 540.8` 米。升到 156.6 米时原始结果为 687.96 米，截断至 640 米。视场前方的额外覆盖同样受此上限约束。退出距离和保持时间会影响实际工作集。
+若静止稳定、走近才跳，下一步固定几何页的冷热状态再改变距离。冷启动时先见粗级、随后逐级清晰，涉及请求和安装延迟。资源齐备时仍在固定距离跳变，则继续看投影误差阈值与体素着色。可对照当前 [页预取](../modules/engine-render-core.md#几何页预取) 和 [可见性流程](../modules/render-geometry.md)。
 
-`--flicker-audit` 的 `procession`、`bridge`、`spire`、`summit`、`river` 分别采样人群、桥、塔、高空和河面。`held_no_jitter` 和 `held_jitter` 在第一个机位固定模拟，便于隔离采样噪声。前面的单树对照使用了独立的诊断构建，普通巡游和审计命令不会自动输出单树掩码或强制全三角形参考。
+## 如何把升降实验拆开读
 
-## 调用关系与源码
+- [升高再降回桥面](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/apps/citadel-studio/src/capture/tests.rs#L786) 比较原始页、风动行和活动格。升高时远景应增加，下降并稳定后应收回，桥上模拟不应跟着扩大。
+- [密集人群压力测试](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/apps/citadel-studio/src/capture/tests.rs#L914) 使用大量角色网格验证传统实例地址范围。共享森林改用层级几何后，树木数量不再等于普通实例槽数量。
+- [巡游轨迹检查](https://github.com/re-define/new_rust_engine/blob/15b50f03bad5d64e3ffbdc876693b4ae4aed27bc/scenes/greenreach/src/lib.rs#L83) 排除相机插值穿过门楣的情况。镜头未碰到门楣，仍需独立检查深度遮挡、渲染页及历史重投影。
 
-| 方向 | 工作区包 |
-| --- | --- |
-| 直接依赖 | [engine-assets](../modules/engine-assets.md)、[engine-core](../modules/engine-core.md)、[engine-mover](../modules/engine-mover.md)、[engine-procgen](../modules/engine-procgen.md)、[engine-render-core](../modules/engine-render-core.md)、[engine-runtime](../modules/engine-runtime.md)、[engine-world](../modules/engine-world.md)、[scene-shared](scene-shared.md) |
-| 上层使用者 | [citadel-studio](../modules/citadel-studio.md) |
+今天可以用 [Afterlight 树冠镜头](../../scenes/afterlight/cameras/canopy.json) 和 [登高测试](../../apps/citadel-studio/src/capture/tests.rs#L676) 复查相同的分离原则。两座场景的资源和路线不同，旧报告的帧率不应作为当前场景的验收线。
