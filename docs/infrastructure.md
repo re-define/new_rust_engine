@@ -56,6 +56,7 @@ frame.mark("Simulation", "QueryInputs", &[("source_frame", source_frame)]);
 | [WorldCell](../crates/engine-world/src/streaming/queue.rs) | 32 项待处理，通道多留 1 个替换名额 | 512 MiB | 读取文件目录或克隆蓝图，检查坐标、CRC、行，World 分批构建并整层发布 |
 | [GeometryPage](../crates/engine-render-core/src/geometry_streaming/io.rs) | 128 项，另受安装队列和阴影限额约束 | 32 MiB | 工作线程验证和解码，Render 按资产代次、父页和时间线修补安装 |
 | [RenderHlod](../crates/engine-render-core/src/static_scene/archive/streaming.rs) | 32 项 | 32 MiB，单块至多 8 MiB | 按 `static.rpack` 目录定位并校验网格，发布前继续显示完整原始集合 |
+| [TextureTile](../crates/engine-render-core/src/virtual_texture/reads.rs#L79) | 48 个文件区间 | 8 MiB 文件数据，另限 8 MiB 解码结果 | 工作线程读取 VTEX 区间并逐块校验。渲染线程核对注册代次，拿到上传空间后再分配物理页 |
 
 `IoRequest` 保存生产帧、来源代次、优先级和预计字节数。`IoLane::try_submit` 返回的 `Ok(Some(ticket))` 代表已受理，`Ok(None)` 表示临时满载，需求留在消费端下次再试。单个请求本来就超出通道上限时立即返回错误，避免永久重试。通道额度跨越排队、执行和未释放的结果。World 文件的预留按 64 KiB 估算，内存蓝图按描述行估算，不包含所有解码临时分配。预留值不能作为进程内存硬上限。
 
@@ -65,7 +66,11 @@ frame.mark("Simulation", "QueryInputs", &[("source_frame", source_frame)]);
 
 在 Trace 里按 `request` 过滤，先找到通道名，再观察 `Execute`、`ReadRange` 或 `ReadCellDirectory`、解码区间和 `Ready`。`CellReceived → CellPublished`、`PageReceived → PageInstalled`、`HlodInstalled` 标出消费位置。若 `Ready` 很早但安装很晚，先看实体构建预算、父页、上传环和在途时间线，再决定是否增加 IO 线程。
 
-控制台的 `submitted`、`ready`、`failed`、`cancelled` 为累计任务数，`backpressure` 按尝试计数，`outstanding` 和 `reserved` 反映采样时仍占用的名额和估算字节。`bytes` 是累计登记的实际读取量。内存蓝图也可有大量成功任务而没有磁盘流量。虚拟纹理的已烘焙瓦片、运行时纹理生产和 VSM 深度页继续使用自己的生产与驻留逻辑。
+控制台的 `submitted`、`ready`、`failed`、`cancelled` 为累计任务数，`backpressure` 按尝试计数，`outstanding` 和 `reserved` 反映采样时仍占用的名额和估算字节。`bytes` 是累计登记的实际读取量。内存蓝图也可有大量成功任务而没有磁盘流量。
+
+纹理受两个方向的压力。请求很密时，[批次生成](../crates/engine-render-core/src/virtual_texture/reads.rs#L230)只合并同一代、文件中连续且确有需求的块，每次至多 16 块、256 KiB，不跨空隙预读。GPU 上传跟不上时，在途和待上传结果合计按每帧上传额度的四倍准入，上限 256 块，同时检查解码后的字节数。一个批次里即使只有一块仍有需求，整个返回缓冲在消费前都占额度。连续 16 帧未续期的需求会进入过期检查。
+
+排查时把 `TextureTile` 的 `ReadRange`、`DecodeTiles` 和 [上传](../crates/engine-render-core/src/virtual_texture/upload.rs#L139) 对起来看。`InvalidTile` 表示读到了坏块，可以继续用祖先 mip，同批其他正常块仍可用。`VTEX IO` 的 `startup` 还包含启动时同步读取的前缀，这部分没有经过后台通道。运行时生成的纹理和 VSM 仍由各自的生产者提供页。
 
 ## 资源校验如何拦住错误帧
 
