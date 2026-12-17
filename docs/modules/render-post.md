@@ -6,7 +6,7 @@
 
 ## 两种尺寸，两次交接
 
-[默认装配](../../crates/engine-runtime/src/render_systems.rs#L35)分开注册重建导引和最终后处理。前者可以在表面、运动和光线信号就绪后生成。后者还要等大气与粒子完成 HDR。
+[默认装配](../../crates/engine-runtime/src/render_systems.rs#L34)分开注册重建导引和最终后处理。前者可以在表面、运动和光线信号就绪后生成。后者还要等大气与粒子完成 HDR。
 
 | 阶段 | 尺寸和输入 | 交给下一步 |
 | --- | --- | --- |
@@ -42,7 +42,7 @@
 
 ## 验证
 
-[曝光切换](../../apps/citadel-studio/src/capture/tests/optics.rs#L706)验证增益只应用一次。[后端失败测试](../../apps/citadel-studio/src/capture/tests/optics/reconstruction.rs#L149)检查启动和逐帧求值两类失败。
+[曝光切换](../../apps/citadel-studio/src/capture/tests/optics.rs#L889)验证增益只应用一次。[后端失败测试](../../apps/citadel-studio/src/capture/tests/optics/reconstruction.rs#L149)检查启动和逐帧求值两类失败。
 
 ```powershell
 cargo test --release --locked -p citadel-studio display_exposure_is_applied_once -- --ignored --test-threads=1
