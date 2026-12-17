@@ -1,47 +1,59 @@
-# engine-ui · 编辑视口、输入桥与世界检查器
+# engine-ui · 从视口拖动到分区检查和 GPU 面板
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-ui/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../crates/engine-ui/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [操作说明](../operations.md)
 
-## 输入与输出
+在视口里按住右键转身，拖到面板上松手，镜头应该停下来。切回场景后，之前按住的键也不能让角色自己走出去。要理解这个行为，沿着原生窗口、GPUI、消息桥和游戏线程各看一次，能比只看相机数学更快定位问题。
 
-`launch_gpui_studio` 创建应用窗口和 `StudioView`，原生视口提供渲染所需的窗口表面。界面和游戏线程通过[共用的事件与遥测桥](engine-telemetry.md)交换数据。降噪开关只传递开关值，游戏线程选择生效的算法。只有拖动测试需要链接 Runtime 的相机控制器。
+## 主窗口怎样容纳 Vulkan 画面
 
-## 执行顺序
+[launch_gpui_studio](../../crates/engine-ui/src/studio.rs#L525) 创建 GPUI 应用和窗口，构造 `StudioView`、设置键盘焦点，再通过回调返回 [ViewportSurface](../../crates/engine-ui/src/viewport.rs#L10)。界面负责安排视口在窗口中的位置。[Studio 应用](../../apps/citadel-studio/src/interactive.rs#L111) 将有效的窗口和显示句柄传给游戏线程，由运行时创建实际渲染设备和交换链。
 
-1. 窗口构建时设置焦点和视口。原生窗口负责指针、按钮及尺寸事件，UI 将按键和操作转换成 `InputEvent` 或 `UiCommand`。鼠标增量由运行时摄像机控制器解释。
-2. 游戏线程消费命令，处理相机、调试显示或检查目标。选择目标使用带代次的实体编号，分区则使用坐标。界面不会持有可以写入空间块的引用。
-3. 收到遥测后刷新性能、渲染设置和空间驻留状态。读端通过 `latest()` 换入一帧，用 `current()` 借用同一帧。[分区面板](../../crates/engine-ui/src/studio/partition.rs)直接按共享切片的坐标放置区块，不为空洞创建控件。控件键保留两个完整的 32 位坐标。列表先按驻留等级、实体数和坐标选出前 120 行，再排序。选中高亮和详情都取自最新收到的 `inspected_chunk`。展开检查器会增加 CPU 工作，测量时要记录是否打开。
-4. 关闭窗口或改变大小时保持原生表面与渲染线程生命周期一致。按键释放、失焦和拖动中断后需清除持续输入，避免恢复焦点后持续移动。
+在 Windows 上，视口是跟随宿主的原生弹出窗口。[布局回调](../../crates/engine-ui/src/viewport.rs#L318) 将 GPUI 逻辑坐标换成物理像素，定位显示区域，同时给指针处理器保存缩放因子。当前非 Windows 分支提供 `HeadlessViewport` 占位，没有交互所需的原生句柄。不要用这条分支判断 Vulkan 画面是否正常。
 
-## 与系统图的边界
+[每次界面刷新](../../crates/engine-ui/src/studio.rs#L196) 从遥测读端取最新完整快照，检查原生视口尺寸。只有尺寸变化才发 `SetViewportExtent`。[运行时接收尺寸](../../crates/engine-runtime/src/runtime/inspection.rs#L43) 过滤无效尺寸并通知渲染线程重建交换链。视口矩形、窗口显示尺寸、内部着色分辨率分属不同环节，开启超分时尤其容易混淆。
 
-`GPU Passes` 页的 `Memory` 横条显示最新渲染帧和本地内存用量，展开后可查看驱动采样帧、活跃申请与整块容量、暂存环、退役记录和分类表。冻结同时保留显存快照和最新完成的 GPU 计时样本，两者分别标记帧号。需要严格同帧比较时使用[基准 CSV](../gpu-memory.md)或指定帧系统图。
+## 从按下鼠标到转动视角
 
-交互入口把相机及日夜控制作为帧输入交给场景，World 系统生成灯光与角色状态。UI 读出的实体编号随代次校验，分区卸载后不能继续使用上次检查器缓存的行号。实时遥测适合观察帧负载。要逐项核对前后置、空阶段和 GPU 跨队列等待，使用 [Studio 的离线系统图](../system-graphs.md)。
+1. [原生窗口消息](../../crates/engine-ui/src/viewport.rs#L143) 将指针交给当前视口的处理器。按下时记录按钮和起点，并取得指针捕获。移出视口后还会收到消息，坐标甚至能为负，解包时要保留符号。
+2. [Pointer::event](../../crates/engine-ui/src/viewport.rs#L85) 先看当前消息是否仍带有对应按钮的按下标志。若已松开就结束本次拖动。否则使用当前位置减去上一个位置，再除以显示缩放因子。中键发送 `Pan`，左右键发送 `MouseDelta`，滚轮单独发送 `Scroll`。
+3. [绑定转发器](../../crates/engine-ui/src/studio.rs#L63) 将事件送进 [输入通道](engine-telemetry.md)。[游戏循环](../../apps/citadel-studio/src/interactive.rs#L71) 依序取出，暂停与单步由应用处理，剩余交给 [相机路由](../../crates/engine-runtime/src/camera.rs#L203)。跟随模式有场景控制器时，移动和转向可以由场景接收。自由镜头收到拖动后直接应用位移差，鼠标位移已经积累了这段时间的运动，再乘帧长会让灵敏度随帧率改变。
+4. 匹配的按钮抬起、捕获被别的窗口取走或系统取消操作时清掉拖动状态。失焦还会触发 [reset_input](../../crates/engine-ui/src/studio.rs#L124)，终止捕获并发送 `Reset`，让下一次输入从干净的按键状态开始。
 
-## 从一次拖动追踪输入
+修改 Win32 回调时留意 `SetCapture` 与 `ReleaseCapture` 可能立即重入窗口过程。当前实现先取出并克隆处理器引用，再调用可能重入的 API，避免还借用着注册表就再次访问它。
 
-1. [原生子窗口](../../crates/engine-ui/src/viewport.rs)在按下时取得指针捕获。`WM_MOUSEMOVE` 根据上个位置计算增量。中键产生平移，其余两个按钮产生转向。释放、`WM_CANCELMODE` 或 `WM_CAPTURECHANGED` 会结束对应拖动。
-2. 如果指针移出视口后视角跳动，先验证捕获丢失以后没有消费上次按下的位置。`SetCapture` 与 `ReleaseCapture` 可能同步重入窗口过程，修改事件转发时要注意借用范围。
-3. [交互循环](../../apps/citadel-studio/src/interactive.rs) 每轮消费命令，切换自动镜头与自由镜头，再调用 `step_frame`。交互时间步限制到 0.0001 至 0.05 秒。拖动测试使用 `captured_drag_reaches_camera_and_stops_on_capture_loss`，巡游接管检查 `handoff_keeps_focus_and_can_interrupt_blend`。
-4. 性能面板显示的是最新收到的反馈。冻结 GPU 样本只固定查看的数据，游戏和 GPU 仍可继续前进。需要把具体实体、系统和批次对应起来时，另存一份固定帧的系统图。
+## 键盘和按钮的处理边界
 
-## 调用关系与源码
+[键名映射](../../crates/engine-ui/src/studio.rs#L20) 将方向键或 WASD 转成统一输入码。按下时忽略自动重复，同时更新修饰键。松开和修饰键变化也要送达。`F` 或 `Tab` 请求切换镜头，`P` 控制暂停，`N` 请求单步。角色在这些输入下能否跳跃或滑铲，由场景控制和 Mover 判断。
 
-| 方向 | 工作区包 |
+降噪、阴影等按钮通过 [命令通道](../../crates/engine-ui/src/studio.rs#L99) 传递请求。界面可以立即重绘按钮，但算法的切换和历史处理在运行时与渲染端完成。增加一个开关时，先约定发送什么命令、由谁持有真实状态、下一份遥测要反映什么，再加控件。
+
+## 点开一格街区时发生什么
+
+[分区地图](../../crates/engine-ui/src/studio/partition.rs#L17) 根据已有区块的范围计算位置。负坐标和相距很远的区块都保留空间关系，只为存在的格子建立控件。[列表](../../crates/engine-ui/src/studio/partition.rs#L55) 则按驻留状态过滤，优先展示活跃、实体多的区块，再用坐标稳定排序。列表有数量上限，地图上有而短列表里没有的区块未必已卸载。
+
+点格子发送坐标，检查常驻层发送单独的请求。[运行时生成详情](../../crates/engine-runtime/src/runtime/inspection.rs#L212) 后，[检查器](../../crates/engine-ui/src/studio/partition.rs#L387) 根据收到的结果显示实体。点击实体发送完整的带代际编号。区块卸载再加载后，旧行号和旧实体可能都已失效，不能用列表位置当身份。纯静态渲染块也可能没有对应的一行交互实体。
+
+## GPU 面板冻结了什么
+
+[采样开关](../../crates/engine-ui/src/studio/gpu.rs#L31) 仅在 GPU 页打开并且未冻结时请求周期采样。面板可以按提交次序看等待关系，也可以按耗时排序、过滤特定队列。切换隔离与重叠模式会清除旧冻结结果并重新请求采样。
+
+[冻结](../../crates/engine-ui/src/studio/gpu.rs#L141) 将最近完成的 GPU 帧和当下可用的内存记录一起留在面板上。游戏照常推进。两份记录保留各自的帧号，驱动预算还有独立的采样时间。要把某个慢 Pass 和一次上传对应起来，再查 [队列批次](engine-rhi-vulkan.md) 与 [系统图](../system-graphs.md)。离开 GPU 页会清掉冻结并停止面板采样，整个视图释放时发出关闭命令。
+
+## 工作区依赖
+
+| 关系 | 包 |
 | --- | --- |
-| 直接依赖 | [engine-telemetry](engine-telemetry.md)、[engine-runtime](engine-runtime.md)（仅测试） |
+| 直接依赖 | [engine-telemetry](engine-telemetry.md) |
 | 上层使用者 | [citadel-studio](citadel-studio.md) |
+| 仅测试时依赖 | [engine-runtime](engine-runtime.md) |
 
-[studio.rs](../../crates/engine-ui/src/studio.rs) · [viewport.rs](../../crates/engine-ui/src/viewport.rs) · [lib.rs](../../crates/engine-ui/src/lib.rs)
+## 验证
 
-## 排查和验证
-
-视角不转时按顺序检查原生事件、焦点、按键状态、控制器接管和巡游开关。渲染回读和离屏统计无法确认桌面窗口收到了鼠标输入。
-
-先运行界面包与 `engine-runtime` 的相机测试，然后在窗口中切换巡游、拖动、滚轮调速和切换焦点。当前离屏可靠性报告只验证相机路径及渲染输出。
+[Windows 拖动回归](../../crates/engine-ui/src/viewport.rs#L339) 构造指针消息并接到真实相机控制器，覆盖缩放、负坐标和捕获丢失。[稀疏地图测试](../../crates/engine-ui/src/studio/partition.rs#L582) 与 [列表筛选测试](../../crates/engine-ui/src/studio/partition.rs#L602) 覆盖空间显示。控制器属于测试依赖，发布依赖可以单独核对。
 
 ```powershell
-cargo check --locked -p engine-ui
-cargo test --locked -p engine-runtime
+cargo test --locked -p engine-ui
+cargo tree --locked -p engine-ui -e normal --depth 1
 ```
+
+真实窗口还要检查两次交接。拖动到视口外再松手，移回时不应继续转动。按住移动键切出窗口，松开后返回，镜头不应延续旧输入。若第一项失败先查捕获消息，若第二项失败先查焦点和重置事件。
