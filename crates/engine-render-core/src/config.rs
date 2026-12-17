@@ -185,6 +185,8 @@ pub struct GeometryTuning {
     pub instance_hiz: bool,
     pub node_hiz: bool,
     pub cluster_hiz: bool,
+    /// Conservative pixel-center rejection, independent of Hi-Z history.
+    pub cluster_samples: bool,
     /// Number of workgroups targeted before switching from two levels to one.
     pub expansion_groups: u32,
     /// Upper bound. Dense and sparse clusters compete by projected work within it.
@@ -200,6 +202,7 @@ impl Default for GeometryTuning {
             instance_hiz: true,
             node_hiz: true,
             cluster_hiz: true,
+            cluster_samples: true,
             expansion_groups: 256,
             software_triangle_px: Self::MAX_TRIANGLE_PX,
             software_brick_px: Self::MAX_BRICK_PX,
@@ -218,6 +221,7 @@ impl GeometryTuning {
             | (u32::from(self.instance_hiz) * INSTANCE_HIZ)
             | (u32::from(self.node_hiz) * NODE_HIZ)
             | (u32::from(self.cluster_hiz) * CLUSTER_HIZ)
+            | (u32::from(self.cluster_samples) * CLUSTER_SAMPLES)
     }
 }
 #[derive(Clone, Copy, Debug)]

@@ -124,15 +124,17 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint requested = WaveActiveCountBits(finer);
     if (WaveIsFirstLane() && requested > 0u) InterlockedAdd(args[CARGS_STAT_STREAM_REQUESTS],requested);
     float3 world_c = bounds.xyz;
-    float world_r = bounds.w;
     uint eff_mat_idx = d.material;
     bool is_brick = (m.flags & MESHLET_FLAG_VOXEL_BRICKS)!=0u;
     bool is_tri = !is_brick;
 
-    // Screen-space budgets choose the fast path within its hard bounds.
-    float cluster_max_px = 1e10;
-    float pixelsPerUnit = 0.0;
-    bool all_in_front = projectSphereScreenExtent(cam, world_c, world_r, cluster_max_px, pixelsPerUnit);
+    // Keep residency feedback above independent of subpixel jitter.
+    ClusterProjection projection=projectCluster(cam,bounds,d.simple && d.inflate==0,
+                                                  (float3x3)d.model,m.box_extent);
+    if ((cam.culling_flags & DAG_CULL_CLUSTER_SAMPLES)!=0u && !projection.touchesSample) return;
+    float cluster_max_px=projection.extentPx;
+    float pixelsPerUnit=projection.pixelsPerUnit;
+    bool all_in_front=projection.inFront;
 
     // Near-plane intersections and masked materials always use hardware.
     bool has_alpha_cutout = false;

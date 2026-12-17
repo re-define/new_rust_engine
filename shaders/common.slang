@@ -698,7 +698,7 @@ struct GpuVisFrameDesc {
     uint64_t trad_vis_p2_bda;
     uint64_t mat_pixel_list_bda;       // Compacted per-pixel coordinate list (`uint[W*H]`)!
     uint64_t mat_bin_meta_bda;         // `GpuShadingBinMeta[MATERIAL_BIN_COUNT]` (pixel_count, range_start, scatter_cursor)
-    uint64_t mat_args_bda;             // `VkDispatchIndirectCommand[6]` (`ceil(pixel_count / 64), 1, 1`)
+    uint64_t mat_args_bda;             // `VkDispatchIndirectCommand[MATERIAL_BIN_COUNT]` (`ceil(pixel_count / 64), 1, 1`)
     uint64_t cluster_args_bda;
     uint64_t shading_mask_bda;         // Packed 4-bit/pixel 8×8-tile ShadingMask (`8 uints / tile = 0.5 B/px`)!
     uint64_t world_surface_bda;        // Double-buffered `GpuWorldSurfaceParams` (128B global surface uniforms)
@@ -1082,29 +1082,49 @@ bool fitsMicroTriangleBudget(uint flags, float span, float limit, bool masked, b
     return !masked && limit > 0 && span <= limit && work <= (deformed ? 6.0 : 9.0);
 }
 
-// Project a sphere without projecting eight corners. For p = clip.xy / w,
-// a displacement v changes p_i by dot(row_i - p_i * row_w, v) / (w + dw).
-// The minimum denominator bounds the whole sphere. Multiplying once more
-// by w/minW bounds the derivative at *any* point of the sphere, including
-// off-axis sub-primitives. Works for perspective, jitter and ortho.
-bool projectSphereScreenExtent(GpuCamera cam, float3 center, float radius,
-                               out float extentPx, out float pixelsPerUnit) {
-    float4 clip = mul(cam.view_proj,float4(center,1.0));
-    float3 rw = cam.view_proj[3].xyz;
-    float minW = clip.w - radius * length(rw);
-    if (minW <= cam.cull_limits.w ||
-        clip.w - clip.z <= radius * length(rw-cam.view_proj[2].xyz)) {
-        extentPx = pixelsPerUnit = 1e30;
-        return false;
+// Raster workload is bounded by the whole sphere. For sample coverage we
+// can intersect it with a tighter oriented box on rigid, undisplaced meshes.
+// Both bounds use the same jittered projection as the raster pass.
+struct ClusterProjection {
+    bool inFront;
+    bool touchesSample;
+    float extentPx;
+    float pixelsPerUnit;
+};
+ClusterProjection projectCluster(GpuCamera cam, float4 bounds, bool rigid,
+                                 float3x3 model, float3 boxExtent) {
+    float4 clip=mul(cam.view_proj,float4(bounds.xyz,1));
+    float3 rw=cam.view_proj[3].xyz;
+    float radius=bounds.w;
+    float minW=clip.w-radius*length(rw);
+    if (minW<=cam.cull_limits.w ||
+        clip.w-clip.z<=radius*length(rw-cam.view_proj[2].xyz)) {
+        ClusterProjection nearPlane={false,true,1e30,1e30};
+        return nearPlane;
     }
-    float2 ndc = clip.xy / clip.w;
-    float2 gradient = float2(length(cam.view_proj[0].xyz - ndc.x * rw),
-                             length(cam.view_proj[1].xyz - ndc.y * rw));
-    float2 bound = gradient * (0.5 * float2(cam.screen_and_counts.xy)) / minW;
-    float scale = max(bound.x,bound.y);
-    extentPx = 2.0 * radius * scale;
-    pixelsPerUnit = scale * (clip.w / minW);
-    return true;
+    // For p=clip.xy/w and a world displacement v the change in p_i
+    // is dot(row_i-p_i*row_w,v)/(w+dw). minW bounds the denominator.
+    float2 ndc=clip.xy/clip.w;
+    float3 gx=cam.view_proj[0].xyz-ndc.x*rw;
+    float3 gy=cam.view_proj[1].xyz-ndc.y*rw;
+    float2 size=float2(cam.screen_and_counts.xy);
+    float2 toPixels=(0.5*size)/minW;
+    float2 bound=float2(length(gx),length(gy))*toPixels;
+    float scale=max(bound.x,bound.y);
+    float2 reach=radius*bound;
+    if (rigid) {
+        // The asset's local AABB and sphere have a common center.
+        float2 box=float2(dot(abs(mul(gx,model)),boxExtent),
+                          dot(abs(mul(gy,model)),boxExtent));
+        reach=min(reach,box*toPixels);
+    }
+    // Include 24.8 vertex snapping and floating-point roundoff. An
+    // interval missing all pixel centers on either axis cannot rasterize.
+    float2 offset=abs(frac((ndc*0.5+0.5)*size)-0.5);
+    bool hit=all(offset<=reach+(1.0/64.0+size*2e-6));
+    // w/minW bounds the local derivative even for off-axis sub-primitives.
+    ClusterProjection result={true,hit,2.0*radius*scale,scale*(clip.w/minW)};
+    return result;
 }
 
 // The first pass reprojects the previous-pose bounds, the second

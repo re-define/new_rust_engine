@@ -12,7 +12,17 @@ void depthContracts(uint* r,uint64_t scratch) {
     bool mask=true;
     [loop]for(uint i=0;i<64;i++)mask=mask && tileMorton(decodeMorton2D(i))==i;
     uint flags=(200u<<2)|0x12340002u;
-    r[0]=mask && sizeof(GpuVisFrameDesc)==200 &&
+    float3x3 basis=float3x3(1,0,0,0,1,0,0,0,1);
+    float3 bladeExtent=float3(.01,.3,.01);
+    bool center=projectCluster(cam,float4(p,.01),false,basis,bladeExtent).touchesSample;
+    bool miss=projectCluster(cam,float4(-1.5,.25,2,.01),false,basis,bladeExtent).touchesSample;
+    bool edge=projectCluster(cam,float4(0,0,2,.25),false,basis,bladeExtent).touchesSample;
+    bool nearPlane=projectCluster(cam,float4(0,0,.105,.01),false,basis,bladeExtent).touchesSample;
+    float4 blade=float4(-1.5,.25,2,.31);
+    bool box=projectCluster(cam,blade,true,basis,bladeExtent).touchesSample;
+    bool skinned=projectCluster(cam,blade,false,basis,bladeExtent).touchesSample;
+    r[0]=mask && center && !miss && edge && nearPlane && !box && skinned &&
+        sizeof(GpuVisFrameDesc)==200 &&
         fitsMicroTriangleBudget(flags,24.,28.,false,false) &&
         !fitsMicroTriangleBudget(flags,24.,28.,false,true) &&
         !fitsMicroTriangleBudget(flags,24.,28.,true,false) &&

@@ -58,6 +58,7 @@ fn single_level() -> GeometryTuning {
         instance_hiz: false,
         node_hiz: false,
         cluster_hiz: false,
+        cluster_samples: false,
         expansion_groups: 0,
         ..Default::default()
     }
@@ -169,6 +170,57 @@ fn ndag_raster_counters_leave_visibility_unchanged() -> Result<()> {
     assert!(boxes >= covered && covered >= lost && covered > 0);
     assert!(hw > 0 && hw >= hw_lost && mask >= cut);
     compare(&depth, &seen);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn ndag_sample_rejection_preserves_depth_across_pixel_phases() -> Result<()> {
+    let (mut engine, scene, cel) = fixture()?;
+    let raw = single_level();
+    let filtered = GeometryTuning {
+        cluster_samples: true,
+        ..raw
+    };
+    let limits = engine.render_config.page_budgets;
+    let mut saved = 0;
+    for jitter in [[0., 0.], [0.875, -0.75], [-0.375, 0.625]] {
+        let view = make_camera(
+            scene.camera(),
+            scene.sample_camera(0.57),
+            SIZE,
+            SIZE,
+            &cel,
+            [jitter[0] / SIZE[0] as f32, jitter[1] / SIZE[1] as f32],
+        );
+        let (depth, before) = capture(&mut engine, &view, cel.phase, raw, 8, FrameInput::WARMUP)?;
+        engine.render_config.page_budgets.geometry_installs = 0;
+        engine.render_config.page_budgets.texture_uploads = 0;
+        let (visible, after) = capture(
+            &mut engine,
+            &view,
+            cel.phase,
+            filtered,
+            8,
+            FrameInput::interactive(0., 0.),
+        )?;
+        engine.render_config.page_budgets = limits;
+        compare(&depth, &visible);
+        assert_eq!(
+            before.geom_stream_pages_resident,
+            after.geom_stream_pages_resident
+        );
+        println!(
+            "Sample phase {jitter:?} submitted triangles {} -> {}, bricks {} -> {}",
+            before.effective_cluster_tris_main,
+            after.effective_cluster_tris_main,
+            before.voxel_bricks_rendered,
+            after.voxel_bricks_rendered
+        );
+        assert!(after.effective_cluster_tris_main <= before.effective_cluster_tris_main);
+        saved += before.effective_cluster_tris_main - after.effective_cluster_tris_main;
+    }
+    assert!(saved > 0);
     Ok(())
 }
 

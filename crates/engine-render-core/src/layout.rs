@@ -191,6 +191,7 @@ pub mod culling {
         INSTANCE_HIZ: u32 = 1 << 1;
         NODE_HIZ: u32 = 1 << 2;
         CLUSTER_HIZ: u32 = 1 << 3;
+        CLUSTER_SAMPLES: u32 = 1 << 4;
     }
 }
 
