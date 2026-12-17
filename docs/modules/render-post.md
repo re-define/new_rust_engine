@@ -42,7 +42,7 @@
 
 ## 验证
 
-[曝光切换](../../apps/citadel-studio/src/capture/tests/optics.rs#L889)验证增益只应用一次。[后端失败测试](../../apps/citadel-studio/src/capture/tests/optics/reconstruction.rs#L149)检查启动和逐帧求值两类失败。
+[曝光切换](../../apps/citadel-studio/src/capture/tests/optics.rs#L890)验证增益只应用一次。[后端失败测试](../../apps/citadel-studio/src/capture/tests/optics/reconstruction.rs#L149)检查启动和逐帧求值两类失败。
 
 ```powershell
 cargo test --release --locked -p citadel-studio display_exposure_is_applied_once -- --ignored --test-threads=1
