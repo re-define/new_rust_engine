@@ -42,6 +42,9 @@ void ms_main(
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
     uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], DAG_TRI_LIMIT);
     bool valid = slot < total;
+    // Coverage-tested work is stored from the back of the same triangle list.
+    if (pc.count_word_idx==CARGS_HW_COVERAGE_PASS1+3u || pc.count_word_idx==CARGS_HW_COVERAGE_PASS2+3u)
+        slot=DAG_TRI_LIMIT-1u-slot;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     uint4 job = uint4(0u, 0u, 0xFFFF0000u, 0u);

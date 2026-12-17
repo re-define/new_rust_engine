@@ -255,6 +255,70 @@ fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()>
 
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
+fn ndag_coverage_and_opaque_jobs_share_a_list_without_writing_depth_through_holes() -> Result<()> {
+    let (mut engine, scene, cel) = fixture()?;
+    let assets = engine.assets.clone();
+    let view = sky_view(&scene, &cel);
+    let settings = GeometryTuning {
+        software_triangle_px: 0.,
+        raster_audit: true,
+        ..single_level()
+    };
+    let frame =
+        |e: &mut EngineRuntime| capture(e, &view, cel.phase, settings, 8, FrameInput::WARMUP);
+    let mesh = assets.insert_named("depth/mesh", primitives::uv_sphere(32, 24));
+    let back = assets.insert_named("depth/opaque", MaterialAsset::default());
+    let front = assets.insert_named("depth/coverage", MaterialAsset::default());
+    let spawn = |e: &mut EngineRuntime, material, position| -> Result<_> {
+        let id = e.world.spawn(EntitySpawnDesc {
+            mesh: mesh.id,
+            material,
+            world_position: position,
+            scale: Vec3::splat(1.6),
+            bounds_radius: 2.,
+            ..Default::default()
+        })?;
+        assert!(e.world.insert_component(
+            id,
+            ClusterGeometryComponent {
+                mode: GeometryMode::ClusterLod,
+                ..Default::default()
+            }
+        ));
+        Ok(id)
+    };
+    spawn(&mut engine, back.id, CENTER)?;
+    let (background, _) = frame(&mut engine)?;
+    spawn(&mut engine, front.id, CENTER - 5. * DIRECTION)?;
+    let (opaque, _) = frame(&mut engine)?;
+    let center = (SIZE[0] / 2 + SIZE[0] * (SIZE[1] / 2)) as usize;
+    assert!(opaque[center] >> 32 > background[center] >> 32 && background[center] >> 32 > 0);
+    for alpha in [0., 1.] {
+        assets.insert_with_id(
+            front.id,
+            MaterialAsset {
+                base_color: [1., 1., 1., alpha],
+                alpha_cutoff: 0.5,
+                ..Default::default()
+            },
+        );
+        let (seen, s) = frame(&mut engine)?;
+        let [_, _, _, _, samples, clipped, ..] = s.raster_work;
+        assert!(
+            samples > 0
+                && if alpha == 0. {
+                    clipped == samples
+                } else {
+                    clipped == 0
+                }
+        );
+        compare(&seen, if alpha == 0. { &background } else { &opaque });
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
 fn ndag_recovers_complete_cells_as_soon_as_the_occluder_leaves() -> Result<()> {
     let (mut engine, scene, cel) = fixture()?;
     let reference = single_level();

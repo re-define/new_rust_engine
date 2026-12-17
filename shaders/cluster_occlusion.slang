@@ -46,6 +46,22 @@ uint reserveTriangles(uint* args, uint word, bool active, bool main, bool softwa
     return WaveReadLaneFirst(base) + offset;
 }
 
+// Both hardware lists share the original allocation. Before independently
+// binning from opposite ends, grant at most DAG_TRI_LIMIT tickets in total.
+// Never let a full masked list overwrite an opaque job that is already live.
+bool admitHardware(uint* args, bool active, bool main) {
+    uint count=WaveActiveCountBits(active);
+    uint offset=WavePrefixCountBits(active);
+    uint base=0;
+    if (WaveIsFirstLane() && count!=0) {
+        InterlockedAdd(args[main ? CARGS_STAT_HW_DEMAND_P1 : CARGS_STAT_HW_DEMAND_P2],count,base);
+        uint accepted=min(count,DAG_TRI_LIMIT-min(base,DAG_TRI_LIMIT));
+        if (count!=accepted) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],count-accepted);
+    }
+    uint first=WaveReadLaneFirst(base);
+    return active && first+offset<DAG_TRI_LIMIT;
+}
+
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
@@ -127,14 +143,16 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     bool is_soft_tri = is_tri && all_in_front && (pc.out_soft_tri_bda != 0)
         && fitsMicroTriangleBudget(m.flags, cluster_max_px, cam.cull_limits.y, has_alpha_cutout,
                                    !d.simple && hasSkinPalette(inst,pc.skin_mats_bda));
-    bool is_hw_tri = is_tri && !is_soft_tri;
-
-    uint hw_slot = reserveTriangles(args, main ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2,
-                                    is_hw_tri, main, false);
+    bool hardware = admitHardware(args,is_tri && !is_soft_tri,main);
+    bool coverage = has_alpha_cutout || hlodMask(inst)!=0u;
+    uint front = reserveTriangles(args, main ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2,
+                                  hardware && !coverage,main,false);
+    uint back = reserveTriangles(args, main ? CARGS_HW_COVERAGE_PASS1 : CARGS_HW_COVERAGE_PASS2,
+                                 hardware && coverage,main,false);
     uint sw_slot = reserveTriangles(args, main ? CARGS_SW_TRI_PASS1 : CARGS_SW_TRI_PASS2,
-                                    is_soft_tri, main, true);
-    uint slot = is_soft_tri ? sw_slot : hw_slot;
-    bool emitted_tri = is_tri && slot < DAG_TRI_LIMIT;
+                                    is_soft_tri,main,true);
+    uint slot = is_soft_tri ? sw_slot : (coverage ? DAG_TRI_LIMIT-1u-back : front);
+    bool emitted_tri = (hardware || is_soft_tri) && slot < DAG_TRI_LIMIT;
     if (emitted_tri) {
         uint64_t dst = is_soft_tri ? pc.out_soft_tri_bda : pc.out_vis_tri_bda;
         ((uint2*)dst)[slot] = packTriangleJob(inst_idx, meshlet_idx, 0u, part_slot);

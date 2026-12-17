@@ -64,6 +64,8 @@ macro_rules! declare_pipelines {
             pub shadow_depth: vk::Pipeline,
             pub cluster_mesh: vk::Pipeline,
             pub cluster_mesh_audit: vk::Pipeline,
+            pub cluster_opaque: vk::Pipeline,
+            pub cluster_opaque_audit: vk::Pipeline,
             pub brick_mesh: vk::Pipeline,
             pub cluster_shadow_mesh: vk::Pipeline,
             pub brick_shadow_mesh: vk::Pipeline,
@@ -97,6 +99,8 @@ macro_rules! declare_pipelines {
                     shadow_depth: raster.shadow_depth,
                     cluster_mesh: raster.cluster_mesh,
                     cluster_mesh_audit: raster.cluster_mesh_audit,
+                    cluster_opaque: raster.cluster_opaque,
+                    cluster_opaque_audit: raster.cluster_opaque_audit,
                     brick_mesh: raster.brick_mesh,
                     cluster_shadow_mesh: raster.cluster_shadow_mesh,
                     brick_shadow_mesh: raster.brick_shadow_mesh,
@@ -116,6 +120,8 @@ struct RasterPipelines {
     shadow_depth: vk::Pipeline,
     cluster_mesh: vk::Pipeline,
     cluster_mesh_audit: vk::Pipeline,
+    cluster_opaque: vk::Pipeline,
+    cluster_opaque_audit: vk::Pipeline,
     brick_mesh: vk::Pipeline,
     cluster_shadow_mesh: vk::Pipeline,
     brick_shadow_mesh: vk::Pipeline,
@@ -135,6 +141,8 @@ fn raster_pipelines(
     let [
         cluster_mesh,
         cluster_mesh_audit,
+        cluster_opaque,
+        cluster_opaque_audit,
         brick_mesh,
         cluster_shadow_mesh,
         brick_shadow_mesh,
@@ -150,6 +158,16 @@ fn raster_pipelines(
             pool.raster(
                 Mesh(shaders::CLUSTER_MESH_MESH),
                 Some(shaders::VIS_TRI_AUDIT_FRAG),
+                depth,
+            )?,
+            pool.raster(
+                Mesh(shaders::CLUSTER_MESH_MESH),
+                Some(shaders::VIS_OPAQUE_FRAG),
+                depth,
+            )?,
+            pool.raster(
+                Mesh(shaders::CLUSTER_MESH_MESH),
+                Some(shaders::VIS_OPAQUE_AUDIT_FRAG),
                 depth,
             )?,
             pool.raster(
@@ -179,7 +197,7 @@ fn raster_pipelines(
             )?,
         ]
     } else {
-        [vk::Pipeline::null(); 7]
+        [vk::Pipeline::null(); 9]
     };
     let raster = RasterPipelines {
         geometry_vis: pool.raster(
@@ -194,6 +212,8 @@ fn raster_pipelines(
         )?,
         cluster_mesh,
         cluster_mesh_audit,
+        cluster_opaque,
+        cluster_opaque_audit,
         brick_mesh,
         cluster_shadow_mesh,
         brick_shadow_mesh,

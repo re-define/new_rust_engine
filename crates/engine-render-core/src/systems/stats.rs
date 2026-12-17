@@ -86,7 +86,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
         queue_demand: [
             [peak(key::BVH_MAIN), peak(key::BVH_RECOVERY)],
             [key::CAND_PASS1, key::CAND_PASS2].map(demand),
-            [key::HW_TRI_PASS1, key::HW_TRI_PASS2].map(demand),
+            [ca[key::STAT_HW_DEMAND_P1], ca[key::STAT_HW_DEMAND_P2]],
             [key::SW_TRI_PASS1, key::SW_TRI_PASS2].map(demand),
             [key::HW_BRICK_PASS1, key::HW_BRICK_PASS2].map(demand),
             [key::SW_BRICK_PASS1, key::SW_BRICK_PASS2].map(demand),

@@ -98,7 +98,7 @@ pub(super) fn hardware(
     if dag_active && let Some(mesh_fn) = env.gpu_scene.device.mesh_shader_fn.as_ref() {
         let [tri_word, brick_word] = lists.hw_words;
         let rec = env.begin_secondary(0, vk::Format::D32_SFLOAT, extent)?;
-        let tri_pc = ClusterMeshPush {
+        let mut tri_pc = ClusterMeshPush {
             camera_bda: cam_bda,
             instances_bda: inst_bda,
             materials_bda: mat_bda,
@@ -110,13 +110,22 @@ pub(super) fn hardware(
             count_word_idx: tri_word + 3,
             pass_bit,
         };
-        rec.bind_graphics_pipeline(if env.config.geometry.raster_audit {
-            scene.pipelines.cluster_mesh_audit
+        let coverage_word = phase.choose(
+            cluster_args::HW_COVERAGE_PASS1,
+            cluster_args::HW_COVERAGE_PASS2,
+        );
+        let p = &scene.pipelines;
+        let (opaque, coverage) = if env.config.geometry.raster_audit {
+            (p.cluster_opaque_audit, p.cluster_mesh_audit)
         } else {
-            scene.pipelines.cluster_mesh
-        });
-        rec.push_constants(&tri_pc);
-        rec.draw_mesh_tasks_indirect_ext(mesh_fn, cluster_args_buf, u64::from(tri_word) * 4, 1, 16);
+            (p.cluster_opaque, p.cluster_mesh)
+        };
+        for (word, pipeline) in [(tri_word, opaque), (coverage_word, coverage)] {
+            tri_pc.count_word_idx = word + 3;
+            rec.bind_graphics_pipeline(pipeline);
+            rec.push_constants(&tri_pc);
+            rec.draw_mesh_tasks_indirect_ext(mesh_fn, cluster_args_buf, u64::from(word) * 4, 1, 16);
+        }
 
         let brk_pc = BrickMeshPush {
             camera_bda: cam_bda,

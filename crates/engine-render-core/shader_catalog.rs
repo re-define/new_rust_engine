@@ -210,6 +210,8 @@ pub fn catalog() -> (Vec<Target>, String) {
         raster("CLUSTER_MESH_MESH", "cluster_mesh", "ms_main", "mesh", "cluster_mesh.mesh", &[]),
         raster("VIS_TRI_FRAG", "vis_tri_frag", "fs_main", "fragment", "vis_tri.frag", &[1]),
         raster("VIS_TRI_AUDIT_FRAG", "vis_tri_frag", "fs_audit", "fragment", "vis_tri_audit.frag", &[1]),
+        raster("VIS_OPAQUE_FRAG", "vis_tri_frag", "fs_opaque", "fragment", "vis_opaque.frag", &[1]),
+        raster("VIS_OPAQUE_AUDIT_FRAG", "vis_tri_frag", "fs_opaque_audit", "fragment", "vis_opaque_audit.frag", &[1]),
         raster("BRICK_MESH_MESH", "brick_mesh", "ms_main", "mesh", "brick_mesh.mesh", &[]),
         raster("BRICK_FRAG_FRAG", "brick_frag", "fs_main", "fragment", "brick_frag.frag", &[0, 1, 2, 3, 4, 5, 6, 7]),
         raster("CLUSTER_SHADOW_MESH", "cluster_shadow_mesh", "ms_main", "mesh", "cluster_shadow.mesh", &[]),

@@ -25,14 +25,14 @@ struct ClusterVisFragIn {
     [[vk::location(1)]] nointerpolation uint3 vis_meta : TEXCOORD1; // visibility ID, material slot, HLOD mask
 };
 
-void drawCluster<let AUDIT : bool>(ClusterVisFragIn inp) {
+void drawCluster<let AUDIT : bool, let OPAQUE : bool>(ClusterVisFragIn inp) {
     uint2 px = uint2(inp.clip_pos.xy);
-    if (!hlodCovers(inp.vis_meta.z, px)) discard;
+    if (!OPAQUE && !hlodCovers(inp.vis_meta.z, px)) discard;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.y];
     uint64_t fb=0;
     if (AUDIT) fb=((GpuVisFrameDesc*)cam.vis_frame_bda)->feedback_bda;
-    if (mat.pbr_params.z > 0.0) {
+    if (!OPAQUE && mat.pbr_params.z > 0.0) {
         bool reject=coverage(cam,pc.vt_table_bda,mat,inp.uv,ddx(inp.uv),ddy(inp.uv))<mat.pbr_params.z;
         if (AUDIT) {
             auditSum(fb,FB_AUDIT_HW_MASK,1);
@@ -51,6 +51,14 @@ void drawCluster<let AUDIT : bool>(ClusterVisFragIn inp) {
 }
 
 [shader("fragment")]
-void fs_main(ClusterVisFragIn inp) { drawCluster<false>(inp); }
+void fs_main(ClusterVisFragIn inp) { drawCluster<false,false>(inp); }
 [shader("fragment")]
-void fs_audit(ClusterVisFragIn inp) { drawCluster<true>(inp); }
+void fs_audit(ClusterVisFragIn inp) { drawCluster<true,false>(inp); }
+
+// Depth may be written before shading only when no lane can discard.
+[shader("fragment")]
+[earlydepthstencil]
+void fs_opaque(ClusterVisFragIn inp) { drawCluster<false,true>(inp); }
+[shader("fragment")]
+[earlydepthstencil]
+void fs_opaque_audit(ClusterVisFragIn inp) { drawCluster<true,true>(inp); }
