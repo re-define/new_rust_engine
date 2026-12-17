@@ -35,6 +35,35 @@ import common;
 #include "reconstruction_guides.slang"
 #include "reflection_filter.slang"
 #include "tests/sampling_contracts.slang"
+void displayContracts(uint* r) {
+    DisplayHistory old = (DisplayHistory)0;
+    bool exact = true;
+    [loop] for (uint i = 0; i < 32u * 3u * 64u; ++i) {
+        old.surface = 1u + i / 192u;
+        old.direction = (i / 64u) % 3u;
+        old.contrast = float(i & 63u) / 63.0;
+        float a = packDisplayHistory(false, old);
+        DisplayHistory read = unpackDisplayHistory(a);
+        exact = exact && (asuint(a) & 8191u) == 0u && a >= 1 && a < 64 && read.surface == old.surface &&
+                read.direction == old.direction && abs(read.contrast - old.contrast) < 0.00001;
+    }
+    r[0] = exact;
+    r[1] = displaySurface(0) == 0 && displaySurface(2048) == 32 &&
+           packDisplayHistory(true, old) < 0.5 && unpackDisplayHistory(0.5).surface == 0;
+    old.surface = displaySurface(73);
+    old.direction = 0;
+    DisplayHistory next = old;
+    r[2] = deferDisplayClamp(old, next, float3(0,0.3,0.1), 0, true, 0) == 1 && next.direction == 1;
+    old = unpackDisplayHistory(packDisplayHistory(false, next));
+    r[3] = deferDisplayClamp(old, next, 0.2, 0, true, 0) == 0;
+    r[4] = deferDisplayClamp(old, next, -0.2, 0, true, 0) == 1 && next.direction == 2;
+    r[5] = deferDisplayClamp(old, next, -0.2, 1, true, 0) == 0;
+    r[6] = deferDisplayClamp(old, next, -0.2, 0, false, 0) == 0;
+    r[7] = deferDisplayClamp(old, next, -0.2, 0, true, 1) == 0;
+    next.surface = displaySurface(74);
+    r[8] = deferDisplayClamp(old, next, -0.2, 0, true, 0) == 0;
+}
+
 void mipContracts(uint* r) {
     GpuVtDescriptor d=(GpuVtDescriptor)0;
     d.cutoff=128;
@@ -614,6 +643,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     depthContracts(r+244,pc.output+2304);
     coverageContracts(r+256);
     mipContracts(r+263);
+    displayContracts(r+269);
     r[384]=svtTileKey(0,0,0,0);
     r[385]=svtTileKey(18,0,32,0);
     r[386]=svtTileKey(124,1,0,63);

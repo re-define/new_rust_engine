@@ -1,5 +1,5 @@
 // Resolve scene-linear HDR before metering and bloom. History alpha carries
-// a sky/geometry bit and contrast memory. Current alpha is the surface's
+// a surface hint, clamp direction and contrast. Current alpha is the surface's
 // candidate change signal and is consumed here, never copied to history.
 import common;
 #include "camera_response.slang"
@@ -89,7 +89,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
     float3 curHdr = max(curSample.rgb, 0.0);
     bool isSky = curSample.a < 0.5;
     float3 resolvedHdr = curHdr;
-    float edgeMemory = 0;
+    DisplayHistory next = (DisplayHistory)0;
 
     float2 texSize = float2(pc.width, pc.height);
     float2 uv = (float2(tid.xy) + 0.5) / texSize;
@@ -142,6 +142,7 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
             vel = prevClip.w > 0 ? (curNdc - prevNdc) * 0.5 : float2(2.0);
         } else {
             float4 motion = gTextures[pc.motion_slot].Load(int3(tid.xy, 0));
+            next.surface = displaySurface(motion.w);
             vel = motion.z > 0 ? motion.xy : float2(2.0);
         }
 
@@ -163,9 +164,10 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
             // Halton phase. Decay a local contrast bound across those misses.
             // Both surfaces have to be stationary. Moving pixels, invalid
             // reprojection and camera cuts clear the bound immediately.
-            float previousRange = frac(gTextures[pc.history_slot].Load(int3(tid.xy, 0)).a) * 4;
+            DisplayHistory prior = unpackDisplayHistory(gTextures[pc.history_slot].Load(int3(tid.xy, 0)).a);
+            float previousRange = prior.contrast;
             float stillness = 1.0 - smoothstep(0.03,0.4,speed);
-            edgeMemory = max(edgeContrast, 0.716 * previousRange) * stillness;
+            next.contrast = max(edgeContrast, 0.716 * previousRange) * stillness;
             float slack = saturate(previousRange - edgeContrast) * (0.74 * stillness);
             cmin -= slack;
             cmax += slack;
@@ -174,16 +176,18 @@ void cs_taa(uint3 tid : SV_DispatchThreadID) {
             float3 clampedHist = clamp(histGcs, cmin, cmax);
             float3 curGcs = filtered / (dot(wx,float3(1)) * dot(wy,float3(1)));
 
-            float baseAlpha = lerp(clamp(cam.jitter_and_flags.z * 0.50, 0.065, 0.14), 0.037, max(thinRelax,saturate(edgeMemory*2)));
+            float baseAlpha = lerp(clamp(cam.jitter_and_flags.z * 0.50, 0.065, 0.14), 0.037, max(thinRelax,saturate(next.contrast*2)));
             float reactive = resolveChange(curSample.a, changeSum, histGcs, nbMin, nbMax);
             float alpha=max(reactive,lerp(baseAlpha,0.38,saturate(speed*0.18)));
-            edgeMemory*=1-reactive;
+            next.contrast *= 1 - reactive;
+            float keep = deferDisplayClamp(prior, next, clampedHist - histGcs, speed, any(phase != 0), reactive);
+            clampedHist = lerp(clampedHist, histGcs, keep);
             resolvedHdr = gcsToLinear(lerp(clampedHist, curGcs, alpha));
         }
     }
 
-    // Store Post-TAA HDR + sky mask (`0.0` sky, `1.0` scene) into `taa_history_next` for Bloom, Exposure & Tonemap!
-    gStorageImages[pc.out_history_slot][tid.xy] = float4(resolvedHdr, (isSky ? 0.0 : 1.0) + edgeMemory * 0.25);
+    // Tonemapping distinguishes sky from geometry at alpha 0.5.
+    gStorageImages[pc.out_history_slot][tid.xy] = float4(resolvedHdr, packDisplayHistory(isSky, next));
 }
 
 // =============================================================================
