@@ -9,7 +9,7 @@
 [逻辑依赖](../../crates/render-effects/src/schedule.rs)为反射、透射、大气和粒子分别命名。实际颜色存储会轮换。跟踪某一像素时，应查每一步录制时黑板中的 `resolved_lighting` 当前指向哪张图。
 
 1. [反射追踪](../../crates/render-effects/src/reflections.rs#L48)需要已经合成的漫反射与直接光、单独的 `SkySpecular`、表面和视图。混合模式可以请求场景求交。只有明确要求生产缓存且后端支持时才会为反射额外申领，默认只借用已提供的缓存。
-2. 追踪先写 [SpecularSignal](../../crates/engine-render-core/src/signals.rs#L79)。可选重采样还写实际射线路径，[时域滤波](render-denoise.md)可据此检查倒影端点。[合成](../../crates/render-effects/src/reflections.rs#L199)才把新颜色写到另一张图并交换句柄。命中黑墙时，结果应能比原有天空更暗。推导见[反射](../lighting/reflection.md)。
+2. 追踪先写 [SpecularSignal](../../crates/engine-render-core/src/signals.rs#L70)。可选重采样还写实际射线路径，[时域滤波](render-denoise.md)可据此检查倒影端点。[合成](../../crates/render-effects/src/reflections.rs#L199)才把新颜色写到另一张图并交换句柄。命中黑墙时，结果应能比原有天空更暗。推导见[反射](../lighting/reflection.md)。
 3. [透射](../../crates/render-effects/src/transmission.rs#L30)检查选项和场景是否有透射材质。生效时读到的是上一步已经交换过的颜色，写入另一张图，再交换。薄片与有体积的实心玻璃如何寻找背景见[透射与介质](../lighting/transmission.md)。若关闭反射，透射仍有上游照明可读。
 4. [大气合成](../../crates/render-effects/src/lib.rs#L172)依据可见深度、天空视图和空中透视产生 HDR。可选雾在独立阶段先注入局部光和散射，再沿视线积分。即使关闭雾，仍要绘制天空并把表面结果送到 HDR。
 5. [粒子阶段](../../crates/render-effects/src/schedule.rs#L109)在 HDR 上合成，之后才交给[重建和泛光](render-post.md)。这类亮点能产生镜头光晕。它们没有作为本帧早先的局部光源进入选灯表。
@@ -37,7 +37,7 @@
 
 ## 验证
 
-[黑墙遮住天空](../../apps/citadel-studio/src/capture/tests/optics.rs#L530)检查能否扣回环境项。[玻璃测试](../../apps/citadel-studio/src/capture/tests/optics.rs#L752)分别验证薄片、实心物和遮挡。第三条命令导出带 PCG 点和雪花的执行图，便于核对粒子阶段。
+[黑墙遮住天空](../../apps/citadel-studio/src/capture/tests/optics.rs#L713)检查能否扣回环境项。[玻璃测试](../../apps/citadel-studio/src/capture/tests/optics.rs#L935)分别验证薄片、实心物和遮挡。第三条命令导出带 PCG 点和雪花的执行图，便于核对粒子阶段。
 
 ```powershell
 cargo test --release --locked -p citadel-studio reflection_replaces_sky -- --ignored --test-threads=1
