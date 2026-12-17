@@ -94,8 +94,8 @@ pub struct GpuStreamStats {
     pub radiance: [u32; 6],
     /// Additional compatible observations incorporated in this publication.
     pub radiance_merged: u32,
-    /// Backfacing first-bounce strata omitted after subdivision.
-    pub gi_saved_rays: u32,
+    /// Screen probes whose receiver footprint has insufficient pixel history.
+    pub gi_disoccluded: u32,
     /// Screen-first hits, primary hardware queries, resumed queries, hits
     /// reusing a screen texel, diffuse bounces, hardware bounces, and the
     /// separate World Cache screen-hit and hardware path segment counts.
@@ -112,7 +112,7 @@ pub struct GpuStreamStats {
     pub mega_work: [u32; 4],
     /// Fresh, reprojected, bicubic and history-only direct receivers.
     pub direct_history: [u32; 4],
-    /// Fresh, reprojected, fast-moving and clamped final gather receivers.
+    /// Fresh, reprojected, fast-updating and age-limited final gather receivers.
     pub gather_history: [u32; 4],
     /// Fresh, temporal, spatial and reused specular proposals.
     pub reflection_resampling: [u32; 4],
@@ -129,7 +129,7 @@ pub struct GpuStreamStats {
     pub probe_coverage: [u32; 3],
     /// Unsupported receivers recovered by current world data or pixel history.
     pub probe_recovery: [u32; 2],
-    /// Split cells, history and far-guided cells, reused, changed and live bins.
+    /// Split cells, history and far-guided cells, stationary, moving and measured bins.
     /// Last count is the intersection of history and far-guided cells.
     pub probe_directions: [u32; 7],
     /// Tile-center samples, candidate sum, filtered tiles, stochastic tiles.

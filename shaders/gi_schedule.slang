@@ -4,7 +4,7 @@
 groupshared DiffuseSH sharedBrdf;
 groupshared float2 energies[PROBE_RAYS];
 groupshared uint ranked[PROBE_RAYS];
-groupshared uint localCount,groupOffset;
+groupshared uint groupOffset;
 groupshared ProbeHistory sharedHistory;
 
 float2 groupTotal(float2 value,uint lane) {
@@ -19,8 +19,8 @@ float2 groupTotal(float2 value,uint lane) {
 
 // Use one stable total order. Donors sort last. A split replaces the
 // original sample plus three donors by all four children of its stratum.
-uint2 refineDirection(uint lane,float density,float cosine) {
-    bool donor=canDonate(cosine,density);
+uint2 refineDirection(uint lane,float density) {
+    bool donor=canDonate(density);
     uint priority=donor?0u:1u+uint(round(min(density,64.0)*65536.0));
     uint rank=rank64((priority<<6u)|(63u-lane),lane);
     ranked[rank]=lane;
@@ -29,7 +29,7 @@ uint2 refineDirection(uint lane,float density,float cosine) {
     uint target=donor?reverse/3u:rank;
     if(target>=16)return uint2(lane,0);
     if(sampleKeys[ranked[61u-3u*target]]<64u &&
-            sampleKeys[ranked[target]]>=(65537u<<6u)) {
+            sampleKeys[ranked[target]]>=64u) {
         return uint2(ranked[target],donor?2u+reverse%3u:1u);
     }
     return uint2(lane,0);
@@ -92,7 +92,6 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     if(p.normal.w<=0)return;
     uint64_t fb=viewFeedback(cam);
     if(lane<8)guideCorners[lane]=guideCorner(cam,p.position.xyz,lane);
-    if(lane==0)localCount=0;
     if(lane==0) {
         sharedBrdf=probeDistributions(pc.rayLights)[index];
         sharedBrdf.first.w=abs(sharedBrdf.first.w);
@@ -103,45 +102,37 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         h.covered=1;
         [unroll]for(uint k=0;k<8;k++)h.covered&=uint(guideCorners[k].physical!=0);
         sharedHistory=h;
-        ((ProbeHistory*)pc.scratch)[index]=h;
     }
     GroupMemoryBarrierWithGroupSync();
     float3 d=screenLayout.baseDirection(lane);
-    float cosine=dot(p.normal.xyz,d);
-    float brdf=diffuseDensity(sharedBrdf,d);
-    BinHistory prior=binHistory(lane,sharedHistory);
-    float confidence=prior.support>=0.08 && prior.distance>0 ? prior.coverage : 0;
-    float2 field=float2(lightLuma(prior.value.rgb),1)*confidence;
+    float brdf=0.25*diffuseDensity(sharedBrdf,d);
+    float2 prior=directionalPrior(lane,sharedHistory);
     float2 distant=0;
-    if(pc.directional!=0 && cosine>0 && confidence<1)
-        distant=(1-confidence)*farGuide(cam,d);
-    field+=distant;
-    accumulateCounter(fb,FB_GI_LIT_HISTORY,uint(confidence>0));
+    if(pc.directional!=0 && prior.y<1)
+        distant=farGuide(cam,d);
+    accumulateCounter(fb,FB_GI_LIT_HISTORY,uint(prior.y>0));
     accumulateCounter(fb,FB_GI_LIT_FAR,uint(distant.y>0));
-    accumulateCounter(fb,FB_GI_LIT_MIXED,uint(confidence>0 && distant.y>0));
-    float density=probeDensity(brdf,field,groupTotal(field,lane));
-    uint2 leaf=refineDirection(lane,density,cosine);
+    accumulateCounter(fb,FB_GI_LIT_MIXED,uint(prior.y>0 && distant.y>0));
+    // Uncovered energy comes from the trilinear cache footprint. If there
+    // is no reliable footprint use uniform incoming radiance.
+    float light=prior.x+(1-prior.y)*distant.x;
+    if(prior.y<1 && distant.y<=0)light=1;
+    float2 total=groupTotal(float2(light,1),lane);
+    float density=jointDensity(brdf,light,total.x/total.y);
+    uint2 leaf=refineDirection(lane,density);
     accumulateCounter(fb,FB_GI_SPLIT,leaf.y==1?1u:0u);
 
-    // Compact useful leaves before the expensive ray kernel. Subgroups
-    // reserve a range inside this probe, then lane zero reserves once
-    // globally. Neither reduction assumes a device subgroup width.
-    float3 dir=probeRay(leaf.x,leaf.y,probePhase(cam,p,index,grid,pc.noise));
-    uint active=uint(dot(dir,p.normal.xyz)>0);
-    uint live=WaveActiveSum(active);
-    uint rank=WavePrefixSum(active);
-    uint start=0;
-    if(WaveIsFirstLane())InterlockedAdd(localCount,live,start);
-    rank+=WaveReadLaneFirst(start);
-    GroupMemoryBarrierWithGroupSync();
+    // A split consumes exactly three low-PDF cells. Every probe retains
+    // its 64-ray budget, including the back hemisphere and foliage.
     uint* queue=(uint*)pc.work;
     if(lane==0) {
-        uint base=reserveJobs64(queue,localCount);
+        uint base=reserveJobs64(queue,PROBE_RAYS);
         groupOffset=base;
-        probes[index].radiance.yz=asfloat(uint2(base|(sharedHistory.covered<<31),localCount));
+        uint flags=(asuint(p.radiance.z)!=0?PROBE_FOLIAGE:0u) | (p.radiance.y>0?PROBE_YOUNG:0u);
+        uint meta=PROBE_RAYS|flags|packPair(float2(0,sharedHistory.speed));
+        probes[index].radiance.yz=asfloat(uint2(base|(sharedHistory.covered<<31),meta));
         incrementCounter(fb,index<uniformCount(grid)?FB_GI_PRIMARY:FB_GI_EDGE);
-        accumulateCounter(fb,FB_GI_SAVED_RAYS,PROBE_RAYS-localCount);
     }
     GroupMemoryBarrierWithGroupSync();
-    if(active!=0)queue[4+groupOffset+rank]=rayJob(index,leaf.x,leaf.y);
+    queue[4+groupOffset+lane]=rayJob(index,leaf.x,leaf.y);
 }

@@ -99,8 +99,4 @@ float jointDensity(float brdf,float light,float meanLight) {
     float relative=max(0.,light)/meanLight;
     return max(brdf*relative,brdf>=0.1?0.1:0.);
 }
-float probeDensity(float brdf,float2 observed,float2 total) {
-    float mean=total.x/max(total.y,1.e-6);
-    return jointDensity(brdf,observed.x+mean*saturate(1.-observed.y),mean);
-}
 #endif

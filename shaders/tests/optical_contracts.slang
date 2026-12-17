@@ -6,6 +6,8 @@ import common;
 #include "sampling/sequence.slang"
 #include "sampling/emitter.slang"
 #include "tests/emitter_contracts.slang"
+#include "gi_control.slang"
+#include "tests/gather_contracts.slang"
 #include "sampling/microfacet.slang"
 #include "sampling/ray_origin.slang"
 #include "world_cache.slang"
@@ -21,6 +23,7 @@ import common;
 #include "sampling/validation.slang"
 #include "sampling/irradiance.slang"
 #include "probe_directions.slang"
+#include "screen_irradiance.slang"
 #include "sampling/distribution.slang"
 #include "sampling/budget.slang"
 #include "radiance_cache.slang"
@@ -311,12 +314,12 @@ void main(uint3 thread:SV_DispatchThreadID) {
             contiguous=contiguous && nextSlot==probeCapacity(shape) && nextSlot==w*h+(w*h+1)/2;
         }
     }
-    r[101]=contiguous && sizeof(DirectionTile)==16+12*PROBE_RAYS && sizeof(DirectionBin)==12 &&
+    r[101]=contiguous && sizeof(DirectionTile)==16+8*PROBE_RAYS && sizeof(DirectionBin)==8 &&
            equalAreaNeighbor(int2(-1,2),8)==40 && equalAreaNeighbor(int2(8,2),8)==47 &&
            equalAreaNeighbor(int2(-1,-1),8)==63;
-    DirectionBin testBin=encodeBin(float4(0.25,2,4,17),-1.25,2.5,5);
-    r[102]=all(abs(binValue(testBin)-float4(0.25,2,4,17))<0.001) &&
-        binArea(testBin)==2.5 && hitDistance(testBin)==-1.25 && unpackPair(testBin.support).y==5 &&
+    DirectionBin testBin=encodeBin(float3(0.25,2,4),1.25,0.75,0.25);
+    r[102]=all(abs(binValue(testBin)-float3(0.25,2,4))<0.001) &&
+        binArea(testBin)==0.75 && hitDistance(testBin)==1.25 && movingArea(testBin)==0.25 &&
         probeHitAgreement(up,0,1,1)==1 && probeHitAgreement(up,0,-1,1)==0 &&
         probeHitAgreement(up,float3(1,0,0),1,1,true)==1 && probeHitAgreement(up,0,-1,1,true)==0 &&
         probeHitAgreement(float3(0,0,1),float3(1,0,0),1,40)==0 &&
@@ -346,9 +349,9 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[109]=jointDensity(1,0,1)>0 && jointDensity(1,2,1)>jointDensity(1,1,1) &&
            jointDensity(0,1,1)==0 && lightingDensity(float3(0,0,4))>lightingDensity(0) &&
            jointDensity(2,0,1)==0.1 && jointDensity(2,0,0)==2 &&
-           probeDensity(1,float2(0,0),float2(8,4))==1 &&
-           probeDensity(1,float2(1,0.25),float2(8,4))==1.25;
-    r[110]=canDonate(-0.9,0.05) && !canDonate(-0.49,0.05) && !canDonate(-0.6,0.11);
+           jointDensity(1,2,2)==1 &&
+           jointDensity(1,2.5,2)==1.25;
+    r[110]=canDonate(0.05) && !canDonate(0.10) && !canDonate(0.11);
     bool subdivisions=true;
     [loop]for(uint pidx=0;pidx<RC_BASE;pidx++) {
         [loop]for(uint child=0;child<4;child++) {
@@ -532,4 +535,6 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[168]=all(counts==uint3(64,64,128));
     samplingContracts(r+169);
     emitterContracts(r+201);
+    gatherContracts(r+211);
+    irradianceContracts(r+221);
 }

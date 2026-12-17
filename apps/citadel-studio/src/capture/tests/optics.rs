@@ -462,14 +462,14 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert_eq!(screen, screen_hits + projected);
     assert!(resumed <= first && projected <= first && hw_bounces <= bounces);
     let probes = main + adaptive;
-    assert_eq!(rays + stats.gi_saved_rays, 64 * probes);
-    assert!((16 * probes..=64 * probes).contains(&rays));
-    let [split, history, guide, reused, changed, bins, mixed] = stats.probe_directions;
+    assert_eq!(rays, 64 * probes);
+    assert!(stats.gi_disoccluded <= probes);
+    let [split, history, guide, still, moving, bins, mixed] = stats.probe_directions;
     assert!(mixed <= history.min(guide));
     assert!(split <= 16 * probes && history + guide - mixed <= 64 * probes);
     // One bin per traced base direction. Refined children can only
     // reduce a group of up to four live jobs into the same bin.
-    assert!(bins > 0 && bins <= rays && rays - bins <= 3 * split && reused + changed <= bins);
+    assert!(bins > 0 && bins <= rays && rays - bins <= 3 * split && still + moving == bins);
     assert!(candidates >= adaptive && pixels > gaps);
     assert!(hits > 0 && parents <= hits && hits <= queries);
     assert!(queries <= reads && reads <= 2 * queries);

@@ -9,7 +9,7 @@ import common;
 
 struct FieldPush {
     uint64_t camera,vis,data,samples,cache,historySrc,historyDst,guide;
-    uint gbuf,motion,indirect,_pad;
+    uint gbuf,motion,indirect,noise;
 };
 [[vk::push_constant]] ConstantBuffer<FieldPush> pc;
 #include "gi_receiver.slang"
@@ -20,6 +20,7 @@ uint fieldMode(GpuCamera cam) {
 bool historyValid(GpuCamera cam) {
     return pc.historySrc!=0 && validPixels(cam,pc.historySrc,fieldMode(cam));
 }
+#include "gi_control.slang"
 #include "gi_temporal.slang"
 
 struct FieldSample {
@@ -115,17 +116,15 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
             e.radiance=float4(unpackRadiance(receiver.incoming),asfloat(receiver.moment));
         }
     }
-    float4 value=e.radiance;
-    uint age;
-    uint lights=historyLighting(cam,s.p);
-    value=accumulate(cam,id.xy,s.n,motion,value,lights,covered,0,age);
-    ((uint4*)pc.historyDst)[idx]=encodePixel(value,depth,motion.w,age,s.n,lights);
+    bool rescued;
+    float3 value=accumulateGather(cam,id.xy,s,depth,motion,e.radiance.rgb,covered,0,rescued);
+    if(rescued)incrementCounter(feedback,FB_GI_HISTORY_RESCUE);
     if(pc.guide!=0) {
         float distance=e.inverseHit>1.e-5?min(1.0/e.inverseHit,65504.0):65504.0;
-        float change=saturate(lightLuma(abs(e.radiance.rgb-value.rgb))*2.0);
+        float change=saturate(lightLuma(abs(e.radiance.rgb-value))*2.0);
         ((uint*)pc.guide)[idx]=packPair(float2(distance,change));
     }
     float4 indirect=gStorageImages[pc.indirect][id.xy];
-    indirect.rgb+=s.diffuseScale*value.rgb;
+    indirect.rgb+=s.diffuseScale*value;
     gStorageImages[pc.indirect][id.xy]=indirect;
 }

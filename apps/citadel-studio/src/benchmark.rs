@@ -187,7 +187,7 @@ pub(super) fn run_benchmark(
     let mut adaptive_allocation = [0u64; 3];
     let mut probe_coverage = [0u64; 3];
     let mut radiance = [0u64; 6];
-    let (mut merged, mut saved_rays) = (0u64, 0u64);
+    let (mut merged, mut disoccluded) = (0u64, 0u64);
     let mut light_work = [0u64; 4];
     let mut sum_vsm_req = 0u64;
     let mut sum_vsm_hits = 0u64;
@@ -307,7 +307,7 @@ pub(super) fn run_benchmark(
             }
         }
         merged += u64::from(gs.radiance_merged);
-        saved_rays += u64::from(gs.gi_saved_rays);
+        disoccluded += u64::from(gs.gi_disoccluded);
         for (sum, count) in radiance.iter_mut().zip(gs.radiance) {
             *sum += u64::from(count);
         }
@@ -892,9 +892,9 @@ pub(super) fn run_benchmark(
         );
     }
     if gather_history[0] > 0 {
-        let [fresh, reused, moving, clamped] = gather_history.map(|v| v as f64 / n);
+        let [fresh, reused, fast, limited] = gather_history.map(|v| v as f64 / n);
         println!(
-            "Gather history    fresh={fresh:.1}/f reused={reused:.1} moving={moving:.1} clamped={clamped:.1}"
+            "Gather history    fresh={fresh:.1}/f reused={reused:.1} fast={fast:.1} limited={limited:.1}"
         );
     }
     if gi_traversal.iter().any(|&v| v > 0) {
@@ -1015,18 +1015,18 @@ pub(super) fn run_benchmark(
             "Radiance pages    base_rays={coarse:.1} fine_rays={refined:.1} stalls={stalls:.1} live={pages:.1} total_misses={} peak_misses={} peak_live={}",
             radiance_pages[2], peak_radiance_pages[0], peak_radiance_pages[1]
         );
-        let [split, history, far, reuse, change, active, mixed] =
+        let [split, history, far, still, moving, active, mixed] =
             probe_directions.map(|v| v as f64 / n);
         println!(
-            "Probe directions  split={split:.1} history={history:.1} far={far:.1} reused={reuse:.1} changed={change:.1} bins={active:.1} mixed={mixed:.1}"
+            "Probe directions  split={split:.1} history={history:.1} far={far:.1} still={still:.1} moving={moving:.1} bins={active:.1} mixed={mixed:.1}"
         );
         let [primary, adaptive, reused, offers, stored, reflected] =
             radiance.map(|count| count as f64 / n);
         println!(
-            "Radiance per frame  main={primary:.1} edge={adaptive:.1} reused={reused:.1} offers={offers:.1} stored={stored:.1} merged={:.1} discarded={:.1} reflected={reflected:.1} saved_directions={:.1}",
+            "Radiance per frame  main={primary:.1} edge={adaptive:.1} reused={reused:.1} offers={offers:.1} stored={stored:.1} merged={:.1} discarded={:.1} reflected={reflected:.1} disoccluded={:.1}",
             merged as f64 / n,
             offers - stored - merged as f64 / n,
-            saved_rays as f64 / n
+            disoccluded as f64 / n
         );
     }
     println!(

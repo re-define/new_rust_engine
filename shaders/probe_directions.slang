@@ -1,39 +1,36 @@
 #ifndef PROBE_DIRECTIONS_INCLUDED
 #define PROBE_DIRECTIONS_INCLUDED
 
-// Find up to four previous tiles supporting this receiver. The same
-// correspondence guides the next PDF and verifies later measurements.
+// Four previous uniform probes guide the next distribution. Samples
+// themselves are traced again. No color history is accumulated per cone.
 struct ProbeHistory {
     uint4 slots;
     float4 weights;
-    uint lights;
-    float motion;
-    float confidence;
+    float speed;
     uint covered;
 };
-
-// Linear, buffer-backed octahedral texture. Coordinates within a tile
-// always denote world directions, independent of the receiver normal.
+// Each child covers exactly 1/4 of its parent. Two bytes keep hit depth,
+// the remaining bits carry coverage and the moving fraction separately.
 struct DirectionBin {
-    uint color;        // RGB9E5, scene linear
-    uint distribution; // luminance second moment and signed hit distance
-    uint support;      // projected area and signed age (negative for occlusion change)
+    uint color;
+    uint geometry;
 };
 struct DirectionTile {
-    uint4 guide;       // depth/tag/state, normal/lights, seed pixel, material revision
+    uint4 guide;       // state + three camera-relative world coordinates
     DirectionBin bins[PROBE_RAYS];
 };
-// Age belongs to individual bins. In the tile guide, bit 27 marks a
-// valid receiver and bit 28 marks at least one moving ray out of <=64.
 static const uint PROBE_MOVING=1u<<28;
+static const uint PROBE_DISOCCLUDED=1u<<29;
+static const uint PROBE_FOLIAGE=1u<<8;
+static const uint PROBE_YOUNG=1u<<9;
+bool foliageProbe(Probe p) { return (asuint(p.radiance.z)&PROBE_FOLIAGE)!=0; }
+float probeSpeed(Probe p) { return unpackPair(asuint(p.radiance.z)).y; }
+
 DirectionTile* directionTiles(uint64_t data) {
     static_assert(sizeof(DirectionTile)==STRIDE_DIRECTION_TILE, "DirectionTile stride differs from host allocation");
     return (DirectionTile*)(data+16);
 }
 
-uint2* historyMap(uint64_t data,uint2 grid) {
-    return (uint2*)(directionTiles(data)+probeCapacity(grid));
-}
 // Assignment rank may change when an unrelated tile needs an extra seed.
 // Keep the phase tied to its actual screen footprint, never the pool offset.
 float2 probePhase(GpuCamera cam,Probe p,uint index,uint2 grid,uint noise) {
@@ -63,17 +60,16 @@ float probeHitAgreement(float3 axis,float3 delta,float center,float other,bool r
     return saturate(1-sqrt(error)*5.7587705);
 }
 
-float4 binValue(DirectionBin bin) {
-    return float4(unpackRadiance(bin.color),unpackPair(bin.distribution).x);
-}
-float hitDistance(DirectionBin bin) {return unpackPair(bin.distribution).y;}
-float binArea(DirectionBin bin) {return unpackPair(bin.support).x;}
-DirectionBin encodeBin(float4 value,float distance,float area,float age) {
-    static_assert(sizeof(DirectionBin)==STRIDE_DIRECTION_BIN, "DirectionBin stride differs from host allocation");
+float3 binValue(DirectionBin bin) { return unpackRadiance(bin.color); }
+float hitDistance(DirectionBin bin) { return unpackPair(bin.geometry).x; }
+float binArea(DirectionBin bin) { return float((bin.geometry>>16)&7u)*0.25; }
+float movingArea(DirectionBin bin) { return float((bin.geometry>>19)&7u)*0.25; }
+DirectionBin encodeBin(float3 value,float distance,float area,float moving) {
+    static_assert(sizeof(DirectionBin)==STRIDE_DIRECTION_BIN,"Directional bin layout");
     DirectionBin bin;
-    bin.color=packRadiance(value.rgb);
-    bin.distribution=packPair(float2(value.w,distance));
-    bin.support=packPair(float2(area,age));
+    uint2 flags=uint2(round(4.*saturate(float2(area,moving))));
+    bin.color=packRadiance(value);
+    bin.geometry=packPair(float2(clamp(distance,0,65504),0))|(flags.x<<16)|(flags.y<<19);
     return bin;
 }
 #endif

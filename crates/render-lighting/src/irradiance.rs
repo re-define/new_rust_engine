@@ -29,7 +29,7 @@ struct FieldPush {
     gbuf: u32,
     motion: u32,
     indirect: u32,
-    _pad: u32,
+    noise: u32,
 }
 const _: () =
     assert!(size_of::<FieldPush>() == 80 && FIELD_GATHER_STRIDE == 2 && FIELD_MARK_STRIDE == 4);
@@ -92,6 +92,7 @@ impl RenderSystem for IrradianceField {
             camera: f.camera_buf.device_address,
             vis: t.vis64_buf.device_address,
             data: atlas.data.address,
+            noise: scene.lighting_luts.blue_noise,
             gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             ..FieldPush::zeroed()

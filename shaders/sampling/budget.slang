@@ -1,10 +1,6 @@
 #ifndef SAMPLING_BUDGET_INCLUDED
 #define SAMPLING_BUDGET_INCLUDED
-bool canDonate(float cosine,float relativeDensity) {
-    // On the 8x8 equal-area chart all points in a cell lie within 30
-    // degrees of its center. Retain horizon cells even with a low PDF.
-    return cosine < -0.5 && relativeDensity<0.1;
-}
+bool canDonate(float density) { return density<0.1; }
 // Choose each member of a small stratum once per cycle. A partial
 // stratum at the end must keep a period equal to its true population.
 uint rotatingMember(uint group,uint width,uint count,uint frame) {

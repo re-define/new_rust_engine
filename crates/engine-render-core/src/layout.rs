@@ -82,7 +82,7 @@ pub mod lighting_stride {
         PHASE_HISTORY: u64 = 16;
         PROBE: u64 = 48;
         PROBE_SH: u64 = 40;
-        DIRECTION_BIN: u64 = 12;
+        DIRECTION_BIN: u64 = 8;
         DIRECTION_TILE: u64 = 16 + DIRECTIONS * DIRECTION_BIN;
         BOUNCE_JOB: u64 = 24;
         WC_SURFACE: u64 = 32;
@@ -266,7 +266,7 @@ pub mod feedback {
         HIZ_RECOVERED: usize = 2;
         INDEXED_TRIS: usize = 3;
         CACHE_MERGED: usize = 4;
-        GI_SAVED_RAYS: usize = 5;
+        GI_DISOCCLUDED: usize = 5;
         VSM_REQUESTED: usize = 6;
         VSM_CACHE_HITS: usize = 7;
         VSM_DIRTY: usize = 8;
@@ -325,8 +325,8 @@ pub mod feedback {
         GI_SPLIT: usize = 64;
         GI_LIT_HISTORY: usize = 65;
         GI_LIT_FAR: usize = 66;
-        GI_BIN_REUSE: usize = 67;
-        GI_BIN_CHANGE: usize = 68;
+        GI_BIN_STILL: usize = 67;
+        GI_BIN_MOVING: usize = 68;
         GI_BIN_ACTIVE: usize = 69;
         RC_COARSE: usize = 70;
         RC_REFINED: usize = 71;
@@ -345,7 +345,7 @@ pub mod feedback {
         GI_PIXEL_VALID: usize = 84;
         GI_PIXEL_REUSE: usize = 85;
         GI_PIXEL_MOVING: usize = 86;
-        GI_PIXEL_CLAMPED: usize = 87;
+        GI_PIXEL_LIMITED: usize = 87;
         // The reflection reservoir writes four consecutive counters.
         RESAMPLE_REFLECTION: usize = 88;
         GI_SCREEN_FIRST: usize = 92;

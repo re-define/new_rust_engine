@@ -5,6 +5,7 @@ struct Surface {
     float3 base;
     uint shading;
     bool moving;
+    float speed;
 };
 
 bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {

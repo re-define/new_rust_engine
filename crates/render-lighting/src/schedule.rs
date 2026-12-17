@@ -309,7 +309,16 @@ fn place_probes(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("GiProjectBrdf")
-            .reads(&["GiPlacement", "View", "GBuffer", "Visibility", "Materials"])
+            .reads(&[
+                "GiPlacement",
+                "View",
+                "GBuffer",
+                "Visibility",
+                "Materials",
+                "MotionVectors",
+                "GiPrevious",
+                "WorldLightGrid",
+            ])
             .writes(&["GiSeeds"]),
         Gi12::ProjectBrdf,
     );
@@ -404,7 +413,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
                 "MotionVectors",
                 "GiPrevious",
             ])
-            .writes(&["GiRayQueue", "GiReprojection"]),
+            .writes(&["GiRayQueue"]),
         Gi12::Schedule,
     );
     g.add(
@@ -451,15 +460,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("GiScatter")
-            .reads(&[
-                "View",
-                "GiSeeds",
-                "GiRayLights",
-                "GiRayQueue",
-                "GiReprojection",
-                "GiPrevious",
-                "WorldLightGrid",
-            ])
+            .reads(&["View", "GiSeeds", "GiRayLights", "GiRayQueue"])
             .writes(&["GiDirections"]),
         Gi12::Scatter,
     );
@@ -483,7 +484,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("GiIntegrate")
-            .reads(&["View", "GiSeeds", "GiDirections", "GiFiltered"])
+            .reads(&["View", "GiSeeds", "GiFiltered"])
             .writes(&["GiProbes"]),
         Gi12::Integrate,
     );

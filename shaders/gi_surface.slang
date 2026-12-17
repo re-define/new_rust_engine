@@ -1,7 +1,15 @@
+#include "sampling/validation.slang"
 #include "gi_receiver.slang"
 
 // A screen hit must both cross a visible depth and end on the ray.
 // Reprojection after a hardware hit uses the same surface tests.
+// Recover displacement in a common camera-relative world space. Neither
+// raster jitter nor camera travel should shorten a static probe's history.
+float worldStep(GpuCamera cam,float3 p,uint2 pixel,float4 motion) {
+    if(motion.z<=0 || (cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0)return 0;
+    float2 prev=previousPixel(cam,float2(pixel),motion);
+    return min(65504.,length(p-previousPosition(cam,prev,motion.z)));
+}
 float3 screenDirect(GpuCamera cam,uint2 px) {
     return unpackRadiance(((uint*)pc.exitance)[px.y*cam.screen_and_counts.x+px.x]);
 }
@@ -13,7 +21,9 @@ bool screenSurface(GpuCamera cam,float3 p,float3 dir,out Surface s,out float3 li
     float tolerance=max(0.025,1.75*length(p)/cam.screen_and_counts.y);
     float3 error=p-s.p;
     if(dot(error,error)>tolerance*tolerance || abs(dot(error,s.n))>0.6*tolerance)return false;
-    s.moving=movingReceiver(cam,s.p,px,gTextures[pc.motion].Load(int3(px,0)));
+    float4 motion=gTextures[pc.motion].Load(int3(px,0));
+    s.moving=movingReceiver(cam,s.p,px,motion);
+    s.speed=worldStep(cam,s.p,px,motion);
     light=screenDirect(cam,px);
     return true;
 }
@@ -74,6 +84,7 @@ bool decodeHit(GpuCamera cam,RayHit hit,float3 origin,float3 dir,
     s.revision=((GpuMaterial*)cam.cull_materials_bda)[surface.material].revision;
     RayBinding row=((RayBinding*)pc.bindings)[hit.instance+1];
     s.moving=(*(RayGeometry*)row.batch).dynamicNormals!=0;
+    s.speed=s.moving?-1:0;
     return true;
 }
 #endif

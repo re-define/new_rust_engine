@@ -27,6 +27,8 @@ struct GatherRay {
     float3 point,origin,direction;
     uint output;
     float area;
+    float depth,speed;
+    bool skipScreen;
     float3 weight;
     bool hasFar;
 };
@@ -48,8 +50,11 @@ GatherRay loadRay(GpuCamera cam,uint index,bool continuation) {
         ray.output=index;
         ray.direction=probeRay(job.y,job.z,phase);
         ray.point=p.position.xyz;
-        ray.origin=offsetSurface(ray.point,p.normal.xyz,ray.direction);
-        ray.area=cellArea(job.z)*saturate(dot(p.normal.xyz,ray.direction));
+        ray.depth=p.normal.w;
+        ray.speed=probeSpeed(p);
+        ray.skipScreen=foliageProbe(p) && dot(ray.direction,p.normal.xyz)<0;
+        ray.origin=offsetSurface(ray.point,p.normal.xyz,ray.skipScreen?ray.direction:p.normal.xyz);
+        ray.area=cellArea(job.z);
         ray.weight=1;
         ray.hasFar=(asuint(p.radiance.y)>>31)!=0;
     }
@@ -64,7 +69,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     float3 origin=ray.origin;
     float3 dir=ray.direction;
     uint64_t feedback=viewFeedback(cam);
-    bool screen=screenRay(cam,origin,dir,RC_EXTENT,target,direct);
+    bool screen=!ray.skipScreen && screenRay(cam,origin,dir,RC_EXTENT,target,direct);
     if(continuation)incrementCounter(feedback,FB_GI_BOUNCES);
     else accumulateCounter(feedback,FB_GI_SCREEN_FIRST,uint(screen));
     if(!screen) {
@@ -93,7 +98,8 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
         return 0;
 #endif
     }
-    hitDepth=length(target.p-ray.point)*(target.moving?-1:1);
+    bool moving=target.speed<0 || movingPath(ray.speed,target.speed,ray.depth);
+    hitDepth=length(target.p-ray.point)*(moving?-1:1);
     float4 air=secondaryAir(cam,ray.point,target.p);
     uint job=((uint*)pc.work)[4+ray.output];
     SampleSequence filter={cam.screen_and_counts.w,mixBits(job^0x317b94d9u)};
@@ -122,7 +128,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
         float3 next=cosineDirection(target.n,seed^0x5763b91du);
         enqueueBounce(offsetSurface(target.p,target.ng,next),next,target.diffuse*air.w,ray.output);
     }
-    return throughAir(air,limitRadiance(direct));
+    return throughAir(air,direct);
 }
 
 [shader("compute")]
@@ -139,10 +145,10 @@ void cs_trace(uint3 id:SV_DispatchThreadID) {
     uint2* samples=(uint2*)pc.rayLights;
     if(continuation) {
         float3 first=unpackRadiance(samples[ray.output].x);
-        samples[ray.output].x=packRadiance(limitRadiance(first+ray.weight*value));
+        samples[ray.output].x=packRadiance(first+ray.weight*value);
         return;
     }
-    samples[index]=uint2(packRadiance(limitRadiance(value)),packPair(float2(ray.area,distance)));
+    samples[index]=uint2(packRadiance(value),packPair(float2(ray.area,distance)));
     uint64_t fb=viewFeedback(cam);
     incrementCounter(fb,FB_GI_RAYS);
     accumulateCounter(fb,FB_GI_RADIANCE,source==FB_GI_RADIANCE?1u:0u);

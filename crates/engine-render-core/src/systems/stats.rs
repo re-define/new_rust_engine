@@ -29,7 +29,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.hit_lighting = gpu_fb.raw[feedback::HIT_RECEIVERS..=feedback::HIT_SELECTED]
         .try_into()
         .unwrap();
-    st.gi_saved_rays = gpu_fb.raw[feedback::GI_SAVED_RAYS];
+    st.gi_disoccluded = gpu_fb.raw[feedback::GI_DISOCCLUDED];
     st.world_cache = gpu_fb.raw[feedback::WC_QUERIES..=feedback::GI_RAYS]
         .try_into()
         .unwrap();

@@ -1,9 +1,9 @@
-#include "gi_temporal.slang"
 
 // An 8x8 workgroup fits inside a single 16x16 probe tile. Fetch its 3x3 support once for all 64 pixels.
 static const uint NEIGHBORS=27;
 groupshared Probe neighborhood[NEIGHBORS];
-groupshared float2 samplePixel[NEIGHBORS],sampleGuide[NEIGHBORS];
+groupshared float2 samplePixel[NEIGHBORS];
+groupshared uint tileSlot[NEIGHBORS];
 groupshared uint liveProbes;
 
 [shader("compute")]
@@ -21,14 +21,14 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     if (lane < NEIGHBORS) {
         int2 xy = int2(id.xy/PROBE_SPACING) + int2((lane/3)%3,lane/9)-1;
         Probe p = (Probe)0;
-        sampleGuide[lane]=0;
+        tileSlot[lane]=0;
         if (all(xy>=0) && all(xy<int2(grid))) {
             uint tile=xy.x+xy.y*grid.x;
             uint3 slots=uint3(tile,adaptiveMap(pc.probes,grid)[tile]);
             uint probe=slots[lane%3];
             if(probe!=INVALID_PROBE) {
                 p=((Probe*)pc.probes)[probe];
-                if(p.normal.w>0)sampleGuide[lane]=((float2*)pc.scratch)[probe];
+                tileSlot[lane]=probe;
             }
         }
         uint2 pixel=0;
@@ -51,7 +51,8 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     float4 motion = gTextures[pc.motion].Load(int3(id.xy,0));
     float depth = abs(mul(cam.view,float4(s.p,1)).z);
     float width = probeWidth(cam,depth);
-    float4 sum = 0;
+    IrradianceLookup lookup=irradianceLookup(s.n);
+    float3 sum = 0;
     float total = 0;
     float2 guide=0;
     [loop]for(uint bits=liveProbes;bits!=0;bits&=bits-1u) {
@@ -60,8 +61,9 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
         if(p.position.w!=motion.w)continue;
         float2 delta = (samplePixel[i]-float2(id.xy))/float(PROBE_SPACING);
         float w = surfaceWeight(s.p,s.n,motion.w,width,p) * screenSupport(delta);
-        sum += p.radiance*w;
-        guide+=sampleGuide[i]*w;
+        if(w<=0)continue;
+        sum += readIrradiance(pc.scratch,tileSlot[i],lookup)*w;
+        guide+=p.radiance.yz*w;
         total += w;
     }
     bool covered=total>PROBE_PRIMARY_MIN;
@@ -74,8 +76,8 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
             if(w<=0)continue;
             float2 delta=(samplePixel[j]-float2(id.xy))/float(PROBE_SPACING);
             w*=screenSupport(delta);
-            sum+=w*p.radiance;
-            guide+=sampleGuide[j]*w;
+            sum+=w*readIrradiance(pc.scratch,tileSlot[j],lookup);
+            guide+=p.radiance.yz*w;
             total+=w;
         }
         covered=total>PROBE_FALLBACK_MIN;
@@ -87,7 +89,7 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
         RadianceRecord sample;
         if(readCache(cam,pc.cache,describe(cam,s),sample) && sample.samples>=2u &&
             cam.screen_and_counts.w-sample.frame<=5u) {
-            sum=float4(unpackRadiance(sample.incoming),asfloat(sample.moment));
+            sum=unpackRadiance(sample.incoming);
             total=1;
             guide=0;
             covered=true;
@@ -95,20 +97,18 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
         }
     }
     incrementCounter(viewFeedback(cam),FB_GI_PIXELS);
-    float4 value = covered ? sum/max(total,0.005) : float4(0);
+    float3 value = covered ? sum/max(total,0.005) : float3(0);
     guide=covered?guide/max(total,0.005):float2(0);
-    float change=pc.historySrc!=0?smoothstep(0.32,0.85,guide.y):0;
+    float change=pc.historySrc!=0?gatherFastRate(guide.y):0;
     if(pc.rayLights!=0) {
         float distance=guide.x>1.e-5?min(1.0/guide.x,65504.0):65504.0;
         float bias=change*saturate(lightLuma(value.rgb)*2.0);
         ((uint*)pc.rayLights)[idx]=packPair(float2(distance,bias));
     }
-    uint age;
-    uint lights=historyLighting(cam,s.p);
-    value = accumulate(cam,id.xy,s.n,motion,value,lights,covered,change,age);
-    if(!covered && age>0)incrementCounter(viewFeedback(cam),FB_GI_HISTORY_RESCUE);
-    ((uint4*)pc.historyDst)[idx] = encodePixel(value,depth,motion.w,age,s.n,lights);
+    bool rescued;
+    float3 diffuse=accumulateGather(cam,id.xy,s,depth,motion,value.rgb,covered,guide.y,rescued);
+    if(rescued)incrementCounter(viewFeedback(cam),FB_GI_HISTORY_RESCUE);
     float4 indirect = gStorageImages[pc.indirect][id.xy];
-    indirect.rgb += s.diffuseScale * value.rgb;
+    indirect.rgb += s.diffuseScale * diffuse;
     gStorageImages[pc.indirect][id.xy] = indirect;
 }
