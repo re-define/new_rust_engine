@@ -30,7 +30,7 @@
 
 ## 旁路、替换与常见误判
 
-[启动条件](../../crates/render-denoise/src/temporal.rs#L33)和[重建所有权](../../crates/engine-render-core/src/config.rs#L243)决定分路滤波是否执行。缺少随机信号时对应阶段可以直接返回。`--denoise off` 保留颜色合成。光线重建接管时也保留合成，且仍需上游探针路径提供的间接照明。单独开启超分不会接管这些去噪阶段。各组合见[图像重建](../lighting/reconstruction.md)。
+[启动条件](../../crates/render-denoise/src/temporal.rs#L33)和[重建所有权](../../crates/engine-render-core/src/config.rs#L251)决定分路滤波是否执行。缺少随机信号时对应阶段可以直接返回。`--denoise off` 保留颜色合成。光线重建接管时也保留合成，且仍需上游探针路径提供的间接照明。单独开启超分不会接管这些去噪阶段。各组合见[图像重建](../lighting/reconstruction.md)。
 
 替换本包的某条支路时，应保留生产者的样本间距、信号类型和读写声明。新的时域格式不能直接沿用老记录。`--denoise off` 仍保留采样式 MegaLights 的内置重建和 GI 的方向与像素处理。测试末端空间过滤应固定输入，单独观察合成前后的变化。
 
@@ -47,7 +47,7 @@
 
 ## 验证
 
-[细倒影测试](../../apps/citadel-studio/src/capture/tests/optics.rs#L1103)补充了带抖动的细线场景。下列 GPU 用例需可用 Vulkan 设备，固定镜头还需 Afterlight 资源。
+[细倒影测试](../../apps/citadel-studio/src/capture/tests/optics.rs#L1104)补充了带抖动的细线场景。下列 GPU 用例需可用 Vulkan 设备，固定镜头还需 Afterlight 资源。
 
 ```powershell
 cargo test --release --locked -p citadel-studio gi_history_reduces_stationary_noise_without_taa -- --ignored --test-threads=1
