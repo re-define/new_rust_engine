@@ -1,63 +1,106 @@
-# citadel-studio · 程序入口、交互与离屏验证
+# citadel-studio · 用同一个程序交互、抓帧、剖析和验证
 
-[运行手册索引](../modules.md) · [包清单](../../apps/citadel-studio/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../apps/citadel-studio/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [运行和诊断](../operations.md) · [场景构建](scene-afterlight.md)
 
-## 输入与输出
+Studio 是把场景、配置和运行方式接起来的可执行程序。同一条街道可以在交互窗口中漫游，在固定镜头下抓一张图，也可以重复运行并导出队列时序。理解差异的关键在于**谁推进时间、相机在哪里、什么时候等待以及拿回哪一帧**。
 
-`main.rs` 接收启动参数。`cli.rs` 在创建 Vulkan 设备之前检查模式、尺寸和参数组合。Studio 是工作区的组装入口，注册场景构建器，决定运行交互视口、系统图导出、基准、审计、视频还是烘焙。
+## 先选最适合问题的入口
 
-## 执行顺序
+以下命令从仓库根目录执行。构建得到的可执行文件可以反复使用。除列出场景和帮助等入口外，下面的渲染示例需要可用的 Vulkan 设备和配套场景资产。
 
-1. `packages::catalog` 注册 Afterlight。支持按名称、目录或 `scene.json` 路径解析清单。`--list-scenes` 只读清单。`--camera` 可在一次运行中替换并校验巡游路径，保持场景、资源和导出文件不变。`StudioRun` 提供尺寸、NPC 数量和渲染设置。
-2. 交互路径建立 UI 与游戏线程的桥接，处理输入、切换巡游并驱动相机。离屏路径通过 `load_offscreen` 创建无交换链运行时，仍需要 Vulkan 和当前后端支持的设备能力。
-3. 基准逐帧采样镜头并汇总 CPU 阶段、动画状态、页表和 GPU 批次。`gpu_report.rs` 导出时间戳结果，重叠模式用于分析实际提交。帧数决定相机路径采样密度。`Named scene systems` 记录场景命名系统的整批调度和命令提交耗时，`World cache` 记录静态实例复用量和分区积压。`RenderWorld` 记录计时区间内页的新建、更新、退役总数，每帧平均共享页数和最后一帧保留页数。参见[交替基准](../dual-ecs-benchmark.md)。
-4. 闪烁审计在固定机位预热后采集 16 帧并输出热力图。视频路径先等待流送趋稳，再以设定帧率回读并编码。烘焙路径只处理发现的场景使用的派生资源。
+```powershell
+cargo build --release --locked -p citadel-studio
+$studio = ".\target\release\citadel-studio.exe"
+& $studio --list-scenes
+& $studio --help
+```
 
-## 导出与诊断
-
-`--gpu-memory-report <csv>` 可在基准中独立采集显存，或与 `--gpu-profile <另一个文件>` 按帧关联。`--gpu-budget-mib` 只用于测试诊断阈值。`--system-graphs` 会同时输出录帧分类与清空后的具名分配清单。见[命令与字段](../gpu-memory.md)和[报表实现](../../apps/citadel-studio/src/memory_report.rs)。
-
-`--cook-cells` 导出[文件格与静态目录](../scenes.md#二进制分区)。`Agent sets` 包含角色调度档位、复查、冷启动、后台调用和各域工作量。`World proxies` 仅记录实体格，`World streaming` 记录读取与构建进展。`Static blocks` 单独报告原始与聚合页、行复用、预热和切换。每个 IO 消费者报告完成、取消和积压。
-
-[覆盖诊断](../../apps/citadel-studio/src/stream_report.rs)的 `--stream-report <csv>` 配合基准模式记录每帧静态逻辑变化。`--trace <json>` 可按 `--trace-stride` 采样。`--validate-resources` 启用生命周期校验，`--resource-report <json>` 还导出结果。不同输出使用独立路径。见[测量与限制](../partition-validation.md)。
-
-## 导出系统依赖
-
-`--system-graphs <目录>` 默认固定起始机位并模拟到第 12 帧。`--graph-frame` 指定目标帧。导出前清空在飞工作，只为目标帧采集重叠模式的队列时间戳和逻辑图。程序核对世界、渲染及 GPU 帧号，生成 `world.json`、`render.json` 和独立的 `systems.html`。网页可离线查看依赖、裁剪和实际 RHI 等待。捕获会引入同步开销，吞吐测试另跑。详见[查看与筛选](../system-graphs.md)。
-
-## 选择入口和输出
-
-| 目标 | 模式 | 核对点 |
+| 想回答的问题 | 入口 | 看什么结果 |
 | --- | --- | --- |
-| 排除清单问题 | `--list-scenes` | 发现构建器与清单不意味着 GPU 初始化和资源加载成功 |
-| 查跨线程依赖 | `--system-graphs` | 对齐 `world.json` 和 `render.json` 的帧号、尺寸、场景及人数 |
-| 查帧率或队列 | `--benchmark` | 关闭采样测吞吐，再加 `--gpu-profile` 定位区间。`--gpu-overlap` 保留正常重叠 |
-| 查画面变化 | `--flicker-audit` | 对比冻结和运动镜头，观察同机位帧及热图，保留光照和抖动设置 |
-| 复现新旧分区 | `--cook-cells` | 在新目录导出，再把该目录传给 `--scene`。核对区块、实体和阴影反馈 |
+| 能否实际控制镜头和查看实体 | 不指定模式 | 交互窗口、分区检查器和 GPU 面板 |
+| 这张表面应当长什么样 | `--shots` | 独立视点预热后的 PNG 和是否等到稳定 |
+| 原地不动为何还闪 | `--flicker-audit` | 同机位连续帧与亮度反转热图 |
+| 工作是否真的上了异步计算 | `--system-graphs` | 同一帧的 World、渲染系统、GPU 计划和真实批次 |
+| 一段路线何时变慢 | `--benchmark` | 固定采样长度的吞吐和可选逐帧报告 |
+| 哪次流送造成画面变化 | `--record-video` 配合 `--stream-report` | 视频帧号、亮度变化和放置增减 |
 
-[场景解析](../../apps/citadel-studio/src/packages.rs)接受场景目录名、路径或清单文件。排查同名场景时传明确路径。`--assets` 影响源资源和 `baked_dag` 缓存根目录。要分清是否读取了外部实体描述和是否命中了几何缓存，这两者可以独立变化。
+## 程序怎样找到场景和后端
 
-## 选择图像重建后端
+[main](../../apps/citadel-studio/src/main.rs#L19) 先让 [Options::parse](../../apps/citadel-studio/src/cli.rs#L102) 处理模式、尺寸、输出和开关组合。无效的模式组合、参数越界或互相覆盖的报告路径应尽早报错。[场景目录](../../apps/citadel-studio/src/packages.rs#L24) 注册构建器，按名称、场景目录或清单路径解析。资产根可用 `--assets` 覆盖。`--list-scenes` 能确认发现清单，实际的模型加载与设备初始化还在后面。
 
-[命令行](../../apps/citadel-studio/src/cli.rs) 将 `--aa`、`--denoise`、`--dlss-quality` 解析为通用模式和质量等级。[装配](../../apps/citadel-studio/src/packages.rs) 注入后端工厂。`--system-graphs` 在 `metadata.reconstruction` 保存实际输入与输出尺寸、提供者和计数。`--benchmark` 排除预热后检查每帧是否完成录制。`--flicker-audit` 区分无抖动、开始抖动、稳定抖动和模拟持续推进。见[重建方式](../lighting/reconstruction.md)与[固定镜头回归](../lighting/validation.md)。
+[替换镜头](../../apps/citadel-studio/src/main.rs#L53) 只改变当前运行使用的轨迹。未指定人数时从清单取得默认值。[构造引擎配置](../../apps/citadel-studio/src/packages.rs#L73) 汇总输出尺寸、派生资源目录、渲染选项、Trace、资源校验和重建工厂，再交给 [运行时](engine-runtime.md)。`--hour` 固定天空时刻，角色和列车仍可随游戏时间移动。
 
-## 调用关系与源码
+上层只组装请求。`--aa taa` 使用原生路径，`--aa dlaa` 请求原分辨率的外部重建，`--aa dlss` 请求超分，`--denoise rr` 选择光线重建并沿用相应质量选择。[组合测试](../../apps/citadel-studio/src/cli.rs#L692) 覆盖参数顺序。请求、设备协商结果和这一帧实际执行的算法要分别看。若外部能力未就绪，见 [NGX 接入](render-ngx.md) 和 [图像重建](../lighting/reconstruction.md)。
 
-| 方向 | 工作区包 |
+## 一个场景，两种帧循环
+
+[交互入口](../../apps/citadel-studio/src/interactive.rs#L21) 在主线程建立 [窗口](engine-ui.md)，游戏线程等待有效的视口句柄。每轮读命令和输入、更新镜头与场景时钟，调用 `step_frame` 并允许渲染继续在后台推进。关闭窗口后通知游戏线程并等待退出。这里适合验证实时操作。
+
+[load_offscreen](../../apps/citadel-studio/src/packages.rs#L86) 走无交换链入口。[prime_view](../../apps/citadel-studio/src/camera.rs#L11) 按起始视点和镜头覆盖同步准备 World。[make_camera](../../apps/citadel-studio/src/camera.rs#L35) 将镜头、天体帧与投影抖动组成相机快照。GPU 几何和纹理页仍需要通过后续帧反馈，因此首次可渲染并不等于细节已经稳定。
+
+## 用固定机位找出闪烁来自哪一层
+
+```powershell
+& $studio --scene afterlight --camera scenes/afterlight/cameras/neon-floor.json --hour 20.65 --npcs 0 --shots target/guide-shot --at 0
+& $studio --scene afterlight --camera scenes/afterlight/cameras/neon-floor.json --hour 20.65 --npcs 0 --flicker-audit target/guide-audit
+```
+
+[静帧预热](../../apps/citadel-studio/src/capture.rs#L25) 在切换机位时标记相机切换，保持游戏时间不前进，等待几何读取和上传、纹理上传、静态块过渡连续安静，并尽量落在完整抖动周期上。达到预热上限仍会输出，看到 `capped` 需要查流送是否一直有工作。单张稳定图无法证明时间上没有闪烁。
+
+[闪烁审计](../../apps/citadel-studio/src/capture.rs#L123) 先处理场景声明的检查机位，再围绕首个机位做四组对照。下表中的抖动指投影采样偏移，镜头位置保持固定。
+
+| 对照组 | 预热 → 采集 | 能隔离的因素 |
+| --- | --- | --- |
+| `held_no_jitter` | 不抖动 → 不抖动，游戏时间冻结 | 仍在更新的随机采样、历史或资源 |
+| `held_jitter` | 不抖动 → 抖动，游戏时间冻结 | 刚开启抖动时的历史适应 |
+| `steady_jitter` | 抖动 → 抖动，游戏时间冻结 | 已经积累历史后仍随采样变化的画面 |
+| `steady_motion` | 抖动 → 抖动，游戏时间前进 | 动态物体、风和场景更新带来的附加变化 |
+
+[热图算法](../../apps/citadel-studio/src/capture.rs#L103) 逐像素比较相邻帧亮度。连续两次变化方向相反时，取两次幅度中较小的值，再保留整段里的峰值。一次单调淡入不会单独触发该指标，移动高光经过同一个像素却可能触发。纯色相变化也可能被亮度指标漏掉。定位热点后再按 [复现与定位](../lighting/validation.md) 做单项开关对照。
+
+## 用系统图确认谁生产、谁等待
+
+```powershell
+& $studio --scene afterlight --system-graphs target/guide-graphs --graph-frame 12
+```
+
+[抓图入口](../../apps/citadel-studio/src/graphs.rs#L13) 固定在相机路径起点，推进到指定帧。目标帧前先排空在途工作，开启系统图和重叠模式时间戳，之后再等对应的 GPU 记录。`--graph-frame` 指定推进多少帧，不能用它跳到巡游路线的同序号画面。
+
+先打开 `systems.html` 看依赖。`world.json` 解释场景和 World 系统次序。`render.json` 同时给出渲染逻辑、GPU 工作、计划批次、实际 RHI 记录和内存。[一致性检查](../../apps/citadel-studio/src/graphs.rs#L104) 按计划编号核对实际队列和等待边。单独的传输提交没有对应的 RDG 批次编号。详见 [系统图读法](../system-graphs.md)。
+
+## 用基准和录像回答不同问题
+
+```powershell
+& $studio --scene afterlight --benchmark 120 --gpu-profile target/guide-gpu.csv --gpu-overlap --gpu-memory-report target/guide-memory.csv
+& $studio --scene afterlight --camera scenes/afterlight/cameras/neon-floor.json --record-video target/guide-clip.mp4 --seconds 2 --fps 30 --stream-report target/guide-stream.csv
+```
+
+[基准循环](../../apps/citadel-studio/src/benchmark.rs#L34) 先预热并排空，正式采样才计入报告。相机沿路线按总帧数归一化取样。改变帧数也会改变相邻视点的间距，比较剔除或流送时两边应相同。交互式流水会返回上一帧的统计，基准跳过开头的预热回复，结束时取回最后一帧，避免首尾错位。
+
+[GPU 报告](../../apps/citadel-studio/src/gpu_report.rs) 记录队列与工作区间。[内存报告](../../apps/citadel-studio/src/memory_report.rs) 能独立使用，按自身帧号与队列记录关联。`--gpu-budget-mib` 用于观测压力判定，不会改变物理显存容量。[流送报告](../../apps/citadel-studio/src/stream_report.rs) 每帧比较放置、表示与实体变化，扫描本身要消耗 CPU 时间。测基础吞吐时另跑一轮关闭详细报告的基准。
+
+[录像](../../apps/citadel-studio/src/capture.rs#L292) 使用离线固定帧率输入，等待对应帧的 RGBA 回读，[编码器](../../apps/citadel-studio/src/video.rs#L51) 转换为视频帧并封装 H.264 MP4。用视频报告中从零开始的帧号关联画面与流送变化。回读和编码增加耗时，视频播放速度由目标帧率决定。用文件生成速度推断交互帧率会产生偏差。
+
+## 怎样更新资产和打包
+
+[派生资源烘焙](../../apps/citadel-studio/src/bake.rs#L17) 从实际加载到的网格出发，准备簇光追拓扑，按内容去重符合条件的层级几何并处理贴图。`--bake-dags` 省略场景选择时会遍历发现的场景。[区块导出](../../crates/engine-runtime/src/scene.rs#L308) 则把 World 区块、静态渲染归档和场景清单写入新目录。重新打开时将目录传给 `--scene`，保留配套资产根。两条流程分别见 [资产手册](engine-assets.md) 与 [场景制作](../scenes.md)。
+
+需要查跨线程等待时加 `--trace`。要核对资源是否还被在途帧引用，可用 `--resource-report`。[退出与导出](../../apps/citadel-studio/src/main.rs#L124) 在模式执行结束后写报告，结合退出状态、资源校验和 Trace 丢弃计数判断本次结果能否用于诊断。
+
+## 工作区依赖
+
+| 关系 | 包 |
 | --- | --- |
-| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-ui](engine-ui.md)、[engine-world](engine-world.md)、[render-ngx](render-ngx.md)、[scene-afterlight](scene-afterlight.md)、[engine-mover](engine-mover.md)（仅测试）、[engine-rhi-vulkan](engine-rhi-vulkan.md)（仅测试） |
-| 上层使用者 | 无工作区上层使用者 |
+| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-ui](engine-ui.md)、[engine-world](engine-world.md)、[render-ngx](render-ngx.md)、[scene-afterlight](scene-afterlight.md) |
+| 仅测试时依赖 | [engine-mover](engine-mover.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
 
-[main.rs](../../apps/citadel-studio/src/main.rs) · [cli.rs](../../apps/citadel-studio/src/cli.rs) · [packages.rs](../../apps/citadel-studio/src/packages.rs) · [interactive.rs](../../apps/citadel-studio/src/interactive.rs) · [graphs.rs](../../apps/citadel-studio/src/graphs.rs) · [graphs.html](../../apps/citadel-studio/src/graphs.html) · [benchmark.rs](../../apps/citadel-studio/src/benchmark.rs) · [gpu_report.rs](../../apps/citadel-studio/src/gpu_report.rs) · [capture.rs](../../apps/citadel-studio/src/capture.rs) · [capture/tests.rs](../../apps/citadel-studio/src/capture/tests.rs) · [camera.rs](../../apps/citadel-studio/src/camera.rs) · [video.rs](../../apps/citadel-studio/src/video.rs) · [bake.rs](../../apps/citadel-studio/src/bake.rs)
+## 验证
 
-## 排查和验证
-
-基准吞吐不含录制编码成本。比较测试时固定分辨率、驱动、阴影后端、缓存状态和采样长度。切换模式后检查实际选中的算法和设备特性。
-
-运行 `--list-scenes` 应当只看到 Afterlight。`cargo test --release --locked -p citadel-studio -- --ignored --test-threads=1` 顺序执行 Vulkan 集成测试，覆盖资源跟踪、灯表容量、区块重载、几何队列、GI、VSM、HLOD 往返、引擎时钟和[配送员运动](../../apps/citadel-studio/src/capture/tests/dispatch.rs)。
-
-`--flicker-audit <目录>` 先采集场景定义的镜头，再用首个机位运行两个对照组。两组都以零时间步运行，预热 32 帧、采集 16 帧。`held_no_jitter` 关闭投影抖动，`held_jitter` 使用 8 帧 Halton 序列。查看同一机位的热图和连续两帧截图，区分静止采样噪声、边缘抖动与模拟运动。该指标没有运动补偿。
+[参数校验测试](../../apps/citadel-studio/src/cli.rs#L603) 不需要打开窗口。[场景集成测试](../../apps/citadel-studio/src/capture/tests.rs) 依赖 GPU 与场景资产，默认跳过的用例必须显式运行。串行运行减少同一设备上不同测试的互相干扰。
 
 ```powershell
 cargo test --locked -p citadel-studio
+cargo test --release --locked -p citadel-studio -- --ignored --test-threads=1
 ```
+
+对比两次运行时保留场景、相机、时刻、人数、尺寸、采样长度、实际重建后端和报告模式。需要复核画面时同时保留原帧，避免只凭汇总数字推测原因。
