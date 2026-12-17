@@ -45,8 +45,8 @@ flowchart LR
 [RenderSystemGraph](../../crates/engine-render-core/src/systems.rs#L65) 组织准备工作和功能模块。下面按依赖读，同一层的工作未必逐项相互等待。
 
 1. [FeedbackReceive](../../crates/engine-render-core/src/gpu_scene/systems.rs#L26) 读取已退役帧槽的 GPU 反馈。[AssetChanges](../../crates/engine-render-core/src/gpu_scene/pools.rs#L16) 根据资产修订找到需要重建的资源。反馈帧与当前游戏帧可以不同，退役的网格不能让迟到的请求装入新网格。
-2. `GeometryPool` 管理网格、装配与层级几何资源。[SurfacePool](../../crates/engine-render-core/src/gpu_scene/surfaces.rs#L131) 以材质及参数、贴图覆盖组合复用表槽。重新绑定时先取得新引用，再释放旧引用，避免两套材质共用的纹理短暂丢失。每个实例的颜色变化可以单独存放。
-3. `SkinUpload`、`LightUpload` 准备骨骼和光源。[InstanceSync](../../crates/engine-render-core/src/gpu_scene/systems.rs#L141) 将快照中的身份映射到本帧可用的几何、表面和变换。是否需要主光投影、局部遮挡和次级表面射线，等实例和材质就位后再按启用的功能决定。
+2. `GeometryPool` 管理网格、装配与层级几何资源。[SurfacePool](../../crates/engine-render-core/src/gpu_scene/surfaces.rs#L135) 以材质及参数、贴图覆盖组合复用表槽。重新绑定时先取得新引用，再释放旧引用，避免两套材质共用的纹理短暂丢失。每个实例的颜色变化可以单独存放。
+3. `SkinUpload`、`LightUpload` 准备骨骼和光源。[InstanceSync](../../crates/engine-render-core/src/gpu_scene/systems.rs#L142) 将快照中的身份映射到本帧可用的几何、表面和变换。是否需要主光投影、局部遮挡和次级表面射线，等实例和材质就位后再按启用的功能决定。
 4. [RayScene](../../crates/engine-render-core/src/ray_scene.rs#L151) 根据实际需求准备加速结构，[交点属性表](../../crates/engine-render-core/src/ray_scene/surfaces.rs) 让命中记录能找回表面与 UV。主方向光可以用虚拟阴影贴图，同时让 GI 与反射使用硬件射线。具体选择见 [阴影](../lighting/shadows.md) 和 [表面与材质](../lighting/surface.md)。
 
 ## 几何页预取
@@ -55,12 +55,20 @@ flowchart LR
 
 - **预测需求。** 注册层级网格时，[ViewHints](../../crates/engine-render-core/src/geometry_streaming.rs#L58) 按页保存父级误差，并沿依赖链把需求传给祖先。实例同步时按投影尺度汇总同一资产最需要细节的视图提示。父级误差在屏幕上足够大时，子页成为预取候选。
 - **先处理已有证据。** [请求队列](../../crates/engine-render-core/src/geometry_streaming/requests.rs#L204) 先读已到达的 GPU 反馈。主视图和阴影都能请求几何，纯阴影请求另受预算约束。相同父页合并优先级。剩余容量才用于交错预读，没轮到的候选下次还需要时再试。镜头退开后过时的提示会冷却。
+- **区分磁盘量和驻留量。** [读取任务](../../crates/engine-render-core/src/geometry_streaming/io.rs)只请求这一页的文件范围。按存储字节验证 CRC，随后展开 NDAG v12 的索引与页体。解码后仍使用原有的 GPU 页布局。压缩节省磁盘带宽，不能据此把同一块 GPU 内存分配给更多页。
 - **等到能完整安装。** [安装](../../crates/engine-render-core/src/geometry_streaming/install.rs#L89) 检查父页、暂存空间、可复用物理槽和 GPU 时间线。读完磁盘仅代表数据到了 CPU。若换出旧页及修补映射的成本超出本次预算，保留原映射。
 - **发布可遍历的层级。** [地址与层级标记修补](../../crates/engine-render-core/src/geometry_streaming/fixups.rs#L161) 把簇组地址与父级状态一起更新。子页还没接好时，遍历可以停在已有父级。预取改善准备时间，当前帧究竟画哪一层仍由 [几何系统](render-geometry.md) 判断。
 
 ## 普通贴图、虚拟贴图与阴影页
 
-把材质上的砖纹换成更清晰的图，不需要重建装饰板实例。[纹理解析](../../crates/engine-render-core/src/virtual_texture.rs#L668) 按资源与用途找到上传路径。对于分块虚拟纹理，反馈给出虚拟纹理、细节层和块坐标。[页表重建](../../crates/engine-render-core/src/virtual_texture.rs#L880) 从粗到细处理，未驻留块继承父块地址。烘焙纹理在细节就绪后可以渐进切入，运行时生成的内容走原位更新。物理池还会按可见压力调整细节偏置。
+把砖纹换成更清晰的图，不需要重建装饰板实例。[注册](../../crates/engine-render-core/src/virtual_texture.rs#L679)用资源身份和用途选择路径。小图与调色板准备独立图像，复制前先绑定占位符。虚拟贴图分配连续页表片段和格式匹配的物理池。缓存可用时只读目录和根块，首次烘焙仍需生成完整派生内容。
+
+1. **提交可验证的需求。** [采样着色器](../../shaders/virtual_texture.slang#L64)稀疏反馈虚拟贴图槽、mip 和二维块坐标，零键表示空槽。录制帧槽时另外保存注册序号。接收时，如果当前贴图比产生反馈时更新，丢弃旧需求。例如，墙砖被广告牌复用同一槽号，旧墙砖的精细页不会因此进入广告牌。
+2. **合并读取。** [读取队列](../../crates/engine-render-core/src/virtual_texture/reads.rs#L230)对同一代次、文件内相邻且确实有需求的块合并范围。屏幕反馈高于预取，等待时长可以提升优先级。请求数、存储字节、解码字节和每帧上传数各有限额。工作线程只读取、验 CRC、解压缩。相邻坏块不会连带丢弃同一批里的好块。
+3. **再检查，后安装。** [取完成结果](../../crates/engine-render-core/src/virtual_texture/reads.rs#L126)再核对代次、票据和需求时效。短暂读盘失败最多重试两次，坏块在这次注册期间保持回退。已完成的字节可跨帧等待上传。[申请物理槽](../../crates/engine-render-core/src/virtual_texture/upload.rs#L139)要同时满足暂存余量、淘汰安全时间和本帧预算。根块优先，运行时生产者另有预算，内容失效时可以原位刷新。
+4. **一次提交可见结果。** [页表](../../crates/engine-render-core/src/virtual_texture.rs#L904)从粗到细重建。缺页继承最近的可用祖先。切到细页时只记录旧层级，每帧沿当前页表解析并混合，避免借用已经换主的图集坐标。[上传](../../crates/engine-render-core/src/virtual_texture/upload.rs#L293)同时提交图像、页表和描述符修改。卸载时撤销该代读取，释放映射并让旧的直接纹理等待 GPU 完成再销毁。
+
+物理池根据近期活跃页和锁定的根页估算压力，三种格式共用最大细节偏置。满池里有很多冷页时仍可以恢复细节。运行时贴图的生产回调、文件块读取和阴影深度重画各自保留独立的生产流程。
 
 [PageBudgets](../../crates/engine-render-core/src/paging.rs) 为不同系统提供预算入口。几何缺页会限制可遍历的细节，纹理缺页会读较粗的图块，[阴影页](render-shadow.md) 还要重新投影光源视角的深度。墙面轮廓细但字迹模糊时查纹理反馈。只有影子轮廓粗时，先分清是投影几何没到，还是光源深度页没更新。
 
