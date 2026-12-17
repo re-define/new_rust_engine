@@ -5,6 +5,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     let gpu_fb = &gpu_scene.last_gpu_feedback;
     let ca = &gpu_scene.last_cluster_args;
 
+    st.svt_io = gpu_scene.vt.io_stats();
     st.svt_tiles_resident = gpu_scene.vt.stats.tiles_resident;
     st.svt_tiles_capacity = gpu_scene.vt.stats.tiles_capacity;
     st.svt_tiles_uploaded_this_frame = gpu_scene.vt.stats.tiles_uploaded_this_frame;

@@ -247,6 +247,7 @@ impl GpuSceneCache {
             Arc::clone(&bindless),
             Arc::clone(&deletions),
             vtex_cache_dir,
+            io,
         )?;
         let geom_streaming = GeometryStreamingSystem::new(Arc::clone(&device), io)?;
 

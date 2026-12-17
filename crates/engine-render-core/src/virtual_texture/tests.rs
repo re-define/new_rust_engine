@@ -1,0 +1,263 @@
+use super::*;
+
+#[test]
+fn refinement_follows_mips_and_finishes_without_retaining_a_physical_slot() {
+    let coarse = pack_svt_page_entry(15, 23, 4);
+    let fine = pack_svt_page_entry(22, 1, 0);
+    assert_eq!(advance_refinement(0, fine), fine);
+    assert_eq!(advance_refinement(fine, coarse), coarse);
+    let mut entry = coarse;
+    for remaining in (0..FADE_STEPS).rev() {
+        entry = advance_refinement(entry, fine);
+        assert_eq!(entry & ((1 << PRIOR_MIP_SHIFT) - 1), fine);
+        assert_eq!(entry >> FADE_SHIFT, remaining);
+        if remaining > 0 {
+            assert_eq!((entry >> PRIOR_MIP_SHIFT) & 15, 4);
+        }
+    }
+    assert_eq!(entry, fine);
+    let halfway = advance_refinement(coarse, pack_svt_page_entry(3, 4, 2));
+    assert_eq!(
+        advance_refinement(halfway, fine),
+        advance_refinement(coarse, fine)
+    );
+    assert_eq!(advance_refinement(halfway, coarse), coarse);
+}
+
+#[test]
+fn cold_cache_recovers_detail_and_pinned_pages_do_not_add_bias() {
+    assert!(next_bias(0.0, 100, 4, 100) > 0.0);
+    assert!(next_bias(1.0, 30, 4, 100) < 1.0);
+    assert_eq!(next_bias(1.0, 100, 70, 100), 0.0);
+}
+
+#[test]
+fn disk_tiles_keep_root_fallback_and_discard_an_uninstalled_generation() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir()?;
+    let io = engine_jobs::io::IoPool::new(2, Default::default())?;
+    let device = VulkanDevice::new(false)?;
+    let heap = BindlessHeap::new(device.clone())?;
+    let mut staging = StagingRingBuffer::new(device.clone(), 4 << 20)?;
+    let mut vt = VirtualTextureSystem::new(
+        device,
+        heap,
+        Default::default(),
+        Some(dir.path().to_owned()),
+        &io,
+    )?;
+    let assets = AssetRegistry::new();
+    let usage = TextureUsage::LinearData;
+    let source = |name: &str, v: u8| {
+        assets
+            .insert_named(
+                name,
+                TextureAsset {
+                    name: name.into(),
+                    width: 512,
+                    height: 128,
+                    srgb: false,
+                    rgba8: vec![v; 512 * 128 * 4],
+                },
+            )
+            .id
+    };
+    let old = source("vt/old", 11);
+    let slot = vt.resolve_or_upload(old, &assets, usage)?;
+    let serial = vt.registration_serial;
+    let key = pack_svt_tile_key(slot, 0, 2, 0);
+    let wanted = [(key, 19)];
+    let mut tick =
+        |vt: &mut VirtualTextureSystem, frame, serial, limit, keys: &[(u32, u32)]| -> Result<u32> {
+            let (_, copies) = vt.tick_svt_feedback_and_uploads(
+                TileFeedback {
+                    keys,
+                    serial,
+                    frame,
+                },
+                &mut staging,
+                frame,
+                frame - 1,
+                PageBudgets {
+                    texture_uploads: limit,
+                    ..Default::default()
+                },
+            )?;
+            Ok(copies.iter().map(|c| c.regions.len() as u32).sum())
+        };
+    assert_eq!(tick(&mut vt, 1, serial, 1, &wanted)?, 1);
+    let pool = PoolKind::LinearUnorm as usize;
+    let mip = |vt: &VirtualTextureSystem| (vt.svt_page_table_cpu[2] >> 16) & 15;
+    assert_eq!(mip(&vt), 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vt.io_stats().ready == 0 {
+        assert!(Instant::now() < deadline);
+        assert_eq!(tick(&mut vt, 2, serial, 0, &[])?, 0);
+        std::thread::yield_now();
+    }
+    assert_eq!(vt.stats.tiles_resident, 1);
+    vt.unload_texture(old, usage, 2);
+    assert_eq!(vt.io_stats().source_bytes, 0);
+    let new = source("vt/new", 212);
+    assert_eq!(slot, vt.resolve_or_upload(new, &assets, usage)?);
+    assert_eq!(tick(&mut vt, 3, serial, 1, &wanted)?, 1);
+    assert!(!vt.pools[pool].resident.contains_key(&key));
+    assert_eq!(mip(&vt), 2);
+    let current = vt.registration_serial;
+    assert!(current > serial);
+    assert!(tick(&mut vt, 4, current, 1, &wanted)? <= 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vt.io_stats().pending != 0 {
+        assert!(Instant::now() < deadline);
+        assert!(tick(&mut vt, 5, current, 1, &[])? <= 1);
+        std::thread::yield_now();
+    }
+    assert_eq!(vt.io_stats().failed_tiles, 0);
+    assert!(vt.pools[pool].resident.contains_key(&key));
+    assert_eq!(mip(&vt), 0);
+    assert_eq!(vt.pools[pool].pinned.len(), 1);
+    assert_eq!(vt.stats.tiles_resident, 4);
+    Ok(())
+}
+
+#[test]
+fn runtime_tiles_share_root_fallback_and_refresh_without_reallocating() -> Result<()> {
+    let device = VulkanDevice::new(false)?;
+    let heap = BindlessHeap::new(device.clone())?;
+    let mut staging = StagingRingBuffer::new(device.clone(), 4 << 20)?;
+    let io = engine_jobs::io::IoPool::new(1, Default::default())?;
+    let mut vt = VirtualTextureSystem::new(device, heap, Default::default(), None, &io)?;
+    let id = AssetId::from_path("test/runtime");
+    let usage = TextureUsage::LinearData;
+    let slot = vt.register_runtime_texture(
+        id,
+        256,
+        256,
+        usage,
+        false,
+        Box::new(|req| Some(vec![0; req.format.svt_tile_bytes()])),
+    )?;
+    let mut budgets = PageBudgets {
+        runtime_texture_uploads: 0,
+        ..Default::default()
+    };
+    let tick = |vt: &mut VirtualTextureSystem, staging: &mut StagingRingBuffer, frame, budgets| {
+        vt.tick_svt_feedback_and_uploads(
+            TileFeedback {
+                keys: &[],
+                serial: vt.registration_serial,
+                frame,
+            },
+            staging,
+            frame,
+            frame - 1,
+            budgets,
+        )
+    };
+    let (_, images) = tick(&mut vt, &mut staging, 1, budgets)?;
+    assert_eq!(images[0].regions.len(), 1);
+    let root = vt.svt_page_table_cpu[4];
+    assert_ne!(root, 0);
+    assert_eq!(&vt.svt_page_table_cpu[..4], &[root; 4]);
+    budgets.runtime_texture_uploads = 4;
+    tick(&mut vt, &mut staging, 2, budgets)?;
+    let pages = vt.svt_page_table_cpu[..5].to_vec();
+    assert!(pages[..4].iter().all(|&p| p != root));
+    vt.invalidate_runtime_texture(id, usage);
+    budgets.runtime_texture_uploads = 5;
+    let (_, images) = tick(&mut vt, &mut staging, 3, budgets)?;
+    assert_eq!(images[0].regions.len(), 5);
+    assert_eq!(&vt.svt_page_table_cpu[..5], &pages);
+    vt.unload_texture(id, usage, 3);
+    assert!(vt.entries[slot as usize].is_none());
+    assert_eq!(vt.page_ranges.used(), 0);
+    let retired = vt.registration_serial;
+    let replacement = AssetId::from_path("test/new-owner");
+    let next = vt.register_runtime_texture(
+        replacement,
+        8192,
+        1,
+        usage,
+        false,
+        Box::new(|req| Some(vec![0; req.format.svt_tile_bytes()])),
+    )?;
+    assert_eq!(next, slot);
+    let wanted = [(pack_svt_tile_key(next, 0, 63, 0), 1)];
+    vt.tick_svt_feedback_and_uploads(
+        TileFeedback {
+            keys: &wanted,
+            serial: retired,
+            frame: 4,
+        },
+        &mut staging,
+        4,
+        3,
+        budgets,
+    )?;
+    let pool = PoolKind::LinearUnorm as usize;
+    assert!(!vt.pools[pool].resident.contains_key(&wanted[0].0));
+    let resident = vt.svt_page_table_cpu[63];
+    assert_ne!(resident, 0);
+    vt.tick_svt_feedback_and_uploads(
+        TileFeedback {
+            keys: &wanted,
+            serial: vt.registration_serial,
+            frame: 5,
+        },
+        &mut staging,
+        5,
+        4,
+        budgets,
+    )?;
+    assert!(vt.pools[pool].resident.contains_key(&wanted[0].0));
+    assert_ne!(vt.svt_page_table_cpu[63], resident);
+    assert_ne!(vt.svt_page_table_cpu[63], vt.svt_page_table_cpu[31]);
+
+    Ok(())
+}
+
+#[test]
+fn svt_tile_key_covers_wide_and_tall_pages_and_reserves_zero() {
+    assert_eq!(unpack_svt_tile_key(0), None);
+    assert_eq!(unpack_svt_tile_key(u32::MAX), None);
+    assert_eq!(pack_svt_tile_key(2048, 0, 0, 0), 0);
+    assert_eq!(pack_svt_tile_key(0, 16, 0, 0), 0);
+    assert_eq!(pack_svt_tile_key(0, 0, 128, 0), 0);
+    assert_eq!(pack_svt_tile_key(0, 0, 0, 128), 0);
+    for extent in [1, 128, 129, 4096, 4097, 8192, 16_384] {
+        let mips = SvtMipDesc::pyramid(extent, extent).unwrap();
+        assert!(
+            mips.last().unwrap().first_tile_index
+                < VirtualTextureSystem::SVT_PAGE_TABLE_CAPACITY as u32
+        );
+        for (level, m) in mips.iter().enumerate() {
+            for y in 0..m.tiles_y {
+                for x in 0..m.tiles_x {
+                    let p = (2047, level as u32, x, y);
+                    assert_eq!(
+                        unpack_svt_tile_key(pack_svt_tile_key(p.0, p.1, x, y)),
+                        Some(p)
+                    );
+                }
+            }
+        }
+    }
+    assert!(SvtMipDesc::pyramid(16385, 1).is_err());
+    assert!(SvtMipDesc::pyramid(0, 128).is_err());
+    for &(vt, mip, tx, ty) in &[
+        (0u32, 0u32, 0u32, 0u32),
+        (0, 0, 1, 0),
+        (1, 3, 7, 15),
+        (2047, 5, 31, 31),
+        (1, 0, 32, 0),
+        (0, 0, 0, 63),
+        (2047, 7, 127, 127),
+    ] {
+        let k = pack_svt_tile_key(vt, mip, tx, ty);
+        assert_ne!(
+            k, 0,
+            "tile key must never collide with empty hash sentinel 0"
+        );
+        assert_eq!(unpack_svt_tile_key(k), Some((vt, mip, tx, ty)));
+    }
+}

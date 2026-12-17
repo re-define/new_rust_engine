@@ -16,6 +16,7 @@ fn settled(stream: &engine_render_core::GpuStreamStats) -> bool {
     stream.geom_pages_uploaded_this_frame == 0
         && stream.geom_io_pending == 0
         && stream.svt_tiles_uploaded_this_frame == 0
+        && stream.svt_io.pending == 0
         && stream.static_blocks.transition_rows == 0
 }
 

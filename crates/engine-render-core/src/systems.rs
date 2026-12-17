@@ -373,8 +373,11 @@ impl RenderSystemGraph {
                 SceneTransfer => scene.stage_scene_tables(staging, current, &mut copies)?,
                 TextureStreaming => {
                     let (buffers, images) = scene.vt.tick_svt_feedback_and_uploads(
-                        &scene.last_svt_requests,
-                        scene.frame_bufs[slot].feedback_vt_serial,
+                        crate::virtual_texture::TileFeedback {
+                            keys: &scene.last_svt_requests,
+                            serial: scene.frame_bufs[slot].feedback_vt_serial,
+                            frame: snapshot.time.frame_id,
+                        },
                         staging,
                         current,
                         completed,

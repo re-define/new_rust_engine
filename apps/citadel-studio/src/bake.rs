@@ -1,9 +1,9 @@
 use crate::packages::StudioScene;
 use anyhow::{Context, Result};
 use engine_assets::{
-    MaterialAsset, MeshAsset, TextureAsset, TextureUsage, compute_paged_dag_hash,
+    MaterialAsset, MeshAsset, TextureAsset, TextureUsage, bake_texture, compute_paged_dag_hash,
     is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
-    load_or_compress_texture, unpack_group_count_and_page,
+    unpack_group_count_and_page,
 };
 use engine_render_core::cluster_templates::ClusterTemplate;
 use engine_runtime::{EngineConfig, EngineRuntime};
@@ -133,7 +133,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         let mut sv_baked = 0u32;
         let mut sv_hits = 0u32;
         for (tex, usage) in &tex_jobs {
-            let (_, hit) = load_or_compress_texture(tex, *usage, true, Some(&vtex_dir))?;
+            let hit = bake_texture(tex, *usage, true, &vtex_dir)?;
             if hit {
                 sv_hits += 1;
             } else {

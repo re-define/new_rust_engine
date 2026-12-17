@@ -1,19 +1,21 @@
 //! Texture baking for direct GPU images and virtual pages.
+mod archive;
 mod coverage;
 mod mip;
+
+pub use archive::TileBlock;
 pub use mip::generate_rgba8_mip_chain;
 
 use crate::types::TextureAsset;
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 pub const VTEX_MAGIC: [u8; 4] = *b"VTEX";
-pub const VTEX_VERSION: u32 = 4;
+pub const VTEX_VERSION: u32 = 5;
 
-/// Canonical Streaming Virtual Texture (SVT) tile geometry:
-/// `128×128` inner texels + `4px` wrap border on all 4 sides = `136×136` (`34×34` BC 4×4 blocks!),
-/// cleanly supporting hardware 8× anisotropic filtering with zero cross-tile seam bleeding.
+/// Each 128² logical tile includes four wrap texels on each side. The
+/// 136² physical footprint is block aligned for BC5 and BC7.
 pub const SVT_TILE_INNER: u32 = 128;
 pub const SVT_TILE_BORDER: u32 = 4;
 pub const SVT_TILE_STRIDE: u32 = SVT_TILE_INNER + SVT_TILE_BORDER * 2; // 136 px
@@ -56,16 +58,6 @@ pub enum CompressedFormat {
 }
 
 impl CompressedFormat {
-    pub fn from_u32(v: u32) -> Option<Self> {
-        match v {
-            0 => Some(Self::Rgba8Unorm),
-            1 => Some(Self::Bc7Srgb),
-            2 => Some(Self::Bc7Unorm),
-            3 => Some(Self::Bc5Unorm),
-            _ => None,
-        }
-    }
-
     pub fn is_bc(&self) -> bool {
         !matches!(self, Self::Rgba8Unorm)
     }
@@ -91,14 +83,14 @@ pub struct CompressedMipLevel {
     pub byte_len: u64,
 }
 
-/// Descriptor for one mip level inside a real Streaming Virtual Texture (`SvtTiledData`) pyramid.
+/// One mip of the tiled pyramid, independent of the backing store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SvtMipDesc {
     pub width: u32,
     pub height: u32,
     pub tiles_x: u32,
     pub tiles_y: u32,
-    /// Flat tile index of `(tx = 0, ty = 0)` inside `SvtTiledData::tile_data`.
+    /// Flat tile index of `(tx = 0, ty = 0)` in the logical pyramid.
     pub first_tile_index: u32,
 }
 
@@ -136,27 +128,48 @@ pub struct SvtTiledData {
     pub mips: Vec<SvtMipDesc>,
     pub tile_byte_size: u32,
     pub total_tiles: u32,
-    /// Contiguous pre-compressed tiles: tile `i` lives at `[i * tile_byte_size .. (i + 1) * tile_byte_size]`.
-    pub tile_data: Vec<u8>,
+    // Fresh or cacheless cook: all tiles. File-backed: only the pinned root.
+    payload: Vec<u8>,
+    directory: Option<archive::Directory>,
 }
 
 impl SvtTiledData {
-    #[inline]
     pub fn root_mip(&self) -> u32 {
         self.mips.len().saturating_sub(1) as u32
     }
-
-    #[inline]
-    pub fn tile_bytes(&self, mip: u32, tx: u32, ty: u32) -> Option<&[u8]> {
+    fn index(&self, mip: u32, tx: u32, ty: u32) -> Option<usize> {
         let m = self.mips.get(mip as usize)?;
         if tx >= m.tiles_x || ty >= m.tiles_y {
             return None;
         }
-        let idx = (m.first_tile_index + ty * m.tiles_x + tx) as usize;
+        Some((m.first_tile_index + ty * m.tiles_x + tx) as usize)
+    }
+
+    /// Never blocks. File-backed detail is accessed through `file_block`.
+    pub fn tile_bytes(&self, mip: u32, tx: u32, ty: u32) -> Option<&[u8]> {
+        let index = self.index(mip, tx, ty)?;
+        if self.directory.is_some() {
+            return (mip == self.root_mip()).then_some(&self.payload);
+        }
         let stride = self.tile_byte_size as usize;
-        let start = idx.checked_mul(stride)?;
-        let end = start.checked_add(stride)?;
-        self.tile_data.get(start..end)
+        let start = index.checked_mul(stride)?;
+        self.payload.get(start..start.checked_add(stride)?)
+    }
+
+    pub fn file_block(&self, mip: u32, tx: u32, ty: u32) -> Option<(&Arc<Path>, TileBlock)> {
+        let d = self.directory.as_ref()?;
+        Some((&d.path, *d.blocks.get(self.index(mip, tx, ty)?)?))
+    }
+    pub fn resident_bytes(&self) -> u64 {
+        let directory = self
+            .directory
+            .as_ref()
+            .map_or(0, |d| size_of_val(d.blocks.as_ref()));
+        (directory + self.payload.len() + size_of_val(self.mips.as_slice())) as u64
+    }
+    /// Bytes read from the archive before any asynchronous detail requests.
+    pub fn startup_bytes(&self) -> u64 {
+        self.directory.as_ref().map_or(0, |d| d.startup_bytes)
     }
 }
 
@@ -614,6 +627,27 @@ pub fn load_or_compress_texture(
     allow_bc: bool,
     cache_dir: Option<&Path>,
 ) -> anyhow::Result<(CompressedTexture, bool)> {
+    load_texture(tex, usage, allow_bc, cache_dir, false)
+}
+
+/// Offline cooks verify every detail block, repair corrupt cache hits and
+/// report persistence errors. Interactive registrars may fall back to RAM.
+pub fn bake_texture(
+    tex: &TextureAsset,
+    usage: TextureUsage,
+    allow_bc: bool,
+    dir: &Path,
+) -> anyhow::Result<bool> {
+    load_texture(tex, usage, allow_bc, Some(dir), true).map(|(_, hit)| hit)
+}
+
+fn load_texture(
+    tex: &TextureAsset,
+    usage: TextureUsage,
+    allow_bc: bool,
+    cache_dir: Option<&Path>,
+    audit: bool,
+) -> anyhow::Result<(CompressedTexture, bool)> {
     anyhow::ensure!(
         tex.width > 0 && tex.height > 0,
         "texture {} has zero extent",
@@ -639,23 +673,30 @@ pub fn load_or_compress_texture(
     } else {
         CompressedFormat::Bc7Unorm
     };
-    let hash_hex = compute_texture_hash(tex, format, gen_mips, use_svt, usage);
-    if let Some(dir) = cache_dir {
-        let path = dir.join(format!("vtex_{hash_hex}.vtex"));
-        if let Some(cached) = try_load_vtex(&path)
-            && cached.format == format
-            && cached.width == tex.width
-            && cached.height == tex.height
-            && cached.tiled_svt.as_ref().map(|t| &t.mips) == tiled_layout.as_ref()
-        {
-            return Ok((cached, true));
-        }
+    let cache = cache_dir.map(|dir| {
+        let key = compute_texture_hash(tex, format, gen_mips, use_svt, usage);
+        (dir.join(format!("vtex_{key:032x}.vtex")), key)
+    });
+    let open = |path: &Path, key| {
+        archive::open(
+            path,
+            key,
+            format,
+            [tex.width, tex.height],
+            tiled_layout.as_deref(),
+            gen_mips,
+            audit,
+        )
+    };
+    if let Some((path, key)) = &cache
+        && let Some(cached) = open(path, *key)
+    {
+        return Ok((cached, true));
     }
-
     let (rgba_mips, response) =
         mip::build(&tex.rgba8, tex.width, tex.height, is_srgb, usage, gen_mips);
 
-    let mut compressed = if let Some(svt_mips) = tiled_layout {
+    let mut compressed = if let Some(svt_mips) = &tiled_layout {
         let mut tile_jobs = Vec::new();
         for (mip, m) in svt_mips.iter().enumerate() {
             for y in 0..m.tiles_y {
@@ -724,21 +765,19 @@ pub fn load_or_compress_texture(
             mips: Vec::new(),
             data: Vec::new(),
             tiled_svt: Some(SvtTiledData {
-                mips: svt_mips,
+                mips: svt_mips.clone(),
                 tile_byte_size: tile_byte_size as u32,
                 total_tiles: total_tiles as u32,
-                tile_data,
+                payload: tile_data,
+                directory: None,
             }),
         }
     } else {
         let mut data = Vec::new();
-        let mut mips = Vec::with_capacity(rgba_mips.len());
-        for (mw, mh, rgba) in rgba_mips {
-            // Align each mip payload to 16 bytes for Vulkan `vkCmdCopyBufferToImage` BC block rules
-            while !data.len().is_multiple_of(16) {
-                data.push(0);
-            }
-            let byte_offset = data.len() as u64;
+        let mips = archive::direct_mips(tex.width, tex.height, format, gen_mips);
+        debug_assert_eq!(mips.len(), rgba_mips.len());
+        for (m, (mw, mh, rgba)) in mips.iter().zip(rgba_mips) {
+            data.resize(m.byte_offset as usize, 0);
             let encoded = match format {
                 CompressedFormat::Rgba8Unorm => rgba,
                 CompressedFormat::Bc7Srgb | CompressedFormat::Bc7Unorm => {
@@ -746,14 +785,8 @@ pub fn load_or_compress_texture(
                 }
                 CompressedFormat::Bc5Unorm => compress_rgba8_to_bc5(&rgba, mw, mh),
             };
-            let byte_len = encoded.len() as u64;
+            debug_assert_eq!(encoded.len() as u64, m.byte_len);
             data.extend_from_slice(&encoded);
-            mips.push(CompressedMipLevel {
-                width: mw,
-                height: mh,
-                byte_offset,
-                byte_len,
-            });
         }
         CompressedTexture {
             response,
@@ -769,12 +802,22 @@ pub fn load_or_compress_texture(
     if let TextureUsage::Cutout(threshold) = usage {
         coverage::calibrate(&mut compressed, &tex.rgba8, threshold);
     }
-    if let Some(dir) = cache_dir {
-        let _ = fs::create_dir_all(dir);
-        let path = dir.join(format!("vtex_{hash_hex}.vtex"));
-        let _ = save_vtex(&path, &compressed);
+    if let Some((path, key)) = cache {
+        match archive::save(&path, key, &compressed) {
+            Ok(()) => {
+                if let Some(saved) = open(&path, key) {
+                    return Ok((saved, false));
+                }
+                anyhow::ensure!(
+                    !audit,
+                    "VTEX verification failed after writing {}",
+                    path.display()
+                );
+            }
+            Err(e) if audit => return Err(e.into()),
+            Err(_) => {}
+        }
     }
-
     Ok((compressed, false))
 }
 
@@ -784,7 +827,7 @@ fn compute_texture_hash(
     gen_mips: bool,
     use_svt: bool,
     usage: TextureUsage,
-) -> String {
+) -> u128 {
     let mut h = Sha256::new();
     h.update(VTEX_MAGIC);
     h.update(VTEX_VERSION.to_le_bytes());
@@ -810,163 +853,7 @@ fn compute_texture_hash(
     h.update(tex.width.to_le_bytes());
     h.update(tex.height.to_le_bytes());
     h.update(&tex.rgba8);
-    let dig = h.finalize();
-    let mut hex = String::with_capacity(16);
-    for b in &dig[..8] {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
-}
-
-fn save_vtex(path: &Path, tex: &CompressedTexture) -> std::io::Result<()> {
-    let is_svt = tex.tiled_svt.is_some();
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&VTEX_MAGIC);
-    buf.extend_from_slice(&VTEX_VERSION.to_le_bytes());
-    buf.extend_from_slice(&(tex.format as u32).to_le_bytes());
-    buf.extend_from_slice(&tex.width.to_le_bytes());
-    buf.extend_from_slice(&tex.height.to_le_bytes());
-    buf.extend_from_slice(&(u32::from(is_svt)).to_le_bytes());
-    for v in tex.response {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    if let Some(ref svt) = tex.tiled_svt {
-        buf.extend_from_slice(&(svt.mips.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&svt.tile_byte_size.to_le_bytes());
-        buf.extend_from_slice(&svt.total_tiles.to_le_bytes());
-        for m in &svt.mips {
-            buf.extend_from_slice(&m.width.to_le_bytes());
-            buf.extend_from_slice(&m.height.to_le_bytes());
-            buf.extend_from_slice(&m.tiles_x.to_le_bytes());
-            buf.extend_from_slice(&m.tiles_y.to_le_bytes());
-            buf.extend_from_slice(&m.first_tile_index.to_le_bytes());
-        }
-        buf.extend_from_slice(&(svt.tile_data.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&svt.tile_data);
-    } else {
-        buf.extend_from_slice(&(tex.mips.len() as u32).to_le_bytes());
-        for m in &tex.mips {
-            buf.extend_from_slice(&m.width.to_le_bytes());
-            buf.extend_from_slice(&m.height.to_le_bytes());
-            buf.extend_from_slice(&m.byte_offset.to_le_bytes());
-            buf.extend_from_slice(&m.byte_len.to_le_bytes());
-        }
-        buf.extend_from_slice(&(tex.data.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&tex.data);
-    }
-    fs::write(path, buf)
-}
-
-fn try_load_vtex(path: &Path) -> Option<CompressedTexture> {
-    let raw = fs::read(path).ok()?;
-    if raw.len() < 28 || raw[0..4] != VTEX_MAGIC {
-        return None;
-    }
-    let ver = u32::from_le_bytes(raw[4..8].try_into().ok()?);
-    if ver != VTEX_VERSION {
-        return None;
-    }
-    let fmt = CompressedFormat::from_u32(u32::from_le_bytes(raw[8..12].try_into().ok()?))?;
-    let width = u32::from_le_bytes(raw[12..16].try_into().ok()?);
-    let height = u32::from_le_bytes(raw[16..20].try_into().ok()?);
-    let is_svt = u32::from_le_bytes(raw[20..24].try_into().ok()?) != 0;
-    let mut response = [0u16; 16];
-    for (out, bytes) in response.iter_mut().zip(raw.get(24..56)?.chunks_exact(2)) {
-        *out = u16::from_le_bytes(bytes.try_into().ok()?);
-    }
-    let mut off = 56usize;
-    if is_svt {
-        if raw.len() < off + 12 {
-            return None;
-        }
-        let mip_count = u32::from_le_bytes(raw[off..off + 4].try_into().ok()?) as usize;
-        let tile_byte_size = u32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?);
-        let total_tiles = u32::from_le_bytes(raw[off + 8..off + 12].try_into().ok()?);
-        off += 12;
-        if mip_count == 0
-            || mip_count > 16
-            || tile_byte_size as usize != fmt.svt_tile_bytes()
-            || raw.len() < off + mip_count * 20 + 8
-        {
-            return None;
-        }
-        let mut mips = Vec::with_capacity(mip_count);
-        for _ in 0..mip_count {
-            let mw = u32::from_le_bytes(raw[off..off + 4].try_into().ok()?);
-            let mh = u32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?);
-            let tx = u32::from_le_bytes(raw[off + 8..off + 12].try_into().ok()?);
-            let ty = u32::from_le_bytes(raw[off + 12..off + 16].try_into().ok()?);
-            let fti = u32::from_le_bytes(raw[off + 16..off + 20].try_into().ok()?);
-            off += 20;
-            mips.push(SvtMipDesc {
-                width: mw,
-                height: mh,
-                tiles_x: tx,
-                tiles_y: ty,
-                first_tile_index: fti,
-            });
-        }
-        let data_len = u64::from_le_bytes(raw[off..off + 8].try_into().ok()?) as usize;
-        off += 8;
-        if raw.len().checked_sub(off) != Some(data_len)
-            || total_tiles != mips.last()?.first_tile_index.checked_add(1)?
-            || data_len != (total_tiles as usize).checked_mul(tile_byte_size as usize)?
-        {
-            return None;
-        }
-        Some(CompressedTexture {
-            response,
-            format: fmt,
-            width,
-            height,
-            mips: Vec::new(),
-            data: Vec::new(),
-            tiled_svt: Some(SvtTiledData {
-                mips,
-                tile_byte_size,
-                total_tiles,
-                tile_data: raw[off..].to_vec(),
-            }),
-        })
-    } else {
-        if raw.len() < off + 4 {
-            return None;
-        }
-        let mip_count = u32::from_le_bytes(raw[off..off + 4].try_into().ok()?) as usize;
-        off += 4;
-        if raw.len() < off + mip_count * 24 + 8 {
-            return None;
-        }
-        let mut mips = Vec::with_capacity(mip_count);
-        for _ in 0..mip_count {
-            let mw = u32::from_le_bytes(raw[off..off + 4].try_into().ok()?);
-            let mh = u32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?);
-            let bo = u64::from_le_bytes(raw[off + 8..off + 16].try_into().ok()?);
-            let bl = u64::from_le_bytes(raw[off + 16..off + 24].try_into().ok()?);
-            off += 24;
-            mips.push(CompressedMipLevel {
-                width: mw,
-                height: mh,
-                byte_offset: bo,
-                byte_len: bl,
-            });
-        }
-        let data_len = u64::from_le_bytes(raw[off..off + 8].try_into().ok()?) as usize;
-        off += 8;
-        if raw.len().checked_sub(off) != Some(data_len) {
-            return None;
-        }
-        Some(CompressedTexture {
-            response,
-            format: fmt,
-            width,
-            height,
-            mips,
-            data: raw[off..].to_vec(),
-            tiled_svt: None,
-        })
-    }
+    u128::from_le_bytes(h.finalize()[..16].try_into().unwrap())
 }
 
 #[cfg(test)]

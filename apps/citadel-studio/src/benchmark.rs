@@ -235,6 +235,7 @@ pub(super) fn run_benchmark(
     let mut page_sums = [0u64; 8];
     let mut sum_mat_pixels = 0u64;
     let mut raster_work = [0u64; 14];
+    let (mut peak_tiles, mut peak_ready) = (0u32, 0u64);
     let mut sum_bin_pixels = [0u64; engine_render_core::layout::MATERIAL_BIN_COUNT];
     // Feed the same render result to all consumers. With one outstanding
     // frame this excludes the final warm-up and includes the reply at flush.
@@ -379,6 +380,8 @@ pub(super) fn run_benchmark(
         prefetched += u64::from(gs.geom_prefetched_pages);
         shadow_installs += u64::from(gs.geom_shadow_installs);
         probe_failures += u64::from(gs.geom_feedback_probe_failures);
+        peak_tiles = peak_tiles.max(gs.svt_io.pending);
+        peak_ready = peak_ready.max(gs.svt_io.ready_bytes);
         vt_probe_failures += u64::from(gs.svt_feedback_probe_failures);
         peak_bias = peak_bias.max(gs.svt_residency_mip_bias);
         let demand = [
@@ -567,6 +570,18 @@ pub(super) fn run_benchmark(
     let last = engine.render_thread.latest_metrics();
     record_render(last, frames - 1)?;
     let last_stream = &last.gpu_stream;
+    let vt = last_stream.svt_io;
+    println!(
+        "VTEX IO         startup={} source={} full={} requested={} pending={} ready={} peak_pending={peak_tiles} peak_ready_bytes={peak_ready} failed={} expired={}",
+        vt.startup_bytes,
+        vt.source_bytes,
+        vt.full_tile_bytes,
+        vt.submitted_tiles,
+        vt.pending,
+        vt.ready,
+        vt.failed_tiles,
+        vt.expired_tiles
+    );
     let last_rdg = &last.rdg;
     let last_skel_foliage = last.skeletal_foliage_entities;
     if let Some(report) = streaming {

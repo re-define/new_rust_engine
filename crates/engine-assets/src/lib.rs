@@ -26,8 +26,8 @@ pub mod types;
 pub use assembly::{AssemblyPartPlacement, NaniteAssemblyAsset, NaniteAssemblyPart};
 pub use bcn::{
     CompressedFormat, CompressedMipLevel, CompressedTexture, SVT_MAX_DIMENSION, SVT_TILE_BORDER,
-    SVT_TILE_INNER, SVT_TILE_STRIDE, SvtMipDesc, SvtTiledData, TextureUsage, VTEX_MAGIC,
-    VTEX_VERSION, compress_rgba8_to_bc5, compress_rgba8_to_bc7, encode_bc5_block,
+    SVT_TILE_INNER, SVT_TILE_STRIDE, SvtMipDesc, SvtTiledData, TextureUsage, TileBlock, VTEX_MAGIC,
+    VTEX_VERSION, bake_texture, compress_rgba8_to_bc5, compress_rgba8_to_bc7, encode_bc5_block,
     encode_bc7_mode6_block, generate_rgba8_mip_chain, linear_to_srgb_u8, load_or_compress_texture,
 };
 pub use clod::{ClodArchive, ClodPlantBone, ClodPlantData, load_clod_v2};
