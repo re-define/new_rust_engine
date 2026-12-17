@@ -20,6 +20,14 @@ flowchart LR
   G --> Q["GPU 图编译与 RHI 执行包"]
 ```
 
+## 启动时怎样建立管线
+
+场景运行前，[管线创建](../../crates/engine-render-core/src/gpu_scene/pipelines.rs)先按设备能力筛掉不可用的硬件光追程序。传给驱动的是已经编译好的 SPIR-V，驱动仍要创建适用于这块设备的管线。字节数相近的两个程序，创建时间可能相差很大。把所有任务事先轮流发给固定线程，可能让一个慢任务拖住一整列小任务。
+
+引擎先按字节数从大到小排序，给每个工作线程准备一个起始任务。之后谁先完成，就用共享计数器领取下一个序号。原子 `fetch_add` 保证每次取到不同的索引。计数器只分配任务，不传递资源数据，所以可使用 `Relaxed`。资源句柄只写入各自的 [PipelinePool](../../crates/engine-rhi-vulkan/src/pipelines.rs)，失败时由池回收。所有作业汇合以后，按声明时的索引填回句柄。换了创建顺序，渲染系统仍能取到原来的管线，帧内依赖和队列录制不变。
+
+用 `--trace` 查看 `Startup/RenderPipelines` 以及各线程的 `ComputePipeline` 区间。看最后一个工作线程何时收尾，同时核对每个启用的程序只出现一次。不同线程同时运行，不能把编译区间相加当成启动耗时。
+
 ## 一扇门怎样穿过线程边界
 
 [ExtractionCache::extract](../../crates/engine-render-core/src/snapshot/extract.rs#L148) 由游戏线程调用。它读取 World 和资产表，把本帧能参与渲染的内容组织成 [RenderSnapshot](../../crates/engine-render-core/src/snapshot.rs#L427)。渲染线程消费这份快照时，游戏线程可以开始下一轮修改。
@@ -54,7 +62,7 @@ flowchart LR
 靠近墙上的雕花时，World 可能早已装入墙面。此时需要的是更细的几何页。等 GPU 发现不够细再发回请求，来回会有延迟，因而这里先做低优先级预测。
 
 - **预测需求。** 注册层级网格时，[ViewHints](../../crates/engine-render-core/src/geometry_streaming.rs#L58) 按页保存父级误差，并沿依赖链把需求传给祖先。实例同步时按投影尺度汇总同一资产最需要细节的视图提示。父级误差在屏幕上足够大时，子页成为预取候选。
-- **先处理已有证据。** [请求队列](../../crates/engine-render-core/src/geometry_streaming/requests.rs#L204) 先读已到达的 GPU 反馈。主视图和阴影都能请求几何，纯阴影请求另受预算约束。相同父页合并优先级。剩余容量才用于交错预读，没轮到的候选下次还需要时再试。镜头退开后过时的提示会冷却。
+- **先处理已有证据。** [请求队列](../../crates/engine-render-core/src/geometry_streaming/requests.rs#L211) 先读已到达的 GPU 反馈。主视图和阴影都能请求几何，纯阴影请求另受预算约束。相同父页合并优先级。剩余容量才用于[按预计屏幕误差预读](../../crates/engine-render-core/src/geometry_streaming/requests.rs#L155)。不同资产的页号没有共同尺度。将每页向父页传播后的误差乘以这个资产当前最大的投影倍率，先读误差最大的页。相同时按页序、资产序决定，保证依赖先行。未排进预算的候选在静止时继续尝试，镜头退开后过时的提示会冷却。
 - **区分磁盘量和驻留量。** [读取任务](../../crates/engine-render-core/src/geometry_streaming/io.rs)只请求这一页的文件范围。按存储字节验证 CRC，随后展开 NDAG v12 的索引与页体。解码后仍使用原有的 GPU 页布局。压缩节省磁盘带宽，不能据此把同一块 GPU 内存分配给更多页。
 - **等到能完整安装。** [安装](../../crates/engine-render-core/src/geometry_streaming/install.rs#L89) 检查父页、暂存空间、可复用物理槽和 GPU 时间线。读完磁盘仅代表数据到了 CPU。若换出旧页及修补映射的成本超出本次预算，保留原映射。
 - **发布可遍历的层级。** [地址与层级标记修补](../../crates/engine-render-core/src/geometry_streaming/fixups.rs#L161) 把簇组地址与父级状态一起更新。子页还没接好时，遍历可以停在已有父级。预取改善准备时间，当前帧究竟画哪一层仍由 [几何系统](render-geometry.md) 判断。
