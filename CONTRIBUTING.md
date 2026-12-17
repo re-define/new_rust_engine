@@ -1,6 +1,10 @@
 # 开发与验证
 
-先按 [README](README.md) 配置 Rust、Slang 和 Vulkan，以下命令在仓库根目录运行。修改前先阅读 [模块职责](docs/modules.md)，尤其是场景与运行时的接口。跨模块修改可以沿[完整帧生命周期](docs/architecture.md)核对数据归属，用[排查手册](docs/operations.md)记录对照。当前工作负载和后续方向见[引擎实测](docs/engineering-review.md)。
+先按 [README](README.md) 配置 Rust、Slang 和 Vulkan，以下命令在仓库根目录运行。修改前先阅读 [模块职责](docs/modules.md)，尤其是场景与运行时的接口。跨模块修改可以沿[完整帧生命周期](docs/architecture.md)核对数据归属，用[排查手册](docs/operations.md)记录对照。[文档入口](docs/README.md)按问题整理原理和实现。当前场景的复现步骤见[潮汐港实验](docs/afterlight.md)，[早期整帧评审](docs/engineering-review.md)保留旧场景的工作负载与结论。
+
+## 同步文档
+
+新增工作区包时，可在 [模块手册](docs/modules.md) 标出它在一帧中的位置。包内手册从具体输入和使用者讲起，沿实际调用顺序解释数据如何变化、何时可用、失败如何处理，最后给出源码与验证入口。跨包的约定写在[模块边界](docs/module-boundaries.md)。可复现实验注明版本和条件，原始数据放在[测量目录](docs/measurements/README.md)。
 
 ## 基本检查
 
