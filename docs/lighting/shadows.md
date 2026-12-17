@@ -20,9 +20,9 @@
 
 `CLAS` 是簇级加速结构，`BLAS` 把一组几何组织起来，`TLAS` 把场景实例及其变换组织起来。射线先找可能相交的实例，再落到具体三角形。
 
-1. [簇模板](../../crates/engine-render-core/src/cluster_templates.rs)准备可复用的簇拓扑。[光线场景](../../crates/engine-render-core/src/ray_scene.rs#L151)维护静态底层结构，汇集普通实例、静态块、部件和蒙皮数据。两棵同种树可以复用拓扑，但每棵树的位置和变形后的顶点仍要进入相交判定。
+1. [簇模板](../../crates/engine-render-core/src/cluster_templates.rs)准备可复用的簇拓扑。[光线场景](../../crates/engine-render-core/src/ray_scene.rs#L159)维护静态底层结构，汇集普通实例、静态块、部件和蒙皮数据。两棵同种树可以复用拓扑，但每棵树的位置和变形后的顶点仍要进入相交判定。
 2. [风动筛选](../../crates/engine-render-core/src/ray_scene/wind.rs#L7)在近场选择共享姿态，用内外两个距离带降低反复切换，并限制可更新的几何量。没有对应风动地址的静态块可用静态 BLAS。`--ray-wind static` 可隔离光栅枝叶与光追姿态的差异。
-3. [实例掩码](../../crates/engine-render-core/src/ray_scene/surfaces.rs#L170)给表面查询设置位 2，只有参与投影的对象才再设位 1。可见玻璃或装饰可以出现在反射里，同时不遮住主光。裁切材质允许候选交点接受进一步测试。
+3. [实例掩码](../../crates/engine-render-core/src/ray_scene/surfaces.rs#L172)给表面查询设置位 2，只有参与投影的对象才再设位 1。可见玻璃或装饰可以出现在反射里，同时不遮住主光。裁切材质允许候选交点接受进一步测试。
 4. [遮挡请求](../../shaders/ray_coverage.slang)可以在第一个合格遮挡处结束。存在裁切表时，用实例、簇、图元与重心坐标恢复 UV，按覆盖率和阈值决定接收还是继续穿过。没有表时走较短的二值查询。它只问“挡住了吗”，不需要恢复完整材质。
 
 [虚幻的 MegaLights 硬件材质选项](sources.md#h1)允许跳过材质求值、求交时求值或另开阶段重测。本引擎的阴影候选只计算所需的裁切覆盖率，完整着色另走[表面恢复](surface.md)。同一张叶片卡在两条路径的透明裁切或变形不同时，影子会与叶片轮廓错位。
