@@ -104,6 +104,8 @@ bool hitSurfaceMotion(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float
     float width = max(0.002,hit.t*coneAngle)/max(0.2,abs(dot(s.ng,dir)));
     float sx = width/max(length(e1),1e-6), sy = width/max(length(e2),1e-6);
     evaluateSurface<MATERIAL_BIN_COUNT>(cam,vf,m,s.shading,-dir,e1*sx,e2*sy,du*sx,dv*sy,0,false,1,0.5,pal,rm,s);
+    if ((m.extra_slots.w&MAT_FLAG_COVERAGE_PAIR)!=0)
+        filterCoverage(m,transpose(hit.normalToWorld),-dir,hit.t*coneAngle,s);
     return true;
 }
 

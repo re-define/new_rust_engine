@@ -29,12 +29,23 @@ Lobes lobes(GpuMaterial m,float3 t) {
     l.thin = m.medium.w>0;
     return l;
 }
-Lobes pixelLobes(GpuCamera cam,uint2 px) {
+// Rigid coverage pairs use the otherwise unused tangent bits to retain
+// linear emission alongside a reflective lobe without a second GBuffer.
+float3 coverageEmission(GpuMaterial m,uint key) {
+    return (m.extra_slots.w&MAT_FLAG_COVERAGE_PAIR)!=0 ?
+        m.custom_vec0.rgb*(float(key>>10)/65535.0) : float3(0);
+}
+Lobes pixelLobes(GpuCamera cam,uint2 px,out float3 emission) {
     uint key = surfaceKey(cam,px);
     GpuMaterial m = surfaceMaterial(cam,key);
+    emission=coverageEmission(m,key);
     float3 t = 0;
     if (m.coat.z!=0) t = octDecode(float2(uint2(key>>10,key>>21)&2047u)*(2.0/2047.0)-1);
     return lobes(m,t);
+}
+Lobes pixelLobes(GpuCamera cam,uint2 px) {
+    float3 unused;
+    return pixelLobes(cam,px,unused);
 }
 
 float schlick(float nv,float f0) {

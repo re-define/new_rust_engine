@@ -22,10 +22,12 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
     s.shading=shading;
     s.metal=metal;
     s.roughness=rough;
-    s.material=surfaceKey(cam,px)&1023u;
+    uint key=surfaceKey(cam,px);
+    s.material=key&1023u;
     GpuMaterial m=surfaceMaterial(cam,s.material);
     s.revision=m.revision;
     if (shading != SHADING_EMITTER) {
+        s.emission=coverageEmission(m,key);
         Lobes l=lobes(m,0);
         s.diffuseScale=(1-metal)*(1-l.transmission)*coatTransmission(l,saturate(dot(s.n,normalize(-s.p))));
         s.diffuse=saturate(color)*s.diffuseScale;

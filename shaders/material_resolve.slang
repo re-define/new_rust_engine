@@ -374,13 +374,18 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
             ddx_wp*scale.x,ddy_wp*scale.y,ddx_uv*scale.x,ddy_uv*scale.y,
             px,is_voxel_brick,vox_ao,vox_cls,pal_albedo,pal_rm,s);
     }
-    float3 albedo = s.shading == SHADING_EMITTER ? s.emission : s.base;
-    float roughness = s.rough;
     uint encoded = eff_mat_idx;
-    if (s.anisotropy!=0) {
+    if ((mat.extra_slots.w&MAT_FLAG_COVERAGE_PAIR)!=0) {
+        float z=abs(mul(cam.view,float4(world_pos,1)).z);
+        float footprint=2.0*z/max(abs(cam.proj[1][1])*float(pc.height),1e-5);
+        float le=filterCoverage(mat,invert3x3((float3x3)inst_model),-world_pos,footprint,s);
+        encoded|=uint(round(saturate(le)*65535.0))<<10;
+    } else if (s.anisotropy!=0) {
         uint2 oct = uint2(round(saturate(octEncode(s.tangent)*0.5+0.5)*2047.0));
         encoded |= (oct.x<<10)|(oct.y<<21);
     }
+    float3 albedo = s.shading == SHADING_EMITTER ? s.emission : s.base;
+    float roughness = s.rough;
     ((uint*)cam.surface_bda)[px.y*pc.width+px.x] = encoded;
     float normVar = 0.25 * (dot(ddx_n, ddx_n) + dot(ddy_n, ddy_n));
     // Foliage lighting already convolves the SGGX normal distribution.

@@ -32,9 +32,10 @@ fn optical_shader_contracts() -> Result<()> {
     let heap = BindlessHeap::new(device.clone())?;
     let mut pool = PipelinePool::new(device.clone(), heap.pipeline_layout);
     let cs = pool.compute(&code)?;
-    const TESTS: usize = 169 + 32 + 10 + 15 + 12 + 6 + 12;
+    const TESTS: usize = 169 + 32 + 10 + 15 + 12 + 6 + 12 + 7;
+    const FEEDBACK_OFFSET: usize = 384;
     const SCRATCH_OFFSET: usize = 2048;
-    const _: () = assert!(TESTS * 4 <= SCRATCH_OFFSET);
+    const _: () = assert!(TESTS <= FEEDBACK_OFFSET && (FEEDBACK_OFFSET + 5) * 4 <= SCRATCH_OFFSET);
     let output = GpuBuffer::new(
         device.clone(),
         MemoryClass::Readback,
@@ -73,7 +74,7 @@ fn optical_shader_contracts() -> Result<()> {
     for (i, (id, mip, x, y)) in pages.into_iter().enumerate() {
         let key = crate::virtual_texture::pack_svt_tile_key(id, mip, x, y);
         assert_eq!(
-            feedback[256 + i],
+            feedback[FEEDBACK_OFFSET + i],
             key,
             "Slang/Rust VT key mismatch for {id} mip {mip} tile {x},{y}"
         );

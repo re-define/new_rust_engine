@@ -55,6 +55,8 @@ def lintel(lib, name, word, sub, rail, ink, hue):
 
 def lantern(lib):
     m = Mesh("RibbedLamp", cast=False)
+    pitch = 0.061
+    m.props["coverage"] = {"detail": "Red", "backing": "Tea", "pitch": pitch}
     z = (0, 0, 1)
     m.profile(
         "Tea",
@@ -73,7 +75,7 @@ def lantern(lib):
         32,
     )
     for i in range(11):
-        h = (i - 5) * 0.061
+        h = (i - 5) * pitch
         w = 0.291 - max(0, abs(h) - 0.20) * 0.33
         m.hoop("Red", (0, 0, h), z, w, 0.0095, 32, 5)
     for side in [-1, 1]:

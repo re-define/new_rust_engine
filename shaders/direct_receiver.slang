@@ -1,7 +1,7 @@
 #include "direct_brdf.slang"
 
 struct DirectReceiver {
-    float3 p,n,v,reflection,albedo;
+    float3 p,n,v,reflection,albedo,emission;
     float metal,rough,alpha;
     uint shading,offset;
     Lobes layers;
@@ -17,7 +17,7 @@ bool loadReceiver(GpuCamera cam,uint64_t vis,uint2 px,out DirectReceiver s) {
     if(s.shading!=SHADING_FOLIAGE || !sggx)s.alpha=0;
     s.v=normalize(-s.p);
     s.reflection=reflect(-s.v,s.n);
-    s.layers=pixelLobes(cam,px);
+    s.layers=pixelLobes(cam,px,s.emission);
     float2 uv=(float2(px)+0.5)/cam.screen_and_counts.xy;
     s.offset=lightGridOffset(uv,max(-mul(cam.view,float4(s.p,1)).z,LG_Z_NEAR));
     return true;

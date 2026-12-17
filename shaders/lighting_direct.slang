@@ -77,6 +77,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuLight* lights = (GpuLight*)cam.primaryLights;
     uint* grid = (uint*)pc.light_grid_bda;
     LightResponse direct=(LightResponse)0;
+    direct.diffuse=s.emission;
 
     // 1. Global Lights (Directional Sun/Moon + SkyAmbient) from LightGrid global header!
     uint global_cnt = min(grid[LG_GLOBAL_OFFSET], (LG_GLOBAL_WORDS - 1u));

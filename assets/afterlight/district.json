@@ -476,7 +476,12 @@
       "horizon": false,
       "wind": false,
       "indexed": false,
-      "cast": false
+      "cast": false,
+      "coverage": {
+        "detail": "Red",
+        "backing": "Tea",
+        "pitch": 0.061
+      }
     },
     "MastBracket": {
       "horizon": false,

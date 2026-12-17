@@ -1,5 +1,6 @@
 import common;
 #include "camera_response.slang"
+#include "surface.slang"
 #include "bsdf.slang"
 #include "dielectric.slang"
 #include "air_segment.slang"
@@ -34,6 +35,44 @@ import common;
 #include "reconstruction_guides.slang"
 #include "reflection_filter.slang"
 #include "tests/sampling_contracts.slang"
+void coverageContracts(uint* r) {
+    GpuMaterial m=(GpuMaterial)0;
+    m.extra_slots.w=MAT_FLAG_COVERAGE_PAIR;
+    m.custom_vec0=float4(4,1,0,1);
+    m.custom_vec1=float4(0,48,0,0);
+    m.parameter=float4(0,16u<<12,63u<<18,32u<<12);
+    SurfaceData a=(SurfaceData)0;
+    a.base=float3(1,0,0);
+    SurfaceData b=(SurfaceData)0;
+    b.shading=SHADING_EMITTER;
+    b.emission=m.custom_vec0.rgb;
+    float3x3 scale=float3x3(2,0,0,0,2,0,0,0,2);
+    float3 eye=float3(0,0,1);
+    float le=filterCoverage(m,scale,eye,0.09,a);
+    r[0]=le==0 && all(a.base==float3(1,0,0)) && all(a.emission==0);
+    float last=0;
+    bool smooth=true;
+    [loop] for(uint i=0;i<=64;i++) {
+        SurfaceData test=a;
+        float e=filterCoverage(m,scale,eye,float(i)/128,test);
+        smooth=smooth && e>=last && e-last<0.02;
+        last=e;
+    }
+    r[1]=smooth;
+    float x=filterCoverage(m,scale,eye,0.5,a);
+    float y=filterCoverage(m,scale,eye,0.5,b);
+    r[2]=abs(x-16.0/63)<1e-5 && x==y && all(a.emission==b.emission) &&
+         all(a.base==b.base) && a.rough==b.rough && a.metal==b.metal && a.shading==b.shading;
+    r[3]=abs(a.base.x+0.25*a.emission.x-1)<1e-5;
+    uint key=7u|(uint(round(y*65535.0))<<10);
+    r[4]=all(abs(coverageEmission(m,key)-a.emission)<=m.custom_vec0.rgb*(0.501/65535.0));
+    float rev=filterCoverage(m,scale,-eye,1.0,a);
+    r[5]=abs(rev-48.0/63)<1e-5;
+    float e0=directionalCoverage(m,float3(1.00001,0,1));
+    float e1=directionalCoverage(m,float3(1,0,1.00001));
+    r[6]=abs(e0-e1)<1e-5 && abs(directionalCoverage(m,float3(0.5,0,1))-8.0/63)<1e-5;
+}
+
 struct TestPush { uint64_t output; };
 [[vk::push_constant]] ConstantBuffer<TestPush> pc;
 
@@ -549,10 +588,11 @@ void main(uint3 thread:SV_DispatchThreadID) {
     irradianceContracts(r+226);
     motionContracts(r+238,pc.output+2048);
     depthContracts(r+244,pc.output+2304);
-    r[256]=svtTileKey(0,0,0,0);
-    r[257]=svtTileKey(18,0,32,0);
-    r[258]=svtTileKey(124,1,0,63);
-    r[259]=svtTileKey(2047,7,127,127);
-    r[260]=svtTileKey(0,0,128,0);
+    coverageContracts(r+256);
+    r[384]=svtTileKey(0,0,0,0);
+    r[385]=svtTileKey(18,0,32,0);
+    r[386]=svtTileKey(124,1,0,63);
+    r[387]=svtTileKey(2047,7,127,127);
+    r[388]=svtTileKey(0,0,128,0);
 
 }

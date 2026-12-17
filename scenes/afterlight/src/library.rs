@@ -20,6 +20,16 @@ pub struct Source {
     /// Layered static details may use voxel cuts independently of wind skinning.
     #[serde(default)]
     voxel_surfaces: Vec<String>,
+    #[serde(default)]
+    coverage: Option<CoverageLayers>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoverageLayers {
+    detail: String,
+    backing: String,
+    pitch: f32,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +55,40 @@ pub struct Model {
 }
 
 pub type Library = BTreeMap<String, Model>;
+
+fn filter_pair(
+    assets: &AssetRegistry,
+    name: &str,
+    model: &mut Model,
+    layers: &CoverageLayers,
+    materials: &BTreeMap<(String, bool), AssetId>,
+) -> Result<()> {
+    let lookup = |surface: &str| -> Result<_> {
+        let id = materials
+            .get(&(surface.to_owned(), false))
+            .context("unknown coverage surface")?;
+        let mut parts = model
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.material == *id);
+        let (index, part) = parts.next().context("missing coverage primitive")?;
+        ensure!(parts.next().is_none(), "ambiguous coverage primitive");
+        let mesh = assets
+            .get(AssetHandle::<MeshAsset>::new(part.mesh))
+            .context("missing coverage mesh")?;
+        Ok((index, mesh))
+    };
+    let (i, detail) = lookup(&layers.detail)?;
+    let (j, backing) = lookup(&layers.backing)?;
+    let variants = engine_assets::bake_coverage_pair(&detail, &backing, layers.pitch)?;
+    for (index, mut mat) in [i, j].into_iter().zip(variants) {
+        let key = format!("afterlight/coverage/{name}/{}", mat.name);
+        mat.name = key.clone();
+        model.parts[index].material = assets.insert_named(&key, mat).id;
+    }
+    Ok(())
+}
 
 struct Maps {
     albedo: AssetHandle<TextureAsset>,
@@ -248,6 +292,14 @@ pub fn load(
             models.keys().all(|key| library.contains_key(key)),
             "missing models in {file}"
         );
+    }
+    for (name, source) in sources.values().flat_map(|models| models.iter()) {
+        if let Some(pair) = &source.coverage {
+            ensure!(!source.wind, "rigid coverage required on {name}");
+            let model = library.get_mut(name).context("missing coverage model")?;
+            filter_pair(assets, name, model, pair, &materials)
+                .with_context(|| format!("coverage of {name}"))?;
+        }
     }
     Ok(library)
 }

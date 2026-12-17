@@ -70,6 +70,7 @@ impl MaterialKey {
                 assets.get(AssetHandle::<MaterialParameters>::new(self.parameters))
         {
             let m = Arc::make_mut(&mut result);
+            m.coverage = None;
             if let Some(v) = params.layers {
                 m.layers = v;
             }
@@ -96,6 +97,7 @@ impl MaterialKey {
             && let Some(set) = assets.get(AssetHandle::<TextureSet>::new(self.textures))
         {
             let m = Arc::make_mut(&mut result);
+            m.coverage = None;
             for (rule, slot) in [
                 (set.albedo, &mut m.albedo_tex),
                 (set.normal, &mut m.normal_tex),

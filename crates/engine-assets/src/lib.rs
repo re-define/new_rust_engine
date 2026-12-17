@@ -7,6 +7,8 @@ pub use appearance::BakeSurface;
 pub mod assembly;
 pub mod bcn;
 pub mod clod;
+mod coverage;
+pub use coverage::{CoverageProxy, bake_coverage_pair};
 pub mod dag_bvh;
 pub mod dag_paging;
 pub mod foliage;

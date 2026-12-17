@@ -128,6 +128,8 @@ impl MaterialFlags {
     pub const TRIPLANAR_LAYERS: Self = Self(1 << 3);
     /// Discrete 1D UV-index surface lookup table (`uv_lut_tex`: row 0 = sRGB albedo, row 1 = [_, roughness, metallic, _]).
     pub const UV_LUT: Self = Self(1 << 4);
+    /// Set during encoding for a joint rigid coverage filter.
+    pub const COVERAGE_PAIR: Self = Self(1 << 5);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -150,6 +152,8 @@ impl std::ops::BitOrAssign for MaterialFlags {
 
 #[derive(Clone, Debug)]
 pub struct MaterialAsset {
+    /// Shared directional filter for a rigid detail/emitter pair. Does not change the mesh.
+    pub coverage: Option<crate::CoverageProxy>,
     pub layers: crate::OpticalLayers,
     pub program: Option<std::sync::Arc<crate::SurfaceProgram>>,
     /// Instance parameters read by the graph's Parameter input.
@@ -199,6 +203,7 @@ impl Default for MaterialAsset {
     fn default() -> Self {
         Self {
             name: "DefaultMaterial".into(),
+            coverage: None,
             layers: Default::default(),
             program: None,
             parameter: [1.; 4],

@@ -521,6 +521,33 @@ pub use frame_column::{FrameColumn, SkinSlices};
 mod extract;
 pub use extract::{ExtractionCache, RenderPageStats, RenderWorld, SnapshotInput};
 
+// Coverage pairs have neither a graph nor a palette. Reuse their payloads.
+// Four UNORM6 values per word are exact integers in f32, never NaN payloads.
+fn coverage_payload(
+    filter: engine_assets::CoverageProxy,
+    parameter: &mut [f32; 4],
+) -> ([f32; 4], [f32; 4]) {
+    let mut values = [0.; 32];
+    values[..27].copy_from_slice(&filter.open);
+    values[27..30].copy_from_slice(&filter.color.map(f32::sqrt));
+    values[30] = filter.roughness;
+    values[31] = filter.metal;
+    let mut packed = [0.; 8];
+    for (word, group) in packed.iter_mut().zip(values.chunks_exact(4)) {
+        let mut bits = 0u32;
+        for (i, &x) in group.iter().enumerate() {
+            bits |= ((x.clamp(0., 1.) * 63.).round() as u32) << (6 * i);
+        }
+        *word = bits as f32;
+    }
+    parameter.copy_from_slice(&packed[4..]);
+    let [r, g, b] = filter.radiance;
+    (
+        [r, g, b, filter.pitch],
+        [packed[0], packed[1], packed[2], packed[3]],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_material_gpu(
     mat: &MaterialAsset,
@@ -544,8 +571,13 @@ pub fn encode_material_gpu(
     if uv_lut_slot != u32::MAX {
         mat_flags |= engine_assets::MaterialFlags::UV_LUT.0;
     }
-    let (custom_vec0, custom_vec1) = match mat.shading {
-        ShadingModel::Water => (
+    let mut parameter = mat.parameter;
+    let (custom_vec0, custom_vec1) = match (mat.coverage, mat.shading) {
+        (Some(filter), ShadingModel::Pbr | ShadingModel::Emitter) => {
+            mat_flags |= engine_assets::MaterialFlags::COVERAGE_PAIR.0;
+            coverage_payload(filter, &mut parameter)
+        }
+        (_, ShadingModel::Water) => (
             [
                 mat.water_foam_color[0],
                 mat.water_foam_color[1],
@@ -585,7 +617,7 @@ pub fn encode_material_gpu(
         ],
         absorption: mat.layers.absorption,
         revision: 0,
-        parameter: mat.parameter,
+        parameter,
         program: 0,
         texture_mask: mat.program.as_ref().map_or(0, |p| p.texture_mask()),
         visibility_offset: mat.program.as_ref().map_or(0, |p| p.visibility_offset()),
