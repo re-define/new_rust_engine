@@ -137,7 +137,7 @@ fn config() -> EngineConfig {
 
 ## 核对可选采样阶段
 
-分别导出默认、`--restir all` 和 `--restir all --direct clustered --gi ibl --reflections off` 的 GPU 图。启用所有通道时，`ResampleLocalLights` 位于 `MegaLightsGenerate` 和 `MegaLightsVisibility` 之间。`GiResample` 位于 `GiScheduleRays` 和 `Gi12TraceProbes` 之间。反射在自己的追踪入口内完成候选复用。对照 [公共采样框架](lighting/sampling.md) 核对资源、开关和样本数。
+分别导出默认、`--reflection-resampling on` 和 `--direct clustered --gi ibl --reflections off` 的 GPU 图。第一张图可跟随 `MegaLightsGenerate → MegaLightsVisibility → MegaLightsDirect` 和 `Gi12TraceProbes → GiScatterDirections`。第二张只有镜面候选复用更换实现。第三张跳过局部灯提案和屏幕探针，仍有环境光照。核对资源读写，避免把逻辑图里保留的条件节点当成实际派发。
 
 ## 核对图像重建
 
