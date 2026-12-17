@@ -1057,7 +1057,7 @@ pub(super) fn run_benchmark(
         + u64::from(last_stream.geom_stream_pages_capacity)
             * engine_assets::STREAMING_PAGE_BYTES as u64;
     println!(
-        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (hits {}, mipBias {:.2}) | NDAG v11 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, retired {}, evicted {}, ioPend {}, VRAM slots {:.1}/{:.1} MiB, stream payload {:.1} MiB)",
+        "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (hits {}, mipBias {:.2}) | NDAG v12 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, retired {}, evicted {}, ioPend {}, VRAM slots {:.1}/{:.1} MiB, stream payload {:.1} MiB)",
         last_stream.svt_tiles_resident,
         last_stream.svt_tiles_capacity,
         last_stream.svt_cache_hits,

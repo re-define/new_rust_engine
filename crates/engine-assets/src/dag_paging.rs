@@ -1,4 +1,4 @@
-//! UE 5.7+ Paged Virtual Geometry (`NDAG` v11): Self-Contained 64 KiB Root / 128 KiB Streaming
+//! UE 5.7+ Paged Virtual Geometry (`NDAG` v12): Self-Contained 64 KiB Root / 128 KiB Streaming
 //! Pages, `FFixupChunk` Residency Patching & Acyclic Topological Page Dependencies (`dag_paging.rs`).
 //!
 //! Directly modeled on UE 5.10 `NaniteEncodePageAssignment.cpp`, `NaniteEncodeFixup.cpp`,
@@ -21,9 +21,12 @@
 //!    - Evicting page `p` resets `resident_page_cluster = PHYS_PAGE_INVALID` and restores
 //!      `MESHLET_FLAG_STREAMING_LEAF` on parent clusters — zero holes, zero double-draws!
 //! 4. **Metadata-Only Disk Open**:
-//!    `.ndag` v11 places `[NdagHeaderV11 | BVH | Groups | PageStates | Deps | RootPages]` at the
+//!    `.ndag` v12 places `[NdagHeader | BVH | Groups | PageStates | Deps | RootPages]` at the
 //!    head of the file and appends Streaming Pages at exact `bulk_offset`s so startup reads ONLY
 //!    metadata + Root Pages, while the IO executor streams individual 128 KiB pages on demand.
+
+mod codec;
+pub use codec::decode_streaming_page_blob;
 
 use crate::crc32;
 use crate::dag_bvh::{
@@ -68,8 +71,8 @@ pub const PAGE_FLAG_IS_ROOT: u32 = 1 << 2;
 /// `GroupFixup.flags` runtime installed bit.
 pub const FIXUP_FLAG_INSTALLED: u32 = 1 << 0;
 
-/// Canonical `NDAG` v11 archive version.
-pub const NDAG_V11_VERSION: u32 = 11;
+/// Canonical `NDAG` v12 archive version.
+pub const NDAG_VERSION: u32 = 12;
 const FIXUP_MAGIC: u32 = 0x4658_5550; // "FXUP"
 
 #[inline]
@@ -108,7 +111,7 @@ pub const fn align_up_usize(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
 }
 
-/// 64-byte per-asset Paged Cluster DAG BDA descriptor (`NDAG` v11), matching `GpuClusterAsset`
+/// 64-byte per-asset Paged Cluster DAG BDA descriptor (`NDAG` v12), matching `GpuClusterAsset`
 /// in `shaders/common.slang`. All cluster payloads live in the shared 64 KiB Root / 128 KiB
 /// Streaming Physical Geometry Page Pools (`GpuOnly`) — zero per-asset cluster/vertex/index VRAM!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -153,7 +156,7 @@ pub struct GpuGeomPageHeader {
 }
 const _: () = assert!(std::mem::size_of::<GpuGeomPageHeader>() == 64);
 
-/// Slim 32-byte Paged GPU Cluster Group (`NDAG` v11) matching `GpuClusterGroup` in `shaders/common.slang`.
+/// Slim 32-byte Paged GPU Cluster Group (`NDAG` v12) matching `GpuClusterGroup` in `shaders/common.slang`.
 /// `resident_page_cluster` is patched atomically by `FFixupChunk` on page install / eviction!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -172,9 +175,9 @@ const _: () = assert!(std::mem::size_of::<GpuPagedClusterGroup>() == 32);
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct PageStreamingState {
-    /// Absolute byte offset in the `.ndag` v11 file for `[FixupChunk || GpuPagePayload]`.
+    /// Absolute byte offset in the `.ndag` v12 file for `[FixupChunk || stored payload]`.
     pub bulk_offset: u64,
-    /// Total bytes on disk (`fixup_size + page_size`).
+    /// Disk and IO budget. A shorter payload encodes one independent LZ4 block.
     pub bulk_size: u32,
     /// Serialized `FixupChunk` byte length at start of the bulk slice.
     pub fixup_size: u32,
@@ -188,7 +191,7 @@ pub struct PageStreamingState {
     pub lod_level: u8,
     /// Bit 0: `1` = Root Page, `0` = Streaming Page.
     pub flags: u8,
-    /// IEEE 802.3 CRC32 over the exact on-disk `[FixupChunk || GpuPagePayload]` slice.
+    /// IEEE 802.3 CRC32 over the exact on-disk `[FixupChunk || stored payload]` slice.
     pub page_crc32: u32,
     /// Number of `GpuMeshlet` records inside this page.
     pub cluster_count: u32,
@@ -285,7 +288,7 @@ impl FixupChunk {
         if bytes.len() < hsz {
             return None;
         }
-        let hdr: FixupChunkHeader = *bytemuck::try_from_bytes(&bytes[..hsz]).ok()?;
+        let hdr: FixupChunkHeader = bytemuck::try_pod_read_unaligned(&bytes[..hsz]).ok()?;
         if hdr.magic != FIXUP_MAGIC {
             return None;
         }
@@ -315,10 +318,10 @@ impl FixupChunk {
     }
 }
 
-/// 80-byte binary file header for `.ndag` v11 paged virtual geometry archives.
+/// 80-byte binary file header for `.ndag` v12 paged virtual geometry archives.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
-pub struct NdagHeaderV11 {
+pub struct NdagHeader {
     pub magic: [u8; 4],
     pub version: u32,
     pub bvh_depth: u32,
@@ -339,9 +342,9 @@ pub struct NdagHeaderV11 {
     pub metadata_and_roots_bytes: u64,
     pub cuts: crate::dag_bvh::CutStats,
 }
-const _: () = assert!(std::mem::size_of::<NdagHeaderV11>() == 80);
+const _: () = assert!(std::mem::size_of::<NdagHeader>() == 80);
 
-/// Complete in-memory baked `NDAG` v11 archive (used during offline baking or cache-less tests).
+/// Complete in-memory baked `NDAG` v12 archive (used during offline baking or cache-less tests).
 #[derive(Clone, Debug)]
 pub struct PagedClusterDag {
     pub bvh_nodes: Vec<GpuBvhNode>,
@@ -386,7 +389,7 @@ pub struct PagedDagMetadata {
     pub has_voxel_bricks: bool,
     pub cuts: crate::dag_bvh::CutStats,
     pub has_skin_stream: bool,
-    /// Backing `.ndag` v11 path on disk consumed by the IO executor for streaming pages.
+    /// Backing `.ndag` v12 path on disk consumed by the IO executor for streaming pages.
     pub file_path: Option<PathBuf>,
     /// Fallback in-memory streaming blobs `[fixup || payload]` ONLY when `file_path` is `None` (tests).
     pub in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,
@@ -589,7 +592,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
     let num_streaming_pages = (num_pages as u32).saturating_sub(num_root_pages);
     assert!(
         num_pages < CHILD_PAGE_NONE as usize,
-        "NDAG v11 asset exceeded 65,534 pages ({num_pages})"
+        "NDAG v12 asset exceeded 65,534 pages ({num_pages})"
     );
 
     // Map every group -> `(resource_page_idx, first_local_cluster)`
@@ -840,7 +843,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
 
         debug_assert!(
             payload.len() <= max_bytes,
-            "NDAG v11 page {} exceeded budget: {} > {}",
+            "NDAG v12 page {} exceeded budget: {} > {}",
             p_idx,
             payload.len(),
             max_bytes
@@ -882,21 +885,20 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
         }
 
         let fixup_bytes = fixup.to_bytes();
-        let mut combined = Vec::with_capacity(fixup_bytes.len() + payload.len());
-        combined.extend_from_slice(&fixup_bytes);
-        combined.extend_from_slice(&payload);
-        let page_crc = crc32(&combined);
+        let mut digest = crc32fast::Hasher::new();
+        digest.update(&fixup_bytes);
+        digest.update(&payload);
 
         page_states.push(PageStreamingState {
             bulk_offset: 0, // populated during serialization
-            bulk_size: combined.len() as u32,
+            bulk_size: (fixup_bytes.len() + payload.len()) as u32,
             fixup_size: fixup_bytes.len() as u32,
             page_size: payload.len() as u32,
             deps_start,
             deps_count,
             lod_level: if min_lod == u8::MAX { 0 } else { min_lod },
             flags: if *is_root { 1 } else { 0 },
-            page_crc32: page_crc,
+            page_crc32: digest.finalize(),
             cluster_count: p_meshlets.len() as u32,
             _pad0: 0,
         });
@@ -938,7 +940,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
     }
 }
 
-/// Deterministic 64-bit FNV-1a fingerprint for `.ndag` v11 (includes normals + flags + skinning + voxel mode).
+/// Deterministic 64-bit FNV-1a fingerprint for `.ndag` v12 (includes normals + flags + skinning + voxel mode).
 pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
@@ -948,7 +950,7 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
         }
     };
     mix(&DAG_BINARY_MAGIC);
-    mix(&NDAG_V11_VERSION.to_le_bytes());
+    mix(&NDAG_VERSION.to_le_bytes());
     mix(&mesh.surface_key().to_le_bytes());
     mix(&crate::dag_bvh::SIMPLIFICATION_REVISION.to_le_bytes());
     mix(&[allow_voxels as u8]);
@@ -979,82 +981,44 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     h
 }
 
-/// Content-addressed `.ndag` v11 filename (`dag_<hash16>.ndag`).
+/// Content-addressed `.ndag` v12 filename (`dag_<hash16>.ndag`).
 pub fn paged_dag_cache_filename(hash: u64) -> String {
     format!("dag_{hash:016x}.ndag")
 }
 
-/// Decode one on-disk `[FixupChunk || GpuGeomPagePayload]` blob returned by the IO executor.
-pub fn decode_streaming_page_blob(
-    raw: &[u8],
-    expected_fixup_size: u32,
-    expected_page_size: u32,
-) -> Option<(FixupChunk, Vec<u8>)> {
-    let fsz = expected_fixup_size as usize;
-    let psz = expected_page_size as usize;
-    if raw.len() != fsz.checked_add(psz)? || psz < std::mem::size_of::<GpuGeomPageHeader>() {
-        return None;
-    }
-    let fixup = FixupChunk::from_bytes(&raw[..fsz])?;
-    let payload = raw[fsz..fsz + psz].to_vec();
-    let hdr: GpuGeomPageHeader =
-        *bytemuck::try_from_bytes(&payload[..std::mem::size_of::<GpuGeomPageHeader>()]).ok()?;
-    if hdr.payload_bytes as usize != psz {
-        return None;
-    }
-    Some((fixup, payload))
-}
-
 impl PagedClusterDag {
-    /// Serialize into canonical split `.ndag` v11 bytes:
-    /// `[NdagHeaderV11 (80B) | Metadata + Root Pages (covered by header_crc32) | Streaming Pages (per-page CRC32)]`.
+    /// Serialize into canonical split `.ndag` v12 bytes:
+    /// `[NdagHeader (80B) | Metadata + Root Pages (covered by header_crc32) | Streaming Pages (per-page CRC32)]`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let hdr_sz = std::mem::size_of::<NdagHeaderV11>();
-        let nr = self.num_root_pages as usize;
-        let total_pages = self.pages.len();
-
-        // Pre-serialize every page's `[FixupChunk || payload]` so exact `bulk_offset`s are known upfront.
-        let mut serialized_pages: Vec<Vec<u8>> = Vec::with_capacity(total_pages);
-        for (fixup, payload) in &self.pages {
-            let fb = fixup.to_bytes();
-            let mut blob = Vec::with_capacity(fb.len() + payload.len());
-            blob.extend_from_slice(&fb);
-            blob.extend_from_slice(payload);
-            serialized_pages.push(blob);
-        }
-
-        let bvh_bytes = self.bvh_nodes.len() * std::mem::size_of::<GpuBvhNode>();
-        let grp_bytes = self.groups.len() * std::mem::size_of::<GpuPagedClusterGroup>();
-        let ps_bytes = self.page_states.len() * std::mem::size_of::<PageStreamingState>();
-        let dep_bytes = self.page_dependencies.len() * std::mem::size_of::<u32>();
-        let fixed_meta_len = bvh_bytes + grp_bytes + ps_bytes + dep_bytes;
-
-        let mut states = self.page_states.clone();
-        let mut cursor = (hdr_sz + fixed_meta_len) as u64;
-        for (p_idx, blob) in serialized_pages.iter().enumerate() {
-            states[p_idx].bulk_offset = cursor;
-            states[p_idx].bulk_size = blob.len() as u32;
-            states[p_idx].page_crc32 = crc32(blob);
-            cursor += blob.len() as u64;
-        }
-        let root_blobs_len: usize = serialized_pages[..nr.min(total_pages)]
-            .iter()
-            .map(|b| b.len())
-            .sum();
-        let metadata_and_roots_bytes = (fixed_meta_len + root_blobs_len) as u64;
-
-        let mut out = Vec::with_capacity(cursor as usize);
-        out.resize(hdr_sz, 0);
+        let hdr_sz = std::mem::size_of::<NdagHeader>();
+        let mut out = vec![0; hdr_sz];
         out.extend_from_slice(bytemuck::cast_slice(&self.bvh_nodes));
         out.extend_from_slice(bytemuck::cast_slice(&self.groups));
-        out.extend_from_slice(bytemuck::cast_slice(&states));
+        let start = out.len();
+        let mut states = self.page_states.clone();
+        let end = start + size_of_val(states.as_slice());
+        out.resize(end, 0);
         out.extend_from_slice(bytemuck::cast_slice(&self.page_dependencies));
-        for blob in &serialized_pages[..nr.min(total_pages)] {
-            out.extend_from_slice(blob);
-        }
-        debug_assert_eq!(out.len(), hdr_sz + metadata_and_roots_bytes as usize);
 
-        let header_crc32 = crc32(&out[hdr_sz..hdr_sz + metadata_and_roots_bytes as usize]);
+        // Patch offsets after encoding. Never hold a second compressed archive.
+        assert_eq!(states.len(), self.pages.len());
+        let mut metadata_end = out.len();
+        let mut encoder = codec::Encoder::default();
+        for (i, (st, (fixup, payload))) in states.iter_mut().zip(&self.pages).enumerate() {
+            let offset = out.len();
+            out.extend_from_slice(&fixup.to_bytes());
+            st.fixup_size = (out.len() - offset) as u32;
+            encoder.append(&mut out, payload);
+            st.bulk_offset = offset as u64;
+            st.bulk_size = (out.len() - offset) as u32;
+            st.page_crc32 = crc32(&out[offset..]);
+            if i < self.num_root_pages as usize {
+                metadata_end = out.len();
+            }
+        }
+        out[start..end].copy_from_slice(bytemuck::cast_slice(&states));
+        let metadata_and_roots_bytes = (metadata_end - hdr_sz) as u64;
+        let header_crc32 = crc32(&out[hdr_sz..metadata_end]);
         let mut flags = 0u32;
         if self.has_voxel_bricks {
             flags |= 1 << 0;
@@ -1062,9 +1026,9 @@ impl PagedClusterDag {
         if self.has_skin_stream {
             flags |= 1 << 1;
         }
-        let hdr = NdagHeaderV11 {
+        let hdr = NdagHeader {
             magic: DAG_BINARY_MAGIC,
-            version: NDAG_V11_VERSION,
+            version: NDAG_VERSION,
             bvh_depth: self.bvh_depth,
             lod_level_count: self.lod_level_count,
             root_group_start: self.root_group_start,
@@ -1084,31 +1048,15 @@ impl PagedClusterDag {
         };
         out[..hdr_sz].copy_from_slice(bytemuck::bytes_of(&hdr));
 
-        // Append on-demand Streaming Pages AFTER the metadata+root section!
-        for blob in &serialized_pages[nr.min(total_pages)..] {
-            out.extend_from_slice(blob);
-        }
         out
     }
 
-    /// Atomically persist `.ndag` v11 to `path` via temp file + rename.
+    /// Atomically persist `.ndag` v12 to `path` via temp file + rename.
     pub fn write_to_file(&self, path: &Path) -> Result<usize> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let raw = self.to_bytes();
-        let len = raw.len();
-        let tmp = path.with_extension("ndag.tmp");
-        {
-            let mut f = File::create(&tmp)
-                .with_context(|| format!("create temp NDAG v11 {}", tmp.display()))?;
-            f.write_all(&raw)?;
-        }
-        if std::fs::rename(&tmp, path).is_err() {
-            std::fs::write(path, &raw)?;
-            let _ = std::fs::remove_file(&tmp);
-        }
-        Ok(len)
+        crate::cache::publish(path, |file| file.write_all(&raw))
+            .with_context(|| format!("persist NDAG {}", path.display()))?;
+        Ok(raw.len())
     }
 
     /// Convert an in-memory `PagedClusterDag` directly into `PagedDagMetadata` (with in-memory streaming blobs)
@@ -1151,19 +1099,19 @@ impl PagedClusterDag {
 }
 
 impl PagedDagMetadata {
-    /// Open `.ndag` v11 on disk and read **ONLY** `NdagHeaderV11` + BVH + Groups + PageStates +
+    /// Open `.ndag` v12 on disk and read **ONLY** `NdagHeader` + BVH + Groups + PageStates +
     /// Dependencies + Root Pages (NEVER reads multi-megabyte Streaming Pages into RAM!).
     pub fn load_from_file(path: &Path) -> Option<Self> {
         let mut file = File::open(path).ok()?;
         let file_len = file.metadata().ok()?.len();
-        let hdr_sz = std::mem::size_of::<NdagHeaderV11>();
+        let hdr_sz = std::mem::size_of::<NdagHeader>();
         if (file_len as usize) < hdr_sz {
             return None;
         }
-        let mut hdr_bytes = [0u8; std::mem::size_of::<NdagHeaderV11>()];
+        let mut hdr_bytes = [0u8; std::mem::size_of::<NdagHeader>()];
         file.read_exact(&mut hdr_bytes).ok()?;
-        let hdr: NdagHeaderV11 = *bytemuck::try_from_bytes(&hdr_bytes).ok()?;
-        if hdr.magic != DAG_BINARY_MAGIC || hdr.version != NDAG_V11_VERSION {
+        let hdr: NdagHeader = bytemuck::try_pod_read_unaligned(&hdr_bytes).ok()?;
+        if hdr.magic != DAG_BINARY_MAGIC || hdr.version != NDAG_VERSION {
             return None;
         }
         let meta_len = hdr.metadata_and_roots_bytes as usize;
@@ -1195,6 +1143,38 @@ impl PagedDagMetadata {
         let page_states = read_vec::<PageStreamingState>(&meta_buf, &mut cur, total_pages)?;
         let page_dependencies = read_vec::<u32>(&meta_buf, &mut cur, hdr.dependencies_len)?;
 
+        // Check the directory before any compressed page can reserve IO
+        // credit or an upload. All offsets are contiguous in the archive.
+        let mut offset = (hdr_sz + cur) as u64;
+        for (idx, st) in page_states.iter().enumerate() {
+            let root = idx < hdr.num_root_pages as usize;
+            let limit = if root {
+                ROOT_PAGE_BYTES
+            } else {
+                STREAMING_PAGE_BYTES
+            };
+            let stored = st.bulk_size.checked_sub(st.fixup_size)?;
+            let deps = st.deps_start as usize;
+            if st.is_root() != root
+                || st.bulk_offset != offset
+                || st.fixup_size < size_of::<FixupChunkHeader>() as u32
+                || stored == 0
+                || stored > st.page_size
+                || st.page_size as usize > limit
+                || !(1..=MAX_CLUSTERS_PER_PAGE).contains(&st.cluster_count)
+                || page_dependencies
+                    .get(deps..deps + st.deps_count as usize)?
+                    .iter()
+                    .any(|&d| d as usize >= idx)
+            {
+                return None;
+            }
+            offset = offset.checked_add(st.bulk_size.into())?;
+        }
+        if offset != file_len {
+            return None;
+        }
+
         // Decode ONLY pinned Root Pages `[0..num_root_pages)` from `meta_buf`
         let mut root_pages = Vec::with_capacity(hdr.num_root_pages as usize);
         for st in page_states.get(..hdr.num_root_pages as usize)? {
@@ -1212,13 +1192,6 @@ impl PagedDagMetadata {
         }
         if cur != meta_buf.len() {
             return None;
-        }
-
-        // Validate streaming page file ranges fit within `file_len`
-        for st in &page_states[hdr.num_root_pages as usize..] {
-            if st.bulk_offset.checked_add(st.bulk_size as u64)? > file_len {
-                return None;
-            }
         }
 
         Some(Self {
@@ -1245,8 +1218,8 @@ impl PagedDagMetadata {
     }
 }
 
-/// Canonical runtime loader: reads ONLY metadata + pinned Root Pages from `.ndag` v11 on disk
-/// (zero multi-MiB streaming page read!), or bakes & writes `.ndag` v11 on cache miss.
+/// Canonical runtime loader: reads ONLY metadata + pinned Root Pages from `.ndag` v12 on disk
+/// (zero multi-MiB streaming page read!), or bakes & writes `.ndag` v12 on cache miss.
 /// Returns `(PagedDagMetadata, cache_hit)`.
 pub fn load_or_bake_paged_dag_metadata(
     mesh: &MeshAsset,
@@ -1282,7 +1255,7 @@ mod tests {
     /// Helper: simulate CPU `FFixupChunk` install/uninstall and formally verify that EVERY single
     /// DAG path from root cut -> LOD 0 leaves hits EXACTLY ONE active leaf cluster (100% watertight!).
     #[test]
-    fn paged_ndag_v11_fixup_chunk_and_watertight_residency_invariants() {
+    fn paged_ndag_v12_fixup_chunk_and_watertight_residency_invariants() {
         // High-density skinned voxel-fallback sphere guaranteed to span multiple 128 KiB streaming pages
         let mut sphere = primitives::uv_sphere(64, 48);
         sphere.flags |=
@@ -1329,10 +1302,10 @@ mod tests {
             }
         }
 
-        // 2. Write `.ndag` v11 to disk and verify metadata-only open + targeted seek read.
-        let tmp_path = std::env::temp_dir().join("new_rust_engine_ndag_v11_test.ndag");
+        // 2. Write `.ndag` v12 to disk and verify metadata-only open + targeted seek read.
+        let tmp_path = std::env::temp_dir().join("new_rust_engine_ndag_v12_test.ndag");
         let _ = std::fs::remove_file(&tmp_path);
-        let file_bytes = paged.write_to_file(&tmp_path).expect("write NDAG v11");
+        let file_bytes = paged.write_to_file(&tmp_path).expect("write NDAG v12");
         assert!(file_bytes > ROOT_PAGE_BYTES);
 
         let meta = PagedDagMetadata::load_from_file(&tmp_path).expect("load metadata+roots");
@@ -1361,6 +1334,15 @@ mod tests {
         }
         let _ = std::fs::remove_file(&tmp_path);
 
+        assert!(
+            meta.page_states
+                .iter()
+                .any(|s| s.bulk_size < s.fixup_size + s.page_size)
+        );
+        for ((a, b), (c, d)) in all_pages.iter().zip(&paged.pages) {
+            assert_eq!(a.to_bytes(), c.to_bytes());
+            assert_eq!(b, d, "disk codec changed resident geometry");
+        }
         // 3. Formally simulate FFixupChunk Install (coarse->fine) AND Uninstall (fine->coarse)!
         // At EVERY step, check that the active cut at `cut_thresh = 0.0` (demanding max detail)
         // selects a 100% consistent set of clusters:

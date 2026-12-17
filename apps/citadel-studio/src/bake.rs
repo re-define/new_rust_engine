@@ -149,7 +149,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         total_root_pages += srp;
         total_stream_pages += ssp;
         println!(
-            "  [{:<34}] {:3} unique NDAG v11 ({:3} baked, {:3} hits) | {:2} SGGX | {:3} root + {:4} stream pgs | {:2} VTEX ({} baked, {} hits) in {:.2}s",
+            "  [{:<34}] {:3} unique NDAG v12 ({:3} baked, {:3} hits) | {:2} SGGX | {:3} root + {:4} stream pgs | {:2} VTEX ({} baked, {} hits) in {:.2}s",
             scene.label(),
             work.len(),
             sb,
@@ -167,7 +167,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
     reports.sort_unstable();
     let index = baked_dir.join("mesh_costs.csv");
     let mut table = String::from(
-        "mesh,archive,triangles,lod_levels,bvh_depth,root_clusters,stored_clusters,voxel_clusters,root_pages,stream_pages,file_bytes,triangle_parents,voxel_parents,voxel_rejections,retained_cuts\n",
+        "mesh,archive,triangles,lod_levels,bvh_depth,root_clusters,stored_clusters,voxel_clusters,root_pages,stream_pages,file_bytes,triangle_parents,voxel_parents,voxel_rejections,retained_cuts,root_disk_bytes,stream_disk_bytes,decoded_page_bytes\n",
     );
     for row in reports {
         writeln!(&mut table, "{row}")?;
@@ -202,7 +202,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         }
     }
     println!(
-        "=== Offline Bake Complete in {:.2}s | NDAG v11 Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} | Pages: {} root + {} stream ===",
+        "=== Offline Bake Complete in {:.2}s | NDAG v12 Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} | Pages: {} root + {} stream ===",
         t_all.elapsed().as_secs_f32(),
         total_baked,
         total_hits,
@@ -256,8 +256,17 @@ fn bake_mesh(mesh: &MeshAsset, voxels: bool, dir: &Path) -> Result<MeshCost> {
         .iter()
         .map(|g| u64::from(unpack_group_count_and_page(g.count_and_page).0))
         .sum();
+    let (mut root_disk, mut stream_disk, mut decoded) = (0u64, 0u64, 0u64);
+    for page in &dag.page_states {
+        if page.is_root() {
+            root_disk += u64::from(page.bulk_size);
+        } else {
+            stream_disk += u64::from(page.bulk_size);
+        }
+        decoded += u64::from(page.page_size) + u64::from(page.fixup_size);
+    }
     let row = format!(
-        "\"{}\",{name},{},{},{},{root_clusters},{},{},{roots},{streams},{},{},{},{},{}",
+        "\"{}\",{name},{},{},{},{root_clusters},{},{},{roots},{streams},{},{},{},{},{},{root_disk},{stream_disk},{decoded}",
         mesh.name.replace('"', "\"\""),
         mesh.indices.len() / 3,
         dag.lod_level_count,

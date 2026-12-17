@@ -163,7 +163,7 @@ pub struct CutStats {
 }
 
 /// Complete baked Unified Mixed Tri+Voxel Cluster DAG + 8-Way BVH + `TSGGX` Bricks + Bone Influences
-/// (intermediate builder output consumed by `dag_paging::pack_dag_into_pages` for `NDAG` v11!).
+/// (intermediate builder output consumed by `dag_paging::pack_dag_into_pages` for `NDAG` v12!).
 #[derive(Clone, Debug)]
 pub struct BakedClusterDag {
     pub cuts: CutStats,
@@ -2536,7 +2536,7 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
     })
 }
 
-/// Magic for canonical offline Unified Tri+Voxel SGGX Cluster DAG archives (`.ndag` v11).
+/// Magic for canonical offline Unified Tri+Voxel SGGX Cluster DAG archives (`.ndag` v12).
 pub const DAG_BINARY_MAGIC: [u8; 4] = *b"NDAG";
 
 /// Canonical predicate determining whether a `MeshAsset` should be baked into a Unified Tri+Voxel Cluster DAG.

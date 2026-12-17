@@ -709,7 +709,7 @@ struct GpuVisFrameDesc {
 };
 
 // =============================================================================
-// Official UE 5.7+ Paged Unified Tri+Voxel Cluster DAG (`NDAG` v11) + 8-Way Spatial BVH ABI
+// Official UE 5.7+ Paged Unified Tri+Voxel Cluster DAG (`NDAG`) + 8-Way Spatial BVH ABI
 // =============================================================================
 static const uint MESHLET_FLAG_VOXEL_BRICKS   = 1u << 0;
 static const uint MESHLET_FLAG_STREAMING_LEAF = 1u << 1;
@@ -780,7 +780,7 @@ struct GpuGeomPageHeader {
     uint _pad3;
 };
 
-// Slim 32-byte Paged GPU Cluster Group (`NDAG` v11) patched atomically by `FFixupChunk`
+// Slim 32-byte Paged GPU Cluster Group (`NDAG`) patched atomically by `FFixupChunk`
 struct GpuClusterGroup {
     float4 bounds_sphere;
     float geometric_error;
@@ -827,7 +827,7 @@ struct GpuVoxelCell {
     uint exposed_mask;         // bits 0..5: exposed6, 6..13: coverage_u8, 14..22: uv.x q9, 23..31: uv.y q9
 };
 
-// 64-byte per-asset Paged Cluster DAG descriptor (`NDAG` v11): ZERO per-asset cluster/vertex/index VRAM!
+// 64-byte per-asset Paged Cluster DAG descriptor (`NDAG`): ZERO per-asset cluster/vertex/index VRAM!
 struct GpuClusterAsset {
     uint64_t bvh_bda;
     uint64_t groups_bda;

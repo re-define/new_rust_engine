@@ -38,6 +38,7 @@ bytemuck = { version = "1", features = ["derive"] }
 crossbeam-channel = "0.5"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 crc32fast = "1"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 rayon = "1.12"
 glam = { version = "0.29", features = ["serde", "bytemuck"] }
 gltf = "1.4"

@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(rock.mesh.indices.len(), 5120 * 3);
         assert_eq!(rock.displacement_u16.len(), 256 * 256);
 
-        // 3. Unified UE 5.7+ Mixed Tri+Voxel SGGX Paged DAG (NDAG v11) Baker roundtrip
+        // 3. Unified UE 5.7+ Mixed Tri+Voxel SGGX Paged DAG (NDAG v12) Baker roundtrip
         let baked =
             bake_cluster_lod_and_voxels(&tree.unified_mesh, true, None).expect("unified DAG");
         assert!(baked.dag.total_meshlets > 0);
