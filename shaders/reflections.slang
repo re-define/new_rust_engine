@@ -154,7 +154,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
         // Retain exact hardware hits for mirrors and all nearby blockers.
         RcRegion region=(RcRegion)0;
         bool clip=farWeight>0.0 && rough>=0.265 && pc.directional!=0 && rcCovered(cam,pc.directional,p,region);
-        float limit=clip?min(extent,max(10.0,2*rcMinimum(region.level))):extent;
+        float limit=clip?min(extent,max(10.0,rcNearEnd(region.level))):extent;
         float rayLimit=farWeight>0.0?limit:nearRange;
         bool found=closestSurface(cam,pc.bindings,pc.tlas,start,dir,rayLimit,ray);
         float fraction=1;

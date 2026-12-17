@@ -179,7 +179,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[60]=seedSupport(seed,other,1.0)==0 && sizeof(Probe)==48;
     r[61]=all(decodeJob(rayJob(8388607,63,4))==uint3(8388607,63,4)) &&
           all(decodeJob(rayJob(0,1,0))==uint3(0,1,0));
-    r[62]=sizeof(RcCell)==32 && sizeof(RcRay)==12 && RC_BASE==64 && RC_RAYS==1024;
+    r[62]=sizeof(RcCell)==32 && sizeof(RcRay)==12 && RC_BASE==256 && RC_RAYS==1024;
     bool roundtrip=true;
     for(uint i=0;i<RC_RAYS;i++)roundtrip=roundtrip && rcLayout.directionIndex(rcLayout.direction(i))==i;
     r[63]=roundtrip;
@@ -194,7 +194,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
         ring=ring && all(rcCoord(cam,slot)==coord) &&
              rcIndex(coord+int3(RC_SIDE,0,0),j)==slot && slot/RC_CELLS==j;
     }
-    r[65]=ring && rcRegion(cam,float3(-90.0,0,0),rc1) && !rcRegion(cam,float3(-190.0,0,0),rc1);
+    r[65]=ring && rcRegion(cam,float3(-90.0,0,0),rc1) && !rcRegion(cam,float3(-220.0,0,0),rc1);
     r[66]=rcRank(false,3,1)<rcRank(true,0,24) && rcRank(true,0,10)<rcRank(true,0,1)
         && rcRank(true,0,20)<rcRank(true,3,20);
     float3 recon=rcLocation(cam,rc0.cell,rc0.level)+rc0.fraction*rcStep(rc0.level);
@@ -204,7 +204,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
         int3 q=rcCorner(j);
         corners|=1u<<uint(q.x+2*q.y+4*q.z);
     }
-    r[68]=corners==255u && rcMinimum(1)>3.46 && rcMinimum(1)<3.47;
+    r[68]=corners==255u && abs(rcMinimum(1)-3.608439)<1.e-5;
     other=seed;
     other.position.w++;
     other.position.x+=0.10;
@@ -355,15 +355,15 @@ void main(uint3 thread:SV_DispatchThreadID) {
            probeDensity(1,float2(1,0.25),float2(8,4))==1.25;
     r[110]=canDonate(-0.9,0.05) && !canDonate(-0.49,0.05) && !canDonate(-0.6,0.11);
     bool subdivisions=true;
-    [loop]for(uint pidx=0;pidx<64;pidx++) {
-        [loop]for(uint child=0;child<16;child++) {
+    [loop]for(uint pidx=0;pidx<RC_BASE;pidx++) {
+        [loop]for(uint child=0;child<4;child++) {
             uint fine=rcLayout.child(pidx,child);
             subdivisions=subdivisions && rcLayout.parent(fine)==pidx &&
-                fine<RC_RAYS && (fine%4u)+4u*(fine/RC_RES%4u)==child;
+                fine<RC_RAYS && (fine%2u)+2u*(fine/RC_RES%2u)==child;
         }
     }
-    r[111]=subdivisions && sizeof(RcPage)==(RC_RAYS+RC_BASE)*12+RC_BASE*4;
-    r[112]=!rcCurrent(1,0) && rcCurrent(51,52) && rcCurrent(51,4) && !rcCurrent(51,3);
+    r[111]=subdivisions && sizeof(RcPage)==STRIDE_RC_PAGE;
+    r[112]=!rcCurrent(1,2) && rcCurrent(51,51) && rcCurrent(51,51-RC_TTL) && !rcCurrent(51,50-RC_TTL);
     r[113]=all(rcWrap(int3(-49,0,-1))==uint3(47,0,47)) &&
            rcIndex(int3(-49,2,0),0)==rcIndex(int3(-1,2,0),0);
     float avgFlux=0;
@@ -381,9 +381,9 @@ void main(uint3 thread:SV_DispatchThreadID) {
            all(rcWrap(int3(0x80000000u,0x7fffffffu,0x80000001u)+delta)==uint3(16,31,17));
     GpuCamera ringCam=(GpuCamera)0;
     ringCam.cacheAnchor=int3(0,85,0)+delta;
-    int3 probeCell=int3(-1,340,2)+delta;
+    int3 probeCell=int3(-1,326,2)+delta;
     r[117]=all(rcCoord(ringCam,rcIndex(probeCell,0))==probeCell) &&
-        all(rcLocation(ringCam,probeCell,0)==float3(-0.5,0.5,2.5));
+        distance(rcLocation(ringCam,probeCell,0),float3(-0.5,326.5,2.5)*(25.0/24.0)-float3(0,340,0))<1.e-4;
     bool allLevels=true;
     [loop]for(uint level=0;level<RC_LEVELS;level++) {
         int3 anchor=rcOrigin(cam,level)+delta;
@@ -483,5 +483,23 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[147]=all(inherited.cell==parent.cell) && distance(recordPosition(cam,inherited),p)<0.002;
     SurfaceRecord negParent=worldParent(across);
     r[148]=all(negParent.cell==int3(112,-63,-47)) && surfaceLevel(negParent)==1;
-    samplingContracts(r+149);
+    float jac;
+    float3 rad=rcParallax(float3(1,0,0),float3(1,0,0),3.0,jac);
+    r[149]=abs(jac-4.0/9.0)<1.e-5 && length(rad-float3(3,0,0))<1.e-5;
+    rad=rcParallax(float3(0,1,0),float3(1,0,0),3.0,jac);
+    r[150]=abs(length(rad)-3.0)<1.e-5 && abs(jac-sqrt(8.0)/3.0)<1.e-5;
+    r[151]=rcTraceCost(float3(0,1,0))==4 && rcTraceCost(float3(40,0,0))==1 &&
+        rcNearEnd(0)==rcMinimum(1) && RC_TILE_COUNT==4;
+    SampleBudget limited={3,5};
+    r[152]=limited.admitsCost(3,1,4) && !limited.admitsCost(3,2,4) &&
+        limited.admitsCost(2,10,4) && !limited.admitsCost(4,0,1);
+    bool layoutOk=true;
+    [loop]for(uint ray=0;ray<RC_RAYS;ray++) {
+        uint tile=rcParentTile(ray);
+        layoutOk=layoutOk && tile<RC_TILE_COUNT &&
+            dot(rcDirection(1u<<tile,ray),rcLayout.direction(ray))>0.99999 &&
+            dot(rcDirection(0,ray),rcLayout.baseDirection(rcLayout.parent(ray)))>0.99999;
+    }
+    r[153]=layoutOk;
+    samplingContracts(r+154);
 }

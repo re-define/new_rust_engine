@@ -17,9 +17,10 @@ uint rotatingMember(uint group,uint width,uint count,uint frame) {
 // class. The indices inside that prefix can be assigned in parallel.
 struct SampleBudget {
     uint cutoff,remaining;
-    bool admits(uint rank,uint ticket) {
-        return rank<cutoff || (rank==cutoff && ticket<remaining);
+    bool admitsCost(uint rank,uint ticket,uint cost) {
+        return rank<cutoff || (rank==cutoff && ticket<remaining && cost<=remaining-ticket);
     }
+    bool admits(uint rank,uint ticket) {return admitsCost(rank,ticket,1u);}
 };
 SampleBudget allocateBudget(uint* histogram,uint bins,uint total) {
     SampleBudget result={0,total};

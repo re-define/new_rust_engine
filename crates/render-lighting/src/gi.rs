@@ -49,9 +49,15 @@ struct Filter {
     pixels: PixelHistory,
 }
 
+/// Optional distribution column. Other seed providers may omit it. Each
+/// entry contains three-band diffuse moments for one receiver footprint.
+#[derive(Clone, Copy)]
+pub struct ScreenBrdf(pub ComputeBuffer);
+
 #[derive(Clone, Copy)]
 struct GiResources {
     seeds: ScreenProbeSeeds,
+    brdf: ComputeBuffer,
     directions: ComputeBuffer,
     previous: Option<ComputeBuffer>,
     filter: Option<Filter>,
@@ -67,6 +73,7 @@ pub enum Gi12 {
     Place,
     Mark,
     Spawn,
+    ProjectBrdf,
     Schedule,
     Trace,
     Bounce,
@@ -92,6 +99,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     let directory = u64::from(tiles) * 8;
     let samples =
         env.compute_buffer(rdg, "GiProbes", slots * lighting_stride::PROBE + directory)?;
+    let brdf = env.compute_buffer(rdg, "GiBrdf", slots * lighting_stride::PROBE_SH)?;
     let bytes = 16 + slots * lighting_stride::DIRECTION_TILE + directory;
     // Reprojecting a proposal requires a direction atlas, but should not
     // implicitly enable temporal accumulation or allocate pixel histories.
@@ -135,6 +143,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     let rays = env.compute_buffer(rdg, "GiRayLights", jobs * 8)?;
     bb.insert_custom(GiResources {
         seeds: ScreenProbeSeeds { samples, count },
+        brdf,
         directions,
         previous,
         filter,
@@ -186,6 +195,7 @@ impl RenderSystem for Gi12 {
         }
         let GiResources {
             seeds,
+            brdf,
             directions,
             previous,
             filter,
@@ -241,7 +251,7 @@ impl RenderSystem for Gi12 {
         let mut images = vec![];
         let mut buffers = vec![];
         let ray_query = matches!(self, Trace | Bounce) && pc.tlas != 0;
-        if matches!(self, Place | Mark | Schedule | Trace | Bounce | Resolve) {
+        if matches!(self, Place | Mark | ProjectBrdf | Trace | Bounce | Resolve) {
             images.extend([
                 Image::all(bb.motion_vectors, Usage::ShaderSampledRead),
                 Image::all(bb.gbuf_normal, Usage::ShaderSampledRead),
@@ -266,6 +276,11 @@ impl RenderSystem for Gi12 {
                     buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
                 }
             }
+        }
+        if matches!(self, Schedule) {
+            pc.ray_lights = brdf.address;
+            images.push(Image::all(bb.motion_vectors, Usage::ShaderSampledRead));
+            buffers.push((brdf.id, Read));
         }
         if matches!(self, Schedule | Trace)
             && let Some(f) = far
@@ -299,9 +314,19 @@ impl RenderSystem for Gi12 {
                 )
             }
             Spawn => {
-                bb.insert_custom(seeds);
                 buffers.extend([(scratch.id, Read), (probes.id, Both)]);
                 ("GiSpawnAdaptive", pipes.gi_spawn, Groups(tiles))
+            }
+            ProjectBrdf => {
+                pc.ray_lights = brdf.address;
+                buffers.extend([(probes.id, Read), (brdf.id, Write)]);
+                bb.insert_custom(seeds);
+                bb.insert_custom(ScreenBrdf(brdf));
+                (
+                    "GiProjectBrdf",
+                    pipes.gi_brdf,
+                    Groups(dispatch_groups(count)),
+                )
             }
             Schedule => {
                 bb.insert_custom(ProbeRayQueue {

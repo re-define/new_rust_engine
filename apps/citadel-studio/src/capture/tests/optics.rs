@@ -348,7 +348,7 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     ] = stats.directional;
     let [candidates, pixels, gaps] = stats.probe_coverage;
     use engine_render_core::layout::draw_flags::{
-        RC_BUDGET, RC_PAGES, RC_REFINEMENTS, WC_CAPACITY,
+        RC_BUDGET, RC_MAX_UPDATES, RC_PAGES, RC_RES, RC_TILE, WC_CAPACITY,
     };
     println!(
         "Surface {:?}, directional {:?}, coverage {:?}",
@@ -382,11 +382,19 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert!(queries <= reads && reads <= 2 * queries);
     assert!(published <= stored && stored <= active && active <= WC_CAPACITY && no_data == 0);
     assert!(
-        marked >= ready && ready > 0 && traced <= marked && traced <= RC_BUDGET && cold <= traced
+        marked >= ready
+            && ready > 0
+            && traced <= marked
+            && traced <= RC_MAX_UPDATES
+            && cold <= traced
     );
     let [coarse, fine, stalls, live] = stats.radiance_pages;
-    assert_eq!(coarse, cold * 64 + (traced - cold) * 16);
-    assert_eq!(fine, traced * RC_REFINEMENTS * 16);
+    // A coarse direction covers exactly four texels. A refined tile
+    // replaces the parent and consumes four times as many real rays.
+    assert_eq!(coarse * 4 + fine, traced * RC_RES * RC_RES);
+    assert!(coarse + fine <= RC_BUDGET * RC_RES * RC_RES);
+    assert_eq!(coarse % (RC_TILE * RC_TILE), 0);
+    assert_eq!(fine % (4 * RC_TILE * RC_TILE), 0);
     assert!(traced > 0 && rc_screen + rc_world + rc_sky <= coarse + fine);
     assert!(stalls == 0 && live >= ready && live <= RC_PAGES);
     assert!(stats.probe_recovery.iter().sum::<u32>() <= gaps);

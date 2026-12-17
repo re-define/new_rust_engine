@@ -39,6 +39,7 @@ bool historyValid(GpuCamera cam) {
 #include "probe_directions.slang"
 #include "sampling/storage.slang"
 #include "gi_history.slang"
+#include "gi_brdf.slang"
 #include "gi_schedule.slang"
 #include "gi_trace.slang"
 #include "gi_filter.slang"

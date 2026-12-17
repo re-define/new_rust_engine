@@ -5,7 +5,7 @@ Probe makeSeed(GpuCamera cam,uint2 pixel) {
     Probe p;
     p.position=float4(s.p,motion.w);
     p.normal=float4(s.n,abs(mul(cam.view,float4(s.p,1)).z));
-    p.radiance=asfloat(uint4(pixel.y*cam.screen_and_counts.x+pixel.x,0,0,s.revision));
+    p.radiance=asfloat(uint4(pixel.y*cam.screen_and_counts.x+pixel.x,0,uint(s.shading==SHADING_FOLIAGE),s.revision));
     return p;
 }
 

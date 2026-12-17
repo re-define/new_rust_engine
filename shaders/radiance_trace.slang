@@ -53,106 +53,31 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level,uint path
     return result;
 }
 
-groupshared RcCell sharedCell;
-groupshared float3 baseSignal[RC_BASE];
-#include "sampling/budget.slang"
-groupshared uint previousStamps[RC_BASE];
-groupshared uint selected[RC_REFINEMENTS];
-
-uint refinementPriority(uint slot,uint lane,uint mask,uint tick,uint last) {
-    float3 d=rcLayout.baseDirection(lane);
-    float response=0;
-    [loop]while(mask!=0) {
-        uint bit=firstbitlow(mask);
-        mask&=mask-1u;
-        response=max(response,dot(d,equalAreaCenter(bit,4)));
-    }
-    float3 current=baseSignal[lane];
-    float3 x=baseSignal[lane^1u];
-    float3 y=baseSignal[lane^RC_BASE_RES];
-    float edge=max(abs(current.y-x.y),abs(current.y-y.y));
-    float contrast=max(abs(current.x-x.x),abs(current.x-y.x));
-    float detail=saturate(2.0*edge)+saturate(contrast);
-    float light=sqrt(current.x);
-    // Dark directions eventually get visits too. Two reserved blocks
-    // walk all 64 parents in 32 updates, independent of their priority.
-    float refresh=last==0?1:saturate(float(tick+1u-last)/16);
-    float score=(0.1+response)*(0.05+light+0.5*detail)*(0.3+0.7*refresh)+current.z;
-    uint rotation=(2u*sharedCell.updates+mixBits(slot))&63u;
-    if(((lane-rotation)&63u)<2u)score+=64;
-    return (uint(score*65536.0)<<6u)|lane;
-}
-
-RcRay updateDirection(GpuCamera cam,float3 center,float3 direction,uint level,RcRay old,uint age,uint path) {
-    RcRay ray=traceDirection(cam,center,direction,level,path);
-    if(age>0 && age<=RC_TTL && ray.depthKey!=0 && ray.depthKey!=65535u &&
-       (old.depthKey>>16)==(ray.depthKey>>16) && old.depthKey!=0 && old.depthKey!=65535u &&
-       abs(rcDepth(old)-rcDepth(ray))<0.12*rcStep(level)) {
-        ProbeUpdate step=probeUpdate(1,sharedCell.updates,6,1);
-        float alpha=max(step.fraction(),saturate(float(age)/24.0));
-        ray.bounce=packRadiance(lerp(unpackRadiance(old.bounce),unpackRadiance(ray.bounce),alpha));
-    }
-    return ray;
-}
-
+// A job is one contiguous equal-area tile. Coarse measurements cover
+// exactly four final texels; their actual ray direction is in the mask.
 [shader("compute")]
-[numthreads(64,1,1)]
-void cs_trace(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
-    uint slot=rcQueue()[group.x];
-    if(lane==0)sharedCell=rcCells(pc.data)[slot];
-    GroupMemoryBarrierWithGroupSync();
+[numthreads(8,8,1)]
+void cs_trace(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID) {
+    uint work=rcTiles()[4+group.x];
+    uint job=work>>8;
+    uint parent=(work>>2)&31u;
+    bool fine=(work&128u)!=0;
+    uint slot=rcJobSlot(job);
+    RcCell cell=rcCells(pc.data)[slot];
     GpuCamera cam=*(GpuCamera*)pc.camera;
-    RcCell cell=sharedCell;
-    uint now=cam.screen_and_counts.w;
     uint level=slot/RC_CELLS;
-    float3 center=rcLocation(cam,cell.cell,level);
-    bool cold=cell.updates==0;
-    RcPage* page=rcPage(pc.data,cell.page);
-    previousStamps[lane]=cold?0u:page->stamp[lane];
-    if(cold)page->stamp[lane]=0;
-    // Keep a single compiled copy of the material and ray-query path.
-    // Batch zero fills the entire initial sphere or rotates one quarter.
-    // Subsequent batches trace 4x4 leaves in the selected parent cells.
-    [loop]for(uint batch=0;batch<=RC_REFINEMENTS/4;batch++) {
-        if(batch==1) {
-            GroupMemoryBarrierWithGroupSync();
-            uint mask=rcDemand()[slot]&65535u;
-            uint key=refinementPriority(slot,lane,mask,now,previousStamps[lane]);
-            uint rank=rank64(key,lane);
-            if(rank<RC_REFINEMENTS)selected[rank]=lane;
-            GroupMemoryBarrierWithGroupSync();
-        }
-        bool base=batch==0;
-        uint parent=lane;
-        if(!base)parent=selected[(batch-1u)*4u+lane/16u];
-        uint rayIndex=base?lane:rcLayout.child(parent,lane%16u);
-        float3 direction=base?rcLayout.baseDirection(lane):rcLayout.direction(rayIndex);
-        uint last=previousStamps[parent];
-        uint age=base?(cold?0:now-cell.frame):(last==0?0:now+1u-last);
-        RcRay ray=(RcRay)0;
-        if(age>0)ray=base?page->coarse[lane]:page->fine[rayIndex];
-        bool rotate=((lane+mixBits(slot))&3u)==(cell.updates&3u);
-        if(!base || cold || rotate) {
-            // Refinement priority can move the same texel to another batch.
-            // Keep base and fine texels in non-overlapping ranges.
-            uint path=mixBits(slot)^(base?RC_RAYS+rayIndex:rayIndex);
-            ray=updateDirection(cam,center,direction,level,ray,age,path);
-            if(base)page->coarse[lane]=ray;
-            else page->fine[rayIndex]=ray;
-            incrementCounter(pc.feedback,base?FB_RC_COARSE:FB_RC_REFINED);
-        }
-        if(base) {
-            float depth=ray.depthKey==0?RC_EXTENT:rcDepth(ray);
-            baseSignal[lane]=float3(lightLuma(unpackRadiance(ray.bounce)),log2(1+depth),
-                                    ray.depthKey==65535u?1.5:0.0);
-        }
+    float3 origin=rcLocation(cam,cell.cell,level);
+    uint2 tile=uint2(parent%RC_TILE_SIDE,parent/RC_TILE_SIDE);
+    if(fine)tile=tile*2+(uint2(work,work>>1)&1u);
+    uint2 pixel=tile*RC_TILE+local.xy;
+    uint side=fine?RC_RES:RC_BASE_RES;
+    uint ray=pixel.x+pixel.y*side;
+    float3 d=equalAreaCenter(ray,side);
+    uint path=mixBits(slot)^(fine?ray:RC_RAYS+ray);
+    RcRay sample=traceDirection(cam,origin,d,level,path);
+    if(fine)rcRaw(job)[ray]=sample;
+    else {
+        [unroll]for(uint i=0;i<4;i++)rcRaw(job)[rcLayout.child(ray,i)]=sample;
     }
-    GroupMemoryBarrierWithGroupSync();
-    if(lane<RC_REFINEMENTS)page->stamp[selected[lane]]=now+1u;
-    if(lane==0) {
-        cell.frame=now;
-        cell.updates=cell.updates==0xffffffffu?1u:cell.updates+1u;
-        rcCells(pc.data)[slot]=cell;
-        rcReady(pc.data)[slot]=cell.page;
-    }
+    incrementCounter(pc.feedback,fine?FB_RC_REFINED:FB_RC_COARSE);
 }

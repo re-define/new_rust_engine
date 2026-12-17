@@ -68,9 +68,8 @@ macro_rules! shared_constants {
 /// Byte strides of packed lighting records passed by device address. Host
 /// allocation and shader-side sizeof assertions consume this same table.
 pub mod lighting_stride {
-    use super::draw_flags::{PROBE_TRACE_SIDE, RC_BASE_RES, RC_RES};
+    use super::draw_flags::{PROBE_TRACE_SIDE, RC_RES};
 
-    const BASE: u64 = (RC_BASE_RES * RC_BASE_RES) as u64;
     const FINE: u64 = (RC_RES * RC_RES) as u64;
     const DIRECTIONS: u64 = (PROBE_TRACE_SIDE * PROBE_TRACE_SIDE) as u64;
     shared_constants! {
@@ -83,6 +82,7 @@ pub mod lighting_stride {
         SPECULAR_PATH: u64 = 32;
         PHASE_HISTORY: u64 = 16;
         PROBE: u64 = 48;
+        PROBE_SH: u64 = 40;
         DIRECTION_BIN: u64 = 12;
         DIRECTION_TILE: u64 = 16 + DIRECTIONS * DIRECTION_BIN;
         BOUNCE_JOB: u64 = 24;
@@ -92,7 +92,7 @@ pub mod lighting_stride {
         WC_SUM: u64 = 48;
         RC_CELL: u64 = 32;
         RC_RAY: u64 = 12;
-        RC_PAGE: u64 = (FINE + BASE) * RC_RAY + BASE * 4;
+        RC_PAGE: u64 = FINE * RC_RAY + 4;
     }
 }
 
@@ -128,11 +128,13 @@ pub mod draw_flags {
         RC_SIDE: u32 = 48;
         RC_LEVELS: u32 = 4;
         RC_RES: u32 = 32;
-        RC_BASE_RES: u32 = 8;
-        RC_REFINEMENTS: u32 = 8;
-        RC_BUDGET: u32 = 150;
-        RC_TTL: u32 = 48;
-        RC_PAGES: u32 = RC_BUDGET * (RC_TTL + 1);
+        RC_BASE_RES: u32 = RC_RES / 2;
+        RC_TILE: u32 = 8;
+        RC_BUDGET: u32 = 100;
+        RC_MAX_UPDATES: u32 = RC_BUDGET * 4;
+        RC_PAGES: u32 = 128 * 128;
+        RC_TTL: u32 = RC_PAGES / RC_MAX_UPDATES - 1;
+        RC_UNUSED_FRAMES: u32 = 8;
         PROBE_SPACING: u32 = 16;
         PROBE_TRACE_SIDE: u32 = 8;
         DISPATCH_ROW_GROUPS: u32 = 65535;

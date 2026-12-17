@@ -306,8 +306,14 @@ fn place_probes(g: &mut RenderSystemGraph) {
     g.add(
         S::new("GiSpawnAdaptive")
             .reads(&["UniformProbes", "UncoveredSurfaces", "View"])
-            .writes(&["GiSeeds"]),
+            .writes(&["GiPlacement"]),
         Gi12::Spawn,
+    );
+    g.add(
+        S::new("GiProjectBrdf")
+            .reads(&["GiPlacement", "View", "GBuffer", "Visibility", "Materials"])
+            .writes(&["GiSeeds"]),
+        Gi12::ProjectBrdf,
     );
 }
 
@@ -343,11 +349,24 @@ fn radiance_cache(g: &mut RenderSystemGraph) {
         RadianceCache::Compact,
     );
     g.add(
+        S::new("RadianceScatterBrdf")
+            .reads(&["View", "RadianceQueue", "GiSeeds", "Visibility", "GBuffer"])
+            .writes(&["RadianceBrdf"]),
+        RadianceCache::Scatter,
+    );
+    g.add(
+        S::new("RadianceBuildTiles")
+            .reads(&["RadianceQueue", "RadianceBrdf"])
+            .writes(&["RadianceTiles"]),
+        RadianceCache::Tiles,
+    );
+    g.add(
         S::new("RadianceTrace")
             .reads(&[
                 "View",
                 "WorldCache",
                 "RadianceQueue",
+                "RadianceTiles",
                 "Materials",
                 "LightBuffer",
                 "WorldLightGrid",
@@ -359,8 +378,20 @@ fn radiance_cache(g: &mut RenderSystemGraph) {
                 "CloudDensity",
                 "SkySH",
             ])
-            .writes(&["DirectionalCache"]),
+            .writes(&["RadianceRaw"]),
         RadianceCache::Trace,
+    );
+    g.add(
+        S::new("RadianceFilter")
+            .reads(&["RadianceRaw", "RadianceQueue", "View", "WorldLightGrid"])
+            .writes(&["RadianceFiltered"]),
+        RadianceCache::Filter,
+    );
+    g.add(
+        S::new("RadiancePublish")
+            .reads(&["RadianceFiltered", "RadianceQueue", "View"])
+            .writes(&["DirectionalCache"]),
+        RadianceCache::Publish,
     );
 }
 
@@ -369,9 +400,6 @@ fn gather_probes(g: &mut RenderSystemGraph) {
         S::new("GiScheduleRays")
             .reads(&[
                 "GiSeeds",
-                "GBuffer",
-                "Visibility",
-                "Materials",
                 "DirectionalCache",
                 "WorldLightGrid",
                 "View",

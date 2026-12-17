@@ -109,10 +109,10 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
             "GiPlaceUniform",
             "GiMarkAdaptive",
             "GiSpawnAdaptive",
-            "GiScheduleRays",
+            "GiProjectBrdf",
         ],
         [
-            "GiSpawnAdaptive",
+            "GiProjectBrdf",
             "RadianceMark",
             "RadianceRank",
             "RadianceBudget",
@@ -120,8 +120,20 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
         [
             "RadianceBudget",
             "RadianceCompact",
+            "RadianceScatterBrdf",
+            "RadianceBuildTiles",
+        ],
+        [
+            "RadianceBuildTiles",
             "RadianceTrace",
+            "RadianceFilter",
+            "RadiancePublish",
+        ],
+        [
+            "RadianceFilter",
+            "RadiancePublish",
             "GiScheduleRays",
+            "GiResample",
         ],
         ["GiScheduleRays", "GiResample", "GiTrace", "GiBounce"],
         ["GiTrace", "GiBounce", "GiScatter", "GiIntegrate"],

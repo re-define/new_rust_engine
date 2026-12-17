@@ -1,6 +1,7 @@
 #ifndef DIRECTIONAL_CACHE_INCLUDED
 #define DIRECTIONAL_CACHE_INCLUDED
 #include "sampling/probes.slang"
+#include "sampling/clipmap.slang"
 // Snapped clipmaps use a dense toroidal directory and a bounded sparse
 // atlas. Ready entries are one-based page numbers, zero means unavailable.
 static const uint RC_CELLS=RC_SIDE*RC_SIDE*RC_SIDE;
@@ -15,10 +16,14 @@ struct RcCell {
 };
 struct RcRay { uint bounce,sky,depthKey; };
 struct RcPage {
-    RcRay coarse[RC_BASE];
-    uint stamp[RC_BASE];
-    RcRay fine[RC_RAYS];
+    uint refined; // one bit per 8x8 parent tile on the half-rate sphere
+    RcRay rays[RC_RAYS];
 };
+static const ProbeClipmap rcVolume={RC_SIDE,RC_LEVELS,24};
+static const ProbeLayout rcLayout={RC_BASE_RES,RC_RES};
+static const uint RC_TILE_SIDE=RC_BASE_RES/RC_TILE;
+static const uint RC_TILE_COUNT=RC_TILE_SIDE*RC_TILE_SIDE;
+
 uint* rcFreeCount(uint64_t data) {return (uint*)(data+16);}
 uint* rcReady(uint64_t data) {return (uint*)(data+32);}
 RcCell* rcCells(uint64_t data) {
@@ -31,56 +36,17 @@ RcPage* rcPage(uint64_t data,uint page) {
     static_assert(sizeof(RcPage)==STRIDE_RC_PAGE, "RcPage stride differs from host allocation");
     return (RcPage*)(rcFree(data)+RC_PAGES)+(page-1u);
 }
-float rcStep(uint level) {return float(1u<<level);}
-float rcMinimum(uint level) {return 1.732051*rcStep(level);}
-uint3 rcWrap(int3 v) {
-    // SPIR-V signed remainder with a negative operand is not portable.
-    // For v < 0, ~v == -v-1, including at INT_MIN. Reduce only unsigned
-    // magnitudes, then reflect the result back into the toroidal tile.
-    uint3 magnitude=asuint(v)^asuint(v>>31);
-    uint3 m=magnitude%RC_SIDE;
-    return select(v<0,RC_SIDE-1u-m,m);
-}
-uint rcIndex(int3 coord,uint level) {
-    uint3 v=rcWrap(coord);
-    return level*RC_CELLS+v.x+RC_SIDE*(v.y+RC_SIDE*v.z);
-}
-int3 rcFloor(GpuCamera cam) {
-    return cam.cacheAnchor*4+int3(floor(cam.cacheFraction));
-}
-int3 rcOrigin(GpuCamera cam,uint level) {
-    return (rcFloor(cam)>>level)-int(RC_SIDE/2);
-}
-int3 rcCoord(GpuCamera cam,uint slot) {
-    int3 origin=rcOrigin(cam,slot/RC_CELLS);
-    uint3 ring=uint3(slot,slot/RC_SIDE,slot/(RC_SIDE*RC_SIDE))%RC_SIDE;
-    return origin+int3((ring+RC_SIDE-rcWrap(origin))%RC_SIDE);
-}
-float3 rcLocation(GpuCamera cam,int3 cell,uint level) {
-    return float3((cell<<level)-cam.cacheAnchor*4)+rcStep(level)*0.5-cam.cacheFraction;
-}
-struct RcRegion {
-    int3 cell;
-    uint level;
-    float3 fraction;
-};
-int3 rcCorner(uint i) {return int3(i,i>>1,i>>2)&1;}
-
-// Use the same snapped origin for marking, reusing and tracing, even across
-// a negative world-coordinate boundary. All float arithmetic stays local.
+float rcStep(uint level) {return rcVolume.step(level);}
+float rcMinimum(uint level) {return 1.732050808*rcStep(level);}
+float rcNearEnd(uint level) {return rcMinimum(level)+1.732050808*rcStep(level);}
+uint3 rcWrap(int3 cell) {return rcVolume.wrap(cell);}
+uint rcIndex(int3 cell,uint level) {return rcVolume.index(cell,level);}
+int3 rcOrigin(GpuCamera cam,uint level) {return rcVolume.origin(cam,level);}
+int3 rcCoord(GpuCamera cam,uint slot) {return rcVolume.coord(cam,slot);}
+float3 rcLocation(GpuCamera cam,int3 cell,uint level) {return rcVolume.location(cam,cell,level);}
 bool rcRegion(GpuCamera cam,float3 p,out RcRegion region) {
-    float edge=max(abs(p.x),max(abs(p.y),abs(p.z)));
-    uint level=uint(max(0.0,1.0+floor(log2(max(edge,0.01)/(RC_SIDE/2-2)))));
-    region=(RcRegion)0;
-    if(level>=RC_LEVELS)return false;
-    int3 origin=rcOrigin(cam,level);
-    float3 local=(p-rcLocation(cam,origin,level))/rcStep(level);
-    region.cell=origin+int3(floor(local));
-    region.level=level;
-    region.fraction=frac(local);
-    return all(local>=0) && all(local<float(RC_SIDE-1));
+    return probeRegion(rcVolume,cam,p,0,region);
 }
-
 bool rcCovered(GpuCamera cam,uint64_t data,float3 p,out RcRegion region) {
     region=(RcRegion)0;
     if(data==0 || !rcRegion(cam,p,region))return false;
@@ -90,18 +56,17 @@ bool rcCovered(GpuCamera cam,uint64_t data,float3 p,out RcRegion region) {
     return live!=0;
 }
 
-static const ProbeLayout rcLayout={RC_BASE_RES,RC_RES};
-bool rcCurrent(uint now,uint stamp) {
-    return stamp!=0 && withinLifetime(now+1u,stamp,RC_TTL);
+uint rcParentTile(uint ray) {
+    uint2 p=uint2(ray%RC_RES,ray/RC_RES)/(2u*RC_TILE);
+    return p.x+RC_TILE_SIDE*p.y;
 }
-RcRay rcSample(RcPage* page,uint ray,uint now,out float3 direction) {
-    uint parent=rcLayout.parent(ray);
-    if(rcCurrent(now,page->stamp[parent])) {
-        direction=rcLayout.direction(ray);
-        return page->fine[ray];
-    }
-    direction=equalAreaCenter(parent,RC_BASE_RES);
-    return page->coarse[parent];
+float3 rcDirection(uint mask,uint ray) {
+    if((mask&(1u<<rcParentTile(ray)))!=0)return rcLayout.direction(ray);
+    return rcLayout.baseDirection(rcLayout.parent(ray));
+}
+RcRay rcSample(RcPage* page,uint ray,out float3 direction) {
+    direction=rcDirection(page->refined,ray);
+    return page->rays[ray];
 }
 uint rcLightTag(GpuCamera cam,float3 p) {
     return mixBits(incidentKey(cam,p))>>16;
@@ -119,49 +84,56 @@ struct FarLighting {
 // project into the already tested segment or still contain edited lighting.
 // Sky misses have a real interpolation weight, but the ambient pass already
 // accounts for their energy. Reflection callers retain their own sky term.
+// Reproject onto a sphere centered at the probe. This is a change of
+// solid angle; only radiance gets the Jacobian, never distance/visibility.
+float3 rcParallax(float3 bias,float3 dir,float radius,out float correction) {
+    float b=dot(dir,bias);
+    float h=sqrt(max(0.0,radius*radius-dot(bias,bias)+b*b));
+    float t=h-b;
+    correction=t*t/max(1.e-6,radius*h);
+    return bias+dir*t;
+}
+// One border texel is implicit. Wrapping each bilinear tap across the
+// octahedron costs no extra page memory and preserves the south-pole seam.
 bool rcInterpolate(GpuCamera cam,uint64_t data,RcRegion region,float3 p,float3 dir,
                    float nearDistance,float extent,bool reflection,out FarLighting result) {
     result=(FarLighting)0;
     float total=0;
     float step=rcStep(region.level);
-    uint face=rcLayout.directionIndex(dir);
     [loop]for(uint i=0;i<8;i++) {
         int3 corner=rcCorner(i);
-        int3 coord=region.cell+corner;
-        float3 weight=1-abs(float3(corner)-region.fraction);
-        float w=weight.x*weight.y*weight.z;
+        float w=probeTrilinear(region.fraction,corner);
         if(w<0.001)continue;
+        int3 coord=region.cell+corner;
+        uint page=rcReady(data)[rcIndex(coord,region.level)];
+        if(page==0)continue;
+        RcPage* tile=rcPage(data,page);
         float3 origin=rcLocation(cam,coord,region.level);
-        uint slot=rcIndex(coord,region.level);
-        uint physical=rcReady(data)[slot];
-        if(physical==0)continue;
-        RcPage* tile=rcPage(data,physical);
-        float3 rayDirection;
-        // One sphere-parallax correction. The initial depth provides the
-        // radius. The corrected direction is relative to the probe center.
-        float3 bias=p-origin;
-        float d=rcDepth(rcSample(tile,face,cam.screen_and_counts.w,rayDirection));
-        float radius=d>0?d:extent;
-        float b=dot(dir,bias);
-        float t=sqrt(max(radius*radius-dot(bias,bias)+b*b,0.0))-b;
-        uint ray=rcLayout.directionIndex(dir*max(t,step)+bias);
-        RcRay sample=rcSample(tile,ray,cam.screen_and_counts.w,rayDirection);
-        if(sample.depthKey==65535u)continue;
-        d=rcDepth(sample);
-        if(d<=0 || d>extent) {total+=w;continue;}
-        float3 hit=origin+d*rayDirection;
-        float3 v=hit-p;
-        float distance=dot(dir,v);
-        if(distance<nearDistance-0.45*step || distance>extent ||
-           rcLightTag(cam,hit)!=(sample.depthKey>>16))continue;
-        float angle=distance*rsqrt(max(dot(v,v),0.0001));
-        w*=smoothstep(0.82,0.98,angle);
-        float3 value=unpackRadiance(sample.bounce);
-        if(reflection)value+=unpackRadiance(sample.sky);
-        result.radiance+=w*value;
-        result.distance+=w*distance;
-        result.hitWeight+=w;
-        total+=w;
+        float correction;
+        float3 projected=rcParallax(p-origin,dir,1.5*rcMinimum(region.level),correction);
+        float2 q=equalAreaUV(projected)*RC_RES-0.5;
+        int2 lower=int2(floor(q));
+        float2 f=frac(q);
+        [loop]for(uint j=0;j<4;j++) {
+            int2 delta=int2(j,j>>1u)&1;
+            float2 aw=1-abs(float2(delta)-f);
+            float weight=w*aw.x*aw.y;
+            uint ray=equalAreaNeighbor(lower+delta,RC_RES);
+            RcRay sample=tile->rays[ray];
+            if(sample.depthKey==65535u)continue;
+            float d=rcDepth(sample);
+            if(d<=0 || d>extent) {total+=weight;continue;}
+            float3 hit=origin+d*rcDirection(tile->refined,ray);
+            float dist=dot(hit-p,dir);
+            if(dist<nearDistance-0.45*step || dist>extent ||
+               rcLightTag(cam,hit)!=(sample.depthKey>>16))continue;
+            float3 value=unpackRadiance(sample.bounce);
+            if(reflection)value+=unpackRadiance(sample.sky);
+            result.radiance+=weight*value*correction;
+            result.distance+=weight*dist;
+            result.hitWeight+=weight;
+            total+=weight;
+        }
     }
     if(total<0.45)return false;
     result.radiance/=reflection?max(result.hitWeight,0.0001):total;
@@ -169,11 +141,13 @@ bool rcInterpolate(GpuCamera cam,uint64_t data,RcRegion region,float3 p,float3 d
     result.hitWeight/=total;
     return true;
 }
-// Smaller classes run first. New probes have priority. Older samples
-// gradually outrank younger probes, with slower refresh at coarse levels.
+// First trace has strict priority. Thereafter use elapsed demand divided
+// by clipmap scale in the logarithmic 16-bin priority histogram.
 uint rcRank(bool valid,uint level,uint age) {
-    if(!valid)return level;
-    uint urgency=uint(firstbithigh(max(age/(level+1),1u)));
-    return max(RC_LEVELS,15u-min(15u,2u*urgency));
+    if(!valid)return 0;
+    float importance=float(max(age,1u))/float(level+1u);
+    return uint(15.0-clamp(log2(importance),0.0,14.0));
 }
+uint rcTraceCost(float3 p) { return dot(p,p)>=40.0*40.0?1u:4u; }
+bool rcCurrent(uint now,uint stamp) {return withinLifetime(now,stamp,RC_TTL);}
 #endif

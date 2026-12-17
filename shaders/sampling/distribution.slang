@@ -57,6 +57,10 @@ struct DiffuseSH {
     float3 diagonal;  // sum(w*n²)
     float3 mixed;     // sum(w*nx*ny, w*ny*nz, w*nz*nx)
 };
+DiffuseSH* probeDistributions(uint64_t buffer) {
+    static_assert(sizeof(DiffuseSH)==STRIDE_PROBE_SH, "Screen BRDF stride differs from host");
+    return (DiffuseSH*)buffer;
+}
 DiffuseSH projectDiffuse(float3 n,float w) {
     DiffuseSH sh;
     sh.first=float4(n,1)*w;

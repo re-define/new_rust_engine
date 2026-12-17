@@ -77,7 +77,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
         incrementCounter(feedback,continuation?FB_GI_HW_BOUNCE:FB_GI_HW_FIRST);
         RcRegion region=(RcRegion)0;
         bool farField=ray.hasFar && rcRegion(cam,ray.point,region);
-        float limit=farField?max(6.0,2*rcMinimum(region.level)):RC_EXTENT;
+        float limit=farField?rcNearEnd(region.level):RC_EXTENT;
         RayHit hit;
         bool found=closestSurface(cam,pc.bindings,pc.tlas,origin,dir,limit,hit);
         if(!found && farField) {

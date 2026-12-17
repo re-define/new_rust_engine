@@ -1,29 +1,11 @@
 #include "sampling/distribution.slang"
 #include "sampling/budget.slang"
 
-groupshared DiffuseSH normals[PROBE_RAYS];
+groupshared DiffuseSH sharedBrdf;
 groupshared float2 energies[PROBE_RAYS];
 groupshared uint ranked[PROBE_RAYS];
 groupshared uint localCount,groupOffset;
 groupshared ProbeHistory sharedHistory;
-
-// Reject unrelated depth layers before projecting the local normal field.
-// The seed itself guarantees support even on a wire or a silhouette.
-DiffuseSH neighborSH(GpuCamera cam,Probe p,uint lane) {
-    uint2 extent=cam.screen_and_counts.xy;
-    int2 px=int2(seedPixel(p,extent.x))+2*int2(lane&7,lane>>3)-8;
-    if(lane==36)return projectDiffuse(p.normal.xyz,1);
-    Surface s;
-    if(any(px<0) || any(px>=int2(extent)) || !loadSurface(cam,uint2(px),s) || !any(s.diffuse>0))
-        return (DiffuseSH)0;
-    float3 d=s.p-p.position.xyz;
-    float width=probeWidth(cam,p.normal.w);
-    float plane=max(abs(dot(d,p.normal.xyz)),abs(dot(d,s.n)));
-    float w=saturate(1-plane/max(0.008,0.15*width));
-    w*=saturate(1-dot(d,d)/(2.25*width*width));
-    w*=saturate(2*dot(p.normal.xyz,s.n));
-    return projectDiffuse(s.n,w);
-}
 
 float2 groupTotal(float2 value,uint lane) {
     energies[lane]=value;
@@ -85,7 +67,7 @@ float2 farGuide(GpuCamera cam,float3 dir) {
         GuideCorner tap=guideCorners[i];
         if(tap.physical==0 || tap.weight<0.001)continue;
         float3 sampleDir;
-        RcRay entry=rcSample(rcPage(pc.directional,tap.physical),ray,cam.screen_and_counts.w,sampleDir);
+        RcRay entry=rcSample(rcPage(pc.directional,tap.physical),ray,sampleDir);
         if(entry.depthKey==65535u)continue;
         float y=0;
         if(entry.depthKey!=0) {
@@ -111,7 +93,10 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint64_t fb=viewFeedback(cam);
     if(lane<8)guideCorners[lane]=guideCorner(cam,p.position.xyz,lane);
     if(lane==0)localCount=0;
-    normals[lane]=neighborSH(cam,p,lane);
+    if(lane==0) {
+        sharedBrdf=probeDistributions(pc.rayLights)[index];
+        sharedBrdf.first.w=abs(sharedBrdf.first.w);
+    }
     GroupMemoryBarrierWithGroupSync();
     if(lane==0) {
         ProbeHistory h=probeHistory(cam,p,grid);
@@ -120,13 +105,10 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         sharedHistory=h;
         ((ProbeHistory*)pc.scratch)[index]=h;
     }
-    [unroll]for(uint step=32;step!=0;step>>=1) {
-        if(lane<step)normals[lane]=addDiffuse(normals[lane],normals[lane+step]);
-        GroupMemoryBarrierWithGroupSync();
-    }
+    GroupMemoryBarrierWithGroupSync();
     float3 d=screenLayout.baseDirection(lane);
     float cosine=dot(p.normal.xyz,d);
-    float brdf=diffuseDensity(normals[0],d);
+    float brdf=diffuseDensity(sharedBrdf,d);
     BinHistory prior=binHistory(lane,sharedHistory);
     float confidence=prior.support>=0.08 && prior.distance>0 ? prior.coverage : 0;
     float2 field=float2(lightLuma(prior.value.rgb),1)*confidence;
