@@ -228,7 +228,11 @@ fn main() {
         let entry = t.entry;
         let stage = t.stage;
         let per_prim_locs = t.per_primitive;
-        let status = Command::new(&compiler)
+        let mut command = Command::new(&compiler);
+        if t.precise {
+            command.args(["-fp-mode", "precise"]);
+        }
+        let status = command
             .arg(&src)
             .arg("-I")
             .arg(&shader_dir)

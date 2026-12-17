@@ -117,7 +117,10 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
             for (int px=min_x; px<=max_x; ++px) {
                 // Only the coverage test includes the top-left tie breaker.
                 if (all(c+bias>=0)) {
-                    float depth=z2+dot(float2(c.xy),dz);
+                    // Accumulate the two small offsets first. Keep the same
+                    // single rounding against z2 in both depth-writing kernels.
+                    float delta=fma(float(c.x),dz.x,float(c.y)*dz.y);
+                    float depth=z2+delta;
                     if (depth>0.0 && depth<=1.0 && hlodCovers(hlodMask(inst),uint2(px,py))) {
                         bool rejected=submitVisibility<AUDIT>(vis64,offset+uint(px),packVis64(depth,vis_id));
                         if (AUDIT) {

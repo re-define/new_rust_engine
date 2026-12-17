@@ -10,6 +10,7 @@ struct Kernel {
     source: &'static str,
     entry: &'static str,
     output: &'static str,
+    precise: bool,
 }
 
 const fn cs(name: &'static str) -> Kernel {
@@ -23,10 +24,15 @@ const fn entry(name: &'static str, source: &'static str, entry: &'static str) ->
         source,
         entry,
         output: name,
+        precise: false,
     }
 }
 
 impl Kernel {
+    const fn precise(mut self) -> Self {
+        self.precise = true;
+        self
+    }
     const fn field(mut self, field: &'static str) -> Self {
         self.field = field;
         self
@@ -44,8 +50,9 @@ const COMPUTE: &[Kernel] = &[
     cs("cluster_instances"),
     cs("cluster_bvh"),
     cs("cluster_occlusion"),
-    cs("cluster_soft_rast"),
-    entry("cluster_soft_rast_audit", "cluster_soft_rast", "cs_audit"),
+    // Both variants write the depth bits used in the Vis64 atomic comparison.
+    cs("cluster_soft_rast").precise(),
+    entry("cluster_soft_rast_audit", "cluster_soft_rast", "cs_audit").precise(),
     cs("brick_depth_prefix"),
     cs("brick_depth_scatter"),
     cs("brick_soft_rast"),
@@ -183,6 +190,7 @@ pub struct Target {
     pub stage: &'static str,
     pub output: String,
     pub per_primitive: &'static [u32],
+    pub precise: bool,
 }
 
 fn raster(
@@ -200,6 +208,7 @@ fn raster(
         stage,
         output: format!("{output}.spv"),
         per_primitive,
+        precise: false,
     }
 }
 
@@ -237,6 +246,7 @@ pub fn catalog() -> (Vec<Target>, String) {
                 stage: "compute",
                 output: format!("{}.comp.spv", k.output),
                 per_primitive: &[],
+                precise: k.precise,
             });
         }
         table.push_str("}\n");
