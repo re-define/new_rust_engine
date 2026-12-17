@@ -37,7 +37,7 @@
 
 ## 验证
 
-[黑墙遮住天空](../../apps/citadel-studio/src/capture/tests/optics.rs#L713)检查能否扣回环境项。[玻璃测试](../../apps/citadel-studio/src/capture/tests/optics.rs#L935)分别验证薄片、实心物和遮挡。第三条命令导出带 PCG 点和雪花的执行图，便于核对粒子阶段。
+[黑墙遮住天空](../../apps/citadel-studio/src/capture/tests/optics.rs#L714)检查能否扣回环境项。[玻璃测试](../../apps/citadel-studio/src/capture/tests/optics.rs#L936)分别验证薄片、实心物和遮挡。第三条命令导出带 PCG 点和雪花的执行图，便于核对粒子阶段。
 
 ```powershell
 cargo test --release --locked -p citadel-studio reflection_replaces_sky -- --ignored --test-threads=1
