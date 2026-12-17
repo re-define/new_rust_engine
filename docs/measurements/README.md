@@ -2,11 +2,72 @@
 
 当前场景的运行步骤见 [Afterlight · 潮汐港](../afterlight.md)。[早期光照验收](afterlight-p7.csv)使用改造前的 `8164671` 和 P7。既有几何和队列记录基于 `b35c519`，其后 `460b0a9` 固定了烘焙时同权重关节和共享网格名称的顺序。各组独立运行，详见[实测与条件](../afterlight.md#高面数与-gpu-剔除)。
 
+## CLOD 的性能和画面
+
+[分簇、简化、误差与遍历](../clod.md)使用 `a8a2bae` 和 `de29356` 的 Release 构建。[逐轮记录](afterlight-clod.csv)在同一块 RTX 5070 上跑 Afterlight 默认巡游。每个版本依次测 720p 和 1080p 的计时运行，再测两种尺寸的无计时吞吐。三个来回的版本顺序分别为旧新、新旧、旧新。两个版本分别复制到同一测量程序路径运行，启动前逐字节确认程序版本。各自使用已烘焙资源，保持硬件光追、默认阴影、`--hour 20.65 --npcs 48` 不变。先依次对两版各预热一次，再启动独立进程测量。
+
+`geo`、`gfx`、`geometry_io_bytes`、`unprofiled_fps` 与下方三模块实验口径相同。`raster` 只累加 `VisibilityGeometry`、`ClusterSoftRast` 和 `BrickSoftRast` 前缀。`nodes_per_frame`、`groups_per_frame` 和三角形数取整段 360 帧的引擎汇总。三角形数以百万计，体素砖另计。`scene_build_s` 为 `Scene built in`，`ndag_warmup_s` 是 `NDAG Cache` 的预热耗时，均不计入无计时吞吐。`geometry_live_mib` 和 `geometry_pool_live_mib` 分别取引擎账本的 `Geometry` 和 `GeometryPool` 存活分配，反映当次统计点的分配量，不能推导整段峰值或显卡实际物理驻留。`TaaResolvePass_mean_ms` 单列原生 TAA 的耗时，计入 `gfx`，不计入 `geo`。所有计时运行检查资源生命周期、队列溢出和读取失败。VSM 验证另跑，不计入默认阴影性能。
+
+[逐机位记录](afterlight-clod-images.csv)每对相邻行表示同一机位的两个版本。每行都将本版默认值和本版主视图零误差参考比较。`camera` 是 `scenes/afterlight/cameras/` 下的文件名，`t` 是 `--at` 的路径进度。同一相机和光照设置的进度按表内顺序交给一次 `--shots`。固定 1280 × 720 和模拟状态，角色镜头使用 48 个 NPC，其余禁用 NPC。14 个夜景机位使用 `--hour 20.65` 和默认阴影。将其中的 4 个树冠和 2 个市场机位改用 `--hour 11.65 --shadows vsm` 复测，合计 20 组。两批都启用 `--rays hardware`。
+
+为保持两边抖动相位一致，实验只对两版临时捕获构建做下面的改动。正式程序沿用原有的截图收敛条件。
+
+1. 将 [settle_view](../../apps/citadel-studio/src/capture.rs) 的最少帧数从 40 提到 128。在 `shots` 打开 `engine.render_config.capture_visibility` 并与 PNG 同帧保存 `out.metrics.visibility`，每像素一个小端 `u64`。检查每张图的预热计数和收敛标志。
+2. 先用默认精度，再只把 [GpuCamera 写入处](../../crates/engine-render-core/src/gpu_scene/systems.rs)的 `GeometryStreamingSystem::BASE_ERROR_PX * self.geometry_error_scale` 这一项换成 `0.0`。不改 CPU 预取、阴影精度、HLOD 和场景装载，不能把参考理解为所有原始三角形已强制驻留。
+3. 把可见性高 32 位按 `f32` 解释为反向深度 `z`。`empty_coverage_diff_pct` 是一边为零、另一边有表面的比例。`depth_diff_gtN_pct` 统计 `abs(z1-z2)/max(z1,z2,1e-10)` 超过 N% 的像素，包含前一列的像素。`visible_bricks_pct` 表示非零深度且低字高两位为 1 的像素比例。所有分母均为整幅图像。
+4. 对 8 位截图按 `0.2126R + 0.7152G + 0.0722B` 计算显示亮度。`luma_mae_255` 是亮度绝对差的全图平均，`luma_abs_gt16_pct` 统计差值超过 16 的比例。颜色包含光照和原生 TAA 的影响。需要评价几何时，优先看未经显示处理的深度和覆盖。
+
+`baseline_taa_mae_255` 和 `baseline_taa_abs_gt16_pct` 把两边的原生 TAA 都固定为旧版，重复同样的比较。旧版行直接沿用原值。新版行用 `6335e20` 的隔离副本做对照，保留最终版的全部几何算法，将 `shaders/camera_response.slang`、`shaders/post_taa_aces.slang` 换回 `a8a2bae` 的版本，重新编译，分别拍默认和零误差两组。该副本与最终版在启动调度上也有差别，调度不改变着色器内容。比较同一机位的深度和颜色，有助于分辨几何变化和历史裁剪的影响。其他照明和时域滤波仍然参与成像。
+
+[VSM 阴影几何](afterlight-clod-vsm.csv)补充三轮 720p 的计时实验，只增加 `--shadows vsm`。`shadow_cull` 累加 `ShadowInstanceSeed`、`ShadowBvh`、`ShadowCullClipmapsAndHorizon`、`ShadowCheck`、`ShadowRetryRootCut` 和 `IndexedShadowCull` 前缀。`shadow_bvh` 是其中遍历部分，不应重复相加。`shadow_depth` 合计 `VsmRasterDirtyPages` 与 `ShadowDepthPass_Far`，不含页分配、阴影解析或时域滤波。四列峰值对应引擎 `Shadow jobs` 记录的 VSM 砖、远处砖、VSM 三角簇、远处三角簇，取整次运行的峰值，各列高峰可能出现在不同帧。
+
+[启动分段](afterlight-clod-startup.csv)额外保留了完成 CLOD 和原生 TAA 修改、尚未更换管线编译调度的 `6335e20`。三版按轮次轮换先后，每轮为每个版本各取尚未用过的可执行文件名，连续运行三次。`first`、`second`、`third` 仅代表次序，驱动缓存由系统管理，没有强制清除。第二、三次仍可能触发部分编译。
+
+用同一段巡游的 720p 参数，改为 `--benchmark 9 --trace 记录路径.json`，不加逐帧计时、流送报告和资源校验。从 [Trace](../../crates/engine-core/src/trace/export.rs) 取 `cat=Startup`、`ph=X` 的完成区间，时长由微秒换算为毫秒。`LoadScene` 包含 `CreateRuntime` 与 `SceneBuilder`，`RenderPipelines` 又嵌在运行时创建的路径中，列之间不可直接相加。按 `tid` 累加每个工作线程的 `ComputePipeline` 时长，记下最短与最长两列。三版所有启动的程序名集合都相同，且每个名字只出现一次。
+
+[烘焙与归档](afterlight-clod-bake.csv)在 Ryzen 7 9700X 上测三轮，在与巡游相同的程序路径上，每轮为每个版本新建一份只包含 `afterlight` 源资源的目录，连续调用两次 `--bake-dags`。`empty_bake_s` 第一次生成全部 374 个 NDAG 和 18 个 VTEX，`cached_bake_s` 第二次全部命中。计时来自 `Offline Bake Complete`，包含构建场景、模板和纹理等工作，不能当成单独的网格简化时间。这里的空缓存仅指没有派生文件，操作系统文件缓存和驱动缓存没有清理。`hlod_rejected` 为明确拒绝生成代理的模板数。对每个归档先验证元数据和所有页的 CRC，再读取每页的簇表，将非体素且几何误差为零的簇计入叶层。`leaf_vertices` 含相邻簇重复引用的顶点。`leaf_full_triangles` 表示恰有 128 个面的叶簇数量。用 `mesh_costs.csv` 对每次运行列出的归档求和，`matching_active_sha256` 记录文件与该版本巡游使用的归档具有相同 SHA-256 摘要的数量。文件总量包含元数据和依赖，不能直接用页数乘页大小求得。
+
+[连续帧亮度](afterlight-clod-stability.csv)使用 `market.json` 轨迹、720p、固定 20.65 时、零 NPC 和同步流送，记录每条命令的全部九组结果。前五组对应[场景中的采样点](../../scenes/afterlight/src/sky.rs#L88)，先无抖动预热 8 帧，再开启抖动并推进模拟。其余四组回到第一处，预热 32 帧。`held_no_jitter` 始终关闭抖动，`held_jitter` 从测量开始才加入抖动，`steady_jitter` 在预热时已开启抖动。三者均冻结模拟。`steady_motion` 在持续抖动的同时推进模拟。每组连续取 16 帧，[逐像素计算](../../apps/citadel-studio/src/capture/audit.rs)三帧亮度之差发生反向时两次变化绝对值的较小者，再取整段最大值，分别统计超过 8 和 22 的像素数。`severe_class_changes` 只标记峰值时三帧之间可见性类别发生变化的严重像素，同类表面之间的切换不会被识别。`baseline_taa_gt22_pixels` 和 `baseline_taa_peak_255` 是将显示历史固定为旧版后重复实验的结果。
+
+例如要复查售货机和红叶，可以在两个版本用相同的 `--camera scenes/afterlight/cameras/cross-city.json --shots 输出目录 --at 0.117 --at 0.19 --at 0.449 --at 0.62`，加上夜景参数和 `--npcs 0`。第二张图对应 `t=0.19`。未改动的正式程序可以直接查看构图与细节，若要重算表中的像素差，还需上面的临时捕获改动。
+
+在两个版本分别执行下例。`$assets` 只用于隔离烘焙测量。巡游使用各版本在仓库默认位置生成的已有缓存，首次复测时先跑一次 `--bake-dags` 确保就绪。每轮单独保存输出。关闭额外校验层和其他 GPU 负载，按前述顺序重复三轮。
+
+```powershell
+cargo build --release --locked -p citadel-studio
+$studio = '.\target\release\citadel-studio.exe'
+$out = Join-Path 'target' ("clod-" + [guid]::NewGuid().ToString('N'))
+$assets = Join-Path $out 'assets'
+New-Item -ItemType Directory -Path $assets -Force | Out-Null
+Copy-Item -LiteralPath 'assets/afterlight' -Destination $assets -Recurse
+$scene = @('--scene', 'afterlight', '--assets', $assets)
+& $studio @scene --bake-dags
+& $studio @scene --bake-dags
+& $studio --scene afterlight --bake-dags
+$view = @('--scene', 'afterlight', '--hour', '20.65', '--rays', 'hardware')
+& $studio @view --npcs 48 --benchmark 9
+& $studio @view --npcs 0 --camera scenes/afterlight/cameras/market.json --flicker-audit "$out/market"
+foreach ($height in 720, 1080) {
+    $width = [int]($height * 16 / 9)
+    & $studio @view --npcs 48 --width $width --height $height --benchmark 360 `
+        --gpu-profile "$out/gpu-$height.csv" --gpu-overlap --validate-resources `
+        --stream-report "$out/pages-$height.csv"
+}
+foreach ($height in 720, 1080) {
+    $width = [int]($height * 16 / 9)
+    & $studio @view --npcs 48 --width $width --height $height --benchmark 600
+}
+```
+
+## 几何、材质与贴图三轮对照
+
 [几何、材质与贴图三轮对照](afterlight-surface.csv) 比较 `ebf9a6f` 和 `5339ca3`。Afterlight 默认巡游，RTX 5070，48 个 NPC，硬件光追，`--hour 20.65`。同一分辨率配对比较，新旧版本的运行顺序按轮交换。帧内统计来自 360 帧带计时和资源检查的运行，跳过前 30 帧，逐帧累加图形队列上属于该组的区间，再分别算均值、中位数和 P95。`geo` 包含剔除、遍历、两轮光栅与 Hi-Z，`mat` 是 `Material` 开头的区间，`gfx` 是整个图形队列的区间和。时间包含屏障，不能与异步队列时间直接相加。
 
 `geometry_io_bytes` 和 `vtex_io_bytes` 是这次带计时运行中各读取通道登记的累计字节，可能命中操作系统文件缓存。`vtex_startup_bytes` 为贴图注册时读的归档前缀，旧版未单独统计的字段留空。`unprofiled_fps` 来自另一次关闭计时、报告和验证的 600 帧运行，不包含场景构建。命令与结果解释见[三模块对照](../geometry-material-texture.md)。
 
 要重算 `geo`，在 `--gpu-profile` 的 CSV 里选 `queue=Graphics`，按 `frame` 分组，累加 `pass` 以 `GpuCull`、`ClusterInstances`、`ClusterBvh`、`ClusterOcclusion`、`VisibilityGeometry`、`ClusterSoftRast`、`BrickDepth`、`BrickSoftRast` 或 `HiZBuild` 开头的 `gpu_ms`。保留同一名称在帧内的每次出现。P95 取 330 个帧合计值从小到大排序后的第 314 项。对三轮的同一列取中位数，避免把三个运行窗口拼成一条新的时间线。
+
+## 光照对照
 
 下面的光照表保留各次实验的版本和条件，用来追溯结果。当前实现从[光照手册](../lighting/README.md)读起，逐项差异见[本引擎与虚幻的源码对照](../lighting/comparison.md)。需要在本机重复实验时，先核对[实际执行图](../lighting/passes.md)和[机位、时间及历史条件](../lighting/validation.md)。
 
