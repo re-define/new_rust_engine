@@ -1,54 +1,68 @@
-# engine-mover · 角色移动、扫掠与轨迹预测
+# engine-mover · 从移动意图到碰撞允许的脚底轨迹
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-mover/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../crates/engine-mover/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [角色移动专题](../mover.md) · [翻越专题](../traversal.md)
 
-## 输入与输出
+沿着护栏斜跑时，NPC 想向前，动画里的脚在迈步，角色却只能沿栏杆移动。到底该把哪一个位置交给世界？这里以胶囊实际走完的路径为准。行为提供意图，动作库提供候选根轨迹，物理世界回答哪里能通过，Mover 决定本步落在哪里。
 
-每名 NPC 持有一个 `MoverComponent`。场景提供 `MoverInputCmd`、速度配置和可选分层移动。控制器使用本固定步的只读查询视图计算脚底位置，物理世界接收胶囊中心的运动学目标。
+从 [运行时接收控制器输出](../../crates/engine-runtime/src/runtime.rs#L248) 读到 [MoverComponent](../../crates/engine-mover/src/mover.rs#L91)。每个角色拥有一份同步状态、模式参数、分层移动和跨帧输入。`state.position` 表示脚底的世界坐标。做形状查询时用 [body_offset](../../crates/engine-mover/src/mover.rs#L129) 换成胶囊中心，忽略自身实体。若把中心写回脚底，下一次查询便会再抬高一次角色。
 
-Mover 实现探测和准入判断。它通过 [`TraversalMotion`](../../crates/engine-core/src/motion.rs) 调用角色提供的动作库。即使动作库找到了匹配片段，路径检验仍可拒绝它。原有的 `engine_mover::TraversalPath` 等导入路径继续可用。
+## 一次按键可以跨过几帧
 
-## 执行顺序
+渲染每帧采样输入，模拟只在 [统一时钟](engine-core.md) 给出完整固定步时推进。[simulate_with_motion](../../crates/engine-mover/src/mover.rs#L166) 区分三类输入。
 
-1. 运行时先判断模拟范围和支撑分区是否就绪。行为根据上一帧位置、速度和接触给出意图，移动系统按 [`StepPlan`](../engine-time.md) 的步号推进，可从 `last_step_id()` 查看最近一次实际积分。瞬移重置不连续的移动和显示历史。
-2. 按 `ModeId` 选择行走、空中、滑铲、翻过或攀上的运动规则。离地后计数保留，允许的再次起跳更新竖直速度和跳跃次数。翻越需要障碍与落点条件满足，场景发出的请求可能失败。
-3. 分层移动可贡献冲刺、击退。翻越从候选片段提取并扭曲根轨迹。胶囊沿提议位移扫掠，消除指向障碍的速度成分，再沿可通行方向处理剩余位移。支撑查询决定接地和着地事件。
-4. 将同步状态、动作事件和预测轨迹传给 UAF。`body_offset` 将脚底转换为胶囊中心。显示插值用于绘制角色，下一步仍从模拟状态开始。
+- 移动方向、注视方向和奔跑状态描述持续意图，当前计划里的各步都能读取。
+- 跳跃、翻越和滑铲在按下沿置位。如果这一帧没有固定步，松手也不会抹去待处理的按键。有步时第一步取走它，后续追赶步不会重复起跳。每个键只有一个待处理位，同一个无步窗口里的多次短按会合并。
+- 外部给出的根位移和转角先累加，再均分给本次计划的各步。主动翻越另有按动作相位连续采样的路径。
 
-场景可通过 `AgentBehavior::background` 为后台角色实现低频计划。该回调接收冻结的脚底位置和模拟时间，不写入运动状态。恢复时用 `reset_frame` 重置插值。在支撑区碰撞就绪的同一帧就可以开始移动。详见[角色活动集合](../world-ecs.md)。
+每步记录前一姿态，选取对应子步的查询视图并调用 [integrate](../../crates/engine-mover/src/mover.rs#L239)。帧结束时，调用者能同时得到最后的同步状态、这一帧积累的事件和预测轨迹。停在同一模拟步的两帧可以拥有不同的显示位置。
 
-## World 系统接入
+## 先算出想走的位移
 
-`NpcMover` 是[运行时节点](../../crates/engine-runtime/src/runtime/movement.rs)。它在 `AgentActivity`、`PhysicsBindings` 后执行，读取 `SceneQueries` 和本帧意图。每项作业只借用自己的 `MoverComponent` 与 `AgentController`，将结果交给统一写回。`Animation` 阶段可以读取本帧位置与移动状态，随后 `EvaluateAnimation` 消费片段请求和触发事件。物理世界仅接收角色的运动学目标，刚体积分留在后端。
+[MovementMode](../../crates/engine-mover/src/modes.rs#L15) 将生成速度和判断退出条件分开，后者需要等碰撞和支撑查询完成。注意下面几种交接。
 
-## 一次输入如何穿过多个时间步
+1. 行走让水平速度接近目标。跳跃先更新向上速度并切入空中模式。空中不推摇杆时保留水平动量，转向时限制单步加速度，竖直方向受重力影响。
+2. 从平台边缘直接走出去也会占用地面那次跳跃。空中再次按下时，剩余次数决定能否重设向上速度。落地才重新计数，按住按键不会用完二段跳。
+3. [滑铲进入和起身](../../crates/engine-mover/src/traversal.rs#L96) 会改变有效胶囊高度。时间到了、尝试跳跃或离地时，若查询显示头顶仍有障碍，角色会先维持低姿态。
+4. 在基础模式之后依序混合 [分层移动](../../crates/engine-mover/src/layered.rs#L13)。冲刺覆盖速度，击退叠加一段衰减速度，也可按权重混合。先覆盖再叠加和反过来会有不同结果。普通移动若还收到非零外部根位移，会用它除以步长得到提议速度。执行翻越时跳过分层混合。
 
-假设连续两帧各用 1/120 秒。第一帧按下跳跃，第二帧松开。第一帧可能没有模拟步，[simulate_frame](../../crates/engine-mover/src/mover.rs) 保留按下边沿直到下一次积分。连续按住只产生一次边沿，二段跳需要再次触发。若一帧推进两个子步，按键只在第一个子步消费，外部输入累计的根位移和偏航均分给两个子步。翻越走 `simulate_with_motion`，每步独立取样和校验轨迹，保持片段速度的变化。`display_pose` 从上一固定步和当前状态插值，脚底支撑仍按模拟位置判断。
+## 一段护栏与一座平台
 
-| 故障 | 检查顺序 |
-| --- | --- |
-| 角色悬在坡面上 | 确认看到的是显示姿态还是模拟位置，核对脚底、`body_offset`、胶囊半径和支撑命中法线 |
-| 翻越意图触发但不移动 | 先查 [probe_traversal](../../crates/engine-mover/src/traversal.rs) 的厚度、接触点与落点，再查 [动画候选和路径预检](../mover.md)，再看模式是否切换，最后查动画相位和扭曲目标 |
-| 换区后原地踏步 | 检查活动状态，脚下格和支撑格的就绪位，以及查询的来源帧 |
-| 人数增加后 CPU 突变 | [批量控制器](../../crates/engine-runtime/src/runtime.rs)要求至少 64 个作业、多个工作槽和全部活跃行为允许并行。一个不安全的活跃行为会使整批走串行路径 |
+主动请求和自动触发共用 [探测入口](../../crates/engine-mover/src/traversal.rs#L190)。自动触发要求角色在地面行走、有明确前进意图、没有同时请求跳跃，也没有正在处理的分层移动。主动请求能探得更远。两条路径都需要可查询的世界和能提供动作的对象。
 
-扩展移动模式时先定义速度、接地、退出条件和下一段轨迹，再接入动画。写回碰撞体时区分传送与连续运动目标。验证至少覆盖短按、长按、二次按下、零子步、连续子步和落地后的重新起跳，已有 `fixed_movement_preserves_short_press_and_frame_rate_independent_travel` 等测试可作为起点。
+1. **找正面。** 沿水平意图扫出站立胶囊，排除擦肩而过的斜面和动态物体。再从膝盖附近扫球，避免把下方能滑过的悬空横梁当成矮墙。
+2. **找顶面。** 越过前沿一点查询支撑，高度相对起步脚底计算。沿前进方向逐次试探同高度可站立面，失去支撑时缩小区间定位后沿。相邻区块可能各有碰撞体，一段护栏与地板也可能共用一个复合体，单凭实体编号推不出厚度。
+3. **选落点。** 宽平台让角色翻上去，`Mantle` 的终点在顶面。薄且较低的栏杆允许 `Vault`，还要在另一侧找到明显低于栏顶的落脚面。厚度介于两者之间、脚底周围支撑不足、落点为动态物体都能让探测失败。顶棚太低的宽平台会在路径检查中被拒绝，不会改判为跳过整座平台。
+4. **交给动作库。** 将高度、厚度、接近速度、朝向、起终点和手脚支撑点交给 [动画图实现的 TraversalMotion](../../crates/engine-uaf/src/traversal.rs#L214)。动作库选片并扭曲根轨迹，Mover 的 [admissible](../../crates/engine-mover/src/traversal.rs#L39) 按固定步间隔采样，用相邻点间的胶囊扫掠检查整条路径，还要确认最后能对准落点。
 
-## 调用关系与源码
+开始动作后世界仍会变化。[持续检查支撑](../../crates/engine-mover/src/traversal.rs#L82) 核对原障碍和落点的实体与高度。支撑失效会取消动作。[每步根位移](../../crates/engine-mover/src/traversal.rs#L172) 用“当前相位的累计目标位移”减去“脚底从起点实际走过的位移”，这样上一步的小修正不会被一直带到动画末尾。
 
-| 方向 | 工作区包 |
+## 再把提议变成实际移动
+
+[碰撞与滑动](../../crates/engine-mover/src/mover.rs#L316) 从速度乘步长得到本步位移。胶囊扫掠返回的 `toi` 是这段位移中可前进的比例。先走到接触前留一点间隙，再用剩余位移点乘接触法线。指向墙内的分量被减掉，沿墙的分量再做一次扫掠，直到走完、停止或达到迭代上限。第二面墙也能挡住角色。翻越途中撞上阻挡前进的陡面还会中断路径。
+
+[脚底支撑](../../crates/engine-mover/src/mover.rs#L359) 只在没有明显上升、且翻越已到末尾或没有翻越时吸附。原先贴地的角色能向下寻找更远一点，便于下台阶。空中角色使用较短距离，减少提前着陆。命中带上抛冲量的表面时会立即再次离地。正常着陆记录碰撞前的向下速度，清空竖直速度和跳跃次数。翻越事件记录包含支撑修正的实际根位移。
+
+## 交给动画和渲染的两份结果
+
+[轨迹预测](../../crates/engine-mover/src/mover.rs#L440) 在几个未来时刻让当前速度逐渐接近期望速度，再将水平偏移和朝向转回角色局部空间。动画可以据此挑选起步、变向或制动的片段。预测没有提前扫过未来的墙，下一步仍需查询。接触点交给动画系统做手脚约束，骨骼修正不能再把胶囊移动一次。
+
+[display_pose](../../crates/engine-mover/src/mover.rs#L221) 在最后两个固定步之间插值供显示，下一步从同步状态继续。[传送分支](../../crates/engine-runtime/src/runtime.rs#L256) 重置角色后直接结束该次推进，避免在新区块尚未进入查询世界时沿旧地面继续积分。
+
+## 工作区依赖
+
+| 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md)、[engine-physics](engine-physics.md) |
-| 上层使用者 | [engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md)、[citadel-studio](citadel-studio.md)（仅测试）、[engine-uaf](engine-uaf.md)（仅测试） |
+| 上层使用者 | [engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md) |
+| 仅测试时使用本包 | [citadel-studio](citadel-studio.md)、[engine-uaf](engine-uaf.md) |
 
-[traversal.rs](../../crates/engine-mover/src/traversal.rs) · [mover.rs](../../crates/engine-mover/src/mover.rs) · [modes.rs](../../crates/engine-mover/src/modes.rs) · [layered.rs](../../crates/engine-mover/src/layered.rs)
+## 验证
 
-## 排查和验证
-
-检查穿透时先确认碰撞体在查询树中可见、忽略句柄为自身、脚底与胶囊偏移一致。自定义行为只有在各实例独立时才应返回 `parallel_safe`。引擎没有自动路径规划。
-
-`cargo test --locked -p engine-mover` 覆盖移动模式、扫掠和分层移动。另用 `afterlight_delivery_motion` 验证 Mover 接受的实际位移、回程和足底接触。街景只演示行走和转身，跳跃、落地与翻越规则由独立测试覆盖。
+先跑 [无步帧短按](../../crates/engine-mover/src/mover.rs#L504)、[长按和落地](../../crates/engine-mover/src/mover.rs#L526) 与 [冲刺和预测](../../crates/engine-mover/src/layered.rs#L84)。再看 [场景移动测试](../../apps/citadel-studio/src/capture/tests/dispatch.rs#L8) 如何把控制器、碰撞和动画接起来。
 
 ```powershell
 cargo test --locked -p engine-mover
+cargo test --locked -p citadel-studio afterlight_delivery_motion
 ```
+
+排查“停住时抖动”时，同时比较固定步号、脚底、胶囊中心和显示姿态。脚底稳定而脚掌跳动时，继续检查 [动画采样和接触约束](engine-uaf.md)。脚底本身反复离地时，先查 [查询世界](engine-physics.md) 中的支撑形状、分区就绪和身体偏移。
