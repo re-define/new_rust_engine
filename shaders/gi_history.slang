@@ -32,7 +32,6 @@ float2 directionalPrior(uint bin,ProbeHistory h) {
     [unroll]for(uint k=0;k<4;k++) {
         if(h.weights[k]==0)continue;
         DirectionBin b=previous[h.slots[k]].bins[bin];
-        if(binArea(b)<=0)continue;
         energy+=lightLuma(binValue(b));
         weight+=1;
     }

@@ -27,13 +27,23 @@ DirectionTile* directionTiles(uint64_t data) {
     return (DirectionTile*)(data+16);
 }
 
-// Assignment rank may change when an unrelated tile needs an extra seed.
-// Keep the phase tied to its actual screen footprint, never the pool offset.
-float2 probePhase(GpuCamera cam,Probe p,uint index,uint2 grid,uint noise) {
-    uint2 px=seedPixel(p,cam.screen_and_counts.x);
-    uint2 xy=px/PROBE_SPACING;
-    if(index>=uniformCount(grid))xy+=uint2(13,19)+(px%PROBE_SPACING);
-    return blueSample(noise,xy,cam.screen_and_counts.w&7u);
+// The uniform seed and every adaptive receiver in the same jittered tile
+// share a direction phase. Allocation order cannot change ray directions.
+uint2 probeTile(GpuCamera cam,Probe p,uint2 grid) {
+    int2 delta=int2(seedPixel(p,cam.screen_and_counts.x))-int2(probeJitter(cam.screen_and_counts.w));
+    return min(uint2(max(0,delta+int(PROBE_SPACING/2)))/PROBE_SPACING,grid-1);
+}
+float2 probePhase(GpuCamera cam,Probe p,uint2 grid,uint noise) {
+    return blueSample(noise,probeTile(cam,p,grid),cam.screen_and_counts.w&7u);
+}
+// Stochastic bilinear rounding in the plane of the equal-area map. Do
+// not clamp outer edges: adjacent directions wrap across the folds.
+uint scatterBin(uint cell,uint child,float2 phase,float2 dither) {
+    float2 tx=float2(cell%PROBE_TRACE_SIDE,cell/PROBE_TRACE_SIDE);
+    float2 within=child==0?phase:0.5*(float2(quadrant(child-1u))+phase);
+    float2 uv=tx+within-0.5;
+    int2 xy=int2(floor(uv))+int2(frac(uv)>=dither);
+    return equalAreaNeighbor(xy,PROBE_TRACE_SIDE);
 }
 float3 probeRay(uint cell,uint child,float2 phase) {
     if(child==0)return screenLayout.jitteredBase(cell,phase);
@@ -44,28 +54,25 @@ float3 probeRay(uint cell,uint child,float2 phase) {
 float cellArea(uint child) {return child==0?1.0:0.25;}
 
 // Reproject the nearer of two endpoints to preserve contact lighting.
-// Use the sine of the angular error over the small (10 degree) filter cone.
+// Reject an empty neighbor. A missing center can still gather measured rays.
 float probeHitAgreement(float3 axis,float3 delta,float center,float other,bool relaxed=false) {
-    if((center<0)!=(other<0))return 0;
+    if(other<0)return 0;
     if(relaxed)return 1;
-    float3 endpoint=delta+axis*min(abs(center),abs(other));
-    float axial=dot(endpoint,axis);
-    if(axial<=0)return 0;
-    float3 lateral=endpoint-axial*axis;
-    float error=dot(lateral,lateral)/max(1.e-10,dot(endpoint,endpoint));
-    return saturate(1-sqrt(error)*5.7587705);
+    float3 point=delta+axis*(center>=0?min(center,other):other);
+    float cosine=dot(point,axis)*rsqrt(max(1.e-10,dot(point,point)));
+    return saturate(1-acos(saturate(cosine))*5.72957795);
 }
 
 float3 binValue(DirectionBin bin) { return unpackRadiance(bin.color); }
 float hitDistance(DirectionBin bin) { return unpackPair(bin.geometry).x; }
-float binArea(DirectionBin bin) { return float((bin.geometry>>16)&7u)*0.25; }
-float movingArea(DirectionBin bin) { return float((bin.geometry>>19)&7u)*0.25; }
+float binArea(DirectionBin bin) { return float((bin.geometry>>16)&255u)*0.25; }
+float movingArea(DirectionBin bin) { return float((bin.geometry>>24)&255u)*0.25; }
 DirectionBin encodeBin(float3 value,float distance,float area,float moving) {
     static_assert(sizeof(DirectionBin)==STRIDE_DIRECTION_BIN,"Directional bin layout");
     DirectionBin bin;
-    uint2 flags=uint2(round(4.*saturate(float2(area,moving))));
+    uint2 flags=uint2(min(255.,round(4.*float2(area,moving))));
     bin.color=packRadiance(value);
-    bin.geometry=packPair(float2(clamp(distance,0,65504),0))|(flags.x<<16)|(flags.y<<19);
+    bin.geometry=packPair(float2(clamp(distance,0,65504),0))|(flags.x<<16)|(flags.y<<24);
     return bin;
 }
 #endif

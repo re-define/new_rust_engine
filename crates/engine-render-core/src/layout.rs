@@ -325,7 +325,7 @@ pub mod feedback {
         GI_SPLIT: usize = 64;
         GI_LIT_HISTORY: usize = 65;
         GI_LIT_FAR: usize = 66;
-        GI_BIN_STILL: usize = 67;
+        GI_BIN_QUARTERS: usize = 67;
         GI_BIN_MOVING: usize = 68;
         GI_BIN_ACTIVE: usize = 69;
         RC_COARSE: usize = 70;

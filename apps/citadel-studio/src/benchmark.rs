@@ -1015,10 +1015,11 @@ pub(super) fn run_benchmark(
             "Radiance pages    base_rays={coarse:.1} fine_rays={refined:.1} stalls={stalls:.1} live={pages:.1} total_misses={} peak_misses={} peak_live={}",
             radiance_pages[2], peak_radiance_pages[0], peak_radiance_pages[1]
         );
-        let [split, history, far, still, moving, active, mixed] =
+        let [split, history, far, quarters, moving, active, mixed] =
             probe_directions.map(|v| v as f64 / n);
         println!(
-            "Probe directions  split={split:.1} history={history:.1} far={far:.1} still={still:.1} moving={moving:.1} bins={active:.1} mixed={mixed:.1}"
+            "Probe directions  split={split:.1} history={history:.1} far={far:.1} solid_angle_cells={:.1} moving={moving:.1} bins={active:.1} mixed={mixed:.1}",
+            quarters * 0.25
         );
         let [primary, adaptive, reused, offers, stored, reflected] =
             radiance.map(|count| count as f64 / n);

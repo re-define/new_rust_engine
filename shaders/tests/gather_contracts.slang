@@ -36,6 +36,15 @@ void irradianceContracts(uint* r) {
         quantized=quantized && binArea(bin)==1 && movingArea(bin)==f && hitDistance(bin)==200;
     }
     r[7]=quantized;
+    DirectionBin overlap=encodeBin(white,50,2.75,1.25);
+    r[8]=binArea(overlap)==2.75 && movingArea(overlap)==1.25;
+    r[9]=scatterBin(0,0,float2(.1,.1),.9)==63 &&
+         scatterBin(16,0,float2(.1,.5),.9)==40 &&
+         scatterBin(23,0,float2(.9,.5),.05)==47;
+    r[10]=scatterBin(18,1,0.5,.875)==9 && scatterBin(18,4,0.5,.125)==27;
+    bool centers=true;
+    [loop]for(uint i=0;i<64;i++)centers=centers && scatterBin(i,0,0.5,0.5)==i;
+    r[11]=centers && probeHitAgreement(normal,normal,1,1)>0.99;
 }
 
 void gatherContracts(uint* r) {

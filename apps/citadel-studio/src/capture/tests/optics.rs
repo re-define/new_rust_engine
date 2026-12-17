@@ -539,12 +539,13 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
         stats.gi_disoccluded < probes,
         "no stable probes on a warm view"
     );
-    let [split, history, guide, still, moving, bins, mixed] = stats.probe_directions;
+    let [split, history, guide, quarters, moving, bins, mixed] = stats.probe_directions;
     assert!(mixed <= history.min(guide));
     assert!(split <= 16 * probes && history + guide - mixed <= 64 * probes);
-    // One bin per traced base direction. Refined children can only
-    // reduce a group of up to four live jobs into the same bin.
-    assert!(bins > 0 && bins <= rays && rays - bins <= 3 * split && still + moving == bins);
+    // Dithering may merge neighbors across a fold. Area, unlike the
+    // number of non-empty bins, is invariant under this remapping.
+    assert!(bins > 0 && bins <= rays && moving <= bins);
+    assert_eq!(quarters, 4 * (rays - 3 * split));
     assert!(candidates >= adaptive && pixels > gaps);
     assert!(hits > 0 && parents <= hits && hits <= queries);
     assert!(queries <= reads && reads <= 2 * queries);

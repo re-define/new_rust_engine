@@ -5,6 +5,23 @@
 groupshared DirectionMoments momentTile[PROBE_RAYS];
 groupshared float3 totals[PROBE_RAYS];
 
+// Reduce the nine RGB moments and hit statistics in registers first.
+// Wave lanes need not be consecutive workgroup indices. Allocate a shared
+// slot per participating subgroup only, including partial subgroups.
+groupshared uint waveCount;
+DirectionMoments waveMoments(DirectionMoments s) {
+    s.dc=WaveActiveSum(s.dc);
+    s.x=WaveActiveSum(s.x);
+    s.y=WaveActiveSum(s.y);
+    s.z=WaveActiveSum(s.z);
+    s.xx=WaveActiveSum(s.xx);
+    s.yy=WaveActiveSum(s.yy);
+    s.xy=WaveActiveSum(s.xy);
+    s.yz=WaveActiveSum(s.yz);
+    s.zx=WaveActiveSum(s.zx);
+    return s;
+}
+
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
@@ -20,21 +37,24 @@ void cs_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float area=binArea(bin);
     float d=hitDistance(bin);
     float3 axis=screenLayout.baseDirection(lane);
-    momentTile[lane]=projectDirections(binValue(bin)*(1./PROBE_RAYS),axis);
-    totals[lane]=float3(area,d<RC_EXTENT?area/max(0.02,d):0,movingArea(bin));
+    if(lane==0)waveCount=0;
+    DirectionMoments local=waveMoments(projectDirections(binValue(bin)*(1./PROBE_RAYS),axis));
+    float3 stats=WaveActiveSum(float3(area,d<RC_EXTENT?area/max(0.02,d):0,movingArea(bin)));
     GroupMemoryBarrierWithGroupSync();
-    [unroll]for(uint step=PROBE_RAYS/2;step>0;step>>=1) {
-        if(lane<step) {
-            momentTile[lane]=addMoments(momentTile[lane],momentTile[lane+step]);
-            totals[lane]+=totals[lane+step];
-        }
-        GroupMemoryBarrierWithGroupSync();
+    if(WaveIsFirstLane()) {
+        uint slot;
+        InterlockedAdd(waveCount,1u,slot);
+        momentTile[slot]=local;
+        totals[slot]=stats;
     }
+    GroupMemoryBarrierWithGroupSync();
+    DirectionMoments m=momentTile[0];
+    [loop]for(uint j=1;j<waveCount;j++)m=addMoments(m,momentTile[j]);
     if(lane==0) {
         float3 a=totals[0];
+        [loop]for(uint k=1;k<waveCount;k++)a+=totals[k];
         probes[index].guide=float2(a.y/max(a.x,1.),a.z/PROBE_RAYS);
     }
-    DirectionMoments m=momentTile[0];
     float3 irradiance=m.diffuse(irradianceAxis(lane));
     ((IrradianceTile*)pc.scratch)[index].texel[lane]=packRadiance(irradiance);
 }

@@ -1,6 +1,8 @@
-// Composite children in stable texel order. Their area is measured in
-// parent solid angles. Cosine belongs to the later irradiance convolution.
-groupshared uint2 directionSamples[PROBE_RAYS*4];
+// Re-bin each traced ray at its actual direction. A single blue-noise
+// pair shifts the footprint coherently within the probe. Integer atomic
+// sums are order independent even when opposite sides of a fold collide.
+groupshared uint energyR[PROBE_RAYS],energyG[PROBE_RAYS],energyB[PROBE_RAYS];
+groupshared uint areas[PROBE_RAYS],motionArea[PROBE_RAYS],nearest[PROBE_RAYS];
 groupshared uint movingQuarters;
 
 [shader("compute")]
@@ -14,15 +16,38 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     if(p.depth<=0)return;
     DirectionTile* dst=directionTiles(pc.historyDst);
     if(lane==0)movingQuarters=0;
-    [unroll]for(uint j=0;j<4;j++)directionSamples[lane+j*PROBE_RAYS]=0;
+    energyR[lane]=0; energyG[lane]=0; energyB[lane]=0;
+    areas[lane]=0; motionArea[lane]=0; nearest[lane]=asuint(RC_EXTENT);
     GroupMemoryBarrierWithGroupSync();
+
     uint slot=p.firstRay+lane;
     uint3 job=decodeJob(((uint*)pc.work)[4+slot]);
-    uint child=job.z==0?0:job.z-1;
     uint2 hit=((uint2*)pc.rayLights)[slot];
-    directionSamples[job.y+PROBE_RAYS*child]=hit;
-    float2 ray=unpackPair(hit.y);
-    if(ray.y<0)InterlockedAdd(movingQuarters,uint(ray.x*4));
+    float2 info=unpackPair(hit.y);
+    uint frame=cam.screen_and_counts.w&7u;
+    uint2 tile=probeTile(cam,p,grid);
+    float2 phase=blueSample(pc.noise,tile,frame);
+    uint halfPeriod=(NOISE_FRAMES_PER_ROW*NOISE_FRAMES_PER_ROW-1u)/2u;
+    float2 dither=blueSample(pc.noise,tile,frame+halfPeriod);
+    uint dstBin=scatterBin(job.y,job.z,phase,dither);
+
+    float cap=10./lightingExposure(cam,pc.scratch,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
+    float3 rgb=unpackRadiance(hit.x)*info.x;
+    // Allow for all 64 lanes contributing to a single bin. Use the
+    // largest float below 2^26 to avoid overflowing the uint accumulator.
+    const float maxContribution=67108860.;
+    float peak=max(rgb.x,max(rgb.y,rgb.z));
+    uint3 energy=uint3(min(rgb*(maxContribution/max(peak,cap)),maxContribution));
+    InterlockedAdd(energyR[dstBin],energy.r);
+    InterlockedAdd(energyG[dstBin],energy.g);
+    InterlockedAdd(energyB[dstBin],energy.b);
+    uint quarters=uint(4.*info.x);
+    InterlockedAdd(areas[dstBin],quarters);
+    InterlockedMin(nearest[dstBin],asuint(abs(info.y)));
+    if(info.y<0) {
+        InterlockedAdd(motionArea[dstBin],quarters);
+        InterlockedAdd(movingQuarters,quarters);
+    }
     GroupMemoryBarrierWithGroupSync();
 
     uint64_t fb=viewFeedback(cam);
@@ -33,26 +58,15 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         dst[index].guide=uint4(flags,asuint(p.position));
         accumulateCounter(fb,FB_GI_DISOCCLUDED,uint(young));
     }
-
-    float3 sum=0;
-    float area=0,closest=RC_EXTENT,moving=0;
-    float cap=10./lightingExposure(cam,pc.scratch,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
-    [unroll]for(uint j=0;j<4;j++) {
-        uint2 sample=directionSamples[lane+j*PROBE_RAYS];
-        float2 info=unpackPair(sample.y);
-        if(info.x<=0)continue;
-        float3 rgb=unpackRadiance(sample.x)*info.x;
-        float peak=max(rgb.x,max(rgb.y,rgb.z));
-        sum+=rgb*(cap/max(peak,cap));
-        area+=info.x;
-        closest=min(closest,abs(info.y));
-        if(info.y<0)moving+=info.x;
-    }
+    float area=areas[lane]*0.25;
+    float moving=motionArea[lane]*0.25;
+    float3 sum=float3(energyR[lane],energyG[lane],energyB[lane])*(cap/maxContribution);
     bool active=area>0;
     accumulateCounter(fb,FB_GI_BIN_ACTIVE,uint(active));
     accumulateCounter(fb,FB_GI_BIN_MOVING,uint(moving>0));
-    accumulateCounter(fb,FB_GI_BIN_STILL,uint(active && moving==0));
-    dst[index].bins[lane]=encodeBin(sum/max(area,0.25),closest,area,moving);
+    DirectionBin bin=encodeBin(sum/max(area,0.25),asfloat(nearest[lane]),area,moving);
+    accumulateCounter(fb,FB_GI_BIN_QUARTERS,uint(4.*binArea(bin)));
+    dst[index].bins[lane]=bin;
 }
 
 // Stationary probes use a cross. Only a probe with moving hits gathers
@@ -70,8 +84,7 @@ struct ProbeTap {
 groupshared ProbeTap neighbors[12];
 
 ProbeTap matchProbe(GpuCamera cam,uint lane,Probe center,uint2 grid) {
-    int2 offset=int2(seedPixel(center,cam.screen_and_counts.x))-int2(probeJitter(cam.screen_and_counts.w));
-    int2 coord=(offset+int(PROBE_SPACING/2))/int(PROBE_SPACING);
+    int2 coord=int2(probeTile(cam,center,grid));
     int2 xy=coord+filterOffsets[lane];
     ProbeTap result=(ProbeTap)0;
     if(any(xy<0) || any(xy>=int2(grid)))return result;
@@ -110,9 +123,9 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
 
     DirectionBin center=src[index].bins[lane];
-    float3 axis=probeRay(lane,0,probePhase(cam,p,index,grid,pc.noise));
-    float depth=hitDistance(center);
-    float total=binArea(center)>0?1:0;
+    float3 axis=probeRay(lane,0,probePhase(cam,p,grid,pc.noise));
+    float depth=binArea(center)>0?hitDistance(center):-1;
+    float total=depth>=0?1:0;
     float3 sum=binValue(center)*total;
     [loop]for(uint j=0;j<count;j++) {
         ProbeTap neighbor=neighbors[j];
