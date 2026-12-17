@@ -214,7 +214,7 @@ CPU 对同一几何资源取多实例最大投影尺度。`ViewHints` 以 `BASE_
 
 ### 几何页如何安全换入
 
-1. [请求处理](../crates/engine-render-core/src/geometry_streaming/requests.rs) 合并反馈和预取。按优先级排队，缺少的祖先先申请。I/O 返回时检查资产代次，已被替换的资产不能借旧回调重新发布页面。
+1. [请求处理](../crates/engine-render-core/src/geometry_streaming/requests.rs) 合并反馈和预取。按优先级排队，缺少的祖先先申请。I/O 返回时检查资产代次，已被替换的资产不能借旧回调重新发布页面。 NDAG v12 根据目录里的文件偏移和压缩长度发出范围读取。读完对独立页解包并校验，再交回安装队列。压缩率只会改变磁盘工作量，GPU 页槽、父子引用和上传空间都按还原后的布局计算。
 2. [安装与淘汰](../crates/engine-render-core/src/geometry_streaming/install.rs) 先处理根页，再按优先级检查已解码的细节页。父页、空槽或上传预算暂时不可用时，保留仍有效的请求。物理槽满时，除了新页及其关联修改，还要为解除旧页引用预留空间。待安装页依赖的父页也受到保护。
 3. [PageWrites](../crates/engine-render-core/src/geometry_streaming/fixups.rs) 合并整页内容和零散的字段修改。同批上传的父页直接改上传副本，已驻留的父页只改对应标志字。复用物理槽会清掉指向旧内容的待写字段，避免两次传输写到同一范围。
 
@@ -222,7 +222,11 @@ CPU 对同一几何资源取多实例最大投影尺度。`ViewHints` 以 `BASE_
 
 ### 纹理和阴影各自的预算
 
-[虚拟纹理](../crates/engine-render-core/src/virtual_texture.rs)对小图及 LUT 有直接绑定路径。分瓦片资产使用颜色、法线和线性数据三个图集，根瓦片固定，缺页时页表回退。运行时生产的内容还要处理更新和失效。观察请求、已上传、命中、失败探测和 mip 偏置，不能只看图集总容量。
+[虚拟纹理](../crates/engine-render-core/src/virtual_texture.rs)对小图及 LUT 有直接绑定路径。较大的烘焙贴图分到颜色、法线和线性数据三个图集。VTEX v5 注册时只读文件头、目录和固定根块。若一块广告牌刚进视野，较粗的驻留祖先先给出完整颜色，屏幕反馈和预取同时争取更精细的页。反馈带有录制时的注册序号，旧纹理即使与新纹理共用槽号，也不能把请求转给新内容。
+
+[后台队列](../crates/engine-render-core/src/virtual_texture/reads.rs#L230) 把同一纹理真正相邻的需求合并为文件区间，分别限制存储字节、待解码和已解码的总大小、瓦片数。范围读取失败可重试两次，块本身损坏则在当前代次隔离。[上传阶段](../crates/engine-render-core/src/virtual_texture/upload.rs#L139) 核对代次、是否仍有需求、上传环和物理槽，完成写入后才把新映射给采样器。等待期间不为细页提前驱逐其他可见页。运行时生产的内容仍单独处理更新和失效。具体的预算和跟踪入口见[共用 IO 线程池](infrastructure.md)。
+
+判断瓶颈时先看 `VTEX IO` 的 `pending`、`ready` 和 `failed`。有请求但很少就绪时查 `TextureTile` 的读取与解码，已就绪却长期没有更新时查上传额度和图集槽。页已经到达而画面仍糊时，再查实际映射的 mip、渐入、采样偏置与纹理本身的颜色空间。
 
 [虚拟阴影](../crates/render-shadow/src/lib.rs)还需要决定物理深度页是否有效、哪些页要重画和投影队列是否有容量。过载时检查 `Shadow jobs` 的四类峰值、丢弃和重试。[阴影模式](../crates/engine-render-core/src/config.rs)选择 MegaGeometry 时，VSM 队列为零是预期结果。对照实验显式选 `--shadows vsm`。
 
