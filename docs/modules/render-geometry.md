@@ -1,54 +1,66 @@
-# render-geometry · 可见性缓冲、两阶段裁剪与光栅
+# render-geometry · 从相机能看到什么到像素属于哪块几何
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-geometry/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../crates/render-geometry/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [NDAG 专题](../ndag-culling.md) · [渲染总览](../rendering.md)
 
-## 输入与输出
+镜头从立柱背后向右移，上一帧被挡住的招牌应当露出来。如果完全相信上一帧的深度，它会晚出现。如果把所有物体都重新画一遍，又浪费了历史信息。这里先画最可能看见的部分，用这一帧的结果再判断那些暂时没画的物体。
 
-`add_visibility_systems` 注册的 `VisibilityStage` 系统接收相机、GPU Scene 表、历史层级深度和虚拟几何页地址。输出反向 Z 深度、可见性缓冲和供后续帧使用的层级深度。材质求值和阴影裁剪各有独立的后续阶段。
+最终交给 [材质系统](render-material.md) 的关键结果是 `Vis64`。它为每个像素保留胜出的深度和几何标识。此时可以回答“招牌的哪块表面挡住了墙”，颜色、法线纹理和光照要到后续阶段才求出。
 
-## 执行顺序
+## 先读清一轮需要哪些列表
 
-1. `GpuSceneDirtyScatterPass` 应用实例变动，初始化可见性和本帧工作计数。传统实例单独裁剪。`ClusterInstancesSeedPass` 读取[按类别和 Morton 键排序的索引](../../crates/engine-render-core/src/gpu_scene/instances.rs)，按子组、实例和部件测试，把根切分直接交给候选范围或启动遍历。
-2. [共享 BVH8](../../shaders/ndag.slang) 根据队列长度自适应展开一层或两层。缺少细节页时保留可用父级，只有实际通过可见性检测的簇发出 GPU 请求。深度分桶与前缀和产生不同光栅路径的间接参数。
-3. 第一次可见性绘制组合传统几何、簇和体素工作。硬件路径执行深度绘制，软件路径处理分派列表。中间 Hi-Z 从本帧已绘制结果建立，提供比上一帧更及时的遮挡依据。
-4. `GpuCullPass2_RecoverDisoccluded` 重查传统实例。`ClusterBvhRecover*` 重查延后的 NDAG 根和子树，`ClusterOcclusionPass2` 处理恢复的范围和延后单簇。最后建立完整 Hi-Z 链，材质分桶可以读取最终可见样本。
+[add_visibility_systems](../../crates/render-geometry/src/schedule.rs#L23) 在渲染系统图中登记实例补丁、清零、传统实例裁剪、簇遍历、遮挡、分桶、绘制和分层深度。[Phase](../../crates/render-geometry/src/lib.rs#L21) 将主轮和恢复轮的列表、间接参数、阶段位和名称绑定在一起。恢复轮用错列表时，屏幕上的深度可能正确，后续解析却指向另一块几何。
 
-## 细化与分区
+[实例补丁](../../crates/render-geometry/src/lib.rs#L122) 将 GPU Scene 的变化散写到实际槽。清零阶段准备可见性、计数、深度桶和反馈。普通网格与层级网格在这里开始分流。
 
-World 分别选择实体与静态表示页。主视图根据[烘焙误差](engine-assets.md#三角形与体素的切换误差)选择三角形或体素，阈值为 1.65 像素乘运行时误差系数。[几何页预取](engine-render-core.md#几何页预取)提前准备可能需要的页。风动树在远景仍能显示三角形。`Static blocks` 看提交行与表示选择，实际绘制量看 `Meshlet+Bricks`。普通网格的两阶段间接绘制使用[独立的批次表](engine-render-core.md#大批量传统网格的可见性)，不会生成虚假的几何页请求。
+- [普通网格](../../shaders/cull_frustum.slang#L68) 排除装配和有簇资源的实例，先用包围球做视锥测试。通过的实例再与上一轮历史深度比较。没有被挡住的写进对应绘制批次，被判遮挡的记录实例号，留给恢复轮。
+- [层级网格入口](../../shaders/cluster_instances.slang#L24) 解析网格或装配部件，判断当前视锥和历史是否可用。条件合适时把同组实例包成更大的范围做整体测试，随后处理单个实例。能在根层确定的直接进入候选，其余送入层级遍历。可能被旧深度挡住的根也有恢复记录。
 
-## 系统粒度
+[启用条件](../../crates/render-geometry/src/schedule.rs#L158) 同时检查设备 Mesh Shader 能力和实际实例数量。看不到簇工作时，先确认帧里确有走该路径的实例，再查剔除。不能把一个普通索引网格当作簇队列丢失的样本。
 
-`InstancePatches`、清零、实例裁剪和根种子各自声明输出。主视图和恢复阶段按 `Phase` 复用遍历、遮挡、前缀、软硬分发、硬件绘制、软件三角形和体素光栅逻辑。`HiZMid` 只依赖首轮深度，`HiZFinal` 依赖恢复结果。派发轮数按当前场景所需深度变化。双层组可以在一次 `ClusterBvhLevel*` 内消化两层。Hi-Z 仍逐层记录。空场景仍清理可见性及历史。修改层级上限时同步更新间接参数布局和着色器偏移。
+## 层级遍历怎样决定细到哪一级
 
-## 追踪一块消失的几何
+想象远看一棵树时，叶丛的整体轮廓已足够。走近后，合并细枝造成的轮廓偏差会放大到好几个像素。烘焙时记录的几何误差要结合实例缩放、投影和离相机的距离，才能判断当前近似是否合适。
 
-1. `InstanceCull` 处理传统实例，[ClusterSeed](../../shaders/cluster_instances.slang) 给簇路径准备根。模型从这一层就没进入列表时，先核对实体是否驻留、几何策略、参考原点、包围球和实例标记。
-2. [簇遍历](../../shaders/cluster_bvh.slang)按组处理误差和驻留。父级显示得太久时，分别查几何页是否已读、依赖是否安装、父子修补是否生效。页缺失时显示粗级可能让树冠轮廓变化。
-3. [簇遮挡](../../shaders/cluster_occlusion.slang)区分首轮和恢复轮。`Two-Pass Hi-Z` 的 `Pass1 Culled` 包含稍后恢复的对象。比较 `Pass2 Recovered`、相机切换和冻结镜头，避免把首轮延后数量当成最终丢失数量。
-4. 按 `Meshlet+Bricks` 区分硬件三角形、软件微三角形和体素砖。对象进入了绘制列表但着色异常时，继续查 Vis64 解码、材质桶和阴影路径。若强制完整三角形也缺失，回到源几何和包围体检查。
+1. [遍历录制](../../crates/render-geometry/src/culling.rs#L95) 按场景允许的层级组织间接派发。[工作分配](../../shaders/ndag.slang#L128) 看当前队列长度和展开预算，空闲通道充足时让一个工作组多展开一层。[遍历边界](../../shaders/ndag.slang#L141) 处理深浅不一的子树，提前遇到的叶子只消费一次。
+2. [节点测试](../../shaders/cluster_bvh.slang#L68) 在节点最大误差已足够小时停止继续寻找更细结果。其余节点还要通过视锥和启用的层级遮挡测试。对运动部件，历史测试需要能还原上一姿态。首次判定遮挡时保存受影响的子树，避免恢复时重复遍历全部兄弟节点。
+3. [蒙皮包围体](../../shaders/ndag.slang#L212) 把可能影响顶点的骨骼变换纳入边界，同时保留原始包围盒以覆盖无权重顶点。骨架超出掩码能可靠表示的范围时扩大检查范围。树冠或手臂只在某个姿态消失，应同时检查当前包围体和历史骨骼切片。
+4. 到达叶子后，先检查实际能读到的页。[保留流送叶子](../../shaders/ndag.slang#L178) 防止把仍需代替缺页子簇的父级整体跳过。[簇级测试](../../shaders/cluster_occlusion.slang#L72) 再逐簇判断误差、替代关系和遮挡。只有通过这条可见性路径后才会 [标记页使用并请求更细页](../../shaders/ndag.slang#L191)。另有 [CPU 预取](engine-render-core.md#几何页预取) 可以提前准备。
 
-提高内部尺寸会同时增加像素量和投影误差，可能触发更多几何细化。做消融时分别固定相机、页热度、阴影和人数，记录实际三角形与砖数。示例见[树木和聚合切换实验](../afterlight.md#切换连续性)。
+因此，屏幕误差说明“希望再细一些”，页驻留说明“能否安全画得更细”。World 切换原始表示和聚合表示还在更上游。观察树冠跳变时应分别记录三个环节。
 
-## 调用关系与源码
+## 三角形与体素砖怎样争同一个像素
 
-| 方向 | 工作区包 |
+[分发策略](../../shaders/cluster_occlusion.slang#L127) 按投影范围和材质选择路径。足够小、完全在近裁面前、无需透明裁剪的三角形簇可以交给计算着色器。穿过近裁面、带遮罩或较大的三角形交给硬件路径。这里的“软件光栅”仍在 GPU 执行，与 GI 是否使用硬件光追是两个独立选择。
+
+体素砖先估算屏幕覆盖，再选择硬件或计算路径。[深度桶前缀](../../shaders/brick_depth_prefix.slang) 将每桶计数转为列表起点，[重排](../../shaders/brick_depth_scatter.slang) 让靠近相机的工作优先。[计算光栅](../../shaders/brick_soft_rast.slang) 与 [硬件片元](../../shaders/brick_frag.slang) 从砖内占用求出实际命中。体素是几何数据的一种表示，硬件与计算是执行方式，两者不能互相代指。
+
+[传统三角形写入](../../shaders/geometry_vis.slang#L79) 和 [微三角形写入](../../shaders/cluster_soft_rast.slang#L160) 都把反向 Z 深度放在高位、标识放在低位，用原子最大值竞争同一个像素。较近的表面深度更大，深度与编号一起更新，避免一个线程留下深度、另一个线程留下编号。光栅结果中还需要保存能找到正确阶段和列表的信息。
+
+## 为什么要建两次 Hi-Z
+
+[深度金字塔](../../shaders/hiz_build.slang#L40) 从统一可见性缓冲提取深度，因此能同时看见硬件和计算光栅的贡献。粗层保留下层区域**最远**的深度。在反向 Z 中取最小值。若门框只挡住区域的一半，另一半露出背景，用最近深度会把整块都当成门框。用最远深度更保守，宁可进入下一步细查。
+
+- 中间金字塔来自本帧首轮。[普通实例复查](../../shaders/cull_frustum.slang#L43) 重新看延后的实例。[层级复查](../../shaders/cluster_bvh.slang#L47) 重测延后的根与子树，簇级候选也会再做遮挡测试。
+- 恢复轮保留首轮结果，将露出的招牌补进同一个可见性缓冲。[最终金字塔](../../crates/render-geometry/src/raster.rs#L219) 根据合并后的结果更新历史，写下对应相机信息。空视图可以只建一次，仍须保留这份跨帧输出。
+
+所以 `Pass1 Culled` 不能直接当作最终省掉的绘制量。还要结合恢复数量、列表容量与实际像素归属判断。
+
+## 工作区依赖
+
+| 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[schedule.rs](../../crates/render-geometry/src/schedule.rs) · [lib.rs](../../crates/render-geometry/src/lib.rs) · [culling.rs](../../crates/render-geometry/src/culling.rs) · [raster.rs](../../crates/render-geometry/src/raster.rs) · [push.rs](../../crates/render-geometry/src/push.rs)
+## 验证
 
-## 排查和验证
-
-快速转向时出现空洞，分别核对首次裁剪、恢复候选、页面请求和父级可用性。某一路径的分桶起始偏移与间接参数必须属于同一阶段。
-
-[详细流程与测量](../ndag-culling.md)给出了 `--dag-hiz`、`--dag-expand`、软硬件分流阈值和 Vis64 逐像素验证的用法。
-
-用巡游基准检查 `VisibilityGeometryPass1`、恢复阶段和最终 Hi-Z 的队列与耗时。`--dag-hiz all` 与 `--dag-hiz none` 只切换 NDAG 的遮挡检查。对比普通 Mesh、三角簇和体素时分别读取对应计数。
+[几何诊断开关](../../apps/citadel-studio/src/cli.rs#L405) 可以关闭 NDAG 的层级遮挡做对照。两次都保持相同相机路线、分辨率和场景，预留一致的流送预热过程。
 
 ```powershell
 cargo check --locked -p render-geometry
 cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-geometry.csv --gpu-overlap
+cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --dag-hiz all --gpu-profile target/geometry-hiz.csv
+cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --dag-hiz none --gpu-profile target/geometry-no-dag-hiz.csv
 ```
+
+后两条需要 Vulkan 和场景资产。关闭 NDAG 遮挡仍保留普通实例路径。若只有快速转向缺块，先追首轮延后与恢复队列。若静止也缺块，逐级核对实例槽、包围体、父子页修补、队列溢出和 Vis64 解码。若像素归属稳定但明暗跳动，继续查 [复现与定位](../lighting/validation.md)。
