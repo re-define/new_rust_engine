@@ -1,3 +1,14 @@
+void pageScoreContracts(uint* r) {
+    float score = visiblePageScore(0.25, 1.0, 64.0);
+    r[0] = score == 32.0 && visiblePageScore(1.0, 1.0, 64.0) > score;
+    // Same projected error, different depths. Prefer the closer fallback.
+    r[1] = visiblePageScore(1.0, 1.0, 16.0) < score;
+    // An inflated parent error cannot outrank its own projected diameter.
+    r[2] = visiblePageScore(1e30, 0.125, 64.0) == score &&
+           visiblePageScore(1e30, 0.0, 64.0) == 0.0 &&
+           visiblePageScore(0.0, 1.0, 64.0) == 0.0;
+}
+
 // A reverse-Z camera aimed at a foreground edge on a 16 by 8 grid.
 // The trace starts in pixel (1,4) at z=2 m, then moves right, 4 px/m.
 void depthContracts(uint* r,uint64_t scratch) {

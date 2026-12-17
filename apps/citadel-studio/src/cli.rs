@@ -28,7 +28,7 @@ pub(super) const HELP: &str =
     [--stream-report <csv>]               track changes in the view, adds CPU work
     [--gpu-memory-report <csv>] [--gpu-budget-mib <MiB>]  diagnostic only
     [--dag-hiz all|none|instance|node|cluster] [--dag-flat] [--dag-expand <0..32768>]
-    [--sw-triangle-px <0..28>] [--sw-brick-px <0..14>] [--raster-audit]
+    [--sw-triangle-px <0..64>] [--sw-brick-px <0..14>] [--raster-audit]
   --system-graphs <dir> [--graph-frame <n>]    World, render, GPU and RHI, default frame 12
   --shots <dir> [--at <0..1>]...                       warm up and save PNG stills
   --flicker-audit <dir>
@@ -586,7 +586,7 @@ mod tests {
             "--camera route.json --bake-dags",
             "--camera route.json --list-scenes",
             "--dag-flat",
-            "--benchmark 3 --sw-triangle-px 29",
+            "--benchmark 3 --sw-triangle-px 65",
             "--benchmark 3 --sw-brick-px NaN",
             "--benchmark 3 --dag-expand 32769",
             "--benchmark 3 --dag-hiz maybe",

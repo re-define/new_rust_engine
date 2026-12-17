@@ -210,9 +210,18 @@ impl Default for GeometryTuning {
         }
     }
 }
+// Pixel-center edge equations in cluster_soft_rast use signed 24.8
+// coordinates. Include one extra pixel for rounding and the last step.
+const _: () = {
+    let extent = (GeometryTuning::MAX_TRIANGLE_PX as i64 + 1) * 256;
+    assert!(2 * extent * extent <= i32::MAX as i64);
+};
+
 impl GeometryTuning {
     pub const MAX_EXPANSION_GROUPS: u32 = crate::layout::DAG_ROW_GROUPS;
-    pub const MAX_TRIANGLE_PX: f32 = 28.;
+    // The work estimate also limits long slivers. Allow dense 128-face
+    // clusters to use compute past the old, smaller meshlet footprint.
+    pub const MAX_TRIANGLE_PX: f32 = 64.;
     pub const MAX_BRICK_PX: f32 = 14.;
 
     pub(crate) fn bits(self) -> u32 {

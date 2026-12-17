@@ -119,7 +119,7 @@ pub struct GpuVoxelBrick {
     pub joint_idx: u32,
     /// Start index in `GpuVoxelCell[]` (ordered by set-bit rank `0..popcount-1`).
     pub cell_offset: u32,
-    /// Popcount of occupied cells (`1..=MAX_MESHLET_VERTS`).
+    /// Popcount of the 4 × 4 × 4 brick occupancy mask (`1..=64`).
     pub cell_count: u32,
     pub _pad0: u32,
     pub _pad1: u32,
@@ -2394,6 +2394,10 @@ mod tests {
     #[test]
     fn material_response_cannot_bias_cluster_selection() {
         use crate::{AssetRegistry, MaterialAsset};
+        fn bytes<T: bytemuck::Pod>(values: &[T]) -> &[u8] {
+            bytemuck::cast_slice(values)
+        }
+
         let mut mesh = primitives::uv_sphere(32, 24);
         let mut bake = |color, roughness, emissive, voxels| {
             let mat = MaterialAsset {
@@ -2411,13 +2415,24 @@ mod tests {
             assert_eq!(dull.meshlet_vertices, bright.meshlet_vertices);
             assert_eq!(dull.meshlet_triangles, bright.meshlet_triangles);
             assert_eq!(
-                bytemuck::cast_slice::<_, u8>(&dull.meshlets),
-                bytemuck::cast_slice::<_, u8>(&bright.meshlets)
+                bytes(&dull.generated_vertices),
+                bytes(&bright.generated_vertices)
             );
+            assert_eq!(bytes(&dull.meshlets), bytes(&bright.meshlets));
+            assert_eq!(bytes(&dull.groups), bytes(&bright.groups));
+            assert_eq!(bytes(&dull.bvh_nodes), bytes(&bright.bvh_nodes));
             assert_eq!(
-                bytemuck::cast_slice::<_, u8>(&dull.bvh_nodes),
-                bytemuck::cast_slice::<_, u8>(&bright.bvh_nodes)
+                bytemuck::bytes_of(&dull.cuts),
+                bytemuck::bytes_of(&bright.cuts)
             );
+            if voxels {
+                assert!(!dull.voxel_cells.is_empty());
+                assert_ne!(
+                    dull.voxel_cells[0].color_rough,
+                    bright.voxel_cells[0].color_rough
+                );
+                assert_ne!(dull.voxel_cells[0].emission, bright.voxel_cells[0].emission);
+            }
         }
     }
 

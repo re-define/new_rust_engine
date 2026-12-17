@@ -10,7 +10,7 @@ struct ClusterOccPush {
     uint64_t in_candidates_bda;     // 24
     uint64_t out_deferred_bda;      // 32
     uint64_t out_vis_tri_bda;       // 40 (HW mesh-shader triangle clusters)
-    uint64_t out_soft_tri_bda;      // 48 (Compute SW micro-triangle clusters <= 28 px exact extent!)
+    uint64_t out_soft_tri_bda;      // 48 (compute raster jobs)
     uint64_t out_vis_brick_bda;     // 56 (unsorted HW brick jobs, tagged with depth_bucket << 24)
     uint64_t out_soft_brick_bda;    // 64 (unsorted SW brick jobs, tagged with depth_bucket << 24)
     uint64_t hiz_bda;               // 72
@@ -120,10 +120,15 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
         uint n = WaveActiveCountBits(true);
         if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_CLUSTERS_RECOVERED],n);
     }
-    visibleClusterPage(cam,d.asset.runtime_asset_id,meshlet_idx,m,finer,error,false);
+    float centerDepth = -mul(cam.view,float4(bounds.xyz,1.0)).z;
+    float priority = 0.0;
+    if (finer) {
+        float scale = cameraFocalPixels(cam) / max(centerDepth,cam.cull_limits.w);
+        priority = visiblePageScore(m.cluster_error*d.lodScale,bounds.w,scale);
+    }
+    visibleClusterPage(cam,d.asset.runtime_asset_id,meshlet_idx,m,finer,priority,false);
     uint requested = WaveActiveCountBits(finer);
     if (WaveIsFirstLane() && requested > 0u) InterlockedAdd(args[CARGS_STAT_STREAM_REQUESTS],requested);
-    float3 world_c = bounds.xyz;
     uint eff_mat_idx = d.material;
     bool is_brick = (m.flags & MESHLET_FLAG_VOXEL_BRICKS)!=0u;
     bool is_tri = !is_brick;
@@ -172,8 +177,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     if (is_brick) {
         uint brick_count = m.vertex_count;
         float max_brick_px = min(cluster_max_px,brickDiameter * pixelsPerUnit);
-        float view_z = max(-mul(cam.view, float4(world_c, 1.0)).z, 0.5);
-        uint depth_bucket = depthToBucket(view_z);
+        uint depth_bucket = depthToBucket(max(centerDepth,0.5));
 
         uint* depth_buckets = (uint*)pc.depth_buckets_bda;
         uint sw_block = (pass_mode == 0u) ? 0u : (2u * DEPTH_BUCKET_COUNT);

@@ -644,6 +644,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     coverageContracts(r+256);
     mipContracts(r+263);
     displayContracts(r+269);
+    pageScoreContracts(r+278);
     r[384]=svtTileKey(0,0,0,0);
     r[385]=svtTileKey(18,0,32,0);
     r[386]=svtTileKey(124,1,0,63);

@@ -103,14 +103,17 @@ float2 projectedEdgeScales(GpuCamera cam, float3 center, float radius) {
     return saturate(cosines)*max(float2(z-radius,z+radius),nearZ);
 }
 
+float cameraFocalPixels(GpuCamera cam) {
+    return 0.5 * max(float(cam.screen_and_counts.y)*abs(cam.proj[1][1]),
+                     float(cam.screen_and_counts.x)*abs(cam.proj[0][0]));
+}
+
 // Projected pixels per local unit at the nearest and farthest extent. Both
 // adjacent cuts use the very same LOD transform, including attached parts.
 float2 cameraScale(GpuCamera cam, DagPart d, float4 sphere) {
     float3 center = mul(d.lod,float4(sphere.xyz,1.0)).xyz;
     float2 distances = projectedEdgeScales(cam,center,sphere.w*d.lodScale);
-    float focal = 0.5 * max(float(cam.screen_and_counts.y)*abs(cam.proj[1][1]),
-                            float(cam.screen_and_counts.x)*abs(cam.proj[0][0]));
-    return d.lodScale*focal / max(distances,1e-6);
+    return d.lodScale*cameraFocalPixels(cam) / max(distances,1e-6);
 }
 
 float cameraError(GpuCamera cam, DagPart d, float4 sphere, float error) {

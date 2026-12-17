@@ -307,6 +307,75 @@ fn ndag_fused_walk_and_temporal_culling_match_a_single_level_cut() -> Result<()>
 
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
+fn ndag_wide_meshlet_rasterizes_all_128_triangles_on_both_paths() -> Result<()> {
+    let (mut engine, scene, cel) = fixture()?;
+    let view = sky_view(&scene, &cel);
+
+    // Unroll the sphere's UV grid into a single, front-facing 8x8 patch.
+    // Its projected diameter is about 34 pixels. Every triangle covers a
+    // pixel, including the last seven-bit ID and the second vertex batch.
+    let mut grid = primitives::uv_sphere(8, 8);
+    grid.name = "wide-grid".into();
+    let vertical = Vec3::X.cross(DIRECTION.as_vec3());
+    for (pos, &[u, v]) in grid.positions.iter_mut().zip(&grid.uvs) {
+        *pos = ((u - 0.5) * Vec3::X + (v - 0.5) * vertical).to_array();
+    }
+    grid.normals.fill((-DIRECTION.as_vec3()).to_array());
+    grid.compute_bounds();
+    let mesh = engine.assets.insert_named("depth/grid", grid);
+    let material = engine
+        .assets
+        .insert_named("depth/grid-material", MaterialAsset::default());
+    let width = 23.5 * 12. * 2. * (0.5 * view.fov_y_rad).tan() / SIZE[1] as f32;
+    let id = engine.world.spawn(EntitySpawnDesc {
+        mesh: mesh.id,
+        material: material.id,
+        world_position: CENTER,
+        scale: Vec3::splat(width),
+        bounds_radius: width,
+        ..Default::default()
+    })?;
+    assert!(engine.world.insert_component(
+        id,
+        ClusterGeometryComponent {
+            mode: GeometryMode::ClusterLod,
+            ..Default::default()
+        }
+    ));
+    let mut frame = |limit| {
+        capture(
+            &mut engine,
+            &view,
+            cel.phase,
+            GeometryTuning {
+                software_triangle_px: limit,
+                raster_audit: true,
+                ..single_level()
+            },
+            8,
+            FrameInput::WARMUP,
+        )
+    };
+    let (hw, fixed) = frame(0.)?;
+    let (sw, compute) = frame(GeometryTuning::MAX_TRIANGLE_PX)?;
+    assert_eq!(fixed.raster_work[0], 0);
+    assert_eq!(compute.raster_work[0], 128);
+    let mut seen = [false; 128];
+    for (&a, &b) in hw.iter().zip(sw.iter()) {
+        let depth = |v: u64| f32::from_bits((v >> 32) as u32);
+        assert_eq!(depth(a) > 0., depth(b) > 0.);
+        if depth(a) > 0. {
+            assert!((depth(a) - depth(b)).abs() <= depth(a) * 1e-5);
+            assert_eq!(a & 127, b & 127);
+            seen[(b & 127) as usize] = true;
+        }
+    }
+    assert!(seen.into_iter().all(|hit| hit));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
 fn ndag_coverage_and_opaque_jobs_share_a_list_without_writing_depth_through_holes() -> Result<()> {
     let (mut engine, scene, cel) = fixture()?;
     let assets = engine.assets.clone();

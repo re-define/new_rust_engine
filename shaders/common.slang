@@ -798,9 +798,9 @@ struct GpuMeshlet {
     float3 box_extent;
     float parent_error;
     uint vertex_offset;        // tri: page-local VertexData offset | voxel: page-local GpuVoxelBrick offset
-    uint vertex_count;         // tri: 1..64 unique verts           | voxel: brick count (1..16)
+    uint vertex_count;         // tri: 1..DAG_MAX_VERTICES         | voxel: brick count (1..16)
     uint triangle_offset;      // tri: page-local triangles offset  | voxel: page-local base cell offset
-    uint triangle_count;       // tri: 1..DAG_MAX_TRIANGLES             | voxel: occupied cell count
+    uint triangle_count;       // tri: 1..DAG_MAX_TRIANGLES        | voxel: occupied cell count
     uint group_idx;
     uint flags;                // low 16b: MESHLET_FLAG_*, high 16b: child_resource_page_idx (`0xFFFF` = none)
     uint bone_influence_offset;// Offset into page-local `bone_influences[]` (`(bone_idx << 8) | weight_u8`)
@@ -954,10 +954,19 @@ uint svtTileKey(uint id,uint mip,uint x,uint y) {
     return ((id<<SVT_SLOT_SHIFT) | (mip<<SVT_MIP_SHIFT) | (y<<SVT_COORD_BITS) | x)+1u;
 }
 
-void emitGeomPageRequest(GpuCamera cam, uint asset, uint page, float error, bool shadow) {
+// Rank an already visible fallback at its own depth. A shared LOD sphere
+// can cross the near plane and saturate the integer queue for an entire
+// district. Bound the local benefit by this cluster's diameter and use
+// the geometric mean of that projected benefit and pixels per world unit.
+// This score must never be used to accept or reject a cut.
+float visiblePageScore(float worldError, float radius, float pixelsPerUnit) {
+    return pixelsPerUnit * sqrt(max(0.0, min(worldError, 2.0 * radius)));
+}
+
+void emitGeomPageRequest(GpuCamera cam, uint asset, uint page, float score, bool shadow) {
     if (cam.geom_feedback_bda == 0 || page == CHILD_PAGE_NONE || (shadow && cam.shadow_streaming == 0u)) return;
     uint key = ((asset << 16u) | page) + 1u;
-    uint priority = uint(clamp(error * 64.0, 1.0, 32700.0)) + (shadow ? 0u : 32768u);
+    uint priority = uint(clamp(score * 64.0, 1.0, 32700.0)) + (shadow ? 0u : 32768u);
     requestPage(cam.geom_feedback_bda, cam.feedback_mask, key, priority, false);
 }
 

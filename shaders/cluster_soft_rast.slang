@@ -87,16 +87,16 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
         if ((sBehind[i0] | sBehind[i1] | sBehind[i2]) != 0u) continue;
 
         int2 v0 = sSubPx[i0], v1 = sSubPx[i1], v2 = sSubPx[i2];
-        // Tight pixel bounding box clamped to screen (`cluster_occlusion.slang` mathematically guarantees <= 28 px!)
+        // Intersect the pixel-center bounding box with the viewport.
         int min_x = max((min(v0.x, min(v1.x, v2.x)) + 127) >> 8, 0);
         int max_x = min((max(v0.x, max(v1.x, v2.x)) - 128) >> 8, int(scr_w) - 1);
         int min_y = max((min(v0.y, min(v1.y, v2.y)) + 127) >> 8, 0);
         int max_y = min((max(v0.y, max(v1.y, v2.y)) - 128) >> 8, int(scr_h) - 1);
         if (min_x > max_x || min_y > max_y) continue;
 
-        // The longest possible edge is below 29 pixels, including rounding.
-        // 2*(29*256)^2 fits in i32. Use differences only, independent of
-        // viewport origin. Keep all 16 fractional bits for depth interpolation.
+        // GeometryTuning bounds each projected component and checks the
+        // i32 cross product at compile time. Use differences only so the
+        // viewport origin does not enter the product. Keep all 16 fractional bits.
         int2 a = v1-v0, b = v2-v0;
         int area = a.x*b.y-a.y*b.x;
         if (area==0) continue;

@@ -309,10 +309,10 @@ impl GeometryStreamingSystem {
         frame.buffer(self.stream_pool_buf.handle, site, false)
     }
 
-    // A half-pixel geometric tolerance before feedback pressure. Keep
+    // Geometric tolerance in screen pixels before feedback pressure. Keep
     // prefetch and the primary view on the same scale when cuts have no
     // material-dependent bias.
-    pub const BASE_ERROR_PX: f32 = 0.5;
+    pub const BASE_ERROR_PX: f32 = 0.375;
     // GPU requests always carry at least one unit of error priority.
     // CPU hints may fill free slots but must yield to either GPU view.
     const PREFETCH_PRIORITY: u16 = 0;
