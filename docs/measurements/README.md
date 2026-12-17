@@ -10,7 +10,7 @@
 | [光照工作量](lighting-counters.csv) | 相同巡游中各级探针、追踪、世界缓存、实际遮挡工作量，按计数器口径读取 |
 | [光照 GPU 区间](lighting-gpu.csv) | 独立带时间戳运行，区分队列、出现帧数和各阶段耗时 |
 | [地面霓虹反射](lighting-neon.csv) | 固定机位的蓝通道均值、像素时间标准差和超过阈值的反向跳变次数 |
-| [模块重构吞吐](module-throughput.csv) | [模块边界](../module-boundaries.md)中的结构前后对照，按模式与轮次交错 |
+| [模块重构吞吐](module-throughput.csv) | [原测量条件](https://github.com/re-define/new_rust_engine/blob/20be70851e8a8191fdd21369aaf960fa1d588fc1/docs/module-boundaries.md#6-如何复核本次改动)下的结构前后对照，按模式与轮次交错 |
 | [模块重构图像](module-images.csv) | 改变光照算法前的图像误差与同版本重复运行波动 |
 | [模块重构 GPU 分项](module-lighting-gpu.csv) | 相同着色器下各光照任务的计时和队列 |
 | [光照开关基线](module-lighting-modes.csv) | 模块调整时的缓存、射线和整帧耗时。空白表示未执行或没有该计数 |
