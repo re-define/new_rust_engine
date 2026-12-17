@@ -168,6 +168,7 @@ const RAYS: &[Kernel] = &[
     entry("fog_rt", "fog_rt", "cs_inject"),
     cs("ray_shadow"),
     entry("gi_rt", "gi_rt", "cs_trace"),
+    entry("gi_fixed_rt", "gi_fixed_rt", "cs_trace"),
     cs("ray_skin"),
     cs("reflections_rt"),
     entry("restir_reflections_rt", "reflections_rt", "cs_resampled")

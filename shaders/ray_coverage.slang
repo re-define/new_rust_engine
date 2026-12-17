@@ -82,6 +82,9 @@ float pixelCone(GpuCamera cam) {
     return 2.0/max(abs(cam.proj[1][1])*float(cam.screen_and_counts.y),1e-5);
 }
 bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 dir,float distance,float tMin=0.003) {
+#ifdef FIXED_OPAQUE_SURFACES
+    return occluded(tlas,origin,dir,distance,tMin);
+#else
     if(table==0) return occluded(tlas,origin,dir,distance,tMin);
     RayDesc ray={origin,tMin,dir,max(tMin,distance)};
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
@@ -92,4 +95,5 @@ bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 d
             q.CandidateObjectToWorld3x4(),dir,q.CandidateTriangleRayT()*pixelCone(cam))) q.CommitNonOpaqueTriangleHit();
     }
     return q.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
+#endif
 }

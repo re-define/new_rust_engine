@@ -417,6 +417,8 @@ impl RenderSystemGraph {
                         )?;
                     }
                     frame.transfer.stats.ray_wind = scene.rays.wind_stats;
+                    frame.transfer.stats.fixed_opaque_surfaces =
+                        scene.rays.surface() != 0 && scene.rays.fixed_opaque_surfaces();
                 }
                 BindTargets => {
                     frame.cmd_pools.reset_frame_slot(slot)?;

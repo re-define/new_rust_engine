@@ -235,6 +235,7 @@ pub(super) fn run_benchmark(
     let mut page_sums = [0u64; 8];
     let mut sum_mat_pixels = 0u64;
     let mut raster_work = [0u64; 14];
+    let mut fixed_opaque_frames = 0u32;
     let (mut peak_tiles, mut peak_ready) = (0u32, 0u64);
     let mut sum_bin_pixels = [0u64; engine_render_core::layout::MATERIAL_BIN_COUNT];
     // Feed the same render result to all consumers. With one outstanding
@@ -401,6 +402,7 @@ pub(super) fn run_benchmark(
         overflow_frames += u32::from(gs.shadow_retried);
         sum_mat_pixels += gs.material_pixels_binned as u64;
         if geometry.raster_audit {
+            fixed_opaque_frames += u32::from(gs.fixed_opaque_surfaces);
             for (sum, count) in raster_work.iter_mut().zip(gs.raster_work) {
                 *sum += u64::from(count);
             }
@@ -636,7 +638,7 @@ pub(super) fn run_benchmark(
             "Raster audit per frame (instrumented)   SW triangles={tris:.0} box_samples={boxes:.0} covered={sw:.0} lost={sw_lost:.0} | HW masked={mask:.0} clipped={cut:.0} covered={hw:.0} lost={hw_lost:.0}"
         );
         println!(
-            "Material audit per frame   uniform_tint={base:.0} interpreted={pixels:.0} graph_ops={ops:.0} graph_maps={maps:.0} active_waves={waves:.0} distinct_programs/wave={:.2}",
+            "Material audit per frame   uniform_tint={base:.0} interpreted={pixels:.0} graph_ops={ops:.0} graph_maps={maps:.0} active_waves={waves:.0} distinct_programs/wave={:.2} fixed_opaque_tlas_frames={fixed_opaque_frames}",
             if waves > 0. { programs / waves } else { 0. }
         );
     }

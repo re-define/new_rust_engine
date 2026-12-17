@@ -20,6 +20,11 @@ bool matchesRayMaterial(uint64_t table,RayHit hit,uint rasterSlot) {
 bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float minimum, float extent,float coneAngle,out RayHit hit) {
     hit = (RayHit)0;
     RayDesc ray = {origin,minimum,dir,extent};
+#ifdef FIXED_OPAQUE_SURFACES
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(rayScene(tlas),0,RAY_SURFACE,ray);
+    while(q.Proceed()) {}
+#else
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SURFACE,ray);
     while(q.Proceed()){
@@ -27,6 +32,7 @@ bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origi
             q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
             q.CandidateObjectToWorld3x4(),dir,max(0.002,q.CandidateTriangleRayT()*coneAngle))) q.CommitNonOpaqueTriangleHit();
     }
+#endif
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     hit.t = q.CommittedRayT();
     hit.diameter=max(0.002,hit.t*coneAngle);
@@ -81,6 +87,9 @@ bool hitSurfaceMotion(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float
     float3 e2 = mul(hit.objectToWorld,pos[2]-pos[0]);
     float2 du = uv[1]-uv[0], dv = uv[2]-uv[0];
     GpuMaterial m = ((GpuMaterial*)cam.cull_materials_bda)[row.material];
+#ifdef FIXED_OPAQUE_SURFACES
+    m.program = 0;
+#endif
     s = baseSurface(m,row.material,unpackColorU8x4(row.tint));
     s.p = p;
     s.ng = unitOr(cross(e1,e2),-dir);

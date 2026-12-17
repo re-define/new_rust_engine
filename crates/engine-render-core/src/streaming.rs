@@ -71,6 +71,8 @@ pub struct GpuStreamStats {
     pub static_blocks: StaticBlockStats,
     /// Unique deformed plant poses, their triangle count, placements and cold builds.
     pub ray_wind: [u32; 4],
+    /// Every surface in this frame's hardware TLAS is opaque and uses a fixed program.
+    pub fixed_opaque_surfaces: bool,
     /// Resident, selected and rejected by the visible-light budget.
     pub lights: [u32; 3],
     /// Source of GPU feedback counters. CPU pool occupancy is current.

@@ -353,10 +353,12 @@ impl RenderSystem for Gi12 {
                 };
                 (
                     label,
-                    if ray_query {
-                        pipes.gi_rt
-                    } else {
+                    if !ray_query {
                         pipes.gi_trace
+                    } else if scene.rays.fixed_opaque_surfaces() {
+                        pipes.gi_fixed_rt
+                    } else {
+                        pipes.gi_rt
                     },
                     DispatchSize::indirect(queue),
                 )

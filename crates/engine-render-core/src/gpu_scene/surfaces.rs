@@ -18,6 +18,7 @@ fn active(keys: [TextureKey; 7]) -> impl Iterator<Item = TextureKey> {
 struct Entry {
     slot: u32,
     cutout: bool,
+    interpreted: bool,
     transmissive: bool,
     textures: [TextureKey; 7],
     touched: u64,
@@ -41,6 +42,7 @@ impl SurfacePool {
             .map_or_else(Default::default, |e| crate::ray_scene::RayMaterial {
                 slot: e.slot,
                 cutout: e.cutout,
+                interpreted: e.interpreted,
             })
     }
     fn touch(&mut self, key: MaterialKey) -> Option<u32> {
@@ -63,6 +65,7 @@ impl SurfacePool {
             Entry {
                 slot,
                 cutout: false,
+                interpreted: false,
                 transmissive: false,
                 touched: self.epoch,
                 textures: EMPTY,
@@ -247,6 +250,7 @@ impl GpuSceneCache {
         encoded.revision = self.surfaces.revision;
         let entry = self.surfaces.entries.get_mut(&key).unwrap();
         entry.cutout = m.alpha_cutoff > 0.;
+        entry.interpreted = encoded.program != 0;
         entry.transmissive = m.shading == engine_assets::ShadingModel::Pbr
             && m.layers.transmission > 0.
             && m.layers.subsurface == 0.;

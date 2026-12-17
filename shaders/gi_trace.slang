@@ -64,8 +64,8 @@ GatherRay loadRay(GpuCamera cam,uint index,bool continuation) {
 float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,out float hitDepth) {
     source=FB_GI_ENVIRONMENT;
     hitDepth=RC_EXTENT;
-    Surface target;
-    float3 direct;
+    Surface target=(Surface)0;
+    float3 direct=0;
     float3 origin=ray.origin;
     float3 dir=ray.direction;
     uint64_t feedback=viewFeedback(cam);

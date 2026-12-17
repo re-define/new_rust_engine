@@ -40,6 +40,9 @@ pub struct RayScene {
     demand: crate::config::RayDemand,
     pub bindings: u64,
     pub cutouts: u64,
+    // From the actual TLAS rows, including non-casters. Shadow cutouts
+    // alone cannot decide whether a surface query needs alpha testing.
+    fixed_opaque: bool,
     reads: Vec<vk::Buffer>,
     selected_wind: HashSet<(AssetId, u32)>,
     pub(crate) wind_stats: [u32; 4],
@@ -70,6 +73,7 @@ fn detach<T>(
 pub(crate) struct RayMaterial {
     pub slot: u32,
     pub cutout: bool,
+    pub interpreted: bool,
 }
 
 pub(crate) struct RayInput<'a> {
@@ -86,6 +90,9 @@ impl RayScene {
     pub fn local(&self) -> u64 {
         if self.demand.local { self.tlas } else { 0 }
     }
+    pub fn fixed_opaque_surfaces(&self) -> bool {
+        self.fixed_opaque
+    }
     pub fn surface(&self) -> u64 {
         if self.demand.surface { self.tlas } else { 0 }
     }
@@ -98,6 +105,7 @@ impl RayScene {
         }
         self.bindings = 0;
         self.cutouts = 0;
+        self.fixed_opaque = false;
         self.tlas = 0;
     }
     /// Consumers that reconstruct a surface, unlike any-hit shadow queries,
@@ -496,6 +504,7 @@ impl RayScene {
         }
         let (address, buffer) = instances.upload(d, &mut slot.bindings)?;
         self.bindings = address;
+        self.fixed_opaque = instances.fixed_opaque;
         self.cutouts = if instances.needs_coverage { address } else { 0 };
         self.reads.push(buffer);
         for (_, batch) in &self.resident {

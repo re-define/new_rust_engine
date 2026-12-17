@@ -137,6 +137,7 @@ pub(super) struct Instances {
     motion: Vec<u32>,
     deltas: Vec<[f32; 12]>,
     pub(super) needs_coverage: bool,
+    pub(super) fixed_opaque: bool,
 }
 impl Instances {
     pub(super) fn new(n: usize) -> Self {
@@ -148,6 +149,7 @@ impl Instances {
             motion: Vec::new(),
             deltas: Vec::new(),
             needs_coverage: false,
+            fixed_opaque: true,
         }
     }
     pub(super) fn emit_animated(
@@ -171,6 +173,7 @@ impl Instances {
         let index = self.tlas.len() as u32;
         let mask = 2 | u32::from(surface.casts);
         self.needs_coverage |= surface.material.cutout && surface.casts;
+        self.fixed_opaque &= !surface.material.cutout && !surface.material.interpreted;
         self.tlas.push(RayInstance {
             transform: transform(model),
             id_and_mask: index | (mask << 24),
@@ -235,6 +238,7 @@ mod tests {
             material: RayMaterial {
                 slot: 5,
                 cutout: false,
+                interpreted: false,
             },
             casts: true,
             tint: 0,
@@ -257,6 +261,32 @@ mod tests {
         assert!(actual.abs_diff_eq(expected, 1e-6));
     }
     #[test]
+    fn common_hit_variant_requires_every_surface_even_non_casters_to_be_fixed_and_opaque() {
+        let b = Blas {
+            address: 42,
+            data: 27,
+        };
+        for (cutout, interpreted) in [(true, false), (false, true), (false, false)] {
+            let mut instances = Instances::new(2);
+            let mut surface = Surface {
+                material: RayMaterial::default(),
+                tint: u32::MAX,
+                casts: false,
+            };
+            instances.emit(Mat4::IDENTITY, b, surface);
+            assert!(instances.fixed_opaque);
+            surface.material = RayMaterial {
+                slot: 2,
+                cutout,
+                interpreted,
+            };
+            instances.emit(Mat4::IDENTITY, b, surface);
+            assert_eq!(instances.fixed_opaque, !cutout && !interpreted);
+            assert!(!instances.needs_coverage);
+        }
+    }
+
+    #[test]
     fn shared_geometry_can_be_visible_without_casting_and_have_distinct_materials() {
         let mut instances = Instances::new(2);
         let b = Blas {
@@ -271,6 +301,7 @@ mod tests {
                     material: RayMaterial {
                         slot: material,
                         cutout: material == 1,
+                        interpreted: false,
                     },
                     tint: u32::MAX,
                     casts: material == 1,

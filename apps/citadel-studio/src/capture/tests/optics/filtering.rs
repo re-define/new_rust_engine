@@ -207,3 +207,81 @@ fn hot_material_edits_match_interpreted_pixels_and_release_the_program() -> Resu
     assert!(r[0] > g[0] + 8. && g[1] > r[1] + 8.);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn offscreen_non_casters_select_the_required_probe_material_path() -> Result<()> {
+    use engine_assets::{
+        MaterialGraph,
+        material_graph::{Input, Node},
+    };
+    use engine_render_core::{RadianceMode, SecondaryRays};
+    let (mut e, cam, phase) = fixture(RenderOptions {
+        rays: SecondaryRays::Hardware,
+        indirect: IndirectMode::Gi12,
+        radiance_cache: RadianceMode::Off,
+        reflections: SurfaceMode::Off,
+        ..Default::default()
+    })?;
+    let assets = e.assets.clone();
+    let matte = assets.insert_named(
+        "filter/receiver",
+        MaterialAsset {
+            base_color: [0.6, 0.6, 0.6, 1.],
+            roughness: 0.95,
+            metallic: 0.,
+            ..Default::default()
+        },
+    );
+    let emitter = assets.insert_named("filter/emitter", MaterialAsset::default());
+    panel(&mut e, &cam, matte.id, 3., 10.)?;
+    panel(&mut e, &cam, emitter.id, -2., 45.)?;
+
+    let sample = |e: &mut EngineRuntime, m, fixed| -> Result<[f32; 3]> {
+        assets.insert_with_id(emitter.id, m);
+        for _ in 0..32 {
+            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
+        }
+        let frame = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
+        assert_eq!(frame.metrics.gpu_stream.fixed_opaque_surfaces, fixed);
+        Ok(center_mean(&frame.rgba8.unwrap(), 20))
+    };
+    let red = MaterialAsset {
+        base_color: [0.01, 0.01, 0.01, 1.],
+        emissive: [6., 0., 0.],
+        ..Default::default()
+    };
+    let fixed = sample(&mut e, red.clone(), true)?;
+    let program = MaterialGraph {
+        nodes: vec![Node::Input(Input::Parameter)],
+        emission: Some(0),
+        ..Default::default()
+    }
+    .compile()?;
+    let interpreted = sample(
+        &mut e,
+        MaterialAsset {
+            emissive: [0.; 3],
+            parameter: [6., 0., 0., 1.],
+            program: Some(program),
+            ..red.clone()
+        },
+        false,
+    )?;
+    let cutout = sample(
+        &mut e,
+        MaterialAsset {
+            base_color: [0.01, 0.01, 0.01, 0.],
+            alpha_cutoff: 0.5,
+            ..red.clone()
+        },
+        false,
+    )?;
+    let rebound = sample(&mut e, red, true)?;
+    println!(
+        "Hidden panel fixed {fixed:?}, interpreted {interpreted:?}, cutout {cutout:?}, rebound {rebound:?}"
+    );
+    assert!((fixed[0] - interpreted[0]).abs() < 8. && (fixed[0] - rebound[0]).abs() < 8.);
+    assert!(fixed[0] > cutout[0] + 15.);
+    Ok(())
+}
