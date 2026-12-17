@@ -10,7 +10,10 @@ use engine_rhi_vulkan::{
         RasterSource::{Mesh, Vertex},
     },
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 type Program = (&'static str, &'static [u8]);
 
@@ -23,20 +26,23 @@ fn compile_programs(
     programs: &[Program],
 ) -> Result<(Vec<PipelinePool>, Vec<vk::Pipeline>)> {
     let mut order: Vec<_> = (0..programs.len()).collect();
-    // Large ray and terrain programs dominate cold startup. Interleave
-    // by size so a contiguous chunk can't put them all on one worker.
+    // Start the largest programs together. Size is only a hint: driver
+    // compilation times vary even for similarly sized shaders. Let each
+    // free worker claim the next program instead of waiting for a lane.
     order.sort_unstable_by_key(|&i| std::cmp::Reverse(programs[i].1.len()));
-    let lanes: Vec<_> = (0..workers.total_slots().min(order.len())).collect();
-    let groups = workers.try_map_chunks(&lanes, |chunk, _| -> Result<_> {
+    let (first, pending) = order.split_at(workers.total_slots().min(order.len()));
+    let next = AtomicUsize::new(0);
+    let groups = workers.try_map_chunks(first, |initial, _| -> Result<_> {
         let mut pool = PipelinePool::new(device.clone(), layout);
         let mut handles = Vec::new();
-        for &lane in chunk {
-            for &i in order.iter().skip(lane).step_by(lanes.len()) {
-                let (name, code) = programs[i];
-                let _span = device.trace.startup().span("ComputePipeline", name);
-                let handle = pool.compute(code).with_context(|| name)?;
-                handles.push((i, handle));
-            }
+        // No data is published through the counter. The join below owns
+        // the synchronization and restores declaration order by index.
+        let more = std::iter::from_fn(|| pending.get(next.fetch_add(1, Ordering::Relaxed)));
+        for &i in initial.iter().chain(more) {
+            let (name, code) = programs[i];
+            let _span = device.trace.startup().span("ComputePipeline", name);
+            let handle = pool.compute(code).with_context(|| name)?;
+            handles.push((i, handle));
         }
         Ok((pool, handles))
     })?;
