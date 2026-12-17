@@ -84,12 +84,14 @@ pub fn bind_wet_tiles(
 
 `Inherit` 沿用基础槽，`Clear` 去掉绑定，`Bind` 显式换图。[在原 ID 下替换](../crates/engine-assets/src/registry.rs#L127)会让所有共享者观察到修订。若只想改变几块砖，让它们引用另一套 ID。[表面池](../crates/engine-render-core/src/gpu_scene/surfaces.rs#L29)保留正在使用的槽，并跟踪旧纹理引用何时可以释放。绑定表满和纹理细页暂未驻留是两种故障，后者仍可从祖先页采样。
 
+[执行桶](modules/render-material.md)和着色模型有不同的职责。六种模型里常用 PBR 和扩展 PBR 分开派发，仍输出同一个模型。判断硬件光追能否使用专用求值时还要检查离屏绑定。[三模块对照](geometry-material-texture.md)以细格栅说明为什么轮廓、采样足迹和发光材质需要一起诊断。
+
 ## 三类页分别跟踪什么
 
 | 资源 | 谁发请求 | 细节没准备好时 | 何时需要重做 |
 | --- | --- | --- | --- |
-| [几何 DAG](../crates/engine-render-core/src/geometry_streaming.rs) | 主视图和阴影视图共用几何页池 | 由已驻留父级保持完整覆盖 | 细页和父依赖齐备后发布映射 |
-| [虚拟纹理](../crates/engine-render-core/src/virtual_texture.rs) | 着色器按纹理、层级、瓦片反馈 | 查已驻留的较粗层 | 物理图集安装新页或绑定更新 |
+| [几何 DAG](../crates/engine-render-core/src/geometry_streaming.rs) | 主视图和阴影视图共用几何页池 | 由已驻留父级保持完整覆盖 | 按 NDAG 目录独立解码，细页与父依赖齐备后发布 |
+| [虚拟纹理](../crates/engine-render-core/src/virtual_texture.rs) | 着色器按纹理、层级、瓦片反馈 | 查已驻留的较粗层 | 后台按 VTEX 目录读块、核对代次，上传后更新映射 |
 | [虚拟阴影图](modules/render-shadow.md) | 接收面请求光空间深度 | 边界混合并按可用性回退远图 | 光投影改变、受影响的投射体变化或缺页 |
 
 前两者复用[预算、反馈与淘汰工具](../crates/engine-render-core/src/paging.rs)，保留各自的依赖和回收条件。阴影深度由 GPU 重新生成。移动屋檐可以让阴影页失效，即使网格和所有贴图都仍驻留。世界分区还独立控制哪些实例存在、哪些表示可用，详见[流式加载](streaming.md)。
@@ -153,4 +155,4 @@ Import-Csv target/measurements/isolated.csv |
 
 ## 定位闪烁
 
-整栋楼或整片树一起变，先查[区块和表示](streaming.md)。轮廓断裂查深度恢复与几何页。轮廓稳定而材质变，查纹理层、法线和运动。只在影子里出现异常，再看[重试和最终丢弃](modules/render-shadow.md)。若只剩亮线或底色在抖，按[复现与定位](lighting/validation.md)逐项隔离选灯、反弹、反射、历史与曝光。
+整栋楼或整片树一起变，先查[区块和表示](streaming.md)。轮廓断裂查深度恢复与几何页。轮廓稳定而材质变，查纹理层、法线和运动。只在影子里出现异常，再看[重试和最终丢弃](modules/render-shadow.md)。对 `--flicker-audit` 的峰值三帧检查 `geometry` 和 `view_depth_m`，先排除格栅和灯芯这样的交替命中。若只剩亮线或底色在抖，按[复现与定位](lighting/validation.md)逐项隔离选灯、反弹、反射、历史与曝光。
