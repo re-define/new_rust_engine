@@ -4,32 +4,11 @@ Rust 2024 与 Vulkan 1.3 实时引擎，包含 23 个工作区包。入口是 [C
 
 ![潮汐港街景，Vulkan 离屏实拍](captures/afterlight/market.png)
 
-[运行与指标](docs/afterlight.md) · [制作资产](assets/README.md) · [场景源码](scenes/afterlight/) · [光照手册](docs/lighting/README.md) · [架构](docs/architecture.md) · [全部模块](docs/modules.md)
+[文档入口](docs/README.md) · [一帧的生命周期](docs/architecture.md) · [按包查手册](docs/modules.md) · [光照原理](docs/lighting/README.md) · [模块边界](docs/module-boundaries.md) · [开发与验证](CONTRIBUTING.md)
 
 | 夜间屋顶 | 汐见食堂 | 水上花园 |
 | --- | --- | --- |
 | ![龙形天线](captures/afterlight/longmen.png) | ![餐厅吧台](captures/afterlight/shio.png) | ![金鲤与亭子](captures/afterlight/garden.png) |
-
-## 从哪里读起
-
-| 目标 | 入口 |
-| --- | --- |
-| 搞清场景、World ECS、渲染 ECS 和 RHI 如何协作 | [架构与一帧的生命周期](docs/architecture.md) |
-| 从零学习角色动作和碰撞 | [动画基础与手算](docs/animation-basics.md) · [物理基础与实验](docs/physics-basics.md) |
-| 跟着虚幻源码理解角色如何跑动、落地和受击 | [AnimBP、UAF 和动作匹配](docs/unreal-animation.md) · [Chaos 与骨骼物理](docs/unreal-physics.md) |
-| 追踪本引擎的角色和世界数据 | [动画运行时](docs/animation-runtime.md) · [物理与查询](docs/physics.md) · [流式加载](docs/streaming.md) · [内存分布](docs/memory-layout.md) |
-| 定位 GPU 分配、回收和预算告警 | [GPU 内存与逐帧报告](docs/gpu-memory.md) · [后续基础设施](docs/infrastructure.md) |
-| 角色落地和受击何时进入动画，查询延迟多大 | [动画和物理同步](docs/animation-physics-sync.md) · [平台](docs/animation-physics-sync.md#实验平台从脚下移开)和[受击](docs/animation-physics-sync.md#实验持续接触会不会重复触发受击)实验 · [虚幻源码对照](docs/animation-physics-sync.md#虚幻引擎如何处理同一个问题) |
-| 看哪些模块还相互依赖，核对清理前后的实际帧图 | [依赖、扩展与验证](docs/module-boundaries.md) |
-| 从一块地砖理解光照，与虚幻逐步对照 | [看同机位的四张实拍](docs/lighting/README.md) · [MegaLights 与 Lumen 差异](docs/lighting/comparison.md) · [虚幻源码索引](docs/lighting/sources.md) |
-| 评估 ECS 架构和时间管理 | [学习路线与 ECS 评审](docs/ecs-review.md) · [统一引擎时钟](docs/engine-time.md) · [复测与数据](docs/measurements/README.md) |
-| 创建单人场景并追踪运行结果 | [从一份新清单追踪角色](docs/scenes.md#从一份新清单追踪角色) |
-| 找到某个模块的职责、接口、源码和测试 | [23 个包的运行手册](docs/modules.md) |
-| 排查角色、分区、画面问题或队列耗时 | [开发与故障排查](docs/operations.md) |
-| 看当前场景的剔除、流送与 GPU 成本 | [Afterlight 实测与复现](docs/afterlight.md) |
-| 了解选灯、概率分布和蓄水池复用 | [局部直接光](docs/lighting/direct.md) · [采样与 ReSTIR](docs/lighting/sampling.md) · [探针与方向](docs/lighting/probes.md) |
-| 从几何交点追到间接光、反射与曝光 | [光如何传递](docs/lighting/transport.md) · [GPU 执行图](docs/lighting/passes.md) · [定位闪烁](docs/lighting/validation.md) |
-| 比较 TAA、DLAA、DLSS 和光线重建 | [输入、流程与同机位回放](docs/lighting/reconstruction.md) · [可替换提供者](docs/modules/render-ngx.md) |
 
 ## 在 Windows 上运行
 
@@ -41,11 +20,10 @@ Rust 2024 与 Vulkan 1.3 实时引擎，包含 23 个工作区包。入口是 [C
 cargo build --release --locked -p citadel-studio
 $studio = '.\target\release\citadel-studio.exe'
 & $studio --list-scenes
-& $studio --bake-dags
 & $studio --scene afterlight
 ```
 
-默认打开 Afterlight，内部渲染尺寸 1280×720，48 名派送机器人。按 F 进入百秒巡游。首次运行可先执行 `--bake-dags` 预生成几何、HLOD、光追拓扑和虚拟纹理缓存。场景名、目录和 `scene.json` 都能传给 `--scene`。使用 `--help` 查看完整参数。
+默认打开 Afterlight，内部渲染尺寸 1280×720，48 名派送机器人。默认跟随场景巡游，按 F 切换到自由镜头。如果希望把离线准备与运行分开，可以在启动场景前执行 `& $studio --scene afterlight --bake-dags` 预生成几何、HLOD、光追拓扑和虚拟纹理缓存。场景名、目录和 `scene.json` 都能传给 `--scene`。使用 `--help` 查看完整参数。
 
 | 操作 | 输入 |
 | --- | --- |
@@ -65,23 +43,21 @@ $studio = '.\target\release\citadel-studio.exe'
 Invoke-Item .\target\graphs\systems.html
 ```
 
-打开本地页面可从 World 系统查看到渲染系统、存活的 GPU 工作和实际 RHI 队列。相同目录的 `world.json` 和 `render.json` 可供工具读取。见[系统图与扩展接口](docs/system-graphs.md)和[早期双 ECS 对照](docs/dual-ecs-benchmark.md)。
+打开页面，选同一帧的一项 World 写入，找出它在哪一阶段进入快照。再沿渲染资源的读写找到生产者和消费者，最后看实际批次在哪个队列等待。页面旁的 `world.json` 和 `render.json` 可供工具读取。详见[系统图与扩展接口](docs/system-graphs.md)。
 
-## 用高面数资产验证剔除
+## 在潮汐港做一次可复现的观察
 
-[84 个模型](assets/afterlight/inventory.csv)在 Blender 中共 4,748,726 个三角形。城中有 13,992 盏局部灯，默认 48 名邮差时，按全城放置展开共 1,442,905,830 个源三角形。每帧开销看 `GPU candidates`、`Main submitted`、体素砖数及各队列耗时。灯具总量、驻留数、提交数和每像素采样数也需要分开统计。
+用同一条巡游路线分别打开和关闭 NDAG 的分层遮挡判断。先看主视图提交的三角形怎样变化，再用单独一次带时间戳的运行定位节省或增加的工作。开关保留视锥、层级细化、几何流送和普通网格。
 
 ```powershell
-& $studio --scene afterlight --hour 20.65 --width 1920 --height 1080 --benchmark 1200 --dag-hiz all
-& $studio --scene afterlight --hour 20.65 --width 1920 --height 1080 --benchmark 1200 --dag-hiz none
-& $studio --scene afterlight --hour 15.6 --shadows vsm --benchmark 1200 --gpu-profile target/day.csv --gpu-overlap
+& $studio --scene afterlight --hour 20.65 --benchmark 120 --dag-hiz all
+& $studio --scene afterlight --hour 20.65 --benchmark 120 --dag-hiz none
+& $studio --scene afterlight --hour 20.65 --benchmark 120 --gpu-profile target/passes.csv --gpu-overlap
 ```
 
-`--dag-hiz none` 关闭 NDAG 的分层深度遮挡判断，保留视锥、层级细化、几何流送和普通网格。`--npcs 0` 移除邮差，`--npcs 1150` 加载全城路线。引擎根据场景范围激活模拟，观察 `Agent sets` 可得实际活动数。测试设计和逐轮数据见 [巡游报告](docs/afterlight.md)。
-
-在 RTX 5070 的 1080p 默认夜景巡游里，开启 NDAG Hi-Z 后，主视图三角形提交量从每帧 2,626 万降至 1,490 万。相同条件的四轮交错测试，平均吞吐由 134.10 提高到 146.95 FPS。详见[分层剔除](docs/afterlight.md#哪一级遮挡最有用)、[切换连续性](docs/afterlight.md#切换连续性)和[同一时段比较阴影](docs/afterlight.md#同一时段比较阴影)。
-
-有支持簇光追的 NVIDIA 显卡和 Python 时，可按[本地查看页](docs/afterlight.md#本地查看页)重新录制。页面支持逐帧查看 HLOD、循环检查最明显的过渡，并拖动比较 7 对 VSM 和 MegaGeometry 原图。
+- 从[资产清单](assets/afterlight/inventory.csv)到[分区与 HLOD](docs/streaming.md)，同一个模型能放置许多次。读[剔除流程](docs/ndag-culling.md)时，分开看全城放置、当前驻留、候选和实际提交。
+- 调整 `--npcs`，对照 `Agent sets` 中的活动人数，观察[模拟范围和画面覆盖](docs/world-ecs.md)怎样分别变化。
+- 要复核切换位置和成本，按[潮汐港实验](docs/afterlight.md)固定镜头、时间和硬件条件。想改变内容可从[场景源码](scenes/afterlight/)、[制作资产](assets/README.md)和[场景装配](docs/scenes.md)入手。
 
 ## 选择渲染系统
 
@@ -98,35 +74,14 @@ Invoke-Item .\target\graphs\systems.html
 
 默认构建使用原生 TAA。可选的 [DLSS 与光线重建](docs/lighting/reconstruction.md) 通过独立提供者接入。按[提供者指南](docs/modules/render-ngx.md)安装 SDK 后用 `cargo build --release --locked -p citadel-studio --features dlss` 编译，再选 `--aa dlaa`、`--aa dlss` 或 `--aa dlss --denoise rr`。原生分辨率 RR 只需 `--denoise rr`。未接入帧生成。
 
-## 常用命令
-
-以下命令沿用上面的 `$studio`。每次运行选择一种模式。
+## 抓帧和排查
 
 ```powershell
-New-Item -ItemType Directory -Force -Path target/measurements
-& $studio --scene afterlight --benchmark 120 --gpu-profile target/measurements/passes.csv
-& $studio --scene afterlight --benchmark 120 --trace target/measurements/frame.json --trace-stride 4 --resource-report target/measurements/resources.json
-& $studio --scene afterlight --hour 20.65 --benchmark 1200 --width 1920 --height 1080 --stream-report target/measurements/coverage.csv
-& $studio --scene afterlight --benchmark 120 --width 1920 --height 1080
-& $studio --scene afterlight --flicker-audit target/measurements/flicker
-& $studio --scene afterlight --record-video target/measurements/tour.mp4 --stream-report target/measurements/tour.csv --hour 20.65 --width 1920 --height 1080 --seconds 100 --fps 30
-& $studio --scene afterlight --shots target/measurements/stills --hour 20.65 --at 0 --at 0.17 --at 0.657 --at 0.89
-& $studio --camera scenes/afterlight/cameras/canopy.json --hour 11.65
-& $studio --camera scenes/afterlight/cameras/courier.json --hour 20.65
-& $studio --camera scenes/afterlight/cameras/cross-city.json --npcs 1150 --benchmark 600 --stream-report target/measurements/cross.csv
+& $studio --scene afterlight --camera scenes/afterlight/cameras/neon-floor.json --hour 20.65 --shots target/stills
+& $studio --scene afterlight --camera scenes/afterlight/cameras/neon-floor.json --hour 20.65 --flicker-audit target/flicker
+& $studio --scene afterlight --record-video target/tour.mp4 --stream-report target/tour.csv --seconds 2 --fps 30
 ```
 
-`--cook-cells <新目录>` 导出可加载的[分区包](docs/scenes.md#二进制分区)，其中 `.wcell` 保存玩法分层数据，`static.rpack` 保存独立静态目录和可按需读取的 HLOD 网格。`--assets` 指定资源根，`--npcs 0` 可关闭人群。内部尺寸至少 16×16，MP4 的宽高还需为偶数。视频默认 30 秒、每秒 30 帧。省略场景运行 `--bake-dags` 会处理全部已发现场景。
+单张图适合检查材质与遮挡。固定镜头连续抓帧可以分离时域变化。沿路线录制视频时，用同一帧的流送表区分几何替换和光照波动。见 [Studio 运行方式](docs/modules/citadel-studio.md)、[故障排查](docs/operations.md)和[光照验证](docs/lighting/validation.md)。
 
-## 开发导航
-
-- [模块运行手册](docs/modules.md) 列出全部工作区包、依赖方向和源码入口。
-- [世界分区与渲染流送](docs/streaming.md) 说明三种独立决策、四个模拟域、HLOD、普通网格和 GPU Scene 静态块。[实测与复现](docs/afterlight.md)给出覆盖变化、端到端性能和压力测试。
-- [基础设施](docs/infrastructure.md) 说明如何在 Perfetto 里追踪一帧、检查共享异步 IO 与资源生命周期。
-- [场景与模拟](docs/scenes.md) 说明场景包、分区流送、物理和动画如何协作。
-- [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。历史测量见 [P0 到 P3 对照](docs/highpass-p03.md) 与 [P4、P5 角色和分区实测](docs/highpass-p45.md)。
-- [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。
-- [NDAG 剔除与阴影](docs/ndag-culling.md) 说明实例层级、两阶段遮挡、蒙皮包围体、多视图队列和实机对照。
-- [渲染架构与排查](docs/rendering.md)说明几何、纹理、阴影页、Pass 耗时和队列依赖。[光照手册](docs/lighting/README.md)从可见表面讲到最终显示，解释[交点怎么求光](docs/lighting/hit-lighting.md)、[世界表面缓存](docs/lighting/world-cache.md)和[空间方向缓存](docs/lighting/radiance-cache.md)分别解决什么问题。
-- [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。
-- [开发与验证](CONTRIBUTING.md) 提供测试、验证层和压力测试命令。
+需要导出世界时，`--cook-cells <新目录>` 生成[二进制分区](docs/scenes.md#二进制分区)。`.wcell` 保存玩法数据，`static.rpack` 保存独立静态目录和可按需读取的 HLOD 网格。其余选项可用 `& $studio --help` 查询。
