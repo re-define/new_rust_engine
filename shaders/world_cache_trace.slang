@@ -125,7 +125,7 @@ bool queryWorldSurface(GpuCamera cam,float3 origin,float3 dir,
 #ifdef USE_RAY_QUERY
     incrementCounter(viewFeedback(cam),FB_WC_HW_RAYS);
     RayHit hit;
-    if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,0.0,extent,hit)) {
+    if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,0.0,extent,PROBE_CONE,hit)) {
         // This is a sky observation only if a complete hardware ray missed.
         light=sampleSkyPrefilter(pc.sky,dir,0);
         return false;

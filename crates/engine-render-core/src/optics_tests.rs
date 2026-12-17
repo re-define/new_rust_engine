@@ -32,7 +32,7 @@ fn optical_shader_contracts() -> Result<()> {
     let heap = BindlessHeap::new(device.clone())?;
     let mut pool = PipelinePool::new(device.clone(), heap.pipeline_layout);
     let cs = pool.compute(&code)?;
-    const TESTS: usize = 169 + 32 + 10 + 15 + 12 + 6 + 12 + 7;
+    const TESTS: usize = 169 + 32 + 10 + 15 + 12 + 6 + 12 + 7 + 6;
     const FEEDBACK_OFFSET: usize = 384;
     const SCRATCH_OFFSET: usize = 2048;
     const _: () = assert!(TESTS <= FEEDBACK_OFFSET && (FEEDBACK_OFFSET + 5) * 4 <= SCRATCH_OFFSET);

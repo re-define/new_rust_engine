@@ -19,7 +19,7 @@ void testCoverage(Caster v) {
     GpuMaterial m=((GpuMaterial*)cam.cull_materials_bda)[v.material];
     if (m.pbr_params.z>0) {
         GpuVisFrameDesc f=*(GpuVisFrameDesc*)cam.vis_frame_bda;
-        if(coverage(cam,f.vt_table_bda,m,v.uv)<m.pbr_params.z) discard;
+        if(coverage(cam,f.vt_table_bda,m,v.uv,ddx(v.uv),ddy(v.uv))<m.pbr_params.z) discard;
     }
 }
 [shader("fragment")]

@@ -84,7 +84,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
 #ifdef USE_RAY_QUERY
         incrementCounter(feedback,continuation?FB_GI_HW_BOUNCE:FB_GI_HW_FIRST);
         RayHit hit;
-        bool found=closestSurface(cam,pc.bindings,pc.tlas,origin,dir,limit,hit);
+        bool found=closestSurface(cam,pc.bindings,pc.tlas,origin,dir,limit,PROBE_CONE,hit);
         if(!found && farField) {
             FarLighting far;
             if(rcInterpolate(cam,pc.directional,region,ray.point,dir,limit,RC_EXTENT,false,far)) {
@@ -95,7 +95,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
                 return air.rgb*far.hitWeight+far.radiance*air.a;
             }
             incrementCounter(feedback,FB_GI_HW_RESUME);
-            found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,limit,RC_EXTENT,hit);
+            found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,limit,RC_EXTENT,PROBE_CONE,hit);
         }
         if(!found || !decodeHit(cam,hit,origin,dir,target,screen,direct))return 0;
         if(!continuation && screen)incrementCounter(feedback,FB_GI_HW_REPROJECT);

@@ -35,6 +35,30 @@ import common;
 #include "reconstruction_guides.slang"
 #include "reflection_filter.slang"
 #include "tests/sampling_contracts.slang"
+void mipContracts(uint* r) {
+    GpuVtDescriptor d=(GpuVtDescriptor)0;
+    d.cutoff=128;
+    d.width=1024;
+    d.height=512;
+    d.response0.x=(71u*128u)<<16;
+    d.response1.w=65535u;
+    r[0]=sizeof(GpuVtDescriptor)==64 && vtResponse(d,14u)==65535 && vtResponse(d,1u)==9088;
+    uint count=0;
+    [loop]for(uint i=0;i<4096u;i++){
+        float2 uv=(float2(i%64,i/64)+0.5)/64;
+        count+=uint(vtCalibratedAlpha(d,1u,uv,64.0/255.0)>=0.5);
+    }
+    r[1]=count>=960u && count<=1088u;
+    r[2]=vtCalibratedAlpha(d,0u,0,0.2)==0.2 && vtRank(float2(0.3,0.5))==vtRank(float2(-0.7,1.5));
+    d.cutoff=255;
+    r[3]=vtCalibratedAlpha(d,1u,0,0.9)==1.0 && vtCalibratedAlpha(d,1u,0,0.1)<1.0;
+    d.flags=VT_FLAG_NORMAL_MAP;
+    d.response0.x=16384u<<16;
+    float4 normal=vtFilterMip(d,1u,0,float4(0.5,0.5,1,1));
+    r[4]=abs(normal.a-0.25)<0.00001 && all(normal.rgb==float3(0.5,0.5,1));
+    r[5]=vtLod(d,float2(0.25,0),float2(0,1.0/512))==5;
+}
+
 void coverageContracts(uint* r) {
     GpuMaterial m=(GpuMaterial)0;
     m.extra_slots.w=MAT_FLAG_COVERAGE_PAIR;
@@ -589,6 +613,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     motionContracts(r+238,pc.output+2048);
     depthContracts(r+244,pc.output+2304);
     coverageContracts(r+256);
+    mipContracts(r+263);
     r[384]=svtTileKey(0,0,0,0);
     r[385]=svtTileKey(18,0,32,0);
     r[386]=svtTileKey(124,1,0,63);

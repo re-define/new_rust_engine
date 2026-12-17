@@ -20,7 +20,7 @@ import common;
 RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level,uint path) {
     RcRay result=(RcRay)0;
     RayHit hit;
-    if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,rcMinimum(level),RC_EXTENT,hit)) {
+    if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,rcMinimum(level),RC_EXTENT,PROBE_CONE,hit)) {
         incrementCounter(pc.feedback,rcMetric(FB_RC_SKY));
         return result;
     }

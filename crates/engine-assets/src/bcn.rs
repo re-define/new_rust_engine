@@ -1,4 +1,5 @@
 //! Texture baking for direct GPU images and virtual pages.
+mod coverage;
 mod mip;
 pub use mip::generate_rgba8_mip_chain;
 
@@ -8,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 pub const VTEX_MAGIC: [u8; 4] = *b"VTEX";
-pub const VTEX_VERSION: u32 = 3;
+pub const VTEX_VERSION: u32 = 4;
 
 /// Canonical Streaming Virtual Texture (SVT) tile geometry:
 /// `128×128` inner texels + `4px` wrap border on all 4 sides = `136×136` (`34×34` BC 4×4 blocks!),
@@ -25,12 +26,23 @@ pub const SVT_MAX_DIMENSION: u32 = SVT_TILE_INNER * 128;
 pub enum TextureUsage {
     /// Color texture (honors `TextureAsset::srgb` for linear-space mip filtering & `BC7_SRGB`).
     Color,
+    /// First 8-bit opacity sample accepted by the authored coverage rule.
+    Cutout(u8),
     /// Tangent-space normal map (re-normalizes mip vectors & encodes 2-channel `BC5_UNORM`).
     NormalMap,
     /// Linear data texture such as ORM / roughness / masks (`BC7_UNORM`).
     LinearData,
     /// Unfiltered discrete lookup palette (`RGBA8_UNORM`, no mip chain, never paged).
     LutPalette,
+}
+
+impl TextureUsage {
+    pub const fn is_color(self) -> bool {
+        matches!(self, Self::Color | Self::Cutout(_))
+    }
+    pub const fn cutoff(self) -> u8 {
+        if let Self::Cutout(v) = self { v } else { 0 }
+    }
 }
 
 /// Physical GPU block format chosen for a compressed `TextureAsset`.
@@ -150,6 +162,8 @@ impl SvtTiledData {
 
 #[derive(Clone, Debug)]
 pub struct CompressedTexture {
+    /// Per-mip roughness variance (normal) or coverage calibration (cutout).
+    pub response: [u16; 16],
     pub format: CompressedFormat,
     pub width: u32,
     pub height: u32,
@@ -607,7 +621,7 @@ pub fn load_or_compress_texture(
     );
     let is_lut = usage == TextureUsage::LutPalette;
     let is_normal = usage == TextureUsage::NormalMap;
-    let is_srgb = usage == TextureUsage::Color && tex.srgb;
+    let is_srgb = usage.is_color() && tex.srgb;
 
     let use_svt = !is_lut && (tex.width > SVT_TILE_INNER || tex.height > SVT_TILE_INNER);
     // Even a one-pixel strip occupies full bordered tiles in a format-specific pool.
@@ -638,11 +652,10 @@ pub fn load_or_compress_texture(
         }
     }
 
-    let rgba_mips = generate_rgba8_mip_chain(
-        &tex.rgba8, tex.width, tex.height, is_srgb, is_normal, gen_mips,
-    );
+    let (rgba_mips, response) =
+        mip::build(&tex.rgba8, tex.width, tex.height, is_srgb, usage, gen_mips);
 
-    let compressed = if let Some(svt_mips) = tiled_layout {
+    let mut compressed = if let Some(svt_mips) = tiled_layout {
         let mut tile_jobs = Vec::new();
         for (mip, m) in svt_mips.iter().enumerate() {
             for y in 0..m.tiles_y {
@@ -704,6 +717,7 @@ pub fn load_or_compress_texture(
         });
 
         CompressedTexture {
+            response,
             format,
             width: tex.width,
             height: tex.height,
@@ -742,6 +756,7 @@ pub fn load_or_compress_texture(
             });
         }
         CompressedTexture {
+            response,
             format,
             width: tex.width,
             height: tex.height,
@@ -751,6 +766,9 @@ pub fn load_or_compress_texture(
         }
     };
 
+    if let TextureUsage::Cutout(threshold) = usage {
+        coverage::calibrate(&mut compressed, &tex.rgba8, threshold);
+    }
     if let Some(dir) = cache_dir {
         let _ = fs::create_dir_all(dir);
         let path = dir.join(format!("vtex_{hash_hex}.vtex"));
@@ -774,9 +792,19 @@ fn compute_texture_hash(
     h.update([
         u8::from(gen_mips),
         u8::from(use_svt),
-        usage as u8,
+        match usage {
+            TextureUsage::Color => 0,
+            TextureUsage::NormalMap => 1,
+            TextureUsage::LinearData => 2,
+            TextureUsage::LutPalette => 3,
+            TextureUsage::Cutout(_) => 4,
+        },
+        usage.cutoff(),
         u8::from(tex.srgb),
     ]);
+    if usage.cutoff() != 0 {
+        h.update(b"decoded-coverage-v1");
+    }
     h.update(SVT_TILE_INNER.to_le_bytes());
     h.update(SVT_TILE_BORDER.to_le_bytes());
     h.update(tex.width.to_le_bytes());
@@ -800,6 +828,9 @@ fn save_vtex(path: &Path, tex: &CompressedTexture) -> std::io::Result<()> {
     buf.extend_from_slice(&tex.width.to_le_bytes());
     buf.extend_from_slice(&tex.height.to_le_bytes());
     buf.extend_from_slice(&(u32::from(is_svt)).to_le_bytes());
+    for v in tex.response {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
     if let Some(ref svt) = tex.tiled_svt {
         buf.extend_from_slice(&(svt.mips.len() as u32).to_le_bytes());
         buf.extend_from_slice(&svt.tile_byte_size.to_le_bytes());
@@ -840,7 +871,11 @@ fn try_load_vtex(path: &Path) -> Option<CompressedTexture> {
     let width = u32::from_le_bytes(raw[12..16].try_into().ok()?);
     let height = u32::from_le_bytes(raw[16..20].try_into().ok()?);
     let is_svt = u32::from_le_bytes(raw[20..24].try_into().ok()?) != 0;
-    let mut off = 24usize;
+    let mut response = [0u16; 16];
+    for (out, bytes) in response.iter_mut().zip(raw.get(24..56)?.chunks_exact(2)) {
+        *out = u16::from_le_bytes(bytes.try_into().ok()?);
+    }
+    let mut off = 56usize;
     if is_svt {
         if raw.len() < off + 12 {
             return None;
@@ -881,6 +916,7 @@ fn try_load_vtex(path: &Path) -> Option<CompressedTexture> {
             return None;
         }
         Some(CompressedTexture {
+            response,
             format: fmt,
             width,
             height,
@@ -922,6 +958,7 @@ fn try_load_vtex(path: &Path) -> Option<CompressedTexture> {
             return None;
         }
         Some(CompressedTexture {
+            response,
             format: fmt,
             width,
             height,

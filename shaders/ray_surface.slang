@@ -1,7 +1,9 @@
 #include "ray_motion.slang"
 
+// World, radiance and screen probe queries share the same material footprint.
+static const float PROBE_CONE=0.07;
 struct RayHit {
-    float t;
+    float t,diameter;
     uint instance, cluster, primitive;
     bool front;
     float3 weights;
@@ -15,17 +17,19 @@ bool matchesRayMaterial(uint64_t table,RayHit hit,uint rasterSlot) {
     return ((RayBinding*)table)[hit.instance+1].material==rasterSlot;
 }
 
-bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float minimum, float extent, out RayHit hit) {
+bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float minimum, float extent,float coneAngle,out RayHit hit) {
     hit = (RayHit)0;
     RayDesc ray = {origin,minimum,dir,extent};
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SURFACE,ray);
     while(q.Proceed()){
         if(coveredHit(cam,table,q.CandidateInstanceID(),uint(q.CandidateClusterID()),
-            q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics())) q.CommitNonOpaqueTriangleHit();
+            q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
+            q.CandidateObjectToWorld3x4(),dir,max(0.002,q.CandidateTriangleRayT()*coneAngle))) q.CommitNonOpaqueTriangleHit();
     }
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     hit.t = q.CommittedRayT();
+    hit.diameter=max(0.002,hit.t*coneAngle);
     hit.front = q.CommittedTriangleFrontFace();
     hit.instance = q.CommittedInstanceID();
     hit.cluster = uint(q.CommittedClusterID());
@@ -37,11 +41,11 @@ bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origi
     return true;
 }
 
-bool closestSurface(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float extent, out RayHit hit) {
-    return closestSurfaceFrom(cam,table,tlas,origin,dir,0.008,extent,hit);
+bool closestSurface(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float extent,float coneAngle,out RayHit hit) {
+    return closestSurfaceFrom(cam,table,tlas,origin,dir,0.008,extent,coneAngle,hit);
 }
 
-bool hitSurfaceMotion(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir, float coneAngle,
+bool hitSurfaceMotion(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir,
     out SurfaceData s,out float speed,out bool dynamic) {
     speed=0;
     dynamic=false;
@@ -101,16 +105,17 @@ bool hitSurfaceMotion(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float
             rm += b*hit.weights[i];
         }
     }
-    float width = max(0.002,hit.t*coneAngle)/max(0.2,abs(dot(s.ng,dir)));
-    float sx = width/max(length(e1),1e-6), sy = width/max(length(e2),1e-6);
-    evaluateSurface<MATERIAL_BIN_COUNT>(cam,vf,m,s.shading,-dir,e1*sx,e2*sy,du*sx,dv*sy,0,false,1,0.5,pal,rm,s);
+    float3 dx,dy;
+    float2 tx,ty;
+    rayFootprint(e1,e2,du,dv,dir,hit.diameter,dx,dy,tx,ty);
+    evaluateSurface<MATERIAL_BIN_COUNT>(cam,vf,m,s.shading,-dir,dx,dy,tx,ty,0,false,1,0.5,pal,rm,s);
     if ((m.extra_slots.w&MAT_FLAG_COVERAGE_PAIR)!=0)
-        filterCoverage(m,transpose(hit.normalToWorld),-dir,hit.t*coneAngle,s);
+        filterCoverage(m,transpose(hit.normalToWorld),-dir,hit.diameter,s);
     return true;
 }
 
-bool hitSurface(GpuCamera cam,uint64_t table,RayHit hit,float3 p,float3 dir,float coneAngle,out SurfaceData s) {
+bool hitSurface(GpuCamera cam,uint64_t table,RayHit hit,float3 p,float3 dir,out SurfaceData s) {
     float speed;
     bool dynamic;
-    return hitSurfaceMotion(cam,table,hit,p,dir,coneAngle,s,speed,dynamic);
+    return hitSurfaceMotion(cam,table,hit,p,dir,s,speed,dynamic);
 }

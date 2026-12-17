@@ -49,7 +49,7 @@ bool decodeHit(GpuCamera cam,RayHit hit,float3 origin,float3 dir,
     s=(Surface)0;
     // Dynamic surfaces never enter World Cache. The screen-probe fast
     // response, however, needs measured motion even on skinned meshes.
-    if(!hitSurfaceMotion(cam,pc.bindings,hit,p,dir,0.07,surface,s.speed,s.moving))return false;
+    if(!hitSurfaceMotion(cam,pc.bindings,hit,p,dir,surface,s.speed,s.moving))return false;
     s.p=p;
     s.n=surface.n;
     s.ng=surface.ng;

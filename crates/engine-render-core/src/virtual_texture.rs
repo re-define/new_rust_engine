@@ -126,7 +126,7 @@ fn advance_refinement(previous: u32, current: u32) -> u32 {
     current | (from << PRIOR_MIP_SHIFT) | (left << FADE_SHIFT)
 }
 
-/// 32-byte GPU Virtual Texture Descriptor matching `GpuVtDescriptor` in `shaders/virtual_texture.slang`.
+/// 64-byte GPU Virtual Texture Descriptor matching `GpuVtDescriptor` in `shaders/virtual_texture.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVtDescriptor {
@@ -138,12 +138,14 @@ pub struct GpuVtDescriptor {
     pub mip_levels: u32,
     /// Collision-free base index into `svt_page_table_buf` (`0` for direct textures).
     pub vt_page_base: u32,
-    pub tile_grid_x: u32,
-    pub tile_grid_y: u32,
+    pub cutoff: u32,
+    pub _pad: u32,
     /// Low 8b: `VT_FLAG_*`, bits 8..15: `atlas_tiles_per_row`, bits 16..27: `vt_id`.
     pub flags: u32,
+    /// Per-mip response packed in pairs, little endian.
+    pub response: [u16; 16],
 }
-const _: () = assert!(std::mem::size_of::<GpuVtDescriptor>() == 32);
+const _: () = assert!(std::mem::size_of::<GpuVtDescriptor>() == 64);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SvtRuntimeStats {
@@ -565,7 +567,7 @@ impl VirtualTextureSystem {
         );
         let mut flags = match usage {
             TextureUsage::NormalMap => VT_FLAG_NORMAL_MAP,
-            TextureUsage::Color if srgb => VT_FLAG_SRGB,
+            role if role.is_color() && srgb => VT_FLAG_SRGB,
             _ => 0,
         };
         let format = if !self.device.supports_bc_compression {
@@ -587,7 +589,7 @@ impl VirtualTextureSystem {
             format,
             produce,
         };
-        self.register_tiles(id, vt_id, usage, flags, source)
+        self.register_tiles(id, vt_id, usage, flags, source, [0; 16])
     }
 
     fn register_tiles(
@@ -597,6 +599,7 @@ impl VirtualTextureSystem {
         usage: TextureUsage,
         flags: u32,
         source: TileSource,
+        response: [u16; 16],
     ) -> Result<u32> {
         let mips = source.mips();
         let root_mip = mips.len() as u32 - 1;
@@ -612,7 +615,7 @@ impl VirtualTextureSystem {
         self.dirty_pt_vts.insert(vt_id);
         let pool_kind = match usage {
             TextureUsage::NormalMap => PoolKind::NormalBc5,
-            TextureUsage::Color if flags & VT_FLAG_SRGB != 0 => PoolKind::ColorSrgb,
+            role if role.is_color() && flags & VT_FLAG_SRGB != 0 => PoolKind::ColorSrgb,
             _ => PoolKind::LinearUnorm,
         };
         let pool = &self.pools[pool_kind as usize];
@@ -633,8 +636,9 @@ impl VirtualTextureSystem {
             height: mips[0].height,
             mip_levels: root_mip + 1,
             vt_page_base: page_base,
-            tile_grid_x: mips[0].tiles_x,
-            tile_grid_y: mips[0].tiles_y,
+            cutoff: u32::from(usage.cutoff()),
+            _pad: 0,
+            response,
             flags: pack_vt_flags(
                 flags | VT_FLAG_TILED_SVT | VT_FLAG_RESIDENT,
                 pool.tiles_per_row,
@@ -690,7 +694,7 @@ impl VirtualTextureSystem {
         }
 
         let mut base_flags = 0u32;
-        if usage == TextureUsage::Color && tex.srgb {
+        if usage.is_color() && tex.srgb {
             base_flags |= VT_FLAG_SRGB;
         }
         if usage == TextureUsage::NormalMap {
@@ -713,6 +717,7 @@ impl VirtualTextureSystem {
                 usage,
                 base_flags | extra_fmt_flags,
                 TileSource::Baked(svt),
+                compressed.response,
             );
         }
 
@@ -741,7 +746,9 @@ impl VirtualTextureSystem {
         let placeholder_slot = match usage {
             TextureUsage::NormalMap => self.placeholder_normal_slot,
             TextureUsage::LinearData => self.placeholder_orm_slot,
-            TextureUsage::Color | TextureUsage::LutPalette => self.placeholder_white_slot,
+            TextureUsage::Color | TextureUsage::Cutout(_) | TextureUsage::LutPalette => {
+                self.placeholder_white_slot
+            }
         };
         let target_flags = pack_vt_flags(base_flags | extra_fmt_flags | VT_FLAG_RESIDENT, 0, vt_id);
         let desc = GpuVtDescriptor {
@@ -750,8 +757,9 @@ impl VirtualTextureSystem {
             height: tex.height,
             mip_levels,
             vt_page_base: 0,
-            tile_grid_x: 1,
-            tile_grid_y: 1,
+            cutoff: u32::from(usage.cutoff()),
+            _pad: 0,
+            response: compressed.response,
             flags: pack_vt_flags(base_flags, 0, vt_id),
         };
         let img_handle = img.handle;

@@ -67,7 +67,7 @@ bool findEntry(GpuCamera cam,float3 dir,inout Boundary entry) {
     float band=clamp(length(entry.p)*0.0015,0.006,0.10);
     float3 origin=entry.p-dir*band;
     RayHit h;
-    if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,0,band*2,h)
+    if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,0,band*2,pixelCone(cam),h)
        || !matchesRayMaterial(pc.bindings,h,entry.material)) return false;
     entry.p=origin+dir*h.t;
     entry.instance=h.instance;
@@ -95,7 +95,7 @@ bool boundaryNormal(RayHit hit,float3 dir,out float3 n) {
 }
 
 bool findExit(GpuCamera cam,Boundary entry,float3 p,float3 dir,out RayHit exitHit) {
-    return closestSurfaceFrom(cam,pc.bindings,pc.tlas,p,dir,INTERFACE_EPS,SEARCH_RANGE,exitHit)
+    return closestSurfaceFrom(cam,pc.bindings,pc.tlas,p,dir,INTERFACE_EPS,SEARCH_RANGE,pixelCone(cam),exitHit)
         && exitHit.instance==entry.instance && exitHit.front!=entry.front;
 }
 #endif
@@ -154,7 +154,7 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
             float3 start;
             if(!traverseMedium(cam,entry,glass,dir,start,weight) || !any(weight>1e-5)) return light;
             RayHit hit;
-            if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,start,dir,INTERFACE_EPS,SEARCH_RANGE,hit))
+            if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,start,dir,INTERFACE_EPS,SEARCH_RANGE,max(1.0/pc.height,0.15*rough*rough),hit))
                 return light+weight*sampleSkyPrefilter(pc.sky,dir,rough);
             float3 p=start+hit.t*dir;
             float4 air=secondaryAir(cam,start,p);
@@ -169,7 +169,7 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
                 if(matchesRayMaterial(pc.bindings,hit,slot) && !clearMedium(surfaceMaterial(cam,slot))) return light+weight*value;
             }
             SurfaceData s;
-            if(!hitSurface(cam,pc.bindings,hit,p,dir,max(1.0/pc.height,0.15*rough*rough),s)) return light;
+            if(!hitSurface(cam,pc.bindings,hit,p,dir,s)) return light;
             GpuMaterial next=surfaceMaterial(cam,s.material);
             if(!clearMedium(next))
                 return light+weight*outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s);

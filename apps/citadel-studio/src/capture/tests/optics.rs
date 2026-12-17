@@ -61,6 +61,7 @@ fn fixture_sized(
     Ok((engine, cam, cel.phase))
 }
 
+mod filtering;
 mod lights;
 mod market;
 mod reconstruction;

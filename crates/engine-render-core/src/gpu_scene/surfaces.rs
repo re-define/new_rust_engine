@@ -2,25 +2,24 @@
 //! GPU transfers wait on the previous frame before overwriting tables.
 use super::*;
 
-const USAGES: [TextureUsage; 7] = [
-    TextureUsage::Color,
-    TextureUsage::NormalMap,
-    TextureUsage::LinearData,
-    TextureUsage::LutPalette,
-    TextureUsage::Color,
-    TextureUsage::Color,
-    TextureUsage::Color,
-];
 type TextureKey = (AssetId, TextureUsage);
-fn bindings(ids: [AssetId; 7]) -> impl Iterator<Item = TextureKey> {
-    ids.into_iter().zip(USAGES).filter(|(id, _)| id.is_valid())
+const EMPTY: [TextureKey; 7] = [(AssetId::INVALID, TextureUsage::Color); 7];
+fn bindings(ids: [AssetId; 7], albedo: TextureUsage) -> [TextureKey; 7] {
+    use TextureUsage::*;
+    let roles = [
+        albedo, NormalMap, LinearData, LutPalette, Color, Color, Color,
+    ];
+    std::array::from_fn(|i| (ids[i], roles[i]))
+}
+fn active(keys: [TextureKey; 7]) -> impl Iterator<Item = TextureKey> {
+    keys.into_iter().filter(|(id, _)| id.is_valid())
 }
 #[derive(Clone, Copy)]
 struct Entry {
     slot: u32,
     cutout: bool,
     transmissive: bool,
-    textures: [AssetId; 7],
+    textures: [TextureKey; 7],
     touched: u64,
     assemblies: u32,
 }
@@ -66,22 +65,27 @@ impl SurfacePool {
                 cutout: false,
                 transmissive: false,
                 touched: self.epoch,
-                textures: [AssetId::INVALID; 7],
+                textures: EMPTY,
                 assemblies: 0,
             },
         );
         slot
     }
-    fn rebind(&mut self, key: MaterialKey, ids: [AssetId; 7], mut release: impl FnMut(TextureKey)) {
+    fn rebind(
+        &mut self,
+        key: MaterialKey,
+        ids: [TextureKey; 7],
+        mut release: impl FnMut(TextureKey),
+    ) {
         let entry = self.entries.get_mut(&key).unwrap();
         if ids == entry.textures {
             return;
         }
         // Acquire before releasing. Two slots and even two roles in one material may share a VT.
-        for binding in bindings(ids) {
+        for binding in active(ids) {
             *self.references.entry(binding).or_default() += 1;
         }
-        for binding in bindings(std::mem::replace(&mut entry.textures, ids)) {
+        for binding in active(std::mem::replace(&mut entry.textures, ids)) {
             let count = self.references.get_mut(&binding).unwrap();
             *count -= 1;
             if *count == 0 {
@@ -91,7 +95,7 @@ impl SurfacePool {
         }
     }
     fn remove(&mut self, key: MaterialKey, release: impl FnMut(TextureKey)) {
-        self.rebind(key, [AssetId::INVALID; 7], release);
+        self.rebind(key, EMPTY, release);
         let old = self.entries.remove(&key).unwrap();
         debug_assert_eq!(old.assemblies, 0);
         self.free.push(old.slot);
@@ -162,7 +166,7 @@ impl GpuSceneCache {
                     (all || [k.base, k.parameters, k.textures]
                         .iter()
                         .any(|id| materials.contains(id))
-                        || e.textures.iter().any(|id| textures.contains(id)))
+                        || e.textures.iter().any(|(id, _)| textures.contains(id)))
                     .then_some((e.slot, k))
                 })
                 .collect::<Vec<_>>();
@@ -214,13 +218,13 @@ impl GpuSceneCache {
             "non-finite graph parameter"
         );
         let program = self.bind_program(key, m.program.as_ref())?;
-        let ids = m.texture_ids();
+        let ids = bindings(m.texture_ids(), m.albedo_usage());
         let retire = self.retire_value();
         self.surfaces.rebind(key, ids, |(id, usage)| {
             self.vt.release_asset(id, usage, retire)
         });
         let mut textures = [u32::MAX; 7];
-        for ((out, id), usage) in textures.iter_mut().zip(ids).zip(USAGES) {
+        for (out, (id, usage)) in textures.iter_mut().zip(ids) {
             if id.is_valid() {
                 *out = self.vt.resolve_or_upload(id, assets, usage)?;
             }
@@ -258,10 +262,10 @@ mod tests {
         ids[0] = tex;
         ids[4] = tex;
         ids[1] = tex;
-        pool.rebind(a, ids, |k| released.push(k));
+        pool.rebind(a, bindings(ids, TextureUsage::Color), |k| released.push(k));
         pool.insert(b);
         ids[1] = AssetId::INVALID;
-        pool.rebind(b, ids, |k| released.push(k));
+        pool.rebind(b, bindings(ids, TextureUsage::Color), |k| released.push(k));
         pool.pin(b);
         assert!(pool.victim().is_none());
         pool.epoch += 1;
@@ -274,6 +278,27 @@ mod tests {
         assert_eq!(pool.victim(), Some(b));
         pool.remove(b, |k| released.push(k));
         assert_eq!(released[1], (tex, TextureUsage::Color));
+        assert!(pool.references.is_empty());
+    }
+
+    #[test]
+    fn changing_a_cutoff_releases_only_that_mask_family() {
+        let mut pool = SurfacePool::default();
+        let key = MaterialKey::new(AssetId::from_path("masked"));
+        pool.insert(key);
+        let tex = AssetId::from_path("leaves");
+        let mut ids = [AssetId::INVALID; 7];
+        ids[0] = tex;
+        ids[4] = tex;
+        let mut dropped = Vec::new();
+        for threshold in [128, 128, 96] {
+            pool.rebind(key, bindings(ids, TextureUsage::Cutout(threshold)), |k| {
+                dropped.push(k)
+            });
+        }
+        assert_eq!(dropped, [(tex, TextureUsage::Cutout(128))]);
+        assert_eq!(pool.references.len(), 2);
+        pool.remove(key, |k| dropped.push(k));
         assert!(pool.references.is_empty());
     }
 }

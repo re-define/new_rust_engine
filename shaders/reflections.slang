@@ -156,7 +156,8 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
         bool clip=farWeight>0.0 && rough>=0.265 && pc.directional!=0 && rcCovered(cam,pc.directional,p,region);
         float limit=clip?min(extent,max(10.0,rcNearEnd(region.level))):extent;
         float rayLimit=farWeight>0.0?limit:nearRange;
-        bool found=closestSurface(cam,pc.bindings,pc.tlas,start,dir,rayLimit,ray);
+        float spread=max(1.0/pc.height,0.25*rough*rough);
+        bool found=closestSurface(cam,pc.bindings,pc.tlas,start,dir,rayLimit,spread,ray);
         float fraction=1;
         FarLighting far=(FarLighting)0;
         bool sampled=false;
@@ -167,7 +168,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
                 fraction=far.hitWeight;
                 ray.t=far.distance;
             }else {
-                found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,start,dir,limit,extent,ray);
+                found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,start,dir,limit,extent,spread,ray);
             }
         }
         if(found || (sampled && fraction>0.001)) {
@@ -188,10 +189,9 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
             }
             if(found && !onScreen){
                 SurfaceData s;
-                float spread=max(1.0/pc.height,0.25*rough*rough);
                 float speed;
                 bool dynamic;
-                if(!hitSurfaceMotion(cam,pc.bindings,ray,point,dir,spread,s,speed,dynamic)) return hit;
+                if(!hitSurfaceMotion(cam,pc.bindings,ray,point,dir,s,speed,dynamic)) return hit;
                 bool reused=false;
                 if(pc.cache!=0 && rough>0.15 && s.rough>0.25 && any(diffuseResponse(s)>0)) {
                     uint rev=((GpuMaterial*)cam.cull_materials_bda)[s.material].revision;

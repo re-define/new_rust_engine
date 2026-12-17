@@ -31,7 +31,7 @@ void fs_main(ClusterVisFragIn inp) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.y];
     if (mat.pbr_params.z > 0.0) {
-        if (coverage(cam, pc.vt_table_bda, mat, inp.uv) < mat.pbr_params.z) {
+        if (coverage(cam, pc.vt_table_bda, mat, inp.uv, ddx(inp.uv), ddy(inp.uv)) < mat.pbr_params.z) {
             discard;
         }
     }

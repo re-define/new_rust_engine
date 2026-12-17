@@ -24,7 +24,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
     let vtex_dir = assets_root.join("baked_vtex");
     std::fs::create_dir_all(&baked_dir)?;
     std::fs::create_dir_all(&vtex_dir)?;
-    println!("=== NewRustEngine Offline Unified SGGX DAG + Compressed SVT (.vtex v2) Baker ===");
+    println!("=== NewRustEngine Offline Unified SGGX DAG + Compressed SVT (.vtex) Baker ===");
     println!("DAG Dir : {}", baked_dir.display());
     println!("VTEX Dir: {}", vtex_dir.display());
 
@@ -113,7 +113,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         let mut seen_tex_usage: HashSet<(u64, TextureUsage)> = HashSet::new();
         for (_, mat) in engine.assets.iter::<MaterialAsset>() {
             let slots: [(Option<_>, TextureUsage); 7] = [
-                (mat.albedo_tex, TextureUsage::Color),
+                (mat.albedo_tex, mat.albedo_usage()),
                 (mat.uv_lut_tex, TextureUsage::LutPalette),
                 (mat.normal_tex, TextureUsage::NormalMap),
                 (mat.orm_tex, TextureUsage::LinearData),
@@ -213,7 +213,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         total_stream_pages,
     );
     println!(
-        "Disk Footprint  : {} .ndag files (all cached versions) ({:.2} MiB) + {} .vtex v2 files ({:.2} MiB)",
+        "Disk Footprint  : {} .ndag files (all cached versions) ({:.2} MiB) + {} .vtex files ({:.2} MiB)",
         ndag_files,
         ndag_bytes as f64 / (1024.0 * 1024.0),
         vtex_files,

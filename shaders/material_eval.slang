@@ -134,6 +134,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         roughness = lerp(lerp(roughness, 0.72, strata_mask), ws.coat_tint_rough.w, coat_mask);
 
         wn=maps.normal;
+        tex.variance=maps.variance;
     } else if(palette) {
         float ao_v = is_voxel_brick ? vox_ao : clamp(uv.x, 0.22, 1.0);
         float cls_v = is_voxel_brick ? vox_cls : saturate(uv.y);
@@ -240,7 +241,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         v.orm = (mat.texture_mask&MAP_ORM)!=0 ? tex.orm : 1;
         v.detail = (mat.texture_mask&MAP_DETAIL)!=0 ? tex.detail : 1;
         if (mat.visibility_offset!=0 && mat.tex_slots.x!=0xffffffffu)
-            v.coverage *= vtSampleAlpha(cam,vf.vt_table_bda,mat.tex_slots.x,uv);
+            v.coverage *= vtSampleAlpha(cam,vf.vt_table_bda,mat.tex_slots.x,uv,ddx_uv,ddy_uv);
         runMaterial(mat.program,mat.parameter,v);
         s.base = saturate(v.base.rgb);
         s.emission = clamp(v.emission.rgb,0.0,65504.0);
@@ -249,5 +250,9 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         s.opacity = v.coverage;
     }
     finishSurface(s,saturate(ws.weather_and_globals.x));
+    // A baked brick already carries the normal distribution. Analytic
+    // variation of the underlying geometry is filtered later in resolve.
+    if (!is_voxel_brick && tex.variance>0)
+        s.rough=sqrt(saturate(s.rough*s.rough+min(tex.variance,0.18)));
     if (s.anisotropy!=0.0) s.tangent = uvTangent(s.n,ddx_wp,ddy_wp,ddx_uv,ddy_uv);
 }

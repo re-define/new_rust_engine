@@ -39,16 +39,47 @@ bool triangleData(uint64_t table, uint instance, uint cluster, uint primitive,
     return true;
 }
 
-bool coveredHit(GpuCamera cam,uint64_t table,uint instance,uint cluster,uint primitive,float2 bary) {
+// Invert the triangle's local two-dimensional basis. Reusing edge lengths
+// independently underestimates the footprint of slanted thin triangles.
+void rayFootprint(float3 e1,float3 e2,float2 du,float2 dv,float3 dir,float diameter,
+                  out float3 dx,out float3 dy,out float2 tx,out float2 ty) {
+    float3 n=cross(e1,e2);
+    float inv=rsqrt(max(dot(n,n),1e-20));
+    n*=inv;
+    float width=diameter/max(abs(dot(n,dir)),0.2);
+    float len1=max(length(e1),1e-7);
+    float3 u=e1/len1;
+    dx=u*width;
+    dy=cross(n,u)*width;
+    tx=du*(width/len1);
+    ty=(dv-du*(dot(u,e2)/len1))*(width*len1*inv);
+}
+
+bool coveredHit(GpuCamera cam,uint64_t table,uint instance,uint cluster,uint primitive,
+                float2 bary,float3x4 model,float3 dir,float diameter) {
     RayBinding row;
     RayGeometry g;
     uint3 v;
     if(!triangleData(table,instance,cluster,primitive,row,g,v))return false;
     GpuMaterial mat=((GpuMaterial*)cam.cull_materials_bda)[row.material];
     RayAttribute* attr=(RayAttribute*)(row.batch+32+g.clusters*16);
-    float2 uv=attr[v.x].uv*(1-bary.x-bary.y)+attr[v.y].uv*bary.x+attr[v.z].uv*bary.y;
+    float2 a=attr[v.x].uv,du=attr[v.y].uv-a,dv=attr[v.z].uv-a;
+    float2 uv=a+du*bary.x+dv*bary.y;
+    float2 tx=0,ty=0;
+    if(mat.tex_slots.x!=0xffffffffu) {
+        float3* pos=(float3*)g.positions;
+        float3 p=pos[v.x];
+        float3 e1=mul((float3x3)model,pos[v.y]-p);
+        float3 e2=mul((float3x3)model,pos[v.z]-p);
+        float3 dx,dy;
+        rayFootprint(e1,e2,du,dv,dir,diameter,dx,dy,tx,ty);
+    }
     GpuVisFrameDesc vf=*(GpuVisFrameDesc*)cam.vis_frame_bda;
-    return coverage(cam,vf.vt_table_bda,mat,uv)>=mat.pbr_params.z;
+    return coverage(cam,vf.vt_table_bda,mat,uv,tx,ty)>=mat.pbr_params.z;
+}
+
+float pixelCone(GpuCamera cam) {
+    return 2.0/max(abs(cam.proj[1][1])*float(cam.screen_and_counts.y),1e-5);
 }
 bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 dir,float distance,float tMin=0.003) {
     if(table==0) return occluded(tlas,origin,dir,distance,tMin);
@@ -57,7 +88,8 @@ bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 d
     q.TraceRayInline(rayScene(tlas),0,RAY_SHADOW,ray);
     while(q.Proceed()){
         if(coveredHit(cam,table,q.CandidateInstanceID(),uint(q.CandidateClusterID()),
-            q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics())) q.CommitNonOpaqueTriangleHit();
+            q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),
+            q.CandidateObjectToWorld3x4(),dir,q.CandidateTriangleRayT()*pixelCone(cam))) q.CommitNonOpaqueTriangleHit();
     }
     return q.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
 }
