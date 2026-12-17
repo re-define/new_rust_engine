@@ -98,7 +98,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
         return 0;
 #endif
     }
-    bool moving=target.speed<0 || movingPath(ray.speed,target.speed,ray.depth);
+    bool moving=movingPath(ray.speed,target.speed,ray.depth);
     hitDepth=length(target.p-ray.point)*(moving?-1:1);
     float4 air=secondaryAir(cam,ray.point,target.p);
     uint job=((uint*)pc.work)[4+ray.output];

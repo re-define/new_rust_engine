@@ -212,6 +212,10 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
     eprintln!("neon-floor direct {direct:?}, gather {gi:?}, specular {specular:?}");
     assert!(direct[0] > 0 && direct[1] > 0 && direct[2] > 0 && direct[2] <= direct[1]);
     assert!(gi[0] > 0 && gi[1] > 0);
+    assert!(
+        gi[2] * 2 < gi[1],
+        "stationary view stuck in fast-response mode"
+    );
     if resample {
         let [fresh, temporal, spatial, selected] = specular;
         assert!(fresh > 0 && temporal > 0 && spatial > 0 && selected > 0);

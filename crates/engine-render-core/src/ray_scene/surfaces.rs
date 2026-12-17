@@ -132,6 +132,10 @@ struct Binding {
 pub(super) struct Instances {
     pub(super) tlas: Vec<RayInstance>,
     rows: Vec<Binding>,
+    // Optional tail of the frame binding buffer. Static pages do not
+    // get previous transforms or grow the index column.
+    motion: Vec<u32>,
+    deltas: Vec<[f32; 12]>,
     pub(super) needs_coverage: bool,
 }
 impl Instances {
@@ -141,9 +145,28 @@ impl Instances {
         Self {
             tlas: Vec::with_capacity(n),
             rows,
+            motion: Vec::new(),
+            deltas: Vec::new(),
             needs_coverage: false,
         }
     }
+    pub(super) fn emit_animated(
+        &mut self,
+        model: Mat4,
+        previous: Mat4,
+        blas: Blas,
+        surface: Surface,
+    ) {
+        if previous != model && previous.is_finite() {
+            // The two translations use the *same* current view origin.
+            // A camera move must not contribute to the hit's world velocity.
+            self.deltas.push(transform(previous - model));
+            self.motion.resize(self.tlas.len(), 0);
+            self.motion.push(self.deltas.len() as u32);
+        }
+        self.emit(model, blas, surface);
+    }
+
     pub(super) fn emit(&mut self, model: Mat4, blas: Blas, surface: Surface) {
         let index = self.tlas.len() as u32;
         let mask = 2 | u32::from(surface.casts);
@@ -173,9 +196,14 @@ impl Instances {
             self.tlas.len() <= 1 << 24,
             "TLAS surface index exceeds 24 bits"
         );
-        self.rows[0].batch = self.tlas.len() as u64;
+        // [header, bindings, optional 1-based motion indices, affine deltas].
+        // Align the three float4 rows in each delta for device access.
+        self.motion.resize(self.motion.len().next_multiple_of(4), 0);
+        self.rows[0].batch = self.tlas.len() as u64 | ((self.motion.len() as u64) << 32);
         let bytes = bytemuck::cast_slice(&self.rows);
-        let size = bytes.len() as u64;
+        let motion = bytemuck::cast_slice::<_, u8>(&self.motion);
+        let deltas = bytemuck::cast_slice::<_, u8>(&self.deltas);
+        let size = (bytes.len() + motion.len() + deltas.len()) as u64;
         if dst.as_ref().is_none_or(|b| b.size < size) {
             *dst = Some(buffer(
                 d,
@@ -185,6 +213,10 @@ impl Instances {
         }
         let b = dst.as_mut().unwrap();
         b.write_mapped(0, bytes)?;
+        if !motion.is_empty() {
+            b.write_mapped(bytes.len(), motion)?;
+            b.write_mapped(bytes.len() + motion.len(), deltas)?;
+        }
         Ok((b.device_address, b.handle))
     }
 }
@@ -192,6 +224,38 @@ impl Instances {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hit_motion_is_sparse_and_uses_the_current_origin() {
+        let mut table = Instances::new(5);
+        let b = Blas {
+            address: 9,
+            data: 7,
+        };
+        let surface = Surface {
+            material: RayMaterial {
+                slot: 5,
+                cutout: false,
+            },
+            casts: true,
+            tint: 0,
+        };
+        let now = Mat4::from_translation(glam::Vec3::new(1., 3., -4.));
+        let prev =
+            Mat4::from_translation(glam::Vec3::new(5., 2., -5.)) * Mat4::from_rotation_y(0.5);
+        table.emit(now, b, surface);
+        table.emit_animated(now, prev, b, surface);
+        table.emit_animated(now, now, b, surface);
+        table.emit_animated(prev, now, b, surface);
+        table.emit(now, b, surface);
+        assert_eq!(table.motion, [0, 1, 0, 2]);
+        assert_eq!(table.deltas.len(), 2);
+        let p = glam::Vec3::new(1., 2., 3.);
+        let d = table.deltas[0];
+        let row = |i: usize| glam::Vec4::from_slice(&d[i * 4..]).dot(p.extend(1.));
+        let actual = glam::Vec3::new(row(0), row(1), row(2));
+        let expected = prev.transform_point3(p) - now.transform_point3(p);
+        assert!(actual.abs_diff_eq(expected, 1e-6));
+    }
     #[test]
     fn shared_geometry_can_be_visible_without_casting_and_have_distinct_materials() {
         let mut instances = Instances::new(2);

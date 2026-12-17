@@ -14,21 +14,22 @@ struct Request {
     key: Key,
     depth: f32,
     count: u32,
+    previous: u32,
     mesh: Arc<MeshAsset>,
 }
 #[derive(Default)]
 pub(super) struct Requests {
-    entries: HashMap<Key, (f32, u32)>,
+    entries: HashMap<Key, (f32, u32, u32)>,
 }
 impl Requests {
-    pub fn observe(&mut self, id: AssetId, offset: u32, count: u32, distance: f32) {
+    pub fn observe(&mut self, id: AssetId, offset: u32, previous: u32, count: u32, distance: f32) {
         if count == 0 || offset == u32::MAX || !distance.is_finite() || distance >= OUTER {
             return;
         }
         let e = self
             .entries
             .entry((id, offset))
-            .or_insert((distance, count));
+            .or_insert((distance, count, previous));
         e.0 = e.0.min(distance);
     }
 
@@ -40,7 +41,7 @@ impl Requests {
         // The material primitives of one plant share a phase. Move these
         // together so the crown does not separate from its trunk.
         let mut groups = BTreeMap::<u32, Vec<Request>>::new();
-        for (key, (depth, count)) in self.entries {
+        for (key, (depth, count, previous)) in self.entries {
             let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(key.0)) else {
                 continue;
             };
@@ -54,6 +55,7 @@ impl Requests {
                 key,
                 depth,
                 count,
+                previous,
                 mesh,
             });
         }
@@ -152,6 +154,7 @@ impl Pool {
                     id: r.key.0,
                     mesh: &r.mesh,
                     range: [r.key.1, r.count],
+                    previous: r.previous,
                     strength: strength(r.depth),
                 })
                 .collect::<Vec<_>>();
@@ -233,13 +236,14 @@ mod tests {
         let id = assets.insert_named("leaf", mesh).id;
         let mut requests = Requests::default();
         for i in (0..32).rev() {
-            requests.observe(id, i * 12, 12, (i / 2) as f32);
-            requests.observe(id, i * 12, 12, 19.);
+            requests.observe(id, i * 12, i * 12 + 384, 12, (i / 2) as f32);
+            requests.observe(id, i * 12, i * 12 + 384, 12, 19.);
         }
-        requests.observe(id, 4096, 12, 100.);
+        requests.observe(id, 4096, 4096, 12, 100.);
         let mut prior = HashSet::new();
         let selected = requests.select(&assets, &mut prior);
         assert_eq!(selected[&id].len(), POSES);
+        assert!(selected[&id].iter().all(|r| r.previous == r.key.1 + 384));
         assert_eq!(selected[&id][0].depth, 0.);
         assert!(!prior.contains(&(id, 4096)));
         assert!(prior.contains(&(id, 12)));

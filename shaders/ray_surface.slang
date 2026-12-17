@@ -1,3 +1,5 @@
+#include "ray_motion.slang"
+
 struct RayHit {
     float t;
     uint instance, cluster, primitive;
@@ -39,7 +41,10 @@ bool closestSurface(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, f
     return closestSurfaceFrom(cam,table,tlas,origin,dir,0.008,extent,hit);
 }
 
-bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir, float coneAngle, out SurfaceData s) {
+bool hitSurfaceMotion(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir, float coneAngle,
+    out SurfaceData s,out float speed,out bool dynamic) {
+    speed=0;
+    dynamic=false;
     s = (SurfaceData)0;
     RayBinding row;
     RayGeometry g;
@@ -56,6 +61,17 @@ bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir,
         uint oct = attr[v].normal;
         if (g.dynamicNormals != 0) oct = ((uint*)g.dynamicNormals)[v];
         normal += unpackVertexNormal(oct)*hit.weights[i];
+    }
+    uint64_t rows=rayMotionRows(table,hit.instance);
+    dynamic=rows!=0 || g.dynamicNormals!=0;
+    if(dynamic) {
+        float3 local=pos[0]*hit.weights.x+pos[1]*hit.weights.y+pos[2]*hit.weights.z;
+        float3 deformation=0;
+        if(g.dynamicNormals!=0) {
+            float3* steps=(float3*)(g.dynamicNormals+uint64_t(g.vertices)*4);
+            [unroll]for(uint j=0;j<3;++j)deformation+=steps[vertices[j]]*hit.weights[j];
+        }
+        speed=length(rayDisplacement(rows,hit.objectToWorld,local,deformation));
     }
     float3 e1 = mul(hit.objectToWorld,pos[1]-pos[0]);
     float3 e2 = mul(hit.objectToWorld,pos[2]-pos[0]);
@@ -89,4 +105,10 @@ bool hitSurface(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir,
     float sx = width/max(length(e1),1e-6), sy = width/max(length(e2),1e-6);
     evaluateSurface<MATERIAL_BIN_COUNT>(cam,vf,m,s.shading,-dir,e1*sx,e2*sy,du*sx,dv*sy,0,false,1,0.5,pal,rm,s);
     return true;
+}
+
+bool hitSurface(GpuCamera cam,uint64_t table,RayHit hit,float3 p,float3 dir,float coneAngle,out SurfaceData s) {
+    float speed;
+    bool dynamic;
+    return hitSurfaceMotion(cam,table,hit,p,dir,coneAngle,s,speed,dynamic);
 }

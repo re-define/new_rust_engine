@@ -7,6 +7,7 @@ import common;
 #include "sampling/emitter.slang"
 #include "tests/emitter_contracts.slang"
 #include "gi_control.slang"
+#include "ray_motion.slang"
 #include "tests/gather_contracts.slang"
 #include "sampling/microfacet.slang"
 #include "sampling/ray_origin.slang"
@@ -537,4 +538,5 @@ void main(uint3 thread:SV_DispatchThreadID) {
     emitterContracts(r+201);
     gatherContracts(r+211);
     irradianceContracts(r+221);
+    motionContracts(r+229,pc.output+1024);
 }

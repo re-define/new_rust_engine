@@ -114,6 +114,78 @@ fn offscreen_emitter_tints_receiver_without_casting_a_shadow() -> Result<()> {
 
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn offscreen_motion_shortens_only_moving_gather_history() -> Result<()> {
+    use engine_core::EntityTags;
+    use engine_render_core::{RadianceMode, SecondaryRays};
+    let (mut e, mut cam, phase) = fixture(RenderOptions {
+        rays: SecondaryRays::Hardware,
+        radiance_cache: RadianceMode::Off,
+        reflections: SurfaceMode::Off,
+        ..Default::default()
+    })?;
+    let matte = e
+        .assets
+        .insert_named("motion/receiver", MaterialAsset::default());
+    let glow = e.assets.insert_named(
+        "motion/emitter",
+        MaterialAsset {
+            emissive: [2., 1., 0.],
+            ..Default::default()
+        },
+    );
+    panel(&mut e, &cam, matte.id, 3., 12.)?;
+    let wall = panel(&mut e, &cam, glow.id, -2., 40.)?;
+    e.world.set_tags(wall, EntityTags::MOVABLE);
+    let origin = e.world.world_position(wall).unwrap();
+    let mut counts = [[0u64; 4]; 4];
+    // The visible receiver never moves. First translate the camera, then
+    // move the hidden hit tangentially. The final phase freezes both.
+    for (stage, counters) in counts.iter_mut().enumerate() {
+        for frame in 0..16 {
+            if stage == 1 {
+                let step = DVec3::X * 0.04;
+                cam.world_pos += step;
+                cam.target += step;
+            }
+            if stage == 2 {
+                e.world.set_world_transform(
+                    wall,
+                    origin + DVec3::X * (0.12 * f64::from(frame + 1)),
+                    glam::Quat::IDENTITY,
+                    None,
+                );
+            }
+            let stats = e
+                .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
+                .metrics
+                .gpu_stream;
+            // Wait for feedback readback and one frame of fast-response hysteresis.
+            if frame < 8 {
+                continue;
+            }
+            let [_, _, _, _, moving, bins, _] = stats.probe_directions;
+            let [_, reused, fast, _] = stats.gather_history;
+            for (sum, value) in counters.iter_mut().zip([moving, bins, fast, reused]) {
+                *sum += u64::from(value);
+            }
+        }
+    }
+    println!(
+        "Offscreen movement [moving bins, active bins, fast pixels, reused pixels] {counts:?}"
+    );
+    for (stage, [moving, bins, fast, reused]) in counts.into_iter().enumerate() {
+        assert!(bins > 0 && reused > 0);
+        if stage == 2 {
+            assert!(moving * 8 > bins && fast * 2 > reused);
+        } else {
+            assert!(moving * 100 < bins && fast * 20 < reused);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
 fn irradiance_field_reuses_overlap_after_travel_and_clears_on_explicit_cut() -> Result<()> {
     use engine_render_core::RadianceMode;
     let (mut e, mut cam, phase) = fixture_sized(
@@ -463,7 +535,10 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     assert!(resumed <= first && projected <= first && hw_bounces <= bounces);
     let probes = main + adaptive;
     assert_eq!(rays, 64 * probes);
-    assert!(stats.gi_disoccluded <= probes);
+    assert!(
+        stats.gi_disoccluded < probes,
+        "no stable probes on a warm view"
+    );
     let [split, history, guide, still, moving, bins, mixed] = stats.probe_directions;
     assert!(mixed <= history.min(guide));
     assert!(split <= 16 * probes && history + guide - mixed <= 64 * probes);

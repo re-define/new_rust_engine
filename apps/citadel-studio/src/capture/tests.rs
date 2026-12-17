@@ -171,7 +171,7 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
 #[test]
 #[ignore = "requires Vulkan and the afterlight scene assets"]
 fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
-    use engine_render_core::{DenoiseMode, ParticleMode, RenderOptions};
+    use engine_render_core::{DenoiseMode, DirectMode, ParticleMode, RenderOptions, SurfaceMode};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
     let run = packages::StudioRun {
@@ -182,6 +182,9 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
         npcs: 0,
         render: RenderOptions {
             particles: ParticleMode::Off,
+            direct: DirectMode::Clustered,
+            reflections: SurfaceMode::Off,
+            denoise: DenoiseMode::Off,
             ..Default::default()
         },
     };
@@ -203,21 +206,28 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
         [0.; 2],
     );
 
-    // Freeze transforms and jitter, vary only the stochastic samples. Switch
-    // denoising on an existing renderer so stale resources cannot seed the run.
-    let mut measure = |mode| -> Result<f64> {
-        engine.render_config.options.denoise = mode;
+    // No TAA, glossy filter or stochastic direct lighting. Keep GI enabled
+    // and compare repeated cuts to a continuous camera on the same renderer.
+    let mut measure = |cut: bool| -> Result<f64> {
+        let mut history = [0u64; 2];
         let mut previous = Vec::<u8>::new();
         let mut delta = 0u64;
         for frame in 0..32 {
             let out = engine.step_frame(
                 cam.clone(),
-                FrameInput::WARMUP,
+                if cut || frame == 0 {
+                    FrameInput::WARMUP.with_camera_cut()
+                } else {
+                    FrameInput::WARMUP
+                },
                 frame >= 16,
                 None,
                 cel.phase,
             )?;
             if let Some(pixels) = out.rgba8 {
+                let [fresh, reused, ..] = out.metrics.gpu_stream.gather_history;
+                history[0] += u64::from(fresh);
+                history[1] += u64::from(reused);
                 delta += pixels
                     .chunks_exact(4)
                     .zip(previous.chunks_exact(4))
@@ -226,17 +236,24 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
                 previous = pixels;
             }
         }
+        let [fresh, reused] = history;
+        assert!(fresh > 0);
+        if cut {
+            assert_eq!(reused, 0);
+        } else {
+            assert!(reused * 2 > fresh);
+        }
         assert_eq!(previous.len(), (run.size[0] * run.size[1] * 4) as usize);
         Ok(delta as f64 / (15. * 3. * f64::from(run.size[0] * run.size[1])))
     };
-    let raw = measure(DenoiseMode::Off)?;
-    let filtered = measure(DenoiseMode::RelaxAtrous)?;
-    let bypass = measure(DenoiseMode::Off)?;
-    let restored = measure(DenoiseMode::RelaxAtrous)?;
+    let reset = measure(true)?;
+    let continuous = measure(false)?;
+    let repeat = measure(true)?;
+    let restored = measure(false)?;
     println!(
-        "Mean absolute RGB delta (8-bit) {raw:.4} -> {filtered:.4} -> {bypass:.4} -> {restored:.4}"
+        "Mean absolute RGB delta (8-bit) cuts {reset:.4}/{repeat:.4}, continuous {continuous:.4}/{restored:.4}"
     );
-    assert!(filtered.max(restored) < raw.min(bypass));
+    assert!(continuous.max(restored) < reset.min(repeat));
     Ok(())
 }
 

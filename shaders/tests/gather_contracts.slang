@@ -58,3 +58,25 @@ void gatherContracts(uint* r) {
     r[8]=gatherDepthTolerance(10,1,false,0.1)<base && gatherDepthTolerance(10,1,false,0.9)>base;
     r[9]=!movingPath(0.12,0.12,1) && movingPath(0.03,0,1) && !movingPath(0.03,0,10);
 }
+
+// A sparse table with three rows and one previous pose. The extra index
+// is alignment padding. Slot one rotates +90 degrees about Z and translates.
+void motionContracts(uint* r,uint64_t table) {
+    *(uint2*)table=uint2(3,4);
+    *(uint4*)(table+64)=uint4(0,1,0,0);
+    uint64_t expected=table+80;
+    float4* m=(float4*)expected;
+    m[0]=float4(-1,-1,0,2);
+    m[1]=float4(1,-1,0,-1);
+    m[2]=float4(0,0,0,3);
+    uint64_t rows=rayMotionRows(table,1);
+    r[0]=rayMotionRows(table,0)==0 && rows==expected;
+    r[1]=rayMotionRows(table,2)==0 && rayMotionRows(table,3)==0 && rayMotionRows(table,4)==0;
+    float3x3 basis=float3x3(1,0,0, 0,1,0, 0,0,1);
+    float3 p=float3(2,5,3),d=float3(3,-2,1);
+    r[2]=all(rayDisplacement(0,basis,p,0)==0);
+    r[3]=all(rayDisplacement(expected,basis,p,0)==float3(-5,-4,3));
+    r[4]=all(rayDisplacement(expected,basis,p,d)==float3(-3,-1,4));
+    basis=float3x3(0,-2,0, 2,0,0, 0,0,2);
+    r[5]=all(rayDisplacement(0,basis,p,d)==float3(4,6,2));
+}

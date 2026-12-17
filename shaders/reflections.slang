@@ -189,15 +189,15 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
             if(found && !onScreen){
                 SurfaceData s;
                 float spread=max(1.0/pc.height,0.25*rough*rough);
-                if(!hitSurface(cam,pc.bindings,ray,point,dir,spread,s)) return hit;
+                float speed;
+                bool dynamic;
+                if(!hitSurfaceMotion(cam,pc.bindings,ray,point,dir,spread,s,speed,dynamic)) return hit;
                 bool reused=false;
                 if(pc.cache!=0 && rough>0.15 && s.rough>0.25 && any(diffuseResponse(s)>0)) {
                     uint rev=((GpuMaterial*)cam.cull_materials_bda)[s.material].revision;
                     SurfaceRecord key=makeSurface(cam,s.p,s.ng,rev,diffuseResponse(s),s.emission);
                     RadianceRecord old;
-                    RayBinding binding=((RayBinding*)pc.bindings)[ray.instance+1];
-                    if((*(RayGeometry*)binding.batch).dynamicNormals==0 &&
-                       readCache(cam,pc.cache,key,old)) {
+                    if(!dynamic && readCache(cam,pc.cache,key,old)) {
                         value=unpackRadiance(old.outgoing);
                         reused=true;
                         incrementCounter(viewFeedback(cam),FB_CACHE_REFLECTED);

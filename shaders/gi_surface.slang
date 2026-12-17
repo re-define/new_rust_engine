@@ -73,8 +73,10 @@ bool decodeHit(GpuCamera cam,RayHit hit,float3 origin,float3 dir,
     if(screen && matchesRayMaterial(pc.bindings,hit,s.material))return true;
     screen=false;
     SurfaceData surface;
-    if(!hitSurface(cam,pc.bindings,hit,p,dir,0.07,surface))return false;
     s=(Surface)0;
+    // Dynamic surfaces never enter World Cache. The screen-probe fast
+    // response, however, needs measured motion even on skinned meshes.
+    if(!hitSurfaceMotion(cam,pc.bindings,hit,p,dir,0.07,surface,s.speed,s.moving))return false;
     s.p=p;
     s.n=surface.n;
     s.ng=surface.ng;
@@ -82,9 +84,6 @@ bool decodeHit(GpuCamera cam,RayHit hit,float3 origin,float3 dir,
     s.emission=surface.emission;
     s.material=surface.material;
     s.revision=((GpuMaterial*)cam.cull_materials_bda)[surface.material].revision;
-    RayBinding row=((RayBinding*)pc.bindings)[hit.instance+1];
-    s.moving=(*(RayGeometry*)row.batch).dynamicNormals!=0;
-    s.speed=s.moving?-1:0;
     return true;
 }
 #endif
