@@ -107,8 +107,8 @@ cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 | `--direct mega`、`--direct mega-full`、`--direct clustered` | 局部光附近闪点变化 | 光网格、光源采样和可见性。空间 GI 滤波不直接处理直接高光 |
 | `--rays hardware` 和 `--rays mega` | 先做屏幕求交是否影响遮挡和近处倒影 | 看 `GI traversal` 的 `screen_hit` 与 `reproject`。硬件确认位置后复用屏内光照只记在后者 |
 | `--light-samples 1`、`2` 和 `4` | 降低灯预算时的噪声与真实遮挡工作量 | 看 `MegaLights work`，用 `--direct clustered` 检查能量，阴影、GI 与曝光保持相同设置 |
-| `--gi gi12` 和 `--gi ibl` | 新显露区域残影变化 | GI 追踪、历史拒绝、深度和法线。两条路径的稳态亮度允许不同 |
-| `--light-guide screen`、`world` 和 `off` | 多光源提议历史对方差和首帧亮度有什么影响 | 固定 `--direct mega --local-shadows mega`，同时看 `World light guide`、`MegaLightsDirect`、`CommitLightGuide` 和 [屏幕与世界可见性记录](lighting/direct.md#七把测量留给下一帧) |
+| `--gi gi12`、`irradiance` 和 `ibl` | 区分屏幕探针、辐照度场和天空环境近似 | 在支持硬件查询的设备上检查屏幕支持、场页缺失和遮挡切换，比较恢复速度时同时记录稳态亮度 |
+| `--direct mega`、`mega-full` 和 `clustered` | 区分选灯、像素共享与枚举参考 | 固定投影模式，看 `MegaLights guide`、`MegaLights rays` 和 `MegaLights work`。[可见性位图](lighting/direct.md)只影响提案。计数器随在途帧槽回收，切换后留出回读时间 |
 | `--radiance-cache auto`、`world`、`directional` 和 `off` | 方向与表面缓存分别贡献多少 | 查看 `World cache hash`、`Gather per frame`、`Radiance cache` 与 `Probe coverage`。命中率和整帧时间一起看。详见[交点求光](lighting/hit-lighting.md)、[表面缓存](lighting/world-cache.md)和[方向缓存](lighting/radiance-cache.md) |
 | 自动阴影和 VSM | 树冠影子或动态物体影子不同 | 确认自动模式选中的后端，检查光追姿态或 VSM 缓存失效 |
 | 固定视角，只改变静态聚合策略 | 整个剪影改变 | 核对来源覆盖、首选页是否已就绪、投影误差和交接行是否被裁掉。逐像素示例见[切换连续性](afterlight.md#切换连续性) |
