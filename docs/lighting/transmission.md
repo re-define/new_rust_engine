@@ -6,9 +6,9 @@
 
 ## 1　哪些表面能启动透射
 
-[登记介质](../../crates/engine-render-core/src/gpu_scene/surfaces.rs#L238)要求 PBR、透射量大于零、次表面包裹为零。[帧内检查](../../crates/engine-render-core/src/gpu_scene/surfaces.rs#L120)再看是否仍有装配或本轮触及。[渲染系统](../../crates/render-effects/src/transmission.rs#L31)同时检查 `--transmission hybrid|screen|off`，默认 hybrid。像素入口还排除体素标志，读取实际材质和位置。树叶的 Alpha Cutout、包裹漫反射、水面着色和这里的介质穿透要分开排查。
+[登记介质](../../crates/engine-render-core/src/gpu_scene/surfaces.rs#L254)要求 PBR、透射量大于零、次表面包裹为零。[帧内检查](../../crates/engine-render-core/src/gpu_scene/surfaces.rs#L127)再看是否仍有装配或本轮触及。[渲染系统](../../crates/render-effects/src/transmission.rs#L31)同时检查 `--transmission hybrid|screen|off`，默认 hybrid。像素入口还排除体素标志，读取实际材质和位置。树叶的 Alpha Cutout、包裹漫反射、水面着色和这里的介质穿透要分开排查。
 
-[材质字段](../../shaders/common.slang#L204)存透射量、厚度米数、次表面量和薄片标志。折射率在 `coat.w`，吸收系数按 RGB 三通道、单位每米。相机先得到前表面的光照与[反射](reflection.md)，再算穿过物体的部分。
+[材质字段](../../shaders/common.slang#L206)存透射量、厚度米数、次表面量和薄片标志。折射率在 `coat.w`，吸收系数按 RGB 三通道、单位每米。相机先得到前表面的光照与[反射](reflection.md)，再算穿过物体的部分。
 
 ## 2　在一个界面上算折射
 
