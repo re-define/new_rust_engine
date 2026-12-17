@@ -1,56 +1,58 @@
-# engine-jobs · 工作线程与数据交接
+# engine-jobs · 并行任务、异步读盘和快照交接
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-jobs/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../crates/engine-jobs/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [追踪与 IO](../infrastructure.md)
 
-## 输入与输出
+相机转过街角时，三个消费者在等结果。剔除必须拿到本帧要画的实例，远楼细节暂时没读完可以先用父级，性能面板只关心最近一次完整快照。它们分别对应同步汇合的工作池、可稍后取结果的 IO 请求，以及允许跳过中间值的三缓冲。
 
-运行时创建游戏工作池和渲染工作池。各池有独立 Rayon 注册表，任务可借用本帧数据。渲染命令池的线程索引必须来自对应的渲染工作池。
+## 帧内任务什么时候结束
 
-## 执行顺序
+[WorkerPool](../../crates/engine-jobs/src/pool.rs#L24)持有自己的 Rayon 线程池。调用方把工作放进这个池，等这批工作结束才从接口返回，因此任务能借用这一帧的数据。上下文里的工作线程索引属于**当前池**，不能拿游戏池的下标访问渲染池的命令资源。帧号来自上层设置的标记，便于对齐 Trace。
 
-1. `WorkerPool::new` 设置线程名前缀和并发度。`total_slots` 供上层估计分块粒度，`set_frame_index` 把当前帧写进任务上下文。
-2. `parallel_for` 处理可独立划分的范围。`count_chunks_mut` 从互不重叠的可变切片启动任务并汇总计数，类型化 ECS 调度器按原型页拆分不冲突的作业。具有工作池、批次数大于一且总行数达到 256 时启用页并行。各页写入独立命令缓冲，完成后按系统和页顺序合并。小批次走串行路径。
-3. `try_map_chunks` 保持输入的逻辑次序。命令录制阶段即使晚提交的任务先完成，也要按原顺序组装。任一任务失败时返回错误，整批调用方中止后续提交。
-4. `TripleBuffer::split` 创建单写端和单读端。写端填完当前槽再 `publish`，读端调用 `latest` 换入最新已发布槽。中间发布允许被跳过。`current()` 只借用读端持有的槽，便于一个面板中的多处绘制读取同一帧。读端换槽需要可变借用，在旧引用使用期间不能换槽。跨线程共享读端还要求载荷实现 `Sync`。
+| 要分的工作 | 接口 | 汇合时得到什么 |
+| --- | --- | --- |
+| 一段互相独立的编号 | [parallel_for](../../crates/engine-jobs/src/pool.rs#L57) | 每项处理完毕，不保证执行先后 |
+| 修改互不重叠的行并统计 | [count_chunks_mut](../../crates/engine-jobs/src/pool.rs#L105) | 各片计数之和 |
+| 只运行本轮可并行的几项 | [for_each_selected_mut](../../crates/engine-jobs/src/pool.rs#L77) | 选中任务的局部结果，未选中项保持原状 |
+| 批量生成可能失败的结果 | [try_map_chunks](../../crates/engine-jobs/src/pool.rs#L125) | 成功时按输入切片顺序收集，失败时返回错误 |
 
-## 稀疏批次
+[World 批次](../../crates/engine-runtime/src/runtime/graph.rs#L408)可能只选出任务表里分散的几个系统。稀疏入口要求索引严格递增且不越界。它在任务索引中间切开，再用右半第一个索引切分可变数据。两边得到不重叠的切片，递归到单个任务才执行。**切片互斥只保护切片里的值**，任务引用同一份外部可写资源时，调度器仍要依据读写声明隔开它们。
 
-`WorkerPool::for_each_selected_mut` 按递增的任务索引递归切分可变切片，左右子任务互不重叠。World 图在[实测并行收益](../system-graphs.md#何时并行运行场景任务)足够时用它分发同批独立任务。短任务可在游戏线程按原顺序运行。每个任务只写自身命令缓冲，结束后由游戏线程顺序提交。它与 `World::select_mut` 作用不同，后者按带代次的实体 ID 从多页选择组件行。
+[渲染批次](../../crates/engine-render-core/src/context.rs#L228)有另一种要求。后半段命令可以先录完，但合成最终列表时要保持原分段顺序。若某一段失败，上层收到错误后不应提交残缺的列表。此前发生的外部副作用不会自动撤回。
 
 ## 共用 IO 工作池
 
-每个运行时有一个 [IoPool](../../crates/engine-jobs/src/io.rs)，与帧内 Rayon 工作池分开。World 分层、NDAG 页与 HLOD 网格分别从 `IoLane` 取得带类型的 `IoTicket`。提交先保留项数和估计字节，单项超限返回错误，暂时无位返回 `Ok(None)`，调用方保留需求并在后续帧重试。
+[运行时](../../crates/engine-runtime/src/runtime.rs#L475)单独创建阻塞 IO 工作者。[世界分区](../../crates/engine-world/src/streaming/queue.rs#L28)与[几何页](../../crates/engine-render-core/src/geometry_streaming.rs#L325)等消费者共享线程，各自有条数和预计字节额度。这样能限制未处理数据的积压，磁盘与总队列仍会被不同来源共同占用。
 
-[工作线程](../../crates/engine-jobs/src/io/worker.rs)按优先级、等待时长、提交顺序选择任务。可按文件路径与代次复用句柄，再由调用方闭包解码及校验。GT 或 RT 轮询并校验来源，在自己的发布点安装。请求升级沿用原票据。释放票据可取消未运行项，执行中取消等工作退出才归还配额。完成但无人领取的数据按丢弃处理，避免重复结算。停机停止接单、唤醒工作线程并等待退出。队列与 Trace 对照见[基础设施](../infrastructure.md#共用异步-io)。
+### 从提出需求到安装
 
-## 选用并行入口
+1. [try_submit](../../crates/engine-jobs/src/io.rs#L271)先判定单项是否可能容纳。永远放不下时立刻返回错误。若只是全局队列或本通道暂时没有余量，返回 `Ok(None)`，消费者保留需求，之后再试。接受请求才预留额度并交出带类型的 `IoTicket`。
+2. [挑选工作](../../crates/engine-jobs/src/io.rs#L50)将优先级与排队以来已经发出的任务数合在一起。等待越久，得分越高。同分时旧请求优先。镜头靠近时可用 `promote` 提升仍在等待的请求，无需再提交一份。
+3. [工作线程](../../crates/engine-jobs/src/io/worker.rs#L13)取出任务再执行。[范围读取](../../crates/engine-jobs/src/io/worker.rs#L60)按路径和注册代次复用每个工作者自己的文件句柄。相同路径换过文件时，调用方必须同步更新代次，才能避免沿用旧文件。预留量和实读字节分别统计。
+4. [poll](../../crates/engine-jobs/src/io.rs#L217)非阻塞领取一次结果。尚未完成时继续做别的工作。读盘失败、操作异常或执行器断开都会作为错误送回。已经取过后再次轮询也会得到空值，消费方应及时移走完成的票据。
+5. 完成 IO 只表示数据到了。消费者还要核对资源身份、解码内容、确认需求仍在并安全安装。[IoReceipt](../../crates/engine-jobs/src/io.rs#L190)可以跟着结果继续走，最终把请求来源和安装时刻联系起来。
 
-| 工作 | 输入应满足什么条件 | 结果如何交回 |
-| --- | --- | --- |
-| 计算每批角色意图 | 角色互不改写，共用只读查询，行为允许工作线程执行 | 工作池填本批结果，游戏线程统一写回 |
-| 录制独立命令 | 每个任务可取得本池对应线程的命令池，任务有固定逻辑顺序 | `try_map_chunks` 保留顺序，失败交给上层终止该轮 |
-| 执行一批场景系统 | 依赖图已确认独立，索引有序且没有重复 | `for_each_selected_mut` 分开借用，任务结束才应用结构命令 |
-| 只需要最新观测值 | 允许跳过中间版本 | 单生产者和单消费者调用 [TripleBuffer](../../crates/engine-jobs/src/triple_buffer.rs) |
-| 后台读取文件区间并验证 | 结果可以跨帧交付，持有独立数据和来源版本 | `IoLane::try_submit`，主循环轮询票据 |
+### 取消后为什么暂时还申请不到新页
 
-创建、删除、按键边沿以及必须逐项确认的资源释放都需要可靠的消息或提交记录。把它们塞进只保留最新值的通道会丢掉中间事件。
+若镜头突然掉头，丢弃[票据](../../crates/engine-jobs/src/io.rs#L243)会尝试撤销需求。仍在队列里时可直接移除。若工作线程已经开始读，取消只能使之后的结果失去接收者，正在进行的工作仍可能用到缓冲。[Permit](../../crates/engine-jobs/src/io.rs#L167)在最后一份引用释放时才归还实际预留额度。即使任务成功完成，未释放的票据也会占着额度。
 
-[运行时](../../crates/engine-runtime/src/runtime.rs)默认按可用并行度选择游戏池大小，渲染池按配置限制到 2 至 6。定位并行负收益时记录任务数、最长任务、总任务耗时和从派发到收齐的墙钟时间。长尾单任务会限制并行收益。对照 `ordered_chunks_handle_errors_and_nested_use` 和 `panic_is_propagated_and_pool_is_reusable` 检查错误后的复用。
+因此要把“已经得出执行结果”和“可以把额度交给下一个请求”分开观察。完成与取消通过一次终态判断竞争，已完成但没有被使用的结果可以被丢弃，不能再记一次取消。
 
-## 调用关系与源码
+## 哪种数据允许跳过
 
-| 方向 | 工作区包 |
+[TripleBuffer::split](../../crates/engine-jobs/src/triple_buffer.rs#L22)分出唯一写端和读端。两端各持有一槽，第三槽负责交换。写端填好数据后调用 `publish`。读端调用 `latest` 时若有更新，原子换入最近发布的槽。随后可多次用 `current` 读取同一版，直到主动换入下一版。
+
+若写端连续发布三次，读端只刷新一次，就可能直接看到第三份。[性能面板](../../crates/engine-telemetry/src/bridge.rs#L158)可以接受。创建与销毁实体、按键边沿、必须执行的释放动作应使用能逐项交付的通道。
+
+## 工作区依赖
+
+| 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-core](engine-core.md) |
-| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-telemetry](engine-telemetry.md)（bridge）、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
+| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-telemetry](engine-telemetry.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
 
-[pool.rs](../../crates/engine-jobs/src/pool.rs) · [triple_buffer.rs](../../crates/engine-jobs/src/triple_buffer.rs)
+## 验证
 
-## 排查和验证
-
-需要每条都消费的物理命令和输入事件应走可靠队列。工作任务内部写共享全局状态会绕过切片的互斥保证，尤其要检查嵌套任务使用的上下文。
-
-运行池测试中的嵌套调用、错误传播和顺序检查。再看 Afterlight 的 `CPU Agent controllers`，同时记录任务数和工作线程配置。
+[嵌套与错误传播](../../crates/engine-jobs/src/pool.rs#L174)验证分片结果的顺序。[取消中的配额](../../crates/engine-jobs/src/io/tests.rs#L163)刻意让读者停在执行途中，[老请求提权](../../crates/engine-jobs/src/io/tests.rs#L90)检查持续高优先级输入下旧需求仍能被选中。
 
 ```powershell
 cargo test --locked -p engine-jobs
