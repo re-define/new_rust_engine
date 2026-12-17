@@ -72,12 +72,13 @@ void classify<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
                     auditSum(vf.feedback_bda,FB_AUDIT_VM_PIXELS,1);
                     auditSum(vf.feedback_bda,FB_AUDIT_VM_OPS,((uint*)mat.program)[0]);
                     auditSum(vf.feedback_bda,FB_AUDIT_VM_MAPS,countbits(mat.texture_mask&7u));
-                    // Distinct interpreted programs in this screen-space wave.
+                    // Keep the full address without requiring shaderSubgroupExtendedTypes.
+                    uint2 address = uint2(uint(mat.program), uint(mat.program >> 32u));
                     uint n=0;
                     bool pendingProgram=true;
                     while (WaveActiveAnyTrue(pendingProgram)) {
                         if (pendingProgram)
-                            pendingProgram=mat.program!=WaveReadLaneFirst(mat.program);
+                            pendingProgram=any(address != WaveReadLaneFirst(address));
                         ++n;
                     }
                     if (WaveIsFirstLane()) {
