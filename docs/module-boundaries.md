@@ -70,7 +70,7 @@ sequenceDiagram
 
 ### 谁决定信号的内存布局
 
-以直接光为例。[lighting_stride](../crates/engine-render-core/src/layout.rs#L70) 规定记录步长。[分配端](../crates/render-lighting/src/direct.rs#L324) 用它计算缓冲长度，[构建脚本](../crates/engine-render-core/build.rs#L199) 将同一常量导出给着色器。[DirectSignal](../shaders/direct_signal.slang#L7) 的大小断言能发现 CPU 认为的记录长度与着色器不符，否则第二个像素就可能从错误位置开始读。
+以直接光为例。[lighting_stride](../crates/engine-render-core/src/layout.rs#L86) 规定记录步长。[分配端](../crates/render-lighting/src/direct.rs#L324) 用它计算缓冲长度，[构建脚本](../crates/engine-render-core/build.rs#L205) 将同一常量导出给着色器。[DirectSignal](../shaders/direct_signal.slang#L7) 的大小断言能发现 CPU 认为的记录长度与着色器不符，否则第二个像素就可能从错误位置开始读。
 
 大小相等仍可能读错。交换漫反射与镜面分量、改变置信度的含义、把“光源被挡住的有效黑样本”记成“本次没有样本”，编译器都未必能发现。前者应该让历史响应阴影，后者可能需要邻域补充。改记录时应同时读 [写入方](../shaders/lighting_direct.slang)、[读取方](../shaders/direct_denoise.slang) 和 [滤波说明](lighting/direct-filter.md)。
 
@@ -94,7 +94,7 @@ sequenceDiagram
 
 ## 如何复核一次扩展
 
-先跑 [依赖检查](../crates/engine-runtime/tests/module_boundaries.rs) 和 [装配测试](../crates/engine-runtime/src/render_systems/tests.rs#L203)。后者还验证别名寿命、固定节点和逻辑输入。再用 [GPU 图测试](../crates/engine-render-core/src/rdg/tests.rs#L494) 检查实际资源。逻辑图合法并不能证明着色器访问全部写对。
+先跑 [依赖检查](../crates/engine-runtime/tests/module_boundaries.rs) 和 [装配测试](../crates/engine-runtime/src/render_systems/tests.rs#L209)。后者还验证别名寿命、固定节点和逻辑输入。再用 [GPU 图测试](../crates/engine-render-core/src/rdg/tests.rs#L494) 检查实际资源。逻辑图合法并不能证明着色器访问全部写对。
 
 ```powershell
 cargo test --locked -p engine-runtime --test module_boundaries
