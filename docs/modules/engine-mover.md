@@ -62,7 +62,12 @@
 
 ```powershell
 cargo test --locked -p engine-mover
-cargo test --locked -p citadel-studio afterlight_delivery_motion
+```
+
+以下集成测试需要 Vulkan 设备和已处理的 Afterlight 资产，常规测试会跳过它。
+
+```powershell
+cargo test --release --locked -p citadel-studio afterlight_delivery_motion -- --ignored --nocapture
 ```
 
 排查“停住时抖动”时，同时比较固定步号、脚底、胶囊中心和显示姿态。脚底稳定而脚掌跳动时，继续检查 [动画采样和接触约束](engine-uaf.md)。脚底本身反复离地时，先查 [查询世界](engine-physics.md) 中的支撑形状、分区就绪和身体偏移。
