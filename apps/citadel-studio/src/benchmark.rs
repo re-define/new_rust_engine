@@ -175,6 +175,7 @@ pub(super) fn run_benchmark(
     let mut direct_history = [0u64; 4];
     let mut gather_history = [0u64; 4];
     let mut mega_work = [0u64; 4];
+    let mut mega_traversal = [0u64; 4];
     let mut mega_guidance = [0u64; 4];
     let mut directional = [0u64; 9];
     let mut peak_radiance_pages = [0u32; 2];
@@ -297,6 +298,7 @@ pub(super) fn run_benchmark(
         }
         for (totals, counters) in [
             (&mut mega_work, gs.mega_work),
+            (&mut mega_traversal, gs.mega_traversal),
             (&mut mega_guidance, gs.mega_guidance),
             (&mut direct_history, gs.direct_history),
             (&mut gather_history, gs.gather_history),
@@ -876,6 +878,10 @@ pub(super) fn run_benchmark(
     }
     if mega_work[0] != 0 {
         let [cells, queries, holes, accepted] = mega_work.map(|v| v as f64 / n);
+        let [blocked, clear, hw, contact] = mega_traversal.map(|v| v as f64 / n);
+        println!(
+            "MegaLights rays   screen_occluded={blocked:.1} screen_clear={clear:.1} hardware={hw:.1} contact={contact:.1}"
+        );
         let [guided, visible, hidden, merged] = mega_guidance.map(|v| v as f64 / n);
         println!(
             "MegaLights work  {cells:.0} cells, {queries:.0} shadow queries, {holes:.0} holes, {accepted:.0} supported ({:.2}%) per frame",

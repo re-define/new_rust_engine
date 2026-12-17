@@ -103,10 +103,6 @@ struct SampleSequence {
 float4 stratified4(float phase,uint count=4) {
     return min((float4(0,1,2,3)+phase)/float(count),asfloat(0x3f7fffffu));
 }
-uint2 samplePhase(uint frame) {
-    // The tiled rank texture has eight bits per dimension.
-    return sobolBits(frame&255u)>>24u;
-}
 // A fixed slice keeps receiver positions stable. Direction and proposal
 // samples advance through the periodic 2D vector field.
 uint2 noiseTile(uint2 cell,uint frame) {
@@ -115,13 +111,6 @@ uint2 noiseTile(uint2 cell,uint frame) {
 }
 uint2 blueRanks(uint table,uint2 cell,uint frame) {
     return uint2(round(gTextures[table].Load(int3(noiseTile(cell,frame),0)).xy*255.0));
-}
-// Keep the static jitter independent of the first dynamic sample at this cell.
-uint2 fixedRanks(uint table,uint2 cell) {
-    return blueRanks(table,cell+NOISE_TILE_SIDE/2,0);
-}
-float2 shiftedRanks(uint2 ranks,uint frame) {
-    return (float2(ranks^samplePhase(frame))+0.5)/256.0;
 }
 float blueScalar(uint table,uint2 cell,uint frame) {
     float2 bytes=round(gTextures[table].Load(int3(noiseTile(cell,frame),0)).zw*255.0);

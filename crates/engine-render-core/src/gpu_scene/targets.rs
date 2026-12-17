@@ -14,6 +14,8 @@ pub struct HiZLayout {
     /// `(width, height, float_offset)` for each mip level starting at half-res.
     pub mips: Vec<(u32, u32, u32)>,
     pub footer_offset: u32,
+    /// Same level offsets as the culling pyramid. Reverse Z stores maxima here.
+    pub nearest_offset: u32,
     pub total_floats: u32,
 }
 
@@ -35,12 +37,14 @@ impl HiZLayout {
             h = h.div_ceil(2).max(1);
         }
         let footer_offset = offset;
-        let total_floats = footer_offset + 24;
+        let nearest_offset = (footer_offset + 24).next_multiple_of(4);
+        let total_floats = nearest_offset + offset;
         Self {
             mip0_width,
             mip0_height,
             mips,
             footer_offset,
+            nearest_offset,
             total_floats,
         }
     }

@@ -36,6 +36,17 @@ pub enum SecondaryRays {
     Hardware,
     Screen,
 }
+impl SecondaryRays {
+    /// Pretrace against visible depth. The scene intersection backend is
+    /// independent: a strict hardware run always bypasses screen traversal.
+    pub fn screen_first(self, hardware: bool) -> bool {
+        match self {
+            Self::Auto => !hardware,
+            Self::Mega | Self::Screen => true,
+            Self::Hardware => false,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LocalShadows {
     #[default]

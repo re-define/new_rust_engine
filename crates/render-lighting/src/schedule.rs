@@ -117,6 +117,8 @@ pub fn add_direct_systems(g: &mut RenderSystemGraph) {
                 "View",
                 "Visibility",
                 "LightProposals",
+                "HiZ",
+                "ShadingMask",
                 "TLAS",
                 "LightBuffer",
                 "Materials",
@@ -220,6 +222,7 @@ fn world_cache(g: &mut RenderSystemGraph) {
         S::new("TraceWorldCache")
             .reads(&[
                 "View",
+                "HiZ",
                 "WorldDirectory",
                 "SkyPrefilter",
                 "WorldLightGrid",
@@ -277,14 +280,7 @@ fn place_probes(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("GiPlaceUniform")
-            .reads(&[
-                "View",
-                "GiResources",
-                "GBuffer",
-                "Materials",
-                "MotionVectors",
-                "Visibility",
-            ])
+            .reads(&["View", "GiResources", "GBuffer", "Materials", "Visibility"])
             .writes(&["UniformProbes"]),
         Gi12::Place,
     );
@@ -295,7 +291,6 @@ fn place_probes(g: &mut RenderSystemGraph) {
                 "UniformProbes",
                 "GBuffer",
                 "Materials",
-                "MotionVectors",
                 "Visibility",
             ])
             .writes(&["UncoveredSurfaces"]),
@@ -420,6 +415,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
         S::new("GiTrace")
             .reads(&[
                 "View",
+                "HiZ",
                 "CloudDensity",
                 "GiSeeds",
                 "GiRayQueue",

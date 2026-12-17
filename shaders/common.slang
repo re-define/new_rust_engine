@@ -677,7 +677,7 @@ bool reconstructWorldPosFromVis64(
     return true;
 }
 
-/// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA descriptor table.
+/// Frame-local address table for surface reconstruction and depth tracing.
 struct GpuVisFrameDesc {
     uint64_t camera_bda;
     uint64_t vis64_bda;
@@ -703,6 +703,7 @@ struct GpuVisFrameDesc {
     uint64_t svt_feedback_bda;
     uint64_t soft_tri_p1_bda;          // Compute SW micro-triangle cluster jobs (Pass 1)
     uint64_t soft_tri_p2_bda;          // Compute SW micro-triangle cluster jobs (Pass 2)
+    uint64_t nearest_depth_bda; // Reverse-Z closest pyramid, half resolution through 1x1
 };
 
 // =============================================================================
@@ -1008,6 +1009,26 @@ uint compactBits1By1(uint x) {
     x = (x ^ (x >> 1u)) & 0x33333333u;
     x = (x ^ (x >> 2u)) & 0x0F0F0F0Fu;
     return x;
+}
+
+// A single nibble serves binning and visible shadow tests. Class 7 is
+// reserved so a sky word can never alias a material or a shadow caster.
+uint shadingClass(uint bin,bool casts) {
+    static_assert(MATERIAL_BIN_COUNT<=7, "The visibility nibble requires a reserved sky class");
+    return bin|(casts?8u:0u);
+}
+uint shadingBin(uint code) {return code&7u;}
+bool shadowCaster(uint code) {return (code&8u)!=0 && shadingBin(code)<MATERIAL_BIN_COUNT;}
+uint tileMorton(uint2 px) {
+    uint2 v=px&7u;
+    v=(v|(v<<2u))&0x13u;
+    v=(v|(v<<1u))&0x15u;
+    return v.x|(v.y<<1u);
+}
+uint shadingAt(uint64_t mask,uint2 size,uint2 px) {
+    uint tile=(px.y>>3)*((size.x+7u)>>3)+(px.x>>3);
+    uint lane=tileMorton(px);
+    return (((uint*)mask)[tile*8u+(lane>>3u)]>>((lane&7u)*4u))&15u;
 }
 
 uint2 decodeMorton2D(uint idx) {

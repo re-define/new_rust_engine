@@ -69,15 +69,20 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     float3 origin=ray.origin;
     float3 dir=ray.direction;
     uint64_t feedback=viewFeedback(cam);
-    bool screen=!ray.skipScreen && screenRay(cam,origin,dir,RC_EXTENT,target,direct);
+    float limit=RC_EXTENT;
+#ifdef USE_RAY_QUERY
+    RcRegion region=(RcRegion)0;
+    bool farField=ray.hasFar && rcRegion(cam,ray.point,region);
+    if(farField)limit=rcNearEnd(region.level);
+#endif
+    // Only a primary gather ray starts at a validated screen receiver.
+    bool screen=!continuation && !ray.skipScreen && (cam.camera_flags&CAMERA_FLAG_HARDWARE_TRACE)==0 &&
+        screenRay(cam,origin,dir,limit,target,direct);
     if(continuation)incrementCounter(feedback,FB_GI_BOUNCES);
     else accumulateCounter(feedback,FB_GI_SCREEN_FIRST,uint(screen));
     if(!screen) {
 #ifdef USE_RAY_QUERY
         incrementCounter(feedback,continuation?FB_GI_HW_BOUNCE:FB_GI_HW_FIRST);
-        RcRegion region=(RcRegion)0;
-        bool farField=ray.hasFar && rcRegion(cam,ray.point,region);
-        float limit=farField?rcNearEnd(region.level):RC_EXTENT;
         RayHit hit;
         bool found=closestSurface(cam,pc.bindings,pc.tlas,origin,dir,limit,hit);
         if(!found && farField) {
@@ -122,12 +127,12 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
         direct=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,
             target.p,target.ng,target.n,target.diffuse,target.emission,path);
     }
-#endif
     if(!continuation && any(target.diffuse>0)) {
         uint seed=mixBits(job^mixBits(cam.screen_and_counts.w));
         float3 next=cosineDirection(target.n,seed^0x5763b91du);
         enqueueBounce(offsetSurface(target.p,target.ng,next),next,target.diffuse*air.w,ray.output);
     }
+#endif
     return throughAir(air,direct);
 }
 

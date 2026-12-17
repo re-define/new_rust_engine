@@ -94,7 +94,7 @@ pub struct DynamicFrameBuffers {
     /// Per-bin counters, offsets and indirect dispatch dimensions.
     pub mat_bin_meta_buf: GpuBuffer,
     pub mat_args_buf: GpuBuffer,
-    /// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA descriptor table (`GpuVisFrameDesc`)
+    /// Address table shared by visibility, shading, and screen traces.
     pub vis_frame_buf: GpuBuffer,
     /// Double-buffered 128-byte scene-agnostic `GpuWorldSurfaceParams` uniform buffer (zero Frame N-1 race!).
     pub world_surface_buf: GpuBuffer,

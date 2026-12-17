@@ -43,7 +43,7 @@ pub(super) struct HiZPush {
     pub(super) dst_offset: u32,
     pub(super) footer_offset: u32,
     pub(super) mode: u32,
-    pub(super) _pad0: u32,
+    pub(super) nearest_offset: u32,
     pub(super) _pad1: u32,
 }
 const _: () = assert!(std::mem::size_of::<HiZPush>() == 56);

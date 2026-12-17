@@ -27,17 +27,6 @@ struct ProbeLayout {
     }
 };
 
-// The published sample always includes new evidence. A short lifetime,
-// low confidence or a moving hit may limit the carried history.
-struct ProbeUpdate {
-    float measurements,history;
-    float count() {return measurements+history;}
-    float fraction() {return measurements/count();}
-};
-ProbeUpdate probeUpdate(float incoming,float prior,float limit,float confidence) {
-    ProbeUpdate step={incoming,min(prior,limit)*saturate(confidence)};
-    return step;
-}
 bool withinLifetime(uint frame,uint measured,uint ttl) {
     return frame-measured<=ttl;
 }

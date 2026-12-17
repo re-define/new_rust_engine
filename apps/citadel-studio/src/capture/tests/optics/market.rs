@@ -255,5 +255,34 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
     } else {
         assert_eq!(specular, [0; 4]);
     }
+    if !resample && !interactive {
+        use engine_render_core::SecondaryRays;
+        // The wet paving contains both a short blocked segment and rays
+        // that must leave the screen. Switch back without recreating the view.
+        let mut phase = PRE + FRAMES;
+        for rays in [
+            SecondaryRays::Hardware,
+            SecondaryRays::Mega,
+            SecondaryRays::Auto,
+        ] {
+            engine.render_config.options.rays = rays;
+            // Counters are read at frame-slot retirement, not at image readback.
+            for _ in 0..engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT {
+                draw(&mut engine, phase, false, false)?;
+                phase += 1;
+            }
+            let stats = draw(&mut engine, phase, false, true)?.metrics.gpu_stream;
+            phase += 1;
+            let [blocked, clear, hardware, contact] = stats.mega_traversal;
+            assert_eq!(contact, 0);
+            assert!(hardware > 0);
+            assert_eq!(blocked + clear + hardware, stats.mega_work[1]);
+            assert_eq!(blocked > 0, rays == SecondaryRays::Mega, "{rays:?}");
+            assert_eq!(stats.gi_traversal[0] > 0, rays == SecondaryRays::Mega);
+            if rays != SecondaryRays::Mega {
+                assert_eq!(clear, 0);
+            }
+        }
+    }
     Ok(())
 }

@@ -110,6 +110,8 @@ pub struct GpuStreamStats {
     pub mega_guidance: [u32; 4],
     /// Valid cells, shadow queries, unsupported and supported full-rate receivers.
     pub mega_work: [u32; 4],
+    /// Screen blockers, completed visible segments, hardware queries, contact-only queries.
+    pub mega_traversal: [u32; 4],
     /// Fresh, reprojected, bicubic and history-only direct receivers.
     pub direct_history: [u32; 4],
     /// Fresh, reprojected, fast-updating and age-limited final gather receivers.

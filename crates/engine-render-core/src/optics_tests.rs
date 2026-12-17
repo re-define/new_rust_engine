@@ -32,14 +32,14 @@ fn optical_shader_contracts() -> Result<()> {
     let heap = BindlessHeap::new(device.clone())?;
     let mut pool = PipelinePool::new(device.clone(), heap.pipeline_layout);
     let cs = pool.compute(&code)?;
-    const TESTS: usize = 169 + 32 + 10 + 15 + 12 + 6;
-    const SCRATCH_OFFSET: usize = 1024;
+    const TESTS: usize = 169 + 32 + 10 + 15 + 12 + 6 + 12;
+    const SCRATCH_OFFSET: usize = 2048;
     const _: () = assert!(TESTS * 4 <= SCRATCH_OFFSET);
     let output = GpuBuffer::new(
         device.clone(),
         MemoryClass::Readback,
         "Optical checks",
-        (SCRATCH_OFFSET + 160) as u64,
+        (SCRATCH_OFFSET + 2048) as u64,
         vk::BufferUsageFlags::STORAGE_BUFFER,
         MemoryLocation::GpuToCpu,
     )?;

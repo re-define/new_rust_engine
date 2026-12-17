@@ -46,9 +46,8 @@ pub enum DirectLighting {
     Shade,
 }
 
-/// In-place proposals between Generate and Visibility. A replacement
-/// may update weights and sample IDs but must preserve exact anchors,
-/// packet owners and the queue header. See light_packet.slang.
+/// A single entry owns every selected light for one receiver. Visibility
+/// updates the weights in place and publishes all votes in the same pass.
 #[derive(Clone, Copy)]
 struct LightProposals {
     packets: ComputeBuffer,
@@ -202,6 +201,13 @@ impl RenderSystem for DirectLighting {
         } else {
             0
         };
+        let screen_first = matches!(self, Visibility) && tlas != 0 && opts.rays.screen_first(true);
+        if screen_first {
+            buffers.extend([
+                (rdg.track_buffer(t.hiz_pyramid_buf.handle), Read),
+                (rdg.track_buffer(t.shading_mask_buf.handle), Read),
+            ]);
+        }
         if cutouts == 0 {
             buffers.push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
             if !matches!(self, Visibility) {
@@ -248,7 +254,7 @@ impl RenderSystem for DirectLighting {
             noise: scene.lighting_luts.blue_noise,
             flags: u32::from(env.config.shadows_enabled())
                 | (u32::from(env.config.local_shadows_enabled()) << 1)
-                | (u32::from(opts.rays != engine_render_core::SecondaryRays::Hardware) << 2)
+                | (u32::from(screen_first) << 2)
                 | (u32::from(stride == 1) << 3)
                 | ((opts.light_samples as u32) << 4),
             ..LightingPush::zeroed()

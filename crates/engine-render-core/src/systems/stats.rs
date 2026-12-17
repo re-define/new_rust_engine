@@ -56,6 +56,7 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
         .unwrap();
     for (out, base) in [
         (&mut st.mega_work, feedback::MEGA_CELLS),
+        (&mut st.mega_traversal, feedback::MEGA_SCREEN_BLOCKED),
         (&mut st.mega_guidance, feedback::MEGA_GUIDED),
         (&mut st.direct_history, feedback::DIRECT_VALID),
         (&mut st.gather_history, feedback::GI_PIXEL_VALID),

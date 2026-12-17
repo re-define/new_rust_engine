@@ -32,7 +32,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint2 local_px = decodeMorton2D(gtid.x);
     uint2 px = groupID.xy * 8u + local_px;
 
-    uint bin = (sTileBins[gtid.x >> 3u] >> ((gtid.x & 7u) * 4u)) & 0xFu;
+    uint bin = shadingBin((sTileBins[gtid.x >> 3u] >> ((gtid.x & 7u) * 4u)));
     bool has_pixel = (bin < MATERIAL_BIN_COUNT) && (px.x < pc.width) && (px.y < pc.height);
 
     GpuShadingBinMeta* meta = (GpuShadingBinMeta*)vf.mat_bin_meta_bda;

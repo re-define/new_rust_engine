@@ -8,6 +8,8 @@ import common;
 #include "tests/emitter_contracts.slang"
 #include "gi_control.slang"
 #include "ray_motion.slang"
+#include "screen_depth_trace.slang"
+#include "tests/depth_contracts.slang"
 #include "tests/gather_contracts.slang"
 #include "sampling/microfacet.slang"
 #include "sampling/ray_origin.slang"
@@ -218,11 +220,14 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[70]=leaves.x>MIN_PROBE_WEIGHT && leaves.y==depthMetric.y;
     r[71]=chooseProbe(float4(0,1,0,0),0)==1 && chooseProbe(float4(1,0,1,0),.5)==2 &&
         chooseProbe(float4(1,0,0,2),1)==3 && chooseProbe(float4(0,.01,0,0),.92)==1;
-    // Non-divisible groups still cover every requested tile without overflow.
+    // A partial last column keeps both rows in the rotation and never
+    // wraps a representative to the next scanline.
     uint visited=0;
-    for(uint f=0;f<4;f++)for(uint j=0;j<3;j++)
-        visited|=1u<<rotatingMember(j,4u,10u,f);
-    r[72]=visited==1023u && rotatingMember(0,1,1,31)==0;
+    for(uint f=0;f<4;f++) {
+        uint2 edge=lightRepresentative(uint2(320,1),uint2(641,359),f);
+        visited|=edge.x==640?1u<<edge.y:1u;
+    }
+    r[72]=visited==12;
     b=a;
     b.position^=128u<<8;
     r[73]=worldKey(a)==worldKey(b) && worldTag(a)!=worldTag(b) && !sameSurface(a,b);
@@ -329,12 +334,13 @@ void main(uint3 thread:SV_DispatchThreadID) {
         probeHitAgreement(float3(0,0,1),float3(1,0,0),1,40)==0 &&
         probeHitAgreement(float3(0,0,1),float3(1,0,0),40,40)>0.8;
     r[103]=cellArea(0)==1 && cellArea(1)+cellArea(2)+cellArea(3)+cellArea(4)==1;
-    uint strata=0;
-    for(uint j=0;j<16;j++){
-        uint2 xy=uint2(shiftedRanks(uint2(234u,21u),j)*4);
-        strata|=1u<<(xy.x+4u*xy.y);
+    uint2 slices=0;
+    for(uint j=0;j<64;j++) {
+        uint2 xy=noiseTile(uint2(7,11),j)/NOISE_TILE_SIDE;
+        uint slice=xy.x+NOISE_FRAMES_PER_ROW*xy.y;
+        slices[slice>>5]|=1u<<(slice&31u);
     }
-    r[104]=strata==65535 && all(samplePhase(271)==samplePhase(15));
+    r[104]=all(slices==0xffffffffu) && all(noiseTile(uint2(7,11),64)==uint2(7,11));
     r[105]=linearGroup(uint3(7,1,0))==DISPATCH_ROW_GROUPS+7 &&
            linearThread64(uint3(12,3,0))==3*64*DISPATCH_ROW_GROUPS+12;
     r[106]=all(abs(equalAreaDirection(equalAreaUV(normalize(float3(-1,-2,-3))))-
@@ -367,7 +373,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[111]=subdivisions && sizeof(RcPage)==STRIDE_RC_PAGE;
     r[112]=!rcKeepUnused(1,2,false) && rcKeepUnused(51,51,true) && !rcKeepUnused(51,50,true)
         && rcKeepUnused(51,52-RC_KEEP,false) && !rcKeepUnused(51,51-RC_KEEP,false);
-    r[113]=all(rcWrap(int3(-49,0,-1))==uint3(47,0,47)) &&
+    r[113]=all(rcVolume.wrap(int3(-49,0,-1))==uint3(47,0,47)) &&
            rcIndex(int3(-49,2,0),0)==rcIndex(int3(-1,2,0),0);
     float avgFlux=0;
     [loop]for(uint k=0;k<256;k++)avgFlux+=diffuseDensity(single,equalAreaCenter(k,16))/256.0;
@@ -380,8 +386,8 @@ void main(uint3 thread:SV_DispatchThreadID) {
     // Use a runtime coordinate. Literal remainders may be folded by the
     // front end before the driver's SPIR-V arithmetic ever runs.
     int delta=int(thread.x);
-    r[116]=all(rcWrap(int3(-24,-48,-49)+delta)==uint3(24,0,47)) &&
-           all(rcWrap(int3(0x80000000u,0x7fffffffu,0x80000001u)+delta)==uint3(16,31,17));
+    r[116]=all(rcVolume.wrap(int3(-24,-48,-49)+delta)==uint3(24,0,47)) &&
+           all(rcVolume.wrap(int3(0x80000000u,0x7fffffffu,0x80000001u)+delta)==uint3(16,31,17));
     GpuCamera ringCam=(GpuCamera)0;
     ringCam.cacheAnchor=int3(0,85,0)+delta;
     int3 probeCell=int3(-1,326,2)+delta;
@@ -541,5 +547,6 @@ void main(uint3 thread:SV_DispatchThreadID) {
     emitterContracts(r+201);
     gatherContracts(r+211);
     irradianceContracts(r+226);
-    motionContracts(r+238,pc.output+1024);
+    motionContracts(r+238,pc.output+2048);
+    depthContracts(r+244,pc.output+2304);
 }

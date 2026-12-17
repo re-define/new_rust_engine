@@ -271,6 +271,9 @@ impl RenderSystem for Gi12 {
                 }
             }
         }
+        if matches!(self, Trace) && env.config.options.rays.screen_first(ray_query) {
+            buffers.push((rdg.track_buffer(t.hiz_pyramid_buf.handle), Read));
+        }
         if matches!(self, Schedule) {
             pc.ray_lights = brdf.address;
             images.push(Image::all(bb.motion_vectors, Usage::ShaderSampledRead));

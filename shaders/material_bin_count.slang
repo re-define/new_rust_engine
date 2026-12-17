@@ -38,6 +38,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     bool has_pixel = false;
     uint bin = 15u; // 0xF = Sky / out-of-bounds sentinel
+    bool casts = false;
     if (in_bounds) {
         uint64_t v = ((uint64_t*)vf.vis64_bda)[px.y * pc.width + px.x];
         if (v == 0ull) {
@@ -50,6 +51,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint part_slot;
             decodeVisInstanceAndPart(vf, vis_id, inst_idx, part_slot);
             GpuDrawInstance inst = ((GpuDrawInstance*)vf.instances_bda)[inst_idx];
+            casts=(instFlags(inst)&(INST_FLAG_CAST_SHADOW_NEAR|INST_FLAG_CAST_SHADOW_FAR))!=0;
             uint mat_idx = inst.material_idx;
             if (part_slot != ASSEMBLY_PART_NONE) {
                 GpuCamera cam = *(GpuCamera*)vf.camera_bda;
@@ -63,8 +65,8 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         }
     }
 
-    // Pack 4-bit shading bin into shared 8-word tile mask and burst-write to `shading_mask_bda`!
-    InterlockedOr(sTileBins[gtid.x >> 3u], (bin & 0xFu) << ((gtid.x & 7u) * 4u));
+    // Publish shading and cast-shadow bits in the same eight words.
+    InterlockedOr(sTileBins[gtid.x >> 3u], shadingClass(bin,casts) << ((gtid.x & 7u) * 4u));
     GroupMemoryBarrierWithGroupSync();
     if (gtid.x < 8u && vf.shading_mask_bda != 0) {
         uint tile_idx = groupID.y * pc.tiles_x + groupID.x;

@@ -1,14 +1,6 @@
 #ifndef SAMPLING_BUDGET_INCLUDED
 #define SAMPLING_BUDGET_INCLUDED
 bool canDonate(float density) { return density<0.1; }
-// Choose each member of a small stratum once per cycle. A partial
-// stratum at the end must keep a period equal to its true population.
-uint rotatingMember(uint group,uint width,uint count,uint frame) {
-    uint first=group*width;
-    uint span=min(width,count-first);
-    return first+(frame+mixBits(group))%span;
-}
-
 // Admit complete priority classes followed by a prefix of the last
 // class. The indices inside that prefix can be assigned in parallel.
 struct SampleBudget {

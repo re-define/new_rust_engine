@@ -111,41 +111,7 @@ void cs_generate(uint3 tid:SV_DispatchThreadID) {
     accumulateCounter(viewFeedback(cam),FB_MEGA_CELLS,uint(valid));
 }
 
-[shader("compute")]
-[numthreads(64,1,1)]
-void cs_visibility(uint3 tid:SV_DispatchThreadID) {
-    uint slot=linearThread64(tid);
-    uint* queue=(uint*)pc.work;
-    if(slot>=queue[3])return;
-    uint index=queue[4+slot];
-    GpuCamera cam=*(GpuCamera*)pc.camera_bda;
-    uint2 size=cam.screen_and_counts.xy,extent=cellExtent(size);
-    uint2 cell=uint2(index%extent.x,index/extent.x);
-    uint2 px=samplePixel(cell,size,cam.screen_and_counts.w);
-    uint64_t vis=(*(GpuVisFrameDesc*)cam.vis_frame_bda).vis64_bda;
-    LightPacket* packets=(LightPacket*)pc.packets;
-    LightPacket p=packets[index];
-    SelectedLights selected=decodePacket(p);
-    float3 normal=unpackDirection16(p.normal);
-    VisibilityGuide votes=(VisibilityGuide)0;
-    uint queries=0;
-    [loop]for(uint j=0;j<lightBudget();j++) {
-        if(selected.weight[j]==0)continue;
-        uint id=selected.sample[j]&LIGHT_INDEX_MASK;
-        GpuLight light=((GpuLight*)cam.primaryLights)[id];
-        bool visible=true;
-        if(castsLocalShadow(light)) {
-            float2 uv=emitterUV(cell,j,cam.screen_and_counts.w);
-            visible=localVisibility(cam,pc.tlas,pc.cutouts,vis,true,light,p.p,normal,uv)>0;
-            queries++;
-        }
-        if(!visible)selected.weight[j]=-selected.weight[j];
-        observeLight(votes,id,visible);
-    }
-    packets[index].weight=selected.weight;
-    publishGuide(pc.visibilityHash,guideTile(size,px),votes);
-    accumulateCounter(viewFeedback(cam),FB_MEGA_QUERIES,queries);
-}
+#include "mega_visibility.slang"
 
 // Pick one of the four jittered footprints, including footprints on the
 // neighbouring work group. Never fill a depth discontinuity with a forced ray.
@@ -254,8 +220,15 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
             if(!reaches(l,s))continue;
             bool shadow=castsLocalShadow(l);
             bool noisy=shadow && anyArea(l);
-            float2 uv=emitterUV(px,i&3u,cam.screen_and_counts.w);
-            float w=localVisibility(cam,pc.tlas,pc.cutouts,vis,shadow,l,s.p,s.n,uv);
+            // Pair opposite emitter samples in the filtered reference. Raw
+            // capture intentionally exposes one unfiltered observation.
+            uint count=noisy && pc.directSamples!=0?4u:1u;
+            float w=0;
+            [loop]for(uint j=0;j<count;j++) {
+                float2 uv=emitterUV(px,(lightKey(l)+j)&3u,cam.screen_and_counts.w);
+                w+=localVisibility(cam,pc.tlas,pc.cutouts,vis,shadow,l,s.p,s.n,uv);
+            }
+            w/=count;
             sum.sampled=sum.sampled || noisy;
             if(w<=0)continue;
             LightResponse v=localResponse(l,s);

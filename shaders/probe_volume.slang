@@ -74,7 +74,6 @@ float3 rcOffset(uint64_t data,uint page) {
 #endif
 }
 float rcNearEnd(uint level) {return rcMinimum(level)+1.732050808*rcStep(level);}
-uint3 rcWrap(int3 cell) {return rcVolume.wrap(cell);}
 uint rcIndex(int3 cell,uint level) {return rcVolume.index(cell,level);}
 int3 rcOrigin(GpuCamera cam,uint level) {return rcVolume.origin(cam,level);}
 int3 rcCoord(GpuCamera cam,uint slot) {return rcVolume.coord(cam,slot);}

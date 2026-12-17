@@ -197,7 +197,15 @@ impl RenderSystem for VisibilityStage {
             Hardware(p) => raster::hardware(env, ctx.gpu, bb.depth_reverse_z, p, clusters(scene))?,
             SoftTriangles(p) => ctx.software(p, false),
             SoftBricks(p) => ctx.software(p, true),
-            HiZ(p) => ctx.hiz(p),
+            HiZ(p) => ctx.hiz(
+                p,
+                p == Phase::Recovery
+                    && env
+                        .config
+                        .options
+                        .rays
+                        .screen_first(scene.rays.surface() != 0),
+            ),
         }
         Ok(())
     }

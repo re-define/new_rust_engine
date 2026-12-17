@@ -108,6 +108,20 @@ fn odd_viewport_covers_the_last_row_with_and_without_visibility_jobs() -> Result
         }
         let out = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
         let work = out.metrics.gpu_stream.mega_work;
+        let jobs = out.metrics.gpu_stream.mega_traversal;
+        assert_eq!(
+            jobs.iter().sum::<u32>(),
+            work[1],
+            "lost or duplicated direct queries"
+        );
+        assert_eq!(
+            jobs[0] + jobs[1],
+            0,
+            "automatic hardware mode pretraced a ray"
+        );
+        if shadows == LocalShadows::Contact {
+            assert_eq!(jobs[3], work[1]);
+        }
         eprintln!("odd extent {mode:?} {shadows:?} cells/queries/holes/shared={work:?}");
         Ok((out.rgba8.unwrap(), work))
     };

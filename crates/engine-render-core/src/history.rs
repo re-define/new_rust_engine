@@ -3,7 +3,7 @@
 //! check the submitted frame, jitter and receiver on the GPU.
 use crate::config::RayDemand;
 use crate::layout::draw_flags::*;
-use crate::{CameraSnapshot, LightingDemand, RayWind, RenderConfig, RenderOptions, SecondaryRays};
+use crate::{CameraSnapshot, LightingDemand, RayWind, RenderConfig, RenderOptions};
 use engine_core::time::FrameTime;
 use glam::{DVec3, Vec3};
 
@@ -64,8 +64,7 @@ impl Inputs {
         atmosphere: u32,
     ) -> Self {
         let options = config.options;
-        let hardware =
-            rays.surface && matches!(options.rays, SecondaryRays::Auto | SecondaryRays::Hardware);
+        let hardware = rays.surface && !options.rays.screen_first(rays.surface);
         let mut flags = 0;
         if config.shadows_enabled() {
             flags |= CAMERA_FLAG_SUN_SHADOW;
@@ -107,7 +106,8 @@ impl Inputs {
             && a.direct == b.direct
             && self.rays.local == old.rays.local
             && changed & CAMERA_FLAG_LOCAL_SHADOW == 0
-            && (!self.rays.local || wind);
+            && (!self.rays.local
+                || (wind && a.rays.screen_first(true) == b.rays.screen_first(true)));
         // Screen probes and specular paths share hit shading, not their
         // directional and pixel histories. Use active cache layers, not requests.
         let incident = geometry && sky && changed == 0 && self.rays.surface == old.rays.surface;

@@ -720,6 +720,14 @@ impl GpuSceneCache {
             svt_feedback_bda: fb.svt_feedback_buf.device_address,
             soft_tri_p1_bda: fb.cluster_soft_tri_pass1_buf.device_address,
             soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
+            nearest_depth_bda: if config.options.rays.screen_first(rays.surface)
+                && self.active_instance_count > 0
+            {
+                self.targets.hiz_pyramid_buf.device_address
+                    + 4 * u64::from(self.targets.hiz_layout.nearest_offset)
+            } else {
+                0
+            },
         };
         fb.vis_frame_buf
             .write_mapped(0, bytemuck::bytes_of(&gpu_vis_frame))?;

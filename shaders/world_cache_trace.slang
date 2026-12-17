@@ -118,12 +118,10 @@ float3 worldRayOrigin(float3 p,float3 n,float3 dir,bool primary) {
 }
 bool queryWorldSurface(GpuCamera cam,float3 origin,float3 dir,
                        out Surface s,out bool screen,out float3 light) {
+    s=(Surface)0;
+    light=0;
     const float extent=float(GI_TRACE_METRES);
-    screen=screenRay(cam,origin,dir,extent,s,light);
-    if(screen) {
-        incrementCounter(viewFeedback(cam),FB_WC_SCREEN_FIRST);
-        return true;
-    }
+    screen=false;
 #ifdef USE_RAY_QUERY
     incrementCounter(viewFeedback(cam),FB_WC_HW_RAYS);
     RayHit hit;
@@ -139,7 +137,9 @@ bool queryWorldSurface(GpuCamera cam,float3 origin,float3 dir,
     }
     return decodeHit(cam,hit,origin,dir,s,screen,light);
 #else
-    return false;
+    screen=screenRay(cam,origin,dir,extent,s,light);
+    if(screen)incrementCounter(viewFeedback(cam),FB_WC_SCREEN_FIRST);
+    return screen;
 #endif
 }
 

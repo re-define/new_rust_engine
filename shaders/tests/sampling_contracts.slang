@@ -47,9 +47,8 @@ void samplingContracts(uint* test) {
     }
     test[7]=selected==768 && abs(estimate/1024.-12.)<1.e-3;
     test[8]=balanceMIS(0,0)==0 && balanceMIS(1,3)+balanceMIS(3,1)==1 &&
-            abs(mixturePdf(0.25,0.75,0.5)-0.5)<1.e-5;
-    float3 axis=float3(0,0,1);
-    test[9]=abs(cosinePdf(axis,axis)*3.14159265-1)<1.e-6 && cosinePdf(axis,-axis)==0;
+            balanceMIS(1,0)==1 && balanceMIS(0,1)==0;
+    test[9]=logImportance(0)==0 && logImportance(1.e-9)>0 && abs(logImportance(1.)-1)<1.e-6;
     uint2 mask=0;
     uint grid=0;
     [loop]for(uint j=0;j<16;j++) {
@@ -61,12 +60,14 @@ void samplingContracts(uint* test) {
     test[10]=all(mask==65535u) && grid==65535u;
     test[11]=all(stratified4(asfloat(0x3f7fffffu))<1);
     test[12]=withinLifetime(1u,0xffffffffu,2u) && !withinLifetime(1u,0xfffffffeu,2u);
-    ProbeUpdate update=probeUpdate(2.,10.,4.,0.5);
-    test[13]=update.count()==4 && update.fraction()==0.5;
+    StratifiedCdf4 two=stratifiedCdf4(0.5,2);
+    appendMass(two,21u,1);
+    appendMass(two,22u,0);
+    appendMass(two,23u,1);
+    test[13]=two.total==2 && all(two.id.xy==uint2(21,23)) && all(two.coordinate.xy==0.5);
     SampleBudget cap={2u,7u};
     test[14]=cap.admits(1,42) && cap.admits(2,6) && !cap.admits(2,7) && !cap.admits(3,0);
     test[15]=all(sobolBits(0)==0) && any(sobolBits(256)!=sobolBits(0)) &&
-            all(samplePhase(256)==samplePhase(0)) &&
             all(noiseTile(uint2(128,128),64)==uint2(0,0)) &&
             all(noiseTile(uint2(127,127),0xffffffffu)==uint2(1023,1023));
 
@@ -103,7 +104,7 @@ void samplingContracts(uint* test) {
     test[26]=dot(d,unpackDirection16(packDirection16(d)))>0.999999;
     test[27]=all(measuredDirection(0,0,0,d)==d);
     Distribution zero={0,0},active={2,8};
-    test[28]=zero.inversePdf()==0 && active.pdf()*active.inversePdf()==1;
+    test[28]=zero.pdf()==0 && active.pdf()==0.25;
     float2 sample0=hammersley16(0,4,uint2(0));
     float2 sample1=hammersley16(1,4,uint2(0));
     test[29]=all(sample0==0) && all(sample1==float2(.25,.5));

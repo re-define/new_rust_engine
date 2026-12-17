@@ -3,17 +3,11 @@
 #include "sequence.slang"
 float lightLuma(float3 v) { return dot(v,float3(0.2126,0.7152,0.0722)); }
 
-float varianceGI(float4 signal) {
-    float l=lightLuma(signal.rgb);
-    return max(0,signal.w-l*l);
-}
-
 // A density need not integrate to one. Keep its measure and normalizer
 // together until a probability is required by a sampler or MIS.
 struct Distribution {
     float mass, total;
     float pdf() { return total>0?mass/total:0; }
-    float inversePdf() { return mass>0?total/mass:0; }
 };
 float balanceMIS(float a,float b) {
     Distribution d={a,a+b};
@@ -44,12 +38,6 @@ void appendMass(inout StratifiedCdf4 s,uint id,float mass) {
     s.total=next;
 }
 
-float mixturePdf(float a,float b,float probabilityB) {
-    return lerp(a,b,saturate(probabilityB));
-}
-float cosinePdf(float3 n,float3 d) {
-    return max(0,dot(n,d))*0.3183098861837907;
-}
 float logImportance(float energy) {
     // Preserve the slope when 1+energy would round to one.
     return energy<0.001?1.442695*energy:log2(1+energy);

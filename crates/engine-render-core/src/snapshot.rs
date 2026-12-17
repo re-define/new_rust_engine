@@ -266,7 +266,7 @@ pub struct GpuVsmFrame {
 }
 const _: () = assert!(std::mem::size_of::<GpuVsmFrame>() == 192);
 
-/// 192-byte per-frame Visibility + Per-Pixel Shading Bin + VirtualTexture + WorldSurface BDA table
+/// Per-frame visibility, depth bounds, shading bins and material inputs
 /// matching `GpuVisFrameDesc` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -295,8 +295,9 @@ pub struct GpuVisFrameDesc {
     pub svt_feedback_bda: u64,
     pub soft_tri_p1_bda: u64,
     pub soft_tri_p2_bda: u64,
+    pub nearest_depth_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 192);
+const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 200);
 
 /// The feedback slot is read after its GPU submission retires.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

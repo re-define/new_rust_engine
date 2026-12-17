@@ -1,6 +1,4 @@
-// Reverse-Z Furthest-Depth Hi-Z Pyramid Builder (`hiz_build.slang`).
-// Reads Reverse-Z depth DIRECTLY from the unified 64-bit Visibility Buffer (`vis64_buf` high 32 bits)
-// so Two-Pass Hi-Z Occlusion automatically captures BOTH Hardware AND Compute Software Rasterizers!
+// Reverse Z keeps minima for occlusion and maxima for visible-surface rays.
 import common;
 
 struct HiZPush {
@@ -13,7 +11,7 @@ struct HiZPush {
     uint dst_offset;
     uint footer_offset;
     uint mode; // 0 = copy+downsample from VisBuffer64 high 32-bit depth, 1 = downsample from previous Hi-Z mip
-    uint _pad0;
+    uint nearest_offset;
     uint _pad1;
 };
 
@@ -31,20 +29,29 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
     // In Reverse-Z (1.0 = near, 0.0 = infinity), the FURTHEST (most conservative occluder) depth is the MINIMUM!
     float farthest = 1.0;
+    float closest = 0.0;
 
     [unroll]
     for (uint dy = 0u; dy < 2u; ++dy) {
         [unroll]
         for (uint dx = 0u; dx < 2u; ++dx) {
             uint2 s = min(xy * 2u + uint2(dx, dy), src_sz - 1u);
-            float d = (pc.mode == 0u)
-                ? asfloat(uint(vis64[s.y * pc.src_width + s.x] >> 32ull))
-                : hiz[pc.src_offset + s.y * pc.src_width + s.x];
-            farthest = min(farthest, d);
+            uint source=s.y*pc.src_width+s.x;
+            if(pc.mode==0u) {
+                float z=asfloat(uint(vis64[source]>>32ull));
+                farthest=min(farthest,z);
+                closest=max(closest,z);
+            } else {
+                uint prev=pc.src_offset+source;
+                farthest=min(farthest,hiz[prev]);
+                if(pc.nearest_offset!=0)closest=max(closest,hiz[pc.nearest_offset+prev]);
+            }
         }
     }
 
-    hiz[pc.dst_offset + xy.y * dst_sz.x + xy.x] = farthest;
+    uint index=pc.dst_offset+xy.y*dst_sz.x+xy.x;
+    hiz[index]=farthest;
+    if(pc.nearest_offset!=0)hiz[pc.nearest_offset+index]=closest;
 
     // Final 1×1 mip writes exact camera view_proj + world_pos + valid flag into footer for next pass/frame!
     if (dst_sz.x == 1u && dst_sz.y == 1u && xy.x == 0u && xy.y == 0u) {

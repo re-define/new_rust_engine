@@ -380,14 +380,19 @@ pub mod feedback {
         FIELD_INVALID: usize = 121;
         FIELD_PIXELS: usize = 122;
         FIELD_MISSING: usize = 123;
+        MEGA_SCREEN_BLOCKED: usize = 124;
+        MEGA_SCREEN_CLEAR: usize = 125;
+        MEGA_HW: usize = 126;
+        MEGA_CONTACT: usize = 127;
     }
-    pub const WORD_COUNT: usize = FIELD_MISSING + 1;
+    pub const WORD_COUNT: usize = MEGA_CONTACT + 1;
     const _: () = assert!(
         RESAMPLE_REFLECTION + 4 == GI_SCREEN_FIRST
             && GI_SCREEN_FIRST + 8 == GI_LIT_MIXED
             && GI_REDUNDANT + 3 == HIT_RECEIVERS
             && HIT_RECEIVERS + 5 == FIELD_MARKED
             && FIELD_MARKED + 7 == FIELD_COARSE
-            && FIELD_COARSE + 8 == WORD_COUNT
+            && FIELD_COARSE + 8 == MEGA_SCREEN_BLOCKED
+            && MEGA_SCREEN_BLOCKED + 4 == WORD_COUNT
     );
 }

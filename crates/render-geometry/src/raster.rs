@@ -216,7 +216,7 @@ impl Geometry<'_> {
         );
     }
 
-    pub(super) fn hiz(&mut self, phase: Phase) {
+    pub(super) fn hiz(&mut self, phase: Phase, include_nearest: bool) {
         let targets = &self.scene.targets;
         let hiz = &targets.hiz_pyramid_buf;
         let layout = &targets.hiz_layout;
@@ -232,7 +232,11 @@ impl Geometry<'_> {
                 dst_offset: offset,
                 footer_offset: layout.footer_offset,
                 mode: u32::from(level != 0),
-                _pad0: 0,
+                nearest_offset: if include_nearest {
+                    layout.nearest_offset
+                } else {
+                    0
+                },
                 _pad1: 0,
             };
             let name = mip_name(phase, level);

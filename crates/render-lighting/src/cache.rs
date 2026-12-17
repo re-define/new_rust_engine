@@ -163,6 +163,9 @@ impl RenderSystem for LightingCache {
         )];
         let mut images = Vec::new();
         let ray = matches!(self, Trace | Direct) && push.tlas != 0;
+        if matches!(self, Trace) && !ray && env.config.options.rays.screen_first(false) {
+            buffers.push((rdg.track_buffer(t.hiz_pyramid_buf.handle), Read));
+        }
         if ray {
             env.secondary_reads(rdg, &mut buffers);
         } else if matches!(self, Retire | Trace | Propagate) {
