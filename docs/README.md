@@ -10,6 +10,7 @@
 | --- | --- |
 | 为什么看得见远处的街区，附近的角色才需要模拟 | [场景装配](scenes.md) → [驻留、激活与表示](streaming.md) → [组件与快照](world-ecs.md) |
 | 派送员踩上平台后，腿什么时候弯曲 | [时钟与步号](engine-time.md) → [查询与模拟](physics.md) → [移动决策](mover.md) → [落地如何进入动画](animation-physics-sync.md) |
+| 细灯笼、树叶和贴图远看为什么会跳动 | [几何、材质与贴图的 UE6 源码对照和实测](geometry-material-texture.md) → [表面解析](lighting/surface.md) |
 | 为什么停下镜头，地面的反光仍会变化 | [从湿地砖读懂光照](lighting/README.md) → [反射命中](lighting/reflection.md) → [重建历史](lighting/reconstruction.md) → [固定镜头排查](lighting/validation.md) |
 | 系统在什么线程、什么队列执行 | [依赖与执行图](system-graphs.md) → [跨线程追踪、IO 与生命周期](infrastructure.md) → [队列提交与回读](modules/engine-rhi-vulkan.md) |
 | 想加一种能力，代码放哪里 | [职责与扩展方法](module-boundaries.md) → [选包并找代码入口](modules.md) → [验证行为](operations.md) |
