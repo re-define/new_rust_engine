@@ -8,13 +8,13 @@
 
 [ShadowView](../../crates/engine-render-core/src/snapshot/shadow.rs#L13)把方向灯的射线方向换成朝向光源的基，先在高精度坐标中对齐投影，再传相机相对量。天空和投影使用同一主光。若日出时太阳和影子方向相反，先核对这两个方向的定义和实际入选的灯。
 
-[系统注册](../../crates/render-shadow/src/schedule.rs#L6)同时列出两条生产路径。[硬件入口](../../crates/render-shadow/src/lib.rs#L141)申请主光查询，[实际需求](../../crates/engine-render-core/src/config.rs#L268)结合配置和能力决定是否启用。[页表入口](../../crates/render-shadow/src/lib.rs#L229)在投影开启且主光未走硬件时录制。支持普通索引网格的阶段和需要簇、网格着色器的阶段另有各自条件。后端选择举例见[装配与执行](../lighting/frame.md)。
+[系统注册](../../crates/render-shadow/src/schedule.rs#L6)同时列出两条生产路径。[硬件入口](../../crates/render-shadow/src/lib.rs#L141)申请主光查询，[实际需求](../../crates/engine-render-core/src/config.rs#L276)结合配置和能力决定是否启用。[页表入口](../../crates/render-shadow/src/lib.rs#L229)在投影开启且主光未走硬件时录制。支持普通索引网格的阶段和需要簇、网格着色器的阶段另有各自条件。后端选择举例见[装配与执行](../lighting/frame.md)。
 
 ## 硬件查询怎样变成掩码
 
 1. 渲染核心把[簇模板](../../crates/engine-render-core/src/cluster_templates.rs)和当前几何组织成[光追场景](../../crates/engine-render-core/src/ray_scene.rs)。模板能重用拓扑。移动实例改变变换，蒙皮或近处风动还会改变顶点以及依赖这些顶点的加速结构。
 2. [方向光查询](../../shaders/ray_shadow.slang#L16)从当前可见性恢复接收面。依据材质和正背面跳过无贡献的工作，在主光圆盘内取样，偏移起点后测遮挡。双面叶片不能直接套用单面不透光材料的背光早退。
-3. [候选覆盖](../../shaders/ray_coverage.slang#L42)在需要裁切时恢复 UV 和遮罩。表面查询和投影使用不同掩码，发光物可以出现在倒影里又不遮光。原始掩码可由[主光时域滤波](render-denoise.md)稳定后交给直接光。
+3. [候选覆盖](../../shaders/ray_coverage.slang#L58)在需要裁切时恢复 UV 和遮罩。表面查询和投影使用不同掩码，发光物可以出现在倒影里又不遮光。原始掩码可由[主光时域滤波](render-denoise.md)稳定后交给直接光。
 
 ## VSM 怎样找到该画的投射体
 
