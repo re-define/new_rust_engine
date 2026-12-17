@@ -20,7 +20,7 @@ $view = @('--scene','afterlight','--camera','scenes/afterlight/cameras/neon-floo
 & $studio @view --shots target/light-ibl-no-reflections --at 0 --gi ibl --reflections off
 ```
 
-每次独立启动，使用 [shots](../../apps/citadel-studio/src/capture.rs#L65) 等待流送与投影相位趋稳，目录里取 `shot_00.png`。日志应显示 `converged`。若是 `capped`，先检查几何页、纹理页与区块表示是否还在切换。固定曝光让去掉一项照明后的亮度差不会被自动测光抵消。不同设备或不同启动之间不能假定所有像素逐位相同。
+每次独立启动，使用 [shots](../../apps/citadel-studio/src/capture.rs#L66) 等待流送与投影相位趋稳，目录里取 `shot_00.png`。日志应显示 `converged`。若是 `capped`，先检查几何页、纹理页与区块表示是否还在切换。固定曝光让去掉一项照明后的亮度差不会被自动测光抵消。不同设备或不同启动之间不能假定所有像素逐位相同。
 
 **先横向看。** 用默认图与关闭场景反射的图对照。砖上两条青色细线和花箱旁小白斑跟着场景反射消失，门口仍有一片青色照明。由此能把这几个细节定位到倒影路径。还不能断言倒影内的不稳定来自求交、被反射物着色还是时域重建。
 
@@ -32,7 +32,7 @@ $view = @('--scene','afterlight','--camera','scenes/afterlight/cameras/neon-floo
 & $studio @view --flicker-audit target/light-audit
 ```
 
-[审计入口](../../apps/citadel-studio/src/capture.rs#L123)保留几组不同的时间条件，方便逐一排除。使用固定相机覆盖场景轨道后，场景里不同的镜头标签也可能指向同一观察位置。
+[审计入口](../../apps/citadel-studio/src/capture.rs#L106)保留几组不同的时间条件，方便逐一排除。使用固定相机覆盖场景轨道后，场景里不同的镜头标签也可能指向同一观察位置。
 
 | 对照 | 预热与测量 | 要区分的因素 |
 | --- | --- | --- |
@@ -41,7 +41,9 @@ $view = @('--scene','afterlight','--camera','scenes/afterlight/cameras/neon-floo
 | `steady_jitter` | 保持模拟，预热与测量都加抖动 | 细线是否在某些子像素相位丢失 |
 | `steady_motion` | 投影正常抖动，同时推进模拟 | 角色、风动、遮挡变化与相应历史失效 |
 
-[振荡量](../../apps/citadel-studio/src/capture.rs#L103)在相邻三帧中找“变亮后立即变暗”或反向情况，用两次亮度变化里较小的一次作幅度。热图保存整个窗口的峰值，相邻帧示例只显示两个时刻，未必正好是峰值帧。平稳变暗可能不会标出，快速移动的叶片却可能被标出。**红黄区域是回看位置，不能直接当作光照错误。**
+[振荡量](../../apps/citadel-studio/src/capture/audit.rs#L52)在相邻三帧中找“变亮后立即变暗”或反向情况，用两次亮度变化里较小的一次作幅度。热图保存整个窗口的峰值，相邻帧示例只显示两个时刻，未必正好是峰值帧。平稳变暗可能不会标出，快速移动的叶片却可能被标出。**红黄区域是回看位置，不能直接当作光照错误。**
+
+查看同目录下的 `visibility_steady_jitter.csv`。[保存峰值三帧](../../apps/citadel-studio/src/capture/audit.rs#L122)时对每个超过 8/255 的输出像素记录实际三帧、输入像素、亮度、几何类型和反向 Z 深度。先按 `x,y` 分组，再在同组三行间比较。若灯芯和格栅交替成为最近表面，关掉 GI 也可能跳变。若始终同一类且深度稳定，仍要排除同类表面互换、UV 与实际驻留 mip。不要跨帧比较压紧后的绘制槽号。[市场灯具对照](../geometry-material-texture.md)给出了这种排查的完整例子。
 
 ## 3　验证实时闪烁还要让人群继续走
 
@@ -86,7 +88,7 @@ cargo test --release --locked -p citadel-studio vsm_ -- --ignored --test-threads
 
 * [着色器契约](../../crates/engine-render-core/src/optics_tests.rs#L9)用已知输入检查公式和编码，适合改公共采样或引导。再用[密集局部灯](../../apps/citadel-studio/src/capture/tests/optics/lights/indirect.rs#L11)检查截短名单后是否仍能保留通量。
 * [缓存消费者](../../apps/citadel-studio/src/capture/tests/optics/lights.rs#L651)验证没有 GI 时，反射仍能独立申请和释放缓存。[远处遮挡](../../apps/citadel-studio/src/capture/tests/optics/lights/visibility.rs#L130)让遮挡发生变化而不编辑接收面。
-* [离屏黑墙](../../apps/citadel-studio/src/capture/tests/optics.rs#L713)检查命中黑色物体时能否正确替换天空。[风动叶片](../../apps/citadel-studio/src/capture/tests/optics.rs#L797)检查光线场景是否使用更新后的姿态。
+* [离屏黑墙](../../apps/citadel-studio/src/capture/tests/optics.rs#L714)检查命中黑色物体时能否正确替换天空。[风动叶片](../../apps/citadel-studio/src/capture/tests/optics.rs#L798)检查光线场景是否使用更新后的姿态。
 * [阴影过载](../../apps/citadel-studio/src/capture/tests.rs#L262)人为压低容量，预期会出现重试和跳过不完整视图的提示。要看随后能否恢复。这和正常路线遇到溢出是两种情况。
 * [重建失败](../../apps/citadel-studio/src/capture/tests/optics/reconstruction.rs#L149)覆盖启动与运行时回退。完整 NGX 验证需要按[`render-ngx.md`](../modules/render-ngx.md)配置并给测试启用 `--features dlss`。
 
