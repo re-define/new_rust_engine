@@ -40,8 +40,8 @@
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-world](engine-world.md)、[scene-shared](scene-shared.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md) |
+| 直接依赖 | [engine-assets](../modules/engine-assets.md)、[engine-core](../modules/engine-core.md)、[engine-mover](../modules/engine-mover.md)、[engine-physics](../modules/engine-physics.md)、[engine-procgen](../modules/engine-procgen.md)、[engine-render-core](../modules/engine-render-core.md)、[engine-runtime](../modules/engine-runtime.md)、[engine-world](../modules/engine-world.md)、[scene-shared](scene-shared.md) |
+| 上层使用者 | [citadel-studio](../modules/citadel-studio.md) |
 
 lib.rs（`15b50f0:scenes/highpass/src/lib.rs`） · landscape.rs（`15b50f0:scenes/highpass/src/landscape.rs`） · traffic.rs（`15b50f0:scenes/highpass/src/traffic.rs`） · mannequin.rs（`15b50f0:scenes/shared/src/mannequin.rs`） · random.rs（`15b50f0:scenes/shared/src/random.rs`）
 

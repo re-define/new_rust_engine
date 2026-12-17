@@ -63,7 +63,7 @@ $studio = ".\target\release\citadel-studio.exe"
 | [Studio](../apps/citadel-studio/src/interactive.rs) 与 [SceneControls](../crates/engine-runtime/src/controls.rs) | 收集输入，分发到活动镜头或控制对象。暂停保留短按，失焦释放按键 |
 | [World 系统图](../crates/engine-runtime/src/runtime/graph.rs) | 装配分区，发布同步查询，运行 Mover 与 UAF，更新角色和骨骼查询，异步提交刚体模拟并提取渲染快照 |
 
-scene-traversal（`15b50f0:scenes/traversal/Cargo.toml`） 由 [Studio](modules/citadel-studio.md) 注册。直接依赖 [scene-shared](modules/scene-shared.md)、[engine-core](modules/engine-core.md)、[engine-assets](modules/engine-assets.md)、[engine-world](modules/engine-world.md)、[engine-runtime](modules/engine-runtime.md)、[engine-physics](modules/engine-physics.md)、[engine-mover](modules/engine-mover.md) 和 [engine-uaf](modules/engine-uaf.md)。
+scene-traversal（`15b50f0:scenes/traversal/Cargo.toml`） 由 [Studio](modules/citadel-studio.md) 注册。直接依赖 [scene-shared](archive/scene-shared.md)、[engine-core](modules/engine-core.md)、[engine-assets](modules/engine-assets.md)、[engine-world](modules/engine-world.md)、[engine-runtime](modules/engine-runtime.md)、[engine-physics](modules/engine-physics.md)、[engine-mover](modules/engine-mover.md) 和 [engine-uaf](modules/engine-uaf.md)。
 
 ## 两种验证方式
 

@@ -18,7 +18,7 @@
 ## 分区景物与角色
 
 - landscape.rs（`15b50f0:scenes/shared/src/landscape.rs`） 先为每一行计算来源格。`Cells::add(row, true)` 将远近都需要的内容写入 `shared_entities`，传入 `false` 则进入详细附加层。`Cells::publish` 交给 `SceneBuilder::publish_cells`。构建器返回后，引擎先解决同坐标覆盖，再按用途拆分实体格与渲染页。
-- `Tree::load` 为树干和树冠按共同包围盒生成风蒙皮。`plant` 只编排一份树干和一份树冠，材质分别为 PBR 和 Foliage，两者共用位置决定的 12 骨风场。树木不逐棵运行 UAF 或物理。几何模型、材质和投影策略不会因为世界格切换而重建。细化由[几何页预取](engine-render-core.md#几何页预取)、可见性、屏幕误差与实际驻留共同决定。
+- `Tree::load` 为树干和树冠按共同包围盒生成风蒙皮。`plant` 只编排一份树干和一份树冠，材质分别为 PBR 和 Foliage，两者共用位置决定的 12 骨风场。树木不逐棵运行 UAF 或物理。几何模型、材质和投影策略不会因为世界格切换而重建。细化由[几何页预取](../modules/engine-render-core.md#几何页预取)、可见性、屏幕误差与实际驻留共同决定。
 - couriers.rs（`15b50f0:scenes/shared/src/couriers.rs`） 组装 21 关节角色（`15b50f0:scenes/shared/src/mannequin.rs`）、Kimodo 动作库、运动学胶囊和首名角色的手臂约束。调用方提供出生点、服装和 `AgentBehavior`。具体路线在各场景中。`Lcg` 提供可复现的随机序列。
 
 ## 一名 Courier 对应多少对象
@@ -35,8 +35,8 @@
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-traversal](../traversal.md) |
+| 直接依赖 | [engine-assets](../modules/engine-assets.md)、[engine-core](../modules/engine-core.md)、[engine-mover](../modules/engine-mover.md)、[engine-physics](../modules/engine-physics.md)、[engine-runtime](../modules/engine-runtime.md)、[engine-uaf](../modules/engine-uaf.md)、[engine-world](../modules/engine-world.md) |
+| 上层使用者 | [citadel-studio](../modules/citadel-studio.md)、[scene-greenreach](scene-greenreach.md)、[scene-highpass](scene-highpass.md)、[scene-traversal](../traversal.md) |
 
 lib.rs（`15b50f0:scenes/shared/src/lib.rs`） · day_night.rs（`15b50f0:scenes/shared/src/day_night.rs`）
 

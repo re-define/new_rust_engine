@@ -54,7 +54,7 @@ cargo test --locked -p citadel-studio greenreach -- --ignored --nocapture
 | 1920×1080 | 384 | VSM | 320–640 | 364 | 4,359 | 0.89 | 1.38 | 100.7 |
 | 1920×1080 | 1,000 | MegaGeometry | 320–640 | 364 | 6,823 | 1.88 | 2.40 | 118.1 |
 
-GT 和 RT 分别为游戏线程和渲染线程的平均耗时，流水线阶段会重叠。1080p 下，扩展半径使代理区块峰值增加 250 个，吞吐下降约 2.2%。扩展组每帧构建峰值 324 行，巡游结束无待处理请求。384 人和千人巡游的动画图分别平均求值 132.3 和 340.1 次/帧。将人数提高到 1,800 的定点测试中，传统实例峰值达到 10,026，见 [Vis64 编码](engine-render-core.md#大批量传统网格的可见性)。
+GT 和 RT 分别为游戏线程和渲染线程的平均耗时，流水线阶段会重叠。1080p 下，扩展半径使代理区块峰值增加 250 个，吞吐下降约 2.2%。扩展组每帧构建峰值 324 行，巡游结束无待处理请求。384 人和千人巡游的动画图分别平均求值 132.3 和 340.1 次/帧。将人数提高到 1,800 的定点测试中，传统实例峰值达到 10,026，见 [Vis64 编码](../modules/engine-render-core.md#大批量传统网格的可见性)。
 
 - 导出 420 个分区，含 13,345 条精细记录和 8,423 条代理记录。2,326 棵松树和 481 棵榕树每棵各有两条远景记录。4,576 株蕨类只占精细层。
 - 固定桥面 XZ 坐标，镜头从 4.6 米升至 156.6 米再下降。驻留代理区块数依次为 97、377、108，代理实体数分别为 3,236、6,960、3,515。模拟区块始终为 28，休眠细节区块始终为 14。返回时额外保留的外圈区块来自 10 米退出缓冲。这个定点测试与表中的移动巡游经过不同位置。
@@ -95,5 +95,5 @@ GT 和 RT 分别为游戏线程和渲染线程的平均耗时，流水线阶段�
 
 | 方向 | 工作区包 |
 | --- | --- |
-| 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-mover](engine-mover.md)、[engine-procgen](engine-procgen.md)、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-world](engine-world.md)、[scene-shared](scene-shared.md) |
-| 上层使用者 | [citadel-studio](citadel-studio.md) |
+| 直接依赖 | [engine-assets](../modules/engine-assets.md)、[engine-core](../modules/engine-core.md)、[engine-mover](../modules/engine-mover.md)、[engine-procgen](../modules/engine-procgen.md)、[engine-render-core](../modules/engine-render-core.md)、[engine-runtime](../modules/engine-runtime.md)、[engine-world](../modules/engine-world.md)、[scene-shared](scene-shared.md) |
+| 上层使用者 | [citadel-studio](../modules/citadel-studio.md) |
