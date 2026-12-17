@@ -22,7 +22,7 @@ flowchart LR
 
 ## 一扇门怎样穿过线程边界
 
-[ExtractionCache::extract](../../crates/engine-render-core/src/snapshot/extract.rs#L148) 由游戏线程调用。它读取 World 和资产表，把本帧能参与渲染的内容组织成 [RenderSnapshot](../../crates/engine-render-core/src/snapshot.rs#L410)。渲染线程消费这份快照时，游戏线程可以开始下一轮修改。
+[ExtractionCache::extract](../../crates/engine-render-core/src/snapshot/extract.rs#L148) 由游戏线程调用。它读取 World 和资产表，把本帧能参与渲染的内容组织成 [RenderSnapshot](../../crates/engine-render-core/src/snapshot.rs#L427)。渲染线程消费这份快照时，游戏线程可以开始下一轮修改。
 
 1. [持久绑定](../../crates/engine-render-core/src/snapshot/extract/bindings.rs#L112) 追踪组件变化、移除和资源依赖。完整实体标识包含代际，同一索引重新分配给另一扇门时，不能继承旧门的网格。网格或装配变化还会改动 [共享包围体](../../crates/engine-render-core/src/snapshot/extract/geometry.rs#L122) 以及引用它的静态批次。
 2. [RenderColumns](../../crates/engine-render-core/src/snapshot/columns.rs#L59) 将几何、表面、变换、包围体、蒙皮和运动信息分列。同一批内按行对齐，消费者只取用所需列。稳定的场景数据块可共享已冻结的列，有显示覆盖、蒙皮或需要重新计算的距离范围时，再按当前帧处理。
@@ -79,11 +79,11 @@ flowchart LR
 1. **声明访问。** 说明读写哪些图像、哪些 mip、哪些缓冲及加速结构。复制、填充和间接参数能从 [命令种类](../../crates/engine-render-core/src/rdg.rs#L697) 补上一部分依赖。着色器沿设备地址访问的表仍要显式声明。
 2. **确定必要工作。** [帧输出](../../crates/engine-render-core/src/systems/output.rs) 标记对外可见的结果。[反向追踪](../../crates/engine-render-core/src/rdg/plan.rs#L129) 从这些结果和强制保留的工作寻找生产者。分块写入不一定覆盖整张图，因此同一子资源更早的写入仍可能有用。未被读到的其他 mip 可以单独剔除。
 3. **排队和交接。** [批次计划](../../crates/engine-render-core/src/rdg/batches.rs#L103) 目前只将标为异步计算、且不读 TLAS 的计算派发列为异步候选。前置生产者和首个消费方之间还要有能重叠的图形工作。窗口不成立时回到图形队列并重新计算依赖。要知道实际跑在哪个队列，查看编译后的批次。
-4. **生成屏障与命令。** [命令生成](../../crates/engine-render-core/src/rdg/lower.rs#L38) 跟踪资源状态、跨队列等待与别名范围。[临时图像布局](../../crates/engine-render-core/src/gpu_scene/targets.rs#L408) 中不同图像可以共用一段物理内存。即使图像名字不同，后一张图也得等前一张图的最后一次使用结束。最后交给 [RHI](engine-rhi-vulkan.md) 提交。
+4. **生成屏障与命令。** [命令生成](../../crates/engine-render-core/src/rdg/lower.rs#L38) 跟踪资源状态、跨队列等待与别名范围。[临时图像布局](../../crates/engine-render-core/src/gpu_scene/targets.rs#L412) 中不同图像可以共用一段物理内存。即使图像名字不同，后一张图也得等前一张图的最后一次使用结束。最后交给 [RHI](engine-rhi-vulkan.md) 提交。
 
 ## 哪些状态可以带到下一帧
 
-[历史有效性](../../crates/engine-render-core/src/history.rs#L95) 分别判断主光阴影、直接光、间接光、反射和显示历史。切换局部光的可见性方式会影响直接光，改变间接光缓存配置会影响相应缓存的使用者。最终显示历史还要满足前面各路信号和重建配置的条件。单个物体的运动有效性仍由该物体的历史决定。
+[历史有效性](../../crates/engine-render-core/src/history.rs#L94) 分别判断主光阴影、直接光、间接光、反射和显示历史。切换局部光的可见性方式会影响直接光，改变间接光缓存配置会影响相应缓存的使用者。最终显示历史还要满足前面各路信号和重建配置的条件。单个物体的运动有效性仍由该物体的历史决定。
 
 外部重建启用时，几何和着色跟随输入尺寸，显示历史、输出与回读跟随输出尺寸。[录制开始](../../crates/engine-render-core/src/systems.rs#L291) 固定本帧使用的重建选择，避免 RHI 在录制中途报告失败后，不同系统对同一帧使用两套资源约定。快照临时列可在消费后回收，GPU 正在读取的表、图像与物理页必须继续等相应时间线完成。
 
