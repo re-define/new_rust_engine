@@ -1,44 +1,50 @@
-# engine-procgen · 散布、地貌与离线几何生成
+# engine-procgen · 用规则生成植被、岩体与放置
 
-[运行手册索引](../modules.md) · [包清单](../../crates/engine-procgen/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../crates/engine-procgen/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [场景接入](../scenes.md)
 
-## 输入与输出
+假设要在河岸种树。先决定哪里可以长树，再决定一棵树长什么样，最后决定哪些结果要交给场景。这个包提供前两步的 CPU 算法，并能把生成的网格交给资产烘焙器。当前工作区没有其他包直接依赖它。读完这里不会在潮汐港找到一条每帧调用它的系统。
 
-该包接收种子、地形采样器、物种或地质配方，返回位置集合、网格、组合体或烘焙结果。场景决定哪些结果成为可流送实体。
+## 从一块河岸得到放置表
 
-## 执行顺序
+[PcgChunk](../../crates/engine-procgen/src/biome.rs#L51)描述一块正方形的水平原点、边长和种子。调用方传入若干[分布规则](../../crates/engine-procgen/src/biome.rs#L9)，以及高度、地形法线、距水岸距离和排除区四种查询。
 
-1. `PointPattern::offset` 为逻辑格内的点给出偏移。`Scatter` 采用调用方提供的扰动，`Grid` 取格心。固定种子和遍历顺序便于复现。
-2. 更完整的 `evaluate_pcg_chunk` 接受 `BiomeLayerRule`，针对分区生成候选、应用地形约束并进行层内竞争，输出 `PcgChunk`。启用它需由场景提供地形规则。
-3. 树木生成器根据 `FoliageRecipe` 生成可蒙皮树木或重复部件的组合体。地质生成器根据 `GeologyRecipe` 产生岩体。生成后要用实际边界进行空间裁剪。
-4. `bake_cluster_lod_and_voxels` 把几何准备成虚拟几何所需的数据。烘焙和资产缓存可以脱离逐帧渲染执行。屏幕上的 GPU 粒子使用渲染效果模块自己的点缓冲。
+1. [候选生成](../../crates/engine-procgen/src/biome.rs#L77)按候选数决定网格边长，在区块外围留边，按格枚举。候选数是试验次数，不能保证最后放下这么多树。
+2. [PointPattern](../../crates/engine-procgen/src/biome.rs#L59)只选择格内偏移。`Grid` 取格心，`Scatter` 用调用方提供的随机偏移。两者后续经历完全相同的地形筛选。
+3. 先剔除道路等禁放区域，再检查岸线距离与海拔，最后用法线的 Y 分量限制坡度。对单位法线，越接近竖直向上说明地面越平。海拔合适的悬崖仍可被这一步排除。
+4. [层内竞争](../../crates/engine-procgen/src/biome.rs#L101)比较当前候选与本层已经接受的水平点。启用间距限制时，距离过近就放弃。先被接受的点保留。每条规则重新建立列表，相邻区块也没有互相检查，层间与跨区最小距离要由调用方另行保证。
+5. 通过后才生成朝向和缩放，写出 [PcgPlacement](../../crates/engine-procgen/src/biome.rs#L25)。`variant` 记录候选序号，场景可以据此选模型。函数返回放置列表，实体创建和实例驻留仍由场景负责。
 
-## 与两套 ECS 的关系
+### 固定种子后为什么还会变
 
-场景将生成的位置、网格、材质和投影策略写入来源格，构建结束后由引擎拆分。有碰撞、层级和可查询身份的对象保留实体，纯视觉对象可直接进入静态页。渲染图中的 `WorldScatter` 输出仅在当帧黑板上共享，`ParticleSplat` 可消费这些点。
+同一个求值过程按顺序消费随机数。即使用格心布点，调用者也先准备了抖动值。若修改了禁放区，某个候选从接受变成拒绝，就不会再抽它的朝向与尺度，后续随机序列也可能错位。复现问题要一起固定种子、规则顺序、查询结果和候选遍历顺序。区块种子由调用者提供，若每块复用同一串种子，局部图案可能重复。
 
-## 区分离线布景、运行时规则和 GPU 点缓冲
+[格心测试](../../crates/engine-procgen/src/biome.rs#L155)给了一个可以手算的例子。在以原点为中心的方形上放四个格心，禁止负 X 半区。最后只剩右侧两处，改用散布只改变格内位置，禁放区仍生效。
 
-Afterlight 由 [Blender 脚本](../../scenes/afterlight/blender/district.py)按固定种子布置楼宇和植物，再交给引擎打包。相机只改变已有位置的需求。要改变树木分布，应修改生成规则、重建 Blender 资产和 `static.rpack`。
+## 从配方生成可复用几何
 
-[通用生物群落接口](../../crates/engine-procgen/src/biome.rs)由调用方传种子、规则和地形采样，适合需要按规则筛选候选的场景。渲染端的 [WorldScatter](../../crates/render-effects/src/particles.rs) 写 GPU 点缓冲，供粒子使用。需要碰撞、交互或保存实体状态的对象应由 CPU 场景装配。
+| 输出 | 生成过程 | 使用时要看什么 |
+| --- | --- | --- |
+| [整棵树](../../crates/engine-procgen/src/foliage.rs#L315) | 先沿弯曲主干做管状表面，再按树种冠形布主枝、侧枝和针叶，生成树皮贴图和蒙皮信息 | 可取统一网格或分离的木质与冠层，二者的材质和风动绑定要相容 |
+| [针叶树装配](../../crates/engine-procgen/src/foliage.rs#L586) | 建独立主干和可反复引用的枝簇，沿树干旋转、缩放和挂接枝簇 | 唯一部件的面数决定复用素材规模，放置后的有效面数还要乘各部件的出现次数 |
+| [岩体](../../crates/engine-procgen/src/geology.rs#L226) | 从细分球面出发，用切面、倾斜岩层与裂隙改变顶点，再重算法线与纹理坐标 | 使用生成后的界限确定放置和裁剪，防止沿用球体初始范围 |
 
-调用方新增规则时，先在固定世界坐标比较两次生成的落点、缩放与朝向，再反转分区加载顺序。边界重叠要检查候选归属和邻格范围。跨版本比较同时记录种子和生成规则，防止老的 `.wcell` 覆盖新蓝图。
+[bake_cluster_lod_and_voxels](../../crates/engine-procgen/src/baker.rs#L23)把网格、体素许可和可选缓存目录交给[统一的分页几何构建](engine-assets.md)。成功时返回网格副本、分页元数据、内容键和缓存命中标记。命中缓存能节省构建工作，后续细节页是否驻留仍由渲染器决定。
 
-## 调用关系与源码
+## 接入场景时选择哪条路径
 
-| 方向 | 工作区包 |
+想让一棵树拥有稳定身份、碰撞和交互，可把生成结果注册为资产并在场景定义实体。只用作大片远景时可组织为静态放置，交给[表示管理](../streaming.md)选择原始页或聚合页。这两种都需要场景显式接入。
+
+现在的[潮汐港](scene-afterlight.md)使用 Blender 导出的放置。命令行 `--pcg grid` 或 `--pcg scatter` 切换的是[GPU 粒子发射点](render-effects.md)。若改了这个开关却看到建筑和行道树原地不动，这是预期的。
+
+## 工作区依赖
+
+| 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md) |
-| 上层使用者 | 无工作区上层使用者 |
 
-[biome.rs](../../crates/engine-procgen/src/biome.rs) · [foliage.rs](../../crates/engine-procgen/src/foliage.rs) · [geology.rs](../../crates/engine-procgen/src/geology.rs) · [baker.rs](../../crates/engine-procgen/src/baker.rs)
+## 验证
 
-## 排查和验证
-
-分区重建要维持稳定的随机序列。若同一分区重载后树木位置变化，应检查种子如何从世界坐标推导、过滤条件是否改变了随机调用次数。
-
-运行地形约束和种子测试。`--pcg scatter`、`--pcg grid` 和 `--pcg off` 在当前场景改变 GPU 散布输入。由 Blender 导出的树、装饰和楼宇在这三种模式下都保留。
+先验证固定输入下的点集，再用[生成与烘焙测试](../../crates/engine-procgen/src/biome.rs#L193)检查树、岩体和派生几何能否接起来。判断分布错误时先看候选和被拒的条件，判断轮廓错误时再看网格与烘焙产物。
 
 ```powershell
 cargo test --locked -p engine-procgen
