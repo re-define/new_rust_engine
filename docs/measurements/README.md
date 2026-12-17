@@ -2,9 +2,11 @@
 
 当前场景的运行步骤见 [Afterlight · 潮汐港](../afterlight.md)。[早期光照验收](afterlight-p7.csv)使用改造前的 `8164671` 和 P7。既有几何和队列记录基于 `b35c519`，其后 `460b0a9` 固定了烘焙时同权重关节和共享网格名称的顺序。各组独立运行，详见[实测与条件](../afterlight.md#高面数与-gpu-剔除)。
 
-[几何、材质与贴图三轮对照](afterlight-surface.csv) 比较 `ebf9a6f` 和 `644f91a`。Afterlight 默认巡游，RTX 5070，48 个 NPC，硬件光追，`--hour 20.65`。同一分辨率配对比较，新旧版本的运行顺序按轮交换。帧内统计来自 360 帧带计时和资源检查的运行，跳过前 30 帧，逐帧累加图形队列上属于该组的区间，再分别算均值、中位数和 P95。`geo` 包含剔除、遍历、两轮光栅与 Hi-Z，`mat` 是 `Material` 开头的区间，`gfx` 是整个图形队列的区间和。时间包含屏障，不能与异步队列时间直接相加。
+[几何、材质与贴图三轮对照](afterlight-surface.csv) 比较 `ebf9a6f` 和 `5339ca3`。Afterlight 默认巡游，RTX 5070，48 个 NPC，硬件光追，`--hour 20.65`。同一分辨率配对比较，新旧版本的运行顺序按轮交换。帧内统计来自 360 帧带计时和资源检查的运行，跳过前 30 帧，逐帧累加图形队列上属于该组的区间，再分别算均值、中位数和 P95。`geo` 包含剔除、遍历、两轮光栅与 Hi-Z，`mat` 是 `Material` 开头的区间，`gfx` 是整个图形队列的区间和。时间包含屏障，不能与异步队列时间直接相加。
 
 `geometry_io_bytes` 和 `vtex_io_bytes` 是这次带计时运行中各读取通道登记的累计字节，可能命中操作系统文件缓存。`vtex_startup_bytes` 为贴图注册时读的归档前缀，旧版未单独统计的字段留空。`unprofiled_fps` 来自另一次关闭计时、报告和验证的 600 帧运行，不包含场景构建。命令与结果解释见[三模块对照](../geometry-material-texture.md)。
+
+要重算 `geo`，在 `--gpu-profile` 的 CSV 里选 `queue=Graphics`，按 `frame` 分组，累加 `pass` 以 `GpuCull`、`ClusterInstances`、`ClusterBvh`、`ClusterOcclusion`、`VisibilityGeometry`、`ClusterSoftRast`、`BrickDepth`、`BrickSoftRast` 或 `HiZBuild` 开头的 `gpu_ms`。保留同一名称在帧内的每次出现。P95 取 330 个帧合计值从小到大排序后的第 314 项。对三轮的同一列取中位数，避免把三个运行窗口拼成一条新的时间线。
 
 下面的光照表保留各次实验的版本和条件，用来追溯结果。当前实现从[光照手册](../lighting/README.md)读起，逐项差异见[本引擎与虚幻的源码对照](../lighting/comparison.md)。需要在本机重复实验时，先核对[实际执行图](../lighting/passes.md)和[机位、时间及历史条件](../lighting/validation.md)。
 
