@@ -58,7 +58,7 @@ flowchart TD
 
 ## 第一步，装配系统
 
-[默认工厂](../../crates/engine-runtime/src/render_systems.rs#L5)把可见性、材质、阴影、环境、直接光、间接光、反射与后处理按依赖关系接到一张系统图。每个功能包声明自己读写的逻辑信号。例如[间接光的装配](../../crates/render-lighting/src/schedule.rs#L195)再分成表面缓存、探针放置、方向缓存、探针聚集四组。一个逻辑系统可以记录多个 GPU 阶段，停用时也可能没有 GPU 工作。
+[默认工厂](../../crates/engine-runtime/src/render_systems.rs#L5)把可见性、材质、阴影、环境、直接光、间接光、反射与后处理按依赖关系接到一张系统图。每个功能包声明自己读写的逻辑信号。例如[间接光的装配](../../crates/render-lighting/src/schedule.rs#L194)涵盖表面缓存、屏幕探针、空间方向缓存与可选的辐照度场。一个逻辑系统可以记录多个 GPU 阶段，停用时也可能没有 GPU 工作。
 
 同一块显存可能先后承担不同用途。工厂用 `with_target_reuse` 指明首次可能覆盖旧图像的系统。例如 `Indirect` 在 `FogIntegrate` 时可能被复用。新功能如果还要读先前的间接光，需要在覆盖前完成，或另存一份。[保存内建依赖](../../crates/engine-render-core/src/systems.rs#L233)维持基础图顺序，替换实现仍须满足原来的输入和输出。
 
@@ -73,16 +73,16 @@ flowchart TD
 | `primary_shadows`、`local_visibility` | 主光系统、局部选灯与逐灯路径 | 主光可以用 VSM，局部光仍可显式选择硬件 |
 | `surface_queries` | GI、混合反射、存在透射表面时的混合透射 | 能着色的表面与能遮光的表面集合不同 |
 | `camera_light_grid` | 直接光、启用时的体积雾 | 只关心相机视锥内的灯列表 |
-| `world_lights`、`occluder_revisions` | 离屏命中、灯光提示和历史校验 | 可以只要世界灯表。需要遮挡修订时再增加遮挡体扫描 |
+| `world_lights`、`occluder_revisions` | 离屏交点着色与历史校验 | 可只申请世界灯表，需要遮挡修订时再扫描投影物 |
 | `diffuse_exitance` | 实时 GI 和缓存更新 | 给已验证的屏内交点读取漫反射出射光，排除主相机高光 |
 | `lighting_cache` | GI、主动请求的混合反射 | 申请表面或方向层，连带申请命中着色、漫反射出射光和修订。多个消费者的请求取并集 |
 | `diffuse_hit_guide` | 光线重建 | 提供命中距离和遮挡变化提示，单独请求它不会开启 GI |
 
-**读代码时留意两个时刻。** [GI 申请](../../crates/render-lighting/src/gi.rs#L150)描述生产需求。[反射请求](../../crates/render-effects/src/reflections.rs#L52)只在混合追踪、有硬件能力且模式为 `request` 时主动请求。`shared` 可以读取本帧已经发布的结果，`off` 停止反射读缓存。最后记录时还要看黑板是否真的有该信号。
+**读代码时留意两个时刻。** [GI 申请](../../crates/render-lighting/src/gi.rs#L156)描述生产需求。[反射请求](../../crates/render-effects/src/reflections.rs#L52)只在混合追踪、有硬件能力且模式为 `request` 时主动请求。`shared` 可以读取本帧已经发布的结果，`off` 停止反射读缓存。最后记录时还要看黑板是否真的有该信号。
 
 ## 第三步，确定光线后端
 
-以下是[配置解析](../../crates/engine-render-core/src/config.rs#L276)和[相机标志](../../crates/engine-render-core/src/history.rs#L67)的组合。`auto` 依据实际设备能力选择。当前硬件场景依赖 NV 簇加速结构和 KHR Ray Query。合规的通用 Vulkan 设备未必具备二者。
+以下是[配置解析](../../crates/engine-render-core/src/config.rs#L268)和[相机标志](../../crates/engine-render-core/src/history.rs)的组合。`auto` 依据实际设备能力选择。当前硬件场景依赖 NV 簇加速结构和 KHR Ray Query。合规的通用 Vulkan 设备未必具备二者。
 
 | 选项 | 实际意义 |
 | --- | --- |
@@ -93,6 +93,7 @@ flowchart TD
 | `--rays mega` | 表面消费者仍要求硬件可用，同时允许先做屏幕求交 |
 | `--rays screen` | 次级表面查询只用屏幕。主光和局部阴影仍各自选后端 |
 | `--reflections screen`、`--transmission screen` | 对单项使用无硬件查询的管线。`hybrid` 允许访问全局选择的表面后端，`off` 关闭对应系统 |
+| `--gi gi12`、`--gi irradiance`、`--gi ibl` | 默认屏幕探针、要求硬件的空间辐照度场、环境光。反射仍有自己的缓存请求 |
 
 强制某种后端在有相关消费者时才会检查能力。要验证完全没有硬件光线工作，需要同时看主光、局部光和次级表面。`--rays screen` 本身不能证明 TLAS 已经消失。这里的屏幕深度步进和 VSM 与虚幻的软件距离场追踪属于不同算法。
 
@@ -100,7 +101,7 @@ flowchart TD
 
 [ViewHistory::advance](../../crates/engine-render-core/src/history.rs#L165)先检查时钟重置、上一帧是否存在、帧号是否连续、转向或位移是否超过切镜阈值。上述情况触发切镜。尺寸、视场角、宽高比或近平面变化也会拒绝上一投影的屏幕历史。正常的投影抖动单独记录，重投影时抵消。
 
-[逐路比较](../../crates/engine-render-core/src/history.rs#L95)给出了下一层的条件。
+[逐路比较](../../crates/engine-render-core/src/history.rs#L94)给出了下一层的条件。
 
 | 数据 | 额外检查 | 用例 |
 | --- | --- | --- |
