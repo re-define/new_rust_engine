@@ -66,7 +66,8 @@ cargo test --release --locked -p citadel-studio afterlight_ -- --ignored --test-
 | 同一位置出现轮廓变化 | 表示选择 | [流送报告](streaming.md#诊断顺序)将进出视野的放置、实体重建、无简化合并与有简化切换分开统计。同步查看 `cold_aggregates` 和 `max_visible_error_px` |
 | `peak reads`、`pending` 或未完成构建帧数上升 | 世界分区 | 分开看排队、读盘、解析、每帧行预算和整区发布。`pending` 是末帧读数，不表示中途没有等待 |
 | 树或岩石可见但粗级保留很久 | 几何流送 | `prefetched` 是预测读取数。查 `GeomPages` 驻留、`ioPend`、淘汰和父子依赖。预读发出不代表已安装 |
-| 轮廓正确但贴图模糊 | 虚拟贴图 | 查物理图集、`MipBias`、`vt_failed_probes` 和父级回退。检查压缩格式及颜色空间 |
+| 轮廓正确但贴图模糊 | 虚拟贴图 | 先看 [VTEX 的请求和就绪队列](streaming.md#纹理和阴影各自的预算)，判断在等文件、上传还是物理槽。坏块检查 `InvalidTile` 并重新烘焙。已驻留再查 `MipBias`、`vt_failed_probes`、父级回退和颜色空间 |
+| 细灯条随采样位置明暗交替 | 可见性与材质 | 固定镜头跑 `--flicker-audit`，把峰值帧与两侧的几何类型及深度对齐。若格栅和灯芯交替，检查[方向覆盖的配对和足迹](geometry-material-texture.md)，再排查光照历史 |
 | 只缺阴影 | VSM 或光追 | VSM 查请求、脏页、重试、丢弃。光追查资产是否进入 TLAS、蒙皮和几何假设 |
 
 [统一追踪与校验](infrastructure.md)可把 IO 等待、帧号和队列关联起来。先确认 `faults` 与丢弃计数，检查最后一次提交的时间线。测吞吐时单独再跑一次，关闭以上三种诊断输出。
