@@ -32,9 +32,10 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level,uint path
     // Keep skinned or moving geometry out of the persistent far field.
     // A reserved depth invalidates just this direction until its refresh.
     if(target.moving){result.depthKey=65535u; return result;}
+    SampleSequence filter={cam.screen_and_counts.w,mixBits(path)};
     RadianceRecord l=(RadianceRecord)0;
     bool cached=pc.cache!=0 && any(target.diffuse>0)
-        && readCache(cam,pc.cache,describe(cam,target),l);
+        && readFilteredCache(cam,pc.cache,describe(cam,target),l,filter.sobol(0));
     float3 value;
     if(screen){
         value=direct;
@@ -48,7 +49,7 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level,uint path
             target.p,target.ng,target.n,target.diffuse,target.emission,path);
     }
     result.bounce=packRadiance(limitRadiance(value));
-    result.sky=packRadiance(target.diffuse*evalSkyLightSH(pc.skySh,target.n));
+    if(!cached)result.sky=packRadiance(target.diffuse*evalSkyLightSH(pc.skySh,target.n));
     return result;
 }
 

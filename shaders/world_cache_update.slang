@@ -1,10 +1,23 @@
 import common;
 #include "air_segment.slang"
 #include "sampling/sequence.slang"
+#include "sampling/dispatch_queue.slang"
 #include "world_cache.slang"
 #include "world_cache_write.slang"
 #include "world_cache_push.slang"
 
+// Use only a contiguous, completed exposure estimate. The cache itself
+// stays in scene-linear units across changes of camera exposure.
+float worldExposure(GpuCamera cam,bool reset) {
+    float ev=cam.camera_response.x;
+    if(!reset && pc.exposure!=0) {
+        uint* exposure=(uint*)pc.exposure;
+        float adapted=asfloat(exposure[64]);
+        if(exposure[67]!=0 && exposure[67]==cam.screen_and_counts.w && isfinite(adapted))
+            ev=adapted;
+    }
+    return exp2(clamp(ev,-12.0,12.0));
+}
 [shader("compute")]
 [numthreads(1,1,1)]
 void cs_begin() {
@@ -13,162 +26,199 @@ void cs_begin() {
     uint4 old=*(uint4*)pc.cache;
     old.x++;
     bool reset=(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0 || any(old!=stamp);
-    uint free=allocator()[0]-min(allocator()[0],allocator()[1]);
-    uint ttl=reset?WC_MAX_AGE:worldRetention(allocator()[3],free,pc.paths);
+    uint last=min(allocator()[WORLD_HEAD],WC_CAPACITY);
+    uint free=WC_CAPACITY-min(allocator()[WORLD_LIVE],WC_CAPACITY);
+    uint ttl=reset?WC_MAX_AGE:worldRetention(allocator()[WORLD_TTL],free,pc.paths);
     *(uint4*)pc.cache=stamp;
-    *(uint4*)allocator()=uint4(0,0,reset?1:0,ttl);
+    uint4* state=(uint4*)allocator();
+    state[0]=0;
+    state[1]=uint4(last,uint(reset),ttl,asuint(worldExposure(cam,reset)));
+    uint groups=(max(last,vertexCount())+127u)/128u;
+    *(uint4*)pc.sums=uint4(min(groups,DISPATCH_ROW_GROUPS),
+        (groups+DISPATCH_ROW_GROUPS-1)/DISPATCH_ROW_GROUPS,1,0);
 }
 
-// A path vertex needs at most one accumulator. A CAS elects one vertex
-// per live cache row and other observations add to its already cleared sum.
-// Only the first (row -> vertex) column scales with the persistent capacity.
-uint vertexCount() { return pc.paths*WC_VERTICES; }
-WorldSum* observations() {
-    static_assert(sizeof(WorldSum)==STRIDE_WC_SUM, "WorldSum stride differs from host allocation");
-    return (WorldSum*)pc.sums;
-}
-uint* rowClaims() { return (uint*)(observations()+vertexCount()); }
-uint* claimedRows() { return rowClaims()+WC_CAPACITY; }
-
-// Rebuild a compact list of available data rows. Live rows retain their
-// index, so maintenance copies no surface or light data. A reset touches
-// the directory and validity words only, never old geometry.
+// Only scan the previous high-water range. Append holes in reverse row
+// order to favor reuse of the lower end, and truncate any empty suffix.
 [shader("compute")]
 [numthreads(128,1,1)]
-void cs_retire(uint3 id:SV_DispatchThreadID) {
-    uint row=id.x;
-    if(row<vertexCount())observations()[row]=(WorldSum)0;
-    if(row>=WC_CAPACITY)return;
+void cs_retire(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
+    uint index=linearGroup(group)*128u+lane;
+    if(index<vertexCount())observations()[index]=(WorldSum)0;
+    uint last=allocator()[WORLD_PREVIOUS];
+    if(index>=last)return;
+    uint row=last-1u-index;
     rowClaims()[row]=WC_UNUSED;
     GpuCamera cam=*(GpuCamera*)pc.camera;
-    bool reset=allocator()[2]!=0;
-    bool free=true;
-    if(reset) {
-        [unroll] for(uint slot=row;slot<WC_SLOTS;slot+=WC_CAPACITY) {
-            worldKeys(pc.cache)[slot]=0;
-            worldRows(pc.cache)[slot]=0;
-        }
-        lightRecords(pc.cache)[row]=(RadianceRecord)0;
-    } else {
-        RadianceRecord old=lightRecords(pc.cache)[row];
-        if(old.samples!=0) {
-            SurfaceRecord s=surfaceRecords(pc.cache)[row];
-            float3 p=recordPosition(cam,s);
-            float extent=cellWidth(surfaceLevel(s))*50.0;
-            free=!keepWorldRecord(cam,old,allocator()[3]) || dot(p,p)>extent*extent
-                 || old.lights!=incidentKey(cam,p);
-            if(free) {
-                worldKeys(pc.cache)[old.slot]=0;
-                worldRows(pc.cache)[old.slot]=0;
-                lightRecords(pc.cache)[row]=(RadianceRecord)0;
-                incrementCounter(pc.feedback,FB_WC_EXPIRED);
-            }
+    RadianceRecord old=lightRecords(pc.cache)[row];
+    bool reset=allocator()[WORLD_RESET]!=0;
+    bool live=false;
+    if(old.key!=0) {
+        SurfaceRecord s=surfaceRecords(pc.cache)[row];
+        live=!reset && keepWorldRecord(cam,old,allocator()[WORLD_TTL]) &&
+             inWorldRange(cam,s) && old.lights==incidentKey(cam,recordPosition(cam,s));
+        if(!live) {
+            worldKeys(pc.cache)[old.slot]=0;
+            worldRows(pc.cache)[old.slot]=0;
+            lightRecords(pc.cache)[row]=(RadianceRecord)0;
+            if(!reset)incrementCounter(pc.feedback,FB_WC_EXPIRED);
         }
     }
-    uint rank=WavePrefixSum(free?1u:0u);
-    uint count=WaveActiveSum(free?1u:0u);
+    if(reset)return;
+    uint rank=WavePrefixSum(uint(!live));
+    uint holes=WaveActiveSum(uint(!live));
+    uint used=WaveActiveSum(uint(live));
+    uint high=WaveActiveMax(live?row+1u:0u);
     uint base=0;
-    if(WaveIsFirstLane() && count!=0) InterlockedAdd(allocator()[0],count,base);
+    if(WaveIsFirstLane()) {
+        if(holes!=0)InterlockedAdd(allocator()[WORLD_HOLES],holes,base);
+        if(used!=0) {
+            InterlockedAdd(allocator()[WORLD_LIVE],used);
+            InterlockedMax(allocator()[WORLD_HEAD],high);
+        }
+    }
     base=WaveReadLaneFirst(base);
-    if(free) worldFreeList(pc.cache)[base+rank]=row;
+    if(!live)worldFreeList(pc.cache)[base+rank]=row;
 }
 
-// All entry indices, material hits and direct lighting have been published
-// by now. Read only the last resolved generation. An indirect observation
-// never feeds back to the same surface in the same update.
+// A single bounded group owns the entire tail. Destinations are strictly
+// below the source interval, so moves cannot overwrite other lanes' reads.
+groupshared uint tailBegin,tailEnd,compactedEnd,available;
+[shader("compute")]
+[numthreads(WC_DEFRAG,1,1)]
+void cs_defrag(uint lane:SV_GroupIndex) {
+    if(lane==0) {
+        tailEnd=allocator()[WORLD_HEAD];
+        tailBegin=tailEnd-min(tailEnd,WC_DEFRAG);
+        compactedEnd=tailBegin;
+        available=allocator()[WORLD_HOLES];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(lane<tailEnd && available>0) {
+        uint src=tailEnd-1u-lane;
+        RadianceRecord l=lightRecords(pc.cache)[src];
+        if(l.key!=0) {
+            uint ticket;
+            InterlockedAdd(allocator()[WORLD_HOLES],~0u,ticket);
+            uint dst=src;
+            if(int(ticket)>0) {
+                uint hole=worldFreeList(pc.cache)[ticket-1u];
+                if(hole<tailBegin)dst=hole;
+            }
+            if(dst!=src) {
+                worldRows(pc.cache)[l.slot]=dst+1u;
+                surfaceRecords(pc.cache)[dst]=surfaceRecords(pc.cache)[src];
+                lightRecords(pc.cache)[dst]=l;
+                lightRecords(pc.cache)[src]=(RadianceRecord)0;
+            }
+            InterlockedMax(compactedEnd,dst+1u);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(lane==0) {
+        uint high=available>0?compactedEnd:tailEnd;
+        allocator()[WORLD_FREE_END]=high;
+        allocator()[WORLD_HEAD]=high;
+    }
+}
+
 uint resolveVertex(WorldVertex v) {
     uint slot=vertexSlot(v);
     return slot<WC_SLOTS ? worldRows(pc.cache)[slot]-1u : WC_UNUSED;
 }
-float3 incidentFromVertex(WorldVertex v) {
-    float3 direct=unpackRadiance(v.outgoingDirect);
-    uint row=resolveVertex(v);
-    if(row>=WC_CAPACITY)return direct;
-    RadianceRecord old=lightRecords(pc.cache)[row];
-    if(old.samples==0 || old.lights!=v.lights ||
-       !sameSurface(v.surface,surfaceRecords(pc.cache)[row]))return direct;
-    // Retain the new direct measurement. Propagate only the indirect
-    // term of a different hit, with bounded diffuse reflectance.
-    return direct+min(unpackRadiance(v.surface.albedo),0.95)*unpackRadiance(old.incoming);
+// Read only entries from the previous generation. A material vertex
+// with no history contributes current direct. A terminal ray never
+// inserts a new surface or contributes a fabricated black observation.
+float3 continuationRadiance(GpuCamera cam,WorldVertex next,uint row) {
+    if((next.info&WC_VERTEX_VALID)==0)return unpackRadiance(next.outgoingDirect);
+    uint other=resolveVertex(next);
+    if((next.info&WC_TERMINAL)!=0 && vertexSlot(next)!=WC_SLOT_MASK)
+        other=findWorldRow(pc.cache,next.surface);
+    if(other==row)return 0;
+    float3 value=unpackRadiance(next.outgoingDirect);
+    if(other<WC_CAPACITY) {
+        RadianceRecord old=lightRecords(pc.cache)[other];
+        if(old.samples!=0 && old.lights==next.lights && old.outgoing!=0 &&
+           sameSurface(next.surface,surfaceRecords(pc.cache)[other]))
+            value=unpackRadiance(old.outgoing);
+    }
+    float4 air=secondaryAir(cam,recordPosition(cam,surfaceRecords(pc.cache)[row]),
+                                 recordPosition(cam,next.surface));
+    return throughAir(air,value);
+}
+// Parent lookup must complete before Publish writes a new generation.
+// Use full signed cells rather than right-shifting a truncated address.
+uint4 historyFor(GpuCamera cam,RadianceRecord l,SurfaceRecord s) {
+    if(l.samples==0 && surfaceLevel(s)+1u<WC_LEVELS) {
+        float3 p=recordPosition(cam,s);
+        SurfaceRecord parent=worldParent(s);
+        RadianceRecord prior;
+        if(lookupSurface(cam,pc.cache,parent,p,cellWidth(surfaceLevel(s)+1u),prior))l=prior;
+    }
+    return uint4(l.incoming,l.outgoing,l.moment,l.samples);
 }
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_propagate(uint3 id:SV_DispatchThreadID) {
-    uint i=id.x;
+    uint i=linearThread64(id);
     if(i>=vertexCount())return;
     WorldVertex* vertices=(WorldVertex*)pc.vertices;
     WorldVertex v=vertices[i];
-    if((v.info&WC_VERTEX_VALID)==0)return;
+    if((v.info&(WC_VERTEX_VALID|WC_TERMINAL))!=WC_VERTEX_VALID)return;
     uint row=resolveVertex(v);
-    if(row>=WC_CAPACITY)return;
+    if(row>=WC_CAPACITY || i%WC_BOUNCES+1u>=WC_BOUNCES)return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     SurfaceRecord cell=surfaceRecords(pc.cache)[row];
-    if(!sameSurface(cell,v.surface) || incidentKey(cam,recordPosition(cam,cell))!=v.lights)return;
-    float3 incoming=0;
-    if(i%WC_VERTICES+1<WC_VERTICES) {
-        WorldVertex next=vertices[i+1];
-        if((next.info&WC_VERTEX_VALID)!=0 && resolveVertex(next)!=row) {
-            float3 value=incidentFromVertex(next);
-            float4 air=secondaryAir(cam,recordPosition(cam,v.surface),recordPosition(cam,next.surface));
-            incoming=limitRadiance(throughAir(air,value));
-        }
-    }
-    // Publication is consumed only by the next dispatch. Contributors
-    // never spin on a different lane's store.
+    RadianceRecord priorLight=lightRecords(pc.cache)[row];
+    if(!sameSurface(cell,v.surface) || priorLight.lights!=v.lights)return;
+    float pre=asfloat(allocator()[WORLD_EXPOSURE]);
+    float3 incoming=clampWorldRay(continuationRadiance(cam,vertices[i+1],row)*pre);
+    float3 direct=clampWorldRay(unpackRadiance(v.outgoingDirect)*pre);
+    float3 outgoing=direct+saturate(unpackRadiance(v.surface.albedo))*incoming;
+    WorldSum* sums=observations();
     uint slot;
     InterlockedCompareExchange(rowClaims()[row],WC_UNUSED,i,slot);
     if(slot==WC_UNUSED) {
         slot=i;
         claimedRows()[slot]=row;
+        sums[slot].history=historyFor(cam,priorLight,cell);
     }
-    // Saturate the observation count before fixed-point sums can wrap.
-    WorldSum* sums=observations();
     uint prior;
     InterlockedAdd(sums[slot].incoming.w,1u,prior);
-    if(prior>=65535u)return;
+    if(prior>=WC_MAX_SAMPLES)return;
     uint3 a=quantizeWorldLight(incoming);
-    uint3 b=quantizeWorldLight(unpackRadiance(v.outgoingDirect));
+    uint3 b=quantizeWorldLight(outgoing);
     float y=lightLuma(incoming);
     [unroll] for(uint k=0;k<3;k++) {
-        if(a[k]!=0) InterlockedAdd(sums[slot].incoming[k],a[k]);
-        if(b[k]!=0) InterlockedAdd(sums[slot].direct[k],b[k]);
+        if(a[k]!=0)InterlockedAdd(sums[slot].incoming[k],a[k]);
+        if(b[k]!=0)InterlockedAdd(sums[slot].outgoing[k],b[k]);
     }
-    if(y>0) InterlockedAdd(sums[slot].direct.w,uint(round(y*y*32.0)));
+    if(y>0) InterlockedAdd(sums[slot].outgoing.w,uint(round(y*y*32.0)));
 }
+
 [shader("compute")]
 [numthreads(128,1,1)]
-void cs_resolve(uint3 id:SV_DispatchThreadID) {
-    if(id.x==0) {
-        uint available=allocator()[0];
-        uint allocated=min(available,allocator()[1]);
-        accumulateCounter(pc.feedback,FB_WC_ACTIVE,WC_CAPACITY-available+allocated);
-    }
-    if(id.x>=vertexCount())return;
-    WorldSum sum=observations()[id.x];
-    uint count=min(sum.incoming.w,65535u);
+void cs_resolve(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
+    uint index=linearGroup(group)*128u+lane;
+    if(index==0)accumulateCounter(pc.feedback,FB_WC_ACTIVE,allocator()[WORLD_LIVE]);
+    if(index>=vertexCount())return;
+    WorldSum sum=observations()[index];
+    uint count=min(sum.incoming.w,WC_MAX_SAMPLES);
     if(count==0)return;
-    uint row=claimedRows()[id.x];
+    uint row=claimedRows()[index];
     RadianceRecord l=lightRecords(pc.cache)[row];
-    GpuCamera cam=*(GpuCamera*)pc.camera;
-    SurfaceRecord s=surfaceRecords(pc.cache)[row];
-    float3 incoming=meanWorldLight(sum.incoming.xyz,count);
-    float3 direct=meanWorldLight(sum.direct.xyz,count);
-    float moment=float(sum.direct.w)/(32.0*count);
-    uint age=cam.screen_and_counts.w-l.frame;
-    ProbeUpdate step=probeUpdate(count,l.samples,WC_HISTORY/max(age,1u),1);
-    float a=step.fraction();
-    incoming=lerp(unpackRadiance(l.incoming),incoming,a);
-    moment=lerp(asfloat(l.moment),moment,a);
-    // Restrict hysteresis when a moving occluder changed the local light.
-    float3 old=unpackRadiance(l.direct);
-    float delta=lightLuma(abs(old-direct))/(0.02+lightLuma(old+direct));
-    direct=lerp(old,direct,max(a,smoothstep(0.45,0.9,delta)));
-    l.direct=packRadiance(direct);
-    l.incoming=packRadiance(incoming);
-    l.outgoing=packRadiance(direct+min(unpackRadiance(s.albedo),0.95)*incoming);
-    l.moment=asuint(moment);
-    l.samples=min(WC_HISTORY,uint(step.count()));
-    l.frame=cam.screen_and_counts.w;
+    float pre=asfloat(allocator()[WORLD_EXPOSURE]);
+    float3 incoming=meanWorldLight(sum.incoming.xyz,count)/pre;
+    float3 outgoing=meanWorldLight(sum.outgoing.xyz,count)/pre;
+    float moment=float(sum.outgoing.w)/(32.0*count*pre*pre);
+    // First average all observations within the frame. Every frame then
+    // contributes exactly one sample, independent of path multiplicity.
+    float a=worldFrameWeight(sum.history.w);
+    l.incoming=packRadiance(lerp(unpackRadiance(sum.history.x),incoming,a));
+    l.outgoing=packRadiance(lerp(unpackRadiance(sum.history.y),outgoing,a));
+    l.moment=asuint(lerp(asfloat(sum.history.z),moment,a));
+    l.samples=min(WC_HISTORY,sum.history.w+1u);
+    l.frame=(*(GpuCamera*)pc.camera).screen_and_counts.w;
     lightRecords(pc.cache)[row]=l;
     incrementCounter(pc.feedback,FB_CACHE_STORED);
     accumulateCounter(pc.feedback,FB_CACHE_MERGED,count-1u);

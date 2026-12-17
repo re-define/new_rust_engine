@@ -1,18 +1,24 @@
 //! Persistent surface lighting. The provider owns placement, allocation and
 //! light transport. Consumers only see the resolved read-only directory.
+use crate::dispatch::{dispatch_64, dispatch_groups};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
-    ComputeBuffer, DispatchSize, GpuSystemGraph, LightingCacheFrame, RdgBufferUsage as Access,
-    RdgImageAccess as Image, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
-    layout::draw_flags::{WC_BUCKETS, WC_CAPACITY, WC_VERTICES, WC_WAYS},
+    ComputeBuffer, DispatchSize,
+    DispatchSize::Groups,
+    GpuSystemGraph, LightingCacheFrame, RdgBufferUsage as Access, RdgImageAccess as Image,
+    RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem, SurfaceMode,
+    layout::draw_flags::{
+        WC_BOUNCES, WC_CAPACITY, WC_HEADER_BYTES, WC_PROBE_STEPS, WC_SLOT_BITS, WC_TILE,
+    },
 };
 
 #[derive(Clone, Copy)]
 pub enum LightingCache {
     Prepare,
     Retire,
+    Defrag,
     Trace,
     Direct,
     Propagate,
@@ -20,11 +26,12 @@ pub enum LightingCache {
 }
 
 const ROWS: u64 = WC_CAPACITY as u64;
-const SLOTS: u64 = (WC_BUCKETS * WC_WAYS) as u64;
+const SLOTS: u64 = 1 << WC_SLOT_BITS;
 // Stamp + allocator, keys + row indices, surface + radiance + free list.
-const CACHE_BYTES: u64 =
-    32 + SLOTS * 8 + ROWS * (lighting_stride::WC_SURFACE + lighting_stride::WC_LIGHT + 4);
-const _: () = assert!(WC_BUCKETS.is_power_of_two() && WC_WAYS == 4 && SLOTS < 1 << 28);
+const CACHE_BYTES: u64 = WC_HEADER_BYTES as u64
+    + SLOTS * 8
+    + ROWS * (lighting_stride::WC_SURFACE + lighting_stride::WC_LIGHT + 4);
+const _: () = assert!(WC_PROBE_STEPS == 4 && SLOTS < 1 << 28 && WC_BOUNCES >= 2 && WC_BOUNCES <= 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -38,12 +45,17 @@ struct WorldUpdate {
     bindings: u64,
     feedback: u64,
     exitance: u64,
+    exposure: u64,
     gbuf: u32,
     motion: u32,
     paths: u32,
-    phases: u32,
+    noise: u32,
+    sky: u32,
+    brdf: u32,
+    reflections: u32,
+    _pad: u32,
 }
-const _: () = assert!(size_of::<WorldUpdate>() == 88);
+const _: () = assert!(size_of::<WorldUpdate>() == 112);
 
 #[derive(Clone, Copy)]
 struct Work {
@@ -61,21 +73,20 @@ fn prepare(
     let scene = &env.gpu_scene;
     let t = &scene.targets;
     let f = env.frame_buffers();
-    // Bound update work independently of final-gather resolution.
-    let (cols, rows) = (t.width.div_ceil(8), t.height.div_ceil(8));
-    let phases = cols.div_ceil((16_384 / rows).max(1));
-    let paths = cols.div_ceil(phases) * rows;
+    // One blue-noise path per tile. A G-buffer seed is not a material
+    // vertex. The final slot is reserved for a cache or sky continuation.
+    let paths = t.width.div_ceil(WC_TILE) * t.height.div_ceil(WC_TILE);
     let cache = env.compute_buffer(rdg, "WorldCache", CACHE_BYTES)?;
     if cache.fresh {
         cache.clear(rdg, "InitializeWorldCache");
     }
-    let count = u64::from(paths * WC_VERTICES);
+    let count = u64::from(paths * WC_BOUNCES);
     let vertices = env.compute_buffer(rdg, "WorldVertices", count * lighting_stride::WC_VERTEX)?;
     // Per-vertex sums, a row-to-vertex election table and its sparse inverse.
-    let sums = env.compute_buffer(
+    let sums = env.compute_queue(
         rdg,
         "WorldLightSums",
-        count * lighting_stride::WC_SUM + ROWS * 4 + count * 4,
+        16 + count * lighting_stride::WC_SUM + ROWS * 4 + count * 4,
     )?;
     let push = WorldUpdate {
         camera: f.camera_buf.device_address,
@@ -90,7 +101,16 @@ fn prepare(
         gbuf: bb.gbuffer_slots(rdg),
         motion: rdg.image_info(bb.motion_vectors).sampled_slot,
         paths,
-        phases,
+        exposure: if env.config.options.exposure.automatic() {
+            scene.exposure_buf.device_address
+        } else {
+            0
+        },
+        noise: scene.lighting_luts.blue_noise,
+        sky: rdg.image_info(bb.sky_prefilter).sampled_slot,
+        brdf: scene.lighting_luts.brdf,
+        reflections: u32::from(env.config.options.reflections == SurfaceMode::Hybrid),
+        _pad: 0,
     };
     let work = Work {
         cache,
@@ -148,21 +168,34 @@ impl RenderSystem for LightingCache {
         } else if matches!(self, Retire | Trace | Propagate) {
             buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
         }
-        if matches!(self, Retire | Trace | Publish) || (matches!(self, Direct) && ray) {
+        if matches!(self, Retire | Trace | Propagate | Publish) || (matches!(self, Direct) && ray) {
             buffers.push((rdg.track_buffer(f.feedback_buf.handle), Both));
         }
-        let count = push.paths * WC_VERTICES;
-        let rows = [WC_CAPACITY.max(count).div_ceil(128), 1, 1];
-        let hits = [count.div_ceil(64), 1, 1];
-        let (name, pipeline, groups) = match self {
-            Prepare => ("PrepareWorldCache", p.wc_begin, [1, 1, 1]),
-            Retire => {
+        let count = push.paths * WC_BOUNCES;
+        let hits = Groups(dispatch_64(count));
+        let (name, pipeline, size) = match self {
+            Prepare => {
+                if push.exposure != 0 {
+                    buffers.push((rdg.track_buffer(scene.exposure_buf.handle), Read));
+                }
                 buffers.push((sums.id, Write));
-                ("RetireWorldCache", p.wc_retire, rows)
+                ("PrepareWorldCache", p.wc_begin, Groups([1; 3]))
             }
+            Retire => {
+                buffers.push((sums.id, Both));
+                (
+                    "RetireWorldCache",
+                    p.wc_retire,
+                    DispatchSize::indirect(sums.id),
+                )
+            }
+            Defrag => ("DefragWorldCache", p.wc_defrag, Groups([1; 3])),
             Trace => {
                 push.exitance = bb.read_exitance(&mut buffers)?;
-                buffers.push((vertices.id, Write));
+                buffers.extend([(vertices.id, Write), (sums.id, Both)]);
+                if ray {
+                    images.push(Image::all(bb.sky_prefilter, RdgUsage::ShaderSampledRead));
+                }
                 for b in [&t.vis64_buf, &t.surface_buf] {
                     buffers.push((rdg.track_buffer(b.handle), Read));
                 }
@@ -175,7 +208,11 @@ impl RenderSystem for LightingCache {
                 (
                     "TraceWorldCache",
                     if ray { p.wc_place_rt } else { p.wc_place },
-                    [t.width.div_ceil(64 * push.phases), t.height.div_ceil(64), 1],
+                    Groups([
+                        t.width.div_ceil(8 * WC_TILE),
+                        t.height.div_ceil(8 * WC_TILE),
+                        1,
+                    ]),
                 )
             }
             Direct => {
@@ -199,11 +236,11 @@ impl RenderSystem for LightingCache {
                 (
                     "PublishWorldCache",
                     p.wc_resolve,
-                    [count.div_ceil(128), 1, 1],
+                    Groups(dispatch_groups(count.div_ceil(128))),
                 )
             }
         };
-        let cmd = DispatchSize::Groups(groups).command(pipeline, &push, ray);
+        let cmd = size.command(pipeline, &push, ray);
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         Ok(())
     }

@@ -89,7 +89,7 @@ pub mod lighting_stride {
         WC_SURFACE: u64 = 32;
         WC_LIGHT: u64 = 32;
         WC_VERTEX: u64 = WC_SURFACE + 16;
-        WC_SUM: u64 = 32;
+        WC_SUM: u64 = 48;
         RC_CELL: u64 = 32;
         RC_RAY: u64 = 12;
         RC_PAGE: u64 = (FINE + BASE) * RC_RAY + BASE * 4;
@@ -116,10 +116,13 @@ pub mod draw_flags {
         WORLD_LIGHT_TAIL: u32 = 12;
         WORLD_LIGHT_STRIDE: u32 = WORLD_LIGHT_ANCHORS + WORLD_LIGHT_TAIL + 1;
         WORLD_LIGHT_REVISIONS: u32 = 3;
-        WC_BUCKETS: u32 = 262144;
-        WC_WAYS: u32 = 4;
+        WC_SLOT_BITS: u32 = 20;
+        WC_PROBE_STEPS: u32 = 4;
+        WC_HEADER_BYTES: u32 = 48;
+        WC_DEFRAG: u32 = 256;
+        WC_TILE: u32 = 8;
         WC_CAPACITY: u32 = 524288;
-        WC_VERTICES: u32 = 3;
+        WC_BOUNCES: u32 = 3;
         WC_MAX_AGE: u32 = 64;
         WC_HISTORY: u32 = 16;
         RC_SIDE: u32 = 48;

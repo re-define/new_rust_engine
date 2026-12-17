@@ -10,19 +10,21 @@ struct HitEmitter {
     uint id;
     float3 energy;
 };
-float3 localHitLighting<let resample:bool>(GpuCamera cam,uint64_t tlas,uint64_t table,
+float3 localHitLighting<let resample:bool,let combined:bool>(GpuCamera cam,uint64_t tlas,uint64_t table,
         float3 p,float3 ng,float3 n,float3 diffuse,uint path) {
     int3 cell=int3(floor((p-gridOrigin(cam))/float(WORLD_LIGHT_CELL)));
-    if(any(cell<0) || any(cell>=WORLD_GRID))return 0;
-    uint offset=worldCellIndex(cell);
+    bool inside=all(cell>=0) && all(cell<WORLD_GRID);
+    if(!inside && !combined)return 0;
+    uint offset=worldCellIndex(clamp(cell,0,WORLD_GRID-1));
     uint* grid=(uint*)cam.world_light_grid;
     uint tail=grid[offset+WORLD_LIGHT_STRIDE-1u];
     uint count=WORLD_LIGHT_ANCHORS+min(tail,WORLD_LIGHT_TAIL);
+    if(combined && !inside) {tail=0;count=0;}
     bool shadows=(cam.camera_flags&CAMERA_FLAG_LOCAL_SHADOW)!=0;
     uint seed=cam.screen_and_counts.w^mixBits(resample?path:offset);
     GpuLight* lights=(GpuLight*)cam.world_lights;
     Reservoir<HitEmitter> pick=(Reservoir<HitEmitter>)0;
-    uint candidates=0;
+    uint candidates=0,shadowCandidates=0;
     float3 result=0;
     [loop]for(uint i=0;i<count;i++) {
         uint key=grid[offset+i]&4095u;
@@ -38,44 +40,62 @@ float3 localHitLighting<let resample:bool>(GpuCamera cam,uint64_t tlas,uint64_t 
         if(k<=0)continue;
         float inv=i<WORLD_LIGHT_ANCHORS?1:tailWeight(tail);
         float3 irradiance=l.color_and_power.rgb*(l.color_and_power.w*k*localBeamVisibility(cam,p,d));
-        if(!resample || !requiresVisibility(l,shadows)) {
+        if(!resample || (!combined && !requiresVisibility(l,shadows))) {
             result+=irradiance*(inv*localVisibility(cam,tlas,table,0,shadows,l,p,ng,seed));
             continue;
         }
-        float mass=logImportance(lightLuma(irradiance));
+        float mass=combined?lightLuma(irradiance):logImportance(lightLuma(irradiance));
         if(mass<=0)continue;
+        shadowCandidates+=uint(requiresVisibility(l,shadows));
         HitEmitter candidate={key-1,irradiance};
         pick.includeCandidate(candidate,mass,inv,unitSample(seed^mixBits(i+1u)));
     }
     if(resample) {
+        uint sunId=weather(cam).key_light;
+        float3 sun=cam.shadow_direction_radius.xyz;
+        if(combined && sunId<cam.screen_and_counts.z) {
+            float3 energy=keyIlluminance(cam,p)*saturate(dot(n,sun));
+            HitEmitter sky={~0u,energy};
+            pick.includeCandidate(sky,lightLuma(energy),1,unitSample(seed^0x3919d455u));
+        }
+        bool shadowSelected=false;
         if(pick.valid()) {
-            GpuLight l=lights[pick.selected.id];
-            float visible=localVisibility(cam,tlas,table,0,true,l,p,ng,seed^0xc899902du);
+            float visible=1;
+            if(combined && pick.selected.id==~0u) {
+                if(sunId==cam.primary_shadow_light_idx && (cam.camera_flags&CAMERA_FLAG_SUN_SHADOW)!=0) {
+                    float3 d=normalize(sun+cam.shadow_direction_radius.w*sampleDisk(sun,seed^0xf62d275du));
+                    visible=shadowRay(cam,tlas,table,offsetSurface(p,ng,d),d,10000.0)?0:1;
+                }
+            } else {
+                GpuLight l=lights[pick.selected.id];
+                shadowSelected=requiresVisibility(l,shadows);
+                visible=localVisibility(cam,tlas,table,0,shadows,l,p,ng,seed^0xc899902du);
+            }
             result+=pick.selected.energy*(visible*pick.enumeratedWeight());
         }
         uint64_t feedback=viewFeedback(cam);
         incrementCounter(feedback,FB_HIT_RECEIVERS);
         accumulateCounter(feedback,FB_HIT_CANDIDATES,candidates);
         accumulateCounter(feedback,FB_HIT_OVERFLOW,tail>WORLD_LIGHT_TAIL?1u:0u);
-        accumulateCounter(feedback,FB_HIT_ELIGIBLE,uint(pick.count));
-        accumulateCounter(feedback,FB_HIT_SELECTED,pick.valid()?1u:0u);
+        accumulateCounter(feedback,FB_HIT_ELIGIBLE,shadowCandidates);
+        accumulateCounter(feedback,FB_HIT_SELECTED,uint(shadowSelected));
     }
     return diffuse*result/3.14159265;
 }
 
-// The directional key is independent of the local-light budget. Reflection
-// and transmission may have no temporal support, so evaluate their full set.
-float3 diffuseHitLighting<let resample:bool>(GpuCamera cam,uint64_t tlas,uint64_t table,
+// Cache vertices draw one joint light sample. A screen-gather miss keeps
+// the key independent; reflection and transmission enumerate the full set.
+float3 diffuseHitLighting<let resample:bool,let combined:bool=false>(GpuCamera cam,uint64_t tlas,uint64_t table,
         float3 p,float3 ng,float3 n,float3 diffuse,float3 emission,uint path) {
     if(!any(diffuse>0))return emission;
     float3 direct=emission;
     uint key=weather(cam).key_light;
-    if(key<cam.screen_and_counts.z) {
+    if(!combined && key<cam.screen_and_counts.z) {
         float3 sun=cam.shadow_direction_radius.xyz;
         float cosine=saturate(dot(n,sun));
         bool cast=key==cam.primary_shadow_light_idx && (cam.camera_flags&CAMERA_FLAG_SUN_SHADOW)!=0;
         if(cosine>0 && (!cast || !shadowRay(cam,tlas,table,offsetSurface(p,ng,sun),sun,10000.0)))
             direct+=diffuse*(cosine/3.14159265)*keyIlluminance(cam,p);
     }
-    return direct+localHitLighting<resample>(cam,tlas,table,p,ng,n,diffuse,path);
+    return direct+localHitLighting<resample,combined>(cam,tlas,table,p,ng,n,diffuse,path);
 }

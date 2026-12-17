@@ -1,7 +1,9 @@
 struct Surface {
     float3 p, n, ng, diffuse, emission;
     uint material,revision;
-    float diffuseScale;
+    float diffuseScale,roughness,metal;
+    float3 base;
+    uint shading;
     bool moving;
 };
 
@@ -15,6 +17,10 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
     float3 color;
     unpackGbufAlbedo(gTextures[pc.gbuf&65535u].Load(int3(px,0)),color,shading,metal);
     s.ng = s.n;
+    s.base=color;
+    s.shading=shading;
+    s.metal=metal;
+    s.roughness=rough;
     s.material=surfaceKey(cam,px)&1023u;
     GpuMaterial m=surfaceMaterial(cam,s.material);
     s.revision=m.revision;

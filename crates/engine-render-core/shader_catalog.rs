@@ -76,6 +76,7 @@ const COMPUTE: &[Kernel] = &[
     cs("world_light_grid"),
     entry("wc_begin", "world_cache_update", "cs_begin"),
     entry("wc_retire", "world_cache_update", "cs_retire"),
+    entry("wc_defrag", "world_cache_update", "cs_defrag"),
     entry("wc_propagate", "world_cache_update", "cs_propagate"),
     entry("wc_resolve", "world_cache_update", "cs_resolve"),
     entry("wc_place", "world_cache_trace", "cs_place"),

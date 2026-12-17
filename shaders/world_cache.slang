@@ -2,12 +2,13 @@
 #define WORLD_CACHE_INCLUDED
 #include "world_lights.slang"
 
-// Each bucket is one aligned 16-byte key load. Only a matching key
-// dereferences the indirection and the two 32-byte payload columns.
-// Zero denotes an empty key or an unassigned data index.
-static const uint WC_SLOTS = WC_BUCKETS * WC_WAYS;
+// Four consecutive probes in a power-of-two directory. Zero is empty.
+// Keep the full spatial identity behind a compact surface discriminator.
+static const uint WC_SLOTS = 1u << WC_SLOT_BITS;
 static const uint WC_UNUSED = ~0u;
-static const uint WC_LEVELS = 8u;
+static const uint WC_LEVELS = 24u;
+static const float WC_FINE = 0.128;
+static const float WC_BIAS = 0.0001;
 struct SurfaceRecord {
     int3 cell;
     uint revision;
@@ -15,9 +16,9 @@ struct SurfaceRecord {
 };
 struct RadianceRecord {
     uint incoming, outgoing, moment, lights;
-    uint frame, samples, slot, direct;
+    uint frame, samples, slot, key;
 };
-uint* worldKeys(uint64_t cache) { return (uint*)(cache+32); }
+uint* worldKeys(uint64_t cache) { return (uint*)(cache+WC_HEADER_BYTES); }
 uint* worldRows(uint64_t cache) { return worldKeys(cache)+WC_SLOTS; }
 SurfaceRecord* surfaceRecords(uint64_t cache) {
     static_assert(sizeof(SurfaceRecord)==STRIDE_WC_SURFACE, "SurfaceRecord stride differs from host allocation");
@@ -31,17 +32,26 @@ uint* worldFreeList(uint64_t cache) { return (uint*)(lightRecords(cache)+WC_CAPA
 
 #include "cache_common.slang"
 uint surfaceLevel(SurfaceRecord s) { return s.position>>27; }
-float cellWidth(uint level) { return 0.125*float(1u<<level); }
+float cellWidth(uint level) { return WC_FINE*float(1u<<level); }
 uint cacheLevel(float3 p) {
-    // A level spans a radius of 40 cells. At its outer edge continue
-    // with a parent twice as wide in each dimension.
-    return uint(clamp(1.0+floor(0.5*log2(max(1e-5,dot(p,p))/25.0)),0.0,float(WC_LEVELS-1u)));
+    float3 q=p+WC_BIAS;
+    return uint(clamp(0.5*log2(max(dot(q,q),1e-8)/(2.56*2.56)),0.0,float(WC_LEVELS-1u)));
+}
+// The CPU anchor is on a 4 m grid. Each group of four anchors spans
+// exactly 125 fine cells. Split the remainder before converting to float,
+// including for negative anchors, to preserve mm precision in large worlds.
+int3 worldBase(GpuCamera cam) {
+    return (cam.cacheAnchor>>2)*125 + (cam.cacheAnchor&3)*31;
+}
+float3 fineOffset(GpuCamera cam) {
+    return float3(cam.cacheAnchor&3)*0.25 + cam.cacheFraction/WC_FINE;
+}
+int3 snappedCell(GpuCamera cam) {
+    return worldBase(cam)+int3(floor(fineOffset(cam)));
 }
 SurfaceRecord moveToLevel(GpuCamera cam,SurfaceRecord s,float3 p,uint level) {
-    // The CPU split the eye at a 4 m boundary using f64. Keep absolute
-    // coordinates integral and use the same floor for negative positions.
-    int3 base=cam.cacheAnchor*32;
-    float3 fine=(p+cam.cacheFraction)*8.0;
+    int3 base=worldBase(cam);
+    float3 fine=(p+WC_BIAS)/WC_FINE+fineOffset(cam);
     s.cell=(base+int3(floor(fine))) >> level;
     float3 within=(fine-float3((s.cell<<level)-base))/float(1u<<level);
     uint3 offset=uint3(round(saturate(within)*255.0));
@@ -53,9 +63,9 @@ int3 surfaceOffset(SurfaceRecord s) {
 }
 float3 recordPosition(GpuCamera cam,SurfaceRecord s) {
     uint level=surfaceLevel(s);
-    int3 local=(s.cell<<level)-cam.cacheAnchor*32;
+    int3 local=(s.cell<<level)-worldBase(cam);
     float3 fraction=float3(surfaceOffset(s))/255.0;
-    return float3(local)*0.125+fraction*cellWidth(level)-cam.cacheFraction;
+    return (float3(local)-fineOffset(cam))*WC_FINE+fraction*cellWidth(level)-WC_BIAS;
 }
 SurfaceRecord makeSurface(GpuCamera cam,float3 p,float3 n,uint revision,float3 diffuse,float3 emission) {
     SurfaceRecord s=moveToLevel(cam,(SurfaceRecord)0,p,cacheLevel(p));
@@ -66,21 +76,44 @@ SurfaceRecord makeSurface(GpuCamera cam,float3 p,float3 n,uint revision,float3 d
     s.emission=packRadiance(emission);
     return s;
 }
-uint surfaceHash(SurfaceRecord s) {
-    uint key=asuint(s.cell.x)*73856093u ^ asuint(s.cell.y)*19349663u ^
-        asuint(s.cell.z)*83492791u ^ (s.position>>24)*0x9e3779b9u ^ s.revision*0x85ebca6bu;
-    // A dominant face can contain many mutually incompatible normals
-    // (foliage, rails, beveled trim). Split the face into coarse sectors,
-    // then project the cell-local offset onto the sector's normal. Parallel
-    // layers get separate keys without splitting a plane along its tangent.
-    int3 bin=int3(round(unpackDirection16(s.normal)*2));
-    int3 delta=surfaceOffset(s)*2-255;
-    int plane=bin.x*delta.x+bin.y*delta.y+bin.z*delta.z;
-    uint sector=asuint(bin.x+8*bin.y+64*bin.z);
-    uint layer=asuint(plane)>>7u;
-    return max(mixBits(key^(sector*0x93719819u)^(layer*0xc2b2ae35u)),1u);
+SurfaceRecord worldParent(SurfaceRecord s) {
+    uint level=surfaceLevel(s);
+    // Preserve the parity bit that is lost when the 8-bit address wraps.
+    uint3 o=uint3(((s.cell&1)*255+surfaceOffset(s)+1)>>1);
+    s.cell>>=1;
+    s.position=(o.x|(o.y<<8)|(o.z<<16))|(s.position&0x07000000u)|((level+1u)<<27);
+    return s;
 }
-uint bucketStart(uint hash) { return (hash & (WC_BUCKETS-1u))*WC_WAYS; }
+uint worldKey(SurfaceRecord s) {
+    uint3 c=uint3(s.cell)&255u;
+    uint face=1u+((s.position>>24)&7u);
+    return c.x|(c.y<<8)|(c.z<<16)|(surfaceLevel(s)<<24)|(face<<29);
+}
+// Single-word XXHash32 permutation. Take high bits, then walk across
+// alignment boundaries. A hole after eviction never ends a search early.
+uint worldStart(uint key) {
+    uint x=key+0x165667b1u;
+    x=((x<<17)|(x>>15))*0x27d4eb2fu;
+    x=(x^(x>>15))*0x85ebca77u;
+    x=(x^(x>>13))*0xc2b2ae3du;
+    return (x^(x>>16))>>(32u-WC_SLOT_BITS);
+}
+// The screen and hardware material paths can put several thin layers
+// in one UE-style address. Give them distinct 32-bit CAS tags in the
+// linear directory. Payload validation remains authoritative.
+uint worldTag(SurfaceRecord s) {
+    int3 normal=int3(round(unpackDirection16(s.normal)*2));
+    int3 offset=surfaceOffset(s)*2-255;
+    int plane=normal.x*offset.x+normal.y*offset.y+normal.z*offset.z;
+    uint sector=asuint(normal.x+8*normal.y+64*normal.z);
+    uint subkey=sector*0x93719819u^(asuint(plane)>>7u)*0xc2b2ae35u^s.revision*0x85ebca6bu;
+    return max(1u,worldKey(s)^subkey);
+}
+uint worldSlot(uint start,uint step) { return (start+step)&(WC_SLOTS-1u); }
+bool inWorldRange(GpuCamera cam,SurfaceRecord s) {
+    int3 offset=s.cell-(snappedCell(cam)>>surfaceLevel(s));
+    return all(abs(offset)<=49);
+}
 bool sameSurface(SurfaceRecord a,SurfaceRecord b) {
     uint level=surfaceLevel(a);
     if (any(a.cell!=b.cell) || level!=surfaceLevel(b) ||
@@ -94,21 +127,23 @@ bool sameSurface(SurfaceRecord a,SurfaceRecord b) {
     return abs(dot(d,n))<min(0.08,0.10*w) && dot(d,d)<w*w;
 }
 
-// A hit has to identify a real surface. A 32-bit digest alone can never
-// authorize reuse, even when two locations produce the exact same digest.
-uint matchingSlot(uint4 keys,uint digest) {
-    uint bits=select(keys.x==digest,1u,0u) | select(keys.y==digest,2u,0u)
-             |select(keys.z==digest,4u,0u) | select(keys.w==digest,8u,0u);
-    return bits==0 ? WC_UNUSED : uint(firstbitlow(bits));
+uint findWorldRow(uint64_t cache,SurfaceRecord s) {
+    uint key=worldTag(s);
+    uint start=worldStart(key);
+    // Issue the independent tag loads together. No branch per miss in a
+    // shader that can already diverge at every step of the ray traversal.
+    uint mask=0;
+    [unroll] for(uint i=0;i<WC_PROBE_STEPS;i++)
+        mask|=worldKeys(cache)[worldSlot(start,i)]==key?1u<<i:0u;
+    if(mask==0)return WC_UNUSED;
+    return worldRows(cache)[worldSlot(start,uint(firstbitlow(mask)))]-1u;
 }
+// The key wraps every 256 cells. The full signed address, material,
+// normal and plane test are necessary even on an exact key match.
 bool lookupSurface(GpuCamera cam,uint64_t cache,SurfaceRecord s,float3 p,
                    float radius,out RadianceRecord l) {
     l=(RadianceRecord)0;
-    uint hash=surfaceHash(s);
-    uint start=bucketStart(hash);
-    uint way=matchingSlot(((uint4*)worldKeys(cache))[start/WC_WAYS],hash);
-    if(way==WC_UNUSED)return false;
-    uint row=worldRows(cache)[start+way]-1u;
+    uint row=findWorldRow(cache,s);
     if(row>=WC_CAPACITY)return false;
     SurfaceRecord saved=surfaceRecords(cache)[row];
     RadianceRecord candidate=lightRecords(cache)[row];
@@ -123,24 +158,57 @@ bool lookupSurface(GpuCamera cam,uint64_t cache,SurfaceRecord s,float3 p,
     l=candidate;
     return true;
 }
-bool readCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out RadianceRecord l) {
+float3 worldTangentOffset(float3 n,float2 random) {
+    float3 tangent=normalize(cross(n,abs(n.y)<0.99?float3(0,1,0):float3(1,0,0)));
+    return tangent*(random.x-0.5)+cross(n,tangent)*(random.y-0.5);
+}
+// Filter a measured hit in the tangent plane, then retry its actual
+// position. Unfiltered lookups are used for path tails and initialization.
+bool readFilteredCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out RadianceRecord l,
+                       float2 random) {
     l=(RadianceRecord)0;
     if(cache==0)return false;
     uint64_t feedback=viewFeedback(cam);
     float3 p=recordPosition(cam,s);
-    bool ok=lookupSurface(cam,cache,s,p,0,l);
     uint level=surfaceLevel(s);
     float radius=cellWidth(level);
-    bool parent=!ok && level+1<WC_LEVELS && dot(p,p)>900.0*radius*radius;
-    if(parent) {
-        ok=lookupSurface(cam,cache,moveToLevel(cam,s,p,level+1),p,radius,l);
+    bool ok=false;
+    uint queries=0;
+    if(any(random!=0.5)) {
+        float3 q=p+worldTangentOffset(unpackDirection16(s.normal),random)*radius;
+        SurfaceRecord jitter=moveToLevel(cam,s,q,cacheLevel(q));
+        if(any(jitter.cell!=s.cell) || surfaceLevel(jitter)!=level) {
+            ok=lookupSurface(cam,cache,jitter,p,radius,l);
+            queries++;
+        }
+    }
+    if(!ok) {
+        ok=lookupSurface(cam,cache,s,p,0,l);
+        queries++;
+    }
+    // Spend at most two searches even in a transition band.
+    if(!ok && queries==1 && level+1<WC_LEVELS && dot(p,p)>900.0*radius*radius) {
+        ok=lookupSurface(cam,cache,worldParent(s),p,radius,l);
+        queries++;
         if(ok) {
             l.samples=min(l.samples,3u);
             incrementCounter(feedback,FB_WC_PARENT);
         }
     }
     incrementCounter(feedback,FB_WC_QUERIES);
-    accumulateCounter(feedback,FB_WC_PROBES,parent?2u:1u);
+    accumulateCounter(feedback,FB_WC_PROBES,queries);
+    accumulateCounter(feedback,FB_WC_HITS,ok?1u:0u);
+    return ok;
+}
+// A sharp reflection requires the exact receiver. Avoid footprint jitter
+// or coarser geometry on this path, even at a clipmap transition.
+bool readCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out RadianceRecord l) {
+    l=(RadianceRecord)0;
+    if(cache==0)return false;
+    bool ok=lookupSurface(cam,cache,s,recordPosition(cam,s),0,l);
+    uint64_t feedback=viewFeedback(cam);
+    incrementCounter(feedback,FB_WC_QUERIES);
+    incrementCounter(feedback,FB_WC_PROBES);
     accumulateCounter(feedback,FB_WC_HITS,ok?1u:0u);
     return ok;
 }

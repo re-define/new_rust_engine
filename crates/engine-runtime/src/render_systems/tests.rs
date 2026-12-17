@@ -90,6 +90,12 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
         [
             "PrepareWorldCache",
             "RetireWorldCache",
+            "DefragWorldCache",
+            "TraceWorldCache",
+        ],
+        [
+            "RetireWorldCache",
+            "DefragWorldCache",
             "TraceWorldCache",
             "DirectWorldCache",
         ],

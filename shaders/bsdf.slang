@@ -88,3 +88,7 @@ float3 evalSkyLightSH(uint64_t sh_bda, float3 n) {
                + sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
     return max(res, float3(0.008, 0.010, 0.016));
 }
+
+float traceWeight(float r) {
+    return 1.0-smoothstep(0.2,0.47,r);
+}

@@ -4,6 +4,7 @@ import common;
 #include "dielectric.slang"
 #include "air_segment.slang"
 #include "sampling/sequence.slang"
+#include "sampling/microfacet.slang"
 #include "sampling/ray_origin.slang"
 #include "world_cache.slang"
 #include "world_cache_write.slang"
@@ -37,23 +38,22 @@ void main(uint3 thread:SV_DispatchThreadID) {
     float3 up=float3(0,1,0);
     SurfaceRecord a=makeSurface(cam,p,up,37,0.6,0);
     SurfaceRecord b=makeSurface(cam,p,-up,37,0.6,0);
-    r[0]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(a,b);
+    r[0]=worldKey(a)!=worldKey(b) && !sameSurface(a,b);
     GpuCamera next=cam;
     next.cacheAnchor.x++;
     next.cacheFraction.x=0.25;
     b=makeSurface(next,p-float3(0.5,0,0),up,37,0.6,0);
-    r[1]=surfaceHash(a)==surfaceHash(b) && sameSurface(a,b);
+    r[1]=worldKey(a)==worldKey(b) && sameSurface(a,b);
     r[2]=distance(recordPosition(cam,a),p)<0.001;
     b.revision++;
     r[3]=!sameSurface(a,b);
     b=a;b.emission=packRadiance(float3(6,0,0));
     r[4]=!sameSurface(a,b);
-    // Swapping the two odd hash factors gives equal products and
-    // therefore an actual collision with distinct signed coordinates.
+    // Low eight bits repeat every 256 cells. Full position still rejects.
     SurfaceRecord left=a,right=a;
-    left.cell=int3(19349663,0,0);
-    right.cell=int3(0,73856093,0);
-    r[5]=surfaceHash(left)==surfaceHash(right) && !sameSurface(left,right);
+    left.cell=int3(1,2,3);
+    right.cell=int3(257,2,3);
+    r[5]=worldKey(left)==worldKey(right) && !sameSurface(left,right);
     RadianceRecord old=(RadianceRecord)0;
     old.samples=2;old.frame=23;
     r[6]=keepWorldRecord(cam,old,6u);
@@ -72,7 +72,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[12]=isfinite(localAttenuation(lamp,1,0)) && localAttenuation(lamp,1,16)==0;
     r[13]=all(abs(offsetSurface(0,up,-up)+up*0.012)<0.00001);
     r[14]=sizeof(SurfaceRecord)==32 && sizeof(RadianceRecord)==32;
-    r[15]=sizeof(WorldVertex)==48 && sizeof(WorldSum)==32 && sizeof(GpuMaterial)==208 && sizeof(GpuVoxelCell)==24;
+    r[15]=sizeof(WorldVertex)==48 && sizeof(WorldSum)==STRIDE_WC_SUM && sizeof(GpuMaterial)==208 && sizeof(GpuVoxelCell)==24;
     float3 scene=float3(0.15,3.0,16.0);
     r[16]=all(abs(exposeScene(scene,-1.0)*2.0-exposeScene(scene,0.0))<0.00001);
     r[17]=luminanceBin(float3(asfloat(0x7f800000u)))==0 && luminanceBin(float3(asfloat(0x7fc00000u)))==0
@@ -154,7 +154,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     uint3 merged=quantizeWorldLight(float3(1,0.5,0.25))+3u*quantizeWorldLight(float3(3,0.5,0.25));
     r[51]=all(meanWorldLight(merged,4u)==float3(2.5,0.5,0.25));
     r[52]=all(limitRadiance(float3(64,12,-2))==float3(32,6,0));
-    r[53]=matchingSlot(uint4(13,0,25,0),25)==2 && matchingSlot(uint4(0,0,0,0),25)==WC_UNUSED;
+    r[53]=worldSlot(WC_SLOTS-1u,1u)==0u && worldSlot(WC_SLOTS-2u,3u)==1u;
     old.frame=cam.screen_and_counts.w;
     old.samples=0;
     r[54]=!keepWorldRecord(cam,old,WC_MAX_AGE) && vertexSlot((WorldVertex)0)==0;
@@ -221,7 +221,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[72]=visited==1023u && rotatingMember(0,1,1,31)==0;
     b=a;
     b.position^=128u<<8;
-    r[73]=surfaceHash(a)!=surfaceHash(b) && !sameSurface(a,b);
+    r[73]=worldKey(a)==worldKey(b) && worldTag(a)!=worldTag(b) && !sameSurface(a,b);
     r[74]=linearThread64(uint3(0,1,0))==65535u*64 && linearThread64(uint3(123,0,0))==123;
     r[75]=geometryIndex(lastCell)+1u==dynamicIndex(int3(0)) &&
           dynamicIndex(lastCell)+1u==uint(WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y*(WORLD_LIGHT_STRIDE+WORLD_LIGHT_REVISIONS));
@@ -447,20 +447,41 @@ void main(uint3 thread:SV_DispatchThreadID) {
         covered.specular==0;
     r[132]=black.quality!=0 && all(visibilityBounds(black)==0);
     r[133]=all(visibilityBounds(encodeVisibility(0,0,float2(-1,1e8)))==float2(0,65504));
-    // Distinct directions within one dominant face need different keys.
+    // A coarse face match still needs the normal and plane test.
     float3 slant=normalize(float3(1,2,0));
     SurfaceRecord tilted=makeSurface(cam,p,slant,37,0.6,0);
-    r[134]=cacheFace(up)==cacheFace(slant) && surfaceHash(a)!=surfaceHash(tilted) &&
-           !sameSurface(a,tilted);
+    r[134]=cacheFace(up)==cacheFace(slant) && worldKey(a)==worldKey(tilted) &&
+           worldTag(a)!=worldTag(tilted) && !sameSurface(a,tilted);
     // Translate along a tilted surface. The depth layer follows the plane.
     SurfaceRecord tangent=tilted;
     tilted.position=(tilted.position&0xff000000u)|0x803080u;
     tangent.position=(tangent.position&0xff000000u)|0x8020a0u;
-    r[135]=surfaceHash(tilted)==surfaceHash(tangent) && sameSurface(tilted,tangent);
+    r[135]=worldTag(tilted)==worldTag(tangent) && sameSurface(tilted,tangent);
     r[136]=worldRetention(64,WC_CAPACITY/4u,1000)==63u &&
            worldRetention(42,WC_CAPACITY/3u,1000)==42u;
     r[137]=worldRetention(12,WC_CAPACITY,1000)==13u &&
            worldRetention(WC_MAX_AGE,WC_CAPACITY,1000)==WC_MAX_AGE;
     r[138]=worldRetention(33,0,1000)==31u && worldRetention(4,0,1000)==4u;
-    samplingContracts(r+139);
+    r[139]=worldKey(left)==0x60030201u && worldStart(worldKey(left))==537902u;
+    r[140]=cacheLevel(float3(5.11,0,0))==0 && cacheLevel(float3(-5.13,0,0))==1 &&
+           cacheLevel(float3(10.25,0,0))==2;
+    GpuCamera negative=(GpuCamera)0;
+    negative.cacheAnchor=int3(-1,-4,-3);
+    SurfaceRecord across=makeSurface(negative,float3(-0.09,0.1,0),up,1,0,0);
+    r[141]=all(across.cell==int3(-32,-125,-94)) && inWorldRange(negative,across);
+    across.cell.x+=256;
+    r[142]=!inWorldRange(negative,across);
+    r[143]=worldFrameWeight(0)==1 && worldFrameWeight(1)==0.5 &&
+           worldFrameWeight(500)==1.0/16.0;
+    r[144]=all(clampWorldRay(float3(80,-1,20))==float3(40,0,10)) &&
+           all(quantizeWorldLight(80.0)*WC_MAX_SAMPLES==4000000000u);
+    float3 slide=worldTangentOffset(slant,float2(0.08,0.83));
+    r[145]=abs(dot(slant,slide))<1.e-5 && length(slide)<0.708;
+    float3 glossy=sampleGgxReflection(up,up,0,0,0.3,float2(0,0));
+    r[146]=all(isfinite(glossy)) && dot(glossy,up)>0.999;
+    SurfaceRecord inherited=worldParent(a);
+    r[147]=all(inherited.cell==parent.cell) && distance(recordPosition(cam,inherited),p)<0.002;
+    SurfaceRecord negParent=worldParent(across);
+    r[148]=all(negParent.cell==int3(112,-63,-47)) && surfaceLevel(negParent)==1;
+    samplingContracts(r+149);
 }

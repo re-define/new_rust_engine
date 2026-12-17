@@ -152,7 +152,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
         RayHit ray;
         // Only broad lobes can tolerate octahedral directional interpolation.
         // Retain exact hardware hits for mirrors and all nearby blockers.
-        RcRegion region;
+        RcRegion region=(RcRegion)0;
         bool clip=farWeight>0.0 && rough>=0.265 && pc.directional!=0 && rcCovered(cam,pc.directional,p,region);
         float limit=clip?min(extent,max(10.0,2*rcMinimum(region.level))):extent;
         float rayLimit=farWeight>0.0?limit:nearRange;
@@ -197,8 +197,8 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
                     RadianceRecord old;
                     RayBinding binding=((RayBinding*)pc.bindings)[ray.instance+1];
                     if((*(RayGeometry*)binding.batch).dynamicNormals==0 &&
-                       readCache(cam,pc.cache,key,old) && old.samples>1) {
-                        value=unpackRadiance(old.outgoing)+diffuseResponse(s)*evalSkyLightSH(pc.skySh,s.n);
+                       readCache(cam,pc.cache,key,old)) {
+                        value=unpackRadiance(old.outgoing);
                         reused=true;
                         incrementCounter(viewFeedback(cam),FB_CACHE_REFLECTED);
                     }
@@ -220,10 +220,6 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
 #endif
     hit.confidence*=1.0-smoothstep(60.0,95.0,origin.w);
     return hit;
-}
-
-float traceWeight(float r) {
-    return 1.0-smoothstep(0.2,0.47,r);
 }
 
 #include "restir_reflections.slang"

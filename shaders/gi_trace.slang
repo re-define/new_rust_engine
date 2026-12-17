@@ -100,9 +100,11 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     }
     hitDepth=length(target.p-ray.point)*(target.moving?-1:1);
     float4 air=secondaryAir(cam,ray.point,target.p);
+    uint job=((uint*)pc.work)[4+ray.output];
+    SampleSequence filter={cam.screen_and_counts.w,mixBits(job^0x317b94d9u)};
     RadianceRecord l=(RadianceRecord)0;
     bool cached=pc.cache!=0 && !target.moving && any(target.diffuse>0) &&
-        readCache(cam,pc.cache,describe(cam,target),l);
+        readFilteredCache(cam,pc.cache,describe(cam,target),l,filter.sobol(0));
     source=screen?FB_GI_SCREEN:(cached?FB_GI_SURFACE:FB_GI_SHADED);
     if(cached) {
         float3 outgoing=screen?direct+target.diffuse*unpackRadiance(l.incoming)
@@ -113,7 +115,6 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     // Atomic compaction can reorder workgroups. Use the packed probe,
     // direction and child for both shading and continuation, never the
     // physical queue offset. The bounce points back to this original job.
-    uint job=((uint*)pc.work)[4+ray.output];
 #ifdef USE_RAY_QUERY
     if(!screen) {
         uint path=job^(continuation?0x5be0cd19u:0u);

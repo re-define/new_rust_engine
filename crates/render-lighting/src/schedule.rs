@@ -209,14 +209,21 @@ fn world_cache(g: &mut RenderSystemGraph) {
     g.add(
         S::new("RetireWorldCache")
             .reads(&["View", "WorldAllocator", "WorldLightGrid"])
-            .writes(&["WorldDirectory", "WorldSums"]),
+            .writes(&["WorldRetired", "WorldSums"]),
         LightingCache::Retire,
+    );
+    g.add(
+        S::new("DefragWorldCache")
+            .reads(&["WorldRetired"])
+            .writes(&["WorldDirectory"]),
+        LightingCache::Defrag,
     );
     g.add(
         S::new("TraceWorldCache")
             .reads(&[
                 "View",
                 "WorldDirectory",
+                "SkyPrefilter",
                 "WorldLightGrid",
                 "TLAS",
                 "Materials",

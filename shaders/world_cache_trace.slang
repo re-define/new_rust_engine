@@ -2,6 +2,8 @@ import common;
 #include "air_segment.slang"
 #include "bsdf.slang"
 #include "sampling/sequence.slang"
+#include "sampling/dispatch_queue.slang"
+#include "sampling/microfacet.slang"
 #include "sampling/ray_origin.slang"
 #include "surface_trace.slang"
 #include "world_cache.slang"
@@ -17,38 +19,52 @@ import common;
 #include "world_cache_push.slang"
 #include "gi_surface.slang"
 
-// Only the winner writes the row reference. Wait-free contenders carry
-// the bucket slot to a later dispatch that runs after the allocator.
+// The owner publishes row+1. A contender only keeps the slot until
+// Direct, after a dispatch boundary. Never wait on another wave.
+uint allocateWorldRow() {
+    uint ticket;
+    InterlockedAdd(allocator()[WORLD_HOLES],~0u,ticket);
+    if(int(ticket)>0) {
+        uint hole=worldFreeList(pc.cache)[ticket-1u];
+        if(hole<allocator()[WORLD_FREE_END])return hole;
+    }
+    uint row;
+    InterlockedAdd(allocator()[WORLD_HEAD],1u,row);
+    return row;
+}
 uint reserveWorldSlot(SurfaceRecord s,uint lights) {
     incrementCounter(pc.feedback,FB_CACHE_OFFERS);
-    uint hash=surfaceHash(s);
-    uint start=bucketStart(hash);
+    uint key=worldTag(s);
+    uint start=worldStart(key);
     uint vacant=0;
-    [unroll] for(uint k=0;k<WC_WAYS;k++) {
+    // An earlier slot may have been evicted. Check for an existing key
+    // across the entire search interval before filling any hole.
+    [unroll] for(uint k=0;k<WC_PROBE_STEPS;k++) {
         uint prior;
-        InterlockedOr(worldKeys(pc.cache)[start+k],0u,prior);
-        if(prior==hash)return start+k;
+        InterlockedOr(worldKeys(pc.cache)[worldSlot(start,k)],0u,prior);
+        if(prior==key)return worldSlot(start,k);
         if(prior==0)vacant|=1u<<k;
     }
-    if(vacant!=(1u<<WC_WAYS)-1)incrementCounter(pc.feedback,FB_WC_COLLISIONS);
+    if(vacant!=(1u<<WC_PROBE_STEPS)-1)incrementCounter(pc.feedback,FB_WC_COLLISIONS);
     while(vacant!=0) {
-        uint slot=start+uint(firstbitlow(vacant));
+        uint slot=worldSlot(start,uint(firstbitlow(vacant)));
         vacant&=vacant-1u;
         uint prior;
-        InterlockedCompareExchange(worldKeys(pc.cache)[slot],0u,hash,prior);
-        if(prior==hash)return slot;
+        InterlockedCompareExchange(worldKeys(pc.cache)[slot],0u,key,prior);
+        if(prior==key)return slot;
         if(prior!=0)continue;
-        uint at;
-        InterlockedAdd(allocator()[1],1u,at);
+        uint row=allocateWorldRow();
         uint ref=0;
-        if(at<allocator()[0]){
-            uint row=worldFreeList(pc.cache)[at];
+        if(row<WC_CAPACITY) {
             ref=row+1u;
             RadianceRecord l=(RadianceRecord)0;
             l.lights=lights;
             l.slot=slot;
+            l.key=key;
+            rowClaims()[row]=WC_UNUSED;
             lightRecords(pc.cache)[row]=l;
             surfaceRecords(pc.cache)[row]=s;
+            InterlockedAdd(allocator()[WORLD_LIVE],1u);
             incrementCounter(pc.feedback,FB_WC_NEW);
         } else incrementCounter(pc.feedback,FB_WC_NO_DATA);
         worldRows(pc.cache)[slot]=ref;
@@ -63,19 +79,47 @@ WorldVertex observeVertex(GpuCamera cam,Surface s,bool screen,float3 direct,bool
     v.surface=describe(cam,s);
     v.normal=packDirection16(s.n);
     v.lights=incidentKey(cam,recordPosition(cam,v.surface));
-    // A terminal sample measures direct light but has no outgoing query.
-    // Don't add a spurious black indirect observation to that surface.
-    uint slot=s.moving || terminal?WC_SLOT_MASK:reserveWorldSlot(v.surface,v.lights);
-    v.info=slot|WC_VERTEX_VALID|(screen?WC_VERTEX_SCREEN:0);
-    v.outgoingDirect=packRadiance(limitRadiance(direct));
+    uint slot=WC_SLOT_MASK;
+    if(!s.moving) {
+        if(terminal)slot=WC_SLOT_MASK-1u;
+        else slot=reserveWorldSlot(v.surface,v.lights);
+    }
+    v.info=slot|WC_VERTEX_VALID|(screen?WC_VERTEX_SCREEN:0)|(terminal?WC_TERMINAL:0);
+    v.outgoingDirect=packRadiance(direct);
     return v;
 }
 
-// Query visibility separately from lighting. A valid screen-space hit can
-// avoid a TLAS traversal. An off-screen hit may avoid shading via a cache.
-bool queryWorldSurface(GpuCamera cam,Surface from,float3 dir,float extent,
-                  out Surface s,out bool screen,out float3 light) {
-    float3 origin=offsetSurface(from.p,from.ng,dir);
+// The primary pixel proposes a ray, not a cache observation. Reflections
+// find off-screen surfaces, foliage can seed the opposite hemisphere.
+float3 seedDirection(GpuCamera cam,Surface s,uint2 px,SampleSequence seq,out float3 normal) {
+    float3 v=normalize(-s.p);
+    float nv=saturate(dot(s.n,v));
+    Lobes l=pixelLobes(cam,px);
+    float coat=l.coat*schlick(nv,0.04);
+    float spec=lightLuma(layerSpecular(l,s.base,s.metal,nv,s.roughness,pc.brdf))*(1-coat);
+    float glossy=pc.reflections!=0?spec*traceWeight(s.roughness):0;
+    float clear=pc.reflections!=0?coat*traceWeight(l.coatRough):0;
+    float diffuse=lightLuma(s.diffuse)*saturate(1-spec);
+    float back=diffuse*(s.shading==SHADING_FOLIAGE?1.0:saturate(l.subsurface));
+    float choice=seq.random(0)*(spec+coat+diffuse+back);
+    float2 u=seq.sobol(1);
+    normal=s.ng;
+    if(choice<glossy+clear) {
+        bool top=choice<clear;
+        float3 dir=sampleGgxReflection(s.n,v,l.t,top?0:l.aniso,top?l.coatRough:s.roughness,u);
+        if(dot(dir,s.n)>0)return dir;
+    }
+    if(choice<glossy+clear+back)normal=-normal;
+    return diskDirection(normal,u)+normal*sqrt(saturate(1-u.y));
+}
+
+float3 worldRayOrigin(float3 p,float3 n,float3 dir,bool primary) {
+    float bias=primary?0.005:0.001;
+    return p+dir*bias+n*((1-saturate(dot(n,dir)))*0.5*bias);
+}
+bool queryWorldSurface(GpuCamera cam,float3 origin,float3 dir,
+                       out Surface s,out bool screen,out float3 light) {
+    const float extent=60.0;
     screen=screenRay(cam,origin,dir,extent,s,light);
     if(screen) {
         incrementCounter(viewFeedback(cam),FB_WC_SCREEN_FIRST);
@@ -84,7 +128,16 @@ bool queryWorldSurface(GpuCamera cam,Surface from,float3 dir,float extent,
 #ifdef USE_RAY_QUERY
     incrementCounter(viewFeedback(cam),FB_WC_HW_RAYS);
     RayHit hit;
-    if(!closestSurface(cam,pc.bindings,pc.tlas,origin,dir,extent,hit))return false;
+    if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,0.0,extent,hit)) {
+        // This is a sky observation only if a complete hardware ray missed.
+        light=sampleSkyPrefilter(pc.sky,dir,0);
+        return false;
+    }
+    if(!hit.front && hit.instance<*(uint*)pc.bindings) {
+        uint material=((RayBinding*)pc.bindings)[hit.instance+1].material;
+        GpuMaterial m=((GpuMaterial*)cam.cull_materials_bda)[material];
+        if((m.extra_slots.w&MAT_FLAG_DOUBLE_SIDED)==0u)return false;
+    }
     return decodeHit(cam,hit,origin,dir,s,screen,light);
 #else
     return false;
@@ -95,40 +148,38 @@ bool queryWorldSurface(GpuCamera cam,Surface from,float3 dir,float extent,
 [numthreads(8,8,1)]
 void cs_place(uint3 id:SV_DispatchThreadID) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
+    uint frame=cam.screen_and_counts.w;
     uint2 size=cam.screen_and_counts.xy;
-    uint2 grid=(size+7)/8;
-    uint cols=(grid.x+pc.phases-1u)/pc.phases;
-    if(id.x>=cols || id.y>=grid.y)return;
-    uint index=id.y*cols+id.x;
-    uint col=rotatingMember(id.x,pc.phases,grid.x,cam.screen_and_counts.w+mixBits(id.y));
-    uint2 xy=uint2(col,id.y);
-    uint tile=id.y*grid.x+col;
-    WorldVertex* vertices=(WorldVertex*)pc.vertices+index*WC_VERTICES;
-    uint seed=mixBits(tile)^mixBits(cam.screen_and_counts.w);
-    uint2 px=min(xy*8+(uint2(seed,seed>>3)&7u),size-1);
-    Surface s;
-    bool valid=loadSurface(cam,px,s);
-    if(!valid){
-        px=min(xy*8+4,size-1);
-        valid=loadSurface(cam,px,s);
-    }
-    float3 direct=0;
-    if(valid){
-        s.moving=movingReceiver(cam,s.p,px,gTextures[pc.motion].Load(int3(px,0)));
-        direct=screenDirect(cam,px);
-    }
-    bool screen=true;
-    [loop] for(uint i=0;i<WC_VERTICES;i++) {
-        bool last=i+1==WC_VERTICES;
+    uint2 grid=(size+WC_TILE-1u)/WC_TILE;
+    if(any(id.xy>=grid))return;
+    uint index=id.y*grid.x+id.x;
+    WorldVertex* vertices=(WorldVertex*)pc.vertices+index*WC_BOUNCES;
+    uint2 px=min(id.xy*WC_TILE+uint2(blueSample(pc.noise,id.xy,frame)*WC_TILE),size-1u);
+    Surface from;
+    bool valid=loadSurface(cam,px,from);
+    SampleSequence seq={frame,mixBits(index^0x83cae63du)};
+    float3 dir=0,n=0;
+    if(valid)dir=seedDirection(cam,from,px,seq,n);
+    bool terminal=false;
+    [loop] for(uint i=0;i<WC_BOUNCES;i++) {
         WorldVertex v=(WorldVertex)0;
         if(valid) {
-            v=observeVertex(cam,s,screen,direct,last);
-            if(!last && any(s.diffuse>0)) {
-                float3 dir=cosineDirection(s.n,mixBits(seed+0x9e3779b9u*(i+1)));
-                Surface target;
-                valid=queryWorldSurface(cam,s,dir,60.0,target,screen,direct);
-                s=target;
-            }else valid=false;
+            float3 origin=worldRayOrigin(from.p,n,dir,i==0);
+            float3 direct;
+            bool screen;
+            Surface hit;
+            valid=queryWorldSurface(cam,origin,dir,hit,screen,direct);
+            if(valid) {
+                v=observeVertex(cam,hit,screen,direct,terminal);
+                valid=!terminal;
+                // Roulette chooses material evaluation versus a final
+                // cached ray. Both branches trace the continuation.
+                terminal=i+2u>=WC_BOUNCES || seq.random(2u+2u*i)>=0.5;
+                n=hit.ng;
+                float2 u=seq.sobol(3u+2u*i);
+                dir=diskDirection(n,u)+n*sqrt(saturate(1-u.y));
+                from=hit;
+            } else v.outgoingDirect=packRadiance(direct);
         }
         vertices[i]=v;
     }
@@ -137,20 +188,20 @@ void cs_place(uint3 id:SV_DispatchThreadID) {
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_direct(uint3 id:SV_DispatchThreadID) {
-    uint i=id.x;
-    if(i>=pc.paths*WC_VERTICES)return;
+    uint i=linearThread64(id);
+    if(i>=vertexCount())return;
     WorldVertex* vertices=(WorldVertex*)pc.vertices;
     WorldVertex v=vertices[i];
-    if((v.info&WC_VERTEX_VALID)==0)return;
+    if((v.info&(WC_VERTEX_VALID|WC_TERMINAL))!=WC_VERTEX_VALID)return;
     if((v.info&WC_VERTEX_OWNER)!=0 && worldRows(pc.cache)[vertexSlot(v)]==0)
         worldKeys(pc.cache)[vertexSlot(v)]=0;
 #ifdef USE_RAY_QUERY
     if((v.info&WC_VERTEX_SCREEN)==0) {
         GpuCamera cam=*(GpuCamera*)pc.camera;
         SurfaceRecord s=v.surface;
-        float3 direct=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,recordPosition(cam,s),
+        float3 direct=diffuseHitLighting<true,true>(cam,pc.tlas,pc.bindings,recordPosition(cam,s),
             unpackDirection16(s.normal),unpackDirection16(v.normal),unpackRadiance(s.albedo),unpackRadiance(s.emission),i);
-        vertices[i].outgoingDirect=packRadiance(limitRadiance(direct));
+        vertices[i].outgoingDirect=packRadiance(direct);
     }
 #endif
 }
