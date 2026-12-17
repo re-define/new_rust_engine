@@ -89,7 +89,7 @@ L出(p, V) = L发光(p, V)
 | `raw_indirect` | 主接收面的间接光中间量，最终合成还要乘底色 | 和显示图直接比色会误判亮度 |
 | `SkySpecular` | 已经计入的环境镜面份额 | 加入场景倒影时忘了扣掉对应环境会重复提亮 |
 
-这些是引擎缓冲的约定。严格辐射学中的 radiant exitance 是对出射半球积分的单位面积功率，不能凭 `DiffuseExitance` 的变量名给缓存再乘或除一个 π。应以[写入处](../../shaders/lighting_direct.slang#L109)、[回投读取](../../shaders/gi_surface.slang#L48)和[交点合成](../../shaders/gi_trace.slang#L107)为一组核对单位。
+这些是引擎缓冲的约定。严格辐射学中的 radiant exitance 是对出射半球积分的单位面积功率，不能凭 `DiffuseExitance` 的变量名给缓存再乘或除一个 π。应以[写入处](../../shaders/lighting_direct.slang#L118)、[回投读取](../../shaders/gi_surface.slang#L12)和[交点合成](../../shaders/gi_trace.slang#L115)为一组核对单位。
 
 ## 六、把原理放回引擎差异
 
