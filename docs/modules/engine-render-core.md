@@ -45,9 +45,9 @@ flowchart LR
 [RenderSystemGraph](../../crates/engine-render-core/src/systems.rs#L65) 组织准备工作和功能模块。下面按依赖读，同一层的工作未必逐项相互等待。
 
 1. [FeedbackReceive](../../crates/engine-render-core/src/gpu_scene/systems.rs#L26) 读取已退役帧槽的 GPU 反馈。[AssetChanges](../../crates/engine-render-core/src/gpu_scene/pools.rs#L16) 根据资产修订找到需要重建的资源。反馈帧与当前游戏帧可以不同，退役的网格不能让迟到的请求装入新网格。
-2. `GeometryPool` 管理网格、装配与层级几何资源。[SurfacePool](../../crates/engine-render-core/src/gpu_scene/surfaces.rs#L135) 以材质及参数、贴图覆盖组合复用表槽。重新绑定时先取得新引用，再释放旧引用，避免两套材质共用的纹理短暂丢失。每个实例的颜色变化可以单独存放。
+2. `GeometryPool` 管理网格、装配与层级几何资源。[SurfacePool](../../crates/engine-render-core/src/gpu_scene/surfaces.rs#L138) 以材质及参数、贴图覆盖组合复用表槽。重新绑定时先取得新引用，再释放旧引用，避免两套材质共用的纹理短暂丢失。每个实例的颜色变化可以单独存放。
 3. `SkinUpload`、`LightUpload` 准备骨骼和光源。[InstanceSync](../../crates/engine-render-core/src/gpu_scene/systems.rs#L142) 将快照中的身份映射到本帧可用的几何、表面和变换。是否需要主光投影、局部遮挡和次级表面射线，等实例和材质就位后再按启用的功能决定。
-4. [RayScene](../../crates/engine-render-core/src/ray_scene.rs#L151) 根据实际需求准备加速结构，[交点属性表](../../crates/engine-render-core/src/ray_scene/surfaces.rs) 让命中记录能找回表面与 UV。主方向光可以用虚拟阴影贴图，同时让 GI 与反射使用硬件射线。具体选择见 [阴影](../lighting/shadows.md) 和 [表面与材质](../lighting/surface.md)。
+4. [RayScene](../../crates/engine-render-core/src/ray_scene.rs#L159) 根据实际需求准备加速结构，[交点属性表](../../crates/engine-render-core/src/ray_scene/surfaces.rs) 让命中记录能找回表面与 UV。主方向光可以用虚拟阴影贴图，同时让 GI 与反射使用硬件射线。具体选择见 [阴影](../lighting/shadows.md) 和 [表面与材质](../lighting/surface.md)。
 
 ## 几何页预取
 
