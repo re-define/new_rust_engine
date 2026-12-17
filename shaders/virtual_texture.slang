@@ -6,7 +6,7 @@
 //   2D Physical Tile Atlases (`136×136` = `128² + 4px` seamless wrap border) via a collision-free
 //   mip-pyramid Page Table (`cam.svt_page_table_bda`, guaranteed 1-load ancestor fallback to locked Root Tile)
 //   with a continuous mip transition, border-clamped 8× hardware anisotropy (`gSamplers[2]`),
-//   and 26-bit collision-free GPU open-addressing hash-table feedback across ALL texture slots!
+//   and bounded, nonzero page requests for each texture slot.
 import common;
 import material_ops;
 
@@ -60,8 +60,6 @@ float3 vtDecodeNormal(GpuVtDescriptor d, float4 s) {
     return s.xyz * 2.0 - 1.0;
 }
 
-/// Collision-free 26-bit GPU Open-Addressing Hash-Table Feedback (`+1` biased so 0 = empty slot).
-/// Supports up to 4,096 VTs × 16 mips × 32×32 tiles (`4096×4096`), emitted across ALL texture slots!
 void emitSvtFeedbackKey(
     uint vt_id,
     uint req_mip,
@@ -79,11 +77,8 @@ void emitSvtFeedbackKey(
     uint2 jitter = uint2((seed * 3u) & 7u, ((seed * 5u) >> 3u) & 7u);
     if ((((px.x + jitter.x) | (px.y + jitter.y)) & 7u) != 0u) return;
 
-    uint tile_key = (((vt_id & 0xFFFu) << 14u)
-                   | ((req_mip & 0xFu) << 10u)
-                   | ((ty & 0x1Fu) << 5u)
-                   | (tx & 0x1Fu)) + 1u;
-
+    uint tile_key = svtTileKey(vt_id,req_mip,tx,ty);
+    if (tile_key == 0u) return;
     requestPage(feedback_bda, mask, tile_key, 1u, true);
 }
 

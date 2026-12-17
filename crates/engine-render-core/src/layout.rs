@@ -65,6 +65,20 @@ macro_rules! shared_constants {
     };
 }
 
+/// Non-zero VT feedback words. Asset dimensions and the physical mip entry are checked
+/// against these sizes at the point of registration.
+pub mod svt {
+    shared_constants! {
+        "SVT_";
+        COORD_BITS: u32 = 7;
+        MIP_BITS: u32 = 4;
+        SLOT_BITS: u32 = 11;
+        MIP_SHIFT: u32 = 2 * COORD_BITS;
+        SLOT_SHIFT: u32 = MIP_SHIFT + MIP_BITS;
+    }
+    const _: () = assert!(SLOT_SHIFT + SLOT_BITS < 32);
+}
+
 /// Byte strides of packed lighting records passed by device address. Host
 /// allocation and shader-side sizeof assertions consume this same table.
 pub mod lighting_stride {

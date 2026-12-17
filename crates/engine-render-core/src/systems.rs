@@ -374,6 +374,7 @@ impl RenderSystemGraph {
                 TextureStreaming => {
                     let (buffers, images) = scene.vt.tick_svt_feedback_and_uploads(
                         &scene.last_svt_requests,
+                        scene.frame_bufs[slot].feedback_vt_serial,
                         staging,
                         current,
                         completed,
@@ -473,6 +474,8 @@ impl RenderSystemGraph {
             let t = &frame.gpu_scene.targets;
             packet.present_blit_src = Some((t.ldr_output.handle, t.display_extent()));
         }
+        frame.gpu_scene.frame_bufs[slot].feedback_vt_serial =
+            frame.gpu_scene.vt.registration_serial;
         frame.gpu_scene.frame_bufs[slot].feedback_frame_id = Some(snapshot.time.frame_id);
         frame.gpu_scene.record_memory(
             snapshot.time.frame_id,

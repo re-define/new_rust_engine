@@ -108,7 +108,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
             reports.push(cost.row);
         }
 
-        // Pre-bake `.vtex` v2 compressed tiled SVT / direct BC7/BC5 caches for all referenced textures!
+        // Pre-bake the material texture set with its declared usage.
         let mut tex_jobs: Vec<(std::sync::Arc<TextureAsset>, TextureUsage)> = Vec::new();
         let mut seen_tex_usage: HashSet<(u64, TextureUsage)> = HashSet::new();
         for (_, mat) in engine.assets.iter::<MaterialAsset>() {
@@ -133,7 +133,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         let mut sv_baked = 0u32;
         let mut sv_hits = 0u32;
         for (tex, usage) in &tex_jobs {
-            let (_, hit) = load_or_compress_texture(tex, *usage, true, Some(&vtex_dir));
+            let (_, hit) = load_or_compress_texture(tex, *usage, true, Some(&vtex_dir))?;
             if hit {
                 sv_hits += 1;
             } else {

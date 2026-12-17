@@ -1,11 +1,6 @@
-//! Pure-Rust Linear-Space Mipmap Generator + Hardware Block Compressor (BC7 Mode-6 & BC5)
-//! + Content-Addressed `.vtex` Offline Disk Cache.
-//!
-//! Eliminates uncompressed `RGBA8` VRAM bloat (4× VRAM & bandwidth reduction on diffuse/ORM
-//! via `VK_FORMAT_BC7_SRGB_BLOCK` / `VK_FORMAT_BC7_UNORM_BLOCK`, and 4× reduction on normal
-//! maps via 2-channel `VK_FORMAT_BC5_UNORM_BLOCK` with analytic `z = sqrt(1 - x² - y²)`).
-//! Also fixes gamma-incorrect GPU hardware box blits by generating every mip level in true
-//! linear radiance space (and re-normalizing normal-map mips!).
+//! Texture baking for direct GPU images and virtual pages.
+mod mip;
+pub use mip::generate_rgba8_mip_chain;
 
 use crate::types::TextureAsset;
 use sha2::{Digest, Sha256};
@@ -13,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 pub const VTEX_MAGIC: [u8; 4] = *b"VTEX";
-pub const VTEX_VERSION: u32 = 2;
+pub const VTEX_VERSION: u32 = 3;
 
 /// Canonical Streaming Virtual Texture (SVT) tile geometry:
 /// `128×128` inner texels + `4px` wrap border on all 4 sides = `136×136` (`34×34` BC 4×4 blocks!),
@@ -21,6 +16,9 @@ pub const VTEX_VERSION: u32 = 2;
 pub const SVT_TILE_INNER: u32 = 128;
 pub const SVT_TILE_BORDER: u32 = 4;
 pub const SVT_TILE_STRIDE: u32 = SVT_TILE_INNER + SVT_TILE_BORDER * 2; // 136 px
+
+/// 128 tiles on each axis. The renderer asserts that its feedback fields fit this range.
+pub const SVT_MAX_DIMENSION: u32 = SVT_TILE_INNER * 128;
 
 /// Semantic usage of a `TextureAsset` determining its GPU block format & mip filter space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,7 +90,35 @@ pub struct SvtMipDesc {
     pub first_tile_index: u32,
 }
 
-/// Pre-compressed `136×136` bordered BC7/BC5/RGBA8 tile pyramid for zero-stall SVT DMA streaming.
+impl SvtMipDesc {
+    /// Dense mip directory shared by the cooker, file reader and procedural producers.
+    pub fn pyramid(mut width: u32, mut height: u32) -> anyhow::Result<Vec<Self>> {
+        anyhow::ensure!(
+            (1..=SVT_MAX_DIMENSION).contains(&width) && (1..=SVT_MAX_DIMENSION).contains(&height),
+            "invalid virtual texture size {width}×{height}, supported range per axis is 1..={SVT_MAX_DIMENSION}"
+        );
+        let mut mips = Vec::new();
+        let mut first_tile_index = 0;
+        loop {
+            let tiles_x = width.div_ceil(SVT_TILE_INNER);
+            let tiles_y = height.div_ceil(SVT_TILE_INNER);
+            mips.push(Self {
+                width,
+                height,
+                tiles_x,
+                tiles_y,
+                first_tile_index,
+            });
+            if tiles_x == 1 && tiles_y == 1 {
+                return Ok(mips);
+            }
+            first_tile_index += tiles_x * tiles_y;
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SvtTiledData {
     pub mips: Vec<SvtMipDesc>,
@@ -158,115 +184,6 @@ pub fn linear_to_srgb_u8(l: f32) -> u8 {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     };
     (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-}
-
-/// Generate a full linear-space (or re-normalized normal-map) RGBA8 mip chain.
-pub fn generate_rgba8_mip_chain(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    is_srgb: bool,
-    is_normal_map: bool,
-    gen_mips: bool,
-) -> Vec<(u32, u32, Vec<u8>)> {
-    let mut chain = Vec::new();
-    let expected = (width as usize) * (height as usize) * 4;
-    let mut cur_w = width.max(1);
-    let mut cur_h = height.max(1);
-    let mut cur_buf = if rgba.len() >= expected {
-        rgba[..expected].to_vec()
-    } else {
-        let mut padded = vec![255u8; expected];
-        padded[..rgba.len()].copy_from_slice(rgba);
-        padded
-    };
-    chain.push((cur_w, cur_h, cur_buf.clone()));
-    if !gen_mips {
-        return chain;
-    }
-
-    // Build sRGB -> linear LUT once for O(1) downsample
-    let mut srgb_lut = [0.0f32; 256];
-    if is_srgb {
-        for (i, slot) in srgb_lut.iter_mut().enumerate() {
-            *slot = srgb_u8_to_linear(i as u8);
-        }
-    }
-
-    while cur_w > 1 || cur_h > 1 {
-        let next_w = (cur_w / 2).max(1);
-        let next_h = (cur_h / 2).max(1);
-        let mut next_buf = vec![0u8; (next_w as usize) * (next_h as usize) * 4];
-        for y in 0..next_h {
-            let sy0 = (y * 2).min(cur_h - 1);
-            let sy1 = (y * 2 + 1).min(cur_h - 1);
-            for x in 0..next_w {
-                let sx0 = (x * 2).min(cur_w - 1);
-                let sx1 = (x * 2 + 1).min(cur_w - 1);
-                let idx = [
-                    ((sy0 * cur_w + sx0) * 4) as usize,
-                    ((sy0 * cur_w + sx1) * 4) as usize,
-                    ((sy1 * cur_w + sx0) * 4) as usize,
-                    ((sy1 * cur_w + sx1) * 4) as usize,
-                ];
-                let dst = ((y * next_w + x) * 4) as usize;
-                if is_normal_map {
-                    let mut nx = 0.0f32;
-                    let mut ny = 0.0f32;
-                    let mut nz = 0.0f32;
-                    for &o in &idx {
-                        nx += (cur_buf[o] as f32) * (2.0 / 255.0) - 1.0;
-                        ny += (cur_buf[o + 1] as f32) * (2.0 / 255.0) - 1.0;
-                        nz += (cur_buf[o + 2] as f32) * (2.0 / 255.0) - 1.0;
-                    }
-                    let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                    if len > 1e-5 {
-                        nx /= len;
-                        ny /= len;
-                        nz /= len;
-                    } else {
-                        nx = 0.0;
-                        ny = 0.0;
-                        nz = 1.0;
-                    }
-                    next_buf[dst] = ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    next_buf[dst + 1] = ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    next_buf[dst + 2] = ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    next_buf[dst + 3] = 255;
-                } else if is_srgb {
-                    let mut r = 0.0f32;
-                    let mut g = 0.0f32;
-                    let mut b = 0.0f32;
-                    let mut a = 0u32;
-                    for &o in &idx {
-                        r += srgb_lut[cur_buf[o] as usize];
-                        g += srgb_lut[cur_buf[o + 1] as usize];
-                        b += srgb_lut[cur_buf[o + 2] as usize];
-                        a += cur_buf[o + 3] as u32;
-                    }
-                    next_buf[dst] = linear_to_srgb_u8(r * 0.25);
-                    next_buf[dst + 1] = linear_to_srgb_u8(g * 0.25);
-                    next_buf[dst + 2] = linear_to_srgb_u8(b * 0.25);
-                    next_buf[dst + 3] = ((a + 2) >> 2) as u8;
-                } else {
-                    let mut sum = [0u32; 4];
-                    for &o in &idx {
-                        for c in 0..4 {
-                            sum[c] += cur_buf[o + c] as u32;
-                        }
-                    }
-                    for c in 0..4 {
-                        next_buf[dst + c] = ((sum[c] + 2) >> 2) as u8;
-                    }
-                }
-            }
-        }
-        cur_w = next_w;
-        cur_h = next_h;
-        cur_buf = next_buf;
-        chain.push((cur_w, cur_h, cur_buf.clone()));
-    }
-    chain
 }
 
 // =============================================================================
@@ -676,23 +593,29 @@ fn extract_bordered_mip_tile(
     }
 }
 
-/// Compress a `TextureAsset` into either:
-/// - **Direct compressed mip chain** (`<= 128×128` or `LutPalette`), or
-/// - **Real tiled SVT pyramid** (`> 128px`, pre-compressed `136×136` bordered BC7/BC5/RGBA8 tiles
-///   encoded in parallel across CPU cores).
-///
-/// Both use content-addressed `.vtex` v2 disk caching when `cache_dir` is supplied.
+/// Cook a direct mip chain or a bordered tile pyramid, reusing a validated cache if present.
 pub fn load_or_compress_texture(
     tex: &TextureAsset,
     usage: TextureUsage,
     allow_bc: bool,
     cache_dir: Option<&Path>,
-) -> (CompressedTexture, bool) {
+) -> anyhow::Result<(CompressedTexture, bool)> {
+    anyhow::ensure!(
+        tex.width > 0 && tex.height > 0,
+        "texture {} has zero extent",
+        tex.name
+    );
     let is_lut = usage == TextureUsage::LutPalette;
     let is_normal = usage == TextureUsage::NormalMap;
     let is_srgb = usage == TextureUsage::Color && tex.srgb;
 
-    let use_bc = allow_bc && !is_lut && tex.width >= 8 && tex.height >= 8;
+    let use_svt = !is_lut && (tex.width > SVT_TILE_INNER || tex.height > SVT_TILE_INNER);
+    // Even a one-pixel strip occupies full bordered tiles in a format-specific pool.
+    let tiled_layout = use_svt
+        .then(|| SvtMipDesc::pyramid(tex.width, tex.height))
+        .transpose()?;
+    let gen_mips = use_svt || (!is_lut && tex.width >= 8 && tex.height >= 8);
+    let use_bc = allow_bc && gen_mips;
     let format = if !use_bc {
         CompressedFormat::Rgba8Unorm
     } else if is_normal {
@@ -702,19 +625,16 @@ pub fn load_or_compress_texture(
     } else {
         CompressedFormat::Bc7Unorm
     };
-    let use_svt = !is_lut && (tex.width > SVT_TILE_INNER || tex.height > SVT_TILE_INNER);
-    let gen_mips = !is_lut && tex.width >= 8 && tex.height >= 8;
-
-    let hash_hex = compute_texture_hash(tex, format, gen_mips, use_svt);
+    let hash_hex = compute_texture_hash(tex, format, gen_mips, use_svt, usage);
     if let Some(dir) = cache_dir {
         let path = dir.join(format!("vtex_{hash_hex}.vtex"));
         if let Some(cached) = try_load_vtex(&path)
             && cached.format == format
             && cached.width == tex.width
             && cached.height == tex.height
-            && cached.tiled_svt.is_some() == use_svt
+            && cached.tiled_svt.as_ref().map(|t| &t.mips) == tiled_layout.as_ref()
         {
-            return (cached, true);
+            return Ok((cached, true));
         }
     }
 
@@ -722,28 +642,13 @@ pub fn load_or_compress_texture(
         &tex.rgba8, tex.width, tex.height, is_srgb, is_normal, gen_mips,
     );
 
-    let compressed = if use_svt {
-        // Build SVT mip pyramid down to the 1×1 Root Tile (`tiles_x == 1 && tiles_y == 1`)!
-        let mut svt_mips = Vec::new();
-        let mut tile_jobs: Vec<(usize, u32, u32)> = Vec::new();
-        for (mip_idx, &(mw, mh, _)) in rgba_mips.iter().enumerate() {
-            let tiles_x = mw.div_ceil(SVT_TILE_INNER).max(1);
-            let tiles_y = mh.div_ceil(SVT_TILE_INNER).max(1);
-            let first_tile_index = tile_jobs.len() as u32;
-            svt_mips.push(SvtMipDesc {
-                width: mw,
-                height: mh,
-                tiles_x,
-                tiles_y,
-                first_tile_index,
-            });
-            for ty in 0..tiles_y {
-                for tx in 0..tiles_x {
-                    tile_jobs.push((mip_idx, tx, ty));
+    let compressed = if let Some(svt_mips) = tiled_layout {
+        let mut tile_jobs = Vec::new();
+        for (mip, m) in svt_mips.iter().enumerate() {
+            for y in 0..m.tiles_y {
+                for x in 0..m.tiles_x {
+                    tile_jobs.push((mip, x, y));
                 }
-            }
-            if tiles_x == 1 && tiles_y == 1 {
-                break;
             }
         }
         let total_tiles = tile_jobs.len();
@@ -852,7 +757,7 @@ pub fn load_or_compress_texture(
         let _ = save_vtex(&path, &compressed);
     }
 
-    (compressed, false)
+    Ok((compressed, false))
 }
 
 fn compute_texture_hash(
@@ -860,12 +765,18 @@ fn compute_texture_hash(
     format: CompressedFormat,
     gen_mips: bool,
     use_svt: bool,
+    usage: TextureUsage,
 ) -> String {
     let mut h = Sha256::new();
     h.update(VTEX_MAGIC);
     h.update(VTEX_VERSION.to_le_bytes());
     h.update((format as u32).to_le_bytes());
-    h.update([u8::from(gen_mips), u8::from(use_svt)]);
+    h.update([
+        u8::from(gen_mips),
+        u8::from(use_svt),
+        usage as u8,
+        u8::from(tex.srgb),
+    ]);
     h.update(SVT_TILE_INNER.to_le_bytes());
     h.update(SVT_TILE_BORDER.to_le_bytes());
     h.update(tex.width.to_le_bytes());
@@ -938,7 +849,11 @@ fn try_load_vtex(path: &Path) -> Option<CompressedTexture> {
         let tile_byte_size = u32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?);
         let total_tiles = u32::from_le_bytes(raw[off + 8..off + 12].try_into().ok()?);
         off += 12;
-        if raw.len() < off + mip_count * 20 + 8 {
+        if mip_count == 0
+            || mip_count > 16
+            || tile_byte_size as usize != fmt.svt_tile_bytes()
+            || raw.len() < off + mip_count * 20 + 8
+        {
             return None;
         }
         let mut mips = Vec::with_capacity(mip_count);
@@ -959,7 +874,8 @@ fn try_load_vtex(path: &Path) -> Option<CompressedTexture> {
         }
         let data_len = u64::from_le_bytes(raw[off..off + 8].try_into().ok()?) as usize;
         off += 8;
-        if raw.len() != off + data_len
+        if raw.len().checked_sub(off) != Some(data_len)
+            || total_tiles != mips.last()?.first_tile_index.checked_add(1)?
             || data_len != (total_tiles as usize).checked_mul(tile_byte_size as usize)?
         {
             return None;
@@ -1002,7 +918,7 @@ fn try_load_vtex(path: &Path) -> Option<CompressedTexture> {
         }
         let data_len = u64::from_le_bytes(raw[off..off + 8].try_into().ok()?) as usize;
         off += 8;
-        if raw.len() != off + data_len {
+        if raw.len().checked_sub(off) != Some(data_len) {
             return None;
         }
         Some(CompressedTexture {
@@ -1157,6 +1073,54 @@ mod tests {
     }
 
     #[test]
+    fn odd_mips_cover_the_full_image_in_linear_space() {
+        for (w, h) in [(3, 1), (1, 3), (3, 3), (5, 3), (4, 1), (7, 5)] {
+            for bright in 0..w * h {
+                let mut image = vec![0; 4 * (w * h) as usize];
+                image[bright as usize * 4..][..4].fill(255);
+                let chain = generate_rgba8_mip_chain(&image, w, h, false, false, true);
+                let expected = (255.0 / (w * h) as f32).round() as u8;
+                for &c in &chain.last().unwrap().2 {
+                    assert!(
+                        c.abs_diff(expected) <= 1,
+                        "{w}x{h} texel {bright}: {c} vs {expected}"
+                    );
+                }
+            }
+        }
+        let line = [0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255];
+        let mip = generate_rgba8_mip_chain(&line, 3, 1, true, false, true);
+        let y = linear_to_srgb_u8(1.0 / 3.0);
+        assert_eq!(mip[1].2, [y, y, y, 85]);
+        // Each interval of the 5->2 reduction includes half of the central texel.
+        let mut strip = [0; 20];
+        strip[8..12].fill(255);
+        assert_eq!(
+            generate_rgba8_mip_chain(&strip, 5, 1, false, false, true)[1].2,
+            [51; 8]
+        );
+    }
+
+    #[test]
+    fn long_strip_has_a_single_svt_root_and_matching_pool_format() {
+        for (width, height) in [(4097, 1), (1, 8192)] {
+            let t = TextureAsset {
+                name: "strip".into(),
+                width,
+                height,
+                srgb: true,
+                rgba8: vec![255; (width * height * 4) as usize],
+            };
+            let (c, _) = load_or_compress_texture(&t, TextureUsage::Color, true, None).unwrap();
+            let pages = c.tiled_svt.unwrap();
+            let root = pages.mips.last().unwrap();
+            assert_eq!((root.tiles_x, root.tiles_y), (1, 1));
+            assert_eq!(root.first_tile_index + 1, pages.total_tiles);
+            assert_eq!(c.format, CompressedFormat::Bc7Srgb);
+        }
+    }
+
+    #[test]
     fn linear_mip_chain_preserves_energy() {
         // Checkerboard of 0 and 255 sRGB: linear average is 0.5 -> sRGB ~188 (NOT naive 128!)
         let mut rgba = vec![0u8; 16 * 16 * 4];
@@ -1177,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    fn svt_tiled_vtex_v2_pyramid_and_border_wrap() {
+    fn svt_tiled_pyramid_and_border_wrap() {
         let mut rgba = vec![0u8; 512 * 256 * 4];
         for y in 0..256 {
             for x in 0..512 {
@@ -1195,7 +1159,7 @@ mod tests {
             srgb: true,
             rgba8: rgba,
         };
-        let (comp, hit) = load_or_compress_texture(&tex, TextureUsage::Color, true, None);
+        let (comp, hit) = load_or_compress_texture(&tex, TextureUsage::Color, true, None).unwrap();
         assert!(!hit);
         assert_eq!(comp.format, CompressedFormat::Bc7Srgb);
         let svt = comp

@@ -24,6 +24,7 @@ pub(super) fn draw_flags(cast: bool, far: bool, static_wind: bool) -> u32 {
 impl GpuSceneCache {
     /// The render thread already waited for the retired slot's timeline value.
     pub(crate) fn receive_feedback(&mut self, slot: usize) -> Result<()> {
+        self.last_svt_requests.clear();
         if self.frame_bufs[slot].feedback_frame_id.is_some() {
             if let Ok(bytes) = self.frame_bufs[slot].feedback_readback_buf.read_mapped()
                 && bytes.len() >= std::mem::size_of::<GpuFeedbackPacket>()

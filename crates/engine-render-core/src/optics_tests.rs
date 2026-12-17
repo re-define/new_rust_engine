@@ -62,5 +62,21 @@ fn optical_shader_contracts() -> Result<()> {
     for (i, &passed) in result.iter().enumerate() {
         assert_eq!(passed, 1, "optical_contracts.slang result[{i}]");
     }
+    let feedback = bytemuck::cast_slice::<_, u32>(data);
+    let pages = [
+        (0, 0, 0, 0),
+        (18, 0, 32, 0),
+        (124, 1, 0, 63),
+        (2047, 7, 127, 127),
+        (0, 0, 128, 0),
+    ];
+    for (i, (id, mip, x, y)) in pages.into_iter().enumerate() {
+        let key = crate::virtual_texture::pack_svt_tile_key(id, mip, x, y);
+        assert_eq!(
+            feedback[256 + i],
+            key,
+            "Slang/Rust VT key mismatch for {id} mip {mip} tile {x},{y}"
+        );
+    }
     Ok(())
 }

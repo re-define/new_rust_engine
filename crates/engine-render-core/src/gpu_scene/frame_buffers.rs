@@ -31,6 +31,7 @@ const _: () = assert!(std::mem::size_of::<DrawIndexedIndirectCmd>() == 20);
 pub struct DynamicFrameBuffers {
     /// Producer of the feedback in this slot. Never infer it from the current frame.
     pub(crate) feedback_frame_id: Option<u64>,
+    pub(crate) feedback_vt_serial: u64,
     pub camera_buf: GpuBuffer,
     /// Host-visible sparse dirty instance patch upload buffer (`GpuInstancePatch[]`) scattered into `instances_gpu_buf`!
     pub dirty_patches_buf: GpuBuffer,
@@ -155,6 +156,7 @@ impl DynamicFrameBuffers {
             (GpuSceneCache::MAX_BATCHES * std::mem::size_of::<DrawIndexedIndirectCmd>()) as u64;
         Ok(Self {
             feedback_frame_id: None,
+            feedback_vt_serial: 0,
             camera_buf: buffer(
                 MemoryClass::Frame,
                 "CamBuf",

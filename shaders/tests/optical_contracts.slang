@@ -549,4 +549,10 @@ void main(uint3 thread:SV_DispatchThreadID) {
     irradianceContracts(r+226);
     motionContracts(r+238,pc.output+2048);
     depthContracts(r+244,pc.output+2304);
+    r[256]=svtTileKey(0,0,0,0);
+    r[257]=svtTileKey(18,0,32,0);
+    r[258]=svtTileKey(124,1,0,63);
+    r[259]=svtTileKey(2047,7,127,127);
+    r[260]=svtTileKey(0,0,128,0);
+
 }

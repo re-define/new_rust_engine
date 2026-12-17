@@ -945,6 +945,13 @@ void requestPage(uint64_t bda, uint mask, uint key, uint weight, bool accumulate
     InterlockedAdd(table[0], 1u);
 }
 
+// Mirrors pack_svt_tile_key. Invalid coordinates never alias another texture or mip.
+uint svtTileKey(uint id,uint mip,uint x,uint y) {
+    if (id >= (1u<<SVT_SLOT_BITS) || mip >= (1u<<SVT_MIP_BITS) ||
+        max(x,y) >= (1u<<SVT_COORD_BITS)) return 0;
+    return ((id<<SVT_SLOT_SHIFT) | (mip<<SVT_MIP_SHIFT) | (y<<SVT_COORD_BITS) | x)+1u;
+}
+
 void emitGeomPageRequest(GpuCamera cam, uint asset, uint page, float error, bool shadow) {
     if (cam.geom_feedback_bda == 0 || page == CHILD_PAGE_NONE || (shadow && cam.shadow_streaming == 0u)) return;
     uint key = ((asset << 16u) | page) + 1u;

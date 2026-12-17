@@ -53,22 +53,39 @@ pub const fn pack_vt_flags(base_flags: u32, atlas_tiles_per_row: u32, vt_id: u32
     (base_flags & 0xFF) | ((atlas_tiles_per_row & 0xFF) << 8) | ((vt_id & 0xFFF) << 16)
 }
 
+use crate::layout::svt::{COORD_BITS, MIP_BITS, MIP_SHIFT, SLOT_BITS, SLOT_SHIFT};
+const _: () = assert!(
+    engine_assets::SVT_MAX_DIMENSION == SVT_TILE_INNER << COORD_BITS
+        && COORD_BITS < (1 << MIP_BITS)
+        && MIP_BITS == 4
+);
+
+/// Zero is the empty feedback slot. Invalid inputs may not wrap around to another page.
 #[inline]
 pub const fn pack_svt_tile_key(vt_id: u32, mip: u32, tx: u32, ty: u32) -> u32 {
-    (((vt_id & 0xFFF) << 14) | ((mip & 0xF) << 10) | ((ty & 0x1F) << 5) | (tx & 0x1F)) + 1
+    if vt_id >= 1 << SLOT_BITS
+        || mip >= 1 << MIP_BITS
+        || tx >= 1 << COORD_BITS
+        || ty >= 1 << COORD_BITS
+    {
+        return 0;
+    }
+    ((vt_id << SLOT_SHIFT) | (mip << MIP_SHIFT) | (ty << COORD_BITS) | tx) + 1
 }
 
 #[inline]
 pub const fn unpack_svt_tile_key(key: u32) -> Option<(u32, u32, u32, u32)> {
-    if key == 0 {
+    if key == 0 || key > 1 << (SLOT_SHIFT + SLOT_BITS) {
         return None;
     }
     let raw = key - 1;
-    let vt_id = (raw >> 14) & 0xFFF;
-    let mip = (raw >> 10) & 0xF;
-    let ty = (raw >> 5) & 0x1F;
-    let tx = raw & 0x1F;
-    Some((vt_id, mip, tx, ty))
+    let coord_mask = (1 << COORD_BITS) - 1;
+    Some((
+        raw >> SLOT_SHIFT,
+        (raw >> MIP_SHIFT) & ((1 << MIP_BITS) - 1),
+        raw & coord_mask,
+        (raw >> COORD_BITS) & coord_mask,
+    ))
 }
 
 #[inline]
@@ -313,29 +330,6 @@ impl TileSource {
     }
 }
 
-fn runtime_mips(mut width: u32, mut height: u32) -> Vec<SvtMipDesc> {
-    let mut mips = Vec::new();
-    let mut first_tile_index = 0;
-    loop {
-        let tiles_x = width.div_ceil(SVT_TILE_INNER);
-        let tiles_y = height.div_ceil(SVT_TILE_INNER);
-        mips.push(SvtMipDesc {
-            width,
-            height,
-            tiles_x,
-            tiles_y,
-            first_tile_index,
-        });
-        if tiles_x == 1 && tiles_y == 1 {
-            break;
-        }
-        first_tile_index += tiles_x * tiles_y;
-        width = (width / 2).max(1);
-        height = (height / 2).max(1);
-    }
-    mips
-}
-
 enum VtBacking {
     Direct {
         image: GpuImage,
@@ -350,7 +344,7 @@ enum VtBacking {
 }
 
 struct VirtualTextureEntry {
-    usage: TextureUsage,
+    registered: u64,
     backing: VtBacking,
     desc: GpuVtDescriptor,
 }
@@ -392,10 +386,13 @@ pub struct VirtualTextureSystem {
     runtime_refresh: BTreeSet<u32>,
     page_ranges: crate::paging::TableRanges,
     pub stats: SvtRuntimeStats,
+    // Snapshot this serial on submission. GPU feedback can arrive after a descriptor ID
+    // has been reused, even if several reloads occurred before its slot retired.
+    pub(crate) registration_serial: u64,
 }
 
 impl VirtualTextureSystem {
-    pub const MAX_VIRTUAL_TEXTURES: usize = 2_048;
+    pub const MAX_VIRTUAL_TEXTURES: usize = 1 << SLOT_BITS;
     pub const SVT_PAGE_TABLE_CAPACITY: usize = 65_536;
 
     pub fn new(
@@ -474,6 +471,7 @@ impl VirtualTextureSystem {
             deletions,
             asset_to_vt: HashMap::new(),
             entries: Vec::new(),
+            registration_serial: 0,
             free_vt_ids: Vec::new(),
             pending_direct: VecDeque::new(),
             priority_svt_tiles: VecDeque::new(),
@@ -556,10 +554,7 @@ impl VirtualTextureSystem {
         srgb: bool,
         produce: RuntimeTileProducer,
     ) -> Result<u32> {
-        anyhow::ensure!(
-            (1..=4096).contains(&width) && (1..=4096).contains(&height),
-            "invalid runtime texture size"
-        );
+        let mips = SvtMipDesc::pyramid(width, height)?;
         anyhow::ensure!(
             usage != TextureUsage::LutPalette,
             "lookup tables require direct textures"
@@ -588,7 +583,7 @@ impl VirtualTextureSystem {
             .allocate_id()
             .ok_or_else(|| anyhow::anyhow!("VT descriptor table full"))?;
         let source = TileSource::Runtime {
-            mips: runtime_mips(width, height),
+            mips,
             format,
             produce,
         };
@@ -646,8 +641,9 @@ impl VirtualTextureSystem {
                 vt_id,
             ),
         };
+        self.registration_serial += 1;
         self.entries[vt_id as usize] = Some(VirtualTextureEntry {
-            usage,
+            registered: self.registration_serial,
             backing: VtBacking::Tiled {
                 pool: pool_kind,
                 source,
@@ -677,16 +673,16 @@ impl VirtualTextureSystem {
         let Some(tex) = assets.get(AssetHandle::<TextureAsset>::new(id)) else {
             return Ok(u32::MAX);
         };
-        let Some(vt_id) = self.allocate_id() else {
-            return Ok(u32::MAX);
-        };
 
         let (mut compressed, cache_hit) = load_or_compress_texture(
             &tex,
             usage,
             self.device.supports_bc_compression,
             self.vtex_cache_dir.as_deref(),
-        );
+        )?;
+        let Some(vt_id) = self.allocate_id() else {
+            return Ok(u32::MAX);
+        };
         if cache_hit {
             self.stats.vtex_cache_hits += 1;
         } else {
@@ -759,8 +755,9 @@ impl VirtualTextureSystem {
             flags: pack_vt_flags(base_flags, 0, vt_id),
         };
         let img_handle = img.handle;
+        self.registration_serial += 1;
         self.entries[vt_id as usize] = Some(VirtualTextureEntry {
-            usage,
+            registered: self.registration_serial,
             backing: VtBacking::Direct {
                 image: img,
                 target_slot,
@@ -871,7 +868,6 @@ impl VirtualTextureSystem {
             }
         }
         self.free_vt_ids.push(vt_id);
-        let _ = entry.usage;
     }
 
     /// Top-down DP rebuild of `vt_id`'s mip-pyramid page table slice (`max_mip -> 0`):
@@ -939,6 +935,7 @@ impl VirtualTextureSystem {
     pub fn tick_svt_feedback_and_uploads(
         &mut self,
         feedback_keys: &[(u32, u32)],
+        feedback_serial: u64,
         staging: &mut StagingRingBuffer,
         cur_tl: u64,
         completed_tl: u64,
@@ -1016,6 +1013,9 @@ impl VirtualTextureSystem {
             let VtBacking::Tiled { pool, source, .. } = &entry.backing else {
                 continue;
             };
+            if !is_priority && entry.registered > feedback_serial {
+                continue;
+            }
             let pool_idx = *pool as usize;
             let root_mip = source.mips().len() as u32 - 1;
             let pin_this = mip == root_mip;
@@ -1362,7 +1362,14 @@ mod tests {
         };
         let tick =
             |vt: &mut VirtualTextureSystem, staging: &mut StagingRingBuffer, frame, budgets| {
-                vt.tick_svt_feedback_and_uploads(&[], staging, frame, frame - 1, budgets)
+                vt.tick_svt_feedback_and_uploads(
+                    &[],
+                    vt.registration_serial,
+                    staging,
+                    frame,
+                    frame - 1,
+                    budgets,
+                )
             };
         let (_, images) = tick(&mut vt, &mut staging, 1, budgets)?;
         assert_eq!(images[0].regions.len(), 1);
@@ -1381,16 +1388,74 @@ mod tests {
         vt.unload_texture(id, usage, 3);
         assert!(vt.entries[slot as usize].is_none());
         assert_eq!(vt.page_ranges.used(), 0);
+        let retired = vt.registration_serial;
+        let replacement = AssetId::from_path("test/new-owner");
+        let next = vt.register_runtime_texture(
+            replacement,
+            8192,
+            1,
+            usage,
+            false,
+            Box::new(|req| Some(vec![0; req.format.svt_tile_bytes()])),
+        )?;
+        assert_eq!(next, slot);
+        let wanted = [(pack_svt_tile_key(next, 0, 63, 0), 1)];
+        vt.tick_svt_feedback_and_uploads(&wanted, retired, &mut staging, 4, 3, budgets)?;
+        let pool = PoolKind::LinearUnorm as usize;
+        assert!(!vt.pools[pool].resident.contains_key(&wanted[0].0));
+        let resident = vt.svt_page_table_cpu[63];
+        assert_ne!(resident, 0);
+        vt.tick_svt_feedback_and_uploads(
+            &wanted,
+            vt.registration_serial,
+            &mut staging,
+            5,
+            4,
+            budgets,
+        )?;
+        assert!(vt.pools[pool].resident.contains_key(&wanted[0].0));
+        assert_ne!(vt.svt_page_table_cpu[63], resident);
+        assert_ne!(vt.svt_page_table_cpu[63], vt.svt_page_table_cpu[31]);
+
         Ok(())
     }
 
     #[test]
-    fn svt_26bit_tile_key_is_collision_free_including_zero() {
+    fn svt_tile_key_covers_wide_and_tall_pages_and_reserves_zero() {
+        assert_eq!(unpack_svt_tile_key(0), None);
+        assert_eq!(unpack_svt_tile_key(u32::MAX), None);
+        assert_eq!(pack_svt_tile_key(2048, 0, 0, 0), 0);
+        assert_eq!(pack_svt_tile_key(0, 16, 0, 0), 0);
+        assert_eq!(pack_svt_tile_key(0, 0, 128, 0), 0);
+        assert_eq!(pack_svt_tile_key(0, 0, 0, 128), 0);
+        for extent in [1, 128, 129, 4096, 4097, 8192, 16_384] {
+            let mips = SvtMipDesc::pyramid(extent, extent).unwrap();
+            assert!(
+                mips.last().unwrap().first_tile_index
+                    < VirtualTextureSystem::SVT_PAGE_TABLE_CAPACITY as u32
+            );
+            for (level, m) in mips.iter().enumerate() {
+                for y in 0..m.tiles_y {
+                    for x in 0..m.tiles_x {
+                        let p = (2047, level as u32, x, y);
+                        assert_eq!(
+                            unpack_svt_tile_key(pack_svt_tile_key(p.0, p.1, x, y)),
+                            Some(p)
+                        );
+                    }
+                }
+            }
+        }
+        assert!(SvtMipDesc::pyramid(16385, 1).is_err());
+        assert!(SvtMipDesc::pyramid(0, 128).is_err());
         for &(vt, mip, tx, ty) in &[
             (0u32, 0u32, 0u32, 0u32),
             (0, 0, 1, 0),
             (1, 3, 7, 15),
             (2047, 5, 31, 31),
+            (1, 0, 32, 0),
+            (0, 0, 0, 63),
+            (2047, 7, 127, 127),
         ] {
             let k = pack_svt_tile_key(vt, mip, tx, ty);
             assert_ne!(
