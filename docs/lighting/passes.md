@@ -37,9 +37,9 @@ flowchart LR
 
 画面中的灯牌同时会出现在直接光、反射和 GI 的输入里。要判断它是在哪一步过亮，先跟随 `DiffuseExitance` 的生命期。
 
-1. [MaterialShadeBin](surface.md)恢复表面。[MegaLightsGenerate](direct.md)根据这些材质和灯表选灯，[MegaLightsVisibility](shadows.md)查询遮挡。这时还没有可供二次命中读取的完整漫反射结果。
-2. `MegaLightsDirect` 写完整直接光 `raw_direct`、环境间接底值 `raw_indirect`、独立的 `SkySpecular`，并按需求写 `DiffuseExitance` 和 `StochasticDirect`。要看尚未降噪的局部光，应该抓这个时间点。
-3. [TemporalDirect](direct-filter.md)读随机分量、可见性和历史，写本帧记录。`SpatialDirect` 用修补值替换原随机分量，分别更新 `raw_direct` 与 `DiffuseExitance`。探针借到的是这一步之后的漫反射结果，主视图镜面高光不会原封不动地当成墙面反弹。
+1. [MaterialShadeBin](surface.md) 恢复表面。[MegaLightsGenerate](direct.md) 负责选灯，[MegaLightsVisibility](shadows.md) 遍历每个接收点的样本包并写遮挡结果。`FilterLightVisibility` 从投票生成下帧选灯提示，不能用它替换本帧遮挡测量。
+2. `MegaLightsDirect` 写直接光底值、环境间接底值与独立的 `SkySpecular`，按需要写 `DiffuseExitance` 和 `StochasticDirect`。启用内置重建时，待过滤的局部漫反射与镜面分量单独保存，此时直接光尚未完成。
+3. [TemporalDirect](direct-filter.md) 分别更新两个分量的颜色与波动记录。`SpatialDirect` 按需修补，再把重新调制的贡献加回直接光。`DiffuseExitance` 只接收漫反射，避免把面向相机的镜面高光传给墙面。RR 生效时，跳过这两个像素重建阶段，采样与可见性提示仍在。
 4. [TraceWorldCache](world-cache.md)与[Gi12TraceProbes](gather.md)等阶段可以在交点回投有效时借这份数据。离屏交点才需要[别的求光途径](hit-lighting.md)。关闭所有使用者后，单独的出射光表无需再生产。
 5. `Gi12Resolve` 把像素级 GI 加入 `raw_indirect`。`DenoiseAtrousPass` 将直接、间接和环境镜面合成，并保留反射要用的遮蔽值。[ReflectionComposite](reflection.md)以实际倒影替换适用的环境分量。
 6. [HybridTransmission 与 AtmosphereComposite](transmission.md)加入透射和观察路径上的介质，接着走[图像重建](reconstruction.md)与[显示输出](output.md)。一个资源被覆盖之后，再截取同一地址，已经未必是当初那种光。
@@ -50,18 +50,19 @@ flowchart LR
 | --- | --- | --- |
 | 墙上有旧灯的余色 | `DirectWorldCache` → `PropagateWorldCache` → `PublishWorldCache` | 看灯光修订、当前直射与上一代反弹何时合并 |
 | 前景细杆借到背景颜色 | `GiPlaceUniform` → `GiMarkAdaptive` → `GiSpawnAdaptive` | 跟踪表面标签、附加点索引，以及最终能否获得匹配支持 |
-| 相机一转远处亮区跳动 | `RadianceMark` → `RadianceRank` → `RadianceBudget` → `RadianceTrace` | 区分标记需求、允许读的旧页和被选中刷新的新页 |
-| 亮点随采样方向改变 | `GiScheduleRays` → `Gi12TraceProbes` → `GiTraceBounces` | 看母格、子方向、命中距离与实际颜色来源 |
+| 相机一转远处亮区跳动 | `RadianceMark` → `RadianceRank` → `RadianceBudget` → `RadianceCompact` → `RadianceScatterBrdf` → `RadianceBuildTiles` → `RadianceTrace` | 区分需求、允许读的旧页和被选中刷新的方向 |
+| 亮点随采样方向改变 | `GiProjectBrdf` → `GiScheduleRays` → `Gi12TraceProbes` → `GiTraceBounces` | 核对母格、子方向、命中距离与颜色来源 |
 | 墙角一条亮边越积越宽 | `GiScatterDirections` → `Gi12Filter1…3` → `GiIntegrate` | 分开方向历史与空间结果，确认邻点端点是否相容 |
 | 反弹突然变暗 | `Gi12Resolve` → `DenoiseAtrousPass` | 比较主支持、放宽支持、表面补救与历史补救，检查底色乘回时机 |
+| 辐照度场在墙角漏光 | `IrradianceRelocate` → `IrradianceTrace` → `IrradianceFilter` → `IrradiancePublish` → `IrradianceIntegrate` 与 `IrradianceOcclusion` → `IrradianceInterpolate` → `IrradianceResolve` | [独立场模式](radiance-cache.md)下核对重定位、正反面、遮挡矩与插值权重 |
 
 ## 5　三个读图陷阱
 
 **关掉漫反射 GI，缓存为什么又回来了。** 比较开头三张图。默认硬件路径里，实时 GI 会申请缓存。切 `--gi ibl` 后，默认共享模式的反射只借现成结果，通常两种缓存都消失。再加 `--reflection-cache request` 后，有可用硬件表面查询及混合反射时，两种缓存又会出现，屏幕漫反射探针仍未打开。`--radiance-cache directional` 还能让反射单独驱动方向页。功能之间通过请求协商，不能靠一个总开关推断所有资源。
 
-**节点名字一样，算法为什么改变了。** `--rays hardware` 与 `--rays mega` 下可以都有 `Gi12TraceProbes`。前者先硬件，后者允许先屏幕步进。两者都能做交点回投。[合成阶段](../../crates/render-denoise/src/lib.rs#L63)在关闭像素降噪时也可能存在，此时负责合成，空间过滤被旁路。
+**节点名字一样，算法为什么改变了。** `--rays hardware` 与 `--rays mega` 下可以都有 `Gi12TraceProbes`。前者先硬件，后者允许先屏幕步进。两者都能做交点回投。[合成阶段](../../crates/render-denoise/src/lib.rs#L61)在关闭像素降噪时也可能存在，此时负责合成，空间过滤被旁路。
 
-**多了一个节点，为什么未必增加实际射线。** `GiResample` 改变同一方向格内的相位，`ShadowRetryRootCut` 需要有容量不足引出的重试任务才有实质工作。先查资源依赖，再查间接命令里到底有多少工作，最后用[队列与计时工具](../rendering.md#查看某个-pass-跑在哪个队列)确认代价。
+**多了一个节点，为什么未必增加实际射线。** `GiTraceBounces` 仅消费需要追加反弹的任务，`ShadowRetryRootCut` 需要有容量不足引出的重试任务才有实质工作。先查资源依赖，再查间接命令里到底有多少工作，最后用[队列与计时工具](../rendering.md#查看某个-pass-跑在哪个队列)确认代价。
 
 ---
 
