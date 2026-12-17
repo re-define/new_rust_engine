@@ -30,7 +30,7 @@ $studio = ".\target\release\citadel-studio.exe"
 
 [替换镜头](../../apps/citadel-studio/src/main.rs#L53) 只改变当前运行使用的轨迹。未指定人数时从清单取得默认值。[构造引擎配置](../../apps/citadel-studio/src/packages.rs#L73) 汇总输出尺寸、派生资源目录、渲染选项、Trace、资源校验和重建工厂，再交给 [运行时](engine-runtime.md)。`--hour` 固定天空时刻，角色和列车仍可随游戏时间移动。
 
-上层只组装请求。`--aa taa` 使用原生路径，`--aa dlaa` 请求原分辨率的外部重建，`--aa dlss` 请求超分，`--denoise rr` 选择光线重建并沿用相应质量选择。[组合测试](../../apps/citadel-studio/src/cli.rs#L692) 覆盖参数顺序。请求、设备协商结果和这一帧实际执行的算法要分别看。若外部能力未就绪，见 [NGX 接入](render-ngx.md) 和 [图像重建](../lighting/reconstruction.md)。
+上层只组装请求。`--aa taa` 使用原生路径，`--aa dlaa` 请求原分辨率的外部重建，`--aa dlss` 请求超分，`--denoise rr` 选择光线重建并沿用相应质量选择。[组合测试](../../apps/citadel-studio/src/cli.rs#L665) 覆盖参数顺序。请求、设备协商结果和这一帧实际执行的算法要分别看。若外部能力未就绪，见 [NGX 接入](render-ngx.md) 和 [图像重建](../lighting/reconstruction.md)。
 
 ## 一个场景，两种帧循环
 
@@ -96,7 +96,7 @@ $studio = ".\target\release\citadel-studio.exe"
 
 ## 验证
 
-[参数校验测试](../../apps/citadel-studio/src/cli.rs#L603) 不需要打开窗口。[场景集成测试](../../apps/citadel-studio/src/capture/tests.rs) 依赖 GPU 与场景资产，默认跳过的用例必须显式运行。串行运行减少同一设备上不同测试的互相干扰。
+[参数校验测试](../../apps/citadel-studio/src/cli.rs#L576) 不需要打开窗口。[场景集成测试](../../apps/citadel-studio/src/capture/tests.rs) 依赖 GPU 与场景资产，默认跳过的用例必须显式运行。串行运行减少同一设备上不同测试的互相干扰。
 
 ```powershell
 cargo test --locked -p citadel-studio
