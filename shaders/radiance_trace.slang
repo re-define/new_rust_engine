@@ -5,7 +5,7 @@ import common;
 #include "sampling/ray_origin.slang"
 #include "surface_trace.slang"
 #include "world_cache.slang"
-#include "radiance_cache.slang"
+#include "probe_volume.slang"
 #include "radiance_push.slang"
 #define USE_RAY_QUERY 1
 #include "ray_query.slang"
@@ -21,10 +21,19 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level,uint path
     RcRay result=(RcRay)0;
     RayHit hit;
     if(!closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,rcMinimum(level),RC_EXTENT,hit)) {
-        incrementCounter(pc.feedback,FB_RC_SKY);
+        incrementCounter(pc.feedback,rcMetric(FB_RC_SKY));
         return result;
     }
     result.depthKey=rcDepthKey(cam,origin+dir*hit.t,hit.t);
+#ifdef IRRADIANCE_FIELD
+    RayBinding binding=((RayBinding*)pc.bindings)[hit.instance+1];
+    GpuMaterial material=((GpuMaterial*)cam.cull_materials_bda)[binding.material];
+    if((material.extra_slots.w&MAT_FLAG_DOUBLE_SIDED)!=0u)result.depthKey|=FIELD_THIN;
+    else if(!hit.front) {
+        result.depthKey|=FIELD_BACK;
+        return result;
+    }
+#endif
     bool screen;
     Surface target;
     float3 direct;
@@ -40,10 +49,10 @@ RcRay traceDirection(GpuCamera cam,float3 origin,float3 dir,uint level,uint path
     if(screen){
         value=direct;
         if(cached)value+=target.diffuse*unpackRadiance(l.incoming);
-        incrementCounter(pc.feedback,FB_RC_SCREEN);
+        incrementCounter(pc.feedback,rcMetric(FB_RC_SCREEN));
     }else if(cached){
         value=unpackRadiance(l.outgoing);
-        incrementCounter(pc.feedback,FB_RC_WORLD);
+        incrementCounter(pc.feedback,rcMetric(FB_RC_WORLD));
     }else {
         value=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,
             target.p,target.ng,target.n,target.diffuse,target.emission,path);
@@ -66,11 +75,11 @@ void cs_trace(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID) {
     RcCell cell=rcCells(pc.data)[slot];
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint level=slot/RC_CELLS;
-    float3 origin=rcLocation(cam,cell.cell,level);
+    float3 origin=rcLocation(cam,cell.cell,level)+rcOffset(pc.data,cell.page);
     uint2 tile=uint2(parent%RC_TILE_SIDE,parent/RC_TILE_SIDE);
     if(fine)tile=tile*2+(uint2(work,work>>1)&1u);
     uint2 pixel=tile*RC_TILE+local.xy;
-    uint side=fine?RC_RES:RC_BASE_RES;
+    uint side=fine?rcLayout.detailSide:rcLayout.baseSide;
     uint ray=pixel.x+pixel.y*side;
     float3 d=equalAreaCenter(ray,side);
     uint path=mixBits(slot)^(fine?ray:RC_RAYS+ray);
@@ -79,5 +88,5 @@ void cs_trace(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID) {
     else {
         [unroll]for(uint i=0;i<4;i++)rcRaw(job)[rcLayout.child(ray,i)]=sample;
     }
-    incrementCounter(pc.feedback,fine?FB_RC_REFINED:FB_RC_COARSE);
+    incrementCounter(pc.feedback,fine?rcMetric(FB_RC_REFINED):rcMetric(FB_RC_COARSE));
 }

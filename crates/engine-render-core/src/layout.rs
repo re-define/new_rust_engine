@@ -68,7 +68,7 @@ macro_rules! shared_constants {
 /// Byte strides of packed lighting records passed by device address. Host
 /// allocation and shader-side sizeof assertions consume this same table.
 pub mod lighting_stride {
-    use super::draw_flags::{PROBE_TRACE_SIDE, RC_RES};
+    use super::draw_flags::{FIELD_IRR_RES, FIELD_RES, PROBE_TRACE_SIDE, RC_RES};
 
     const FINE: u64 = (RC_RES * RC_RES) as u64;
     const DIRECTIONS: u64 = (PROBE_TRACE_SIDE * PROBE_TRACE_SIDE) as u64;
@@ -93,12 +93,26 @@ pub mod lighting_stride {
         RC_CELL: u64 = 32;
         RC_RAY: u64 = 12;
         RC_PAGE: u64 = FINE * RC_RAY + 4;
+        // Resolution mask, offset and validity, ray history, distance
+        // moments and irradiance. The one-texel seam is implicit.
+        FIELD_PAGE: u64 = 20 + (FIELD_RES * FIELD_RES) as u64 * (RC_RAY + 4)
+            + (FIELD_IRR_RES * FIELD_IRR_RES) as u64 * 8;
+        FIELD_SAMPLE: u64 = 24;
     }
 }
 
 /// GPU flags only. Scene tags determine routing on the CPU and do not need
 /// another copy in every draw. Keep the shadow bits in their original slots.
 pub mod draw_flags {
+    // A temporary probe atlas is sized for cold views independently of
+    // the steady ray budget. Align its row width to a power of two.
+    const fn temporary_probes(pages: u32, budget: u32) -> u32 {
+        let count = pages.div_ceil(6);
+        let side = count.isqrt();
+        let width = side.next_power_of_two();
+        let capacity = (side * side).div_ceil(width) * width;
+        if capacity > budget { capacity } else { budget }
+    }
     shared_constants! {
         "";
         CAMERA_FLAG_RESET_HISTORY: u32 = 1;
@@ -107,6 +121,7 @@ pub mod draw_flags {
         CAMERA_FLAG_RESET_DISPLAY: u32 = 1<<5;
         CAMERA_FLAG_RESET_SKY: u32 = 1<<6;
         CAMERA_FLAG_STATIC_RAYS: u32 = 1<<7;
+        CAMERA_FLAG_RESET_PROBES: u32 = 1<<8;
         CAMERA_FLAG_SUN_SHADOW:u32=1<<1;
         CAMERA_FLAG_LOCAL_SHADOW:u32=1<<2;
         WORLD_LIGHT_XZ:u32=48;
@@ -131,10 +146,18 @@ pub mod draw_flags {
         RC_BASE_RES: u32 = RC_RES / 2;
         RC_TILE: u32 = 8;
         RC_BUDGET: u32 = 100;
-        RC_MAX_UPDATES: u32 = RC_BUDGET * 4;
+        RC_COST_BUDGET: u32 = RC_BUDGET * 4;
+        RC_CONTROL_WORDS: u32 = 48;
         RC_PAGES: u32 = 128 * 128;
-        RC_TTL: u32 = RC_PAGES / RC_MAX_UPDATES - 1;
+        RC_MAX_UPDATES: u32 = temporary_probes(RC_PAGES,RC_COST_BUDGET);
         RC_UNUSED_FRAMES: u32 = 8;
+        FIELD_SIDE: u32 = 64;
+        FIELD_LEVELS: u32 = 6;
+        FIELD_RES: u32 = 16;
+        FIELD_IRR_RES: u32 = 6;
+        FIELD_UNUSED_FRAMES: u32 = 2;
+        FIELD_MARK_STRIDE: u32 = 4;
+        FIELD_GATHER_STRIDE: u32 = 2;
         PROBE_SPACING: u32 = 16;
         PROBE_TRACE_SIDE: u32 = 8;
         DISPATCH_ROW_GROUPS: u32 = 65535;
@@ -338,12 +361,29 @@ pub mod feedback {
         HIT_OVERFLOW: usize = 106;
         HIT_ELIGIBLE: usize = 107;
         HIT_SELECTED: usize = 108;
+        FIELD_MARKED: usize = 109;
+        FIELD_READY: usize = 110;
+        FIELD_TRACED: usize = 111;
+        FIELD_NEW: usize = 112;
+        FIELD_SCREEN: usize = 113;
+        FIELD_WORLD: usize = 114;
+        FIELD_SKY: usize = 115;
+        FIELD_COARSE: usize = 116;
+        FIELD_REFINED: usize = 117;
+        FIELD_PAGE_STALL: usize = 118;
+        FIELD_OCCUPIED: usize = 119;
+        FIELD_RELOCATED: usize = 120;
+        FIELD_INVALID: usize = 121;
+        FIELD_PIXELS: usize = 122;
+        FIELD_MISSING: usize = 123;
     }
-    pub const WORD_COUNT: usize = HIT_SELECTED + 1;
+    pub const WORD_COUNT: usize = FIELD_MISSING + 1;
     const _: () = assert!(
         RESAMPLE_REFLECTION + 4 == GI_SCREEN_FIRST
             && GI_SCREEN_FIRST + 8 == GI_LIT_MIXED
             && GI_REDUNDANT + 3 == HIT_RECEIVERS
-            && HIT_RECEIVERS + 5 == WORD_COUNT
+            && HIT_RECEIVERS + 5 == FIELD_MARKED
+            && FIELD_MARKED + 7 == FIELD_COARSE
+            && FIELD_COARSE + 8 == WORD_COUNT
     );
 }

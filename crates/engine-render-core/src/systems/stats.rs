@@ -45,6 +45,9 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.adaptive_allocation = gpu_fb.raw[feedback::GI_REDUNDANT..=feedback::GI_DUAL_TILE]
         .try_into()
         .unwrap();
+    st.irradiance_field = gpu_fb.raw[feedback::FIELD_MARKED..=feedback::FIELD_MISSING]
+        .try_into()
+        .unwrap();
     st.radiance_pages = gpu_fb.raw[feedback::RC_COARSE..=feedback::RC_OCCUPIED]
         .try_into()
         .unwrap();

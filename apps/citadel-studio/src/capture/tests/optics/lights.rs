@@ -767,6 +767,32 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
             true,
             true,
         ),
+        (
+            RenderOptions {
+                indirect: IndirectMode::Irradiance,
+                ..base
+            },
+            true,
+            true,
+        ),
+        (
+            RenderOptions {
+                indirect: IndirectMode::Irradiance,
+                reflection_cache: ReflectionCache::Shared,
+                ..base
+            },
+            true,
+            false,
+        ),
+        (
+            RenderOptions {
+                indirect: IndirectMode::Irradiance,
+                radiance_cache: RadianceMode::Off,
+                ..base
+            },
+            false,
+            false,
+        ),
         (base, true, true),
     ] {
         e.render_config.options = opts;
@@ -781,17 +807,34 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         assert_eq!(ran("RadianceTrace"), far, "{opts:?}");
         let gather = opts.indirect == IndirectMode::Gi12;
         assert_eq!(ran("Gi12TraceProbes"), gather);
+        let field = opts.indirect == IndirectMode::Irradiance;
+        for pass in [
+            "IrradianceMark",
+            "IrradianceRelocate",
+            "IrradianceTrace",
+            "IrradianceIntegrate",
+            "IrradianceOcclusion",
+            "IrradianceInterpolate",
+            "IrradianceResolve",
+        ] {
+            assert_eq!(ran(pass), field, "{pass} {opts:?}");
+        }
+        assert_eq!(ran("Gi12Resolve"), gather);
         let produced = graph
             .gpu
             .nodes
             .iter()
             .any(|n| !n.skipped && n.writes.iter().any(|s| s.starts_with("DiffuseExitance ")));
-        assert_eq!(produced, surface || far || gather);
+        assert_eq!(produced, surface || far || gather || field);
         for node in graph.gpu.nodes.iter().filter(|p| {
             !p.skipped
                 && matches!(
                     p.name.as_str(),
-                    "TraceWorldCache" | "RadianceTrace" | "Gi12TraceProbes" | "GiTraceBounces"
+                    "TraceWorldCache"
+                        | "RadianceTrace"
+                        | "IrradianceTrace"
+                        | "Gi12TraceProbes"
+                        | "GiTraceBounces"
                 )
         }) {
             assert!(node.reads.iter().any(|s| s.starts_with("DiffuseExitance ")));
@@ -799,6 +842,47 @@ fn independent_cache_consumers_can_request_and_release_each_layer() -> Result<()
         }
         let stats = result.metrics.gpu_stream;
         assert_eq!(stats.directional[0] > 0, far, "{opts:?}");
+        let [
+            marked,
+            ready,
+            traced,
+            cold,
+            screen,
+            world,
+            sky,
+            base,
+            detail,
+            stalls,
+            pages,
+            moved,
+            invalid,
+            pixels,
+            missing,
+        ] = stats.irradiance_field;
+        assert_eq!(marked > 0, field, "{opts:?}");
+        if field {
+            use engine_render_core::layout::draw_flags::{
+                FIELD_RES, RC_COST_BUDGET, RC_MAX_UPDATES, RC_PAGES,
+            };
+            assert!(marked >= ready && ready > 0 && traced > 0 && cold <= traced);
+            assert_eq!(base * 4 + detail, traced * FIELD_RES * FIELD_RES);
+            assert!(
+                traced <= RC_MAX_UPDATES
+                    && base + detail <= RC_COST_BUDGET.max(cold) * (FIELD_RES / 2).pow(2)
+                    && screen + world + sky <= base + detail
+            );
+            assert!(moved <= traced && invalid <= traced && pages >= ready && pages <= RC_PAGES);
+            assert!(
+                pixels > 0 && missing < pixels && stalls == 0,
+                "{:?}",
+                stats.irradiance_field
+            );
+            if !surface {
+                assert_eq!(world, 0);
+            }
+        } else {
+            assert_eq!(stats.irradiance_field, [0; 15]);
+        }
         let [redundant, rejected, pairs] = stats.adaptive_allocation;
         let allocated = stats.radiance[1];
         let tiles = cam.width.div_ceil(16) * cam.height.div_ceil(16);

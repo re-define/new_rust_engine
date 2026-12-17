@@ -63,10 +63,6 @@ float probeHitAgreement(float3 axis,float3 delta,float center,float other,bool r
     return saturate(1-sqrt(error)*5.7587705);
 }
 
-float varianceGI(float4 signal) {
-    float l=lightLuma(signal.rgb);
-    return max(0,signal.w-l*l);
-}
 float4 binValue(DirectionBin bin) {
     return float4(unpackRadiance(bin.color),unpackPair(bin.distribution).x);
 }

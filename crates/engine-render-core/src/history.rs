@@ -183,13 +183,20 @@ impl ViewHistory {
             inputs,
         };
         let last = self.last.as_ref();
-        let cut = time.resets_history()
-            || last.is_none_or(|p| {
-                view.frame != p.frame.wrapping_add(1)
-                    || view.forward.dot(p.forward) < 0.7
+        // A fast but continuous view can still overlap several world
+        // clipmaps. Only an explicit discontinuity or skipped submission
+        // invalidates their time line. The GPU also verifies world and light keys.
+        let reset_probes =
+            time.resets_history() || last.is_none_or(|p| view.frame != p.frame.wrapping_add(1));
+        let cut = reset_probes
+            || last.is_some_and(|p| {
+                view.forward.dot(p.forward) < 0.7
                     || (view.position - p.position).length_squared() > 25. * 25.
             });
         let mut flags = inputs.flags;
+        if reset_probes {
+            flags |= CAMERA_FLAG_RESET_PROBES;
+        }
         if cut {
             flags |= CAMERA_FLAG_CAMERA_CUT;
         }

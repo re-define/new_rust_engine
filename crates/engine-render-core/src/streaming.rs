@@ -117,6 +117,9 @@ pub struct GpuStreamStats {
     pub directional: [u32; 9],
     /// Base and refined world rays, allocation misses and live pages.
     pub radiance_pages: [u32; 4],
+    /// Independent field demand, sources, page and occlusion counters.
+    /// Ordered from feedback::FIELD_MARKED through FIELD_MISSING.
+    pub irradiance_field: [u32; 15],
     /// Overlapping candidates, budget rejections, and tiles with two extra seeds.
     pub adaptive_allocation: [u32; 3],
     /// Marked seeds, diffuse receivers and those without interpolation support.

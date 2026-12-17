@@ -109,7 +109,78 @@ fn capture(
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]
 fn offscreen_emitter_tints_receiver_without_casting_a_shadow() -> Result<()> {
+    check_emissive_bounce(IndirectMode::Gi12)
+}
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn irradiance_field_reuses_overlap_after_travel_and_clears_on_explicit_cut() -> Result<()> {
+    use engine_render_core::RadianceMode;
+    let (mut e, mut cam, phase) = fixture_sized(
+        RenderOptions {
+            indirect: IndirectMode::Irradiance,
+            radiance_cache: RadianceMode::Off,
+            reflections: SurfaceMode::Off,
+            ..Default::default()
+        },
+        20.65,
+        [323, 185],
+    )?;
+    let surface = e
+        .assets
+        .insert_named("field/receiver", MaterialAsset::default());
+    panel(&mut e, &cam, surface.id, 35., 110.)?;
+    let mut travel = None;
+    let mut cut = None;
+    let mut checked = [false; 2];
+    for i in 0..27 {
+        let mut input = FrameInput::WARMUP;
+        if i == 12 {
+            // Enough for a screen-history cut. The same panel remains in
+            // the overlap of two world-space clipmaps.
+            cam.world_pos += DVec3::Z * 26.;
+            cam.target += DVec3::Z * 26.;
+        } else if i == 18 {
+            input = input.with_camera_cut();
+        }
+        let out = e.step_frame(cam.clone(), input, false, None, phase)?;
+        if i == 12 {
+            travel = Some(out.time.frame_id);
+        }
+        if i == 18 {
+            cut = Some(out.time.frame_id);
+        }
+        let stats = out.metrics.gpu_stream;
+        let Some(frame) = stats.feedback_frame_id else {
+            continue;
+        };
+        let [marked, ready, traced, cold, ..] = stats.irradiance_field;
+        if Some(frame) == travel {
+            assert!(
+                ready > 0 && ready <= marked,
+                "no world overlap at {frame}, {:?}",
+                stats.irradiance_field
+            );
+            checked[0] = true;
+        }
+        if Some(frame) == cut {
+            assert!(marked > 0 && ready == 0 && traced > 0 && cold == traced);
+            checked[1] = true;
+        }
+    }
+    assert_eq!(checked, [true; 2]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
+fn irradiance_field_tracks_an_offscreen_emissive_edit() -> Result<()> {
+    check_emissive_bounce(IndirectMode::Irradiance)
+}
+
+fn check_emissive_bounce(indirect: IndirectMode) -> Result<()> {
     let (mut engine, cam, phase) = fixture(RenderOptions {
+        indirect,
         shadow: ShadowMode::Mega,
         reflections: SurfaceMode::Off,
         ..Default::default()
@@ -154,6 +225,28 @@ fn offscreen_emitter_tints_receiver_without_casting_a_shadow() -> Result<()> {
     let red = capture(&mut engine, &cam, phase, 26)?;
     assets.insert_with_id(emitter.id, glow([0., 0., 6.]));
     let blue = capture(&mut engine, &cam, phase, 44)?;
+    if indirect == IndirectMode::Irradiance {
+        // No shadow-casting flags. Geometry still blocks indirect rays.
+        let black = assets.insert_named(
+            "field/absorber",
+            MaterialAsset {
+                base_color: [0., 0., 0., 1.],
+                roughness: 1.,
+                metallic: 0.,
+                ..Default::default()
+            },
+        );
+        let wall = panel(&mut engine, &cam, black.id, -0.75, 48.)?;
+        let inserted = capture(&mut engine, &cam, phase, 1)?;
+        let blocked = capture(&mut engine, &cam, phase, 18)?;
+        engine.world.despawn(wall);
+        let reopened = capture(&mut engine, &cam, phase, 10)?;
+        println!(
+            "Field blue {blue:?} inserted {inserted:?} blocked {blocked:?} reopened {reopened:?}"
+        );
+        assert!(blocked[2] < blue[2] * 0.25 && inserted[2] < blue[2] * 0.5);
+        assert!((reopened[2] - blue[2]).abs() < 20.);
+    }
     engine.render_config.options.indirect = IndirectMode::Ibl;
     let reference = capture(&mut engine, &cam, phase, 6)?;
     assets.insert_with_id(emitter.id, glow([6., 0., 0.]));
@@ -392,7 +485,13 @@ fn hidden_lamp_lights_only_the_secondary_surface() -> Result<()> {
     // A coarse direction covers exactly four texels. A refined tile
     // replaces the parent and consumes four times as many real rays.
     assert_eq!(coarse * 4 + fine, traced * RC_RES * RC_RES);
-    assert!(coarse + fine <= RC_BUDGET * RC_RES * RC_RES);
+    // Cold coverage may spill into the temporary atlas, but it can only
+    // buy the minimum rate and it cannot displace any full-rate work.
+    assert!(coarse + fine <= (4 * RC_BUDGET).max(cold) * (RC_RES / 2).pow(2));
+    if cold > 4 * RC_BUDGET {
+        assert_eq!(traced, cold);
+        assert_eq!(fine, 0);
+    }
     assert_eq!(coarse % (RC_TILE * RC_TILE), 0);
     assert_eq!(fine % (4 * RC_TILE * RC_TILE), 0);
     assert!(traced > 0 && rc_screen + rc_world + rc_sky <= coarse + fine);

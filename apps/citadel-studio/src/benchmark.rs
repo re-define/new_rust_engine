@@ -177,6 +177,7 @@ pub(super) fn run_benchmark(
     let mut directional = [0u64; 9];
     let mut peak_radiance_pages = [0u32; 2];
     let mut radiance_pages = [0u64; 4];
+    let mut irradiance = [0u64; 15];
     let mut probe_directions = [0u64; 7];
     let mut gi_traversal = [0u64; 8];
     let mut hit_lighting = [0u64; 5];
@@ -264,6 +265,9 @@ pub(super) fn run_benchmark(
         }
         for (peak, count) in peak_radiance_pages.iter_mut().zip(&gs.radiance_pages[2..]) {
             *peak = (*peak).max(*count);
+        }
+        for (sum, count) in irradiance.iter_mut().zip(gs.irradiance_field) {
+            *sum += u64::from(count);
         }
         for (sum, count) in radiance_pages.iter_mut().zip(gs.radiance_pages) {
             *sum += u64::from(count);
@@ -969,6 +973,31 @@ pub(super) fn run_benchmark(
         println!(
             "Probe coverage    marked={marked:.1} receivers={pixels:.1} missing={gaps:.1} coverage={:.3}%",
             100. * (1. - gaps / pixels.max(1.))
+        );
+    }
+    if irradiance[0] > 0 {
+        let [
+            marked,
+            ready,
+            updated,
+            cold,
+            screen,
+            world,
+            sky,
+            base,
+            detail,
+            stalls,
+            pages,
+            moved,
+            invalid,
+            pixels,
+            missing,
+        ] = irradiance.map(|v| v as f64 / n);
+        println!(
+            "Irradiance field  marked={marked:.1} ready_before={ready:.1} updated={updated:.1} cold={cold:.1} screen={screen:.1} world={world:.1} sky={sky:.1}"
+        );
+        println!(
+            "Irradiance pages  base_rays={base:.1} fine_rays={detail:.1} stalls={stalls:.1} live={pages:.1} relocated={moved:.1} invalid={invalid:.1} pixels={pixels:.1} missing={missing:.1}"
         );
     }
     if radiance[0] > 0 {

@@ -1,0 +1,2 @@
+#define IRRADIANCE_FIELD 1
+#include "radiance_trace.slang"

@@ -4,30 +4,35 @@ import common;
 #include "world_cache.slang"
 #include "sampling/budget.slang"
 #include "probe_support.slang"
-#include "radiance_cache.slang"
+#include "probe_volume.slang"
 #include "radiance_push.slang"
 
-// 0..2 dispatch, 3 reset, 4..6 priority cutoff/remaining/used, 7 page
-// tickets, 8..23 cost histogram, 24 free count, 25..27 cold reservations.
+// 0..2 dispatch, 3 reset/pressure, 4..6 priority cutoff/remaining/used, 7 page
+// tickets, 8..23 cost histogram, 24 free count, 25..29 first coverage,
+// 32..47 cold footprint histogram.
 [shader("compute")]
 [numthreads(128,1,1)]
 void cs_begin(uint3 id:SV_DispatchThreadID) {
     uint i=id.x;
     if(i<RC_COUNT)rcDemand()[i]=0;
     if(i<RC_MAX_UPDATES*RC_PDF_WORDS)rcBrdf(0)[i]=0;
-    if(i<32 && i>=4)rcControl()[i]=0;
+    if(i<RC_CONTROL_WORDS && i>=4)rcControl()[i]=0;
     if(i!=0)return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint4 stamp=worldStamp(cam,true);
     uint4 old=*(uint4*)pc.data;
     old.x++;
-    bool reset=any(old!=stamp) || (cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0;
+    bool reset=any(old!=stamp) || (cam.camera_flags&CAMERA_FLAG_RESET_PROBES)!=0;
     if(reset)*rcFreeCount(pc.data)=RC_PAGES;
     *(uint4*)pc.data=stamp;
-    *(uint4*)pc.work=uint4(0,1,1,reset?1u:0u);
+    bool pressure=*rcFreeCount(pc.data)<RC_MAX_UPDATES;
+    *(uint4*)pc.work=uint4(0,1,1,reset?1u:(pressure?2u:0u));
     *(uint4*)pc.tiles=uint4(0,1,1,0);
 }
 
+#ifdef IRRADIANCE_FIELD
+#include "field_placement.slang"
+#else
 // Both scatter passes must resolve exactly the same receiver and clipmap.
 // A reflection-only request does not require a screen-probe GI provider.
 bool rcReceiver(GpuCamera cam,uint index,out RcRegion region,out float3 direction) {
@@ -53,15 +58,20 @@ bool rcReceiver(GpuCamera cam,uint index,out RcRegion region,out float3 directio
     }
     return rcRegion(cam,position,region);
 }
+#endif
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_mark(uint3 id:SV_DispatchThreadID) {
     RcRegion region;
+#ifdef IRRADIANCE_FIELD
+    if(!fieldMark(*(GpuCamera*)pc.camera,linearThread64(id),region))return;
+#else
     float3 direction;
     if(!rcReceiver(*(GpuCamera*)pc.camera,linearThread64(id),region,direction))return;
+#endif
     [unroll]for(uint j=0;j<8;j++) {
         uint slot=rcIndex(region.cell+rcCorner(j),region.level);
-        InterlockedOr(rcDemand()[slot],1u);
+        InterlockedAdd(rcDemand()[slot],1u);
     }
 }
 
@@ -72,7 +82,7 @@ void cs_rank(uint3 id:SV_DispatchThreadID) {
     if(slot>=RC_COUNT)return;
     uint* control=rcControl();
     rcReady(pc.data)[slot]=0;
-    bool reset=control[3]!=0;
+    bool reset=control[3]==1u;
     if(reset) {
         if(slot<RC_PAGES)rcFree(pc.data)[slot]=slot+1u;
         rcCells(pc.data)[slot]=(RcCell)0;
@@ -85,46 +95,55 @@ void cs_rank(uint3 id:SV_DispatchThreadID) {
     uint frame=cam.screen_and_counts.w;
     uint level=slot/RC_CELLS;
     int3 coord=rcCoord(cam,slot);
-    // Last use and last trace are different clocks. The absolute cap also
-    // bounds the pool under an adversarial stream of disjoint requests.
-    bool retire=demand==0 && (any(cell.cell!=coord) || frame-cell.lastUse>RC_UNUSED_FRAMES);
-    if(cell.page!=0 && (retire || !rcCurrent(frame,cell.frame))) {
+    // Last use governs retention, last trace governs priority. Under
+    // pressure reclaim dormant pages before deferring the visible set.
+    bool retire=demand==0 && (any(cell.cell!=coord) || !rcKeepUnused(frame,cell.lastUse,control[3]==2u));
+    if(cell.page!=0 && retire) {
         uint free;
         InterlockedAdd(*rcFreeCount(pc.data),1u,free);
         rcFree(pc.data)[free]=cell.page;
         cell=(RcCell)0;
         rcCells(pc.data)[slot]=cell;
     }
-    if(cell.page!=0)incrementCounter(pc.feedback,FB_RC_OCCUPIED);
-    if(demand==0)return;
+    if(cell.page!=0)incrementCounter(pc.feedback,rcMetric(FB_RC_OCCUPIED));
+    if(demand==0 && cell.page==0)return;
     float3 origin=rcLocation(cam,coord,level);
     uint key=incidentKey(cam,origin);
     bool valid=cell.page!=0 && cell.updates!=0 && all(cell.cell==coord) && cell.lights==key;
-    incrementCounter(pc.feedback,FB_RC_MARKED);
+    // An unmarked neighbor can still contribute to filtering or a finer
+    // gather. Make it available without changing its last-use timestamp.
+    if(valid)rcReady(pc.data)[slot]=cell.page;
+    if(demand==0)return;
+    incrementCounter(pc.feedback,rcMetric(FB_RC_MARKED));
+    uint bucket=0;
     if(valid) {
-        rcReady(pc.data)[slot]=cell.page;
-        incrementCounter(pc.feedback,FB_RC_READY);
+        incrementCounter(pc.feedback,rcMetric(FB_RC_READY));
     } else {
         cell.updates=0;
         cell.cell=coord;
         cell.lights=key;
+        bucket=rcColdBucket(demand);
+        InterlockedAdd(control[32+bucket],1u);
         InterlockedAdd(control[25],1u);
     }
     cell.lastUse=frame;
     rcCells(pc.data)[slot]=cell;
     uint cost=rcTraceCost(origin);
     uint rank=rcRank(valid,level,frame-cell.frame);
-    rcDemand()[slot]=(rank<<8)|cost;
+    rcDemand()[slot]=(bucket<<16)|(rank<<8)|cost;
     InterlockedAdd(control[8+rank],cost);
 }
 [shader("compute")]
 [numthreads(1,1,1)]
 void cs_budget() {
     uint* control=rcControl();
-    SampleBudget budget=allocateBudget(control+8,16,RC_MAX_UPDATES);
+    SampleBudget budget=allocateBudget(control+8,16,RC_COST_BUDGET);
     control[24]=*rcFreeCount(pc.data);
     control[4]=budget.cutoff;
     control[5]=budget.remaining;
+    SampleBudget cold=allocateBudget(control+32,16,min(RC_MAX_UPDATES,RC_PAGES));
+    control[28]=cold.cutoff;
+    control[29]=cold.remaining;
 }
 
 [shader("compute")]
@@ -136,19 +155,21 @@ void cs_compact(uint3 id:SV_DispatchThreadID) {
     uint request=rcDemand()[slot];
     if(request==0)return;
     rcDemand()[slot]=0;
-    uint rank=request>>8;
+    uint rank=(request>>8)&255u;
     uint cost=request&255u;
     bool full=cost==4u;
     if(rank==0) {
         // Reserve one coarse sphere per cold request before upgrading
-        // nearby ones. Bound even a complete camera cut by the ray budget.
-        uint ticket;
-        InterlockedAdd(control[26],1u,ticket);
-        if(ticket>=RC_MAX_UPDATES)return;
+        // nearby ones. A camera cut is bounded by the temporary atlas.
+        SampleBudget cold={control[28],control[29]};
+        uint bucket=request>>16;
+        uint order=0;
+        if(bucket==cold.cutoff)InterlockedAdd(control[26],1u,order);
+        if(!cold.admits(bucket,order))return;
         if(full) {
             uint extra;
             InterlockedAdd(control[27],3u,extra);
-            full=control[25]+extra+3u<=RC_MAX_UPDATES;
+            full=rcCanUpgrade(control[25],extra);
         }
     } else {
         SampleBudget budget={control[4],control[5]};
@@ -160,13 +181,13 @@ void cs_compact(uint3 id:SV_DispatchThreadID) {
         uint ticket;
         InterlockedAdd(control[7],1u,ticket);
         if(ticket>=control[24]) {
-            incrementCounter(pc.feedback,FB_RC_PAGE_STALL);
+            incrementCounter(pc.feedback,rcMetric(FB_RC_PAGE_STALL));
             return;
         }
         uint page=rcFree(pc.data)[control[24]-1u-ticket];
         InterlockedAdd(*rcFreeCount(pc.data),~0u);
         rcCells(pc.data)[slot].page=page;
-        incrementCounter(pc.feedback,FB_RC_OCCUPIED);
+        incrementCounter(pc.feedback,rcMetric(FB_RC_OCCUPIED));
     }
     uint prefix=WavePrefixSum(1u);
     uint count=WaveActiveSum(1u);
@@ -175,11 +196,12 @@ void cs_compact(uint3 id:SV_DispatchThreadID) {
     uint job=WaveReadLaneFirst(base)+prefix;
     rcDemand()[slot]=job+1u;
     rcQueue()[job]=slot|(full?RC_FULL_RATE:0);
-    incrementCounter(pc.feedback,FB_RC_TRACED);
-    if(rank==0)incrementCounter(pc.feedback,FB_RC_NEW);
+    incrementCounter(pc.feedback,rcMetric(FB_RC_TRACED));
+    if(rank==0)incrementCounter(pc.feedback,rcMetric(FB_RC_NEW));
 }
 
-// Scatter normalized three-band transfer into the eight **scheduled**
+#ifndef IRRADIANCE_FIELD
+// Scatter normalized three-band transfer into the eight scheduled
 // neighbors. Fixed-point sums are invariant to append order. The scale
 // includes a worst case in which every seed maps to the same world cell.
 [shader("compute")]
@@ -219,7 +241,8 @@ DiffuseSH rcDistribution(uint job) {
     sh.mixed=float3(asint(uint3(a[6],a[7],a[8])));
     return sh;
 }
-// Each hemisphere tile is either one 8x8 job or four 8x8 children.
+#endif
+// Each direction tile is either one 8x8 job or four 8x8 children.
 // No direction is measured twice, even when the cost cutoff changes.
 [shader("compute")]
 [numthreads(64,1,1)]
@@ -229,11 +252,16 @@ void cs_tiles(uint3 id:SV_DispatchThreadID) {
     uint request=rcQueue()[job];
     uint mask=0;
     if((request&RC_FULL_RATE)!=0) {
+#ifdef IRRADIANCE_FIELD
+        // Without screen probes every direction feeds the cosine integral.
+        mask=(1u<<RC_TILE_COUNT)-1u;
+#else
         DiffuseSH sh=rcDistribution(job);
         [unroll]for(uint parent=0;parent<RC_TILE_COUNT;parent++) {
             float3 d=equalAreaCenter(parent,RC_TILE_SIDE);
             if(sh.first.w>0 && diffuseDensity(sh,d)>0)mask|=1u<<parent;
         }
+#endif
     }
     rcQueue()[job]=(request&RC_JOB_MASK)|(mask<<24);
     uint dst;

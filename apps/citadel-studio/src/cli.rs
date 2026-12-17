@@ -15,7 +15,7 @@ pub(super) const HELP: &str =
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
   [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|hardware|screen]
-  [--direct mega|mega-full|clustered] [--light-samples 1|2|4] [--light-guide screen|world|off] [--gi gi12|ibl] [--denoise temporal|off|rr]
+  [--direct mega|mega-full|clustered] [--light-samples 1|2|4] [--light-guide screen|world|off] [--gi gi12|irradiance|ibl] [--denoise temporal|off|rr]
   [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|directional|off] [--reflection-cache shared|request|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--restir off|di|gi|reflection|all]      comma-separated independent reuse paths
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
@@ -274,8 +274,9 @@ impl Options {
                             opts.render.indirect = match value::<String>(&mut args, &flag)?.as_str()
                             {
                                 "gi12" => IndirectMode::Gi12,
+                                "irradiance" => IndirectMode::Irradiance,
                                 "ibl" => IndirectMode::Ibl,
-                                _ => bail!("--gi expects gi12|ibl"),
+                                _ => bail!("--gi expects gi12|irradiance|ibl"),
                             }
                         }
                         "--ray-wind" => {
@@ -751,6 +752,10 @@ mod tests {
             DirectMode::MegaFull
         );
         assert_eq!(defaults.indirect, IndirectMode::Gi12);
+        assert_eq!(
+            parse("--gi irradiance")?.render.indirect,
+            IndirectMode::Irradiance
+        );
         assert_eq!(
             parse("--rays hardware")?.render.rays,
             SecondaryRays::Hardware

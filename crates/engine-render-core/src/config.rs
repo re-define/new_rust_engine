@@ -94,6 +94,8 @@ pub enum LightGuideMode {
 pub enum IndirectMode {
     #[default]
     Gi12,
+    /// Hardware-traced world-space irradiance with per-probe visibility.
+    Irradiance,
     Ibl,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -274,6 +276,11 @@ impl RenderConfig {
         self.shadows_enabled() && self.options.local_shadows != LocalShadows::Off
     }
     pub(crate) fn ray_demand(&self, supported: bool, requested: RayDemand) -> Result<RayDemand> {
+        anyhow::ensure!(
+            self.options.indirect != IndirectMode::Irradiance
+                || (supported && self.options.rays != SecondaryRays::Screen),
+            "irradiance field GI needs hardware surface queries (use --gi gi12 for screen rays)"
+        );
         let primary = self.use_ray_scene(supported, requested.primary)?;
         let local = requested.local
             && self.local_shadows_enabled()
@@ -400,6 +407,23 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn irradiance_rejects_missing_hardware_instead_of_publishing_an_empty_volume() -> Result<()> {
+        let mut config = RenderConfig::default();
+        config.options.indirect = IndirectMode::Irradiance;
+        let surface = RayDemand {
+            surface: true,
+            ..RayDemand::default()
+        };
+        assert!(config.ray_demand(true, surface)?.surface);
+        assert!(config.ray_demand(false, surface).is_err());
+        config.options.rays = SecondaryRays::Screen;
+        assert!(config.ray_demand(true, surface).is_err());
+        config.options.indirect = IndirectMode::Gi12;
+        assert!(!config.ray_demand(true, surface)?.surface);
+        Ok(())
+    }
+
     #[test]
     fn ray_scene_requires_a_consumer_and_handles_missing_features() -> Result<()> {
         let mut config = RenderConfig::default();

@@ -85,6 +85,26 @@ pub enum Gi12 {
     Resolve,
 }
 
+pub(crate) fn diffuse_guide(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &mut RenderBlackboard,
+    buffers: &mut Vec<(engine_render_core::RdgBufferId, Buffer)>,
+) -> Result<u64> {
+    if !env.lighting.diffuse_hit_guide {
+        return Ok(0);
+    }
+    let t = &env.gpu_scene.targets;
+    let guide = env.compute_buffer(
+        rdg,
+        "DiffuseHitGuide",
+        u64::from(t.width) * u64::from(t.height) * 4,
+    )?;
+    buffers.push((guide.id, Buffer::ComputeStorageWrite));
+    bb.insert_custom(engine_render_core::DiffuseSignal(guide));
+    Ok(guide.address)
+}
+
 fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackboard) -> Result<()> {
     let t = &env.gpu_scene.targets;
     let tiles = t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING);
@@ -434,17 +454,7 @@ impl RenderSystem for Gi12 {
                     buffers.push((c.id, Read));
                 }
                 buffers.extend([(probes.id, Read), (scratch.id, Read)]);
-                pc.ray_lights = 0;
-                if env.lighting.diffuse_hit_guide {
-                    let guide = env.compute_buffer(
-                        rdg,
-                        "DiffuseHitGuide",
-                        u64::from(t.width) * u64::from(t.height) * 4,
-                    )?;
-                    pc.ray_lights = guide.address;
-                    buffers.push((guide.id, Write));
-                    bb.insert_custom(engine_render_core::DiffuseSignal(guide));
-                }
+                pc.ray_lights = diffuse_guide(env, rdg, bb, &mut buffers)?;
                 if let Some(f) = filter {
                     f.pixels.declare(rdg, &mut buffers);
                     pc.history_src = f.pixels.previous_address();

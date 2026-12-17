@@ -1,5 +1,6 @@
-//! Far-field directional lighting, requested by either kind of screen probe.
-//! A rolling world-aligned directory avoids hashing the regular volume.
+//! Shared world-probe scheduler. Each instantiation owns a distinct GPU
+//! directory, history, scratch space and budget. A reflection can request
+//! the directional volume while the diffuse provider runs an irradiance field.
 use crate::{ScreenBrdf, ScreenProbeSeeds, dispatch::dispatch_64};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -7,38 +8,62 @@ use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DirectionalCache, DispatchSize,
     DispatchSize::Groups,
-    GpuSystemGraph, LightingCacheFrame, RdgBufferUsage as Buffer, RdgImageAccess as Image,
-    RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
+    GpuSystemGraph, IndirectMode, LightingCacheFrame, RdgBufferUsage as Buffer,
+    RdgImageAccess as Image, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
     layout::draw_flags::{
-        PROBE_SPACING, RC_BASE_RES, RC_BUDGET, RC_LEVELS, RC_MAX_UPDATES, RC_PAGES, RC_RES,
-        RC_SIDE, RC_TILE, RC_TTL,
+        FIELD_IRR_RES, FIELD_LEVELS, FIELD_MARK_STRIDE, FIELD_RES, FIELD_SIDE, PROBE_SPACING,
+        RC_BASE_RES, RC_BUDGET, RC_CONTROL_WORDS, RC_COST_BUDGET, RC_LEVELS, RC_MAX_UPDATES,
+        RC_PAGES, RC_RES, RC_SIDE, RC_TILE,
     },
 };
 
-const CELLS: u32 = RC_SIDE * RC_SIDE * RC_SIDE * RC_LEVELS;
-const BASE: u64 = (RC_BASE_RES * RC_BASE_RES) as u64;
-const FINE: u64 = (RC_RES * RC_RES) as u64;
+#[derive(Clone, Copy)]
+struct Volume {
+    cells: u32,
+    rays: u64,
+    page: u64,
+    prefix: [&'static str; 5],
+}
+
+const DIRECTIONAL: Volume = Volume {
+    cells: RC_SIDE * RC_SIDE * RC_SIDE * RC_LEVELS,
+    rays: (RC_RES * RC_RES) as u64,
+    page: lighting_stride::RC_PAGE,
+    prefix: [
+        "DirectionalRadiance",
+        "DirectionalQueue",
+        "RadianceTraceTiles",
+        "RadianceScratch",
+        "InitializeDirectionalRadiance",
+    ],
+};
+const FIELD: Volume = Volume {
+    cells: FIELD_SIDE * FIELD_SIDE * FIELD_SIDE * FIELD_LEVELS,
+    rays: (FIELD_RES * FIELD_RES) as u64,
+    page: lighting_stride::FIELD_PAGE,
+    prefix: [
+        "IrradianceVolume",
+        "IrradianceQueue",
+        "IrradianceTraceTiles",
+        "IrradianceScratch",
+        "InitializeIrradianceVolume",
+    ],
+};
 const _: () = assert!(
-    RC_SIDE >= 8
-        && RC_LEVELS < 16
-        && BASE == 256
-        && FINE == 4 * BASE
+    RC_BASE_RES == 2 * RC_TILE
         && RC_RES == 4 * RC_TILE
-        && RC_MAX_UPDATES == 4 * RC_BUDGET
-        && RC_MAX_UPDATES * (RC_TTL + 1) <= RC_PAGES
-        && RC_PAGES <= CELLS
-        && CELLS < (1 << 24)
+        && FIELD_RES == 2 * RC_TILE
+        && FIELD_IRR_RES <= RC_TILE
+        && RC_COST_BUDGET == 4 * RC_BUDGET
+        && RC_MAX_UPDATES >= RC_COST_BUDGET
+        && RC_MAX_UPDATES * (RC_RES / RC_TILE) * (RC_RES / RC_TILE) <= 65535
+        && RC_MAX_UPDATES * 10 <= DIRECTIONAL.cells
+        && RC_MAX_UPDATES * 10 <= FIELD.cells
+        && DIRECTIONAL.cells < (1 << 24)
+        && FIELD.cells < (1 << 24)
+        && RC_PAGES <= DIRECTIONAL.cells
+        && RC_PAGES <= FIELD.cells
 );
-// A cell contains an independent ready handle. Each physical page has
-// a free-list entry, a resolution mask and a single dense direction map.
-const PAGE_BYTES: u64 = 4 + lighting_stride::RC_PAGE;
-const BYTES: u64 =
-    32 + CELLS as u64 * (4 + lighting_stride::RC_CELL) + RC_PAGES as u64 * PAGE_BYTES;
-// Only scheduled jobs need a direction distribution and scratch space.
-const UPDATES: u64 = RC_MAX_UPDATES as u64;
-const QUEUE_BYTES: u64 = (32 + CELLS as u64) * 4 + UPDATES * (4 + lighting_stride::PROBE_SH);
-const TILE_BYTES: u64 = 16 + UPDATES * FINE / (RC_TILE * RC_TILE) as u64 * 4;
-const SCRATCH_BYTES: u64 = 2 * UPDATES * FINE * lighting_stride::RC_RAY;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -65,30 +90,102 @@ struct Push {
 const _: () = assert!(size_of::<Push>() == 128);
 
 #[derive(Clone, Copy)]
-struct Resources {
+struct Resources<const IRRADIANCE: bool> {
     data: ComputeBuffer,
     work: ComputeBuffer,
     tiles: ComputeBuffer,
     scratch: ComputeBuffer,
 }
 
+pub type RadianceCache = ProbeUpdate<false>;
+pub type IrradianceCache = ProbeUpdate<true>;
+
 #[derive(Clone, Copy)]
-pub enum RadianceCache {
+pub enum ProbeUpdate<const IRRADIANCE: bool> {
     Begin,
     Mark,
     Rank,
     Budget,
     Compact,
-    Scatter,
+    Guide,
     Tiles,
     Trace,
     Filter,
     Publish,
 }
 
-impl RenderSystem for RadianceCache {
+impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
+    const VOLUME: Volume = if IRRADIANCE { FIELD } else { DIRECTIONAL };
+    fn allocate(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<Self> {
+        let Volume {
+            cells,
+            rays,
+            page,
+            prefix: [atlas, queue, trace, temp, init],
+        } = Self::VOLUME;
+        // The directory and each physical page have a separate ready/free
+        // handle. Only scheduled probes get temporary SH and ray storage.
+        let updates = u64::from(RC_MAX_UPDATES);
+        let bytes = 32
+            + u64::from(cells) * (4 + lighting_stride::RC_CELL)
+            + u64::from(RC_PAGES) * (4 + page);
+        let queue_bytes = (u64::from(RC_CONTROL_WORDS) + u64::from(cells)) * 4
+            + updates * (4 + lighting_stride::PROBE_SH);
+        let tile_bytes = 16 + updates * rays / u64::from(RC_TILE * RC_TILE) * 4;
+        let scratch_bytes = 2 * updates * rays * lighting_stride::RC_RAY;
+        let data = env.compute_buffer(rdg, atlas, bytes)?;
+        if data.fresh {
+            data.clear(rdg, init);
+        }
+        Ok(Self {
+            data,
+            work: env.compute_queue(rdg, queue, queue_bytes)?,
+            tiles: env.compute_queue(rdg, trace, tile_bytes)?,
+            scratch: env.compute_buffer(rdg, temp, scratch_bytes)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FieldAtlas {
+    pub data: ComputeBuffer,
+    pub jobs: ComputeBuffer,
+}
+
+impl FieldAtlas {
+    // Integration reads radiance rays and writes the irradiance map.
+    // Occlusion reads depth and writes moments and validity. Both address
+    // the same per-page allocation, so declare each read/write explicitly.
+    pub fn finish(self, env: &RenderContext, rdg: &mut GpuSystemGraph, occlusion: bool) {
+        use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
+        let feedback = &env.frame_buffers().feedback_buf;
+        let mut buffers = vec![(self.data.id, Both), (self.jobs.id, Read)];
+        let pipes = &env.gpu_scene.pipelines;
+        let (name, kernel) = if occlusion {
+            buffers.push((rdg.track_buffer(feedback.handle), Both));
+            ("IrradianceOcclusion", pipes.field_occlusion)
+        } else {
+            ("IrradianceIntegrate", pipes.field_integrate)
+        };
+        let pc = Push {
+            work: self.jobs.address,
+            data: self.data.address,
+            feedback: feedback.device_address,
+            ..Push::zeroed()
+        };
+        let cmd = DispatchSize::indirect(self.jobs.id).command(kernel, &pc, false);
+        rdg.add_system(name, RdgQueue::Graphics, Vec::new(), buffers, cmd, false);
+    }
+}
+
+impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.lighting.directional && env.gpu_scene.rays.surface() != 0
+        let requested = if IRRADIANCE {
+            env.config.options.indirect == IndirectMode::Irradiance
+        } else {
+            env.lighting.directional
+        };
+        requested && env.gpu_scene.rays.surface() != 0
     }
 
     fn record(
@@ -101,34 +198,22 @@ impl RenderSystem for RadianceCache {
             ComputeStorageRead as Read, ComputeStorageReadWrite as Both,
             ComputeStorageWrite as Write,
         };
-        use RadianceCache::*;
+        use ProbeUpdate::*;
         let Resources {
             data,
             work,
             tiles,
             scratch,
         } = if matches!(self, Begin) {
-            let data = env.compute_buffer(rdg, "DirectionalRadiance", BYTES)?;
-            let work = env.compute_queue(rdg, "DirectionalQueue", QUEUE_BYTES)?;
-            let tiles = env.compute_queue(rdg, "RadianceTraceTiles", TILE_BYTES)?;
-            let scratch = env.compute_buffer(rdg, "RadianceScratch", SCRATCH_BYTES)?;
-            if data.fresh {
-                data.clear(rdg, "InitializeDirectionalRadiance");
-            }
-            let resources = Resources {
-                data,
-                work,
-                tiles,
-                scratch,
-            };
+            let resources = Resources::<IRRADIANCE>::allocate(env, rdg)?;
             bb.insert_custom(resources);
             resources
         } else {
-            *bb.get_custom::<Resources>()
-                .context("directional cache preparation")?
+            *bb.get_custom::<Resources<IRRADIANCE>>()
+                .context("probe volume preparation")?
         };
-        let seeds = bb.get_custom::<ScreenProbeSeeds>();
-        let brdf = bb.get_custom::<ScreenBrdf>();
+        let seeds = bb.get_custom::<ScreenProbeSeeds>().filter(|_| !IRRADIANCE);
+        let brdf = bb.get_custom::<ScreenBrdf>().filter(|_| !IRRADIANCE);
         let world = bb.get_custom::<LightingCacheFrame>().map(|f| f.cache);
         let scene = &env.gpu_scene;
         let f = env.frame_buffers();
@@ -136,8 +221,13 @@ impl RenderSystem for RadianceCache {
         let pipes = &scene.pipelines;
         // An independent consumer can request the volume without running a
         // diffuse gather. Sample visible receivers directly in that case.
+        let spacing = if IRRADIANCE {
+            FIELD_MARK_STRIDE
+        } else {
+            PROBE_SPACING
+        };
         let count = seeds.map_or_else(
-            || t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING),
+            || t.width.div_ceil(spacing) * t.height.div_ceil(spacing),
             |s| s.count,
         );
         let mut pc = Push {
@@ -164,24 +254,31 @@ impl RenderSystem for RadianceCache {
         let access = match self {
             Begin => Write,
             Trace | Filter | Publish => Read,
+            Guide if IRRADIANCE => Read,
             _ => Both,
         };
         let mut buffers = vec![(work.id, access)];
-        if matches!(self, Begin | Rank | Compact | Publish) {
+        let relocates = IRRADIANCE && matches!(self, Guide);
+        if relocates || matches!(self, Begin | Rank | Compact | Publish) {
             buffers.push((data.id, Both));
         } else if matches!(self, Budget | Trace | Filter) {
             buffers.push((data.id, Read));
         }
-        if matches!(self, Rank | Compact | Trace) {
+        if relocates || matches!(self, Rank | Compact | Trace) {
             buffers.push((rdg.track_buffer(f.feedback_buf.handle), Both));
         }
-        let slots = Groups([CELLS.div_ceil(128), 1, 1]);
+        let slots = Groups([Resources::<IRRADIANCE>::VOLUME.cells.div_ceil(128), 1, 1]);
+        let probes = DispatchSize::indirect(work.id);
         let (name, pipeline, size) = match self {
             Begin => {
                 buffers.push((tiles.id, Write));
-                ("RadianceBegin", pipes.rc_begin, slots)
+                if IRRADIANCE {
+                    ("IrradianceBegin", pipes.field_begin, slots)
+                } else {
+                    ("RadianceBegin", pipes.rc_begin, slots)
+                }
             }
-            Mark | Scatter => {
+            Mark | Guide => {
                 if let Some(s) = seeds {
                     buffers.push((s.samples.id, Read));
                 } else {
@@ -189,28 +286,39 @@ impl RenderSystem for RadianceCache {
                     images.push(Image::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead));
                 }
                 let size = Groups(dispatch_64(count));
-                if matches!(self, Scatter) {
+                if relocates {
+                    ("IrradianceRelocate", pipes.field_relocate, probes)
+                } else if matches!(self, Guide) {
                     if let Some(b) = brdf {
                         buffers.push((b.0.id, Read));
                     }
                     ("RadianceScatterBrdf", pipes.rc_scatter, size)
+                } else if IRRADIANCE {
+                    ("IrradianceMark", pipes.field_mark, size)
                 } else {
                     ("RadianceMark", pipes.rc_mark, size)
                 }
             }
             Rank => {
                 buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
-                ("RadianceRank", pipes.rc_rank, slots)
+                if IRRADIANCE {
+                    ("IrradianceRank", pipes.field_rank, slots)
+                } else {
+                    ("RadianceRank", pipes.rc_rank, slots)
+                }
             }
+            Budget if IRRADIANCE => ("IrradianceBudget", pipes.field_budget, Groups([1; 3])),
             Budget => ("RadianceBudget", pipes.rc_budget, Groups([1; 3])),
+            Compact if IRRADIANCE => ("IrradianceCompact", pipes.field_compact, slots),
             Compact => ("RadianceCompact", pipes.rc_compact, slots),
             Tiles => {
                 buffers.push((tiles.id, Both));
-                (
-                    "RadianceBuildTiles",
-                    pipes.rc_tiles,
-                    Groups(dispatch_64(RC_MAX_UPDATES)),
-                )
+                let size = Groups(dispatch_64(RC_MAX_UPDATES));
+                if IRRADIANCE {
+                    ("IrradianceBuildTiles", pipes.field_tiles, size)
+                } else {
+                    ("RadianceBuildTiles", pipes.rc_tiles, size)
+                }
             }
             Trace => {
                 buffers.push((tiles.id, Read));
@@ -227,30 +335,32 @@ impl RenderSystem for RadianceCache {
                 if let Some(c) = world {
                     buffers.push((c.id, Read));
                 }
-                (
-                    "RadianceTrace",
-                    pipes.rc_trace,
-                    DispatchSize::indirect(tiles.id),
-                )
+                let size = DispatchSize::indirect(tiles.id);
+                if IRRADIANCE {
+                    ("IrradianceTrace", pipes.field_trace, size)
+                } else {
+                    ("RadianceTrace", pipes.rc_trace, size)
+                }
             }
             Filter => {
                 buffers.push((scratch.id, Both));
                 buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
-                (
-                    "RadianceFilter",
-                    pipes.rc_filter,
-                    DispatchSize::indirect(work.id),
-                )
+                if IRRADIANCE {
+                    ("IrradianceFilter", pipes.field_filter, probes)
+                } else {
+                    ("RadianceFilter", pipes.rc_filter, probes)
+                }
             }
             Publish => {
                 buffers.push((scratch.id, Read));
                 rdg.mark_external_buffer_output(data.id);
-                bb.insert_custom(DirectionalCache(data));
-                (
-                    "RadiancePublish",
-                    pipes.rc_publish,
-                    DispatchSize::indirect(work.id),
-                )
+                if IRRADIANCE {
+                    bb.insert_custom(FieldAtlas { data, jobs: work });
+                    ("IrradiancePublish", pipes.field_publish, probes)
+                } else {
+                    bb.insert_custom(DirectionalCache(data));
+                    ("RadiancePublish", pipes.rc_publish, probes)
+                }
             }
         };
         let cmd = size.command(pipeline, &pc, matches!(self, Trace));

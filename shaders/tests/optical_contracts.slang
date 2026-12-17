@@ -15,6 +15,7 @@ import common;
 
 #include "probe_support.slang"
 #include "sampling/validation.slang"
+#include "sampling/irradiance.slang"
 #include "probe_directions.slang"
 #include "sampling/distribution.slang"
 #include "sampling/budget.slang"
@@ -363,7 +364,8 @@ void main(uint3 thread:SV_DispatchThreadID) {
         }
     }
     r[111]=subdivisions && sizeof(RcPage)==STRIDE_RC_PAGE;
-    r[112]=!rcCurrent(1,2) && rcCurrent(51,51) && rcCurrent(51,51-RC_TTL) && !rcCurrent(51,50-RC_TTL);
+    r[112]=!rcKeepUnused(1,2,false) && rcKeepUnused(51,51,true) && !rcKeepUnused(51,50,true)
+        && rcKeepUnused(51,52-RC_KEEP,false) && !rcKeepUnused(51,51-RC_KEEP,false);
     r[113]=all(rcWrap(int3(-49,0,-1))==uint3(47,0,47)) &&
            rcIndex(int3(-49,2,0),0)==rcIndex(int3(-1,2,0),0);
     float avgFlux=0;
@@ -501,5 +503,27 @@ void main(uint3 thread:SV_DispatchThreadID) {
             dot(rcDirection(0,ray),rcLayout.baseDirection(rcLayout.parent(ray)))>0.99999;
     }
     r[153]=layoutOk;
-    samplingContracts(r+154);
+    // Field-space occlusion, validity, normalization and seam contracts.
+    float2 opaque=float2(0.5,0.25);
+    r[154]=fieldVisibility(opaque,0.5)==1 && fieldVisibility(opaque,0.6)==0.05;
+    r[155]=abs(fieldVisibility(float2(0.5,0.5),1)-0.125)<1.e-5;
+    r[156]=fieldWeight(1,1,1)>fieldWeight(0,1,1) &&
+        fieldWeight(0,1,1)>fieldWeight(-1,1,1) && fieldWeight(1,0.05,1)<0.01;
+    r[157]=fieldValid(25,256,0.02) && !fieldValid(26,256,1.0) && !fieldValid(0,256,0.01);
+    r[158]=fieldKernel(0)==1 && fieldKernel(1)>fieldKernel(2) && fieldKernel(2)>0;
+    ProbeClipmap field={FIELD_SIDE,FIELD_LEVELS,16};
+    RcRegion field0,field1;
+    r[159]=probeRegion(field,cam,p,0.5,field0) && probeRegion(field,next,p-float3(0.5,0,0),0.5,field1)
+        && all(field0.cell==field1.cell) && distance(field0.fraction,field1.fraction)<1.e-4
+        && field.step(0)==1.5625 && field.step(5)==50.0;
+    bool fieldSeams=true;
+    [loop]for(int x=-1;x<=int(FIELD_IRR_RES);x++)
+        fieldSeams=fieldSeams && equalAreaNeighbor(int2(x,-1),FIELD_IRR_RES)<FIELD_IRR_RES*FIELD_IRR_RES &&
+            equalAreaNeighbor(int2(x,FIELD_IRR_RES),FIELD_IRR_RES)<FIELD_IRR_RES*FIELD_IRR_RES;
+    r[160]=fieldSeams;
+    r[161]=rcCanUpgrade(RC_COST_BUDGET-3,0) && !rcCanUpgrade(RC_COST_BUDGET-2,0)
+        && !rcCanUpgrade(1,RC_COST_BUDGET-3) && RC_MAX_UPDATES>=RC_COST_BUDGET;
+    r[162]=rcColdBucket(4096)<rcColdBucket(7) && rcColdBucket(7)<rcColdBucket(1)
+        && rcColdBucket(0xffffffffu)==0 && rcColdBucket(0)==15;
+    samplingContracts(r+163);
 }

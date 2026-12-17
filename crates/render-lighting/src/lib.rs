@@ -10,6 +10,7 @@ mod gi;
 mod light_grid;
 mod light_guide;
 pub use light_grid::LightGrid;
+mod irradiance;
 mod radiance;
 mod world_grid;
 use anyhow::Result;
@@ -23,8 +24,9 @@ pub use cache::LightingCache;
 pub use direct::{DirectLighting, FilterLightVisibility, LightProposals, ResampleLocalLights};
 pub use engine_render_core::ScreenProbeSeeds;
 pub use gi::{Gi12, ProbeRayPhases, ProbeRayQueue, ResampleProbeRays, ScreenBrdf};
+pub use irradiance::IrradianceField;
 pub use light_guide::{LightGuide, WorldVisibility};
-pub use radiance::RadianceCache;
+pub use radiance::{IrradianceCache, RadianceCache};
 pub use world_grid::{WorldLightGrid, WorldOccluders};
 
 #[derive(Clone, Copy, Pod, Zeroable)]

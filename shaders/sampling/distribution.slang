@@ -3,6 +3,11 @@
 #include "sequence.slang"
 float lightLuma(float3 v) { return dot(v,float3(0.2126,0.7152,0.0722)); }
 
+float varianceGI(float4 signal) {
+    float l=lightLuma(signal.rgb);
+    return max(0,signal.w-l*l);
+}
+
 // A density need not integrate to one. Keep its measure and normalizer
 // together until a probability is required by a sampler or MIS.
 struct Distribution {

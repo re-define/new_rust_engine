@@ -1,7 +1,7 @@
 import common;
 #include "sampling/sequence.slang"
 #include "world_lights.slang"
-#include "radiance_cache.slang"
+#include "probe_volume.slang"
 #include "radiance_push.slang"
 
 // While this pass runs the atlas is read-only. A scheduled neighbor
@@ -17,15 +17,15 @@ int3 axisOffset(uint i) {
     offset[i/2]=(i&1u)!=0?1:-1;
     return offset;
 }
-FilterNeighbor loadNeighbor(int3 cell,uint level,uint i) {
+FilterNeighbor loadNeighbor(RcCell cell,uint level,uint i) {
     FilterNeighbor n=(FilterNeighbor)0;
     int3 offset=axisOffset(i);
-    int3 coord=cell+offset;
+    int3 coord=cell.cell+offset;
     uint slot=rcIndex(coord,level);
     uint pending=rcDemand()[slot];
     uint page=rcReady(pc.data)[slot];
     if((page|pending)==0 || any(rcCells(pc.data)[slot].cell!=coord))return n;
-    n.delta=float3(offset)*rcStep(level);
+    n.delta=float3(offset)*rcStep(level)+rcOffset(pc.data,rcCells(pc.data)[slot].page)-rcOffset(pc.data,cell.page);
     if(pending!=0) {
         n.rays=uint64_t(rcRaw(pending-1u));
         n.refined=rcJobMask(pending-1u);
@@ -50,10 +50,10 @@ float neighborWeight(float3 d,float3 toHit) {
 RcRay filterDirection(GpuCamera cam,RcCell cell,uint level,uint job,uint ray) {
     RcRay* raw=rcRaw(job);
     RcRay current=raw[ray];
-    if(current.depthKey==0 || current.depthKey==65535u)return current;
+    if(current.depthKey==0 || current.depthKey==65535u || rcBack(current))return current;
     float3 d=rcDirection(rcJobMask(job),ray);
     float3 hit=d*rcDepth(current);
-    float3 center=rcLocation(cam,cell.cell,level);
+    float3 center=rcLocation(cam,cell.cell,level)+rcOffset(pc.data,cell.page);
     float3 sum=unpackRadiance(current.bounce);
     float3 sky=unpackRadiance(current.sky);
     float total=1;
@@ -65,7 +65,7 @@ RcRay filterDirection(GpuCamera cam,RcCell cell,uint level,uint job,uint ray) {
         float3 toHit=hit-n.delta;
         uint otherRay=rcLayout.directionIndex(toHit);
         RcRay other=rays[otherRay];
-        if(other.depthKey==0 || other.depthKey==65535u)continue;
+        if(other.depthKey==0 || other.depthKey==65535u || rcBack(other))continue;
         float3 nd=rcDirection(n.refined,otherRay);
         float3 predicted=n.delta+nd*rcDepth(other);
         float w=neighborWeight(d,predicted);
@@ -79,7 +79,7 @@ RcRay filterDirection(GpuCamera cam,RcCell cell,uint level,uint job,uint ray) {
     sky/=total;
     if(cell.updates!=0) {
         RcRay old=rcPage(pc.data,cell.page)->rays[ray];
-        if(old.depthKey!=0 && old.depthKey!=65535u &&
+        if(old.depthKey!=0 && old.depthKey!=65535u && !rcBack(old) &&
            (old.depthKey>>16)==(current.depthKey>>16) &&
            abs(rcDepth(old)-rcDepth(current))<0.12*rcStep(level)) {
             sum=lerp(unpackRadiance(old.bounce),sum,0.25);
@@ -98,7 +98,7 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint level=slot/RC_CELLS;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     RcCell cell=rcCells(pc.data)[slot];
-    if(lane<6)neighbors[lane]=loadNeighbor(cell.cell,level,lane);
+    if(lane<6)neighbors[lane]=loadNeighbor(cell,level,lane);
     GroupMemoryBarrierWithGroupSync();
     [loop]for(uint ray=lane;ray<RC_RAYS;ray+=128)
         rcFiltered(job)[ray]=filterDirection(cam,cell,level,job,ray);
