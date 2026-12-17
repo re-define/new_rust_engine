@@ -74,8 +74,8 @@ cargo test --release --locked -p citadel-studio afterlight_ -- --ignored --nocap
 
 三个场景测试能把问题分开。
 
-- [树冠与高空覆盖](../../apps/citadel-studio/src/capture/tests.rs#L676) 检查登高时能否增加远处树木的渲染覆盖，同时控制模拟范围。
-- [街灯卸载与重建](../../apps/citadel-studio/src/capture/tests.rs#L943) 检查打包街区离开并返回后，局部灯具能否正确退役和重建。
+- [树冠与高空覆盖](../../apps/citadel-studio/src/capture/tests.rs#L693) 检查登高时能否增加远处树木的渲染覆盖，同时控制模拟范围。
+- [街灯卸载与重建](../../apps/citadel-studio/src/capture/tests.rs#L960) 检查打包街区离开并返回后，局部灯具能否正确退役和重建。
 - [派送动作](../../apps/citadel-studio/src/capture/tests/dispatch.rs#L8) 检查行走、折返、支撑、脚踝轨迹和足锁漂移。脚底稳定而外壳不同步时，优先检查部件挂接和姿态来源。
 
 只修改拓扑缓存或动画循环时，可先跑不需要完整场景的测试。
