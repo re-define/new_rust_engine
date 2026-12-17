@@ -75,8 +75,7 @@ fn temporal_neighbors(frame: usize) -> Vec<(usize, i32)> {
         .collect()
 }
 
-pub fn bake() -> Vec<u8> {
-    let mut rng = 0x0258_b63b;
+fn mask(mut rng: u32) -> Vec<Point> {
     let mut points = vec![[0u8; 2]; PIXELS * FRAMES];
     for p in 0..PIXELS {
         let scramble = random(&mut rng);
@@ -122,13 +121,27 @@ pub fn bake() -> Vec<u8> {
             points.swap(i, j);
         }
     }
-    // Pack complete frames in row-major order for coherent texture reads.
-    let mut bytes = Vec::with_capacity(2 * NOISE_ATLAS_SIDE.pow(2) as usize);
-    for strip in points.chunks_exact(ROW * PIXELS) {
+    points
+}
+
+// RG is the vector sequence. BA is an independent scalar sequence with
+// jitter inside each rank. Keeping the streams separate avoids correlating
+// emitter choice with the position selected on that emitter.
+pub fn bake() -> Vec<u8> {
+    let (vector, scalar) = std::thread::scope(|scope| {
+        let v = scope.spawn(|| mask(0x0258_b63b));
+        let scalar = mask(0xc4ae_6d23);
+        (v.join().expect("vector mask"), scalar)
+    });
+    let mut bytes = Vec::with_capacity(4 * NOISE_ATLAS_SIDE.pow(2) as usize);
+    let mut jitter = 0x6574_5491;
+    for strip in 0..ROW {
         for row in 0..SIDE {
-            for frame in strip.chunks_exact(PIXELS) {
-                for uv in &frame[row * SIDE..(row + 1) * SIDE] {
-                    bytes.extend_from_slice(uv);
+            for col in 0..ROW {
+                let start = (strip * ROW + col) * PIXELS + row * SIDE;
+                for i in start..start + SIDE {
+                    let [u, v] = vector[i];
+                    bytes.extend_from_slice(&[u, v, scalar[i][0], random(&mut jitter) as u8]);
                 }
             }
         }

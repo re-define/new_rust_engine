@@ -1,7 +1,7 @@
 ProbeHistory probeHistory(GpuCamera cam,Probe p,uint2 grid) {
     ProbeHistory h=(ProbeHistory)0;
     h.lights=historyLighting(cam,p.position.xyz);
-    if(pc.history!=2 || pc.historySrc==0)return h;
+    if(pc.historySrc==0)return h;
     if(!validSignal(cam,(uint*)pc.historySrc,traceMode(cam)))return h;
     uint2 size=cam.screen_and_counts.xy;
     uint2 px=seedPixel(p,size.x);

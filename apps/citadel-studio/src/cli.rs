@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use engine_render_core::{
-    CloudMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightGuideMode, LightSamples,
-    LocalShadows, ParticleMode, PcgMode, RadianceMode, ReflectionCache, RenderOptions,
-    SecondaryRays, ShadowMode, SurfaceMode,
+    CloudMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightSamples, LocalShadows,
+    ParticleMode, PcgMode, RadianceMode, ReflectionCache, RenderOptions, SecondaryRays, ShadowMode,
+    SurfaceMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -15,9 +15,9 @@ pub(super) const HELP: &str =
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
   [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|hardware|screen]
-  [--direct mega|mega-full|clustered] [--light-samples 1|2|4] [--light-guide screen|world|off] [--gi gi12|irradiance|ibl] [--denoise temporal|off|rr]
+  [--direct mega|mega-full|clustered] [--light-samples 1|2|4] [--gi gi12|irradiance|ibl] [--denoise temporal|off|rr]
   [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|directional|off] [--reflection-cache shared|request|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
-  [--restir off|di|gi|reflection|all]      comma-separated independent reuse paths
+  [--reflection-resampling on|off]        experimental specular path reuse
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -226,41 +226,13 @@ impl Options {
                                 _ => bail!("--light-samples expects 1|2|4"),
                             }
                         }
-                        "--light-guide" => {
-                            opts.render.light_guide =
+                        "--reflection-resampling" => {
+                            opts.render.reflection_resampling =
                                 match value::<String>(&mut args, &flag)?.as_str() {
-                                    "screen" => LightGuideMode::Screen,
-                                    "world" => LightGuideMode::World,
-                                    "off" => LightGuideMode::Off,
-                                    _ => bail!("--light-guide expects screen|world|off"),
-                                }
-                        }
-                        "--restir" => {
-                            let channels = value::<String>(&mut args, &flag)?;
-                            let mut mode = engine_render_core::ResamplingOptions::default();
-                            match channels.as_str() {
-                                "off" => {}
-                                "all" => {
-                                    mode = engine_render_core::ResamplingOptions {
-                                        direct: true,
-                                        indirect: true,
-                                        reflection: true,
-                                    }
-                                }
-                                _ => {
-                                    for channel in channels.split(',') {
-                                        match channel {
-                                            "di" => mode.direct = true,
-                                            "gi" => mode.indirect = true,
-                                            "reflection" => mode.reflection = true,
-                                            _ => bail!(
-                                                "--restir expects off, all, or a list of di,gi,reflection"
-                                            ),
-                                        }
-                                    }
-                                }
-                            }
-                            opts.render.restir = mode;
+                                    "on" => true,
+                                    "off" => false,
+                                    _ => bail!("--reflection-resampling expects on|off"),
+                                };
                         }
                         "--direct" => {
                             opts.render.direct = match value::<String>(&mut args, &flag)?.as_str() {
@@ -730,19 +702,31 @@ mod tests {
     }
 
     #[test]
-    fn importance_reuse_is_opt_in_per_signal() -> Result<()> {
-        let default = parse("")?.render;
-        assert_eq!(default.restir, Default::default());
-        let pair = parse("--restir di,reflection")?.render;
-        assert!(pair.restir.direct && pair.restir.reflection && !pair.restir.indirect);
-        assert_eq!(pair.denoise, default.denoise);
+    fn lighting_reuse_belongs_to_each_provider() -> Result<()> {
+        let defaults = parse("")?.render;
+        assert!(!defaults.reflection_resampling);
+        let specular = parse("--reflection-resampling on")?.render;
+        assert!(specular.reflection_resampling);
         assert_eq!(
-            parse("--restir all")?.render.restir,
-            parse("--restir di,gi,reflection")?.render.restir
+            specular,
+            RenderOptions {
+                reflection_resampling: true,
+                ..defaults
+            }
         );
-        assert!(parse("--restir gi,bogus").is_err());
+        assert_eq!(parse("--reflection-resampling off")?.render, defaults);
+        for removed in [
+            "--restir di",
+            "--restir gi",
+            "--restir all",
+            "--light-guide off",
+            "--reflection-resampling gi",
+        ] {
+            assert!(parse(removed).is_err(), "{removed}");
+        }
         Ok(())
     }
+
     #[test]
     fn selects_backends_independently() -> Result<()> {
         let defaults = parse("")?.render;
@@ -775,16 +759,6 @@ mod tests {
             LightSamples::Two
         );
         assert!(parse("--light-samples 3").is_err());
-        assert_eq!(defaults.light_guide, LightGuideMode::Screen);
-        assert_eq!(
-            parse("--light-guide world")?.render.light_guide,
-            LightGuideMode::World
-        );
-        assert_eq!(
-            parse("--light-guide off")?.render.light_guide,
-            LightGuideMode::Off
-        );
-        assert!(parse("--light-guide hidden").is_err());
         assert_eq!(
             parse("--radiance-cache world")?.render.radiance_cache,
             RadianceMode::World

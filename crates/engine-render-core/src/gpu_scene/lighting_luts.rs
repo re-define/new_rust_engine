@@ -48,7 +48,7 @@ impl StagedLuts {
             (
                 "SpatiotemporalBlueNoise",
                 crate::layout::NOISE_ATLAS_SIDE,
-                vk::Format::R8G8_UNORM,
+                vk::Format::R8G8B8A8_UNORM,
                 BLUE_NOISE.as_slice(),
             ),
         ];

@@ -67,7 +67,7 @@ impl RenderSystem for Reflections {
         let targets = &scene.targets;
         let frame = env.frame_buffers();
         let (w, h) = (targets.width, targets.height);
-        let paths = if matches!(self, Self::Trace) && env.config.options.restir.reflection {
+        let paths = if matches!(self, Self::Trace) && env.config.options.reflection_resampling {
             Some(env.sparse_history(
                 rdg,
                 engine_render_core::HistorySignal::Reflection,

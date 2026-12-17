@@ -18,7 +18,7 @@ import common;
 struct GiPush {
     uint64_t camera, vis, tlas, probes, scratch, cache, work, rayLights, directional, historySrc, historyDst, bindings;
     uint64_t exitance;
-    uint indirect, gbuf, noise, history, motion, phase;
+    uint indirect, gbuf, noise, _pad, motion, phase;
 };
 [[vk::push_constant]] ConstantBuffer<GiPush> pc;
 
@@ -28,11 +28,11 @@ struct GiPush {
 #include "gi_placement.slang"
 
 uint traceMode(GpuCamera cam) {
-    return (pc.history==0?8u:0u) ^ (pc.tlas!=0?1u:0u) ^ (pc.cache!=0?2u:0u) ^ (pc.directional!=0?4u:0u) ^ mixBits(cam.surfaceEpoch);
+    return (pc.tlas!=0?1u:0u) ^ (pc.cache!=0?2u:0u) ^ (pc.directional!=0?4u:0u) ^ mixBits(cam.surfaceEpoch);
 }
 #include "sampling/validation.slang"
 bool historyValid(GpuCamera cam) {
-    return pc.history==2 && validPixels(cam,pc.historySrc,traceMode(cam));
+    return pc.historySrc!=0 && validPixels(cam,pc.historySrc,traceMode(cam));
 }
 
 

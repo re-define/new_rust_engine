@@ -67,8 +67,8 @@ void samplingContracts(uint* test) {
     test[14]=cap.admits(1,42) && cap.admits(2,6) && !cap.admits(2,7) && !cap.admits(3,0);
     test[15]=all(sobolBits(0)==0) && any(sobolBits(256)!=sobolBits(0)) &&
             all(samplePhase(256)==samplePhase(0)) &&
-            all(noiseTile(uint2(32,32),64)==uint2(0,0)) &&
-            all(noiseTile(uint2(31,31),0xffffffffu)==uint2(255,255));
+            all(noiseTile(uint2(128,128),64)==uint2(0,0)) &&
+            all(noiseTile(uint2(127,127),0xffffffffu)==uint2(1023,1023));
 
     // Sparse histories must be self-validating, even after a skipped frame.
     uint lo=encodePhase(float2(0,1));
@@ -104,12 +104,9 @@ void samplingContracts(uint* test) {
     test[27]=all(measuredDirection(0,0,0,d)==d);
     Distribution zero={0,0},active={2,8};
     test[28]=zero.inversePdf()==0 && active.pdf()*active.inversePdf()==1;
-    // The erased stratum cannot bias its own deterministic contribution.
-    LightProposal a=initProposal(0.23);
-    [unroll]for(uint i=0;i<5;i++)offerLight(a,i,i==4?10.:1.,1.);
-    test[29]=anchorSlot(a,0.)==1 && anchorSlot(a,0.99)==4 &&
-        finishLights(a,0.99).id.w==4;
-
+    float2 sample0=hammersley16(0,4,uint2(0));
+    float2 sample1=hammersley16(1,4,uint2(0));
+    test[29]=all(sample0==0) && all(sample1==float2(.25,.5));
     // One bright anchor (63) and a unit tail light present in half of
     // the candidate sets. Its conditional selection probability is 2/8.
     // Blocking the anchor should still recover unit linear power.

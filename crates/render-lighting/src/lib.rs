@@ -8,7 +8,6 @@ mod direct;
 mod dispatch;
 mod gi;
 mod light_grid;
-mod light_guide;
 pub use light_grid::LightGrid;
 mod irradiance;
 mod radiance;
@@ -21,11 +20,10 @@ use engine_render_core::{
 };
 
 pub use cache::LightingCache;
-pub use direct::{DirectLighting, FilterLightVisibility, LightProposals, ResampleLocalLights};
+pub use direct::{DirectLighting, FilterLightVisibility};
 pub use engine_render_core::ScreenProbeSeeds;
-pub use gi::{Gi12, ProbeRayPhases, ProbeRayQueue, ResampleProbeRays, ScreenBrdf};
+pub use gi::{Gi12, ScreenBrdf};
 pub use irradiance::IrradianceField;
-pub use light_guide::{LightGuide, WorldVisibility};
 pub use radiance::{IrradianceCache, RadianceCache};
 pub use world_grid::{WorldLightGrid, WorldOccluders};
 

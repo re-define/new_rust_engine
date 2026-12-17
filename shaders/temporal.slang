@@ -4,12 +4,10 @@ import common;
 #include "sampling/sequence.slang"
 #include "world_lights.slang"
 #include "sampling/validation.slang"
-#include "light_screen_guide.slang"
 
 struct TemporalPush {
-    uint64_t camera,vis,previous,current,source,oldTiles,tiles,oldPaths,paths,exitance;
-    uint motion,normal,image,noise;
-    uint sampleStride,padding;
+    uint64_t camera,vis,previous,current,source,oldPaths,paths;
+    uint motion,normal,image,padding;
 };
 [[vk::push_constant]] ConstantBuffer<TemporalPush> pc;
 
@@ -35,10 +33,6 @@ uint2 guide(Receiver s,uint age) {
 uint indexOf(GpuCamera cam,uint2 px) {
     return px.x+px.y*cam.screen_and_counts.x;
 }
-uint neighbor(GpuCamera cam,uint2 px,int2 d) {
-    return indexOf(cam,uint2(clamp(int2(px)+d,0,int2(cam.screen_and_counts.xy)-1)));
-}
-
 bool previousSample(GpuCamera cam,uint2 px,Receiver s,uint signal,out uint4 record) {
     record=0;
     if(s.motion.z<=0 || !validPixels(cam,pc.previous,signal)) return false;
@@ -90,5 +84,4 @@ void cs_shadow(uint3 id:SV_DispatchThreadID){
     ((uint4*)pc.current)[i]=outValue;
 }
 
-#include "direct_denoise.slang"
 #include "reflection_denoise.slang"

@@ -171,9 +171,11 @@ pub(super) fn run_benchmark(
     let mut sum_hiz_culled = 0u64;
     let mut sum_hiz_recovered = 0u64;
     let mut world_cache = [0u64; 16];
-    let mut resampling = [[0u64; 4]; 3];
+    let mut specular_reuse = [0u64; 4];
+    let mut direct_history = [0u64; 4];
+    let mut gather_history = [0u64; 4];
     let mut mega_work = [0u64; 4];
-    let mut light_guide = [0u64; 4];
+    let mut mega_guidance = [0u64; 4];
     let mut directional = [0u64; 9];
     let mut peak_radiance_pages = [0u32; 2];
     let mut radiance_pages = [0u64; 4];
@@ -293,16 +295,16 @@ pub(super) fn run_benchmark(
         for (sum, count) in directional.iter_mut().zip(gs.directional) {
             *sum += u64::from(count);
         }
-        for (totals, counters) in resampling.iter_mut().zip(gs.resampling) {
+        for (totals, counters) in [
+            (&mut mega_work, gs.mega_work),
+            (&mut mega_guidance, gs.mega_guidance),
+            (&mut direct_history, gs.direct_history),
+            (&mut gather_history, gs.gather_history),
+            (&mut specular_reuse, gs.reflection_resampling),
+        ] {
             for (sum, count) in totals.iter_mut().zip(counters) {
                 *sum += u64::from(count);
             }
-        }
-        for (sum, count) in mega_work.iter_mut().zip(gs.mega_work) {
-            *sum += u64::from(count);
-        }
-        for (sum, count) in light_guide.iter_mut().zip(gs.light_guide) {
-            *sum += u64::from(count);
         }
         merged += u64::from(gs.radiance_merged);
         saved_rays += u64::from(gs.gi_saved_rays);
@@ -866,26 +868,33 @@ pub(super) fn run_benchmark(
             100. * stochastic / centers
         );
     }
-    for (name, counts) in ["direct", "gi", "reflection"].into_iter().zip(resampling) {
-        if counts[0] > 0 {
-            let [fresh, temporal, spatial, reused] = counts.map(|v| v as f64 / n);
-            println!(
-                "ReSTIR {name} fresh={fresh:.1}/f temporal={temporal:.1} spatial={spatial:.1} reused={reused:.1}"
-            );
-        }
-    }
-    if mega_work[0] != 0 {
-        let [cells, queries, repair, accepted] = mega_work.map(|v| v as f64 / n);
+    if specular_reuse[0] > 0 {
+        let [fresh, temporal, spatial, reused] = specular_reuse.map(|v| v as f64 / n);
         println!(
-            "MegaLights work  {cells:.0} cells, {queries:.0} shadow queries, {repair:.0} repairs, {accepted:.0} supported ({:.2}%) per frame",
-            100. * accepted / (accepted + repair).max(1.)
+            "ReSTIR reflection fresh={fresh:.1}/f temporal={temporal:.1} spatial={spatial:.1} reused={reused:.1}"
         );
     }
-    if light_guide[0] != 0 {
-        let [query, found, extra, conflicts] = light_guide.map(|x| x as f64 / n);
+    if mega_work[0] != 0 {
+        let [cells, queries, holes, accepted] = mega_work.map(|v| v as f64 / n);
+        let [guided, visible, hidden, merged] = mega_guidance.map(|v| v as f64 / n);
         println!(
-            "World light guide queries={query:.1}/f hits={found:.1} ({:.2}%) extended={extra:.1} conflicts={conflicts:.1}",
-            100. * found / query
+            "MegaLights work  {cells:.0} cells, {queries:.0} shadow queries, {holes:.0} holes, {accepted:.0} supported ({:.2}%) per frame",
+            100. * accepted / (accepted + holes).max(1.)
+        );
+        println!(
+            "MegaLights guide receivers={guided:.1}/f visible={visible:.1} suppressed={hidden:.1} merged={merged:.1}"
+        );
+    }
+    if direct_history[0] > 0 {
+        let [fresh, reused, bicubic, recovered] = direct_history.map(|v| v as f64 / n);
+        println!(
+            "Direct history    fresh={fresh:.1}/f reused={reused:.1} bicubic={bicubic:.1} recovered={recovered:.1}"
+        );
+    }
+    if gather_history[0] > 0 {
+        let [fresh, reused, moving, clamped] = gather_history.map(|v| v as f64 / n);
+        println!(
+            "Gather history    fresh={fresh:.1}/f reused={reused:.1} moving={moving:.1} clamped={clamped:.1}"
         );
     }
     if gi_traversal.iter().any(|&v| v > 0) {

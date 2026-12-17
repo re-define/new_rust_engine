@@ -1,23 +1,23 @@
-//! Candidate lists and per-receiver direct lighting. Guide allocation and
-//! visibility history publication are independent render systems.
-mod resample;
-pub use resample::ResampleLocalLights;
+//! MegaLights owns visibility feedback, proposals and lobe reconstruction.
+//! Only resolved scene-linear light and diffuse exitance leave the module.
+mod filter;
+pub(crate) use filter::DirectFilter;
+use filter::{DirectSamples, direct_history};
 
-use crate::{WorldVisibility, light_guide::uses_light_guide};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     ComputeBuffer, DiffuseExitance, DispatchSize, FilteredShadow, GpuCommand, GpuSystemGraph,
     PixelHistory, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard,
-    RenderContext, RenderRequests, RenderSystem, SkySpecular, StochasticDirect,
+    RenderContext, RenderRequests, RenderSystem, SkySpecular,
 };
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct LightingPush {
     camera_bda: u64,
-    stage_output: u64,
+    direct_samples: u64,
     light_grid_bda: u64,
     environment: u64,
     filtered_shadow: u64,
@@ -32,8 +32,9 @@ struct LightingPush {
     noise: u32,
     work: u64,
     tlas: u64,
-    world: u64,
-    guide: [u64; 2],
+    exposure: u64,
+    previous_colors: u64,
+    visibility_hash: u64,
     cutouts: u64,
 }
 const _: () = assert!(std::mem::size_of::<LightingPush>() == 128);
@@ -49,75 +50,54 @@ pub enum DirectLighting {
 /// may update weights and sample IDs but must preserve exact anchors,
 /// packet owners and the queue header. See light_packet.slang.
 #[derive(Clone, Copy)]
-pub struct LightProposals {
-    pub packets: ComputeBuffer,
-    pub support: Option<ComputeBuffer>,
-    pub queue: ComputeBuffer,
-    votes: Option<TileVotes>,
-}
-
-#[derive(Clone, Copy)]
-struct TileVotes {
-    raw: ComputeBuffer,
-    history: PixelHistory,
+struct LightProposals {
+    packets: ComputeBuffer,
+    queue: ComputeBuffer,
+    votes: ComputeBuffer,
+    hashes: PixelHistory,
+    colors: Option<PixelHistory>,
 }
 
 impl LightProposals {
-    /// Candidate proposals can consult previous votes, never modify them.
-    pub fn previous_visibility(&self, env: &RenderContext) -> Option<ComputeBuffer> {
-        self.votes?
-            .history
-            .previous
-            .filter(|_| uses_light_guide(env.config))
-    }
-
     fn allocate(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<Self> {
         let t = &env.gpu_scene.targets;
-        let pixels = u64::from(t.width) * u64::from(t.height);
-        // Each pixel maps to one proposal or a sentinel. Even if all
-        // neighbors disagree, each input can emit at most one packet.
+        let stride = env.config.options.direct.sample_stride();
+        let cells = u64::from(t.width.div_ceil(stride)) * u64::from(t.height.div_ceil(stride));
         const _: () = assert!(engine_render_core::layout::LIGHT_INDEX_BITS <= 12);
-        let packets = env.compute_buffer(
-            rdg,
-            "MegaLightCells",
-            pixels * (4 + lighting_stride::LIGHT_PACKET),
-        )?;
-        let support = if env.config.options.restir.direct {
-            Some(env.compute_buffer(rdg, "DiProposalSupport", pixels * 4)?)
+        // The pool retains a fixed size per name. Switching sampling rate
+        // in a live view must never alias an in-flight half-rate allocation.
+        let (packet_name, queue_name) = if stride == 1 {
+            ("MegaLightCellsFull", "MegaLightWorkFull")
         } else {
-            None
+            ("MegaLightCells", "MegaLightWork")
         };
-        let queue = env.compute_queue(rdg, "MegaLightWork", 16)?;
+        let packets =
+            env.compute_buffer(rdg, packet_name, cells * lighting_stride::LIGHT_PACKET)?;
+        let queue = env.compute_queue(rdg, queue_name, 16 + cells * 4)?;
         queue.clear(rdg, "ResetMegaLightWork");
-        let votes = if FilterLightVisibility.is_enabled(env) {
-            let tiles = u64::from(t.width.div_ceil(8)) * u64::from(t.height.div_ceil(8));
-            let bytes = 16 + tiles * lighting_stride::VISIBILITY_TILE; // guide stamp and VisibilityTile records
-            let raw = env.compute_buffer(rdg, "LightVisibilityVotes", bytes)?;
-            raw.clear(rdg, "ResetLightVisibility");
-            let history = env.compute_history(
-                rdg,
-                engine_render_core::HistorySignal::Direct,
-                ["LightVisibilityA", "LightVisibilityB"],
-                bytes,
-            )?;
-            Some(TileVotes { raw, history })
-        } else {
-            None
-        };
+        let tiles = u64::from(t.width.div_ceil(8)) * u64::from(t.height.div_ceil(8));
+        let bytes = tiles * lighting_stride::VISIBILITY_TILE;
+        let votes = env.compute_buffer(rdg, "LightVisibilityVotes", bytes)?;
+        votes.clear(rdg, "ResetLightVisibility");
+        let hashes = env.compute_history(
+            rdg,
+            engine_render_core::HistorySignal::Direct,
+            ["LightVisibilityA", "LightVisibilityB"],
+            16 + bytes,
+        )?;
+        let colors = direct_history(env, rdg)?;
         Ok(Self {
             packets,
-            support,
             queue,
             votes,
+            hashes,
+            colors,
         })
     }
 
     fn bind(
         self,
         stage: DirectLighting,
-        env: &RenderContext,
-        rdg: &mut GpuSystemGraph,
-        bb: &RenderBlackboard,
         pc: &mut LightingPush,
         buffers: &mut Vec<(engine_render_core::RdgBufferId, RdgBufferUsage)>,
     ) {
@@ -126,64 +106,36 @@ impl LightProposals {
             ComputeStorageRead as Read, ComputeStorageReadWrite as Both,
             ComputeStorageWrite as Write,
         };
-        let Self {
-            packets,
-            support,
-            queue,
-            votes,
-        } = self;
-        let fb = env.frame_buffers();
-        buffers.push((
-            packets.id,
-            match stage {
-                Generate => Write,
-                Visibility => Both,
-                Shade => Read,
-            },
-        ));
-        pc.packets = packets.address;
-        if matches!(stage, Generate)
-            && let Some(mask) = support
-        {
-            buffers.push((mask.id, Write));
-            pc.stage_output = mask.address;
-        }
-        if !matches!(stage, Shade) {
-            buffers.push((
-                queue.id,
-                if matches!(stage, Generate) {
-                    Both
-                } else {
-                    Read
-                },
-            ));
-            pc.work = queue.address;
-        }
-        if let Some(TileVotes { raw, history }) = votes {
-            if matches!(stage, Generate) && uses_light_guide(env.config) {
-                buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
-                if let Some(previous) = history.previous {
+        pc.packets = self.packets.address;
+        pc.work = self.queue.address;
+        match stage {
+            Generate => {
+                buffers.extend([(self.packets.id, Write), (self.queue.id, Both)]);
+                if let Some(previous) = self.hashes.previous {
                     buffers.push((previous.id, Read));
-                    pc.guide[0] = previous.address;
+                    pc.visibility_hash = previous.address;
+                }
+                if let Some(previous) = self.colors.and_then(|h| h.previous) {
+                    buffers.push((previous.id, Read));
+                    pc.previous_colors = previous.address;
                 }
             }
-            if matches!(stage, Visibility) {
-                buffers.push((raw.id, Both));
-                pc.guide[1] = raw.address;
+            Visibility => {
+                buffers.extend([
+                    (self.packets.id, Both),
+                    (self.queue.id, Read),
+                    (self.votes.id, Both),
+                ]);
+                pc.visibility_hash = self.votes.address;
             }
-        }
-        if !matches!(stage, Shade)
-            && let Some(&WorldVisibility(world)) = bb.get_custom::<WorldVisibility>()
-        {
-            buffers.push((
-                world.id,
-                if matches!(stage, Generate) {
-                    Read
-                } else {
-                    Both
-                },
-            ));
-            pc.world = world.address;
+            Shade => {
+                buffers.push((self.packets.id, Read));
+                pc.work = 0;
+                if let Some(previous) = self.colors.and_then(|h| h.previous) {
+                    buffers.push((previous.id, Read));
+                    pc.previous_colors = previous.address;
+                }
+            }
         }
     }
 }
@@ -202,9 +154,6 @@ impl RenderSystem for DirectLighting {
         match self {
             Self::Generate if sampled => {
                 r.camera_light_grid();
-                if uses_light_guide(r.config) {
-                    r.occluder_revisions();
-                }
             }
             Self::Visibility if sampled => r.local_visibility(),
             Self::Shade => {
@@ -267,7 +216,7 @@ impl RenderSystem for DirectLighting {
                 RdgImageAccess::all(bb.gbuf_albedo, ShaderSampledRead),
                 RdgImageAccess::all(bb.gbuf_normal, ShaderSampledRead),
             ]);
-            if matches!(self, Generate) {
+            if matches!(self, Generate) || (matches!(self, Shade) && sampled) {
                 images.push(RdgImageAccess::all(bb.motion_vectors, ShaderSampledRead));
             }
         }
@@ -299,13 +248,20 @@ impl RenderSystem for DirectLighting {
             noise: scene.lighting_luts.blue_noise,
             flags: u32::from(env.config.shadows_enabled())
                 | (u32::from(env.config.local_shadows_enabled()) << 1)
-                | (u32::from(uses_light_guide(env.config)) << 2)
+                | (u32::from(opts.rays != engine_render_core::SecondaryRays::Hardware) << 2)
                 | (u32::from(stride == 1) << 3)
                 | ((opts.light_samples as u32) << 4),
             ..LightingPush::zeroed()
         };
         if let Some(cells) = resources {
-            cells.bind(*self, env, rdg, bb, &mut pc, &mut buffers);
+            cells.bind(*self, &mut pc, &mut buffers);
+        }
+        if pc.previous_colors != 0 {
+            buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
+        }
+        if !matches!(self, Visibility) && opts.exposure.automatic() {
+            buffers.push((rdg.track_buffer(scene.exposure_buf.handle), Read));
+            pc.exposure = scene.exposure_buf.device_address;
         }
         let pipes = &scene.pipelines;
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
@@ -313,7 +269,7 @@ impl RenderSystem for DirectLighting {
             Generate => (
                 "MegaLightsGenerate",
                 pipes.mega_generate,
-                DispatchSize::Groups(groups),
+                DispatchSize::Groups([w.div_ceil(8 * stride), h.div_ceil(8 * stride), 1]),
             ),
             Visibility => (
                 "MegaLightsVisibility",
@@ -351,18 +307,22 @@ impl RenderSystem for DirectLighting {
                     bb.insert_custom(DiffuseExitance(diffuse));
                     pc.work = diffuse.address;
                 }
-                if env.config.filter_direct_samples() {
+                let history = match resources {
+                    Some(cells) => cells.colors,
+                    None => direct_history(env, rdg)?,
+                };
+                if let Some(history) = history {
                     let samples = env.compute_buffer(
                         rdg,
                         "StochasticDirect",
                         pixels * lighting_stride::DIRECT_SIGNAL,
                     )?;
                     buffers.push((samples.id, Write));
-                    pc.stage_output = samples.address;
-                    bb.insert_custom(StochasticDirect {
+                    pc.direct_samples = samples.address;
+                    bb.insert_custom(DirectSamples {
                         samples,
-                        sample_stride: stride,
-                        visibility: resources.and_then(|c| c.votes).map(|v| v.history),
+                        history,
+                        stride,
                     });
                 }
                 pc.shadow_ao = slots(shadow, rdg.image_info(bb.gtao_filtered).sampled_slot);
@@ -395,15 +355,12 @@ impl RenderSystem for DirectLighting {
     }
 }
 
-/// The previous frame stores tested visibility for proposal and disocclusion
-/// detection. Current raw votes cannot be dilated in place across groups.
+/// Publish the cross-tile union for the next frame. No shading stage
+/// reads this frame's hash or treats a previous shadow as a ray result.
 pub struct FilterLightVisibility;
 impl RenderSystem for FilterLightVisibility {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        uses_light_guide(env.config)
-            || (env.config.options.direct.sampled()
-                && env.config.local_shadows_enabled()
-                && env.config.filter_direct_samples())
+        env.config.options.direct.sampled()
     }
     fn record(
         &self,
@@ -411,11 +368,13 @@ impl RenderSystem for FilterLightVisibility {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let Some(TileVotes { raw, history }) =
-            bb.get_custom::<LightProposals>().and_then(|c| c.votes)
-        else {
-            return Ok(());
-        };
+        let LightProposals {
+            votes: raw,
+            hashes: history,
+            ..
+        } = *bb
+            .get_custom::<LightProposals>()
+            .context("missing MegaLights observations")?;
         let scene = env.gpu_scene;
         let t = &scene.targets;
         let pc = [

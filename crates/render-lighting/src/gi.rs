@@ -1,8 +1,5 @@
 //! Directional screen gather. Placement, visibility, filtering and
 //! integration are independent graph nodes and have separate timings.
-mod resample;
-pub use resample::{ProbeRayPhases, ProbeRayQueue, ResampleProbeRays};
-
 use crate::dispatch::dispatch_groups;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -35,19 +32,13 @@ struct GiPush {
     indirect: u32,
     gbuf: u32,
     noise: u32,
-    history: u32,
+    _pad: u32,
     motion: u32,
     phase: u32,
 }
 const _: () = assert!(size_of::<GiPush>() == 128);
 const RAYS: u32 = PROBE_TRACE_SIDE * PROBE_TRACE_SIDE;
 const _: () = assert!(PROBE_SPACING == 16 && RAYS == 64);
-
-#[derive(Clone, Copy)]
-struct Filter {
-    filtered: ComputeBuffer,
-    pixels: PixelHistory,
-}
 
 /// Optional distribution column. Other seed providers may omit it. Each
 /// entry contains three-band diffuse moments for one receiver footprint.
@@ -58,9 +49,9 @@ pub struct ScreenBrdf(pub ComputeBuffer);
 struct GiResources {
     seeds: ScreenProbeSeeds,
     brdf: ComputeBuffer,
-    directions: ComputeBuffer,
-    previous: Option<ComputeBuffer>,
-    filter: Option<Filter>,
+    atlas: PixelHistory,
+    filtered: ComputeBuffer,
+    pixels: PixelHistory,
     scratch: ComputeBuffer,
     work: ComputeBuffer,
     bounces: ComputeBuffer,
@@ -121,33 +112,21 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
         env.compute_buffer(rdg, "GiProbes", slots * lighting_stride::PROBE + directory)?;
     let brdf = env.compute_buffer(rdg, "GiBrdf", slots * lighting_stride::PROBE_SH)?;
     let bytes = 16 + slots * lighting_stride::DIRECTION_TILE + directory;
-    // Reprojecting a proposal requires a direction atlas, but should not
-    // implicitly enable temporal accumulation or allocate pixel histories.
-    let (directions, previous) =
-        if env.config.integrate_probes() || env.config.options.restir.indirect {
-            let atlas = env.compute_history(
-                rdg,
-                engine_render_core::HistorySignal::Indirect,
-                ["GiAtlasA", "GiAtlasB"],
-                bytes,
-            )?;
-            (atlas.current, atlas.previous)
-        } else {
-            (env.compute_buffer(rdg, "GiAtlasA", bytes)?, None)
-        };
-    let filter = if env.config.integrate_probes() {
-        Some(Filter {
-            filtered: env.compute_buffer(rdg, "GiFiltered", bytes)?,
-            pixels: env.pixel_history(
-                rdg,
-                engine_render_core::HistorySignal::Indirect,
-                ["GiPixelsA", "GiPixelsB"],
-                16,
-            )?,
-        })
-    } else {
-        None
-    };
+    // Preserve unblurred directional radiance for the next PDF and keep
+    // screen-space reprojection separate from the tile history.
+    let atlas = env.compute_history(
+        rdg,
+        engine_render_core::HistorySignal::Indirect,
+        ["GiAtlasA", "GiAtlasB"],
+        bytes,
+    )?;
+    let filtered = env.compute_buffer(rdg, "GiFiltered", bytes)?;
+    let pixels = env.pixel_history(
+        rdg,
+        engine_render_core::HistorySignal::Indirect,
+        ["GiPixelsA", "GiPixelsB"],
+        16,
+    )?;
     // Candidate storage retires before filtering. At most the bottom-right
     // 8x8 block can have odd area, including partially populated viewports.
     let scratch = env.compute_buffer(rdg, "GiScratch", bytes)?;
@@ -164,9 +143,9 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     bb.insert_custom(GiResources {
         seeds: ScreenProbeSeeds { samples, count },
         brdf,
-        directions,
-        previous,
-        filter,
+        atlas,
+        filtered,
+        pixels,
         scratch,
         work,
         bounces,
@@ -195,8 +174,6 @@ impl RenderSystem for Gi12 {
     }
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.indirect == IndirectMode::Gi12
-            && (!matches!(self, Self::Filter1 | Self::Filter2 | Self::Filter3)
-                || env.config.integrate_probes())
     }
 
     fn record(
@@ -216,9 +193,9 @@ impl RenderSystem for Gi12 {
         let GiResources {
             seeds,
             brdf,
-            directions,
-            previous,
-            filter,
+            atlas,
+            filtered,
+            pixels,
             scratch,
             work,
             bounces,
@@ -259,13 +236,7 @@ impl RenderSystem for Gi12 {
             gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             noise: scene.lighting_luts.blue_noise,
-            history: match self {
-                Schedule | Scatter if filter.is_some() || env.config.options.restir.indirect => {
-                    1 + u32::from(previous.is_some())
-                }
-                Resolve => filter.map_or(0, |f| 1 + u32::from(f.pixels.previous.is_some())),
-                _ => 0,
-            },
+            _pad: 0,
             phase: 0,
         };
         let mut images = vec![];
@@ -307,8 +278,9 @@ impl RenderSystem for Gi12 {
         {
             buffers.push((f.id, Read));
         }
-        if (matches!(self, Schedule) || (matches!(self, Scatter) && filter.is_some()))
-            && let Some(atlas) = previous
+        let directions = atlas.current;
+        if matches!(self, Schedule | Scatter)
+            && let Some(atlas) = atlas.previous
         {
             pc.history_src = atlas.address;
             buffers.push((atlas.id, Read));
@@ -349,13 +321,6 @@ impl RenderSystem for Gi12 {
                 )
             }
             Schedule => {
-                bb.insert_custom(ProbeRayQueue {
-                    seeds,
-                    work,
-                    reprojection: scratch,
-                    previous,
-                    output: rays,
-                });
                 buffers.extend([(probes.id, Both), (work.id, Both), (scratch.id, Write)]);
                 (
                     "GiScheduleRays",
@@ -375,21 +340,10 @@ impl RenderSystem for Gi12 {
                     buffers.extend([(bounces.id, Read), (work.id, Read), (rays.id, Both)]);
                     ("GiTraceBounces", bounces.id)
                 } else {
-                    // The optional producer publishes the actual buffer. If
-                    // replaced or absent, trace the scheduled directions.
-                    let mut output = Write;
-                    if let Some(&ProbeRayPhases(phases)) = bb.get_custom::<ProbeRayPhases>() {
-                        pc.history_src = phases.address;
-                        if phases.id == rays.id {
-                            output = Both;
-                        } else {
-                            buffers.push((phases.id, Read));
-                        }
-                    }
                     buffers.extend([
                         (probes.id, Read),
                         (work.id, Read),
-                        (rays.id, output),
+                        (rays.id, Write),
                         (bounces.id, Both),
                     ]);
                     ("Gi12TraceProbes", work.id)
@@ -413,9 +367,7 @@ impl RenderSystem for Gi12 {
                     (scratch.id, Read),
                     (directions.id, Write),
                 ]);
-                if pc.history != 0 {
-                    rdg.mark_external_buffer_output(directions.id);
-                }
+                rdg.mark_external_buffer_output(directions.id);
                 (
                     "GiScatterDirections",
                     pipes.gi_scatter,
@@ -425,13 +377,10 @@ impl RenderSystem for Gi12 {
             Filter1 | Filter2 | Filter3 => {
                 // Preserve the pre-spatial atlas for next frame. Integration
                 // reclaims scratch only after the last direction read.
-                let final_atlas = filter
-                    .context("direction filter requires allocated history")?
-                    .filtered;
                 let (name, phase, src, out) = match self {
-                    Filter1 => ("Gi12Filter1", 1, directions, final_atlas),
-                    Filter2 => ("Gi12Filter2", 2, final_atlas, scratch),
-                    _ => ("Gi12Filter3", 3, scratch, final_atlas),
+                    Filter1 => ("Gi12Filter1", 1, directions, filtered),
+                    Filter2 => ("Gi12Filter2", 2, filtered, scratch),
+                    _ => ("Gi12Filter3", 3, scratch, filtered),
                 };
                 pc.history_src = src.address;
                 pc.history_dst = out.address;
@@ -440,7 +389,7 @@ impl RenderSystem for Gi12 {
                 (name, pipes.gi_filter, Groups(dispatch_groups(count)))
             }
             Integrate => {
-                let atlas = filter.map_or(directions, |f| f.filtered);
+                let atlas = filtered;
                 pc.history_src = atlas.address;
                 buffers.extend([(probes.id, Both), (atlas.id, Read), (scratch.id, Write)]);
                 (
@@ -455,11 +404,9 @@ impl RenderSystem for Gi12 {
                 }
                 buffers.extend([(probes.id, Read), (scratch.id, Read)]);
                 pc.ray_lights = diffuse_guide(env, rdg, bb, &mut buffers)?;
-                if let Some(f) = filter {
-                    f.pixels.declare(rdg, &mut buffers);
-                    pc.history_src = f.pixels.previous_address();
-                    pc.history_dst = f.pixels.current.address;
-                }
+                pixels.declare(rdg, &mut buffers);
+                pc.history_src = pixels.previous_address();
+                pc.history_dst = pixels.current.address;
                 images.push(Image::all(bb.raw_indirect, Usage::ComputeStorageReadWrite));
                 (
                     "Gi12Resolve",

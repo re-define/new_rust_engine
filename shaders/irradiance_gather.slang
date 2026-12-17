@@ -9,7 +9,7 @@ import common;
 
 struct FieldPush {
     uint64_t camera,vis,data,samples,cache,historySrc,historyDst,guide;
-    uint gbuf,motion,indirect,history;
+    uint gbuf,motion,indirect,_pad;
 };
 [[vk::push_constant]] ConstantBuffer<FieldPush> pc;
 #include "gi_receiver.slang"
@@ -18,7 +18,7 @@ uint fieldMode(GpuCamera cam) {
     return 0x4649454cu^uint(pc.cache!=0)^mixBits(cam.surfaceEpoch);
 }
 bool historyValid(GpuCamera cam) {
-    return pc.history==2 && validPixels(cam,pc.historySrc,fieldMode(cam));
+    return pc.historySrc!=0 && validPixels(cam,pc.historySrc,fieldMode(cam));
 }
 #include "gi_temporal.slang"
 
@@ -90,11 +90,11 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
     uint2 size=cam.screen_and_counts.xy;
     if(any(id.xy>=size))return;
-    if(all(id.xy==0) && pc.history!=0)stampPixels(cam,pc.historyDst,fieldMode(cam));
+    if(all(id.xy==0))stampPixels(cam,pc.historyDst,fieldMode(cam));
     uint idx=id.y*size.x+id.x;
     Surface s;
     if(!loadSurface(cam,id.xy,s) || !any(s.diffuse>0)) {
-        if(pc.history!=0)((uint4*)pc.historyDst)[idx]=0;
+        ((uint4*)pc.historyDst)[idx]=0;
         if(pc.guide!=0)((uint*)pc.guide)[idx]=packPair(float2(65504,0));
         return;
     }
@@ -116,12 +116,10 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
         }
     }
     float4 value=e.radiance;
-    if(pc.history!=0) {
-        uint age;
-        uint lights=historyLighting(cam,s.p);
-        value=accumulate(cam,id.xy,s.n,motion,value,lights,covered,0,age);
-        ((uint4*)pc.historyDst)[idx]=encodePixel(value,depth,motion.w,age,s.n,lights);
-    }
+    uint age;
+    uint lights=historyLighting(cam,s.p);
+    value=accumulate(cam,id.xy,s.n,motion,value,lights,covered,0,age);
+    ((uint4*)pc.historyDst)[idx]=encodePixel(value,depth,motion.w,age,s.n,lights);
     if(pc.guide!=0) {
         float distance=e.inverseHit>1.e-5?min(1.0/e.inverseHit,65504.0):65504.0;
         float change=saturate(lightLuma(abs(e.radiance.rgb-value.rgb))*2.0);

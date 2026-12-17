@@ -6,18 +6,8 @@ import common;
 #include "world_cache_write.slang"
 #include "world_cache_push.slang"
 
-// Use only a contiguous, completed exposure estimate. The cache itself
-// stays in scene-linear units across changes of camera exposure.
-float worldExposure(GpuCamera cam,bool reset) {
-    float ev=cam.camera_response.x;
-    if(!reset && pc.exposure!=0) {
-        uint* exposure=(uint*)pc.exposure;
-        float adapted=asfloat(exposure[64]);
-        if(exposure[67]!=0 && exposure[67]==cam.screen_and_counts.w && isfinite(adapted))
-            ev=adapted;
-    }
-    return exp2(clamp(ev,-12.0,12.0));
-}
+#include "lighting_exposure.slang"
+
 [shader("compute")]
 [numthreads(1,1,1)]
 void cs_begin() {
@@ -32,7 +22,7 @@ void cs_begin() {
     *(uint4*)pc.cache=stamp;
     uint4* state=(uint4*)allocator();
     state[0]=0;
-    state[1]=uint4(last,uint(reset),ttl,asuint(worldExposure(cam,reset)));
+    state[1]=uint4(last,uint(reset),ttl,asuint(lightingExposure(cam,pc.exposure,reset)));
     uint groups=(max(last,vertexCount())+127u)/128u;
     *(uint4*)pc.sums=uint4(min(groups,DISPATCH_ROW_GROUPS),
         (groups+DISPATCH_ROW_GROUPS-1)/DISPATCH_ROW_GROUPS,1,0);

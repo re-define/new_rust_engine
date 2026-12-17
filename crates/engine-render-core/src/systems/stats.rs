@@ -54,19 +54,15 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.directional = gpu_fb.raw[feedback::RC_MARKED..=feedback::RC_REFLECTED]
         .try_into()
         .unwrap();
-    for (out, base) in st.resampling.iter_mut().zip([
-        feedback::RESAMPLE_DIRECT,
-        feedback::RESAMPLE_GI,
-        feedback::RESAMPLE_REFLECTION,
-    ]) {
+    for (out, base) in [
+        (&mut st.mega_work, feedback::MEGA_CELLS),
+        (&mut st.mega_guidance, feedback::MEGA_GUIDED),
+        (&mut st.direct_history, feedback::DIRECT_VALID),
+        (&mut st.gather_history, feedback::GI_PIXEL_VALID),
+        (&mut st.reflection_resampling, feedback::RESAMPLE_REFLECTION),
+    ] {
         out.copy_from_slice(&gpu_fb.raw[base..base + 4]);
     }
-    st.mega_work = gpu_fb.raw[feedback::MEGA_CELLS..=feedback::MEGA_SUPPORTED]
-        .try_into()
-        .unwrap();
-    st.light_guide = gpu_fb.raw[feedback::GUIDE_QUERIES..=feedback::GUIDE_CONFLICTS]
-        .try_into()
-        .unwrap();
     st.light_work = gpu_fb.raw[feedback::LIGHT_TILES..=feedback::LIGHT_STOCHASTIC]
         .try_into()
         .unwrap();

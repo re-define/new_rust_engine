@@ -130,6 +130,22 @@ pub(crate) struct CameraPacket {
     pub root_addresses: [u64; crate::geometry_streaming::GEOM_ROOT_BANKS],
 }
 
+/// Previous projection in current primary-light order. Local indices are
+/// valid only against the immediately preceding visibility hash.
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub(crate) struct GpuLightHistory {
+    pub previous_index: u32,
+    pub power_ratio: f32,
+}
+impl GpuLightHistory {
+    const ABSENT: Self = Self {
+        previous_index: u32::MAX,
+        power_ratio: 0.,
+    };
+}
+const _: () = assert!(std::mem::size_of::<GpuLightHistory>() == 8);
+
 /// Cache-line aligned 64-byte physical light shared by all light kinds.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C, align(64))]
@@ -425,9 +441,8 @@ pub struct RenderScene {
     pub lights: Vec<GpuLight>,
     pub secondary_lights: Vec<GpuLight>,
     pub light_entities: Vec<EntityId>,
-    /// Previous/current scene-linear power in primary order. Zero for an
-    /// emitter absent from the previous projection. Proposal guidance only.
-    pub(crate) light_power_ratios: Vec<f32>,
+    /// Proposal data. Never use old visibility as the shading result.
+    pub(crate) light_history: Vec<GpuLightHistory>,
     /// Resident candidates and number rejected by the finite GPU light budget.
     pub light_load: [u32; 2],
     pub primary_shadow_light_idx: u32,
@@ -481,7 +496,7 @@ pub struct SnapshotBuffers {
     lights: Vec<GpuLight>,
     secondary_lights: Vec<GpuLight>,
     light_entities: Vec<EntityId>,
-    light_power_ratios: Vec<f32>,
+    light_history: Vec<GpuLightHistory>,
 }
 
 impl RenderSnapshot {
@@ -495,7 +510,7 @@ impl RenderSnapshot {
             lights: self.scene.lights,
             secondary_lights: self.scene.secondary_lights,
             light_entities: self.scene.light_entities,
-            light_power_ratios: self.scene.light_power_ratios,
+            light_history: self.scene.light_history,
         }
     }
 }

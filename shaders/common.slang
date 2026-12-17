@@ -1366,12 +1366,12 @@ uint64_t vsmCoverage(GpuVsmFrame f, uint level, float2 xy, float2 radius) {
 }
 
 // Shared-exponent HDR encoding, one 32-bit word per RGB triplet.
-uint packRadiance(float3 c) {
+uint packRadiance(float3 c,float rounding=0.5) {
     c = clamp(c,0.0,65408.0);
     float peak = max(c.r,max(c.g,c.b));
     uint e = uint(clamp(int(asuint(peak) >> 23) - 111,0,31));
     float scale = asfloat((151u-e)<<23); // 2^(24-e)
-    uint3 rgb = uint3(min(c * scale + 0.5,511.0));
+    uint3 rgb = uint3(min(c * scale + rounding,511.0));
     return rgb.x | rgb.y<<9 | rgb.z<<18 | e<<27;
 }
 

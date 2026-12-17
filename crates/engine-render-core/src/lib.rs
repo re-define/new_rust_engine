@@ -30,9 +30,9 @@ pub mod shaders {
 
 pub use blackboard::{RenderBlackboard, RenderImageResource};
 pub use config::{
-    CloudMode, DenoiseMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightGuideMode,
-    LightSamples, LocalShadows, ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache,
-    RenderConfig, RenderOptions, ResamplingOptions, SecondaryRays, ShadowMode, SurfaceMode,
+    CloudMode, DenoiseMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightSamples,
+    LocalShadows, ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache, RenderConfig,
+    RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 pub use context::{LightingDemand, RenderContext, RenderRequests, RenderSystem, WorldGridDemand};
 pub use engine_core::system_graph::SystemSpec;
@@ -51,7 +51,7 @@ pub use rdg::{
 pub use signals::{
     CameraLightGrid, ComputeBuffer, DiffuseExitance, DiffuseSignal, DirectionalCache,
     FilteredShadow, LightingCacheFrame, PixelHistory, ScreenProbeSeeds, SkySpecular,
-    SpecularSignal, StochasticDirect,
+    SpecularSignal,
 };
 pub use snapshot::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, ExtractionCache, FAR_SHADOW_MIN_RADIUS_M,

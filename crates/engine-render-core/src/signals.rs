@@ -60,15 +60,6 @@ pub struct SkySpecular(pub ComputeBuffer);
 
 #[derive(Clone, Copy)]
 pub struct FilteredShadow(pub ComputeBuffer);
-#[derive(Clone, Copy)]
-pub struct StochasticDirect {
-    pub samples: ComputeBuffer,
-    /// Pixel spacing of independent proposals. Set by the producer so a
-    /// replacement lighting system can use the same filter.
-    pub sample_stride: u32,
-    /// Optional screen observations for history validation.
-    pub visibility: Option<PixelHistory>,
-}
 /// Optional per-pixel diffuse guide, packed as two half floats.
 /// X is the effective first-hit distance in meters (65504 for none).
 /// Y is an occlusion-change response in [0, 1], independent of vendor.

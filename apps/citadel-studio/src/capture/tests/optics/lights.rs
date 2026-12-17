@@ -1,9 +1,7 @@
 //! Compare direct lighting against exhaustive evaluation with identical emitters and shadows.
 use super::*;
 use engine_core::EntityTags;
-use engine_render_core::{
-    CameraExposure, DenoiseMode, DirectMode, LightGuideMode, LightSamples, LocalShadows,
-};
+use engine_render_core::{CameraExposure, DenoiseMode, DirectMode, LightSamples, LocalShadows};
 use engine_world::LightComponent;
 
 mod indirect;
@@ -110,7 +108,7 @@ fn odd_viewport_covers_the_last_row_with_and_without_visibility_jobs() -> Result
         }
         let out = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
         let work = out.metrics.gpu_stream.mega_work;
-        eprintln!("odd extent {mode:?} {shadows:?} cells/queries/repair/shared={work:?}");
+        eprintln!("odd extent {mode:?} {shadows:?} cells/queries/holes/shared={work:?}");
         Ok((out.rgba8.unwrap(), work))
     };
     let (reference, exact_work) = draw(DirectMode::Clustered, LocalShadows::Mega)?;
@@ -124,17 +122,17 @@ fn odd_viewport_covers_the_last_row_with_and_without_visibility_jobs() -> Result
         (DirectMode::Mega, LocalShadows::Off),
         (DirectMode::MegaFull, LocalShadows::Contact),
     ] {
-        let (result, [cells, queries, repair, shared]) = draw(mode, shadow)?;
+        let (result, [cells, queries, holes, shared]) = draw(mode, shadow)?;
         let stride = mode.sample_stride();
         assert_eq!(cells, width.div_ceil(stride) * height.div_ceil(stride));
-        assert_eq!(repair + shared, width * height);
+        assert_eq!(holes + shared, width * height);
         if stride == 1 {
-            assert_eq!(repair, 0);
+            assert_eq!(holes, 0);
         }
         if shadow == LocalShadows::Off {
             assert_eq!(queries, 0);
         } else {
-            assert_eq!(queries, cells + repair);
+            assert_eq!(queries, cells);
         }
         let worst = reference
             .iter()
@@ -255,15 +253,16 @@ fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()>
     println!("13 lights, exact {exact:?}, sampled mean {mean:?}");
     assert!((0..3).all(|i| (exact[i] - mean[i]).abs() < 8.));
     // Keep sky and GI deterministic to isolate the sampled direct term.
-    let mut drift = |mode| -> Result<f64> {
-        e.render_config.options.denoise = mode;
+    let mut drift = |cold| -> Result<f64> {
+        let step = if cold {
+            FrameInput::WARMUP.with_camera_cut()
+        } else {
+            FrameInput::WARMUP
+        };
         let mut previous = Vec::<u8>::new();
         let mut sum = 0u64;
         for t in 0..32 {
-            if let Some(now) = e
-                .step_frame(cam.clone(), FrameInput::WARMUP, t >= 16, None, phase)?
-                .rgba8
-            {
+            if let Some(now) = e.step_frame(cam.clone(), step, t >= 16, None, phase)?.rgba8 {
                 sum += now
                     .iter()
                     .zip(&previous)
@@ -274,8 +273,8 @@ fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()>
         }
         Ok(sum as f64 / (15. * 3. * f64::from(SIZE[0] * SIZE[1])))
     };
-    let raw = drift(engine_render_core::DenoiseMode::Off)?;
-    let filtered = drift(engine_render_core::DenoiseMode::RelaxAtrous)?;
+    let raw = drift(true)?;
+    let filtered = drift(false)?;
     println!("13 lights frame-to-frame error without TAA {raw:.4} -> {filtered:.4}");
     assert!(filtered < raw);
     Ok(())
@@ -284,25 +283,7 @@ fn direct_estimators_share_shadow_visibility_and_caster_coverage() -> Result<()>
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]
 fn dense_lighting_tracks_visibility_and_rejects_removed_lights() -> Result<()> {
-    check_dense_lighting(LightGuideMode::Screen, false)
-}
-
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn dense_lighting_with_world_guide_retests_occluders() -> Result<()> {
-    check_dense_lighting(LightGuideMode::World, false)
-}
-
-#[test]
-#[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn resampled_lights_retest_shadows_and_reject_stale_ids() -> Result<()> {
-    check_dense_lighting(LightGuideMode::Screen, true)
-}
-
-fn check_dense_lighting(mode: LightGuideMode, reuse: bool) -> Result<()> {
     let (mut e, cam, phase) = crowded_lights()?;
-    e.render_config.options.light_guide = mode;
-    e.render_config.options.restir.direct = reuse;
     let mat = e.assets.insert_named(
         "dense/matte",
         MaterialAsset {
@@ -367,36 +348,24 @@ fn check_dense_lighting(mode: LightGuideMode, reuse: bool) -> Result<()> {
     let frame = image(&mut e, &cam, phase, 10)?;
     let exact = center_mean(&frame, 20);
     e.render_config.options.direct = DirectMode::Mega;
-    if mode == LightGuideMode::Screen {
-        // Change the sample count without resizing the viewport. The same
-        // shuffled bank must be covered with fewer rays, including ReSTIR DI.
-        for budget in [LightSamples::One, LightSamples::Two] {
-            e.render_config.options.light_samples = budget;
-            let s = samples(&mut e, &cam, phase, &frame, 20, 32)?;
-            let gpu = e
-                .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
-                .metrics
-                .gpu_stream;
-            let [base, rays, repair, _] = gpu.mega_work;
-            println!(
-                "DI {reuse} {budget:?} mean {:?} reference {exact:?}, delta {}, rays {rays} for {} cells",
-                s.mean,
-                s.delta,
-                base + repair
-            );
-            assert!(rays > 0 && rays <= (base + repair) * budget as u32);
-            assert!((0..3).all(|i| (s.mean[i] - exact[i]).abs() < 9.));
-            assert_eq!(gpu.resampling[0][0] > 0, reuse);
-        }
-        e.render_config.options.light_samples = LightSamples::Four;
+    // Changing budget in place keeps the same physical lights and receiver.
+    for budget in [LightSamples::One, LightSamples::Two] {
+        e.render_config.options.light_samples = budget;
+        let s = samples(&mut e, &cam, phase, &frame, 20, 32)?;
+        let gpu = e
+            .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
+            .metrics
+            .gpu_stream;
+        let [base, rays, _, _] = gpu.mega_work;
+        println!(
+            "DI {budget:?} mean {:?} reference {exact:?}, delta {}, rays {rays} for {} cells",
+            s.mean, s.delta, base
+        );
+        assert!(rays > 0 && rays <= base * budget as u32);
+        assert!(gpu.mega_guidance[0] > 0 && gpu.direct_history[1] > 0);
+        assert!((0..3).all(|i| (s.mean[i] - exact[i]).abs() < 9.));
     }
-    e.render_config.options.denoise = DenoiseMode::Off;
-    let Samples {
-        mean: raw,
-        delta: drift,
-        ..
-    } = samples(&mut e, &cam, phase, &frame, 20, 24)?;
-    e.render_config.options.denoise = DenoiseMode::RelaxAtrous;
+    e.render_config.options.light_samples = LightSamples::Four;
     let Samples {
         mean: filtered,
         delta: residual,
@@ -406,54 +375,43 @@ fn check_dense_lighting(mode: LightGuideMode, reuse: bool) -> Result<()> {
         .step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?
         .metrics
         .gpu_stream;
-    let guide = gpu.light_guide;
-    let [direct, gi, reflection] = gpu.resampling;
-    println!("Proposal {mode:?} stats {guide:?}, DI {direct:?}");
-    assert_eq!([gi, reflection], [[0; 4]; 2]);
-    if reuse {
-        let [fresh, temporal, spatial, selected] = direct;
-        assert!(temporal > 0 && spatial > 0 && temporal + spatial <= fresh);
-        assert!(selected > 0 && selected <= temporal + spatial);
-        // Toggle without reallocating the frame targets. Validate the first
-        // frame after a cut even when feedback is delayed by the GPU ring.
-        let mut restarted = false;
-        let mut cut = false;
-        for i in 0..36 {
-            e.render_config.options.restir.direct = i >= 6;
-            // These two options have no active producer in this fixture.
-            // Neither should interrupt a live DI reservoir.
-            e.render_config.options.restir.indirect = (22..28).contains(&i);
-            e.render_config.options.restir.reflection = (25..31).contains(&i);
-            let mut step = FrameInput::WARMUP;
-            if i == 12 {
-                step = step.with_camera_cut();
-            }
-            let [fresh, t, s, r] = e
-                .step_frame(cam.clone(), step, false, None, phase)?
-                .metrics
-                .gpu_stream
-                .resampling[0];
-            if i == 5 {
-                assert_eq!([fresh, t, s, r], [0; 4]);
-            }
-            if (6..12).contains(&i) {
-                restarted |= fresh > 0 && t + s + r == 0;
-            }
-            if (12..22).contains(&i) {
-                cut |= fresh > 0 && t + s + r == 0;
-            }
-            if i >= 22 {
-                assert!(restarted && cut && t > 0 && s > 0 && r > 0);
-            }
+    let [guided, visible, hidden, merged] = gpu.mega_guidance;
+    let [fresh, reused, bicubic, recovered] = gpu.direct_history;
+    println!(
+        "Guide {:?}, history {:?}, 96 lamps exact {exact:?}, sampled {filtered:?}, delta {residual:.3}",
+        gpu.mega_guidance, gpu.direct_history
+    );
+    assert!(guided > 0 && visible > 0 && hidden > 0 && merged > 0);
+    assert!(fresh > 0 && reused > 0 && bicubic > 0 && bicubic <= reused && recovered <= reused);
+    assert_eq!(gpu.gather_history, [0; 4]);
+    assert_eq!(gpu.reflection_resampling, [0; 4]);
+    let mut cut = false;
+    for i in 0..24 {
+        // Per-pixel denoisers on other signals must not disable MegaLights.
+        e.render_config.options.denoise = if i < 16 {
+            DenoiseMode::Off
+        } else {
+            DenoiseMode::RelaxAtrous
+        };
+        let step = if i == 6 {
+            FrameInput::WARMUP.with_camera_cut()
+        } else {
+            FrameInput::WARMUP
+        };
+        let stats = e
+            .step_frame(cam.clone(), step, false, None, phase)?
+            .metrics
+            .gpu_stream;
+        let [fresh, temporal, cubic, recovered] = stats.direct_history;
+        assert!(fresh > 0);
+        if temporal == 0 {
+            assert_eq!([cubic, recovered, stats.mega_guidance[0]], [0; 3]);
+            assert!((6..12).contains(&i));
+            cut = true;
         }
-    } else {
-        assert_eq!(direct, [0; 4]);
-    }
-    if mode == LightGuideMode::World {
-        let [queries, hits, extra, _] = guide;
-        assert!(queries > 0 && hits > 0 && hits <= queries && extra > 0 && extra <= hits);
-    } else {
-        assert_eq!(guide, [0; 4]);
+        if i >= 12 {
+            assert!(cut && temporal > 0 && cubic > 0 && stats.mega_guidance[0] > 0);
+        }
     }
     e.world.despawn(block);
     let first = capture(&mut e, &cam, phase, 1)?;
@@ -479,7 +437,7 @@ fn check_dense_lighting(mode: LightGuideMode, reuse: bool) -> Result<()> {
     println!("Flash {first_flash:?} exact {exact_flash:?}, red MAE {flash_error:.3}");
     assert!(exact_flash[0] > unblocked[0] + 15.);
     assert!((first_flash[0] - exact_flash[0]).abs() < 8.);
-    assert!(flash_error < 7.);
+
     // Leave a bright lamp on the right, plus 48 weak lamps on the left.
     // A single light changing visibility can dominate the entire receiver.
     let mut keep = Vec::new();
@@ -517,22 +475,14 @@ fn check_dense_lighting(mode: LightGuideMode, reuse: bool) -> Result<()> {
         e.world.despawn(id);
     }
     let removed = capture(&mut e, &cam, phase, 1)?;
-    println!(
-        "96 lamps, exact {exact:?}, raw {raw:?}, filtered {filtered:?}, drift {drift:.4} -> {residual:.4}"
-    );
     println!("Revealed {first:?} -> {after:?} vs {unblocked:?}, removed {removed:?} vs {dark:?}");
     assert!(exact[2] > exact[0] + 30. && unblocked[0] > exact[0] + 30.);
     assert!((0..3).all(|i| (filtered[i] - exact[i]).abs() < 5.));
-    assert!(residual < 1.4 && residual < drift * 0.15);
-    // Both proposal providers must drop stale visibility when blockers
-    // change, even if the motion/depth at the receiver are identical.
+    assert!((0..3).all(|i| (after[i] - unblocked[i]).abs() < 6.));
     assert!((first[0] - unblocked[0]).abs() < 9.);
-    if mode == LightGuideMode::World {
-        assert!(residual < 1.0 && drift < 12.);
-    }
-    assert!(
-        (0..3).all(|i| (after[i] - unblocked[i]).abs() < 6. && (removed[i] - dark[i]).abs() < 3.)
-    );
+    assert!(flash_error < 7.);
+    assert!(residual < 1.4);
+    assert!((0..3).all(|i| (removed[i] - dark[i]).abs() < 3.));
     Ok(())
 }
 
@@ -610,7 +560,6 @@ fn consumers_request_the_world_grid_and_vsm_owns_its_clear() -> Result<()> {
         indirect: IndirectMode::Ibl,
         reflections: SurfaceMode::Off,
         transmission: SurfaceMode::Off,
-        light_guide: LightGuideMode::Off,
         shadow: ShadowMode::Off,
         local_shadows: LocalShadows::Off,
         rays: SecondaryRays::Screen,

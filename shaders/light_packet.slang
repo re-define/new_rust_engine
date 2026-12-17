@@ -1,62 +1,46 @@
-// The index map stores a packet number or one of two sentinels. Empty
-// cells and cheap analytic lights need no shadow packet at all.
-static const uint NO_LIGHTS=0xffffffffu;
-static const uint ANALYTIC_ONLY=0xfffffffeu;
-static const uint CELL_COUNT=7u;
-static const uint CELL_REPAIR=8u;
-static const uint CELL_ANALYTIC=16u;
-static const uint CELL_DENSE=32u;
-static const uint CELL_RANDOM=64u;
-static const uint CELL_NOISY=128u;
+#ifndef LIGHT_PACKET_INCLUDED
+#define LIGHT_PACKET_INCLUDED
+#include "light_proposal.slang"
 
-// The 2x2 representative and the previous-frame lookup must agree even
-// at the last partially covered block of an odd-sized viewport.
-uint2 lightRepresentative(uint noise,uint2 block,uint2 size,uint frame) {
-    float2 u=shiftedRanks(fixedRanks(noise,block),frame);
-    return min(2*block+uint2(2*u),size-1);
+// Rotate the checkerboard over all four representatives in four frames.
+uint2 lightRepresentative(uint2 cell,uint2 size,uint frame) {
+    uint phase=(cell.x&1u)+2*cell.y+frame;
+    return min(cell*2+uint2((phase>>1)&1u,1u-(phase&1u)),size-1);
 }
 
-struct LightCell {
-    float3 p;
-    uint normal, receiver, flags, anchor, support;
-    SelectedLights lights;
-};
-
-// 48 bytes. The grid uses <=12 bits per light index. Preserve full
-// precision weights, including the sign of a measured shadow miss.
+// A fixed screen address lets stochastic upsampling cross group borders.
+// The compact work list contains addresses, never a second copy of a packet.
 struct LightPacket {
     float3 p;
     uint normal;
-    uint pixel,receiver;
     uint2 ids;
     float4 weight;
 };
-LightPacket encodePacket(LightCell c,uint pixel) {
-    LightPacket a;
-    a.p=c.p;
-    a.normal=c.normal;
-    a.pixel=pixel;
-    a.receiver=c.receiver;
-    a.ids=c.lights.id.xz|(c.lights.id.yw<<12);
-    a.ids.x|=c.flags<<24;
-    a.ids.y|=c.anchor<<24;
-    a.weight=c.lights.weight;
-    return a;
+LightPacket encodePacket(float3 p,float3 normal,SelectedLights selected) {
+    static_assert(sizeof(LightPacket)==STRIDE_LIGHT_PACKET,"MegaLights packet layout");
+    LightPacket packet;
+    packet.p=p;
+    packet.normal=packDirection16(normal);
+    packet.ids=selected.sample.xz|(selected.sample.yw<<16);
+    packet.weight=selected.weight;
+    return packet;
 }
-LightCell decodePacket(LightPacket a) {
-    LightCell c;
-    c.p=a.p;
-    c.normal=a.normal;
-    c.receiver=a.receiver;
-    c.flags=a.ids.x>>24;
-    c.anchor=a.ids.y>>24;
-    c.support=0;
-    c.lights.id=uint4(a.ids.x,a.ids.x>>12,a.ids.y,a.ids.y>>12)&4095u;
-    c.lights.weight=a.weight;
-    return c;
+SelectedLights decodePacket(LightPacket packet) {
+    SelectedLights result;
+    result.sample=uint4(packet.ids.x,packet.ids.x>>16,packet.ids.y,packet.ids.y>>16)&65535u;
+    result.weight=packet.weight;
+    return result;
 }
-
-LightPacket* lightPackets(uint64_t address,uint2 size) {
-    static_assert(sizeof(LightPacket)==STRIDE_LIGHT_PACKET, "LightPacket stride differs from host allocation");
-    return (LightPacket*)(address+uint64_t(size.x)*size.y*4);
+float upsampleWeight(float2 offset,float planeError,float normalDot) {
+    float normal=1-saturate(acos(saturate(normalDot))*(1.8/3.14159265));
+    float2 tent=max(0,2-abs(offset));
+    return tent.x*tent.y*exp2(-5000*planeError*planeError)*normal*normal;
 }
+uint selectBilinear(float4 weights,float u) {
+    float value=u*dot(weights,1.0);
+    if(weights.x>0 && value<=weights.x)return 0;
+    if(weights.y>0 && value<=weights.x+weights.y)return 1;
+    if(weights.z>0 && value<=weights.x+weights.y+weights.z)return 2;
+    return 3;
+}
+#endif

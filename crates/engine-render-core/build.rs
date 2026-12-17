@@ -257,7 +257,23 @@ fn main() {
         .clamp(1, 6);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            fs::write(out_dir.join("stbn.rg8"), blue_noise::bake()).expect("write sampling atlas");
+            // Changing a shader should not re-bake millions of noise ranks.
+            let atlas = out_dir.join("stbn.rgba8");
+            let stamp = out_dir.join("stbn.source");
+            let key = format!(
+                "{}x{}:{}",
+                layout::NOISE_TILE_SIDE,
+                layout::NOISE_FRAMES_PER_ROW,
+                include_str!("src/lighting_luts/blue_noise.rs")
+            );
+            let size = 4 * u64::from(layout::NOISE_ATLAS_SIDE).pow(2);
+            if fs::metadata(&atlas).is_ok_and(|m| m.len() == size)
+                && fs::read_to_string(&stamp).is_ok_and(|s| s == key)
+            {
+                return;
+            }
+            fs::write(atlas, blue_noise::bake()).expect("write sampling atlas");
+            fs::write(stamp, key).expect("write sampling source stamp");
         });
         for i in 0..workers {
             let tasks = targets.iter().skip(i).step_by(workers);

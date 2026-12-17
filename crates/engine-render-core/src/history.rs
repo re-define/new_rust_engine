@@ -220,7 +220,7 @@ impl ViewHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DirectMode, LightGuideMode, LightSamples, ReflectionCache, SurfaceMode};
+    use crate::{DirectMode, LightSamples, ReflectionCache, SurfaceMode};
 
     fn active() -> Inputs {
         let config = RenderConfig::default();
@@ -246,8 +246,6 @@ mod tests {
         let a = active();
         let mut b = a;
         b.options.light_samples = LightSamples::One;
-        b.options.light_guide = LightGuideMode::World;
-        b.options.restir.direct = true;
         b.options.exposure = crate::CameraExposure::Fixed { gain_ev: -1. };
         let (reuse, reset) = b.compare(a);
         assert!(reuse.shadow && reuse.direct && reuse.indirect && reuse.reflection);

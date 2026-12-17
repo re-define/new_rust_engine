@@ -12,7 +12,7 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     GpuCamera cam = *(GpuCamera*)pc.camera;
     uint2 extent = cam.screen_and_counts.xy;
     uint2 grid = probeGrid(extent);
-    if(all(id.xy==0) && pc.history!=0) {
+    if(all(id.xy==0)) {
         stampPixels(cam,pc.historyDst,traceMode(cam));
     }
     if(lane==0)liveProbes=0;
@@ -44,7 +44,7 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     uint idx = id.x + id.y*extent.x;
     Surface s;
     if (!loadSurface(cam,id.xy,s) || !any(s.diffuse > 0)) {
-        if (pc.history != 0) ((uint4*)pc.historyDst)[idx] = 0;
+        ((uint4*)pc.historyDst)[idx] = 0;
         if(pc.rayLights!=0)((uint*)pc.rayLights)[idx]=packPair(float2(65504,0));
         return;
     }
@@ -97,19 +97,17 @@ void cs_resolve(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
     incrementCounter(viewFeedback(cam),FB_GI_PIXELS);
     float4 value = covered ? sum/max(total,0.005) : float4(0);
     guide=covered?guide/max(total,0.005):float2(0);
-    float change=pc.history==2?smoothstep(0.32,0.85,guide.y):0;
+    float change=pc.historySrc!=0?smoothstep(0.32,0.85,guide.y):0;
     if(pc.rayLights!=0) {
         float distance=guide.x>1.e-5?min(1.0/guide.x,65504.0):65504.0;
         float bias=change*saturate(lightLuma(value.rgb)*2.0);
         ((uint*)pc.rayLights)[idx]=packPair(float2(distance,bias));
     }
-    if (pc.history != 0) {
-        uint age;
-        uint lights=historyLighting(cam,s.p);
-        value = accumulate(cam,id.xy,s.n,motion,value,lights,covered,change,age);
-        if(!covered && age>0)incrementCounter(viewFeedback(cam),FB_GI_HISTORY_RESCUE);
-        ((uint4*)pc.historyDst)[idx] = encodePixel(value,depth,motion.w,age,s.n,lights);
-    }
+    uint age;
+    uint lights=historyLighting(cam,s.p);
+    value = accumulate(cam,id.xy,s.n,motion,value,lights,covered,change,age);
+    if(!covered && age>0)incrementCounter(viewFeedback(cam),FB_GI_HISTORY_RESCUE);
+    ((uint4*)pc.historyDst)[idx] = encodePixel(value,depth,motion.w,age,s.n,lights);
     float4 indirect = gStorageImages[pc.indirect][id.xy];
     indirect.rgb += s.diffuseScale * value.rgb;
     gStorageImages[pc.indirect][id.xy] = indirect;

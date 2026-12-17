@@ -1,232 +1,198 @@
-#include "direct_signal.slang"
-
-// HDR history is captured before the spatial pass. Store RMS rather
-// than Y^2 in the second half to avoid a 256-unit highlight ceiling.
-// Visibility-only lobes use the same pair for unoccluded luminance and
-// a short-term estimate of coverage. Never mix these two record types.
-static const uint VISIBILITY_RECORD=1u<<16;
-struct DirectRecord {
-    uint2 color, moments;
-    uint2 receiver;
-    uint ages, support;
-};
-uint* directStamp(GpuCamera cam,uint64_t base) {
-    static_assert(sizeof(DirectRecord)==STRIDE_DIRECT_RECORD, "DirectRecord stride differs from host allocation");
-    return (uint*)((DirectRecord*)base+cam.screen_and_counts.x*cam.screen_and_counts.y);
+// Bilinear for the moments and age. For color, upgrade to a 12-tap
+// Catmull-Rom only if all depth-tested taps exist. Dropping the corners
+// matches the separable five-fetch texture approximation.
+float4 cubicWeights(float x) {
+    float x2=x*x,x3=x2*x;
+    return float4(-0.5*x+x2-0.5*x3,1-2.5*x2+1.5*x3,
+                  0.5*x+2*x2-1.5*x3,0.5*(x3-x2));
 }
-float2 readMoments(uint v) {
-    float2 m=unpackPair(v);
-    return float2(m.x,m.y*m.y);
-}
-uint storeMoments(float2 m) {
-    return packPair(min(65504,float2(m.x,sqrt(max(m.y,0)))));
-}
-float2 directMoments(float3 rgb) {
-    float y=lightLuma(rgb);
-    return float2(y,y*y);
-}
-struct DirectHistory {
-    float3 d,s;
-    float2 ages,md,ms;
-};
-
-bool changedVisibility(GpuCamera cam,uint2 px,float4 motion) {
-    if(pc.oldTiles==0)return false;
-    uint2 size=cam.screen_and_counts.xy;
-    uint tile=px.x/8+px.y/8*((size.x+7)/8);
-    VisibilityGuide now=((VisibilityTile*)(pc.tiles+16))[tile].votes;
-    VisibilityGuide old=readGuide(cam,pc.oldTiles,(float2(px)+0.5)/size,motion);
-    return visibilityChanged(now,old);
-}
-
-// Reject taps separately before normalizing the bilinear footprint. At
-// boundaries a valid minority may be all that survives reprojection.
-bool gatherDirect(GpuCamera cam,uint2 px,Receiver s,bool coverage,out DirectHistory old) {
+bool gatherDirect(GpuCamera cam,uint2 px,float4 motion,float noV,uint lights,
+                  out DirectHistory old,out bool cubic) {
     old=(DirectHistory)0;
-    if(pc.previous==0 || s.motion.z<=0)return false;
-    if(!validSignal(cam,directStamp(cam,pc.previous),pc.sampleStride))return false;
-    if(!coverage && changedVisibility(cam,px,s.motion))return false;
-    HistoryPlane plane=previousPlane(cam,s.motion,float2(px),s.n,s.lighting);
-    float sum=0;
-    [unroll]for(uint k=0;k<4;k++) {
-        int2 tap=int2(floor(plane.pixel))+int2(k&1u,k>>1u);
-        if(any(tap<0)||any(tap>=int2(cam.screen_and_counts.xy)))continue;
-        float2 b=1-abs(float2(tap)-plane.pixel);
+    cubic=false;
+    if(pc.previous==0 || motion.z<=0)return false;
+    if(!validSignal(cam,directStamp(cam,pc.previous),pc.stride))return false;
+    float2 previous=previousPixel(cam,float2(px),motion);
+    uint2 size=cam.screen_and_counts.xy;
+    if(any(previous<0) || any(previous>=size))return false;
+    int2 base=int2(floor(previous));
+    float2 f=frac(previous);
+    float4 wx=cubicWeights(f.x),wy=cubicWeights(f.y);
+    DirectRecord* history=(DirectRecord*)pc.previous;
+    float3 cd=0,cs=0;
+    float sum=0,csum=0;
+    bool complete=all(base>=1) && all(base+2<int2(size));
+    [unroll]for(uint i=0;i<4;i++) {
+        int2 d=int2(i&1u,i>>1);
+        int2 q=base+d;
+        if(any(q>=int2(size)))continue;
+        DirectRecord r=history[indexOf(size,uint2(q))];
+        if(!directTap(r.receiver,motion,noV,lights)) { complete=false;continue; }
+        float2 b=1-abs(float2(d)-f);
         float w=b.x*b.y;
-        if(w<1e-5)continue;
-        DirectRecord a=((DirectRecord*)pc.previous)[indexOf(cam,uint2(tap))];
-        if(((a.support&VISIBILITY_RECORD)!=0)!=coverage)continue;
-        float roughness=float(a.support>>24u)/255;
-        float match=compatible(plane,a.receiver,tap);
-        if(match<0.6 || abs(s.roughness-roughness)>0.08)continue;
-        w*=match;
+        float3 diffuse=unpackRadiance(r.color.x),specular=unpackRadiance(r.color.y);
+        old.diffuse+=diffuse*w;
+        old.specular+=specular*w;
+        old.age+=unpackPair(r.support).x*w;
+        old.md+=readMoments(r.moments.x)*w;
+        old.ms+=readMoments(r.moments.y)*w;
         sum+=w;
-        old.d+=w*unpackRadiance(a.color.x);
-        old.s+=w*unpackRadiance(a.color.y);
-        old.md+=w*(coverage?unpackPair(a.moments.x):readMoments(a.moments.x));
-        old.ms+=w*(coverage?unpackPair(a.moments.y):readMoments(a.moments.y));
-        old.ages+=w*unpackPair(a.ages);
+        float t=wx[d.x+1]*wy[d.y+1];
+        cd+=diffuse*t;
+        cs+=specular*t;
+        csum+=t;
     }
-    if(sum<0.01)return false;
-    old.d/=sum; old.s/=sum;
-    old.md/=sum; old.ms/=sum;
-    old.ages/=sum;
+    if(sum<1.e-5)return false;
+    if(complete) {
+        [unroll]for(uint k=0;k<8;k++) {
+            int2 xy=int2(k&1u,(k&2u)!=0?2:-1);
+            int2 d=k<4?xy:xy.yx;
+            float w=wx[d.x+1]*wy[d.y+1];
+            DirectRecord r=history[indexOf(size,uint2(base+d))];
+            complete=complete && directTap(r.receiver,motion,noV,lights);
+            cd+=unpackRadiance(r.color.x)*w;
+            cs+=unpackRadiance(r.color.y)*w;
+            csum+=w;
+        }
+    }
+    cubic=complete && csum>0.5;
+    old.diffuse=cubic?max(0,cd/csum):old.diffuse/sum;
+    old.specular=cubic?max(0,cs/csum):old.specular/sum;
+    old.age/=sum;
+    old.md/=sum;
+    old.ms/=sum;
     return true;
 }
 
 struct Neighborhood {
-    float3 sum,squares;
-    float count;
+    float3 d,s;
+    float valid;
 };
-void includeLobe(inout Neighborhood b,float3 v) {
-    float3 ycc=directChroma(v);
-    b.sum+=ycc;
-    b.squares+=ycc*ycc;
-    b.count++;
-}
-void directNeighborhood<let coverage:bool>(GpuCamera cam,uint2 px,Receiver s,
-                        out Neighborhood diffuse,out Neighborhood specular) {
-    diffuse=specular=(Neighborhood)0;
-    // Same subpixel in each adjacent cell. A 3x3 footprint at pixel
-    // spacing one would count the same four shadow rays up to four times.
-    [loop]for(int k=0;k<9;k++){
-        int2 tap=int2(px)+int2(k%3-1,k/3-1)*int(pc.sampleStride);
-        if(any(tap<0)||any(tap>=int2(cam.screen_and_counts.xy)))continue;
-        DirectSignal a=((DirectSignal*)pc.source)[indexOf(cam,uint2(tap))];
-        if(a.quality==0 || visibilityOnly(a)!=coverage)continue;
-        if(k!=4) {
-            float4 m=gTextures[pc.motion].Load(int3(tap,0));
-            if(m.w!=s.motion.w || abs(m.z-s.motion.z)>max(0.05,s.motion.z*0.06))continue;
-            float3 n;float roughness,alpha;bool voxel;
-            if(!unpackGbufNormal(gTextures[pc.normal].Load(int3(tap,0)),n,roughness,voxel,alpha) ||
-                dot(s.n,n)<0.94 || abs(roughness-s.roughness)>0.12)continue;
-        }
-        float3 d=unpackRadiance(a.diffuse),v=unpackRadiance(a.specular);
-        if(coverage) {
-            // Count each lobe only when the light can excite it.
-            float2 bound=visibilityBounds(a);
-            if(bound.x>0) { diffuse.sum.x+=saturate(lightLuma(d)/bound.x); diffuse.count++; }
-            if(bound.y>0) { specular.sum.x+=saturate(lightLuma(v)/bound.y); specular.count++; }
-        } else {
-            includeLobe(diffuse,d);
-            includeLobe(specular,v);
+groupshared Neighborhood directTile[CACHE_TEXELS];
+
+struct Bounds {
+    float3 meanD,meanS,devD,devS;
+};
+Bounds directBounds(uint center,Neighborhood current) {
+    Bounds b=(Bounds)0;
+    float total=0;
+    [unroll]for(int dy=-2;dy<=2;dy++) {
+        [unroll]for(int dx=-2;dx<=2;dx++) {
+            if(abs(dx)+abs(dy)==4)continue;
+            Neighborhood a=directTile[center+dy*CACHE_EDGE+dx];
+            float3 d=a.d-current.d,s=a.s-current.s;
+            b.meanD+=d*a.valid;
+            b.meanS+=s*a.valid;
+            b.devD+=d*d*a.valid;
+            b.devS+=s*s*a.valid;
+            total+=a.valid;
         }
     }
-}
-void resolveDirectLobe(Neighborhood region,float limit,float3 value,
-                       inout float3 prior,inout float2 moments,inout float age,out float trust) {
-    float3 avg=region.sum/region.count;
-    float3 sigma=sqrt(max(0,region.squares/region.count-avg*avg));
-    float3 radius=sigma*(1+3*saturate((4-limit)*0.5));
-    float3 current=directChroma(value);
-    float3 before=directChroma(prior);
-    float3 fixed=clamp(before,min(current,avg-radius),max(current,avg+radius));
-    trust=saturate(1-length((before-fixed)/max(0.1,radius)));
-    float3 bounded=max(0,directColor(lerp(fixed,before,trust)));
-    age=min(age+1,min(limit,lerp(4.0,12.0,trust)));
-    prior=lerp(bounded,value,1.0/age);
-    moments=lerp(moments,directMoments(value),1.0/age);
+    float inv=rcp(max(total,1.));
+    b.meanD*=inv;
+    b.meanS*=inv;
+    b.devD=sqrt(max(0,b.devD*inv-b.meanD*b.meanD));
+    b.devS=sqrt(max(0,b.devS*inv-b.meanS*b.meanS));
+    b.meanD+=current.d;
+    b.meanS+=current.s;
+    return b;
 }
 
-void resolveSelectedLights(GpuCamera cam,uint2 px,Receiver s,DirectSignal raw,
-                           bool valid,inout DirectHistory a,out float2 trust) {
-    float3 d=unpackRadiance(raw.diffuse),v=unpackRadiance(raw.specular);
-    float limit=maxDirectFrames(raw);
-    trust=0;
-    Neighborhood diffuse,specular;
-    directNeighborhood<false>(cam,px,s,diffuse,specular);
-    if(valid) {
-        resolveDirectLobe(diffuse,limit,d,a.d,a.md,a.ages.x,trust.x);
-        resolveDirectLobe(specular,limit,v,a.s,a.ms,a.ages.y,trust.y);
-    } else {
-        // A disocclusion needs a spatial color estimate. Preserve sharp
-        // lobes and track moments of the *observation*, never the estimate.
-        a.ages=1;
-        float variation=saturate((limit-2.0)/2);
-        a.d=lerp(d,max(0,directColor(diffuse.sum/diffuse.count)),variation);
-        a.s=lerp(v,max(0,directColor(specular.sum/specular.count)),variation*smoothstep(0.10,0.26,s.roughness));
-        a.md=directMoments(d);
-        a.ms=directMoments(v);
-    }
-}
-
-// A fully enumerated set of emitters still gives one Bernoulli test per
-// area light. On a thin receiver the 3x3 footprint can contain only that
-// one test. Clipping history to its range would alternate light and dark.
-void resolveVisibility(GpuCamera cam,uint2 px,Receiver s,DirectSignal raw,
-                       bool valid,inout DirectHistory a) {
-    float3 d=unpackRadiance(raw.diffuse),v=unpackRadiance(raw.specular);
-    float2 upper=visibilityBounds(raw);
-    float2 current=saturate(float2(lightLuma(d),lightLuma(v))/max(upper,1e-6));
-    float2 fast=current;
-    if(valid) {
-        float2 last=float2(a.md.x,a.ms.x);
-        float2 previous=saturate(float2(lightLuma(a.d),lightLuma(a.s))/max(last,1e-6));
-        fast=lerp(float2(a.md.y,a.ms.y),current,0.25);
-        // A remote blocker can change without touching the receiver's
-        // revision. Require spatial agreement or sustained temporal evidence.
-        float2 change=smoothstep(0.45,0.75,abs(previous-fast));
-        if(any(abs(current-previous)>0.65)) {
-            Neighborhood diffuse,specular;
-            directNeighborhood<true>(cam,px,s,diffuse,specular);
-            float2 n=float2(diffuse.count,specular.count);
-            float2 mean=float2(diffuse.sum.x,specular.sum.x)/max(n,1);
-            float2 jump=smoothstep(0.72,0.92,abs(mean-previous));
-            change=max(change,select(n>=6,jump,0));
-        }
-        fast=lerp(fast,current,change);
-        // Reapply the new unshadowed response per lobe. Shorten history
-        // on motion and discard it on a large change of material response.
-        float speed=length(s.motion.xy*float2(cam.screen_and_counts.xy));
-        float limit=lerp(32.0,4.0,saturate(speed*0.5));
-        float2 agreement=min(last,upper)/max(max(last,upper),1e-6);
-        float2 history=min(a.ages,(limit-1)*saturate(2*agreement-1)*agreement*agreement);
-        a.ages=1+history*(1-change);
-        float2 w=(1-1/a.ages)*min(upper/max(last,1e-6),2);
-        a.d=d/a.ages.x+a.d*w.x;
-        a.s=v/a.ages.y+a.s*w.y;
-    } else {
-        a.ages=1;
-        a.d=d;
-        a.s=v;
-    }
-    a.md=float2(upper.x,fast.x);
-    a.ms=float2(upper.y,fast.y);
+// Use the same pre-exposed scale for the confidence floor, but keep the
+// persistent signal in scene units. A change of EV never changes its energy.
+float3 temporalLobe(float3 old,float3 current,float3 mean,float3 radius,
+                    float floorWidth,float maxFrames,float oldAge,
+                    inout float2 moments,out float confidence,out float age) {
+    float3 prev=directChroma(old);
+    float3 lo=min(current,mean-radius),hi=max(current,mean+radius);
+    float3 clipped=clamp(prev,lo,hi);
+    float3 displacement=(clipped-prev)/max(floorWidth,(hi-lo)*0.5);
+    confidence=saturate(1-length(displacement));
+    float3 history=directColor(lerp(clipped,prev,confidence));
+    age=min(oldAge+1,min(lerp(4.,12.,confidence),maxFrames));
+    float3 rgb=max(directColor(current),0);
+    moments=lerp(moments,directMoments(rgb),1/age);
+    return max(0,lerp(history,rgb,1/age));
 }
 
 [shader("compute")]
 [numthreads(8,8,1)]
-void cs_direct(uint3 id:SV_DispatchThreadID) {
+void cs_direct(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
-    uint2 px=id.xy;
-    if(any(px>=cam.screen_and_counts.xy))return;
-    uint i=indexOf(cam,px);
-    if(i==0)stampSignal(cam,directStamp(cam,pc.current),pc.sampleStride);
-    DirectSignal raw=((DirectSignal*)pc.source)[i];
+    uint2 px=gid.xy*8+tid.xy;
+    uint2 size=cam.screen_and_counts.xy;
+    DirectSignal* input=(DirectSignal*)pc.source;
+    float exposure=lightingExposure(cam,pc.exposure,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
+    [loop]for(uint k=lane;k<CACHE_TEXELS;k+=64) {
+        int2 q=int2(gid.xy*8+uint2(k%CACHE_EDGE,k/CACHE_EDGE))-2;
+        Neighborhood a=(Neighborhood)0;
+        if(all(q>=0) && all(q<int2(size))) {
+            DirectSignal raw=input[indexOf(size,uint2(q))];
+            if(supportedDirect(raw)) {
+                a.d=directChroma(unpackRadiance(raw.diffuse));
+                a.s=directChroma(unpackRadiance(raw.specular));
+                a.s*=min(1.,(16*sqrt(65504.))/(exposure*max(a.s.x,1.e-6)));
+                a.valid=1;
+            }
+        }
+        directTile[k]=a;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(any(px>=size))return;
+    uint index=indexOf(size,px);
+    if(index==0)stampSignal(cam,directStamp(cam,pc.current),pc.stride);
     DirectRecord* output=(DirectRecord*)pc.current;
+    DirectSignal raw=input[index];
     Receiver s;
-    if(raw.quality==0 || !receiver(cam,px,s)){
-        output[i]=(DirectRecord)0;
+    if(raw.quality==0 || !receiver(cam,px,s)) {
+        output[index]=(DirectRecord)0;
         return;
     }
-    bool coverage=visibilityOnly(raw);
-    s.lighting=mixBits(localRevision(cam,s.p)^cam.surfaceEpoch^
-        (cam.camera_flags&CAMERA_FLAG_LOCAL_SHADOW))>>18;
-    DirectHistory a;
-    bool valid=gatherDirect(cam,px,s,coverage,a);
+    float4 motion=gTextures[pc.motion].Load(int3(px,0));
+    uint lights=directRevision(cam,s.p);
+    float shading=directConfidence(raw);
+    DirectHistory history;
+    bool cubic;
+    bool reuse=gatherDirect(cam,px,motion,s.noV,lights,history,cubic);
+    bool fresh=supportedDirect(raw);
+    uint64_t fb=viewFeedback(cam);
+    accumulateCounter(fb,FB_DIRECT_VALID,uint(fresh));
+    accumulateCounter(fb,FB_DIRECT_REUSE,uint(reuse));
+    accumulateCounter(fb,FB_DIRECT_BICUBIC,uint(cubic));
+    accumulateCounter(fb,FB_DIRECT_RECOVERED,uint(!fresh && reuse));
+    if(!fresh && !reuse) {
+        output[index]=(DirectRecord)0;
+        return;
+    }
     float2 trust=1;
-    if(coverage)resolveVisibility(cam,px,s,raw,valid,a);
-    else resolveSelectedLights(cam,px,s,raw,valid,a,trust);
-
-    DirectRecord result;
-    result.color=uint2(packRadiance(a.d),packRadiance(a.s));
-    result.moments=coverage?uint2(packPair(a.md),packPair(a.ms)):
-        uint2(storeMoments(a.md),storeMoments(a.ms));
-    result.receiver=guide(s,1);
-    result.ages=packPair(a.ages);
-    uint2 t=uint2(round(trust*255));
-    result.support=t.x|(t.y<<8)|(coverage?VISIBILITY_RECORD:0)|(uint(round(s.roughness*255))<<24);
-    output[i]=result;
+    if(fresh) {
+        uint center=tid.x+2+(tid.y+2)*CACHE_EDGE;
+        Neighborhood current=directTile[center];
+        if(reuse) {
+            Bounds b=directBounds(center,current);
+            float maxFrames=maxDirectFrames(shading);
+            float scale=1+3*saturate((4-maxFrames)*0.5);
+            float2 ages;
+            history.diffuse=temporalLobe(history.diffuse,current.d,b.meanD,b.devD*scale,
+                0.1/exposure,maxFrames,history.age,history.md,trust.x,ages.x);
+            history.specular=temporalLobe(history.specular,current.s,b.meanS,b.devS*scale,
+                0.1/exposure,maxFrames,history.age,history.ms,trust.y,ages.y);
+            history.age=0.5*(ages.x+ages.y);
+        } else {
+            history.diffuse=max(0,directColor(current.d));
+            history.specular=max(0,directColor(current.s));
+            history.md=directMoments(history.diffuse);
+            history.ms=directMoments(history.specular);
+            history.age=1;
+        }
+    }
+    DirectRecord r;
+    // Stochastic rounding keeps sub-LSB changes alive over many updates.
+    float rank=reuse?interleavedGradient(px,cam.screen_and_counts.w):0.5;
+    r.color=uint2(packRadiance(history.diffuse,rank),packRadiance(history.specular,rank));
+    r.moments=uint2(storeMoments(history.md),storeMoments(history.ms));
+    r.receiver=uint2(packGuide(s.depth,motion.w,1),historyNormal(s.n,lights));
+    r.confidence=packPair(trust);
+    r.support=packPair(float2(round(history.age*8)/8,shading));
+    output[index]=r;
 }
-
-#include "direct_spatial.slang"

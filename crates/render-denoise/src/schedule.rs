@@ -1,5 +1,5 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
-use crate::{RelaxAtrousDenoiser, SpatialDirect, Temporal};
+use crate::{RelaxAtrousDenoiser, Temporal};
 use engine_render_core::{RenderSystemGraph, SystemSpec as S};
 
 pub fn add_shadow_filter(g: &mut RenderSystemGraph) {
@@ -14,29 +14,6 @@ pub fn add_shadow_filter(g: &mut RenderSystemGraph) {
             ])
             .writes(&["FilteredShadow"]),
         Temporal::Shadow,
-    );
-}
-
-pub fn add_direct_filters(g: &mut RenderSystemGraph) {
-    g.add(
-        S::new("TemporalDirect")
-            .reads(&[
-                "StochasticDirect",
-                "LightVisibility",
-                "MotionVectors",
-                "Visibility",
-                "View",
-                "GBuffer",
-                "WorldLightGrid",
-            ])
-            .writes(&["DirectHistory"]),
-        Temporal::Direct,
-    );
-    g.add(
-        S::new("SpatialDirect")
-            .reads(&["DirectHistory", "StochasticDirect", "Visibility", "View"])
-            .writes(&["Direct", "DiffuseExitance"]),
-        SpatialDirect,
     );
 }
 

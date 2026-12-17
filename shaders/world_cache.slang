@@ -1,6 +1,7 @@
 #ifndef WORLD_CACHE_INCLUDED
 #define WORLD_CACHE_INCLUDED
 #include "world_lights.slang"
+#include "sampling/hash.slang"
 
 // Four consecutive probes in a power-of-two directory. Zero is empty.
 // Keep the full spatial identity behind a compact surface discriminator.
@@ -92,11 +93,7 @@ uint worldKey(SurfaceRecord s) {
 // Single-word XXHash32 permutation. Take high bits, then walk across
 // alignment boundaries. A hole after eviction never ends a search early.
 uint worldStart(uint key) {
-    uint x=key+0x165667b1u;
-    x=((x<<17)|(x>>15))*0x27d4eb2fu;
-    x=(x^(x>>15))*0x85ebca77u;
-    x=(x^(x>>13))*0xc2b2ae3du;
-    return (x^(x>>16))>>(32u-WC_SLOT_BITS);
+    return scalarHash32(key)>>(32u-WC_SLOT_BITS);
 }
 // The screen and hardware material paths can put several thin layers
 // in one UE-style address. Give them distinct 32-bit CAS tags in the

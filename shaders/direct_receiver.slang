@@ -25,21 +25,3 @@ bool loadReceiver(GpuCamera cam,uint64_t vis,uint2 px,out DirectReceiver s) {
 LightResponse localResponse(GpuLight l,DirectReceiver s) {
     return evalLocalLight(l,s.p,s.n,s.v,s.reflection,s.albedo,s.metal,s.rough,s.shading,s.alpha,s.layers);
 }
-
-// Generation and reuse must evaluate the same unoccluded target. Only
-// generation separates its deterministic anchor from the guided tail.
-struct LightTarget {
-    float strength, guide;
-    float mass() { return strength*guide; }
-};
-LightTarget lightTarget(GpuCamera cam,DirectReceiver s,GpuLight l,uint id,
-                        VisibilityGuide history,bool guided) {
-    float y=max(0.,lightLuma(combined(localResponse(l,s))));
-    LightTarget target={logImportance(y),1.0};
-    if(guided && (uint(l.shape_params.w)&2u)!=0) {
-        // The CPU appends scalar ratios after the live 64-byte light prefix.
-        float* ratios=(float*)((GpuLight*)cam.primaryLights+cam.screen_and_counts.z);
-        target.guide=guideWeight(history,lightKey(l),y*ratios[id]);
-    }
-    return target;
-}

@@ -1,7 +1,7 @@
 //! Fixed receiver, live animation. Do not use WARMUP for measured frames.
 //! A camera-only still misses invalidations caused by actors outside the crop.
 use super::*;
-use engine_render_core::{DenoiseMode, ResamplingOptions};
+use engine_render_core::DenoiseMode;
 
 const EXTENT: [u32; 2] = [1280, 720];
 const FRAMES: u32 = 224;
@@ -76,8 +76,8 @@ fn stationary_wet_paving_under_moving_crowd() -> Result<()> {
 
 #[test]
 #[ignore = "requires Vulkan NV clusters and Afterlight assets"]
-fn resampled_wet_paving_with_moving_crowd_and_live_switches() -> Result<()> {
-    check_neon_floor(Scenario::Reuse)
+fn wet_paving_keeps_independent_histories_during_provider_changes() -> Result<()> {
+    check_neon_floor(Scenario::Reflection)
 }
 
 #[test]
@@ -90,11 +90,11 @@ fn stationary_wet_paving_with_interactive_clock_and_async_streaming() -> Result<
 enum Scenario {
     Fixed,
     Interactive,
-    Reuse,
+    Reflection,
 }
 
 fn check_neon_floor(scenario: Scenario) -> Result<()> {
-    let resample = scenario == Scenario::Reuse;
+    let resample = scenario == Scenario::Reflection;
     let interactive = scenario == Scenario::Interactive;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let path = root.join("scenes/afterlight");
@@ -130,15 +130,7 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
         strip(714, 340, 709, 367, 7),
         strip(760, 340, 755, 367, 7),
     ];
-    let enabled = ResamplingOptions {
-        direct: true,
-        indirect: true,
-        reflection: true,
-    };
-    // Change settings after the same renderer has already drawn default frames.
-    if resample {
-        engine.render_config.options.restir = enabled;
-    }
+    engine.render_config.options.reflection_resampling = resample;
     let mut totals = [[0u64; 4]; 3];
     const PRE: u32 = 48;
     let fixed = FrameInput::offline(60)?;
@@ -182,7 +174,12 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
         }
         let frame = draw(&mut engine, i, i == 0, i >= PRE)?;
         if i >= PRE {
-            for (total, counters) in totals.iter_mut().zip(frame.metrics.gpu_stream.resampling) {
+            let stats = frame.metrics.gpu_stream;
+            for (total, counters) in totals.iter_mut().zip([
+                stats.direct_history,
+                stats.gather_history,
+                stats.reflection_resampling,
+            ]) {
                 for (sum, n) in total.iter_mut().zip(counters) {
                     *sum += u64::from(n);
                 }
@@ -211,115 +208,48 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
         near > adjacent + 15.,
         "lost near reflection: {near} vs {adjacent}"
     );
-    eprintln!("neon-floor reuse {totals:?}");
+    let [direct, gi, specular] = totals;
+    eprintln!("neon-floor direct {direct:?}, gather {gi:?}, specular {specular:?}");
+    assert!(direct[0] > 0 && direct[1] > 0 && direct[2] > 0 && direct[2] <= direct[1]);
+    assert!(gi[0] > 0 && gi[1] > 0);
     if resample {
-        // This view contains no stochastic light tail. Test DI reuse on
-        // dense panels in lights.rs, including the independent cut test.
-        let [direct, gi, specular] = totals;
-        assert_eq!(direct, [0; 4]);
-        for [fresh, temporal, spatial, selected] in [gi, specular] {
-            assert!(fresh > 0 && temporal > 0 && spatial > 0 && selected > 0);
-            assert!(temporal + spatial <= fresh && selected <= temporal + spatial);
-        }
-        let mut i = PRE + FRAMES;
-        // Allow for delayed feedback. An uninterrupted stream should never
-        // lose all its previous samples as another stream is toggled. A
-        // restarted stream must have a fresh-only frame before it recovers.
-        for mode in [
-            ResamplingOptions {
-                direct: false,
-                ..enabled
-            },
-            ResamplingOptions {
-                indirect: false,
-                ..enabled
-            },
-            enabled,
-            ResamplingOptions {
-                reflection: false,
-                ..enabled
-            },
-            enabled,
-        ] {
-            let before = engine.render_config.options.restir;
-            engine.render_config.options.restir = mode;
-            let mut cold = [false; 2];
-            let mut last = [[0; 4]; 3];
-            for _ in 0..12 {
-                last = draw(&mut engine, i, false, false)?
-                    .metrics
-                    .gpu_stream
-                    .resampling;
-                i += 1;
-                for (seen, [fresh, t, s, used]) in cold.iter_mut().zip(&last[1..]) {
-                    *seen |= *fresh > 0 && t + s + used == 0;
-                }
+        let [fresh, temporal, spatial, selected] = specular;
+        assert!(fresh > 0 && temporal > 0 && spatial > 0 && selected > 0);
+        assert!(temporal + spatial <= fresh && selected <= temporal + spatial);
+        // Change specular paths on a live renderer. The old reflection
+        // reservoir must expire without discarding the other two signals.
+        for (stage, enabled) in [false, true, false, true].into_iter().enumerate() {
+            engine.render_config.options.reflection_resampling = enabled;
+            if stage >= 2 {
+                engine.render_config.options.denoise = DenoiseMode::Off;
+                engine.render_config.options.reflections = SurfaceMode::Screen;
             }
-            eprintln!("neon-floor independent streams {mode:?}, fresh-only {cold:?}");
-            for (k, (was, on)) in [
-                (before.indirect, mode.indirect),
-                (before.reflection, mode.reflection),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if on {
-                    assert_eq!(cold[k], !was, "unrelated history reset or stale stream {k}");
-                    assert!(last[k + 1][1] > 0 && last[k + 1][3] > 0);
-                } else {
-                    assert_eq!(last[k + 1], [0; 4]);
-                }
-            }
-        }
-        // Include the delayed GPU statistics. The last frames must only
-        // report active streams. A camera cut forces a frame of fresh RIS.
-        for (mode, active) in [
-            (ResamplingOptions::default(), [false, false, false]),
-            (
-                ResamplingOptions {
-                    indirect: true,
-                    ..Default::default()
-                },
-                [false, true, false],
-            ),
-            (
-                ResamplingOptions {
-                    reflection: true,
-                    ..Default::default()
-                },
-                [false, false, true],
-            ),
-            (enabled, [false, true, true]),
-        ] {
-            engine.render_config.options.restir = mode;
-            engine.render_config.options.denoise = DenoiseMode::Off;
-            engine.render_config.options.reflections = SurfaceMode::Screen;
-            let mut last = [[0; 4]; 3];
-            let mut reset = [false; 3];
-            for j in 0..16 {
-                last = draw(&mut engine, i, j == 6, false)?
+            let mut restart = false;
+            for frame in 0..18 {
+                let input_index = PRE + FRAMES + stage as u32 * 18 + frame;
+                let stats = draw(&mut engine, input_index, false, true)?
                     .metrics
-                    .gpu_stream
-                    .resampling;
-                if j >= 6 {
-                    for (seen, [fresh, t, s, reused]) in reset.iter_mut().zip(last) {
-                        *seen |= fresh > 0 && t + s + reused == 0;
+                    .gpu_stream;
+                assert!(
+                    stats.direct_history[1] > 0 && stats.gather_history[1] > 0,
+                    "stage {stage} frame {frame} direct {:?} GI {:?}",
+                    stats.direct_history,
+                    stats.gather_history
+                );
+                let [new, temporal, spatial, selected] = stats.reflection_resampling;
+                restart |= new > 0 && temporal + spatial + selected == 0;
+                if frame >= 10 {
+                    if enabled {
+                        assert!(restart && new > 0 && temporal > 0 && spatial > 0 && selected > 0);
+                    } else {
+                        assert_eq!([new, temporal, spatial, selected], [0; 4]);
                     }
-                }
-                i += 1;
-            }
-            eprintln!("neon-floor switch {mode:?} {last:?} cut {reset:?}");
-            for ((on, seen), [fresh, t, s, reused]) in active.into_iter().zip(reset).zip(last) {
-                if on {
-                    assert!(seen && fresh > 0 && t + s > 0 && reused > 0);
-                } else {
-                    assert_eq!([fresh, t, s, reused], [0; 4]);
                 }
             }
         }
         engine.flush_gpu()?;
     } else {
-        assert_eq!(totals, [[0; 4]; 3]);
+        assert_eq!(specular, [0; 4]);
     }
     Ok(())
 }

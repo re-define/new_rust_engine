@@ -4,8 +4,8 @@ use crate::{
     cluster_args,
     geometry_streaming::GeometryStreamingSystem,
     snapshot::{
-        AtmosphereFrame, CameraPacket, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuPrevModel,
-        GpuVisFrameDesc, GpuVsmFrame,
+        AtmosphereFrame, CameraPacket, GpuFeedbackPacket, GpuInstancePatch, GpuLight,
+        GpuLightHistory, GpuPrevModel, GpuVisFrameDesc, GpuVsmFrame,
     },
 };
 use anyhow::Result;
@@ -209,7 +209,7 @@ impl DynamicFrameBuffers {
             lights_buf: buffer(
                 MemoryClass::Frame,
                 "LightBuf",
-                (GpuSceneCache::MAX_LIGHTS * (std::mem::size_of::<GpuLight>() + size_of::<f32>()))
+                (GpuSceneCache::MAX_LIGHTS * (size_of::<GpuLight>() + size_of::<GpuLightHistory>()))
                     as u64,
                 usage,
                 MemoryLocation::CpuToGpu,

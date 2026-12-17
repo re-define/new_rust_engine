@@ -82,7 +82,7 @@ impl GpuSceneCache {
             buf.write_mapped(0, lights)?;
             buf.write_mapped(
                 lights.len(),
-                bytemuck::cast_slice(&snapshot.scene.light_power_ratios[..count]),
+                bytemuck::cast_slice(&snapshot.scene.light_history[..count]),
             )?;
         }
         Ok(())

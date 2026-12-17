@@ -50,9 +50,9 @@ bool coveredHit(GpuCamera cam,uint64_t table,uint instance,uint cluster,uint pri
     GpuVisFrameDesc vf=*(GpuVisFrameDesc*)cam.vis_frame_bda;
     return coverage(cam,vf.vt_table_bda,mat,uv)>=mat.pbr_params.z;
 }
-bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 dir,float distance) {
-    if(table==0) return occluded(tlas,origin,dir,distance);
-    RayDesc ray={origin,0.003,dir,max(0.003,distance)};
+bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 dir,float distance,float tMin=0.003) {
+    if(table==0) return occluded(tlas,origin,dir,distance,tMin);
+    RayDesc ray={origin,tMin,dir,max(tMin,distance)};
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SHADOW,ray);
     while(q.Proceed()){

@@ -41,6 +41,12 @@ float2 concentricDisk(float2 u) {
     float angle=0.7853981634*(x?q.y/r:2.0-q.x/r);
     return r*float2(cos(angle),sin(angle));
 }
+float2 hammersley16(uint index,uint count,uint2 scramble) {
+    float x=frac(float(index)/count+float(scramble.x)/65536.0);
+    float y=float((reversebits(index)>>16u)^scramble.y)/65536.0;
+    return float2(x,y);
+}
+
 float3 cosineConcentric(float3 axis,float2 u) {
     float2 disk=concentricDisk(u);
     float3 tangent=normalize(cross(axis,abs(axis.y)<0.99?float3(0,1,0):float3(1,0,0)));
@@ -59,6 +65,14 @@ float3 sampleDisk(float3 axis,uint seed) {
 float3 cosineDirection(float3 n, uint seed) {
     float3 disk = sampleDisk(n,seed);
     return disk + n * sqrt(saturate(1-dot(disk,disk)));
+}
+
+// Interleaved gradient noise with a per-frame shift. Limit the phase
+// before conversion so moving the camera after long idle runs keeps
+// sub-pixel precision.
+float interleavedGradient(uint2 pixel,uint frame) {
+    float2 q=float2(pixel)+float(frame&63u)*float2(47,17)*0.695;
+    return frac(frac(dot(q,float2(0.06711056,0.00583715)))*52.9829189);
 }
 
 // First two Sobol dimensions in binary index order. The second uses
@@ -108,6 +122,10 @@ uint2 fixedRanks(uint table,uint2 cell) {
 }
 float2 shiftedRanks(uint2 ranks,uint frame) {
     return (float2(ranks^samplePhase(frame))+0.5)/256.0;
+}
+float blueScalar(uint table,uint2 cell,uint frame) {
+    float2 bytes=round(gTextures[table].Load(int3(noiseTile(cell,frame),0)).zw*255.0);
+    return (dot(bytes,float2(256,1))+0.5)/65536.;
 }
 float2 blueSample(uint table,uint2 cell,uint frame) {
     return (float2(blueRanks(table,cell,frame))+0.5)/256.0;

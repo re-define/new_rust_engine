@@ -8,6 +8,8 @@ uint4 encodePixel(float4 value, float depth, float tag, uint age, float3 n,uint 
 
 float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 current,uint lights,
                   bool covered, float change, out uint age) {
+    uint64_t fb=viewFeedback(cam);
+    accumulateCounter(fb,FB_GI_PIXEL_VALID,uint(covered));
     age = covered ? 1 : 0;
     if (motion.z <= 0 || !historyValid(cam)) return current;
     uint2 extent = cam.screen_and_counts.xy;
@@ -30,6 +32,7 @@ float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 curre
         weight += w;
     }
     if (weight < 0.05) return current;
+    incrementCounter(fb,FB_GI_PIXEL_REUSE);
     float4 old = sum/weight;
     if (!covered) {
         // A silhouette may miss every probe. Bridge a short gap without
@@ -43,6 +46,8 @@ float4 accumulate(GpuCamera cam, uint2 px, float3 n, float4 motion, float4 curre
     float radius=0.035+1.5*sigma;
     float delta=lightLuma(abs(old.rgb-current.rgb));
     float trust=saturate(radius/max(delta,0.0001));
+    accumulateCounter(fb,FB_GI_PIXEL_CLAMPED,uint(trust<1));
+    accumulateCounter(fb,FB_GI_PIXEL_MOVING,uint(length(motion.xy*extent)>1));
     old=lerp(current,old,trust);
     float limit = lerp(24.0,8.0,saturate(length(motion.xy*extent)/24.0));
     // Shorten only inconsistent irradiance when cones have changed.

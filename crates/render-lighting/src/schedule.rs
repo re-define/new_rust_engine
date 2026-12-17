@@ -1,8 +1,8 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
+use crate::direct::DirectFilter;
 use crate::{
     DirectLighting, FilterLightVisibility, Gi12, Gtao, IrradianceCache, IrradianceField, LightGrid,
-    LightGuide, LightingCache, RadianceCache, ResampleLocalLights, ResampleProbeRays, SkyLut,
-    WorldLightGrid, WorldOccluders,
+    LightingCache, RadianceCache, SkyLut, WorldLightGrid, WorldOccluders,
 };
 use engine_render_core::{RenderSystemGraph, SystemSpec as S};
 
@@ -97,12 +97,6 @@ pub fn add_environment_systems(g: &mut RenderSystemGraph) {
 /// Publish direct and environment lighting, then update visibility guides.
 pub fn add_direct_systems(g: &mut RenderSystemGraph) {
     g.add(
-        S::new("PrepareLightGuide")
-            .reads(&["View"])
-            .writes(&["WorldVisibility"]),
-        LightGuide::Prepare,
-    );
-    g.add(
         S::new("MegaLightsGenerate")
             .reads(&[
                 "View",
@@ -112,25 +106,10 @@ pub fn add_direct_systems(g: &mut RenderSystemGraph) {
                 "Materials",
                 "LightBuffer",
                 "LightGrid",
-                "WorldVisibility",
                 "WorldLightGrid",
             ])
             .writes(&["LightProposals"]),
         DirectLighting::Generate,
-    );
-    g.add(
-        S::new("ResampleLocalLights")
-            .reads(&[
-                "View",
-                "Visibility",
-                "GBuffer",
-                "Materials",
-                "LightBuffer",
-                "MotionVectors",
-                "LightProposals",
-            ])
-            .writes(&["ResampledLights"]),
-        ResampleLocalLights,
     );
     g.add(
         S::new("MegaLightsVisibility")
@@ -138,22 +117,18 @@ pub fn add_direct_systems(g: &mut RenderSystemGraph) {
                 "View",
                 "Visibility",
                 "LightProposals",
-                "ResampledLights",
                 "TLAS",
                 "LightBuffer",
                 "Materials",
-                "WorldVisibility",
             ])
-            .writes(&[
-                "LocalLightSamples",
-                "LightVisibilityVotes",
-                "WorldVisibilityVotes",
-            ]),
+            .writes(&["LocalLightSamples", "LightVisibilityVotes"]),
         DirectLighting::Visibility,
     );
     g.add(
         S::new("DirectLighting")
             .reads(&[
+                "WorldLightGrid",
+                "MotionVectors",
                 "CloudDensity",
                 "GBuffer",
                 "Visibility",
@@ -185,10 +160,31 @@ pub fn add_direct_systems(g: &mut RenderSystemGraph) {
         FilterLightVisibility,
     );
     g.add(
-        S::new("CommitLightGuide")
-            .reads(&["View", "WorldVisibilityVotes"])
-            .writes(&["WorldVisibilityHistory"]),
-        LightGuide::Commit,
+        S::new("TemporalDirect")
+            .reads(&[
+                "StochasticDirect",
+                "MotionVectors",
+                "Visibility",
+                "View",
+                "GBuffer",
+                "WorldLightGrid",
+                "Materials",
+            ])
+            .writes(&["DirectHistory"]),
+        DirectFilter::Temporal,
+    );
+    g.add(
+        S::new("SpatialDirect")
+            .reads(&[
+                "DirectHistory",
+                "StochasticDirect",
+                "GBuffer",
+                "Materials",
+                "Visibility",
+                "View",
+            ])
+            .writes(&["Direct", "DiffuseExitance"]),
+        DirectFilter::Spatial,
     );
 }
 
@@ -412,25 +408,12 @@ fn gather_probes(g: &mut RenderSystemGraph) {
         Gi12::Schedule,
     );
     g.add(
-        S::new("GiResample")
-            .reads(&[
-                "View",
-                "GiSeeds",
-                "GiRayQueue",
-                "GiReprojection",
-                "GiPrevious",
-            ])
-            .writes(&["GiProposals"]),
-        ResampleProbeRays,
-    );
-    g.add(
         S::new("GiTrace")
             .reads(&[
                 "View",
                 "CloudDensity",
                 "GiSeeds",
                 "GiRayQueue",
-                "GiProposals",
                 "WorldCache",
                 "DirectionalCache",
                 "WorldLightGrid",

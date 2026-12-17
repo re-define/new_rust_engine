@@ -22,7 +22,7 @@ impl ExtractionCache {
         camera: &CameraSnapshot,
         view: &ViewFrustum,
         secondary: &mut Vec<GpuLight>,
-        power_ratios: &mut Vec<f32>,
+        history: &mut Vec<GpuLightHistory>,
     ) -> (Vec<GpuLight>, Vec<EntityId>, u32, [u32; 2]) {
         use crate::layout::draw_flags::{WORLD_LIGHT_CELL, WORLD_LIGHT_XZ, WORLD_LIGHT_Y};
         let half = Vec3::new(
@@ -151,7 +151,7 @@ impl ExtractionCache {
                     row.id,
                     gpu_l,
                     keep * contribution(&gpu_l, rel_pos, reach),
-                    previous.unwrap_or(0.),
+                    previous,
                 ));
             }
         }
@@ -187,9 +187,9 @@ impl ExtractionCache {
         let count = dir_lights.len() + local_lights.len();
         let mut lights = reuse_vec(std::mem::take(&mut self.spare.lights), count);
         let mut light_entities = reuse_vec(std::mem::take(&mut self.spare.light_entities), count);
-        power_ratios.clear();
-        power_ratios.reserve(count);
-        power_ratios.resize(dir_lights.len(), 0.);
+        history.clear();
+        history.reserve(count);
+        history.resize(dir_lights.len(), GpuLightHistory::ABSENT);
         for (id, gpu_l, casts_shadows) in dir_lights {
             light_entities.push(id);
             if casts_shadows && primary_shadow_light_idx == u32::MAX {
@@ -199,8 +199,15 @@ impl ExtractionCache {
         }
         for (id, light, _, previous) in local_lights {
             let power = luminance(&light);
-            power_ratios.push(if power > 0. { previous / power } else { 0. });
-            self.retained_lights.insert(id, power);
+            history.push(match previous {
+                Some((previous_index, old)) => GpuLightHistory {
+                    previous_index,
+                    power_ratio: if power > 0. { old / power } else { 0. },
+                },
+                None => GpuLightHistory::ABSENT,
+            });
+            self.retained_lights
+                .insert(id, (lights.len() as u32, power));
             light_entities.push(id);
             lights.push(light);
         }

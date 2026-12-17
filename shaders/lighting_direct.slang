@@ -13,26 +13,24 @@ import common;
 #include "light_proposal.slang"
 #include "light_screen_guide.slang"
 #include "light_packet.slang"
-#include "world_guide.slang"
+#include "lighting_exposure.slang"
 #include "world_lights.slang"
+#include "direct_history.slang"
 
-// stageOutput is either per-proposal support (Generate) or per-pixel radiance (Shade).
+// visibilityHash is the previous filtered guide on input to Generate and
+// the fresh vote buffer on output from Visibility. Colors have their own lifetime.
 struct LightingPush {
-    uint64_t camera_bda, stageOutput, light_grid_bda, environment, filteredShadow, packets;
+    uint64_t camera_bda, directSamples, light_grid_bda, environment, filteredShadow, packets;
     uint gbuf, shadowAO, skyBrdf, ltc;
     uint outputs, motion, flags, noise;
     uint64_t work; // Proposal queue in Generate/Visibility, diffuse exitance in Shade.
-    uint64_t tlas, worldGuide, previousGuide, nextGuide, cutouts;
+    uint64_t tlas, exposure, previousColors, visibilityHash, cutouts;
 };
 [[vk::push_constant]] ConstantBuffer<LightingPush> pc;
 #include "direct_receiver.slang"
 
 bool castsLocalShadow(GpuLight l) {
     return requiresVisibility(l,(pc.flags&2u)!=0);
-}
-bool analyticOnly(GpuLight l) {
-    uint kind=uint(l.dir_and_type.w+0.5);
-    return kind!=3u && kind!=4u && !castsLocalShadow(l);
 }
 bool reaches(GpuLight l,DirectReceiver s) {
     uint kind=uint(l.dir_and_type.w+0.5);
@@ -57,7 +55,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint64_t vis=(*(GpuVisFrameDesc*)cam.vis_frame_bda).vis64_bda;
     uint index=tid.x+size.x*tid.y;
     ((uint*)pc.environment)[index]=0;
-    if(pc.stageOutput!=0)((DirectSignal*)pc.stageOutput)[index]=(DirectSignal)0;
+    if(pc.directSamples!=0)((DirectSignal*)pc.directSamples)[index]=(DirectSignal)0;
     DirectReceiver s;
     bool valid=loadReceiver(cam,vis,tid.xy,s);
     if(!valid || s.shading==SHADING_EMITTER) {
@@ -104,15 +102,21 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     LocalLighting local=shadeLocal(cam,vis,s,tid.xy);
-    direct.diffuse+=local.exact.diffuse+local.noisy.diffuse;
-    direct.specular+=local.exact.specular+local.noisy.specular;
+    direct.diffuse+=local.exact.diffuse;
+    direct.specular+=local.exact.specular;
+    if(pc.directSamples!=0 && local.sampled) {
+        float nv=saturate(dot(N,V));
+        float3 spec=layerSpecular(layers,albedo,metallic,nv,roughness,pc.skyBrdf>>16);
+        Modulation m=directFactors(albedo,metallic,spec);
+        DirectSignal sample=encodeDirect(local.noisy.diffuse/m.diffuse,local.noisy.specular/m.specular,local.confidence);
+        if(!local.supported)sample.quality=DIRECT_HOLE;
+        ((DirectSignal*)pc.directSamples)[index]=sample;
+    } else {
+        direct.diffuse+=local.noisy.diffuse;
+        direct.specular+=local.noisy.specular;
+    }
     if(pc.work!=0)((uint*)pc.work)[index]=packRadiance(direct.diffuse);
-    if(pc.stageOutput!=0 && local.sampled)
-        ((DirectSignal*)pc.stageOutput)[index]=local.randomSelection?
-            encodeDirect(local.noisy.diffuse,local.noisy.specular,local.confidence):
-            encodeVisibility(local.noisy.diffuse,local.noisy.specular,local.possible);
 
-    // 3. Half-Res HZB GTAO + Bent Normal + Real-Time Physical SkyLight SH + Split-Sum GGX IBL!
     float4 gtao_sample = gTextures[pc.shadowAO>>16].SampleLevel(gSamplers[3], uv, 0);
     float ao = saturate(gtao_sample.r);
     float3 bent_n = normalize(lerp(N, gtao_sample.gba, 0.65));

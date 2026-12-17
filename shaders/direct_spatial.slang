@@ -1,129 +1,127 @@
-// Full enumeration stores visibility bounds here instead of moments.
-// Reject it before reading the stochastic format, including at edges.
-bool compatibleDirectTap(DirectRecord a,DirectRecord b) {
-    return b.receiver.x!=0 && (b.support&VISIBILITY_RECORD)==0 &&
-           ((a.receiver.x^b.receiver.x)&0x7ff0000u)==0;
-}
+// Confidence variance and the first two luminance moments have different
+// purposes. Young pixels estimate variance spatially. Established pixels
+// use temporal moments and look for disagreement in history acceptance.
+struct FilterTap {
+    uint2 moments;
+    uint confidence;
+};
+groupshared FilterTap spatialTile[CACHE_TEXELS];
 
-// The first two observations have too little temporal support. Estimate
-// variance from Gaussian-weighted 5x5 first and second moments for those
-// lobes only. Warm pixels need only the adjacent confidence spread.
-float2 spatialStatistics(GpuCamera cam,uint2 px,DirectRecord center,float2 cold,
-                         out float2 mean,out float2 sigma) {
-    float2 sum=0,squares=0;
-    float count=0,weight=0;
-    float4 pooled=0;
-    bool young=any(cold>0.01);
-    int radius=young?2:1;
-    [loop]for(int y=-radius;y<=radius;y++) {
-        [loop]for(int x=-radius;x<=radius;x++) {
-            int2 tap=int2(px)+int2(x,y);
-            if(any(uint2(tap)>=cam.screen_and_counts.xy))continue;
-            DirectRecord v=((DirectRecord*)pc.current)[indexOf(cam,uint2(tap))];
-            if(!compatibleDirectTap(center,v))continue;
-            float2 t=float2(uint2(v.support,v.support>>8)&255u)/255;
-            sum+=t;
-            squares+=t*t;
-            count++;
-            if(young) {
-                float w=exp2((-2.0/9.0)*(x*x+y*y));
-                pooled+=float4(readMoments(v.moments.x),readMoments(v.moments.y))*w;
-                weight+=w;
-            }
+float2 confidenceDeviation(uint index) {
+    float2 sum=0,sum2=0;
+    [unroll]for(int j=-2;j<=2;j++) {
+        [unroll]for(int i=-2;i<=2;i++) {
+            if(abs(i)+abs(j)==4 || (i==0 && j==0))continue;
+            float2 v=unpackPair(spatialTile[index+j*CACHE_EDGE+i].confidence);
+            sum+=v;
+            sum2+=v*v;
         }
     }
-    float4 moments=float4(readMoments(center.moments.x),readMoments(center.moments.y));
-    if(young)moments=select(cold.xxyy>0.01,pooled/weight,moments);
-    mean=moments.xz;
-    sigma=sqrt(max(0,moments.yw-mean*mean))*float2(cold.x>0.01?2.0:1.0,1.0);
-    // The stochastic center always contributes with unit weight.
-    float2 trust=sum/count;
-    return sqrt(max(0,squares/count-trust*trust));
+    float2 mean=sum/20.;
+    return sqrt(max(0,sum2/20.-mean*mean));
 }
-struct DirectFilter {
-    float3 energy;
-    float weight;
-    float y;
-};
-DirectFilter startDirectFilter(float3 center) {
-    DirectFilter f={center,1.0,lightLuma(center)};
-    return f;
-}
-void filterDirectTap(inout DirectFilter f,float3 color,float geometry,float sigma){
-    float y=lightLuma(color);
-    float w=geometry*exp2(-abs(y-f.y)/max(0.001,sigma));
-    f.energy+=color*w;
-    f.weight+=w;
-}
-float2 directOffset(float2 seed,uint k,uint count) {
-    float angle=6.2831853*frac(seed.x+float(k)*0.61803399);
-    float radius=8*sqrt((float(k)+seed.y)/count);
-    return float2(cos(angle),sin(angle))*radius;
-}
-float3 spatialResolve(GpuCamera cam,uint2 px,DirectRecord c,float limit,out float3 diffuseResult) {
-    float3 d=unpackRadiance(c.color.x),s=unpackRadiance(c.color.y);
-    diffuseResult=d;
-    float2 cold=saturate(1-(unpackPair(c.ages)-1)/min(2.0,limit-1));
-    float2 mean,sigma;
-    bool2 unstable=spatialStatistics(cam,px,c,cold,mean,sigma)>0.15;
-    float2 relative=sigma/max(mean,0.1);
-    bool filter=limit>=8 || any(unstable);
-    bool diffuse=cold.x>0.01?relative.x>0.2:filter && (relative.x>0.5 || unstable.x);
-    bool specular=cold.y>0.01?relative.y>0.2 && limit>=4:filter && (relative.y>0.5 || unstable.y);
-    if(!diffuse && !specular)return d+s;
-    float3 p;
-    if(!reconstructWorldPosFromVis64(cam,pc.vis,px,cam.screen_and_counts.xy,p))return d+s;
-    float depth=max(0.001,unpackPair(c.receiver.x).x);
-    float3 n=previousNormal(c.receiver.y);
-    float rough=float(c.support>>24)/255;
-    float lobe=min(1.5708,(0.01+rough*rough*0.95)*(1+cold.y));
-    uint count=4u+uint(round(4*max(cold.x,cold.y)));
-    DirectFilter a=startDirectFilter(d),b=startDirectFilter(s);
-    // Full-resolution light selection also indexes the mask with px.
-    float2 seed=blueSample(pc.noise,px+uint2(NOISE_TILE_SIDE/2,0),cam.screen_and_counts.w);
-    [loop]for(uint k=0;k<count;k++){
-        int2 q=int2(px)+int2(round(directOffset(seed,k,count)));
-        if(any(q<0) || any(q>=int2(cam.screen_and_counts.xy)) || all(q==int2(px)))continue;
-        DirectRecord other=((DirectRecord*)pc.current)[indexOf(cam,uint2(q))];
-        if(!compatibleDirectTap(c,other))continue;
-        float3 hit;
-        if(!reconstructWorldPosFromVis64(cam,pc.vis,uint2(q),cam.screen_and_counts.xy,hit))continue;
-        float3 m=previousNormal(other.receiver.y);
-        float3 delta=hit-p;
-        float error=max(abs(dot(delta,n)),abs(dot(delta,m)))/depth;
-        float w=exp2(-10000*error*error);
-        float angle=sqrt(max(0,2-2*dot(n,m)));
-        if(diffuse)filterDirectTap(a,unpackRadiance(other.color.x),w*saturate(1-angle),sigma.x);
-        if(specular && abs(float(other.support>>24)/255-rough)<0.08)
-            filterDirectTap(b,unpackRadiance(other.color.y),w*saturate(1-angle/lobe),sigma.y);
+float4 spatialMoments(uint index) {
+    float4 sum=0;
+    float wsum=0;
+    [unroll]for(int j=-2;j<=2;j++) {
+        [unroll]for(int i=-2;i<=2;i++) {
+            uint2 data=spatialTile[index+j*CACHE_EDGE+i].moments;
+            float w=exp2(-2.*float(i*i+j*j)/9.);
+            sum+=w*float4(readMoments(data.x),readMoments(data.y));
+            wsum+=w;
+        }
     }
-    diffuseResult=a.energy/a.weight;
-    return diffuseResult+b.energy/b.weight;
+    return sum/wsum;
+}
+void filterLobes(GpuCamera cam,uint2 px,uint center,Receiver s,DirectRecord r,
+                 inout float3 diffuse,inout float3 specular) {
+    float2 support=unpackPair(r.support);
+    float frames=maxDirectFrames(support.y);
+    float ramp=min(2.,round(frames*8.)/8.-1);
+    float disocclusion=1-saturate((support.x-1)/max(1.,ramp));
+    bool young=disocclusion>0.01;
+    bool2 noisy=false;
+    if(!young) {
+        noisy=confidenceDeviation(center)>0.15;
+        if(frames<8 && !any(noisy))return;
+    }
+    float4 moments=young?spatialMoments(center):
+        float4(readMoments(r.moments.x),readMoments(r.moments.y));
+    float exposure=lightingExposure(cam,pc.exposure,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
+    float2 sigma=sqrt(max(0,moments.yw-moments.xz*moments.xz));
+    if(young)sigma*=MEGA_QUALITY.disocclusionScale;
+    float2 cv=sigma/max(moments.xz,0.1/exposure);
+    bool2 active;
+    active.x=young?cv.x>0.2:(cv.x>0.5 || noisy.x);
+    active.y=young?(cv.y>0.2 && frames>=4):(cv.y>0.5 || noisy.y);
+    if(!any(active))return;
+    uint count=uint(round(MEGA_QUALITY.spatialSamples*(1+disocclusion)));
+    uint2 seed=uint2(pcg16(uint3(px&1u,cam.screen_and_counts.w)).xy*65536.);
+    float halfAngle=min(1.5707963,(atan(3*s.rough*s.rough)+0.01)*(1+disocclusion));
+    float3 sumD=diffuse,sumS=specular;
+    float2 total=1;
+    float2 y=float2(lightLuma(diffuse),lightLuma(specular));
+    float2 invStd=rcp(max(sigma,0.001/exposure));
+    uint2 size=cam.screen_and_counts.xy;
+    DirectRecord* records=(DirectRecord*)pc.current;
+    [loop]for(uint k=0;k<count;k++) {
+        float2 offset=8*concentricDisk(hammersley16(k,count,seed));
+        int2 q=int2(floor(float2(px)+offset+0.5));
+        if(any(q<0) || any(q>=int2(size)))continue;
+        DirectRecord tap=records[indexOf(size,uint2(q))];
+        if(tap.receiver.x==0)continue;
+        float3 p;
+        if(!reconstructWorldPosFromVis64(cam,pc.vis,uint2(q),size,p))continue;
+        float dz=dot(p-s.p,s.n)/s.depth;
+        float angle=acos(saturate(dot(s.n,previousNormal(tap.receiver.y))));
+        float2 normalWeight=saturate(1-angle/float2(1,halfAngle));
+        float3 d=unpackRadiance(tap.color.x),v=unpackRadiance(tap.color.y);
+        float2 delta=abs(y-float2(lightLuma(d),lightLuma(v)));
+        float2 w=normalWeight*exp2(-10000*dz*dz-delta*invStd);
+        w=select(active,w,0.);
+        sumD+=w.x*d;
+        sumS+=w.y*v;
+        total+=w;
+    }
+    diffuse=sumD/total.x;
+    specular=sumS/total.y;
 }
 
 [shader("compute")]
 [numthreads(8,8,1)]
-void cs_direct_spatial(uint3 id:SV_DispatchThreadID) {
+void cs_direct_spatial(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane:SV_GroupIndex) {
     GpuCamera cam=*(GpuCamera*)pc.camera;
-    uint2 px=id.xy;
-    if(any(px>=cam.screen_and_counts.xy))return;
-    uint i=indexOf(cam,px);
-    DirectRecord record=((DirectRecord*)pc.current)[i];
-    if(record.receiver.x==0)return;
-    DirectSignal raw=((DirectSignal*)pc.source)[i];
-    float3 diffuse=unpackRadiance(record.color.x);
-    float3 filtered;
-    if(visibilityOnly(raw))filtered=diffuse+unpackRadiance(record.color.y);
-    else filtered=spatialResolve(cam,px,record,maxDirectFrames(raw),diffuse);
+    uint2 size=cam.screen_and_counts.xy;
+    DirectRecord* history=(DirectRecord*)pc.current;
+    [loop]for(uint k=lane;k<CACHE_TEXELS;k+=64) {
+        int2 q=int2(gid.xy*8+uint2(k%CACHE_EDGE,k/CACHE_EDGE))-2;
+        DirectRecord a=history[indexOf(size,uint2(clamp(q,0,int2(size)-1)))];
+        bool valid=all(q>=0) && all(q<int2(size)) && a.receiver.x!=0;
+        FilterTap tap={a.moments,valid?a.confidence:packPair(float2(1))};
+        spatialTile[k]=tap;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint2 px=gid.xy*8+tid.xy;
+    if(any(px>=size))return;
+    uint index=indexOf(size,px);
+    DirectRecord r=history[index];
+    Receiver s;
+    if(r.receiver.x==0 || !receiver(cam,px,s))return;
+    float3 diffuse=unpackRadiance(r.color.x),specular=unpackRadiance(r.color.y);
+    filterLobes(cam,px,tid.x+2+(tid.y+2)*CACHE_EDGE,s,r,diffuse,specular);
+    float3 albedo;
+    uint shading;
+    float metal;
+    unpackGbufAlbedo(gTextures[pc.gbuf&65535].Load(int3(px,0)),albedo,shading,metal);
+    float3 env=layerSpecular(pixelLobes(cam,px),albedo,metal,s.noV,s.rough,pc.brdf);
+    Modulation m=directFactors(albedo,metal,env);
+    diffuse*=m.diffuse;
+    specular*=m.specular;
     if(pc.exitance!=0) {
         uint* dst=(uint*)pc.exitance;
-        float3 exact=max(0,unpackRadiance(dst[i])-unpackRadiance(raw.diffuse));
-        dst[i]=packRadiance(exact+diffuse);
+        dst[index]=packRadiance(unpackRadiance(dst[index])+diffuse);
     }
-    float3 before=unpackRadiance(raw.diffuse)+unpackRadiance(raw.specular);
-    // Apply a delta only. Sun, analytic lights and emissive surfaces
-    // never enter either of the two filters.
     float4 direct=gStorageImages[pc.image][px];
-    direct.rgb=max(0,direct.rgb+(filtered-before));
+    direct.rgb+=diffuse+specular;
     gStorageImages[pc.image][px]=direct;
 }

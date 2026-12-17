@@ -8,8 +8,8 @@
 use crate::layout::NOISE_ATLAS_SIDE;
 use glam::Vec3;
 
-pub(crate) const BLUE_NOISE: &[u8; 2 * (NOISE_ATLAS_SIDE * NOISE_ATLAS_SIDE) as usize] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/stbn.rg8"));
+pub(crate) const BLUE_NOISE: &[u8; 4 * (NOISE_ATLAS_SIDE * NOISE_ATLAS_SIDE) as usize] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/stbn.rgba8"));
 
 /// Exact IEEE-754 binary32 -> binary16 (`f16`) bit converter (pure Rust, zero crate dependencies).
 #[inline]
@@ -212,31 +212,34 @@ pub fn bake_ltc_luts_64() -> (Vec<u8>, Vec<u8>) {
 mod tests {
     use super::*;
 
-    fn rank(x: usize, y: usize, frame: usize) -> [u8; 2] {
-        let u = x % 32 + (frame % 8) * 32;
-        let v = y % 32 + (frame / 8 % 8) * 32;
-        let offset = 2 * (v * NOISE_ATLAS_SIDE as usize + u);
-        [BLUE_NOISE[offset], BLUE_NOISE[offset + 1]]
+    use crate::layout::{NOISE_FRAMES_PER_ROW, NOISE_TILE_SIDE};
+    const EDGE: usize = NOISE_TILE_SIDE as usize;
+    const ROW: usize = NOISE_FRAMES_PER_ROW as usize;
+    fn rank(x: usize, y: usize, frame: usize) -> [u8; 3] {
+        let u = x % EDGE + frame % ROW * EDGE;
+        let v = y % EDGE + (frame / ROW % ROW) * EDGE;
+        let offset = 4 * (v * NOISE_ATLAS_SIDE as usize + u);
+        BLUE_NOISE[offset..offset + 3].try_into().unwrap()
     }
 
     #[test]
     fn vector_mask_covers_short_axis_strata_and_the_whole_net() {
-        for y in 0..32 {
-            for x in 0..32 {
-                let mut bins = [0u64; 3];
+        for y in 0..EDGE {
+            for x in 0..EDGE {
+                let mut bins = [0u64; 4];
                 for start in (0..64).step_by(8) {
-                    let mut octet = [0u8; 2];
+                    let mut octet = [0u8; 3];
                     for frame in start..start + 8 {
                         let uv = rank(x, y, frame);
-                        for k in 0..2 {
+                        for k in 0..3 {
                             octet[k] |= 1 << (uv[k] / 32);
                             bins[k] |= 1 << (uv[k] / 4);
                         }
-                        bins[2] |= 1 << (uv[0] / 32 + 8 * (uv[1] / 32));
+                        bins[3] |= 1 << (uv[0] / 32 + 8 * (uv[1] / 32));
                     }
-                    assert_eq!(octet, [u8::MAX; 2]);
+                    assert_eq!(octet, [u8::MAX; 3]);
                 }
-                assert_eq!(bins, [u64::MAX; 3]);
+                assert_eq!(bins, [u64::MAX; 4]);
             }
         }
     }
@@ -245,12 +248,12 @@ mod tests {
     fn vector_mask_suppresses_low_frequencies_in_space_and_time() {
         // For independent noise the expected power of a sum of N values
         // is N times the power of one value. Include all tile boundaries.
-        for channel in 0..2 {
+        for channel in 0..3 {
             let sample = |x, y, t| f64::from(rank(x, y, t)[channel]) - 127.5;
             let (mut power, mut spatial, mut temporal) = (0., 0., 0.);
             for t in 0..64 {
-                for y in 0..32 {
-                    for x in 0..32 {
+                for y in 0..EDGE {
+                    for x in 0..EDGE {
                         power += sample(x, y, t).powi(2);
                         spatial += (0..16)
                             .map(|k| sample(x + k % 4, y + k / 4, t))

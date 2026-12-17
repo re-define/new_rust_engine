@@ -4,7 +4,7 @@
 pub const VIS_DIRECT_PRIM_BITS: u32 = 13;
 pub const VIS_INDEXED_PRIM_BITS: u32 = 16;
 /// Square atlas of 32x32 slices. The 8x8 frame layout covers a full Sobol net.
-pub const NOISE_TILE_SIDE: u32 = 32;
+pub const NOISE_TILE_SIDE: u32 = 128;
 pub const NOISE_FRAMES_PER_ROW: u32 = 8;
 pub const NOISE_ATLAS_SIDE: u32 = NOISE_TILE_SIDE * NOISE_FRAMES_PER_ROW;
 /// Match the far face of the last froxel in CPU light selection and fog.
@@ -74,11 +74,10 @@ pub mod lighting_stride {
     const DIRECTIONS: u64 = (PROBE_TRACE_SIDE * PROBE_TRACE_SIDE) as u64;
     shared_constants! {
         "STRIDE_";
-        LIGHT_PACKET: u64 = 48;
-        VISIBILITY_TILE: u64 = 40;
+        LIGHT_PACKET: u64 = 40;
+        VISIBILITY_TILE: u64 = 24;
         DIRECT_SIGNAL: u64 = 12;
         DIRECT_RECORD: u64 = 32;
-        DI_HISTORY: u64 = 32;
         SPECULAR_PATH: u64 = 32;
         PHASE_HISTORY: u64 = 16;
         PROBE: u64 = 48;
@@ -162,8 +161,6 @@ pub mod draw_flags {
         PROBE_SPACING: u32 = 16;
         PROBE_TRACE_SIDE: u32 = 8;
         DISPATCH_ROW_GROUPS: u32 = 65535;
-        GUIDE_CELLS: u32 = 32768;
-        GUIDE_TTL: u32 = 16;
         MESH_FLAG_INDEX_U16: u32 = 1;
         INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
         INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
@@ -321,10 +318,10 @@ pub mod feedback {
         RC_SKY: usize = 57;
         GI_RADIANCE: usize = 58;
         RC_REFLECTED: usize = 59;
-        GUIDE_QUERIES: usize = 60;
-        GUIDE_HITS: usize = 61;
-        GUIDE_EXTRA: usize = 62;
-        GUIDE_CONFLICTS: usize = 63;
+        MEGA_GUIDED: usize = 60;
+        MEGA_VISIBLE: usize = 61;
+        MEGA_HIDDEN: usize = 62;
+        MEGA_MERGED: usize = 63;
         GI_SPLIT: usize = 64;
         GI_LIT_HISTORY: usize = 65;
         GI_LIT_FAR: usize = 66;
@@ -339,11 +336,17 @@ pub mod feedback {
         GI_HISTORY_RESCUE: usize = 75;
         MEGA_CELLS: usize = 76;
         MEGA_QUERIES: usize = 77;
-        MEGA_REPAIR: usize = 78;
+        MEGA_UNSUPPORTED: usize = 78;
         MEGA_SUPPORTED: usize = 79;
-        // Each stream writes four consecutive counters. See sampling/metrics.slang.
-        RESAMPLE_DIRECT: usize = 80;
-        RESAMPLE_GI: usize = 84;
+        DIRECT_VALID: usize = 80;
+        DIRECT_REUSE: usize = 81;
+        DIRECT_BICUBIC: usize = 82;
+        DIRECT_RECOVERED: usize = 83;
+        GI_PIXEL_VALID: usize = 84;
+        GI_PIXEL_REUSE: usize = 85;
+        GI_PIXEL_MOVING: usize = 86;
+        GI_PIXEL_CLAMPED: usize = 87;
+        // The reflection reservoir writes four consecutive counters.
         RESAMPLE_REFLECTION: usize = 88;
         GI_SCREEN_FIRST: usize = 92;
         GI_HW_FIRST: usize = 93;

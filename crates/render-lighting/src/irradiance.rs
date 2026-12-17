@@ -29,7 +29,7 @@ struct FieldPush {
     gbuf: u32,
     motion: u32,
     indirect: u32,
-    history: u32,
+    _pad: u32,
 }
 const _: () =
     assert!(size_of::<FieldPush>() == 80 && FIELD_GATHER_STRIDE == 2 && FIELD_MARK_STRIDE == 4);
@@ -136,18 +136,15 @@ impl RenderSystem for IrradianceField {
                 buffers.push((world.cache.id, Read));
             }
             pc.guide = diffuse_guide(env, rdg, bb, &mut buffers)?;
-            if env.config.integrate_probes() {
-                let pixels = env.pixel_history(
-                    rdg,
-                    HistorySignal::Indirect,
-                    ["FieldPixelsA", "FieldPixelsB"],
-                    16,
-                )?;
-                pixels.declare(rdg, &mut buffers);
-                pc.history_src = pixels.previous_address();
-                pc.history_dst = pixels.current.address;
-                pc.history = 1 + u32::from(pixels.previous.is_some());
-            }
+            let pixels = env.pixel_history(
+                rdg,
+                HistorySignal::Indirect,
+                ["FieldPixelsA", "FieldPixelsB"],
+                16,
+            )?;
+            pixels.declare(rdg, &mut buffers);
+            pc.history_src = pixels.previous_address();
+            pc.history_dst = pixels.current.address;
             images.push(Image::all(
                 bb.raw_indirect,
                 RdgUsage::ComputeStorageReadWrite,

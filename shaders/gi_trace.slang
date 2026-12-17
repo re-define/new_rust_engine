@@ -44,17 +44,12 @@ GatherRay loadRay(GpuCamera cam,uint index,bool continuation) {
         uint3 job=decodeJob(((uint*)pc.work)[4+index]);
         Probe p=((Probe*)pc.probes)[job.x];
         uint2 grid=probeGrid(cam.screen_and_counts.xy);
-        // The default provider uses rayLights in place. A replacement
-        // may publish a separate buffer. Zero preserves the original job.
-        uint2 entry=0;
-        if(pc.historySrc!=0)entry=((uint2*)pc.historySrc)[index];
-        float2 phase=entry.y!=0?decodePhase(entry.x):probePhase(cam,p,job.x,grid,pc.noise);
-        float normalization=entry.y!=0?asfloat(entry.y):1.0;
+        float2 phase=probePhase(cam,p,job.x,grid,pc.noise);
         ray.output=index;
         ray.direction=probeRay(job.y,job.z,phase);
         ray.point=p.position.xyz;
         ray.origin=offsetSurface(ray.point,p.normal.xyz,ray.direction);
-        ray.area=normalization*cellArea(job.z)*saturate(dot(p.normal.xyz,ray.direction));
+        ray.area=cellArea(job.z)*saturate(dot(p.normal.xyz,ray.direction));
         ray.weight=1;
         ray.hasFar=(asuint(p.radiance.y)>>31)!=0;
     }

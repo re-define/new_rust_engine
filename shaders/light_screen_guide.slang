@@ -1,84 +1,64 @@
-// A tile remembers which shadowed emitters were tested and which were visible.
-// These masks can only affect the next proposal. Even a false positive from a
-// hash collision still gets its own current-frame visibility and PDF.
-#include "visibility_mask.slang"
-// Two independently indexed membership bits per receiver. Collisions
-// may change proposal probabilities but can never skip visibility rays.
-struct VisibilityTile {
-    VisibilityGuide votes;
-    uint2 receivers;
+#ifndef LIGHT_SCREEN_GUIDE_INCLUDED
+#define LIGHT_SCREEN_GUIDE_INCLUDED
+#include "sampling/hash.slang"
+
+// A tile may have both observations of the same emitter. This is what
+// distinguishes a penumbra from steady occlusion when merging area rays.
+struct VisibilityGuide {
+    uint4 visible;
+    uint2 hidden;
 };
-uint2 receiverBits(uint key) {
-    return 1u << (uint2(key,key>>16)&31u);
+
+uint2 visibleBits(uint hash) {
+    return (uint2(hash, hash>>2)&3u)*32 + (uint2(hash>>4, hash>>9)&31u);
 }
-bool acceptsReceiver(uint2 bits,uint key) {
-    return all((bits&receiverBits(key))!=0);
+uint2 hiddenBits(uint hash) {
+    return (uint2(hash, hash>>1)&1u)*32 + (uint2(hash>>2, hash>>7)&31u);
+}
+bool wasVisible(VisibilityGuide h,uint key) {
+    uint2 bits=visibleBits(scalarHash32(key));
+    return ((h.visible[bits.x>>5]>>(bits.x&31u)) & (h.visible[bits.y>>5]>>(bits.y&31u)) & 1u)!=0;
+}
+bool wasHidden(VisibilityGuide h,uint key) {
+    uint2 bits=hiddenBits(scalarHash32(key));
+    return ((h.hidden[bits.x>>5]>>(bits.x&31u)) & (h.hidden[bits.y>>5]>>(bits.y&31u)) & 1u)!=0;
+}
+void observeLight(inout VisibilityGuide tile,uint key,bool visible) {
+    uint hash=scalarHash32(key);
+    uint2 b=visible?visibleBits(hash):hiddenBits(hash);
+    [unroll]for(uint i=0;i<2;i++) {
+        uint bit=1u<<(b[i]&31u);
+        if(visible)tile.visible[b[i]>>5]|=bit;
+        else tile.hidden[b[i]>>5]|=bit;
+    }
 }
 uint4 guideStamp(GpuCamera cam) {
-    return uint4(cam.screen_and_counts.xy, cam.surfaceEpoch, cam.screen_and_counts.w);
+    return uint4(cam.screen_and_counts.xy,cam.surfaceEpoch,cam.screen_and_counts.w);
 }
-VisibilityGuide readGuide(GpuCamera cam, uint64_t address, float2 uv, float4 motion, uint receiver=0) {
-    static_assert(sizeof(VisibilityTile)==STRIDE_VISIBILITY_TILE, "VisibilityTile stride differs from host allocation");
-    VisibilityGuide empty = (VisibilityGuide)0;
-    if (address == 0 || motion.z <= 0 || (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0)
-        return empty;
-    uint4 stamp = *((uint4*)address);
+uint guideTile(uint2 size,uint2 px) {
+    return px.x/8+(px.y/8)*((size.x+7)/8);
+}
+bool readGuide(GpuCamera cam,uint64_t address,float2 previous,float2 jitter,out VisibilityGuide prior) {
+    static_assert(sizeof(VisibilityGuide)==STRIDE_VISIBILITY_TILE,"MegaLights visibility hash layout");
+    prior=(VisibilityGuide)0;
+    if(address==0 || (cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0)return false;
+    uint4 stamp=*((uint4*)address);
     stamp.w++;
-    if (any(stamp != guideStamp(cam))) return empty;
-    float2 prev = uv - motion.xy + 0.5 * (cam.jitter_and_flags.xy - cam.previousJitter);
-    if (any(prev < 0) || any(prev >= 1)) return empty;
-    uint2 size = cam.screen_and_counts.xy;
-    uint2 tile = uint2(prev * size) / 8;
-    VisibilityTile prior=((VisibilityTile*)(address+16))[tile.y*((size.x+7)/8)+tile.x];
-    if(receiver!=0 && !acceptsReceiver(prior.receivers,receiver))return empty;
-    return prior.votes;
+    if(any(stamp!=guideStamp(cam)))return false;
+    uint2 size=cam.screen_and_counts.xy;
+    int2 px=int2(floor(previous))+int2((jitter-0.5)*8);
+    uint tile=guideTile(size,uint2(clamp(px,0,int2(size)-1)));
+    prior=((VisibilityGuide*)(address+16))[tile];
+    return true;
 }
-float guideWeight(VisibilityGuide guide, uint key, float previousLuminance=1.0) {
-    uint word = (key >> 5) & 3u;
-    uint bit = 1u << (key & 31u);
-    if ((guide.visible[word] & bit) != 0) return 1.0;
-    float weight=(guide.tested[word] & bit)!=0?0.1:0.4;
-    // An emitter which used to contribute almost nothing may simply have
-    // gone unsampled. Fade the penalty, never cull a nonzero target.
-    return lerp(1.0,weight,smoothstep(5.e-5,2.e-4,previousLuminance));
-}
-void observeLight(inout VisibilityGuide tile, uint key, bool visible) {
-    uint4 flag = select(uint4(0,1,2,3) == ((key >> 5) & 3u), 1u << (key & 31u), 0u);
-    tile.tested |= flag;
-    if (visible) tile.visible |= flag;
-}
-// Compaction can put different visibility tiles in a single wave.
-void publishGuide(uint64_t address,uint tile,VisibilityGuide votes,uint receiver) {
-    uint2 bits=receiver!=0?receiverBits(receiver):uint2(0);
+void publishGuide(uint64_t address,uint tile,VisibilityGuide votes) {
     if(WaveActiveAllEqual(tile)) {
-        votes.tested=WaveActiveBitOr(votes.tested);
         votes.visible=WaveActiveBitOr(votes.visible);
-        bits=WaveActiveBitOr(bits);
+        votes.hidden=WaveActiveBitOr(votes.hidden);
         if(!WaveIsFirstLane())return;
     }
-    uint* data=(uint*)(((VisibilityTile*)(address+16))+tile);
-    mergeVotes(data,votes);
-    if(bits.x!=0) {
-        InterlockedOr(data[8],bits.x);
-        InterlockedOr(data[9],bits.y);
-    }
+    uint* data=(uint*)(((VisibilityGuide*)address)+tile);
+    [unroll]for(uint i=0;i<4;i++)if(votes.visible[i]!=0)InterlockedOr(data[i],votes.visible[i]);
+    [unroll]for(uint i=0;i<2;i++)if(votes.hidden[i]!=0)InterlockedOr(data[4+i],votes.hidden[i]);
 }
-
-// Compare only emitters observed on both frames. Skipping a lamp or
-// changing the sample pattern alone says nothing about its visibility.
-uint votesIn(uint4 mask) {
-    uint4 v = countbits(mask);
-    return v.x + v.y + v.z + v.w;
-}
-bool visibilityChanged(VisibilityGuide now, VisibilityGuide last) {
-    uint4 common = now.tested & last.tested;
-    uint4 blocked = common & ~last.visible;
-    uint4 lit = common & last.visible;
-    uint open = votesIn(blocked & now.visible);
-    uint close = votesIn(lit & ~now.visible);
-    // A formerly hidden bank is intentionally sampled less. Compare
-    // support within each population, or its many visible neighbors can
-    // hide a real disocclusion. A single soft edge is never a quorum.
-    return (open >= 3 && open * 2 >= votesIn(blocked) && open > 2*close) ||
-           (close >= 3 && close * 5 >= votesIn(lit) && close > 2*open);
-}
+#endif

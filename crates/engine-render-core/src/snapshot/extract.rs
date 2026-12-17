@@ -80,7 +80,7 @@ pub struct ExtractionCache {
     current_models: FrameColumn<(DVec3, Mat4)>,
     previous_models: FrameColumn<(DVec3, Mat4)>,
     affected: HashSet<BlockId>,
-    retained_lights: HashMap<EntityId, f32>,
+    retained_lights: HashMap<EntityId, (u32, f32)>,
     pub render_world: RenderWorld,
     pub reused_items: usize,
     /// Interpolated visual poses never feed back into simulation or movement.
@@ -407,13 +407,13 @@ impl ExtractionCache {
         let frustum = ViewFrustum::new(&camera);
         let mut secondary_lights = std::mem::take(&mut self.spare.secondary_lights);
         secondary_lights.clear();
-        let mut light_power_ratios = std::mem::take(&mut self.spare.light_power_ratios);
+        let mut light_history = std::mem::take(&mut self.spare.light_history);
         let (lights, light_entities, primary_shadow_light_idx, light_load) = self.project_lights(
             world,
             &camera,
             &frustum,
             &mut secondary_lights,
-            &mut light_power_ratios,
+            &mut light_history,
         );
         let mut static_frame = crate::static_scene::StaticFrame::snapshot(
             world,
@@ -445,7 +445,7 @@ impl ExtractionCache {
                 batches,
                 lights,
                 light_entities,
-                light_power_ratios,
+                light_history,
                 secondary_lights,
                 light_load,
                 primary_shadow_light_idx,

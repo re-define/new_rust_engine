@@ -4,6 +4,8 @@ import common;
 #include "dielectric.slang"
 #include "air_segment.slang"
 #include "sampling/sequence.slang"
+#include "sampling/emitter.slang"
+#include "tests/emitter_contracts.slang"
 #include "sampling/microfacet.slang"
 #include "sampling/ray_origin.slang"
 #include "world_cache.slang"
@@ -22,7 +24,7 @@ import common;
 #include "sampling/distribution.slang"
 #include "sampling/budget.slang"
 #include "radiance_cache.slang"
-#include "world_guide.slang"
+#include "direct_history.slang"
 #include "reconstruction_guides.slang"
 #include "reflection_filter.slang"
 #include "tests/sampling_contracts.slang"
@@ -127,28 +129,25 @@ void main(uint3 thread:SV_DispatchThreadID) {
         observeLight(blind,k*17,false);
         observeLight(seen,k*17,true);
     }
-    r[42]=visibilityChanged(seen,blind) && visibilityChanged(blind,seen);
-    r[43]=!visibilityChanged(blind,blind) && !visibilityChanged((VisibilityGuide)0,seen);
-    r[44]=guideWeight(blind,0)>0 && guideWeight(blind,0)<guideWeight(blind,1)
-       && guideWeight(blind,1)<guideWeight(seen,0)
-       && guideWeight(blind,0,0)==1 && guideWeight(blind,0,1e-4)>guideWeight(blind,0)
-       && abs(guideWeight(blind,0)-0.1)<1.e-6 && abs(guideWeight(blind,1)-0.4)<1.e-6;
-    observeLight(blind,128,true);
-    r[45]=guideWeight(blind,0)==1 && sizeof(VisibilityGuide)==32;
-    // Keep a dominant key visible to the sampler even with stale guidance.
-    LightProposal picked=initProposal(0.5);
-    [unroll] for(uint j=0;j<4;++j) offerLight(picked,j,1,1);
-    offerLight(picked,9,2,0.12);
-    SelectedLights sel=finishLights(picked,0.9);
-    r[46]=sel.id.w==9 && sel.weight.w==1 && all(abs(sel.weight.xyz-4.0/3.0)<1e-5);
-    picked=initProposal(0.5);
-    [unroll] for(uint j=0;j<4;++j) offerLight(picked,j,4-j,0.6);
-    sel=finishLights(picked,0.9);
-    r[47]=all(sel.id==uint4(0,1,2,3)) && all(sel.weight==1);
-    picked=initProposal(0.5);
-    [unroll] for(uint j=0;j<5;++j) offerLight(picked,j,1,1);
-    sel=finishLights(picked,0.9);
-    r[48]=all(abs(sel.weight-1.25)<1e-5);
+    r[42]=wasVisible(seen,0) && !wasHidden(seen,0);
+    r[43]=!wasVisible(blind,0) && wasHidden(blind,0);
+    const MegaLightsQuality reference={0.001,float2(.1,.4),float2(20,5),float2(2,1),4};
+    r[44]=abs(reference.mass(1,false,true)/reference.mass(1,true,true)-.1)<1e-6 &&
+        abs(reference.mass(1,false,false)/reference.mass(1,true,true)-.4)<1e-6 &&
+        MEGA_QUALITY.mass(1,false,true)<MEGA_QUALITY.mass(1,false,false) &&
+        MEGA_QUALITY.mass(1,false,false)<MEGA_QUALITY.mass(1,true,false);
+    observeLight(blind,0,true);
+    r[45]=wasVisible(blind,0) && wasHidden(blind,0) && sizeof(VisibilityGuide)==24;
+    // Each draw carries reciprocal probability *before* the budget division.
+    StratifiedCdf4 picked=stratifiedCdf4(0.5);
+    appendMass(picked,3,1);
+    appendMass(picked,9,3);
+    SelectedLights sel=finishLights(picked,4);
+    r[46]=all(sel.sample==uint4(3,9,9,9)) && sel.weight.x==4 && all(abs(sel.weight.yzw-4./3.)<1e-5);
+    r[47]=canMerge(3,3) && !canMerge(3,4) && !canMerge(3|LIGHT_INDEPENDENT,3);
+    r[48]=reference.shadingWeight(800,true)==20 && reference.shadingWeight(800,false)==5 &&
+        MEGA_QUALITY.shadingWeight(1.e5,true)==4*MEGA_QUALITY.shadingWeight(1.e5,false) &&
+        MEGA_QUALITY.shadingWeight(96,false)==96 && MEGA_QUALITY.shadingWeight(2,false)==2;
     r[49]=cacheFace(float3(1,0,0))==0 && cacheFace(float3(-1,0,0))==1 &&
           cacheFace(up)==2 && cacheFace(-up)==3 &&
           cacheFace(float3(0,0,1))==4 && cacheFace(float3(0,0,-1))==5;
@@ -228,32 +227,25 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[74]=linearThread64(uint3(0,1,0))==65535u*64 && linearThread64(uint3(123,0,0))==123;
     r[75]=geometryIndex(lastCell)+1u==dynamicIndex(int3(0)) &&
           dynamicIndex(lastCell)+1u==uint(WORLD_LIGHT_XZ*WORLD_LIGHT_XZ*WORLD_LIGHT_Y*(WORLD_LIGHT_STRIDE+WORLD_LIGHT_REVISIONS));
-    uint tag=receiverKey(cam,p,up,19);
-    r[76]=tag!=0 && tag!=receiverKey(cam,p,-up,19);
-    next=cam;
-    next.cacheAnchor.x++;
-    next.cacheFraction.x=0.25;
-    r[77]=tag==receiverKey(next,p-float3(0.5,0,0),up,19);
-    next.surfaceEpoch++;
-    r[78]=tag!=receiverKey(next,p-float3(0.5,0,0),up,19);
-    r[79]=recentGuide(uint2(tag,2),tag,2+GUIDE_TTL)
-        && !recentGuide(uint2(tag,2),tag,3+GUIDE_TTL)
-        && !recentGuide(uint2(tag,2),tag,2)
-        && !recentGuide(uint2(tag,1),tag+1,2);
-    VisibilityGuide fresh=(VisibilityGuide)0,oldGuide=(VisibilityGuide)0;
-    observeLight(fresh,2,false);
-    observeLight(oldGuide,2,true);
-    observeLight(oldGuide,38,true);
-    VisibilityGuide result=supplementGuide(fresh,oldGuide);
-    r[80]=guideWeight(result,2)==guideWeight(fresh,2) && guideWeight(result,38)==1;
-    r[81]=guideAddress(0xffffffffu)==GUIDE_CELLS-1
-        && recentGuide(uint2(tag,0xfffffffeu),tag,1);
-    r[82]=tag!=receiverKey(cam,p,up,18);
-    // A key can temporarily exist in both slots if a conflicting receiver
-    // used its preferred slot last frame. The newest measurement wins.
-    r[83]=selectGuideSlot(10u,21u,uint4(10,18,10,20))==11u;
-    r[84]=selectGuideSlot(11u,1u,uint4(11,0,11,0xfffffffeu))==10u;
-    r[85]=selectGuideSlot(11u,1u,uint4(10,0,11,0xfffffffeu))==11u;
+    uint pattern=0;
+    [unroll]for(uint f=0;f<4;f++) {
+        uint2 q=lightRepresentative(uint2(0),uint2(641,359),f);
+        pattern|=1u<<(q.x+2*q.y);
+    }
+    r[76]=pattern==15 && all(lightRepresentative(uint2(320,179),uint2(641,359),3)==uint2(640,358));
+    r[77]=guideTile(uint2(641,359),uint2(640,358))==81*45-1;
+    r[78]=all(visibleBits(scalarHash32(1234))<128) && all(hiddenBits(scalarHash32(1234))<64);
+    float4 weights=float4(.125,.375,.5,0);
+    r[79]=selectBilinear(weights,.1)==0 && selectBilinear(weights,.3)==1 && selectBilinear(weights,.8)==2;
+    r[80]=upsampleWeight(float2(0),0,1)==4 && upsampleWeight(float2(0),.2,1)<1.e-6;
+    r[81]=abs(upsampleWeight(float2(1),0,1)-1)<1.e-6 &&
+        abs(upsampleWeight(float2(1),0,0)-.01)<.001;
+    uint2 accepted=uint2(packGuide(10.,7.,1),historyNormal(up,58));
+    float4 projectedDirect=float4(0,0,10,7);
+    r[82]=directTap(accepted,projectedDirect,1,58) && !directTap(accepted,projectedDirect,1,59);
+    r[83]=!directTap(accepted,float4(0,0,10,8),1,58) && !directTap(uint2(0),projectedDirect,1,58);
+    r[84]=!directTap(accepted,float4(0,0,11,7),1,58) && directTap(accepted,float4(0,0,11,7),.1,58);
+    r[85]=MEGA_QUALITY.falloff(MEGA_QUALITY.minSampleWeight)==0 && abs(MEGA_QUALITY.falloff(2*MEGA_QUALITY.minSampleWeight)-.87890625)<1.e-5;
     // Higher-level providers expect current -> previous screen offsets.
     GpuCamera motionCam=(GpuCamera)0;
     float4 displaced=float4(0.25,-0.125,3,1);
@@ -397,22 +389,22 @@ void main(uint3 thread:SV_DispatchThreadID) {
         }
     }
     r[118]=allLevels;
-    // Exhaust each budget's discard strata independently from the CDF phase.
+    // Integrate the uncapped estimator over a complete stratified sequence.
     // Estimate a separate test function to catch mistaken normalization.
     bool unbiased[2]={true,true};
     [loop]for(uint budget=1;budget<=4;budget*=2) {
         [loop]for(uint trial=0;trial<2;trial++) {
             float total=0;
             [loop]for(uint batch=0;batch<16384;batch++) {
-                float phase=(float(batch/budget)+0.5)*float(budget)/16384.;
-                LightProposal lights=initProposal(phase,budget);
+                float phase=(float(batch)+0.5)/16384.;
+                StratifiedCdf4 lights=stratifiedCdf4(phase,budget);
                 [loop]for(uint q=0;q<8;q++)
-                    offerLight(lights,q,(trial==1 && q==2)?11:1.+float(q&1u),(q%3u==0 || q==2)?0.1:1);
-                SelectedLights chosen=finishLights(lights,float(batch%budget)/float(budget));
+                    appendMass(lights,q,((trial==1 && q==2)?11:1.+float(q&1u))*((q%3u==0 || q==2)?0.1:1));
+                SelectedLights chosen=finishLights(lights,budget);
                 [unroll]for(uint slot=0;slot<4;slot++) {
                     unbiased[trial]=unbiased[trial] && (slot<budget ?
-                        chosen.weight[slot]>0 : chosen.weight[slot]==0 && chosen.id[slot]==0);
-                    total+=chosen.weight[slot]*(chosen.id[slot]+1);
+                        chosen.weight[slot]>0 : chosen.weight[slot]==0 && chosen.sample[slot]==0);
+                    total+=chosen.weight[slot]*(chosen.sample[slot]+1)/float(budget);
                 }
             }
             unbiased[trial]=unbiased[trial] && abs(total/16384.-36.)<.2;
@@ -420,37 +412,28 @@ void main(uint3 thread:SV_DispatchThreadID) {
     }
     r[119]=unbiased[0];
     r[120]=unbiased[1];
-    r[121]=sizeof(SelectedLights)==32 && all(finishLights(initProposal(.5),.7).weight==0);
+    r[121]=sizeof(SelectedLights)==32 && all(finishLights(stratifiedCdf4(.5),4).weight==0);
     DirectSignal blocked=encodeDirect(0,0,1);
     DirectSignal extreme=encodeDirect(float3(1,5,0),float3(0,0,255),0);
     r[122]=sizeof(DirectSignal)==12 && blocked.quality!=0 && blocked.diffuse==0 && blocked.specular==0;
-    r[123]=maxDirectFrames(blocked)==2 && maxDirectFrames(extreme)==12;
+    r[123]=maxDirectFrames(directConfidence(blocked))==2 && maxDirectFrames(directConfidence(extreme))==12;
     r[124]=all(unpackRadiance(extreme.diffuse)==float3(1,5,0)) && unpackRadiance(extreme.specular).z==255;
     r[125]=all(abs(directColor(directChroma(hdr))-hdr)<1e-4);
-    uint2 keys=receiverBits(0x10203040u)|receiverBits(0xffeeddccu);
-    r[126]=sizeof(VisibilityTile)==40 && acceptsReceiver(keys,0x10203040u) &&
-        acceptsReceiver(keys,0xffeeddccu) && !acceptsReceiver(keys,0xffedddccu);
-    LightCell input=(LightCell)0;
-    input.p=float3(-3,0.5,3);
-    input.normal=0xfedcba98;
-    input.receiver=0x3456789a;
-    input.flags=4|CELL_NOISY|CELL_DENSE|CELL_REPAIR;
-    input.anchor=4;
-    input.lights.id=uint4(0,LG_MAX_LIGHTS-1,41,999);
-    input.lights.weight=float4(-1,1,2.5,200000.);
-    LightPacket packet=encodePacket(input,641u*359u-1u);
-    LightCell decoded=decodePacket(packet);
-    r[127]=sizeof(LightPacket)==48 && packet.pixel==641u*359u-1u &&
-        all(decoded.p==input.p) && decoded.receiver==input.receiver && decoded.normal==input.normal;
-    r[128]=all(decoded.lights.id==input.lights.id) && decoded.flags==input.flags && decoded.anchor==4;
-    r[129]=all(decoded.lights.weight==input.lights.weight);
-    DirectSignal covered=encodeVisibility(0,0,float2(2.5,512));
-    DirectSignal black=encodeVisibility(0,0,0);
-    r[130]=visibilityOnly(covered) && !visibilityOnly(extreme) && !visibilityOnly(blocked);
-    r[131]=all(visibilityBounds(covered)==float2(2.5,512)) && covered.diffuse==0 &&
-        covered.specular==0;
-    r[132]=black.quality!=0 && all(visibilityBounds(black)==0);
-    r[133]=all(visibilityBounds(encodeVisibility(0,0,float2(-1,1e8)))==float2(0,65504));
+    r[126]=sizeof(DirectRecord)==32 && directConfidence(extreme)==0 && directConfidence(blocked)==1;
+    SelectedLights sourcePacket;
+    sourcePacket.sample=uint4(0,4095|LIGHT_SUPPRESSED,41,999|LIGHT_INDEPENDENT);
+    sourcePacket.weight=float4(-1,0,2.5,200000.);
+    LightPacket packet=encodePacket(p,up,sourcePacket);
+    SelectedLights decoded=decodePacket(packet);
+    r[127]=sizeof(LightPacket)==40 && all(packet.p==p) && dot(up,unpackDirection16(packet.normal))>.99999;
+    r[128]=all(decoded.sample==sourcePacket.sample);
+    r[129]=all(decoded.weight==sourcePacket.weight);
+    DirectSignal hole=(DirectSignal)0;
+    hole.quality=DIRECT_HOLE;
+    r[130]=!supportedDirect(hole) && supportedDirect(extreme) && supportedDirect(blocked);
+    r[131]=all(directFactors(0,0,0).diffuse==float3(.04));
+    r[132]=all(directFactors(1,0,1).specular==float3(1));
+    r[133]=all(directFactors(1,1,0).diffuse==float3(.04));
     // A coarse face match still needs the normal and plane test.
     float3 slant=normalize(float3(1,2,0));
     SurfaceRecord tilted=makeSurface(cam,p,slant,37,0.6,0);
@@ -548,4 +531,5 @@ void main(uint3 thread:SV_DispatchThreadID) {
     }
     r[168]=all(counts==uint3(64,64,128));
     samplingContracts(r+169);
+    emitterContracts(r+201);
 }

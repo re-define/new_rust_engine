@@ -81,16 +81,6 @@ pub enum LightSamples {
     Four = 4,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum LightGuideMode {
-    /// Guide the proposal with reprojection of last frame's screen tiles.
-    #[default]
-    Screen,
-    /// Also fill gaps with recent measurements at the world receiver.
-    World,
-    /// Uniform prior for shadowed emitters. Still measure for the denoiser.
-    Off,
-}
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum IndirectMode {
     #[default]
     Gi12,
@@ -154,15 +144,6 @@ pub enum PcgMode {
     Off,
 }
 
-/// Optional importance resampling is independent of the image denoiser.
-/// Inactive lighting paths never request a reservoir history.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ResamplingOptions {
-    pub direct: bool,
-    pub indirect: bool,
-    pub reflection: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RenderOptions {
     pub exposure: crate::CameraExposure,
@@ -171,9 +152,8 @@ pub struct RenderOptions {
     pub ray_wind: RayWind,
     pub local_shadows: LocalShadows,
     pub direct: DirectMode,
-    pub light_guide: LightGuideMode,
     pub light_samples: LightSamples,
-    pub restir: ResamplingOptions,
+    pub reflection_resampling: bool,
     pub reconstruction: crate::reconstruction::ReconstructionRequest,
     pub indirect: IndirectMode,
     pub reflections: SurfaceMode,
@@ -247,12 +227,6 @@ pub struct RenderConfig {
 }
 
 impl RenderConfig {
-    /// Reconstruct the sparse irradiance field before composing it into HDR.
-    /// Probe noise has a tile-sized footprint, unlike per-pixel ray samples.
-    pub fn integrate_probes(&self) -> bool {
-        self.options.denoise != DenoiseMode::Off
-    }
-
     /// A joint provider replaces the per-pixel direct, shadow, reflection
     /// and final image denoisers. Probe integration remains independent.
     pub fn denoiser(&self) -> DenoiseMode {
@@ -266,8 +240,13 @@ impl RenderConfig {
     }
     /// Even a full light list samples points on finite area emitters.
     pub fn filter_direct_samples(&self) -> bool {
-        self.denoiser() != DenoiseMode::Off
-            && (self.options.direct.sampled() || self.local_shadows_enabled())
+        if self.options.direct.sampled() {
+            // Integrated MegaLights reconstruction is part of sampled shading.
+            self.options.reconstruction.mode
+                != crate::reconstruction::ReconstructionMode::RayReconstruction
+        } else {
+            self.denoiser() != DenoiseMode::Off && self.local_shadows_enabled()
+        }
     }
     pub fn shadows_enabled(&self) -> bool {
         self.enable_shadows && self.options.shadow != ShadowMode::Off
@@ -360,12 +339,11 @@ mod tests {
         config.options.direct = DirectMode::Mega;
         assert!(config.filter_direct_samples());
         config.options.denoise = DenoiseMode::Off;
-        assert!(!config.filter_direct_samples());
+        assert!(config.filter_direct_samples());
         config.options.denoise = DenoiseMode::RelaxAtrous;
         config.options.reconstruction.mode =
             crate::reconstruction::ReconstructionMode::RayReconstruction;
         assert!(!config.filter_direct_samples());
-        assert!(config.integrate_probes());
     }
 
     #[test]

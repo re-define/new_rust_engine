@@ -24,7 +24,6 @@ pub fn default_render_systems() -> RenderSystemGraph {
     render_lighting::add_environment_systems(&mut g);
     render_denoise::add_shadow_filter(&mut g);
     render_lighting::add_direct_systems(&mut g);
-    render_denoise::add_direct_filters(&mut g);
     render_lighting::add_indirect_systems(&mut g);
     render_denoise::add_diffuse_filter(&mut g);
 

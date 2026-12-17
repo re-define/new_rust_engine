@@ -41,7 +41,7 @@ void cs_relocate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     uint2 center;
     if(projectPixel(cam,origin+old.xyz,center)) {
-        float2 uv=float2(float(lane)/64.0,float(reversebits(lane))*2.3283064365e-10);
+        float2 uv=hammersley16(lane,64,uint2(0));
         int2 q=int2(center)+(lane==0?int2(0):int2(floor((uv-0.5)*16.0)));
         float3 p,n;
         if(all(q>=0) && all(q<int2(cam.screen_and_counts.xy)) && fieldReceiver(cam,uint2(q),p,n)
