@@ -98,27 +98,9 @@ pub(super) fn shots(
     engine.flush_gpu()
 }
 
-/// Largest pair of consecutive opposite luminance changes and the last value.
-/// A single transition or monotone fade is not oscillation.
-fn oscillation(frames: &[Vec<u8>], p: usize) -> (f32, f32) {
-    let mut osc_peak = 0.0f32;
-    let mut prev_l = 0.0f32;
-    let mut prev_dl = 0.0f32;
-    for (fi, fr) in frames.iter().enumerate() {
-        let i4 = p * 4;
-        let l = 0.2126 * fr[i4] as f32 + 0.7152 * fr[i4 + 1] as f32 + 0.0722 * fr[i4 + 2] as f32;
-        if fi >= 1 {
-            let dl = l - prev_l;
-            if fi >= 2 && dl * prev_dl < 0.0 {
-                let amp = dl.abs().min(prev_dl.abs());
-                osc_peak = osc_peak.max(amp);
-            }
-            prev_dl = dl;
-        }
-        prev_l = l;
-    }
-    (osc_peak, prev_l)
-}
+mod audit;
+#[cfg(test)]
+use audit::oscillation;
 
 pub(super) fn run_flicker_audit(
     scene: StudioScene,
@@ -130,6 +112,7 @@ pub(super) fn run_flicker_audit(
     std::fs::create_dir_all(out_dir)?;
     let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, &run)?;
     engine.synchronous_streaming = true;
+    engine.render_config.capture_visibility = true;
     clock.cycle_seconds = 323.0;
 
     // Keep the original no-jitter and cold-jitter controls comparable with
@@ -197,7 +180,11 @@ pub(super) fn run_flicker_audit(
             let _ = engine.step_frame(cam, input, false, None, cel.phase)?;
         }
 
-        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut audit = audit::Audit::new(
+            run.size,
+            engine.reconstruction.input,
+            scene.camera().near.max(0.05),
+        );
         for f in 0..16u32 {
             let cel = clock.publish_daylight(
                 &mut engine.world,
@@ -238,53 +225,27 @@ pub(super) fn run_flicker_audit(
                     gs.shadow_bricks,
                 );
             }
-            frames.push(out.rgba8.unwrap());
-        }
-
-        let npix = (width * height) as usize;
-        let mut heat = vec![0u8; npix * 4];
-        let mut max_osc_pix = 0usize;
-        let mut severe_osc_pix = 0usize;
-        let mut max_jump = 0.0f32;
-        for p in 0..npix {
-            let (osc_peak, prev_l) = oscillation(&frames, p);
-            if osc_peak > 8.0 {
-                max_osc_pix += 1;
-            }
-            if osc_peak > 22.0 {
-                severe_osc_pix += 1;
-            }
-            max_jump = max_jump.max(osc_peak);
-            let i4 = p * 4;
-            // Background dim grayscale of reference frame + bright RED/YELLOW overlay for oscillating pixels!
-            let base = (prev_l * 0.25) as u8;
-            if osc_peak > 6.0 {
-                let amp = (osc_peak * 6.0).min(255.0) as u8;
-                heat[i4] = 255;
-                heat[i4 + 1] = amp.saturating_sub(80);
-                heat[i4 + 2] = 0;
-                heat[i4 + 3] = 255;
-            } else {
-                heat[i4] = base;
-                heat[i4 + 1] = base;
-                heat[i4 + 2] = base;
-                heat[i4 + 3] = 255;
+            let pixels = out
+                .rgba8
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing audit image"))?;
+            let visibility = out
+                .metrics
+                .visibility
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing audit visibility"))?;
+            audit.add(f, pixels, visibility)?;
+            if matches!(f, 8 | 9) {
+                image::save_buffer(
+                    out_dir.join(format!("frame{f}_{label}.png")),
+                    pixels,
+                    width,
+                    height,
+                    image::ColorType::Rgba8,
+                )?;
             }
         }
-        println!(
-            "==> [{label}] Oscillating >8/255: {:.2}% ({max_osc_pix} px) | Severe >22/255: {:.2}% ({severe_osc_pix} px) | Peak osc: {max_jump:.1}/255",
-            max_osc_pix as f64 * 100.0 / npix as f64,
-            severe_osc_pix as f64 * 100.0 / npix as f64,
-        );
-        image::RgbaImage::from_raw(width, height, heat)
-            .unwrap()
-            .save(out_dir.join(format!("heatmap_{label}.png")))?;
-        image::RgbaImage::from_raw(width, height, frames[8].clone())
-            .unwrap()
-            .save(out_dir.join(format!("frame8_{label}.png")))?;
-        image::RgbaImage::from_raw(width, height, frames[9].clone())
-            .unwrap()
-            .save(out_dir.join(format!("frame9_{label}.png")))?;
+        audit.save(out_dir, label)?;
     }
     Ok(())
 }
