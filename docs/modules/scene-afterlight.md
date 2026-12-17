@@ -1,70 +1,86 @@
-# scene-afterlight · 潮汐港
+# scene-afterlight · 潮汐港的资产装配、时钟与街区行为
 
-[模块目录](../modules.md) · [装配场景](../scenes.md) · [制作模型和贴图](../../assets/README.md) · [实测与复现](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../scenes/afterlight/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [场景包](../scenes.md) · [场景实验](../afterlight.md)
 
-Afterlight 是当前唯一内置场景。它给引擎提供资源、位置、灯具、角色意图与镜头。加载、调度、运动求解、骨架求值、资源驻留和光照着色仍由相应引擎模块执行。`cargo build` 只需要仓库里的导出结果。
+Afterlight（潮汐港）把一套可复用的城市资产装配成当前内置场景。以夜市为例，灯箱的发光面能直接被相机看到，旁边的灯管会照亮地砖，列车上的灯还得跟着车厢走。三者在画面中都很亮，加载和更新路径却不同。
 
-## 从 Blender 到 GPU
+![Afterlight 固定机位下的发光灯带、湿地砖与花箱](../media/neon-default.png)
 
-```mermaid
-flowchart LR
-  B[Blender 脚本] --> M[共享 GLB 与 PBR 贴图]
-  B --> D[装配清单与灯具]
-  B --> S[骨架和动作采样]
-  M --> L[引擎资源池]
-  D --> P[递归展开根放置]
-  L --> P
-  P --> C[World 区块]
-  P --> R[原始页与 HLOD 树]
-  S --> A[Mover 与 UAF]
-  A --> E[动态渲染列]
-  C --> E
-  R --> F[快照与覆盖率]
-  E --> F
-  F --> G[GPU Scene]
-  G --> I[传统网格]
-  G --> N[NDAG 三角簇和体素]
-  G --> T[光照与阴影]
-```
+上图来自 [固定镜头](../../scenes/afterlight/cameras/neon-floor.json)。可以先沿灯带找到发光材质，再问地面接收到的是灯具的直接光、间接光还是反射。如何在同一机位分离这些贡献，见 [复现与定位](../lighting/validation.md)。
 
-1. [Studio](../../apps/citadel-studio/src/packages.rs) 将 `afterlight` 对应到 [register](../../scenes/afterlight/src/lib.rs)。[scene.json](../../scenes/afterlight/scene.json) 保存人数、镜头和流送参数。[district.json](../../assets/afterlight/district.json) 描述城市内容。两者分别管理运行方式和资源放置。
-2. [library.rs](../../scenes/afterlight/src/library.rs) 把 GLB 导入临时注册表，校验库、模型名和骨架父子序，再按名称向共享池写入材质、纹理、骨架、网格。一个 Blender 对象可以有多个材质槽。每个导入图元成为一个 `Part`，引用共享资源。材质属性包括发光、植被、水面、底色、法线和 ORM。
-3. `Pose::place` 将 Blender 米制 Z 向上的 `(x,y,z)` 映射到引擎的 `(x,z,-y)`。水平偏航用度，世界平移使用双精度，缩放需正且有限。父级水平非等比缩放后再偏航会引入剪切，加载器拒绝这种布置。`expand` 依次实例化子组、部件和灯。嵌套深度上限为 12。
-4. `Cells::at` 根据位置和 48 m 边长建立空间目录。标成 `horizon` 的部件进入共享层，其他部件放入细节层。约 96 m 一条街坊边长。24×24 个街坊，加边界道路，横跨约 2.4 km。场景还包含列车、天空主灯和可选机器人。这些常驻对象由构建器单独创建。
-5. [静态场景](../../crates/engine-render-core/src/static_scene.rs) 提取合格的纯渲染行，维护源页和各级聚合页。不同表示通过源页集合对应。昂贵几何由 NDAG 选择簇，显式 indexed、小于 256 个三角形的图元，以及不带角色骨架且不超过 8,192 个三角形的发光图元走普通网格。贴图精度由 VT 反馈控制。普通网格和簇都可以参加覆盖率过渡。
-6. 导出区块包时，`static.rpack` 存放渲染目录与页，`.wcell` 存放分区数据。载入时构建器跳过根城市的重复展开，但仍注册共享 GLB 和材质、创建交通与角色并安装系统。烘焙包需要配套的 `assets/afterlight`。
+## 先分清场景入口和内容目录
 
-## 模型制作
+[Studio 注册构建器](../../apps/citadel-studio/src/packages.rs#L26)，[scene.json](../../scenes/afterlight/scene.json) 选择构建器并提供流送策略、默认人数和巡游镜头。[district.json](../../assets/afterlight/district.json) 则描述模型库、材质、装配、全城放置、列车和派送路线。前者决定怎样进入这个世界，后者决定街上有什么。
 
-| 查看内容 | 实现 | 制作方式 |
+源码从 [build](../../scenes/afterlight/src/lib.rs#L286) 读起。无论使用源场景还是打包场景，都会先读城市目录并注册共享资源，创建动态交通和角色。只有 [构建器需要源区块](../../crates/engine-runtime/src/scene.rs#L71) 时才展开整座静态城市。打包入口直接使用区块与渲染归档，动态对象和依赖的资产库仍需存在。
+
+## 从 Blender 到可复用部件
+
+[Blender 构建脚本](../../scenes/afterlight/blender/build.py#L31) 依次建立材质贴图、模型和装配。[Catalog](../../scenes/afterlight/blender/catalog.py#L51) 将模型导出与根放置分开。重复的店门使用同一份模型，街区只需记录每次放置的位置、方向和缩放。已有导出资产时可以直接运行引擎。修改模型时可按下面的分工定位。
+
+| 想改的对象 | 从哪里开始 | 应一起核对 |
 | --- | --- | --- |
-| 沥青、湿路、人行道、导向灯、出租车 | [streets](../../scenes/afterlight/blender/streets.py)、[motors](../../scenes/afterlight/blender/motors.py) | 分离表面材质和小构件，路侧反光随视角变化 |
-| 招牌、店面与街坊 | [frontage](../../scenes/afterlight/blender/frontage.py)、[signage](../../scenes/afterlight/blender/signage.py)、[district](../../scenes/afterlight/blender/district.py) | 沿街拼装。文字轮廓挤出，灯具随装配变换 |
-| 餐厅与陈设 | [izakaya](../../scenes/afterlight/blender/izakaya.py)、[countertop](../../scenes/afterlight/blender/countertop.py) | 灯笼、座椅、酒瓶、碗筷、吧台、招财猫都能从多角度检查 |
-| 植被、花园与温室 | [garden](../../scenes/afterlight/blender/garden.py)、[conservatory](../../scenes/afterlight/blender/conservatory.py)、[lagoon](../../scenes/afterlight/blender/lagoon.py) | 叶片与藤蔓有几何轮廓。部分风动树种在导入时共享整株包围盒，静态温室走各自的簇精度策略 |
-| 轨道、观测站、龙形天线与锦鲤 | [transit](../../scenes/afterlight/blender/transit.py)、[astrolabe](../../scenes/afterlight/blender/astrolabe.py)、[longmen](../../scenes/afterlight/blender/longmen.py)、[festival](../../scenes/afterlight/blender/festival.py) | 高处用发光构件塑造轮廓，靠近时可见鳞片与机械细节 |
-| 派送机器人 | [parcel](../../scenes/afterlight/blender/parcel.py) | 单关节刚性外壳，15 关节，7 个材质图元。踝部曲线反求大腿、小腿角度，生成 Blender 动作和引擎动作库 |
+| 路面、门面、立体字和灯带 | [街道](../../scenes/afterlight/blender/streets.py)、[门面](../../scenes/afterlight/blender/frontage.py)、[招牌](../../scenes/afterlight/blender/signage.py) | 表面粗糙度、发光材质和装配内灯具的位置 |
+| 餐厅、灯笼与吧台摆件 | [店内陈设](../../scenes/afterlight/blender/izakaya.py)、[吧台](../../scenes/afterlight/blender/countertop.py) | 小部件能否复用，移动镜头时是否保持轮廓 |
+| 树冠、藤蔓与水生植物 | [花园](../../scenes/afterlight/blender/garden.py)、[温室](../../scenes/afterlight/blender/conservatory.py)、[水景](../../scenes/afterlight/blender/lagoon.py) | 风动范围、叶片遮罩和体素替代资格 |
+| 轨道与城市地标 | [轨道](../../scenes/afterlight/blender/transit.py)、[观测站](../../scenes/afterlight/blender/astrolabe.py)、[龙门](../../scenes/afterlight/blender/longmen.py) | 移动部件与静态建筑分开，远景仍能辨认地标 |
+| 街区和送货员 | [全城放置](../../scenes/afterlight/blender/district.py)、[Pico 模型与动作](../../scenes/afterlight/blender/parcel.py) | 路线坐标、支撑面、骨骼名和片段名 |
+
+[模型库加载](../../scenes/afterlight/src/library.rs#L72) 先在临时资源表中导入 GLB，核对模型、骨架和材质，再把可共享内容登记到场景资源池。一个模型有多个材质图元时会得到多个 `Part`。材质还可以读取 [表面贴图](../../scenes/afterlight/blender/surfaces.py)，叠加光学参数、材质图、波浪或发光设置。
+
+[几何分流](../../scenes/afterlight/src/library.rs#L225) 对显式索引模型、小图元和满足条件的无骨架发光部件选择普通网格，其余进入簇级细节路径。风动树的不同材质部件共用整株边界生成蒙皮，避免树干和树梢各绕自己的原点摆动。风动或指定表面可以允许体素替代，最终还取决于网格路径、烘焙内容和运行时选择。
+
+## 一盏街灯怎样装进世界
+
+[Pose::place](../../scenes/afterlight/src/lib.rs#L66) 把 Blender 的 Z 向上坐标 `(x, y, z)` 映射成引擎的 `(x, z, -y)`。偏航用度输入，平移累积在双精度世界坐标中。父级水平非等比缩放后再让子级偏航会引入剪切，当前变换格式不能表达，构建器会明确拒绝。
+
+[expand](../../scenes/afterlight/src/lib.rs#L153) 递归展开组。每个模型部件产生一个网格放置，组内灯具以同样的父变换生成独立的光源。[Lamp::spawn](../../scenes/afterlight/src/lib.rs#L84) 根据长度、锥角等信息选择管状面积光、聚光或点光。光源方向跟随装配旋转，半径和范围随尺度变化，强度按尺度的平方调整。网格是否投影、灯具是否请求阴影、表面是否自发光是不同的决定。
+
+[Cells::at](../../scenes/afterlight/src/lib.rs#L142) 按水平位置除以区块边长再向下取整，负坐标也能分到正确的一格。标记为 `horizon` 的模型进入共享层，其他静态部件和普通街灯进入细节层。[World](engine-world.md) 负责区块驻留，[静态渲染目录](engine-render-core.md) 将适合的放置转为原始页和聚合页。高处能看见建筑轮廓，不代表街边每盏局部灯和每个碰撞体都已激活。
 
 ## 系统边界
 
-- [AfterlightSky](../../scenes/afterlight/src/sky.rs) 在 `StreamingCommit` 后、`PreSimulation` 前读取天体帧，更新常驻方向光。白天用太阳，夜间用月亮。默认时刻 20.65 即 20 时 39 分。固定机位基准用 `--hour 20.65`。天气、雾层厚度、颜色和时钟倍速属于场景配置。
-- [AfterlightTransit](../../scenes/afterlight/src/lib.rs) 在相同阶段读取 `FrameTime`。三列车按仿真时钟沿 X 轴运行，终点折返，车体与车灯共享整列的位移。镜头预热不推进列车。
-- [Delivery](../../scenes/afterlight/src/dispatch.rs) 在铺装路段两端巡行，到端点等待 1.4 秒再折返。这个控制器只返回意图、朝向、速度和期望动作。`Mover` 处理位移，把当前接地和速度反馈给 UAF。物理查询使用路段支撑盒。场景没有为每栋楼、每件陈设或每片树叶生成可交互的碰撞体。
-- 每个角色由一个主实体和共享其姿态的部件组成。`SkinComponent.pose_source` 指向主实体。动画只按主实体求值。角色刚性外壳若满足三角形单关节条件，光追绑定预编译的关节簇和每帧姿态矩阵。混合权重、跨关节的缝或无效姿态走整块蒙皮路径。光栅仍用当前与上一帧的姿态计算速度。
-- `DrawDistance` 按枢轴到镜头的距离控制参与渲染的网格，角色各部件同相渐变。260 m 开始，360 m 结束。休眠、AI、物理、动画和 Mover 的激活判断独立于该值。区域之外的角色可以保持最后姿态。
-- `--npcs 0` 可以隔离角色成本，`--npcs 48` 是默认值。`--npcs 1150` 用完当前作者放置的路线，按离市场的距离向全城展开。总人数与每帧活动人数要分开看。路线和脚下支撑盒适合测量跨区、姿态更新、几何与阴影，不能当作全城导航或人群避让演示。
+### 昼夜和列车为何都读时钟
+
+[AfterlightSky](../../scenes/afterlight/src/sky.rs#L47) 在 `StreamingCommit` 之后、`PreSimulation` 之前读取天体帧。太阳在地平线以上时跟随太阳，夜间改用月亮方向，更新同一个常驻方向光的变换、颜色和强度。场景提供天体轨迹、时刻和环境参数，[光照系统](render-lighting.md) 与 [阴影系统](render-shadow.md) 负责求光和可见性。
+
+[AfterlightTransit](../../scenes/afterlight/src/lib.rs#L214) 展开车厢组时移除空间加载标记，给网格和随车灯具加上可移动、常驻标记，保存各自在编组中的初始位置。每次从统一游戏时间计算沿轨道的偏移，在终点折返。所有部件使用相同偏移。即使时间跨度改变，车厢也不会因为分别累加速度而逐渐脱节。暂停时跳过位移。这里测试的是程序控制的运动和灯具同步，车厢没有交给刚体动力学求轨道约束。
+
+### 一名送货员为什么能有多个外观部件
+
+[角色安装](../../scenes/afterlight/src/dispatch.rs#L89) 检查路线数量、水平跨度、骨架名称和动作库是否兼容。沿每段路线放置一个 [静态支撑盒](../../scenes/afterlight/src/dispatch.rs#L63)。首个外观部件是角色主体，其他部件挂接到主体，用 `SkinComponent.pose_source` 读取同一份姿态。每个部件有绘制距离，整名角色只需要一套移动控制器和动画实例。
+
+[Delivery::update](../../scenes/afterlight/src/dispatch.rs#L34) 根据脚底到路线终点的投影判断是否到站，到站时交换起终点并等待。它提供行走意图、视线、速度和走路或待机的片段提示。[Mover](engine-mover.md) 处理位移与支撑，[UAF](engine-uaf.md) 负责步态、骨骼和足锁。初始进度错开，避免所有人同时转身。
+
+`--npcs` 选择作者给出的路线数量，超过现有路线会报错。总人数、当帧活动角色、姿态求值次数和可见外壳数量各由不同条件决定。该场景能验证跨区更新与状态衔接，不能用它推断全城导航、动态避让或任意地形上的寻路能力。
 
 ## 可复现检查
 
+准备好 Vulkan 和场景导出资产后，固定时刻和镜头。先用 [花箱地砖](../../scenes/afterlight/cameras/neon-floor.json) 排除角色干扰，再用 [送货员镜头](../../scenes/afterlight/cameras/courier.json) 检查脚底和外壳。[树冠镜头](../../scenes/afterlight/cameras/canopy.json) 适合观察植被层级，[跨城镜头](../../scenes/afterlight/cameras/cross-city.json) 适合观察预取和卸载。不要把不同机位的耗时差当成单个开关的成本。
+
 ```powershell
+cargo run --release --locked -p citadel-studio -- --scene afterlight --camera scenes/afterlight/cameras/neon-floor.json --hour 20.65 --npcs 0 --benchmark 120
 cargo test --release --locked -p citadel-studio afterlight_ -- --ignored --nocapture --test-threads=1
-cargo test --locked -p engine-render-core cluster_templates
-cargo test --locked -p engine-uaf authored_cycles
 ```
 
-`afterlight_delivery_motion` 针对派送路线同时检查根节点行走距离、折返、速度、接地、脚踝高度和全权重脚锁漂移。`afterlight_climb_streams_tree_blocks_without_growing_the_simulation` 检查升高时的树木、空间覆盖和模拟范围。`afterlight_hlod_fixed_view_round_trip` 在固定视角改变聚合策略，`afterlight_hlod_without_sampled_local_shadows` 额外排除随机局部阴影的影响。两者都检查切换前的稳定程度，详见[六个机位的结果](../afterlight.md#固定机位的正反切换)。
+## 工作区依赖
 
-| 关系 | 工作区包 |
+| 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md)、[engine-core](engine-core.md)、[engine-mover](engine-mover.md)、[engine-physics](engine-physics.md)、[engine-runtime](engine-runtime.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
 | 上层使用者 | [citadel-studio](citadel-studio.md) |
+
+## 验证
+
+三个场景测试能把问题分开。
+
+- [树冠与高空覆盖](../../apps/citadel-studio/src/capture/tests.rs#L676) 检查登高时能否增加远处树木的渲染覆盖，同时控制模拟范围。
+- [街灯卸载与重建](../../apps/citadel-studio/src/capture/tests.rs#L943) 检查打包街区离开并返回后，局部灯具能否正确退役和重建。
+- [派送动作](../../apps/citadel-studio/src/capture/tests/dispatch.rs#L8) 检查行走、折返、支撑、脚踝轨迹和足锁漂移。脚底稳定而外壳不同步时，优先检查部件挂接和姿态来源。
+
+只修改拓扑缓存或动画循环时，可先跑不需要完整场景的测试。
+
+```powershell
+cargo test --locked -p engine-render-core cluster_templates
+cargo test --locked -p engine-uaf authored_cycles
+```
