@@ -39,7 +39,7 @@
 
 ## 选择图像重建后端
 
-[命令行](../../apps/citadel-studio/src/cli.rs) 将 `--aa`、`--denoise`、`--dlss-quality` 解析为通用模式和质量等级。[装配](../../apps/citadel-studio/src/packages.rs) 注入后端工厂。`--system-graphs` 在 `metadata.reconstruction` 保存实际输入与输出尺寸、提供者和计数。`--benchmark` 排除预热后检查每帧是否完成录制。`--flicker-audit` 提供固定、刚开始抖动和持续抖动三种控制条件。见[构建与实测](../reconstruction.md)。
+[命令行](../../apps/citadel-studio/src/cli.rs) 将 `--aa`、`--denoise`、`--dlss-quality` 解析为通用模式和质量等级。[装配](../../apps/citadel-studio/src/packages.rs) 注入后端工厂。`--system-graphs` 在 `metadata.reconstruction` 保存实际输入与输出尺寸、提供者和计数。`--benchmark` 排除预热后检查每帧是否完成录制。`--flicker-audit` 区分无抖动、开始抖动、稳定抖动和模拟持续推进。见[重建方式](../lighting/reconstruction.md)与[固定镜头回归](../lighting/validation.md)。
 
 ## 调用关系与源码
 

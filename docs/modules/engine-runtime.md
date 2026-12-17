@@ -22,7 +22,7 @@ Studio 打开清单后，`ScenePackage::load` 根据 streaming 配置创建全�
 
 [EngineRuntime::create_device](../../crates/engine-runtime/src/runtime.rs) 为交互与离屏复用同一入口。只有请求了外部重建才调用应用注入的 `reconstruction_factory`，随后发现可选扩展、选择设备并查询输入尺寸。任何一步失败都会记录原因，再按原生输出尺寸构建设备和视图。普通 TAA 启动不创建 SDK 会话。
 
-[快照提取](../../crates/engine-runtime/src/runtime/frame.rs) 只调整渲染相机副本的内部分辨率和抖动。流送视野、物理步长、上一显示姿态和输出窗口保持自身语义。RHI 在录制后端时可以异步上报错误。[系统图入口](../../crates/engine-render-core/src/systems.rs) 在每帧开始复制一次有效选项，各系统读取同一个决定。参见[联合重建](../reconstruction.md)。
+[快照提取](../../crates/engine-runtime/src/runtime/frame.rs) 只调整渲染相机副本的内部分辨率和抖动。流送视野、物理步长、上一显示姿态和输出窗口保持自身语义。RHI 在录制后端时可以异步上报错误。[系统图入口](../../crates/engine-render-core/src/systems.rs) 在每帧开始复制一次有效选项，各系统读取同一个决定。参见[联合重建](../lighting/reconstruction.md)。
 
 ## 角色和自定义系统
 

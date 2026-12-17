@@ -1,60 +1,50 @@
-# render-post · 图像重建、曝光与输出映射
+# render-post · 从场景 HDR 到显示颜色
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-post/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../crates/render-post/Cargo.toml) · [渲染架构](../rendering.md) · [光照手册](../lighting/README.md) · [读执行图](../lighting/passes.md)
 
-## 输入与输出
+这个包处理相机最后看见的图像。间接光、倒影和空气已经由上游求好。这里先恢复显示尺寸的稳定颜色，再决定哪些亮度进入泛光、全图采用多大增益，以及如何压到显示范围。场景里的墙不会再读到这一步产生的光晕。
 
-`add_post_systems` 登记重建、计量、Bloom 和映射阶段。`ImageReconstruction` 从输入尺寸的 HDR 与运动向量产生输出尺寸的 `ResolvedHdr`。原生路径沿用两张 TAA 历史，外部后端在自己的会话中保存历史，只写本帧的解析目标。最终 LDR 供交换链或离屏回读使用。
+## 两种尺寸，两次交接
 
-## 执行顺序
+[默认装配](../../crates/engine-runtime/src/render_systems.rs#L35)分开注册重建导引和最终后处理。前者可以在表面、运动和光线信号就绪后生成。后者还要等大气与粒子完成 HDR。
 
-1. 在大气复用基色内存前，[ReconstructionGuides](../../crates/render-post/src/reconstruct.rs) 按需提取反向深度与屏幕速度，联合光线重建再提取四张引导图。合成 HDR 后，原生 `TaaResolvePass` 按速度与抖动重投影。选用外部提供者时同一位置只执行一次外部求值。两条路径都接收历史重置。
-2. 自动模式才运行 `AutoExposureHistogramPass` 和 `AutoExposureAdaptPass`。计量时忽略非有限值和近黑，按真实时间适应。切镜、跳帧或手动恢复到自动时，过期计量不会参与混合。
-3. Bloom 先预过滤再逐级降采样，然后逆序上采样合并。使用已分配的真实 mip 数量，最多六层。相邻层的读写依赖按子资源描述。
-4. `CasBloomAcesTonemapPass` 合成锐化、Bloom 与色调映射，写出最终图像。离屏编码器使用输出像素，视频帧率决定每帧累计的游戏时间，编码耗时不影响步数。曝光适应用帧时间，零游戏时间不推进适应。
+| 阶段 | 尺寸和输入 | 交给下一步 |
+| --- | --- | --- |
+| [导引](../../crates/render-post/src/reconstruct.rs#L43) | 渲染输入尺寸的可见性、材质、运动，按需加镜面与间接光信号 | 深度、指向前帧的像素位移和可选光线导引 |
+| [重建](../../crates/render-post/src/lib.rs#L230) | 当前 HDR，原生分支还可取上次显示的 HDR | 显示尺寸的 `ResolvedHdr` |
+| [曝光与泛光](../../crates/render-post/src/lib.rs#L110) | 两路分别读同一份重建结果 | 曝光状态、亮区多级图 |
+| [显示](../../shaders/post_taa_aces.slang#L194) | 已稳定的颜色、光晕和相机增益 | `Ldr`，供后续显示或读回 |
 
-## 图与尺寸
+## 先稳定运动，再做显示变换
 
-`BloomPrefilterDownMip0` 与每一级 `BloomDownMipN`、`BloomUpMipN` 都是独立可替换系统。逻辑图保留最大层级，`is_enabled` 按实际纹理尺寸过滤。具体 GPU 工作只声明所读写的 mip。`Tonemap` 负责 `Ldr` 契约，图校验要求存在生产者，录制结束还要检查该帧的 LDR 目标确有写入。
+* **原生**　[TAA](../../shaders/post_taa_aces.slang#L77)用运动找前帧，对天空改用方向投影。用当前邻域限制旧颜色，依据运动和局部对比度调混合。切镜或找不到前帧时从本帧开始。历史图在显示映射前保存。
+* **外部后端**　[构造求值参数](../../crates/render-post/src/reconstruct.rs#L137)传入颜色、深度、运动、抖动、时间和重置标志。光线重建还要反照率、法线与粗糙度、命中距离和遮挡变化等导引。已做独立时域滤波的镜面信号会在[入口校验](../../crates/render-post/src/reconstruct.rs#L110)被拒绝。速度的正负、坐标单位和实际接管范围见[图像重建](../lighting/reconstruction.md)。
+* **尺寸仍不同且外部求值不可用**　[SpatialResolve](../../crates/render-post/src/reconstruct.rs#L155)保留显示尺寸，用空间采样写满输出。检查[设备初始化与失败恢复](render-ngx.md)，避免把这个结果当成外部算法的质量。
 
-主视图按协商的输入尺寸构建，历史、计量、Bloom、显示和回读按输出尺寸构建。外部路径跳过内置二次锐化。求值出错时，当前命令缓冲区补写空间解析。后续帧恢复内置降噪，等尺寸视图恢复 TAA，已缩小的视图继续空间放大，直至重建视图。详见[引导图和故障处理](../reconstruction.md)。
+## 曝光和泛光怎样会合
 
-## 相机约定
+1. 自动曝光才有直方图和适应。[目标亮度](../../shaders/auto_exposure.slang#L45)在对数亮度上舍去极端值，得到一个全图目标。[明暗适应](../../shaders/camera_response.slang#L18)让增益随时间靠近目标。固定或物理相机模式直接提供增益。
+2. [泛光提取](../../shaders/bloom_pass.slang#L24)以连续阈值保留亮区。逐层降采样扩大影响范围，再上采样加回。每层能独立调度，实际图像太小时只运行存在的层。泛光读重建后的线性颜色，因此改变显示增益与提高灯源本身能量会产生不同光晕。
+3. [色调映射](../../shaders/post_taa_aces.slang#L194)按路径对非天空表面做可选锐化，加入光晕、应用增益，最后压缩亮度并编码。外部重建和空间放大路径跳过这里的内置锐化。曲线与虚幻的差异见[相机与输出](../lighting/output.md)。
 
-[CameraExposure](../../crates/engine-render-core/src/exposure.rs)仅控制显示增益。自动模式采用场景曝光补偿。`--exposure fixed 0` 将增益设为 1，`fixed 1` 设为 2。物理模式使用 `EV100 = log₂(N²/t × 100/ISO)`，`--exposure physical 4 0.015625 100` 对应 EV100 10。这里不模拟光圈景深和运动模糊。比较不同照明算法时固定增益，避免屏幕亮度自动回调掩盖误差。
+## 替换或排查
 
-## 区分重投影、曝光和锐化
+替换抗锯齿后端时，应通过[ReconstructionProvider](../../crates/engine-render-core/src/reconstruction.rs#L71)协商输入尺寸、采样周期和重置。只替换泛光时，保留分级图的实际子资源读写，让执行图知道哪一层已经就绪。
 
-[时间解析](../../shaders/post_taa_aces.slang)在曝光和 Bloom 之前保存 HDR 历史，透明度通道区分天空与几何。锐化读取时间解析后的图像。修改锐化参数时不要把锐化后的高频信号重新写进历史，避免逐帧增强边缘。相机转动时天空只使用旋转，几何依赖运动向量和历史有效性。
+转头后全街变暗，先锁 `--exposure fixed 0`。路灯边缘有白圈，分别检查重建前后 HDR 和泛光首层。角色手指后拖着亮线，先核对[蒙皮运动](render-material.md)，再判断是反射历史还是最终 TAA 保留了旧像素。
 
-| 症状 | 隔离方式 |
-| --- | --- |
-| 角色轮廓有尾迹，背景稳定 | 固定相机，比较前后显示骨骼和运动。再用关闭 TAA 的受控测试分离 GI 历史 |
-| 进入拱门时整屏亮度改变 | 记录 [亮度直方图和曝光](../../shaders/auto_exposure.slang)的变化，保持太阳方向固定 |
-| 极小图像报 mip 越界或奇数边缘缺色 | 分别用 16×16 和 641×359 导图，对照 [Bloom](../../shaders/bloom_pass.slang) 的上下采样层与资源尺寸 |
-| 只在视频上有异常 | 先比对离屏原始帧，排除色调映射后的编码与播放问题 |
+## 工作区依赖
 
-`--flicker-audit` 的数值是最终图像变化。它同时包含场景运动、曝光和各级历史，无法直接当作 TAA 的单独误差。
-
-本包分别注册 `ReconstructionGuides` 和后处理节点。光线重建要在基色显存被 HDR 覆盖前导出引导图，后续的 `ImageReconstruction` 在完整 HDR 上调用选定后端。详见[重建接口](../reconstruction.md)。
-
-## 调用关系与源码
-
-| 方向 | 工作区包 |
+| 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-render-core](engine-render-core.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[reconstruct.rs](../../crates/render-post/src/reconstruct.rs) · [lib.rs](../../crates/render-post/src/lib.rs)
+## 验证
 
-## 排查和验证
-
-小尺寸或奇数分辨率特别容易暴露 mip 越界和边缘覆盖不足。调试光斑时要区分 HDR 输入异常和 Bloom 放大，避免一次调整多个滤镜。
-
-使用 16×16 和 641×359 离屏基准，配合同步验证检查 Bloom 子资源屏障。录像路径需要偶数宽高。用禁用 TAA 的专门测试隔离光照噪声。
+[曝光切换](../../apps/citadel-studio/src/capture/tests/optics.rs#L706)验证增益只应用一次。[后端失败测试](../../apps/citadel-studio/src/capture/tests/optics/reconstruction.rs#L149)检查启动和逐帧求值两类失败。
 
 ```powershell
-cargo check --locked -p render-post
-cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-post.csv --gpu-overlap
+cargo test --release --locked -p citadel-studio display_exposure_is_applied_once -- --ignored --test-threads=1
+cargo test --release --locked -p citadel-studio startup_and_evaluation_failure -- --ignored --test-threads=1
 ```

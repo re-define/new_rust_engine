@@ -1,55 +1,56 @@
-# render-denoise · 光照降噪与旁路
+# render-denoise · 按光照信号重建与合成
 
-[运行手册索引](../modules.md) · [包清单](../../crates/render-denoise/Cargo.toml) · [系统图](../system-graphs.md) · [Afterlight 验证](../afterlight.md)
+[模块索引](../modules.md) · [包清单](../../crates/render-denoise/Cargo.toml) · [渲染架构](../rendering.md) · [光照手册](../lighting/README.md) · [读执行图](../lighting/passes.md)
 
-## 输入与输出
+降噪器首先要知道正在估计什么。主光阴影在估计可见比例，随机选灯在估计颜色，倒影还要验证另一处命中。给三者同一段颜色历史，会让已经移开的阴影和已经滑走的倒影继续停在地面上。
 
-[Temporal](../../crates/render-denoise/src/temporal.rs)处理主光阴影、随机直接光和反射。漫反射间接光由[探针与像素解析](../../crates/render-lighting/src/gi.rs)先重建，`RelaxAtrousDenoiser` 最后合成直接光与间接光。光照各自的历史在最终 TAA 之前更新。
+## 滤波插在哪里
 
-## 执行顺序
+[调度表](../../crates/render-denoise/src/schedule.rs)把本包插在四个不同的时间点。[装配顺序](../../crates/engine-runtime/src/render_systems.rs#L25)说明了谁消费结果。
 
-1. `TemporalShadow` 在直接光前以十字邻域限制主光可见率。无主光或关闭投影时跳过。
-2. `TemporalDirect` 按信号类型分别处理两种波瓣。随机选灯用四点重投影、亮度矩和 3×3 邻域裁剪，`SpatialDirect` 根据方差和历史置信度执行 4 或 8 点滤波。灯表完整但阴影需要采样时，每个波瓣用未遮挡亮度估计可见率，检查短期与长期差异，较大突变时查看同一表面的空间支持。此时 `SpatialDirect` 只执行差量合成。两类记录各有标记，不能混合。详见[直接光重建与实测](../direct-lighting.md)。
-3. `GiScatterDirections` 对同一方向格求辐射度和亮度二阶矩。`GiFilter1` 至 `GiFilter3` 在同一世界方向上过滤，对应 GPU 报表中的 `Gi12Filter1` 至 `Gi12Filter3`，`GiIntegrate` 还原归一化辐照度，`Gi12Resolve` 在漫反射颜色调制前插值，按亮度方差和局部遮挡版本决定跨帧重用。[间接光重建](../world-cache.md)给出计算依据。之后 `DenoiseAtrousPass` 负责屏幕空间保边合成。
-4. [TemporalReflections](../../shaders/reflection_denoise.slang)先以投影波瓣约束同表面 3×3 邻域，再结合虚像与接收面运动，分别验证四个历史位置的接收面和三维命中点。离屏速度未知时缩短历史。反射合成把不稳定程度传给最终 TAA。
+| 插入点 | 输入与输出 | 做这一步的原因 |
+| --- | --- | --- |
+| 主光投影后 | `ShadowMask` → `FilteredShadow` | 主光着色前尽量稳定半影，不模糊材质 |
+| 直接光着色后 | `StochasticDirect` → `DirectHistory` → 修正 `Direct` 与 `DiffuseExitance` | 本屏与二次命中都应拿到修正后的漫反射 |
+| 漫反射 GI 后 | `Direct`、`SkySpecular`、`Indirect` → `ResolvedLighting` | 合成前还能对未乘接收面基色的间接光滤波 |
+| 反射追踪后 | `SpecularSignal` → `FilteredSpecular` | 保留反射相对原环境项的变化，再由效果包合成 |
 
-## 历史和依赖
+## 先判断历史能否复用
 
-[公共历史检查](../../shaders/sampling/validation.slang)与[逐信号重建](../../shaders/temporal.slang)分开。当前 UV 减去无抖动速度，再校正两帧投影抖动差。帧号、视图、分辨率、算法、几何历史、法线与表面身份都需匹配。阴影和反射各两份 16 B/像素的历史，1080p 每路约 63.28 MiB。直接光两代各 32 B/像素，共约 126.56 MiB。按使用情况建立。`--denoise off` 旁路各路时间重建和间接光空间滤波。TAA 和世界缓存仍分别受自己的开关控制。
+1. [视图历史比较](../../crates/engine-render-core/src/history.rs#L95)分别检查主光、直接光、间接光、反射与最终显示。局部投影改变时，可以只让相关信号重新积累。
+2. [需求申报](../../crates/render-denoise/src/temporal.rs#L52)按需申请世界灯格和遮挡修订。屏外有人挡住一盏灯时，地砖本身的速度仍可能为零。
+3. [PixelHistory](../../crates/engine-render-core/src/signals.rs#L89)区分可选的旧记录与本帧记录。消费已有历史对时，`read_pair` 只为存在的缓冲登记读访问。没有上一帧时，先用新观测建立历史。
+4. [像素级验证](../../shaders/sampling/validation.slang#L56)根据无抖动运动和两帧抖动差找前帧位置。核对预计深度、表面、法线和各信号自己的条件。整体视图可复用，仍可能在新露出的栏杆处拒绝单个历史点。
 
-[光线重建](../reconstruction.md#为什么-rr-仍保留-gi-积分)启用时，`RenderConfig::denoiser()` 让三个 `Temporal` 系统和 `SpatialDirect` 跳过，`DenoiseAtrousPass` 仍承担颜色合成。`integrate_probes()` 单独控制 GI 探针和像素积分。外部后端在 HDR 合成之后同时完成抗锯齿与降噪。只启用超分或 DLAA 不影响这些内置滤波器。
+## 再按估计对象处理
 
-启用[实验反射采样](../sampling.md)时，前后帧的光线可能偏离理想镜面。重建通过[路径记录](../../shaders/specular_path.slang)读取实际方向并验证帧号。命中变化时只拒绝对应的反射，不把失效标记扩大到整块地面。切换方向来源会重置对应的颜色历史。
+* **主光**　[十字邻域](../../shaders/temporal.slang#L55)用当前中心和四邻域判定可接受的明暗范围，历史方差给半影留余量。一片刚变亮的区域应能尽快摆脱旧的全黑值。
+* **直接光**　[随机选灯](../../shaders/direct_denoise.slang#L131)对漫反射和镜面分别估计颜色及其波动。完整枚举灯时，若只有面光源遮挡带噪，[可见比例](../../shaders/direct_denoise.slang#L156)可利用未遮挡上界。[空间阶段](../../shaders/direct_spatial.slang#L106)识别记录类型，必要时修补随机颜色，再用新旧差值更新输出。详见[直接光降噪](../lighting/direct-filter.md)。
+* **间接光**　方向历史、跨探针过滤和像素历史在[探针求解器](../lighting/gather.md)内。这里的 [DenoiseAtrousPass](../../crates/render-denoise/src/lib.rs#L37) 只做末端屏幕合成。开启空间核时，[间接光邻域](../../shaders/denoise_atrous.slang#L56)按法线与三维距离降低邻点权重，归一后乘中心基色，再加中心直接光和环境镜面。直接高光不会经过这个核。
+* **反射**　[端点验证](../../shaders/reflection_denoise.slang#L51)既看地砖是否匹配，也看被反射物的命中位置。若启用反射重采样，还要核对记录的实际射线方向。详见[反射](../lighting/reflection.md)。
 
-## 具体滤波范围
+## 旁路、替换与常见误判
 
-[空间滤波器](../../shaders/denoise_atrous.slang)每次读取中心直接光和间接光。开启时在间接光上取步距为两个像素的 3×3 邻域，中心权重为 1，周边权重乘以核权重、法线点积的 16 次方和位置距离衰减。缺少有效法线或位置的相邻样本跳过。输出保留中心直接光，加上归一化后的间接光。此处只有一次屏幕空间滤波，直接高光的噪点不会被这一步单独抹掉。
+[启动条件](../../crates/render-denoise/src/temporal.rs#L41)和[重建所有权](../../crates/engine-render-core/src/config.rs#L256)决定分路滤波是否执行。缺少随机信号时对应阶段可以直接返回。`--denoise off` 保留颜色合成。光线重建接管时也保留合成，且仍需上游探针路径提供的间接照明。单独开启超分不会接管这些去噪阶段。各组合见[图像重建](../lighting/reconstruction.md)。
 
-`Off` 时输出中心两项之和。上游 [GI 系统](../../crates/render-lighting/src/gi.rs)也依据降噪模式选择是否启用探针过滤与历史，因此开关前后的差异包含多个阶段。要单独测空间核，需在同一份输入上旁路该核。
+替换本包的某条支路时，保留生产者的样本间距、信号类型和读写声明。新的时域格式不能直接沿用老地址中的记录。若想判断最后一次空间滤波的作用，应给它同一份输入，只切这一处。改变整个降噪模式还会影响上游探针过滤。
 
 ## 如何读静态回归
 
-[固定镜头测试](../../apps/citadel-studio/src/capture/tests.rs)使用 642×362 和 0 名 NPC，停用粒子、TAA 和抖动。每组预热后比较连续 15 帧对的每通道绝对差。另有[受控光照测试](../../apps/citadel-studio/src/capture/tests/optics.rs)，可分离可见性、离屏发光体、反射物移动与曝光。测试均值不会显示稀疏坏点的位置，应同时查看高分位和图像。
+[固定镜头测试](../../apps/citadel-studio/src/capture/tests.rs#L173)停用 TAA、抖动、角色和粒子，保持采样变化，在同一个渲染器上交替旁路和恢复降噪。每轮预热后比较连续帧的平均 RGB 绝对差。它能检验总体噪声是否降低、切换后是否仍然生效。占少数像素的白点、运动拖尾与反射错位应再看[局部连续帧](../lighting/validation.md)。
 
-[信号约定](../../crates/engine-render-core/src/signals.rs)定义可选导引图和历史对。需要读两帧时，`PixelHistory::read_pair` 只为有效的上一帧登记读访问，首次使用的旧地址为零。向本帧输出历史的工作另行声明写入。
+## 工作区依赖
 
-## 调用关系与源码
-
-| 方向 | 工作区包 |
+| 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-render-core](engine-render-core.md) |
 | 上层使用者 | [engine-runtime](engine-runtime.md) |
 
-[schedule.rs](../../crates/render-denoise/src/schedule.rs) · [temporal.rs](../../crates/render-denoise/src/temporal.rs) · [lib.rs](../../crates/render-denoise/src/lib.rs)
+## 验证
 
-## 排查和验证
-
-局部光斑既可能来自上游异常辐亮度，也可能是错误几何历史。静止帧对比有助于确认降噪生效，快速运动还要检查轮廓泄漏和拖影。
-
-实机测试在 642×362 分辨率下关闭 TAA，按关闭、开启、关闭、开启的顺序采样四轮，各取后半段 16 帧。要求两次开启所得平均绝对 RGB 差都更低。
+[细倒影测试](../../apps/citadel-studio/src/capture/tests/optics.rs#L920)补充了带抖动的细线场景。下列 GPU 用例需可用 Vulkan 设备，固定镜头还需 Afterlight 资源。
 
 ```powershell
-cargo check --locked -p render-denoise
-cargo test --locked -p engine-render-core
-cargo run --release --locked -p citadel-studio -- --scene afterlight --benchmark 120 --gpu-profile target/render-denoise.csv --gpu-overlap
+cargo test --release --locked -p citadel-studio gi_history_reduces_stationary_noise_without_taa -- --ignored --test-threads=1
+cargo test --release --locked -p citadel-studio thin_reflected_signs_survive_jitter_without_flashing -- --ignored --test-threads=1
 ```

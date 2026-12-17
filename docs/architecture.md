@@ -14,7 +14,7 @@
 | 我要加入游戏规则或一种新实体 | [场景约定](scenes.md) | [组件与批处理](world-ecs.md)、[系统注册](system-graphs.md) |
 | 地形和人群要按距离加载 | [驻留与更新](scenes.md#驻留与更新) | [World 页与迁移](modules/engine-world.md)、[流送排查](operations.md#流送和资源) |
 | 改行为、碰撞或姿态 | [角色移动](mover.md) | [物理](modules/engine-physics.md)、[UAF](uaf.md)、[帧时间与模拟步](#帧时间与模拟步) |
-| 改画面、换算法或查队列 | [渲染流程](rendering.md) | [GPU 图与 RHI](#从渲染系统到硬件队列)、[实测瓶颈](engineering-review.md) |
+| 改画面、换算法或查队列 | [渲染流程](rendering.md) | [光照手册](lighting/README.md)、[GPU 图与 RHI](#从渲染系统到硬件队列)、[实测瓶颈](engineering-review.md) |
 | 我要做性能回归 | [统一测量方法](operations.md#性能与回归) | [当前样本](engineering-review.md)、[历史对照](dual-ecs-benchmark.md) |
 
 ## 代码边界
@@ -92,7 +92,7 @@ flowchart TD
 
 ## 显示端的可选重建
 
-场景定义视点、内容和时间。应用负责选择后端，运行时协商输入尺寸，Render ECS 根据有效模式提取引导图，RHI 负责外部录制和队列同步。世界系统与光照缓存不引用厂商 SDK。输入和显示尺寸不同的视图只在渲染快照中改变相机副本。详细交接见[图像重建](reconstruction.md)和 [NGX 提供者](modules/render-ngx.md)。
+场景定义视点、内容和时间。应用负责选择后端，运行时协商输入尺寸，Render ECS 根据有效模式提取引导图，RHI 负责外部录制和队列同步。世界系统与光照缓存不引用厂商 SDK。输入和显示尺寸不同的视图只在渲染快照中改变相机副本。详细交接见[图像重建](lighting/reconstruction.md)和 [NGX 提供者](modules/render-ngx.md)。
 
 ## 帧时间与模拟步
 

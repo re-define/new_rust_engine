@@ -137,11 +137,11 @@ fn config() -> EngineConfig {
 
 ## 核对可选采样阶段
 
-分别导出默认、`--restir all` 和 `--restir all --direct clustered --gi ibl --reflections off` 的 GPU 图。启用所有通道时，`ResampleLocalLights` 位于 `MegaLightsGenerate` 和 `MegaLightsVisibility` 之间。`GiResample` 位于 `GiScheduleRays` 和 `Gi12TraceProbes` 之间。反射在自己的追踪入口内完成候选复用。对照 [公共采样框架](sampling.md) 核对资源、开关和样本数。
+分别导出默认、`--restir all` 和 `--restir all --direct clustered --gi ibl --reflections off` 的 GPU 图。启用所有通道时，`ResampleLocalLights` 位于 `MegaLightsGenerate` 和 `MegaLightsVisibility` 之间。`GiResample` 位于 `GiScheduleRays` 和 `Gi12TraceProbes` 之间。反射在自己的追踪入口内完成候选复用。对照 [公共采样框架](lighting/sampling.md) 核对资源、开关和样本数。
 
 ## 核对图像重建
 
-打开 `render.json` 的 `metadata.reconstruction`，先核对 `input`、`output`、`provider`、`jitter_phases`、`failed` 和 `evaluations`。逻辑图中 `ReconstructionGuides` 受模式控制，`ImageReconstruction` 写出 `ResolvedHdr`。GPU 图只应出现一个最终解析实现。RHI 图可从 `kind = External` 的记录确认队列与时间，API 求值后的内部工作统一记在这段时间中。[重建实测](reconstruction.md)列出各模式预期启用和跳过的系统。
+打开 `render.json` 的 `metadata.reconstruction`，先核对 `input`、`output`、`provider`、`jitter_phases`、`failed` 和 `evaluations`。逻辑图中 `ReconstructionGuides` 受模式控制，`ImageReconstruction` 写出 `ResolvedHdr`。GPU 图只应出现一个最终解析实现。RHI 图可从 `kind = External` 的记录确认队列与时间，API 求值后的内部工作统一记在这段时间中。[重建分支对照](lighting/reconstruction.md)列出各模式预期启用和跳过的系统。
 
 ## 性能边界
 

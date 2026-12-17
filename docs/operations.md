@@ -95,11 +95,11 @@ cargo test --release --locked -p citadel-studio afterlight_delivery_motion -- --
 cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 ```
 
-固定相机且角色仍活动时，先用[霓虹地砖回归](stationary-lighting.md)检查实际模拟。只冻结画面会漏掉遮挡体引发的历史重置。
+先用[四张同机位画面](lighting/README.md)判断问题属于倒影还是地砖底色。固定相机且角色仍活动时，再用[霓虹地砖回归](lighting/validation.md)检查实际模拟。冻结整个场景会漏掉遮挡体引发的历史重置。
 
 先比较同一次捕获的 `held_no_jitter` 和 `held_jitter`，然后看运动镜头。冻结样本仍会改变随机采样。固定时刻、`--particles off --exposure fixed 0` 可以隔离相机增益和粒子运动。默认云和体积雾均关闭。按 `--direct clustered`、`--gi ibl`、`--reflections off`、`--transmission off` 分别做单变量对照。只有在定位历史作用时再切换 `--denoise off`。
 
-再看 `steady_jitter`，它从预热第一帧就保持抖动。`steady_motion` 使用同一机位，在预热与测量时都以 30 Hz 推进模拟。运行 [DLSS 或 RR](reconstruction.md) 时还要看启动日志和系统图的 `metadata.reconstruction`，确认实际输入尺寸、提供者、求值次数与失败标记。`--benchmark` 统计区间内应有与请求帧数相同的成功求值次数。启动时回退会明确打印原因，原生结果应单列。
+再看 `steady_jitter`，它从预热第一帧就保持抖动。`steady_motion` 使用同一机位，在预热与测量时都以 30 Hz 推进模拟。运行 [DLSS 或 RR](lighting/reconstruction.md) 时还要看启动日志和系统图的 `metadata.reconstruction`，确认实际输入尺寸、提供者、求值次数与失败标记。`--benchmark` 统计区间内应有与请求帧数相同的成功求值次数。启动时回退会明确打印原因，原生结果应单列。
 
 | 对照实验 | 观察结果 | 继续排查 |
 | --- | --- | --- |
@@ -108,8 +108,8 @@ cargo test --locked -p citadel-studio gi_history -- --ignored --nocapture
 | `--rays hardware` 和 `--rays mega` | 先做屏幕求交是否影响遮挡和近处倒影 | 看 `GI traversal` 的 `screen_hit` 与 `reproject`。硬件确认位置后复用屏内光照只记在后者 |
 | `--light-samples 1`、`2` 和 `4` | 降低灯预算时的噪声与真实遮挡工作量 | 看 `MegaLights work`，用 `--direct clustered` 检查能量，阴影、GI 与曝光保持相同设置 |
 | `--gi gi12` 和 `--gi ibl` | 新显露区域残影变化 | GI 追踪、历史拒绝、深度和法线。两条路径的稳态亮度允许不同 |
-| `--light-guide screen`、`world` 和 `off` | 多光源提议历史对方差和首帧亮度有什么影响 | 固定 `--direct mega --local-shadows mega`，同时看 `World light guide`、`MegaLightsDirect`、`CommitLightGuide` 和 [遮挡复测](direct-lighting.md#为什么再试一层世界可见性) |
-| `--radiance-cache auto`、`world`、`directional` 和 `off` | 方向与表面缓存分别贡献多少 | 查看 `World cache hash`、`Gather per frame`、`Radiance cache` 与 `Probe coverage`。命中率和整帧时间一起看。详见[判读说明](world-cache.md) |
+| `--light-guide screen`、`world` 和 `off` | 多光源提议历史对方差和首帧亮度有什么影响 | 固定 `--direct mega --local-shadows mega`，同时看 `World light guide`、`MegaLightsDirect`、`CommitLightGuide` 和 [屏幕与世界可见性记录](lighting/direct.md#七把测量留给下一帧) |
+| `--radiance-cache auto`、`world`、`directional` 和 `off` | 方向与表面缓存分别贡献多少 | 查看 `World cache hash`、`Gather per frame`、`Radiance cache` 与 `Probe coverage`。命中率和整帧时间一起看。详见[交点求光](lighting/hit-lighting.md)、[表面缓存](lighting/world-cache.md)和[方向缓存](lighting/radiance-cache.md) |
 | 自动阴影和 VSM | 树冠影子或动态物体影子不同 | 确认自动模式选中的后端，检查光追姿态或 VSM 缓存失效 |
 | 固定视角，只改变静态聚合策略 | 整个剪影改变 | 核对来源覆盖、首选页是否已就绪、投影误差和交接行是否被裁掉。逐像素示例见[切换连续性](afterlight.md#切换连续性) |
 

@@ -38,7 +38,7 @@
 
 若一个非退化三角形的三个有效顶点法线分量在 0.00001 内相等，简化器把这三个端点标为平面端点。平面端点和倒角端点合并时只允许保留平面端点。两个平面端点之间仅在法线差向量长度平方不超过 0.0001 时允许合并。若另一端已因边界或拓扑被锁定，两个方向都不可行就舍弃候选。重新估价时按最新代表顶点再判断一次。这样仍可削减同一平面上的内部细分，也能防止短倒角把倾斜法线扩散到大面积金属面。
 
-NDAG 和 [HLOD 简化模板](../../crates/engine-render-core/src/static_scene/aggregate/cache.rs)共同把 `SIMPLIFICATION_REVISION` 计入缓存键。版本 7 会在下次加载或 `--bake-dags` 时重新生成对应的派生数据，NDAG v11 文件布局不变。已发布的 `static.rpack` 内含简化结果，需要重新导出。参见[诊所门面的逐帧验证](../reconstruction.md#辨别几何切换引起的亮斑)。
+NDAG 和 [HLOD 简化模板](../../crates/engine-render-core/src/static_scene/aggregate/cache.rs)共同把 `SIMPLIFICATION_REVISION` 计入缓存键。版本 7 会在下次加载或 `--bake-dags` 时重新生成对应的派生数据，NDAG v11 文件布局不变。已发布的 `static.rpack` 内含简化结果，需要重新导出。参见[门板倒角怎样改变高光](../lighting/surface.md#门板没动高光为什么会换形状)。
 
 ## 调用关系与源码
 
@@ -67,7 +67,7 @@ NDAG 和 [HLOD 简化模板](../../crates/engine-render-core/src/static_scene/ag
 
 QEM 将投影误差加入几何误差。体素按光学矩偏差把有效边长定在实际边长的 0.9–1.2 倍，再与投影误差按平方和开根号合成，并保留层级单调约束。两个候选都可用时优先选择误差较小者。末端收敛或开边锁定无法有效减面时，仍允许直接进入体素。体素继续合并时也比较覆盖和轮廓变化，剔除仅供射线采样的零覆盖记录。三轴采样不能完全表示所有观察方向。
 
-体素样本用重心坐标插值网格顶点法线。标明色板编码的网格保留原 AO 和分类，普通 UV 的 AO 为 1。邻居密度不再改变材质颜色。NDAG v11 使用 24 字节体素记录。计算覆盖并集时一并融合线性反照率、粗糙度平方、发光、金属度和坡度。备用 UV 从真实命中中选取，替换材质时仍可实时求值。参考 [P6 的数据格式与验证](../rendering-progress.md) 和 [BakeSurface](../../crates/engine-assets/src/appearance.rs)。
+体素样本用重心坐标插值网格顶点法线。标明色板编码的网格保留原 AO 和分类，普通 UV 的 AO 为 1。邻居密度不再改变材质颜色。NDAG v11 使用 24 字节体素记录。计算覆盖并集时一并融合线性反照率、粗糙度平方、发光、金属度和坡度。备用 UV 从真实命中中选取，替换材质时仍可实时求值。参考 [三角形和体素的表面求值](../lighting/surface.md) 和 [BakeSurface](../../crates/engine-assets/src/appearance.rs)。
 
 `compute_paged_dag_hash` 在文件结构版本以外混入简化策略版本。这样重建受策略影响的派生数据时无需更换原始 .clod 文件。更新策略后首次访问会重新烘焙，旧缓存留在本地但不会命中新键。用 `cargo test --locked -p engine-assets qem_keeps` 检查分裂面片和连续网格。
 

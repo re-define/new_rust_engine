@@ -1,25 +1,27 @@
 # 复测与数据
 
-当前场景的运行步骤见 [Afterlight · 潮汐港](../afterlight.md)。[P0 至 P7 验收](../rendering-progress.md)使用改造前的 `8164671` 和 P7。既有几何和队列记录基于 `b35c519`，其后 `460b0a9` 固定了烘焙时同权重关节和共享网格名称的顺序。各组独立运行，详见[实测与条件](../afterlight.md#高面数与-gpu-剔除)。
+当前场景的运行步骤见 [Afterlight · 潮汐港](../afterlight.md)。[早期光照验收](afterlight-p7.csv)使用改造前的 `8164671` 和 P7。既有几何和队列记录基于 `b35c519`，其后 `460b0a9` 固定了烘焙时同权重关节和共享网格名称的顺序。各组独立运行，详见[实测与条件](../afterlight.md#高面数与-gpu-剔除)。
+
+下面的光照表保留各次实验的版本和条件，用来追溯结果。当前实现从[光照手册](../lighting/README.md)读起，逐项差异见[本引擎与虚幻的源码对照](../lighting/comparison.md)。需要在本机重复实验时，先核对[实际执行图](../lighting/passes.md)和[机位、时间及历史条件](../lighting/validation.md)。
 
 | 记录 | 用途 |
 | --- | --- |
-| [光照整帧](lighting-wall.csv) | [光照对照](../lighting-comparison.md)中的交错测试和后端切换，每次 1200 帧。旧版本未统计的列留空 |
+| [光照整帧](lighting-wall.csv) | 历史交错测试和后端切换，旧版本未统计的列留空 |
 | [光照工作量](lighting-counters.csv) | 相同巡游中各级探针、追踪、世界缓存、实际遮挡工作量，按计数器口径读取 |
 | [光照 GPU 区间](lighting-gpu.csv) | 独立带时间戳运行，区分队列、出现帧数和各阶段耗时 |
 | [地面霓虹反射](lighting-neon.csv) | 固定机位的蓝通道均值、像素时间标准差和超过阈值的反向跳变次数 |
 | [模块重构吞吐](module-throughput.csv) | [模块边界](../module-boundaries.md)中的结构前后对照，按模式与轮次交错 |
 | [模块重构图像](module-images.csv) | 改变光照算法前的图像误差与同版本重复运行波动 |
 | [模块重构 GPU 分项](module-lighting-gpu.csv) | 相同着色器下各光照任务的计时和队列 |
-| [光照开关基线](module-lighting-modes.csv) | [光照源码对照](../lighting-comparison.md)中原有光照算法的缓存、射线和整帧耗时。空白表示未执行或没有该计数 |
-| [霓虹地砖](neon-floor.csv) | [固定镜头跳变](../stationary-lighting.md)的 4 个测区，包含 224 帧的逐像素统计和超过 8 个色阶的反转次数 |
-| [公共采样与复用](sampling.csv) | [三路采样开关](../sampling.md)的七组 1200 帧对照。统计候选、获选、执行时间和显存，空白代表任务未执行 |
+| [光照开关基线](module-lighting-modes.csv) | 模块调整时的缓存、射线和整帧耗时。空白表示未执行或没有该计数 |
+| [霓虹地砖](neon-floor.csv) | 早期固定镜头分区的逐像素统计与亮度反转次数。当前测区和时钟条件见[定位闪烁](../lighting/validation.md) |
+| [公共采样与复用](sampling.csv) | [三路采样开关](../lighting/sampling.md)的历史对照。统计候选、获选、执行时间和显存，空白代表任务未执行 |
 | [常规吞吐](sampling-throughput.csv) | 关闭 GPU 分项计时、流送审计和显存报告，默认和三路重采样交替运行六次，每次 1,200 帧 |
 | [树冠遮挡](canopy-shadow.csv) | MegaLights 与硬件局部阴影，逐帧比较全图与 480×368 树冠区域。第 0 行记录切换前的基线，第 1 到 48 步是正反切换 |
 | [面积光重建计时](area-shadow-profile.csv) | 同一程序交替运行原滤波和可见率滤波，每次 1,200 帧。`direct_sum_ms` 统计生成、遮挡、着色、投票和内置直接光滤波，RR 下最后两项内置滤波不执行 |
-| [局部灯可见性](light-guide.csv) | [世界空间灯光引导](../direct-lighting.md#为什么再试一层世界可见性)中固定容量哈希表、遮挡恢复和像素闪烁计数 |
-| [图像重建](reconstruction.csv) | [DLSS、DLAA 和 RR](../reconstruction.md) 与默认 TAA 的双向整帧计时、GPU 分项和闪烁对照 |
-| [间接光与探针](indirect-lighting.csv) | [从屏幕探针到世界光照缓存](../world-cache.md)中的 13 组 GPU 分项、哈希读写和闪烁计数。空格表示当时未采集 |
+| [局部灯可见性](light-guide.csv) | 世界空间引导的哈希表、遮挡恢复和像素闪烁计数。提示怎样影响抽样见[局部光流程](../lighting/direct.md) |
+| [图像重建](reconstruction.csv) | 既有 TAA、DLSS、DLAA 和 RR 录制条件下的计时与闪烁对照，供[回放页](../lighting/reconstruction.md#并排回放)读取标签 |
+| [间接光与探针](indirect-lighting.csv) | 各次缓存和探针实验的 GPU 分项、哈希读写与闪烁计数。未采集的项目留空。读数含义见[交点求光](../lighting/hit-lighting.md) |
 | [P7 光照对照](afterlight-p7.csv) | 10 个基准画面与 47 个变体。输入均为 8 位 RGB，分别列出两次独立进程的实际预热帧数 |
 | [遮挡剔除](afterlight-culling.csv) | `--dag-hiz all/none`，每进程 1,200 帧。`_M` 表示每帧平均百万个三角形 |
 | [分层遮挡](afterlight-layers.csv) | 保持路线、人数和时段不变，对六种设置各采两轮，体素砖在硬件和软件列中单独给出 |

@@ -1,39 +1,58 @@
-# render-ngx · 可选 Vulkan 图像重建后端
+# render-ngx · 可选的 Vulkan 图像重建后端
 
-[模块索引](../modules.md) · [启动与实测](../reconstruction.md) · [Rust 接口](../../crates/render-ngx/src/lib.rs) · [本机桥](../../crates/render-ngx/src/bridge.cpp)
+[模块索引](../modules.md) · [包清单](../../crates/render-ngx/Cargo.toml) · [渲染架构](../rendering.md) · [光照手册](../lighting/README.md) · [读执行图](../lighting/passes.md)
 
-## 边界
+[Studio 注册](../../apps/citadel-studio/src/packages.rs#L77)给运行时一个工厂。场景与光照系统只提供通用信号。这个包处理厂商扩展、会话和命令录制。想知道哪些降噪阶段被接管、导引各自代表什么，先读[图像重建](../lighting/reconstruction.md)。
 
-本模块把 [ReconstructionProvider](../../crates/engine-render-core/src/reconstruction.rs) 实现为 NGX Vulkan 调用。场景、动画、GI、VSM、路径选择与 UI 都不接触 NGX 类型。只有 [Studio 的装配入口](../../apps/citadel-studio/src/packages.rs) 注入 `render_ngx::create`。`render-post` 负责屏幕尺寸与引导图，RHI 负责编译、同步和提交，模型预设、SDK 路径和结果码归本模块。
+## 如何决定使用哪种重建
 
-## 从构建到第一帧
+[模式映射](../../crates/render-ngx/src/native.rs#L287)把超分请求交给 SR，原生尺寸的 SR 对应 DLAA，光线重建交给 RR。RR 可按原生尺寸或缩放尺寸输出。一次 RR 求值负责所选尺寸下的联合重建，不需要再叠一次 TAA 或 SR。本包没有录制帧生成。
 
-1. [build.rs](../../crates/render-ngx/build.rs) 只在启用 `sdk` 时寻找 Vulkan 头文件和 NGX 库。Studio 的 `dlss` 功能转发该开关。无 SDK、没有对应编译目标或未开启功能时，只构建能返回原因的工厂入口。Cargo 构建不联网，运行时也不会由本模块下载 SDK。
-2. [Session::open](../../crates/render-ngx/src/native.rs) 检查运行库，保存 UTF-16 搜索路径和数据目录。选择 SR 或 RR，创建自定义引擎项目的发现信息。项目 GUID 仅用于此引擎。另一个独立应用应按它自己的项目身份配置。
-3. `ExtensionRequest` 先查询实例扩展，再对引擎选定的物理设备查询设备扩展。RHI 核对可用性并按名称去重。字符串在创建调用返回前一直存活。缺扩展、能力查询失败、模式不支持或创建失败都让运行时改用原生视图。
-4. 创建参数和能力参数分开持有。通过 [SR](https://github.com/NVIDIA/DLSS/blob/9981c6350dc58c0ce21f024fd65e31e851c31689/include/nvsdk_ngx_helpers_vk.h) 或 [RR](https://github.com/NVIDIA/DLSS/blob/9981c6350dc58c0ce21f024fd65e31e851c31689/include/nvsdk_ngx_helpers_dlssd_vk.h) 的最优设置查询输入尺寸。只接受非零、每轴至少 16 且不超过输出的尺寸。原生模式必须严格等尺寸。初始化使用单次提交的图形主命令缓冲区。
-5. 每帧 RHI 线程持有当前会话锁，构造带格式、视图、范围和尺寸的图像描述。SR 设置线性 HDR、反向深度、输入尺寸运动向量和内部曝光估计。RR 选择统一重建、硬件深度和打包粗糙度，传递漫反射与镜面反照率、法线、镜面和漫反射命中距离、遮挡变化掩码以及两个无抖动矩阵。外部 API 不持有 Rust 引用。一次成功录制增加一次计数，GPU 完成仍由队列时间线判断。
-6. 最后一个会话引用释放时等待设备空闲，依次释放 feature、参数和 SDK 设备会话。创建过程中失败也执行已完成阶段的清理。这个等待在退出或初始化失败时发生，正常帧间不执行。
+## 安装与发现
 
-## 为什么固定 RR 预设 E
+普通构建无须 SDK。以下针对本仓库的 Win64 MSVC 接入。
 
-在 RTX 5070、驱动 621.47 和上述 SDK 下，默认模型与显式 F 在首次 `nv.ngx.dlssd.Evaluate` 中各产生两条写后写同步错误。Vulkan API 记录显示，SDK 对两张私有的 1×1 R16F 纹理切换布局后执行清除，前一个屏障只覆盖了着色器访问。显式传入单位曝光或启用自动曝光都未消除这两条错误。
+1. [构建检查](../../crates/render-ngx/build.rs#L8)只在包功能 `sdk` 生效时编译桥接层，Studio 通过 `dlss` 转发。`VULKAN_SDK` 应指向含 `Include/vulkan/vulkan.h` 的 SDK。`NGX_SDK_ROOT` 指向含 `include` 和 `lib/Windows_x86_64` 的目录，开发默认位置为 `target/ngx-sdk`。
+2. 已有 SDK 可直接指定目录。若选择[可选安装脚本](../../crates/render-ngx/setup.ps1)，先核对所用 SDK 许可。它固定检出版本，检查头文件、库哈希与 DLL 签名。Cargo 构建和引擎启动都不会替你下载 SDK。
+3. [运行时搜索](../../crates/render-ngx/src/native.rs#L78)优先采用显式指定的绝对路径 `NGX_RUNTIME_DIR`，否则依次看可执行文件旁和 SDK 的 `lib/Windows_x86_64/rel`。SR 与 DLAA 查 `nvngx_dlss.dll`，RR 查 `nvngx_dlssd.dll`。
+4. 编译条件不齐时仍可能构建成功。[工厂入口](../../crates/render-ngx/src/lib.rs#L10)会报告缺少后端，[运行时](../../crates/engine-runtime/src/runtime.rs#L429)会进行原生恢复。启动后要检查实际的后端名和输入尺寸。
 
-本次比较了 [SDK 提供的预设](https://github.com/NVIDIA/DLSS/blob/9981c6350dc58c0ce21f024fd65e31e851c31689/include/nvsdk_ngx_defs_dlssd.h)。D 和 E 的校验均通过。960×540、相同 GI 积分、质量档的冷启动抖动对照中，超过 8/255 的像素分别为 4,637 和 2,981。E 在两者中较低，因此所有 RR 质量档统一请求 E。该设置是给驱动的提示，更新驱动、运行库或外部覆盖后需重跑校验。普通 SR 和 DLAA 保留其默认模型选择。
+```powershell
+# 仅在准备使用项目提供的固定版 SDK 时运行安装脚本
+.\crates\render-ngx\setup.ps1
+cargo build --release --locked -p citadel-studio --features dlss
+.\target\release\citadel-studio.exe --scene afterlight --denoise rr --aa dlss --benchmark 120
+```
 
-外部输出图像本身也允许传输清除。RHI 声明 `ExternalWrite`，覆盖传输和计算写入。这个同步要求与上述 SDK 内部资源是两个问题，代码没有过滤验证层输出。
+## 从创建到释放
 
-## 替换后端
+1. [打开会话](../../crates/render-ngx/src/native.rs#L132)保存数据目录和运行库搜索路径。[发现信息](../../crates/render-ngx/src/bridge.cpp#L63)为此自定义引擎填写项目标识。[扩展请求](../../crates/render-ngx/src/native.rs#L307)先查实例扩展，选择物理设备后再查设备扩展。
+2. [初始化](../../crates/render-ngx/src/native.rs#L207)绑定设备、查询能力与合适的输入尺寸，校验后通过一次初始化提交创建实例。渲染核心使用返回的尺寸准备可见性和光照目标。最终显示、泛光与交换链沿用输出尺寸。
+3. 每帧[后处理](../../crates/render-post/src/reconstruct.rs#L137)登记图像访问。[提供者](../../crates/render-ngx/src/native.rs#L331)在引擎已经开始录制的命令缓冲区上，把图像、视图、格式、范围和尺寸传给[桥接求值](../../crates/render-ngx/src/bridge.cpp#L153)。运动已经指向前一帧，以输入像素为单位。抖动偏移和切镜重置单独传入。
+4. 最后一个会话引用释放时，[Rust 侧](../../crates/render-ngx/src/native.rs#L121)等待已绑定设备空闲，[C++ 侧](../../crates/render-ngx/src/bridge.cpp#L30)依次释放已创建的功能、参数与 SDK 设备会话。正常逐帧录制无需这次等待。
 
-另建实现 `ReconstructionProvider` 的包，注册自己的工厂。`ExtensionRequest` 没有必需扩展时可以使用默认实现。`initialize` 返回输入分辨率，`jitter_phases` 返回投影采样周期，`record` 在已开始的主命令缓冲区里录制，必须保持声明的图像布局，不自行提交和等待。`SuperResolution` 表示输入已经完成内置降噪，`RayReconstruction` 表示提供者接管最终逐像素降噪，两者都允许原生分辨率。若后端需要新的信号，应扩充通用契约、资源读写和测试，并在接入层处理供应商数据格式。当前实现绑定 Vulkan，不具备跨图形 API 的二进制兼容性。
+## 为什么单独指定 RR 预设
 
-## 调用关系与源码
+[预设 E](../../crates/render-ngx/src/bridge.cpp#L125)保留了此前 Vulkan 驱动环境下规避首次求值内部清除冲突的选择。它只约束当前后端。引擎侧仍需声明 `ExternalWrite` 并覆盖输出图像可能发生的传输及计算写入。升级 SDK 或驱动后，首帧同步检查、冷启动画质和切镜都值得复测。
 
-| 方向 | 工作区包 |
+## 如何判断真的在工作
+
+* 构建成功只说明生成了程序。查看日志中的 `Dlaa`、`DlssSuperResolution` 或 `DlssRayReconstruction`，再看[成功录制计数与失败标志](../../crates/engine-render-core/src/reconstruction.rs#L162)。计数增加表示录制成功，GPU 是否执行完还要看提交与完成情况。
+* 启动失败回到原生配置。录制期间失败时，[恢复处理](../../crates/engine-rhi-vulkan/src/rhi_thread/record.rs#L60)补屏障并用空间采样覆盖这一帧。后续装配读取[有效请求](../../crates/engine-render-core/src/reconstruction.rs#L172)，恢复本地路径。若目标已按较小尺寸分配，还需要空间放大。
+* 更换实现时遵守[提供者接口](../../crates/engine-render-core/src/reconstruction.rs#L71)，让工厂负责扩展与能力协商，逐帧回调只录制约定工作。所声明的图像范围、读写和布局要与回调实际操作相符。
+
+## 工作区依赖
+
+| 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
 | 上层使用者 | [citadel-studio](citadel-studio.md) |
 
-## 回归入口
+## 验证
 
-[真实图像测试](../../apps/citadel-studio/src/capture/tests/optics/reconstruction.rs)以 483×271 的红蓝发光板测试切镜，检查画面四角、中央、系统图和成功次数。另一个提供者故意在录制时失败，验证当帧回写和后续帧回退。无 SDK 的构建同样可以在 Vulkan 机器上执行后者。[交换链测试](../../apps/citadel-studio/src/capture/tests/optics/reconstruction/present.rs)创建不显示的 Win32 窗口，让 RR 从 322×181 重建至 483×271。先异步提交 4 帧，再在另外 4 帧核对成功呈现的复制尺寸和回读长度。命令和限制见[重建验证](../reconstruction.md#验证与排查)。
+[会话测试](../../crates/render-ngx/src/lib.rs#L34)检查创建和释放。[切镜测试](../../apps/citadel-studio/src/capture/tests/optics/reconstruction.rs#L180)在不同尺寸下验证求值。需兼容设备、SDK 与运行库。检查测试名称确实出现，防止条件编译后匹配零项。
+
+```powershell
+cargo test --release --locked -p render-ngx --features sdk create_and_release_each_mode -- --ignored --test-threads=1
+cargo test --release --locked -p citadel-studio --features dlss ngx_evaluates_both_resolutions -- --ignored --test-threads=1
+```

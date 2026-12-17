@@ -1,4 +1,4 @@
-# Optional Win64 developer setup. See docs/reconstruction.md and NVIDIA's
+# Optional Win64 developer setup. See docs/modules/render-ngx.md and NVIDIA's
 # SDK license before use. Never download during cargo build or engine startup.
 [CmdletBinding()]
 param([string]$SdkRoot = $env:NGX_SDK_ROOT)

@@ -4,7 +4,7 @@ Rust 2024 与 Vulkan 1.3 实时引擎，包含 23 个工作区包。入口是 [C
 
 ![潮汐港街景，Vulkan 离屏实拍](captures/afterlight/market.png)
 
-[运行与指标](docs/afterlight.md) · [制作资产](assets/README.md) · [场景源码](scenes/afterlight/) · [架构](docs/architecture.md) · [全部模块](docs/modules.md)
+[运行与指标](docs/afterlight.md) · [制作资产](assets/README.md) · [场景源码](scenes/afterlight/) · [光照手册](docs/lighting/README.md) · [架构](docs/architecture.md) · [全部模块](docs/modules.md)
 
 | 夜间屋顶 | 汐见食堂 | 水上花园 |
 | --- | --- | --- |
@@ -21,15 +21,15 @@ Rust 2024 与 Vulkan 1.3 实时引擎，包含 23 个工作区包。入口是 [C
 | 定位 GPU 分配、回收和预算告警 | [GPU 内存与逐帧报告](docs/gpu-memory.md) · [后续基础设施](docs/infrastructure.md) |
 | 角色落地和受击何时进入动画，查询延迟多大 | [动画和物理同步](docs/animation-physics-sync.md) · [平台](docs/animation-physics-sync.md#实验平台从脚下移开)和[受击](docs/animation-physics-sync.md#实验持续接触会不会重复触发受击)实验 · [虚幻源码对照](docs/animation-physics-sync.md#虚幻引擎如何处理同一个问题) |
 | 看哪些模块还相互依赖，核对清理前后的实际帧图 | [依赖、扩展与验证](docs/module-boundaries.md) |
-| 比较直接光和 GI 的选样、可见性、缓存与重建 | [本引擎和虚幻的源码对照](docs/lighting-comparison.md) |
+| 从一块地砖理解光照，与虚幻逐步对照 | [看同机位的四张实拍](docs/lighting/README.md) · [MegaLights 与 Lumen 差异](docs/lighting/comparison.md) · [虚幻源码索引](docs/lighting/sources.md) |
 | 评估 ECS 架构和时间管理 | [学习路线与 ECS 评审](docs/ecs-review.md) · [统一引擎时钟](docs/engine-time.md) · [复测与数据](docs/measurements/README.md) |
 | 创建单人场景并追踪运行结果 | [从一份新清单追踪角色](docs/scenes.md#从一份新清单追踪角色) |
-| 找到某个模块的职责、接口、源码和测试 | [22 个包的运行手册](docs/modules.md) |
+| 找到某个模块的职责、接口、源码和测试 | [23 个包的运行手册](docs/modules.md) |
 | 排查角色、分区、画面问题或队列耗时 | [开发与故障排查](docs/operations.md) |
 | 看当前场景的剔除、流送与 GPU 成本 | [Afterlight 实测与复现](docs/afterlight.md) |
-| 对照不同采样方式、了解 PDF 和蓄水池复用 | [公共采样框架与 ReSTIR 实验](docs/sampling.md) · [多光源直接光](docs/direct-lighting.md) · [方向探针](docs/directional-probes.md) |
-| 从几何交点追到反射、全局光照和曝光 | [P0–P7 设计计划](docs/rendering-roadmap.md) · [实现、实测和限制](docs/rendering-progress.md) · [固定机位闪烁排查](docs/stationary-lighting.md) |
-| 比较 TAA、DLAA、DLSS 和光线重建 | [接入方法、信号和实测](docs/reconstruction.md) · [可替换提供者](docs/modules/render-ngx.md) |
+| 了解选灯、概率分布和蓄水池复用 | [局部直接光](docs/lighting/direct.md) · [采样与 ReSTIR](docs/lighting/sampling.md) · [探针与方向](docs/lighting/probes.md) |
+| 从几何交点追到间接光、反射与曝光 | [光如何传递](docs/lighting/transport.md) · [GPU 执行图](docs/lighting/passes.md) · [定位闪烁](docs/lighting/validation.md) |
+| 比较 TAA、DLAA、DLSS 和光线重建 | [输入、流程与同机位回放](docs/lighting/reconstruction.md) · [可替换提供者](docs/modules/render-ngx.md) |
 
 ## 在 Windows 上运行
 
@@ -85,7 +85,9 @@ Invoke-Item .\target\graphs\systems.html
 
 ## 选择渲染系统
 
-默认用固定预算的多光源直接光、双反弹漫反射 GI、混合反射与透射、分信号降噪和自动曝光。体积雾和云层默认关闭。支持 NV 簇加速结构和 KHR Ray Query 时，默认用硬件求交处理 GI、反射与透射。在其他设备上，自动模式仍可选择 VSM 和屏幕空间追踪。强制硬件模式会在能力不足时明确报错。详见[与虚幻源码的对照和实测](docs/lighting-comparison.md)。可独立切换[各条光路与实验开关](docs/rendering.md#切换光照阴影粒子和-pcg)。额外的[蓄水池重采样](docs/sampling.md)默认关闭，用 `--restir di,gi` 只对局部光和间接光启用。
+默认用固定预算的局部直接光、屏幕探针间接光、混合反射和透射、分信号降噪与自动曝光。体积雾和云层默认关闭。设备支持 NV 簇加速结构和硬件射线查询时，默认优先用硬件寻找次级交点，随后仍可回投到屏幕读取光照。其他设备可用主光 VSM 和屏幕空间追踪。详见[后端选择与回退](docs/lighting/frame.md)。
+
+[各路开关](docs/rendering.md#切换光照阴影粒子和-pcg)控制不同问题。比如只想让局部灯和探针尝试[蓄水池重采样](docs/lighting/sampling.md)，用 `--restir di,gi`。这些附加重采样默认关闭。
 
 ```powershell
 & $studio --scene afterlight --shadows auto --direct mega --gi gi12 --particles fireflies --pcg scatter
@@ -94,7 +96,7 @@ Invoke-Item .\target\graphs\systems.html
 & $studio --scene afterlight --pcg grid --particles snow --benchmark 120 --gpu-profile target/snow.csv
 ```
 
-默认构建使用原生 TAA。可选的 [DLSS 与光线重建](docs/reconstruction.md) 通过独立提供者接入。安装 SDK 后用 `cargo build --release --locked -p citadel-studio --features dlss` 编译，再选 `--aa dlaa`、`--aa dlss` 或 `--aa dlss --denoise rr`。原生分辨率 RR 只需 `--denoise rr`。未接入帧生成。
+默认构建使用原生 TAA。可选的 [DLSS 与光线重建](docs/lighting/reconstruction.md) 通过独立提供者接入。按[提供者指南](docs/modules/render-ngx.md)安装 SDK 后用 `cargo build --release --locked -p citadel-studio --features dlss` 编译，再选 `--aa dlaa`、`--aa dlss` 或 `--aa dlss --denoise rr`。原生分辨率 RR 只需 `--denoise rr`。未接入帧生成。
 
 ## 常用命令
 
@@ -125,6 +127,6 @@ New-Item -ItemType Directory -Force -Path target/measurements
 - [世界分区与 ECS](docs/world-ecs.md) 给出批量组件、变更游标、系统依赖、帧阶段、渲染快照与多中心模拟策略。历史测量见 [P0 到 P3 对照](docs/highpass-p03.md) 与 [P4、P5 角色和分区实测](docs/highpass-p45.md)。
 - [UAF 动画运行时](docs/uaf.md) 说明 UE 源码对照、姿态图编译、分层混合、批量调度和性能验证。
 - [NDAG 剔除与阴影](docs/ndag-culling.md) 说明实例层级、两阶段遮挡、蒙皮包围体、多视图队列和实机对照。
-- [渲染与排查](docs/rendering.md) 说明几何页、阴影页、纹理页、Pass 耗时和队列依赖。[多光源照明](docs/direct-lighting.md)介绍选灯、投影、反遮挡和闪烁测试。[间接光与自适应探针](docs/world-cache.md)讲解屏幕、World Cache、Radiance Cache 的使用顺序和成本。[方向采样实验](docs/directional-probes.md)沿同一夜市路线测量地面、灯带与角色的闪烁。
+- [渲染架构与排查](docs/rendering.md)说明几何、纹理、阴影页、Pass 耗时和队列依赖。[光照手册](docs/lighting/README.md)从可见表面讲到最终显示，解释[交点怎么求光](docs/lighting/hit-lighting.md)、[世界表面缓存](docs/lighting/world-cache.md)和[空间方向缓存](docs/lighting/radiance-cache.md)分别解决什么问题。
 - [资源目录与署名](assets/README.md) 区分源资源和可重建缓存。
 - [开发与验证](CONTRIBUTING.md) 提供测试、验证层和压力测试命令。

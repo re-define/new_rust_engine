@@ -34,7 +34,7 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 | 完整巡游 | [默认 100 秒](../scenes/afterlight/scene.json) | 48 名机器人，固定夜景 |
 | 枫树、柳枝、荷花和亭子 | [canopy · 22 秒](../scenes/afterlight/cameras/canopy.json) | `--hour 11.65`，分别观察叶片、倒影和树下投影 |
 | Pico 脚步与跟拍 | [courier · 7 秒](../scenes/afterlight/cameras/courier.json) | `--npcs 48`，开启和关闭 TAA 各看一次 |
-| 诊所门面、霓虹和湿地反射 | [market · 10 秒](../scenes/afterlight/cameras/market.json) | 固定 EV 0、48 名机器人，[同镜头比较五种重建方式](reconstruction.md#并排回放) |
+| 诊所门面、霓虹和湿地反射 | [market · 10 秒](../scenes/afterlight/cameras/market.json) | 固定 EV 0、48 名机器人，[同镜头比较五种重建方式](lighting/reconstruction.md#并排回放) |
 | 连续多次越区与回程 | [cross-city · 90 秒](../scenes/afterlight/cameras/cross-city.json) | 打包目录，`--npcs 1150`，非阻塞基准 |
 
 ```powershell
@@ -76,9 +76,9 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 ### 烘焙与磁盘包
 
-当前使用 NDAG v11。参阅 [P6 缓存升级和 P7 的场景验收](rendering-progress.md)及 [10 个机位的光照对照](measurements/afterlight-p7.csv)。雾和云的实验路径默认关闭。
+当前使用 NDAG v11。看[材质和几何如何一起影响高光](lighting/surface.md#门板没动高光为什么会换形状)与[资产派生规则](modules/engine-assets.md#几何简化的边界条件)。此前的[场景光照对照](measurements/afterlight-p7.csv)保留作历史记录。雾和云的实验路径默认关闭。
 
-以下为 v10 的历史基线。当前版本请参见 [P6 实测与缓存升级](rendering-progress.md)。在新的输出目录执行两次独立重建，每次从 Blender 导出开始。引擎冷烘焙分别用时 15.73、16.78 秒，已有完整缓存后需约 1.3 至 1.4 秒。输出 374 份 NDAG v10，共 269.97 MiB，含 27 份 SGGX、1,109 个固定根页和 2,004 个可流送页。18 份 VTEX v2 合计 40.54 MiB。聚合模板缓存有 66 项判定，26 项不满足合并条件，保持独立剔除。Pico 生成 69 份关节局部光追模板。源模型、材质图元、烘焙文件、运行时注册网格的计数口径不同，聚合页也会产生额外的运行时网格。
+以下为 v10 的历史基线。在新的输出目录执行两次独立重建，每次从 Blender 导出开始。引擎冷烘焙分别用时 15.73、16.78 秒，已有完整缓存后需约 1.3 至 1.4 秒。输出 374 份 NDAG v10，共 269.97 MiB，含 27 份 SGGX、1,109 个固定根页和 2,004 个可流送页。18 份 VTEX v2 合计 40.54 MiB。聚合模板缓存有 66 项判定，26 项不满足合并条件，保持独立剔除。Pico 生成 69 份关节局部光追模板。源模型、材质图元、烘焙文件、运行时注册网格的计数口径不同，聚合页也会产生额外的运行时网格。
 
 [重建规则](../assets/README.md#复现检查)还检查字节一致性。同权重的蒙皮关节按关节编号打破平局，在截断和量化之前完成排序，避免哈希表遍历顺序改变页内容。多个名称共享同一份几何时，统计表选取稳定的名称。两次冷烘焙在更新统计表后复核，1,256 个文件与工作目录逐个 SHA-256 相同。
 
@@ -153,7 +153,7 @@ for ($i = 0; $i -lt $modes.Count; ++$i) {
 
 [两组测试](../apps/citadel-studio/src/capture/tests/continuity.rs)在 1280×720、VSM、Clustered、IBL 下关闭反射、透射、TAA 和相机抖动，冻结模拟。初始聚合距离 110 m，误差 0.85 px。改变为 145 m、0.68 px，24 帧后再切回。RGB 任一通道差值严格大于阈值就记一个像素。每个机位先预热，取切换前最后两帧之差作基线。切换时要求没有跳过的交接，24 帧后过渡实例归零。
 
-下表前三个数值列是尚未切换时，相邻两帧变化超过 8 级的像素数。`旧` 与 `新` 都用自动局部投影，区别在于[完整灯表的面积光重建](direct-lighting.md#完整灯表下怎样重建半影)。`关` 只关闭局部阴影，保留主光 VSM，用于观察几何交接。最后四列取这个对照组由粗到细的切换。两端差比较切换前与 24 帧后的画面，单步峰值统计期间相邻帧的最大变化。
+下表前三个数值列是尚未切换时，相邻两帧变化超过 8 级的像素数。`旧` 与 `新` 都用自动局部投影，区别在于[完整灯表的面积光重建](lighting/direct-filter.md#4分支-b只剩面积阴影的随机性)。`关` 只关闭局部阴影，保留主光 VSM，用于观察几何交接。最后四列取这个对照组由粗到细的切换。两端差比较切换前与 24 帧后的画面，单步峰值统计期间相邻帧的最大变化。
 
 | 镜头进度 | 旧基线 | 新基线 | 关局部阴影基线 | 两端差 > 8 | 单步峰值 > 8 | 两端差 > 22 | 单步峰值 > 22 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -192,7 +192,7 @@ cargo test --release --locked -p citadel-studio continuity -- --ignored --nocapt
 
 ## 光照与队列耗时
 
-在同一进程里同时导出 GPU 时间戳、逐帧流送与显存统计。复用上面的 `$studio`、`$pack`、`$cam` 与 `$out`。每行命令单独运行一次。高空最耗时的区间和尖峰来自逐帧 GPU CSV。
+本节保留场景调优时的历史记录。当前光照原理和执行顺序见[光照手册](lighting/README.md)与[读执行图](lighting/passes.md)。复测时在同一进程里同时导出 GPU 时间戳、逐帧流送与显存统计。复用上面的 `$studio`、`$pack`、`$cam` 与 `$out`。每行命令单独运行一次。高空最耗时的区间和尖峰来自逐帧 GPU CSV。
 
 ```powershell
 function Measure-Afterlight {
@@ -269,7 +269,7 @@ foreach ($mode in 'mega','vsm','vsm','mega') {
 | 天光接近地平线时，雾和不同阴影路径切换方向的时刻不一致 | 主方向光和角半径统一发布，远投影与近级联用双精度定位，雾在低角度渐变 | 720p、VSM、无机器人，在 6.38 至 6.41 时比较同一机位，花园中 RGB 任一通道差超过 22 的像素从 1,075 减为 191。太阳实际移动仍会改变投影 |
 | 大量重复的机器人外壳消耗光追加速结构 | 对权重严格刚性的图元复用关节局部模板，混合权重回退为变形几何。远处角色按独立距离淡出 | 开发中 48 名机器人、1080p、相同路线，单独比较刚性路径开关，光追分类存活分配约 1,310 → 228 MiB。最终版还包含其他修改 |
 
-以上对照保留各自的实验条件，不能把多个版本的收益相加。光照系统的具体实现、各开关和回退见[渲染原理](rendering.md)和[光照模块](modules/render-lighting.md)。
+各组对照的场景和版本不同，收益不能相加。对照阴影时，先查[主光和局部光各自的后端](lighting/shadows.md)，再看[分路滤波](modules/render-denoise.md)与[实际队列](rendering.md#查看某个-pass-跑在哪个队列)。
 
 ## 按时间定位跳变
 
