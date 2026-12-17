@@ -190,6 +190,7 @@ static const uint MAT_FLAG_VERTEX_PALETTE   = 1u << 2;
 static const uint MAT_FLAG_TRIPLANAR_LAYERS = 1u << 3;
 static const uint MAT_FLAG_UV_LUT           = 1u << 4;
 static const uint MAT_FLAG_COVERAGE_PAIR    = 1u << 5;
+static const uint MAT_FLAG_BASE_SCALE       = 1u << 6;
 
 // 208-byte scene-agnostic GPU Material record matching `GpuMaterial` in `snapshot.rs`.
 struct GpuMaterial {
@@ -627,7 +628,7 @@ float4 packGbufAlbedo(float3 albedo, uint shading, float metallic) {
 void unpackGbufAlbedo(float4 raw, out float3 out_albedo, out uint out_shading, out float out_metallic) {
     out_albedo = raw.rgb;
     float a = max(raw.a, 0.0);
-    out_shading = min(uint(floor(a)), MATERIAL_BIN_COUNT - 1u);
+    out_shading = min(uint(floor(a)), MATERIAL_MODEL_COUNT - 1u);
     out_metallic = saturate(frac(a) / 0.95);
 }
 
@@ -696,7 +697,7 @@ struct GpuVisFrameDesc {
     uint64_t trad_vis_p1_bda;
     uint64_t trad_vis_p2_bda;
     uint64_t mat_pixel_list_bda;       // Compacted per-pixel coordinate list (`uint[W*H]`)!
-    uint64_t mat_bin_meta_bda;         // `GpuShadingBinMeta[6]` (pixel_count, range_start, scatter_cursor)
+    uint64_t mat_bin_meta_bda;         // `GpuShadingBinMeta[MATERIAL_BIN_COUNT]` (pixel_count, range_start, scatter_cursor)
     uint64_t mat_args_bda;             // `VkDispatchIndirectCommand[6]` (`ceil(pixel_count / 64), 1, 1`)
     uint64_t cluster_args_bda;
     uint64_t shading_mask_bda;         // Packed 4-bit/pixel 8×8-tile ShadingMask (`8 uints / tile = 0.5 B/px`)!

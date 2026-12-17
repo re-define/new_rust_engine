@@ -119,11 +119,12 @@ float4 surfaceMotion(GpuCamera cam, GpuDrawInstance inst, float2 ndc, float3 pre
     return float4(delta,p.w,tag);
 }
 
-/// Compile-time specialized per-bin material evaluator (`SHADING_BIN` is a compile-time constant ->
-/// Slang + SPIR-V dead-code-eliminates all 5 other shading models from every bin's PSO!).
-void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
+// Compile the common PBR dispatch without the graph interpreter or
+// extended material payload. The deferred model remains SHADING_PBR.
+void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
+    uint SHADING_BIN=BIN==MATERIAL_PBR_EXTENDED ? SHADING_PBR : BIN;
     GpuVisFrameDesc vf = *(GpuVisFrameDesc*)pc.vis_frame_bda;
-    GpuShadingBinMeta meta = ((GpuShadingBinMeta*)vf.mat_bin_meta_bda)[SHADING_BIN];
+    GpuShadingBinMeta meta = ((GpuShadingBinMeta*)vf.mat_bin_meta_bda)[BIN];
     uint elem_idx = (groupID.y * meta.groups_per_row + groupID.x) * 64u + gtid.x;
     if (elem_idx >= meta.pixel_count) return;
 
@@ -328,7 +329,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
                             - mul(inst_model, float4(cur_local, 1.0)).xyz;
         previous_position = world_pos + displacement;
 
-        if ((SHADING_BIN == SHADING_PBR || SHADING_BIN == SHADING_TOON)
+        if ((BIN == MATERIAL_PBR_EXTENDED || BIN == SHADING_TOON)
             && (mat.extra_slots.w & MAT_FLAG_UV_LUT) != 0u
             && mat.tex_slots.y != 0xFFFFFFFFu) {
             float3 pa0, pa1, pa2;
@@ -351,7 +352,7 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
     // A graph may transform its tint nonlinearly, and a palette tints
     // only the primary color. Edits and variants always have a live path.
     bool baked=is_voxel_brick && tag!=0 && cell.material==tag &&
-        !(tinted && (mat.program!=0 || palette));
+        !(tinted && (mat.program!=0 || palette || (mat.extra_slots.w&MAT_FLAG_BASE_SCALE)!=0));
     float normalSlope=0;
     if (baked) {
         float3 rgb=float3(uint3(cell.color_rough,cell.color_rough>>8,cell.color_rough>>16)&255u)/255.0;
@@ -370,12 +371,12 @@ void resolveMaterial<let SHADING_BIN : uint>(uint3 groupID, uint3 gtid) {
         // Adjust only texture derivatives. Preserve the true coverage,
         // geometric normal variance and independent secondary-ray cones.
         float2 scale=pc.gradientScale;
-        evaluateSurface<SHADING_BIN>(cam,vf,mat,SHADING_BIN,-world_pos,
+        evaluateSurface<BIN>(cam,vf,mat,SHADING_BIN,-world_pos,
             ddx_wp*scale.x,ddy_wp*scale.y,ddx_uv*scale.x,ddy_uv*scale.y,
             px,is_voxel_brick,vox_ao,vox_cls,pal_albedo,pal_rm,s);
     }
     uint encoded = eff_mat_idx;
-    if ((mat.extra_slots.w&MAT_FLAG_COVERAGE_PAIR)!=0) {
+    if ((BIN==MATERIAL_PBR_EXTENDED || BIN==SHADING_EMITTER) && (mat.extra_slots.w&MAT_FLAG_COVERAGE_PAIR)!=0) {
         float z=abs(mul(cam.view,float4(world_pos,1)).z);
         float footprint=2.0*z/max(abs(cam.proj[1][1])*float(pc.height),1e-5);
         float le=filterCoverage(mat,invert3x3((float3x3)inst_model),-world_pos,footprint,s);
@@ -405,6 +406,10 @@ void cs_pbr(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     resolveMaterial<SHADING_PBR>(groupID, gtid);
 }
 
+[shader("compute")] [numthreads(64, 1, 1)]
+void cs_pbr_extended(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    resolveMaterial<MATERIAL_PBR_EXTENDED>(groupID, gtid);
+}
 [shader("compute")] [numthreads(64, 1, 1)]
 void cs_toon(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     resolveMaterial<SHADING_TOON>(groupID, gtid);

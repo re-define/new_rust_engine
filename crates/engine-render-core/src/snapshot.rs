@@ -567,13 +567,16 @@ pub fn encode_material_gpu(
         ShadingModel::Emitter => 4.0,
         ShadingModel::Terrain => 5.0,
     };
-    let mut mat_flags = mat.flags.0;
+    // These two bits describe the encoding of `parameter`, not authored flags.
+    let mut mat_flags = mat.flags.0
+        & !(engine_assets::MaterialFlags::BASE_SCALE.0
+            | engine_assets::MaterialFlags::COVERAGE_PAIR.0);
     if uv_lut_slot != u32::MAX {
         mat_flags |= engine_assets::MaterialFlags::UV_LUT.0;
     }
     let mut parameter = mat.parameter;
     let (custom_vec0, custom_vec1) = match (mat.coverage, mat.shading) {
-        (Some(filter), ShadingModel::Pbr | ShadingModel::Emitter) => {
+        (Some(filter), ShadingModel::Pbr | ShadingModel::Emitter) if mat.program.is_none() => {
             mat_flags |= engine_assets::MaterialFlags::COVERAGE_PAIR.0;
             coverage_payload(filter, &mut parameter)
         }

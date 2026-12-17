@@ -1,5 +1,5 @@
-//! Classify visible pixels, reserve per-model ranges, then dispatch each
-//! shading model independently. The material table stays pooled across views.
+//! Classify visible pixels and dispatch one compact list per shader variant.
+//! The shading model and pooled material identity survive dispatch unchanged.
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_assets::ShadingModel;
@@ -64,26 +64,41 @@ pub enum MaterialStage {
     Count,
     Reserve,
     Scatter,
-    Shade(ShadingModel),
+    Shade(MaterialBin),
 }
 use MaterialStage::*;
 
-const MODELS: [ShadingModel; engine_render_core::layout::MATERIAL_BIN_COUNT] = [
-    ShadingModel::Pbr,
-    ShadingModel::Toon,
-    ShadingModel::Foliage,
-    ShadingModel::Water,
-    ShadingModel::Emitter,
-    ShadingModel::Terrain,
+/// A dispatch class is not a shading model. Both PBR classes produce
+/// the same physical model ID for lighting, shadows and reconstruction.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum MaterialBin {
+    Pbr = ShadingModel::Pbr as usize,
+    Toon = ShadingModel::Toon as usize,
+    Foliage = ShadingModel::Foliage as usize,
+    Water = ShadingModel::Water as usize,
+    Emitter = ShadingModel::Emitter as usize,
+    Terrain = ShadingModel::Terrain as usize,
+    PbrExtended = engine_render_core::layout::MATERIAL_PBR_EXTENDED,
+}
+const BINS: [MaterialBin; engine_render_core::layout::MATERIAL_BIN_COUNT] = [
+    MaterialBin::Pbr,
+    MaterialBin::Toon,
+    MaterialBin::Foliage,
+    MaterialBin::Water,
+    MaterialBin::Emitter,
+    MaterialBin::Terrain,
+    MaterialBin::PbrExtended,
 ];
-fn name(model: ShadingModel) -> &'static str {
+fn name(model: MaterialBin) -> &'static str {
     match model {
-        ShadingModel::Pbr => "MaterialShadeBin_Pbr",
-        ShadingModel::Toon => "MaterialShadeBin_Toon",
-        ShadingModel::Foliage => "MaterialShadeBin_Foliage",
-        ShadingModel::Water => "MaterialShadeBin_Water",
-        ShadingModel::Emitter => "MaterialShadeBin_Emitter",
-        ShadingModel::Terrain => "MaterialShadeBin_Terrain",
+        MaterialBin::Pbr => "MaterialShadeBin_Pbr",
+        MaterialBin::Toon => "MaterialShadeBin_Toon",
+        MaterialBin::Foliage => "MaterialShadeBin_Foliage",
+        MaterialBin::Water => "MaterialShadeBin_Water",
+        MaterialBin::Emitter => "MaterialShadeBin_Emitter",
+        MaterialBin::Terrain => "MaterialShadeBin_Terrain",
+        MaterialBin::PbrExtended => "MaterialShadeBin_PbrExtended",
     }
 }
 pub fn add_material_systems(g: &mut RenderSystemGraph) {
@@ -108,7 +123,7 @@ pub fn add_material_systems(g: &mut RenderSystemGraph) {
             .writes(&["BinMetadata", "PixelList"]),
         Scatter,
     );
-    for model in MODELS {
+    for model in BINS {
         g.add(
             S::new(name(model))
                 .reads(&[
@@ -282,12 +297,13 @@ impl RenderSystem for MaterialStage {
                     ),
                 ]);
                 let pipeline = match model {
-                    ShadingModel::Pbr => p.material_resolve_pbr,
-                    ShadingModel::Toon => p.material_resolve_toon,
-                    ShadingModel::Foliage => p.material_resolve_foliage,
-                    ShadingModel::Water => p.material_resolve_water,
-                    ShadingModel::Emitter => p.material_resolve_emitter,
-                    ShadingModel::Terrain => p.material_resolve_terrain,
+                    MaterialBin::Pbr => p.material_resolve_pbr,
+                    MaterialBin::Toon => p.material_resolve_toon,
+                    MaterialBin::Foliage => p.material_resolve_foliage,
+                    MaterialBin::Water => p.material_resolve_water,
+                    MaterialBin::Emitter => p.material_resolve_emitter,
+                    MaterialBin::Terrain => p.material_resolve_terrain,
+                    MaterialBin::PbrExtended => p.material_resolve_pbr_extended,
                 };
                 let size = DispatchSize::Indirect {
                     args_buffer,

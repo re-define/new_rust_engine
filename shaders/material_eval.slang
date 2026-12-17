@@ -54,7 +54,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
     float3 toView, float3 ddx_wp, float3 ddy_wp, float2 ddx_uv, float2 ddy_uv,
     uint2 px, bool is_voxel_brick, float vox_ao, float vox_cls,
     float3 pal_albedo, float2 pal_rm, inout SurfaceData s) {
-    uint SHADING_BIN=MODEL<MATERIAL_BIN_COUNT ? MODEL : dynamicShading;
+    uint SHADING_BIN=MODEL==MATERIAL_PBR_EXTENDED ? SHADING_PBR : (MODEL<MATERIAL_BIN_COUNT ? MODEL : dynamicShading);
     GpuWorldSurfaceParams ws = *(GpuWorldSurfaceParams*)vf.world_surface_bda;
     float svt_mip_bias = ws.weather_and_globals.z;
     float3 wn = s.n;
@@ -77,10 +77,10 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
 
     bool triplanar=SHADING_BIN==SHADING_TERRAIN && (mat_flags&MAT_FLAG_TRIPLANAR_LAYERS)!=0;
     bool palette=SHADING_BIN==SHADING_FOLIAGE && (mat_flags&MAT_FLAG_VERTEX_PALETTE)!=0;
-    bool swatch=(SHADING_BIN==SHADING_PBR || SHADING_BIN==SHADING_TOON)
+    bool swatch=MODEL!=SHADING_PBR && (SHADING_BIN==SHADING_PBR || SHADING_BIN==SHADING_TOON)
         && (mat_flags&MAT_FLAG_UV_LUT)!=0 && mat.tex_slots.y!=0xffffffffu && !is_voxel_brick;
     bool mapped=!triplanar && !palette && !swatch && SHADING_BIN!=SHADING_WATER;
-    uint requests=mat.program!=0?mat.texture_mask&7u:0;
+    uint requests=MODEL!=SHADING_PBR && mat.program!=0?mat.texture_mask&7u:0;
     if(mapped) {
         requests|=MAP_ALBEDO;
         if(SHADING_BIN!=SHADING_EMITTER)
@@ -230,7 +230,10 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
 
     s.n = wn;
     s.metal = metallic;
-    if (mat.program!=0) {
+    if ((mat_flags&MAT_FLAG_BASE_SCALE)!=0) {
+        s.base=saturate(s.base*mat.parameter.rgb);
+        s.opacity=mat.base_color.w;
+    } else if (MODEL!=SHADING_PBR && mat.program!=0) {
         MaterialValues v = (MaterialValues)0;
         v.base = float4(albedo,s.opacity);
         v.emission = float4(s.emission,0);
@@ -244,10 +247,15 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
             v.coverage *= vtSampleAlpha(cam,vf.vt_table_bda,mat.tex_slots.x,uv,ddx_uv,ddy_uv);
         runMaterial(mat.program,mat.parameter,v);
         s.base = saturate(v.base.rgb);
-        s.emission = clamp(v.emission.rgb,0.0,65504.0);
-        s.rough = clamp(v.properties.x,0.06,0.99);
-        s.metal = saturate(v.properties.y);
+        s.emission = v.emission.rgb;
+        s.rough = v.properties.x;
+        s.metal = v.properties.y;
         s.opacity = v.coverage;
+    }
+    if ((mat_flags&MAT_FLAG_BASE_SCALE)!=0 || (MODEL!=SHADING_PBR && mat.program!=0)) {
+        s.emission = clamp(s.emission,0.0,65504.0);
+        s.rough = clamp(s.rough,0.06,0.99);
+        s.metal = saturate(s.metal);
     }
     finishSurface(s,saturate(ws.weather_and_globals.x));
     // A baked brick already carries the normal distribution. Analytic

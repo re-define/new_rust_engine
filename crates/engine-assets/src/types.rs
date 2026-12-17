@@ -130,6 +130,8 @@ impl MaterialFlags {
     pub const UV_LUT: Self = Self(1 << 4);
     /// Set during encoding for a joint rigid coverage filter.
     pub const COVERAGE_PAIR: Self = Self(1 << 5);
+    /// The uploaded parameter is a pre-evaluated base-color multiplier.
+    pub const BASE_SCALE: Self = Self(1 << 6);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

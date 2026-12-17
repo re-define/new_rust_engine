@@ -13,7 +13,8 @@ void depthContracts(uint* r,uint64_t scratch) {
     [loop]for(uint i=0;i<64;i++)mask=mask && tileMorton(decodeMorton2D(i))==i;
     r[0]=mask && sizeof(GpuVisFrameDesc)==200;
     r[1]=shadingBin(shadingClass(5,true))==5 && shadowCaster(shadingClass(5,true)) &&
-        !shadowCaster(shadingClass(5,false)) && !shadowCaster(15);
+        shadingBin(shadingClass(MATERIAL_PBR_EXTENDED,true))==MATERIAL_PBR_EXTENDED &&
+        shadowCaster(shadingClass(MATERIAL_PBR_EXTENDED,true)) && !shadowCaster(shadingClass(5,false)) && !shadowCaster(15);
     r[2]=abs(screenRayDistance(0.5,2.,4.,3.)-1.)<1.e-5 &&
          abs(screenRayDistance(0.5,4.,2.,3.)-2.)<1.e-5;
     r[3]=all(depthLevelSize(uint2(17,9),1)==uint2(9,5)) && all(depthLevelSize(uint2(17,9),4)==uint2(2,1));

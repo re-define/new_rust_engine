@@ -217,7 +217,11 @@ impl GpuSceneCache {
             m.parameter.iter().all(|v| v.is_finite()),
             "non-finite graph parameter"
         );
-        let program = self.bind_program(key, m.program.as_ref())?;
+        let scale = m
+            .program
+            .as_ref()
+            .and_then(|p| p.base_multiplier(m.parameter));
+        let program = self.bind_program(key, m.program.as_ref().filter(|_| scale.is_none()))?;
         let ids = bindings(m.texture_ids(), m.albedo_usage());
         let retire = self.retire_value();
         self.surfaces.rebind(key, ids, |(id, usage)| {
@@ -235,6 +239,10 @@ impl GpuSceneCache {
         encoded.displacement[2] = (tag & 0xffff) as f32;
         encoded.displacement[3] = (tag >> 16) as f32;
         encoded.program = program;
+        if let Some(factor) = scale {
+            encoded.extra_slots[3] |= engine_assets::MaterialFlags::BASE_SCALE.0;
+            encoded.parameter = factor;
+        }
         self.surfaces.revision = self.surfaces.revision.wrapping_add(1).max(1);
         encoded.revision = self.surfaces.revision;
         let entry = self.surfaces.entries.get_mut(&key).unwrap();

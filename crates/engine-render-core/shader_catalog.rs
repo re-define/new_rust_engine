@@ -121,6 +121,11 @@ const COMPUTE: &[Kernel] = &[
     entry("particle_resolve", "particles", "cs_resolve"),
     cs("filter_light_visibility"),
     entry("material_resolve_pbr", "material_resolve", "cs_pbr"),
+    entry(
+        "material_resolve_pbr_extended",
+        "material_resolve",
+        "cs_pbr_extended",
+    ),
     entry("material_resolve_toon", "material_resolve", "cs_toon"),
     entry("material_resolve_foliage", "material_resolve", "cs_foliage"),
     entry("material_resolve_water", "material_resolve", "cs_water"),

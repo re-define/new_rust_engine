@@ -122,6 +122,56 @@ impl SurfaceProgram {
     pub fn visibility_offset(&self) -> u32 {
         self.words[0][3]
     }
+    /// Recognize the exact Base × uniform kernel *after* folding and
+    /// dead-code removal. The multiplier may itself be a parameter graph.
+    /// Every other output, non-uniform operand or non-finite result keeps
+    /// the original program. No reassociation across a pixel operation.
+    pub fn base_multiplier(&self, parameter: Value) -> Option<Value> {
+        let [count, outputs, _, _] = self.words[0];
+        if outputs == 0 || outputs > MAX_REGISTERS as u32 {
+            return None;
+        }
+        let mut uniform = [None; MAX_REGISTERS + 1];
+        let mut base = 0;
+        for i in 1..=count as usize {
+            let [op, a, b, c] = self.words[2 * i - 1].map(|x| x as usize);
+            let op = op as u32;
+            if i == outputs as usize {
+                if op != MUL || base == 0 {
+                    return None;
+                }
+                let factor = if a == base {
+                    uniform[b]
+                } else if b == base {
+                    uniform[a]
+                } else {
+                    None
+                };
+                return factor.filter(|v: &Value| v.iter().all(|x| x.is_finite()));
+            }
+            uniform[i] = Some(match op {
+                CONSTANT => self.words[2 * i].map(f32::from_bits),
+                INPUT => match INPUTS[a] {
+                    Input::Base => {
+                        base = i;
+                        continue;
+                    }
+                    Input::Parameter => parameter,
+                    _ => return None,
+                },
+                _ => {
+                    let y = if matches!(op, MUL | MIX | ADD) {
+                        uniform[b]?
+                    } else {
+                        [0.; 4]
+                    };
+                    let z = if op == MIX { uniform[c]? } else { [0.; 4] };
+                    calculate(op, uniform[a]?, y, z, b as u32)
+                }
+            });
+        }
+        None
+    }
     /// Raster and ray shaders consume the same program. Offline baking
     /// provides footprint-filtered inputs rather than sampling resident pages.
     pub fn evaluate(&self, visibility: bool, input: impl Fn(Input) -> Value) -> [Option<Value>; 4] {
@@ -344,6 +394,43 @@ impl MaterialGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_exact_uniform_color_multipliers_skip_interpretation() -> Result<()> {
+        let mut graph = MaterialGraph {
+            nodes: vec![
+                Node::Input(Input::Base),
+                Node::Input(Input::Parameter),
+                Node::Constant([0.5; 4]),
+                Node::Mul(1, 2),
+                Node::Mul(3, 0),
+            ],
+            color: Some(4),
+            ..Default::default()
+        };
+        let p = graph.compile()?;
+        for param in [[1.; 4], [2., 0.25, 0.5, 0.]] {
+            let k = p.base_multiplier(param).unwrap();
+            let base = [0.6, 0.7, 0.3, 1.];
+            let expected = p.evaluate(false, |i| {
+                if matches!(i, Input::Base) {
+                    base
+                } else {
+                    param
+                }
+            })[0]
+                .unwrap();
+            assert_eq!(std::array::from_fn::<_, 4, _>(|i| base[i] * k[i]), expected);
+        }
+        graph.emission = Some(2);
+        assert_eq!(graph.compile()?.base_multiplier([1.; 4]), None);
+        graph.emission = None;
+        for source in [Input::Detail, Input::Uv, Input::Base] {
+            graph.nodes[1] = Node::Input(source);
+            assert_eq!(graph.compile()?.base_multiplier([1.; 4]), None);
+        }
+        Ok(())
+    }
+
     #[test]
     fn folds_constants_removes_unused_registers_and_slices_visibility() -> Result<()> {
         let graph = MaterialGraph {

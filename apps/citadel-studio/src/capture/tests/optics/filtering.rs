@@ -1,4 +1,4 @@
-//! Count committed depth samples, independent of lighting, exposure and TAA.
+//! Screen-space checks for material dispatch and coverage on real geometry.
 use super::*;
 use engine_assets::TextureAsset;
 
@@ -88,5 +88,95 @@ fn unresolved_cutout_retains_area_for_direct_and_paged_images() -> Result<()> {
             .count();
         assert_eq!(changed, 0, "static visibility changed");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn hot_material_edits_match_interpreted_pixels_and_release_the_program() -> Result<()> {
+    use engine_assets::{
+        MaterialGraph,
+        material_graph::{Input, Node},
+    };
+    use engine_render_core::layout::MATERIAL_PBR_EXTENDED;
+    let (mut e, cam, phase) = fixture(RenderOptions {
+        indirect: IndirectMode::Ibl,
+        reflections: SurfaceMode::Off,
+        shadow: ShadowMode::Vsm,
+        ..Default::default()
+    })?;
+    let assets = e.assets.clone();
+    let cube = assets.insert_named("filter/swatch", primitives::unit_cube());
+    let mat = assets.insert_named("filter/material", MaterialAsset::default());
+    let id = e.world.spawn(EntitySpawnDesc {
+        mesh: cube.id,
+        material: mat.id,
+        world_position: cam.world_pos + 3. * DVec3::Z,
+        scale: Vec3::new(10., 10., 0.2),
+        bounds_radius: 10.,
+        ..Default::default()
+    })?;
+    assert!(e.world.insert_bundle(
+        id,
+        (
+            ShadowComponent { cast: false },
+            ClusterGeometryComponent {
+                mode: GeometryMode::Traditional,
+                ..Default::default()
+            },
+        )
+    ));
+    let graph = MaterialGraph {
+        nodes: vec![
+            Node::Input(Input::Parameter),
+            Node::Constant([0.5; 4]),
+            Node::Mul(0, 1),
+            Node::Input(Input::Base),
+            Node::Mul(3, 2),
+            Node::Constant([1.; 4]),
+        ],
+        color: Some(4),
+        ..Default::default()
+    };
+    let mut sample = |parameter, extended: bool| -> Result<_> {
+        // An additional opaque output forces the general interpreter without
+        // changing the surface the camera sees.
+        let program = MaterialGraph {
+            opacity: extended.then_some(5),
+            ..graph.clone()
+        }
+        .compile()?;
+        assets.insert_with_id(
+            mat.id,
+            MaterialAsset {
+                base_color: [0.8, 0.7, 0.6, 1.],
+                parameter,
+                program: Some(program),
+                ..Default::default()
+            },
+        );
+        for _ in 0..10 {
+            e.step_frame(cam.clone(), FrameInput::WARMUP, false, None, phase)?;
+        }
+        let frame = e.step_frame(cam.clone(), FrameInput::WARMUP, true, None, phase)?;
+        let gs = frame.metrics.gpu_stream;
+        let bin = if extended { MATERIAL_PBR_EXTENDED } else { 0 };
+        assert!(
+            gs.material_bin_pixels[bin] > SIZE[0] * SIZE[1] / 2,
+            "{:?}",
+            gs.material_bin_pixels
+        );
+        Ok((center_mean(&frame.rgba8.unwrap(), 32), gs.pooled_programs))
+    };
+    let red = [2., 0.2, 0.3, 1.];
+    let green = [0.2, 2., 0.3, 1.];
+    let (r, n) = sample(red, false)?;
+    let (reference, m) = sample(red, true)?;
+    let (g, k) = sample(green, false)?;
+    let (again, j) = sample(red, false)?;
+    println!("specialized {r:?}, interpreted {reference:?}, edited {g:?}, rebound {again:?}");
+    assert_eq!((m, k, j), (n + 1, n, n));
+    assert!((0..3).all(|c| (reference[c] - r[c]).abs() < 3. && (again[c] - r[c]).abs() < 3.));
+    assert!(r[0] > g[0] + 8. && g[1] > r[1] + 8.);
     Ok(())
 }

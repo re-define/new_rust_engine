@@ -178,6 +178,11 @@ fn main() {
         ("VF_SIDE", layout::FOG_ATLAS_SIDE),
         ("VSM_LEVELS", layout::VSM_PAGE_WIDTHS.len() as u32),
         ("FAR_RECEIVER_SIDE", layout::FAR_RECEIVER_SIDE),
+        ("MATERIAL_MODEL_COUNT", layout::MATERIAL_MODEL_COUNT as u32),
+        (
+            "MATERIAL_PBR_EXTENDED",
+            layout::MATERIAL_PBR_EXTENDED as u32,
+        ),
         ("MATERIAL_BIN_COUNT", layout::MATERIAL_BIN_COUNT as u32),
         ("GEOM_ROOT_BANK_PAGES", layout::GEOM_ROOT_BANK_PAGES),
         ("GEOM_MAX_STREAM_PAGES", layout::GEOM_MAX_STREAM_PAGES),

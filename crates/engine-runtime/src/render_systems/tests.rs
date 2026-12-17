@@ -49,6 +49,12 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
             "GtaoSample",
             "DirectLighting",
         ],
+        [
+            "MaterialScatter",
+            "MaterialShadeBin_PbrExtended",
+            "RayShadow",
+            "DirectLighting",
+        ],
         ["GtaoSample", "GtaoBilateral", "DirectLighting", "GiTrace"],
         [
             "MegaLightsGenerate",

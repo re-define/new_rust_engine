@@ -130,7 +130,7 @@ float4 vtFilterMip(GpuVtDescriptor d,uint mip,float2 uv,float4 s) {
     return s;
 }
 
-float4 vtReadTile(GpuVtDescriptor out_desc, uint entry, uint req_mip, uint2 tile, float2 uv_wrap,
+float4 vtReadTile<let MASK:bool>(GpuVtDescriptor out_desc, uint entry, uint req_mip, uint2 tile, float2 uv_wrap,
                   float2 ddx_uv, float2 ddy_uv, float inv_atlas) {
     uint phys_tx = entry & 0xFFu;
     uint phys_ty = (entry >> 8u) & 0xFFu;
@@ -163,16 +163,19 @@ float4 vtReadTile(GpuVtDescriptor out_desc, uint entry, uint req_mip, uint2 tile
     float4 value=gTextures[NonUniformResourceIndex(out_desc.physical_slot)].SampleGrad(
         gSamplers[2], phys_uv, phys_ddx, phys_ddy
     );
-    return vtFilterMip(out_desc,res_mip,uv_wrap,value);
+    if (MASK) return vtFilterMip(out_desc,res_mip,uv_wrap,value);
+    if ((out_desc.flags&VT_FLAG_NORMAL_MAP)!=0)
+        value.a=float(vtResponse(out_desc,res_mip))/65535.0;
+    return value;
 }
 
 // The CPU encodes the pre-upload fallback mip in bits 21..24 and the
 // remaining eighths in bits 25..27. Consult the current ancestor, never an
 // atlas coordinate cached before an eviction. Missing children inherit the
 // same fade, including alpha cutouts sampled by the visibility passes.
-float4 vtReadPage(uint64_t table, GpuVtDescriptor d, uint entry, uint mip, uint2 tile,
+float4 vtReadPage<let MASK:bool>(uint64_t table, GpuVtDescriptor d, uint entry, uint mip, uint2 tile,
                   float2 uv, float2 dx, float2 dy, float invAtlas) {
-    float4 current = vtReadTile(d, entry, mip, tile, uv, dx, dy, invAtlas);
+    float4 current = vtReadTile<MASK>(d, entry, mip, tile, uv, dx, dy, invAtlas);
     uint steps = entry >> 25u;
     if (steps == 0u) return current;
     uint oldMip = (entry >> 21u) & 15u;
@@ -182,14 +185,14 @@ float4 vtReadPage(uint64_t table, GpuVtDescriptor d, uint entry, uint mip, uint2
              + parent.y*dim.x + parent.x;
     uint ancestor = ((uint*)table)[idx];
     if ((ancestor & (1u<<20u)) == 0u) return current;
-    float4 prior = vtReadTile(d, ancestor, oldMip, parent, uv, dx, dy, invAtlas);
+    float4 prior = vtReadTile<MASK>(d, ancestor, oldMip, parent, uv, dx, dy, invAtlas);
     return lerp(current,prior,smoothstep(0.0,1.0,float(steps)*0.125));
 }
 
 /// Core Virtual Texture sampler:
 /// - `VT_FLAG_TILED_SVT`: real compressed 2D Physical Tile Atlas sampling + 1-load Page Table + Feedback.
 /// - Direct (`<= 128×128`): standard hardware bindless `SampleGrad`.
-float4 vtSampleGradEx(
+float4 vtSampleGradEx<let MASK:bool>(
     GpuVisFrameDesc vf,
     GpuCamera cam,
     uint vt_id,
@@ -248,7 +251,7 @@ float4 vtSampleGradEx(
                 ? float4(0.5, 0.5, 1.0, 0.0)
                 : float4(0.5, 0.5, 0.5, 1.0);
         }
-        float4 result = vtReadPage(cam.svt_page_table_bda, out_desc, entry, req_mip, uint2(tx,ty), uv_wrap,
+        float4 result = vtReadPage<MASK>(cam.svt_page_table_bda, out_desc, entry, req_mip, uint2(tx,ty), uv_wrap,
                                    ddx_uv, ddy_uv, inv_atlas);
         if (blend > 0.0) {
             uint parent = req_mip+1u;
@@ -261,7 +264,7 @@ float4 vtSampleGradEx(
                 uint next = pt_idx - ty*gx - tx + gx*gy + par.y*dims.x + par.x;
                 uint coarse = ((uint*)cam.svt_page_table_bda)[next];
                 if ((coarse & (1u << 20u)) != 0u) {
-                    float4 color = vtReadPage(cam.svt_page_table_bda, out_desc, coarse, parent, par, uv_wrap,
+                    float4 color = vtReadPage<MASK>(cam.svt_page_table_bda, out_desc, coarse, parent, par, uv_wrap,
                                               ddx_uv, ddy_uv, inv_atlas);
                     result = lerp(result,color,blend);
                 }
@@ -274,7 +277,7 @@ float4 vtSampleGradEx(
     float lod=min(vtLod(out_desc,ddx_uv,ddy_uv),float(out_desc.mip_levels-1u));
     uint lo=uint(lod);
     uint hi=min(lo+1u,out_desc.mip_levels-1u);
-    if (out_desc.cutoff!=0 && (out_desc.flags&VT_FLAG_RESIDENT)!=0) {
+    if (MASK && out_desc.cutoff!=0 && (out_desc.flags&VT_FLAG_RESIDENT)!=0) {
         float4 fine=gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[0],uv,float(lo));
         fine=vtFilterMip(out_desc,lo,uv,fine);
         if (frac(lod)==0) return fine;
@@ -292,7 +295,7 @@ float vtSampleAlpha(GpuCamera cam,uint64_t table,uint id,float2 uv,float2 dx,flo
     GpuVisFrameDesc vf=(GpuVisFrameDesc)0;
     vf.vt_table_bda=table;
     GpuVtDescriptor d;
-    return vtSampleGradEx(vf,cam,id,uv,dx,dy,0,0,0,0,d).a;
+    return vtSampleGradEx<true>(vf,cam,id,uv,dx,dy,0,0,0,0,d).a;
 }
 
 /// Width-dynamic 1D UV lookup table sampler (row 0 = albedo, row 1 = [_, roughness, metallic, _]).
@@ -333,7 +336,7 @@ SurfaceMaps sampleSurfaceMaps(GpuVisFrameDesc vf, GpuCamera cam, GpuMaterial m,
         if(ids[i]==0xffffffffu)continue;
         uint salt=i==3?1u:(i==1?2u:0u);
         GpuVtDescriptor d;
-        float4 s=vtSampleGradEx(vf,cam,ids[i],uv,dx,dy,px,cam.screen_and_counts.w,mipBias,salt,d);
+        float4 s=vtSampleGradEx<false>(vf,cam,ids[i],uv,dx,dy,px,cam.screen_and_counts.w,mipBias,salt,d);
         if(i==3){result.normal=vtDecodeNormal(d,s);result.variance=s.a;}
         else if(i==1)result.orm=s;
         else {
@@ -390,7 +393,7 @@ TerrainMaps sampleTerrainMaps(GpuVisFrameDesc vf,GpuCamera cam,GpuMaterial m,
                     continue;
                 }
                 GpuVtDescriptor d;
-                float4 s=vtSampleGradEx(vf,cam,id,planarUV(p,axis)*scale,planarUV(dx,axis)*scale,
+                float4 s=vtSampleGradEx<false>(vf,cam,id,planarUV(p,axis)*scale,planarUV(dx,axis)*scale,
                     planarUV(dy,axis)*scale,px,cam.screen_and_counts.w,mipBias,3u+layer,d);
                 float3 v=s.rgb;
                 if(layer<4)v=vtDecodeColor(d,v);

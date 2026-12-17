@@ -4,7 +4,7 @@
 // - Clears Sky (`vis64 == 0`) slim GBuffer outputs immediately (`GBuf_Normal.w = -1.0` sky sentinel!).
 // - Packs 4-bit per-pixel ShadingMask (`8 uints / 8×8 tile = 0.5 B/px`) into `vf.shading_mask_bda`
 //   so Pass 3 (`material_bin_scatter.slang`) runs in O(1) with ZERO VisBuffer/Instance/Material BDA chases!
-// - Counts EXACT pixels per Shading Bin (`0..5`) via UE Wave Scalarization (<= 6 atomics per wave!).
+// - One atomic per distinct dispatch class in the wave, including extended PBR.
 import common;
 
 struct MaterialBinPush {
@@ -60,7 +60,12 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 }
             }
             GpuMaterial mat = ((GpuMaterial*)vf.materials_bda)[mat_idx];
-            bin = min(uint(round(mat.pbr_params.w)), MATERIAL_BIN_COUNT - 1u);
+            bin = min(uint(round(mat.pbr_params.w)), MATERIAL_MODEL_COUNT - 1u);
+            // Only the extended path needs the interpreter, cutout graph,
+            // indexed palette and joint coverage machinery.
+            if (bin==SHADING_PBR && (mat.program!=0 || mat.pbr_params.z>0 ||
+                (mat.extra_slots.w&(MAT_FLAG_COVERAGE_PAIR|MAT_FLAG_UV_LUT))!=0))
+                bin=MATERIAL_PBR_EXTENDED;
             has_pixel = true;
         }
     }

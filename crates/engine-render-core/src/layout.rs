@@ -53,7 +53,9 @@ const _: () = assert!(DAG_FANOUT * DAG_FANOUT == 64 && 64u32.is_multiple_of(DAG_
 pub const GEOM_ROOT_BANK_PAGES: u32 = 512;
 pub const GEOM_MAX_STREAM_PAGES: u32 = 2048;
 const _: () = assert!(GEOM_MAX_STREAM_PAGES.is_multiple_of(32));
-pub const MATERIAL_BIN_COUNT: usize = 6;
+pub const MATERIAL_MODEL_COUNT: usize = 6;
+pub const MATERIAL_PBR_EXTENDED: usize = MATERIAL_MODEL_COUNT;
+pub const MATERIAL_BIN_COUNT: usize = MATERIAL_MODEL_COUNT + 1;
 
 // Keep Rust index types (usize) and GPU fields (u32) while generating one Slang header.
 macro_rules! shared_constants {
@@ -233,9 +235,9 @@ pub mod cluster_args {
         SW_BRICK_PASS2: u32 = 68;
         SHADOW_FAR_BRICK: u32 = 72;
         STAT_MAT_BIN_PIXELS_BASE: usize = 76;
-        HW_BRICK_SCATTER_P1: u32 = 82;
-        HW_BRICK_SCATTER_P2: u32 = 86;
-        STAT_ROOT_EARLY_TERM_CLUSTERS: usize = 90;
+        HW_BRICK_SCATTER_P1: u32 = 84;
+        HW_BRICK_SCATTER_P2: u32 = 88;
+        STAT_ROOT_EARLY_TERM_CLUSTERS: usize = 83;
 
         SW_TRI_PASS1: u32 = 92;
         SW_TRI_PASS2: u32 = 96;
@@ -266,7 +268,7 @@ pub mod cluster_args {
     pub const BYTE_COUNT: usize = WORD_COUNT * size_of::<u32>();
     const _: () = assert!(BYTE_COUNT == 848);
     const _: () = assert!(
-        STAT_MAT_BIN_PIXELS_BASE + super::MATERIAL_BIN_COUNT <= HW_BRICK_SCATTER_P1 as usize
+        STAT_MAT_BIN_PIXELS_BASE + super::MATERIAL_BIN_COUNT <= STAT_ROOT_EARLY_TERM_CLUSTERS
     );
 }
 
