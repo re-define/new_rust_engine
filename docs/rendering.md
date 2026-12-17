@@ -29,7 +29,7 @@ flowchart TD
 ### 从世界到帧槽
 
 1. [ExtractionCache](../crates/engine-render-core/src/snapshot/extract.rs#L76)用世界身份、变更游标和资产修订更新投影。静态页能共享只读列，动态对象携带本帧的状态。场景下一步可以继续模拟，已交付的快照仍有自己的生命周期。
-2. [RenderScene](../crates/engine-render-core/src/snapshot.rs#L449)把不同来源整理成可按列读取的批次。[渲染线程](../crates/engine-runtime/src/render_thread.rs)取得可以复用的帧槽。[帧系统](../crates/engine-render-core/src/systems.rs#L335)先处理上一次使用此槽的反馈、资产和资源池变更，再同步蒙皮、灯和实例。读取反馈要用实际来源帧号，不能假定它恰好比相机早一帧。
+2. [RenderScene](../crates/engine-render-core/src/snapshot.rs#L465)把不同来源整理成可按列读取的批次。[渲染线程](../crates/engine-runtime/src/render_thread.rs)取得可以复用的帧槽。[帧系统](../crates/engine-render-core/src/systems.rs#L335)先处理上一次使用此槽的反馈、资产和资源池变更，再同步蒙皮、灯和实例。读取反馈要用实际来源帧号，不能假定它恰好比相机早一帧。
 3. [汇总需求](../crates/engine-render-core/src/systems.rs#L351)发生在实例和材质更新之后。此时才能知道场景有没有透射表面、哪些光线后端和缓存真的有使用者。结果决定相机标志、世界网格、光追场景和可选历史。[装配与执行](lighting/frame.md)专门说明这一轮协商。
 4. `BindTargets` 建立黑板和目标。各功能通过[RenderSystem](../crates/engine-render-core/src/context.rs#L323)登记本帧图像、缓冲、加速结构和指令。`FrameOutput` 保留需要显示、回读或跨帧使用的结果。
 5. [GPU 图编译](../crates/engine-render-core/src/rdg.rs#L754)追踪读写和图像子资源，裁去没有消费者也没有外部作用的工作，安排临时空间复用、屏障和队列批次。[Vulkan RHI](../crates/engine-rhi-vulkan/src/rhi_thread.rs)负责录制、提交与呈现或读回。时间线完成后才能回收资源。帧槽和分配细节见[内存布局](memory-layout.md)。
@@ -101,10 +101,10 @@ pub fn bind_wet_tiles(
 | 想改变的部分 | 启动参数 | 如何解释结果 |
 | --- | --- | --- |
 | [局部光](lighting/direct.md) | `--direct mega / mega-full / clustered` | 默认共享代表、逐像素独立抽样、枚举格内灯。枚举仍可能有面积阴影噪声 |
-| [选灯和复用](lighting/sampling.md) | `--light-samples 1 / 2 / 4`，`--light-guide screen / world / off`，`--restir off / di / gi / reflection / all` | 分别控制每包名额、可见性引导与可选重采样。多路复用可写 `--restir di,gi` |
+| [选灯和复用](lighting/sampling.md) | `--light-samples 1 / 2 / 4`，`--reflection-resampling on / off` | 前者控制每包样本数，后者只管反射额外的相位重采样。直接光和 GI 的历史策略各自内建 |
 | [投影](lighting/shadows.md) | `--shadows auto / mega / vsm / off`，`--local-shadows auto / mega / contact / off` | 前者选择主光，设为 off 时连同局部投影一起关。局部灯没有单独的 VSM |
 | [次级求交](lighting/hit-lighting.md) | `--rays auto / hardware / mega / screen`，`--ray-wind near / static` | 硬件可用时默认先硬件。mega 允许先试屏幕。此处不控制主光投影 |
-| [间接漫反射](lighting/gather.md) | `--gi gi12 / ibl`，`--radiance-cache auto / world / directional / off` | 探针求解或环境近似。第二个开关控制可用的表面缓存与方向缓存 |
+| 间接漫反射 | `--gi gi12 / irradiance / ibl`，`--radiance-cache auto / world / directional / off` | 默认屏幕探针，可选硬件辐照度场或环境近似。第二组参数决定按需开放哪些共享空间缓存，场本身有独立页池 |
 | [反射](lighting/reflection.md)与[透射](lighting/transmission.md) | `--reflections hybrid / screen / off`，`--transmission hybrid / screen / off`，`--reflection-cache shared / request / off` | 默认混合模式使用允许的表面后端。反射默认借用已有缓存，也可独立请求或禁读 |
 | [重建](lighting/reconstruction.md) | `--denoise temporal / off / rr`，`--aa taa / dlaa / dlss`，`--dlss-quality quality / balanced / performance / ultra-performance` | 默认分信号降噪和原生 TAA。RR 接管部分信号并输出重建图。组合限制见对应章节 |
 | [相机](lighting/output.md) | `--exposure auto`、`--exposure fixed 0` 或 `--exposure physical 4 0.01 100` | 对比算法时固定增益。物理相机依次给光圈、快门秒数、ISO |
