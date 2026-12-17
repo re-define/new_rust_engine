@@ -26,9 +26,13 @@ Afterlight（潮汐港）把一套可复用的城市资产装配成当前内置�
 | 轨道与城市地标 | [轨道](../../scenes/afterlight/blender/transit.py)、[观测站](../../scenes/afterlight/blender/astrolabe.py)、[龙门](../../scenes/afterlight/blender/longmen.py) | 移动部件与静态建筑分开，远景仍能辨认地标 |
 | 街区和送货员 | [全城放置](../../scenes/afterlight/blender/district.py)、[Pico 模型与动作](../../scenes/afterlight/blender/parcel.py) | 路线坐标、支撑面、骨骼名和片段名 |
 
-[模型库加载](../../scenes/afterlight/src/library.rs#L72) 先在临时资源表中导入 GLB，核对模型、骨架和材质，再把可共享内容登记到场景资源池。一个模型有多个材质图元时会得到多个 `Part`。材质还可以读取 [表面贴图](../../scenes/afterlight/blender/surfaces.py)，叠加光学参数、材质图、波浪或发光设置。
+[模型库加载](../../scenes/afterlight/src/library.rs#L116) 先在临时资源表中导入 GLB，核对模型、骨架和材质，再把可共享内容登记到场景资源池。一个模型有多个材质图元时会得到多个 `Part`。材质还可以读取 [表面贴图](../../scenes/afterlight/blender/surfaces.py)，叠加光学参数、材质图、波浪或发光设置。
 
-[几何分流](../../scenes/afterlight/src/library.rs#L225) 对显式索引模型、小图元和满足条件的无骨架发光部件选择普通网格，其余进入簇级细节路径。风动树的不同材质部件共用整株边界生成蒙皮，避免树干和树梢各绕自己的原点摆动。风动或指定表面可以允许体素替代，最终还取决于网格路径、烘焙内容和运行时选择。
+[几何分流](../../scenes/afterlight/src/library.rs#L269) 对显式索引模型、小图元和满足条件的无骨架发光部件选择普通网格，其余进入簇级细节路径。风动树的不同材质部件共用整株边界生成蒙皮，避免树干和树梢各绕自己的原点摆动。风动或指定表面可以允许体素替代，最终还取决于网格路径、烘焙内容和运行时选择。
+
+再看[格栅灯](../../scenes/afterlight/blender/signage.py#L59)。`RibbedLamp` 的 `coverage` 在清单中点明前层 `Red`、背层 `Tea` 和格栅间距 `pitch`。即使一个部件走簇、另一个走普通网格，两者仍位于同一局部空间。[装配](../../scenes/afterlight/src/library.rs#L84) 按材质各找到一个图元，在导入时生成一对专用表面。重名、缺少图元、风动或不支持的表面都会报错，不能把一份投影统计套在任意两块相邻的网格上。
+
+间距决定细条在屏幕上何时变得难以分辨。方向覆盖只平滑材质响应，原始几何仍决定轮廓、运动和深度。需要添加同类灯具时，让创作脚本写出配对和实际间距。[资产处理](engine-assets.md)与[着色](render-material.md)均不认识具体模型名。
 
 ## 一盏街灯怎样装进世界
 
