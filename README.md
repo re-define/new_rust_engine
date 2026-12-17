@@ -63,7 +63,7 @@ Invoke-Item .\target\graphs\systems.html
 
 默认用固定预算的局部直接光、屏幕探针间接光、混合反射和透射、分信号降噪与自动曝光。体积雾和云层默认关闭。设备支持 NV 簇加速结构和硬件射线查询时，默认优先用硬件寻找次级交点，随后仍可回投到屏幕读取光照。其他设备可用主光 VSM 和屏幕空间追踪。详见[后端选择与回退](docs/lighting/frame.md)。
 
-[各路开关](docs/rendering.md#切换光照阴影粒子和-pcg)控制不同问题。比如只想让局部灯和探针尝试[蓄水池重采样](docs/lighting/sampling.md)，用 `--restir di,gi`。这些附加重采样默认关闭。
+直接光和 GI 各自管理时空复用。[MegaLights](docs/lighting/direct.md)用屏幕块可见性引导选灯，[屏幕探针](docs/lighting/gather.md)在方向与像素两层分开使用历史。可用 `--gi irradiance` 验证硬件光追辐照度场。`--reflection-resampling on` 只影响反射的候选选择。
 
 ```powershell
 & $studio --scene afterlight --shadows auto --direct mega --gi gi12 --particles fireflies --pcg scatter
