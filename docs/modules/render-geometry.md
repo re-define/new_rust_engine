@@ -38,7 +38,9 @@
 
 体素砖先估算屏幕覆盖，再选择硬件或计算路径。[深度桶前缀](../../shaders/brick_depth_prefix.slang) 将每桶计数转为列表起点，[重排](../../shaders/brick_depth_scatter.slang) 让靠近相机的工作优先。[计算光栅](../../shaders/brick_soft_rast.slang) 与 [硬件片元](../../shaders/brick_frag.slang) 从砖内占用求出实际命中。体素是几何数据的一种表示，硬件与计算是执行方式，两者不能互相代指。
 
-[传统三角形写入](../../shaders/geometry_vis.slang#L79) 和 [微三角形写入](../../shaders/cluster_soft_rast.slang#L122) 都把反向 Z 深度放在高位、标识放在低位，用原子最大值竞争同一个像素。较近的表面深度更大，深度与编号一起更新，避免一个线程留下深度、另一个线程留下编号。光栅结果中还需要保存能找到正确阶段和列表的信息。 [微三角形的公共边](../../shaders/cluster_soft_rast.slang#L110) 约定一条边上只有一方可以写入，插值时去掉这项偏置，否则两个路径会对同一平面算出不同深度。
+[传统三角形写入](../../shaders/geometry_vis.slang#L79) 和 [微三角形写入](../../shaders/cluster_soft_rast.slang#L125) 都把反向 Z 深度放在高位、标识放在低位，用原子最大值竞争同一个像素。较近的表面深度更大，深度与编号一起更新，避免一个线程留下深度、另一个线程留下编号。光栅结果中还需要保存能找到正确阶段和列表的信息。[微三角形的公共边](../../shaders/cluster_soft_rast.slang#L110) 约定一条边上只有一方可以写入，插值时去掉这项偏置，否则两个路径会对同一平面算出不同深度。
+
+同一三角形的深度只相差一个浮点最低位，就可能改变与共面表面的竞争结果。[插值](../../shaders/cluster_soft_rast.slang#L122) 先按固定顺序累加相对第三个顶点的两个小偏移，最后只加一次基准深度。[普通和审计入口](../../crates/engine-render-core/shader_catalog.rs#L54) 都明确使用[精确浮点编译](../../crates/engine-render-core/build.rs#L232)，限制编译器自行合并乘加。验证时对相同相机和驻留集合逐位比较深度，再单独检查有无覆盖空洞。列表槽号可随压紧顺序变化，不能用整段 Vis64 相等替代这两个判断。
 
 ## 为什么要建两次 Hi-Z
 
