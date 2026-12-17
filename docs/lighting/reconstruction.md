@@ -6,12 +6,12 @@
 
 ## 1　先确认究竟选了哪条路
 
-[参数组合](../../apps/citadel-studio/src/cli.rs#L579)表达请求。[设备创建](../../crates/engine-runtime/src/runtime.rs#L399)尝试建立实际后端。下表假设初始化成功且未另选关闭分路降噪。
+[参数组合](../../apps/citadel-studio/src/cli.rs#L552)表达请求。[设备创建](../../crates/engine-runtime/src/runtime.rs#L399)尝试建立实际后端。下表假设初始化成功且未另选关闭分路降噪。
 
 | 命令增量 | 渲染输入 | 逐像素阴影、直接光、反射 | GI 探针 | 输出重建 |
 | --- | --- | --- | --- | --- |
 | 默认或 `--aa taa` | 显示尺寸 | 分路过滤 | 方向过滤并积分，像素时域 | 内置 TAA |
-| `--denoise off` | 默认显示尺寸 | 跳过分路过滤 | 散射、积分和落到像素仍在，省方向空间过滤与像素时域 | 默认 TAA 仍在 |
+| `--denoise off` | 默认显示尺寸 | 主光与反射旁路，采样式 MegaLights 保留内部重建 | 方向过滤、积分和像素时域仍在 | 默认 TAA 仍在 |
 | `--aa dlaa` | 显示尺寸 | 分路过滤 | 同默认 | 外部原生尺寸抗锯齿 |
 | `--aa dlss` | 后端按质量档协商 | 分路过滤 | 同默认，格数随输入尺寸 | 外部超分辨率 SR |
 | `--denoise rr` | 显示尺寸 | 由联合重建接管 | 同默认 | 一次光线重建 RR 求值 |
@@ -19,13 +19,13 @@
 
 `--dlss-quality` 可选 `quality`、`balanced`、`performance`、`ultra-performance`。单独给质量档也会启用缩放，`--aa dlss` 不指定时选 quality。显式 TAA 与 RR 或超分档互斥，DLAA 不能另指定缩放档。RR 加 DLAA 请求的是原生尺寸 RR。此处没有帧生成。
 
-[过滤判断](../../crates/engine-render-core/src/config.rs#L250)中 `integrate_probes()` 控制探针过滤和像素历史资源，`denoiser()` 决定各路逐像素过滤。积分阶段对已启用的探针 GI 仍然需要。`--denoise off` 还可能保留表面及方向缓存、[可选采样复用](sampling.md)和显示历史。做无历史实验应分别检查每个生产者。
+[过滤判断](../../crates/engine-render-core/src/config.rs#L253)将采样式直接光、枚举灯的面积阴影与通用逐像素过滤分开。RR 生效后接管直接光像素重建，保留选灯提示。探针 GI 的方向引导和像素积累属于自身求解过程，`--denoise off` 或 RR 均不会将其移除。若要检验 GI 历史，比较逐帧切镜与连续视图，并核对实际历史命中。
 
 ## 2　尺寸、投影与抖动
 
 [协商](../../crates/engine-render-core/src/reconstruction.rs#L109)检查外部输入每边至少 16 像素、至多等于输出，原生质量要求完全相同。[相机副本](../../crates/engine-render-core/src/reconstruction.rs#L150)只调整提取到渲染侧的视图。世界流送、控制器和模拟仍用原来的时钟与视野。[主材质导数](../../crates/render-material/src/lib.rs#L262)乘横纵各自的 `输入 / 输出`，让采样细节考虑目标像素密度。几何剔除、探针数量与次级射线锥仍按各自的定义工作。
 
-[投影序列](../../crates/engine-render-core/src/reconstruction.rs#L258)沿两个轴用基数 2 与 3 的 Halton。每轴 `j = 2 × (Halton(帧号 % 周期 + 1) − 0.5) / 该轴输入尺寸`，原生周期 8，[当前 NGX 后端](../../crates/render-ngx/src/native.rs#L335)取 32。禁用抖动时保留零值。[真正的像素位移](../../crates/engine-render-core/src/snapshot.rs#L368)为 `−j × 输入尺寸 / 2`，符号由投影矩阵中的加法位置决定。
+[投影序列](../../crates/engine-render-core/src/reconstruction.rs#L258)沿两个轴用基数 2 与 3 的 Halton。每轴 `j = 2 × (Halton(帧号 % 周期 + 1) − 0.5) / 该轴输入尺寸`，原生周期 8，[当前 NGX 后端](../../crates/render-ngx/src/native.rs#L335)取 32。禁用抖动时保留零值。[真正的像素位移](../../crates/engine-render-core/src/snapshot.rs#L385)为 `−j × 输入尺寸 / 2`，符号由投影矩阵中的加法位置决定。
 
 外部超分让内部输入变小后，屏幕探针格数、代表像素数与每像素覆盖范围也会变。若想单独研究降噪，先比较原生尺寸的两种方案。若想研究同等超分比例下的光线重建，再对齐输入、输出和质量档。
 
@@ -58,7 +58,7 @@
 | RR 法线与粗糙度 | RGBA16F | 解码世界法线，第四分量为感知粗糙度 |
 | RR 镜面距离 | R32F，米 | 取原始镜面命中元数据，距离单位 1/64 米，无命中 65504 |
 | RR 漫反射距离 | R32F，米 | [方向积分](gather.md)得到有效距离倒数后还原，包含未命中方向影响，无有效值 65504 |
-| RR 当前色偏好 | R16F，0～1 | 方向遮挡变化经亮度调制。无漫反射引导时为 0 |
+| RR 当前色偏好 | R16F，0～1 | 屏幕探针按运动路径比例与亮度计算，辐照度场按新旧估计差异计算，无漫反射引导时为 0 |
 
 核对[资源格式](../../crates/engine-render-core/src/reconstruction/images.rs#L53)、[生成](../../shaders/reconstruction.slang#L15)和[后端绑定](../../crates/render-ngx/src/bridge.cpp#L181)。普通 SR 与 DLAA 只需额外两张深度和速度图，RR 多六张。引导反照率描述前表面属性，着色后的光照总量在颜色图里。
 
@@ -72,7 +72,7 @@
 
 [实际执行图](passes.md)中，RR 接管后移除了 `TemporalShadow`、`TemporalDirect`、`SpatialDirect`、`TemporalReflections` 和 `TaaResolvePass`，改用 `ReconstructionGuides` 与 `DlssRayReconstruction`。`Gi12Filter1/2/3`、`GiIntegrate` 和 `GiResolve` 仍在。`DenoiseAtrousPass` 仍负责合成，关闭了逐像素空间滤波。
 
-为什么保留探针过滤？一条独立镜面射线的异常可以集中在一个像素，一个探针方向样本的异常却可能扩散到许多接收像素。若先把它直接放大成完整图像，后端很难再从像素颜色推回哪个探针的哪个方向出了问题。因此先在方向图里利用命中距离和方向历史，再将结果交给重建。
+为什么保留探针过滤？一个异常的探针方向可能同时影响很多接收像素。先在方向图里利用命中距离做空间过滤，再在接收面上重投影，可以在图像放大前控制误差。上一帧方向图负责引导下一轮采样。
 
 [NGX 创建](../../crates/render-ngx/src/bridge.cpp#L137)请求联合降噪、打包粗糙度、硬件深度。普通 SR 创建还声明自动曝光标志。求值使用单位运动比例、单位预曝光与曝光比例。以上只能由本项目接入代码核实，不能据此推断厂商模型内部结构。与虚幻的比较限于公开到本地源码的渲染阶段和输入组织。
 
