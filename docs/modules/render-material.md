@@ -15,7 +15,7 @@
 在[系统注册](../../crates/render-material/src/lib.rs#L104)中，各着色类别共享一份按视图大小分配的像素列表。先确定每类占多大，再把稀疏像素组织为连续工作。
 
 1. `MaterialClear` 清元数据和虚拟纹理反馈，避免读到上一帧的计数或需求。
-2. [Count](../../shaders/material_bin_count.slang#L121)从最终可见性定位模型，统计各桶并写着色掩码。背景没有可恢复的前景材质，需要清掉无效表面与运动。
+2. [Count](../../shaders/material_bin_count.slang#L122)从最终可见性定位模型，统计各桶并写着色掩码。背景没有可恢复的前景材质，需要清掉无效表面与运动。
 3. [Reserve](../../shaders/material_bin_reserve.slang#L14)按前缀和分配区间，并写间接派发参数。若满屏都是一种墙面，单桶也必须能容纳整个输入视图。大分辨率下把线程组拆到多行，避免触及单轴派发上限。
 4. [Scatter](../../shaders/material_bin_scatter.slang#L23)把像素坐标写到对应区间。[Shade](../../shaders/material_resolve.slang#L124)按行宽恢复线性索引，只处理本桶的有效项，写基色和模型、法线和粗糙度、表面信息、运动及纹理反馈。
 
