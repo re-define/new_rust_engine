@@ -348,11 +348,13 @@ mod tests {
         };
         let mut mesh = primitives::uv_sphere(16, 16);
         mesh.bind_bake_surface(&m, &registry);
+        let triangles = compute_paged_dag_hash(&mesh, false);
         let key = compute_paged_dag_hash(&mesh, true);
         let red = mesh.bake_surface.clone().unwrap();
         assert_eq!(red.sample(Vec2::ZERO).color, Vec3::X);
         upload(0);
         mesh.bind_bake_surface(&m, &registry);
+        assert_eq!(triangles, compute_paged_dag_hash(&mesh, false));
         assert_ne!(key, compute_paged_dag_hash(&mesh, true));
         let black = mesh.bake_surface.as_ref().unwrap();
         assert_eq!(black.sample(Vec2::ZERO).color, Vec3::ZERO);
@@ -404,10 +406,9 @@ mod tests {
 
     #[test]
     fn constant_material_stays_constant_through_every_brick_level() {
-        // The small sphere no longer has to become a sparse voxel root.
-        // Use a denser input as well so packing is tested on accepted cuts.
-        let mut compact = primitives::uv_sphere(24, 18);
-        let mut sphere = primitives::uv_sphere(64, 48);
+        // A low-curvature surface can prefer a smaller triangle cut.
+        // Exercise a real brick cut independently of an emissive material.
+        let mut sphere = primitives::uv_sphere(24, 18);
         let surface = MaterialAsset {
             base_color: [0.36, 0.25, 0.64, 1.],
             roughness: 0.32,
@@ -415,10 +416,6 @@ mod tests {
             metallic: 0.62,
             ..Default::default()
         };
-        compact.bind_bake_surface(&surface, &AssetRegistry::new());
-        let retained = crate::bake_mesh_dag_bvh(&compact, true).unwrap();
-        assert!(retained.cuts.voxel_rejections > 0 && retained.cuts.retained > 0);
-        assert!(retained.voxel_cells.is_empty() && retained.root_group_count > 0);
         sphere.bind_bake_surface(&surface, &AssetRegistry::new());
         let dag = crate::bake_mesh_dag_bvh(&sphere, true).unwrap();
         let tag = sphere.bake_surface.as_ref().unwrap().voxel_tag();

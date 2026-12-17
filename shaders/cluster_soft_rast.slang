@@ -17,9 +17,9 @@ struct SoftTriPush {
 
 [[vk::push_constant]] ConstantBuffer<SoftTriPush> pc;
 
-groupshared int2 sSubPx[64]; // 24.8 pixel coordinates
-groupshared float  sDepth[64]; // Reverse-Z NDC depth
-groupshared uint   sBehind[64];
+groupshared int2 sSubPx[DAG_MAX_VERTICES]; // 24.8 pixel coordinates
+groupshared float  sDepth[DAG_MAX_VERTICES]; // Reverse-Z NDC depth
+groupshared uint   sBehind[DAG_MAX_VERTICES];
 
 int cross2i(int2 a,int2 b) { return a.x*b.y-a.y*b.x; }
 int edgeBias(int2 v) { return v.y<0 || (v.y==0 && v.x>0) ? 0 : -1; }
@@ -39,8 +39,8 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     GpuGeomPageHeader hdr;
     GpuMeshlet m;
     fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
-    uint vcnt = min(m.vertex_count, 64u);
-    uint tcnt = min(m.triangle_count, 124u);
+    uint vcnt = min(m.vertex_count, DAG_MAX_VERTICES);
+    uint tcnt = min(m.triangle_count, DAG_MAX_TRIANGLES);
 
     uint scr_w = cam.screen_and_counts.x;
     uint scr_h = cam.screen_and_counts.y;
@@ -52,23 +52,23 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     resolveAssemblyEffective(cam, inst, pc.skin_mats_bda, job.w, eff_mesh, eff_mat_idx, model, lod_model);
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
 
-    // Phase A: Cooperative 64-thread vertex transform into shared memory (1 vert / lane!)
-    if (gtid.x < vcnt) {
-        uint pvi = m.vertex_offset + gtid.x;
+    // Transform all vertices, including the second batch on wide meshlets.
+    for (uint i = gtid.x; i < vcnt; i += 64u) {
+        uint pvi = m.vertex_offset + i;
         VertexData v = ((VertexData*)(page_bda + uint64_t(hdr.vertices_off)))[pvi];
         float3 lp = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
 
         float4 clip = mul(cam.view_proj, mul(model, float4(lp, 1.0)));
         if (clip.w <= 0.05) {
-            sBehind[gtid.x] = 1u;
-            sSubPx[gtid.x] = 0;
-            sDepth[gtid.x] = 0.0;
+            sBehind[i] = 1u;
+            sSubPx[i] = 0;
+            sDepth[i] = 0.0;
         } else {
             float inv_w = 1.0 / clip.w;
             float3 ndc = clip.xyz * inv_w;
-            sBehind[gtid.x] = 0u;
-            sSubPx[gtid.x] = int2(round((ndc.xy * 0.5 + 0.5) * scr_sz * 256.0));
-            sDepth[gtid.x] = ndc.z;
+            sBehind[i] = 0u;
+            sSubPx[i] = int2(round((ndc.xy * 0.5 + 0.5) * scr_sz * 256.0));
+            sDepth[i] = ndc.z;
         }
     }
     GroupMemoryBarrierWithGroupSync();

@@ -1,7 +1,7 @@
 //! Orthographic cut comparison. Both candidates use the same bounds,
 //! sample grid and view directions. The first and last intersections keep
 //! backlit geometry from hiding behind an otherwise identical silhouette.
-use super::{DagVoxel, MeshAsset};
+use super::MeshAsset;
 use crate::{BakeSurface, ShadingModel, coverage::raster};
 use glam::{Mat3, Vec2, Vec3};
 
@@ -90,7 +90,6 @@ pub(super) struct Difference {
     pub area: f32,
     pub outline: f32,
     pub energy: f32,
-    pub area_ratio: f32,
 }
 
 impl Difference {
@@ -164,86 +163,9 @@ impl Projection {
         self
     }
 
-    pub fn cells<'v>(
-        mut self,
-        voxels: impl Iterator<Item = &'v DagVoxel>,
-        surface: Option<&BakeSurface>,
-    ) -> Self {
-        let mut cells: Vec<_> = voxels.filter(|v| v.coverage > 0.).collect();
-        let lit = cells
-            .iter()
-            .any(|v| emitted(surface, v.sample) != Vec3::ZERO);
-        if lit {
-            cells.sort_unstable_by_key(|v| v.pos.to_array().map(f32::to_bits));
-        }
-        for (i, &view) in self.views.iter().enumerate() {
-            let mut energy = lit.then(Energy::new);
-            let rows = &mut self.masks[i];
-            let inv = view.rotation.transpose();
-            let ray = inv.z_axis;
-            // Slab intersection of a parallel ray with a real voxel cube.
-            // Axial opaque boxes can fill a span with a single bit operation.
-            let extent = inv
-                .x_axis
-                .abs()
-                .element_sum()
-                .max(inv.y_axis.abs().element_sum());
-            for cell in &cells {
-                let c = view.point(cell.pos - self.center);
-                let h = 0.5 * cell.size / view.pitch;
-                let radius = h * extent;
-                let lo = (c.truncate() - Vec2::splat(radius))
-                    .ceil()
-                    .clamp(Vec2::ZERO, Vec2::splat(N as f32))
-                    .as_uvec2();
-                let end = (c.truncate() + Vec2::splat(radius))
-                    .ceil()
-                    .clamp(Vec2::ZERO, Vec2::splat(N as f32))
-                    .as_uvec2();
-                if i < 3 && !lit {
-                    let mask = ((1u64 << end.x) - (1u64 << lo.x)) as u32;
-                    for row in &mut rows[lo.y as usize..end.y as usize] {
-                        *row |= mask;
-                    }
-                    continue;
-                }
-                for y in lo.y..end.y {
-                    for x in lo.x..end.x {
-                        let (near, far) = if i < 3 {
-                            (-h, h)
-                        } else {
-                            let offset = inv * Vec3::new(x as f32 - c.x, y as f32 - c.y, 0.);
-                            let mid = -offset / ray;
-                            let r = Vec3::splat(h) / ray.abs();
-                            ((mid - r).max_element(), (mid + r).min_element())
-                        };
-                        if near >= far {
-                            continue;
-                        }
-                        rows[y as usize] |= 1 << x;
-                        if let Some(e) = &mut energy {
-                            e.write(
-                                x as usize,
-                                y as usize,
-                                [c.z + far, -c.z - near],
-                                emitted(surface, cell.sample),
-                            );
-                        }
-                    }
-                }
-            }
-            if let Some(e) = energy {
-                self.flux[i] = e.flux;
-            }
-        }
-        self
-    }
-
     pub fn difference(&self, other: &Self) -> Difference {
         let mut union = 0;
         let mut changed = 0;
-        let mut before = 0;
-        let mut after = 0;
         let mut edge = 0.;
         let mut spans = 0;
         let mut delta = 0.;
@@ -252,8 +174,6 @@ impl Projection {
             for (&a, &b) in self.masks[i].iter().zip(&other.masks[i]) {
                 union += (a | b).count_ones();
                 changed += (a ^ b).count_ones();
-                before += a.count_ones();
-                after += b.count_ones();
                 if a != 0 && b != 0 {
                     edge += view.pitch
                         * (a.leading_zeros().abs_diff(b.leading_zeros())
@@ -269,7 +189,6 @@ impl Projection {
         }
         Difference {
             area: changed as f32 / union.max(1) as f32,
-            area_ratio: before as f32 / after.max(1) as f32,
             outline: edge / spans.max(1) as f32,
             energy: delta / (power + 2. * union.max(1) as f32),
         }

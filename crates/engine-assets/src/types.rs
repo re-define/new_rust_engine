@@ -45,7 +45,7 @@ impl std::ops::BitOrAssign for MeshFlags {
 /// Triangle mesh asset supporting static meshes, skinned meshes, and Unified Tri+Voxel DAG assets.
 #[derive(Clone, Debug)]
 pub struct MeshAsset {
-    /// Immutable authoring reference for LOD selection and voxel moments.
+    /// Source for voxel shading, alpha coverage and static proxy quality checks.
     pub bake_surface: Option<std::sync::Arc<crate::BakeSurface>>,
     pub name: String,
     pub positions: Vec<[f32; 3]>,
@@ -65,6 +65,21 @@ impl Asset for MeshAsset {
 }
 
 impl MeshAsset {
+    pub(crate) fn has_skin_stream(&self) -> bool {
+        !self.joints.is_empty()
+            && self.joints.len() == self.positions.len()
+            && self.weights.len() == self.positions.len()
+    }
+
+    pub(crate) fn packed_vertex(&self, i: usize) -> GpuVertex {
+        GpuVertex {
+            pos: self.positions[i],
+            oct_normal: pack_oct_normal_snorm16x2(
+                self.normals.get(i).copied().unwrap_or([0., 1., 0.]),
+            ),
+            uv: self.uvs.get(i).copied().unwrap_or_default(),
+        }
+    }
     pub fn compute_bounds(&mut self) {
         if self.positions.is_empty() {
             self.bounds_center = [0.0; 3];

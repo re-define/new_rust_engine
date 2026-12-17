@@ -757,7 +757,7 @@ struct GpuBvhNode {
     uint first_child_or_group;
     uint child_count;
     uint level;
-    uint _pad0;
+    uint frontier;
 };
 
 // 64-byte self-contained physical page header at byte offset 0 of every 64 KiB Root / 128 KiB Streaming Page
@@ -800,7 +800,7 @@ struct GpuMeshlet {
     uint vertex_offset;        // tri: page-local VertexData offset | voxel: page-local GpuVoxelBrick offset
     uint vertex_count;         // tri: 1..64 unique verts           | voxel: brick count (1..16)
     uint triangle_offset;      // tri: page-local triangles offset  | voxel: page-local base cell offset
-    uint triangle_count;       // tri: 1..124 triangles             | voxel: occupied cell count
+    uint triangle_count;       // tri: 1..DAG_MAX_TRIANGLES             | voxel: occupied cell count
     uint group_idx;
     uint flags;                // low 16b: MESHLET_FLAG_*, high 16b: child_resource_page_idx (`0xFFFF` = none)
     uint bone_influence_offset;// Offset into page-local `bone_influences[]` (`(bone_idx << 8) | weight_u8`)

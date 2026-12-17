@@ -138,12 +138,25 @@ uint dagNodeSlot(uint count, uint expansion, uint3 groupID, uint ordinal, out bo
 
 // A leaf encountered at either level is consumed exactly once. Fanout is
 // bounded by BVH_FANOUT, including unbalanced trees and one-node assets.
-bool dagFrontier(DagPart d, uint parentIndex, GpuBvhNode parent, bool deep,
+bool dagFrontier(DagPart d, uint parentIndex, GpuBvhNode parent, bool deep, bool adaptive,
                  uint ordinal, out uint index, out GpuBvhNode node) {
     index = parentIndex;
     node = parent;
     uint sub = ordinal % BVH_FANOUT;
     uint lane = deep ? ordinal / BVH_FANOUT : sub;
+    // Dense queues still have eight lanes per input. Fill spare lanes with
+    // disjoint small subtrees, using the map baked into the 80-byte node.
+    uint map = parent.frontier;
+    if (deep && map != 0u) {
+        bool internal = (map & (1u << (24u+lane))) != 0u;
+        if (!internal && sub != 0u) return false;
+    } else if (adaptive && (map & 0x00ff0000u) != 0u) {
+        if ((map & (1u << (8u+sub))) == 0u) return false;
+        uint starts = map & ((2u << sub)-1u);
+        lane = countbits(starts)-1u;
+        sub -= firstbithigh(starts);
+        deep = (map & (1u << (16u+lane))) != 0u;
+    }
     if (lane>=max(parent.child_count,1u)) return false;
     index = dagChild(parent,parentIndex,lane);
     node = dagNode(d,index);

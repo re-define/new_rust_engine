@@ -1,9 +1,7 @@
-//! Choose one legal parent or retain the current cut. Both candidates
-//! see the same projection, parenting floor and authored material.
+//! Triangle and volume cuts compete in object-space length units.
+//! Materials participate in shading and alpha coverage, never as an LOD bias.
 use super::{
-    CutStats, DagVoxel, MeshRayGrid,
-    qem::{self, Metric},
-    quality::{Frame, Reference},
+    CutStats, DagVoxel, MAX_BRICKS_PER_VOXEL_CLUSTER, MAX_VOXEL_CELLS, MeshAsset, MeshRayGrid, qem,
     voxelize_group_child_voxels_sggx, voxelize_group_triangles_sggx,
 };
 use glam::Vec3;
@@ -13,7 +11,7 @@ type Cells = HashMap<[i32; 3], DagVoxel>;
 
 pub(super) enum Parent {
     Retain,
-    Triangles(Vec<[u32; 3]>, f32),
+    Triangles(qem::Reduction, f32),
     Voxels {
         size: f32,
         cells: Cells,
@@ -23,63 +21,52 @@ pub(super) enum Parent {
 }
 
 pub(super) struct Group<'a> {
-    pub metric: Metric<'a>,
-    pub bounds: ([f32; 3], [f32; 3]),
-    pub radius: f32,
-    pub mesh_height: f32,
+    pub mesh: &'a MeshAsset,
     pub child_error: f32,
+    pub children: usize,
     pub stats: &'a mut CutStats,
 }
 
 impl Group<'_> {
-    fn floor(&self) -> f32 {
-        self.child_error * 1.22 + self.mesh_height * 0.0012
-    }
-    fn frame(&self, size: f32) -> Frame {
-        Frame {
-            bounds: self.bounds,
-            scale: (self.radius * 0.05).max(size),
-        }
+    fn error(&self, local: f32) -> f32 {
+        // Ties need only one representable step for the strict cut invariant.
+        // A flat patch is independent of the height of the rest of the mesh.
+        local.max(self.child_error.next_up()).max(f32::MIN_POSITIVE)
     }
 
     fn fit(
         &mut self,
-        requested: f32,
-        limits: (f32, f32),
-        project: impl Fn(Frame) -> Reference,
+        mut pitch: f32,
+        ceiling: f32,
         voxelize: impl Fn(f32) -> (Cells, Vec<DagVoxel>),
-    ) -> (Reference, Parent) {
-        let mut size = requested;
-        let mut retry = true;
-        loop {
-            let reference = project(self.frame(size));
-            let (cells, extra) = voxelize(size);
-            match reference.voxel_loss(cells.values(), self.metric.surface) {
-                Ok(loss) => {
-                    let error = (0.9 * size).max(self.floor()).max(self.radius * 0.012) + loss;
-                    return (
-                        reference,
-                        Parent::Voxels {
-                            size,
-                            cells,
-                            extra,
-                            error,
-                        },
-                    );
-                }
-                Err(factor) => {
-                    self.stats.voxel_rejections = self.stats.voxel_rejections.saturating_add(1);
-                    let adjusted = (size * factor.clamp(0.5, 1.8)).clamp(limits.0, limits.1);
-                    if !retry || cells.is_empty() || (adjusted - size).abs() < 0.1 * size {
-                        return (reference, Parent::Retain);
-                    }
-                    // One retry only. Keep the original cell budget and
-                    // reproject the source if the footprint grew.
-                    retry = false;
-                    size = adjusted;
-                }
+    ) -> Parent {
+        let budget = self.children.div_ceil(2) * MAX_BRICKS_PER_VOXEL_CLUSTER;
+        // Grow cells only to meet the brick budget. Stop when a triangle cut
+        // is already as accurate, or there is no occupied surface to replace.
+        for _ in 0..6 {
+            if !pitch.is_finite() || self.error(pitch) >= ceiling {
+                break;
             }
+            let (cells, extra) = voxelize(pitch);
+            let occupied = cells
+                .keys()
+                .map(|p| p.map(|x| x.div_euclid(4)))
+                .collect::<HashSet<_>>();
+            if !cells.is_empty() && occupied.len() <= budget {
+                return Parent::Voxels {
+                    size: pitch,
+                    cells,
+                    extra,
+                    error: self.error(pitch),
+                };
+            }
+            if cells.is_empty() {
+                break;
+            }
+            pitch *= 1.2;
         }
+        self.stats.voxel_rejections = self.stats.voxel_rejections.saturating_add(1);
+        Parent::Retain
     }
 
     pub fn triangles(
@@ -89,79 +76,47 @@ impl Group<'_> {
         grid: Option<&MeshRayGrid>,
         terminal: bool,
     ) -> Parent {
-        let metric = self.metric;
-        let priority = metric.surface.map_or(0., crate::BakeSurface::sensitivity);
+        let mesh = self.mesh;
         let reduced = (tris.len() > 16)
-            .then(|| {
-                let target = ((tris.len() as f32 * (0.50 + 0.10 * priority)) as usize).max(10);
-                qem::simplify(metric, tris, boundary, target, None)
-            })
-            .filter(|(cut, _)| !cut.is_empty() && cut.len() * 5 <= tris.len() * 4);
-        if reduced.is_none() && grid.is_none() {
-            return Parent::Retain;
-        }
-        let project = |frame| Reference::triangles(frame, metric.mesh, metric.surface, tris);
-        let (reference, voxel) = if let Some(grid) = grid {
+            .then(|| qem::reduce_patch(mesh, tris, boundary, (tris.len() / 2).max(10)))
+            .filter(|r| {
+                !r.triangles.is_empty()
+                    && r.triangles.len() * 5 <= tris.len() * 4
+                    && r.error.is_finite()
+            });
+        let triangle_error = reduced
+            .as_ref()
+            .map_or(f32::INFINITY, |r| self.error(r.error));
+        if let Some(grid) = grid {
             let area = tris
                 .iter()
-                .map(|tri| {
-                    let [a, b, c] = tri.map(|i| Vec3::from(metric.mesh.positions[i as usize]));
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| Vec3::from(mesh.positions[i as usize]));
                     (b - a).cross(c - a).length() * 0.5
                 })
                 .sum::<f32>();
-            let target = (tris.len() * 2 / 5).clamp(24, 128);
-            let limits = (
-                (self.mesh_height * 0.008).max(0.006),
-                (self.mesh_height * 0.055).max(0.028),
-            );
+            let target = (tris.len() * 2 / 5).clamp(24, MAX_VOXEL_CELLS);
             let pitch = (0.75 * (area / target as f32).sqrt())
-                .max(self.child_error * 0.92)
-                .max(self.radius * 0.032)
-                .clamp(limits.0, limits.1);
-            self.fit(pitch, (0.004, limits.1), project, |s| {
-                voxelize_group_triangles_sggx(metric.mesh, grid, tris, s, target)
-            })
-        } else {
-            (project(self.frame(0.)), Parent::Retain)
-        };
-        let Some((cut, step)) = reduced else {
-            return voxel;
-        };
-        let (_, loss) = reference.triangle_loss(metric.mesh, metric.surface, &cut);
-        let error = (self.child_error + step.max(self.radius * 0.008)).max(self.floor()) + loss;
-        if matches!(&voxel,Parent::Voxels{error:v,..} if *v<error) {
-            voxel
-        } else if terminal {
-            Parent::Retain
-        } else {
-            Parent::Triangles(cut, error)
+                .max(self.child_error)
+                .max(0.004);
+            let voxel = self.fit(pitch, triangle_error, |s| {
+                voxelize_group_triangles_sggx(mesh, grid, tris, s, target)
+            });
+            if matches!(voxel, Parent::Voxels { .. }) {
+                return voxel;
+            }
+        }
+        match reduced {
+            Some(cut) if !terminal => Parent::Triangles(cut, triangle_error),
+            _ => Parent::Retain,
         }
     }
 
-    pub fn cells<'a>(
-        &mut self,
-        visible: impl Iterator<Item = &'a DagVoxel> + Clone,
-        samples: &[DagVoxel],
-        child_size: f32,
-        grid: &MeshRayGrid,
-    ) -> Parent {
-        let max = (self.mesh_height * 0.14).max(0.08);
-        let min = child_size * 1.05;
-        if min > max {
-            return Parent::Retain;
-        }
-        let size = (child_size * 1.55)
-            .max(self.child_error * 1.10)
-            .max(self.mesh_height * 0.012)
-            .min(max);
+    pub fn cells(&mut self, samples: &[DagVoxel], child_size: f32, grid: &MeshRayGrid) -> Parent {
+        let size = (child_size * 1.55).max(self.child_error).max(0.006);
         let target = (samples.len() / 2).clamp(12, 96);
-        let surface = self.metric.surface;
-        self.fit(
-            size,
-            (min, max),
-            |frame| Reference::cells(frame, visible.clone(), surface),
-            |s| voxelize_group_child_voxels_sggx(grid, samples, s, target),
-        )
-        .1
+        self.fit(size, f32::INFINITY, |s| {
+            voxelize_group_child_voxels_sggx(grid, samples, s, target)
+        })
     }
 }

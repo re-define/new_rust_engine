@@ -56,7 +56,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     }
     uint index;
     GpuBvhNode node;
-    if (!dagFrontier(d,job.y,parent,deep,ordinal,index,node)) return;
+    if (!dagFrontier(d,job.y,parent,deep,cam.expansion_groups!=0u,ordinal,index,node)) return;
     uint simple = WaveActiveCountBits(d.simple);
     uint complex = WaveActiveCountBits(!d.simple);
     if (WaveIsFirstLane()) {

@@ -159,6 +159,7 @@ fn main() {
 
     let compiler = env::var_os("SLANGC").unwrap_or_else(|| "slangc".into());
     println!("cargo:rerun-if-changed=src/layout.rs");
+    println!("cargo:rerun-if-changed=../engine-assets/src/dag_bvh/limits.rs");
     println!("cargo:rerun-if-env-changed=SLANGC");
     let constants = [
         ("VIS_DIRECT_PRIM_BITS", layout::VIS_DIRECT_PRIM_BITS),
@@ -191,6 +192,8 @@ fn main() {
         ("DAG_TRI_LIMIT", layout::DAG_TRI_LIMIT),
         ("DAG_BRICK_LIMIT", layout::DAG_BRICK_LIMIT),
         ("DAG_FANOUT", layout::DAG_FANOUT),
+        ("DAG_MAX_VERTICES", layout::DAG_MAX_VERTICES),
+        ("DAG_MAX_TRIANGLES", layout::DAG_MAX_TRIANGLES),
         ("DAG_RANGE_WIDTH", layout::DAG_RANGE_WIDTH),
         ("DAG_BRICK_JOINT_SHIFT", layout::DAG_BRICK_JOINT_SHIFT),
         ("FAR_SHADOW_RES", layout::FAR_SHADOW_RES),

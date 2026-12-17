@@ -35,9 +35,9 @@ struct ClusterPrimOut {
 void ms_main(
     uint3 groupID : SV_GroupID,
     uint3 gtid : SV_GroupThreadID,
-    out vertices ClusterVertOut verts[64],
-    out indices uint3 tris[124],
-    out primitives ClusterPrimOut prims[124]
+    out vertices ClusterVertOut verts[DAG_MAX_VERTICES],
+    out indices uint3 tris[DAG_MAX_TRIANGLES],
+    out primitives ClusterPrimOut prims[DAG_MAX_TRIANGLES]
 ) {
     uint slot = groupID.x + groupID.y * MESH_ROW_GROUPS;
     uint total = min(((uint*)pc.cluster_args_bda)[pc.count_word_idx], DAG_TRI_LIMIT);
@@ -59,8 +59,8 @@ void ms_main(
         job = unpackTriangleJob(((uint2*)pc.visible_clusters_bda)[slot]);
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
         fetchPagedCluster(cam, job.y, page_bda, hdr, m);
-        vcnt = min(m.vertex_count, 64u);
-        tcnt = min(m.triangle_count, 124u);
+        vcnt = min(m.vertex_count, DAG_MAX_VERTICES);
+        tcnt = min(m.triangle_count, DAG_MAX_TRIANGLES);
     }
 
     SetMeshOutputCounts(vcnt, tcnt);

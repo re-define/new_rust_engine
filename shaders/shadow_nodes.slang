@@ -64,7 +64,7 @@ void cs_nodes(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     if (!openPart(cam,inst,pc.skin_mats_bda,job.z,(job.w & DAG_PART_SIMPLE)!=0u,d)) return;
     uint index;
     GpuBvhNode node;
-    if (!dagFrontier(d,job.y,dagNode(d,job.y),deep,ordinal,index,node)) return;
+    if (!dagFrontier(d,job.y,dagNode(d,job.y),deep,cam.expansion_groups!=0u,ordinal,index,node)) return;
     GpuVsmFrame f = *(GpuVsmFrame*)pc.frame_bda;
     uint64_t* masks = (uint64_t*)(pc.mapping_bda + uint64_t(VSM_TOTAL_PAGES * 4u));
     float4 b = nodeBounds(d,inst,pc.skin_mats_bda,node);

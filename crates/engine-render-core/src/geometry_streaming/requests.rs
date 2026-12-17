@@ -174,9 +174,16 @@ impl GeometryStreamingSystem {
                 );
             }
         }
-        // Interleave coarse pages across assets. GPU requests already entered
-        // the queue and retain higher priority. Leave half the IO slots free.
-        requested.sort_unstable();
+        // Page numbers only express dependency order within one asset. A
+        // close-up fallback should refine before a distant asset's first
+        // page. Propagated parent errors sort ahead of their descendants,
+        // with page order breaking ties. GPU feedback still has first claim.
+        let projected = |&(index, aid): &(u32, u32)| {
+            let asset = self.assets[aid as usize].as_ref().unwrap();
+            asset.hints.projected_error(index as usize)
+        };
+        requested
+            .sort_unstable_by(|a, b| projected(b).total_cmp(&projected(a)).then_with(|| a.cmp(b)));
         for (index, aid) in requested {
             if self.reads.len() + self.ready_stream_pages.len() < limit as usize {
                 let page = self.assets[aid as usize].as_ref().unwrap().num_root_pages + index;

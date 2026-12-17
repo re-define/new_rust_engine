@@ -34,9 +34,7 @@ use crate::dag_bvh::{
     BakedClusterDag, DAG_BINARY_MAGIC, GpuBvhNode, GpuMeshlet, GpuVoxelBrick, GpuVoxelCell,
     MESHLET_FLAG_VOXEL_BRICKS, bake_mesh_dag_bvh, morton3d,
 };
-use crate::types::{
-    GpuSkinVertex, GpuVertex, MeshAsset, pack_oct_normal_snorm16x2, pack_skin_vertex,
-};
+use crate::types::{GpuSkinVertex, GpuVertex, MeshAsset, pack_skin_vertex};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -430,7 +428,7 @@ fn measure_group(dag: &BakedClusterDag, g_idx: usize) -> GroupMetrics {
     m
 }
 
-fn compute_page_bytes(
+const fn compute_page_bytes(
     clusters: usize,
     tri_verts: usize,
     tri_indices: usize,
@@ -461,6 +459,45 @@ fn compute_page_bytes(
     }
     align_up_usize(cur, 16)
 }
+
+// Groups are installed atomically. A retained cut may reach the root without
+// any reduction, so even the largest legal group must fit the smaller page.
+const _: () = {
+    use crate::dag_bvh::{
+        MAX_BRICKS_PER_VOXEL_CLUSTER, MAX_CLUSTER_BONE_INFLUENCES, MAX_MESHLET_TRIS,
+        MAX_MESHLET_VERTS, MAX_VOXEL_CELLS, MAX_VOXEL_GROUP, triangle_group_limit,
+    };
+    const fn triangle_bytes(skin: bool) -> usize {
+        let n = triangle_group_limit(skin);
+        compute_page_bytes(
+            n,
+            n * MAX_MESHLET_VERTS,
+            n * MAX_MESHLET_TRIS,
+            0,
+            0,
+            if skin {
+                n * MAX_CLUSTER_BONE_INFLUENCES
+            } else {
+                0
+            },
+            skin,
+        )
+    }
+    assert!(triangle_bytes(false) <= ROOT_PAGE_BYTES);
+    assert!(triangle_bytes(true) <= ROOT_PAGE_BYTES);
+    assert!(
+        compute_page_bytes(
+            MAX_VOXEL_GROUP,
+            0,
+            0,
+            MAX_VOXEL_GROUP * MAX_BRICKS_PER_VOXEL_CLUSTER,
+            MAX_VOXEL_GROUP * MAX_VOXEL_CELLS,
+            MAX_VOXEL_GROUP * MAX_CLUSTER_BONE_INFLUENCES,
+            true
+        ) <= ROOT_PAGE_BYTES
+    );
+    assert!(ROOT_PAGE_BYTES <= STREAMING_PAGE_BYTES);
+};
 
 struct PageBuilderAcc {
     groups: Vec<usize>,
@@ -515,8 +552,7 @@ impl PageBuilderAcc {
 /// Pack a baked Unified Tri+Voxel `BakedClusterDag` + `MeshAsset` vertices into self-contained
 /// 64 KiB Root Pages + 128 KiB Streaming Pages with exact acyclic `FFixupChunk` dependency tables.
 pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClusterDag {
-    let has_skin =
-        mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len();
+    let has_skin = mesh.has_skin_stream();
     let num_groups = dag.groups.len();
 
     let metrics: Vec<GroupMetrics> = (0..num_groups).map(|g| measure_group(dag, g)).collect();
@@ -631,19 +667,13 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
 
     // Pre-pack mesh vertices once for fast slice copies into pages
     let packed_verts: Vec<GpuVertex> = (0..mesh.positions.len())
-        .map(|i| {
-            let n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
-            let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
-            GpuVertex {
-                pos: mesh.positions[i],
-                oct_normal: pack_oct_normal_snorm16x2(n),
-                uv,
-            }
-        })
+        .map(|i| mesh.packed_vertex(i))
+        .chain(dag.generated_vertices.iter().copied())
         .collect();
     let packed_skins: Vec<GpuSkinVertex> = if has_skin {
         (0..mesh.positions.len())
             .map(|i| pack_skin_vertex(mesh.joints[i], mesh.weights[i]))
+            .chain(dag.generated_skins.iter().copied())
             .collect()
     } else {
         Vec::new()
@@ -747,7 +777,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
                     let vs = src.vertex_offset as usize;
                     let ve = (vs + src.vertex_count as usize).min(dag.meshlet_vertices.len());
                     for &gvi in &dag.meshlet_vertices[vs..ve] {
-                        let gi = (gvi as usize).min(packed_verts.len().saturating_sub(1));
+                        let gi = gvi as usize;
                         p_verts.push(packed_verts[gi]);
                         if has_skin {
                             p_skins.push(packed_skins[gi]);
@@ -957,18 +987,19 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     };
     mix(&DAG_BINARY_MAGIC);
     mix(&NDAG_VERSION.to_le_bytes());
+    mix(&(super::MAX_MESHLET_VERTS as u32).to_le_bytes());
+    mix(&(super::MAX_MESHLET_TRIS as u32).to_le_bytes());
+    mix(b"sah-frontier-v2");
     mix(b"triangle-work-v1");
-    mix(&mesh.surface_key().to_le_bytes());
     mix(&crate::dag_bvh::SIMPLIFICATION_REVISION.to_le_bytes());
     mix(&[allow_voxels as u8]);
     if allow_voxels {
-        // Projected cut fitting and authored AO. Binary layout is unchanged.
-        mix(b"voxel-moments-v3");
+        // Only voxel pages store sampled material. A material edit cannot
+        // invalidate an otherwise identical triangle-only cut.
+        mix(&mesh.surface_key().to_le_bytes());
+        mix(b"voxel-budget-v4");
     }
-    if !mesh.joints.is_empty()
-        && mesh.joints.len() == mesh.positions.len()
-        && mesh.weights.len() == mesh.positions.len()
-    {
+    if mesh.has_skin_stream() {
         // Old skin pages could order tied influences differently on each cold bake.
         mix(b"skin-influence-order-v1");
     }
@@ -1258,6 +1289,59 @@ mod tests {
     use super::*;
     use crate::primitives;
     use std::io::Seek;
+
+    #[test]
+    fn generated_vertices_keep_their_skin_and_attributes_in_every_page() {
+        let mut mesh = primitives::uv_sphere(40, 32);
+        let n = mesh.positions.len();
+        mesh.joints = vec![[5, 2, 7, 0]; n];
+        mesh.weights = vec![[0.5, 0.3, 0.2, 0.]; n];
+        let dag = bake_mesh_dag_bvh(&mesh, false).unwrap();
+        assert!(!dag.generated_vertices.is_empty());
+        assert_eq!(dag.generated_vertices.len(), dag.generated_skins.len());
+        assert_eq!(mesh.positions.len(), n);
+
+        fn item<T: Pod>(bytes: &[u8], offset: u32, index: usize) -> &T {
+            let stride = std::mem::size_of::<T>();
+            let start = offset as usize + stride * index;
+            bytemuck::from_bytes(&bytes[start..start + stride])
+        }
+
+        let paged = pack_dag_into_pages(&mesh, &dag);
+        assert!(paged.has_skin_stream);
+        let mut generated = 0;
+        for (fixup, bytes) in &paged.pages {
+            let h = item::<GpuGeomPageHeader>(bytes, 0, 0);
+            for part in &fixup.part_fixups {
+                let group = dag.groups[part.group_idx as usize];
+                for i in 0..part.cluster_count {
+                    let source = dag.meshlets[(group.first_cluster + i) as usize];
+                    let local = item::<GpuMeshlet>(
+                        bytes,
+                        h.meshlets_off,
+                        (part.first_local_cluster + i) as usize,
+                    );
+                    assert_eq!(source.vertex_count, local.vertex_count);
+                    for j in 0..source.vertex_count {
+                        let gi = dag.meshlet_vertices[(source.vertex_offset + j) as usize] as usize;
+                        let dst = (local.vertex_offset + j) as usize;
+                        let vertex = item::<GpuVertex>(bytes, h.vertices_off, dst);
+                        let skin = item::<GpuSkinVertex>(bytes, h.skin_verts_off, dst);
+                        let expected = if gi < n {
+                            mesh.packed_vertex(gi)
+                        } else {
+                            generated += 1;
+                            dag.generated_vertices[gi - n]
+                        };
+                        assert_eq!(bytemuck::bytes_of(vertex), bytemuck::bytes_of(&expected));
+                        let expected_skin = pack_skin_vertex(mesh.joints[0], mesh.weights[0]);
+                        assert_eq!(bytemuck::bytes_of(skin), bytemuck::bytes_of(&expected_skin));
+                    }
+                }
+            }
+        }
+        assert!(generated > 0);
+    }
 
     /// Helper: simulate CPU `FFixupChunk` install/uninstall and formally verify that EVERY single
     /// DAG path from root cut -> LOD 0 leaves hits EXACTLY ONE active leaf cluster (100% watertight!).

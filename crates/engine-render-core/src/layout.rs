@@ -47,7 +47,11 @@ pub const DAG_ROW_GROUPS: u32 = 32_768;
 /// VisBuffer64 reserves 21 bits per triangle queue (pass and HW/SW are separate).
 pub const DAG_TRI_LIMIT: u32 = 1 << 21;
 pub const DAG_BRICK_LIMIT: u32 = 524_288;
-pub const DAG_FANOUT: u32 = 8;
+#[path = "../../engine-assets/src/dag_bvh/limits.rs"]
+mod dag_limits;
+pub const DAG_FANOUT: u32 = dag_limits::MAX_BVH_FANOUT as u32;
+pub const DAG_MAX_VERTICES: u32 = dag_limits::MAX_MESHLET_VERTS as u32;
+pub const DAG_MAX_TRIANGLES: u32 = dag_limits::MAX_MESHLET_TRIS as u32;
 const _: () = assert!(DAG_FANOUT * DAG_FANOUT == 64 && 64u32.is_multiple_of(DAG_RANGE_WIDTH));
 
 pub const GEOM_ROOT_BANK_PAGES: u32 = 512;
