@@ -37,6 +37,7 @@ type Factory = dyn Fn(Value, &[String]) -> Result<Handler> + Send + Sync;
 
 #[derive(Default)]
 pub struct TraitRegistry {
+    pub(super) operations: super::operation::Registry,
     factories: HashMap<String, Box<Factory>>,
 }
 impl TraitRegistry {

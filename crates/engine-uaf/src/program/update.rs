@@ -19,6 +19,13 @@ impl EvaluationGraph {
         stats.deactivated.clear(count);
         let walk = &mut inst.program.walk;
         walk.reset(count, self.root);
+        if !self.operations.is_empty() {
+            inst.program.clocks.controls.clear();
+            inst.program
+                .clocks
+                .controls
+                .resize(self.sequences.len(), Default::default());
+        }
         for &id in &self.order {
             let weight = walk.weights[id];
             let old = stats.active.contains(id);
@@ -60,6 +67,13 @@ impl EvaluationGraph {
             }
             match self.nodes[id].op {
                 Op::MotionMatch | Op::Previous | Op::Reference | Op::Sequence(_) => {}
+                Op::Operation(i) => {
+                    let op = &self.operations[i];
+                    op.sync(self, &info, &mut inst.program.clocks);
+                    for &input in &op.inputs {
+                        walk.push(input);
+                    }
+                }
                 Op::Branch(slot) => {
                     let route = &mut inst.program.routes[slot];
                     match &self.branches[slot].driver {
@@ -84,18 +98,20 @@ impl EvaluationGraph {
                     &inst.program.inputs,
                 ),
             }
-            walk.finish(id);
+            walk.finish(id, matches!(self.nodes[id].op, Op::Operation(_)));
         }
     }
 
     fn post_update(&self, ctx: &UafEvalContext, inst: &mut UafInstance) {
         let weights = &inst.program.walk.weights;
-        if self.bindings.is_empty() {
+        if self.bindings.is_empty() && self.operations.is_empty() {
             return;
         }
         for &id in self.order.iter().rev() {
             let indices = self.nodes[id].decorators.clone();
-            if weights[id] > 0. && !indices.is_empty() {
+            if weights[id] > 0.
+                && (!indices.is_empty() || matches!(self.nodes[id].op, Op::Operation(_)))
+            {
                 let info = TraitUpdate {
                     ctx,
                     history: &inst.history,
@@ -105,6 +121,13 @@ impl EvaluationGraph {
                     inputs: &inst.program.inputs,
                     motion: inst.graph.state,
                 };
+                if let Op::Operation(i) = self.nodes[id].op {
+                    self.operations[i].notify(
+                        &self.nodes[id].name,
+                        &info,
+                        &mut inst.program.clocks,
+                    );
+                }
                 inst.program
                     .memory
                     .update(indices, &info, registry::Stage::Post);
@@ -260,6 +283,7 @@ impl EvaluationGraph {
                 );
             }
         }
+        self.post_update(ctx, inst);
         inst.program.clocks.finish();
         if signals.grounded
             && playing
@@ -277,7 +301,6 @@ impl EvaluationGraph {
             inst.foot_lock_blend = [0.; 2];
         }
         inst.last_update.notifies = inst.program.clocks.events.len();
-        self.post_update(ctx, inst);
         inst.program.inputs.events.fill(false);
         transition || rebind || changed || !inst.program.changes.is_empty()
     }

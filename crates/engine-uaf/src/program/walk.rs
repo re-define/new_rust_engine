@@ -69,6 +69,7 @@ pub(super) struct Edge {
     pub child: usize,
     pub alpha: f32,
     pub mask: Mask,
+    pub additive: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -91,13 +92,13 @@ impl Walk {
     pub fn begin(&mut self, id: usize) {
         self.spans[id].start = self.edges.len();
     }
-    pub fn finish(&mut self, id: usize) {
+    pub fn finish(&mut self, id: usize, independent: bool) {
         self.spans[id].end = self.edges.len();
         let mut remaining = self.weights[id];
         for edge in self.edges[self.spans[id].clone()].iter().rev() {
             let previous = &mut self.weights[edge.child];
             *previous = (*previous + (remaining * edge.alpha).max(f32::MIN_POSITIVE)).min(1.);
-            if edge.mask == Mask::FullBody {
+            if !independent && !edge.additive && edge.mask == Mask::FullBody {
                 remaining *= 1. - edge.alpha;
             }
         }
@@ -107,6 +108,7 @@ impl Walk {
             child,
             alpha: 1.,
             mask: Mask::FullBody,
+            additive: false,
         });
     }
     pub fn mix(&mut self, branch: &Branch, route: &Route) {
@@ -117,6 +119,7 @@ impl Walk {
                 child,
                 alpha: w / sum,
                 mask: Mask::FullBody,
+                additive: false,
             });
         }
     }
@@ -134,13 +137,14 @@ impl Walk {
         for l in layers {
             let alpha = signals.weight(l.weight, inputs);
             if alpha > 0. {
-                if l.mask == Mask::FullBody && alpha >= 1. {
+                if !l.additive && l.mask == Mask::FullBody && alpha >= 1. {
                     self.edges.truncate(start);
                 }
                 self.edges.push(Edge {
                     child: l.input,
                     alpha,
                     mask: l.mask,
+                    additive: l.additive,
                 });
             }
         }

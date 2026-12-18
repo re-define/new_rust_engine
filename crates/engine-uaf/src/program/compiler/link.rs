@@ -109,7 +109,9 @@ impl Definition {
                     local(&mut layer.input);
                 }
             }
-            Self::TraitNode { inputs } => inputs.iter_mut().for_each(local),
+            Self::Operation { inputs, .. } | Self::TraitNode { inputs } => {
+                inputs.iter_mut().for_each(local)
+            }
             Self::StateMachine { states, .. } => {
                 for state in states {
                     if let Some(input) = &mut state.input {

@@ -7,10 +7,12 @@ enum Task {
     Previous,
     Reference,
     Sequence(mover::Sample),
+    Tracks(usize),
+    Operation(usize),
     Traversal(TraversalSample),
     Modify(Modifier),
     Push,
-    Blend(f32, Mask),
+    Blend(f32, Mask, bool),
     Decorator(usize),
     Cache(usize),
     Restore(usize),
@@ -49,6 +51,7 @@ impl EvaluationVm {
                             stats.blend_depth = stats.blend_depth.max(depth);
                         }
                         Task::Blend(..) => depth -= 1,
+                        Task::Operation(i) => depth -= graph.operations[i].inputs.len(),
                         _ => {}
                     }
                     self.tasks.push(task);
@@ -73,6 +76,14 @@ impl EvaluationVm {
             }
             let edges = inst.program.walk.children(id);
             match node.op {
+                Op::Operation(i) => {
+                    self.pending.push(Work::Run(Task::Operation(i)));
+                    for input in edges.iter().rev() {
+                        self.pending.push(Work::Run(Task::Push));
+                        self.pending.push(Work::Visit(input.child));
+                    }
+                    continue;
+                }
                 Op::MotionMatch => self.tasks.push(Task::MotionMatch),
                 Op::Previous => self.tasks.push(Task::Previous),
                 Op::Reference => self.tasks.push(Task::Reference),
@@ -86,6 +97,9 @@ impl EvaluationVm {
                         t: t.fract() as f32,
                         mirrored: inst.mirrored,
                     }));
+                    if !seq.tracks.is_empty() {
+                        self.tasks.push(Task::Tracks(clock));
+                    }
                 }
                 Op::Mover(_) => {
                     if let Some(sample) = signals.motion {
@@ -114,8 +128,11 @@ impl EvaluationVm {
             }
             if let Some((first, layers)) = edges.split_first() {
                 for layer in layers.iter().rev() {
-                    self.pending
-                        .push(Work::Run(Task::Blend(layer.alpha, layer.mask)));
+                    self.pending.push(Work::Run(Task::Blend(
+                        layer.alpha,
+                        layer.mask,
+                        layer.additive,
+                    )));
                     self.pending.push(Work::Visit(layer.child));
                     self.pending.push(Work::Run(Task::Push));
                 }
@@ -160,22 +177,50 @@ impl EvaluationVm {
         let mut depth = 0;
         for &task in &self.tasks {
             match task {
+                Task::Operation(i) => {
+                    let op = &graph.operations[i];
+                    let start = depth - op.inputs.len();
+                    let inputs = &self.stack[start..depth];
+                    let out = &mut inst.current_pose;
+                    if let Some(first) = inputs.first() {
+                        out.copy_from(first);
+                    } else {
+                        out.hip = glam::Vec3::ZERO;
+                        out.rotations.fill(glam::Quat::IDENTITY);
+                        out.values.reset(&graph.schema);
+                    }
+                    op.implementation.evaluate_values(ctx, inputs, out);
+                    depth = start;
+                }
                 Task::MotionMatch => {
+                    inst.current_pose.values.reset(&graph.schema);
                     inst.sample_current(ctx.bank);
                     stats.samples += 1;
                 }
-                Task::Previous => inst
-                    .current_pose
-                    .copy_from(inst.graph.frozen_pose().unwrap_or(&inst.prev_pose)),
+                Task::Previous => {
+                    inst.current_pose
+                        .copy_from(inst.graph.frozen_pose().unwrap_or(&inst.prev_pose));
+                    inst.current_pose.values.ensure_layout(&graph.schema);
+                }
+                Task::Tracks(clock) => {
+                    let seq = &graph.sequences[clock];
+                    let phase = inst.program.clocks.frames[clock] / seq.len as f64;
+                    for track in &seq.tracks {
+                        track.sample(phase, &mut inst.current_pose.values);
+                    }
+                }
                 Task::Reference => {
+                    inst.current_pose.values.reset(&graph.schema);
                     inst.current_pose.hip = glam::Vec3::ZERO;
                     inst.current_pose.rotations.fill(glam::Quat::IDENTITY);
                 }
                 Task::Traversal(sample) => {
+                    inst.current_pose.values.reset(&graph.schema);
                     ctx.bank.graph.sample_action(sample, &mut inst.current_pose);
                     stats.samples += 1;
                 }
                 Task::Sequence(mover::Sample { a, b, t, mirrored }) => {
+                    inst.current_pose.values.reset(&graph.schema);
                     sample_pose(ctx.bank, a, b, t, mirrored, &mut inst.current_pose);
                     stats.samples += 1;
                 }
@@ -196,7 +241,7 @@ impl EvaluationVm {
                     std::mem::swap(slot, &mut inst.current_pose);
                     depth += 1;
                 }
-                Task::Blend(w, mask) => {
+                Task::Blend(w, mask, additive) => {
                     depth -= 1;
                     let a = &self.stack[depth];
                     let b = &mut inst.current_pose;
@@ -205,11 +250,19 @@ impl EvaluationVm {
                         Mask::UpperBody => (0., Some(&ctx.bank.upper_body_mask.weights)),
                         Mask::Named(i) => (graph.masks[i].hip, Some(&graph.masks[i].weights)),
                     };
-                    b.hip = a.hip.lerp(b.hip, w * hip);
+                    b.values
+                        .interpolate(&a.values, w, weights.map(Vec::as_slice), additive);
+                    b.hip = if additive {
+                        a.hip + b.hip * (w * hip)
+                    } else {
+                        a.hip.lerp(b.hip, w * hip)
+                    };
                     for (i, (from, to)) in a.rotations.iter().zip(&mut b.rotations).enumerate() {
                         let alpha = weights.map_or(w, |m| w * m[i]);
                         *to = if alpha <= 0. {
                             *from
+                        } else if additive {
+                            (glam::Quat::IDENTITY.slerp(*to, alpha) * *from).normalize()
                         } else {
                             from.slerp(*to, alpha)
                         };

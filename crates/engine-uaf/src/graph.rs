@@ -108,7 +108,11 @@ impl Clip {
                 );
                 rotations.push(rot.normalize());
             }
-            frames.push(CompactPose { hip, rotations });
+            frames.push(CompactPose {
+                hip,
+                rotations,
+                values: Default::default(),
+            });
         }
         let last = (frames.len() - 1) as f32;
         let (takeoff, landing) = profile
@@ -639,6 +643,7 @@ mod tests {
         let mut pose = bank.poses[0].clone();
         let mut last = CompactPose {
             rotations: std::mem::take(&mut pose.rotations),
+            values: Default::default(),
             hip: pose.hip,
         };
         let mut feedback = PhysicsAnimFeedback {

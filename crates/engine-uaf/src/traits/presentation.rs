@@ -37,7 +37,11 @@ fn forward_kinematics(
         let local = if let Some(b_idx) = binding.joint_to_bank_bone.get(j).copied().flatten()
             && let Some(&anim_q) = pose.rotations.get(b_idx as usize)
         {
-            let (s, mut t) = binding.bind_trs[j];
+            let (mut s, mut t) = binding.bind_trs[j];
+            if let Some((offset, scale)) = pose.values.transform(b_idx as usize) {
+                s *= scale;
+                t += offset;
+            }
             if hip_j == Some(j) {
                 // Use the rig's own hip height for long vertical offsets (slides and climbs).
                 // A constant 25 cm limit left low poses visibly floating above the ground.
@@ -194,6 +198,10 @@ impl PoseWorker {
             &inst.current_pose
         } else {
             blended.hip = inst.prev_pose.hip.lerp(inst.current_pose.hip, alpha);
+            blended.values.clone_from(&inst.current_pose.values);
+            blended
+                .values
+                .interpolate(&inst.prev_pose.values, alpha, None, false);
             blended.rotations.clear();
             blended.rotations.extend(
                 inst.prev_pose
@@ -214,10 +222,15 @@ impl PoseWorker {
             inst.history
                 .record(stage, task.ctx.dt, mount, task.binding, global);
         }
+        let gates = pose.values.contact_weights();
         inst.contacts = match (&task.ctx.physics.traversal, &task.binding.full_body) {
             (Some(action), Some(rig)) => {
                 let weights = task.ctx.bank.graph.contact_weights(action);
-                rig.solve(global, action, weights)
+                rig.solve(
+                    global,
+                    action,
+                    std::array::from_fn(|i| weights[i] * gates[i]),
+                )
             }
             (None, Some(rig)) if inst.foot_lock_blend != [0.; 2] => {
                 rig.plant_feet(
@@ -226,7 +239,7 @@ impl PoseWorker {
                     task.ctx.mesh_to_world,
                     task.ctx.world_rot * glam::Vec3::Z,
                     &mut inst.foot_lock_world,
-                    inst.foot_lock_blend,
+                    std::array::from_fn(|i| inst.foot_lock_blend[i] * gates[i + 2]),
                 );
                 Default::default()
             }

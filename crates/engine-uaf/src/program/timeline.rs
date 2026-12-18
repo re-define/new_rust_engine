@@ -51,6 +51,7 @@ pub(super) struct Sequence {
     pub len: usize,
     pub rate: f32,
     pub timeline: Timeline,
+    pub tracks: Vec<super::values::Track>,
     // Sorted unwrapped knots in the common marker order. Last is the first + 1.
     pub knots: Vec<f64>,
 }
@@ -184,6 +185,7 @@ struct Cursor {
 pub(super) struct Clocks {
     groups: Vec<Cursor>,
     pub frames: Vec<f64>,
+    pub controls: Vec<super::operation::Control>,
     // Retain names independently of the graph to close windows even on a hot swap.
     windows: Vec<(usize, usize, Arc<str>, Arc<str>)>,
     pub events: Vec<AnimationNotify>,
@@ -201,7 +203,13 @@ enum Entry {
 
 impl Clocks {
     const MAX_EVENTS: usize = 1024;
-    fn emit(&mut self, node: &Arc<str>, name: &Arc<str>, kind: NotifyKind, fraction: f32) {
+    pub(super) fn emit(
+        &mut self,
+        node: &Arc<str>,
+        name: &Arc<str>,
+        kind: NotifyKind,
+        fraction: f32,
+    ) {
         if self.events.len() < Self::MAX_EVENTS {
             self.events.push(AnimationNotify {
                 node: node.clone(),
@@ -225,6 +233,7 @@ impl Clocks {
         self.close(None);
         self.frames.clear();
         self.groups.clear();
+        self.controls.clear();
     }
     pub fn footsteps<'a>(
         &mut self,
@@ -265,6 +274,12 @@ impl Clocks {
         for (g, group) in graph.groups.iter().enumerate() {
             let prev = self.groups[g].leader;
             let mut leader = None::<usize>;
+            let priority = |i: usize| {
+                self.controls
+                    .get(i)
+                    .and_then(|c| c.priority)
+                    .unwrap_or(sequences[i].timeline.priority)
+            };
             for &i in &group.members {
                 let s = &sequences[i];
                 if weights[s.node] == 0. {
@@ -273,12 +288,8 @@ impl Clocks {
                 // Priority, contribution, incumbent, then stable declaration order.
                 if leader.is_none_or(|a| {
                     let other = &sequences[a];
-                    (s.timeline.priority, weights[s.node], Some(i) == prev)
-                        > (
-                            other.timeline.priority,
-                            weights[other.node],
-                            Some(a) == prev,
-                        )
+                    (priority(i), weights[s.node], Some(i) == prev)
+                        > (priority(a), weights[other.node], Some(a) == prev)
                 }) {
                     leader = Some(i);
                 }
@@ -297,7 +308,8 @@ impl Clocks {
             let advance = if prev.is_none() {
                 0.
             } else {
-                delta_frames * s.rate as f64 / s.len as f64
+                delta_frames * self.controls.get(id).and_then(|c| c.rate).unwrap_or(s.rate) as f64
+                    / s.len as f64
             };
             let end = old + advance;
             for &member in &group.members {

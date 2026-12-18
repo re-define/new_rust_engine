@@ -59,18 +59,21 @@ pub struct UafEvalContext<'a> {
 pub struct CompactPose {
     pub hip: Vec3,
     pub rotations: Vec<Quat>,
+    pub values: crate::PoseValues,
 }
 
 impl CompactPose {
     pub(crate) fn copy_from(&mut self, other: &Self) {
         self.hip = other.hip;
         self.rotations.clone_from(&other.rotations);
+        self.values.clone_from(&other.values);
     }
 
     pub fn identity(bone_count: usize) -> Self {
         Self {
             hip: Vec3::new(0.0, 0.9, 0.0),
             rotations: vec![Quat::IDENTITY; bone_count],
+            values: Default::default(),
         }
     }
 }

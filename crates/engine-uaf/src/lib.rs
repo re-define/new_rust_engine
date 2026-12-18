@@ -4,10 +4,11 @@
 
 pub mod program;
 pub use program::{
-    ActiveState, AnimationNotify, AnimationTrait, EvaluationGraph, EvaluationStats, EventId,
-    GraphInputs, InterfaceQuery, NodeSet, NotifyKind, Parameter, ParameterId, PoseTrait,
-    SlotSelection, StateChange, StateChangeKind, TraitRegistry, TraitUpdate, TraitView,
-    UpdateStats,
+    ActiveState, AnimOp, AnimationNotify, AnimationTrait, Channel, ChannelType, EvaluationGraph,
+    EvaluationStats, EventId, GraphInputs, InterfaceQuery, NodeSet, NotifyKind, NotifyOutput,
+    OpBindings, OpSignature, Parameter, ParameterId, PoseTrait, PoseValues, SlotSelection,
+    StateChange, StateChangeKind, SyncInputs, TraitRegistry, TraitUpdate, TraitView, UpdateStats,
+    Value,
 };
 mod history;
 pub use history::{PoseHistory, PoseStage};

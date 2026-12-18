@@ -6,6 +6,8 @@ pub use slot::SlotSelection;
 pub use walk::NodeSet;
 mod machine;
 mod mover;
+mod operation;
+pub use operation::{AnimOp, NotifyOutput, OpBindings, OpSignature, SyncInputs};
 mod parameters;
 use branch::{Branch, Driver};
 pub use machine::{ActiveState, StateChange, StateChangeKind};
@@ -16,6 +18,7 @@ pub use interfaces::{AnimationTrait, InterfaceQuery, TraitView};
 mod registry;
 mod timeline;
 mod update;
+mod values;
 mod vm;
 use crate::{
     AnimState, CompactPose, FootIkTrait, PoseStage, TraitStack, UafEvalContext, UafInstance,
@@ -26,6 +29,7 @@ pub use registry::{PoseTrait, TraitRegistry, TraitUpdate};
 use serde::Deserialize;
 use std::{ops::Range, sync::Arc};
 pub use timeline::{AnimationNotify, NotifyKind};
+pub use values::{Channel, ChannelType, PoseValues, Value};
 pub(crate) use vm::EvaluationVm;
 
 #[derive(Deserialize)]
@@ -60,6 +64,7 @@ struct CompiledMask {
 }
 struct Layer {
     input: usize,
+    additive: bool,
     weight: Weight,
     mask: Mask,
 }
@@ -82,6 +87,7 @@ enum Op {
     Modify(usize, Modifier),
     Traversal(usize),
     Mover(usize),
+    Operation(usize),
     Decorate(usize),
     Blend {
         base: usize,
@@ -109,6 +115,8 @@ pub struct EvaluationGraph {
     branches: Vec<Branch>,
     layout: parameters::Layout,
     actions: mover::Actions,
+    schema: Arc<values::Schema>,
+    operations: Vec<operation::Operation>,
     bindings: Arc<[registry::Binding]>,
     state_size: usize,
     matching: Vec<usize>,

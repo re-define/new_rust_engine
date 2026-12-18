@@ -16,6 +16,8 @@ struct Description {
     subgraphs: BTreeMap<String, link::Template>,
     nodes: Vec<NamedNode>,
     #[serde(default)]
+    channels: BTreeMap<String, values::Spec>,
+    #[serde(default)]
     mover_actions: BTreeMap<String, mover::Spec>,
     #[serde(default)]
     masks: BTreeMap<String, MaskSpec>,
@@ -45,6 +47,8 @@ struct LayerSpec {
     input: String,
     weight: WeightSpec,
     mask: Option<String>,
+    #[serde(default)]
+    additive: bool,
 }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -52,6 +56,12 @@ enum Definition {
     #[serde(skip)]
     Alias {
         input: String,
+    },
+    Operation {
+        name: String,
+        inputs: Vec<String>,
+        #[serde(default)]
+        params: serde_json::Value,
     },
     GraphInput {
         name: String,
@@ -85,6 +95,8 @@ enum Definition {
         rate: f32,
         #[serde(default)]
         timeline: timeline::Timeline,
+        #[serde(default)]
+        tracks: values::Tracks,
     },
     Inertialize {
         input: String,
@@ -121,6 +133,8 @@ enum Definition {
         b: String,
         weight: WeightSpec,
         mask: Option<String>,
+        #[serde(default)]
+        additive: bool,
     },
     BlendStack {
         base: String,
@@ -140,6 +154,9 @@ impl EvaluationGraph {
     ) -> Result<Self> {
         let mut description: Description = serde_json::from_slice(json)?;
         link::expand(&mut description.nodes, &description.subgraphs)?;
+        static NEXT_GRAPH: AtomicU64 = AtomicU64::new(1);
+        let graph_id = NEXT_GRAPH.fetch_add(1, Ordering::Relaxed);
+        let schema = values::Schema::compile(graph_id, description.channels, bones)?;
         let n = description.nodes.len();
         ensure!(n > 0, "empty pose graph");
         let mut handles = HashMap::with_capacity(n);
@@ -195,6 +212,7 @@ impl EvaluationGraph {
         let mut layers = Vec::new();
         let mut sequences = Vec::new();
         let mut layout = parameters::Layout::compile(description.parameters)?;
+        let mut operations = Vec::new();
         let mut branches = Vec::new();
         let mut bindings = Vec::new();
         let mut state_size = 0;
@@ -220,7 +238,11 @@ impl EvaluationGraph {
                         .with_context(|| format!("node {}", node.id))?,
                 );
             }
-            let layer = |input: usize, weight: WeightSpec, mask: Option<String>| -> Result<Layer> {
+            let layer = |input: usize,
+                         weight: WeightSpec,
+                         mask: Option<String>,
+                         additive: bool|
+             -> Result<Layer> {
                 let weight = match weight {
                     WeightSpec::Fixed(w) => Weight::Fixed(w),
                     WeightSpec::Bound(s) => Weight::Bound(s),
@@ -240,6 +262,7 @@ impl EvaluationGraph {
                 };
                 Ok(Layer {
                     input,
+                    additive,
                     weight: if mask.is_none() {
                         Weight::Fixed(0.)
                     } else {
@@ -250,6 +273,23 @@ impl EvaluationGraph {
             };
             use Definition::*;
             let op = match node.op {
+                Operation {
+                    name,
+                    inputs,
+                    params,
+                } => {
+                    let inputs = inputs
+                        .iter()
+                        .map(|input| child(input))
+                        .collect::<Result<Vec<_>>>()?;
+                    operations.push(
+                        registry
+                            .operations
+                            .compile(&name, params, inputs, bones, &schema)
+                            .with_context(|| format!("operation on {}", node.id))?,
+                    );
+                    Op::Operation(operations.len() - 1)
+                }
                 Alias { input } => Op::Decorate(child(&input)?),
                 GraphInput { .. } | Subgraph { .. } => {
                     anyhow::bail!("unresolved graph input on {}", node.id)
@@ -305,6 +345,7 @@ impl EvaluationGraph {
                     clip,
                     rate,
                     timeline,
+                    tracks,
                 } => {
                     let (range, _) = clips
                         .iter()
@@ -317,6 +358,7 @@ impl EvaluationGraph {
                         len: range.len(),
                         rate,
                         timeline,
+                        tracks: values::Track::compile(tracks, &schema)?,
                         knots: Vec::new(),
                     });
                     Op::Sequence(clock)
@@ -375,11 +417,21 @@ impl EvaluationGraph {
                     ensure!(!node.traits.is_empty(), "empty trait stack on {}", node.id);
                     Op::Decorate(child(&input)?)
                 }
-                Blend { a, b, weight, mask } => {
+                Blend {
+                    a,
+                    b,
+                    weight,
+                    mask,
+                    additive,
+                } => {
                     let base = child(&a)?;
-                    let input = if a == b { base } else { child(&b)? };
-                    let item = layer(input, weight, mask)?;
-                    if base == input {
+                    let input = if a == b && !additive {
+                        base
+                    } else {
+                        child(&b)?
+                    };
+                    let item = layer(input, weight, mask, additive)?;
+                    if base == input && !additive {
                         Op::Decorate(base)
                     } else {
                         layers.push(item);
@@ -397,7 +449,7 @@ impl EvaluationGraph {
                     ensure!(!items.is_empty(), "invalid blend stack size");
                     let start = layers.len();
                     for l in items {
-                        layers.push(layer(child(&l.input)?, l.weight, l.mask)?);
+                        layers.push(layer(child(&l.input)?, l.weight, l.mask, l.additive)?);
                     }
                     Op::Blend {
                         base: child(&base)?,
@@ -442,9 +494,10 @@ impl EvaluationGraph {
             }
         }
         let groups = timeline::compile(&mut sequences)?;
-        static NEXT_GRAPH: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
-            id: NEXT_GRAPH.fetch_add(1, Ordering::Relaxed),
+            id: graph_id,
+            schema,
+            operations,
             nodes,
             root,
             order,

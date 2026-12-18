@@ -1,6 +1,7 @@
 mod interfaces;
 mod link;
 mod machine;
+mod values;
 use super::*;
 use crate::test_motion::bank;
 use crate::{MotionBank, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, evaluate_pose_jobs};
