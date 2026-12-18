@@ -1,4 +1,5 @@
 mod animation;
+pub use animation::PosePublicationStats;
 mod frame;
 mod graph;
 mod inspection;
@@ -168,9 +169,7 @@ struct AnimationScratch {
     movement: Vec<MovementResult>,
     warps: Vec<WarpTarget>,
     children: Vec<EntityId>,
-    current: SkinSlices,
-    previous: SkinSlices,
-    palette_capacity: usize,
+    publication: animation::PosePublication,
     rigs: HashMap<AssetId, RigBinding>,
     revision: u64,
 }
@@ -631,6 +630,9 @@ impl EngineRuntime {
                     uaf: poses(id)?,
                 })
             })
+    }
+    pub fn pose_publication(&self) -> PosePublicationStats {
+        self.animation.publication.stats
     }
     pub fn agent_counts(&self) -> crate::AgentCounts {
         self.agents.counts

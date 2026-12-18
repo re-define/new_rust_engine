@@ -103,8 +103,8 @@ impl EngineRuntime {
             (camera.world_pos, camera.target) = controls.view;
         }
         let (foliage_skin_base, prev_foliage_skin_base) = frame.foliage;
-        let entity_skin_slices = &self.animation.current;
-        let entity_prev_skin_slices = &self.animation.previous;
+        let entity_skin_slices = &self.animation.publication.current;
+        let entity_prev_skin_slices = &self.animation.publication.previous;
         let skin_matrices = std::mem::take(&mut frame.skins);
         let cur_vp_unjittered = camera.proj_matrix_unjittered() * camera.view_matrix();
         let prev_vp = if frame.ctx.time.resets_history() {

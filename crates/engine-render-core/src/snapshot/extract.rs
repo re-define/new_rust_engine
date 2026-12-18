@@ -117,9 +117,13 @@ impl ExtractionCache {
     pub fn invalidate_motion(&mut self, id: EntityId) {
         self.previous_models.remove(&id);
     }
-    pub fn begin_frame(&mut self, buffers: SnapshotBuffers, skin_capacity: usize) -> Vec<Mat4> {
+    /// Only retired snapshots can return populated storage. The producer must
+    /// validate the source frame and its own layout before retaining any rows.
+    pub fn resume_frame(&mut self, mut buffers: SnapshotBuffers) -> (Option<u64>, Vec<Mat4>) {
+        let skin = std::mem::take(&mut buffers.skin);
+        let frame = buffers.skin_frame.take();
         self.spare = buffers;
-        reuse_vec(std::mem::take(&mut self.spare.skin), skin_capacity)
+        (frame, skin)
     }
 }
 

@@ -616,8 +616,9 @@ fn cached_blocks_rebase_and_invalidate_on_transform_asset_and_slot_reuse() {
         );
         let result = (first.entity(), *first.transform(), *first.bounds());
         let ptr = frame.scene.skin_matrices.as_ptr();
-        let skin = cache.begin_frame(frame.into_buffers(), 1);
-        assert!(skin.is_empty());
+        let (source, skin) = cache.resume_frame(frame.into_buffers());
+        assert_eq!(source, Some(1));
+        assert_eq!(skin, [Mat4::IDENTITY]);
         assert_eq!(ptr, skin.as_ptr());
         result
     };

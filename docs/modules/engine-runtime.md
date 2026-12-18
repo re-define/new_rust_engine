@@ -35,13 +35,13 @@
 
 ### 动画怎样接回物理和显示
 
-[EvaluateAnimation](../../crates/engine-runtime/src/runtime/animation.rs#L160) 让 [动画图](engine-uaf.md) 消费移动、受击和轨迹，收集通知。`PhysicalPose` 发布姿态、蒙皮切片与骨骼碰撞目标。`BoneQueries` 再用 [增量同步](../../crates/engine-runtime/src/runtime/physics.rs#L195) 更新查询视图。这样不必为了每批新目标重建整个查询世界。
+[EvaluateAnimation](../../crates/engine-runtime/src/runtime/animation.rs) 让 [动画图](engine-uaf.md) 消费移动、受击和轨迹，收集通知。`PhysicalPose` 发布姿态、蒙皮切片与骨骼碰撞目标。`BoneQueries` 再用 [增量同步](../../crates/engine-runtime/src/runtime/physics.rs#L195) 更新查询视图。这样不必为了每批新目标重建整个查询世界。
 
 [PhysicsSimulation](../../crates/engine-runtime/src/runtime/physics.rs#L262) 将输入交给独立求解线程。通常可以继续处理骨骼挂点、`LateTransform` 和脏实体迁移。调试单步会等这次求解完成并发布新结果，重生等玩法反应仍在下一个输入边界处理。挂点如果读取握把所在的骨头，应在姿态发布后处理。挂点带来的区块迁移则由随后的 `Migration` 统一收尾。
 
 ### 哪些改动能出现在本帧
 
-`RenderExtraction` 是快照封装前的场景阶段。[ExtractSnapshot](../../crates/engine-runtime/src/runtime/frame.rs#L96) 复制相机，给渲染视图设置内部尺寸和抖动。跟随模式还可换成场景刚算出的镜头。上一帧未抖动矩阵按相机原点差校正，发生历史重置时改用当前矩阵。当前和上一份显示骨骼切片随快照一起交出。
+`RenderExtraction` 是快照封装前的场景阶段。[ExtractSnapshot](../../crates/engine-runtime/src/runtime/frame.rs#L96) 复制相机，给渲染视图设置内部尺寸和抖动。跟随模式还可换成场景刚算出的镜头。上一帧未抖动矩阵按相机原点差校正，发生历史重置时改用当前矩阵。当前和上一份显示骨骼切片随快照一起交出。休眠角色保留上次显示的骨骼切片。渲染线程归还缓冲后，[姿态发布缓存](../../crates/engine-runtime/src/runtime/animation/publication.rs)根据来源帧和布局判断哪些姿态需要补回。详见[活跃、求值与发布](../uaf.md#活跃求值发布是三件事)。
 
 `EndFrame` 运行时快照已经封装。此处修改 World 只能影响后续提取。若跟拍画面隔帧跳动，先比对 [镜头控制权](../../crates/engine-runtime/src/camera.rs#L203)、角色显示姿态与 `FrameOutcome.rendered_view`。用早期流送相机去核对晚期镜头，容易误判为移动计算错误。
 

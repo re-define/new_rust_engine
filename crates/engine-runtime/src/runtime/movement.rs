@@ -24,8 +24,6 @@ impl EngineRuntime {
         // Movement, AI and pose evaluation share the input frame but use separate activation bands.
         anim.inputs.clear();
         anim.warps.clear();
-        anim.previous.clear();
-        anim.current.clear();
         let projected_scale = camera.height as f32 / (0.5 * camera.fov_y_rad).tan();
         let queries = self
             .world

@@ -149,6 +149,7 @@ pub(super) fn run_benchmark(
     let t0 = Instant::now();
     let mut stages = [const { Vec::new() }; 9];
     let mut poses = 0u64;
+    let mut publication = [0u64; 3];
     let mut agents = [0usize; 11];
     let mut pages = [0_usize; 4];
     let (mut peak_rows, mut staged, mut peak_reads, mut building_frames) = (0u32, 0u64, 0u32, 0u32);
@@ -503,6 +504,14 @@ pub(super) fn run_benchmark(
         sum_gt += out.gt_ms as f64;
         sum_contacts += out.contacts_this_frame as u64;
         poses += engine.evaluated_poses as u64;
+        let published = engine.pose_publication();
+        for (total, value) in
+            publication
+                .iter_mut()
+                .zip([published.written, published.restored, published.reused])
+        {
+            *total += value as u64;
+        }
         reused += engine.extraction_cache.reused_items as u64;
         let a = engine.agent_counts();
         for (sum, v) in agents.iter_mut().zip([
@@ -651,6 +660,10 @@ pub(super) fn run_benchmark(
     println!(
         "UAF             : {:.1} graph evaluations/frame | {animation_events} notifies",
         poses as f64 / n
+    );
+    println!(
+        "UAF publication : written/restored/reused per frame {:.1?}",
+        publication.map(|count| count as f64 / n)
     );
     print!("NDAG queue peaks [main,retest]");
     for (label, pair) in [

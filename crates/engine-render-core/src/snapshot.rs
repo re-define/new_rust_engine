@@ -493,6 +493,7 @@ pub fn foliage_wind_variant(world_pos: DVec3) -> usize {
 pub struct SnapshotBuffers {
     items: RenderColumns,
     skin: Vec<Mat4>,
+    skin_frame: Option<u64>,
     batches: Vec<RenderBatch>,
     lights: Vec<GpuLight>,
     secondary_lights: Vec<GpuLight>,
@@ -507,6 +508,7 @@ impl RenderSnapshot {
         SnapshotBuffers {
             items: self.scene.transient,
             skin: self.scene.skin_matrices,
+            skin_frame: Some(self.time.frame_id),
             batches: self.scene.batches,
             lights: self.scene.lights,
             secondary_lights: self.scene.secondary_lights,

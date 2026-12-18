@@ -1,4 +1,7 @@
 use super::*;
+mod publication;
+pub(super) use publication::PosePublication;
+pub use publication::PosePublicationStats;
 
 impl EngineRuntime {
     pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
@@ -21,6 +24,7 @@ impl EngineRuntime {
         }
 
         anim.selection.clear();
+        let mut resize = false;
         for input in &anim.inputs {
             let skeleton = input.skeleton;
             anim.selection.push(self.agent_ids[input.index]);
@@ -46,8 +50,12 @@ impl EngineRuntime {
                     },
                 );
             }
+            if let Some(rig) = anim.rigs.get(&skeleton) {
+                resize |= anim
+                    .publication
+                    .size_changed(input.index, rig.skeleton.joint_names.len());
+            }
         }
-        let palette_size = anim.palette_capacity;
         // Keep both foliage palettes at fixed offsets before character data.
         // Keep the actual wind pose, including the previous wind strength.
         let has_wind = self.world.has_foliage_entities()
@@ -59,20 +67,27 @@ impl EngineRuntime {
             evaluate_foliage_wind_palettes(frame.ctx.time.game_end_s as f32, camera.wind_strength)
         });
         let foliage_size = foliage.as_ref().map_or(0, |m| m.len() * 2);
-        let mut skin_matrices = self.extraction_cache.begin_frame(
-            self.render_thread.take_buffers(),
-            palette_size + foliage_size,
-        );
+        let recycled = self
+            .extraction_cache
+            .resume_frame(self.render_thread.take_buffers());
+        let mut skin_matrices = anim.prepare_palettes(
+            &self.world,
+            &self.agent_ids,
+            frame.ctx.time.frame_id,
+            foliage_size,
+            resize,
+            recycled,
+        )?;
         let (foliage_skin_base, prev_foliage_skin_base) = if let Some(curr) = foliage {
             let curr_len = curr.len() as u32;
-            skin_matrices.extend_from_slice(&curr);
+            skin_matrices[..curr.len()].copy_from_slice(&curr);
             let previous =
                 if !frame.ctx.time.resets_history() && self.last_foliage_pose.len() == curr.len() {
                     &self.last_foliage_pose
                 } else {
                     &curr
                 };
-            skin_matrices.extend_from_slice(previous);
+            skin_matrices[curr.len()..foliage_size].copy_from_slice(previous);
             self.last_foliage_pose = curr;
             (Some(0), Some(curr_len))
         } else {
@@ -81,14 +96,17 @@ impl EngineRuntime {
         };
 
         // Copy the last displayed palettes directly into the immutable frame before
-        // workers overwrite the actors' persistent palettes. Dormant actors need only one copy.
-        let entity_prev_skin_slices = &mut anim.previous;
+        // workers overwrite the actors' persistent palettes. Sleepers alias the resident slice.
+        let entity_prev_skin_slices = &mut anim.publication.previous;
         let mut jobs = Vec::with_capacity(anim.inputs.len());
         let selected = self.world.select_mut::<UafInstance>(&anim.selection)?;
         for (input, instance) in anim.inputs.iter().zip(selected) {
             let Some(uaf) = instance else { continue };
             let entity = self.agent_ids[input.index];
             let Some(rig) = anim.rigs.get(&input.skeleton) else {
+                if let Some(&slice) = anim.publication.current.get(&entity) {
+                    entity_prev_skin_slices.insert(entity, slice);
+                }
                 continue;
             };
             let mut reset = input.reset;
@@ -129,6 +147,12 @@ impl EngineRuntime {
                     .unwrap_or(&uaf.palette);
                 skin_matrices.extend_from_slice(previous);
                 entity_prev_skin_slices.insert(entity, slice);
+            } else if frame.ctx.time.resets_history() {
+                if let Some(&slice) = anim.publication.current.get(&entity) {
+                    entity_prev_skin_slices.insert(entity, slice);
+                }
+            } else {
+                entity_prev_skin_slices.remove(&entity);
             }
             let stack = self
                 .locomotion_sets
@@ -175,7 +199,6 @@ impl EngineRuntime {
         events.frame_id = frame.ctx.time.frame_id;
         std::mem::swap(&mut events.entries, &mut anim.events);
         frame.foliage = (foliage_skin_base, prev_foliage_skin_base);
-        anim.palette_capacity = skin_matrices.len() - foliage_size;
         frame.skins = skin_matrices;
         Ok(())
     }
@@ -183,26 +206,19 @@ impl EngineRuntime {
         let anim = &mut self.animation;
         let phys_in = &mut frame.physics;
         let skin_matrices = &mut frame.skins;
-        let entity_prev_skin_slices = &mut anim.previous;
-        let entity_skin_slices = &mut anim.current;
-        let before = skin_matrices.len();
         {
             let mut poses = self.world.column_reader::<UafInstance>();
-            let mut inputs = anim.inputs.iter().peekable();
-            for (index, &entity) in self.agent_ids.iter().enumerate() {
-                let current = inputs.next_if(|a| a.index == index);
-                let dormant = current.is_none();
-                let Some(uaf) = poses(entity) else {
-                    continue;
-                };
+            for input in &anim.inputs {
+                let entity = self.agent_ids[input.index];
+                let Some(uaf) = poses(entity) else { continue };
                 if uaf.palette.is_empty() {
                     continue;
                 }
-                let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
-                skin_matrices.extend_from_slice(&uaf.palette);
+                let palette =
+                    anim.publication
+                        .copy_current(input.index, &uaf.palette, skin_matrices);
                 if let Some(state) = anim.physical.get_mut(&entity) {
-                    let palette = &mut skin_matrices[slice.0 as usize..];
-                    if let Some(rig) = current.and_then(|input| anim.rigs.get(&input.skeleton)) {
+                    if let Some(rig) = anim.rigs.get(&input.skeleton) {
                         state.apply(
                             &self.world,
                             &rig.skeleton,
@@ -211,22 +227,16 @@ impl EngineRuntime {
                             crate::physical::PoseConstraints {
                                 rig: rig.binding.full_body.as_ref(),
                                 contacts: &uaf.contacts,
-                                reset: current.is_some_and(|a| a.reset),
+                                reset: input.reset,
                             },
                         );
                     } else if state.previous.len() == palette.len() {
                         palette.copy_from_slice(&state.previous);
                     }
                 }
-                entity_skin_slices.insert(entity, slice);
-                // Dormant poses did not change. A first evaluation or a changed
-                // skeleton, however, has no compatible history for any of its parts.
-                if dormant || frame.ctx.time.resets_history() {
-                    entity_prev_skin_slices.insert(entity, slice);
-                }
             }
         }
-        anim.palette_capacity += skin_matrices.len() - before;
+        let entity_skin_slices = &anim.publication.current;
         if !anim.physical.is_empty() {
             // Only physical overrides can differ from the already recorded post-IK pose.
             for input in &anim.inputs {
@@ -249,10 +259,11 @@ impl EngineRuntime {
                 }
             }
         }
+        anim.publication.finish(&self.world);
         Ok(())
     }
     pub(super) fn attach_sockets(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let entity_skin_slices = &self.animation.current;
+        let entity_skin_slices = &self.animation.publication.current;
         let skin_matrices = &frame.skins;
         let mut socket_updates = Vec::new();
         for (child, att) in self
