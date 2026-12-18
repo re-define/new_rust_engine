@@ -279,6 +279,16 @@ impl EvaluationVm {
                         continue;
                     };
                     let nested = self.nested.get_or_insert_with(Default::default);
+                    // A replacement changes the whole result, even when the
+                    // incoming action only touches one bone. Construct its
+                    // masked target against the original base, not its source.
+                    if layers
+                        .entries
+                        .iter()
+                        .any(|p| p.id.stack == slot && p.replacement.is_some())
+                    {
+                        pose_slot(&mut self.stack, depth + 1, bones).copy_from(&inst.current_pose);
+                    }
                     for entry in &mut layers.entries {
                         if entry.id.stack != slot || entry.weight <= 0. {
                             continue;
@@ -292,14 +302,30 @@ impl EvaluationVm {
                         stats.blend_depth = stats.blend_depth.max(depth + 1 + sub.blend_depth);
                         let target = pose_slot(&mut self.stack, depth, bones);
                         target.copy_from(&entry.instance.current_pose);
+                        let (mask, additive) = if entry.replacement.is_some() {
+                            let (dst, base) = self.stack.split_at_mut(depth + 1);
+                            combine(
+                                graph,
+                                ctx.bank,
+                                &base[0],
+                                &mut dst[depth],
+                                1.,
+                                spec.mask,
+                                spec.additive,
+                            );
+                            (Mask::FullBody, false)
+                        } else {
+                            (spec.mask, spec.additive)
+                        };
+                        let target = &mut self.stack[depth];
                         combine(
                             graph,
                             ctx.bank,
                             &inst.current_pose,
                             target,
                             entry.weight,
-                            spec.mask,
-                            spec.additive,
+                            mask,
+                            additive,
                         );
                         std::mem::swap(&mut inst.current_pose, target);
                     }

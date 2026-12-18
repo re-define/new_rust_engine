@@ -86,6 +86,7 @@ pub struct LayerView<'a> {
     pub id: LayerId,
     pub name: &'a str,
     pub phase: LayerPhase,
+    pub suspended: bool,
     pub weight: f32,
     pub graph: &'a EvaluationGraph,
     pub instance: &'a UafInstance,
@@ -97,7 +98,10 @@ pub(super) struct Playing {
     pub action: usize,
     pub instance: Box<UafInstance>,
     pub phase: LayerPhase,
+    pub suspended: bool,
     pub weight: f32,
+    pub replacement: Option<f32>,
+    retire: bool,
     stop: bool,
     elapsed: f32,
     from: f32,
@@ -107,6 +111,15 @@ pub(super) struct Playing {
 pub(super) struct State {
     serial: u64,
     pub entries: Vec<Playing>,
+    transitions: Vec<Transition>,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+enum Transition {
+    #[default]
+    Open,
+    Freeze,
+    Retire,
 }
 
 impl EvaluationGraph {
@@ -131,6 +144,32 @@ impl EvaluationGraph {
         actor: &mut UafInstance,
         stack: &str,
         action: &str,
+    ) -> Result<LayerId> {
+        self.enqueue(actor, stack, action, None)
+    }
+
+    /// Crossfade from the whole live stack into a new action over its base.
+    /// The newest target may itself be replaced, even during its first fade.
+    pub fn transition_to(
+        &self,
+        actor: &mut UafInstance,
+        stack: &str,
+        action: &str,
+        duration_s: f32,
+    ) -> Result<LayerId> {
+        ensure!(
+            duration_s.is_finite() && duration_s >= 0.,
+            "invalid transition duration"
+        );
+        self.enqueue(actor, stack, action, Some(duration_s))
+    }
+
+    fn enqueue(
+        &self,
+        actor: &mut UafInstance,
+        stack: &str,
+        action: &str,
+        replacement: Option<f32>,
     ) -> Result<LayerId> {
         let (slot, def) = self
             .stacks
@@ -171,6 +210,9 @@ impl EvaluationGraph {
             instance: child,
             phase: LayerPhase::Queued,
             weight: 0.,
+            suspended: false,
+            replacement,
+            retire: false,
             stop: false,
             elapsed: 0.,
             from: 0.,
@@ -191,6 +233,7 @@ impl EvaluationGraph {
                     id: p.id,
                     name: &a.name,
                     phase: p.phase,
+                    suspended: p.suspended,
                     weight: p.weight,
                     graph: &a.graph,
                     instance: &p.instance,
@@ -268,11 +311,12 @@ impl Playing {
         }
         match self.phase {
             LayerPhase::Entering => {
-                if self.elapsed >= spec.fade_in {
+                let duration = self.replacement.unwrap_or(spec.fade_in);
+                if self.elapsed >= duration {
                     self.phase = LayerPhase::Playing;
                     self.weight = 1.;
                 } else {
-                    self.weight = self.elapsed / spec.fade_in;
+                    self.weight = self.elapsed / duration;
                 }
             }
             LayerPhase::Leaving => {
@@ -298,21 +342,50 @@ impl State {
         history: &mut crate::PoseHistory,
     ) -> bool {
         let mut refresh = false;
+        // Visit newest first. A transition owns all older contributions in
+        // the same stack, but never later overlays or a different stack.
+        self.transitions.clear();
+        self.transitions
+            .resize(graph.stacks.len(), Transition::Open);
+        for p in self.entries.iter_mut().rev() {
+            let slot = p.id.stack;
+            if p.id.graph != graph.id || !active.contains(graph.stacks[slot].node) {
+                p.retire = true;
+                continue;
+            }
+            let transition = &mut self.transitions[slot];
+            match transition {
+                Transition::Retire => p.retire = true,
+                Transition::Freeze => {
+                    // An action that never became relevant must not fire notifies.
+                    p.retire = p.phase == LayerPhase::Queued;
+                    p.suspended = true;
+                }
+                Transition::Open => {
+                    p.suspended = false;
+                    let spec = &graph.stacks[slot].actions[p.action];
+                    let previous = p.phase;
+                    p.retire = !p.advance(spec, ctx.dt);
+                    refresh |= previous != LayerPhase::Playing || p.phase != LayerPhase::Playing;
+                    if !p.retire && p.replacement.is_some() {
+                        *transition = if p.phase == LayerPhase::Playing {
+                            p.replacement = None;
+                            Transition::Retire
+                        } else {
+                            Transition::Freeze
+                        };
+                    }
+                }
+            }
+        }
         self.entries.retain_mut(|p| {
+            if p.retire {
+                p.release(parent);
+                refresh = true;
+                return false;
+            }
             let id = p.id;
-            if id.graph != graph.id || !active.contains(graph.stacks[id.stack].node) {
-                p.release(parent);
-                refresh = true;
-                return false;
-            }
             let spec = &graph.stacks[id.stack].actions[p.action];
-            let previous = p.phase;
-            if !p.advance(spec, ctx.dt) {
-                p.release(parent);
-                refresh = true;
-                return false;
-            }
-            refresh |= previous != LayerPhase::Playing || p.phase != LayerPhase::Playing;
             let child = &mut p.instance;
             // The root collects display history. Borrow it for established
             // readers without copying complete skeleton frames into each layer.

@@ -153,3 +153,142 @@ fn invalid_owned_players_and_channels_fail_during_linking() {
         );
     }
 }
+
+fn interruption_graph() -> serde_json::Value {
+    use serde_json::json;
+    let mut value: serde_json::Value = serde_json::from_slice(LAYERS).unwrap();
+    value["masks"]["left"] = json!({"bones":{"wrist_l":1.}});
+    value["nodes"][1]["actions"]["reach"] = json!({
+        "mask":"left","blend_out_s":0.2,
+        "graph":{"root":"reach","nodes":[{"id":"reach","op":"sequence","clip":"run_43",
+                   "tracks":{"grip":[[0.0,0.2]]}}]}
+    });
+    value["nodes"][1]["actions"]["brace"] = json!({
+        "mask":"arms","blend_out_s":0.2,
+        "graph":{"root":"brace","nodes":[{"id":"brace","op":"sequence","clip":"walk_41",
+                    "tracks":{"grip":[[0.0,1.0]]}}]}
+    });
+    value
+}
+
+#[test]
+fn replacing_a_partial_fade_preserves_the_live_composite_then_reclaims_all_sources() {
+    let mut bank = bank();
+    bank.set_evaluation_graph(interruption_graph().to_string().as_bytes())
+        .unwrap();
+    let graph = bank.graph.evaluation();
+    let grip = graph.channel::<f32>("grip").unwrap();
+    let stack = TraitStack::default();
+    let mut a = actor(&bank, 4);
+    let mut base = a.clone();
+    let mut ctx = context(&bank);
+    ctx.dt = 0.;
+    let lift = graph.push_layer(&mut a, "body", "lift").unwrap();
+    stack.tick(&ctx, &mut a);
+    stack.tick(&ctx, &mut base);
+    assert!(
+        graph
+            .transition_to(&mut a, "body", "reach", f32::NAN)
+            .is_err()
+    );
+    let reach = graph.transition_to(&mut a, "body", "reach", 0.4).unwrap();
+    stack.tick(&ctx, &mut a);
+    ctx.dt = 0.2;
+    stack.tick(&ctx, &mut a);
+    stack.tick(&ctx, &mut base);
+    assert_eq!(grip.get(&a.current_pose), Some(0.5));
+    let last = a.current_pose.clone();
+    let age = graph
+        .layers(&a)
+        .next()
+        .unwrap()
+        .instance
+        .sequence_frame(0)
+        .unwrap();
+    let brace = graph.transition_to(&mut a, "body", "brace", 0.4).unwrap();
+    ctx.dt = 0.;
+    stack.tick(&ctx, &mut a);
+    assert_eq!(grip.get(&a.current_pose), Some(0.5));
+    assert!(
+        last.rotations
+            .iter()
+            .zip(&a.current_pose.rotations)
+            .all(|(a, b)| a.abs_diff_eq(*b, 1e-6))
+    );
+    ctx.dt = 0.2;
+    stack.tick(&ctx, &mut a);
+    stack.tick(&ctx, &mut base);
+    assert_eq!(grip.get(&a.current_pose), Some(0.75));
+    let id_weights = graph
+        .layers(&a)
+        .map(|p| (p.id, p.weight, p.suspended))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        id_weights,
+        [(lift, 1., true), (reach, 0.5, true), (brace, 0.5, false)]
+    );
+    assert!(
+        graph
+            .layers(&a)
+            .next()
+            .unwrap()
+            .instance
+            .sequence_frame(0)
+            .unwrap()
+            > age
+    );
+    let mut replay = a.clone();
+    stack.tick(&ctx, &mut a);
+    stack.tick(&ctx, &mut base);
+    stack.tick(&ctx, &mut replay);
+    assert_eq!(a.current_pose.rotations, replay.current_pose.rotations);
+    assert_eq!(
+        a.current_pose.rotations[12],
+        base.current_pose.rotations[12]
+    );
+    assert_eq!(grip.get(&a.current_pose), Some(1.));
+    assert_eq!(graph.layers(&a).map(|p| p.id).collect::<Vec<_>>(), [brace]);
+    assert_eq!(a.notifies().len(), 1);
+    assert_eq!(
+        (a.notifies()[0].layer, a.notifies()[0].kind),
+        (Some(lift), NotifyKind::End)
+    );
+    assert_eq!(a.last_evaluation.samples, 2);
+    assert!(!graph.stop_layer(&mut a, reach));
+}
+
+#[test]
+fn cancel_and_snap_do_not_start_discarded_requests_or_leave_paused_sources() {
+    let mut bank = bank();
+    bank.set_evaluation_graph(interruption_graph().to_string().as_bytes())
+        .unwrap();
+    let graph = bank.graph.evaluation();
+    let stack = TraitStack::default();
+    let mut a = actor(&bank, 6);
+    let mut ctx = context(&bank);
+    ctx.dt = 0.1;
+    let first = graph.push_layer(&mut a, "body", "brace").unwrap();
+    stack.tick(&ctx, &mut a);
+    let never = graph.transition_to(&mut a, "body", "lift", 0.1).unwrap();
+    let second = graph.transition_to(&mut a, "body", "reach", 0.2).unwrap();
+    stack.tick(&ctx, &mut a);
+    assert!(a.notifies().is_empty());
+    assert!(!graph.stop_layer(&mut a, never));
+    stack.tick(&ctx, &mut a);
+    assert!(graph.stop_layer(&mut a, second));
+    stack.tick(&ctx, &mut a);
+    assert_eq!(graph.layers(&a).last().unwrap().weight, 0.25);
+    stack.tick(&ctx, &mut a);
+    assert_eq!(
+        graph
+            .layers(&a)
+            .map(|p| (p.id, p.suspended))
+            .collect::<Vec<_>>(),
+        [(first, false)]
+    );
+    let id = graph.transition_to(&mut a, "body", "lift", 0.).unwrap();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(graph.layers(&a).map(|p| p.id).collect::<Vec<_>>(), [id]);
+    assert_eq!(a.notifies().len(), 1);
+    assert_eq!(a.notifies()[0].layer, Some(id));
+}
