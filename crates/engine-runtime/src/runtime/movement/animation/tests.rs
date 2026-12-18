@@ -134,18 +134,19 @@ impl<'a> Run<'a> {
             fixed_targets: None,
         };
         let stack = TraitStack::default();
+        let mut fixed = FixedJob {
+            actor: &mut self.actor,
+            rig: None,
+            stack: &stack,
+            mount: Quat::IDENTITY,
+            targets: &[],
+        };
         let job = ControllerJob {
             mover: &mut self.mover,
             behavior: &mut self.script,
             output: &mut output,
             motion_bank: Some(self.bank),
-            fixed: Some(FixedJob {
-                actor: &mut self.actor,
-                rig: None,
-                stack: &stack,
-                mount: Quat::IDENTITY,
-                targets: &[],
-            }),
+            fixed: Some(&mut fixed),
         };
         let mut jobs = [job];
         NpcMoverSystem::run(&self.pool, &mut jobs, self.world.view(), time, None);

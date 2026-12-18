@@ -122,3 +122,88 @@ fn afterlight_delivery_motion() -> Result<()> {
     assert!(high > 0.07 && high < 0.14 && low > -0.008 && max_dy < 0.045);
     Ok(())
 }
+
+/// Exercise both ECS selection paths in the same live scene. A missing or
+/// duplicated fixed-step evaluation cannot hide in a whole-frame counter.
+#[test]
+#[ignore = "requires Vulkan and Afterlight assets"]
+fn afterlight_mixed_graph_clocks_count_actual_work() -> Result<()> {
+    use engine_uaf::{GraphDrive, UafInstance};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scene = packages::catalog()?.open(root.join("scenes/afterlight"))?;
+    let run = packages::StudioRun {
+        size: [448, 252],
+        npcs: 48,
+        ..Default::default()
+    };
+    let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
+    engine.synchronous_streaming = true;
+    let [lead, other] = [0, 2].map(|i| engine.agent_ids()[i]);
+    let start = engine.agent(lead).unwrap().mover.state.position;
+    let view = (start + DVec3::new(0.45, 1.43, 5.), start + DVec3::Y * 0.74);
+    crate::camera::prime_view(&mut engine.world, scene.camera(), view, run.size)?;
+    let mut advance =
+        |engine: &mut engine_runtime::EngineRuntime, input: FrameInput| -> Result<_> {
+            let before: u64 = engine.npcs().map(|a| a.uaf.last_evaluation.revision).sum();
+            let cel = sky.publish_daylight(&mut engine.world, engine.hour_override, false, input);
+            let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
+            let out = engine.step_frame(camera, input, false, None, cel.phase)?;
+            let after: u64 = engine.npcs().map(|a| a.uaf.last_evaluation.revision).sum();
+            assert_eq!(after - before, engine.evaluated_poses as u64);
+            Ok(out.time.steps)
+        };
+    for _ in 0..8 {
+        advance(&mut engine, FrameInput::WARMUP)?;
+    }
+    advance(&mut engine, FrameInput::BENCHMARK)?;
+    // Change authority while the scene is running. The two fixed actors
+    // are separated by an ordinary controller in registration order.
+    for id in [lead, other] {
+        engine
+            .world
+            .component_mut::<UafInstance>(id)
+            .unwrap()
+            .enable_simulation(GraphDrive::FollowMover);
+    }
+    for input in [
+        FrameInput::offline(30)?,
+        FrameInput::offline(120)?,
+        FrameInput::offline(120)?,
+        FrameInput::offline(10)?,
+        FrameInput::interactive(0.1, 0.),
+        FrameInput::SINGLE_STEP,
+    ] {
+        let plan = advance(&mut engine, input)?;
+        for id in [lead, other] {
+            let agent = engine.agent(id).unwrap();
+            let graph = agent.uaf.simulation().unwrap();
+            assert_eq!(graph.steps_this_frame(), plan.count as usize);
+            assert_eq!(graph.latest().unwrap().step_id, plan.last_step);
+            assert_eq!(agent.mover.last_step_id(), Some(plan.last_step));
+            assert!(agent.uaf.palette.iter().all(|p| p.is_finite()));
+        }
+        assert!(
+            engine
+                .agent(engine.agent_ids()[1])
+                .unwrap()
+                .uaf
+                .simulation()
+                .is_none()
+        );
+    }
+    for id in [lead, other] {
+        engine
+            .world
+            .component_mut::<UafInstance>(id)
+            .unwrap()
+            .disable_simulation();
+    }
+    let revision = engine.agent(lead).unwrap().uaf.last_evaluation.revision;
+    advance(&mut engine, FrameInput::offline(10)?)?;
+    assert_eq!(
+        engine.agent(lead).unwrap().uaf.last_evaluation.revision,
+        revision + 1
+    );
+    Ok(())
+}

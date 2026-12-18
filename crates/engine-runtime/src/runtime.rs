@@ -237,7 +237,7 @@ struct ControllerJob<'a> {
     behavior: &'a mut dyn AgentBehavior,
     output: &'a mut MovementResult,
     motion_bank: Option<&'a engine_uaf::MotionBank>,
-    fixed: Option<movement::FixedJob<'a>>,
+    fixed: Option<&'a mut movement::FixedJob<'a>>,
 }
 
 struct MovementResult {

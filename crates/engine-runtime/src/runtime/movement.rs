@@ -3,7 +3,22 @@ mod animation;
 pub use animation::AgentGraphStep;
 pub(super) use animation::{Driver, FixedJob};
 
-impl ControllerJob<'_> {
+impl<'a> ControllerJob<'a> {
+    fn new(
+        mover: &'a mut MoverComponent,
+        controller: &'a mut AgentController,
+        bank: Option<&'a MotionBank>,
+        output: &'a mut MovementResult,
+    ) -> Self {
+        Self {
+            mover,
+            behavior: controller.behavior.as_mut(),
+            motion_bank: bank,
+            output,
+            fixed: None,
+        }
+    }
+
     pub(super) fn run(
         &mut self,
         query: QueryView<'_>,
@@ -63,7 +78,7 @@ impl ControllerJob<'_> {
         }
         let mut graph = self
             .fixed
-            .as_mut()
+            .as_deref_mut()
             .zip(self.motion_bank)
             .map(|(fixed, bank)| Driver {
                 job: fixed,
@@ -168,6 +183,7 @@ impl EngineRuntime {
         let feedback = self.world.resource::<PhysicsFeedback>().unwrap();
         let feedback_steps = feedback.stamp().map_or(0, |s| s.steps.count);
         let mut active_npc_count = 0_u32;
+        let mut fixed_count = 0;
         anim.movement.clear();
         anim.selection.clear();
         {
@@ -202,6 +218,7 @@ impl EngineRuntime {
                     .or_else(|| self.shared_skeleton.map(|s| s.id))
                     .unwrap_or(AssetId::INVALID);
                 let fixed_targets = if pose.is_some_and(|p| p.simulation().is_some()) {
+                    fixed_count += 1;
                     let bank = self
                         .locomotion_sets
                         .get(&skeleton)
@@ -236,42 +253,71 @@ impl EngineRuntime {
             .world
             .resource::<crate::SceneControls>()
             .map(|c| (c.actor, c.sample()));
-        let selected = self
-            .world
-            .select_pair_with_mut::<MoverComponent, AgentController, UafInstance>(
-                &anim.selection,
-                |p| p.simulation().is_some(),
-            )?;
-        let mut jobs = Vec::with_capacity(selected.len());
-        for (pair, output) in selected.into_iter().zip(&mut anim.movement) {
-            if let Some((mover, controller, actor)) = pair {
-                let fixed = actor.map(|actor| FixedJob {
-                    actor,
-                    rig: anim
-                        .rigs
-                        .get(&output.skeleton)
-                        .map(|rig| engine_uaf::StepRig {
-                            skeleton: &rig.skeleton,
-                            binding: &rig.binding,
-                        }),
-                    stack: self
-                        .locomotion_sets
-                        .get(&output.skeleton)
-                        .map_or(&self.uaf_stack, |s| &s.1),
-                    mount: controller.mesh_root_rot,
-                    targets: &anim.warps[output.fixed_targets.clone().unwrap_or_default()],
-                });
-                jobs.push(ControllerJob {
+        // Only opted-in rows need a mutable third column and pose scratch.
+        // Collect these separately so every ordinary controller stays compact.
+        let bank_for = |skeleton| {
+            self.locomotion_sets
+                .get(&skeleton)
+                .map(|s| s.0.as_ref())
+                .or(self.motion_bank.as_deref())
+        };
+        let mut fixed_jobs = Vec::with_capacity(fixed_count);
+        let mut jobs = Vec::with_capacity(anim.selection.len());
+        if fixed_count == 0 {
+            let selected = self
+                .world
+                .select_pair_mut::<MoverComponent, AgentController>(&anim.selection)?;
+            for (pair, output) in selected.into_iter().zip(&mut anim.movement) {
+                if let Some((mover, controller)) = pair {
+                    jobs.push(ControllerJob::new(
+                        mover,
+                        controller,
+                        bank_for(output.skeleton),
+                        output,
+                    ));
+                }
+            }
+        } else {
+            let selected = self
+                .world
+                .select_pair_with_mut::<MoverComponent, AgentController, UafInstance>(
+                    &anim.selection,
+                    |p| p.simulation().is_some(),
+                )?;
+            for (row, output) in selected.into_iter().zip(&mut anim.movement) {
+                let Some((mover, controller, actor)) = row else {
+                    continue;
+                };
+                if let Some(actor) = actor {
+                    fixed_jobs.push((
+                        jobs.len(),
+                        FixedJob {
+                            actor,
+                            rig: anim
+                                .rigs
+                                .get(&output.skeleton)
+                                .map(|rig| engine_uaf::StepRig {
+                                    skeleton: &rig.skeleton,
+                                    binding: &rig.binding,
+                                }),
+                            stack: self
+                                .locomotion_sets
+                                .get(&output.skeleton)
+                                .map_or(&self.uaf_stack, |s| &s.1),
+                            mount: controller.mesh_root_rot,
+                            targets: &anim.warps[output.fixed_targets.clone().unwrap_or_default()],
+                        },
+                    ));
+                }
+                jobs.push(ControllerJob::new(
                     mover,
-                    fixed,
-                    behavior: controller.behavior.as_mut(),
-                    motion_bank: self
-                        .locomotion_sets
-                        .get(&output.skeleton)
-                        .map(|s| s.0.as_ref())
-                        .or(self.motion_bank.as_deref()),
+                    controller,
+                    bank_for(output.skeleton),
                     output,
-                });
+                ));
+            }
+            for (index, job) in &mut fixed_jobs {
+                jobs[*index].fixed = Some(job);
             }
         }
         NpcMoverSystem::run(
@@ -281,7 +327,11 @@ impl EngineRuntime {
             frame.ctx.time,
             player,
         );
-        anim.fixed_evaluations = collect_simulation(&jobs, &mut anim.events);
+        anim.fixed_evaluations = if fixed_count == 0 {
+            0
+        } else {
+            collect_simulation(&jobs, &mut anim.events)
+        };
         // Release mutable column borrows before applying transforms in scene order.
         drop(jobs);
         for MovementResult {
