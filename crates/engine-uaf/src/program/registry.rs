@@ -19,6 +19,11 @@ pub struct TraitUpdate<'a, 'b> {
 /// One immutable object per authored decorator. Each actor gets a disjoint slice of
 /// its contiguous scalar storage. Evaluation cannot advance the playback state.
 pub trait PoseTrait: Send + Sync + 'static {
+    /// Extensions can opt out, or request only hip and ankle positions.
+    /// Preserve the full history contract for undeclared readers.
+    fn history_scope(&self) -> crate::HistoryScope {
+        crate::HistoryScope::Full
+    }
     fn state_size(&self) -> usize {
         0
     }

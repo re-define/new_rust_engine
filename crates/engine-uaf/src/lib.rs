@@ -11,7 +11,7 @@ pub use program::{
     TraitUpdate, TraitView, UpdateStats, Value,
 };
 mod history;
-pub use history::{PoseHistory, PoseStage};
+pub use history::{HistoryScope, PoseHistory, PoseStage};
 pub mod graph;
 pub use graph::{AnimState, AnimationGraph, GraphPlayer};
 mod full_body_ik;

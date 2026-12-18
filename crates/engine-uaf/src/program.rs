@@ -125,8 +125,18 @@ pub struct EvaluationGraph {
     has_inertialization: bool,
     footsteps: Option<(usize, [Arc<str>; 2])>,
     pub history: PoseStage,
+    history_minimum: crate::HistoryScope,
 }
 impl EvaluationGraph {
+    /// Static reader requirements plus the optional runtime motion index.
+    pub fn history_scope(&self, has_index: bool) -> crate::HistoryScope {
+        if has_index && !self.matching.is_empty() {
+            self.history_minimum.max(crate::HistoryScope::Feet)
+        } else {
+            self.history_minimum
+        }
+    }
+
     pub fn active_nodes<'a>(&'a self, mask: &'a NodeSet) -> impl Iterator<Item = &'a str> {
         self.nodes
             .iter()

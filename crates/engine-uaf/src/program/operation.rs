@@ -32,6 +32,11 @@ impl OpBindings<'_> {
 /// Implementations are shared. Use an AnimationTrait on the same node when
 /// mutable actor state is needed. Incoming bundles are immutable.
 pub trait AnimOp: Send + Sync + 'static {
+    /// Extensions can opt out, or request only hip and ankle positions.
+    /// Preserve the full history contract for undeclared readers.
+    fn history_scope(&self) -> crate::HistoryScope {
+        crate::HistoryScope::Full
+    }
     fn signature(&self) -> OpSignature;
     fn evaluate_sync(&self, _ctx: &TraitUpdate, _sync: &mut SyncInputs) {}
     fn evaluate_notifies(&self, _ctx: &TraitUpdate, _output: &mut NotifyOutput) {}

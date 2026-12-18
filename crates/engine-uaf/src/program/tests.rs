@@ -783,3 +783,35 @@ fn a_cut_captures_the_stack_duration_and_evaluate_does_not_advance_it() {
     assert_eq!(inst.hermite_elapsed_s, elapsed);
     assert_eq!(inst.hermite_duration_s, 0.31);
 }
+
+#[test]
+fn compiled_graph_combines_explicit_implicit_and_extension_history_readers() {
+    use crate::HistoryScope::*;
+    let mut bank = bank();
+    assert_eq!(bank.graph.evaluation().history_scope(true), Feet);
+    assert_eq!(bank.graph.evaluation().history_scope(false), Disabled);
+    bank.set_evaluation_graph(br#"{"root":"p","nodes":[{"id":"p","op":"reference"}]}"#)
+        .unwrap();
+    assert_eq!(bank.graph.evaluation().history_scope(true), Disabled);
+    bank.set_evaluation_graph(
+        br#"{"history":"post_ik","root":"p","nodes":[{"id":"p","op":"reference"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(bank.graph.evaluation().history_scope(false), Full);
+    struct Reader(crate::HistoryScope);
+    impl AnimationTrait for Reader {
+        type State = ();
+        fn history_scope(&self) -> crate::HistoryScope {
+            self.0
+        }
+    }
+    let mut registry = TraitRegistry::default();
+    registry
+        .register_node("feet", |(): (), _| Ok(Reader(Feet)))
+        .unwrap();
+    registry
+        .register_node("off", |(): (), _| Ok(Reader(Disabled)))
+        .unwrap();
+    bank.set_graph_with_registry(br#"{"root":"p","nodes":[{"id":"p","op":"reference","traits":[{"name":"feet"},{"name":"off"}]}]}"#,&registry).unwrap();
+    assert_eq!(bank.graph.evaluation().history_scope(false), Feet);
+}

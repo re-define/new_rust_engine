@@ -44,6 +44,11 @@ impl TraitView<'_> {
 /// Stateful base nodes and stackable decorators. All mutable callbacks run
 /// during Update. Evaluation sees the selected children and frozen state.
 pub trait AnimationTrait: Send + Sync + 'static {
+    /// Extensions can opt out, or request only hip and ankle positions.
+    /// Preserve the full history contract for undeclared readers.
+    fn history_scope(&self) -> crate::HistoryScope {
+        crate::HistoryScope::Full
+    }
     type State: Default + Clone + Send + Sync + 'static;
     fn validate_inputs(&self, _count: usize) -> anyhow::Result<()> {
         Ok(())
@@ -110,6 +115,7 @@ impl Slot {
 /// No runtime casts at call sites or unsafe storage. The binding that creates
 /// the slot is the only one permitted to downcast it.
 pub(super) trait Dispatch: Send + Sync {
+    fn history_scope(&self) -> crate::HistoryScope;
     fn validate(&self, count: usize) -> anyhow::Result<()>;
     fn provide(&self, state: &Slot, lower: TraitView<'_>, query: &mut InterfaceQuery<'_>);
     fn enter(&self, input: &TraitUpdate<'_, '_>, state: &mut Slot);
@@ -126,6 +132,9 @@ pub(super) trait Dispatch: Send + Sync {
     );
 }
 impl<T: AnimationTrait> Dispatch for T {
+    fn history_scope(&self) -> crate::HistoryScope {
+        AnimationTrait::history_scope(self)
+    }
     fn validate(&self, count: usize) -> anyhow::Result<()> {
         self.validate_inputs(count)
     }

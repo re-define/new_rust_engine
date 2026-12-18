@@ -171,6 +171,14 @@ impl PoseWorker {
             inst.foot_lock_world = [None; 2];
             inst.foot_lock_blend = [0.; 2];
         }
+        let graph = task.ctx.bank.graph.evaluation();
+        let stage = graph.history;
+        inst.history.prepare(
+            stage,
+            graph.history_scope(task.ctx.bank.kd_tree.is_some()),
+            task.binding,
+            count,
+        );
         let was_hit = inst.graph.hit_weight > 0.;
         let changed = task.stack.update(&task.ctx, inst);
         // A one-shot refresh must not change the configured interval:
@@ -216,11 +224,9 @@ impl PoseWorker {
         global.resize(count, Mat4::IDENTITY);
         inst.palette.resize(count, Mat4::IDENTITY);
         forward_kinematics(task.skeleton, task.binding, pose, global);
-        let stage = task.ctx.bank.graph.evaluation().history;
         let mount = task.ctx.world_rot.inverse() * task.ctx.mesh_to_world;
         if stage == PoseStage::Evaluated {
-            inst.history
-                .record(stage, task.ctx.dt, mount, task.binding, global);
+            inst.history.record(task.ctx.dt, mount, global);
         }
         let gates = pose.values.contact_weights();
         inst.contacts = match (&task.ctx.physics.traversal, &task.binding.full_body) {
@@ -246,8 +252,7 @@ impl PoseWorker {
             _ => Default::default(),
         };
         if stage != PoseStage::Evaluated {
-            inst.history
-                .record(stage, task.ctx.dt, mount, task.binding, global);
+            inst.history.record(task.ctx.dt, mount, global);
         }
         skin_palette(task.skeleton, global, &mut inst.palette);
         step.is_some()

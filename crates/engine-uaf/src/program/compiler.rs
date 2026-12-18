@@ -24,7 +24,7 @@ struct Description {
     #[serde(default)]
     parameters: BTreeMap<String, Parameter>,
     #[serde(default)]
-    history: PoseStage,
+    history: Option<PoseStage>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -506,6 +506,25 @@ impl EvaluationGraph {
             }
         }
         let groups = timeline::compile(&mut sequences)?;
+        // A stage explicitly authored by the graph is itself a request to
+        // expose every joint. Otherwise combine the declared readers once.
+        let history_minimum = if description.history.is_some() {
+            crate::HistoryScope::Full
+        } else {
+            bindings
+                .iter()
+                .map(|b| match &b.implementation {
+                    registry::Handler::General(t) => t.history_scope(),
+                    registry::Handler::Pose(t) => t.history_scope(),
+                })
+                .chain(
+                    operations
+                        .iter()
+                        .map(|op| op.implementation.history_scope()),
+                )
+                .max()
+                .unwrap_or_default()
+        };
         Ok(Self {
             id: graph_id,
             schema,
@@ -527,7 +546,8 @@ impl EvaluationGraph {
             feet,
             has_inertialization,
             footsteps,
-            history: description.history,
+            history: description.history.unwrap_or_default(),
+            history_minimum,
         })
     }
 }
