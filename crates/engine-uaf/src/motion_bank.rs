@@ -8,11 +8,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
+pub(crate) mod lod;
 
 /// Precomputed O(1) mapping from `SkeletonAsset` joint indices -> `MotionBank` bone channel indices,
 /// plus bind-pose upper/lower leg lengths derived directly from the skeleton hierarchy (zero hardcoded constants!).
 #[derive(Clone, Debug)]
 pub struct SkeletonBankBinding {
+    pub(crate) lod: Option<std::sync::Arc<lod::JointPlan>>,
     pub joint_to_bank_bone: Vec<Option<u16>>,
     pub hip_joint_idx: Option<usize>,
     pub(crate) ankles_left_right: [Option<usize>; 2],
@@ -84,6 +86,7 @@ impl SkeletonBankBinding {
         );
         let ankles_left_right = [bank_to_joint(l_ankle), bank_to_joint(r_ankle)];
         Self {
+            lod: None,
             ankles_left_right,
             bind_model: skeleton
                 .inverse_bind_matrices

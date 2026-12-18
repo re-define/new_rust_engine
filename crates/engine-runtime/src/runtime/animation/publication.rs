@@ -12,6 +12,9 @@ pub struct PosePublicationStats {
     pub restored: usize,
     /// Dormant poses retained at their original addresses.
     pub reused: usize,
+    /// FK work versus all addressable mesh joints among this frame's jobs.
+    pub solved_joints: usize,
+    pub total_joints: usize,
 }
 
 #[derive(Default, Copy, Clone)]

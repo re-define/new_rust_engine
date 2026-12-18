@@ -1,5 +1,7 @@
 use super::*;
+mod demand;
 mod publication;
+pub(super) use demand::RigConsumers;
 pub(super) use publication::PosePublication;
 pub use publication::PosePublicationStats;
 
@@ -14,11 +16,16 @@ impl EngineRuntime {
                 Some(changes) => {
                     for change in changes {
                         if let Some(rig) = change.cast::<SkeletonAsset>() {
-                            anim.rigs.remove(&rig.id);
+                            anim.consumers.dirty |= anim.rigs.remove(&rig.id).is_some();
+                        } else if let Some(mesh) = change.cast::<engine_assets::MeshAsset>() {
+                            anim.consumers.invalidate_mesh(mesh.id);
                         }
                     }
                 }
-                None => anim.rigs.clear(),
+                None => {
+                    anim.rigs.clear();
+                    anim.consumers = Default::default();
+                }
             }
             anim.revision = revision;
         }
@@ -41,6 +48,7 @@ impl EngineRuntime {
                     .is_none_or(|rig| !Arc::ptr_eq(&rig.bank, bank))
                 && let Some(asset) = self.assets.get(AssetHandle::<SkeletonAsset>::new(skeleton))
             {
+                anim.consumers.dirty = true;
                 anim.rigs.insert(
                     skeleton,
                     RigBinding {
@@ -56,6 +64,13 @@ impl EngineRuntime {
                     .size_changed(input.index, rig.skeleton.joint_names.len());
             }
         }
+        anim.consumers.refresh(
+            &mut self.world,
+            &self.assets,
+            &self.agent_ids,
+            self.shared_skeleton.map(|s| s.id),
+            &mut anim.rigs,
+        )?;
         // Keep both foliage palettes at fixed offsets before character data.
         // Keep the actual wind pose, including the previous wind strength.
         let has_wind = self.world.has_foliage_entities()
@@ -187,6 +202,8 @@ impl EngineRuntime {
         anim.events.clear();
         for job in jobs {
             let actor = job.instance;
+            anim.publication.stats.solved_joints += actor.solved_joints;
+            anim.publication.stats.total_joints += actor.palette.len();
             anim.events
                 .extend(actor.notifies().iter().cloned().map(|e| (actor.entity, e)));
         }

@@ -117,6 +117,8 @@ pub struct UafInstance {
     pub contacts: crate::ContactReport,
     pub decision: MotionDecision,
     pub palette: Vec<Mat4>,
+    /// FK work on the last displayed frame, independent of VM cadence.
+    pub solved_joints: usize,
     pub last_evaluation: EvaluationStats,
     pub last_update: crate::UpdateStats,
     pub history: crate::PoseHistory,
@@ -161,6 +163,7 @@ impl UafInstance {
             contacts: Default::default(),
             decision: Default::default(),
             palette: Vec::new(),
+            solved_joints: 0,
             last_evaluation: EvaluationStats::default(),
             last_update: Default::default(),
             history: Default::default(),

@@ -139,6 +139,32 @@ pub struct FullBodyRig {
 }
 
 impl FullBodyRig {
+    // Tip parents are retained by the compiler's ancestor closure.
+    pub(crate) fn require_joints(&self, keep: &mut [bool]) {
+        keep[self.pelvis.joint] = true;
+        if let Some(spine) = &self.spine {
+            keep[spine.joint] = true;
+        }
+        for limb in self.limbs.iter().flatten() {
+            keep[limb.tip.joint] = true;
+        }
+    }
+
+    pub(crate) fn for_joints(&self, keep: &[bool]) -> Self {
+        let mut rig = self.clone();
+        let prune = |branch: &mut Branch| branch.descendants.retain(|&j| keep[j]);
+        prune(&mut rig.pelvis);
+        if let Some(spine) = &mut rig.spine {
+            prune(spine);
+        }
+        for limb in rig.limbs.iter_mut().flatten() {
+            prune(&mut limb.upper);
+            prune(&mut limb.lower);
+            prune(&mut limb.tip);
+        }
+        rig
+    }
+
     pub(crate) fn bind(
         skeleton: &SkeletonAsset,
         hip: Option<usize>,

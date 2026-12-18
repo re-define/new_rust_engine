@@ -258,6 +258,7 @@ mod tests {
     use super::*;
     fn test_binding() -> SkeletonBankBinding {
         SkeletonBankBinding {
+            lod: None,
             hip_joint_idx: Some(0),
             ankles_left_right: [Some(1), Some(2)],
             joint_to_bank_bone: vec![],

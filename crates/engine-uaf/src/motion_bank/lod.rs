@@ -1,0 +1,108 @@
+//! Parent-closed joint selection for presentation. Graph channels and the
+//! published mesh palette keep their original indices across LOD changes.
+use super::{SkeletonAsset, SkeletonBankBinding};
+use crate::FullBodyRig;
+use anyhow::{Result, ensure};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub(crate) struct JointPlan {
+    pub joints: Box<[usize]>,
+    pub channels: Box<[usize]>,
+    pub inherited: Box<[(usize, usize)]>,
+    pub rig: Option<FullBodyRig>,
+}
+
+impl SkeletonBankBinding {
+    /// Include every consumer of this binding: skin weights from all mesh
+    /// parts, sockets and any gameplay transforms. IK and parent chains are
+    /// added automatically. Omitted branches follow their nearest retained
+    /// ancestor as rigid, bind-relative geometry. An empty request is invalid.
+    pub fn with_required_joints(
+        mut self,
+        skeleton: &SkeletonAsset,
+        required: impl IntoIterator<Item = usize>,
+    ) -> Result<Self> {
+        self.set_required_joints(skeleton, required)?;
+        Ok(self)
+    }
+
+    /// Recompile only when a consumer changes. The dense path needs no table.
+    pub fn set_required_joints(
+        &mut self,
+        skeleton: &SkeletonAsset,
+        required: impl IntoIterator<Item = usize>,
+    ) -> Result<()> {
+        let n = skeleton.joint_names.len();
+        ensure!(
+            self.joint_to_bank_bone.len() == n && skeleton.parents.len() == n,
+            "joint demand belongs to a different skeleton"
+        );
+        let mut keep = vec![false; n];
+        for j in required {
+            ensure!(j < n, "joint {j} is outside the {n}-joint skeleton");
+            keep[j] = true;
+        }
+        ensure!(keep.contains(&true), "empty joint demand");
+        for j in self
+            .hip_joint_idx
+            .into_iter()
+            .chain(self.ankles_left_right.into_iter().flatten())
+        {
+            keep[j] = true;
+        }
+        if let Some(rig) = &self.full_body {
+            rig.require_joints(&mut keep);
+        }
+        for (j, &parent) in skeleton.parents.iter().enumerate().rev() {
+            if let Some(parent) = parent {
+                let p = usize::from(parent);
+                ensure!(p < j, "joint {j} must follow its parent {p}");
+                if keep[j] {
+                    keep[p] = true;
+                }
+            } else {
+                keep[j] = true;
+            }
+        }
+        if keep.iter().all(|&k| k) {
+            self.lod = None;
+            return Ok(());
+        }
+        let mut joints = Vec::new();
+        let mut inherited = Vec::new();
+        let mut channels = Vec::new();
+        let mut source = vec![0; n];
+        for (j, &needed) in keep.iter().enumerate() {
+            if needed {
+                joints.push(j);
+                source[j] = j;
+                if let Some(channel) = self.joint_to_bank_bone[j] {
+                    channels.push(usize::from(channel));
+                }
+            } else {
+                let p = usize::from(skeleton.parents[j].expect("all roots retained"));
+                source[j] = source[p];
+                inherited.push((j, source[j]));
+            }
+        }
+        channels.sort_unstable();
+        channels.dedup();
+        self.lod = Some(Arc::new(JointPlan {
+            joints: joints.into(),
+            channels: channels.into(),
+            inherited: inherited.into(),
+            rig: self.full_body.as_ref().map(|rig| rig.for_joints(&keep)),
+        }));
+        Ok(())
+    }
+
+    pub fn use_full_skeleton(&mut self) {
+        self.lod = None;
+    }
+
+    /// Mesh-space indices in FK order. None denotes a dense binding.
+    pub fn required_joints(&self) -> Option<&[usize]> {
+        self.lod.as_ref().map(|plan| plan.joints.as_ref())
+    }
+}

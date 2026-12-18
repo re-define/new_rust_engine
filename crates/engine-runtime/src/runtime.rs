@@ -170,6 +170,7 @@ struct AnimationScratch {
     warps: Vec<WarpTarget>,
     children: Vec<EntityId>,
     publication: animation::PosePublication,
+    consumers: animation::RigConsumers,
     rigs: HashMap<AssetId, RigBinding>,
     revision: u64,
 }

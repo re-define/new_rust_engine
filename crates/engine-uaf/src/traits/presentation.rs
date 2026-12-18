@@ -1,11 +1,12 @@
 //! Pose cadence, worker-local scratch and publication of display-space skin matrices.
 use super::{CompactPose, TraitStack, UafEvalContext, UafInstance};
+use crate::motion_bank::lod::JointPlan;
 use crate::{AnimState, PoseStage, SkeletonBankBinding, program::EvaluationVm};
 use engine_assets::SkeletonAsset;
 use engine_core::motion::RootMotionDelta;
 use engine_jobs::WorkerPool;
 use glam::Mat4;
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::Arc};
 
 /// Bake a pose without contact constraints, reusing the caller's model-space scratch.
 pub fn bake_skin_matrices_bound(
@@ -21,8 +22,40 @@ pub fn bake_skin_matrices_bound(
         .min(out.len())
         .min(global_scratch.len());
     let model = &mut global_scratch[..n];
-    forward_kinematics(skeleton, binding, pose, model);
-    skin_palette(skeleton, model, out);
+    let lod = binding
+        .lod
+        .as_deref()
+        .filter(|_| n == skeleton.joint_names.len());
+    forward_kinematics(skeleton, binding, pose, model, lod);
+    skin_palette(skeleton, model, out, lod);
+}
+
+#[inline]
+fn local_matrix(
+    skeleton: &SkeletonAsset,
+    binding: &SkeletonBankBinding,
+    pose: &CompactPose,
+    j: usize,
+) -> Mat4 {
+    let hip_j = binding.hip_joint_idx;
+    let bind_local = skeleton.bind_local_transforms[j];
+    if let Some(b_idx) = binding.joint_to_bank_bone.get(j).copied().flatten()
+        && let Some(&anim_q) = pose.rotations.get(b_idx as usize)
+    {
+        let (mut s, mut t) = binding.bind_trs[j];
+        if let Some((offset, scale)) = pose.values.transform(b_idx as usize) {
+            s *= scale;
+            t += offset;
+        }
+        if hip_j == Some(j) {
+            // Use the rig's own hip height for long vertical offsets (slides and climbs).
+            // A constant 25 cm limit left low poses visibly floating above the ground.
+            t += pose.hip.clamp_length_max(t.length().max(0.35));
+        }
+        Mat4::from_scale_rotation_translation(s, anim_q, t)
+    } else {
+        bind_local
+    }
 }
 
 fn forward_kinematics(
@@ -30,35 +63,42 @@ fn forward_kinematics(
     binding: &SkeletonBankBinding,
     pose: &CompactPose,
     global_scratch: &mut [Mat4],
+    lod: Option<&JointPlan>,
 ) {
-    let hip_j = binding.hip_joint_idx;
-    for j in 0..global_scratch.len() {
-        let bind_local = skeleton.bind_local_transforms[j];
-        let local = if let Some(b_idx) = binding.joint_to_bank_bone.get(j).copied().flatten()
-            && let Some(&anim_q) = pose.rotations.get(b_idx as usize)
-        {
-            let (mut s, mut t) = binding.bind_trs[j];
-            if let Some((offset, scale)) = pose.values.transform(b_idx as usize) {
-                s *= scale;
-                t += offset;
-            }
-            if hip_j == Some(j) {
-                // Use the rig's own hip height for long vertical offsets (slides and climbs).
-                // A constant 25 cm limit left low poses visibly floating above the ground.
-                t += pose.hip.clamp_length_max(t.length().max(0.35));
-            }
-            Mat4::from_scale_rotation_translation(s, anim_q, t)
-        } else {
-            bind_local
-        };
+    let count = global_scratch.len();
+    let mut solve = |j: usize| {
+        let local = local_matrix(skeleton, binding, pose, j);
         global_scratch[j] = match skeleton.parents[j] {
             Some(p) if (p as usize) < j => global_scratch[p as usize] * local,
             _ => local,
         };
+    };
+    if let Some(lod) = lod {
+        for &j in &lod.joints {
+            solve(j);
+        }
+    } else {
+        (0..count).for_each(solve);
     }
 }
 
-fn skin_palette(skeleton: &SkeletonAsset, model: &[Mat4], out: &mut [Mat4]) {
+fn skin_palette(
+    skeleton: &SkeletonAsset,
+    model: &[Mat4],
+    out: &mut [Mat4],
+    lod: Option<&JointPlan>,
+) {
+    if let Some(plan) = lod {
+        for &j in &plan.joints {
+            out[j] = model[j] * skeleton.inverse_bind_matrices[j];
+        }
+        // Bind-relative motion of an omitted chain is exactly the skin
+        // transform of its retained ancestor. Never expose worker scratch.
+        for &(j, parent) in &plan.inherited {
+            out[j] = out[parent];
+        }
+        return;
+    }
     for ((matrix, global), inverse) in out
         .iter_mut()
         .zip(model)
@@ -76,6 +116,8 @@ pub(super) struct PoseCadence {
     elapsed: f32,
     until_next: f32,
     warm: bool,
+    alpha: f32,
+    plan: Option<Arc<JointPlan>>,
 }
 
 impl PoseCadence {
@@ -158,6 +200,89 @@ pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize 
     })
 }
 
+fn display_pose<'a>(
+    blended: &'a mut CompactPose,
+    previous: &'a CompactPose,
+    current: &'a CompactPose,
+    alpha: f32,
+    lod: Option<&JointPlan>,
+) -> &'a CompactPose {
+    if alpha >= 1.0 {
+        current
+    } else {
+        blended.hip = previous.hip.lerp(current.hip, alpha);
+        blended.values.clone_from(&current.values);
+        blended
+            .values
+            .interpolate(&previous.values, alpha, None, false);
+        if let Some(plan) = lod {
+            let from = &previous.rotations;
+            let to = &current.rotations;
+            blended.rotations.resize(to.len(), glam::Quat::IDENTITY);
+            for &channel in &plan.channels {
+                blended.rotations[channel] = from[channel].lerp(to[channel], alpha);
+            }
+        } else {
+            blended.rotations.clear();
+            blended.rotations.extend(
+                previous
+                    .rotations
+                    .iter()
+                    .zip(&current.rotations)
+                    .map(|(from, to)| from.lerp(*to, alpha)),
+            );
+        }
+        &*blended
+    }
+}
+
+impl UafInstance {
+    /// A newly bound mesh or socket may need a branch previously omitted on
+    /// a sleeping actor. It must not cause a time step, notification or re-IK.
+    pub fn needs_display_refresh(&self, binding: &SkeletonBankBinding) -> bool {
+        self.cadence.plan.as_ref().is_some_and(|old| {
+            binding
+                .required_joints()
+                .is_none_or(|next| next.iter().any(|j| old.joints.binary_search(j).is_err()))
+        })
+    }
+
+    /// Complete the frozen palette from the original interpolation endpoints.
+    /// The retained parent already includes its last displayed IK correction.
+    pub fn complete_display(&mut self, skeleton: &SkeletonAsset, binding: &SkeletonBankBinding) {
+        let count = skeleton.joint_names.len();
+        if self.palette.len() != count || binding.joint_to_bank_bone.len() != count {
+            return;
+        }
+        let Some(old) = self.cadence.plan.take() else {
+            return;
+        };
+        WORKER.with_borrow_mut(|worker| {
+            let pose = display_pose(
+                &mut worker.blended,
+                &self.prev_pose,
+                &self.current_pose,
+                self.cadence.alpha,
+                None,
+            );
+            let global = &mut worker.model;
+            global.resize(count, Mat4::IDENTITY);
+            for &j in &old.joints {
+                global[j] = self.palette[j] * binding.bind_model[j];
+            }
+            for &(j, _) in &old.inherited {
+                let local = local_matrix(skeleton, binding, pose, j);
+                global[j] = match skeleton.parents[j] {
+                    Some(p) if (p as usize) < j => global[p as usize] * local,
+                    _ => local,
+                };
+                self.palette[j] = global[j] * skeleton.inverse_bind_matrices[j];
+            }
+        });
+        self.solved_joints = count;
+    }
+}
+
 impl PoseWorker {
     /// Returns whether this frame required a new evaluated pose.
     fn run(&mut self, task: &mut PoseJob<'_>) -> bool {
@@ -201,35 +326,37 @@ impl PoseWorker {
             };
             self.vm.evaluate(task.stack, &eval, inst);
         }
-        let blended = &mut self.blended;
-        let pose = if alpha >= 1.0 {
-            &inst.current_pose
-        } else {
-            blended.hip = inst.prev_pose.hip.lerp(inst.current_pose.hip, alpha);
-            blended.values.clone_from(&inst.current_pose.values);
-            blended
-                .values
-                .interpolate(&inst.prev_pose.values, alpha, None, false);
-            blended.rotations.clear();
-            blended.rotations.extend(
-                inst.prev_pose
-                    .rotations
-                    .iter()
-                    .zip(&inst.current_pose.rotations)
-                    .map(|(from, to)| from.lerp(*to, alpha)),
-            );
-            &*blended
-        };
+        let plan = task
+            .binding
+            .lod
+            .as_ref()
+            .filter(|_| inst.history.scope() != crate::HistoryScope::Full);
+        let lod = plan.map(AsRef::as_ref);
+        inst.solved_joints = lod.map_or(count, |plan| plan.joints.len());
+        inst.cadence.alpha = alpha;
+        match (&inst.cadence.plan, plan) {
+            (None, None) => {}
+            (Some(old), Some(next)) if Arc::ptr_eq(old, next) => {}
+            _ => inst.cadence.plan = plan.cloned(),
+        }
+        let pose = display_pose(
+            &mut self.blended,
+            &inst.prev_pose,
+            &inst.current_pose,
+            alpha,
+            lod,
+        );
         let global = &mut self.model;
         global.resize(count, Mat4::IDENTITY);
         inst.palette.resize(count, Mat4::IDENTITY);
-        forward_kinematics(task.skeleton, task.binding, pose, global);
+        forward_kinematics(task.skeleton, task.binding, pose, global, lod);
         let mount = task.ctx.world_rot.inverse() * task.ctx.mesh_to_world;
         if stage == PoseStage::Evaluated {
             inst.history.record(task.ctx.dt, mount, global);
         }
         let gates = pose.values.contact_weights();
-        inst.contacts = match (&task.ctx.physics.traversal, &task.binding.full_body) {
+        let rig = lod.map_or(&task.binding.full_body, |p| &p.rig);
+        inst.contacts = match (&task.ctx.physics.traversal, rig) {
             (Some(action), Some(rig)) => {
                 let weights = task.ctx.bank.graph.contact_weights(action);
                 rig.solve(
@@ -254,7 +381,7 @@ impl PoseWorker {
         if stage != PoseStage::Evaluated {
             inst.history.record(task.ctx.dt, mount, global);
         }
-        skin_palette(task.skeleton, global, &mut inst.palette);
+        skin_palette(task.skeleton, global, &mut inst.palette, lod);
         step.is_some()
     }
 }

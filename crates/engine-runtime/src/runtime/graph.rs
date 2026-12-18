@@ -233,7 +233,15 @@ impl Default for WorldSystemGraph {
         add(
             S::new("EvaluateAnimation")
                 .after(&["Animation"])
-                .reads(&["Motion", "SkeletonComponent"])
+                .reads(&[
+                    "Motion",
+                    "SkeletonComponent",
+                    "MeshComponent",
+                    "AssemblyComponent",
+                    "SkinComponent",
+                    "BoneSocketAttachment",
+                    "BoneCollider",
+                ])
                 .writes(&["Poses", "UafInstance", "AnimationEvents"]),
             Animation,
             Engine(EngineRuntime::evaluate_animation),

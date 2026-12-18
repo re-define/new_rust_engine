@@ -69,7 +69,8 @@ fn only_the_new_sleeper_repairs_the_older_retired_buffer() -> Result<()> {
         PosePublicationStats {
             written: 0,
             restored: 1,
-            reused: 2
+            reused: 2,
+            ..Default::default()
         }
     );
     let fourth = anim.prepare_palettes(&world, &ids, 4, 0, false, (Some(2), second))?;
