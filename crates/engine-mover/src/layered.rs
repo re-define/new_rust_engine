@@ -1,16 +1,26 @@
 use crate::mover::{MoverSyncState, ProposedMove};
 use glam::Vec3;
 
-#[derive(Clone, Copy, Debug)]
-pub enum MixMode {
-    Additive,
-    Override,
-    Blend(f32),
+pub use engine_core::motion::MotionMix as MixMode;
+
+/// Clone the concrete layer, including its timer and decay, for resimulation.
+pub trait SnapshotLayer {
+    fn snapshot(&self) -> Box<dyn LayeredMove>;
+}
+impl<T: LayeredMove + Clone> SnapshotLayer for T {
+    fn snapshot(&self) -> Box<dyn LayeredMove> {
+        Box::new(self.clone())
+    }
+}
+impl Clone for Box<dyn LayeredMove> {
+    fn clone(&self) -> Self {
+        self.as_ref().snapshot()
+    }
 }
 
 /// Independent temporary movement effect layered over the active `MovementMode`
 /// (Dash, Knockback). Multiple layered moves can overlap & expire automatically.
-pub trait LayeredMove: Send + Sync + 'static {
+pub trait LayeredMove: SnapshotLayer + Send + Sync + 'static {
     fn is_dash(&self) -> bool {
         false
     }

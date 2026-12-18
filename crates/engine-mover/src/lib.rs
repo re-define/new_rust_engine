@@ -10,10 +10,13 @@ pub mod modes;
 pub mod mover;
 mod traversal;
 
-pub use engine_core::motion::{TraversalKind, TraversalMotion, TraversalPath, TraversalProbe};
+pub use engine_core::motion::{
+    MotionAction, MotionCommand, MotionProgram, MotionSample, Playback, TraversalKind,
+    TraversalMotion, TraversalPath, TraversalProbe,
+};
 pub use layered::{DashMove, KnockbackMove, LayeredMove, MixMode};
 pub use modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
 pub use mover::{
-    MovementEvents, MoverComponent, MoverInputCmd, MoverSyncState, ProposedMove, RootMotionDelta,
-    TrajectoryPoint, TrajectoryPrediction,
+    MovementEvents, MoverCheckpoint, MoverComponent, MoverInputCmd, MoverSyncState, ProposedMove,
+    RootMotionDelta, StepReport, TrajectoryPoint, TrajectoryPrediction,
 };

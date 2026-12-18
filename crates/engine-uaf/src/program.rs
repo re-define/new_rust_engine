@@ -5,6 +5,7 @@ mod walk;
 pub use slot::SlotSelection;
 pub use walk::NodeSet;
 mod machine;
+mod mover;
 mod parameters;
 use branch::{Branch, Driver};
 pub use machine::{ActiveState, StateChange, StateChangeKind};
@@ -80,6 +81,7 @@ enum Op {
     Branch(usize),
     Modify(usize, Modifier),
     Traversal(usize),
+    Mover(usize),
     Decorate(usize),
     Blend {
         base: usize,
@@ -106,6 +108,7 @@ pub struct EvaluationGraph {
     groups: Vec<timeline::Group>,
     branches: Vec<Branch>,
     layout: parameters::Layout,
+    actions: mover::Actions,
     bindings: Arc<[registry::Binding]>,
     state_size: usize,
     matching: Vec<usize>,
@@ -151,6 +154,8 @@ struct Signals {
     overlay: bool,
     grounded: bool,
     traversal: Option<TraversalSample>,
+    motion: Option<mover::Sample>,
+    playback: Option<engine_core::motion::Playback>,
     inertializing: bool,
 }
 impl Signals {
@@ -188,6 +193,14 @@ pub(crate) struct ProgramState {
 }
 
 impl UafInstance {
+    /// Checkpoint compatibility includes the entity generation and compiled
+    /// graph generation. Never splice handles from two graph layouts.
+    pub fn can_restore(&self, other: &Self) -> bool {
+        self.entity == other.entity
+            && self.program.graph_id == other.program.graph_id
+            && self.current_pose.rotations.len() == other.current_pose.rotations.len()
+    }
+
     /// Events belong to the last Update, including updates without pose evaluation.
     pub fn notifies(&self) -> &[AnimationNotify] {
         &self.program.clocks.events

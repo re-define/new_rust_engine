@@ -4,17 +4,18 @@
 
 沿着护栏斜跑时，NPC 想向前，动画里的脚在迈步，角色却只能沿栏杆移动。到底该把哪一个位置交给世界？这里以胶囊实际走完的路径为准。行为提供意图，动作库提供候选根轨迹，物理世界回答哪里能通过，Mover 决定本步落在哪里。
 
-从 [运行时接收控制器输出](../../crates/engine-runtime/src/runtime.rs#L248) 读到 [MoverComponent](../../crates/engine-mover/src/mover.rs#L91)。每个角色拥有一份同步状态、模式参数、分层移动和跨帧输入。`state.position` 表示脚底的世界坐标。做形状查询时用 [body_offset](../../crates/engine-mover/src/mover.rs#L129) 换成胶囊中心，忽略自身实体。若把中心写回脚底，下一次查询便会再抬高一次角色。
+从 [运行时接收控制器输出](../../crates/engine-runtime/src/runtime.rs) 读到 [MoverComponent](../../crates/engine-mover/src/mover.rs)。每个角色拥有一份同步状态、模式参数、分层移动和跨帧输入。`state.position` 表示脚底的世界坐标。做形状查询时用 [body_offset](../../crates/engine-mover/src/mover.rs) 换成胶囊中心，忽略自身实体。若把中心写回脚底，下一次查询便会再抬高一次角色。
 
 ## 一次按键可以跨过几帧
 
-渲染每帧采样输入，模拟只在 [统一时钟](engine-core.md) 给出完整固定步时推进。[simulate_with_motion](../../crates/engine-mover/src/mover.rs#L166) 区分三类输入。
+渲染每帧采样输入，模拟只在 [统一时钟](engine-core.md) 给出完整固定步时推进。[simulate_with_graph](../../crates/engine-mover/src/mover.rs) 处理持续意图、按键边沿、外部位移和固定步动作请求。
 
 - 移动方向、注视方向和奔跑状态描述持续意图，当前计划里的各步都能读取。
 - 跳跃、翻越和滑铲在按下沿置位。如果这一帧没有固定步，松手也不会抹去待处理的按键。有步时第一步取走它，后续追赶步不会重复起跳。每个键只有一个待处理位，同一个无步窗口里的多次短按会合并。
 - 外部给出的根位移和转角先累加，再均分给本次计划的各步。主动翻越另有按动作相位连续采样的路径。
+- `MoverInputCmd.animation` 记录最后一条播放或停止请求。没有固定步时保留请求，下一步再消费。同一个动作、序号和镜像组合重复到达不会重新起播。
 
-每步记录前一姿态，选取对应子步的查询视图并调用 [integrate](../../crates/engine-mover/src/mover.rs#L239)。帧结束时，调用者能同时得到最后的同步状态、这一帧积累的事件和预测轨迹。停在同一模拟步的两帧可以拥有不同的显示位置。
+每步记录前一姿态，选取对应子步的查询视图并调用 [integrate](../../crates/engine-mover/src/mover.rs)。帧结束时，调用者能同时得到最后的同步状态、这一帧积累的事件和预测轨迹。停在同一模拟步的两帧可以拥有不同的显示位置。
 
 ## 先算出想走的位移
 
@@ -23,7 +24,38 @@
 1. 行走让水平速度接近目标。跳跃先更新向上速度并切入空中模式。空中不推摇杆时保留水平动量，转向时限制单步加速度，竖直方向受重力影响。
 2. 从平台边缘直接走出去也会占用地面那次跳跃。空中再次按下时，剩余次数决定能否重设向上速度。落地才重新计数，按住按键不会用完二段跳。
 3. [滑铲进入和起身](../../crates/engine-mover/src/traversal.rs#L96) 会改变有效胶囊高度。时间到了、尝试跳跃或离地时，若查询显示头顶仍有障碍，角色会先维持低姿态。
-4. 在基础模式之后依序混合 [分层移动](../../crates/engine-mover/src/layered.rs#L13)。冲刺覆盖速度，击退叠加一段衰减速度，也可按权重混合。先覆盖再叠加和反过来会有不同结果。普通移动若还收到非零外部根位移，会用它除以步长得到提议速度。执行翻越时跳过分层混合。
+4. 在基础模式之后依序混合 [分层移动](../../crates/engine-mover/src/layered.rs)。冲刺覆盖速度，击退叠加一段衰减速度，也可按权重混合。先覆盖再叠加和反过来会有不同结果。普通移动若还收到非零外部根位移，会用它除以步长得到提议速度。执行翻越时跳过分层混合。
+
+## 用动画图驱动固定步
+
+例如角色做一段带根位移的侧闪，镜头只有 30 FPS，模拟每秒走 60 步。两步之间可能撞墙或离开支撑面。先对整帧动画算一个位移再均分会丢失中间的轨迹变化。现在可以在 `pose-graphs/evaluation.json` 中声明动作，让每一步都独立取样。
+
+```json
+{
+  "root":"body",
+  "mover_actions":{
+    "sidestep":{"clip":"strafe-left_41","rate":1.0,"mix":"override"},
+    "assist":{"clip":"walk_41","mix":{"blend":0.5},"drive_facing":true}
+  },
+  "nodes":[
+    {"id":"stride","op":"motion_match"},
+    {"id":"body","op":"mover","input":"stride"}
+  ]
+}
+```
+
+示例片段取自测试动作库，场景需要用本库的完整片段名。通过 `AgentUpdate.motion_graph` 取得当前求值图，缓存 `motion_action("sidestep")` 的句柄。提交 `MotionCommand::Play(Playback { action, serial, mirrored: false })` 开始动作，改序号重播，或发 `Stop` 解除驱动。图代次变化时重新解析。普通移动可以一直不提交动作。
+
+1. [固定步播放器](../../crates/engine-mover/src/mover/playback.rs) 以模拟步号过滤重复和重叠计划。动作时间只按实际接纳的步数前进。暂停与零步帧不消耗动作。传送清空历史。翻越期间接触轨迹独占根运动。
+2. [MotionProgram](../../crates/engine-core/src/motion/program.rs) 只读动作数据，接收预测位移、位置、朝向、速度和上一模拟步实际接受的位移。[UAF 实现](../../crates/engine-uaf/src/program/mover.rs) 通过累计根轨迹按小数帧插值取差，镜像局部横向位移，转入世界坐标。`drive_facing` 使用片段的最短航向差。固定步动作播到末样本结束。
+3. 依次组合移动模式、按加入顺序排列的分层移动、外部位移、动作图提议。动作图可使用 `additive`、`override` 或 `blend`。动作库根轨迹在水平面上工作，跳跃和重力继续控制竖直速度。随后才执行碰撞扫掠与支撑修正。
+4. `mover.steps()` 在本轮按步记录原始动画提议、混合提议、碰撞后结果、支撑物和动作游标。翻越还附带路径、接触点和相位。用 `display_motion(alpha)` 和脚底插值同一对步。动画图里的 `mover` 节点使用返回的帧和镜像位，无动作时走输入分支。实际根位移供动画读取，避免世界位移执行两次。
+
+## 回放边界
+
+`MoverComponent::checkpoint` 包含未消费的按键、分层移动计时、动作游标和上一对显示姿态。自定义 `LayeredMove` 可以实现 Clone 或提供 `SnapshotLayer`。从 `AgentView::checkpoint` 可同时捕获动画图的活跃路径、Trait 实例、播放器和姿态历史。恢复时校验实体代次和动画图布局，校验失败不会写入另一半。
+
+这是进程内的角色快照。复演要提供相同的步计划、控制命令和碰撞查询世界。快照不含 AI 决策、流送分区、整个物理场景或网络协议。[测试](../../crates/engine-uaf/tests/traversal/fixed_step.rs) 覆盖跨帧率行程、墙体截断、重复和交叠步、镜像、重播与分层回放。
 
 ## 一段护栏与一座平台
 
@@ -38,15 +70,15 @@
 
 ## 再把提议变成实际移动
 
-[碰撞与滑动](../../crates/engine-mover/src/mover.rs#L316) 从速度乘步长得到本步位移。胶囊扫掠返回的 `toi` 是这段位移中可前进的比例。先走到接触前留一点间隙，再用剩余位移点乘接触法线。指向墙内的分量被减掉，沿墙的分量再做一次扫掠，直到走完、停止或达到迭代上限。第二面墙也能挡住角色。翻越途中撞上阻挡前进的陡面还会中断路径。
+[碰撞与滑动](../../crates/engine-mover/src/mover.rs) 从速度乘步长得到本步位移。胶囊扫掠返回的 `toi` 是这段位移中可前进的比例。先走到接触前留一点间隙，再用剩余位移点乘接触法线。指向墙内的分量被减掉，沿墙的分量再做一次扫掠，直到走完、停止或达到迭代上限。第二面墙也能挡住角色。翻越途中撞上阻挡前进的陡面还会中断路径。
 
-[脚底支撑](../../crates/engine-mover/src/mover.rs#L359) 只在没有明显上升、且翻越已到末尾或没有翻越时吸附。原先贴地的角色能向下寻找更远一点，便于下台阶。空中角色使用较短距离，减少提前着陆。命中带上抛冲量的表面时会立即再次离地。正常着陆记录碰撞前的向下速度，清空竖直速度和跳跃次数。翻越事件记录包含支撑修正的实际根位移。
+[脚底支撑](../../crates/engine-mover/src/mover.rs) 只在没有明显上升、且翻越已到末尾或没有翻越时吸附。原先贴地的角色能向下寻找更远一点，便于下台阶。空中角色使用较短距离，减少提前着陆。命中带上抛冲量的表面时会立即再次离地。正常着陆记录碰撞前的向下速度，清空竖直速度和跳跃次数。翻越事件记录包含支撑修正的实际根位移。
 
 ## 交给动画和渲染的两份结果
 
-[轨迹预测](../../crates/engine-mover/src/mover.rs#L440) 在几个未来时刻让当前速度逐渐接近期望速度，再将水平偏移和朝向转回角色局部空间。动画可以据此挑选起步、变向或制动的片段。预测没有提前扫过未来的墙，下一步仍需查询。接触点交给动画系统做手脚约束，骨骼修正不能再把胶囊移动一次。
+[轨迹预测](../../crates/engine-mover/src/mover.rs) 在几个未来时刻让当前速度逐渐接近期望速度，再将水平偏移和朝向转回角色局部空间。动画可以据此挑选起步、变向或制动的片段。预测没有提前扫过未来的墙，下一步仍需查询。接触点交给动画系统做手脚约束，骨骼修正不能再把胶囊移动一次。
 
-[display_pose](../../crates/engine-mover/src/mover.rs#L221) 在最后两个固定步之间插值供显示，下一步从同步状态继续。[传送分支](../../crates/engine-runtime/src/runtime.rs#L256) 重置角色后直接结束该次推进，避免在新区块尚未进入查询世界时沿旧地面继续积分。
+[display_pose](../../crates/engine-mover/src/mover.rs) 在最后两个固定步之间插值供显示，下一步从同步状态继续。[传送分支](../../crates/engine-runtime/src/runtime.rs) 重置角色后直接结束该次推进，避免在新区块尚未进入查询世界时沿旧地面继续积分。
 
 ## 工作区依赖
 
@@ -58,10 +90,11 @@
 
 ## 验证
 
-先跑 [无步帧短按](../../crates/engine-mover/src/mover.rs#L504)、[长按和落地](../../crates/engine-mover/src/mover.rs#L526) 与 [冲刺和预测](../../crates/engine-mover/src/layered.rs#L84)。再看 [场景移动测试](../../apps/citadel-studio/src/capture/tests/dispatch.rs#L8) 如何把控制器、碰撞和动画接起来。
+先跑 [无步帧短按](../../crates/engine-mover/src/mover.rs)、[长按和落地](../../crates/engine-mover/src/mover.rs) 与 [冲刺和预测](../../crates/engine-mover/src/layered.rs)。再看 [场景移动测试](../../apps/citadel-studio/src/capture/tests/dispatch.rs#L8) 如何把控制器、碰撞和动画接起来。
 
 ```powershell
 cargo test --locked -p engine-mover
+cargo test --locked -p engine-uaf --test traversal fixed_step
 ```
 
 以下集成测试需要 Vulkan 设备和已处理的 Afterlight 资产，常规测试会跳过它。

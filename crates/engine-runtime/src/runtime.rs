@@ -102,6 +102,34 @@ pub struct AgentView<'a> {
     pub uaf: &'a UafInstance,
 }
 
+/// An opt-in, in-process checkpoint for resimulating a character against a
+/// supplied input/query stream. Does not roll back the physics scene or AI.
+#[derive(Clone)]
+pub struct AgentCheckpoint {
+    mover: engine_mover::MoverCheckpoint,
+    animation: UafInstance,
+}
+impl AgentView<'_> {
+    pub fn checkpoint(&self) -> AgentCheckpoint {
+        AgentCheckpoint {
+            mover: self.mover.checkpoint(),
+            animation: self.uaf.clone(),
+        }
+    }
+}
+impl AgentCheckpoint {
+    pub fn restore(&self, mover: &mut MoverComponent, animation: &mut UafInstance) -> bool {
+        if mover.entity != animation.entity
+            || !animation.can_restore(&self.animation)
+            || !mover.restore(&self.mover)
+        {
+            return false;
+        }
+        animation.clone_from(&self.animation);
+        true
+    }
+}
+
 struct RigBinding {
     skeleton: Arc<SkeletonAsset>,
     bank: Arc<MotionBank>,
@@ -182,6 +210,7 @@ pub trait AgentBehavior: Send + Sync {
 
 pub struct AgentUpdate<'a> {
     pub mover: &'a MoverComponent,
+    pub motion_graph: Option<&'a engine_uaf::EvaluationGraph>,
     pub query: Option<&'a dyn engine_physics::PhysicsSceneQuery>,
     pub time: FrameTime,
     pub impact: f32,
@@ -202,7 +231,7 @@ struct ControllerJob<'a> {
     mover: &'a mut MoverComponent,
     behavior: &'a mut dyn AgentBehavior,
     output: &'a mut MovementResult,
-    motion_graph: Option<&'a engine_uaf::AnimationGraph>,
+    motion_bank: Option<&'a engine_uaf::MotionBank>,
 }
 
 struct MovementResult {
@@ -238,7 +267,7 @@ impl NpcMoverSystem {
                     mover.reset_frame();
                 }
                 if time.input.dt() == 0. {
-                    mover.events = Default::default();
+                    mover.clear_step_events();
                     continue;
                 }
                 let player_input = player
@@ -247,6 +276,7 @@ impl NpcMoverSystem {
                 if job.systems.ai || player_input.is_some() {
                     job.motion = controller.behavior.update(AgentUpdate {
                         mover,
+                        motion_graph: controller.motion_bank.map(|b| b.graph.evaluation()),
                         query: Some(&query),
                         time,
                         impact: job.impact_now,
@@ -266,13 +296,16 @@ impl NpcMoverSystem {
                 if let Some(dash) = job.motion.dash.take() {
                     mover.queue_layered_move(Box::new(dash));
                 }
-                job.prediction = mover.simulate_with_motion(
+                job.prediction = mover.simulate_with_graph(
                     &job.motion.input,
                     Some(query),
                     time.steps,
                     controller
-                        .motion_graph
-                        .map(|g| g as &dyn engine_mover::TraversalMotion),
+                        .motion_bank
+                        .map(|b| &b.graph as &dyn engine_mover::TraversalMotion),
+                    controller
+                        .motion_bank
+                        .map(|b| b as &dyn engine_mover::MotionProgram),
                 );
                 let pos = mover.state.position;
                 job.ground_offset = mover
@@ -745,6 +778,29 @@ mod controller_tests {
     }
 
     #[test]
+    fn paired_checkpoint_restores_both_components_or_neither() {
+        let id = EntityId::new(3, 1);
+        let mut mover = MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY);
+        let mut uaf = UafInstance::new(id, 1, 0., false);
+        let checkpoint = AgentView {
+            entity: id,
+            mover: &mover,
+            uaf: &uaf,
+        }
+        .checkpoint();
+        mover.teleport(DVec3::Y);
+        uaf.current_sample = 42;
+        uaf.entity = EntityId::new(3, 2);
+        assert!(!checkpoint.restore(&mut mover, &mut uaf));
+        assert_eq!(mover.state.position, DVec3::Y);
+        assert_eq!(uaf.current_sample, 42);
+        uaf.entity = id;
+        assert!(checkpoint.restore(&mut mover, &mut uaf));
+        assert_eq!(mover.state.position, DVec3::ZERO);
+        assert_eq!(uaf.current_sample, 0);
+    }
+
+    #[test]
     fn controller_batch_preserves_actor_order_and_honors_serial_behaviors() {
         let pool = WorkerPool::new("controllers-test", 2);
         let simulate = |all_safe: bool| {
@@ -786,7 +842,7 @@ mod controller_tests {
                 .map(|(a, output)| ControllerJob {
                     mover: &mut a.mover,
                     behavior: a.behavior.as_mut(),
-                    motion_graph: None,
+                    motion_bank: None,
                     output,
                 })
                 .collect();

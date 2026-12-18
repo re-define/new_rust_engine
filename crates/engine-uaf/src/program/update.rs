@@ -72,8 +72,11 @@ impl EvaluationGraph {
                     }
                     walk.mix(&self.branches[slot], route);
                 }
+                Op::Mover(_) if signals.motion.is_some() => {}
                 Op::Traversal(_) if signals.traversal.is_some() => {}
-                Op::Modify(i, _) | Op::Traversal(i) | Op::Decorate(i) => walk.push(i),
+                Op::Modify(i, _) | Op::Mover(i) | Op::Traversal(i) | Op::Decorate(i) => {
+                    walk.push(i)
+                }
                 Op::Blend { base, start, end } => walk.layers(
                     base,
                     &self.layers[start..end],
@@ -168,6 +171,11 @@ impl EvaluationGraph {
             overlay: inst.upper_body_overlay,
             grounded: ctx.physics.grounded,
             traversal,
+            motion: ctx
+                .physics
+                .motion
+                .and_then(|sample| self.motion_pose(sample)),
+            playback: ctx.physics.motion.map(|s| s.playback),
             inertializing: false,
         };
         self.resolve_walk(signals, ctx, inst, rebind);
@@ -178,7 +186,9 @@ impl EvaluationGraph {
         stats.revision = stats.revision.wrapping_add(1);
         let playing = self.matching.iter().any(|&id| stats.active.contains(id));
         stats.locomotion_background = !self.matching.is_empty() && !playing;
-        let changed = !stats.newly_relevant.is_empty() || !stats.deactivated.is_empty();
+        let changed = signals.playback != inst.program.signals.playback
+            || !stats.newly_relevant.is_empty()
+            || !stats.deactivated.is_empty();
         let (from, fraction) = (inst.current_sample, inst.sample_fraction);
         let mut root = if !self.matching.is_empty() {
             stack
@@ -193,6 +203,12 @@ impl EvaluationGraph {
             || ctx.physics.traversal_root.yaw_delta != 0.
         {
             root = ctx.physics.traversal_root;
+            if let Some(extra) = ctx.physics.motion_root {
+                root.translation += extra.translation;
+                root.yaw_delta += extra.yaw_delta;
+            }
+        } else if ctx.physics.motion_root.is_some() || signals.motion.is_some() {
+            root = ctx.physics.motion_root.unwrap_or_default();
         } else if playing {
             root = stack.warping.warp_root_motion(ctx, inst, root);
         }

@@ -1,7 +1,12 @@
 //! Data exchanged by character movement and animation. Movement owns collision
 //! and accepts a path. Animation can choose and sample it without a physics world.
+mod program;
 use crate::EntityId;
 use glam::{DVec3, Vec3};
+pub use program::{
+    MotionAction, MotionCommand, MotionMix, MotionProgram, MotionProposal, MotionSample,
+    MotionStep, Playback,
+};
 use serde::{Deserialize, Serialize};
 
 /// Animation root displacement, in metres and radians.

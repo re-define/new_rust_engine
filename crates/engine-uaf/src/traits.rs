@@ -27,6 +27,8 @@ pub struct PhysicsAnimFeedback {
     pub jump_speed: f32,
     pub traversal: Option<crate::TraversalPose>,
     pub traversal_root: RootMotionDelta,
+    pub motion: Option<engine_core::motion::MotionSample>,
+    pub motion_root: Option<RootMotionDelta>,
     pub slide_phase: Option<f32>,
     pub dashing: bool,
     pub landing_speed: f32,

@@ -90,7 +90,8 @@ impl Definition {
                     local(group);
                 }
             }
-            Self::Alias { input }
+            Self::Mover { input }
+            | Self::Alias { input }
             | Self::Inertialize { input }
             | Self::FootIk { input }
             | Self::UpperBody { input }

@@ -10,6 +10,8 @@ use engine_core::{
 use engine_physics::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, QueryWorld};
 use glam::Quat;
 
+#[path = "traversal/fixed_step.rs"]
+mod fixed_step;
 #[path = "support/motion.rs"]
 mod motion;
 fn graph() -> &'static AnimationGraph {

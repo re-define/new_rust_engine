@@ -97,12 +97,11 @@ impl EngineRuntime {
                 jobs.push(ControllerJob {
                     mover,
                     behavior: controller.behavior.as_mut(),
-                    motion_graph: self
+                    motion_bank: self
                         .locomotion_sets
                         .get(&output.skeleton)
-                        .map(|s| &s.0)
-                        .or(self.motion_bank.as_ref())
-                        .map(|bank| &bank.graph),
+                        .map(|s| s.0.as_ref())
+                        .or(self.motion_bank.as_deref()),
                     output,
                 });
             }
@@ -244,6 +243,16 @@ impl EngineRuntime {
                         )
                     }),
                     ground_height_offset: ground_offset,
+                    motion: if active {
+                        mover.display_motion(frame.ctx.time.steps.alpha)
+                    } else {
+                        None
+                    },
+                    motion_root: if active {
+                        mover.events.motion_root
+                    } else {
+                        None
+                    },
                     traversal_root: if active {
                         mover.events.traversal_root
                     } else {
@@ -257,6 +266,7 @@ impl EngineRuntime {
                     || !controller.warp_targets.is_empty()
                     || !mover.state.grounded
                     || mover.sliding()
+                    || physics.motion.is_some()
                     || mover.state.dashing
                     || impact_now > 2.0;
                 let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;

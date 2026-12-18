@@ -6,7 +6,7 @@ enum Task {
     MotionMatch,
     Previous,
     Reference,
-    Sequence(usize, usize, f32),
+    Sequence(mover::Sample),
     Traversal(TraversalSample),
     Modify(Modifier),
     Push,
@@ -80,11 +80,17 @@ impl EvaluationVm {
                     let seq = &graph.sequences[clock];
                     let t = inst.program.clocks.frames[clock];
                     let a = (t.floor() as usize).min(seq.len - 1);
-                    self.tasks.push(Task::Sequence(
-                        seq.start + a,
-                        seq.start + (a + 1) % seq.len,
-                        t.fract() as f32,
-                    ));
+                    self.tasks.push(Task::Sequence(mover::Sample {
+                        a: seq.start + a,
+                        b: seq.start + (a + 1) % seq.len,
+                        t: t.fract() as f32,
+                        mirrored: inst.mirrored,
+                    }));
+                }
+                Op::Mover(_) => {
+                    if let Some(sample) = signals.motion {
+                        self.tasks.push(Task::Sequence(sample));
+                    }
                 }
                 Op::Branch(_) if edges.is_empty() => self.tasks.push(Task::Reference),
                 Op::Traversal(_) => {
@@ -169,8 +175,8 @@ impl EvaluationVm {
                     ctx.bank.graph.sample_action(sample, &mut inst.current_pose);
                     stats.samples += 1;
                 }
-                Task::Sequence(a, b, t) => {
-                    sample_pose(ctx.bank, a, b, t, inst.mirrored, &mut inst.current_pose);
+                Task::Sequence(mover::Sample { a, b, t, mirrored }) => {
+                    sample_pose(ctx.bank, a, b, t, mirrored, &mut inst.current_pose);
                     stats.samples += 1;
                 }
                 Task::Modify(modifier) => match modifier {

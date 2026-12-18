@@ -1,10 +1,13 @@
+mod playback;
 use crate::TraversalPath;
 use crate::layered::{LayeredMove, MixMode};
 use crate::modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
 use engine_core::EntityId;
+use engine_core::motion::{MotionCommand, MotionProgram};
 pub use engine_core::motion::{RootMotionDelta, TrajectoryPoint, TrajectoryPrediction};
 use engine_physics::PhysicsSceneQuery;
 use glam::{DVec3, Quat, Vec3};
+pub use playback::{MoverCheckpoint, StepReport};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -18,6 +21,8 @@ pub struct MovementEvents {
     pub slide_ended: bool,
     /// Root displacement actually accepted by collision over this frame.
     pub traversal_root: RootMotionDelta,
+    /// Accumulated collision-authoritative delta for program-driven substeps.
+    pub motion_root: Option<RootMotionDelta>,
 }
 
 /// Authoritative Mover 2.0 state (pure data; safe to snapshot, network, or rollback).
@@ -69,6 +74,7 @@ pub struct MoverInputCmd {
     pub slide_pressed: bool,
     pub sprint_down: bool,
     pub warped_root_motion: Option<RootMotionDelta>,
+    pub animation: Option<MotionCommand>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,8 +83,10 @@ pub struct ProposedMove {
     pub delta_yaw: f32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MovementFrame {
+    player: playback::Player,
+    reports: Vec<StepReport>,
     last_step: u64,
     previous: Option<(DVec3, Quat)>,
     prediction: TrajectoryPrediction,
@@ -88,6 +96,7 @@ struct MovementFrame {
 }
 
 /// Mover 2.0 controller instance bound to a movable entity.
+#[derive(Clone)]
 pub struct MoverComponent {
     pub entity: EntityId,
     pub state: MoverSyncState,
@@ -170,7 +179,24 @@ impl MoverComponent {
         plan: engine_core::time::StepPlan,
         motion: Option<&dyn crate::TraversalMotion>,
     ) -> TrajectoryPrediction {
-        self.events = MovementEvents::default();
+        self.simulate_with_graph(input, query, plan, motion, None)
+    }
+
+    pub fn simulate_with_graph(
+        &mut self,
+        input: &MoverInputCmd,
+        query: Option<engine_physics::QueryView<'_>>,
+        plan: engine_core::time::StepPlan,
+        motion: Option<&dyn crate::TraversalMotion>,
+        program: Option<&dyn MotionProgram>,
+    ) -> TrajectoryPrediction {
+        if plan.count > 0 && plan.last_step <= self.frame.last_step {
+            return self.frame.prediction;
+        }
+        self.clear_step_events();
+        if let Some(command) = input.animation {
+            self.frame.player.pending = Some(command);
+        }
         let buttons = u8::from(input.jump_pressed)
             | (u8::from(input.vault_pressed) << 1)
             | (u8::from(input.slide_pressed) << 2);
@@ -181,7 +207,8 @@ impl MoverComponent {
             pending.translation += delta.translation;
             pending.yaw_delta += delta.yaw_delta;
         }
-        let steps = plan.count;
+        let steps =
+            (plan.count as u64).min(plan.last_step.saturating_sub(self.frame.last_step)) as u32;
         if steps > 0 {
             let mut cmd = *input;
             cmd.warped_root_motion = self.frame.pending_root.take().map(|mut root| {
@@ -189,7 +216,7 @@ impl MoverComponent {
                 root.yaw_delta /= steps as f32;
                 root
             });
-            for (index, step_id) in plan.ids().enumerate() {
+            for (index, step_id) in plan.ids().enumerate().skip((plan.count - steps) as usize) {
                 self.frame.last_step = step_id;
                 cmd.jump_pressed = self.frame.pending_buttons & 1 != 0;
                 cmd.vault_pressed = self.frame.pending_buttons & 2 != 0;
@@ -201,6 +228,7 @@ impl MoverComponent {
                     &cmd,
                     substep.as_ref().map(|q| q as &dyn PhysicsSceneQuery),
                     motion,
+                    program,
                     engine_core::time::FIXED_DT,
                 );
             }
@@ -211,6 +239,13 @@ impl MoverComponent {
     /// A sleeping controller can miss ticks. Never integrate the gap on wake.
     pub fn last_step_id(&self) -> Option<u64> {
         (self.frame.last_step != 0).then_some(self.frame.last_step)
+    }
+
+    /// Clear transient step publications on a paused display frame without
+    /// losing held buttons, the active player or its interpolation pair.
+    pub fn clear_step_events(&mut self) {
+        self.events = MovementEvents::default();
+        self.frame.reports.clear();
     }
 
     pub fn reset_frame(&mut self) {
@@ -241,6 +276,7 @@ impl MoverComponent {
         input: &MoverInputCmd,
         query: Option<&dyn PhysicsSceneQuery>,
         motion: Option<&dyn crate::TraversalMotion>,
+        program: Option<&dyn MotionProgram>,
         dt: f32,
     ) -> TrajectoryPrediction {
         let dt = dt.clamp(1e-4, 0.05);
@@ -271,7 +307,11 @@ impl MoverComponent {
                 self.events.jump = self.state.jumps;
             }
         }
-        let traversing = self.state.traversal.is_some();
+        let traversal = self.state.traversal;
+        let traversing = traversal.is_some();
+        let traversal_phase = traversal.map_or(0., |path| {
+            ((self.state.mode_time + dt) / path.duration_s).min(1.)
+        });
         self.state.dashing = false;
         // 1. Base mode proposed move
         let mut proposed = self.active_mode_ref().generate_move(input, &self.state, dt);
@@ -282,24 +322,9 @@ impl MoverComponent {
             self.state.dashing |= self.layered_moves[i].is_dash();
             let mix = self.layered_moves[i].mix_mode();
             let (lm_move, finished) = self.layered_moves[i].generate_move(&self.state, dt);
-            match mix {
-                MixMode::Additive => {
-                    proposed.linear_velocity += lm_move.linear_velocity;
-                    proposed.delta_yaw += lm_move.delta_yaw;
-                }
-                MixMode::Override => {
-                    proposed.linear_velocity = lm_move.linear_velocity;
-                    proposed.delta_yaw = lm_move.delta_yaw;
-                }
-                MixMode::Blend(w) => {
-                    let w = w.clamp(0.0, 1.0);
-                    proposed.linear_velocity =
-                        proposed.linear_velocity.lerp(lm_move.linear_velocity, w);
-                    proposed.delta_yaw = proposed.delta_yaw * (1.0 - w) + lm_move.delta_yaw * w;
-                }
-            }
+            proposed.mix(mix, lm_move);
             if finished {
-                self.layered_moves.swap_remove(i);
+                self.layered_moves.remove(i);
             } else {
                 i += 1;
             }
@@ -312,6 +337,9 @@ impl MoverComponent {
             }
             proposed.delta_yaw += rm.yaw_delta;
         }
+
+        let graph_motion = self.graph_step(program, &mut proposed, dt);
+        let initial_orientation = self.state.orientation;
 
         // 3. Resolve only inward velocity. A second sweep prevents sliding
         // through a corner. Keep a small gap above the supporting surface.
@@ -403,7 +431,10 @@ impl MoverComponent {
         }
 
         // Smooth orientation toward explicit look_dir (preserves strafing & backward retreat) or movement velocity
-        if traversing || proposed.delta_yaw.abs() > 1e-5 {
+        if traversing
+            || graph_motion.is_some_and(|(_, facing)| facing)
+            || proposed.delta_yaw.abs() > 1e-5
+        {
             self.state.orientation =
                 (Quat::from_rotation_y(proposed.delta_yaw) * self.state.orientation).normalize();
         } else {
@@ -421,6 +452,31 @@ impl MoverComponent {
                     self.state.orientation.slerp(target_q, (dt * 10.0).min(1.0));
             }
         }
+
+        let rotation = self.state.orientation * initial_orientation.inverse();
+        let forward = rotation * Vec3::Z;
+        let accepted = RootMotionDelta {
+            translation: (self.state.position - step_start).as_vec3(),
+            yaw_delta: forward.x.atan2(forward.z),
+        };
+        if graph_motion.is_some() {
+            let total = self.events.motion_root.get_or_insert_with(Default::default);
+            total.translation += accepted.translation;
+            total.yaw_delta += accepted.yaw_delta;
+        }
+        self.frame.player.accepted = accepted;
+        self.frame.reports.push(StepReport {
+            step_id: self.frame.last_step,
+            sample: self.frame.player.current,
+            traversal,
+            traversal_phase,
+            animation: graph_motion
+                .map(|(delta, _)| delta)
+                .or(input.warped_root_motion),
+            proposed: proposed.delta(dt),
+            accepted,
+            support: self.state.support,
+        });
 
         // 4. Mode transitions
         self.state.mode_time += dt;

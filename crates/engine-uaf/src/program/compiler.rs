@@ -16,6 +16,8 @@ struct Description {
     subgraphs: BTreeMap<String, link::Template>,
     nodes: Vec<NamedNode>,
     #[serde(default)]
+    mover_actions: BTreeMap<String, mover::Spec>,
+    #[serde(default)]
     masks: BTreeMap<String, MaskSpec>,
     #[serde(default)]
     parameters: BTreeMap<String, Parameter>,
@@ -68,6 +70,9 @@ enum Definition {
         rows: Vec<slot::Row>,
         #[serde(default)]
         blend_s: f32,
+    },
+    Mover {
+        input: String,
     },
     MotionMatch {
         footsteps: Option<[Arc<str>; 2]>,
@@ -282,6 +287,7 @@ impl EvaluationGraph {
                     branches.push(Branch { inputs, driver });
                     Op::Branch(branches.len() - 1)
                 }
+                Mover { input } => Op::Mover(child(&input)?),
                 MotionMatch { footsteps: events } => {
                     matching.push(index);
                     if let Some(events) = events {
@@ -447,6 +453,7 @@ impl EvaluationGraph {
             sequences,
             groups,
             layout,
+            actions: mover::Actions::compile(description.mover_actions, clips)?,
             branches,
             bindings: bindings.into(),
             state_size,
