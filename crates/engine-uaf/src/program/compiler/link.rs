@@ -103,7 +103,7 @@ impl Definition {
                 local(a);
                 local(b);
             }
-            Self::BlendStack { base, layers } => {
+            Self::BlendStack { base, layers, .. } => {
                 local(base);
                 for layer in layers {
                     local(&mut layer.input);

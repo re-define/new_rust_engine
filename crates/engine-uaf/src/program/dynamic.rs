@@ -1,0 +1,340 @@
+//! Owned action graphs. Requests enter the next Update, never a partially
+//! evaluated VM. Each activation owns its clocks, state machines and traits.
+use super::*;
+use anyhow::{Context, Result, ensure};
+use engine_core::EntityId;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Spec {
+    pub graph: serde_json::Value,
+    pub mask: Option<String>,
+    #[serde(default)]
+    pub additive: bool,
+    #[serde(default)]
+    blend_in_s: f32,
+    #[serde(default)]
+    blend_out_s: f32,
+    until: Option<String>,
+}
+
+pub(super) struct Action {
+    pub name: Arc<str>,
+    pub graph: EvaluationGraph,
+    pub mask: Mask,
+    pub additive: bool,
+    fade_in: f32,
+    fade_out: f32,
+    until: Option<usize>,
+}
+impl Action {
+    pub fn compile(name: String, spec: Spec, mask: Mask, graph: EvaluationGraph) -> Result<Self> {
+        ensure!(
+            !name.trim().is_empty()
+                && [spec.blend_in_s, spec.blend_out_s]
+                    .iter()
+                    .all(|d| d.is_finite() && *d >= 0.),
+            "invalid duration or action name '{name}'"
+        );
+        let until = spec.until.map(|n| graph.layout.sequence(&n)).transpose()?;
+        if let Some(clock) = until {
+            ensure!(
+                !graph.sequences[clock].looping,
+                "action {name} cannot finish on a looping player"
+            );
+        }
+        Ok(Self {
+            name: name.into(),
+            graph,
+            mask,
+            additive: spec.additive,
+            fade_in: spec.blend_in_s,
+            fade_out: spec.blend_out_s,
+            until,
+        })
+    }
+}
+pub(super) struct Stack {
+    pub node: usize,
+    pub actions: Vec<Action>,
+}
+
+/// Scoped to the actor, graph revision and owning stack. Stable through
+/// compaction and checkpoint restore, even with repeated copies of one action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LayerId {
+    actor: EntityId,
+    graph: u64,
+    pub(super) stack: usize,
+    serial: u64,
+}
+impl LayerId {
+    pub fn serial(self) -> u64 {
+        self.serial
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerPhase {
+    Queued,
+    Entering,
+    Playing,
+    Leaving,
+}
+
+pub struct LayerView<'a> {
+    pub id: LayerId,
+    pub name: &'a str,
+    pub phase: LayerPhase,
+    pub weight: f32,
+    pub graph: &'a EvaluationGraph,
+    pub instance: &'a UafInstance,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Playing {
+    pub id: LayerId,
+    pub action: usize,
+    pub instance: Box<UafInstance>,
+    pub phase: LayerPhase,
+    pub weight: f32,
+    stop: bool,
+    elapsed: f32,
+    from: f32,
+}
+
+#[derive(Default, Clone, Debug)]
+pub(super) struct State {
+    serial: u64,
+    pub entries: Vec<Playing>,
+}
+
+impl EvaluationGraph {
+    pub(crate) fn instance_history_scope(
+        &self,
+        actor: &UafInstance,
+        indexed: bool,
+    ) -> crate::HistoryScope {
+        let mut scope = self.history_scope(indexed);
+        if actor.program.layers.is_some() {
+            for entry in self.layers(actor) {
+                scope = scope.max(entry.graph.instance_history_scope(entry.instance, indexed));
+            }
+        }
+        scope
+    }
+
+    /// Push an independently ticking instance. Starting two copies of the
+    /// same action is supported. The base graph retains movement authority.
+    pub fn push_layer(
+        &self,
+        actor: &mut UafInstance,
+        stack: &str,
+        action: &str,
+    ) -> Result<LayerId> {
+        let (slot, def) = self
+            .stacks
+            .iter()
+            .enumerate()
+            .find(|(_, s)| self.nodes[s.node].name.as_ref() == stack)
+            .with_context(|| format!("unknown dynamic stack '{stack}'"))?;
+        let index = def
+            .actions
+            .iter()
+            .position(|a| a.name.as_ref() == action)
+            .with_context(|| format!("unknown action '{action}' on '{stack}'"))?;
+        let mut child = Box::new(UafInstance::new(
+            actor.entity,
+            actor.current_pose.rotations.len(),
+            actor.phase_offset,
+            actor.upper_body_overlay,
+        ));
+        child
+            .desired_clip_range
+            .clone_from(&actor.desired_clip_range);
+        child.mirrored = actor.mirrored;
+        child.playback_speed = actor.playback_speed;
+        let state = actor.program.layers.get_or_insert_with(Default::default);
+        state.serial = state
+            .serial
+            .checked_add(1)
+            .context("layer serial exhausted")?;
+        let id = LayerId {
+            actor: actor.entity,
+            graph: self.id,
+            stack: slot,
+            serial: state.serial,
+        };
+        state.entries.push(Playing {
+            id,
+            action: index,
+            instance: child,
+            phase: LayerPhase::Queued,
+            weight: 0.,
+            stop: false,
+            elapsed: 0.,
+            from: 0.,
+        });
+        Ok(id)
+    }
+
+    pub fn layers<'a>(&'a self, actor: &'a UafInstance) -> impl Iterator<Item = LayerView<'a>> {
+        actor
+            .program
+            .layers
+            .iter()
+            .flat_map(|s| &s.entries)
+            .filter(|p| p.id.graph == self.id)
+            .map(|p| {
+                let a = &self.stacks[p.id.stack].actions[p.action];
+                LayerView {
+                    id: p.id,
+                    name: &a.name,
+                    phase: p.phase,
+                    weight: p.weight,
+                    graph: &a.graph,
+                    instance: &p.instance,
+                }
+            })
+    }
+
+    /// Route parameter and event writes through the child graph's own handles.
+    pub fn layer_mut<'a>(
+        &'a self,
+        actor: &'a mut UafInstance,
+        id: LayerId,
+    ) -> Option<(&'a EvaluationGraph, &'a mut UafInstance)> {
+        if self.id != id.graph || actor.entity != id.actor {
+            return None;
+        }
+        let p = actor
+            .program
+            .layers
+            .as_mut()?
+            .entries
+            .iter_mut()
+            .find(|p| p.id == id)?;
+        Some((
+            &self.stacks[id.stack].actions[p.action].graph,
+            &mut p.instance,
+        ))
+    }
+
+    pub fn stop_layer(&self, actor: &mut UafInstance, id: LayerId) -> bool {
+        if id.graph != self.id || id.actor != actor.entity {
+            return false;
+        }
+        if let Some(p) = actor
+            .program
+            .layers
+            .as_mut()
+            .and_then(|s| s.entries.iter_mut().find(|p| p.id == id))
+        {
+            p.stop = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Playing {
+    fn release(&mut self, parent: &mut timeline::Clocks) {
+        let p = &mut self.instance.program;
+        p.clocks.events.clear();
+        p.clocks.reset();
+        if let Some(layers) = p.layers.as_mut() {
+            for entry in &mut layers.entries {
+                entry.release(&mut p.clocks);
+            }
+        }
+        p.memory.exit(&self.instance.last_update.active);
+        parent.forward(&p.clocks, self.id);
+    }
+
+    fn advance(&mut self, spec: &Action, dt: f32) -> bool {
+        if self.stop && self.phase != LayerPhase::Leaving {
+            if self.phase == LayerPhase::Queued || spec.fade_out <= 0. || self.weight <= 0. {
+                return false;
+            }
+            self.from = self.weight;
+            self.elapsed = 0.;
+            self.phase = LayerPhase::Leaving;
+        }
+        if self.phase == LayerPhase::Queued {
+            self.phase = LayerPhase::Entering;
+        } else {
+            self.elapsed += dt.max(0.);
+        }
+        match self.phase {
+            LayerPhase::Entering => {
+                if self.elapsed >= spec.fade_in {
+                    self.phase = LayerPhase::Playing;
+                    self.weight = 1.;
+                } else {
+                    self.weight = self.elapsed / spec.fade_in;
+                }
+            }
+            LayerPhase::Leaving => {
+                if self.elapsed >= spec.fade_out {
+                    return false;
+                }
+                self.weight = self.from * (1. - self.elapsed / spec.fade_out);
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+impl State {
+    pub fn update(
+        &mut self,
+        graph: &EvaluationGraph,
+        stack: &TraitStack,
+        ctx: &UafEvalContext,
+        active: &NodeSet,
+        parent: &mut timeline::Clocks,
+        history: &mut crate::PoseHistory,
+    ) -> bool {
+        let mut refresh = false;
+        self.entries.retain_mut(|p| {
+            let id = p.id;
+            if id.graph != graph.id || !active.contains(graph.stacks[id.stack].node) {
+                p.release(parent);
+                refresh = true;
+                return false;
+            }
+            let spec = &graph.stacks[id.stack].actions[p.action];
+            let previous = p.phase;
+            if !p.advance(spec, ctx.dt) {
+                p.release(parent);
+                refresh = true;
+                return false;
+            }
+            refresh |= previous != LayerPhase::Playing || p.phase != LayerPhase::Playing;
+            let child = &mut p.instance;
+            // The root collects display history. Borrow it for established
+            // readers without copying complete skeleton frames into each layer.
+            let bound = child.program.graph_id == spec.graph.id;
+            if bound {
+                std::mem::swap(history, &mut child.history);
+            }
+            let dropped = child.program.clocks.dropped;
+            refresh |= spec.graph.update(stack, ctx, child);
+            if bound {
+                std::mem::swap(history, &mut child.history);
+            }
+            parent.dropped = parent
+                .dropped
+                .saturating_add(child.program.clocks.dropped.saturating_sub(dropped));
+            parent.forward(&child.program.clocks, id);
+            p.stop |= spec
+                .until
+                .and_then(|clock| child.sequence_state(clock))
+                .is_some_and(|s| s.finished);
+            true
+        });
+        refresh
+    }
+}

@@ -34,7 +34,7 @@
 | `AG/Traits/SequencePlayer.cpp`，`OnBecomeRelevant`、`PreUpdate`、`PreEvaluate` | 播放时间由实例保存，采样任务引用选定时间 | 独立序列有自己的时钟。同步组由一个领导节点推进，共享标记区间内的相位，只有领导节点派发时间线通知 |
 | `AG/Traits/BlendTwoWay.cpp` 和 `AG/Traits/BlendLayer.cpp` | 根据权重决定子节点是否需要参与，按需生成双姿态或按骨骼混合任务 | `blend` 和 `blend_stack` 支持全身、上身、具名骨骼权重，采用局部旋转。没有网格空间旋转混合 |
 | `AG/EvaluationVM/EvaluationProgram.cpp` 第 20 行起，`AG/EvaluationVM/EvaluationVM.cpp` | 任务顺序执行，VM 用类型化栈传递结果 | Rust 使用枚举任务、当前姿态、临时姿态栈和共享节点缓存，逐工作线程复用 |
-| `UAFPoseSearch/Source/UAFPoseSearch/Private/MotionMatchingTrait.cpp`，`PreUpdate` | 动作匹配通过混合栈、姿态历史与时间线接口协作 | 用实际关节历史更新 24 维查询的后 12 维，沿用 KD 树和 Hermite 惯性化。分层栈有静态输入拓扑，尚无 UE 数据库和动态压入多个检索片段的接口 |
+| `UAFPoseSearch/Source/UAFPoseSearch/Private/MotionMatchingTrait.cpp`，`PreUpdate` | 动作匹配通过混合栈、姿态历史与时间线接口协作 | 用实际关节历史更新 24 维查询的后 12 维，沿用 KD 树和 Hermite 惯性化。固定层和动作实例可共存。动态栈的每个动作来自预编译子图 |
 
 本轮补充对照本地 `ue6-main` 的 `8c550612d0b4`。UAFAnimGraph 与 UAFAnimNode 是两条入口。前者的 Trait 接口链与子节点排队对应这里的 `TraitView` 和 `queue_children`。后者的 `UAFAnimOp.h` 把输入数、输出数、值、通知和同步分别声明。`PoseValueBundle.h` 容纳多组类型化数据。项目的 VM 采用固定数量的姿态输入和一个多通道输出包。时钟同步和通知放在 Update，以便降频帧仍能交付事件。该调度顺序与 UE 的完整求值器有区别。
 
@@ -159,7 +159,7 @@ flowchart TD
 | `state_machine` | `entry`、`states`、`transitions` | 层次状态路径选择子图，可中断交叉淡化 |
 | `trait_node` | `inputs`、`traits` | 将子图选择交给 Trait 栈。允许零输入的姿态源 |
 | `trait_stack` | `input`、`traits` | 在输入姿态上依次执行已注册的自定义处理。其他节点也能附加 `traits` |
-| `blend_stack` | `base`、`layers` | 按声明顺序从底到顶叠加。每层有 `input`、`weight` 和可选 `mask` |
+| `blend_stack` | `base`、`layers` 或 `actions` | 先按声明顺序合成固定层，再按请求顺序叠加角色自己的动态子图 |
 
 `weight` 支持 0 至 1 的常量或以下信号。
 
@@ -402,6 +402,30 @@ fn attach(bank: &mut MotionBank) -> anyhow::Result<()> {
 1. `evaluate_sync` 在 Update 遍历时给直接相连的序列指定本轮优先级和速率。有效父节点按稳定拓扑顺序写入，后写者生效。
 2. `evaluate_notifies` 在序列和脚步事件已经产生后运行，可以追加瞬时通知。节点共享时只执行一次。事件由统一时间线排序并计入预算。
 3. `evaluate_values` 只在确实需要新姿态时执行，读取声明顺序的输入切片，写独占的输出包。算子对象在角色间共享，计时和实例数据由 Update 阶段管理。见[双输入算子与缓存测试](../crates/engine-uaf/src/program/tests/values.rs)。
+
+### 动态动作栈
+
+固定混合层适合长期存在的瞄准或呼吸。需要反复开始、停止、抢占的动作可以声明为 `blend_stack.actions`。对照 UE6 的 `IBlendStack::PushGraph` 和 `BlendStackTrait.cpp`，这里把子图模板编译一次，每次激活单独拥有图实例。示例中的动作库片段取自[回归测试](../crates/engine-uaf/src/program/tests/dynamic.rs)。
+
+```json
+{
+  "root":"body",
+  "nodes":[
+    {"id":"walk","op":"motion_match"},
+    {"id":"body","op":"blend_stack","base":"walk","actions":{
+      "lift":{"mask":"upper_body","blend_in_s":0.12,"blend_out_s":0.18,
+        "until":"play","graph":{"root":"play","nodes":[
+          {"id":"play","op":"sequence","clip":"walk_42","loop_mode":"force_non_loop"}
+        ]}}
+    }}
+  ]
+}
+```
+
+1. `let id = graph.push_layer(&mut actor, "body", "lift")?;` 在该角色的栈中排队。子图共享父图的通道布局，独立保存播放时钟、状态机、参数和 Trait 状态。重复入栈会得到两个不同的 `LayerId`。通过 `graph.layer_mut(&mut actor, id)` 取得对应子图和实例，用子图自己的句柄设参数。
+2. [Update](../crates/engine-uaf/src/program/dynamic.rs)在下次更新消费请求。淡入从零开始，即使本帧不求值也推进时钟和时间线。父图采集显示历史，活跃动作可以增加读取需求。子图的通知经父图统一排序，`notify.layer` 标明外层动作实例。根运动由底层移动逻辑负责，抬手不会额外挪动胶囊。
+3. [VM](../crates/engine-uaf/src/program/vm.rs)在固定层之后依次合成有权重的动作。每层有独立的局部遮罩，也可以声明增量姿态。底层继续运行，释放后回到当前步态。动作栈在图节点的装饰 Trait 之前求值。
+4. 传入单次播放器名 `until` 可在到达片尾后自动淡出。循环播放器不接受这个配置。也可用 `graph.stop_layer(&mut actor, id)` 提前结束。退出、父分支失活或换图时关闭未结束的通知窗口，并释放局部状态。用 `graph.layers(&actor)` 读取阶段、权重和每层的当前实例。
 
 ### 姿态历史如何进入检索
 

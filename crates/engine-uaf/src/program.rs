@@ -1,5 +1,7 @@
 //! Shared graph, actor-local update state and worker-local, read-only-in-time pose VM.
 mod branch;
+mod dynamic;
+pub use dynamic::{LayerId, LayerPhase, LayerView};
 mod slot;
 mod walk;
 pub use slot::SlotSelection;
@@ -90,6 +92,7 @@ enum Op {
     Operation(usize),
     Decorate(usize),
     Blend {
+        dynamic: Option<usize>,
         base: usize,
         start: usize,
         end: usize,
@@ -109,6 +112,7 @@ pub struct EvaluationGraph {
     root: usize,
     order: Vec<usize>,
     layers: Vec<Layer>,
+    stacks: Vec<dynamic::Stack>,
     masks: Vec<CompiledMask>,
     sequences: Vec<timeline::Sequence>,
     groups: Vec<timeline::Group>,
@@ -206,6 +210,7 @@ pub(crate) struct ProgramState {
     clocks: timeline::Clocks,
     memory: registry::TraitMemory,
     routes: Vec<branch::Route>,
+    layers: Option<Box<dynamic::State>>,
     inputs: GraphInputs,
     changes: Vec<StateChange>,
 }

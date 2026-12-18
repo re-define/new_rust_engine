@@ -15,6 +15,8 @@ pub enum NotifyKind {
 pub struct AnimationNotify {
     /// Actor-local delivery order, assigned after sorting all sources.
     pub serial: u64,
+    /// Outer owned layer, for disambiguating repeated graph instances.
+    pub layer: Option<super::LayerId>,
     pub node: Arc<str>,
     pub name: Arc<str>,
     pub kind: NotifyKind,
@@ -254,6 +256,7 @@ impl Clocks {
         if self.events.len() < Self::MAX_EVENTS {
             self.events.push(AnimationNotify {
                 serial: 0,
+                layer: None,
                 node: node.clone(),
                 name: name.clone(),
                 kind,
@@ -261,6 +264,15 @@ impl Clocks {
             });
         } else {
             self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+    pub(super) fn forward(&mut self, child: &Self, layer: super::LayerId) {
+        for notify in &child.events {
+            let first = self.events.len();
+            self.emit(&notify.node, &notify.name, notify.kind, notify.fraction);
+            if let Some(event) = self.events.get_mut(first) {
+                event.layer = Some(layer);
+            }
         }
     }
     fn close(&mut self, group: Option<usize>) {

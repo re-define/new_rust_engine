@@ -1,0 +1,155 @@
+use super::*;
+
+const LAYERS: &[u8]=br#"{
+    "root":"body","channels":{"grip":{"default":0.0}},
+    "masks":{"arms":{"bones":{"elbow_r":1.0,"wrist_r":1.0}}},
+    "nodes":[{"id":"walk","op":"motion_match"},
+    {"id":"body","op":"blend_stack","base":"walk","actions":{
+        "lift":{"mask":"arms","graph":{"root":"play","parameters":{"stride":1.0},"nodes":[
+            {"id":"play","op":"sequence","clip":"walk_42","timeline":{"notifies":[{"name":"hold","phase":0.0,"end":0.9}]},
+             "tracks":{"grip":[[0.0,0.8]]}}
+        ]}},
+        "tap":{"mask":"arms","blend_in_s":0.1,"blend_out_s":0.2,"until":"play",
+        "graph":{"root":"play","nodes":[{"id":"play","op":"sequence","clip":"walk_43","loop_mode":"force_non_loop","rate":10.0,
+             "tracks":{"grip":[[0.0,1.0]]}}]}}
+    }}]
+}"#;
+
+#[test]
+fn repeated_actions_have_private_clocks_parameters_and_balanced_windows() {
+    let mut bank = bank();
+    bank.set_evaluation_graph(LAYERS).unwrap();
+    let graph = bank.graph.evaluation();
+    let grip = graph.channel::<f32>("grip").unwrap();
+    let stack = TraitStack::default();
+    let mut ctx = context(&bank);
+    ctx.dt = 0.1;
+    let mut a = actor(&bank, 17);
+    let mut base = a.clone();
+    let mut other = actor(&bank, 18);
+    let first = graph.push_layer(&mut a, "body", "lift").unwrap();
+    assert!(graph.push_layer(&mut a, "walk", "lift").is_err());
+    assert!(graph.push_layer(&mut a, "body", "absent").is_err());
+    assert!(!graph.stop_layer(&mut other, first));
+    let (child, instance) = graph.layer_mut(&mut a, first).unwrap();
+    let stride = child.parameter("stride").unwrap();
+    child
+        .set_parameter(instance, stride, Parameter::Float(0.3))
+        .unwrap();
+    for i in 0..4 {
+        stack.tick(&ctx, &mut base);
+        stack.tick(&ctx, &mut a);
+        assert_eq!(
+            a.current_pose.rotations[14],
+            base.current_pose.rotations[14]
+        );
+        assert_eq!(a.current_pose.hip, base.current_pose.hip);
+        assert_eq!(
+            a.last_root_motion.translation,
+            base.last_root_motion.translation
+        );
+        assert_eq!(a.notifies().len(), usize::from(i == 0));
+        if i == 0 {
+            assert_eq!(a.notifies()[0].layer, Some(first));
+        }
+    }
+    assert_eq!(grip.get(&a.current_pose), Some(0.8));
+    assert_eq!(a.last_evaluation.samples, 2);
+    let second = graph.push_layer(&mut a, "body", "lift").unwrap();
+    assert_ne!(first, second);
+    stack.update(&ctx, &mut a);
+    assert_eq!(a.notifies()[0].layer, Some(second));
+    assert_eq!(a.notifies()[0].kind, NotifyKind::Begin);
+    assert!(graph.stop_layer(&mut a, first));
+    stack.evaluate(&ctx, &mut a);
+    stack.evaluate(&ctx, &mut a);
+    assert_eq!(a.last_evaluation.samples, 3);
+    let mut playbacks = graph.layers(&a);
+    let x = playbacks.next().unwrap();
+    let y = playbacks.next().unwrap();
+    assert!(x.instance.sequence_frame(0).unwrap() > 10.);
+    assert_eq!(y.instance.sequence_frame(0), Some(0.));
+    assert_eq!(
+        x.instance.program.inputs.get(stride),
+        Some(Parameter::Float(0.3))
+    );
+    assert_eq!(
+        y.instance.program.inputs.get(stride),
+        Some(Parameter::Float(1.))
+    );
+    drop(playbacks);
+    stack.tick(&ctx, &mut a);
+    assert_eq!(a.notifies().len(), 1);
+    assert_eq!(
+        (a.notifies()[0].layer, a.notifies()[0].kind),
+        (Some(first), NotifyKind::End)
+    );
+    assert!(!graph.stop_layer(&mut a, first));
+    assert_eq!(graph.layers(&a).next().unwrap().id, second);
+    let serial = a.notify_serial();
+    bank.set_evaluation_graph(LAYERS).unwrap();
+    stack.tick(&context(&bank), &mut a);
+    assert_eq!(a.notifies().len(), 1);
+    assert_eq!(
+        (a.notifies()[0].layer, a.notifies()[0].kind),
+        (Some(second), NotifyKind::End)
+    );
+    assert_eq!(a.notify_serial(), serial + 1);
+    assert!(!bank.graph.evaluation().stop_layer(&mut a, second));
+}
+
+#[test]
+fn release_at_sequence_end_works_even_when_presentation_is_skipped() {
+    let mut bank = bank();
+    bank.set_evaluation_graph(LAYERS).unwrap();
+    let graph = bank.graph.evaluation();
+    let mut a = actor(&bank, 4);
+    let stack = TraitStack::default();
+    let mut ctx = context(&bank);
+    ctx.dt = 0.05;
+    let id = graph.push_layer(&mut a, "body", "tap").unwrap();
+    stack.update(&ctx, &mut a);
+    assert_eq!(graph.layers(&a).next().unwrap().weight, 0.);
+    stack.update(&ctx, &mut a);
+    assert_eq!(graph.layers(&a).next().unwrap().weight, 0.5);
+    let mut snapshot = a.clone();
+    for _ in 0..15 {
+        stack.update(&ctx, &mut a);
+        stack.tick(&ctx, &mut snapshot);
+        assert_eq!(
+            graph.layers(&a).next().map(|l| (l.id, l.weight)),
+            graph.layers(&snapshot).next().map(|l| (l.id, l.weight))
+        );
+    }
+    assert!(graph.layer_mut(&mut a, id).is_none());
+    assert_eq!(a.last_evaluation.revision, 0);
+    stack.evaluate(&ctx, &mut a);
+    assert_eq!(a.last_evaluation.samples, 1);
+}
+
+#[test]
+fn invalid_owned_players_and_channels_fail_during_linking() {
+    let mut bank = bank();
+    let value: serde_json::Value = serde_json::from_slice(LAYERS).unwrap();
+    for (path, replacement) in [
+        ("/nodes/1/actions/tap/blend_in_s", serde_json::json!(-1.0)),
+        ("/nodes/1/actions/tap/until", serde_json::json!("bad")),
+        (
+            "/nodes/1/actions/tap/graph/nodes/0/loop_mode",
+            serde_json::json!("force_loop"),
+        ),
+        (
+            "/nodes/1/actions/lift/graph/nodes/0/clip",
+            serde_json::json!("unknown"),
+        ),
+        ("/nodes/1/actions/lift/mask", serde_json::json!("missing")),
+    ] {
+        let mut broken = value.clone();
+        *broken.pointer_mut(path).unwrap() = replacement;
+        assert!(
+            bank.set_evaluation_graph(broken.to_string().as_bytes())
+                .is_err(),
+            "{path}"
+        );
+    }
+}

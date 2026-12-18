@@ -140,7 +140,10 @@ enum Definition {
     },
     BlendStack {
         base: String,
+        #[serde(default)]
         layers: Vec<LayerSpec>,
+        #[serde(default)]
+        actions: BTreeMap<String, dynamic::Spec>,
     },
 }
 fn unit_rate() -> f32 {
@@ -155,11 +158,36 @@ impl EvaluationGraph {
         bones: &[String],
         registry: &TraitRegistry,
     ) -> Result<Self> {
-        let mut description: Description = serde_json::from_slice(json)?;
+        Self::compile_graph(
+            serde_json::from_slice(json)?,
+            clips,
+            cycles,
+            bones,
+            registry,
+            None,
+        )
+    }
+
+    fn compile_graph(
+        mut description: Description,
+        clips: &[(Range<usize>, String)],
+        cycles: &[Option<glam::Vec2>],
+        bones: &[String],
+        registry: &TraitRegistry,
+        inherited: Option<&Arc<values::Schema>>,
+    ) -> Result<Self> {
         link::expand(&mut description.nodes, &description.subgraphs)?;
         static NEXT_GRAPH: AtomicU64 = AtomicU64::new(1);
         let graph_id = NEXT_GRAPH.fetch_add(1, Ordering::Relaxed);
-        let schema = values::Schema::compile(graph_id, description.channels, bones)?;
+        let schema = if let Some(parent) = inherited {
+            ensure!(
+                description.channels.is_empty(),
+                "owned graphs inherit channels from their parent"
+            );
+            parent.clone()
+        } else {
+            values::Schema::compile(graph_id, description.channels, bones)?
+        };
         let n = description.nodes.len();
         ensure!(n > 0, "empty pose graph");
         let mut handles = HashMap::with_capacity(n);
@@ -209,10 +237,20 @@ impl EvaluationGraph {
             };
             mask_ids.insert(name, mask);
         }
+        let resolve_mask = |mask: Option<&str>| -> Result<Option<Mask>> {
+            Ok(match mask {
+                None | Some("full_body") => Some(Mask::FullBody),
+                Some("upper_body") => Some(Mask::UpperBody),
+                Some(m) => *mask_ids
+                    .get(m)
+                    .with_context(|| format!("unknown pose mask {m}"))?,
+            })
+        };
         let mut nodes = Vec::with_capacity(n);
         let mut edges = vec![Vec::new(); n];
         let mut parents = vec![0usize; n];
         let mut layers = Vec::new();
+        let mut stacks = Vec::new();
         let mut sequences = Vec::new();
         let mut layout = parameters::Layout::compile(description.parameters)?;
         for node in &description.nodes {
@@ -261,13 +299,7 @@ impl EvaluationGraph {
                 if let Weight::Fixed(w) = weight {
                     ensure!(unit(&w), "invalid blend weight for {}", node.id);
                 }
-                let mask = match mask.as_deref() {
-                    None | Some("full_body") => Some(Mask::FullBody),
-                    Some("upper_body") => Some(Mask::UpperBody),
-                    Some(m) => *mask_ids
-                        .get(m)
-                        .with_context(|| format!("unknown pose mask {m}"))?,
-                };
+                let mask = resolve_mask(mask.as_deref())?;
                 Ok(Layer {
                     input,
                     additive,
@@ -448,6 +480,7 @@ impl EvaluationGraph {
                     } else {
                         layers.push(item);
                         Op::Blend {
+                            dynamic: None,
                             base,
                             start: layers.len() - 1,
                             end: layers.len(),
@@ -457,13 +490,43 @@ impl EvaluationGraph {
                 BlendStack {
                     base,
                     layers: items,
+                    actions,
                 } => {
-                    ensure!(!items.is_empty(), "invalid blend stack size");
+                    ensure!(
+                        !items.is_empty() || !actions.is_empty(),
+                        "invalid blend stack size"
+                    );
+                    let dynamic = if actions.is_empty() {
+                        None
+                    } else {
+                        let mut compiled = Vec::with_capacity(actions.len());
+                        for (name, mut spec) in actions {
+                            let mask = resolve_mask(spec.mask.as_deref())?
+                                .with_context(|| format!("empty dynamic mask on {name}"))?;
+                            let graph = Self::compile_graph(
+                                serde_json::from_value(std::mem::take(&mut spec.graph))?,
+                                clips,
+                                cycles,
+                                bones,
+                                registry,
+                                Some(&schema),
+                            )
+                            .with_context(|| format!("stack {} action {name}", node.id))?;
+                            compiled.push(dynamic::Action::compile(name, spec, mask, graph)?);
+                        }
+                        let slot = stacks.len();
+                        stacks.push(dynamic::Stack {
+                            node: index,
+                            actions: compiled,
+                        });
+                        Some(slot)
+                    };
                     let start = layers.len();
                     for l in items {
                         layers.push(layer(child(&l.input)?, l.weight, l.mask, l.additive)?);
                     }
                     Op::Blend {
+                        dynamic,
                         base: child(&base)?,
                         start,
                         end: layers.len(),
@@ -533,6 +596,7 @@ impl EvaluationGraph {
             root,
             order,
             layers,
+            stacks,
             masks,
             sequences,
             groups,

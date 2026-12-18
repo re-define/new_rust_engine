@@ -13,6 +13,7 @@ enum Task {
     Modify(Modifier),
     Push,
     Blend(f32, Mask, bool),
+    Layers(usize),
     Decorator(usize),
     Cache(usize),
     Restore(usize),
@@ -21,6 +22,7 @@ enum Task {
 pub(crate) struct EvaluationVm {
     tasks: Vec<Task>,
     pending: Vec<Work>,
+    nested: Option<Box<EvaluationVm>>,
     stack: Vec<CompactPose>,
     cache: Vec<CompactPose>,
 }
@@ -129,6 +131,17 @@ impl EvaluationVm {
                         self.pending.push(Work::Run(Task::Modify(modifier)));
                     }
                 }
+                Op::Blend {
+                    dynamic: Some(slot),
+                    ..
+                } if inst.program.layers.as_ref().is_some_and(|s| {
+                    s.entries
+                        .iter()
+                        .any(|p| p.id.stack == slot && p.weight > 0.)
+                }) =>
+                {
+                    self.pending.push(Work::Run(Task::Layers(slot)));
+                }
                 Op::Branch(_) | Op::Blend { .. } | Op::Decorate(_) => {}
             }
             if let Some((first, layers)) = edges.split_first() {
@@ -165,7 +178,16 @@ impl EvaluationVm {
         ctx: &UafEvalContext,
         inst: &mut UafInstance,
     ) -> RootMotionDelta {
-        let graph = &ctx.bank.graph.evaluation;
+        self.evaluate_graph(ctx.bank.graph.evaluation(), stack, ctx, inst)
+    }
+
+    fn evaluate_graph(
+        &mut self,
+        graph: &EvaluationGraph,
+        stack: &TraitStack,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+    ) -> RootMotionDelta {
         if inst.program.graph_id != graph.id || inst.program.evaluated == inst.last_update.revision
         {
             return inst.last_root_motion;
@@ -250,27 +272,36 @@ impl EvaluationVm {
                     depth -= 1;
                     let a = &self.stack[depth];
                     let b = &mut inst.current_pose;
-                    let (hip, weights) = match mask {
-                        Mask::FullBody => (1., None),
-                        Mask::UpperBody => (0., Some(&ctx.bank.upper_body_mask.weights)),
-                        Mask::Named(i) => (graph.masks[i].hip, Some(&graph.masks[i].weights)),
+                    combine(graph, ctx.bank, a, b, w, mask, additive);
+                }
+                Task::Layers(slot) => {
+                    let Some(layers) = inst.program.layers.as_mut() else {
+                        continue;
                     };
-                    b.values
-                        .interpolate(&a.values, w, weights.map(Vec::as_slice), additive);
-                    b.hip = if additive {
-                        a.hip + b.hip * (w * hip)
-                    } else {
-                        a.hip.lerp(b.hip, w * hip)
-                    };
-                    for (i, (from, to)) in a.rotations.iter().zip(&mut b.rotations).enumerate() {
-                        let alpha = weights.map_or(w, |m| w * m[i]);
-                        *to = if alpha <= 0. {
-                            *from
-                        } else if additive {
-                            (glam::Quat::IDENTITY.slerp(*to, alpha) * *from).normalize()
-                        } else {
-                            from.slerp(*to, alpha)
-                        };
+                    let nested = self.nested.get_or_insert_with(Default::default);
+                    for entry in &mut layers.entries {
+                        if entry.id.stack != slot || entry.weight <= 0. {
+                            continue;
+                        }
+                        let spec = &graph.stacks[slot].actions[entry.action];
+                        nested.evaluate_graph(&spec.graph, stack, ctx, &mut entry.instance);
+                        let sub = &entry.instance.last_evaluation;
+                        stats.task_count += sub.task_count + 1;
+                        stats.samples += sub.samples;
+                        stats.cache_hits += sub.cache_hits;
+                        stats.blend_depth = stats.blend_depth.max(depth + 1 + sub.blend_depth);
+                        let target = pose_slot(&mut self.stack, depth, bones);
+                        target.copy_from(&entry.instance.current_pose);
+                        combine(
+                            graph,
+                            ctx.bank,
+                            &inst.current_pose,
+                            target,
+                            entry.weight,
+                            spec.mask,
+                            spec.additive,
+                        );
+                        std::mem::swap(&mut inst.current_pose, target);
                     }
                 }
                 Task::Cache(slot) => {
@@ -283,5 +314,38 @@ impl EvaluationVm {
         inst.last_evaluation = stats;
         inst.program.evaluated = inst.last_update.revision;
         inst.last_root_motion
+    }
+}
+
+fn combine(
+    graph: &EvaluationGraph,
+    bank: &crate::MotionBank,
+    a: &CompactPose,
+    b: &mut CompactPose,
+    w: f32,
+    mask: Mask,
+    additive: bool,
+) {
+    let (hip, weights) = match mask {
+        Mask::FullBody => (1., None),
+        Mask::UpperBody => (0., Some(&bank.upper_body_mask.weights)),
+        Mask::Named(i) => (graph.masks[i].hip, Some(&graph.masks[i].weights)),
+    };
+    b.values
+        .interpolate(&a.values, w, weights.map(Vec::as_slice), additive);
+    b.hip = if additive {
+        a.hip + b.hip * (w * hip)
+    } else {
+        a.hip.lerp(b.hip, w * hip)
+    };
+    for (i, (from, to)) in a.rotations.iter().zip(&mut b.rotations).enumerate() {
+        let alpha = weights.map_or(w, |m| w * m[i]);
+        *to = if alpha <= 0. {
+            *from
+        } else if additive {
+            (glam::Quat::IDENTITY.slerp(*to, alpha) * *from).normalize()
+        } else {
+            from.slerp(*to, alpha)
+        };
     }
 }

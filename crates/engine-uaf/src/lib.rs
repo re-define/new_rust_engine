@@ -5,10 +5,10 @@
 pub mod program;
 pub use program::{
     ActiveState, AnimOp, AnimationNotify, AnimationTrait, Channel, ChannelType, EvaluationGraph,
-    EvaluationStats, EventId, GraphInputs, InterfaceQuery, LoopMode, NodeSet, NotifyKind,
-    NotifyOutput, OpBindings, OpSignature, Parameter, ParameterId, PoseTrait, PoseValues,
-    SequenceState, SlotSelection, StateChange, StateChangeKind, SyncInputs, TraitRegistry,
-    TraitUpdate, TraitView, UpdateStats, Value,
+    EvaluationStats, EventId, GraphInputs, InterfaceQuery, LayerId, LayerPhase, LayerView,
+    LoopMode, NodeSet, NotifyKind, NotifyOutput, OpBindings, OpSignature, Parameter, ParameterId,
+    PoseTrait, PoseValues, SequenceState, SlotSelection, StateChange, StateChangeKind, SyncInputs,
+    TraitRegistry, TraitUpdate, TraitView, UpdateStats, Value,
 };
 mod history;
 pub use history::{HistoryScope, PoseHistory, PoseStage};

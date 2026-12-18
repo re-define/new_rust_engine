@@ -91,7 +91,9 @@ impl EvaluationGraph {
                 Op::Modify(i, _) | Op::Mover(i) | Op::Traversal(i) | Op::Decorate(i) => {
                     walk.push(i)
                 }
-                Op::Blend { base, start, end } => walk.layers(
+                Op::Blend {
+                    base, start, end, ..
+                } => walk.layers(
                     base,
                     &self.layers[start..end],
                     &signals,
@@ -298,6 +300,18 @@ impl EvaluationGraph {
                 );
             }
         }
+        let blending = if let Some(layers) = &mut inst.program.layers {
+            layers.update(
+                self,
+                stack,
+                ctx,
+                &inst.last_update.active,
+                &mut inst.program.clocks,
+                &mut inst.history,
+            )
+        } else {
+            false
+        };
         self.post_update(ctx, inst);
         inst.program.clocks.finish();
         if signals.grounded
@@ -317,6 +331,6 @@ impl EvaluationGraph {
         }
         inst.last_update.notifies = inst.program.clocks.events.len();
         inst.program.inputs.events.fill(false);
-        transition || rebind || changed || endpoint || !inst.program.changes.is_empty()
+        transition || rebind || changed || endpoint || blending || !inst.program.changes.is_empty()
     }
 }
