@@ -193,8 +193,11 @@ struct BankManifest {
     fps: u32,
     bones: Vec<String>,
     clips: Vec<BankClipEntry>,
+    #[serde(default)]
+    libraries: Vec<library::Library>,
 }
 
+mod library;
 mod pose_search;
 pub use pose_search::PoseQuery;
 mod search;
@@ -294,66 +297,13 @@ impl MotionBank {
     }
 
     pub fn load_with_registry(dir: &Path, registry: &crate::TraitRegistry) -> Result<Self> {
-        let bank_str = fs::read_to_string(dir.join("bank.json"))
-            .with_context(|| format!("read {}/bank.json", dir.display()))?;
-        let manifest: BankManifest = serde_json::from_str(&bank_str)?;
-        ensure!(
-            manifest.version == 1 && !manifest.bones.is_empty() && manifest.fps > 0,
-            "unsupported motion bank version {}",
-            manifest.version
-        );
-
-        let data = fs::read(dir.join("poses.bin"))
-            .with_context(|| format!("read {}/poses.bin", dir.display()))?;
-        let width = 28 + 4 * manifest.bones.len();
-        let mut clips = Vec::with_capacity(manifest.clips.len());
-        let mut offset = 0usize;
-        for c in &manifest.clips {
-            ensure!(c.frames > 0, "empty motion clip {}", c.name);
-            let end = offset
-                .checked_add(c.frames)
-                .context("bank length overflow")?;
-            clips.push((offset..end, c.name.clone()));
-            offset = end;
-        }
-        ensure!(
-            offset.checked_mul(width * 4) == Some(data.len()),
-            "poses.bin size mismatch: got {}, expected {}",
-            data.len(),
-            offset * width * 4
-        );
-
-        let mut poses = Vec::with_capacity(offset);
-        let mut features = Vec::with_capacity(offset);
-        for chunk in data.chunks_exact(width * 4) {
-            let mut f = Vec::with_capacity(width);
-            for w in chunk.chunks_exact(4) {
-                f.push(f32::from_le_bytes(w.try_into().unwrap()));
-            }
-            let feat: Feature24 = f[..24].try_into().unwrap();
-            let feet: [f32; 12] = f[12..24].try_into().unwrap();
-            let heading = f[24];
-            let hip = Vec3::new(f[25], f[26], f[27]);
-            let rotations: Vec<Quat> = f[28..]
-                .chunks_exact(4)
-                .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize())
-                .collect();
-            let ground_velocity = Vec2::new(f[0], f[1]) / 0.2;
-            let left_planted = feet[1] < 0.085
-                && (Vec2::new(feet[6], feet[8]) + ground_velocity).length_squared() < 0.32 * 0.32;
-            let right_planted = feet[4] < 0.085
-                && (Vec2::new(feet[9], feet[11]) + ground_velocity).length_squared() < 0.32 * 0.32;
-            features.push(feat);
-            poses.push(MotionPose {
-                features: feat,
-                feet,
-                planted: [right_planted, left_planted],
-                heading,
-                hip,
-                rotations,
-                ground_velocity,
-            });
-        }
+        let library::Linked {
+            manifest,
+            clips,
+            poses,
+            features,
+            primary_samples,
+        } = library::Linked::load(dir)?;
 
         let index_path = dir.join("search.json");
         let kd_tree = match fs::read(&index_path) {
@@ -363,7 +313,7 @@ impl MotionBank {
                 let file: SearchJsonFile = serde_json::from_slice(&bytes)
                     .with_context(|| format!("parse {}", index_path.display()))?;
                 file.tree
-                    .validate(&features)
+                    .validate(&features[..primary_samples])
                     .with_context(|| format!("validate {}", index_path.display()))?;
                 Some(file.tree)
             }

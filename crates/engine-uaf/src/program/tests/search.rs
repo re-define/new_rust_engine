@@ -137,3 +137,57 @@ fn custom_file_and_failed_reconfiguration_leave_a_known_index() {
     };
     assert!(e.to_string().contains("pose-search.json"));
 }
+
+#[test]
+fn independent_libraries_link_to_disjoint_samples_and_graph_players() {
+    use std::fs;
+    let main = crate::test_motion::directory();
+    let external = crate::test_motion::directory();
+    let file = main.path().join("bank.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    manifest["libraries"] = json!([{"namespace":"park","path":external.path()}]);
+    fs::write(&file, manifest.to_string()).unwrap();
+    let mut bank = MotionBank::load_from_dir(main.path()).unwrap();
+    assert!(bank.kd_tree.is_some());
+    let a = bank.sample_range_by_prefix("run").unwrap();
+    let b = bank.sample_range_by_prefix("park/run").unwrap();
+    assert!(b.start > a.end);
+    assert!(bank.is_looped(b.start));
+    assert_eq!(bank.poses[a.start].rotations, bank.poses[b.start].rotations);
+    bank.set_pose_search(channels().to_string().as_bytes())
+        .unwrap();
+    let mut ctx = context(&bank);
+    ctx.trajectory = prediction(Vec3::Z * 4.);
+    let mut actor = actor(&bank, 9);
+    actor.desired_clip_range = Some(b.clone());
+    TraitStack::default().tick(&ctx, &mut actor);
+    assert!(b.contains(&actor.current_sample));
+    bank.set_evaluation_graph(
+        br#"{"root":"run","nodes":[{"id":"run","op":"sequence","clip":"park/run_41"}]}"#,
+    )
+    .unwrap();
+    TraitStack::default().tick(&context(&bank), &mut actor);
+    assert_eq!(actor.sequence_frame(0), Some(0.));
+    assert!(
+        actor
+            .current_pose
+            .rotations
+            .iter()
+            .zip(&bank.poses[b.start].rotations)
+            .all(|(x, y)| x.abs_diff_eq(*y, 1e-6))
+    );
+
+    let child = external.path().join("bank.json");
+    let mut other: serde_json::Value = serde_json::from_slice(&fs::read(&child).unwrap()).unwrap();
+    other["fps"] = json!(60);
+    fs::write(&child, other.to_string()).unwrap();
+    let Err(err) = MotionBank::load_from_dir(main.path()) else {
+        panic!()
+    };
+    assert!(err.to_string().contains("park"));
+    other["fps"] = json!(30);
+    other["bones"][0] = json!("not_hips");
+    fs::write(&child, other.to_string()).unwrap();
+    assert!(MotionBank::load_from_dir(main.path()).is_err());
+}
