@@ -72,6 +72,9 @@ enum Definition {
     Hit {
         input: String,
     },
+    TraitNode {
+        inputs: Vec<String>,
+    },
     TraitStack {
         input: String,
     },
@@ -155,6 +158,7 @@ impl EvaluationGraph {
         let mut parents = vec![0usize; n];
         let mut layers = Vec::new();
         let mut sequences = Vec::new();
+        let mut branches = Vec::new();
         let mut bindings = Vec::new();
         let mut state_size = 0;
         let mut matching = 0u64;
@@ -174,7 +178,7 @@ impl EvaluationGraph {
             for spec in &node.traits {
                 bindings.push(
                     registry
-                        .bind(index, spec, bones, &mut state_size)
+                        .bind(index, trait_start, spec, bones, &mut state_size)
                         .with_context(|| format!("node {}", node.id))?,
                 );
             }
@@ -248,6 +252,22 @@ impl EvaluationGraph {
                 Traversal { input } => Op::Traversal(child(&input)?),
                 DoubleJump { input } => Op::Modify(child(&input)?, Modifier::DoubleJump),
                 Hit { input } => Op::Modify(child(&input)?, Modifier::Hit),
+                TraitNode { inputs } => {
+                    ensure!(!node.traits.is_empty(), "empty trait node on {}", node.id);
+                    let inputs = inputs
+                        .iter()
+                        .map(|name| child(name))
+                        .collect::<Result<Vec<_>>>()?;
+                    for b in &bindings[trait_start..] {
+                        if let registry::Handler::General(extension) = &b.implementation {
+                            extension
+                                .validate(inputs.len())
+                                .with_context(|| format!("inputs of {}", node.id))?;
+                        }
+                    }
+                    branches.push(Branch { inputs });
+                    Op::Branch(branches.len() - 1)
+                }
                 TraitStack { input } => {
                     ensure!(!node.traits.is_empty(), "empty trait stack on {}", node.id);
                     Op::Decorate(child(&input)?)
@@ -334,6 +354,7 @@ impl EvaluationGraph {
             masks,
             sequences,
             groups,
+            branches,
             bindings: bindings.into(),
             state_size,
             matching,

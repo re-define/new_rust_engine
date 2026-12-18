@@ -1,5 +1,7 @@
 //! Shared graph, actor-local update state and worker-local, read-only-in-time pose VM.
 mod compiler;
+mod interfaces;
+pub use interfaces::{AnimationTrait, InterfaceQuery, TraitView};
 mod registry;
 mod timeline;
 mod update;
@@ -59,6 +61,7 @@ enum Op {
     Previous,
     Reference,
     Sequence(usize),
+    Branch(usize),
     Modify(usize, Modifier),
     Traversal(usize),
     Decorate(usize),
@@ -67,6 +70,18 @@ enum Op {
         start: usize,
         end: usize,
     },
+}
+struct Branch {
+    inputs: Vec<usize>,
+}
+impl Branch {
+    fn active<'a>(&'a self, weights: &'a [f32]) -> impl Iterator<Item = (usize, f32)> + 'a {
+        self.inputs
+            .iter()
+            .copied()
+            .zip(weights.iter().copied())
+            .filter(|(_, w)| *w > 0.)
+    }
 }
 struct Node {
     name: Arc<str>,
@@ -85,6 +100,7 @@ pub struct EvaluationGraph {
     masks: Vec<CompiledMask>,
     sequences: Vec<timeline::Sequence>,
     groups: Vec<timeline::Group>,
+    branches: Vec<Branch>,
     bindings: Arc<[registry::Binding]>,
     state_size: usize,
     matching: u64,
@@ -166,6 +182,7 @@ pub(crate) struct ProgramState {
     signals: Signals,
     clocks: timeline::Clocks,
     memory: registry::TraitMemory,
+    routes: Vec<Vec<f32>>,
 }
 
 impl UafInstance {

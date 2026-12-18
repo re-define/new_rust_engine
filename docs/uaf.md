@@ -118,6 +118,7 @@ flowchart TD
 | `blend` | `a`、`b`、`weight`、可选 `mask` | 从 A 插值到 B。全身混合使用髋部线性插值和局部四元数球面插值。上身混合保留 A 的髋部 |
 | `hit` | `input` | 在当前姿态上施加随冲量衰减的胸部旋转。可与移动和翻越同时生效 |
 | `reference` | 无 | 髋部偏移为零，所有动画通道旋转为单位四元数 |
+| `trait_node` | `inputs`、`traits` | 将子图选择交给 Trait 栈。允许零输入的姿态源 |
 | `trait_stack` | `input`、`traits` | 在输入姿态上依次执行已注册的自定义处理。其他节点也能附加 `traits` |
 | `blend_stack` | `base`、`layers` | 按声明顺序从底到顶叠加。每层有 `input`、`weight` 和可选 `mask` |
 
@@ -184,7 +185,7 @@ fn bind_graph(
 
 ### Rust 调用方迁移
 
-- 用 [TraitStack::default()](../crates/engine-uaf/src/traits.rs) 创建默认栈。配置了具名窗口时调用 `TraitStack::default_locomotion(warper)`。图扩展实现 `PoseTrait`，原 `AnimTrait` 和 `MotionWarpingStackTrait` 的独立执行入口已移除。
+- 用 [TraitStack::default()](../crates/engine-uaf/src/traits.rs) 创建默认栈。配置了具名窗口时调用 `TraitStack::default_locomotion(warper)`。轻量修饰器实现 `PoseTrait`，需要控制子图、提供接口或管理复杂状态时实现 `AnimationTrait`。
 - 切换时长统一由 `stack.inertialization.default_duration_s` 控制，替代 `matching.inertialize_duration_s`。开始切换时将时长写入实例。修改配置只影响下一次切换。
 - 直接做根运动扭曲时用 `warper.warp_root_motion(&ctx, &instance, authored_step)`。`FootIkTrait::apply` 与 `UpperBodyOverlayTrait::apply` 仅接收上下文和可写实例。使用图调用这些节点时，外部无需再次调用。
 - 镜像采样使用 `MirrorBoneTable.paired_bone`。检查配对关系用 `paired_bone[i] != i`，原 `is_swapped` 数组与 `mirror_rotations` 整姿态复制接口已移除。启用 `UafInstance.mirrored` 时，在[两帧插值](../crates/engine-uaf/src/traits/matching.rs)中读取对侧关节，再对髋部 X 和旋转四元数的 Y、Z 分量取反。[镜像测试](../crates/engine-uaf/src/traits/tests.rs)同时核对左右配对和居中骨骼。
@@ -222,7 +223,14 @@ fn attach(bank: &mut MotionBank) -> anyhow::Result<()> {
 3. `evaluate` 按声明顺序读状态、修改输入姿态。降频帧可以完全跳过这一步，计时、事件和其他需要持续推进的逻辑应放在 Update。
 4. 节点失活或下次更新检测到图已替换时，旧的活跃处理收到 `on_exit`。实例直接销毁时按 Rust 的正常所有权规则回收资源。`on_exit` 不能代替析构。
 
-要增加新的输入边类型或改变姿态栈的值类型，还需要扩展[编译器](../crates/engine-uaf/src/program/compiler.rs)、[权重传播](../crates/engine-uaf/src/program/update.rs)和 [VM](../crates/engine-uaf/src/program/vm.rs)。
+### 通用 Trait 和 Super
+
+例如角色装备决定持枪手，受伤后又需要换手。让底层提供 `Hand`，受伤层在 `provide` 中通过 `lower.query::<Hand>()` 取得原结果，再用 `query.provide(|| ...)` 返回覆盖值。顶部选择器只查询一次 `Hand`，给左右持枪子图分配权重。拆掉受伤层仍能拿到底层结果。
+
+- [AnimationTrait](../crates/engine-uaf/src/program/interfaces.rs) 用 `TraitRegistry::register_node` 注册。工厂按声明编译配置，`validate_inputs` 可验证子图个数。实例的 `State` 支持任意可克隆、线程安全的 Rust 数据。激活时初始化，退出后释放。保存快照时走类型自身的 Clone，带共享指针的可变资源需要实现者明确复制语义。
+- 一个节点内由声明末尾向前查找第一个提供结果的层。查询从当前层以下开始，缺失得到 `None`，不会越过节点访问其他角色或相邻节点。建议每种能力定义独立的结果类型。查询结果按值传递。
+- 进入按底到顶执行，使上层能读到刚初始化的下层。随后顶到底做 `pre_update`。若需要本轮全部更新后的数据，在 `queue_children` 中查询。该阶段底到顶修改同一份权重，默认第一个输入权重为一。负值和非有限数清零，再归一化。全零或空输入生成参考姿态，仍执行本节点的姿态修饰。
+- Update 固化有效边，用它决定时间线、通知和退出。Evaluate 按同一组权重合成姿态，不重跑选择器。[完整示例和回归测试](../crates/engine-uaf/src/program/tests/interfaces.rs) 还演示了如何在上层拦截一种能力并透传其他能力。
 
 ### 步态同步、分层和通知
 
@@ -317,4 +325,4 @@ $exe = ".\target\release\citadel-studio.exe"
 
 ## 仍有差异的部分
 
-图的拓扑和装饰器在加载时确定。新增带独立输入边或新栈值类型的节点还需要扩展编译器和 VM。UE 的通用接口查询、RigVM、编辑器、曲线属性栈、运行时任意更换子图、动态 Pose Search 混合栈和骨架 LOD 尚未实现。这里的动画图处理使用本项目的骨架、动作库和时间线数据。
+图的候选边和 Trait 类型在加载时确定。接口查询使用 Rust 类型，不读取 UE 的反射信息。RigVM 编辑器、曲线属性栈、运行时任意更换子图、动态 Pose Search 混合栈和骨架 LOD 尚未实现。这里的动画图处理使用本项目的骨架、动作库和时间线数据。

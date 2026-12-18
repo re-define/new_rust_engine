@@ -54,6 +54,23 @@ impl Traversal<'_> {
                     t.fract() as f32,
                 ));
             }
+            Op::Branch(slot) => {
+                let graph = self.graph;
+                let instance = self.instance;
+                let mut active = graph.branches[slot].active(&instance.program.routes[slot]);
+                if let Some((first, mut sum)) = active.next() {
+                    self.emit(first, depth);
+                    for (input, w) in active {
+                        self.tasks.push(Task::Push);
+                        self.stats.blend_depth = self.stats.blend_depth.max(depth + 1);
+                        self.emit(input, depth + 1);
+                        sum += w;
+                        self.tasks.push(Task::Blend(w / sum, Mask::FullBody));
+                    }
+                } else {
+                    self.tasks.push(Task::Reference);
+                }
+            }
             Op::Traversal(input) => {
                 if let Some(sample) = signals.traversal {
                     self.tasks.push(Task::Traversal(sample));
@@ -167,12 +184,7 @@ impl EvaluationVm {
                     Modifier::Hit => inst.graph.apply_hit(ctx.bank, &mut inst.current_pose),
                 },
                 Task::Decorator(i) => {
-                    let binding = &graph.bindings[i];
-                    binding.implementation.evaluate(
-                        ctx,
-                        &inst.program.memory.values[binding.state.clone()],
-                        &mut inst.current_pose,
-                    );
+                    inst.program.memory.evaluate(i, ctx, &mut inst.current_pose);
                 }
                 Task::Push => {
                     let slot = pose_slot(&mut self.stack, depth, bones);

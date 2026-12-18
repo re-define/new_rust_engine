@@ -3,7 +3,13 @@ use super::*;
 impl EvaluationGraph {
     /// Sum incoming contributions in parent-first order. No recursion through
     /// shared nodes, including diamonds with differently weighted parents.
-    fn contributions(&self, signals: Signals) -> ([f32; MAX_NODES], u64) {
+    fn contributions(
+        &self,
+        signals: Signals,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        old: u64,
+    ) -> ([f32; MAX_NODES], u64) {
         let mut weights = [0f32; MAX_NODES];
         weights[self.root] = 1.;
         let mut active = 0;
@@ -13,11 +19,54 @@ impl EvaluationGraph {
                 continue;
             }
             active |= 1u64 << id;
+            let indices = self.nodes[id].decorators.clone();
+            let info = TraitUpdate {
+                ctx,
+                history: &inst.history,
+                weight,
+                newly_relevant: old & (1 << id) == 0,
+                lower: TraitView::default(),
+            };
+            if !indices.is_empty() {
+                if info.newly_relevant {
+                    inst.program
+                        .memory
+                        .update(indices.clone(), &info, registry::Stage::Enter);
+                }
+                inst.program
+                    .memory
+                    .update(indices.clone(), &info, registry::Stage::Pre);
+            }
             let mut add = |i: usize, w: f32| {
                 weights[i] = (weights[i] + w.max(f32::MIN_POSITIVE)).min(1.);
             };
             match self.nodes[id].op {
                 Op::MotionMatch | Op::Previous | Op::Reference | Op::Sequence(_) => {}
+                Op::Branch(slot) => {
+                    let route = &mut inst.program.routes[slot];
+                    route.fill(0.);
+                    if let Some(first) = route.first_mut() {
+                        *first = 1.;
+                    }
+                    inst.program.memory.queue(indices, &info, route);
+                    // A malformed plugin weight must not poison the graph. Sum in
+                    // f64 so even two f32::MAX inputs still resolve to a half blend.
+                    let mut total = 0.;
+                    for w in route.iter_mut() {
+                        if !w.is_finite() || *w < 0. {
+                            *w = 0.;
+                        }
+                        total += *w as f64;
+                    }
+                    if total > 0. {
+                        for w in route.iter_mut() {
+                            *w = (*w as f64 / total) as f32;
+                        }
+                    }
+                    for (input, w) in self.branches[slot].active(route) {
+                        add(input, w * weight);
+                    }
+                }
                 Op::Traversal(_) if signals.traversal.is_some() => {}
                 Op::Modify(i, _) | Op::Traversal(i) | Op::Decorate(i) => add(i, weight),
                 Op::Blend { base, start, end } => {
@@ -39,44 +88,24 @@ impl EvaluationGraph {
         (weights, active)
     }
 
-    fn lifecycle(&self, ctx: &UafEvalContext, inst: &mut UafInstance, weights: &[f32], post: bool) {
+    fn post_update(&self, ctx: &UafEvalContext, inst: &mut UafInstance, weights: &[f32]) {
         if self.bindings.is_empty() {
             return;
         }
-        let mut visit = |id: usize| {
-            if weights[id] == 0. {
-                return;
-            }
-            let info = TraitUpdate {
-                ctx,
-                history: &inst.history,
-                weight: weights[id],
-                newly_relevant: inst.last_update.newly_relevant & (1 << id) != 0,
-            };
-            let mut invoke = |slot: usize| {
-                let b = &self.bindings[slot];
-                let data = &mut inst.program.memory.values[b.state.clone()];
-                if post {
-                    b.implementation.post_update(&info, data);
-                } else {
-                    if info.newly_relevant {
-                        data.fill(0.);
-                        b.implementation.on_enter(&info, data);
-                    }
-                    b.implementation.pre_update(&info, data);
-                }
-            };
+        for &id in self.order.iter().rev() {
             let indices = self.nodes[id].decorators.clone();
-            if post {
-                indices.for_each(&mut invoke);
-            } else {
-                indices.rev().for_each(&mut invoke);
+            if weights[id] > 0. && !indices.is_empty() {
+                let info = TraitUpdate {
+                    ctx,
+                    history: &inst.history,
+                    weight: weights[id],
+                    newly_relevant: inst.last_update.newly_relevant & (1 << id) != 0,
+                    lower: TraitView::default(),
+                };
+                inst.program
+                    .memory
+                    .update(indices, &info, registry::Stage::Post);
             }
-        };
-        if post {
-            self.order.iter().rev().copied().for_each(&mut visit);
-        } else {
-            self.order.iter().copied().for_each(&mut visit);
         }
     }
 
@@ -92,6 +121,11 @@ impl EvaluationGraph {
             inst.program.memory.exit(inst.last_update.active);
             inst.program.memory.bind(&self.bindings, self.state_size);
             inst.program.clocks.reset();
+            inst.program.routes = self
+                .branches
+                .iter()
+                .map(|b| vec![0.; b.inputs.len()])
+                .collect();
             inst.program.graph_id = self.id;
             inst.history.clear();
             let count = ctx.bank.bone_names.len();
@@ -135,8 +169,8 @@ impl EvaluationGraph {
             traversal,
             inertializing: false,
         };
-        let (weights, active) = self.contributions(signals);
         let old = if rebind { 0 } else { inst.last_update.active };
+        let (weights, active) = self.contributions(signals, ctx, inst, old);
         let deactivated = old & !active;
         if deactivated != 0 {
             inst.program.memory.exit(deactivated);
@@ -149,7 +183,6 @@ impl EvaluationGraph {
             locomotion_background: self.matching != 0 && (active & self.matching) == 0,
             notifies: 0,
         };
-        self.lifecycle(ctx, inst, &weights, false);
         let playing = active & self.matching != 0;
         let (from, fraction) = (inst.current_sample, inst.sample_fraction);
         let mut root = if self.matching != 0 {
@@ -228,7 +261,7 @@ impl EvaluationGraph {
             inst.foot_lock_blend = [0.; 2];
         }
         inst.last_update.notifies = inst.program.clocks.events.len();
-        self.lifecycle(ctx, inst, &weights, true);
+        self.post_update(ctx, inst, &weights);
         transition || rebind || old != active
     }
 }
