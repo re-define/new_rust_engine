@@ -314,7 +314,7 @@ impl PoseWorker {
         let stage = graph.history;
         inst.history.prepare(
             stage,
-            graph.instance_history_scope(inst, task.ctx.bank.kd_tree.is_some()),
+            graph.instance_history_scope(inst, task.ctx.bank.matching_needs_feet()),
             task.binding,
             count,
         );

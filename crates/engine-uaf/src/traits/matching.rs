@@ -95,6 +95,22 @@ impl MotionMatchingTrait {
     ) -> usize {
         let bank = ctx.bank;
         let current = inst.current_sample;
+        let bias = if style.is_some() {
+            0.
+        } else {
+            self.continuing_pose_bias
+        };
+        if bank.pose_search_dimensions().is_some() {
+            let hit = bank.match_pose(&crate::PoseQuery {
+                actor: inst,
+                trajectory: &ctx.trajectory,
+                continuing_bias: bias,
+                allowed_range: style,
+                exclude_near,
+            });
+            inst.decision.search = hit.map_or(SearchOutcome::NoMatch, SearchOutcome::Candidate);
+            return hit.map_or(current, |h| h.sample_index);
+        }
         if let Some(tree) = &bank.kd_tree {
             let mut query = bank.poses[current].features;
             if let Some(feet) = inst.history.foot_features(inst.mirrored) {
@@ -110,11 +126,7 @@ impl MotionMatchingTrait {
                 &query,
                 &bank.features,
                 current,
-                if style.is_some() {
-                    0.
-                } else {
-                    self.continuing_pose_bias
-                },
+                bias,
                 style,
                 &bank.valid_runway,
                 &inst.reselect_history,
@@ -185,6 +197,9 @@ impl MotionMatchingTrait {
         if let Some(range) = style {
             if first_tick {
                 inst.current_sample = Self::spread_initial_sample(bank, &range, inst.phase_offset);
+                if bank.pose_search_dimensions().is_some() {
+                    inst.current_sample = self.search(ctx, inst, Some(&range), None);
+                }
                 inst.sample_fraction = if !bank.is_looped(inst.current_sample)
                     && inst.current_sample + 1 == bank.clip_range_of(inst.current_sample).end
                 {
@@ -215,7 +230,14 @@ impl MotionMatchingTrait {
         {
             inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.);
             let target = self.search(ctx, inst, None, None);
-            if !bank.clip_range_of(inst.current_sample).contains(&target) {
+            if first_tick
+                && bank.pose_search_dimensions().is_some()
+                && matches!(inst.decision.search, SearchOutcome::Candidate(_))
+            {
+                inst.current_sample = target;
+                inst.sample_fraction = 0.;
+                inst.decision.reason = SelectionReason::BetterCandidate;
+            } else if !bank.clip_range_of(inst.current_sample).contains(&target) {
                 inertialization.cut(bank, inst, target);
                 inst.decision.reason = SelectionReason::BetterCandidate;
             }

@@ -1,4 +1,4 @@
-//! Kimodo-SOMA 30 Hz Motion Bank + 24-D Feature / 6-D Orthonormal PCA KD-Tree Motion Matching Index.
+//! Motion clips, configurable feature extraction and optional precomputed PCA index.
 
 use anyhow::{Context, Result, ensure};
 use engine_assets::{Asset, SkeletonAsset};
@@ -195,6 +195,8 @@ struct BankManifest {
     clips: Vec<BankClipEntry>,
 }
 
+mod pose_search;
+pub use pose_search::PoseQuery;
 mod search;
 pub use search::{PcaKdTree, SearchHit};
 
@@ -257,6 +259,7 @@ pub struct MotionBank {
     /// Semantic ankle/foot bone indices `[right_ankle, left_ankle]` resolved by name for bind-pose length derivation.
     pub leg_ankle_bones: [Option<usize>; 2],
     pub kd_tree: Option<PcaKdTree>,
+    pose_search: Option<Box<pose_search::PoseSearch>>,
     pub profile: Option<CharacterProfile>,
 }
 
@@ -458,6 +461,7 @@ impl MotionBank {
             leg_ik_bones,
             leg_ankle_bones,
             kd_tree,
+            pose_search: None,
             profile,
         };
         // Compile the same prefix policy once, including low-motion fallback.
@@ -482,6 +486,14 @@ impl MotionBank {
             }
         }
         bank.style_ranges.extend(healthy);
+        let path = dir.join("pose-search.json");
+        match fs::read(&path) {
+            Ok(bytes) => bank
+                .set_pose_search(&bytes)
+                .with_context(|| format!("compile {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        }
         Ok(bank)
     }
 

@@ -34,7 +34,7 @@
 | `AG/Traits/SequencePlayer.cpp`，`OnBecomeRelevant`、`PreUpdate`、`PreEvaluate` | 播放时间由实例保存，采样任务引用选定时间 | 独立序列有自己的时钟。同步组由一个领导节点推进，共享标记区间内的相位，只有领导节点派发时间线通知 |
 | `AG/Traits/BlendTwoWay.cpp` 和 `AG/Traits/BlendLayer.cpp` | 根据权重决定子节点是否需要参与，按需生成双姿态或按骨骼混合任务 | `blend` 和 `blend_stack` 支持全身、上身、具名骨骼权重，采用局部旋转。没有网格空间旋转混合 |
 | `AG/EvaluationVM/EvaluationProgram.cpp` 第 20 行起，`AG/EvaluationVM/EvaluationVM.cpp` | 任务顺序执行，VM 用类型化栈传递结果 | Rust 使用枚举任务、当前姿态、临时姿态栈和共享节点缓存，逐工作线程复用 |
-| `UAFPoseSearch/Source/UAFPoseSearch/Private/MotionMatchingTrait.cpp`，`PreUpdate` | 动作匹配通过混合栈、姿态历史与时间线接口协作 | 用实际关节历史更新 24 维查询的后 12 维，沿用 KD 树和 Hermite 惯性化。固定层和动作实例可共存。动态栈的每个动作来自预编译子图 |
+| `UAFPoseSearch/Source/UAFPoseSearch/Private/MotionMatchingTrait.cpp`，`PreUpdate` | 动作匹配通过混合栈、姿态历史与时间线接口协作 | 运行时以统一的通道布局生成数据库和实时查询，支持轨迹、双脚历史、骨骼朝向和相位。保留原有 PCA 索引与 Hermite 惯性化。固定层和动作实例可共存。动态栈的每个动作来自预编译子图 |
 
 本轮补充对照本地 `ue6-main` 的 `8c550612d0b4`。UAFAnimGraph 与 UAFAnimNode 是两条入口。前者的 Trait 接口链与子节点排队对应这里的 `TraitView` 和 `queue_children`。后者的 `UAFAnimOp.h` 把输入数、输出数、值、通知和同步分别声明。`PoseValueBundle.h` 容纳多组类型化数据。项目的 VM 采用固定数量的姿态输入和一个多通道输出包。时钟同步和通知放在 Update，以便降频帧仍能交付事件。该调度顺序与 UE 的完整求值器有区别。
 
@@ -120,7 +120,8 @@ flowchart TD
 | 文件 | 读取方式与用途 |
 | --- | --- |
 | `bank.json`、`poses.bin` | 本场景提供。每帧 `28 + 4 × 骨数` 个小端 `f32`，包含特征、根朝向、髋位置及按骨序的局部四元数。15 骨时为 352 B/帧 |
-| `search.json` | 可选 PCA 和 KD 树搜索数据。配送员直接按风格驱动指定片段 |
+| `search.json` | 可选的离线 PCA 和 KD 树索引，使用原始 24 维布局 |
+| `pose-search.json` | 可选的可配置特征方案。存在时由加载器按当前动作库编译，优先于传统检索 |
 | `character-profile.json`、`traversal/*.bin` | 前者指定动作和片段风格。声明 `motion` 才需要相应的根轨迹与接触文件，见[动作资产](mover.md#动作资产) |
 | `pose-graphs/locomotion.json` | 可选覆盖。11 个状态各出现一次，最后为 `idle`，加载时校验阈值和持续时间 |
 | `pose-graphs/evaluation.json` | 姿态节点和有向链接。缺少此文件时用编译进引擎的默认图。存在但解析失败时报告错误 |
@@ -472,7 +473,35 @@ VM 先把新动作的遮罩和增量施加在此栈的原始底姿上，再将�
 | `post_ik`（默认） | 全身 IK 之后 | 用实际着地脚的位置匹配下一步 |
 | `published` | 先记 IK 结果，物理覆盖骨骼后原位更新同一条记录 | 希望受击等物理姿态参与下一次匹配 |
 
-查询使用之前已完成的记录。前 12 维继续由运动轨迹提供。历史可用时，后 12 维取左右脚相对髋部的位置和差分速度，每个样本使用当时的安装旋转变换到移动坐标系。镜像时交换脚并翻转横向分量。历史不足时使用动作样本的特征。`frame(0)` 仅在完整记录时返回最近一条骨架。紧凑模式按原骨架编号调用 `joint_position`，支持按距今秒数插值，缺失的关节返回 `None`。单独调用 `stack.tick` 没有骨骼求解阶段，须通过完整的姿态作业管线才能自动记录。
+查询使用之前已完成的记录。在原有 PCA 布局中，前 12 维继续由运动轨迹提供。历史可用时，后 12 维取左右脚相对髋部的位置和差分速度，每个样本使用当时的安装旋转变换到移动坐标系。镜像时交换脚并翻转横向分量。历史不足时使用动作样本的特征。`frame(0)` 仅在完整记录时返回最近一条骨架。紧凑模式按原骨架编号调用 `joint_position`，支持按距今秒数插值，缺失的关节返回 `None`。单独调用 `stack.tick` 没有骨骼求解阶段，须通过完整的姿态作业管线才能自动记录。
+
+### 配置 Motion Matching 的特征通道
+
+把 `pose-search.json` 放在 `bank.json` 同目录即可使用下列配置。也可通过 `bank.set_pose_search(json)` 校验并替换。描述中骨名不存在、持续时间超出轨迹、通道权重非正或维度超过 256 时拒绝安装，原索引仍可用。没有此文件时沿用离线索引或按片段播放。
+
+```json
+{
+  "normalize": true,
+  "channels": [
+    {"feature":{"kind":"trajectory_position","time_s":0.35},"weight":3.0},
+    {"feature":{"kind":"trajectory_heading","time_s":0.6},"weight":0.5},
+    {"feature":{"kind":"speed"},"weight":2.0},
+    {"feature":{"kind":"foot_position","side":"left","axes":"xz"},"weight":0.3},
+    {"feature":{"kind":"foot_position","side":"right","axes":"xz"},"weight":0.3}
+  ]
+}
+```
+
+[特征编译器](../crates/engine-uaf/src/motion_bank/pose_search/features.rs)把每个通道解析成连续区间。每个样本按相同的次序写出一行，运行时每次查询在栈上写一行，热路径不构造字符串或分配查询数组。向量通道会分摊权重，增加轴数不会直接放大通道权重。`normalize` 会用整套样本的方差校正不同量纲，同一向量的各轴共用倍率。最后计算加权欧氏距离的平方，再加入续播偏好和近期重选惩罚。用 `PoseQuery::new(&actor, &trajectory)` 构造查询，`bank.match_pose(&q)` 返回最佳候选，`bank.channel_costs(&q, sample)` 按配置次序返回每项的原始代价，便于查明选中了某个姿态的原因。
+
+| 输入 | 如何构造查询 |
+| --- | --- |
+| `trajectory_position`、`trajectory_heading`、`trajectory_velocity` | Mover 提供局部坐标轨迹，在 0 至 0.6 秒内按 `time_s` 插值，朝向归一化，速度取所在段差分。可选 `x`、`z` 或 `xz` |
+| `foot_position`、`foot_velocity` | `side` 为 `left` 或 `right`，支持三维轴子集。读取上次已显示的双脚历史，缺少历史时取当前样本。仅使用轨迹的图可以省去双脚记录 |
+| `hip`、`bone_rotation` | 前者取髋的局部位移，后者用 `bone` 指定骨名，使用局部旋转的两个正交基向量，避免四元数正负号歧义 |
+| `speed`、`phase` | 期望速度对比样本平面速度。片段归一化相位用正余弦表示，首尾相近 |
+
+镜像查询把预测的横向分量反向，把显示姿态还原到原始库的骨架侧。最终采样和位移再镜像回去。比较左右侧移时应得到相反的片段和相同的实际前进方向。固定片段范围和可用尾段仍是硬约束。
 
 ## 诊断与回归
 

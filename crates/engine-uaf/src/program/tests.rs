@@ -4,6 +4,7 @@ mod link;
 mod lod;
 mod machine;
 mod playback;
+mod search;
 mod values;
 use super::*;
 use crate::test_motion::bank;

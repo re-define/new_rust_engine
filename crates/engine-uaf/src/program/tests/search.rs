@@ -1,0 +1,139 @@
+use super::*;
+use crate::{PoseQuery, SearchOutcome};
+use engine_core::motion::TrajectoryPrediction;
+use glam::Vec3;
+use serde_json::json;
+
+fn prediction(v: Vec3) -> TrajectoryPrediction {
+    let mut p = TrajectoryPrediction {
+        desired_speed: v.length(),
+        ..Default::default()
+    };
+    for (pt, t) in p.points.iter_mut().zip([0.2, 0.4, 0.6]) {
+        pt.time_offset_s = t;
+        pt.local_offset = t * v;
+        pt.facing_dir = Vec3::Z;
+    }
+    p
+}
+
+fn channels() -> serde_json::Value {
+    json!({"channels":[
+        {"feature":{"kind":"trajectory_position","time_s":0.35},"weight":3.0},
+        {"feature":{"kind":"trajectory_heading","time_s":0.6,"axes":"x"},"weight":1.0},
+        {"feature":{"kind":"trajectory_velocity","time_s":0.2},"weight":2.0},
+        {"feature":{"kind":"speed"},"weight":1.0}
+    ]})
+}
+
+#[test]
+fn trajectory_only_matching_uses_actor_space_and_needs_no_fk_history() {
+    let mut bank = bank();
+    bank.set_pose_search(channels().to_string().as_bytes())
+        .unwrap();
+    assert!(!bank.matching_needs_feet());
+    assert_eq!(bank.pose_search_dimensions(), Some(6));
+    let mut ctx = context(&bank);
+    ctx.trajectory = prediction(Vec3::X * 2.);
+    let stack = TraitStack::default();
+    for (mirrored, name) in [(false, "strafe-right"), (true, "strafe-left")] {
+        let mut a = actor(&bank, 1);
+        a.mirrored = mirrored;
+        a.desired_clip_range = None;
+        stack.tick(&ctx, &mut a);
+        let SearchOutcome::Candidate(hit) = a.decision.search else {
+            panic!("not searching")
+        };
+        assert!(
+            bank.sample_range_by_prefix(name)
+                .unwrap()
+                .contains(&a.current_sample)
+        );
+        assert_eq!(a.current_sample, hit.sample_index);
+        assert!(hit.feature_cost < 1e-6);
+        assert!(a.last_root_motion.translation.x > 0.);
+        assert_eq!(a.last_evaluation.samples, 1);
+    }
+}
+
+#[test]
+fn diagnostics_use_the_same_hip_feet_phase_bone_and_normalized_rows_as_selection() {
+    let mut config = channels();
+    config["normalize"] = json!(true);
+    for feature in [
+        json!({"kind":"hip","axes":"yz"}),
+        json!({"kind":"phase"}),
+        json!({"kind":"foot_position","side":"right"}),
+        json!({"kind":"foot_velocity","side":"left","axes":"xz"}),
+        json!({"kind":"bone_rotation","bone":"elbow_r"}),
+    ] {
+        config["channels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"feature":feature,"weight":1.5}));
+    }
+    let mut bank = bank();
+    bank.set_pose_search(config.to_string().as_bytes()).unwrap();
+    assert!(bank.matching_needs_feet());
+    assert_eq!(bank.pose_search_dimensions(), Some(21));
+    let mut a = actor(&bank, 2);
+    a.current_sample = bank.sample_range_by_prefix("walk").unwrap().start + 15;
+    a.current_pose.hip = bank.poses[a.current_sample].hip;
+    a.current_pose.rotations = bank.poses[a.current_sample]
+        .rotations
+        .iter()
+        .map(|q| -*q)
+        .collect();
+    a.last_evaluation.revision = 1;
+    let p = prediction(Vec3::Z * 1.6);
+    let mut q = PoseQuery::new(&a, &p);
+    let first = bank.match_pose(&q).unwrap();
+    assert_eq!(first.sample_index, a.current_sample);
+    assert!(first.feature_cost < 1e-6);
+    let range = bank.sample_range_by_prefix("run").unwrap();
+    q.allowed_range = Some(&range);
+    let hit = bank.match_pose(&q).unwrap();
+    assert!(range.contains(&hit.sample_index));
+    let costs = bank.channel_costs(&q, hit.sample_index).unwrap();
+    assert_eq!(costs.len(), 9);
+    assert!((costs.iter().sum::<f32>() - hit.feature_cost).abs() < 1e-4);
+    assert!(costs[0] > 0. && costs[3] > 0.);
+    assert!(bank.channel_costs(&q, usize::MAX).is_none());
+    q.allowed_range = Some(&(0..0));
+    assert!(bank.match_pose(&q).is_none());
+}
+
+#[test]
+fn custom_file_and_failed_reconfiguration_leave_a_known_index() {
+    let dir = crate::test_motion::directory();
+    let path = dir.path().join("pose-search.json");
+    std::fs::remove_file(dir.path().join("search.json")).unwrap();
+    std::fs::write(&path, channels().to_string()).unwrap();
+    let mut bank = MotionBank::load_from_dir(dir.path()).unwrap();
+    for bad in [
+        json!({"kind":"trajectory_heading","time_s":0.7}),
+        json!({"kind":"trajectory_velocity","time_s":0.4,"axes":"y"}),
+        json!({"kind":"bone_rotation","bone":"missing"}),
+        json!({"kind":"hip","unknown":true}),
+    ] {
+        let data = json!({"channels":[{"feature":bad,"weight":1.0}]});
+        assert!(bank.set_pose_search(data.to_string().as_bytes()).is_err());
+    }
+    assert!(bank.set_pose_search(br#"{"channels":[]}"#).is_err());
+    assert_eq!(bank.pose_search_dimensions(), Some(6));
+    let a = actor(&bank, 1);
+    let mut traj = prediction(Vec3::Z * 4.);
+    let hit = bank.match_pose(&PoseQuery::new(&a, &traj)).unwrap();
+    assert!(
+        bank.sample_range_by_prefix("run")
+            .unwrap()
+            .contains(&hit.sample_index)
+    );
+    traj.points[0].time_offset_s = 0.41;
+    assert!(bank.match_pose(&PoseQuery::new(&a, &traj)).is_none());
+    std::fs::write(&path, "{}").unwrap();
+    let Err(e) = MotionBank::load_from_dir(dir.path()) else {
+        panic!()
+    };
+    assert!(e.to_string().contains("pose-search.json"));
+}
