@@ -192,3 +192,71 @@ fn uaf_walk_and_run_cycles_advance_continuously_with_alternating_leg_motion() {
         }
     }
 }
+
+#[test]
+fn simultaneous_crowds_spread_over_whole_period_without_delaying_resets() {
+    const N: usize = 1150;
+    for stride in [1, 4, 7] {
+        for period in [2usize, 4] {
+            let dt = 1. / 60.;
+            let interval = period as f32 * dt;
+            let mut pool = vec![PoseCadence::default(); N];
+            for frame in 0..=96 {
+                let force = frame % 48 == 0;
+                let mut due = 0;
+                for (i, rate) in pool.iter_mut().enumerate() {
+                    let (step, alpha) = rate.tick(dt, interval, i as u32 * stride, force);
+                    assert!((0.0..=1.).contains(&alpha));
+                    if force {
+                        assert_eq!(alpha, 1.);
+                    }
+                    if let Some(delta) = step {
+                        assert!(delta > 0. && delta <= interval + 1e-6);
+                        due += 1;
+                    }
+                }
+                if force {
+                    assert_eq!(due, N);
+                } else {
+                    assert!(
+                        due.abs_diff(N / period) <= 7,
+                        "period {period}, stride {stride}, frame {frame}, due {due}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cadence_carried_error_survives_variable_rate_pauses_and_hitches() {
+    let mut rate = PoseCadence::default();
+    let mut sum = 0.;
+    let mut clock = 0.;
+    let target = 1. / 15.;
+    for i in 0..1200 {
+        let dt = match i % 121 {
+            0 => 0.16,
+            1 => 0.,
+            2..=18 => 1. / 48.,
+            19..=72 => 1. / 120.,
+            _ => 1. / 144.,
+        };
+        let (step, alpha) = rate.tick(dt, target, 27, false);
+        if dt >= target {
+            assert_eq!(alpha, 1.);
+            assert!(step.is_some());
+        }
+        if dt == 0. {
+            assert!(step.is_none());
+        }
+        clock += dt as f64;
+        if let Some(delta) = step {
+            sum += delta as f64;
+        }
+        assert!((clock - sum).abs() <= target as f64 + 1e-5);
+    }
+    let (step, alpha) = rate.tick(0., target, 27, true);
+    assert_eq!(alpha, 1.);
+    assert!((clock - sum - step.unwrap() as f64).abs() < 1e-5);
+}

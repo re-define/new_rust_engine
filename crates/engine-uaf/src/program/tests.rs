@@ -260,19 +260,30 @@ fn workers_update_every_actor_before_throttling_pose_and_wake_on_impact() {
         })
         .collect();
     assert_eq!(evaluate_pose_jobs(&pool, &mut jobs), 64);
-    assert_eq!(evaluate_pose_jobs(&pool, &mut jobs), 0);
+    let due = evaluate_pose_jobs(&pool, &mut jobs);
+    assert!((3..=6).contains(&due));
+    let before: Vec<_> = jobs
+        .iter()
+        .map(|j| j.instance.last_evaluation.revision)
+        .collect();
     for job in &mut jobs[..32] {
         job.ctx.physics.impact_impulse = 5.;
     }
     for job in &mut jobs[32..48] {
         job.ctx.physics.landed = true;
     }
-    assert_eq!(evaluate_pose_jobs(&pool, &mut jobs), 48);
+    let refreshed = evaluate_pose_jobs(&pool, &mut jobs);
+    assert!((48..=51).contains(&refreshed));
     for (i, job) in jobs.iter().enumerate() {
         let a = &job.instance;
         assert_eq!(a.graph.hit_weight > 0., i < 32);
         assert_eq!(a.graph.state == AnimState::Land, (32..48).contains(&i));
-        assert_eq!(a.last_evaluation.revision, if i < 48 { 2 } else { 1 });
+        if i < 48 {
+            assert_eq!(a.last_evaluation.revision, before[i] + 1);
+            assert_eq!(a.display_age_s(), 0.);
+        } else {
+            assert!((1..=2).contains(&a.last_evaluation.revision));
+        }
         assert!(a.palette.iter().all(|m| m.is_finite()));
         assert_eq!(job.ctx.dt, 1. / 60.);
     }

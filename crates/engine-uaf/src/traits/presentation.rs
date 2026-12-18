@@ -114,6 +114,7 @@ fn skin_palette(
 pub(super) struct PoseCadence {
     pub(super) interval: f32,
     elapsed: f32,
+    sample_span: f32,
     until_next: f32,
     warm: bool,
     alpha: f32,
@@ -130,16 +131,22 @@ impl PoseCadence {
     ) -> (Option<f32>, f32) {
         self.elapsed += dt;
         self.until_next -= dt;
-        let reset = force || interval != self.interval;
+        let reset = force || interval != self.interval || dt >= interval;
         self.interval = interval;
-        if reset || interval <= dt || self.until_next <= 0.0 {
+        if reset || self.until_next <= 0. {
             let delta = std::mem::take(&mut self.elapsed);
+            self.sample_span = delta;
             self.until_next = if reset {
-                interval * (0.5 + 0.5 * (id.wrapping_mul(2654435761) >> 16) as f32 / 65536.)
+                // Use the entire period, not its last half. A multiplicative
+                // permutation also disperses IDs spaced by a mesh-part count.
+                // Center the bins so zero never issues a second immediate tick.
+                let bin = id.wrapping_mul(0x9e37_79b1) >> 16;
+                interval * ((bin as f32 + 0.5) / 65536.)
             } else {
-                (self.until_next + interval).max(0.0)
+                // Carry fractional overshoot at non-integral display rates.
+                self.until_next + interval
             };
-            self.warm = !reset && interval > dt;
+            self.warm = !reset;
             (Some(delta), if self.warm { 0. } else { 1. })
         } else {
             (
@@ -237,6 +244,13 @@ fn display_pose<'a>(
 }
 
 impl UafInstance {
+    /// Age of the pose interpolated for display relative to the actor clock.
+    /// This excludes time spent asleep, simulation interpolation and GPU delay.
+    pub fn display_age_s(&self) -> f32 {
+        let rate = &self.cadence;
+        rate.elapsed + rate.sample_span * (1. - rate.alpha)
+    }
+
     /// A newly bound mesh or socket may need a branch previously omitted on
     /// a sleeping actor. It must not cause a time step, notification or re-IK.
     pub fn needs_display_refresh(&self, binding: &SkeletonBankBinding) -> bool {

@@ -149,6 +149,8 @@ pub(super) fn run_benchmark(
     let t0 = Instant::now();
     let mut stages = [const { Vec::new() }; 9];
     let mut poses = 0u64;
+    let mut pose_counts = Vec::with_capacity(frames as usize);
+    let mut display_age = (0.0_f64, 0usize, 0.0_f32);
     let mut publication = [0u64; 3];
     let mut joints = [0u64; 2];
     let mut agents = [0usize; 11];
@@ -421,7 +423,11 @@ pub(super) fn run_benchmark(
     let mut visited = Vec::with_capacity(engine.agent_ids().len());
     for actor in engine.npcs() {
         actor_rows.insert(actor.entity, visited.len());
-        visited.push((0u16, actor.uaf.last_evaluation.revision));
+        visited.push((
+            0u16,
+            actor.uaf.last_evaluation.revision,
+            actor.uaf.last_update.revision,
+        ));
     }
     let mut animation_events = 0usize;
     let (mut tasks, mut samples, mut cache_hits, mut max_depth) = (0u64, 0u64, 0u64, 0usize);
@@ -468,10 +474,17 @@ pub(super) fn run_benchmark(
             } else {
                 let row = visited.len();
                 actor_rows.insert(actor.entity, row);
-                visited.push((0, 0));
+                visited.push((0, 0, 0));
                 row
             };
-            let (mask, revision) = &mut visited[row];
+            let (mask, revision, update) = &mut visited[row];
+            if *update != actor.uaf.last_update.revision {
+                *update = actor.uaf.last_update.revision;
+                let age = actor.uaf.display_age_s();
+                display_age.0 += f64::from(age);
+                display_age.1 += 1;
+                display_age.2 = display_age.2.max(age);
+            }
             let stats = &actor.uaf.last_evaluation;
             if stats.revision != *revision {
                 *revision = stats.revision;
@@ -505,6 +518,7 @@ pub(super) fn run_benchmark(
         sum_gt += out.gt_ms as f64;
         sum_contacts += out.contacts_this_frame as u64;
         poses += engine.evaluated_poses as u64;
+        pose_counts.push(engine.evaluated_poses);
         let published = engine.pose_publication();
         joints[0] += published.solved_joints as u64;
         joints[1] += published.total_joints as u64;
@@ -672,6 +686,17 @@ pub(super) fn run_benchmark(
         "UAF joints      : solved/available per frame {:.1?}",
         joints.map(|count| count as f64 / n)
     );
+    if !pose_counts.is_empty() && display_age.1 > 0 {
+        pose_counts.sort_unstable();
+        println!(
+            "UAF cadence     : evaluations min/p95/max {}/{}/{} | display age mean/max {:.2}/{:.2} ms",
+            pose_counts[0],
+            pose_counts[(pose_counts.len() * 95).div_ceil(100) - 1],
+            pose_counts[pose_counts.len() - 1],
+            1000. * display_age.0 / display_age.1 as f64,
+            1000. * display_age.2
+        );
+    }
     print!("NDAG queue peaks [main,retest]");
     for (label, pair) in [
         "nodes", "ranges", "hw_tri", "sw_tri", "hw_brick", "sw_brick",
@@ -698,11 +723,14 @@ pub(super) fn run_benchmark(
         let counts = engine_uaf::AnimState::ALL.map(|state| {
             let n = visited
                 .iter()
-                .filter(|&&(v, _)| v & (1 << state as u8) != 0)
+                .filter(|&&(v, ..)| v & (1 << state as u8) != 0)
                 .count();
             format!("{state:?} {n}")
         });
-        let hits = visited.iter().filter(|&&(v, _)| v & (1 << 15) != 0).count();
+        let hits = visited
+            .iter()
+            .filter(|&&(v, ..)| v & (1 << 15) != 0)
+            .count();
         println!(
             "Animation actors: {} | Hit {hits} / {}",
             counts.join(" | "),

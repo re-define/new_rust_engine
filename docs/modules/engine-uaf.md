@@ -33,7 +33,7 @@ flowchart TD
 2. [运行时组装 PoseJob](../../crates/engine-runtime/src/runtime/animation.rs#L137)，给每个入选角色传入运动、冲击、轨迹、动作库和求值间隔。[工作线程](../../crates/engine-uaf/src/traits/presentation.rs#L159) 先执行 Update。只在周期到达或需要刷新时执行 Evaluate。状态切换、落地、受击及其结束、重置与骨架尺寸变化会打破原有节奏。
 3. 对已提交的姿态作业，显示路径每次都可使用最近两份骨骼姿态继续插值、解接触、生成蒙皮矩阵。没有进入作业的休眠角色另由运行时处理。减少 Evaluate 次数不会自动省掉胶囊扫掠、全部蒙皮或可见网格绘制。
 
-[PoseCadence](../../crates/engine-uaf/src/traits/presentation.rs#L70) 分散不同角色的首次截止时间，并将跳过的求值时间积累起来。到期后用真实累计间隔采样。若简单丢弃未求值帧的时间，远处角色会像在慢放。
+[PoseCadence](../../crates/engine-uaf/src/traits/presentation.rs) 用角色编号把首次截止时间分到整个更新周期，并将跳过的求值时间积累起来。到期后用真实累计间隔采样。若简单丢弃未求值帧的时间，远处角色会像在慢放。
 
 ## Update 怎样确定这一帧发生了什么
 
