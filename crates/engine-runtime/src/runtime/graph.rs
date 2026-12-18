@@ -205,9 +205,16 @@ impl Default for WorldSystemGraph {
         add(
             S::new("NpcMover")
                 .after(&["PreMovement"])
-                .reads(&["BodyBindings", "ActiveAgents", "Queries", "Impacts"])
+                .reads(&[
+                    "BodyBindings",
+                    "ActiveAgents",
+                    "Queries",
+                    "Impacts",
+                    "SkeletonComponent",
+                ])
                 .writes(&[
                     "MoverComponent",
+                    "UafInstance",
                     "AgentController",
                     "Transforms",
                     "Display",

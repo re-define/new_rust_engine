@@ -30,6 +30,7 @@ pub struct ResolvedStep<'a> {
     pub command: &'a MoverInputCmd,
     pub trajectory: TrajectoryPrediction,
     pub report: &'a StepReport,
+    pub slide_phase: Option<f32>,
     /// Only this step's edges, not the aggregate of its display frame.
     pub events: &'a MovementEvents,
 }

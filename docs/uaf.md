@@ -464,6 +464,23 @@ VM 先把新动作的遮罩和增量施加在此栈的原始底姿上，再将�
 
 克隆 `UafInstance` 保存的是当前位置、播放时钟、活动状态路径、Trait 私有状态、动态栈与过渡采样、图参数、历史和插值端点。与 Mover 一起在模拟步边界做进程内快照，复演时提供相同的输入和碰撞世界。扩展节点应把需回滚的可变数据放在自身 `State` 中，外部设备、AI 和网络副作用不会自动回滚。[回归测试](../crates/engine-uaf/src/program/tests/simulation.rs)比较多种显示帧率下每一步的骨骼、足部历史、通知和选样，也覆盖在惯性过渡记录中途复制实例。
 
+#### 场景如何给固定步图发指令
+
+角色加入世界前启用 `GraphDrive::FollowMover`，需要根运动主导时选 `GraphDrive::RootMotion`。引擎经 [运行时适配器](../crates/engine-runtime/src/runtime/movement/animation.rs) 处理提议与回执。场景只需要实现 `AgentBehavior` 的方法。例如下面的片段假定图已声明名为 `body` 的栈和两个动作。演示用固定步号，游戏可改为读取本步命令。先验证图里的动作名再进入热路径。
+
+```rust
+fn animation_step(&mut self, step: engine_runtime::runtime::AgentGraphStep<'_>) {
+    let graph = step.bank.graph.evaluation();
+    match step.id {
+        4 => { graph.push_layer(step.actor, "body", "guard").unwrap(); }
+        13 => { graph.transition_to(step.actor, "body", "flinch", 0.22).unwrap(); }
+        _ => {}
+    }
+}
+```
+
+[运行时联调测试](../crates/engine-runtime/src/runtime/movement/animation/tests.rs) 让普通行走意图与动画速度不同。固定步图给出的速度为每秒 1.6 米，控制器要求每秒 0.8 米。两种驱动各自验证墙前的提议和墙后的回执。在 10、30、60、120、144 Hz 显示计划下，逐步比较行程、通知和最终姿势。另一项测试在第 16 步保存两个组件，在同一查询世界里从暂停开始重新推进，逐步对照位置、旋转、动作采样和通知序号。
+
 ### 姿态历史如何进入检索
 
 [PoseHistory](../crates/engine-uaf/src/history.rs) 最多保留最近四次显示结果。它和用于显示插值的两份采样姿态、用于运动向量的上一帧蒙皮矩阵分别维护。关闭检索历史不影响显示插值、挂点或顶点运动向量。

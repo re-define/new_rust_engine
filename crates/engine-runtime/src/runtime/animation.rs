@@ -5,13 +5,11 @@ pub(super) use demand::RigConsumers;
 pub(super) use publication::PosePublication;
 pub use publication::PosePublicationStats;
 
-impl EngineRuntime {
-    pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let camera = frame.camera;
-        let dt = frame.ctx.dt();
-        let anim = &mut self.animation;
-        if self.assets.revision() != anim.revision {
-            let (revision, delta) = self.assets.changes_since(anim.revision);
+impl AnimationScratch {
+    pub(super) fn refresh_bindings(&mut self, assets: &AssetRegistry) {
+        let anim = self;
+        if assets.revision() != anim.revision {
+            let (revision, delta) = assets.changes_since(anim.revision);
             match delta {
                 Some(changes) => {
                     for change in changes {
@@ -29,39 +27,92 @@ impl EngineRuntime {
             }
             anim.revision = revision;
         }
+    }
+    pub(super) fn ensure_rig(
+        &mut self,
+        assets: &AssetRegistry,
+        skeleton: AssetId,
+        bank: Option<&Arc<MotionBank>>,
+    ) {
+        let anim = self;
+        if let Some(bank) = bank
+            && skeleton.is_valid()
+            && anim
+                .rigs
+                .get(&skeleton)
+                .is_none_or(|rig| !Arc::ptr_eq(&rig.bank, bank))
+            && let Some(asset) = assets.get(AssetHandle::<SkeletonAsset>::new(skeleton))
+        {
+            anim.consumers.dirty = true;
+            anim.rigs.insert(
+                skeleton,
+                RigBinding {
+                    binding: SkeletonBankBinding::build(&asset, bank),
+                    bank: Arc::clone(bank),
+                    skeleton: asset,
+                },
+            );
+        }
+    }
+}
 
+pub(super) fn set_gait(
+    uaf: &mut UafInstance,
+    bank: &MotionBank,
+    hint: Option<(&str, f32)>,
+    velocity: Vec3,
+) -> bool {
+    let v = velocity;
+    let speed = Vec3::new(v.x, 0., v.z).length();
+    // An explicit action family is a hard constraint. Otherwise a
+    // configured database chooses the gait from the live query.
+    let (clip, natural) = if bank.pose_search_dimensions().is_some() && hint.is_none() {
+        let natural = bank
+            .poses
+            .get(uaf.current_sample)
+            .map_or(0., |p| p.ground_velocity.length());
+        (None, natural)
+    } else {
+        let (style, natural) = hint.unwrap_or_else(|| bank.graph.locomotion(speed));
+        (
+            bank.sample_range_by_prefix(style),
+            if style == "idle" { 0. } else { natural },
+        )
+    };
+    let changed = uaf.desired_clip_range != clip;
+    uaf.desired_clip_range = clip;
+    uaf.playback_speed = if natural <= 1e-4 {
+        1.
+    } else {
+        (speed / natural.max(0.4)).clamp(0.70, 1.65)
+    };
+
+    changed
+}
+
+impl EngineRuntime {
+    pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let camera = frame.camera;
+        let dt = frame.ctx.dt();
+        let anim = &mut self.animation;
+        anim.refresh_bindings(&self.assets);
         anim.selection.clear();
         let mut resize = false;
-        for input in &anim.inputs {
-            let skeleton = input.skeleton;
-            anim.selection.push(self.agent_ids[input.index]);
+        for i in 0..anim.inputs.len() {
+            let ActorInput {
+                index, skeleton, ..
+            } = anim.inputs[i];
+            anim.selection.push(self.agent_ids[index]);
             let bank = self
                 .locomotion_sets
                 .get(&skeleton)
                 .map(|s| &s.0)
                 .or(self.motion_bank.as_ref());
-            if let Some(bank) = bank
-                && skeleton.is_valid()
-                && anim
-                    .rigs
-                    .get(&skeleton)
-                    .is_none_or(|rig| !Arc::ptr_eq(&rig.bank, bank))
-                && let Some(asset) = self.assets.get(AssetHandle::<SkeletonAsset>::new(skeleton))
-            {
-                anim.consumers.dirty = true;
-                anim.rigs.insert(
-                    skeleton,
-                    RigBinding {
-                        binding: SkeletonBankBinding::build(&asset, bank),
-                        bank: Arc::clone(bank),
-                        skeleton: asset,
-                    },
-                );
-            }
+            anim.ensure_rig(&self.assets, skeleton, bank);
             if let Some(rig) = anim.rigs.get(&skeleton) {
                 resize |= anim
                     .publication
-                    .size_changed(input.index, rig.skeleton.joint_names.len());
+                    .size_changed(index, rig.skeleton.joint_names.len());
             }
         }
         anim.consumers.refresh(
@@ -125,42 +176,17 @@ impl EngineRuntime {
                 continue;
             };
             let mut reset = input.reset;
-            if input.reset || frame.ctx.time.resets_history() {
-                uaf.history.clear();
-            }
-            if input.cold {
-                if uaf.desired_clip_range.is_none() {
-                    uaf.desired_clip_range = rig.bank.sample_range_by_prefix("idle");
+            if uaf.simulation().is_none() {
+                if input.reset || frame.ctx.time.resets_history() {
+                    uaf.history.clear();
                 }
-            } else {
-                let v = input.physics.velocity;
-                let speed = Vec3::new(v.x, 0., v.z).length();
-                // An explicit action family is a hard constraint. Otherwise a
-                // configured database chooses the gait from the live query.
-                let (clip, natural) =
-                    if rig.bank.pose_search_dimensions().is_some() && input.clip.is_none() {
-                        let natural = rig
-                            .bank
-                            .poses
-                            .get(uaf.current_sample)
-                            .map_or(0., |p| p.ground_velocity.length());
-                        (None, natural)
-                    } else {
-                        let (style, natural) = input
-                            .clip
-                            .unwrap_or_else(|| rig.bank.graph.locomotion(speed));
-                        (
-                            rig.bank.sample_range_by_prefix(style),
-                            if style == "idle" { 0. } else { natural },
-                        )
-                    };
-                reset |= uaf.desired_clip_range != clip;
-                uaf.desired_clip_range = clip;
-                uaf.playback_speed = if natural <= 1e-4 {
-                    1.
+                if input.cold {
+                    if uaf.desired_clip_range.is_none() {
+                        uaf.desired_clip_range = rig.bank.sample_range_by_prefix("idle");
+                    }
                 } else {
-                    (speed / natural.max(0.4)).clamp(0.70, 1.65)
-                };
+                    reset |= set_gait(uaf, &rig.bank, input.clip, input.physics.velocity);
+                }
             }
             // Pose cadence resets on state/clip changes. The last displayed
             // palette is still the source of vertex motion on those frames.
@@ -214,11 +240,13 @@ impl EngineRuntime {
         self.evaluated_poses = evaluate_pose_jobs(&self.workers, &mut jobs);
         // Worker order is by rig for locality. Make the public event order independent
         // of allocation addresses, worker count, and ECS row migration.
-        anim.events.clear();
         for job in jobs {
             let actor = job.instance;
             anim.publication.stats.solved_joints += actor.solved_joints;
             anim.publication.stats.total_joints += actor.palette.len();
+            if actor.simulation().is_some() {
+                continue;
+            }
             anim.events
                 .extend(actor.notifies().iter().cloned().map(|e| (actor.entity, e)));
         }
@@ -278,6 +306,7 @@ impl EngineRuntime {
                     && rig.bank.graph.evaluation().history == engine_uaf::PoseStage::Published
                     && let Some(&(first, len)) = entity_skin_slices.get(&entity)
                     && let Some(inst) = self.world.component_mut::<UafInstance>(entity)
+                    && inst.simulation().is_none()
                 {
                     inst.history.publish(
                         &rig.binding,

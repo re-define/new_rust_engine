@@ -17,7 +17,7 @@
 
 ## 从一次 step_frame 看系统依赖
 
-[step_frame](../../crates/engine-runtime/src/runtime.rs#L619) 只推进一次时钟。固定步计划、帧号、插值比例和重置标记随上下文流过整张 [World 系统图](../../crates/engine-runtime/src/runtime/graph.rs#L121)。模拟中心优先使用显式指定的位置，其次是受控角色脚底，最后才取相机。下面按数据变得可用的顺序读图。
+[step_frame](../../crates/engine-runtime/src/runtime.rs#L609) 只推进一次时钟。固定步计划、帧号、插值比例和重置标记随上下文流过整张 [World 系统图](../../crates/engine-runtime/src/runtime/graph.rs#L121)。模拟中心优先使用显式指定的位置，其次是受控角色脚底，最后才取相机。下面按数据变得可用的顺序读图。
 
 ### 收回上轮结果，再决定装入什么
 
@@ -31,11 +31,20 @@
 
 [PhysicsBindings 和 SceneQuery](../../crates/engine-runtime/src/runtime/physics.rs#L235) 准备碰撞体与运动学目标，把输入同步到游戏线程查询世界并留下游标。此时 `PreMovement` 已可查询本帧环境。动态刚体的位置来自最近一次回收的模拟，正在求解的未来结果还不可见。
 
-[NpcMover](../../crates/engine-runtime/src/runtime/movement.rs#L20) 按活动集合借用控制器与移动组件，确认脚下的碰撞区域已经就绪。符合条件的独立行为可以并行执行，收集完成后按场景次序写回。随后 `CharacterQueries` 从游标之后追加新的目标、传送与形状改动。若要检测这一批角色移动**之后**的胶囊，选在它后面的 `Animation` 阶段。同批角色不能依赖另一名角色恰好先跑完。
+[NpcMover](../../crates/engine-runtime/src/runtime/movement.rs#L136) 按活动集合借用控制器与移动组件，确认脚下的碰撞区域已经就绪。符合条件的独立行为可以并行执行，收集完成后按场景次序写回。随后 `CharacterQueries` 从游标之后追加新的目标、传送与形状改动。若要检测这一批角色移动**之后**的胶囊，选在它后面的 `Animation` 阶段。同批角色不能依赖另一名角色恰好先跑完。
+
+### 什么时候要把动画图放进 Mover
+
+需要让招式决定碰撞位移，或让连击窗口精确到某个模拟步的角色，在注册前调用 `npc.uaf.enable_simulation(drive)`。普通人群保持默认，显示阶段可以按投影大小降低求值频率。两种角色可以在同一批运行。[角色任务](../../crates/engine-runtime/src/runtime/movement.rs) 只给选择固定步的行借出可写的 `UafInstance`，提前解析骨架和锚点。共享骨架的角色复用绑定，节点与层栈属于各自的实例。
+
+- `AgentBehavior::update` 每次输入帧至多运行一次，返回移动意图。步数为零时 Mover 仍可缓存按键边沿。暂停帧跳过输入求值。
+- [animation_step](../../crates/engine-runtime/src/runtime/movement/animation.rs) 在每个实际接纳的步号上运行一次，可在这里设图参数、推入一层或打断一次混合。参数里的 `state` 是扫掠前的状态。需要真实接触结果的节点读求值上下文或上一步的回执。
+- `GraphDrive::FollowMover` 等碰撞解算后才执行图更新。选择 `RootMotion` 时，普通地面移动在扫掠前更新图，交给 Mover 混合和碰撞，扫描结束再求值姿态。翻越、显式根运动和分层冲量优先，此时图退回跟随。两个过程每步各执行一次。
+- 同一显示帧内多个子步产生的通知按角色汇集，即使该角色本帧不需要蒙皮也能发出。零步帧不重复发送。刚体冲击在等候模拟步时保留峰值和最近的结束值。
 
 ### 动画怎样接回物理和显示
 
-[EvaluateAnimation](../../crates/engine-runtime/src/runtime/animation.rs) 让 [动画图](engine-uaf.md) 消费移动、受击和轨迹，收集通知。`PhysicalPose` 发布姿态、蒙皮切片与骨骼碰撞目标。`BoneQueries` 再用 [增量同步](../../crates/engine-runtime/src/runtime/physics.rs#L195) 更新查询视图。这样不必为了每批新目标重建整个查询世界。
+[EvaluateAnimation](../../crates/engine-runtime/src/runtime/animation.rs) 让常规 [动画图](engine-uaf.md) 消费移动、受击和轨迹，收集通知。固定步角色只插值与 Mover 相同的两个端点，显示阶段不能再推进图时钟。`PhysicalPose` 发布姿态、蒙皮切片与骨骼碰撞目标。`BoneQueries` 再用 [增量同步](../../crates/engine-runtime/src/runtime/physics.rs#L195) 更新查询视图。这样不必为了每批新目标重建整个查询世界。
 
 [PhysicsSimulation](../../crates/engine-runtime/src/runtime/physics.rs#L262) 将输入交给独立求解线程。通常可以继续处理骨骼挂点、`LateTransform` 和脏实体迁移。调试单步会等这次求解完成并发布新结果，重生等玩法反应仍在下一个输入边界处理。挂点如果读取握把所在的骨头，应在姿态发布后处理。挂点带来的区块迁移则由随后的 `Migration` 统一收尾。
 

@@ -1,0 +1,271 @@
+use super::*;
+use engine_assets::ColliderShape;
+use engine_core::motion::MotionMix;
+use engine_physics::{BodyKind, QueryWorld};
+use std::fs;
+
+fn bank() -> MotionBank {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = serde_json::json!({"version":1,"fps":30,"bones":["hips","arm"],"clips":[
+        {"name":"walk","frames":30,"looped":true},
+        {"name":"guard","frames":30,"looped":false}
+    ]});
+    fs::write(dir.path().join("bank.json"), manifest.to_string()).unwrap();
+    let mut bytes = Vec::new();
+    for i in 0..60 {
+        let mut row = [0_f32; 36];
+        for (j, t) in [0.2, 0.4, 0.6].into_iter().enumerate() {
+            row[4 * j + 1] = if i < 30 { 1.6 * t } else { 0. };
+            row[4 * j + 3] = 1.;
+        }
+        row[31] = 1.;
+        let ramp = if i < 30 { 0. } else { (i - 29) as f32 / 30. };
+        row[32..].copy_from_slice(&Quat::from_rotation_x(ramp).to_array());
+        bytes.extend(row.into_iter().flat_map(f32::to_le_bytes));
+    }
+    fs::write(dir.path().join("poses.bin"), bytes).unwrap();
+    let mut bank = MotionBank::load_from_dir(dir.path()).unwrap();
+    bank.set_evaluation_graph(
+        br#"{
+        "root":"body","masks":{"arms":{"bones":{"arm":1.0}}},
+        "nodes":[{"id":"base","op":"motion_match"},
+        {"id":"body","op":"blend_stack","base":"base","actions":{
+            "guard":{"mask":"arms","blend_in_s":0.4,
+                "graph":{"root":"g","nodes":[{"id":"g","op":"sequence","clip":"guard",
+                "timeline":{"notifies":[{"name":"guarding","phase":0.06}]}}]}},
+            "flinch":{"mask":"arms","blend":{"method":"inertial"},
+                "graph":{"root":"r","nodes":[{"id":"r","op":"sequence","clip":"guard",
+                "timeline":{"notifies":[{"name":"hit","phase":0.15}]}}]}}
+        }}]
+    }"#,
+    )
+    .unwrap();
+    bank
+}
+
+fn arena() -> QueryWorld {
+    let mut world = QueryWorld::default();
+    let mut input = PhysicsInputBuffer::default();
+    for (position, half_extents) in [
+        (DVec3::new(0., -0.1, 0.), [4., 0.1, 6.]),
+        (DVec3::new(0., 0.9, 1.), [2., 0.9, 0.1]),
+    ] {
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: EntityId::new(input.spawn_bodies.len() as u32 + 1, 1),
+            kind: BodyKind::Static,
+            position,
+            rotation: Quat::IDENTITY,
+            shape: ColliderShape::Box { half_extents }.into(),
+            mass: 0.,
+            friction: 0.5,
+            restitution: 0.,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+    }
+    world.sync_inputs(&input, 0);
+    world
+}
+
+#[derive(Default)]
+struct Script(Vec<u64>);
+impl AgentBehavior for Script {
+    fn update(&mut self, _: AgentUpdate<'_>) -> AgentMotion {
+        AgentMotion {
+            input: engine_mover::MoverInputCmd {
+                move_intent: Vec3::Z,
+                ..Default::default()
+            },
+            speeds: Some((0.8, 2.)),
+            clip: Some(("walk", 1.6)),
+            ..Default::default()
+        }
+    }
+    fn animation_step(&mut self, s: AgentGraphStep<'_>) {
+        self.0.push(s.id);
+        let g = s.bank.graph.evaluation();
+        match s.id {
+            4 => {
+                g.push_layer(s.actor, "body", "guard").unwrap();
+            }
+            13 => {
+                g.transition_to(s.actor, "body", "flinch", 0.22).unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Run<'a> {
+    bank: &'a MotionBank,
+    pool: WorkerPool,
+    world: QueryWorld,
+    actor: UafInstance,
+    mover: MoverComponent,
+    script: Script,
+}
+impl<'a> Run<'a> {
+    fn new(bank: &'a MotionBank, drive: GraphDrive) -> Self {
+        let id = EntityId::new(0, 1);
+        let mut actor = UafInstance::new(id, bank.bone_names.len(), 0., false);
+        actor.enable_simulation(drive);
+        Self {
+            bank,
+            actor,
+            mover: MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY),
+            pool: WorkerPool::new("graph-test", 1),
+            world: arena(),
+            script: Script::default(),
+        }
+    }
+    fn run(&mut self, time: FrameTime) {
+        let mut output = MovementResult {
+            npc_idx: 0,
+            skeleton: AssetId::INVALID,
+            prediction: Default::default(),
+            impact_now: 0.,
+            impact_end: None,
+            active: true,
+            systems: engine_world::SystemActivity::ALL,
+            pose_reset: false,
+            reset: false,
+            motion: Default::default(),
+            ground_offset: 0.,
+            fixed_targets: None,
+        };
+        let stack = TraitStack::default();
+        let job = ControllerJob {
+            mover: &mut self.mover,
+            behavior: &mut self.script,
+            output: &mut output,
+            motion_bank: Some(self.bank),
+            fixed: Some(FixedJob {
+                actor: &mut self.actor,
+                rig: None,
+                stack: &stack,
+                mount: Quat::IDENTITY,
+                targets: &[],
+            }),
+        };
+        NpcMoverSystem::run(&self.pool, &mut [job], self.world.view(), time, None);
+        let state = self.actor.simulation().unwrap();
+        assert_eq!(state.steps_this_frame(), time.steps.count as usize);
+        if time.steps.count == 0 {
+            assert!(self.actor.notifies().is_empty());
+        } else {
+            let last = state.latest().unwrap();
+            assert_eq!(last.step_id, time.steps.last_step);
+            assert_eq!(
+                last.accepted.translation,
+                self.mover.steps().last().unwrap().accepted.translation
+            );
+        }
+    }
+}
+
+const DRIVE: GraphDrive = GraphDrive::RootMotion {
+    mix: MotionMix::Override,
+    drive_facing: false,
+};
+
+#[test]
+fn graph_and_mover_agree_on_every_sweep_and_notify_at_different_display_rates() {
+    let bank = bank();
+    for drive in [GraphDrive::FollowMover, DRIVE] {
+        let mut reference = None;
+        for hz in [10, 30, 60, 120, 144] {
+            let mut run = Run::new(&bank, drive);
+            let mut clock = EngineClock::default();
+            let mut steps = Vec::new();
+            let mut events = Vec::new();
+            for _ in 0..hz {
+                run.run(clock.advance(FrameInput::offline(hz).unwrap()));
+                steps.extend(
+                    run.mover
+                        .steps()
+                        .iter()
+                        .map(|s| (s.step_id, s.proposed.translation, s.accepted.translation)),
+                );
+                events.extend(
+                    run.actor
+                        .notifies()
+                        .iter()
+                        .map(|e| (e.name.clone(), e.step_id.unwrap(), e.serial)),
+                );
+            }
+            assert_eq!(run.script.0, (1..=60).collect::<Vec<_>>());
+            assert_eq!(steps.len(), 60);
+            assert_eq!(
+                events.iter().map(|e| e.0.as_ref()).collect::<Vec<_>>(),
+                ["guarding", "hit"]
+            );
+            let p = run.mover.state.position;
+            assert!(p.z > 0.35 && p.z < 0.9, "{p:?}");
+            let distance: f32 = steps.iter().map(|s| s.2.z).sum();
+            assert!((distance - p.z as f32).abs() < 1e-5);
+            if matches!(drive, GraphDrive::RootMotion { .. }) {
+                assert!((steps[5].1.z - 1.6 / 60.).abs() < 1e-5, "{:?}", steps[5]);
+                assert!(steps[59].1.z > 0.02 && steps[59].2.z.abs() < 1e-5);
+            } else {
+                assert!(steps[5].1.z <= 0.8 / 60. + 1e-5);
+            }
+            let trace = (steps, events, p, run.actor.current_pose.rotations.clone());
+            assert_eq!(
+                reference.get_or_insert_with(|| trace.clone()),
+                &trace,
+                "fps {hz}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checkpoint_mid_interruption_replays_node_state_contacts_and_events_after_pause() {
+    let bank = bank();
+    let mut run = Run::new(&bank, DRIVE);
+    let mut clock = EngineClock::default();
+    for _ in 0..16 {
+        run.run(clock.advance(FrameInput::BENCHMARK));
+    }
+    assert!(
+        bank.graph
+            .evaluation()
+            .layers(&run.actor)
+            .any(|l| l.name == "flinch" && l.weight < 1.)
+    );
+    let at = AgentView {
+        entity: run.mover.entity,
+        mover: &run.mover,
+        uaf: &run.actor,
+    }
+    .checkpoint();
+    let paused = clock.advance(FrameInput::interactive(0.1, 0.));
+    let times: Vec<_> = (17..=60)
+        .map(|_| clock.advance(FrameInput::BENCHMARK))
+        .collect();
+    let replay = |run: &mut Run<'_>| {
+        let before = run.actor.current_pose.rotations.clone();
+        run.run(paused);
+        assert_eq!(before, run.actor.current_pose.rotations);
+        times
+            .iter()
+            .map(|time| {
+                run.run(*time);
+                (
+                    run.mover.state.position,
+                    run.actor.current_pose.rotations.clone(),
+                    run.actor.current_sample,
+                    run.actor
+                        .notifies()
+                        .iter()
+                        .map(|e| (e.step_id, e.serial))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = replay(&mut run);
+    assert!(expected.iter().any(|row| !row.3.is_empty()));
+    assert!(at.restore(&mut run.mover, &mut run.actor));
+    assert_eq!(expected, replay(&mut run));
+}

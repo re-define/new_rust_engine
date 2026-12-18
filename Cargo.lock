@@ -1412,6 +1412,7 @@ dependencies = [
  "render-shadow",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

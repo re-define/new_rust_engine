@@ -59,6 +59,8 @@
 
 扫掠、落地修正和模式切换完成后，`resolve` 取得该步的结果、更新后的状态和修正后的轨迹。一次显示帧内有六步时，第一步的跳跃边沿仅在第一步出现，帧汇总仍保留这次跳跃。没有新步时两个回调都不会运行，重复计划不会触发第二次求值。显示帧只在最后一对模拟结果之间插值。
 
+[运行时适配器](../../crates/engine-runtime/src/runtime/movement/animation.rs) 把 UAF 接到这两个入口。注册角色时选择 `GraphDrive::FollowMover` 或 `GraphDrive::RootMotion { mix: MotionMix::Override, drive_facing: false }`。后者只在允许接管的地面行走步提交位移，保留 Mover 的竖直速度和地面约束。角色顶到墙时可以同时看到三个量，图仍希望前进的 `root`、应用混合后的 `proposed`、实际通过的 `accepted`。脚底位置和回放使用最后一个。
+
 ## 回放边界
 
 `MoverComponent::checkpoint` 包含未消费的按键、分层移动计时、动作游标和上一对显示姿态。自定义 `LayeredMove` 可以实现 Clone 或提供 `SnapshotLayer`。从 `AgentView::checkpoint` 可同时捕获动画图的活跃路径、Trait 实例、播放器和姿态历史。恢复时校验实体代次和动画图布局，校验失败不会写入另一半。

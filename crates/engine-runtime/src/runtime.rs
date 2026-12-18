@@ -4,6 +4,7 @@ mod frame;
 mod graph;
 mod inspection;
 mod movement;
+pub use movement::AgentGraphStep;
 mod physics;
 use crate::render_thread::{RenderThread, RenderThreadMetrics};
 use crate::simulation::{self, AgentActivity, BodyBindings};
@@ -205,6 +206,9 @@ pub trait AgentBehavior: Send + Sync {
     /// Low-rate planning for actors outside simulation. This callback has no
     /// mutable access to the Mover or to physics.
     fn background(&mut self, _feet: DVec3, _elapsed_s: f32, _dt: f32) {}
+    /// Optional input hook for fixed-step graphs. Only the actor's own row
+    /// is writable. Side effects outside the graph must be replay-safe.
+    fn animation_step(&mut self, _step: AgentGraphStep<'_>) {}
     fn update(&mut self, agent: AgentUpdate<'_>) -> AgentMotion;
 }
 
@@ -232,6 +236,7 @@ struct ControllerJob<'a> {
     behavior: &'a mut dyn AgentBehavior,
     output: &'a mut MovementResult,
     motion_bank: Option<&'a engine_uaf::MotionBank>,
+    fixed: Option<movement::FixedJob<'a>>,
 }
 
 struct MovementResult {
@@ -246,6 +251,7 @@ struct MovementResult {
     reset: bool,
     motion: AgentMotion,
     ground_offset: f32,
+    fixed_targets: Option<std::ops::Range<usize>>,
 }
 
 pub struct NpcMoverSystem;
@@ -260,60 +266,8 @@ impl NpcMoverSystem {
     ) {
         // Only disjoint character state is mutable. Every job borrows the same query tree.
         let run = |batch: &mut [ControllerJob<'_>]| {
-            for controller in batch.iter_mut().filter(|job| job.output.active) {
-                let job = &mut *controller.output;
-                let mover = &mut *controller.mover;
-                if job.reset {
-                    mover.reset_frame();
-                }
-                if time.input.dt() == 0. {
-                    mover.clear_step_events();
-                    continue;
-                }
-                let player_input = player
-                    .filter(|(actor, _)| *actor == mover.entity)
-                    .map(|(_, p)| p);
-                if job.systems.ai || player_input.is_some() {
-                    job.motion = controller.behavior.update(AgentUpdate {
-                        mover,
-                        motion_graph: controller.motion_bank.map(|b| b.graph.evaluation()),
-                        query: Some(&query),
-                        time,
-                        impact: job.impact_now,
-                        player: player_input,
-                    });
-                }
-                if let Some(feet) = job.motion.teleport {
-                    mover.teleport(feet);
-                    // The new cell may not be resident until the next streaming
-                    // commit. Never integrate gravity against the old query area.
-                    job.reset = true;
-                    continue;
-                }
-                if let Some((walk, run)) = job.motion.speeds {
-                    mover.set_speeds(walk, run);
-                }
-                if let Some(dash) = job.motion.dash.take() {
-                    mover.queue_layered_move(Box::new(dash));
-                }
-                job.prediction = mover.simulate_with_graph(
-                    &job.motion.input,
-                    Some(query),
-                    time.steps,
-                    controller
-                        .motion_bank
-                        .map(|b| &b.graph as &dyn engine_mover::TraversalMotion),
-                    controller
-                        .motion_bank
-                        .map(|b| b as &dyn engine_mover::MotionProgram),
-                );
-                let pos = mover.state.position;
-                job.ground_offset = mover
-                    .state
-                    .grounded
-                    .then(|| query.support(pos, 0.28, 0.35, mover.entity))
-                    .flatten()
-                    .map_or(0., |h| (h.point.y - pos.y).clamp(-0.35, 0.35) as f32);
+            for controller in batch.iter_mut() {
+                controller.run(query, time, player);
             }
             batch.len()
         };
@@ -837,6 +791,7 @@ mod controller_tests {
                     reset: false,
                     motion: AgentMotion::default(),
                     ground_offset: 0.,
+                    fixed_targets: None,
                 })
                 .collect();
             let mut jobs: Vec<_> = actors
@@ -846,6 +801,7 @@ mod controller_tests {
                     mover: &mut a.mover,
                     behavior: a.behavior.as_mut(),
                     motion_bank: None,
+                    fixed: None,
                     output,
                 })
                 .collect();

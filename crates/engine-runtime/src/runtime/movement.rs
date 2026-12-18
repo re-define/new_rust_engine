@@ -1,4 +1,120 @@
 use super::*;
+mod animation;
+pub use animation::AgentGraphStep;
+pub(super) use animation::{Driver, FixedJob};
+
+impl ControllerJob<'_> {
+    pub(super) fn run(
+        &mut self,
+        query: QueryView<'_>,
+        time: FrameTime,
+        player: Option<(EntityId, crate::PlayerInput)>,
+    ) {
+        let job = &mut *self.output;
+        if let Some(fixed) = &mut self.fixed {
+            fixed
+                .actor
+                .begin_simulation_frame(time.steps.alpha, job.reset || time.resets_history());
+            if job.active {
+                fixed
+                    .actor
+                    .buffer_simulation_impact(job.impact_now, job.impact_end);
+            }
+        }
+        if !job.active {
+            return;
+        }
+        let mover = &mut *self.mover;
+        if job.reset {
+            mover.reset_frame();
+        }
+        if time.input.dt() == 0. {
+            mover.clear_step_events();
+            return;
+        }
+        let player_input = player
+            .filter(|(actor, _)| *actor == mover.entity)
+            .map(|(_, p)| p);
+        if job.systems.ai || player_input.is_some() {
+            job.motion = self.behavior.update(AgentUpdate {
+                mover,
+                motion_graph: self.motion_bank.map(|b| b.graph.evaluation()),
+                query: Some(&query),
+                time,
+                impact: job.impact_now,
+                player: player_input,
+            });
+        }
+        if let Some(feet) = job.motion.teleport {
+            mover.teleport(feet);
+            if let Some(fixed) = &mut self.fixed {
+                fixed.actor.begin_simulation_frame(1., true);
+            }
+            // The new cell may not be resident until the next streaming
+            // commit. Never integrate gravity against the old query area.
+            job.reset = true;
+            return;
+        }
+        if let Some((walk, run)) = job.motion.speeds {
+            mover.set_speeds(walk, run);
+        }
+        if let Some(dash) = job.motion.dash.take() {
+            mover.queue_layered_move(Box::new(dash));
+        }
+        let mut graph = self
+            .fixed
+            .as_mut()
+            .zip(self.motion_bank)
+            .map(|(fixed, bank)| Driver {
+                job: fixed,
+                bank,
+                behavior: &mut *self.behavior,
+                hint: job.motion.clip,
+                jump_speed: mover.jump_speed,
+                pending: false,
+            });
+        job.prediction = mover.simulate(
+            &job.motion.input,
+            Some(query),
+            time.steps,
+            engine_mover::MotionSources {
+                traversal: self
+                    .motion_bank
+                    .map(|b| &b.graph as &dyn engine_mover::TraversalMotion),
+                actions: self
+                    .motion_bank
+                    .map(|b| b as &dyn engine_mover::MotionProgram),
+                graph: graph
+                    .as_mut()
+                    .map(|s| s as &mut dyn engine_mover::StepGraph),
+            },
+        );
+        let pos = mover.state.position;
+        job.ground_offset = mover
+            .state
+            .grounded
+            .then(|| query.support(pos, 0.28, 0.35, mover.entity))
+            .flatten()
+            .map_or(0., |h| (h.point.y - pos.y).clamp(-0.35, 0.35) as f32);
+    }
+}
+
+fn targets(
+    world: &World,
+    dst: &mut Vec<WarpTarget>,
+    controller: &AgentController,
+) -> std::ops::Range<usize> {
+    let first = dst.len();
+    dst.extend_from_slice(&controller.warp_targets);
+    for wt in &mut dst[first..] {
+        if let Some(anchor) = wt.anchor_entity
+            && let Some(position) = world.world_position(anchor)
+        {
+            wt.world_pos = position;
+        }
+    }
+    first..dst.len()
+}
 
 impl EngineRuntime {
     pub(super) fn refresh_agents(&mut self, frame: &mut Frame<'_>) -> Result<()> {
@@ -22,6 +138,8 @@ impl EngineRuntime {
         let phys_in = &mut frame.physics;
         let anim = &mut self.animation;
         // Movement, AI and pose evaluation share the input frame but use separate activation bands.
+        anim.refresh_bindings(&self.assets);
+        anim.events.clear();
         anim.inputs.clear();
         anim.warps.clear();
         let projected_scale = camera.height as f32 / (0.5 * camera.fov_y_rad).tan();
@@ -54,9 +172,10 @@ impl EngineRuntime {
                     && self
                         .bodies
                         .query_ready(&self.world, mover.state.position, activity.support);
+                let pose = poses(id);
                 if !ready
                     && !activity.systems.animation
-                    && poses(id).is_none_or(|a| !a.palette.is_empty())
+                    && pose.is_none_or(|a| !a.palette.is_empty())
                 {
                     continue;
                 }
@@ -65,6 +184,19 @@ impl EngineRuntime {
                     .filter(|id| id.is_valid())
                     .or_else(|| self.shared_skeleton.map(|s| s.id))
                     .unwrap_or(AssetId::INVALID);
+                let fixed_targets = if pose.is_some_and(|p| p.simulation().is_some()) {
+                    let bank = self
+                        .locomotion_sets
+                        .get(&skeleton)
+                        .map(|s| &s.0)
+                        .or(self.motion_bank.as_ref());
+                    anim.ensure_rig(&self.assets, skeleton, bank);
+                    self.world
+                        .component::<AgentController>(id)
+                        .map(|c| targets(&self.world, &mut anim.warps, c))
+                } else {
+                    None
+                };
                 let impacts = feedback.samples(id);
                 anim.selection.push(id);
                 anim.movement.push(MovementResult {
@@ -79,6 +211,7 @@ impl EngineRuntime {
                     impact_end: impacts.last(feedback_steps),
                     motion: AgentMotion::default(),
                     ground_offset: 0.,
+                    fixed_targets,
                 });
             }
         }
@@ -88,12 +221,32 @@ impl EngineRuntime {
             .map(|c| (c.actor, c.sample()));
         let selected = self
             .world
-            .select_pair_mut::<MoverComponent, AgentController>(&anim.selection)?;
+            .select_pair_with_mut::<MoverComponent, AgentController, UafInstance>(
+                &anim.selection,
+                |p| p.simulation().is_some(),
+            )?;
         let mut jobs = Vec::with_capacity(selected.len());
         for (pair, output) in selected.into_iter().zip(&mut anim.movement) {
-            if let Some((mover, controller)) = pair {
+            if let Some((mover, controller, actor)) = pair {
+                let fixed = actor.map(|actor| FixedJob {
+                    actor,
+                    rig: anim
+                        .rigs
+                        .get(&output.skeleton)
+                        .map(|rig| engine_uaf::StepRig {
+                            skeleton: &rig.skeleton,
+                            binding: &rig.binding,
+                        }),
+                    stack: self
+                        .locomotion_sets
+                        .get(&output.skeleton)
+                        .map_or(&self.uaf_stack, |s| &s.1),
+                    mount: controller.mesh_root_rot,
+                    targets: &anim.warps[output.fixed_targets.clone().unwrap_or_default()],
+                });
                 jobs.push(ControllerJob {
                     mover,
+                    fixed,
                     behavior: controller.behavior.as_mut(),
                     motion_bank: self
                         .locomotion_sets
@@ -111,6 +264,13 @@ impl EngineRuntime {
             frame.ctx.time,
             player,
         );
+        // Fixed-step events belong to simulation, including actors whose
+        // visual skin is inactive this frame. Display jobs skip these rows.
+        for fixed in jobs.iter().filter_map(|job| job.fixed.as_ref()) {
+            let actor = &fixed.actor;
+            anim.events
+                .extend(actor.notifies().iter().cloned().map(|e| (actor.entity, e)));
+        }
         // Release mutable column borrows before applying transforms in scene order.
         drop(jobs);
         for MovementResult {
@@ -125,6 +285,7 @@ impl EngineRuntime {
             impact_now,
             impact_end,
             ground_offset,
+            fixed_targets,
         } in anim.movement.drain(..)
         {
             let id = self.agent_ids[npc_idx];
@@ -204,15 +365,8 @@ impl EngineRuntime {
             }
 
             if systems.animation || cold {
-                let first = anim.warps.len();
-                anim.warps.extend_from_slice(&controller.warp_targets);
-                for wt in &mut anim.warps[first..] {
-                    if let Some(anchor) = wt.anchor_entity
-                        && let Some(anchor_pos) = self.world.world_position(anchor)
-                    {
-                        wt.world_pos = anchor_pos;
-                    }
-                }
+                let warp_range = fixed_targets
+                    .unwrap_or_else(|| targets(&self.world, &mut anim.warps, controller));
                 let (display_pos, display_rot) = self
                     .extraction_cache
                     .display
@@ -286,7 +440,7 @@ impl EngineRuntime {
                     cold: !systems.animation,
                     skeleton,
                     prediction,
-                    targets: first..anim.warps.len(),
+                    targets: warp_range,
                     interval,
                     reset: reset || pose_reset,
                     physics,

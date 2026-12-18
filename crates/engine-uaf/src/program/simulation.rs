@@ -35,6 +35,7 @@ pub struct SimulationState {
     pending: Option<(u64, RootMotionDelta)>,
     count: usize,
     pair: bool,
+    impact: (f32, Option<f32>),
     alpha: f32,
     pub(super) events: Vec<AnimationNotify>,
     pub(super) changes: Vec<StateChange>,
@@ -76,10 +77,25 @@ impl UafInstance {
             pending: None,
             count: 0,
             pair: false,
+            impact: Default::default(),
             alpha: 1.,
             events: Vec::new(),
             changes: Vec::new(),
         }));
+    }
+    /// Rigid-body feedback can arrive on a frame with zero Mover steps.
+    /// Keep its peak and latest end value until the next admitted tick.
+    pub fn buffer_simulation_impact(&mut self, peak: f32, end: Option<f32>) {
+        if let Some(s) = &mut self.simulation {
+            s.impact.0 = s.impact.0.max(peak);
+            s.impact.1 = end.or(s.impact.1);
+        }
+    }
+    pub fn take_simulation_impact(&mut self) -> (f32, Option<f32>) {
+        self.simulation
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.impact))
+            .unwrap_or_default()
     }
     pub fn disable_simulation(&mut self) {
         if self.simulation.take().is_some() {
@@ -105,6 +121,7 @@ impl UafInstance {
         };
         if reset {
             s.last = None;
+            s.impact = Default::default();
             s.pending = None;
             s.pair = false;
             self.foot_lock_world = [None; 2];

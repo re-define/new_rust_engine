@@ -263,6 +263,7 @@ impl MoverComponent {
                         command: &cmd,
                         trajectory: self.frame.prediction,
                         report: self.frame.reports.last().expect("integrated step"),
+                        slide_phase: self.slide_phase(),
                         events: &self.events,
                     });
                 }
