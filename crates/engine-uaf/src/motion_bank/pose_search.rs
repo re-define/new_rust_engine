@@ -1,5 +1,7 @@
 //! Configurable pose matching. Feature extraction is shared by indexing,
 //! runtime queries and diagnostics. Filtering never changes the query vector.
+mod database;
+pub use database::{DatabaseId, DatabaseSet};
 mod features;
 use super::{MotionBank, SearchHit};
 use crate::UafInstance;
@@ -12,11 +14,13 @@ use std::ops::Range;
 #[serde(deny_unknown_fields)]
 struct Config {
     channels: Vec<features::Channel>,
+    databases: Option<Vec<database::Spec>>,
     #[serde(default)]
     normalize: bool,
 }
 
 pub(super) struct PoseSearch {
+    databases: Vec<database::Database>,
     schema: features::Schema,
     matrix: Vec<f32>,
 }
@@ -45,7 +49,12 @@ impl MotionBank {
     pub fn set_pose_search(&mut self, json: &[u8]) -> Result<()> {
         let config: Config = serde_json::from_slice(json)?;
         let (schema, matrix) = features::Schema::compile(config.channels, config.normalize, self)?;
-        self.pose_search = Some(Box::new(PoseSearch { schema, matrix }));
+        let databases = database::compile(self, config.databases)?;
+        self.pose_search = Some(Box::new(PoseSearch {
+            schema,
+            matrix,
+            databases,
+        }));
         Ok(())
     }
 
@@ -78,30 +87,72 @@ impl MotionBank {
         if !q.continuing_bias.is_finite() || q.continuing_bias < 0. {
             return None;
         }
-        let mut best: Option<SearchHit> = None;
-        let mut evaluated = 0;
-        for (i, row) in index.matrix.chunks_exact(index.schema.width()).enumerate() {
-            let Some(adjustment) = q.adjustment(self, i) else {
-                continue;
-            };
-            let feature_cost = distance(query, row) as f32;
-            let cost = (feature_cost + adjustment).max(0.);
-            evaluated += 1;
-            if cost.is_finite()
-                && best.is_none_or(|b| {
-                    cost < b.cost || (cost == b.cost && i == q.actor.current_sample)
-                })
-            {
-                best = Some(SearchHit {
-                    sample_index: i,
-                    cost,
-                    feature_cost,
-                    adjustment,
-                    evaluated: 0,
-                });
+        let mut result = Closest {
+            bank: self,
+            request: q,
+            query,
+            index,
+            evaluated: 0,
+            score: f64::INFINITY,
+            best: None,
+        };
+        for db in &index.databases {
+            if database::selected(q.actor, db.id) {
+                for &sample in &db.samples {
+                    result.visit(db, sample);
+                }
             }
         }
-        best.map(|h| SearchHit { evaluated, ..h })
+        result.best.map(|hit| SearchHit {
+            evaluated: result.evaluated,
+            ..hit
+        })
+    }
+}
+
+struct Closest<'a> {
+    bank: &'a MotionBank,
+    request: &'a PoseQuery<'a>,
+    query: &'a [f32],
+    index: &'a PoseSearch,
+    evaluated: usize,
+    score: f64,
+    best: Option<SearchHit>,
+}
+impl Closest<'_> {
+    fn visit(&mut self, db: &database::Database, i: usize) {
+        let Some(penalty) = self.request.adjustment(self.bank, i) else {
+            return;
+        };
+        let start = i * self.query.len();
+        let feature = distance(
+            self.query,
+            &self.index.matrix[start..start + self.query.len()],
+        );
+        let adjustment = db.bias + penalty;
+        let score = feature + adjustment as f64;
+        self.evaluated += 1;
+        if !score.is_finite() || feature > f32::MAX as f64 || score > f32::MAX as f64 {
+            return;
+        }
+        let key =
+            |db: Option<DatabaseId>, i: usize| (i != self.request.actor.current_sample, db, i);
+        if score < self.score
+            || (score == self.score
+                && self
+                    .best
+                    .is_none_or(|b| key(Some(db.id), i) < key(b.database, b.sample_index)))
+        {
+            self.score = score;
+            self.best = Some(SearchHit {
+                database: Some(db.id),
+                sample_index: i,
+                feature_cost: feature as f32,
+                adjustment,
+                cost: score.max(0.) as f32,
+                evaluated: 0,
+            });
+        }
     }
 }
 

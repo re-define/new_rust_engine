@@ -93,7 +93,9 @@ pub struct UafInstance {
     pub upper_body_overlay: bool,
     pub mirrored: bool,
     pub phase_offset: f32,
-    /// Optional action-family sample range constraining KD-Tree Motion Matching.
+    pub(crate) databases: Option<crate::DatabaseSet>,
+    pub(crate) databases_changed: bool,
+    /// Optional action-family sample range constraining Motion Matching.
     pub desired_clip_range: Option<std::ops::Range<usize>>,
     /// Planar speed relative to the authored gait.
     pub playback_speed: f32,
@@ -144,6 +146,8 @@ impl UafInstance {
             upper_body_overlay,
             mirrored: false,
             phase_offset,
+            databases: None,
+            databases_changed: false,
             desired_clip_range: None,
             playback_speed: 1.0,
             current_pose: CompactPose::identity(bone_count),

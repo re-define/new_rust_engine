@@ -23,6 +23,7 @@ pub enum SelectionReason {
     Loop,
     Background,
     StyleChange,
+    DatabaseChange,
     ClipEnd,
     HoldLast,
     BetterCandidate,
@@ -34,6 +35,8 @@ pub struct MotionDecision {
     pub current: usize,
     pub reason: SelectionReason,
     pub search: SearchOutcome,
+    /// Database of the playing sample, retained between searches.
+    pub database: Option<crate::DatabaseId>,
 }
 
 /// Search policy for locomotion. On a hidden branch only the clip clock advances.
@@ -100,17 +103,6 @@ impl MotionMatchingTrait {
         } else {
             self.continuing_pose_bias
         };
-        if bank.pose_search_dimensions().is_some() {
-            let hit = bank.match_pose(&crate::PoseQuery {
-                actor: inst,
-                trajectory: &ctx.trajectory,
-                continuing_bias: bias,
-                allowed_range: style,
-                exclude_near,
-            });
-            inst.decision.search = hit.map_or(SearchOutcome::NoMatch, SearchOutcome::Candidate);
-            return hit.map_or(current, |h| h.sample_index);
-        }
         if let Some(tree) = &bank.kd_tree {
             let mut query = bank.poses[current].features;
             if let Some(feet) = inst.history.foot_features(inst.mirrored) {
@@ -144,6 +136,74 @@ impl MotionMatchingTrait {
         })
     }
 
+    fn match_databases(
+        &self,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        inertialization: &InertializationTrait,
+        style: Option<&Range<usize>>,
+        initial: bool,
+        end: bool,
+    ) {
+        let bank = ctx.bank;
+        let changed = std::mem::take(&mut inst.databases_changed);
+        let active = bank.database_is_current(inst);
+        let redirect = style.is_some_and(|r| !r.contains(&inst.current_sample));
+        let due = inst.search_cooldown_s <= 0.
+            && (end || inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s);
+        if !(initial || changed || due || (active && redirect)) {
+            return;
+        }
+        inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.);
+        let before_query = inst.current_sample;
+        if initial && let Some(range) = style {
+            inst.current_sample = Self::spread_initial_sample(bank, range, inst.phase_offset);
+        }
+        let query = crate::PoseQuery {
+            actor: inst,
+            trajectory: &ctx.trajectory,
+            allowed_range: style,
+            continuing_bias: if initial || changed || !active || redirect || end {
+                0.
+            } else {
+                self.continuing_pose_bias
+            },
+            exclude_near: (end && !initial && !redirect && !changed).then_some(inst.current_sample),
+        };
+        let Some(hit) = bank.match_pose(&query) else {
+            inst.current_sample = before_query;
+            inst.decision.search = SearchOutcome::NoMatch;
+            if !active || redirect {
+                inst.decision.database = None;
+            }
+            return;
+        };
+        inst.decision.search = SearchOutcome::Candidate(hit);
+        inst.decision.database = hit.database;
+        let target = hit.sample_index;
+        if initial {
+            inst.current_sample = target;
+            inst.sample_fraction = 0.;
+            inst.decision.reason = SelectionReason::InitialStyle;
+        } else if target != inst.current_sample {
+            let close = bank.clip_range_of(inst.current_sample).contains(&target)
+                && (inst.current_sample.abs_diff(target) as f32)
+                    < self.pose_jump_threshold_time_s * bank.fps;
+            if !close || end || redirect {
+                inertialization.cut(bank, inst, target);
+                inst.decision.reason = if changed {
+                    SelectionReason::DatabaseChange
+                } else if redirect {
+                    SelectionReason::StyleChange
+                } else if end {
+                    SelectionReason::ClipEnd
+                } else {
+                    SelectionReason::BetterCandidate
+                };
+            }
+        }
+    }
+
     pub(crate) fn advance(
         &self,
         ctx: &UafEvalContext,
@@ -154,6 +214,7 @@ impl MotionMatchingTrait {
         let bank = ctx.bank;
         inst.decision = MotionDecision {
             revision: inst.last_update.revision,
+            database: inst.decision.database,
             from: inst.current_sample,
             current: inst.current_sample,
             ..Default::default()
@@ -194,12 +255,11 @@ impl MotionMatchingTrait {
             return RootMotionDelta::default();
         }
 
-        if let Some(range) = style {
+        if bank.pose_search_dimensions().is_some() {
+            self.match_databases(ctx, inst, inertialization, style.as_ref(), first_tick, end);
+        } else if let Some(range) = style {
             if first_tick {
                 inst.current_sample = Self::spread_initial_sample(bank, &range, inst.phase_offset);
-                if bank.pose_search_dimensions().is_some() {
-                    inst.current_sample = self.search(ctx, inst, Some(&range), None);
-                }
                 inst.sample_fraction = if !bank.is_looped(inst.current_sample)
                     && inst.current_sample + 1 == bank.clip_range_of(inst.current_sample).end
                 {
@@ -230,14 +290,7 @@ impl MotionMatchingTrait {
         {
             inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.);
             let target = self.search(ctx, inst, None, None);
-            if first_tick
-                && bank.pose_search_dimensions().is_some()
-                && matches!(inst.decision.search, SearchOutcome::Candidate(_))
-            {
-                inst.current_sample = target;
-                inst.sample_fraction = 0.;
-                inst.decision.reason = SelectionReason::BetterCandidate;
-            } else if !bank.clip_range_of(inst.current_sample).contains(&target) {
+            if !bank.clip_range_of(inst.current_sample).contains(&target) {
                 inertialization.cut(bank, inst, target);
                 inst.decision.reason = SelectionReason::BetterCandidate;
             }

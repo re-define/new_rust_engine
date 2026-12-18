@@ -191,3 +191,102 @@ fn independent_libraries_link_to_disjoint_samples_and_graph_players() {
     fs::write(&child, other.to_string()).unwrap();
     assert!(MotionBank::load_from_dir(main.path()).is_err());
 }
+
+#[test]
+fn actor_database_changes_preempt_cooldowns_and_keep_shared_storage_independent() {
+    use crate::SelectionReason;
+    let mut config = channels();
+    config["databases"] = json!([
+        {"name":"street","clips":["walk_*","walk_41"]},
+        {"name":"rush","clips":["run_*"]},
+        {"name":"preferred","clips":["run_42"],"bias":-0.1}
+    ]);
+    let mut bank = bank();
+    bank.set_pose_search(config.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        bank.databases()
+            .map(|(_, n, count)| (n, count))
+            .collect::<Vec<_>>(),
+        [("street", 360), ("rush", 270), ("preferred", 90)]
+    );
+    let street = bank.database_set(&["street"]).unwrap();
+    let rush = bank.database_set(&["rush", "rush"]).unwrap();
+    assert_eq!(rush.ids().len(), 1);
+    let mut a = actor(&bank, 11);
+    a.desired_clip_range = None;
+    let mut b = actor(&bank, 12);
+    b.desired_clip_range = None;
+    let stack = TraitStack::default();
+    let mut ctx = context(&bank);
+    ctx.trajectory = prediction(Vec3::Z * 4.);
+    bank.set_databases(&mut a, Some(&street)).unwrap();
+    stack.tick(&ctx, &mut a);
+    stack.tick(&ctx, &mut b);
+    assert_eq!(
+        bank.database_name(a.decision.database.unwrap()),
+        Some("street")
+    );
+    assert_eq!(
+        bank.database_name(b.decision.database.unwrap()),
+        Some("preferred")
+    );
+    assert!(a.search_cooldown_s > ctx.dt);
+    bank.set_databases(&mut a, Some(&rush)).unwrap();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(
+        bank.database_name(a.decision.database.unwrap()),
+        Some("rush")
+    );
+    assert_eq!(a.decision.reason, SelectionReason::DatabaseChange);
+    assert!(
+        bank.sample_range_by_prefix("run")
+            .unwrap()
+            .contains(&a.current_sample)
+    );
+    bank.set_databases(&mut a, Some(&rush)).unwrap();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(a.decision.search, SearchOutcome::Skipped);
+    assert_eq!(a.decision.database, Some(rush.ids()[0]));
+    a.desired_clip_range = bank.sample_range_by_prefix("idle");
+    stack.tick(&ctx, &mut a);
+    assert_eq!(a.decision.search, SearchOutcome::NoMatch);
+    assert_eq!(a.decision.database, None);
+    a.desired_clip_range = None;
+    bank.set_databases(&mut a, None).unwrap();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(
+        bank.database_name(a.decision.database.unwrap()),
+        Some("preferred")
+    );
+    bank.set_pose_search(config.to_string().as_bytes()).unwrap();
+    assert!(bank.database_name(street.ids()[0]).is_none());
+    assert!(bank.set_databases(&mut a, Some(&street)).is_err());
+    assert!(bank.database_set(&[]).is_err());
+    assert!(bank.database_set(&["absent"]).is_err());
+}
+
+#[test]
+fn overlapping_databases_use_author_order_and_reject_broken_filters() {
+    let mut config = channels();
+    let mut bank = bank();
+    let walk = json!({"name":"walk","clips":["walk_*"]});
+    config["databases"] = json!([walk,{"name":"second","clips":["walk_*"]}]);
+    bank.set_pose_search(config.to_string().as_bytes()).unwrap();
+    let set = bank.database_set(&["second", "walk"]).unwrap();
+    let mut a = actor(&bank, 0);
+    bank.set_databases(&mut a, Some(&set)).unwrap();
+    let p = prediction(Vec3::Z * 1.6);
+    let hit = bank.match_pose(&PoseQuery::new(&a, &p)).unwrap();
+    assert_eq!(hit.database, Some(set.ids()[0]));
+    for bad in [
+        json!([]),
+        json!([walk, walk]),
+        json!([{"name":"","clips":["*"]}]),
+        json!([{"name":"a","clips":["jog*left"]}]),
+        json!([{"name":"a","clips":["unknown"]}]),
+    ] {
+        config["databases"] = bad;
+        assert!(bank.set_pose_search(config.to_string().as_bytes()).is_err());
+        assert_eq!(bank.database_name(set.ids()[0]), Some("walk"));
+    }
+}

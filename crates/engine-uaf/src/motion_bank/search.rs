@@ -38,6 +38,7 @@ pub struct PcaKdTree {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SearchHit {
+    pub database: Option<super::DatabaseId>,
     pub sample_index: usize,
     /// Final nonnegative score, including continuation bias or history penalty.
     pub cost: f32,
@@ -149,6 +150,7 @@ impl PcaKdTree {
             return None;
         }
         let mut best = SearchHit {
+            database: None,
             sample_index: seed,
             cost: f32::INFINITY,
             feature_cost: 0.,

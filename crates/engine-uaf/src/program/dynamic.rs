@@ -208,6 +208,7 @@ impl EvaluationGraph {
         child
             .desired_clip_range
             .clone_from(&actor.desired_clip_range);
+        child.databases.clone_from(&actor.databases);
         child.mirrored = actor.mirrored;
         child.playback_speed = actor.playback_speed;
         let state = actor.program.layers.get_or_insert_with(Default::default);

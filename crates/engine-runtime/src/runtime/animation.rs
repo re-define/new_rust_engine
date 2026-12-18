@@ -135,13 +135,28 @@ impl EngineRuntime {
             } else {
                 let v = input.physics.velocity;
                 let speed = Vec3::new(v.x, 0., v.z).length();
-                let (style, natural) = input
-                    .clip
-                    .unwrap_or_else(|| rig.bank.graph.locomotion(speed));
-                let clip = rig.bank.sample_range_by_prefix(style);
+                // An explicit action family is a hard constraint. Otherwise a
+                // configured database chooses the gait from the live query.
+                let (clip, natural) =
+                    if rig.bank.pose_search_dimensions().is_some() && input.clip.is_none() {
+                        let natural = rig
+                            .bank
+                            .poses
+                            .get(uaf.current_sample)
+                            .map_or(0., |p| p.ground_velocity.length());
+                        (None, natural)
+                    } else {
+                        let (style, natural) = input
+                            .clip
+                            .unwrap_or_else(|| rig.bank.graph.locomotion(speed));
+                        (
+                            rig.bank.sample_range_by_prefix(style),
+                            if style == "idle" { 0. } else { natural },
+                        )
+                    };
                 reset |= uaf.desired_clip_range != clip;
                 uaf.desired_clip_range = clip;
-                uaf.playback_speed = if style == "idle" {
+                uaf.playback_speed = if natural <= 1e-4 {
                     1.
                 } else {
                     (speed / natural.max(0.4)).clamp(0.70, 1.65)

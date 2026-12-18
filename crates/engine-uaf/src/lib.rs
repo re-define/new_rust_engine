@@ -23,8 +23,8 @@ pub mod warping;
 pub use traversal::TraversalPose;
 
 pub use motion_bank::{
-    BoneMask, CharacterProfile, MirrorBoneTable, MotionBank, MotionPose, PcaKdTree, PoseQuery,
-    SearchHit, SkeletonBankBinding,
+    BoneMask, CharacterProfile, DatabaseId, DatabaseSet, MirrorBoneTable, MotionBank, MotionPose,
+    PcaKdTree, PoseQuery, SearchHit, SkeletonBankBinding,
 };
 pub use traits::{
     CompactPose, FootIkTrait, InertializationTrait, MotionDecision, MotionMatchingTrait,

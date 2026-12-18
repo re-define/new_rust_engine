@@ -199,7 +199,7 @@ struct BankManifest {
 
 mod library;
 mod pose_search;
-pub use pose_search::PoseQuery;
+pub use pose_search::{DatabaseId, DatabaseSet, PoseQuery};
 mod search;
 pub use search::{PcaKdTree, SearchHit};
 
