@@ -17,6 +17,7 @@ pub use engine_core::motion::{
 pub use layered::{DashMove, KnockbackMove, LayeredMove, MixMode};
 pub use modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
 pub use mover::{
-    MovementEvents, MoverCheckpoint, MoverComponent, MoverInputCmd, MoverSyncState, ProposedMove,
-    RootMotionDelta, StepReport, TrajectoryPoint, TrajectoryPrediction,
+    GraphMove, GraphStep, MotionSources, MovementEvents, MoverCheckpoint, MoverComponent,
+    MoverInputCmd, MoverSyncState, ProposedMove, ResolvedStep, RootMotionDelta, StepGraph,
+    StepReport, TrajectoryPoint, TrajectoryPrediction,
 };

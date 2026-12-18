@@ -100,35 +100,23 @@ impl MoverComponent {
             previous_accepted: player.accepted,
         };
         let result = graph.step(&step)?;
-        let delta = result.delta;
-        if !delta.translation.is_finite()
-            || !delta.yaw_delta.is_finite()
-            || !result.next_frame.is_finite()
-            || result.next_frame < sample.frame
-            || matches!(result.mix,MixMode::Blend(w) if !(0.0..=1.0).contains(&w))
-        {
+        if !result.next_frame.is_finite() || result.next_frame < sample.frame {
             return None;
         }
-        let mut mixed = *proposed;
-        mixed.mix(
-            result.mix,
-            ProposedMove {
-                linear_velocity: delta.translation / dt,
-                delta_yaw: delta.yaw_delta,
+        let output = proposed.apply_graph(
+            GraphMove {
+                delta: result.delta,
+                mix: result.mix,
+                preserve_vertical: result.preserve_vertical,
+                drive_facing: result.drive_facing,
             },
-        );
-        if result.preserve_vertical {
-            mixed.linear_velocity.y = proposed.linear_velocity.y;
-        }
-        if !mixed.linear_velocity.is_finite() || !mixed.delta_yaw.is_finite() {
-            return None;
-        }
+            dt,
+        )?;
         sample.step_id = step.step_id;
         sample.frame = result.next_frame;
         sample.finished = result.finished;
         player.current = Some(sample);
-        *proposed = mixed;
-        Some((delta, result.drive_facing))
+        Some(output)
     }
 
     /// Substep records for this frame, with no duplicates for overlapping plans.

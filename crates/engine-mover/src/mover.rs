@@ -1,4 +1,5 @@
 mod playback;
+mod simulation;
 use crate::TraversalPath;
 use crate::layered::{LayeredMove, MixMode};
 use crate::modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
@@ -9,6 +10,7 @@ use engine_physics::PhysicsSceneQuery;
 use glam::{DVec3, Quat, Vec3};
 pub use playback::{MoverCheckpoint, StepReport};
 use serde::{Deserialize, Serialize};
+pub use simulation::{GraphMove, GraphStep, MotionSources, ResolvedStep, StepGraph};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MovementEvents {
@@ -190,6 +192,25 @@ impl MoverComponent {
         motion: Option<&dyn crate::TraversalMotion>,
         program: Option<&dyn MotionProgram>,
     ) -> TrajectoryPrediction {
+        self.simulate(
+            input,
+            query,
+            plan,
+            MotionSources {
+                traversal: motion,
+                actions: program,
+                graph: None,
+            },
+        )
+    }
+
+    pub fn simulate(
+        &mut self,
+        input: &MoverInputCmd,
+        query: Option<engine_physics::QueryView<'_>>,
+        plan: engine_core::time::StepPlan,
+        mut sources: MotionSources<'_>,
+    ) -> TrajectoryPrediction {
         if plan.count > 0 && plan.last_step <= self.frame.last_step {
             return self.frame.prediction;
         }
@@ -224,13 +245,31 @@ impl MoverComponent {
                 self.frame.pending_buttons = 0;
                 self.frame.previous = Some((self.state.position, self.state.orientation));
                 let substep = query.map(|q| q.at_substep(index as u32));
+                let accumulated = sources
+                    .graph
+                    .is_some()
+                    .then(|| std::mem::take(&mut self.events));
                 self.frame.prediction = self.integrate(
                     &cmd,
                     substep.as_ref().map(|q| q as &dyn PhysicsSceneQuery),
-                    motion,
-                    program,
+                    &mut sources,
                     engine_core::time::FIXED_DT,
                 );
+                if let Some(graph) = &mut sources.graph {
+                    graph.resolve(ResolvedStep {
+                        entity: self.entity,
+                        dt: engine_core::time::FIXED_DT,
+                        state: &self.state,
+                        command: &cmd,
+                        trajectory: self.frame.prediction,
+                        report: self.frame.reports.last().expect("integrated step"),
+                        events: &self.events,
+                    });
+                }
+                if let Some(mut total) = accumulated {
+                    total.accumulate(self.events);
+                    self.events = total;
+                }
             }
         }
         self.frame.prediction
@@ -275,10 +314,10 @@ impl MoverComponent {
         &mut self,
         input: &MoverInputCmd,
         query: Option<&dyn PhysicsSceneQuery>,
-        motion: Option<&dyn crate::TraversalMotion>,
-        program: Option<&dyn MotionProgram>,
+        sources: &mut MotionSources<'_>,
         dt: f32,
     ) -> TrajectoryPrediction {
+        let motion = sources.traversal;
         let dt = dt.clamp(1e-4, 0.05);
         let was_grounded = self.state.grounded;
         self.update_traversal(input, query, motion);
@@ -317,6 +356,7 @@ impl MoverComponent {
         let mut proposed = self.active_mode_ref().generate_move(input, &self.state, dt);
 
         // 2. Mix active Layered Moves (Dash / Knockback)
+        let layered = !self.layered_moves.is_empty();
         let mut i = 0;
         while !traversing && i < self.layered_moves.len() {
             self.state.dashing |= self.layered_moves[i].is_dash();
@@ -338,7 +378,27 @@ impl MoverComponent {
             proposed.delta_yaw += rm.yaw_delta;
         }
 
-        let graph_motion = self.graph_step(program, &mut proposed, dt);
+        let mut graph_motion = self.graph_step(sources.actions, &mut proposed, dt);
+        if let Some(graph) = &mut sources.graph {
+            let can_drive = !traversing
+                && !layered
+                && graph_motion.is_none()
+                && input.warped_root_motion.is_none();
+            let output = graph.propose(GraphStep {
+                entity: self.entity,
+                step_id: self.frame.last_step,
+                dt,
+                state: &self.state,
+                command: input,
+                trajectory: self.predict(input),
+                proposed: proposed.delta(dt),
+                previous_accepted: self.frame.player.accepted,
+                can_drive,
+            });
+            if can_drive && let Some(motion) = output {
+                graph_motion = proposed.apply_graph(motion, dt);
+            }
+        }
         let initial_orientation = self.state.orientation;
 
         // 3. Resolve only inward velocity. A second sweep prevents sliding
@@ -493,7 +553,12 @@ impl MoverComponent {
             }
         }
 
-        // 5. Predict future trajectory (+0.2s, +0.4s, +0.6s) in character-local space for UAF Motion Matching
+        self.predict(input)
+    }
+
+    // The proposal sees pre-sweep velocity. The resolved prediction instead
+    // reflects collision and the final orientation of this step.
+    fn predict(&self, input: &MoverInputCmd) -> TrajectoryPrediction {
         let inv_rot = self.state.orientation.inverse();
         let target_speed = if input.sprint_down {
             self.walking.sprint_speed
