@@ -237,7 +237,8 @@ impl EngineRuntime {
         if anim.rigs.len() > 1 {
             jobs.sort_unstable_by_key(|job| job.skeleton as *const SkeletonAsset);
         }
-        self.evaluated_poses = evaluate_pose_jobs(&self.workers, &mut jobs);
+        self.evaluated_poses =
+            anim.fixed_evaluations + evaluate_pose_jobs(&self.workers, &mut jobs);
         // Worker order is by rig for locality. Make the public event order independent
         // of allocation addresses, worker count, and ECS row migration.
         for job in jobs {

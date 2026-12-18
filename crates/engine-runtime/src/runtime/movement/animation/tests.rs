@@ -147,7 +147,17 @@ impl<'a> Run<'a> {
                 targets: &[],
             }),
         };
-        NpcMoverSystem::run(&self.pool, &mut [job], self.world.view(), time, None);
+        let mut jobs = [job];
+        NpcMoverSystem::run(&self.pool, &mut jobs, self.world.view(), time, None);
+        // No display job participates in this test. All ticks and events
+        // must still be accounted for by the movement pass itself.
+        let mut events = Vec::new();
+        assert_eq!(
+            collect_simulation(&jobs, &mut events),
+            time.steps.count as usize
+        );
+        assert_eq!(events.len(), self.actor.notifies().len());
+        assert!(events.iter().all(|(id, _)| *id == self.actor.entity));
         let state = self.actor.simulation().unwrap();
         assert_eq!(state.steps_this_frame(), time.steps.count as usize);
         if time.steps.count == 0 {

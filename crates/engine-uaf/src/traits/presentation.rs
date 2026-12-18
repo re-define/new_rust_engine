@@ -195,6 +195,8 @@ pub(super) fn evaluate(
 
 /// Run disjoint pose jobs with reusable scratch per worker. Pose interpolation is
 /// in joint space before forward kinematics so rotations remain orthonormal.
+/// Returns only graph evaluations performed by this call. Fixed-step graphs
+/// already performed their work in the movement pass, even if not displayed.
 pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize {
     let grain = jobs.len().div_ceil(pool.total_slots() * 2).max(4);
     pool.count_chunks_mut(jobs, grain, |batch| {
@@ -338,7 +340,7 @@ impl PoseWorker {
     }
     fn run(&mut self, task: &mut PoseJob<'_>) -> usize {
         let (evaluations, alpha) = if let Some(state) = task.instance.simulation() {
-            (state.steps_this_frame(), state.display_alpha())
+            (0, state.display_alpha())
         } else {
             self.advance_display(task)
         };

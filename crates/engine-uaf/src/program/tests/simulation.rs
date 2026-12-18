@@ -109,8 +109,10 @@ fn display_cadence_cannot_advance_nodes_duplicate_events_or_change_fixed_history
                 reset: false,
                 ctx,
             }];
+            assert_eq!(evaluate_pose_jobs(&pool, &mut jobs), 0);
+            assert_eq!(evaluate_pose_jobs(&pool, &mut jobs), 0);
             assert_eq!(
-                evaluate_pose_jobs(&pool, &mut jobs),
+                a.simulation().unwrap().steps_this_frame(),
                 time.steps.count as usize
             );
             assert_eq!(

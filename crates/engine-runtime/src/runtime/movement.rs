@@ -99,6 +99,23 @@ impl ControllerJob<'_> {
     }
 }
 
+// Collect at the simulation boundary. Some rows have no display job and
+// a visible actor can be presented more than once without advancing.
+fn collect_simulation(
+    jobs: &[ControllerJob<'_>],
+    events: &mut Vec<(EntityId, engine_uaf::AnimationNotify)>,
+) -> usize {
+    let mut evaluations = 0;
+    for fixed in jobs.iter().filter_map(|job| job.fixed.as_ref()) {
+        let actor = &fixed.actor;
+        if let Some(state) = actor.simulation() {
+            evaluations += state.steps_this_frame();
+            events.extend(actor.notifies().iter().cloned().map(|e| (actor.entity, e)));
+        }
+    }
+    evaluations
+}
+
 fn targets(
     world: &World,
     dst: &mut Vec<WarpTarget>,
@@ -264,13 +281,7 @@ impl EngineRuntime {
             frame.ctx.time,
             player,
         );
-        // Fixed-step events belong to simulation, including actors whose
-        // visual skin is inactive this frame. Display jobs skip these rows.
-        for fixed in jobs.iter().filter_map(|job| job.fixed.as_ref()) {
-            let actor = &fixed.actor;
-            anim.events
-                .extend(actor.notifies().iter().cloned().map(|e| (actor.entity, e)));
-        }
+        anim.fixed_evaluations = collect_simulation(&jobs, &mut anim.events);
         // Release mutable column borrows before applying transforms in scene order.
         drop(jobs);
         for MovementResult {
@@ -365,6 +376,7 @@ impl EngineRuntime {
             }
 
             if systems.animation || cold {
+                let simulated = fixed_targets.is_some();
                 let warp_range = fixed_targets
                     .unwrap_or_else(|| targets(&self.world, &mut anim.warps, controller));
                 let (display_pos, display_rot) = self
@@ -414,7 +426,8 @@ impl EngineRuntime {
                     impact_end,
                 };
                 // The animation worker handles transitions and hit/landing deadlines.
-                let critical = self.selected_entity == Some(id)
+                let critical = simulated
+                    || self.selected_entity == Some(id)
                     || !controller.warp_targets.is_empty()
                     || !mover.state.grounded
                     || mover.sliding()

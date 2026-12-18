@@ -162,6 +162,7 @@ pub struct AnimationEvents {
 
 #[derive(Default)]
 struct AnimationScratch {
+    fixed_evaluations: usize,
     events: Vec<(EntityId, engine_uaf::AnimationNotify)>,
     physical: HashMap<EntityId, crate::physical::PhysicalPose>,
     binding_tick: u64,
@@ -343,6 +344,8 @@ pub struct EngineRuntime {
     pub shared_skeleton: Option<AssetHandle<SkeletonAsset>>,
     animation: AnimationScratch,
     pub(crate) locomotion_sets: HashMap<AssetId, (Arc<MotionBank>, TraitStack)>,
+    /// Actual graph evaluations across simulation and presentation this frame.
+    /// A fixed graph can contribute several ticks even without a visible skin.
     pub evaluated_poses: usize,
     pub uaf_stack: TraitStack,
     bodies: BodyBindings,
